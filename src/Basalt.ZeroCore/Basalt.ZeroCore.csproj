@@ -11,6 +11,8 @@
     <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <Deterministic>true</Deterministic>
     <Optimize>true</Optimize>
     <DebugType>none</DebugType>
     <RuntimeMetadataVersion>v4.0.30319</RuntimeMetadataVersion>

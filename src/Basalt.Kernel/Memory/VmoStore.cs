@@ -1,73 +1,132 @@
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Capabilities;
+using Basalt.Kernel.Platform;
 using Basalt.Kernel.Tasks;
 
 namespace Basalt.Kernel.Memory
 {
+    /// <summary>Tracks a single active virtual mapping of a VMO inside a task address space.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal struct VmoMappingEntry
     {
+        /// <summary>Non-zero when this mapping slot is live.</summary>
         internal uint Active;
+
+        /// <summary>Task identifier owning the virtual address space.</summary>
         internal uint TaskId;
+
+        /// <summary>Starting 4 KiB-aligned Ring-3 virtual address of the mapping.</summary>
         internal ulong UserVirt;
+
+        /// <summary>Number of contiguous 4 KiB pages mapped.</summary>
         internal uint PageCount;
+
+        /// <summary>Non-zero if this mapping was created via an attenuated derived VMO grant.</summary>
         internal byte IsDerivedGrant;
+
+        /// <summary>Reserved alignment byte.</summary>
         internal byte Pad0;
+
+        /// <summary>Reserved alignment word.</summary>
         internal ushort Pad1;
     }
 
+    /// <summary>Records a derived VMO capability handle slot for authoritative revocation.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal struct VmoDerivedHandleEntry
     {
+        /// <summary>Non-zero when this derived handle entry is active.</summary>
         internal uint Active;
+
+        /// <summary>Task identifier holding the derived handle slot.</summary>
         internal uint TaskId;
+
+        /// <summary>Zero-based handle slot index inside the holding task.</summary>
         internal uint SlotIndex;
+
+        /// <summary>Explicit alignment padding.</summary>
         internal uint Pad;
     }
 
+    /// <summary>Represents the kernel state of one Virtual Memory Object.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal struct VmoObject
     {
+        /// <summary>Non-zero when this VMO descriptor is active.</summary>
         internal uint Active;
+
+        /// <summary>Task identifier that created and owns this VMO.</summary>
         internal uint OwnerTaskId;
+
+        /// <summary>Total page-rounded byte length of the VMO.</summary>
         internal ulong ByteSize;
+
+        /// <summary>Number of backing 4 KiB physical frames.</summary>
         internal uint PageCount;
+
+        /// <summary>Non-zero once authoritative revocation has been invoked on this VMO.</summary>
         internal uint Revoked;
+
+        /// <summary>Physical address of the 4 KiB frame storing the array of backing frame addresses.</summary>
         internal ulong FrameListPhys;
     }
 
+    /// <summary>Static storage buffer holding up to 64 <see cref="VmoObject"/> descriptors.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct VmoTableStorage
     {
+        /// <summary>Raw byte backing store for the VMO descriptor array.</summary>
         internal fixed byte Bytes[64 * 32];
     }
 
+    /// <summary>Static storage buffer holding up to 16 <see cref="VmoMappingEntry"/> records per VMO.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct VmoMappingStorage
     {
+        /// <summary>Raw byte backing store for the VMO mapping table.</summary>
         internal fixed byte Bytes[64 * 16 * 24];
     }
 
+    /// <summary>Static storage buffer holding up to 16 <see cref="VmoDerivedHandleEntry"/> records per VMO.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct VmoDerivedStorage
     {
+        /// <summary>Raw byte backing store for the derived VMO handle table.</summary>
         internal fixed byte Bytes[64 * 16 * 16];
     }
 
+    /// <summary>Implements capability-checked Virtual Memory Object creation, mapping, attenuation, revocation, and teardown.</summary>
     internal static unsafe class VmoStore
     {
-        private const int MaxVmos = 64;
-        private const int MaxMappingsPerVmo = 16;
-        private const int MaxDerivedPerVmo = 16;
+        /// <summary>Maximum number of concurrently active VMOs.</summary>
+        internal const int MaxVmos = 64;
+
+        /// <summary>Maximum number of concurrent mappings tracked per VMO.</summary>
+        internal const int MaxMappingsPerVmo = 16;
+
+        /// <summary>Maximum number of derived handles tracked per VMO.</summary>
+        internal const int MaxDerivedPerVmo = 16;
+
+        /// <summary>Standard 4 KiB page size in bytes.</summary>
         private const ulong Page4K = 0x1000UL;
+
+        /// <summary>Maximum 4 KiB backing pages supported by a single 4 KiB frame-list page.</summary>
         private const uint MaxPagesPerVmo = 512;
 
+        /// <summary>Static VMO descriptor table.</summary>
         internal static VmoTableStorage Vmos;
+
+        /// <summary>Static VMO active mapping table.</summary>
         internal static VmoMappingStorage Mappings;
+
+        /// <summary>Static VMO derived capability handle tracking table.</summary>
         internal static VmoDerivedStorage DerivedHandles;
 
-        private static VmoObject* GetVmoPtr(uint vmoId)
+        /// <summary>Returns a pointer to the descriptor for the specified VMO identifier.</summary>
+        /// <param name="vmoId">Zero-based VMO slot identifier.</param>
+        /// <returns>Pointer to the <see cref="VmoObject"/> slot.</returns>
+        internal static VmoObject* GetVmoPtr(uint vmoId)
         {
             fixed (VmoTableStorage* storage = &Vmos)
             {
@@ -75,7 +134,10 @@ namespace Basalt.Kernel.Memory
             }
         }
 
-        private static VmoMappingEntry* GetMappingsPtr(uint vmoId)
+        /// <summary>Returns a pointer to the mapping record array for the specified VMO.</summary>
+        /// <param name="vmoId">Zero-based VMO slot identifier.</param>
+        /// <returns>Pointer to the first <see cref="VmoMappingEntry"/> for <paramref name="vmoId"/>.</returns>
+        internal static VmoMappingEntry* GetMappingsPtr(uint vmoId)
         {
             fixed (VmoMappingStorage* storage = &Mappings)
             {
@@ -83,7 +145,10 @@ namespace Basalt.Kernel.Memory
             }
         }
 
-        private static VmoDerivedHandleEntry* GetDerivedPtr(uint vmoId)
+        /// <summary>Returns a pointer to the derived handle tracking array for the specified VMO.</summary>
+        /// <param name="vmoId">Zero-based VMO slot identifier.</param>
+        /// <returns>Pointer to the first <see cref="VmoDerivedHandleEntry"/> for <paramref name="vmoId"/>.</returns>
+        internal static VmoDerivedHandleEntry* GetDerivedPtr(uint vmoId)
         {
             fixed (VmoDerivedStorage* storage = &DerivedHandles)
             {
@@ -91,6 +156,15 @@ namespace Basalt.Kernel.Memory
             }
         }
 
+        /// <summary>Reports whether a VMO identifier refers to an active VMO descriptor.</summary>
+        /// <param name="vmoId">Zero-based VMO slot identifier.</param>
+        /// <returns>True if <paramref name="vmoId"/> is in bounds and active.</returns>
+        internal static bool IsVmoActive(uint vmoId)
+        {
+            return vmoId < MaxVmos && GetVmoPtr(vmoId)->Active != 0;
+        }
+
+        /// <summary>Zeroes all VMO descriptor, mapping, and derived handle tables.</summary>
         internal static void Reset()
         {
             fixed (VmoTableStorage* s = &Vmos)
@@ -116,6 +190,12 @@ namespace Basalt.Kernel.Memory
             }
         }
 
+        /// <summary>Allocates a zero-filled VMO backed by 4 KiB physical frames and inserts a full-rights handle into <paramref name="caller"/>.</summary>
+        /// <param name="caller">Task invoking VmoCreate.</param>
+        /// <param name="byteLength">Requested byte length, rounded up to 4 KiB pages.</param>
+        /// <param name="flags">Reserved creation flags (must be zero).</param>
+        /// <param name="outHandle">Receives the newly created 64-bit capability handle on success.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
         internal static KernelStatus Create(TaskControlBlock* caller, ulong byteLength, ulong flags, out ulong outHandle)
         {
             outHandle = 0;
@@ -188,6 +268,16 @@ namespace Basalt.Kernel.Memory
             return KernelStatus.Ok;
         }
 
+        /// <summary>Maps a slice of a VMO into a target task address space after verifying W^X, rights, bounds, and revocation status.</summary>
+        /// <param name="caller">Task invoking VmoMap.</param>
+        /// <param name="taskHandle">Target task capability handle, or 0 for <paramref name="caller"/> itself.</param>
+        /// <param name="vmoHandle">Capability handle referencing the VMO to map.</param>
+        /// <param name="vaddrHint">4 KiB-aligned Ring-3 virtual address inside the user VMO window.</param>
+        /// <param name="offset">4 KiB-aligned byte offset into the VMO.</param>
+        /// <param name="length">4 KiB-aligned mapping length in bytes.</param>
+        /// <param name="prot">Requested page protection flags.</param>
+        /// <param name="outMappedVaddr">Receives the mapped Ring-3 virtual base address on success.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
         internal static KernelStatus Map(
             TaskControlBlock* caller,
             ulong taskHandle,
@@ -322,6 +412,12 @@ namespace Basalt.Kernel.Memory
             return KernelStatus.Ok;
         }
 
+        /// <summary>Derives a monotonically attenuated VMO handle with a subset of the source handle rights.</summary>
+        /// <param name="caller">Task invoking VmoGrant.</param>
+        /// <param name="vmoHandle">Source VMO capability handle with <see cref="RightsMask.Grant"/>.</param>
+        /// <param name="restrictedRights">Requested rights bitmask, which must be a subset of the source rights.</param>
+        /// <param name="outDerivedHandle">Receives the new attenuated capability handle on success.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
         internal static KernelStatus Grant(TaskControlBlock* caller, ulong vmoHandle, RightsMask restrictedRights, out ulong outDerivedHandle)
         {
             outDerivedHandle = 0;
@@ -373,6 +469,10 @@ namespace Basalt.Kernel.Memory
             return KernelStatus.Ok;
         }
 
+        /// <summary>Authoritatively revokes all derived handles and derived mappings for a VMO and flushes the TLB.</summary>
+        /// <param name="caller">Owner task invoking VmoRevoke.</param>
+        /// <param name="vmoHandle">Non-derived VMO handle possessing <see cref="RightsMask.Manage"/>.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
         internal static KernelStatus Revoke(TaskControlBlock* caller, ulong vmoHandle)
         {
             if (!TaskManager.TryResolveHandle(caller, vmoHandle, ObjectKind.Vmo, out CapabilitySlot* slot))
@@ -426,10 +526,12 @@ namespace Basalt.Kernel.Memory
                 derived[i].Active = 0;
             }
 
-            CpuNative.WriteCr3(CpuNative.ReadCr3());
+            KernelPlatform.FlushTlbGlobal();
             return KernelStatus.Ok;
         }
 
+        /// <summary>Clears mapping and derived handle references belonging to a task being destroyed.</summary>
+        /// <param name="taskId">Identifier of the destroyed task.</param>
         internal static void RemoveTaskReferences(uint taskId)
         {
             for (uint v = 0; v < MaxVmos; v++)
@@ -458,6 +560,8 @@ namespace Basalt.Kernel.Memory
             }
         }
 
+        /// <summary>Unmaps, revokes derived handles, and frees all physical frames for every VMO owned by <paramref name="ownerTaskId"/>.</summary>
+        /// <param name="ownerTaskId">Identifier of the owning task being torn down.</param>
         internal static void DestroyOwnedByTask(uint ownerTaskId)
         {
             for (uint v = 0; v < MaxVmos; v++)

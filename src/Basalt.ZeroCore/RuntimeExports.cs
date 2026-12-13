@@ -5,8 +5,13 @@ using System.Runtime.InteropServices;
 
 namespace System
 {
+    /// <summary>Provides overlap-safe block copy and zeroing routines required by NativeAOT code generation.</summary>
     public static unsafe class Buffer
     {
+        /// <summary>Copies <paramref name="len"/> bytes from <paramref name="src"/> to <paramref name="dest"/>, handling overlapping ranges safely.</summary>
+        /// <param name="dest">First destination byte.</param>
+        /// <param name="src">First source byte.</param>
+        /// <param name="len">Number of bytes to copy.</param>
         internal static void Memmove(ref byte dest, ref byte src, nuint len)
         {
             byte* d = (byte*)Unsafe.AsPointer(ref dest);
@@ -25,11 +30,18 @@ namespace System
             }
         }
 
+        /// <summary>Performs a bulk byte copy without GC write barriers in the zero-GC kernel.</summary>
+        /// <param name="destination">First destination byte.</param>
+        /// <param name="source">First source byte.</param>
+        /// <param name="byteCount">Number of bytes to move.</param>
         internal static void BulkMoveWithWriteBarrier(ref byte destination, ref byte source, nuint byteCount)
         {
             Memmove(ref destination, ref source, byteCount);
         }
 
+        /// <summary>Zeroes <paramref name="byteLength"/> contiguous bytes starting at <paramref name="b"/>.</summary>
+        /// <param name="b">First byte to clear.</param>
+        /// <param name="byteLength">Number of bytes to zero.</param>
         internal static void ZeroMemory(ref byte b, nuint byteLength)
         {
             byte* d = (byte*)Unsafe.AsPointer(ref b);
@@ -40,13 +52,21 @@ namespace System
         }
     }
 
+    /// <summary>Provides span memory primitives referenced directly by the NativeAOT compiler.</summary>
     internal static unsafe class SpanHelpers
     {
+        /// <summary>Copies bytes between potentially overlapping span buffers.</summary>
+        /// <param name="dest">First destination byte.</param>
+        /// <param name="src">First source byte.</param>
+        /// <param name="len">Number of bytes to copy.</param>
         internal static void Memmove(ref byte dest, ref byte src, nuint len)
         {
             Buffer.Memmove(ref dest, ref src, len);
         }
 
+        /// <summary>Clears unmanaged memory without managed object references.</summary>
+        /// <param name="b">First byte to clear.</param>
+        /// <param name="byteLength">Number of bytes to clear.</param>
         internal static void ClearWithoutReferences(ref byte b, nuint byteLength)
         {
             byte* d = (byte*)Unsafe.AsPointer(ref b);
@@ -56,6 +76,9 @@ namespace System
             }
         }
 
+        /// <summary>Clears pointer-sized slots in zero-GC storage.</summary>
+        /// <param name="ip">First pointer-sized slot to clear.</param>
+        /// <param name="pointerSizeLength">Number of pointer-sized slots to zero.</param>
         internal static void ClearWithReferences(ref nint ip, nuint pointerSizeLength)
         {
             nint* d = (nint*)Unsafe.AsPointer(ref ip);
@@ -65,6 +88,10 @@ namespace System
             }
         }
 
+        /// <summary>Fills a contiguous byte range with a constant byte value.</summary>
+        /// <param name="refData">First byte to fill.</param>
+        /// <param name="numBytes">Number of bytes to fill.</param>
+        /// <param name="value">Byte value written to each slot.</param>
         internal static void Fill(ref byte refData, nuint numBytes, byte value)
         {
             byte* d = (byte*)Unsafe.AsPointer(ref refData);
@@ -78,16 +105,63 @@ namespace System
 
 namespace System.Runtime
 {
+    /// <summary>Minimal type-casting helper stubs required by the NativeAOT IL compiler metadata contract.</summary>
     internal static unsafe class TypeCast
     {
+        /// <summary>Returns the object reference unchanged in Ring-0 code that avoids polymorphic class casts.</summary>
+        /// <param name="targetType">Target method table pointer.</param>
+        /// <param name="obj">Source object reference.</param>
+        /// <returns>The original object reference.</returns>
         internal static object CheckCastClass(Internal.Runtime.MethodTable* targetType, object obj) => obj;
+
+        /// <summary>Returns the object reference unchanged for special class cast checks.</summary>
+        /// <param name="targetType">Target method table pointer.</param>
+        /// <param name="obj">Source object reference.</param>
+        /// <param name="throwIfNotFound">Indicates whether a failed cast would throw.</param>
+        /// <returns>The original object reference.</returns>
         internal static object CheckCastClassSpecial(Internal.Runtime.MethodTable* targetType, object obj, bool throwIfNotFound) => obj;
+
+        /// <summary>Returns the object reference unchanged for general type cast checks.</summary>
+        /// <param name="targetType">Target method table pointer.</param>
+        /// <param name="obj">Source object reference.</param>
+        /// <returns>The original object reference.</returns>
         internal static object CheckCastAny(Internal.Runtime.MethodTable* targetType, object obj) => obj;
+
+        /// <summary>Returns the object reference unchanged for interface cast checks.</summary>
+        /// <param name="targetType">Target interface method table pointer.</param>
+        /// <param name="obj">Source object reference.</param>
+        /// <returns>The original object reference.</returns>
         internal static object CheckCastInterface(Internal.Runtime.MethodTable* targetType, object obj) => obj;
+
+        /// <summary>Reports non-matching class instance checks in zero-allocation code.</summary>
+        /// <param name="targetType">Target class method table pointer.</param>
+        /// <param name="obj">Source object reference.</param>
+        /// <returns>Always null in Ring-0 code.</returns>
         internal static object IsInstanceOfClass(Internal.Runtime.MethodTable* targetType, object obj) => null;
+
+        /// <summary>Reports non-matching general instance checks in zero-allocation code.</summary>
+        /// <param name="targetType">Target method table pointer.</param>
+        /// <param name="obj">Source object reference.</param>
+        /// <returns>Always null in Ring-0 code.</returns>
         internal static object IsInstanceOfAny(Internal.Runtime.MethodTable* targetType, object obj) => null;
+
+        /// <summary>Reports non-matching interface instance checks in zero-allocation code.</summary>
+        /// <param name="targetType">Target interface method table pointer.</param>
+        /// <param name="obj">Source object reference.</param>
+        /// <returns>Always null in Ring-0 code.</returns>
         internal static object IsInstanceOfInterface(Internal.Runtime.MethodTable* targetType, object obj) => null;
+
+        /// <summary>No-op reference array element store stub required by the NativeAOT runtime schema.</summary>
+        /// <param name="array">Target array instance.</param>
+        /// <param name="index">Element index.</param>
+        /// <param name="obj">Value to store.</param>
         internal static void StelemRef(Array array, nint index, object obj) { }
+
+        /// <summary>Halts execution if unreachable reference array element address code is ever invoked.</summary>
+        /// <param name="array">Target array instance.</param>
+        /// <param name="index">Element index.</param>
+        /// <param name="type">Expected element method table pointer.</param>
+        /// <returns>Does not return.</returns>
         internal static ref object LdelemaRef(Array array, nint index, Internal.Runtime.MethodTable* type)
         {
             while (true) { }
@@ -97,60 +171,98 @@ namespace System.Runtime
 
 namespace Internal.Runtime
 {
+    /// <summary>Minimal NativeAOT runtime method table header structure.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal struct MethodTable
     {
+        /// <summary>Encoded type attribute and layout flags.</summary>
         internal uint Flags;
+
+        /// <summary>Base allocation size of an instance in bytes.</summary>
         internal uint BaseSize;
+
+        /// <summary>Encoded related type or component size field.</summary>
         internal ushort RelatedType;
+
+        /// <summary>Number of virtual dispatch slots.</summary>
         internal ushort NumVtableSlots;
+
+        /// <summary>Number of implemented interface map entries.</summary>
         internal ushort NumInterfaces;
+
+        /// <summary>Stable runtime type hash code.</summary>
         internal uint HashCode;
     }
 }
 
 namespace Internal.Runtime.CompilerHelpers
 {
+    /// <summary>Provides startup helper hooks recognized by the NativeAOT compiler.</summary>
     internal static class StartupCodeHelpers
     {
+        /// <summary>No-op module initializer hook because Ring-0 initialization is driven explicitly from EfiMain.</summary>
         internal static void RunModuleInitializers() { }
     }
 
+    /// <summary>Provides deterministic halt-on-fault stubs for compiler-emitted exception throw helpers.</summary>
     internal static class ThrowHelpers
     {
+        /// <summary>Spins indefinitely when an unrecoverable compiler throw helper executes.</summary>
         private static void HaltForever()
         {
             while (true) { }
         }
 
+        /// <summary>Halts execution on a null reference violation.</summary>
         internal static void ThrowNullReferenceException() => HaltForever();
+
+        /// <summary>Halts execution on a bounds violation.</summary>
         internal static void ThrowIndexOutOfRangeException() => HaltForever();
+
+        /// <summary>Halts execution on an invalid cast.</summary>
         internal static void ThrowInvalidCastException() => HaltForever();
+
+        /// <summary>Halts execution on a checked arithmetic overflow.</summary>
         internal static void ThrowOverflowException() => HaltForever();
+
+        /// <summary>Halts execution on integer division by zero.</summary>
         internal static void ThrowDivideByZeroException() => HaltForever();
+
+        /// <summary>Halts execution on an array element type mismatch.</summary>
         internal static void ThrowArrayTypeMismatchException() => HaltForever();
     }
 }
 
 namespace Basalt.ZeroCore
 {
+    /// <summary>Exports minimal runtime helper symbols referenced by NativeAOT-generated native code.</summary>
     internal static unsafe class RuntimeExports
     {
+        /// <summary>No-op reverse P/Invoke transition entry stub.</summary>
+        /// <param name="frame">Transition frame pointer.</param>
         [RuntimeExport("RhpReversePInvoke")]
         internal static void RhpReversePInvoke(void* frame) { }
 
+        /// <summary>No-op reverse P/Invoke transition exit stub.</summary>
+        /// <param name="frame">Transition frame pointer.</param>
         [RuntimeExport("RhpReversePInvokeReturn")]
         internal static void RhpReversePInvokeReturn(void* frame) { }
 
+        /// <summary>No-op P/Invoke transition entry stub.</summary>
+        /// <param name="frame">Transition frame pointer.</param>
         [RuntimeExport("RhpPInvoke")]
         internal static void RhpPInvoke(void* frame) { }
 
+        /// <summary>No-op P/Invoke transition exit stub.</summary>
+        /// <param name="frame">Transition frame pointer.</param>
         [RuntimeExport("RhpPInvokeReturn")]
         internal static void RhpPInvokeReturn(void* frame) { }
 
+        /// <summary>No-op GC poll stub in the allocation-free Ring-0 kernel.</summary>
         [RuntimeExport("RhpGcPoll")]
         internal static void RhpGcPoll() { }
 
+        /// <summary>Halts execution if NativeAOT fallback fail-fast is triggered.</summary>
         [RuntimeExport("RhpFallbackFailFast")]
         internal static void RhpFallbackFailFast()
         {

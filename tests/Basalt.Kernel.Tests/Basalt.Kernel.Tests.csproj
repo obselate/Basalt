@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <LangVersion>15.0</LangVersion>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <Deterministic>true</Deterministic>
+    <Optimize>true</Optimize>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\..\src\Basalt.Kernel\Capabilities\CapabilityTypes.cs" Link="Kernel\CapabilityTypes.cs" />
+    <Compile Include="..\..\src\Basalt.Kernel\BootOptions.cs" Link="Kernel\BootOptions.cs" />
+    <Compile Include="..\..\src\Basalt.Kernel\Memory\PhysicalAllocator.cs" Link="Kernel\PhysicalAllocator.cs" />
+    <Compile Include="..\..\src\Basalt.Kernel\Arch\x86_64\PageTables.cs" Link="Kernel\PageTables.cs" />
+    <Compile Include="..\..\src\Basalt.Kernel\Memory\VmoStore.cs" Link="Kernel\VmoStore.cs" />
+    <Compile Include="..\..\src\Basalt.Kernel\Audit\KernelAudit.cs" Link="Kernel\KernelAudit.cs" />
+  </ItemGroup>
+</Project>
