@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Basalt.Kernel.Tasks;
 
 namespace Basalt.Kernel.Arch.X86_64
 {
@@ -51,6 +52,12 @@ namespace Basalt.Kernel.Arch.X86_64
         [UnmanagedCallersOnly(EntryPoint = "BasaltTrapDispatch")]
         internal static void Dispatch(TrapFrame* frame)
         {
+            if ((frame->Cs & 3UL) == 3UL)
+            {
+                TaskManager.HandleRing3Fault(frame);
+                return;
+            }
+
             if (ExpectedTestVector != 0 && frame->Vector == ExpectedTestVector)
             {
                 TestFaultCaptured = true;

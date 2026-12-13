@@ -76,6 +76,9 @@ namespace Basalt.Kernel.Arch.X86_64
 
         internal static void Initialize()
         {
+            CpuNative.OutByte(0xA1, 0xFF);
+            CpuNative.OutByte(0x21, 0xFF);
+
             fixed (Stack16KiB* rsp0 = &Rsp0Stack)
             fixed (Stack16KiB* ist1 = &Ist1Stack)
             fixed (Stack16KiB* ist2 = &Ist2Stack)

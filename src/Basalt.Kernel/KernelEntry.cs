@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch.X86_64;
+using Basalt.Kernel.Memory;
 using Basalt.Kernel.Uefi;
 
 namespace Basalt.Kernel
@@ -125,12 +126,17 @@ namespace Basalt.Kernel
 
             fixed (MemoryMapBuffer64KiB* mapStorage = &MemoryMap)
             {
-                byte* mapPtr = mapStorage->Bytes;
-                if (!PageTables.Initialize(mapPtr, mapSize, descSize))
+                if (!PhysicalAllocator.Initialize(mapStorage->Bytes, mapSize, descSize))
                 {
                     GopConsole.FillBanner(0x00CC2222u, 32);
                     CpuNative.QemuExit(0x21);
                 }
+            }
+
+            if (!PageTables.Initialize())
+            {
+                GopConsole.FillBanner(0x00CC2222u, 32);
+                CpuNative.QemuExit(0x21);
             }
 
             if (!RunFaultSelfTests())
@@ -139,8 +145,16 @@ namespace Basalt.Kernel
                 CpuNative.QemuExit(0x21);
             }
 
-            GopConsole.FillBanner(0x0022AA44u, 32);
             SerialCom1.WriteLine("[PASS] STAGE1");
+
+            if (!Stage2Proof.Run())
+            {
+                GopConsole.FillBanner(0x00CC2222u, 32);
+                CpuNative.QemuExit(0x21);
+            }
+
+            GopConsole.FillBanner(0x0022AA44u, 32);
+            SerialCom1.WriteLine("[PASS] STAGE2");
             CpuNative.QemuExit(0x10);
             return 0;
         }
