@@ -738,9 +738,12 @@ namespace Basalt.Verify
                 prof.GetUInt64("c7_thread_spawn") == 0UL ||
                 prof.GetUInt64("c8_thread_yield") == 0UL ||
                 prof.GetUInt64("c9_wait_poll") == 0UL ||
+                prof.GetUInt64("c9_poll_ready") == 0UL ||
                 prof.GetUInt64("c10_task_create") == 0UL ||
                 prof.GetUInt64("c11_pico_reg") == 0UL ||
                 prof.GetUInt64("c12_iommu_bind") == 0UL ||
+                prof.GetUInt64("c12_bind_reuse") == 0UL ||
+                prof.GetUInt64("c12_unbind_iotlb") == 0UL ||
                 prof.GetUInt64("c12_iommu_unbind") == 0UL ||
                 prof.GetUInt64("c13_mmio_bar") == 0UL ||
                 prof.GetUInt64("c14_irq_bind") == 0UL ||
@@ -756,9 +759,11 @@ namespace Basalt.Verify
                 $"c3_rev={prof.GetUInt64("c3_cap_revoke")} c3_vmo={prof.GetUInt64("c3_vmo_close")} c3_task={prof.GetUInt64("c3_task_close")} " +
                 $"c4={prof.GetUInt64("c4_chan_create")} c5={prof.GetUInt64("c5_ring_signal")} " +
                 $"c6_send={prof.GetUInt64("c6_xfer_send")} c6_recv={prof.GetUInt64("c6_xfer_recv")} " +
-                $"c7={prof.GetUInt64("c7_thread_spawn")} c8={prof.GetUInt64("c8_thread_yield")} c9_poll={prof.GetUInt64("c9_wait_poll")} " +
+                $"c7={prof.GetUInt64("c7_thread_spawn")} c8={prof.GetUInt64("c8_thread_yield")} " +
+                $"c9_empty={prof.GetUInt64("c9_wait_poll")} c9_ready={prof.GetUInt64("c9_poll_ready")} " +
                 $"c10={prof.GetUInt64("c10_task_create")} c11={prof.GetUInt64("c11_pico_reg")} " +
-                $"c12_bind={prof.GetUInt64("c12_iommu_bind")} c12_unbind={prof.GetUInt64("c12_iommu_unbind")} " +
+                $"c12_bind_init={prof.GetUInt64("c12_iommu_bind")} c12_bind_reuse={prof.GetUInt64("c12_bind_reuse")} " +
+                $"c12_unbind_iotlb={prof.GetUInt64("c12_unbind_iotlb")} c12_unbind_teardown={prof.GetUInt64("c12_iommu_unbind")} " +
                 $"c13={prof.GetUInt64("c13_mmio_bar")} c14={prof.GetUInt64("c14_irq_bind")} " +
                 $"ipc_hop={ipcCycles} pico_bounce={picoCycles}");
 

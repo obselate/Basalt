@@ -134,15 +134,13 @@ namespace Basalt.Kernel.Tasks
                                 break;
                             }
                             TaskManager.ClearSlotForLinearMoveLocked(caller, slotIdx);
-                            if (targetTask->State == TaskState.Killed)
-                            {
-                                TaskManager.ReleaseKilledTombstoneLocked(targetTask, expectedGen);
-                                status = KernelStatus.Ok;
-                                break;
-                            }
-                            tasksToStopIds[tasksToStopCount] = targetTask->TaskId;
-                            tasksToStopGens[tasksToStopCount] = expectedGen;
-                            tasksToStopCount++;
+                            TaskManager.QueueManagedTaskCloseLocked(
+                                targetTask->TaskId,
+                                expectedGen,
+                                tasksToStopIds,
+                                tasksToStopGens,
+                                ref tasksToStopCount,
+                                TaskManager.MaxTasks);
                             status = KernelStatus.Ok;
                             break;
 
@@ -164,12 +162,9 @@ namespace Basalt.Kernel.Tasks
             for (int i = 0; i < tasksToStopCount; i++)
             {
                 TaskControlBlock* stopTarget = TaskManager.GetTaskById(tasksToStopIds[i]);
-                if (stopTarget != null && stopTarget->State != TaskState.Free && stopTarget->ObjectGeneration == tasksToStopGens[i])
+                if (!TaskManager.DestroyTask(stopTarget, tasksToStopGens[i], closeAlreadyRegistered: true))
                 {
-                    if (!TaskManager.DestroyTask(stopTarget, tasksToStopGens[i]))
-                    {
-                        tasksSynced = false;
-                    }
+                    tasksSynced = false;
                 }
             }
             if (!tasksSynced && status == KernelStatus.Ok)

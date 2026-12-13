@@ -1,5 +1,6 @@
 using System;
 using System.Threading;
+using System.Threading.Tasks;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Audit;
 using Basalt.Kernel.Capabilities;
@@ -31,6 +32,7 @@ namespace Basalt.Kernel.Tests
             VerifyFaultRingSizingAndOverflow(resetWorld);
             VerifyOrphanReclamationAndSelfRevoke(resetWorld);
             VerifyDeviceCapLeasesAndIommuFaultInjection(resetWorld);
+            VerifyOverlappingFaultCleanupAndCall3(resetWorld);
             VerifyRound2BlockersAndConcurrency(resetWorld);
             RunStatefulDifferentialModelChecker(seed, ModelCheckerSteps, resetWorld);
         }
@@ -375,6 +377,149 @@ namespace Basalt.Kernel.Tests
             ClearFaultInjectionFlags();
             IommuDomainStore.ResetAllForTests();
             Assert(!IommuDomainStore.IsFrameQuarantined(maxVmoFrames[0]) && !IommuDomainStore.IsFrameQuarantined(tdFrames[0]) && !IommuDomainStore.IsFrameQuarantined(drv5Frames[0]) && !IommuDomainStore.IsFrameQuarantined(drv6Frames[0]) && IommuDomainStore.QuarantinedHwFrameCount == 0UL, "ResetAllForTests must clear quarantined frame bitmap");
+        }
+
+        /// <summary>Verifies Call 3 overlapping with two-phase fault Stopping waits for teardown completion on both success (immediate device reuse) and injected VT-d timeout (-12, quarantine, zero leaks).</summary>
+        /// <param name="resetWorld">World reset callback.</param>
+        private static void VerifyOverlappingFaultCleanupAndCall3(Action resetWorld)
+        {
+            resetWorld();
+            ClearFaultInjectionFlags();
+            IommuDomainStore.ResetAllForTests();
+            IommuDomainStore.ActivateHardware(IommuBackendKind.IntelVtd, slptLevels: 4, agawCode: 2, coherent: true);
+            ulong baseline = PhysicalAllocator.FreeFrameCount;
+
+            TaskControlBlock* sup = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(sup != null, "CreateHostTask sup failed in VerifyOverlappingFaultCleanupAndCall3");
+            ulong leaseRights = (ulong)(RightsMask.Read | RightsMask.Write | RightsMask.Map | RightsMask.Manage | RightsMask.Transfer);
+
+            uint dev1Id = RegisterSyntheticNvmeDevice(0x0060, 0x0014_0000UL);
+            ulong dev1RootCap = 0UL;
+            Assert(dev1Id != 0u && IommuDomainStore.GrantDeviceToTask(sup, dev1Id, out dev1RootCap) == KernelStatus.Ok, "Register/grant dev1 failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 0UL, PageTables.Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, 1UL, out ulong ringVmo, out _) == KernelStatus.Ok, "Create ringVmo failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 4UL, ringVmo, 16UL, 0UL, 0UL, 0UL, 0UL, 1UL, out ulong bootEpA, out ulong bootEpB) == KernelStatus.Ok, "Create bootstrap channel failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 10UL, (ulong)TaskFlags.BootstrapChannel, 0UL, bootEpB, 0UL, 0UL, 0UL, 1UL, out ulong ovChild1Cap, out ulong child1BootEp) == KernelStatus.Ok, "Create ovChild1 failed");
+            TaskControlBlock* ovChild1 = ResolveChildTask(sup, ovChild1Cap);
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 2UL, dev1RootCap, leaseRights, 0UL, 0UL, 0UL, 0UL, 2UL, out ulong dev1LeaseCap, out _) == KernelStatus.Ok, "Lease dev1 failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 6UL, bootEpA, dev1LeaseCap, 0UL, 0UL, 0UL, 0UL, 2UL, out _, out _) == KernelStatus.Ok, "Send dev1LeaseCap failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(ovChild1, 6UL, child1BootEp, 0UL, 0UL, 0UL, 0UL, 0UL, 2UL, out ulong child1DevCap, out _) == KernelStatus.Ok, "Recv child1DevCap failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(ovChild1, 0UL, 4UL * PageTables.Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, 2UL, out ulong ov1Vmo, out _) == KernelStatus.Ok, "Create ov1Vmo failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(ovChild1, 12UL, child1DevCap, ov1Vmo, 0xC_0000_0000UL, (ulong)DmaRights.ReadWrite, 0UL, 0UL, 2UL, out _, out _) == KernelStatus.Ok, "Bind ov1Vmo failed");
+
+            using var entered1 = new ManualResetEventSlim(false);
+            using var release1 = new ManualResetEventSlim(false);
+            nint supAddr = (nint)sup;
+            nint child1Addr = (nint)ovChild1;
+            try
+            {
+                TaskManager.OnStoppingDrainWindow = () =>
+                {
+                    TaskManager.OnStoppingDrainWindow = null;
+                    entered1.Set();
+                    Assert(release1.Wait(5000), "Overlap test A drain window timed out");
+                };
+
+                Task<bool> faultTask1 = Task.Run(() => TaskManager.SimulateFaultKill((TaskControlBlock*)child1Addr));
+                Assert(entered1.Wait(5000), "Overlap test A did not reach Stopping drain window");
+
+                ulong close1Out0 = 0xAAUL;
+                ulong close1Out1 = 0xBBUL;
+                Task<KernelStatus> closeTask1 = Task.Run(() =>
+                {
+                    KernelStatus st = SyscallContractCore.DispatchDualTargetCall((TaskControlBlock*)supAddr, 3UL, ovChild1Cap, 0UL, 0UL, 0UL, 0UL, 0UL, 3UL, out ulong o0, out ulong o1);
+                    close1Out0 = o0;
+                    close1Out1 = o1;
+                    return st;
+                });
+
+                SpinWait sw1 = default;
+                while (Volatile.Read(ref ovChild1->PendingCloseWaiters) < 2u)
+                {
+                    sw1.SpinOnce();
+                }
+                Assert(!closeTask1.Wait(15), "Overlapping Call 3 returned prematurely before fault teardown completed");
+                Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, ovChild1Cap, 0UL, 0UL, 0UL, 0UL, 0UL, 3UL, out _, out _) == KernelStatus.InvalidHandle, "Repeat Call 3 during overlap must return InvalidHandle");
+
+                release1.Set();
+                Assert(faultTask1.Wait(5000) && faultTask1.Result, "Overlap test A fault teardown failed");
+                Assert(closeTask1.Wait(5000) && closeTask1.Result == KernelStatus.Ok && close1Out0 == 0UL && close1Out1 == 0UL, "Overlap test A Call 3 must return Ok with zero outputs");
+                Assert(ovChild1->State == TaskState.Free, "Overlap test A task slot must be Free at Call 3 return point");
+                Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, ovChild1Cap, 0UL, 0UL, 0UL, 0UL, 0UL, 4UL, out _, out _) == KernelStatus.InvalidHandle, "Post-overlap repeat Call 3 must return InvalidHandle");
+
+                Assert(SyscallContractCore.DispatchDualTargetCall(sup, 2UL, dev1RootCap, leaseRights, 0UL, 0UL, 0UL, 0UL, 4UL, out ulong reusedLease, out _) == KernelStatus.Ok, "Device must be immediately reusable via CapGrant at overlapping Call 3 return point");
+                Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, reusedLease, 0UL, 0UL, 0UL, 0UL, 0UL, 4UL, out _, out _) == KernelStatus.Ok, "Revoke reusedLease failed");
+                Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, dev1RootCap, 1UL, 0UL, 0UL, 0UL, 0UL, 4UL, out _, out _) == KernelStatus.Ok, "Close dev1RootCap failed");
+                Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, bootEpA, 0UL, 0UL, 0UL, 0UL, 0UL, 4UL, out _, out _) == KernelStatus.Ok, "Close bootEpA failed");
+                Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, ringVmo, 1UL, 0UL, 0UL, 0UL, 0UL, 4UL, out _, out _) == KernelStatus.Ok, "Close ringVmo failed");
+
+                AuditReport midAudit = KernelAudit.VerifyAll();
+                Assert(midAudit.Passed && midAudit.FrameAccountingDelta == 0UL, "Overlap test A post-reuse KernelAudit failed");
+
+                uint dev2Id = RegisterSyntheticNvmeDevice(0x0068, 0x0016_0000UL);
+                Assert(dev2Id != 0u, "Register dev2 failed");
+                Assert(SyscallContractCore.DispatchDualTargetCall(sup, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 5UL, out ulong ovChild2Cap, out _) == KernelStatus.Ok, "Create ovChild2 failed");
+                TaskControlBlock* ovChild2 = ResolveChildTask(sup, ovChild2Cap);
+                Assert(SyscallContractCore.DispatchDualTargetCall(ovChild2, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 5UL, out ulong ovGrand2Cap, out _) == KernelStatus.Ok, "Create ovGrand2 failed");
+                TaskControlBlock* ovGrand2 = ResolveChildTask(ovChild2, ovGrand2Cap);
+                Assert(IommuDomainStore.GrantDeviceToTask(ovGrand2, dev2Id, out ulong grand2DevCap) == KernelStatus.Ok, "Grant dev2 to ovGrand2 failed");
+                Assert(SyscallContractCore.DispatchDualTargetCall(ovGrand2, 0UL, 4UL * PageTables.Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, 5UL, out ulong ov2Vmo, out _) == KernelStatus.Ok, "Create ov2Vmo failed");
+                ulong[] ov2Frames = CaptureVmoBackingFrames(ovGrand2, ov2Vmo, 4u);
+                Assert(SyscallContractCore.DispatchDualTargetCall(ovGrand2, 12UL, grand2DevCap, ov2Vmo, 0xD_0000_0000UL, (ulong)DmaRights.ReadWrite, 0UL, 0UL, 5UL, out _, out _) == KernelStatus.Ok, "Bind ov2Vmo failed");
+
+                using var entered2 = new ManualResetEventSlim(false);
+                using var release2 = new ManualResetEventSlim(false);
+                nint child2Addr = (nint)ovChild2;
+                TaskManager.OnStoppingDrainWindow = () =>
+                {
+                    TaskManager.OnStoppingDrainWindow = null;
+                    entered2.Set();
+                    Assert(release2.Wait(5000), "Overlap test B drain window timed out");
+                };
+
+                Task<bool> faultTask2 = Task.Run(() => TaskManager.SimulateFaultKill((TaskControlBlock*)child2Addr));
+                Assert(entered2.Wait(5000), "Overlap test B did not reach Stopping drain window");
+
+                ulong close2Out0 = 0xCCUL;
+                ulong close2Out1 = 0xDDUL;
+                Task<KernelStatus> closeTask2 = Task.Run(() =>
+                {
+                    KernelStatus st = SyscallContractCore.DispatchDualTargetCall((TaskControlBlock*)supAddr, 3UL, ovChild2Cap, 0UL, 0UL, 0UL, 0UL, 0UL, 6UL, out ulong o0, out ulong o1);
+                    close2Out0 = o0;
+                    close2Out1 = o1;
+                    return st;
+                });
+
+                SpinWait sw2 = default;
+                while (Volatile.Read(ref ovChild2->PendingCloseWaiters) < 2u)
+                {
+                    sw2.SpinOnce();
+                }
+                Assert(!closeTask2.Wait(15), "Overlapping Call 3 with timeout returned prematurely");
+                Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, ovChild2Cap, 0UL, 0UL, 0UL, 0UL, 0UL, 6UL, out _, out _) == KernelStatus.InvalidHandle, "Repeat Call 3 during timeout overlap must return InvalidHandle");
+
+                KernelPlatform.FailNextIommuDomainSync = true;
+                release2.Set();
+                Assert(faultTask2.Wait(5000) && !faultTask2.Result, "Overlap test B fault teardown must report unsynced hardware timeout");
+                Assert(closeTask2.Wait(5000) && closeTask2.Result == KernelStatus.HardwareError && close2Out0 == 0UL && close2Out1 == 0UL, "Overlap test B Call 3 must propagate HardwareError (-12) with zero outputs");
+                Assert(ovChild2->State == TaskState.Free && ovGrand2->State == TaskState.Free, "Overlap test B task slots must be Free after teardown completes");
+                Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, ovChild2Cap, 0UL, 0UL, 0UL, 0UL, 0UL, 7UL, out _, out _) == KernelStatus.InvalidHandle, "Post-timeout repeat Call 3 must return InvalidHandle");
+                Assert(IommuDomainStore.GetDevicePtr(dev2Id)->PermanentlyQuarantined != 0u, "Timeout during overlapping teardown must permanently quarantine device");
+                for (int p = 0; p < ov2Frames.Length; p++)
+                {
+                    Assert(IommuDomainStore.IsFrameQuarantined(ov2Frames[p]), $"Overlapping teardown timeout failed to quarantine DMA backing frame {p}");
+                }
+
+                TaskManager.DestroyHostTask(sup);
+                AuditReport finalAudit = KernelAudit.VerifyAll();
+                Assert(finalAudit.Passed && finalAudit.FrameAccountingDelta == 0UL && finalAudit.IommuFrames == IommuDomainStore.QuarantinedHwFrameCount, "Overlap test B final KernelAudit failed");
+                Assert(PhysicalAllocator.FreeFrameCount + IommuDomainStore.QuarantinedHwFrameCount == baseline, "Overlap test B frame accounting mismatch");
+            }
+            finally
+            {
+                TaskManager.OnStoppingDrainWindow = null;
+                ClearFaultInjectionFlags();
+                IommuDomainStore.ResetAllForTests();
+            }
         }
 
         /// <summary>Resolves a live child <see cref="TaskControlBlock"/> from a parent's Task handle under TaskLock.</summary>

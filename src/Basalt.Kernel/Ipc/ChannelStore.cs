@@ -1930,29 +1930,22 @@ namespace Basalt.Kernel.Ipc
                     {
                         uint childId = qSlot->ObjectId;
                         uint childGen = qSlot->TargetGeneration;
+                        RightsMask childRights = qSlot->Rights;
+                        TaskManager.ClearSlotForLinearMoveLocked(holder, qSlotIdx);
                         if (orphanTaskIds != null &&
                             orphanTaskGens != null &&
-                            (qSlot->Rights & RightsMask.Manage) != 0 &&
+                            (childRights & RightsMask.Manage) != 0 &&
                             childId != 0 &&
                             childId != holder->TaskId)
                         {
-                            bool duplicate = false;
-                            for (int d = 0; d < orphanTaskCount; d++)
-                            {
-                                if (orphanTaskIds[d] == childId && orphanTaskGens[d] == childGen)
-                                {
-                                    duplicate = true;
-                                    break;
-                                }
-                            }
-                            if (!duplicate && orphanTaskCount < maxOrphans)
-                            {
-                                orphanTaskIds[orphanTaskCount] = childId;
-                                orphanTaskGens[orphanTaskCount] = childGen;
-                                orphanTaskCount++;
-                            }
+                            TaskManager.QueueManagedTaskCloseLocked(
+                                childId,
+                                childGen,
+                                orphanTaskIds,
+                                orphanTaskGens,
+                                ref orphanTaskCount,
+                                maxOrphans);
                         }
-                        TaskManager.ClearSlotForLinearMoveLocked(holder, qSlotIdx);
                     }
                 }
             }
