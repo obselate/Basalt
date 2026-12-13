@@ -1462,6 +1462,11 @@ isr_stub_\num:
 _fltused:
     .long 0
 
+.p2align 2
+.global RhpTrapThreads
+RhpTrapThreads:
+    .long 0
+
 .p2align 3
 .global __security_cookie
 __security_cookie:

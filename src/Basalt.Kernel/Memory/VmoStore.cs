@@ -82,6 +82,12 @@ namespace Basalt.Kernel.Memory
         /// <summary>Non-zero when this VMO is kernel-internal (PE sections or thread stacks) without a Ring-3 root handle.</summary>
         internal uint InternalOwned;
 
+        /// <summary>Monotonically incremented generation counter preventing stale RingVmoId aliasing across VMO reuse.</summary>
+        internal uint ObjectGeneration;
+
+        /// <summary>Explicit 8-byte alignment padding.</summary>
+        internal uint GenerationPad;
+
         /// <summary>Physical addresses of up to 8 4 KiB frame-list pages holding 512 backing frame addresses each.</summary>
         internal fixed ulong FrameListPages[8];
     }
@@ -91,7 +97,7 @@ namespace Basalt.Kernel.Memory
     internal unsafe struct VmoTableStorage
     {
         /// <summary>Raw byte backing store for the VMO descriptor array.</summary>
-        internal fixed byte Bytes[256 * 96];
+        internal fixed byte Bytes[256 * 112];
     }
 
     /// <summary>Static storage buffer holding up to 32 <see cref="VmoMappingEntry"/> records per VMO.</summary>
@@ -190,6 +196,19 @@ namespace Basalt.Kernel.Memory
             return vmoId < MaxVmos && GetVmoPtr(vmoId)->Active != 0;
         }
 
+        /// <summary>Returns the current object generation counter of an active VMO while holding VmoLock.</summary>
+        /// <param name="vmoId">Zero-based VMO slot identifier.</param>
+        /// <returns>Non-zero generation counter when active, or 0 otherwise.</returns>
+        internal static uint GetVmoGenerationLocked(uint vmoId)
+        {
+            if (vmoId >= MaxVmos)
+            {
+                return 0u;
+            }
+            VmoObject* vmo = GetVmoPtr(vmoId);
+            return vmo->Active != 0 ? vmo->ObjectGeneration : 0u;
+        }
+
         /// <summary>Reads the backing 4 KiB physical frame address for <paramref name="pageIndex"/> inside <paramref name="vmo"/>.</summary>
         /// <param name="vmo">Active VMO descriptor.</param>
         /// <param name="pageIndex">Zero-based backing page index below <see cref="VmoObject.PageCount"/>.</param>
@@ -236,6 +255,10 @@ namespace Basalt.Kernel.Memory
                     for (int i = 0; i < MaxVmos * sizeof(VmoObject); i++)
                     {
                         s->Bytes[i] = 0;
+                    }
+                    for (uint v = 0; v < MaxVmos; v++)
+                    {
+                        GetVmoPtr(v)->ObjectGeneration = 1u;
                     }
                 }
                 fixed (VmoMappingStorage* s = &Mappings)
@@ -292,7 +315,13 @@ namespace Basalt.Kernel.Memory
             }
 
             VmoObject* vmo = GetVmoPtr((uint)freeId);
+            uint nextGen = vmo->ObjectGeneration + 1u;
+            if (nextGen == 0u)
+            {
+                nextGen = 1u;
+            }
             *vmo = default;
+            vmo->ObjectGeneration = nextGen;
 
             for (uint l = 0; l < listPageCount; l++)
             {
@@ -304,6 +333,8 @@ namespace Basalt.Kernel.Memory
                         PhysicalAllocator.FreeFrame4K(vmo->FrameListPages[k]);
                         vmo->FrameListPages[k] = 0;
                     }
+                    *vmo = default;
+                    vmo->ObjectGeneration = nextGen;
                     return KernelStatus.OutOfMemory;
                 }
                 vmo->FrameListPages[l] = listPhys;
@@ -325,6 +356,7 @@ namespace Basalt.Kernel.Memory
                         PhysicalAllocator.FreeFrame4K(vmo->FrameListPages[l]);
                     }
                     *vmo = default;
+                    vmo->ObjectGeneration = nextGen;
                     return KernelStatus.OutOfMemory;
                 }
                 SetBackingFramePhys(vmo, p, frame);
@@ -791,6 +823,10 @@ namespace Basalt.Kernel.Memory
             {
                 return KernelStatus.WxViolation;
             }
+            if ((prot & ~(MapProt.Read | MapProt.Write | MapProt.Execute)) != 0)
+            {
+                return KernelStatus.InvalidArgument;
+            }
             if (!wantRead && !wantWrite && !wantExec)
             {
                 return KernelStatus.InvalidArgument;
@@ -889,6 +925,10 @@ namespace Basalt.Kernel.Memory
             if (wantWrite && wantExec)
             {
                 return KernelStatus.WxViolation;
+            }
+            if ((prot & ~(MapProt.Read | MapProt.Write | MapProt.Execute)) != 0)
+            {
+                return KernelStatus.InvalidArgument;
             }
             if (!wantRead && !wantWrite && !wantExec)
             {
@@ -1252,6 +1292,11 @@ namespace Basalt.Kernel.Memory
         /// <param name="vmo">Active VMO descriptor whose mappings have already been shot down.</param>
         private static void FreeVmoFramesLocked(VmoObject* vmo)
         {
+            uint nextGen = vmo->ObjectGeneration + 1u;
+            if (nextGen == 0u)
+            {
+                nextGen = 1u;
+            }
             for (uint p = 0; p < vmo->PageCount; p++)
             {
                 ulong frame = GetBackingFramePhys(vmo, p);
@@ -1268,6 +1313,7 @@ namespace Basalt.Kernel.Memory
                 }
             }
             *vmo = default;
+            vmo->ObjectGeneration = nextGen;
         }
 
         /// <summary>Clears mapping and derived handle references belonging to a task while holding TaskLock and VmoLock.</summary>

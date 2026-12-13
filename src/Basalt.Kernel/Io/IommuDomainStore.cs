@@ -1301,32 +1301,77 @@ namespace Basalt.Kernel.Io
                 return;
             }
             DisableIrqEventLocked(ev);
-            ChannelStore.WakeSatisfiedWaitersLocked(nowTsc);
         }
 
-        /// <summary>Quarantines a faulting PCIe endpoint by BDF and returns its owning task ID while holding TaskLock and VmoLock.</summary>
+        /// <summary>Quarantines a faulting PCIe endpoint by BDF and returns its owning task ID and generation while holding TaskLock and VmoLock.</summary>
         /// <param name="segment">PCI segment group.</param>
         /// <param name="bdf">16-bit faulting PCI Bus/Device/Function requester identifier.</param>
         /// <param name="ownerTaskId">Receives the owning one-based task identifier, or 0 if unassigned.</param>
+        /// <param name="ownerTaskGen">Receives the owning task object generation, or 0 if unassigned.</param>
         /// <returns>True when an active owned device matched <paramref name="bdf"/>.</returns>
-        internal static bool QuarantineFaultingDeviceByBdfLocked(ushort segment, ushort bdf, out uint ownerTaskId)
+        internal static bool QuarantineFaultingDeviceByBdfLocked(ushort segment, ushort bdf, out uint ownerTaskId, out uint ownerTaskGen)
         {
             ownerTaskId = 0;
+            ownerTaskGen = 0;
             uint devId = FindDeviceByBdf(segment, bdf);
             if (devId == 0)
             {
                 return false;
             }
             DeviceDescriptor* dev = GetDevicePtr(devId);
-            if (dev == null || dev->Active == 0 || dev->OwnerTaskId == 0)
+            if (dev == null || dev->Active == 0 || dev->OwnerTaskId == 0 || dev->SlptRootPhys == 0)
             {
                 return false;
             }
             ownerTaskId = dev->OwnerTaskId;
+            TaskControlBlock* owner = TaskManager.GetTaskById(ownerTaskId);
+            ownerTaskGen = owner != null ? owner->ObjectGeneration : 0u;
             dev->Quarantined = 1u;
             PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
             KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, 0UL, AgawCode, present: false);
             return true;
+        }
+
+        /// <summary>Immediately revokes all active hardware DMA bindings for a task entering FreezeOnFault while keeping DeviceCap ownership intact for later termination.</summary>
+        /// <param name="taskId">One-based identifier of the task being frozen.</param>
+        /// <returns>Count of active DMA bindings revoked synchronously across all owned devices.</returns>
+        internal static uint RevokeTaskDmaOnFreezeLocked(uint taskId)
+        {
+            uint revokedBindings = 0;
+            for (uint id = 1u; id <= MaxDevices; id++)
+            {
+                DeviceDescriptor* dev = GetDevicePtr(id);
+                if (dev->Active == 0 || dev->OwnerTaskId != taskId)
+                {
+                    continue;
+                }
+                if (dev->BoundVmoCount == 0 && dev->SlptRootPhys == 0)
+                {
+                    continue;
+                }
+
+                PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
+                PciConfig.SetMsixState(dev->EcamPhys, dev->MsixCapOffset, dev->MsiCapOffset, enable: false);
+                KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, 0UL, AgawCode, present: false);
+
+                for (int i = 0; i < MaxDmaBindings; i++)
+                {
+                    DmaBindingEntry* b = GetBindingPtr(i);
+                    if (b->Active != 0 && b->DeviceId == id)
+                    {
+                        b->Active = 0;
+                        revokedBindings++;
+                    }
+                }
+                dev->BoundVmoCount = 0;
+
+                if (dev->SlptRootPhys != 0)
+                {
+                    DestroySlptTree(dev->SlptRootPhys, SlptLevels);
+                    dev->SlptRootPhys = 0;
+                }
+            }
+            return revokedBindings;
         }
 
         /// <summary>Disables DMA, IRQs, BAR mappings, and SLPT frames for <paramref name="dev"/> following strict HW-01 teardown ordering.</summary>
@@ -1339,7 +1384,6 @@ namespace Basalt.Kernel.Io
             PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
             PciConfig.SetMsixState(dev->EcamPhys, dev->MsixCapOffset, dev->MsiCapOffset, enable: false);
 
-            bool disabledAnyIrq = false;
             for (uint q = 1u; q <= MaxIrqEvents; q++)
             {
                 IrqEventEntry* ev = GetIrqEventPtr(q);
@@ -1354,12 +1398,7 @@ namespace Basalt.Kernel.Io
                         }
                     }
                     DisableIrqEventLocked(ev);
-                    disabledAnyIrq = true;
                 }
-            }
-            if (disabledAnyIrq)
-            {
-                ChannelStore.WakeSatisfiedWaitersLocked(0UL);
             }
 
             KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, 0UL, AgawCode, present: false);

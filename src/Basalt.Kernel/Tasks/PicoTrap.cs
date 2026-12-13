@@ -212,6 +212,40 @@ namespace Basalt.Kernel.Tasks
             ulong trapFrameVaddr,
             SyscallFrame* frame)
         {
+            ulong localEpoch = 0UL;
+            ulong localFramePhys = 0UL;
+            ulong localStackPage = 0UL;
+            return TryReflectSyscallCached(
+                taskFlags,
+                taskPml4Phys,
+                trapHandlerRip,
+                trapFrameVaddr,
+                frame,
+                ref localEpoch,
+                ref localFramePhys,
+                ref localStackPage);
+        }
+
+        /// <summary>Reflects a non-trampoline Pico-process SYSCALL using epoch-validated PTE caching while holding VmoLock.</summary>
+        /// <param name="taskFlags">Calling task flags.</param>
+        /// <param name="taskPml4Phys">Physical address of the calling task PML4.</param>
+        /// <param name="trapHandlerRip">Registered Ring-3 trap handler RIP.</param>
+        /// <param name="trapFrameVaddr">Registered Ring-3 <see cref="PicoTrapFrame"/> virtual address.</param>
+        /// <param name="frame">Active kernel <see cref="SyscallFrame"/> redirected to the handler on success.</param>
+        /// <param name="cachedEpoch">Per-thread cached <see cref="PageTables.MutationEpoch"/>.</param>
+        /// <param name="cachedFramePhys">Per-thread cached physical address of <see cref="PicoTrapFrame"/>.</param>
+        /// <param name="cachedStackPage">Per-thread cached verified writable handler stack page index.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> when reflected, or a negative status code written into <see cref="SyscallFrame.ReturnStatus"/>.</returns>
+        internal static KernelStatus TryReflectSyscallCached(
+            TaskFlags taskFlags,
+            ulong taskPml4Phys,
+            ulong trapHandlerRip,
+            ulong trapFrameVaddr,
+            SyscallFrame* frame,
+            ref ulong cachedEpoch,
+            ref ulong cachedFramePhys,
+            ref ulong cachedStackPage)
+        {
             if (frame == null)
             {
                 return KernelStatus.InvalidArgument;
@@ -225,27 +259,40 @@ namespace Basalt.Kernel.Tasks
                 return KernelStatus.InvalidSyscallOrigin;
             }
 
-            ulong frameSize = (ulong)sizeof(PicoTrapFrame);
-            if (trapHandlerRip < PageTables.UserVirtMin ||
-                trapHandlerRip >= VmoStore.UserMapMax ||
-                !PageTables.IsUserExecutableAddress(taskPml4Phys, trapHandlerRip))
+            ulong currentEpoch = PageTables.MutationEpoch;
+            ulong framePhys;
+            bool cacheHit = cachedEpoch != 0UL && cachedEpoch == currentEpoch && cachedFramePhys != 0UL;
+            if (cacheHit)
             {
-                frame->ReturnStatus = (long)KernelStatus.Revoked;
-                return KernelStatus.Revoked;
+                framePhys = cachedFramePhys;
+            }
+            else
+            {
+                ulong frameSize = (ulong)sizeof(PicoTrapFrame);
+                if (trapHandlerRip < PageTables.UserVirtMin ||
+                    trapHandlerRip >= VmoStore.UserMapMax ||
+                    !PageTables.IsUserExecutableAddress(taskPml4Phys, trapHandlerRip))
+                {
+                    cachedEpoch = 0UL;
+                    frame->ReturnStatus = (long)KernelStatus.Revoked;
+                    return KernelStatus.Revoked;
+                }
+
+                if ((trapFrameVaddr & 7UL) != 0UL ||
+                    trapFrameVaddr < PageTables.UserVirtMin ||
+                    trapFrameVaddr > VmoStore.UserMapMax - frameSize ||
+                    ((trapFrameVaddr & (PageTables.Page4K - 1UL)) + frameSize) > PageTables.Page4K ||
+                    !PageTables.TryLookupUserPte(taskPml4Phys, trapFrameVaddr, out ulong leafPte) ||
+                    (leafPte & (PageTables.PteWrite | PageTables.PteNx)) != (PageTables.PteWrite | PageTables.PteNx))
+                {
+                    cachedEpoch = 0UL;
+                    frame->ReturnStatus = (long)KernelStatus.Revoked;
+                    return KernelStatus.Revoked;
+                }
+
+                framePhys = (leafPte & PageTables.AddrMask) + (trapFrameVaddr & (PageTables.Page4K - 1UL));
             }
 
-            if ((trapFrameVaddr & 7UL) != 0UL ||
-                trapFrameVaddr < PageTables.UserVirtMin ||
-                trapFrameVaddr > VmoStore.UserMapMax - frameSize ||
-                ((trapFrameVaddr & (PageTables.Page4K - 1UL)) + frameSize) > PageTables.Page4K ||
-                !PageTables.TryLookupUserPte(taskPml4Phys, trapFrameVaddr, out ulong leafPte) ||
-                (leafPte & (PageTables.PteWrite | PageTables.PteNx)) != (PageTables.PteWrite | PageTables.PteNx))
-            {
-                frame->ReturnStatus = (long)KernelStatus.Revoked;
-                return KernelStatus.Revoked;
-            }
-
-            ulong framePhys = (leafPte & PageTables.AddrMask) + (trapFrameVaddr & (PageTables.Page4K - 1UL));
             PicoTrapFrame* tf = (PicoTrapFrame*)KernelPlatform.PhysToVirt(framePhys);
             if (tf->ActiveFlag != 0u)
             {
@@ -258,12 +305,25 @@ namespace Basalt.Kernel.Tasks
             ulong alignMask = configuredRsp != 0UL ? 0xFUL : 7UL;
             if ((candidateRsp & alignMask) != 0UL ||
                 candidateRsp < PageTables.UserVirtMin + 64UL ||
-                candidateRsp >= VmoStore.SystemUserMapMax ||
-                !PageTables.IsUserWritableAddress(taskPml4Phys, candidateRsp - 8UL) ||
-                !PageTables.IsUserWritableAddress(taskPml4Phys, candidateRsp - 64UL))
+                candidateRsp >= VmoStore.SystemUserMapMax)
             {
                 frame->ReturnStatus = (long)KernelStatus.InvalidArgument;
                 return KernelStatus.InvalidArgument;
+            }
+
+            ulong pageTop = (candidateRsp - 8UL) >> 12;
+            ulong pageLow = (candidateRsp - 64UL) >> 12;
+            if (!(cacheHit && pageTop == cachedStackPage && pageLow == cachedStackPage))
+            {
+                if (!PageTables.IsUserWritableAddress(taskPml4Phys, candidateRsp - 8UL) ||
+                    (pageLow != pageTop && !PageTables.IsUserWritableAddress(taskPml4Phys, candidateRsp - 64UL)))
+                {
+                    frame->ReturnStatus = (long)KernelStatus.InvalidArgument;
+                    return KernelStatus.InvalidArgument;
+                }
+                cachedFramePhys = framePhys;
+                cachedStackPage = pageTop == pageLow ? pageTop : 0UL;
+                cachedEpoch = currentEpoch;
             }
 
             ulong sanitizedGuestRflags = (frame->UserRflags & SanitizedRflagsMask) | InitialUserRflags;

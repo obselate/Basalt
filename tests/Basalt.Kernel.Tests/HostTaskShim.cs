@@ -259,17 +259,20 @@ namespace Basalt.Kernel.Tasks
                     IommuDomainStore.OnTaskDestroyedLocked(id);
                     VmoStore.DestroyOwnedByTaskLocked(id);
                     VmoStore.RemoveTaskReferencesLocked(id);
+
+                    CapabilitySlot* slots = (CapabilitySlot*)task->HandleSlots;
+                    for (uint s = 0; s < MaxHandlesPerTask; s++)
+                    {
+                        if (slots[s].Kind != ObjectKind.None)
+                        {
+                            InvalidateHandleSlotLocked(task, s);
+                        }
+                    }
+
                     IrqSpinLock.Release(vlk, vTok);
                 }
 
-                CapabilitySlot* slots = (CapabilitySlot*)task->HandleSlots;
-                for (uint s = 0; s < MaxHandlesPerTask; s++)
-                {
-                    if (slots[s].Kind != ObjectKind.None)
-                    {
-                        InvalidateHandleSlotLocked(task, s);
-                    }
-                }
+                ChannelStore.WakeSatisfiedWaitersLocked(0UL);
 
                 if (task->Pml4Physical != 0)
                 {
@@ -436,11 +439,28 @@ namespace Basalt.Kernel.Tasks
         internal static void InvalidateHandleSlot(TaskControlBlock* task, uint slotIndex)
         {
             fixed (TicketSpinLock* tlk = &TaskLock)
+            fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
                 InvalidateHandleSlotLocked(task, slotIndex);
+                IrqSpinLock.Release(vlk, vTok);
+                ChannelStore.WakeSatisfiedWaitersLocked(0UL);
                 IrqSpinLock.Release(tlk, tok);
             }
+        }
+
+        /// <summary>Validates a packed 64-bit handle of any object kind against <paramref name="task"/> while holding <see cref="TaskLock"/>.</summary>
+        /// <param name="task">Task presenting the handle.</param>
+        /// <param name="handle">Packed 64-bit capability handle.</param>
+        /// <param name="outSlot">Receives the validated slot pointer.</param>
+        /// <returns>True when the handle matches an active slot.</returns>
+        internal static bool TryResolveAnyHandleLocked(
+            TaskControlBlock* task,
+            ulong handle,
+            out CapabilitySlot* outSlot)
+        {
+            return CapabilityTableOps.TryResolveAnySlot((CapabilitySlot*)task->HandleSlots, MaxHandlesPerTask, handle, out outSlot);
         }
 
         /// <summary>Clears a capability slot during a linear HandleTransfer move without closing the transferred kernel object.</summary>

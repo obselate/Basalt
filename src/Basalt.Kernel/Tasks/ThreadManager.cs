@@ -105,6 +105,15 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Registered Ring-3 <see cref="PicoTrapFrame"/> virtual address configured via Call 11, or 0 when unregistered.</summary>
         internal ulong PicoTrapFrameVaddr;
 
+        /// <summary>Cached <see cref="PageTables.MutationEpoch"/> validating <see cref="CachedPicoFramePhys"/> and <see cref="CachedPicoStackPage"/>.</summary>
+        internal ulong CachedPicoEpoch;
+
+        /// <summary>Cached physical address of <see cref="PicoTrapFrame"/> validated under <see cref="CachedPicoEpoch"/>.</summary>
+        internal ulong CachedPicoFramePhys;
+
+        /// <summary>Cached user-writable 4 KiB page index of the Pico handler stack validated under <see cref="CachedPicoEpoch"/>.</summary>
+        internal ulong CachedPicoStackPage;
+
         /// <summary>Full 22-qword saved architectural TrapFrame restored by <c>AsmDispatchThread</c>.</summary>
         internal TrapFrame Context;
     }
@@ -114,7 +123,7 @@ namespace Basalt.Kernel.Tasks
     internal unsafe struct ThreadTableStorage
     {
         /// <summary>Raw byte backing store sized for 128 thread control blocks.</summary>
-        internal fixed byte Bytes[128 * 320];
+        internal fixed byte Bytes[128 * 352];
     }
 
     /// <summary>Manages preemptive Ring-3 threads with IF=1, XSAVEOPT/FSGSBASE preservation, guard-paged internal stacks, and thread reaping.</summary>
@@ -214,8 +223,10 @@ namespace Basalt.Kernel.Tasks
 
         /// <summary>Transitions all non-free threads belonging to <paramref name="taskId"/> to Frozen and cancels pending waits while holding TaskLock.</summary>
         /// <param name="taskId">One-based owning task identifier.</param>
-        internal static void FreezeTaskThreadsLocked(uint taskId)
+        /// <returns>Exact count of threads transitioned to or verified in Frozen state.</returns>
+        internal static uint FreezeTaskThreadsLocked(uint taskId)
         {
+            uint count = 0;
             for (int i = 0; i < MaxThreads; i++)
             {
                 ThreadControlBlock* th = GetThreadSlot(i);
@@ -223,8 +234,10 @@ namespace Basalt.Kernel.Tasks
                 {
                     ChannelStore.CancelThreadWaitLocked(th->ThreadId);
                     th->State = ThreadState.Frozen;
+                    count++;
                 }
             }
+            return count;
         }
 
         /// <summary>Counts all 4 KiB XSAVE physical frames currently owned by live threads while holding TaskLock.</summary>
@@ -407,9 +420,10 @@ namespace Basalt.Kernel.Tasks
             thread->StackVmoId = NoStackVmo;
         }
 
-        /// <summary>Reclaims XSAVE and stack VMO frames for an exited thread and reaps its slot immediately if no open Thread handles remain.</summary>
-        /// <param name="thread">Thread that just exited cleanly or parked on yield.</param>
-        internal static void FinalizeExitedThread(ThreadControlBlock* thread)
+        /// <summary>Marks <paramref name="thread"/> Exited, frees XSAVE and stack VMO frames, wakes thread waiters, and reaps immediately when unreferenced.</summary>
+        /// <param name="thread">Thread that just unwound cleanly from <see cref="RunThread(ThreadControlBlock*, out uint)"/>.</param>
+        /// <param name="expectedGeneration">Captured object generation preventing ABA corruption if destroyed concurrently.</param>
+        internal static void FinalizeExitedThread(ThreadControlBlock* thread, uint expectedGeneration)
         {
             if (thread == null)
             {
@@ -419,10 +433,14 @@ namespace Basalt.Kernel.Tasks
             fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
             {
                 SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                bool didExit = false;
                 SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
 
-                if (thread->State == ThreadState.Exited)
+                if (thread->State != ThreadState.Free &&
+                    (expectedGeneration == 0u || thread->ObjectGeneration == expectedGeneration))
                 {
+                    uint tid = thread->ThreadId;
+                    thread->State = ThreadState.Exited;
                     if (thread->XsaveAreaPhys != 0)
                     {
                         PhysicalAllocator.FreeFrame4K(thread->XsaveAreaPhys);
@@ -434,13 +452,19 @@ namespace Basalt.Kernel.Tasks
                         thread->StackVmoId = NoStackVmo;
                         VmoStore.DestroyVmoByIdLocked(vmoId);
                     }
+                    ChannelStore.CancelThreadWaitLocked(tid);
                     if (thread->HandleRefCount == 0u)
                     {
                         ReapThreadSlotLocked(thread);
                     }
+                    didExit = true;
                 }
 
                 IrqSpinLock.Release(vlk, vTok);
+                if (didExit)
+                {
+                    ChannelStore.WakeSatisfiedWaitersLocked(CpuNative.Rdtsc());
+                }
                 IrqSpinLock.Release(tlk, tTok);
             }
         }
@@ -686,6 +710,16 @@ namespace Basalt.Kernel.Tasks
         /// <returns>A <see cref="ThreadRunOutcome"/> describing why execution returned to the kernel scheduler.</returns>
         internal static ThreadRunOutcome RunThread(ThreadControlBlock* thread)
         {
+            return RunThread(thread, out _);
+        }
+
+        /// <summary>Dispatches <paramref name="thread"/> into Ring 3 on the current processor and returns its captured generation counter.</summary>
+        /// <param name="thread">The ready thread to execute.</param>
+        /// <param name="executedGeneration">Receives the thread's <see cref="ThreadControlBlock.ObjectGeneration"/> captured under TaskLock.</param>
+        /// <returns>A <see cref="ThreadRunOutcome"/> describing why execution returned to the kernel scheduler.</returns>
+        internal static ThreadRunOutcome RunThread(ThreadControlBlock* thread, out uint executedGeneration)
+        {
+            executedGeneration = 0u;
             CpuLocalData* cpu = CpuLocal.Current();
             ulong cpuBit = 1UL << (int)cpu->CpuId;
             TaskControlBlock* task;
@@ -709,6 +743,7 @@ namespace Basalt.Kernel.Tasks
                     return rejected;
                 }
 
+                executedGeneration = thread->ObjectGeneration;
                 KernelPlatform.AtomicOrU64(&task->ActiveCpuMask, cpuBit);
                 task->State = TaskState.Running;
                 thread->State = ThreadState.Running;
@@ -799,6 +834,7 @@ namespace Basalt.Kernel.Tasks
             ulong faultAddr = localFrame.Vector == 14UL ? CpuNative.ReadCr2() : 0UL;
             uint faultingThreadId = thread->ThreadId;
             bool freeze = (task->Flags & TaskFlags.FreezeOnFault) != 0;
+            uint expectedTaskGen = task->ObjectGeneration;
             FaultRecord localFault = new FaultRecord
             {
                 FaultingTask = task->TaskId,
@@ -816,7 +852,7 @@ namespace Basalt.Kernel.Tasks
             ulong cpuBit = 1UL << (int)cpu->CpuId;
             KernelPlatform.AtomicAndU64(&task->ActiveCpuMask, ~cpuBit);
 
-            TaskManager.StopOrFreezeTask(task, freeze, &localFrame, faultingThreadId, in localFault);
+            TaskManager.StopOrFreezeTask(task, expectedTaskGen, freeze, &localFrame, faultingThreadId, in localFault);
 
             ThreadRunOutcome outcome = freeze ? ThreadRunOutcome.FrozenOnFault : ThreadRunOutcome.KilledOnFault;
             CpuNative.ReturnToCpuScheduler((int)outcome, PageTables.Pml4Physical);
@@ -867,6 +903,9 @@ namespace Basalt.Kernel.Tasks
                     {
                         thread->PicoTrapHandlerRip = trapHandlerRip;
                         thread->PicoTrapFrameVaddr = trapFrameVaddr;
+                        thread->CachedPicoEpoch = 0UL;
+                        thread->CachedPicoFramePhys = 0UL;
+                        thread->CachedPicoStackPage = 0UL;
                     }
                 }
 

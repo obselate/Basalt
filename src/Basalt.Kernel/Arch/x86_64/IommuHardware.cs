@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Capabilities;
 using Basalt.Kernel.Io;
+using Basalt.Kernel.Ipc;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
 using Basalt.Kernel.Sync;
@@ -575,6 +576,10 @@ namespace Basalt.Kernel.Arch.X86_64
                 if (unit->Active != 0 && IommuDomainStore.BackendKind == IommuBackendKind.IntelVtd)
                 {
                     WriteVtdContextEntryAndFlushLocked(unit, bdf, domainId, slptRootPhys, agawCode, present);
+                    if (!present)
+                    {
+                        ClearVtdFaultRecordsForBdfLocked(unit, bdf);
+                    }
                 }
                 IrqSpinLock.Release(lk, tok);
             }
@@ -790,14 +795,19 @@ namespace Basalt.Kernel.Arch.X86_64
                 }
 
                 uint ownerTaskId = 0;
+                uint ownerTaskGen = 0;
                 bool foundOwner;
                 fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
                 fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
                 {
                     SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
                     SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
-                    foundOwner = IommuDomainStore.QuarantineFaultingDeviceByBdfLocked(rec.Segment, rec.SourceBdf, out ownerTaskId);
+                    foundOwner = IommuDomainStore.QuarantineFaultingDeviceByBdfLocked(rec.Segment, rec.SourceBdf, out ownerTaskId, out ownerTaskGen);
                     IrqSpinLock.Release(vlk, vTok);
+                    if (foundOwner)
+                    {
+                        ChannelStore.WakeSatisfiedWaitersLocked(CpuNative.Rdtsc());
+                    }
                     IrqSpinLock.Release(tlk, tTok);
                 }
 
@@ -822,7 +832,7 @@ namespace Basalt.Kernel.Arch.X86_64
                     FaultAddress = rec.FaultIova,
                     FrozenStateHandle = 0
                 };
-                TaskManager.StopOrFreezeTask(owner, freeze, faultFrame: null, faultingThreadId: 0u, in faultRec);
+                TaskManager.StopOrFreezeTask(owner, ownerTaskGen, freeze, faultFrame: null, faultingThreadId: 0u, in faultRec);
             }
         }
 
@@ -1020,6 +1030,59 @@ namespace Basalt.Kernel.Arch.X86_64
         {
             EnqueueVtdQiDescriptor(unit, 0x04UL, 0UL);
             return CommitAndWaitVtdQi(unit);
+        }
+
+        /// <summary>Clears residual hardware VT-d fault records and queued software fault notifications for <paramref name="bdf"/> during domain teardown.</summary>
+        /// <param name="unit">Target VT-d hardware unit.</param>
+        /// <param name="bdf">16-bit PCI Bus/Device/Function requester identifier being torn down.</param>
+        private static void ClearVtdFaultRecordsForBdfLocked(HardwareIommuUnitState* unit, ushort bdf)
+        {
+            ulong mmio = unit->MmioBasePhys;
+            bool clearedAny = false;
+            for (uint i = 0; i < unit->FaultRegCount; i++)
+            {
+                ulong frcdAddr = mmio + unit->FaultRegOffset + ((ulong)i * 16UL);
+                ulong high = KernelPlatform.ReadMmioU64(frcdAddr + 8UL);
+                if ((high & (1UL << 63)) != 0UL && (ushort)(high & 0xFFFFUL) == bdf)
+                {
+                    KernelPlatform.WriteMmioU32(frcdAddr + 12UL, 1u << 31);
+                    clearedAny = true;
+                }
+            }
+            if (clearedAny)
+            {
+                KernelPlatform.WriteMmioU32(mmio + VtdRegFsts, 0x7Du);
+            }
+
+            if (_faultCount > 0u)
+            {
+                PendingIommuFault* kept = stackalloc PendingIommuFault[MaxPendingFaults];
+                uint keptCount = 0u;
+                for (uint i = 0; i < _faultCount; i++)
+                {
+                    uint idx = (_faultHead + i) & (MaxPendingFaults - 1u);
+                    PendingIommuFault* cur = GetPendingFaultPtr(idx);
+                    if (cur->Segment == unit->Segment && cur->SourceBdf == bdf)
+                    {
+                        continue;
+                    }
+                    kept[keptCount++] = *cur;
+                }
+                for (uint i = 0; i < keptCount; i++)
+                {
+                    *GetPendingFaultPtr(i) = kept[i];
+                }
+                _faultHead = 0u;
+                _faultTail = keptCount & (MaxPendingFaults - 1u);
+                _faultCount = keptCount;
+                if (_faultCount == 0u)
+                {
+                    fixed (uint* hp = &HasPendingFaults)
+                    {
+                        CpuNative.VolatileWriteU32(hp, 0u);
+                    }
+                }
+            }
         }
 
         /// <summary>Clears any pre-existing firmware fault status or fault recording entries before unmasking fault interrupts.</summary>

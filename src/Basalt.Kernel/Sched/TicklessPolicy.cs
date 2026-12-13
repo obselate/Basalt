@@ -222,6 +222,19 @@ namespace Basalt.Kernel.Sched
             return false;
         }
 
+        /// <summary>Reads the queued runnable thread count on <paramref name="cpuId"/> lock-free using an acquire load.</summary>
+        /// <param name="cpuId">Zero-based logical processor index.</param>
+        /// <returns>Approximate queued thread count on <paramref name="cpuId"/>.</returns>
+        internal static uint PeekRunnableCount(uint cpuId)
+        {
+            if (cpuId >= MaxCpus)
+            {
+                return 0;
+            }
+            CoreRunQueue* q = GetQueuePtr(cpuId);
+            return KernelPlatform.AtomicLoadAcquireU32(&q->Count);
+        }
+
         /// <summary>Returns the current queued runnable thread count on <paramref name="cpuId"/>.</summary>
         /// <param name="cpuId">Zero-based logical processor index.</param>
         /// <returns>Number of queued threads on <paramref name="cpuId"/>.</returns>

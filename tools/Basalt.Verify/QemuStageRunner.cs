@@ -12,11 +12,11 @@ namespace Basalt.Verify
         /// <summary>Higher-half Ring-0 direct map base verified on RIP, RSP, and GS_BASE.</summary>
         private const ulong HigherHalfBase = 0xFFFF_8000_0000_0000UL;
 
-        /// <summary>Executes one verification mode (stage1, stage2, stage3a, stage3b, stage4, stage5, or boot) against the immutable BOOTX64.EFI binary.</summary>
+        /// <summary>Executes one verification mode (stage1, stage2, stage3a, stage3b, stage4, stage5, stage6, or boot) against the immutable BOOTX64.EFI binary.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="imageBuilderDll">Compiled Basalt.ImageBuilder.dll path.</param>
         /// <param name="bootEfi">Immutable BOOTX64.EFI path.</param>
-        /// <param name="runMode">Target mode (stage1, stage2, stage3a, stage3b, stage4, stage5, or boot).</param>
+        /// <param name="runMode">Target mode (stage1, stage2, stage3a, stage3b, stage4, stage5, stage6, or boot).</param>
         /// <param name="expectedSeed">Expected 64-bit deterministic seed reported by boot/config.</param>
         /// <param name="seedHex">Hexadecimal 64-bit seed string.</param>
         /// <param name="expectedSha256">Expected immutable SHA-256 digest of BOOTX64.EFI.</param>
@@ -37,6 +37,7 @@ namespace Basalt.Verify
                 "stage3b" => $"mode=verify stage=3b seed={seedHex}",
                 "stage4" => $"mode=verify stage=4 seed={seedHex}",
                 "stage5" => $"mode=verify stage=5 seed={seedHex}",
+                "stage6" => $"mode=verify stage=6 seed={seedHex}",
                 "boot" => $"mode=boot boot_smoke=1 seed={seedHex}",
                 _ => throw new InvalidOperationException($"Unsupported run mode {runMode}")
             };
@@ -68,6 +69,16 @@ namespace Basalt.Verify
                 return;
             }
 
+            if (runMode == "stage6")
+            {
+                string stage6Serial = LaunchQemuAndReadSerial(repoRoot, "stage6", attachNvme: true, enableVtd: true, timeoutMs: 60000);
+                List<TelemetryEvent> stage6Events = TelemetryParser.Parse(stage6Serial);
+                AssertCommonStage1Events(stage6Events, "stage6");
+                AssertStage6Events(stage6Events, expectedSeed);
+                Console.WriteLine($"[VERIFY] QEMU mode=stage6 ok ({stage6Events.Count} @EVENT records verified, exit=33)");
+                return;
+            }
+
             string serialOutput = LaunchQemuAndReadSerial(repoRoot, runMode, attachNvme: false, enableVtd: false);
             List<TelemetryEvent> events = TelemetryParser.Parse(serialOutput);
             AssertCommonStage1Events(events, runMode);
@@ -81,8 +92,9 @@ namespace Basalt.Verify
         /// <param name="runMode">Mode label for log file naming.</param>
         /// <param name="attachNvme">True to attach a dedicated 16 MiB raw NVMe namespace with serial=deadbeef.</param>
         /// <param name="enableVtd">True to enable q35 split irqchip and intel-iommu with intremap, caching-mode, and EIM.</param>
+        /// <param name="timeoutMs">Maximum wall-clock milliseconds allowed before killing QEMU.</param>
         /// <returns>Complete captured COM1 serial output.</returns>
-        private static string LaunchQemuAndReadSerial(string repoRoot, string runMode, bool attachNvme, bool enableVtd)
+        private static string LaunchQemuAndReadSerial(string repoRoot, string runMode, bool attachNvme, bool enableVtd, int timeoutMs = 20000)
         {
             string espImg = Path.Combine(repoRoot, "artifacts", "basalt-esp.img");
             string nvmeImg = Path.Combine(repoRoot, "artifacts", "basalt-nvme.img");
@@ -134,7 +146,7 @@ namespace Basalt.Verify
             if (attachNvme)
             {
                 qemuArgs.AddRange([
-                    "-drive", $"if=none,id=nvmedisk,format=raw,aio=threads,file={nvmeImg}",
+                    "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
                     "-device", "nvme,drive=nvmedisk,serial=deadbeef"
                 ]);
             }
@@ -170,7 +182,7 @@ namespace Basalt.Verify
             proc.BeginOutputReadLine();
             proc.BeginErrorReadLine();
 
-            if (!proc.WaitForExit(20000))
+            if (!proc.WaitForExit(timeoutMs))
             {
                 proc.Kill(entireProcessTree: true);
                 if (File.Exists(serialLog))
@@ -178,7 +190,7 @@ namespace Basalt.Verify
                     Console.Error.WriteLine(File.ReadAllText(serialLog));
                 }
                 Console.Error.WriteLine(stderrBuf.ToString());
-                throw new InvalidOperationException($"QEMU {runMode} timed out after 20s");
+                throw new InvalidOperationException($"QEMU {runMode} timed out after {timeoutMs / 1000}s");
             }
 
             proc.WaitForExit();
@@ -292,7 +304,8 @@ namespace Basalt.Verify
                     TelemetryParser.Find(events, "stage3a", "complete") != null ||
                     TelemetryParser.Find(events, "stage3b", "complete") != null ||
                     TelemetryParser.Find(events, "stage4", "complete") != null ||
-                    TelemetryParser.Find(events, "stage5", "complete") != null)
+                    TelemetryParser.Find(events, "stage5", "complete") != null ||
+                    TelemetryParser.Find(events, "stage6", "complete") != null)
                 {
                     throw new InvalidOperationException("Boot mode unexpectedly executed verification stages");
                 }
@@ -596,6 +609,94 @@ namespace Basalt.Verify
             }
             AssertAuditEvent(TelemetryParser.RequirePass(events, "stage5", "audit"), expectTasksZero: true, expectVmosZero: true, expectLiveNonZero: false);
             TelemetryParser.RequirePass(events, "stage5", "complete");
+        }
+
+        /// <summary>Asserts Stage 6 chaos qualification, 10M ABI fuzzing, 1,000x mid-DMA kills, FreezeOnFault inspector, and frozen latency budgets.</summary>
+        /// <param name="events">Parsed telemetry events from stage6 QEMU boot.</param>
+        /// <param name="expectedSeed">Expected 64-bit deterministic seed.</param>
+        private static void AssertStage6Events(List<TelemetryEvent> events, ulong expectedSeed)
+        {
+            TelemetryEvent cfg = TelemetryParser.RequirePass(events, "boot", "config");
+            if (cfg.GetUInt64("seed") != expectedSeed || cfg.GetString("mode") != "verify" || cfg.GetUInt64("stage_req") != 6)
+            {
+                throw new InvalidOperationException("Stage 6 boot/config telemetry mismatch");
+            }
+            AssertSmpBringUpEvents(events, "stage6");
+
+            TelemetryEvent initEv = TelemetryParser.RequirePass(events, "iommu", "init");
+            if (initEv.GetUInt64("active") != 1 ||
+                initEv.GetString("kind") != "vtd" ||
+                initEv.GetUInt64("intremap") != 1 ||
+                initEv.GetUInt64("dmar") == 0 ||
+                initEv.GetUInt64("devices") == 0 ||
+                initEv.GetUInt64("iommu_frames") == 0)
+            {
+                throw new InvalidOperationException("Stage 6 VT-d iommu/init telemetry mismatch");
+            }
+
+            TelemetryEvent fuzz = TelemetryParser.RequirePass(events, "stage6", "adversarial_abi_fuzz");
+            if (fuzz.GetUInt64("total_calls") != 10_000_000UL ||
+                fuzz.GetUInt64("calls_covered") != 15UL ||
+                fuzz.GetUInt64("min_per_call") == 0UL ||
+                fuzz.GetUInt64("child_faults") < 16UL ||
+                fuzz.GetUInt64("unexpected_ok") != 0UL ||
+                fuzz.GetUInt64("ring0_panics") != 0UL ||
+                fuzz.GetUInt64("leaked") != 0UL)
+            {
+                throw new InvalidOperationException("Stage 6 adversarial_abi_fuzz telemetry mismatch");
+            }
+
+            TelemetryEvent chaos = TelemetryParser.RequirePass(events, "stage6", "mid_dma_chaos_1000");
+            if (chaos.GetUInt64("kills") != 1000UL ||
+                chaos.GetUInt64("restarts") != 1000UL ||
+                chaos.GetUInt64("io_queues") != 2UL ||
+                chaos.GetUInt64("corruptions") != 0UL ||
+                chaos.GetUInt64("canary_intact") != 1UL ||
+                chaos.GetUInt64("readback_ok") != 1UL ||
+                chaos.GetUInt64("frame_delta") != 0UL ||
+                chaos.GetUInt64("leaked") != 0UL)
+            {
+                throw new InvalidOperationException("Stage 6 mid_dma_chaos_1000 telemetry mismatch");
+            }
+
+            AssertAuditEvent(TelemetryParser.RequirePass(events, "stage6", "audit_live"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+            TelemetryEvent freeze = TelemetryParser.RequirePass(events, "stage6", "freeze_on_fault_inspector");
+            if (freeze.GetUInt64("threads_halted") != 4UL ||
+                freeze.GetUInt64("rip_match") != 1UL ||
+                freeze.GetUInt64("gpr_match") != 1UL ||
+                freeze.GetUInt64("vmo_match") != 1UL ||
+                freeze.GetUInt64("dma_revoked") != 1UL ||
+                freeze.GetUInt64("leaked") != 0UL)
+            {
+                throw new InvalidOperationException("Stage 6 freeze_on_fault_inspector telemetry mismatch");
+            }
+
+            TelemetryEvent lat = TelemetryParser.RequirePass(events, "stage6", "abi_freeze_latency");
+            ulong ipcCycles = lat.GetUInt64("ipc_cycles");
+            ulong picoCycles = lat.GetUInt64("pico_cycles");
+            if (lat.GetUInt64("abi_calls") != 15UL ||
+                lat.GetUInt64("ipc_hops") != 20_000UL ||
+                lat.GetUInt64("pico_bounces") != 1000UL ||
+                ipcCycles == 0UL ||
+                picoCycles == 0UL ||
+                lat.GetUInt64("leaked") != 0UL)
+            {
+                throw new InvalidOperationException("Stage 6 abi_freeze_latency telemetry mismatch");
+            }
+            if (ProcessRunner.CanAccessKvm())
+            {
+                if (ipcCycles > 1500UL)
+                {
+                    throw new InvalidOperationException($"Stage 6 cross-SIP IPC latency {ipcCycles} cycles exceeds frozen budget of 1500 cycles");
+                }
+                if (picoCycles > 400UL)
+                {
+                    throw new InvalidOperationException($"Stage 6 Pico syscall bounce latency {picoCycles} cycles exceeds frozen budget of 400 cycles");
+                }
+            }
+
+            AssertAuditEvent(TelemetryParser.RequirePass(events, "stage6", "audit"), expectTasksZero: true, expectVmosZero: true, expectLiveNonZero: false);
+            TelemetryParser.RequirePass(events, "stage6", "complete");
         }
 
         /// <summary>Asserts ACPI MADT, Local APIC timer calibration, and 4-core SMP online events.</summary>

@@ -34,6 +34,15 @@ public shared class SipAbi {
     /// Capability right bit permitting virtual mapping.
     public const RightsMap uint64 = 8UL
 
+    /// Capability right bit permitting attenuated grant derivation.
+    public const RightsGrant uint64 = 16UL
+
+    /// Capability right bit permitting linear IPC handle transfer.
+    public const RightsTransfer uint64 = 32UL
+
+    /// Capability right bit permitting authoritative revocation and administration.
+    public const RightsManage uint64 = 64UL
+
     /// TaskFlags bit suspending a task on fault for inspection.
     public const TaskFlagFreezeOnFault uint64 = 1UL
 
@@ -64,6 +73,7 @@ public shared class SipAbi {
     /// @param out1 Receives secondary output value from R8.
     /// @returns Signed KernelStatus code returned in RAX.
     @DllImport("sip_abi", EntryPoint: "SipSyscall6")
+    @SuppressGCTransition
     public func Syscall6(
         callId uint64,
         arg0 uint64,
@@ -76,52 +86,74 @@ public shared class SipAbi {
         out out1 uint64
     ) int64;
 
+    /// Invokes Call 5 RingSignal directly through the sealed trampoline without multi-argument stack marshaling.
+    /// @param endpointHandle Sender channel endpoint handle.
+    /// @returns Signed KernelStatus code returned in RAX.
+    @DllImport("sip_abi", EntryPoint: "SipFastRingSignal")
+    @SuppressGCTransition
+    public func FastRingSignal(endpointHandle uint64) int64;
+
+    /// Invokes Call 9 non-blocking inline single-channel WaitSetWait directly through the sealed trampoline.
+    /// @param endpointHandle Channel endpoint handle to poll.
+    /// @returns Signed KernelStatus code returned in RAX.
+    @DllImport("sip_abi", EntryPoint: "SipFastChannelPoll")
+    @SuppressGCTransition
+    public func FastChannelPoll(endpointHandle uint64) int64;
+
     /// Performs a volatile 64-bit load from a mapped VMO virtual address.
     /// @param addr 8-byte-aligned Ring-3 virtual address.
     /// @returns The 64-bit value loaded from memory.
     @DllImport("sip_abi", EntryPoint: "SipVolatileReadU64")
+    @SuppressGCTransition
     public func ReadU64(addr uint64) uint64;
 
     /// Performs a volatile 64-bit store to a mapped VMO virtual address.
     /// @param addr 8-byte-aligned Ring-3 virtual address.
     /// @param value The 64-bit value to store.
     @DllImport("sip_abi", EntryPoint: "SipVolatileWriteU64")
+    @SuppressGCTransition
     public func WriteU64(addr uint64, value uint64) void;
 
     /// Performs a volatile 32-bit load from a mapped VMO virtual address.
     /// @param addr 4-byte-aligned Ring-3 virtual address.
     /// @returns The 32-bit value loaded from memory.
     @DllImport("sip_abi", EntryPoint: "SipVolatileReadU32")
+    @SuppressGCTransition
     public func ReadU32(addr uint64) uint32;
 
     /// Performs a volatile 32-bit store to a mapped VMO virtual address.
     /// @param addr 4-byte-aligned Ring-3 virtual address.
     /// @param value The 32-bit value to store.
     @DllImport("sip_abi", EntryPoint: "SipVolatileWriteU32")
+    @SuppressGCTransition
     public func WriteU32(addr uint64, value uint32) void;
 
     /// Performs a volatile 16-bit load from a mapped VMO virtual address.
     /// @param addr 2-byte-aligned Ring-3 virtual address.
     /// @returns The 16-bit value loaded from memory.
     @DllImport("sip_abi", EntryPoint: "SipVolatileReadU16")
+    @SuppressGCTransition
     public func ReadU16(addr uint64) uint16;
 
     /// Performs a volatile 16-bit store to a mapped VMO virtual address.
     /// @param addr 2-byte-aligned Ring-3 virtual address.
     /// @param value The 16-bit value to store.
     @DllImport("sip_abi", EntryPoint: "SipVolatileWriteU16")
+    @SuppressGCTransition
     public func WriteU16(addr uint64, value uint16) void;
 
     /// Performs a volatile 8-bit load from a mapped VMO virtual address.
     /// @param addr Ring-3 virtual address.
     /// @returns The byte loaded from memory.
     @DllImport("sip_abi", EntryPoint: "SipVolatileReadU8")
+    @SuppressGCTransition
     public func ReadU8(addr uint64) uint8;
 
     /// Performs a volatile 8-bit store to a mapped VMO virtual address.
     /// @param addr Ring-3 virtual address.
     /// @param value The byte value to store.
     @DllImport("sip_abi", EntryPoint: "SipVolatileWriteU8")
+    @SuppressGCTransition
     public func WriteU8(addr uint64, value uint8) void;
 
     /// Atomically adds a 64-bit integer at <paramref name="addr"/> and returns the prior value.
@@ -129,15 +161,24 @@ public shared class SipAbi {
     /// @param delta Signed-compatible unsigned addend.
     /// @returns The previous 64-bit value before addition.
     @DllImport("sip_abi", EntryPoint: "SipAtomicAddU64")
+    @SuppressGCTransition
     public func AtomicAddU64(addr uint64, delta uint64) uint64;
 
     /// Emits a CPU PAUSE hint inside brief spin-wait loops.
     @DllImport("sip_abi", EntryPoint: "SipSpinPause")
+    @SuppressGCTransition
     public func SpinPause() void;
 
     /// Executes a full hardware memory fence ordering shared-ring loads and stores.
     @DllImport("sip_abi", EntryPoint: "SipMemoryFence")
+    @SuppressGCTransition
     public func MemoryFence() void;
+
+    /// Reads the serialized 64-bit hardware Time Stamp Counter via LFENCE and RDTSC.
+    /// @returns Current 64-bit TSC tick count.
+    @DllImport("sip_abi", EntryPoint: "SipRdtsc")
+    @SuppressGCTransition
+    public func ReadTsc() uint64;
 
     /// Allocates a zero-filled Virtual Memory Object (Call 0).
     /// @param byteLength Requested size in bytes rounded up to 4 KiB pages.
@@ -226,11 +267,7 @@ public shared class SipAbi {
     /// Signals the peer endpoint of an IPC channel and wakes blocked waiters (Call 5).
     /// @param endpointHandle Sender channel endpoint handle.
     /// @returns Signed KernelStatus code.
-    public func RingSignal(endpointHandle uint64) int64 {
-        var o0 uint64 = 0UL
-        var o1 uint64 = 0UL
-        return Syscall6(5UL, endpointHandle, 0UL, 0UL, 0UL, 0UL, 0UL, out o0, out o1)
-    }
+    public func RingSignal(endpointHandle uint64) int64 -> FastRingSignal(endpointHandle)
 
     /// Linearly moves a capability handle to the peer task over a channel (Call 6 send).
     /// @param endpointHandle Sender channel endpoint handle.
@@ -293,6 +330,10 @@ public shared class SipAbi {
         timeoutTscDelta uint64,
         out signaledIndex uint64
     ) int64 {
+        if waitVmoHandle == 0UL && count == 1UL && mode == 0UL && timeoutTscDelta == 0UL {
+            signaledIndex = 0UL
+            return FastChannelPoll(offsetOrInlineHandle)
+        }
         var ignored uint64 = 0UL
         return Syscall6(
             9UL,

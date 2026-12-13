@@ -18,6 +18,7 @@
     <Compile Include="..\..\src\Basalt.Kernel\BootOptions.cs" Link="Kernel\BootOptions.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Sync\IrqSpinLock.cs" Link="Kernel\IrqSpinLock.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Arch\x86_64\AcpiMadt.cs" Link="Kernel\AcpiMadt.cs" />
+    <Compile Include="..\..\src\Basalt.Kernel\Arch\x86_64\TrapFrame.cs" Link="Kernel\TrapFrame.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Sched\TicklessPolicy.cs" Link="Kernel\TicklessPolicy.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Memory\PhysicalAllocator.cs" Link="Kernel\PhysicalAllocator.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Arch\x86_64\PageTables.cs" Link="Kernel\PageTables.cs" />

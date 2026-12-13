@@ -70,9 +70,10 @@ namespace Basalt.Kernel.Tests
                 TestPreStage4Hardening();
                 TestStage4PicoTrapReflection();
                 TestStage5IommuAndPcieGrants();
+                TestStage6FreezeInspectorAndAbiHardening();
 
                 sw.Stop();
-                Console.WriteLine($"[HOST-TEST] All 14 suites passed (fuzz_ops={fuzzOps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, iommu_syncs={KernelPlatform.IommuContextSyncCount}, elapsed={sw.ElapsedMilliseconds}ms)");
+                Console.WriteLine($"[HOST-TEST] All 15 suites passed (fuzz_ops={fuzzOps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, iommu_syncs={KernelPlatform.IommuContextSyncCount}, elapsed={sw.ElapsedMilliseconds}ms)");
                 return 0;
             }
             catch (Exception ex)
@@ -1427,7 +1428,7 @@ namespace Basalt.Kernel.Tests
             {
                 SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
                 SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
-                Assert(IommuDomainStore.QuarantineFaultingDeviceByBdfLocked(0, desc.Bdf, out uint faultOwner) && faultOwner == drvA->TaskId, "QuarantineFaultingDeviceByBdfLocked failed");
+                Assert(IommuDomainStore.QuarantineFaultingDeviceByBdfLocked(0, desc.Bdf, out uint faultOwner, out _) && faultOwner == drvA->TaskId, "QuarantineFaultingDeviceByBdfLocked failed");
                 IrqSpinLock.Release(vlk, vTok);
                 IrqSpinLock.Release(tlk, tTok);
             }
@@ -1449,6 +1450,109 @@ namespace Basalt.Kernel.Tests
             AuditReport finalAudit = KernelAudit.VerifyAll();
             Assert(finalAudit.Passed && finalAudit.IommuFrames == 0, $"Suite 14 final audit failed: delta={finalAudit.FrameAccountingDelta} handles={finalAudit.HandleIntegrityViolations} iommu={finalAudit.IommuFrames}");
             Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Suite 14 leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
+        }
+
+        /// <summary>Suite 15: verifies Stage 6 RingVmoGeneration ABA guard, undelivered inbox cleanup, FrozenTaskSnapshot layout, Pico epoch invalidation, and strict MapProt validation.</summary>
+        private static void TestStage6FreezeInspectorAndAbiHardening()
+        {
+            ResetKernelWorld();
+            Assert(KernelAudit.VerifyStorageLayouts(), "Suite 15 VerifyStorageLayouts failed");
+            ulong baseline = PhysicalAllocator.FreeFrameCount;
+
+            TaskControlBlock* sup = TaskManager.CreateHostTask(TaskFlags.None);
+            TaskControlBlock* peer = TaskManager.CreateHostTask(TaskFlags.None);
+            TaskControlBlock* pico = TaskManager.CreateHostTask(TaskFlags.PicoProcess);
+            Assert(sup != null && peer != null && pico != null, "CreateHostTask failed in Suite 15");
+
+            Assert(VmoStore.Create(sup, PageTables.Page4K, 0, out ulong ringVmo) == KernelStatus.Ok, "Suite 15 ringVmo create failed");
+            Assert(VmoStore.Map(sup, 0, ringVmo, TestVirtBase, 0, PageTables.Page4K, (MapProt)0x101u, out _) == KernelStatus.InvalidArgument, "Upper-bit MapProt must fail InvalidArgument");
+            Assert(ChannelStore.CreateCrossTaskChannel(sup, peer, ringVmo, 16u, out ulong faultEp, out ulong peerEp) == KernelStatus.Ok, "Suite 15 fault channel create failed");
+
+            uint faultEpId = 0;
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                Assert(ChannelStore.TryGetEndpointIdLocked(sup, faultEp, out faultEpId), "TryGetEndpointIdLocked failed");
+                IrqSpinLock.Release(tlk, tTok);
+            }
+
+            TrapFrame snapFrame = default;
+            snapFrame.Rbx = 0xBA5A1706B0000001UL;
+            snapFrame.R12 = 0xBA5A170612000002UL;
+            snapFrame.R15 = 0xBA5A170615000005UL;
+            snapFrame.Vector = 14UL;
+            snapFrame.Rip = 0x0000_0001_4000_1234UL;
+            FaultRecord rec = new FaultRecord
+            {
+                FaultingTask = peer->TaskId,
+                FaultKind = 14u,
+                FaultRip = snapFrame.Rip,
+                FaultAddress = 0x0FF0UL,
+                FrozenStateHandle = 0x0003_0000_0001_0001UL
+            };
+            Assert(ChannelStore.PostFaultRecord(faultEpId, in rec, &snapFrame, 7u, 4u, 100UL), "PostFaultRecord with FrozenTaskSnapshot failed");
+
+            FrozenTaskSnapshot readSnap = default;
+            Assert(VmoStore.ReadBytes(sup, ringVmo, ChannelStore.FrozenSnapshotSlotsOffset, (byte*)&readSnap, (ulong)sizeof(FrozenTaskSnapshot)) == KernelStatus.Ok, "Read FrozenTaskSnapshot failed");
+            Assert(readSnap.Registers.Rbx == snapFrame.Rbx && readSnap.Registers.R12 == snapFrame.R12 && readSnap.Registers.R15 == snapFrame.R15 && readSnap.Registers.Rip == snapFrame.Rip && readSnap.FrozenStateHandle == rec.FrozenStateHandle && readSnap.FaultingThreadId == 7u && readSnap.FrozenThreadCount == 4u, "FrozenTaskSnapshot payload mismatch");
+
+            Assert(VmoStore.Revoke(sup, ringVmo) == KernelStatus.Ok, "Revoke ringVmo failed");
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                Assert(TaskManager.TryResolveHandleLocked(sup, ringVmo, ObjectKind.Vmo, out CapabilitySlot* rSlot), "Resolve ringVmo slot failed");
+                Assert(VmoStore.CloseVmoHandleLocked(sup, rSlot, HandleCodec.GetSlotIndex(ringVmo)) == KernelStatus.Ok, "CloseVmoHandleLocked failed");
+                IrqSpinLock.Release(vlk, vTok);
+                IrqSpinLock.Release(tlk, tTok);
+            }
+            Assert(VmoStore.Create(peer, PageTables.Page4K, 0, out ulong victimVmo) == KernelStatus.Ok, "Create victimVmo failed");
+            Assert(!ChannelStore.PostFaultRecord(faultEpId, in rec, 101UL), "PostFaultRecord must reject stale RingVmoGeneration after VMO slot reuse");
+            ulong victimWord = 0xDEADUL;
+            Assert(VmoStore.ReadBytes(peer, victimVmo, ChannelStore.FaultRingSlotsOffset, (byte*)&victimWord, 8UL) == KernelStatus.Ok && victimWord == 0UL, "Stale RingVmoId corrupted recycled victimVmo");
+
+            Assert(VmoStore.Create(peer, PageTables.Page4K, 0, out ulong inboxVmo) == KernelStatus.Ok, "Create inboxVmo failed");
+            Assert(VmoStore.Grant(peer, inboxVmo, RightsMask.Read | RightsMask.Transfer, out ulong movedGrant) == KernelStatus.Ok, "Grant inboxVmo failed");
+            Assert(ChannelStore.TransferHandle(peer, peerEp, movedGrant, 102UL, out _) == KernelStatus.Ok, "TransferHandle into unread inbox failed");
+            TaskManager.InvalidateHandleSlot(sup, HandleCodec.GetSlotIndex(faultEp));
+            Assert(KernelAudit.VerifyAll().Passed, "Closing endpoint with unread TransferHandles left orphan handle refs");
+
+            Assert(VmoStore.Create(pico, PageTables.Page4K, 0, out ulong picoRootFrame) == KernelStatus.Ok, "Create picoRootFrame failed");
+            Assert(VmoStore.Grant(pico, picoRootFrame, RightsMask.Read | RightsMask.Write | RightsMask.Map, out ulong picoFrameGrant) == KernelStatus.Ok, "Grant picoFrameGrant failed");
+            const ulong PicoHandlerVirt = 0x0000_0070_0000_1000UL;
+            const ulong PicoFrameVirt = 0x0000_0070_0001_0000UL;
+            const ulong PicoStackVirt = 0x0000_0070_0002_0000UL;
+            Assert(VmoStore.Create(pico, PageTables.Page4K, 0, out ulong picoCodeVmo) == KernelStatus.Ok, "Create picoCodeVmo failed");
+            Assert(VmoStore.Create(pico, PageTables.Page4K, 0, out ulong picoStackVmo) == KernelStatus.Ok, "Create picoStackVmo failed");
+            Assert(VmoStore.Map(pico, 0, picoCodeVmo, PicoHandlerVirt, 0, PageTables.Page4K, MapProt.Read | MapProt.Execute, out _) == KernelStatus.Ok, "Map picoCodeVmo failed");
+            Assert(VmoStore.Map(pico, 0, picoFrameGrant, PicoFrameVirt, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "Map picoFrameGrant failed");
+            Assert(VmoStore.Map(pico, 0, picoStackVmo, PicoStackVirt, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "Map picoStackVmo failed");
+
+            SyscallFrame sf = default;
+            sf.CallId = 0xB00CUL;
+            sf.UserRip = PicoHandlerVirt + 0x100UL;
+            sf.UserRsp = PicoStackVirt + 0xF00UL;
+            sf.UserRflags = 0x202UL;
+            ulong cachedEpoch = 0;
+            ulong cachedFramePhys = 0;
+            ulong cachedStackPage = 0;
+            Assert(PicoTrap.TryReflectSyscallCached(TaskFlags.PicoProcess, pico->Pml4Physical, PicoHandlerVirt, PicoFrameVirt, &sf, ref cachedEpoch, ref cachedFramePhys, ref cachedStackPage) == KernelStatus.Ok, "Initial cached Pico reflection failed");
+            Assert(cachedEpoch != 0UL && cachedFramePhys != 0UL && cachedStackPage == (PicoStackVirt >> 12), "Pico reflection did not populate cache fields");
+
+            Assert(VmoStore.Revoke(pico, picoRootFrame) == KernelStatus.Ok, "Revoking picoRootFrame failed");
+            sf.UserRip = PicoHandlerVirt + 0x100UL;
+            sf.UserRsp = PicoStackVirt + 0xF00UL;
+            Assert(PicoTrap.TryReflectSyscallCached(TaskFlags.PicoProcess, pico->Pml4Physical, PicoHandlerVirt, PicoFrameVirt, &sf, ref cachedEpoch, ref cachedFramePhys, ref cachedStackPage) == KernelStatus.Revoked, "Revoked trap frame must invalidate Pico PTE cache");
+            Assert(sf.ReturnStatus == (long)KernelStatus.Revoked, "Revoked cached Pico reflection must return KernelStatus.Revoked");
+
+            TaskManager.DestroyHostTask(pico);
+            TaskManager.DestroyHostTask(peer);
+            TaskManager.DestroyHostTask(sup);
+
+            AuditReport finalAudit = KernelAudit.VerifyAll();
+            Assert(finalAudit.Passed, $"Suite 15 final audit failed: delta={finalAudit.FrameAccountingDelta} handles={finalAudit.HandleIntegrityViolations}");
+            Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Suite 15 leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
         }
 
         /// <summary>Computes and writes the ACPI 8-bit checksum byte at offset 9 so total table bytes sum to zero mod 256.</summary>

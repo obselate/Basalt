@@ -119,11 +119,49 @@ namespace Basalt.Kernel.Sched
             }
             uint online = CpuLocal.OnlineCpuCount > 0 ? CpuLocal.OnlineCpuCount : 1u;
             uint cpu = targetCpuId % online;
+            uint currentCpu = CpuLocal.IsInitialized ? CpuLocal.Current()->CpuId : 0u;
+            ulong activeMask;
+            fixed (ulong* activePtr = &ActiveRunningCpuMask)
+            {
+                activeMask = CpuNative.VolatileReadU64(activePtr);
+            }
+            if (online > 1u && ((activeMask & (1UL << (int)cpu)) != 0UL || TicklessPolicy.PeekRunnableCount(cpu) > 0u))
+            {
+                uint fallbackIdle = online;
+                for (uint step = 1u; step < online; step++)
+                {
+                    uint cand = (cpu + step) % online;
+                    if ((activeMask & (1UL << (int)cand)) == 0UL)
+                    {
+                        if (TicklessPolicy.PeekRunnableCount(cand) == 0u)
+                        {
+                            cpu = cand;
+                            fallbackIdle = online;
+                            break;
+                        }
+                        if (fallbackIdle == online)
+                        {
+                            fallbackIdle = cand;
+                        }
+                    }
+                }
+                if (fallbackIdle < online)
+                {
+                    cpu = fallbackIdle;
+                }
+            }
             TicklessPolicy.Enqueue(cpu, thread->ThreadId);
 
-            if (CpuLocal.IsInitialized && cpu != CpuLocal.Current()->CpuId)
+            if (CpuLocal.IsInitialized)
             {
-                LocalApic.SendIpi(CpuLocal.GetCpuSlot(cpu)->ApicId, LocalApic.VectorReschedule);
+                if (cpu != currentCpu)
+                {
+                    LocalApic.SendIpi(CpuLocal.GetCpuSlot(cpu)->ApicId, LocalApic.VectorReschedule);
+                }
+                else if ((activeMask & (1UL << (int)cpu)) != 0UL && !VerifyPreemption1kHz)
+                {
+                    LocalApic.ArmOneShotTscDeadline(CpuNative.Rdtsc() + QuantumTscTicks);
+                }
             }
         }
 
@@ -131,7 +169,9 @@ namespace Basalt.Kernel.Sched
         /// <returns>True if a thread was popped and dispatched (or skipped), or false when no runnable work is available.</returns>
         internal static bool TryRunNextOnCurrentCore()
         {
+            ulong savedIrqs = CpuNative.SaveAndDisableIrqs();
             IommuHardware.DrainPendingFaults();
+            ulong nextWaitDeadline = ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(CpuNative.Rdtsc());
 
             uint cpuId = CpuLocal.Current()->CpuId;
             ulong cpuBit = 1UL << (int)cpuId;
@@ -148,6 +188,7 @@ namespace Basalt.Kernel.Sched
                     {
                         CpuNative.AtomicAndU64(activePtr, ~cpuBit);
                     }
+                    CpuNative.RestoreIrqs(savedIrqs);
                     return false;
                 }
             }
@@ -158,6 +199,7 @@ namespace Basalt.Kernel.Sched
                 {
                     CpuNative.AtomicAndU64(activePtr, ~cpuBit);
                 }
+                CpuNative.RestoreIrqs(savedIrqs);
                 return false;
             }
 
@@ -168,11 +210,20 @@ namespace Basalt.Kernel.Sched
                 {
                     CpuNative.AtomicAndU64(activePtr, ~cpuBit);
                 }
+                CpuNative.RestoreIrqs(savedIrqs);
                 return true;
             }
 
+            if (remainingLocal == 0u)
+            {
+                remainingLocal = TicklessPolicy.GetRunnableCount(cpuId);
+            }
+
             ulong now = CpuNative.Rdtsc();
-            ulong nextWaitDeadline = ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(now);
+            if (nextWaitDeadline != TicklessPolicy.NoDeadline && now >= nextWaitDeadline)
+            {
+                nextWaitDeadline = ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(now);
+            }
             if (TicklessPolicy.ComputeNextTimerDeadline(
                 remainingLocal + 1u,
                 now,
@@ -189,7 +240,7 @@ namespace Basalt.Kernel.Sched
                 LocalApic.DisarmTimer();
             }
 
-            ThreadRunOutcome outcome = ThreadManager.RunThread(thread);
+            ThreadRunOutcome outcome = ThreadManager.RunThread(thread, out uint executedGen);
             LocalApic.DisarmTimer();
 
             bool draining;
@@ -200,14 +251,11 @@ namespace Basalt.Kernel.Sched
 
             if (outcome == ThreadRunOutcome.Exited)
             {
-                ThreadManager.FinalizeExitedThread(thread);
+                ThreadManager.FinalizeExitedThread(thread, executedGen);
             }
             else if (outcome == ThreadRunOutcome.Yielded && thread->ParkOnYield != 0)
             {
-                uint tid = thread->ThreadId;
-                thread->State = ThreadState.Exited;
-                ChannelStore.NotifyThreadExited(tid, CpuNative.Rdtsc());
-                ThreadManager.FinalizeExitedThread(thread);
+                ThreadManager.FinalizeExitedThread(thread, executedGen);
             }
             else if ((outcome == ThreadRunOutcome.Preempted || outcome == ThreadRunOutcome.Yielded) &&
                 !draining &&
@@ -221,6 +269,7 @@ namespace Basalt.Kernel.Sched
                 CpuNative.AtomicAndU64(activePtr, ~cpuBit);
             }
 
+            CpuNative.RestoreIrqs(savedIrqs);
             return true;
         }
 

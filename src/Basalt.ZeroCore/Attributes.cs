@@ -331,6 +331,14 @@ namespace System.Runtime.InteropServices
         }
     }
 
+    /// <summary>Suppresses managed-to-unmanaged GC state transition emission around a P/Invoke call in NativeAOT.</summary>
+    [AttributeUsage(AttributeTargets.Method, Inherited = false)]
+    public sealed class SuppressGCTransitionAttribute : Attribute
+    {
+        /// <summary>Initializes a new instance of <see cref="SuppressGCTransitionAttribute"/>.</summary>
+        public SuppressGCTransitionAttribute() { }
+    }
+
     /// <summary>Indicates that parameter data flows from callee to caller.</summary>
     [AttributeUsage(AttributeTargets.Parameter, Inherited = false)]
     public sealed class OutAttribute : Attribute
@@ -513,6 +521,13 @@ namespace System.Runtime.CompilerServices
     {
         /// <summary>Initializes a new instance of <see cref="CallConvStdcall"/>.</summary>
         public CallConvStdcall() { }
+    }
+
+    /// <summary>Calling convention modifier suppressing GC state transition emission on unmanaged calls.</summary>
+    public class CallConvSuppressGCTransition
+    {
+        /// <summary>Initializes a new instance of <see cref="CallConvSuppressGCTransition"/>.</summary>
+        public CallConvSuppressGCTransition() { }
     }
 
     /// <summary>Provides low-level runtime layout helpers expected by the compiler.</summary>
