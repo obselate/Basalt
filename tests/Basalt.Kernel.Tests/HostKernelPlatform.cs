@@ -27,6 +27,21 @@ namespace Basalt.Kernel.Platform
         /// <summary>Atomic counter for <see cref="ShootdownTlb"/> calls observed during the current test.</summary>
         private static ulong _tlbShootdownCount;
 
+        /// <summary>Atomic counter for <see cref="IommuSyncDomain"/> calls observed during the current test.</summary>
+        private static ulong _iommuContextSyncCount;
+
+        /// <summary>Atomic counter for <see cref="IommuSyncIotlb"/> and domain-sync IOTLB flushes observed during the current test.</summary>
+        private static ulong _iommuIotlbFlushCount;
+
+        /// <summary>Atomic counter for <see cref="IommuProgramIrteAndMsix"/> IEC flushes observed during the current test.</summary>
+        private static ulong _iommuIecFlushCount;
+
+        /// <summary>Most recent domain identifier passed to <see cref="IommuSyncDomain"/>.</summary>
+        private static uint _lastSyncedDomainId;
+
+        /// <summary>Non-zero when the most recent <see cref="IommuSyncDomain"/> call installed a present context.</summary>
+        private static uint _lastSyncedPresent;
+
         /// <summary>Gets the count of single-page TLB invalidations observed during the current test.</summary>
         internal static ulong InvlpgCount => Volatile.Read(ref _invlpgCount);
 
@@ -36,7 +51,22 @@ namespace Basalt.Kernel.Platform
         /// <summary>Gets the count of TLB shootdowns observed during the current test.</summary>
         internal static ulong TlbShootdownCount => Volatile.Read(ref _tlbShootdownCount);
 
-        /// <summary>Allocates or zeroes the 32 MiB host physical RAM arena and resets TLB instrumentation counters.</summary>
+        /// <summary>Gets the count of IOMMU context-table synchronization calls observed during the current test.</summary>
+        internal static ulong IommuContextSyncCount => Volatile.Read(ref _iommuContextSyncCount);
+
+        /// <summary>Gets the count of synchronous IOMMU IOTLB flushes observed during the current test.</summary>
+        internal static ulong IommuIotlbFlushCount => Volatile.Read(ref _iommuIotlbFlushCount);
+
+        /// <summary>Gets the count of synchronous IOMMU Interrupt Entry Cache flushes observed during the current test.</summary>
+        internal static ulong IommuIecFlushCount => Volatile.Read(ref _iommuIecFlushCount);
+
+        /// <summary>Gets the most recent hardware domain identifier synchronized in host tests.</summary>
+        internal static uint LastSyncedDomainId => Volatile.Read(ref _lastSyncedDomainId);
+
+        /// <summary>Gets whether the most recent <see cref="IommuSyncDomain"/> call set the context present.</summary>
+        internal static bool LastSyncedPresent => Volatile.Read(ref _lastSyncedPresent) != 0u;
+
+        /// <summary>Allocates or zeroes the 32 MiB host physical RAM arena and resets TLB and IOMMU instrumentation counters.</summary>
         internal static void ResetArena()
         {
             if (_arenaBase == null)
@@ -47,6 +77,11 @@ namespace Basalt.Kernel.Platform
             Volatile.Write(ref _invlpgCount, 0UL);
             Volatile.Write(ref _tlbFlushCount, 0UL);
             Volatile.Write(ref _tlbShootdownCount, 0UL);
+            Volatile.Write(ref _iommuContextSyncCount, 0UL);
+            Volatile.Write(ref _iommuIotlbFlushCount, 0UL);
+            Volatile.Write(ref _iommuIecFlushCount, 0UL);
+            Volatile.Write(ref _lastSyncedDomainId, 0u);
+            Volatile.Write(ref _lastSyncedPresent, 0u);
             _heldLockRankMask = 0;
         }
 
@@ -235,6 +270,134 @@ namespace Basalt.Kernel.Platform
         internal static ulong GetCpuLocalStackFramePhys(uint index)
         {
             return 0UL;
+        }
+
+        /// <summary>Reads a volatile 8-bit simulated MMIO value from the host arena.</summary>
+        /// <param name="physAddr">Simulated physical byte address.</param>
+        /// <returns>The 8-bit value loaded from the arena.</returns>
+        internal static byte ReadMmioU8(ulong physAddr)
+        {
+            return Volatile.Read(ref *(byte*)PhysToVirt(physAddr));
+        }
+
+        /// <summary>Reads a volatile 16-bit simulated MMIO value from the host arena.</summary>
+        /// <param name="physAddr">Simulated physical address.</param>
+        /// <returns>The 16-bit value loaded from the arena.</returns>
+        internal static ushort ReadMmioU16(ulong physAddr)
+        {
+            return Volatile.Read(ref *(ushort*)PhysToVirt(physAddr));
+        }
+
+        /// <summary>Reads a volatile 32-bit simulated MMIO value from the host arena.</summary>
+        /// <param name="physAddr">Simulated physical address.</param>
+        /// <returns>The 32-bit value loaded from the arena.</returns>
+        internal static uint ReadMmioU32(ulong physAddr)
+        {
+            return Volatile.Read(ref *(uint*)PhysToVirt(physAddr));
+        }
+
+        /// <summary>Reads a volatile 64-bit simulated MMIO value from the host arena.</summary>
+        /// <param name="physAddr">Simulated physical address.</param>
+        /// <returns>The 64-bit value loaded from the arena.</returns>
+        internal static ulong ReadMmioU64(ulong physAddr)
+        {
+            return Volatile.Read(ref *(ulong*)PhysToVirt(physAddr));
+        }
+
+        /// <summary>Writes a volatile 8-bit simulated MMIO value into the host arena.</summary>
+        /// <param name="physAddr">Simulated physical byte address.</param>
+        /// <param name="value">8-bit value to store.</param>
+        internal static void WriteMmioU8(ulong physAddr, byte value)
+        {
+            Volatile.Write(ref *(byte*)PhysToVirt(physAddr), value);
+        }
+
+        /// <summary>Writes a volatile 16-bit simulated MMIO value into the host arena.</summary>
+        /// <param name="physAddr">Simulated physical address.</param>
+        /// <param name="value">16-bit value to store.</param>
+        internal static void WriteMmioU16(ulong physAddr, ushort value)
+        {
+            Volatile.Write(ref *(ushort*)PhysToVirt(physAddr), value);
+        }
+
+        /// <summary>Writes a volatile 32-bit simulated MMIO value into the host arena.</summary>
+        /// <param name="physAddr">Simulated physical address.</param>
+        /// <param name="value">32-bit value to store.</param>
+        internal static void WriteMmioU32(ulong physAddr, uint value)
+        {
+            Volatile.Write(ref *(uint*)PhysToVirt(physAddr), value);
+        }
+
+        /// <summary>Writes a volatile 64-bit simulated MMIO value into the host arena.</summary>
+        /// <param name="physAddr">Simulated physical address.</param>
+        /// <param name="value">64-bit value to store.</param>
+        internal static void WriteMmioU64(ulong physAddr, ulong value)
+        {
+            Volatile.Write(ref *(ulong*)PhysToVirt(physAddr), value);
+        }
+
+        /// <summary>Issues a host memory barrier simulating non-coherent IOMMU cache-line flushing.</summary>
+        /// <param name="virtAddr">Virtual address of modified entry.</param>
+        /// <param name="coherent">Coherency indicator.</param>
+        internal static void FlushCacheLineIfNeeded(ulong virtAddr, bool coherent)
+        {
+            Thread.MemoryBarrier();
+        }
+
+        /// <summary>Records a simulated synchronous IOMMU domain context update and IOTLB flush in host tests.</summary>
+        /// <param name="unitIndex">Simulated IOMMU unit index.</param>
+        /// <param name="bdf">16-bit PCI Bus/Device/Function identifier.</param>
+        /// <param name="domainId">Non-zero domain identifier.</param>
+        /// <param name="slptRootPhys">Second-level page-table root physical address.</param>
+        /// <param name="agawCode">Address-width code.</param>
+        /// <param name="present">True when installing translation, false when clearing.</param>
+        internal static void IommuSyncDomain(
+            byte unitIndex,
+            ushort bdf,
+            ushort domainId,
+            ulong slptRootPhys,
+            byte agawCode,
+            bool present)
+        {
+            Interlocked.Increment(ref _iommuContextSyncCount);
+            Interlocked.Increment(ref _iommuIotlbFlushCount);
+            Volatile.Write(ref _lastSyncedDomainId, domainId);
+            Volatile.Write(ref _lastSyncedPresent, present ? 1u : 0u);
+        }
+
+        /// <summary>Records a simulated synchronous IOMMU IOTLB flush in host tests.</summary>
+        /// <param name="unitIndex">Simulated IOMMU unit index.</param>
+        /// <param name="domainId">Non-zero domain identifier.</param>
+        internal static void IommuSyncIotlb(byte unitIndex, ushort domainId)
+        {
+            Interlocked.Increment(ref _iommuIotlbFlushCount);
+            Volatile.Write(ref _lastSyncedDomainId, domainId);
+        }
+
+        /// <summary>Records an IEC flush and writes a VT-d remappable MSI-X entry into the simulated BAR when in range.</summary>
+        /// <param name="unitIndex">Simulated IOMMU unit index.</param>
+        /// <param name="irteIndex">Zero-based IRTE slot index.</param>
+        /// <param name="bdf">16-bit PCI Bus/Device/Function identifier.</param>
+        /// <param name="cpuVector">Target CPU IDT vector.</param>
+        /// <param name="msixEntryPhys">Simulated physical address of the 16-byte MSI-X table entry.</param>
+        /// <param name="enable">True to unmask remapped delivery, or false to mask.</param>
+        internal static void IommuProgramIrteAndMsix(
+            byte unitIndex,
+            uint irteIndex,
+            ushort bdf,
+            byte cpuVector,
+            ulong msixEntryPhys,
+            bool enable)
+        {
+            Interlocked.Increment(ref _iommuIecFlushCount);
+            if (msixEntryPhys != 0 && msixEntryPhys + 16UL <= ArenaSize)
+            {
+                uint addrLow = enable ? (0xFEE0_0010u | ((irteIndex & 0x7FFFu) << 5)) : 0u;
+                WriteMmioU32(msixEntryPhys + 0UL, addrLow);
+                WriteMmioU32(msixEntryPhys + 4UL, 0u);
+                WriteMmioU32(msixEntryPhys + 8UL, 0u);
+                WriteMmioU32(msixEntryPhys + 12UL, enable ? 0u : 1u);
+            }
         }
 
         /// <summary>Throws an exception immediately when a kernel subsystem invokes a fatal panic in host tests.</summary>

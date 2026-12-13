@@ -106,7 +106,37 @@ namespace Basalt.Kernel.Capabilities
         AllChannel = Read | Write | Transfer | Manage,
 
         /// <summary>Full rights assigned to spawned thread handles.</summary>
-        AllThread = Read | Manage | Transfer
+        AllThread = Read | Manage | Transfer,
+
+        /// <summary>Full rights assigned to hardware PCIe device capability handles.</summary>
+        AllDeviceCap = Read | Write | Map | Grant | Transfer | Manage,
+
+        /// <summary>Full rights assigned to kernel-mediated IRQ event handles.</summary>
+        AllIrqEvent = Read | Transfer | Manage
+    }
+
+    /// <summary>Specifies hardware DMA access permissions for an IOMMU VMO binding.</summary>
+    [Flags]
+    internal enum DmaRights : uint
+    {
+        /// <summary>No DMA access permitted.</summary>
+        None = 0,
+
+        /// <summary>Permits the PCIe device to DMA-read from the bound VMO frames.</summary>
+        Read = 1 << 0,
+
+        /// <summary>Permits the PCIe device to DMA-write into the bound VMO frames.</summary>
+        Write = 1 << 1,
+
+        /// <summary>Permits both device DMA reads and DMA writes on the bound VMO frames.</summary>
+        ReadWrite = Read | Write
+    }
+
+    /// <summary>Defines synthetic non-CPU fault kind codes reported in <see cref="FaultRecord.FaultKind"/>.</summary>
+    internal static class FaultKinds
+    {
+        /// <summary>Hardware IOMMU DMA or interrupt-remapping violation intercepted from VT-d or AMD-Vi.</summary>
+        internal const uint IommuDma = 0x100u;
     }
 
     /// <summary>Controls whether WaitSetWait wakes when any handle signals or only when every handle is simultaneously signaled.</summary>

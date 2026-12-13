@@ -19,12 +19,24 @@ public shared class SupervisorProgram {
         let faultEp = SipAbi.ReadU64(coordVaddr + 0x00UL)
         let ctrlEp = SipAbi.ReadU64(coordVaddr + 0x08UL)
         let respawnEntry = SipAbi.ReadU64(coordVaddr + 0x10UL)
+        let configuredRounds = SipAbi.ReadU64(coordVaddr + 0x18UL)
+        let targetRounds = if configuredRounds != 0UL {
+            configuredRounds
+        } else {
+            RoundCount
+        }
+        let configuredMode = SipAbi.ReadU64(coordVaddr + 0x60UL)
+        let spawnMode = if configuredMode != 0UL {
+            configuredMode
+        } else {
+            RespawnHealthyMode
+        }
 
         SipAbi.WriteU64(coordVaddr + 0x20UL, 1UL)
         SipAbi.MemoryFence()
 
         var round uint64 = 0UL
-        while round < RoundCount {
+        while round < targetRounds {
             var waitIdx uint64 = 0UL
             let waitFaultSt = SipAbi.WaitSetWait(0UL, faultEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
             if waitFaultSt != 0L {
@@ -66,13 +78,7 @@ public shared class SupervisorProgram {
 
             let respawnDoneEp = SipAbi.ReadU64(coordVaddr + 0x80UL + (round * 8UL))
             var respawnThreadCap uint64 = 0UL
-            let spawnSt = SipAbi.ThreadSpawn(
-                respawnTaskCap,
-                respawnEntry,
-                0UL,
-                RespawnHealthyMode,
-                out respawnThreadCap
-            )
+            let spawnSt = SipAbi.ThreadSpawn(respawnTaskCap, respawnEntry, 0UL, spawnMode, out respawnThreadCap)
             if spawnSt != 0L || respawnThreadCap == 0UL {
                 SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0005UL)
                 return

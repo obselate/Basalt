@@ -1,0 +1,1042 @@
+using System.Runtime.InteropServices;
+using Basalt.Kernel.Capabilities;
+using Basalt.Kernel.Io;
+using Basalt.Kernel.Memory;
+using Basalt.Kernel.Platform;
+using Basalt.Kernel.Sync;
+using Basalt.Kernel.Tasks;
+
+namespace Basalt.Kernel.Arch.X86_64
+{
+    /// <summary>Holds hardware MMIO base and permanent Root, IRTA, and Queued Invalidation state for one VT-d or AMD-Vi unit.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct HardwareIommuUnitState
+    {
+        /// <summary>Non-zero while this hardware unit is active.</summary>
+        internal uint Active;
+
+        /// <summary>PCI segment group served by this unit.</summary>
+        internal ushort Segment;
+
+        /// <summary>Number of VT-d Fault Recording Registers (NFR + 1).</summary>
+        internal ushort FaultRegCount;
+
+        /// <summary>Byte offset of the first VT-d Fault Recording Register (FRO * 16).</summary>
+        internal uint FaultRegOffset;
+
+        /// <summary>Byte offset of the VT-d IOTLB Register (IRO * 16 + 8).</summary>
+        internal uint IotlbRegOffset;
+
+        /// <summary>Current tail entry index (0..255) into the 4 KiB Queued Invalidation ring.</summary>
+        internal uint QiTail;
+
+        /// <summary>Monotonic sequence number written by hardware on each Invalidation Wait completion.</summary>
+        internal uint QiWaitSeq;
+
+        /// <summary>Non-zero when Extended Interrupt Mode (32-bit x2APIC destination IDs) is enabled in IRTA.</summary>
+        internal byte UseEim;
+
+        /// <summary>Non-zero when hardware page walks snoop CPU caches.</summary>
+        internal byte Coherent;
+
+        /// <summary>Non-zero when CAP.RWBF requires explicit write-buffer flushing.</summary>
+        internal byte RequireWbf;
+
+        /// <summary>Non-zero when CAP.CM caching mode is active.</summary>
+        internal byte CachingMode;
+
+        /// <summary>MMIO physical base address of the IOMMU register aperture.</summary>
+        internal ulong MmioBasePhys;
+
+        /// <summary>4 KiB physical address of the VT-d Root Table (or AMD-Vi Device Table).</summary>
+        internal ulong RootTablePhys;
+
+        /// <summary>4 KiB physical address of the 256-entry Interrupt Remapping Table.</summary>
+        internal ulong IrtaTablePhys;
+
+        /// <summary>4 KiB physical address of the 256-entry Queued Invalidation ring (or AMD-Vi Command Buffer).</summary>
+        internal ulong QiRingPhys;
+
+        /// <summary>4 KiB physical address of the hardware Invalidation Wait completion status page (or AMD-Vi Event Log).</summary>
+        internal ulong QiStatusPhys;
+    }
+
+    /// <summary>Represents one hardware IOMMU DMA or interrupt-remapping fault captured asynchronously inside the fault ISR.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct PendingIommuFault
+    {
+        /// <summary>PCI segment group of the faulting requester.</summary>
+        internal ushort Segment;
+
+        /// <summary>16-bit PCI Bus/Device/Function requester identifier (SID).</summary>
+        internal ushort SourceBdf;
+
+        /// <summary>Hardware VT-d Fault Reason (or AMD-Vi Event Code).</summary>
+        internal byte FaultReason;
+
+        /// <summary>Non-zero when the faulting DMA transaction was a read rather than a write.</summary>
+        internal byte IsRead;
+
+        /// <summary>Explicit alignment padding.</summary>
+        internal ushort Pad;
+
+        /// <summary>Page-aligned faulting I/O virtual address captured from FRCD.</summary>
+        internal ulong FaultIova;
+    }
+
+    /// <summary>Static storage holding up to 4 <see cref="HardwareIommuUnitState"/> descriptors.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct HardwareIommuUnitStorage
+    {
+        /// <summary>Raw byte backing store sized for 4 hardware IOMMU units.</summary>
+        internal fixed byte Bytes[4 * 96];
+    }
+
+    /// <summary>Static 16-slot FIFO buffer staging asynchronous hardware IOMMU faults between ISR and scheduler teardown.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct PendingIommuFaultStorage
+    {
+        /// <summary>Raw byte backing store sized for 16 <see cref="PendingIommuFault"/> entries.</summary>
+        internal fixed byte Bytes[16 * 16];
+    }
+
+    /// <summary>Drives Intel VT-d and AMD-Vi hardware registers, Queued Invalidation, IRTE programming, and fault-interrupt quarantine.</summary>
+    internal static unsafe class IommuHardware
+    {
+        /// <summary>VT-d Capability Register offset.</summary>
+        private const uint VtdRegCap = 0x08u;
+
+        /// <summary>VT-d Extended Capability Register offset.</summary>
+        private const uint VtdRegEcap = 0x10u;
+
+        /// <summary>VT-d Global Command Register offset.</summary>
+        private const uint VtdRegGcmd = 0x18u;
+
+        /// <summary>VT-d Global Status Register offset.</summary>
+        private const uint VtdRegGsts = 0x1Cu;
+
+        /// <summary>VT-d Root Table Address Register offset.</summary>
+        private const uint VtdRegRtaddr = 0x20u;
+
+        /// <summary>VT-d Fault Status Register offset.</summary>
+        private const uint VtdRegFsts = 0x34u;
+
+        /// <summary>VT-d Fault Event Control Register offset.</summary>
+        private const uint VtdRegFectl = 0x38u;
+
+        /// <summary>VT-d Fault Event Data Register offset.</summary>
+        private const uint VtdRegFedata = 0x3Cu;
+
+        /// <summary>VT-d Fault Event Address Register offset.</summary>
+        private const uint VtdRegFeaddr = 0x40u;
+
+        /// <summary>VT-d Fault Event Upper Address Register offset.</summary>
+        private const uint VtdRegFeuaddr = 0x44u;
+
+        /// <summary>VT-d Invalidation Queue Tail Register offset.</summary>
+        private const uint VtdRegIqt = 0x88u;
+
+        /// <summary>VT-d Invalidation Queue Address Register offset.</summary>
+        private const uint VtdRegIqa = 0x90u;
+
+        /// <summary>VT-d Interrupt Remapping Table Address Register offset.</summary>
+        private const uint VtdRegIrta = 0xB8u;
+
+        /// <summary>VT-d GCMD/GSTS Translation Enable bit (bit 31).</summary>
+        private const uint VtdGcmdTe = 1u << 31;
+
+        /// <summary>VT-d GCMD/GSTS Set Root Table Pointer bit (bit 30).</summary>
+        private const uint VtdGcmdSrtp = 1u << 30;
+
+        /// <summary>VT-d GCMD/GSTS Write Buffer Flush bit (bit 27).</summary>
+        private const uint VtdGcmdWbf = 1u << 27;
+
+        /// <summary>VT-d GCMD/GSTS Queued Invalidation Enable bit (bit 26).</summary>
+        private const uint VtdGcmdQie = 1u << 26;
+
+        /// <summary>VT-d GCMD/GSTS Interrupt Remapping Enable bit (bit 25).</summary>
+        private const uint VtdGcmdIre = 1u << 25;
+
+        /// <summary>VT-d GCMD/GSTS Set Interrupt Remap Table Pointer bit (bit 24).</summary>
+        private const uint VtdGcmdSirtp = 1u << 24;
+
+        /// <summary>Persistent GCMD enable mask preserving TE, QIE, and IRE while keeping CFI=0 and one-shot bits cleared.</summary>
+        private const uint VtdGcmdPreserveMask = VtdGcmdTe | VtdGcmdQie | VtdGcmdIre;
+
+        /// <summary>Maximum hardware IOMMU units managed concurrently.</summary>
+        private const int MaxUnits = 4;
+
+        /// <summary>Capacity of the pending hardware IOMMU fault FIFO.</summary>
+        private const int MaxPendingFaults = 16;
+
+        /// <summary>Rank-5 leaf IRQ-safe spinlock serializing hardware IOMMU MMIO queues, context writes, and fault records.</summary>
+        internal static TicketSpinLock IommuHwLock;
+
+        /// <summary>Atomic flag set to 1 while at least one hardware IOMMU fault awaits scheduler teardown.</summary>
+        internal static uint HasPendingFaults;
+
+        /// <summary>Cumulative count of hardware IOMMU DMA faults intercepted across this boot.</summary>
+        internal static ulong TotalHardwareFaults;
+
+        /// <summary>Most recent faulting IOVA observed by <see cref="HandleFaultInterrupt"/>.</summary>
+        internal static ulong LastFaultIova;
+
+        /// <summary>Most recent faulting PCI BDF observed by <see cref="HandleFaultInterrupt"/>.</summary>
+        internal static ushort LastFaultBdf;
+
+        /// <summary>Most recent hardware fault reason byte observed by <see cref="HandleFaultInterrupt"/>.</summary>
+        internal static byte LastFaultReason;
+
+        /// <summary>Number of initialized hardware IOMMU units.</summary>
+        internal static uint ActiveUnitCount;
+
+        /// <summary>Static storage for active hardware IOMMU unit descriptors.</summary>
+        private static HardwareIommuUnitStorage _units;
+
+        /// <summary>Static FIFO storage for pending hardware IOMMU faults.</summary>
+        private static PendingIommuFaultStorage _pendingFaults;
+
+        /// <summary>Head index of <see cref="_pendingFaults"/>.</summary>
+        private static uint _faultHead;
+
+        /// <summary>Tail index of <see cref="_pendingFaults"/>.</summary>
+        private static uint _faultTail;
+
+        /// <summary>Number of queued faults in <see cref="_pendingFaults"/>.</summary>
+        private static uint _faultCount;
+
+        /// <summary>Returns a pointer to hardware unit <paramref name="index"/>.</summary>
+        /// <param name="index">Zero-based hardware unit index (0..3).</param>
+        /// <returns>Pointer to the <see cref="HardwareIommuUnitState"/> slot.</returns>
+        private static HardwareIommuUnitState* GetUnitPtr(uint index)
+        {
+            fixed (HardwareIommuUnitStorage* s = &_units)
+            {
+                return ((HardwareIommuUnitState*)s->Bytes) + index;
+            }
+        }
+
+        /// <summary>Returns a pointer to pending fault slot <paramref name="index"/>.</summary>
+        /// <param name="index">Zero-based slot index (0..15).</param>
+        /// <returns>Pointer to the <see cref="PendingIommuFault"/> slot.</returns>
+        private static PendingIommuFault* GetPendingFaultPtr(uint index)
+        {
+            fixed (PendingIommuFaultStorage* s = &_pendingFaults)
+            {
+                return ((PendingIommuFault*)s->Bytes) + index;
+            }
+        }
+
+        /// <summary>Parses ACPI MCFG/DMAR/IVRS, discovers PCIe endpoints, maps kernel MMIO pages, and boots hardware IOMMU in default-deny mode.</summary>
+        internal static void InitializeAfterSmp()
+        {
+            IommuDomainStore.ResetAllForTests();
+            ActiveUnitCount = 0;
+            TotalHardwareFaults = 0;
+            LastFaultIova = 0;
+            LastFaultBdf = 0;
+            LastFaultReason = 0;
+            _faultHead = 0;
+            _faultTail = 0;
+            _faultCount = 0;
+            fixed (uint* hp = &HasPendingFaults)
+            {
+                CpuNative.VolatileWriteU32(hp, 0u);
+            }
+            fixed (HardwareIommuUnitStorage* s = &_units)
+            {
+                for (int i = 0; i < sizeof(HardwareIommuUnitStorage); i++)
+                {
+                    s->Bytes[i] = 0;
+                }
+            }
+
+            AcpiIommu.ParseFromRsdp(CpuIdFloor.RsdpPhysicalAddress);
+
+            if (AcpiIommu.McfgFound)
+            {
+                for (uint s = 0; s < AcpiIommu.McfgSegmentCount; s++)
+                {
+                    McfgSegmentEntry* seg = AcpiIommu.GetMcfgSegment(s);
+                    ulong startPhys = seg->EcamBasePhys + ((ulong)seg->StartBus << 20);
+                    ulong endPhys = seg->EcamBasePhys + (((ulong)seg->EndBus + 1UL) << 20);
+                    for (ulong p = startPhys & ~0x1F_FFFFUL; p < endPhys; p += PageTables.Page2M)
+                    {
+                        PageTables.MapKernelMmio2M(p);
+                    }
+                }
+                KernelPlatform.FlushTlbGlobal();
+                PciConfig.DiscoverEndpoints(maxBusToScan: 15);
+
+                for (uint id = 1u; id <= IommuDomainStore.MaxDevices; id++)
+                {
+                    DeviceDescriptor* dev = IommuDomainStore.GetDevicePtr(id);
+                    if (dev->Active == 0 || dev->MsixCapOffset == 0 || dev->MsixTableBir >= 6)
+                    {
+                        continue;
+                    }
+                    ulong barPhys = dev->BarBasePhys[dev->MsixTableBir];
+                    ulong barSize = dev->BarByteSize[dev->MsixTableBir];
+                    if (barPhys == 0 || barPhys >= PciConfig.MaxDirectMapMmioPhys)
+                    {
+                        continue;
+                    }
+                    ulong tableStart = (barPhys + dev->MsixTableOffset) & PageTables.AddrMask;
+                    ulong tableEnd = barPhys + dev->MsixTableOffset + ((ulong)dev->MsixTableCount * 16UL);
+                    ulong barEnd = barPhys + barSize;
+                    if (tableEnd > barEnd)
+                    {
+                        tableEnd = barEnd;
+                    }
+                    for (ulong pg = tableStart; pg < tableEnd; pg += PageTables.Page4K)
+                    {
+                        PageTables.MapKernelMmio4K(pg);
+                    }
+                }
+            }
+
+            bool activated = false;
+            bool intRemapActive = false;
+            if (AcpiIommu.DmarFound && AcpiIommu.DmarIntrRemapSupported && AcpiIommu.DrhdCount > 0)
+            {
+                activated = InitializeIntelVtdUnits();
+                intRemapActive = activated;
+            }
+            else if (AcpiIommu.IvrsFound && AcpiIommu.IvhdCount > 0)
+            {
+                activated = InitializeAmdViUnits();
+                intRemapActive = activated;
+            }
+
+            string kindStr = IommuDomainStore.BackendKind == IommuBackendKind.IntelVtd
+                ? "vtd"
+                : (IommuDomainStore.BackendKind == IommuBackendKind.AmdVi ? "amdvi" : "none");
+
+            Telemetry.Begin("iommu", "init", "pass");
+            Telemetry.FieldDec("active", activated ? 1UL : 0UL);
+            Telemetry.FieldStr("kind", kindStr);
+            Telemetry.FieldDec("mcfg", AcpiIommu.McfgFound ? 1UL : 0UL);
+            Telemetry.FieldDec("dmar", AcpiIommu.DmarFound ? 1UL : 0UL);
+            Telemetry.FieldDec("ivrs", AcpiIommu.IvrsFound ? 1UL : 0UL);
+            Telemetry.FieldDec("intremap", intRemapActive ? 1UL : 0UL);
+            Telemetry.FieldDec("devices", IommuDomainStore.DeviceCount);
+            Telemetry.FieldDec("iommu_frames", IommuDomainStore.AllocatedFrameCount);
+            Telemetry.End();
+
+            SerialCom1.Write("[BASALT] IOMMU init (active=");
+            SerialCom1.WriteDec(activated ? 1UL : 0UL);
+            SerialCom1.Write(" kind=");
+            SerialCom1.Write(kindStr);
+            SerialCom1.Write(" devices=");
+            SerialCom1.WriteDec(IommuDomainStore.DeviceCount);
+            SerialCom1.Write(" frames=");
+            SerialCom1.WriteDec(IommuDomainStore.AllocatedFrameCount);
+            SerialCom1.WriteLine(")");
+        }
+
+        /// <summary>Initializes all discovered Intel VT-d DRHD units with default-deny Root/Context tables, QI, IRTE, and fault IRQs.</summary>
+        /// <returns>True when at least one VT-d unit activated both DMA Translation and Interrupt Remapping.</returns>
+        private static bool InitializeIntelVtdUnits()
+        {
+            uint unitLimit = AcpiIommu.DrhdCount < MaxUnits ? AcpiIommu.DrhdCount : (uint)MaxUnits;
+            int selectedLevels = 4;
+            byte selectedAgaw = 2;
+            bool allCoherent = true;
+
+            for (uint u = 0; u < unitLimit; u++)
+            {
+                DmarDrhdUnit* drhd = AcpiIommu.GetDrhdUnit(u);
+                ulong mmio = drhd->RegisterBasePhys;
+                if (mmio == 0 || mmio >= PciConfig.MaxDirectMapMmioPhys)
+                {
+                    return false;
+                }
+                PageTables.MapKernelMmio4K(mmio);
+                PageTables.MapKernelMmio4K(mmio + PageTables.Page4K);
+
+                ulong cap = KernelPlatform.ReadMmioU64(mmio + VtdRegCap);
+                ulong ecap = KernelPlatform.ReadMmioU64(mmio + VtdRegEcap);
+
+                bool hasIr = (ecap & (1UL << 3)) != 0;
+                bool hasQi = (ecap & (1UL << 1)) != 0;
+                uint sagaw = (uint)((cap >> 8) & 0x1FUL);
+                if (!hasIr || !hasQi || (sagaw & 0x06u) == 0u)
+                {
+                    return false;
+                }
+
+                if ((sagaw & 0x04u) == 0u)
+                {
+                    selectedLevels = 3;
+                    selectedAgaw = 1;
+                }
+                if ((ecap & 1UL) == 0UL)
+                {
+                    allCoherent = false;
+                }
+
+                ulong rootPhys = PhysicalAllocator.AllocZeroFrame4K();
+                ulong irtaPhys = PhysicalAllocator.AllocZeroFrame4K();
+                ulong qiRingPhys = PhysicalAllocator.AllocZeroFrame4K();
+                ulong qiStatPhys = PhysicalAllocator.AllocZeroFrame4K();
+                if (rootPhys == 0 || irtaPhys == 0 || qiRingPhys == 0 || qiStatPhys == 0)
+                {
+                    return false;
+                }
+                IommuDomainStore.RegisterPermanentHardwareFrame(rootPhys);
+                IommuDomainStore.RegisterPermanentHardwareFrame(irtaPhys);
+                IommuDomainStore.RegisterPermanentHardwareFrame(qiRingPhys);
+                IommuDomainStore.RegisterPermanentHardwareFrame(qiStatPhys);
+
+                ulong* rootVirt = (ulong*)KernelPlatform.PhysToVirt(rootPhys);
+                bool coherent = (ecap & 1UL) != 0UL;
+
+                if (!PreallocateContextTableForBus(rootVirt, 0, coherent))
+                {
+                    return false;
+                }
+                for (uint d = 1u; d <= IommuDomainStore.MaxDevices; d++)
+                {
+                    DeviceDescriptor* dev = IommuDomainStore.GetDevicePtr(d);
+                    if (dev->Active != 0 && dev->UnitIndex == u)
+                    {
+                        byte bus = (byte)(dev->Bdf >> 8);
+                        if (!PreallocateContextTableForBus(rootVirt, bus, coherent))
+                        {
+                            return false;
+                        }
+                    }
+                }
+
+                HardwareIommuUnitState* st = GetUnitPtr(u);
+                st->Active = 1u;
+                st->Segment = drhd->Segment;
+                st->FaultRegOffset = (uint)(((cap >> 24) & 0x3FFUL) * 16UL);
+                st->FaultRegCount = (ushort)(((cap >> 40) & 0xFFUL) + 1UL);
+                st->IotlbRegOffset = (uint)((((ecap >> 8) & 0x3FFUL) * 16UL) + 8UL);
+                st->QiTail = 0;
+                st->QiWaitSeq = 0;
+                st->UseEim = (LocalApic.UseX2Apic && (ecap & (1UL << 4)) != 0UL) ? (byte)1 : (byte)0;
+                st->Coherent = coherent ? (byte)1 : (byte)0;
+                st->RequireWbf = (cap & (1UL << 4)) != 0UL ? (byte)1 : (byte)0;
+                st->CachingMode = (cap & (1UL << 7)) != 0UL ? (byte)1 : (byte)0;
+                st->MmioBasePhys = mmio;
+                st->RootTablePhys = rootPhys;
+                st->IrtaTablePhys = irtaPhys;
+                st->QiRingPhys = qiRingPhys;
+                st->QiStatusPhys = qiStatPhys;
+
+                if (st->RequireWbf != 0)
+                {
+                    TriggerVtdWriteBufferFlush(mmio);
+                }
+
+                KernelPlatform.WriteMmioU64(mmio + VtdRegIqt, 0UL);
+                KernelPlatform.WriteMmioU64(mmio + VtdRegIqa, qiRingPhys & PageTables.AddrMask);
+                if (!SetVtdGcmdBit(mmio, VtdGcmdQie, enable: true))
+                {
+                    return false;
+                }
+
+                KernelPlatform.WriteMmioU64(mmio + VtdRegRtaddr, rootPhys & PageTables.AddrMask);
+                if (!PulseVtdOneShotGcmd(mmio, VtdGcmdSrtp))
+                {
+                    return false;
+                }
+                if (!SubmitVtdQiContextAndIotlbWait(st, flushContext: true, domainId: 0))
+                {
+                    return false;
+                }
+                if (!SetVtdGcmdBit(mmio, VtdGcmdTe, enable: true))
+                {
+                    return false;
+                }
+
+                ulong irtaVal = (irtaPhys & PageTables.AddrMask) | (st->UseEim != 0 ? (1UL << 11) : 0UL) | 7UL;
+                KernelPlatform.WriteMmioU64(mmio + VtdRegIrta, irtaVal);
+                if (!PulseVtdOneShotGcmd(mmio, VtdGcmdSirtp))
+                {
+                    return false;
+                }
+                if (!SubmitVtdQiIecWait(st))
+                {
+                    return false;
+                }
+                if (!SetVtdGcmdBit(mmio, VtdGcmdIre, enable: true))
+                {
+                    return false;
+                }
+
+                ClearAllVtdFaultRecords(st);
+                uint bspApic = AcpiMadt.BspApicId;
+                KernelPlatform.WriteMmioU32(mmio + VtdRegFedata, LocalApic.VectorIommuFault);
+                KernelPlatform.WriteMmioU32(mmio + VtdRegFeaddr, 0xFEE0_0000u | ((bspApic & 0xFFu) << 12));
+                KernelPlatform.WriteMmioU32(mmio + VtdRegFeuaddr, bspApic >> 8);
+                KernelPlatform.WriteMmioU32(mmio + VtdRegFectl, 0u);
+
+                ActiveUnitCount++;
+            }
+
+            if (ActiveUnitCount == 0)
+            {
+                return false;
+            }
+
+            IommuDomainStore.ActivateHardware(IommuBackendKind.IntelVtd, selectedLevels, selectedAgaw, allCoherent);
+            return true;
+        }
+
+        /// <summary>Initializes discovered AMD-Vi IVHD units in default-deny Device Table mode when DMAR is absent and IVRS is present.</summary>
+        /// <returns>True when AMD-Vi hardware registers and tables initialized cleanly.</returns>
+        private static bool InitializeAmdViUnits()
+        {
+            uint unitLimit = AcpiIommu.IvhdCount < MaxUnits ? AcpiIommu.IvhdCount : (uint)MaxUnits;
+            for (uint u = 0; u < unitLimit; u++)
+            {
+                IvrsIvhdUnit* ivhd = AcpiIommu.GetIvhdUnit(u);
+                ulong mmio = ivhd->IommuBasePhys;
+                if (mmio == 0 || mmio >= PciConfig.MaxDirectMapMmioPhys)
+                {
+                    return false;
+                }
+                for (ulong off = 0; off < 0x4000UL; off += PageTables.Page4K)
+                {
+                    PageTables.MapKernelMmio4K(mmio + off);
+                }
+
+                ulong devTabPhys = PhysicalAllocator.AllocZeroFrame4K();
+                ulong cmdBufPhys = PhysicalAllocator.AllocZeroFrame4K();
+                ulong evtLogPhys = PhysicalAllocator.AllocZeroFrame4K();
+                ulong irtePhys = PhysicalAllocator.AllocZeroFrame4K();
+                if (devTabPhys == 0 || cmdBufPhys == 0 || evtLogPhys == 0 || irtePhys == 0)
+                {
+                    return false;
+                }
+                IommuDomainStore.RegisterPermanentHardwareFrame(devTabPhys);
+                IommuDomainStore.RegisterPermanentHardwareFrame(cmdBufPhys);
+                IommuDomainStore.RegisterPermanentHardwareFrame(evtLogPhys);
+                IommuDomainStore.RegisterPermanentHardwareFrame(irtePhys);
+
+                HardwareIommuUnitState* st = GetUnitPtr(u);
+                st->Active = 1u;
+                st->Segment = ivhd->Segment;
+                st->Coherent = 1;
+                st->MmioBasePhys = mmio;
+                st->RootTablePhys = devTabPhys;
+                st->IrtaTablePhys = irtePhys;
+                st->QiRingPhys = cmdBufPhys;
+                st->QiStatusPhys = evtLogPhys;
+
+                KernelPlatform.WriteMmioU64(mmio + 0x00UL, devTabPhys & PageTables.AddrMask);
+                KernelPlatform.WriteMmioU64(mmio + 0x08UL, (cmdBufPhys & PageTables.AddrMask) | (8UL << 56));
+                KernelPlatform.WriteMmioU64(mmio + 0x10UL, (evtLogPhys & PageTables.AddrMask) | (8UL << 56));
+                KernelPlatform.WriteMmioU64(mmio + 0x2000UL, 0UL);
+                KernelPlatform.WriteMmioU64(mmio + 0x2008UL, 0UL);
+                KernelPlatform.WriteMmioU64(mmio + 0x2010UL, 0UL);
+                KernelPlatform.WriteMmioU64(mmio + 0x2018UL, 0UL);
+                KernelPlatform.WriteMmioU64(mmio + 0x18UL, (1UL << 0) | (1UL << 2) | (1UL << 3) | (1UL << 12));
+
+                ActiveUnitCount++;
+            }
+
+            if (ActiveUnitCount == 0)
+            {
+                return false;
+            }
+
+            IommuDomainStore.ActivateHardware(IommuBackendKind.AmdVi, 4, 2, coherent: true);
+            return true;
+        }
+
+        /// <summary>Updates the hardware Context Entry for <paramref name="bdf"/> and completes synchronous Context-Cache and IOTLB invalidation.</summary>
+        /// <param name="unitIndex">Owning IOMMU unit index.</param>
+        /// <param name="bdf">16-bit PCI Bus/Device/Function requester identifier.</param>
+        /// <param name="domainId">Non-zero hardware domain identifier.</param>
+        /// <param name="slptRootPhys">4 KiB physical root address of the SLPT, or 0 when clearing.</param>
+        /// <param name="agawCode">VT-d AW encoding (1 for 39-bit, 2 for 48-bit).</param>
+        /// <param name="present">True to install active translation, false to revert to default-deny.</param>
+        internal static void SyncDeviceContextAndFlush(
+            byte unitIndex,
+            ushort bdf,
+            ushort domainId,
+            ulong slptRootPhys,
+            byte agawCode,
+            bool present)
+        {
+            if (unitIndex >= ActiveUnitCount)
+            {
+                return;
+            }
+
+            fixed (TicketSpinLock* lk = &IommuHwLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.IommuHardware);
+                HardwareIommuUnitState* unit = GetUnitPtr(unitIndex);
+                if (unit->Active != 0 && IommuDomainStore.BackendKind == IommuBackendKind.IntelVtd)
+                {
+                    WriteVtdContextEntryAndFlushLocked(unit, bdf, domainId, slptRootPhys, agawCode, present);
+                }
+                IrqSpinLock.Release(lk, tok);
+            }
+        }
+
+        /// <summary>Executes a synchronous hardware IOTLB flush for <paramref name="domainId"/> under <see cref="IommuHwLock"/>.</summary>
+        /// <param name="unitIndex">Owning IOMMU unit index.</param>
+        /// <param name="domainId">Non-zero hardware domain identifier.</param>
+        internal static void FlushIotlbSynchronous(byte unitIndex, ushort domainId)
+        {
+            if (unitIndex >= ActiveUnitCount)
+            {
+                return;
+            }
+
+            fixed (TicketSpinLock* lk = &IommuHwLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.IommuHardware);
+                HardwareIommuUnitState* unit = GetUnitPtr(unitIndex);
+                if (unit->Active != 0 && IommuDomainStore.BackendKind == IommuBackendKind.IntelVtd)
+                {
+                    SubmitVtdQiContextAndIotlbWait(unit, flushContext: false, domainId: domainId);
+                }
+                IrqSpinLock.Release(lk, tok);
+            }
+        }
+
+        /// <summary>Programs a hardware VT-d IRTE locked to <paramref name="bdf"/>, flushes IEC synchronously, and updates the MSI-X table entry.</summary>
+        /// <param name="unitIndex">Owning IOMMU unit index.</param>
+        /// <param name="irteIndex">Zero-based IRTE slot index (0..255).</param>
+        /// <param name="bdf">16-bit PCI Bus/Device/Function requester identifier locked in IRTE SID.</param>
+        /// <param name="cpuVector">Target CPU IDT interrupt vector.</param>
+        /// <param name="msixEntryPhys">Physical address of the 16-byte PCIe MSI-X table entry.</param>
+        /// <param name="enable">True to unmask remapped delivery, or false to mask and clear the IRTE.</param>
+        internal static void ProgramIrteAndMsix(
+            byte unitIndex,
+            uint irteIndex,
+            ushort bdf,
+            byte cpuVector,
+            ulong msixEntryPhys,
+            bool enable)
+        {
+            if (unitIndex >= ActiveUnitCount || irteIndex >= 256u)
+            {
+                return;
+            }
+
+            fixed (TicketSpinLock* lk = &IommuHwLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.IommuHardware);
+                HardwareIommuUnitState* unit = GetUnitPtr(unitIndex);
+                if (unit->Active != 0 && IommuDomainStore.BackendKind == IommuBackendKind.IntelVtd)
+                {
+                    ulong* irte = (ulong*)(KernelPlatform.PhysToVirt(unit->IrtaTablePhys) + ((ulong)irteIndex * 16UL));
+                    if (!enable)
+                    {
+                        if (msixEntryPhys != 0)
+                        {
+                            KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 1u);
+                        }
+                        irte[0] = 0UL;
+                        irte[1] = 0UL;
+                        KernelPlatform.FlushCacheLineIfNeeded((ulong)irte, unit->Coherent != 0);
+                        SubmitVtdQiIecWait(unit);
+                    }
+                    else
+                    {
+                        uint apicId = AcpiMadt.BspApicId;
+                        ulong dstField = unit->UseEim != 0
+                            ? ((ulong)apicId << 32)
+                            : ((ulong)(apicId & 0xFFu) << 40);
+                        ulong irteLow = 1UL | ((ulong)cpuVector << 16) | dstField;
+                        ulong irteHigh = (ulong)bdf | (1UL << 18);
+
+                        irte[1] = irteHigh;
+                        irte[0] = irteLow;
+                        KernelPlatform.FlushCacheLineIfNeeded((ulong)irte, unit->Coherent != 0);
+                        SubmitVtdQiIecWait(unit);
+
+                        if (msixEntryPhys != 0)
+                        {
+                            uint msgAddrLow = 0xFEE0_0010u | ((irteIndex & 0x7FFFu) << 5);
+                            KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 1u);
+                            KernelPlatform.WriteMmioU32(msixEntryPhys + 0UL, msgAddrLow);
+                            KernelPlatform.WriteMmioU32(msixEntryPhys + 4UL, 0u);
+                            KernelPlatform.WriteMmioU32(msixEntryPhys + 8UL, 0u);
+                            KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 0u);
+                        }
+                    }
+                }
+                IrqSpinLock.Release(lk, tok);
+            }
+        }
+
+        /// <summary>Handles hardware IOMMU Fault Event Interrupt (0xE3), immediately quarantining faulting BDFs and queuing teardown.</summary>
+        internal static void HandleFaultInterrupt()
+        {
+            fixed (TicketSpinLock* lk = &IommuHwLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.IommuHardware);
+                for (uint u = 0; u < ActiveUnitCount; u++)
+                {
+                    HardwareIommuUnitState* unit = GetUnitPtr(u);
+                    if (unit->Active == 0 || IommuDomainStore.BackendKind != IommuBackendKind.IntelVtd)
+                    {
+                        continue;
+                    }
+
+                    ulong mmio = unit->MmioBasePhys;
+                    for (uint i = 0; i < unit->FaultRegCount; i++)
+                    {
+                        ulong frcdAddr = mmio + unit->FaultRegOffset + ((ulong)i * 16UL);
+                        ulong high = KernelPlatform.ReadMmioU64(frcdAddr + 8UL);
+                        if ((high & (1UL << 63)) == 0UL)
+                        {
+                            continue;
+                        }
+                        ulong low = KernelPlatform.ReadMmioU64(frcdAddr);
+                        KernelPlatform.WriteMmioU32(frcdAddr + 12UL, 1u << 31);
+
+                        ushort sid = (ushort)(high & 0xFFFFUL);
+                        byte reason = (byte)((high >> 32) & 0xFFUL);
+                        byte isRead = (byte)((high >> 62) & 1UL);
+                        ulong faultIova = low & ~0xFFFUL;
+
+                        TotalHardwareFaults++;
+                        LastFaultBdf = sid;
+                        LastFaultReason = reason;
+                        LastFaultIova = faultIova;
+
+                        if (AcpiIommu.TryResolveEcamAddress(
+                            unit->Segment,
+                            (byte)(sid >> 8),
+                            (byte)((sid >> 3) & 0x1F),
+                            (byte)(sid & 0x7),
+                            0u,
+                            out ulong ecamPhys))
+                        {
+                            PciConfig.SetCommandFlags(ecamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
+                        }
+                        WriteVtdContextEntryAndFlushLocked(unit, sid, domainId: 0, slptRootPhys: 0, agawCode: 0, present: false);
+
+                        if (_faultCount < MaxPendingFaults)
+                        {
+                            PendingIommuFault* dst = GetPendingFaultPtr(_faultTail);
+                            dst->Segment = unit->Segment;
+                            dst->SourceBdf = sid;
+                            dst->FaultReason = reason;
+                            dst->IsRead = isRead;
+                            dst->Pad = 0;
+                            dst->FaultIova = faultIova;
+                            _faultTail = (_faultTail + 1u) & (MaxPendingFaults - 1u);
+                            _faultCount++;
+                            fixed (uint* hp = &HasPendingFaults)
+                            {
+                                CpuNative.VolatileWriteU32(hp, 1u);
+                            }
+                        }
+                    }
+
+                    KernelPlatform.WriteMmioU32(mmio + VtdRegFsts, 0x7Du);
+                }
+                IrqSpinLock.Release(lk, tok);
+            }
+        }
+
+        /// <summary>Drains queued hardware IOMMU faults in clean Ring-0 scheduler context, terminating owning tasks and posting FaultRecords.</summary>
+        internal static void DrainPendingFaults()
+        {
+            fixed (uint* hp = &HasPendingFaults)
+            {
+                if (CpuNative.VolatileReadU32(hp) == 0u)
+                {
+                    return;
+                }
+            }
+
+            while (true)
+            {
+                PendingIommuFault rec = default;
+                bool hasOne = false;
+
+                fixed (TicketSpinLock* lk = &IommuHwLock)
+                {
+                    SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.IommuHardware);
+                    if (_faultCount > 0u)
+                    {
+                        rec = *GetPendingFaultPtr(_faultHead);
+                        _faultHead = (_faultHead + 1u) & (MaxPendingFaults - 1u);
+                        _faultCount--;
+                        hasOne = true;
+                        if (_faultCount == 0u)
+                        {
+                            fixed (uint* hp = &HasPendingFaults)
+                            {
+                                CpuNative.VolatileWriteU32(hp, 0u);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        fixed (uint* hp = &HasPendingFaults)
+                        {
+                            CpuNative.VolatileWriteU32(hp, 0u);
+                        }
+                    }
+                    IrqSpinLock.Release(lk, tok);
+                }
+
+                if (!hasOne)
+                {
+                    break;
+                }
+
+                uint ownerTaskId = 0;
+                bool foundOwner;
+                fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+                fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+                {
+                    SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                    SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                    foundOwner = IommuDomainStore.QuarantineFaultingDeviceByBdfLocked(rec.Segment, rec.SourceBdf, out ownerTaskId);
+                    IrqSpinLock.Release(vlk, vTok);
+                    IrqSpinLock.Release(tlk, tTok);
+                }
+
+                if (!foundOwner || ownerTaskId == 0)
+                {
+                    continue;
+                }
+
+                TaskControlBlock* owner = TaskManager.GetTaskById(ownerTaskId);
+                if (owner == null || owner->State == TaskState.Free)
+                {
+                    continue;
+                }
+
+                bool freeze = (owner->Flags & TaskFlags.FreezeOnFault) != 0;
+                FaultRecord faultRec = new FaultRecord
+                {
+                    FaultingTask = ownerTaskId,
+                    FaultKind = FaultKinds.IommuDma,
+                    ExtraCode = ((uint)rec.SourceBdf << 16) | rec.FaultReason,
+                    FaultRip = 0,
+                    FaultAddress = rec.FaultIova,
+                    FrozenStateHandle = 0
+                };
+                TaskManager.StopOrFreezeTask(owner, freeze, faultFrame: null, faultingThreadId: 0u, in faultRec);
+            }
+        }
+
+        /// <summary>Allocates and links a zeroed default-deny 4 KiB VT-d Context Table for <paramref name="bus"/> if not already present.</summary>
+        /// <param name="rootVirt">Higher-half pointer to the 256-entry Root Table.</param>
+        /// <param name="bus">PCI bus number (0..255).</param>
+        /// <param name="coherent">True when VT-d page walks snoop CPU caches.</param>
+        /// <returns>True if the bus entry is linked to a valid Context Table.</returns>
+        private static bool PreallocateContextTableForBus(ulong* rootVirt, byte bus, bool coherent)
+        {
+            ulong* rootEntry = rootVirt + ((int)bus * 2);
+            if ((rootEntry[0] & 1UL) != 0UL)
+            {
+                return true;
+            }
+            ulong ctxPhys = PhysicalAllocator.AllocZeroFrame4K();
+            if (ctxPhys == 0)
+            {
+                return false;
+            }
+            IommuDomainStore.RegisterPermanentHardwareFrame(ctxPhys);
+            rootEntry[1] = 0UL;
+            rootEntry[0] = (ctxPhys & PageTables.AddrMask) | 1UL;
+            KernelPlatform.FlushCacheLineIfNeeded((ulong)rootEntry, coherent);
+            return true;
+        }
+
+        /// <summary>Writes a VT-d Context Entry for <paramref name="bdf"/> and executes synchronous Context-Cache and IOTLB invalidation under IommuHwLock.</summary>
+        /// <param name="unit">Target VT-d hardware unit state.</param>
+        /// <param name="bdf">16-bit PCI Bus/Device/Function identifier.</param>
+        /// <param name="domainId">Non-zero hardware domain identifier when installing, or 0 for global flush.</param>
+        /// <param name="slptRootPhys">4 KiB physical root address of the device SLPT.</param>
+        /// <param name="agawCode">VT-d AW encoding.</param>
+        /// <param name="present">True to install active translation, or false to clear.</param>
+        private static void WriteVtdContextEntryAndFlushLocked(
+            HardwareIommuUnitState* unit,
+            ushort bdf,
+            ushort domainId,
+            ulong slptRootPhys,
+            byte agawCode,
+            bool present)
+        {
+            byte bus = (byte)(bdf >> 8);
+            byte devFn = (byte)(bdf & 0xFF);
+            ulong* rootVirt = (ulong*)KernelPlatform.PhysToVirt(unit->RootTablePhys);
+            ulong rootLow = rootVirt[(int)bus * 2];
+            if ((rootLow & 1UL) == 0UL)
+            {
+                return;
+            }
+
+            ulong ctxTablePhys = rootLow & PageTables.AddrMask;
+            ulong* ctxEntry = (ulong*)(KernelPlatform.PhysToVirt(ctxTablePhys) + ((ulong)devFn * 16UL));
+
+            ctxEntry[0] = 0UL;
+            ctxEntry[1] = 0UL;
+            KernelPlatform.FlushCacheLineIfNeeded((ulong)ctxEntry, unit->Coherent != 0);
+
+            if (present && slptRootPhys != 0 && domainId != 0)
+            {
+                ctxEntry[1] = ((ulong)domainId << 8) | ((ulong)agawCode & 7UL);
+                ctxEntry[0] = (slptRootPhys & PageTables.AddrMask) | 1UL;
+                KernelPlatform.FlushCacheLineIfNeeded((ulong)ctxEntry, unit->Coherent != 0);
+            }
+
+            if (unit->RequireWbf != 0)
+            {
+                TriggerVtdWriteBufferFlush(unit->MmioBasePhys);
+            }
+            SubmitVtdQiContextAndIotlbWait(unit, flushContext: true, domainId: 0);
+        }
+
+        /// <summary>Updates a persistent VT-d Global Command bit and waits for the matching Global Status bit.</summary>
+        /// <param name="mmio">Physical base address of the VT-d unit.</param>
+        /// <param name="bit">Single persistent GCMD/GSTS bit to set or clear.</param>
+        /// <param name="enable">True to set the bit, false to clear it.</param>
+        /// <returns>True when GSTS matched the requested bit within the bounded hardware timeout.</returns>
+        private static bool SetVtdGcmdBit(ulong mmio, uint bit, bool enable)
+        {
+            uint cur = KernelPlatform.ReadMmioU32(mmio + VtdRegGsts) & VtdGcmdPreserveMask;
+            uint next = enable ? (cur | bit) : (cur & ~bit);
+            KernelPlatform.WriteMmioU32(mmio + VtdRegGcmd, next);
+            for (uint i = 0; i < 10_000_000u; i++)
+            {
+                uint gsts = KernelPlatform.ReadMmioU32(mmio + VtdRegGsts);
+                if (enable ? ((gsts & bit) != 0u) : ((gsts & bit) == 0u))
+                {
+                    return true;
+                }
+                CpuNative.SpinPause();
+            }
+            return false;
+        }
+
+        /// <summary>Pulses a one-shot VT-d Global Command trigger (SRTP or SIRTP) and waits for completion in GSTS.</summary>
+        /// <param name="mmio">Physical base address of the VT-d unit.</param>
+        /// <param name="oneShotBit">One-shot GCMD bit such as <see cref="VtdGcmdSrtp"/> or <see cref="VtdGcmdSirtp"/>.</param>
+        /// <returns>True when GSTS acknowledged the pointer latch.</returns>
+        private static bool PulseVtdOneShotGcmd(ulong mmio, uint oneShotBit)
+        {
+            uint cur = KernelPlatform.ReadMmioU32(mmio + VtdRegGsts) & VtdGcmdPreserveMask;
+            KernelPlatform.WriteMmioU32(mmio + VtdRegGcmd, cur | oneShotBit);
+            for (uint i = 0; i < 10_000_000u; i++)
+            {
+                if ((KernelPlatform.ReadMmioU32(mmio + VtdRegGsts) & oneShotBit) != 0u)
+                {
+                    return true;
+                }
+                CpuNative.SpinPause();
+            }
+            return false;
+        }
+
+        /// <summary>Executes a VT-d Write Buffer Flush when CAP.RWBF is asserted.</summary>
+        /// <param name="mmio">Physical base address of the VT-d unit.</param>
+        private static void TriggerVtdWriteBufferFlush(ulong mmio)
+        {
+            uint cur = KernelPlatform.ReadMmioU32(mmio + VtdRegGsts) & VtdGcmdPreserveMask;
+            KernelPlatform.WriteMmioU32(mmio + VtdRegGcmd, cur | VtdGcmdWbf);
+            for (uint i = 0; i < 10_000_000u; i++)
+            {
+                if ((KernelPlatform.ReadMmioU32(mmio + VtdRegGsts) & VtdGcmdWbf) == 0u)
+                {
+                    return;
+                }
+                CpuNative.SpinPause();
+            }
+        }
+
+        /// <summary>Enqueues one 128-bit Queued Invalidation descriptor into <paramref name="unit"/>.</summary>
+        /// <param name="unit">Target VT-d hardware unit.</param>
+        /// <param name="low">Low 64-bit descriptor word.</param>
+        /// <param name="high">High 64-bit descriptor word.</param>
+        private static void EnqueueVtdQiDescriptor(HardwareIommuUnitState* unit, ulong low, ulong high)
+        {
+            ulong* slot = (ulong*)(KernelPlatform.PhysToVirt(unit->QiRingPhys) + ((ulong)unit->QiTail << 4));
+            slot[0] = low;
+            slot[1] = high;
+            KernelPlatform.FlushCacheLineIfNeeded((ulong)slot, unit->Coherent != 0);
+            unit->QiTail = (unit->QiTail + 1u) & 255u;
+        }
+
+        /// <summary>Appends an Invalidation Wait Descriptor, rings IQT, and spins until hardware writes the completion sequence.</summary>
+        /// <param name="unit">Target VT-d hardware unit.</param>
+        /// <returns>True once hardware confirmed completion of all preceding QI descriptors.</returns>
+        private static bool CommitAndWaitVtdQi(HardwareIommuUnitState* unit)
+        {
+            uint seq = unit->QiWaitSeq + 1u;
+            if (seq == 0u)
+            {
+                seq = 1u;
+            }
+            unit->QiWaitSeq = seq;
+
+            ulong waitLow = 0x05UL | (1UL << 5) | ((ulong)seq << 32);
+            ulong waitHigh = unit->QiStatusPhys & ~0x3UL;
+            EnqueueVtdQiDescriptor(unit, waitLow, waitHigh);
+
+            KernelPlatform.WriteMmioU64(unit->MmioBasePhys + VtdRegIqt, (ulong)unit->QiTail << 4);
+
+            uint* statusWord = (uint*)KernelPlatform.PhysToVirt(unit->QiStatusPhys);
+            for (uint i = 0; i < 10_000_000u; i++)
+            {
+                if (CpuNative.VolatileReadU32(statusWord) == seq)
+                {
+                    return true;
+                }
+                CpuNative.SpinPause();
+            }
+            return false;
+        }
+
+        /// <summary>Submits synchronous VT-d Context-Cache and IOTLB invalidations through Queued Invalidation.</summary>
+        /// <param name="unit">Target VT-d hardware unit.</param>
+        /// <param name="flushContext">True to include a Global Context-Cache invalidation descriptor.</param>
+        /// <param name="domainId">Non-zero domain identifier for domain-selective IOTLB flush, or 0 for global IOTLB flush.</param>
+        /// <returns>True when hardware acknowledged completion.</returns>
+        private static bool SubmitVtdQiContextAndIotlbWait(HardwareIommuUnitState* unit, bool flushContext, ushort domainId)
+        {
+            if (flushContext)
+            {
+                EnqueueVtdQiDescriptor(unit, (1UL << 4) | 0x01UL, 0UL);
+            }
+            ulong iotlbLow = domainId != 0
+                ? ((2UL << 4) | (1UL << 6) | (1UL << 7) | 0x02UL | ((ulong)domainId << 16))
+                : ((1UL << 4) | (1UL << 6) | (1UL << 7) | 0x02UL);
+            EnqueueVtdQiDescriptor(unit, iotlbLow, 0UL);
+            return CommitAndWaitVtdQi(unit);
+        }
+
+        /// <summary>Submits a synchronous global Interrupt Entry Cache invalidation through Queued Invalidation.</summary>
+        /// <param name="unit">Target VT-d hardware unit.</param>
+        /// <returns>True when hardware acknowledged completion.</returns>
+        private static bool SubmitVtdQiIecWait(HardwareIommuUnitState* unit)
+        {
+            EnqueueVtdQiDescriptor(unit, 0x04UL, 0UL);
+            return CommitAndWaitVtdQi(unit);
+        }
+
+        /// <summary>Clears any pre-existing firmware fault status or fault recording entries before unmasking fault interrupts.</summary>
+        /// <param name="unit">Target VT-d hardware unit.</param>
+        private static void ClearAllVtdFaultRecords(HardwareIommuUnitState* unit)
+        {
+            ulong mmio = unit->MmioBasePhys;
+            for (uint i = 0; i < unit->FaultRegCount; i++)
+            {
+                ulong frcdAddr = mmio + unit->FaultRegOffset + ((ulong)i * 16UL);
+                ulong high = KernelPlatform.ReadMmioU64(frcdAddr + 8UL);
+                if ((high & (1UL << 63)) != 0UL)
+                {
+                    KernelPlatform.WriteMmioU32(frcdAddr + 12UL, 1u << 31);
+                }
+            }
+            KernelPlatform.WriteMmioU32(mmio + VtdRegFsts, 0x7Du);
+        }
+    }
+}

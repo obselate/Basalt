@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Capabilities;
+using Basalt.Kernel.Io;
 using Basalt.Kernel.Ipc;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
@@ -40,6 +41,9 @@ namespace Basalt.Kernel.Audit
 
         /// <summary>4 KiB frames owned by active VMOs (frame lists plus backing data and thread stack pages).</summary>
         internal ulong VmoFrames;
+
+        /// <summary>4 KiB frames owned by IOMMU hardware tables (Root, Context, IRTA, QI) and active device SLPT hierarchies.</summary>
+        internal ulong IommuFrames;
 
         /// <summary>Count of writable-and-executable leaf mappings detected across kernel and task PML4 trees.</summary>
         internal ulong RwxViolations;
@@ -93,6 +97,18 @@ namespace Basalt.Kernel.Audit
                 return false;
             }
             if (sizeof(CoreRunQueue) * TicklessPolicy.MaxCpus > sizeof(AllCoreRunQueuesStorage))
+            {
+                return false;
+            }
+            if (sizeof(DeviceDescriptor) * IommuDomainStore.MaxDevices > sizeof(DeviceTableStorage))
+            {
+                return false;
+            }
+            if (sizeof(DmaBindingEntry) * IommuDomainStore.MaxDmaBindings > sizeof(DmaBindingStorage))
+            {
+                return false;
+            }
+            if (sizeof(IrqEventEntry) * IommuDomainStore.MaxIrqEvents > sizeof(IrqEventStorage))
             {
                 return false;
             }
@@ -218,6 +234,7 @@ namespace Basalt.Kernel.Audit
             report.KernelTableFrames = PageTables.KernelTableFrameCount;
             report.CpuFrames = KernelPlatform.GetCpuLocalFrameCount();
             report.ThreadFrames = TaskManager.CountActiveThreadFramesLocked();
+            report.IommuFrames = IommuDomainStore.AllocatedFrameCount;
 
             if (!VerifyStorageLayouts())
             {
@@ -342,6 +359,20 @@ namespace Basalt.Kernel.Audit
                                 report.HandleIntegrityViolations++;
                             }
                         }
+                        else if (slots[s].Kind == ObjectKind.DeviceCap)
+                        {
+                            if (!IommuDomainStore.IsDeviceHeldByLocked(slots[s].ObjectId, task->TaskId, (uint)s, slots[s].TargetGeneration))
+                            {
+                                report.HandleIntegrityViolations++;
+                            }
+                        }
+                        else if (slots[s].Kind == ObjectKind.IrqEvent)
+                        {
+                            if (!IommuDomainStore.IsIrqEventHeldByLocked(slots[s].ObjectId, task->TaskId, (uint)s, slots[s].TargetGeneration))
+                            {
+                                report.HandleIntegrityViolations++;
+                            }
+                        }
                     }
                 }
 
@@ -361,6 +392,37 @@ namespace Basalt.Kernel.Audit
                 }
 
                 report.HandleIntegrityViolations += ChannelStore.AuditEndpointsLocked();
+
+                ulong walkedIommu = 0;
+                for (uint f = 0; f < IommuDomainStore.PermanentHwFrameCount; f++)
+                {
+                    MarkUniqueOwnedFrame(
+                        IommuDomainStore.GetPermanentHwFramePhys(f),
+                        seenWords,
+                        freeWords,
+                        usedWords,
+                        ref report.HandleIntegrityViolations);
+                    walkedIommu++;
+                }
+                for (uint d = 1u; d <= IommuDomainStore.MaxDevices; d++)
+                {
+                    DeviceDescriptor* dev = IommuDomainStore.GetDevicePtr(d);
+                    if (dev != null && dev->Active != 0 && dev->SlptRootPhys != 0)
+                    {
+                        walkedIommu += IommuDomainStore.WalkSlptUniqueFrames(
+                            dev->SlptRootPhys,
+                            IommuDomainStore.SlptLevels,
+                            seenWords,
+                            freeWords,
+                            usedWords,
+                            ref report.HandleIntegrityViolations);
+                    }
+                }
+                if (walkedIommu != report.IommuFrames)
+                {
+                    report.HandleIntegrityViolations++;
+                }
+                report.HandleIntegrityViolations += IommuDomainStore.AuditLocked();
 
                 for (uint v = 0; v < VmoStore.MaxVmos; v++)
                 {
@@ -448,7 +510,8 @@ namespace Basalt.Kernel.Audit
                             + report.CpuFrames
                             + report.TaskFrames
                             + report.ThreadFrames
-                            + report.VmoFrames;
+                            + report.VmoFrames
+                            + report.IommuFrames;
             report.FrameAccountingDelta = accounted >= report.TotalFrames
                 ? (accounted - report.TotalFrames)
                 : (report.TotalFrames - accounted);

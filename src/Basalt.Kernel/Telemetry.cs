@@ -87,6 +87,7 @@ namespace Basalt.Kernel
             FieldDec("tasks", report.TaskFrames);
             FieldDec("threads", report.ThreadFrames);
             FieldDec("vmos", report.VmoFrames);
+            FieldDec("iommu", report.IommuFrames);
             FieldDec("rwx", report.RwxViolations);
             FieldDec("sup", report.SupervisorBoundaryViolations);
             FieldDec("handles", report.HandleIntegrityViolations);

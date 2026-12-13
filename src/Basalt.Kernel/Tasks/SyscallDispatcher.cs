@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Capabilities;
+using Basalt.Kernel.Io;
 using Basalt.Kernel.Ipc;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
@@ -69,7 +70,14 @@ namespace Basalt.Kernel.Tasks
 
                         case ObjectKind.Channel:
                         case ObjectKind.Thread:
+                        case ObjectKind.IrqEvent:
                             TaskManager.InvalidateHandleSlotLocked(caller, slotIdx);
+                            status = KernelStatus.Ok;
+                            break;
+
+                        case ObjectKind.DeviceCap:
+                            IommuDomainStore.OnDeviceCapClosedLocked(caller, slot->ObjectId, slot->TargetGeneration);
+                            TaskManager.ClearSlotForLinearMoveLocked(caller, slotIdx);
                             status = KernelStatus.Ok;
                             break;
 
@@ -384,6 +392,32 @@ namespace Basalt.Kernel.Tasks
                         frame->Arg3,
                         frame->Arg4,
                         frame->Arg5);
+                    break;
+
+                case 12:
+                    frame->ReturnStatus = (long)IommuDomainStore.BindVmo(
+                        caller,
+                        frame->Arg0,
+                        frame->Arg1,
+                        frame->Arg2,
+                        (DmaRights)(uint)frame->Arg3);
+                    break;
+
+                case 13:
+                    frame->ReturnStatus = (long)IommuDomainStore.MapMmioBar(
+                        caller,
+                        frame->Arg0,
+                        (uint)frame->Arg1,
+                        frame->Arg2,
+                        out frame->OutValue0);
+                    break;
+
+                case 14:
+                    frame->ReturnStatus = (long)IommuDomainStore.BindIrqEvent(
+                        caller,
+                        frame->Arg0,
+                        (uint)frame->Arg1,
+                        out frame->OutValue0);
                     break;
 
                 default:

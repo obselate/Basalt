@@ -32,13 +32,14 @@ namespace Basalt.Verify
             CheckRing0VectorAndToolchainFlags(repoRoot, errors);
             CheckWarningsAsErrorsEverywhere(repoRoot, errors);
             CheckSipInvariants(repoRoot, errors);
+            CheckIommuHardwareInvariants(repoRoot, errors);
 
             if (errors.Count > 0)
             {
                 throw new InvalidOperationException($"Engineering invariant audit failed ({errors.Count} issues):\n" + string.Join("\n", errors.Take(25)));
             }
 
-            Console.WriteLine("[VERIFY] Engineering invariant code audit ok (MEM-01, MEM-03, SMP-01, SMP-02, SCHED-01, SCHED-02, SCHED-03, SIP-02, VER-01, VER-02)");
+            Console.WriteLine("[VERIFY] Engineering invariant code audit ok (MEM-01, MEM-03, SMP-01, SMP-02, SCHED-01, SCHED-02, SCHED-03, SIP-02, HW-01, HW-02, VER-01, VER-02)");
         }
 
         /// <summary>Enforces VER-02 requiring host tools to live in structured modular project folders rather than loose tools/*.cs scripts.</summary>
@@ -376,6 +377,40 @@ namespace Basalt.Verify
             var lintArgs = new List<string> { "--strict" };
             lintArgs.AddRange(gsFiles);
             ProcessRunner.RunChecked(gslintExe, lintArgs.ToArray(), repoRoot);
+        }
+
+        /// <summary>Enforces HW-01 (mandatory IOMMU fail-closed + synchronous DMA unbind before free) and HW-02 (MSI-X BAR exclusion + UC+NX mapping).</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="errors">Error accumulator list.</param>
+        private static void CheckIommuHardwareInvariants(string repoRoot, List<string> errors)
+        {
+            string domainStore = Path.Combine(repoRoot, "src", "Basalt.Kernel", "Io", "IommuDomainStore.cs");
+            if (!File.Exists(domainStore))
+            {
+                errors.Add("[HW-01] Missing src/Basalt.Kernel/Io/IommuDomainStore.cs");
+            }
+            else
+            {
+                string text = File.ReadAllText(domainStore);
+                if (!text.Contains("KernelStatus.IommuRequired", StringComparison.Ordinal))
+                {
+                    errors.Add("[HW-01] IommuDomainStore.cs must fail closed with KernelStatus.IommuRequired when IOMMU is inactive");
+                }
+                if (!text.Contains("PciConfig.DoesPageOverlapMsix", StringComparison.Ordinal))
+                {
+                    errors.Add("[HW-02] IommuDomainStore.cs must exclude MSI-X Table/PBA pages via PciConfig.DoesPageOverlapMsix");
+                }
+                if (!text.Contains("PageTables.MapUserMmio4K", StringComparison.Ordinal))
+                {
+                    errors.Add("[HW-02] IommuDomainStore.cs must map Ring-3 PCIe BAR pages via PageTables.MapUserMmio4K (UC+NX)");
+                }
+            }
+
+            string vmoStore = Path.Combine(repoRoot, "src", "Basalt.Kernel", "Memory", "VmoStore.cs");
+            if (!File.Exists(vmoStore) || !File.ReadAllText(vmoStore).Contains("IommuDomainStore.UnbindVmoDmaLocked", StringComparison.Ordinal))
+            {
+                errors.Add("[HW-01] VmoStore.cs must synchronously unbind IOMMU DMA mappings via IommuDomainStore.UnbindVmoDmaLocked before frame release");
+            }
         }
     }
 }

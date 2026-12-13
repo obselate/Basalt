@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Capabilities;
+using Basalt.Kernel.Io;
 using Basalt.Kernel.Ipc;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Sync;
@@ -111,6 +112,7 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Resets all task slots, initializes generation counters to 1, and clears VMO and channel tables.</summary>
         internal static void Reset()
         {
+            IommuDomainStore.ResetAllForTests();
             VmoStore.Reset();
             ChannelStore.Reset();
             HostExitedThreadMask = 0;
@@ -254,6 +256,7 @@ namespace Basalt.Kernel.Tasks
                 fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
                 {
                     SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                    IommuDomainStore.OnTaskDestroyedLocked(id);
                     VmoStore.DestroyOwnedByTaskLocked(id);
                     VmoStore.RemoveTaskReferencesLocked(id);
                     IrqSpinLock.Release(vlk, vTok);
@@ -345,6 +348,14 @@ namespace Basalt.Kernel.Tasks
             else if (kind == ObjectKind.Thread && objectId >= 1u && objectId <= (uint)HostThreadGenerations.Length)
             {
                 targetGen = HostThreadGenerations[objectId - 1u];
+            }
+            else if (kind == ObjectKind.DeviceCap)
+            {
+                targetGen = IommuDomainStore.GetDeviceGenerationLocked(objectId);
+            }
+            else if (kind == ObjectKind.IrqEvent)
+            {
+                targetGen = IommuDomainStore.GetIrqEventGenerationLocked(objectId);
             }
             return TryInsertHandleWithTargetGenLocked(task, kind, rights, objectId, targetGen, isDerivedGrant, incrementThreadRef: true, out handle, out slotIndex);
         }
@@ -452,10 +463,15 @@ namespace Basalt.Kernel.Tasks
             CapabilitySlot* slots = (CapabilitySlot*)task->HandleSlots;
             ObjectKind prevKind = slots[slotIndex].Kind;
             uint prevObjId = slots[slotIndex].ObjectId;
+            uint prevTargetGen = slots[slotIndex].TargetGeneration;
             CapabilityTableOps.ClearSlotAndBumpGeneration(slots, MaxHandlesPerTask, slotIndex);
             if (prevKind == ObjectKind.Channel && prevObjId != 0)
             {
                 ChannelStore.OnEndpointHandleClosedLocked(prevObjId, 0UL);
+            }
+            else if (prevKind == ObjectKind.IrqEvent && prevObjId != 0)
+            {
+                IommuDomainStore.OnIrqEventClosedLocked(prevObjId, prevTargetGen, 0UL);
             }
         }
 

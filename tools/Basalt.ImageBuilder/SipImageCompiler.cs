@@ -6,13 +6,14 @@ namespace Basalt.ImageBuilder
     /// <summary>Compiles Ring-3 G# NativeAOT SIP projects and unmodified Stage 4 ELF64/PE32+ guest binaries deterministically.</summary>
     internal static class SipImageCompiler
     {
-        /// <summary>Builds ZeroCore facades, SUPERVISOR.EXE, RINGBENCH.EXE, PICOHOST.EXE, GUESTELF.ELF, and GUESTPE.EXE.</summary>
+        /// <summary>Builds ZeroCore facades, SUPERVISOR.EXE, RINGBENCH.EXE, PICOHOST.EXE, NVME.EXE, GUESTELF.ELF, and GUESTPE.EXE.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="ilcPath">Resolved path to the ilc 11.0.0 compiler executable.</param>
         /// <param name="objDir">Intermediate native object output directory.</param>
         /// <param name="supervisorOutExe">Destination PE32+ path for SUPERVISOR.EXE.</param>
         /// <param name="ringBenchOutExe">Destination PE32+ path for RINGBENCH.EXE.</param>
         /// <param name="picoHostOutExe">Destination PE32+ path for PICOHOST.EXE.</param>
+        /// <param name="nvmeOutExe">Destination PE32+ path for NVME.EXE.</param>
         /// <param name="guestElfOut">Destination static ELF64 path for GUESTELF.ELF.</param>
         /// <param name="guestPeOut">Destination PE32+ path for GUESTPE.EXE.</param>
         /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
@@ -24,6 +25,7 @@ namespace Basalt.ImageBuilder
             string supervisorOutExe,
             string ringBenchOutExe,
             string picoHostOutExe,
+            string nvmeOutExe,
             string guestElfOut,
             string guestPeOut,
             bool noIncremental,
@@ -34,12 +36,14 @@ namespace Basalt.ImageBuilder
             string supProj = Path.Combine(repoRoot, "user", "Basalt.Sip.Supervisor", "Basalt.Sip.Supervisor.gsproj");
             string benchProj = Path.Combine(repoRoot, "user", "Basalt.Sip.RingBench", "Basalt.Sip.RingBench.gsproj");
             string picoProj = Path.Combine(repoRoot, "user", "Basalt.Sip.PicoHost", "Basalt.Sip.PicoHost.gsproj");
+            string nvmeProj = Path.Combine(repoRoot, "user", "Basalt.Sip.NvmeDriver", "Basalt.Sip.NvmeDriver.gsproj");
 
             BuildDotnetProject(sysRuntimeProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(sysInteropProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(supProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(benchProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(picoProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(nvmeProj, repoRoot, noIncremental, runProcess);
 
             string zeroCoreDll = Path.Combine(repoRoot, "src", "Basalt.ZeroCore", "bin", "Release", "net11.0", "Basalt.ZeroCore.dll");
             string sysRuntimeDll = Path.Combine(repoRoot, "user", "Interop", "Basalt.ZeroCore.SystemRuntime", "bin", "Release", "net11.0", "System.Runtime.dll");
@@ -118,6 +122,21 @@ namespace Basalt.ImageBuilder
                 [picoObj, sipAbiObj, picoTrapObj],
                 "0x7000000000",
                 picoHostOutExe,
+                runProcess);
+
+            string nvmeDll = Path.Combine(repoRoot, "user", "Basalt.Sip.NvmeDriver", "bin", "Release", "net11.0", "Basalt.Sip.NvmeDriver.dll");
+            string nvmeObj = Path.Combine(objDir, "Basalt.Sip.NvmeDriver.obj");
+            CompileAndLinkSip(
+                repoRoot,
+                ilcPath,
+                nvmeDll,
+                zeroCoreDll,
+                sysRuntimeDll,
+                sysInteropDll,
+                nvmeObj,
+                [nvmeObj, sipAbiObj],
+                "0x140000000",
+                nvmeOutExe,
                 runProcess);
 
             BuildGuestBinaries(repoRoot, objDir, guestElfOut, guestPeOut, runProcess);

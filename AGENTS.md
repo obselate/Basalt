@@ -18,9 +18,9 @@ Basalt is a capability-based hybrid microkernel operating system built in `.NET 
 | `global.json` | Pins `.NET 11.0.100` SDK (`latestPatch`) and `Gsharp.NET.Sdk 0.6.85` |
 | `Directory.Build.props` | Enforces `<TreatWarningsAsErrors>true</TreatWarningsAsErrors>` and `<MSBuildTreatWarningsAsErrors>true</MSBuildTreatWarningsAsErrors>` across all `.csproj` and `.gsproj` projects |
 | `src/Basalt.ZeroCore/` | Minimal `<NoStdLib>true</NoStdLib>` core library for zero-GC Ring-0 `C# 15` and Ring-3 `G#` `SIPs` |
-| `src/Basalt.Kernel/` | Ring-0 `x86_64` capability microkernel (`Uefi/`, `Arch/x86_64/`, `Platform/`, `Sync/`, `Capabilities/`, `Memory/`, `Ipc/`, `Tasks/`, `Sched/`, `Audit/`) |
-| `user/` | Ring-3 `G#` NativeAOT `SIPs` (`Basalt.Sip.Supervisor`, `Basalt.Sip.RingBench`, `Basalt.Sip.PicoHost`), unmodified foreign test guests (`Guests/guest_elf.S`, `Guests/guest_pe.S`), shared `Common/` ABI, and `Interop/` `ZeroCore` type-forwarder facades |
-| `tests/Basalt.Kernel.Tests/` | Dual-target Linux host unit tests (13 suites including `AcpiMadt`, `TicklessPolicy`, `PeImageLoader`, `ChannelStore` IPC/wait-set/linear-move, 8-thread parallel spinlock stress, Pre-Stage-4 hardening tests, Stage 4 `PicoTrap` reflection/validation tests, and a 50,000-step deterministic seeded fuzzer over pure Ring-0 modules with zero `#if`) |
+| `src/Basalt.Kernel/` | Ring-0 `x86_64` capability microkernel (`Uefi/`, `Arch/x86_64/`, `Platform/`, `Sync/`, `Capabilities/`, `Memory/`, `Ipc/`, `Io/`, `Tasks/`, `Sched/`, `Audit/`) |
+| `user/` | Ring-3 `G#` NativeAOT `SIPs` (`Basalt.Sip.Supervisor`, `Basalt.Sip.RingBench`, `Basalt.Sip.PicoHost`, `Basalt.Sip.NvmeDriver`), unmodified foreign test guests (`Guests/guest_elf.S`, `Guests/guest_pe.S`), shared `Common/` ABI, and `Interop/` `ZeroCore` type-forwarder facades |
+| `tests/Basalt.Kernel.Tests/` | Dual-target Linux host unit tests (14 suites including `AcpiMadt`, `TicklessPolicy`, `PeImageLoader`, `ChannelStore` IPC/wait-set/linear-move, 8-thread parallel spinlock stress, Pre-Stage-4 hardening tests, Stage 4 `PicoTrap` reflection/validation tests, Stage 5 `AcpiIommu`/`PciConfig`/`IommuDomainStore` VT-d/AMD-Vi tests, and a 50,000-step deterministic seeded fuzzer over pure Ring-0 modules with zero `#if`) |
 | `tools/Basalt.ImageBuilder/` | Modular `.NET 11` build tool driving `ilc 11.0.0`, `clang -Werror`, `lld-link /Brepro /WX`, `ld.lld --build-id=none`, `Gsharp.NET.Sdk` `SIP` builds, foreign guest builds, and FAT32 UEFI ESP packing |
 | `tools/Basalt.Verify/` | Modular `.NET 11` verification suite (`PeImageAudit`, `XmlDocCoverageAudit`, `SourceHygieneAudit`, `InvariantCodeAudit`, `TelemetryParser`, `QemuStageRunner`) |
 | `scripts/verify.sh` | Top-level entry script running documentation lint and the full `Basalt.Verify` pipeline with `-warnaserror` |
@@ -30,9 +30,9 @@ Basalt is a capability-based hybrid microkernel operating system built in `.NET 
 
 - **Build first-time-right:** Never introduce legacy PC fallbacks, single-core globals, fixed periodic ticks in `mode=boot`, or temporary shortcuts that violate `docs/engineering-invariants.md`.
 - **Single-responsibility files (`VER-02`):** Split files strictly along clear ownership and subsystem boundaries rather than bundling unrelated logic into monoliths or loose `tools/*.cs` scripts. Do not impose arbitrary per-file or total line-count caps.
-- **100% XML documentation and zero narration comments:** Every type, enum, enum member, field, constant, property, indexer, constructor, method, `<typeparam>`, `<param>`, and non-void `<returns>` across all eight compiled assemblies must have `///` XML docs (`0` warnings, `0` non-`///` comments).
+- **100% XML documentation and zero narration comments:** Every type, enum, enum member, field, constant, property, indexer, constructor, method, `<typeparam>`, `<param>`, and non-void `<returns>` across all nine compiled assemblies must have `///` XML docs (`0` warnings, `0` non-`///` comments).
 - **Warnings treated as errors everywhere (`VER-01`):** `Directory.Build.props`, `dotnet build -warnaserror`, `clang -Werror`, `lld-link /WX`, and `gslint --strict` enforce zero warnings across C#, G#, MSBuild, assembly, and PE32+ linking with no `<NoWarn>` or `#pragma warning disable` suppressions.
-- **One binary, deterministic builds:** Never create separate test kernel builds. One `BOOTX64.EFI` plus deterministic `SUPERVISOR.EXE`, `RINGBENCH.EXE`, `PICOHOST.EXE`, `GUESTELF.ELF`, and `GUESTPE.EXE` must pass `/Brepro` and `--build-id=none` matching SHA-256 rebuilds and execute `stage1`, `stage2`, `stage3a`, `stage3b`, `stage4`, and `boot` modes via `\EFI\BASALT\BOOT.CFG` or UEFI `LoadOptions`.
+- **One binary, deterministic builds:** Never create separate test kernel builds. One `BOOTX64.EFI` plus deterministic `SUPERVISOR.EXE`, `RINGBENCH.EXE`, `PICOHOST.EXE`, `NVME.EXE`, `GUESTELF.ELF`, and `GUESTPE.EXE` must pass `/Brepro` and `--build-id=none` matching SHA-256 rebuilds and execute `stage1`, `stage2`, `stage3a`, `stage3b`, `stage4`, `stage5`, and `boot` modes via `\EFI\BASALT\BOOT.CFG` or UEFI `LoadOptions`.
 - **Verification before merge:** Work on a feature branch (no worktrees), run `bash scripts/verify.sh`, and merge to `main` only when every gate exits `0`.
 - **Markdown and XML doc style:** Use direct technical prose with zero em-dashes, en-dashes, semicolons, dollar signs, emojis, or overused reproducibility clichés.
 
@@ -45,6 +45,7 @@ dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- stag
 dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- stage3a
 dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- stage3b
 dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- stage4
+dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- stage5
 dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- boot
 dotnet run --project tests/Basalt.Kernel.Tests/Basalt.Kernel.Tests.csproj -c Release
 ```

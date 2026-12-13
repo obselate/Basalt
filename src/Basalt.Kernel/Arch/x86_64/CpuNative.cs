@@ -122,6 +122,30 @@ namespace Basalt.Kernel.Arch.X86_64
         [DllImport("boot_trap", EntryPoint = "AsmAtomicCompareExchangeU32")]
         internal static extern uint AtomicCompareExchangeU32(uint* target, uint newValue, uint expected);
 
+        /// <summary>Performs a non-hoistable volatile 8-bit memory load.</summary>
+        /// <param name="target">Pointer to the 8-bit memory location.</param>
+        /// <returns>The 8-bit value loaded from memory.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmVolatileReadU8")]
+        internal static extern byte VolatileReadU8(byte* target);
+
+        /// <summary>Performs a non-hoistable volatile 8-bit memory store.</summary>
+        /// <param name="target">Pointer to the 8-bit memory location.</param>
+        /// <param name="value">The 8-bit value to store.</param>
+        [DllImport("boot_trap", EntryPoint = "AsmVolatileWriteU8")]
+        internal static extern void VolatileWriteU8(byte* target, byte value);
+
+        /// <summary>Performs a non-hoistable volatile 16-bit memory load.</summary>
+        /// <param name="target">Pointer to the 16-bit memory location.</param>
+        /// <returns>The 16-bit value loaded from memory.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmVolatileReadU16")]
+        internal static extern ushort VolatileReadU16(ushort* target);
+
+        /// <summary>Performs a non-hoistable volatile 16-bit memory store.</summary>
+        /// <param name="target">Pointer to the 16-bit memory location.</param>
+        /// <param name="value">The 16-bit value to store.</param>
+        [DllImport("boot_trap", EntryPoint = "AsmVolatileWriteU16")]
+        internal static extern void VolatileWriteU16(ushort* target, ushort value);
+
         /// <summary>Performs a non-hoistable volatile 32-bit memory load.</summary>
         /// <param name="target">Pointer to the 32-bit memory location.</param>
         /// <returns>The 32-bit value loaded from memory.</returns>
@@ -145,6 +169,11 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <param name="value">The 64-bit value to store.</param>
         [DllImport("boot_trap", EntryPoint = "AsmVolatileWriteU64")]
         internal static extern void VolatileWriteU64(ulong* target, ulong value);
+
+        /// <summary>Flushes a single CPU cache line via CLFLUSH followed by MFENCE for non-coherent IOMMU page tables.</summary>
+        /// <param name="virtAddr">Virtual address inside the cache line to flush.</param>
+        [DllImport("boot_trap", EntryPoint = "AsmClflush")]
+        internal static extern void Clflush(ulong virtAddr);
 
         /// <summary>Enables maskable interrupts, halts for one interrupt wakeup, and clears interrupts on return.</summary>
         [DllImport("boot_trap", EntryPoint = "AsmEnableIrqsAndHaltOnce")]
@@ -405,6 +434,16 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <returns>End address of the Stage 4 adversarial payload bytes.</returns>
         [DllImport("boot_trap", EntryPoint = "AsmGetStage4AdvCodeEnd")]
         internal static extern ulong GetStage4AdvCodeEnd();
+
+        /// <summary>Returns the start address of the Stage 5 Ring-3 IOMMU and MSI-X mediation probe micro-payload.</summary>
+        /// <returns>Start address of the Stage 5 probe payload bytes.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmGetStage5ProbeCodeStart")]
+        internal static extern ulong GetStage5ProbeCodeStart();
+
+        /// <summary>Returns the exclusive end address of the Stage 5 Ring-3 IOMMU and MSI-X mediation probe micro-payload.</summary>
+        /// <returns>End address of the Stage 5 probe payload bytes.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmGetStage5ProbeCodeEnd")]
+        internal static extern ulong GetStage5ProbeCodeEnd();
 
         /// <summary>Writes an exit code to QEMU isa-debug-exit port 0xF4 and halts.</summary>
         /// <param name="code">Exit code shifted by QEMU to (code &lt;&lt; 1) | 1.</param>
