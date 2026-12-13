@@ -268,7 +268,8 @@ namespace Basalt.Kernel.Platform
         /// <param name="slptRootPhys">4 KiB physical root address of the device second-level page table, or 0 when clearing.</param>
         /// <param name="agawCode">VT-d address-width code (1 for 39-bit 3-level, 2 for 48-bit 4-level).</param>
         /// <param name="present">True to install the active domain translation, or false to clear to default-deny.</param>
-        internal static void IommuSyncDomain(
+        /// <returns>True once hardware confirmed completion of context and IOTLB invalidation.</returns>
+        internal static bool IommuSyncDomain(
             byte unitIndex,
             ushort bdf,
             ushort domainId,
@@ -276,15 +277,16 @@ namespace Basalt.Kernel.Platform
             byte agawCode,
             bool present)
         {
-            IommuHardware.SyncDeviceContextAndFlush(unitIndex, bdf, domainId, slptRootPhys, agawCode, present);
+            return IommuHardware.SyncDeviceContextAndFlush(unitIndex, bdf, domainId, slptRootPhys, agawCode, present);
         }
 
         /// <summary>Executes a synchronous hardware IOTLB invalidation for <paramref name="domainId"/> on <paramref name="unitIndex"/>.</summary>
         /// <param name="unitIndex">Owning IOMMU hardware unit index.</param>
         /// <param name="domainId">Non-zero hardware domain identifier.</param>
-        internal static void IommuSyncIotlb(byte unitIndex, ushort domainId)
+        /// <returns>True once hardware confirmed IOTLB invalidation completion.</returns>
+        internal static bool IommuSyncIotlb(byte unitIndex, ushort domainId)
         {
-            IommuHardware.FlushIotlbSynchronous(unitIndex, domainId);
+            return IommuHardware.FlushIotlbSynchronous(unitIndex, domainId);
         }
 
         /// <summary>Programs an IOMMU interrupt-remapping entry, flushes IEC synchronously, and updates the hardware MSI-X table entry.</summary>
@@ -294,7 +296,8 @@ namespace Basalt.Kernel.Platform
         /// <param name="cpuVector">Target CPU IDT interrupt vector.</param>
         /// <param name="msixEntryPhys">Physical address of the 16-byte PCIe MSI-X table entry.</param>
         /// <param name="enable">True to enable remapped delivery, or false to mask and clear the IRTE.</param>
-        internal static void IommuProgramIrteAndMsix(
+        /// <returns>True once hardware confirmed IEC invalidation completion.</returns>
+        internal static bool IommuProgramIrteAndMsix(
             byte unitIndex,
             uint irteIndex,
             ushort bdf,
@@ -302,7 +305,7 @@ namespace Basalt.Kernel.Platform
             ulong msixEntryPhys,
             bool enable)
         {
-            IommuHardware.ProgramIrteAndMsix(unitIndex, irteIndex, bdf, cpuVector, msixEntryPhys, enable);
+            return IommuHardware.ProgramIrteAndMsix(unitIndex, irteIndex, bdf, cpuVector, msixEntryPhys, enable);
         }
 
         /// <summary>Logs a fatal kernel panic message, signals failure on GOP, and exits QEMU with a failure code.</summary>

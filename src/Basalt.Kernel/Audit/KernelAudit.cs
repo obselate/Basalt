@@ -68,7 +68,13 @@ namespace Basalt.Kernel.Audit
         /// <returns>True when every storage struct fits its element array with zero overflow.</returns>
         internal static bool VerifyStorageLayouts()
         {
-            if (sizeof(CapabilitySlot) != 16 || sizeof(SyscallFrame) != 256 || sizeof(PicoTrapFrame) != 160 || sizeof(FrozenTaskSnapshot) != 192)
+            if (sizeof(CapabilitySlot) != 16 ||
+                sizeof(SyscallFrame) != 256 ||
+                sizeof(PicoTrapFrame) != 160 ||
+                sizeof(FrozenTaskSnapshot) != 192 ||
+                sizeof(BasaltBootInfoHeader) != 128 ||
+                sizeof(BasaltBootDeviceEntry) != 128 ||
+                sizeof(BasaltBootImageEntry) != 32)
             {
                 return false;
             }
@@ -361,7 +367,7 @@ namespace Basalt.Kernel.Audit
                         }
                         else if (slots[s].Kind == ObjectKind.DeviceCap)
                         {
-                            if (!IommuDomainStore.IsDeviceHeldByLocked(slots[s].ObjectId, task->TaskId, (uint)s, slots[s].TargetGeneration))
+                            if (!IommuDomainStore.IsDeviceHeldByLocked(slots[s].ObjectId, task->TaskId, (uint)s, slots[s].TargetGeneration, slots[s].IsDerivedGrant))
                             {
                                 report.HandleIntegrityViolations++;
                             }
@@ -373,6 +379,43 @@ namespace Basalt.Kernel.Audit
                                 report.HandleIntegrityViolations++;
                             }
                         }
+                    }
+                }
+
+                for (int i = 0; i < TaskManager.MaxTasks; i++)
+                {
+                    TaskControlBlock* child = TaskManager.GetTaskSlot(i);
+                    if (child->State == TaskState.Free ||
+                        child->State == TaskState.Stopping ||
+                        child->State == TaskState.Killed ||
+                        child->IsRootTask != 0)
+                    {
+                        continue;
+                    }
+                    bool hasOwnerHandle = false;
+                    for (int p = 0; p < TaskManager.MaxTasks && !hasOwnerHandle; p++)
+                    {
+                        TaskControlBlock* holder = TaskManager.GetTaskSlot(p);
+                        if (holder->State == TaskState.Free)
+                        {
+                            continue;
+                        }
+                        CapabilitySlot* hSlots = (CapabilitySlot*)holder->HandleSlots;
+                        for (int s = 0; s < TaskManager.MaxHandlesPerTask; s++)
+                        {
+                            if (hSlots[s].Kind == ObjectKind.Task &&
+                                (hSlots[s].Rights & RightsMask.Manage) != 0 &&
+                                hSlots[s].ObjectId == child->TaskId &&
+                                hSlots[s].TargetGeneration == child->ObjectGeneration)
+                            {
+                                hasOwnerHandle = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!hasOwnerHandle)
+                    {
+                        report.HandleIntegrityViolations++;
                     }
                 }
 
@@ -398,6 +441,16 @@ namespace Basalt.Kernel.Audit
                 {
                     MarkUniqueOwnedFrame(
                         IommuDomainStore.GetPermanentHwFramePhys(f),
+                        seenWords,
+                        freeWords,
+                        usedWords,
+                        ref report.HandleIntegrityViolations);
+                    walkedIommu++;
+                }
+                for (uint q = 0; q < IommuDomainStore.QuarantinedHwFrameCount; q++)
+                {
+                    MarkUniqueOwnedFrame(
+                        IommuDomainStore.GetQuarantinedHwFramePhys(q),
                         seenWords,
                         freeWords,
                         usedWords,

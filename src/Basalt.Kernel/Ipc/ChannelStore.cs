@@ -44,6 +44,12 @@ namespace Basalt.Kernel.Ipc
         /// <summary>Expected object generation counter of <see cref="RingVmoId"/> captured at ChannelCreate.</summary>
         internal uint RingVmoGeneration;
 
+        /// <summary>Monotonically incremented generation counter preventing stale fault-endpoint ID aliasing across reuse.</summary>
+        internal uint EndpointGeneration;
+
+        /// <summary>Explicit alignment padding.</summary>
+        internal uint EndpointPad;
+
         /// <summary>Bounded 8-slot FIFO inbox storing packed 64-bit receiver capability handles already placed in the receiver table.</summary>
         internal fixed ulong TransferHandles[8];
     }
@@ -222,6 +228,10 @@ namespace Basalt.Kernel.Ipc
                 {
                     epStorage->Bytes[i] = 0;
                 }
+                for (uint id = 1u; id <= MaxEndpoints; id++)
+                {
+                    GetEndpointPtr(id)->EndpointGeneration = 1u;
+                }
             }
             fixed (WaitSlotStorage* waitStorage = &_waiters)
             {
@@ -284,6 +294,8 @@ namespace Basalt.Kernel.Ipc
             uint ringVmoGen = VmoStore.GetVmoGenerationLocked(vmoId);
             ChannelEndpoint* epA = GetEndpointPtr(epIdA);
             ChannelEndpoint* epB = GetEndpointPtr(epIdB);
+            uint genA = epA->EndpointGeneration == 0u ? 1u : epA->EndpointGeneration;
+            uint genB = epB->EndpointGeneration == 0u ? 1u : epB->EndpointGeneration;
             *epA = default;
             *epB = default;
 
@@ -292,6 +304,7 @@ namespace Basalt.Kernel.Ipc
             epA->HolderSlotIndex = slotA;
             epA->RingVmoId = vmoId;
             epA->RingVmoGeneration = ringVmoGen;
+            epA->EndpointGeneration = genA;
             epA->CapacityPow2 = capacityPow2;
 
             epB->Active = 1;
@@ -299,6 +312,7 @@ namespace Basalt.Kernel.Ipc
             epB->HolderSlotIndex = slotB;
             epB->RingVmoId = vmoId;
             epB->RingVmoGeneration = ringVmoGen;
+            epB->EndpointGeneration = genB;
             epB->CapacityPow2 = capacityPow2;
 
             endpointA = handleA;
@@ -723,7 +737,7 @@ namespace Basalt.Kernel.Ipc
             }
             else if (movedKind == ObjectKind.DeviceCap)
             {
-                KernelStatus devCheck = IommuDomainStore.ValidateDeviceTransferLocked(movedObjId, movedTargetGen);
+                KernelStatus devCheck = IommuDomainStore.ValidateDeviceTransferLocked(movedObjId, movedTargetGen, movedIsDerived);
                 if (devCheck != KernelStatus.Ok)
                 {
                     return devCheck;
@@ -777,11 +791,11 @@ namespace Basalt.Kernel.Ipc
             }
             else if (movedKind == ObjectKind.DeviceCap)
             {
-                IommuDomainStore.OnHandleTransferredLocked(ObjectKind.DeviceCap, movedObjId, receiverTask->TaskId, receiverSlotIndex);
+                IommuDomainStore.OnHandleTransferredLocked(ObjectKind.DeviceCap, movedObjId, receiverTask->TaskId, receiverSlotIndex, movedIsDerived);
             }
             else if (movedKind == ObjectKind.IrqEvent)
             {
-                IommuDomainStore.OnHandleTransferredLocked(ObjectKind.IrqEvent, movedObjId, receiverTask->TaskId, receiverSlotIndex);
+                IommuDomainStore.OnHandleTransferredLocked(ObjectKind.IrqEvent, movedObjId, receiverTask->TaskId, receiverSlotIndex, 0);
                 CancelTaskObjectWaitsLocked(caller->TaskId, ObjectKind.IrqEvent, movedObjId);
             }
 
@@ -1372,6 +1386,155 @@ namespace Basalt.Kernel.Ipc
             DeactivateWaitSlotLocked(GetWaitSlotPtr(threadId));
         }
 
+        /// <summary>Computes the 64-byte-aligned byte offset where <see cref="FrozenTaskSnapshot"/> slots begin for a fault ring of <paramref name="capacityPow2"/> records.</summary>
+        /// <param name="capacityPow2">Power-of-two fault record slot count.</param>
+        /// <returns>Non-overlapping byte offset for snapshot slot 0.</returns>
+        internal static ulong GetFaultSnapshotBaseOffset(uint capacityPow2)
+        {
+            ulong endOfFaults = FaultRingSlotsOffset + ((ulong)capacityPow2 * FaultRingSlotStride);
+            ulong aligned = (endOfFaults + 63UL) & ~63UL;
+            return aligned < FrozenSnapshotSlotsOffset ? FrozenSnapshotSlotsOffset : aligned;
+        }
+
+        /// <summary>Computes the minimum backing VMO byte length required for a fault channel with <paramref name="capacityPow2"/> slots.</summary>
+        /// <param name="capacityPow2">Power-of-two fault record slot count.</param>
+        /// <returns>Minimum required VMO byte size guaranteeing zero overlap between fault records and frozen snapshots.</returns>
+        internal static ulong GetRequiredFaultRingBytes(uint capacityPow2)
+        {
+            if (capacityPow2 < MinRingCapacity || capacityPow2 > MaxRingCapacity || (capacityPow2 & (capacityPow2 - 1u)) != 0u)
+            {
+                return 0xFFFF_FFFF_FFFF_FFFFUL;
+            }
+            ulong snapBase = GetFaultSnapshotBaseOffset(capacityPow2);
+            return snapBase + ((ulong)capacityPow2 * FrozenSnapshotSlotStride);
+        }
+
+        /// <summary>Validates a supervisor fault channel endpoint handle and its backing VMO capacity while holding TaskLock and VmoLock.</summary>
+        /// <param name="caller">Parent task invoking TaskCreate.</param>
+        /// <param name="endpointHandle">Channel capability handle to bind as fault destination.</param>
+        /// <param name="endpointId">Receives the validated one-based endpoint identifier.</param>
+        /// <param name="endpointGen">Receives the endpoint generation binding the destination to this endpoint lifetime.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
+        internal static KernelStatus ValidateFaultEndpointLocked(
+            TaskControlBlock* caller,
+            ulong endpointHandle,
+            out uint endpointId,
+            out uint endpointGen)
+        {
+            endpointId = 0;
+            endpointGen = 0;
+            if (!TaskManager.TryResolveHandleLocked(caller, endpointHandle, ObjectKind.Channel, out CapabilitySlot* epSlot))
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            if ((epSlot->Rights & RightsMask.Read) == 0)
+            {
+                return KernelStatus.AccessDenied;
+            }
+            uint epId = epSlot->ObjectId;
+            if (epId == 0 || epId > MaxEndpoints)
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            ChannelEndpoint* ep = GetEndpointPtr(epId);
+            if (ep->Active == 0)
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            uint liveGen = VmoStore.GetVmoGenerationLocked(ep->RingVmoId);
+            if (liveGen == 0u || (ep->RingVmoGeneration != 0u && liveGen != ep->RingVmoGeneration))
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            ulong requiredBytes = GetRequiredFaultRingBytes(ep->CapacityPow2);
+            if (VmoStore.GetVmoByteSizeLocked(ep->RingVmoId) < requiredBytes)
+            {
+                return KernelStatus.InvalidArgument;
+            }
+            endpointId = epId;
+            endpointGen = ep->EndpointGeneration;
+            return KernelStatus.Ok;
+        }
+
+        /// <summary>Validates a channel endpoint handle in <paramref name="caller"/> for atomic first-capability handoff during TaskCreate while holding TaskLock.</summary>
+        /// <param name="caller">Parent task invoking TaskCreate with <see cref="TaskFlags.BootstrapChannel"/>.</param>
+        /// <param name="bootstrapHandle">Channel endpoint handle to move into child slot 0.</param>
+        /// <param name="forbiddenFaultEpId">Optional fault endpoint identifier that must not alias the moved bootstrap endpoint.</param>
+        /// <param name="outSlotIndex">Receives the validated slot index inside <paramref name="caller"/>.</param>
+        /// <param name="outEndpointId">Receives the validated one-based endpoint identifier.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> when transferable, or an explicit negative error code.</returns>
+        internal static KernelStatus ValidateBootstrapEndpointLocked(
+            TaskControlBlock* caller,
+            ulong bootstrapHandle,
+            uint forbiddenFaultEpId,
+            out uint outSlotIndex,
+            out uint outEndpointId)
+        {
+            outSlotIndex = 0;
+            outEndpointId = 0;
+            if (!TaskManager.TryResolveHandleLocked(caller, bootstrapHandle, ObjectKind.Channel, out CapabilitySlot* epSlot))
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            if ((epSlot->Rights & RightsMask.Transfer) == 0)
+            {
+                return KernelStatus.AccessDenied;
+            }
+            uint epId = epSlot->ObjectId;
+            if (epId == 0 || epId > MaxEndpoints)
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            if (forbiddenFaultEpId != 0 && epId == forbiddenFaultEpId)
+            {
+                return KernelStatus.InvalidArgument;
+            }
+            ChannelEndpoint* ep = GetEndpointPtr(epId);
+            if (ep->Active == 0)
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            if (ep->TransferCount != 0)
+            {
+                return KernelStatus.Busy;
+            }
+            outSlotIndex = HandleCodec.GetSlotIndex(bootstrapHandle);
+            outEndpointId = epId;
+            return KernelStatus.Ok;
+        }
+
+        /// <summary>Atomically moves a pre-validated channel endpoint from <paramref name="parent"/> into slot 0 of <paramref name="child"/> while holding TaskLock.</summary>
+        /// <param name="parent">Parent task relinquishing the endpoint.</param>
+        /// <param name="parentSlotIndex">Validated capability slot index in <paramref name="parent"/>.</param>
+        /// <param name="endpointId">Validated one-based endpoint identifier.</param>
+        /// <param name="child">Newly created child task with empty handle slots.</param>
+        /// <param name="outChildHandle">Receives the child-local packed 64-bit capability handle installed at slot 0.</param>
+        internal static void CommitBootstrapEndpointMoveLocked(
+            TaskControlBlock* parent,
+            uint parentSlotIndex,
+            uint endpointId,
+            TaskControlBlock* child,
+            out ulong outChildHandle)
+        {
+            CapabilitySlot* parentSlot = ((CapabilitySlot*)parent->HandleSlots) + parentSlotIndex;
+            RightsMask rights = parentSlot->Rights;
+            TaskManager.TryInsertHandleWithTargetGenLocked(
+                child,
+                ObjectKind.Channel,
+                rights,
+                endpointId,
+                0u,
+                0,
+                incrementThreadRef: false,
+                out outChildHandle,
+                out uint childSlotIdx);
+            TaskManager.ClearSlotForLinearMoveLocked(parent, parentSlotIndex);
+            ChannelEndpoint* ep = GetEndpointPtr(endpointId);
+            ep->HolderTaskId = child->TaskId;
+            ep->HolderSlotIndex = childSlotIdx;
+            CancelTaskObjectWaitsLocked(parent->TaskId, ObjectKind.Channel, endpointId);
+        }
+
         /// <summary>Writes a 40-byte <see cref="FaultRecord"/> into a supervisor fault channel ring VMO and wakes the waiting supervisor.</summary>
         /// <param name="faultEndpointId">One-based channel endpoint identifier held by the supervisor task.</param>
         /// <param name="fault">Captured Ring-3 fault metadata.</param>
@@ -1379,7 +1542,7 @@ namespace Basalt.Kernel.Ipc
         /// <returns>True if the record was written and the supervisor endpoint signaled.</returns>
         internal static bool PostFaultRecord(uint faultEndpointId, in FaultRecord fault, ulong nowTsc)
         {
-            return PostFaultRecord(faultEndpointId, in fault, frozenFrame: null, faultingThreadId: 0u, frozenThreadCount: 0u, nowTsc);
+            return PostFaultRecord(faultEndpointId, expectedEndpointGen: 0u, in fault, frozenFrame: null, faultingThreadId: 0u, frozenThreadCount: 0u, nowTsc);
         }
 
         /// <summary>Writes a <see cref="FaultRecord"/> and optional <see cref="FrozenTaskSnapshot"/> into a supervisor fault ring VMO and wakes waiters.</summary>
@@ -1398,6 +1561,27 @@ namespace Basalt.Kernel.Ipc
             uint frozenThreadCount,
             ulong nowTsc)
         {
+            return PostFaultRecord(faultEndpointId, expectedEndpointGen: 0u, in fault, frozenFrame, faultingThreadId, frozenThreadCount, nowTsc);
+        }
+
+        /// <summary>Writes a <see cref="FaultRecord"/> and optional <see cref="FrozenTaskSnapshot"/> with endpoint generation binding and overflow tracking.</summary>
+        /// <param name="faultEndpointId">One-based channel endpoint identifier held by the supervisor task.</param>
+        /// <param name="expectedEndpointGen">Expected endpoint generation captured at TaskCreate, or 0 to match any live generation.</param>
+        /// <param name="fault">Captured Ring-3 fault metadata.</param>
+        /// <param name="frozenFrame">Optional faulting <see cref="TrapFrame"/>, or null for asynchronous IOMMU DMA freezes.</param>
+        /// <param name="faultingThreadId">One-based faulting thread identifier when CPU-frozen, or 0 for DMA freezes.</param>
+        /// <param name="frozenThreadCount">Total synchronously halted thread count when frozen, or 0.</param>
+        /// <param name="nowTsc">Current monotonic TSC value.</param>
+        /// <returns>True if the record was written and the supervisor endpoint signaled.</returns>
+        internal static bool PostFaultRecord(
+            uint faultEndpointId,
+            uint expectedEndpointGen,
+            in FaultRecord fault,
+            TrapFrame* frozenFrame,
+            uint faultingThreadId,
+            uint frozenThreadCount,
+            ulong nowTsc)
+        {
             if (faultEndpointId == 0 || faultEndpointId > MaxEndpoints)
             {
                 return false;
@@ -1407,7 +1591,7 @@ namespace Basalt.Kernel.Ipc
             {
                 SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
                 ChannelEndpoint* ep = GetEndpointPtr(faultEndpointId);
-                if (ep->Active == 0)
+                if (ep->Active == 0 || (expectedEndpointGen != 0u && ep->EndpointGeneration != expectedEndpointGen))
                 {
                     IrqSpinLock.Release(tlk, tTok);
                     return false;
@@ -1415,44 +1599,69 @@ namespace Basalt.Kernel.Ipc
 
                 uint ringVmoId = ep->RingVmoId;
                 uint ringVmoGen = ep->RingVmoGeneration;
-                uint capMask = ep->CapacityPow2 > 0 ? (ep->CapacityPow2 - 1u) : 0u;
+                uint capacity = ep->CapacityPow2;
+                uint capMask = capacity > 0 ? (capacity - 1u) : 0u;
+                ulong snapBase = GetFaultSnapshotBaseOffset(capacity);
+                ulong requiredBytes = GetRequiredFaultRingBytes(capacity);
                 bool wroteOk = false;
+                bool notifyOverflow = false;
 
                 fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
                 {
                     SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
                     uint liveGen = VmoStore.GetVmoGenerationLocked(ringVmoId);
                     uint writeSeq = 0;
+                    uint readSeq = 0;
                     if (liveGen != 0u &&
                         (ringVmoGen == 0u || liveGen == ringVmoGen) &&
-                        VmoStore.ReadBytesByIdLocked(ringVmoId, 0UL, (byte*)&writeSeq, 4UL) == KernelStatus.Ok)
+                        VmoStore.GetVmoByteSizeLocked(ringVmoId) >= requiredBytes &&
+                        VmoStore.ReadBytesByIdLocked(ringVmoId, 0UL, (byte*)&writeSeq, 4UL) == KernelStatus.Ok &&
+                        VmoStore.ReadBytesByIdLocked(ringVmoId, 4UL, (byte*)&readSeq, 4UL) == KernelStatus.Ok)
                     {
-                        if (fault.FrozenStateHandle != 0UL && frozenFrame != null)
+                        if ((writeSeq - readSeq) >= capacity)
                         {
-                            ulong snapOff = FrozenSnapshotSlotsOffset + ((ulong)(writeSeq & 15u) * FrozenSnapshotSlotStride);
-                            FrozenTaskSnapshot snap = new FrozenTaskSnapshot
-                            {
-                                Registers = *frozenFrame,
-                                FrozenStateHandle = fault.FrozenStateHandle,
-                                FaultingThreadId = faultingThreadId,
-                                FrozenThreadCount = frozenThreadCount
-                            };
-                            VmoStore.WriteBytesByIdLocked(ringVmoId, snapOff, (byte*)&snap, (ulong)sizeof(FrozenTaskSnapshot));
-                        }
-
-                        ulong slotOff = FaultRingSlotsOffset + ((ulong)(writeSeq & capMask) * FaultRingSlotStride);
-                        FaultRecord copy = fault;
-                        if (VmoStore.WriteBytesByIdLocked(ringVmoId, slotOff, (byte*)&copy, (ulong)sizeof(FaultRecord)) == KernelStatus.Ok)
-                        {
-                            uint nextSeq = writeSeq + 1u;
+                            uint dropped = 0;
+                            VmoStore.ReadBytesByIdLocked(ringVmoId, 12UL, (byte*)&dropped, 4UL);
+                            dropped++;
                             VmoStore.WriteBytesByIdLocked(ringVmoId, 8UL, (byte*)&capMask, 4UL);
-                            wroteOk = VmoStore.WriteBytesByIdLocked(ringVmoId, 0UL, (byte*)&nextSeq, 4UL) == KernelStatus.Ok;
+                            VmoStore.WriteBytesByIdLocked(ringVmoId, 12UL, (byte*)&dropped, 4UL);
+                            VmoStore.WriteBytesByIdLocked(ringVmoId, 16UL, (byte*)&snapBase, 8UL);
+                            notifyOverflow = true;
+                        }
+                        else
+                        {
+                            bool snapOk = true;
+                            if (fault.FrozenStateHandle != 0UL)
+                            {
+                                ulong snapOff = snapBase + ((ulong)(writeSeq & capMask) * FrozenSnapshotSlotStride);
+                                FrozenTaskSnapshot snap = new FrozenTaskSnapshot
+                                {
+                                    Registers = frozenFrame != null ? *frozenFrame : default,
+                                    FrozenStateHandle = fault.FrozenStateHandle,
+                                    FaultingThreadId = faultingThreadId,
+                                    FrozenThreadCount = frozenThreadCount
+                                };
+                                snapOk = VmoStore.WriteBytesByIdLocked(ringVmoId, snapOff, (byte*)&snap, (ulong)sizeof(FrozenTaskSnapshot)) == KernelStatus.Ok;
+                            }
+
+                            if (snapOk)
+                            {
+                                ulong slotOff = FaultRingSlotsOffset + ((ulong)(writeSeq & capMask) * FaultRingSlotStride);
+                                FaultRecord copy = fault;
+                                if (VmoStore.WriteBytesByIdLocked(ringVmoId, slotOff, (byte*)&copy, (ulong)sizeof(FaultRecord)) == KernelStatus.Ok)
+                                {
+                                    uint nextSeq = writeSeq + 1u;
+                                    VmoStore.WriteBytesByIdLocked(ringVmoId, 8UL, (byte*)&capMask, 4UL);
+                                    VmoStore.WriteBytesByIdLocked(ringVmoId, 16UL, (byte*)&snapBase, 8UL);
+                                    wroteOk = VmoStore.WriteBytesByIdLocked(ringVmoId, 0UL, (byte*)&nextSeq, 4UL) == KernelStatus.Ok;
+                                }
+                            }
                         }
                     }
                     IrqSpinLock.Release(vlk, vTok);
                 }
 
-                if (wroteOk)
+                if (wroteOk || notifyOverflow)
                 {
                     ep->SignalPending = 1u;
                     WakeSatisfiedWaitersLocked(nowTsc);
@@ -1483,10 +1692,29 @@ namespace Basalt.Kernel.Ipc
             return true;
         }
 
-        /// <summary>Marks an endpoint closed, revokes any undelivered queued handles in its holder, and wakes peer waiters while holding TaskLock and VmoLock.</summary>
+        /// <summary>Marks an endpoint closed, revokes any undelivered queued handles in its holder, and bumps endpoint generation while holding TaskLock and VmoLock.</summary>
         /// <param name="endpointId">One-based endpoint identifier being closed.</param>
         /// <param name="nowTsc">Current monotonic TSC value.</param>
         internal static void OnEndpointHandleClosedLocked(uint endpointId, ulong nowTsc)
+        {
+            int ignored = 0;
+            OnEndpointHandleClosedLocked(endpointId, nowTsc, orphanTaskIds: null, orphanTaskGens: null, ref ignored, maxOrphans: 0);
+        }
+
+        /// <summary>Marks an endpoint closed, revokes undelivered queued handles, and collects unread managed Task handles for deferred teardown while holding TaskLock and VmoLock.</summary>
+        /// <param name="endpointId">One-based endpoint identifier being closed.</param>
+        /// <param name="nowTsc">Current monotonic TSC value.</param>
+        /// <param name="orphanTaskIds">Optional buffer receiving one-based Task IDs of unread managed child tasks.</param>
+        /// <param name="orphanTaskGens">Optional buffer receiving expected Task generations of unread managed child tasks.</param>
+        /// <param name="orphanTaskCount">Running count of collected unread child tasks.</param>
+        /// <param name="maxOrphans">Capacity of <paramref name="orphanTaskIds"/> and <paramref name="orphanTaskGens"/>.</param>
+        internal static void OnEndpointHandleClosedLocked(
+            uint endpointId,
+            ulong nowTsc,
+            uint* orphanTaskIds,
+            uint* orphanTaskGens,
+            ref int orphanTaskCount,
+            int maxOrphans)
         {
             if (endpointId == 0 || endpointId > MaxEndpoints)
             {
@@ -1511,10 +1739,16 @@ namespace Basalt.Kernel.Ipc
                 copied++;
             }
 
+            uint nextGen = ep->EndpointGeneration + 1u;
+            if (nextGen == 0u)
+            {
+                nextGen = 1u;
+            }
             ep->Active = 0;
             ep->HolderTaskId = 0;
             ep->HolderSlotIndex = 0;
             ep->RingVmoGeneration = 0;
+            ep->EndpointGeneration = nextGen;
             ep->SignalPending = 0;
             ep->TransferHead = 0;
             ep->TransferTail = 0;
@@ -1537,7 +1771,7 @@ namespace Basalt.Kernel.Ipc
                     }
                     else if (qSlot->Kind == ObjectKind.DeviceCap)
                     {
-                        IommuDomainStore.OnDeviceCapClosedLocked(holder, qSlot->ObjectId, qSlot->TargetGeneration);
+                        IommuDomainStore.OnDeviceCapClosedLocked(holder, qSlot->ObjectId, qSlot->TargetGeneration, qSlot->IsDerivedGrant);
                         TaskManager.ClearSlotForLinearMoveLocked(holder, qSlotIdx);
                     }
                     else if (qSlot->Kind == ObjectKind.Channel || qSlot->Kind == ObjectKind.Thread || qSlot->Kind == ObjectKind.IrqEvent)
@@ -1546,6 +1780,17 @@ namespace Basalt.Kernel.Ipc
                     }
                     else if (qSlot->Kind == ObjectKind.Task)
                     {
+                        if (orphanTaskIds != null &&
+                            orphanTaskGens != null &&
+                            (qSlot->Rights & RightsMask.Manage) != 0 &&
+                            qSlot->ObjectId != 0 &&
+                            qSlot->ObjectId != holder->TaskId &&
+                            orphanTaskCount < maxOrphans)
+                        {
+                            orphanTaskIds[orphanTaskCount] = qSlot->ObjectId;
+                            orphanTaskGens[orphanTaskCount] = qSlot->TargetGeneration;
+                            orphanTaskCount++;
+                        }
                         TaskManager.ClearSlotForLinearMoveLocked(holder, qSlotIdx);
                     }
                 }

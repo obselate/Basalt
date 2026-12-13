@@ -54,6 +54,15 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Optional one-based IPC channel endpoint receiving FaultRecords on unhandled Ring-3 exceptions.</summary>
         internal uint SupervisorFaultEndpointId;
 
+        /// <summary>Expected endpoint generation binding <see cref="SupervisorFaultEndpointId"/> to its exact lifetime.</summary>
+        internal uint SupervisorFaultEndpointGen;
+
+        /// <summary>Non-zero for boot or proof root tasks not requiring an external parent management capability handle.</summary>
+        internal uint IsRootTask;
+
+        /// <summary>Stable 64-bit launch correlation identifier emitted in <see cref="FaultRecord.FaultingTask"/>.</summary>
+        internal ulong FaultCorrelationId;
+
         /// <summary>Bitmask of logical CPUs currently holding this task's CR3 for targeted TLB shootdowns.</summary>
         internal ulong ActiveCpuMask;
 
@@ -81,7 +90,7 @@ namespace Basalt.Kernel.Tasks
     internal unsafe struct TaskTableStorage
     {
         /// <summary>Raw byte backing store sized for 32 task control blocks.</summary>
-        internal fixed byte Bytes[32 * 2304];
+        internal fixed byte Bytes[32 * 2368];
     }
 
     /// <summary>Manages isolated Ring-3 task address spaces, capability handle tables, and two-phase deadlock-free teardown.</summary>
@@ -111,6 +120,9 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Fault telemetry captured for the most recent Ring-3 hardware exception.</summary>
         internal static FaultRecord LastFault;
 
+        /// <summary>Cumulative count of FaultRecords dropped due to full, closed, or mismatched fault ring endpoints.</summary>
+        internal static ulong TotalDroppedFaultRecords;
+
         /// <summary>Monotonic counter generating unique inspector tokens for frozen tasks under <see cref="TaskLock"/>.</summary>
         private static ulong _nextFrozenToken;
 
@@ -122,6 +134,7 @@ namespace Basalt.Kernel.Tasks
             ChannelStore.Reset();
             ThreadManager.Reset();
             LastFault = default;
+            TotalDroppedFaultRecords = 0;
 
             fixed (TicketSpinLock* tlk = &TaskLock)
             {
@@ -308,6 +321,9 @@ namespace Basalt.Kernel.Tasks
             task->ThreadCount = 0;
             task->ObjectGeneration = nextGen;
             task->SupervisorFaultEndpointId = 0;
+            task->SupervisorFaultEndpointGen = 0;
+            task->IsRootTask = 1u;
+            task->FaultCorrelationId = task->TaskId;
             task->ActiveCpuMask = 0;
             task->Pml4Physical = pml4;
             task->TrampolinePhys = trampPhys;
@@ -479,6 +495,25 @@ namespace Basalt.Kernel.Tasks
         /// <param name="slotIndex">Zero-based slot index to invalidate.</param>
         internal static void InvalidateHandleSlotLocked(TaskControlBlock* task, uint slotIndex)
         {
+            int ignored = 0;
+            InvalidateHandleSlotLocked(task, slotIndex, orphanTaskIds: null, orphanTaskGens: null, ref ignored, maxOrphans: 0);
+        }
+
+        /// <summary>Clears a capability slot, closes owned endpoints, and collects any unread managed Task handles while holding <see cref="TaskLock"/> and <see cref="VmoStore.VmoLock"/>.</summary>
+        /// <param name="task">Task owning the handle table.</param>
+        /// <param name="slotIndex">Zero-based slot index to invalidate.</param>
+        /// <param name="orphanTaskIds">Optional buffer receiving one-based IDs of unread managed child tasks.</param>
+        /// <param name="orphanTaskGens">Optional buffer receiving expected generations of unread managed child tasks.</param>
+        /// <param name="orphanTaskCount">Running count of collected unread child tasks.</param>
+        /// <param name="maxOrphans">Capacity of the orphan buffers.</param>
+        internal static void InvalidateHandleSlotLocked(
+            TaskControlBlock* task,
+            uint slotIndex,
+            uint* orphanTaskIds,
+            uint* orphanTaskGens,
+            ref int orphanTaskCount,
+            int maxOrphans)
+        {
             if (slotIndex >= MaxHandlesPerTask)
             {
                 return;
@@ -490,7 +525,7 @@ namespace Basalt.Kernel.Tasks
             CapabilityTableOps.ClearSlotAndBumpGeneration(slots, MaxHandlesPerTask, slotIndex);
             if (prevKind == ObjectKind.Channel && prevObjectId != 0)
             {
-                ChannelStore.OnEndpointHandleClosedLocked(prevObjectId, CpuNative.Rdtsc());
+                ChannelStore.OnEndpointHandleClosedLocked(prevObjectId, CpuNative.Rdtsc(), orphanTaskIds, orphanTaskGens, ref orphanTaskCount, maxOrphans);
             }
             else if (prevKind == ObjectKind.Thread && prevObjectId != 0)
             {
@@ -590,6 +625,7 @@ namespace Basalt.Kernel.Tasks
             uint taskId;
             uint taskGen;
             uint faultEpId;
+            uint faultEpGen;
             uint frozenThreadCount = 0;
             ulong remoteActive;
             FaultRecord localFault = faultRecord;
@@ -624,6 +660,7 @@ namespace Basalt.Kernel.Tasks
                 taskId = task->TaskId;
                 taskGen = task->ObjectGeneration;
                 faultEpId = task->SupervisorFaultEndpointId;
+                faultEpGen = task->SupervisorFaultEndpointGen;
 
                 task->State = freeze ? TaskState.Frozen : TaskState.Stopping;
                 if (freeze)
@@ -698,13 +735,17 @@ namespace Basalt.Kernel.Tasks
 
             if (faultEpId != 0 && localFault.FaultingTask != 0)
             {
-                ChannelStore.PostFaultRecord(
+                if (!ChannelStore.PostFaultRecord(
                     faultEpId,
+                    faultEpGen,
                     in localFault,
                     freeze ? faultFrame : null,
                     faultingThreadId,
                     frozenThreadCount,
-                    CpuNative.Rdtsc());
+                    CpuNative.Rdtsc()))
+                {
+                    TotalDroppedFaultRecords++;
+                }
             }
             if (faultingThreadId != 0)
             {
@@ -790,6 +831,9 @@ namespace Basalt.Kernel.Tasks
             task->ActiveCpuMask = 0;
             task->FrozenInspectorToken = 0;
             task->SupervisorFaultEndpointId = 0;
+            task->SupervisorFaultEndpointGen = 0;
+            task->IsRootTask = 0;
+            task->FaultCorrelationId = 0;
         }
     }
 }

@@ -40,7 +40,10 @@ namespace Basalt.Kernel.Capabilities
         PeerClosed = -10,
 
         /// <summary>Bounded transfer queue is full or endpoint cannot move while transferred handles are queued.</summary>
-        Busy = -11
+        Busy = -11,
+
+        /// <summary>Hardware IOMMU invalidation or command completion failed or timed out.</summary>
+        HardwareError = -12
     }
 
     /// <summary>Enumerates kernel object types addressable through generational capability handles.</summary>
@@ -163,7 +166,10 @@ namespace Basalt.Kernel.Capabilities
         Write = 1 << 1,
 
         /// <summary>Executable user mapping (mutually exclusive with <see cref="Write"/>).</summary>
-        Execute = 1 << 2
+        Execute = 1 << 2,
+
+        /// <summary>Replaces page protections in-place on an existing matching VMO mapping while enforcing W^X.</summary>
+        Replace = 1 << 3
     }
 
     /// <summary>Controls per-task lifecycle and fault-handling policy.</summary>
@@ -177,7 +183,13 @@ namespace Basalt.Kernel.Capabilities
         FreezeOnFault = 1 << 0,
 
         /// <summary>Marks the task as a Ring-3 Pico-process container for Stage 4 compatibility workloads.</summary>
-        PicoProcess = 1 << 1
+        PicoProcess = 1 << 1,
+
+        /// <summary>Atomically moves the Arg2 channel endpoint into slot 0 of the new child task and returns the child handle in R8.</summary>
+        BootstrapChannel = 1 << 2,
+
+        /// <summary>Binds the non-zero 64-bit caller launch correlation tag in Arg3 to all FaultRecords emitted by the child task.</summary>
+        FaultTag = 1 << 3
     }
 
     /// <summary>Stores the authoritative kernel-side capability binding inside a task handle table.</summary>
@@ -227,6 +239,150 @@ namespace Basalt.Kernel.Capabilities
 
         /// <summary>Non-zero inspector token when the task was frozen via <see cref="TaskFlags.FreezeOnFault"/>.</summary>
         internal ulong FrozenStateHandle;
+    }
+
+    /// <summary>Fixed 128-byte header placed at offset 0 of the read-only root supervisor boot handoff VMO.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct BasaltBootInfoHeader
+    {
+        /// <summary>Magic signature value identifying Basalt Boot Info v1.</summary>
+        internal const ulong ExpectedMagic = 0xBA5A_17B0_071F_0001UL;
+
+        /// <summary>Magic signature verifying the boot handoff VMO format.</summary>
+        internal ulong Magic;
+
+        /// <summary>Ring-0 ABI specification version number (1).</summary>
+        internal uint AbiVersion;
+
+        /// <summary>Byte length of this header structure (128).</summary>
+        internal uint HeaderBytes;
+
+        /// <summary>Calibrated monotonic processor Time Stamp Counter frequency in Hertz.</summary>
+        internal ulong TscHz;
+
+        /// <summary>Count of online logical processors available for SMP scheduling.</summary>
+        internal uint OnlineCpuCount;
+
+        /// <summary>Non-zero when a verified hardware IOMMU backend is active.</summary>
+        internal byte IommuActive;
+
+        /// <summary>Active hardware IOMMU backend identifier matching IommuBackendKind.</summary>
+        internal byte IommuBackendKind;
+
+        /// <summary>Non-zero when hardware IOMMU interrupt remapping is active.</summary>
+        internal byte InterruptRemapActive;
+
+        /// <summary>Non-zero when booted with boot_smoke=1 for bounded automated boot verification.</summary>
+        internal byte BootSmoke;
+
+        /// <summary>Packed read-only VMO handle to this boot handoff VMO installed in the root supervisor.</summary>
+        internal ulong BootInfoVmoHandle;
+
+        /// <summary>Number of populated <see cref="BasaltBootDeviceEntry"/> records starting at <see cref="DeviceTableOffset"/>.</summary>
+        internal uint DeviceCount;
+
+        /// <summary>Byte offset from the start of the boot handoff VMO to the device descriptor array (128).</summary>
+        internal uint DeviceTableOffset;
+
+        /// <summary>Number of populated <see cref="BasaltBootImageEntry"/> records starting at <see cref="ImageTableOffset"/>.</summary>
+        internal uint ImageCount;
+
+        /// <summary>Byte offset from the start of the boot handoff VMO to the staged image descriptor array (4224).</summary>
+        internal uint ImageTableOffset;
+
+        /// <summary>Requested root supervisor execution role selector.</summary>
+        internal uint SupervisorRole;
+
+        /// <summary>Reserved alignment word.</summary>
+        internal uint Reserved0;
+
+        /// <summary>Requested round count for bounded verification runs, or 0 for continuous service mode.</summary>
+        internal ulong TargetRounds;
+
+        /// <summary>Deterministic 64-bit boot seed from BOOT.CFG.</summary>
+        internal ulong Seed;
+
+        /// <summary>Reserved tail padding keeping the header exactly 128 bytes.</summary>
+        internal fixed ulong ReservedTail[6];
+    }
+
+    /// <summary>Fixed 128-byte PCIe device descriptor published in the root supervisor boot handoff VMO.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct BasaltBootDeviceEntry
+    {
+        /// <summary>Packed root DeviceCap handle installed in the root supervisor for Call 2 lease delegation.</summary>
+        internal ulong RootDeviceCapHandle;
+
+        /// <summary>PCI segment group number.</summary>
+        internal ushort Segment;
+
+        /// <summary>Packed 16-bit PCI Bus/Device/Function requester identifier.</summary>
+        internal ushort Bdf;
+
+        /// <summary>PCI Vendor identifier.</summary>
+        internal ushort VendorId;
+
+        /// <summary>PCI Device identifier.</summary>
+        internal ushort DeviceId;
+
+        /// <summary>Packed PCI Class, Subclass, ProgIf, and Revision register.</summary>
+        internal uint ClassRev;
+
+        /// <summary>Number of MSI-X interrupt vectors exposed by the endpoint.</summary>
+        internal ushort MsixVectorCount;
+
+        /// <summary>PCI BAR index (0..5) containing the MSI-X Table.</summary>
+        internal byte MsixTableBir;
+
+        /// <summary>PCI BAR index (0..5) containing the MSI-X Pending Bit Array.</summary>
+        internal byte MsixPbaBir;
+
+        /// <summary>Byte offset of the MSI-X Table inside <see cref="MsixTableBir"/>.</summary>
+        internal uint MsixTableOffset;
+
+        /// <summary>Byte length of the MSI-X Table.</summary>
+        internal uint MsixTableBytes;
+
+        /// <summary>Byte offset of the MSI-X PBA inside <see cref="MsixPbaBir"/>.</summary>
+        internal uint MsixPbaOffset;
+
+        /// <summary>Byte length of the MSI-X PBA.</summary>
+        internal uint MsixPbaBytes;
+
+        /// <summary>Page-rounded byte sizes of PCI Memory BARs 0..5 (0 for absent or I/O-port BARs).</summary>
+        internal fixed ulong BarByteSize[6];
+
+        /// <summary>Page-aligned byte offset of the first MSI-X Table page excluded by Call 13 inside <see cref="MsixTableBir"/>.</summary>
+        internal uint MsixTableExcludedPageOffset;
+
+        /// <summary>Count of 4 KiB pages excluded for the MSI-X Table inside <see cref="MsixTableBir"/>.</summary>
+        internal uint MsixTableExcludedPageCount;
+
+        /// <summary>Page-aligned byte offset of the first MSI-X PBA page excluded by Call 13 inside <see cref="MsixPbaBir"/>.</summary>
+        internal uint MsixPbaExcludedPageOffset;
+
+        /// <summary>Count of 4 KiB pages excluded for the MSI-X PBA inside <see cref="MsixPbaBir"/>.</summary>
+        internal uint MsixPbaExcludedPageCount;
+
+        /// <summary>Reserved tail padding keeping each device descriptor exactly 128 bytes.</summary>
+        internal fixed ulong ReservedTail[3];
+    }
+
+    /// <summary>Fixed 32-byte staged boot SIP executable descriptor published in the root supervisor boot handoff VMO.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct BasaltBootImageEntry
+    {
+        /// <summary>Little-endian 8-byte ASCII image identifier tag.</summary>
+        internal ulong NameTag;
+
+        /// <summary>Packed read-only VMO handle containing the raw staged PE32+ or ELF64 bytes.</summary>
+        internal ulong ImageVmoHandle;
+
+        /// <summary>Exact valid byte length of the staged binary inside <see cref="ImageVmoHandle"/>.</summary>
+        internal ulong ByteLength;
+
+        /// <summary>Reserved zero padding keeping each image entry exactly 32 bytes.</summary>
+        internal ulong Reserved;
     }
 
     /// <summary>Packs and unpacks 64-bit generational capability handle tokens.</summary>

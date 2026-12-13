@@ -92,6 +92,18 @@ namespace Basalt.Kernel.Io
         /// <summary>Non-zero after a hardware IOMMU fault quarantined this device until explicitly released.</summary>
         internal uint Quarantined;
 
+        /// <summary>One-based task identifier holding the root DeviceCap reassignment authority, or 0 if unassigned.</summary>
+        internal uint AuthorityTaskId;
+
+        /// <summary>Zero-based handle slot index of the root DeviceCap inside <see cref="AuthorityTaskId"/>.</summary>
+        internal uint AuthoritySlotIndex;
+
+        /// <summary>Monotonically incremented generation counter for root DeviceCap authority handles.</summary>
+        internal uint AuthorityGeneration;
+
+        /// <summary>Non-zero after a hardware IOMMU completion timeout permanently quarantined this device for the remainder of uptime.</summary>
+        internal uint PermanentlyQuarantined;
+
         /// <summary>4 KiB-aligned physical address of the device SLPT root table, or 0 when zero VMOs are bound.</summary>
         internal ulong SlptRootPhys;
 
@@ -198,7 +210,7 @@ namespace Basalt.Kernel.Io
     internal unsafe struct DeviceTableStorage
     {
         /// <summary>Raw byte backing store sized for 32 device descriptors.</summary>
-        internal fixed byte Bytes[32 * 256];
+        internal fixed byte Bytes[32 * 320];
     }
 
     /// <summary>Static storage buffer holding up to 128 <see cref="DmaBindingEntry"/> records.</summary>
@@ -225,6 +237,14 @@ namespace Basalt.Kernel.Io
         internal fixed ulong Frames[64];
     }
 
+    /// <summary>Static storage tracking up to 256 physical frames quarantined after an unconfirmed IOMMU invalidation timeout.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct QuarantinedIommuFrameStorage
+    {
+        /// <summary>4 KiB-aligned physical frame addresses withheld from physical allocator reuse for DMA safety.</summary>
+        internal fixed ulong Frames[256];
+    }
+
     /// <summary>Implements dual-target IOMMU domain tables, Second-Level Page Tables, Calls 12..14, IRQ events, and HW-01 synchronous teardown.</summary>
     internal static unsafe class IommuDomainStore
     {
@@ -239,6 +259,9 @@ namespace Basalt.Kernel.Io
 
         /// <summary>Maximum permanent boot IOMMU hardware table 4 KiB frames tracked for KernelAudit.</summary>
         internal const int MaxPermanentHwFrames = 64;
+
+        /// <summary>Maximum unconfirmed DMA or SLPT 4 KiB frames quarantined against reuse after hardware timeout.</summary>
+        internal const int MaxQuarantinedHwFrames = 256;
 
         /// <summary>First CPU IDT interrupt vector reserved for remapped PCIe MSI-X device events (0x40..0x7F).</summary>
         internal const byte VectorDeviceIrqBase = 0x40;
@@ -267,7 +290,10 @@ namespace Basalt.Kernel.Io
         /// <summary>Count of permanent boot IOMMU 4 KiB hardware frames recorded in <see cref="_permanentFrames"/>.</summary>
         internal static uint PermanentHwFrameCount;
 
-        /// <summary>Exact total count of 4 KiB frames currently allocated to permanent IOMMU tables plus active device SLPTs.</summary>
+        /// <summary>Count of unconfirmed 4 KiB frames quarantined in <see cref="_quarantinedFrames"/> after invalidation timeouts.</summary>
+        internal static uint QuarantinedHwFrameCount;
+
+        /// <summary>Exact total count of 4 KiB frames currently allocated to permanent IOMMU tables, quarantined frames, and active SLPTs.</summary>
         internal static ulong AllocatedFrameCount;
 
         /// <summary>Static table of PCIe device descriptors.</summary>
@@ -281,6 +307,9 @@ namespace Basalt.Kernel.Io
 
         /// <summary>Static list of permanent boot IOMMU hardware table frames for 1-to-1 KernelAudit uniqueness verification.</summary>
         private static PermanentIommuFrameStorage _permanentFrames;
+
+        /// <summary>Static list of unconfirmed frames quarantined after hardware IOMMU timeout.</summary>
+        private static QuarantinedIommuFrameStorage _quarantinedFrames;
 
         /// <summary>Returns a pointer to the <see cref="DeviceDescriptor"/> for one-based <paramref name="deviceId"/>.</summary>
         /// <param name="deviceId">One-based device identifier (1..32).</param>
@@ -338,6 +367,54 @@ namespace Basalt.Kernel.Io
             }
         }
 
+        /// <summary>Returns the physical address of quarantined unconfirmed frame <paramref name="index"/>.</summary>
+        /// <param name="index">Zero-based index below <see cref="QuarantinedHwFrameCount"/>.</param>
+        /// <returns>4 KiB physical frame address, or 0 if out of range.</returns>
+        internal static ulong GetQuarantinedHwFramePhys(uint index)
+        {
+            if (index >= QuarantinedHwFrameCount)
+            {
+                return 0;
+            }
+            fixed (QuarantinedIommuFrameStorage* s = &_quarantinedFrames)
+            {
+                return s->Frames[index];
+            }
+        }
+
+        /// <summary>Records an unconfirmed 4 KiB physical frame withheld from physical allocator reuse after an IOMMU timeout.</summary>
+        /// <param name="framePhys">4 KiB-aligned physical frame address.</param>
+        internal static void QuarantineUnconfirmedFrame(ulong framePhys)
+        {
+            QuarantineFrameInternal(framePhys, alreadyCountedInAllocated: false);
+        }
+
+        /// <summary>Records an unconfirmed 4 KiB physical frame in <see cref="_quarantinedFrames"/> without returning it to <see cref="PhysicalAllocator"/>.</summary>
+        /// <param name="framePhys">4 KiB-aligned physical frame address.</param>
+        /// <param name="alreadyCountedInAllocated">True when the frame is already accounted in <see cref="AllocatedFrameCount"/> (such as an SLPT frame).</param>
+        private static void QuarantineFrameInternal(ulong framePhys, bool alreadyCountedInAllocated)
+        {
+            if (framePhys == 0 || QuarantinedHwFrameCount >= MaxQuarantinedHwFrames)
+            {
+                return;
+            }
+            fixed (QuarantinedIommuFrameStorage* q = &_quarantinedFrames)
+            {
+                for (uint i = 0; i < QuarantinedHwFrameCount; i++)
+                {
+                    if (q->Frames[i] == framePhys)
+                    {
+                        return;
+                    }
+                }
+                q->Frames[QuarantinedHwFrameCount++] = framePhys;
+            }
+            if (!alreadyCountedInAllocated)
+            {
+                AllocatedFrameCount++;
+            }
+        }
+
         /// <summary>Resets all devices, bindings, IRQ events, and IOMMU hardware state for boot or host test initialization.</summary>
         internal static void ResetAllForTests()
         {
@@ -349,6 +426,7 @@ namespace Basalt.Kernel.Io
             MaxIovaAddress = 1UL << 48;
             DeviceCount = 0;
             PermanentHwFrameCount = 0;
+            QuarantinedHwFrameCount = 0;
             AllocatedFrameCount = 0;
 
             fixed (DeviceTableStorage* d = &_devices)
@@ -362,6 +440,7 @@ namespace Basalt.Kernel.Io
             {
                 DeviceDescriptor* dev = GetDevicePtr(id);
                 dev->ObjectGeneration = 1u;
+                dev->AuthorityGeneration = 1u;
                 dev->DomainId = (ushort)id;
             }
             fixed (DmaBindingStorage* b = &_bindings)
@@ -390,6 +469,13 @@ namespace Basalt.Kernel.Io
                     p->Frames[i] = 0;
                 }
             }
+            fixed (QuarantinedIommuFrameStorage* q = &_quarantinedFrames)
+            {
+                for (int i = 0; i < MaxQuarantinedHwFrames; i++)
+                {
+                    q->Frames[i] = 0;
+                }
+            }
         }
 
         /// <summary>Clears all runtime task/VMO/IRQ bindings while preserving discovered hardware devices and boot IOMMU tables.</summary>
@@ -408,9 +494,9 @@ namespace Basalt.Kernel.Io
                     {
                         continue;
                     }
-                    if (dev->OwnerTaskId != 0 || dev->SlptRootPhys != 0 || dev->BoundVmoCount != 0 || dev->Quarantined != 0)
+                    if (dev->OwnerTaskId != 0 || dev->AuthorityTaskId != 0 || dev->SlptRootPhys != 0 || dev->BoundVmoCount != 0 || dev->Quarantined != 0)
                     {
-                        ReleaseDeviceInternalLocked(TaskManager.GetTaskById(dev->OwnerTaskId), dev, quarantine: false);
+                        ReleaseDeviceInternalLocked(TaskManager.GetTaskById(dev->OwnerTaskId), dev, quarantine: false, releaseAuthority: true);
                     }
                 }
 
@@ -450,8 +536,8 @@ namespace Basalt.Kernel.Io
         /// <param name="coherent">True when hardware IOMMU page walks snoop CPU caches.</param>
         internal static void ActivateHardware(IommuBackendKind kind, int slptLevels, byte agawCode, bool coherent)
         {
-            BackendKind = kind;
-            IsHardwareActive = kind != IommuBackendKind.None;
+            BackendKind = kind == IommuBackendKind.IntelVtd ? IommuBackendKind.IntelVtd : IommuBackendKind.None;
+            IsHardwareActive = BackendKind == IommuBackendKind.IntelVtd;
             IsPageWalkCoherent = coherent;
             SlptLevels = slptLevels == 3 ? 3 : 4;
             AgawCode = agawCode;
@@ -469,14 +555,19 @@ namespace Basalt.Kernel.Io
                 if (slot->Active == 0)
                 {
                     uint gen = slot->ObjectGeneration == 0 ? 1u : slot->ObjectGeneration;
+                    uint authGen = slot->AuthorityGeneration == 0 ? 1u : slot->AuthorityGeneration;
                     *slot = desc;
                     slot->Active = 1u;
                     slot->DomainId = (ushort)id;
                     slot->ObjectGeneration = gen;
+                    slot->AuthorityGeneration = authGen;
                     slot->OwnerTaskId = 0;
                     slot->HolderSlotIndex = 0;
+                    slot->AuthorityTaskId = 0;
+                    slot->AuthoritySlotIndex = 0;
                     slot->BoundVmoCount = 0;
                     slot->Quarantined = 0;
+                    slot->PermanentlyQuarantined = 0;
                     slot->SlptRootPhys = 0;
                     for (int b = 0; b < 6; b++)
                     {
@@ -556,19 +647,28 @@ namespace Basalt.Kernel.Io
                 {
                     status = KernelStatus.InvalidHandle;
                 }
-                else if (dev->OwnerTaskId != 0)
+                else if (dev->PermanentlyQuarantined != 0)
+                {
+                    status = KernelStatus.HardwareError;
+                }
+                else if (dev->AuthorityTaskId != 0 || dev->OwnerTaskId != 0)
                 {
                     status = KernelStatus.Busy;
                 }
                 else
                 {
                     dev->Quarantined = 0;
+                    if (dev->AuthorityGeneration == 0u)
+                    {
+                        dev->AuthorityGeneration = 1u;
+                    }
+                    dev->ObjectGeneration = dev->AuthorityGeneration;
                     if (!TaskManager.TryInsertHandleWithTargetGenLocked(
                         targetTask,
                         ObjectKind.DeviceCap,
                         RightsMask.AllDeviceCap,
                         deviceId,
-                        dev->ObjectGeneration,
+                        dev->AuthorityGeneration,
                         0,
                         incrementThreadRef: false,
                         out outDeviceHandle,
@@ -578,6 +678,8 @@ namespace Basalt.Kernel.Io
                     }
                     else
                     {
+                        dev->AuthorityTaskId = targetTask->TaskId;
+                        dev->AuthoritySlotIndex = slotIdx;
                         dev->OwnerTaskId = targetTask->TaskId;
                         dev->HolderSlotIndex = slotIdx;
                         status = KernelStatus.Ok;
@@ -588,6 +690,216 @@ namespace Basalt.Kernel.Io
                 IrqSpinLock.Release(tlk, tTok);
                 return status;
             }
+        }
+
+        /// <summary>Derives an exclusive revocable driver DeviceCap lease from a root DeviceCap authority handle (Call 2).</summary>
+        /// <param name="caller">Supervisor task holding the root DeviceCap handle with <see cref="RightsMask.Grant"/>.</param>
+        /// <param name="rootDeviceHandle">Non-derived root DeviceCap handle.</param>
+        /// <param name="restrictedRights">Requested non-zero attenuated rights subset excluding <see cref="RightsMask.Grant"/>.</param>
+        /// <param name="outLeaseHandle">Receives the derived DeviceCap lease handle on success.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
+        internal static KernelStatus GrantLease(
+            TaskControlBlock* caller,
+            ulong rootDeviceHandle,
+            RightsMask restrictedRights,
+            out ulong outLeaseHandle)
+        {
+            outLeaseHandle = 0;
+            if (caller == null || restrictedRights == RightsMask.None)
+            {
+                return KernelStatus.InvalidArgument;
+            }
+
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                KernelStatus status = GrantLeaseLocked(caller, rootDeviceHandle, restrictedRights, out outLeaseHandle);
+                IrqSpinLock.Release(vlk, vTok);
+                IrqSpinLock.Release(tlk, tTok);
+                return status;
+            }
+        }
+
+        /// <summary>Derives an exclusive revocable driver DeviceCap lease while holding TaskLock and VmoLock.</summary>
+        /// <param name="caller">Supervisor task holding the root DeviceCap.</param>
+        /// <param name="rootDeviceHandle">Root DeviceCap handle.</param>
+        /// <param name="restrictedRights">Attenuated rights bitmask for the lease.</param>
+        /// <param name="outLeaseHandle">Receives the derived lease handle.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> or an explicit negative error code.</returns>
+        private static KernelStatus GrantLeaseLocked(
+            TaskControlBlock* caller,
+            ulong rootDeviceHandle,
+            RightsMask restrictedRights,
+            out ulong outLeaseHandle)
+        {
+            outLeaseHandle = 0;
+            if (!TaskManager.TryResolveHandleLocked(caller, rootDeviceHandle, ObjectKind.DeviceCap, out CapabilitySlot* sourceSlot))
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            if (sourceSlot->IsDerivedGrant != 0 || (sourceSlot->Rights & RightsMask.Grant) == 0)
+            {
+                return KernelStatus.AccessDenied;
+            }
+            if (((byte)restrictedRights & ~(byte)sourceSlot->Rights) != 0 || (restrictedRights & RightsMask.Grant) != 0)
+            {
+                return KernelStatus.AccessDenied;
+            }
+
+            uint deviceId = sourceSlot->ObjectId;
+            DeviceDescriptor* dev = GetDevicePtr(deviceId);
+            if (dev == null ||
+                dev->Active == 0 ||
+                dev->AuthorityTaskId != caller->TaskId ||
+                dev->AuthoritySlotIndex != HandleCodec.GetSlotIndex(rootDeviceHandle) ||
+                dev->AuthorityGeneration != sourceSlot->TargetGeneration)
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            if (dev->PermanentlyQuarantined != 0)
+            {
+                return KernelStatus.HardwareError;
+            }
+
+            bool ownerIsRootItself = dev->OwnerTaskId == caller->TaskId && dev->HolderSlotIndex == dev->AuthoritySlotIndex;
+            if (dev->OwnerTaskId != 0 && !ownerIsRootItself)
+            {
+                return KernelStatus.Busy;
+            }
+            if (HasActiveDeviceBindingsLocked(dev, deviceId))
+            {
+                return KernelStatus.Busy;
+            }
+
+            uint nextLeaseGen = dev->ObjectGeneration + 1u;
+            if (nextLeaseGen == 0u)
+            {
+                nextLeaseGen = 1u;
+            }
+            if (!TaskManager.TryInsertHandleWithTargetGenLocked(
+                caller,
+                ObjectKind.DeviceCap,
+                restrictedRights,
+                deviceId,
+                nextLeaseGen,
+                isDerivedGrant: 1,
+                incrementThreadRef: false,
+                out outLeaseHandle,
+                out uint leaseSlotIdx))
+            {
+                return KernelStatus.OutOfMemory;
+            }
+
+            dev->ObjectGeneration = nextLeaseGen;
+            dev->OwnerTaskId = caller->TaskId;
+            dev->HolderSlotIndex = leaseSlotIdx;
+            dev->Quarantined = 0;
+            return KernelStatus.Ok;
+        }
+
+        /// <summary>Checks whether <paramref name="dev"/> currently holds any active DMA bindings, mapped BARs, or bound IRQ events.</summary>
+        /// <param name="dev">Active device descriptor.</param>
+        /// <param name="deviceId">One-based device identifier.</param>
+        /// <returns>True when any hardware resource is still active on the device.</returns>
+        private static bool HasActiveDeviceBindingsLocked(DeviceDescriptor* dev, uint deviceId)
+        {
+            if (dev->BoundVmoCount != 0)
+            {
+                return true;
+            }
+            for (int b = 0; b < 6; b++)
+            {
+                if (dev->BarMappedVirt[b] != 0)
+                {
+                    return true;
+                }
+            }
+            for (uint q = 1u; q <= MaxIrqEvents; q++)
+            {
+                IrqEventEntry* ev = GetIrqEventPtr(q);
+                if (ev->Active != 0 && ev->DeviceId == deviceId)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>Validates that <paramref name="caller"/> holds active exclusive operational ownership of <paramref name="deviceCapHandle"/>.</summary>
+        /// <param name="caller">Task invoking a device operation.</param>
+        /// <param name="deviceCapHandle">Presented DeviceCap handle.</param>
+        /// <param name="requiredRight">Required permission bit.</param>
+        /// <param name="outDevSlot">Receives the validated capability slot.</param>
+        /// <param name="outDev">Receives the validated device descriptor.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> when authorized, or an explicit negative error code.</returns>
+        private static KernelStatus ResolveActiveDeviceOwnerLocked(
+            TaskControlBlock* caller,
+            ulong deviceCapHandle,
+            RightsMask requiredRight,
+            out CapabilitySlot* outDevSlot,
+            out DeviceDescriptor* outDev)
+        {
+            outDevSlot = null;
+            outDev = null;
+            if (!TaskManager.TryResolveHandleLocked(caller, deviceCapHandle, ObjectKind.DeviceCap, out CapabilitySlot* devSlot))
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            if ((devSlot->Rights & requiredRight) == 0)
+            {
+                return KernelStatus.AccessDenied;
+            }
+            DeviceDescriptor* dev = GetDevicePtr(devSlot->ObjectId);
+            if (dev == null || dev->Active == 0)
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            uint slotIdx = HandleCodec.GetSlotIndex(deviceCapHandle);
+            if (devSlot->IsDerivedGrant == 0)
+            {
+                if (dev->AuthorityTaskId != caller->TaskId ||
+                    dev->AuthoritySlotIndex != slotIdx ||
+                    dev->AuthorityGeneration != devSlot->TargetGeneration)
+                {
+                    return KernelStatus.InvalidHandle;
+                }
+                if (dev->PermanentlyQuarantined != 0)
+                {
+                    return KernelStatus.HardwareError;
+                }
+                if (dev->OwnerTaskId != 0 && !(dev->OwnerTaskId == caller->TaskId && dev->HolderSlotIndex == slotIdx))
+                {
+                    return KernelStatus.Busy;
+                }
+                if (dev->OwnerTaskId == 0)
+                {
+                    dev->OwnerTaskId = caller->TaskId;
+                    dev->HolderSlotIndex = slotIdx;
+                    dev->ObjectGeneration = dev->AuthorityGeneration;
+                }
+            }
+            else
+            {
+                if (dev->OwnerTaskId != caller->TaskId ||
+                    dev->HolderSlotIndex != slotIdx ||
+                    dev->ObjectGeneration != devSlot->TargetGeneration)
+                {
+                    return KernelStatus.InvalidHandle;
+                }
+                if (dev->PermanentlyQuarantined != 0)
+                {
+                    return KernelStatus.HardwareError;
+                }
+            }
+            if (dev->Quarantined != 0)
+            {
+                return KernelStatus.Revoked;
+            }
+            outDevSlot = devSlot;
+            outDev = dev;
+            return KernelStatus.Ok;
         }
 
         /// <summary>Returns the current object generation counter for <paramref name="deviceId"/> while holding TaskLock.</summary>
@@ -627,7 +939,6 @@ namespace Basalt.Kernel.Io
                 return KernelStatus.IommuRequired;
             }
             if (caller == null ||
-                rights == DmaRights.None ||
                 (rights & ~DmaRights.ReadWrite) != 0 ||
                 iova < PageTables.Page4K ||
                 (iova & (PageTables.Page4K - 1UL)) != 0 ||
@@ -641,11 +952,111 @@ namespace Basalt.Kernel.Io
             {
                 SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
                 SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
-                KernelStatus status = BindVmoLocked(caller, deviceCapHandle, vmoHandle, iova, rights);
+                KernelStatus status = rights == DmaRights.None
+                    ? UnbindSingleVmoIovaLocked(caller, deviceCapHandle, vmoHandle, iova)
+                    : BindVmoLocked(caller, deviceCapHandle, vmoHandle, iova, rights);
                 IrqSpinLock.Release(vlk, vTok);
                 IrqSpinLock.Release(tlk, tTok);
                 return status;
             }
+        }
+
+        /// <summary>Selectively unbinds one active VMO-to-IOVA DMA mapping and confirms synchronous IOTLB completion while preserving all other bindings.</summary>
+        /// <param name="caller">Calling task.</param>
+        /// <param name="deviceCapHandle">Active DeviceCap handle with Map rights.</param>
+        /// <param name="vmoHandle">VMO capability handle previously bound at <paramref name="iova"/>.</param>
+        /// <param name="iova">4 KiB-aligned IOVA base address of the binding to remove.</param>
+        /// <returns><see cref="KernelStatus.Ok"/>, <see cref="KernelStatus.HardwareError"/> on timeout, or another negative error code.</returns>
+        private static KernelStatus UnbindSingleVmoIovaLocked(
+            TaskControlBlock* caller,
+            ulong deviceCapHandle,
+            ulong vmoHandle,
+            ulong iova)
+        {
+            KernelStatus devSt = ResolveActiveDeviceOwnerLocked(caller, deviceCapHandle, RightsMask.Map, out CapabilitySlot* devSlot, out DeviceDescriptor* dev);
+            if (devSt != KernelStatus.Ok)
+            {
+                return devSt;
+            }
+            if (!TaskManager.TryResolveHandleLocked(caller, vmoHandle, ObjectKind.Vmo, out CapabilitySlot* vmoSlot))
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            if ((vmoSlot->Rights & RightsMask.Map) == 0)
+            {
+                return KernelStatus.AccessDenied;
+            }
+
+            uint vmoId = vmoSlot->ObjectId;
+            if (!VmoStore.IsVmoActive(vmoId))
+            {
+                return KernelStatus.InvalidHandle;
+            }
+
+            DmaBindingEntry* match = null;
+            for (int i = 0; i < MaxDmaBindings; i++)
+            {
+                DmaBindingEntry* b = GetBindingPtr(i);
+                if (b->Active != 0 && b->DeviceId == devSlot->ObjectId && b->VmoId == vmoId && b->IovaBase == iova)
+                {
+                    if (vmoSlot->IsDerivedGrant != 0 && b->IsDerivedGrant == 0)
+                    {
+                        return KernelStatus.AccessDenied;
+                    }
+                    match = b;
+                    break;
+                }
+            }
+            if (match == null)
+            {
+                return KernelStatus.InvalidArgument;
+            }
+
+            if (dev->SlptRootPhys != 0)
+            {
+                for (uint p = 0; p < match->PageCount; p++)
+                {
+                    UnmapSlpt4K(dev->SlptRootPhys, iova + ((ulong)p * PageTables.Page4K));
+                }
+            }
+            match->Active = 0;
+            if (dev->BoundVmoCount > 0)
+            {
+                dev->BoundVmoCount--;
+            }
+
+            bool synced;
+            if (dev->BoundVmoCount == 0)
+            {
+                PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
+                synced = KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, 0UL, AgawCode, present: false);
+                if (dev->SlptRootPhys != 0)
+                {
+                    if (synced)
+                    {
+                        DestroySlptTree(dev->SlptRootPhys, SlptLevels);
+                    }
+                    else
+                    {
+                        QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
+                    }
+                    dev->SlptRootPhys = 0;
+                }
+            }
+            else
+            {
+                synced = KernelPlatform.IommuSyncIotlb(dev->UnitIndex, dev->DomainId);
+            }
+
+            if (!synced)
+            {
+                PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
+                PciConfig.SetMsixState(dev->EcamPhys, dev->MsixCapOffset, dev->MsiCapOffset, enable: false);
+                dev->Quarantined = 1u;
+                dev->PermanentlyQuarantined = 1u;
+                return KernelStatus.HardwareError;
+            }
+            return KernelStatus.Ok;
         }
 
         /// <summary>Maps a VMO into a device's IOMMU SLPT while holding TaskLock and VmoLock.</summary>
@@ -662,22 +1073,10 @@ namespace Basalt.Kernel.Io
             ulong iova,
             DmaRights rights)
         {
-            if (!TaskManager.TryResolveHandleLocked(caller, deviceCapHandle, ObjectKind.DeviceCap, out CapabilitySlot* devSlot))
+            KernelStatus devSt = ResolveActiveDeviceOwnerLocked(caller, deviceCapHandle, RightsMask.Map, out CapabilitySlot* devSlot, out DeviceDescriptor* dev);
+            if (devSt != KernelStatus.Ok)
             {
-                return KernelStatus.InvalidHandle;
-            }
-            if ((devSlot->Rights & RightsMask.Map) == 0)
-            {
-                return KernelStatus.AccessDenied;
-            }
-            DeviceDescriptor* dev = GetDevicePtr(devSlot->ObjectId);
-            if (dev == null || dev->Active == 0 || dev->OwnerTaskId != caller->TaskId || dev->ObjectGeneration != devSlot->TargetGeneration)
-            {
-                return KernelStatus.InvalidHandle;
-            }
-            if (dev->Quarantined != 0)
-            {
-                return KernelStatus.Revoked;
+                return devSt;
             }
 
             if (!TaskManager.TryResolveHandleLocked(caller, vmoHandle, ObjectKind.Vmo, out CapabilitySlot* vmoSlot))
@@ -782,7 +1181,25 @@ namespace Basalt.Kernel.Io
             binding->IovaBase = iova;
             dev->BoundVmoCount++;
 
-            KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, dev->SlptRootPhys, AgawCode, present: true);
+            if (!KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, dev->SlptRootPhys, AgawCode, present: true))
+            {
+                PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
+                PciConfig.SetMsixState(dev->EcamPhys, dev->MsixCapOffset, dev->MsiCapOffset, enable: false);
+                for (uint p = 0; p < vmo->PageCount; p++)
+                {
+                    UnmapSlpt4K(dev->SlptRootPhys, iova + ((ulong)p * PageTables.Page4K));
+                }
+                binding->Active = 0;
+                dev->BoundVmoCount--;
+                if (createdRoot && dev->SlptRootPhys != 0)
+                {
+                    QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
+                    dev->SlptRootPhys = 0;
+                }
+                dev->Quarantined = 1u;
+                dev->PermanentlyQuarantined = 1u;
+                return KernelStatus.HardwareError;
+            }
             PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: true, disableIntx: true);
             return KernelStatus.Ok;
         }
@@ -842,22 +1259,10 @@ namespace Basalt.Kernel.Io
             out ulong outMappedVaddr)
         {
             outMappedVaddr = 0;
-            if (!TaskManager.TryResolveHandleLocked(caller, deviceCapHandle, ObjectKind.DeviceCap, out CapabilitySlot* devSlot))
+            KernelStatus devSt = ResolveActiveDeviceOwnerLocked(caller, deviceCapHandle, RightsMask.Map, out _, out DeviceDescriptor* dev);
+            if (devSt != KernelStatus.Ok)
             {
-                return KernelStatus.InvalidHandle;
-            }
-            if ((devSlot->Rights & RightsMask.Map) == 0)
-            {
-                return KernelStatus.AccessDenied;
-            }
-            DeviceDescriptor* dev = GetDevicePtr(devSlot->ObjectId);
-            if (dev == null || dev->Active == 0 || dev->OwnerTaskId != caller->TaskId || dev->ObjectGeneration != devSlot->TargetGeneration)
-            {
-                return KernelStatus.InvalidHandle;
-            }
-            if (dev->Quarantined != 0)
-            {
-                return KernelStatus.Revoked;
+                return devSt;
             }
 
             ulong barPhys = dev->BarBasePhys[barIndex];
@@ -968,22 +1373,10 @@ namespace Basalt.Kernel.Io
             out ulong outIrqHandle)
         {
             outIrqHandle = 0;
-            if (!TaskManager.TryResolveHandleLocked(caller, deviceCapHandle, ObjectKind.DeviceCap, out CapabilitySlot* devSlot))
+            KernelStatus devSt = ResolveActiveDeviceOwnerLocked(caller, deviceCapHandle, RightsMask.Manage, out CapabilitySlot* devSlot, out DeviceDescriptor* dev);
+            if (devSt != KernelStatus.Ok)
             {
-                return KernelStatus.InvalidHandle;
-            }
-            if ((devSlot->Rights & RightsMask.Manage) == 0)
-            {
-                return KernelStatus.AccessDenied;
-            }
-            DeviceDescriptor* dev = GetDevicePtr(devSlot->ObjectId);
-            if (dev == null || dev->Active == 0 || dev->OwnerTaskId != caller->TaskId || dev->ObjectGeneration != devSlot->TargetGeneration)
-            {
-                return KernelStatus.InvalidHandle;
-            }
-            if (dev->Quarantined != 0)
-            {
-                return KernelStatus.Revoked;
+                return devSt;
             }
             if (dev->MsixCapOffset == 0 || vectorIndex >= dev->MsixTableCount || dev->MsixTableBir >= 6)
             {
@@ -1053,7 +1446,20 @@ namespace Basalt.Kernel.Io
             ev->CpuVector = cpuVec;
 
             ulong msixEntryPhys = tableBarPhys + entryOffset;
-            KernelPlatform.IommuProgramIrteAndMsix(dev->UnitIndex, irteIdx, dev->Bdf, cpuVec, msixEntryPhys, enable: true);
+            if (!KernelPlatform.IommuProgramIrteAndMsix(dev->UnitIndex, irteIdx, dev->Bdf, cpuVec, msixEntryPhys, enable: true))
+            {
+                PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
+                PciConfig.SetMsixState(dev->EcamPhys, dev->MsixCapOffset, dev->MsiCapOffset, enable: false);
+                TaskManager.ClearSlotForLinearMoveLocked(caller, slotIdx);
+                ev->Active = 0;
+                ev->DeviceId = 0;
+                ev->HolderTaskId = 0;
+                ev->HolderSlotIndex = 0;
+                dev->Quarantined = 1u;
+                dev->PermanentlyQuarantined = 1u;
+                outIrqHandle = 0;
+                return KernelStatus.HardwareError;
+            }
             PciConfig.SetMsixState(dev->EcamPhys, dev->MsixCapOffset, dev->MsiCapOffset, enable: true);
             return KernelStatus.Ok;
         }
@@ -1120,53 +1526,74 @@ namespace Basalt.Kernel.Io
             return ev != null ? ev->InterruptCount : 0UL;
         }
 
-        /// <summary>Checks whether a DeviceCap can be linearly transferred via HandleTransfer (must have zero active BAR/DMA/IRQ bindings).</summary>
+        /// <summary>Checks whether a root or derived DeviceCap can be linearly transferred via HandleTransfer (must have zero active BAR/DMA/IRQ bindings).</summary>
         /// <param name="deviceId">One-based device identifier.</param>
-        /// <param name="expectedGen">Expected device object generation.</param>
-        /// <returns><see cref="KernelStatus.Ok"/> when transferable, <see cref="KernelStatus.Busy"/> if active bindings exist, or <see cref="KernelStatus.InvalidHandle"/>.</returns>
-        internal static KernelStatus ValidateDeviceTransferLocked(uint deviceId, uint expectedGen)
+        /// <param name="expectedGen">Expected authority or lease generation.</param>
+        /// <param name="isDerivedGrant">Zero for root DeviceCap authority, or non-zero for a derived driver lease.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> when transferable, <see cref="KernelStatus.Busy"/> if active bindings or lease exist, or an error code.</returns>
+        internal static KernelStatus ValidateDeviceTransferLocked(uint deviceId, uint expectedGen, byte isDerivedGrant)
         {
             DeviceDescriptor* dev = GetDevicePtr(deviceId);
-            if (dev == null || dev->Active == 0 || dev->ObjectGeneration != expectedGen)
+            if (dev == null || dev->Active == 0)
             {
                 return KernelStatus.InvalidHandle;
             }
-            if (dev->BoundVmoCount != 0 || dev->Quarantined != 0)
+            if (dev->PermanentlyQuarantined != 0)
+            {
+                return KernelStatus.HardwareError;
+            }
+            if (isDerivedGrant == 0)
+            {
+                if (dev->AuthorityGeneration != expectedGen)
+                {
+                    return KernelStatus.InvalidHandle;
+                }
+                bool ownerIsRoot = dev->OwnerTaskId == dev->AuthorityTaskId && dev->HolderSlotIndex == dev->AuthoritySlotIndex;
+                if (dev->OwnerTaskId != 0 && !ownerIsRoot)
+                {
+                    return KernelStatus.Busy;
+                }
+            }
+            else if (dev->ObjectGeneration != expectedGen)
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            if (dev->Quarantined != 0 || HasActiveDeviceBindingsLocked(dev, deviceId))
             {
                 return KernelStatus.Busy;
-            }
-            for (int b = 0; b < 6; b++)
-            {
-                if (dev->BarMappedVirt[b] != 0)
-                {
-                    return KernelStatus.Busy;
-                }
-            }
-            for (uint q = 1u; q <= MaxIrqEvents; q++)
-            {
-                IrqEventEntry* ev = GetIrqEventPtr(q);
-                if (ev->Active != 0 && ev->DeviceId == deviceId)
-                {
-                    return KernelStatus.Busy;
-                }
             }
             return KernelStatus.Ok;
         }
 
-        /// <summary>Updates DeviceCap or IrqEvent holder ownership atomically during a linear IPC HandleTransfer move.</summary>
+        /// <summary>Updates DeviceCap (root authority or derived lease) or IrqEvent holder ownership atomically during a linear IPC HandleTransfer move.</summary>
         /// <param name="kind">Moved capability kind (DeviceCap or IrqEvent).</param>
         /// <param name="objectId">One-based object identifier.</param>
         /// <param name="toTaskId">One-based receiving task identifier.</param>
         /// <param name="toSlotIndex">Destination handle table slot index.</param>
-        internal static void OnHandleTransferredLocked(ObjectKind kind, uint objectId, uint toTaskId, uint toSlotIndex)
+        /// <param name="isDerivedGrant">Zero for root DeviceCap authority, non-zero for a derived lease.</param>
+        internal static void OnHandleTransferredLocked(ObjectKind kind, uint objectId, uint toTaskId, uint toSlotIndex, byte isDerivedGrant)
         {
             if (kind == ObjectKind.DeviceCap)
             {
                 DeviceDescriptor* dev = GetDevicePtr(objectId);
                 if (dev != null && dev->Active != 0)
                 {
-                    dev->OwnerTaskId = toTaskId;
-                    dev->HolderSlotIndex = toSlotIndex;
+                    if (isDerivedGrant == 0)
+                    {
+                        bool ownerWasRoot = dev->OwnerTaskId == dev->AuthorityTaskId && dev->HolderSlotIndex == dev->AuthoritySlotIndex;
+                        dev->AuthorityTaskId = toTaskId;
+                        dev->AuthoritySlotIndex = toSlotIndex;
+                        if (ownerWasRoot)
+                        {
+                            dev->OwnerTaskId = toTaskId;
+                            dev->HolderSlotIndex = toSlotIndex;
+                        }
+                    }
+                    else
+                    {
+                        dev->OwnerTaskId = toTaskId;
+                        dev->HolderSlotIndex = toSlotIndex;
+                    }
                 }
             }
             else if (kind == ObjectKind.IrqEvent)
@@ -1180,10 +1607,11 @@ namespace Basalt.Kernel.Io
             }
         }
 
-        /// <summary>Unbinds all IOMMU DMA mappings referencing <paramref name="vmoId"/> and completes synchronous IOTLB invalidation BEFORE frame release.</summary>
+        /// <summary>Unbinds all IOMMU DMA mappings referencing <paramref name="vmoId"/> and confirms synchronous IOTLB invalidation BEFORE frame release.</summary>
         /// <param name="vmoId">Zero-based VMO descriptor identifier being revoked or destroyed.</param>
         /// <param name="derivedOnly">True on VmoRevoke (unbinding derived DMA grants only), or false on VMO destruction.</param>
-        internal static void UnbindVmoDmaLocked(uint vmoId, bool derivedOnly)
+        /// <returns>True when every touched hardware IOMMU unit confirmed invalidation, or false if any timeout occurred.</returns>
+        internal static bool UnbindVmoDmaLocked(uint vmoId, bool derivedOnly)
         {
             uint touchedDeviceMask = 0;
             for (int i = 0; i < MaxDmaBindings; i++)
@@ -1216,9 +1644,10 @@ namespace Basalt.Kernel.Io
 
             if (touchedDeviceMask == 0)
             {
-                return;
+                return true;
             }
 
+            bool allConfirmed = true;
             for (uint id = 1u; id <= MaxDevices; id++)
             {
                 if ((touchedDeviceMask & (1u << (int)(id - 1u))) == 0)
@@ -1230,21 +1659,38 @@ namespace Basalt.Kernel.Io
                 {
                     continue;
                 }
+                bool synced;
                 if (dev->BoundVmoCount == 0)
                 {
                     PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
-                    KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, 0UL, AgawCode, present: false);
+                    synced = KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, 0UL, AgawCode, present: false);
                     if (dev->SlptRootPhys != 0)
                     {
-                        DestroySlptTree(dev->SlptRootPhys, SlptLevels);
+                        if (synced)
+                        {
+                            DestroySlptTree(dev->SlptRootPhys, SlptLevels);
+                        }
+                        else
+                        {
+                            QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
+                        }
                         dev->SlptRootPhys = 0;
                     }
                 }
                 else
                 {
-                    KernelPlatform.IommuSyncIotlb(dev->UnitIndex, dev->DomainId);
+                    synced = KernelPlatform.IommuSyncIotlb(dev->UnitIndex, dev->DomainId);
+                }
+                if (!synced)
+                {
+                    PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
+                    PciConfig.SetMsixState(dev->EcamPhys, dev->MsixCapOffset, dev->MsiCapOffset, enable: false);
+                    dev->Quarantined = 1u;
+                    dev->PermanentlyQuarantined = 1u;
+                    allConfirmed = false;
                 }
             }
+            return allConfirmed;
         }
 
         /// <summary>Synchronously disables DMA, flushes IOTLB/IEC, unmaps BARs, and releases all devices and IRQs owned by <paramref name="taskId"/>.</summary>
@@ -1255,9 +1701,18 @@ namespace Basalt.Kernel.Io
             for (uint id = 1u; id <= MaxDevices; id++)
             {
                 DeviceDescriptor* dev = GetDevicePtr(id);
-                if (dev->Active != 0 && dev->OwnerTaskId == taskId)
+                if (dev->Active == 0)
                 {
-                    ReleaseDeviceInternalLocked(task, dev, quarantine: false);
+                    continue;
+                }
+                if (dev->AuthorityTaskId == taskId)
+                {
+                    TaskControlBlock* leaseOwner = dev->OwnerTaskId != 0 ? TaskManager.GetTaskById(dev->OwnerTaskId) : null;
+                    ReleaseDeviceInternalLocked(leaseOwner, dev, quarantine: false, releaseAuthority: true);
+                }
+                else if (dev->OwnerTaskId == taskId)
+                {
+                    ReleaseDeviceInternalLocked(task, dev, quarantine: false, releaseAuthority: false);
                 }
             }
 
@@ -1271,22 +1726,63 @@ namespace Basalt.Kernel.Io
             }
         }
 
-        /// <summary>Handles explicit CapRevoke or handle-slot closure for a DeviceCap handle while holding TaskLock and VmoLock.</summary>
-        /// <param name="owner">Task closing the DeviceCap handle.</param>
+        /// <summary>Authoritatively revokes any active derived DeviceCap lease while keeping the caller's root DeviceCap authority intact (Call 3 flags=0).</summary>
+        /// <param name="caller">Supervisor task holding the root DeviceCap.</param>
         /// <param name="deviceId">One-based device identifier.</param>
-        /// <param name="expectedGen">Expected device object generation.</param>
-        internal static void OnDeviceCapClosedLocked(TaskControlBlock* owner, uint deviceId, uint expectedGen)
+        /// <param name="expectedAuthorityGen">Expected root authority generation.</param>
+        /// <returns><see cref="KernelStatus.Ok"/>, <see cref="KernelStatus.HardwareError"/> if invalidation timed out, or <see cref="KernelStatus.InvalidHandle"/>.</returns>
+        internal static KernelStatus RevokeDeviceLeaseLocked(TaskControlBlock* caller, uint deviceId, uint expectedAuthorityGen)
         {
             DeviceDescriptor* dev = GetDevicePtr(deviceId);
-            if (dev == null || dev->Active == 0 || dev->ObjectGeneration != expectedGen)
+            if (dev == null ||
+                dev->Active == 0 ||
+                dev->AuthorityTaskId != caller->TaskId ||
+                dev->AuthorityGeneration != expectedAuthorityGen)
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            TaskControlBlock* leaseOwner = dev->OwnerTaskId != 0 ? TaskManager.GetTaskById(dev->OwnerTaskId) : null;
+            bool ok = ReleaseDeviceInternalLocked(leaseOwner, dev, quarantine: false, releaseAuthority: false);
+            return ok ? KernelStatus.Ok : KernelStatus.HardwareError;
+        }
+
+        /// <summary>Handles explicit CapRevoke close or unread-inbox closure for a root or derived DeviceCap handle while holding TaskLock and VmoLock.</summary>
+        /// <param name="owner">Task closing the DeviceCap handle.</param>
+        /// <param name="deviceId">One-based device identifier.</param>
+        /// <param name="expectedGen">Expected authority or lease generation.</param>
+        /// <param name="isDerivedGrant">Zero for root authority handle, non-zero for derived driver lease.</param>
+        internal static void OnDeviceCapClosedLocked(TaskControlBlock* owner, uint deviceId, uint expectedGen, byte isDerivedGrant)
+        {
+            DeviceDescriptor* dev = GetDevicePtr(deviceId);
+            if (dev == null || dev->Active == 0)
             {
                 return;
             }
-            if (owner != null && dev->OwnerTaskId != owner->TaskId)
+            if (isDerivedGrant == 0)
             {
-                return;
+                if (dev->AuthorityGeneration != expectedGen)
+                {
+                    return;
+                }
+                if (owner != null && dev->AuthorityTaskId != owner->TaskId)
+                {
+                    return;
+                }
+                TaskControlBlock* leaseOwner = dev->OwnerTaskId != 0 ? TaskManager.GetTaskById(dev->OwnerTaskId) : null;
+                ReleaseDeviceInternalLocked(leaseOwner, dev, quarantine: false, releaseAuthority: true);
             }
-            ReleaseDeviceInternalLocked(owner, dev, quarantine: false);
+            else
+            {
+                if (dev->ObjectGeneration != expectedGen)
+                {
+                    return;
+                }
+                if (owner != null && dev->OwnerTaskId != owner->TaskId)
+                {
+                    return;
+                }
+                ReleaseDeviceInternalLocked(owner, dev, quarantine: false, releaseAuthority: false);
+            }
         }
 
         /// <summary>Handles explicit CapRevoke or handle-slot closure for an IrqEvent handle while holding TaskLock.</summary>
@@ -1352,7 +1848,7 @@ namespace Basalt.Kernel.Io
 
                 PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
                 PciConfig.SetMsixState(dev->EcamPhys, dev->MsixCapOffset, dev->MsiCapOffset, enable: false);
-                KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, 0UL, AgawCode, present: false);
+                bool synced = KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, 0UL, AgawCode, present: false);
 
                 for (int i = 0; i < MaxDmaBindings; i++)
                 {
@@ -1367,7 +1863,16 @@ namespace Basalt.Kernel.Io
 
                 if (dev->SlptRootPhys != 0)
                 {
-                    DestroySlptTree(dev->SlptRootPhys, SlptLevels);
+                    if (synced)
+                    {
+                        DestroySlptTree(dev->SlptRootPhys, SlptLevels);
+                    }
+                    else
+                    {
+                        QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
+                        dev->Quarantined = 1u;
+                        dev->PermanentlyQuarantined = 1u;
+                    }
                     dev->SlptRootPhys = 0;
                 }
             }
@@ -1375,14 +1880,19 @@ namespace Basalt.Kernel.Io
         }
 
         /// <summary>Disables DMA, IRQs, BAR mappings, and SLPT frames for <paramref name="dev"/> following strict HW-01 teardown ordering.</summary>
-        /// <param name="owner">Owning task control block, if still live.</param>
+        /// <param name="owner">Active operational owner task control block, if still live.</param>
         /// <param name="dev">Target device descriptor.</param>
-        /// <param name="quarantine">True to retain quarantine flag instead of clearing ownership.</param>
-        private static void ReleaseDeviceInternalLocked(TaskControlBlock* owner, DeviceDescriptor* dev, bool quarantine)
+        /// <param name="quarantine">True to retain quarantine flag instead of clearing lease ownership.</param>
+        /// <param name="releaseAuthority">True to also clear root DeviceCap reassignment authority.</param>
+        /// <returns>True when hardware IOMMU invalidations confirmed cleanly, or false on timeout.</returns>
+        private static bool ReleaseDeviceInternalLocked(TaskControlBlock* owner, DeviceDescriptor* dev, bool quarantine, bool releaseAuthority)
         {
             uint devId = dev->DomainId;
             PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
             PciConfig.SetMsixState(dev->EcamPhys, dev->MsixCapOffset, dev->MsiCapOffset, enable: false);
+
+            bool hadBindings = dev->SlptRootPhys != 0 || dev->BoundVmoCount != 0;
+            bool allSynced = true;
 
             for (uint q = 1u; q <= MaxIrqEvents; q++)
             {
@@ -1397,11 +1907,22 @@ namespace Basalt.Kernel.Io
                             TaskManager.ClearSlotForLinearMoveLocked(irqHolder, ev->HolderSlotIndex);
                         }
                     }
-                    DisableIrqEventLocked(ev);
+                    if (!DisableIrqEventLocked(ev))
+                    {
+                        allSynced = false;
+                    }
                 }
             }
 
-            KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, 0UL, AgawCode, present: false);
+            bool domainSynced = true;
+            if (IsHardwareActive && hadBindings)
+            {
+                domainSynced = KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, 0UL, AgawCode, present: false);
+                if (!domainSynced)
+                {
+                    allSynced = false;
+                }
+            }
 
             for (int i = 0; i < MaxDmaBindings; i++)
             {
@@ -1415,7 +1936,14 @@ namespace Basalt.Kernel.Io
 
             if (dev->SlptRootPhys != 0)
             {
-                DestroySlptTree(dev->SlptRootPhys, SlptLevels);
+                if (domainSynced)
+                {
+                    DestroySlptTree(dev->SlptRootPhys, SlptLevels);
+                }
+                else
+                {
+                    QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
+                }
                 dev->SlptRootPhys = 0;
             }
 
@@ -1458,12 +1986,25 @@ namespace Basalt.Kernel.Io
                 }
             }
 
+            if (!allSynced)
+            {
+                dev->PermanentlyQuarantined = 1u;
+            }
+
             if (quarantine)
             {
                 dev->Quarantined = 1u;
             }
             else
             {
+                if (owner != null && dev->OwnerTaskId == owner->TaskId && dev->HolderSlotIndex < TaskManager.MaxHandlesPerTask)
+                {
+                    CapabilitySlot* leaseSlot = ((CapabilitySlot*)owner->HandleSlots) + dev->HolderSlotIndex;
+                    if (leaseSlot->Kind == ObjectKind.DeviceCap && leaseSlot->ObjectId == devId && leaseSlot->IsDerivedGrant != 0)
+                    {
+                        TaskManager.ClearSlotForLinearMoveLocked(owner, dev->HolderSlotIndex);
+                    }
+                }
                 uint nextGen = dev->ObjectGeneration + 1u;
                 if (nextGen == 0u)
                 {
@@ -1472,22 +2013,42 @@ namespace Basalt.Kernel.Io
                 dev->ObjectGeneration = nextGen;
                 dev->OwnerTaskId = 0;
                 dev->HolderSlotIndex = 0;
-                dev->Quarantined = 0;
+                dev->Quarantined = dev->PermanentlyQuarantined;
             }
+
+            if (releaseAuthority)
+            {
+                uint nextAuthGen = dev->AuthorityGeneration + 1u;
+                if (nextAuthGen == 0u)
+                {
+                    nextAuthGen = 1u;
+                }
+                dev->AuthorityGeneration = nextAuthGen;
+                dev->AuthorityTaskId = 0;
+                dev->AuthoritySlotIndex = 0;
+            }
+            return allSynced;
         }
 
         /// <summary>Masks the hardware MSI-X entry, clears the IRTE, flushes IEC, and deactivates <paramref name="ev"/>.</summary>
         /// <param name="ev">Active IRQ event descriptor to disable.</param>
-        private static void DisableIrqEventLocked(IrqEventEntry* ev)
+        /// <returns>True when hardware IEC invalidation confirmed cleanly.</returns>
+        private static bool DisableIrqEventLocked(IrqEventEntry* ev)
         {
+            bool synced = true;
             DeviceDescriptor* dev = GetDevicePtr(ev->DeviceId);
-            if (dev != null && dev->Active != 0 && dev->MsixTableBir < 6)
+            if (dev != null && dev->Active != 0 && dev->MsixTableBir < 6 && IsHardwareActive)
             {
                 ulong tableBarPhys = dev->BarBasePhys[dev->MsixTableBir];
                 ulong msixEntryPhys = tableBarPhys != 0
                     ? (tableBarPhys + dev->MsixTableOffset + ((ulong)ev->MsixVectorIndex * 16UL))
                     : 0UL;
-                KernelPlatform.IommuProgramIrteAndMsix(dev->UnitIndex, ev->IrteIndex, dev->Bdf, ev->CpuVector, msixEntryPhys, enable: false);
+                synced = KernelPlatform.IommuProgramIrteAndMsix(dev->UnitIndex, ev->IrteIndex, dev->Bdf, ev->CpuVector, msixEntryPhys, enable: false);
+                if (!synced)
+                {
+                    dev->Quarantined = 1u;
+                    dev->PermanentlyQuarantined = 1u;
+                }
             }
 
             uint nextGen = ev->ObjectGeneration + 1u;
@@ -1501,6 +2062,7 @@ namespace Basalt.Kernel.Io
             ev->HolderSlotIndex = 0;
             ev->SignalPending = 0;
             ev->ObjectGeneration = nextGen;
+            return synced;
         }
 
         /// <summary>Allocates one zeroed 4 KiB SLPT frame and increments <see cref="AllocatedFrameCount"/>.</summary>
@@ -1659,6 +2221,30 @@ namespace Basalt.Kernel.Io
             FreeSlptFrame(tablePhys);
         }
 
+        /// <summary>Recursively quarantines every 4 KiB table frame in an SLPT hierarchy whose hardware invalidation timed out.</summary>
+        /// <param name="tablePhys">Physical address of the current SLPT table.</param>
+        /// <param name="level">Current table level (3 or 4 at root, 1 at leaf PT).</param>
+        private static void QuarantineSlptTree(ulong tablePhys, int level)
+        {
+            if (tablePhys == 0)
+            {
+                return;
+            }
+            if (level > 1)
+            {
+                ulong* table = (ulong*)KernelPlatform.PhysToVirt(tablePhys);
+                for (int i = 0; i < 512; i++)
+                {
+                    ulong entry = table[i];
+                    if (IsSlptEntryPresent(entry))
+                    {
+                        QuarantineSlptTree(entry & PageTables.AddrMask, level - 1);
+                    }
+                }
+            }
+            QuarantineFrameInternal(tablePhys, alreadyCountedInAllocated: true);
+        }
+
         /// <summary>Recursively walks an active device SLPT tree, marking every table frame unique in <see cref="Audit.KernelAudit"/>.</summary>
         /// <param name="tablePhys">Physical address of the current SLPT table.</param>
         /// <param name="level">Current level (3 or 4 at root, 1 at leaf PT).</param>
@@ -1706,23 +2292,49 @@ namespace Basalt.Kernel.Io
                 {
                     continue;
                 }
-                if (dev->ObjectGeneration == 0)
+                if (dev->ObjectGeneration == 0 || dev->AuthorityGeneration == 0)
                 {
                     violations++;
                 }
-                if (dev->OwnerTaskId != 0)
+                if (dev->AuthorityTaskId != 0)
                 {
-                    TaskControlBlock* owner = TaskManager.GetTaskById(dev->OwnerTaskId);
-                    if (owner == null || owner->State == TaskState.Free || dev->HolderSlotIndex >= TaskManager.MaxHandlesPerTask)
+                    TaskControlBlock* auth = TaskManager.GetTaskById(dev->AuthorityTaskId);
+                    if (auth == null || auth->State == TaskState.Free || dev->AuthoritySlotIndex >= TaskManager.MaxHandlesPerTask)
                     {
                         violations++;
                     }
                     else
                     {
-                        CapabilitySlot* slot = ((CapabilitySlot*)owner->HandleSlots) + dev->HolderSlotIndex;
-                        if (slot->Kind != ObjectKind.DeviceCap || slot->ObjectId != id || slot->TargetGeneration != dev->ObjectGeneration)
+                        CapabilitySlot* authSlot = ((CapabilitySlot*)auth->HandleSlots) + dev->AuthoritySlotIndex;
+                        if (authSlot->Kind != ObjectKind.DeviceCap ||
+                            authSlot->ObjectId != id ||
+                            authSlot->IsDerivedGrant != 0 ||
+                            authSlot->TargetGeneration != dev->AuthorityGeneration)
                         {
                             violations++;
+                        }
+                    }
+                }
+                if (dev->OwnerTaskId != 0)
+                {
+                    bool ownerIsRoot = dev->OwnerTaskId == dev->AuthorityTaskId && dev->HolderSlotIndex == dev->AuthoritySlotIndex;
+                    if (!ownerIsRoot)
+                    {
+                        TaskControlBlock* owner = TaskManager.GetTaskById(dev->OwnerTaskId);
+                        if (owner == null || owner->State == TaskState.Free || dev->HolderSlotIndex >= TaskManager.MaxHandlesPerTask)
+                        {
+                            violations++;
+                        }
+                        else
+                        {
+                            CapabilitySlot* slot = ((CapabilitySlot*)owner->HandleSlots) + dev->HolderSlotIndex;
+                            if (slot->Kind != ObjectKind.DeviceCap ||
+                                slot->ObjectId != id ||
+                                slot->IsDerivedGrant == 0 ||
+                                slot->TargetGeneration != dev->ObjectGeneration)
+                            {
+                                violations++;
+                            }
                         }
                     }
                 }
@@ -1780,18 +2392,27 @@ namespace Basalt.Kernel.Io
             return violations;
         }
 
-        /// <summary>Verifies that a DeviceCap handle slot is back-referenced by an active device descriptor.</summary>
+        /// <summary>Verifies that a root or derived DeviceCap handle slot is back-referenced by an active device descriptor.</summary>
         /// <param name="deviceId">One-based device identifier.</param>
         /// <param name="taskId">Expected holding task identifier.</param>
         /// <param name="slotIndex">Expected handle slot index.</param>
-        /// <param name="targetGen">Expected device object generation.</param>
+        /// <param name="targetGen">Expected authority or lease generation.</param>
+        /// <param name="isDerivedGrant">Zero for root authority handle, non-zero for derived lease handle.</param>
         /// <returns>True when the device descriptor matches the slot exactly.</returns>
-        internal static bool IsDeviceHeldByLocked(uint deviceId, uint taskId, uint slotIndex, uint targetGen)
+        internal static bool IsDeviceHeldByLocked(uint deviceId, uint taskId, uint slotIndex, uint targetGen, byte isDerivedGrant)
         {
             DeviceDescriptor* dev = GetDevicePtr(deviceId);
-            return dev != null &&
-                dev->Active != 0 &&
-                dev->OwnerTaskId == taskId &&
+            if (dev == null || dev->Active == 0)
+            {
+                return false;
+            }
+            if (isDerivedGrant == 0)
+            {
+                return dev->AuthorityTaskId == taskId &&
+                    dev->AuthoritySlotIndex == slotIndex &&
+                    dev->AuthorityGeneration == targetGen;
+            }
+            return dev->OwnerTaskId == taskId &&
                 dev->HolderSlotIndex == slotIndex &&
                 dev->ObjectGeneration == targetGen;
         }

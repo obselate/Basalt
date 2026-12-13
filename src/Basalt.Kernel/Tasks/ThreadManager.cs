@@ -837,7 +837,7 @@ namespace Basalt.Kernel.Tasks
             uint expectedTaskGen = task->ObjectGeneration;
             FaultRecord localFault = new FaultRecord
             {
-                FaultingTask = task->TaskId,
+                FaultingTask = task->FaultCorrelationId != 0 ? task->FaultCorrelationId : task->TaskId,
                 FaultKind = (uint)localFrame.Vector,
                 ExtraCode = (uint)localFrame.ErrorCode,
                 FaultRip = localFrame.Rip,

@@ -26,6 +26,7 @@
     <Compile Include="..\..\src\Basalt.Kernel\Ipc\ChannelStore.cs" Link="Kernel\ChannelStore.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Tasks\PeImageLoader.cs" Link="Kernel\PeImageLoader.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Tasks\PicoTrap.cs" Link="Kernel\PicoTrap.cs" />
+    <Compile Include="..\..\src\Basalt.Kernel\Tasks\SyscallContractCore.cs" Link="Kernel\SyscallContractCore.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Io\AcpiIommu.cs" Link="Kernel\AcpiIommu.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Io\PciConfig.cs" Link="Kernel\PciConfig.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Io\IommuDomainStore.cs" Link="Kernel\IommuDomainStore.cs" />

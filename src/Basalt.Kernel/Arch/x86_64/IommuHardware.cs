@@ -303,11 +303,6 @@ namespace Basalt.Kernel.Arch.X86_64
                 activated = InitializeIntelVtdUnits();
                 intRemapActive = activated;
             }
-            else if (AcpiIommu.IvrsFound && AcpiIommu.IvhdCount > 0)
-            {
-                activated = InitializeAmdViUnits();
-                intRemapActive = activated;
-            }
 
             string kindStr = IommuDomainStore.BackendKind == IommuBackendKind.IntelVtd
                 ? "vtd"
@@ -487,68 +482,6 @@ namespace Basalt.Kernel.Arch.X86_64
             return true;
         }
 
-        /// <summary>Initializes discovered AMD-Vi IVHD units in default-deny Device Table mode when DMAR is absent and IVRS is present.</summary>
-        /// <returns>True when AMD-Vi hardware registers and tables initialized cleanly.</returns>
-        private static bool InitializeAmdViUnits()
-        {
-            uint unitLimit = AcpiIommu.IvhdCount < MaxUnits ? AcpiIommu.IvhdCount : (uint)MaxUnits;
-            for (uint u = 0; u < unitLimit; u++)
-            {
-                IvrsIvhdUnit* ivhd = AcpiIommu.GetIvhdUnit(u);
-                ulong mmio = ivhd->IommuBasePhys;
-                if (mmio == 0 || mmio >= PciConfig.MaxDirectMapMmioPhys)
-                {
-                    return false;
-                }
-                for (ulong off = 0; off < 0x4000UL; off += PageTables.Page4K)
-                {
-                    PageTables.MapKernelMmio4K(mmio + off);
-                }
-
-                ulong devTabPhys = PhysicalAllocator.AllocZeroFrame4K();
-                ulong cmdBufPhys = PhysicalAllocator.AllocZeroFrame4K();
-                ulong evtLogPhys = PhysicalAllocator.AllocZeroFrame4K();
-                ulong irtePhys = PhysicalAllocator.AllocZeroFrame4K();
-                if (devTabPhys == 0 || cmdBufPhys == 0 || evtLogPhys == 0 || irtePhys == 0)
-                {
-                    return false;
-                }
-                IommuDomainStore.RegisterPermanentHardwareFrame(devTabPhys);
-                IommuDomainStore.RegisterPermanentHardwareFrame(cmdBufPhys);
-                IommuDomainStore.RegisterPermanentHardwareFrame(evtLogPhys);
-                IommuDomainStore.RegisterPermanentHardwareFrame(irtePhys);
-
-                HardwareIommuUnitState* st = GetUnitPtr(u);
-                st->Active = 1u;
-                st->Segment = ivhd->Segment;
-                st->Coherent = 1;
-                st->MmioBasePhys = mmio;
-                st->RootTablePhys = devTabPhys;
-                st->IrtaTablePhys = irtePhys;
-                st->QiRingPhys = cmdBufPhys;
-                st->QiStatusPhys = evtLogPhys;
-
-                KernelPlatform.WriteMmioU64(mmio + 0x00UL, devTabPhys & PageTables.AddrMask);
-                KernelPlatform.WriteMmioU64(mmio + 0x08UL, (cmdBufPhys & PageTables.AddrMask) | (8UL << 56));
-                KernelPlatform.WriteMmioU64(mmio + 0x10UL, (evtLogPhys & PageTables.AddrMask) | (8UL << 56));
-                KernelPlatform.WriteMmioU64(mmio + 0x2000UL, 0UL);
-                KernelPlatform.WriteMmioU64(mmio + 0x2008UL, 0UL);
-                KernelPlatform.WriteMmioU64(mmio + 0x2010UL, 0UL);
-                KernelPlatform.WriteMmioU64(mmio + 0x2018UL, 0UL);
-                KernelPlatform.WriteMmioU64(mmio + 0x18UL, (1UL << 0) | (1UL << 2) | (1UL << 3) | (1UL << 12));
-
-                ActiveUnitCount++;
-            }
-
-            if (ActiveUnitCount == 0)
-            {
-                return false;
-            }
-
-            IommuDomainStore.ActivateHardware(IommuBackendKind.AmdVi, 4, 2, coherent: true);
-            return true;
-        }
-
         /// <summary>Updates the hardware Context Entry for <paramref name="bdf"/> and completes synchronous Context-Cache and IOTLB invalidation.</summary>
         /// <param name="unitIndex">Owning IOMMU unit index.</param>
         /// <param name="bdf">16-bit PCI Bus/Device/Function requester identifier.</param>
@@ -556,7 +489,8 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <param name="slptRootPhys">4 KiB physical root address of the SLPT, or 0 when clearing.</param>
         /// <param name="agawCode">VT-d AW encoding (1 for 39-bit, 2 for 48-bit).</param>
         /// <param name="present">True to install active translation, false to revert to default-deny.</param>
-        internal static void SyncDeviceContextAndFlush(
+        /// <returns>True once hardware confirmed completion of context and IOTLB invalidation.</returns>
+        internal static bool SyncDeviceContextAndFlush(
             byte unitIndex,
             ushort bdf,
             ushort domainId,
@@ -566,16 +500,17 @@ namespace Basalt.Kernel.Arch.X86_64
         {
             if (unitIndex >= ActiveUnitCount)
             {
-                return;
+                return false;
             }
 
+            bool ok = false;
             fixed (TicketSpinLock* lk = &IommuHwLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.IommuHardware);
                 HardwareIommuUnitState* unit = GetUnitPtr(unitIndex);
                 if (unit->Active != 0 && IommuDomainStore.BackendKind == IommuBackendKind.IntelVtd)
                 {
-                    WriteVtdContextEntryAndFlushLocked(unit, bdf, domainId, slptRootPhys, agawCode, present);
+                    ok = WriteVtdContextEntryAndFlushLocked(unit, bdf, domainId, slptRootPhys, agawCode, present);
                     if (!present)
                     {
                         ClearVtdFaultRecordsForBdfLocked(unit, bdf);
@@ -583,28 +518,32 @@ namespace Basalt.Kernel.Arch.X86_64
                 }
                 IrqSpinLock.Release(lk, tok);
             }
+            return ok;
         }
 
         /// <summary>Executes a synchronous hardware IOTLB flush for <paramref name="domainId"/> under <see cref="IommuHwLock"/>.</summary>
         /// <param name="unitIndex">Owning IOMMU unit index.</param>
         /// <param name="domainId">Non-zero hardware domain identifier.</param>
-        internal static void FlushIotlbSynchronous(byte unitIndex, ushort domainId)
+        /// <returns>True once hardware confirmed IOTLB invalidation completion.</returns>
+        internal static bool FlushIotlbSynchronous(byte unitIndex, ushort domainId)
         {
             if (unitIndex >= ActiveUnitCount)
             {
-                return;
+                return false;
             }
 
+            bool ok = false;
             fixed (TicketSpinLock* lk = &IommuHwLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.IommuHardware);
                 HardwareIommuUnitState* unit = GetUnitPtr(unitIndex);
                 if (unit->Active != 0 && IommuDomainStore.BackendKind == IommuBackendKind.IntelVtd)
                 {
-                    SubmitVtdQiContextAndIotlbWait(unit, flushContext: false, domainId: domainId);
+                    ok = SubmitVtdQiContextAndIotlbWait(unit, flushContext: false, domainId: domainId);
                 }
                 IrqSpinLock.Release(lk, tok);
             }
+            return ok;
         }
 
         /// <summary>Programs a hardware VT-d IRTE locked to <paramref name="bdf"/>, flushes IEC synchronously, and updates the MSI-X table entry.</summary>
@@ -614,7 +553,8 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <param name="cpuVector">Target CPU IDT interrupt vector.</param>
         /// <param name="msixEntryPhys">Physical address of the 16-byte PCIe MSI-X table entry.</param>
         /// <param name="enable">True to unmask remapped delivery, or false to mask and clear the IRTE.</param>
-        internal static void ProgramIrteAndMsix(
+        /// <returns>True once hardware confirmed IEC invalidation completion.</returns>
+        internal static bool ProgramIrteAndMsix(
             byte unitIndex,
             uint irteIndex,
             ushort bdf,
@@ -624,9 +564,10 @@ namespace Basalt.Kernel.Arch.X86_64
         {
             if (unitIndex >= ActiveUnitCount || irteIndex >= 256u)
             {
-                return;
+                return false;
             }
 
+            bool ok = false;
             fixed (TicketSpinLock* lk = &IommuHwLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.IommuHardware);
@@ -643,7 +584,7 @@ namespace Basalt.Kernel.Arch.X86_64
                         irte[0] = 0UL;
                         irte[1] = 0UL;
                         KernelPlatform.FlushCacheLineIfNeeded((ulong)irte, unit->Coherent != 0);
-                        SubmitVtdQiIecWait(unit);
+                        ok = SubmitVtdQiIecWait(unit);
                     }
                     else
                     {
@@ -654,15 +595,24 @@ namespace Basalt.Kernel.Arch.X86_64
                         ulong irteLow = 1UL | ((ulong)cpuVector << 16) | dstField;
                         ulong irteHigh = (ulong)bdf | (1UL << 18);
 
+                        if (msixEntryPhys != 0)
+                        {
+                            KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 1u);
+                        }
                         irte[1] = irteHigh;
                         irte[0] = irteLow;
                         KernelPlatform.FlushCacheLineIfNeeded((ulong)irte, unit->Coherent != 0);
-                        SubmitVtdQiIecWait(unit);
+                        ok = SubmitVtdQiIecWait(unit);
 
-                        if (msixEntryPhys != 0)
+                        if (!ok)
+                        {
+                            irte[0] = 0UL;
+                            irte[1] = 0UL;
+                            KernelPlatform.FlushCacheLineIfNeeded((ulong)irte, unit->Coherent != 0);
+                        }
+                        else if (msixEntryPhys != 0)
                         {
                             uint msgAddrLow = 0xFEE0_0010u | ((irteIndex & 0x7FFFu) << 5);
-                            KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 1u);
                             KernelPlatform.WriteMmioU32(msixEntryPhys + 0UL, msgAddrLow);
                             KernelPlatform.WriteMmioU32(msixEntryPhys + 4UL, 0u);
                             KernelPlatform.WriteMmioU32(msixEntryPhys + 8UL, 0u);
@@ -672,6 +622,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 }
                 IrqSpinLock.Release(lk, tok);
             }
+            return ok;
         }
 
         /// <summary>Handles hardware IOMMU Fault Event Interrupt (0xE3), immediately quarantining faulting BDFs and queuing teardown.</summary>
@@ -825,7 +776,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 bool freeze = (owner->Flags & TaskFlags.FreezeOnFault) != 0;
                 FaultRecord faultRec = new FaultRecord
                 {
-                    FaultingTask = ownerTaskId,
+                    FaultingTask = owner->FaultCorrelationId != 0 ? owner->FaultCorrelationId : ownerTaskId,
                     FaultKind = FaultKinds.IommuDma,
                     ExtraCode = ((uint)rec.SourceBdf << 16) | rec.FaultReason,
                     FaultRip = 0,
@@ -867,7 +818,8 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <param name="slptRootPhys">4 KiB physical root address of the device SLPT.</param>
         /// <param name="agawCode">VT-d AW encoding.</param>
         /// <param name="present">True to install active translation, or false to clear.</param>
-        private static void WriteVtdContextEntryAndFlushLocked(
+        /// <returns>True once hardware confirmed completion of write-buffer flush and QI invalidation.</returns>
+        private static bool WriteVtdContextEntryAndFlushLocked(
             HardwareIommuUnitState* unit,
             ushort bdf,
             ushort domainId,
@@ -881,7 +833,7 @@ namespace Basalt.Kernel.Arch.X86_64
             ulong rootLow = rootVirt[(int)bus * 2];
             if ((rootLow & 1UL) == 0UL)
             {
-                return;
+                return false;
             }
 
             ulong ctxTablePhys = rootLow & PageTables.AddrMask;
@@ -898,11 +850,21 @@ namespace Basalt.Kernel.Arch.X86_64
                 KernelPlatform.FlushCacheLineIfNeeded((ulong)ctxEntry, unit->Coherent != 0);
             }
 
-            if (unit->RequireWbf != 0)
+            if (unit->RequireWbf != 0 && !TriggerVtdWriteBufferFlush(unit->MmioBasePhys))
             {
-                TriggerVtdWriteBufferFlush(unit->MmioBasePhys);
+                ctxEntry[0] = 0UL;
+                ctxEntry[1] = 0UL;
+                KernelPlatform.FlushCacheLineIfNeeded((ulong)ctxEntry, unit->Coherent != 0);
+                return false;
             }
-            SubmitVtdQiContextAndIotlbWait(unit, flushContext: true, domainId: 0);
+            bool flushed = SubmitVtdQiContextAndIotlbWait(unit, flushContext: true, domainId: 0);
+            if (!flushed && present)
+            {
+                ctxEntry[0] = 0UL;
+                ctxEntry[1] = 0UL;
+                KernelPlatform.FlushCacheLineIfNeeded((ulong)ctxEntry, unit->Coherent != 0);
+            }
+            return flushed;
         }
 
         /// <summary>Updates a persistent VT-d Global Command bit and waits for the matching Global Status bit.</summary>
@@ -948,7 +910,8 @@ namespace Basalt.Kernel.Arch.X86_64
 
         /// <summary>Executes a VT-d Write Buffer Flush when CAP.RWBF is asserted.</summary>
         /// <param name="mmio">Physical base address of the VT-d unit.</param>
-        private static void TriggerVtdWriteBufferFlush(ulong mmio)
+        /// <returns>True once GSTS cleared the WBF bit within the bounded hardware timeout.</returns>
+        private static bool TriggerVtdWriteBufferFlush(ulong mmio)
         {
             uint cur = KernelPlatform.ReadMmioU32(mmio + VtdRegGsts) & VtdGcmdPreserveMask;
             KernelPlatform.WriteMmioU32(mmio + VtdRegGcmd, cur | VtdGcmdWbf);
@@ -956,10 +919,11 @@ namespace Basalt.Kernel.Arch.X86_64
             {
                 if ((KernelPlatform.ReadMmioU32(mmio + VtdRegGsts) & VtdGcmdWbf) == 0u)
                 {
-                    return;
+                    return true;
                 }
                 CpuNative.SpinPause();
             }
+            return false;
         }
 
         /// <summary>Enqueues one 128-bit Queued Invalidation descriptor into <paramref name="unit"/>.</summary>
