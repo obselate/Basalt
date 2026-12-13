@@ -1,4 +1,5 @@
 using Basalt.Kernel.Arch.X86_64;
+using Basalt.Kernel.Ipc;
 using Basalt.Kernel.Platform;
 using Basalt.Kernel.Tasks;
 
@@ -151,11 +152,12 @@ namespace Basalt.Kernel.Sched
             }
 
             ulong now = CpuNative.Rdtsc();
+            ulong nextWaitDeadline = ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(now);
             if (TicklessPolicy.ComputeNextTimerDeadline(
                 remainingLocal + 1u,
                 now,
                 QuantumTscTicks,
-                TicklessPolicy.NoDeadline,
+                nextWaitDeadline,
                 VerifyPreemption1kHz,
                 Verify1kHzTscTicks,
                 out ulong deadlineTsc))
@@ -181,9 +183,15 @@ namespace Basalt.Kernel.Sched
                 draining = CpuNative.VolatileReadU32(d) != 0u;
             }
 
+            if (outcome == ThreadRunOutcome.Blocked || outcome == ThreadRunOutcome.Exited)
+            {
+                return true;
+            }
+
             if (outcome == ThreadRunOutcome.Yielded && thread->ParkOnYield != 0)
             {
                 thread->State = ThreadState.Exited;
+                ChannelStore.NotifyThreadExited(thread->ThreadId, CpuNative.Rdtsc());
                 return true;
             }
 
@@ -203,11 +211,19 @@ namespace Basalt.Kernel.Sched
             while (true)
             {
                 CpuNative.SaveAndDisableIrqs();
+                ulong nextWaitDeadline = ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(CpuNative.Rdtsc());
                 if (TryRunNextOnCurrentCore())
                 {
                     continue;
                 }
-                LocalApic.DisarmTimer();
+                if (nextWaitDeadline != TicklessPolicy.NoDeadline)
+                {
+                    LocalApic.ArmOneShotTscDeadline(nextWaitDeadline);
+                }
+                else
+                {
+                    LocalApic.DisarmTimer();
+                }
                 CpuNative.EnableIrqsAndHaltOnce();
             }
         }

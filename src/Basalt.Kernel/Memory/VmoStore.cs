@@ -73,12 +73,12 @@ namespace Basalt.Kernel.Memory
         internal ulong FrameListPhys;
     }
 
-    /// <summary>Static storage buffer holding up to 64 <see cref="VmoObject"/> descriptors.</summary>
+    /// <summary>Static storage buffer holding up to 128 <see cref="VmoObject"/> descriptors.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct VmoTableStorage
     {
         /// <summary>Raw byte backing store for the VMO descriptor array.</summary>
-        internal fixed byte Bytes[64 * 32];
+        internal fixed byte Bytes[128 * 32];
     }
 
     /// <summary>Static storage buffer holding up to 16 <see cref="VmoMappingEntry"/> records per VMO.</summary>
@@ -86,7 +86,7 @@ namespace Basalt.Kernel.Memory
     internal unsafe struct VmoMappingStorage
     {
         /// <summary>Raw byte backing store for the VMO mapping table.</summary>
-        internal fixed byte Bytes[64 * 16 * 24];
+        internal fixed byte Bytes[128 * 16 * 24];
     }
 
     /// <summary>Static storage buffer holding up to 16 <see cref="VmoDerivedHandleEntry"/> records per VMO.</summary>
@@ -94,14 +94,14 @@ namespace Basalt.Kernel.Memory
     internal unsafe struct VmoDerivedStorage
     {
         /// <summary>Raw byte backing store for the derived VMO handle table.</summary>
-        internal fixed byte Bytes[64 * 16 * 16];
+        internal fixed byte Bytes[128 * 16 * 16];
     }
 
     /// <summary>Implements capability-checked Virtual Memory Object creation, mapping, attenuation, revocation, and teardown.</summary>
     internal static unsafe class VmoStore
     {
         /// <summary>Maximum number of concurrently active VMOs.</summary>
-        internal const int MaxVmos = 64;
+        internal const int MaxVmos = 128;
 
         /// <summary>Maximum number of concurrent mappings tracked per VMO.</summary>
         internal const int MaxMappingsPerVmo = 16;
@@ -453,6 +453,150 @@ namespace Basalt.Kernel.Memory
                 remaining -= chunk;
             }
             return KernelStatus.Ok;
+        }
+
+        /// <summary>Copies raw bytes into an active VMO addressed by <paramref name="vmoId"/> while holding VmoLock.</summary>
+        /// <param name="vmoId">Zero-based VMO descriptor identifier.</param>
+        /// <param name="vmoOffset">Destination byte offset inside the VMO.</param>
+        /// <param name="src">Source byte buffer pointer.</param>
+        /// <param name="length">Number of bytes to copy.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
+        internal static KernelStatus WriteBytesByIdLocked(uint vmoId, ulong vmoOffset, byte* src, ulong length)
+        {
+            if (length == 0)
+            {
+                return KernelStatus.Ok;
+            }
+            if (src == null || vmoId >= MaxVmos)
+            {
+                return KernelStatus.InvalidArgument;
+            }
+            VmoObject* vmo = GetVmoPtr(vmoId);
+            if (vmo->Active == 0)
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            if (vmoOffset > vmo->ByteSize || length > vmo->ByteSize - vmoOffset)
+            {
+                return KernelStatus.InvalidArgument;
+            }
+            ulong* frameList = (ulong*)PhysicalAllocator.PhysToVirt(vmo->FrameListPhys);
+            ulong remaining = length;
+            ulong dstCursor = vmoOffset;
+            ulong srcCursor = 0;
+            while (remaining > 0)
+            {
+                uint pageIdx = (uint)(dstCursor >> 12);
+                ulong pageOff = dstCursor & (Page4K - 1);
+                ulong chunk = Page4K - pageOff;
+                if (chunk > remaining)
+                {
+                    chunk = remaining;
+                }
+                byte* dst = (byte*)(PhysicalAllocator.PhysToVirt(frameList[pageIdx]) + pageOff);
+                for (ulong i = 0; i < chunk; i++)
+                {
+                    dst[i] = src[srcCursor + i];
+                }
+                dstCursor += chunk;
+                srcCursor += chunk;
+                remaining -= chunk;
+            }
+            return KernelStatus.Ok;
+        }
+
+        /// <summary>Reads raw bytes from an active VMO addressed by <paramref name="vmoId"/> while holding VmoLock.</summary>
+        /// <param name="vmoId">Zero-based VMO descriptor identifier.</param>
+        /// <param name="vmoOffset">Source byte offset inside the VMO.</param>
+        /// <param name="dst">Destination byte buffer pointer.</param>
+        /// <param name="length">Number of bytes to read.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
+        internal static KernelStatus ReadBytesByIdLocked(uint vmoId, ulong vmoOffset, byte* dst, ulong length)
+        {
+            if (length == 0)
+            {
+                return KernelStatus.Ok;
+            }
+            if (dst == null || vmoId >= MaxVmos)
+            {
+                return KernelStatus.InvalidArgument;
+            }
+            VmoObject* vmo = GetVmoPtr(vmoId);
+            if (vmo->Active == 0)
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            if (vmoOffset > vmo->ByteSize || length > vmo->ByteSize - vmoOffset)
+            {
+                return KernelStatus.InvalidArgument;
+            }
+            ulong* frameList = (ulong*)PhysicalAllocator.PhysToVirt(vmo->FrameListPhys);
+            ulong remaining = length;
+            ulong srcCursor = vmoOffset;
+            ulong dstCursor = 0;
+            while (remaining > 0)
+            {
+                uint pageIdx = (uint)(srcCursor >> 12);
+                ulong pageOff = srcCursor & (Page4K - 1);
+                ulong chunk = Page4K - pageOff;
+                if (chunk > remaining)
+                {
+                    chunk = remaining;
+                }
+                byte* src = (byte*)(PhysicalAllocator.PhysToVirt(frameList[pageIdx]) + pageOff);
+                for (ulong i = 0; i < chunk; i++)
+                {
+                    dst[dstCursor + i] = src[i];
+                }
+                srcCursor += chunk;
+                dstCursor += chunk;
+                remaining -= chunk;
+            }
+            return KernelStatus.Ok;
+        }
+
+        /// <summary>Updates VMO ownership or derived-handle tracking atomically during a linear IPC HandleTransfer move.</summary>
+        /// <param name="vmoId">Zero-based VMO descriptor identifier.</param>
+        /// <param name="isDerivedGrant">Non-zero when the transferred capability was derived via VmoGrant.</param>
+        /// <param name="fromTaskId">One-based identifier of the sending task.</param>
+        /// <param name="fromSlotIndex">Handle table slot index invalidated in the sending task.</param>
+        /// <param name="toTaskId">One-based identifier of the receiving task.</param>
+        /// <param name="toSlotIndex">Handle table slot index populated in the receiving task.</param>
+        internal static void OnHandleTransferredLocked(
+            uint vmoId,
+            byte isDerivedGrant,
+            uint fromTaskId,
+            uint fromSlotIndex,
+            uint toTaskId,
+            uint toSlotIndex)
+        {
+            if (vmoId >= MaxVmos)
+            {
+                return;
+            }
+            VmoObject* vmo = GetVmoPtr(vmoId);
+            if (vmo->Active == 0)
+            {
+                return;
+            }
+            if (isDerivedGrant != 0)
+            {
+                VmoDerivedHandleEntry* derived = GetDerivedPtr(vmoId);
+                for (int i = 0; i < MaxDerivedPerVmo; i++)
+                {
+                    if (derived[i].Active != 0 && derived[i].TaskId == fromTaskId && derived[i].SlotIndex == fromSlotIndex)
+                    {
+                        derived[i].TaskId = toTaskId;
+                        derived[i].SlotIndex = toSlotIndex;
+                        return;
+                    }
+                }
+                return;
+            }
+            if (vmo->OwnerTaskId == fromTaskId)
+            {
+                vmo->OwnerTaskId = toTaskId;
+            }
         }
 
         /// <summary>Maps a slice of a VMO into a target task address space under TaskLock and VmoLock.</summary>

@@ -10,7 +10,7 @@ namespace Basalt.Verify
         internal const ulong DefaultSeed = 0xBADA550000000001UL;
 
         /// <summary>Initializes a new instance of <see cref="VerifyOptions"/>.</summary>
-        /// <param name="mode">Requested verification target (stage1, stage2, boot, or all).</param>
+        /// <param name="mode">Requested verification target (stage1, stage2, stage3a, stage3b, boot, or all).</param>
         /// <param name="seed">Deterministic 64-bit PRNG seed.</param>
         internal VerifyOptions(string mode, ulong seed)
         {
@@ -58,7 +58,7 @@ namespace Basalt.Verify
                 }
             }
 
-            if (mode != "stage1" && mode != "stage2" && mode != "stage3a" && mode != "boot" && mode != "all")
+            if (mode != "stage1" && mode != "stage2" && mode != "stage3a" && mode != "stage3b" && mode != "boot" && mode != "all")
             {
                 options = null;
                 error = $"Unsupported verification mode: {mode}";

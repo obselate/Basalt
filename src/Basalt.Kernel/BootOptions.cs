@@ -287,6 +287,16 @@ namespace Basalt.Kernel
 
             if (EqualsIgnoreCase(key, keyLen, "stage"))
             {
+                if (EqualsIgnoreCase(val, valLen, "3a"))
+                {
+                    config.Stage = 3;
+                    return true;
+                }
+                if (EqualsIgnoreCase(val, valLen, "3b"))
+                {
+                    config.Stage = 31;
+                    return true;
+                }
                 if (TryParseU64(val, valLen, out ulong stageVal) && stageVal <= 64UL)
                 {
                     config.Stage = (uint)stageVal;

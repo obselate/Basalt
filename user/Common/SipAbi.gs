@@ -1,0 +1,215 @@
+package Basalt.Sip.Common
+
+import System.Runtime.InteropServices
+
+/// Capability syscall bindings and volatile shared-VMO primitives for Ring-3 G# SIPs.
+public shared class SipAbi {
+    /// Infinite wait timeout sentinel matching TicklessPolicy.NoDeadline.
+    public const NoDeadline uint64 = 0xFFFFFFFFFFFFFFFFUL
+
+    /// WaitMode value waking as soon as any single handle signals.
+    public const WaitAny uint64 = 0UL
+
+    /// WaitMode value waking only when every handle is simultaneously signaled.
+    public const WaitAll uint64 = 1UL
+
+    /// MapProt bitmask for read-only non-executable user mappings.
+    public const ProtRead uint64 = 1UL
+
+    /// MapProt bitmask for read-write non-executable user mappings.
+    public const ProtReadWrite uint64 = 3UL
+
+    /// Explicit Call 8 sentinel terminating the calling thread cleanly.
+    public const ThreadExitMagic uint64 = 0xBA5A1708E8170001UL
+
+    /// Invokes a Ring-0 capability syscall through the sealed trampoline page.
+    /// @param callId Capability syscall identifier (0 to 14).
+    /// @param arg0 First syscall argument in RDI.
+    /// @param arg1 Second syscall argument in RSI.
+    /// @param arg2 Third syscall argument in RDX.
+    /// @param arg3 Fourth syscall argument in R10.
+    /// @param arg4 Fifth syscall argument in R8.
+    /// @param arg5 Sixth syscall argument in R9.
+    /// @param out0 Receives primary output value from RDX.
+    /// @param out1 Receives secondary output value from R8.
+    /// @returns Signed KernelStatus code returned in RAX.
+    @DllImport("sip_abi", EntryPoint: "SipSyscall6")
+    public func Syscall6(
+        callId uint64,
+        arg0 uint64,
+        arg1 uint64,
+        arg2 uint64,
+        arg3 uint64,
+        arg4 uint64,
+        arg5 uint64,
+        out out0 uint64,
+        out out1 uint64
+    ) int64;
+
+    /// Performs a volatile 64-bit load from a mapped VMO virtual address.
+    /// @param addr 8-byte-aligned Ring-3 virtual address.
+    /// @returns The 64-bit value loaded from memory.
+    @DllImport("sip_abi", EntryPoint: "SipVolatileReadU64")
+    public func ReadU64(addr uint64) uint64;
+
+    /// Performs a volatile 64-bit store to a mapped VMO virtual address.
+    /// @param addr 8-byte-aligned Ring-3 virtual address.
+    /// @param value The 64-bit value to store.
+    @DllImport("sip_abi", EntryPoint: "SipVolatileWriteU64")
+    public func WriteU64(addr uint64, value uint64) void;
+
+    /// Performs a volatile 32-bit load from a mapped VMO virtual address.
+    /// @param addr 4-byte-aligned Ring-3 virtual address.
+    /// @returns The 32-bit value loaded from memory.
+    @DllImport("sip_abi", EntryPoint: "SipVolatileReadU32")
+    public func ReadU32(addr uint64) uint32;
+
+    /// Performs a volatile 32-bit store to a mapped VMO virtual address.
+    /// @param addr 4-byte-aligned Ring-3 virtual address.
+    /// @param value The 32-bit value to store.
+    @DllImport("sip_abi", EntryPoint: "SipVolatileWriteU32")
+    public func WriteU32(addr uint64, value uint32) void;
+
+    /// Atomically adds a 64-bit integer at <paramref name="addr"/> and returns the prior value.
+    /// @param addr 8-byte-aligned Ring-3 virtual address.
+    /// @param delta Signed-compatible unsigned addend.
+    /// @returns The previous 64-bit value before addition.
+    @DllImport("sip_abi", EntryPoint: "SipAtomicAddU64")
+    public func AtomicAddU64(addr uint64, delta uint64) uint64;
+
+    /// Emits a CPU PAUSE hint inside brief spin-wait loops.
+    @DllImport("sip_abi", EntryPoint: "SipSpinPause")
+    public func SpinPause() void;
+
+    /// Executes a full hardware memory fence ordering shared-ring loads and stores.
+    @DllImport("sip_abi", EntryPoint: "SipMemoryFence")
+    public func MemoryFence() void;
+
+    /// Allocates a zero-filled Virtual Memory Object (Call 0).
+    /// @param byteLength Requested size in bytes rounded up to 4 KiB pages.
+    /// @param vmoHandle Receives the created 64-bit capability handle.
+    /// @returns Signed KernelStatus code.
+    public func VmoCreate(byteLength uint64, out vmoHandle uint64) int64 {
+        var ignored uint64 = 0UL
+        return Syscall6(0UL, byteLength, 0UL, 0UL, 0UL, 0UL, 0UL, out vmoHandle, out ignored)
+    }
+
+    /// Maps a Virtual Memory Object slice into a task address space (Call 1).
+    /// @param taskHandle Target task handle, or 0 for the calling task.
+    /// @param vmoHandle Capability handle to the VMO.
+    /// @param vaddrHint Target 4 KiB-aligned Ring-3 virtual address.
+    /// @param offset Page-aligned byte offset into the VMO.
+    /// @param length Page-aligned byte length to map.
+    /// @param prot Page protection mask enforcing W^X.
+    /// @param mappedVaddr Receives the mapped virtual address.
+    /// @returns Signed KernelStatus code.
+    public func VmoMap(
+        taskHandle uint64,
+        vmoHandle uint64,
+        vaddrHint uint64,
+        offset uint64,
+        length uint64,
+        prot uint64,
+        out mappedVaddr uint64
+    ) int64 {
+        var ignored uint64 = 0UL
+        return Syscall6(1UL, taskHandle, vmoHandle, vaddrHint, offset, length, prot, out mappedVaddr, out ignored)
+    }
+
+    /// Creates a bidirectional zero-copy IPC channel bound to a ring VMO (Call 4).
+    /// @param ringVmoHandle VMO handle backing the shared memory ring.
+    /// @param capacityPow2 Power-of-two ring slot count.
+    /// @param endpointA Receives endpoint A capability handle.
+    /// @param endpointB Receives endpoint B capability handle.
+    /// @returns Signed KernelStatus code.
+    public func ChannelCreate(
+        ringVmoHandle uint64,
+        capacityPow2 uint64,
+        out endpointA uint64,
+        out endpointB uint64
+    ) int64 -> Syscall6(4UL, ringVmoHandle, capacityPow2, 0UL, 0UL, 0UL, 0UL, out endpointA, out endpointB)
+
+    /// Signals the peer endpoint of an IPC channel and wakes blocked waiters (Call 5).
+    /// @param endpointHandle Sender channel endpoint handle.
+    /// @returns Signed KernelStatus code.
+    public func RingSignal(endpointHandle uint64) int64 {
+        var o0 uint64 = 0UL
+        var o1 uint64 = 0UL
+        return Syscall6(5UL, endpointHandle, 0UL, 0UL, 0UL, 0UL, 0UL, out o0, out o1)
+    }
+
+    /// Linearly moves a capability handle to the peer task over a channel (Call 6 send).
+    /// @param endpointHandle Sender channel endpoint handle.
+    /// @param handleToMove Capability handle to transfer linearly.
+    /// @param slotToken Receives the destination slot index.
+    /// @returns Signed KernelStatus code.
+    public func HandleTransferSend(endpointHandle uint64, handleToMove uint64, out slotToken uint64) int64 {
+        var ignored uint64 = 0UL
+        return Syscall6(6UL, endpointHandle, handleToMove, 0UL, 0UL, 0UL, 0UL, out slotToken, out ignored)
+    }
+
+    /// Dequeues the oldest linearly transferred capability handle on an endpoint (Call 6 receive).
+    /// @param endpointHandle Receiver channel endpoint handle.
+    /// @param receivedHandle Receives the packed 64-bit capability handle.
+    /// @returns Signed KernelStatus code.
+    public func HandleTransferRecv(endpointHandle uint64, out receivedHandle uint64) int64 {
+        var ignored uint64 = 0UL
+        return Syscall6(6UL, endpointHandle, 0UL, 0UL, 0UL, 0UL, 0UL, out receivedHandle, out ignored)
+    }
+
+    /// Spawns a preemptive Ring-3 thread in a target task (Call 7).
+    /// @param taskHandle Target task capability handle, or 0 for the calling task.
+    /// @param entryRip User-executable entry instruction pointer.
+    /// @param stackRsp Optional explicit stack pointer, or 0 for a kernel guard-paged 16 KiB stack.
+    /// @param arg0 Initial RDI argument delivered to the spawned thread.
+    /// @param threadHandle Receives the created thread capability handle.
+    /// @returns Signed KernelStatus code.
+    public func ThreadSpawn(
+        taskHandle uint64,
+        entryRip uint64,
+        stackRsp uint64,
+        arg0 uint64,
+        out threadHandle uint64
+    ) int64 {
+        var ignored uint64 = 0UL
+        return Syscall6(7UL, taskHandle, entryRip, stackRsp, arg0, 0UL, 0UL, out threadHandle, out ignored)
+    }
+
+    /// Yields the current processor voluntarily (Call 8).
+    /// @returns Signed KernelStatus code.
+    public func ThreadYield() int64 {
+        var o0 uint64 = 0UL
+        var o1 uint64 = 0UL
+        return Syscall6(8UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, out o0, out o1)
+    }
+
+    /// Waits on an inline single handle, a VMO handle array, or a pure deadline timer (Call 9).
+    /// @param waitVmoHandle VMO handle containing handle array, or 0 for inline single-handle mode.
+    /// @param offsetOrInlineHandle Byte offset in VMO, or the single handle when waitVmoHandle is 0.
+    /// @param count Number of handles in the wait set (0 to 16).
+    /// @param mode WaitAny (0) or WaitAll (1).
+    /// @param timeoutTscDelta Relative TSC tick timeout, 0 for poll, or NoDeadline for infinite wait.
+    /// @param signaledIndex Receives the index of the satisfied or closed handle.
+    /// @returns Signed KernelStatus code.
+    public func WaitSetWait(
+        waitVmoHandle uint64,
+        offsetOrInlineHandle uint64,
+        count uint64,
+        mode uint64,
+        timeoutTscDelta uint64,
+        out signaledIndex uint64
+    ) int64 {
+        var ignored uint64 = 0UL
+        return Syscall6(
+            9UL,
+            waitVmoHandle,
+            offsetOrInlineHandle,
+            count,
+            mode,
+            timeoutTscDelta,
+            0UL,
+            out signaledIndex,
+            out ignored
+        )
+    }
+}

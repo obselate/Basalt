@@ -146,6 +146,7 @@ namespace Basalt.Kernel
             }
 
             _bootConfig = UefiBootOptionsReader.Read(imageHandle, systemTable);
+            UefiSipImageReader.StageFromBootVolume(imageHandle, systemTable);
             Telemetry.Begin("boot", "config", "pass");
             Telemetry.FieldStr("mode", _bootConfig.Mode == BootMode.Verify ? "verify" : "boot");
             Telemetry.FieldDec("stage_req", _bootConfig.Stage);
@@ -349,6 +350,31 @@ namespace Basalt.Kernel
                 Telemetry.Begin("stage3a", "complete", "pass");
                 Telemetry.End();
                 SerialCom1.WriteLine("[PASS] STAGE3A");
+                CpuNative.QemuExit(0x10);
+                return;
+            }
+
+            if (config.Mode == BootMode.Verify && config.Stage == 31)
+            {
+                if (!Stage3BProof.Run(config.Seed))
+                {
+                    GopConsole.FillBanner(0x00CC2222u, 32);
+                    CpuNative.QemuExit(0x21);
+                }
+
+                AuditReport stage3bAudit = KernelAudit.VerifyAll();
+                Telemetry.EmitAudit("stage3b", "audit", in stage3bAudit);
+                if (!stage3bAudit.Passed)
+                {
+                    SerialCom1.WriteLine("[FAIL] Stage 3B final double-entry kernel audit failed");
+                    GopConsole.FillBanner(0x00CC2222u, 32);
+                    CpuNative.QemuExit(0x21);
+                }
+
+                GopConsole.FillBanner(0x0022AA44u, 32);
+                Telemetry.Begin("stage3b", "complete", "pass");
+                Telemetry.End();
+                SerialCom1.WriteLine("[PASS] STAGE3B");
                 CpuNative.QemuExit(0x10);
                 return;
             }

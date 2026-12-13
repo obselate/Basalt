@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using System.Text;
@@ -10,10 +11,10 @@ using System.Xml.Linq;
 
 namespace Basalt.Verify
 {
-    /// <summary>Audits 100% XML documentation coverage across all five compiled Basalt assemblies via System.Reflection.Metadata.</summary>
+    /// <summary>Audits 100% XML documentation coverage across all seven compiled Basalt assemblies via System.Reflection.Metadata.</summary>
     internal static class XmlDocCoverageAudit
     {
-        /// <summary>Verifies every non-compiler-generated symbol in ZeroCore, Kernel, Tests, ImageBuilder, and Verify assemblies.</summary>
+        /// <summary>Verifies every non-compiler-generated symbol in ZeroCore, Kernel, Supervisor, RingBench, Tests, ImageBuilder, and Verify assemblies.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         internal static void VerifyAllAssemblies(string repoRoot)
         {
@@ -21,6 +22,8 @@ namespace Basalt.Verify
             [
                 AssemblyPair(repoRoot, "src", "Basalt.ZeroCore"),
                 AssemblyPair(repoRoot, "src", "Basalt.Kernel"),
+                AssemblyPair(repoRoot, "user", "Basalt.Sip.Supervisor"),
+                AssemblyPair(repoRoot, "user", "Basalt.Sip.RingBench"),
                 AssemblyPair(repoRoot, "tests", "Basalt.Kernel.Tests"),
                 AssemblyPair(repoRoot, "tools", "Basalt.ImageBuilder"),
                 AssemblyPair(repoRoot, "tools", "Basalt.Verify")
@@ -48,13 +51,19 @@ namespace Basalt.Verify
 
         /// <summary>Builds the Release net11.0 DLL and XML path pair for a project.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
-        /// <param name="category">Top-level folder (src, tests, or tools).</param>
+        /// <param name="category">Top-level folder (src, user, tests, or tools).</param>
         /// <param name="projectName">Project directory and assembly base name.</param>
         /// <returns>Tuple of compiled DLL path and XML documentation file path.</returns>
         private static (string dll, string xml) AssemblyPair(string repoRoot, string category, string projectName)
         {
             string binDir = Path.Combine(repoRoot, category, projectName, "bin", "Release", "net11.0");
-            return (Path.Combine(binDir, projectName + ".dll"), Path.Combine(binDir, projectName + ".xml"));
+            string binXml = Path.Combine(binDir, projectName + ".xml");
+            if (File.Exists(binXml))
+            {
+                return (Path.Combine(binDir, projectName + ".dll"), binXml);
+            }
+            string objXml = Path.Combine(repoRoot, category, projectName, "obj", "Release", "net11.0", projectName + ".xml");
+            return (Path.Combine(binDir, projectName + ".dll"), objXml);
         }
 
         /// <summary>Audits every non-compiler-generated type, field, property, constructor, and method in one assembly.</summary>
@@ -252,6 +261,8 @@ namespace Basalt.Verify
             List<string> errors)
         {
             int count = 0;
+            bool isStaticClass = (td.Attributes & (TypeAttributes.Abstract | TypeAttributes.Sealed)) ==
+                (TypeAttributes.Abstract | TypeAttributes.Sealed);
             foreach (MethodDefinitionHandle methodHandle in td.GetMethods())
             {
                 if (accessors.Contains(methodHandle))
@@ -260,7 +271,10 @@ namespace Basalt.Verify
                 }
                 MethodDefinition md = reader.GetMethodDefinition(methodHandle);
                 string methodName = reader.GetString(md.Name);
-                if (methodName == ".cctor" || methodName.StartsWith("<", StringComparison.Ordinal) || HasCompilerGeneratedAttribute(reader, md.GetCustomAttributes()))
+                if (methodName == ".cctor" ||
+                    (isStaticClass && methodName == ".ctor") ||
+                    methodName.StartsWith("<", StringComparison.Ordinal) ||
+                    HasCompilerGeneratedAttribute(reader, md.GetCustomAttributes()))
                 {
                     continue;
                 }

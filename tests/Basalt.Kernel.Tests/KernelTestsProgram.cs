@@ -7,6 +7,7 @@ using Basalt.Kernel;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Audit;
 using Basalt.Kernel.Capabilities;
+using Basalt.Kernel.Ipc;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
 using Basalt.Kernel.Sched;
@@ -62,11 +63,12 @@ namespace Basalt.Kernel.Tests
                 TestPeImageLoaderAndNullGuard();
                 TestAcpiMadtParser();
                 TestTicklessSchedulerPolicy();
+                TestIpcChannelsWaitSetsAndHandleTransfer();
                 TestParallelSpinLocksAndAllocator();
                 TestSeededFuzz(seed, fuzzOps);
 
                 sw.Stop();
-                Console.WriteLine($"[HOST-TEST] All 10 suites passed (fuzz_ops={fuzzOps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, elapsed={sw.ElapsedMilliseconds}ms)");
+                Console.WriteLine($"[HOST-TEST] All 11 suites passed (fuzz_ops={fuzzOps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, elapsed={sw.ElapsedMilliseconds}ms)");
                 return 0;
             }
             catch (Exception ex)
@@ -144,6 +146,20 @@ namespace Basalt.Kernel.Tests
             Assert(cfg.Seed == 999UL, "LoadOptions should parse decimal seed");
             Assert(cfg.BootSmoke == 0, "LoadOptions should override boot_smoke");
             Assert(cfg.Source == BootConfigSource.LoadOptions, "Expected LoadOptions source");
+
+            byte[] stage3aBytes = Encoding.ASCII.GetBytes("mode=verify stage=3a");
+            fixed (byte* s3a = stage3aBytes)
+            {
+                Assert(BootOptions.ParseAscii(s3a, stage3aBytes.Length, BootConfigSource.BootCfgFile, ref cfg), "stage=3a parse failed");
+            }
+            Assert(cfg.Stage == 3, "stage=3a must map to Stage 3");
+
+            byte[] stage3bBytes = Encoding.ASCII.GetBytes("mode=verify stage=3b");
+            fixed (byte* s3b = stage3bBytes)
+            {
+                Assert(BootOptions.ParseAscii(s3b, stage3bBytes.Length, BootConfigSource.BootCfgFile, ref cfg), "stage=3b parse failed");
+            }
+            Assert(cfg.Stage == 31, "stage=3b must map to Stage 31");
         }
 
         /// <summary>Verifies 64-bit handle packing, generation invalidation, and rejection of forged handles.</summary>
@@ -734,6 +750,86 @@ namespace Basalt.Kernel.Tests
             Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Parallel stress leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
         }
 
+        /// <summary>Verifies ChannelCreate, RingSignal, atomic linear HandleTransfer, WaitSetWait (WaitAny/WaitAll/timeout), FaultRecord ring writes, and PeerClosed.</summary>
+        private static void TestIpcChannelsWaitSetsAndHandleTransfer()
+        {
+            ResetKernelWorld();
+            ulong baseline = PhysicalAllocator.FreeFrameCount;
+
+            TaskControlBlock* taskA = TaskManager.CreateHostTask(TaskFlags.None);
+            TaskControlBlock* taskB = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(taskA != null && taskB != null, "Failed to create IPC host tasks");
+
+            Assert(VmoStore.Create(taskA, PageTables.Page4K, 0, out ulong ringVmo) == KernelStatus.Ok, "ring VmoCreate failed");
+            Assert(ChannelStore.CreateChannel(taskA, ringVmo, 3u, out _, out _) == KernelStatus.InvalidArgument, "Capacity < 4 must fail");
+            Assert(ChannelStore.CreateChannel(taskA, ringVmo, 12u, out _, out _) == KernelStatus.InvalidArgument, "Non-pow2 capacity must fail");
+            Assert(ChannelStore.CreateChannel(taskA, ringVmo, 16u, out ulong selfA, out ulong selfB) == KernelStatus.Ok, "ChannelCreate failed");
+            Assert(selfA != 0 && selfB != 0, "ChannelCreate returned zero endpoint");
+
+            Assert(ChannelStore.CreateCrossTaskChannel(taskA, taskB, ringVmo, 16u, out ulong epA, out ulong epB) == KernelStatus.Ok, "CreateCrossTaskChannel failed");
+
+            Assert(VmoStore.Create(taskA, PageTables.Page4K, 0, out ulong ownedVmo) == KernelStatus.Ok, "ownedVmo create failed");
+            Assert(VmoStore.Grant(taskA, ownedVmo, RightsMask.Read | RightsMask.Map | RightsMask.Transfer, out ulong derivedVmo) == KernelStatus.Ok, "derivedVmo grant failed");
+
+            Assert(ChannelStore.TransferHandle(taskA, epA, derivedVmo, 100UL, out _) == KernelStatus.Ok, "Derived VMO linear transfer failed");
+            Assert(!TaskManager.TryResolveHandle(taskA, derivedVmo, ObjectKind.Vmo, out _), "Sender handle must be immediately invalidated on HandleTransfer");
+
+            AuditReport midAudit = KernelAudit.VerifyAll();
+            Assert(midAudit.Passed, $"Audit failed immediately after linear transfer: handles={midAudit.HandleIntegrityViolations}");
+
+            Assert(ChannelStore.TransferHandle(taskB, epB, 0UL, 101UL, out ulong recvDerived) == KernelStatus.Ok, "Receiver HandleTransfer dequeue failed");
+            Assert(TaskManager.TryResolveHandle(taskB, recvDerived, ObjectKind.Vmo, out _), "Receiver derived handle must resolve");
+            Assert(VmoStore.Revoke(taskA, ownedVmo) == KernelStatus.Ok, "Owner VmoRevoke must revoke linearly transferred derived handle");
+            Assert(!TaskManager.TryResolveHandle(taskB, recvDerived, ObjectKind.Vmo, out _), "Revoked transferred handle must be invalid in receiver");
+
+            Assert(ChannelStore.TransferHandle(taskA, epA, ownedVmo, 102UL, out _) == KernelStatus.Ok, "Owned VMO linear transfer failed");
+            Assert(ChannelStore.TransferHandle(taskB, epB, 0UL, 103UL, out ulong recvOwned) == KernelStatus.Ok, "Receiver owned VMO dequeue failed");
+            Assert(TaskManager.TryResolveHandle(taskB, recvOwned, ObjectKind.Vmo, out _), "Receiver owned VMO must resolve");
+
+            Assert(ChannelStore.CreateCrossTaskChannel(taskA, taskB, ringVmo, 16u, out ulong wa0, out ulong wb0) == KernelStatus.Ok, "WaitAll channel 0 failed");
+            Assert(ChannelStore.CreateCrossTaskChannel(taskA, taskB, ringVmo, 16u, out ulong wa1, out ulong wb1) == KernelStatus.Ok, "WaitAll channel 1 failed");
+            Assert(VmoStore.Create(taskB, PageTables.Page4K, 0, out ulong waitArrVmo) == KernelStatus.Ok, "waitArrVmo create failed");
+            ulong* arr = stackalloc ulong[2];
+            arr[0] = wb0;
+            arr[1] = wb1;
+            Assert(VmoStore.WriteBytes(taskB, waitArrVmo, 0UL, (byte*)arr, 16UL) == KernelStatus.Ok, "waitArrVmo write failed");
+
+            ChannelStore.BeginWait(taskB, 5u, 1u, waitArrVmo, 0UL, 2u, WaitMode.WaitAll, 500UL, 1000UL, out _, out _, out bool blkAll);
+            Assert(blkAll, "WaitAll with zero signals must block");
+            Assert(ChannelStore.Signal(taskA, wa0, 1100UL) == KernelStatus.Ok, "Signal wa0 failed");
+            Assert(TaskManager.TotalWakeupCount == 0u, "WaitAll must not wake after only 1 of 2 signals");
+            Assert(ChannelStore.Signal(taskA, wa1, 1200UL) == KernelStatus.Ok, "Signal wa1 failed");
+            Assert(TaskManager.TotalWakeupCount == 1u && TaskManager.LastWokenThreadId == 5u && TaskManager.LastWokenStatus == KernelStatus.Ok, "WaitAll must wake once both signals arrive");
+
+            ChannelStore.BeginWait(taskB, 6u, 2u, 0UL, 0UL, 0u, WaitMode.WaitAny, 250UL, 2000UL, out _, out _, out bool blkTimer);
+            Assert(blkTimer, "Pure deadline timer sleep must block");
+            ulong nextDl = ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(2100UL);
+            Assert(nextDl == 2250UL && TaskManager.TotalWakeupCount == 1u, "Timer must not expire early");
+            ulong afterDl = ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(2300UL);
+            Assert(afterDl == TicklessPolicy.NoDeadline && TaskManager.TotalWakeupCount == 2u && TaskManager.LastWokenThreadId == 6u && TaskManager.LastWokenStatus == KernelStatus.TimedOut, "Timer must expire cleanly with TimedOut");
+
+            uint faultEpId = 0;
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                Assert(ChannelStore.TryGetEndpointIdLocked(taskB, epB, out faultEpId), "TryGetEndpointIdLocked failed");
+                IrqSpinLock.Release(tlk, tok);
+            }
+            FaultRecord fault = new FaultRecord { FaultingTask = 9UL, FaultKind = 14u, ExtraCode = 4u, FaultRip = 0x140001050UL, FaultAddress = 0UL, FrozenStateHandle = 0UL };
+            Assert(ChannelStore.PostFaultRecord(faultEpId, in fault, 2400UL), "PostFaultRecord failed");
+            FaultRecord readBack = default;
+            Assert(VmoStore.ReadBytes(taskA, ringVmo, ChannelStore.FaultRingSlotsOffset, (byte*)&readBack, (ulong)sizeof(FaultRecord)) == KernelStatus.Ok, "Read FaultRecord failed");
+            Assert(readBack.FaultingTask == 9UL && readBack.FaultKind == 14u && readBack.FaultRip == 0x140001050UL, "FaultRecord payload mismatch");
+
+            TaskManager.DestroyHostTask(taskA);
+            Assert(ChannelStore.Signal(taskB, epB, 2500UL) == KernelStatus.PeerClosed, "Signal to destroyed peer must return PeerClosed");
+            TaskManager.DestroyHostTask(taskB);
+
+            AuditReport finalAudit = KernelAudit.VerifyAll();
+            Assert(finalAudit.Passed, $"IPC test audit failed: delta={finalAudit.FrameAccountingDelta} handles={finalAudit.HandleIntegrityViolations}");
+            Assert(PhysicalAllocator.FreeFrameCount == baseline, $"IPC test leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
+        }
+
         /// <summary>Executes a deterministic seeded fuzz run verifying double-entry RAM, W^X, and handle integrity at scale.</summary>
         /// <param name="seed">Deterministic 64-bit PRNG seed.</param>
         /// <param name="ops">Total number of randomized kernel operations to execute.</param>
@@ -760,7 +856,7 @@ namespace Basalt.Kernel.Tests
             {
                 ulong r = NextRand(ref prng);
                 int slot = (int)(r & 7UL);
-                uint action = (uint)((r >> 3) % 9UL);
+                uint action = (uint)((r >> 3) % 10UL);
 
                 if (tasks[slot] == null || action == 0)
                 {
@@ -855,6 +951,19 @@ namespace Basalt.Kernel.Tests
                         if (b2m != 0)
                         {
                             PhysicalAllocator.FreeFrame2M(b2m);
+                        }
+                    }
+                    else if (action == 9 && count > 0)
+                    {
+                        int peerSlot = (slot + 1) & 7;
+                        if (tasks[peerSlot] != null)
+                        {
+                            ulong h = taskHandles[baseIdx + (int)((r >> 12) % (ulong)count)];
+                            if (ChannelStore.CreateCrossTaskChannel(t, tasks[peerSlot], h, 16u, out ulong chA, out ulong chB) == KernelStatus.Ok)
+                            {
+                                ChannelStore.Signal(t, chA, (ulong)step);
+                                ChannelStore.BeginWait(tasks[peerSlot], 1u, 0u, 0UL, chB, 1u, WaitMode.WaitAny, 0UL, (ulong)step, out _, out _, out _);
+                            }
                         }
                     }
                 }

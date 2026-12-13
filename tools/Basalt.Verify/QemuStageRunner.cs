@@ -12,11 +12,11 @@ namespace Basalt.Verify
         /// <summary>Higher-half Ring-0 direct map base verified on RIP, RSP, and GS_BASE.</summary>
         private const ulong HigherHalfBase = 0xFFFF_8000_0000_0000UL;
 
-        /// <summary>Executes one verification mode (stage1, stage2, or boot) against the immutable BOOTX64.EFI binary.</summary>
+        /// <summary>Executes one verification mode (stage1, stage2, stage3a, stage3b, or boot) against the immutable BOOTX64.EFI binary.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="imageBuilderDll">Compiled Basalt.ImageBuilder.dll path.</param>
         /// <param name="bootEfi">Immutable BOOTX64.EFI path.</param>
-        /// <param name="runMode">Target mode (stage1, stage2, or boot).</param>
+        /// <param name="runMode">Target mode (stage1, stage2, stage3a, stage3b, or boot).</param>
         /// <param name="seedHex">Hexadecimal 64-bit seed string.</param>
         /// <param name="expectedSha256">Expected immutable SHA-256 digest of BOOTX64.EFI.</param>
         internal static void RunMode(
@@ -32,6 +32,7 @@ namespace Basalt.Verify
                 "stage1" => $"mode=verify stage=1 seed={seedHex}",
                 "stage2" => $"mode=verify stage=2 seed={seedHex}",
                 "stage3a" => $"mode=verify stage=3 seed={seedHex}",
+                "stage3b" => $"mode=verify stage=3b seed={seedHex}",
                 "boot" => $"mode=boot boot_smoke=1 seed={seedHex}",
                 _ => throw new InvalidOperationException($"Unsupported run mode {runMode}")
             };
@@ -237,10 +238,57 @@ namespace Basalt.Verify
                     throw new InvalidOperationException("Boot mode ready event missing smoke=1");
                 }
                 if (TelemetryParser.Find(events, "stage2", "complete") != null ||
-                    TelemetryParser.Find(events, "stage3a", "complete") != null)
+                    TelemetryParser.Find(events, "stage3a", "complete") != null ||
+                    TelemetryParser.Find(events, "stage3b", "complete") != null)
                 {
                     throw new InvalidOperationException("Boot mode unexpectedly executed verification stages");
                 }
+                return;
+            }
+
+            if (runMode == "stage3b")
+            {
+                if (cfg.GetString("mode") != "verify" || cfg.GetUInt64("stage_req") != 31 || cfg.GetUInt64("source") != 1)
+                {
+                    throw new InvalidOperationException("Stage 3B boot/config telemetry mismatch");
+                }
+                AssertSmpBringUpEvents(events, runMode);
+                TelemetryEvent peLoad = TelemetryParser.RequirePass(events, "stage3b", "sip_pe_load");
+                if (peLoad.GetUInt64("sup_bytes") == 0 ||
+                    peLoad.GetUInt64("bench_bytes") == 0 ||
+                    peLoad.GetUInt64("base") != 0x0000_0001_4000_0000UL)
+                {
+                    throw new InvalidOperationException("Stage 3B sip_pe_load telemetry mismatch");
+                }
+                TelemetryEvent waitMove = TelemetryParser.RequirePass(events, "stage3b", "waitset_handle_move");
+                if (waitMove.GetUInt64("moves") != 64 ||
+                    waitMove.GetUInt64("wait_any") != 1 ||
+                    waitMove.GetUInt64("wait_all") != 1 ||
+                    waitMove.GetUInt64("timeout_ok") != 1 ||
+                    waitMove.GetUInt64("leaked") != 0)
+                {
+                    throw new InvalidOperationException("Stage 3B waitset_handle_move telemetry mismatch");
+                }
+                AssertAuditEvent(TelemetryParser.RequirePass(events, "stage3b", "audit_live"), expectTasksZero: false, expectVmosZero: false);
+                TelemetryEvent bench = TelemetryParser.RequirePass(events, "stage3b", "ringbench_10m_smp");
+                if (bench.GetUInt64("cpus") != 4 ||
+                    bench.GetUInt64("threads") != 16 ||
+                    bench.GetUInt64("messages") != 10_000_000UL ||
+                    bench.GetUInt64("checksum_ok") != 1 ||
+                    bench.GetUInt64("lost_wakeups") != 0 ||
+                    bench.GetUInt64("leaked") != 0)
+                {
+                    throw new InvalidOperationException("Stage 3B ringbench_10m_smp telemetry mismatch");
+                }
+                TelemetryEvent sup = TelemetryParser.RequirePass(events, "stage3b", "supervisor_kill_respawn");
+                if (sup.GetUInt64("fault_vec") != 14 ||
+                    sup.GetUInt64("respawned") != 1 ||
+                    sup.GetUInt64("leaked") != 0)
+                {
+                    throw new InvalidOperationException("Stage 3B supervisor_kill_respawn telemetry mismatch");
+                }
+                AssertAuditEvent(TelemetryParser.RequirePass(events, "stage3b", "audit"), expectTasksZero: true, expectVmosZero: true);
+                TelemetryParser.RequirePass(events, "stage3b", "complete");
                 return;
             }
 

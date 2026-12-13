@@ -609,6 +609,67 @@ namespace Basalt.Kernel.Arch.X86_64
             return true;
         }
 
+        /// <summary>Looks up the leaf 4 KiB page-table entry for a user-space virtual address in <paramref name="taskPml4Phys"/>.</summary>
+        /// <param name="taskPml4Phys">Physical address of the task PML4.</param>
+        /// <param name="userVirt">Target Ring-3 virtual address.</param>
+        /// <param name="pteValue">Receives the raw 64-bit leaf PTE value when present.</param>
+        /// <returns>True if <paramref name="userVirt"/> resolves to a present user-accessible 4 KiB page.</returns>
+        internal static bool TryLookupUserPte(ulong taskPml4Phys, ulong userVirt, out ulong pteValue)
+        {
+            pteValue = 0;
+            if (taskPml4Phys == 0 || userVirt < UserVirtMin || userVirt >= UserVirtMax)
+            {
+                return false;
+            }
+
+            int pml4Idx = (int)((userVirt >> 39) & 0x1FFUL);
+            int pdptIdx = (int)((userVirt >> 30) & 0x1FFUL);
+            int pdIdx = (int)((userVirt >> 21) & 0x1FFUL);
+            int ptIdx = (int)((userVirt >> 12) & 0x1FFUL);
+
+            ulong* pml4 = TableVirt(taskPml4Phys);
+            if ((pml4[pml4Idx] & (PtePresent | PteUser)) != (PtePresent | PteUser))
+            {
+                return false;
+            }
+            ulong* pdpt = TableVirt(pml4[pml4Idx] & AddrMask);
+            if ((pdpt[pdptIdx] & (PtePresent | PteUser)) != (PtePresent | PteUser) || (pdpt[pdptIdx] & PtePs) != 0)
+            {
+                return false;
+            }
+            ulong* pd = TableVirt(pdpt[pdptIdx] & AddrMask);
+            if ((pd[pdIdx] & (PtePresent | PteUser)) != (PtePresent | PteUser) || (pd[pdIdx] & PtePs) != 0)
+            {
+                return false;
+            }
+            ulong* pt = TableVirt(pd[pdIdx] & AddrMask);
+            ulong leaf = pt[ptIdx];
+            if ((leaf & (PtePresent | PteUser)) != (PtePresent | PteUser))
+            {
+                return false;
+            }
+            pteValue = leaf;
+            return true;
+        }
+
+        /// <summary>Checks whether <paramref name="userVirt"/> maps to a present user-executable page in <paramref name="taskPml4Phys"/>.</summary>
+        /// <param name="taskPml4Phys">Physical address of the task PML4.</param>
+        /// <param name="userVirt">Target Ring-3 instruction pointer.</param>
+        /// <returns>True when the address is mapped Present, User, and executable (NX=0).</returns>
+        internal static bool IsUserExecutableAddress(ulong taskPml4Phys, ulong userVirt)
+        {
+            return TryLookupUserPte(taskPml4Phys, userVirt, out ulong leaf) && (leaf & PteNx) == 0;
+        }
+
+        /// <summary>Checks whether <paramref name="userVirt"/> maps to a present user-writable non-executable page in <paramref name="taskPml4Phys"/>.</summary>
+        /// <param name="taskPml4Phys">Physical address of the task PML4.</param>
+        /// <param name="userVirt">Target Ring-3 stack or data address.</param>
+        /// <returns>True when the address is mapped Present, User, Writable, and non-executable.</returns>
+        internal static bool IsUserWritableAddress(ulong taskPml4Phys, ulong userVirt)
+        {
+            return TryLookupUserPte(taskPml4Phys, userVirt, out ulong leaf) && (leaf & PteWrite) != 0 && (leaf & PteNx) != 0;
+        }
+
         /// <summary>Frees every user-space page-table frame (PML4[0..255] sub-tables and the PML4 frame itself) of a task.</summary>
         /// <param name="taskPml4Phys">Physical address of the task PML4 to reclaim.</param>
         internal static void DestroyTaskPml4(ulong taskPml4Phys)

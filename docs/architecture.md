@@ -31,7 +31,7 @@ flowchart TD
     end
 
     subgraph ForeignPico["User Space: Foreign App Pico-Processes"]
-        WinApp["Windows 64-bit PE32+ App + Per-App G# GameCore Library OS (ntdll, kernelbase, vulkan-1.dll)"]
+        WinApp["Windows 64-bit PE32+ App + Shared G# GameCore Library-OS VMO (ntdll, kernelbase, vulkan-1.dll)"]
         LinApp["Linux and Android ELF App + Per-App POSIX/Bionic Library OS (libvulkan.so.1, Wayland, PipeWire)"]
     end
 
@@ -106,12 +106,21 @@ Graphics and compute standardize on **Vulkan** across the entire OS while keepin
 Foreign applications run natively on the host CPU without full-machine virtualization by combining Ring-3 **Pico-processes** with the **Drawbridge** per-application Library-OS security model.
 
 - **Pico-process trap reflection:** A Pico-process is an empty Ring-3 `CR3` address space holding zero direct kernel syscall permissions. When guest code executes `syscall`, a compact Ring-0 trap stub bounces control directly to an unprivileged handler address registered inside that same process.
-- **Per-app Library-OS containment:** Each foreign executable loads its OS personality shim as an ordinary user-space library inside its own Pico-process and receives only the explicit capability channels (window surface VMO, scoped directory handle, network ring) granted at launch. Any defect inside a compatibility library remains trapped inside that single application's address space.
+- **Per-process Library-OS containment (not per-app builds):** "Per-app" refers to per-process runtime isolation (Drawbridge model), not compiling separate compatibility binaries for every application or rewriting every Windows `.dll`. Every foreign process maps the same read-only OS-boundary Library-OS VMO copy-on-write into its own private Pico-process and receives only the explicit capability channels (window surface VMO, scoped directory handle, network ring) granted at launch. There is no central global translation daemon bottleneck, and any defect inside a compatibility library remains trapped inside that single application's address space.
+- **Three-layer Windows `PE32+` stack (one `G#` boundary binary, unmodified user-mode DLLs above):** Compiling separate NativeAOT `.dll` files for every Windows module would duplicate the NativeAOT runtime and rebuild a 5-million-line Win32 clone. Instead, only the ~200-call bottom OS boundary is implemented in **one** shared read-only `G#` NativeAOT Library-OS VMO whose PE loader projects export tables for the ~5 lowest entry modules (`ntdll.dll`, `kernelbase.dll` with `kernel32.dll` forwarders, `vulkan-1.dll`, and minimal `user32`/`wasapi`/`ws2_32` hooks). Every higher-level Windows `.dll` runs as unmodified `PE32+` machine code:
+
+| Layer inside a Windows Pico-Process | Examples | Execution model on Basalt |
+|---|---|---|
+| **1. App and Engine Binaries** | `game.exe`, `UnityPlayer.dll`, `SDL3.dll`, `fmod.dll` | Unmodified `PE32+` machine code |
+| **2. User-Mode Runtime and Graphics DLLs** | `ucrtbase.dll`, `vcruntime140.dll`, `d3d11.dll` / `d3d12.dll` / `dxgi.dll` (`DXVK` / `vkd3d-proton`) | Unmodified `PE32+` machine code calling Layer 3 |
+| **3. Bottom OS Boundary (`G#` Library OS)** | `ntdll.dll`, `kernelbase.dll` (`kernel32` forwarders), `vulkan-1.dll`, minimal `user32` / `wasapi` / `ws2_32` | **One** shared read-only `G#` NativeAOT VMO projecting PE export tables onto Basalt VMOs, rings, and wait sets |
+
+- **GameCore rationale and legacy Win32 expansion path:** The initial Windows boundary targets the modern 64-bit GameCore / OneCore surface (`VirtualAlloc`, threads, `WaitOnAddress`/`SRWLock`/`IOCP`, files, sockets, raw input, audio rings, and one `HWND` for a Vulkan or DXGI swapchain), deliberately omitting legacy 1990s GDI software drawing, Win95 `comctl32` controls, out-of-process COM/OLE/ActiveX, Registry daemons, and 32-bit `WoW64`. Legacy GDI/MFC/COM desktop apps are outside the GameCore target, and if full legacy desktop GUI compatibility is ever needed later, the `G#` boundary can be narrowed strictly to `ntdll.dll` + `win32u.dll` + `vulkan-1.dll` with unmodified open user-mode `PE32+` Win32 DLLs loaded above them and zero changes to the frozen Ring-0 kernel.
 
 | Application target | Binary format | User-space runtime and integration |
 |---|---|---|
 | **Native `G#` and `.NET`** | NativeAOT / CIL | Executes directly over native capability channels and Vulkan, while pure CIL `.NET` assemblies run natively without OS shims |
-| **Windows 64-bit** | `PE32+` | Per-app `G#` NativeAOT `[UnmanagedCallersOnly]` `.dll` shims (`ntdll.dll`, `kernelbase.dll`, `user32`, `wasapi`, `vulkan-1.dll`) covering the ~200-call modern GameCore and SDL surface (`VirtualAlloc`, `IOCP`, `WaitOnAddress`, raw input, audio rings, files, sockets) mapped 1-to-1 onto native NT-style handles while omitting legacy 32-bit, GDI, ActiveX, OLE, and Registry subsystems |
+| **Windows 64-bit** | `PE32+` | One shared read-only `G#` NativeAOT GameCore Library-OS VMO mapped per Pico-process, projecting export tables for the ~5 bottom OS boundary modules (`ntdll.dll`, `kernelbase.dll`/`kernel32.dll`, `vulkan-1.dll`, minimal `user32`/`wasapi`/`ws2_32`) while all C/C++ runtime, engine, app, and `DXVK`/`vkd3d-proton` DLLs load as unmodified `PE32+` binaries |
 | **Linux 64-bit and Android** | `ELF` | Per-app user-space POSIX and Bionic Library OS (`Starnix` / Drawbridge pattern) mapping descriptors, `futex`, `mmap`, and sockets onto native VMOs and rings, paired with `libvulkan.so.1`, Wayland, and PipeWire user-space bridges |
 | **Darwin CLI subset** | `Mach-O` | Per-app user-space Mach-O loader and POSIX/Mach trap library for command-line and server workloads |
 

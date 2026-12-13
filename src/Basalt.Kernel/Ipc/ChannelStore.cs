@@ -1,0 +1,1199 @@
+using System.Runtime.InteropServices;
+using Basalt.Kernel.Capabilities;
+using Basalt.Kernel.Memory;
+using Basalt.Kernel.Sched;
+using Basalt.Kernel.Sync;
+using Basalt.Kernel.Tasks;
+
+namespace Basalt.Kernel.Ipc
+{
+    /// <summary>Represents one endpoint of a bidirectional zero-copy IPC channel including its doorbell and linear handle inbox.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct ChannelEndpoint
+    {
+        /// <summary>Non-zero while this endpoint is live and owned by a task capability slot.</summary>
+        internal uint Active;
+
+        /// <summary>One-based task identifier holding the unique linear capability handle to this endpoint.</summary>
+        internal uint HolderTaskId;
+
+        /// <summary>Zero-based handle slot index inside <see cref="HolderTaskId"/>.</summary>
+        internal uint HolderSlotIndex;
+
+        /// <summary>Zero-based VMO descriptor identifier bound to this channel's shared memory ring.</summary>
+        internal uint RingVmoId;
+
+        /// <summary>Power-of-two ring slot capacity validated at ChannelCreate.</summary>
+        internal uint CapacityPow2;
+
+        /// <summary>Persistent auto-reset doorbell flag set by peer RingSignal, HandleTransfer, or fault delivery.</summary>
+        internal uint SignalPending;
+
+        /// <summary>Circular read index into <see cref="TransferHandles"/>.</summary>
+        internal uint TransferHead;
+
+        /// <summary>Circular write index into <see cref="TransferHandles"/>.</summary>
+        internal uint TransferTail;
+
+        /// <summary>Number of transferred capability handles currently queued for receive dequeue.</summary>
+        internal uint TransferCount;
+
+        /// <summary>Explicit 8-byte alignment padding.</summary>
+        internal uint Pad;
+
+        /// <summary>Bounded 8-slot FIFO inbox storing packed 64-bit receiver capability handles already placed in the receiver table.</summary>
+        internal fixed ulong TransferHandles[8];
+    }
+
+    /// <summary>Static backing store for up to 64 <see cref="ChannelEndpoint"/> descriptors (32 bidirectional channels).</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct ChannelEndpointStorage
+    {
+        /// <summary>Raw byte storage sized for 64 channel endpoints.</summary>
+        internal fixed byte Bytes[64 * 128];
+    }
+
+    /// <summary>Tracks one blocked thread registered in WaitSetWait across up to 16 channel or thread handles plus an optional deadline.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct WaitSlot
+    {
+        /// <summary>Non-zero while this thread is parked in WaitSetWait.</summary>
+        internal uint Active;
+
+        /// <summary>One-based identifier of the blocked thread.</summary>
+        internal uint ThreadId;
+
+        /// <summary>Logical processor identifier preferred when re-enqueuing on wakeup.</summary>
+        internal uint WaiterCpuId;
+
+        /// <summary>Wait evaluation mode (WaitAny or WaitAll).</summary>
+        internal WaitMode Mode;
+
+        /// <summary>Number of wait objects stored in <see cref="Kinds"/> and <see cref="ObjectIds"/> (0 to 16).</summary>
+        internal uint HandleCount;
+
+        /// <summary>Explicit 8-byte alignment padding.</summary>
+        internal uint Pad;
+
+        /// <summary>Absolute TSC timeout deadline, or <see cref="TicklessPolicy.NoDeadline"/> for infinite wait.</summary>
+        internal ulong DeadlineTsc;
+
+        /// <summary>Resolved object kind tags for each handle in the wait set.</summary>
+        internal fixed byte Kinds[16];
+
+        /// <summary>Resolved kernel object identifiers (endpoint IDs or thread IDs) for each handle in the wait set.</summary>
+        internal fixed uint ObjectIds[16];
+    }
+
+    /// <summary>Static backing store for up to 64 blocked thread <see cref="WaitSlot"/> records.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct WaitSlotStorage
+    {
+        /// <summary>Raw byte storage sized for 64 thread wait slots.</summary>
+        internal fixed byte Bytes[64 * 128];
+    }
+
+    /// <summary>Implements dual-target IPC channels, RingSignal doorbells, atomic linear HandleTransfer, WaitSetWait, and FaultRecord delivery.</summary>
+    internal static unsafe class ChannelStore
+    {
+        /// <summary>Maximum number of concurrent bidirectional IPC channels.</summary>
+        internal const int MaxChannels = 32;
+
+        /// <summary>Total number of channel endpoints (two per channel).</summary>
+        internal const int MaxEndpoints = MaxChannels * 2;
+
+        /// <summary>Maximum number of transferred capability handles queued per endpoint inbox.</summary>
+        internal const int MaxTransferInbox = 8;
+
+        /// <summary>Maximum number of handles accepted by one WaitSetWait invocation.</summary>
+        internal const int MaxWaitHandles = 16;
+
+        /// <summary>Maximum number of concurrent blocked threads matching ThreadManager.MaxThreads.</summary>
+        internal const int MaxWaiters = 64;
+
+        /// <summary>Minimum allowed power-of-two ring slot capacity for ChannelCreate.</summary>
+        internal const uint MinRingCapacity = 4u;
+
+        /// <summary>Maximum allowed power-of-two ring slot capacity for ChannelCreate.</summary>
+        internal const uint MaxRingCapacity = 65536u;
+
+        /// <summary>Byte offset inside a fault channel ring VMO where the first 48-byte FaultRecord slot begins.</summary>
+        internal const ulong FaultRingSlotsOffset = 0x40UL;
+
+        /// <summary>Stride in bytes of each FaultRecord slot inside a fault channel ring VMO.</summary>
+        internal const ulong FaultRingSlotStride = 48UL;
+
+        /// <summary>Static storage for all channel endpoints.</summary>
+        private static ChannelEndpointStorage _endpoints;
+
+        /// <summary>Static storage for all blocked thread wait registrations.</summary>
+        private static WaitSlotStorage _waiters;
+
+        /// <summary>Returns a pointer to the endpoint descriptor for one-based <paramref name="endpointId"/>.</summary>
+        /// <param name="endpointId">One-based endpoint identifier (1 to <see cref="MaxEndpoints"/>).</param>
+        /// <returns>Pointer to the <see cref="ChannelEndpoint"/> slot.</returns>
+        internal static ChannelEndpoint* GetEndpointPtr(uint endpointId)
+        {
+            fixed (ChannelEndpointStorage* storage = &_endpoints)
+            {
+                return ((ChannelEndpoint*)storage->Bytes) + (endpointId - 1u);
+            }
+        }
+
+        /// <summary>Returns the one-based peer endpoint identifier opposite <paramref name="endpointId"/>.</summary>
+        /// <param name="endpointId">One-based endpoint identifier.</param>
+        /// <returns>One-based peer endpoint identifier.</returns>
+        internal static uint GetPeerEndpointId(uint endpointId)
+        {
+            return (((endpointId - 1u) ^ 1u) + 1u);
+        }
+
+        /// <summary>Returns a pointer to the wait registration slot for one-based <paramref name="threadId"/>.</summary>
+        /// <param name="threadId">One-based thread identifier (1 to <see cref="MaxWaiters"/>).</param>
+        /// <returns>Pointer to the <see cref="WaitSlot"/> entry.</returns>
+        private static WaitSlot* GetWaitSlotPtr(uint threadId)
+        {
+            fixed (WaitSlotStorage* storage = &_waiters)
+            {
+                return ((WaitSlot*)storage->Bytes) + (threadId - 1u);
+            }
+        }
+
+        /// <summary>Zeroes all channel endpoint and thread wait-slot tables.</summary>
+        internal static void Reset()
+        {
+            fixed (ChannelEndpointStorage* epStorage = &_endpoints)
+            {
+                int epBytes = MaxEndpoints * sizeof(ChannelEndpoint);
+                for (int i = 0; i < epBytes; i++)
+                {
+                    epStorage->Bytes[i] = 0;
+                }
+            }
+            fixed (WaitSlotStorage* waitStorage = &_waiters)
+            {
+                int wBytes = MaxWaiters * sizeof(WaitSlot);
+                for (int i = 0; i < wBytes; i++)
+                {
+                    waitStorage->Bytes[i] = 0;
+                }
+            }
+        }
+
+        /// <summary>Creates a bidirectional IPC channel bound to <paramref name="ringVmoHandle"/> and returns both endpoints (Call 4).</summary>
+        /// <param name="caller">Task invoking ChannelCreate.</param>
+        /// <param name="ringVmoHandle">Capability handle to a shared VMO with Read, Write, and Map rights.</param>
+        /// <param name="capacityPow2">Power-of-two ring slot capacity in [4, 65536].</param>
+        /// <param name="endpointA">Receives the packed capability handle for endpoint A.</param>
+        /// <param name="endpointB">Receives the packed capability handle for endpoint B.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
+        internal static KernelStatus CreateChannel(
+            TaskControlBlock* caller,
+            ulong ringVmoHandle,
+            uint capacityPow2,
+            out ulong endpointA,
+            out ulong endpointB)
+        {
+            endpointA = 0;
+            endpointB = 0;
+            if (caller == null || capacityPow2 < MinRingCapacity || capacityPow2 > MaxRingCapacity || (capacityPow2 & (capacityPow2 - 1u)) != 0u)
+            {
+                return KernelStatus.InvalidArgument;
+            }
+
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                KernelStatus status = CreateChannelLocked(caller, ringVmoHandle, capacityPow2, out endpointA, out endpointB);
+                IrqSpinLock.Release(vlk, vTok);
+                IrqSpinLock.Release(tlk, tTok);
+                return status;
+            }
+        }
+
+        /// <summary>Allocates a bidirectional channel pair while holding both TaskLock and VmoLock.</summary>
+        /// <param name="caller">Task invoking ChannelCreate.</param>
+        /// <param name="ringVmoHandle">Capability handle to the ring VMO.</param>
+        /// <param name="capacityPow2">Validated power-of-two ring slot capacity.</param>
+        /// <param name="endpointA">Receives endpoint A handle.</param>
+        /// <param name="endpointB">Receives endpoint B handle.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
+        private static KernelStatus CreateChannelLocked(
+            TaskControlBlock* caller,
+            ulong ringVmoHandle,
+            uint capacityPow2,
+            out ulong endpointA,
+            out ulong endpointB)
+        {
+            endpointA = 0;
+            endpointB = 0;
+            if (!TaskManager.TryResolveHandleLocked(caller, ringVmoHandle, ObjectKind.Vmo, out CapabilitySlot* vmoSlot))
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            RightsMask required = RightsMask.Read | RightsMask.Write | RightsMask.Map;
+            if ((vmoSlot->Rights & required) != required)
+            {
+                return KernelStatus.AccessDenied;
+            }
+            uint vmoId = vmoSlot->ObjectId;
+            if (!VmoStore.IsVmoActive(vmoId))
+            {
+                return KernelStatus.InvalidHandle;
+            }
+
+            int freePair = -1;
+            for (int c = 0; c < MaxChannels; c++)
+            {
+                uint idA = (uint)(c * 2 + 1);
+                uint idB = (uint)(c * 2 + 2);
+                if (GetEndpointPtr(idA)->Active == 0 && GetEndpointPtr(idB)->Active == 0)
+                {
+                    freePair = c;
+                    break;
+                }
+            }
+            if (freePair < 0)
+            {
+                return KernelStatus.OutOfMemory;
+            }
+
+            uint epIdA = (uint)(freePair * 2 + 1);
+            uint epIdB = (uint)(freePair * 2 + 2);
+
+            if (!TaskManager.TryInsertHandleLocked(caller, ObjectKind.Channel, RightsMask.AllChannel, epIdA, 0, out ulong handleA, out uint slotA))
+            {
+                return KernelStatus.OutOfMemory;
+            }
+            if (!TaskManager.TryInsertHandleLocked(caller, ObjectKind.Channel, RightsMask.AllChannel, epIdB, 0, out ulong handleB, out uint slotB))
+            {
+                TaskManager.ClearSlotForLinearMoveLocked(caller, slotA);
+                return KernelStatus.OutOfMemory;
+            }
+
+            ChannelEndpoint* epA = GetEndpointPtr(epIdA);
+            ChannelEndpoint* epB = GetEndpointPtr(epIdB);
+            *epA = default;
+            *epB = default;
+
+            epA->Active = 1;
+            epA->HolderTaskId = caller->TaskId;
+            epA->HolderSlotIndex = slotA;
+            epA->RingVmoId = vmoId;
+            epA->CapacityPow2 = capacityPow2;
+
+            epB->Active = 1;
+            epB->HolderTaskId = caller->TaskId;
+            epB->HolderSlotIndex = slotB;
+            epB->RingVmoId = vmoId;
+            epB->CapacityPow2 = capacityPow2;
+
+            endpointA = handleA;
+            endpointB = handleB;
+            return KernelStatus.Ok;
+        }
+
+        /// <summary>Creates a bidirectional IPC channel with endpoint A placed in <paramref name="taskA"/> and endpoint B in <paramref name="taskB"/>.</summary>
+        /// <param name="taskA">First task owning <paramref name="ringVmoHandleInA"/> and receiving endpoint A.</param>
+        /// <param name="taskB">Second task receiving endpoint B.</param>
+        /// <param name="ringVmoHandleInA">Ring VMO capability handle in <paramref name="taskA"/>.</param>
+        /// <param name="capacityPow2">Power-of-two ring slot capacity in [4, 65536].</param>
+        /// <param name="endpointA">Receives endpoint A capability handle in <paramref name="taskA"/>.</param>
+        /// <param name="endpointB">Receives endpoint B capability handle in <paramref name="taskB"/>.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
+        internal static KernelStatus CreateCrossTaskChannel(
+            TaskControlBlock* taskA,
+            TaskControlBlock* taskB,
+            ulong ringVmoHandleInA,
+            uint capacityPow2,
+            out ulong endpointA,
+            out ulong endpointB)
+        {
+            endpointA = 0;
+            endpointB = 0;
+            if (taskA == null || taskB == null || capacityPow2 < MinRingCapacity || capacityPow2 > MaxRingCapacity || (capacityPow2 & (capacityPow2 - 1u)) != 0u)
+            {
+                return KernelStatus.InvalidArgument;
+            }
+
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+
+                if (!TaskManager.TryResolveHandleLocked(taskA, ringVmoHandleInA, ObjectKind.Vmo, out CapabilitySlot* vmoSlot))
+                {
+                    IrqSpinLock.Release(vlk, vTok);
+                    IrqSpinLock.Release(tlk, tTok);
+                    return KernelStatus.InvalidHandle;
+                }
+                uint vmoId = vmoSlot->ObjectId;
+                if (!VmoStore.IsVmoActive(vmoId))
+                {
+                    IrqSpinLock.Release(vlk, vTok);
+                    IrqSpinLock.Release(tlk, tTok);
+                    return KernelStatus.InvalidHandle;
+                }
+
+                int freePair = -1;
+                for (int c = 0; c < MaxChannels; c++)
+                {
+                    uint idA = (uint)(c * 2 + 1);
+                    uint idB = (uint)(c * 2 + 2);
+                    if (GetEndpointPtr(idA)->Active == 0 && GetEndpointPtr(idB)->Active == 0)
+                    {
+                        freePair = c;
+                        break;
+                    }
+                }
+                if (freePair < 0)
+                {
+                    IrqSpinLock.Release(vlk, vTok);
+                    IrqSpinLock.Release(tlk, tTok);
+                    return KernelStatus.OutOfMemory;
+                }
+
+                uint epIdA = (uint)(freePair * 2 + 1);
+                uint epIdB = (uint)(freePair * 2 + 2);
+
+                if (!TaskManager.TryInsertHandleLocked(taskA, ObjectKind.Channel, RightsMask.AllChannel, epIdA, 0, out ulong handleA, out uint slotA))
+                {
+                    IrqSpinLock.Release(vlk, vTok);
+                    IrqSpinLock.Release(tlk, tTok);
+                    return KernelStatus.OutOfMemory;
+                }
+                if (!TaskManager.TryInsertHandleLocked(taskB, ObjectKind.Channel, RightsMask.AllChannel, epIdB, 0, out ulong handleB, out uint slotB))
+                {
+                    TaskManager.ClearSlotForLinearMoveLocked(taskA, slotA);
+                    IrqSpinLock.Release(vlk, vTok);
+                    IrqSpinLock.Release(tlk, tTok);
+                    return KernelStatus.OutOfMemory;
+                }
+
+                ChannelEndpoint* epA = GetEndpointPtr(epIdA);
+                ChannelEndpoint* epB = GetEndpointPtr(epIdB);
+                *epA = default;
+                *epB = default;
+
+                epA->Active = 1;
+                epA->HolderTaskId = taskA->TaskId;
+                epA->HolderSlotIndex = slotA;
+                epA->RingVmoId = vmoId;
+                epA->CapacityPow2 = capacityPow2;
+
+                epB->Active = 1;
+                epB->HolderTaskId = taskB->TaskId;
+                epB->HolderSlotIndex = slotB;
+                epB->RingVmoId = vmoId;
+                epB->CapacityPow2 = capacityPow2;
+
+                endpointA = handleA;
+                endpointB = handleB;
+                IrqSpinLock.Release(vlk, vTok);
+                IrqSpinLock.Release(tlk, tTok);
+                return KernelStatus.Ok;
+            }
+        }
+
+        /// <summary>Signals the peer endpoint of <paramref name="endpointHandle"/> and wakes matching blocked waiters (Call 5).</summary>
+        /// <param name="caller">Task invoking RingSignal.</param>
+        /// <param name="endpointHandle">Capability handle to the sender's channel endpoint.</param>
+        /// <param name="nowTsc">Current monotonic TSC reading.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
+        internal static KernelStatus Signal(TaskControlBlock* caller, ulong endpointHandle, ulong nowTsc)
+        {
+            if (caller == null)
+            {
+                return KernelStatus.InvalidArgument;
+            }
+
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                KernelStatus status = SignalLocked(caller, endpointHandle, nowTsc);
+                IrqSpinLock.Release(tlk, tTok);
+                return status;
+            }
+        }
+
+        /// <summary>Sets the peer doorbell flag and wakes satisfied waiters while holding TaskLock.</summary>
+        /// <param name="caller">Task invoking RingSignal.</param>
+        /// <param name="endpointHandle">Sender channel endpoint handle.</param>
+        /// <param name="nowTsc">Current monotonic TSC value.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
+        private static KernelStatus SignalLocked(TaskControlBlock* caller, ulong endpointHandle, ulong nowTsc)
+        {
+            if (!TaskManager.TryResolveHandleLocked(caller, endpointHandle, ObjectKind.Channel, out CapabilitySlot* epSlot))
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            if ((epSlot->Rights & RightsMask.Write) == 0)
+            {
+                return KernelStatus.AccessDenied;
+            }
+
+            uint epId = epSlot->ObjectId;
+            if (epId == 0 || epId > MaxEndpoints)
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            ChannelEndpoint* ep = GetEndpointPtr(epId);
+            if (ep->Active == 0)
+            {
+                return KernelStatus.InvalidHandle;
+            }
+
+            uint peerId = GetPeerEndpointId(epId);
+            ChannelEndpoint* peer = GetEndpointPtr(peerId);
+            if (peer->Active == 0)
+            {
+                return KernelStatus.PeerClosed;
+            }
+
+            peer->SignalPending = 1u;
+            WakeSatisfiedWaitersLocked(nowTsc);
+            return KernelStatus.Ok;
+        }
+
+        /// <summary>Executes an atomic linear capability move (when <paramref name="handleToMove"/> is non-zero) or dequeues a received handle (when zero) (Call 6).</summary>
+        /// <param name="caller">Task invoking HandleTransfer.</param>
+        /// <param name="endpointHandle">Channel endpoint used for send or receive.</param>
+        /// <param name="handleToMove">Capability handle to move linearly to the peer task, or 0 to dequeue the next received handle.</param>
+        /// <param name="nowTsc">Current monotonic TSC value.</param>
+        /// <param name="outToken">Receives the destination slot index on send, or the packed 64-bit capability handle on receive.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
+        internal static KernelStatus TransferHandle(
+            TaskControlBlock* caller,
+            ulong endpointHandle,
+            ulong handleToMove,
+            ulong nowTsc,
+            out ulong outToken)
+        {
+            outToken = 0;
+            if (caller == null)
+            {
+                return KernelStatus.InvalidArgument;
+            }
+
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                KernelStatus status = handleToMove == 0UL
+                    ? ReceiveTransferredHandleLocked(caller, endpointHandle, out outToken)
+                    : SendLinearHandleMoveLocked(caller, endpointHandle, handleToMove, nowTsc, out outToken);
+                IrqSpinLock.Release(tlk, tTok);
+                return status;
+            }
+        }
+
+        /// <summary>Dequeues the oldest transferred capability handle from <paramref name="endpointHandle"/> while holding TaskLock.</summary>
+        /// <param name="caller">Receiving task.</param>
+        /// <param name="endpointHandle">Receiver's channel endpoint handle.</param>
+        /// <param name="outHandle">Receives the packed 64-bit handle already populated in <paramref name="caller"/>.</param>
+        /// <returns><see cref="KernelStatus.Ok"/>, <see cref="KernelStatus.TimedOut"/>, <see cref="KernelStatus.PeerClosed"/>, or an error code.</returns>
+        private static KernelStatus ReceiveTransferredHandleLocked(
+            TaskControlBlock* caller,
+            ulong endpointHandle,
+            out ulong outHandle)
+        {
+            outHandle = 0;
+            if (!TaskManager.TryResolveHandleLocked(caller, endpointHandle, ObjectKind.Channel, out CapabilitySlot* epSlot))
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            if ((epSlot->Rights & RightsMask.Read) == 0)
+            {
+                return KernelStatus.AccessDenied;
+            }
+            uint epId = epSlot->ObjectId;
+            if (epId == 0 || epId > MaxEndpoints)
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            ChannelEndpoint* ep = GetEndpointPtr(epId);
+            if (ep->Active == 0)
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            if (ep->TransferCount == 0)
+            {
+                ChannelEndpoint* peer = GetEndpointPtr(GetPeerEndpointId(epId));
+                return peer->Active == 0 ? KernelStatus.PeerClosed : KernelStatus.TimedOut;
+            }
+
+            outHandle = ep->TransferHandles[ep->TransferHead];
+            ep->TransferHandles[ep->TransferHead] = 0;
+            ep->TransferHead = (ep->TransferHead + 1u) & (MaxTransferInbox - 1u);
+            ep->TransferCount--;
+            return KernelStatus.Ok;
+        }
+
+        /// <summary>Atomically moves <paramref name="handleToMove"/> from <paramref name="caller"/> into the peer endpoint's owning task while holding TaskLock.</summary>
+        /// <param name="caller">Sending task.</param>
+        /// <param name="endpointHandle">Sender's channel endpoint handle.</param>
+        /// <param name="handleToMove">Capability handle to move linearly.</param>
+        /// <param name="nowTsc">Current monotonic TSC value.</param>
+        /// <param name="outSlotToken">Receives the receiver capability slot index populated by the atomic move.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
+        private static KernelStatus SendLinearHandleMoveLocked(
+            TaskControlBlock* caller,
+            ulong endpointHandle,
+            ulong handleToMove,
+            ulong nowTsc,
+            out ulong outSlotToken)
+        {
+            outSlotToken = 0;
+            if (!TaskManager.TryResolveHandleLocked(caller, endpointHandle, ObjectKind.Channel, out CapabilitySlot* epSlot))
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            RightsMask reqChan = RightsMask.Write | RightsMask.Transfer;
+            if ((epSlot->Rights & reqChan) != reqChan)
+            {
+                return KernelStatus.AccessDenied;
+            }
+
+            uint epId = epSlot->ObjectId;
+            if (epId == 0 || epId > MaxEndpoints)
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            ChannelEndpoint* ep = GetEndpointPtr(epId);
+            if (ep->Active == 0)
+            {
+                return KernelStatus.InvalidHandle;
+            }
+
+            uint peerId = GetPeerEndpointId(epId);
+            ChannelEndpoint* peer = GetEndpointPtr(peerId);
+            if (peer->Active == 0)
+            {
+                return KernelStatus.PeerClosed;
+            }
+            if (peer->TransferCount >= MaxTransferInbox)
+            {
+                return KernelStatus.Busy;
+            }
+
+            TaskControlBlock* receiverTask = TaskManager.GetTaskById(peer->HolderTaskId);
+            if (receiverTask == null || receiverTask->State == TaskState.Free || receiverTask->State == TaskState.Killed)
+            {
+                return KernelStatus.PeerClosed;
+            }
+
+            uint moveSlotIdx = HandleCodec.GetSlotIndex(handleToMove);
+            if (moveSlotIdx >= TaskManager.MaxHandlesPerTask || moveSlotIdx == HandleCodec.GetSlotIndex(endpointHandle))
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            CapabilitySlot* moveSlot = ((CapabilitySlot*)caller->HandleSlots) + moveSlotIdx;
+            if (moveSlot->Kind == ObjectKind.None ||
+                moveSlot->Kind != HandleCodec.GetKind(handleToMove) ||
+                moveSlot->Generation != HandleCodec.GetGeneration(handleToMove) ||
+                moveSlot->Rights != HandleCodec.GetRights(handleToMove))
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            if ((moveSlot->Rights & RightsMask.Transfer) == 0)
+            {
+                return KernelStatus.AccessDenied;
+            }
+
+            ObjectKind movedKind = moveSlot->Kind;
+            RightsMask movedRights = moveSlot->Rights;
+            uint movedObjId = moveSlot->ObjectId;
+            byte movedIsDerived = moveSlot->IsDerivedGrant;
+
+            if (movedKind == ObjectKind.Channel)
+            {
+                if (movedObjId == 0 || movedObjId > MaxEndpoints || movedObjId == epId || movedObjId == peerId)
+                {
+                    return KernelStatus.InvalidArgument;
+                }
+                ChannelEndpoint* movedEp = GetEndpointPtr(movedObjId);
+                if (movedEp->Active == 0)
+                {
+                    return KernelStatus.InvalidHandle;
+                }
+                if (movedEp->TransferCount != 0)
+                {
+                    return KernelStatus.Busy;
+                }
+            }
+
+            if (!TaskManager.TryInsertHandleLocked(
+                receiverTask,
+                movedKind,
+                movedRights,
+                movedObjId,
+                movedIsDerived,
+                out ulong receiverHandle,
+                out uint receiverSlotIndex))
+            {
+                return KernelStatus.OutOfMemory;
+            }
+
+            TaskManager.ClearSlotForLinearMoveLocked(caller, moveSlotIdx);
+
+            if (movedKind == ObjectKind.Vmo)
+            {
+                fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+                {
+                    SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                    VmoStore.OnHandleTransferredLocked(
+                        movedObjId,
+                        movedIsDerived,
+                        caller->TaskId,
+                        moveSlotIdx,
+                        receiverTask->TaskId,
+                        receiverSlotIndex);
+                    IrqSpinLock.Release(vlk, vTok);
+                }
+            }
+            else if (movedKind == ObjectKind.Channel)
+            {
+                ChannelEndpoint* movedEp = GetEndpointPtr(movedObjId);
+                movedEp->HolderTaskId = receiverTask->TaskId;
+                movedEp->HolderSlotIndex = receiverSlotIndex;
+            }
+
+            peer->TransferHandles[peer->TransferTail] = receiverHandle;
+            peer->TransferTail = (peer->TransferTail + 1u) & (MaxTransferInbox - 1u);
+            peer->TransferCount++;
+            peer->SignalPending = 1u;
+            outSlotToken = receiverSlotIndex;
+
+            WakeSatisfiedWaitersLocked(nowTsc);
+            return KernelStatus.Ok;
+        }
+
+        /// <summary>Evaluates WaitSetWait immediately or registers <paramref name="callerThreadId"/> as blocked (Call 9).</summary>
+        /// <param name="caller">Task invoking WaitSetWait.</param>
+        /// <param name="callerThreadId">One-based thread identifier of the caller.</param>
+        /// <param name="callerCpuId">Logical processor identifier currently executing the caller.</param>
+        /// <param name="waitVmoHandle">VMO handle holding an array of 64-bit wait handles, or 0 for inline single-handle / timer sleep mode.</param>
+        /// <param name="offsetOrInlineHandle">Byte offset inside <paramref name="waitVmoHandle"/>, or the single capability handle when <paramref name="waitVmoHandle"/> is 0 and <paramref name="count"/> is 1.</param>
+        /// <param name="count">Number of handles to wait on (0 to 16).</param>
+        /// <param name="mode">WaitAny or WaitAll evaluation policy.</param>
+        /// <param name="timeoutTscDelta">0 for non-blocking poll, <see cref="TicklessPolicy.NoDeadline"/> for infinite wait, or relative TSC tick delta.</param>
+        /// <param name="nowTsc">Current monotonic TSC value.</param>
+        /// <param name="immediateStatus">Receives the result status when <paramref name="shouldBlock"/> is false.</param>
+        /// <param name="signaledIndex">Receives the satisfied handle index when <paramref name="shouldBlock"/> is false.</param>
+        /// <param name="shouldBlock">Receives true when the caller thread must transition to Blocked state.</param>
+        internal static void BeginWait(
+            TaskControlBlock* caller,
+            uint callerThreadId,
+            uint callerCpuId,
+            ulong waitVmoHandle,
+            ulong offsetOrInlineHandle,
+            uint count,
+            WaitMode mode,
+            ulong timeoutTscDelta,
+            ulong nowTsc,
+            out KernelStatus immediateStatus,
+            out ulong signaledIndex,
+            out bool shouldBlock)
+        {
+            immediateStatus = KernelStatus.InvalidArgument;
+            signaledIndex = 0;
+            shouldBlock = false;
+
+            if (caller == null || callerThreadId == 0 || callerThreadId > MaxWaiters || count > MaxWaitHandles)
+            {
+                return;
+            }
+            if (mode != WaitMode.WaitAny && mode != WaitMode.WaitAll)
+            {
+                return;
+            }
+            if (count == 0)
+            {
+                if (waitVmoHandle != 0 || timeoutTscDelta == TicklessPolicy.NoDeadline)
+                {
+                    return;
+                }
+                if (timeoutTscDelta == 0)
+                {
+                    immediateStatus = KernelStatus.TimedOut;
+                    return;
+                }
+            }
+
+            ulong* rawHandles = stackalloc ulong[MaxWaitHandles];
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+
+                if (count > 0)
+                {
+                    if (waitVmoHandle == 0)
+                    {
+                        if (count != 1u)
+                        {
+                            IrqSpinLock.Release(tlk, tTok);
+                            return;
+                        }
+                        rawHandles[0] = offsetOrInlineHandle;
+                    }
+                    else
+                    {
+                        if ((offsetOrInlineHandle & 7UL) != 0UL)
+                        {
+                            IrqSpinLock.Release(tlk, tTok);
+                            return;
+                        }
+                        if (!TaskManager.TryResolveHandleLocked(caller, waitVmoHandle, ObjectKind.Vmo, out CapabilitySlot* vmoSlot))
+                        {
+                            immediateStatus = KernelStatus.InvalidHandle;
+                            IrqSpinLock.Release(tlk, tTok);
+                            return;
+                        }
+                        if ((vmoSlot->Rights & RightsMask.Read) == 0)
+                        {
+                            immediateStatus = KernelStatus.AccessDenied;
+                            IrqSpinLock.Release(tlk, tTok);
+                            return;
+                        }
+                        KernelStatus readSt;
+                        fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+                        {
+                            SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                            readSt = VmoStore.ReadBytesByIdLocked(vmoSlot->ObjectId, offsetOrInlineHandle, (byte*)rawHandles, (ulong)count * 8UL);
+                            IrqSpinLock.Release(vlk, vTok);
+                        }
+                        if (readSt != KernelStatus.Ok)
+                        {
+                            immediateStatus = readSt;
+                            IrqSpinLock.Release(tlk, tTok);
+                            return;
+                        }
+                    }
+                }
+
+                byte* kinds = stackalloc byte[MaxWaitHandles];
+                uint* objIds = stackalloc uint[MaxWaitHandles];
+                for (uint i = 0; i < count; i++)
+                {
+                    ulong h = rawHandles[i];
+                    ObjectKind k = HandleCodec.GetKind(h);
+                    if (k != ObjectKind.Channel && k != ObjectKind.Thread)
+                    {
+                        immediateStatus = KernelStatus.InvalidHandle;
+                        IrqSpinLock.Release(tlk, tTok);
+                        return;
+                    }
+                    if (!TaskManager.TryResolveHandleLocked(caller, h, k, out CapabilitySlot* slot))
+                    {
+                        immediateStatus = KernelStatus.InvalidHandle;
+                        IrqSpinLock.Release(tlk, tTok);
+                        return;
+                    }
+                    if ((slot->Rights & RightsMask.Read) == 0)
+                    {
+                        immediateStatus = KernelStatus.AccessDenied;
+                        IrqSpinLock.Release(tlk, tTok);
+                        return;
+                    }
+                    if (k == ObjectKind.Channel && (slot->ObjectId == 0 || slot->ObjectId > MaxEndpoints || GetEndpointPtr(slot->ObjectId)->Active == 0))
+                    {
+                        immediateStatus = KernelStatus.InvalidHandle;
+                        IrqSpinLock.Release(tlk, tTok);
+                        return;
+                    }
+                    kinds[i] = (byte)k;
+                    objIds[i] = slot->ObjectId;
+                }
+
+                if (count > 0 && TryEvaluateWaitSetLocked(kinds, objIds, count, mode, out KernelStatus evalStatus, out ulong evalIdx))
+                {
+                    immediateStatus = evalStatus;
+                    signaledIndex = evalIdx;
+                    IrqSpinLock.Release(tlk, tTok);
+                    return;
+                }
+
+                if (timeoutTscDelta == 0)
+                {
+                    immediateStatus = KernelStatus.TimedOut;
+                    signaledIndex = 0;
+                    IrqSpinLock.Release(tlk, tTok);
+                    return;
+                }
+
+                WaitSlot* ws = GetWaitSlotPtr(callerThreadId);
+                *ws = default;
+                ws->Active = 1u;
+                ws->ThreadId = callerThreadId;
+                ws->WaiterCpuId = callerCpuId;
+                ws->Mode = mode;
+                ws->HandleCount = count;
+                if (timeoutTscDelta == TicklessPolicy.NoDeadline)
+                {
+                    ws->DeadlineTsc = TicklessPolicy.NoDeadline;
+                }
+                else
+                {
+                    ulong deadline = nowTsc + timeoutTscDelta;
+                    ws->DeadlineTsc = deadline < nowTsc ? (TicklessPolicy.NoDeadline - 1UL) : deadline;
+                }
+                for (uint i = 0; i < count; i++)
+                {
+                    ws->Kinds[i] = kinds[i];
+                    ws->ObjectIds[i] = objIds[i];
+                }
+
+                shouldBlock = true;
+                TaskManager.MarkThreadBlockedLocked(callerThreadId);
+                immediateStatus = KernelStatus.Ok;
+                IrqSpinLock.Release(tlk, tTok);
+            }
+        }
+
+        /// <summary>Evaluates whether a wait set is immediately satisfied or peer-closed and consumes channel signals on satisfaction.</summary>
+        /// <param name="kinds">Array of resolved object kinds.</param>
+        /// <param name="objIds">Array of resolved kernel object identifiers.</param>
+        /// <param name="count">Number of wait objects (1 to 16).</param>
+        /// <param name="mode">WaitAny or WaitAll policy.</param>
+        /// <param name="status">Receives Ok or PeerClosed when returning true.</param>
+        /// <param name="signaledIndex">Receives the satisfied or closed handle index when returning true.</param>
+        /// <returns>True when the wait set can complete immediately without blocking.</returns>
+        private static bool TryEvaluateWaitSetLocked(
+            byte* kinds,
+            uint* objIds,
+            uint count,
+            WaitMode mode,
+            out KernelStatus status,
+            out ulong signaledIndex)
+        {
+            status = KernelStatus.Ok;
+            signaledIndex = 0;
+            if (count == 0)
+            {
+                return false;
+            }
+
+            if (mode == WaitMode.WaitAny)
+            {
+                bool sawPeerClosed = false;
+                ulong closedIdx = 0;
+                for (uint i = 0; i < count; i++)
+                {
+                    ObjectKind k = (ObjectKind)kinds[i];
+                    uint id = objIds[i];
+                    if (k == ObjectKind.Channel)
+                    {
+                        ChannelEndpoint* ep = GetEndpointPtr(id);
+                        if (ep->Active == 0)
+                        {
+                            if (!sawPeerClosed)
+                            {
+                                sawPeerClosed = true;
+                                closedIdx = i;
+                            }
+                            continue;
+                        }
+                        if (ep->SignalPending != 0 || ep->TransferCount > 0)
+                        {
+                            ep->SignalPending = 0;
+                            status = KernelStatus.Ok;
+                            signaledIndex = i;
+                            return true;
+                        }
+                        ChannelEndpoint* peer = GetEndpointPtr(GetPeerEndpointId(id));
+                        if (peer->Active == 0 && !sawPeerClosed)
+                        {
+                            sawPeerClosed = true;
+                            closedIdx = i;
+                        }
+                    }
+                    else if (k == ObjectKind.Thread)
+                    {
+                        if (TaskManager.IsThreadSatisfiedForWaitLocked(id))
+                        {
+                            status = KernelStatus.Ok;
+                            signaledIndex = i;
+                            return true;
+                        }
+                    }
+                }
+                if (sawPeerClosed)
+                {
+                    status = KernelStatus.PeerClosed;
+                    signaledIndex = closedIdx;
+                    return true;
+                }
+                return false;
+            }
+
+            for (uint i = 0; i < count; i++)
+            {
+                ObjectKind k = (ObjectKind)kinds[i];
+                uint id = objIds[i];
+                if (k == ObjectKind.Channel)
+                {
+                    ChannelEndpoint* ep = GetEndpointPtr(id);
+                    if (ep->Active == 0)
+                    {
+                        status = KernelStatus.PeerClosed;
+                        signaledIndex = i;
+                        return true;
+                    }
+                    if (ep->SignalPending == 0 && ep->TransferCount == 0)
+                    {
+                        ChannelEndpoint* peer = GetEndpointPtr(GetPeerEndpointId(id));
+                        if (peer->Active == 0)
+                        {
+                            status = KernelStatus.PeerClosed;
+                            signaledIndex = i;
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+                else if (k == ObjectKind.Thread)
+                {
+                    if (!TaskManager.IsThreadSatisfiedForWaitLocked(id))
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            for (uint i = 0; i < count; i++)
+            {
+                if ((ObjectKind)kinds[i] == ObjectKind.Channel)
+                {
+                    GetEndpointPtr(objIds[i])->SignalPending = 0;
+                }
+            }
+            status = KernelStatus.Ok;
+            signaledIndex = 0;
+            return true;
+        }
+
+        /// <summary>Scans active waiters while holding TaskLock, waking any whose predicate or deadline is now satisfied.</summary>
+        /// <param name="nowTsc">Current monotonic TSC value.</param>
+        /// <returns>Earliest remaining active deadline across all still-blocked waiters, or <see cref="TicklessPolicy.NoDeadline"/>.</returns>
+        private static ulong WakeSatisfiedWaitersLocked(ulong nowTsc)
+        {
+            ulong earliest = TicklessPolicy.NoDeadline;
+            for (uint t = 1u; t <= MaxWaiters; t++)
+            {
+                WaitSlot* ws = GetWaitSlotPtr(t);
+                if (ws->Active == 0)
+                {
+                    continue;
+                }
+
+                if (ws->HandleCount > 0 && TryEvaluateWaitSetLocked(ws->Kinds, ws->ObjectIds, ws->HandleCount, ws->Mode, out KernelStatus st, out ulong idx))
+                {
+                    uint tid = ws->ThreadId;
+                    uint cpu = ws->WaiterCpuId;
+                    ws->Active = 0;
+                    TaskManager.DeliverWaitWakeup(tid, cpu, st, idx);
+                    continue;
+                }
+
+                if (ws->DeadlineTsc != TicklessPolicy.NoDeadline)
+                {
+                    if (nowTsc >= ws->DeadlineTsc)
+                    {
+                        uint tid = ws->ThreadId;
+                        uint cpu = ws->WaiterCpuId;
+                        ws->Active = 0;
+                        TaskManager.DeliverWaitWakeup(tid, cpu, KernelStatus.TimedOut, 0);
+                        continue;
+                    }
+                    if (ws->DeadlineTsc < earliest)
+                    {
+                        earliest = ws->DeadlineTsc;
+                    }
+                }
+            }
+            return earliest;
+        }
+
+        /// <summary>Wakes any expired timed waiters and returns the earliest remaining wait deadline for tickless timer arming.</summary>
+        /// <param name="nowTsc">Current monotonic TSC value.</param>
+        /// <returns>Earliest active wait deadline, or <see cref="TicklessPolicy.NoDeadline"/> if none are armed.</returns>
+        internal static ulong WakeExpiredWaitersAndGetEarliestDeadline(ulong nowTsc)
+        {
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                ulong earliest = WakeSatisfiedWaitersLocked(nowTsc);
+                IrqSpinLock.Release(tlk, tTok);
+                return earliest;
+            }
+        }
+
+        /// <summary>Notifies all blocked waiters that <paramref name="threadId"/> has exited or frozen.</summary>
+        /// <param name="threadId">One-based identifier of the thread that terminated.</param>
+        /// <param name="nowTsc">Current monotonic TSC value.</param>
+        internal static void NotifyThreadExited(uint threadId, ulong nowTsc)
+        {
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                CancelThreadWaitLocked(threadId);
+                WakeSatisfiedWaitersLocked(nowTsc);
+                IrqSpinLock.Release(tlk, tTok);
+            }
+        }
+
+        /// <summary>Clears any active WaitSetWait registration owned by <paramref name="threadId"/> while holding TaskLock.</summary>
+        /// <param name="threadId">One-based thread identifier.</param>
+        internal static void CancelThreadWaitLocked(uint threadId)
+        {
+            if (threadId == 0 || threadId > MaxWaiters)
+            {
+                return;
+            }
+            GetWaitSlotPtr(threadId)->Active = 0;
+        }
+
+        /// <summary>Writes a 40-byte <see cref="FaultRecord"/> into a supervisor fault channel ring VMO and wakes the waiting supervisor.</summary>
+        /// <param name="faultEndpointId">One-based channel endpoint identifier held by the supervisor task.</param>
+        /// <param name="fault">Captured Ring-3 fault metadata.</param>
+        /// <param name="nowTsc">Current monotonic TSC value.</param>
+        /// <returns>True if the record was written and the supervisor endpoint signaled.</returns>
+        internal static bool PostFaultRecord(uint faultEndpointId, in FaultRecord fault, ulong nowTsc)
+        {
+            if (faultEndpointId == 0 || faultEndpointId > MaxEndpoints)
+            {
+                return false;
+            }
+
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                ChannelEndpoint* ep = GetEndpointPtr(faultEndpointId);
+                if (ep->Active == 0)
+                {
+                    IrqSpinLock.Release(tlk, tTok);
+                    return false;
+                }
+
+                uint ringVmoId = ep->RingVmoId;
+                uint capMask = ep->CapacityPow2 > 0 ? (ep->CapacityPow2 - 1u) : 0u;
+                bool wroteOk = false;
+
+                fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+                {
+                    SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                    uint writeSeq = 0;
+                    if (VmoStore.ReadBytesByIdLocked(ringVmoId, 0UL, (byte*)&writeSeq, 4UL) == KernelStatus.Ok)
+                    {
+                        ulong slotOff = FaultRingSlotsOffset + ((ulong)(writeSeq & capMask) * FaultRingSlotStride);
+                        FaultRecord copy = fault;
+                        if (VmoStore.WriteBytesByIdLocked(ringVmoId, slotOff, (byte*)&copy, (ulong)sizeof(FaultRecord)) == KernelStatus.Ok)
+                        {
+                            uint nextSeq = writeSeq + 1u;
+                            VmoStore.WriteBytesByIdLocked(ringVmoId, 8UL, (byte*)&capMask, 4UL);
+                            wroteOk = VmoStore.WriteBytesByIdLocked(ringVmoId, 0UL, (byte*)&nextSeq, 4UL) == KernelStatus.Ok;
+                        }
+                    }
+                    IrqSpinLock.Release(vlk, vTok);
+                }
+
+                if (wroteOk)
+                {
+                    ep->SignalPending = 1u;
+                    WakeSatisfiedWaitersLocked(nowTsc);
+                }
+
+                IrqSpinLock.Release(tlk, tTok);
+                return wroteOk;
+            }
+        }
+
+        /// <summary>Resolves the one-based endpoint identifier behind a channel handle while holding TaskLock.</summary>
+        /// <param name="task">Task owning the handle.</param>
+        /// <param name="endpointHandle">Packed 64-bit channel handle.</param>
+        /// <param name="endpointId">Receives the one-based endpoint identifier on success.</param>
+        /// <returns>True when the handle resolves to a live endpoint.</returns>
+        internal static bool TryGetEndpointIdLocked(TaskControlBlock* task, ulong endpointHandle, out uint endpointId)
+        {
+            endpointId = 0;
+            if (!TaskManager.TryResolveHandleLocked(task, endpointHandle, ObjectKind.Channel, out CapabilitySlot* slot))
+            {
+                return false;
+            }
+            if (slot->ObjectId == 0 || slot->ObjectId > MaxEndpoints || GetEndpointPtr(slot->ObjectId)->Active == 0)
+            {
+                return false;
+            }
+            endpointId = slot->ObjectId;
+            return true;
+        }
+
+        /// <summary>Marks an endpoint closed when its owning capability slot is destroyed and wakes peer waiters with PeerClosed.</summary>
+        /// <param name="endpointId">One-based endpoint identifier being closed.</param>
+        /// <param name="nowTsc">Current monotonic TSC value.</param>
+        internal static void OnEndpointHandleClosedLocked(uint endpointId, ulong nowTsc)
+        {
+            if (endpointId == 0 || endpointId > MaxEndpoints)
+            {
+                return;
+            }
+            ChannelEndpoint* ep = GetEndpointPtr(endpointId);
+            if (ep->Active == 0)
+            {
+                return;
+            }
+            ep->Active = 0;
+            ep->HolderTaskId = 0;
+            ep->HolderSlotIndex = 0;
+            ep->SignalPending = 0;
+            ep->TransferHead = 0;
+            ep->TransferTail = 0;
+            ep->TransferCount = 0;
+            WakeSatisfiedWaitersLocked(nowTsc);
+        }
+
+        /// <summary>Verifies that an active endpoint is held by the exact task and capability slot recorded in <see cref="TaskControlBlock"/>.</summary>
+        /// <param name="endpointId">One-based endpoint identifier.</param>
+        /// <param name="taskId">Expected holding task identifier.</param>
+        /// <param name="slotIndex">Expected holding handle slot index.</param>
+        /// <returns>True when the endpoint is live and back-references the exact slot.</returns>
+        internal static bool IsEndpointHeldByLocked(uint endpointId, uint taskId, uint slotIndex)
+        {
+            if (endpointId == 0 || endpointId > MaxEndpoints)
+            {
+                return false;
+            }
+            ChannelEndpoint* ep = GetEndpointPtr(endpointId);
+            return ep->Active != 0 && ep->HolderTaskId == taskId && ep->HolderSlotIndex == slotIndex;
+        }
+
+        /// <summary>Audits every active channel endpoint against task handle tables and VMO liveness while holding TaskLock and VmoLock.</summary>
+        /// <returns>Count of endpoint or cross-reference integrity violations detected.</returns>
+        internal static ulong AuditEndpointsLocked()
+        {
+            ulong violations = 0;
+            for (uint id = 1u; id <= MaxEndpoints; id++)
+            {
+                ChannelEndpoint* ep = GetEndpointPtr(id);
+                if (ep->Active == 0)
+                {
+                    continue;
+                }
+                TaskControlBlock* holder = TaskManager.GetTaskById(ep->HolderTaskId);
+                if (holder == null || holder->State == TaskState.Free || ep->HolderSlotIndex >= TaskManager.MaxHandlesPerTask)
+                {
+                    violations++;
+                    continue;
+                }
+                CapabilitySlot* slot = ((CapabilitySlot*)holder->HandleSlots) + ep->HolderSlotIndex;
+                if (slot->Kind != ObjectKind.Channel || slot->ObjectId != id)
+                {
+                    violations++;
+                }
+            }
+            return violations;
+        }
+    }
+}
