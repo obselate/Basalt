@@ -31,6 +31,15 @@ namespace Basalt.ImageBuilder
             string ringBenchExe = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "RINGBENCH.repro.EXE")
                 : Path.Combine(efiBasaltDir, "RINGBENCH.EXE");
+            string picoHostExe = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "PICOHOST.repro.EXE")
+                : Path.Combine(efiBasaltDir, "PICOHOST.EXE");
+            string guestElf = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "GUESTELF.repro.ELF")
+                : Path.Combine(efiBasaltDir, "GUESTELF.ELF");
+            string guestPe = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "GUESTPE.repro.EXE")
+                : Path.Combine(efiBasaltDir, "GUESTPE.EXE");
             string bootCfgPath = Path.Combine(efiBasaltDir, "BOOT.CFG");
             string espImg = Path.Combine(artifactsDir, "basalt-esp.img");
 
@@ -40,7 +49,7 @@ namespace Basalt.ImageBuilder
 
             if (!options.RepackCfgOnly)
             {
-                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, options.NoIncremental))
+                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, guestElf, guestPe, options.NoIncremental))
                 {
                     return 1;
                 }
@@ -53,30 +62,41 @@ namespace Basalt.ImageBuilder
                 return 0;
             }
 
-            if (!File.Exists(bootEfi) || !File.Exists(supervisorExe) || !File.Exists(ringBenchExe))
+            if (!File.Exists(bootEfi) ||
+                !File.Exists(supervisorExe) ||
+                !File.Exists(ringBenchExe) ||
+                !File.Exists(picoHostExe) ||
+                !File.Exists(guestElf) ||
+                !File.Exists(guestPe))
             {
-                Console.Error.WriteLine($"Missing {bootEfi}, {supervisorExe}, or {ringBenchExe} for ESP repacking");
+                Console.Error.WriteLine($"Missing required EFI, SIP, or guest binaries for ESP repacking");
                 return 1;
             }
 
-            PackEspImage(repoRoot, bootEfi, supervisorExe, ringBenchExe, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
+            PackEspImage(repoRoot, bootEfi, supervisorExe, ringBenchExe, picoHostExe, guestElf, guestPe, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
             return 0;
         }
 
-        /// <summary>Builds Basalt.Kernel and Ring-3 G# SIPs via ilc 11.0.0 and links deterministic /Brepro PE32+ executables.</summary>
+        /// <summary>Builds Basalt.Kernel, Ring-3 G# SIPs, and unmodified ELF64/PE32+ guest binaries deterministically.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="objDir">Intermediate native object directory.</param>
         /// <param name="bootEfi">Destination PE32+ EFI executable path.</param>
         /// <param name="supervisorExe">Destination PE32+ path for SUPERVISOR.EXE.</param>
         /// <param name="ringBenchExe">Destination PE32+ path for RINGBENCH.EXE.</param>
+        /// <param name="picoHostExe">Destination PE32+ path for PICOHOST.EXE.</param>
+        /// <param name="guestElf">Destination static ELF64 path for GUESTELF.ELF.</param>
+        /// <param name="guestPe">Destination PE32+ path for GUESTPE.EXE.</param>
         /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
-        /// <returns>True when BOOTX64.EFI and both SIP executables are linked cleanly.</returns>
+        /// <returns>True when BOOTX64.EFI and all SIP and guest executables are linked cleanly.</returns>
         private static bool BuildBootEfiAndSips(
             string repoRoot,
             string objDir,
             string bootEfi,
             string supervisorExe,
             string ringBenchExe,
+            string picoHostExe,
+            string guestElf,
+            string guestPe,
             bool noIncremental)
         {
             string nugetRoot = Environment.GetEnvironmentVariable("NUGET_PACKAGES")
@@ -156,17 +176,23 @@ namespace Basalt.ImageBuilder
                 objDir,
                 supervisorExe,
                 ringBenchExe,
+                picoHostExe,
+                guestElf,
+                guestPe,
                 noIncremental,
                 RunProcess);
 
             return true;
         }
 
-        /// <summary>Creates a fresh 64 MiB FAT32 ESP image containing BOOTX64.EFI, BOOT.CFG, SUPERVISOR.EXE, and RINGBENCH.EXE.</summary>
+        /// <summary>Creates a fresh 64 MiB FAT32 ESP image containing BOOTX64.EFI, BOOT.CFG, all G# SIPs, and guest test binaries.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="bootEfi">Compiled BOOTX64.EFI file path.</param>
         /// <param name="supervisorExe">Compiled SUPERVISOR.EXE Ring-3 G# SIP path.</param>
         /// <param name="ringBenchExe">Compiled RINGBENCH.EXE Ring-3 G# SIP path.</param>
+        /// <param name="picoHostExe">Compiled PICOHOST.EXE Ring-3 G# SIP path.</param>
+        /// <param name="guestElf">Compiled static ELF64 GUESTELF.ELF path.</param>
+        /// <param name="guestPe">Compiled Windows PE32+ GUESTPE.EXE path.</param>
         /// <param name="bootCfgPath">Staged BOOT.CFG file path.</param>
         /// <param name="espImg">Destination raw FAT32 image path.</param>
         /// <param name="bootCfgText">ASCII configuration text written into BOOT.CFG.</param>
@@ -176,6 +202,9 @@ namespace Basalt.ImageBuilder
             string bootEfi,
             string supervisorExe,
             string ringBenchExe,
+            string picoHostExe,
+            string guestElf,
+            string guestPe,
             string bootCfgPath,
             string espImg,
             string bootCfgText,
@@ -200,6 +229,9 @@ namespace Basalt.ImageBuilder
             RunProcess("mcopy", ["-i", espPart, bootCfgPath, "::/EFI/BASALT/BOOT.CFG"], repoRoot);
             RunProcess("mcopy", ["-i", espPart, supervisorExe, "::/EFI/BASALT/SUPERVISOR.EXE"], repoRoot);
             RunProcess("mcopy", ["-i", espPart, ringBenchExe, "::/EFI/BASALT/RINGBENCH.EXE"], repoRoot);
+            RunProcess("mcopy", ["-i", espPart, picoHostExe, "::/EFI/BASALT/PICOHOST.EXE"], repoRoot);
+            RunProcess("mcopy", ["-i", espPart, guestElf, "::/EFI/BASALT/GUESTELF.ELF"], repoRoot);
+            RunProcess("mcopy", ["-i", espPart, guestPe, "::/EFI/BASALT/GUESTPE.EXE"], repoRoot);
 
             long efiSize = new FileInfo(bootEfi).Length;
             string verb = repackCfgOnly ? "Repacked" : "Built";

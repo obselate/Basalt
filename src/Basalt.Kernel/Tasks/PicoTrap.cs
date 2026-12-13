@@ -1,0 +1,300 @@
+using System.Runtime.InteropServices;
+using Basalt.Kernel.Arch.X86_64;
+using Basalt.Kernel.Capabilities;
+using Basalt.Kernel.Memory;
+using Basalt.Kernel.Platform;
+
+namespace Basalt.Kernel.Tasks
+{
+    /// <summary>Represents the register frame populated by the SYSCALL entry stub in boot_trap.S.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct SyscallFrame
+    {
+        /// <summary>Capability syscall number passed in RAX.</summary>
+        internal ulong CallId;
+
+        /// <summary>Syscall argument 0 passed in RDI.</summary>
+        internal ulong Arg0;
+
+        /// <summary>Syscall argument 1 passed in RSI.</summary>
+        internal ulong Arg1;
+
+        /// <summary>Syscall argument 2 passed in RDX.</summary>
+        internal ulong Arg2;
+
+        /// <summary>Syscall argument 3 passed in R10.</summary>
+        internal ulong Arg3;
+
+        /// <summary>Syscall argument 4 passed in R8.</summary>
+        internal ulong Arg4;
+
+        /// <summary>Syscall argument 5 passed in R9.</summary>
+        internal ulong Arg5;
+
+        /// <summary>User return RIP captured in RCX by SYSCALL.</summary>
+        internal ulong UserRip;
+
+        /// <summary>User RFLAGS captured in R11 by SYSCALL.</summary>
+        internal ulong UserRflags;
+
+        /// <summary>User stack pointer captured prior to switching to the kernel syscall stack.</summary>
+        internal ulong UserRsp;
+
+        /// <summary>Saved Ring-3 RBX register.</summary>
+        internal ulong Rbx;
+
+        /// <summary>Saved Ring-3 RBP register.</summary>
+        internal ulong Rbp;
+
+        /// <summary>Saved Ring-3 R12 register.</summary>
+        internal ulong R12;
+
+        /// <summary>Saved Ring-3 R13 register.</summary>
+        internal ulong R13;
+
+        /// <summary>Saved Ring-3 R14 register.</summary>
+        internal ulong R14;
+
+        /// <summary>Saved Ring-3 R15 register.</summary>
+        internal ulong R15;
+
+        /// <summary>Signed <see cref="KernelStatus"/> value returned to Ring 3 in RAX.</summary>
+        internal long ReturnStatus;
+
+        /// <summary>First output payload value returned to Ring 3 in RDX.</summary>
+        internal ulong OutValue0;
+
+        /// <summary>Second output payload value returned to Ring 3 in R8.</summary>
+        internal ulong OutValue1;
+
+        /// <summary>16-byte stack alignment padding.</summary>
+        internal ulong Padding;
+
+        /// <summary>Caller XMM0..XMM5 low 128-bit lanes preserved across Ring-0 SYSCALL execution.</summary>
+        internal fixed byte SavedXmm0To5[96];
+    }
+
+    /// <summary>Represents the 160-byte Ring-3 VMO-mapped trap frame written by Ring 0 on every reflected Pico-process SYSCALL.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct PicoTrapFrame
+    {
+        /// <summary>Guest RAX value (foreign syscall number on trap entry, return value on resume).</summary>
+        internal ulong Rax;
+
+        /// <summary>Guest RDX register value.</summary>
+        internal ulong Rdx;
+
+        /// <summary>Guest RCX value captured by hardware SYSCALL (equals return RIP).</summary>
+        internal ulong Rcx;
+
+        /// <summary>Guest RBX register value.</summary>
+        internal ulong Rbx;
+
+        /// <summary>Guest RBP register value.</summary>
+        internal ulong Rbp;
+
+        /// <summary>Guest RSI register value.</summary>
+        internal ulong Rsi;
+
+        /// <summary>Guest RDI register value.</summary>
+        internal ulong Rdi;
+
+        /// <summary>Guest R8 register value.</summary>
+        internal ulong R8;
+
+        /// <summary>Guest R9 register value.</summary>
+        internal ulong R9;
+
+        /// <summary>Guest R10 register value.</summary>
+        internal ulong R10;
+
+        /// <summary>Sanitized guest R11 register value (RFLAGS captured by hardware SYSCALL).</summary>
+        internal ulong R11;
+
+        /// <summary>Guest R12 register value.</summary>
+        internal ulong R12;
+
+        /// <summary>Guest R13 register value.</summary>
+        internal ulong R13;
+
+        /// <summary>Guest R14 register value.</summary>
+        internal ulong R14;
+
+        /// <summary>Guest R15 register value.</summary>
+        internal ulong R15;
+
+        /// <summary>Guest instruction pointer immediately following the trapped SYSCALL instruction.</summary>
+        internal ulong GuestRip;
+
+        /// <summary>Guest stack pointer captured at SYSCALL entry before switching to <see cref="HandlerRsp"/>.</summary>
+        internal ulong GuestRsp;
+
+        /// <summary>Sanitized guest RFLAGS preserved for user-space restoration.</summary>
+        internal ulong GuestRflags;
+
+        /// <summary>16-byte-aligned Ring-3 handler stack pointer loaded into RSP when reflecting a trap, or 0 to use guest RSP.</summary>
+        internal ulong HandlerRsp;
+
+        /// <summary>Re-entrancy guard set to 1 by Ring 0 during reflection and cleared to 0 by the handler before resuming the guest.</summary>
+        internal uint ActiveFlag;
+
+        /// <summary>Monotonically incremented count of guest SYSCALL traps reflected through this frame.</summary>
+        internal uint TrapCount;
+    }
+
+    /// <summary>Validates Call 11 PicoTrapRegister requests and performs SMAP-clean Ring-0 to Ring-3 Pico-process SYSCALL reflection.</summary>
+    internal static unsafe class PicoTrap
+    {
+        /// <summary>Safe Ring-3 RFLAGS bits preserved across SYSCALL and SYSRETQ (CF, PF, AF, ZF, SF, DF, OF, AC, ID).</summary>
+        internal const ulong SanitizedRflagsMask = 0x0024_0CD5UL;
+
+        /// <summary>Baseline Ring-3 RFLAGS enabling hardware interrupts (IF=1, reserved bit 1 set, DF=0).</summary>
+        internal const ulong InitialUserRflags = 0x0000_0202UL;
+
+        /// <summary>Validates a thread's Call 11 (PicoTrapRegister) handler entry point and trap-frame VMO address.</summary>
+        /// <param name="taskFlags">Calling task flags requiring <see cref="TaskFlags.PicoProcess"/>.</param>
+        /// <param name="taskPml4Phys">Physical address of the calling task PML4.</param>
+        /// <param name="trapHandlerRip">User-executable Ring-3 trap handler instruction pointer.</param>
+        /// <param name="trapFrameVaddr">8-byte-aligned single-page user-writable virtual address of <see cref="PicoTrapFrame"/>.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> when valid, <see cref="KernelStatus.AccessDenied"/> for non-Pico tasks, or <see cref="KernelStatus.InvalidArgument"/>.</returns>
+        internal static KernelStatus ValidateRegistration(
+            TaskFlags taskFlags,
+            ulong taskPml4Phys,
+            ulong trapHandlerRip,
+            ulong trapFrameVaddr)
+        {
+            if ((taskFlags & TaskFlags.PicoProcess) == 0)
+            {
+                return KernelStatus.AccessDenied;
+            }
+            if (taskPml4Phys == 0)
+            {
+                return KernelStatus.InvalidArgument;
+            }
+            if (trapHandlerRip < PageTables.UserVirtMin || trapHandlerRip >= VmoStore.UserMapMax)
+            {
+                return KernelStatus.InvalidArgument;
+            }
+            if (!PageTables.IsUserExecutableAddress(taskPml4Phys, trapHandlerRip))
+            {
+                return KernelStatus.InvalidArgument;
+            }
+
+            ulong frameSize = (ulong)sizeof(PicoTrapFrame);
+            if ((trapFrameVaddr & 7UL) != 0UL ||
+                trapFrameVaddr < PageTables.UserVirtMin ||
+                trapFrameVaddr > VmoStore.UserMapMax - frameSize)
+            {
+                return KernelStatus.InvalidArgument;
+            }
+            if (((trapFrameVaddr & (PageTables.Page4K - 1UL)) + frameSize) > PageTables.Page4K)
+            {
+                return KernelStatus.InvalidArgument;
+            }
+            if (!PageTables.IsUserWritableAddress(taskPml4Phys, trapFrameVaddr))
+            {
+                return KernelStatus.InvalidArgument;
+            }
+            return KernelStatus.Ok;
+        }
+
+        /// <summary>Reflects a non-trampoline Pico-process SYSCALL to the thread's registered Ring-3 handler while holding VmoLock.</summary>
+        /// <param name="taskFlags">Calling task flags.</param>
+        /// <param name="taskPml4Phys">Physical address of the calling task PML4.</param>
+        /// <param name="trapHandlerRip">Registered Ring-3 trap handler RIP.</param>
+        /// <param name="trapFrameVaddr">Registered Ring-3 <see cref="PicoTrapFrame"/> virtual address.</param>
+        /// <param name="frame">Active kernel <see cref="SyscallFrame"/> redirected to the handler on success.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> when reflected, or a negative status code written into <see cref="SyscallFrame.ReturnStatus"/>.</returns>
+        internal static KernelStatus TryReflectSyscall(
+            TaskFlags taskFlags,
+            ulong taskPml4Phys,
+            ulong trapHandlerRip,
+            ulong trapFrameVaddr,
+            SyscallFrame* frame)
+        {
+            if (frame == null)
+            {
+                return KernelStatus.InvalidArgument;
+            }
+            if ((taskFlags & TaskFlags.PicoProcess) == 0 ||
+                taskPml4Phys == 0 ||
+                trapHandlerRip == 0UL ||
+                trapFrameVaddr == 0UL)
+            {
+                frame->ReturnStatus = (long)KernelStatus.InvalidSyscallOrigin;
+                return KernelStatus.InvalidSyscallOrigin;
+            }
+
+            ulong frameSize = (ulong)sizeof(PicoTrapFrame);
+            if (trapHandlerRip < PageTables.UserVirtMin ||
+                trapHandlerRip >= VmoStore.UserMapMax ||
+                !PageTables.IsUserExecutableAddress(taskPml4Phys, trapHandlerRip))
+            {
+                frame->ReturnStatus = (long)KernelStatus.Revoked;
+                return KernelStatus.Revoked;
+            }
+
+            if ((trapFrameVaddr & 7UL) != 0UL ||
+                trapFrameVaddr < PageTables.UserVirtMin ||
+                trapFrameVaddr > VmoStore.UserMapMax - frameSize ||
+                ((trapFrameVaddr & (PageTables.Page4K - 1UL)) + frameSize) > PageTables.Page4K ||
+                !PageTables.TryLookupUserPte(taskPml4Phys, trapFrameVaddr, out ulong leafPte) ||
+                (leafPte & (PageTables.PteWrite | PageTables.PteNx)) != (PageTables.PteWrite | PageTables.PteNx))
+            {
+                frame->ReturnStatus = (long)KernelStatus.Revoked;
+                return KernelStatus.Revoked;
+            }
+
+            ulong framePhys = (leafPte & PageTables.AddrMask) + (trapFrameVaddr & (PageTables.Page4K - 1UL));
+            PicoTrapFrame* tf = (PicoTrapFrame*)KernelPlatform.PhysToVirt(framePhys);
+            if (tf->ActiveFlag != 0u)
+            {
+                frame->ReturnStatus = (long)KernelStatus.InvalidSyscallOrigin;
+                return KernelStatus.InvalidSyscallOrigin;
+            }
+
+            ulong configuredRsp = tf->HandlerRsp;
+            ulong candidateRsp = configuredRsp != 0UL ? configuredRsp : frame->UserRsp;
+            ulong alignMask = configuredRsp != 0UL ? 0xFUL : 7UL;
+            if ((candidateRsp & alignMask) != 0UL ||
+                candidateRsp < PageTables.UserVirtMin + 64UL ||
+                candidateRsp >= VmoStore.SystemUserMapMax ||
+                !PageTables.IsUserWritableAddress(taskPml4Phys, candidateRsp - 8UL) ||
+                !PageTables.IsUserWritableAddress(taskPml4Phys, candidateRsp - 64UL))
+            {
+                frame->ReturnStatus = (long)KernelStatus.InvalidArgument;
+                return KernelStatus.InvalidArgument;
+            }
+
+            ulong sanitizedGuestRflags = (frame->UserRflags & SanitizedRflagsMask) | InitialUserRflags;
+            tf->Rax = frame->CallId;
+            tf->Rdx = frame->Arg2;
+            tf->Rcx = frame->UserRip;
+            tf->Rbx = frame->Rbx;
+            tf->Rbp = frame->Rbp;
+            tf->Rsi = frame->Arg1;
+            tf->Rdi = frame->Arg0;
+            tf->R8 = frame->Arg4;
+            tf->R9 = frame->Arg5;
+            tf->R10 = frame->Arg3;
+            tf->R11 = sanitizedGuestRflags;
+            tf->R12 = frame->R12;
+            tf->R13 = frame->R13;
+            tf->R14 = frame->R14;
+            tf->R15 = frame->R15;
+            tf->GuestRip = frame->UserRip;
+            tf->GuestRsp = frame->UserRsp;
+            tf->GuestRflags = sanitizedGuestRflags;
+            tf->ActiveFlag = 1u;
+            tf->TrapCount++;
+
+            frame->UserRip = trapHandlerRip;
+            frame->UserRsp = candidateRsp;
+            frame->UserRflags = InitialUserRflags;
+            frame->ReturnStatus = (long)trapFrameVaddr;
+            frame->OutValue0 = tf->Rax;
+            frame->OutValue1 = tf->GuestRip;
+            return KernelStatus.Ok;
+        }
+    }
+}

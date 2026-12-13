@@ -396,6 +396,16 @@ namespace Basalt.Kernel.Arch.X86_64
         [DllImport("boot_trap", EntryPoint = "AsmGetVectorTlsCodeEnd")]
         internal static extern ulong GetVectorTlsCodeEnd();
 
+        /// <summary>Returns the start address of the Stage 4 Ring-3 adversarial containment micro-payload.</summary>
+        /// <returns>Start address of the Stage 4 adversarial payload bytes.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmGetStage4AdvCodeStart")]
+        internal static extern ulong GetStage4AdvCodeStart();
+
+        /// <summary>Returns the exclusive end address of the Stage 4 Ring-3 adversarial containment micro-payload.</summary>
+        /// <returns>End address of the Stage 4 adversarial payload bytes.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmGetStage4AdvCodeEnd")]
+        internal static extern ulong GetStage4AdvCodeEnd();
+
         /// <summary>Writes an exit code to QEMU isa-debug-exit port 0xF4 and halts.</summary>
         /// <param name="code">Exit code shifted by QEMU to (code &lt;&lt; 1) | 1.</param>
         [DllImport("boot_trap", EntryPoint = "AsmQemuExit")]

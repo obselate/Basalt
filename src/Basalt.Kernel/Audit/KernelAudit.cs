@@ -64,7 +64,7 @@ namespace Basalt.Kernel.Audit
         /// <returns>True when every storage struct fits its element array with zero overflow.</returns>
         internal static bool VerifyStorageLayouts()
         {
-            if (sizeof(CapabilitySlot) != 16)
+            if (sizeof(CapabilitySlot) != 16 || sizeof(SyscallFrame) != 256 || sizeof(PicoTrapFrame) != 160)
             {
                 return false;
             }

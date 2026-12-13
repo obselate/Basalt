@@ -397,6 +397,42 @@ namespace Basalt.Kernel
                 return;
             }
 
+            if (config.Mode == BootMode.Verify && config.Stage == 4)
+            {
+                if (!Stage4Proof.Run(config.Seed))
+                {
+                    GopConsole.FillBanner(0x00CC2222u, 32);
+                    CpuNative.QemuExit(0x21);
+                }
+
+                AuditReport stage4Audit = KernelAudit.VerifyAll();
+                Telemetry.EmitAudit("stage4", "audit", in stage4Audit);
+                if (!stage4Audit.Passed)
+                {
+                    SerialCom1.WriteLine("[FAIL] Stage 4 final double-entry kernel audit failed");
+                    GopConsole.FillBanner(0x00CC2222u, 32);
+                    CpuNative.QemuExit(0x21);
+                }
+
+                GopConsole.FillBanner(0x0022AA44u, 32);
+                Telemetry.Begin("stage4", "complete", "pass");
+                Telemetry.End();
+                SerialCom1.WriteLine("[PASS] STAGE4");
+                CpuNative.QemuExit(0x10);
+                return;
+            }
+
+            if (config.Mode != BootMode.Verify || config.Stage != 2)
+            {
+                Telemetry.Begin("boot", "stage_dispatch", "fail");
+                Telemetry.FieldDec("stage_req", config.Stage);
+                Telemetry.End();
+                SerialCom1.WriteLine("[FAIL] Unsupported verification stage requested");
+                GopConsole.FillBanner(0x00CC2222u, 32);
+                CpuNative.QemuExit(0x21);
+                return;
+            }
+
             if (!Stage2Proof.Run(config.Seed))
             {
                 GopConsole.FillBanner(0x00CC2222u, 32);

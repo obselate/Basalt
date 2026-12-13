@@ -467,6 +467,12 @@ AsmSyscallEntry:
     swapgs
     sysretq
 .Lsyscall_iret_return:
+    mov r9, rcx
+    shr r9, 47
+    test r9, r9
+    jz .Lsyscall_iret_rip_ok
+    xor ecx, ecx
+.Lsyscall_iret_rip_ok:
     mov r10, qword ptr [rsp + 0x48]
     mov rsp, qword ptr gs:[0x08]
     push 0x1B
@@ -1114,6 +1120,86 @@ AsmGetVectorTlsCodeStart:
 .global AsmGetVectorTlsCodeEnd
 AsmGetVectorTlsCodeEnd:
     lea rax, [rip + BasaltVectorTlsCodeEnd]
+    ret
+
+.p2align 4
+BasaltStage4AdvCodeStart:
+    mov r15, 0x00007FFFFFFF0000
+    mov r13, rsi
+    cmp rdi, 1
+    je .Ls4_adv_bad_rsp
+    cmp rdi, 2
+    je .Ls4_adv_bad_rip
+    cmp rdi, 3
+    je .Ls4_adv_nonpico_reg
+    cmp rdi, 4
+    je .Ls4_adv_revoked_tf
+    ud2
+.Ls4_adv_bad_rsp:
+    mov rbx, rsp
+    mov rsp, 0xDEADBEEFCAFE0000
+    mov rax, 999
+    xor edi, edi
+    syscall
+    mov rsp, rbx
+    cmp rax, -6
+    jne .Ls4_adv_fail
+    mov qword ptr [r13], 1
+    jmp .Ls4_adv_exit
+.Ls4_adv_bad_rip:
+    mov rax, 0xDEADBEEFCAFE0000
+    jmp rax
+.Ls4_adv_nonpico_reg:
+    mov rax, 11
+    mov rdi, 0x0000008000000000
+    mov rsi, r13
+    xor edx, edx
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    call r15
+    cmp rax, -3
+    jne .Ls4_adv_fail
+    mov qword ptr [r13], 1
+    jmp .Ls4_adv_exit
+.Ls4_adv_revoked_tf:
+    mov rax, 11
+    mov rdi, 0x0000008000000000
+    mov rsi, r14
+    xor edx, edx
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    call r15
+    test rax, rax
+    jnz .Ls4_adv_fail
+    mov rax, 8
+    xor edi, edi
+    call r15
+    mov rax, 42
+    syscall
+    cmp rax, -7
+    jne .Ls4_adv_fail
+    mov qword ptr [r13], 1
+    jmp .Ls4_adv_exit
+.Ls4_adv_fail:
+    mov eax, 0xDEAD0004
+    mov qword ptr [r13], rax
+.Ls4_adv_exit:
+    mov rax, 8
+    mov rdi, 0xBA5A1708E8170001
+    call r15
+    ud2
+BasaltStage4AdvCodeEnd:
+
+.global AsmGetStage4AdvCodeStart
+AsmGetStage4AdvCodeStart:
+    lea rax, [rip + BasaltStage4AdvCodeStart]
+    ret
+
+.global AsmGetStage4AdvCodeEnd
+AsmGetStage4AdvCodeEnd:
+    lea rax, [rip + BasaltStage4AdvCodeEnd]
     ret
 
 .global AsmQemuExit

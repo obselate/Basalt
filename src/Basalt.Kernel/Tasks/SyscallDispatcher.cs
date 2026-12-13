@@ -223,11 +223,29 @@ namespace Basalt.Kernel.Tasks
 
             if (frame->UserRip != TaskManager.TrampolineReturnRip)
             {
+                if ((caller->Flags & TaskFlags.PicoProcess) != 0)
+                {
+                    fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+                    {
+                        SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                        PicoTrap.TryReflectSyscall(
+                            caller->Flags,
+                            caller->Pml4Physical,
+                            thread->PicoTrapHandlerRip,
+                            thread->PicoTrapFrameVaddr,
+                            frame);
+                        IrqSpinLock.Release(vlk, vTok);
+                    }
+                    UnwindIfTaskStoppedOrFrozen(caller, thread, frame);
+                    return;
+                }
                 frame->ReturnStatus = (long)KernelStatus.InvalidSyscallOrigin;
                 return;
             }
 
-            if (frame->UserRip >= PageTables.UserVirtMax || frame->UserRsp >= PageTables.UserVirtMax)
+            if (frame->UserRip >= PageTables.UserVirtMax ||
+                frame->UserRsp < PageTables.UserVirtMin ||
+                frame->UserRsp >= PageTables.UserVirtMax)
             {
                 frame->ReturnStatus = (long)KernelStatus.InvalidArgument;
                 return;
@@ -354,6 +372,18 @@ namespace Basalt.Kernel.Tasks
                         frame->Arg0,
                         frame->Arg1,
                         out frame->OutValue0);
+                    break;
+
+                case 11:
+                    frame->ReturnStatus = (long)ThreadManager.RegisterPicoTrap(
+                        caller,
+                        thread,
+                        frame->Arg0,
+                        frame->Arg1,
+                        frame->Arg2,
+                        frame->Arg3,
+                        frame->Arg4,
+                        frame->Arg5);
                     break;
 
                 default:

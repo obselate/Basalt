@@ -3,15 +3,18 @@ using System.IO;
 
 namespace Basalt.ImageBuilder
 {
-    /// <summary>Compiles Ring-3 G# NativeAOT SIP projects (Supervisor and RingBench) into standalone /Brepro PE32+ binaries.</summary>
+    /// <summary>Compiles Ring-3 G# NativeAOT SIP projects and unmodified Stage 4 ELF64/PE32+ guest binaries deterministically.</summary>
     internal static class SipImageCompiler
     {
-        /// <summary>Builds the ZeroCore System.Runtime facades and compiles SUPERVISOR.EXE and RINGBENCH.EXE via ilc 11.0.0 and lld-link.</summary>
+        /// <summary>Builds ZeroCore facades, SUPERVISOR.EXE, RINGBENCH.EXE, PICOHOST.EXE, GUESTELF.ELF, and GUESTPE.EXE.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="ilcPath">Resolved path to the ilc 11.0.0 compiler executable.</param>
         /// <param name="objDir">Intermediate native object output directory.</param>
         /// <param name="supervisorOutExe">Destination PE32+ path for SUPERVISOR.EXE.</param>
         /// <param name="ringBenchOutExe">Destination PE32+ path for RINGBENCH.EXE.</param>
+        /// <param name="picoHostOutExe">Destination PE32+ path for PICOHOST.EXE.</param>
+        /// <param name="guestElfOut">Destination static ELF64 path for GUESTELF.ELF.</param>
+        /// <param name="guestPeOut">Destination PE32+ path for GUESTPE.EXE.</param>
         /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
         /// <param name="runProcess">Process runner callback.</param>
         internal static void BuildAllSips(
@@ -20,6 +23,9 @@ namespace Basalt.ImageBuilder
             string objDir,
             string supervisorOutExe,
             string ringBenchOutExe,
+            string picoHostOutExe,
+            string guestElfOut,
+            string guestPeOut,
             bool noIncremental,
             Action<string, string[], string> runProcess)
         {
@@ -27,11 +33,13 @@ namespace Basalt.ImageBuilder
             string sysInteropProj = Path.Combine(repoRoot, "user", "Interop", "Basalt.ZeroCore.InteropServices", "Basalt.ZeroCore.InteropServices.csproj");
             string supProj = Path.Combine(repoRoot, "user", "Basalt.Sip.Supervisor", "Basalt.Sip.Supervisor.gsproj");
             string benchProj = Path.Combine(repoRoot, "user", "Basalt.Sip.RingBench", "Basalt.Sip.RingBench.gsproj");
+            string picoProj = Path.Combine(repoRoot, "user", "Basalt.Sip.PicoHost", "Basalt.Sip.PicoHost.gsproj");
 
             BuildDotnetProject(sysRuntimeProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(sysInteropProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(supProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(benchProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(picoProj, repoRoot, noIncremental, runProcess);
 
             string zeroCoreDll = Path.Combine(repoRoot, "src", "Basalt.ZeroCore", "bin", "Release", "net11.0", "Basalt.ZeroCore.dll");
             string sysRuntimeDll = Path.Combine(repoRoot, "user", "Interop", "Basalt.ZeroCore.SystemRuntime", "bin", "Release", "net11.0", "System.Runtime.dll");
@@ -57,6 +65,16 @@ namespace Basalt.ImageBuilder
                 "-o", benchWorkerObj
             ], repoRoot);
 
+            string picoTrapAsm = Path.Combine(repoRoot, "user", "Basalt.Sip.PicoHost", "pico_trap.S");
+            string picoTrapObj = Path.Combine(objDir, "pico_trap.obj");
+            runProcess("clang", [
+                "--target=x86_64-pc-windows-msvc",
+                "-Werror",
+                "-x", "assembler",
+                "-c", picoTrapAsm,
+                "-o", picoTrapObj
+            ], repoRoot);
+
             string supDll = Path.Combine(repoRoot, "user", "Basalt.Sip.Supervisor", "bin", "Release", "net11.0", "Basalt.Sip.Supervisor.dll");
             string supObj = Path.Combine(objDir, "Basalt.Sip.Supervisor.obj");
             CompileAndLinkSip(
@@ -68,6 +86,7 @@ namespace Basalt.ImageBuilder
                 sysInteropDll,
                 supObj,
                 [supObj, sipAbiObj],
+                "0x140000000",
                 supervisorOutExe,
                 runProcess);
 
@@ -82,8 +101,91 @@ namespace Basalt.ImageBuilder
                 sysInteropDll,
                 benchObj,
                 [benchObj, sipAbiObj, benchWorkerObj],
+                "0x140000000",
                 ringBenchOutExe,
                 runProcess);
+
+            string picoDll = Path.Combine(repoRoot, "user", "Basalt.Sip.PicoHost", "bin", "Release", "net11.0", "Basalt.Sip.PicoHost.dll");
+            string picoObj = Path.Combine(objDir, "Basalt.Sip.PicoHost.obj");
+            CompileAndLinkSip(
+                repoRoot,
+                ilcPath,
+                picoDll,
+                zeroCoreDll,
+                sysRuntimeDll,
+                sysInteropDll,
+                picoObj,
+                [picoObj, sipAbiObj, picoTrapObj],
+                "0x7000000000",
+                picoHostOutExe,
+                runProcess);
+
+            BuildGuestBinaries(repoRoot, objDir, guestElfOut, guestPeOut, runProcess);
+        }
+
+        /// <summary>Assembles and links unmodified static Linux ELF64 and Windows PE32+ Stage 4 guest test binaries.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="objDir">Intermediate native object directory.</param>
+        /// <param name="guestElfOut">Destination static ELF64 path.</param>
+        /// <param name="guestPeOut">Destination PE32+ executable path.</param>
+        /// <param name="runProcess">Process runner callback.</param>
+        private static void BuildGuestBinaries(
+            string repoRoot,
+            string objDir,
+            string guestElfOut,
+            string guestPeOut,
+            Action<string, string[], string> runProcess)
+        {
+            string? elfDir = Path.GetDirectoryName(guestElfOut);
+            if (!string.IsNullOrEmpty(elfDir))
+            {
+                Directory.CreateDirectory(elfDir);
+            }
+            string? peDir = Path.GetDirectoryName(guestPeOut);
+            if (!string.IsNullOrEmpty(peDir))
+            {
+                Directory.CreateDirectory(peDir);
+            }
+
+            string elfAsm = Path.Combine(repoRoot, "user", "Guests", "guest_elf.S");
+            string elfObj = Path.Combine(objDir, "guest_elf.o");
+            runProcess("clang", [
+                "--target=x86_64-unknown-linux-gnu",
+                "-Werror",
+                "-x", "assembler",
+                "-c", elfAsm,
+                "-o", elfObj
+            ], repoRoot);
+            runProcess("ld.lld", [
+                "-static",
+                "--build-id=none",
+                "-z", "max-page-size=0x1000",
+                "-z", "separate-code",
+                "--image-base=0x400000",
+                "-e", "_start",
+                elfObj,
+                "-o", guestElfOut
+            ], repoRoot);
+
+            string peAsm = Path.Combine(repoRoot, "user", "Guests", "guest_pe.S");
+            string peObj = Path.Combine(objDir, "guest_pe.obj");
+            runProcess("clang", [
+                "--target=x86_64-pc-windows-msvc",
+                "-Werror",
+                "-x", "assembler",
+                "-c", peAsm,
+                "-o", peObj
+            ], repoRoot);
+            runProcess("lld-link", [
+                peObj,
+                $"/out:{guestPeOut}",
+                "/subsystem:console",
+                "/entry:WinGuestEntry",
+                "/nodefaultlib",
+                "/base:0x140000000",
+                "/Brepro",
+                "/WX"
+            ], repoRoot);
         }
 
         /// <summary>Invokes dotnet build in Release mode for one managed or G# SIP project.</summary>
@@ -103,7 +205,7 @@ namespace Basalt.ImageBuilder
             runProcess("dotnet", args, repoRoot);
         }
 
-        /// <summary>Compiles one G# SIP assembly via ilc 11.0.0 and links it into a deterministic W^X PE32+ executable at 0x140000000.</summary>
+        /// <summary>Compiles one G# SIP assembly via ilc 11.0.0 and links it into a deterministic W^X PE32+ executable at <paramref name="imageBaseHex"/>.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="ilcPath">Resolved ilc executable path.</param>
         /// <param name="sipDll">Compiled G# SIP assembly path.</param>
@@ -112,6 +214,7 @@ namespace Basalt.ImageBuilder
         /// <param name="sysInteropDll">Path to System.Runtime.InteropServices type-forwarder facade.</param>
         /// <param name="outObj">Destination COFF object file path.</param>
         /// <param name="linkObjects">Ordered COFF object files passed to lld-link.</param>
+        /// <param name="imageBaseHex">Preferred 64-bit PE32+ base address string passed to /base:.</param>
         /// <param name="outExe">Destination PE32+ executable path.</param>
         /// <param name="runProcess">Process runner callback.</param>
         private static void CompileAndLinkSip(
@@ -123,6 +226,7 @@ namespace Basalt.ImageBuilder
             string sysInteropDll,
             string outObj,
             string[] linkObjects,
+            string imageBaseHex,
             string outExe,
             Action<string, string[], string> runProcess)
         {
@@ -161,7 +265,7 @@ namespace Basalt.ImageBuilder
             linkArgs[linkObjects.Length + 1] = "/subsystem:efi_application";
             linkArgs[linkObjects.Length + 2] = "/entry:SipStart";
             linkArgs[linkObjects.Length + 3] = "/nodefaultlib";
-            linkArgs[linkObjects.Length + 4] = "/base:0x140000000";
+            linkArgs[linkObjects.Length + 4] = $"/base:{imageBaseHex}";
             linkArgs[linkObjects.Length + 5] = "/Brepro";
             linkArgs[linkObjects.Length + 6] = "/WX";
 

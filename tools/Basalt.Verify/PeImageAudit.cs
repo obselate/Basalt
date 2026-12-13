@@ -38,8 +38,14 @@ namespace Basalt.Verify
             string hash1 = ProcessRunner.ComputeSha256(bootEfi);
             string supExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "SUPERVISOR.EXE");
             string benchExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "RINGBENCH.EXE");
+            string picoExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "PICOHOST.EXE");
+            string elfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTELF.ELF");
+            string peBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTPE.EXE");
             string supHash1 = ProcessRunner.ComputeSha256(supExe);
             string benchHash1 = ProcessRunner.ComputeSha256(benchExe);
+            string picoHash1 = ProcessRunner.ComputeSha256(picoExe);
+            string elfHash1 = ProcessRunner.ComputeSha256(elfBin);
+            string peHash1 = ProcessRunner.ComputeSha256(peBin);
 
             ProcessRunner.RunChecked("dotnet", [
                 imageBuilderDll,
@@ -49,8 +55,14 @@ namespace Basalt.Verify
             string hash2 = ProcessRunner.ComputeSha256(reproEfi);
             string supRepro = Path.Combine(repoRoot, "artifacts", "obj", "SUPERVISOR.repro.EXE");
             string benchRepro = Path.Combine(repoRoot, "artifacts", "obj", "RINGBENCH.repro.EXE");
+            string picoRepro = Path.Combine(repoRoot, "artifacts", "obj", "PICOHOST.repro.EXE");
+            string elfRepro = Path.Combine(repoRoot, "artifacts", "obj", "GUESTELF.repro.ELF");
+            string peRepro = Path.Combine(repoRoot, "artifacts", "obj", "GUESTPE.repro.EXE");
             string supHash2 = ProcessRunner.ComputeSha256(supRepro);
             string benchHash2 = ProcessRunner.ComputeSha256(benchRepro);
+            string picoHash2 = ProcessRunner.ComputeSha256(picoRepro);
+            string elfHash2 = ProcessRunner.ComputeSha256(elfRepro);
+            string peHash2 = ProcessRunner.ComputeSha256(peRepro);
 
             if (!string.Equals(hash1, hash2, StringComparison.Ordinal))
             {
@@ -64,8 +76,20 @@ namespace Basalt.Verify
             {
                 throw new InvalidOperationException($"Reproducible /Brepro RINGBENCH.EXE mismatch: {benchHash1} != {benchHash2}");
             }
+            if (!string.Equals(picoHash1, picoHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro PICOHOST.EXE mismatch: {picoHash1} != {picoHash2}");
+            }
+            if (!string.Equals(elfHash1, elfHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible GUESTELF.ELF mismatch: {elfHash1} != {elfHash2}");
+            }
+            if (!string.Equals(peHash1, peHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro GUESTPE.EXE mismatch: {peHash1} != {peHash2}");
+            }
 
-            Console.WriteLine($"[VERIFY] Reproducible /Brepro builds ok (boot={hash1.Substring(0, 16)} sup={supHash1.Substring(0, 16)} bench={benchHash1.Substring(0, 16)})");
+            Console.WriteLine($"[VERIFY] Reproducible /Brepro builds ok (boot={hash1.Substring(0, 12)} sup={supHash1.Substring(0, 12)} bench={benchHash1.Substring(0, 12)} pico={picoHash1.Substring(0, 12)} elf={elfHash1.Substring(0, 12)} pe={peHash1.Substring(0, 12)})");
             return hash1;
         }
 
@@ -120,6 +144,64 @@ namespace Basalt.Verify
                 }
             }
             Console.WriteLine($"[VERIFY] PE32+ W^X ok ({fileName}: {sectionCount} sections, align={sectionAlign}, size={bytes.Length} bytes)");
+        }
+
+        /// <summary>Statically verifies static x86_64 ELF64 headers, 4 KiB PT_LOAD alignment, strict W^X, and size budget.</summary>
+        /// <param name="elfPath">Path to an ELF64 guest binary.</param>
+        /// <param name="maxBytes">Maximum permitted binary size in bytes.</param>
+        internal static void VerifyElf64WxAndSize(string elfPath, int maxBytes)
+        {
+            string fileName = Path.GetFileName(elfPath);
+            byte[] bytes = File.ReadAllBytes(elfPath);
+            if (bytes.Length < 64 || bytes.Length > maxBytes)
+            {
+                throw new InvalidOperationException($"{fileName} size {bytes.Length} out of range (64..{maxBytes})");
+            }
+            if (BitConverter.ToUInt32(bytes, 0) != 0x464C457Fu || bytes[4] != 2 || bytes[5] != 1)
+            {
+                throw new InvalidOperationException($"{fileName} is not a little-endian ELF64 binary");
+            }
+            ushort elfType = BitConverter.ToUInt16(bytes, 16);
+            ushort elfMachine = BitConverter.ToUInt16(bytes, 18);
+            if (elfType != 2 || elfMachine != 62)
+            {
+                throw new InvalidOperationException($"{fileName} unexpected ELF64 type={elfType} machine={elfMachine}");
+            }
+            ulong phOff = BitConverter.ToUInt64(bytes, 32);
+            ushort phEntSize = BitConverter.ToUInt16(bytes, 54);
+            ushort phNum = BitConverter.ToUInt16(bytes, 56);
+            if (phEntSize < 56 || phNum == 0 || phOff + ((ulong)phEntSize * phNum) > (ulong)bytes.Length)
+            {
+                throw new InvalidOperationException($"{fileName} invalid ELF64 program header table");
+            }
+
+            int loadCount = 0;
+            for (int i = 0; i < phNum; i++)
+            {
+                int off = (int)phOff + (i * phEntSize);
+                uint pType = BitConverter.ToUInt32(bytes, off);
+                if (pType != 1u)
+                {
+                    continue;
+                }
+                uint pFlags = BitConverter.ToUInt32(bytes, off + 4);
+                ulong pAlign = BitConverter.ToUInt64(bytes, off + 48);
+                if ((pFlags & 3u) == 3u)
+                {
+                    throw new InvalidOperationException($"{fileName} ELF64 PT_LOAD segment {i} violates W^X (PF_W | PF_X)");
+                }
+                if (pAlign < 4096UL)
+                {
+                    throw new InvalidOperationException($"{fileName} ELF64 PT_LOAD segment {i} p_align {pAlign} < 4096");
+                }
+                loadCount++;
+            }
+            if (loadCount == 0)
+            {
+                throw new InvalidOperationException($"{fileName} contains zero ELF64 PT_LOAD segments");
+            }
+
+            Console.WriteLine($"[VERIFY] ELF64 W^X ok ({fileName}: {loadCount} PT_LOAD segments, size={bytes.Length} bytes)");
         }
 
         /// <summary>Disassembles the Ring-0 NativeAOT object and requires zero YMM, ZMM, or XMM6..XMM15 register instructions.</summary>
