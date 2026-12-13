@@ -1,33 +1,81 @@
 using System.Runtime.InteropServices;
-using Basalt.Kernel.Arch.X86_64;
-using Basalt.Kernel.Uefi;
+using Basalt.Kernel.Platform;
 
 namespace Basalt.Kernel.Memory
 {
+    /// <summary>Fixed 512 KiB bitmap storage tracking up to 4,194,304 physical 4 KiB frames (16 GiB RAM).</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct FrameBitmap512KiB
     {
+        /// <summary>65,536 64-bit bitmap words where bit 1 indicates a free 4 KiB frame.</summary>
         internal fixed ulong Words[65536];
     }
 
+    /// <summary>Manages physical 4 KiB and 2 MiB frames with deterministic zero-on-allocate semantics.</summary>
     internal static unsafe class PhysicalAllocator
     {
-        private const ulong Page4K = 0x1000UL;
-        private const ulong Page2M = 0x20_0000UL;
-        private const ulong MaxManagedFrames = 65536UL * 64UL;
-        private const ulong MinUsablePhys = 0x20_0000UL;
+        /// <summary>Standard 4 KiB page size in bytes.</summary>
+        internal const ulong Page4K = 0x1000UL;
 
+        /// <summary>Huge 2 MiB page size in bytes.</summary>
+        internal const ulong Page2M = 0x20_0000UL;
+
+        /// <summary>Maximum number of 4 KiB physical frames tracked by <see cref="FreeBitmap"/>.</summary>
+        internal const ulong MaxManagedFrames = 65536UL * 64UL;
+
+        /// <summary>Lowest physical address eligible for dynamic allocation (2 MiB).</summary>
+        internal const ulong MinUsablePhys = 0x20_0000UL;
+
+        /// <summary>Static frame availability bitmap.</summary>
         internal static FrameBitmap512KiB FreeBitmap;
+
+        /// <summary>Current count of free 4 KiB frames.</summary>
         internal static ulong FreeFrameCount;
+
+        /// <summary>Total count of usable 4 KiB frames registered at initialization.</summary>
         internal static ulong TotalFrameCount;
+
+        /// <summary>Highest observed physical byte address across firmware regions.</summary>
         internal static ulong MaxPhysicalAddress;
 
+        /// <summary>Translates a physical address to its active virtual address through <see cref="KernelPlatform"/>.</summary>
+        /// <param name="phys">The physical byte address.</param>
+        /// <returns>The accessible virtual byte address.</returns>
         internal static ulong PhysToVirt(ulong phys)
         {
-            return PageTables.IsActive ? (PageTables.HigherHalfBase + phys) : phys;
+            return KernelPlatform.PhysToVirt(phys);
         }
 
-        private static void MarkRangeFree(ulong* words, ulong startPhys, ulong endPhys)
+        /// <summary>Clears the entire bitmap and resets frame accounting counters.</summary>
+        /// <param name="initialMaxPhysicalAddress">Initial upper bound for <see cref="MaxPhysicalAddress"/>.</param>
+        internal static void ResetEmpty(ulong initialMaxPhysicalAddress)
+        {
+            FreeFrameCount = 0;
+            TotalFrameCount = 0;
+            MaxPhysicalAddress = initialMaxPhysicalAddress;
+            fixed (FrameBitmap512KiB* bmp = &FreeBitmap)
+            {
+                ulong* words = bmp->Words;
+                for (int i = 0; i < 65536; i++)
+                {
+                    words[i] = 0;
+                }
+            }
+        }
+
+        /// <summary>Initializes the allocator directly from a contiguous physical range for deterministic testing.</summary>
+        /// <param name="startPhys">Inclusive start physical address.</param>
+        /// <param name="endPhys">Exclusive end physical address.</param>
+        internal static void InitializeFromRange(ulong startPhys, ulong endPhys)
+        {
+            ResetEmpty(endPhys);
+            MarkRangeFree(startPhys, endPhys);
+        }
+
+        /// <summary>Marks a physical byte range as usable and free, updating both free and total frame counts.</summary>
+        /// <param name="startPhys">Inclusive start physical address.</param>
+        /// <param name="endPhys">Exclusive end physical address.</param>
+        internal static void MarkRangeFree(ulong startPhys, ulong endPhys)
         {
             ulong startFrame = (startPhys + Page4K - 1) >> 12;
             ulong endFrame = endPhys >> 12;
@@ -39,20 +87,27 @@ namespace Basalt.Kernel.Memory
             {
                 endFrame = MaxManagedFrames;
             }
-            for (ulong f = startFrame; f < endFrame; f++)
+            fixed (FrameBitmap512KiB* bmp = &FreeBitmap)
             {
-                ulong wordIdx = f >> 6;
-                ulong bit = 1UL << (int)(f & 63UL);
-                if ((words[wordIdx] & bit) == 0)
+                ulong* words = bmp->Words;
+                for (ulong f = startFrame; f < endFrame; f++)
                 {
-                    words[wordIdx] |= bit;
-                    FreeFrameCount++;
-                    TotalFrameCount++;
+                    ulong wordIdx = f >> 6;
+                    ulong bit = 1UL << (int)(f & 63UL);
+                    if ((words[wordIdx] & bit) == 0)
+                    {
+                        words[wordIdx] |= bit;
+                        FreeFrameCount++;
+                        TotalFrameCount++;
+                    }
                 }
             }
         }
 
-        private static void MarkRangeReserved(ulong* words, ulong startPhys, ulong endPhys)
+        /// <summary>Marks a physical byte range as permanently reserved, removing any previously free bits.</summary>
+        /// <param name="startPhys">Inclusive start physical address.</param>
+        /// <param name="endPhys">Exclusive end physical address.</param>
+        internal static void MarkRangeReserved(ulong startPhys, ulong endPhys)
         {
             ulong startFrame = startPhys >> 12;
             ulong endFrame = (endPhys + Page4K - 1) >> 12;
@@ -60,83 +115,49 @@ namespace Basalt.Kernel.Memory
             {
                 endFrame = MaxManagedFrames;
             }
-            for (ulong f = startFrame; f < endFrame; f++)
+            fixed (FrameBitmap512KiB* bmp = &FreeBitmap)
             {
-                ulong wordIdx = f >> 6;
-                ulong bit = 1UL << (int)(f & 63UL);
-                if ((words[wordIdx] & bit) != 0)
+                ulong* words = bmp->Words;
+                for (ulong f = startFrame; f < endFrame; f++)
                 {
-                    words[wordIdx] &= ~bit;
-                    FreeFrameCount--;
-                    TotalFrameCount--;
+                    ulong wordIdx = f >> 6;
+                    ulong bit = 1UL << (int)(f & 63UL);
+                    if ((words[wordIdx] & bit) != 0)
+                    {
+                        words[wordIdx] &= ~bit;
+                        FreeFrameCount--;
+                        TotalFrameCount--;
+                    }
                 }
             }
         }
 
-        internal static bool Initialize(byte* memMapBuffer, nuint memMapSize, nuint descriptorSize)
+        /// <summary>Computes the exact population count of all free bits currently set in <see cref="FreeBitmap"/>.</summary>
+        /// <returns>The total number of free 4 KiB frames represented in the bitmap.</returns>
+        internal static ulong CountBitmapFreeFrames()
         {
-            FreeFrameCount = 0;
-            TotalFrameCount = 0;
-            MaxPhysicalAddress = 0x1_0000_0000UL;
-
-            ulong imageBase = CpuNative.GetImageBase();
-            uint peOffset = *(uint*)(imageBase + 0x3C);
-            byte* peHeader = (byte*)(imageBase + peOffset);
-            uint sizeOfImage = *(uint*)(peHeader + 24 + 56);
-            ulong imageEnd = (imageBase + sizeOfImage + Page4K - 1) & ~(Page4K - 1);
-            ulong currentRsp = CpuNative.ReadRsp();
-
+            ulong total = 0;
             fixed (FrameBitmap512KiB* bmp = &FreeBitmap)
             {
                 ulong* words = bmp->Words;
                 for (int i = 0; i < 65536; i++)
                 {
-                    words[i] = 0;
-                }
-
-                nuint descCount = memMapSize / descriptorSize;
-                for (nuint i = 0; i < descCount; i++)
-                {
-                    EfiMemoryDescriptor* desc = (EfiMemoryDescriptor*)(memMapBuffer + (i * descriptorSize));
-                    ulong regionStart = desc->PhysicalStart;
-                    ulong regionEnd = regionStart + (desc->NumberOfPages * Page4K);
-                    if (regionEnd > MaxPhysicalAddress)
+                    ulong v = words[i];
+                    if (v == 0)
                     {
-                        MaxPhysicalAddress = regionEnd;
+                        continue;
                     }
-                    if (desc->Type == 7)
-                    {
-                        MarkRangeFree(words, regionStart, regionEnd);
-                    }
-                }
-
-                MarkRangeReserved(words, 0, MinUsablePhys);
-                MarkRangeReserved(words, imageBase, imageEnd);
-                ulong stackLow = currentRsp > 0x2_0000UL ? (currentRsp - 0x2_0000UL) : 0;
-                MarkRangeReserved(words, stackLow, currentRsp + 0x2_0000UL);
-                if (GopConsole.FrameBufferBase != 0 && GopConsole.FrameBufferSize != 0)
-                {
-                    ulong fbEnd = GopConsole.FrameBufferBase + GopConsole.FrameBufferSize;
-                    if (fbEnd > MaxPhysicalAddress)
-                    {
-                        MaxPhysicalAddress = fbEnd;
-                    }
-                    MarkRangeReserved(words, GopConsole.FrameBufferBase, fbEnd);
+                    v -= (v >> 1) & 0x5555_5555_5555_5555UL;
+                    v = (v & 0x3333_3333_3333_3333UL) + ((v >> 2) & 0x3333_3333_3333_3333UL);
+                    v = (v + (v >> 4)) & 0x0F0F_0F0F_0F0F_0F0FUL;
+                    total += (v * 0x0101_0101_0101_0101UL) >> 56;
                 }
             }
-
-            if (FreeFrameCount < 1024)
-            {
-                SerialCom1.WriteLine("[FAIL] Insufficient physical frames");
-                return false;
-            }
-
-            SerialCom1.Write("[BASALT] Physical allocator active (free=");
-            SerialCom1.WriteDec(FreeFrameCount);
-            SerialCom1.WriteLine(" frames)");
-            return true;
+            return total;
         }
 
+        /// <summary>Allocates and zero-fills a single 4 KiB physical frame.</summary>
+        /// <returns>The 4 KiB-aligned physical address, or 0 if out of memory.</returns>
         internal static ulong AllocZeroFrame4K()
         {
             fixed (FrameBitmap512KiB* bmp = &FreeBitmap)
@@ -170,6 +191,8 @@ namespace Basalt.Kernel.Memory
             return 0;
         }
 
+        /// <summary>Returns a previously allocated 4 KiB physical frame to the free bitmap.</summary>
+        /// <param name="phys">The 4 KiB-aligned physical address to release.</param>
         internal static void FreeFrame4K(ulong phys)
         {
             if ((phys & (Page4K - 1)) != 0)
@@ -194,6 +217,8 @@ namespace Basalt.Kernel.Memory
             }
         }
 
+        /// <summary>Allocates and zero-fills a 2 MiB-aligned contiguous physical block (512 frames).</summary>
+        /// <returns>The 2 MiB-aligned physical address, or 0 if no contiguous 2 MiB block is available.</returns>
         internal static ulong AllocZeroFrame2M()
         {
             fixed (FrameBitmap512KiB* bmp = &FreeBitmap)
@@ -231,6 +256,8 @@ namespace Basalt.Kernel.Memory
             return 0;
         }
 
+        /// <summary>Returns a 2 MiB-aligned contiguous block to the free bitmap safely without double-counting.</summary>
+        /// <param name="phys">The 2 MiB-aligned physical address to release.</param>
         internal static void FreeFrame2M(ulong phys)
         {
             if ((phys & (Page2M - 1)) != 0)
@@ -248,9 +275,18 @@ namespace Basalt.Kernel.Memory
                 ulong startWord = startFrame >> 6;
                 for (ulong k = 0; k < 8; k++)
                 {
-                    words[startWord + k] = 0xFFFF_FFFF_FFFF_FFFFUL;
+                    ulong prev = words[startWord + k];
+                    ulong cleared = ~prev;
+                    if (cleared != 0)
+                    {
+                        words[startWord + k] = 0xFFFF_FFFF_FFFF_FFFFUL;
+                        ulong v = cleared;
+                        v -= (v >> 1) & 0x5555_5555_5555_5555UL;
+                        v = (v & 0x3333_3333_3333_3333UL) + ((v >> 2) & 0x3333_3333_3333_3333UL);
+                        v = (v + (v >> 4)) & 0x0F0F_0F0F_0F0F_0F0FUL;
+                        FreeFrameCount += (v * 0x0101_0101_0101_0101UL) >> 56;
+                    }
                 }
-                FreeFrameCount += 512UL;
             }
         }
     }

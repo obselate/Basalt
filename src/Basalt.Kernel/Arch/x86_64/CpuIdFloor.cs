@@ -2,14 +2,26 @@ using Basalt.Kernel.Uefi;
 
 namespace Basalt.Kernel.Arch.X86_64
 {
+    /// <summary>Verifies the mandatory 2020+ x86_64 CPUID hardware baseline and ACPI 2.0+ RSDP presence.</summary>
     internal static unsafe class CpuIdFloor
     {
+        /// <summary>Indicates whether the processor advertises Process Context Identifiers (PCID).</summary>
         internal static bool HasPcid;
+
+        /// <summary>Indicates whether the processor advertises the INVPCID instruction.</summary>
         internal static bool HasInvpcid;
+
+        /// <summary>Indicates whether the processor advertises x2APIC support.</summary>
         internal static bool HasX2Apic;
+
+        /// <summary>Indicates whether the processor advertises APIC TSC-deadline timer support.</summary>
         internal static bool HasTscDeadline;
+
+        /// <summary>Physical address of the verified ACPI 2.0+ RSDP structure.</summary>
         internal static ulong RsdpPhysicalAddress;
 
+        /// <summary>Probes CPUID leaves 0x1, 0x7, and 0x80000001 to enforce the mandatory x86-64-v3 security and ISA floor.</summary>
+        /// <returns>True if all mandatory ISA and hardening features are present.</returns>
         internal static bool VerifyCpuIdFloor()
         {
             uint* regs = stackalloc uint[4];
@@ -18,6 +30,8 @@ namespace Basalt.Kernel.Arch.X86_64
             uint maxBasicLeaf = regs[0];
             if (maxBasicLeaf < 7)
             {
+                Telemetry.Begin("stage1", "cpuid_floor", "fail");
+                Telemetry.End();
                 SerialCom1.WriteLine("[FAIL] CPUID max leaf < 7");
                 return false;
             }
@@ -26,6 +40,8 @@ namespace Basalt.Kernel.Arch.X86_64
             uint maxExtLeaf = regs[0];
             if (maxExtLeaf < 0x80000001)
             {
+                Telemetry.Begin("stage1", "cpuid_floor", "fail");
+                Telemetry.End();
                 SerialCom1.WriteLine("[FAIL] CPUID max ext leaf < 0x80000001");
                 return false;
             }
@@ -68,9 +84,18 @@ namespace Basalt.Kernel.Arch.X86_64
                 !hasFsGsBase || !hasBmi1 || !hasAvx2 || !hasSmep || !hasBmi2 || !hasSmap ||
                 !hasUmip || !hasLzcnt || !hasNx)
             {
+                Telemetry.Begin("stage1", "cpuid_floor", "fail");
+                Telemetry.End();
                 SerialCom1.WriteLine("[FAIL] Mandatory 2020+ x86_64 CPUID floor unmet");
                 return false;
             }
+
+            Telemetry.Begin("stage1", "cpuid_floor", "pass");
+            Telemetry.FieldDec("pcid", HasPcid ? 1UL : 0UL);
+            Telemetry.FieldDec("invpcid", HasInvpcid ? 1UL : 0UL);
+            Telemetry.FieldDec("x2apic", HasX2Apic ? 1UL : 0UL);
+            Telemetry.FieldDec("tscdl", HasTscDeadline ? 1UL : 0UL);
+            Telemetry.End();
 
             SerialCom1.Write("[BASALT] CPUID floor verified (pcid=");
             SerialCom1.WriteDec(HasPcid ? 1UL : 0UL);
@@ -82,6 +107,9 @@ namespace Basalt.Kernel.Arch.X86_64
             return true;
         }
 
+        /// <summary>Locates and validates the ACPI 2.0+ RSDP pointer inside the UEFI configuration table array.</summary>
+        /// <param name="systemTable">Pointer to the UEFI system table.</param>
+        /// <returns>True when a valid Revision 2+ RSDP is found.</returns>
         internal static bool VerifyAcpiRsdp(EfiSystemTable* systemTable)
         {
             EfiGuid target = EfiGuids.Acpi20Table;
@@ -96,6 +124,10 @@ namespace Basalt.Kernel.Arch.X86_64
                     if (rsdp != null && rsdp->Signature == 0x2052545020445352UL && rsdp->Revision >= 2)
                     {
                         RsdpPhysicalAddress = (ulong)rsdp;
+                        Telemetry.Begin("stage1", "acpi_rsdp", "pass");
+                        Telemetry.FieldHex("rsdp", RsdpPhysicalAddress);
+                        Telemetry.End();
+
                         SerialCom1.Write("[BASALT] ACPI 2.0+ RSDP verified at ");
                         SerialCom1.WriteHex(RsdpPhysicalAddress);
                         SerialCom1.WriteLine("");
@@ -104,6 +136,8 @@ namespace Basalt.Kernel.Arch.X86_64
                 }
             }
 
+            Telemetry.Begin("stage1", "acpi_rsdp", "fail");
+            Telemetry.End();
             SerialCom1.WriteLine("[FAIL] ACPI 2.0+ RSDP missing");
             return false;
         }

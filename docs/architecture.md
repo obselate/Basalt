@@ -1,6 +1,6 @@
 # Basalt OS Architecture
 
-A capability-based hybrid microkernel operating system modeled on Dave Cutler's modular Windows NT 3.1 architecture and Microsoft Research's Singularity, Midori, and Drawbridge designs. The entire native system compiles to standalone machine code via `.NET NativeAOT` (`C#` in ring 0, `G#` across user space) and exposes **Vulkan** as its sole graphics and compute ABI. Every hardware driver, filesystem, compositor, and foreign OS personality runs in Ring 3 over zero-copy shared-memory rings, allowing native `.NET` software and unmodified 64-bit Windows, Linux, and Android applications to execute side by side on bare metal.
+A capability-based hybrid microkernel operating system modeled on Dave Cutler's modular Windows NT 3.1 architecture and Microsoft Research's Singularity, Midori, and Drawbridge designs. The entire native system compiles to standalone machine code via `.NET 11 NativeAOT` (`C# 15` in Ring 0, `G#` across user space) and exposes **Vulkan** as its sole graphics and compute ABI. Every hardware driver, filesystem, compositor, and foreign OS personality runs in Ring 3 over zero-copy shared-memory rings, allowing native `.NET` software and unmodified 64-bit Windows, Linux, and Android applications to execute side by side on bare metal.
 
 ```gsharp
 struct FrameSubmit {
@@ -39,9 +39,9 @@ flowchart TD
         GpuDrv["Ring-3 GPU Driver Process (amdgpu + RADV, nvidia-open + GSP, Intel xe + ANV)"]
     end
 
-    ABI["Capability Kernel ABI (~15 Calls), Zero-Copy VMO Rings, Hardware Timeline Fences"]
-    Kernel["Ring-0 Microkernel (C# stdlib:zero, ~5k LoC): CR3 Page Tables, IOMMU Grants, NTSYNC Wait Sets, Syscall Trap Bounce"]
-    Asm["CPU Boot and Trap Stub (~200 Lines Assembly: LGDT, LIDT, CR3, MSR, iretq, sysretq)"]
+    ABI["Capability Kernel ABI (15 Calls), Zero-Copy VMO Rings, Hardware Timeline Fences"]
+    Kernel["Ring-0 Microkernel (C# 15 + Basalt.ZeroCore, <= 5,500 Exec LoC): CR3 Page Tables, Double-Entry Audit, IOMMU Grants, NTSYNC Wait Sets, Syscall Trap Bounce"]
+    Asm["CPU Boot and Trap Stub (boot_trap.S: LGDT, LIDT, CR3, MSR, iretq, sysretq, Ring-3 Trampoline)"]
     HW["64-bit UEFI (PE32+ BOOTX64.EFI), CPU Ring 0/3 MMU, IOMMU (VT-d / AMD-Vi), PCIe ReBAR GPU and NVMe"]
 
     Apps --> ABI
@@ -58,28 +58,39 @@ flowchart TD
 
 ## 1. Ring-0 Microkernel and Boot Pipeline
 
-The kernel targets a minimal Ring-0 Trusted Computing Base (~5,000 lines of allocation-free `C#` plus ~200 lines of assembly) built with standard `.NET NativeAOT` tooling.
+The kernel targets a minimal Ring-0 Trusted Computing Base (`<= 5,500` executable lines of allocation-free `C# 15` plus assembly) built deterministically with official `.NET 11` NativeAOT tooling.
 
-- **Direct 64-bit UEFI boot:** Compiles directly to a standard `PE32+` `BOOTX64.EFI` image using `bflat` (`--stdlib:zero`) and stock `lld`, entering 64-bit long mode directly from firmware without a 16-bit real-mode stage.
-- **Minimal assembly boundary:** A single ~200-line `.S` file supplies only privileged CPU instructions unavailable in CIL (`LGDT`, `LIDT`, `CR3` switches, `STAR`/`LSTAR` MSR setup, `iretq`, `sysretq`, and interrupt register frames).
-- **Zero-GC Ring-0 execution:** Kernel `C#` compiles against a stripped runtime using `[RuntimeExport]`, `[UnmanagedCallersOnly]`, explicit `StructLayout`, and `Span<T>`. Ring 0 holds zero garbage-collected heap, zero filesystems, zero network stacks, zero graphics state, and zero foreign OS syscalls.
+- **Direct 64-bit UEFI boot:** `Basalt.Kernel` compiles against `Basalt.ZeroCore` (`<NoStdLib>true</NoStdLib>`) through `.NET 11.0.100` and direct `ilc 11.0.0` (`--systemmodule:Basalt.ZeroCore --targetos:windows --targetarch:x64 --instruction-set:base,-optimistic --noscan --noinlinetls -O`), assembled with `clang` and linked with stock `lld-link /subsystem:efi_application /entry:EfiMain /nodefaultlib /base:0x100000 /Brepro` into a reproducible `PE32+` `BOOTX64.EFI` image without any 16-bit real-mode stage.
+- **Minimal assembly boundary:** `src/Basalt.Kernel/Arch/x86_64/boot_trap.S` supplies only privileged CPU instructions and low-level entry stubs unavailable in CIL (`LGDT`, `LIDT`, `CR3` switches, `STAR`/`LSTAR`/`SFMASK` MSR wiring, 256-entry ISR dispatch frames, `iretq`, `sysretq`, and the sealed Ring-3 capability syscall trampoline).
+- **Zero-GC Ring-0 execution:** Kernel `C#` uses `[RuntimeExport]`, `[UnmanagedCallersOnly]`, explicit `StructLayout`, fixed static buffers, and `Span<T>`. Ring 0 holds zero garbage-collected heap, zero filesystems, zero network stacks, zero graphics state, and zero foreign OS syscalls.
+- **Strict supervisor and user address-space split:** `PML4[0]` (`0..512 GiB` identity image region) and `PML4[256..511]` (`0xFFFF_8000_0000_0000` higher-half direct physical map) are strictly supervisor-only (`U=0`). All Ring-3 task virtual mappings reside exclusively in `PML4[1..255]` (`0x0000_0080_0000_0000` to `0x0000_7FFF_FFFF_FFFF`, `U=1`), with task code at `0x0000_0080_0000_0000`, VMO mappings inside `0x0000_0080_0010_0000..0x0000_7FFE_FFFF_FFFF`, user stack at `0x0000_7FFF_FFFE_0000`, and the sealed read-only executable syscall trampoline at `0x0000_7FFF_FFFF_0000`.
 
 | Kernel primitive group | Operations | Responsibility |
 |---|---|---|
-| **Virtual Memory Objects** | `VmoCreate`, `VmoMap`, `VmoGrant`, `VmoRevoke` | Physical page allocation, shared zero-copy mappings, and revocable memory grants |
+| **Virtual Memory Objects** | `VmoCreate`, `VmoMap`, `VmoGrant`, `VmoRevoke` | Physical page allocation, shared zero-copy mappings, monotonic attenuation, and authoritative revocation |
 | **IPC Rings and Channels** | `ChannelCreate`, `RingSignal`, `HandleTransfer` | Typed capability endpoints, lock-free shared-memory rings, and linear handle passing |
 | **Execution and Sync** | `ThreadSpawn`, `ThreadYield`, `WaitSetWait` | Preemptive scheduling and `NTSYNC`-style multi-object wait sets |
 | **Hardware and Sandbox** | `IommuBindVmo`, `MmioMapBar`, `IrqBindEvent`, `PicoCreate`, `PicoTrapRegister` | Device PCIe BAR mapping, hardware DMA pinning, IRQ delivery, and Pico-process syscall reflection |
 
-## 2. Native User-Space Stack (`G#` Software-Isolated Processes)
+## 2. Verification-First Architecture and Documentation Contract
 
-All native system components above ring 0 are written in **`G#`** (`Gsharp.NET.Sdk` targeting `NativeAOT`), keeping the user-space codebase in one memory-safe language with direct CLR and byref interop, explicit numeric widths (`uint64`, `int32`), slices (`[]T`), fixed arrays (`[n]T`), and strict `nil` handling (`if let`, `guard let`).
+Checkability and deterministic testing are built into Ring 0 from the ground up rather than retrofitted after bring-up.
+
+- **Dual-target host verification (`KernelPlatform` seam):** Pure Ring-0 subsystems (`CapabilityTypes`, `BootOptions`, `PhysicalAllocator`, `PageTables`, `VmoStore`, and `KernelAudit`) depend only on the minimal `KernelPlatform` hardware seam (`PhysToVirt`, `InvalidatePage`, `FlushTlbGlobal`, `Panic`). The exact same `.cs` files compile untouched with zero preprocessor conditionals into both `BOOTX64.EFI` and the Linux host runner `tests/Basalt.Kernel.Tests`, which runs unit tests and a 50,000-step deterministic `XorShift64` fuzzer over a 32 MiB aligned arena in under one second.
+- **Double-entry RAM and `PML4` invariant auditor:** `KernelAudit.VerifyAll()` independently popcounts the 512 KiB physical frame bitmap and proves exact physical frame conservation (`FreeBitmapPopcount == FreeFrameCount` and `Free + KernelTableFrames + TaskFrames + VmoFrames == TotalFrames`), zero `W^X` violations across kernel and task page tables, strict supervisor-only `U=0` enforcement in `PML4[0]` and `PML4[256..511]`, and complete capability handle and VMO cross-reference integrity.
+- **Single-binary runtime mode control:** One identical `BOOTX64.EFI` binary reads `\EFI\BASALT\BOOT.CFG` and UEFI `LoadOptions` before `ExitBootServices`, selecting `mode=boot` (with optional `boot_smoke=1`) or `mode=verify` with target `stage` and deterministic 64-bit `seed` without recompiling the kernel.
+- **Structured `@EVENT` telemetry:** Kernel bring-up and verification gates emit single-line `@EVENT stage=... gate=... status=...` key-value records over `COM1` parsed directly by `tools/verify.cs` for exact numeric assertions.
+- **Reproducible builds and 100% XML documentation:** Every build verifies byte-for-byte identical `/Brepro` SHA-256 digests for `BOOTX64.EFI` and enforces 100% XML documentation coverage (`<GenerateDocumentationFile>true</GenerateDocumentationFile>`) across every type, enum, enum member, field, constant, property, indexer, constructor, method, type parameter, parameter, and non-void return value via `System.Reflection.Metadata`.
+
+## 3. Native User-Space Stack (`G#` Software-Isolated Processes)
+
+All native system components above Ring 0 are written in **`G#`** (`Gsharp.NET.Sdk` targeting `net11.0` `NativeAOT`), keeping the user-space codebase in one memory-safe language with direct CLR and byref interop, explicit numeric widths (`uint64`, `int32`), slices (`[]T`), fixed arrays (`[n]T`), and strict `nil` handling (`if let`, `guard let`).
 
 - **Isolated drivers and services:** `NVMe` block storage, `xHCI` USB, filesystems, TCP/IP networking, audio mixing, and the desktop compositor run as independent user-space services.
 - **Per-service local heaps and `O(1)` recovery:** Modeled on Singularity and Midori Software-Isolated Processes (`SIPs`), each service owns a private local heap and exchanges uniquely owned VMO descriptors over typed shared-memory rings. Stopping, upgrading, or restarting a driver or filesystem reclaims its entire heap immediately without global GC pauses or disrupting client processes.
 - **Structured object shell:** System administration uses a NativeAOT `G#` shell that pipes typed capability handles and structured records between commands rather than parsing unstructured text streams.
 
-## 3. Hardware DMA Isolation and Universal Vulkan Stack
+## 4. Hardware DMA Isolation and Universal Vulkan Stack
 
 Graphics and compute standardize on **Vulkan** across the entire OS while keeping vendor GPU drivers strictly outside Ring 0.
 
@@ -89,11 +100,11 @@ Graphics and compute standardize on **Vulkan** across the entire OS while keepin
   - Native `G#` applications, compute workloads, and the `G#` desktop compositor submit Vulkan command buffers directly and present shared swapchain VMOs synchronized by hardware timeline semaphores.
   - Foreign personalities expose thin `vulkan-1.dll` (Windows `PE32+`) and `libvulkan.so.1` (Linux and Android `ELF`) dispatchers forwarding identical core Vulkan calls to the GPU capsule, requiring only ~50-line window-surface bindings (`VK_KHR_win32_surface`, `VK_KHR_wayland_surface`) wired straight into compositor swapchain VMOs.
 
-## 4. Cross-OS Application Execution (Pico-Processes and Per-App Library OSes)
+## 5. Cross-OS Application Execution (Pico-Processes and Per-App Library OSes)
 
 Foreign applications run natively on the host CPU without full-machine virtualization by combining Ring-3 **Pico-processes** with the **Drawbridge** per-application Library-OS security model.
 
-- **Pico-process trap reflection:** A Pico-process is an empty Ring-3 `CR3` address space holding zero direct kernel syscall permissions. When guest code executes `syscall`, a ~150-line Ring-0 trap stub bounces control directly to an unprivileged handler address registered inside that same process.
+- **Pico-process trap reflection:** A Pico-process is an empty Ring-3 `CR3` address space holding zero direct kernel syscall permissions. When guest code executes `syscall`, a compact Ring-0 trap stub bounces control directly to an unprivileged handler address registered inside that same process.
 - **Per-app Library-OS containment:** Each foreign executable loads its OS personality shim as an ordinary user-space library inside its own Pico-process and receives only the explicit capability channels (window surface VMO, scoped directory handle, network ring) granted at launch. Any defect inside a compatibility library remains trapped inside that single application's address space.
 
 | Application target | Binary format | User-space runtime and integration |
@@ -103,13 +114,13 @@ Foreign applications run natively on the host CPU without full-machine virtualiz
 | **Linux 64-bit and Android** | `ELF` | Per-app user-space POSIX and Bionic Library OS (`Starnix` / Drawbridge pattern) mapping descriptors, `futex`, `mmap`, and sockets onto native VMOs and rings, paired with `libvulkan.so.1`, Wayland, and PipeWire user-space bridges |
 | **Darwin CLI subset** | `Mach-O` | Per-app user-space Mach-O loader and POSIX/Mach trap library for command-line and server workloads |
 
-## 5. Prior Architectural Layers and Why They Are Unnecessary
+## 6. Prior Architectural Layers and Why They Are Unnecessary
 
 | Historical concept | Original purpose | Why this architecture supersedes it |
 |---|---|---|
 | **Ring-0 windowing and monolithic syscall kernels** (`win32k.sys`, 450+ ring-0 POSIX syscalls) | Eliminated IPC copy and context-switch bottlenecks on 1990s CPUs by pulling graphics and OS personalities into Ring 0 | Zero-copy shared VMO rings, GPU-driven Vulkan compositing, and `SIP` local heaps preserve monolithic throughput while keeping all personalities and windowing safely in Ring 3 |
-| **Process-global C standard library ABIs** (shared dynamic `libc` TLS, `malloc`, and `dlopen`) | Provided a uniform user-space runtime over minimal Unix kernel syscalls | Native `.NET NativeAOT` services bind directly to the ~15 capability kernel calls with private allocators and zero shared `libc`, while foreign `libc` binaries stay isolated inside per-app Pico-processes |
-| **Full-machine hypervisors and virtual device emulation** (`VT-x`/`AMD-V` + `VirtIO` VMs) | Isolated untrusted guest OS binaries and hardware drivers behind nested page tables and emulated PCI hardware | Ring-3 `CR3` Pico-processes paired with hardware `IOMMU` DMA locks provide hardware memory isolation with a ~5k-line kernel and zero emulated chipset attack surface |
+| **Process-global C standard library ABIs** (shared dynamic `libc` TLS, `malloc`, and `dlopen`) | Provided a uniform user-space runtime over minimal Unix kernel syscalls | Native `.NET NativeAOT` services bind directly to the 15 capability kernel calls with private allocators and zero shared `libc`, while foreign `libc` binaries stay isolated inside per-app Pico-processes |
+| **Full-machine hypervisors and virtual device emulation** (`VT-x`/`AMD-V` + `VirtIO` VMs) | Isolated untrusted guest OS binaries and hardware drivers behind nested page tables and emulated PCI hardware | Ring-3 `CR3` Pico-processes paired with hardware `IOMMU` DMA locks provide hardware memory isolation with a compact kernel and zero emulated chipset attack surface |
 | **POSIX-backed Win32 translation daemons** | Bridged NT handles, multi-object waits, and `PE32+` images onto Unix `fork`, POSIX signals, and central coordination sockets | The native kernel directly provides NT-style capability handles, multi-wait sets, and `PE32+` loading, enabling compact `G#` GameCore `.dll` shims to map 1-to-1 in user space |
 | **OS-bundled DirectX and OpenGL driver stacks** | Maintained parallel graphics API pipelines inside the operating system | Standardizing the OS strictly on Vulkan unifies native and cross-OS rendering, while legacy DirectX or OpenGL translation remains an optional per-application user-space `.dll` or `.so` layered over `vulkan-1.dll` |
-| **Custom binary linkers and multi-language systems toolchains** | Worked around 16-bit BIOS bootloaders, fragmented C cross-compilers, and mismatched language runtimes | Direct 64-bit UEFI `PE32+` boot, stock `bflat` and `lld` linking with a 200-line `.S` stub, and unified `.NET` CIL compilation cover both Ring-0 `C#` and user-space `G#` in one toolchain |
+| **Custom binary linkers and multi-language systems toolchains** | Worked around 16-bit BIOS bootloaders, fragmented C cross-compilers, and mismatched language runtimes | Direct 64-bit UEFI `PE32+` boot, `.NET 11` `ilc` + `lld-link /Brepro` with a compact `.S` stub, and unified `.NET` CIL compilation cover both Ring-0 `C#` and user-space `G#` in one deterministic toolchain |

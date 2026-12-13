@@ -2,21 +2,46 @@ using System.Runtime.InteropServices;
 
 namespace Basalt.Kernel.Uefi
 {
+    /// <summary>Represents a 128-bit UEFI protocol or configuration table GUID.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal struct EfiGuid
     {
+        /// <summary>First 32-bit GUID component.</summary>
         internal uint Data1;
+
+        /// <summary>Second 16-bit GUID component.</summary>
         internal ushort Data2;
+
+        /// <summary>Third 16-bit GUID component.</summary>
         internal ushort Data3;
+
+        /// <summary>Byte 0 of the 8-byte GUID node sequence.</summary>
         internal byte D0;
+
+        /// <summary>Byte 1 of the 8-byte GUID node sequence.</summary>
         internal byte D1;
+
+        /// <summary>Byte 2 of the 8-byte GUID node sequence.</summary>
         internal byte D2;
+
+        /// <summary>Byte 3 of the 8-byte GUID node sequence.</summary>
         internal byte D3;
+
+        /// <summary>Byte 4 of the 8-byte GUID node sequence.</summary>
         internal byte D4;
+
+        /// <summary>Byte 5 of the 8-byte GUID node sequence.</summary>
         internal byte D5;
+
+        /// <summary>Byte 6 of the 8-byte GUID node sequence.</summary>
         internal byte D6;
+
+        /// <summary>Byte 7 of the 8-byte GUID node sequence.</summary>
         internal byte D7;
 
+        /// <summary>Compares this GUID with another GUID for exact byte equality.</summary>
+        /// <param name="other">The GUID to compare against.</param>
+        /// <returns>True when all 16 bytes match.</returns>
         internal bool EqualsGuid(in EfiGuid other)
         {
             return Data1 == other.Data1 &&
@@ -33,100 +58,237 @@ namespace Basalt.Kernel.Uefi
         }
     }
 
+    /// <summary>Represents one entry in the UEFI System Table configuration array.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct EfiConfigurationTable
     {
+        /// <summary>GUID identifying the vendor table format.</summary>
         internal EfiGuid VendorGuid;
+
+        /// <summary>Physical pointer to the vendor table payload.</summary>
         internal void* VendorTable;
     }
 
+    /// <summary>Minimal projection of the UEFI 2.x EFI_SYSTEM_TABLE structure.</summary>
     [StructLayout(LayoutKind.Explicit)]
     internal unsafe struct EfiSystemTable
     {
+        /// <summary>Pointer to the UEFI Boot Services dispatch table.</summary>
         [FieldOffset(96)]
         internal EfiBootServices* BootServices;
 
+        /// <summary>Number of entries in <see cref="ConfigurationTable"/>.</summary>
         [FieldOffset(104)]
         internal nuint NumberOfTableEntries;
 
+        /// <summary>Pointer to the array of firmware configuration tables.</summary>
         [FieldOffset(112)]
         internal EfiConfigurationTable* ConfigurationTable;
     }
 
+    /// <summary>Minimal projection of the UEFI 2.x EFI_BOOT_SERVICES dispatch table.</summary>
     [StructLayout(LayoutKind.Explicit)]
     internal unsafe struct EfiBootServices
     {
+        /// <summary>Function pointer for EFI_BOOT_SERVICES.GetMemoryMap.</summary>
         [FieldOffset(56)]
         internal delegate* unmanaged<nuint*, void*, nuint*, nuint*, uint*, ulong> GetMemoryMap;
 
+        /// <summary>Function pointer for EFI_BOOT_SERVICES.HandleProtocol.</summary>
+        [FieldOffset(152)]
+        internal delegate* unmanaged<void*, EfiGuid*, void**, ulong> HandleProtocol;
+
+        /// <summary>Function pointer for EFI_BOOT_SERVICES.ExitBootServices.</summary>
         [FieldOffset(232)]
         internal delegate* unmanaged<void*, nuint, ulong> ExitBootServices;
 
+        /// <summary>Function pointer for EFI_BOOT_SERVICES.LocateProtocol.</summary>
         [FieldOffset(320)]
         internal delegate* unmanaged<EfiGuid*, void*, void**, ulong> LocateProtocol;
     }
 
+    /// <summary>Minimal projection of UEFI EFI_LOADED_IMAGE_PROTOCOL exposing device handle and LoadOptions.</summary>
+    [StructLayout(LayoutKind.Explicit)]
+    internal unsafe struct EfiLoadedImageProtocol
+    {
+        /// <summary>Device handle of the volume from which the EFI image was loaded.</summary>
+        [FieldOffset(24)]
+        internal void* DeviceHandle;
+
+        /// <summary>Byte size of the <see cref="LoadOptions"/> buffer.</summary>
+        [FieldOffset(48)]
+        internal uint LoadOptionsSize;
+
+        /// <summary>Pointer to firmware-supplied UTF-16 load options.</summary>
+        [FieldOffset(56)]
+        internal void* LoadOptions;
+    }
+
+    /// <summary>Minimal projection of UEFI EFI_SIMPLE_FILE_SYSTEM_PROTOCOL.</summary>
+    [StructLayout(LayoutKind.Explicit)]
+    internal unsafe struct EfiSimpleFileSystemProtocol
+    {
+        /// <summary>Protocol revision number.</summary>
+        [FieldOffset(0)]
+        internal ulong Revision;
+
+        /// <summary>Function pointer that opens the root directory handle of the ESP volume.</summary>
+        [FieldOffset(8)]
+        internal delegate* unmanaged<EfiSimpleFileSystemProtocol*, EfiFileProtocol**, ulong> OpenVolume;
+    }
+
+    /// <summary>Minimal projection of UEFI EFI_FILE_PROTOCOL supporting read-only file access.</summary>
+    [StructLayout(LayoutKind.Explicit)]
+    internal unsafe struct EfiFileProtocol
+    {
+        /// <summary>Protocol revision number.</summary>
+        [FieldOffset(0)]
+        internal ulong Revision;
+
+        /// <summary>Function pointer that opens a file relative to this directory handle.</summary>
+        [FieldOffset(8)]
+        internal delegate* unmanaged<EfiFileProtocol*, EfiFileProtocol**, char*, ulong, ulong, ulong> Open;
+
+        /// <summary>Function pointer that closes this file handle.</summary>
+        [FieldOffset(16)]
+        internal delegate* unmanaged<EfiFileProtocol*, ulong> Close;
+
+        /// <summary>Function pointer that reads bytes from this file handle into a caller buffer.</summary>
+        [FieldOffset(32)]
+        internal delegate* unmanaged<EfiFileProtocol*, nuint*, void*, ulong> Read;
+    }
+
+    /// <summary>Represents a physical memory map entry returned by UEFI GetMemoryMap.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal struct EfiMemoryDescriptor
     {
+        /// <summary>UEFI memory type enumeration value.</summary>
         internal uint Type;
+
+        /// <summary>Structure alignment padding.</summary>
         internal uint Pad;
+
+        /// <summary>Starting 4 KiB-aligned physical address of the region.</summary>
         internal ulong PhysicalStart;
+
+        /// <summary>Virtual address assigned by firmware, if any.</summary>
         internal ulong VirtualStart;
+
+        /// <summary>Length of the memory region in 4 KiB pages.</summary>
         internal ulong NumberOfPages;
+
+        /// <summary>UEFI cacheability and protection attribute bitmask.</summary>
         internal ulong Attribute;
     }
 
+    /// <summary>Describes pixel geometry for a UEFI Graphics Output Protocol mode.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal struct EfiGraphicsOutputModeInfo
     {
+        /// <summary>Structure version number.</summary>
         internal uint Version;
+
+        /// <summary>Visible horizontal resolution in pixels.</summary>
         internal uint HorizontalResolution;
+
+        /// <summary>Visible vertical resolution in pixels.</summary>
         internal uint VerticalResolution;
+
+        /// <summary>UEFI pixel format enumeration.</summary>
         internal uint PixelFormat;
+
+        /// <summary>Red channel bitmask for bitmask pixel formats.</summary>
         internal uint RedMask;
+
+        /// <summary>Green channel bitmask for bitmask pixel formats.</summary>
         internal uint GreenMask;
+
+        /// <summary>Blue channel bitmask for bitmask pixel formats.</summary>
         internal uint BlueMask;
+
+        /// <summary>Reserved channel bitmask.</summary>
         internal uint ReservedMask;
+
+        /// <summary>Total pixels per scan line including pitch padding.</summary>
         internal uint PixelsPerScanLine;
     }
 
+    /// <summary>Describes the active framebuffer base and mode information for UEFI GOP.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct EfiGraphicsOutputProtocolMode
     {
+        /// <summary>Number of graphics modes supported by firmware.</summary>
         internal uint MaxMode;
+
+        /// <summary>Currently active graphics mode index.</summary>
         internal uint Mode;
+
+        /// <summary>Pointer to geometry metadata for the active mode.</summary>
         internal EfiGraphicsOutputModeInfo* Info;
+
+        /// <summary>Byte size of the <see cref="Info"/> structure.</summary>
         internal nuint SizeOfInfo;
+
+        /// <summary>Physical base address of the linear framebuffer.</summary>
         internal ulong FrameBufferBase;
+
+        /// <summary>Total size of the linear framebuffer in bytes.</summary>
         internal nuint FrameBufferSize;
     }
 
+    /// <summary>Represents the UEFI Graphics Output Protocol interface table.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct EfiGraphicsOutputProtocol
     {
+        /// <summary>Opaque pointer to EFI_GRAPHICS_OUTPUT_PROTOCOL.QueryMode.</summary>
         internal void* QueryMode;
+
+        /// <summary>Opaque pointer to EFI_GRAPHICS_OUTPUT_PROTOCOL.SetMode.</summary>
         internal void* SetMode;
+
+        /// <summary>Opaque pointer to EFI_GRAPHICS_OUTPUT_PROTOCOL.Blt.</summary>
         internal void* Blt;
+
+        /// <summary>Pointer to the active GOP mode state.</summary>
         internal EfiGraphicsOutputProtocolMode* Mode;
     }
 
+    /// <summary>Represents the ACPI 2.0+ Root System Description Pointer structure.</summary>
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     internal unsafe struct AcpiRsdp20
     {
+        /// <summary>8-byte ASCII signature equal to "RSD PTR ".</summary>
         internal ulong Signature;
+
+        /// <summary>ACPI 1.0 header checksum byte.</summary>
         internal byte Checksum;
+
+        /// <summary>6-byte OEM identifier string.</summary>
         internal fixed byte OemId[6];
+
+        /// <summary>ACPI specification revision (2 or greater for XSDT).</summary>
         internal byte Revision;
+
+        /// <summary>32-bit legacy RSDT physical address.</summary>
         internal uint RsdtAddress;
+
+        /// <summary>Total structure length in bytes.</summary>
         internal uint Length;
+
+        /// <summary>64-bit physical address of the Extended System Description Table.</summary>
         internal ulong XsdtAddress;
+
+        /// <summary>Extended ACPI 2.0+ checksum byte.</summary>
         internal byte ExtendedChecksum;
+
+        /// <summary>Reserved 3-byte trailer.</summary>
         internal fixed byte Reserved[3];
     }
 
+    /// <summary>Defines constant UEFI GUID values required during early kernel boot.</summary>
     internal static class EfiGuids
     {
+        /// <summary>Gets the ACPI 2.0+ configuration table GUID.</summary>
         internal static EfiGuid Acpi20Table => new EfiGuid
         {
             Data1 = 0x8868E871,
@@ -136,6 +298,7 @@ namespace Basalt.Kernel.Uefi
             D4 = 0xC7, D5 = 0x3C, D6 = 0x88, D7 = 0x81
         };
 
+        /// <summary>Gets the UEFI Graphics Output Protocol GUID.</summary>
         internal static EfiGuid GraphicsOutputProtocol => new EfiGuid
         {
             Data1 = 0x9042A9DE,
@@ -143,6 +306,26 @@ namespace Basalt.Kernel.Uefi
             Data3 = 0x4A38,
             D0 = 0x96, D1 = 0xFB, D2 = 0x7A, D3 = 0xDE,
             D4 = 0xD0, D5 = 0x80, D6 = 0x51, D7 = 0x6A
+        };
+
+        /// <summary>Gets the UEFI Loaded Image Protocol GUID.</summary>
+        internal static EfiGuid LoadedImageProtocol => new EfiGuid
+        {
+            Data1 = 0x5B1B31A1,
+            Data2 = 0x9562,
+            Data3 = 0x11D2,
+            D0 = 0x8E, D1 = 0x3F, D2 = 0x00, D3 = 0xA0,
+            D4 = 0xC9, D5 = 0x69, D6 = 0x72, D7 = 0x3B
+        };
+
+        /// <summary>Gets the UEFI Simple File System Protocol GUID.</summary>
+        internal static EfiGuid SimpleFileSystemProtocol => new EfiGuid
+        {
+            Data1 = 0x964E5B22,
+            Data2 = 0x6459,
+            Data3 = 0x11D2,
+            D0 = 0x8E, D1 = 0x39, D2 = 0x00, D3 = 0xA0,
+            D4 = 0xC9, D5 = 0x69, D6 = 0x72, D7 = 0x3B
         };
     }
 }
