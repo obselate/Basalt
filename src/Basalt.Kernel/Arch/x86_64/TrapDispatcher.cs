@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Basalt.Kernel.Io;
 using Basalt.Kernel.Sched;
 using Basalt.Kernel.Tasks;
 
@@ -143,6 +144,42 @@ namespace Basalt.Kernel.Arch.X86_64
                 {
                     CpuLocal.Current()->RescheduleIpiCount++;
                 }
+                LocalApic.SendEoi();
+                if ((frame->Cs & 3UL) == 3UL && Scheduler.OnRescheduleInterruptInRing3())
+                {
+                    ThreadManager.PreemptFromInterrupt(frame, savedXmm0To5);
+                }
+                return;
+            }
+
+            if (frame->Vector == LocalApic.VectorIommuFault)
+            {
+                IommuHardware.HandleFaultInterrupt();
+                LocalApic.SendEoi();
+                if (CpuLocal.IsInitialized && CpuLocal.OnlineCpuCount > 1u)
+                {
+                    uint localCpu = CpuLocal.Current()->CpuId;
+                    uint online = CpuLocal.OnlineCpuCount;
+                    for (uint c = 0; c < online; c++)
+                    {
+                        if (c != localCpu)
+                        {
+                            LocalApic.SendIpi(CpuLocal.GetCpuSlot(c)->ApicId, LocalApic.VectorReschedule);
+                        }
+                    }
+                }
+                if ((frame->Cs & 3UL) == 3UL)
+                {
+                    ThreadManager.PreemptFromInterrupt(frame, savedXmm0To5);
+                }
+                return;
+            }
+
+            if (frame->Vector >= IommuDomainStore.VectorDeviceIrqBase &&
+                frame->Vector < (ulong)(IommuDomainStore.VectorDeviceIrqBase + IommuDomainStore.MaxIrqEvents))
+            {
+                uint irqEventId = (uint)(frame->Vector - IommuDomainStore.VectorDeviceIrqBase) + 1u;
+                IommuDomainStore.SignalIrqEventFromIsr(irqEventId, CpuNative.Rdtsc());
                 LocalApic.SendEoi();
                 if ((frame->Cs & 3UL) == 3UL && Scheduler.OnRescheduleInterruptInRing3())
                 {

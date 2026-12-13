@@ -7,6 +7,7 @@ using Basalt.Kernel;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Audit;
 using Basalt.Kernel.Capabilities;
+using Basalt.Kernel.Io;
 using Basalt.Kernel.Ipc;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
@@ -68,9 +69,10 @@ namespace Basalt.Kernel.Tests
                 TestSeededFuzz(seed, fuzzOps);
                 TestPreStage4Hardening();
                 TestStage4PicoTrapReflection();
+                TestStage5IommuAndPcieGrants();
 
                 sw.Stop();
-                Console.WriteLine($"[HOST-TEST] All 13 suites passed (fuzz_ops={fuzzOps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, elapsed={sw.ElapsedMilliseconds}ms)");
+                Console.WriteLine($"[HOST-TEST] All 14 suites passed (fuzz_ops={fuzzOps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, iommu_syncs={KernelPlatform.IommuContextSyncCount}, elapsed={sw.ElapsedMilliseconds}ms)");
                 return 0;
             }
             catch (Exception ex)
@@ -840,16 +842,38 @@ namespace Basalt.Kernel.Tests
             ulong baseline = PhysicalAllocator.FreeFrameCount;
             ulong prng = seed == 0 ? BootOptions.DefaultSeed : seed;
 
+            for (uint d = 0; d < 2u; d++)
+            {
+                DeviceDescriptor fuzzDev = default;
+                fuzzDev.Segment = 0;
+                fuzzDev.Bdf = (ushort)(((d + 4u) << 3) | 0u);
+                fuzzDev.VendorDeviceId = 0x0010_1B36u;
+                fuzzDev.ClassRev = 0x0108_0202u;
+                fuzzDev.UnitIndex = 0;
+                fuzzDev.MsixCapOffset = 0x80;
+                fuzzDev.MsixTableBir = 0;
+                fuzzDev.MsixPbaBir = 0;
+                fuzzDev.MsixTableCount = 4;
+                fuzzDev.MsixTableOffset = 0x2000;
+                fuzzDev.MsixPbaOffset = 0x3000;
+                fuzzDev.BarBasePhys[0] = 0x0008_0000UL + ((ulong)d * 0x4000UL);
+                fuzzDev.BarByteSize[0] = 4UL * PageTables.Page4K;
+                Assert(IommuDomainStore.RegisterDiscoveredDevice(in fuzzDev) == d + 1u, "Fuzz device registration failed");
+            }
+            IommuDomainStore.ActivateHardware(IommuBackendKind.IntelVtd, slptLevels: 4, agawCode: 2, coherent: true);
+
             const int MaxFuzzTasks = 8;
             const int HandlesPerTask = 16;
 
             TaskControlBlock** tasks = stackalloc TaskControlBlock*[MaxFuzzTasks];
             ulong* taskHandles = stackalloc ulong[MaxFuzzTasks * HandlesPerTask];
+            ulong* taskDevCaps = stackalloc ulong[MaxFuzzTasks];
             int* handleCounts = stackalloc int[MaxFuzzTasks];
 
             for (int i = 0; i < MaxFuzzTasks; i++)
             {
                 tasks[i] = null;
+                taskDevCaps[i] = 0;
                 handleCounts[i] = 0;
             }
 
@@ -857,7 +881,7 @@ namespace Basalt.Kernel.Tests
             {
                 ulong r = NextRand(ref prng);
                 int slot = (int)(r & 7UL);
-                uint action = (uint)((r >> 3) % 10UL);
+                uint action = (uint)((r >> 3) % 12UL);
 
                 if (tasks[slot] == null || action == 0)
                 {
@@ -865,11 +889,13 @@ namespace Basalt.Kernel.Tests
                     {
                         TaskManager.DestroyHostTask(tasks[slot]);
                         tasks[slot] = null;
+                        taskDevCaps[slot] = 0;
                         handleCounts[slot] = 0;
                     }
                     else
                     {
                         tasks[slot] = TaskManager.CreateHostTask(((r >> 12) & 1UL) != 0 ? TaskFlags.FreezeOnFault : TaskFlags.None);
+                        taskDevCaps[slot] = 0;
                         handleCounts[slot] = 0;
                     }
                 }
@@ -967,6 +993,33 @@ namespace Basalt.Kernel.Tests
                             }
                         }
                     }
+                    else if (action == 10)
+                    {
+                        if (taskDevCaps[slot] == 0)
+                        {
+                            uint devId = (uint)(((r >> 12) & 1UL) + 1UL);
+                            if (IommuDomainStore.GrantDeviceToTask(t, devId, out ulong dcap) == KernelStatus.Ok)
+                            {
+                                taskDevCaps[slot] = dcap;
+                                ulong barVirt = 0x0000_0090_0000_0000UL + ((ulong)devId * 0x10_0000UL);
+                                IommuDomainStore.MapMmioBar(t, dcap, 0u, barVirt, out _);
+                            }
+                        }
+                        else if (count > 0)
+                        {
+                            ulong h = taskHandles[baseIdx + (int)((r >> 12) % (ulong)count)];
+                            ulong iova = 0x0000_0001_0000_0000UL + (((ulong)(step & 0xFF)) * 0x10_0000UL);
+                            IommuDomainStore.BindVmo(t, taskDevCaps[slot], h, iova, DmaRights.ReadWrite);
+                        }
+                    }
+                    else if (action == 11 && taskDevCaps[slot] != 0)
+                    {
+                        uint vec = (uint)((r >> 12) & 3UL);
+                        if (IommuDomainStore.BindIrqEvent(t, taskDevCaps[slot], vec, out ulong irqHandle) == KernelStatus.Ok)
+                        {
+                            IommuDomainStore.SignalIrqEventFromIsr(HandleCodec.GetSlotIndex(irqHandle) + 1u, (ulong)step);
+                        }
+                    }
                 }
 
                 if (((step + 1) % 500) == 0)
@@ -986,7 +1039,7 @@ namespace Basalt.Kernel.Tests
             }
 
             AuditReport finalReport = KernelAudit.VerifyAll();
-            Assert(finalReport.Passed, $"Final fuzz audit failed: delta={finalReport.FrameAccountingDelta} rwx={finalReport.RwxViolations} sup={finalReport.SupervisorBoundaryViolations} handles={finalReport.HandleIntegrityViolations}");
+            Assert(finalReport.Passed && finalReport.IommuFrames == 0, $"Final fuzz audit failed: delta={finalReport.FrameAccountingDelta} rwx={finalReport.RwxViolations} sup={finalReport.SupervisorBoundaryViolations} handles={finalReport.HandleIntegrityViolations} iommu={finalReport.IommuFrames}");
             Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Seeded fuzz leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
         }
 
@@ -1218,6 +1271,197 @@ namespace Basalt.Kernel.Tests
             AuditReport finalAudit = KernelAudit.VerifyAll();
             Assert(finalAudit.Passed, $"Suite 13 final audit failed: delta={finalAudit.FrameAccountingDelta} handles={finalAudit.HandleIntegrityViolations}");
             Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Suite 13 leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
+        }
+
+        /// <summary>Suite 14: verifies Stage 5 BootOptions stage=5, ACPI MCFG/DMAR/IVRS parsers, PCIe ECAM/MSI-X, IommuRequired fail-closed, VT-d/AMD-Vi SLPTs, Calls 12..14, IrqEvent WaitSetWait, and HW-01 teardown.</summary>
+        private static void TestStage5IommuAndPcieGrants()
+        {
+            ResetKernelWorld();
+            Assert(KernelAudit.VerifyStorageLayouts(), "Storage layout verification failed in Suite 14");
+
+            BootConfig cfg = BootOptions.CreateDefault();
+            byte[] cfgBytes = Encoding.ASCII.GetBytes("mode=verify stage=5 seed=0x55AA112233445566");
+            fixed (byte* cfgPtr = cfgBytes)
+            {
+                Assert(BootOptions.ParseAscii(cfgPtr, cfgBytes.Length, BootConfigSource.BootCfgFile, ref cfg), "BootOptions stage=5 parse failed");
+            }
+            Assert(cfg.Mode == BootMode.Verify && cfg.Stage == 5u && cfg.Seed == 0x55AA112233445566UL, "BootOptions stage=5 mismatch");
+
+            AcpiIommu.Reset();
+            byte[] mcfg = new byte[60];
+            mcfg[0] = (byte)'M'; mcfg[1] = (byte)'C'; mcfg[2] = (byte)'F'; mcfg[3] = (byte)'G';
+            BitConverter.TryWriteBytes(mcfg.AsSpan(4, 4), (uint)mcfg.Length);
+            BitConverter.TryWriteBytes(mcfg.AsSpan(44, 8), 0xB000_0000UL);
+            BitConverter.TryWriteBytes(mcfg.AsSpan(52, 2), (ushort)0);
+            mcfg[54] = 0; mcfg[55] = 31;
+            FixAcpiChecksum(mcfg);
+            fixed (byte* mp = mcfg)
+            {
+                AcpiIommu.ParseMcfgTable(mp, (uint)mcfg.Length);
+            }
+            Assert(AcpiIommu.McfgFound && AcpiIommu.McfgSegmentCount == 1u, "MCFG parse failed");
+            Assert(AcpiIommu.TryResolveEcamAddress(0, 1, 2, 3, 0x10, out ulong ecamResolved), "ECAM resolve failed");
+            Assert(ecamResolved == 0xB000_0000UL + (1UL << 20) + (2UL << 15) + (3UL << 12) + 0x10UL, "Unexpected ECAM address formula");
+
+            byte[] dmar = new byte[48 + 24 + 16];
+            dmar[0] = (byte)'D'; dmar[1] = (byte)'M'; dmar[2] = (byte)'A'; dmar[3] = (byte)'R';
+            BitConverter.TryWriteBytes(dmar.AsSpan(4, 4), (uint)dmar.Length);
+            dmar[36] = 47;
+            dmar[37] = 1;
+            BitConverter.TryWriteBytes(dmar.AsSpan(48, 2), (ushort)0);
+            BitConverter.TryWriteBytes(dmar.AsSpan(50, 2), (ushort)24);
+            dmar[52] = 0;
+            BitConverter.TryWriteBytes(dmar.AsSpan(54, 2), (ushort)0);
+            BitConverter.TryWriteBytes(dmar.AsSpan(56, 8), 0xFED9_0000UL);
+            dmar[64] = 1;
+            dmar[65] = 8;
+            dmar[69] = 0;
+            dmar[70] = 4;
+            dmar[71] = 0;
+            BitConverter.TryWriteBytes(dmar.AsSpan(72, 2), (ushort)0);
+            BitConverter.TryWriteBytes(dmar.AsSpan(74, 2), (ushort)16);
+            dmar[76] = 1;
+            BitConverter.TryWriteBytes(dmar.AsSpan(78, 2), (ushort)0);
+            BitConverter.TryWriteBytes(dmar.AsSpan(80, 8), 0xFED9_1000UL);
+            FixAcpiChecksum(dmar);
+            fixed (byte* dp = dmar)
+            {
+                AcpiIommu.ParseDmarTable(dp, (uint)dmar.Length);
+            }
+            Assert(AcpiIommu.DmarFound && AcpiIommu.DrhdCount == 2u && AcpiIommu.DmarIntrRemapSupported && AcpiIommu.DmarHostAddressWidth == 48, "DMAR metadata mismatch");
+            Assert(AcpiIommu.TryMatchDrhdUnit(0, (ushort)((4 << 3) | 0), out byte explicitUnit) && explicitUnit == 0, "Explicit DMAR device scope match failed");
+            Assert(AcpiIommu.TryMatchDrhdUnit(0, (ushort)((9 << 3) | 0), out byte fallbackUnit) && fallbackUnit == 1, "INCLUDE_PCI_ALL fallback match failed");
+
+            byte[] ivrs = new byte[48 + 24];
+            ivrs[0] = (byte)'I'; ivrs[1] = (byte)'V'; ivrs[2] = (byte)'R'; ivrs[3] = (byte)'S';
+            BitConverter.TryWriteBytes(ivrs.AsSpan(4, 4), (uint)ivrs.Length);
+            ivrs[48] = 0x10;
+            BitConverter.TryWriteBytes(ivrs.AsSpan(50, 2), (ushort)24);
+            BitConverter.TryWriteBytes(ivrs.AsSpan(52, 2), (ushort)0x0002);
+            BitConverter.TryWriteBytes(ivrs.AsSpan(56, 8), 0xFEB0_0000UL);
+            FixAcpiChecksum(ivrs);
+            fixed (byte* ip = ivrs)
+            {
+                AcpiIommu.ParseIvrsTable(ip, (uint)ivrs.Length);
+            }
+            Assert(AcpiIommu.IvrsFound && AcpiIommu.IvhdCount == 1u && AcpiIommu.GetIvhdUnit(0)->IommuBasePhys == 0xFEB0_0000UL, "IVRS IVHD parse mismatch");
+
+            ulong baseline = PhysicalAllocator.FreeFrameCount;
+            const ulong synthBarPhys = 0x0008_0000UL;
+
+            DeviceDescriptor desc = default;
+            desc.Segment = 0;
+            desc.Bdf = (ushort)((4 << 3) | 0);
+            desc.VendorDeviceId = 0x0010_1B36u;
+            desc.ClassRev = 0x0108_0202u;
+            desc.UnitIndex = 0;
+            desc.MsixCapOffset = 0x80;
+            desc.MsixTableBir = 0;
+            desc.MsixPbaBir = 0;
+            desc.MsixTableCount = 4;
+            desc.MsixTableOffset = 0x2000;
+            desc.MsixPbaOffset = 0x3000;
+            desc.BarBasePhys[0] = synthBarPhys;
+            desc.BarByteSize[0] = 4UL * PageTables.Page4K;
+
+            Assert(!PciConfig.DoesPageOverlapMsix(in desc, 0u, 0x0000UL), "BAR0 page 0 must not overlap MSI-X");
+            Assert(!PciConfig.DoesPageOverlapMsix(in desc, 0u, 0x1000UL), "BAR0 page 1 must not overlap MSI-X");
+            Assert(PciConfig.DoesPageOverlapMsix(in desc, 0u, 0x2000UL), "BAR0 page 2 must overlap MSI-X Table");
+            Assert(PciConfig.DoesPageOverlapMsix(in desc, 0u, 0x3000UL), "BAR0 page 3 must overlap MSI-X PBA");
+
+            uint devId = IommuDomainStore.RegisterDiscoveredDevice(in desc);
+            Assert(devId == 1u && IommuDomainStore.FindDeviceByClass(0x01, 0x08, 0x02) == 1u, "RegisterDiscoveredDevice failed");
+
+            TaskControlBlock* drvA = TaskManager.CreateHostTask(TaskFlags.None);
+            TaskControlBlock* drvB = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(drvA != null && drvB != null, "CreateHostTask failed in Suite 14");
+            Assert(IommuDomainStore.GrantDeviceToTask(drvA, devId, out ulong devCapA) == KernelStatus.Ok, "GrantDeviceToTask failed");
+            Assert(IommuDomainStore.GrantDeviceToTask(drvB, devId, out _) == KernelStatus.Busy, "Second exclusive DeviceCap grant must fail Busy");
+            Assert(VmoStore.Create(drvA, 2UL * PageTables.Page4K, 0, out ulong dmaVmo) == KernelStatus.Ok, "DMA VMO create failed");
+
+            Assert(IommuDomainStore.BindVmo(drvA, devCapA, dmaVmo, 0x1_0000_0000UL, DmaRights.ReadWrite) == KernelStatus.IommuRequired, "BindVmo must return IommuRequired when IOMMU inactive");
+            Assert(IommuDomainStore.MapMmioBar(drvA, devCapA, 0u, 0x0000_0080_0220_0000UL, out _) == KernelStatus.IommuRequired, "MapMmioBar must return IommuRequired when IOMMU inactive");
+            Assert(IommuDomainStore.BindIrqEvent(drvA, devCapA, 0u, out _) == KernelStatus.IommuRequired, "BindIrqEvent must return IommuRequired when IOMMU inactive");
+
+            IommuDomainStore.ActivateHardware(IommuBackendKind.IntelVtd, slptLevels: 4, agawCode: 2, coherent: true);
+            Assert(IommuDomainStore.MapMmioBar(drvA, devCapA, 0u, 0x0000_0080_0220_0000UL, out ulong mappedBar) == KernelStatus.Ok && mappedBar == 0x0000_0080_0220_0000UL, "MapMmioBar failed");
+            Assert(PageTables.TryLookupUserPte(drvA->Pml4Physical, mappedBar, out ulong barPte0) && (barPte0 & (PageTables.PtePcd | PageTables.PtePwt | PageTables.PteNx)) == (PageTables.PtePcd | PageTables.PtePwt | PageTables.PteNx), "BAR0 page 0 must be UC+NX");
+            Assert(!PageTables.TryLookupUserPte(drvA->Pml4Physical, mappedBar + 0x2000UL, out _), "MSI-X Table page must be excluded from Ring-3 PTEs");
+            Assert(!PageTables.TryLookupUserPte(drvA->Pml4Physical, mappedBar + 0x3000UL, out _), "MSI-X PBA page must be excluded from Ring-3 PTEs");
+
+            Assert(VmoStore.Grant(drvA, dmaVmo, RightsMask.Read | RightsMask.Map, out ulong roDerivedVmo) == KernelStatus.Ok, "VmoGrant RO failed");
+            Assert(IommuDomainStore.BindVmo(drvA, devCapA, roDerivedVmo, 0x1_0000_0000UL, DmaRights.ReadWrite) == KernelStatus.AccessDenied, "RO VMO must reject DmaRights.Write");
+            Assert(IommuDomainStore.BindVmo(drvA, devCapA, roDerivedVmo, 0x1_0000_0000UL, DmaRights.Read) == KernelStatus.Ok, "RO derived VMO DmaRead bind failed");
+            Assert(IommuDomainStore.BindVmo(drvA, devCapA, dmaVmo, 0x1_0000_1000UL, DmaRights.ReadWrite) == KernelStatus.Busy, "Overlapping IOVA bind must fail Busy");
+            Assert(IommuDomainStore.BindVmo(drvA, devCapA, dmaVmo, 0x2_0000_0000UL, DmaRights.ReadWrite) == KernelStatus.Ok, "Root VMO DmaReadWrite bind failed");
+            Assert(KernelPlatform.LastSyncedPresent && KernelPlatform.LastSyncedDomainId == 1u, "Hardware context sync telemetry mismatch");
+
+            ulong slptRoot = IommuDomainStore.GetDevicePtr(devId)->SlptRootPhys;
+            Assert(IommuDomainStore.TryLookupSlptLeaf(slptRoot, 0x1_0000_0000UL, out ulong roLeaf) && (roLeaf & 3UL) == 1UL, "VT-d RO SLPT leaf bits mismatch");
+            Assert(IommuDomainStore.TryLookupSlptLeaf(slptRoot, 0x2_0000_0000UL, out ulong rwLeaf) && (rwLeaf & 3UL) == 3UL, "VT-d RW SLPT leaf bits mismatch");
+
+            ulong iotlbBefore = KernelPlatform.IommuIotlbFlushCount;
+            Assert(VmoStore.Revoke(drvA, dmaVmo) == KernelStatus.Ok, "VmoStore.Revoke failed");
+            Assert(KernelPlatform.IommuIotlbFlushCount > iotlbBefore, "VmoStore.Revoke must flush IOTLB synchronously");
+            Assert(!IommuDomainStore.TryLookupSlptLeaf(slptRoot, 0x1_0000_0000UL, out _), "Revoked derived DMA leaf must be unmapped");
+            Assert(IommuDomainStore.TryLookupSlptLeaf(slptRoot, 0x2_0000_0000UL, out _), "Root DMA leaf must remain mapped after derived revoke");
+
+            Assert(IommuDomainStore.BindIrqEvent(drvA, devCapA, 0u, out ulong irq0) == KernelStatus.Ok, "BindIrqEvent 0 failed");
+            Assert(KernelPlatform.ReadMmioU32(synthBarPhys + 0x2000UL) == 0xFEE0_0010u, "Simulated remappable MSI-X address mismatch");
+            Assert(IommuDomainStore.BindIrqEvent(drvA, devCapA, 0u, out _) == KernelStatus.Busy, "Duplicate vector BindIrqEvent must fail Busy");
+            TaskManager.TotalWakeupCount = 0;
+            ChannelStore.BeginWait(drvA, 10u, 0u, 0UL, irq0, 1u, WaitMode.WaitAny, TicklessPolicy.NoDeadline, 500UL, out _, out _, out bool irqBlocked);
+            Assert(irqBlocked, "Unsignaled IrqEvent wait must block");
+            IommuDomainStore.SignalIrqEventFromIsr(1u, 501UL);
+            Assert(TaskManager.TotalWakeupCount == 1u && TaskManager.LastWokenThreadId == 10u && TaskManager.LastWokenStatus == KernelStatus.Ok, "SignalIrqEventFromIsr must wake blocked WaitSetWait thread");
+
+            Assert(VmoStore.Create(drvA, PageTables.Page4K, 0, out ulong chVmo) == KernelStatus.Ok, "Channel VMO create failed");
+            Assert(ChannelStore.CreateCrossTaskChannel(drvA, drvB, chVmo, 16u, out ulong chA, out ulong chB) == KernelStatus.Ok, "Cross-task channel create failed");
+            Assert(ChannelStore.TransferHandle(drvA, chA, devCapA, 600UL, out _) == KernelStatus.Busy, "DeviceCap with active bindings must fail HandleTransfer with Busy");
+
+            AuditReport liveAudit = KernelAudit.VerifyAll();
+            Assert(liveAudit.Passed && liveAudit.IommuFrames > 0, $"Suite 14 live audit failed: delta={liveAudit.FrameAccountingDelta} handles={liveAudit.HandleIntegrityViolations} iommu={liveAudit.IommuFrames}");
+
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                Assert(IommuDomainStore.QuarantineFaultingDeviceByBdfLocked(0, desc.Bdf, out uint faultOwner) && faultOwner == drvA->TaskId, "QuarantineFaultingDeviceByBdfLocked failed");
+                IrqSpinLock.Release(vlk, vTok);
+                IrqSpinLock.Release(tlk, tTok);
+            }
+            Assert(IommuDomainStore.BindVmo(drvA, devCapA, dmaVmo, 0x3_0000_0000UL, DmaRights.Read) == KernelStatus.Revoked, "Quarantined device must reject BindVmo with Revoked");
+            Assert(IommuDomainStore.BindIrqEvent(drvA, devCapA, 1u, out _) == KernelStatus.Revoked, "Quarantined device must reject BindIrqEvent with Revoked");
+
+            TaskManager.DestroyHostTask(drvA);
+            Assert(IommuDomainStore.GetDevicePtr(devId)->OwnerTaskId == 0 && IommuDomainStore.GetDevicePtr(devId)->SlptRootPhys == 0, "Task destruction must release DeviceCap and SLPT frames");
+
+            IommuDomainStore.ActivateHardware(IommuBackendKind.AmdVi, slptLevels: 4, agawCode: 2, coherent: true);
+            Assert(IommuDomainStore.GrantDeviceToTask(drvB, devId, out ulong devCapB) == KernelStatus.Ok, "Re-grant DeviceCap after teardown failed");
+            Assert(VmoStore.Create(drvB, PageTables.Page4K, 0, out ulong amdVmo) == KernelStatus.Ok, "AMD-Vi VMO create failed");
+            Assert(IommuDomainStore.BindVmo(drvB, devCapB, amdVmo, 0x1_0000_0000UL, DmaRights.ReadWrite) == KernelStatus.Ok, "AMD-Vi SLPT bind failed");
+            ulong amdRoot = IommuDomainStore.GetDevicePtr(devId)->SlptRootPhys;
+            Assert(IommuDomainStore.TryLookupSlptLeaf(amdRoot, 0x1_0000_0000UL, out ulong amdLeaf) && (amdLeaf & ((1UL << 0) | (1UL << 61) | (1UL << 62))) == ((1UL << 0) | (1UL << 61) | (1UL << 62)), "AMD-Vi leaf permission bits mismatch");
+
+            TaskManager.DestroyHostTask(drvB);
+
+            AuditReport finalAudit = KernelAudit.VerifyAll();
+            Assert(finalAudit.Passed && finalAudit.IommuFrames == 0, $"Suite 14 final audit failed: delta={finalAudit.FrameAccountingDelta} handles={finalAudit.HandleIntegrityViolations} iommu={finalAudit.IommuFrames}");
+            Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Suite 14 leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
+        }
+
+        /// <summary>Computes and writes the ACPI 8-bit checksum byte at offset 9 so total table bytes sum to zero mod 256.</summary>
+        /// <param name="table">Synthetic ACPI table buffer.</param>
+        private static void FixAcpiChecksum(byte[] table)
+        {
+            table[9] = 0;
+            byte sum = 0;
+            for (int i = 0; i < table.Length; i++)
+            {
+                sum = (byte)(sum + table[i]);
+            }
+            table[9] = (byte)(0 - sum);
         }
     }
 }

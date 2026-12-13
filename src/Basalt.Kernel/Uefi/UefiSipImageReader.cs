@@ -28,6 +28,9 @@ namespace Basalt.Kernel.Uefi
         /// <summary>BSS staging buffer for \EFI\BASALT\PICOHOST.EXE.</summary>
         internal static SipBootBlob64KiB PicoHostBlob;
 
+        /// <summary>BSS staging buffer for \EFI\BASALT\NVME.EXE.</summary>
+        internal static SipBootBlob64KiB NvmeDriverBlob;
+
         /// <summary>BSS staging buffer for \EFI\BASALT\GUESTELF.ELF.</summary>
         internal static SipBootBlob64KiB GuestElfBlob;
 
@@ -43,6 +46,9 @@ namespace Basalt.Kernel.Uefi
         /// <summary>Valid byte length of <see cref="PicoHostBlob"/>, or 0 if not present.</summary>
         internal static nuint PicoHostLength;
 
+        /// <summary>Valid byte length of <see cref="NvmeDriverBlob"/>, or 0 if not present.</summary>
+        internal static nuint NvmeDriverLength;
+
         /// <summary>Valid byte length of <see cref="GuestElfBlob"/>, or 0 if not present.</summary>
         internal static nuint GuestElfLength;
 
@@ -57,6 +63,7 @@ namespace Basalt.Kernel.Uefi
             SupervisorLength = 0;
             RingBenchLength = 0;
             PicoHostLength = 0;
+            NvmeDriverLength = 0;
             GuestElfLength = 0;
             GuestPeLength = 0;
             if (imageHandle == null || systemTable == null || systemTable->BootServices == null)
@@ -102,6 +109,10 @@ namespace Basalt.Kernel.Uefi
             fixed (SipBootBlob64KiB* picoBlob = &PicoHostBlob)
             {
                 PicoHostLength = ReadFileIntoBuffer(rootDir, "\\EFI\\BASALT\\PICOHOST.EXE", picoBlob->Bytes, MaxSipBytes);
+            }
+            fixed (SipBootBlob64KiB* nvmeBlob = &NvmeDriverBlob)
+            {
+                NvmeDriverLength = ReadFileIntoBuffer(rootDir, "\\EFI\\BASALT\\NVME.EXE", nvmeBlob->Bytes, MaxSipBytes);
             }
             fixed (SipBootBlob64KiB* elfBlob = &GuestElfBlob)
             {

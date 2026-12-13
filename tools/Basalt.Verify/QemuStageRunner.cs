@@ -12,11 +12,11 @@ namespace Basalt.Verify
         /// <summary>Higher-half Ring-0 direct map base verified on RIP, RSP, and GS_BASE.</summary>
         private const ulong HigherHalfBase = 0xFFFF_8000_0000_0000UL;
 
-        /// <summary>Executes one verification mode (stage1, stage2, stage3a, stage3b, stage4, or boot) against the immutable BOOTX64.EFI binary.</summary>
+        /// <summary>Executes one verification mode (stage1, stage2, stage3a, stage3b, stage4, stage5, or boot) against the immutable BOOTX64.EFI binary.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="imageBuilderDll">Compiled Basalt.ImageBuilder.dll path.</param>
         /// <param name="bootEfi">Immutable BOOTX64.EFI path.</param>
-        /// <param name="runMode">Target mode (stage1, stage2, stage3a, stage3b, stage4, or boot).</param>
+        /// <param name="runMode">Target mode (stage1, stage2, stage3a, stage3b, stage4, stage5, or boot).</param>
         /// <param name="expectedSeed">Expected 64-bit deterministic seed reported by boot/config.</param>
         /// <param name="seedHex">Hexadecimal 64-bit seed string.</param>
         /// <param name="expectedSha256">Expected immutable SHA-256 digest of BOOTX64.EFI.</param>
@@ -36,6 +36,7 @@ namespace Basalt.Verify
                 "stage3a" => $"mode=verify stage=3 seed={seedHex}",
                 "stage3b" => $"mode=verify stage=3b seed={seedHex}",
                 "stage4" => $"mode=verify stage=4 seed={seedHex}",
+                "stage5" => $"mode=verify stage=5 seed={seedHex}",
                 "boot" => $"mode=boot boot_smoke=1 seed={seedHex}",
                 _ => throw new InvalidOperationException($"Unsupported run mode {runMode}")
             };
@@ -51,7 +52,23 @@ namespace Basalt.Verify
                 throw new InvalidOperationException("Repack modified BOOTX64.EFI unexpectedly");
             }
 
-            string serialOutput = LaunchQemuAndReadSerial(repoRoot, runMode);
+            if (runMode == "stage5")
+            {
+                string noIommuSerial = LaunchQemuAndReadSerial(repoRoot, "stage5-noiommu", attachNvme: true, enableVtd: false);
+                List<TelemetryEvent> noIommuEvents = TelemetryParser.Parse(noIommuSerial);
+                AssertCommonStage1Events(noIommuEvents, "stage5-noiommu");
+                AssertStage5NoIommuEvents(noIommuEvents, expectedSeed);
+                Console.WriteLine($"[VERIFY] QEMU mode=stage5-noiommu ok ({noIommuEvents.Count} @EVENT records verified, exit=33)");
+
+                string vtdSerial = LaunchQemuAndReadSerial(repoRoot, "stage5-vtd", attachNvme: true, enableVtd: true);
+                List<TelemetryEvent> vtdEvents = TelemetryParser.Parse(vtdSerial);
+                AssertCommonStage1Events(vtdEvents, "stage5-vtd");
+                AssertStage5VtdEvents(vtdEvents, expectedSeed);
+                Console.WriteLine($"[VERIFY] QEMU mode=stage5-vtd ok ({vtdEvents.Count} @EVENT records verified, exit=33)");
+                return;
+            }
+
+            string serialOutput = LaunchQemuAndReadSerial(repoRoot, runMode, attachNvme: false, enableVtd: false);
             List<TelemetryEvent> events = TelemetryParser.Parse(serialOutput);
             AssertCommonStage1Events(events, runMode);
             AssertModeSpecificEvents(events, runMode, expectedSeed);
@@ -59,13 +76,16 @@ namespace Basalt.Verify
             Console.WriteLine($"[VERIFY] QEMU mode={runMode} ok ({events.Count} @EVENT records verified, exit=33)");
         }
 
-        /// <summary>Launches headless QEMU with OVMF, enforces the 20s timeout and exit code 33, and returns the serial log.</summary>
+        /// <summary>Launches headless QEMU with OVMF, optional NVMe disk, and optional Intel VT-d IOMMU, enforcing exit code 33.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="runMode">Mode label for log file naming.</param>
+        /// <param name="attachNvme">True to attach a dedicated 16 MiB raw NVMe namespace with serial=deadbeef.</param>
+        /// <param name="enableVtd">True to enable q35 split irqchip and intel-iommu with intremap, caching-mode, and EIM.</param>
         /// <returns>Complete captured COM1 serial output.</returns>
-        private static string LaunchQemuAndReadSerial(string repoRoot, string runMode)
+        private static string LaunchQemuAndReadSerial(string repoRoot, string runMode, bool attachNvme, bool enableVtd)
         {
             string espImg = Path.Combine(repoRoot, "artifacts", "basalt-esp.img");
+            string nvmeImg = Path.Combine(repoRoot, "artifacts", "basalt-nvme.img");
             string ovmfCode = "/usr/share/edk2/x64/OVMF_CODE.4m.fd";
             string ovmfVarsSrc = "/usr/share/edk2/x64/OVMF_VARS.4m.fd";
             string ovmfVarsDst = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.4m.fd");
@@ -81,6 +101,11 @@ namespace Basalt.Verify
             {
                 File.Delete(serialLog);
             }
+            if (attachNvme)
+            {
+                using var fs = new FileStream(nvmeImg, FileMode.Create, FileAccess.Write, FileShare.None);
+                fs.SetLength(16L * 1024L * 1024L);
+            }
 
             bool useKvm = ProcessRunner.CanAccessKvm();
             var qemuArgs = new List<string>
@@ -90,7 +115,7 @@ namespace Basalt.Verify
                 "-vga", "std",
                 "-monitor", "none",
                 "-no-reboot",
-                "-machine", "q35",
+                "-machine", enableVtd ? "q35,kernel-irqchip=split" : "q35",
                 "-smp", "4",
                 "-m", "512M",
                 "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
@@ -101,6 +126,18 @@ namespace Basalt.Verify
                 "-boot", "strict=on",
                 "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"
             };
+
+            if (enableVtd)
+            {
+                qemuArgs.AddRange(["-device", "intel-iommu,intremap=on,caching-mode=on,eim=on"]);
+            }
+            if (attachNvme)
+            {
+                qemuArgs.AddRange([
+                    "-drive", $"if=none,id=nvmedisk,format=raw,aio=threads,file={nvmeImg}",
+                    "-device", "nvme,drive=nvmedisk,serial=deadbeef"
+                ]);
+            }
 
             if (useKvm)
             {
@@ -254,7 +291,8 @@ namespace Basalt.Verify
                 if (TelemetryParser.Find(events, "stage2", "complete") != null ||
                     TelemetryParser.Find(events, "stage3a", "complete") != null ||
                     TelemetryParser.Find(events, "stage3b", "complete") != null ||
-                    TelemetryParser.Find(events, "stage4", "complete") != null)
+                    TelemetryParser.Find(events, "stage4", "complete") != null ||
+                    TelemetryParser.Find(events, "stage5", "complete") != null)
                 {
                     throw new InvalidOperationException("Boot mode unexpectedly executed verification stages");
                 }
@@ -465,6 +503,101 @@ namespace Basalt.Verify
             TelemetryParser.RequirePass(events, "stage2", "complete");
         }
 
+        /// <summary>Asserts Stage 5 Boot 1 telemetry proving mandatory fail-closed IommuRequired enforcement without hardware IOMMU.</summary>
+        /// <param name="events">Parsed telemetry events.</param>
+        /// <param name="expectedSeed">Expected 64-bit deterministic seed.</param>
+        private static void AssertStage5NoIommuEvents(List<TelemetryEvent> events, ulong expectedSeed)
+        {
+            TelemetryEvent cfg = TelemetryParser.RequirePass(events, "boot", "config");
+            if (cfg.GetString("mode") != "verify" || cfg.GetUInt64("stage_req") != 5 || cfg.GetUInt64("seed") != expectedSeed || cfg.GetUInt64("source") != 1)
+            {
+                throw new InvalidOperationException("Stage 5 no-IOMMU boot/config telemetry mismatch");
+            }
+            AssertSmpBringUpEvents(events, "stage5-noiommu");
+            TelemetryEvent initEv = TelemetryParser.RequirePass(events, "iommu", "init");
+            if (initEv.GetUInt64("active") != 0 || initEv.GetUInt64("devices") == 0)
+            {
+                throw new InvalidOperationException("Stage 5 no-IOMMU expected active=0 and discovered PCIe devices > 0");
+            }
+            TelemetryEvent enf = TelemetryParser.RequirePass(events, "stage5", "iommu_required_enforced");
+            if (enf.GetUInt64("nvme_found") != 1 ||
+                enf.GetUInt64("bind_rejected") != 1 ||
+                enf.GetUInt64("bar_rejected") != 1 ||
+                enf.GetUInt64("irq_rejected") != 1 ||
+                enf.GetUInt64("leaked") != 0)
+            {
+                throw new InvalidOperationException("Stage 5 no-IOMMU iommu_required_enforced telemetry mismatch");
+            }
+            AssertAuditEvent(TelemetryParser.RequirePass(events, "stage5", "audit"), expectTasksZero: true, expectVmosZero: true, expectLiveNonZero: false);
+            TelemetryParser.RequirePass(events, "stage5", "complete");
+        }
+
+        /// <summary>Asserts Stage 5 Boot 2 telemetry proving Intel VT-d default-deny, MSI-X mediation, Ring-3 G# NVMe DMA, and rogue DMA containment.</summary>
+        /// <param name="events">Parsed telemetry events.</param>
+        /// <param name="expectedSeed">Expected 64-bit deterministic seed.</param>
+        private static void AssertStage5VtdEvents(List<TelemetryEvent> events, ulong expectedSeed)
+        {
+            TelemetryEvent cfg = TelemetryParser.RequirePass(events, "boot", "config");
+            if (cfg.GetString("mode") != "verify" || cfg.GetUInt64("stage_req") != 5 || cfg.GetUInt64("seed") != expectedSeed || cfg.GetUInt64("source") != 1)
+            {
+                throw new InvalidOperationException("Stage 5 VT-d boot/config telemetry mismatch");
+            }
+            AssertSmpBringUpEvents(events, "stage5-vtd");
+            TelemetryEvent initEv = TelemetryParser.RequirePass(events, "iommu", "init");
+            if (initEv.GetUInt64("active") != 1 ||
+                initEv.GetString("kind") != "vtd" ||
+                initEv.GetUInt64("intremap") != 1 ||
+                initEv.GetUInt64("dmar") == 0 ||
+                initEv.GetUInt64("devices") == 0 ||
+                initEv.GetUInt64("iommu_frames") == 0)
+            {
+                throw new InvalidOperationException("Stage 5 VT-d iommu/init telemetry mismatch");
+            }
+            TelemetryEvent stageEv = TelemetryParser.RequirePass(events, "stage5", "nvme_sip_stage");
+            if (stageEv.GetUInt64("nvme_bytes") == 0 || stageEv.GetUInt64("msix_vectors") < 2 || stageEv.GetUInt64("leaked") != 0)
+            {
+                throw new InvalidOperationException("Stage 5 nvme_sip_stage telemetry mismatch");
+            }
+            TelemetryEvent msixEv = TelemetryParser.RequirePass(events, "stage5", "msix_bar_mediation");
+            if (msixEv.GetUInt64("bar0_mapped") != 1 ||
+                msixEv.GetUInt64("msix_excluded") != 1 ||
+                msixEv.GetUInt64("pf_vec") != 14 ||
+                msixEv.GetUInt64("leaked") != 0)
+            {
+                throw new InvalidOperationException("Stage 5 msix_bar_mediation telemetry mismatch");
+            }
+            TelemetryEvent liveAudit = TelemetryParser.RequirePass(events, "stage5", "audit_live");
+            AssertAuditEvent(liveAudit, expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+            if (liveAudit.GetUInt64("iommu") == 0)
+            {
+                throw new InvalidOperationException("Stage 5 audit_live expected non-zero IOMMU frames");
+            }
+            TelemetryEvent rwEv = TelemetryParser.RequirePass(events, "stage5", "nvme_identify_rw_dma");
+            if (rwEv.GetUInt64("serial_ok") != 1 ||
+                rwEv.GetUInt64("ns_blocks") == 0 ||
+                rwEv.GetUInt64("sectors") != 8 ||
+                rwEv.GetUInt64("admin_irqs") == 0 ||
+                rwEv.GetUInt64("io_irqs") == 0 ||
+                rwEv.GetUInt64("derived_revoke_ok") != 1 ||
+                rwEv.GetUInt64("leaked") != 0)
+            {
+                throw new InvalidOperationException("Stage 5 nvme_identify_rw_dma telemetry mismatch");
+            }
+            TelemetryEvent rogueEv = TelemetryParser.RequirePass(events, "stage5", "rogue_dma_canary_respawn");
+            if (rogueEv.GetUInt64("hw_faults") == 0 ||
+                rogueEv.GetUInt64("fault_kind") != 0x100UL ||
+                rogueEv.GetUInt64("canary_intact") != 1 ||
+                rogueEv.GetUInt64("rogue_killed") != 1 ||
+                rogueEv.GetUInt64("respawn_ok") != 1 ||
+                rogueEv.GetUInt64("respawn_sectors") != 8 ||
+                rogueEv.GetUInt64("leaked") != 0)
+            {
+                throw new InvalidOperationException("Stage 5 rogue_dma_canary_respawn telemetry mismatch");
+            }
+            AssertAuditEvent(TelemetryParser.RequirePass(events, "stage5", "audit"), expectTasksZero: true, expectVmosZero: true, expectLiveNonZero: false);
+            TelemetryParser.RequirePass(events, "stage5", "complete");
+        }
+
         /// <summary>Asserts ACPI MADT, Local APIC timer calibration, and 4-core SMP online events.</summary>
         /// <param name="events">Parsed telemetry events.</param>
         /// <param name="runMode">Mode label for error diagnostics.</param>
@@ -502,15 +635,16 @@ namespace Basalt.Verify
             ulong tasks = ev.GetUInt64("tasks");
             ulong threads = ev.GetUInt64("threads");
             ulong vmos = ev.GetUInt64("vmos");
+            ulong iommu = ev.GetUInt64("iommu");
             ulong rwx = ev.GetUInt64("rwx");
             ulong sup = ev.GetUInt64("sup");
             ulong handles = ev.GetUInt64("handles");
             ulong delta = ev.GetUInt64("delta");
 
             if (free != popcount || delta != 0 || rwx != 0 || sup != 0 || handles != 0 ||
-                (free + ktables + cpu + tasks + threads + vmos) != total)
+                (free + ktables + cpu + tasks + threads + vmos + iommu) != total)
             {
-                throw new InvalidOperationException($"Audit failed on {ev.Stage}/{ev.Gate}: total={total} free={free} pop={popcount} ktables={ktables} cpu={cpu} tasks={tasks} threads={threads} vmos={vmos} rwx={rwx} sup={sup} handles={handles} delta={delta}");
+                throw new InvalidOperationException($"Audit failed on {ev.Stage}/{ev.Gate}: total={total} free={free} pop={popcount} ktables={ktables} cpu={cpu} tasks={tasks} threads={threads} vmos={vmos} iommu={iommu} rwx={rwx} sup={sup} handles={handles} delta={delta}");
             }
             if (expectTasksZero && (tasks != 0 || threads != 0))
             {

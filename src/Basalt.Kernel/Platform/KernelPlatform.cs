@@ -186,6 +186,125 @@ namespace Basalt.Kernel.Platform
             return CpuLocal.GetAllocatedStackFramePhys(index);
         }
 
+        /// <summary>Reads a volatile 8-bit hardware MMIO register at physical address <paramref name="physAddr"/>.</summary>
+        /// <param name="physAddr">Physical byte address.</param>
+        /// <returns>The 8-bit register value.</returns>
+        internal static byte ReadMmioU8(ulong physAddr)
+        {
+            return CpuNative.VolatileReadU8((byte*)PhysToVirt(physAddr));
+        }
+
+        /// <summary>Reads a volatile 16-bit hardware MMIO register at physical address <paramref name="physAddr"/>.</summary>
+        /// <param name="physAddr">2-byte-aligned physical address.</param>
+        /// <returns>The 16-bit register value.</returns>
+        internal static ushort ReadMmioU16(ulong physAddr)
+        {
+            return CpuNative.VolatileReadU16((ushort*)PhysToVirt(physAddr));
+        }
+
+        /// <summary>Reads a volatile 32-bit hardware MMIO register at physical address <paramref name="physAddr"/>.</summary>
+        /// <param name="physAddr">4-byte-aligned physical address.</param>
+        /// <returns>The 32-bit register value.</returns>
+        internal static uint ReadMmioU32(ulong physAddr)
+        {
+            return CpuNative.VolatileReadU32((uint*)PhysToVirt(physAddr));
+        }
+
+        /// <summary>Reads a volatile 64-bit hardware MMIO register at physical address <paramref name="physAddr"/>.</summary>
+        /// <param name="physAddr">8-byte-aligned physical address.</param>
+        /// <returns>The 64-bit register value.</returns>
+        internal static ulong ReadMmioU64(ulong physAddr)
+        {
+            return CpuNative.VolatileReadU64((ulong*)PhysToVirt(physAddr));
+        }
+
+        /// <summary>Writes a volatile 8-bit hardware MMIO register at physical address <paramref name="physAddr"/>.</summary>
+        /// <param name="physAddr">Physical byte address.</param>
+        /// <param name="value">8-bit value to store.</param>
+        internal static void WriteMmioU8(ulong physAddr, byte value)
+        {
+            CpuNative.VolatileWriteU8((byte*)PhysToVirt(physAddr), value);
+        }
+
+        /// <summary>Writes a volatile 16-bit hardware MMIO register at physical address <paramref name="physAddr"/>.</summary>
+        /// <param name="physAddr">2-byte-aligned physical address.</param>
+        /// <param name="value">16-bit value to store.</param>
+        internal static void WriteMmioU16(ulong physAddr, ushort value)
+        {
+            CpuNative.VolatileWriteU16((ushort*)PhysToVirt(physAddr), value);
+        }
+
+        /// <summary>Writes a volatile 32-bit hardware MMIO register at physical address <paramref name="physAddr"/>.</summary>
+        /// <param name="physAddr">4-byte-aligned physical address.</param>
+        /// <param name="value">32-bit value to store.</param>
+        internal static void WriteMmioU32(ulong physAddr, uint value)
+        {
+            CpuNative.VolatileWriteU32((uint*)PhysToVirt(physAddr), value);
+        }
+
+        /// <summary>Writes a volatile 64-bit hardware MMIO register at physical address <paramref name="physAddr"/>.</summary>
+        /// <param name="physAddr">8-byte-aligned physical address.</param>
+        /// <param name="value">64-bit value to store.</param>
+        internal static void WriteMmioU64(ulong physAddr, ulong value)
+        {
+            CpuNative.VolatileWriteU64((ulong*)PhysToVirt(physAddr), value);
+        }
+
+        /// <summary>Flushes a modified IOMMU translation table cache line when hardware page-walk coherency is absent.</summary>
+        /// <param name="virtAddr">Virtual address inside the modified table entry.</param>
+        /// <param name="coherent">True when hardware IOMMU page walks snoop CPU caches.</param>
+        internal static void FlushCacheLineIfNeeded(ulong virtAddr, bool coherent)
+        {
+            if (!coherent)
+            {
+                CpuNative.Clflush(virtAddr);
+            }
+        }
+
+        /// <summary>Updates hardware IOMMU context or device-table entry for <paramref name="bdf"/> and completes synchronous context and IOTLB invalidation.</summary>
+        /// <param name="unitIndex">Owning IOMMU hardware unit index.</param>
+        /// <param name="bdf">16-bit PCI Bus/Device/Function requester identifier.</param>
+        /// <param name="domainId">Non-zero hardware domain identifier.</param>
+        /// <param name="slptRootPhys">4 KiB physical root address of the device second-level page table, or 0 when clearing.</param>
+        /// <param name="agawCode">VT-d address-width code (1 for 39-bit 3-level, 2 for 48-bit 4-level).</param>
+        /// <param name="present">True to install the active domain translation, or false to clear to default-deny.</param>
+        internal static void IommuSyncDomain(
+            byte unitIndex,
+            ushort bdf,
+            ushort domainId,
+            ulong slptRootPhys,
+            byte agawCode,
+            bool present)
+        {
+            IommuHardware.SyncDeviceContextAndFlush(unitIndex, bdf, domainId, slptRootPhys, agawCode, present);
+        }
+
+        /// <summary>Executes a synchronous hardware IOTLB invalidation for <paramref name="domainId"/> on <paramref name="unitIndex"/>.</summary>
+        /// <param name="unitIndex">Owning IOMMU hardware unit index.</param>
+        /// <param name="domainId">Non-zero hardware domain identifier.</param>
+        internal static void IommuSyncIotlb(byte unitIndex, ushort domainId)
+        {
+            IommuHardware.FlushIotlbSynchronous(unitIndex, domainId);
+        }
+
+        /// <summary>Programs an IOMMU interrupt-remapping entry, flushes IEC synchronously, and updates the hardware MSI-X table entry.</summary>
+        /// <param name="unitIndex">Owning IOMMU hardware unit index.</param>
+        /// <param name="irteIndex">Zero-based IRTE slot index.</param>
+        /// <param name="bdf">16-bit PCI Bus/Device/Function requester identifier locked in IRTE SID.</param>
+        /// <param name="cpuVector">Target CPU IDT interrupt vector.</param>
+        /// <param name="msixEntryPhys">Physical address of the 16-byte PCIe MSI-X table entry.</param>
+        /// <param name="enable">True to enable remapped delivery, or false to mask and clear the IRTE.</param>
+        internal static void IommuProgramIrteAndMsix(
+            byte unitIndex,
+            uint irteIndex,
+            ushort bdf,
+            byte cpuVector,
+            ulong msixEntryPhys,
+            bool enable)
+        {
+            IommuHardware.ProgramIrteAndMsix(unitIndex, irteIndex, bdf, cpuVector, msixEntryPhys, enable);
+        }
+
         /// <summary>Logs a fatal kernel panic message, signals failure on GOP, and exits QEMU with a failure code.</summary>
         /// <param name="message">The diagnostic panic message.</param>
         internal static void Panic(string message)

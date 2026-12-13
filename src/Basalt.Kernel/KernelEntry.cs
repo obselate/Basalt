@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Audit;
+using Basalt.Kernel.Io;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Sched;
 using Basalt.Kernel.Tasks;
@@ -301,6 +302,7 @@ namespace Basalt.Kernel
                 }
             }
             Scheduler.Initialize();
+            IommuHardware.InitializeAfterSmp();
 
             if (config.Mode == BootMode.Boot)
             {
@@ -418,6 +420,31 @@ namespace Basalt.Kernel
                 Telemetry.Begin("stage4", "complete", "pass");
                 Telemetry.End();
                 SerialCom1.WriteLine("[PASS] STAGE4");
+                CpuNative.QemuExit(0x10);
+                return;
+            }
+
+            if (config.Mode == BootMode.Verify && config.Stage == 5)
+            {
+                if (!Stage5Proof.Run(config.Seed))
+                {
+                    GopConsole.FillBanner(0x00CC2222u, 32);
+                    CpuNative.QemuExit(0x21);
+                }
+
+                AuditReport stage5Audit = KernelAudit.VerifyAll();
+                Telemetry.EmitAudit("stage5", "audit", in stage5Audit);
+                if (!stage5Audit.Passed)
+                {
+                    SerialCom1.WriteLine("[FAIL] Stage 5 final double-entry kernel audit failed");
+                    GopConsole.FillBanner(0x00CC2222u, 32);
+                    CpuNative.QemuExit(0x21);
+                }
+
+                GopConsole.FillBanner(0x0022AA44u, 32);
+                Telemetry.Begin("stage5", "complete", "pass");
+                Telemetry.End();
+                SerialCom1.WriteLine("[PASS] STAGE5");
                 CpuNative.QemuExit(0x10);
                 return;
             }

@@ -40,6 +40,15 @@ public shared class SipAbi {
     /// TaskFlags bit creating a Stage 4 Pico-process container.
     public const TaskFlagPicoProcess uint64 = 2UL
 
+    /// DmaRights bitmask permitting hardware DMA reads from bound VMO pages.
+    public const DmaRead uint64 = 1UL
+
+    /// DmaRights bitmask permitting hardware DMA writes into bound VMO pages.
+    public const DmaWrite uint64 = 2UL
+
+    /// DmaRights bitmask permitting bidirectional hardware DMA access to bound VMO pages.
+    public const DmaReadWrite uint64 = 3UL
+
     /// Explicit Call 8 sentinel terminating the calling thread cleanly.
     public const ThreadExitMagic uint64 = 0xBA5A1708E8170001UL
 
@@ -296,5 +305,38 @@ public shared class SipAbi {
             out signaledIndex,
             out ignored
         )
+    }
+
+    /// Maps a VMO into a PCIe device's hardware IOMMU Second-Level Page Table at <paramref name="iova"/> (Call 12).
+    /// @param deviceCapHandle Exclusive DeviceCap capability handle with Map rights.
+    /// @param vmoHandle VMO capability handle with Map and matching Read/Write rights.
+    /// @param iova 4 KiB-aligned non-zero target I/O virtual address.
+    /// @param dmaRights Hardware DMA read/write permission mask.
+    /// @returns Signed KernelStatus code.
+    public func IommuBindVmo(deviceCapHandle uint64, vmoHandle uint64, iova uint64, dmaRights uint64) int64 {
+        var o0 uint64 = 0UL
+        var o1 uint64 = 0UL
+        return Syscall6(12UL, deviceCapHandle, vmoHandle, iova, dmaRights, 0UL, 0UL, out o0, out o1)
+    }
+
+    /// Maps non-MSI-X pages of PCIe <paramref name="barIndex"/> into the calling task as uncacheable RW+NX (Call 13).
+    /// @param deviceCapHandle Exclusive DeviceCap capability handle with Map rights.
+    /// @param barIndex PCI BAR index (0 to 5).
+    /// @param targetVaddr 4 KiB-aligned Ring-3 virtual destination base address.
+    /// @param mappedVaddr Receives the mapped Ring-3 virtual base address.
+    /// @returns Signed KernelStatus code.
+    public func MmioMapBar(deviceCapHandle uint64, barIndex uint64, targetVaddr uint64, out mappedVaddr uint64) int64 {
+        var ignored uint64 = 0UL
+        return Syscall6(13UL, deviceCapHandle, barIndex, targetVaddr, 0UL, 0UL, 0UL, out mappedVaddr, out ignored)
+    }
+
+    /// Allocates an IOMMU IRTE slot, programs the kernel-mediated MSI-X table entry, and returns an IrqEvent handle (Call 14).
+    /// @param deviceCapHandle Exclusive DeviceCap capability handle with Manage rights.
+    /// @param vectorIndex Zero-based PCIe MSI-X vector index.
+    /// @param irqEventHandle Receives the packed 64-bit IrqEvent capability handle.
+    /// @returns Signed KernelStatus code.
+    public func IrqBindEvent(deviceCapHandle uint64, vectorIndex uint64, out irqEventHandle uint64) int64 {
+        var ignored uint64 = 0UL
+        return Syscall6(14UL, deviceCapHandle, vectorIndex, 0UL, 0UL, 0UL, 0UL, out irqEventHandle, out ignored)
     }
 }

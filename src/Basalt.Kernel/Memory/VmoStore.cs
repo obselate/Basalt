@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Capabilities;
+using Basalt.Kernel.Io;
 using Basalt.Kernel.Platform;
 using Basalt.Kernel.Sync;
 using Basalt.Kernel.Tasks;
@@ -1125,6 +1126,7 @@ namespace Basalt.Kernel.Memory
                 derived[i].Active = 0;
             }
 
+            IommuDomainStore.UnbindVmoDmaLocked(vmoId, derivedOnly: true);
             KernelPlatform.ShootdownTlb(shootdownMask, 0, fullFlush: true);
             return KernelStatus.Ok;
         }
@@ -1194,6 +1196,7 @@ namespace Basalt.Kernel.Memory
                 return;
             }
 
+            IommuDomainStore.UnbindVmoDmaLocked(vmoId, derivedOnly: false);
             ulong shootdownMask = UnmapAndInvalidateVmoLocked(vmoId);
             if (shootdownMask != 0)
             {
@@ -1309,6 +1312,7 @@ namespace Basalt.Kernel.Memory
                 {
                     continue;
                 }
+                IommuDomainStore.UnbindVmoDmaLocked(v, derivedOnly: false);
                 shootdownMask |= UnmapAndInvalidateVmoLocked(v);
             }
 

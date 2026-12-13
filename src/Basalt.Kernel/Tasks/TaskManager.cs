@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Capabilities;
+using Basalt.Kernel.Io;
 using Basalt.Kernel.Ipc;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
@@ -116,6 +117,7 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Resets all task, thread, channel, and VMO tables prior to starting Ring-3 execution.</summary>
         internal static void Initialize()
         {
+            IommuDomainStore.ResetRuntimeBindings();
             VmoStore.Reset();
             ChannelStore.Reset();
             ThreadManager.Reset();
@@ -373,6 +375,14 @@ namespace Basalt.Kernel.Tasks
                 ThreadControlBlock* th = ThreadManager.GetThreadById(objectId);
                 targetGen = th != null ? th->ObjectGeneration : 0u;
             }
+            else if (kind == ObjectKind.DeviceCap)
+            {
+                targetGen = IommuDomainStore.GetDeviceGenerationLocked(objectId);
+            }
+            else if (kind == ObjectKind.IrqEvent)
+            {
+                targetGen = IommuDomainStore.GetIrqEventGenerationLocked(objectId);
+            }
             return TryInsertHandleWithTargetGenLocked(
                 task,
                 kind,
@@ -485,6 +495,10 @@ namespace Basalt.Kernel.Tasks
             else if (prevKind == ObjectKind.Thread && prevObjectId != 0)
             {
                 ThreadManager.OnThreadHandleClosedLocked(prevObjectId, prevTargetGen);
+            }
+            else if (prevKind == ObjectKind.IrqEvent && prevObjectId != 0)
+            {
+                IommuDomainStore.OnIrqEventClosedLocked(prevObjectId, prevTargetGen, CpuNative.Rdtsc());
             }
         }
 
@@ -684,6 +698,7 @@ namespace Basalt.Kernel.Tasks
             fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
             {
                 SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                IommuDomainStore.OnTaskDestroyedLocked(id);
                 VmoStore.DestroyOwnedByTaskLocked(id);
                 VmoStore.RemoveTaskReferencesLocked(id);
                 IrqSpinLock.Release(vlk, vTok);

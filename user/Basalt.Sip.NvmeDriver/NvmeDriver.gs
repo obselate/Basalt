@@ -1,0 +1,553 @@
+package Basalt.Sip.NvmeDriver
+
+import Basalt.Sip.Common
+import System.Runtime.InteropServices
+
+/// Ring-3 G# PCIe NVMe driver SIP exercising MmioMapBar, IommuBindVmo, IrqBindEvent, MSI-X waits, and DMA containment.
+public shared class NvmeDriverProgram {
+    /// Default Ring-3 virtual base address of the coordination VMO when spawned with coordVaddr equal to zero.
+    public const CoordBase uint64 = 0x0000008002000000UL
+
+    /// Fixed Ring-3 virtual address where PCIe NVMe BAR0 is mapped uncacheable RW+NX.
+    public const Bar0Base uint64 = 0x0000008002200000UL
+
+    /// Fixed Ring-3 virtual address where the 16 KiB Admin and I/O queue VMO is mapped.
+    public const QueueVaddr uint64 = 0x0000008002400000UL
+
+    /// Fixed Ring-3 virtual address where the 16 KiB Identify and sector data VMO is mapped.
+    public const DataVaddr uint64 = 0x0000008002500000UL
+
+    /// Non-identity 4 GiB I/O virtual base address bound for the 16 KiB NVMe queue VMO.
+    public const QueueIova uint64 = 0x0000000100000000UL
+
+    /// Non-identity 8 GiB I/O virtual base address bound for the 16 KiB NVMe data VMO.
+    public const DataIova uint64 = 0x0000000200000000UL
+
+    /// Non-identity 12 GiB I/O virtual base address used to verify derived-VMO DMA revocation.
+    public const DerivedIova uint64 = 0x0000000300000000UL
+
+    /// Byte size of the NVMe queue and data VMOs (four 4 KiB pages each).
+    public const BufferVmoBytes uint64 = 16384UL
+
+    /// Execution mode running Identify, 8-sector Write and Read DMA, and derived-VMO revocation.
+    public const ModeIdentifyAndRw uint64 = 1UL
+
+    /// Execution mode issuing an intentional rogue DMA Read targeting an unbound physical canary address.
+    public const ModeRogueDma uint64 = 2UL
+
+    /// Execution mode run after supervisor respawn to verify persisted 8-sector readback integrity.
+    public const ModeRespawnReadback uint64 = 3UL
+
+    /// Number of entries in each NVMe Submission and Completion Queue.
+    private const QueueDepth uint32 = 16U
+
+    /// Number of 512-byte sectors written and verified (8 sectors = 4096 bytes).
+    private const SectorCount uint64 = 8UL
+
+    /// Maximum poll iterations waiting for NVMe controller RDY transitions.
+    private const ReadySpinLimit uint64 = 2000000UL
+
+    /// Entry point invoked by SipStart with execution mode and optional coordination VMO virtual address.
+    /// @param mode Execution mode selector (1 identify+rw, 2 rogue DMA, 3 post-respawn readback).
+    /// @param coordVaddr Virtual base address of the coordination VMO, or 0 to use CoordBase.
+    @UnmanagedCallersOnly(EntryPoint: "SipMain")
+    public func Main(mode uint64, coordVaddr uint64) void {
+        let baseAddr = if coordVaddr != 0UL {
+            coordVaddr
+        } else {
+            CoordBase
+        }
+        let devCap = SipAbi.ReadU64(baseAddr + 0x00UL)
+        let doneEp = SipAbi.ReadU64(baseAddr + 0x08UL)
+        let seed = SipAbi.ReadU64(baseAddr + 0x10UL)
+        let rogueIova = SipAbi.ReadU64(baseAddr + 0x18UL)
+
+        var barVirt uint64 = 0UL
+        if SipAbi.MmioMapBar(devCap, 0UL, Bar0Base, out barVirt) != 0L {
+            FailAndSignal(baseAddr, doneEp, 0xDEAD0001UL)
+            return
+        }
+
+        let ccCur = SipAbi.ReadU32(barVirt + 0x14UL)
+        if (ccCur & 1U) != 0U {
+            SipAbi.WriteU32(barVirt + 0x14UL, ccCur & 0xFFFFFFFEU)
+            if !WaitControllerReady(barVirt, false) {
+                FailAndSignal(baseAddr, doneEp, 0xDEAD0002UL)
+                return
+            }
+        }
+
+        var queueVmo uint64 = 0UL
+        var dataVmo uint64 = 0UL
+        var mappedQueue uint64 = 0UL
+        var mappedData uint64 = 0UL
+        if SipAbi.VmoCreate(BufferVmoBytes, out queueVmo) != 0L || SipAbi.VmoCreate(BufferVmoBytes, out dataVmo) != 0L {
+            FailAndSignal(baseAddr, doneEp, 0xDEAD0003UL)
+            return
+        }
+        if SipAbi.VmoMap(0UL, queueVmo, QueueVaddr, 0UL, BufferVmoBytes, SipAbi.ProtReadWrite, out mappedQueue) != 0L ||
+            SipAbi.VmoMap(0UL, dataVmo, DataVaddr, 0UL, BufferVmoBytes, SipAbi.ProtReadWrite, out mappedData) != 0L {
+            FailAndSignal(baseAddr, doneEp, 0xDEAD0004UL)
+            return
+        }
+        if SipAbi.IommuBindVmo(devCap, queueVmo, QueueIova, SipAbi.DmaReadWrite) != 0L || SipAbi.IommuBindVmo(
+            devCap,
+            dataVmo,
+            DataIova,
+            SipAbi.DmaReadWrite
+        ) != 0L {
+            FailAndSignal(baseAddr, doneEp, 0xDEAD0005UL)
+            return
+        }
+
+        var adminIrq uint64 = 0UL
+        var ioIrq uint64 = 0UL
+        if SipAbi.IrqBindEvent(devCap, 0UL, out adminIrq) != 0L || SipAbi.IrqBindEvent(devCap, 1UL, out ioIrq) != 0L {
+            FailAndSignal(baseAddr, doneEp, 0xDEAD0006UL)
+            return
+        }
+
+        let capReg = SipAbi.ReadU64(barVirt + 0x00UL)
+        let dstrd = int32((capReg >> 32) & 0xFUL)
+        let dstrdBytes = 4UL << dstrd
+
+        SipAbi.WriteU32(barVirt + 0x24UL, 0x000F000FU)
+        SipAbi.WriteU32(barVirt + 0x28UL, uint32(QueueIova & 0xFFFFFFFFUL))
+        SipAbi.WriteU32(barVirt + 0x2CUL, uint32(QueueIova >> 32))
+        let acqIova = QueueIova + 0x1000UL
+        SipAbi.WriteU32(barVirt + 0x30UL, uint32(acqIova & 0xFFFFFFFFUL))
+        SipAbi.WriteU32(barVirt + 0x34UL, uint32(acqIova >> 32))
+        SipAbi.MemoryFence()
+
+        SipAbi.WriteU32(barVirt + 0x14UL, 0x00460001U)
+        if !WaitControllerReady(barVirt, true) {
+            FailAndSignal(baseAddr, doneEp, 0xDEAD0007UL)
+            return
+        }
+
+        var adminSqTail uint32 = 0U
+        var adminCqHead uint32 = 0U
+        var adminPhase uint32 = 1U
+        var adminIrqCount uint64 = 0UL
+        var nextCid uint32 = 1U
+
+        if !SubmitAndAwait(
+            barVirt,
+            dstrdBytes,
+            0UL,
+            QueueVaddr + 0x0000UL,
+            QueueVaddr + 0x1000UL,
+            adminIrq,
+            0x06U,
+            nextCid,
+            0U,
+            DataIova,
+            1U,
+            0U,
+            0U,
+            ref adminSqTail,
+            ref adminCqHead,
+            ref adminPhase,
+            ref adminIrqCount
+        ) {
+            FailAndSignal(baseAddr, doneEp, 0xDEAD0008UL)
+            return
+        }
+        nextCid = nextCid + 1U
+
+        let serial0 = SipAbi.ReadU64(DataVaddr + 0x04UL)
+        SipAbi.WriteU64(baseAddr + 0x28UL, serial0)
+
+        if !SubmitAndAwait(
+            barVirt,
+            dstrdBytes,
+            0UL,
+            QueueVaddr + 0x0000UL,
+            QueueVaddr + 0x1000UL,
+            adminIrq,
+            0x06U,
+            nextCid,
+            1U,
+            DataIova,
+            0U,
+            0U,
+            0U,
+            ref adminSqTail,
+            ref adminCqHead,
+            ref adminPhase,
+            ref adminIrqCount
+        ) {
+            FailAndSignal(baseAddr, doneEp, 0xDEAD0009UL)
+            return
+        }
+        nextCid = nextCid + 1U
+
+        let nsBlocks = SipAbi.ReadU64(DataVaddr + 0x00UL)
+        SipAbi.WriteU64(baseAddr + 0x30UL, nsBlocks)
+
+        let ioCqIova = QueueIova + 0x3000UL
+        if !SubmitAndAwait(
+            barVirt,
+            dstrdBytes,
+            0UL,
+            QueueVaddr + 0x0000UL,
+            QueueVaddr + 0x1000UL,
+            adminIrq,
+            0x05U,
+            nextCid,
+            0U,
+            ioCqIova,
+            0x000F0001U,
+            0x00010003U,
+            0U,
+            ref adminSqTail,
+            ref adminCqHead,
+            ref adminPhase,
+            ref adminIrqCount
+        ) {
+            FailAndSignal(baseAddr, doneEp, 0xDEAD000AUL)
+            return
+        }
+        nextCid = nextCid + 1U
+
+        let ioSqIova = QueueIova + 0x2000UL
+        if !SubmitAndAwait(
+            barVirt,
+            dstrdBytes,
+            0UL,
+            QueueVaddr + 0x0000UL,
+            QueueVaddr + 0x1000UL,
+            adminIrq,
+            0x01U,
+            nextCid,
+            0U,
+            ioSqIova,
+            0x000F0001U,
+            0x00010001U,
+            0U,
+            ref adminSqTail,
+            ref adminCqHead,
+            ref adminPhase,
+            ref adminIrqCount
+        ) {
+            FailAndSignal(baseAddr, doneEp, 0xDEAD000BUL)
+            return
+        }
+        nextCid = nextCid + 1U
+
+        var ioSqTail uint32 = 0U
+        var ioCqHead uint32 = 0U
+        var ioPhase uint32 = 1U
+        var ioIrqCount uint64 = 0UL
+
+        if mode == ModeRogueDma {
+            WriteSqe(QueueVaddr + 0x2000UL, ioSqTail, 0x02U, nextCid, 1U, rogueIova, 0U, 0U, 7U)
+            ioSqTail = (ioSqTail + 1U) & (QueueDepth - 1U)
+            SipAbi.MemoryFence()
+            SipAbi.WriteU32(barVirt + 0x1000UL + (2UL * dstrdBytes), ioSqTail)
+            SipAbi.MemoryFence()
+            var waitIdx uint64 = 0UL
+            SipAbi.WaitSetWait(0UL, ioIrq, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+            FailAndSignal(baseAddr, doneEp, 0xDEAD00EEUL)
+            return
+        }
+
+        if mode == ModeIdentifyAndRw {
+            FillPattern(DataVaddr + 0x1000UL, seed)
+            if !SubmitAndAwait(
+                barVirt,
+                dstrdBytes,
+                1UL,
+                QueueVaddr + 0x2000UL,
+                QueueVaddr + 0x3000UL,
+                ioIrq,
+                0x01U,
+                nextCid,
+                1U,
+                DataIova + 0x1000UL,
+                0U,
+                0U,
+                7U,
+                ref ioSqTail,
+                ref ioCqHead,
+                ref ioPhase,
+                ref ioIrqCount
+            ) {
+                FailAndSignal(baseAddr, doneEp, 0xDEAD000CUL)
+                return
+            }
+            nextCid = nextCid + 1U
+        }
+
+        ZeroPage(DataVaddr + 0x2000UL)
+        if !SubmitAndAwait(
+            barVirt,
+            dstrdBytes,
+            1UL,
+            QueueVaddr + 0x2000UL,
+            QueueVaddr + 0x3000UL,
+            ioIrq,
+            0x02U,
+            nextCid,
+            1U,
+            DataIova + 0x2000UL,
+            0U,
+            0U,
+            7U,
+            ref ioSqTail,
+            ref ioCqHead,
+            ref ioPhase,
+            ref ioIrqCount
+        ) {
+            FailAndSignal(baseAddr, doneEp, 0xDEAD000DUL)
+            return
+        }
+
+        if !VerifyPattern(DataVaddr + 0x2000UL, seed) {
+            FailAndSignal(baseAddr, doneEp, 0xDEAD000EUL)
+            return
+        }
+
+        if mode == ModeIdentifyAndRw {
+            if !VerifyDerivedDmaRevoke(devCap) {
+                FailAndSignal(baseAddr, doneEp, 0xDEAD000FUL)
+                return
+            }
+            SipAbi.WriteU64(baseAddr + 0x50UL, 1UL)
+        }
+
+        SipAbi.WriteU64(baseAddr + 0x38UL, SectorCount)
+        SipAbi.WriteU64(baseAddr + 0x40UL, adminIrqCount)
+        SipAbi.WriteU64(baseAddr + 0x48UL, ioIrqCount)
+        SipAbi.WriteU64(baseAddr + 0x20UL, 1UL)
+        SipAbi.MemoryFence()
+
+        if doneEp != 0UL {
+            SipAbi.RingSignal(doneEp)
+        }
+
+        if mode == ModeIdentifyAndRw && doneEp != 0UL {
+            var releaseIdx uint64 = 0UL
+            SipAbi.WaitSetWait(0UL, doneEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out releaseIdx)
+        }
+    }
+
+    /// Writes one 64-byte NVMe Submission Queue Entry into <paramref name="sqVaddr"/> at slot <paramref name="slot"/>.
+    /// @param sqVaddr Virtual base address of the Submission Queue page.
+    /// @param slot Zero-based queue entry index (0 to 15).
+    /// @param opcode NVMe command opcode byte.
+    /// @param cid Command identifier written into DW0 upper 16 bits.
+    /// @param nsid Target NVMe namespace identifier (0 for Admin).
+    /// @param prp1 4 KiB-aligned IOVA for PRP1.
+    /// @param dw10 Command-specific dword 10.
+    /// @param dw11 Command-specific dword 11.
+    /// @param dw12 Command-specific dword 12.
+    private func WriteSqe(
+        sqVaddr uint64,
+        slot uint32,
+        opcode uint32,
+        cid uint32,
+        nsid uint32,
+        prp1 uint64,
+        dw10 uint32,
+        dw11 uint32,
+        dw12 uint32
+    ) void {
+        let entry = sqVaddr + (uint64(slot) * 64UL)
+        var off uint64 = 0UL
+        while off < 64UL {
+            SipAbi.WriteU64(entry + off, 0UL)
+            off = off + 8UL
+        }
+        SipAbi.WriteU32(entry + 0x00UL, (opcode & 0xFFU) | ((cid & 0xFFFFU) << 16))
+        SipAbi.WriteU32(entry + 0x04UL, nsid)
+        SipAbi.WriteU64(entry + 0x18UL, prp1)
+        SipAbi.WriteU32(entry + 0x28UL, dw10)
+        SipAbi.WriteU32(entry + 0x2CUL, dw11)
+        SipAbi.WriteU32(entry + 0x30UL, dw12)
+    }
+
+    /// Submits one NVMe command, rings the SQ tail doorbell, awaits its MSI-X IrqEvent via WaitSetWait, and checks CQE status.
+    /// @param barVirt Mapped BAR0 Ring-3 virtual base address.
+    /// @param dstrdBytes NVMe doorbell stride in bytes.
+    /// @param qid Queue identifier (0 for Admin, 1 for I/O).
+    /// @param sqVaddr Virtual base address of the Submission Queue page.
+    /// @param cqVaddr Virtual base address of the Completion Queue page.
+    /// @param irqHandle Bound IrqEvent capability handle for this queue's MSI-X vector.
+    /// @param opcode NVMe command opcode byte.
+    /// @param cid Unique 16-bit command identifier.
+    /// @param nsid Target NVMe namespace identifier.
+    /// @param prp1 4 KiB-aligned IOVA for PRP1.
+    /// @param dw10 Command-specific dword 10.
+    /// @param dw11 Command-specific dword 11.
+    /// @param dw12 Command-specific dword 12.
+    /// @param sqTail Running Submission Queue tail index updated on submission.
+    /// @param cqHead Running Completion Queue head index updated on completion.
+    /// @param phase Expected Completion Queue phase bit flipped on wrap.
+    /// @param irqWakeups Running count of WaitSetWait interrupt wakeups observed.
+    /// @returns True when the CQE completes with zero NVMe status code.
+    private func SubmitAndAwait(
+        barVirt uint64,
+        dstrdBytes uint64,
+        qid uint64,
+        sqVaddr uint64,
+        cqVaddr uint64,
+        irqHandle uint64,
+        opcode uint32,
+        cid uint32,
+        nsid uint32,
+        prp1 uint64,
+        dw10 uint32,
+        dw11 uint32,
+        dw12 uint32,
+        ref sqTail uint32,
+        ref cqHead uint32,
+        ref phase uint32,
+        ref irqWakeups uint64
+    ) bool {
+        WriteSqe(sqVaddr, sqTail, opcode, cid, nsid, prp1, dw10, dw11, dw12)
+        sqTail = (sqTail + 1U) & (QueueDepth - 1U)
+        SipAbi.MemoryFence()
+        let sqDoorbell = barVirt + 0x1000UL + ((2UL * qid) * dstrdBytes)
+        SipAbi.WriteU32(sqDoorbell, sqTail)
+
+        let cqeAddr = cqVaddr + (uint64(cqHead) * 16UL)
+        var dw3 uint32 = 0U
+        var spins uint64 = 0UL
+        while spins < 64UL {
+            SipAbi.MemoryFence()
+            dw3 = SipAbi.ReadU32(cqeAddr + 0x0CUL)
+            if ((dw3 >> 16) & 1U) == phase {
+                break
+            }
+            var waitIdx uint64 = 0UL
+            let wst = SipAbi.WaitSetWait(0UL, irqHandle, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+            if wst != 0L {
+                return false
+            }
+            irqWakeups = irqWakeups + 1UL
+            spins = spins + 1UL
+        }
+
+        if ((dw3 >> 16) & 1U) != phase {
+            return false
+        }
+        let statusField = (dw3 >> 17) & 0x7FFFU
+        let nextHead = cqHead + 1U
+        if nextHead >= QueueDepth {
+            cqHead = 0U
+            phase = phase ^ 1U
+        } else {
+            cqHead = nextHead
+        }
+        let cqDoorbell = barVirt + 0x1000UL + (((2UL * qid) + 1UL) * dstrdBytes)
+        SipAbi.WriteU32(cqDoorbell, cqHead)
+        return statusField == 0U
+    }
+
+    /// Polls NVMe CSTS.RDY until it matches <paramref name="expectReady"/> or times out.
+    /// @param barVirt Mapped BAR0 virtual base address.
+    /// @param expectReady True to wait for RDY=1, or false to wait for RDY=0.
+    /// @returns True when CSTS.RDY reaches the expected state without CFS fatal error.
+    private func WaitControllerReady(barVirt uint64, expectReady bool) bool {
+        var i uint64 = 0UL
+        while i < ReadySpinLimit {
+            let csts = SipAbi.ReadU32(barVirt + 0x1CUL)
+            if (csts & 2U) != 0U {
+                return false
+            }
+            let isReady = (csts & 1U) != 0U
+            if isReady == expectReady {
+                return true
+            }
+            SipAbi.SpinPause()
+            i = i + 1UL
+        }
+        return false
+    }
+
+    /// Verifies that binding an attenuated derived VMO grant for DMA succeeds and that CapRevoke synchronously unbinds it.
+    /// @param devCap Exclusive DeviceCap capability handle.
+    /// @returns True when derived DMA bind, revocation, rejected rebind, and root close all succeed cleanly.
+    private func VerifyDerivedDmaRevoke(devCap uint64) bool {
+        var rootVmo uint64 = 0UL
+        if SipAbi.VmoCreate(4096UL, out rootVmo) != 0L {
+            return false
+        }
+        var derivedVmo uint64 = 0UL
+        let grantRights = SipAbi.RightsRead | SipAbi.RightsMap
+        if SipAbi.VmoGrant(rootVmo, grantRights, out derivedVmo) != 0L {
+            SipAbi.CapRevoke(rootVmo, 1UL)
+            return false
+        }
+        let rwDenied = SipAbi.IommuBindVmo(devCap, derivedVmo, DerivedIova, SipAbi.DmaReadWrite)
+        if rwDenied == 0L {
+            SipAbi.CapRevoke(rootVmo, 1UL)
+            return false
+        }
+        if SipAbi.IommuBindVmo(devCap, derivedVmo, DerivedIova, SipAbi.DmaRead) != 0L {
+            SipAbi.CapRevoke(rootVmo, 1UL)
+            return false
+        }
+        if SipAbi.CapRevoke(rootVmo, 0UL) != 0L {
+            SipAbi.CapRevoke(rootVmo, 1UL)
+            return false
+        }
+        let rebindSt = SipAbi.IommuBindVmo(devCap, derivedVmo, DerivedIova, SipAbi.DmaRead)
+        let closeSt = SipAbi.CapRevoke(rootVmo, 1UL)
+        return rebindSt != 0L && closeSt == 0L
+    }
+
+    /// Fills one 4 KiB page (8 sectors) with a deterministic seed-derived 64-bit pattern.
+    /// @param pageVaddr Ring-3 virtual base address of the 4 KiB page.
+    /// @param seed Deterministic run seed.
+    private func FillPattern(pageVaddr uint64, seed uint64) void {
+        var i uint64 = 0UL
+        while i < 512UL {
+            let word = (seed ^ 0xBA5A170500000000UL) + (i * 0x9E3779B97F4A7C15UL)
+            SipAbi.WriteU64(pageVaddr + (i * 8UL), word)
+            i = i + 1UL
+        }
+        SipAbi.MemoryFence()
+    }
+
+    /// Zeroes one 4 KiB page before an NVMe DMA readback operation.
+    /// @param pageVaddr Ring-3 virtual base address of the 4 KiB page.
+    private func ZeroPage(pageVaddr uint64) void {
+        var i uint64 = 0UL
+        while i < 512UL {
+            SipAbi.WriteU64(pageVaddr + (i * 8UL), 0UL)
+            i = i + 1UL
+        }
+        SipAbi.MemoryFence()
+    }
+
+    /// Verifies that every 64-bit word in a 4 KiB page matches the deterministic pattern for <paramref name="seed"/>.
+    /// @param pageVaddr Ring-3 virtual base address of the readback 4 KiB page.
+    /// @param seed Deterministic run seed.
+    /// @returns True when all 512 words match without mismatch.
+    private func VerifyPattern(pageVaddr uint64, seed uint64) bool {
+        SipAbi.MemoryFence()
+        var i uint64 = 0UL
+        while i < 512UL {
+            let expected = (seed ^ 0xBA5A170500000000UL) + (i * 0x9E3779B97F4A7C15UL)
+            if SipAbi.ReadU64(pageVaddr + (i * 8UL)) != expected {
+                return false
+            }
+            i = i + 1UL
+        }
+        return true
+    }
+
+    /// Records a diagnostic failure code into the coordination VMO and signals <paramref name="doneEp"/>.
+    /// @param baseAddr Coordination VMO virtual base address.
+    /// @param doneEp Completion channel endpoint handle, or 0.
+    /// @param code Non-zero error diagnostic code.
+    private func FailAndSignal(baseAddr uint64, doneEp uint64, code uint64) void {
+        SipAbi.WriteU64(baseAddr + 0x20UL, code)
+        SipAbi.MemoryFence()
+        if doneEp != 0UL {
+            SipAbi.RingSignal(doneEp)
+        }
+    }
+}

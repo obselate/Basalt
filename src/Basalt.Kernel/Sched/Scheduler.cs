@@ -131,6 +131,8 @@ namespace Basalt.Kernel.Sched
         /// <returns>True if a thread was popped and dispatched (or skipped), or false when no runnable work is available.</returns>
         internal static bool TryRunNextOnCurrentCore()
         {
+            IommuHardware.DrainPendingFaults();
+
             uint cpuId = CpuLocal.Current()->CpuId;
             ulong cpuBit = 1UL << (int)cpuId;
             fixed (ulong* activePtr = &ActiveRunningCpuMask)
@@ -228,6 +230,7 @@ namespace Basalt.Kernel.Sched
             while (true)
             {
                 CpuNative.SaveAndDisableIrqs();
+                IommuHardware.DrainPendingFaults();
                 ulong nextWaitDeadline = ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(CpuNative.Rdtsc());
                 if (TryRunNextOnCurrentCore())
                 {

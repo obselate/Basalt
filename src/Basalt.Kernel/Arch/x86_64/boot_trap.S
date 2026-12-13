@@ -137,6 +137,26 @@ AsmAtomicCompareExchangeU32:
     lock cmpxchg dword ptr [rcx], edx
     ret
 
+.global AsmVolatileReadU8
+AsmVolatileReadU8:
+    movzx eax, byte ptr [rcx]
+    ret
+
+.global AsmVolatileWriteU8
+AsmVolatileWriteU8:
+    mov byte ptr [rcx], dl
+    ret
+
+.global AsmVolatileReadU16
+AsmVolatileReadU16:
+    movzx eax, word ptr [rcx]
+    ret
+
+.global AsmVolatileWriteU16
+AsmVolatileWriteU16:
+    mov word ptr [rcx], dx
+    ret
+
 .global AsmVolatileReadU32
 AsmVolatileReadU32:
     mov eax, dword ptr [rcx]
@@ -155,6 +175,12 @@ AsmVolatileReadU64:
 .global AsmVolatileWriteU64
 AsmVolatileWriteU64:
     mov qword ptr [rcx], rdx
+    ret
+
+.global AsmClflush
+AsmClflush:
+    clflush [rcx]
+    mfence
     ret
 
 .global AsmEnableIrqsAndHaltOnce
@@ -1200,6 +1226,62 @@ AsmGetStage4AdvCodeStart:
 .global AsmGetStage4AdvCodeEnd
 AsmGetStage4AdvCodeEnd:
     lea rax, [rip + BasaltStage4AdvCodeEnd]
+    ret
+
+.p2align 4
+BasaltStage5ProbeCodeStart:
+    mov r12, rdi
+    mov r13, rsi
+    mov r15, 0x00007FFFFFFF0000
+    cmp r12, 1
+    je .Ls5_probe_iommu_req
+    cmp r12, 2
+    je .Ls5_probe_msix_write
+    jmp .Ls5_probe_exit
+
+.Ls5_probe_iommu_req:
+    mov r14, qword ptr [r13 + 0x00]
+    mov rbx, qword ptr [r13 + 0x08]
+    mov rax, 12
+    mov rdi, r14
+    mov rsi, rbx
+    mov rdx, 0x10000000
+    mov r10, 3
+    call r15
+    mov qword ptr [r13 + 0x10], rax
+    mov rax, 13
+    mov rdi, r14
+    xor rsi, rsi
+    mov rdx, 0x0000008002200000
+    call r15
+    mov qword ptr [r13 + 0x18], rax
+    mov rax, 14
+    mov rdi, r14
+    xor rsi, rsi
+    call r15
+    mov qword ptr [r13 + 0x20], rax
+    mov qword ptr [r13 + 0x28], 1
+    jmp .Ls5_probe_exit
+
+.Ls5_probe_msix_write:
+    mov dword ptr [r13], 0xFEE00000
+    ud2
+
+.Ls5_probe_exit:
+    mov rax, 8
+    mov rdi, 0xBA5A1708E8170001
+    call r15
+    ud2
+BasaltStage5ProbeCodeEnd:
+
+.global AsmGetStage5ProbeCodeStart
+AsmGetStage5ProbeCodeStart:
+    lea rax, [rip + BasaltStage5ProbeCodeStart]
+    ret
+
+.global AsmGetStage5ProbeCodeEnd
+AsmGetStage5ProbeCodeEnd:
+    lea rax, [rip + BasaltStage5ProbeCodeEnd]
     ret
 
 .global AsmQemuExit

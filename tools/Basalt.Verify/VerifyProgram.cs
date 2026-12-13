@@ -3,11 +3,11 @@ using System.IO;
 
 namespace Basalt.Verify
 {
-    /// <summary>Entry point orchestrating host tests, /Brepro checks, 8-assembly XML doc audits, invariant checks, and QEMU runs.</summary>
+    /// <summary>Entry point orchestrating host tests, /Brepro checks, 9-assembly XML doc audits, invariant checks, and QEMU runs.</summary>
     internal static class VerifyProgram
     {
         /// <summary>Runs the full Basalt verification pipeline for the requested mode and deterministic seed.</summary>
-        /// <param name="args">Command-line arguments supporting mode (stage1, stage2, stage3a, stage3b, stage4, boot, all) and --seed.</param>
+        /// <param name="args">Command-line arguments supporting mode (stage1, stage2, stage3a, stage3b, stage4, stage5, boot, all) and --seed.</param>
         /// <returns>Zero when every gate passes, or 1 on failure.</returns>
         internal static int Main(string[] args)
         {
@@ -25,6 +25,7 @@ namespace Basalt.Verify
             string supExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "SUPERVISOR.EXE");
             string benchExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "RINGBENCH.EXE");
             string picoExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "PICOHOST.EXE");
+            string nvmeExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "NVME.EXE");
             string elfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTELF.ELF");
             string peBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTPE.EXE");
             string reproEfi = Path.Combine(repoRoot, "artifacts", "obj", "BOOTX64.repro.EFI");
@@ -57,12 +58,13 @@ namespace Basalt.Verify
                 PeImageAudit.VerifyPe32PlusWxAndSize(supExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(benchExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(picoExe, PeImageAudit.MaxSipBytes);
+                PeImageAudit.VerifyPe32PlusWxAndSize(nvmeExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(peBin, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyElf64WxAndSize(elfBin, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyRing0ObjectVectorClean(repoRoot, Path.Combine(repoRoot, "artifacts", "obj", "Basalt.Kernel.obj"));
 
                 string[] modesToRun = options.Mode == "all"
-                    ? ["stage1", "stage2", "stage3a", "stage3b", "stage4", "boot"]
+                    ? ["stage1", "stage2", "stage3a", "stage3b", "stage4", "stage5", "boot"]
                     : [options.Mode];
 
                 foreach (string runMode in modesToRun)

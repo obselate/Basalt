@@ -33,6 +33,9 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>IDT vector assigned to cross-core scheduler wakeup and preemption IPIs.</summary>
         internal const byte VectorReschedule = 0xE2;
 
+        /// <summary>IDT vector assigned to hardware IOMMU DMA and interrupt-remapping fault events.</summary>
+        internal const byte VectorIommuFault = 0xE3;
+
         /// <summary>IDT vector assigned to Local APIC spurious interrupts (never receives EOI).</summary>
         internal const byte VectorSpurious = 0xFF;
 

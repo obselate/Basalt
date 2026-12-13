@@ -39,11 +39,13 @@ namespace Basalt.Verify
             string supExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "SUPERVISOR.EXE");
             string benchExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "RINGBENCH.EXE");
             string picoExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "PICOHOST.EXE");
+            string nvmeExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "NVME.EXE");
             string elfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTELF.ELF");
             string peBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTPE.EXE");
             string supHash1 = ProcessRunner.ComputeSha256(supExe);
             string benchHash1 = ProcessRunner.ComputeSha256(benchExe);
             string picoHash1 = ProcessRunner.ComputeSha256(picoExe);
+            string nvmeHash1 = ProcessRunner.ComputeSha256(nvmeExe);
             string elfHash1 = ProcessRunner.ComputeSha256(elfBin);
             string peHash1 = ProcessRunner.ComputeSha256(peBin);
 
@@ -56,11 +58,13 @@ namespace Basalt.Verify
             string supRepro = Path.Combine(repoRoot, "artifacts", "obj", "SUPERVISOR.repro.EXE");
             string benchRepro = Path.Combine(repoRoot, "artifacts", "obj", "RINGBENCH.repro.EXE");
             string picoRepro = Path.Combine(repoRoot, "artifacts", "obj", "PICOHOST.repro.EXE");
+            string nvmeRepro = Path.Combine(repoRoot, "artifacts", "obj", "NVME.repro.EXE");
             string elfRepro = Path.Combine(repoRoot, "artifacts", "obj", "GUESTELF.repro.ELF");
             string peRepro = Path.Combine(repoRoot, "artifacts", "obj", "GUESTPE.repro.EXE");
             string supHash2 = ProcessRunner.ComputeSha256(supRepro);
             string benchHash2 = ProcessRunner.ComputeSha256(benchRepro);
             string picoHash2 = ProcessRunner.ComputeSha256(picoRepro);
+            string nvmeHash2 = ProcessRunner.ComputeSha256(nvmeRepro);
             string elfHash2 = ProcessRunner.ComputeSha256(elfRepro);
             string peHash2 = ProcessRunner.ComputeSha256(peRepro);
 
@@ -80,6 +84,10 @@ namespace Basalt.Verify
             {
                 throw new InvalidOperationException($"Reproducible /Brepro PICOHOST.EXE mismatch: {picoHash1} != {picoHash2}");
             }
+            if (!string.Equals(nvmeHash1, nvmeHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro NVME.EXE mismatch: {nvmeHash1} != {nvmeHash2}");
+            }
             if (!string.Equals(elfHash1, elfHash2, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException($"Reproducible GUESTELF.ELF mismatch: {elfHash1} != {elfHash2}");
@@ -89,7 +97,7 @@ namespace Basalt.Verify
                 throw new InvalidOperationException($"Reproducible /Brepro GUESTPE.EXE mismatch: {peHash1} != {peHash2}");
             }
 
-            Console.WriteLine($"[VERIFY] Reproducible /Brepro builds ok (boot={hash1.Substring(0, 12)} sup={supHash1.Substring(0, 12)} bench={benchHash1.Substring(0, 12)} pico={picoHash1.Substring(0, 12)} elf={elfHash1.Substring(0, 12)} pe={peHash1.Substring(0, 12)})");
+            Console.WriteLine($"[VERIFY] Reproducible /Brepro builds ok (boot={hash1.Substring(0, 12)} sup={supHash1.Substring(0, 12)} bench={benchHash1.Substring(0, 12)} pico={picoHash1.Substring(0, 12)} nvme={nvmeHash1.Substring(0, 12)} elf={elfHash1.Substring(0, 12)} pe={peHash1.Substring(0, 12)})");
             return hash1;
         }
 

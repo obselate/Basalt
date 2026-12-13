@@ -1,0 +1,551 @@
+using System.Runtime.InteropServices;
+using Basalt.Kernel.Arch.X86_64;
+using Basalt.Kernel.Platform;
+using Basalt.Kernel.Uefi;
+
+namespace Basalt.Kernel.Io
+{
+    /// <summary>Stores one validated ACPI MCFG PCIe Enhanced Configuration Access Mechanism segment window.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct McfgSegmentEntry
+    {
+        /// <summary>Physical base address corresponding to PCI Bus 0 of this segment group.</summary>
+        internal ulong EcamBasePhys;
+
+        /// <summary>PCI segment group number.</summary>
+        internal ushort Segment;
+
+        /// <summary>First PCI bus number decoded by this segment allocation.</summary>
+        internal byte StartBus;
+
+        /// <summary>Last inclusive PCI bus number decoded by this segment allocation.</summary>
+        internal byte EndBus;
+
+        /// <summary>Explicit alignment padding.</summary>
+        internal uint Pad;
+    }
+
+    /// <summary>Stores one validated Intel VT-d DMA Remapping Hardware Unit Definition (DRHD) entry from ACPI DMAR.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct DmarDrhdUnit
+    {
+        /// <summary>4 KiB-aligned MMIO register base physical address of this VT-d unit.</summary>
+        internal ulong RegisterBasePhys;
+
+        /// <summary>PCI segment group served by this DRHD unit.</summary>
+        internal ushort Segment;
+
+        /// <summary>Raw DRHD flags byte (bit 0 indicates INCLUDE_PCI_ALL).</summary>
+        internal byte Flags;
+
+        /// <summary>Number of explicit PCI endpoint BDF device scopes recorded in <see cref="ExplicitScopeBdfs"/>.</summary>
+        internal byte ScopeCount;
+
+        /// <summary>Size encoding from VT-d 4.0+ DRHD header (0 indicates at least 4 KiB).</summary>
+        internal byte SizeEncoding;
+
+        /// <summary>Explicit alignment padding.</summary>
+        internal byte Pad0;
+
+        /// <summary>Explicit alignment padding.</summary>
+        internal ushort Pad1;
+
+        /// <summary>Up to 8 explicit PCI Bus/Device/Function scopes attached to this non-catch-all DRHD unit.</summary>
+        internal fixed ushort ExplicitScopeBdfs[8];
+    }
+
+    /// <summary>Stores one validated AMD-Vi I/O Virtualization Hardware Definition (IVHD) entry from ACPI IVRS.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct IvrsIvhdUnit
+    {
+        /// <summary>MMIO register base physical address of this AMD-Vi IOMMU unit.</summary>
+        internal ulong IommuBasePhys;
+
+        /// <summary>PCI segment group served by this IVHD unit.</summary>
+        internal ushort Segment;
+
+        /// <summary>PCI DeviceID (Bus/Device/Function) of the IOMMU capability function itself.</summary>
+        internal ushort DeviceId;
+
+        /// <summary>PCI capability offset of the IOMMU capability block.</summary>
+        internal ushort CapabilityOffset;
+
+        /// <summary>IVHD info word reporting MSI message numbers and unit attributes.</summary>
+        internal ushort IommuInfo;
+
+        /// <summary>IVHD feature reporting word (EFR/attributes).</summary>
+        internal uint FeatureInfo;
+
+        /// <summary>IVHD block type (0x10, 0x11, or 0x40).</summary>
+        internal byte BlockType;
+
+        /// <summary>IVHD flags byte (bit 4 indicates IOTLB support).</summary>
+        internal byte Flags;
+
+        /// <summary>Explicit alignment padding.</summary>
+        internal ushort Pad;
+    }
+
+    /// <summary>Fixed static backing store for up to 4 <see cref="McfgSegmentEntry"/> records.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct McfgStorage
+    {
+        /// <summary>Raw byte storage for MCFG segments.</summary>
+        internal fixed byte Bytes[4 * 32];
+    }
+
+    /// <summary>Fixed static backing store for up to 4 <see cref="DmarDrhdUnit"/> records.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct DmarDrhdStorage
+    {
+        /// <summary>Raw byte storage for DMAR DRHD units.</summary>
+        internal fixed byte Bytes[4 * 64];
+    }
+
+    /// <summary>Fixed static backing store for up to 4 <see cref="IvrsIvhdUnit"/> records.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct IvrsIvhdStorage
+    {
+        /// <summary>Raw byte storage for IVRS IVHD units.</summary>
+        internal fixed byte Bytes[4 * 48];
+    }
+
+    /// <summary>Dual-target parser for static ACPI MCFG (PCIe ECAM), DMAR (Intel VT-d), and IVRS (AMD-Vi) hardware tables.</summary>
+    internal static unsafe class AcpiIommu
+    {
+        /// <summary>Maximum PCIe ECAM segment windows retained from ACPI MCFG.</summary>
+        internal const int MaxMcfgSegments = 4;
+
+        /// <summary>Maximum Intel VT-d DRHD units retained from ACPI DMAR.</summary>
+        internal const int MaxDrhdUnits = 4;
+
+        /// <summary>Maximum AMD-Vi IVHD units retained from ACPI IVRS.</summary>
+        internal const int MaxIvhdUnits = 4;
+
+        /// <summary>ACPI MCFG 4-byte signature ("MCFG").</summary>
+        internal const uint McfgSignature = 0x4746434Du;
+
+        /// <summary>ACPI DMAR 4-byte signature ("DMAR").</summary>
+        internal const uint DmarSignature = 0x52414D44u;
+
+        /// <summary>ACPI IVRS 4-byte signature ("IVRS").</summary>
+        internal const uint IvrsSignature = 0x53525649u;
+
+        /// <summary>DMAR Flags bit 0 indicating platform interrupt remapping support.</summary>
+        internal const byte DmarFlagIntrRemap = 1 << 0;
+
+        /// <summary>DMAR Flags bit 1 indicating platform x2APIC opt-out.</summary>
+        internal const byte DmarFlagX2ApicOptOut = 1 << 1;
+
+        /// <summary>DRHD Flags bit 0 indicating INCLUDE_PCI_ALL catch-all scope.</summary>
+        internal const byte DrhdFlagIncludePciAll = 1 << 0;
+
+        /// <summary>True when a valid checksum-verified ACPI MCFG table with at least one segment was parsed.</summary>
+        internal static bool McfgFound;
+
+        /// <summary>Number of validated PCIe ECAM segment entries in <see cref="_mcfgSegments"/>.</summary>
+        internal static uint McfgSegmentCount;
+
+        /// <summary>True when a valid checksum-verified ACPI DMAR table was parsed.</summary>
+        internal static bool DmarFound;
+
+        /// <summary>Host physical address width in bits decoded from DMAR (HostAddressWidth + 1).</summary>
+        internal static byte DmarHostAddressWidth;
+
+        /// <summary>Raw DMAR table flags byte.</summary>
+        internal static byte DmarFlags;
+
+        /// <summary>True when DMAR explicitly advertises platform Interrupt Remapping support.</summary>
+        internal static bool DmarIntrRemapSupported;
+
+        /// <summary>Number of validated Intel VT-d DRHD units in <see cref="_drhdUnits"/>.</summary>
+        internal static uint DrhdCount;
+
+        /// <summary>Number of RMRR structures observed inside DMAR for diagnostic telemetry.</summary>
+        internal static uint DmarRmrrCount;
+
+        /// <summary>True when a valid checksum-verified ACPI IVRS table was parsed.</summary>
+        internal static bool IvrsFound;
+
+        /// <summary>Raw IVRS IVinfo field reporting physical and virtual address sizes and EFR support.</summary>
+        internal static uint IvrsIvInfo;
+
+        /// <summary>Number of validated AMD-Vi IVHD units in <see cref="_ivhdUnits"/>.</summary>
+        internal static uint IvhdCount;
+
+        /// <summary>Static storage for parsed MCFG segments.</summary>
+        private static McfgStorage _mcfgSegments;
+
+        /// <summary>Static storage for parsed DMAR DRHD units.</summary>
+        private static DmarDrhdStorage _drhdUnits;
+
+        /// <summary>Static storage for parsed IVRS IVHD units.</summary>
+        private static IvrsIvhdStorage _ivhdUnits;
+
+        /// <summary>Resets all parsed ACPI MCFG, DMAR, and IVRS state to empty defaults.</summary>
+        internal static void Reset()
+        {
+            McfgFound = false;
+            McfgSegmentCount = 0;
+            DmarFound = false;
+            DmarHostAddressWidth = 0;
+            DmarFlags = 0;
+            DmarIntrRemapSupported = false;
+            DrhdCount = 0;
+            DmarRmrrCount = 0;
+            IvrsFound = false;
+            IvrsIvInfo = 0;
+            IvhdCount = 0;
+
+            fixed (McfgStorage* m = &_mcfgSegments)
+            {
+                for (int i = 0; i < sizeof(McfgStorage); i++)
+                {
+                    m->Bytes[i] = 0;
+                }
+            }
+            fixed (DmarDrhdStorage* d = &_drhdUnits)
+            {
+                for (int i = 0; i < sizeof(DmarDrhdStorage); i++)
+                {
+                    d->Bytes[i] = 0;
+                }
+            }
+            fixed (IvrsIvhdStorage* v = &_ivhdUnits)
+            {
+                for (int i = 0; i < sizeof(IvrsIvhdStorage); i++)
+                {
+                    v->Bytes[i] = 0;
+                }
+            }
+        }
+
+        /// <summary>Returns a pointer to the parsed MCFG segment entry at zero-based <paramref name="index"/>.</summary>
+        /// <param name="index">Zero-based segment index below <see cref="McfgSegmentCount"/>.</param>
+        /// <returns>Pointer to the <see cref="McfgSegmentEntry"/> record.</returns>
+        internal static McfgSegmentEntry* GetMcfgSegment(uint index)
+        {
+            fixed (McfgStorage* m = &_mcfgSegments)
+            {
+                return ((McfgSegmentEntry*)m->Bytes) + index;
+            }
+        }
+
+        /// <summary>Returns a pointer to the parsed DMAR DRHD unit at zero-based <paramref name="index"/>.</summary>
+        /// <param name="index">Zero-based unit index below <see cref="DrhdCount"/>.</param>
+        /// <returns>Pointer to the <see cref="DmarDrhdUnit"/> record.</returns>
+        internal static DmarDrhdUnit* GetDrhdUnit(uint index)
+        {
+            fixed (DmarDrhdStorage* d = &_drhdUnits)
+            {
+                return ((DmarDrhdUnit*)d->Bytes) + index;
+            }
+        }
+
+        /// <summary>Returns a pointer to the parsed IVRS IVHD unit at zero-based <paramref name="index"/>.</summary>
+        /// <param name="index">Zero-based unit index below <see cref="IvhdCount"/>.</param>
+        /// <returns>Pointer to the <see cref="IvrsIvhdUnit"/> record.</returns>
+        internal static IvrsIvhdUnit* GetIvhdUnit(uint index)
+        {
+            fixed (IvrsIvhdStorage* v = &_ivhdUnits)
+            {
+                return ((IvrsIvhdUnit*)v->Bytes) + index;
+            }
+        }
+
+        /// <summary>Parses MCFG, DMAR, and IVRS tables from the ACPI 2.0+ RSDP and XSDT via <see cref="KernelPlatform.PhysToVirt"/>.</summary>
+        /// <param name="rsdpPhys">Physical address of the verified ACPI 2.0+ RSDP.</param>
+        /// <returns>True when RSDP and XSDT checksums were valid and scanned successfully.</returns>
+        internal static bool ParseFromRsdp(ulong rsdpPhys)
+        {
+            Reset();
+            if (rsdpPhys == 0)
+            {
+                return false;
+            }
+
+            AcpiRsdp20* rsdp = (AcpiRsdp20*)KernelPlatform.PhysToVirt(rsdpPhys);
+            if (rsdp->Signature != AcpiMadt.RsdpSignature || rsdp->Revision < 2 || rsdp->Length < 36u || rsdp->XsdtAddress == 0)
+            {
+                return false;
+            }
+            if (!AcpiMadt.VerifyChecksum((byte*)rsdp, 20u) || !AcpiMadt.VerifyChecksum((byte*)rsdp, rsdp->Length))
+            {
+                return false;
+            }
+
+            AcpiSdtHeader* xsdt = (AcpiSdtHeader*)KernelPlatform.PhysToVirt(rsdp->XsdtAddress);
+            if (xsdt->Signature != AcpiMadt.XsdtSignature || xsdt->Length < 36u || !AcpiMadt.VerifyChecksum((byte*)xsdt, xsdt->Length))
+            {
+                return false;
+            }
+
+            uint entryCount = (xsdt->Length - 36u) >> 3;
+            ulong* entries = (ulong*)((byte*)xsdt + 36);
+
+            for (uint i = 0; i < entryCount; i++)
+            {
+                ulong tablePhys = entries[i];
+                if (tablePhys == 0)
+                {
+                    continue;
+                }
+                AcpiSdtHeader* header = (AcpiSdtHeader*)KernelPlatform.PhysToVirt(tablePhys);
+                if (header->Length < 36u)
+                {
+                    continue;
+                }
+
+                if (header->Signature == McfgSignature && !McfgFound)
+                {
+                    ParseMcfgTable((byte*)header, header->Length);
+                }
+                else if (header->Signature == DmarSignature && !DmarFound)
+                {
+                    ParseDmarTable((byte*)header, header->Length);
+                }
+                else if (header->Signature == IvrsSignature && !IvrsFound)
+                {
+                    ParseIvrsTable((byte*)header, header->Length);
+                }
+            }
+
+            return true;
+        }
+
+        /// <summary>Resolves the physical ECAM configuration address for a PCIe segment, bus, device, function, and register offset.</summary>
+        /// <param name="segment">PCI segment group number.</param>
+        /// <param name="bus">PCI bus number (0..255).</param>
+        /// <param name="dev">PCI device number (0..31).</param>
+        /// <param name="func">PCI function number (0..7).</param>
+        /// <param name="regOffset">Byte offset inside the 4 KiB extended configuration space.</param>
+        /// <param name="ecamPhys">Receives the resolved physical MMIO address on success.</param>
+        /// <returns>True when a matching MCFG segment covers the requested PCIe address.</returns>
+        internal static bool TryResolveEcamAddress(
+            ushort segment,
+            byte bus,
+            byte dev,
+            byte func,
+            uint regOffset,
+            out ulong ecamPhys)
+        {
+            ecamPhys = 0;
+            if (dev >= 32 || func >= 8 || regOffset >= 4096u)
+            {
+                return false;
+            }
+
+            for (uint i = 0; i < McfgSegmentCount; i++)
+            {
+                McfgSegmentEntry* seg = GetMcfgSegment(i);
+                if (seg->Segment == segment && bus >= seg->StartBus && bus <= seg->EndBus)
+                {
+                    ecamPhys = seg->EcamBasePhys
+                        + ((ulong)bus << 20)
+                        + ((ulong)dev << 15)
+                        + ((ulong)func << 12)
+                        + regOffset;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>Matches a PCI segment and BDF to its owning Intel VT-d DRHD unit, checking explicit device scopes before INCLUDE_PCI_ALL.</summary>
+        /// <param name="segment">PCI segment group number.</param>
+        /// <param name="bdf">16-bit PCI Bus/Device/Function identifier.</param>
+        /// <param name="unitIndex">Receives the matching zero-based DRHD unit index.</param>
+        /// <returns>True if a DRHD unit governs <paramref name="bdf"/>.</returns>
+        internal static bool TryMatchDrhdUnit(ushort segment, ushort bdf, out byte unitIndex)
+        {
+            unitIndex = 0;
+            for (uint i = 0; i < DrhdCount; i++)
+            {
+                DmarDrhdUnit* unit = GetDrhdUnit(i);
+                if (unit->Segment != segment || (unit->Flags & DrhdFlagIncludePciAll) != 0)
+                {
+                    continue;
+                }
+                for (byte s = 0; s < unit->ScopeCount; s++)
+                {
+                    if (unit->ExplicitScopeBdfs[s] == bdf)
+                    {
+                        unitIndex = (byte)i;
+                        return true;
+                    }
+                }
+            }
+
+            for (uint i = 0; i < DrhdCount; i++)
+            {
+                DmarDrhdUnit* unit = GetDrhdUnit(i);
+                if (unit->Segment == segment && (unit->Flags & DrhdFlagIncludePciAll) != 0)
+                {
+                    unitIndex = (byte)i;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>Parses a validated ACPI MCFG table body into <see cref="_mcfgSegments"/>.</summary>
+        /// <param name="table">Pointer to the MCFG header.</param>
+        /// <param name="length">Total MCFG table byte length.</param>
+        internal static void ParseMcfgTable(byte* table, uint length)
+        {
+            if (length < 44u || !AcpiMadt.VerifyChecksum(table, length))
+            {
+                return;
+            }
+
+            uint offset = 44u;
+            while (offset + 16u <= length && McfgSegmentCount < MaxMcfgSegments)
+            {
+                ulong basePhys = *(ulong*)(table + offset + 0u);
+                ushort segment = *(ushort*)(table + offset + 8u);
+                byte startBus = table[offset + 10u];
+                byte endBus = table[offset + 11u];
+
+                if (basePhys != 0 && (basePhys & 0xFFFUL) == 0 && startBus <= endBus)
+                {
+                    McfgSegmentEntry* dst = GetMcfgSegment(McfgSegmentCount++);
+                    dst->EcamBasePhys = basePhys;
+                    dst->Segment = segment;
+                    dst->StartBus = startBus;
+                    dst->EndBus = endBus;
+                    dst->Pad = 0;
+                }
+                offset += 16u;
+            }
+
+            McfgFound = McfgSegmentCount > 0;
+        }
+
+        /// <summary>Parses a validated ACPI DMAR table body into <see cref="_drhdUnits"/>.</summary>
+        /// <param name="table">Pointer to the DMAR header.</param>
+        /// <param name="length">Total DMAR table byte length.</param>
+        internal static void ParseDmarTable(byte* table, uint length)
+        {
+            if (length < 48u || !AcpiMadt.VerifyChecksum(table, length))
+            {
+                return;
+            }
+
+            DmarHostAddressWidth = (byte)(table[36] + 1);
+            DmarFlags = table[37];
+            DmarIntrRemapSupported = (DmarFlags & DmarFlagIntrRemap) != 0;
+
+            uint offset = 48u;
+            while (offset + 4u <= length)
+            {
+                ushort structType = *(ushort*)(table + offset + 0u);
+                ushort structLen = *(ushort*)(table + offset + 2u);
+                if (structLen < 4u || offset + structLen > length)
+                {
+                    break;
+                }
+
+                if (structType == 0u && structLen >= 16u && DrhdCount < MaxDrhdUnits)
+                {
+                    byte flags = table[offset + 4u];
+                    byte sizeEnc = table[offset + 5u];
+                    ushort segment = *(ushort*)(table + offset + 6u);
+                    ulong regBase = *(ulong*)(table + offset + 8u);
+
+                    if (regBase != 0 && (regBase & 0xFFFUL) == 0)
+                    {
+                        DmarDrhdUnit* unit = GetDrhdUnit(DrhdCount++);
+                        *unit = default;
+                        unit->RegisterBasePhys = regBase;
+                        unit->Segment = segment;
+                        unit->Flags = flags;
+                        unit->SizeEncoding = sizeEnc;
+
+                        uint scopeOff = offset + 16u;
+                        uint structEnd = offset + structLen;
+                        while (scopeOff + 8u <= structEnd && unit->ScopeCount < 8)
+                        {
+                            byte scopeType = table[scopeOff + 0u];
+                            byte scopeLen = table[scopeOff + 1u];
+                            if (scopeLen < 8u || scopeOff + scopeLen > structEnd)
+                            {
+                                break;
+                            }
+                            if (scopeType == 1u)
+                            {
+                                byte startBus = table[scopeOff + 5u];
+                                byte pathDev = table[scopeOff + 6u];
+                                byte pathFunc = table[scopeOff + 7u];
+                                ushort bdf = (ushort)(((uint)startBus << 8) | (((uint)pathDev & 0x1Fu) << 3) | ((uint)pathFunc & 0x7u));
+                                unit->ExplicitScopeBdfs[unit->ScopeCount++] = bdf;
+                            }
+                            scopeOff += scopeLen;
+                        }
+                    }
+                }
+                else if (structType == 1u)
+                {
+                    DmarRmrrCount++;
+                }
+
+                offset += structLen;
+            }
+
+            DmarFound = DrhdCount > 0;
+        }
+
+        /// <summary>Parses a validated ACPI IVRS table body into <see cref="_ivhdUnits"/>.</summary>
+        /// <param name="table">Pointer to the IVRS header.</param>
+        /// <param name="length">Total IVRS table byte length.</param>
+        internal static void ParseIvrsTable(byte* table, uint length)
+        {
+            if (length < 48u || !AcpiMadt.VerifyChecksum(table, length))
+            {
+                return;
+            }
+
+            IvrsIvInfo = *(uint*)(table + 36u);
+
+            uint offset = 48u;
+            while (offset + 4u <= length)
+            {
+                byte blockType = table[offset + 0u];
+                byte flags = table[offset + 1u];
+                ushort blockLen = *(ushort*)(table + offset + 2u);
+                if (blockLen < 4u || offset + blockLen > length)
+                {
+                    break;
+                }
+
+                if ((blockType == 0x10u || blockType == 0x11u || blockType == 0x40u) && blockLen >= 24u && IvhdCount < MaxIvhdUnits)
+                {
+                    ushort devId = *(ushort*)(table + offset + 4u);
+                    ushort capOff = *(ushort*)(table + offset + 6u);
+                    ulong iommuBase = *(ulong*)(table + offset + 8u);
+                    ushort segment = *(ushort*)(table + offset + 16u);
+                    ushort info = *(ushort*)(table + offset + 18u);
+                    uint feature = *(uint*)(table + offset + 20u);
+
+                    if (iommuBase != 0 && (iommuBase & 0xFFFUL) == 0)
+                    {
+                        IvrsIvhdUnit* unit = GetIvhdUnit(IvhdCount++);
+                        unit->IommuBasePhys = iommuBase;
+                        unit->Segment = segment;
+                        unit->DeviceId = devId;
+                        unit->CapabilityOffset = capOff;
+                        unit->IommuInfo = info;
+                        unit->FeatureInfo = feature;
+                        unit->BlockType = blockType;
+                        unit->Flags = flags;
+                        unit->Pad = 0;
+                    }
+                }
+
+                offset += blockLen;
+            }
+
+            IvrsFound = IvhdCount > 0;
+        }
+    }
+}

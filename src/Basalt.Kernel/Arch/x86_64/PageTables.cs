@@ -223,6 +223,16 @@ namespace Basalt.Kernel.Arch.X86_64
             KernelPlatform.InvalidatePage(virt);
         }
 
+        /// <summary>Maps a 2 MiB hardware MMIO window (such as PCIe ECAM) strongly uncacheable (RW+NX+PCD+PWT) in the higher-half kernel PML4.</summary>
+        /// <param name="physAddr2M">2 MiB-aligned physical base address of the MMIO window.</param>
+        internal static void MapKernelMmio2M(ulong physAddr2M)
+        {
+            ulong aligned2M = physAddr2M & ~0x1F_FFFFUL;
+            ulong virt = HigherHalfBase + aligned2M;
+            ulong flags = PtePresent | PteWrite | PtePwt | PtePcd | PteNx;
+            Map2M(Pml4Physical, virt, aligned2M, flags);
+        }
+
         /// <summary>Reclaims all temporary lower-half PML4[0..255] identity tables after the kernel completes higher-half entry.</summary>
         /// <returns>The number of temporary 4 KiB page-table frames returned to <see cref="PhysicalAllocator"/>.</returns>
         internal static ulong ReleaseLowerHalfIdentityMap()
@@ -414,7 +424,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 ulong* kernelPml4 = TableVirt(Pml4Physical);
                 for (int i = 256; i < 512; i++)
                 {
-                    if (pml4[i] != kernelPml4[i])
+                    if ((pml4[i] & ~0x60UL) != (kernelPml4[i] & ~0x60UL))
                     {
                         violations++;
                     }
@@ -563,6 +573,50 @@ namespace Basalt.Kernel.Arch.X86_64
 
             ulong* pt = TableVirt(ptPhys);
             pt[ptIdx] = (physFrame & AddrMask) | flags;
+            KernelPlatform.InvalidatePage(userVirt);
+            return true;
+        }
+
+        /// <summary>Maps a 4 KiB hardware MMIO BAR page into a Ring-3 task virtual address as strongly uncacheable RW+NX.</summary>
+        /// <param name="taskPml4Phys">Physical address of the target task PML4.</param>
+        /// <param name="userVirt">4 KiB-aligned Ring-3 virtual address inside PML4[0..255] above the 64 KiB null guard.</param>
+        /// <param name="mmioPhys">4 KiB-aligned physical address of the PCIe MMIO BAR page.</param>
+        /// <returns>True if the uncacheable user MMIO page was mapped successfully.</returns>
+        internal static bool MapUserMmio4K(ulong taskPml4Phys, ulong userVirt, ulong mmioPhys)
+        {
+            if ((userVirt & (Page4K - 1)) != 0 || (mmioPhys & (Page4K - 1)) != 0)
+            {
+                return false;
+            }
+            if (userVirt < UserVirtMin || userVirt >= UserVirtMax)
+            {
+                return false;
+            }
+
+            int pml4Idx = (int)((userVirt >> 39) & 0x1FFUL);
+            int pdptIdx = (int)((userVirt >> 30) & 0x1FFUL);
+            int pdIdx = (int)((userVirt >> 21) & 0x1FFUL);
+            int ptIdx = (int)((userVirt >> 12) & 0x1FFUL);
+
+            ulong pdptPhys = GetOrCreateTablePhys(taskPml4Phys, pml4Idx, PteUser, isKernelTable: false);
+            if (pdptPhys == 0)
+            {
+                return false;
+            }
+            ulong pdPhys = GetOrCreateTablePhys(pdptPhys, pdptIdx, PteUser, isKernelTable: false);
+            if (pdPhys == 0)
+            {
+                return false;
+            }
+            ulong ptPhys = GetOrCreateTablePhys(pdPhys, pdIdx, PteUser, isKernelTable: false);
+            if (ptPhys == 0)
+            {
+                return false;
+            }
+
+            ulong flags = PtePresent | PteUser | PteWrite | PtePwt | PtePcd | PteNx;
+            ulong* pt = TableVirt(ptPhys);
+            pt[ptIdx] = (mmioPhys & AddrMask) | flags;
             KernelPlatform.InvalidatePage(userVirt);
             return true;
         }

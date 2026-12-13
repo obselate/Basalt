@@ -18,8 +18,11 @@ namespace Basalt.Kernel.Sync
         /// <summary>Fourth-rank lock protecting physical frame bitmap allocations and frees.</summary>
         PhysicalAllocator = 4,
 
+        /// <summary>Fifth-rank leaf lock protecting hardware IOMMU MMIO queues, context writes, and fault records.</summary>
+        IommuHardware = 5,
+
         /// <summary>Innermost lock serializing diagnostic COM1 and @EVENT line output.</summary>
-        SerialTelemetry = 5
+        SerialTelemetry = 6
     }
 
     /// <summary>Represents a zero-initializable fair FIFO ticket spinlock residing in .bss with zero on-disk image bloat.</summary>

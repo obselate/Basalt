@@ -34,6 +34,9 @@ namespace Basalt.ImageBuilder
             string picoHostExe = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "PICOHOST.repro.EXE")
                 : Path.Combine(efiBasaltDir, "PICOHOST.EXE");
+            string nvmeExe = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "NVME.repro.EXE")
+                : Path.Combine(efiBasaltDir, "NVME.EXE");
             string guestElf = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "GUESTELF.repro.ELF")
                 : Path.Combine(efiBasaltDir, "GUESTELF.ELF");
@@ -49,7 +52,7 @@ namespace Basalt.ImageBuilder
 
             if (!options.RepackCfgOnly)
             {
-                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, guestElf, guestPe, options.NoIncremental))
+                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, guestElf, guestPe, options.NoIncremental))
                 {
                     return 1;
                 }
@@ -66,6 +69,7 @@ namespace Basalt.ImageBuilder
                 !File.Exists(supervisorExe) ||
                 !File.Exists(ringBenchExe) ||
                 !File.Exists(picoHostExe) ||
+                !File.Exists(nvmeExe) ||
                 !File.Exists(guestElf) ||
                 !File.Exists(guestPe))
             {
@@ -73,7 +77,7 @@ namespace Basalt.ImageBuilder
                 return 1;
             }
 
-            PackEspImage(repoRoot, bootEfi, supervisorExe, ringBenchExe, picoHostExe, guestElf, guestPe, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
+            PackEspImage(repoRoot, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, guestElf, guestPe, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
             return 0;
         }
 
@@ -84,6 +88,7 @@ namespace Basalt.ImageBuilder
         /// <param name="supervisorExe">Destination PE32+ path for SUPERVISOR.EXE.</param>
         /// <param name="ringBenchExe">Destination PE32+ path for RINGBENCH.EXE.</param>
         /// <param name="picoHostExe">Destination PE32+ path for PICOHOST.EXE.</param>
+        /// <param name="nvmeExe">Destination PE32+ path for NVME.EXE.</param>
         /// <param name="guestElf">Destination static ELF64 path for GUESTELF.ELF.</param>
         /// <param name="guestPe">Destination PE32+ path for GUESTPE.EXE.</param>
         /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
@@ -95,6 +100,7 @@ namespace Basalt.ImageBuilder
             string supervisorExe,
             string ringBenchExe,
             string picoHostExe,
+            string nvmeExe,
             string guestElf,
             string guestPe,
             bool noIncremental)
@@ -177,6 +183,7 @@ namespace Basalt.ImageBuilder
                 supervisorExe,
                 ringBenchExe,
                 picoHostExe,
+                nvmeExe,
                 guestElf,
                 guestPe,
                 noIncremental,
@@ -191,6 +198,7 @@ namespace Basalt.ImageBuilder
         /// <param name="supervisorExe">Compiled SUPERVISOR.EXE Ring-3 G# SIP path.</param>
         /// <param name="ringBenchExe">Compiled RINGBENCH.EXE Ring-3 G# SIP path.</param>
         /// <param name="picoHostExe">Compiled PICOHOST.EXE Ring-3 G# SIP path.</param>
+        /// <param name="nvmeExe">Compiled NVME.EXE Ring-3 G# NVMe driver SIP path.</param>
         /// <param name="guestElf">Compiled static ELF64 GUESTELF.ELF path.</param>
         /// <param name="guestPe">Compiled Windows PE32+ GUESTPE.EXE path.</param>
         /// <param name="bootCfgPath">Staged BOOT.CFG file path.</param>
@@ -203,6 +211,7 @@ namespace Basalt.ImageBuilder
             string supervisorExe,
             string ringBenchExe,
             string picoHostExe,
+            string nvmeExe,
             string guestElf,
             string guestPe,
             string bootCfgPath,
@@ -230,6 +239,7 @@ namespace Basalt.ImageBuilder
             RunProcess("mcopy", ["-i", espPart, supervisorExe, "::/EFI/BASALT/SUPERVISOR.EXE"], repoRoot);
             RunProcess("mcopy", ["-i", espPart, ringBenchExe, "::/EFI/BASALT/RINGBENCH.EXE"], repoRoot);
             RunProcess("mcopy", ["-i", espPart, picoHostExe, "::/EFI/BASALT/PICOHOST.EXE"], repoRoot);
+            RunProcess("mcopy", ["-i", espPart, nvmeExe, "::/EFI/BASALT/NVME.EXE"], repoRoot);
             RunProcess("mcopy", ["-i", espPart, guestElf, "::/EFI/BASALT/GUESTELF.ELF"], repoRoot);
             RunProcess("mcopy", ["-i", espPart, guestPe, "::/EFI/BASALT/GUESTPE.EXE"], repoRoot);
 

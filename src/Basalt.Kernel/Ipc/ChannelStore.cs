@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Capabilities;
+using Basalt.Kernel.Io;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
 using Basalt.Kernel.Sched;
@@ -507,10 +508,11 @@ namespace Basalt.Kernel.Ipc
             return KernelStatus.Ok;
         }
 
-        /// <summary>Wakes any blocked thread in <paramref name="ownerTaskId"/> waiting on <paramref name="movedEndpointId"/> with <see cref="KernelStatus.InvalidHandle"/>.</summary>
-        /// <param name="ownerTaskId">Task that just transferred ownership of the endpoint away.</param>
-        /// <param name="movedEndpointId">One-based channel endpoint identifier transferred away.</param>
-        private static void CancelTaskEndpointWaitsLocked(uint ownerTaskId, uint movedEndpointId)
+        /// <summary>Wakes any blocked thread in <paramref name="ownerTaskId"/> waiting on a transferred channel or IRQ event with <see cref="KernelStatus.InvalidHandle"/>.</summary>
+        /// <param name="ownerTaskId">Task that just transferred ownership of the object away.</param>
+        /// <param name="kind">Transferred object kind (Channel or IrqEvent).</param>
+        /// <param name="movedObjectId">One-based object identifier transferred away.</param>
+        private static void CancelTaskObjectWaitsLocked(uint ownerTaskId, ObjectKind kind, uint movedObjectId)
         {
             if (_activeWaiterCount == 0u)
             {
@@ -525,7 +527,7 @@ namespace Basalt.Kernel.Ipc
                 }
                 for (uint i = 0; i < ws->HandleCount; i++)
                 {
-                    if ((ObjectKind)ws->Kinds[i] == ObjectKind.Channel && ws->ObjectIds[i] == movedEndpointId)
+                    if ((ObjectKind)ws->Kinds[i] == kind && ws->ObjectIds[i] == movedObjectId)
                     {
                         uint tid = ws->ThreadId;
                         uint cpu = ws->WaiterCpuId;
@@ -634,6 +636,21 @@ namespace Basalt.Kernel.Ipc
                     return KernelStatus.Busy;
                 }
             }
+            else if (movedKind == ObjectKind.DeviceCap)
+            {
+                KernelStatus devCheck = IommuDomainStore.ValidateDeviceTransferLocked(movedObjId, movedTargetGen);
+                if (devCheck != KernelStatus.Ok)
+                {
+                    return devCheck;
+                }
+            }
+            else if (movedKind == ObjectKind.IrqEvent)
+            {
+                if (!IommuDomainStore.IsIrqEventActiveLocked(movedObjId, movedTargetGen))
+                {
+                    return KernelStatus.InvalidHandle;
+                }
+            }
 
             if (!TaskManager.TryInsertHandleWithTargetGenLocked(
                 receiverTask,
@@ -671,7 +688,16 @@ namespace Basalt.Kernel.Ipc
                 ChannelEndpoint* movedEp = GetEndpointPtr(movedObjId);
                 movedEp->HolderTaskId = receiverTask->TaskId;
                 movedEp->HolderSlotIndex = receiverSlotIndex;
-                CancelTaskEndpointWaitsLocked(caller->TaskId, movedObjId);
+                CancelTaskObjectWaitsLocked(caller->TaskId, ObjectKind.Channel, movedObjId);
+            }
+            else if (movedKind == ObjectKind.DeviceCap)
+            {
+                IommuDomainStore.OnHandleTransferredLocked(ObjectKind.DeviceCap, movedObjId, receiverTask->TaskId, receiverSlotIndex);
+            }
+            else if (movedKind == ObjectKind.IrqEvent)
+            {
+                IommuDomainStore.OnHandleTransferredLocked(ObjectKind.IrqEvent, movedObjId, receiverTask->TaskId, receiverSlotIndex);
+                CancelTaskObjectWaitsLocked(caller->TaskId, ObjectKind.IrqEvent, movedObjId);
             }
 
             peer->TransferHandles[peer->TransferTail] = receiverHandle;
@@ -794,7 +820,7 @@ namespace Basalt.Kernel.Ipc
                 {
                     ulong h = rawHandles[i];
                     ObjectKind k = HandleCodec.GetKind(h);
-                    if (k != ObjectKind.Channel && k != ObjectKind.Thread)
+                    if (k != ObjectKind.Channel && k != ObjectKind.Thread && k != ObjectKind.IrqEvent)
                     {
                         immediateStatus = KernelStatus.InvalidHandle;
                         IrqSpinLock.Release(tlk, tTok);
@@ -813,6 +839,12 @@ namespace Basalt.Kernel.Ipc
                         return;
                     }
                     if (k == ObjectKind.Channel && (slot->ObjectId == 0 || slot->ObjectId > MaxEndpoints || GetEndpointPtr(slot->ObjectId)->Active == 0))
+                    {
+                        immediateStatus = KernelStatus.InvalidHandle;
+                        IrqSpinLock.Release(tlk, tTok);
+                        return;
+                    }
+                    if (k == ObjectKind.IrqEvent && !IommuDomainStore.IsIrqEventActiveLocked(slot->ObjectId, slot->TargetGeneration))
                     {
                         immediateStatus = KernelStatus.InvalidHandle;
                         IrqSpinLock.Release(tlk, tTok);
@@ -946,6 +978,25 @@ namespace Basalt.Kernel.Ipc
                             return true;
                         }
                     }
+                    else if (k == ObjectKind.IrqEvent)
+                    {
+                        if (!IommuDomainStore.IsIrqEventActiveLocked(id, targetGens[i]))
+                        {
+                            if (!sawPeerClosed)
+                            {
+                                sawPeerClosed = true;
+                                closedIdx = i;
+                            }
+                            continue;
+                        }
+                        if (IommuDomainStore.IsIrqSignaledLocked(id))
+                        {
+                            IommuDomainStore.ConsumeIrqSignalLocked(id);
+                            status = KernelStatus.Ok;
+                            signaledIndex = i;
+                            return true;
+                        }
+                    }
                 }
                 if (sawPeerClosed)
                 {
@@ -989,6 +1040,19 @@ namespace Basalt.Kernel.Ipc
                         allSatisfied = false;
                     }
                 }
+                else if (k == ObjectKind.IrqEvent)
+                {
+                    if (!IommuDomainStore.IsIrqEventActiveLocked(id, targetGens[i]))
+                    {
+                        status = KernelStatus.PeerClosed;
+                        signaledIndex = i;
+                        return true;
+                    }
+                    if (!IommuDomainStore.IsIrqSignaledLocked(id))
+                    {
+                        allSatisfied = false;
+                    }
+                }
             }
 
             if (!allSatisfied)
@@ -998,9 +1062,14 @@ namespace Basalt.Kernel.Ipc
 
             for (uint i = 0; i < count; i++)
             {
-                if ((ObjectKind)kinds[i] == ObjectKind.Channel)
+                ObjectKind k = (ObjectKind)kinds[i];
+                if (k == ObjectKind.Channel)
                 {
                     GetEndpointPtr(objIds[i])->SignalPending = 0;
+                }
+                else if (k == ObjectKind.IrqEvent)
+                {
+                    IommuDomainStore.ConsumeIrqSignalLocked(objIds[i]);
                 }
             }
             status = KernelStatus.Ok;
@@ -1011,7 +1080,7 @@ namespace Basalt.Kernel.Ipc
         /// <summary>Scans active waiters while holding TaskLock, waking any whose predicate or deadline is now satisfied.</summary>
         /// <param name="nowTsc">Current monotonic TSC value.</param>
         /// <returns>Earliest remaining active deadline across all still-blocked waiters, or <see cref="TicklessPolicy.NoDeadline"/>.</returns>
-        private static ulong WakeSatisfiedWaitersLocked(ulong nowTsc)
+        internal static ulong WakeSatisfiedWaitersLocked(ulong nowTsc)
         {
             if (_activeWaiterCount == 0u)
             {
