@@ -42,6 +42,15 @@ namespace Basalt.Kernel.Platform
         /// <summary>Non-zero when the most recent <see cref="IommuSyncDomain"/> call installed a present context.</summary>
         private static uint _lastSyncedPresent;
 
+        /// <summary>When true, the next <see cref="IommuSyncDomain"/> call simulates a hardware QI completion timeout.</summary>
+        internal static bool FailNextIommuDomainSync;
+
+        /// <summary>When true, the next <see cref="IommuSyncIotlb"/> call simulates a hardware IOTLB flush timeout.</summary>
+        internal static bool FailNextIommuIotlbFlush;
+
+        /// <summary>When true, the next <see cref="IommuProgramIrteAndMsix"/> call simulates a hardware IEC flush timeout.</summary>
+        internal static bool FailNextIommuIecFlush;
+
         /// <summary>Gets the count of single-page TLB invalidations observed during the current test.</summary>
         internal static ulong InvlpgCount => Volatile.Read(ref _invlpgCount);
 
@@ -82,6 +91,9 @@ namespace Basalt.Kernel.Platform
             Volatile.Write(ref _iommuIecFlushCount, 0UL);
             Volatile.Write(ref _lastSyncedDomainId, 0u);
             Volatile.Write(ref _lastSyncedPresent, 0u);
+            FailNextIommuDomainSync = false;
+            FailNextIommuIotlbFlush = false;
+            FailNextIommuIecFlush = false;
             _heldLockRankMask = 0;
         }
 
@@ -351,7 +363,8 @@ namespace Basalt.Kernel.Platform
         /// <param name="slptRootPhys">Second-level page-table root physical address.</param>
         /// <param name="agawCode">Address-width code.</param>
         /// <param name="present">True when installing translation, false when clearing.</param>
-        internal static void IommuSyncDomain(
+        /// <returns>True when hardware completion succeeded, or false when simulated failure is armed.</returns>
+        internal static bool IommuSyncDomain(
             byte unitIndex,
             ushort bdf,
             ushort domainId,
@@ -363,15 +376,28 @@ namespace Basalt.Kernel.Platform
             Interlocked.Increment(ref _iommuIotlbFlushCount);
             Volatile.Write(ref _lastSyncedDomainId, domainId);
             Volatile.Write(ref _lastSyncedPresent, present ? 1u : 0u);
+            if (FailNextIommuDomainSync)
+            {
+                FailNextIommuDomainSync = false;
+                return false;
+            }
+            return true;
         }
 
         /// <summary>Records a simulated synchronous IOMMU IOTLB flush in host tests.</summary>
         /// <param name="unitIndex">Simulated IOMMU unit index.</param>
         /// <param name="domainId">Non-zero domain identifier.</param>
-        internal static void IommuSyncIotlb(byte unitIndex, ushort domainId)
+        /// <returns>True when hardware completion succeeded, or false when simulated failure is armed.</returns>
+        internal static bool IommuSyncIotlb(byte unitIndex, ushort domainId)
         {
             Interlocked.Increment(ref _iommuIotlbFlushCount);
             Volatile.Write(ref _lastSyncedDomainId, domainId);
+            if (FailNextIommuIotlbFlush)
+            {
+                FailNextIommuIotlbFlush = false;
+                return false;
+            }
+            return true;
         }
 
         /// <summary>Records an IEC flush and writes a VT-d remappable MSI-X entry into the simulated BAR when in range.</summary>
@@ -381,7 +407,8 @@ namespace Basalt.Kernel.Platform
         /// <param name="cpuVector">Target CPU IDT vector.</param>
         /// <param name="msixEntryPhys">Simulated physical address of the 16-byte MSI-X table entry.</param>
         /// <param name="enable">True to unmask remapped delivery, or false to mask.</param>
-        internal static void IommuProgramIrteAndMsix(
+        /// <returns>True when hardware completion succeeded, or false when simulated failure is armed.</returns>
+        internal static bool IommuProgramIrteAndMsix(
             byte unitIndex,
             uint irteIndex,
             ushort bdf,
@@ -390,6 +417,15 @@ namespace Basalt.Kernel.Platform
             bool enable)
         {
             Interlocked.Increment(ref _iommuIecFlushCount);
+            if (FailNextIommuIecFlush)
+            {
+                FailNextIommuIecFlush = false;
+                if (msixEntryPhys != 0 && msixEntryPhys + 16UL <= ArenaSize)
+                {
+                    WriteMmioU32(msixEntryPhys + 12UL, 1u);
+                }
+                return false;
+            }
             if (msixEntryPhys != 0 && msixEntryPhys + 16UL <= ArenaSize)
             {
                 uint addrLow = enable ? (0xFEE0_0010u | ((irteIndex & 0x7FFFu) << 5)) : 0u;
@@ -398,6 +434,7 @@ namespace Basalt.Kernel.Platform
                 WriteMmioU32(msixEntryPhys + 8UL, 0u);
                 WriteMmioU32(msixEntryPhys + 12UL, enable ? 0u : 1u);
             }
+            return true;
         }
 
         /// <summary>Throws an exception immediately when a kernel subsystem invokes a fatal panic in host tests.</summary>

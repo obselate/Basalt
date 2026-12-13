@@ -52,6 +52,15 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Optional one-based IPC channel endpoint receiving FaultRecords on unhandled exceptions.</summary>
         internal uint SupervisorFaultEndpointId;
 
+        /// <summary>Expected endpoint generation binding <see cref="SupervisorFaultEndpointId"/> to its lifetime.</summary>
+        internal uint SupervisorFaultEndpointGen;
+
+        /// <summary>Non-zero for root tasks not requiring an external parent management capability handle.</summary>
+        internal uint IsRootTask;
+
+        /// <summary>Stable 64-bit launch correlation identifier emitted in <see cref="FaultRecord.FaultingTask"/>.</summary>
+        internal ulong FaultCorrelationId;
+
         /// <summary>Bitmask of logical CPUs currently holding this task's CR3.</summary>
         internal ulong ActiveCpuMask;
 
@@ -73,7 +82,7 @@ namespace Basalt.Kernel.Tasks
     internal unsafe struct TaskTableStorage
     {
         /// <summary>Raw byte backing store sized for 32 task control blocks.</summary>
-        internal fixed byte Bytes[32 * 2176];
+        internal fixed byte Bytes[32 * 2240];
     }
 
     /// <summary>Provides the host-test task and capability-table harness delegating slot logic to shared <see cref="CapabilityTableOps"/>.</summary>
@@ -192,58 +201,90 @@ namespace Basalt.Kernel.Tasks
             fixed (TicketSpinLock* tlk = &TaskLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
-                int slot = -1;
-                for (int i = 0; i < MaxTasks; i++)
-                {
-                    if (GetTaskSlot(i)->State == TaskState.Free)
-                    {
-                        slot = i;
-                        break;
-                    }
-                }
-                if (slot < 0)
-                {
-                    IrqSpinLock.Release(tlk, tok);
-                    return null;
-                }
-
-                ulong pml4 = PageTables.CreateTaskPml4();
-                ulong tramp = PhysicalAllocator.AllocZeroFrame4K();
-                if (pml4 == 0 || tramp == 0)
-                {
-                    if (tramp != 0) PhysicalAllocator.FreeFrame4K(tramp);
-                    if (pml4 != 0) PageTables.DestroyTaskPml4(pml4);
-                    IrqSpinLock.Release(tlk, tok);
-                    return null;
-                }
-
-                TaskControlBlock* task = GetTaskSlot(slot);
-                uint nextGen = task->ObjectGeneration + 1u;
-                if (nextGen == 0u)
-                {
-                    nextGen = 1u;
-                }
-                task->TaskId = (uint)(slot + 1);
-                task->State = TaskState.Ready;
-                task->Flags = flags;
-                task->ThreadCount = 0;
-                task->ObjectGeneration = nextGen;
-                task->SupervisorFaultEndpointId = 0;
-                task->ActiveCpuMask = 0;
-                task->Pml4Physical = pml4;
-                task->TrampolinePhys = tramp;
-                task->CodePhys = 0;
-
-                CapabilityTableOps.PrepareTaskSlots((CapabilitySlot*)task->HandleSlots, MaxHandlesPerTask);
+                TaskControlBlock* task = CreateTaskInternalLocked(flags, 0, 0);
                 IrqSpinLock.Release(tlk, tok);
                 return task;
             }
         }
 
-        /// <summary>Destroys a simulated task and reclaims every owned VMO, handle, page table, and private frame.</summary>
+        /// <summary>Allocates a simulated Ring-3 task while the caller holds <see cref="TaskLock"/>.</summary>
+        /// <param name="flags">Fault and isolation policy flags.</param>
+        /// <param name="unusedPayloadStart">Unused raw payload start address matching Ring-0 signature.</param>
+        /// <param name="unusedPayloadLength">Unused raw payload length matching Ring-0 signature.</param>
+        /// <returns>Pointer to the initialized task, or null on failure.</returns>
+        internal static TaskControlBlock* CreateTaskInternalLocked(TaskFlags flags, ulong unusedPayloadStart, ulong unusedPayloadLength)
+        {
+            int slot = -1;
+            for (int i = 0; i < MaxTasks; i++)
+            {
+                if (GetTaskSlot(i)->State == TaskState.Free)
+                {
+                    slot = i;
+                    break;
+                }
+            }
+            if (slot < 0)
+            {
+                return null;
+            }
+
+            ulong pml4 = PageTables.CreateTaskPml4();
+            ulong tramp = PhysicalAllocator.AllocZeroFrame4K();
+            if (pml4 == 0 || tramp == 0)
+            {
+                if (tramp != 0) PhysicalAllocator.FreeFrame4K(tramp);
+                if (pml4 != 0) PageTables.DestroyTaskPml4(pml4);
+                return null;
+            }
+
+            TaskControlBlock* task = GetTaskSlot(slot);
+            uint nextGen = task->ObjectGeneration + 1u;
+            if (nextGen == 0u)
+            {
+                nextGen = 1u;
+            }
+            task->TaskId = (uint)(slot + 1);
+            task->State = TaskState.Ready;
+            task->Flags = flags;
+            task->ThreadCount = 0;
+            task->ObjectGeneration = nextGen;
+            task->SupervisorFaultEndpointId = 0;
+            task->SupervisorFaultEndpointGen = 0;
+            task->IsRootTask = 1u;
+            task->FaultCorrelationId = task->TaskId;
+            task->ActiveCpuMask = 0;
+            task->Pml4Physical = pml4;
+            task->TrampolinePhys = tramp;
+            task->CodePhys = 0;
+
+            CapabilityTableOps.PrepareTaskSlots((CapabilitySlot*)task->HandleSlots, MaxHandlesPerTask);
+            return task;
+        }
+
+        /// <summary>Destroys a simulated task with optional generation check and cascades to owned child tasks.</summary>
+        /// <param name="task">Task control block to tear down.</param>
+        /// <param name="expectedGeneration">Expected task generation, or 0 to match any live generation.</param>
+        internal static void DestroyTask(TaskControlBlock* task, uint expectedGeneration = 0u)
+        {
+            if (task == null)
+            {
+                return;
+            }
+            if (expectedGeneration != 0u && task->ObjectGeneration != expectedGeneration)
+            {
+                return;
+            }
+            DestroyHostTask(task);
+        }
+
+        /// <summary>Destroys a simulated task, cascades to owned child tasks, and reclaims every owned VMO, handle, page table, and private frame.</summary>
         /// <param name="task">Task control block to tear down.</param>
         internal static void DestroyHostTask(TaskControlBlock* task)
         {
+            uint* childIds = stackalloc uint[MaxTasks];
+            uint* childGens = stackalloc uint[MaxTasks];
+            int childCount = 0;
+
             fixed (TicketSpinLock* tlk = &TaskLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
@@ -253,6 +294,20 @@ namespace Basalt.Kernel.Tasks
                     return;
                 }
                 uint id = task->TaskId;
+                CapabilitySlot* slots = (CapabilitySlot*)task->HandleSlots;
+                for (uint s = 0; s < MaxHandlesPerTask; s++)
+                {
+                    if (slots[s].Kind == ObjectKind.Task &&
+                        (slots[s].Rights & RightsMask.Manage) != 0 &&
+                        slots[s].ObjectId != 0 &&
+                        slots[s].ObjectId != id &&
+                        childCount < MaxTasks)
+                    {
+                        childIds[childCount] = slots[s].ObjectId;
+                        childGens[childCount] = slots[s].TargetGeneration;
+                        childCount++;
+                    }
+                }
                 fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
                 {
                     SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
@@ -260,12 +315,11 @@ namespace Basalt.Kernel.Tasks
                     VmoStore.DestroyOwnedByTaskLocked(id);
                     VmoStore.RemoveTaskReferencesLocked(id);
 
-                    CapabilitySlot* slots = (CapabilitySlot*)task->HandleSlots;
                     for (uint s = 0; s < MaxHandlesPerTask; s++)
                     {
                         if (slots[s].Kind != ObjectKind.None)
                         {
-                            InvalidateHandleSlotLocked(task, s);
+                            InvalidateHandleSlotLocked(task, s, childIds, childGens, ref childCount, MaxTasks);
                         }
                     }
 
@@ -293,7 +347,20 @@ namespace Basalt.Kernel.Tasks
                 task->State = TaskState.Free;
                 task->TaskId = 0;
                 task->ActiveCpuMask = 0;
+                task->SupervisorFaultEndpointId = 0;
+                task->SupervisorFaultEndpointGen = 0;
+                task->IsRootTask = 0;
+                task->FaultCorrelationId = 0;
                 IrqSpinLock.Release(tlk, tok);
+            }
+
+            for (int i = 0; i < childCount; i++)
+            {
+                TaskControlBlock* child = GetTaskById(childIds[i]);
+                if (child != null && child->State != TaskState.Free && child->ObjectGeneration == childGens[i])
+                {
+                    DestroyTask(child, childGens[i]);
+                }
             }
         }
 
@@ -433,20 +500,33 @@ namespace Basalt.Kernel.Tasks
             return CapabilityTableOps.TryResolveSlot((CapabilitySlot*)task->HandleSlots, MaxHandlesPerTask, handle, expectedKind, out outSlot);
         }
 
-        /// <summary>Acquires <see cref="TaskLock"/> and invalidates a capability slot.</summary>
+        /// <summary>Acquires <see cref="TaskLock"/> and invalidates a capability slot, reclaiming any unread managed child tasks.</summary>
         /// <param name="task">Owning task.</param>
         /// <param name="slotIndex">Zero-based slot index to invalidate.</param>
         internal static void InvalidateHandleSlot(TaskControlBlock* task, uint slotIndex)
         {
+            uint* orphanIds = stackalloc uint[ChannelStore.MaxTransferInbox];
+            uint* orphanGens = stackalloc uint[ChannelStore.MaxTransferInbox];
+            int orphanCount = 0;
+
             fixed (TicketSpinLock* tlk = &TaskLock)
             fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
                 SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
-                InvalidateHandleSlotLocked(task, slotIndex);
+                InvalidateHandleSlotLocked(task, slotIndex, orphanIds, orphanGens, ref orphanCount, ChannelStore.MaxTransferInbox);
                 IrqSpinLock.Release(vlk, vTok);
                 ChannelStore.WakeSatisfiedWaitersLocked(0UL);
                 IrqSpinLock.Release(tlk, tok);
+            }
+
+            for (int i = 0; i < orphanCount; i++)
+            {
+                TaskControlBlock* child = GetTaskById(orphanIds[i]);
+                if (child != null && child->State != TaskState.Free && child->ObjectGeneration == orphanGens[i])
+                {
+                    DestroyTask(child, orphanGens[i]);
+                }
             }
         }
 
@@ -476,6 +556,25 @@ namespace Basalt.Kernel.Tasks
         /// <param name="slotIndex">Zero-based slot index to invalidate.</param>
         internal static void InvalidateHandleSlotLocked(TaskControlBlock* task, uint slotIndex)
         {
+            int ignored = 0;
+            InvalidateHandleSlotLocked(task, slotIndex, orphanTaskIds: null, orphanTaskGens: null, ref ignored, maxOrphans: 0);
+        }
+
+        /// <summary>Clears a capability slot, closes owned endpoints, and collects any unread managed Task handles while holding <see cref="TaskLock"/> and <see cref="VmoStore.VmoLock"/>.</summary>
+        /// <param name="task">Owning task.</param>
+        /// <param name="slotIndex">Zero-based slot index to invalidate.</param>
+        /// <param name="orphanTaskIds">Optional buffer receiving one-based IDs of unread managed child tasks.</param>
+        /// <param name="orphanTaskGens">Optional buffer receiving expected generations of unread managed child tasks.</param>
+        /// <param name="orphanTaskCount">Running count of collected unread child tasks.</param>
+        /// <param name="maxOrphans">Capacity of the orphan buffers.</param>
+        internal static void InvalidateHandleSlotLocked(
+            TaskControlBlock* task,
+            uint slotIndex,
+            uint* orphanTaskIds,
+            uint* orphanTaskGens,
+            ref int orphanTaskCount,
+            int maxOrphans)
+        {
             if (slotIndex >= MaxHandlesPerTask)
             {
                 return;
@@ -487,7 +586,7 @@ namespace Basalt.Kernel.Tasks
             CapabilityTableOps.ClearSlotAndBumpGeneration(slots, MaxHandlesPerTask, slotIndex);
             if (prevKind == ObjectKind.Channel && prevObjId != 0)
             {
-                ChannelStore.OnEndpointHandleClosedLocked(prevObjId, 0UL);
+                ChannelStore.OnEndpointHandleClosedLocked(prevObjId, 0UL, orphanTaskIds, orphanTaskGens, ref orphanTaskCount, maxOrphans);
             }
             else if (prevKind == ObjectKind.IrqEvent && prevObjId != 0)
             {

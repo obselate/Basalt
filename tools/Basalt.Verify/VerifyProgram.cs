@@ -63,6 +63,7 @@ namespace Basalt.Verify
                 PeImageAudit.VerifyPe32PlusWxAndSize(nvmeExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(abiFuzzExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(chaosExe, PeImageAudit.MaxSipBytes);
+                PeImageAudit.VerifyImmutableAbiSnapshot(repoRoot);
                 PeImageAudit.VerifyPe32PlusWxAndSize(peBin, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyElf64WxAndSize(elfBin, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyRing0ObjectVectorClean(repoRoot, Path.Combine(repoRoot, "artifacts", "obj", "Basalt.Kernel.obj"));

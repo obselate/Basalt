@@ -53,11 +53,15 @@ public shared class NvmeDriverProgram {
     /// Maximum poll iterations waiting for NVMe controller RDY transitions.
     private const ReadySpinLimit uint64 = 2000000UL
 
-    /// Entry point invoked by SipStart with execution mode and optional coordination VMO virtual address.
-    /// @param mode Execution mode selector (1 identify+rw, 2 rogue DMA, 3 post-respawn readback).
+    /// Entry point invoked by SipStart with execution mode or Ring-3 bootstrap channel handle and optional coordination VMO address.
+    /// @param mode Execution mode selector (1..4), or packed child bootstrap channel handle (> 0xFFFF) in autonomous mode.
     /// @param coordVaddr Virtual base address of the coordination VMO, or 0 to use CoordBase.
     @UnmanagedCallersOnly(EntryPoint: "SipMain")
     public func Main(mode uint64, coordVaddr uint64) void {
+        if mode > 0xFFFFUL {
+            RunAutonomousBootstrapMode(mode)
+            return
+        }
         let baseAddr = if coordVaddr != 0UL {
             coordVaddr
         } else {
@@ -73,6 +77,83 @@ public shared class NvmeDriverProgram {
             return
         }
 
+        RunStandardNvmeFlow(mode, baseAddr, devCap, doneEp, seed, rogueIova, false)
+    }
+
+    /// Executes autonomous Ring-3 NVMe bootstrap receiving its leased DeviceCap and coordination VMO over <paramref name="childBootEp"/>.
+    /// @param childBootEp Packed bootstrap channel endpoint handle installed at slot 0 by Call 10 TaskCreate.
+    private func RunAutonomousBootstrapMode(childBootEp uint64) void {
+        var devCap uint64 = 0UL
+        var coordVmo uint64 = 0UL
+        if !RecvHandleBlocking(childBootEp, out devCap) || !RecvHandleBlocking(childBootEp, out coordVmo) {
+            let _ = SipAbi.RingSignal(childBootEp)
+            return
+        }
+
+        var mappedCoord uint64 = 0UL
+        if SipAbi.VmoMap(0UL, coordVmo, CoordBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mappedCoord) != 0L {
+            let _ = SipAbi.RingSignal(childBootEp)
+            return
+        }
+        if SipAbi.CapRevoke(coordVmo, 1UL) != 0L {
+            FailAndSignal(CoordBase, childBootEp, 0xDEAD0901UL)
+            return
+        }
+
+        let subMode = SipAbi.ReadU64(CoordBase + 0x00UL)
+        let seed = SipAbi.ReadU64(CoordBase + 0x08UL)
+        let bar0Size = SipAbi.ReadU64(CoordBase + 0x10UL)
+        let msixVectors = SipAbi.ReadU64(CoordBase + 0x18UL)
+        if bar0Size < 0x4000UL || msixVectors < 2UL {
+            FailAndSignal(CoordBase, childBootEp, 0xDEAD0902UL)
+            return
+        }
+
+        let effectiveMode = if subMode == 1UL {
+            ModeIdentifyAndRw
+        } else {
+            ModeRespawnReadback
+        }
+        RunStandardNvmeFlow(effectiveMode, CoordBase, devCap, childBootEp, seed, 0UL, true)
+        if SipAbi.ReadU64(CoordBase + 0x20UL) == 1UL && (subMode == 1UL || subMode == 2UL) {
+            let _ = SipAbi.ReadU64(0x0000000000000FE0UL)
+        }
+    }
+
+    /// Blocks on <paramref name="ep"/> until one capability handle is dequeued via Call 6 HandleTransferRecv.
+    /// @param ep Receiver channel endpoint handle.
+    /// @param outHandle Receives the dequeued packed 64-bit capability handle.
+    /// @returns True when a non-zero capability handle was received.
+    private func RecvHandleBlocking(ep uint64, out outHandle uint64) bool {
+        outHandle = 0UL
+        var st = SipAbi.HandleTransferRecv(ep, out outHandle)
+        while st == -9L {
+            var waitIdx uint64 = 0UL
+            if SipAbi.WaitSetWait(0UL, ep, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx) != 0L {
+                return false
+            }
+            st = SipAbi.HandleTransferRecv(ep, out outHandle)
+        }
+        return st == 0L && outHandle != 0UL
+    }
+
+    /// Runs the standard NVMe Admin+I/O bring-up, sector write/readback, and selective DMA verification flow.
+    /// @param mode Execution mode selector (1 identify+rw, 2 rogue DMA, 3 post-respawn readback).
+    /// @param baseAddr Mapped coordination VMO virtual base address.
+    /// @param devCap Exclusive or leased NVMe DeviceCap capability handle.
+    /// @param doneEp Completion channel endpoint handle, or 0.
+    /// @param seed Deterministic run seed.
+    /// @param rogueIova Unbound physical canary IOVA for ModeRogueDma.
+    /// @param autonomousMode True when launched by the autonomous Ring-3 supervisor.
+    private func RunStandardNvmeFlow(
+        mode uint64,
+        baseAddr uint64,
+        devCap uint64,
+        doneEp uint64,
+        seed uint64,
+        rogueIova uint64,
+        autonomousMode bool
+    ) void {
         var barVirt uint64 = 0UL
         if SipAbi.MmioMapBar(devCap, 0UL, Bar0Base, out barVirt) != 0L {
             FailAndSignal(baseAddr, doneEp, 0xDEAD0001UL)
@@ -319,7 +400,13 @@ public shared class NvmeDriverProgram {
             return
         }
 
-        if mode == ModeIdentifyAndRw {
+        if autonomousMode {
+            if !VerifySelectiveIovaRecycle(devCap) {
+                FailAndSignal(baseAddr, doneEp, 0xDEAD0010UL)
+                return
+            }
+            SipAbi.WriteU64(baseAddr + 0x50UL, 1UL)
+        } else if mode == ModeIdentifyAndRw {
             if !VerifyDerivedDmaRevoke(devCap) {
                 FailAndSignal(baseAddr, doneEp, 0xDEAD000FUL)
                 return
@@ -337,7 +424,7 @@ public shared class NvmeDriverProgram {
             SipAbi.RingSignal(doneEp)
         }
 
-        if mode == ModeIdentifyAndRw && doneEp != 0UL {
+        if !autonomousMode && mode == ModeIdentifyAndRw && doneEp != 0UL {
             var releaseIdx uint64 = 0UL
             SipAbi.WaitSetWait(0UL, doneEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out releaseIdx)
         }
@@ -911,6 +998,26 @@ public shared class NvmeDriverProgram {
         let rebindSt = SipAbi.IommuBindVmo(devCap, derivedVmo, DerivedIova, SipAbi.DmaRead)
         let closeSt = SipAbi.CapRevoke(rootVmo, 1UL)
         return rebindSt != 0L && closeSt == 0L
+    }
+
+    /// Verifies selective single-IOVA unbind and rebind via Call 12 DmaNone while Admin and I/O queue DMA bindings remain active.
+    /// @param devCap Active leased DeviceCap capability handle.
+    /// @returns True when bind, selective unbind, rebind at the same IOVA, second unbind, and VMO close all succeed.
+    private func VerifySelectiveIovaRecycle(devCap uint64) bool {
+        var scratchVmo uint64 = 0UL
+        if SipAbi.VmoCreate(4096UL, out scratchVmo) != 0L {
+            return false
+        }
+        let ok = SipAbi.IommuBindVmo(devCap, scratchVmo, DerivedIova, SipAbi.DmaReadWrite) == 0L &&
+            SipAbi.IommuUnbindVmo(devCap, scratchVmo, DerivedIova) == 0L && SipAbi.IommuBindVmo(
+            devCap,
+            scratchVmo,
+            DerivedIova,
+            SipAbi.DmaRead
+        ) == 0L &&
+            SipAbi.IommuUnbindVmo(devCap, scratchVmo, DerivedIova) == 0L
+        let closeSt = SipAbi.CapRevoke(scratchVmo, 1UL)
+        return ok && closeSt == 0L
     }
 
     /// Fills one 4 KiB page (8 sectors) with a deterministic seed-derived 64-bit pattern.

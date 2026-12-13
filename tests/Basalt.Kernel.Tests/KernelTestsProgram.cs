@@ -71,9 +71,10 @@ namespace Basalt.Kernel.Tests
                 TestStage4PicoTrapReflection();
                 TestStage5IommuAndPcieGrants();
                 TestStage6FreezeInspectorAndAbiHardening();
+                AbiModelOracleTests.Run(seed, ResetKernelWorld);
 
                 sw.Stop();
-                Console.WriteLine($"[HOST-TEST] All 15 suites passed (fuzz_ops={fuzzOps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, iommu_syncs={KernelPlatform.IommuContextSyncCount}, elapsed={sw.ElapsedMilliseconds}ms)");
+                Console.WriteLine($"[HOST-TEST] All 16 suites passed (fuzz_ops={fuzzOps}, model_steps={AbiModelOracleTests.ModelCheckerSteps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, iommu_syncs={KernelPlatform.IommuContextSyncCount}, elapsed={sw.ElapsedMilliseconds}ms)");
                 return 0;
             }
             catch (Exception ex)
@@ -1439,11 +1440,10 @@ namespace Basalt.Kernel.Tests
             Assert(IommuDomainStore.GetDevicePtr(devId)->OwnerTaskId == 0 && IommuDomainStore.GetDevicePtr(devId)->SlptRootPhys == 0, "Task destruction must release DeviceCap and SLPT frames");
 
             IommuDomainStore.ActivateHardware(IommuBackendKind.AmdVi, slptLevels: 4, agawCode: 2, coherent: true);
+            Assert(!IommuDomainStore.IsHardwareActive && IommuDomainStore.BackendKind == IommuBackendKind.None, "Unsupported AMD-Vi runtime backend must remain inactive at IommuRequired");
             Assert(IommuDomainStore.GrantDeviceToTask(drvB, devId, out ulong devCapB) == KernelStatus.Ok, "Re-grant DeviceCap after teardown failed");
             Assert(VmoStore.Create(drvB, PageTables.Page4K, 0, out ulong amdVmo) == KernelStatus.Ok, "AMD-Vi VMO create failed");
-            Assert(IommuDomainStore.BindVmo(drvB, devCapB, amdVmo, 0x1_0000_0000UL, DmaRights.ReadWrite) == KernelStatus.Ok, "AMD-Vi SLPT bind failed");
-            ulong amdRoot = IommuDomainStore.GetDevicePtr(devId)->SlptRootPhys;
-            Assert(IommuDomainStore.TryLookupSlptLeaf(amdRoot, 0x1_0000_0000UL, out ulong amdLeaf) && (amdLeaf & ((1UL << 0) | (1UL << 61) | (1UL << 62))) == ((1UL << 0) | (1UL << 61) | (1UL << 62)), "AMD-Vi leaf permission bits mismatch");
+            Assert(IommuDomainStore.BindVmo(drvB, devCapB, amdVmo, 0x1_0000_0000UL, DmaRights.ReadWrite) == KernelStatus.IommuRequired, "AMD-Vi BindVmo must fail closed with IommuRequired");
 
             TaskManager.DestroyHostTask(drvB);
 

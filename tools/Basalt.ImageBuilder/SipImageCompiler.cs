@@ -6,7 +6,7 @@ namespace Basalt.ImageBuilder
     /// <summary>Compiles Ring-3 G# NativeAOT SIP projects and unmodified Stage 4 ELF64/PE32+ guest binaries deterministically.</summary>
     internal static class SipImageCompiler
     {
-        /// <summary>Builds ZeroCore facades, SUPERVISOR.EXE, RINGBENCH.EXE, PICOHOST.EXE, NVME.EXE, ABIFUZZ.EXE, CHAOS.EXE, GUESTELF.ELF, and GUESTPE.EXE.</summary>
+        /// <summary>Builds ZeroCore facades, SUPERVISOR.EXE, RINGBENCH.EXE, PICOHOST.EXE, NVME.EXE, ABIFUZZ.EXE, CHAOS.EXE, ABICLIENT.EXE, GUESTELF.ELF, and GUESTPE.EXE.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="ilcPath">Resolved path to the ilc 11.0.0 compiler executable.</param>
         /// <param name="objDir">Intermediate native object output directory.</param>
@@ -16,6 +16,7 @@ namespace Basalt.ImageBuilder
         /// <param name="nvmeOutExe">Destination PE32+ path for NVME.EXE.</param>
         /// <param name="abiFuzzOutExe">Destination PE32+ path for ABIFUZZ.EXE.</param>
         /// <param name="chaosOutExe">Destination PE32+ path for CHAOS.EXE.</param>
+        /// <param name="abiClientOutExe">Destination PE32+ path for ABICLIENT current build verification.</param>
         /// <param name="guestElfOut">Destination static ELF64 path for GUESTELF.ELF.</param>
         /// <param name="guestPeOut">Destination PE32+ path for GUESTPE.EXE.</param>
         /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
@@ -30,6 +31,7 @@ namespace Basalt.ImageBuilder
             string nvmeOutExe,
             string abiFuzzOutExe,
             string chaosOutExe,
+            string abiClientOutExe,
             string guestElfOut,
             string guestPeOut,
             bool noIncremental,
@@ -43,6 +45,7 @@ namespace Basalt.ImageBuilder
             string nvmeProj = Path.Combine(repoRoot, "user", "Basalt.Sip.NvmeDriver", "Basalt.Sip.NvmeDriver.gsproj");
             string abiFuzzProj = Path.Combine(repoRoot, "user", "Basalt.Sip.AbiFuzzer", "Basalt.Sip.AbiFuzzer.gsproj");
             string chaosProj = Path.Combine(repoRoot, "user", "Basalt.Sip.ChaosInspector", "Basalt.Sip.ChaosInspector.gsproj");
+            string abiClientProj = Path.Combine(repoRoot, "user", "Basalt.Sip.AbiClient", "Basalt.Sip.AbiClient.gsproj");
 
             BuildDotnetProject(sysRuntimeProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(sysInteropProj, repoRoot, noIncremental, runProcess);
@@ -52,6 +55,7 @@ namespace Basalt.ImageBuilder
             BuildDotnetProject(nvmeProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(abiFuzzProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(chaosProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(abiClientProj, repoRoot, noIncremental, runProcess);
 
             string zeroCoreDll = Path.Combine(repoRoot, "src", "Basalt.ZeroCore", "bin", "Release", "net11.0", "Basalt.ZeroCore.dll");
             string sysRuntimeDll = Path.Combine(repoRoot, "user", "Interop", "Basalt.ZeroCore.SystemRuntime", "bin", "Release", "net11.0", "System.Runtime.dll");
@@ -97,6 +101,26 @@ namespace Basalt.ImageBuilder
                 "-o", abiFuzzHelperObj
             ], repoRoot);
 
+            string supHelperAsm = Path.Combine(repoRoot, "user", "Basalt.Sip.Supervisor", "supervisor_helper.S");
+            string supHelperObj = Path.Combine(objDir, "supervisor_helper.obj");
+            runProcess("clang", [
+                "--target=x86_64-pc-windows-msvc",
+                "-Werror",
+                "-x", "assembler",
+                "-c", supHelperAsm,
+                "-o", supHelperObj
+            ], repoRoot);
+
+            string abiClientAsm = Path.Combine(repoRoot, "user", "Basalt.Sip.AbiClient", "abiclient_helper.S");
+            string abiClientHelperObj = Path.Combine(objDir, "abiclient_helper.obj");
+            runProcess("clang", [
+                "--target=x86_64-pc-windows-msvc",
+                "-Werror",
+                "-x", "assembler",
+                "-c", abiClientAsm,
+                "-o", abiClientHelperObj
+            ], repoRoot);
+
             string supDll = Path.Combine(repoRoot, "user", "Basalt.Sip.Supervisor", "bin", "Release", "net11.0", "Basalt.Sip.Supervisor.dll");
             string supObj = Path.Combine(objDir, "Basalt.Sip.Supervisor.obj");
             CompileAndLinkSip(
@@ -107,7 +131,7 @@ namespace Basalt.ImageBuilder
                 sysRuntimeDll,
                 sysInteropDll,
                 supObj,
-                [supObj, sipAbiObj],
+                [supObj, sipAbiObj, supHelperObj],
                 "0x140000000",
                 supervisorOutExe,
                 runProcess);
@@ -185,6 +209,21 @@ namespace Basalt.ImageBuilder
                 [chaosObj, sipAbiObj],
                 "0x140000000",
                 chaosOutExe,
+                runProcess);
+
+            string abiClientDll = Path.Combine(repoRoot, "user", "Basalt.Sip.AbiClient", "bin", "Release", "net11.0", "Basalt.Sip.AbiClient.dll");
+            string abiClientObj = Path.Combine(objDir, "Basalt.Sip.AbiClient.obj");
+            CompileAndLinkSip(
+                repoRoot,
+                ilcPath,
+                abiClientDll,
+                zeroCoreDll,
+                sysRuntimeDll,
+                sysInteropDll,
+                abiClientObj,
+                [abiClientObj, sipAbiObj, abiClientHelperObj],
+                "0x140000000",
+                abiClientOutExe,
                 runProcess);
 
             BuildGuestBinaries(repoRoot, objDir, guestElfOut, guestPeOut, runProcess);

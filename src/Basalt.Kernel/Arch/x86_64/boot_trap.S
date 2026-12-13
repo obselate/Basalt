@@ -468,6 +468,8 @@ AsmSyscallEntry:
     movups xmm3, xmmword ptr [rsp + 0xD0]
     movups xmm4, xmmword ptr [rsp + 0xE0]
     movups xmm5, xmmword ptr [rsp + 0xF0]
+    mov rdi, qword ptr [rsp + 0x08]
+    mov rsi, qword ptr [rsp + 0x10]
     mov rbx, qword ptr [rsp + 0x50]
     mov rbp, qword ptr [rsp + 0x58]
     mov r12, qword ptr [rsp + 0x60]
@@ -489,6 +491,7 @@ AsmSyscallEntry:
     shr r9, 47
     test r9, r9
     jnz .Lsyscall_iret_return
+    xor r10d, r10d
     mov rsp, qword ptr [rsp + 0x48]
     swapgs
     sysretq
@@ -506,6 +509,8 @@ AsmSyscallEntry:
     push r11
     push 0x23
     push rcx
+    xor r9d, r9d
+    xor r10d, r10d
     swapgs
     iretq
 

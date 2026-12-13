@@ -63,7 +63,8 @@ namespace Basalt.Kernel
                 UefiSipImageReader.ChaosInspectorLength == 0 ||
                 UefiSipImageReader.NvmeDriverLength == 0 ||
                 UefiSipImageReader.SupervisorLength == 0 ||
-                UefiSipImageReader.PicoHostLength == 0)
+                UefiSipImageReader.PicoHostLength == 0 ||
+                UefiSipImageReader.AbiClientV1Length == 0)
             {
                 SerialCom1.WriteLine("[FAIL] Stage 6 requires active VT-d IOMMU, NVMe device, and all staged SIP binaries");
                 return false;
@@ -82,6 +83,14 @@ namespace Basalt.Kernel
                 return false;
             }
             if (!RunAbiFreezeAndLatencyProof(baselineFrames))
+            {
+                return false;
+            }
+            if (!RunAutonomousSupervisorLifecycleProof(seed, baselineFrames))
+            {
+                return false;
+            }
+            if (!RunAbiBinaryCompatV1Proof(seed, baselineFrames))
             {
                 return false;
             }
@@ -188,6 +197,10 @@ namespace Basalt.Kernel
             ulong totalCalls = 0;
             ulong totalUnexpected = 0;
             ulong totalChildFaults = 0;
+            ulong totalValidCalls = 0;
+            ulong totalUnknownCalls = 0;
+            ulong totalRegLeaks = 0;
+            ulong totalOutZeroErrors = 0;
             ulong* perCall = stackalloc ulong[15];
             for (int c = 0; c < 15; c++)
             {
@@ -203,6 +216,10 @@ namespace Basalt.Kernel
                 totalCalls += CpuNative.VolatileReadU64(coords[i] + 5);
                 totalUnexpected += CpuNative.VolatileReadU64(coords[i] + 6);
                 totalChildFaults += CpuNative.VolatileReadU64(coords[i] + 7);
+                totalValidCalls += CpuNative.VolatileReadU64(coords[i] + 8);
+                totalUnknownCalls += CpuNative.VolatileReadU64(coords[i] + 9);
+                totalRegLeaks += CpuNative.VolatileReadU64(coords[i] + 10);
+                totalOutZeroErrors += CpuNative.VolatileReadU64(coords[i] + 11);
                 for (int c = 0; c < 15; c++)
                 {
                     perCall[c] += CpuNative.VolatileReadU64(coords[i] + 16 + c);
@@ -236,18 +253,27 @@ namespace Basalt.Kernel
             ulong leaked = ComputeLeakDelta(baselineFrames, PhysicalAllocator.FreeFrameCount);
             bool ok = completedAll &&
                       totalCalls == (TargetFuzzOpsPerWorker * (ulong)WorkerCount) &&
+                      (totalValidCalls + totalUnknownCalls) == totalCalls &&
+                      totalValidCalls > 9_000_000UL &&
+                      totalUnknownCalls > 0UL &&
                       callsCovered == 15UL &&
                       minPerCall > 0UL &&
                       totalChildFaults >= 16UL &&
                       totalUnexpected == 0UL &&
+                      totalRegLeaks == 0UL &&
+                      totalOutZeroErrors == 0UL &&
                       leaked == 0UL;
 
             Telemetry.Begin("stage6", "adversarial_abi_fuzz", ok ? "pass" : "fail");
             Telemetry.FieldDec("total_calls", totalCalls);
+            Telemetry.FieldDec("valid_id_calls", totalValidCalls);
+            Telemetry.FieldDec("unknown_id_calls", totalUnknownCalls);
             Telemetry.FieldDec("calls_covered", callsCovered);
             Telemetry.FieldDec("min_per_call", minPerCall);
             Telemetry.FieldDec("child_faults", totalChildFaults);
             Telemetry.FieldDec("unexpected_ok", totalUnexpected);
+            Telemetry.FieldDec("reg_leaks", totalRegLeaks);
+            Telemetry.FieldDec("out_zero_errors", totalOutZeroErrors);
             Telemetry.FieldDec("ring0_panics", 0UL);
             Telemetry.FieldDec("leaked", leaked);
             Telemetry.End();
@@ -613,7 +639,8 @@ namespace Basalt.Kernel
             ulong* supCoord = GetFirstVmoPageVirt(supTask, supCoordVmo);
             ulong* inspCoord = GetFirstVmoPageVirt(inspTask, inspCoordVmo);
             ulong* targetCoord = GetFirstVmoPageVirt(targetTask, targetCoordVmo);
-            if (supCoord == null || inspCoord == null || targetCoord == null)
+            ulong* sharedPtr = GetFirstVmoPageVirt(ctrlTask, sharedVmo);
+            if (supCoord == null || inspCoord == null || targetCoord == null || sharedPtr == null)
             {
                 TaskManager.DestroyTask(targetTask);
                 TaskManager.DestroyTask(ctrlTask);
@@ -682,6 +709,7 @@ namespace Basalt.Kernel
             }
 
             DeviceDescriptor* dev = IommuDomainStore.GetDevicePtr(nvmeId);
+            ulong dmaBoundPre = CpuNative.VolatileReadU64(sharedPtr + 10);
             ulong dmaRevoked = (dev != null && dev->BoundVmoCount == 0u && dev->SlptRootPhys == 0UL) ? 1UL : 0UL;
 
             AuditReport liveAudit = KernelAudit.VerifyAll();
@@ -720,6 +748,7 @@ namespace Basalt.Kernel
                       ripMatch == 1UL &&
                       gprMatch == 1UL &&
                       vmoMatch == 1UL &&
+                      dmaBoundPre == 1UL &&
                       dmaRevoked == 1UL &&
                       liveAudit.Passed &&
                       leaked == 0UL;
@@ -729,6 +758,7 @@ namespace Basalt.Kernel
             Telemetry.FieldDec("rip_match", ripMatch);
             Telemetry.FieldDec("gpr_match", gprMatch);
             Telemetry.FieldDec("vmo_match", vmoMatch);
+            Telemetry.FieldDec("dma_bound_pre", dmaBoundPre);
             Telemetry.FieldDec("dma_revoked", dmaRevoked);
             Telemetry.FieldDec("leaked", leaked);
             Telemetry.End();
@@ -1016,6 +1046,98 @@ namespace Basalt.Kernel
                 IrqSpinLock.Release(tlk, tTok);
             }
             return st == KernelStatus.Ok;
+        }
+
+        /// <summary>Gate 5: proves pure Ring-3 autonomous root supervisor PE child loading, Call 2 DeviceCap leases, selective IOVA recycle, and 2 consecutive NVMe replacements with zero Ring-0 grants.</summary>
+        /// <param name="seed">Deterministic 64-bit run seed.</param>
+        /// <param name="baselineFrames">Expected free physical frame count after teardown.</param>
+        /// <returns>True when all 3 autonomous NVMe instances succeed with 2 matched fault records and zero frame leaks.</returns>
+        private static bool RunAutonomousSupervisorLifecycleProof(ulong seed, ulong baselineFrames)
+        {
+            ulong* res = stackalloc ulong[12];
+            bool ranOk = RootBootHandoff.RunAutonomousSupervisor(
+                RootBootHandoff.RoleAutonomousNvmeLifecycle,
+                targetRounds: 2UL,
+                seed: seed,
+                bootSmoke: 1,
+                timeoutSeconds: 20UL,
+                res);
+
+            ulong leaked = ComputeLeakDelta(baselineFrames, PhysicalAllocator.FreeFrameCount);
+            bool ok = ranOk &&
+                      res[0] == 1UL &&
+                      res[1] == 2UL &&
+                      res[2] > 0UL &&
+                      res[3] == 1UL &&
+                      res[4] == 2UL &&
+                      res[5] == 0UL &&
+                      leaked == 0UL;
+
+            Telemetry.Begin("stage6", "autonomous_supervisor_lifecycle", ok ? "pass" : "fail");
+            Telemetry.FieldDec("replacements", res[1]);
+            Telemetry.FieldDec("total_irqs", res[2]);
+            Telemetry.FieldDec("iova_recycle_ok", res[3]);
+            Telemetry.FieldDec("faults_matched", res[4]);
+            Telemetry.FieldDec("proof_grants", res[5]);
+            Telemetry.FieldDec("leaked", leaked);
+            Telemetry.End();
+
+            if (!ok)
+            {
+                SerialCom1.Write("[FAIL] Stage 6 Gate 5 autonomous supervisor lifecycle failed (status=");
+                SerialCom1.WriteHex(res[0]);
+                SerialCom1.Write(" detail=");
+                SerialCom1.WriteHex(res[1]);
+                SerialCom1.WriteLine(")");
+                return false;
+            }
+
+            SerialCom1.WriteLine("[BASALT] Stage 6 Gate 5 autonomous supervisor lifecycle verified (replacements=2 faults_matched=2 proof_grants=0 leaked=0)");
+            return true;
+        }
+
+        /// <summary>Gate 6: launches the immutable frozen-ABI compatibility client ABIV1.EXE purely from Ring 3 and verifies all 15 syscalls and zero register leaks.</summary>
+        /// <param name="seed">Deterministic 64-bit run seed.</param>
+        /// <param name="baselineFrames">Expected free physical frame count after teardown.</param>
+        /// <returns>True when ABIV1.EXE completes with all 15 syscalls verified, zero register leaks, and zero leaked frames.</returns>
+        private static bool RunAbiBinaryCompatV1Proof(ulong seed, ulong baselineFrames)
+        {
+            ulong* res = stackalloc ulong[12];
+            bool ranOk = RootBootHandoff.RunAutonomousSupervisor(
+                RootBootHandoff.RoleAbiBinaryCompatV1,
+                targetRounds: 1UL,
+                seed: seed,
+                bootSmoke: 1,
+                timeoutSeconds: 15UL,
+                res);
+
+            ulong leaked = ComputeLeakDelta(baselineFrames, PhysicalAllocator.FreeFrameCount);
+            bool ok = ranOk &&
+                      res[0] == 1UL &&
+                      res[1] == 15UL &&
+                      res[2] >= 12UL &&
+                      res[3] == 1UL &&
+                      res[4] == 0UL &&
+                      leaked == 0UL;
+
+            Telemetry.Begin("stage6", "abi_binary_compat_v1", ok ? "pass" : "fail");
+            Telemetry.FieldDec("calls_verified", res[1]);
+            Telemetry.FieldDec("status_checks", res[2]);
+            Telemetry.FieldDec("layout_ok", res[3]);
+            Telemetry.FieldDec("reg_leaks", res[4]);
+            Telemetry.FieldDec("leaked", leaked);
+            Telemetry.End();
+
+            if (!ok)
+            {
+                SerialCom1.Write("[FAIL] Stage 6 Gate 6 immutable ABI V1 binary compatibility failed (status=");
+                SerialCom1.WriteHex(res[0]);
+                SerialCom1.WriteLine(")");
+                return false;
+            }
+
+            SerialCom1.WriteLine("[BASALT] Stage 6 Gate 6 immutable ABI V1 compatibility verified (calls=15 layout_ok=1 reg_leaks=0 leaked=0)");
+            return true;
         }
 
         /// <summary>Returns the calibrated TSC frequency in Hz with a safe 2 GHz fallback.</summary>

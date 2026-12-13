@@ -42,6 +42,7 @@ namespace Basalt.Verify
             string nvmeExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "NVME.EXE");
             string abiFuzzExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "ABIFUZZ.EXE");
             string chaosExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "CHAOS.EXE");
+            string abiClientCur = Path.Combine(repoRoot, "artifacts", "obj", "ABICLIENT.current.EXE");
             string elfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTELF.ELF");
             string peBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTPE.EXE");
             string supHash1 = ProcessRunner.ComputeSha256(supExe);
@@ -50,6 +51,7 @@ namespace Basalt.Verify
             string nvmeHash1 = ProcessRunner.ComputeSha256(nvmeExe);
             string fuzzHash1 = ProcessRunner.ComputeSha256(abiFuzzExe);
             string chaosHash1 = ProcessRunner.ComputeSha256(chaosExe);
+            string abiClientHash1 = ProcessRunner.ComputeSha256(abiClientCur);
             string elfHash1 = ProcessRunner.ComputeSha256(elfBin);
             string peHash1 = ProcessRunner.ComputeSha256(peBin);
 
@@ -65,6 +67,7 @@ namespace Basalt.Verify
             string nvmeRepro = Path.Combine(repoRoot, "artifacts", "obj", "NVME.repro.EXE");
             string fuzzRepro = Path.Combine(repoRoot, "artifacts", "obj", "ABIFUZZ.repro.EXE");
             string chaosRepro = Path.Combine(repoRoot, "artifacts", "obj", "CHAOS.repro.EXE");
+            string abiClientRepro = Path.Combine(repoRoot, "artifacts", "obj", "ABICLIENT.repro.EXE");
             string elfRepro = Path.Combine(repoRoot, "artifacts", "obj", "GUESTELF.repro.ELF");
             string peRepro = Path.Combine(repoRoot, "artifacts", "obj", "GUESTPE.repro.EXE");
             string supHash2 = ProcessRunner.ComputeSha256(supRepro);
@@ -73,6 +76,7 @@ namespace Basalt.Verify
             string nvmeHash2 = ProcessRunner.ComputeSha256(nvmeRepro);
             string fuzzHash2 = ProcessRunner.ComputeSha256(fuzzRepro);
             string chaosHash2 = ProcessRunner.ComputeSha256(chaosRepro);
+            string abiClientHash2 = ProcessRunner.ComputeSha256(abiClientRepro);
             string elfHash2 = ProcessRunner.ComputeSha256(elfRepro);
             string peHash2 = ProcessRunner.ComputeSha256(peRepro);
 
@@ -104,6 +108,10 @@ namespace Basalt.Verify
             {
                 throw new InvalidOperationException($"Reproducible /Brepro CHAOS.EXE mismatch: {chaosHash1} != {chaosHash2}");
             }
+            if (!string.Equals(abiClientHash1, abiClientHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro ABICLIENT.EXE mismatch: {abiClientHash1} != {abiClientHash2}");
+            }
             if (!string.Equals(elfHash1, elfHash2, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException($"Reproducible GUESTELF.ELF mismatch: {elfHash1} != {elfHash2}");
@@ -113,8 +121,31 @@ namespace Basalt.Verify
                 throw new InvalidOperationException($"Reproducible /Brepro GUESTPE.EXE mismatch: {peHash1} != {peHash2}");
             }
 
-            Console.WriteLine($"[VERIFY] Reproducible /Brepro builds ok (boot={hash1.Substring(0, 12)} sup={supHash1.Substring(0, 12)} bench={benchHash1.Substring(0, 12)} pico={picoHash1.Substring(0, 12)} nvme={nvmeHash1.Substring(0, 12)} fuzz={fuzzHash1.Substring(0, 12)} chaos={chaosHash1.Substring(0, 12)} elf={elfHash1.Substring(0, 12)} pe={peHash1.Substring(0, 12)})");
+            Console.WriteLine($"[VERIFY] Reproducible /Brepro builds ok (boot={hash1.Substring(0, 12)} sup={supHash1.Substring(0, 12)} bench={benchHash1.Substring(0, 12)} pico={picoHash1.Substring(0, 12)} nvme={nvmeHash1.Substring(0, 12)} fuzz={fuzzHash1.Substring(0, 12)} chaos={chaosHash1.Substring(0, 12)} abiclient={abiClientHash1.Substring(0, 12)} elf={elfHash1.Substring(0, 12)} pe={peHash1.Substring(0, 12)})");
             return hash1;
+        }
+
+        /// <summary>Verifies that the frozen immutable ABI V1 compatibility snapshot matches its pinned SHA-256 digest and PE32+ W^X constraints.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        internal static void VerifyImmutableAbiSnapshot(string repoRoot)
+        {
+            string snapExe = Path.Combine(repoRoot, "tests", "AbiSnapshots", "ABICLIENT_V1.EXE");
+            string snapSha = Path.Combine(repoRoot, "tests", "AbiSnapshots", "ABICLIENT_V1.sha256");
+            string stagedExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "ABIV1.EXE");
+            if (!File.Exists(snapExe) || !File.Exists(snapSha) || !File.Exists(stagedExe))
+            {
+                throw new InvalidOperationException("Missing immutable ABI V1 snapshot, SHA-256 pin, or staged ABIV1.EXE");
+            }
+            string pinned = File.ReadAllText(snapSha, Encoding.ASCII).Trim().ToLowerInvariant();
+            string actual = ProcessRunner.ComputeSha256(snapExe).ToLowerInvariant();
+            string staged = ProcessRunner.ComputeSha256(stagedExe).ToLowerInvariant();
+            if (!string.Equals(pinned, actual, StringComparison.Ordinal) ||
+                !string.Equals(pinned, staged, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Immutable ABI V1 snapshot SHA-256 mismatch: pinned={pinned} snapshot={actual} staged={staged}");
+            }
+            VerifyPe32PlusWxAndSize(snapExe, MaxSipBytes);
+            Console.WriteLine($"[VERIFY] Immutable ABI V1 snapshot ok (sha256={actual.Substring(0, 16)})");
         }
 
         /// <summary>Statically verifies PE32+ headers, 4 KiB section alignment, strict W^X, and binary size budget.</summary>

@@ -295,6 +295,14 @@ namespace Basalt.Verify
                 {
                     throw new InvalidOperationException("Boot mode tickless_idle expected 4 CPUs and 0 timer IRQs");
                 }
+                TelemetryEvent handoff = TelemetryParser.RequirePass(events, "boot", "root_handoff");
+                if (handoff.GetUInt64("tsc_hz") == 0 ||
+                    handoff.GetUInt64("child_ipc") != 1 ||
+                    handoff.GetUInt64("vmo_reply") != 1 ||
+                    handoff.GetUInt64("selective_vmo") != 1)
+                {
+                    throw new InvalidOperationException("Boot mode root_handoff telemetry mismatch");
+                }
                 AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: true, expectVmosZero: true, expectLiveNonZero: false);
                 if (TelemetryParser.RequirePass(events, "boot", "ready").GetUInt64("smoke") != 1)
                 {
@@ -636,10 +644,14 @@ namespace Basalt.Verify
 
             TelemetryEvent fuzz = TelemetryParser.RequirePass(events, "stage6", "adversarial_abi_fuzz");
             if (fuzz.GetUInt64("total_calls") != 10_000_000UL ||
+                fuzz.GetUInt64("valid_id_calls") <= 9_000_000UL ||
+                fuzz.GetUInt64("unknown_id_calls") == 0UL ||
                 fuzz.GetUInt64("calls_covered") != 15UL ||
                 fuzz.GetUInt64("min_per_call") == 0UL ||
                 fuzz.GetUInt64("child_faults") < 16UL ||
                 fuzz.GetUInt64("unexpected_ok") != 0UL ||
+                fuzz.GetUInt64("reg_leaks") != 0UL ||
+                fuzz.GetUInt64("out_zero_errors") != 0UL ||
                 fuzz.GetUInt64("ring0_panics") != 0UL ||
                 fuzz.GetUInt64("leaked") != 0UL)
             {
@@ -665,6 +677,7 @@ namespace Basalt.Verify
                 freeze.GetUInt64("rip_match") != 1UL ||
                 freeze.GetUInt64("gpr_match") != 1UL ||
                 freeze.GetUInt64("vmo_match") != 1UL ||
+                freeze.GetUInt64("dma_bound_pre") != 1UL ||
                 freeze.GetUInt64("dma_revoked") != 1UL ||
                 freeze.GetUInt64("leaked") != 0UL)
             {
@@ -693,6 +706,27 @@ namespace Basalt.Verify
                 {
                     throw new InvalidOperationException($"Stage 6 Pico syscall bounce latency {picoCycles} cycles exceeds frozen budget of 400 cycles");
                 }
+            }
+
+            TelemetryEvent autoSup = TelemetryParser.RequirePass(events, "stage6", "autonomous_supervisor_lifecycle");
+            if (autoSup.GetUInt64("replacements") != 2UL ||
+                autoSup.GetUInt64("total_irqs") == 0UL ||
+                autoSup.GetUInt64("iova_recycle_ok") != 1UL ||
+                autoSup.GetUInt64("faults_matched") != 2UL ||
+                autoSup.GetUInt64("proof_grants") != 0UL ||
+                autoSup.GetUInt64("leaked") != 0UL)
+            {
+                throw new InvalidOperationException("Stage 6 autonomous_supervisor_lifecycle telemetry mismatch");
+            }
+
+            TelemetryEvent abiV1 = TelemetryParser.RequirePass(events, "stage6", "abi_binary_compat_v1");
+            if (abiV1.GetUInt64("calls_verified") != 15UL ||
+                abiV1.GetUInt64("status_checks") < 12UL ||
+                abiV1.GetUInt64("layout_ok") != 1UL ||
+                abiV1.GetUInt64("reg_leaks") != 0UL ||
+                abiV1.GetUInt64("leaked") != 0UL)
+            {
+                throw new InvalidOperationException("Stage 6 abi_binary_compat_v1 telemetry mismatch");
             }
 
             AssertAuditEvent(TelemetryParser.RequirePass(events, "stage6", "audit"), expectTasksZero: true, expectVmosZero: true, expectLiveNonZero: false);
