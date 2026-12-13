@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+python3 - <<'EOF'
+from pathlib import Path
+errors = []
+for p in [Path("README.md"), *sorted(Path("docs").glob("*.md"))]:
+    txt = p.read_text(encoding="utf-8")
+    for ch, name in [("\u2014", "em-dash"), ("\u2013", "en-dash"), (";", "semicolon"), ("$", "dollar")]:
+        if ch in txt:
+            errors.append(f"{p}: contains {name}")
+if errors:
+    print("\n".join(errors))
+    raise SystemExit(1)
+print("[VERIFY] Docs lint ok")
+EOF
+
+dotnet run --file tools/verify.cs -- stage1
