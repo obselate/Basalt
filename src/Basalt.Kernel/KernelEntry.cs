@@ -323,6 +323,27 @@ namespace Basalt.Kernel
                 Telemetry.FieldDec("timer_irqs", bootIdleIrqs);
                 Telemetry.End();
 
+                ulong* handoffRes = stackalloc ulong[12];
+                bool handoffOk = RootBootHandoff.RunAutonomousSupervisor(
+                    RootBootHandoff.RoleBootSelfCheck,
+                    targetRounds: 1UL,
+                    seed: config.Seed,
+                    bootSmoke: config.BootSmoke,
+                    timeoutSeconds: 10UL,
+                    handoffRes);
+                Telemetry.Begin("boot", "root_handoff", handoffOk ? "pass" : "fail");
+                Telemetry.FieldDec("tsc_hz", handoffRes[1]);
+                Telemetry.FieldDec("child_ipc", handoffRes[2]);
+                Telemetry.FieldDec("vmo_reply", handoffRes[3]);
+                Telemetry.FieldDec("selective_vmo", handoffRes[4]);
+                Telemetry.End();
+                if (!handoffOk)
+                {
+                    SerialCom1.WriteLine("[FAIL] Boot mode autonomous root supervisor handoff failed");
+                    GopConsole.FillBanner(0x00CC2222u, 32);
+                    CpuNative.QemuExit(0x21);
+                }
+
                 AuditReport bootAudit = KernelAudit.VerifyAll();
                 Telemetry.EmitAudit("boot", "audit", in bootAudit);
                 if (!bootAudit.Passed)

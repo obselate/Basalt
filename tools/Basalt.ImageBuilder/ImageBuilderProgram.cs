@@ -43,6 +43,11 @@ namespace Basalt.ImageBuilder
             string chaosExe = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "CHAOS.repro.EXE")
                 : Path.Combine(efiBasaltDir, "CHAOS.EXE");
+            string abiClientCurrentExe = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "ABICLIENT.repro.EXE")
+                : Path.Combine(objDir, "ABICLIENT.current.EXE");
+            string abiV1SnapshotExe = Path.Combine(repoRoot, "tests", "AbiSnapshots", "ABICLIENT_V1.EXE");
+            string abiV1StagedExe = Path.Combine(efiBasaltDir, "ABIV1.EXE");
             string guestElf = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "GUESTELF.repro.ELF")
                 : Path.Combine(efiBasaltDir, "GUESTELF.ELF");
@@ -58,7 +63,7 @@ namespace Basalt.ImageBuilder
 
             if (!options.RepackCfgOnly)
             {
-                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, abiFuzzExe, chaosExe, guestElf, guestPe, options.NoIncremental))
+                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, abiFuzzExe, chaosExe, abiClientCurrentExe, guestElf, guestPe, options.NoIncremental))
                 {
                     return 1;
                 }
@@ -71,6 +76,11 @@ namespace Basalt.ImageBuilder
                 return 0;
             }
 
+            if (File.Exists(abiV1SnapshotExe))
+            {
+                File.Copy(abiV1SnapshotExe, abiV1StagedExe, overwrite: true);
+            }
+
             if (!File.Exists(bootEfi) ||
                 !File.Exists(supervisorExe) ||
                 !File.Exists(ringBenchExe) ||
@@ -78,14 +88,15 @@ namespace Basalt.ImageBuilder
                 !File.Exists(nvmeExe) ||
                 !File.Exists(abiFuzzExe) ||
                 !File.Exists(chaosExe) ||
+                !File.Exists(abiV1StagedExe) ||
                 !File.Exists(guestElf) ||
                 !File.Exists(guestPe))
             {
-                Console.Error.WriteLine($"Missing required EFI, SIP, or guest binaries for ESP repacking");
+                Console.Error.WriteLine($"Missing required EFI, SIP, snapshot, or guest binaries for ESP repacking");
                 return 1;
             }
 
-            PackEspImage(repoRoot, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, abiFuzzExe, chaosExe, guestElf, guestPe, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
+            PackEspImage(repoRoot, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, abiFuzzExe, chaosExe, abiV1StagedExe, guestElf, guestPe, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
             return 0;
         }
 
@@ -99,6 +110,7 @@ namespace Basalt.ImageBuilder
         /// <param name="nvmeExe">Destination PE32+ path for NVME.EXE.</param>
         /// <param name="abiFuzzExe">Destination PE32+ path for ABIFUZZ.EXE.</param>
         /// <param name="chaosExe">Destination PE32+ path for CHAOS.EXE.</param>
+        /// <param name="abiClientOutExe">Destination PE32+ path for ABICLIENT current build verification.</param>
         /// <param name="guestElf">Destination static ELF64 path for GUESTELF.ELF.</param>
         /// <param name="guestPe">Destination PE32+ path for GUESTPE.EXE.</param>
         /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
@@ -113,6 +125,7 @@ namespace Basalt.ImageBuilder
             string nvmeExe,
             string abiFuzzExe,
             string chaosExe,
+            string abiClientOutExe,
             string guestElf,
             string guestPe,
             bool noIncremental)
@@ -198,6 +211,7 @@ namespace Basalt.ImageBuilder
                 nvmeExe,
                 abiFuzzExe,
                 chaosExe,
+                abiClientOutExe,
                 guestElf,
                 guestPe,
                 noIncremental,
@@ -215,6 +229,7 @@ namespace Basalt.ImageBuilder
         /// <param name="nvmeExe">Compiled NVME.EXE Ring-3 G# NVMe driver SIP path.</param>
         /// <param name="abiFuzzExe">Compiled ABIFUZZ.EXE Ring-3 G# Stage 6 ABI fuzzer SIP path.</param>
         /// <param name="chaosExe">Compiled CHAOS.EXE Ring-3 G# Stage 6 chaos inspector SIP path.</param>
+        /// <param name="abiV1Exe">Immutable frozen-ABI V1 snapshot binary staged as ABIV1.EXE.</param>
         /// <param name="guestElf">Compiled static ELF64 GUESTELF.ELF path.</param>
         /// <param name="guestPe">Compiled Windows PE32+ GUESTPE.EXE path.</param>
         /// <param name="bootCfgPath">Staged BOOT.CFG file path.</param>
@@ -230,6 +245,7 @@ namespace Basalt.ImageBuilder
             string nvmeExe,
             string abiFuzzExe,
             string chaosExe,
+            string abiV1Exe,
             string guestElf,
             string guestPe,
             string bootCfgPath,
@@ -260,6 +276,7 @@ namespace Basalt.ImageBuilder
             RunProcess("mcopy", ["-i", espPart, nvmeExe, "::/EFI/BASALT/NVME.EXE"], repoRoot);
             RunProcess("mcopy", ["-i", espPart, abiFuzzExe, "::/EFI/BASALT/ABIFUZZ.EXE"], repoRoot);
             RunProcess("mcopy", ["-i", espPart, chaosExe, "::/EFI/BASALT/CHAOS.EXE"], repoRoot);
+            RunProcess("mcopy", ["-i", espPart, abiV1Exe, "::/EFI/BASALT/ABIV1.EXE"], repoRoot);
             RunProcess("mcopy", ["-i", espPart, guestElf, "::/EFI/BASALT/GUESTELF.ELF"], repoRoot);
             RunProcess("mcopy", ["-i", espPart, guestPe, "::/EFI/BASALT/GUESTPE.EXE"], repoRoot);
 

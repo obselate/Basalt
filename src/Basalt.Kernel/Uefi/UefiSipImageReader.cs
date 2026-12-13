@@ -43,6 +43,9 @@ namespace Basalt.Kernel.Uefi
         /// <summary>BSS staging buffer for \EFI\BASALT\CHAOS.EXE.</summary>
         internal static SipBootBlob64KiB ChaosInspectorBlob;
 
+        /// <summary>BSS staging buffer for the immutable frozen-ABI compatibility client \EFI\BASALT\ABIV1.EXE.</summary>
+        internal static SipBootBlob64KiB AbiClientV1Blob;
+
         /// <summary>Valid byte length of <see cref="SupervisorBlob"/>, or 0 if not present.</summary>
         internal static nuint SupervisorLength;
 
@@ -67,6 +70,9 @@ namespace Basalt.Kernel.Uefi
         /// <summary>Valid byte length of <see cref="ChaosInspectorBlob"/>, or 0 if not present.</summary>
         internal static nuint ChaosInspectorLength;
 
+        /// <summary>Valid byte length of <see cref="AbiClientV1Blob"/>, or 0 if not present.</summary>
+        internal static nuint AbiClientV1Length;
+
         /// <summary>Reads all staged SIP and Stage 4 guest binaries from \EFI\BASALT\ on the boot volume before ExitBootServices.</summary>
         /// <param name="imageHandle">UEFI image handle passed to EfiMain.</param>
         /// <param name="systemTable">UEFI system table passed to EfiMain.</param>
@@ -80,6 +86,7 @@ namespace Basalt.Kernel.Uefi
             GuestPeLength = 0;
             AbiFuzzerLength = 0;
             ChaosInspectorLength = 0;
+            AbiClientV1Length = 0;
             if (imageHandle == null || systemTable == null || systemTable->BootServices == null)
             {
                 return;
@@ -143,6 +150,10 @@ namespace Basalt.Kernel.Uefi
             fixed (SipBootBlob64KiB* chaosBlob = &ChaosInspectorBlob)
             {
                 ChaosInspectorLength = ReadFileIntoBuffer(rootDir, "\\EFI\\BASALT\\CHAOS.EXE", chaosBlob->Bytes, MaxSipBytes);
+            }
+            fixed (SipBootBlob64KiB* abiV1Blob = &AbiClientV1Blob)
+            {
+                AbiClientV1Length = ReadFileIntoBuffer(rootDir, "\\EFI\\BASALT\\ABIV1.EXE", abiV1Blob->Bytes, MaxSipBytes);
             }
 
             rootDir->Close(rootDir);

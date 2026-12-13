@@ -16,11 +16,17 @@ public shared class SipAbi {
     /// MapProt bitmask for read-only non-executable user mappings.
     public const ProtRead uint64 = 1UL
 
+    /// MapProt value selectively unmapping an existing VMO view.
+    public const ProtNone uint64 = 0UL
+
     /// MapProt bitmask for read-write non-executable user mappings.
     public const ProtReadWrite uint64 = 3UL
 
     /// MapProt bitmask for read-execute non-writable user mappings.
     public const ProtReadExec uint64 = 5UL
+
+    /// MapProt flag replacing protections in-place on an existing matching VMO mapping.
+    public const ProtReplace uint64 = 8UL
 
     /// Capability right bit permitting read access.
     public const RightsRead uint64 = 1UL
@@ -49,6 +55,15 @@ public shared class SipAbi {
     /// TaskFlags bit creating a Stage 4 Pico-process container.
     public const TaskFlagPicoProcess uint64 = 2UL
 
+    /// TaskFlags bit atomically moving a bootstrap channel endpoint into slot 0 of the new child task.
+    public const TaskFlagBootstrapChannel uint64 = 4UL
+
+    /// TaskFlags bit binding a caller-supplied 64-bit launch correlation tag to child FaultRecords.
+    public const TaskFlagFaultTag uint64 = 8UL
+
+    /// DmaRights value selectively unbinding a single VMO IOVA mapping via Call 12.
+    public const DmaNone uint64 = 0UL
+
     /// DmaRights bitmask permitting hardware DMA reads from bound VMO pages.
     public const DmaRead uint64 = 1UL
 
@@ -57,6 +72,12 @@ public shared class SipAbi {
 
     /// DmaRights bitmask permitting bidirectional hardware DMA access to bound VMO pages.
     public const DmaReadWrite uint64 = 3UL
+
+    /// KernelStatus code returned when hardware IOMMU synchronous completion times out or fails.
+    public const StatusHardwareError int64 = -12L
+
+    /// Magic signature identifying the read-only Basalt Boot Info v1 handoff VMO.
+    public const BootInfoMagic uint64 = 0xBA5A17B0071F0001UL
 
     /// Explicit Call 8 sentinel terminating the calling thread cleanly.
     public const ThreadExitMagic uint64 = 0xBA5A1708E8170001UL
@@ -211,19 +232,59 @@ public shared class SipAbi {
         return Syscall6(1UL, taskHandle, vmoHandle, vaddrHint, offset, length, prot, out mappedVaddr, out ignored)
     }
 
+    /// Derives a monotonically attenuated VMO or exclusive revocable DeviceCap handle (Call 2).
+    /// @param sourceHandle Source VMO or root DeviceCap capability handle with Grant rights.
+    /// @param restrictedRights Subset of source rights to encode in the derived handle.
+    /// @param derivedHandle Receives the attenuated handle on success.
+    /// @returns Signed KernelStatus code.
+    public func CapGrant(sourceHandle uint64, restrictedRights uint64, out derivedHandle uint64) int64 {
+        var ignored uint64 = 0UL
+        return Syscall6(2UL, sourceHandle, restrictedRights, 0UL, 0UL, 0UL, 0UL, out derivedHandle, out ignored)
+    }
+
     /// Derives a monotonically attenuated VMO capability handle (Call 2).
     /// @param vmoHandle Source VMO capability handle with Grant rights.
     /// @param restrictedRights Subset of source rights to encode in the derived handle.
     /// @param derivedHandle Receives the attenuated VMO handle on success.
     /// @returns Signed KernelStatus code.
-    public func VmoGrant(vmoHandle uint64, restrictedRights uint64, out derivedHandle uint64) int64 {
+    public func VmoGrant(vmoHandle uint64, restrictedRights uint64, out derivedHandle uint64) int64 ->
+    CapGrant(vmoHandle, restrictedRights, out derivedHandle)
+
+    /// Selectively unmaps an exact or subrange virtual mapping of a VMO (Call 1 with MapProt.None).
+    /// @param taskHandle Target task handle, or 0 for the calling task.
+    /// @param vmoHandle Capability handle to the VMO.
+    /// @param vaddr 4 KiB-aligned Ring-3 virtual start address.
+    /// @param offset 4 KiB-aligned VMO byte offset.
+    /// @param length 4 KiB-aligned byte length to unmap.
+    /// @returns Signed KernelStatus code.
+    public func VmoUnmap(taskHandle uint64, vmoHandle uint64, vaddr uint64, offset uint64, length uint64) int64 {
         var ignored uint64 = 0UL
-        return Syscall6(2UL, vmoHandle, restrictedRights, 0UL, 0UL, 0UL, 0UL, out derivedHandle, out ignored)
+        return VmoMap(taskHandle, vmoHandle, vaddr, offset, length, ProtNone, out ignored)
     }
 
-    /// Revokes derived VMO grants or closes a VMO, channel, thread, or task capability handle (Call 3).
+    /// Updates W^X page protections in-place on an existing matching VMO mapping (Call 1 with MapProt.Replace).
+    /// @param taskHandle Target task handle, or 0 for the calling task.
+    /// @param vmoHandle Capability handle to the VMO.
+    /// @param vaddr 4 KiB-aligned Ring-3 virtual start address.
+    /// @param offset 4 KiB-aligned VMO byte offset.
+    /// @param length 4 KiB-aligned byte length to reprotect.
+    /// @param prot Target W^X protection mask (ProtRead, ProtReadWrite, or ProtReadExec).
+    /// @returns Signed KernelStatus code.
+    public func VmoProtect(
+        taskHandle uint64,
+        vmoHandle uint64,
+        vaddr uint64,
+        offset uint64,
+        length uint64,
+        prot uint64
+    ) int64 {
+        var ignored uint64 = 0UL
+        return VmoMap(taskHandle, vmoHandle, vaddr, offset, length, prot | ProtReplace, out ignored)
+    }
+
+    /// Revokes derived VMO or DeviceCap leases or closes a capability handle (Call 3).
     /// @param handle Capability handle to revoke or close.
-    /// @param flags 0 to revoke derived VMO grants or close channel/thread/task handles, 1 to close a root VMO handle.
+    /// @param flags 0 to revoke derived grants or close channel/thread/task handles, 1 to close a VMO or root DeviceCap handle.
     /// @returns Signed KernelStatus code.
     public func CapRevoke(handle uint64, flags uint64) int64 {
         var o0 uint64 = 0UL
@@ -240,6 +301,33 @@ public shared class SipAbi {
         var ignored uint64 = 0UL
         return Syscall6(10UL, taskFlags, faultEndpointHandle, 0UL, 0UL, 0UL, 0UL, out taskHandle, out ignored)
     }
+
+    /// Creates an isolated child task with optional atomic bootstrap channel handoff and launch correlation tag (Call 10).
+    /// @param taskFlags TaskFlags bitmask including TaskFlagBootstrapChannel and or TaskFlagFaultTag.
+    /// @param faultEndpointHandle Optional validated supervisor fault channel endpoint handle, or 0.
+    /// @param bootstrapEndpointHandle Channel endpoint moved atomically into child slot 0 when TaskFlagBootstrapChannel is set.
+    /// @param faultTag Non-zero 64-bit launch correlation tag when TaskFlagFaultTag is set.
+    /// @param taskHandle Receives the parent's packed Task capability handle.
+    /// @param childBootstrapHandle Receives the child-local packed Channel handle at slot 0.
+    /// @returns Signed KernelStatus code.
+    public func TaskCreateWithBootstrap(
+        taskFlags uint64,
+        faultEndpointHandle uint64,
+        bootstrapEndpointHandle uint64,
+        faultTag uint64,
+        out taskHandle uint64,
+        out childBootstrapHandle uint64
+    ) int64 -> Syscall6(
+        10UL,
+        taskFlags,
+        faultEndpointHandle,
+        bootstrapEndpointHandle,
+        faultTag,
+        0UL,
+        0UL,
+        out taskHandle,
+        out childBootstrapHandle
+    )
 
     /// Registers a per-thread Ring-3 Pico-process syscall trap handler and VMO trap-frame address (Call 11).
     /// @param trapHandlerRip User-executable Ring-3 trap handler instruction pointer.
@@ -359,6 +447,14 @@ public shared class SipAbi {
         var o1 uint64 = 0UL
         return Syscall6(12UL, deviceCapHandle, vmoHandle, iova, dmaRights, 0UL, 0UL, out o0, out o1)
     }
+
+    /// Selectively unbinds one active VMO-to-IOVA DMA mapping while preserving other device bindings (Call 12 with DmaNone).
+    /// @param deviceCapHandle Exclusive DeviceCap capability handle with Map rights.
+    /// @param vmoHandle VMO capability handle bound at <paramref name="iova"/>.
+    /// @param iova 4 KiB-aligned I/O virtual base address to unbind.
+    /// @returns Signed KernelStatus code.
+    public func IommuUnbindVmo(deviceCapHandle uint64, vmoHandle uint64, iova uint64) int64 ->
+    IommuBindVmo(deviceCapHandle, vmoHandle, iova, DmaNone)
 
     /// Maps non-MSI-X pages of PCIe <paramref name="barIndex"/> into the calling task as uncacheable RW+NX (Call 13).
     /// @param deviceCapHandle Exclusive DeviceCap capability handle with Map rights.

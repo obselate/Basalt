@@ -17,6 +17,9 @@ public shared class AbiFuzzerProgram {
     /// Ring-3 virtual address used when mapping sacrificial child code VMOs.
     public const ChildCodeBase uint64 = 0x0000008005000000UL
 
+    /// Ring-3 virtual address where worker fault ring VMOs are mapped to verify drained FaultRecords.
+    public const FaultRingMapBase uint64 = 0x0000008006000000UL
+
     /// Non-identity 16 GiB IOVA used for live IOMMU DMA binding during adversarial fuzzing and FreezeOnFault DMA revocation proof.
     public const FuzzDmaIova uint64 = 0x0000000400000000UL
 
@@ -65,6 +68,32 @@ public shared class AbiFuzzerProgram {
     /// @returns Ring-3 virtual address of AbiFuzzSacrificialChildEnd.
     @DllImport("sip_abi", EntryPoint = "AbiFuzzGetSacrificialChildEnd")
     public func GetSacrificialChildEnd() uint64;
+
+    /// Invokes a Ring-0 syscall while checking RBX/RBP/RDI/RSI/R12..R15/YMM0..15 preservation and R9/R10 zeroing.
+    /// @param callId Capability syscall identifier.
+    /// @param arg0 First syscall argument in RDI.
+    /// @param arg1 Second syscall argument in RSI.
+    /// @param arg2 Third syscall argument in RDX.
+    /// @param arg3 Fourth syscall argument in R10.
+    /// @param arg4 Fifth syscall argument in R8.
+    /// @param arg5 Sixth syscall argument in R9.
+    /// @param out0 Receives primary output value from RDX.
+    /// @param out1 Receives secondary output value from R8.
+    /// @param leakMask Receives zero when all preserved GPRs, YMM0..15, and zeroed R9/R10 invariants hold.
+    /// @returns Signed 64-bit KernelStatus returned in RAX.
+    @DllImport("sip_abi", EntryPoint = "SipTortureSyscall6")
+    public func TortureSyscall6(
+        callId uint64,
+        arg0 uint64,
+        arg1 uint64,
+        arg2 uint64,
+        arg3 uint64,
+        arg4 uint64,
+        arg5 uint64,
+        out out0 uint64,
+        out out1 uint64,
+        out leakMask uint64
+    ) int64;
 
     /// Primary SIP entry point dispatching Stage 6 fuzzing, FreezeOnFault target, or cross-SIP latency modes.
     /// @param mode Execution mode selector (1 fuzz, 2 freeze target, 3 ping, 4 pong).
@@ -131,22 +160,33 @@ public shared class AbiFuzzerProgram {
         var faultEpA uint64 = 0UL
         var faultEpB uint64 = 0UL
 
+        var faultMapped uint64 = 0UL
         if SipAbi.VmoCreate(4096UL, out vmoBase) != 0L || SipAbi.ChannelCreate(vmoBase, 16UL, out epA, out epB) != 0L ||
-            SipAbi.VmoCreate(4096UL, out faultRingVmo) != 0L || SipAbi.ChannelCreate(
+            SipAbi.VmoCreate(4096UL, out faultRingVmo) != 0L || SipAbi.VmoMap(
+            0UL,
             faultRingVmo,
-            16UL,
-            out faultEpA,
-            out faultEpB
-        ) != 0L {
+            FaultRingMapBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out faultMapped
+        ) != 0L ||
+            SipAbi.ChannelCreate(faultRingVmo, 16UL, out faultEpA, out faultEpB) != 0L {
             SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0601UL)
             return
         }
 
         var unexpectedOk uint64 = 0UL
         var childFaults uint64 = 0UL
+        var validIdCalls uint64 = 0UL
+        var unknownIdCalls uint64 = 0UL
+        var regLeaks uint64 = 0UL
+        var outZeroErrors uint64 = 0UL
         var ops uint64 = 0UL
         var o0 uint64 = 0UL
         var o1 uint64 = 0UL
+
+        RunDeterministicContractSweep(devCap, vmoBase, epA, epB, ref regLeaks, ref outZeroErrors, ref unexpectedOk)
 
         var c0 uint64 = 0UL
         var c1 uint64 = 0UL
@@ -175,6 +215,7 @@ public shared class AbiFuzzerProgram {
 
             if callId == 0UL {
                 c0 = c0 + 1UL
+                validIdCalls = validIdCalls + 1UL
                 let modeSel = r & 3UL
                 let badLen = if modeSel == 0UL {
                     0UL
@@ -192,9 +233,12 @@ public shared class AbiFuzzerProgram {
                 }
                 if SipAbi.Syscall6(0UL, badLen, badFlags, 0UL, 0UL, 0UL, 0UL, out o0, out o1) == 0L {
                     unexpectedOk = unexpectedOk + 1UL
+                } else if o0 != 0UL || o1 != 0UL {
+                    outZeroErrors = outZeroErrors + 1UL
                 }
             } else if callId == 1UL {
                 c1 = c1 + 1UL
+                validIdCalls = validIdCalls + 1UL
                 let modeSel = r & 7UL
                 let badVaddr = if modeSel == 0UL {
                     0xFFFF800000101000UL
@@ -220,30 +264,32 @@ public shared class AbiFuzzerProgram {
                 }
                 if SipAbi.Syscall6(1UL, 0UL, vmoBase, badVaddr, 0UL, 4096UL, badProt, out o0, out o1) == 0L {
                     unexpectedOk = unexpectedOk + 1UL
+                } else if o0 != 0UL || o1 != 0UL {
+                    outZeroErrors = outZeroErrors + 1UL
                 }
             } else if callId == 2UL {
                 c2 = c2 + 1UL
+                validIdCalls = validIdCalls + 1UL
                 let modeSel = r & 3UL
+                var st2 int64 = 0L
                 if modeSel == 0UL {
-                    if SipAbi.Syscall6(2UL, vmoBase, 0x0000000000000101UL, 0UL, 0UL, 0UL, 0UL, out o0, out o1) == 0L {
-                        unexpectedOk = unexpectedOk + 1UL
-                    }
+                    st2 = SipAbi.Syscall6(2UL, vmoBase, 0x0000000000000101UL, 0UL, 0UL, 0UL, 0UL, out o0, out o1)
                 } else if modeSel == 1UL {
                     let stale = vmoBase ^ 0x0000000100000000UL
-                    if SipAbi.Syscall6(2UL, stale, SipAbi.RightsRead, 0UL, 0UL, 0UL, 0UL, out o0, out o1) == 0L {
-                        unexpectedOk = unexpectedOk + 1UL
-                    }
+                    st2 = SipAbi.Syscall6(2UL, stale, SipAbi.RightsRead, 0UL, 0UL, 0UL, 0UL, out o0, out o1)
                 } else if modeSel == 2UL {
-                    if SipAbi.Syscall6(2UL, epA, SipAbi.RightsRead, 0UL, 0UL, 0UL, 0UL, out o0, out o1) == 0L {
-                        unexpectedOk = unexpectedOk + 1UL
-                    }
+                    st2 = SipAbi.Syscall6(2UL, epA, SipAbi.RightsRead, 0UL, 0UL, 0UL, 0UL, out o0, out o1)
                 } else {
-                    if SipAbi.Syscall6(2UL, vmoBase, 0xFFFFFFFF00000001UL, 0UL, 0UL, 0UL, 0UL, out o0, out o1) == 0L {
-                        unexpectedOk = unexpectedOk + 1UL
-                    }
+                    st2 = SipAbi.Syscall6(2UL, vmoBase, 0xFFFFFFFF00000001UL, 0UL, 0UL, 0UL, 0UL, out o0, out o1)
+                }
+                if st2 == 0L {
+                    unexpectedOk = unexpectedOk + 1UL
+                } else if o0 != 0UL || o1 != 0UL {
+                    outZeroErrors = outZeroErrors + 1UL
                 }
             } else if callId == 3UL {
                 c3 = c3 + 1UL
+                validIdCalls = validIdCalls + 1UL
                 let badFlag = 2UL + (r & 0xFFUL)
                 let fakeHandle = if (r & 1UL) == 0UL {
                     vmoBase
@@ -252,9 +298,12 @@ public shared class AbiFuzzerProgram {
                 }
                 if SipAbi.Syscall6(3UL, fakeHandle, badFlag, 0UL, 0UL, 0UL, 0UL, out o0, out o1) == 0L {
                     unexpectedOk = unexpectedOk + 1UL
+                } else if o0 != 0UL || o1 != 0UL {
+                    outZeroErrors = outZeroErrors + 1UL
                 }
             } else if callId == 4UL {
                 c4 = c4 + 1UL
+                validIdCalls = validIdCalls + 1UL
                 let badCap = if (r & 3UL) == 0UL {
                     0UL
                 } else if (r & 3UL) == 1UL {
@@ -266,9 +315,12 @@ public shared class AbiFuzzerProgram {
                 }
                 if SipAbi.Syscall6(4UL, vmoBase, badCap, 0UL, 0UL, 0UL, 0UL, out o0, out o1) == 0L {
                     unexpectedOk = unexpectedOk + 1UL
+                } else if o0 != 0UL || o1 != 0UL {
+                    outZeroErrors = outZeroErrors + 1UL
                 }
             } else if callId == 5UL {
                 c5 = c5 + 1UL
+                validIdCalls = validIdCalls + 1UL
                 let badEp = if (r & 1UL) == 0UL {
                     vmoBase
                 } else {
@@ -276,9 +328,12 @@ public shared class AbiFuzzerProgram {
                 }
                 if SipAbi.Syscall6(5UL, badEp, 0UL, 0UL, 0UL, 0UL, 0UL, out o0, out o1) == 0L {
                     unexpectedOk = unexpectedOk + 1UL
+                } else if o0 != 0UL || o1 != 0UL {
+                    outZeroErrors = outZeroErrors + 1UL
                 }
             } else if callId == 6UL {
                 c6 = c6 + 1UL
+                validIdCalls = validIdCalls + 1UL
                 let badArg = if (r & 1UL) == 0UL {
                     epA
                 } else {
@@ -286,9 +341,12 @@ public shared class AbiFuzzerProgram {
                 }
                 if SipAbi.Syscall6(6UL, epA, badArg, 0UL, 0UL, 0UL, 0UL, out o0, out o1) == 0L {
                     unexpectedOk = unexpectedOk + 1UL
+                } else if o0 != 0UL || o1 != 0UL {
+                    outZeroErrors = outZeroErrors + 1UL
                 }
             } else if callId == 7UL {
                 c7 = c7 + 1UL
+                validIdCalls = validIdCalls + 1UL
                 let modeSel = r & 3UL
                 let badRip = if modeSel == 0UL {
                     0xFFFF800000101000UL
@@ -306,42 +364,46 @@ public shared class AbiFuzzerProgram {
                 }
                 if SipAbi.Syscall6(7UL, 0UL, badRip, badRsp, 0UL, 0UL, 0UL, out o0, out o1) == 0L {
                     unexpectedOk = unexpectedOk + 1UL
+                } else if o0 != 0UL || o1 != 0UL {
+                    outZeroErrors = outZeroErrors + 1UL
                 }
             } else if callId == 8UL {
                 c8 = c8 + 1UL
-                if (c8 & 63UL) == 0UL {
-                    let _ = SipAbi.ThreadYield()
-                } else {
-                    let _ = SipAbi.Syscall6(15UL + (r & 15UL), r, 0UL, 0UL, 0UL, 0UL, 0UL, out o0, out o1)
+                validIdCalls = validIdCalls + 1UL
+                if SipAbi.ThreadYield() != 0L {
+                    unexpectedOk = unexpectedOk + 1UL
                 }
             } else if callId == 9UL {
                 c9 = c9 + 1UL
+                validIdCalls = validIdCalls + 1UL
                 let modeSel = r & 3UL
+                var st9 int64 = 0L
                 if modeSel == 0UL {
-                    if SipAbi.Syscall6(9UL, 0UL, epA, 0x0000000100000001UL, 0UL, 0UL, 0UL, out o0, out o1) == 0L {
-                        unexpectedOk = unexpectedOk + 1UL
-                    }
+                    st9 = SipAbi.Syscall6(9UL, 0UL, epA, 0x0000000100000001UL, 0UL, 0UL, 0UL, out o0, out o1)
                 } else if modeSel == 1UL {
-                    if SipAbi.Syscall6(9UL, vmoBase, 0xFFFFFFFFFFFFFFF8UL, 2UL, 0UL, 0UL, 0UL, out o0, out o1) == 0L {
-                        unexpectedOk = unexpectedOk + 1UL
-                    }
+                    st9 = SipAbi.Syscall6(9UL, vmoBase, 0xFFFFFFFFFFFFFFF8UL, 2UL, 0UL, 0UL, 0UL, out o0, out o1)
                 } else if modeSel == 2UL {
-                    if SipAbi.Syscall6(9UL, 0UL, epA, 1UL, 2UL, 0UL, 0UL, out o0, out o1) == 0L {
-                        unexpectedOk = unexpectedOk + 1UL
-                    }
+                    st9 = SipAbi.Syscall6(9UL, 0UL, epA, 1UL, 2UL, 0UL, 0UL, out o0, out o1)
                 } else {
-                    if SipAbi.Syscall6(9UL, 0UL, vmoBase, 1UL, 0UL, 0UL, 0UL, out o0, out o1) == 0L {
-                        unexpectedOk = unexpectedOk + 1UL
-                    }
+                    st9 = SipAbi.Syscall6(9UL, 0UL, vmoBase, 1UL, 0UL, 0UL, 0UL, out o0, out o1)
+                }
+                if st9 == 0L {
+                    unexpectedOk = unexpectedOk + 1UL
+                } else if o0 != 0UL || o1 != 0UL {
+                    outZeroErrors = outZeroErrors + 1UL
                 }
             } else if callId == 10UL {
                 c10 = c10 + 1UL
-                let badFlags = 4UL | (r & 0xFFFF0000UL)
+                validIdCalls = validIdCalls + 1UL
+                let badFlags = 16UL | (r & 0xFFFF0000UL)
                 if SipAbi.Syscall6(10UL, badFlags, 0UL, 0UL, 0UL, 0UL, 0UL, out o0, out o1) == 0L {
                     unexpectedOk = unexpectedOk + 1UL
+                } else if o0 != 0UL || o1 != 0UL {
+                    outZeroErrors = outZeroErrors + 1UL
                 }
             } else if callId == 11UL {
                 c11 = c11 + 1UL
+                validIdCalls = validIdCalls + 1UL
                 let modeSel = r & 3UL
                 let badHandler = if modeSel == 0UL {
                     0xFFFF800000101000UL
@@ -357,9 +419,12 @@ public shared class AbiFuzzerProgram {
                 }
                 if SipAbi.Syscall6(11UL, badHandler, badFrame, modeSel, 0UL, 0UL, 0UL, out o0, out o1) == 0L {
                     unexpectedOk = unexpectedOk + 1UL
+                } else if o0 != 0UL || o1 != 0UL {
+                    outZeroErrors = outZeroErrors + 1UL
                 }
             } else if callId == 12UL {
                 c12 = c12 + 1UL
+                validIdCalls = validIdCalls + 1UL
                 let targetDev = if devCap != 0UL && (r & 1UL) == 0UL {
                     devCap
                 } else {
@@ -381,9 +446,12 @@ public shared class AbiFuzzerProgram {
                 }
                 if SipAbi.Syscall6(12UL, targetDev, vmoBase, badIova, badRights, 0UL, 0UL, out o0, out o1) == 0L {
                     unexpectedOk = unexpectedOk + 1UL
+                } else if o0 != 0UL || o1 != 0UL {
+                    outZeroErrors = outZeroErrors + 1UL
                 }
             } else if callId == 13UL {
                 c13 = c13 + 1UL
+                validIdCalls = validIdCalls + 1UL
                 let targetDev = if devCap != 0UL && (r & 1UL) == 0UL {
                     devCap
                 } else {
@@ -401,9 +469,12 @@ public shared class AbiFuzzerProgram {
                 }
                 if SipAbi.Syscall6(13UL, targetDev, badBar, badAddr, 0UL, 0UL, 0UL, out o0, out o1) == 0L {
                     unexpectedOk = unexpectedOk + 1UL
+                } else if o0 != 0UL || o1 != 0UL {
+                    outZeroErrors = outZeroErrors + 1UL
                 }
             } else if callId == 14UL {
                 c14 = c14 + 1UL
+                validIdCalls = validIdCalls + 1UL
                 let targetDev = if devCap != 0UL && (r & 1UL) == 0UL {
                     devCap
                 } else {
@@ -416,11 +487,16 @@ public shared class AbiFuzzerProgram {
                 }
                 if SipAbi.Syscall6(14UL, targetDev, badVec, 0UL, 0UL, 0UL, 0UL, out o0, out o1) == 0L {
                     unexpectedOk = unexpectedOk + 1UL
+                } else if o0 != 0UL || o1 != 0UL {
+                    outZeroErrors = outZeroErrors + 1UL
                 }
             } else {
+                unknownIdCalls = unknownIdCalls + 1UL
                 let badCall = 15UL + (r & 0xFFUL)
                 if SipAbi.Syscall6(badCall, r, r ^ 0xFFFFUL, 0UL, 0UL, 0UL, 0UL, out o0, out o1) == 0L {
                     unexpectedOk = unexpectedOk + 1UL
+                } else if o0 != 0UL || o1 != 0UL {
+                    outZeroErrors = outZeroErrors + 1UL
                 }
             }
 
@@ -428,7 +504,8 @@ public shared class AbiFuzzerProgram {
                 ExerciseStatefulCycle(devCap, epA, epB, ref unexpectedOk)
             }
             if (ops & 262143UL) == 262143UL && childFaults < 8UL {
-                if RunSacrificialFaultChild(faultEpA) {
+                let expectedTag = 0xFA000000UL | (workerId << 8) | (childFaults + 1UL)
+                if RunSacrificialFaultChild(faultEpA, FaultRingMapBase, expectedTag) {
                     childFaults = childFaults + 1UL
                 }
             }
@@ -441,11 +518,16 @@ public shared class AbiFuzzerProgram {
         let _ = SipAbi.CapRevoke(vmoBase, 1UL)
         let _ = SipAbi.CapRevoke(faultEpA, 0UL)
         let _ = SipAbi.CapRevoke(faultEpB, 0UL)
+        let _ = SipAbi.VmoUnmap(0UL, faultRingVmo, FaultRingMapBase, 0UL, 4096UL)
         let _ = SipAbi.CapRevoke(faultRingVmo, 1UL)
 
         SipAbi.WriteU64(coordVaddr + 0x28UL, ops)
         SipAbi.WriteU64(coordVaddr + 0x30UL, unexpectedOk)
         SipAbi.WriteU64(coordVaddr + 0x38UL, childFaults)
+        SipAbi.WriteU64(coordVaddr + 0x40UL, validIdCalls)
+        SipAbi.WriteU64(coordVaddr + 0x48UL, unknownIdCalls)
+        SipAbi.WriteU64(coordVaddr + 0x50UL, regLeaks)
+        SipAbi.WriteU64(coordVaddr + 0x58UL, outZeroErrors)
         SipAbi.WriteU64(coordVaddr + 0x80UL, c0)
         SipAbi.WriteU64(coordVaddr + 0x88UL, c1)
         SipAbi.WriteU64(coordVaddr + 0x90UL, c2)
@@ -501,12 +583,173 @@ public shared class AbiFuzzerProgram {
         }
     }
 
-    /// Spawns one sacrificial PicoProcess child task that executes a raw syscall and page fault, verifying isolated termination.
+    /// Executes a deterministic 15-call plus unknown-ID register-preservation and R9/R10 pointer-leak torture sweep.
+    /// @param devCap Optional DeviceCap handle held by worker 0, or 0.
+    /// @param vmoBase Live VMO handle owned by this worker.
+    /// @param epA Live channel endpoint A.
+    /// @param epB Live channel endpoint B.
+    /// @param regLeaks Counter incremented on any preserved GPR, YMM0..15, or R9/R10 leak violation.
+    /// @param outZeroErrors Counter incremented if any negative return leaves Out0 or Out1 non-zero.
+    /// @param unexpectedOk Counter incremented if an expected negative call returns Ok.
+    private func RunDeterministicContractSweep(
+        devCap uint64,
+        vmoBase uint64,
+        epA uint64,
+        epB uint64,
+        ref regLeaks uint64,
+        ref outZeroErrors uint64,
+        ref unexpectedOk uint64
+    ) void {
+        var o0 uint64 = 0UL
+        var o1 uint64 = 0UL
+        var leak uint64 = 0UL
+
+        let st0 = TortureSyscall6(0UL, 4096UL, 0UL, 0UL, 0UL, 0UL, 0UL, out o0, out o1, out leak)
+        if leak != 0UL {
+            regLeaks = regLeaks + 1UL
+        }
+        if st0 == 0L && o0 != 0UL {
+            let tmpVmo = o0
+            let st1 = TortureSyscall6(
+                1UL,
+                0UL,
+                tmpVmo,
+                ScratchMapBase,
+                0UL,
+                4096UL,
+                SipAbi.ProtReadWrite,
+                out o0,
+                out o1,
+                out leak
+            )
+            if leak != 0UL {
+                regLeaks = regLeaks + 1UL
+            }
+            if st1 == 0L {
+                let _ = TortureSyscall6(
+                    1UL,
+                    0UL,
+                    tmpVmo,
+                    ScratchMapBase,
+                    0UL,
+                    4096UL,
+                    SipAbi.ProtRead | SipAbi.ProtReplace,
+                    out o0,
+                    out o1,
+                    out leak
+                )
+                if leak != 0UL {
+                    regLeaks = regLeaks + 1UL
+                }
+                let _ = TortureSyscall6(
+                    1UL,
+                    0UL,
+                    tmpVmo,
+                    ScratchMapBase,
+                    0UL,
+                    4096UL,
+                    SipAbi.ProtNone,
+                    out o0,
+                    out o1,
+                    out leak
+                )
+                if leak != 0UL {
+                    regLeaks = regLeaks + 1UL
+                }
+            }
+            let st2 = TortureSyscall6(
+                2UL,
+                tmpVmo,
+                SipAbi.RightsRead | SipAbi.RightsMap,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                out o0,
+                out o1,
+                out leak
+            )
+            if leak != 0UL {
+                regLeaks = regLeaks + 1UL
+            }
+            let _ = TortureSyscall6(3UL, tmpVmo, 0UL, 0UL, 0UL, 0UL, 0UL, out o0, out o1, out leak)
+            if leak != 0UL {
+                regLeaks = regLeaks + 1UL
+            }
+            let _ = TortureSyscall6(3UL, tmpVmo, 1UL, 0UL, 0UL, 0UL, 0UL, out o0, out o1, out leak)
+            if leak != 0UL {
+                regLeaks = regLeaks + 1UL
+            }
+            if st2 != 0L {
+                unexpectedOk = unexpectedOk + 1UL
+            }
+        }
+
+        let st5 = TortureSyscall6(5UL, epA, 0UL, 0UL, 0UL, 0UL, 0UL, out o0, out o1, out leak)
+        if leak != 0UL || st5 != 0L {
+            regLeaks = regLeaks + 1UL
+        }
+        let st9 = TortureSyscall6(9UL, 0UL, epB, 1UL, SipAbi.WaitAny, 0UL, 0UL, out o0, out o1, out leak)
+        if leak != 0UL || st9 != 0L {
+            regLeaks = regLeaks + 1UL
+        }
+        let st8 = TortureSyscall6(8UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, out o0, out o1, out leak)
+        if leak != 0UL || st8 != 0L {
+            regLeaks = regLeaks + 1UL
+        }
+
+        var cid uint64 = 0UL
+        while cid <= 16UL {
+            let a0 = if cid == 12UL || cid == 13UL || cid == 14UL {
+                devCap
+            } else if cid == 4UL || cid == 2UL {
+                vmoBase
+            } else {
+                0xBAD00000UL + cid
+            }
+            let a1 = if cid == 4UL {
+                3UL
+            } else if cid == 13UL {
+                9UL
+            } else {
+                0xFFFFFFFFFFFFFFFFUL
+            }
+            let badCall = if cid == 16UL {
+                0xFFFFUL
+            } else {
+                cid
+            }
+            if cid != 8UL {
+                let st = TortureSyscall6(badCall, a0, a1, 0UL, 0UL, 0UL, 0UL, out o0, out o1, out leak)
+                if leak != 0UL {
+                    regLeaks = regLeaks + 1UL
+                }
+                if st == 0L {
+                    unexpectedOk = unexpectedOk + 1UL
+                } else if o0 != 0UL || o1 != 0UL {
+                    outZeroErrors = outZeroErrors + 1UL
+                }
+            }
+            cid = cid + 1UL
+        }
+    }
+
+    /// Spawns one sacrificial PicoProcess child task with FaultTag, executes raw syscall and #PF, and verifies its drained FaultRecord.
     /// @param faultEp Fault channel endpoint receiving the child FaultRecord.
-    /// @returns True when the child task faulted and was isolated without disturbing the caller.
-    private func RunSacrificialFaultChild(faultEp uint64) bool {
+    /// @param faultRingVaddr Mapped virtual base address of the fault ring VMO.
+    /// @param expectedTag Unique 64-bit launch correlation tag passed via TaskFlagFaultTag.
+    /// @returns True when the child faulted, WaitSetWait returned Ok, and the drained FaultRecord matched expectedTag and 0x0FE0.
+    private func RunSacrificialFaultChild(faultEp uint64, faultRingVaddr uint64, expectedTag uint64) bool {
         var childTask uint64 = 0UL
-        if SipAbi.TaskCreate(SipAbi.TaskFlagPicoProcess, faultEp, out childTask) != 0L {
+        var ignoredBoot uint64 = 0UL
+        if SipAbi.TaskCreateWithBootstrap(
+            SipAbi.TaskFlagPicoProcess | SipAbi.TaskFlagFaultTag,
+            faultEp,
+            0UL,
+            expectedTag,
+            out childTask,
+            out ignoredBoot
+        ) != 0L {
             return false
         }
         var codeVmo uint64 = 0UL
@@ -532,7 +775,8 @@ public shared class AbiFuzzerProgram {
         var rxGrant uint64 = 0UL
         var mappedChild uint64 = 0UL
         var childTh uint64 = 0UL
-        let ok = SipAbi.VmoGrant(
+        var verified = false
+        let launched = SipAbi.VmoGrant(
             codeVmo,
             SipAbi.RightsRead | SipAbi.RightsExecute | SipAbi.RightsMap,
             out rxGrant
@@ -540,24 +784,56 @@ public shared class AbiFuzzerProgram {
             SipAbi.VmoMap(childTask, rxGrant, ChildCodeBase, 0UL, 4096UL, SipAbi.ProtReadExec, out mappedChild) == 0L &&
             SipAbi.ThreadSpawn(childTask, ChildCodeBase, 0UL, 0UL, out childTh) == 0L
 
-        if ok {
-            var waitIdx uint64 = 0UL
-            let _ = SipAbi.WaitSetWait(0UL, faultEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+        if launched {
+            let readSeq = SipAbi.ReadU32(faultRingVaddr + 0x04UL)
+            var writeSeq = SipAbi.ReadU32(faultRingVaddr + 0x00UL)
+            var waitOk = true
+            while readSeq == writeSeq {
+                var waitIdx uint64 = 0UL
+                if SipAbi.WaitSetWait(0UL, faultEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx) != 0L {
+                    waitOk = false
+                    break
+                }
+                SipAbi.MemoryFence()
+                writeSeq = SipAbi.ReadU32(faultRingVaddr + 0x00UL)
+            }
+            if waitOk {
+                let rawMask = SipAbi.ReadU32(faultRingVaddr + 0x08UL)
+                let capMask = if rawMask != 0U {
+                    uint64(rawMask)
+                } else {
+                    15UL
+                }
+                let faultSlot = faultRingVaddr + 0x40UL + ((uint64(readSeq) & capMask) * 48UL)
+                let fTask = SipAbi.ReadU64(faultSlot + 0x00UL)
+                let fKind = uint64(SipAbi.ReadU32(faultSlot + 0x08UL))
+                let fAddr = SipAbi.ReadU64(faultSlot + 0x18UL)
+                SipAbi.WriteU32(faultRingVaddr + 0x04UL, readSeq + 1U)
+                SipAbi.MemoryFence()
+                verified = fTask == expectedTag && fKind == 14UL && fAddr == 0x0FE0UL
+            }
             let _ = SipAbi.CapRevoke(childTh, 0UL)
         }
         let _ = SipAbi.CapRevoke(childTask, 0UL)
+        let _ = SipAbi.VmoUnmap(0UL, codeVmo, ChildCodeBase, 0UL, 4096UL)
         let _ = SipAbi.CapRevoke(codeVmo, 1UL)
-        return ok
+        return verified
     }
 
     /// Runs Gate 3 multithreaded FreezeOnFault target across 4 SMP cores, binds an active DMA VMO, and faults at AbiFuzzKnownFreezeFaultRip.
     /// @param coordVaddr Coordination VMO virtual base address.
     private func RunFreezeTarget(coordVaddr uint64) void {
         let devCap = SipAbi.ReadU64(coordVaddr + 0x08UL)
+        var dmaBoundPre uint64 = 0UL
         if devCap != 0UL {
             var dmaVmo uint64 = 0UL
-            if SipAbi.VmoCreate(4096UL, out dmaVmo) == 0L {
-                let _ = SipAbi.IommuBindVmo(devCap, dmaVmo, FuzzDmaIova, SipAbi.DmaReadWrite)
+            if SipAbi.VmoCreate(4096UL, out dmaVmo) == 0L && SipAbi.IommuBindVmo(
+                devCap,
+                dmaVmo,
+                FuzzDmaIova,
+                SipAbi.DmaReadWrite
+            ) == 0L {
+                dmaBoundPre = 1UL
             }
         }
 
@@ -569,6 +845,7 @@ public shared class AbiFuzzerProgram {
         SipAbi.WriteU64(SharedBase + 0x20UL, 0UL)
         SipAbi.WriteU64(SharedBase + 0x40UL, FreezePayloadMagic0)
         SipAbi.WriteU64(SharedBase + 0x48UL, FreezePayloadMagic1)
+        SipAbi.WriteU64(SharedBase + 0x50UL, dmaBoundPre)
         SipAbi.MemoryFence()
 
         let sibRip = GetSiblingStubAddr()
