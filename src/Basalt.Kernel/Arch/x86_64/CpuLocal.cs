@@ -230,7 +230,7 @@ namespace Basalt.Kernel.Arch.X86_64
             CpuNative.WriteMsr(MsrGsBase, (ulong)cpu);
             CpuNative.WriteMsr(MsrKernelGsBase, 0UL);
 
-            ulong star = ((ulong)DescriptorTables.KernelDataSelector << 48)
+            ulong star = (((ulong)DescriptorTables.KernelDataSelector | 3UL) << 48)
                        | ((ulong)DescriptorTables.KernelCodeSelector << 32);
             CpuNative.WriteMsr(MsrStar, star);
             CpuNative.WriteMsr(MsrLstar, CpuNative.GetSyscallEntryAddr());

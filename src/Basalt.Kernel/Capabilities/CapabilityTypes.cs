@@ -31,7 +31,16 @@ namespace Basalt.Kernel.Capabilities
         Revoked = -7,
 
         /// <summary>Device DMA operation requires an active hardware IOMMU isolation domain.</summary>
-        IommuRequired = -8
+        IommuRequired = -8,
+
+        /// <summary>Wait deadline elapsed or non-blocking receive queue was empty.</summary>
+        TimedOut = -9,
+
+        /// <summary>Peer endpoint of the IPC channel was closed and no pending signal or handle remains.</summary>
+        PeerClosed = -10,
+
+        /// <summary>Bounded transfer queue is full or endpoint cannot move while transferred handles are queued.</summary>
+        Busy = -11
     }
 
     /// <summary>Enumerates kernel object types addressable through generational capability handles.</summary>
@@ -91,7 +100,23 @@ namespace Basalt.Kernel.Capabilities
         AllVmo = Read | Write | Execute | Map | Grant | Transfer | Manage,
 
         /// <summary>Full administrative rights assigned to a parent task handle.</summary>
-        AllTask = Map | Manage | Transfer | Grant
+        AllTask = Map | Manage | Transfer | Grant,
+
+        /// <summary>Full rights assigned to newly created IPC channel endpoints.</summary>
+        AllChannel = Read | Write | Transfer | Manage,
+
+        /// <summary>Full rights assigned to spawned thread handles.</summary>
+        AllThread = Read | Manage | Transfer
+    }
+
+    /// <summary>Controls whether WaitSetWait wakes when any handle signals or only when every handle is simultaneously signaled.</summary>
+    internal enum WaitMode : uint
+    {
+        /// <summary>Wakes as soon as any single handle in the wait set becomes satisfied.</summary>
+        WaitAny = 0,
+
+        /// <summary>Wakes only when all handles in the wait set are simultaneously satisfied.</summary>
+        WaitAll = 1
     }
 
     /// <summary>Specifies page protection flags requested for a virtual memory mapping.</summary>

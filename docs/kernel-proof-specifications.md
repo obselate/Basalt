@@ -26,18 +26,18 @@ fn HandleSupervisorFault(fault: FaultRecord, debugger: Channel) -> int32 {
 
 | Component | Toolchain | Output and Role |
 |---|---|---|
-| **Ring-0 Microkernel** | `.NET 11.0.100` SDK (`net11.0`, `C# 15`), direct `ilc 11.0.0` (`--systemmodule:Basalt.ZeroCore --instruction-set:base,-optimistic --noscan --noinlinetls -O`), `<NoStdLib>true</NoStdLib>`, `Basalt.ZeroCore`, `clang`, `lld-link /Brepro`, `boot_trap.S` | Deterministic standalone 64-bit `PE32+` `BOOTX64.EFI` (`/subsystem:efi_application /entry:EfiMain /nodefaultlib /base:0x100000`) with zero GC heap in Ring 0 |
-| **Dual-Target Host Tests** | `.NET 11.0.100` (`tests/Basalt.Kernel.Tests`, zero external NuGet dependencies) compiling pure Ring-0 `.cs` sources over a 32 MiB aligned host RAM arena | Sub-second unit test suite and 50,000-step deterministic seeded fuzzer executing before every `QEMU` boot |
-| **Ring-3 Native `SIPs`** | `G#` (`Gsharp.NET.Sdk` targeting `net11.0` NativeAOT, introduced in Stage 3) | Isolated user-space services (`Supervisor.gs`, `RingBench.gs`, `NvmeDriver.gs`, fuzz and chaos workers) |
-| **Host Build and CI Runners** | Modular `.NET 11` projects (`tools/Basalt.ImageBuilder`, `tools/Basalt.Verify`) | Builds FAT32 UEFI disk images with `\EFI\BASALT\BOOT.CFG`, enforces `/Brepro` determinism, audits 100% XML doc coverage across all five assemblies, checks static engineering invariants, launches `QEMU` (`OVMF` + `KVM`/`TCG`), and parses `@EVENT` telemetry |
+| **Ring-0 Microkernel** | `.NET 11.0.100` SDK (`net11.0`, `C# 15`), direct `ilc 11.0.0` (`--systemmodule:Basalt.ZeroCore --instruction-set:base,-optimistic --noscan --noinlinetls -O`), `<NoStdLib>true</NoStdLib>`, `Basalt.ZeroCore`, `clang -Werror`, `lld-link /Brepro /WX`, `boot_trap.S` | Deterministic standalone 64-bit `PE32+` `BOOTX64.EFI` (`/subsystem:efi_application /entry:EfiMain /nodefaultlib /base:0x100000`) with zero GC heap in Ring 0 |
+| **Dual-Target Host Tests** | `.NET 11.0.100` (`tests/Basalt.Kernel.Tests`, zero external NuGet dependencies) compiling pure Ring-0 `.cs` sources over a 32 MiB aligned host RAM arena | Sub-second 11-suite unit test runner and 50,000-step deterministic seeded fuzzer executing before every `QEMU` boot |
+| **Ring-3 Native `SIPs`** | `G#` (`Gsharp.NET.Sdk 0.6.85` + `gslint --strict` + `ilc 11.0.0` `--instruction-set:x86-64-v3` + `lld-link /Brepro /WX`) | Standalone deterministic `W^X` `PE32+` user-space services (`SUPERVISOR.EXE`, `RINGBENCH.EXE`, future `NvmeDriver.gs`, fuzz and chaos workers) |
+| **Host Build and CI Runners** | Modular `.NET 11` projects (`tools/Basalt.ImageBuilder`, `tools/Basalt.Verify`) with root `Directory.Build.props` warnings-as-errors | Builds FAT32 UEFI disk images with `\EFI\BASALT\BOOT.CFG` and `SIP` binaries, enforces `/Brepro` determinism across all three `PE32+` outputs, audits 100% XML doc coverage across all seven assemblies, checks static engineering invariants, launches `QEMU` (`OVMF` + `KVM`/`TCG`), and parses `@EVENT` telemetry |
 
 ### Five Permanent Verification Pillars
 
-1. **Dual-Target Host Unit, Concurrency, and Seeded Fuzz Suite:** Pure Ring-0 modules (`CapabilityTypes`, `BootOptions`, `AcpiMadt`, `TicklessPolicy`, `IrqSpinLock`, `PhysicalAllocator`, `PageTables`, `VmoStore`, `PeImageLoader`, `KernelAudit`) route hardware access exclusively through `KernelPlatform` so identical source files compile into both `BOOTX64.EFI` and `tests/Basalt.Kernel.Tests` with zero preprocessor conditionals across 10 test suites (including `AcpiMadt`, `TicklessPolicy`, 8-thread parallel spinlock stress, and a 50,000-step seeded fuzzer).
-2. **Double-Entry RAM and `PML4` Invariant Auditor (`KernelAudit.VerifyAll`):** Runs atomically under the strict lock hierarchy (`TaskLock -> VmoLock -> AllocLock`), verifying `CountBitmapFreeFramesLocked() == FreeFrameCount`, exact frame conservation (`Free + KernelTableFrames + CpuFrames + TaskFrames + ThreadFrames + VmoFrames == TotalFrames`), `0` `W^X` violations across kernel and task tables, `0` supervisor or null-guard boundary violations (`PML4[0..255]` cleared in kernel root, `0x0..0xFFFF` unmapped in tasks, `U == 0` in `PML4[256..511]`), and `0` handle or VMO cross-reference integrity errors.
-3. **Single-Binary Runtime Mode and Seed Control:** `UefiBootOptionsReader` parses `\EFI\BASALT\BOOT.CFG` (via `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL`) and UEFI `LoadOptions` (via `EFI_LOADED_IMAGE_PROTOCOL`, higher precedence) before `ExitBootServices`. Keys: `mode=boot|verify`, `stage=1|2|3`, `seed=0x...`, and `boot_smoke=0|1`. One immutable `BOOTX64.EFI` binary runs production boot and every verification stage.
+1. **Dual-Target Host Unit, Concurrency, and Seeded Fuzz Suite:** Pure Ring-0 modules (`CapabilityTypes`, `BootOptions`, `AcpiMadt`, `TicklessPolicy`, `IrqSpinLock`, `PhysicalAllocator`, `PageTables`, `VmoStore`, `ChannelStore`, `PeImageLoader`, `KernelAudit`) route hardware access exclusively through `KernelPlatform` so identical source files compile into both `BOOTX64.EFI` and `tests/Basalt.Kernel.Tests` with zero preprocessor conditionals across 11 test suites (including `AcpiMadt`, `TicklessPolicy`, `ChannelStore` IPC/wait-set/linear-move, 8-thread parallel spinlock stress, and a 50,000-step seeded fuzzer).
+2. **Double-Entry RAM and `PML4` Invariant Auditor (`KernelAudit.VerifyAll`):** Runs atomically under the strict lock hierarchy (`TaskLock -> VmoLock -> AllocLock`), verifying `CountBitmapFreeFramesLocked() == FreeFrameCount`, exact frame conservation (`Free + KernelTableFrames + CpuFrames + TaskFrames + ThreadFrames + VmoFrames == TotalFrames`), `0` `W^X` violations across kernel and task tables, `0` supervisor or null-guard boundary violations (`PML4[0..255]` cleared in kernel root, `0x0..0xFFFF` unmapped in tasks, `U == 0` in `PML4[256..511]`), and `0` handle, channel endpoint, or VMO cross-reference integrity errors.
+3. **Single-Binary Runtime Mode and Seed Control:** `UefiBootOptionsReader` parses `\EFI\BASALT\BOOT.CFG` (via `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL`) and UEFI `LoadOptions` (via `EFI_LOADED_IMAGE_PROTOCOL`, higher precedence) before `ExitBootServices`. Keys: `mode=boot|verify`, `stage=1|2|3|3a|3b`, `seed=0x...`, and `boot_smoke=0|1`. One immutable `BOOTX64.EFI` binary runs production boot and every verification stage.
 4. **Structured `@EVENT` Serial Telemetry:** Every gate emits `@EVENT stage=<stage> gate=<gate> status=<pass|fail> [key=value ...]` over `COM1`. `tools/Basalt.Verify` (`TelemetryParser` and `QemuStageRunner`) parses these records into key-value dictionaries and asserts exact numeric invariants rather than fragile prose substring checks.
-5. **Reproducible `/Brepro` SHA-256 and 100% XML Documentation Gate:** `tools/Basalt.Verify` (`PeImageAudit`, `XmlDocCoverageAudit`, and `InvariantCodeAudit`) executes a clean non-incremental rebuild requiring matching SHA-256 digests of `BOOTX64.EFI`, enforces static `engineering-invariants.md` rules including modular tool project boundaries (`VER-02`), and audits all five compiled assemblies (`Basalt.ZeroCore.dll`, `Basalt.Kernel.dll`, `Basalt.Kernel.Tests.dll`, `Basalt.ImageBuilder.dll`, `Basalt.Verify.dll`) via `System.Reflection.Metadata` to enforce 100% XML documentation on every type, enum, enum member, field, constant, property, indexer, constructor, method, `<typeparam>`, `<param>`, and non-void `<returns>`.
+5. **Reproducible `/Brepro` SHA-256, Warnings-as-Errors, and 100% XML Documentation Gate:** `tools/Basalt.Verify` (`PeImageAudit`, `XmlDocCoverageAudit`, and `InvariantCodeAudit`) executes a clean non-incremental rebuild requiring matching SHA-256 digests of `BOOTX64.EFI`, `SUPERVISOR.EXE`, and `RINGBENCH.EXE`, enforces universal warnings-as-errors (`Directory.Build.props`, `-warnaserror`, `clang -Werror`, `lld-link /WX`, `gslint --strict`) and static `engineering-invariants.md` rules including modular tool project boundaries (`VER-02`), and audits all seven compiled assemblies (`Basalt.ZeroCore.dll`, `Basalt.Kernel.dll`, `Basalt.Sip.Supervisor.dll`, `Basalt.Sip.RingBench.dll`, `Basalt.Kernel.Tests.dll`, `Basalt.ImageBuilder.dll`, `Basalt.Verify.dll`) via `System.Reflection.Metadata` to enforce 100% XML documentation on every type, enum, enum member, field, constant, property, indexer, constructor, method, `<typeparam>`, `<param>`, and non-void `<returns>`.
 
 ### Mandatory 2020+ `x86_64` Hardware Floor
 
@@ -79,12 +79,12 @@ Native Ring-3 calls enter Ring 0 via `syscall` exclusively from the sealed capab
 | `1` | `VmoMap` | `task`, `vmo`, `vaddrHint`, `offset`, `length`, `prot: MapProt` | `status`, `mappedVaddr` | Stage 2 | Verified |
 | `2` | `VmoGrant` | `vmo`, `restrictedRights: RightsMask` | `status`, `derivedHandle` | Stage 2 | Verified |
 | `3` | `VmoRevoke` | `vmo` | `status` | Stage 2 | Verified |
-| `4` | `ChannelCreate` | `ringVmo`, `capacityPow2: uint32` | `status`, `endpointA`, `endpointB` | Stage 3B | Planned |
-| `5` | `RingSignal` | `channelEndpoint` | `status` | Stage 3B | Planned |
-| `6` | `HandleTransfer` | `channelEndpoint`, `handleToMove` | `status`, `slotToken` | Stage 3B | Planned |
-| `7` | `ThreadSpawn` | `task`, `entryRip`, `stackRsp`, `arg0` | `status`, `threadHandle` | Stage 3B | Planned |
-| `8` | `ThreadYield` | none | `status` | Stage 2 / 3A | Verified (4-core SMP) |
-| `9` | `WaitSetWait` | `handlesPtr`, `count: uint32`, `mode: WaitMode`, `timeoutTicks` | `status`, `signaledIndex` | Stage 3B | Planned |
+| `4` | `ChannelCreate` | `ringVmo`, `capacityPow2: uint32` | `status`, `endpointA`, `endpointB` | Stage 3B | Verified |
+| `5` | `RingSignal` | `channelEndpoint` | `status` | Stage 3B | Verified |
+| `6` | `HandleTransfer` | `channelEndpoint`, `handleToMove` | `status`, `slotToken` | Stage 3B | Verified |
+| `7` | `ThreadSpawn` | `task`, `entryRip`, `stackRsp`, `arg0` | `status`, `threadHandle` | Stage 3B | Verified |
+| `8` | `ThreadYield` | none (or `ThreadExitMagic` to exit) | `status` | Stage 2 / 3A / 3B | Verified (4-core SMP) |
+| `9` | `WaitSetWait` | `waitVmoHandle`, `offsetOrInlineHandle`, `count: uint32`, `mode: WaitMode`, `timeoutTscDelta` | `status`, `signaledIndex` | Stage 3B | Verified (`MEM-03` `SMAP`-clean) |
 | `10` | `PicoCreate` | `flags: TaskFlags` | `status`, `picoTaskHandle` | Stage 4 | Planned |
 | `11` | `PicoTrapRegister` | `trapHandlerRip`, `trapFrameVaddr` | `status` | Stage 4 | Planned |
 | `12` | `IommuBindVmo` | `deviceCap`, `vmo`, `iova: uint64`, `rights: DmaRights` | `status` | Stage 5 | Planned |
@@ -158,23 +158,29 @@ Verified via `bash scripts/verify.sh` and `dotnet run --project tools/Basalt.Ver
 - `stage3a/preempt_avx2_smp` runs 16 concurrent Ring-3 `PE32+` AVX2 threads across 4 tasks and 4 cores under `1 kHz` preemption (`preemptions=26`, `ymm_corrupt=0`, live and post-teardown `KernelAudit.VerifyAll()` `delta=0`, `leaked=0`).
 - `stage3a/ipi_tlb_shootdown` caches a shared `RO` VMO on 3 remote APs, executes `VmoStore.Revoke`, verifies `remote_acks=3` synchronous IPI completions, and confirms immediate post-revoke remote `#PF` (`vec=14`, `cr2=0x0000008000600000`, `leaked=0`, `22` `@EVENT` records, exit `33`).
 
-### Stage 3B: IPC Rings, Wait Sets, and Initial Ring-3 `G#` `SIPs` (Calls `4` to `7` and `9`, Planned)
+### Stage 3B: IPC Rings, Wait Sets, and Initial Ring-3 `G#` `SIPs` (Calls `4` to `7` and `9`, Verified)
 
 #### Deliverables
 
-- Capability calls `4` (`ChannelCreate`), `5` (`RingSignal`), `6` (`HandleTransfer`), `7` (`ThreadSpawn`), and `9` (`WaitSetWait` supporting `WaitMode.WaitAny` and `WaitMode.WaitAll` across channels, timers, IRQs, and fault channels).
-- Initial Ring-3 `G#` NativeAOT `SIPs`: `Supervisor.gs` and `RingBench.gs`.
+- Dual-target `Ipc/ChannelStore.cs` implementing capability calls `4` (`ChannelCreate`), `5` (`RingSignal`), `6` (`HandleTransfer` atomic linear move and inbox dequeue), and `9` (`WaitSetWait` supporting `WaitMode.WaitAny` and `WaitMode.WaitAll` across channels, threads, and tickless one-shot deadline timers without Ring-0 user-pointer dereference), plus `Call 7` (`ThreadSpawn`) and explicit `ThreadExitMagic` on `Call 8`.
+- Standalone Ring-3 `G#` NativeAOT `SIPs` (`user/Basalt.Sip.Supervisor/Supervisor.gs` and `user/Basalt.Sip.RingBench/RingBench.gs`) compiled via `Gsharp.NET.Sdk 0.6.85`, `gslint --strict`, `ilc 11.0.0`, `clang -Werror`, and `lld-link /Brepro /WX` into `\EFI\BASALT\SUPERVISOR.EXE` and `\EFI\BASALT\RINGBENCH.EXE` and staged before `ExitBootServices` by `UefiSipImageReader`.
 
 #### Invariants
 
 - Payload bytes placed in a `ChannelCreate` shared-memory ring never copy through Ring 0.
 - `HandleTransfer` executes as an atomic linear move, revoking the sender handle slot at the exact moment it populates the receiver transfer slot.
+- `WaitSetWait` enforces `MEM-03` strictly (zero `stac`/`clac`), reading multi-handle arrays exclusively through `VmoStore.ReadBytesByIdLocked`.
 - Killing a Ring-3 `SIP` reclaims all task-owned frames and capability slots in `O(1)` time without global GC stalls, preserving `KernelAudit.VerifyAll()` conservation.
 - In `mode=boot`, idle or single-thread cores incur zero periodic quantum timer interrupts.
 
-#### Verification Gate
+#### Verified Gate
 
-Run `dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- stage3b` on 4+ `QEMU` SMP vCPUs (`-smp 4`). Sixteen concurrent Ring-3 `G#` threads exchange 10,000,000 zero-copy ring messages and linear handle moves under `1 kHz` verify-mode preemption with zero lost wakeups. A forced worker kill verifies `FaultRecord` delivery to `Supervisor.gs`, zero leaked physical frames, clean worker respawn, and passing Stage 3B `@EVENT` telemetry. A paired `mode=boot` idle check confirms zero periodic ticks on uncontended cores.
+Verified via `bash scripts/verify.sh` and `dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- stage3b` on 4 `QEMU` KVM SMP vCPUs (`-smp 4`, `BOOTX64.EFI` = `137,728` bytes, `SUPERVISOR.EXE` = `7,680` bytes, `RINGBENCH.EXE` = `11,776` bytes, all `/Brepro` + `/WX` deterministic `W^X`, `2,005` metadata members 100% XML-documented across 7 assemblies, `11,091` Ring-0 exec lines / `2,115` XML doc lines, 11 host suites + 50,000-step fuzz):
+
+- `stage3b/sip_pe_load` stages and `W^X`-loads both `SUPERVISOR.EXE` (`7,680` bytes) and `RINGBENCH.EXE` (`11,776` bytes) at `0x0000_0001_4000_0000`.
+- `stage3b/waitset_handle_move` proves `64` atomic linear `HandleTransfer` moves (root ownership transfer and cross-task derived subtree revocation), `WaitAny`, `WaitAll` across 3 channels, and timed timeout behavior (`moves=64`, `wait_any=1`, `wait_all=1`, `timeout_ok=1`, `leaked=0`).
+- `stage3b/ringbench_10m_smp` runs 16 concurrent Ring-3 `G#` threads across 4 cores under `1 kHz` preemption exchanging `10,000,000` zero-copy ring messages with exact checksum verification (`cpus=4`, `threads=16`, `messages=10000000`, `checksum_ok=1`, `preemptions=16147`, `signals=10022728`, `waits=33115`, `lost_wakeups=0`, `leaked=0`, live `audit_live` `delta=0`).
+- `stage3b/supervisor_kill_respawn` triggers a forced worker `#PF` (`vec=14`, `cr2=0x0`), reclaims `workerGen1`, delivers `FaultRecord` to `Supervisor.gs`, linearly transfers the replacement `Task` capability, and verifies Ring-3 `ThreadSpawn` respawn (`fault_vec=14`, `respawned=1`, `leaked=0`, post-teardown `stage3b/audit` `delta=0`, `23` `@EVENT` records, exit `33`).
 
 ## Stage 4: Zero-Syscall Pico-Processes and User-Space Trap Reflection (Calls `10` to `11`)
 

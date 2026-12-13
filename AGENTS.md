@@ -15,20 +15,23 @@ Basalt is a capability-based hybrid microkernel operating system built in `.NET 
 
 | Path | Responsibility |
 |---|---|
-| `src/Basalt.ZeroCore/` | Minimal `<NoStdLib>true</NoStdLib>` core library for zero-GC Ring-0 `C# 15` |
-| `src/Basalt.Kernel/` | Ring-0 `x86_64` capability microkernel (`Uefi/`, `Arch/x86_64/`, `Platform/`, `Sync/`, `Capabilities/`, `Memory/`, `Tasks/`, `Sched/`, `Audit/`) |
-| `tests/Basalt.Kernel.Tests/` | Dual-target Linux host unit tests (10 suites including `AcpiMadt`, `TicklessPolicy`, `PeImageLoader`, 8-thread parallel spinlock stress, and a 50,000-step deterministic seeded fuzzer over pure Ring-0 modules with zero `#if`) |
-| `tools/Basalt.ImageBuilder/` | Modular `.NET 11` build tool driving `ilc 11.0.0`, `clang`, `lld-link /Brepro`, and FAT32 UEFI ESP packing |
+| `Directory.Build.props` | Enforces `<TreatWarningsAsErrors>true</TreatWarningsAsErrors>` and `<MSBuildTreatWarningsAsErrors>true</MSBuildTreatWarningsAsErrors>` across all `.csproj` and `.gsproj` projects |
+| `src/Basalt.ZeroCore/` | Minimal `<NoStdLib>true</NoStdLib>` core library for zero-GC Ring-0 `C# 15` and Ring-3 `G#` `SIPs` |
+| `src/Basalt.Kernel/` | Ring-0 `x86_64` capability microkernel (`Uefi/`, `Arch/x86_64/`, `Platform/`, `Sync/`, `Capabilities/`, `Memory/`, `Ipc/`, `Tasks/`, `Sched/`, `Audit/`) |
+| `user/` | Ring-3 `G#` NativeAOT `SIPs` (`Basalt.Sip.Supervisor`, `Basalt.Sip.RingBench`), shared `Common/` ABI, and `Interop/` `ZeroCore` type-forwarder facades |
+| `tests/Basalt.Kernel.Tests/` | Dual-target Linux host unit tests (11 suites including `AcpiMadt`, `TicklessPolicy`, `PeImageLoader`, `ChannelStore` IPC/wait-set/linear-move, 8-thread parallel spinlock stress, and a 50,000-step deterministic seeded fuzzer over pure Ring-0 modules with zero `#if`) |
+| `tools/Basalt.ImageBuilder/` | Modular `.NET 11` build tool driving `ilc 11.0.0`, `clang -Werror`, `lld-link /Brepro /WX`, `Gsharp.NET.Sdk` `SIP` builds, and FAT32 UEFI ESP packing |
 | `tools/Basalt.Verify/` | Modular `.NET 11` verification suite (`PeImageAudit`, `XmlDocCoverageAudit`, `SourceHygieneAudit`, `InvariantCodeAudit`, `TelemetryParser`, `QemuStageRunner`) |
-| `scripts/verify.sh` | Top-level entry script running documentation lint and the full `Basalt.Verify` pipeline |
+| `scripts/verify.sh` | Top-level entry script running documentation lint and the full `Basalt.Verify` pipeline with `-warnaserror` |
 | `build/Basalt.Toolchain.csproj` | Restores pinned `runtime.linux-x64.microsoft.dotnet.ilcompiler` (`11.0.0`) |
 
 ## Non-Negotiable Rules
 
 - **Build first-time-right:** Never introduce legacy PC fallbacks, single-core globals, fixed periodic ticks in `mode=boot`, or temporary shortcuts that violate `docs/engineering-invariants.md`.
 - **Single-responsibility files (`VER-02`):** Split files strictly along clear ownership and subsystem boundaries rather than bundling unrelated logic into monoliths or loose `tools/*.cs` scripts. Do not impose arbitrary per-file or total line-count caps.
-- **100% XML documentation and zero narration comments:** Every type, enum, enum member, field, constant, property, indexer, constructor, method, `<typeparam>`, `<param>`, and non-void `<returns>` across all five compiled assemblies must have `///` XML docs (`0` warnings, `0` non-`///` comments).
-- **One binary, deterministic builds:** Never create separate test kernel builds. One `BOOTX64.EFI` must pass `/Brepro` matching SHA-256 rebuilds and execute `stage1`, `stage2`, `stage3a`, and `boot` modes via `\EFI\BASALT\BOOT.CFG` or UEFI `LoadOptions`.
+- **100% XML documentation and zero narration comments:** Every type, enum, enum member, field, constant, property, indexer, constructor, method, `<typeparam>`, `<param>`, and non-void `<returns>` across all seven compiled assemblies must have `///` XML docs (`0` warnings, `0` non-`///` comments).
+- **Warnings treated as errors everywhere (`VER-01`):** `Directory.Build.props`, `dotnet build -warnaserror`, `clang -Werror`, `lld-link /WX`, and `gslint --strict` enforce zero warnings across C#, G#, MSBuild, assembly, and PE32+ linking with no `<NoWarn>` or `#pragma warning disable` suppressions.
+- **One binary, deterministic builds:** Never create separate test kernel builds. One `BOOTX64.EFI` plus deterministic `SUPERVISOR.EXE` and `RINGBENCH.EXE` must pass `/Brepro` matching SHA-256 rebuilds and execute `stage1`, `stage2`, `stage3a`, `stage3b`, and `boot` modes via `\EFI\BASALT\BOOT.CFG` or UEFI `LoadOptions`.
 - **Verification before merge:** Work on a feature branch (no worktrees), run `bash scripts/verify.sh`, and merge to `main` only when every gate exits `0`.
 - **Markdown and XML doc style:** Use direct technical prose with zero em-dashes, en-dashes, semicolons, dollar signs, emojis, or overused reproducibility clichés.
 
@@ -39,6 +42,7 @@ bash scripts/verify.sh
 dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- stage1
 dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- stage2 --seed 0x123456789ABCDEF0
 dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- stage3a
+dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- stage3b
 dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- boot
 dotnet run --project tests/Basalt.Kernel.Tests/Basalt.Kernel.Tests.csproj -c Release
 ```

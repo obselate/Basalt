@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Capabilities;
+using Basalt.Kernel.Ipc;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Sync;
 
@@ -53,6 +54,12 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Simulated physical address of an optional single-page raw code frame, or 0.</summary>
         internal ulong CodePhys;
 
+        /// <summary>Optional one-based IPC channel endpoint receiving FaultRecords on unhandled exceptions.</summary>
+        internal uint SupervisorFaultEndpointId;
+
+        /// <summary>Explicit alignment padding.</summary>
+        internal uint FaultEndpointPad;
+
         /// <summary>Fixed array of 64 16-byte <see cref="CapabilitySlot"/> records.</summary>
         internal fixed byte HandleSlots[64 * 16];
     }
@@ -80,10 +87,31 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Static storage for host-test task control blocks.</summary>
         internal static TaskTableStorage Tasks;
 
-        /// <summary>Resets all task slots, initializes generation counters to 1, and clears VMO tables.</summary>
+        /// <summary>Bitmask of simulated thread IDs marked exited for host WaitSetWait tests.</summary>
+        internal static ulong HostExitedThreadMask;
+
+        /// <summary>Most recent thread ID woken by <see cref="DeliverWaitWakeup"/> during host tests.</summary>
+        internal static uint LastWokenThreadId;
+
+        /// <summary>Most recent wait completion status recorded by <see cref="DeliverWaitWakeup"/> during host tests.</summary>
+        internal static KernelStatus LastWokenStatus;
+
+        /// <summary>Most recent signaled handle index recorded by <see cref="DeliverWaitWakeup"/> during host tests.</summary>
+        internal static ulong LastWokenIndex;
+
+        /// <summary>Total count of wait wakeups delivered during the current host test.</summary>
+        internal static uint TotalWakeupCount;
+
+        /// <summary>Resets all task slots, initializes generation counters to 1, and clears VMO and channel tables.</summary>
         internal static void Reset()
         {
             VmoStore.Reset();
+            ChannelStore.Reset();
+            HostExitedThreadMask = 0;
+            LastWokenThreadId = 0;
+            LastWokenStatus = KernelStatus.Ok;
+            LastWokenIndex = 0;
+            TotalWakeupCount = 0;
             fixed (TicketSpinLock* tlk = &TaskLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
@@ -388,10 +416,10 @@ namespace Basalt.Kernel.Tasks
             }
         }
 
-        /// <summary>Clears a capability slot and bumps its generation counter while the caller holds <see cref="TaskLock"/>.</summary>
-        /// <param name="task">Owning task.</param>
-        /// <param name="slotIndex">Zero-based slot index to invalidate.</param>
-        internal static void InvalidateHandleSlotLocked(TaskControlBlock* task, uint slotIndex)
+        /// <summary>Clears a capability slot during a linear HandleTransfer move without closing the transferred kernel object.</summary>
+        /// <param name="task">Sending task.</param>
+        /// <param name="slotIndex">Zero-based slot index to clear.</param>
+        internal static void ClearSlotForLinearMoveLocked(TaskControlBlock* task, uint slotIndex)
         {
             if (slotIndex >= MaxHandlesPerTask)
             {
@@ -407,6 +435,56 @@ namespace Basalt.Kernel.Tasks
             {
                 slots[slotIndex].Generation = 1;
             }
+        }
+
+        /// <summary>Clears a capability slot, closes owned channel endpoints, and bumps its generation counter while holding <see cref="TaskLock"/>.</summary>
+        /// <param name="task">Owning task.</param>
+        /// <param name="slotIndex">Zero-based slot index to invalidate.</param>
+        internal static void InvalidateHandleSlotLocked(TaskControlBlock* task, uint slotIndex)
+        {
+            if (slotIndex >= MaxHandlesPerTask)
+            {
+                return;
+            }
+            CapabilitySlot* slots = (CapabilitySlot*)task->HandleSlots;
+            ObjectKind prevKind = slots[slotIndex].Kind;
+            uint prevObjId = slots[slotIndex].ObjectId;
+            ClearSlotForLinearMoveLocked(task, slotIndex);
+            if (prevKind == ObjectKind.Channel && prevObjId != 0)
+            {
+                ChannelStore.OnEndpointHandleClosedLocked(prevObjId, 0UL);
+            }
+        }
+
+        /// <summary>Checks whether simulated <paramref name="threadId"/> is marked exited in <see cref="HostExitedThreadMask"/>.</summary>
+        /// <param name="threadId">One-based simulated thread identifier.</param>
+        /// <returns>True when the simulated thread is marked exited.</returns>
+        internal static bool IsThreadSatisfiedForWaitLocked(uint threadId)
+        {
+            if (threadId == 0 || threadId > 64u)
+            {
+                return true;
+            }
+            return (HostExitedThreadMask & (1UL << (int)(threadId - 1u))) != 0UL;
+        }
+
+        /// <summary>No-op hook invoked when a simulated host thread enters Blocked state inside ChannelStore.BeginWait.</summary>
+        /// <param name="threadId">One-based simulated thread identifier.</param>
+        internal static void MarkThreadBlockedLocked(uint threadId)
+        {
+        }
+
+        /// <summary>Records a wait-set wakeup event for deterministic assertions in host tests.</summary>
+        /// <param name="threadId">Woken thread identifier.</param>
+        /// <param name="targetCpuId">Preferred logical processor index.</param>
+        /// <param name="status">Wait completion status.</param>
+        /// <param name="signaledIndex">Index of the satisfied handle.</param>
+        internal static void DeliverWaitWakeup(uint threadId, uint targetCpuId, KernelStatus status, ulong signaledIndex)
+        {
+            LastWokenThreadId = threadId;
+            LastWokenStatus = status;
+            LastWokenIndex = signaledIndex;
+            TotalWakeupCount++;
         }
     }
 }

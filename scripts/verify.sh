@@ -21,4 +21,5 @@ if errors:
 print("[VERIFY] Docs lint ok")
 EOF
 
-dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- "${@:-all}"
+dotnet build tools/Basalt.Verify/Basalt.Verify.csproj -c Release -warnaserror -nologo
+dotnet run --no-build --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- "${@:-all}"

@@ -30,13 +30,15 @@ namespace Basalt.Verify
             CheckStage3Step0FoundationInvariants(repoRoot, errors);
             CheckTicklessSchedulerInvariants(repoRoot, errors);
             CheckRing0VectorAndToolchainFlags(repoRoot, errors);
+            CheckWarningsAsErrorsEverywhere(repoRoot, errors);
+            CheckSipInvariants(repoRoot, errors);
 
             if (errors.Count > 0)
             {
                 throw new InvalidOperationException($"Engineering invariant audit failed ({errors.Count} issues):\n" + string.Join("\n", errors.Take(25)));
             }
 
-            Console.WriteLine("[VERIFY] Engineering invariant code audit ok (MEM-01, MEM-03, SMP-01, SMP-02, SCHED-01, SCHED-02, SCHED-03, VER-01, VER-02)");
+            Console.WriteLine("[VERIFY] Engineering invariant code audit ok (MEM-01, MEM-03, SMP-01, SMP-02, SCHED-01, SCHED-02, SCHED-03, SIP-02, VER-01, VER-02)");
         }
 
         /// <summary>Enforces VER-02 requiring host tools to live in structured modular project folders rather than loose tools/*.cs scripts.</summary>
@@ -134,6 +136,12 @@ namespace Basalt.Verify
                 errors.Add("[SMP-01] boot_trap.S must use SWAPGS with per-CPU GS state");
             }
 
+            string cpuLocalCs = Path.Combine(repoRoot, "src", "Basalt.Kernel", "Arch", "x86_64", "CpuLocal.cs");
+            if (!File.Exists(cpuLocalCs) || !File.ReadAllText(cpuLocalCs).Contains("DescriptorTables.KernelDataSelector | 3UL", StringComparison.Ordinal))
+            {
+                errors.Add("[SMP-01] CpuLocal.cs must set IA32_STAR[63:48] with RPL=3 (KernelDataSelector | 3UL) for AMD64 SYSRETQ SS.RPL correctness");
+            }
+
             string pageTables = Path.Combine(repoRoot, "src", "Basalt.Kernel", "Arch", "x86_64", "PageTables.cs");
             if (!File.Exists(pageTables) || !File.ReadAllText(pageTables).Contains("UserVirtMin = 0x0000_0000_0001_0000UL", StringComparison.Ordinal))
             {
@@ -212,6 +220,139 @@ namespace Basalt.Verify
             {
                 errors.Add("[VER-01] Basalt.ImageBuilder must pass /Brepro to lld-link");
             }
+        }
+
+        /// <summary>Enforces VER-01 requiring warnings-as-errors across Directory.Build.props, all project files, compilers, assemblers, and linkers.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="errors">Error accumulator list.</param>
+        private static void CheckWarningsAsErrorsEverywhere(string repoRoot, List<string> errors)
+        {
+            string propsPath = Path.Combine(repoRoot, "Directory.Build.props");
+            if (!File.Exists(propsPath))
+            {
+                errors.Add("[VER-01] Missing root Directory.Build.props enforcing TreatWarningsAsErrors");
+            }
+            else
+            {
+                string propsText = File.ReadAllText(propsPath);
+                if (!propsText.Contains("<TreatWarningsAsErrors>true</TreatWarningsAsErrors>", StringComparison.Ordinal) ||
+                    !propsText.Contains("<MSBuildTreatWarningsAsErrors>true</MSBuildTreatWarningsAsErrors>", StringComparison.Ordinal))
+                {
+                    errors.Add("[VER-01] Directory.Build.props must enable both TreatWarningsAsErrors and MSBuildTreatWarningsAsErrors");
+                }
+            }
+
+            foreach (string proj in Directory.EnumerateFiles(repoRoot, "*.*proj", SearchOption.AllDirectories))
+            {
+                string norm = proj.Replace('\\', '/');
+                if (norm.Contains("/obj/", StringComparison.Ordinal) || norm.Contains("/bin/", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                if (!proj.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) &&
+                    !proj.EndsWith(".gsproj", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                string text = File.ReadAllText(proj);
+                string rel = Path.GetRelativePath(repoRoot, proj);
+                if (text.Contains("<TreatWarningsAsErrors>false", StringComparison.OrdinalIgnoreCase))
+                {
+                    errors.Add($"[VER-01] {rel}: TreatWarningsAsErrors must never be disabled");
+                }
+                if (text.Contains("<NoWarn", StringComparison.OrdinalIgnoreCase))
+                {
+                    errors.Add($"[VER-01] {rel}: NoWarn warning suppression is prohibited");
+                }
+            }
+
+            string[] sourceRoots =
+            [
+                Path.Combine(repoRoot, "src"),
+                Path.Combine(repoRoot, "user"),
+                Path.Combine(repoRoot, "tests"),
+                Path.Combine(repoRoot, "tools")
+            ];
+            foreach (string root in sourceRoots)
+            {
+                foreach (string file in SourceHygieneAudit.EnumerateSourceFiles(root, includeAssembly: false))
+                {
+                    string[] lines = File.ReadAllLines(file);
+                    for (int i = 0; i < lines.Length; i++)
+                    {
+                        if (lines[i].TrimStart().StartsWith("#pragma warning disable", StringComparison.Ordinal))
+                        {
+                            string rel = Path.GetRelativePath(repoRoot, file);
+                            errors.Add($"[VER-01] {rel}:{i + 1}: #pragma warning disable is prohibited");
+                        }
+                    }
+                }
+            }
+
+            string[] builderFiles =
+            [
+                Path.Combine(repoRoot, "tools", "Basalt.ImageBuilder", "ImageBuilderProgram.cs"),
+                Path.Combine(repoRoot, "tools", "Basalt.ImageBuilder", "SipImageCompiler.cs")
+            ];
+            foreach (string bf in builderFiles)
+            {
+                string text = File.ReadAllText(bf);
+                string rel = Path.GetRelativePath(repoRoot, bf);
+                if (!text.Contains("-warnaserror", StringComparison.Ordinal))
+                {
+                    errors.Add($"[VER-01] {rel}: dotnet build must pass -warnaserror");
+                }
+                if (!text.Contains("-Werror", StringComparison.Ordinal))
+                {
+                    errors.Add($"[VER-01] {rel}: clang assembler must pass -Werror");
+                }
+                if (!text.Contains("/WX", StringComparison.Ordinal))
+                {
+                    errors.Add($"[VER-01] {rel}: lld-link must pass /WX");
+                }
+            }
+        }
+
+        /// <summary>Enforces SIP-02 requiring Ring-3 SIPs to be authored in G# via Gsharp.NET.Sdk and pass gslint --strict.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="errors">Error accumulator list.</param>
+        private static void CheckSipInvariants(string repoRoot, List<string> errors)
+        {
+            string[] gsProjPaths =
+            [
+                Path.Combine(repoRoot, "user", "Basalt.Sip.Supervisor", "Basalt.Sip.Supervisor.gsproj"),
+                Path.Combine(repoRoot, "user", "Basalt.Sip.RingBench", "Basalt.Sip.RingBench.gsproj")
+            ];
+            foreach (string proj in gsProjPaths)
+            {
+                if (!File.Exists(proj) || !File.ReadAllText(proj).Contains("Gsharp.NET.Sdk", StringComparison.Ordinal))
+                {
+                    errors.Add($"[SIP-02] {Path.GetRelativePath(repoRoot, proj)} must use Gsharp.NET.Sdk");
+                }
+            }
+
+            string[] gsFiles =
+            [
+                Path.Combine(repoRoot, "user", "Common", "SipAbi.gs"),
+                Path.Combine(repoRoot, "user", "Basalt.Sip.Supervisor", "Supervisor.gs"),
+                Path.Combine(repoRoot, "user", "Basalt.Sip.RingBench", "RingBench.gs")
+            ];
+            foreach (string gsFile in gsFiles)
+            {
+                if (!File.Exists(gsFile))
+                {
+                    errors.Add($"[SIP-02] Missing G# SIP source file {Path.GetRelativePath(repoRoot, gsFile)}");
+                }
+            }
+
+            if (errors.Count > 0)
+            {
+                return;
+            }
+
+            string localGslint = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "bin", "gslint");
+            string gslintExe = File.Exists(localGslint) ? localGslint : "gslint";
+            ProcessRunner.RunChecked(gslintExe, ["--strict", gsFiles[0], gsFiles[1], gsFiles[2]], repoRoot);
         }
     }
 }

@@ -551,4 +551,19 @@ namespace System.Runtime.CompilerServices
         [Intrinsic]
         public static extern int SizeOf<T>();
     }
+
+    /// <summary>Forwards a type reference from a facade assembly to its defining core assembly.</summary>
+    [AttributeUsage(AttributeTargets.Assembly, AllowMultiple = true, Inherited = false)]
+    public sealed class TypeForwardedToAttribute : Attribute
+    {
+        /// <summary>Gets the destination type in the target assembly.</summary>
+        public Type Destination { get; }
+
+        /// <summary>Initializes a new instance of <see cref="TypeForwardedToAttribute"/>.</summary>
+        /// <param name="destination">The type to forward to its defining assembly.</param>
+        public TypeForwardedToAttribute(Type destination)
+        {
+            Destination = destination;
+        }
+    }
 }

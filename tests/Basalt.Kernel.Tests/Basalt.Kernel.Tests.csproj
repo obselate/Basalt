@@ -21,6 +21,7 @@
     <Compile Include="..\..\src\Basalt.Kernel\Memory\PhysicalAllocator.cs" Link="Kernel\PhysicalAllocator.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Arch\x86_64\PageTables.cs" Link="Kernel\PageTables.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Memory\VmoStore.cs" Link="Kernel\VmoStore.cs" />
+    <Compile Include="..\..\src\Basalt.Kernel\Ipc\ChannelStore.cs" Link="Kernel\ChannelStore.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Tasks\PeImageLoader.cs" Link="Kernel\PeImageLoader.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Audit\KernelAudit.cs" Link="Kernel\KernelAudit.cs" />
   </ItemGroup>

@@ -3,11 +3,11 @@ using System.IO;
 
 namespace Basalt.Verify
 {
-    /// <summary>Entry point orchestrating host tests, /Brepro checks, 5-assembly XML doc audits, invariant checks, and QEMU runs.</summary>
+    /// <summary>Entry point orchestrating host tests, /Brepro checks, 7-assembly XML doc audits, invariant checks, and QEMU runs.</summary>
     internal static class VerifyProgram
     {
         /// <summary>Runs the full Basalt verification pipeline for the requested mode and deterministic seed.</summary>
-        /// <param name="args">Command-line arguments supporting mode (stage1, stage2, boot, all) and --seed.</param>
+        /// <param name="args">Command-line arguments supporting mode (stage1, stage2, stage3a, stage3b, boot, all) and --seed.</param>
         /// <returns>Zero when every gate passes, or 1 on failure.</returns>
         internal static int Main(string[] args)
         {
@@ -22,16 +22,22 @@ namespace Basalt.Verify
             string imageBuilderDll = Path.Combine(repoRoot, "tools", "Basalt.ImageBuilder", "bin", "Release", "net11.0", "Basalt.ImageBuilder.dll");
             string testsProj = Path.Combine(repoRoot, "tests", "Basalt.Kernel.Tests", "Basalt.Kernel.Tests.csproj");
             string bootEfi = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BOOT", "BOOTX64.EFI");
+            string supExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "SUPERVISOR.EXE");
+            string benchExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "RINGBENCH.EXE");
             string reproEfi = Path.Combine(repoRoot, "artifacts", "obj", "BOOTX64.repro.EFI");
 
             try
             {
                 ProcessRunner.RunChecked("dotnet", [
-                    "build", imageBuilderProj, "-c", "Release", "-nologo"
+                    "build", imageBuilderProj, "-c", "Release", "-warnaserror", "-nologo"
                 ], repoRoot);
 
                 ProcessRunner.RunChecked("dotnet", [
-                    "run", "--project", testsProj, "-c", "Release", "--", "--seed", options.SeedHex
+                    "build", testsProj, "-c", "Release", "-warnaserror", "-nologo"
+                ], repoRoot);
+
+                ProcessRunner.RunChecked("dotnet", [
+                    "run", "--no-build", "--project", testsProj, "-c", "Release", "--", "--seed", options.SeedHex
                 ], repoRoot);
 
                 string expectedSha256 = PeImageAudit.VerifyReproducibleBuild(
@@ -45,9 +51,11 @@ namespace Basalt.Verify
                 SourceHygieneAudit.VerifyAll(repoRoot);
                 InvariantCodeAudit.VerifyAll(repoRoot);
                 PeImageAudit.VerifyPe32PlusWxAndSize(bootEfi, PeImageAudit.MaxEfiBytes);
+                PeImageAudit.VerifyPe32PlusWxAndSize(supExe, PeImageAudit.MaxEfiBytes);
+                PeImageAudit.VerifyPe32PlusWxAndSize(benchExe, PeImageAudit.MaxEfiBytes);
 
                 string[] modesToRun = options.Mode == "all"
-                    ? ["stage1", "stage2", "stage3a", "boot"]
+                    ? ["stage1", "stage2", "stage3a", "stage3b", "boot"]
                     : [options.Mode];
 
                 foreach (string runMode in modesToRun)

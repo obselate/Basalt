@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Capabilities;
+using Basalt.Kernel.Ipc;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
 using Basalt.Kernel.Sync;
@@ -136,8 +137,24 @@ namespace Basalt.Kernel.Audit
                             report.HandleIntegrityViolations++;
                         }
                     }
+                    else if (slots[s].Kind == ObjectKind.Channel)
+                    {
+                        if (!ChannelStore.IsEndpointHeldByLocked(slots[s].ObjectId, task->TaskId, (uint)s))
+                        {
+                            report.HandleIntegrityViolations++;
+                        }
+                    }
+                    else if (slots[s].Kind == ObjectKind.Thread)
+                    {
+                        if (slots[s].ObjectId == 0 || slots[s].ObjectId > ChannelStore.MaxWaiters)
+                        {
+                            report.HandleIntegrityViolations++;
+                        }
+                    }
                 }
             }
+
+            report.HandleIntegrityViolations += ChannelStore.AuditEndpointsLocked();
 
             for (uint v = 0; v < VmoStore.MaxVmos; v++)
             {

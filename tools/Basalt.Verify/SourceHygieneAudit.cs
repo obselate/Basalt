@@ -8,7 +8,7 @@ namespace Basalt.Verify
     /// <summary>Reports Ring-0 source footprint metrics and enforces zero non-XML comments and XML doc punctuation hygiene.</summary>
     internal static class SourceHygieneAudit
     {
-        /// <summary>Logs Ring-0 line metrics and verifies comment and XML punctuation rules across src/, tests/, and tools/.</summary>
+        /// <summary>Logs Ring-0 line metrics and verifies comment and XML punctuation rules across src/, user/, tests/, and tools/.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         internal static void VerifyAll(string repoRoot)
         {
@@ -42,12 +42,18 @@ namespace Basalt.Verify
             Console.WriteLine($"[VERIFY] Ring-0 footprint: {execLines} exec lines, {docLines} XML doc lines");
         }
 
-        /// <summary>Verifies zero non-XML comments and zero forbidden punctuation in /// XML text across src/, tests/, and tools/.</summary>
+        /// <summary>Verifies zero non-XML comments and zero forbidden punctuation in /// XML text across src/, user/, tests/, and tools/.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         internal static void VerifyCommentsAndXmlProse(string repoRoot)
         {
             var errors = new List<string>();
-            string[] roots = [Path.Combine(repoRoot, "src"), Path.Combine(repoRoot, "tests"), Path.Combine(repoRoot, "tools")];
+            string[] roots =
+            [
+                Path.Combine(repoRoot, "src"),
+                Path.Combine(repoRoot, "user"),
+                Path.Combine(repoRoot, "tests"),
+                Path.Combine(repoRoot, "tools")
+            ];
 
             foreach (string root in roots)
             {
@@ -55,12 +61,21 @@ namespace Basalt.Verify
                 {
                     continue;
                 }
-                foreach (string file in EnumerateSourceFiles(root, includeAssembly: false))
+                foreach (string file in EnumerateSourceFiles(root, includeAssembly: true))
                 {
+                    bool isAsm = file.EndsWith(".S", StringComparison.Ordinal);
                     string[] lines = File.ReadAllLines(file);
                     for (int i = 0; i < lines.Length; i++)
                     {
                         string trimmed = lines[i].Trim();
+                        if (isAsm)
+                        {
+                            if (trimmed.StartsWith('#') || trimmed.StartsWith("//", StringComparison.Ordinal) || trimmed.StartsWith("/*", StringComparison.Ordinal))
+                            {
+                                errors.Add($"{file}:{i + 1}: assembly comment found");
+                            }
+                            continue;
+                        }
                         if (trimmed.StartsWith("///", StringComparison.Ordinal))
                         {
                             string xmlText = trimmed.Substring(3);
@@ -90,7 +105,7 @@ namespace Basalt.Verify
 
         /// <summary>Enumerates tracked source files under <paramref name="rootDir"/> while skipping bin/ and obj/ directories.</summary>
         /// <param name="rootDir">Root directory to scan.</param>
-        /// <param name="includeAssembly">True to include .S assembly files alongside .cs files.</param>
+        /// <param name="includeAssembly">True to include .S assembly files alongside .cs and .gs files.</param>
         /// <returns>Enumerable sequence of matching source file paths.</returns>
         internal static IEnumerable<string> EnumerateSourceFiles(string rootDir, bool includeAssembly)
         {
@@ -106,6 +121,7 @@ namespace Basalt.Verify
                     continue;
                 }
                 if (file.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) ||
+                    file.EndsWith(".gs", StringComparison.OrdinalIgnoreCase) ||
                     (includeAssembly && file.EndsWith(".S", StringComparison.Ordinal)))
                 {
                     yield return file;

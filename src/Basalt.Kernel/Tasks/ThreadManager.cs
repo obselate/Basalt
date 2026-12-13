@@ -1,8 +1,10 @@
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Capabilities;
+using Basalt.Kernel.Ipc;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
+using Basalt.Kernel.Sched;
 using Basalt.Kernel.Sync;
 
 namespace Basalt.Kernel.Tasks
@@ -23,7 +25,10 @@ namespace Basalt.Kernel.Tasks
         Frozen = 3,
 
         /// <summary>Thread terminated and awaits teardown.</summary>
-        Exited = 4
+        Exited = 4,
+
+        /// <summary>Thread is blocked in WaitSetWait awaiting a channel signal, thread exit, or one-shot deadline.</summary>
+        Blocked = 5
     }
 
     /// <summary>Identifies how a Ring-3 thread dispatch returned control to the kernel scheduler.</summary>
@@ -39,7 +44,13 @@ namespace Basalt.Kernel.Tasks
         FrozenOnFault = 2,
 
         /// <summary>Thread was preempted asynchronously by a Local APIC timer or reschedule interrupt.</summary>
-        Preempted = 3
+        Preempted = 3,
+
+        /// <summary>Thread parked in WaitSetWait until signaled or timed out.</summary>
+        Blocked = 4,
+
+        /// <summary>Thread exited cleanly via Call 8 with <see cref="ThreadManager.ThreadExitMagic"/>.</summary>
+        Exited = 5
     }
 
     /// <summary>Stores full preemptive TrapFrame, XSAVEOPT buffer address, and guard-paged user stack metadata for one thread.</summary>
@@ -102,6 +113,12 @@ namespace Basalt.Kernel.Tasks
 
         /// <summary>Virtual address stride per thread stack slot (64 KiB, including lower and upper unmapped guard pages).</summary>
         internal const ulong StackSlotStride = 0x1_0000UL;
+
+        /// <summary>Explicit Call 8 sentinel passed in RDI by Ring-3 thread stubs to terminate the current thread cleanly.</summary>
+        internal const ulong ThreadExitMagic = 0xBA5A_1708_E817_0001UL;
+
+        /// <summary>Round-robin cursor distributing spawned Ring-3 threads across all online SMP cores.</summary>
+        private static uint _nextSpawnCpuCursor;
 
         /// <summary>Static storage backing all thread control blocks.</summary>
         private static ThreadTableStorage _threads;
@@ -302,6 +319,7 @@ namespace Basalt.Kernel.Tasks
                 ThreadControlBlock* th = GetThreadSlot(i);
                 if (th->State != ThreadState.Free && th->OwnerTaskId == taskId)
                 {
+                    ChannelStore.CancelThreadWaitLocked(th->ThreadId);
                     if (th->XsaveAreaPhys != 0)
                     {
                         PhysicalAllocator.FreeFrame4K(th->XsaveAreaPhys);
@@ -310,6 +328,125 @@ namespace Basalt.Kernel.Tasks
                     *th = default;
                 }
             }
+        }
+
+        /// <summary>Spawns a new preemptive Ring-3 thread in <paramref name="taskHandle"/> (or <paramref name="caller"/> when 0) and schedules it across SMP cores (Call 7).</summary>
+        /// <param name="caller">Task invoking ThreadSpawn.</param>
+        /// <param name="taskHandle">Target task handle with Manage rights, or 0 for <paramref name="caller"/> itself.</param>
+        /// <param name="entryRip">Ring-3 entry instruction pointer mapped executable in the target address space.</param>
+        /// <param name="stackRsp">Optional explicit Ring-3 stack pointer, or 0 to use the kernel-allocated guard-paged 16 KiB stack VMO.</param>
+        /// <param name="arg0">Initial RDI argument delivered to the spawned thread.</param>
+        /// <param name="outThreadHandle">Receives the packed capability handle to the newly spawned thread.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
+        internal static KernelStatus SpawnUserThread(
+            TaskControlBlock* caller,
+            ulong taskHandle,
+            ulong entryRip,
+            ulong stackRsp,
+            ulong arg0,
+            out ulong outThreadHandle)
+        {
+            outThreadHandle = 0;
+            if (caller == null || entryRip < PageTables.UserVirtMin || entryRip >= VmoStore.UserMapMax)
+            {
+                return KernelStatus.InvalidArgument;
+            }
+            if (stackRsp != 0 && ((stackRsp & 7UL) != 0UL || stackRsp < PageTables.UserVirtMin + 64UL || stackRsp >= VmoStore.SystemUserMapMax))
+            {
+                return KernelStatus.InvalidArgument;
+            }
+
+            ThreadControlBlock* spawned = null;
+            uint targetCpu = 0;
+
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+
+                TaskControlBlock* targetTask = caller;
+                if (taskHandle != 0)
+                {
+                    if (!TaskManager.TryResolveHandleLocked(caller, taskHandle, ObjectKind.Task, out CapabilitySlot* tSlot))
+                    {
+                        IrqSpinLock.Release(vlk, vTok);
+                        IrqSpinLock.Release(tlk, tTok);
+                        return KernelStatus.InvalidHandle;
+                    }
+                    if ((tSlot->Rights & RightsMask.Manage) == 0)
+                    {
+                        IrqSpinLock.Release(vlk, vTok);
+                        IrqSpinLock.Release(tlk, tTok);
+                        return KernelStatus.AccessDenied;
+                    }
+                    targetTask = TaskManager.GetTaskById(tSlot->ObjectId);
+                    if (targetTask == null || targetTask->State == TaskState.Free || targetTask->State == TaskState.Killed)
+                    {
+                        IrqSpinLock.Release(vlk, vTok);
+                        IrqSpinLock.Release(tlk, tTok);
+                        return KernelStatus.InvalidHandle;
+                    }
+                }
+
+                if (!PageTables.IsUserExecutableAddress(targetTask->Pml4Physical, entryRip))
+                {
+                    IrqSpinLock.Release(vlk, vTok);
+                    IrqSpinLock.Release(tlk, tTok);
+                    return KernelStatus.InvalidArgument;
+                }
+                if (stackRsp != 0 && !PageTables.IsUserWritableAddress(targetTask->Pml4Physical, stackRsp - 8UL))
+                {
+                    IrqSpinLock.Release(vlk, vTok);
+                    IrqSpinLock.Release(tlk, tTok);
+                    return KernelStatus.InvalidArgument;
+                }
+
+                spawned = CreateThreadLocked(targetTask, entryRip, arg0, 0, 0);
+                if (spawned == null)
+                {
+                    IrqSpinLock.Release(vlk, vTok);
+                    IrqSpinLock.Release(tlk, tTok);
+                    return KernelStatus.OutOfMemory;
+                }
+                if (stackRsp != 0)
+                {
+                    spawned->Context.Rsp = stackRsp;
+                }
+
+                if (!TaskManager.TryInsertHandleLocked(
+                    caller,
+                    ObjectKind.Thread,
+                    RightsMask.AllThread,
+                    spawned->ThreadId,
+                    0,
+                    out outThreadHandle,
+                    out _))
+                {
+                    if (spawned->XsaveAreaPhys != 0)
+                    {
+                        PhysicalAllocator.FreeFrame4K(spawned->XsaveAreaPhys);
+                    }
+                    *spawned = default;
+                    if (targetTask->ThreadCount > 0)
+                    {
+                        targetTask->ThreadCount--;
+                    }
+                    IrqSpinLock.Release(vlk, vTok);
+                    IrqSpinLock.Release(tlk, tTok);
+                    return KernelStatus.OutOfMemory;
+                }
+
+                uint online = CpuLocal.OnlineCpuCount > 0 ? CpuLocal.OnlineCpuCount : 1u;
+                targetCpu = _nextSpawnCpuCursor % online;
+                _nextSpawnCpuCursor++;
+
+                IrqSpinLock.Release(vlk, vTok);
+                IrqSpinLock.Release(tlk, tTok);
+            }
+
+            Scheduler.SubmitThread(spawned, targetCpu);
+            return KernelStatus.Ok;
         }
 
         /// <summary>Saves extended x87, SSE, and AVX register state into <paramref name="thread"/> using XSAVEOPT or XSAVE.</summary>
@@ -442,6 +579,8 @@ namespace Basalt.Kernel.Tasks
             cpu->CurrentThread = 0;
             cpu->CurrentTask = 0;
             cpu->ActiveCr3 = PageTables.Pml4Physical;
+            uint faultEpId = task->SupervisorFaultEndpointId;
+            uint faultingThreadId = thread->ThreadId;
 
             if ((task->Flags & TaskFlags.FreezeOnFault) != 0)
             {
@@ -452,13 +591,52 @@ namespace Basalt.Kernel.Tasks
                 ulong token = TaskManager.NextFrozenToken();
                 task->FrozenInspectorToken = token;
                 TaskManager.LastFault.FrozenStateHandle = token;
+                if (faultEpId != 0)
+                {
+                    ChannelStore.PostFaultRecord(faultEpId, in TaskManager.LastFault, CpuNative.Rdtsc());
+                }
+                ChannelStore.NotifyThreadExited(faultingThreadId, CpuNative.Rdtsc());
                 CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.FrozenOnFault, PageTables.Pml4Physical);
                 return;
             }
 
             task->State = TaskState.Killed;
             TaskManager.DestroyTask(task);
+            if (faultEpId != 0)
+            {
+                ChannelStore.PostFaultRecord(faultEpId, in TaskManager.LastFault, CpuNative.Rdtsc());
+            }
+            ChannelStore.NotifyThreadExited(faultingThreadId, CpuNative.Rdtsc());
             CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.KilledOnFault, PageTables.Pml4Physical);
+        }
+
+        /// <summary>Populates a thread's resume <see cref="TrapFrame"/> from a Ring-3 <see cref="SyscallFrame"/> prior to yielding or blocking.</summary>
+        /// <param name="thread">Thread control block receiving the saved register snapshot.</param>
+        /// <param name="frame">Active syscall register frame.</param>
+        /// <param name="returnStatus">Default status stored in RAX when resumed.</param>
+        private static void PopulateSyscallResumeContext(ThreadControlBlock* thread, SyscallFrame* frame, KernelStatus returnStatus)
+        {
+            ulong restoredRflags = (frame->UserRflags | InitialUserRflags) & ~0x3000UL;
+            thread->Context.Rax = (ulong)(long)returnStatus;
+            thread->Context.Rcx = frame->UserRip;
+            thread->Context.Rdx = 0;
+            thread->Context.Rbx = frame->Rbx;
+            thread->Context.Rbp = frame->Rbp;
+            thread->Context.Rsi = frame->Arg1;
+            thread->Context.Rdi = frame->Arg0;
+            thread->Context.R8 = 0;
+            thread->Context.R9 = frame->Arg5;
+            thread->Context.R10 = frame->Arg3;
+            thread->Context.R11 = restoredRflags;
+            thread->Context.R12 = frame->R12;
+            thread->Context.R13 = frame->R13;
+            thread->Context.R14 = frame->R14;
+            thread->Context.R15 = frame->R15;
+            thread->Context.Rip = frame->UserRip;
+            thread->Context.Cs = (ulong)(DescriptorTables.UserCodeSelector | 3);
+            thread->Context.Rflags = restoredRflags;
+            thread->Context.Rsp = frame->UserRsp;
+            thread->Context.Ss = (ulong)(DescriptorTables.UserDataSelector | 3);
         }
 
         /// <summary>Native entry point invoked from boot_trap.S on every Ring-3 SYSCALL instruction.</summary>
@@ -492,31 +670,52 @@ namespace Basalt.Kernel.Tasks
 
             if (frame->CallId == 8UL)
             {
+                if (frame->Arg0 == ThreadExitMagic)
+                {
+                    uint exitingThreadId = thread->ThreadId;
+                    thread->State = ThreadState.Exited;
+                    ChannelStore.NotifyThreadExited(exitingThreadId, CpuNative.Rdtsc());
+                    CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Exited, PageTables.Pml4Physical);
+                    return;
+                }
                 SaveThreadXsave(thread);
-                ulong restoredRflags = (frame->UserRflags | InitialUserRflags) & ~0x3000UL;
-                thread->Context.Rax = (ulong)(long)KernelStatus.Ok;
-                thread->Context.Rcx = frame->UserRip;
-                thread->Context.Rdx = 0;
-                thread->Context.Rbx = frame->Rbx;
-                thread->Context.Rbp = frame->Rbp;
-                thread->Context.Rsi = frame->Arg1;
-                thread->Context.Rdi = frame->Arg0;
-                thread->Context.R8 = 0;
-                thread->Context.R9 = frame->Arg5;
-                thread->Context.R10 = frame->Arg3;
-                thread->Context.R11 = restoredRflags;
-                thread->Context.R12 = frame->R12;
-                thread->Context.R13 = frame->R13;
-                thread->Context.R14 = frame->R14;
-                thread->Context.R15 = frame->R15;
-                thread->Context.Rip = frame->UserRip;
-                thread->Context.Cs = (ulong)(DescriptorTables.UserCodeSelector | 3);
-                thread->Context.Rflags = restoredRflags;
-                thread->Context.Rsp = frame->UserRsp;
-                thread->Context.Ss = (ulong)(DescriptorTables.UserDataSelector | 3);
+                PopulateSyscallResumeContext(thread, frame, KernelStatus.Ok);
                 thread->State = ThreadState.Ready;
-                caller->State = TaskState.Ready;
+                if (caller->State == TaskState.Running)
+                {
+                    caller->State = TaskState.Ready;
+                }
                 CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Yielded, PageTables.Pml4Physical);
+                return;
+            }
+
+            if (frame->CallId == 9UL)
+            {
+                if (frame->Arg4 != 0UL)
+                {
+                    SaveThreadXsave(thread);
+                    PopulateSyscallResumeContext(thread, frame, KernelStatus.Ok);
+                }
+                ChannelStore.BeginWait(
+                    caller,
+                    thread->ThreadId,
+                    cpu->CpuId,
+                    frame->Arg0,
+                    frame->Arg1,
+                    (uint)frame->Arg2,
+                    (WaitMode)(uint)frame->Arg3,
+                    frame->Arg4,
+                    CpuNative.Rdtsc(),
+                    out KernelStatus waitStatus,
+                    out ulong signaledIndex,
+                    out bool shouldBlock);
+                if (shouldBlock)
+                {
+                    CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Blocked, PageTables.Pml4Physical);
+                    return;
+                }
+                frame->ReturnStatus = (long)waitStatus;
+                frame->OutValue0 = signaledIndex;
                 return;
             }
 
@@ -548,6 +747,38 @@ namespace Basalt.Kernel.Tasks
 
                 case 3:
                     frame->ReturnStatus = (long)VmoStore.Revoke(caller, frame->Arg0);
+                    return;
+
+                case 4:
+                    frame->ReturnStatus = (long)ChannelStore.CreateChannel(
+                        caller,
+                        frame->Arg0,
+                        (uint)frame->Arg1,
+                        out frame->OutValue0,
+                        out frame->OutValue1);
+                    return;
+
+                case 5:
+                    frame->ReturnStatus = (long)ChannelStore.Signal(caller, frame->Arg0, CpuNative.Rdtsc());
+                    return;
+
+                case 6:
+                    frame->ReturnStatus = (long)ChannelStore.TransferHandle(
+                        caller,
+                        frame->Arg0,
+                        frame->Arg1,
+                        CpuNative.Rdtsc(),
+                        out frame->OutValue0);
+                    return;
+
+                case 7:
+                    frame->ReturnStatus = (long)SpawnUserThread(
+                        caller,
+                        frame->Arg0,
+                        frame->Arg1,
+                        frame->Arg2,
+                        frame->Arg3,
+                        out frame->OutValue0);
                     return;
 
                 default:
