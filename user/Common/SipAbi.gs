@@ -408,7 +408,7 @@ public shared class SipAbi {
     /// @param count Number of handles in the wait set (0 to 16).
     /// @param mode WaitAny (0) or WaitAll (1).
     /// @param timeoutTscDelta Relative TSC tick timeout, 0 for poll, or NoDeadline for infinite wait.
-    /// @param signaledIndex Receives the index of the satisfied or closed handle.
+    /// @param signaledIndex Receives the zero-based satisfied handle index on Ok, or 0 on negative status.
     /// @returns Signed KernelStatus code.
     public func WaitSetWait(
         waitVmoHandle uint64,

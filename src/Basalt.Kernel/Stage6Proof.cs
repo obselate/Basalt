@@ -170,12 +170,6 @@ namespace Basalt.Kernel
             ulong tscHz = GetTscHz();
             ulong startTsc = CpuNative.Rdtsc();
             ulong timeoutTicks = tscHz * 30UL;
-            Scheduler.VerifyPreemption1kHz = false;
-            for (int i = 0; i < WorkerCount; i++)
-            {
-                Scheduler.SubmitThread(threads[i], (uint)i);
-            }
-
             uint* waitGateState = stackalloc uint[WorkerCount];
             uint* waitTrackedTid = stackalloc uint[WorkerCount];
             for (int i = 0; i < WorkerCount; i++)
@@ -186,6 +180,12 @@ namespace Basalt.Kernel
                 CpuNative.VolatileWriteU64(coords[i] + 33, 0UL);
             }
             ulong verifiedBlockedWaits = 0UL;
+
+            Scheduler.VerifyPreemption1kHz = false;
+            for (int i = 0; i < WorkerCount; i++)
+            {
+                Scheduler.SubmitThread(threads[i], (uint)i);
+            }
 
             while ((CpuNative.Rdtsc() - startTsc) < timeoutTicks)
             {
@@ -1011,8 +1011,8 @@ namespace Basalt.Kernel
                 TaskManager.DestroyTask(picoTask);
             }
 
-            ulong* callProfile = stackalloc ulong[21];
-            for (int m = 0; m < 21; m++)
+            ulong* callProfile = stackalloc ulong[24];
+            for (int m = 0; m < 24; m++)
             {
                 callProfile[m] = 0UL;
             }
@@ -1047,7 +1047,7 @@ namespace Basalt.Kernel
                         if (CpuNative.VolatileReadU64(profCoord + 4) == 1UL)
                         {
                             profileOk = true;
-                            for (int m = 0; m < 21; m++)
+                            for (int m = 0; m < 24; m++)
                             {
                                 callProfile[m] = CpuNative.VolatileReadU64(profCoord + 5 + m);
                                 if (callProfile[m] == 0UL)
@@ -1096,12 +1096,15 @@ namespace Basalt.Kernel
             Telemetry.FieldDec("c7_thread_spawn", callProfile[12]);
             Telemetry.FieldDec("c8_thread_yield", callProfile[13]);
             Telemetry.FieldDec("c9_wait_poll", callProfile[14]);
-            Telemetry.FieldDec("c10_task_create", callProfile[15]);
-            Telemetry.FieldDec("c11_pico_reg", callProfile[16]);
-            Telemetry.FieldDec("c12_iommu_bind", callProfile[17]);
-            Telemetry.FieldDec("c12_iommu_unbind", callProfile[18]);
-            Telemetry.FieldDec("c13_mmio_bar", callProfile[19]);
-            Telemetry.FieldDec("c14_irq_bind", callProfile[20]);
+            Telemetry.FieldDec("c9_poll_ready", callProfile[15]);
+            Telemetry.FieldDec("c10_task_create", callProfile[16]);
+            Telemetry.FieldDec("c11_pico_reg", callProfile[17]);
+            Telemetry.FieldDec("c12_iommu_bind", callProfile[18]);
+            Telemetry.FieldDec("c12_bind_reuse", callProfile[19]);
+            Telemetry.FieldDec("c12_unbind_iotlb", callProfile[20]);
+            Telemetry.FieldDec("c12_iommu_unbind", callProfile[21]);
+            Telemetry.FieldDec("c13_mmio_bar", callProfile[22]);
+            Telemetry.FieldDec("c14_irq_bind", callProfile[23]);
             Telemetry.FieldDec("ipc_hop", ipcCycles);
             Telemetry.FieldDec("pico_bounce", picoCycles);
             Telemetry.FieldDec("leaked", leaked);
