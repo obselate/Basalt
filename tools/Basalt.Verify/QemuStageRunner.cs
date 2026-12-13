@@ -87,7 +87,7 @@ namespace Basalt.Verify
                 "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
                 "-drive", $"if=pflash,format=raw,file={ovmfVarsDst}",
                 "-drive", $"if=none,id=esp,format=raw,file={espImg}",
-                "-device", "ide-hd,drive=esp,bootindex=1",
+                "-device", "virtio-blk-pci,drive=esp,bootindex=1",
                 "-serial", $"file:{serialLog}",
                 "-boot", "strict=on",
                 "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"
@@ -106,6 +106,7 @@ namespace Basalt.Verify
             var psi = new ProcessStartInfo("qemu-system-x86_64")
             {
                 WorkingDirectory = repoRoot,
+                RedirectStandardInput = true,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false
@@ -116,6 +117,7 @@ namespace Basalt.Verify
             }
 
             using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start qemu-system-x86_64");
+            proc.StandardInput.Close();
             var stderrBuf = new StringBuilder();
             proc.OutputDataReceived += (_, _) => { };
             proc.ErrorDataReceived += (_, e) => { if (e.Data is not null) stderrBuf.AppendLine(e.Data); };

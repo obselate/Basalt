@@ -154,22 +154,21 @@ namespace Basalt.ImageBuilder
         {
             File.WriteAllText(bootCfgPath, bootCfgText.EndsWith('\n') ? bootCfgText : bootCfgText + "\n", Encoding.ASCII);
 
-            if (File.Exists(espImg))
-            {
-                File.Delete(espImg);
-            }
+            GptDiskFormatter.InitializeEspDisk(espImg);
+            string espPart = $"{espImg}@@1M";
 
-            using (var fs = new FileStream(espImg, FileMode.CreateNew, FileAccess.Write))
-            {
-                fs.SetLength(64L * 1024L * 1024L);
-            }
-
-            RunProcess("mformat", ["-i", espImg, "-F", "::"], repoRoot);
-            RunProcess("mmd", ["-i", espImg, "::/EFI"], repoRoot);
-            RunProcess("mmd", ["-i", espImg, "::/EFI/BOOT"], repoRoot);
-            RunProcess("mmd", ["-i", espImg, "::/EFI/BASALT"], repoRoot);
-            RunProcess("mcopy", ["-i", espImg, bootEfi, "::/EFI/BOOT/BOOTX64.EFI"], repoRoot);
-            RunProcess("mcopy", ["-i", espImg, bootCfgPath, "::/EFI/BASALT/BOOT.CFG"], repoRoot);
+            RunProcess("mformat", [
+                "-i", espPart,
+                "-T", GptDiskFormatter.EspSectorCount.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                "-h", "64",
+                "-s", "32",
+                "-F", "::"
+            ], repoRoot);
+            RunProcess("mmd", ["-i", espPart, "::/EFI"], repoRoot);
+            RunProcess("mmd", ["-i", espPart, "::/EFI/BOOT"], repoRoot);
+            RunProcess("mmd", ["-i", espPart, "::/EFI/BASALT"], repoRoot);
+            RunProcess("mcopy", ["-i", espPart, bootEfi, "::/EFI/BOOT/BOOTX64.EFI"], repoRoot);
+            RunProcess("mcopy", ["-i", espPart, bootCfgPath, "::/EFI/BASALT/BOOT.CFG"], repoRoot);
 
             long efiSize = new FileInfo(bootEfi).Length;
             string verb = repackCfgOnly ? "Repacked" : "Built";

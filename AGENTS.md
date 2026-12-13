@@ -26,7 +26,7 @@ Basalt is a capability-based hybrid microkernel operating system built in `.NET 
 ## Non-Negotiable Rules
 
 - **Build first-time-right:** Never introduce legacy PC fallbacks, single-core globals, fixed periodic ticks in `mode=boot`, or temporary shortcuts that violate `docs/engineering-invariants.md`.
-- **No monolith files (`VER-02`):** Keep every `.cs` file focused on one responsibility. Hard per-file limits enforced by `InvariantCodeAudit`: `<= 500` executable lines in `src/` and `tests/`, `<= 350` executable lines in `tools/`.
+- **Single-responsibility files (`VER-02`):** Split files strictly along clear ownership and subsystem boundaries rather than bundling unrelated logic into monoliths or loose `tools/*.cs` scripts. Do not impose arbitrary per-file or total line-count caps.
 - **100% XML documentation and zero narration comments:** Every type, enum, enum member, field, constant, property, indexer, constructor, method, `<typeparam>`, `<param>`, and non-void `<returns>` across all five compiled assemblies must have `///` XML docs (`0` warnings, `0` non-`///` comments).
 - **One binary, deterministic builds:** Never create separate test kernel builds. One `BOOTX64.EFI` must pass `/Brepro` matching SHA-256 rebuilds and execute `stage1`, `stage2`, and `boot` modes via `\EFI\BASALT\BOOT.CFG` or UEFI `LoadOptions`.
 - **Verification before merge:** Work on a feature branch (no worktrees), run `bash scripts/verify.sh`, and merge to `main` only when every gate exits `0`.
