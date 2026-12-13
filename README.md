@@ -14,10 +14,11 @@ Basalt is a capability-based hybrid microkernel operating system built in .NET 1
 bash scripts/verify.sh
 ```
 
-Or invoke the single-file `.NET 11` verifier directly:
+Or invoke a specific stage with the single-file `.NET 11` verifier:
 
 ```sh
 dotnet run --file tools/verify.cs -- stage1
+dotnet run --file tools/verify.cs -- stage2
 ```
 
 ## Links

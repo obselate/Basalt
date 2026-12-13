@@ -17,4 +17,4 @@ if errors:
 print("[VERIFY] Docs lint ok")
 EOF
 
-dotnet run --file tools/verify.cs -- stage1
+dotnet run --file tools/verify.cs -- stage2

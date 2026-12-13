@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Basalt.Kernel.Tasks;
 
 namespace Basalt.Kernel.Arch.X86_64
 {
@@ -43,6 +44,9 @@ namespace Basalt.Kernel.Arch.X86_64
         [DllImport("boot_trap", EntryPoint = "AsmReadRsp")]
         internal static extern ulong ReadRsp();
 
+        [DllImport("boot_trap", EntryPoint = "AsmInvlpg")]
+        internal static extern void Invlpg(ulong vaddr);
+
         [DllImport("boot_trap", EntryPoint = "AsmLoadGdtAndSegments")]
         internal static extern void LoadGdtAndSegments(void* gdtr, ushort codeSel, ushort dataSel, ushort tssSel);
 
@@ -66,6 +70,45 @@ namespace Basalt.Kernel.Arch.X86_64
 
         [DllImport("boot_trap", EntryPoint = "AsmGetGpResumeRip")]
         internal static extern ulong GetGpResumeRip();
+
+        [DllImport("boot_trap", EntryPoint = "AsmSetSyscallStackTop")]
+        internal static extern void SetSyscallStackTop(ulong top);
+
+        [DllImport("boot_trap", EntryPoint = "AsmGetSyscallEntryAddr")]
+        internal static extern ulong GetSyscallEntryAddr();
+
+        [DllImport("boot_trap", EntryPoint = "AsmGetCapTrampolineStart")]
+        internal static extern ulong GetCapTrampolineStart();
+
+        [DllImport("boot_trap", EntryPoint = "AsmGetCapTrampolineEnd")]
+        internal static extern ulong GetCapTrampolineEnd();
+
+        [DllImport("boot_trap", EntryPoint = "AsmEnterRing3")]
+        internal static extern int EnterRing3(TaskContext* context, ulong taskCr3);
+
+        [DllImport("boot_trap", EntryPoint = "AsmReturnToKernelRunner")]
+        internal static extern void ReturnToKernelRunner(int outcome, ulong kernelCr3);
+
+        [DllImport("boot_trap", EntryPoint = "AsmGetTaskAPayloadStart")]
+        internal static extern ulong GetTaskAPayloadStart();
+
+        [DllImport("boot_trap", EntryPoint = "AsmGetTaskAPayloadEnd")]
+        internal static extern ulong GetTaskAPayloadEnd();
+
+        [DllImport("boot_trap", EntryPoint = "AsmGetTaskBWritePayloadStart")]
+        internal static extern ulong GetTaskBWritePayloadStart();
+
+        [DllImport("boot_trap", EntryPoint = "AsmGetTaskBWritePayloadEnd")]
+        internal static extern ulong GetTaskBWritePayloadEnd();
+
+        [DllImport("boot_trap", EntryPoint = "AsmGetTaskBRevokePayloadStart")]
+        internal static extern ulong GetTaskBRevokePayloadStart();
+
+        [DllImport("boot_trap", EntryPoint = "AsmGetTaskBRevokePayloadEnd")]
+        internal static extern ulong GetTaskBRevokePayloadEnd();
+
+        [DllImport("boot_trap", EntryPoint = "AsmGetTaskBRevokeFaultOffset")]
+        internal static extern ulong GetTaskBRevokeFaultOffset();
 
         [DllImport("boot_trap", EntryPoint = "AsmQemuExit")]
         internal static extern void QemuExit(byte code);

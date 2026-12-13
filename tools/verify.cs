@@ -4,8 +4,8 @@ using System.Diagnostics;
 using System.IO;
 using System.Text;
 
-string stage = args.Length > 0 ? args[0].ToLowerInvariant() : "stage1";
-if (stage != "stage1")
+string stage = args.Length > 0 ? args[0].ToLowerInvariant() : "stage2";
+if (stage != "stage1" && stage != "stage2")
 {
     Console.Error.WriteLine($"Unsupported verification stage: {stage}");
     return 1;
@@ -17,6 +17,7 @@ string espImg = Path.Combine(repoRoot, "artifacts", "basalt-esp.img");
 string ovmfCode = "/usr/share/edk2/x64/OVMF_CODE.4m.fd";
 string ovmfVarsSrc = "/usr/share/edk2/x64/OVMF_VARS.4m.fd";
 string ovmfVarsDst = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.4m.fd");
+string serialLog = Path.Combine(repoRoot, "artifacts", "serial.log");
 
 RunChecked("dotnet", ["run", "--file", Path.Combine(repoRoot, "tools", "mkimage.cs")], repoRoot);
 
@@ -25,24 +26,29 @@ VerifyRing0LineBudget(Path.Combine(repoRoot, "src"), 5500);
 
 if (!File.Exists(ovmfCode) || !File.Exists(ovmfVarsSrc))
 {
-    Console.Error.WriteLine($"Missing OVMF firmware files under /usr/share/edk2/x64");
+    Console.Error.WriteLine("Missing OVMF firmware files under /usr/share/edk2/x64");
     return 1;
 }
 
 File.Copy(ovmfVarsSrc, ovmfVarsDst, overwrite: true);
+if (File.Exists(serialLog))
+{
+    File.Delete(serialLog);
+}
 
 bool useKvm = CanAccessKvm();
 var qemuArgs = new List<string>
 {
     "-nodefaults",
     "-nographic",
+    "-monitor", "none",
     "-no-reboot",
     "-machine", "q35",
     "-m", "512M",
     "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
     "-drive", $"if=pflash,format=raw,file={ovmfVarsDst}",
     "-drive", $"format=raw,file={espImg}",
-    "-serial", "stdio",
+    "-serial", $"file:{serialLog}",
     "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"
 };
 
@@ -55,7 +61,7 @@ else
     qemuArgs.AddRange(["-accel", "tcg", "-cpu", "max"]);
 }
 
-Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) for Stage 1...");
+Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) for {stage}...");
 var psi = new ProcessStartInfo("qemu-system-x86_64")
 {
     WorkingDirectory = repoRoot,
@@ -69,24 +75,24 @@ foreach (string a in qemuArgs)
 }
 
 using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start qemu-system-x86_64");
-var stdoutBuf = new StringBuilder();
 var stderrBuf = new StringBuilder();
-proc.OutputDataReceived += (_, e) => { if (e.Data is not null) stdoutBuf.AppendLine(e.Data); };
 proc.ErrorDataReceived += (_, e) => { if (e.Data is not null) stderrBuf.AppendLine(e.Data); };
-proc.BeginOutputReadLine();
 proc.BeginErrorReadLine();
 
 if (!proc.WaitForExit(20000))
 {
     proc.Kill(entireProcessTree: true);
-    Console.Error.WriteLine("[FAIL] QEMU Stage 1 timed out after 20s");
-    Console.Error.WriteLine(stdoutBuf.ToString());
+    Console.Error.WriteLine($"[FAIL] QEMU {stage} timed out after 20s");
+    if (File.Exists(serialLog))
+    {
+        Console.Error.WriteLine(File.ReadAllText(serialLog));
+    }
     Console.Error.WriteLine(stderrBuf.ToString());
     return 1;
 }
 
 proc.WaitForExit();
-string serialOutput = stdoutBuf.ToString();
+string serialOutput = File.Exists(serialLog) ? File.ReadAllText(serialLog) : string.Empty;
 Console.WriteLine(serialOutput);
 
 if (stderrBuf.Length > 0)
@@ -94,23 +100,37 @@ if (stderrBuf.Length > 0)
     Console.Error.WriteLine(stderrBuf.ToString());
 }
 
-string[] requiredMarkers =
-[
+var requiredMarkers = new List<string>
+{
     "[BASALT] CPUID floor verified",
     "[BASALT] ACPI 2.0+ RSDP verified",
     "[BASALT] ExitBootServices complete",
     "[BASALT] GDT/TSS/IDT active",
+    "[BASALT] Physical allocator active",
     "[BASALT] PML4 W^X verified (0 RWX pages",
     "[BASALT] Self-test #PF caught (vec=14",
     "[BASALT] Self-test #GP caught (vec=13",
     "[PASS] STAGE1"
-];
+};
+
+if (stage == "stage2")
+{
+    requiredMarkers.AddRange([
+        "[BASALT] 2MiB frame alloc/free verified",
+        "[BASALT] Ring-3 Task A VMO write + W^X/attenuation/trampoline checks ok",
+        "[BASALT] Ring-3 Task B1 zero-copy read + RO write #PF -> KillAndNotify",
+        "[BASALT] Ring-3 Task B2 post-VmoRevoke read #PF -> KillAndNotify",
+        "[BASALT] Ring-3 Task B3 FreezeOnFault suspended at rip=",
+        "[BASALT] Stage 2 frame accounting exact (leaked=0)",
+        "[PASS] STAGE2"
+    ]);
+}
 
 foreach (string marker in requiredMarkers)
 {
     if (!serialOutput.Contains(marker, StringComparison.Ordinal))
     {
-        Console.Error.WriteLine($"[FAIL] Missing required Stage 1 marker: {marker}");
+        Console.Error.WriteLine($"[FAIL] Missing required {stage} marker: {marker}");
         return 1;
     }
 }
@@ -121,7 +141,7 @@ if (proc.ExitCode != 33)
     return 1;
 }
 
-Console.WriteLine("[VERIFY] Stage 1 passed all checks");
+Console.WriteLine($"[VERIFY] {stage} passed all checks");
 return 0;
 
 static bool CanAccessKvm()
