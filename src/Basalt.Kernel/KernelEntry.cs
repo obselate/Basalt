@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Audit;
 using Basalt.Kernel.Memory;
+using Basalt.Kernel.Sched;
 using Basalt.Kernel.Tasks;
 using Basalt.Kernel.Uefi;
 
@@ -15,7 +16,7 @@ namespace Basalt.Kernel
         internal fixed byte Bytes[65536];
     }
 
-    /// <summary>Implements the UEFI EfiMain entry point, higher-half kernel pivot, Stage 1 bring-up, and runtime mode dispatch.</summary>
+    /// <summary>Implements the UEFI EfiMain entry point, higher-half pivot, Stage 1 and SMP bring-up, and runtime mode dispatch.</summary>
     internal static unsafe class KernelEntry
     {
         /// <summary>Static memory map capture buffer.</summary>
@@ -23,6 +24,12 @@ namespace Basalt.Kernel
 
         /// <summary>Parsed boot configuration preserved across the permanent higher-half stack pivot.</summary>
         private static BootConfig _bootConfig;
+
+        /// <summary>Captured UEFI memory map valid byte length preserved for SMP low-memory trampoline selection.</summary>
+        private static nuint _savedMapSize;
+
+        /// <summary>Captured UEFI memory descriptor stride preserved for SMP low-memory trampoline selection.</summary>
+        private static nuint _savedDescSize;
 
         /// <summary>Retries GetMemoryMap and ExitBootServices until firmware relinquishes platform ownership.</summary>
         /// <param name="imageHandle">UEFI image handle passed to EfiMain.</param>
@@ -167,6 +174,9 @@ namespace Basalt.Kernel
                 CpuNative.QemuExit(0x21);
             }
 
+            _savedMapSize = mapSize;
+            _savedDescSize = descSize;
+
             Telemetry.Begin("stage1", "exit_boot_services", "pass");
             Telemetry.FieldDec("map_bytes", mapSize);
             Telemetry.FieldDec("desc_bytes", descSize);
@@ -263,9 +273,35 @@ namespace Basalt.Kernel
                 return;
             }
 
+            fixed (MemoryMapBuffer64KiB* mapStorage = &MemoryMap)
+            {
+                if (!SmpBoot.InitializeSmp(mapStorage->Bytes, _savedMapSize, _savedDescSize))
+                {
+                    GopConsole.FillBanner(0x00CC2222u, 32);
+                    CpuNative.QemuExit(0x21);
+                }
+            }
+            Scheduler.Initialize();
+
             if (config.Mode == BootMode.Boot)
             {
                 TaskManager.Initialize();
+                if (!Scheduler.VerifyIdleZeroTicks(10_000UL, out uint bootIdleIrqs))
+                {
+                    Telemetry.Begin("boot", "tickless_idle", "fail");
+                    Telemetry.FieldDec("cpus", CpuLocal.OnlineCpuCount);
+                    Telemetry.FieldDec("timer_irqs", bootIdleIrqs);
+                    Telemetry.End();
+                    SerialCom1.WriteLine("[FAIL] Boot mode tickless idle check saw periodic timer IRQs");
+                    GopConsole.FillBanner(0x00CC2222u, 32);
+                    CpuNative.QemuExit(0x21);
+                }
+
+                Telemetry.Begin("boot", "tickless_idle", "pass");
+                Telemetry.FieldDec("cpus", CpuLocal.OnlineCpuCount);
+                Telemetry.FieldDec("timer_irqs", bootIdleIrqs);
+                Telemetry.End();
+
                 AuditReport bootAudit = KernelAudit.VerifyAll();
                 Telemetry.EmitAudit("boot", "audit", in bootAudit);
                 if (!bootAudit.Passed)
@@ -289,6 +325,31 @@ namespace Basalt.Kernel
                 {
                     CpuNative.HaltLoop();
                 }
+                return;
+            }
+
+            if (config.Mode == BootMode.Verify && config.Stage == 3)
+            {
+                if (!Stage3AProof.Run(config.Seed))
+                {
+                    GopConsole.FillBanner(0x00CC2222u, 32);
+                    CpuNative.QemuExit(0x21);
+                }
+
+                AuditReport stage3aAudit = KernelAudit.VerifyAll();
+                Telemetry.EmitAudit("stage3a", "audit", in stage3aAudit);
+                if (!stage3aAudit.Passed)
+                {
+                    SerialCom1.WriteLine("[FAIL] Stage 3A final double-entry kernel audit failed");
+                    GopConsole.FillBanner(0x00CC2222u, 32);
+                    CpuNative.QemuExit(0x21);
+                }
+
+                GopConsole.FillBanner(0x0022AA44u, 32);
+                Telemetry.Begin("stage3a", "complete", "pass");
+                Telemetry.End();
+                SerialCom1.WriteLine("[PASS] STAGE3A");
+                CpuNative.QemuExit(0x10);
                 return;
             }
 

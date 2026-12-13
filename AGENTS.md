@@ -16,8 +16,8 @@ Basalt is a capability-based hybrid microkernel operating system built in `.NET 
 | Path | Responsibility |
 |---|---|
 | `src/Basalt.ZeroCore/` | Minimal `<NoStdLib>true</NoStdLib>` core library for zero-GC Ring-0 `C# 15` |
-| `src/Basalt.Kernel/` | Ring-0 `x86_64` capability microkernel (`Uefi/`, `Arch/x86_64/`, `Platform/`, `Sync/`, `Capabilities/`, `Memory/`, `Tasks/`, `Audit/`) |
-| `tests/Basalt.Kernel.Tests/` | Dual-target Linux host unit tests (8 suites including 8-thread parallel spinlock stress, `PeImageLoader`, and a 50,000-step deterministic seeded fuzzer over pure Ring-0 modules with zero `#if`) |
+| `src/Basalt.Kernel/` | Ring-0 `x86_64` capability microkernel (`Uefi/`, `Arch/x86_64/`, `Platform/`, `Sync/`, `Capabilities/`, `Memory/`, `Tasks/`, `Sched/`, `Audit/`) |
+| `tests/Basalt.Kernel.Tests/` | Dual-target Linux host unit tests (10 suites including `AcpiMadt`, `TicklessPolicy`, `PeImageLoader`, 8-thread parallel spinlock stress, and a 50,000-step deterministic seeded fuzzer over pure Ring-0 modules with zero `#if`) |
 | `tools/Basalt.ImageBuilder/` | Modular `.NET 11` build tool driving `ilc 11.0.0`, `clang`, `lld-link /Brepro`, and FAT32 UEFI ESP packing |
 | `tools/Basalt.Verify/` | Modular `.NET 11` verification suite (`PeImageAudit`, `XmlDocCoverageAudit`, `SourceHygieneAudit`, `InvariantCodeAudit`, `TelemetryParser`, `QemuStageRunner`) |
 | `scripts/verify.sh` | Top-level entry script running documentation lint and the full `Basalt.Verify` pipeline |
@@ -28,7 +28,7 @@ Basalt is a capability-based hybrid microkernel operating system built in `.NET 
 - **Build first-time-right:** Never introduce legacy PC fallbacks, single-core globals, fixed periodic ticks in `mode=boot`, or temporary shortcuts that violate `docs/engineering-invariants.md`.
 - **Single-responsibility files (`VER-02`):** Split files strictly along clear ownership and subsystem boundaries rather than bundling unrelated logic into monoliths or loose `tools/*.cs` scripts. Do not impose arbitrary per-file or total line-count caps.
 - **100% XML documentation and zero narration comments:** Every type, enum, enum member, field, constant, property, indexer, constructor, method, `<typeparam>`, `<param>`, and non-void `<returns>` across all five compiled assemblies must have `///` XML docs (`0` warnings, `0` non-`///` comments).
-- **One binary, deterministic builds:** Never create separate test kernel builds. One `BOOTX64.EFI` must pass `/Brepro` matching SHA-256 rebuilds and execute `stage1`, `stage2`, and `boot` modes via `\EFI\BASALT\BOOT.CFG` or UEFI `LoadOptions`.
+- **One binary, deterministic builds:** Never create separate test kernel builds. One `BOOTX64.EFI` must pass `/Brepro` matching SHA-256 rebuilds and execute `stage1`, `stage2`, `stage3a`, and `boot` modes via `\EFI\BASALT\BOOT.CFG` or UEFI `LoadOptions`.
 - **Verification before merge:** Work on a feature branch (no worktrees), run `bash scripts/verify.sh`, and merge to `main` only when every gate exits `0`.
 - **Markdown and XML doc style:** Use direct technical prose with zero em-dashes, en-dashes, semicolons, dollar signs, emojis, or overused reproducibility clichés.
 
@@ -38,6 +38,7 @@ Basalt is a capability-based hybrid microkernel operating system built in `.NET 
 bash scripts/verify.sh
 dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- stage1
 dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- stage2 --seed 0x123456789ABCDEF0
+dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- stage3a
 dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- boot
 dotnet run --project tests/Basalt.Kernel.Tests/Basalt.Kernel.Tests.csproj -c Release
 ```

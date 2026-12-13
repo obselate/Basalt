@@ -9,14 +9,17 @@ namespace Basalt.Kernel.Sync
         /// <summary>Outermost lock protecting task, thread, and capability handle tables.</summary>
         TaskTable = 1,
 
-        /// <summary>Second-rank lock protecting VMO descriptors, mappings, derived handles, and user page tables.</summary>
-        VmoTable = 2,
+        /// <summary>Second-rank lock protecting per-CPU scheduler runqueues.</summary>
+        Scheduler = 2,
 
-        /// <summary>Third-rank lock protecting physical frame bitmap allocations and frees.</summary>
-        PhysicalAllocator = 3,
+        /// <summary>Third-rank lock protecting VMO descriptors, mappings, derived handles, and user page tables.</summary>
+        VmoTable = 3,
+
+        /// <summary>Fourth-rank lock protecting physical frame bitmap allocations and frees.</summary>
+        PhysicalAllocator = 4,
 
         /// <summary>Innermost lock serializing diagnostic COM1 and @EVENT line output.</summary>
-        SerialTelemetry = 4
+        SerialTelemetry = 5
     }
 
     /// <summary>Represents a zero-initializable fair FIFO ticket spinlock residing in .bss with zero on-disk image bloat.</summary>
@@ -50,7 +53,7 @@ namespace Basalt.Kernel.Sync
         internal uint Pad2;
     }
 
-    /// <summary>Provides IRQ-saving FIFO ticket spinlock acquisition with runtime lock-order verification.</summary>
+    /// <summary>Provides IRQ-saving FIFO ticket spinlock acquisition with runtime lock-order verification and IPI shootdown polling.</summary>
     internal static unsafe class IrqSpinLock
     {
         /// <summary>Disables local interrupts, verifies strict <paramref name="rank"/> ordering, and acquires <paramref name="lockObj"/>.</summary>
@@ -72,6 +75,7 @@ namespace Basalt.Kernel.Sync
             uint myTicket = KernelPlatform.AtomicFetchAddU32(&lockObj->NextTicket, 1u);
             while (KernelPlatform.AtomicLoadAcquireU32(&lockObj->NowServing) != myTicket)
             {
+                KernelPlatform.PollIpiWhileSpinning();
                 KernelPlatform.SpinPause();
             }
 

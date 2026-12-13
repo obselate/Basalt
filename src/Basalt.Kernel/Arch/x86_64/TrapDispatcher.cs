@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Basalt.Kernel.Sched;
 using Basalt.Kernel.Tasks;
 
 namespace Basalt.Kernel.Arch.X86_64
@@ -74,7 +75,7 @@ namespace Basalt.Kernel.Arch.X86_64
         internal ulong Ss;
     }
 
-    /// <summary>Dispatches hardware exceptions and external interrupts from IDT stubs to thread handling or Ring-0 self-tests.</summary>
+    /// <summary>Dispatches hardware exceptions, Local APIC timer interrupts, and SMP IPIs from IDT stubs.</summary>
     internal static unsafe class TrapDispatcher
     {
         /// <summary>Armed exception vector expected by a Ring-0 boot self-test, or 0 when disarmed.</summary>
@@ -95,7 +96,7 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>CR2 linear address captured when the self-test fault was a #PF (vector 14).</summary>
         internal static ulong CapturedCr2;
 
-        /// <summary>Total count of non-exception external interrupt vectors (>= 32) observed safely without killing tasks.</summary>
+        /// <summary>Total count of spurious or unclassified external interrupt vectors (&gt;= 32) safely ignored.</summary>
         internal static ulong ExternalInterruptCount;
 
         /// <summary>Arms a one-shot Ring-0 self-test fault trap that redirects execution to <paramref name="resumeRip"/>.</summary>
@@ -116,6 +117,45 @@ namespace Basalt.Kernel.Arch.X86_64
         [UnmanagedCallersOnly(EntryPoint = "BasaltTrapDispatch")]
         internal static void Dispatch(TrapFrame* frame)
         {
+            if (frame->Vector == LocalApic.VectorTlbShootdown)
+            {
+                TlbShootdown.HandleIpi();
+                LocalApic.SendEoi();
+                return;
+            }
+
+            if (frame->Vector == LocalApic.VectorTimer)
+            {
+                bool fromRing3 = (frame->Cs & 3UL) == 3UL;
+                Scheduler.OnTimerInterrupt(fromRing3);
+                LocalApic.SendEoi();
+                if (fromRing3)
+                {
+                    ThreadManager.PreemptFromInterrupt(frame);
+                }
+                return;
+            }
+
+            if (frame->Vector == LocalApic.VectorReschedule)
+            {
+                if (CpuLocal.IsInitialized)
+                {
+                    CpuLocal.Current()->RescheduleIpiCount++;
+                }
+                LocalApic.SendEoi();
+                if ((frame->Cs & 3UL) == 3UL && Scheduler.ShouldPreemptCurrentOnReschedule())
+                {
+                    ThreadManager.PreemptFromInterrupt(frame);
+                }
+                return;
+            }
+
+            if (frame->Vector == LocalApic.VectorSpurious)
+            {
+                ExternalInterruptCount++;
+                return;
+            }
+
             if (frame->Vector >= 32UL)
             {
                 ExternalInterruptCount++;

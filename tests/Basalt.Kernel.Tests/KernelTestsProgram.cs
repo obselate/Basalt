@@ -9,8 +9,10 @@ using Basalt.Kernel.Audit;
 using Basalt.Kernel.Capabilities;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
+using Basalt.Kernel.Sched;
 using Basalt.Kernel.Sync;
 using Basalt.Kernel.Tasks;
+using Basalt.Kernel.Uefi;
 
 namespace Basalt.Kernel.Tests
 {
@@ -58,11 +60,13 @@ namespace Basalt.Kernel.Tests
                 TestPageTablesWxAndSupervisorBoundary();
                 TestVmoCapabilityLifecycle();
                 TestPeImageLoaderAndNullGuard();
+                TestAcpiMadtParser();
+                TestTicklessSchedulerPolicy();
                 TestParallelSpinLocksAndAllocator();
                 TestSeededFuzz(seed, fuzzOps);
 
                 sw.Stop();
-                Console.WriteLine($"[HOST-TEST] All 8 suites passed (fuzz_ops={fuzzOps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, elapsed={sw.ElapsedMilliseconds}ms)");
+                Console.WriteLine($"[HOST-TEST] All 10 suites passed (fuzz_ops={fuzzOps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, elapsed={sw.ElapsedMilliseconds}ms)");
                 return 0;
             }
             catch (Exception ex)
@@ -414,6 +418,148 @@ namespace Basalt.Kernel.Tests
                 *(ushort*)(p + 0x400A) = 0;
             }
             return pe;
+        }
+
+        /// <summary>Verifies ACPI 2.0+ RSDP, XSDT, MADT (Type 0, Type 5, Type 9, disabled CPUs, checksums), and FADT PM Timer parsing.</summary>
+        private static void TestAcpiMadtParser()
+        {
+            ResetKernelWorld();
+
+            const ulong RsdpPhys = 0x0010_0000UL;
+            const ulong XsdtPhys = 0x0010_1000UL;
+            const ulong MadtPhys = 0x0010_2000UL;
+            const ulong FadtPhys = 0x0010_3000UL;
+
+            byte* rsdp = (byte*)KernelPlatform.PhysToVirt(RsdpPhys);
+            byte* xsdt = (byte*)KernelPlatform.PhysToVirt(XsdtPhys);
+            byte* madt = (byte*)KernelPlatform.PhysToVirt(MadtPhys);
+            byte* fadt = (byte*)KernelPlatform.PhysToVirt(FadtPhys);
+
+            *(uint*)(madt + 0) = AcpiMadt.MadtSignature;
+            uint madtLen = 44u + 8u + 8u + 8u + 12u + 16u;
+            *(uint*)(madt + 4) = madtLen;
+            madt[8] = 4;
+            *(uint*)(madt + 36) = 0xFEE0_0000u;
+
+            uint off = 44u;
+            madt[off + 0] = 0;
+            madt[off + 1] = 8;
+            madt[off + 2] = 0;
+            madt[off + 3] = 0;
+            *(uint*)(madt + off + 4) = 1u;
+            off += 8u;
+
+            madt[off + 0] = 0;
+            madt[off + 1] = 8;
+            madt[off + 2] = 1;
+            madt[off + 3] = 2;
+            *(uint*)(madt + off + 4) = 1u;
+            off += 8u;
+
+            madt[off + 0] = 0;
+            madt[off + 1] = 8;
+            madt[off + 2] = 2;
+            madt[off + 3] = 99;
+            *(uint*)(madt + off + 4) = 0u;
+            off += 8u;
+
+            madt[off + 0] = 5;
+            madt[off + 1] = 12;
+            *(ulong*)(madt + off + 4) = 0x0000_0001_FEE0_0000UL;
+            off += 12u;
+
+            madt[off + 0] = 9;
+            madt[off + 1] = 16;
+            *(uint*)(madt + off + 4) = 0x104u;
+            *(uint*)(madt + off + 8) = 1u;
+            SetAcpiChecksum(madt, madtLen, 9u);
+
+            *(uint*)(fadt + 0) = AcpiMadt.FadtSignature;
+            *(uint*)(fadt + 4) = 244u;
+            fadt[8] = 6;
+            *(uint*)(fadt + 76) = 0x608u;
+            *(uint*)(fadt + 112) = 1u << 8;
+            fadt[208] = 1;
+            *(ulong*)(fadt + 212) = 0x608UL;
+            SetAcpiChecksum(fadt, 244u, 9u);
+
+            *(uint*)(xsdt + 0) = AcpiMadt.XsdtSignature;
+            *(uint*)(xsdt + 4) = 36u + 16u;
+            xsdt[8] = 1;
+            *(ulong*)(xsdt + 36) = MadtPhys;
+            *(ulong*)(xsdt + 44) = FadtPhys;
+            SetAcpiChecksum(xsdt, 52u, 9u);
+
+            *(ulong*)(rsdp + 0) = AcpiMadt.RsdpSignature;
+            rsdp[15] = 2;
+            *(uint*)(rsdp + 20) = 36u;
+            *(ulong*)(rsdp + 24) = XsdtPhys;
+            SetAcpiChecksum(rsdp, 20u, 8u);
+            SetAcpiChecksum(rsdp, 36u, 32u);
+
+            Assert(AcpiMadt.ParseFromRsdp(RsdpPhys, 0u), "AcpiMadt.ParseFromRsdp failed on valid synthetic tables");
+            Assert(AcpiMadt.DiscoveredCpuCount == 3u, $"Expected 3 enabled CPUs, got {AcpiMadt.DiscoveredCpuCount}");
+            Assert(AcpiMadt.GetApicId(0u) == 0u && AcpiMadt.GetApicId(1u) == 2u && AcpiMadt.GetApicId(2u) == 0x104u, "Unexpected parsed APIC IDs");
+            Assert(AcpiMadt.LocalApicPhysAddr == 0x0000_0001_FEE0_0000UL, "Type 5 64-bit LAPIC override not applied");
+            Assert(AcpiMadt.HasX2ApicEntries, "Expected HasX2ApicEntries=true");
+            Assert(AcpiMadt.PmTimerPort == 0x608 && AcpiMadt.PmTimerIs32Bit, "Expected FADT PM Timer 0x608 (32-bit)");
+
+            madt[10] ^= 0xFF;
+            Assert(!AcpiMadt.ParseFromRsdp(RsdpPhys, 0u), "Corrupted MADT checksum must fail parsing");
+        }
+
+        /// <summary>Computes and writes the ACPI checksum byte at <paramref name="checksumOffset"/> so the byte sum equals zero.</summary>
+        /// <param name="table">Pointer to the ACPI structure.</param>
+        /// <param name="length">Byte length covered by the checksum.</param>
+        /// <param name="checksumOffset">Byte offset of the checksum field.</param>
+        private static void SetAcpiChecksum(byte* table, uint length, uint checksumOffset)
+        {
+            table[checksumOffset] = 0;
+            byte sum = 0;
+            for (uint i = 0; i < length; i++)
+            {
+                sum = (byte)(sum + table[i]);
+            }
+            table[checksumOffset] = (byte)(0 - sum);
+        }
+
+        /// <summary>Verifies SCHED-01 tickless deadline math, per-CPU FIFO queues, work stealing, and thread purge invariants.</summary>
+        private static void TestTicklessSchedulerPolicy()
+        {
+            ResetKernelWorld();
+            TicklessPolicy.Reset();
+
+            const ulong Now = 1_000_000UL;
+            const ulong Quantum = 8_000_000UL;
+            const ulong VerifySlice = 2_000_000UL;
+
+            Assert(!TicklessPolicy.ComputeNextTimerDeadline(0u, Now, Quantum, ulong.MaxValue, false, VerifySlice, out ulong d0) && d0 == 0,
+                "Boot mode idle core must disarm timer");
+            Assert(!TicklessPolicy.ComputeNextTimerDeadline(1u, Now, Quantum, ulong.MaxValue, false, VerifySlice, out ulong d1) && d1 == 0,
+                "Boot mode sole runnable thread (<= 1) must disarm timer");
+            Assert(TicklessPolicy.ComputeNextTimerDeadline(1u, Now, Quantum, Now + 500UL, false, VerifySlice, out ulong dSleep) && dSleep == Now + 500UL,
+                "Sole runnable thread with explicit wait deadline must arm exact wait deadline");
+            Assert(TicklessPolicy.ComputeNextTimerDeadline(2u, Now, Quantum, ulong.MaxValue, false, VerifySlice, out ulong dContended) && dContended == Now + Quantum,
+                "Contended boot mode core (> 1 runnable) must arm quantum deadline");
+            Assert(TicklessPolicy.ComputeNextTimerDeadline(2u, Now, Quantum, Now + 300UL, false, VerifySlice, out ulong dMin) && dMin == Now + 300UL,
+                "Contended boot mode core must choose min(quantum, sleep)");
+            Assert(TicklessPolicy.ComputeNextTimerDeadline(1u, Now, Quantum, ulong.MaxValue, true, VerifySlice, out ulong dVerify) && dVerify == Now + VerifySlice,
+                "Verify 1 kHz mode must arm 1 ms slice when >= 1 thread is runnable");
+
+            Assert(TicklessPolicy.Enqueue(0u, 11u), "Enqueue 11 on CPU 0 failed");
+            Assert(!TicklessPolicy.Enqueue(0u, 11u), "Duplicate enqueue must be rejected");
+            Assert(TicklessPolicy.Enqueue(0u, 12u), "Enqueue 12 on CPU 0 failed");
+            Assert(TicklessPolicy.Enqueue(0u, 13u), "Enqueue 13 on CPU 0 failed");
+            Assert(TicklessPolicy.GetRunnableCount(0u) == 3u, "Expected 3 queued threads on CPU 0");
+
+            Assert(TicklessPolicy.TryPopOrSteal(1u, 4u, out uint stolen, out uint rem1) && stolen == 11u && rem1 == 0u,
+                "Idle CPU 1 should steal FIFO head thread 11 from busiest CPU 0");
+            Assert(TicklessPolicy.GetRunnableCount(0u) == 2u, "Expected 2 remaining threads on CPU 0 after steal");
+
+            TicklessPolicy.RemoveThreadEverywhere(12u);
+            Assert(TicklessPolicy.TryPopOrSteal(0u, 4u, out uint next0, out uint rem0) && next0 == 13u && rem0 == 0u,
+                "Expected thread 13 after purging thread 12");
+            Assert(!TicklessPolicy.TryPopOrSteal(0u, 4u, out _, out _), "Expected empty runqueues");
         }
 
         /// <summary>Verifies runtime SMP-03 lock rank violation panics and runs 8 concurrent OS threads pounding allocator, VMO, and audit locks.</summary>

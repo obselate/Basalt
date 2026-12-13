@@ -17,6 +17,17 @@ namespace Basalt.Kernel.Arch.X86_64
         [DllImport("boot_trap", EntryPoint = "AsmInByte")]
         internal static extern byte InByte(ushort port);
 
+        /// <summary>Reads a 32-bit unsigned integer from an x86 I/O port such as the ACPI FADT PM timer.</summary>
+        /// <param name="port">16-bit I/O port address.</param>
+        /// <returns>The 32-bit value read from <paramref name="port"/>.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmInDword")]
+        internal static extern uint InDword(ushort port);
+
+        /// <summary>Reads the serialized 64-bit Time Stamp Counter via LFENCE and RDTSC.</summary>
+        /// <returns>Current 64-bit TSC tick count.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmRdtsc")]
+        internal static extern ulong Rdtsc();
+
         /// <summary>Executes the CPUID instruction for a leaf and subleaf.</summary>
         /// <param name="leaf">EAX leaf selector.</param>
         /// <param name="subleaf">ECX subleaf selector.</param>
@@ -102,6 +113,42 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <returns>The previous 32-bit value prior to addition.</returns>
         [DllImport("boot_trap", EntryPoint = "AsmAtomicFetchAddU32")]
         internal static extern uint AtomicFetchAddU32(uint* target, uint value);
+
+        /// <summary>Atomically compares and exchanges a 32-bit unsigned integer via LOCK CMPXCHG.</summary>
+        /// <param name="target">Pointer to the 32-bit memory location.</param>
+        /// <param name="newValue">Replacement value stored when equal to <paramref name="expected"/>.</param>
+        /// <param name="expected">Expected prior value.</param>
+        /// <returns>The original value observed at <paramref name="target"/>.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmAtomicCompareExchangeU32")]
+        internal static extern uint AtomicCompareExchangeU32(uint* target, uint newValue, uint expected);
+
+        /// <summary>Performs a non-hoistable volatile 32-bit memory load.</summary>
+        /// <param name="target">Pointer to the 32-bit memory location.</param>
+        /// <returns>The 32-bit value loaded from memory.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmVolatileReadU32")]
+        internal static extern uint VolatileReadU32(uint* target);
+
+        /// <summary>Performs a non-hoistable volatile 32-bit memory store.</summary>
+        /// <param name="target">Pointer to the 32-bit memory location.</param>
+        /// <param name="value">The 32-bit value to store.</param>
+        [DllImport("boot_trap", EntryPoint = "AsmVolatileWriteU32")]
+        internal static extern void VolatileWriteU32(uint* target, uint value);
+
+        /// <summary>Performs a non-hoistable volatile 64-bit memory load.</summary>
+        /// <param name="target">Pointer to the 64-bit memory location.</param>
+        /// <returns>The 64-bit value loaded from memory.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmVolatileReadU64")]
+        internal static extern ulong VolatileReadU64(ulong* target);
+
+        /// <summary>Performs a non-hoistable volatile 64-bit memory store.</summary>
+        /// <param name="target">Pointer to the 64-bit memory location.</param>
+        /// <param name="value">The 64-bit value to store.</param>
+        [DllImport("boot_trap", EntryPoint = "AsmVolatileWriteU64")]
+        internal static extern void VolatileWriteU64(ulong* target, ulong value);
+
+        /// <summary>Enables maskable interrupts, halts for one interrupt wakeup, and clears interrupts on return.</summary>
+        [DllImport("boot_trap", EntryPoint = "AsmEnableIrqsAndHaltOnce")]
+        internal static extern void EnableIrqsAndHaltOnce();
 
         /// <summary>Atomically ORs <paramref name="mask"/> into a 64-bit value via LOCK OR.</summary>
         /// <param name="target">Pointer to the 64-bit bitmask.</param>
@@ -271,6 +318,46 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <returns>End address of the PE32+ test payload bytes.</returns>
         [DllImport("boot_trap", EntryPoint = "AsmGetPeTestCodeEnd")]
         internal static extern ulong GetPeTestCodeEnd();
+
+        /// <summary>Returns the start address of the 16-bit to 64-bit SMP Application Processor startup trampoline.</summary>
+        /// <returns>Start address of the AP trampoline machine code.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmGetApTrampolineStart")]
+        internal static extern ulong GetApTrampolineStart();
+
+        /// <summary>Returns the exclusive end address of the SMP Application Processor startup trampoline.</summary>
+        /// <returns>End address of the AP trampoline machine code.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmGetApTrampolineEnd")]
+        internal static extern ulong GetApTrampolineEnd();
+
+        /// <summary>Returns the byte offset of the 32-bit protected-mode entry inside the AP trampoline.</summary>
+        /// <returns>Byte offset from <see cref="GetApTrampolineStart"/>.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmGetApTrampolinePm32Offset")]
+        internal static extern ulong GetApTrampolinePm32Offset();
+
+        /// <summary>Returns the byte offset of the 64-bit long-mode entry inside the AP trampoline.</summary>
+        /// <returns>Byte offset from <see cref="GetApTrampolineStart"/>.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmGetApTrampolineLm64Offset")]
+        internal static extern ulong GetApTrampolineLm64Offset();
+
+        /// <summary>Returns the start address of the Stage 3A Ring-3 AVX2 preemption stress payload.</summary>
+        /// <returns>Start address of the AVX2 stress payload bytes.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmGetSmpAvx2CodeStart")]
+        internal static extern ulong GetSmpAvx2CodeStart();
+
+        /// <summary>Returns the exclusive end address of the Stage 3A Ring-3 AVX2 preemption stress payload.</summary>
+        /// <returns>End address of the AVX2 stress payload bytes.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmGetSmpAvx2CodeEnd")]
+        internal static extern ulong GetSmpAvx2CodeEnd();
+
+        /// <summary>Returns the start address of the Stage 3A Ring-3 cross-core TLB shootdown test payload.</summary>
+        /// <returns>Start address of the TLB shootdown test payload bytes.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmGetSmpTlbCodeStart")]
+        internal static extern ulong GetSmpTlbCodeStart();
+
+        /// <summary>Returns the exclusive end address of the Stage 3A Ring-3 cross-core TLB shootdown test payload.</summary>
+        /// <returns>End address of the TLB shootdown test payload bytes.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmGetSmpTlbCodeEnd")]
+        internal static extern ulong GetSmpTlbCodeEnd();
 
         /// <summary>Writes an exit code to QEMU isa-debug-exit port 0xF4 and halts.</summary>
         /// <param name="code">Exit code shifted by QEMU to (code &lt;&lt; 1) | 1.</param>

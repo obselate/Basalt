@@ -27,6 +27,12 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>PTE User/Supervisor bit (bit 2).</summary>
         internal const ulong PteUser = 1UL << 2;
 
+        /// <summary>PTE Page Write-Through bit for MMIO mappings (bit 3).</summary>
+        internal const ulong PtePwt = 1UL << 3;
+
+        /// <summary>PTE Page Cache-Disable bit for strong uncacheable MMIO mappings (bit 4).</summary>
+        internal const ulong PtePcd = 1UL << 4;
+
         /// <summary>PDE/PDPTE Page Size bit indicating a huge leaf mapping (bit 7).</summary>
         internal const ulong PtePs = 1UL << 7;
 
@@ -204,6 +210,17 @@ namespace Basalt.Kernel.Arch.X86_64
 
             ulong* pt = TableVirt(ptPhys);
             pt[ptIdx] = (phys & AddrMask) | flags;
+        }
+
+        /// <summary>Maps a 4 KiB hardware MMIO page strongly uncacheable (RW+NX+PCD+PWT) in the higher-half kernel PML4.</summary>
+        /// <param name="physAddr">Physical address of the MMIO register page.</param>
+        internal static void MapKernelMmio4K(ulong physAddr)
+        {
+            ulong alignedPhys = physAddr & AddrMask;
+            ulong virt = HigherHalfBase + alignedPhys;
+            ulong flags = PtePresent | PteWrite | PtePwt | PtePcd | PteNx;
+            Split2MAndSet4K(Pml4Physical, virt, alignedPhys, flags);
+            KernelPlatform.InvalidatePage(virt);
         }
 
         /// <summary>Reclaims all temporary lower-half PML4[0..255] identity tables after the kernel completes higher-half entry.</summary>

@@ -516,6 +516,31 @@ namespace Basalt.Kernel.Tasks
             }
 
             uint id = task->TaskId;
+            task->State = TaskState.Killed;
+            ThreadManager.PurgeTaskThreadsFromQueuesLocked(id);
+
+            if (CpuLocal.IsInitialized && CpuLocal.OnlineCpuCount > 1u)
+            {
+                ulong localBit = 1UL << (int)CpuLocal.Current()->CpuId;
+                ulong remoteActive = CpuNative.VolatileReadU64(&task->ActiveCpuMask) & ~localBit;
+                if (remoteActive != 0)
+                {
+                    uint onlineCount = CpuLocal.OnlineCpuCount;
+                    for (uint c = 0; c < onlineCount; c++)
+                    {
+                        if ((remoteActive & (1UL << (int)c)) != 0)
+                        {
+                            LocalApic.SendIpi(CpuLocal.GetCpuSlot(c)->ApicId, LocalApic.VectorReschedule);
+                        }
+                    }
+                    while ((CpuNative.VolatileReadU64(&task->ActiveCpuMask) & ~localBit) != 0)
+                    {
+                        TlbShootdown.ServicePendingIfTargeted();
+                        CpuNative.SpinPause();
+                    }
+                }
+            }
+
             ThreadManager.DestroyTaskThreadsLocked(id);
 
             fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
