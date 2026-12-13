@@ -8,9 +8,13 @@ from pathlib import Path
 errors = []
 for p in [Path("README.md"), *sorted(Path("docs").glob("*.md"))]:
     txt = p.read_text(encoding="utf-8")
+    lower = txt.lower()
     for ch, name in [("\u2014", "em-dash"), ("\u2013", "en-dash"), (";", "semicolon"), ("$", "dollar")]:
         if ch in txt:
             errors.append(f"{p}: contains {name}")
+    for phrase in ["byte-for-byte", "byte-identical"]:
+        if phrase in lower:
+            errors.append(f"{p}: contains {phrase}")
 if errors:
     print("\n".join(errors))
     raise SystemExit(1)
