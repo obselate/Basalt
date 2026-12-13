@@ -930,8 +930,8 @@ namespace Basalt.Kernel.Tasks
             thread->Context.Rsi = frame->Arg1;
             thread->Context.Rdi = frame->Arg0;
             thread->Context.R8 = 0;
-            thread->Context.R9 = frame->Arg5;
-            thread->Context.R10 = frame->Arg3;
+            thread->Context.R9 = 0;
+            thread->Context.R10 = 0;
             thread->Context.R11 = restoredRflags;
             thread->Context.R12 = frame->R12;
             thread->Context.R13 = frame->R13;

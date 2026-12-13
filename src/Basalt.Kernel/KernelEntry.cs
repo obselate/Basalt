@@ -336,6 +336,8 @@ namespace Basalt.Kernel
                 Telemetry.FieldDec("child_ipc", handoffRes[2]);
                 Telemetry.FieldDec("vmo_reply", handoffRes[3]);
                 Telemetry.FieldDec("selective_vmo", handoffRes[4]);
+                Telemetry.FieldDec("images_verified", handoffRes[5]);
+                Telemetry.FieldDec("live_sup_audit", handoffRes[6]);
                 Telemetry.End();
                 if (!handoffOk)
                 {
@@ -365,7 +367,7 @@ namespace Basalt.Kernel
                 }
                 else
                 {
-                    CpuNative.HaltLoop();
+                    RootBootHandoff.RunPersistentServiceLoop();
                 }
                 return;
             }

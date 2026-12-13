@@ -344,9 +344,9 @@ public shared class SupervisorProgram {
             if SipAbi.WaitSetWait(0UL, faultEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx) != 0L {
                 return false
             }
-            SipAbi.MemoryFence()
             writeSeq = SipAbi.ReadU32(faultRingVaddr + 0x00UL)
         }
+        SipAbi.MemoryFence()
 
         let rawMask = SipAbi.ReadU32(faultRingVaddr + 0x08UL)
         let capMask = if rawMask != 0U {
@@ -359,8 +359,8 @@ public shared class SupervisorProgram {
         outKind = uint64(SipAbi.ReadU32(faultSlot + 0x08UL))
         outAddr = SipAbi.ReadU64(faultSlot + 0x18UL)
         outFrozenToken = SipAbi.ReadU64(faultSlot + 0x20UL)
-        SipAbi.WriteU32(faultRingVaddr + 0x04UL, readSeq + 1U)
         SipAbi.MemoryFence()
+        SipAbi.WriteU32(faultRingVaddr + 0x04UL, readSeq + 1U)
         return true
     }
 
@@ -381,7 +381,7 @@ public shared class SupervisorProgram {
         }
 
         if role == RoleBootSelfCheck {
-            RunBootSelfCheck(tscHz, seed, resultVaddr)
+            RunBootSelfCheck(bootInfoVaddr, tscHz, seed, resultVaddr)
             return
         }
         if role == RoleAutonomousNvmeLifecycle {
@@ -397,20 +397,28 @@ public shared class SupervisorProgram {
         SipAbi.MemoryFence()
     }
 
-    /// Verifies selective VmoProtect/VmoUnmap and autonomous Ring-3 child launch with atomic bootstrap channel handoff.
+    /// Verifies BasaltBootInfo inventory, Call 1 split-and-refill coalescing, child bootstrap IPC, and persistent service wait.
+    /// @param bootInfoVaddr Virtual base address of the read-only BasaltBootInfo VMO.
     /// @param tscHz Calibrated TSC frequency from BasaltBootInfoHeader.
     /// @param seed Deterministic boot seed.
     /// @param resultVaddr Result VMO virtual base address.
-    private func RunBootSelfCheck(tscHz uint64, seed uint64, resultVaddr uint64) void {
+    private func RunBootSelfCheck(bootInfoVaddr uint64, tscHz uint64, seed uint64, resultVaddr uint64) void {
+        let verifiedImages = VerifyBootImageInventory(bootInfoVaddr)
+        if verifiedImages != 9UL {
+            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1100UL)
+            SipAbi.MemoryFence()
+            return
+        }
+
         let scratchBase uint64 = 0x0000008005000000UL
         var scratchVmo uint64 = 0UL
         var mapped uint64 = 0UL
-        if SipAbi.VmoCreate(8192UL, out scratchVmo) != 0L || SipAbi.VmoMap(
+        if SipAbi.VmoCreate(12288UL, out scratchVmo) != 0L || SipAbi.VmoMap(
             0UL,
             scratchVmo,
             scratchBase,
             0UL,
-            8192UL,
+            12288UL,
             SipAbi.ProtReadWrite,
             out mapped
         ) != 0L {
@@ -421,27 +429,30 @@ public shared class SupervisorProgram {
 
         SipAbi.WriteU64(scratchBase + 0x0000UL, 0x1122334455667788UL)
         SipAbi.WriteU64(scratchBase + 0x1000UL, 0x99AABBCCDDEEFF00UL)
-        if SipAbi.VmoProtect(0UL, scratchVmo, scratchBase, 0UL, 8192UL, SipAbi.ProtRead) != 0L || SipAbi.ReadU64(
-            scratchBase + 0x0000UL
-        ) != 0x1122334455667788UL ||
-            SipAbi.ReadU64(scratchBase + 0x1000UL) != 0x99AABBCCDDEEFF00UL || SipAbi.VmoProtect(
+        SipAbi.WriteU64(scratchBase + 0x2000UL, 0xCAFEBABE00112233UL)
+        if SipAbi.VmoUnmap(0UL, scratchVmo, scratchBase + 0x1000UL, 4096UL, 4096UL) != 0L || SipAbi.VmoMap(
             0UL,
             scratchVmo,
-            scratchBase,
-            0UL,
+            scratchBase + 0x1000UL,
             4096UL,
-            SipAbi.ProtReadWrite
-        ) != 0L {
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L ||
+            SipAbi.VmoProtect(0UL, scratchVmo, scratchBase, 0UL, 12288UL, SipAbi.ProtRead) != 0L || SipAbi.ReadU64(
+            scratchBase + 0x0000UL
+        ) != 0x1122334455667788UL ||
+            SipAbi.ReadU64(scratchBase + 0x1000UL) != 0x99AABBCCDDEEFF00UL || SipAbi.ReadU64(
+            scratchBase + 0x2000UL
+        ) != 0xCAFEBABE00112233UL ||
+            SipAbi.VmoProtect(0UL, scratchVmo, scratchBase, 0UL, 4096UL, SipAbi.ProtReadWrite) != 0L {
             let _ = SipAbi.CapRevoke(scratchVmo, 1UL)
             SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1102UL)
             SipAbi.MemoryFence()
             return
         }
         SipAbi.WriteU64(scratchBase + 0x0000UL, 0xAA55AA5512345678UL)
-        if SipAbi.VmoUnmap(0UL, scratchVmo, scratchBase, 0UL, 4096UL) != 0L || SipAbi.ReadU64(
-            scratchBase + 0x1000UL
-        ) != 0x99AABBCCDDEEFF00UL ||
-            SipAbi.VmoUnmap(0UL, scratchVmo, scratchBase + 0x1000UL, 4096UL, 4096UL) != 0L || SipAbi.CapRevoke(
+        if SipAbi.VmoUnmap(0UL, scratchVmo, scratchBase, 0UL, 12288UL) != 0L || SipAbi.CapRevoke(
             scratchVmo,
             1UL
         ) != 0L {
@@ -559,14 +570,15 @@ public shared class SupervisorProgram {
         let replyOk = SipAbi.ReadU64(sharedBase + 0x08UL) == (magic ^ 0xBA5A170000000001UL)
         let _ = SipAbi.WaitSetWait(0UL, childThread, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
         let _ = SipAbi.CapRevoke(childThread, 0UL)
-        let _ = SipAbi.CapRevoke(childTask, 0UL)
+        let closeTaskFirst = SipAbi.CapRevoke(childTask, 0UL)
+        let closeTaskRepeat = SipAbi.CapRevoke(childTask, 0UL)
         let _ = SipAbi.CapRevoke(supEp, 0UL)
         let _ = SipAbi.CapRevoke(bootRing, 1UL)
         let _ = SipAbi.CapRevoke(codeVmo, 1UL)
         let _ = SipAbi.VmoUnmap(0UL, sharedVmo, sharedBase, 0UL, 4096UL)
         let _ = SipAbi.CapRevoke(sharedVmo, 1UL)
 
-        if !replyOk {
+        if !replyOk || closeTaskFirst != 0L || closeTaskRepeat != -2L {
             SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD110AUL)
             SipAbi.MemoryFence()
             return
@@ -576,9 +588,68 @@ public shared class SupervisorProgram {
         SipAbi.WriteU64(resultVaddr + 0x10UL, 1UL)
         SipAbi.WriteU64(resultVaddr + 0x18UL, 1UL)
         SipAbi.WriteU64(resultVaddr + 0x20UL, 1UL)
+        SipAbi.WriteU64(resultVaddr + 0x28UL, verifiedImages)
         SipAbi.MemoryFence()
         SipAbi.WriteU64(resultVaddr + 0x00UL, 1UL)
         SipAbi.MemoryFence()
+
+        let serviceEp = SipAbi.ReadU64(resultVaddr + 0x50UL)
+        if serviceEp != 0UL {
+            while SipAbi.ReadU64(resultVaddr + 0x58UL) == 0UL {
+                var svcIdx uint64 = 0UL
+                let wSt = SipAbi.WaitSetWait(0UL, serviceEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out svcIdx)
+                if wSt != 0L {
+                    break
+                }
+            }
+        }
+    }
+
+    /// Validates all staged BasaltBootImageEntry tags, lengths, read-only mapping rights, and PE/ELF magic headers.
+    /// @param bootInfoVaddr Mapped BasaltBootInfo virtual base address.
+    /// @returns Count of valid staged boot images, or 0 if any entry failed validation.
+    private func VerifyBootImageInventory(bootInfoVaddr uint64) uint64 {
+        let imgCount = uint64(SipAbi.ReadU32(bootInfoVaddr + 0x30UL))
+        let imgTableOff = uint64(SipAbi.ReadU32(bootInfoVaddr + 0x34UL))
+        if imgCount == 0UL || imgCount > 16UL || imgTableOff < 128UL {
+            return 0UL
+        }
+
+        let probeBase uint64 = 0x0000008005800000UL
+        var i uint64 = 0UL
+        while i < imgCount {
+            let entry = bootInfoVaddr + imgTableOff + (i * 32UL)
+            let tag = SipAbi.ReadU64(entry + 0x00UL)
+            let vmo = SipAbi.ReadU64(entry + 0x08UL)
+            let len = SipAbi.ReadU64(entry + 0x10UL)
+            let resv = SipAbi.ReadU64(entry + 0x18UL)
+            if tag == 0UL || vmo == 0UL || len < 64UL || resv != 0UL {
+                return 0UL
+            }
+            var j uint64 = 0UL
+            while j < i {
+                let prevEntry = bootInfoVaddr + imgTableOff + (j * 32UL)
+                if SipAbi.ReadU64(prevEntry + 0x00UL) == tag {
+                    return 0UL
+                }
+                j = j + 1UL
+            }
+            var mapped uint64 = 0UL
+            if SipAbi.VmoMap(0UL, vmo, probeBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != -3L {
+                return 0UL
+            }
+            if SipAbi.VmoMap(0UL, vmo, probeBase, 0UL, 4096UL, SipAbi.ProtRead, out mapped) != 0L {
+                return 0UL
+            }
+            let magic16 = SipAbi.ReadU16(probeBase)
+            let magic32 = SipAbi.ReadU32(probeBase)
+            let unmapSt = SipAbi.VmoUnmap(0UL, vmo, probeBase, 0UL, 4096UL)
+            if unmapSt != 0L || (magic16 != 0x5A4DU && magic32 != 0x464C457FU) {
+                return 0UL
+            }
+            i = i + 1UL
+        }
+        return imgCount
     }
 
     /// Locates the NVMe root DeviceCap and NVME.EXE image in BasaltBootInfo, then executes 3 autonomous Ring-3 launches (2 crash replacements).
@@ -747,11 +818,27 @@ public shared class SupervisorProgram {
                 return
             }
             let _ = SipAbi.CapRevoke(childThread, 0UL)
-            let _ = SipAbi.CapRevoke(childTask, 0UL)
+            if SipAbi.CapRevoke(childTask, 0UL) != 0L || SipAbi.CapRevoke(childTask, 0UL) != -2L {
+                SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1270UL + inst)
+                SipAbi.MemoryFence()
+                return
+            }
             let _ = SipAbi.CapRevoke(supBootEp, 0UL)
             let _ = SipAbi.CapRevoke(bootRingVmo, 1UL)
             Ring3PeChildLauncher.CleanupTrackedVmos(trackedBuf, trackedCount)
             inst = inst + 1UL
+        }
+
+        if !VerifyTombstoneRetentionAndSlotReuse(faultEp, faultRingBase, coordBase) {
+            let _ = SipAbi.CapRevoke(faultEp, 0UL)
+            let _ = SipAbi.CapRevoke(faultPeerEp, 0UL)
+            let _ = SipAbi.VmoUnmap(0UL, faultRingVmo, faultRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(faultRingVmo, 1UL)
+            let _ = SipAbi.VmoUnmap(0UL, coordVmo, coordBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(coordVmo, 1UL)
+            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1280UL)
+            SipAbi.MemoryFence()
+            return
         }
 
         let _ = SipAbi.CapRevoke(faultEp, 0UL)
@@ -972,5 +1059,161 @@ public shared class SupervisorProgram {
             i = i + 1UL
         }
         return false
+    }
+
+    /// Verifies live Ring-3 faulted tombstone retention until parent CapRevoke, OutOfMemory at 31 retained tombstones, and task slot reuse after close.
+    /// @param faultEp Supervisor fault channel endpoint handle.
+    /// @param faultRingBase Mapped virtual base address of the fault ring VMO.
+    /// @param scratchVaddr Mapped 4 KiB read-write scratch buffer for retaining child task handles.
+    /// @returns True when tombstone retention, table exhaustion, close status transitions, and slot reuse all match the V1 contract.
+    private func VerifyTombstoneRetentionAndSlotReuse(faultEp uint64, faultRingBase uint64, scratchVaddr uint64) bool {
+        let codeScratch uint64 = 0x000000800A000000UL
+        let childCodeBase uint64 = 0x0000002000000000UL
+        var codeVmo uint64 = 0UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoCreate(4096UL, out codeVmo) != 0L {
+            return false
+        }
+        if SipAbi.VmoMap(0UL, codeVmo, codeScratch, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(codeVmo, 1UL)
+            return false
+        }
+        SipAbi.WriteU8(codeScratch + 0UL, 0x0F)
+        SipAbi.WriteU8(codeScratch + 1UL, 0x0B)
+        SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, codeVmo, codeScratch, 0UL, 4096UL)
+
+        var rxGrant uint64 = 0UL
+        if SipAbi.VmoGrant(codeVmo, SipAbi.RightsRead | SipAbi.RightsExecute | SipAbi.RightsMap, out rxGrant) != 0L {
+            let _ = SipAbi.CapRevoke(codeVmo, 1UL)
+            return false
+        }
+
+        var ok = true
+        var heldCount uint64 = 0UL
+        while heldCount < 31UL {
+            let tag = 0x5200UL + heldCount
+            var childTask uint64 = 0UL
+            var ignoredBoot uint64 = 0UL
+            var childTh uint64 = 0UL
+            var waitIdx uint64 = 0UL
+            if SipAbi.TaskCreateWithBootstrap(
+                SipAbi.TaskFlagFaultTag,
+                faultEp,
+                0UL,
+                tag,
+                out childTask,
+                out ignoredBoot
+            ) != 0L {
+                ok = false
+                break
+            }
+            if SipAbi.VmoMap(childTask, rxGrant, childCodeBase, 0UL, 4096UL, SipAbi.ProtReadExec, out mapped) != 0L ||
+                SipAbi.ThreadSpawn(childTask, childCodeBase, 0UL, 0UL, out childTh) != 0L {
+                let _ = SipAbi.CapRevoke(childTask, 0UL)
+                ok = false
+                break
+            }
+            let _ = SipAbi.WaitSetWait(0UL, childTh, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+            let thCloseSt = SipAbi.CapRevoke(childTh, 0UL)
+            var fTask uint64 = 0UL
+            var fKind uint64 = 0UL
+            var fAddr uint64 = 0UL
+            var fFrozen uint64 = 0UL
+            let drained = DrainNextFaultRecord(faultEp, faultRingBase, out fTask, out fKind, out fAddr, out fFrozen)
+            let deadMapSt = SipAbi.VmoMap(
+                childTask,
+                rxGrant,
+                childCodeBase + 0x1000UL,
+                0UL,
+                4096UL,
+                SipAbi.ProtRead,
+                out mapped
+            )
+            SipAbi.WriteU64(scratchVaddr + (heldCount * 8UL), childTask)
+            heldCount = heldCount + 1UL
+            if thCloseSt != 0L || !drained || fTask != tag || fKind != 6UL || fFrozen != 0UL || deadMapSt != -2L {
+                ok = false
+                break
+            }
+        }
+
+        if ok {
+            var overflowTask uint64 = 0UL
+            var overflowBoot uint64 = 0UL
+            if SipAbi.TaskCreateWithBootstrap(
+                SipAbi.TaskFlagFaultTag,
+                faultEp,
+                0UL,
+                0x5299UL,
+                out overflowTask,
+                out overflowBoot
+            ) != -5L {
+                if overflowTask != 0UL {
+                    let _ = SipAbi.CapRevoke(overflowTask, 0UL)
+                }
+                ok = false
+            }
+        }
+
+        var idx uint64 = 0UL
+        while idx < heldCount {
+            let held = SipAbi.ReadU64(scratchVaddr + (idx * 8UL))
+            if SipAbi.CapRevoke(held, 0UL) != 0L || SipAbi.CapRevoke(held, 0UL) != -2L {
+                ok = false
+            }
+            idx = idx + 1UL
+        }
+
+        if ok {
+            var reusedTask uint64 = 0UL
+            var reusedBoot uint64 = 0UL
+            var reusedTh uint64 = 0UL
+            var waitIdx uint64 = 0UL
+            if SipAbi.TaskCreateWithBootstrap(
+                SipAbi.TaskFlagFaultTag,
+                faultEp,
+                0UL,
+                0x52FFUL,
+                out reusedTask,
+                out reusedBoot
+            ) != 0L {
+                ok = false
+            } else {
+                if SipAbi.VmoMap(
+                    reusedTask,
+                    rxGrant,
+                    childCodeBase,
+                    0UL,
+                    4096UL,
+                    SipAbi.ProtReadExec,
+                    out mapped
+                ) != 0L ||
+                    SipAbi.ThreadSpawn(reusedTask, childCodeBase, 0UL, 0UL, out reusedTh) != 0L {
+                    ok = false
+                } else {
+                    let _ = SipAbi.WaitSetWait(0UL, reusedTh, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+                    let thCloseSt = SipAbi.CapRevoke(reusedTh, 0UL)
+                    var fTask uint64 = 0UL
+                    var fKind uint64 = 0UL
+                    var fAddr uint64 = 0UL
+                    var fFrozen uint64 = 0UL
+                    if thCloseSt != 0L ||
+                        !DrainNextFaultRecord(faultEp, faultRingBase, out fTask, out fKind, out fAddr, out fFrozen) ||
+                        fTask != 0x52FFUL ||
+                        fKind != 6UL ||
+                        fFrozen != 0UL {
+                        ok = false
+                    }
+                }
+                if SipAbi.CapRevoke(reusedTask, 0UL) != 0L || SipAbi.CapRevoke(reusedTask, 0UL) != -2L {
+                    ok = false
+                }
+            }
+        }
+
+        let _ = SipAbi.CapRevoke(rxGrant, 0UL)
+        let _ = SipAbi.CapRevoke(codeVmo, 1UL)
+        return ok
     }
 }

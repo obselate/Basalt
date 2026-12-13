@@ -237,14 +237,6 @@ namespace Basalt.Kernel.Io
         internal fixed ulong Frames[64];
     }
 
-    /// <summary>Static storage tracking up to 256 physical frames quarantined after an unconfirmed IOMMU invalidation timeout.</summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct QuarantinedIommuFrameStorage
-    {
-        /// <summary>4 KiB-aligned physical frame addresses withheld from physical allocator reuse for DMA safety.</summary>
-        internal fixed ulong Frames[256];
-    }
-
     /// <summary>Implements dual-target IOMMU domain tables, Second-Level Page Tables, Calls 12..14, IRQ events, and HW-01 synchronous teardown.</summary>
     internal static unsafe class IommuDomainStore
     {
@@ -259,9 +251,6 @@ namespace Basalt.Kernel.Io
 
         /// <summary>Maximum permanent boot IOMMU hardware table 4 KiB frames tracked for KernelAudit.</summary>
         internal const int MaxPermanentHwFrames = 64;
-
-        /// <summary>Maximum unconfirmed DMA or SLPT 4 KiB frames quarantined against reuse after hardware timeout.</summary>
-        internal const int MaxQuarantinedHwFrames = 256;
 
         /// <summary>First CPU IDT interrupt vector reserved for remapped PCIe MSI-X device events (0x40..0x7F).</summary>
         internal const byte VectorDeviceIrqBase = 0x40;
@@ -290,8 +279,8 @@ namespace Basalt.Kernel.Io
         /// <summary>Count of permanent boot IOMMU 4 KiB hardware frames recorded in <see cref="_permanentFrames"/>.</summary>
         internal static uint PermanentHwFrameCount;
 
-        /// <summary>Count of unconfirmed 4 KiB frames quarantined in <see cref="_quarantinedFrames"/> after invalidation timeouts.</summary>
-        internal static uint QuarantinedHwFrameCount;
+        /// <summary>Count of unconfirmed 4 KiB frames quarantined in <see cref="_quarantinedBitmap"/> after invalidation timeouts.</summary>
+        internal static ulong QuarantinedHwFrameCount;
 
         /// <summary>Exact total count of 4 KiB frames currently allocated to permanent IOMMU tables, quarantined frames, and active SLPTs.</summary>
         internal static ulong AllocatedFrameCount;
@@ -308,8 +297,14 @@ namespace Basalt.Kernel.Io
         /// <summary>Static list of permanent boot IOMMU hardware table frames for 1-to-1 KernelAudit uniqueness verification.</summary>
         private static PermanentIommuFrameStorage _permanentFrames;
 
-        /// <summary>Static list of unconfirmed frames quarantined after hardware IOMMU timeout.</summary>
-        private static QuarantinedIommuFrameStorage _quarantinedFrames;
+        /// <summary>Full-RAM 512 KiB bitmap tracking every unconfirmed 4 KiB physical frame quarantined after hardware IOMMU timeout.</summary>
+        private static FrameBitmap512KiB _quarantinedBitmap;
+
+        /// <summary>Lowest dirty word index set in <see cref="_quarantinedBitmap"/> when <see cref="QuarantinedHwFrameCount"/> is non-zero.</summary>
+        private static int _quarantinedMinWord;
+
+        /// <summary>Highest dirty word index set in <see cref="_quarantinedBitmap"/> when <see cref="QuarantinedHwFrameCount"/> is non-zero.</summary>
+        private static int _quarantinedMaxWord;
 
         /// <summary>Returns a pointer to the <see cref="DeviceDescriptor"/> for one-based <paramref name="deviceId"/>.</summary>
         /// <param name="deviceId">One-based device identifier (1..32).</param>
@@ -367,19 +362,61 @@ namespace Basalt.Kernel.Io
             }
         }
 
-        /// <summary>Returns the physical address of quarantined unconfirmed frame <paramref name="index"/>.</summary>
-        /// <param name="index">Zero-based index below <see cref="QuarantinedHwFrameCount"/>.</param>
-        /// <returns>4 KiB physical frame address, or 0 if out of range.</returns>
-        internal static ulong GetQuarantinedHwFramePhys(uint index)
+        /// <summary>Reports whether <paramref name="framePhys"/> is currently quarantined against allocator reuse.</summary>
+        /// <param name="framePhys">4 KiB-aligned physical frame address.</param>
+        /// <returns>True when the frame bit is set in <see cref="_quarantinedBitmap"/>.</returns>
+        internal static bool IsFrameQuarantined(ulong framePhys)
         {
-            if (index >= QuarantinedHwFrameCount)
+            if (framePhys == 0 || (framePhys & (PhysicalAllocator.Page4K - 1UL)) != 0 || QuarantinedHwFrameCount == 0)
             {
-                return 0;
+                return false;
             }
-            fixed (QuarantinedIommuFrameStorage* s = &_quarantinedFrames)
+            ulong frame = framePhys >> 12;
+            if (frame < (PhysicalAllocator.MinUsablePhys >> 12) || frame >= PhysicalAllocator.MaxManagedFrames)
             {
-                return s->Frames[index];
+                return false;
             }
+            int wordIdx = (int)(frame >> 6);
+            ulong bit = 1UL << (int)(frame & 63UL);
+            fixed (FrameBitmap512KiB* q = &_quarantinedBitmap)
+            {
+                return (q->Words[wordIdx] & bit) != 0UL;
+            }
+        }
+
+        /// <summary>Walks every quarantined 4 KiB physical frame in <see cref="_quarantinedBitmap"/> and marks it unique in <see cref="Audit.KernelAudit"/>.</summary>
+        /// <param name="seenWords">Audit uniqueness bitmap words.</param>
+        /// <param name="freeWords">Physical allocator free bitmap words.</param>
+        /// <param name="usedWords">Active word count in the bitmaps.</param>
+        /// <param name="violations">Violation counter incremented on duplicate, free-bit, or invalid frame collisions.</param>
+        /// <returns>Exact count of quarantined 4 KiB frames visited.</returns>
+        internal static ulong WalkQuarantinedUniqueFrames(
+            ulong* seenWords,
+            ulong* freeWords,
+            int usedWords,
+            ref ulong violations)
+        {
+            if (QuarantinedHwFrameCount == 0 || _quarantinedMinWord > _quarantinedMaxWord)
+            {
+                return 0UL;
+            }
+            ulong count = 0UL;
+            fixed (FrameBitmap512KiB* q = &_quarantinedBitmap)
+            {
+                for (int w = _quarantinedMinWord; w <= _quarantinedMaxWord; w++)
+                {
+                    ulong word = q->Words[w];
+                    while (word != 0UL)
+                    {
+                        int bit = KernelPlatform.TrailingZeroCount64(word);
+                        ulong phys = (((ulong)w << 6) + (ulong)bit) << 12;
+                        MarkSlptFrameUnique(phys, seenWords, freeWords, usedWords, ref violations);
+                        count++;
+                        word &= word - 1UL;
+                    }
+                }
+            }
+            return count;
         }
 
         /// <summary>Records an unconfirmed 4 KiB physical frame withheld from physical allocator reuse after an IOMMU timeout.</summary>
@@ -389,26 +426,47 @@ namespace Basalt.Kernel.Io
             QuarantineFrameInternal(framePhys, alreadyCountedInAllocated: false);
         }
 
-        /// <summary>Records an unconfirmed 4 KiB physical frame in <see cref="_quarantinedFrames"/> without returning it to <see cref="PhysicalAllocator"/>.</summary>
+        /// <summary>Records an unconfirmed 4 KiB physical frame in <see cref="_quarantinedBitmap"/> without returning it to <see cref="PhysicalAllocator"/>.</summary>
         /// <param name="framePhys">4 KiB-aligned physical frame address.</param>
         /// <param name="alreadyCountedInAllocated">True when the frame is already accounted in <see cref="AllocatedFrameCount"/> (such as an SLPT frame).</param>
         private static void QuarantineFrameInternal(ulong framePhys, bool alreadyCountedInAllocated)
         {
-            if (framePhys == 0 || QuarantinedHwFrameCount >= MaxQuarantinedHwFrames)
+            if (framePhys == 0 || (framePhys & (PhysicalAllocator.Page4K - 1UL)) != 0)
             {
                 return;
             }
-            fixed (QuarantinedIommuFrameStorage* q = &_quarantinedFrames)
+            ulong frame = framePhys >> 12;
+            if (frame < (PhysicalAllocator.MinUsablePhys >> 12) || frame >= PhysicalAllocator.MaxManagedFrames)
             {
-                for (uint i = 0; i < QuarantinedHwFrameCount; i++)
-                {
-                    if (q->Frames[i] == framePhys)
-                    {
-                        return;
-                    }
-                }
-                q->Frames[QuarantinedHwFrameCount++] = framePhys;
+                return;
             }
+            int wordIdx = (int)(frame >> 6);
+            ulong bit = 1UL << (int)(frame & 63UL);
+            fixed (FrameBitmap512KiB* q = &_quarantinedBitmap)
+            {
+                if ((q->Words[wordIdx] & bit) != 0UL)
+                {
+                    return;
+                }
+                q->Words[wordIdx] |= bit;
+            }
+            if (QuarantinedHwFrameCount == 0)
+            {
+                _quarantinedMinWord = wordIdx;
+                _quarantinedMaxWord = wordIdx;
+            }
+            else
+            {
+                if (wordIdx < _quarantinedMinWord)
+                {
+                    _quarantinedMinWord = wordIdx;
+                }
+                if (wordIdx > _quarantinedMaxWord)
+                {
+                    _quarantinedMaxWord = wordIdx;
+                }
+            }
+            QuarantinedHwFrameCount++;
             if (!alreadyCountedInAllocated)
             {
                 AllocatedFrameCount++;
@@ -426,7 +484,6 @@ namespace Basalt.Kernel.Io
             MaxIovaAddress = 1UL << 48;
             DeviceCount = 0;
             PermanentHwFrameCount = 0;
-            QuarantinedHwFrameCount = 0;
             AllocatedFrameCount = 0;
 
             fixed (DeviceTableStorage* d = &_devices)
@@ -469,13 +526,19 @@ namespace Basalt.Kernel.Io
                     p->Frames[i] = 0;
                 }
             }
-            fixed (QuarantinedIommuFrameStorage* q = &_quarantinedFrames)
+            if (QuarantinedHwFrameCount > 0)
             {
-                for (int i = 0; i < MaxQuarantinedHwFrames; i++)
+                fixed (FrameBitmap512KiB* q = &_quarantinedBitmap)
                 {
-                    q->Frames[i] = 0;
+                    for (int w = _quarantinedMinWord; w <= _quarantinedMaxWord; w++)
+                    {
+                        q->Words[w] = 0;
+                    }
                 }
             }
+            QuarantinedHwFrameCount = 0;
+            _quarantinedMinWord = 0;
+            _quarantinedMaxWord = 0;
         }
 
         /// <summary>Clears all runtime task/VMO/IRQ bindings while preserving discovered hardware devices and boot IOMMU tables.</summary>
@@ -1050,6 +1113,7 @@ namespace Basalt.Kernel.Io
 
             if (!synced)
             {
+                VmoStore.MarkUnconfirmedDmaLocked(vmoId);
                 PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
                 PciConfig.SetMsixState(dev->EcamPhys, dev->MsixCapOffset, dev->MsiCapOffset, enable: false);
                 dev->Quarantined = 1u;
@@ -1183,6 +1247,7 @@ namespace Basalt.Kernel.Io
 
             if (!KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, dev->SlptRootPhys, AgawCode, present: true))
             {
+                VmoStore.MarkUnconfirmedDmaLocked(vmoId);
                 PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
                 PciConfig.SetMsixState(dev->EcamPhys, dev->MsixCapOffset, dev->MsiCapOffset, enable: false);
                 for (uint p = 0; p < vmo->PageCount; p++)
@@ -1683,6 +1748,7 @@ namespace Basalt.Kernel.Io
                 }
                 if (!synced)
                 {
+                    VmoStore.MarkUnconfirmedDmaLocked(vmoId);
                     PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
                     PciConfig.SetMsixState(dev->EcamPhys, dev->MsixCapOffset, dev->MsiCapOffset, enable: false);
                     dev->Quarantined = 1u;
@@ -1751,37 +1817,38 @@ namespace Basalt.Kernel.Io
         /// <param name="deviceId">One-based device identifier.</param>
         /// <param name="expectedGen">Expected authority or lease generation.</param>
         /// <param name="isDerivedGrant">Zero for root authority handle, non-zero for derived driver lease.</param>
-        internal static void OnDeviceCapClosedLocked(TaskControlBlock* owner, uint deviceId, uint expectedGen, byte isDerivedGrant)
+        /// <returns>True when hardware IOMMU teardown completed cleanly, or false on invalidation timeout.</returns>
+        internal static bool OnDeviceCapClosedLocked(TaskControlBlock* owner, uint deviceId, uint expectedGen, byte isDerivedGrant)
         {
             DeviceDescriptor* dev = GetDevicePtr(deviceId);
             if (dev == null || dev->Active == 0)
             {
-                return;
+                return true;
             }
             if (isDerivedGrant == 0)
             {
                 if (dev->AuthorityGeneration != expectedGen)
                 {
-                    return;
+                    return true;
                 }
                 if (owner != null && dev->AuthorityTaskId != owner->TaskId)
                 {
-                    return;
+                    return true;
                 }
                 TaskControlBlock* leaseOwner = dev->OwnerTaskId != 0 ? TaskManager.GetTaskById(dev->OwnerTaskId) : null;
-                ReleaseDeviceInternalLocked(leaseOwner, dev, quarantine: false, releaseAuthority: true);
+                return ReleaseDeviceInternalLocked(leaseOwner, dev, quarantine: false, releaseAuthority: true);
             }
             else
             {
                 if (dev->ObjectGeneration != expectedGen)
                 {
-                    return;
+                    return true;
                 }
                 if (owner != null && dev->OwnerTaskId != owner->TaskId)
                 {
-                    return;
+                    return true;
                 }
-                ReleaseDeviceInternalLocked(owner, dev, quarantine: false, releaseAuthority: false);
+                return ReleaseDeviceInternalLocked(owner, dev, quarantine: false, releaseAuthority: false);
             }
         }
 
@@ -1789,14 +1856,15 @@ namespace Basalt.Kernel.Io
         /// <param name="irqEventId">One-based IRQ event identifier.</param>
         /// <param name="expectedGen">Expected IRQ event object generation.</param>
         /// <param name="nowTsc">Current monotonic TSC value for waking any cancelled waiters.</param>
-        internal static void OnIrqEventClosedLocked(uint irqEventId, uint expectedGen, ulong nowTsc)
+        /// <returns>True when IEC invalidation completed cleanly, or false on hardware timeout.</returns>
+        internal static bool OnIrqEventClosedLocked(uint irqEventId, uint expectedGen, ulong nowTsc)
         {
             IrqEventEntry* ev = GetIrqEventPtr(irqEventId);
             if (ev == null || ev->Active == 0 || (expectedGen != 0u && ev->ObjectGeneration != expectedGen))
             {
-                return;
+                return true;
             }
-            DisableIrqEventLocked(ev);
+            return DisableIrqEventLocked(ev);
         }
 
         /// <summary>Quarantines a faulting PCIe endpoint by BDF and returns its owning task ID and generation while holding TaskLock and VmoLock.</summary>
@@ -1824,7 +1892,18 @@ namespace Basalt.Kernel.Io
             ownerTaskGen = owner != null ? owner->ObjectGeneration : 0u;
             dev->Quarantined = 1u;
             PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
-            KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, 0UL, AgawCode, present: false);
+            if (!KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, 0UL, AgawCode, present: false))
+            {
+                dev->PermanentlyQuarantined = 1u;
+                for (int i = 0; i < MaxDmaBindings; i++)
+                {
+                    DmaBindingEntry* b = GetBindingPtr(i);
+                    if (b->Active != 0 && b->DeviceId == devId)
+                    {
+                        VmoStore.MarkUnconfirmedDmaLocked(b->VmoId);
+                    }
+                }
+            }
             return true;
         }
 
@@ -1855,11 +1934,20 @@ namespace Basalt.Kernel.Io
                     DmaBindingEntry* b = GetBindingPtr(i);
                     if (b->Active != 0 && b->DeviceId == id)
                     {
+                        if (!synced)
+                        {
+                            VmoStore.MarkUnconfirmedDmaLocked(b->VmoId);
+                        }
                         b->Active = 0;
                         revokedBindings++;
                     }
                 }
                 dev->BoundVmoCount = 0;
+                if (!synced)
+                {
+                    dev->Quarantined = 1u;
+                    dev->PermanentlyQuarantined = 1u;
+                }
 
                 if (dev->SlptRootPhys != 0)
                 {
@@ -1870,8 +1958,6 @@ namespace Basalt.Kernel.Io
                     else
                     {
                         QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
-                        dev->Quarantined = 1u;
-                        dev->PermanentlyQuarantined = 1u;
                     }
                     dev->SlptRootPhys = 0;
                 }
@@ -1929,6 +2015,10 @@ namespace Basalt.Kernel.Io
                 DmaBindingEntry* b = GetBindingPtr(i);
                 if (b->Active != 0 && b->DeviceId == devId)
                 {
+                    if (!domainSynced)
+                    {
+                        VmoStore.MarkUnconfirmedDmaLocked(b->VmoId);
+                    }
                     b->Active = 0;
                 }
             }

@@ -462,12 +462,14 @@ namespace Basalt.Kernel.Ipc
                             ep->HolderSlotIndex == slotIdx &&
                             KernelPlatform.AtomicLoadAcquireU32(&peer->Active) != 0u &&
                             fastSlot->Generation == gen &&
+                            fastSlot->InFlightInbox == 0 &&
                             fastSlot->Kind == ObjectKind.Channel)
                         {
                             KernelPlatform.AtomicCompareExchangeU32(&peer->SignalPending, 1u, 0u);
                             if (KernelPlatform.AtomicLoadAcquireU32(&ep->Active) != 0u &&
                                 KernelPlatform.AtomicLoadAcquireU32(&peer->Active) != 0u &&
-                                fastSlot->Generation == gen)
+                                fastSlot->Generation == gen &&
+                                fastSlot->InFlightInbox == 0)
                             {
                                 if (!HasActiveWaiters)
                                 {
@@ -604,6 +606,14 @@ namespace Basalt.Kernel.Ipc
             ep->TransferHandles[ep->TransferHead] = 0;
             ep->TransferHead = (ep->TransferHead + 1u) & (MaxTransferInbox - 1u);
             ep->TransferCount--;
+            if (CapabilityTableOps.TryResolveInFlightSlot(
+                (CapabilitySlot*)caller->HandleSlots,
+                TaskManager.MaxHandlesPerTask,
+                outHandle,
+                out CapabilitySlot* recvSlot))
+            {
+                recvSlot->InFlightInbox = 0;
+            }
             return KernelStatus.Ok;
         }
 
@@ -702,6 +712,7 @@ namespace Basalt.Kernel.Ipc
             }
             CapabilitySlot* moveSlot = ((CapabilitySlot*)caller->HandleSlots) + moveSlotIdx;
             if (moveSlot->Kind == ObjectKind.None ||
+                moveSlot->InFlightInbox != 0 ||
                 moveSlot->Kind != HandleCodec.GetKind(handleToMove) ||
                 moveSlot->Generation != HandleCodec.GetGeneration(handleToMove) ||
                 moveSlot->Rights != HandleCodec.GetRights(handleToMove))
@@ -765,6 +776,7 @@ namespace Basalt.Kernel.Ipc
                 return KernelStatus.OutOfMemory;
             }
 
+            (((CapabilitySlot*)receiverTask->HandleSlots) + receiverSlotIndex)->InFlightInbox = 1;
             TaskManager.ClearSlotForLinearMoveLocked(caller, moveSlotIdx);
 
             if (movedKind == ObjectKind.Vmo)
@@ -886,12 +898,14 @@ namespace Basalt.Kernel.Ipc
                             ep->HolderTaskId == caller->TaskId &&
                             ep->HolderSlotIndex == slotIdx &&
                             pollSlot->Generation == gen &&
+                            pollSlot->InFlightInbox == 0 &&
                             pollSlot->Kind == ObjectKind.Channel)
                         {
                             if (KernelPlatform.AtomicLoadAcquireU32(&ep->SignalPending) != 0u &&
                                 KernelPlatform.AtomicCompareExchangeU32(&ep->SignalPending, 0u, 1u) == 1u &&
                                 KernelPlatform.AtomicLoadAcquireU32(&ep->Active) != 0u &&
-                                pollSlot->Generation == gen)
+                                pollSlot->Generation == gen &&
+                                pollSlot->InFlightInbox == 0)
                             {
                                 immediateStatus = KernelStatus.Ok;
                                 signaledIndex = 0;
@@ -1609,23 +1623,22 @@ namespace Basalt.Kernel.Ipc
                 fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
                 {
                     SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
-                    uint liveGen = VmoStore.GetVmoGenerationLocked(ringVmoId);
-                    uint writeSeq = 0;
-                    uint readSeq = 0;
-                    if (liveGen != 0u &&
-                        (ringVmoGen == 0u || liveGen == ringVmoGen) &&
-                        VmoStore.GetVmoByteSizeLocked(ringVmoId) >= requiredBytes &&
-                        VmoStore.ReadBytesByIdLocked(ringVmoId, 0UL, (byte*)&writeSeq, 4UL) == KernelStatus.Ok &&
-                        VmoStore.ReadBytesByIdLocked(ringVmoId, 4UL, (byte*)&readSeq, 4UL) == KernelStatus.Ok)
+                    byte* hdr = VmoStore.TryGetPageZeroVirtLocked(ringVmoId, ringVmoGen, requiredBytes);
+                    if (hdr != null)
                     {
+                        uint* writeSeqPtr = (uint*)(hdr + 0x00);
+                        uint* readSeqPtr = (uint*)(hdr + 0x04);
+                        uint* capMaskPtr = (uint*)(hdr + 0x08);
+                        uint* droppedPtr = (uint*)(hdr + 0x0C);
+                        ulong* snapBasePtr = (ulong*)(hdr + 0x10);
+                        uint writeSeq = KernelPlatform.AtomicLoadAcquireU32(writeSeqPtr);
+                        uint readSeq = KernelPlatform.AtomicLoadAcquireU32(readSeqPtr);
                         if ((writeSeq - readSeq) >= capacity)
                         {
-                            uint dropped = 0;
-                            VmoStore.ReadBytesByIdLocked(ringVmoId, 12UL, (byte*)&dropped, 4UL);
-                            dropped++;
-                            VmoStore.WriteBytesByIdLocked(ringVmoId, 8UL, (byte*)&capMask, 4UL);
-                            VmoStore.WriteBytesByIdLocked(ringVmoId, 12UL, (byte*)&dropped, 4UL);
-                            VmoStore.WriteBytesByIdLocked(ringVmoId, 16UL, (byte*)&snapBase, 8UL);
+                            uint dropped = KernelPlatform.AtomicLoadAcquireU32(droppedPtr) + 1u;
+                            KernelPlatform.AtomicStoreReleaseU64(snapBasePtr, snapBase);
+                            KernelPlatform.AtomicStoreReleaseU32(capMaskPtr, capMask);
+                            KernelPlatform.AtomicStoreReleaseU32(droppedPtr, dropped);
                             notifyOverflow = true;
                         }
                         else
@@ -1650,10 +1663,10 @@ namespace Basalt.Kernel.Ipc
                                 FaultRecord copy = fault;
                                 if (VmoStore.WriteBytesByIdLocked(ringVmoId, slotOff, (byte*)&copy, (ulong)sizeof(FaultRecord)) == KernelStatus.Ok)
                                 {
-                                    uint nextSeq = writeSeq + 1u;
-                                    VmoStore.WriteBytesByIdLocked(ringVmoId, 8UL, (byte*)&capMask, 4UL);
-                                    VmoStore.WriteBytesByIdLocked(ringVmoId, 16UL, (byte*)&snapBase, 8UL);
-                                    wroteOk = VmoStore.WriteBytesByIdLocked(ringVmoId, 0UL, (byte*)&nextSeq, 4UL) == KernelStatus.Ok;
+                                    KernelPlatform.AtomicStoreReleaseU64(snapBasePtr, snapBase);
+                                    KernelPlatform.AtomicStoreReleaseU32(capMaskPtr, capMask);
+                                    KernelPlatform.AtomicStoreReleaseU32(writeSeqPtr, writeSeq + 1u);
+                                    wroteOk = true;
                                 }
                             }
                         }
@@ -1695,20 +1708,22 @@ namespace Basalt.Kernel.Ipc
         /// <summary>Marks an endpoint closed, revokes any undelivered queued handles in its holder, and bumps endpoint generation while holding TaskLock and VmoLock.</summary>
         /// <param name="endpointId">One-based endpoint identifier being closed.</param>
         /// <param name="nowTsc">Current monotonic TSC value.</param>
-        internal static void OnEndpointHandleClosedLocked(uint endpointId, ulong nowTsc)
+        /// <returns>True when all hardware IOMMU teardowns triggered by inbox cleanup succeeded, or false on timeout.</returns>
+        internal static bool OnEndpointHandleClosedLocked(uint endpointId, ulong nowTsc)
         {
             int ignored = 0;
-            OnEndpointHandleClosedLocked(endpointId, nowTsc, orphanTaskIds: null, orphanTaskGens: null, ref ignored, maxOrphans: 0);
+            return OnEndpointHandleClosedLocked(endpointId, nowTsc, orphanTaskIds: null, orphanTaskGens: null, ref ignored, maxOrphans: 0);
         }
 
-        /// <summary>Marks an endpoint closed, revokes undelivered queued handles, and collects unread managed Task handles for deferred teardown while holding TaskLock and VmoLock.</summary>
-        /// <param name="endpointId">One-based endpoint identifier being closed.</param>
+        /// <summary>Iteratively closes an endpoint and any nested unread channel endpoints while collecting all reachable unread managed Task handles.</summary>
+        /// <param name="endpointId">One-based root endpoint identifier being closed.</param>
         /// <param name="nowTsc">Current monotonic TSC value.</param>
         /// <param name="orphanTaskIds">Optional buffer receiving one-based Task IDs of unread managed child tasks.</param>
         /// <param name="orphanTaskGens">Optional buffer receiving expected Task generations of unread managed child tasks.</param>
         /// <param name="orphanTaskCount">Running count of collected unread child tasks.</param>
         /// <param name="maxOrphans">Capacity of <paramref name="orphanTaskIds"/> and <paramref name="orphanTaskGens"/>.</param>
-        internal static void OnEndpointHandleClosedLocked(
+        /// <returns>True when all hardware IOMMU teardowns triggered by inbox cleanup succeeded, or false on timeout.</returns>
+        internal static bool OnEndpointHandleClosedLocked(
             uint endpointId,
             ulong nowTsc,
             uint* orphanTaskIds,
@@ -1718,83 +1733,146 @@ namespace Basalt.Kernel.Ipc
         {
             if (endpointId == 0 || endpointId > MaxEndpoints)
             {
-                return;
-            }
-            ChannelEndpoint* ep = GetEndpointPtr(endpointId);
-            if (ep->Active == 0)
-            {
-                return;
+                return true;
             }
 
-            uint holderTaskId = ep->HolderTaskId;
-            uint queuedCount = ep->TransferCount;
+            uint* epWorklist = stackalloc uint[MaxEndpoints];
             ulong* queuedHandles = stackalloc ulong[MaxTransferInbox];
-            uint copied = 0;
-            uint head = ep->TransferHead;
-            while (copied < queuedCount && copied < (uint)MaxTransferInbox)
-            {
-                queuedHandles[copied] = ep->TransferHandles[head];
-                ep->TransferHandles[head] = 0UL;
-                head = (head + 1u) & (MaxTransferInbox - 1u);
-                copied++;
-            }
+            int epHead = 0;
+            int epTail = 0;
+            epWorklist[epTail++] = endpointId;
+            bool allHardwareSynced = true;
 
-            uint nextGen = ep->EndpointGeneration + 1u;
-            if (nextGen == 0u)
+            while (epHead < epTail)
             {
-                nextGen = 1u;
-            }
-            ep->Active = 0;
-            ep->HolderTaskId = 0;
-            ep->HolderSlotIndex = 0;
-            ep->RingVmoGeneration = 0;
-            ep->EndpointGeneration = nextGen;
-            ep->SignalPending = 0;
-            ep->TransferHead = 0;
-            ep->TransferTail = 0;
-            ep->TransferCount = 0;
+                uint curEpId = epWorklist[epHead++];
+                if (curEpId == 0 || curEpId > MaxEndpoints)
+                {
+                    continue;
+                }
+                ChannelEndpoint* ep = GetEndpointPtr(curEpId);
+                if (ep->Active == 0)
+                {
+                    continue;
+                }
 
-            TaskControlBlock* holder = holderTaskId != 0 ? TaskManager.GetTaskById(holderTaskId) : null;
-            if (holder != null && holder->State != TaskState.Free)
-            {
+                uint holderTaskId = ep->HolderTaskId;
+                uint queuedCount = ep->TransferCount;
+                uint copied = 0;
+                uint head = ep->TransferHead;
+                while (copied < queuedCount && copied < (uint)MaxTransferInbox)
+                {
+                    queuedHandles[copied] = ep->TransferHandles[head];
+                    ep->TransferHandles[head] = 0UL;
+                    head = (head + 1u) & (MaxTransferInbox - 1u);
+                    copied++;
+                }
+
+                uint nextGen = ep->EndpointGeneration + 1u;
+                if (nextGen == 0u)
+                {
+                    nextGen = 1u;
+                }
+                ep->Active = 0;
+                ep->HolderTaskId = 0;
+                ep->HolderSlotIndex = 0;
+                ep->RingVmoGeneration = 0;
+                ep->EndpointGeneration = nextGen;
+                ep->SignalPending = 0;
+                ep->TransferHead = 0;
+                ep->TransferTail = 0;
+                ep->TransferCount = 0;
+
+                TaskControlBlock* holder = holderTaskId != 0 ? TaskManager.GetTaskById(holderTaskId) : null;
+                if (holder == null || holder->State == TaskState.Free)
+                {
+                    continue;
+                }
+
                 for (uint i = 0; i < copied; i++)
                 {
                     ulong qh = queuedHandles[i];
-                    if (qh == 0UL || !TaskManager.TryResolveAnyHandleLocked(holder, qh, out CapabilitySlot* qSlot))
+                    if (qh == 0UL || !CapabilityTableOps.TryResolveInFlightSlot(
+                        (CapabilitySlot*)holder->HandleSlots,
+                        TaskManager.MaxHandlesPerTask,
+                        qh,
+                        out CapabilitySlot* qSlot))
                     {
                         continue;
                     }
                     uint qSlotIdx = HandleCodec.GetSlotIndex(qh);
                     if (qSlot->Kind == ObjectKind.Vmo)
                     {
-                        VmoStore.CloseVmoHandleLocked(holder, qSlot, qSlotIdx);
+                        if (VmoStore.CloseVmoHandleLocked(holder, qSlot, qSlotIdx) != KernelStatus.Ok)
+                        {
+                            allHardwareSynced = false;
+                        }
                     }
                     else if (qSlot->Kind == ObjectKind.DeviceCap)
                     {
-                        IommuDomainStore.OnDeviceCapClosedLocked(holder, qSlot->ObjectId, qSlot->TargetGeneration, qSlot->IsDerivedGrant);
+                        if (!IommuDomainStore.OnDeviceCapClosedLocked(holder, qSlot->ObjectId, qSlot->TargetGeneration, qSlot->IsDerivedGrant))
+                        {
+                            allHardwareSynced = false;
+                        }
                         TaskManager.ClearSlotForLinearMoveLocked(holder, qSlotIdx);
                     }
-                    else if (qSlot->Kind == ObjectKind.Channel || qSlot->Kind == ObjectKind.Thread || qSlot->Kind == ObjectKind.IrqEvent)
+                    else if (qSlot->Kind == ObjectKind.Channel)
                     {
-                        TaskManager.InvalidateHandleSlotLocked(holder, qSlotIdx);
+                        uint nestedEpId = qSlot->ObjectId;
+                        TaskManager.ClearSlotForLinearMoveLocked(holder, qSlotIdx);
+                        if (nestedEpId != 0 && nestedEpId <= MaxEndpoints && GetEndpointPtr(nestedEpId)->Active != 0 && epTail < MaxEndpoints)
+                        {
+                            epWorklist[epTail++] = nestedEpId;
+                        }
+                    }
+                    else if (qSlot->Kind == ObjectKind.Thread)
+                    {
+                        uint thId = qSlot->ObjectId;
+                        uint thGen = qSlot->TargetGeneration;
+                        TaskManager.ClearSlotForLinearMoveLocked(holder, qSlotIdx);
+                        TaskManager.OnQueuedThreadHandleClosedLocked(thId, thGen);
+                    }
+                    else if (qSlot->Kind == ObjectKind.IrqEvent)
+                    {
+                        uint irqId = qSlot->ObjectId;
+                        uint irqGen = qSlot->TargetGeneration;
+                        TaskManager.ClearSlotForLinearMoveLocked(holder, qSlotIdx);
+                        if (!IommuDomainStore.OnIrqEventClosedLocked(irqId, irqGen, nowTsc))
+                        {
+                            allHardwareSynced = false;
+                        }
                     }
                     else if (qSlot->Kind == ObjectKind.Task)
                     {
+                        uint childId = qSlot->ObjectId;
+                        uint childGen = qSlot->TargetGeneration;
                         if (orphanTaskIds != null &&
                             orphanTaskGens != null &&
                             (qSlot->Rights & RightsMask.Manage) != 0 &&
-                            qSlot->ObjectId != 0 &&
-                            qSlot->ObjectId != holder->TaskId &&
-                            orphanTaskCount < maxOrphans)
+                            childId != 0 &&
+                            childId != holder->TaskId)
                         {
-                            orphanTaskIds[orphanTaskCount] = qSlot->ObjectId;
-                            orphanTaskGens[orphanTaskCount] = qSlot->TargetGeneration;
-                            orphanTaskCount++;
+                            bool duplicate = false;
+                            for (int d = 0; d < orphanTaskCount; d++)
+                            {
+                                if (orphanTaskIds[d] == childId && orphanTaskGens[d] == childGen)
+                                {
+                                    duplicate = true;
+                                    break;
+                                }
+                            }
+                            if (!duplicate && orphanTaskCount < maxOrphans)
+                            {
+                                orphanTaskIds[orphanTaskCount] = childId;
+                                orphanTaskGens[orphanTaskCount] = childGen;
+                                orphanTaskCount++;
+                            }
                         }
                         TaskManager.ClearSlotForLinearMoveLocked(holder, qSlotIdx);
                     }
                 }
             }
+            return allHardwareSynced;
         }
 
         /// <summary>Verifies that an active endpoint is held by the exact task and capability slot recorded in <see cref="TaskControlBlock"/>.</summary>

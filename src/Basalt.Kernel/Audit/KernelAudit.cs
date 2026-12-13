@@ -387,7 +387,6 @@ namespace Basalt.Kernel.Audit
                     TaskControlBlock* child = TaskManager.GetTaskSlot(i);
                     if (child->State == TaskState.Free ||
                         child->State == TaskState.Stopping ||
-                        child->State == TaskState.Killed ||
                         child->IsRootTask != 0)
                     {
                         continue;
@@ -447,16 +446,11 @@ namespace Basalt.Kernel.Audit
                         ref report.HandleIntegrityViolations);
                     walkedIommu++;
                 }
-                for (uint q = 0; q < IommuDomainStore.QuarantinedHwFrameCount; q++)
-                {
-                    MarkUniqueOwnedFrame(
-                        IommuDomainStore.GetQuarantinedHwFramePhys(q),
-                        seenWords,
-                        freeWords,
-                        usedWords,
-                        ref report.HandleIntegrityViolations);
-                    walkedIommu++;
-                }
+                walkedIommu += IommuDomainStore.WalkQuarantinedUniqueFrames(
+                    seenWords,
+                    freeWords,
+                    usedWords,
+                    ref report.HandleIntegrityViolations);
                 for (uint d = 1u; d <= IommuDomainStore.MaxDevices; d++)
                 {
                     DeviceDescriptor* dev = IommuDomainStore.GetDevicePtr(d);

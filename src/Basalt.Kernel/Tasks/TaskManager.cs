@@ -490,13 +490,75 @@ namespace Basalt.Kernel.Tasks
             CapabilityTableOps.ClearSlotAndBumpGeneration((CapabilitySlot*)task->HandleSlots, MaxHandlesPerTask, slotIndex);
         }
 
+        /// <summary>Reports whether any live task holds a Manage capability handle targeting <paramref name="targetTaskId"/> and <paramref name="targetGeneration"/>.</summary>
+        /// <param name="targetTaskId">One-based target task identifier.</param>
+        /// <param name="targetGeneration">Expected target task object generation.</param>
+        /// <returns>True when a live owner Manage handle exists for the task.</returns>
+        internal static bool HasLiveManageHandleLocked(uint targetTaskId, uint targetGeneration)
+        {
+            if (targetTaskId == 0 || targetGeneration == 0)
+            {
+                return false;
+            }
+            for (int p = 0; p < MaxTasks; p++)
+            {
+                TaskControlBlock* holder = GetTaskSlot(p);
+                if (holder->State == TaskState.Free)
+                {
+                    continue;
+                }
+                CapabilitySlot* hSlots = (CapabilitySlot*)holder->HandleSlots;
+                for (int s = 0; s < MaxHandlesPerTask; s++)
+                {
+                    if (hSlots[s].Kind == ObjectKind.Task &&
+                        (hSlots[s].Rights & RightsMask.Manage) != 0 &&
+                        hSlots[s].ObjectId == targetTaskId &&
+                        hSlots[s].TargetGeneration == targetGeneration)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        /// <summary>Finalizes a <see cref="TaskState.Killed"/> tombstone slot back to <see cref="TaskState.Free"/> once its owner Manage handle closes.</summary>
+        /// <param name="task">Task control block in <see cref="TaskState.Killed"/> state.</param>
+        /// <param name="expectedGeneration">Expected object generation, or 0 to match any live generation.</param>
+        internal static void ReleaseKilledTombstoneLocked(TaskControlBlock* task, uint expectedGeneration)
+        {
+            if (task == null || task->State != TaskState.Killed)
+            {
+                return;
+            }
+            if (expectedGeneration != 0u && task->ObjectGeneration != expectedGeneration)
+            {
+                return;
+            }
+            task->State = TaskState.Free;
+            task->TaskId = 0;
+            task->IsRootTask = 0;
+        }
+
+        /// <summary>Notifies <see cref="ThreadManager"/> when an unread queued thread handle is closed during channel inbox cleanup.</summary>
+        /// <param name="threadId">One-based thread identifier.</param>
+        /// <param name="targetGeneration">Expected thread object generation.</param>
+        internal static void OnQueuedThreadHandleClosedLocked(uint threadId, uint targetGeneration)
+        {
+            if (threadId != 0)
+            {
+                ThreadManager.OnThreadHandleClosedLocked(threadId, targetGeneration);
+            }
+        }
+
         /// <summary>Clears a capability slot, closes owned channel endpoints or reaps thread refs, and bumps generation while holding <see cref="TaskLock"/>.</summary>
         /// <param name="task">Task owning the handle table.</param>
         /// <param name="slotIndex">Zero-based slot index to invalidate.</param>
-        internal static void InvalidateHandleSlotLocked(TaskControlBlock* task, uint slotIndex)
+        /// <returns>True when all hardware IOMMU operations triggered by closure succeeded, or false on timeout.</returns>
+        internal static bool InvalidateHandleSlotLocked(TaskControlBlock* task, uint slotIndex)
         {
             int ignored = 0;
-            InvalidateHandleSlotLocked(task, slotIndex, orphanTaskIds: null, orphanTaskGens: null, ref ignored, maxOrphans: 0);
+            return InvalidateHandleSlotLocked(task, slotIndex, orphanTaskIds: null, orphanTaskGens: null, ref ignored, maxOrphans: 0);
         }
 
         /// <summary>Clears a capability slot, closes owned endpoints, and collects any unread managed Task handles while holding <see cref="TaskLock"/> and <see cref="VmoStore.VmoLock"/>.</summary>
@@ -506,7 +568,8 @@ namespace Basalt.Kernel.Tasks
         /// <param name="orphanTaskGens">Optional buffer receiving expected generations of unread managed child tasks.</param>
         /// <param name="orphanTaskCount">Running count of collected unread child tasks.</param>
         /// <param name="maxOrphans">Capacity of the orphan buffers.</param>
-        internal static void InvalidateHandleSlotLocked(
+        /// <returns>True when all hardware IOMMU operations triggered by closure succeeded, or false on timeout.</returns>
+        internal static bool InvalidateHandleSlotLocked(
             TaskControlBlock* task,
             uint slotIndex,
             uint* orphanTaskIds,
@@ -516,7 +579,7 @@ namespace Basalt.Kernel.Tasks
         {
             if (slotIndex >= MaxHandlesPerTask)
             {
-                return;
+                return true;
             }
             CapabilitySlot* slots = (CapabilitySlot*)task->HandleSlots;
             ObjectKind prevKind = slots[slotIndex].Kind;
@@ -525,16 +588,17 @@ namespace Basalt.Kernel.Tasks
             CapabilityTableOps.ClearSlotAndBumpGeneration(slots, MaxHandlesPerTask, slotIndex);
             if (prevKind == ObjectKind.Channel && prevObjectId != 0)
             {
-                ChannelStore.OnEndpointHandleClosedLocked(prevObjectId, CpuNative.Rdtsc(), orphanTaskIds, orphanTaskGens, ref orphanTaskCount, maxOrphans);
+                return ChannelStore.OnEndpointHandleClosedLocked(prevObjectId, CpuNative.Rdtsc(), orphanTaskIds, orphanTaskGens, ref orphanTaskCount, maxOrphans);
             }
-            else if (prevKind == ObjectKind.Thread && prevObjectId != 0)
+            if (prevKind == ObjectKind.Thread && prevObjectId != 0)
             {
                 ThreadManager.OnThreadHandleClosedLocked(prevObjectId, prevTargetGen);
             }
             else if (prevKind == ObjectKind.IrqEvent && prevObjectId != 0)
             {
-                IommuDomainStore.OnIrqEventClosedLocked(prevObjectId, prevTargetGen, CpuNative.Rdtsc());
+                return IommuDomainStore.OnIrqEventClosedLocked(prevObjectId, prevTargetGen, CpuNative.Rdtsc());
             }
+            return true;
         }
 
         /// <summary>Checks whether a thread object satisfies a WaitSetWait predicate matching <paramref name="targetGeneration"/> while holding TaskLock.</summary>
@@ -588,7 +652,7 @@ namespace Basalt.Kernel.Tasks
                 return;
             }
             th->Context.Rax = (ulong)(long)status;
-            th->Context.Rdx = signaledIndex;
+            th->Context.Rdx = (long)status < 0L ? 0UL : signaledIndex;
             th->State = ThreadState.Ready;
             Scheduler.SubmitThread(th, targetCpuId);
         }
@@ -639,9 +703,19 @@ namespace Basalt.Kernel.Tasks
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
 
+                if (task->State == TaskState.Killed)
+                {
+                    if (!freeze &&
+                        (expectedGeneration == 0u || task->ObjectGeneration == expectedGeneration) &&
+                        !HasLiveManageHandleLocked(task->TaskId, task->ObjectGeneration))
+                    {
+                        ReleaseKilledTombstoneLocked(task, expectedGeneration);
+                    }
+                    IrqSpinLock.Release(tlk, tok);
+                    return;
+                }
                 if (task->State == TaskState.Free ||
-                    task->State == TaskState.Stopping ||
-                    task->State == TaskState.Killed)
+                    task->State == TaskState.Stopping)
                 {
                     IrqSpinLock.Release(tlk, tok);
                     return;
@@ -800,7 +874,7 @@ namespace Basalt.Kernel.Tasks
                 {
                     if (slots[s].Kind != ObjectKind.None)
                     {
-                        InvalidateHandleSlotLocked(task, s);
+                        InvalidateHandleSlotLocked(task, s, childIds, childGens, ref childCount, MaxTasks);
                     }
                 }
 
@@ -825,15 +899,24 @@ namespace Basalt.Kernel.Tasks
                 task->TrampolinePhys = 0;
             }
 
-            task->State = TaskState.Free;
-            task->TaskId = 0;
             task->ThreadCount = 0;
             task->ActiveCpuMask = 0;
             task->FrozenInspectorToken = 0;
             task->SupervisorFaultEndpointId = 0;
             task->SupervisorFaultEndpointGen = 0;
-            task->IsRootTask = 0;
             task->FaultCorrelationId = 0;
+
+            if (task->IsRootTask == 0u && HasLiveManageHandleLocked(id, task->ObjectGeneration))
+            {
+                task->State = TaskState.Killed;
+                task->TaskId = id;
+            }
+            else
+            {
+                task->State = TaskState.Free;
+                task->TaskId = 0;
+                task->IsRootTask = 0;
+            }
         }
     }
 }

@@ -140,7 +140,7 @@ namespace Basalt.Kernel.Tasks
                     return;
                 }
                 frame->ReturnStatus = (long)waitStatus;
-                frame->OutValue0 = signaledIndex;
+                frame->OutValue0 = (long)waitStatus < 0L ? 0UL : signaledIndex;
                 UnwindIfTaskStoppedOrFrozen(caller, thread, frame);
                 return;
             }

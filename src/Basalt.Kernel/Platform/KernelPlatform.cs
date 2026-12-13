@@ -91,6 +91,14 @@ namespace Basalt.Kernel.Platform
             CpuNative.VolatileWriteU32(target, value);
         }
 
+        /// <summary>Writes a 64-bit unsigned integer with release semantics on x86_64 TSO.</summary>
+        /// <param name="target">Pointer to the 64-bit target.</param>
+        /// <param name="value">Value to store.</param>
+        internal static void AtomicStoreReleaseU64(ulong* target, ulong value)
+        {
+            CpuNative.VolatileWriteU64(target, value);
+        }
+
         /// <summary>Services any pending cross-core TLB shootdown IPI targeting this core while spinning with IF=0.</summary>
         internal static void PollIpiWhileSpinning()
         {

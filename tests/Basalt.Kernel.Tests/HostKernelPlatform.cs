@@ -5,11 +5,11 @@ using System.Threading;
 
 namespace Basalt.Kernel.Platform
 {
-    /// <summary>Implements the Ring-0 <see cref="KernelPlatform"/> contract over a 32 MiB host RAM arena for Linux unit, parallel, and fuzz tests.</summary>
+    /// <summary>Implements the Ring-0 <see cref="KernelPlatform"/> contract over a 64 MiB host RAM arena for Linux unit, parallel, and fuzz tests.</summary>
     internal static unsafe class KernelPlatform
     {
-        /// <summary>Total simulated physical RAM size in bytes (32 MiB).</summary>
-        internal const ulong ArenaSize = 32UL * 1024UL * 1024UL;
+        /// <summary>Total simulated physical RAM size in bytes (64 MiB).</summary>
+        internal const ulong ArenaSize = 64UL * 1024UL * 1024UL;
 
         /// <summary>Base pointer to the 4 KiB-aligned unmanaged host memory arena.</summary>
         private static byte* _arenaBase;
@@ -198,6 +198,14 @@ namespace Basalt.Kernel.Platform
         /// <param name="target">Pointer to the 32-bit target.</param>
         /// <param name="value">Value to store.</param>
         internal static void AtomicStoreReleaseU32(uint* target, uint value)
+        {
+            Volatile.Write(ref *target, value);
+        }
+
+        /// <summary>Writes a 64-bit unsigned integer with release semantics.</summary>
+        /// <param name="target">Pointer to the 64-bit target.</param>
+        /// <param name="value">Value to store.</param>
+        internal static void AtomicStoreReleaseU64(ulong* target, ulong value)
         {
             Volatile.Write(ref *target, value);
         }

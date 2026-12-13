@@ -2,6 +2,7 @@
 .text
 
 .extern AbiFuzzSiblingEntry
+.extern AbiFuzzWaitHelperEntry
 
 .global AbiFuzzSiblingStub
 AbiFuzzSiblingStub:
@@ -18,6 +19,23 @@ AbiFuzzSiblingStub:
 .global AbiFuzzGetSiblingStubAddr
 AbiFuzzGetSiblingStubAddr:
     lea rax, [rip + AbiFuzzSiblingStub]
+    ret
+
+.global AbiFuzzWaitHelperStub
+AbiFuzzWaitHelperStub:
+    mov rcx, rdi
+    sub rsp, 40
+    call AbiFuzzWaitHelperEntry
+    mov rax, 8
+    mov rdi, 0xBA5A1708E8170001
+    mov r11, 0x00007FFFFFFF0000
+    call r11
+.Laf_wait_trap:
+    ud2
+
+.global AbiFuzzGetWaitHelperStubAddr
+AbiFuzzGetWaitHelperStubAddr:
+    lea rax, [rip + AbiFuzzWaitHelperStub]
     ret
 
 .global AbiFuzzTriggerKnownFreezeFault

@@ -85,8 +85,8 @@ namespace Basalt.Kernel.Memory
         /// <summary>Monotonically incremented generation counter preventing stale RingVmoId aliasing across VMO reuse.</summary>
         internal uint ObjectGeneration;
 
-        /// <summary>Explicit 8-byte alignment padding.</summary>
-        internal uint GenerationPad;
+        /// <summary>Non-zero when any IOMMU DMA invalidation referencing this VMO timed out and backing frames must be quarantined on teardown.</summary>
+        internal uint UnconfirmedDma;
 
         /// <summary>Physical addresses of up to 8 4 KiB frame-list pages holding 512 backing frame addresses each.</summary>
         internal fixed ulong FrameListPages[8];
@@ -196,6 +196,21 @@ namespace Basalt.Kernel.Memory
             return vmoId < MaxVmos && GetVmoPtr(vmoId)->Active != 0;
         }
 
+        /// <summary>Marks an active VMO as having unconfirmed hardware DMA invalidation so its backing frames are quarantined on destruction.</summary>
+        /// <param name="vmoId">Zero-based VMO slot identifier.</param>
+        internal static void MarkUnconfirmedDmaLocked(uint vmoId)
+        {
+            if (vmoId >= MaxVmos)
+            {
+                return;
+            }
+            VmoObject* vmo = GetVmoPtr(vmoId);
+            if (vmo->Active != 0)
+            {
+                vmo->UnconfirmedDma = 1u;
+            }
+        }
+
         /// <summary>Returns the current object generation counter of an active VMO while holding VmoLock.</summary>
         /// <param name="vmoId">Zero-based VMO slot identifier.</param>
         /// <returns>Non-zero generation counter when active, or 0 otherwise.</returns>
@@ -207,6 +222,29 @@ namespace Basalt.Kernel.Memory
             }
             VmoObject* vmo = GetVmoPtr(vmoId);
             return vmo->Active != 0 ? vmo->ObjectGeneration : 0u;
+        }
+
+        /// <summary>Validates VMO liveness, generation, and minimum byte length and returns a higher-half pointer to page 0 while holding VmoLock.</summary>
+        /// <param name="vmoId">Zero-based VMO slot identifier.</param>
+        /// <param name="expectedGen">Expected object generation, or 0 to match any live generation.</param>
+        /// <param name="minByteSize">Minimum required VMO byte length.</param>
+        /// <returns>Higher-half virtual pointer to page 0, or null if validation failed.</returns>
+        internal static byte* TryGetPageZeroVirtLocked(uint vmoId, uint expectedGen, ulong minByteSize)
+        {
+            if (vmoId >= MaxVmos)
+            {
+                return null;
+            }
+            VmoObject* vmo = GetVmoPtr(vmoId);
+            if (vmo->Active == 0 ||
+                (expectedGen != 0u && vmo->ObjectGeneration != expectedGen) ||
+                vmo->ByteSize < minByteSize ||
+                vmo->PageCount == 0)
+            {
+                return null;
+            }
+            ulong phys0 = GetBackingFramePhys(vmo, 0u);
+            return phys0 != 0 ? (byte*)PhysicalAllocator.PhysToVirt(phys0) : null;
         }
 
         /// <summary>Returns the page-rounded byte size of an active VMO while holding VmoLock.</summary>
@@ -966,7 +1004,12 @@ namespace Basalt.Kernel.Memory
             ulong reqEnd = vaddrHint + length;
 
             VmoMappingEntry* mappings = GetMappingsPtr(vmoId);
-            int matchIdx = -1;
+            if (!TryVerifyContiguousSpanLocked(mappings, targetTask->TaskId, callerIsDerived, vaddrHint, reqEnd, startPage, out bool accessDenied))
+            {
+                return accessDenied ? KernelStatus.AccessDenied : KernelStatus.InvalidArgument;
+            }
+
+            int enclosingIdx = -1;
             int freeIdx = -1;
             for (int i = 0; i < MaxMappingsPerVmo; i++)
             {
@@ -984,46 +1027,14 @@ namespace Basalt.Kernel.Memory
                 }
                 ulong entryStart = mappings[i].UserVirt;
                 ulong entryEnd = entryStart + ((ulong)mappings[i].PageCount * Page4K);
-                if (vaddrHint >= entryStart && reqEnd <= entryEnd)
+                if (entryStart < vaddrHint && entryEnd > reqEnd)
                 {
-                    uint deltaPages = (uint)((vaddrHint - entryStart) >> 12);
-                    if (mappings[i].StartPage + deltaPages == startPage)
-                    {
-                        if (callerIsDerived != 0 && mappings[i].IsDerivedGrant == 0)
-                        {
-                            return KernelStatus.AccessDenied;
-                        }
-                        matchIdx = i;
-                        break;
-                    }
+                    enclosingIdx = i;
                 }
             }
-            if (matchIdx < 0)
+            if (enclosingIdx >= 0 && freeIdx < 0)
             {
-                return KernelStatus.InvalidArgument;
-            }
-
-            ulong mStart = mappings[matchIdx].UserVirt;
-            ulong mEnd = mStart + ((ulong)mappings[matchIdx].PageCount * Page4K);
-            bool hasLeft = vaddrHint > mStart;
-            bool hasRight = reqEnd < mEnd;
-            if (hasLeft && hasRight)
-            {
-                if (freeIdx < 0)
-                {
-                    for (int i = matchIdx + 1; i < MaxMappingsPerVmo; i++)
-                    {
-                        if (mappings[i].Active == 0)
-                        {
-                            freeIdx = i;
-                            break;
-                        }
-                    }
-                }
-                if (freeIdx < 0)
-                {
-                    return KernelStatus.OutOfMemory;
-                }
+                return KernelStatus.OutOfMemory;
             }
 
             for (uint p = 0; p < pageCount; p++)
@@ -1031,31 +1042,48 @@ namespace Basalt.Kernel.Memory
                 PageTables.UnmapUser4K(targetTask->Pml4Physical, vaddrHint + ((ulong)p * Page4K));
             }
 
-            if (!hasLeft && !hasRight)
+            for (int i = 0; i < MaxMappingsPerVmo; i++)
             {
-                mappings[matchIdx].Active = 0;
-            }
-            else if (!hasLeft && hasRight)
-            {
-                mappings[matchIdx].UserVirt = reqEnd;
-                mappings[matchIdx].StartPage = startPage + pageCount;
-                mappings[matchIdx].PageCount -= pageCount;
-            }
-            else if (hasLeft && !hasRight)
-            {
-                mappings[matchIdx].PageCount = (uint)((vaddrHint - mStart) >> 12);
-            }
-            else
-            {
-                uint leftPages = (uint)((vaddrHint - mStart) >> 12);
-                uint rightPages = (uint)((mEnd - reqEnd) >> 12);
-                mappings[freeIdx].Active = 1;
-                mappings[freeIdx].TaskId = mappings[matchIdx].TaskId;
-                mappings[freeIdx].UserVirt = reqEnd;
-                mappings[freeIdx].PageCount = rightPages;
-                mappings[freeIdx].StartPage = startPage + pageCount;
-                mappings[freeIdx].IsDerivedGrant = mappings[matchIdx].IsDerivedGrant;
-                mappings[matchIdx].PageCount = leftPages;
+                if (mappings[i].Active == 0 || mappings[i].TaskId != targetTask->TaskId)
+                {
+                    continue;
+                }
+                ulong mStart = mappings[i].UserVirt;
+                ulong mEnd = mStart + ((ulong)mappings[i].PageCount * Page4K);
+                if (mEnd <= vaddrHint || mStart >= reqEnd)
+                {
+                    continue;
+                }
+                bool hasLeft = vaddrHint > mStart;
+                bool hasRight = reqEnd < mEnd;
+                if (!hasLeft && !hasRight)
+                {
+                    mappings[i].Active = 0;
+                }
+                else if (!hasLeft && hasRight)
+                {
+                    uint trimPages = (uint)((reqEnd - mStart) >> 12);
+                    mappings[i].UserVirt = reqEnd;
+                    mappings[i].StartPage += trimPages;
+                    mappings[i].PageCount -= trimPages;
+                }
+                else if (hasLeft && !hasRight)
+                {
+                    mappings[i].PageCount = (uint)((vaddrHint - mStart) >> 12);
+                }
+                else
+                {
+                    uint leftPages = (uint)((vaddrHint - mStart) >> 12);
+                    uint rightPages = (uint)((mEnd - reqEnd) >> 12);
+                    mappings[freeIdx].Active = 1;
+                    mappings[freeIdx].TaskId = mappings[i].TaskId;
+                    mappings[freeIdx].UserVirt = reqEnd;
+                    mappings[freeIdx].PageCount = rightPages;
+                    mappings[freeIdx].StartPage = startPage + pageCount;
+                    mappings[freeIdx].IsDerivedGrant = mappings[i].IsDerivedGrant;
+                    mappings[i].PageCount = leftPages;
+                    break;
+                }
             }
 
             ulong shootdownMask = KernelPlatform.AtomicReadFencedU64(&targetTask->ActiveCpuMask);
@@ -1066,6 +1094,70 @@ namespace Basalt.Kernel.Memory
 
             outUnmappedVaddr = vaddrHint;
             return KernelStatus.Ok;
+        }
+
+        /// <summary>Verifies that [<paramref name="vaddrHint"/>, <paramref name="reqEnd"/>) is fully covered by contiguous matching mapping records of one VMO.</summary>
+        /// <param name="mappings">Mapping record table for the target VMO.</param>
+        /// <param name="taskId">Target task identifier.</param>
+        /// <param name="callerIsDerived">Non-zero when invoked through an attenuated derived VMO handle.</param>
+        /// <param name="vaddrHint">Inclusive Ring-3 virtual start address.</param>
+        /// <param name="reqEnd">Exclusive Ring-3 virtual end address.</param>
+        /// <param name="startPage">Expected starting VMO page index at <paramref name="vaddrHint"/>.</param>
+        /// <param name="accessDenied">Set to true if the span is covered but touches a root mapping via a derived handle.</param>
+        /// <returns>True when the entire requested span is covered and permitted for the caller.</returns>
+        private static bool TryVerifyContiguousSpanLocked(
+            VmoMappingEntry* mappings,
+            uint taskId,
+            byte callerIsDerived,
+            ulong vaddrHint,
+            ulong reqEnd,
+            uint startPage,
+            out bool accessDenied)
+        {
+            accessDenied = false;
+            ulong curVirt = vaddrHint;
+            uint curPage = startPage;
+            bool sawRoot = false;
+            while (curVirt < reqEnd)
+            {
+                bool advanced = false;
+                for (int i = 0; i < MaxMappingsPerVmo; i++)
+                {
+                    if (mappings[i].Active == 0 || mappings[i].TaskId != taskId)
+                    {
+                        continue;
+                    }
+                    ulong entryStart = mappings[i].UserVirt;
+                    ulong entryEnd = entryStart + ((ulong)mappings[i].PageCount * Page4K);
+                    if (curVirt >= entryStart && curVirt < entryEnd)
+                    {
+                        uint deltaPages = (uint)((curVirt - entryStart) >> 12);
+                        if (mappings[i].StartPage + deltaPages != curPage)
+                        {
+                            return false;
+                        }
+                        if (mappings[i].IsDerivedGrant == 0)
+                        {
+                            sawRoot = true;
+                        }
+                        ulong nextVirt = entryEnd < reqEnd ? entryEnd : reqEnd;
+                        curPage += (uint)((nextVirt - curVirt) >> 12);
+                        curVirt = nextVirt;
+                        advanced = true;
+                        break;
+                    }
+                }
+                if (!advanced)
+                {
+                    return false;
+                }
+            }
+            if (callerIsDerived != 0 && sawRoot)
+            {
+                accessDenied = true;
+                return false;
+            }
+            return true;
         }
 
         /// <summary>Updates W^X page protections in-place on an existing matching mapping of <paramref name="vmoId"/> inside <paramref name="targetTask"/> while holding TaskLock and VmoLock.</summary>
@@ -1115,31 +1207,12 @@ namespace Basalt.Kernel.Memory
             ulong reqEnd = vaddrHint + length;
 
             VmoMappingEntry* mappings = GetMappingsPtr(vmoId);
-            bool foundMatch = false;
-            for (int i = 0; i < MaxMappingsPerVmo; i++)
+            if (!TryVerifyContiguousSpanLocked(mappings, targetTask->TaskId, callerIsDerived, vaddrHint, reqEnd, startPage, out bool accessDenied))
             {
-                if (mappings[i].Active == 0 || mappings[i].TaskId != targetTask->TaskId)
+                if (accessDenied)
                 {
-                    continue;
+                    return KernelStatus.AccessDenied;
                 }
-                ulong entryStart = mappings[i].UserVirt;
-                ulong entryEnd = entryStart + ((ulong)mappings[i].PageCount * Page4K);
-                if (vaddrHint >= entryStart && reqEnd <= entryEnd)
-                {
-                    uint deltaPages = (uint)((vaddrHint - entryStart) >> 12);
-                    if (mappings[i].StartPage + deltaPages == startPage)
-                    {
-                        if (callerIsDerived != 0 && mappings[i].IsDerivedGrant == 0)
-                        {
-                            return KernelStatus.AccessDenied;
-                        }
-                        foundMatch = true;
-                        break;
-                    }
-                }
-            }
-            if (!foundMatch)
-            {
                 for (uint p = 0; p < pageCount; p++)
                 {
                     if (PageTables.TryLookupUserPte(targetTask->Pml4Physical, vaddrHint + ((ulong)p * Page4K), out _))
@@ -1238,16 +1311,36 @@ namespace Basalt.Kernel.Memory
             uint pageCount = (uint)(length >> 12);
 
             VmoMappingEntry* mappings = GetMappingsPtr(vmoId);
+            ulong reqEnd = vaddrHint + length;
             int mapIdx = -1;
+            int leftIdx = -1;
+            int rightIdx = -1;
             for (int i = 0; i < MaxMappingsPerVmo; i++)
             {
                 if (mappings[i].Active == 0)
                 {
-                    mapIdx = i;
-                    break;
+                    if (mapIdx < 0)
+                    {
+                        mapIdx = i;
+                    }
+                    continue;
+                }
+                if (mappings[i].TaskId != targetTask->TaskId || mappings[i].IsDerivedGrant != isDerivedGrant)
+                {
+                    continue;
+                }
+                ulong entryStart = mappings[i].UserVirt;
+                ulong entryEnd = entryStart + ((ulong)mappings[i].PageCount * Page4K);
+                if (entryEnd == vaddrHint && mappings[i].StartPage + mappings[i].PageCount == startPage)
+                {
+                    leftIdx = i;
+                }
+                else if (entryStart == reqEnd && startPage + pageCount == mappings[i].StartPage)
+                {
+                    rightIdx = i;
                 }
             }
-            if (mapIdx < 0)
+            if (leftIdx < 0 && rightIdx < 0 && mapIdx < 0)
             {
                 return KernelStatus.OutOfMemory;
             }
@@ -1275,12 +1368,30 @@ namespace Basalt.Kernel.Memory
                 }
             }
 
-            mappings[mapIdx].Active = 1;
-            mappings[mapIdx].TaskId = targetTask->TaskId;
-            mappings[mapIdx].UserVirt = vaddrHint;
-            mappings[mapIdx].PageCount = pageCount;
-            mappings[mapIdx].StartPage = startPage;
-            mappings[mapIdx].IsDerivedGrant = isDerivedGrant;
+            if (leftIdx >= 0 && rightIdx >= 0)
+            {
+                mappings[leftIdx].PageCount += pageCount + mappings[rightIdx].PageCount;
+                mappings[rightIdx].Active = 0;
+            }
+            else if (leftIdx >= 0)
+            {
+                mappings[leftIdx].PageCount += pageCount;
+            }
+            else if (rightIdx >= 0)
+            {
+                mappings[rightIdx].UserVirt = vaddrHint;
+                mappings[rightIdx].StartPage = startPage;
+                mappings[rightIdx].PageCount += pageCount;
+            }
+            else
+            {
+                mappings[mapIdx].Active = 1;
+                mappings[mapIdx].TaskId = targetTask->TaskId;
+                mappings[mapIdx].UserVirt = vaddrHint;
+                mappings[mapIdx].PageCount = pageCount;
+                mappings[mapIdx].StartPage = startPage;
+                mappings[mapIdx].IsDerivedGrant = isDerivedGrant;
+            }
 
             outMappedVaddr = vaddrHint;
             return KernelStatus.Ok;
@@ -1449,11 +1560,11 @@ namespace Basalt.Kernel.Memory
             return dmaFlushed ? KernelStatus.Ok : KernelStatus.HardwareError;
         }
 
-        /// <summary>Closes a VMO capability handle, destroying the VMO with shootdown-before-free when closing the root handle.</summary>
+        /// <summary>Closes a VMO capability handle, destroying the VMO with shootdown-before-free on root close and propagating HardwareError on unconfirmed DMA.</summary>
         /// <param name="caller">Task closing the handle.</param>
         /// <param name="slot">Validated VMO capability slot pointer.</param>
         /// <param name="slotIndex">Zero-based slot index inside <paramref name="caller"/>.</param>
-        /// <returns><see cref="KernelStatus.Ok"/> once closed.</returns>
+        /// <returns><see cref="KernelStatus.Ok"/> once closed cleanly, or <see cref="KernelStatus.HardwareError"/> when DMA invalidation failed and frames were quarantined.</returns>
         internal static KernelStatus CloseVmoHandleLocked(TaskControlBlock* caller, CapabilitySlot* slot, uint slotIndex)
         {
             uint vmoId = slot->ObjectId;
@@ -1481,8 +1592,7 @@ namespace Basalt.Kernel.Memory
                 }
                 return KernelStatus.Ok;
             }
-            DestroyVmoByIdLocked(vmoId);
-            return KernelStatus.Ok;
+            return DestroyVmoByIdLocked(vmoId) ? KernelStatus.Ok : KernelStatus.HardwareError;
         }
 
         /// <summary>Unmaps all mappings of <paramref name="vmoId"/>, invalidates derived handles, shoots down TLBs, and frees physical frames.</summary>
@@ -1500,27 +1610,30 @@ namespace Basalt.Kernel.Memory
             }
         }
 
-        /// <summary>Unmaps, shoots down TLBs, and frees every physical frame belonging to <paramref name="vmoId"/> while holding TaskLock and VmoLock.</summary>
+        /// <summary>Unmaps, shoots down TLBs, and frees or quarantines every physical frame belonging to <paramref name="vmoId"/> while holding TaskLock and VmoLock.</summary>
         /// <param name="vmoId">Zero-based VMO descriptor identifier.</param>
-        internal static void DestroyVmoByIdLocked(uint vmoId)
+        /// <returns>True when all hardware DMA invalidations for this VMO were confirmed, or false when backing frames had to be quarantined.</returns>
+        internal static bool DestroyVmoByIdLocked(uint vmoId)
         {
             if (vmoId >= MaxVmos)
             {
-                return;
+                return true;
             }
             VmoObject* vmo = GetVmoPtr(vmoId);
             if (vmo->Active == 0)
             {
-                return;
+                return true;
             }
 
             bool dmaFlushed = IommuDomainStore.UnbindVmoDmaLocked(vmoId, derivedOnly: false);
+            bool confirmed = dmaFlushed && vmo->UnconfirmedDma == 0u;
             ulong shootdownMask = UnmapAndInvalidateVmoLocked(vmoId);
             if (shootdownMask != 0)
             {
                 KernelPlatform.ShootdownTlb(shootdownMask, 0, fullFlush: true);
             }
-            FreeVmoFramesLocked(vmo, quarantineBackingFrames: !dmaFlushed);
+            FreeVmoFramesLocked(vmo, quarantineBackingFrames: !confirmed);
+            return confirmed;
         }
 
         /// <summary>Unmaps all active mappings and invalidates derived handles for <paramref name="vmoId"/>, returning the fenced active-CPU shootdown mask.</summary>
@@ -1646,7 +1759,7 @@ namespace Basalt.Kernel.Memory
                 {
                     continue;
                 }
-                if (!IommuDomainStore.UnbindVmoDmaLocked(v, derivedOnly: false))
+                if (!IommuDomainStore.UnbindVmoDmaLocked(v, derivedOnly: false) || vmo->UnconfirmedDma != 0u)
                 {
                     unconfirmedDma[v] = true;
                 }

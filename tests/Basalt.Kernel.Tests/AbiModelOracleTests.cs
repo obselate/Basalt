@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Audit;
 using Basalt.Kernel.Capabilities;
@@ -6,6 +7,7 @@ using Basalt.Kernel.Io;
 using Basalt.Kernel.Ipc;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
+using Basalt.Kernel.Sched;
 using Basalt.Kernel.Sync;
 using Basalt.Kernel.Tasks;
 
@@ -29,6 +31,7 @@ namespace Basalt.Kernel.Tests
             VerifyFaultRingSizingAndOverflow(resetWorld);
             VerifyOrphanReclamationAndSelfRevoke(resetWorld);
             VerifyDeviceCapLeasesAndIommuFaultInjection(resetWorld);
+            VerifyRound2BlockersAndConcurrency(resetWorld);
             RunStatefulDifferentialModelChecker(seed, ModelCheckerSteps, resetWorld);
         }
 
@@ -56,17 +59,23 @@ namespace Basalt.Kernel.Tests
             Assert(!PageTables.TryLookupUserPte(task->Pml4Physical, OracleVirtBase + PageTables.Page4K, out _), "Page 1 must be unmapped after middle unmap");
             Assert(PageTables.TryLookupUserPte(task->Pml4Physical, OracleVirtBase + (2UL * PageTables.Page4K), out _), "Page 2 must remain mapped after middle unmap");
 
-            Assert(SyscallContractCore.DispatchDualTargetCall(task, 1UL, 0UL, vmo, OracleVirtBase, 0UL, PageTables.Page4K, (ulong)MapProt.None, 8UL, out _, out _) == KernelStatus.Ok, "Head unmap failed");
-            Assert(SyscallContractCore.DispatchDualTargetCall(task, 1UL, 0UL, vmo, OracleVirtBase + (3UL * PageTables.Page4K), 3UL * PageTables.Page4K, PageTables.Page4K, (ulong)MapProt.None, 9UL, out _, out _) == KernelStatus.Ok, "Tail unmap failed");
-            Assert(SyscallContractCore.DispatchDualTargetCall(task, 1UL, 0UL, vmo, OracleVirtBase + (2UL * PageTables.Page4K), 2UL * PageTables.Page4K, PageTables.Page4K, (ulong)MapProt.None, 10UL, out _, out _) == KernelStatus.Ok, "Final page unmap failed");
-            Assert(!PageTables.TryLookupUserPte(task->Pml4Physical, OracleVirtBase + (2UL * PageTables.Page4K), out _), "Final page remained mapped");
+            Assert(SyscallContractCore.DispatchDualTargetCall(task, 1UL, 0UL, vmo, OracleVirtBase + PageTables.Page4K, PageTables.Page4K, PageTables.Page4K, (ulong)(MapProt.Read | MapProt.Write), 8UL, out _, out _) == KernelStatus.Ok, "Refilling middle split page failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(task, 1UL, 0UL, vmo, OracleVirtBase, 0UL, 4UL * PageTables.Page4K, (ulong)(MapProt.Read | MapProt.Replace), 9UL, out _, out _) == KernelStatus.Ok, "Full-span Replace after split-and-refill must succeed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(task, 1UL, 0UL, vmo, OracleVirtBase, 0UL, 4UL * PageTables.Page4K, (ulong)MapProt.None, 10UL, out _, out _) == KernelStatus.Ok, "Full-span Unmap after split-and-refill must succeed");
+            Assert(!PageTables.TryLookupUserPte(task->Pml4Physical, OracleVirtBase + (2UL * PageTables.Page4K), out _), "Page 2 remained mapped after full-span unmap");
 
             Assert(SyscallContractCore.DispatchDualTargetCall(task, 2UL, vmo, (ulong)(RightsMask.Read | RightsMask.Map), 0UL, 0UL, 0UL, 0UL, 11UL, out ulong derived, out _) == KernelStatus.Ok, "Call 2 VmoGrant failed");
-            Assert(SyscallContractCore.DispatchDualTargetCall(task, 1UL, 0UL, derived, OracleVirtBase, 0UL, PageTables.Page4K, (ulong)MapProt.Read, 12UL, out _, out _) == KernelStatus.Ok, "Derived VMO map failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(task, 1UL, 0UL, vmo, OracleVirtBase, 0UL, PageTables.Page4K, (ulong)MapProt.Read, 11UL, out _, out _) == KernelStatus.Ok, "Root page 0 map failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(task, 1UL, 0UL, derived, OracleVirtBase + PageTables.Page4K, PageTables.Page4K, PageTables.Page4K, (ulong)MapProt.Read, 12UL, out _, out _) == KernelStatus.Ok, "Derived page 1 map failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(task, 1UL, 0UL, derived, OracleVirtBase, 0UL, 2UL * PageTables.Page4K, (ulong)(MapProt.Read | MapProt.Replace), 12UL, out _, out _) == KernelStatus.AccessDenied, "Derived caller must not reprotect root-mapped neighbor slice");
+            Assert(SyscallContractCore.DispatchDualTargetCall(task, 1UL, 0UL, derived, OracleVirtBase, 0UL, 2UL * PageTables.Page4K, (ulong)MapProt.None, 12UL, out _, out _) == KernelStatus.AccessDenied, "Derived caller must not unmap root-mapped neighbor slice");
+            Assert(SyscallContractCore.DispatchDualTargetCall(task, 1UL, 0UL, vmo, OracleVirtBase, 0UL, 2UL * PageTables.Page4K, (ulong)(MapProt.Read | MapProt.Replace), 12UL, out _, out _) == KernelStatus.Ok, "Root caller must reprotect contiguous root+derived span");
             Assert(SyscallContractCore.DispatchDualTargetCall(task, 3UL, derived, 1UL, 0UL, 0UL, 0UL, 0UL, 13UL, out _, out _) == KernelStatus.Ok, "Closing derived VMO handle failed");
-            Assert(PageTables.TryLookupUserPte(task->Pml4Physical, OracleVirtBase, out _), "Closing derived handle must keep live view intact until root revoke");
+            Assert(PageTables.TryLookupUserPte(task->Pml4Physical, OracleVirtBase + PageTables.Page4K, out _), "Closing derived handle must keep live view intact until root revoke");
             Assert(SyscallContractCore.DispatchDualTargetCall(task, 3UL, vmo, 0UL, 0UL, 0UL, 0UL, 0UL, 14UL, out _, out _) == KernelStatus.Ok, "Root revoke failed");
-            Assert(!PageTables.TryLookupUserPte(task->Pml4Physical, OracleVirtBase, out _), "Root revoke must unmap derived view");
+            Assert(PageTables.TryLookupUserPte(task->Pml4Physical, OracleVirtBase, out _), "Root revoke must preserve root-mapped page 0");
+            Assert(!PageTables.TryLookupUserPte(task->Pml4Physical, OracleVirtBase + PageTables.Page4K, out _), "Root revoke must unmap derived-mapped page 1");
+            Assert(SyscallContractCore.DispatchDualTargetCall(task, 1UL, 0UL, vmo, OracleVirtBase, 0UL, PageTables.Page4K, (ulong)MapProt.None, 14UL, out _, out _) == KernelStatus.Ok, "Unmap remaining root page 0 failed");
 
             Assert(SyscallContractCore.DispatchDualTargetCall(task, 3UL, vmo, 1UL, 0UL, 0UL, 0UL, 0UL, 15UL, out _, out _) == KernelStatus.Ok, "Root VMO close failed");
             TaskManager.DestroyHostTask(task);
@@ -261,15 +270,26 @@ namespace Basalt.Kernel.Tests
             uint dev2Id = RegisterSyntheticNvmeDevice(0x0020, 0x0009_0000UL);
             ulong dev2Cap = 0UL;
             Assert(dev2Id != 0u && IommuDomainStore.GrantDeviceToTask(sup, dev2Id, out dev2Cap) == KernelStatus.Ok, "Register/grant dev2 failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 0UL, VmoStore.MaxPagesPerVmo * PageTables.Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, 33UL, out ulong maxDmaVmo, out _) == KernelStatus.Ok, "Create max 4096-page DMA VMO failed");
+            ulong[] maxVmoFrames = CaptureVmoBackingFrames(sup, maxDmaVmo, VmoStore.MaxPagesPerVmo);
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 0UL, PageTables.Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, 33UL, out ulong dmaVmo2, out _) == KernelStatus.Ok, "Create dmaVmo2 failed");
-            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 12UL, dev2Cap, dmaVmo, 0x6_0000_0000UL, (ulong)DmaRights.ReadWrite, 0UL, 0UL, 34UL, out _, out _) == KernelStatus.Ok, "dev2 initial DMA bind 1 failed");
+            ulong[] dmaVmo2Frames = CaptureVmoBackingFrames(sup, dmaVmo2, 1u);
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 12UL, dev2Cap, maxDmaVmo, 0x6_0000_0000UL, (ulong)DmaRights.ReadWrite, 0UL, 0UL, 34UL, out _, out _) == KernelStatus.Ok, "dev2 initial 16 MiB DMA bind failed");
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 12UL, dev2Cap, dmaVmo2, 0x7_0000_0000UL, (ulong)DmaRights.ReadWrite, 0UL, 0UL, 34UL, out _, out _) == KernelStatus.Ok, "dev2 initial DMA bind 2 failed");
             KernelPlatform.FailNextIommuIotlbFlush = true;
-            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 12UL, dev2Cap, dmaVmo, 0x6_0000_0000UL, (ulong)DmaRights.None, 0UL, 0UL, 35UL, out _, out _) == KernelStatus.HardwareError, "Failed VT-d IOTLB flush during DmaNone unbind must return HardwareError");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 12UL, dev2Cap, maxDmaVmo, 0x6_0000_0000UL, (ulong)DmaRights.None, 0UL, 0UL, 35UL, out _, out _) == KernelStatus.HardwareError, "Failed VT-d IOTLB flush during DmaNone unbind must return HardwareError");
             Assert(IommuDomainStore.GetDevicePtr(dev2Id)->PermanentlyQuarantined != 0u, "Failed VT-d IOTLB flush must permanently quarantine dev2");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, maxDmaVmo, 1UL, 0UL, 0UL, 0UL, 0UL, 35UL, out _, out _) == KernelStatus.HardwareError, "Closing 16 MiB VMO tainted by selective unbind timeout must return HardwareError");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, maxDmaVmo, 1UL, 0UL, 0UL, 0UL, 0UL, 35UL, out _, out _) == KernelStatus.InvalidHandle, "Failing VMO close must consume handle slot");
+            for (int p = 0; p < maxVmoFrames.Length; p++)
+            {
+                Assert(IommuDomainStore.IsFrameQuarantined(maxVmoFrames[p]), $"Max-size VMO backing frame {p} was not quarantined after selective unbind timeout");
+            }
             KernelPlatform.FailNextIommuDomainSync = true;
-            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, dmaVmo2, 1UL, 0UL, 0UL, 0UL, 0UL, 35UL, out _, out _) == KernelStatus.Ok, "Closing dmaVmo2 while VT-d domain sync fails must quarantine backing frames safely");
-            Assert(IommuDomainStore.QuarantinedHwFrameCount > 0u, "Failed VT-d unbind must quarantine unconfirmed SLPT and backing frames instead of freeing");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, dmaVmo2, 1UL, 0UL, 0UL, 0UL, 0UL, 35UL, out _, out _) == KernelStatus.HardwareError, "Closing dmaVmo2 while VT-d domain sync fails must return HardwareError");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, dmaVmo2, 1UL, 0UL, 0UL, 0UL, 0UL, 35UL, out _, out _) == KernelStatus.InvalidHandle, "Timed-out dmaVmo2 close must consume handle slot");
+            Assert(IommuDomainStore.IsFrameQuarantined(dmaVmo2Frames[0]), "dmaVmo2 backing frame must be quarantined");
+            Assert(IommuDomainStore.QuarantinedHwFrameCount >= VmoStore.MaxPagesPerVmo + 1UL, "Quarantined frame count must exceed 4096 frames without cap truncation");
 
             uint dev3Id = RegisterSyntheticNvmeDevice(0x0028, 0x000A_0000UL);
             ulong dev3Cap = 0UL;
@@ -278,12 +298,252 @@ namespace Basalt.Kernel.Tests
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 14UL, dev3Cap, 0UL, 0UL, 0UL, 0UL, 0UL, 36UL, out ulong badIrq, out _) == KernelStatus.HardwareError && badIrq == 0, "Failed VT-d IEC flush during IrqBindEvent must return HardwareError");
             Assert(IommuDomainStore.GetDevicePtr(dev3Id)->PermanentlyQuarantined != 0u, "Failed IEC flush must quarantine device");
 
+            uint dev4Id = RegisterSyntheticNvmeDevice(0x0038, 0x000C_0000UL);
+            ulong dev4Cap = 0UL;
+            Assert(dev4Id != 0u && IommuDomainStore.GrantDeviceToTask(sup, dev4Id, out dev4Cap) == KernelStatus.Ok, "Register/grant dev4 failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 0UL, 4UL * PageTables.Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, 37UL, out ulong tdVmo, out _) == KernelStatus.Ok, "Create tdVmo failed");
+            ulong[] tdFrames = CaptureVmoBackingFrames(sup, tdVmo, 4u);
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 12UL, dev4Cap, tdVmo, 0x8_0000_0000UL, (ulong)DmaRights.ReadWrite, 0UL, 0UL, 37UL, out _, out _) == KernelStatus.Ok, "Bind tdVmo on dev4 failed");
+            KernelPlatform.FailNextIommuDomainSync = true;
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, dev4Cap, 1UL, 0UL, 0UL, 0UL, 0UL, 38UL, out _, out _) == KernelStatus.HardwareError, "Closing dev4Cap with failed domain sync must return HardwareError");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, dev4Cap, 1UL, 0UL, 0UL, 0UL, 0UL, 38UL, out _, out _) == KernelStatus.InvalidHandle, "Failing dev4Cap close must consume handle slot");
+
             TaskManager.DestroyHostTask(sup);
+            for (int p = 0; p < tdFrames.Length; p++)
+            {
+                Assert(IommuDomainStore.IsFrameQuarantined(tdFrames[p]), $"Device-teardown-tainted VMO frame {p} was freed instead of quarantined on task destruction");
+            }
             AuditReport quarantinedAudit = KernelAudit.VerifyAll();
             Assert(quarantinedAudit.Passed && quarantinedAudit.FrameAccountingDelta == 0UL && quarantinedAudit.IommuFrames == IommuDomainStore.QuarantinedHwFrameCount, "Quarantined frames must pass KernelAudit with zero accounting delta");
             Assert(PhysicalAllocator.FreeFrameCount + IommuDomainStore.QuarantinedHwFrameCount == baseline, "Total frames minus quarantined frames must match baseline");
             ClearFaultInjectionFlags();
             IommuDomainStore.ResetAllForTests();
+            Assert(!IommuDomainStore.IsFrameQuarantined(maxVmoFrames[0]) && !IommuDomainStore.IsFrameQuarantined(tdFrames[0]) && IommuDomainStore.QuarantinedHwFrameCount == 0UL, "ResetAllForTests must clear quarantined frame bitmap");
+        }
+
+        /// <summary>Captures exact 4 KiB physical backing frame addresses for <paramref name="vmoHandle"/> under TaskLock and VmoLock.</summary>
+        /// <param name="owner">Task holding <paramref name="vmoHandle"/>.</param>
+        /// <param name="vmoHandle">Packed VMO capability handle.</param>
+        /// <param name="expectedPages">Expected page count.</param>
+        /// <returns>Array of 4 KiB physical frame addresses.</returns>
+        private static ulong[] CaptureVmoBackingFrames(TaskControlBlock* owner, ulong vmoHandle, uint expectedPages)
+        {
+            ulong[] frames = new ulong[expectedPages];
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                Assert(TaskManager.TryResolveHandleLocked(owner, vmoHandle, ObjectKind.Vmo, out CapabilitySlot* slot), "CaptureVmoBackingFrames resolve failed");
+                VmoObject* vmo = VmoStore.GetVmoPtr(slot->ObjectId);
+                Assert(vmo->Active != 0 && vmo->PageCount == expectedPages, "CaptureVmoBackingFrames page count mismatch");
+                for (uint p = 0; p < expectedPages; p++)
+                {
+                    frames[p] = VmoStore.GetBackingFramePhys(vmo, p);
+                }
+                IrqSpinLock.Release(vlk, vTok);
+                IrqSpinLock.Release(tlk, tTok);
+            }
+            return frames;
+        }
+
+        /// <summary>Verifies R2 lock-rank wait cancel, R3 Call 9 zeroed RDX boundary, R4 killed tombstone lifecycle, R5 deep nested inbox cleanup, and R6 concurrent atomic fault-ring wrap.</summary>
+        /// <param name="resetWorld">World reset callback.</param>
+        private static void VerifyRound2BlockersAndConcurrency(Action resetWorld)
+        {
+            resetWorld();
+            ulong baseline = PhysicalAllocator.FreeFrameCount;
+            TaskControlBlock* sup = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(sup != null, "CreateHostTask failed in VerifyRound2BlockersAndConcurrency");
+
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 0UL, PageTables.Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, 1UL, out ulong ringVmo, out _) == KernelStatus.Ok, "Create ringVmo failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 4UL, ringVmo, 16UL, 0UL, 0UL, 0UL, 0UL, 2UL, out ulong bPeer, out ulong bMove) == KernelStatus.Ok, "Create bootstrap channel failed");
+
+            TaskManager.TotalWakeupCount = 0;
+            ChannelStore.BeginWait(sup, 6u, 0u, 0UL, bMove, 1u, WaitMode.WaitAny, TicklessPolicy.NoDeadline, 10UL, out _, out _, out bool bBlocked);
+            Assert(bBlocked, "Parent thread 6 must block on bMove");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 10UL, (ulong)(TaskFlags.BootstrapChannel | TaskFlags.FaultTag), 0UL, bMove, 0xB0070002UL, 0UL, 0UL, 11UL, out ulong bChild, out ulong bChildLocal) == KernelStatus.Ok && bChildLocal != 0, "R2 Call 10 bootstrap move with blocked waiter failed");
+            Assert(TaskManager.TotalWakeupCount == 1u && TaskManager.LastWokenThreadId == 6u && TaskManager.LastWokenStatus == KernelStatus.InvalidHandle && TaskManager.LastWokenAbiRdx == 0UL, "R2 cancelled waiter must receive InvalidHandle with RDX == 0");
+
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 4UL, ringVmo, 16UL, 0UL, 0UL, 0UL, 0UL, 12UL, out ulong w0A, out ulong w0B) == KernelStatus.Ok, "Create w0 failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 4UL, ringVmo, 16UL, 0UL, 0UL, 0UL, 0UL, 12UL, out ulong w1A, out ulong w1B) == KernelStatus.Ok, "Create w1 failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 0UL, PageTables.Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, 12UL, out ulong wArrVmo, out _) == KernelStatus.Ok, "Create wArrVmo failed");
+            ulong* wArr = stackalloc ulong[2];
+            wArr[0] = w0B;
+            wArr[1] = w1B;
+            Assert(VmoStore.WriteBytes(sup, wArrVmo, 0UL, (byte*)wArr, 16UL) == KernelStatus.Ok, "Write wArrVmo failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, w1A, 0UL, 0UL, 0UL, 0UL, 0UL, 13UL, out _, out _) == KernelStatus.Ok, "Close w1A failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 9UL, wArrVmo, 0UL, 2UL, (ulong)WaitMode.WaitAll, 0UL, 0UL, 14UL, out ulong call9Out0, out ulong call9Out1) == KernelStatus.PeerClosed && call9Out0 == 0UL && call9Out1 == 0UL, "R3 Call 9 PeerClosed on index 1 must zero RDX and R8 at ABI boundary");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, w0A, 0UL, 0UL, 0UL, 0UL, 0UL, 15UL, out _, out _) == KernelStatus.Ok, "Close w0A failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, w0B, 0UL, 0UL, 0UL, 0UL, 0UL, 15UL, out _, out _) == KernelStatus.Ok, "Close w0B failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, w1B, 0UL, 0UL, 0UL, 0UL, 0UL, 15UL, out _, out _) == KernelStatus.Ok, "Close w1B failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, wArrVmo, 1UL, 0UL, 0UL, 0UL, 0UL, 15UL, out _, out _) == KernelStatus.Ok, "Close wArrVmo failed");
+
+            uint bChildId = 0;
+            uint bChildGen = 0;
+            Assert(TaskManager.TryResolveHandle(sup, bChild, ObjectKind.Task, out CapabilitySlot* bChildSlot), "Resolve bChild failed");
+            bChildId = bChildSlot->ObjectId;
+            bChildGen = bChildSlot->TargetGeneration;
+            TaskControlBlock* bChildTcb = TaskManager.GetTaskById(bChildId);
+            TaskManager.SimulateFaultKill(bChildTcb);
+            Assert(bChildTcb->State == TaskState.Killed && bChildTcb->Pml4Physical == 0 && bChildTcb->TrampolinePhys == 0, "R4 faulted child must reclaim frames and retain TaskState.Killed until parent CapRevoke");
+            Assert(KernelAudit.VerifyAll().Passed, "R4 KernelAudit must pass while TaskState.Killed tombstone is owned by parent");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 16UL, out ulong otherChild, out _) == KernelStatus.Ok, "Create otherChild failed");
+            Assert(TaskManager.TryResolveHandle(sup, otherChild, ObjectKind.Task, out CapabilitySlot* otherSlot) && otherSlot->ObjectId != bChildId, "R4 TaskCreate must not reuse TaskState.Killed slot before parent CapRevoke");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 1UL, bChild, ringVmo, OracleVirtBase, 0UL, PageTables.Page4K, (ulong)MapProt.Read, 16UL, out _, out _) == KernelStatus.InvalidHandle, "R4 VmoMap into TaskState.Killed must fail InvalidHandle");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, bChild, 0UL, 0UL, 0UL, 0UL, 0UL, 17UL, out _, out _) == KernelStatus.Ok, "R4 first CapRevoke on faulted child must return Ok");
+            Assert(bChildTcb->State == TaskState.Free, "R4 first CapRevoke must release TaskState.Killed slot to Free");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, bChild, 0UL, 0UL, 0UL, 0UL, 0UL, 17UL, out _, out _) == KernelStatus.InvalidHandle, "R4 repeat CapRevoke on faulted child must return InvalidHandle");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 18UL, out ulong reusedChild, out _) == KernelStatus.Ok, "Create reusedChild failed");
+            Assert(TaskManager.TryResolveHandle(sup, reusedChild, ObjectKind.Task, out CapabilitySlot* reusedSlot) && reusedSlot->ObjectId == bChildId && reusedSlot->TargetGeneration != bChildGen, "R4 freed task slot must be reusable with incremented generation");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, otherChild, 0UL, 0UL, 0UL, 0UL, 0UL, 19UL, out _, out _) == KernelStatus.Ok, "Close otherChild failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, reusedChild, 0UL, 0UL, 0UL, 0UL, 0UL, 19UL, out _, out _) == KernelStatus.Ok, "Close reusedChild failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, bPeer, 0UL, 0UL, 0UL, 0UL, 0UL, 19UL, out _, out _) == KernelStatus.Ok, "Close bPeer failed");
+
+            ulong beforeNestedFrames = PhysicalAllocator.FreeFrameCount;
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 4UL, ringVmo, 16UL, 0UL, 0UL, 0UL, 0UL, 20UL, out ulong outA, out ulong outB) == KernelStatus.Ok, "Create outer channel failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 4UL, ringVmo, 16UL, 0UL, 0UL, 0UL, 0UL, 20UL, out ulong midA, out ulong midB) == KernelStatus.Ok, "Create mid channel failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 4UL, ringVmo, 16UL, 0UL, 0UL, 0UL, 0UL, 20UL, out ulong in1A, out ulong in1B) == KernelStatus.Ok, "Create in1 channel failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 4UL, ringVmo, 16UL, 0UL, 0UL, 0UL, 0UL, 20UL, out ulong in2A, out ulong in2B) == KernelStatus.Ok, "Create in2 channel failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 6UL, outA, midB, 0UL, 0UL, 0UL, 0UL, 21UL, out ulong midSlotTok, out _) == KernelStatus.Ok, "Move midB into outB failed");
+            ulong guessedInFlight = HandleCodec.Pack(
+                (((CapabilitySlot*)sup->HandleSlots) + (uint)midSlotTok)->Generation,
+                (((CapabilitySlot*)sup->HandleSlots) + (uint)midSlotTok)->Rights,
+                ObjectKind.Channel,
+                (uint)midSlotTok);
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 5UL, guessedInFlight, 0UL, 0UL, 0UL, 0UL, 0UL, 21UL, out _, out _) == KernelStatus.InvalidHandle, "R5 undelivered InFlightInbox handle must reject premature RingSignal");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 6UL, midA, in1B, 0UL, 0UL, 0UL, 0UL, 22UL, out _, out _) == KernelStatus.Ok, "Move in1B into midB failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 6UL, midA, in2B, 0UL, 0UL, 0UL, 0UL, 22UL, out _, out _) == KernelStatus.Ok, "Move in2B into midB failed");
+            for (int c = 0; c < 12; c++)
+            {
+                Assert(SyscallContractCore.DispatchDualTargetCall(sup, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 23UL + (ulong)c, out ulong nChild, out _) == KernelStatus.Ok, $"Create nested child {c} failed");
+                ulong dstEp = (c < 6) ? in1A : in2A;
+                Assert(SyscallContractCore.DispatchDualTargetCall(sup, 6UL, dstEp, nChild, 0UL, 0UL, 0UL, 0UL, 23UL + (ulong)c, out _, out _) == KernelStatus.Ok, $"Send nested child {c} failed");
+            }
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, outB, 0UL, 0UL, 0UL, 0UL, 0UL, 40UL, out _, out _) == KernelStatus.Ok, "R5 closing outer endpoint with 12 deeply nested children failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, outA, 0UL, 0UL, 0UL, 0UL, 0UL, 41UL, out _, out _) == KernelStatus.Ok, "Close outA failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, midA, 0UL, 0UL, 0UL, 0UL, 0UL, 41UL, out _, out _) == KernelStatus.Ok, "Close midA failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, in1A, 0UL, 0UL, 0UL, 0UL, 0UL, 41UL, out _, out _) == KernelStatus.Ok, "Close in1A failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, in2A, 0UL, 0UL, 0UL, 0UL, 0UL, 41UL, out _, out _) == KernelStatus.Ok, "Close in2A failed");
+            Assert(KernelAudit.VerifyAll().Passed && PhysicalAllocator.FreeFrameCount == beforeNestedFrames, "R5 deeply nested unread inbox cleanup leaked tasks or frames");
+
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 0UL, PageTables.Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, 50UL, out ulong fRingVmo, out _) == KernelStatus.Ok, "Create R6 fault ring VMO failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 4UL, fRingVmo, 16UL, 0UL, 0UL, 0UL, 0UL, 51UL, out ulong fSupEp, out ulong fPeerEp) == KernelStatus.Ok, "Create R6 fault channel failed");
+            uint fSupEpId = 0;
+            byte* fHdr = null;
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                Assert(ChannelStore.TryGetEndpointIdLocked(sup, fSupEp, out fSupEpId), "Resolve fSupEpId failed");
+                Assert(TaskManager.TryResolveHandleLocked(sup, fRingVmo, ObjectKind.Vmo, out CapabilitySlot* frSlot), "Resolve fRingVmo failed");
+                fHdr = VmoStore.TryGetPageZeroVirtLocked(frSlot->ObjectId, 0u, PageTables.Page4K);
+                IrqSpinLock.Release(vlk, vTok);
+                IrqSpinLock.Release(tlk, tTok);
+            }
+            Assert(fHdr != null && fSupEpId != 0, "R6 page zero pointer missing");
+
+            RunConcurrentFaultRingPass(fSupEpId, fHdr, startSeq: 0u, totalCount: 600);
+            RunConcurrentFaultRingPass(fSupEpId, fHdr, startSeq: 0xFFFF_FF00u, totalCount: 520);
+
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, fSupEp, 0UL, 0UL, 0UL, 0UL, 0UL, 60UL, out _, out _) == KernelStatus.Ok, "Close fSupEp failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, fPeerEp, 0UL, 0UL, 0UL, 0UL, 0UL, 60UL, out _, out _) == KernelStatus.Ok, "Close fPeerEp failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, fRingVmo, 1UL, 0UL, 0UL, 0UL, 0UL, 60UL, out _, out _) == KernelStatus.Ok, "Close fRingVmo failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, ringVmo, 1UL, 0UL, 0UL, 0UL, 0UL, 60UL, out _, out _) == KernelStatus.Ok, "Close ringVmo failed");
+
+            TaskManager.DestroyHostTask(sup);
+            AuditReport finalAudit = KernelAudit.VerifyAll();
+            Assert(finalAudit.Passed && PhysicalAllocator.FreeFrameCount == baseline, "VerifyRound2BlockersAndConcurrency leaked frames or failed audit");
+        }
+
+        /// <summary>Runs a concurrent producer/consumer fault-ring pass crossing 255 to 256 and 32-bit wrap boundaries with exact tag and drop verification.</summary>
+        /// <param name="faultEpId">One-based fault endpoint identifier.</param>
+        /// <param name="hdr">Higher-half pointer to page 0 of the fault ring VMO.</param>
+        /// <param name="startSeq">Initial 32-bit cursor sequence value.</param>
+        /// <param name="totalCount">Total fault records to produce and consume concurrently.</param>
+        private static void RunConcurrentFaultRingPass(uint faultEpId, byte* hdr, uint startSeq, int totalCount)
+        {
+            uint* writeSeqPtr = (uint*)(hdr + 0x00);
+            uint* readSeqPtr = (uint*)(hdr + 0x04);
+            uint* droppedPtr = (uint*)(hdr + 0x0C);
+            KernelPlatform.AtomicStoreReleaseU32(writeSeqPtr, startSeq);
+            KernelPlatform.AtomicStoreReleaseU32(readSeqPtr, startSeq);
+            KernelPlatform.AtomicStoreReleaseU32(droppedPtr, 0u);
+
+            int produced = 0;
+            int droppedExpected = 0;
+            int consumed = 0;
+            int consumerErrors = 0;
+            int producerDone = 0;
+            ulong expectedNextId = 1UL;
+
+            var consumer = new Thread(() =>
+            {
+                uint localRead = startSeq;
+                while (true)
+                {
+                    uint w = KernelPlatform.AtomicLoadAcquireU32(writeSeqPtr);
+                    uint diff = w - localRead;
+                    if (diff > 16u)
+                    {
+                        Interlocked.Increment(ref consumerErrors);
+                        break;
+                    }
+                    if (diff == 0u)
+                    {
+                        if (Volatile.Read(ref producerDone) != 0)
+                        {
+                            uint finalW = KernelPlatform.AtomicLoadAcquireU32(writeSeqPtr);
+                            if (finalW == localRead)
+                            {
+                                break;
+                            }
+                        }
+                        Thread.SpinWait(1);
+                        continue;
+                    }
+                    ulong slotOff = ChannelStore.FaultRingSlotsOffset + ((ulong)(localRead & 15u) * ChannelStore.FaultRingSlotStride);
+                    FaultRecord* rec = (FaultRecord*)(hdr + slotOff);
+                    if (rec->FaultKind != 14u || rec->FaultingTask < expectedNextId)
+                    {
+                        Interlocked.Increment(ref consumerErrors);
+                    }
+                    expectedNextId = rec->FaultingTask + 1UL;
+                    localRead++;
+                    consumed++;
+                    KernelPlatform.AtomicStoreReleaseU32(readSeqPtr, localRead);
+                }
+            });
+
+            consumer.Start();
+            for (int i = 0; i < totalCount; i++)
+            {
+                FaultRecord rec = new FaultRecord
+                {
+                    FaultingTask = (ulong)(i + 1),
+                    FaultKind = 14u,
+                    ExtraCode = 0u,
+                    FaultRip = 0x400000UL + (ulong)i,
+                    FaultAddress = 0x0FE0UL,
+                    FrozenStateHandle = 0UL
+                };
+                if (ChannelStore.PostFaultRecord(faultEpId, in rec, (ulong)(i + 1)))
+                {
+                    produced++;
+                }
+                else
+                {
+                    droppedExpected++;
+                }
+            }
+            Volatile.Write(ref producerDone, 1);
+            consumer.Join();
+
+            uint obsDropped = KernelPlatform.AtomicLoadAcquireU32(droppedPtr);
+            Assert(consumerErrors == 0, $"R6 concurrent fault-ring drain observed {consumerErrors} torn/ordering errors (startSeq=0x{startSeq:X8})");
+            Assert(consumed == produced && (produced + droppedExpected) == totalCount, $"R6 count mismatch consumed={consumed} produced={produced} dropped={droppedExpected}");
+            Assert(obsDropped == (uint)droppedExpected, $"R6 DroppedCount mismatch obs={obsDropped} expected={droppedExpected}");
         }
 
         /// <summary>Executes a 100,000-step stateful differential model checker against SyscallContractCore with exact status prediction and periodic KernelAudit.</summary>
@@ -310,6 +570,7 @@ namespace Basalt.Kernel.Tests
             Assert(IommuDomainStore.GrantDeviceToTask(rootA, devId, out ulong rootDevCap) == KernelStatus.Ok, "Model checker GrantDeviceToTask failed");
 
             ulong[] vmoRoots = new ulong[8];
+            ulong[] vmoTags = new ulong[8];
             ulong[] vmoDerived = new ulong[8];
             bool[] vmoMapped = new bool[8];
             bool[] vmoRevoked = new bool[8];
@@ -344,7 +605,10 @@ namespace Basalt.Kernel.Tests
                     {
                         KernelStatus st = SyscallContractCore.DispatchDualTargetCall(rootA, 0UL, 2UL * PageTables.Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, now, out ulong h, out ulong o1);
                         AssertStep(st == KernelStatus.Ok && h != 0 && o1 == 0, step, "VmoCreate expected Ok", st);
+                        ulong tag = 0xBA5A_0000_0000_0000UL | ((ulong)(uint)step << 8) | (ulong)(uint)idx;
+                        AssertStep(VmoStore.WriteBytes(rootA, h, 0UL, (byte*)&tag, 8UL) == KernelStatus.Ok, step, "Stamp VMO identity tag failed", KernelStatus.Ok);
                         vmoRoots[idx] = h;
+                        vmoTags[idx] = tag;
                         vmoDerived[idx] = 0UL;
                         vmoMapped[idx] = false;
                         vmoRevoked[idx] = false;
@@ -486,6 +750,9 @@ namespace Basalt.Kernel.Tests
                             KernelStatus st = SyscallContractCore.DispatchDualTargetCall(rootA, 6UL, chEpB[idx], 0UL, 0UL, 0UL, 0UL, 0UL, now, out ulong recvd, out _);
                             AssertStep(st == KernelStatus.Ok && recvd != 0, step, "HandleTransferRecv expected Ok", st);
                             int poppedVmo = chInboxVmo[idx, 0];
+                            ulong readTag = 0UL;
+                            KernelStatus readSt = VmoStore.ReadBytes(rootA, recvd, 0UL, (byte*)&readTag, 8UL);
+                            AssertStep(readSt == KernelStatus.Ok && readTag == vmoTags[poppedVmo], step, "HandleTransferRecv FIFO VMO identity mismatch", readSt);
                             for (int k = 1; k < chInboxCount[idx]; k++)
                             {
                                 chInboxVmo[idx, k - 1] = chInboxVmo[idx, k];

@@ -211,8 +211,8 @@ namespace Basalt.Kernel.Capabilities
         /// <summary>Non-zero when this slot holds an attenuated handle created by VmoGrant.</summary>
         internal byte IsDerivedGrant;
 
-        /// <summary>Reserved byte for future flags.</summary>
-        internal byte Reserved;
+        /// <summary>Non-zero while this handle sits unread inside a channel transfer inbox and cannot be resolved directly by Ring 3.</summary>
+        internal byte InFlightInbox;
 
         /// <summary>Expected object generation counter matching the referenced task or thread at insertion time.</summary>
         internal uint TargetGeneration;

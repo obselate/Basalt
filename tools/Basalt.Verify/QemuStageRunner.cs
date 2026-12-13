@@ -299,7 +299,9 @@ namespace Basalt.Verify
                 if (handoff.GetUInt64("tsc_hz") == 0 ||
                     handoff.GetUInt64("child_ipc") != 1 ||
                     handoff.GetUInt64("vmo_reply") != 1 ||
-                    handoff.GetUInt64("selective_vmo") != 1)
+                    handoff.GetUInt64("selective_vmo") != 1 ||
+                    handoff.GetUInt64("images_verified") != 9 ||
+                    handoff.GetUInt64("live_sup_audit") != 1)
                 {
                     throw new InvalidOperationException("Boot mode root_handoff telemetry mismatch");
                 }
@@ -648,7 +650,7 @@ namespace Basalt.Verify
                 fuzz.GetUInt64("unknown_id_calls") == 0UL ||
                 fuzz.GetUInt64("calls_covered") != 15UL ||
                 fuzz.GetUInt64("min_per_call") == 0UL ||
-                fuzz.GetUInt64("child_faults") < 16UL ||
+                fuzz.GetUInt64("child_faults") != 32UL ||
                 fuzz.GetUInt64("unexpected_ok") != 0UL ||
                 fuzz.GetUInt64("reg_leaks") != 0UL ||
                 fuzz.GetUInt64("out_zero_errors") != 0UL ||

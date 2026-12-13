@@ -1,6 +1,8 @@
 using Basalt.Kernel.Arch.X86_64;
+using Basalt.Kernel.Audit;
 using Basalt.Kernel.Capabilities;
 using Basalt.Kernel.Io;
+using Basalt.Kernel.Ipc;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Sched;
 using Basalt.Kernel.Sync;
@@ -29,11 +31,35 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Root supervisor role launching the immutable frozen-ABI compatibility client ABIV1.EXE purely from Ring 3.</summary>
         internal const uint RoleAbiBinaryCompatV1 = 12u;
 
+        /// <summary>8-byte ASCII image tag for SUPERVISOR.EXE.</summary>
+        internal const ulong ImageTagSupervisor = 0x5349_5652_4550_5553UL;
+
+        /// <summary>8-byte ASCII image tag for RINGBENCH.EXE.</summary>
+        internal const ulong ImageTagRingBench = 0x4843_4E42_474E_4952UL;
+
+        /// <summary>8-byte ASCII image tag for PICOHOST.EXE.</summary>
+        internal const ulong ImageTagPicoHost = 0x5453_4F48_4F43_4950UL;
+
         /// <summary>8-byte ASCII image tag for NVME.EXE.</summary>
         internal const ulong ImageTagNvme = 0x0000_0000_454D_564EUL;
 
+        /// <summary>8-byte ASCII image tag for GUESTELF.ELF.</summary>
+        internal const ulong ImageTagGuestElf = 0x464C_4554_5345_5547UL;
+
+        /// <summary>8-byte ASCII image tag for GUESTPE.EXE.</summary>
+        internal const ulong ImageTagGuestPe = 0x0045_5054_5345_5547UL;
+
+        /// <summary>8-byte ASCII image tag for ABIFUZZ.EXE.</summary>
+        internal const ulong ImageTagAbiFuzz = 0x005A_5A55_4649_4241UL;
+
+        /// <summary>8-byte ASCII image tag for CHAOS.EXE.</summary>
+        internal const ulong ImageTagChaos = 0x0000_0053_4F41_4843UL;
+
         /// <summary>8-byte ASCII image tag for ABIV1.EXE.</summary>
         internal const ulong ImageTagAbiV1 = 0x0000_0031_5649_4241UL;
+
+        /// <summary>Exact number of required \EFI\BASALT\ binaries staged into BasaltBootInfo v1.</summary>
+        internal const uint ExpectedBootImageCount = 9u;
 
         /// <summary>Launches SUPERVISOR.EXE as the root Ring-3 task with one BasaltBootInfo handoff and waits for clean completion.</summary>
         /// <param name="role">Root supervisor execution role selector.</param>
@@ -151,29 +177,41 @@ namespace Basalt.Kernel.Tasks
                 }
 
                 ulong entryOff = (ulong)hdr.DeviceTableOffset + ((ulong)devCount * (ulong)sizeof(BasaltBootDeviceEntry));
-                VmoStore.WriteBytes(supTask, bootInfoRootVmo, entryOff, (byte*)&entry, (ulong)sizeof(BasaltBootDeviceEntry));
+                if (VmoStore.WriteBytes(supTask, bootInfoRootVmo, entryOff, (byte*)&entry, (ulong)sizeof(BasaltBootDeviceEntry)) != KernelStatus.Ok)
+                {
+                    TaskManager.DestroyTask(supTask);
+                    return false;
+                }
                 devCount++;
             }
             hdr.DeviceCount = devCount;
 
             uint imgCount = 0;
-            if (UefiSipImageReader.NvmeDriverLength > 0)
+            bool stagedAllImages = true;
+            fixed (SipBootBlob64KiB* supImg = &UefiSipImageReader.SupervisorBlob)
+            fixed (SipBootBlob64KiB* benchImg = &UefiSipImageReader.RingBenchBlob)
+            fixed (SipBootBlob64KiB* picoImg = &UefiSipImageReader.PicoHostBlob)
+            fixed (SipBootBlob64KiB* nvmeImg = &UefiSipImageReader.NvmeDriverBlob)
+            fixed (SipBootBlob64KiB* elfImg = &UefiSipImageReader.GuestElfBlob)
+            fixed (SipBootBlob64KiB* peImg = &UefiSipImageReader.GuestPeBlob)
+            fixed (SipBootBlob64KiB* fuzzImg = &UefiSipImageReader.AbiFuzzerBlob)
+            fixed (SipBootBlob64KiB* chaosImg = &UefiSipImageReader.ChaosInspectorBlob)
+            fixed (SipBootBlob64KiB* abiImg = &UefiSipImageReader.AbiClientV1Blob)
             {
-                fixed (SipBootBlob64KiB* nvmeBlob = &UefiSipImageReader.NvmeDriverBlob)
-                {
-                    if (StageImageVmoEntry(supTask, bootInfoRootVmo, hdr.ImageTableOffset, ref imgCount, ImageTagNvme, nvmeBlob->Bytes, UefiSipImageReader.NvmeDriverLength))
-                    {
-                    }
-                }
+                stagedAllImages &= StageImageVmoEntry(supTask, bootInfoRootVmo, hdr.ImageTableOffset, ref imgCount, ImageTagSupervisor, supImg->Bytes, UefiSipImageReader.SupervisorLength);
+                stagedAllImages &= StageImageVmoEntry(supTask, bootInfoRootVmo, hdr.ImageTableOffset, ref imgCount, ImageTagRingBench, benchImg->Bytes, UefiSipImageReader.RingBenchLength);
+                stagedAllImages &= StageImageVmoEntry(supTask, bootInfoRootVmo, hdr.ImageTableOffset, ref imgCount, ImageTagPicoHost, picoImg->Bytes, UefiSipImageReader.PicoHostLength);
+                stagedAllImages &= StageImageVmoEntry(supTask, bootInfoRootVmo, hdr.ImageTableOffset, ref imgCount, ImageTagNvme, nvmeImg->Bytes, UefiSipImageReader.NvmeDriverLength);
+                stagedAllImages &= StageImageVmoEntry(supTask, bootInfoRootVmo, hdr.ImageTableOffset, ref imgCount, ImageTagGuestElf, elfImg->Bytes, UefiSipImageReader.GuestElfLength);
+                stagedAllImages &= StageImageVmoEntry(supTask, bootInfoRootVmo, hdr.ImageTableOffset, ref imgCount, ImageTagGuestPe, peImg->Bytes, UefiSipImageReader.GuestPeLength);
+                stagedAllImages &= StageImageVmoEntry(supTask, bootInfoRootVmo, hdr.ImageTableOffset, ref imgCount, ImageTagAbiFuzz, fuzzImg->Bytes, UefiSipImageReader.AbiFuzzerLength);
+                stagedAllImages &= StageImageVmoEntry(supTask, bootInfoRootVmo, hdr.ImageTableOffset, ref imgCount, ImageTagChaos, chaosImg->Bytes, UefiSipImageReader.ChaosInspectorLength);
+                stagedAllImages &= StageImageVmoEntry(supTask, bootInfoRootVmo, hdr.ImageTableOffset, ref imgCount, ImageTagAbiV1, abiImg->Bytes, UefiSipImageReader.AbiClientV1Length);
             }
-            if (UefiSipImageReader.AbiClientV1Length > 0)
+            if (!stagedAllImages || imgCount != ExpectedBootImageCount)
             {
-                fixed (SipBootBlob64KiB* abiBlob = &UefiSipImageReader.AbiClientV1Blob)
-                {
-                    if (StageImageVmoEntry(supTask, bootInfoRootVmo, hdr.ImageTableOffset, ref imgCount, ImageTagAbiV1, abiBlob->Bytes, UefiSipImageReader.AbiClientV1Length))
-                    {
-                    }
-                }
+                TaskManager.DestroyTask(supTask);
+                return false;
             }
             hdr.ImageCount = imgCount;
 
@@ -190,6 +228,20 @@ namespace Basalt.Kernel.Tasks
                 return false;
             }
 
+            ulong hostServiceEp = 0UL;
+            ulong supServiceEp = 0UL;
+            if (role == RoleBootSelfCheck)
+            {
+                if (VmoStore.Create(supTask, PageTables.Page4K, 0, out ulong svcRingVmo) != KernelStatus.Ok ||
+                    ChannelStore.CreateChannel(supTask, svcRingVmo, 16u, out hostServiceEp, out supServiceEp) != KernelStatus.Ok)
+                {
+                    TaskManager.DestroyTask(supTask);
+                    return false;
+                }
+                CpuNative.VolatileWriteU64(resultPtr + 10, supServiceEp);
+                CpuNative.VolatileWriteU64(resultPtr + 11, 0UL);
+            }
+
             ThreadControlBlock* supThread = ThreadManager.CreateThread(supTask, supEntry, BootInfoVirtAddr, ResultVirtAddr);
             if (supThread == null)
             {
@@ -204,16 +256,7 @@ namespace Basalt.Kernel.Tasks
 
             while (CpuNative.VolatileReadU64(resultPtr) == 0UL && (CpuNative.Rdtsc() - startTsc) < timeoutTicks)
             {
-                IommuHardware.DrainPendingFaults();
-                if (!Scheduler.TryRunNextOnCurrentCore())
-                {
-                    ulong saved = CpuNative.SaveAndDisableIrqs();
-                    CpuNative.RestoreIrqs(0x202UL);
-                    CpuNative.SpinPause();
-                    CpuNative.SaveAndDisableIrqs();
-                    CpuNative.RestoreIrqs(saved);
-                    IommuHardware.DrainPendingFaults();
-                }
+                PumpOnce();
             }
 
             for (int i = 0; i < 12; i++)
@@ -221,9 +264,62 @@ namespace Basalt.Kernel.Tasks
                 outResults[i] = CpuNative.VolatileReadU64(resultPtr + i);
             }
 
+            if (role == RoleBootSelfCheck && outResults[0] == 1UL)
+            {
+                ulong parkWaitEnd = CpuNative.Rdtsc() + (hdr.TscHz / 20UL);
+                while (supThread->State != ThreadState.Blocked &&
+                       supThread->State != ThreadState.Exited &&
+                       supThread->State != ThreadState.Free &&
+                       CpuNative.Rdtsc() < parkWaitEnd)
+                {
+                    PumpOnce();
+                }
+
+                AuditReport liveSupAudit = KernelAudit.VerifyAll();
+                outResults[6] = liveSupAudit.Passed ? 1UL : 0UL;
+
+                if (bootSmoke == 0)
+                {
+                    return liveSupAudit.Passed;
+                }
+
+                CpuNative.VolatileWriteU64(resultPtr + 11, 1UL);
+                ChannelStore.Signal(supTask, hostServiceEp, CpuNative.Rdtsc());
+                while (supThread->State != ThreadState.Exited &&
+                       supThread->State != ThreadState.Free &&
+                       (CpuNative.Rdtsc() - startTsc) < timeoutTicks)
+                {
+                    PumpOnce();
+                }
+            }
+
             Scheduler.DrainAndReset();
             TaskManager.DestroyTask(supTask);
-            return outResults[0] == 1UL;
+            return outResults[0] == 1UL && (role != RoleBootSelfCheck || outResults[6] == 1UL);
+        }
+
+        /// <summary>Executes the persistent tickless BSP scheduler loop for non-smoke production boot while the root supervisor remains resident.</summary>
+        internal static void RunPersistentServiceLoop()
+        {
+            while (true)
+            {
+                PumpOnce();
+            }
+        }
+
+        /// <summary>Drains pending IOMMU faults, services one local runnable thread, or briefly yields with IF=1 for APIC interrupts.</summary>
+        private static void PumpOnce()
+        {
+            IommuHardware.DrainPendingFaults();
+            if (!Scheduler.TryRunNextOnCurrentCore())
+            {
+                ulong saved = CpuNative.SaveAndDisableIrqs();
+                CpuNative.RestoreIrqs(0x202UL);
+                CpuNative.SpinPause();
+                CpuNative.SaveAndDisableIrqs();
+                CpuNative.RestoreIrqs(saved);
+                IommuHardware.DrainPendingFaults();
+            }
         }
 
         /// <summary>Creates a read-only image VMO copy inside <paramref name="supTask"/> and appends a <see cref="BasaltBootImageEntry"/>.</summary>
