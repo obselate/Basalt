@@ -2,6 +2,8 @@ using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Capabilities;
 using Basalt.Kernel.Memory;
+using Basalt.Kernel.Platform;
+using Basalt.Kernel.Sync;
 using Basalt.Kernel.Tasks;
 
 namespace Basalt.Kernel.Audit
@@ -25,16 +27,22 @@ namespace Basalt.Kernel.Audit
         /// <summary>4 KiB frames allocated to the root kernel page-table hierarchy.</summary>
         internal ulong KernelTableFrames;
 
-        /// <summary>4 KiB frames owned by active tasks (user page tables, trampoline, code, and stack frames).</summary>
+        /// <summary>4 KiB frames allocated to boot and per-CPU kernel stacks.</summary>
+        internal ulong CpuFrames;
+
+        /// <summary>4 KiB frames owned by active tasks (user page tables, trampoline, and optional raw payload frame).</summary>
         internal ulong TaskFrames;
 
-        /// <summary>4 KiB frames owned by active VMOs (frame lists plus backing data pages).</summary>
+        /// <summary>4 KiB frames owned by active threads (4 KiB XSAVE state buffers).</summary>
+        internal ulong ThreadFrames;
+
+        /// <summary>4 KiB frames owned by active VMOs (frame lists plus backing data and thread stack pages).</summary>
         internal ulong VmoFrames;
 
         /// <summary>Count of writable-and-executable leaf mappings detected across kernel and task PML4 trees.</summary>
         internal ulong RwxViolations;
 
-        /// <summary>Count of supervisor-region user-bit or kernel-slot mismatch violations.</summary>
+        /// <summary>Count of supervisor-region user-bit, kernel lower-half, or null-guard violations.</summary>
         internal ulong SupervisorBoundaryViolations;
 
         /// <summary>Count of broken handle, VMO mapping, or derived-handle cross-references.</summary>
@@ -44,18 +52,39 @@ namespace Basalt.Kernel.Audit
         internal ulong FrameAccountingDelta;
     }
 
-    /// <summary>Verifies global kernel invariants across physical RAM, PML4 hierarchies, VMOs, and task capability tables.</summary>
+    /// <summary>Verifies global kernel invariants across physical RAM, PML4 hierarchies, CPUs, threads, VMOs, and task capability tables.</summary>
     internal static unsafe class KernelAudit
     {
-        /// <summary>Runs a complete double-entry conservation and security invariant check over live kernel state.</summary>
+        /// <summary>Runs a complete atomic double-entry conservation and security invariant check under the strict lock hierarchy.</summary>
         /// <returns>An <see cref="AuditReport"/> detailing exact frame counts and any detected violations.</returns>
         internal static AuditReport VerifyAll()
+        {
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+            fixed (TicketSpinLock* alk = &PhysicalAllocator.AllocLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                SpinLockToken aTok = IrqSpinLock.Acquire(alk, LockRank.PhysicalAllocator);
+                AuditReport report = VerifyAllLocked();
+                IrqSpinLock.Release(alk, aTok);
+                IrqSpinLock.Release(vlk, vTok);
+                IrqSpinLock.Release(tlk, tTok);
+                return report;
+            }
+        }
+
+        /// <summary>Computes the full audit snapshot while TaskLock, VmoLock, and AllocLock are all held.</summary>
+        /// <returns>Populated <see cref="AuditReport"/>.</returns>
+        private static AuditReport VerifyAllLocked()
         {
             AuditReport report = default;
             report.TotalFrames = PhysicalAllocator.TotalFrameCount;
             report.FreeReported = PhysicalAllocator.FreeFrameCount;
-            report.FreeBitmapPopcount = PhysicalAllocator.CountBitmapFreeFrames();
+            report.FreeBitmapPopcount = PhysicalAllocator.CountBitmapFreeFramesLocked();
             report.KernelTableFrames = PageTables.KernelTableFrameCount;
+            report.CpuFrames = KernelPlatform.GetCpuLocalFrameCount();
+            report.ThreadFrames = TaskManager.CountActiveThreadFramesLocked();
 
             if (PageTables.Pml4Physical != 0)
             {
@@ -82,10 +111,6 @@ namespace Basalt.Kernel.Audit
                     report.TaskFrames++;
                 }
                 if (task->CodePhys != 0)
-                {
-                    report.TaskFrames++;
-                }
-                if (task->StackPhys != 0)
                 {
                     report.TaskFrames++;
                 }
@@ -179,7 +204,12 @@ namespace Basalt.Kernel.Audit
                 }
             }
 
-            ulong accounted = report.FreeBitmapPopcount + report.KernelTableFrames + report.TaskFrames + report.VmoFrames;
+            ulong accounted = report.FreeBitmapPopcount
+                            + report.KernelTableFrames
+                            + report.CpuFrames
+                            + report.TaskFrames
+                            + report.ThreadFrames
+                            + report.VmoFrames;
             report.FrameAccountingDelta = accounted >= report.TotalFrames
                 ? (accounted - report.TotalFrames)
                 : (report.TotalFrames - accounted);

@@ -1,5 +1,4 @@
 using System.Runtime.InteropServices;
-using Basalt.Kernel.Tasks;
 
 namespace Basalt.Kernel.Arch.X86_64
 {
@@ -77,10 +76,86 @@ namespace Basalt.Kernel.Arch.X86_64
         [DllImport("boot_trap", EntryPoint = "AsmReadRsp")]
         internal static extern ulong ReadRsp();
 
+        /// <summary>Returns the caller instruction pointer (RIP) from the current return slot.</summary>
+        /// <returns>The active caller RIP address.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmGetCurrentRip")]
+        internal static extern ulong GetCurrentRip();
+
         /// <summary>Invalidates a single virtual address from the CPU TLB using INVLPG.</summary>
         /// <param name="vaddr">The virtual address to invalidate.</param>
         [DllImport("boot_trap", EntryPoint = "AsmInvlpg")]
         internal static extern void Invlpg(ulong vaddr);
+
+        /// <summary>Saves RFLAGS and disables maskable interrupts via CLI.</summary>
+        /// <returns>The RFLAGS value prior to CLI.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmSaveAndDisableIrqs")]
+        internal static extern ulong SaveAndDisableIrqs();
+
+        /// <summary>Restores the interrupt flag (IF) when set in <paramref name="savedFlags"/>.</summary>
+        /// <param name="savedFlags">Previously captured RFLAGS value.</param>
+        [DllImport("boot_trap", EntryPoint = "AsmRestoreIrqs")]
+        internal static extern void RestoreIrqs(ulong savedFlags);
+
+        /// <summary>Atomically adds <paramref name="value"/> to a 32-bit unsigned integer via LOCK XADD.</summary>
+        /// <param name="target">Pointer to the 32-bit counter.</param>
+        /// <param name="value">Addend value.</param>
+        /// <returns>The previous 32-bit value prior to addition.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmAtomicFetchAddU32")]
+        internal static extern uint AtomicFetchAddU32(uint* target, uint value);
+
+        /// <summary>Atomically ORs <paramref name="mask"/> into a 64-bit value via LOCK OR.</summary>
+        /// <param name="target">Pointer to the 64-bit bitmask.</param>
+        /// <param name="mask">Bitmask to set.</param>
+        [DllImport("boot_trap", EntryPoint = "AsmAtomicOrU64")]
+        internal static extern void AtomicOrU64(ulong* target, ulong mask);
+
+        /// <summary>Atomically ANDs <paramref name="mask"/> into a 64-bit value via LOCK AND.</summary>
+        /// <param name="target">Pointer to the 64-bit bitmask.</param>
+        /// <param name="mask">Bitmask to retain.</param>
+        [DllImport("boot_trap", EntryPoint = "AsmAtomicAndU64")]
+        internal static extern void AtomicAndU64(ulong* target, ulong mask);
+
+        /// <summary>Emits the x86 PAUSE hint inside spin-wait loops.</summary>
+        [DllImport("boot_trap", EntryPoint = "AsmSpinPause")]
+        internal static extern void SpinPause();
+
+        /// <summary>Counts trailing zero bits in a 64-bit unsigned integer using BMI1 TZCNT.</summary>
+        /// <param name="value">64-bit bitmask.</param>
+        /// <returns>Number of trailing zero bits (0..64).</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmTzcnt64")]
+        internal static extern int Tzcnt64(ulong value);
+
+        /// <summary>Programs an Extended Control Register (such as XCR0) via XSETBV.</summary>
+        /// <param name="xcr">Extended control register index (0 for XCR0).</param>
+        /// <param name="value">Feature bitmask to enable.</param>
+        [DllImport("boot_trap", EntryPoint = "AsmXsetbv")]
+        internal static extern void Xsetbv(uint xcr, ulong value);
+
+        /// <summary>Saves extended processor state into a 64-byte-aligned buffer using XSAVE64.</summary>
+        /// <param name="area">Pointer to the XSAVE state buffer.</param>
+        [DllImport("boot_trap", EntryPoint = "AsmXsave")]
+        internal static extern void Xsave(void* area);
+
+        /// <summary>Saves modified extended processor state into a 64-byte-aligned buffer using XSAVEOPT64.</summary>
+        /// <param name="area">Pointer to the XSAVE state buffer.</param>
+        [DllImport("boot_trap", EntryPoint = "AsmXsaveOpt")]
+        internal static extern void XsaveOpt(void* area);
+
+        /// <summary>Restores extended processor state from a 64-byte-aligned buffer using XRSTOR64.</summary>
+        /// <param name="area">Pointer to the XSAVE state buffer.</param>
+        [DllImport("boot_trap", EntryPoint = "AsmXrstor")]
+        internal static extern void Xrstor(void* area);
+
+        /// <summary>Reads the active core's CpuLocalData pointer directly from gs:[0].</summary>
+        /// <returns>Higher-half pointer to the current core's <see cref="CpuLocalData"/>.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmGetCurrentCpuLocal")]
+        internal static extern CpuLocalData* GetCurrentCpuLocal();
+
+        /// <summary>Switches RSP permanently to a higher-half stack and calls a higher-half continuation without returning.</summary>
+        /// <param name="newHigherHalfRsp">Top address of the higher-half boot stack.</param>
+        /// <param name="higherHalfEntry">Higher-half function address of the continuation.</param>
+        [DllImport("boot_trap", EntryPoint = "AsmJumpToHigherHalf")]
+        internal static extern void JumpToHigherHalf(ulong newHigherHalfRsp, ulong higherHalfEntry);
 
         /// <summary>Loads the GDTR, reloads CS/DS/ES/SS/FS/GS selectors, and activates the 64-bit TSS.</summary>
         /// <param name="gdtr">Pointer to the 10-byte GDT descriptor pointer.</param>
@@ -124,11 +199,6 @@ namespace Basalt.Kernel.Arch.X86_64
         [DllImport("boot_trap", EntryPoint = "AsmGetGpResumeRip")]
         internal static extern ulong GetGpResumeRip();
 
-        /// <summary>Configures the Ring-0 kernel stack top used upon SYSCALL entry.</summary>
-        /// <param name="top">16-byte aligned top address of the syscall stack.</param>
-        [DllImport("boot_trap", EntryPoint = "AsmSetSyscallStackTop")]
-        internal static extern void SetSyscallStackTop(ulong top);
-
         /// <summary>Returns the entry point address installed into IA32_LSTAR.</summary>
         /// <returns>The virtual address of the SYSCALL assembly entry stub.</returns>
         [DllImport("boot_trap", EntryPoint = "AsmGetSyscallEntryAddr")]
@@ -144,18 +214,18 @@ namespace Basalt.Kernel.Arch.X86_64
         [DllImport("boot_trap", EntryPoint = "AsmGetCapTrampolineEnd")]
         internal static extern ulong GetCapTrampolineEnd();
 
-        /// <summary>Switches CR3 and transitions via IRETQ into a Ring-3 task until it yields or faults.</summary>
-        /// <param name="context">Pointer to the saved <see cref="TaskContext"/>.</param>
+        /// <summary>Switches CR3, executes SWAPGS, and enters Ring 3 from a full 22-qword <see cref="TrapFrame"/>.</summary>
+        /// <param name="frame">Pointer to the thread's saved <see cref="TrapFrame"/>.</param>
         /// <param name="taskCr3">Physical address of the task PML4.</param>
-        /// <returns>An integer <see cref="TaskRunOutcome"/> status value.</returns>
-        [DllImport("boot_trap", EntryPoint = "AsmEnterRing3")]
-        internal static extern int EnterRing3(TaskContext* context, ulong taskCr3);
+        /// <returns>An integer thread run outcome status value.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmDispatchThread")]
+        internal static extern int DispatchThread(TrapFrame* frame, ulong taskCr3);
 
-        /// <summary>Restores the kernel CR3 and saved runner registers, returning an outcome from <see cref="EnterRing3"/>.</summary>
-        /// <param name="outcome">The <see cref="TaskRunOutcome"/> code to return.</param>
+        /// <summary>Restores the kernel CR3 and per-CPU scheduler stack from gs:[0x30], returning an outcome from <see cref="DispatchThread"/>.</summary>
+        /// <param name="outcome">The thread run outcome code to return.</param>
         /// <param name="kernelCr3">Physical address of the kernel root PML4.</param>
-        [DllImport("boot_trap", EntryPoint = "AsmReturnToKernelRunner")]
-        internal static extern void ReturnToKernelRunner(int outcome, ulong kernelCr3);
+        [DllImport("boot_trap", EntryPoint = "AsmReturnToCpuScheduler")]
+        internal static extern void ReturnToCpuScheduler(int outcome, ulong kernelCr3);
 
         /// <summary>Returns the start address of the Stage 2 Task A machine-code payload.</summary>
         /// <returns>Start address of Task A payload bytes.</returns>
@@ -191,6 +261,16 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <returns>Offset in bytes from the start of the Task B revoke payload.</returns>
         [DllImport("boot_trap", EntryPoint = "AsmGetTaskBRevokeFaultOffset")]
         internal static extern ulong GetTaskBRevokeFaultOffset();
+
+        /// <summary>Returns the start address of the PE32+ higher-half/PML4[0]/XSAVEOPT test payload machine code.</summary>
+        /// <returns>Start address of the PE32+ test payload bytes.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmGetPeTestCodeStart")]
+        internal static extern ulong GetPeTestCodeStart();
+
+        /// <summary>Returns the exclusive end address of the PE32+ higher-half/PML4[0]/XSAVEOPT test payload machine code.</summary>
+        /// <returns>End address of the PE32+ test payload bytes.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmGetPeTestCodeEnd")]
+        internal static extern ulong GetPeTestCodeEnd();
 
         /// <summary>Writes an exit code to QEMU isa-debug-exit port 0xF4 and halts.</summary>
         /// <param name="code">Exit code shifted by QEMU to (code &lt;&lt; 1) | 1.</param>

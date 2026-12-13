@@ -2,7 +2,7 @@ using Basalt.Kernel.Uefi;
 
 namespace Basalt.Kernel.Arch.X86_64
 {
-    /// <summary>Verifies the mandatory 2020+ x86_64 CPUID hardware baseline and ACPI 2.0+ RSDP presence.</summary>
+    /// <summary>Verifies the mandatory 2020+ x86_64 CPUID hardware baseline, XSAVE geometry, and ACPI 2.0+ RSDP presence.</summary>
     internal static unsafe class CpuIdFloor
     {
         /// <summary>Indicates whether the processor advertises Process Context Identifiers (PCID).</summary>
@@ -17,6 +17,15 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Indicates whether the processor advertises APIC TSC-deadline timer support.</summary>
         internal static bool HasTscDeadline;
 
+        /// <summary>Indicates whether the processor advertises XSAVEOPT support in CPUID leaf 0x0D subleaf 1.</summary>
+        internal static bool HasXsaveOpt;
+
+        /// <summary>Enabled XSAVE state buffer size in bytes reported by CPUID leaf 0x0D subleaf 0 EBX.</summary>
+        internal static uint XsaveAreaSize;
+
+        /// <summary>Active XCR0 feature bitmask programmed via XSETBV.</summary>
+        internal static ulong Xcr0Mask;
+
         /// <summary>Physical address of the verified ACPI 2.0+ RSDP structure.</summary>
         internal static ulong RsdpPhysicalAddress;
 
@@ -28,11 +37,11 @@ namespace Basalt.Kernel.Arch.X86_64
 
             CpuNative.CpuId(0x00000000, 0, regs);
             uint maxBasicLeaf = regs[0];
-            if (maxBasicLeaf < 7)
+            if (maxBasicLeaf < 0x0D)
             {
                 Telemetry.Begin("stage1", "cpuid_floor", "fail");
                 Telemetry.End();
-                SerialCom1.WriteLine("[FAIL] CPUID max leaf < 7");
+                SerialCom1.WriteLine("[FAIL] CPUID max leaf < 0x0D");
                 return false;
             }
 
@@ -104,6 +113,35 @@ namespace Basalt.Kernel.Arch.X86_64
             SerialCom1.Write(" tscdl=");
             SerialCom1.WriteDec(HasTscDeadline ? 1UL : 0UL);
             SerialCom1.WriteLine(")");
+            return true;
+        }
+
+        /// <summary>Probes CPUID leaf 0x0D and programs XCR0 via XSETBV for x87, SSE, and AVX extended thread state.</summary>
+        /// <returns>True when XCR0 is programmed and the enabled XSAVE area fits inside a 4 KiB frame.</returns>
+        internal static bool InitializeXsave()
+        {
+            uint* regs = stackalloc uint[4];
+            CpuNative.CpuId(0x0D, 0, regs);
+            ulong supported = ((ulong)regs[3] << 32) | regs[0];
+            ulong desired = supported & 0x07UL;
+            if ((desired & 0x03UL) != 0x03UL)
+            {
+                return false;
+            }
+
+            CpuNative.Xsetbv(0u, desired);
+            Xcr0Mask = desired;
+
+            CpuNative.CpuId(0x0D, 0, regs);
+            uint enabledSize = regs[1];
+            if (enabledSize < 512u || enabledSize > 4096u)
+            {
+                return false;
+            }
+            XsaveAreaSize = enabledSize;
+
+            CpuNative.CpuId(0x0D, 1, regs);
+            HasXsaveOpt = (regs[0] & 1u) != 0;
             return true;
         }
 

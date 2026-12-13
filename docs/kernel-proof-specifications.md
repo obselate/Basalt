@@ -33,8 +33,8 @@ fn HandleSupervisorFault(fault: FaultRecord, debugger: Channel) -> int32 {
 
 ### Five Permanent Verification Pillars
 
-1. **Dual-Target Host Unit and Seeded Fuzz Suite:** Pure Ring-0 modules (`CapabilityTypes`, `BootOptions`, `PhysicalAllocator`, `PageTables`, `VmoStore`, `KernelAudit`) route hardware access exclusively through `KernelPlatform` (`PhysToVirt`, `InvalidatePage`, `FlushTlbGlobal`, `Panic`) so identical source files compile into both `BOOTX64.EFI` and `tests/Basalt.Kernel.Tests` with zero preprocessor conditionals.
-2. **Double-Entry RAM and `PML4` Invariant Auditor (`KernelAudit.VerifyAll`):** Verifies `CountBitmapFreeFrames() == FreeFrameCount`, exact frame conservation (`Free + KernelTableFrames + TaskFrames + VmoFrames == TotalFrames`), `0` `W^X` violations across kernel and task tables, `0` supervisor-boundary violations (`U == 0` in `PML4[0]` and `PML4[256..511]`), and `0` handle or VMO cross-reference integrity errors.
+1. **Dual-Target Host Unit, Concurrency, and Seeded Fuzz Suite:** Pure Ring-0 modules (`CapabilityTypes`, `BootOptions`, `IrqSpinLock`, `PhysicalAllocator`, `PageTables`, `VmoStore`, `PeImageLoader`, `KernelAudit`) route hardware access exclusively through `KernelPlatform` so identical source files compile into both `BOOTX64.EFI` and `tests/Basalt.Kernel.Tests` with zero preprocessor conditionals across 8 test suites (including 8-thread parallel spinlock stress and a 50,000-step seeded fuzzer).
+2. **Double-Entry RAM and `PML4` Invariant Auditor (`KernelAudit.VerifyAll`):** Runs atomically under the strict lock hierarchy (`TaskLock -> VmoLock -> AllocLock`), verifying `CountBitmapFreeFramesLocked() == FreeFrameCount`, exact frame conservation (`Free + KernelTableFrames + CpuFrames + TaskFrames + ThreadFrames + VmoFrames == TotalFrames`), `0` `W^X` violations across kernel and task tables, `0` supervisor or null-guard boundary violations (`PML4[0..255]` cleared in kernel root, `0x0..0xFFFF` unmapped in tasks, `U == 0` in `PML4[256..511]`), and `0` handle or VMO cross-reference integrity errors.
 3. **Single-Binary Runtime Mode and Seed Control:** `UefiBootOptionsReader` parses `\EFI\BASALT\BOOT.CFG` (via `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL`) and UEFI `LoadOptions` (via `EFI_LOADED_IMAGE_PROTOCOL`, higher precedence) before `ExitBootServices`. Keys: `mode=boot|verify`, `stage=1|2`, `seed=0x...`, and `boot_smoke=0|1`. One immutable `BOOTX64.EFI` binary runs production boot and every verification stage.
 4. **Structured `@EVENT` Serial Telemetry:** Every gate emits `@EVENT stage=<stage> gate=<gate> status=<pass|fail> [key=value ...]` over `COM1`. `tools/Basalt.Verify` (`TelemetryParser` and `QemuStageRunner`) parses these records into key-value dictionaries and asserts exact numeric invariants rather than fragile prose substring checks.
 5. **Reproducible `/Brepro` SHA-256 and 100% XML Documentation Gate:** `tools/Basalt.Verify` (`PeImageAudit`, `XmlDocCoverageAudit`, and `InvariantCodeAudit`) executes a clean non-incremental rebuild requiring matching SHA-256 digests of `BOOTX64.EFI`, enforces static `engineering-invariants.md` rules including modular tool project boundaries (`VER-02`), and audits all five compiled assemblies (`Basalt.ZeroCore.dll`, `Basalt.Kernel.dll`, `Basalt.Kernel.Tests.dll`, `Basalt.ImageBuilder.dll`, `Basalt.Verify.dll`) via `System.Reflection.Metadata` to enforce 100% XML documentation on every type, enum, enum member, field, constant, property, indexer, constructor, method, `<typeparam>`, `<param>`, and non-void `<returns>`.
@@ -54,12 +54,11 @@ fn HandleSupervisorFault(fault: FaultRecord, debugger: Channel) -> int32 {
 
 | Region | Virtual Range | Privilege | Role |
 |---|---|---|---|
-| **Null Guard Window** | `0x0000_0000_0000_0000..0x0000_0000_0000_FFFF` | Unmapped | Traps null and near-null dereferences permanently once `PML4[0]` is released in Stage 3 |
-| **Stage 1/2 Identity Boot Window** | `PML4[0]` (`0x0000_0000_0000_0000..0x0000_007F_FFFF_FFFF`) | Supervisor (`U=0`, Stages 1/2 only) | Temporary identity boot image at `0x100000` with per-section `W^X`, vacated in Stage 3 when Ring 0 rebases to `PML4[256..511]` |
-| **Ring-3 User Address Space** | `0x0000_0080_0000_0000..0x0000_7FFE_FFFF_FFFF` (`0x10000..` after Stage 3 `PML4[0]` release) | User (`U=1`, `W^X`) | Task `PE32+`/`ELF` image sections and dynamic `VmoMap` regions |
-| **Ring-3 Guard-Paged Stack** | `0x0000_7FFF_FFFE_0000` (initial `RSP = 0x0000_7FFF_FFFE_0FF8`) | User (`U=1`, `RW+NX`) | Per-thread user stack VMO bracketed by unmapped guard pages |
+| **Null Guard Window** | `0x0000_0000_0000_0000..0x0000_0000_0000_FFFF` | Unmapped | Permanently unmapped 64 KiB null-dereference trap region audited on every task `PML4` |
+| **Ring-3 User Address Space** | `0x0000_0000_0001_0000..0x0000_7FFE_FFFF_FFFF` (`PML4[0..255]`) | User (`U=1`, `W^X`) | Task `PE32+`/`ELF` image sections (including `0x1_4000_0000`) and dynamic `VmoMap` regions |
+| **Ring-3 Guard-Paged Thread Stacks** | `0x0000_7FFF_FE00_0000..0x0000_7FFF_FE3F_FFFF` (64 KiB slot stride) | User (`U=1`, `RW+NX`) | Per-thread `16 KiB` user stack VMO bracketed by unmapped lower and upper guard pages |
 | **Sealed Syscall Trampoline** | `0x0000_7FFF_FFFF_0000` (return `RIP = 0x0000_7FFF_FFFF_0002`) | User (`U=1`, `RX`) | Kernel-mapped `syscall` + `ret` gate validated on every native capability call |
-| **Higher-Half Kernel and Physical Map** | `PML4[256..511]` (`0xFFFF_8000_0000_0000+`) | Supervisor (`U=0`, `W^X`) | Direct physical RAM map and permanent higher-half Ring-0 kernel execution space |
+| **Higher-Half Kernel and Physical Map** | `PML4[256..511]` (`0xFFFF_8000_0000_0000+`) | Supervisor (`U=0`, `W^X`) | Direct physical RAM map and permanent higher-half Ring-0 kernel execution space (`PML4[0..255]` cleared) |
 
 ### 64-Bit Generational Handle Layout
 
@@ -108,16 +107,16 @@ Native Ring-3 calls enter Ring 0 via `syscall` exclusively from the sealed capab
 
 ### Invariants and Verified Gate
 
-- Zero page-table entries anywhere in `PML4` set `Write` and clear `NX` simultaneously (`W^X`), and zero entries in `PML4[0]` or `PML4[256..511]` expose `U=1`.
-- `KernelAudit.VerifyAll()` confirms `FreeBitmapPopcount == FreeFrameCount`, `Free + KernelTableFrames == TotalFrames` (`delta=0`), `rwx=0`, `sup=0`, and `handles=0`.
-- Verified via `dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- stage1` and `boot`: live `#PF` write to kernel `RX` text (`vec=14`) and `#GP` (`vec=13`) recover cleanly, `11` Stage 1 `@EVENT` records and `13` boot-mode `@EVENT` records pass with `QEMU` exit `33`.
+- Zero page-table entries anywhere in `PML4` set `Write` and clear `NX` simultaneously (`W^X`), kernel root `PML4[0..255]` is completely cleared after higher-half entry, and zero entries in `PML4[256..511]` expose `U=1`.
+- `KernelAudit.VerifyAll()` confirms `FreeBitmapPopcount == FreeFrameCount`, `Free + KernelTableFrames + CpuFrames == TotalFrames` (`delta=0`), `rwx=0`, `sup=0`, and `handles=0`.
+- Verified via `dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- stage1` and `boot`: higher-half `RIP`/`RSP`/`GS_BASE` verified, live `#PF` write to higher-half kernel `RX` text (`vec=14`) and `#GP` (`vec=13`) recover cleanly, `13` Stage 1 `@EVENT` records and `15` boot-mode `@EVENT` records pass with `QEMU` exit `33`.
 
 ## Stage 2: Physical Frame Allocator, Handle Table, Ring-3 Tasks, and VMOs (Verified)
 
 ### Deliverables
 
-- `PhysicalAllocator` (`512 KiB` static bitmap supporting up to 16 GiB RAM, `4 KiB` and `2 MiB` zero-on-allocate frames, idempotent double-free protection, popcount audit).
-- `TaskManager` and `CapabilityTypes`: isolated Ring-3 `CR3` address spaces in `PML4[1..255]`, fixed 64-slot generational `HandleTable`, sealed syscall trampoline at `0x0000_7FFF_FFFF_0000`, `STAR`/`LSTAR`/`SFMASK` dispatch, and `KillAndNotify` plus `TaskFlags.FreezeOnFault`.
+- `PhysicalAllocator` (`512 KiB` static bitmap supporting up to 16 GiB RAM, `4 KiB`, contiguous multi-page, and `2 MiB` zero-on-allocate frames, roving `tzcnt` cursor, IRQ-safe locking, idempotent double-free protection, popcount audit).
+- `TaskManager`, `ThreadManager`, `PeImageLoader`, and `CapabilityTypes`: isolated Ring-3 `CR3` address spaces in `PML4[0..255]` above the `64 KiB` null guard, preemptive `ThreadControlBlock` with `IF=1` (`RFLAGS = 0x202`), `XSAVEOPT`/`XRSTOR`, and guard-paged `16 KiB` stack VMOs, multi-section `PE32+` `W^X` VMO loading, fixed 64-slot generational `HandleTable`, sealed syscall trampoline at `0x0000_7FFF_FFFF_0000`, per-CPU `SWAPGS` `STAR`/`LSTAR`/`SFMASK` dispatch, and `KillAndNotify` plus `TaskFlags.FreezeOnFault`.
 - `VmoStore`: capability calls `0` (`VmoCreate`), `1` (`VmoMap`), `2` (`VmoGrant`), and `3` (`VmoRevoke`), plus `Call 8` (`ThreadYield`).
 - `Stage2Proof` and `tests/Basalt.Kernel.Tests`: deterministic Ring-3 proof payloads, 128-op in-kernel seeded fuzz workload, and 50,000-step host seeded fuzz suite.
 
@@ -126,19 +125,19 @@ Native Ring-3 calls enter Ring 0 via `syscall` exclusively from the sealed capab
 - `VmoMap` rejects `MapProt.Write | MapProt.Execute` with `KernelStatus.WxViolation` and enforces strict `UserVirtMin..0x0000_7FFF_0000_0000` alignment and bounds.
 - `VmoGrant` enforces monotonic attenuation (`(restrictedRights & ~sourceRights) == 0`), rejecting escalation with `KernelStatus.AccessDenied`.
 - `VmoRevoke` clears derived PTEs across every target task, invalidates derived handle slots with generation increment, and flushes TLB state before returning `KernelStatus.Ok`.
-- Verified via `bash scripts/verify.sh` (`BOOTX64.EFI` = `96,256` bytes `<= 256 KiB`, `/Brepro` deterministic SHA-256, `1,046` metadata members 100% XML-documented, 50,000-step host fuzz passing in `< 1 s`, and `QEMU` `stage2` passing `21` `@EVENT` records including live and post-teardown `KernelAudit.VerifyAll()` with `leaked=0` and `delta=0`).
+- Verified via `bash scripts/verify.sh` (`BOOTX64.EFI` = `77,312` bytes `<= 256 KiB`, `/Brepro` deterministic SHA-256, `1,396` metadata members 100% XML-documented across 5 assemblies, 8 host suites including 8-thread parallel spinlock stress and 50,000-step host fuzz passing in `< 1 s`, and `QEMU` `stage2` passing `24` `@EVENT` records including `pe_loader_pml4_zero` and live/post-teardown `KernelAudit.VerifyAll()` with `leaked=0` and `delta=0`).
 
 ## Stage 3: Multicore SMP, Tickless Preemptive Scheduling, Wait Sets, and IPC Rings (Calls `4` to `9`)
 
-### Pre-SMP Foundation Remediation (Stage 3 Step 0)
+### Pre-SMP Foundation Remediation (Stage 3 Step 0, Verified)
 
-Before AP bring-up or Calls `4..9`, resolve all five Stage 1/2 bring-up shortcuts listed in [engineering-invariants.md](engineering-invariants.md):
+All five Stage 1/2 bring-up placeholders from [engineering-invariants.md](engineering-invariants.md) are resolved and verified:
 
-- Higher-half-only Ring-0 transition (`RIP`, `RSP`, `GDTR`, `IDTR` under `PML4[256..511]`) and clearing `PML4[0]` so `0x10000..0x0000_7FFF_FFFF_FFFF` is open to Ring 3.
-- Per-core cache-aligned `CpuLocal`, `IA32_KERNEL_GS_BASE` + `swapgs`, and per-core `GDT`/`TSS` (`RSP0`, `IST1`, `IST2`) plus private syscall stacks.
-- First-class `ThreadControlBlock` split from `TaskControlBlock`, entering Ring 3 with `RFLAGS = 0x202` (`IF=1`) and full `TrapFrame` + `XSAVEOPT` context switching.
-- Multi-section `PE32+` `W^X` VMO loader and guard-paged user thread stacks ready for `G#` NativeAOT `SIPs`.
-- Ranked IRQ-safe ticket spinlocks, roving `tzcnt` bitmap allocation cursor, and per-task active-CPU bitmasks for synchronous IPI TLB shootdowns.
+- Higher-half-only Ring-0 transition (`RIP`, `RSP`, `GDTR`, `IDTR`, and `GS_BASE` under `PML4[256..511]`) via PE32+ `DIR64` fixups, clearing `PML4[0]` so `0x10000..0x0000_7FFF_FFFF_FFFF` is open to Ring 3 (`stage1/higher_half`).
+- Per-core `CpuLocalData`, `IA32_GS_BASE`/`IA32_KERNEL_GS_BASE` + `swapgs`, remapped/masked 8259 PIC (`0x20..0x2F`), and per-core `GDT`/`TSS` (`RSP0`, `IST1`, `IST2`) plus private `16 KiB` syscall stacks (`stage1/cpu_local`).
+- First-class `ThreadControlBlock` split from `TaskControlBlock`, entering Ring 3 with `RFLAGS = 0x202` (`IF=1`), full 22-qword `TrapFrame`, and `XSAVEOPT`/`XRSTOR` `XMM3` preservation (`stage2/pe_loader_pml4_zero`).
+- Multi-section `PE32+` `W^X` VMO loader (`PeImageLoader`) and guard-paged `16 KiB` user thread stack VMOs verified live at `0x0000_0001_4000_0000` with null-guard and stack-guard `#PF` traps (`stage2/pe_loader_pml4_zero`).
+- Ranked IRQ-safe ticket spinlocks (`IrqSpinLock`), roving `tzcnt` bitmap allocation cursor with `AllocZeroContiguous4K`, and per-task `ActiveCpuMask` TLB shootdown hooks verified by 8-thread parallel host stress tests.
 
 ### Deliverables
 

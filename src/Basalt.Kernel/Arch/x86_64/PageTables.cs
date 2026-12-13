@@ -3,14 +3,17 @@ using Basalt.Kernel.Platform;
 
 namespace Basalt.Kernel.Arch.X86_64
 {
-    /// <summary>Manages 4-level x86_64 PML4 page tables, per-task user address spaces, W^X auditing, and supervisor boundary checks.</summary>
+    /// <summary>Manages 4-level x86_64 PML4 page tables, higher-half supervisor isolation, full PML4[0..255] user spaces, and W^X auditing.</summary>
     internal static unsafe class PageTables
     {
         /// <summary>Base virtual address of the kernel higher-half direct physical map.</summary>
         internal const ulong HigherHalfBase = 0xFFFF_8000_0000_0000UL;
 
-        /// <summary>Lowest valid Ring-3 virtual address (PML4 index 1).</summary>
-        internal const ulong UserVirtMin = 0x0000_0080_0000_0000UL;
+        /// <summary>Exclusive end of the permanently unmapped Ring-3 null-dereference guard region (64 KiB).</summary>
+        internal const ulong NullGuardEnd = 0x0000_0000_0001_0000UL;
+
+        /// <summary>Lowest valid Ring-3 virtual address immediately above the 64 KiB null guard.</summary>
+        internal const ulong UserVirtMin = 0x0000_0000_0001_0000UL;
 
         /// <summary>Exclusive upper bound of canonical Ring-3 virtual space.</summary>
         internal const ulong UserVirtMax = 0x0000_8000_0000_0000UL;
@@ -45,7 +48,7 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Physical address of the root kernel PML4 table.</summary>
         internal static ulong Pml4Physical;
 
-        /// <summary>Sample virtual address inside the RX kernel code section used by fault self-tests.</summary>
+        /// <summary>Higher-half sample virtual address inside the RX kernel code section used by fault self-tests.</summary>
         internal static ulong KernelTextSampleAddress;
 
         /// <summary>Exact count of 4 KiB frames allocated for the root kernel page-table hierarchy.</summary>
@@ -203,6 +206,56 @@ namespace Basalt.Kernel.Arch.X86_64
             pt[ptIdx] = (phys & AddrMask) | flags;
         }
 
+        /// <summary>Reclaims all temporary lower-half PML4[0..255] identity tables after the kernel completes higher-half entry.</summary>
+        /// <returns>The number of temporary 4 KiB page-table frames returned to <see cref="PhysicalAllocator"/>.</returns>
+        internal static ulong ReleaseLowerHalfIdentityMap()
+        {
+            if (Pml4Physical == 0)
+            {
+                return 0;
+            }
+            ulong reclaimed = 0;
+            ulong* pml4 = TableVirt(Pml4Physical);
+            for (int i = 0; i < 256; i++)
+            {
+                if ((pml4[i] & PtePresent) == 0)
+                {
+                    continue;
+                }
+                ulong pdptPhys = pml4[i] & AddrMask;
+                pml4[i] = 0;
+                ulong* pdpt = TableVirt(pdptPhys);
+                for (int j = 0; j < 512; j++)
+                {
+                    if ((pdpt[j] & PtePresent) == 0 || (pdpt[j] & PtePs) != 0)
+                    {
+                        continue;
+                    }
+                    ulong pdPhys = pdpt[j] & AddrMask;
+                    ulong* pd = TableVirt(pdPhys);
+                    for (int k = 0; k < 512; k++)
+                    {
+                        if ((pd[k] & PtePresent) == 0 || (pd[k] & PtePs) != 0)
+                        {
+                            continue;
+                        }
+                        ulong ptPhys = pd[k] & AddrMask;
+                        PhysicalAllocator.FreeFrame4K(ptPhys);
+                        KernelTableFrameCount--;
+                        reclaimed++;
+                    }
+                    PhysicalAllocator.FreeFrame4K(pdPhys);
+                    KernelTableFrameCount--;
+                    reclaimed++;
+                }
+                PhysicalAllocator.FreeFrame4K(pdptPhys);
+                KernelTableFrameCount--;
+                reclaimed++;
+            }
+            KernelPlatform.FlushTlbGlobal();
+            return reclaimed;
+        }
+
         /// <summary>Recursively walks a page-table subtree and counts leaf mappings that violate W^X.</summary>
         /// <param name="tablePhys">Physical address of the current table.</param>
         /// <param name="level">Hierarchy level (4 for PML4, 3 for PDPT, 2 for PD, 1 for PT).</param>
@@ -244,14 +297,14 @@ namespace Basalt.Kernel.Arch.X86_64
             return violations;
         }
 
-        /// <summary>Audits W^X compliance strictly across Ring-3 user slots PML4[1..255] of a task address space.</summary>
+        /// <summary>Audits W^X compliance strictly across Ring-3 user slots PML4[0..255] of a task address space.</summary>
         /// <param name="taskPml4Phys">Physical address of the task PML4.</param>
         /// <returns>The count of user leaf mappings violating W^X.</returns>
         internal static ulong AuditTaskUserWx(ulong taskPml4Phys)
         {
             ulong* pml4 = TableVirt(taskPml4Phys);
             ulong violations = 0;
-            for (int i = 1; i < 256; i++)
+            for (int i = 0; i < 256; i++)
             {
                 ulong entry = pml4[i];
                 if ((entry & PtePresent) == 0)
@@ -291,9 +344,49 @@ namespace Basalt.Kernel.Arch.X86_64
             return violations;
         }
 
-        /// <summary>Verifies that PML4[0] and PML4[256..511] are strictly supervisor-only (U=0) and match the kernel root on tasks.</summary>
+        /// <summary>Checks that the 64 KiB Ring-3 null-guard window [0x0..0xFFFF] has zero present mappings in a task PML4.</summary>
+        /// <param name="pml4">Pointer to the task PML4 entry array.</param>
+        /// <returns>Count of present entries violating the null-guard window.</returns>
+        private static ulong AuditNullGuardUnmapped(ulong* pml4)
+        {
+            if ((pml4[0] & PtePresent) == 0)
+            {
+                return 0;
+            }
+            ulong* pdpt = TableVirt(pml4[0] & AddrMask);
+            if ((pdpt[0] & PtePresent) == 0)
+            {
+                return 0;
+            }
+            if ((pdpt[0] & PtePs) != 0)
+            {
+                return 1;
+            }
+            ulong* pd = TableVirt(pdpt[0] & AddrMask);
+            if ((pd[0] & PtePresent) == 0)
+            {
+                return 0;
+            }
+            if ((pd[0] & PtePs) != 0)
+            {
+                return 1;
+            }
+            ulong* pt = TableVirt(pd[0] & AddrMask);
+            ulong violations = 0;
+            int guardPages = (int)(NullGuardEnd / Page4K);
+            for (int i = 0; i < guardPages; i++)
+            {
+                if ((pt[i] & PtePresent) != 0)
+                {
+                    violations++;
+                }
+            }
+            return violations;
+        }
+
+        /// <summary>Verifies higher-half supervisor isolation (U=0), cleared kernel lower half, task higher-half parity, and null-guard integrity.</summary>
         /// <param name="pml4Phys">Physical address of the PML4 to audit.</param>
-        /// <returns>Total count of supervisor boundary violations.</returns>
+        /// <returns>Total count of supervisor or null-guard boundary violations.</returns>
         internal static ulong AuditSupervisorBoundary(ulong pml4Phys)
         {
             ulong* pml4 = TableVirt(pml4Phys);
@@ -302,10 +395,6 @@ namespace Basalt.Kernel.Arch.X86_64
             if (pml4Phys != Pml4Physical && Pml4Physical != 0)
             {
                 ulong* kernelPml4 = TableVirt(Pml4Physical);
-                if (pml4[0] != kernelPml4[0])
-                {
-                    violations++;
-                }
                 for (int i = 256; i < 512; i++)
                 {
                     if (pml4[i] != kernelPml4[i])
@@ -313,16 +402,16 @@ namespace Basalt.Kernel.Arch.X86_64
                         violations++;
                     }
                 }
+                violations += AuditNullGuardUnmapped(pml4);
                 return violations;
             }
 
-            if ((pml4[0] & PtePresent) != 0)
+            for (int i = 0; i < 256; i++)
             {
-                if ((pml4[0] & PteUser) != 0)
+                if ((pml4[i] & PtePresent) != 0)
                 {
                     violations++;
                 }
-                violations += AuditNoUserRecursive(pml4[0] & AddrMask, 3);
             }
 
             for (int i = 256; i < 512; i++)
@@ -342,7 +431,7 @@ namespace Basalt.Kernel.Arch.X86_64
             return violations;
         }
 
-        /// <summary>Counts all 4 KiB page-table frames owned by a task PML4 (the PML4 itself plus PML4[1..255] sub-tables).</summary>
+        /// <summary>Counts all 4 KiB page-table frames owned by a task PML4 (the PML4 itself plus PML4[0..255] sub-tables).</summary>
         /// <param name="taskPml4Phys">Physical address of the task PML4.</param>
         /// <returns>Exact number of 4 KiB page-table frames owned by the task.</returns>
         internal static ulong CountUserTableFrames(ulong taskPml4Phys)
@@ -353,7 +442,7 @@ namespace Basalt.Kernel.Arch.X86_64
             }
             ulong count = 1;
             ulong* pml4 = TableVirt(taskPml4Phys);
-            for (int i = 1; i < 256; i++)
+            for (int i = 0; i < 256; i++)
             {
                 if ((pml4[i] & PtePresent) == 0)
                 {
@@ -384,7 +473,7 @@ namespace Basalt.Kernel.Arch.X86_64
             return count;
         }
 
-        /// <summary>Allocates an isolated per-task PML4 inheriting supervisor-only kernel mappings in PML4[0] and PML4[256..511].</summary>
+        /// <summary>Allocates an isolated per-task PML4 inheriting supervisor-only kernel mappings strictly in PML4[256..511].</summary>
         /// <returns>Physical address of the new task PML4, or 0 on allocation failure.</returns>
         internal static ulong CreateTaskPml4()
         {
@@ -395,7 +484,6 @@ namespace Basalt.Kernel.Arch.X86_64
             }
             ulong* src = TableVirt(Pml4Physical);
             ulong* dst = TableVirt(taskPml4Phys);
-            dst[0] = src[0];
             for (int i = 256; i < 512; i++)
             {
                 dst[i] = src[i];
@@ -403,9 +491,9 @@ namespace Basalt.Kernel.Arch.X86_64
             return taskPml4Phys;
         }
 
-        /// <summary>Maps a 4 KiB physical frame into a Ring-3 task virtual address with strict W^X enforcement.</summary>
+        /// <summary>Maps a 4 KiB physical frame into a Ring-3 task virtual address inside [0x10000..0x7FFF_FFFF_FFFF] with strict W^X enforcement.</summary>
         /// <param name="taskPml4Phys">Physical address of the target task PML4.</param>
-        /// <param name="userVirt">4 KiB-aligned Ring-3 virtual address inside PML4[1..255].</param>
+        /// <param name="userVirt">4 KiB-aligned Ring-3 virtual address inside PML4[0..255] above the 64 KiB null guard.</param>
         /// <param name="physFrame">4 KiB-aligned physical backing frame address.</param>
         /// <param name="writable">True to grant write permission.</param>
         /// <param name="executable">True to grant instruction execute permission (disallowed when <paramref name="writable"/> is true).</param>
@@ -504,7 +592,7 @@ namespace Basalt.Kernel.Arch.X86_64
             return true;
         }
 
-        /// <summary>Frees every user-space page-table frame (PML4[1..255] sub-tables and the PML4 frame itself) of a task.</summary>
+        /// <summary>Frees every user-space page-table frame (PML4[0..255] sub-tables and the PML4 frame itself) of a task.</summary>
         /// <param name="taskPml4Phys">Physical address of the task PML4 to reclaim.</param>
         internal static void DestroyTaskPml4(ulong taskPml4Phys)
         {
@@ -513,7 +601,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 return;
             }
             ulong* pml4 = TableVirt(taskPml4Phys);
-            for (int i = 1; i < 256; i++)
+            for (int i = 0; i < 256; i++)
             {
                 if ((pml4[i] & PtePresent) == 0)
                 {

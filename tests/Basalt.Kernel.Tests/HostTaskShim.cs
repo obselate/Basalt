@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Capabilities;
 using Basalt.Kernel.Memory;
+using Basalt.Kernel.Sync;
 
 namespace Basalt.Kernel.Tasks
 {
@@ -24,7 +25,7 @@ namespace Basalt.Kernel.Tasks
         Killed = 4
     }
 
-    /// <summary>Host-test task control block layout matching the fields accessed by VmoStore and KernelAudit.</summary>
+    /// <summary>Host-test task control block layout matching the fields accessed by VmoStore, PeImageLoader, and KernelAudit.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct TaskControlBlock
     {
@@ -37,8 +38,11 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Policy flags for fault handling.</summary>
         internal TaskFlags Flags;
 
-        /// <summary>Reserved alignment padding.</summary>
-        internal uint Reserved;
+        /// <summary>Count of live threads attached to this task.</summary>
+        internal uint ThreadCount;
+
+        /// <summary>Bitmask of logical CPUs currently holding this task's CR3.</summary>
+        internal ulong ActiveCpuMask;
 
         /// <summary>Physical address of the task private PML4 table.</summary>
         internal ulong Pml4Physical;
@@ -46,11 +50,8 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Simulated physical address of the task trampoline frame.</summary>
         internal ulong TrampolinePhys;
 
-        /// <summary>Simulated physical address of the task code frame.</summary>
+        /// <summary>Simulated physical address of an optional single-page raw code frame, or 0.</summary>
         internal ulong CodePhys;
-
-        /// <summary>Simulated physical address of the task stack frame.</summary>
-        internal ulong StackPhys;
 
         /// <summary>Fixed array of 64 16-byte <see cref="CapabilitySlot"/> records.</summary>
         internal fixed byte HandleSlots[64 * 16];
@@ -64,7 +65,7 @@ namespace Basalt.Kernel.Tasks
         internal fixed byte Bytes[16 * 1200];
     }
 
-    /// <summary>Provides the host-test task and capability-table harness matching Ring-0 TaskManager contracts.</summary>
+    /// <summary>Provides the host-test task and capability-table harness matching Ring-0 TaskManager contracts and lock ranks.</summary>
     internal static unsafe class TaskManager
     {
         /// <summary>Maximum number of concurrent tasks supported.</summary>
@@ -73,6 +74,9 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Maximum number of capability handle slots per task.</summary>
         internal const int MaxHandlesPerTask = 64;
 
+        /// <summary>Rank-1 IRQ-safe ticket spinlock protecting host-test task and capability handle tables.</summary>
+        internal static TicketSpinLock TaskLock;
+
         /// <summary>Static storage for host-test task control blocks.</summary>
         internal static TaskTableStorage Tasks;
 
@@ -80,23 +84,35 @@ namespace Basalt.Kernel.Tasks
         internal static void Reset()
         {
             VmoStore.Reset();
-            fixed (TaskTableStorage* storage = &Tasks)
+            fixed (TicketSpinLock* tlk = &TaskLock)
             {
-                int total = MaxTasks * sizeof(TaskControlBlock);
-                for (int i = 0; i < total; i++)
+                SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                fixed (TaskTableStorage* storage = &Tasks)
                 {
-                    storage->Bytes[i] = 0;
-                }
-                for (int i = 0; i < MaxTasks; i++)
-                {
-                    TaskControlBlock* t = GetTaskSlot(i);
-                    CapabilitySlot* slots = (CapabilitySlot*)t->HandleSlots;
-                    for (int s = 0; s < MaxHandlesPerTask; s++)
+                    int total = MaxTasks * sizeof(TaskControlBlock);
+                    for (int i = 0; i < total; i++)
                     {
-                        slots[s].Generation = 1;
+                        storage->Bytes[i] = 0;
+                    }
+                    for (int i = 0; i < MaxTasks; i++)
+                    {
+                        TaskControlBlock* t = GetTaskSlot(i);
+                        CapabilitySlot* slots = (CapabilitySlot*)t->HandleSlots;
+                        for (int s = 0; s < MaxHandlesPerTask; s++)
+                        {
+                            slots[s].Generation = 1;
+                        }
                     }
                 }
+                IrqSpinLock.Release(tlk, tok);
             }
+        }
+
+        /// <summary>Returns 0 in host tests where Ring-3 XSAVE thread buffers are not instantiated.</summary>
+        /// <returns>Zero.</returns>
+        internal static ulong CountActiveThreadFramesLocked()
+        {
+            return 0UL;
         }
 
         /// <summary>Returns a pointer to the task control block at zero-based slot <paramref name="index"/>.</summary>
@@ -123,109 +139,120 @@ namespace Basalt.Kernel.Tasks
             return t->TaskId == taskId ? t : null;
         }
 
-        /// <summary>Allocates a simulated Ring-3 task with its own PML4 and private trampoline, code, and stack frames.</summary>
+        /// <summary>Allocates a simulated Ring-3 task with its own PML4 and trampoline frame under <see cref="TaskLock"/>.</summary>
         /// <param name="flags">Fault policy flags.</param>
         /// <returns>Pointer to the newly created task, or null when slots or physical memory are exhausted.</returns>
         internal static TaskControlBlock* CreateHostTask(TaskFlags flags)
         {
-            int slot = -1;
-            for (int i = 0; i < MaxTasks; i++)
+            fixed (TicketSpinLock* tlk = &TaskLock)
             {
-                if (GetTaskSlot(i)->State == TaskState.Free)
+                SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                int slot = -1;
+                for (int i = 0; i < MaxTasks; i++)
                 {
-                    slot = i;
-                    break;
+                    if (GetTaskSlot(i)->State == TaskState.Free)
+                    {
+                        slot = i;
+                        break;
+                    }
                 }
-            }
-            if (slot < 0)
-            {
-                return null;
-            }
-
-            ulong pml4 = PageTables.CreateTaskPml4();
-            ulong tramp = PhysicalAllocator.AllocZeroFrame4K();
-            ulong code = PhysicalAllocator.AllocZeroFrame4K();
-            ulong stack = PhysicalAllocator.AllocZeroFrame4K();
-            if (pml4 == 0 || tramp == 0 || code == 0 || stack == 0)
-            {
-                if (stack != 0) PhysicalAllocator.FreeFrame4K(stack);
-                if (code != 0) PhysicalAllocator.FreeFrame4K(code);
-                if (tramp != 0) PhysicalAllocator.FreeFrame4K(tramp);
-                if (pml4 != 0) PageTables.DestroyTaskPml4(pml4);
-                return null;
-            }
-
-            TaskControlBlock* task = GetTaskSlot(slot);
-            task->TaskId = (uint)(slot + 1);
-            task->State = TaskState.Ready;
-            task->Flags = flags;
-            task->Pml4Physical = pml4;
-            task->TrampolinePhys = tramp;
-            task->CodePhys = code;
-            task->StackPhys = stack;
-
-            CapabilitySlot* slots = (CapabilitySlot*)task->HandleSlots;
-            for (int s = 0; s < MaxHandlesPerTask; s++)
-            {
-                if (slots[s].Generation == 0)
+                if (slot < 0)
                 {
-                    slots[s].Generation = 1;
+                    IrqSpinLock.Release(tlk, tok);
+                    return null;
                 }
-                slots[s].Kind = ObjectKind.None;
-                slots[s].Rights = RightsMask.None;
-                slots[s].ObjectId = 0;
-                slots[s].IsDerivedGrant = 0;
+
+                ulong pml4 = PageTables.CreateTaskPml4();
+                ulong tramp = PhysicalAllocator.AllocZeroFrame4K();
+                if (pml4 == 0 || tramp == 0)
+                {
+                    if (tramp != 0) PhysicalAllocator.FreeFrame4K(tramp);
+                    if (pml4 != 0) PageTables.DestroyTaskPml4(pml4);
+                    IrqSpinLock.Release(tlk, tok);
+                    return null;
+                }
+
+                TaskControlBlock* task = GetTaskSlot(slot);
+                task->TaskId = (uint)(slot + 1);
+                task->State = TaskState.Ready;
+                task->Flags = flags;
+                task->ThreadCount = 0;
+                task->ActiveCpuMask = 0;
+                task->Pml4Physical = pml4;
+                task->TrampolinePhys = tramp;
+                task->CodePhys = 0;
+
+                CapabilitySlot* slots = (CapabilitySlot*)task->HandleSlots;
+                for (int s = 0; s < MaxHandlesPerTask; s++)
+                {
+                    if (slots[s].Generation == 0)
+                    {
+                        slots[s].Generation = 1;
+                    }
+                    slots[s].Kind = ObjectKind.None;
+                    slots[s].Rights = RightsMask.None;
+                    slots[s].ObjectId = 0;
+                    slots[s].IsDerivedGrant = 0;
+                }
+                IrqSpinLock.Release(tlk, tok);
+                return task;
             }
-            return task;
         }
 
         /// <summary>Destroys a simulated task and reclaims every owned VMO, handle, page table, and private frame.</summary>
         /// <param name="task">Task control block to tear down.</param>
         internal static void DestroyHostTask(TaskControlBlock* task)
         {
-            if (task == null || task->State == TaskState.Free)
+            fixed (TicketSpinLock* tlk = &TaskLock)
             {
-                return;
-            }
-            uint id = task->TaskId;
-            VmoStore.DestroyOwnedByTask(id);
-            VmoStore.RemoveTaskReferences(id);
-
-            CapabilitySlot* slots = (CapabilitySlot*)task->HandleSlots;
-            for (uint s = 0; s < MaxHandlesPerTask; s++)
-            {
-                if (slots[s].Kind != ObjectKind.None)
+                SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                if (task == null || task->State == TaskState.Free)
                 {
-                    InvalidateHandleSlot(task, s);
+                    IrqSpinLock.Release(tlk, tok);
+                    return;
                 }
-            }
+                uint id = task->TaskId;
+                fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+                {
+                    SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                    VmoStore.DestroyOwnedByTaskLocked(id);
+                    VmoStore.RemoveTaskReferencesLocked(id);
+                    IrqSpinLock.Release(vlk, vTok);
+                }
 
-            if (task->Pml4Physical != 0)
-            {
-                PageTables.DestroyTaskPml4(task->Pml4Physical);
-                task->Pml4Physical = 0;
-            }
-            if (task->StackPhys != 0)
-            {
-                PhysicalAllocator.FreeFrame4K(task->StackPhys);
-                task->StackPhys = 0;
-            }
-            if (task->CodePhys != 0)
-            {
-                PhysicalAllocator.FreeFrame4K(task->CodePhys);
-                task->CodePhys = 0;
-            }
-            if (task->TrampolinePhys != 0)
-            {
-                PhysicalAllocator.FreeFrame4K(task->TrampolinePhys);
-                task->TrampolinePhys = 0;
-            }
+                CapabilitySlot* slots = (CapabilitySlot*)task->HandleSlots;
+                for (uint s = 0; s < MaxHandlesPerTask; s++)
+                {
+                    if (slots[s].Kind != ObjectKind.None)
+                    {
+                        InvalidateHandleSlotLocked(task, s);
+                    }
+                }
 
-            task->State = TaskState.Free;
-            task->TaskId = 0;
+                if (task->Pml4Physical != 0)
+                {
+                    PageTables.DestroyTaskPml4(task->Pml4Physical);
+                    task->Pml4Physical = 0;
+                }
+                if (task->CodePhys != 0)
+                {
+                    PhysicalAllocator.FreeFrame4K(task->CodePhys);
+                    task->CodePhys = 0;
+                }
+                if (task->TrampolinePhys != 0)
+                {
+                    PhysicalAllocator.FreeFrame4K(task->TrampolinePhys);
+                    task->TrampolinePhys = 0;
+                }
+
+                task->State = TaskState.Free;
+                task->TaskId = 0;
+                task->ActiveCpuMask = 0;
+                IrqSpinLock.Release(tlk, tok);
+            }
         }
 
-        /// <summary>Inserts a capability binding into the first free slot of <paramref name="task"/>.</summary>
+        /// <summary>Acquires <see cref="TaskLock"/> and inserts a capability binding into <paramref name="task"/>.</summary>
         /// <param name="task">Target task.</param>
         /// <param name="kind">Kernel object kind.</param>
         /// <param name="rights">Permission bitmask.</param>
@@ -235,6 +262,33 @@ namespace Basalt.Kernel.Tasks
         /// <param name="slotIndex">Receives the zero-based slot index.</param>
         /// <returns>True if a free handle slot was available.</returns>
         internal static bool TryInsertHandle(
+            TaskControlBlock* task,
+            ObjectKind kind,
+            RightsMask rights,
+            uint objectId,
+            byte isDerivedGrant,
+            out ulong handle,
+            out uint slotIndex)
+        {
+            fixed (TicketSpinLock* tlk = &TaskLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                bool ok = TryInsertHandleLocked(task, kind, rights, objectId, isDerivedGrant, out handle, out slotIndex);
+                IrqSpinLock.Release(tlk, tok);
+                return ok;
+            }
+        }
+
+        /// <summary>Inserts a capability binding while the caller holds <see cref="TaskLock"/>.</summary>
+        /// <param name="task">Target task.</param>
+        /// <param name="kind">Kernel object kind.</param>
+        /// <param name="rights">Permission bitmask.</param>
+        /// <param name="objectId">Kernel object identifier.</param>
+        /// <param name="isDerivedGrant">Non-zero for derived grants.</param>
+        /// <param name="handle">Receives the encoded 64-bit capability handle.</param>
+        /// <param name="slotIndex">Receives the zero-based slot index.</param>
+        /// <returns>True if a free handle slot was available.</returns>
+        internal static bool TryInsertHandleLocked(
             TaskControlBlock* task,
             ObjectKind kind,
             RightsMask rights,
@@ -266,13 +320,34 @@ namespace Basalt.Kernel.Tasks
             return false;
         }
 
-        /// <summary>Validates a packed 64-bit capability handle against <paramref name="task"/>.</summary>
+        /// <summary>Acquires <see cref="TaskLock"/> and validates a packed 64-bit capability handle.</summary>
         /// <param name="task">Presenting task.</param>
         /// <param name="handle">Packed 64-bit handle.</param>
         /// <param name="expectedKind">Expected object kind.</param>
         /// <param name="outSlot">Receives the validated slot pointer.</param>
         /// <returns>True when slot index, kind, generation, and rights match.</returns>
         internal static bool TryResolveHandle(
+            TaskControlBlock* task,
+            ulong handle,
+            ObjectKind expectedKind,
+            out CapabilitySlot* outSlot)
+        {
+            fixed (TicketSpinLock* tlk = &TaskLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                bool ok = TryResolveHandleLocked(task, handle, expectedKind, out outSlot);
+                IrqSpinLock.Release(tlk, tok);
+                return ok;
+            }
+        }
+
+        /// <summary>Validates a packed 64-bit capability handle while the caller holds <see cref="TaskLock"/>.</summary>
+        /// <param name="task">Presenting task.</param>
+        /// <param name="handle">Packed 64-bit handle.</param>
+        /// <param name="expectedKind">Expected object kind.</param>
+        /// <param name="outSlot">Receives the validated slot pointer.</param>
+        /// <returns>True when slot index, kind, generation, and rights match.</returns>
+        internal static bool TryResolveHandleLocked(
             TaskControlBlock* task,
             ulong handle,
             ObjectKind expectedKind,
@@ -300,10 +375,23 @@ namespace Basalt.Kernel.Tasks
             return true;
         }
 
-        /// <summary>Clears a capability slot and bumps its generation counter.</summary>
+        /// <summary>Acquires <see cref="TaskLock"/> and invalidates a capability slot.</summary>
         /// <param name="task">Owning task.</param>
         /// <param name="slotIndex">Zero-based slot index to invalidate.</param>
         internal static void InvalidateHandleSlot(TaskControlBlock* task, uint slotIndex)
+        {
+            fixed (TicketSpinLock* tlk = &TaskLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                InvalidateHandleSlotLocked(task, slotIndex);
+                IrqSpinLock.Release(tlk, tok);
+            }
+        }
+
+        /// <summary>Clears a capability slot and bumps its generation counter while the caller holds <see cref="TaskLock"/>.</summary>
+        /// <param name="task">Owning task.</param>
+        /// <param name="slotIndex">Zero-based slot index to invalidate.</param>
+        internal static void InvalidateHandleSlotLocked(TaskControlBlock* task, uint slotIndex)
         {
             if (slotIndex >= MaxHandlesPerTask)
             {

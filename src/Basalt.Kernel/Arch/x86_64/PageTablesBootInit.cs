@@ -2,7 +2,7 @@ using Basalt.Kernel.Memory;
 
 namespace Basalt.Kernel.Arch.X86_64
 {
-    /// <summary>Constructs and activates the kernel W^X PML4 hierarchy from the loaded PE32+ image headers.</summary>
+    /// <summary>Constructs the higher-half W^X PML4 hierarchy, relocates PE32+ DIR64 pointers, and enables CPU security controls.</summary>
     internal static unsafe class PageTablesBootInit
     {
         /// <summary>PE32+ section characteristic bit marking executable code.</summary>
@@ -10,6 +10,9 @@ namespace Basalt.Kernel.Arch.X86_64
 
         /// <summary>PE32+ section characteristic bit marking writable data.</summary>
         private const uint ImageScnMemWrite = 0x80000000u;
+
+        /// <summary>PE32+ base relocation type indicating a 64-bit absolute virtual address fixup.</summary>
+        private const ushort ImageRelBasedDir64 = 10;
 
         /// <summary>Model-Specific Register address for IA32_EFER.</summary>
         private const uint MsrEfer = 0xC0000080u;
@@ -47,10 +50,16 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>CR4 SMAP bit preventing inadvertent supervisor access to user pages (bit 21).</summary>
         private const ulong Cr4Smap = 1UL << 21;
 
-        /// <summary>Maps physical RAM, enforces per-section W^X on the kernel image, enables CR0/CR4/EFER protections, and loads CR3.</summary>
-        /// <returns>True if all W^X and higher-half direct-map checks succeed.</returns>
-        internal static bool Initialize()
+        /// <summary>Total count of PE32+ DIR64 pointers rebased to <see cref="PageTables.HigherHalfBase"/>.</summary>
+        internal static ulong AppliedRelocationCount;
+
+        /// <summary>Builds temporary lower-half plus permanent higher-half W^X tables, loads CR3, rebases PE32+ DIR64 fixups, and enables CR0/CR4/XSAVE.</summary>
+        /// <param name="appliedRelocs">Receives the exact count of rebased DIR64 image pointers.</param>
+        /// <returns>True if all W^X, relocation, higher-half direct-map, and XSAVE checks succeed.</returns>
+        internal static bool PrepareHigherHalfAndActivate(out ulong appliedRelocs)
         {
+            appliedRelocs = 0;
+            AppliedRelocationCount = 0;
             PageTables.ResetForBoot();
 
             ulong imageBase = CpuNative.GetImageBase();
@@ -64,6 +73,10 @@ namespace Basalt.Kernel.Arch.X86_64
 
             ushort sectionCount = *(ushort*)(peHeader + 6);
             ushort optHeaderSize = *(ushort*)(peHeader + 20);
+            uint sizeOfImage = *(uint*)(peHeader + 80);
+            uint numDataDirs = *(uint*)(peHeader + 132);
+            uint relocRva = numDataDirs > 5u ? *(uint*)(peHeader + 176) : 0u;
+            uint relocSize = numDataDirs > 5u ? *(uint*)(peHeader + 180) : 0u;
 
             ulong mapLimit = (PhysicalAllocator.MaxPhysicalAddress + 0x3FFF_FFFFUL) & ~0x3FFF_FFFFUL;
             if (mapLimit > 0x10_0000_0000UL)
@@ -91,6 +104,7 @@ namespace Basalt.Kernel.Arch.X86_64
             for (ulong addr = imageBase; addr < headerEnd; addr += PageTables.Page4K)
             {
                 PageTables.Split2MAndSet4K(PageTables.Pml4Physical, addr, addr, PageTables.PtePresent | PageTables.PteNx);
+                PageTables.Split2MAndSet4K(PageTables.Pml4Physical, PageTables.HigherHalfBase + addr, addr, PageTables.PtePresent | PageTables.PteNx);
             }
 
             PageTables.KernelTextSampleAddress = 0;
@@ -126,7 +140,7 @@ namespace Basalt.Kernel.Arch.X86_64
                     pageFlags = PageTables.PtePresent;
                     if (PageTables.KernelTextSampleAddress == 0)
                     {
-                        PageTables.KernelTextSampleAddress = secStart;
+                        PageTables.KernelTextSampleAddress = PageTables.HigherHalfBase + secStart;
                     }
                 }
                 else if (isWrite)
@@ -141,6 +155,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 for (ulong addr = secStart; addr < secEnd; addr += PageTables.Page4K)
                 {
                     PageTables.Split2MAndSet4K(PageTables.Pml4Physical, addr, addr, pageFlags);
+                    PageTables.Split2MAndSet4K(PageTables.Pml4Physical, PageTables.HigherHalfBase + addr, addr, pageFlags);
                 }
             }
 
@@ -164,6 +179,45 @@ namespace Basalt.Kernel.Arch.X86_64
             PageTables.IsActive = true;
 
             ulong cr0 = CpuNative.ReadCr0();
+            CpuNative.WriteCr0(cr0 & ~Cr0Wp);
+
+            if (relocRva != 0 && relocSize >= 8u)
+            {
+                ulong imageEnd = imageBase + sizeOfImage;
+                ulong cursor = PageTables.HigherHalfBase + imageBase + relocRva;
+                ulong relocEnd = cursor + relocSize;
+                while (cursor + 8UL <= relocEnd)
+                {
+                    uint pageRva = *(uint*)cursor;
+                    uint blockSize = *(uint*)(cursor + 4);
+                    if (blockSize < 8u || cursor + blockSize > relocEnd)
+                    {
+                        break;
+                    }
+                    uint count = (blockSize - 8u) >> 1;
+                    ushort* entries = (ushort*)(cursor + 8);
+                    for (uint i = 0; i < count; i++)
+                    {
+                        ushort entry = entries[i];
+                        ushort relocType = (ushort)(entry >> 12);
+                        uint offset = entry & 0x0FFFu;
+                        if (relocType == ImageRelBasedDir64)
+                        {
+                            ulong* slot = (ulong*)(PageTables.HigherHalfBase + imageBase + pageRva + offset);
+                            ulong val = *slot;
+                            if (val >= imageBase && val < imageEnd)
+                            {
+                                *slot = val + PageTables.HigherHalfBase;
+                                appliedRelocs++;
+                            }
+                        }
+                    }
+                    cursor += blockSize;
+                }
+            }
+
+            AppliedRelocationCount = appliedRelocs;
+
             CpuNative.WriteCr0(cr0 | Cr0Wp);
 
             ulong cr4 = CpuNative.ReadCr4();
@@ -173,6 +227,12 @@ namespace Basalt.Kernel.Arch.X86_64
                 desiredCr4 |= Cr4Pcide;
             }
             CpuNative.WriteCr4(cr4 | desiredCr4);
+
+            if (!CpuIdFloor.InitializeXsave())
+            {
+                SerialCom1.WriteLine("[FAIL] XSAVE/XCR0 initialization failed");
+                return false;
+            }
 
             ushort mzHigherHalf = *(ushort*)(PageTables.HigherHalfBase + imageBase);
             if (mzHigherHalf != 0x5A4Du)

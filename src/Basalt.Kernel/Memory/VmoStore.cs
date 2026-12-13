@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Capabilities;
 using Basalt.Kernel.Platform;
+using Basalt.Kernel.Sync;
 using Basalt.Kernel.Tasks;
 
 namespace Basalt.Kernel.Memory
@@ -108,11 +109,20 @@ namespace Basalt.Kernel.Memory
         /// <summary>Maximum number of derived handles tracked per VMO.</summary>
         internal const int MaxDerivedPerVmo = 16;
 
+        /// <summary>Exclusive upper virtual address allowed for Ring-3 VmoMap calls, protecting kernel-managed thread stacks and trampoline.</summary>
+        internal const ulong UserMapMax = 0x0000_7FFF_0000_0000UL;
+
+        /// <summary>Exclusive upper virtual address allowed for kernel-internal thread stack VMO mappings.</summary>
+        internal const ulong SystemUserMapMax = 0x0000_7FFF_FFFF_0000UL;
+
         /// <summary>Standard 4 KiB page size in bytes.</summary>
         private const ulong Page4K = 0x1000UL;
 
         /// <summary>Maximum 4 KiB backing pages supported by a single 4 KiB frame-list page.</summary>
         private const uint MaxPagesPerVmo = 512;
+
+        /// <summary>Rank-2 IRQ-safe ticket spinlock protecting VMO descriptors, mappings, derived handles, and user page tables.</summary>
+        internal static TicketSpinLock VmoLock;
 
         /// <summary>Static VMO descriptor table.</summary>
         internal static VmoTableStorage Vmos;
@@ -167,36 +177,61 @@ namespace Basalt.Kernel.Memory
         /// <summary>Zeroes all VMO descriptor, mapping, and derived handle tables.</summary>
         internal static void Reset()
         {
-            fixed (VmoTableStorage* s = &Vmos)
+            fixed (TicketSpinLock* lk = &VmoLock)
             {
-                for (int i = 0; i < MaxVmos * sizeof(VmoObject); i++)
+                SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.VmoTable);
+                fixed (VmoTableStorage* s = &Vmos)
                 {
-                    s->Bytes[i] = 0;
+                    for (int i = 0; i < MaxVmos * sizeof(VmoObject); i++)
+                    {
+                        s->Bytes[i] = 0;
+                    }
                 }
-            }
-            fixed (VmoMappingStorage* s = &Mappings)
-            {
-                for (int i = 0; i < MaxVmos * MaxMappingsPerVmo * sizeof(VmoMappingEntry); i++)
+                fixed (VmoMappingStorage* s = &Mappings)
                 {
-                    s->Bytes[i] = 0;
+                    for (int i = 0; i < MaxVmos * MaxMappingsPerVmo * sizeof(VmoMappingEntry); i++)
+                    {
+                        s->Bytes[i] = 0;
+                    }
                 }
-            }
-            fixed (VmoDerivedStorage* s = &DerivedHandles)
-            {
-                for (int i = 0; i < MaxVmos * MaxDerivedPerVmo * sizeof(VmoDerivedHandleEntry); i++)
+                fixed (VmoDerivedStorage* s = &DerivedHandles)
                 {
-                    s->Bytes[i] = 0;
+                    for (int i = 0; i < MaxVmos * MaxDerivedPerVmo * sizeof(VmoDerivedHandleEntry); i++)
+                    {
+                        s->Bytes[i] = 0;
+                    }
                 }
+                IrqSpinLock.Release(lk, tok);
             }
         }
 
-        /// <summary>Allocates a zero-filled VMO backed by 4 KiB physical frames and inserts a full-rights handle into <paramref name="caller"/>.</summary>
+        /// <summary>Allocates a zero-filled VMO and inserts a handle into <paramref name="caller"/> under TaskLock and VmoLock.</summary>
         /// <param name="caller">Task invoking VmoCreate.</param>
         /// <param name="byteLength">Requested byte length, rounded up to 4 KiB pages.</param>
         /// <param name="flags">Reserved creation flags (must be zero).</param>
         /// <param name="outHandle">Receives the newly created 64-bit capability handle on success.</param>
         /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
         internal static KernelStatus Create(TaskControlBlock* caller, ulong byteLength, ulong flags, out ulong outHandle)
+        {
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            fixed (TicketSpinLock* vlk = &VmoLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                KernelStatus status = CreateLocked(caller, byteLength, flags, out outHandle);
+                IrqSpinLock.Release(vlk, vTok);
+                IrqSpinLock.Release(tlk, tTok);
+                return status;
+            }
+        }
+
+        /// <summary>Creates a VMO while the caller holds both <see cref="TaskManager.TaskLock"/> and <see cref="VmoLock"/>.</summary>
+        /// <param name="caller">Task owning the new VMO.</param>
+        /// <param name="byteLength">Requested byte length, rounded up to 4 KiB pages.</param>
+        /// <param name="flags">Reserved creation flags (must be zero).</param>
+        /// <param name="outHandle">Receives the newly created 64-bit capability handle on success.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
+        internal static KernelStatus CreateLocked(TaskControlBlock* caller, ulong byteLength, ulong flags, out ulong outHandle)
         {
             outHandle = 0;
             if (byteLength == 0 || flags != 0 || byteLength > (MaxPagesPerVmo * Page4K))
@@ -246,7 +281,7 @@ namespace Basalt.Kernel.Memory
                 frameList[p] = frame;
             }
 
-            if (!TaskManager.TryInsertHandle(caller, ObjectKind.Vmo, RightsMask.AllVmo, (uint)freeId, 0, out ulong handle, out _))
+            if (!TaskManager.TryInsertHandleLocked(caller, ObjectKind.Vmo, RightsMask.AllVmo, (uint)freeId, 0, out ulong handle, out _))
             {
                 for (uint p = 0; p < pageCount; p++)
                 {
@@ -268,7 +303,159 @@ namespace Basalt.Kernel.Memory
             return KernelStatus.Ok;
         }
 
-        /// <summary>Maps a slice of a VMO into a target task address space after verifying W^X, rights, bounds, and revocation status.</summary>
+        /// <summary>Copies raw kernel bytes directly into a VMO's physical backing frames under TaskLock and VmoLock.</summary>
+        /// <param name="caller">Task holding the VMO handle.</param>
+        /// <param name="vmoHandle">Capability handle referencing the VMO.</param>
+        /// <param name="vmoOffset">Destination byte offset inside the VMO.</param>
+        /// <param name="src">Source byte buffer pointer.</param>
+        /// <param name="length">Number of bytes to copy.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
+        internal static KernelStatus WriteBytes(TaskControlBlock* caller, ulong vmoHandle, ulong vmoOffset, byte* src, ulong length)
+        {
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            fixed (TicketSpinLock* vlk = &VmoLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                KernelStatus status = WriteBytesLocked(caller, vmoHandle, vmoOffset, src, length);
+                IrqSpinLock.Release(vlk, vTok);
+                IrqSpinLock.Release(tlk, tTok);
+                return status;
+            }
+        }
+
+        /// <summary>Copies raw bytes into a VMO while the caller holds both TaskLock and VmoLock.</summary>
+        /// <param name="caller">Task holding the VMO handle.</param>
+        /// <param name="vmoHandle">Capability handle referencing the VMO.</param>
+        /// <param name="vmoOffset">Destination byte offset inside the VMO.</param>
+        /// <param name="src">Source byte buffer pointer.</param>
+        /// <param name="length">Number of bytes to copy.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
+        internal static KernelStatus WriteBytesLocked(TaskControlBlock* caller, ulong vmoHandle, ulong vmoOffset, byte* src, ulong length)
+        {
+            if (length == 0)
+            {
+                return KernelStatus.Ok;
+            }
+            if (src == null)
+            {
+                return KernelStatus.InvalidArgument;
+            }
+            if (!TaskManager.TryResolveHandleLocked(caller, vmoHandle, ObjectKind.Vmo, out CapabilitySlot* vmoSlot))
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            VmoObject* vmo = GetVmoPtr(vmoSlot->ObjectId);
+            if (vmo->Active == 0)
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            if (vmoOffset > vmo->ByteSize || length > vmo->ByteSize - vmoOffset)
+            {
+                return KernelStatus.InvalidArgument;
+            }
+            ulong* frameList = (ulong*)PhysicalAllocator.PhysToVirt(vmo->FrameListPhys);
+            ulong remaining = length;
+            ulong dstCursor = vmoOffset;
+            ulong srcCursor = 0;
+            while (remaining > 0)
+            {
+                uint pageIdx = (uint)(dstCursor >> 12);
+                ulong pageOff = dstCursor & (Page4K - 1);
+                ulong chunk = Page4K - pageOff;
+                if (chunk > remaining)
+                {
+                    chunk = remaining;
+                }
+                byte* dst = (byte*)(PhysicalAllocator.PhysToVirt(frameList[pageIdx]) + pageOff);
+                for (ulong i = 0; i < chunk; i++)
+                {
+                    dst[i] = src[srcCursor + i];
+                }
+                dstCursor += chunk;
+                srcCursor += chunk;
+                remaining -= chunk;
+            }
+            return KernelStatus.Ok;
+        }
+
+        /// <summary>Reads raw bytes from a VMO's physical backing frames under TaskLock and VmoLock.</summary>
+        /// <param name="caller">Task holding the VMO handle.</param>
+        /// <param name="vmoHandle">Capability handle referencing the VMO.</param>
+        /// <param name="vmoOffset">Source byte offset inside the VMO.</param>
+        /// <param name="dst">Destination byte buffer pointer.</param>
+        /// <param name="length">Number of bytes to read.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
+        internal static KernelStatus ReadBytes(TaskControlBlock* caller, ulong vmoHandle, ulong vmoOffset, byte* dst, ulong length)
+        {
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            fixed (TicketSpinLock* vlk = &VmoLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                KernelStatus status = ReadBytesLocked(caller, vmoHandle, vmoOffset, dst, length);
+                IrqSpinLock.Release(vlk, vTok);
+                IrqSpinLock.Release(tlk, tTok);
+                return status;
+            }
+        }
+
+        /// <summary>Reads raw bytes from a VMO while the caller holds both TaskLock and VmoLock.</summary>
+        /// <param name="caller">Task holding the VMO handle.</param>
+        /// <param name="vmoHandle">Capability handle referencing the VMO.</param>
+        /// <param name="vmoOffset">Source byte offset inside the VMO.</param>
+        /// <param name="dst">Destination byte buffer pointer.</param>
+        /// <param name="length">Number of bytes to read.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
+        internal static KernelStatus ReadBytesLocked(TaskControlBlock* caller, ulong vmoHandle, ulong vmoOffset, byte* dst, ulong length)
+        {
+            if (length == 0)
+            {
+                return KernelStatus.Ok;
+            }
+            if (dst == null)
+            {
+                return KernelStatus.InvalidArgument;
+            }
+            if (!TaskManager.TryResolveHandleLocked(caller, vmoHandle, ObjectKind.Vmo, out CapabilitySlot* vmoSlot))
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            VmoObject* vmo = GetVmoPtr(vmoSlot->ObjectId);
+            if (vmo->Active == 0)
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            if (vmoOffset > vmo->ByteSize || length > vmo->ByteSize - vmoOffset)
+            {
+                return KernelStatus.InvalidArgument;
+            }
+            ulong* frameList = (ulong*)PhysicalAllocator.PhysToVirt(vmo->FrameListPhys);
+            ulong remaining = length;
+            ulong srcCursor = vmoOffset;
+            ulong dstCursor = 0;
+            while (remaining > 0)
+            {
+                uint pageIdx = (uint)(srcCursor >> 12);
+                ulong pageOff = srcCursor & (Page4K - 1);
+                ulong chunk = Page4K - pageOff;
+                if (chunk > remaining)
+                {
+                    chunk = remaining;
+                }
+                byte* src = (byte*)(PhysicalAllocator.PhysToVirt(frameList[pageIdx]) + pageOff);
+                for (ulong i = 0; i < chunk; i++)
+                {
+                    dst[dstCursor + i] = src[i];
+                }
+                srcCursor += chunk;
+                dstCursor += chunk;
+                remaining -= chunk;
+            }
+            return KernelStatus.Ok;
+        }
+
+        /// <summary>Maps a slice of a VMO into a target task address space under TaskLock and VmoLock.</summary>
         /// <param name="caller">Task invoking VmoMap.</param>
         /// <param name="taskHandle">Target task capability handle, or 0 for <paramref name="caller"/> itself.</param>
         /// <param name="vmoHandle">Capability handle referencing the VMO to map.</param>
@@ -286,6 +473,40 @@ namespace Basalt.Kernel.Memory
             ulong offset,
             ulong length,
             MapProt prot,
+            out ulong outMappedVaddr)
+        {
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            fixed (TicketSpinLock* vlk = &VmoLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                KernelStatus status = MapLocked(caller, taskHandle, vmoHandle, vaddrHint, offset, length, prot, allowSystemUserRange: false, out outMappedVaddr);
+                IrqSpinLock.Release(vlk, vTok);
+                IrqSpinLock.Release(tlk, tTok);
+                return status;
+            }
+        }
+
+        /// <summary>Maps a VMO slice while the caller holds both <see cref="TaskManager.TaskLock"/> and <see cref="VmoLock"/>.</summary>
+        /// <param name="caller">Task invoking VmoMap.</param>
+        /// <param name="taskHandle">Target task capability handle, or 0 for <paramref name="caller"/> itself.</param>
+        /// <param name="vmoHandle">Capability handle referencing the VMO to map.</param>
+        /// <param name="vaddrHint">4 KiB-aligned Ring-3 virtual address.</param>
+        /// <param name="offset">4 KiB-aligned byte offset into the VMO.</param>
+        /// <param name="length">4 KiB-aligned mapping length in bytes.</param>
+        /// <param name="prot">Requested page protection flags.</param>
+        /// <param name="allowSystemUserRange">True only for kernel-internal thread stack mappings above <see cref="UserMapMax"/>.</param>
+        /// <param name="outMappedVaddr">Receives the mapped Ring-3 virtual base address on success.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
+        internal static KernelStatus MapLocked(
+            TaskControlBlock* caller,
+            ulong taskHandle,
+            ulong vmoHandle,
+            ulong vaddrHint,
+            ulong offset,
+            ulong length,
+            MapProt prot,
+            bool allowSystemUserRange,
             out ulong outMappedVaddr)
         {
             outMappedVaddr = 0;
@@ -310,7 +531,7 @@ namespace Basalt.Kernel.Memory
             }
             else
             {
-                if (!TaskManager.TryResolveHandle(caller, taskHandle, ObjectKind.Task, out CapabilitySlot* taskSlot))
+                if (!TaskManager.TryResolveHandleLocked(caller, taskHandle, ObjectKind.Task, out CapabilitySlot* taskSlot))
                 {
                     return KernelStatus.InvalidHandle;
                 }
@@ -325,7 +546,7 @@ namespace Basalt.Kernel.Memory
                 }
             }
 
-            if (!TaskManager.TryResolveHandle(caller, vmoHandle, ObjectKind.Vmo, out CapabilitySlot* vmoSlot))
+            if (!TaskManager.TryResolveHandleLocked(caller, vmoHandle, ObjectKind.Vmo, out CapabilitySlot* vmoSlot))
             {
                 return KernelStatus.InvalidHandle;
             }
@@ -365,7 +586,9 @@ namespace Basalt.Kernel.Memory
             {
                 return KernelStatus.InvalidArgument;
             }
-            if (vaddrHint < PageTables.UserVirtMin || vaddrHint + length > 0x0000_7FFF_0000_0000UL || vaddrHint + length < vaddrHint)
+
+            ulong maxAllowed = allowSystemUserRange ? SystemUserMapMax : UserMapMax;
+            if (vaddrHint < PageTables.UserVirtMin || vaddrHint + length > maxAllowed || vaddrHint + length < vaddrHint)
             {
                 return KernelStatus.InvalidArgument;
             }
@@ -412,7 +635,7 @@ namespace Basalt.Kernel.Memory
             return KernelStatus.Ok;
         }
 
-        /// <summary>Derives a monotonically attenuated VMO handle with a subset of the source handle rights.</summary>
+        /// <summary>Derives a monotonically attenuated VMO handle with a subset of source handle rights under TaskLock and VmoLock.</summary>
         /// <param name="caller">Task invoking VmoGrant.</param>
         /// <param name="vmoHandle">Source VMO capability handle with <see cref="RightsMask.Grant"/>.</param>
         /// <param name="restrictedRights">Requested rights bitmask, which must be a subset of the source rights.</param>
@@ -420,8 +643,28 @@ namespace Basalt.Kernel.Memory
         /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
         internal static KernelStatus Grant(TaskControlBlock* caller, ulong vmoHandle, RightsMask restrictedRights, out ulong outDerivedHandle)
         {
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            fixed (TicketSpinLock* vlk = &VmoLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                KernelStatus status = GrantLocked(caller, vmoHandle, restrictedRights, out outDerivedHandle);
+                IrqSpinLock.Release(vlk, vTok);
+                IrqSpinLock.Release(tlk, tTok);
+                return status;
+            }
+        }
+
+        /// <summary>Derives an attenuated VMO handle while the caller holds both TaskLock and VmoLock.</summary>
+        /// <param name="caller">Task invoking VmoGrant.</param>
+        /// <param name="vmoHandle">Source VMO capability handle with <see cref="RightsMask.Grant"/>.</param>
+        /// <param name="restrictedRights">Requested rights bitmask, which must be a subset of the source rights.</param>
+        /// <param name="outDerivedHandle">Receives the new attenuated capability handle on success.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
+        internal static KernelStatus GrantLocked(TaskControlBlock* caller, ulong vmoHandle, RightsMask restrictedRights, out ulong outDerivedHandle)
+        {
             outDerivedHandle = 0;
-            if (!TaskManager.TryResolveHandle(caller, vmoHandle, ObjectKind.Vmo, out CapabilitySlot* sourceSlot))
+            if (!TaskManager.TryResolveHandleLocked(caller, vmoHandle, ObjectKind.Vmo, out CapabilitySlot* sourceSlot))
             {
                 return KernelStatus.InvalidHandle;
             }
@@ -456,7 +699,7 @@ namespace Basalt.Kernel.Memory
                 return KernelStatus.OutOfMemory;
             }
 
-            if (!TaskManager.TryInsertHandle(caller, ObjectKind.Vmo, restrictedRights, vmoId, 1, out ulong newHandle, out uint newSlotIndex))
+            if (!TaskManager.TryInsertHandleLocked(caller, ObjectKind.Vmo, restrictedRights, vmoId, 1, out ulong newHandle, out uint newSlotIndex))
             {
                 return KernelStatus.OutOfMemory;
             }
@@ -469,13 +712,31 @@ namespace Basalt.Kernel.Memory
             return KernelStatus.Ok;
         }
 
-        /// <summary>Authoritatively revokes all derived handles and derived mappings for a VMO and flushes the TLB.</summary>
+        /// <summary>Authoritatively revokes all derived handles and derived mappings for a VMO and issues TLB shootdowns.</summary>
         /// <param name="caller">Owner task invoking VmoRevoke.</param>
         /// <param name="vmoHandle">Non-derived VMO handle possessing <see cref="RightsMask.Manage"/>.</param>
         /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
         internal static KernelStatus Revoke(TaskControlBlock* caller, ulong vmoHandle)
         {
-            if (!TaskManager.TryResolveHandle(caller, vmoHandle, ObjectKind.Vmo, out CapabilitySlot* slot))
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            fixed (TicketSpinLock* vlk = &VmoLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                KernelStatus status = RevokeLocked(caller, vmoHandle);
+                IrqSpinLock.Release(vlk, vTok);
+                IrqSpinLock.Release(tlk, tTok);
+                return status;
+            }
+        }
+
+        /// <summary>Revokes derived VMO handles and mappings while the caller holds both TaskLock and VmoLock.</summary>
+        /// <param name="caller">Owner task invoking VmoRevoke.</param>
+        /// <param name="vmoHandle">Non-derived VMO handle possessing <see cref="RightsMask.Manage"/>.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
+        internal static KernelStatus RevokeLocked(TaskControlBlock* caller, ulong vmoHandle)
+        {
+            if (!TaskManager.TryResolveHandleLocked(caller, vmoHandle, ObjectKind.Vmo, out CapabilitySlot* slot))
             {
                 return KernelStatus.InvalidHandle;
             }
@@ -492,6 +753,7 @@ namespace Basalt.Kernel.Memory
             }
 
             vmo->Revoked = 1;
+            ulong shootdownMask = 0;
 
             VmoMappingEntry* mappings = GetMappingsPtr(vmoId);
             for (int i = 0; i < MaxMappingsPerVmo; i++)
@@ -503,6 +765,7 @@ namespace Basalt.Kernel.Memory
                 TaskControlBlock* targetTask = TaskManager.GetTaskById(mappings[i].TaskId);
                 if (targetTask != null && targetTask->Pml4Physical != 0)
                 {
+                    shootdownMask |= targetTask->ActiveCpuMask;
                     for (uint p = 0; p < mappings[i].PageCount; p++)
                     {
                         PageTables.UnmapUser4K(targetTask->Pml4Physical, mappings[i].UserVirt + ((ulong)p * Page4K));
@@ -521,18 +784,18 @@ namespace Basalt.Kernel.Memory
                 TaskControlBlock* holder = TaskManager.GetTaskById(derived[i].TaskId);
                 if (holder != null)
                 {
-                    TaskManager.InvalidateHandleSlot(holder, derived[i].SlotIndex);
+                    TaskManager.InvalidateHandleSlotLocked(holder, derived[i].SlotIndex);
                 }
                 derived[i].Active = 0;
             }
 
-            KernelPlatform.FlushTlbGlobal();
+            KernelPlatform.ShootdownTlb(shootdownMask, 0, fullFlush: true);
             return KernelStatus.Ok;
         }
 
-        /// <summary>Clears mapping and derived handle references belonging to a task being destroyed.</summary>
+        /// <summary>Clears mapping and derived handle references belonging to a task while holding TaskLock and VmoLock.</summary>
         /// <param name="taskId">Identifier of the destroyed task.</param>
-        internal static void RemoveTaskReferences(uint taskId)
+        internal static void RemoveTaskReferencesLocked(uint taskId)
         {
             for (uint v = 0; v < MaxVmos; v++)
             {
@@ -560,10 +823,11 @@ namespace Basalt.Kernel.Memory
             }
         }
 
-        /// <summary>Unmaps, revokes derived handles, and frees all physical frames for every VMO owned by <paramref name="ownerTaskId"/>.</summary>
+        /// <summary>Unmaps, revokes derived handles, and frees all frames for VMOs owned by <paramref name="ownerTaskId"/> while holding TaskLock and VmoLock.</summary>
         /// <param name="ownerTaskId">Identifier of the owning task being torn down.</param>
-        internal static void DestroyOwnedByTask(uint ownerTaskId)
+        internal static void DestroyOwnedByTaskLocked(uint ownerTaskId)
         {
+            ulong shootdownMask = 0;
             for (uint v = 0; v < MaxVmos; v++)
             {
                 VmoObject* vmo = GetVmoPtr(v);
@@ -582,6 +846,7 @@ namespace Basalt.Kernel.Memory
                     TaskControlBlock* targetTask = TaskManager.GetTaskById(mappings[i].TaskId);
                     if (targetTask != null && targetTask->Pml4Physical != 0)
                     {
+                        shootdownMask |= targetTask->ActiveCpuMask;
                         for (uint p = 0; p < mappings[i].PageCount; p++)
                         {
                             PageTables.UnmapUser4K(targetTask->Pml4Physical, mappings[i].UserVirt + ((ulong)p * Page4K));
@@ -600,7 +865,7 @@ namespace Basalt.Kernel.Memory
                     TaskControlBlock* holder = TaskManager.GetTaskById(derived[i].TaskId);
                     if (holder != null)
                     {
-                        TaskManager.InvalidateHandleSlot(holder, derived[i].SlotIndex);
+                        TaskManager.InvalidateHandleSlotLocked(holder, derived[i].SlotIndex);
                     }
                     derived[i].Active = 0;
                 }
@@ -624,6 +889,10 @@ namespace Basalt.Kernel.Memory
                 vmo->PageCount = 0;
                 vmo->Revoked = 0;
                 vmo->FrameListPhys = 0;
+            }
+            if (shootdownMask != 0)
+            {
+                KernelPlatform.ShootdownTlb(shootdownMask, 0, fullFlush: true);
             }
         }
     }

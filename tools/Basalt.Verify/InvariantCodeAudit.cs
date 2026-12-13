@@ -15,6 +15,9 @@ namespace Basalt.Verify
         /// <summary>Matches prohibited legacy 8254 PIT, CMOS RTC, or PS/2 port I/O calls (SMP-02).</summary>
         private static readonly Regex LegacyPortIoRx = new Regex(@"\b(OutByte|InByte)\s*\(\s*0x(40|42|43|60|64|70|71)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+        /// <summary>Matches prohibited single-core global scratch stack symbols removed by SMP-01.</summary>
+        private static readonly Regex GlobalScratchSymbolsRx = new Regex(@"\b(BasaltScratchUserRsp|BasaltSyscallStackTop|BasaltKernelRunnerRsp)\b", RegexOptions.Compiled);
+
         /// <summary>Runs every static engineering-invariant rule and throws if any rule is violated.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         internal static void VerifyAll(string repoRoot)
@@ -24,6 +27,7 @@ namespace Basalt.Verify
             CheckModularToolProjects(repoRoot, errors);
             CheckNoPreprocessorConditionals(repoRoot, errors);
             CheckSmapAndLegacyHardwareBans(repoRoot, errors);
+            CheckStage3Step0FoundationInvariants(repoRoot, errors);
             CheckRing0VectorAndToolchainFlags(repoRoot, errors);
 
             if (errors.Count > 0)
@@ -31,7 +35,7 @@ namespace Basalt.Verify
                 throw new InvalidOperationException($"Engineering invariant audit failed ({errors.Count} issues):\n" + string.Join("\n", errors.Take(25)));
             }
 
-            Console.WriteLine("[VERIFY] Engineering invariant code audit ok (MEM-03, SMP-02, SCHED-03, VER-01, VER-02)");
+            Console.WriteLine("[VERIFY] Engineering invariant code audit ok (MEM-01, MEM-03, SMP-01, SMP-02, SCHED-02, SCHED-03, VER-01, VER-02)");
         }
 
         /// <summary>Enforces VER-02 requiring host tools to live in structured modular project folders rather than loose tools/*.cs scripts.</summary>
@@ -103,6 +107,45 @@ namespace Basalt.Verify
                         string rel = Path.GetRelativePath(repoRoot, file);
                         errors.Add($"[SMP-02] {rel}:{i + 1}: prohibited legacy PIT/CMOS/PS2 port I/O");
                     }
+                }
+            }
+        }
+
+        /// <summary>Enforces MEM-01 (higher-half PML4[0] user space), SMP-01 (SWAPGS + no global scratch stacks), and SCHED-02 (IF=1 in Ring 3).</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="errors">Error accumulator list.</param>
+        private static void CheckStage3Step0FoundationInvariants(string repoRoot, List<string> errors)
+        {
+            string srcDir = Path.Combine(repoRoot, "src");
+            foreach (string file in SourceHygieneAudit.EnumerateSourceFiles(srcDir, includeAssembly: true))
+            {
+                string text = File.ReadAllText(file);
+                if (GlobalScratchSymbolsRx.IsMatch(text))
+                {
+                    string rel = Path.GetRelativePath(repoRoot, file);
+                    errors.Add($"[SMP-01] {rel}: prohibited single-core global scratch stack symbol detected");
+                }
+            }
+
+            string trapAsm = Path.Combine(repoRoot, "src", "Basalt.Kernel", "Arch", "x86_64", "boot_trap.S");
+            if (!File.Exists(trapAsm) || !File.ReadAllText(trapAsm).Contains("swapgs", StringComparison.Ordinal))
+            {
+                errors.Add("[SMP-01] boot_trap.S must use SWAPGS with per-CPU GS state");
+            }
+
+            string pageTables = Path.Combine(repoRoot, "src", "Basalt.Kernel", "Arch", "x86_64", "PageTables.cs");
+            if (!File.Exists(pageTables) || !File.ReadAllText(pageTables).Contains("UserVirtMin = 0x0000_0000_0001_0000UL", StringComparison.Ordinal))
+            {
+                errors.Add("[MEM-01] PageTables.cs must set UserVirtMin = 0x0000_0000_0001_0000UL (64 KiB null guard, PML4[0] open to Ring 3)");
+            }
+
+            string tasksDir = Path.Combine(repoRoot, "src", "Basalt.Kernel", "Tasks");
+            foreach (string file in SourceHygieneAudit.EnumerateSourceFiles(tasksDir, includeAssembly: false))
+            {
+                if (File.ReadAllText(file).Contains("Rflags = 0x002UL", StringComparison.Ordinal))
+                {
+                    string rel = Path.GetRelativePath(repoRoot, file);
+                    errors.Add($"[SCHED-02] {rel}: Ring-3 tasks must run with IF=1 (RFLAGS 0x202), not IF=0 (0x002)");
                 }
             }
         }

@@ -9,6 +9,9 @@ namespace Basalt.Verify
     /// <summary>Repacks BOOT.CFG, boots headless QEMU with OVMF, and validates @EVENT and KernelAudit invariants per mode.</summary>
     internal static class QemuStageRunner
     {
+        /// <summary>Higher-half Ring-0 direct map base verified on RIP, RSP, and GS_BASE.</summary>
+        private const ulong HigherHalfBase = 0xFFFF_8000_0000_0000UL;
+
         /// <summary>Executes one verification mode (stage1, stage2, or boot) against the immutable BOOTX64.EFI binary.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="imageBuilderDll">Compiled Basalt.ImageBuilder.dll path.</param>
@@ -151,7 +154,7 @@ namespace Basalt.Verify
             return serialOutput;
         }
 
-        /// <summary>Asserts all mandatory Stage 1 telemetry events and double-entry audit invariants.</summary>
+        /// <summary>Asserts all mandatory Stage 1 telemetry events, higher-half transition, CpuLocal GS, and double-entry audit invariants.</summary>
         /// <param name="events">Parsed telemetry events.</param>
         /// <param name="runMode">Mode label for error diagnostics.</param>
         private static void AssertCommonStage1Events(List<TelemetryEvent> events, string runMode)
@@ -159,10 +162,6 @@ namespace Basalt.Verify
             TelemetryParser.RequirePass(events, "stage1", "cpuid_floor");
             TelemetryParser.RequirePass(events, "stage1", "acpi_rsdp");
             TelemetryParser.RequirePass(events, "stage1", "exit_boot_services");
-            if (TelemetryParser.RequirePass(events, "stage1", "descriptor_tables").GetUInt64("idt_gates") != 256)
-            {
-                throw new InvalidOperationException($"Mode {runMode}: expected 256 IDT gates");
-            }
             if (TelemetryParser.RequirePass(events, "stage1", "phys_alloc").GetUInt64("free") < 1024)
             {
                 throw new InvalidOperationException($"Mode {runMode}: physical allocator free frames < 1024");
@@ -171,6 +170,21 @@ namespace Basalt.Verify
             if (wx.GetUInt64("rwx") != 0 || wx.GetUInt64("leaves") == 0)
             {
                 throw new InvalidOperationException($"Mode {runMode}: PML4 W^X telemetry invalid");
+            }
+            TelemetryEvent hh = TelemetryParser.RequirePass(events, "stage1", "higher_half");
+            if (hh.GetUInt64("rip") < HigherHalfBase || hh.GetUInt64("rsp") < HigherHalfBase || hh.GetUInt64("relocs") == 0)
+            {
+                throw new InvalidOperationException($"Mode {runMode}: higher_half telemetry invalid");
+            }
+            TelemetryEvent dt = TelemetryParser.RequirePass(events, "stage1", "descriptor_tables");
+            if (dt.GetUInt64("idt_gates") != 256 || dt.GetUInt64("pic_remapped") != 1)
+            {
+                throw new InvalidOperationException($"Mode {runMode}: expected 256 IDT gates and remapped 8259 PIC");
+            }
+            TelemetryEvent cpu = TelemetryParser.RequirePass(events, "stage1", "cpu_local");
+            if (cpu.GetUInt64("gs_base") < HigherHalfBase || cpu.GetUInt64("frames") == 0)
+            {
+                throw new InvalidOperationException($"Mode {runMode}: cpu_local GS base or stack frame telemetry invalid");
             }
             if (TelemetryParser.RequirePass(events, "stage1", "selftest_pf").GetUInt64("vec") != 14)
             {
@@ -184,7 +198,7 @@ namespace Basalt.Verify
             TelemetryParser.RequirePass(events, "stage1", "complete");
         }
 
-        /// <summary>Asserts mode-specific config, proof, and audit telemetry records for stage1, stage2, or boot.</summary>
+        /// <summary>Asserts mode-specific config, proof, PE32+ PML4[0], and audit telemetry records for stage1, stage2, or boot.</summary>
         /// <param name="events">Parsed telemetry events.</param>
         /// <param name="runMode">Mode identifier.</param>
         private static void AssertModeSpecificEvents(List<TelemetryEvent> events, string runMode)
@@ -247,6 +261,16 @@ namespace Basalt.Verify
             {
                 throw new InvalidOperationException("Stage 2 teardown leaked frames");
             }
+            TelemetryEvent peEv = TelemetryParser.RequirePass(events, "stage2", "pe_loader_pml4_zero");
+            if (peEv.GetUInt64("base") != 0x0000_0001_4000_0000UL ||
+                peEv.GetUInt64("if_bit") != 1 ||
+                peEv.GetUInt64("xmm_ok") != 1 ||
+                peEv.GetUInt64("null_pf") != 1 ||
+                peEv.GetUInt64("guard_pf") != 1 ||
+                peEv.GetUInt64("leaked") != 0)
+            {
+                throw new InvalidOperationException("Stage 2 pe_loader_pml4_zero telemetry mismatch");
+            }
             TelemetryEvent fuzz = TelemetryParser.RequirePass(events, "stage2", "seed_fuzz");
             if (fuzz.GetUInt64("ops") != 128 || fuzz.GetUInt64("leaked") != 0)
             {
@@ -258,7 +282,7 @@ namespace Basalt.Verify
 
         /// <summary>Validates exact zero-violation double-entry conservation invariants on an audit event.</summary>
         /// <param name="ev">Parsed audit telemetry event.</param>
-        /// <param name="expectTasksZero">True when all task frames must equal zero.</param>
+        /// <param name="expectTasksZero">True when all task and thread frames must equal zero.</param>
         /// <param name="expectVmosZero">True when all VMO frames must equal zero.</param>
         private static void AssertAuditEvent(TelemetryEvent ev, bool expectTasksZero, bool expectVmosZero)
         {
@@ -266,7 +290,9 @@ namespace Basalt.Verify
             ulong free = ev.GetUInt64("free");
             ulong popcount = ev.GetUInt64("popcount");
             ulong ktables = ev.GetUInt64("ktables");
+            ulong cpu = ev.GetUInt64("cpu");
             ulong tasks = ev.GetUInt64("tasks");
+            ulong threads = ev.GetUInt64("threads");
             ulong vmos = ev.GetUInt64("vmos");
             ulong rwx = ev.GetUInt64("rwx");
             ulong sup = ev.GetUInt64("sup");
@@ -274,13 +300,13 @@ namespace Basalt.Verify
             ulong delta = ev.GetUInt64("delta");
 
             if (free != popcount || delta != 0 || rwx != 0 || sup != 0 || handles != 0 ||
-                (free + ktables + tasks + vmos) != total)
+                (free + ktables + cpu + tasks + threads + vmos) != total)
             {
-                throw new InvalidOperationException($"Audit failed on {ev.Stage}/{ev.Gate}: total={total} free={free} pop={popcount} ktables={ktables} tasks={tasks} vmos={vmos} rwx={rwx} sup={sup} handles={handles} delta={delta}");
+                throw new InvalidOperationException($"Audit failed on {ev.Stage}/{ev.Gate}: total={total} free={free} pop={popcount} ktables={ktables} cpu={cpu} tasks={tasks} threads={threads} vmos={vmos} rwx={rwx} sup={sup} handles={handles} delta={delta}");
             }
-            if (expectTasksZero && tasks != 0)
+            if (expectTasksZero && (tasks != 0 || threads != 0))
             {
-                throw new InvalidOperationException($"Audit {ev.Stage}/{ev.Gate} expected tasks=0, got {tasks}");
+                throw new InvalidOperationException($"Audit {ev.Stage}/{ev.Gate} expected tasks=0 and threads=0, got tasks={tasks} threads={threads}");
             }
             if (expectVmosZero && vmos != 0)
             {
