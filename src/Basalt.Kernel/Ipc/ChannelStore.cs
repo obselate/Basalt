@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Capabilities;
 using Basalt.Kernel.Memory;
+using Basalt.Kernel.Platform;
 using Basalt.Kernel.Sched;
 using Basalt.Kernel.Sync;
 using Basalt.Kernel.Tasks;
@@ -45,12 +46,12 @@ namespace Basalt.Kernel.Ipc
         internal fixed ulong TransferHandles[8];
     }
 
-    /// <summary>Static backing store for up to 64 <see cref="ChannelEndpoint"/> descriptors (32 bidirectional channels).</summary>
+    /// <summary>Static backing store for up to 128 <see cref="ChannelEndpoint"/> descriptors (64 bidirectional channels).</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct ChannelEndpointStorage
     {
-        /// <summary>Raw byte storage sized for 64 channel endpoints.</summary>
-        internal fixed byte Bytes[64 * 128];
+        /// <summary>Raw byte storage sized for 128 channel endpoints.</summary>
+        internal fixed byte Bytes[128 * 128];
     }
 
     /// <summary>Tracks one blocked thread registered in WaitSetWait across up to 16 channel or thread handles plus an optional deadline.</summary>
@@ -63,6 +64,9 @@ namespace Basalt.Kernel.Ipc
         /// <summary>One-based identifier of the blocked thread.</summary>
         internal uint ThreadId;
 
+        /// <summary>One-based identifier of the task owning <see cref="ThreadId"/>.</summary>
+        internal uint OwnerTaskId;
+
         /// <summary>Logical processor identifier preferred when re-enqueuing on wakeup.</summary>
         internal uint WaiterCpuId;
 
@@ -72,9 +76,6 @@ namespace Basalt.Kernel.Ipc
         /// <summary>Number of wait objects stored in <see cref="Kinds"/> and <see cref="ObjectIds"/> (0 to 16).</summary>
         internal uint HandleCount;
 
-        /// <summary>Explicit 8-byte alignment padding.</summary>
-        internal uint Pad;
-
         /// <summary>Absolute TSC timeout deadline, or <see cref="TicklessPolicy.NoDeadline"/> for infinite wait.</summary>
         internal ulong DeadlineTsc;
 
@@ -83,21 +84,24 @@ namespace Basalt.Kernel.Ipc
 
         /// <summary>Resolved kernel object identifiers (endpoint IDs or thread IDs) for each handle in the wait set.</summary>
         internal fixed uint ObjectIds[16];
+
+        /// <summary>Captured object generation counters for thread handles in the wait set.</summary>
+        internal fixed uint TargetGenerations[16];
     }
 
-    /// <summary>Static backing store for up to 64 blocked thread <see cref="WaitSlot"/> records.</summary>
+    /// <summary>Static backing store for up to 128 blocked thread <see cref="WaitSlot"/> records.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct WaitSlotStorage
     {
-        /// <summary>Raw byte storage sized for 64 thread wait slots.</summary>
-        internal fixed byte Bytes[64 * 128];
+        /// <summary>Raw byte storage sized for 128 thread wait slots.</summary>
+        internal fixed byte Bytes[128 * 256];
     }
 
     /// <summary>Implements dual-target IPC channels, RingSignal doorbells, atomic linear HandleTransfer, WaitSetWait, and FaultRecord delivery.</summary>
     internal static unsafe class ChannelStore
     {
         /// <summary>Maximum number of concurrent bidirectional IPC channels.</summary>
-        internal const int MaxChannels = 32;
+        internal const int MaxChannels = 64;
 
         /// <summary>Total number of channel endpoints (two per channel).</summary>
         internal const int MaxEndpoints = MaxChannels * 2;
@@ -109,7 +113,7 @@ namespace Basalt.Kernel.Ipc
         internal const int MaxWaitHandles = 16;
 
         /// <summary>Maximum number of concurrent blocked threads matching ThreadManager.MaxThreads.</summary>
-        internal const int MaxWaiters = 64;
+        internal const int MaxWaiters = 128;
 
         /// <summary>Minimum allowed power-of-two ring slot capacity for ChannelCreate.</summary>
         internal const uint MinRingCapacity = 4u;
@@ -122,6 +126,9 @@ namespace Basalt.Kernel.Ipc
 
         /// <summary>Stride in bytes of each FaultRecord slot inside a fault channel ring VMO.</summary>
         internal const ulong FaultRingSlotStride = 48UL;
+
+        /// <summary>Count of currently active blocked wait slots enabling lock-free idle fast-path skipping.</summary>
+        private static uint _activeWaiterCount;
 
         /// <summary>Static storage for all channel endpoints.</summary>
         private static ChannelEndpointStorage _endpoints;
@@ -159,9 +166,30 @@ namespace Basalt.Kernel.Ipc
             }
         }
 
+        /// <summary>Deactivates <paramref name="ws"/> if currently active and updates <see cref="_activeWaiterCount"/>.</summary>
+        /// <param name="ws">Wait slot pointer to deactivate.</param>
+        private static void DeactivateWaitSlotLocked(WaitSlot* ws)
+        {
+            if (ws->Active != 0)
+            {
+                ws->Active = 0;
+                if (_activeWaiterCount > 0u)
+                {
+                    fixed (uint* cnt = &_activeWaiterCount)
+                    {
+                        KernelPlatform.AtomicStoreReleaseU32(cnt, _activeWaiterCount - 1u);
+                    }
+                }
+            }
+        }
+
         /// <summary>Zeroes all channel endpoint and thread wait-slot tables.</summary>
         internal static void Reset()
         {
+            fixed (uint* cnt = &_activeWaiterCount)
+            {
+                KernelPlatform.AtomicStoreReleaseU32(cnt, 0u);
+            }
             fixed (ChannelEndpointStorage* epStorage = &_endpoints)
             {
                 int epBytes = MaxEndpoints * sizeof(ChannelEndpoint);
@@ -178,6 +206,76 @@ namespace Basalt.Kernel.Ipc
                     waitStorage->Bytes[i] = 0;
                 }
             }
+        }
+
+        /// <summary>Allocates one channel pair bound to <paramref name="vmoId"/> and inserts handles into <paramref name="taskA"/> and <paramref name="taskB"/>.</summary>
+        /// <param name="taskA">Task receiving endpoint A.</param>
+        /// <param name="taskB">Task receiving endpoint B.</param>
+        /// <param name="vmoId">Validated active ring VMO identifier.</param>
+        /// <param name="capacityPow2">Validated power-of-two ring capacity.</param>
+        /// <param name="endpointA">Receives endpoint A handle.</param>
+        /// <param name="endpointB">Receives endpoint B handle.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or <see cref="KernelStatus.OutOfMemory"/>.</returns>
+        private static KernelStatus AllocateChannelPairLocked(
+            TaskControlBlock* taskA,
+            TaskControlBlock* taskB,
+            uint vmoId,
+            uint capacityPow2,
+            out ulong endpointA,
+            out ulong endpointB)
+        {
+            endpointA = 0;
+            endpointB = 0;
+
+            int freePair = -1;
+            for (int c = 0; c < MaxChannels; c++)
+            {
+                uint idA = (uint)(c * 2 + 1);
+                uint idB = (uint)(c * 2 + 2);
+                if (GetEndpointPtr(idA)->Active == 0 && GetEndpointPtr(idB)->Active == 0)
+                {
+                    freePair = c;
+                    break;
+                }
+            }
+            if (freePair < 0)
+            {
+                return KernelStatus.OutOfMemory;
+            }
+
+            uint epIdA = (uint)(freePair * 2 + 1);
+            uint epIdB = (uint)(freePair * 2 + 2);
+
+            if (!TaskManager.TryInsertHandleLocked(taskA, ObjectKind.Channel, RightsMask.AllChannel, epIdA, 0, out ulong handleA, out uint slotA))
+            {
+                return KernelStatus.OutOfMemory;
+            }
+            if (!TaskManager.TryInsertHandleLocked(taskB, ObjectKind.Channel, RightsMask.AllChannel, epIdB, 0, out ulong handleB, out uint slotB))
+            {
+                TaskManager.ClearSlotForLinearMoveLocked(taskA, slotA);
+                return KernelStatus.OutOfMemory;
+            }
+
+            ChannelEndpoint* epA = GetEndpointPtr(epIdA);
+            ChannelEndpoint* epB = GetEndpointPtr(epIdB);
+            *epA = default;
+            *epB = default;
+
+            epA->Active = 1;
+            epA->HolderTaskId = taskA->TaskId;
+            epA->HolderSlotIndex = slotA;
+            epA->RingVmoId = vmoId;
+            epA->CapacityPow2 = capacityPow2;
+
+            epB->Active = 1;
+            epB->HolderTaskId = taskB->TaskId;
+            epB->HolderSlotIndex = slotB;
+            epB->RingVmoId = vmoId;
+            epB->CapacityPow2 = capacityPow2;
+
+            endpointA = handleA;
+            endpointB = handleB;
+            return KernelStatus.Ok;
         }
 
         /// <summary>Creates a bidirectional IPC channel bound to <paramref name="ringVmoHandle"/> and returns both endpoints (Call 4).</summary>
@@ -206,93 +304,27 @@ namespace Basalt.Kernel.Ipc
             {
                 SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
                 SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
-                KernelStatus status = CreateChannelLocked(caller, ringVmoHandle, capacityPow2, out endpointA, out endpointB);
+                KernelStatus status;
+                if (!TaskManager.TryResolveHandleLocked(caller, ringVmoHandle, ObjectKind.Vmo, out CapabilitySlot* vmoSlot))
+                {
+                    status = KernelStatus.InvalidHandle;
+                }
+                else if ((vmoSlot->Rights & (RightsMask.Read | RightsMask.Write | RightsMask.Map)) != (RightsMask.Read | RightsMask.Write | RightsMask.Map))
+                {
+                    status = KernelStatus.AccessDenied;
+                }
+                else if (!VmoStore.IsVmoActive(vmoSlot->ObjectId))
+                {
+                    status = KernelStatus.InvalidHandle;
+                }
+                else
+                {
+                    status = AllocateChannelPairLocked(caller, caller, vmoSlot->ObjectId, capacityPow2, out endpointA, out endpointB);
+                }
                 IrqSpinLock.Release(vlk, vTok);
                 IrqSpinLock.Release(tlk, tTok);
                 return status;
             }
-        }
-
-        /// <summary>Allocates a bidirectional channel pair while holding both TaskLock and VmoLock.</summary>
-        /// <param name="caller">Task invoking ChannelCreate.</param>
-        /// <param name="ringVmoHandle">Capability handle to the ring VMO.</param>
-        /// <param name="capacityPow2">Validated power-of-two ring slot capacity.</param>
-        /// <param name="endpointA">Receives endpoint A handle.</param>
-        /// <param name="endpointB">Receives endpoint B handle.</param>
-        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
-        private static KernelStatus CreateChannelLocked(
-            TaskControlBlock* caller,
-            ulong ringVmoHandle,
-            uint capacityPow2,
-            out ulong endpointA,
-            out ulong endpointB)
-        {
-            endpointA = 0;
-            endpointB = 0;
-            if (!TaskManager.TryResolveHandleLocked(caller, ringVmoHandle, ObjectKind.Vmo, out CapabilitySlot* vmoSlot))
-            {
-                return KernelStatus.InvalidHandle;
-            }
-            RightsMask required = RightsMask.Read | RightsMask.Write | RightsMask.Map;
-            if ((vmoSlot->Rights & required) != required)
-            {
-                return KernelStatus.AccessDenied;
-            }
-            uint vmoId = vmoSlot->ObjectId;
-            if (!VmoStore.IsVmoActive(vmoId))
-            {
-                return KernelStatus.InvalidHandle;
-            }
-
-            int freePair = -1;
-            for (int c = 0; c < MaxChannels; c++)
-            {
-                uint idA = (uint)(c * 2 + 1);
-                uint idB = (uint)(c * 2 + 2);
-                if (GetEndpointPtr(idA)->Active == 0 && GetEndpointPtr(idB)->Active == 0)
-                {
-                    freePair = c;
-                    break;
-                }
-            }
-            if (freePair < 0)
-            {
-                return KernelStatus.OutOfMemory;
-            }
-
-            uint epIdA = (uint)(freePair * 2 + 1);
-            uint epIdB = (uint)(freePair * 2 + 2);
-
-            if (!TaskManager.TryInsertHandleLocked(caller, ObjectKind.Channel, RightsMask.AllChannel, epIdA, 0, out ulong handleA, out uint slotA))
-            {
-                return KernelStatus.OutOfMemory;
-            }
-            if (!TaskManager.TryInsertHandleLocked(caller, ObjectKind.Channel, RightsMask.AllChannel, epIdB, 0, out ulong handleB, out uint slotB))
-            {
-                TaskManager.ClearSlotForLinearMoveLocked(caller, slotA);
-                return KernelStatus.OutOfMemory;
-            }
-
-            ChannelEndpoint* epA = GetEndpointPtr(epIdA);
-            ChannelEndpoint* epB = GetEndpointPtr(epIdB);
-            *epA = default;
-            *epB = default;
-
-            epA->Active = 1;
-            epA->HolderTaskId = caller->TaskId;
-            epA->HolderSlotIndex = slotA;
-            epA->RingVmoId = vmoId;
-            epA->CapacityPow2 = capacityPow2;
-
-            epB->Active = 1;
-            epB->HolderTaskId = caller->TaskId;
-            epB->HolderSlotIndex = slotB;
-            epB->RingVmoId = vmoId;
-            epB->CapacityPow2 = capacityPow2;
-
-            endpointA = handleA;
-            endpointB = handleB;
-            return KernelStatus.Ok;
         }
 
         /// <summary>Creates a bidirectional IPC channel with endpoint A placed in <paramref name="taskA"/> and endpoint B in <paramref name="taskB"/>.</summary>
@@ -323,78 +355,22 @@ namespace Basalt.Kernel.Ipc
             {
                 SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
                 SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
-
+                KernelStatus status;
                 if (!TaskManager.TryResolveHandleLocked(taskA, ringVmoHandleInA, ObjectKind.Vmo, out CapabilitySlot* vmoSlot))
                 {
-                    IrqSpinLock.Release(vlk, vTok);
-                    IrqSpinLock.Release(tlk, tTok);
-                    return KernelStatus.InvalidHandle;
+                    status = KernelStatus.InvalidHandle;
                 }
-                uint vmoId = vmoSlot->ObjectId;
-                if (!VmoStore.IsVmoActive(vmoId))
+                else if (!VmoStore.IsVmoActive(vmoSlot->ObjectId))
                 {
-                    IrqSpinLock.Release(vlk, vTok);
-                    IrqSpinLock.Release(tlk, tTok);
-                    return KernelStatus.InvalidHandle;
+                    status = KernelStatus.InvalidHandle;
                 }
-
-                int freePair = -1;
-                for (int c = 0; c < MaxChannels; c++)
+                else
                 {
-                    uint idA = (uint)(c * 2 + 1);
-                    uint idB = (uint)(c * 2 + 2);
-                    if (GetEndpointPtr(idA)->Active == 0 && GetEndpointPtr(idB)->Active == 0)
-                    {
-                        freePair = c;
-                        break;
-                    }
+                    status = AllocateChannelPairLocked(taskA, taskB, vmoSlot->ObjectId, capacityPow2, out endpointA, out endpointB);
                 }
-                if (freePair < 0)
-                {
-                    IrqSpinLock.Release(vlk, vTok);
-                    IrqSpinLock.Release(tlk, tTok);
-                    return KernelStatus.OutOfMemory;
-                }
-
-                uint epIdA = (uint)(freePair * 2 + 1);
-                uint epIdB = (uint)(freePair * 2 + 2);
-
-                if (!TaskManager.TryInsertHandleLocked(taskA, ObjectKind.Channel, RightsMask.AllChannel, epIdA, 0, out ulong handleA, out uint slotA))
-                {
-                    IrqSpinLock.Release(vlk, vTok);
-                    IrqSpinLock.Release(tlk, tTok);
-                    return KernelStatus.OutOfMemory;
-                }
-                if (!TaskManager.TryInsertHandleLocked(taskB, ObjectKind.Channel, RightsMask.AllChannel, epIdB, 0, out ulong handleB, out uint slotB))
-                {
-                    TaskManager.ClearSlotForLinearMoveLocked(taskA, slotA);
-                    IrqSpinLock.Release(vlk, vTok);
-                    IrqSpinLock.Release(tlk, tTok);
-                    return KernelStatus.OutOfMemory;
-                }
-
-                ChannelEndpoint* epA = GetEndpointPtr(epIdA);
-                ChannelEndpoint* epB = GetEndpointPtr(epIdB);
-                *epA = default;
-                *epB = default;
-
-                epA->Active = 1;
-                epA->HolderTaskId = taskA->TaskId;
-                epA->HolderSlotIndex = slotA;
-                epA->RingVmoId = vmoId;
-                epA->CapacityPow2 = capacityPow2;
-
-                epB->Active = 1;
-                epB->HolderTaskId = taskB->TaskId;
-                epB->HolderSlotIndex = slotB;
-                epB->RingVmoId = vmoId;
-                epB->CapacityPow2 = capacityPow2;
-
-                endpointA = handleA;
-                endpointB = handleB;
                 IrqSpinLock.Release(vlk, vTok);
                 IrqSpinLock.Release(tlk, tTok);
-                return KernelStatus.Ok;
+                return status;
             }
         }
 
@@ -531,6 +507,36 @@ namespace Basalt.Kernel.Ipc
             return KernelStatus.Ok;
         }
 
+        /// <summary>Wakes any blocked thread in <paramref name="ownerTaskId"/> waiting on <paramref name="movedEndpointId"/> with <see cref="KernelStatus.InvalidHandle"/>.</summary>
+        /// <param name="ownerTaskId">Task that just transferred ownership of the endpoint away.</param>
+        /// <param name="movedEndpointId">One-based channel endpoint identifier transferred away.</param>
+        private static void CancelTaskEndpointWaitsLocked(uint ownerTaskId, uint movedEndpointId)
+        {
+            if (_activeWaiterCount == 0u)
+            {
+                return;
+            }
+            for (uint t = 1u; t <= MaxWaiters; t++)
+            {
+                WaitSlot* ws = GetWaitSlotPtr(t);
+                if (ws->Active == 0 || ws->OwnerTaskId != ownerTaskId)
+                {
+                    continue;
+                }
+                for (uint i = 0; i < ws->HandleCount; i++)
+                {
+                    if ((ObjectKind)ws->Kinds[i] == ObjectKind.Channel && ws->ObjectIds[i] == movedEndpointId)
+                    {
+                        uint tid = ws->ThreadId;
+                        uint cpu = ws->WaiterCpuId;
+                        DeactivateWaitSlotLocked(ws);
+                        TaskManager.DeliverWaitWakeup(tid, cpu, KernelStatus.InvalidHandle, i);
+                        break;
+                    }
+                }
+            }
+        }
+
         /// <summary>Atomically moves <paramref name="handleToMove"/> from <paramref name="caller"/> into the peer endpoint's owning task while holding TaskLock.</summary>
         /// <param name="caller">Sending task.</param>
         /// <param name="endpointHandle">Sender's channel endpoint handle.</param>
@@ -579,7 +585,11 @@ namespace Basalt.Kernel.Ipc
             }
 
             TaskControlBlock* receiverTask = TaskManager.GetTaskById(peer->HolderTaskId);
-            if (receiverTask == null || receiverTask->State == TaskState.Free || receiverTask->State == TaskState.Killed)
+            if (receiverTask == null ||
+                receiverTask->State == TaskState.Free ||
+                receiverTask->State == TaskState.Killed ||
+                receiverTask->State == TaskState.Stopping ||
+                receiverTask->State == TaskState.Frozen)
             {
                 return KernelStatus.PeerClosed;
             }
@@ -605,6 +615,7 @@ namespace Basalt.Kernel.Ipc
             ObjectKind movedKind = moveSlot->Kind;
             RightsMask movedRights = moveSlot->Rights;
             uint movedObjId = moveSlot->ObjectId;
+            uint movedTargetGen = moveSlot->TargetGeneration;
             byte movedIsDerived = moveSlot->IsDerivedGrant;
 
             if (movedKind == ObjectKind.Channel)
@@ -624,12 +635,14 @@ namespace Basalt.Kernel.Ipc
                 }
             }
 
-            if (!TaskManager.TryInsertHandleLocked(
+            if (!TaskManager.TryInsertHandleWithTargetGenLocked(
                 receiverTask,
                 movedKind,
                 movedRights,
                 movedObjId,
+                movedTargetGen,
                 movedIsDerived,
+                incrementThreadRef: false,
                 out ulong receiverHandle,
                 out uint receiverSlotIndex))
             {
@@ -658,6 +671,7 @@ namespace Basalt.Kernel.Ipc
                 ChannelEndpoint* movedEp = GetEndpointPtr(movedObjId);
                 movedEp->HolderTaskId = receiverTask->TaskId;
                 movedEp->HolderSlotIndex = receiverSlotIndex;
+                CancelTaskEndpointWaitsLocked(caller->TaskId, movedObjId);
             }
 
             peer->TransferHandles[peer->TransferTail] = receiverHandle;
@@ -775,6 +789,7 @@ namespace Basalt.Kernel.Ipc
 
                 byte* kinds = stackalloc byte[MaxWaitHandles];
                 uint* objIds = stackalloc uint[MaxWaitHandles];
+                uint* targetGens = stackalloc uint[MaxWaitHandles];
                 for (uint i = 0; i < count; i++)
                 {
                     ulong h = rawHandles[i];
@@ -805,9 +820,10 @@ namespace Basalt.Kernel.Ipc
                     }
                     kinds[i] = (byte)k;
                     objIds[i] = slot->ObjectId;
+                    targetGens[i] = slot->TargetGeneration;
                 }
 
-                if (count > 0 && TryEvaluateWaitSetLocked(kinds, objIds, count, mode, out KernelStatus evalStatus, out ulong evalIdx))
+                if (count > 0 && TryEvaluateWaitSetLocked(kinds, objIds, targetGens, count, mode, out KernelStatus evalStatus, out ulong evalIdx))
                 {
                     immediateStatus = evalStatus;
                     signaledIndex = evalIdx;
@@ -824,9 +840,11 @@ namespace Basalt.Kernel.Ipc
                 }
 
                 WaitSlot* ws = GetWaitSlotPtr(callerThreadId);
+                bool wasActive = ws->Active != 0;
                 *ws = default;
                 ws->Active = 1u;
                 ws->ThreadId = callerThreadId;
+                ws->OwnerTaskId = caller->TaskId;
                 ws->WaiterCpuId = callerCpuId;
                 ws->Mode = mode;
                 ws->HandleCount = count;
@@ -843,6 +861,14 @@ namespace Basalt.Kernel.Ipc
                 {
                     ws->Kinds[i] = kinds[i];
                     ws->ObjectIds[i] = objIds[i];
+                    ws->TargetGenerations[i] = targetGens[i];
+                }
+                if (!wasActive)
+                {
+                    fixed (uint* cnt = &_activeWaiterCount)
+                    {
+                        KernelPlatform.AtomicStoreReleaseU32(cnt, _activeWaiterCount + 1u);
+                    }
                 }
 
                 shouldBlock = true;
@@ -855,6 +881,7 @@ namespace Basalt.Kernel.Ipc
         /// <summary>Evaluates whether a wait set is immediately satisfied or peer-closed and consumes channel signals on satisfaction.</summary>
         /// <param name="kinds">Array of resolved object kinds.</param>
         /// <param name="objIds">Array of resolved kernel object identifiers.</param>
+        /// <param name="targetGens">Array of expected object generation counters.</param>
         /// <param name="count">Number of wait objects (1 to 16).</param>
         /// <param name="mode">WaitAny or WaitAll policy.</param>
         /// <param name="status">Receives Ok or PeerClosed when returning true.</param>
@@ -863,6 +890,7 @@ namespace Basalt.Kernel.Ipc
         private static bool TryEvaluateWaitSetLocked(
             byte* kinds,
             uint* objIds,
+            uint* targetGens,
             uint count,
             WaitMode mode,
             out KernelStatus status,
@@ -911,7 +939,7 @@ namespace Basalt.Kernel.Ipc
                     }
                     else if (k == ObjectKind.Thread)
                     {
-                        if (TaskManager.IsThreadSatisfiedForWaitLocked(id))
+                        if (TaskManager.IsThreadSatisfiedForWaitLocked(id, targetGens[i]))
                         {
                             status = KernelStatus.Ok;
                             signaledIndex = i;
@@ -928,6 +956,7 @@ namespace Basalt.Kernel.Ipc
                 return false;
             }
 
+            bool allSatisfied = true;
             for (uint i = 0; i < count; i++)
             {
                 ObjectKind k = (ObjectKind)kinds[i];
@@ -950,16 +979,21 @@ namespace Basalt.Kernel.Ipc
                             signaledIndex = i;
                             return true;
                         }
-                        return false;
+                        allSatisfied = false;
                     }
                 }
                 else if (k == ObjectKind.Thread)
                 {
-                    if (!TaskManager.IsThreadSatisfiedForWaitLocked(id))
+                    if (!TaskManager.IsThreadSatisfiedForWaitLocked(id, targetGens[i]))
                     {
-                        return false;
+                        allSatisfied = false;
                     }
                 }
+            }
+
+            if (!allSatisfied)
+            {
+                return false;
             }
 
             for (uint i = 0; i < count; i++)
@@ -979,6 +1013,11 @@ namespace Basalt.Kernel.Ipc
         /// <returns>Earliest remaining active deadline across all still-blocked waiters, or <see cref="TicklessPolicy.NoDeadline"/>.</returns>
         private static ulong WakeSatisfiedWaitersLocked(ulong nowTsc)
         {
+            if (_activeWaiterCount == 0u)
+            {
+                return TicklessPolicy.NoDeadline;
+            }
+
             ulong earliest = TicklessPolicy.NoDeadline;
             for (uint t = 1u; t <= MaxWaiters; t++)
             {
@@ -988,11 +1027,11 @@ namespace Basalt.Kernel.Ipc
                     continue;
                 }
 
-                if (ws->HandleCount > 0 && TryEvaluateWaitSetLocked(ws->Kinds, ws->ObjectIds, ws->HandleCount, ws->Mode, out KernelStatus st, out ulong idx))
+                if (ws->HandleCount > 0 && TryEvaluateWaitSetLocked(ws->Kinds, ws->ObjectIds, ws->TargetGenerations, ws->HandleCount, ws->Mode, out KernelStatus st, out ulong idx))
                 {
                     uint tid = ws->ThreadId;
                     uint cpu = ws->WaiterCpuId;
-                    ws->Active = 0;
+                    DeactivateWaitSlotLocked(ws);
                     TaskManager.DeliverWaitWakeup(tid, cpu, st, idx);
                     continue;
                 }
@@ -1003,7 +1042,7 @@ namespace Basalt.Kernel.Ipc
                     {
                         uint tid = ws->ThreadId;
                         uint cpu = ws->WaiterCpuId;
-                        ws->Active = 0;
+                        DeactivateWaitSlotLocked(ws);
                         TaskManager.DeliverWaitWakeup(tid, cpu, KernelStatus.TimedOut, 0);
                         continue;
                     }
@@ -1016,11 +1055,19 @@ namespace Basalt.Kernel.Ipc
             return earliest;
         }
 
-        /// <summary>Wakes any expired timed waiters and returns the earliest remaining wait deadline for tickless timer arming.</summary>
+        /// <summary>Wakes any expired timed waiters and returns the earliest remaining wait deadline using an O(1) lock-free idle fast path.</summary>
         /// <param name="nowTsc">Current monotonic TSC value.</param>
         /// <returns>Earliest active wait deadline, or <see cref="TicklessPolicy.NoDeadline"/> if none are armed.</returns>
         internal static ulong WakeExpiredWaitersAndGetEarliestDeadline(ulong nowTsc)
         {
+            fixed (uint* cnt = &_activeWaiterCount)
+            {
+                if (KernelPlatform.AtomicLoadAcquireU32(cnt) == 0u)
+                {
+                    return TicklessPolicy.NoDeadline;
+                }
+            }
+
             fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
             {
                 SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
@@ -1052,7 +1099,7 @@ namespace Basalt.Kernel.Ipc
             {
                 return;
             }
-            GetWaitSlotPtr(threadId)->Active = 0;
+            DeactivateWaitSlotLocked(GetWaitSlotPtr(threadId));
         }
 
         /// <summary>Writes a 40-byte <see cref="FaultRecord"/> into a supervisor fault channel ring VMO and wakes the waiting supervisor.</summary>

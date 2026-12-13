@@ -46,10 +46,6 @@ namespace Basalt.Kernel.Memory
             if (GopConsole.FrameBufferBase != 0 && GopConsole.FrameBufferSize != 0)
             {
                 ulong fbEnd = GopConsole.FrameBufferBase + GopConsole.FrameBufferSize;
-                if (fbEnd > PhysicalAllocator.MaxPhysicalAddress)
-                {
-                    PhysicalAllocator.MaxPhysicalAddress = fbEnd;
-                }
                 PhysicalAllocator.MarkRangeReserved(GopConsole.FrameBufferBase, fbEnd);
             }
 

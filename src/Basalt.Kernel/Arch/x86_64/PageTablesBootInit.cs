@@ -98,13 +98,26 @@ namespace Basalt.Kernel.Arch.X86_64
                 PageTables.Map2M(PageTables.Pml4Physical, PageTables.HigherHalfBase + phys, phys, rwNx2M);
             }
 
+            if (GopConsole.FrameBufferBase != 0 && GopConsole.FrameBufferSize != 0)
+            {
+                ulong fbStart2M = GopConsole.FrameBufferBase & ~(PageTables.Page2M - 1);
+                ulong fbEnd2M = (GopConsole.FrameBufferBase + GopConsole.FrameBufferSize + PageTables.Page2M - 1) & ~(PageTables.Page2M - 1);
+                if (fbEnd2M > fbStart2M && fbEnd2M > mapLimit)
+                {
+                    ulong mapStart = fbStart2M < mapLimit ? mapLimit : fbStart2M;
+                    for (ulong phys = mapStart; phys < fbEnd2M; phys += PageTables.Page2M)
+                    {
+                        PageTables.Map2M(PageTables.Pml4Physical, PageTables.HigherHalfBase + phys, phys, rwNx2M);
+                    }
+                }
+            }
+
             byte* sections = peHeader + 24 + optHeaderSize;
             uint firstSectionRva = *(uint*)(sections + 12);
             ulong headerEnd = (imageBase + firstSectionRva + PageTables.Page4K - 1) & ~(PageTables.Page4K - 1);
             for (ulong addr = imageBase; addr < headerEnd; addr += PageTables.Page4K)
             {
                 PageTables.Split2MAndSet4K(PageTables.Pml4Physical, addr, addr, PageTables.PtePresent | PageTables.PteNx);
-                PageTables.Split2MAndSet4K(PageTables.Pml4Physical, PageTables.HigherHalfBase + addr, addr, PageTables.PtePresent | PageTables.PteNx);
             }
 
             PageTables.KernelTextSampleAddress = 0;
@@ -155,7 +168,6 @@ namespace Basalt.Kernel.Arch.X86_64
                 for (ulong addr = secStart; addr < secEnd; addr += PageTables.Page4K)
                 {
                     PageTables.Split2MAndSet4K(PageTables.Pml4Physical, addr, addr, pageFlags);
-                    PageTables.Split2MAndSet4K(PageTables.Pml4Physical, PageTables.HigherHalfBase + addr, addr, pageFlags);
                 }
             }
 
@@ -165,21 +177,14 @@ namespace Basalt.Kernel.Arch.X86_64
                 return false;
             }
 
-            ulong rwxViolations = PageTables.AuditWxRecursive(PageTables.Pml4Physical, 4, out ulong leafCount);
-            if (rwxViolations != 0)
-            {
-                SerialCom1.WriteLine("[FAIL] PML4 W^X audit detected RWX pages");
-                return false;
-            }
-
             ulong efer = CpuNative.ReadMsr(MsrEfer);
             CpuNative.WriteMsr(MsrEfer, efer | EferNxe | EferSce);
 
+            ulong cr0 = CpuNative.ReadCr0();
+            CpuNative.WriteCr0(cr0 | Cr0Wp);
+
             CpuNative.WriteCr3(PageTables.Pml4Physical);
             PageTables.IsActive = true;
-
-            ulong cr0 = CpuNative.ReadCr0();
-            CpuNative.WriteCr0(cr0 & ~Cr0Wp);
 
             if (relocRva != 0 && relocSize >= 8u)
             {
@@ -218,7 +223,47 @@ namespace Basalt.Kernel.Arch.X86_64
 
             AppliedRelocationCount = appliedRelocs;
 
-            CpuNative.WriteCr0(cr0 | Cr0Wp);
+            for (ulong addr = imageBase; addr < headerEnd; addr += PageTables.Page4K)
+            {
+                PageTables.Split2MAndSet4K(PageTables.Pml4Physical, PageTables.HigherHalfBase + addr, addr, PageTables.PtePresent | PageTables.PteNx);
+            }
+
+            for (int s = 0; s < sectionCount; s++)
+            {
+                byte* sec = sections + (s * 40);
+                uint virtSize = *(uint*)(sec + 8);
+                uint virtAddr = *(uint*)(sec + 12);
+                uint rawSize = *(uint*)(sec + 16);
+                uint chars = *(uint*)(sec + 36);
+
+                uint span = virtSize > rawSize ? virtSize : rawSize;
+                if (span == 0)
+                {
+                    continue;
+                }
+
+                ulong secStart = (imageBase + virtAddr) & ~(PageTables.Page4K - 1);
+                ulong secEnd = (imageBase + virtAddr + span + PageTables.Page4K - 1) & ~(PageTables.Page4K - 1);
+                bool isExec = (chars & ImageScnMemExecute) != 0;
+                bool isWrite = (chars & ImageScnMemWrite) != 0;
+                ulong pageFlags = isExec
+                    ? PageTables.PtePresent
+                    : (isWrite ? (PageTables.PtePresent | PageTables.PteWrite | PageTables.PteNx) : (PageTables.PtePresent | PageTables.PteNx));
+
+                for (ulong addr = secStart; addr < secEnd; addr += PageTables.Page4K)
+                {
+                    PageTables.Split2MAndSet4K(PageTables.Pml4Physical, PageTables.HigherHalfBase + addr, addr, pageFlags);
+                }
+            }
+
+            CpuNative.WriteCr3(PageTables.Pml4Physical);
+
+            ulong rwxViolations = PageTables.AuditWxRecursive(PageTables.Pml4Physical, 4, out ulong leafCount);
+            if (rwxViolations != 0)
+            {
+                SerialCom1.WriteLine("[FAIL] PML4 W^X audit detected RWX pages");
+                return false;
+            }
 
             ulong cr4 = CpuNative.ReadCr4();
             ulong desiredCr4 = Cr4Osfxsr | Cr4Osxmmexcpt | Cr4Umip | Cr4Fsgsbase | Cr4Osxsave | Cr4Smep | Cr4Smap;

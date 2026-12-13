@@ -113,6 +113,15 @@ namespace Basalt.Kernel.Platform
             CpuNative.AtomicAndU64(target, mask);
         }
 
+        /// <summary>Performs a full hardware memory barrier followed by a volatile 64-bit read.</summary>
+        /// <param name="target">Pointer to the 64-bit value.</param>
+        /// <returns>The loaded 64-bit value ordered after all prior stores.</returns>
+        internal static ulong AtomicReadFencedU64(ulong* target)
+        {
+            CpuNative.AtomicOrU64(target, 0UL);
+            return CpuNative.VolatileReadU64(target);
+        }
+
         /// <summary>Emits a CPU pause hint inside spin-wait loops.</summary>
         internal static void SpinPause()
         {
@@ -160,6 +169,21 @@ namespace Basalt.Kernel.Platform
         internal static ulong GetCpuLocalFrameCount()
         {
             return CpuLocal.AllocatedFrameCount;
+        }
+
+        /// <summary>Returns the number of recorded per-CPU kernel stack frame physical addresses.</summary>
+        /// <returns>Count of tracked per-CPU stack frames.</returns>
+        internal static uint GetCpuLocalStackFrameCount()
+        {
+            return CpuLocal.AllocatedStackFrameCount;
+        }
+
+        /// <summary>Returns the physical address of the tracked per-CPU kernel stack frame at <paramref name="index"/>.</summary>
+        /// <param name="index">Zero-based index below <see cref="GetCpuLocalStackFrameCount"/>.</param>
+        /// <returns>4 KiB-aligned physical address, or 0 if out of range.</returns>
+        internal static ulong GetCpuLocalStackFramePhys(uint index)
+        {
+            return CpuLocal.GetAllocatedStackFramePhys(index);
         }
 
         /// <summary>Logs a fatal kernel panic message, signals failure on GOP, and exits QEMU with a failure code.</summary>

@@ -22,10 +22,20 @@ namespace System
         /// <summary>Gets the number of elements in the span.</summary>
         public int Length => _length;
 
-        /// <summary>Gets a mutable reference to the element at the specified zero-based index.</summary>
+        /// <summary>Gets a bounds-checked mutable reference to the element at the specified zero-based index.</summary>
         /// <param name="index">Zero-based element index.</param>
         /// <returns>A reference to the indexed element.</returns>
-        public ref T this[int index] => ref _pointer[index];
+        public ref T this[int index]
+        {
+            get
+            {
+                if ((uint)index >= (uint)_length)
+                {
+                    Internal.Runtime.CompilerHelpers.ThrowHelpers.ThrowIndexOutOfRangeException();
+                }
+                return ref _pointer[index];
+            }
+        }
 
         /// <summary>Zero-fills every byte backing this span.</summary>
         public void Clear()
@@ -61,9 +71,19 @@ namespace System
         /// <summary>Gets the number of elements in the span.</summary>
         public int Length => _length;
 
-        /// <summary>Gets a read-only reference to the element at the specified zero-based index.</summary>
+        /// <summary>Gets a bounds-checked read-only reference to the element at the specified zero-based index.</summary>
         /// <param name="index">Zero-based element index.</param>
         /// <returns>A read-only reference to the indexed element.</returns>
-        public ref readonly T this[int index] => ref _pointer[index];
+        public ref readonly T this[int index]
+        {
+            get
+            {
+                if ((uint)index >= (uint)_length)
+                {
+                    Internal.Runtime.CompilerHelpers.ThrowHelpers.ThrowIndexOutOfRangeException();
+                }
+                return ref _pointer[index];
+            }
+        }
     }
 }

@@ -23,10 +23,13 @@ namespace Basalt.Kernel.Tasks
         Frozen = 3,
 
         /// <summary>Task was killed on fault.</summary>
-        Killed = 4
+        Killed = 4,
+
+        /// <summary>Task is draining remote cores prior to reclamation.</summary>
+        Stopping = 5
     }
 
-    /// <summary>Host-test task control block layout matching the fields accessed by VmoStore, PeImageLoader, and KernelAudit.</summary>
+    /// <summary>Host-test task control block layout matching the fields accessed by VmoStore, PeImageLoader, ChannelStore, and KernelAudit.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct TaskControlBlock
     {
@@ -36,11 +39,17 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Current task lifecycle state.</summary>
         internal TaskState State;
 
-        /// <summary>Policy flags for fault handling.</summary>
+        /// <summary>Policy flags for fault handling and isolation mode.</summary>
         internal TaskFlags Flags;
 
         /// <summary>Count of live threads attached to this task.</summary>
         internal uint ThreadCount;
+
+        /// <summary>Monotonically incremented generation counter preventing stale Task handle aliasing across slot reuse.</summary>
+        internal uint ObjectGeneration;
+
+        /// <summary>Optional one-based IPC channel endpoint receiving FaultRecords on unhandled exceptions.</summary>
+        internal uint SupervisorFaultEndpointId;
 
         /// <summary>Bitmask of logical CPUs currently holding this task's CR3.</summary>
         internal ulong ActiveCpuMask;
@@ -54,32 +63,26 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Simulated physical address of an optional single-page raw code frame, or 0.</summary>
         internal ulong CodePhys;
 
-        /// <summary>Optional one-based IPC channel endpoint receiving FaultRecords on unhandled exceptions.</summary>
-        internal uint SupervisorFaultEndpointId;
-
-        /// <summary>Explicit alignment padding.</summary>
-        internal uint FaultEndpointPad;
-
-        /// <summary>Fixed array of 64 16-byte <see cref="CapabilitySlot"/> records.</summary>
-        internal fixed byte HandleSlots[64 * 16];
+        /// <summary>Fixed array of 128 16-byte <see cref="CapabilitySlot"/> records.</summary>
+        internal fixed byte HandleSlots[128 * 16];
     }
 
-    /// <summary>Static storage buffer holding up to 16 host-test <see cref="TaskControlBlock"/> entries.</summary>
+    /// <summary>Static storage buffer holding up to 32 host-test <see cref="TaskControlBlock"/> entries.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct TaskTableStorage
     {
-        /// <summary>Raw byte backing store sized for 16 task control blocks.</summary>
-        internal fixed byte Bytes[16 * 1200];
+        /// <summary>Raw byte backing store sized for 32 task control blocks.</summary>
+        internal fixed byte Bytes[32 * 2176];
     }
 
-    /// <summary>Provides the host-test task and capability-table harness matching Ring-0 TaskManager contracts and lock ranks.</summary>
+    /// <summary>Provides the host-test task and capability-table harness delegating slot logic to shared <see cref="CapabilityTableOps"/>.</summary>
     internal static unsafe class TaskManager
     {
         /// <summary>Maximum number of concurrent tasks supported.</summary>
-        internal const int MaxTasks = 16;
+        internal const int MaxTasks = 32;
 
         /// <summary>Maximum number of capability handle slots per task.</summary>
-        internal const int MaxHandlesPerTask = 64;
+        internal const int MaxHandlesPerTask = 128;
 
         /// <summary>Rank-1 IRQ-safe ticket spinlock protecting host-test task and capability handle tables.</summary>
         internal static TicketSpinLock TaskLock;
@@ -87,8 +90,11 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Static storage for host-test task control blocks.</summary>
         internal static TaskTableStorage Tasks;
 
-        /// <summary>Bitmask of simulated thread IDs marked exited for host WaitSetWait tests.</summary>
+        /// <summary>Bitmask of simulated thread IDs (1..64) marked exited for host WaitSetWait tests.</summary>
         internal static ulong HostExitedThreadMask;
+
+        /// <summary>Simulated generation counters for host thread IDs (1..128) used to verify K08 generation checks.</summary>
+        internal static readonly uint[] HostThreadGenerations = new uint[128];
 
         /// <summary>Most recent thread ID woken by <see cref="DeliverWaitWakeup"/> during host tests.</summary>
         internal static uint LastWokenThreadId;
@@ -108,6 +114,10 @@ namespace Basalt.Kernel.Tasks
             VmoStore.Reset();
             ChannelStore.Reset();
             HostExitedThreadMask = 0;
+            for (int i = 0; i < HostThreadGenerations.Length; i++)
+            {
+                HostThreadGenerations[i] = 1u;
+            }
             LastWokenThreadId = 0;
             LastWokenStatus = KernelStatus.Ok;
             LastWokenIndex = 0;
@@ -125,11 +135,8 @@ namespace Basalt.Kernel.Tasks
                     for (int i = 0; i < MaxTasks; i++)
                     {
                         TaskControlBlock* t = GetTaskSlot(i);
-                        CapabilitySlot* slots = (CapabilitySlot*)t->HandleSlots;
-                        for (int s = 0; s < MaxHandlesPerTask; s++)
-                        {
-                            slots[s].Generation = 1;
-                        }
+                        t->ObjectGeneration = 1u;
+                        CapabilityTableOps.ResetSlots((CapabilitySlot*)t->HandleSlots, MaxHandlesPerTask);
                     }
                 }
                 IrqSpinLock.Release(tlk, tok);
@@ -139,6 +146,14 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Returns 0 in host tests where Ring-3 XSAVE thread buffers are not instantiated.</summary>
         /// <returns>Zero.</returns>
         internal static ulong CountActiveThreadFramesLocked()
+        {
+            return 0UL;
+        }
+
+        /// <summary>Returns 0 in host tests because Ring-3 XSAVE thread buffers are not instantiated.</summary>
+        /// <param name="slotIndex">Unused thread slot index.</param>
+        /// <returns>Zero.</returns>
+        internal static ulong GetActiveThreadXsaveFramePhysLocked(int slotIndex)
         {
             return 0UL;
         }
@@ -201,27 +216,23 @@ namespace Basalt.Kernel.Tasks
                 }
 
                 TaskControlBlock* task = GetTaskSlot(slot);
+                uint nextGen = task->ObjectGeneration + 1u;
+                if (nextGen == 0u)
+                {
+                    nextGen = 1u;
+                }
                 task->TaskId = (uint)(slot + 1);
                 task->State = TaskState.Ready;
                 task->Flags = flags;
                 task->ThreadCount = 0;
+                task->ObjectGeneration = nextGen;
+                task->SupervisorFaultEndpointId = 0;
                 task->ActiveCpuMask = 0;
                 task->Pml4Physical = pml4;
                 task->TrampolinePhys = tramp;
                 task->CodePhys = 0;
 
-                CapabilitySlot* slots = (CapabilitySlot*)task->HandleSlots;
-                for (int s = 0; s < MaxHandlesPerTask; s++)
-                {
-                    if (slots[s].Generation == 0)
-                    {
-                        slots[s].Generation = 1;
-                    }
-                    slots[s].Kind = ObjectKind.None;
-                    slots[s].Rights = RightsMask.None;
-                    slots[s].ObjectId = 0;
-                    slots[s].IsDerivedGrant = 0;
-                }
+                CapabilityTableOps.PrepareTaskSlots((CapabilitySlot*)task->HandleSlots, MaxHandlesPerTask);
                 IrqSpinLock.Release(tlk, tok);
                 return task;
             }
@@ -307,7 +318,7 @@ namespace Basalt.Kernel.Tasks
             }
         }
 
-        /// <summary>Inserts a capability binding while the caller holds <see cref="TaskLock"/>.</summary>
+        /// <summary>Inserts a capability binding while the caller holds <see cref="TaskLock"/>, capturing target generation automatically.</summary>
         /// <param name="task">Target task.</param>
         /// <param name="kind">Kernel object kind.</param>
         /// <param name="rights">Permission bitmask.</param>
@@ -325,27 +336,51 @@ namespace Basalt.Kernel.Tasks
             out ulong handle,
             out uint slotIndex)
         {
-            handle = 0;
-            slotIndex = 0;
-            CapabilitySlot* slots = (CapabilitySlot*)task->HandleSlots;
-            for (uint i = 0; i < MaxHandlesPerTask; i++)
+            uint targetGen = 0;
+            if (kind == ObjectKind.Task)
             {
-                if (slots[i].Kind == ObjectKind.None)
-                {
-                    if (slots[i].Generation == 0)
-                    {
-                        slots[i].Generation = 1;
-                    }
-                    slots[i].ObjectId = objectId;
-                    slots[i].Kind = kind;
-                    slots[i].Rights = rights;
-                    slots[i].IsDerivedGrant = isDerivedGrant;
-                    slotIndex = i;
-                    handle = HandleCodec.Pack(slots[i].Generation, rights, kind, i);
-                    return true;
-                }
+                TaskControlBlock* targetTask = GetTaskById(objectId);
+                targetGen = targetTask != null ? targetTask->ObjectGeneration : 0u;
             }
-            return false;
+            else if (kind == ObjectKind.Thread && objectId >= 1u && objectId <= (uint)HostThreadGenerations.Length)
+            {
+                targetGen = HostThreadGenerations[objectId - 1u];
+            }
+            return TryInsertHandleWithTargetGenLocked(task, kind, rights, objectId, targetGen, isDerivedGrant, incrementThreadRef: true, out handle, out slotIndex);
+        }
+
+        /// <summary>Inserts a capability binding with an explicit <paramref name="targetGeneration"/> while holding <see cref="TaskLock"/>.</summary>
+        /// <param name="task">Target task.</param>
+        /// <param name="kind">Kernel object kind.</param>
+        /// <param name="rights">Permission bitmask.</param>
+        /// <param name="objectId">Kernel object identifier.</param>
+        /// <param name="targetGeneration">Target object generation counter.</param>
+        /// <param name="isDerivedGrant">Non-zero for derived grants.</param>
+        /// <param name="incrementThreadRef">Unused in host tests.</param>
+        /// <param name="handle">Receives the encoded 64-bit capability handle.</param>
+        /// <param name="slotIndex">Receives the zero-based slot index.</param>
+        /// <returns>True if a free handle slot was available.</returns>
+        internal static bool TryInsertHandleWithTargetGenLocked(
+            TaskControlBlock* task,
+            ObjectKind kind,
+            RightsMask rights,
+            uint objectId,
+            uint targetGeneration,
+            byte isDerivedGrant,
+            bool incrementThreadRef,
+            out ulong handle,
+            out uint slotIndex)
+        {
+            return CapabilityTableOps.TryInsertSlot(
+                (CapabilitySlot*)task->HandleSlots,
+                MaxHandlesPerTask,
+                kind,
+                rights,
+                objectId,
+                targetGeneration,
+                isDerivedGrant,
+                out handle,
+                out slotIndex);
         }
 
         /// <summary>Acquires <see cref="TaskLock"/> and validates a packed 64-bit capability handle.</summary>
@@ -381,26 +416,7 @@ namespace Basalt.Kernel.Tasks
             ObjectKind expectedKind,
             out CapabilitySlot* outSlot)
         {
-            outSlot = null;
-            if (handle == 0)
-            {
-                return false;
-            }
-            uint slotIdx = HandleCodec.GetSlotIndex(handle);
-            if (slotIdx >= MaxHandlesPerTask)
-            {
-                return false;
-            }
-            CapabilitySlot* slots = (CapabilitySlot*)task->HandleSlots;
-            CapabilitySlot* slot = slots + slotIdx;
-            if (slot->Kind != expectedKind ||
-                slot->Generation != HandleCodec.GetGeneration(handle) ||
-                slot->Rights != HandleCodec.GetRights(handle))
-            {
-                return false;
-            }
-            outSlot = slot;
-            return true;
+            return CapabilityTableOps.TryResolveSlot((CapabilitySlot*)task->HandleSlots, MaxHandlesPerTask, handle, expectedKind, out outSlot);
         }
 
         /// <summary>Acquires <see cref="TaskLock"/> and invalidates a capability slot.</summary>
@@ -421,20 +437,7 @@ namespace Basalt.Kernel.Tasks
         /// <param name="slotIndex">Zero-based slot index to clear.</param>
         internal static void ClearSlotForLinearMoveLocked(TaskControlBlock* task, uint slotIndex)
         {
-            if (slotIndex >= MaxHandlesPerTask)
-            {
-                return;
-            }
-            CapabilitySlot* slots = (CapabilitySlot*)task->HandleSlots;
-            slots[slotIndex].Kind = ObjectKind.None;
-            slots[slotIndex].Rights = RightsMask.None;
-            slots[slotIndex].ObjectId = 0;
-            slots[slotIndex].IsDerivedGrant = 0;
-            slots[slotIndex].Generation++;
-            if (slots[slotIndex].Generation == 0)
-            {
-                slots[slotIndex].Generation = 1;
-            }
+            CapabilityTableOps.ClearSlotAndBumpGeneration((CapabilitySlot*)task->HandleSlots, MaxHandlesPerTask, slotIndex);
         }
 
         /// <summary>Clears a capability slot, closes owned channel endpoints, and bumps its generation counter while holding <see cref="TaskLock"/>.</summary>
@@ -449,21 +452,30 @@ namespace Basalt.Kernel.Tasks
             CapabilitySlot* slots = (CapabilitySlot*)task->HandleSlots;
             ObjectKind prevKind = slots[slotIndex].Kind;
             uint prevObjId = slots[slotIndex].ObjectId;
-            ClearSlotForLinearMoveLocked(task, slotIndex);
+            CapabilityTableOps.ClearSlotAndBumpGeneration(slots, MaxHandlesPerTask, slotIndex);
             if (prevKind == ObjectKind.Channel && prevObjId != 0)
             {
                 ChannelStore.OnEndpointHandleClosedLocked(prevObjId, 0UL);
             }
         }
 
-        /// <summary>Checks whether simulated <paramref name="threadId"/> is marked exited in <see cref="HostExitedThreadMask"/>.</summary>
+        /// <summary>Checks whether simulated <paramref name="threadId"/> exited or its generation changed relative to <paramref name="targetGeneration"/>.</summary>
         /// <param name="threadId">One-based simulated thread identifier.</param>
-        /// <returns>True when the simulated thread is marked exited.</returns>
-        internal static bool IsThreadSatisfiedForWaitLocked(uint threadId)
+        /// <param name="targetGeneration">Expected thread object generation.</param>
+        /// <returns>True when the simulated thread is exited or has been reallocated under a newer generation.</returns>
+        internal static bool IsThreadSatisfiedForWaitLocked(uint threadId, uint targetGeneration)
         {
-            if (threadId == 0 || threadId > 64u)
+            if (threadId == 0 || threadId > (uint)HostThreadGenerations.Length)
             {
                 return true;
+            }
+            if (targetGeneration != 0u && HostThreadGenerations[threadId - 1u] != targetGeneration)
+            {
+                return true;
+            }
+            if (threadId > 64u)
+            {
+                return false;
             }
             return (HostExitedThreadMask & (1UL << (int)(threadId - 1u))) != 0UL;
         }

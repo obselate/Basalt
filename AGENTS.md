@@ -15,11 +15,12 @@ Basalt is a capability-based hybrid microkernel operating system built in `.NET 
 
 | Path | Responsibility |
 |---|---|
+| `global.json` | Pins `.NET 11.0.100` SDK (`latestPatch`) and `Gsharp.NET.Sdk 0.6.85` |
 | `Directory.Build.props` | Enforces `<TreatWarningsAsErrors>true</TreatWarningsAsErrors>` and `<MSBuildTreatWarningsAsErrors>true</MSBuildTreatWarningsAsErrors>` across all `.csproj` and `.gsproj` projects |
 | `src/Basalt.ZeroCore/` | Minimal `<NoStdLib>true</NoStdLib>` core library for zero-GC Ring-0 `C# 15` and Ring-3 `G#` `SIPs` |
 | `src/Basalt.Kernel/` | Ring-0 `x86_64` capability microkernel (`Uefi/`, `Arch/x86_64/`, `Platform/`, `Sync/`, `Capabilities/`, `Memory/`, `Ipc/`, `Tasks/`, `Sched/`, `Audit/`) |
 | `user/` | Ring-3 `G#` NativeAOT `SIPs` (`Basalt.Sip.Supervisor`, `Basalt.Sip.RingBench`), shared `Common/` ABI, and `Interop/` `ZeroCore` type-forwarder facades |
-| `tests/Basalt.Kernel.Tests/` | Dual-target Linux host unit tests (11 suites including `AcpiMadt`, `TicklessPolicy`, `PeImageLoader`, `ChannelStore` IPC/wait-set/linear-move, 8-thread parallel spinlock stress, and a 50,000-step deterministic seeded fuzzer over pure Ring-0 modules with zero `#if`) |
+| `tests/Basalt.Kernel.Tests/` | Dual-target Linux host unit tests (12 suites including `AcpiMadt`, `TicklessPolicy`, `PeImageLoader`, `ChannelStore` IPC/wait-set/linear-move, 8-thread parallel spinlock stress, Pre-Stage-4 hardening tests, and a 50,000-step deterministic seeded fuzzer over pure Ring-0 modules with zero `#if`) |
 | `tools/Basalt.ImageBuilder/` | Modular `.NET 11` build tool driving `ilc 11.0.0`, `clang -Werror`, `lld-link /Brepro /WX`, `Gsharp.NET.Sdk` `SIP` builds, and FAT32 UEFI ESP packing |
 | `tools/Basalt.Verify/` | Modular `.NET 11` verification suite (`PeImageAudit`, `XmlDocCoverageAudit`, `SourceHygieneAudit`, `InvariantCodeAudit`, `TelemetryParser`, `QemuStageRunner`) |
 | `scripts/verify.sh` | Top-level entry script running documentation lint and the full `Basalt.Verify` pipeline with `-warnaserror` |

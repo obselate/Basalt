@@ -1,14 +1,21 @@
 using System;
 using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace Basalt.Verify
 {
-    /// <summary>Verifies PE32+ header integrity, W^X section flags, size budget, and /Brepro build determinism.</summary>
+    /// <summary>Verifies PE32+ header integrity, W^X section flags, size budgets, Ring-0 vector hygiene, and /Brepro determinism.</summary>
     internal static class PeImageAudit
     {
         /// <summary>Maximum allowed size of BOOTX64.EFI in bytes (256 KiB).</summary>
         internal const int MaxEfiBytes = 256 * 1024;
+
+        /// <summary>Maximum allowed size of each staged Ring-3 G# SIP binary in bytes (64 KiB).</summary>
+        internal const int MaxSipBytes = 64 * 1024;
+
+        /// <summary>Matches x86_64 XMM, YMM, or ZMM register operands in llvm-objdump disassembly output.</summary>
+        private static readonly Regex VectorRegRx = new Regex(@"%([xyz])mm([0-9]+)\b", RegexOptions.Compiled);
 
         /// <summary>Builds BOOTX64.EFI and Ring-3 G# SIP binaries twice (including a clean non-incremental rebuild) and requires matching SHA-256 digests.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
@@ -82,6 +89,16 @@ namespace Basalt.Verify
             {
                 throw new InvalidOperationException($"{fileName} missing PE signature");
             }
+            ushort machine = BitConverter.ToUInt16(bytes, peOffset + 4);
+            if (machine != 0x8664)
+            {
+                throw new InvalidOperationException($"{fileName} unexpected COFF Machine 0x{machine:X4} (expected 0x8664)");
+            }
+            ushort optMagic = BitConverter.ToUInt16(bytes, peOffset + 24);
+            if (optMagic != 0x020B)
+            {
+                throw new InvalidOperationException($"{fileName} unexpected PE OptionalHeader Magic 0x{optMagic:X4} (expected 0x020B)");
+            }
             ushort sectionCount = BitConverter.ToUInt16(bytes, peOffset + 6);
             ushort optHeaderSize = BitConverter.ToUInt16(bytes, peOffset + 20);
             uint sectionAlign = BitConverter.ToUInt32(bytes, peOffset + 24 + 32);
@@ -103,6 +120,37 @@ namespace Basalt.Verify
                 }
             }
             Console.WriteLine($"[VERIFY] PE32+ W^X ok ({fileName}: {sectionCount} sections, align={sectionAlign}, size={bytes.Length} bytes)");
+        }
+
+        /// <summary>Disassembles the Ring-0 NativeAOT object and requires zero YMM, ZMM, or XMM6..XMM15 register instructions.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="kernelObjPath">Path to artifacts/obj/Basalt.Kernel.obj.</param>
+        internal static void VerifyRing0ObjectVectorClean(string repoRoot, string kernelObjPath)
+        {
+            if (!File.Exists(kernelObjPath))
+            {
+                throw new InvalidOperationException($"Missing Ring-0 object file for vector audit: {kernelObjPath}");
+            }
+
+            string disasm = ProcessRunner.RunCaptureOutput("llvm-objdump", [
+                "-d",
+                "--no-show-raw-insn",
+                kernelObjPath
+            ], repoRoot);
+
+            int xmm0To5Count = 0;
+            foreach (Match m in VectorRegRx.Matches(disasm))
+            {
+                char kind = m.Groups[1].Value[0];
+                int regNum = int.Parse(m.Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture);
+                if (kind == 'y' || kind == 'z' || regNum > 5)
+                {
+                    throw new InvalidOperationException($"[SCHED-03] Forbidden Ring-0 vector register %{kind}mm{regNum} emitted in Basalt.Kernel.obj");
+                }
+                xmm0To5Count++;
+            }
+
+            Console.WriteLine($"[VERIFY] Ring-0 object vector audit ok (Basalt.Kernel.obj: 0 ymm, 0 zmm, 0 xmm6..15, {xmm0To5Count} preserved xmm0..5 refs)");
         }
     }
 }

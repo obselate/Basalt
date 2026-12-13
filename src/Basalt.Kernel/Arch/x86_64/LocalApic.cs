@@ -2,6 +2,25 @@ using Basalt.Kernel.Platform;
 
 namespace Basalt.Kernel.Arch.X86_64
 {
+    /// <summary>Identifies the hardware or firmware source that calibrated the Time Stamp Counter frequency.</summary>
+    internal enum ClockCalibrationSource : uint
+    {
+        /// <summary>Fallback constant used only when all CPUID and ACPI PM Timer calibration probes fail.</summary>
+        FallbackConstant = 0,
+
+        /// <summary>Hypervisor timing leaf CPUID 0x40000010.</summary>
+        HypervisorCpuid = 1,
+
+        /// <summary>Intel architectural crystal ratio leaf CPUID 0x15.</summary>
+        CpuidLeaf15 = 2,
+
+        /// <summary>Processor base frequency leaf CPUID 0x16.</summary>
+        CpuidLeaf16 = 3,
+
+        /// <summary>Measured directly against the 3.579545 MHz ACPI FADT PM Timer.</summary>
+        AcpiPmTimer = 4
+    }
+
     /// <summary>Drives per-core Local x2APIC (with MMIO xAPIC fallback), IPI delivery, and tickless one-shot deadline timers.</summary>
     internal static unsafe class LocalApic
     {
@@ -73,6 +92,9 @@ namespace Basalt.Kernel.Arch.X86_64
 
         /// <summary>Calibrated Local APIC timer tick rate (at divide-by-16) in Hz for non-TSC-deadline fallback.</summary>
         internal static ulong ApicTimerDiv16Hz;
+
+        /// <summary>Authoritative hardware or firmware source that calibrated <see cref="TscHz"/>.</summary>
+        internal static ClockCalibrationSource CalibrationSource;
 
         /// <summary>Reads a 32-bit MMIO xAPIC register.</summary>
         /// <param name="offset">Byte offset inside the 4 KiB xAPIC register page.</param>
@@ -177,6 +199,7 @@ namespace Basalt.Kernel.Arch.X86_64
         {
             TscHz = 0;
             ApicTimerDiv16Hz = 0;
+            CalibrationSource = ClockCalibrationSource.FallbackConstant;
             uint* regs = stackalloc uint[4];
 
             CpuNative.CpuId(0x40000000u, 0u, regs);
@@ -186,6 +209,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 if (regs[0] != 0)
                 {
                     TscHz = (ulong)regs[0] * 1000UL;
+                    CalibrationSource = ClockCalibrationSource.HypervisorCpuid;
                 }
                 if (regs[1] != 0)
                 {
@@ -203,6 +227,7 @@ namespace Basalt.Kernel.Arch.X86_64
                     if (regs[0] != 0 && regs[1] != 0 && regs[2] != 0)
                     {
                         TscHz = ((ulong)regs[2] * regs[1]) / regs[0];
+                        CalibrationSource = ClockCalibrationSource.CpuidLeaf15;
                     }
                 }
                 if (TscHz == 0 && maxBasic >= 0x16u)
@@ -212,18 +237,25 @@ namespace Basalt.Kernel.Arch.X86_64
                     if (baseMhz != 0)
                     {
                         TscHz = (ulong)baseMhz * 1_000_000UL;
+                        CalibrationSource = ClockCalibrationSource.CpuidLeaf16;
                     }
                 }
             }
 
             if ((TscHz == 0 || (!UseTscDeadline && ApicTimerDiv16Hz == 0)) && pmTimerPort != 0)
             {
+                bool hadTsc = TscHz != 0;
                 CalibrateWithAcpiPmTimer(pmTimerPort, pmTimer32Bit);
+                if (!hadTsc && TscHz >= 10_000_000UL)
+                {
+                    CalibrationSource = ClockCalibrationSource.AcpiPmTimer;
+                }
             }
 
             if (TscHz < 10_000_000UL)
             {
                 TscHz = 2_000_000_000UL;
+                CalibrationSource = ClockCalibrationSource.FallbackConstant;
             }
             if (ApicTimerDiv16Hz < 100_000UL)
             {
@@ -294,6 +326,38 @@ namespace Basalt.Kernel.Arch.X86_64
             WriteReg(MsrX2ApicEoi, 0x0B0u, 0u);
         }
 
+        /// <summary>Computes a clamped 32-bit Local APIC divide-by-16 initial count from <paramref name="deltaTsc"/> without 64-bit multiplication overflow.</summary>
+        /// <param name="deltaTsc">Positive TSC tick delta until the desired deadline.</param>
+        /// <param name="tscHz">Calibrated Time Stamp Counter frequency in Hz.</param>
+        /// <param name="apicDiv16Hz">Calibrated Local APIC divide-by-16 timer rate in Hz.</param>
+        /// <returns>Clamped Local APIC initial count in [16, 0xFFFFFFFF].</returns>
+        internal static uint ComputeFallbackApicCount(ulong deltaTsc, ulong tscHz, ulong apicDiv16Hz)
+        {
+            ulong safeTscHz = tscHz != 0 ? tscHz : 2_000_000_000UL;
+            ulong safeApicHz = apicDiv16Hz != 0 ? apicDiv16Hz : 62_500_000UL;
+            ulong wholeSec = deltaTsc / safeTscHz;
+            ulong remTicks = deltaTsc % safeTscHz;
+            ulong maxWholeSec = 0xFFFF_FFFFUL / safeApicHz;
+            if (wholeSec > maxWholeSec)
+            {
+                return 0xFFFF_FFFFu;
+            }
+            ulong fromWhole = wholeSec * safeApicHz;
+            ulong fromRem = remTicks <= (0xFFFF_FFFF_FFFF_FFFFUL / safeApicHz)
+                ? ((remTicks * safeApicHz) / safeTscHz)
+                : (((remTicks >> 16) * safeApicHz) / (safeTscHz >> 16));
+            ulong apicCount = fromWhole + fromRem;
+            if (apicCount < 16UL)
+            {
+                return 16u;
+            }
+            if (apicCount > 0xFFFF_FFFFUL)
+            {
+                return 0xFFFF_FFFFu;
+            }
+            return (uint)apicCount;
+        }
+
         /// <summary>Arms a one-shot Local APIC timer interrupt at absolute TSC value <paramref name="deadlineTsc"/>.</summary>
         /// <param name="deadlineTsc">Absolute 64-bit TSC deadline at which to raise <see cref="VectorTimer"/>.</param>
         internal static void ArmOneShotTscDeadline(ulong deadlineTsc)
@@ -307,18 +371,10 @@ namespace Basalt.Kernel.Arch.X86_64
 
             ulong now = CpuNative.Rdtsc();
             ulong deltaTsc = deadlineTsc > now ? (deadlineTsc - now) : 1000UL;
-            ulong apicCount = (deltaTsc * ApicTimerDiv16Hz) / TscHz;
-            if (apicCount < 16UL)
-            {
-                apicCount = 16UL;
-            }
-            if (apicCount > 0xFFFF_FFFFUL)
-            {
-                apicCount = 0xFFFF_FFFFUL;
-            }
+            uint apicCount = ComputeFallbackApicCount(deltaTsc, TscHz, ApicTimerDiv16Hz);
 
             WriteReg(MsrX2ApicLvtTimer, 0x320u, VectorTimer);
-            WriteReg(MsrX2ApicTimerInit, 0x380u, (uint)apicCount);
+            WriteReg(MsrX2ApicTimerInit, 0x380u, apicCount);
         }
 
         /// <summary>Disarms the Local APIC one-shot timer so idle or uncontended cores incur zero periodic interrupts.</summary>

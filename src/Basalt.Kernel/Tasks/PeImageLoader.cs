@@ -128,7 +128,8 @@ namespace Basalt.Kernel.Tasks
             uint* secRawPtrs = stackalloc uint[MaxSections];
             uint* secRawSizes = stackalloc uint[MaxSections];
             uint* secProts = stackalloc uint[MaxSections];
-            ulong* secVmoHandles = stackalloc ulong[MaxSections];
+            uint* secVmoIds = stackalloc uint[MaxSections];
+            int createdVmoCount = 0;
 
             for (int s = 0; s < sectionCount; s++)
             {
@@ -186,7 +187,7 @@ namespace Basalt.Kernel.Tasks
                 secRawPtrs[loadableCount] = rawPtr;
                 secRawSizes[loadableCount] = rawSize;
                 secProts[loadableCount] = (uint)prot;
-                secVmoHandles[loadableCount] = 0;
+                secVmoIds[loadableCount] = 0;
                 loadableCount++;
             }
 
@@ -195,43 +196,54 @@ namespace Basalt.Kernel.Tasks
                 return KernelStatus.InvalidArgument;
             }
 
+            KernelStatus failStatus = KernelStatus.Ok;
             for (int k = 0; k < loadableCount; k++)
             {
-                KernelStatus createStatus = VmoStore.Create(task, secSpans[k], 0, out ulong vmoHandle);
+                KernelStatus createStatus = VmoStore.CreateInternal(task->TaskId, secSpans[k], out uint vmoId);
                 if (createStatus != KernelStatus.Ok)
                 {
-                    return createStatus;
+                    failStatus = createStatus;
+                    break;
                 }
-                secVmoHandles[k] = vmoHandle;
+                secVmoIds[createdVmoCount++] = vmoId;
 
                 if (secRawSizes[k] > 0)
                 {
                     ulong copyLen = secRawSizes[k] < secSpans[k] ? secRawSizes[k] : secSpans[k];
-                    KernelStatus copyStatus = VmoStore.WriteBytes(task, vmoHandle, 0, imageBytes + secRawPtrs[k], copyLen);
+                    KernelStatus copyStatus = VmoStore.WriteBytesById(vmoId, 0, imageBytes + secRawPtrs[k], copyLen);
                     if (copyStatus != KernelStatus.Ok)
                     {
-                        return copyStatus;
+                        failStatus = copyStatus;
+                        break;
                     }
                 }
+            }
+
+            if (failStatus != KernelStatus.Ok)
+            {
+                RollbackSectionVmos(secVmoIds, createdVmoCount);
+                return failStatus;
             }
 
             if (loadBase != preferredBase && relocRva != 0 && relocSize >= 8u)
             {
                 if (!TryResolveRawOffset(sections, sectionCount, relocRva, relocSize, imageLength, out ulong relocFileOffset))
                 {
+                    RollbackSectionVmos(secVmoIds, createdVmoCount);
                     return KernelStatus.InvalidArgument;
                 }
 
                 ulong delta = loadBase - preferredBase;
                 ulong cursor = relocFileOffset;
                 ulong relocEnd = relocFileOffset + relocSize;
-                while (cursor + 8UL <= relocEnd)
+                while (cursor + 8UL <= relocEnd && failStatus == KernelStatus.Ok)
                 {
                     uint pageRva = *(uint*)(imageBytes + cursor);
                     uint blockSize = *(uint*)(imageBytes + cursor + 4);
                     if (blockSize < 8u || cursor + blockSize > relocEnd)
                     {
-                        return KernelStatus.InvalidArgument;
+                        failStatus = KernelStatus.InvalidArgument;
+                        break;
                     }
                     uint count = (blockSize - 8u) >> 1;
                     ushort* entries = (ushort*)(imageBytes + cursor + 8);
@@ -246,45 +258,56 @@ namespace Basalt.Kernel.Tasks
                         }
                         if (relocType != ImageRelBasedDir64)
                         {
-                            return KernelStatus.InvalidArgument;
+                            failStatus = KernelStatus.InvalidArgument;
+                            break;
                         }
                         ulong targetRva = (ulong)pageRva + offset;
                         int secIdx = FindSectionContainingRva(secRvas, secSpans, loadableCount, targetRva, 8UL);
                         if (secIdx < 0)
                         {
-                            return KernelStatus.InvalidArgument;
+                            failStatus = KernelStatus.InvalidArgument;
+                            break;
                         }
                         ulong secOffset = targetRva - secRvas[secIdx];
                         ulong value = 0;
-                        KernelStatus readSt = VmoStore.ReadBytes(task, secVmoHandles[secIdx], secOffset, (byte*)&value, 8UL);
+                        KernelStatus readSt = VmoStore.ReadBytesById(secVmoIds[secIdx], secOffset, (byte*)&value, 8UL);
                         if (readSt != KernelStatus.Ok)
                         {
-                            return readSt;
+                            failStatus = readSt;
+                            break;
                         }
                         value += delta;
-                        KernelStatus writeSt = VmoStore.WriteBytes(task, secVmoHandles[secIdx], secOffset, (byte*)&value, 8UL);
+                        KernelStatus writeSt = VmoStore.WriteBytesById(secVmoIds[secIdx], secOffset, (byte*)&value, 8UL);
                         if (writeSt != KernelStatus.Ok)
                         {
-                            return writeSt;
+                            failStatus = writeSt;
+                            break;
                         }
                     }
                     cursor += blockSize;
+                }
+
+                if (failStatus != KernelStatus.Ok)
+                {
+                    RollbackSectionVmos(secVmoIds, createdVmoCount);
+                    return failStatus;
                 }
             }
 
             for (int k = 0; k < loadableCount; k++)
             {
-                KernelStatus mapStatus = VmoStore.Map(
+                KernelStatus mapStatus = VmoStore.MapInternalById(
                     task,
-                    0,
-                    secVmoHandles[k],
+                    secVmoIds[k],
                     loadBase + secRvas[k],
                     0,
                     secSpans[k],
                     (MapProt)secProts[k],
+                    allowSystemUserRange: false,
                     out _);
                 if (mapStatus != KernelStatus.Ok)
                 {
+                    RollbackSectionVmos(secVmoIds, createdVmoCount);
                     return mapStatus;
                 }
             }
@@ -292,6 +315,17 @@ namespace Basalt.Kernel.Tasks
             loadedBase = loadBase;
             entryRip = loadBase + entryPointRva;
             return KernelStatus.Ok;
+        }
+
+        /// <summary>Destroys every internal section VMO created during a partially failed PE32+ load so zero frames or PTEs leak.</summary>
+        /// <param name="secVmoIds">Array of created zero-based VMO identifiers.</param>
+        /// <param name="count">Number of created VMOs to destroy.</param>
+        private static void RollbackSectionVmos(uint* secVmoIds, int count)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                VmoStore.DestroyVmoById(secVmoIds[i]);
+            }
         }
 
         /// <summary>Resolves a directory RVA span to a bounds-checked raw file offset across the PE32+ section table.</summary>
