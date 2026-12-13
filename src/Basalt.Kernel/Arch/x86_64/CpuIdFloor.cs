@@ -1,0 +1,111 @@
+using Basalt.Kernel.Uefi;
+
+namespace Basalt.Kernel.Arch.X86_64
+{
+    internal static unsafe class CpuIdFloor
+    {
+        internal static bool HasPcid;
+        internal static bool HasInvpcid;
+        internal static bool HasX2Apic;
+        internal static bool HasTscDeadline;
+        internal static ulong RsdpPhysicalAddress;
+
+        internal static bool VerifyCpuIdFloor()
+        {
+            uint* regs = stackalloc uint[4];
+
+            CpuNative.CpuId(0x00000000, 0, regs);
+            uint maxBasicLeaf = regs[0];
+            if (maxBasicLeaf < 7)
+            {
+                SerialCom1.WriteLine("[FAIL] CPUID max leaf < 7");
+                return false;
+            }
+
+            CpuNative.CpuId(0x80000000, 0, regs);
+            uint maxExtLeaf = regs[0];
+            if (maxExtLeaf < 0x80000001)
+            {
+                SerialCom1.WriteLine("[FAIL] CPUID max ext leaf < 0x80000001");
+                return false;
+            }
+
+            CpuNative.CpuId(0x00000001, 0, regs);
+            uint leaf1Ecx = regs[2];
+            uint leaf1Edx = regs[3];
+
+            bool hasApic = (leaf1Edx & (1u << 9)) != 0;
+            bool hasFma = (leaf1Ecx & (1u << 12)) != 0;
+            bool hasMovbe = (leaf1Ecx & (1u << 22)) != 0;
+            bool hasPopcnt = (leaf1Ecx & (1u << 23)) != 0;
+            bool hasXsave = (leaf1Ecx & (1u << 26)) != 0;
+            bool hasAvx = (leaf1Ecx & (1u << 28)) != 0;
+            HasPcid = (leaf1Ecx & (1u << 17)) != 0;
+            HasX2Apic = (leaf1Ecx & (1u << 21)) != 0;
+            HasTscDeadline = (leaf1Ecx & (1u << 24)) != 0;
+
+            CpuNative.CpuId(0x00000007, 0, regs);
+            uint leaf7Ebx = regs[1];
+            uint leaf7Ecx = regs[2];
+
+            bool hasFsGsBase = (leaf7Ebx & (1u << 0)) != 0;
+            bool hasBmi1 = (leaf7Ebx & (1u << 3)) != 0;
+            bool hasAvx2 = (leaf7Ebx & (1u << 5)) != 0;
+            bool hasSmep = (leaf7Ebx & (1u << 7)) != 0;
+            bool hasBmi2 = (leaf7Ebx & (1u << 8)) != 0;
+            HasInvpcid = (leaf7Ebx & (1u << 10)) != 0;
+            bool hasSmap = (leaf7Ebx & (1u << 20)) != 0;
+            bool hasUmip = (leaf7Ecx & (1u << 2)) != 0;
+
+            CpuNative.CpuId(0x80000001, 0, regs);
+            uint ext1Ecx = regs[2];
+            uint ext1Edx = regs[3];
+
+            bool hasLzcnt = (ext1Ecx & (1u << 5)) != 0;
+            bool hasNx = (ext1Edx & (1u << 20)) != 0;
+
+            if (!hasApic || !hasFma || !hasMovbe || !hasPopcnt || !hasXsave || !hasAvx ||
+                !hasFsGsBase || !hasBmi1 || !hasAvx2 || !hasSmep || !hasBmi2 || !hasSmap ||
+                !hasUmip || !hasLzcnt || !hasNx)
+            {
+                SerialCom1.WriteLine("[FAIL] Mandatory 2020+ x86_64 CPUID floor unmet");
+                return false;
+            }
+
+            SerialCom1.Write("[BASALT] CPUID floor verified (pcid=");
+            SerialCom1.WriteDec(HasPcid ? 1UL : 0UL);
+            SerialCom1.Write(" x2apic=");
+            SerialCom1.WriteDec(HasX2Apic ? 1UL : 0UL);
+            SerialCom1.Write(" tscdl=");
+            SerialCom1.WriteDec(HasTscDeadline ? 1UL : 0UL);
+            SerialCom1.WriteLine(")");
+            return true;
+        }
+
+        internal static bool VerifyAcpiRsdp(EfiSystemTable* systemTable)
+        {
+            EfiGuid target = EfiGuids.Acpi20Table;
+            nuint count = systemTable->NumberOfTableEntries;
+            EfiConfigurationTable* tables = systemTable->ConfigurationTable;
+
+            for (nuint i = 0; i < count; i++)
+            {
+                if (tables[i].VendorGuid.EqualsGuid(in target))
+                {
+                    AcpiRsdp20* rsdp = (AcpiRsdp20*)tables[i].VendorTable;
+                    if (rsdp != null && rsdp->Signature == 0x2052545020445352UL && rsdp->Revision >= 2)
+                    {
+                        RsdpPhysicalAddress = (ulong)rsdp;
+                        SerialCom1.Write("[BASALT] ACPI 2.0+ RSDP verified at ");
+                        SerialCom1.WriteHex(RsdpPhysicalAddress);
+                        SerialCom1.WriteLine("");
+                        return true;
+                    }
+                }
+            }
+
+            SerialCom1.WriteLine("[FAIL] ACPI 2.0+ RSDP missing");
+            return false;
+        }
+    }
+}
