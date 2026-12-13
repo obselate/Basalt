@@ -161,7 +161,9 @@ namespace Basalt.Verify
             }
 
             Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) for mode={runMode}...");
-            var psi = new ProcessStartInfo("qemu-system-x86_64")
+            string l3CpuList = string.Empty;
+            bool pinSingleL3 = useKvm && TryResolveSingleL3CpuList(4, out l3CpuList);
+            var psi = new ProcessStartInfo(pinSingleL3 ? "/usr/bin/taskset" : "qemu-system-x86_64")
             {
                 WorkingDirectory = repoRoot,
                 RedirectStandardInput = true,
@@ -169,6 +171,12 @@ namespace Basalt.Verify
                 RedirectStandardError = true,
                 UseShellExecute = false
             };
+            if (pinSingleL3)
+            {
+                psi.ArgumentList.Add("-c");
+                psi.ArgumentList.Add(l3CpuList);
+                psi.ArgumentList.Add("qemu-system-x86_64");
+            }
             foreach (string a in qemuArgs)
             {
                 psi.ArgumentList.Add(a);
@@ -650,7 +658,9 @@ namespace Basalt.Verify
                 fuzz.GetUInt64("unknown_id_calls") == 0UL ||
                 fuzz.GetUInt64("calls_covered") != 15UL ||
                 fuzz.GetUInt64("min_per_call") == 0UL ||
+                fuzz.GetUInt64("child_launches") != 32UL ||
                 fuzz.GetUInt64("child_faults") != 32UL ||
+                fuzz.GetUInt64("blocked_waits") != 12UL ||
                 fuzz.GetUInt64("unexpected_ok") != 0UL ||
                 fuzz.GetUInt64("reg_leaks") != 0UL ||
                 fuzz.GetUInt64("out_zero_errors") != 0UL ||
@@ -709,6 +719,48 @@ namespace Basalt.Verify
                     throw new InvalidOperationException($"Stage 6 Pico syscall bounce latency {picoCycles} cycles exceeds frozen budget of 400 cycles");
                 }
             }
+
+            TelemetryEvent prof = TelemetryParser.RequirePass(events, "stage6", "abi_call_profile");
+            ulong profTscHz = prof.GetUInt64("tsc_hz");
+            if (profTscHz == 0UL ||
+                prof.GetUInt64("c0_vmo_create") == 0UL ||
+                prof.GetUInt64("c1_vmo_map") == 0UL ||
+                prof.GetUInt64("c1_vmo_reprot") == 0UL ||
+                prof.GetUInt64("c1_vmo_unmap") == 0UL ||
+                prof.GetUInt64("c2_cap_grant") == 0UL ||
+                prof.GetUInt64("c3_cap_revoke") == 0UL ||
+                prof.GetUInt64("c3_vmo_close") == 0UL ||
+                prof.GetUInt64("c3_task_close") == 0UL ||
+                prof.GetUInt64("c4_chan_create") == 0UL ||
+                prof.GetUInt64("c5_ring_signal") == 0UL ||
+                prof.GetUInt64("c6_xfer_send") == 0UL ||
+                prof.GetUInt64("c6_xfer_recv") == 0UL ||
+                prof.GetUInt64("c7_thread_spawn") == 0UL ||
+                prof.GetUInt64("c8_thread_yield") == 0UL ||
+                prof.GetUInt64("c9_wait_poll") == 0UL ||
+                prof.GetUInt64("c10_task_create") == 0UL ||
+                prof.GetUInt64("c11_pico_reg") == 0UL ||
+                prof.GetUInt64("c12_iommu_bind") == 0UL ||
+                prof.GetUInt64("c12_iommu_unbind") == 0UL ||
+                prof.GetUInt64("c13_mmio_bar") == 0UL ||
+                prof.GetUInt64("c14_irq_bind") == 0UL ||
+                prof.GetUInt64("leaked") != 0UL)
+            {
+                throw new InvalidOperationException("Stage 6 abi_call_profile telemetry mismatch");
+            }
+            Console.WriteLine(
+                $"[VERIFY] ABI 15-call median cycles (tsc_hz={profTscHz}): " +
+                $"c0={prof.GetUInt64("c0_vmo_create")} " +
+                $"c1_map={prof.GetUInt64("c1_vmo_map")} c1_reprot={prof.GetUInt64("c1_vmo_reprot")} c1_unmap={prof.GetUInt64("c1_vmo_unmap")} " +
+                $"c2={prof.GetUInt64("c2_cap_grant")} " +
+                $"c3_rev={prof.GetUInt64("c3_cap_revoke")} c3_vmo={prof.GetUInt64("c3_vmo_close")} c3_task={prof.GetUInt64("c3_task_close")} " +
+                $"c4={prof.GetUInt64("c4_chan_create")} c5={prof.GetUInt64("c5_ring_signal")} " +
+                $"c6_send={prof.GetUInt64("c6_xfer_send")} c6_recv={prof.GetUInt64("c6_xfer_recv")} " +
+                $"c7={prof.GetUInt64("c7_thread_spawn")} c8={prof.GetUInt64("c8_thread_yield")} c9_poll={prof.GetUInt64("c9_wait_poll")} " +
+                $"c10={prof.GetUInt64("c10_task_create")} c11={prof.GetUInt64("c11_pico_reg")} " +
+                $"c12_bind={prof.GetUInt64("c12_iommu_bind")} c12_unbind={prof.GetUInt64("c12_iommu_unbind")} " +
+                $"c13={prof.GetUInt64("c13_mmio_bar")} c14={prof.GetUInt64("c14_irq_bind")} " +
+                $"ipc_hop={ipcCycles} pico_bounce={picoCycles}");
 
             TelemetryEvent autoSup = TelemetryParser.RequirePass(events, "stage6", "autonomous_supervisor_lifecycle");
             if (autoSup.GetUInt64("replacements") != 2UL ||
@@ -795,6 +847,54 @@ namespace Basalt.Verify
             {
                 throw new InvalidOperationException($"Audit {ev.Stage}/{ev.Gate} expected non-zero live tasks and VMOs, got tasks={tasks} vmos={vmos}");
             }
+        }
+
+        /// <summary>Resolves a single host L3 cache domain CPU list covering at least <paramref name="minLogicalCpus"/> logical CPUs so KVM -smp 4 matches one shared L3 topology.</summary>
+        /// <param name="minLogicalCpus">Minimum required logical CPUs in the selected L3 domain.</param>
+        /// <param name="cpuList">Receives the Linux taskset CPU list string when available.</param>
+        /// <returns>True when /usr/bin/taskset and a sufficiently wide L3 shared_cpu_list are available.</returns>
+        private static bool TryResolveSingleL3CpuList(int minLogicalCpus, out string cpuList)
+        {
+            cpuList = string.Empty;
+            const string sysfsPath = "/sys/devices/system/cpu/cpu0/cache/index3/shared_cpu_list";
+            if (!File.Exists("/usr/bin/taskset") || !File.Exists(sysfsPath))
+            {
+                return false;
+            }
+            string raw = File.ReadAllText(sysfsPath).Trim();
+            if (raw.Length == 0)
+            {
+                return false;
+            }
+            int count = 0;
+            foreach (string part in raw.Split(',', StringSplitOptions.RemoveEmptyEntries))
+            {
+                int dash = part.IndexOf('-');
+                if (dash < 0)
+                {
+                    if (!int.TryParse(part, out _))
+                    {
+                        return false;
+                    }
+                    count++;
+                }
+                else
+                {
+                    if (!int.TryParse(part.AsSpan(0, dash), out int start) ||
+                        !int.TryParse(part.AsSpan(dash + 1), out int end) ||
+                        end < start)
+                    {
+                        return false;
+                    }
+                    count += (end - start) + 1;
+                }
+            }
+            if (count < minLogicalCpus)
+            {
+                return false;
+            }
+            cpuList = raw;
+            return true;
         }
     }
 }

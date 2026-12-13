@@ -160,13 +160,21 @@ namespace Basalt.Kernel.Tasks
                 IrqSpinLock.Release(tlk, tTok);
             }
 
+            bool tasksSynced = true;
             for (int i = 0; i < tasksToStopCount; i++)
             {
                 TaskControlBlock* stopTarget = TaskManager.GetTaskById(tasksToStopIds[i]);
                 if (stopTarget != null && stopTarget->State != TaskState.Free && stopTarget->ObjectGeneration == tasksToStopGens[i])
                 {
-                    TaskManager.DestroyTask(stopTarget, tasksToStopGens[i]);
+                    if (!TaskManager.DestroyTask(stopTarget, tasksToStopGens[i]))
+                    {
+                        tasksSynced = false;
+                    }
                 }
+            }
+            if (!tasksSynced && status == KernelStatus.Ok)
+            {
+                status = KernelStatus.HardwareError;
             }
             return status;
         }

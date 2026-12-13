@@ -1745,10 +1745,12 @@ namespace Basalt.Kernel.Memory
             }
         }
 
-        /// <summary>Unmaps, shoots down TLBs, and only then frees physical frames for all VMOs owned by <paramref name="ownerTaskId"/>.</summary>
+        /// <summary>Unmaps, shoots down TLBs, and frees or quarantines physical frames for all VMOs owned by <paramref name="ownerTaskId"/>.</summary>
         /// <param name="ownerTaskId">Identifier of the owning task being torn down.</param>
-        internal static void DestroyOwnedByTaskLocked(uint ownerTaskId)
+        /// <returns>True when all hardware DMA invalidations for owned VMOs were confirmed, or false when any frames had to be quarantined.</returns>
+        internal static bool DestroyOwnedByTaskLocked(uint ownerTaskId)
         {
+            bool allSynced = true;
             ulong shootdownMask = 0;
             bool* unconfirmedDma = stackalloc bool[MaxVmos];
             for (uint v = 0; v < MaxVmos; v++)
@@ -1762,6 +1764,7 @@ namespace Basalt.Kernel.Memory
                 if (!IommuDomainStore.UnbindVmoDmaLocked(v, derivedOnly: false) || vmo->UnconfirmedDma != 0u)
                 {
                     unconfirmedDma[v] = true;
+                    allSynced = false;
                 }
                 shootdownMask |= UnmapAndInvalidateVmoLocked(v);
             }
@@ -1780,6 +1783,7 @@ namespace Basalt.Kernel.Memory
                 }
                 FreeVmoFramesLocked(vmo, quarantineBackingFrames: unconfirmedDma[v]);
             }
+            return allSynced;
         }
     }
 }

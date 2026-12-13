@@ -43,6 +43,15 @@ namespace Basalt.Kernel.Tasks
         /// <summary>8-byte ASCII image tag for NVME.EXE.</summary>
         internal const ulong ImageTagNvme = 0x0000_0000_454D_564EUL;
 
+        /// <summary>Base acknowledgement sentinel written by root SUPERVISOR.EXE after waking from its service WaitSetWait.</summary>
+        private const ulong ServiceWakeAckBase = 0x5356_4341_434B_0000UL;
+
+        /// <summary>Resident root supervisor task tracked during production boot_smoke=0 execution.</summary>
+        private static TaskControlBlock* _persistentSupTask;
+
+        /// <summary>Resident root supervisor primary thread tracked during production boot_smoke=0 execution.</summary>
+        private static ThreadControlBlock* _persistentSupThread;
+
         /// <summary>8-byte ASCII image tag for GUESTELF.ELF.</summary>
         internal const ulong ImageTagGuestElf = 0x464C_4554_5345_5547UL;
 
@@ -230,10 +239,22 @@ namespace Basalt.Kernel.Tasks
 
             ulong hostServiceEp = 0UL;
             ulong supServiceEp = 0UL;
+            uint supServiceEpId = 0u;
             if (role == RoleBootSelfCheck)
             {
                 if (VmoStore.Create(supTask, PageTables.Page4K, 0, out ulong svcRingVmo) != KernelStatus.Ok ||
                     ChannelStore.CreateChannel(supTask, svcRingVmo, 16u, out hostServiceEp, out supServiceEp) != KernelStatus.Ok)
+                {
+                    TaskManager.DestroyTask(supTask);
+                    return false;
+                }
+                fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+                {
+                    SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                    ChannelStore.TryGetEndpointIdLocked(supTask, supServiceEp, out supServiceEpId);
+                    IrqSpinLock.Release(tlk, tTok);
+                }
+                if (supServiceEpId == 0u)
                 {
                     TaskManager.DestroyTask(supTask);
                     return false;
@@ -264,23 +285,55 @@ namespace Basalt.Kernel.Tasks
                 outResults[i] = CpuNative.VolatileReadU64(resultPtr + i);
             }
 
+            bool serviceResidencyOk = role != RoleBootSelfCheck;
             if (role == RoleBootSelfCheck && outResults[0] == 1UL)
             {
-                ulong parkWaitEnd = CpuNative.Rdtsc() + (hdr.TscHz / 20UL);
-                while (supThread->State != ThreadState.Blocked &&
+                while ((supThread->State != ThreadState.Blocked ||
+                        !ChannelStore.IsWaitSlotActiveOnEndpoint(supThread->ThreadId, supServiceEpId)) &&
                        supThread->State != ThreadState.Exited &&
                        supThread->State != ThreadState.Free &&
-                       CpuNative.Rdtsc() < parkWaitEnd)
+                       (CpuNative.Rdtsc() - startTsc) < timeoutTicks)
                 {
                     PumpOnce();
                 }
 
+                bool initialParked = supThread->State == ThreadState.Blocked &&
+                                     ChannelStore.IsWaitSlotActiveOnEndpoint(supThread->ThreadId, supServiceEpId);
+                bool pingReparked = false;
+                if (initialParked)
+                {
+                    CpuNative.VolatileWriteU64(resultPtr + 11, 0UL);
+                    ChannelStore.Signal(supTask, hostServiceEp, CpuNative.Rdtsc());
+                    while ((CpuNative.VolatileReadU64(resultPtr + 7) != (ServiceWakeAckBase + 1UL) ||
+                            supThread->State != ThreadState.Blocked ||
+                            !ChannelStore.IsWaitSlotActiveOnEndpoint(supThread->ThreadId, supServiceEpId)) &&
+                           supThread->State != ThreadState.Exited &&
+                           supThread->State != ThreadState.Free &&
+                           (CpuNative.Rdtsc() - startTsc) < timeoutTicks)
+                    {
+                        PumpOnce();
+                    }
+                    pingReparked = CpuNative.VolatileReadU64(resultPtr + 7) == (ServiceWakeAckBase + 1UL) &&
+                                   supThread->State == ThreadState.Blocked &&
+                                   ChannelStore.IsWaitSlotActiveOnEndpoint(supThread->ThreadId, supServiceEpId);
+                }
+
                 AuditReport liveSupAudit = KernelAudit.VerifyAll();
-                outResults[6] = liveSupAudit.Passed ? 1UL : 0UL;
+                bool liveOk = initialParked && pingReparked && liveSupAudit.Passed;
+                outResults[6] = liveOk ? 1UL : 0UL;
+
+                if (!liveOk)
+                {
+                    Scheduler.DrainAndReset();
+                    TaskManager.DestroyTask(supTask);
+                    return false;
+                }
 
                 if (bootSmoke == 0)
                 {
-                    return liveSupAudit.Passed;
+                    _persistentSupTask = supTask;
+                    _persistentSupThread = supThread;
+                    return true;
                 }
 
                 CpuNative.VolatileWriteU64(resultPtr + 11, 1UL);
@@ -291,18 +344,31 @@ namespace Basalt.Kernel.Tasks
                 {
                     PumpOnce();
                 }
+
+                bool cleanSmokeExit = (supThread->State == ThreadState.Exited || supThread->State == ThreadState.Free) &&
+                                      CpuNative.VolatileReadU64(resultPtr + 7) == (ServiceWakeAckBase + 2UL);
+                serviceResidencyOk = liveOk && cleanSmokeExit;
             }
 
             Scheduler.DrainAndReset();
             TaskManager.DestroyTask(supTask);
-            return outResults[0] == 1UL && (role != RoleBootSelfCheck || outResults[6] == 1UL);
+            return outResults[0] == 1UL && serviceResidencyOk;
         }
 
-        /// <summary>Executes the persistent tickless BSP scheduler loop for non-smoke production boot while the root supervisor remains resident.</summary>
+        /// <summary>Executes the persistent tickless BSP scheduler loop for non-smoke production boot while verifying the root supervisor remains resident.</summary>
         internal static void RunPersistentServiceLoop()
         {
             while (true)
             {
+                if (_persistentSupTask == null ||
+                    _persistentSupThread == null ||
+                    (_persistentSupTask->State != TaskState.Running && _persistentSupTask->State != TaskState.Ready) ||
+                    _persistentSupThread->State == ThreadState.Exited ||
+                    _persistentSupThread->State == ThreadState.Free)
+                {
+                    SerialCom1.WriteLine("[FAIL] Persistent root supervisor exited unexpectedly");
+                    CpuNative.QemuExit(0x21);
+                }
                 PumpOnce();
             }
         }

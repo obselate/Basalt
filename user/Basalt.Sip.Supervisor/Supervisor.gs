@@ -584,24 +584,35 @@ public shared class SupervisorProgram {
             return
         }
 
+        let serviceEp = SipAbi.ReadU64(resultVaddr + 0x50UL)
+        if serviceEp == 0UL {
+            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD110BUL)
+            SipAbi.MemoryFence()
+            return
+        }
+
         SipAbi.WriteU64(resultVaddr + 0x08UL, tscHz)
         SipAbi.WriteU64(resultVaddr + 0x10UL, 1UL)
         SipAbi.WriteU64(resultVaddr + 0x18UL, 1UL)
         SipAbi.WriteU64(resultVaddr + 0x20UL, 1UL)
         SipAbi.WriteU64(resultVaddr + 0x28UL, verifiedImages)
+        SipAbi.WriteU64(resultVaddr + 0x38UL, 0UL)
         SipAbi.MemoryFence()
         SipAbi.WriteU64(resultVaddr + 0x00UL, 1UL)
         SipAbi.MemoryFence()
 
-        let serviceEp = SipAbi.ReadU64(resultVaddr + 0x50UL)
-        if serviceEp != 0UL {
-            while SipAbi.ReadU64(resultVaddr + 0x58UL) == 0UL {
-                var svcIdx uint64 = 0UL
-                let wSt = SipAbi.WaitSetWait(0UL, serviceEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out svcIdx)
-                if wSt != 0L {
-                    break
-                }
+        var wakeLoops uint64 = 0UL
+        while SipAbi.ReadU64(resultVaddr + 0x58UL) == 0UL {
+            var svcIdx uint64 = 0UL
+            let wSt = SipAbi.WaitSetWait(0UL, serviceEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out svcIdx)
+            if wSt != 0L {
+                SipAbi.WriteU64(resultVaddr + 0x38UL, 0xDEAD57C1UL)
+                SipAbi.MemoryFence()
+                return
             }
+            wakeLoops = wakeLoops + 1UL
+            SipAbi.WriteU64(resultVaddr + 0x38UL, 0x53564341434B0000UL + wakeLoops)
+            SipAbi.MemoryFence()
         }
     }
 

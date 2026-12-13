@@ -1761,8 +1761,10 @@ namespace Basalt.Kernel.Io
 
         /// <summary>Synchronously disables DMA, flushes IOTLB/IEC, unmaps BARs, and releases all devices and IRQs owned by <paramref name="taskId"/>.</summary>
         /// <param name="taskId">One-based identifier of the task being torn down.</param>
-        internal static void OnTaskDestroyedLocked(uint taskId)
+        /// <returns>True when every hardware IOMMU domain, IOTLB, and IEC invalidation succeeded, or false if any timed out.</returns>
+        internal static bool OnTaskDestroyedLocked(uint taskId)
         {
+            bool allSynced = true;
             TaskControlBlock* task = TaskManager.GetTaskById(taskId);
             for (uint id = 1u; id <= MaxDevices; id++)
             {
@@ -1774,11 +1776,17 @@ namespace Basalt.Kernel.Io
                 if (dev->AuthorityTaskId == taskId)
                 {
                     TaskControlBlock* leaseOwner = dev->OwnerTaskId != 0 ? TaskManager.GetTaskById(dev->OwnerTaskId) : null;
-                    ReleaseDeviceInternalLocked(leaseOwner, dev, quarantine: false, releaseAuthority: true);
+                    if (!ReleaseDeviceInternalLocked(leaseOwner, dev, quarantine: false, releaseAuthority: true))
+                    {
+                        allSynced = false;
+                    }
                 }
                 else if (dev->OwnerTaskId == taskId)
                 {
-                    ReleaseDeviceInternalLocked(task, dev, quarantine: false, releaseAuthority: false);
+                    if (!ReleaseDeviceInternalLocked(task, dev, quarantine: false, releaseAuthority: false))
+                    {
+                        allSynced = false;
+                    }
                 }
             }
 
@@ -1787,9 +1795,13 @@ namespace Basalt.Kernel.Io
                 IrqEventEntry* ev = GetIrqEventPtr(q);
                 if (ev->Active != 0 && ev->HolderTaskId == taskId)
                 {
-                    DisableIrqEventLocked(ev);
+                    if (!DisableIrqEventLocked(ev))
+                    {
+                        allSynced = false;
+                    }
                 }
             }
+            return allSynced;
         }
 
         /// <summary>Authoritatively revokes any active derived DeviceCap lease while keeping the caller's root DeviceCap authority intact (Call 3 flags=0).</summary>

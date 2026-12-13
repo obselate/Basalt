@@ -660,10 +660,11 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Destroys <paramref name="task"/> via the two-phase deadlock-free stop and reclaim sequence with optional generation check.</summary>
         /// <param name="task">Task control block to tear down.</param>
         /// <param name="expectedGeneration">Expected task object generation, or 0 to match the current instance.</param>
-        internal static void DestroyTask(TaskControlBlock* task, uint expectedGeneration = 0u)
+        /// <returns>True when every hardware IOMMU invalidation across this task and its destroyed descendants succeeded, or false if any timed out.</returns>
+        internal static bool DestroyTask(TaskControlBlock* task, uint expectedGeneration = 0u)
         {
             FaultRecord empty = default;
-            StopOrFreezeTask(task, expectedGeneration, freeze: false, faultFrame: null, faultingThreadId: 0u, in empty);
+            return StopOrFreezeTask(task, expectedGeneration, freeze: false, faultFrame: null, faultingThreadId: 0u, in empty);
         }
 
         /// <summary>Executes unified two-phase multicore task freeze or teardown without ever spinning on remote CPUs under <see cref="TaskLock"/>.</summary>
@@ -673,7 +674,8 @@ namespace Basalt.Kernel.Tasks
         /// <param name="faultFrame">Optional faulting thread <see cref="TrapFrame"/> saved when freezing.</param>
         /// <param name="faultingThreadId">Optional one-based identifier of the faulting thread to notify waiters.</param>
         /// <param name="faultRecord">Optional fault record published to the supervisor fault channel.</param>
-        internal static void StopOrFreezeTask(
+        /// <returns>True when all hardware IOMMU invalidations performed during freeze or teardown succeeded, or false on timeout.</returns>
+        internal static bool StopOrFreezeTask(
             TaskControlBlock* task,
             uint expectedGeneration,
             bool freeze,
@@ -683,7 +685,7 @@ namespace Basalt.Kernel.Tasks
         {
             if (task == null)
             {
-                return;
+                return true;
             }
 
             uint taskId;
@@ -694,6 +696,7 @@ namespace Basalt.Kernel.Tasks
             ulong remoteActive;
             FaultRecord localFault = faultRecord;
             ulong localBit = CpuLocal.IsInitialized ? (1UL << (int)CpuLocal.Current()->CpuId) : 0UL;
+            bool allSynced = true;
 
             uint* childIds = stackalloc uint[MaxTasks];
             uint* childGens = stackalloc uint[MaxTasks];
@@ -712,23 +715,23 @@ namespace Basalt.Kernel.Tasks
                         ReleaseKilledTombstoneLocked(task, expectedGeneration);
                     }
                     IrqSpinLock.Release(tlk, tok);
-                    return;
+                    return true;
                 }
                 if (task->State == TaskState.Free ||
                     task->State == TaskState.Stopping)
                 {
                     IrqSpinLock.Release(tlk, tok);
-                    return;
+                    return true;
                 }
                 if (expectedGeneration != 0u && task->ObjectGeneration != expectedGeneration)
                 {
                     IrqSpinLock.Release(tlk, tok);
-                    return;
+                    return true;
                 }
                 if (freeze && task->State == TaskState.Frozen)
                 {
                     IrqSpinLock.Release(tlk, tok);
-                    return;
+                    return true;
                 }
 
                 taskId = task->TaskId;
@@ -800,7 +803,10 @@ namespace Basalt.Kernel.Tasks
                     }
                     else if (task->State == TaskState.Stopping)
                     {
-                        DestroyTaskReclaimLocked(task, childIds, childGens, ref childCount);
+                        if (!DestroyTaskReclaimLocked(task, childIds, childGens, ref childCount))
+                        {
+                            allSynced = false;
+                        }
                     }
                 }
 
@@ -831,9 +837,13 @@ namespace Basalt.Kernel.Tasks
                 TaskControlBlock* child = GetTaskById(childIds[i]);
                 if (child != null && child->State != TaskState.Free && child->ObjectGeneration == childGens[i])
                 {
-                    DestroyTask(child, childGens[i]);
+                    if (!DestroyTask(child, childGens[i]))
+                    {
+                        allSynced = false;
+                    }
                 }
             }
+            return allSynced;
         }
 
         /// <summary>Reclaims all threads, VMOs, handles, page tables, and private frames for a quiescent task while holding <see cref="TaskLock"/>.</summary>
@@ -841,8 +851,10 @@ namespace Basalt.Kernel.Tasks
         /// <param name="childIds">Output worklist receiving one-based IDs of owned child tasks to stop after releasing locks.</param>
         /// <param name="childGens">Output worklist receiving expected object generations of owned child tasks.</param>
         /// <param name="childCount">Running count of queued child tasks.</param>
-        private static void DestroyTaskReclaimLocked(TaskControlBlock* task, uint* childIds, uint* childGens, ref int childCount)
+        /// <returns>True when every hardware IOMMU invalidation during reclamation succeeded, or false if any timed out.</returns>
+        private static bool DestroyTaskReclaimLocked(TaskControlBlock* task, uint* childIds, uint* childGens, ref int childCount)
         {
+            bool allSynced = true;
             uint id = task->TaskId;
             task->State = TaskState.Killed;
 
@@ -866,15 +878,24 @@ namespace Basalt.Kernel.Tasks
             fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
             {
                 SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
-                IommuDomainStore.OnTaskDestroyedLocked(id);
-                VmoStore.DestroyOwnedByTaskLocked(id);
+                if (!IommuDomainStore.OnTaskDestroyedLocked(id))
+                {
+                    allSynced = false;
+                }
+                if (!VmoStore.DestroyOwnedByTaskLocked(id))
+                {
+                    allSynced = false;
+                }
                 VmoStore.RemoveTaskReferencesLocked(id);
 
                 for (uint s = 0; s < MaxHandlesPerTask; s++)
                 {
                     if (slots[s].Kind != ObjectKind.None)
                     {
-                        InvalidateHandleSlotLocked(task, s, childIds, childGens, ref childCount, MaxTasks);
+                        if (!InvalidateHandleSlotLocked(task, s, childIds, childGens, ref childCount, MaxTasks))
+                        {
+                            allSynced = false;
+                        }
                     }
                 }
 
@@ -917,6 +938,7 @@ namespace Basalt.Kernel.Tasks
                 task->TaskId = 0;
                 task->IsRootTask = 0;
             }
+            return allSynced;
         }
     }
 }
