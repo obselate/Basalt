@@ -60,6 +60,9 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Exact count of 4 KiB frames allocated for the root kernel page-table hierarchy.</summary>
         internal static ulong KernelTableFrameCount;
 
+        /// <summary>Monotonically incremented counter bumped whenever any Ring-3 PTE is unmapped or task PML4 is destroyed.</summary>
+        internal static ulong MutationEpoch;
+
         /// <summary>Translates a page-table physical frame address to a writable entry array pointer.</summary>
         /// <param name="phys">Physical address of the 4 KiB page-table frame.</param>
         /// <returns>Pointer to the 512 64-bit entries of the table.</returns>
@@ -75,6 +78,7 @@ namespace Basalt.Kernel.Arch.X86_64
             Pml4Physical = 0;
             KernelTextSampleAddress = 0;
             KernelTableFrameCount = 0;
+            MutationEpoch = 1UL;
         }
 
         /// <summary>Allocates a zeroed 4 KiB page-table frame and updates <see cref="KernelTableFrameCount"/> for kernel tables.</summary>
@@ -659,6 +663,11 @@ namespace Basalt.Kernel.Arch.X86_64
             }
 
             pt[ptIdx] = 0;
+            MutationEpoch++;
+            if (MutationEpoch == 0UL)
+            {
+                MutationEpoch = 1UL;
+            }
             KernelPlatform.InvalidatePage(userVirt);
             return true;
         }
@@ -763,6 +772,11 @@ namespace Basalt.Kernel.Arch.X86_64
                 PhysicalAllocator.FreeFrame4K(pdptPhys);
             }
             PhysicalAllocator.FreeFrame4K(taskPml4Phys);
+            MutationEpoch++;
+            if (MutationEpoch == 0UL)
+            {
+                MutationEpoch = 1UL;
+            }
         }
     }
 }

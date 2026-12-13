@@ -45,6 +45,32 @@ SipSyscall6:
     pop rbx
     ret
 
+.global SipFastRingSignal
+SipFastRingSignal:
+    push rdi
+    mov rax, 5
+    mov rdi, rcx
+    mov r11, 0x00007FFFFFFF0000
+    call r11
+    pop rdi
+    ret
+
+.global SipFastChannelPoll
+SipFastChannelPoll:
+    push rdi
+    push rsi
+    mov rax, 9
+    xor edi, edi
+    mov rsi, rcx
+    mov edx, 1
+    xor r10d, r10d
+    xor r8d, r8d
+    mov r11, 0x00007FFFFFFF0000
+    call r11
+    pop rsi
+    pop rdi
+    ret
+
 .global SipVolatileReadU64
 SipVolatileReadU64:
     mov rax, qword ptr [rcx]
@@ -101,6 +127,14 @@ SipMemoryFence:
     mfence
     ret
 
+.global SipRdtsc
+SipRdtsc:
+    lfence
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    ret
+
 .global RhpPInvoke
 .global RhpPInvokeReturn
 .global RhpReversePInvoke
@@ -121,6 +155,11 @@ RhpFallbackFailFast:
 .p2align 2
 .global _fltused
 _fltused:
+    .long 0
+
+.p2align 2
+.global RhpTrapThreads
+RhpTrapThreads:
     .long 0
 
 .p2align 3

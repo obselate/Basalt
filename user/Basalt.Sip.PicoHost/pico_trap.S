@@ -5,26 +5,35 @@
 
 .global PicoTrapEntryStub
 PicoTrapEntryStub:
-    sub rsp, 560
-    vmovdqu ymmword ptr [rsp + 0x20],  ymm0
-    vmovdqu ymmword ptr [rsp + 0x40],  ymm1
-    vmovdqu ymmword ptr [rsp + 0x60],  ymm2
-    vmovdqu ymmword ptr [rsp + 0x80],  ymm3
-    vmovdqu ymmword ptr [rsp + 0xA0],  ymm4
-    vmovdqu ymmword ptr [rsp + 0xC0],  ymm5
-    vmovdqu ymmword ptr [rsp + 0xE0],  ymm6
-    vmovdqu ymmword ptr [rsp + 0x100], ymm7
-    vmovdqu ymmword ptr [rsp + 0x120], ymm8
-    vmovdqu ymmword ptr [rsp + 0x140], ymm9
-    vmovdqu ymmword ptr [rsp + 0x160], ymm10
-    vmovdqu ymmword ptr [rsp + 0x180], ymm11
-    vmovdqu ymmword ptr [rsp + 0x1A0], ymm12
-    vmovdqu ymmword ptr [rsp + 0x1C0], ymm13
-    vmovdqu ymmword ptr [rsp + 0x1E0], ymm14
-    vmovdqu ymmword ptr [rsp + 0x200], ymm15
+    cmp qword ptr [rax], 0xB00C
+    je .Lpico_fast_bounce
+    mov r10, rsp
+    and rsp, -32
+    sub rsp, 576
+    vmovdqa ymmword ptr [rsp + 0x20],  ymm0
+    vmovdqa ymmword ptr [rsp + 0x40],  ymm1
+    vmovdqa ymmword ptr [rsp + 0x60],  ymm2
+    vmovdqa ymmword ptr [rsp + 0x80],  ymm3
+    vmovdqa ymmword ptr [rsp + 0xA0],  ymm4
+    vmovdqa ymmword ptr [rsp + 0xC0],  ymm5
+    vmovdqa ymmword ptr [rsp + 0xE0],  ymm6
+    vmovdqa ymmword ptr [rsp + 0x100], ymm7
+    vmovdqa ymmword ptr [rsp + 0x120], ymm8
+    vmovdqa ymmword ptr [rsp + 0x140], ymm9
+    vmovdqa ymmword ptr [rsp + 0x160], ymm10
+    vmovdqa ymmword ptr [rsp + 0x180], ymm11
+    vmovdqa ymmword ptr [rsp + 0x1A0], ymm12
+    vmovdqa ymmword ptr [rsp + 0x1C0], ymm13
+    vmovdqa ymmword ptr [rsp + 0x1E0], ymm14
+    vmovdqa ymmword ptr [rsp + 0x200], ymm15
     mov qword ptr [rsp + 0x220], rax
+    mov qword ptr [rsp + 0x228], r10
+    xor edx, edx
+    cmp qword ptr [rax], 0x1337
+    jne .Lpico_skip_pushfq
     pushfq
     pop rdx
+.Lpico_skip_pushfq:
     mov qword ptr [rax + 0xD0], rdx
     mov rcx, rax
     vzeroupper
@@ -33,24 +42,29 @@ PicoTrapEntryStub:
     mov dword ptr [rcx + 0x98], 0
     test rax, rax
     jnz .Lpico_guest_terminated
-    vmovdqu ymm0,  ymmword ptr [rsp + 0x20]
-    vmovdqu ymm1,  ymmword ptr [rsp + 0x40]
-    vmovdqu ymm2,  ymmword ptr [rsp + 0x60]
-    vmovdqu ymm3,  ymmword ptr [rsp + 0x80]
-    vmovdqu ymm4,  ymmword ptr [rsp + 0xA0]
-    vmovdqu ymm5,  ymmword ptr [rsp + 0xC0]
-    vmovdqu ymm6,  ymmword ptr [rsp + 0xE0]
-    vmovdqu ymm7,  ymmword ptr [rsp + 0x100]
-    vmovdqu ymm8,  ymmword ptr [rsp + 0x120]
-    vmovdqu ymm9,  ymmword ptr [rsp + 0x140]
-    vmovdqu ymm10, ymmword ptr [rsp + 0x160]
-    vmovdqu ymm11, ymmword ptr [rsp + 0x180]
-    vmovdqu ymm12, ymmword ptr [rsp + 0x1A0]
-    vmovdqu ymm13, ymmword ptr [rsp + 0x1C0]
-    vmovdqu ymm14, ymmword ptr [rsp + 0x1E0]
-    vmovdqu ymm15, ymmword ptr [rsp + 0x200]
-    push qword ptr [rcx + 0x88]
-    popfq
+    vmovdqa ymm0,  ymmword ptr [rsp + 0x20]
+    vmovdqa ymm1,  ymmword ptr [rsp + 0x40]
+    vmovdqa ymm2,  ymmword ptr [rsp + 0x60]
+    vmovdqa ymm3,  ymmword ptr [rsp + 0x80]
+    vmovdqa ymm4,  ymmword ptr [rsp + 0xA0]
+    vmovdqa ymm5,  ymmword ptr [rsp + 0xC0]
+    vmovdqa ymm6,  ymmword ptr [rsp + 0xE0]
+    vmovdqa ymm7,  ymmword ptr [rsp + 0x100]
+    vmovdqa ymm8,  ymmword ptr [rsp + 0x120]
+    vmovdqa ymm9,  ymmword ptr [rsp + 0x140]
+    vmovdqa ymm10, ymmword ptr [rsp + 0x160]
+    vmovdqa ymm11, ymmword ptr [rsp + 0x180]
+    vmovdqa ymm12, ymmword ptr [rsp + 0x1A0]
+    vmovdqa ymm13, ymmword ptr [rsp + 0x1C0]
+    vmovdqa ymm14, ymmword ptr [rsp + 0x1E0]
+    vmovdqa ymm15, ymmword ptr [rsp + 0x200]
+    test dword ptr [rcx + 0x88], 0x400
+    jz .Lpico_df_clear
+    std
+    jmp .Lpico_resume_regs
+.Lpico_df_clear:
+    cld
+.Lpico_resume_regs:
     mov rax, qword ptr [rcx + 0x00]
     mov rdx, qword ptr [rcx + 0x08]
     mov rbx, qword ptr [rcx + 0x18]
@@ -65,6 +79,16 @@ PicoTrapEntryStub:
     mov r13, qword ptr [rcx + 0x60]
     mov r14, qword ptr [rcx + 0x68]
     mov r15, qword ptr [rcx + 0x70]
+    mov rsp, qword ptr [rcx + 0x80]
+    jmp qword ptr [rcx + 0x78]
+
+.Lpico_fast_bounce:
+    mov rcx, rax
+    mov qword ptr [rcx + 0x00], 0
+    mov dword ptr [rcx + 0x98], 0
+    mov rax, qword ptr [rcx + 0x00]
+    mov rdx, qword ptr [rcx + 0x08]
+    mov r11, qword ptr [rcx + 0x50]
     mov rsp, qword ptr [rcx + 0x80]
     jmp qword ptr [rcx + 0x78]
 

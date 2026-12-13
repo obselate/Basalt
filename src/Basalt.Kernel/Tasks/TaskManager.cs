@@ -558,22 +558,25 @@ namespace Basalt.Kernel.Tasks
             Scheduler.SubmitThread(th, targetCpuId);
         }
 
-        /// <summary>Destroys <paramref name="task"/> via the two-phase deadlock-free stop and reclaim sequence.</summary>
+        /// <summary>Destroys <paramref name="task"/> via the two-phase deadlock-free stop and reclaim sequence with optional generation check.</summary>
         /// <param name="task">Task control block to tear down.</param>
-        internal static void DestroyTask(TaskControlBlock* task)
+        /// <param name="expectedGeneration">Expected task object generation, or 0 to match the current instance.</param>
+        internal static void DestroyTask(TaskControlBlock* task, uint expectedGeneration = 0u)
         {
             FaultRecord empty = default;
-            StopOrFreezeTask(task, freeze: false, faultFrame: null, faultingThreadId: 0u, in empty);
+            StopOrFreezeTask(task, expectedGeneration, freeze: false, faultFrame: null, faultingThreadId: 0u, in empty);
         }
 
         /// <summary>Executes unified two-phase multicore task freeze or teardown without ever spinning on remote CPUs under <see cref="TaskLock"/>.</summary>
         /// <param name="task">Target task control block.</param>
+        /// <param name="expectedGeneration">Expected task object generation preventing ABA reuse races, or 0 to skip check.</param>
         /// <param name="freeze">True to freeze all threads and preserve inspection state, or false to stop and reclaim all resources.</param>
         /// <param name="faultFrame">Optional faulting thread <see cref="TrapFrame"/> saved when freezing.</param>
         /// <param name="faultingThreadId">Optional one-based identifier of the faulting thread to notify waiters.</param>
         /// <param name="faultRecord">Optional fault record published to the supervisor fault channel.</param>
         internal static void StopOrFreezeTask(
             TaskControlBlock* task,
+            uint expectedGeneration,
             bool freeze,
             TrapFrame* faultFrame,
             uint faultingThreadId,
@@ -587,9 +590,14 @@ namespace Basalt.Kernel.Tasks
             uint taskId;
             uint taskGen;
             uint faultEpId;
+            uint frozenThreadCount = 0;
             ulong remoteActive;
             FaultRecord localFault = faultRecord;
             ulong localBit = CpuLocal.IsInitialized ? (1UL << (int)CpuLocal.Current()->CpuId) : 0UL;
+
+            uint* childIds = stackalloc uint[MaxTasks];
+            uint* childGens = stackalloc uint[MaxTasks];
+            int childCount = 0;
 
             fixed (TicketSpinLock* tlk = &TaskLock)
             {
@@ -598,6 +606,11 @@ namespace Basalt.Kernel.Tasks
                 if (task->State == TaskState.Free ||
                     task->State == TaskState.Stopping ||
                     task->State == TaskState.Killed)
+                {
+                    IrqSpinLock.Release(tlk, tok);
+                    return;
+                }
+                if (expectedGeneration != 0u && task->ObjectGeneration != expectedGeneration)
                 {
                     IrqSpinLock.Release(tlk, tok);
                     return;
@@ -665,11 +678,18 @@ namespace Basalt.Kernel.Tasks
                 {
                     if (freeze)
                     {
-                        ThreadManager.FreezeTaskThreadsLocked(taskId);
+                        frozenThreadCount = ThreadManager.FreezeTaskThreadsLocked(taskId);
+                        fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+                        {
+                            SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                            IommuDomainStore.RevokeTaskDmaOnFreezeLocked(taskId);
+                            IrqSpinLock.Release(vlk, vTok);
+                        }
+                        ChannelStore.WakeSatisfiedWaitersLocked(CpuNative.Rdtsc());
                     }
                     else if (task->State == TaskState.Stopping)
                     {
-                        DestroyTaskReclaimLocked(task);
+                        DestroyTaskReclaimLocked(task, childIds, childGens, ref childCount);
                     }
                 }
 
@@ -678,22 +698,55 @@ namespace Basalt.Kernel.Tasks
 
             if (faultEpId != 0 && localFault.FaultingTask != 0)
             {
-                ChannelStore.PostFaultRecord(faultEpId, in localFault, CpuNative.Rdtsc());
+                ChannelStore.PostFaultRecord(
+                    faultEpId,
+                    in localFault,
+                    freeze ? faultFrame : null,
+                    faultingThreadId,
+                    frozenThreadCount,
+                    CpuNative.Rdtsc());
             }
             if (faultingThreadId != 0)
             {
                 ChannelStore.NotifyThreadExited(faultingThreadId, CpuNative.Rdtsc());
             }
+
+            for (int i = 0; i < childCount; i++)
+            {
+                TaskControlBlock* child = GetTaskById(childIds[i]);
+                if (child != null && child->State != TaskState.Free && child->ObjectGeneration == childGens[i])
+                {
+                    DestroyTask(child, childGens[i]);
+                }
+            }
         }
 
         /// <summary>Reclaims all threads, VMOs, handles, page tables, and private frames for a quiescent task while holding <see cref="TaskLock"/>.</summary>
         /// <param name="task">Quiescent task control block with zero remote active cores.</param>
-        private static void DestroyTaskReclaimLocked(TaskControlBlock* task)
+        /// <param name="childIds">Output worklist receiving one-based IDs of owned child tasks to stop after releasing locks.</param>
+        /// <param name="childGens">Output worklist receiving expected object generations of owned child tasks.</param>
+        /// <param name="childCount">Running count of queued child tasks.</param>
+        private static void DestroyTaskReclaimLocked(TaskControlBlock* task, uint* childIds, uint* childGens, ref int childCount)
         {
             uint id = task->TaskId;
             task->State = TaskState.Killed;
 
             ThreadManager.DestroyTaskThreadsLocked(id);
+
+            CapabilitySlot* slots = (CapabilitySlot*)task->HandleSlots;
+            for (uint s = 0; s < MaxHandlesPerTask; s++)
+            {
+                if (slots[s].Kind == ObjectKind.Task &&
+                    (slots[s].Rights & RightsMask.Manage) != 0 &&
+                    slots[s].ObjectId != 0 &&
+                    slots[s].ObjectId != id &&
+                    childCount < MaxTasks)
+                {
+                    childIds[childCount] = slots[s].ObjectId;
+                    childGens[childCount] = slots[s].TargetGeneration;
+                    childCount++;
+                }
+            }
 
             fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
             {
@@ -701,17 +754,19 @@ namespace Basalt.Kernel.Tasks
                 IommuDomainStore.OnTaskDestroyedLocked(id);
                 VmoStore.DestroyOwnedByTaskLocked(id);
                 VmoStore.RemoveTaskReferencesLocked(id);
+
+                for (uint s = 0; s < MaxHandlesPerTask; s++)
+                {
+                    if (slots[s].Kind != ObjectKind.None)
+                    {
+                        InvalidateHandleSlotLocked(task, s);
+                    }
+                }
+
                 IrqSpinLock.Release(vlk, vTok);
             }
 
-            CapabilitySlot* slots = (CapabilitySlot*)task->HandleSlots;
-            for (uint s = 0; s < MaxHandlesPerTask; s++)
-            {
-                if (slots[s].Kind != ObjectKind.None)
-                {
-                    InvalidateHandleSlotLocked(task, s);
-                }
-            }
+            ChannelStore.WakeSatisfiedWaitersLocked(CpuNative.Rdtsc());
 
             if (task->Pml4Physical != 0)
             {

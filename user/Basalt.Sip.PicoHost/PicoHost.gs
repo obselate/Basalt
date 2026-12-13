@@ -343,10 +343,33 @@ public shared class PicoHostProgram {
 
         let _ = EnterGuest(GetAdvBadRspGuestAddr(), advRsp, TrapFrameVaddr)
 
-        let t0 = ReadTsc()
         let _ = EnterGuest(GetBounceGuestAddr(), advRsp, TrapFrameVaddr)
-        let t1 = ReadTsc()
-        let avgCycles = (t1 - t0) / 1000UL
+        let sampleBase = coordVaddr + 0x200UL
+        var pass uint64 = 0UL
+        while pass < 7UL {
+            let t0 = ReadTsc()
+            let _ = EnterGuest(GetBounceGuestAddr(), advRsp, TrapFrameVaddr)
+            let t1 = ReadTsc()
+            SipAbi.WriteU64(sampleBase + (pass * 8UL), (t1 - t0) / 1000UL)
+            pass = pass + 1UL
+        }
+
+        var si uint64 = 1UL
+        while si < 7UL {
+            let key = SipAbi.ReadU64(sampleBase + (si * 8UL))
+            var sj = si
+            while sj > 0UL {
+                let prev = SipAbi.ReadU64(sampleBase + ((sj - 1UL) * 8UL))
+                if prev <= key {
+                    break
+                }
+                SipAbi.WriteU64(sampleBase + (sj * 8UL), prev)
+                sj = sj - 1UL
+            }
+            SipAbi.WriteU64(sampleBase + (sj * 8UL), key)
+            si = si + 1UL
+        }
+        let avgCycles = SipAbi.ReadU64(sampleBase + 0x18UL)
 
         SipAbi.WriteU64(coordVaddr + 0x50UL, badRejected)
         SipAbi.WriteU64(

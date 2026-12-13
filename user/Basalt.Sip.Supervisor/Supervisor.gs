@@ -31,6 +31,15 @@ public shared class SupervisorProgram {
         } else {
             RespawnHealthyMode
         }
+        let role = SipAbi.ReadU64(coordVaddr + 0x68UL)
+        if role == 1UL {
+            RunChaosDmaRestartLoop(coordVaddr, ctrlEp, respawnEntry, targetRounds, spawnMode)
+            return
+        }
+        if role == 2UL {
+            RunFreezeOnFaultForwarder(coordVaddr, faultRingVaddr, faultEp, ctrlEp)
+            return
+        }
 
         SipAbi.WriteU64(coordVaddr + 0x20UL, 1UL)
         SipAbi.MemoryFence()
@@ -120,6 +129,150 @@ public shared class SupervisorProgram {
             SipAbi.MemoryFence()
         }
 
+        SipAbi.WriteU64(coordVaddr + 0x50UL, 1UL)
+        SipAbi.MemoryFence()
+    }
+
+    /// Runs Stage 6 Gate 2 continuous chaos restart supervision over targetRounds mid-DMA NVMe driver cycles.
+    /// @param coordVaddr Virtual base address of the supervisor coordination VMO.
+    /// @param ctrlEp Control channel endpoint exchanging replacement Task handles with the host harness.
+    /// @param respawnEntry Entry instruction pointer of NvmeDriver.gs.
+    /// @param targetRounds Total restart cycles to complete (1,000 in Stage 6).
+    /// @param spawnMode Execution mode selector passed to NvmeDriver.gs (Mode 4).
+    private func RunChaosDmaRestartLoop(
+        coordVaddr uint64,
+        ctrlEp uint64,
+        respawnEntry uint64,
+        targetRounds uint64,
+        spawnMode uint64
+    ) void {
+        let inspectorEp = SipAbi.ReadU64(coordVaddr + 0x70UL)
+        SipAbi.WriteU64(coordVaddr + 0x20UL, 1UL)
+        SipAbi.MemoryFence()
+
+        var round uint64 = 0UL
+        while round < targetRounds {
+            var waitIdx uint64 = 0UL
+            var taskCap uint64 = 0UL
+            var recvSt = SipAbi.HandleTransferRecv(ctrlEp, out taskCap)
+            while recvSt == -9L {
+                let wSt = SipAbi.WaitSetWait(0UL, ctrlEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+                if wSt != 0L {
+                    SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0101UL)
+                    return
+                }
+                recvSt = SipAbi.HandleTransferRecv(ctrlEp, out taskCap)
+            }
+            if recvSt != 0L || taskCap == 0UL {
+                SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0102UL)
+                return
+            }
+
+            var thCap uint64 = 0UL
+            let spSt = SipAbi.ThreadSpawn(taskCap, respawnEntry, 0UL, spawnMode, out thCap)
+            if spSt != 0L || thCap == 0UL {
+                SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0103UL)
+                return
+            }
+            let _ = SipAbi.CapRevoke(thCap, 0UL)
+
+            var slotTok uint64 = 0UL
+            let sendSt = SipAbi.HandleTransferSend(inspectorEp, taskCap, out slotTok)
+            if sendSt != 0L {
+                SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0104UL)
+                return
+            }
+
+            let ackSt = SipAbi.WaitSetWait(0UL, inspectorEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+            if ackSt != 0L {
+                SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0105UL)
+                return
+            }
+
+            round = round + 1UL
+            SipAbi.WriteU64(coordVaddr + 0x58UL, round)
+            SipAbi.MemoryFence()
+
+            let sigSt = SipAbi.RingSignal(ctrlEp)
+            if sigSt != 0L {
+                SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0106UL)
+                return
+            }
+        }
+
+        SipAbi.WriteU64(coordVaddr + 0x50UL, 1UL)
+        SipAbi.MemoryFence()
+    }
+
+    /// Runs Stage 6 Gate 3 FreezeOnFault supervision, forwarding frozen task capabilities to the Ring-3 inspector SIP.
+    /// @param coordVaddr Virtual base address of the supervisor coordination VMO.
+    /// @param faultRingVaddr Virtual base address of the fault channel ring VMO.
+    /// @param faultEp Fault channel endpoint receiving FaultRecords from Ring 0.
+    /// @param ctrlEp Control channel endpoint supplying the frozen target Task capability.
+    private func RunFreezeOnFaultForwarder(
+        coordVaddr uint64,
+        faultRingVaddr uint64,
+        faultEp uint64,
+        ctrlEp uint64
+    ) void {
+        let inspectorEp = SipAbi.ReadU64(coordVaddr + 0x70UL)
+        SipAbi.WriteU64(coordVaddr + 0x20UL, 1UL)
+        SipAbi.MemoryFence()
+
+        var waitIdx uint64 = 0UL
+        if SipAbi.WaitSetWait(0UL, faultEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx) != 0L {
+            SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0201UL)
+            return
+        }
+
+        let faultSlot = faultRingVaddr + 0x40UL
+        let faultTask = SipAbi.ReadU64(faultSlot + 0x00UL)
+        let faultKind = uint64(SipAbi.ReadU32(faultSlot + 0x08UL))
+        let faultAddr = SipAbi.ReadU64(faultSlot + 0x18UL)
+        let frozenToken = SipAbi.ReadU64(faultSlot + 0x20UL)
+        if frozenToken == 0UL {
+            SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0202UL)
+            return
+        }
+
+        SipAbi.WriteU64(coordVaddr + 0x28UL, faultTask)
+        SipAbi.WriteU64(coordVaddr + 0x30UL, faultKind)
+        SipAbi.WriteU64(coordVaddr + 0x38UL, faultAddr)
+        SipAbi.WriteU64(coordVaddr + 0x40UL, frozenToken)
+        SipAbi.WriteU64(coordVaddr + 0x48UL, 1UL)
+        SipAbi.MemoryFence()
+
+        if SipAbi.RingSignal(ctrlEp) != 0L {
+            SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0203UL)
+            return
+        }
+
+        var frozenTaskCap uint64 = 0UL
+        var recvSt = SipAbi.HandleTransferRecv(ctrlEp, out frozenTaskCap)
+        while recvSt == -9L {
+            if SipAbi.WaitSetWait(0UL, ctrlEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx) != 0L {
+                SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0204UL)
+                return
+            }
+            recvSt = SipAbi.HandleTransferRecv(ctrlEp, out frozenTaskCap)
+        }
+        if recvSt != 0L || frozenTaskCap == 0UL {
+            SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0205UL)
+            return
+        }
+
+        var slotTok uint64 = 0UL
+        if SipAbi.HandleTransferSend(inspectorEp, frozenTaskCap, out slotTok) != 0L {
+            SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0206UL)
+            return
+        }
+
+        if SipAbi.WaitSetWait(0UL, inspectorEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx) != 0L {
+            SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0207UL)
+            return
+        }
+
+        SipAbi.WriteU64(coordVaddr + 0x58UL, 1UL)
         SipAbi.WriteU64(coordVaddr + 0x50UL, 1UL)
         SipAbi.MemoryFence()
     }

@@ -29,6 +29,9 @@ public shared class NvmeDriverProgram {
     /// Byte size of the NVMe queue and data VMOs (four 4 KiB pages each).
     public const BufferVmoBytes uint64 = 16384UL
 
+    /// Byte size of the multi-queue NVMe queue and data VMOs used in Stage 6 Mode 4 (six 4 KiB pages each).
+    public const MultiQueueVmoBytes uint64 = 24576UL
+
     /// Execution mode running Identify, 8-sector Write and Read DMA, and derived-VMO revocation.
     public const ModeIdentifyAndRw uint64 = 1UL
 
@@ -37,6 +40,9 @@ public shared class NvmeDriverProgram {
 
     /// Execution mode run after supervisor respawn to verify persisted 8-sector readback integrity.
     public const ModeRespawnReadback uint64 = 3UL
+
+    /// Execution mode running continuous 2-queue NVMe DMA until force-killed mid-DMA in Stage 6.
+    public const ModeContinuousMultiQueueDma uint64 = 4UL
 
     /// Number of entries in each NVMe Submission and Completion Queue.
     private const QueueDepth uint32 = 16U
@@ -61,6 +67,11 @@ public shared class NvmeDriverProgram {
         let doneEp = SipAbi.ReadU64(baseAddr + 0x08UL)
         let seed = SipAbi.ReadU64(baseAddr + 0x10UL)
         let rogueIova = SipAbi.ReadU64(baseAddr + 0x18UL)
+
+        if mode == ModeContinuousMultiQueueDma {
+            RunContinuousMultiQueueDma(baseAddr, devCap, doneEp, seed, rogueIova)
+            return
+        }
 
         var barVirt uint64 = 0UL
         if SipAbi.MmioMapBar(devCap, 0UL, Bar0Base, out barVirt) != 0L {
@@ -329,6 +340,410 @@ public shared class NvmeDriverProgram {
         if mode == ModeIdentifyAndRw && doneEp != 0UL {
             var releaseIdx uint64 = 0UL
             SipAbi.WaitSetWait(0UL, doneEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out releaseIdx)
+        }
+    }
+
+    /// Brings up Admin plus two hardware I/O queues (QID 1 and QID 2), verifies multi-queue DMA, and saturates both queues until force-killed.
+    /// @param baseAddr Coordination VMO virtual base address.
+    /// @param devCap Exclusive NVMe DeviceCap capability handle.
+    /// @param doneEp Optional completion channel endpoint handle.
+    /// @param seed Deterministic run seed.
+    /// @param cycleId One-based chaos restart cycle identifier.
+    private func RunContinuousMultiQueueDma(
+        baseAddr uint64,
+        devCap uint64,
+        doneEp uint64,
+        seed uint64,
+        cycleId uint64
+    ) void {
+        var barVirt uint64 = 0UL
+        if SipAbi.MmioMapBar(devCap, 0UL, Bar0Base, out barVirt) != 0L {
+            FailAndSignal(baseAddr, doneEp, 0xDEAD0401UL)
+            return
+        }
+
+        let ccCur = SipAbi.ReadU32(barVirt + 0x14UL)
+        if (ccCur & 1U) != 0U {
+            SipAbi.WriteU32(barVirt + 0x14UL, ccCur & 0xFFFFFFFEU)
+            if !WaitControllerReady(barVirt, false) {
+                FailAndSignal(baseAddr, doneEp, 0xDEAD0402UL)
+                return
+            }
+        }
+
+        var queueVmo uint64 = 0UL
+        var dataVmo uint64 = 0UL
+        var mappedQueue uint64 = 0UL
+        var mappedData uint64 = 0UL
+        if SipAbi.VmoCreate(MultiQueueVmoBytes, out queueVmo) != 0L || SipAbi.VmoCreate(
+            MultiQueueVmoBytes,
+            out dataVmo
+        ) != 0L {
+            FailAndSignal(baseAddr, doneEp, 0xDEAD0403UL)
+            return
+        }
+        if SipAbi.VmoMap(
+            0UL,
+            queueVmo,
+            QueueVaddr,
+            0UL,
+            MultiQueueVmoBytes,
+            SipAbi.ProtReadWrite,
+            out mappedQueue
+        ) != 0L ||
+            SipAbi.VmoMap(
+            0UL,
+            dataVmo,
+            DataVaddr,
+            0UL,
+            MultiQueueVmoBytes,
+            SipAbi.ProtReadWrite,
+            out mappedData
+        ) != 0L {
+            FailAndSignal(baseAddr, doneEp, 0xDEAD0404UL)
+            return
+        }
+        if SipAbi.IommuBindVmo(devCap, queueVmo, QueueIova, SipAbi.DmaReadWrite) != 0L || SipAbi.IommuBindVmo(
+            devCap,
+            dataVmo,
+            DataIova,
+            SipAbi.DmaReadWrite
+        ) != 0L {
+            FailAndSignal(baseAddr, doneEp, 0xDEAD0405UL)
+            return
+        }
+
+        var adminIrq uint64 = 0UL
+        var ioIrq1 uint64 = 0UL
+        var ioIrq2 uint64 = 0UL
+        if SipAbi.IrqBindEvent(devCap, 0UL, out adminIrq) != 0L || SipAbi.IrqBindEvent(devCap, 1UL, out ioIrq1) != 0L ||
+            SipAbi.IrqBindEvent(devCap, 2UL, out ioIrq2) != 0L {
+            FailAndSignal(baseAddr, doneEp, 0xDEAD0406UL)
+            return
+        }
+
+        let capReg = SipAbi.ReadU64(barVirt + 0x00UL)
+        let dstrd = int32((capReg >> 32) & 0xFUL)
+        let dstrdBytes = 4UL << dstrd
+
+        SipAbi.WriteU32(barVirt + 0x24UL, 0x000F000FU)
+        SipAbi.WriteU32(barVirt + 0x28UL, uint32(QueueIova & 0xFFFFFFFFUL))
+        SipAbi.WriteU32(barVirt + 0x2CUL, uint32(QueueIova >> 32))
+        let acqIova = QueueIova + 0x1000UL
+        SipAbi.WriteU32(barVirt + 0x30UL, uint32(acqIova & 0xFFFFFFFFUL))
+        SipAbi.WriteU32(barVirt + 0x34UL, uint32(acqIova >> 32))
+        SipAbi.MemoryFence()
+
+        SipAbi.WriteU32(barVirt + 0x14UL, 0x00460001U)
+        if !WaitControllerReady(barVirt, true) {
+            FailAndSignal(baseAddr, doneEp, 0xDEAD0407UL)
+            return
+        }
+
+        var adminSqTail uint32 = 0U
+        var adminCqHead uint32 = 0U
+        var adminPhase uint32 = 1U
+        var adminIrqCount uint64 = 0UL
+        var nextCid uint32 = 1U
+
+        if !SubmitAndAwait(
+            barVirt,
+            dstrdBytes,
+            0UL,
+            QueueVaddr + 0x0000UL,
+            QueueVaddr + 0x1000UL,
+            adminIrq,
+            0x05U,
+            nextCid,
+            0U,
+            QueueIova + 0x3000UL,
+            0x000F0001U,
+            0x00010003U,
+            0U,
+            ref adminSqTail,
+            ref adminCqHead,
+            ref adminPhase,
+            ref adminIrqCount
+        ) {
+            FailAndSignal(baseAddr, doneEp, 0xDEAD0408UL)
+            return
+        }
+        nextCid = nextCid + 1U
+
+        if !SubmitAndAwait(
+            barVirt,
+            dstrdBytes,
+            0UL,
+            QueueVaddr + 0x0000UL,
+            QueueVaddr + 0x1000UL,
+            adminIrq,
+            0x01U,
+            nextCid,
+            0U,
+            QueueIova + 0x2000UL,
+            0x000F0001U,
+            0x00010001U,
+            0U,
+            ref adminSqTail,
+            ref adminCqHead,
+            ref adminPhase,
+            ref adminIrqCount
+        ) {
+            FailAndSignal(baseAddr, doneEp, 0xDEAD0409UL)
+            return
+        }
+        nextCid = nextCid + 1U
+
+        if !SubmitAndAwait(
+            barVirt,
+            dstrdBytes,
+            0UL,
+            QueueVaddr + 0x0000UL,
+            QueueVaddr + 0x1000UL,
+            adminIrq,
+            0x05U,
+            nextCid,
+            0U,
+            QueueIova + 0x5000UL,
+            0x000F0002U,
+            0x00020003U,
+            0U,
+            ref adminSqTail,
+            ref adminCqHead,
+            ref adminPhase,
+            ref adminIrqCount
+        ) {
+            FailAndSignal(baseAddr, doneEp, 0xDEAD040AUL)
+            return
+        }
+        nextCid = nextCid + 1U
+
+        if !SubmitAndAwait(
+            barVirt,
+            dstrdBytes,
+            0UL,
+            QueueVaddr + 0x0000UL,
+            QueueVaddr + 0x1000UL,
+            adminIrq,
+            0x01U,
+            nextCid,
+            0U,
+            QueueIova + 0x4000UL,
+            0x000F0002U,
+            0x00020001U,
+            0U,
+            ref adminSqTail,
+            ref adminCqHead,
+            ref adminPhase,
+            ref adminIrqCount
+        ) {
+            FailAndSignal(baseAddr, doneEp, 0xDEAD040BUL)
+            return
+        }
+        nextCid = nextCid + 1U
+
+        var io1SqTail uint32 = 0U
+        var io1CqHead uint32 = 0U
+        var io1Phase uint32 = 1U
+        var io1Irqs uint64 = 0UL
+
+        var io2SqTail uint32 = 0U
+        var io2CqHead uint32 = 0U
+        var io2Phase uint32 = 1U
+        var io2Irqs uint64 = 0UL
+
+        let seedQ1 = seed ^ (cycleId * 0x9E3779B97F4A7C15UL)
+        let seedQ2 = seed ^ ((cycleId + 0x10000UL) * 0x517CC1B727220A95UL)
+        FillPattern(DataVaddr + 0x0000UL, seedQ1)
+        FillPattern(DataVaddr + 0x2000UL, seedQ2)
+
+        if (cycleId & 63UL) == 1UL {
+            if !SubmitAndAwait(
+                barVirt,
+                dstrdBytes,
+                1UL,
+                QueueVaddr + 0x2000UL,
+                QueueVaddr + 0x3000UL,
+                ioIrq1,
+                0x01U,
+                nextCid,
+                1U,
+                DataIova + 0x0000UL,
+                16U,
+                0U,
+                7U,
+                ref io1SqTail,
+                ref io1CqHead,
+                ref io1Phase,
+                ref io1Irqs
+            ) {
+                FailAndSignal(baseAddr, doneEp, 0xDEAD040CUL)
+                return
+            }
+            nextCid = nextCid + 1U
+
+            if !SubmitAndAwait(
+                barVirt,
+                dstrdBytes,
+                2UL,
+                QueueVaddr + 0x4000UL,
+                QueueVaddr + 0x5000UL,
+                ioIrq2,
+                0x01U,
+                nextCid,
+                1U,
+                DataIova + 0x2000UL,
+                24U,
+                0U,
+                7U,
+                ref io2SqTail,
+                ref io2CqHead,
+                ref io2Phase,
+                ref io2Irqs
+            ) {
+                FailAndSignal(baseAddr, doneEp, 0xDEAD040DUL)
+                return
+            }
+            nextCid = nextCid + 1U
+
+            ZeroPage(DataVaddr + 0x1000UL)
+            ZeroPage(DataVaddr + 0x3000UL)
+            if !SubmitAndAwait(
+                barVirt,
+                dstrdBytes,
+                1UL,
+                QueueVaddr + 0x2000UL,
+                QueueVaddr + 0x3000UL,
+                ioIrq1,
+                0x02U,
+                nextCid,
+                1U,
+                DataIova + 0x1000UL,
+                16U,
+                0U,
+                7U,
+                ref io1SqTail,
+                ref io1CqHead,
+                ref io1Phase,
+                ref io1Irqs
+            ) ||
+                !VerifyPattern(DataVaddr + 0x1000UL, seedQ1) {
+                FailAndSignal(baseAddr, doneEp, 0xDEAD040EUL)
+                return
+            }
+            nextCid = nextCid + 1U
+
+            if !SubmitAndAwait(
+                barVirt,
+                dstrdBytes,
+                2UL,
+                QueueVaddr + 0x4000UL,
+                QueueVaddr + 0x5000UL,
+                ioIrq2,
+                0x02U,
+                nextCid,
+                1U,
+                DataIova + 0x3000UL,
+                24U,
+                0U,
+                7U,
+                ref io2SqTail,
+                ref io2CqHead,
+                ref io2Phase,
+                ref io2Irqs
+            ) ||
+                !VerifyPattern(DataVaddr + 0x3000UL, seedQ2) {
+                FailAndSignal(baseAddr, doneEp, 0xDEAD040FUL)
+                return
+            }
+            nextCid = nextCid + 1U
+        }
+
+        let sq1Db = barVirt + 0x1000UL + (2UL * dstrdBytes)
+        let cq1Db = barVirt + 0x1000UL + (3UL * dstrdBytes)
+        let sq2Db = barVirt + 0x1000UL + (4UL * dstrdBytes)
+        let cq2Db = barVirt + 0x1000UL + (5UL * dstrdBytes)
+
+        var signaled uint64 = 0UL
+        var inFlight1 uint32 = 0U
+        var inFlight2 uint32 = 0U
+        while true {
+            while inFlight1 < 4U {
+                let op1 = if (nextCid & 1U) == 0U {
+                    0x01U
+                } else {
+                    0x02U
+                }
+                let prp1 = if op1 == 0x01U {
+                    DataIova + 0x0000UL
+                } else {
+                    DataIova + 0x1000UL
+                }
+                WriteSqe(QueueVaddr + 0x2000UL, io1SqTail, op1, nextCid, 1U, prp1, 16U, 0U, 7U)
+                io1SqTail = (io1SqTail + 1U) & (QueueDepth - 1U)
+                nextCid = nextCid + 1U
+                inFlight1 = inFlight1 + 1U
+            }
+            while inFlight2 < 4U {
+                let op2 = if (nextCid & 1U) == 0U {
+                    0x01U
+                } else {
+                    0x02U
+                }
+                let prp2 = if op2 == 0x01U {
+                    DataIova + 0x2000UL
+                } else {
+                    DataIova + 0x3000UL
+                }
+                WriteSqe(QueueVaddr + 0x4000UL, io2SqTail, op2, nextCid, 1U, prp2, 24U, 0U, 7U)
+                io2SqTail = (io2SqTail + 1U) & (QueueDepth - 1U)
+                nextCid = nextCid + 1U
+                inFlight2 = inFlight2 + 1U
+            }
+            SipAbi.MemoryFence()
+            SipAbi.WriteU32(sq1Db, io1SqTail)
+            SipAbi.WriteU32(sq2Db, io2SqTail)
+
+            if signaled == 0UL {
+                signaled = 1UL
+                SipAbi.WriteU64(baseAddr + 0x58UL, cycleId)
+                SipAbi.WriteU64(baseAddr + 0x20UL, 1UL)
+                SipAbi.MemoryFence()
+                if doneEp != 0UL {
+                    let _ = SipAbi.RingSignal(doneEp)
+                }
+            }
+
+            let cqe1 = QueueVaddr + 0x3000UL + (uint64(io1CqHead) * 16UL)
+            if ((SipAbi.ReadU32(cqe1 + 0x0CUL) >> 16) & 1U) == io1Phase {
+                let nh1 = io1CqHead + 1U
+                if nh1 >= QueueDepth {
+                    io1CqHead = 0U
+                    io1Phase = io1Phase ^ 1U
+                } else {
+                    io1CqHead = nh1
+                }
+                if inFlight1 > 0U {
+                    inFlight1 = inFlight1 - 1U
+                }
+                SipAbi.WriteU32(cq1Db, io1CqHead)
+            }
+
+            let cqe2 = QueueVaddr + 0x5000UL + (uint64(io2CqHead) * 16UL)
+            if ((SipAbi.ReadU32(cqe2 + 0x0CUL) >> 16) & 1U) == io2Phase {
+                let nh2 = io2CqHead + 1U
+                if nh2 >= QueueDepth {
+                    io2CqHead = 0U
+                    io2Phase = io2Phase ^ 1U
+                } else {
+                    io2CqHead = nh2
+                }
+                if inFlight2 > 0U {
+                    inFlight2 = inFlight2 - 1U
+                }
+                SipAbi.WriteU32(cq2Db, io2CqHead)
+            }
+            SipAbi.SpinPause()
         }
     }
 

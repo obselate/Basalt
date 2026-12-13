@@ -37,6 +37,12 @@ namespace Basalt.Kernel.Uefi
         /// <summary>BSS staging buffer for \EFI\BASALT\GUESTPE.EXE.</summary>
         internal static SipBootBlob64KiB GuestPeBlob;
 
+        /// <summary>BSS staging buffer for \EFI\BASALT\ABIFUZZ.EXE.</summary>
+        internal static SipBootBlob64KiB AbiFuzzerBlob;
+
+        /// <summary>BSS staging buffer for \EFI\BASALT\CHAOS.EXE.</summary>
+        internal static SipBootBlob64KiB ChaosInspectorBlob;
+
         /// <summary>Valid byte length of <see cref="SupervisorBlob"/>, or 0 if not present.</summary>
         internal static nuint SupervisorLength;
 
@@ -55,6 +61,12 @@ namespace Basalt.Kernel.Uefi
         /// <summary>Valid byte length of <see cref="GuestPeBlob"/>, or 0 if not present.</summary>
         internal static nuint GuestPeLength;
 
+        /// <summary>Valid byte length of <see cref="AbiFuzzerBlob"/>, or 0 if not present.</summary>
+        internal static nuint AbiFuzzerLength;
+
+        /// <summary>Valid byte length of <see cref="ChaosInspectorBlob"/>, or 0 if not present.</summary>
+        internal static nuint ChaosInspectorLength;
+
         /// <summary>Reads all staged SIP and Stage 4 guest binaries from \EFI\BASALT\ on the boot volume before ExitBootServices.</summary>
         /// <param name="imageHandle">UEFI image handle passed to EfiMain.</param>
         /// <param name="systemTable">UEFI system table passed to EfiMain.</param>
@@ -66,6 +78,8 @@ namespace Basalt.Kernel.Uefi
             NvmeDriverLength = 0;
             GuestElfLength = 0;
             GuestPeLength = 0;
+            AbiFuzzerLength = 0;
+            ChaosInspectorLength = 0;
             if (imageHandle == null || systemTable == null || systemTable->BootServices == null)
             {
                 return;
@@ -121,6 +135,14 @@ namespace Basalt.Kernel.Uefi
             fixed (SipBootBlob64KiB* peBlob = &GuestPeBlob)
             {
                 GuestPeLength = ReadFileIntoBuffer(rootDir, "\\EFI\\BASALT\\GUESTPE.EXE", peBlob->Bytes, MaxSipBytes);
+            }
+            fixed (SipBootBlob64KiB* fuzzBlob = &AbiFuzzerBlob)
+            {
+                AbiFuzzerLength = ReadFileIntoBuffer(rootDir, "\\EFI\\BASALT\\ABIFUZZ.EXE", fuzzBlob->Bytes, MaxSipBytes);
+            }
+            fixed (SipBootBlob64KiB* chaosBlob = &ChaosInspectorBlob)
+            {
+                ChaosInspectorLength = ReadFileIntoBuffer(rootDir, "\\EFI\\BASALT\\CHAOS.EXE", chaosBlob->Bytes, MaxSipBytes);
             }
 
             rootDir->Close(rootDir);

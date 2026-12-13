@@ -33,13 +33,14 @@ namespace Basalt.Verify
             CheckWarningsAsErrorsEverywhere(repoRoot, errors);
             CheckSipInvariants(repoRoot, errors);
             CheckIommuHardwareInvariants(repoRoot, errors);
+            CheckAbi03FifteenCallFreeze(repoRoot, errors);
 
             if (errors.Count > 0)
             {
                 throw new InvalidOperationException($"Engineering invariant audit failed ({errors.Count} issues):\n" + string.Join("\n", errors.Take(25)));
             }
 
-            Console.WriteLine("[VERIFY] Engineering invariant code audit ok (MEM-01, MEM-03, SMP-01, SMP-02, SCHED-01, SCHED-02, SCHED-03, SIP-02, HW-01, HW-02, VER-01, VER-02)");
+            Console.WriteLine("[VERIFY] Engineering invariant code audit ok (MEM-01, MEM-03, SMP-01, SMP-02, SCHED-01, SCHED-02, SCHED-03, SIP-02, HW-01, HW-02, ABI-03, VER-01, VER-02)");
         }
 
         /// <summary>Enforces VER-02 requiring host tools to live in structured modular project folders rather than loose tools/*.cs scripts.</summary>
@@ -410,6 +411,46 @@ namespace Basalt.Verify
             if (!File.Exists(vmoStore) || !File.ReadAllText(vmoStore).Contains("IommuDomainStore.UnbindVmoDmaLocked", StringComparison.Ordinal))
             {
                 errors.Add("[HW-01] VmoStore.cs must synchronously unbind IOMMU DMA mappings via IommuDomainStore.UnbindVmoDmaLocked before frame release");
+            }
+        }
+
+        /// <summary>Enforces ABI-03 freezing the Ring-0 syscall surface to exactly Calls 0..14 with zero 16th syscall.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="errors">Error accumulator list.</param>
+        private static void CheckAbi03FifteenCallFreeze(string repoRoot, List<string> errors)
+        {
+            string dispatcherPath = Path.Combine(repoRoot, "src", "Basalt.Kernel", "Tasks", "SyscallDispatcher.cs");
+            if (!File.Exists(dispatcherPath))
+            {
+                errors.Add("[ABI-03] Missing src/Basalt.Kernel/Tasks/SyscallDispatcher.cs");
+                return;
+            }
+
+            string text = File.ReadAllText(dispatcherPath);
+            if (!text.Contains("frame->CallId == 8UL", StringComparison.Ordinal) ||
+                !text.Contains("frame->CallId == 9UL", StringComparison.Ordinal))
+            {
+                errors.Add("[ABI-03] SyscallDispatcher.cs must handle Calls 8 and 9 explicitly");
+            }
+
+            var seen = new HashSet<int>();
+            foreach (Match m in Regex.Matches(text, @"\bcase\s+(\d+)\s*:"))
+            {
+                int callNum = int.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+                if (callNum > 14)
+                {
+                    errors.Add($"[ABI-03] SyscallDispatcher.cs defines forbidden syscall case {callNum} beyond frozen 15-call surface (0..14)");
+                }
+                seen.Add(callNum);
+            }
+
+            int[] expectedSwitchCases = [0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14];
+            foreach (int req in expectedSwitchCases)
+            {
+                if (!seen.Contains(req))
+                {
+                    errors.Add($"[ABI-03] SyscallDispatcher.cs missing frozen syscall case {req}");
+                }
             }
         }
     }

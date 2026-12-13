@@ -45,6 +45,8 @@ namespace Basalt.Kernel.Tasks
             }
 
             TaskControlBlock* taskToStop = null;
+            uint taskToStopGen = 0u;
+            bool needWake = false;
             KernelStatus status;
 
             fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
@@ -72,12 +74,14 @@ namespace Basalt.Kernel.Tasks
                         case ObjectKind.Thread:
                         case ObjectKind.IrqEvent:
                             TaskManager.InvalidateHandleSlotLocked(caller, slotIdx);
+                            needWake = true;
                             status = KernelStatus.Ok;
                             break;
 
                         case ObjectKind.DeviceCap:
                             IommuDomainStore.OnDeviceCapClosedLocked(caller, slot->ObjectId, slot->TargetGeneration);
                             TaskManager.ClearSlotForLinearMoveLocked(caller, slotIdx);
+                            needWake = true;
                             status = KernelStatus.Ok;
                             break;
 
@@ -103,6 +107,7 @@ namespace Basalt.Kernel.Tasks
                                 break;
                             }
                             taskToStop = targetTask;
+                            taskToStopGen = expectedGen;
                             status = KernelStatus.Ok;
                             break;
 
@@ -113,12 +118,16 @@ namespace Basalt.Kernel.Tasks
                 }
 
                 IrqSpinLock.Release(vlk, vTok);
+                if (needWake)
+                {
+                    ChannelStore.WakeSatisfiedWaitersLocked(CpuNative.Rdtsc());
+                }
                 IrqSpinLock.Release(tlk, tTok);
             }
 
             if (taskToStop != null)
             {
-                TaskManager.DestroyTask(taskToStop);
+                TaskManager.DestroyTask(taskToStop, taskToStopGen);
             }
             return status;
         }
@@ -236,12 +245,15 @@ namespace Basalt.Kernel.Tasks
                     fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
                     {
                         SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
-                        PicoTrap.TryReflectSyscall(
+                        PicoTrap.TryReflectSyscallCached(
                             caller->Flags,
                             caller->Pml4Physical,
                             thread->PicoTrapHandlerRip,
                             thread->PicoTrapFrameVaddr,
-                            frame);
+                            frame,
+                            ref thread->CachedPicoEpoch,
+                            ref thread->CachedPicoFramePhys,
+                            ref thread->CachedPicoStackPage);
                         IrqSpinLock.Release(vlk, vTok);
                     }
                     UnwindIfTaskStoppedOrFrozen(caller, thread, frame);
@@ -263,9 +275,6 @@ namespace Basalt.Kernel.Tasks
             {
                 if (frame->Arg0 == ThreadManager.ThreadExitMagic)
                 {
-                    uint exitingThreadId = thread->ThreadId;
-                    thread->State = ThreadState.Exited;
-                    ChannelStore.NotifyThreadExited(exitingThreadId, CpuNative.Rdtsc());
                     CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Exited, PageTables.Pml4Physical);
                     return;
                 }
@@ -283,11 +292,18 @@ namespace Basalt.Kernel.Tasks
 
             if (frame->CallId == 9UL)
             {
+                if (frame->Arg2 > ChannelStore.MaxWaitHandles || frame->Arg3 > (ulong)WaitMode.WaitAll)
+                {
+                    frame->ReturnStatus = (long)KernelStatus.InvalidArgument;
+                    UnwindIfTaskStoppedOrFrozen(caller, thread, frame);
+                    return;
+                }
                 if (frame->Arg4 != 0UL)
                 {
                     ThreadManager.SaveThreadExtendedState(thread, frame->SavedXmm0To5);
                     ThreadManager.PopulateSyscallResumeContext(thread, frame, KernelStatus.Ok);
                 }
+                ulong waitNowTsc = (frame->Arg4 == 0UL || frame->Arg4 == Sched.TicklessPolicy.NoDeadline) ? 0UL : CpuNative.Rdtsc();
                 ChannelStore.BeginWait(
                     caller,
                     thread->ThreadId,
@@ -297,7 +313,7 @@ namespace Basalt.Kernel.Tasks
                     (uint)frame->Arg2,
                     (WaitMode)(uint)frame->Arg3,
                     frame->Arg4,
-                    CpuNative.Rdtsc(),
+                    waitNowTsc,
                     out KernelStatus waitStatus,
                     out ulong signaledIndex,
                     out bool shouldBlock);
@@ -319,23 +335,41 @@ namespace Basalt.Kernel.Tasks
                     break;
 
                 case 1:
-                    frame->ReturnStatus = (long)VmoStore.Map(
-                        caller,
-                        frame->Arg0,
-                        frame->Arg1,
-                        frame->Arg2,
-                        frame->Arg3,
-                        frame->Arg4,
-                        (MapProt)(uint)frame->Arg5,
-                        out frame->OutValue0);
+                    if ((frame->Arg5 & (ulong)(MapProt.Write | MapProt.Execute)) == (ulong)(MapProt.Write | MapProt.Execute))
+                    {
+                        frame->ReturnStatus = (long)KernelStatus.WxViolation;
+                    }
+                    else if ((frame->Arg5 & ~(ulong)(MapProt.Read | MapProt.Write | MapProt.Execute)) != 0UL)
+                    {
+                        frame->ReturnStatus = (long)KernelStatus.InvalidArgument;
+                    }
+                    else
+                    {
+                        frame->ReturnStatus = (long)VmoStore.Map(
+                            caller,
+                            frame->Arg0,
+                            frame->Arg1,
+                            frame->Arg2,
+                            frame->Arg3,
+                            frame->Arg4,
+                            (MapProt)(uint)frame->Arg5,
+                            out frame->OutValue0);
+                    }
                     break;
 
                 case 2:
-                    frame->ReturnStatus = (long)VmoStore.Grant(
-                        caller,
-                        frame->Arg0,
-                        (RightsMask)(byte)frame->Arg1,
-                        out frame->OutValue0);
+                    if ((frame->Arg1 & ~0xFFUL) != 0UL)
+                    {
+                        frame->ReturnStatus = (long)KernelStatus.AccessDenied;
+                    }
+                    else
+                    {
+                        frame->ReturnStatus = (long)VmoStore.Grant(
+                            caller,
+                            frame->Arg0,
+                            (RightsMask)(byte)frame->Arg1,
+                            out frame->OutValue0);
+                    }
                     break;
 
                 case 3:
@@ -343,16 +377,26 @@ namespace Basalt.Kernel.Tasks
                     break;
 
                 case 4:
-                    frame->ReturnStatus = (long)ChannelStore.CreateChannel(
-                        caller,
-                        frame->Arg0,
-                        (uint)frame->Arg1,
-                        out frame->OutValue0,
-                        out frame->OutValue1);
+                    if (frame->Arg1 > 0xFFFF_FFFFUL)
+                    {
+                        frame->ReturnStatus = (long)KernelStatus.InvalidArgument;
+                    }
+                    else
+                    {
+                        frame->ReturnStatus = (long)ChannelStore.CreateChannel(
+                            caller,
+                            frame->Arg0,
+                            (uint)frame->Arg1,
+                            out frame->OutValue0,
+                            out frame->OutValue1);
+                    }
                     break;
 
                 case 5:
-                    frame->ReturnStatus = (long)ChannelStore.Signal(caller, frame->Arg0, CpuNative.Rdtsc());
+                    frame->ReturnStatus = (long)ChannelStore.Signal(
+                        caller,
+                        frame->Arg0,
+                        ChannelStore.HasActiveWaiters ? CpuNative.Rdtsc() : 0UL);
                     break;
 
                 case 6:
@@ -395,29 +439,62 @@ namespace Basalt.Kernel.Tasks
                     break;
 
                 case 12:
-                    frame->ReturnStatus = (long)IommuDomainStore.BindVmo(
-                        caller,
-                        frame->Arg0,
-                        frame->Arg1,
-                        frame->Arg2,
-                        (DmaRights)(uint)frame->Arg3);
+                    if (!IommuDomainStore.IsHardwareActive)
+                    {
+                        frame->ReturnStatus = (long)KernelStatus.IommuRequired;
+                    }
+                    else if (frame->Arg3 > (ulong)DmaRights.ReadWrite)
+                    {
+                        frame->ReturnStatus = (long)KernelStatus.InvalidArgument;
+                    }
+                    else
+                    {
+                        frame->ReturnStatus = (long)IommuDomainStore.BindVmo(
+                            caller,
+                            frame->Arg0,
+                            frame->Arg1,
+                            frame->Arg2,
+                            (DmaRights)(uint)frame->Arg3);
+                    }
                     break;
 
                 case 13:
-                    frame->ReturnStatus = (long)IommuDomainStore.MapMmioBar(
-                        caller,
-                        frame->Arg0,
-                        (uint)frame->Arg1,
-                        frame->Arg2,
-                        out frame->OutValue0);
+                    if (!IommuDomainStore.IsHardwareActive)
+                    {
+                        frame->ReturnStatus = (long)KernelStatus.IommuRequired;
+                    }
+                    else if (frame->Arg1 >= 6UL)
+                    {
+                        frame->ReturnStatus = (long)KernelStatus.InvalidArgument;
+                    }
+                    else
+                    {
+                        frame->ReturnStatus = (long)IommuDomainStore.MapMmioBar(
+                            caller,
+                            frame->Arg0,
+                            (uint)frame->Arg1,
+                            frame->Arg2,
+                            out frame->OutValue0);
+                    }
                     break;
 
                 case 14:
-                    frame->ReturnStatus = (long)IommuDomainStore.BindIrqEvent(
-                        caller,
-                        frame->Arg0,
-                        (uint)frame->Arg1,
-                        out frame->OutValue0);
+                    if (!IommuDomainStore.IsHardwareActive)
+                    {
+                        frame->ReturnStatus = (long)KernelStatus.IommuRequired;
+                    }
+                    else if (frame->Arg1 > 0xFFFF_FFFFUL)
+                    {
+                        frame->ReturnStatus = (long)KernelStatus.InvalidArgument;
+                    }
+                    else
+                    {
+                        frame->ReturnStatus = (long)IommuDomainStore.BindIrqEvent(
+                            caller,
+                            frame->Arg0,
+                            (uint)frame->Arg1,
+                            out frame->OutValue0);
+                    }
                     break;
 
                 default:
