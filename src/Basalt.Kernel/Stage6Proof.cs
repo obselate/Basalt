@@ -258,7 +258,7 @@ namespace Basalt.Kernel
                       totalUnknownCalls > 0UL &&
                       callsCovered == 15UL &&
                       minPerCall > 0UL &&
-                      totalChildFaults >= 16UL &&
+                      totalChildFaults == 32UL &&
                       totalUnexpected == 0UL &&
                       totalRegLeaks == 0UL &&
                       totalOutZeroErrors == 0UL &&
@@ -583,6 +583,15 @@ namespace Basalt.Kernel
                 if (supTask != null) TaskManager.DestroyTask(supTask);
                 return false;
             }
+            targetTask->IsRootTask = 0u;
+            if (!TaskManager.TryInsertHandle(ctrlTask, ObjectKind.Task, RightsMask.AllTask, targetTask->TaskId, 0, out ulong targetTaskCap, out _))
+            {
+                TaskManager.DestroyTask(targetTask);
+                TaskManager.DestroyTask(ctrlTask);
+                TaskManager.DestroyTask(inspTask);
+                TaskManager.DestroyTask(supTask);
+                return false;
+            }
 
             ulong supEntry;
             ulong inspEntry;
@@ -694,8 +703,7 @@ namespace Basalt.Kernel
             bool frozenObserved = targetTask->State == TaskState.Frozen;
             bool capTransferred = false;
             if (frozenObserved &&
-                TaskManager.TryInsertHandle(ctrlTask, ObjectKind.Task, RightsMask.AllTask, targetTask->TaskId, 0, out ulong frozenTaskCap, out _) &&
-                ChannelStore.TransferHandle(ctrlTask, ctrlHostEp, frozenTaskCap, CpuNative.Rdtsc(), out _) == KernelStatus.Ok)
+                ChannelStore.TransferHandle(ctrlTask, ctrlHostEp, targetTaskCap, CpuNative.Rdtsc(), out _) == KernelStatus.Ok)
             {
                 capTransferred = true;
             }

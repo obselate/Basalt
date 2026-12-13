@@ -68,7 +68,7 @@ namespace Basalt.Kernel.Capabilities
                     slots[i].Kind = kind;
                     slots[i].Rights = rights;
                     slots[i].IsDerivedGrant = isDerivedGrant;
-                    slots[i].Reserved = 0;
+                    slots[i].InFlightInbox = 0;
                     slots[i].TargetGeneration = targetGeneration;
                     slotIndex = i;
                     handle = HandleCodec.Pack(slots[i].Generation, rights, kind, i);
@@ -85,6 +85,45 @@ namespace Basalt.Kernel.Capabilities
         /// <param name="outSlot">Receives the matching <see cref="CapabilitySlot"/> pointer.</param>
         /// <returns>True when slot index, kind, generation, and rights match an occupied slot.</returns>
         internal static bool TryResolveAnySlot(
+            CapabilitySlot* slots,
+            int maxHandles,
+            ulong handle,
+            out CapabilitySlot* outSlot)
+        {
+            outSlot = null;
+            if (handle == 0)
+            {
+                return false;
+            }
+            uint slotIdx = HandleCodec.GetSlotIndex(handle);
+            if (slotIdx >= (uint)maxHandles)
+            {
+                return false;
+            }
+            ObjectKind handleKind = HandleCodec.GetKind(handle);
+            if (handleKind == ObjectKind.None)
+            {
+                return false;
+            }
+            CapabilitySlot* slot = slots + slotIdx;
+            if (slot->Kind != handleKind ||
+                slot->InFlightInbox != 0 ||
+                slot->Generation != HandleCodec.GetGeneration(handle) ||
+                slot->Rights != HandleCodec.GetRights(handle))
+            {
+                return false;
+            }
+            outSlot = slot;
+            return true;
+        }
+
+        /// <summary>Validates a packed 64-bit capability handle queued in a transfer inbox regardless of its in-flight seal flag.</summary>
+        /// <param name="slots">Pointer to the task capability table.</param>
+        /// <param name="maxHandles">Total number of slots in the table.</param>
+        /// <param name="handle">Packed 64-bit handle stored in an endpoint transfer ring.</param>
+        /// <param name="outSlot">Receives the matching <see cref="CapabilitySlot"/> pointer.</param>
+        /// <returns>True when slot index, kind, generation, and rights match an occupied slot.</returns>
+        internal static bool TryResolveInFlightSlot(
             CapabilitySlot* slots,
             int maxHandles,
             ulong handle,
@@ -156,7 +195,7 @@ namespace Basalt.Kernel.Capabilities
             slots[slotIndex].Rights = RightsMask.None;
             slots[slotIndex].ObjectId = 0;
             slots[slotIndex].IsDerivedGrant = 0;
-            slots[slotIndex].Reserved = 0;
+            slots[slotIndex].InFlightInbox = 0;
             slots[slotIndex].TargetGeneration = 0;
             slots[slotIndex].Generation++;
             if (slots[slotIndex].Generation == 0u)

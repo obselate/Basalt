@@ -97,6 +97,9 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Rank-1 IRQ-safe ticket spinlock protecting host-test task and capability handle tables.</summary>
         internal static TicketSpinLock TaskLock;
 
+        /// <summary>Rank-2 ticket spinlock exercised in <see cref="DeliverWaitWakeup"/> to enforce Ring-0 scheduler lock order in host tests.</summary>
+        private static TicketSpinLock _hostSchedulerLock;
+
         /// <summary>Static storage for host-test task control blocks.</summary>
         internal static TaskTableStorage Tasks;
 
@@ -115,6 +118,9 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Most recent signaled handle index recorded by <see cref="DeliverWaitWakeup"/> during host tests.</summary>
         internal static ulong LastWokenIndex;
 
+        /// <summary>Most recent Ring-3 ABI RDX output value computed by <see cref="DeliverWaitWakeup"/> (guaranteed 0 on negative status).</summary>
+        internal static ulong LastWokenAbiRdx;
+
         /// <summary>Total count of wait wakeups delivered during the current host test.</summary>
         internal static uint TotalWakeupCount;
 
@@ -132,6 +138,7 @@ namespace Basalt.Kernel.Tasks
             LastWokenThreadId = 0;
             LastWokenStatus = KernelStatus.Ok;
             LastWokenIndex = 0;
+            LastWokenAbiRdx = 0;
             TotalWakeupCount = 0;
             fixed (TicketSpinLock* tlk = &TaskLock)
             {
@@ -261,6 +268,70 @@ namespace Basalt.Kernel.Tasks
             return task;
         }
 
+        /// <summary>Reports whether any live task holds a Manage capability handle targeting <paramref name="targetTaskId"/> and <paramref name="targetGeneration"/>.</summary>
+        /// <param name="targetTaskId">One-based target task identifier.</param>
+        /// <param name="targetGeneration">Expected target task object generation.</param>
+        /// <returns>True when a live owner Manage handle exists for the task.</returns>
+        internal static bool HasLiveManageHandleLocked(uint targetTaskId, uint targetGeneration)
+        {
+            if (targetTaskId == 0 || targetGeneration == 0)
+            {
+                return false;
+            }
+            for (int p = 0; p < MaxTasks; p++)
+            {
+                TaskControlBlock* holder = GetTaskSlot(p);
+                if (holder->State == TaskState.Free)
+                {
+                    continue;
+                }
+                CapabilitySlot* hSlots = (CapabilitySlot*)holder->HandleSlots;
+                for (int s = 0; s < MaxHandlesPerTask; s++)
+                {
+                    if (hSlots[s].Kind == ObjectKind.Task &&
+                        (hSlots[s].Rights & RightsMask.Manage) != 0 &&
+                        hSlots[s].ObjectId == targetTaskId &&
+                        hSlots[s].TargetGeneration == targetGeneration)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        /// <summary>Finalizes a <see cref="TaskState.Killed"/> tombstone slot back to <see cref="TaskState.Free"/> once its owner Manage handle closes.</summary>
+        /// <param name="task">Task control block in <see cref="TaskState.Killed"/> state.</param>
+        /// <param name="expectedGeneration">Expected object generation, or 0 to match any live generation.</param>
+        internal static void ReleaseKilledTombstoneLocked(TaskControlBlock* task, uint expectedGeneration)
+        {
+            if (task == null || task->State != TaskState.Killed)
+            {
+                return;
+            }
+            if (expectedGeneration != 0u && task->ObjectGeneration != expectedGeneration)
+            {
+                return;
+            }
+            task->State = TaskState.Free;
+            task->TaskId = 0;
+            task->IsRootTask = 0;
+        }
+
+        /// <summary>No-op hook invoked when an unread queued thread handle is closed during host channel inbox cleanup.</summary>
+        /// <param name="threadId">One-based simulated thread identifier.</param>
+        /// <param name="targetGeneration">Expected thread object generation.</param>
+        internal static void OnQueuedThreadHandleClosedLocked(uint threadId, uint targetGeneration)
+        {
+        }
+
+        /// <summary>Simulates a Ring-3 KillAndNotify fault teardown, reclaiming frames immediately while retaining <see cref="TaskState.Killed"/> if a parent Manage handle exists.</summary>
+        /// <param name="task">Faulting task control block.</param>
+        internal static void SimulateFaultKill(TaskControlBlock* task)
+        {
+            DestroyHostTaskInternal(task, retainTombstoneIfManaged: true);
+        }
+
         /// <summary>Destroys a simulated task with optional generation check and cascades to owned child tasks.</summary>
         /// <param name="task">Task control block to tear down.</param>
         /// <param name="expectedGeneration">Expected task generation, or 0 to match any live generation.</param>
@@ -274,12 +345,34 @@ namespace Basalt.Kernel.Tasks
             {
                 return;
             }
-            DestroyHostTask(task);
+            fixed (TicketSpinLock* tlk = &TaskLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                if (task->State == TaskState.Killed)
+                {
+                    if (!HasLiveManageHandleLocked(task->TaskId, task->ObjectGeneration))
+                    {
+                        ReleaseKilledTombstoneLocked(task, expectedGeneration);
+                    }
+                    IrqSpinLock.Release(tlk, tok);
+                    return;
+                }
+                IrqSpinLock.Release(tlk, tok);
+            }
+            DestroyHostTaskInternal(task, retainTombstoneIfManaged: false);
         }
 
         /// <summary>Destroys a simulated task, cascades to owned child tasks, and reclaims every owned VMO, handle, page table, and private frame.</summary>
         /// <param name="task">Task control block to tear down.</param>
         internal static void DestroyHostTask(TaskControlBlock* task)
+        {
+            DestroyHostTaskInternal(task, retainTombstoneIfManaged: false);
+        }
+
+        /// <summary>Executes host task reclamation with optional <see cref="TaskState.Killed"/> tombstone retention for faulted non-root child tasks.</summary>
+        /// <param name="task">Task control block to tear down.</param>
+        /// <param name="retainTombstoneIfManaged">True on simulated fault kill to keep <see cref="TaskState.Killed"/> while an owner Manage handle remains open.</param>
+        private static void DestroyHostTaskInternal(TaskControlBlock* task, bool retainTombstoneIfManaged)
         {
             uint* childIds = stackalloc uint[MaxTasks];
             uint* childGens = stackalloc uint[MaxTasks];
@@ -344,13 +437,21 @@ namespace Basalt.Kernel.Tasks
                     task->TrampolinePhys = 0;
                 }
 
-                task->State = TaskState.Free;
-                task->TaskId = 0;
                 task->ActiveCpuMask = 0;
                 task->SupervisorFaultEndpointId = 0;
                 task->SupervisorFaultEndpointGen = 0;
-                task->IsRootTask = 0;
                 task->FaultCorrelationId = 0;
+                if (retainTombstoneIfManaged && task->IsRootTask == 0u && HasLiveManageHandleLocked(id, task->ObjectGeneration))
+                {
+                    task->State = TaskState.Killed;
+                    task->TaskId = id;
+                }
+                else
+                {
+                    task->State = TaskState.Free;
+                    task->TaskId = 0;
+                    task->IsRootTask = 0;
+                }
                 IrqSpinLock.Release(tlk, tok);
             }
 
@@ -505,8 +606,8 @@ namespace Basalt.Kernel.Tasks
         /// <param name="slotIndex">Zero-based slot index to invalidate.</param>
         internal static void InvalidateHandleSlot(TaskControlBlock* task, uint slotIndex)
         {
-            uint* orphanIds = stackalloc uint[ChannelStore.MaxTransferInbox];
-            uint* orphanGens = stackalloc uint[ChannelStore.MaxTransferInbox];
+            uint* orphanIds = stackalloc uint[MaxTasks];
+            uint* orphanGens = stackalloc uint[MaxTasks];
             int orphanCount = 0;
 
             fixed (TicketSpinLock* tlk = &TaskLock)
@@ -514,7 +615,7 @@ namespace Basalt.Kernel.Tasks
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
                 SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
-                InvalidateHandleSlotLocked(task, slotIndex, orphanIds, orphanGens, ref orphanCount, ChannelStore.MaxTransferInbox);
+                InvalidateHandleSlotLocked(task, slotIndex, orphanIds, orphanGens, ref orphanCount, MaxTasks);
                 IrqSpinLock.Release(vlk, vTok);
                 ChannelStore.WakeSatisfiedWaitersLocked(0UL);
                 IrqSpinLock.Release(tlk, tok);
@@ -554,10 +655,11 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Clears a capability slot, closes owned channel endpoints, and bumps its generation counter while holding <see cref="TaskLock"/>.</summary>
         /// <param name="task">Owning task.</param>
         /// <param name="slotIndex">Zero-based slot index to invalidate.</param>
-        internal static void InvalidateHandleSlotLocked(TaskControlBlock* task, uint slotIndex)
+        /// <returns>True when all hardware IOMMU operations triggered by closure succeeded, or false on timeout.</returns>
+        internal static bool InvalidateHandleSlotLocked(TaskControlBlock* task, uint slotIndex)
         {
             int ignored = 0;
-            InvalidateHandleSlotLocked(task, slotIndex, orphanTaskIds: null, orphanTaskGens: null, ref ignored, maxOrphans: 0);
+            return InvalidateHandleSlotLocked(task, slotIndex, orphanTaskIds: null, orphanTaskGens: null, ref ignored, maxOrphans: 0);
         }
 
         /// <summary>Clears a capability slot, closes owned endpoints, and collects any unread managed Task handles while holding <see cref="TaskLock"/> and <see cref="VmoStore.VmoLock"/>.</summary>
@@ -567,7 +669,8 @@ namespace Basalt.Kernel.Tasks
         /// <param name="orphanTaskGens">Optional buffer receiving expected generations of unread managed child tasks.</param>
         /// <param name="orphanTaskCount">Running count of collected unread child tasks.</param>
         /// <param name="maxOrphans">Capacity of the orphan buffers.</param>
-        internal static void InvalidateHandleSlotLocked(
+        /// <returns>True when all hardware IOMMU operations triggered by closure succeeded, or false on timeout.</returns>
+        internal static bool InvalidateHandleSlotLocked(
             TaskControlBlock* task,
             uint slotIndex,
             uint* orphanTaskIds,
@@ -577,7 +680,7 @@ namespace Basalt.Kernel.Tasks
         {
             if (slotIndex >= MaxHandlesPerTask)
             {
-                return;
+                return true;
             }
             CapabilitySlot* slots = (CapabilitySlot*)task->HandleSlots;
             ObjectKind prevKind = slots[slotIndex].Kind;
@@ -586,12 +689,13 @@ namespace Basalt.Kernel.Tasks
             CapabilityTableOps.ClearSlotAndBumpGeneration(slots, MaxHandlesPerTask, slotIndex);
             if (prevKind == ObjectKind.Channel && prevObjId != 0)
             {
-                ChannelStore.OnEndpointHandleClosedLocked(prevObjId, 0UL, orphanTaskIds, orphanTaskGens, ref orphanTaskCount, maxOrphans);
+                return ChannelStore.OnEndpointHandleClosedLocked(prevObjId, 0UL, orphanTaskIds, orphanTaskGens, ref orphanTaskCount, maxOrphans);
             }
-            else if (prevKind == ObjectKind.IrqEvent && prevObjId != 0)
+            if (prevKind == ObjectKind.IrqEvent && prevObjId != 0)
             {
-                IommuDomainStore.OnIrqEventClosedLocked(prevObjId, prevTargetGen, 0UL);
+                return IommuDomainStore.OnIrqEventClosedLocked(prevObjId, prevTargetGen, 0UL);
             }
+            return true;
         }
 
         /// <summary>Checks whether simulated <paramref name="threadId"/> exited or its generation changed relative to <paramref name="targetGeneration"/>.</summary>
@@ -628,10 +732,16 @@ namespace Basalt.Kernel.Tasks
         /// <param name="signaledIndex">Index of the satisfied handle.</param>
         internal static void DeliverWaitWakeup(uint threadId, uint targetCpuId, KernelStatus status, ulong signaledIndex)
         {
-            LastWokenThreadId = threadId;
-            LastWokenStatus = status;
-            LastWokenIndex = signaledIndex;
-            TotalWakeupCount++;
+            fixed (TicketSpinLock* slk = &_hostSchedulerLock)
+            {
+                SpinLockToken sTok = IrqSpinLock.Acquire(slk, LockRank.Scheduler);
+                LastWokenThreadId = threadId;
+                LastWokenStatus = status;
+                LastWokenIndex = signaledIndex;
+                LastWokenAbiRdx = (long)status < 0L ? 0UL : signaledIndex;
+                TotalWakeupCount++;
+                IrqSpinLock.Release(slk, sTok);
+            }
         }
     }
 }

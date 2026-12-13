@@ -51,8 +51,8 @@ namespace Basalt.Kernel.Tasks
                 return KernelStatus.InvalidArgument;
             }
 
-            uint* tasksToStopIds = stackalloc uint[ChannelStore.MaxTransferInbox + 1];
-            uint* tasksToStopGens = stackalloc uint[ChannelStore.MaxTransferInbox + 1];
+            uint* tasksToStopIds = stackalloc uint[TaskManager.MaxTasks];
+            uint* tasksToStopGens = stackalloc uint[TaskManager.MaxTasks];
             int tasksToStopCount = 0;
             bool needWake = false;
             KernelStatus status;
@@ -79,22 +79,22 @@ namespace Basalt.Kernel.Tasks
                             break;
 
                         case ObjectKind.Channel:
-                            TaskManager.InvalidateHandleSlotLocked(
+                            bool chSynced = TaskManager.InvalidateHandleSlotLocked(
                                 caller,
                                 slotIdx,
                                 tasksToStopIds,
                                 tasksToStopGens,
                                 ref tasksToStopCount,
-                                ChannelStore.MaxTransferInbox);
+                                TaskManager.MaxTasks);
                             needWake = true;
-                            status = KernelStatus.Ok;
+                            status = chSynced ? KernelStatus.Ok : KernelStatus.HardwareError;
                             break;
 
                         case ObjectKind.Thread:
                         case ObjectKind.IrqEvent:
-                            TaskManager.InvalidateHandleSlotLocked(caller, slotIdx);
+                            bool slotSynced = TaskManager.InvalidateHandleSlotLocked(caller, slotIdx);
                             needWake = true;
-                            status = KernelStatus.Ok;
+                            status = slotSynced ? KernelStatus.Ok : KernelStatus.HardwareError;
                             break;
 
                         case ObjectKind.DeviceCap:
@@ -105,10 +105,10 @@ namespace Basalt.Kernel.Tasks
                             }
                             else
                             {
-                                IommuDomainStore.OnDeviceCapClosedLocked(caller, slot->ObjectId, slot->TargetGeneration, slot->IsDerivedGrant);
+                                bool devSynced = IommuDomainStore.OnDeviceCapClosedLocked(caller, slot->ObjectId, slot->TargetGeneration, slot->IsDerivedGrant);
                                 TaskManager.ClearSlotForLinearMoveLocked(caller, slotIdx);
                                 needWake = true;
-                                status = KernelStatus.Ok;
+                                status = devSynced ? KernelStatus.Ok : KernelStatus.HardwareError;
                             }
                             break;
 
@@ -134,6 +134,12 @@ namespace Basalt.Kernel.Tasks
                                 break;
                             }
                             TaskManager.ClearSlotForLinearMoveLocked(caller, slotIdx);
+                            if (targetTask->State == TaskState.Killed)
+                            {
+                                TaskManager.ReleaseKilledTombstoneLocked(targetTask, expectedGen);
+                                status = KernelStatus.Ok;
+                                break;
+                            }
                             tasksToStopIds[tasksToStopCount] = targetTask->TaskId;
                             tasksToStopGens[tasksToStopCount] = expectedGen;
                             tasksToStopCount++;
@@ -264,9 +270,11 @@ namespace Basalt.Kernel.Tasks
                 {
                     createdToCleanup = newTask;
                     status = KernelStatus.OutOfMemory;
+                    IrqSpinLock.Release(vlk, vTok);
                 }
                 else
                 {
+                    IrqSpinLock.Release(vlk, vTok);
                     if (wantBootstrap)
                     {
                         ChannelStore.CommitBootstrapEndpointMoveLocked(caller, bootSlotIdx, bootEpId, newTask, out outChildBootstrapHandle);
@@ -274,7 +282,6 @@ namespace Basalt.Kernel.Tasks
                     status = KernelStatus.Ok;
                 }
 
-                IrqSpinLock.Release(vlk, vTok);
                 IrqSpinLock.Release(tlk, tTok);
             }
 
@@ -445,6 +452,28 @@ namespace Basalt.Kernel.Tasks
                     break;
                 case 6:
                     status = ChannelStore.TransferHandle(caller, arg0, arg1, nowTsc, out out0);
+                    break;
+                case 9:
+                    if (arg2 > ChannelStore.MaxWaitHandles || arg3 > (ulong)WaitMode.WaitAll)
+                    {
+                        status = KernelStatus.InvalidArgument;
+                    }
+                    else
+                    {
+                        ChannelStore.BeginWait(
+                            caller,
+                            1u,
+                            0u,
+                            arg0,
+                            arg1,
+                            (uint)arg2,
+                            (WaitMode)(uint)arg3,
+                            0UL,
+                            nowTsc,
+                            out status,
+                            out out0,
+                            out _);
+                    }
                     break;
                 case 10:
                     status = DispatchTaskCreate(caller, arg0, arg1, arg2, arg3, out out0, out out1);

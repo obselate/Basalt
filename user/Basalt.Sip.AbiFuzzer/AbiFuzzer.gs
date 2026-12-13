@@ -20,6 +20,9 @@ public shared class AbiFuzzerProgram {
     /// Ring-3 virtual address where worker fault ring VMOs are mapped to verify drained FaultRecords.
     public const FaultRingMapBase uint64 = 0x0000008006000000UL
 
+    /// Ring-3 virtual address used for per-worker helper thread coordination during V1 contract qualification.
+    public const HelperStateBase uint64 = 0x0000008007000000UL
+
     /// Non-identity 16 GiB IOVA used for live IOMMU DMA binding during adversarial fuzzing and FreezeOnFault DMA revocation proof.
     public const FuzzDmaIova uint64 = 0x0000000400000000UL
 
@@ -48,6 +51,11 @@ public shared class AbiFuzzerProgram {
     /// @returns User-executable instruction pointer of AbiFuzzSiblingStub.
     @DllImport("sip_abi", EntryPoint = "AbiFuzzGetSiblingStubAddr")
     public func GetSiblingStubAddr() uint64;
+
+    /// Returns the executable address of AbiFuzzWaitHelperStub for Round 2 Ring-3 contract qualification.
+    /// @returns User-executable instruction pointer of AbiFuzzWaitHelperStub.
+    @DllImport("sip_abi", EntryPoint = "AbiFuzzGetWaitHelperStubAddr")
+    public func GetWaitHelperStubAddr() uint64;
 
     /// Loads known signature GPR values and triggers a deterministic #PF at AbiFuzzKnownFreezeFaultRip.
     /// @param faultAddr Unmapped null-guard address to dereference.
@@ -137,6 +145,56 @@ public shared class AbiFuzzerProgram {
             } else {
                 SipAbi.SpinPause()
             }
+        }
+    }
+
+    /// Helper worker entry point supporting forced blocking WaitAll, second-peer closure, and Call 10 wait cancellation checks.
+    /// @param stateVaddr Mapped Ring-3 virtual address of the 4 KiB helper coordination VMO.
+    @UnmanagedCallersOnly(EntryPoint = "AbiFuzzWaitHelperEntry")
+    public func WaitHelperEntry(stateVaddr uint64) void {
+        let mode = SipAbi.ReadU64(stateVaddr + 0x00UL)
+        var o0 uint64 = 0UL
+        var o1 uint64 = 0UL
+        var leak uint64 = 0UL
+        if mode == 1UL {
+            let ep0A = SipAbi.ReadU64(stateVaddr + 0x08UL)
+            let ep1A = SipAbi.ReadU64(stateVaddr + 0x10UL)
+            var wIdx uint64 = 0UL
+            let _ = SipAbi.WaitSetWait(0UL, 0UL, 0UL, SipAbi.WaitAny, 400000UL, out wIdx)
+            let _ = SipAbi.RingSignal(ep0A)
+            let _ = SipAbi.RingSignal(ep1A)
+            while SipAbi.ReadU64(stateVaddr + 0x18UL) == 0UL {
+                let _ = SipAbi.ThreadYield()
+            }
+            let _ = SipAbi.WaitSetWait(0UL, 0UL, 0UL, SipAbi.WaitAny, 400000UL, out wIdx)
+            let _ = SipAbi.CapRevoke(ep1A, 0UL)
+            SipAbi.WriteU64(stateVaddr + 0x20UL, 1UL)
+            SipAbi.MemoryFence()
+            return
+        }
+        if mode == 2UL {
+            let bootEp = SipAbi.ReadU64(stateVaddr + 0x08UL)
+            SipAbi.WriteU64(stateVaddr + 0x10UL, 1UL)
+            SipAbi.MemoryFence()
+            let st = TortureSyscall6(
+                9UL,
+                0UL,
+                bootEp,
+                1UL,
+                SipAbi.WaitAny,
+                SipAbi.NoDeadline,
+                0xABCD1234567890EFUL,
+                out o0,
+                out o1,
+                out leak
+            )
+            SipAbi.WriteU64(stateVaddr + 0x18UL, uint64(st))
+            SipAbi.WriteU64(stateVaddr + 0x20UL, o0)
+            SipAbi.WriteU64(stateVaddr + 0x28UL, o1)
+            SipAbi.WriteU64(stateVaddr + 0x30UL, leak)
+            SipAbi.MemoryFence()
+            SipAbi.WriteU64(stateVaddr + 0x38UL, 1UL)
+            SipAbi.MemoryFence()
         }
     }
 
@@ -693,10 +751,23 @@ public shared class AbiFuzzerProgram {
         if leak != 0UL || st9 != 0L {
             regLeaks = regLeaks + 1UL
         }
-        let st8 = TortureSyscall6(8UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, out o0, out o1, out leak)
-        if leak != 0UL || st8 != 0L {
+        let st8 = TortureSyscall6(
+            8UL,
+            0UL,
+            0x123456789ABCDEF0UL,
+            0xCAFEBABE00001111UL,
+            0xFEEDFACE22223333UL,
+            0xAABBCCDD44445555UL,
+            0x9988776655443322UL,
+            out o0,
+            out o1,
+            out leak
+        )
+        if leak != 0UL || st8 != 0L || o0 != 0UL || o1 != 0UL {
             regLeaks = regLeaks + 1UL
         }
+
+        RunRound2Ring3Qualifications(ref regLeaks, ref outZeroErrors, ref unexpectedOk)
 
         var cid uint64 = 0UL
         while cid <= 16UL {
@@ -794,10 +865,10 @@ public shared class AbiFuzzerProgram {
                     waitOk = false
                     break
                 }
-                SipAbi.MemoryFence()
                 writeSeq = SipAbi.ReadU32(faultRingVaddr + 0x00UL)
             }
             if waitOk {
+                SipAbi.MemoryFence()
                 let rawMask = SipAbi.ReadU32(faultRingVaddr + 0x08UL)
                 let capMask = if rawMask != 0U {
                     uint64(rawMask)
@@ -808,16 +879,279 @@ public shared class AbiFuzzerProgram {
                 let fTask = SipAbi.ReadU64(faultSlot + 0x00UL)
                 let fKind = uint64(SipAbi.ReadU32(faultSlot + 0x08UL))
                 let fAddr = SipAbi.ReadU64(faultSlot + 0x18UL)
-                SipAbi.WriteU32(faultRingVaddr + 0x04UL, readSeq + 1U)
                 SipAbi.MemoryFence()
+                SipAbi.WriteU32(faultRingVaddr + 0x04UL, readSeq + 1U)
                 verified = fTask == expectedTag && fKind == 14UL && fAddr == 0x0FE0UL
             }
             let _ = SipAbi.CapRevoke(childTh, 0UL)
         }
-        let _ = SipAbi.CapRevoke(childTask, 0UL)
+        let closeFirst = SipAbi.CapRevoke(childTask, 0UL)
+        let closeRepeat = SipAbi.CapRevoke(childTask, 0UL)
+        if closeFirst != 0L || closeRepeat != -2L {
+            verified = false
+        }
         let _ = SipAbi.VmoUnmap(0UL, codeVmo, ChildCodeBase, 0UL, 4096UL)
         let _ = SipAbi.CapRevoke(codeVmo, 1UL)
         return verified
+    }
+
+    /// Executes raw Ring-3 checks for blocking WaitAll R9/R10/RDX, second-peer closure, Call 10 wait cancellation, nested inbox cleanup, and Call 1 split-refill.
+    /// @param regLeaks Counter incremented on any register preservation or zeroing violation.
+    /// @param outZeroErrors Counter incremented on any non-zero RDX/R8 negative return output.
+    /// @param unexpectedOk Counter incremented if any ABI contract assertion fails.
+    private func RunRound2Ring3Qualifications(
+        ref regLeaks uint64,
+        ref outZeroErrors uint64,
+        ref unexpectedOk uint64
+    ) void {
+        var o0 uint64 = 0UL
+        var o1 uint64 = 0UL
+        var leak uint64 = 0UL
+        var mapped uint64 = 0UL
+
+        var stateVmo uint64 = 0UL
+        var ringVmo uint64 = 0UL
+        var waitArrVmo uint64 = 0UL
+        var wEp0A uint64 = 0UL
+        var wEp0B uint64 = 0UL
+        var wEp1A uint64 = 0UL
+        var wEp1B uint64 = 0UL
+        if SipAbi.VmoCreate(4096UL, out stateVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            stateVmo,
+            HelperStateBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L ||
+            SipAbi.VmoCreate(4096UL, out ringVmo) != 0L || SipAbi.VmoCreate(4096UL, out waitArrVmo) != 0L ||
+            SipAbi.ChannelCreate(ringVmo, 16UL, out wEp0A, out wEp0B) != 0L || SipAbi.ChannelCreate(
+            ringVmo,
+            16UL,
+            out wEp1A,
+            out wEp1B
+        ) != 0L {
+            unexpectedOk = unexpectedOk + 1UL
+            return
+        }
+
+        if SipAbi.VmoMap(0UL, waitArrVmo, ScratchMapBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) == 0L {
+            SipAbi.WriteU64(ScratchMapBase + 0x00UL, wEp0B)
+            SipAbi.WriteU64(ScratchMapBase + 0x08UL, wEp1B)
+            SipAbi.MemoryFence()
+            let _ = SipAbi.VmoUnmap(0UL, waitArrVmo, ScratchMapBase, 0UL, 4096UL)
+        } else {
+            unexpectedOk = unexpectedOk + 1UL
+        }
+
+        SipAbi.WriteU64(HelperStateBase + 0x00UL, 1UL)
+        SipAbi.WriteU64(HelperStateBase + 0x08UL, wEp0A)
+        SipAbi.WriteU64(HelperStateBase + 0x10UL, wEp1A)
+        SipAbi.WriteU64(HelperStateBase + 0x18UL, 0UL)
+        SipAbi.WriteU64(HelperStateBase + 0x20UL, 0UL)
+        SipAbi.MemoryFence()
+
+        var helperTh uint64 = 0UL
+        if SipAbi.ThreadSpawn(0UL, GetWaitHelperStubAddr(), 0UL, HelperStateBase, out helperTh) == 0L {
+            let stBlkOk = TortureSyscall6(
+                9UL,
+                waitArrVmo,
+                0UL,
+                2UL,
+                SipAbi.WaitAll,
+                SipAbi.NoDeadline,
+                0x777788889999AAAAUL,
+                out o0,
+                out o1,
+                out leak
+            )
+            if leak != 0UL {
+                regLeaks = regLeaks + 1UL
+            }
+            if stBlkOk != 0L || o0 != 0UL || o1 != 0UL {
+                unexpectedOk = unexpectedOk + 1UL
+            }
+
+            SipAbi.WriteU64(HelperStateBase + 0x18UL, 1UL)
+            SipAbi.MemoryFence()
+
+            let stBlkClosed = TortureSyscall6(
+                9UL,
+                waitArrVmo,
+                0UL,
+                2UL,
+                SipAbi.WaitAll,
+                SipAbi.NoDeadline,
+                0x5555666677778888UL,
+                out o0,
+                out o1,
+                out leak
+            )
+            if leak != 0UL {
+                regLeaks = regLeaks + 1UL
+            }
+            if stBlkClosed != -10L {
+                unexpectedOk = unexpectedOk + 1UL
+            } else if o0 != 0UL || o1 != 0UL {
+                outZeroErrors = outZeroErrors + 1UL
+            }
+
+            var wIdx uint64 = 0UL
+            let _ = SipAbi.WaitSetWait(0UL, helperTh, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
+            let _ = SipAbi.CapRevoke(helperTh, 0UL)
+        } else {
+            unexpectedOk = unexpectedOk + 1UL
+        }
+
+        let stImmClosed = TortureSyscall6(
+            9UL,
+            waitArrVmo,
+            0UL,
+            2UL,
+            SipAbi.WaitAll,
+            0UL,
+            0x1111222233334444UL,
+            out o0,
+            out o1,
+            out leak
+        )
+        if leak != 0UL {
+            regLeaks = regLeaks + 1UL
+        }
+        if stImmClosed != -10L {
+            unexpectedOk = unexpectedOk + 1UL
+        } else if o0 != 0UL || o1 != 0UL {
+            outZeroErrors = outZeroErrors + 1UL
+        }
+
+        let _ = SipAbi.CapRevoke(wEp0A, 0UL)
+        let _ = SipAbi.CapRevoke(wEp0B, 0UL)
+        let _ = SipAbi.CapRevoke(wEp1B, 0UL)
+        let _ = SipAbi.CapRevoke(waitArrVmo, 1UL)
+
+        var bPeerEp uint64 = 0UL
+        var bMoveEp uint64 = 0UL
+        if SipAbi.ChannelCreate(ringVmo, 16UL, out bPeerEp, out bMoveEp) == 0L {
+            SipAbi.WriteU64(HelperStateBase + 0x00UL, 2UL)
+            SipAbi.WriteU64(HelperStateBase + 0x08UL, bMoveEp)
+            SipAbi.WriteU64(HelperStateBase + 0x10UL, 0UL)
+            SipAbi.WriteU64(HelperStateBase + 0x18UL, 0UL)
+            SipAbi.WriteU64(HelperStateBase + 0x20UL, 0UL)
+            SipAbi.WriteU64(HelperStateBase + 0x28UL, 0UL)
+            SipAbi.WriteU64(HelperStateBase + 0x30UL, 0UL)
+            SipAbi.WriteU64(HelperStateBase + 0x38UL, 0UL)
+            SipAbi.MemoryFence()
+
+            var cancelTh uint64 = 0UL
+            if SipAbi.ThreadSpawn(0UL, GetWaitHelperStubAddr(), 0UL, HelperStateBase, out cancelTh) == 0L {
+                while SipAbi.ReadU64(HelperStateBase + 0x10UL) == 0UL {
+                    let _ = SipAbi.ThreadYield()
+                }
+                var wIdx uint64 = 0UL
+                let _ = SipAbi.WaitSetWait(0UL, 0UL, 0UL, SipAbi.WaitAny, 400000UL, out wIdx)
+
+                var cancelChild uint64 = 0UL
+                var childBootLocal uint64 = 0UL
+                let cSt = SipAbi.TaskCreateWithBootstrap(
+                    SipAbi.TaskFlagBootstrapChannel | SipAbi.TaskFlagFaultTag,
+                    0UL,
+                    bMoveEp,
+                    0xB007CA4CE1UL,
+                    out cancelChild,
+                    out childBootLocal
+                )
+                if cSt != 0L || childBootLocal == 0UL {
+                    unexpectedOk = unexpectedOk + 1UL
+                }
+                let _ = SipAbi.WaitSetWait(0UL, cancelTh, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
+                SipAbi.MemoryFence()
+                let hSt = int64(SipAbi.ReadU64(HelperStateBase + 0x18UL))
+                let hOut0 = SipAbi.ReadU64(HelperStateBase + 0x20UL)
+                let hOut1 = SipAbi.ReadU64(HelperStateBase + 0x28UL)
+                let hLeak = SipAbi.ReadU64(HelperStateBase + 0x30UL)
+                if hLeak != 0UL {
+                    regLeaks = regLeaks + 1UL
+                }
+                if hSt != -2L {
+                    unexpectedOk = unexpectedOk + 1UL
+                } else if hOut0 != 0UL || hOut1 != 0UL {
+                    outZeroErrors = outZeroErrors + 1UL
+                }
+                let _ = SipAbi.CapRevoke(cancelTh, 0UL)
+                if cancelChild != 0UL {
+                    let _ = SipAbi.CapRevoke(cancelChild, 0UL)
+                }
+            } else {
+                unexpectedOk = unexpectedOk + 1UL
+            }
+            let _ = SipAbi.CapRevoke(bPeerEp, 0UL)
+        } else {
+            unexpectedOk = unexpectedOk + 1UL
+        }
+
+        var outA uint64 = 0UL
+        var outB uint64 = 0UL
+        var inA uint64 = 0UL
+        var inB uint64 = 0UL
+        var nc1 uint64 = 0UL
+        var nc2 uint64 = 0UL
+        var slotTok uint64 = 0UL
+        if SipAbi.ChannelCreate(ringVmo, 16UL, out outA, out outB) == 0L && SipAbi.ChannelCreate(
+            ringVmo,
+            16UL,
+            out inA,
+            out inB
+        ) == 0L &&
+            SipAbi.HandleTransferSend(outA, inB, out slotTok) == 0L && SipAbi.TaskCreate(0UL, 0UL, out nc1) == 0L &&
+            SipAbi.TaskCreate(0UL, 0UL, out nc2) == 0L && SipAbi.HandleTransferSend(inA, nc1, out slotTok) == 0L &&
+            SipAbi.HandleTransferSend(inA, nc2, out slotTok) == 0L {
+            if SipAbi.CapRevoke(outB, 0UL) != 0L {
+                unexpectedOk = unexpectedOk + 1UL
+            }
+            let _ = SipAbi.CapRevoke(outA, 0UL)
+            let _ = SipAbi.CapRevoke(inA, 0UL)
+        } else {
+            unexpectedOk = unexpectedOk + 1UL
+        }
+
+        var splitVmo uint64 = 0UL
+        if SipAbi.VmoCreate(12288UL, out splitVmo) == 0L && SipAbi.VmoMap(
+            0UL,
+            splitVmo,
+            ScratchMapBase,
+            0UL,
+            12288UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) == 0L &&
+            SipAbi.VmoUnmap(0UL, splitVmo, ScratchMapBase + 4096UL, 4096UL, 4096UL) == 0L && SipAbi.VmoMap(
+            0UL,
+            splitVmo,
+            ScratchMapBase + 4096UL,
+            4096UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) == 0L &&
+            SipAbi.VmoProtect(0UL, splitVmo, ScratchMapBase, 0UL, 12288UL, SipAbi.ProtRead) == 0L && SipAbi.VmoUnmap(
+            0UL,
+            splitVmo,
+            ScratchMapBase,
+            0UL,
+            12288UL
+        ) == 0L {
+            let _ = SipAbi.CapRevoke(splitVmo, 1UL)
+        } else {
+            if splitVmo != 0UL {
+                let _ = SipAbi.CapRevoke(splitVmo, 1UL)
+            }
+            unexpectedOk = unexpectedOk + 1UL
+        }
+
+        let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+        let _ = SipAbi.VmoUnmap(0UL, stateVmo, HelperStateBase, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(stateVmo, 1UL)
     }
 
     /// Runs Gate 3 multithreaded FreezeOnFault target across 4 SMP cores, binds an active DMA VMO, and faults at AbiFuzzKnownFreezeFaultRip.
