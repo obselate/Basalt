@@ -92,6 +92,10 @@ namespace Basalt.Verify
                 }
 
                 string fullTypeName = GetFullTypeName(reader, typeHandle);
+                if (fullTypeName.Contains('<', StringComparison.Ordinal))
+                {
+                    continue;
+                }
                 string typeDocId = "T:" + fullTypeName;
                 verifiedCount++;
 

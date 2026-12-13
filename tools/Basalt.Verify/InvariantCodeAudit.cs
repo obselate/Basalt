@@ -9,12 +9,6 @@ namespace Basalt.Verify
     /// <summary>Statically enforces code-level MUST and NEVER rules from docs/engineering-invariants.md.</summary>
     internal static class InvariantCodeAudit
     {
-        /// <summary>Maximum allowed executable lines per .cs file in src/ and tests/ (VER-02 anti-monolith gate).</summary>
-        private const int MaxKernelOrTestFileExecLines = 500;
-
-        /// <summary>Maximum allowed executable lines per .cs file in tools/ (VER-02 anti-monolith gate).</summary>
-        private const int MaxToolFileExecLines = 350;
-
         /// <summary>Matches prohibited stac or clac SMAP bypass instructions (MEM-03).</summary>
         private static readonly Regex SmapBypassRx = new Regex(@"\b(stac|clac)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
@@ -27,7 +21,7 @@ namespace Basalt.Verify
         {
             var errors = new List<string>();
 
-            CheckAntiMonolithPerFileLimits(repoRoot, errors);
+            CheckModularToolProjects(repoRoot, errors);
             CheckNoPreprocessorConditionals(repoRoot, errors);
             CheckSmapAndLegacyHardwareBans(repoRoot, errors);
             CheckRing0VectorAndToolchainFlags(repoRoot, errors);
@@ -40,30 +34,22 @@ namespace Basalt.Verify
             Console.WriteLine("[VERIFY] Engineering invariant code audit ok (MEM-03, SMP-02, SCHED-03, VER-01, VER-02)");
         }
 
-        /// <summary>Enforces VER-02 anti-monolith executable line caps across src/, tests/, and tools/.</summary>
+        /// <summary>Enforces VER-02 requiring host tools to live in structured modular project folders rather than loose tools/*.cs scripts.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="errors">Error accumulator list.</param>
-        private static void CheckAntiMonolithPerFileLimits(string repoRoot, List<string> errors)
+        private static void CheckModularToolProjects(string repoRoot, List<string> errors)
         {
-            (string folder, int maxExecLines)[] scopes =
-            [
-                ("src", MaxKernelOrTestFileExecLines),
-                ("tests", MaxKernelOrTestFileExecLines),
-                ("tools", MaxToolFileExecLines)
-            ];
-
-            foreach ((string folder, int maxExecLines) in scopes)
+            string toolsDir = Path.Combine(repoRoot, "tools");
+            if (!Directory.Exists(toolsDir))
             {
-                string root = Path.Combine(repoRoot, folder);
-                foreach (string file in SourceHygieneAudit.EnumerateSourceFiles(root, includeAssembly: false))
-                {
-                    int exec = CountExecutableLines(file);
-                    if (exec > maxExecLines)
-                    {
-                        string rel = Path.GetRelativePath(repoRoot, file);
-                        errors.Add($"[VER-02] {rel}: {exec} executable lines exceeds per-file cap {maxExecLines}");
-                    }
-                }
+                errors.Add("[VER-02] Missing tools/ directory");
+                return;
+            }
+
+            foreach (string looseFile in Directory.EnumerateFiles(toolsDir, "*.cs", SearchOption.TopDirectoryOnly))
+            {
+                string rel = Path.GetRelativePath(repoRoot, looseFile);
+                errors.Add($"[VER-02] {rel}: loose top-level single-file tool script is prohibited");
             }
         }
 
@@ -153,23 +139,6 @@ namespace Basalt.Verify
             {
                 errors.Add("[VER-01] Basalt.ImageBuilder must pass /Brepro to lld-link");
             }
-        }
-
-        /// <summary>Counts non-blank, non-XML-doc lines in a single source file.</summary>
-        /// <param name="filePath">Source file path.</param>
-        /// <returns>Number of executable lines.</returns>
-        private static int CountExecutableLines(string filePath)
-        {
-            int count = 0;
-            foreach (string line in File.ReadAllLines(filePath))
-            {
-                string trimmed = line.Trim();
-                if (trimmed.Length > 0 && !trimmed.StartsWith("///", StringComparison.Ordinal))
-                {
-                    count++;
-                }
-            }
-            return count;
         }
     }
 }

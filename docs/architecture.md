@@ -40,7 +40,7 @@ flowchart TD
     end
 
     ABI["Capability Kernel ABI (15 Calls), Zero-Copy VMO Rings, Hardware Timeline Fences"]
-    Kernel["Ring-0 Microkernel (C# 15 + Basalt.ZeroCore, <= 5,500 Exec LoC): CR3 Page Tables, Double-Entry Audit, IOMMU Grants, NTSYNC Wait Sets, Syscall Trap Bounce"]
+    Kernel["Ring-0 Microkernel (C# 15 + Basalt.ZeroCore): CR3 Page Tables, Double-Entry Audit, IOMMU Grants, NTSYNC Wait Sets, Syscall Trap Bounce"]
     Asm["CPU Boot and Trap Stub (boot_trap.S: LGDT, LIDT, CR3, MSR, iretq, sysretq, Ring-3 Trampoline)"]
     HW["64-bit UEFI (PE32+ BOOTX64.EFI), CPU Ring 0/3 MMU, IOMMU (VT-d / AMD-Vi), PCIe ReBAR GPU and NVMe"]
 
@@ -58,7 +58,7 @@ flowchart TD
 
 ## 1. Ring-0 Microkernel and Boot Pipeline
 
-The kernel targets a minimal Ring-0 Trusted Computing Base (`<= 5,500` executable lines of allocation-free `C# 15` plus assembly) built deterministically with official `.NET 11` NativeAOT tooling.
+The kernel targets a minimal Ring-0 Trusted Computing Base limited strictly to the 15 capability calls in allocation-free `C# 15` plus assembly, built deterministically with official `.NET 11` NativeAOT tooling.
 
 - **Direct 64-bit UEFI boot:** `Basalt.Kernel` compiles against `Basalt.ZeroCore` (`<NoStdLib>true</NoStdLib>`) through `.NET 11.0.100` and direct `ilc 11.0.0` (`--systemmodule:Basalt.ZeroCore --targetos:windows --targetarch:x64 --instruction-set:base,-optimistic --noscan --noinlinetls -O`), assembled with `clang` and linked with stock `lld-link /subsystem:efi_application /entry:EfiMain /nodefaultlib /base:0x100000 /Brepro` into a reproducible `PE32+` `BOOTX64.EFI` image without any 16-bit real-mode stage.
 - **Minimal assembly boundary:** `src/Basalt.Kernel/Arch/x86_64/boot_trap.S` supplies only privileged CPU instructions and low-level entry stubs unavailable in CIL (`LGDT`, `LIDT`, `CR3` switches, `STAR`/`LSTAR`/`SFMASK` MSR wiring, 256-entry ISR dispatch frames, `iretq`, `sysretq`, and the sealed Ring-3 capability syscall trampoline).

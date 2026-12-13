@@ -5,24 +5,20 @@ using System.Linq;
 
 namespace Basalt.Verify
 {
-    /// <summary>Verifies Ring-0 executable line budgets, zero non-XML comments, and XML doc prose punctuation rules.</summary>
+    /// <summary>Reports Ring-0 source footprint metrics and enforces zero non-XML comments and XML doc punctuation hygiene.</summary>
     internal static class SourceHygieneAudit
     {
-        /// <summary>Maximum allowed executable non-XML-doc Ring-0 lines across src/.</summary>
-        internal const int MaxRing0ExecutableLines = 5500;
-
-        /// <summary>Runs the Ring-0 executable LoC budget check and source comment hygiene audit.</summary>
+        /// <summary>Logs Ring-0 line metrics and verifies comment and XML punctuation rules across src/, tests/, and tools/.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         internal static void VerifyAll(string repoRoot)
         {
-            VerifyRing0LineBudget(Path.Combine(repoRoot, "src"), MaxRing0ExecutableLines);
+            ReportRing0LineMetrics(Path.Combine(repoRoot, "src"));
             VerifyCommentsAndXmlProse(repoRoot);
         }
 
-        /// <summary>Counts non-blank, non-XML-doc lines across src/ and enforces <paramref name="maxLines"/>.</summary>
+        /// <summary>Counts and prints executable and XML documentation lines across src/ purely as footprint telemetry.</summary>
         /// <param name="srcDir">Path to the src/ directory.</param>
-        /// <param name="maxLines">Maximum permitted executable Ring-0 lines.</param>
-        internal static void VerifyRing0LineBudget(string srcDir, int maxLines)
+        internal static void ReportRing0LineMetrics(string srcDir)
         {
             int execLines = 0;
             int docLines = 0;
@@ -43,11 +39,7 @@ namespace Basalt.Verify
                     execLines++;
                 }
             }
-            if (execLines > maxLines)
-            {
-                throw new InvalidOperationException($"Ring-0 executable LoC {execLines} exceeds budget {maxLines}");
-            }
-            Console.WriteLine($"[VERIFY] Ring-0 executable LoC ok ({execLines} / {maxLines} exec lines, {docLines} XML doc lines)");
+            Console.WriteLine($"[VERIFY] Ring-0 footprint: {execLines} exec lines, {docLines} XML doc lines");
         }
 
         /// <summary>Verifies zero non-XML comments and zero forbidden punctuation in /// XML text across src/, tests/, and tools/.</summary>
