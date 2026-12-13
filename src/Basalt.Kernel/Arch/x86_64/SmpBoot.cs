@@ -55,8 +55,11 @@ namespace Basalt.Kernel.Arch.X86_64
             CpuLocal.GetCpuSlot(0u)->ApicId = bspApicId;
             AcpiMadt.SyncBspApicId(bspApicId);
 
+            ulong truncated = AcpiMadt.TotalEnabledCpuCount > AcpiMadt.DiscoveredCpuCount ? 1UL : 0UL;
             Telemetry.Begin("smp", "acpi_madt", "pass");
             Telemetry.FieldDec("cpus", AcpiMadt.DiscoveredCpuCount);
+            Telemetry.FieldDec("madt_total", AcpiMadt.TotalEnabledCpuCount);
+            Telemetry.FieldDec("truncated", truncated);
             Telemetry.FieldHex("lapic", AcpiMadt.LocalApicPhysAddr);
             Telemetry.FieldHex("pm_port", AcpiMadt.PmTimerPort);
             Telemetry.End();
@@ -65,6 +68,7 @@ namespace Basalt.Kernel.Arch.X86_64
             Telemetry.FieldDec("tsc_dl", LocalApic.UseTscDeadline ? 1UL : 0UL);
             Telemetry.FieldDec("x2apic", LocalApic.UseX2Apic ? 1UL : 0UL);
             Telemetry.FieldDec("tsc_hz", LocalApic.TscHz);
+            Telemetry.FieldDec("cal_src", (ulong)LocalApic.CalibrationSource);
             Telemetry.End();
 
             SerialCom1.Write("[BASALT] ACPI MADT discovered ");
@@ -92,6 +96,8 @@ namespace Basalt.Kernel.Arch.X86_64
             Telemetry.Begin("smp", "smp_online", "pass");
             Telemetry.FieldDec("online", CpuLocal.OnlineCpuCount);
             Telemetry.FieldDec("discovered", AcpiMadt.DiscoveredCpuCount);
+            Telemetry.FieldDec("madt_total", AcpiMadt.TotalEnabledCpuCount);
+            Telemetry.FieldDec("truncated", truncated);
             Telemetry.FieldDec("cpu_frames", CpuLocal.AllocatedFrameCount);
             Telemetry.End();
 
@@ -107,8 +113,8 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <param name="memMapBuffer">Captured UEFI memory map bytes.</param>
         /// <param name="memMapSize">Valid byte length of the memory map.</param>
         /// <param name="descriptorSize">Stride of each descriptor in bytes.</param>
-        /// <returns>4 KiB-aligned low physical address below 1 MiB.</returns>
-        private static ulong SelectTrampolinePage(byte* memMapBuffer, nuint memMapSize, nuint descriptorSize)
+        /// <returns>4 KiB-aligned low physical address below 1 MiB, or 0 if no conventional page is available.</returns>
+        internal static ulong SelectTrampolinePage(byte* memMapBuffer, nuint memMapSize, nuint descriptorSize)
         {
             if (memMapBuffer != null && descriptorSize >= (nuint)sizeof(EfiMemoryDescriptor))
             {
@@ -129,7 +135,7 @@ namespace Basalt.Kernel.Arch.X86_64
                     }
                 }
             }
-            return 0x8000UL;
+            return 0UL;
         }
 
         /// <summary>Maps a temporary low-memory startup trampoline, starts every AP via INIT-SIPI-SIPI, restores memory, and clears PML4[0].</summary>
@@ -140,6 +146,11 @@ namespace Basalt.Kernel.Arch.X86_64
         private static bool BringUpAllAps(byte* memMapBuffer, nuint memMapSize, nuint descriptorSize)
         {
             ulong trampPhys = SelectTrampolinePage(memMapBuffer, memMapSize, descriptorSize);
+            if (trampPhys == 0)
+            {
+                SerialCom1.WriteLine("[FAIL] No conventional low-memory page in [0x8000, 0x70000] for AP trampoline");
+                return false;
+            }
             ulong trampLen = CpuNative.GetApTrampolineEnd() - CpuNative.GetApTrampolineStart();
             if (trampLen == 0 || trampLen > 0x0D00UL)
             {

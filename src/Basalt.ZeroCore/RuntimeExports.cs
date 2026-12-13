@@ -108,62 +108,94 @@ namespace System.Runtime
     /// <summary>Minimal type-casting helper stubs required by the NativeAOT IL compiler metadata contract.</summary>
     internal static unsafe class TypeCast
     {
-        /// <summary>Returns the object reference unchanged in Ring-0 code that avoids polymorphic class casts.</summary>
+        /// <summary>Traps immediately on an unsupported polymorphic class cast in zero-GC code.</summary>
         /// <param name="targetType">Target method table pointer.</param>
         /// <param name="obj">Source object reference.</param>
-        /// <returns>The original object reference.</returns>
-        internal static object CheckCastClass(Internal.Runtime.MethodTable* targetType, object obj) => obj;
+        /// <returns>Does not return.</returns>
+        internal static object CheckCastClass(Internal.Runtime.MethodTable* targetType, object obj)
+        {
+            Internal.Runtime.CompilerHelpers.ThrowHelpers.ThrowInvalidCastException();
+            return null;
+        }
 
-        /// <summary>Returns the object reference unchanged for special class cast checks.</summary>
+        /// <summary>Traps immediately on an unsupported special class cast in zero-GC code.</summary>
         /// <param name="targetType">Target method table pointer.</param>
         /// <param name="obj">Source object reference.</param>
         /// <param name="throwIfNotFound">Indicates whether a failed cast would throw.</param>
-        /// <returns>The original object reference.</returns>
-        internal static object CheckCastClassSpecial(Internal.Runtime.MethodTable* targetType, object obj, bool throwIfNotFound) => obj;
+        /// <returns>Does not return.</returns>
+        internal static object CheckCastClassSpecial(Internal.Runtime.MethodTable* targetType, object obj, bool throwIfNotFound)
+        {
+            Internal.Runtime.CompilerHelpers.ThrowHelpers.ThrowInvalidCastException();
+            return null;
+        }
 
-        /// <summary>Returns the object reference unchanged for general type cast checks.</summary>
+        /// <summary>Traps immediately on an unsupported general type cast in zero-GC code.</summary>
         /// <param name="targetType">Target method table pointer.</param>
         /// <param name="obj">Source object reference.</param>
-        /// <returns>The original object reference.</returns>
-        internal static object CheckCastAny(Internal.Runtime.MethodTable* targetType, object obj) => obj;
+        /// <returns>Does not return.</returns>
+        internal static object CheckCastAny(Internal.Runtime.MethodTable* targetType, object obj)
+        {
+            Internal.Runtime.CompilerHelpers.ThrowHelpers.ThrowInvalidCastException();
+            return null;
+        }
 
-        /// <summary>Returns the object reference unchanged for interface cast checks.</summary>
+        /// <summary>Traps immediately on an unsupported interface cast in zero-GC code.</summary>
         /// <param name="targetType">Target interface method table pointer.</param>
         /// <param name="obj">Source object reference.</param>
-        /// <returns>The original object reference.</returns>
-        internal static object CheckCastInterface(Internal.Runtime.MethodTable* targetType, object obj) => obj;
+        /// <returns>Does not return.</returns>
+        internal static object CheckCastInterface(Internal.Runtime.MethodTable* targetType, object obj)
+        {
+            Internal.Runtime.CompilerHelpers.ThrowHelpers.ThrowInvalidCastException();
+            return null;
+        }
 
-        /// <summary>Reports non-matching class instance checks in zero-allocation code.</summary>
+        /// <summary>Traps immediately on an unsupported class instance check in zero-GC code.</summary>
         /// <param name="targetType">Target class method table pointer.</param>
         /// <param name="obj">Source object reference.</param>
-        /// <returns>Always null in Ring-0 code.</returns>
-        internal static object IsInstanceOfClass(Internal.Runtime.MethodTable* targetType, object obj) => null;
+        /// <returns>Does not return.</returns>
+        internal static object IsInstanceOfClass(Internal.Runtime.MethodTable* targetType, object obj)
+        {
+            Internal.Runtime.CompilerHelpers.ThrowHelpers.ThrowInvalidCastException();
+            return null;
+        }
 
-        /// <summary>Reports non-matching general instance checks in zero-allocation code.</summary>
+        /// <summary>Traps immediately on an unsupported general instance check in zero-GC code.</summary>
         /// <param name="targetType">Target method table pointer.</param>
         /// <param name="obj">Source object reference.</param>
-        /// <returns>Always null in Ring-0 code.</returns>
-        internal static object IsInstanceOfAny(Internal.Runtime.MethodTable* targetType, object obj) => null;
+        /// <returns>Does not return.</returns>
+        internal static object IsInstanceOfAny(Internal.Runtime.MethodTable* targetType, object obj)
+        {
+            Internal.Runtime.CompilerHelpers.ThrowHelpers.ThrowInvalidCastException();
+            return null;
+        }
 
-        /// <summary>Reports non-matching interface instance checks in zero-allocation code.</summary>
+        /// <summary>Traps immediately on an unsupported interface instance check in zero-GC code.</summary>
         /// <param name="targetType">Target interface method table pointer.</param>
         /// <param name="obj">Source object reference.</param>
-        /// <returns>Always null in Ring-0 code.</returns>
-        internal static object IsInstanceOfInterface(Internal.Runtime.MethodTable* targetType, object obj) => null;
+        /// <returns>Does not return.</returns>
+        internal static object IsInstanceOfInterface(Internal.Runtime.MethodTable* targetType, object obj)
+        {
+            Internal.Runtime.CompilerHelpers.ThrowHelpers.ThrowInvalidCastException();
+            return null;
+        }
 
-        /// <summary>No-op reference array element store stub required by the NativeAOT runtime schema.</summary>
+        /// <summary>Traps immediately on an unsupported reference array element store in zero-GC code.</summary>
         /// <param name="array">Target array instance.</param>
         /// <param name="index">Element index.</param>
         /// <param name="obj">Value to store.</param>
-        internal static void StelemRef(Array array, nint index, object obj) { }
+        internal static void StelemRef(Array array, nint index, object obj)
+        {
+            Internal.Runtime.CompilerHelpers.ThrowHelpers.ThrowInvalidCastException();
+        }
 
-        /// <summary>Halts execution if unreachable reference array element address code is ever invoked.</summary>
+        /// <summary>Traps immediately on an unsupported reference array element address lookup in zero-GC code.</summary>
         /// <param name="array">Target array instance.</param>
         /// <param name="index">Element index.</param>
         /// <param name="type">Expected element method table pointer.</param>
         /// <returns>Does not return.</returns>
         internal static ref object LdelemaRef(Array array, nint index, Internal.Runtime.MethodTable* type)
         {
+            Internal.Runtime.CompilerHelpers.ThrowHelpers.ThrowInvalidCastException();
             while (true) { }
         }
     }
@@ -204,12 +236,14 @@ namespace Internal.Runtime.CompilerHelpers
         internal static void RunModuleInitializers() { }
     }
 
-    /// <summary>Provides deterministic halt-on-fault stubs for compiler-emitted exception throw helpers.</summary>
-    internal static class ThrowHelpers
+    /// <summary>Provides deterministic fail-fast trap stubs for compiler-emitted exception throw helpers.</summary>
+    internal static unsafe class ThrowHelpers
     {
-        /// <summary>Spins indefinitely when an unrecoverable compiler throw helper executes.</summary>
+        /// <summary>Triggers a deterministic null-guard hardware page fault when an unrecoverable throw helper executes.</summary>
         private static void HaltForever()
         {
+            byte* p = null;
+            *p = 0;
             while (true) { }
         }
 
@@ -262,11 +296,11 @@ namespace Basalt.ZeroCore
         [RuntimeExport("RhpGcPoll")]
         internal static void RhpGcPoll() { }
 
-        /// <summary>Halts execution if NativeAOT fallback fail-fast is triggered.</summary>
+        /// <summary>Traps immediately if NativeAOT fallback fail-fast is triggered.</summary>
         [RuntimeExport("RhpFallbackFailFast")]
         internal static void RhpFallbackFailFast()
         {
-            while (true) { }
+            Internal.Runtime.CompilerHelpers.ThrowHelpers.ThrowInvalidCastException();
         }
     }
 }

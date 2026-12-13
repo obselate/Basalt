@@ -2,13 +2,13 @@ using Basalt.Kernel.Sync;
 
 namespace Basalt.Kernel.Arch.X86_64
 {
-    /// <summary>Provides polled 115200 8N1 diagnostic serial output over PC COM1 (0x3F8) serialized by a rank-4 spinlock.</summary>
+    /// <summary>Provides polled 115200 8N1 diagnostic serial output over PC COM1 (0x3F8) serialized by a rank-5 spinlock.</summary>
     internal static unsafe class SerialCom1
     {
         /// <summary>Base I/O port address for COM1 UART.</summary>
         private const ushort Com1Base = 0x3F8;
 
-        /// <summary>Innermost rank-4 IRQ-safe ticket spinlock serializing COM1 and telemetry lines across cores.</summary>
+        /// <summary>Innermost rank-5 IRQ-safe ticket spinlock serializing COM1 and telemetry lines across cores.</summary>
         internal static TicketSpinLock SerialLock;
 
         /// <summary>Configures COM1 UART at 115200 baud, 8 data bits, no parity, 1 stop bit, with FIFO enabled.</summary>

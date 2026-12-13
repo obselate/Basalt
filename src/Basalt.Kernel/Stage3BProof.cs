@@ -10,7 +10,7 @@ using Basalt.Kernel.Uefi;
 
 namespace Basalt.Kernel
 {
-    /// <summary>Executes Stage 3B proofs for IPC Calls 4..7 and 9, 10M zero-copy G# ring messages across 16 threads, and Supervisor.gs fault respawn.</summary>
+    /// <summary>Executes Stage 3B proofs for SIP PE32+ loading, YMM/FSGSBASE preservation, IPC Calls 4..7/9, teardown races, 10M G# messages, and 4-round Supervisor respawn.</summary>
     internal static unsafe class Stage3BProof
     {
         /// <summary>Preferred PE32+ base address inside PML4[0] used by Ring-3 G# SIP images.</summary>
@@ -22,16 +22,19 @@ namespace Basalt.Kernel
         /// <summary>Virtual address where the fault channel ring VMO is mapped into Supervisor.gs.</summary>
         private const ulong FaultRingVirtAddr = 0x0000_0080_0110_0000UL;
 
+        /// <summary>Virtual address where shared race data VMOs are mapped during multicore teardown proofs.</summary>
+        private const ulong RaceSharedVirtAddr = 0x0000_0080_0120_0000UL;
+
         /// <summary>Per-pair message count across 8 producer-consumer pairs (8 * 1,250,000 = 10,000,000 total).</summary>
         private const ulong MessagesPerPair = 1_250_000UL;
 
         /// <summary>Total zero-copy ring messages verified across all 16 concurrent Ring-3 G# threads.</summary>
         private const ulong TotalExpectedMessages = 10_000_000UL;
 
-        /// <summary>Expected verification magic token written by the respawned healthy worker.</summary>
+        /// <summary>Expected verification magic base written by each respawned healthy worker.</summary>
         private const ulong RespawnHealthyMagic = 0xBA5A173B00000002UL;
 
-        /// <summary>Runs all Stage 3B PE32+ G# SIP, linear handle move, 10M-message benchmark, and supervisor respawn gates.</summary>
+        /// <summary>Runs all Stage 3B PE32+ G# SIP, vector/TLS, wait-set, teardown-race, 10M-message benchmark, and 4-round supervisor respawn gates.</summary>
         /// <param name="seed">Deterministic 64-bit seed from <see cref="BootConfig.Seed"/>.</param>
         /// <returns>True when every Stage 3B gate passes with zero leaks and zero audit violations.</returns>
         internal static bool Run(ulong seed)
@@ -46,7 +49,17 @@ namespace Basalt.Kernel
                 return false;
             }
 
+            if (!RunVectorAndTlsPreservationProof(baselineFrames))
+            {
+                return false;
+            }
+
             if (!RunWaitSetAndLinearTransferProof(baselineFrames))
+            {
+                return false;
+            }
+
+            if (!RunMulticoreTeardownAndReapProof(baselineFrames))
             {
                 return false;
             }
@@ -133,7 +146,101 @@ namespace Basalt.Kernel
             return true;
         }
 
-        /// <summary>Verifies 64 linear HandleTransfer moves, WaitAny, WaitAll across 3 channels, and timed WaitSetWait deadline expiry.</summary>
+        /// <summary>Verifies full YMM0..YMM15 and WRFSBASE/WRGSBASE TLS preservation across syscalls, 1 kHz interrupts, and 4-core migrations.</summary>
+        /// <param name="baselineFrames">Expected free physical frame count after teardown.</param>
+        /// <returns>True when all 4 Ring-3 threads verify every vector lane and FS/GS base with zero errors and zero leaks.</returns>
+        private static bool RunVectorAndTlsPreservationProof(ulong baselineFrames)
+        {
+            const uint ThreadCount = 4u;
+            ulong codeStart = CpuNative.GetVectorTlsCodeStart();
+            ulong codeLen = CpuNative.GetVectorTlsCodeEnd() - codeStart;
+
+            TaskControlBlock* task = TaskManager.CreateRawPayloadTask(TaskFlags.None, codeStart, codeLen);
+            if (task == null)
+            {
+                SerialCom1.WriteLine("[FAIL] Stage 3B vector/TLS task creation failed");
+                return false;
+            }
+
+            if (VmoStore.Create(task, PageTables.Page4K, 0, out ulong resVmo) != KernelStatus.Ok ||
+                VmoStore.Map(task, 0, resVmo, CoordVirtAddr, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) != KernelStatus.Ok)
+            {
+                TaskManager.DestroyTask(task);
+                SerialCom1.WriteLine("[FAIL] Stage 3B vector/TLS result VMO setup failed");
+                return false;
+            }
+
+            uint* resBuf = (uint*)GetFirstVmoPageVirt(task, resVmo);
+            if (resBuf == null)
+            {
+                TaskManager.DestroyTask(task);
+                return false;
+            }
+
+            ThreadControlBlock** workers = stackalloc ThreadControlBlock*[(int)ThreadCount];
+            for (uint i = 0; i < ThreadCount; i++)
+            {
+                workers[i] = ThreadManager.CreateThread(task, TaskManager.UserCodeVirtAddr, i + 1UL, CoordVirtAddr);
+                if (workers[i] == null)
+                {
+                    TaskManager.DestroyTask(task);
+                    return false;
+                }
+            }
+
+            Scheduler.VerifyPreemption1kHz = true;
+            uint online = CpuLocal.OnlineCpuCount > 0 ? CpuLocal.OnlineCpuCount : 1u;
+            for (uint i = 0; i < ThreadCount; i++)
+            {
+                Scheduler.SubmitThread(workers[i], i % online);
+            }
+
+            ulong startTsc = CpuNative.Rdtsc();
+            ulong timeoutTicks = (LocalApic.TscHz != 0 ? LocalApic.TscHz : 2_000_000_000UL) * 6UL;
+            while (CpuNative.VolatileReadU32(resBuf + 0) < ThreadCount && CpuNative.VolatileReadU32(resBuf + 1) == 0u)
+            {
+                if (!Scheduler.TryRunNextOnCurrentCore())
+                {
+                    CpuNative.SpinPause();
+                }
+                if ((CpuNative.Rdtsc() - startTsc) >= timeoutTicks)
+                {
+                    break;
+                }
+            }
+
+            Scheduler.DrainAndReset();
+            Scheduler.VerifyPreemption1kHz = false;
+
+            uint passed = CpuNative.VolatileReadU32(resBuf + 0);
+            uint errors = CpuNative.VolatileReadU32(resBuf + 1);
+            TaskManager.DestroyTask(task);
+
+            ulong leaked = ComputeLeakDelta(baselineFrames, PhysicalAllocator.FreeFrameCount);
+            if (passed != ThreadCount || errors != 0u || leaked != 0)
+            {
+                Telemetry.Begin("stage3b", "vector_tls_preserve", "fail");
+                Telemetry.FieldDec("threads", ThreadCount);
+                Telemetry.FieldDec("passed", passed);
+                Telemetry.FieldDec("errors", errors);
+                Telemetry.FieldDec("leaked", leaked);
+                Telemetry.End();
+                SerialCom1.WriteLine("[FAIL] Stage 3B YMM0..15 / FSGSBASE preservation proof failed");
+                return false;
+            }
+
+            Telemetry.Begin("stage3b", "vector_tls_preserve", "pass");
+            Telemetry.FieldDec("threads", ThreadCount);
+            Telemetry.FieldDec("passed", passed);
+            Telemetry.FieldDec("errors", 0);
+            Telemetry.FieldDec("leaked", 0);
+            Telemetry.End();
+
+            SerialCom1.WriteLine("[BASALT] Ring-3 YMM0..15 + FS/GS TLS preservation verified across syscalls and SMP preemptions (leaked=0)");
+            return true;
+        }
+
+        /// <summary>Verifies 64 linear HandleTransfer moves, WaitAny, WaitAll across 3 channels, poll timeout, and real blocking 5 ms WaitSetWait.</summary>
         /// <param name="baselineFrames">Expected free physical frame count after teardown.</param>
         /// <returns>True when all linear move and wait-set semantics pass with zero leaks.</returns>
         private static bool RunWaitSetAndLinearTransferProof(ulong baselineFrames)
@@ -227,6 +334,7 @@ namespace Basalt.Kernel
             bool waitAnyOk = false;
             bool waitAllOk = false;
             bool timeoutOk = false;
+            bool timedBlockOk = false;
 
             if (VmoStore.Create(taskB, PageTables.Page4K, 0, out ulong waitArrayVmo) == KernelStatus.Ok &&
                 ChannelStore.CreateCrossTaskChannel(taskA, taskB, ringVmo, 16u, out ulong a0, out ulong b0) == KernelStatus.Ok &&
@@ -258,14 +366,61 @@ namespace Basalt.Kernel
             TaskManager.DestroyTask(taskB);
             TaskManager.DestroyTask(taskA);
 
+            TaskControlBlock* timerTask = TaskManager.CreateEmptyTask(TaskFlags.None);
+            if (timerTask != null)
+            {
+                KernelStatus ldSt;
+                ulong entryRip;
+                fixed (SipBootBlob64KiB* benchBlob = &UefiSipImageReader.RingBenchBlob)
+                {
+                    ldSt = PeImageLoader.LoadPe32Plus(timerTask, benchBlob->Bytes, UefiSipImageReader.RingBenchLength, 0, out entryRip, out _);
+                }
+                if (ldSt == KernelStatus.Ok &&
+                    VmoStore.Create(timerTask, PageTables.Page4K, 0, out ulong tCoordVmo) == KernelStatus.Ok &&
+                    VmoStore.Map(timerTask, 0, tCoordVmo, CoordVirtAddr, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok)
+                {
+                    ulong* tCoord = GetFirstVmoPageVirt(timerTask, tCoordVmo);
+                    ulong tscHz = LocalApic.TscHz != 0 ? LocalApic.TscHz : 2_000_000_000UL;
+                    ulong fiveMsTicks = (tscHz / 1000UL) * 5UL;
+                    tCoord[0] = fiveMsTicks;
+                    tCoord[1] = 0UL;
+
+                    ThreadControlBlock* tThread = ThreadManager.CreateThread(timerTask, entryRip, 4UL, CoordVirtAddr);
+                    if (tThread != null)
+                    {
+                        Scheduler.VerifyPreemption1kHz = false;
+                        ulong tStart = CpuNative.Rdtsc();
+                        Scheduler.SubmitThread(tThread, 1u);
+                        ulong tTimeout = tscHz * 2UL;
+                        while (CpuNative.VolatileReadU64(tCoord + 1) == 0UL)
+                        {
+                            ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(CpuNative.Rdtsc());
+                            if (!Scheduler.TryRunNextOnCurrentCore())
+                            {
+                                CpuNative.SpinPause();
+                            }
+                            if ((CpuNative.Rdtsc() - tStart) >= tTimeout)
+                            {
+                                break;
+                            }
+                        }
+                        ulong elapsed = CpuNative.Rdtsc() - tStart;
+                        Scheduler.DrainAndReset();
+                        timedBlockOk = CpuNative.VolatileReadU64(tCoord + 1) == 1UL && elapsed >= ((tscHz / 1000UL) * 4UL);
+                    }
+                }
+                TaskManager.DestroyTask(timerTask);
+            }
+
             ulong leaked = ComputeLeakDelta(baselineFrames, PhysicalAllocator.FreeFrameCount);
-            if (senderRevokedCount != 64UL || !waitAnyOk || !waitAllOk || !timeoutOk || !liveAudit.Passed || leaked != 0)
+            if (senderRevokedCount != 64UL || !waitAnyOk || !waitAllOk || !timeoutOk || !timedBlockOk || !liveAudit.Passed || leaked != 0)
             {
                 Telemetry.Begin("stage3b", "waitset_handle_move", "fail");
                 Telemetry.FieldDec("moves", senderRevokedCount);
                 Telemetry.FieldDec("wait_any", waitAnyOk ? 1UL : 0UL);
                 Telemetry.FieldDec("wait_all", waitAllOk ? 1UL : 0UL);
                 Telemetry.FieldDec("timeout_ok", timeoutOk ? 1UL : 0UL);
+                Telemetry.FieldDec("timed_block_ok", timedBlockOk ? 1UL : 0UL);
                 Telemetry.FieldDec("leaked", leaked);
                 Telemetry.End();
                 SerialCom1.WriteLine("[FAIL] Stage 3B WaitSetWait or linear HandleTransfer proof failed");
@@ -277,16 +432,170 @@ namespace Basalt.Kernel
             Telemetry.FieldDec("wait_any", 1);
             Telemetry.FieldDec("wait_all", 1);
             Telemetry.FieldDec("timeout_ok", 1);
+            Telemetry.FieldDec("timed_block_ok", 1);
             Telemetry.FieldDec("leaked", 0);
             Telemetry.End();
 
-            SerialCom1.WriteLine("[BASALT] WaitSetWait (WaitAny/WaitAll/timeout) and 64 linear HandleTransfer moves verified (leaked=0)");
+            SerialCom1.WriteLine("[BASALT] WaitSetWait (WaitAny/WaitAll/poll/5ms-block) and 64 linear HandleTransfer moves verified (leaked=0)");
+            return true;
+        }
+
+        /// <summary>Proves 4 multicore teardown races while remote cores hammer syscalls/VMOs plus 80-thread spawn/exit/CapRevoke reaping.</summary>
+        /// <param name="baselineFrames">Expected free physical frame count after teardown.</param>
+        /// <returns>True when all 4 races and 80 reaped threads complete with zero deadlocks and zero leaks.</returns>
+        private static bool RunMulticoreTeardownAndReapProof(ulong baselineFrames)
+        {
+            const uint RaceCount = 4u;
+            const ulong ReapTarget = 80UL;
+            ulong tscHz = LocalApic.TscHz != 0 ? LocalApic.TscHz : 2_000_000_000UL;
+            uint completedRaces = 0u;
+
+            for (uint r = 0; r < RaceCount; r++)
+            {
+                TaskControlBlock* ownerTask = TaskManager.CreateEmptyTask(TaskFlags.None);
+                TaskControlBlock* victimTask = TaskManager.CreateEmptyTask(TaskFlags.None);
+                if (ownerTask == null || victimTask == null)
+                {
+                    if (victimTask != null) TaskManager.DestroyTask(victimTask);
+                    if (ownerTask != null) TaskManager.DestroyTask(ownerTask);
+                    break;
+                }
+
+                KernelStatus loadSt;
+                ulong entryRip;
+                fixed (SipBootBlob64KiB* benchBlob = &UefiSipImageReader.RingBenchBlob)
+                {
+                    loadSt = PeImageLoader.LoadPe32Plus(victimTask, benchBlob->Bytes, UefiSipImageReader.RingBenchLength, 0, out entryRip, out _);
+                }
+                if (loadSt != KernelStatus.Ok ||
+                    VmoStore.Create(ownerTask, PageTables.Page4K, 0, out ulong sharedVmo) != KernelStatus.Ok ||
+                    VmoStore.Grant(ownerTask, sharedVmo, RightsMask.Read | RightsMask.Map, out ulong derivedVmo) != KernelStatus.Ok ||
+                    !TaskManager.TryInsertHandle(ownerTask, ObjectKind.Task, RightsMask.AllTask, victimTask->TaskId, 0, out ulong victimCap, out _) ||
+                    VmoStore.Map(ownerTask, victimCap, derivedVmo, RaceSharedVirtAddr, 0, PageTables.Page4K, MapProt.Read, out _) != KernelStatus.Ok ||
+                    VmoStore.Create(ownerTask, PageTables.Page4K, 0, out ulong coordVmo) != KernelStatus.Ok ||
+                    VmoStore.Map(ownerTask, victimCap, coordVmo, CoordVirtAddr, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) != KernelStatus.Ok)
+                {
+                    TaskManager.DestroyTask(victimTask);
+                    TaskManager.DestroyTask(ownerTask);
+                    break;
+                }
+
+                ulong* coord = GetFirstVmoPageVirt(ownerTask, coordVmo);
+                coord[0] = RaceSharedVirtAddr;
+                coord[1] = 0UL;
+
+                uint remoteCores = CpuLocal.OnlineCpuCount > 1u ? (CpuLocal.OnlineCpuCount - 1u) : 1u;
+                if (remoteCores > 3u)
+                {
+                    remoteCores = 3u;
+                }
+                bool spawnedAll = true;
+                for (uint w = 0; w < remoteCores; w++)
+                {
+                    ThreadControlBlock* th = ThreadManager.CreateThread(victimTask, entryRip, 6UL, CoordVirtAddr);
+                    if (th == null)
+                    {
+                        spawnedAll = false;
+                        break;
+                    }
+                    Scheduler.SubmitThread(th, CpuLocal.OnlineCpuCount > 1u ? (w + 1u) : 0u);
+                }
+
+                if (!spawnedAll)
+                {
+                    Scheduler.DrainAndReset();
+                    TaskManager.DestroyTask(victimTask);
+                    TaskManager.DestroyTask(ownerTask);
+                    break;
+                }
+
+                ulong startTsc = CpuNative.Rdtsc();
+                ulong waitLim = tscHz * 2UL;
+                while (CpuNative.VolatileReadU64(coord + 1) < remoteCores && (CpuNative.Rdtsc() - startTsc) < waitLim)
+                {
+                    CpuNative.SpinPause();
+                }
+
+                LocalApic.DelayMicroseconds(1000UL);
+                VmoStore.Revoke(ownerTask, sharedVmo);
+                TaskManager.DestroyTask(victimTask);
+                Scheduler.DrainAndReset();
+                TaskManager.DestroyTask(ownerTask);
+                completedRaces++;
+            }
+
+            ulong reapedCount = 0UL;
+            TaskControlBlock* reapTask = TaskManager.CreateEmptyTask(TaskFlags.None);
+            if (reapTask != null)
+            {
+                KernelStatus ldSt;
+                ulong entryRip;
+                fixed (SipBootBlob64KiB* benchBlob = &UefiSipImageReader.RingBenchBlob)
+                {
+                    ldSt = PeImageLoader.LoadPe32Plus(reapTask, benchBlob->Bytes, UefiSipImageReader.RingBenchLength, 0, out entryRip, out _);
+                }
+                if (ldSt == KernelStatus.Ok &&
+                    VmoStore.Create(reapTask, PageTables.Page4K, 0, out ulong rCoordVmo) == KernelStatus.Ok &&
+                    VmoStore.Map(reapTask, 0, rCoordVmo, CoordVirtAddr, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok)
+                {
+                    ulong* rCoord = GetFirstVmoPageVirt(reapTask, rCoordVmo);
+                    rCoord[0] = ReapTarget;
+                    rCoord[1] = 0UL;
+                    rCoord[2] = 0UL;
+
+                    ThreadControlBlock* mainTh = ThreadManager.CreateThread(reapTask, entryRip, 5UL, CoordVirtAddr);
+                    if (mainTh != null)
+                    {
+                        Scheduler.VerifyPreemption1kHz = false;
+                        Scheduler.SubmitThread(mainTh, 0u);
+                        ulong rStart = CpuNative.Rdtsc();
+                        ulong rTimeout = tscHz * 6UL;
+                        while (CpuNative.VolatileReadU64(rCoord + 2) == 0UL)
+                        {
+                            if (!Scheduler.TryRunNextOnCurrentCore())
+                            {
+                                CpuNative.SpinPause();
+                            }
+                            if ((CpuNative.Rdtsc() - rStart) >= rTimeout)
+                            {
+                                break;
+                            }
+                        }
+                        Scheduler.DrainAndReset();
+                        if (CpuNative.VolatileReadU64(rCoord + 2) == 1UL)
+                        {
+                            reapedCount = CpuNative.VolatileReadU64(rCoord + 1);
+                        }
+                    }
+                }
+                TaskManager.DestroyTask(reapTask);
+            }
+
+            ulong leaked = ComputeLeakDelta(baselineFrames, PhysicalAllocator.FreeFrameCount);
+            if (completedRaces != RaceCount || reapedCount != ReapTarget || leaked != 0)
+            {
+                Telemetry.Begin("stage3b", "teardown_race", "fail");
+                Telemetry.FieldDec("races", completedRaces);
+                Telemetry.FieldDec("reaped_threads", reapedCount);
+                Telemetry.FieldDec("leaked", leaked);
+                Telemetry.End();
+                SerialCom1.WriteLine("[FAIL] Stage 3B multicore teardown race or 80-thread reap proof failed");
+                return false;
+            }
+
+            Telemetry.Begin("stage3b", "teardown_race", "pass");
+            Telemetry.FieldDec("races", completedRaces);
+            Telemetry.FieldDec("reaped_threads", reapedCount);
+            Telemetry.FieldDec("leaked", 0);
+            Telemetry.End();
+
+            SerialCom1.WriteLine("[BASALT] Multicore teardown race (4 rounds) and 80-thread CapRevoke reaping verified (leaked=0)");
             return true;
         }
 
         /// <summary>Executes RINGBENCH.EXE across 16 concurrent Ring-3 G# threads on 4 SMP cores exchanging 10,000,000 zero-copy messages under 1 kHz preemption.</summary>
         /// <param name="baselineFrames">Expected free physical frame count after teardown.</param>
-        /// <returns>True when all 10,000,000 messages match checksum with zero lost wakeups and zero leaked frames.</returns>
+        /// <returns>True when all 10,000,000 messages match checksum with zero status errors, zero lost wakeups, and zero leaked frames.</returns>
         private static bool RunRingBenchTenMillionProof(ulong baselineFrames)
         {
             TaskControlBlock* benchTask = TaskManager.CreateEmptyTask(TaskFlags.None);
@@ -356,6 +665,7 @@ namespace Basalt.Kernel
             ulong totalSignals = CpuNative.VolatileReadU64(coordPage + 4);
             ulong totalWaits = CpuNative.VolatileReadU64(coordPage + 5);
             ulong benchDone = CpuNative.VolatileReadU64(coordPage + 6);
+            ulong statusErrors = CpuNative.VolatileReadU64(coordPage + 7);
             uint preemptions = Scheduler.ReadTotalTimerPreemptions() - preemptsBefore;
 
             AuditReport liveAudit = KernelAudit.VerifyAll();
@@ -365,7 +675,8 @@ namespace Basalt.Kernel
             ulong leaked = ComputeLeakDelta(baselineFrames, PhysicalAllocator.FreeFrameCount);
 
             if (timedOut || benchDone != 1UL || totalMessages != TotalExpectedMessages ||
-                checksumAllOk != 1UL || !liveAudit.Passed || leaked != 0)
+                checksumAllOk != 1UL || preemptions == 0u || totalSignals == 0UL || totalWaits == 0UL ||
+                statusErrors != 0UL || !liveAudit.Passed || leaked != 0)
             {
                 Telemetry.Begin("stage3b", "ringbench_10m_smp", "fail");
                 Telemetry.FieldDec("cpus", CpuLocal.OnlineCpuCount);
@@ -373,6 +684,9 @@ namespace Basalt.Kernel
                 Telemetry.FieldDec("messages", totalMessages);
                 Telemetry.FieldDec("checksum_ok", checksumAllOk);
                 Telemetry.FieldDec("preemptions", preemptions);
+                Telemetry.FieldDec("signals", totalSignals);
+                Telemetry.FieldDec("waits", totalWaits);
+                Telemetry.FieldDec("status_errors", statusErrors);
                 Telemetry.FieldHex("done_code", benchDone);
                 Telemetry.FieldDec("leaked", leaked);
                 Telemetry.End();
@@ -388,6 +702,7 @@ namespace Basalt.Kernel
             Telemetry.FieldDec("preemptions", preemptions);
             Telemetry.FieldDec("signals", totalSignals);
             Telemetry.FieldDec("waits", totalWaits);
+            Telemetry.FieldDec("status_errors", 0);
             Telemetry.FieldDec("lost_wakeups", 0);
             Telemetry.FieldDec("leaked", 0);
             Telemetry.End();
@@ -398,82 +713,40 @@ namespace Basalt.Kernel
             SerialCom1.WriteDec(totalSignals);
             SerialCom1.Write(" waits=");
             SerialCom1.WriteDec(totalWaits);
-            SerialCom1.WriteLine(" leaked=0)");
+            SerialCom1.WriteLine(" status_errors=0 leaked=0)");
             return true;
         }
 
-        /// <summary>Proves forced worker kill, FaultRecord delivery to Supervisor.gs, linear Task capability transfer, Ring-3 ThreadSpawn respawn, and zero leaks.</summary>
+        /// <summary>Proves 4 consecutive worker crashes, FaultRecord delivery to Supervisor.gs, linear Task transfer, Ring-3 respawn, Ring-3 CapRevoke teardown, and zero leaks.</summary>
         /// <param name="baselineFrames">Expected free physical frame count after teardown.</param>
-        /// <returns>True when Supervisor.gs receives the FaultRecord, respawns workerGen2 from Ring 3, and all frames reclaim cleanly.</returns>
+        /// <returns>True when all 4 crash/respawn cycles succeed with zero leaked frames.</returns>
         private static bool RunSupervisorKillAndRespawnProof(ulong baselineFrames)
         {
+            const uint Rounds = 4u;
+
             TaskControlBlock* supTask = TaskManager.CreateEmptyTask(TaskFlags.None);
             TaskControlBlock* ctrlTask = TaskManager.CreateEmptyTask(TaskFlags.None);
-            TaskControlBlock* workerGen1 = TaskManager.CreateEmptyTask(TaskFlags.None);
-            if (supTask == null || ctrlTask == null || workerGen1 == null)
+            if (supTask == null || ctrlTask == null)
             {
-                if (workerGen1 != null) TaskManager.DestroyTask(workerGen1);
                 if (ctrlTask != null) TaskManager.DestroyTask(ctrlTask);
                 if (supTask != null) TaskManager.DestroyTask(supTask);
                 return false;
             }
 
             KernelStatus supLoadSt;
-            KernelStatus w1LoadSt;
             ulong supEntryRip;
-            ulong w1EntryRip;
             fixed (SipBootBlob64KiB* supBlob = &UefiSipImageReader.SupervisorBlob)
-            fixed (SipBootBlob64KiB* benchBlob = &UefiSipImageReader.RingBenchBlob)
             {
                 supLoadSt = PeImageLoader.LoadPe32Plus(supTask, supBlob->Bytes, UefiSipImageReader.SupervisorLength, 0, out supEntryRip, out _);
-                w1LoadSt = PeImageLoader.LoadPe32Plus(workerGen1, benchBlob->Bytes, UefiSipImageReader.RingBenchLength, 0, out w1EntryRip, out _);
             }
-            if (supLoadSt != KernelStatus.Ok || w1LoadSt != KernelStatus.Ok)
-            {
-                TaskManager.DestroyTask(workerGen1);
-                TaskManager.DestroyTask(ctrlTask);
-                TaskManager.DestroyTask(supTask);
-                return false;
-            }
-
-            if (VmoStore.Create(supTask, PageTables.Page4K, 0, out ulong supCoordVmo) != KernelStatus.Ok ||
+            if (supLoadSt != KernelStatus.Ok ||
+                VmoStore.Create(supTask, PageTables.Page4K, 0, out ulong supCoordVmo) != KernelStatus.Ok ||
                 VmoStore.Map(supTask, 0, supCoordVmo, CoordVirtAddr, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) != KernelStatus.Ok ||
                 VmoStore.Create(supTask, PageTables.Page4K, 0, out ulong faultRingVmo) != KernelStatus.Ok ||
                 VmoStore.Map(supTask, 0, faultRingVmo, FaultRingVirtAddr, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) != KernelStatus.Ok ||
                 ChannelStore.CreateCrossTaskChannel(supTask, ctrlTask, faultRingVmo, 16u, out ulong faultSupEp, out _) != KernelStatus.Ok ||
-                ChannelStore.CreateCrossTaskChannel(supTask, ctrlTask, supCoordVmo, 16u, out ulong ctrlSupEp, out ulong ctrlHostEp) != KernelStatus.Ok ||
-                VmoStore.Create(workerGen1, PageTables.Page4K, 0, out ulong w1CoordVmo) != KernelStatus.Ok ||
-                VmoStore.Map(workerGen1, 0, w1CoordVmo, CoordVirtAddr, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) != KernelStatus.Ok ||
-                ChannelStore.CreateCrossTaskChannel(workerGen1, ctrlTask, w1CoordVmo, 16u, out ulong w1PingEp, out _) != KernelStatus.Ok)
+                ChannelStore.CreateCrossTaskChannel(supTask, ctrlTask, supCoordVmo, 16u, out ulong ctrlSupEp, out ulong ctrlHostEp) != KernelStatus.Ok)
             {
-                TaskManager.DestroyTask(workerGen1);
-                TaskManager.DestroyTask(ctrlTask);
-                TaskManager.DestroyTask(supTask);
-                return false;
-            }
-
-            TaskControlBlock* workerGen2 = TaskManager.CreateEmptyTask(TaskFlags.None);
-            if (workerGen2 == null)
-            {
-                TaskManager.DestroyTask(workerGen1);
-                TaskManager.DestroyTask(ctrlTask);
-                TaskManager.DestroyTask(supTask);
-                return false;
-            }
-
-            KernelStatus w2LoadSt;
-            ulong w2EntryRip;
-            fixed (SipBootBlob64KiB* benchBlob = &UefiSipImageReader.RingBenchBlob)
-            {
-                w2LoadSt = PeImageLoader.LoadPe32Plus(workerGen2, benchBlob->Bytes, UefiSipImageReader.RingBenchLength, 0, out w2EntryRip, out _);
-            }
-            if (w2LoadSt != KernelStatus.Ok ||
-                VmoStore.Create(workerGen2, PageTables.Page4K, 0, out ulong w2CoordVmo) != KernelStatus.Ok ||
-                VmoStore.Map(workerGen2, 0, w2CoordVmo, CoordVirtAddr, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) != KernelStatus.Ok ||
-                ChannelStore.CreateCrossTaskChannel(supTask, workerGen2, supCoordVmo, 16u, out ulong respawnDoneSupEp, out ulong respawnDoneWorkerEp) != KernelStatus.Ok)
-            {
-                TaskManager.DestroyTask(workerGen2);
-                TaskManager.DestroyTask(workerGen1);
                 TaskManager.DestroyTask(ctrlTask);
                 TaskManager.DestroyTask(supTask);
                 return false;
@@ -486,16 +759,10 @@ namespace Basalt.Kernel
                 ChannelStore.TryGetEndpointIdLocked(supTask, faultSupEp, out faultEndpointId);
                 IrqSpinLock.Release(tlk, tTok);
             }
-            workerGen1->SupervisorFaultEndpointId = faultEndpointId;
-            uint workerGen1Id = workerGen1->TaskId;
 
             ulong* supCoord = GetFirstVmoPageVirt(supTask, supCoordVmo);
-            ulong* w1Coord = GetFirstVmoPageVirt(workerGen1, w1CoordVmo);
-            ulong* w2Coord = GetFirstVmoPageVirt(workerGen2, w2CoordVmo);
-            if (supCoord == null || w1Coord == null || w2Coord == null)
+            if (supCoord == null)
             {
-                TaskManager.DestroyTask(workerGen2);
-                TaskManager.DestroyTask(workerGen1);
                 TaskManager.DestroyTask(ctrlTask);
                 TaskManager.DestroyTask(supTask);
                 return false;
@@ -503,27 +770,105 @@ namespace Basalt.Kernel
 
             supCoord[0] = faultSupEp;
             supCoord[1] = ctrlSupEp;
-            supCoord[2] = w2EntryRip;
-            supCoord[3] = respawnDoneSupEp;
-            w1Coord[0] = w1PingEp;
-            w2Coord[0] = respawnDoneWorkerEp;
+            supCoord[2] = 0UL;
 
-            ThreadControlBlock* supThread = ThreadManager.CreateThread(supTask, supEntryRip, CoordVirtAddr, FaultRingVirtAddr);
-            ThreadControlBlock* w1Thread = ThreadManager.CreateThread(workerGen1, w1EntryRip, 2UL, CoordVirtAddr);
-            if (supThread == null || w1Thread == null)
+            TaskControlBlock** crashWorkers = stackalloc TaskControlBlock*[(int)Rounds];
+            TaskControlBlock** healthyWorkers = stackalloc TaskControlBlock*[(int)Rounds];
+            ulong* healthyCoordVmos = stackalloc ulong[(int)Rounds];
+            uint* crashTaskIds = stackalloc uint[(int)Rounds];
+            ulong workerEntryRip = 0;
+
+            bool setupOk = true;
+            for (uint r = 0; r < Rounds; r++)
             {
-                TaskManager.DestroyTask(workerGen2);
-                TaskManager.DestroyTask(workerGen1);
+                crashWorkers[r] = TaskManager.CreateEmptyTask(TaskFlags.None);
+                healthyWorkers[r] = TaskManager.CreateEmptyTask(TaskFlags.None);
+                if (crashWorkers[r] == null || healthyWorkers[r] == null)
+                {
+                    setupOk = false;
+                    break;
+                }
+
+                KernelStatus cLoadSt;
+                KernelStatus hLoadSt;
+                ulong cEntry;
+                ulong hEntry;
+                fixed (SipBootBlob64KiB* benchBlob = &UefiSipImageReader.RingBenchBlob)
+                {
+                    cLoadSt = PeImageLoader.LoadPe32Plus(crashWorkers[r], benchBlob->Bytes, UefiSipImageReader.RingBenchLength, 0, out cEntry, out _);
+                    hLoadSt = PeImageLoader.LoadPe32Plus(healthyWorkers[r], benchBlob->Bytes, UefiSipImageReader.RingBenchLength, 0, out hEntry, out _);
+                }
+                if (cLoadSt != KernelStatus.Ok || hLoadSt != KernelStatus.Ok)
+                {
+                    setupOk = false;
+                    break;
+                }
+                workerEntryRip = hEntry;
+
+                if (VmoStore.Create(crashWorkers[r], PageTables.Page4K, 0, out ulong cCoordVmo) != KernelStatus.Ok ||
+                    VmoStore.Map(crashWorkers[r], 0, cCoordVmo, CoordVirtAddr, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) != KernelStatus.Ok ||
+                    ChannelStore.CreateCrossTaskChannel(crashWorkers[r], ctrlTask, cCoordVmo, 16u, out ulong cPingEp, out _) != KernelStatus.Ok ||
+                    VmoStore.Create(ctrlTask, PageTables.Page4K, 0, out ulong hCoordVmo) != KernelStatus.Ok ||
+                    !TaskManager.TryInsertHandle(ctrlTask, ObjectKind.Task, RightsMask.AllTask, healthyWorkers[r]->TaskId, 0, out ulong hMapCap, out uint hMapCapSlot) ||
+                    VmoStore.Map(ctrlTask, hMapCap, hCoordVmo, CoordVirtAddr, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) != KernelStatus.Ok ||
+                    ChannelStore.CreateCrossTaskChannel(supTask, healthyWorkers[r], supCoordVmo, 16u, out ulong doneSupEp, out ulong doneWorkerEp) != KernelStatus.Ok)
+                {
+                    setupOk = false;
+                    break;
+                }
+
+                fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+                {
+                    SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                    TaskManager.ClearSlotForLinearMoveLocked(ctrlTask, hMapCapSlot);
+                    IrqSpinLock.Release(tlk, tTok);
+                }
+
+                crashWorkers[r]->SupervisorFaultEndpointId = faultEndpointId;
+                crashTaskIds[r] = crashWorkers[r]->TaskId;
+                healthyCoordVmos[r] = hCoordVmo;
+
+                ulong* cCoord = GetFirstVmoPageVirt(crashWorkers[r], cCoordVmo);
+                ulong* hCoord = GetFirstVmoPageVirt(ctrlTask, hCoordVmo);
+                cCoord[0] = cPingEp;
+                hCoord[0] = doneWorkerEp;
+                hCoord[2] = r;
+                supCoord[16 + r] = doneSupEp;
+            }
+
+            if (!setupOk)
+            {
+                for (uint r = 0; r < Rounds; r++)
+                {
+                    if (healthyWorkers[r] != null) TaskManager.DestroyTask(healthyWorkers[r]);
+                    if (crashWorkers[r] != null) TaskManager.DestroyTask(crashWorkers[r]);
+                }
                 TaskManager.DestroyTask(ctrlTask);
                 TaskManager.DestroyTask(supTask);
                 return false;
             }
 
+            supCoord[2] = workerEntryRip;
+            ThreadControlBlock* supThread = ThreadManager.CreateThread(supTask, supEntryRip, CoordVirtAddr, FaultRingVirtAddr);
+            if (supThread == null)
+            {
+                for (uint r = 0; r < Rounds; r++)
+                {
+                    TaskManager.DestroyTask(healthyWorkers[r]);
+                    TaskManager.DestroyTask(crashWorkers[r]);
+                }
+                TaskManager.DestroyTask(ctrlTask);
+                TaskManager.DestroyTask(supTask);
+                return false;
+            }
+
+            ulong tscHz = LocalApic.TscHz != 0 ? LocalApic.TscHz : 2_000_000_000UL;
+            ulong startTsc = CpuNative.Rdtsc();
+            ulong timeoutTicks = tscHz * 8UL;
+
             Scheduler.VerifyPreemption1kHz = false;
             Scheduler.SubmitThread(supThread, 1u);
 
-            ulong startTsc = CpuNative.Rdtsc();
-            ulong timeoutTicks = (LocalApic.TscHz != 0 ? LocalApic.TscHz : 2_000_000_000UL) * 6UL;
             while (CpuNative.VolatileReadU64(supCoord + 4) == 0UL)
             {
                 if (!Scheduler.TryRunNextOnCurrentCore())
@@ -536,28 +881,75 @@ namespace Basalt.Kernel
                 }
             }
 
-            Scheduler.SubmitThread(w1Thread, 2u);
+            uint crashesVerified = 0u;
+            uint respawnsVerified = 0u;
+            ulong lastFaultVec = 0UL;
 
-            while (CpuNative.VolatileReadU64(supCoord + 9) == 0UL)
+            for (uint r = 0; r < Rounds; r++)
             {
-                if (!Scheduler.TryRunNextOnCurrentCore())
-                {
-                    CpuNative.SpinPause();
-                }
-                if ((CpuNative.Rdtsc() - startTsc) >= timeoutTicks)
+                ThreadControlBlock* cThread = ThreadManager.CreateThread(crashWorkers[r], workerEntryRip, 2UL, CoordVirtAddr);
+                if (cThread == null)
                 {
                     break;
                 }
+                Scheduler.SubmitThread(cThread, 2u);
+
+                while (CpuNative.VolatileReadU64(supCoord + 9) < (ulong)(r + 1u))
+                {
+                    if (!Scheduler.TryRunNextOnCurrentCore())
+                    {
+                        CpuNative.SpinPause();
+                    }
+                    if ((CpuNative.Rdtsc() - startTsc) >= timeoutTicks)
+                    {
+                        break;
+                    }
+                }
+
+                ulong obsTask = CpuNative.VolatileReadU64(supCoord + 5);
+                ulong obsKind = CpuNative.VolatileReadU64(supCoord + 6);
+                ulong obsAddr = CpuNative.VolatileReadU64(supCoord + 7);
+                ulong obsTok = CpuNative.VolatileReadU64(supCoord + 8);
+                lastFaultVec = obsKind;
+
+                if (CpuNative.VolatileReadU64(supCoord + 9) != (ulong)(r + 1u) ||
+                    obsTask != crashTaskIds[r] || obsKind != 14UL || obsAddr != 0UL || obsTok != 0UL ||
+                    crashWorkers[r]->State != TaskState.Free)
+                {
+                    break;
+                }
+                crashesVerified++;
+
+                if (!TaskManager.TryInsertHandle(ctrlTask, ObjectKind.Task, RightsMask.AllTask, healthyWorkers[r]->TaskId, 0, out ulong hCapInCtrl, out _) ||
+                    ChannelStore.TransferHandle(ctrlTask, ctrlHostEp, hCapInCtrl, CpuNative.Rdtsc(), out _) != KernelStatus.Ok)
+                {
+                    break;
+                }
+
+                while (CpuNative.VolatileReadU64(supCoord + 11) < (ulong)(r + 1u))
+                {
+                    if (!Scheduler.TryRunNextOnCurrentCore())
+                    {
+                        CpuNative.SpinPause();
+                    }
+                    if ((CpuNative.Rdtsc() - startTsc) >= timeoutTicks)
+                    {
+                        break;
+                    }
+                }
+
+                ulong* hCoord = GetFirstVmoPageVirt(ctrlTask, healthyCoordVmos[r]);
+                ulong magic = CpuNative.VolatileReadU64(hCoord + 1);
+                if (CpuNative.VolatileReadU64(supCoord + 11) != (ulong)(r + 1u) ||
+                    magic != RespawnHealthyMagic + r ||
+                    healthyWorkers[r]->State != TaskState.Free)
+                {
+                    break;
+                }
+                respawnsVerified++;
             }
 
-            bool transferredCap = false;
-            if (CpuNative.VolatileReadU64(supCoord + 9) == 1UL &&
-                TaskManager.TryInsertHandle(ctrlTask, ObjectKind.Task, RightsMask.AllTask, workerGen2->TaskId, 0, out ulong w2CapInCtrl, out _))
-            {
-                transferredCap = ChannelStore.TransferHandle(ctrlTask, ctrlHostEp, w2CapInCtrl, CpuNative.Rdtsc(), out _) == KernelStatus.Ok;
-            }
-
-            while (transferredCap && CpuNative.VolatileReadU64(supCoord + 10) == 0UL)
+            while (respawnsVerified == Rounds && CpuNative.VolatileReadU64(supCoord + 10) == 0UL)
             {
                 if (!Scheduler.TryRunNextOnCurrentCore())
                 {
@@ -570,48 +962,38 @@ namespace Basalt.Kernel
             }
 
             Scheduler.DrainAndReset();
-
-            ulong observedFaultTask = CpuNative.VolatileReadU64(supCoord + 5);
-            ulong observedFaultKind = CpuNative.VolatileReadU64(supCoord + 6);
-            ulong observedFaultAddr = CpuNative.VolatileReadU64(supCoord + 7);
-            ulong observedFrozenToken = CpuNative.VolatileReadU64(supCoord + 8);
             ulong supComplete = CpuNative.VolatileReadU64(supCoord + 10);
-            ulong respawnMagic = CpuNative.VolatileReadU64(w2Coord + 1);
-            bool w1Reclaimed = workerGen1->State == TaskState.Free;
 
-            TaskManager.DestroyTask(workerGen2);
-            if (!w1Reclaimed)
+            for (uint r = 0; r < Rounds; r++)
             {
-                TaskManager.DestroyTask(workerGen1);
+                if (healthyWorkers[r]->State != TaskState.Free) TaskManager.DestroyTask(healthyWorkers[r]);
+                if (crashWorkers[r]->State != TaskState.Free) TaskManager.DestroyTask(crashWorkers[r]);
             }
             TaskManager.DestroyTask(ctrlTask);
             TaskManager.DestroyTask(supTask);
 
             ulong leaked = ComputeLeakDelta(baselineFrames, PhysicalAllocator.FreeFrameCount);
-            if (!transferredCap || !w1Reclaimed || supComplete != 1UL ||
-                observedFaultTask != workerGen1Id || observedFaultKind != 14UL ||
-                observedFaultAddr != 0UL || observedFrozenToken != 0UL ||
-                respawnMagic != RespawnHealthyMagic || leaked != 0)
+            if (supComplete != 1UL || crashesVerified != Rounds || respawnsVerified != Rounds || lastFaultVec != 14UL || leaked != 0)
             {
                 Telemetry.Begin("stage3b", "supervisor_kill_respawn", "fail");
-                Telemetry.FieldDec("fault_vec", observedFaultKind);
-                Telemetry.FieldDec("fault_task", observedFaultTask);
+                Telemetry.FieldDec("fault_vec", lastFaultVec);
+                Telemetry.FieldDec("crashes", crashesVerified);
+                Telemetry.FieldDec("respawned", respawnsVerified);
                 Telemetry.FieldHex("sup_code", supComplete);
-                Telemetry.FieldHex("magic", respawnMagic);
                 Telemetry.FieldDec("leaked", leaked);
                 Telemetry.End();
-                SerialCom1.WriteLine("[FAIL] Stage 3B Supervisor.gs kill and respawn proof failed");
+                SerialCom1.WriteLine("[FAIL] Stage 3B 4-round Supervisor.gs kill and respawn proof failed");
                 return false;
             }
 
             Telemetry.Begin("stage3b", "supervisor_kill_respawn", "pass");
-            Telemetry.FieldDec("fault_vec", observedFaultKind);
-            Telemetry.FieldDec("fault_task", observedFaultTask);
-            Telemetry.FieldDec("respawned", 1);
+            Telemetry.FieldDec("fault_vec", lastFaultVec);
+            Telemetry.FieldDec("crashes", crashesVerified);
+            Telemetry.FieldDec("respawned", respawnsVerified);
             Telemetry.FieldDec("leaked", 0);
             Telemetry.End();
 
-            SerialCom1.WriteLine("[BASALT] Supervisor.gs FaultRecord delivery (vec=14 cr2=0x0) and Ring-3 worker respawn verified (leaked=0)");
+            SerialCom1.WriteLine("[BASALT] Supervisor.gs 4-round FaultRecord (vec=14 cr2=0x0) + Ring-3 respawn + CapRevoke teardown verified (leaked=0)");
             return true;
         }
 
@@ -639,10 +1021,13 @@ namespace Basalt.Kernel
                 if (TaskManager.TryResolveHandleLocked(owner, vmoHandle, ObjectKind.Vmo, out CapabilitySlot* slot))
                 {
                     VmoObject* vmo = VmoStore.GetVmoPtr(slot->ObjectId);
-                    if (vmo->Active != 0 && vmo->FrameListPhys != 0 && vmo->PageCount > 0)
+                    if (vmo->Active != 0 && vmo->PageCount > 0)
                     {
-                        ulong* fl = (ulong*)PhysicalAllocator.PhysToVirt(vmo->FrameListPhys);
-                        ptr = (ulong*)PhysicalAllocator.PhysToVirt(fl[0]);
+                        ulong page0 = VmoStore.GetBackingFramePhys(vmo, 0u);
+                        if (page0 != 0)
+                        {
+                            ptr = (ulong*)PhysicalAllocator.PhysToVirt(page0);
+                        }
                     }
                 }
                 IrqSpinLock.Release(vlk, vTok);

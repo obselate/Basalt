@@ -77,12 +77,20 @@ namespace Basalt.Kernel.Arch.X86_64
         internal ulong Ist2Top;
     }
 
-    /// <summary>Static storage buffer holding up to 32 per-CPU <see cref="CpuLocalData"/> control blocks.</summary>
+    /// <summary>Static storage buffer holding up to 32 cache-line-aligned per-CPU <see cref="CpuLocalData"/> control blocks.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct CpuLocalTableStorage
     {
-        /// <summary>Raw byte backing store sized for 32 128-byte per-CPU blocks.</summary>
-        internal fixed byte Bytes[32 * 128];
+        /// <summary>Raw byte backing store over-allocated by 64 bytes so slot 0 aligns on a 64-byte cache line.</summary>
+        internal fixed byte Bytes[(32 * 128) + 64];
+    }
+
+    /// <summary>Static storage buffer recording physical addresses of all 4 KiB per-CPU kernel stack frames.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct CpuStackFramesStorage
+    {
+        /// <summary>Physical addresses of up to 32 CPUs times 20 stack frames plus 4 BSP boot stack frames.</summary>
+        internal fixed ulong Frames[(32 * 20) + 4];
     }
 
     /// <summary>Static storage buffer holding 32 per-CPU 7-slot GDT tables.</summary>
@@ -126,7 +134,7 @@ namespace Basalt.Kernel.Arch.X86_64
         private const uint MsrGsBase = 0xC0000101u;
 
         /// <summary>MSR address for IA32_KERNEL_GS_BASE.</summary>
-        private const uint MsrKernelGsBase = 0xC0000102u;
+        internal const uint MsrKernelGsBase = 0xC0000102u;
 
         /// <summary>Indicates whether the BSP <see cref="CpuLocalData"/> and GS base are active.</summary>
         internal static bool IsInitialized;
@@ -137,6 +145,9 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Exact total count of 4 KiB physical frames allocated for boot and per-CPU kernel stacks.</summary>
         internal static ulong AllocatedFrameCount;
 
+        /// <summary>Number of recorded physical stack frame addresses stored in <see cref="_stackFrames"/>.</summary>
+        internal static uint AllocatedStackFrameCount;
+
         /// <summary>Static array of per-CPU local data blocks.</summary>
         private static CpuLocalTableStorage _cpus;
 
@@ -146,14 +157,51 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Static array of per-CPU 64-bit Task State Segments.</summary>
         private static CpuTssTableStorage _tsses;
 
-        /// <summary>Returns a pointer to the <see cref="CpuLocalData"/> slot for <paramref name="cpuId"/>.</summary>
+        /// <summary>Static ledger of every 4 KiB physical frame allocated for boot and per-CPU kernel stacks.</summary>
+        private static CpuStackFramesStorage _stackFrames;
+
+        /// <summary>Returns the physical address of recorded per-CPU kernel stack frame <paramref name="index"/>.</summary>
+        /// <param name="index">Zero-based index below <see cref="AllocatedStackFrameCount"/>.</param>
+        /// <returns>4 KiB-aligned physical address, or 0 if out of range.</returns>
+        internal static ulong GetAllocatedStackFramePhys(uint index)
+        {
+            if (index >= AllocatedStackFrameCount)
+            {
+                return 0;
+            }
+            fixed (CpuStackFramesStorage* ledger = &_stackFrames)
+            {
+                return ledger->Frames[index];
+            }
+        }
+
+        /// <summary>Records contiguous 4 KiB stack frame physical addresses into the static audit ledger.</summary>
+        /// <param name="physBase">Base physical address of the allocated stack.</param>
+        /// <param name="frameCount">Number of contiguous 4 KiB frames allocated.</param>
+        private static void RecordStackFrames(ulong physBase, uint frameCount)
+        {
+            fixed (CpuStackFramesStorage* ledger = &_stackFrames)
+            {
+                for (uint i = 0; i < frameCount; i++)
+                {
+                    if (AllocatedStackFrameCount < (uint)((MaxCpus * 20) + 4))
+                    {
+                        ledger->Frames[AllocatedStackFrameCount] = physBase + ((ulong)i * PhysicalAllocator.Page4K);
+                        AllocatedStackFrameCount++;
+                    }
+                }
+            }
+        }
+
+        /// <summary>Returns a pointer to the 64-byte-aligned <see cref="CpuLocalData"/> slot for <paramref name="cpuId"/>.</summary>
         /// <param name="cpuId">Zero-based logical processor identifier.</param>
         /// <returns>Pointer to the requested per-CPU data block.</returns>
         internal static CpuLocalData* GetCpuSlot(uint cpuId)
         {
             fixed (CpuLocalTableStorage* storage = &_cpus)
             {
-                return ((CpuLocalData*)storage->Bytes) + cpuId;
+                ulong alignedBase = ((ulong)storage->Bytes + 63UL) & ~63UL;
+                return ((CpuLocalData*)alignedBase) + cpuId;
             }
         }
 
@@ -197,6 +245,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 return 0;
             }
             AllocatedFrameCount += StackFrames16KiB;
+            RecordStackFrames(phys, StackFrames16KiB);
             return (PhysicalAllocator.PhysToVirt(phys) + StackBytes16KiB) & ~0xFUL;
         }
 
@@ -211,14 +260,24 @@ namespace Basalt.Kernel.Arch.X86_64
                 return 0;
             }
             AllocatedFrameCount += StackFrames16KiB;
+            RecordStackFrames(phys, StackFrames16KiB);
             return (PhysicalAllocator.PhysToVirt(phys) + StackBytes16KiB) & ~0xFUL;
         }
 
-        /// <summary>Reads the initial 8-bit hardware Local APIC ID from CPUID leaf 1 EBX[31:24].</summary>
+        /// <summary>Reads the initial hardware Local APIC ID using CPUID leaf 0x0B EDX when supported or leaf 1 EBX[31:24].</summary>
         /// <returns>Initial APIC identifier for this processor.</returns>
         private static uint ReadInitialApicId()
         {
             uint* regs = stackalloc uint[4];
+            CpuNative.CpuId(0u, 0u, regs);
+            if (regs[0] >= 0x0Bu)
+            {
+                CpuNative.CpuId(0x0Bu, 0u, regs);
+                if (regs[1] != 0u || regs[3] != 0u)
+                {
+                    return regs[3];
+                }
+            }
             CpuNative.CpuId(1u, 0u, regs);
             return regs[1] >> 24;
         }

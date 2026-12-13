@@ -79,9 +79,9 @@ namespace Basalt.Kernel.Sched
             }
         }
 
-        /// <summary>Returns true when an incoming reschedule IPI should immediately preempt the current Ring-3 thread.</summary>
-        /// <returns>True if draining or if the running task was killed or frozen.</returns>
-        internal static bool ShouldPreemptCurrentOnReschedule()
+        /// <summary>Evaluates a reschedule IPI arriving while Ring 3 executes, preempting on drain/stop/freeze or arming a contended quantum slice.</summary>
+        /// <returns>True when the current Ring-3 thread must be preempted immediately.</returns>
+        internal static bool OnRescheduleInterruptInRing3()
         {
             fixed (uint* d = &DrainStop)
             {
@@ -94,12 +94,18 @@ namespace Basalt.Kernel.Sched
             {
                 return false;
             }
-            TaskControlBlock* task = (TaskControlBlock*)CpuLocal.Current()->CurrentTask;
-            if (task == null)
+            CpuLocalData* cpu = CpuLocal.Current();
+            TaskControlBlock* task = (TaskControlBlock*)cpu->CurrentTask;
+            if (task != null &&
+                (task->State == TaskState.Killed || task->State == TaskState.Stopping || task->State == TaskState.Frozen))
             {
-                return false;
+                return true;
             }
-            return task->State == TaskState.Killed || task->State == TaskState.Frozen;
+            if (!VerifyPreemption1kHz && TicklessPolicy.GetRunnableCount(cpu->CpuId) >= 1u)
+            {
+                LocalApic.ArmOneShotTscDeadline(CpuNative.Rdtsc() + QuantumTscTicks);
+            }
+            return false;
         }
 
         /// <summary>Enqueues <paramref name="thread"/> onto <paramref name="targetCpuId"/> and sends a reschedule IPI if targeting a remote core.</summary>
@@ -125,30 +131,42 @@ namespace Basalt.Kernel.Sched
         /// <returns>True if a thread was popped and dispatched (or skipped), or false when no runnable work is available.</returns>
         internal static bool TryRunNextOnCurrentCore()
         {
+            uint cpuId = CpuLocal.Current()->CpuId;
+            ulong cpuBit = 1UL << (int)cpuId;
+            fixed (ulong* activePtr = &ActiveRunningCpuMask)
+            {
+                CpuNative.AtomicOrU64(activePtr, cpuBit);
+            }
+
             fixed (uint* d = &DrainStop)
             {
                 if (CpuNative.VolatileReadU32(d) != 0u)
                 {
+                    fixed (ulong* activePtr = &ActiveRunningCpuMask)
+                    {
+                        CpuNative.AtomicAndU64(activePtr, ~cpuBit);
+                    }
                     return false;
                 }
             }
 
-            uint cpuId = CpuLocal.Current()->CpuId;
             if (!TicklessPolicy.TryPopOrSteal(cpuId, CpuLocal.OnlineCpuCount, out uint threadId, out uint remainingLocal))
             {
+                fixed (ulong* activePtr = &ActiveRunningCpuMask)
+                {
+                    CpuNative.AtomicAndU64(activePtr, ~cpuBit);
+                }
                 return false;
             }
 
             ThreadControlBlock* thread = ThreadManager.GetThreadById(threadId);
             if (thread == null || thread->State != ThreadState.Ready)
             {
+                fixed (ulong* activePtr = &ActiveRunningCpuMask)
+                {
+                    CpuNative.AtomicAndU64(activePtr, ~cpuBit);
+                }
                 return true;
-            }
-
-            ulong cpuBit = 1UL << (int)cpuId;
-            fixed (ulong* activePtr = &ActiveRunningCpuMask)
-            {
-                CpuNative.AtomicOrU64(activePtr, cpuBit);
             }
 
             ulong now = CpuNative.Rdtsc();
@@ -172,34 +190,33 @@ namespace Basalt.Kernel.Sched
             ThreadRunOutcome outcome = ThreadManager.RunThread(thread);
             LocalApic.DisarmTimer();
 
-            fixed (ulong* activePtr = &ActiveRunningCpuMask)
-            {
-                CpuNative.AtomicAndU64(activePtr, ~cpuBit);
-            }
-
             bool draining;
             fixed (uint* d = &DrainStop)
             {
                 draining = CpuNative.VolatileReadU32(d) != 0u;
             }
 
-            if (outcome == ThreadRunOutcome.Blocked || outcome == ThreadRunOutcome.Exited)
+            if (outcome == ThreadRunOutcome.Exited)
             {
-                return true;
+                ThreadManager.FinalizeExitedThread(thread);
             }
-
-            if (outcome == ThreadRunOutcome.Yielded && thread->ParkOnYield != 0)
+            else if (outcome == ThreadRunOutcome.Yielded && thread->ParkOnYield != 0)
             {
+                uint tid = thread->ThreadId;
                 thread->State = ThreadState.Exited;
-                ChannelStore.NotifyThreadExited(thread->ThreadId, CpuNative.Rdtsc());
-                return true;
+                ChannelStore.NotifyThreadExited(tid, CpuNative.Rdtsc());
+                ThreadManager.FinalizeExitedThread(thread);
             }
-
-            if ((outcome == ThreadRunOutcome.Preempted || outcome == ThreadRunOutcome.Yielded) &&
+            else if ((outcome == ThreadRunOutcome.Preempted || outcome == ThreadRunOutcome.Yielded) &&
                 !draining &&
                 thread->State == ThreadState.Ready)
             {
                 TicklessPolicy.Enqueue(cpuId, thread->ThreadId);
+            }
+
+            fixed (ulong* activePtr = &ActiveRunningCpuMask)
+            {
+                CpuNative.AtomicAndU64(activePtr, ~cpuBit);
             }
 
             return true;
@@ -246,7 +263,7 @@ namespace Basalt.Kernel.Sched
                     }
                 }
 
-                while (CpuNative.VolatileReadU64(activePtr) != 0UL)
+                while (KernelPlatform.AtomicReadFencedU64(activePtr) != 0UL)
                 {
                     TlbShootdown.ServicePendingIfTargeted();
                     CpuNative.SpinPause();

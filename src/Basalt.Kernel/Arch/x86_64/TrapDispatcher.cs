@@ -114,8 +114,9 @@ namespace Basalt.Kernel.Arch.X86_64
 
         /// <summary>Native entry point invoked by the common IDT stub in boot_trap.S.</summary>
         /// <param name="frame">Pointer to the saved <see cref="TrapFrame"/> on the interrupt stack.</param>
+        /// <param name="savedXmm0To5">Pointer to 96 bytes holding caller XMM0..XMM5 lanes saved on ISR entry.</param>
         [UnmanagedCallersOnly(EntryPoint = "BasaltTrapDispatch")]
-        internal static void Dispatch(TrapFrame* frame)
+        internal static void Dispatch(TrapFrame* frame, byte* savedXmm0To5)
         {
             if (frame->Vector == LocalApic.VectorTlbShootdown)
             {
@@ -131,7 +132,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 LocalApic.SendEoi();
                 if (fromRing3)
                 {
-                    ThreadManager.PreemptFromInterrupt(frame);
+                    ThreadManager.PreemptFromInterrupt(frame, savedXmm0To5);
                 }
                 return;
             }
@@ -143,9 +144,9 @@ namespace Basalt.Kernel.Arch.X86_64
                     CpuLocal.Current()->RescheduleIpiCount++;
                 }
                 LocalApic.SendEoi();
-                if ((frame->Cs & 3UL) == 3UL && Scheduler.ShouldPreemptCurrentOnReschedule())
+                if ((frame->Cs & 3UL) == 3UL && Scheduler.OnRescheduleInterruptInRing3())
                 {
-                    ThreadManager.PreemptFromInterrupt(frame);
+                    ThreadManager.PreemptFromInterrupt(frame, savedXmm0To5);
                 }
                 return;
             }
@@ -164,7 +165,7 @@ namespace Basalt.Kernel.Arch.X86_64
 
             if ((frame->Cs & 3UL) == 3UL)
             {
-                ThreadManager.HandleRing3Exception(frame);
+                ThreadManager.HandleRing3Exception(frame, savedXmm0To5);
                 return;
             }
 

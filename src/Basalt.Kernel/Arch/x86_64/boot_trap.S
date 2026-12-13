@@ -191,6 +191,58 @@ AsmXsetbv:
     xsetbv
     ret
 
+.global AsmReadFsBase
+AsmReadFsBase:
+    rdfsbase rax
+    ret
+
+.global AsmWriteFsBase
+AsmWriteFsBase:
+    wrfsbase rcx
+    ret
+
+.global AsmRestoreXmm0To5
+AsmRestoreXmm0To5:
+    movups xmm0, xmmword ptr [rcx + 0x00]
+    movups xmm1, xmmword ptr [rcx + 0x10]
+    movups xmm2, xmmword ptr [rcx + 0x20]
+    movups xmm3, xmmword ptr [rcx + 0x30]
+    movups xmm4, xmmword ptr [rcx + 0x40]
+    movups xmm5, xmmword ptr [rcx + 0x50]
+    ret
+
+.global AsmXsaveWithXmm
+AsmXsaveWithXmm:
+    test rdx, rdx
+    jz .Lxsave_with_xmm_go
+    movups xmm0, xmmword ptr [rdx + 0x00]
+    movups xmm1, xmmword ptr [rdx + 0x10]
+    movups xmm2, xmmword ptr [rdx + 0x20]
+    movups xmm3, xmmword ptr [rdx + 0x30]
+    movups xmm4, xmmword ptr [rdx + 0x40]
+    movups xmm5, xmmword ptr [rdx + 0x50]
+.Lxsave_with_xmm_go:
+    mov eax, 0xFFFFFFFF
+    mov edx, 0xFFFFFFFF
+    xsave64 [rcx]
+    ret
+
+.global AsmXsaveOptWithXmm
+AsmXsaveOptWithXmm:
+    test rdx, rdx
+    jz .Lxsaveopt_with_xmm_go
+    movups xmm0, xmmword ptr [rdx + 0x00]
+    movups xmm1, xmmword ptr [rdx + 0x10]
+    movups xmm2, xmmword ptr [rdx + 0x20]
+    movups xmm3, xmmword ptr [rdx + 0x30]
+    movups xmm4, xmmword ptr [rdx + 0x40]
+    movups xmm5, xmmword ptr [rdx + 0x50]
+.Lxsaveopt_with_xmm_go:
+    mov eax, 0xFFFFFFFF
+    mov edx, 0xFFFFFFFF
+    xsaveopt64 [rcx]
+    ret
+
 .global AsmXsave
 AsmXsave:
     mov eax, 0xFFFFFFFF
@@ -351,7 +403,7 @@ AsmSyscallEntry:
     swapgs
     mov qword ptr gs:[0x18], rsp
     mov rsp, qword ptr gs:[0x10]
-    sub rsp, 160
+    sub rsp, 256
     mov qword ptr [rsp + 0x00], rax
     mov qword ptr [rsp + 0x08], rdi
     mov qword ptr [rsp + 0x10], rsi
@@ -373,11 +425,23 @@ AsmSyscallEntry:
     mov qword ptr [rsp + 0x88], 0
     mov qword ptr [rsp + 0x90], 0
     mov qword ptr [rsp + 0x98], 0
+    movups xmmword ptr [rsp + 0xA0], xmm0
+    movups xmmword ptr [rsp + 0xB0], xmm1
+    movups xmmword ptr [rsp + 0xC0], xmm2
+    movups xmmword ptr [rsp + 0xD0], xmm3
+    movups xmmword ptr [rsp + 0xE0], xmm4
+    movups xmmword ptr [rsp + 0xF0], xmm5
     cld
     mov rcx, rsp
     sub rsp, 32
     call BasaltSyscallDispatch
     add rsp, 32
+    movups xmm0, xmmword ptr [rsp + 0xA0]
+    movups xmm1, xmmword ptr [rsp + 0xB0]
+    movups xmm2, xmmword ptr [rsp + 0xC0]
+    movups xmm3, xmmword ptr [rsp + 0xD0]
+    movups xmm4, xmmword ptr [rsp + 0xE0]
+    movups xmm5, xmmword ptr [rsp + 0xF0]
     mov rbx, qword ptr [rsp + 0x50]
     mov rbp, qword ptr [rsp + 0x58]
     mov r12, qword ptr [rsp + 0x60]
@@ -389,6 +453,8 @@ AsmSyscallEntry:
     mov r8,  qword ptr [rsp + 0x90]
     mov rcx, qword ptr [rsp + 0x38]
     mov r11, qword ptr [rsp + 0x40]
+    and r11, 0x00240CD5
+    or  r11, 0x00000202
     mov r9, rcx
     shr r9, 47
     test r9, r9
@@ -515,6 +581,7 @@ BasaltTaskAPayloadStart:
 
     mov rax, 3
     mov rdi, r12
+    xor esi, esi
     call r15
     test rax, rax
     jnz .Ltask_a_ud2
@@ -845,6 +912,109 @@ BasaltSmpTlbCodeStart:
     ud2
 BasaltSmpTlbCodeEnd:
 
+.macro CHECK_YMM_LANE reg, off
+    vmovdqu ymmword ptr [rsp + 512], \reg
+    mov rax, qword ptr [rsp + 512]
+    cmp rax, qword ptr [rsp + \off + 0]
+    jne .Lvtl_fail
+    mov rax, qword ptr [rsp + 520]
+    cmp rax, qword ptr [rsp + \off + 8]
+    jne .Lvtl_fail
+    mov rax, qword ptr [rsp + 528]
+    cmp rax, qword ptr [rsp + \off + 16]
+    jne .Lvtl_fail
+    mov rax, qword ptr [rsp + 536]
+    cmp rax, qword ptr [rsp + \off + 24]
+    jne .Lvtl_fail
+.endm
+
+.p2align 4
+BasaltVectorTlsCodeStart:
+    sub rsp, 552
+    mov r12, rdi
+    mov r13, rsi
+    mov r15, 0x00007FFFFFFF0000
+    mov rax, r12
+    shl rax, 20
+    mov r14, 0x0000100000001234
+    or  r14, rax
+    mov rbp, 0x0000200000005678
+    or  rbp, rax
+    mov rax, 0x0101010101010101
+    imul rax, r12
+    mov rdx, 0xA55A1234FEDC9876
+    xor rax, rdx
+    mov rdx, 0x9E3779B97F4A7C15
+    xor ecx, ecx
+.Lvtl_fill:
+    mov qword ptr [rsp + rcx * 8], rax
+    add rax, rdx
+    inc ecx
+    cmp ecx, 64
+    jb .Lvtl_fill
+    vmovdqu ymm0,  ymmword ptr [rsp + 0]
+    vmovdqu ymm1,  ymmword ptr [rsp + 32]
+    vmovdqu ymm2,  ymmword ptr [rsp + 64]
+    vmovdqu ymm3,  ymmword ptr [rsp + 96]
+    vmovdqu ymm4,  ymmword ptr [rsp + 128]
+    vmovdqu ymm5,  ymmword ptr [rsp + 160]
+    vmovdqu ymm6,  ymmword ptr [rsp + 192]
+    vmovdqu ymm7,  ymmword ptr [rsp + 224]
+    vmovdqu ymm8,  ymmword ptr [rsp + 256]
+    vmovdqu ymm9,  ymmword ptr [rsp + 288]
+    vmovdqu ymm10, ymmword ptr [rsp + 320]
+    vmovdqu ymm11, ymmword ptr [rsp + 352]
+    vmovdqu ymm12, ymmword ptr [rsp + 384]
+    vmovdqu ymm13, ymmword ptr [rsp + 416]
+    vmovdqu ymm14, ymmword ptr [rsp + 448]
+    vmovdqu ymm15, ymmword ptr [rsp + 480]
+    wrfsbase r14
+    wrgsbase rbp
+    mov ebx, 24
+.Lvtl_loop:
+    mov rax, 15
+    call r15
+    mov ecx, 8192
+.Lvtl_spin:
+    pause
+    dec ecx
+    jnz .Lvtl_spin
+    mov rax, 8
+    xor edi, edi
+    call r15
+    rdfsbase rax
+    cmp rax, r14
+    jne .Lvtl_fail
+    rdgsbase rax
+    cmp rax, rbp
+    jne .Lvtl_fail
+    CHECK_YMM_LANE ymm0,  0
+    CHECK_YMM_LANE ymm1,  32
+    CHECK_YMM_LANE ymm2,  64
+    CHECK_YMM_LANE ymm3,  96
+    CHECK_YMM_LANE ymm4,  128
+    CHECK_YMM_LANE ymm5,  160
+    CHECK_YMM_LANE ymm6,  192
+    CHECK_YMM_LANE ymm7,  224
+    CHECK_YMM_LANE ymm8,  256
+    CHECK_YMM_LANE ymm9,  288
+    CHECK_YMM_LANE ymm10, 320
+    CHECK_YMM_LANE ymm11, 352
+    CHECK_YMM_LANE ymm12, 384
+    CHECK_YMM_LANE ymm13, 416
+    CHECK_YMM_LANE ymm14, 448
+    CHECK_YMM_LANE ymm15, 480
+    dec ebx
+    jnz .Lvtl_loop
+    lock inc dword ptr [r13 + 0]
+    mov rax, 8
+    mov rdi, 0xBA5A1708E8170001
+    call r15
+.Lvtl_fail:
+    lock inc dword ptr [r13 + 4]
+    ud2
+BasaltVectorTlsCodeEnd:
+
 .global AsmGetTaskAPayloadStart
 AsmGetTaskAPayloadStart:
     lea rax, [rip + BasaltTaskAPayloadStart]
@@ -934,6 +1104,16 @@ AsmGetSmpTlbCodeStart:
 .global AsmGetSmpTlbCodeEnd
 AsmGetSmpTlbCodeEnd:
     lea rax, [rip + BasaltSmpTlbCodeEnd]
+    ret
+
+.global AsmGetVectorTlsCodeStart
+AsmGetVectorTlsCodeStart:
+    lea rax, [rip + BasaltVectorTlsCodeStart]
+    ret
+
+.global AsmGetVectorTlsCodeEnd
+AsmGetVectorTlsCodeEnd:
+    lea rax, [rip + BasaltVectorTlsCodeEnd]
     ret
 
 .global AsmQemuExit
@@ -1044,11 +1224,26 @@ isr_common_stub:
     jz .Lisr_from_ring0
     swapgs
 .Lisr_from_ring0:
+    sub rsp, 96
+    movups xmmword ptr [rsp + 0x00], xmm0
+    movups xmmword ptr [rsp + 0x10], xmm1
+    movups xmmword ptr [rsp + 0x20], xmm2
+    movups xmmword ptr [rsp + 0x30], xmm3
+    movups xmmword ptr [rsp + 0x40], xmm4
+    movups xmmword ptr [rsp + 0x50], xmm5
     cld
-    mov rcx, rsp
+    lea rcx, [rsp + 96]
+    mov rdx, rsp
     sub rsp, 32
     call BasaltTrapDispatch
     add rsp, 32
+    movups xmm0, xmmword ptr [rsp + 0x00]
+    movups xmm1, xmmword ptr [rsp + 0x10]
+    movups xmm2, xmmword ptr [rsp + 0x20]
+    movups xmm3, xmmword ptr [rsp + 0x30]
+    movups xmm4, xmmword ptr [rsp + 0x40]
+    movups xmm5, xmmword ptr [rsp + 0x50]
+    add rsp, 96
     test byte ptr [rsp + 144], 3
     jz .Lisr_to_ring0
     swapgs

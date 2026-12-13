@@ -73,6 +73,14 @@ namespace Basalt.Kernel.Uefi
     [StructLayout(LayoutKind.Explicit)]
     internal unsafe struct EfiSystemTable
     {
+        /// <summary>UEFI table header signature ("IBI SYST").</summary>
+        [FieldOffset(0)]
+        internal ulong Signature;
+
+        /// <summary>UEFI specification revision encoded as (Major &lt;&lt; 16) | Minor.</summary>
+        [FieldOffset(8)]
+        internal uint Revision;
+
         /// <summary>Pointer to the UEFI Boot Services dispatch table.</summary>
         [FieldOffset(96)]
         internal EfiBootServices* BootServices;

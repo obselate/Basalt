@@ -585,10 +585,13 @@ namespace Basalt.Kernel
                 if (TaskManager.TryResolveHandleLocked(owner, vmoHandle, ObjectKind.Vmo, out CapabilitySlot* slot))
                 {
                     VmoObject* vmo = VmoStore.GetVmoPtr(slot->ObjectId);
-                    if (vmo->Active != 0 && vmo->FrameListPhys != 0 && vmo->PageCount > 0)
+                    if (vmo->Active != 0 && vmo->PageCount > 0)
                     {
-                        ulong* fl = (ulong*)PhysicalAllocator.PhysToVirt(vmo->FrameListPhys);
-                        ptr = (ulong*)PhysicalAllocator.PhysToVirt(fl[0]);
+                        ulong page0 = VmoStore.GetBackingFramePhys(vmo, 0u);
+                        if (page0 != 0)
+                        {
+                            ptr = (ulong*)PhysicalAllocator.PhysToVirt(page0);
+                        }
                     }
                 }
                 Basalt.Kernel.Sync.IrqSpinLock.Release(vlk, vTok);

@@ -42,9 +42,21 @@ namespace Basalt.Verify
                 if (args[i] == "--seed" && i + 1 < args.Length)
                 {
                     string raw = args[++i];
-                    seed = raw.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
-                        ? ulong.Parse(raw.Substring(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture)
-                        : ulong.Parse(raw, CultureInfo.InvariantCulture);
+                    bool parsed = raw.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                        ? ulong.TryParse(raw.Substring(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out seed)
+                        : ulong.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out seed);
+                    if (!parsed || seed == 0UL)
+                    {
+                        options = null;
+                        error = $"Invalid --seed value '{raw}': seed must be a non-zero unsigned 64-bit integer";
+                        return false;
+                    }
+                }
+                else if (args[i] == "--seed")
+                {
+                    options = null;
+                    error = "Missing value after --seed";
+                    return false;
                 }
                 else if (!args[i].StartsWith("--", StringComparison.Ordinal))
                 {

@@ -145,6 +145,18 @@ namespace Basalt.Kernel
                 CpuNative.QemuExit(0x21);
             }
 
+            const uint MinUefiRevision = (2u << 16) | 70u;
+            uint uefiRevision = systemTable->Revision;
+            if (uefiRevision < MinUefiRevision)
+            {
+                Telemetry.Begin("stage1", "uefi_env", "fail");
+                Telemetry.FieldHex("rev", uefiRevision);
+                Telemetry.FieldDec("gop", 0UL);
+                Telemetry.End();
+                SerialCom1.WriteLine("[FAIL] UEFI firmware revision below 2.7");
+                CpuNative.QemuExit(0x21);
+            }
+
             _bootConfig = UefiBootOptionsReader.Read(imageHandle, systemTable);
             UefiSipImageReader.StageFromBootVolume(imageHandle, systemTable);
             Telemetry.Begin("boot", "config", "pass");
@@ -155,10 +167,16 @@ namespace Basalt.Kernel
             Telemetry.FieldDec("source", (ulong)_bootConfig.Source);
             Telemetry.End();
 
-            if (GopConsole.Initialize(systemTable))
+            bool gopActive = GopConsole.Initialize(systemTable);
+            if (gopActive)
             {
                 GopConsole.FillBanner(0x00204080u, 16);
             }
+
+            Telemetry.Begin("stage1", "uefi_env", "pass");
+            Telemetry.FieldHex("rev", uefiRevision);
+            Telemetry.FieldDec("gop", gopActive ? 1UL : 0UL);
+            Telemetry.End();
 
             if (!CpuIdFloor.VerifyCpuIdFloor() || !CpuIdFloor.VerifyAcpiRsdp(systemTable))
             {

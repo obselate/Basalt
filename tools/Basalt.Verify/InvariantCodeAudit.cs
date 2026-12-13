@@ -110,6 +110,11 @@ namespace Basalt.Verify
                         string rel = Path.GetRelativePath(repoRoot, file);
                         errors.Add($"[SMP-02] {rel}:{i + 1}: prohibited legacy PIT/CMOS/PS2 port I/O");
                     }
+                    if (trimmed.Contains("~Cr0Wp", StringComparison.Ordinal))
+                    {
+                        string rel = Path.GetRelativePath(repoRoot, file);
+                        errors.Add($"[MEM-02] {rel}:{i + 1}: clearing CR0.WP is prohibited in Ring 0");
+                    }
                 }
             }
         }
@@ -318,31 +323,47 @@ namespace Basalt.Verify
         /// <param name="errors">Error accumulator list.</param>
         private static void CheckSipInvariants(string repoRoot, List<string> errors)
         {
-            string[] gsProjPaths =
-            [
-                Path.Combine(repoRoot, "user", "Basalt.Sip.Supervisor", "Basalt.Sip.Supervisor.gsproj"),
-                Path.Combine(repoRoot, "user", "Basalt.Sip.RingBench", "Basalt.Sip.RingBench.gsproj")
-            ];
+            string userDir = Path.Combine(repoRoot, "user");
+            if (!Directory.Exists(userDir))
+            {
+                errors.Add("[SIP-02] Missing user/ directory");
+                return;
+            }
+
+            List<string> gsProjPaths = Directory.EnumerateFiles(userDir, "*.gsproj", SearchOption.AllDirectories)
+                .Where(p =>
+                {
+                    string norm = p.Replace('\\', '/');
+                    return !norm.Contains("/obj/", StringComparison.Ordinal) && !norm.Contains("/bin/", StringComparison.Ordinal);
+                })
+                .OrderBy(p => p, StringComparer.Ordinal)
+                .ToList();
+
+            if (gsProjPaths.Count < 2)
+            {
+                errors.Add($"[SIP-02] Expected at least 2 .gsproj projects under user/, found {gsProjPaths.Count}");
+            }
+
             foreach (string proj in gsProjPaths)
             {
-                if (!File.Exists(proj) || !File.ReadAllText(proj).Contains("Gsharp.NET.Sdk", StringComparison.Ordinal))
+                if (!File.ReadAllText(proj).Contains("Gsharp.NET.Sdk", StringComparison.Ordinal))
                 {
                     errors.Add($"[SIP-02] {Path.GetRelativePath(repoRoot, proj)} must use Gsharp.NET.Sdk");
                 }
             }
 
-            string[] gsFiles =
-            [
-                Path.Combine(repoRoot, "user", "Common", "SipAbi.gs"),
-                Path.Combine(repoRoot, "user", "Basalt.Sip.Supervisor", "Supervisor.gs"),
-                Path.Combine(repoRoot, "user", "Basalt.Sip.RingBench", "RingBench.gs")
-            ];
-            foreach (string gsFile in gsFiles)
-            {
-                if (!File.Exists(gsFile))
+            List<string> gsFiles = Directory.EnumerateFiles(userDir, "*.gs", SearchOption.AllDirectories)
+                .Where(p =>
                 {
-                    errors.Add($"[SIP-02] Missing G# SIP source file {Path.GetRelativePath(repoRoot, gsFile)}");
-                }
+                    string norm = p.Replace('\\', '/');
+                    return !norm.Contains("/obj/", StringComparison.Ordinal) && !norm.Contains("/bin/", StringComparison.Ordinal);
+                })
+                .OrderBy(p => p, StringComparer.Ordinal)
+                .ToList();
+
+            if (gsFiles.Count < 3)
+            {
+                errors.Add($"[SIP-02] Expected at least 3 .gs source files under user/, found {gsFiles.Count}");
             }
 
             if (errors.Count > 0)
@@ -352,7 +373,9 @@ namespace Basalt.Verify
 
             string localGslint = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "bin", "gslint");
             string gslintExe = File.Exists(localGslint) ? localGslint : "gslint";
-            ProcessRunner.RunChecked(gslintExe, ["--strict", gsFiles[0], gsFiles[1], gsFiles[2]], repoRoot);
+            var lintArgs = new List<string> { "--strict" };
+            lintArgs.AddRange(gsFiles);
+            ProcessRunner.RunChecked(gslintExe, lintArgs.ToArray(), repoRoot);
         }
     }
 }

@@ -117,6 +117,16 @@ namespace Basalt.Kernel.Uefi
                 totalRead += chunk;
             }
 
+            if (totalRead == maxBytes)
+            {
+                byte extra = 0;
+                nuint probe = 1;
+                if (file->Read(file, &probe, &extra) == 0 && probe > 0)
+                {
+                    totalRead = 0;
+                }
+            }
+
             file->Close(file);
             return totalRead;
         }

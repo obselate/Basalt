@@ -33,7 +33,7 @@ namespace Basalt.Kernel.Memory
         /// <summary>Number of searchable bitmap words covering addresses at or above <see cref="MinUsablePhys"/>.</summary>
         private const int SearchableWordCount = 65536 - MinSearchWord;
 
-        /// <summary>Rank-3 IRQ-safe ticket spinlock protecting the physical frame bitmap and counters.</summary>
+        /// <summary>Rank-4 IRQ-safe ticket spinlock protecting the physical frame bitmap and counters.</summary>
         internal static TicketSpinLock AllocLock;
 
         /// <summary>Static frame availability bitmap.</summary>
@@ -48,8 +48,11 @@ namespace Basalt.Kernel.Memory
         /// <summary>Highest observed physical byte address across firmware regions.</summary>
         internal static ulong MaxPhysicalAddress;
 
-        /// <summary>Roving bitmap word cursor avoiding repeated scans from word 0 on every allocation.</summary>
+        /// <summary>Roving bitmap word cursor avoiding repeated scans from word 0 on every 4 KiB allocation.</summary>
         private static int _nextSearchWord;
+
+        /// <summary>Roving 8-word-aligned bitmap cursor avoiding repeated scans from word 0 on every 2 MiB allocation.</summary>
+        private static int _nextSearchWord2M;
 
         /// <summary>Translates a physical address to its active virtual address through <see cref="KernelPlatform"/>.</summary>
         /// <param name="phys">The physical byte address.</param>
@@ -70,6 +73,7 @@ namespace Basalt.Kernel.Memory
                 TotalFrameCount = 0;
                 MaxPhysicalAddress = initialMaxPhysicalAddress;
                 _nextSearchWord = MinSearchWord;
+                _nextSearchWord2M = MinSearchWord;
                 fixed (FrameBitmap512KiB* bmp = &FreeBitmap)
                 {
                     ulong* words = bmp->Words;
@@ -249,7 +253,7 @@ namespace Basalt.Kernel.Memory
             return phys;
         }
 
-        /// <summary>Allocates and zero-fills a physically contiguous run of 1 to 64 4 KiB frames for per-CPU stacks.</summary>
+        /// <summary>Allocates and zero-fills a physically contiguous run of 1 to 64 4 KiB frames across any bitmap word boundary.</summary>
         /// <param name="frameCount">Number of contiguous 4 KiB frames requested (1 to 64).</param>
         /// <returns>Base physical address of the contiguous run, or 0 if unavailable.</returns>
         internal static ulong AllocZeroContiguous4K(uint frameCount)
@@ -263,8 +267,6 @@ namespace Basalt.Kernel.Memory
                 return AllocZeroFrame4K();
             }
 
-            ulong baseMask = frameCount == 64u ? 0xFFFF_FFFF_FFFF_FFFFUL : ((1UL << (int)frameCount) - 1UL);
-            int maxShift = 64 - (int)frameCount;
             ulong phys = 0;
 
             fixed (TicketSpinLock* lk = &AllocLock)
@@ -273,39 +275,84 @@ namespace Basalt.Kernel.Memory
                 fixed (FrameBitmap512KiB* bmp = &FreeBitmap)
                 {
                     ulong* words = bmp->Words;
-                    int start = _nextSearchWord;
-                    if (start < MinSearchWord || start >= 65536)
+                    int startWord = _nextSearchWord;
+                    if (startWord < MinSearchWord || startWord >= 65536)
                     {
-                        start = MinSearchWord;
+                        startWord = MinSearchWord;
                     }
-                    for (int offset = 0; offset < SearchableWordCount; offset++)
+
+                    ulong foundFrame = 0;
+                    bool found = false;
+
+                    for (int pass = 0; pass < 2 && !found; pass++)
                     {
-                        int w = start + offset;
-                        if (w >= 65536)
+                        int beginW = pass == 0 ? startWord : MinSearchWord;
+                        int endW = pass == 0 ? 65536 : (startWord < 65535 ? startWord + 1 : 65536);
+                        ulong runStart = 0;
+                        uint runLen = 0;
+
+                        for (int w = beginW; w < endW; w++)
                         {
-                            w -= SearchableWordCount;
-                        }
-                        ulong word = words[w];
-                        if (word == 0)
-                        {
-                            continue;
-                        }
-                        for (int b = 0; b <= maxShift; b++)
-                        {
-                            ulong shifted = baseMask << b;
-                            if ((word & shifted) == shifted)
+                            ulong word = words[w];
+                            if (word == 0)
                             {
-                                words[w] = word & ~shifted;
-                                FreeFrameCount -= frameCount;
-                                _nextSearchWord = w;
-                                phys = (((ulong)(uint)w << 6) | (ulong)(uint)b) << 12;
+                                runLen = 0;
+                                continue;
+                            }
+                            if (word == 0xFFFF_FFFF_FFFF_FFFFUL)
+                            {
+                                if (runLen == 0)
+                                {
+                                    runStart = (ulong)(uint)w << 6;
+                                }
+                                runLen += 64u;
+                                if (runLen >= frameCount)
+                                {
+                                    foundFrame = runStart;
+                                    found = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                            for (int b = 0; b < 64; b++)
+                            {
+                                if (((word >> b) & 1UL) != 0)
+                                {
+                                    if (runLen == 0)
+                                    {
+                                        runStart = ((ulong)(uint)w << 6) | (ulong)(uint)b;
+                                    }
+                                    runLen++;
+                                    if (runLen == frameCount)
+                                    {
+                                        foundFrame = runStart;
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                                else
+                                {
+                                    runLen = 0;
+                                }
+                            }
+                            if (found)
+                            {
                                 break;
                             }
                         }
-                        if (phys != 0)
+                    }
+
+                    if (found)
+                    {
+                        for (uint i = 0; i < frameCount; i++)
                         {
-                            break;
+                            ulong f = foundFrame + i;
+                            words[f >> 6] &= ~(1UL << (int)(f & 63UL));
                         }
+                        FreeFrameCount -= frameCount;
+                        int nextW = (int)((foundFrame + frameCount) >> 6);
+                        _nextSearchWord = nextW >= MinSearchWord && nextW < 65536 ? nextW : MinSearchWord;
+                        phys = foundFrame << 12;
                     }
                 }
                 IrqSpinLock.Release(lk, tok);
@@ -365,8 +412,19 @@ namespace Basalt.Kernel.Memory
                 fixed (FrameBitmap512KiB* bmp = &FreeBitmap)
                 {
                     ulong* words = bmp->Words;
-                    for (int w = MinSearchWord; w <= 65536 - 8; w += 8)
+                    int slotCount = (65536 - MinSearchWord) / 8;
+                    int startW = _nextSearchWord2M;
+                    if (startW < MinSearchWord || startW > 65536 - 8 || (startW & 7) != 0)
                     {
+                        startW = MinSearchWord;
+                    }
+                    for (int idx = 0; idx < slotCount; idx++)
+                    {
+                        int w = startW + (idx * 8);
+                        if (w >= 65536)
+                        {
+                            w -= slotCount * 8;
+                        }
                         bool allFree = true;
                         for (int k = 0; k < 8; k++)
                         {
@@ -385,6 +443,8 @@ namespace Basalt.Kernel.Memory
                             words[w + k] = 0;
                         }
                         FreeFrameCount -= 512UL;
+                        int nextW = w + 8;
+                        _nextSearchWord2M = nextW < 65536 ? nextW : MinSearchWord;
                         phys = ((ulong)w << 6) << 12;
                         break;
                     }

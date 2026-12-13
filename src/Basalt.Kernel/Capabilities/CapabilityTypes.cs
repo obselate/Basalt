@@ -144,7 +144,10 @@ namespace Basalt.Kernel.Capabilities
         None = 0,
 
         /// <summary>Suspends the task and preserves its trap frame for inspection on fault.</summary>
-        FreezeOnFault = 1 << 0
+        FreezeOnFault = 1 << 0,
+
+        /// <summary>Marks the task as a Ring-3 Pico-process container for Stage 4 compatibility workloads.</summary>
+        PicoProcess = 1 << 1
     }
 
     /// <summary>Stores the authoritative kernel-side capability binding inside a task handle table.</summary>
@@ -169,8 +172,8 @@ namespace Basalt.Kernel.Capabilities
         /// <summary>Reserved byte for future flags.</summary>
         internal byte Reserved;
 
-        /// <summary>Explicit alignment padding.</summary>
-        internal uint Padding;
+        /// <summary>Expected object generation counter matching the referenced task or thread at insertion time.</summary>
+        internal uint TargetGeneration;
     }
 
     /// <summary>Records diagnostic details for the most recent Ring-3 hardware fault.</summary>

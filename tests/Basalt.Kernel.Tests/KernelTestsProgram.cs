@@ -66,9 +66,10 @@ namespace Basalt.Kernel.Tests
                 TestIpcChannelsWaitSetsAndHandleTransfer();
                 TestParallelSpinLocksAndAllocator();
                 TestSeededFuzz(seed, fuzzOps);
+                TestPreStage4Hardening();
 
                 sw.Stop();
-                Console.WriteLine($"[HOST-TEST] All 11 suites passed (fuzz_ops={fuzzOps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, elapsed={sw.ElapsedMilliseconds}ms)");
+                Console.WriteLine($"[HOST-TEST] All 12 suites passed (fuzz_ops={fuzzOps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, elapsed={sw.ElapsedMilliseconds}ms)");
                 return 0;
             }
             catch (Exception ex)
@@ -344,8 +345,7 @@ namespace Basalt.Kernel.Tests
                     VmoObject* vmo = VmoStore.GetVmoPtr(v);
                     if (vmo->Active != 0 && vmo->OwnerTaskId == task2->TaskId && vmo->PageCount == 2u)
                     {
-                        ulong* fl = (ulong*)PhysicalAllocator.PhysToVirt(vmo->FrameListPhys);
-                        ulong* dataPage = (ulong*)PhysicalAllocator.PhysToVirt(fl[0]);
+                        ulong* dataPage = (ulong*)PhysicalAllocator.PhysToVirt(VmoStore.GetBackingFramePhys(vmo, 0u));
                         if (dataPage[0] == relocBase + 0x2000UL)
                         {
                             foundRelocatedPtr = true;
@@ -987,6 +987,130 @@ namespace Basalt.Kernel.Tests
             AuditReport finalReport = KernelAudit.VerifyAll();
             Assert(finalReport.Passed, $"Final fuzz audit failed: delta={finalReport.FrameAccountingDelta} rwx={finalReport.RwxViolations} sup={finalReport.SupervisorBoundaryViolations} handles={finalReport.HandleIntegrityViolations}");
             Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Seeded fuzz leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
+        }
+
+        /// <summary>Suite 12: verifies K08, K09, K11, K15, K16, S04, S05, S06, V02, and V04 pre-Stage-4 hardening invariants.</summary>
+        private static void TestPreStage4Hardening()
+        {
+            ResetKernelWorld();
+            Assert(KernelAudit.VerifyStorageLayouts(), "KernelAudit.VerifyStorageLayouts returned false");
+
+            ulong baseline = PhysicalAllocator.FreeFrameCount;
+
+            ulong b2m1 = PhysicalAllocator.AllocZeroFrame2M();
+            ulong b2m2 = PhysicalAllocator.AllocZeroFrame2M();
+            Assert(b2m1 != 0 && b2m2 != 0 && b2m2 > b2m1, "Roving AllocZeroFrame2M did not advance across 2 MiB slots");
+            PhysicalAllocator.FreeFrame2M(b2m1);
+            PhysicalAllocator.FreeFrame2M(b2m2);
+            Assert(PhysicalAllocator.FreeFrameCount == baseline, "2 MiB free leaked frames");
+
+            ulong* held = stackalloc ulong[62];
+            for (int i = 0; i < 62; i++)
+            {
+                held[i] = PhysicalAllocator.AllocZeroFrame4K();
+                Assert(held[i] != 0, "Setup AllocZeroFrame4K failed");
+            }
+            ulong crossWord = PhysicalAllocator.AllocZeroContiguous4K(4u);
+            Assert(crossWord != 0, "Cross-word AllocZeroContiguous4K(4) failed");
+            ulong startFrame = crossWord >> 12;
+            Assert((startFrame >> 6) != ((startFrame + 3UL) >> 6), $"Expected cross-word run spanning 64-bit boundary, got startFrame={startFrame}");
+            for (uint i = 0; i < 4u; i++)
+            {
+                PhysicalAllocator.FreeFrame4K(crossWord + ((ulong)i * PageTables.Page4K));
+            }
+            for (int i = 0; i < 62; i++)
+            {
+                PhysicalAllocator.FreeFrame4K(held[i]);
+            }
+            Assert(PhysicalAllocator.FreeFrameCount == baseline, "Cross-word contiguous test leaked frames");
+
+            TaskControlBlock* taskA = TaskManager.CreateHostTask(TaskFlags.None);
+            TaskControlBlock* taskB = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(taskA != null && taskB != null, "CreateHostTask failed in Suite 12");
+
+            Assert(VmoStore.Create(taskA, PageTables.Page4K, 0, out ulong vmo1) == KernelStatus.Ok, "VmoCreate 1 failed");
+            Assert(VmoStore.Create(taskA, PageTables.Page4K, 0, out ulong vmo2) == KernelStatus.Ok, "VmoCreate 2 failed");
+            Assert(VmoStore.Map(taskA, 0, vmo1, TestVirtBase, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "Initial VmoMap failed");
+            Assert(VmoStore.Map(taskA, 0, vmo2, TestVirtBase, 0, PageTables.Page4K, MapProt.Read, out _) == KernelStatus.Busy, "Overlapping VmoMap must return Busy (K09)");
+
+            Assert(VmoStore.Revoke(taskA, vmo1) == KernelStatus.Ok, "VmoRevoke failed");
+            Assert(VmoStore.Grant(taskA, vmo1, RightsMask.Read, out _) == KernelStatus.Revoked, "Post-revoke VmoGrant must return Revoked (K15)");
+
+            const ulong LargeVmoBytes = 2176UL * PageTables.Page4K;
+            Assert(VmoStore.Create(taskA, LargeVmoBytes, 0, out ulong largeVmo) == KernelStatus.Ok, "8.5 MiB multi-frame-list VMO create failed (S04)");
+            ulong sentinelA = 0x1122_3344_5566_7788UL;
+            ulong sentinelB = 0x8877_6655_4433_2211UL;
+            ulong readBackA = 0;
+            ulong readBackB = 0;
+            Assert(VmoStore.WriteBytes(taskA, largeVmo, 513UL * PageTables.Page4K, (byte*)&sentinelA, 8UL) == KernelStatus.Ok, "Large VMO cross-list write A failed");
+            Assert(VmoStore.WriteBytes(taskA, largeVmo, 2175UL * PageTables.Page4K, (byte*)&sentinelB, 8UL) == KernelStatus.Ok, "Large VMO cross-list write B failed");
+            Assert(VmoStore.ReadBytes(taskA, largeVmo, 513UL * PageTables.Page4K, (byte*)&readBackA, 8UL) == KernelStatus.Ok && readBackA == sentinelA, "Large VMO cross-list read A mismatch");
+            Assert(VmoStore.ReadBytes(taskA, largeVmo, 2175UL * PageTables.Page4K, (byte*)&readBackB, 8UL) == KernelStatus.Ok && readBackB == sentinelB, "Large VMO cross-list read B mismatch");
+            Assert(VmoStore.Map(taskA, 0, largeVmo, TestVirtBase + 0x20_0000UL, 512UL * PageTables.Page4K, 4UL * PageTables.Page4K, MapProt.Read, out _) == KernelStatus.Ok, "Large VMO offset map failed");
+            Assert(KernelAudit.VerifyAll().Passed, "KernelAudit failed on 8.5 MiB VMO with offset PTE mapping (V02)");
+
+            Assert(ChannelStore.CreateCrossTaskChannel(taskA, taskB, vmo2, 16u, out ulong ch0A, out ulong ch0B) == KernelStatus.Ok, "Channel 0 create failed");
+            Assert(ChannelStore.CreateCrossTaskChannel(taskA, taskB, vmo2, 16u, out ulong ch1A, out ulong ch1B) == KernelStatus.Ok, "Channel 1 create failed");
+            Assert(ChannelStore.CreateCrossTaskChannel(taskA, taskB, vmo2, 16u, out ulong moveChA, out ulong moveChB) == KernelStatus.Ok, "Move channel create failed");
+            Assert(VmoStore.Create(taskB, PageTables.Page4K, 0, out ulong waitArrVmo) == KernelStatus.Ok, "Wait array VMO create failed");
+            ulong* waitArr = stackalloc ulong[2];
+            waitArr[0] = ch0B;
+            waitArr[1] = ch1B;
+            Assert(VmoStore.WriteBytes(taskB, waitArrVmo, 0UL, (byte*)waitArr, 16UL) == KernelStatus.Ok, "Wait array write failed");
+            TaskManager.InvalidateHandleSlot(taskA, HandleCodec.GetSlotIndex(ch1A));
+            ChannelStore.BeginWait(taskB, 5u, 0u, waitArrVmo, 0UL, 2u, WaitMode.WaitAll, 0UL, 100UL, out KernelStatus waitAllClosedSt, out ulong waitAllClosedIdx, out bool waitAllBlk);
+            Assert(!waitAllBlk && waitAllClosedSt == KernelStatus.PeerClosed && waitAllClosedIdx == 1UL, "WaitAll must report PeerClosed on index 1 even when index 0 is unsignaled (K11)");
+
+            TaskManager.TotalWakeupCount = 0;
+            ChannelStore.BeginWait(taskA, 6u, 0u, 0UL, moveChA, 1u, WaitMode.WaitAny, TicklessPolicy.NoDeadline, 200UL, out _, out _, out bool movedBlk);
+            Assert(movedBlk, "Expected thread 6 to block on moveChA");
+            Assert(ChannelStore.TransferHandle(taskA, ch0A, moveChA, 201UL, out _) == KernelStatus.Ok, "Transferring moveChA failed");
+            Assert(TaskManager.TotalWakeupCount == 1u && TaskManager.LastWokenThreadId == 6u && TaskManager.LastWokenStatus == KernelStatus.InvalidHandle, "Transferring waited channel must cancel caller wait with InvalidHandle (K11)");
+            Assert(ChannelStore.TransferHandle(taskB, ch0B, 0UL, 202UL, out ulong recvMoveCh) == KernelStatus.Ok && recvMoveCh != 0, "Dequeue moved channel failed");
+
+            TaskControlBlock* taskC = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(taskC != null, "CreateHostTask C failed");
+            Assert(TaskManager.TryInsertHandle(taskA, ObjectKind.Task, RightsMask.AllTask, taskC->TaskId, 0, out ulong capC, out _) && capC != 0, "Insert task C handle failed");
+            uint oldTaskCId = taskC->TaskId;
+            TaskManager.DestroyHostTask(taskC);
+            TaskControlBlock* taskCReused = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(taskCReused != null && taskCReused->TaskId == oldTaskCId, "Expected task slot reuse");
+            Assert(VmoStore.Map(taskA, capC, vmo2, TestVirtBase + 0x40_0000UL, 0, PageTables.Page4K, MapProt.Read, out _) == KernelStatus.InvalidHandle, "Stale Task handle must fail generation check after slot reuse (K08)");
+            TaskManager.DestroyHostTask(taskCReused);
+
+            Assert(TaskManager.TryInsertHandle(taskA, ObjectKind.Thread, RightsMask.AllThread, 9u, 0, out ulong staleThHandle, out _) && staleThHandle != 0, "Insert thread handle failed");
+            TaskManager.HostThreadGenerations[8] = 2u;
+            ChannelStore.BeginWait(taskA, 7u, 0u, 0UL, staleThHandle, 1u, WaitMode.WaitAny, 0UL, 300UL, out KernelStatus staleThSt, out _, out bool staleThBlk);
+            Assert(!staleThBlk && staleThSt == KernelStatus.Ok, "Stale Thread handle after generation bump must satisfy wait immediately (K08)");
+
+            byte[] validPe = BuildTestPe32PlusImage(PePreferredBase, makeRwx: false);
+            ulong preFailFree = PhysicalAllocator.FreeFrameCount;
+            fixed (byte* pePtr = validPe)
+            {
+                Assert(PeImageLoader.LoadPe32Plus(taskB, pePtr, (nuint)validPe.Length, TestVirtBase, out _, out _) == KernelStatus.Ok, "First PE load into taskB failed");
+                ulong afterFirstLoadFree = PhysicalAllocator.FreeFrameCount;
+                Assert(PeImageLoader.LoadPe32Plus(taskB, pePtr, (nuint)validPe.Length, TestVirtBase, out _, out _) == KernelStatus.Busy, "Overlapping PE load must fail with Busy");
+                Assert(PhysicalAllocator.FreeFrameCount == afterFirstLoadFree, "Failed PeImageLoader must rollback all created section VMOs with zero frame leaks (V04)");
+            }
+            Assert(preFailFree > PhysicalAllocator.FreeFrameCount, "Expected PE load to consume frames");
+
+            AcpiMadt.DiscoveredCpuCount = 4u;
+            AcpiMadt.TotalEnabledCpuCount = 4u;
+            fixed (CpuApicIdStorage* apicStorage = &AcpiMadt.CpuApicIds)
+            {
+                apicStorage->Ids[0] = 5u;
+                apicStorage->Ids[1] = 2u;
+                apicStorage->Ids[2] = 0x105u;
+                apicStorage->Ids[3] = 3u;
+            }
+            AcpiMadt.SyncBspApicId(0x105u);
+            Assert(AcpiMadt.DiscoveredCpuCount == 3u && AcpiMadt.GetApicId(0u) == 0x105u && AcpiMadt.GetApicId(1u) == 2u && AcpiMadt.GetApicId(2u) == 3u, "SyncBspApicId must compact duplicate out without inserting stale oldBsp (S06)");
+
+            TaskManager.DestroyHostTask(taskB);
+            TaskManager.DestroyHostTask(taskA);
+            AuditReport cleanReport = KernelAudit.VerifyAll();
+            Assert(cleanReport.Passed, $"Suite 12 final audit failed: delta={cleanReport.FrameAccountingDelta} handles={cleanReport.HandleIntegrityViolations}");
+            Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Suite 12 leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
         }
     }
 }

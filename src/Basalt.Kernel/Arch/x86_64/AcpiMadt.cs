@@ -65,8 +65,11 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Physical base address of the Local APIC MMIO registers reported by MADT.</summary>
         internal static ulong LocalApicPhysAddr;
 
-        /// <summary>Total number of enabled logical CPUs discovered in MADT (at least 1, capped at <see cref="MaxCpus"/>).</summary>
+        /// <summary>Total number of enabled logical CPUs stored in <see cref="CpuApicIds"/> (at least 1, capped at <see cref="MaxCpus"/>).</summary>
         internal static uint DiscoveredCpuCount;
+
+        /// <summary>Total number of enabled logical CPUs reported by MADT before clamping to <see cref="MaxCpus"/>.</summary>
+        internal static uint TotalEnabledCpuCount;
 
         /// <summary>Hardware Local APIC identifier of the Bootstrap Processor stored in slot 0.</summary>
         internal static uint BspApicId;
@@ -116,7 +119,7 @@ namespace Basalt.Kernel.Arch.X86_64
             }
         }
 
-        /// <summary>Replaces the BSP APIC ID in slot 0 and removes any duplicate slot if hardware x2APIC ID differs from initial 8-bit CPUID.</summary>
+        /// <summary>Replaces the BSP APIC ID in slot 0 and compacts out any duplicate slot if hardware x2APIC ID differs from initial CPUID.</summary>
         /// <param name="actualBspApicId">Authoritative hardware Local APIC ID read from the BSP.</param>
         internal static void SyncBspApicId(uint actualBspApicId)
         {
@@ -127,8 +130,7 @@ namespace Basalt.Kernel.Arch.X86_64
             }
             fixed (CpuApicIdStorage* storage = &CpuApicIds)
             {
-                uint oldBsp = storage->Ids[0];
-                if (oldBsp == actualBspApicId)
+                if (storage->Ids[0] == actualBspApicId)
                 {
                     return;
                 }
@@ -136,8 +138,17 @@ namespace Basalt.Kernel.Arch.X86_64
                 {
                     if (storage->Ids[i] == actualBspApicId)
                     {
-                        storage->Ids[i] = oldBsp;
+                        for (uint j = i; j + 1 < DiscoveredCpuCount; j++)
+                        {
+                            storage->Ids[j] = storage->Ids[j + 1];
+                        }
+                        DiscoveredCpuCount--;
+                        storage->Ids[DiscoveredCpuCount] = 0;
                         storage->Ids[0] = actualBspApicId;
+                        if (TotalEnabledCpuCount > DiscoveredCpuCount)
+                        {
+                            TotalEnabledCpuCount--;
+                        }
                         return;
                     }
                 }
@@ -153,6 +164,7 @@ namespace Basalt.Kernel.Arch.X86_64
         {
             LocalApicPhysAddr = 0;
             DiscoveredCpuCount = 0;
+            TotalEnabledCpuCount = 0;
             BspApicId = bspApicId;
             PmTimerPort = 0;
             PmTimerIs32Bit = false;
@@ -330,6 +342,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 {
                     storage->Ids[DiscoveredCpuCount++] = apicId;
                 }
+                TotalEnabledCpuCount++;
             }
         }
     }

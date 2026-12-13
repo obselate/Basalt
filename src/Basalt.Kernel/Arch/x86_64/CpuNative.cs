@@ -178,6 +178,33 @@ namespace Basalt.Kernel.Arch.X86_64
         [DllImport("boot_trap", EntryPoint = "AsmXsetbv")]
         internal static extern void Xsetbv(uint xcr, ulong value);
 
+        /// <summary>Reads the active FS segment base register using RDFSBASE.</summary>
+        /// <returns>Current 64-bit FS base address.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmReadFsBase")]
+        internal static extern ulong ReadFsBase();
+
+        /// <summary>Writes the active FS segment base register using WRFSBASE.</summary>
+        /// <param name="value">Canonical 64-bit FS base address to install.</param>
+        [DllImport("boot_trap", EntryPoint = "AsmWriteFsBase")]
+        internal static extern void WriteFsBase(ulong value);
+
+        /// <summary>Restores XMM0..XMM5 low 128-bit lanes from a 96-byte buffer without disturbing upper YMM bits.</summary>
+        /// <param name="savedXmm0To5">Pointer to 96 bytes holding saved XMM0..XMM5 lanes.</param>
+        [DllImport("boot_trap", EntryPoint = "AsmRestoreXmm0To5")]
+        internal static extern void RestoreXmm0To5(byte* savedXmm0To5);
+
+        /// <summary>Restores XMM0..XMM5 when non-null and immediately executes XSAVE64 into a 64-byte-aligned buffer.</summary>
+        /// <param name="area">Pointer to the XSAVE state buffer.</param>
+        /// <param name="savedXmm0To5">Optional pointer to 96 bytes holding Ring-3 XMM0..XMM5 lanes.</param>
+        [DllImport("boot_trap", EntryPoint = "AsmXsaveWithXmm")]
+        internal static extern void XsaveWithXmm(void* area, byte* savedXmm0To5);
+
+        /// <summary>Restores XMM0..XMM5 when non-null and immediately executes XSAVEOPT64 into a 64-byte-aligned buffer.</summary>
+        /// <param name="area">Pointer to the XSAVE state buffer.</param>
+        /// <param name="savedXmm0To5">Optional pointer to 96 bytes holding Ring-3 XMM0..XMM5 lanes.</param>
+        [DllImport("boot_trap", EntryPoint = "AsmXsaveOptWithXmm")]
+        internal static extern void XsaveOptWithXmm(void* area, byte* savedXmm0To5);
+
         /// <summary>Saves extended processor state into a 64-byte-aligned buffer using XSAVE64.</summary>
         /// <param name="area">Pointer to the XSAVE state buffer.</param>
         [DllImport("boot_trap", EntryPoint = "AsmXsave")]
@@ -358,6 +385,16 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <returns>End address of the TLB shootdown test payload bytes.</returns>
         [DllImport("boot_trap", EntryPoint = "AsmGetSmpTlbCodeEnd")]
         internal static extern ulong GetSmpTlbCodeEnd();
+
+        /// <summary>Returns the start address of the Stage 3B Ring-3 YMM0..15 and FS/GS preservation stress payload.</summary>
+        /// <returns>Start address of the vector and TLS payload bytes.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmGetVectorTlsCodeStart")]
+        internal static extern ulong GetVectorTlsCodeStart();
+
+        /// <summary>Returns the exclusive end address of the Stage 3B Ring-3 YMM0..15 and FS/GS preservation stress payload.</summary>
+        /// <returns>End address of the vector and TLS payload bytes.</returns>
+        [DllImport("boot_trap", EntryPoint = "AsmGetVectorTlsCodeEnd")]
+        internal static extern ulong GetVectorTlsCodeEnd();
 
         /// <summary>Writes an exit code to QEMU isa-debug-exit port 0xF4 and halts.</summary>
         /// <param name="code">Exit code shifted by QEMU to (code &lt;&lt; 1) | 1.</param>

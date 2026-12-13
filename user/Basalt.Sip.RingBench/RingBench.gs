@@ -3,7 +3,7 @@ package Basalt.Sip.RingBench
 import Basalt.Sip.Common
 import System.Runtime.InteropServices
 
-/// Ring-3 G# zero-copy IPC benchmark and supervised worker SIP.
+/// Ring-3 G# zero-copy IPC benchmark, timed-wait, thread-reap, teardown-race, and supervised worker SIP.
 public shared class RingBenchProgram {
     /// Fixed virtual address where the coordination VMO is mapped.
     public const CoordBase uint64 = 0x0000008001000000UL
@@ -26,6 +26,9 @@ public shared class RingBenchProgram {
     /// Number of concurrent producer-consumer channel pairs (16 worker threads total).
     public const PairCount uint64 = 8UL
 
+    /// Worker index sentinel for immediate clean exit in the 80-thread reap stress mode.
+    public const ReapWorkerId uint64 = 0x100UL
+
     /// Verification magic token written by a respawned healthy worker.
     public const RespawnMagic uint64 = 0xBA5A173B00000002UL
 
@@ -34,7 +37,7 @@ public shared class RingBenchProgram {
     @DllImport("sip_abi", EntryPoint: "SipGetWorkerStubAddr")
     public func GetWorkerStubAddr() uint64;
 
-    /// Primary entry point dispatching benchmark mode (1), forced crash mode (2), or respawned worker mode (3).
+    /// Primary entry point dispatching benchmark, crash, respawn, timed-wait, reap, or teardown-race modes.
     /// @param mode Execution mode selector passed in RDI.
     /// @param coordVaddr Virtual base address of the mapped coordination VMO, or 0 to use CoordBase.
     @UnmanagedCallersOnly(EntryPoint: "SipMain")
@@ -56,6 +59,18 @@ public shared class RingBenchProgram {
             RunRespawnedHealthyWorker(baseAddr)
             return
         }
+        if mode == 4UL {
+            RunTimedBlockingWait(baseAddr)
+            return
+        }
+        if mode == 5UL {
+            RunThreadReapStress(baseAddr)
+            return
+        }
+        if mode == 6UL {
+            RunTeardownRaceWorker(baseAddr)
+            return
+        }
     }
 
     /// Runs 8 producer and 8 consumer G# threads exchanging 10,000,000 zero-copy ring messages under preemption.
@@ -64,6 +79,7 @@ public shared class RingBenchProgram {
         let coordVmoHandle = SipAbi.ReadU64(coordVaddr + 0x00UL)
         let messagesPerPair = SipAbi.ReadU64(coordVaddr + 0x08UL)
         let workerStubRip = GetWorkerStubAddr()
+        SipAbi.WriteU64(coordVaddr + 0x38UL, 0UL)
 
         var pair uint64 = 0UL
         while pair < PairCount {
@@ -132,6 +148,16 @@ public shared class RingBenchProgram {
             return
         }
 
+        var r uint64 = 0UL
+        while r < (PairCount * 2UL) {
+            let th = SipAbi.ReadU64(coordVaddr + 0x100UL + (r * 8UL))
+            let revSt = SipAbi.CapRevoke(th, 0UL)
+            if revSt != 0L {
+                let _ = SipAbi.AtomicAddU64(coordVaddr + 0x38UL, 1UL)
+            }
+            r = r + 1UL
+        }
+
         var totalMsgs uint64 = 0UL
         var totalSignals uint64 = 0UL
         var totalWaits uint64 = 0UL
@@ -159,10 +185,14 @@ public shared class RingBenchProgram {
         SipAbi.MemoryFence()
     }
 
-    /// Entry point for each of the 16 Ring-3 G# producer and consumer worker threads.
-    /// @param workerId Worker index (0..7 producers, 8..15 consumers).
+    /// Entry point for each Ring-3 G# producer, consumer, or reap-test worker thread.
+    /// @param workerId Worker index (0..7 producers, 8..15 consumers, ReapWorkerId for clean exit).
     @UnmanagedCallersOnly(EntryPoint: "RingBenchWorkerEntry")
     public func WorkerEntry(workerId uint64) void {
+        if workerId == ReapWorkerId {
+            let _ = SipAbi.ThreadYield()
+            return
+        }
         let messagesPerPair = SipAbi.ReadU64(CoordBase + 0x08UL)
         if workerId < PairCount {
             RunProducer(workerId, messagesPerPair)
@@ -171,7 +201,7 @@ public shared class RingBenchProgram {
         }
     }
 
-    /// Produces <paramref name="messageCount"/> checksummed 64-bit messages into pair <paramref name="pair"/>'s shared VMO ring.
+    /// Produces messageCount checksummed 64-bit messages into pair's shared VMO ring.
     /// @param pair Zero-based channel pair index (0..7).
     /// @param messageCount Number of zero-copy messages to publish.
     public func RunProducer(pair uint64, messageCount uint64) void {
@@ -191,14 +221,20 @@ public shared class RingBenchProgram {
                 SipAbi.WriteU64(ringBase + 0x08UL, 1UL)
                 SipAbi.MemoryFence()
                 if SipAbi.ReadU64(ringBase + 0x48UL) != 0UL {
-                    let _ = SipAbi.RingSignal(epA)
+                    let sSt = SipAbi.RingSignal(epA)
+                    if sSt != 0L {
+                        let _ = SipAbi.AtomicAddU64(CoordBase + 0x38UL, 1UL)
+                    }
                     signals = signals + 1UL
                 }
                 if (seq - SipAbi.ReadU64(ringBase + 0x40UL)) < RingCapacity {
                     SipAbi.WriteU64(ringBase + 0x08UL, 0UL)
                     break
                 }
-                let _ = SipAbi.WaitSetWait(0UL, epA, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+                let wSt = SipAbi.WaitSetWait(0UL, epA, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+                if wSt != 0L {
+                    let _ = SipAbi.AtomicAddU64(CoordBase + 0x38UL, 1UL)
+                }
                 SipAbi.WriteU64(ringBase + 0x08UL, 0UL)
                 waits = waits + 1UL
             }
@@ -212,13 +248,19 @@ public shared class RingBenchProgram {
 
             if (seq & 255UL) == 0UL || SipAbi.ReadU64(ringBase + 0x48UL) != 0UL {
                 SipAbi.MemoryFence()
-                let _ = SipAbi.RingSignal(epA)
+                let sSt = SipAbi.RingSignal(epA)
+                if sSt != 0L {
+                    let _ = SipAbi.AtomicAddU64(CoordBase + 0x38UL, 1UL)
+                }
                 signals = signals + 1UL
             }
         }
 
         SipAbi.MemoryFence()
-        let _ = SipAbi.RingSignal(epA)
+        let finalSt = SipAbi.RingSignal(epA)
+        if finalSt != 0L {
+            let _ = SipAbi.AtomicAddU64(CoordBase + 0x38UL, 1UL)
+        }
         signals = signals + 1UL
 
         SipAbi.WriteU64(desc + 0x18UL, sum)
@@ -226,7 +268,7 @@ public shared class RingBenchProgram {
         let _ = SipAbi.AtomicAddU64(desc + 0x38UL, waits)
     }
 
-    /// Consumes <paramref name="messageCount"/> 64-bit messages from pair <paramref name="pair"/>'s shared VMO ring and verifies checksum.
+    /// Consumes messageCount 64-bit messages from pair's shared VMO ring and verifies checksum.
     /// @param pair Zero-based channel pair index (0..7).
     /// @param messageCount Number of zero-copy messages to consume.
     public func RunConsumer(pair uint64, messageCount uint64) void {
@@ -245,14 +287,20 @@ public shared class RingBenchProgram {
                 SipAbi.WriteU64(ringBase + 0x48UL, 1UL)
                 SipAbi.MemoryFence()
                 if SipAbi.ReadU64(ringBase + 0x08UL) != 0UL {
-                    let _ = SipAbi.RingSignal(epB)
+                    let sSt = SipAbi.RingSignal(epB)
+                    if sSt != 0L {
+                        let _ = SipAbi.AtomicAddU64(CoordBase + 0x38UL, 1UL)
+                    }
                     signals = signals + 1UL
                 }
                 if SipAbi.ReadU64(ringBase + 0x00UL) > seq {
                     SipAbi.WriteU64(ringBase + 0x48UL, 0UL)
                     break
                 }
-                let _ = SipAbi.WaitSetWait(0UL, epB, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+                let wSt = SipAbi.WaitSetWait(0UL, epB, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+                if wSt != 0L {
+                    let _ = SipAbi.AtomicAddU64(CoordBase + 0x38UL, 1UL)
+                }
                 SipAbi.WriteU64(ringBase + 0x48UL, 0UL)
                 waits = waits + 1UL
             }
@@ -265,13 +313,19 @@ public shared class RingBenchProgram {
 
             if (seq & 255UL) == 0UL || SipAbi.ReadU64(ringBase + 0x08UL) != 0UL {
                 SipAbi.MemoryFence()
-                let _ = SipAbi.RingSignal(epB)
+                let sSt = SipAbi.RingSignal(epB)
+                if sSt != 0L {
+                    let _ = SipAbi.AtomicAddU64(CoordBase + 0x38UL, 1UL)
+                }
                 signals = signals + 1UL
             }
         }
 
         SipAbi.MemoryFence()
-        let _ = SipAbi.RingSignal(epB)
+        let finalSt = SipAbi.RingSignal(epB)
+        if finalSt != 0L {
+            let _ = SipAbi.AtomicAddU64(CoordBase + 0x38UL, 1UL)
+        }
         signals = signals + 1UL
 
         SipAbi.WriteU64(desc + 0x20UL, sum)
@@ -295,8 +349,76 @@ public shared class RingBenchProgram {
     /// @param coordVaddr Virtual base address of the respawned worker coordination VMO.
     public func RunRespawnedHealthyWorker(coordVaddr uint64) void {
         let doneEp = SipAbi.ReadU64(coordVaddr + 0x00UL)
-        SipAbi.WriteU64(coordVaddr + 0x08UL, RespawnMagic)
+        let round = SipAbi.ReadU64(coordVaddr + 0x10UL)
+        SipAbi.WriteU64(coordVaddr + 0x08UL, RespawnMagic + round)
         SipAbi.MemoryFence()
         let _ = SipAbi.RingSignal(doneEp)
+    }
+
+    /// Exercises a real blocking Ring-3 Call 9 WaitSetWait timer deadline and records TimedOut (-9).
+    /// @param coordVaddr Virtual base address of the coordination VMO.
+    public func RunTimedBlockingWait(coordVaddr uint64) void {
+        let delayTicks = SipAbi.ReadU64(coordVaddr + 0x00UL)
+        var waitIdx uint64 = 0UL
+        let st = SipAbi.WaitSetWait(0UL, 0UL, 0UL, SipAbi.WaitAny, delayTicks, out waitIdx)
+        if st == -9L {
+            SipAbi.WriteU64(coordVaddr + 0x08UL, 1UL)
+        } else {
+            SipAbi.WriteU64(coordVaddr + 0x08UL, 0xDEAD0040UL)
+        }
+        SipAbi.MemoryFence()
+    }
+
+    /// Spawns, joins, and reaps targetCount worker threads via CapRevoke to prove thread-slot and stack recycling.
+    /// @param coordVaddr Virtual base address of the coordination VMO.
+    public func RunThreadReapStress(coordVaddr uint64) void {
+        let targetCount = SipAbi.ReadU64(coordVaddr + 0x00UL)
+        let workerStubRip = GetWorkerStubAddr()
+        var reaped uint64 = 0UL
+        while reaped < targetCount {
+            var th uint64 = 0UL
+            let spSt = SipAbi.ThreadSpawn(0UL, workerStubRip, 0UL, ReapWorkerId, out th)
+            if spSt != 0L || th == 0UL {
+                SipAbi.WriteU64(coordVaddr + 0x10UL, 0xDEAD0050UL)
+                return
+            }
+            var waitIdx uint64 = 0UL
+            let wSt = SipAbi.WaitSetWait(0UL, th, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+            if wSt != 0L {
+                SipAbi.WriteU64(coordVaddr + 0x10UL, 0xDEAD0051UL)
+                return
+            }
+            let rSt = SipAbi.CapRevoke(th, 0UL)
+            if rSt != 0L {
+                SipAbi.WriteU64(coordVaddr + 0x10UL, 0xDEAD0052UL)
+                return
+            }
+            reaped = reaped + 1UL
+            SipAbi.WriteU64(coordVaddr + 0x08UL, reaped)
+        }
+        SipAbi.WriteU64(coordVaddr + 0x10UL, 1UL)
+        SipAbi.MemoryFence()
+    }
+
+    /// Hammers Ring-0 TaskLock syscalls and shared VMO reads continuously across cores until killed by concurrent teardown.
+    /// @param coordVaddr Virtual base address of the coordination VMO.
+    public func RunTeardownRaceWorker(coordVaddr uint64) void {
+        let _ = SipAbi.AtomicAddU64(coordVaddr + 0x08UL, 1UL)
+        let sharedReadAddr = SipAbi.ReadU64(coordVaddr + 0x00UL)
+        var iter uint64 = 0UL
+        while true {
+            if sharedReadAddr != 0UL {
+                let _ = SipAbi.ReadU64(sharedReadAddr)
+            }
+            var vmo uint64 = 0UL
+            let cSt = SipAbi.VmoCreate(4096UL, out vmo)
+            if cSt == 0L && vmo != 0UL {
+                let _ = SipAbi.CapRevoke(vmo, 1UL)
+            }
+            iter = iter + 1UL
+            if (iter & 7UL) == 0UL {
+                let _ = SipAbi.ThreadYield()
+            }
+        }
     }
 }

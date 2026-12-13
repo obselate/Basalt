@@ -65,6 +65,7 @@ namespace Basalt.Verify
         internal static List<TelemetryEvent> Parse(string serialOutput)
         {
             var result = new List<TelemetryEvent>();
+            var seenEvents = new HashSet<string>(StringComparer.Ordinal);
             using var reader = new StringReader(serialOutput);
             string? line;
             while ((line = reader.ReadLine()) != null)
@@ -81,10 +82,21 @@ namespace Basalt.Verify
                     int eq = parts[i].IndexOf('=');
                     if (eq > 0 && eq < parts[i].Length - 1)
                     {
-                        fields[parts[i].Substring(0, eq)] = parts[i].Substring(eq + 1);
+                        string key = parts[i].Substring(0, eq);
+                        string val = parts[i].Substring(eq + 1);
+                        if (!fields.TryAdd(key, val))
+                        {
+                            throw new InvalidOperationException($"Duplicate telemetry key '{key}' in line: {trimmed}");
+                        }
                     }
                 }
-                result.Add(new TelemetryEvent(fields));
+                var ev = new TelemetryEvent(fields);
+                string eventId = $"{ev.Stage}/{ev.Gate}";
+                if (!seenEvents.Add(eventId))
+                {
+                    throw new InvalidOperationException($"Duplicate @EVENT record detected for {eventId}");
+                }
+                result.Add(ev);
             }
             return result;
         }

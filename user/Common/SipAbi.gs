@@ -116,6 +116,26 @@ public shared class SipAbi {
         return Syscall6(1UL, taskHandle, vmoHandle, vaddrHint, offset, length, prot, out mappedVaddr, out ignored)
     }
 
+    /// Revokes derived VMO grants or closes a VMO, channel, thread, or task capability handle (Call 3).
+    /// @param handle Capability handle to revoke or close.
+    /// @param flags 0 to revoke derived VMO grants or close channel/thread/task handles, 1 to close a root VMO handle.
+    /// @returns Signed KernelStatus code.
+    public func CapRevoke(handle uint64, flags uint64) int64 {
+        var o0 uint64 = 0UL
+        var o1 uint64 = 0UL
+        return Syscall6(3UL, handle, flags, 0UL, 0UL, 0UL, 0UL, out o0, out o1)
+    }
+
+    /// Creates an isolated Ring-3 SIP or Pico-process task optionally bound to a supervisor fault channel (Call 10).
+    /// @param taskFlags TaskFlags bitmask (FreezeOnFault, PicoProcess).
+    /// @param faultEndpointHandle Optional supervisor fault channel endpoint handle, or 0.
+    /// @param taskHandle Receives the newly created Task capability handle.
+    /// @returns Signed KernelStatus code.
+    public func TaskCreate(taskFlags uint64, faultEndpointHandle uint64, out taskHandle uint64) int64 {
+        var ignored uint64 = 0UL
+        return Syscall6(10UL, taskFlags, faultEndpointHandle, 0UL, 0UL, 0UL, 0UL, out taskHandle, out ignored)
+    }
+
     /// Creates a bidirectional zero-copy IPC channel bound to a ring VMO (Call 4).
     /// @param ringVmoHandle VMO handle backing the shared memory ring.
     /// @param capacityPow2 Power-of-two ring slot count.

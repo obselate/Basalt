@@ -171,6 +171,15 @@ namespace Basalt.Kernel.Platform
             Interlocked.And(ref *target, mask);
         }
 
+        /// <summary>Performs a full memory barrier followed by a volatile 64-bit read.</summary>
+        /// <param name="target">Pointer to the 64-bit value.</param>
+        /// <returns>The loaded 64-bit value ordered after all prior stores.</returns>
+        internal static ulong AtomicReadFencedU64(ulong* target)
+        {
+            Thread.MemoryBarrier();
+            return Volatile.Read(ref *target);
+        }
+
         /// <summary>Yields briefly inside spin-wait loops on the host OS.</summary>
         internal static void SpinPause()
         {
@@ -209,6 +218,21 @@ namespace Basalt.Kernel.Platform
         /// <summary>Returns 0 in host tests because per-CPU Ring-0 hardware stacks are not allocated from the host arena.</summary>
         /// <returns>Zero.</returns>
         internal static ulong GetCpuLocalFrameCount()
+        {
+            return 0UL;
+        }
+
+        /// <summary>Returns 0 in host tests because per-CPU Ring-0 hardware stacks are not instantiated.</summary>
+        /// <returns>Zero.</returns>
+        internal static uint GetCpuLocalStackFrameCount()
+        {
+            return 0u;
+        }
+
+        /// <summary>Returns 0 in host tests because per-CPU Ring-0 hardware stacks are not instantiated.</summary>
+        /// <param name="index">Unused frame index.</param>
+        /// <returns>Zero.</returns>
+        internal static ulong GetCpuLocalStackFramePhys(uint index)
         {
             return 0UL;
         }
