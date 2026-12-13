@@ -37,7 +37,7 @@ fn HandleSupervisorFault(fault: FaultRecord, debugger: Channel) -> int32 {
 2. **Double-Entry RAM and `PML4` Invariant Auditor (`KernelAudit.VerifyAll`):** Verifies `CountBitmapFreeFrames() == FreeFrameCount`, exact frame conservation (`Free + KernelTableFrames + TaskFrames + VmoFrames == TotalFrames`), `0` `W^X` violations across kernel and task tables, `0` supervisor-boundary violations (`U == 0` in `PML4[0]` and `PML4[256..511]`), and `0` handle or VMO cross-reference integrity errors.
 3. **Single-Binary Runtime Mode and Seed Control:** `UefiBootOptionsReader` parses `\EFI\BASALT\BOOT.CFG` (via `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL`) and UEFI `LoadOptions` (via `EFI_LOADED_IMAGE_PROTOCOL`, higher precedence) before `ExitBootServices`. Keys: `mode=boot|verify`, `stage=1|2`, `seed=0x...`, and `boot_smoke=0|1`. One immutable `BOOTX64.EFI` binary runs production boot and every verification stage.
 4. **Structured `@EVENT` Serial Telemetry:** Every gate emits `@EVENT stage=<stage> gate=<gate> status=<pass|fail> [key=value ...]` over `COM1`. `tools/verify.cs` parses these records into key-value dictionaries and asserts exact numeric invariants rather than fragile prose substring checks.
-5. **Reproducible `/Brepro` SHA-256 and 100% XML Documentation Gate:** `tools/verify.cs` executes a clean non-incremental rebuild comparing SHA-256 digests of `BOOTX64.EFI` byte-for-byte, and audits every compiled assembly (`Basalt.ZeroCore.dll`, `Basalt.Kernel.dll`, `Basalt.Kernel.Tests.dll`) plus `tools/*.cs` via `System.Reflection.Metadata` to enforce 100% XML documentation on every type, enum, enum member, field, constant, property, indexer, constructor, method, `<typeparam>`, `<param>`, and non-void `<returns>`.
+5. **Reproducible `/Brepro` SHA-256 and 100% XML Documentation Gate:** `tools/verify.cs` executes a clean non-incremental rebuild requiring matching SHA-256 digests of `BOOTX64.EFI`, and audits every compiled assembly (`Basalt.ZeroCore.dll`, `Basalt.Kernel.dll`, `Basalt.Kernel.Tests.dll`) plus `tools/*.cs` via `System.Reflection.Metadata` to enforce 100% XML documentation on every type, enum, enum member, field, constant, property, indexer, constructor, method, `<typeparam>`, `<param>`, and non-void `<returns>`.
 
 ### Mandatory 2020+ `x86_64` Hardware Floor
 
@@ -126,7 +126,7 @@ Native Ring-3 calls enter Ring 0 via `syscall` exclusively from the sealed capab
 - `VmoMap` rejects `MapProt.Write | MapProt.Execute` with `KernelStatus.WxViolation` and enforces strict `UserVirtMin..0x0000_7FFF_0000_0000` alignment and bounds.
 - `VmoGrant` enforces monotonic attenuation (`(restrictedRights & ~sourceRights) == 0`), rejecting escalation with `KernelStatus.AccessDenied`.
 - `VmoRevoke` clears derived PTEs across every target task, invalidates derived handle slots with generation increment, and flushes TLB state before returning `KernelStatus.Ok`.
-- Verified via `bash scripts/verify.sh` (`BOOTX64.EFI` = `96,256` bytes `<= 256 KiB`, `/Brepro` byte-identical SHA-256, `1,046` metadata members 100% XML-documented, 50,000-step host fuzz passing in `< 1 s`, and `QEMU` `stage2` passing `21` `@EVENT` records including live and post-teardown `KernelAudit.VerifyAll()` with `leaked=0` and `delta=0`).
+- Verified via `bash scripts/verify.sh` (`BOOTX64.EFI` = `96,256` bytes `<= 256 KiB`, `/Brepro` deterministic SHA-256, `1,046` metadata members 100% XML-documented, 50,000-step host fuzz passing in `< 1 s`, and `QEMU` `stage2` passing `21` `@EVENT` records including live and post-teardown `KernelAudit.VerifyAll()` with `leaked=0` and `delta=0`).
 
 ## Stage 3: Multicore SMP, Preemptive Scheduling, Wait Sets, and IPC Rings (Calls `4` to `9`)
 
@@ -186,7 +186,7 @@ Run `dotnet run --file tools/verify.cs -- stage5` under `QEMU` (`-machine q35,ke
 
 1. `NvmeDriver.gs` identifies the NVMe namespace and completes verified sector read/write DMA into an `IommuBindVmo`-pinned VMO.
 2. A negative security test programs the NVMe queue to DMA into an unbound physical RAM page containing a canary pattern.
-3. Hardware `IOMMU` blocks the rogue DMA transfer, Ring 0 posts an `IommuFault` `FaultRecord` to `Supervisor.gs`, the canary page stays byte-identical, and Stage 5 `@EVENT` telemetry passes.
+3. Hardware `IOMMU` blocks the rogue DMA transfer, Ring 0 posts an `IommuFault` `FaultRecord` to `Supervisor.gs`, the canary page stays untouched, and Stage 5 `@EVENT` telemetry passes.
 
 ## Stage 6: Chaos Qualification, Adversarial Fuzzing, and Ring-0 ABI Freeze
 
