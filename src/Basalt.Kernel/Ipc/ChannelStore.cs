@@ -1796,23 +1796,23 @@ namespace Basalt.Kernel.Ipc
         internal static bool OnEndpointHandleClosedLocked(uint endpointId, ulong nowTsc)
         {
             int ignored = 0;
-            return OnEndpointHandleClosedLocked(endpointId, nowTsc, orphanTaskIds: null, orphanTaskGens: null, ref ignored, maxOrphans: 0);
+            return OnEndpointHandleClosedLocked(endpointId, nowTsc, closeOwnerTask: null, orphanRegIndices: null, ref ignored, maxOrphans: 0);
         }
 
-        /// <summary>Iteratively closes an endpoint and any nested unread channel endpoints while collecting all reachable unread managed Task handles.</summary>
+        /// <summary>Iteratively closes an endpoint and any nested unread channel endpoints while registering all reachable unread managed Task closes.</summary>
         /// <param name="endpointId">One-based root endpoint identifier being closed.</param>
         /// <param name="nowTsc">Current monotonic TSC value.</param>
-        /// <param name="orphanTaskIds">Optional buffer receiving one-based Task IDs of unread managed child tasks.</param>
-        /// <param name="orphanTaskGens">Optional buffer receiving expected Task generations of unread managed child tasks.</param>
-        /// <param name="orphanTaskCount">Running count of collected unread child tasks.</param>
-        /// <param name="maxOrphans">Capacity of <paramref name="orphanTaskIds"/> and <paramref name="orphanTaskGens"/>.</param>
+        /// <param name="closeOwnerTask">Optional supervisor task taking ownership of queued child task closes.</param>
+        /// <param name="orphanRegIndices">Optional buffer receiving close registration indices for unread managed child tasks.</param>
+        /// <param name="orphanRegCount">Running count of registered unread child tasks.</param>
+        /// <param name="maxOrphans">Capacity of <paramref name="orphanRegIndices"/>.</param>
         /// <returns>True when all hardware IOMMU teardowns triggered by inbox cleanup succeeded, or false on timeout.</returns>
         internal static bool OnEndpointHandleClosedLocked(
             uint endpointId,
             ulong nowTsc,
-            uint* orphanTaskIds,
-            uint* orphanTaskGens,
-            ref int orphanTaskCount,
+            TaskControlBlock* closeOwnerTask,
+            uint* orphanRegIndices,
+            ref int orphanRegCount,
             int maxOrphans)
         {
             if (endpointId == 0 || endpointId > MaxEndpoints)
@@ -1932,8 +1932,7 @@ namespace Basalt.Kernel.Ipc
                         uint childGen = qSlot->TargetGeneration;
                         RightsMask childRights = qSlot->Rights;
                         TaskManager.ClearSlotForLinearMoveLocked(holder, qSlotIdx);
-                        if (orphanTaskIds != null &&
-                            orphanTaskGens != null &&
+                        if (orphanRegIndices != null &&
                             (childRights & RightsMask.Manage) != 0 &&
                             childId != 0 &&
                             childId != holder->TaskId)
@@ -1941,9 +1940,9 @@ namespace Basalt.Kernel.Ipc
                             TaskManager.QueueManagedTaskCloseLocked(
                                 childId,
                                 childGen,
-                                orphanTaskIds,
-                                orphanTaskGens,
-                                ref orphanTaskCount,
+                                closeOwnerTask,
+                                orphanRegIndices,
+                                ref orphanRegCount,
                                 maxOrphans);
                         }
                     }

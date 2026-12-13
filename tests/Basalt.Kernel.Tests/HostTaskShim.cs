@@ -58,16 +58,13 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Non-zero for root tasks not requiring an external parent management capability handle.</summary>
         internal uint IsRootTask;
 
-        /// <summary>Count of active close or destroy callers pinned to this generation until teardown completes.</summary>
-        internal uint PendingCloseWaiters;
-
         /// <summary>Task object generation of the active or most recently completed two-phase teardown.</summary>
         internal uint TeardownGeneration;
 
         /// <summary>Managed thread identifier currently executing two-phase teardown on this slot.</summary>
         internal uint TeardownOwnerId;
 
-        /// <summary>Bitmask tracking active teardown and hardware failure state.</summary>
+        /// <summary>Bitmask tracking active teardown, hardware failure, freeze progress, and stopping-caller adopted failures.</summary>
         internal uint TeardownFlags;
 
         /// <summary>Stable 64-bit launch correlation identifier emitted in <see cref="FaultRecord.FaultingTask"/>.</summary>
@@ -85,6 +82,9 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Simulated physical address of an optional single-page raw code frame, or 0.</summary>
         internal ulong CodePhys;
 
+        /// <summary>Inspector handle token assigned when frozen on fault.</summary>
+        internal ulong FrozenInspectorToken;
+
         /// <summary>Fixed array of 128 16-byte <see cref="CapabilitySlot"/> records.</summary>
         internal fixed byte HandleSlots[128 * 16];
     }
@@ -97,14 +97,57 @@ namespace Basalt.Kernel.Tasks
         internal fixed byte Bytes[32 * 2240];
     }
 
+    /// <summary>Tracks ownership, completion, and hardware teardown status for one consumed task management close in host tests.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct CloseRegistration
+    {
+        /// <summary>One-based identifier of the target task being closed.</summary>
+        internal uint TargetTaskId;
+
+        /// <summary>Expected object generation of the target task.</summary>
+        internal uint TargetGeneration;
+
+        /// <summary>One-based identifier of the supervisor task currently responsible for completing this close, or 0.</summary>
+        internal uint OwnerTaskId;
+
+        /// <summary>Expected object generation of <see cref="OwnerTaskId"/>, or 0 when unowned.</summary>
+        internal uint OwnerGeneration;
+
+        /// <summary>Non-zero while this registration slot is allocated.</summary>
+        internal byte Active;
+
+        /// <summary>Non-zero once teardown for the target task generation has completed.</summary>
+        internal byte Completed;
+
+        /// <summary>Non-zero when any hardware IOMMU flush timed out across the target task or its descendants.</summary>
+        internal byte HardwareFailed;
+
+        /// <summary>Reserved alignment byte set to 0.</summary>
+        internal byte Reserved;
+    }
+
+    /// <summary>Static storage buffer holding up to 128 host-test <see cref="CloseRegistration"/> entries.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct CloseRegistrationStorage
+    {
+        /// <summary>Raw byte backing store sized for 128 close registration entries.</summary>
+        internal fixed byte Bytes[128 * 20];
+    }
+
     /// <summary>Provides the host-test task and capability-table harness delegating slot logic to shared <see cref="CapabilityTableOps"/>.</summary>
     internal static unsafe class TaskManager
     {
         /// <summary>Maximum number of concurrent tasks supported.</summary>
         internal const int MaxTasks = 32;
 
+        /// <summary>Maximum number of concurrent task close registrations supported.</summary>
+        internal const int MaxCloseRegistrations = 128;
+
         /// <summary>Maximum number of capability handle slots per task.</summary>
         internal const int MaxHandlesPerTask = 128;
+
+        /// <summary>Maximum wall-clock milliseconds allowed for any host teardown spin wait before failing fast.</summary>
+        private const long MaxHostSpinMs = 5000L;
 
         /// <summary>Teardown flag bit indicating two-phase teardown is currently executing for <see cref="TaskControlBlock.TeardownGeneration"/>.</summary>
         internal const uint FlagTeardownInProgress = 1u;
@@ -112,8 +155,23 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Teardown flag bit recording that a hardware IOMMU invalidation timed out during teardown.</summary>
         internal const uint FlagTeardownFailed = 2u;
 
+        /// <summary>Teardown flag bit indicating a FreezeOnFault drain and snapshot sequence is in progress.</summary>
+        internal const uint FlagFreezeInProgress = 4u;
+
+        /// <summary>Teardown flag bit recording that a stopping supervisor unwound with an unobserved child hardware timeout.</summary>
+        internal const uint FlagAdoptedChildFailed = 8u;
+
         /// <summary>Optional test callback invoked outside <see cref="TaskLock"/> during the two-phase Stopping drain window.</summary>
         internal static System.Action OnStoppingDrainWindow;
+
+        /// <summary>Optional task-filtered test callback invoked outside <see cref="TaskLock"/> during the two-phase Stopping drain window.</summary>
+        internal static System.Action<uint> OnTaskStoppingDrainWindow;
+
+        /// <summary>Optional test callback invoked outside <see cref="TaskLock"/> during the two-phase FreezeOnFault drain window.</summary>
+        internal static System.Action OnFreezeDrainWindow;
+
+        /// <summary>Optional test callback invoked immediately after simulated fault teardown publishes its FaultRecord.</summary>
+        internal static System.Action OnAfterFaultPublish;
 
         /// <summary>Rank-1 IRQ-safe ticket spinlock protecting host-test task and capability handle tables.</summary>
         internal static TicketSpinLock TaskLock;
@@ -123,6 +181,12 @@ namespace Basalt.Kernel.Tasks
 
         /// <summary>Static storage for host-test task control blocks.</summary>
         internal static TaskTableStorage Tasks;
+
+        /// <summary>Static storage for host-test close registrations.</summary>
+        internal static CloseRegistrationStorage CloseRegistrations;
+
+        /// <summary>Monotonic counter generating unique inspector tokens for frozen tasks in host tests.</summary>
+        private static ulong _nextFrozenToken;
 
         /// <summary>Bitmask of simulated thread IDs (1..64) marked exited for host WaitSetWait tests.</summary>
         internal static ulong HostExitedThreadMask;
@@ -152,6 +216,10 @@ namespace Basalt.Kernel.Tasks
             VmoStore.Reset();
             ChannelStore.Reset();
             OnStoppingDrainWindow = null;
+            OnTaskStoppingDrainWindow = null;
+            OnFreezeDrainWindow = null;
+            OnAfterFaultPublish = null;
+            _nextFrozenToken = 0;
             HostExitedThreadMask = 0;
             for (int i = 0; i < HostThreadGenerations.Length; i++)
             {
@@ -177,6 +245,14 @@ namespace Basalt.Kernel.Tasks
                         TaskControlBlock* t = GetTaskSlot(i);
                         t->ObjectGeneration = 1u;
                         CapabilityTableOps.ResetSlots((CapabilitySlot*)t->HandleSlots, MaxHandlesPerTask);
+                    }
+                }
+                fixed (CloseRegistrationStorage* regStorage = &CloseRegistrations)
+                {
+                    int totalRegs = MaxCloseRegistrations * sizeof(CloseRegistration);
+                    for (int i = 0; i < totalRegs; i++)
+                    {
+                        regStorage->Bytes[i] = 0;
                     }
                 }
                 IrqSpinLock.Release(tlk, tok);
@@ -280,7 +356,6 @@ namespace Basalt.Kernel.Tasks
             task->SupervisorFaultEndpointId = 0;
             task->SupervisorFaultEndpointGen = 0;
             task->IsRootTask = 1u;
-            task->PendingCloseWaiters = 0;
             task->TeardownGeneration = 0;
             task->TeardownOwnerId = 0;
             task->TeardownFlags = 0;
@@ -289,6 +364,7 @@ namespace Basalt.Kernel.Tasks
             task->Pml4Physical = pml4;
             task->TrampolinePhys = tramp;
             task->CodePhys = 0;
+            task->FrozenInspectorToken = 0;
 
             CapabilityTableOps.PrepareTaskSlots((CapabilitySlot*)task->HandleSlots, MaxHandlesPerTask);
             return task;
@@ -326,31 +402,250 @@ namespace Basalt.Kernel.Tasks
             return false;
         }
 
-        /// <summary>Transitions a stopped host task slot to Killed or Free once active teardown and close waiters complete under <see cref="TaskLock"/>.</summary>
-        /// <param name="task">Task control block being finalized.</param>
-        /// <param name="retainTombstoneIfManaged">True on simulated fault kill to keep <see cref="TaskState.Killed"/> while an owner Manage handle remains open.</param>
-        internal static void FinalizeStoppedTaskSlotLocked(TaskControlBlock* task, bool retainTombstoneIfManaged)
+        /// <summary>Returns a pointer to the close registration entry at zero-based <paramref name="index"/>.</summary>
+        /// <param name="index">Zero-based registration index.</param>
+        /// <returns>Pointer to the <see cref="CloseRegistration"/> entry.</returns>
+        private static CloseRegistration* GetCloseRegistrationPtr(int index)
         {
-            if (task == null || task->State == TaskState.Free)
+            fixed (CloseRegistrationStorage* storage = &CloseRegistrations)
+            {
+                return ((CloseRegistration*)storage->Bytes) + index;
+            }
+        }
+
+        /// <summary>Reports whether any uncompleted close registration currently targets <paramref name="targetTaskId"/> and <paramref name="targetGeneration"/> while holding <see cref="TaskLock"/>.</summary>
+        /// <param name="targetTaskId">One-based target task identifier.</param>
+        /// <param name="targetGeneration">Expected target task object generation.</param>
+        /// <returns>True when an active uncompleted close registration exists for that task generation.</returns>
+        internal static bool HasUncompletedCloseRegistrationLocked(uint targetTaskId, uint targetGeneration)
+        {
+            if (targetTaskId == 0u || targetGeneration == 0u)
+            {
+                return false;
+            }
+            for (int r = 0; r < MaxCloseRegistrations; r++)
+            {
+                CloseRegistration* reg = GetCloseRegistrationPtr(r);
+                if (reg->Active != 0 &&
+                    reg->Completed == 0 &&
+                    reg->TargetTaskId == targetTaskId &&
+                    reg->TargetGeneration == targetGeneration)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>Acquires <see cref="TaskLock"/> and reports whether an uncompleted close registration exists for <paramref name="targetTaskId"/> and <paramref name="targetGeneration"/>.</summary>
+        /// <param name="targetTaskId">One-based target task identifier.</param>
+        /// <param name="targetGeneration">Expected target task object generation.</param>
+        /// <returns>True when an active uncompleted close registration exists.</returns>
+        internal static bool HasUncompletedCloseRegistration(uint targetTaskId, uint targetGeneration)
+        {
+            fixed (TicketSpinLock* tlk = &TaskLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                bool found = HasUncompletedCloseRegistrationLocked(targetTaskId, targetGeneration);
+                IrqSpinLock.Release(tlk, tok);
+                return found;
+            }
+        }
+
+        /// <summary>Allocates a close registration entry pinned to <paramref name="targetTaskId"/> and <paramref name="targetGeneration"/> while holding <see cref="TaskLock"/>.</summary>
+        /// <param name="targetTaskId">One-based target task identifier.</param>
+        /// <param name="targetGeneration">Expected target task object generation.</param>
+        /// <param name="ownerTask">Optional closing supervisor task owning this registration until completion.</param>
+        /// <returns>Zero-based registration index.</returns>
+        private static int AllocateCloseRegistrationLocked(uint targetTaskId, uint targetGeneration, TaskControlBlock* ownerTask)
+        {
+            for (int r = 0; r < MaxCloseRegistrations; r++)
+            {
+                CloseRegistration* reg = GetCloseRegistrationPtr(r);
+                if (reg->Active == 0)
+                {
+                    reg->TargetTaskId = targetTaskId;
+                    reg->TargetGeneration = targetGeneration;
+                    reg->OwnerTaskId = ownerTask != null ? ownerTask->TaskId : 0u;
+                    reg->OwnerGeneration = ownerTask != null ? ownerTask->ObjectGeneration : 0u;
+                    reg->Active = 1;
+                    reg->Completed = 0;
+                    reg->HardwareFailed = 0;
+                    reg->Reserved = 0;
+                    return r;
+                }
+            }
+            throw new System.InvalidOperationException("Host CloseRegistration table exhausted");
+        }
+
+        /// <summary>Marks every active close registration targeting <paramref name="targetTaskId"/> and <paramref name="targetGeneration"/> completed with <paramref name="allSynced"/> while holding <see cref="TaskLock"/>.</summary>
+        /// <param name="targetTaskId">One-based target task identifier.</param>
+        /// <param name="targetGeneration">Completed target task object generation.</param>
+        /// <param name="allSynced">True when all hardware IOMMU operations across the task and descendants succeeded.</param>
+        private static void CompleteTargetRegistrationsLocked(uint targetTaskId, uint targetGeneration, bool allSynced)
+        {
+            byte failed = allSynced ? (byte)0 : (byte)1;
+            for (int r = 0; r < MaxCloseRegistrations; r++)
+            {
+                CloseRegistration* reg = GetCloseRegistrationPtr(r);
+                if (reg->Active != 0 && reg->TargetTaskId == targetTaskId && reg->TargetGeneration == targetGeneration)
+                {
+                    reg->HardwareFailed = failed;
+                    reg->Completed = 1;
+                }
+            }
+        }
+
+        /// <summary>Audits active host close registrations for dangling owner tasks or uncollected kernel registrations while holding <see cref="TaskLock"/>.</summary>
+        /// <returns>Count of close registration integrity violations detected.</returns>
+        internal static ulong AuditCloseRegistrationsLocked()
+        {
+            ulong violations = 0;
+            for (int r = 0; r < MaxCloseRegistrations; r++)
+            {
+                CloseRegistration* reg = GetCloseRegistrationPtr(r);
+                if (reg->Active == 0)
+                {
+                    continue;
+                }
+                if (reg->TargetTaskId == 0u || reg->TargetTaskId > MaxTasks || reg->TargetGeneration == 0u)
+                {
+                    violations++;
+                    continue;
+                }
+                if (reg->OwnerTaskId != 0u)
+                {
+                    TaskControlBlock* owner = GetTaskById(reg->OwnerTaskId);
+                    if (owner == null || owner->State == TaskState.Free || owner->ObjectGeneration != reg->OwnerGeneration)
+                    {
+                        violations++;
+                    }
+                }
+                else if (reg->Completed != 0)
+                {
+                    violations++;
+                }
+            }
+            return violations;
+        }
+
+        /// <summary>Marks <paramref name="caller"/> as actively executing a host CapRevoke call while holding <see cref="TaskLock"/>.</summary>
+        /// <param name="caller">Task invoking CapRevoke.</param>
+        /// <returns>True when the caller is active and not frozen or stopping.</returns>
+        internal static bool TryEnterCallerRevoke(TaskControlBlock* caller)
+        {
+            if (caller == null)
+            {
+                return false;
+            }
+            fixed (TicketSpinLock* tlk = &TaskLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                if (caller->State >= TaskState.Frozen || caller->State == TaskState.Free)
+                {
+                    IrqSpinLock.Release(tlk, tok);
+                    return false;
+                }
+                caller->ThreadCount++;
+                IrqSpinLock.Release(tlk, tok);
+                return true;
+            }
+        }
+
+        /// <summary>Records an unobserved hardware timeout on a stopping host supervisor task so its outer closer propagates <see cref="KernelStatus.HardwareError"/>.</summary>
+        /// <param name="caller">Supervisor task unwinding in <see cref="TaskState.Stopping"/>.</param>
+        internal static void RecordStoppingCallerHardwareError(TaskControlBlock* caller)
+        {
+            if (caller == null)
             {
                 return;
             }
-            if ((task->TeardownFlags & FlagTeardownInProgress) != 0u || task->PendingCloseWaiters != 0u)
+            fixed (TicketSpinLock* tlk = &TaskLock)
             {
-                task->State = TaskState.Stopping;
+                SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                if (caller->State == TaskState.Stopping)
+                {
+                    caller->TeardownFlags |= FlagAdoptedChildFailed;
+                }
+                IrqSpinLock.Release(tlk, tok);
+            }
+        }
+
+        /// <summary>Completes a host caller CapRevoke invocation, recording hardware timeout propagation if stopping and decrementing its active syscall count.</summary>
+        /// <param name="caller">Task completing CapRevoke.</param>
+        /// <param name="status">Status computed by CapRevoke.</param>
+        internal static void ExitCallerRevoke(TaskControlBlock* caller, KernelStatus status)
+        {
+            if (caller == null)
+            {
                 return;
             }
-            if (retainTombstoneIfManaged && task->IsRootTask == 0u && HasLiveManageHandleLocked(task->TaskId, task->ObjectGeneration))
+            fixed (TicketSpinLock* tlk = &TaskLock)
             {
-                task->State = TaskState.Killed;
-                return;
+                SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                if (status == KernelStatus.HardwareError && caller->State == TaskState.Stopping)
+                {
+                    caller->TeardownFlags |= FlagAdoptedChildFailed;
+                }
+                if (caller->ThreadCount > 0u)
+                {
+                    caller->ThreadCount--;
+                }
+                IrqSpinLock.Release(tlk, tok);
             }
-            task->State = TaskState.Free;
-            task->TaskId = 0;
-            task->IsRootTask = 0;
-            task->TeardownGeneration = 0;
-            task->TeardownOwnerId = 0;
-            task->TeardownFlags = 0;
+        }
+
+        /// <summary>Completes or joins one previously registered host task close without dropping ownership if <paramref name="closerTask"/> stops.</summary>
+        /// <param name="regIndex">Zero-based index in <see cref="CloseRegistrations"/>.</param>
+        /// <param name="closerTask">Optional supervisor task executing the close.</param>
+        /// <param name="leaveCompletedForBatch">True to retain the completed registration until batch finalization under <see cref="TaskLock"/>.</param>
+        /// <returns>True when hardware IOMMU invalidations across the target task and its descendants succeeded, or false on timeout.</returns>
+        internal static bool CompleteRegisteredTaskClose(uint regIndex, TaskControlBlock* closerTask, bool leaveCompletedForBatch)
+        {
+            return StopHostTaskCore(
+                task: null,
+                expectedGeneration: 0u,
+                isFaultOrigin: false,
+                regIndex: (int)regIndex,
+                closerTask: closerTask,
+                leaveCompletedForBatch: leaveCompletedForBatch);
+        }
+
+        /// <summary>Collects hardware status and releases a host caller's close registration batch, or preserves it for adoption if <paramref name="caller"/> is stopping.</summary>
+        /// <param name="caller">Supervisor task that queued <paramref name="regIndices"/>.</param>
+        /// <param name="regIndices">Buffer of close registration indices queued by <paramref name="caller"/>.</param>
+        /// <param name="regCount">Number of entries in <paramref name="regIndices"/>.</param>
+        /// <returns>True when all completed registrations in the batch succeeded, or false if any experienced a hardware timeout.</returns>
+        internal static bool FinalizeCallerCloseBatch(TaskControlBlock* caller, uint* regIndices, int regCount)
+        {
+            if (regCount <= 0 || regIndices == null)
+            {
+                return true;
+            }
+            bool allSynced = true;
+            fixed (TicketSpinLock* tlk = &TaskLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                if (caller != null && caller->State == TaskState.Stopping)
+                {
+                    IrqSpinLock.Release(tlk, tok);
+                    return true;
+                }
+                for (int i = 0; i < regCount; i++)
+                {
+                    CloseRegistration* reg = GetCloseRegistrationPtr((int)regIndices[i]);
+                    if (reg->Active != 0)
+                    {
+                        if (reg->HardwareFailed != 0)
+                        {
+                            allSynced = false;
+                        }
+                        *reg = default;
+                    }
+                }
+                IrqSpinLock.Release(tlk, tok);
+            }
+            return allSynced;
         }
 
         /// <summary>Finalizes a <see cref="TaskState.Killed"/> tombstone slot back to <see cref="TaskState.Free"/> once its owner Manage handle closes.</summary>
@@ -361,7 +656,7 @@ namespace Basalt.Kernel.Tasks
             if (task == null ||
                 task->State != TaskState.Killed ||
                 (task->TeardownFlags & FlagTeardownInProgress) != 0u ||
-                task->PendingCloseWaiters != 0u)
+                HasUncompletedCloseRegistrationLocked(task->TaskId, task->ObjectGeneration))
             {
                 return;
             }
@@ -377,20 +672,20 @@ namespace Basalt.Kernel.Tasks
             task->TeardownFlags = 0;
         }
 
-        /// <summary>Releases a completed <see cref="TaskState.Killed"/> tombstone immediately or pins a live or stopping task for post-lock close completion.</summary>
+        /// <summary>Releases a completed <see cref="TaskState.Killed"/> tombstone immediately or records an owned close registration for post-lock completion.</summary>
         /// <param name="childId">One-based target task identifier.</param>
         /// <param name="childGen">Expected target task object generation, or 0 to match any generation.</param>
-        /// <param name="stopIds">Buffer receiving one-based task IDs requiring post-lock completion.</param>
-        /// <param name="stopGens">Buffer receiving expected object generations for queued tasks.</param>
-        /// <param name="stopCount">Running count of queued close completions.</param>
-        /// <param name="maxStops">Capacity of <paramref name="stopIds"/> and <paramref name="stopGens"/>.</param>
+        /// <param name="ownerTask">Optional supervisor task taking ownership of the pending close.</param>
+        /// <param name="regIndices">Buffer receiving allocated close registration indices.</param>
+        /// <param name="regCount">Running count of queued close registrations.</param>
+        /// <param name="maxRegs">Capacity of <paramref name="regIndices"/>.</param>
         internal static void QueueManagedTaskCloseLocked(
             uint childId,
             uint childGen,
-            uint* stopIds,
-            uint* stopGens,
-            ref int stopCount,
-            int maxStops)
+            TaskControlBlock* ownerTask,
+            uint* regIndices,
+            ref int regCount,
+            int maxRegs)
         {
             TaskControlBlock* child = GetTaskById(childId);
             if (child == null || child->State == TaskState.Free)
@@ -404,29 +699,28 @@ namespace Basalt.Kernel.Tasks
             uint liveGen = child->ObjectGeneration;
             if (child->State == TaskState.Killed && (child->TeardownFlags & FlagTeardownInProgress) == 0u)
             {
-                if (!HasLiveManageHandleLocked(childId, liveGen) && child->PendingCloseWaiters == 0u)
+                if (!HasLiveManageHandleLocked(childId, liveGen) && !HasUncompletedCloseRegistrationLocked(childId, liveGen))
                 {
                     ReleaseKilledTombstoneLocked(child, liveGen);
                 }
                 return;
             }
-            if (stopIds == null || stopGens == null)
+            if (regIndices == null)
             {
                 return;
             }
-            for (int d = 0; d < stopCount; d++)
+            for (int d = 0; d < regCount; d++)
             {
-                if (stopIds[d] == childId && stopGens[d] == liveGen)
+                CloseRegistration* existing = GetCloseRegistrationPtr((int)regIndices[d]);
+                if (existing->Active != 0 && existing->TargetTaskId == childId && existing->TargetGeneration == liveGen)
                 {
                     return;
                 }
             }
-            if (stopCount < maxStops)
+            if (regCount < maxRegs)
             {
-                child->PendingCloseWaiters++;
-                stopIds[stopCount] = childId;
-                stopGens[stopCount] = liveGen;
-                stopCount++;
+                int rIdx = AllocateCloseRegistrationLocked(childId, liveGen, ownerTask);
+                regIndices[regCount++] = (uint)rIdx;
             }
         }
 
@@ -437,22 +731,117 @@ namespace Basalt.Kernel.Tasks
         {
         }
 
-        /// <summary>Simulates a Ring-3 two-phase KillAndNotify fault teardown, releasing TaskLock across the drain window before reclaiming frames.</summary>
+        /// <summary>Simulates a Ring-3 two-phase FreezeOnFault transition with drain window, DMA revocation, and fault publication.</summary>
+        /// <param name="task">Faulting task control block carrying <see cref="TaskFlags.FreezeOnFault"/>.</param>
+        internal static void SimulateFreezeFault(TaskControlBlock* task)
+        {
+            if (task == null)
+            {
+                return;
+            }
+
+            uint taskId = 0;
+            uint taskGen = 0;
+            uint faultEpId = 0;
+            uint faultEpGen = 0;
+            FaultRecord localFault = default;
+
+            fixed (TicketSpinLock* tlk = &TaskLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                if (task->State != TaskState.Ready && task->State != TaskState.Running)
+                {
+                    IrqSpinLock.Release(tlk, tok);
+                    return;
+                }
+                taskId = task->TaskId;
+                taskGen = task->ObjectGeneration;
+                faultEpId = task->SupervisorFaultEndpointId;
+                faultEpGen = task->SupervisorFaultEndpointGen;
+                task->State = TaskState.Frozen;
+                task->TeardownFlags |= FlagFreezeInProgress;
+                if (_nextFrozenToken == 0UL)
+                {
+                    _nextFrozenToken = 0xF000_0001UL;
+                }
+                ulong token = _nextFrozenToken++;
+                task->FrozenInspectorToken = token;
+                localFault = new FaultRecord
+                {
+                    FaultingTask = task->FaultCorrelationId != 0UL ? task->FaultCorrelationId : taskId,
+                    FaultKind = 14u,
+                    ExtraCode = 0u,
+                    FaultRip = 0x0000_0080_0000_1000UL,
+                    FaultAddress = 0x0000_0000_0000_0040UL,
+                    FrozenStateHandle = token
+                };
+                IrqSpinLock.Release(tlk, tok);
+            }
+
+            System.Action freezeHook = OnFreezeDrainWindow;
+            if (freezeHook != null)
+            {
+                freezeHook();
+            }
+
+            long drainDeadline = System.Environment.TickCount64 + MaxHostSpinMs;
+            while (System.Threading.Volatile.Read(ref task->ThreadCount) != 0u)
+            {
+                if (System.Environment.TickCount64 >= drainDeadline)
+                {
+                    throw new System.InvalidOperationException("HostTaskShim freeze active-syscall drain timed out");
+                }
+                System.Threading.Thread.SpinWait(16);
+            }
+
+            bool publishFault = false;
+            fixed (TicketSpinLock* tlk = &TaskLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                if (task->ObjectGeneration == taskGen)
+                {
+                    if (task->State == TaskState.Frozen)
+                    {
+                        fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+                        {
+                            SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                            IommuDomainStore.RevokeTaskDmaOnFreezeLocked(taskId);
+                            IrqSpinLock.Release(vlk, vTok);
+                        }
+                        ChannelStore.WakeSatisfiedWaitersLocked(0UL);
+                        publishFault = true;
+                    }
+                    task->TeardownFlags &= ~FlagFreezeInProgress;
+                }
+                IrqSpinLock.Release(tlk, tok);
+            }
+
+            if (publishFault && faultEpId != 0u)
+            {
+                ChannelStore.PostFaultRecord(faultEpId, faultEpGen, in localFault, frozenFrame: null, faultingThreadId: 1u, frozenThreadCount: 1u, nowTsc: 0UL);
+                System.Action afterHook = OnAfterFaultPublish;
+                if (afterHook != null)
+                {
+                    afterHook();
+                }
+            }
+        }
+
+        /// <summary>Simulates a Ring-3 two-phase KillAndNotify fault teardown, releasing TaskLock across the drain window before reclaiming frames and publishing a FaultRecord.</summary>
         /// <param name="task">Faulting task control block.</param>
         /// <returns>True when all hardware IOMMU invalidations during fault teardown succeeded, or false on timeout.</returns>
         internal static bool SimulateFaultKill(TaskControlBlock* task)
         {
-            return StopHostTaskCore(task, expectedGeneration: 0u, retainTombstoneIfManaged: true, isFaultOrigin: true, closeAlreadyRegistered: false);
+            return StopHostTaskCore(task, expectedGeneration: 0u, isFaultOrigin: true, regIndex: -1, closerTask: null, leaveCompletedForBatch: false);
         }
 
         /// <summary>Destroys a simulated task with optional generation check and joins any overlapping two-phase teardown.</summary>
         /// <param name="task">Task control block to tear down.</param>
         /// <param name="expectedGeneration">Expected task generation, or 0 to match any live generation.</param>
-        /// <param name="closeAlreadyRegistered">True when <see cref="TaskControlBlock.PendingCloseWaiters"/> was already incremented under TaskLock.</param>
         /// <returns>True when every hardware IOMMU invalidation across this task and its destroyed descendants succeeded, or false on timeout.</returns>
-        internal static bool DestroyTask(TaskControlBlock* task, uint expectedGeneration = 0u, bool closeAlreadyRegistered = false)
+        internal static bool DestroyTask(TaskControlBlock* task, uint expectedGeneration = 0u)
         {
-            return StopHostTaskCore(task, expectedGeneration, retainTombstoneIfManaged: false, isFaultOrigin: false, closeAlreadyRegistered);
+            return StopHostTaskCore(task, expectedGeneration, isFaultOrigin: false, regIndex: -1, closerTask: null, leaveCompletedForBatch: false);
         }
 
         /// <summary>Destroys a simulated task, cascades to owned child tasks, and reclaims every owned VMO, handle, page table, and private frame.</summary>
@@ -460,24 +849,26 @@ namespace Basalt.Kernel.Tasks
         /// <returns>True when every hardware IOMMU invalidation succeeded, or false on timeout.</returns>
         internal static bool DestroyHostTask(TaskControlBlock* task)
         {
-            return StopHostTaskCore(task, expectedGeneration: 0u, retainTombstoneIfManaged: false, isFaultOrigin: false, closeAlreadyRegistered: false);
+            return StopHostTaskCore(task, expectedGeneration: 0u, isFaultOrigin: false, regIndex: -1, closerTask: null, leaveCompletedForBatch: false);
         }
 
-        /// <summary>Executes host two-phase task teardown and synchronous close joining mirroring Ring-0 <c>StopOrFreezeTaskCore</c>.</summary>
-        /// <param name="task">Task control block to tear down.</param>
+        /// <summary>Executes host two-phase task teardown and synchronous close joining mirroring Ring-0 <c>StopOrFreezeTask</c>.</summary>
+        /// <param name="task">Task control block to tear down, or null when resolved from <paramref name="regIndex"/>.</param>
         /// <param name="expectedGeneration">Expected task object generation, or 0 to match any live generation.</param>
-        /// <param name="retainTombstoneIfManaged">True on simulated fault kill to keep <see cref="TaskState.Killed"/> while an owner Manage handle remains open.</param>
         /// <param name="isFaultOrigin">True when invoked from simulated fault teardown rather than explicit close or destroy.</param>
-        /// <param name="closeAlreadyRegistered">True when <see cref="TaskControlBlock.PendingCloseWaiters"/> was already incremented under TaskLock.</param>
+        /// <param name="regIndex">Optional zero-based close registration index, or -1 for direct calls.</param>
+        /// <param name="closerTask">Optional supervisor task executing a close syscall.</param>
+        /// <param name="leaveCompletedForBatch">True to retain completed close registrations until batch finalization.</param>
         /// <returns>True when all hardware IOMMU invalidations across this task and its destroyed descendants succeeded, or false on timeout.</returns>
         private static bool StopHostTaskCore(
             TaskControlBlock* task,
             uint expectedGeneration,
-            bool retainTombstoneIfManaged,
             bool isFaultOrigin,
-            bool closeAlreadyRegistered)
+            int regIndex,
+            TaskControlBlock* closerTask,
+            bool leaveCompletedForBatch)
         {
-            if (task == null)
+            if (task == null && regIndex < 0)
             {
                 return true;
             }
@@ -486,17 +877,20 @@ namespace Basalt.Kernel.Tasks
             bool allSynced = true;
             uint taskId = 0;
             uint taskGen = 0;
-            uint* childIds = stackalloc uint[MaxTasks];
-            uint* childGens = stackalloc uint[MaxTasks];
-            int childCount = 0;
+            uint faultEpId = 0;
+            uint faultEpGen = 0;
+            FaultRecord localFault = default;
+            uint* childRegIndices = stackalloc uint[MaxCloseRegistrations];
+            int childRegCount = 0;
 
             fixed (TicketSpinLock* tlk = &TaskLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
 
-                if (!closeAlreadyRegistered)
+                if (regIndex < 0)
                 {
-                    if (task->State == TaskState.Free ||
+                    if (task == null ||
+                        task->State == TaskState.Free ||
                         (expectedGeneration != 0u && task->ObjectGeneration != expectedGeneration))
                     {
                         IrqSpinLock.Release(tlk, tok);
@@ -504,58 +898,178 @@ namespace Basalt.Kernel.Tasks
                     }
                     if (task->State == TaskState.Killed && (task->TeardownFlags & FlagTeardownInProgress) == 0u)
                     {
-                        if (!HasLiveManageHandleLocked(task->TaskId, task->ObjectGeneration) && task->PendingCloseWaiters == 0u)
+                        if (!HasLiveManageHandleLocked(task->TaskId, task->ObjectGeneration) &&
+                            !HasUncompletedCloseRegistrationLocked(task->TaskId, task->ObjectGeneration))
                         {
                             ReleaseKilledTombstoneLocked(task, task->ObjectGeneration);
                         }
                         IrqSpinLock.Release(tlk, tok);
                         return true;
                     }
-                    if (isFaultOrigin && (task->State == TaskState.Stopping || (task->TeardownFlags & FlagTeardownInProgress) != 0u))
+                    if (isFaultOrigin)
                     {
-                        IrqSpinLock.Release(tlk, tok);
-                        return true;
+                        if (task->State >= TaskState.Frozen || (task->TeardownFlags & FlagTeardownInProgress) != 0u)
+                        {
+                            IrqSpinLock.Release(tlk, tok);
+                            return true;
+                        }
                     }
-                    task->PendingCloseWaiters++;
-                }
-                else if (expectedGeneration != 0u && task->ObjectGeneration != expectedGeneration)
-                {
-                    IrqSpinLock.Release(tlk, tok);
-                    return true;
+                    else
+                    {
+                        regIndex = AllocateCloseRegistrationLocked(task->TaskId, task->ObjectGeneration, closerTask);
+                        leaveCompletedForBatch = false;
+                    }
                 }
 
-                uint waitGen = task->ObjectGeneration;
-                if (task->State == TaskState.Stopping ||
-                    task->State == TaskState.Killed ||
-                    task->TeardownGeneration == waitGen)
+                if (regIndex >= 0)
                 {
-                    if ((task->TeardownFlags & FlagTeardownInProgress) != 0u && task->TeardownOwnerId == currentOwnerId)
+                    CloseRegistration* reg = GetCloseRegistrationPtr(regIndex);
+                    if (reg->Active == 0)
                     {
-                        if (task->PendingCloseWaiters > 0u)
-                        {
-                            task->PendingCloseWaiters--;
-                        }
                         IrqSpinLock.Release(tlk, tok);
                         return true;
                     }
-                    while ((task->TeardownFlags & FlagTeardownInProgress) != 0u)
+                    if (closerTask != null && closerTask->State == TaskState.Stopping)
                     {
+                        IrqSpinLock.Release(tlk, tok);
+                        return true;
+                    }
+
+                    long freezeDeadline = System.Environment.TickCount64 + MaxHostSpinMs;
+                    while (reg->Completed == 0)
+                    {
+                        TaskControlBlock* cur = GetTaskById(reg->TargetTaskId);
+                        if (cur == null || cur->ObjectGeneration != reg->TargetGeneration || (cur->TeardownFlags & FlagFreezeInProgress) == 0u)
+                        {
+                            break;
+                        }
+                        if (closerTask != null && closerTask->State == TaskState.Stopping)
+                        {
+                            IrqSpinLock.Release(tlk, tok);
+                            return true;
+                        }
+                        if (System.Environment.TickCount64 >= freezeDeadline)
+                        {
+                            IrqSpinLock.Release(tlk, tok);
+                            throw new System.InvalidOperationException("HostTaskShim freeze wait timed out");
+                        }
                         IrqSpinLock.Release(tlk, tok);
                         System.Threading.Thread.SpinWait(16);
                         tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
                     }
-                    bool joinSynced = !((task->TeardownGeneration == waitGen) && ((task->TeardownFlags & FlagTeardownFailed) != 0u));
-                    if (task->PendingCloseWaiters > 0u)
+
+                    if (closerTask != null && closerTask->State == TaskState.Stopping)
                     {
-                        task->PendingCloseWaiters--;
+                        IrqSpinLock.Release(tlk, tok);
+                        return true;
                     }
-                    FinalizeStoppedTaskSlotLocked(task, retainTombstoneIfManaged: false);
-                    IrqSpinLock.Release(tlk, tok);
-                    return joinSynced;
+                    if (reg->Completed != 0)
+                    {
+                        bool preDoneOk = reg->HardwareFailed == 0;
+                        if (!leaveCompletedForBatch)
+                        {
+                            *reg = default;
+                        }
+                        IrqSpinLock.Release(tlk, tok);
+                        return preDoneOk;
+                    }
+
+                    task = GetTaskById(reg->TargetTaskId);
+                    if (task == null || task->State == TaskState.Free || task->ObjectGeneration != reg->TargetGeneration)
+                    {
+                        reg->Completed = 1;
+                        bool goneOk = reg->HardwareFailed == 0;
+                        if (!leaveCompletedForBatch)
+                        {
+                            *reg = default;
+                        }
+                        IrqSpinLock.Release(tlk, tok);
+                        return goneOk;
+                    }
+
+                    if (task->State == TaskState.Killed && (task->TeardownFlags & FlagTeardownInProgress) == 0u)
+                    {
+                        reg->Completed = 1;
+                        if (!HasLiveManageHandleLocked(reg->TargetTaskId, reg->TargetGeneration) &&
+                            !HasUncompletedCloseRegistrationLocked(reg->TargetTaskId, reg->TargetGeneration))
+                        {
+                            ReleaseKilledTombstoneLocked(task, reg->TargetGeneration);
+                        }
+                        bool tombOk = reg->HardwareFailed == 0;
+                        if (!leaveCompletedForBatch)
+                        {
+                            *reg = default;
+                        }
+                        IrqSpinLock.Release(tlk, tok);
+                        return tombOk;
+                    }
+
+                    if (task->State == TaskState.Stopping || (task->TeardownFlags & FlagTeardownInProgress) != 0u)
+                    {
+                        if ((task->TeardownFlags & FlagTeardownInProgress) != 0u && task->TeardownOwnerId == currentOwnerId)
+                        {
+                            reg->Completed = 1;
+                            if (!leaveCompletedForBatch)
+                            {
+                                *reg = default;
+                            }
+                            IrqSpinLock.Release(tlk, tok);
+                            return true;
+                        }
+                        long joinDeadline = System.Environment.TickCount64 + MaxHostSpinMs;
+                        while (reg->Completed == 0)
+                        {
+                            TaskControlBlock* cur = GetTaskById(reg->TargetTaskId);
+                            if (cur == null || cur->ObjectGeneration != reg->TargetGeneration || (cur->TeardownFlags & FlagTeardownInProgress) == 0u)
+                            {
+                                break;
+                            }
+                            if (closerTask != null && closerTask->State == TaskState.Stopping)
+                            {
+                                IrqSpinLock.Release(tlk, tok);
+                                return true;
+                            }
+                            if (System.Environment.TickCount64 >= joinDeadline)
+                            {
+                                IrqSpinLock.Release(tlk, tok);
+                                throw new System.InvalidOperationException("HostTaskShim teardown join wait timed out");
+                            }
+                            IrqSpinLock.Release(tlk, tok);
+                            System.Threading.Thread.SpinWait(16);
+                            tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                        }
+                        if (closerTask != null && closerTask->State == TaskState.Stopping && reg->Completed == 0)
+                        {
+                            IrqSpinLock.Release(tlk, tok);
+                            return true;
+                        }
+                        reg->Completed = 1;
+                        bool joinSynced = reg->HardwareFailed == 0;
+                        if (!leaveCompletedForBatch)
+                        {
+                            *reg = default;
+                        }
+                        IrqSpinLock.Release(tlk, tok);
+                        return joinSynced;
+                    }
                 }
 
                 taskId = task->TaskId;
-                taskGen = waitGen;
+                taskGen = task->ObjectGeneration;
+                faultEpId = task->SupervisorFaultEndpointId;
+                faultEpGen = task->SupervisorFaultEndpointGen;
+                if (isFaultOrigin)
+                {
+                    localFault = new FaultRecord
+                    {
+                        FaultingTask = task->FaultCorrelationId != 0UL ? task->FaultCorrelationId : taskId,
+                        FaultKind = 14u,
+                        ExtraCode = 0u,
+                        FaultRip = 0x0000_0080_0000_2000UL,
+                        FaultAddress = 0x0000_0000_0000_0080UL,
+                        FrozenStateHandle = 0UL
+                    };
+                }
                 task->State = TaskState.Stopping;
                 task->TeardownGeneration = taskGen;
                 task->TeardownOwnerId = currentOwnerId;
@@ -568,12 +1082,56 @@ namespace Basalt.Kernel.Tasks
             {
                 drainHook();
             }
+            System.Action<uint> taskDrainHook = OnTaskStoppingDrainWindow;
+            if (taskDrainHook != null)
+            {
+                taskDrainHook(taskId);
+            }
+
+            long callerDrainDeadline = System.Environment.TickCount64 + MaxHostSpinMs;
+            while (System.Threading.Volatile.Read(ref task->ThreadCount) != 0u)
+            {
+                if (System.Environment.TickCount64 >= callerDrainDeadline)
+                {
+                    throw new System.InvalidOperationException("HostTaskShim stopping active-syscall drain timed out");
+                }
+                System.Threading.Thread.SpinWait(16);
+            }
 
             fixed (TicketSpinLock* tlk = &TaskLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
                 if (task->ObjectGeneration == taskGen && task->State == TaskState.Stopping)
                 {
+                    if ((task->TeardownFlags & FlagAdoptedChildFailed) != 0u)
+                    {
+                        allSynced = false;
+                    }
+                    for (int r = 0; r < MaxCloseRegistrations; r++)
+                    {
+                        CloseRegistration* aReg = GetCloseRegistrationPtr(r);
+                        if (aReg->Active != 0 && aReg->OwnerTaskId == taskId && aReg->OwnerGeneration == taskGen)
+                        {
+                            if (aReg->Completed != 0)
+                            {
+                                if (aReg->HardwareFailed != 0)
+                                {
+                                    allSynced = false;
+                                }
+                                *aReg = default;
+                            }
+                            else
+                            {
+                                aReg->OwnerTaskId = closerTask != null ? closerTask->TaskId : 0u;
+                                aReg->OwnerGeneration = closerTask != null ? closerTask->ObjectGeneration : 0u;
+                                if (childRegCount < MaxCloseRegistrations)
+                                {
+                                    childRegIndices[childRegCount++] = (uint)r;
+                                }
+                            }
+                        }
+                    }
+
                     CapabilitySlot* slots = (CapabilitySlot*)task->HandleSlots;
                     fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
                     {
@@ -592,7 +1150,7 @@ namespace Basalt.Kernel.Tasks
                         {
                             if (slots[s].Kind != ObjectKind.None)
                             {
-                                if (!InvalidateHandleSlotLocked(task, s, childIds, childGens, ref childCount, MaxTasks))
+                                if (!InvalidateHandleSlotLocked(task, s, closerTask, childRegIndices, ref childRegCount, MaxCloseRegistrations))
                                 {
                                     allSynced = false;
                                 }
@@ -621,6 +1179,7 @@ namespace Basalt.Kernel.Tasks
                     }
 
                     task->ActiveCpuMask = 0;
+                    task->FrozenInspectorToken = 0;
                     task->SupervisorFaultEndpointId = 0;
                     task->SupervisorFaultEndpointGen = 0;
                     task->FaultCorrelationId = 0;
@@ -628,10 +1187,13 @@ namespace Basalt.Kernel.Tasks
                 IrqSpinLock.Release(tlk, tok);
             }
 
-            for (int i = 0; i < childCount; i++)
+            for (int i = 0; i < childRegCount; i++)
             {
-                TaskControlBlock* child = GetTaskById(childIds[i]);
-                if (!DestroyTask(child, childGens[i], closeAlreadyRegistered: true))
+                if (closerTask != null && closerTask->State == TaskState.Stopping)
+                {
+                    break;
+                }
+                if (!CompleteRegisteredTaskClose(childRegIndices[i], closerTask, leaveCompletedForBatch: closerTask != null))
                 {
                     allSynced = false;
                 }
@@ -640,18 +1202,57 @@ namespace Basalt.Kernel.Tasks
             fixed (TicketSpinLock* tlk = &TaskLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
-                if (!allSynced)
+                bool closerStopped = closerTask != null && closerTask->State == TaskState.Stopping;
+                if (closerTask != null && !closerStopped)
                 {
-                    task->TeardownFlags |= FlagTeardownFailed;
+                    for (int i = 0; i < childRegCount; i++)
+                    {
+                        CloseRegistration* cReg = GetCloseRegistrationPtr((int)childRegIndices[i]);
+                        if (cReg->Active != 0)
+                        {
+                            if (cReg->HardwareFailed != 0)
+                            {
+                                allSynced = false;
+                            }
+                            *cReg = default;
+                        }
+                    }
                 }
+                CompleteTargetRegistrationsLocked(taskId, taskGen, allSynced);
                 task->TeardownFlags &= ~FlagTeardownInProgress;
                 task->TeardownOwnerId = 0u;
-                if (task->PendingCloseWaiters > 0u)
+                if (task->IsRootTask == 0u && HasLiveManageHandleLocked(taskId, taskGen))
                 {
-                    task->PendingCloseWaiters--;
+                    task->State = TaskState.Killed;
                 }
-                FinalizeStoppedTaskSlotLocked(task, retainTombstoneIfManaged);
+                else
+                {
+                    task->State = TaskState.Free;
+                    task->TaskId = 0;
+                    task->IsRootTask = 0;
+                    task->TeardownGeneration = 0;
+                    task->TeardownOwnerId = 0;
+                    task->TeardownFlags = 0;
+                }
+                if (regIndex >= 0 && !leaveCompletedForBatch && !closerStopped)
+                {
+                    CloseRegistration* ownReg = GetCloseRegistrationPtr(regIndex);
+                    if (ownReg->Active != 0)
+                    {
+                        *ownReg = default;
+                    }
+                }
                 IrqSpinLock.Release(tlk, tok);
+            }
+
+            if (isFaultOrigin && faultEpId != 0u && localFault.FaultingTask != 0UL)
+            {
+                ChannelStore.PostFaultRecord(faultEpId, faultEpGen, in localFault, frozenFrame: null, faultingThreadId: 0u, frozenThreadCount: 0u, nowTsc: 0UL);
+                System.Action afterHook = OnAfterFaultPublish;
+                if (afterHook != null)
+                {
+                    afterHook();
+                }
             }
             return allSynced;
         }
@@ -797,8 +1398,7 @@ namespace Basalt.Kernel.Tasks
         /// <param name="slotIndex">Zero-based slot index to invalidate.</param>
         internal static void InvalidateHandleSlot(TaskControlBlock* task, uint slotIndex)
         {
-            uint* orphanIds = stackalloc uint[MaxTasks];
-            uint* orphanGens = stackalloc uint[MaxTasks];
+            uint* orphanRegIndices = stackalloc uint[MaxCloseRegistrations];
             int orphanCount = 0;
 
             fixed (TicketSpinLock* tlk = &TaskLock)
@@ -806,7 +1406,7 @@ namespace Basalt.Kernel.Tasks
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
                 SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
-                InvalidateHandleSlotLocked(task, slotIndex, orphanIds, orphanGens, ref orphanCount, MaxTasks);
+                InvalidateHandleSlotLocked(task, slotIndex, closeOwnerTask: null, orphanRegIndices, ref orphanCount, MaxCloseRegistrations);
                 IrqSpinLock.Release(vlk, vTok);
                 ChannelStore.WakeSatisfiedWaitersLocked(0UL);
                 IrqSpinLock.Release(tlk, tok);
@@ -814,8 +1414,7 @@ namespace Basalt.Kernel.Tasks
 
             for (int i = 0; i < orphanCount; i++)
             {
-                TaskControlBlock* child = GetTaskById(orphanIds[i]);
-                DestroyTask(child, orphanGens[i], closeAlreadyRegistered: true);
+                CompleteRegisteredTaskClose(orphanRegIndices[i], closerTask: null, leaveCompletedForBatch: false);
             }
         }
 
@@ -847,23 +1446,23 @@ namespace Basalt.Kernel.Tasks
         internal static bool InvalidateHandleSlotLocked(TaskControlBlock* task, uint slotIndex)
         {
             int ignored = 0;
-            return InvalidateHandleSlotLocked(task, slotIndex, orphanTaskIds: null, orphanTaskGens: null, ref ignored, maxOrphans: 0);
+            return InvalidateHandleSlotLocked(task, slotIndex, closeOwnerTask: null, orphanRegIndices: null, ref ignored, maxOrphans: 0);
         }
 
-        /// <summary>Clears a capability slot, closes owned endpoints, and collects any unread managed Task handles while holding <see cref="TaskLock"/> and <see cref="VmoStore.VmoLock"/>.</summary>
+        /// <summary>Clears a capability slot, closes owned endpoints, and registers any unread managed Task closes while holding <see cref="TaskLock"/> and <see cref="VmoStore.VmoLock"/>.</summary>
         /// <param name="task">Owning task.</param>
         /// <param name="slotIndex">Zero-based slot index to invalidate.</param>
-        /// <param name="orphanTaskIds">Optional buffer receiving one-based IDs of unread managed child tasks.</param>
-        /// <param name="orphanTaskGens">Optional buffer receiving expected generations of unread managed child tasks.</param>
-        /// <param name="orphanTaskCount">Running count of collected unread child tasks.</param>
-        /// <param name="maxOrphans">Capacity of the orphan buffers.</param>
+        /// <param name="closeOwnerTask">Optional supervisor task taking ownership of queued child task closes.</param>
+        /// <param name="orphanRegIndices">Optional buffer receiving close registration indices for unread managed child tasks.</param>
+        /// <param name="orphanRegCount">Running count of registered unread child tasks.</param>
+        /// <param name="maxOrphans">Capacity of <paramref name="orphanRegIndices"/>.</param>
         /// <returns>True when all hardware IOMMU operations triggered by closure succeeded, or false on timeout.</returns>
         internal static bool InvalidateHandleSlotLocked(
             TaskControlBlock* task,
             uint slotIndex,
-            uint* orphanTaskIds,
-            uint* orphanTaskGens,
-            ref int orphanTaskCount,
+            TaskControlBlock* closeOwnerTask,
+            uint* orphanRegIndices,
+            ref int orphanRegCount,
             int maxOrphans)
         {
             if (slotIndex >= MaxHandlesPerTask)
@@ -880,15 +1479,14 @@ namespace Basalt.Kernel.Tasks
                 (prevRights & RightsMask.Manage) != 0 &&
                 prevObjId != 0 &&
                 prevObjId != task->TaskId &&
-                orphanTaskIds != null &&
-                orphanTaskGens != null)
+                orphanRegIndices != null)
             {
-                QueueManagedTaskCloseLocked(prevObjId, prevTargetGen, orphanTaskIds, orphanTaskGens, ref orphanTaskCount, maxOrphans);
+                QueueManagedTaskCloseLocked(prevObjId, prevTargetGen, closeOwnerTask, orphanRegIndices, ref orphanRegCount, maxOrphans);
                 return true;
             }
             if (prevKind == ObjectKind.Channel && prevObjId != 0)
             {
-                return ChannelStore.OnEndpointHandleClosedLocked(prevObjId, 0UL, orphanTaskIds, orphanTaskGens, ref orphanTaskCount, maxOrphans);
+                return ChannelStore.OnEndpointHandleClosedLocked(prevObjId, 0UL, closeOwnerTask, orphanRegIndices, ref orphanRegCount, maxOrphans);
             }
             if (prevKind == ObjectKind.IrqEvent && prevObjId != 0)
             {

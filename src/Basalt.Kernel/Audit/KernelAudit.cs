@@ -82,6 +82,10 @@ namespace Basalt.Kernel.Audit
             {
                 return false;
             }
+            if (sizeof(CloseRegistration) * TaskManager.MaxCloseRegistrations > sizeof(CloseRegistrationStorage))
+            {
+                return false;
+            }
             if (sizeof(VmoObject) * VmoStore.MaxVmos > sizeof(VmoTableStorage))
             {
                 return false;
@@ -412,11 +416,17 @@ namespace Basalt.Kernel.Audit
                             }
                         }
                     }
+                    if (!hasOwnerHandle && child->State != TaskState.Killed)
+                    {
+                        hasOwnerHandle = TaskManager.HasUncompletedCloseRegistrationLocked(child->TaskId, child->ObjectGeneration);
+                    }
                     if (!hasOwnerHandle)
                     {
                         report.HandleIntegrityViolations++;
                     }
                 }
+
+                report.HandleIntegrityViolations += TaskManager.AuditCloseRegistrationsLocked();
 
                 ulong walkedThreadFrames = 0;
                 for (int t = 0; t < ChannelStore.MaxWaiters; t++)

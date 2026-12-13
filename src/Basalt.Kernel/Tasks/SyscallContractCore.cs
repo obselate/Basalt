@@ -50,10 +50,13 @@ namespace Basalt.Kernel.Tasks
             {
                 return KernelStatus.InvalidArgument;
             }
+            if (!TaskManager.TryEnterCallerRevoke(caller))
+            {
+                return KernelStatus.InvalidHandle;
+            }
 
-            uint* tasksToStopIds = stackalloc uint[TaskManager.MaxTasks];
-            uint* tasksToStopGens = stackalloc uint[TaskManager.MaxTasks];
-            int tasksToStopCount = 0;
+            uint* closeRegIndices = stackalloc uint[TaskManager.MaxCloseRegistrations];
+            int closeRegCount = 0;
             bool needWake = false;
             KernelStatus status;
 
@@ -82,10 +85,10 @@ namespace Basalt.Kernel.Tasks
                             bool chSynced = TaskManager.InvalidateHandleSlotLocked(
                                 caller,
                                 slotIdx,
-                                tasksToStopIds,
-                                tasksToStopGens,
-                                ref tasksToStopCount,
-                                TaskManager.MaxTasks);
+                                caller,
+                                closeRegIndices,
+                                ref closeRegCount,
+                                TaskManager.MaxCloseRegistrations);
                             needWake = true;
                             status = chSynced ? KernelStatus.Ok : KernelStatus.HardwareError;
                             break;
@@ -137,10 +140,10 @@ namespace Basalt.Kernel.Tasks
                             TaskManager.QueueManagedTaskCloseLocked(
                                 targetTask->TaskId,
                                 expectedGen,
-                                tasksToStopIds,
-                                tasksToStopGens,
-                                ref tasksToStopCount,
-                                TaskManager.MaxTasks);
+                                caller,
+                                closeRegIndices,
+                                ref closeRegCount,
+                                TaskManager.MaxCloseRegistrations);
                             status = KernelStatus.Ok;
                             break;
 
@@ -158,19 +161,20 @@ namespace Basalt.Kernel.Tasks
                 IrqSpinLock.Release(tlk, tTok);
             }
 
-            bool tasksSynced = true;
-            for (int i = 0; i < tasksToStopCount; i++)
+            for (int i = 0; i < closeRegCount; i++)
             {
-                TaskControlBlock* stopTarget = TaskManager.GetTaskById(tasksToStopIds[i]);
-                if (!TaskManager.DestroyTask(stopTarget, tasksToStopGens[i], closeAlreadyRegistered: true))
+                if (caller->State == TaskState.Stopping)
                 {
-                    tasksSynced = false;
+                    break;
                 }
+                TaskManager.CompleteRegisteredTaskClose(closeRegIndices[i], caller, leaveCompletedForBatch: true);
             }
+            bool tasksSynced = TaskManager.FinalizeCallerCloseBatch(caller, closeRegIndices, closeRegCount);
             if (!tasksSynced && status == KernelStatus.Ok)
             {
                 status = KernelStatus.HardwareError;
             }
+            TaskManager.ExitCallerRevoke(caller, status);
             return status;
         }
 

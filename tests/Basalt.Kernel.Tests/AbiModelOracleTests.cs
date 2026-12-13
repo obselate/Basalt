@@ -33,6 +33,7 @@ namespace Basalt.Kernel.Tests
             VerifyOrphanReclamationAndSelfRevoke(resetWorld);
             VerifyDeviceCapLeasesAndIommuFaultInjection(resetWorld);
             VerifyOverlappingFaultCleanupAndCall3(resetWorld);
+            VerifyRound5TeardownOwnershipAndOrdering(resetWorld);
             VerifyRound2BlockersAndConcurrency(resetWorld);
             RunStatefulDifferentialModelChecker(seed, ModelCheckerSteps, resetWorld);
         }
@@ -432,11 +433,9 @@ namespace Basalt.Kernel.Tests
                     return st;
                 });
 
-                SpinWait sw1 = default;
-                while (Volatile.Read(ref ovChild1->PendingCloseWaiters) < 2u)
-                {
-                    sw1.SpinOnce();
-                }
+                uint ovChild1Id = ovChild1->TaskId;
+                uint ovChild1Gen = ovChild1->ObjectGeneration;
+                SpinUntil(() => TaskManager.HasUncompletedCloseRegistration(ovChild1Id, ovChild1Gen), "Overlap test A Call 3 did not register close");
                 Assert(!closeTask1.Wait(15), "Overlapping Call 3 returned prematurely before fault teardown completed");
                 Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, ovChild1Cap, 0UL, 0UL, 0UL, 0UL, 0UL, 3UL, out _, out _) == KernelStatus.InvalidHandle, "Repeat Call 3 during overlap must return InvalidHandle");
 
@@ -489,11 +488,9 @@ namespace Basalt.Kernel.Tests
                     return st;
                 });
 
-                SpinWait sw2 = default;
-                while (Volatile.Read(ref ovChild2->PendingCloseWaiters) < 2u)
-                {
-                    sw2.SpinOnce();
-                }
+                uint ovChild2Id = ovChild2->TaskId;
+                uint ovChild2Gen = ovChild2->ObjectGeneration;
+                SpinUntil(() => TaskManager.HasUncompletedCloseRegistration(ovChild2Id, ovChild2Gen), "Overlap test B Call 3 did not register close");
                 Assert(!closeTask2.Wait(15), "Overlapping Call 3 with timeout returned prematurely");
                 Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, ovChild2Cap, 0UL, 0UL, 0UL, 0UL, 0UL, 6UL, out _, out _) == KernelStatus.InvalidHandle, "Repeat Call 3 during timeout overlap must return InvalidHandle");
 
@@ -517,6 +514,305 @@ namespace Basalt.Kernel.Tests
             finally
             {
                 TaskManager.OnStoppingDrainWindow = null;
+                TaskManager.OnTaskStoppingDrainWindow = null;
+                TaskManager.OnFreezeDrainWindow = null;
+                TaskManager.OnAfterFaultPublish = null;
+                ClearFaultInjectionFlags();
+                IommuDomainStore.ResetAllForTests();
+            }
+        }
+
+        /// <summary>Spins with a bounded 5,000 ms timeout until <paramref name="predicate"/> becomes true.</summary>
+        /// <param name="predicate">Condition to await.</param>
+        /// <param name="timeoutMessage">Assertion failure message on timeout.</param>
+        private static void SpinUntil(Func<bool> predicate, string timeoutMessage)
+        {
+            long deadline = Environment.TickCount64 + 5000L;
+            SpinWait sw = default;
+            while (!predicate())
+            {
+                Assert(Environment.TickCount64 < deadline, timeoutMessage);
+                sw.SpinOnce();
+            }
+        }
+
+        /// <summary>Verifies Round 5 findings: stopping supervisor close transfer for frozen and DMA children, Option A parent lease reuse while helper stops, and 32/32 capacity TaskCreate immediately on FaultRecord delivery during concurrent Call 3.</summary>
+        /// <param name="resetWorld">World reset callback.</param>
+        private static void VerifyRound5TeardownOwnershipAndOrdering(Action resetWorld)
+        {
+            resetWorld();
+            ulong baseline = PhysicalAllocator.FreeFrameCount;
+            IommuDomainStore.ActivateHardware(IommuBackendKind.IntelVtd, slptLevels: 4, agawCode: 2, coherent: true);
+            try
+            {
+                TaskControlBlock* outerSup = TaskManager.CreateHostTask(TaskFlags.None);
+                Assert(outerSup != null, "Create outerSup failed in Round 5 test 1A");
+                Assert(SyscallContractCore.DispatchDualTargetCall(outerSup, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 1UL, out ulong midCap, out _) == KernelStatus.Ok, "Create midSup failed");
+                TaskControlBlock* midSup = ResolveChildTask(outerSup, midCap);
+                Assert(SyscallContractCore.DispatchDualTargetCall(midSup, 0UL, 2UL * PageTables.Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, 1UL, out ulong fRingVmo, out _) == KernelStatus.Ok, "Create mid fault ring VMO failed");
+                Assert(SyscallContractCore.DispatchDualTargetCall(midSup, 4UL, fRingVmo, 16UL, 0UL, 0UL, 0UL, 0UL, 1UL, out ulong fEpA, out _) == KernelStatus.Ok, "Create mid fault channel failed");
+                Assert(SyscallContractCore.DispatchDualTargetCall(midSup, 10UL, (ulong)TaskFlags.FreezeOnFault, fEpA, 0UL, 0UL, 0UL, 0UL, 1UL, out ulong frozenCap, out _) == KernelStatus.Ok, "Create frozenChild failed");
+                TaskControlBlock* frozenChild = ResolveChildTask(midSup, frozenCap);
+                Assert(SyscallContractCore.DispatchDualTargetCall(frozenChild, 0UL, 2UL * PageTables.Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, 1UL, out ulong childVmo, out _) == KernelStatus.Ok, "Create frozenChild VMO failed");
+                Assert(SyscallContractCore.DispatchDualTargetCall(frozenChild, 1UL, 0UL, childVmo, OracleVirtBase, 0UL, 2UL * PageTables.Page4K, (ulong)(MapProt.Read | MapProt.Write), 1UL, out _, out _) == KernelStatus.Ok, "Map frozenChild VMO failed");
+
+                uint frozenId = frozenChild->TaskId;
+                uint frozenGen = frozenChild->ObjectGeneration;
+                nint frozenAddr = (nint)frozenChild;
+                nint midAddr = (nint)midSup;
+                using var freezeEntered = new ManualResetEventSlim(false);
+                using var freezeRelease = new ManualResetEventSlim(false);
+                TaskManager.OnFreezeDrainWindow = () =>
+                {
+                    TaskManager.OnFreezeDrainWindow = null;
+                    freezeEntered.Set();
+                    Assert(freezeRelease.Wait(5000), "Round 5 test 1A freeze drain window timed out");
+                };
+
+                Task freezeTask = Task.Run(() => TaskManager.SimulateFreezeFault((TaskControlBlock*)frozenAddr));
+                Assert(freezeEntered.Wait(5000), "Round 5 test 1A did not reach freeze drain window");
+
+                Task<KernelStatus> midCloseTask = Task.Run(() =>
+                    SyscallContractCore.DispatchDualTargetCall((TaskControlBlock*)midAddr, 3UL, frozenCap, 0UL, 0UL, 0UL, 0UL, 0UL, 2UL, out _, out _));
+
+                SpinUntil(() => TaskManager.HasUncompletedCloseRegistration(frozenId, frozenGen), "Round 5 test 1A midSup close did not register");
+                Assert(!midCloseTask.Wait(15), "Round 5 test 1A midSup Call 3 returned before freeze drain completed");
+
+                nint outerAddr = (nint)outerSup;
+                Task<KernelStatus> outerCloseTask = Task.Run(() =>
+                    SyscallContractCore.DispatchDualTargetCall((TaskControlBlock*)outerAddr, 3UL, midCap, 0UL, 0UL, 0UL, 0UL, 0UL, 3UL, out _, out _));
+
+                Assert(midCloseTask.Wait(5000), "Round 5 test 1A stopping midSup Call 3 did not unwind");
+                Assert(!outerCloseTask.Wait(15), "Round 5 test 1A outerSup Call 3 returned before frozenChild finished freezing and teardown");
+
+                freezeRelease.Set();
+                Assert(freezeTask.Wait(5000), "Round 5 test 1A freeze task did not finish");
+                Assert(outerCloseTask.Wait(5000) && outerCloseTask.Result == KernelStatus.Ok, "Round 5 test 1A outerSup Call 3 must return Ok");
+                Assert(midSup->State == TaskState.Free && frozenChild->State == TaskState.Free, "Round 5 test 1A both midSup and frozenChild slots must be Free");
+
+                ulong[] refillCaps = new ulong[TaskManager.MaxTasks - 1];
+                for (int i = 0; i < refillCaps.Length; i++)
+                {
+                    Assert(SyscallContractCore.DispatchDualTargetCall(outerSup, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 4UL, out refillCaps[i], out _) == KernelStatus.Ok, $"Round 5 test 1A task slot {i} was not reusable");
+                }
+                for (int i = 0; i < refillCaps.Length; i++)
+                {
+                    Assert(SyscallContractCore.DispatchDualTargetCall(outerSup, 3UL, refillCaps[i], 0UL, 0UL, 0UL, 0UL, 0UL, 4UL, out _, out _) == KernelStatus.Ok, $"Round 5 test 1A refill close {i} failed");
+                }
+                TaskManager.DestroyHostTask(outerSup);
+                AuditReport audit1A = KernelAudit.VerifyAll();
+                Assert(audit1A.Passed && audit1A.HandleIntegrityViolations == 0UL && audit1A.FrameAccountingDelta == 0UL, "Round 5 test 1A KernelAudit failed");
+                Assert(PhysicalAllocator.FreeFrameCount == baseline, "Round 5 test 1A leaked frames");
+
+                resetWorld();
+                baseline = PhysicalAllocator.FreeFrameCount;
+                IommuDomainStore.ActivateHardware(IommuBackendKind.IntelVtd, slptLevels: 4, agawCode: 2, coherent: true);
+                uint dev1B = RegisterSyntheticNvmeDevice(0x0070, 0x0018_0000UL);
+                Assert(dev1B != 0u, "Register dev1B failed");
+                TaskControlBlock* outer1B = TaskManager.CreateHostTask(TaskFlags.None);
+                Assert(outer1B != null, "Create outer1B failed");
+                Assert(SyscallContractCore.DispatchDualTargetCall(outer1B, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 5UL, out ulong mid1BCap, out _) == KernelStatus.Ok, "Create mid1B failed");
+                TaskControlBlock* mid1B = ResolveChildTask(outer1B, mid1BCap);
+                Assert(SyscallContractCore.DispatchDualTargetCall(mid1B, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 5UL, out ulong dmaChildCap, out _) == KernelStatus.Ok, "Create dmaChild failed");
+                TaskControlBlock* dmaChild = ResolveChildTask(mid1B, dmaChildCap);
+                Assert(IommuDomainStore.GrantDeviceToTask(dmaChild, dev1B, out ulong dmaChildDev) == KernelStatus.Ok, "Grant dev1B failed");
+                Assert(SyscallContractCore.DispatchDualTargetCall(dmaChild, 0UL, 2UL * PageTables.Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, 5UL, out ulong dmaVmo1B, out _) == KernelStatus.Ok, "Create dmaVmo1B failed");
+                ulong[] frames1B = CaptureVmoBackingFrames(dmaChild, dmaVmo1B, 2u);
+                Assert(SyscallContractCore.DispatchDualTargetCall(dmaChild, 12UL, dmaChildDev, dmaVmo1B, 0xE_0000_0000UL, (ulong)DmaRights.ReadWrite, 0UL, 0UL, 5UL, out _, out _) == KernelStatus.Ok, "Bind dmaVmo1B failed");
+
+                uint dmaChildId = dmaChild->TaskId;
+                uint dmaChildGen = dmaChild->ObjectGeneration;
+                nint dmaChildAddr = (nint)dmaChild;
+                nint mid1BAddr = (nint)mid1B;
+                nint outer1BAddr = (nint)outer1B;
+                using var stop1BEntered = new ManualResetEventSlim(false);
+                using var stop1BRelease = new ManualResetEventSlim(false);
+                TaskManager.OnTaskStoppingDrainWindow = (uint stoppingId) =>
+                {
+                    if (stoppingId == dmaChildId)
+                    {
+                        stop1BEntered.Set();
+                        Assert(stop1BRelease.Wait(5000), "Round 5 test 1B child drain window timed out");
+                    }
+                };
+
+                Task<bool> childFault1B = Task.Run(() => TaskManager.SimulateFaultKill((TaskControlBlock*)dmaChildAddr));
+                Assert(stop1BEntered.Wait(5000), "Round 5 test 1B dmaChild did not enter stopping drain");
+
+                Task<KernelStatus> midClose1B = Task.Run(() =>
+                    SyscallContractCore.DispatchDualTargetCall((TaskControlBlock*)mid1BAddr, 3UL, dmaChildCap, 0UL, 0UL, 0UL, 0UL, 0UL, 6UL, out _, out _));
+
+                SpinUntil(() => TaskManager.HasUncompletedCloseRegistration(dmaChildId, dmaChildGen), "Round 5 test 1B mid1B close did not register");
+                Assert(!midClose1B.Wait(15), "Round 5 test 1B mid1B Call 3 returned prematurely");
+
+                ulong outer1BOut0 = 0x55UL;
+                ulong outer1BOut1 = 0x66UL;
+                Task<KernelStatus> outerClose1B = Task.Run(() =>
+                {
+                    KernelStatus st = SyscallContractCore.DispatchDualTargetCall((TaskControlBlock*)outer1BAddr, 3UL, mid1BCap, 0UL, 0UL, 0UL, 0UL, 0UL, 7UL, out ulong o0, out ulong o1);
+                    outer1BOut0 = o0;
+                    outer1BOut1 = o1;
+                    return st;
+                });
+
+                Assert(midClose1B.Wait(5000), "Round 5 test 1B stopping mid1B Call 3 did not unwind");
+                Assert(!outerClose1B.Wait(15), "Round 5 test 1B outer1B Call 3 returned before dmaChild finished teardown");
+
+                KernelPlatform.FailNextIommuDomainSync = true;
+                stop1BRelease.Set();
+                Assert(childFault1B.Wait(5000) && !childFault1B.Result, "Round 5 test 1B dmaChild fault teardown must report hardware timeout");
+                Assert(outerClose1B.Wait(5000) && outerClose1B.Result == KernelStatus.HardwareError && outer1BOut0 == 0UL && outer1BOut1 == 0UL, "Round 5 test 1B outer1B Call 3 must propagate HardwareError (-12) with zero outputs");
+                Assert(mid1B->State == TaskState.Free && dmaChild->State == TaskState.Free, "Round 5 test 1B mid1B and dmaChild slots must be Free");
+                for (int p = 0; p < frames1B.Length; p++)
+                {
+                    Assert(IommuDomainStore.IsFrameQuarantined(frames1B[p]), $"Round 5 test 1B frame {p} was not quarantined");
+                }
+                TaskManager.OnTaskStoppingDrainWindow = null;
+                TaskManager.DestroyHostTask(outer1B);
+                AuditReport audit1B = KernelAudit.VerifyAll();
+                Assert(audit1B.Passed && audit1B.FrameAccountingDelta == 0UL && audit1B.IommuFrames == IommuDomainStore.QuarantinedHwFrameCount, "Round 5 test 1B KernelAudit failed");
+
+                resetWorld();
+                baseline = PhysicalAllocator.FreeFrameCount;
+                IommuDomainStore.ActivateHardware(IommuBackendKind.IntelVtd, slptLevels: 4, agawCode: 2, coherent: true);
+                uint dev2 = RegisterSyntheticNvmeDevice(0x0078, 0x001A_0000UL);
+                Assert(dev2 != 0u, "Register dev2 failed in Round 5 test 2");
+                TaskControlBlock* sup2 = TaskManager.CreateHostTask(TaskFlags.None);
+                Assert(sup2 != null, "Create sup2 failed");
+                Assert(IommuDomainStore.GrantDeviceToTask(sup2, dev2, out ulong dev2Root) == KernelStatus.Ok, "Grant dev2 root failed");
+                RightsMask leaseRights = RightsMask.Read | RightsMask.Write | RightsMask.Map | RightsMask.Transfer | RightsMask.Manage;
+                Assert(SyscallContractCore.DispatchDualTargetCall(sup2, 2UL, dev2Root, (ulong)leaseRights, 0UL, 0UL, 0UL, 0UL, 8UL, out ulong pLease, out _) == KernelStatus.Ok, "Lease dev2 failed");
+                Assert(SyscallContractCore.DispatchDualTargetCall(sup2, 0UL, PageTables.Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, 8UL, out ulong chVmo2, out _) == KernelStatus.Ok, "Create chVmo2 failed");
+                Assert(SyscallContractCore.DispatchDualTargetCall(sup2, 4UL, chVmo2, 16UL, 0UL, 0UL, 0UL, 0UL, 8UL, out ulong chA2, out ulong chB2) == KernelStatus.Ok, "Create ch2 failed");
+                Assert(SyscallContractCore.DispatchDualTargetCall(sup2, 10UL, (ulong)TaskFlags.BootstrapChannel, 0UL, chB2, 0UL, 0UL, 0UL, 8UL, out ulong drvCap2, out ulong drvBoot2) == KernelStatus.Ok, "Create drv2 failed");
+                TaskControlBlock* drv2 = ResolveChildTask(sup2, drvCap2);
+                Assert(SyscallContractCore.DispatchDualTargetCall(sup2, 6UL, chA2, pLease, 0UL, 0UL, 0UL, 0UL, 8UL, out _, out _) == KernelStatus.Ok, "Send pLease failed");
+                Assert(SyscallContractCore.DispatchDualTargetCall(drv2, 6UL, drvBoot2, 0UL, 0UL, 0UL, 0UL, 0UL, 8UL, out ulong drvLease2, out _) == KernelStatus.Ok, "Recv pLease failed");
+                Assert(SyscallContractCore.DispatchDualTargetCall(drv2, 0UL, PageTables.Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, 8UL, out ulong drvDmaVmo, out _) == KernelStatus.Ok, "Create drvDmaVmo failed");
+                Assert(SyscallContractCore.DispatchDualTargetCall(drv2, 12UL, drvLease2, drvDmaVmo, 0xF_0000_0000UL, (ulong)DmaRights.ReadWrite, 0UL, 0UL, 8UL, out _, out _) == KernelStatus.Ok, "Bind drvDmaVmo failed");
+                Assert(SyscallContractCore.DispatchDualTargetCall(drv2, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 8UL, out ulong helperCap2, out _) == KernelStatus.Ok, "Create helper2 failed");
+                TaskControlBlock* helper2 = ResolveChildTask(drv2, helperCap2);
+                uint helper2Id = helper2->TaskId;
+
+                using var helperEntered = new ManualResetEventSlim(false);
+                using var helperRelease = new ManualResetEventSlim(false);
+                TaskManager.OnTaskStoppingDrainWindow = (uint stoppingId) =>
+                {
+                    if (stoppingId == helper2Id)
+                    {
+                        helperEntered.Set();
+                        Assert(helperRelease.Wait(5000), "Round 5 test 2 helper drain window timed out");
+                    }
+                };
+
+                nint sup2Addr = (nint)sup2;
+                Task<KernelStatus> closeDrv2 = Task.Run(() =>
+                    SyscallContractCore.DispatchDualTargetCall((TaskControlBlock*)sup2Addr, 3UL, drvCap2, 0UL, 0UL, 0UL, 0UL, 0UL, 9UL, out _, out _));
+
+                Assert(helperEntered.Wait(5000), "Round 5 test 2 helperChild did not enter stopping drain");
+                Assert(!closeDrv2.Wait(15), "Round 5 test 2 Call 3 returned before helperChild finished stopping");
+                Assert(drv2->State == TaskState.Stopping, "Round 5 test 2 parentDriver slot must remain Stopping until helperChild completes");
+
+                Assert(SyscallContractCore.DispatchDualTargetCall(sup2, 2UL, dev2Root, (ulong)leaseRights, 0UL, 0UL, 0UL, 0UL, 9UL, out ulong reusedLease2, out _) == KernelStatus.Ok, "Round 5 test 2 Option A device lease must be reusable after owner IOMMU sync while helper stops");
+                Assert(SyscallContractCore.DispatchDualTargetCall(sup2, 3UL, reusedLease2, 0UL, 0UL, 0UL, 0UL, 0UL, 9UL, out _, out _) == KernelStatus.Ok, "Revoke reusedLease2 failed");
+
+                helperRelease.Set();
+                Assert(closeDrv2.Wait(5000) && closeDrv2.Result == KernelStatus.Ok, "Round 5 test 2 Call 3 did not complete with Ok");
+                Assert(drv2->State == TaskState.Free && helper2->State == TaskState.Free, "Round 5 test 2 slots must be Free");
+                TaskManager.OnTaskStoppingDrainWindow = null;
+                TaskManager.DestroyHostTask(sup2);
+                AuditReport audit2 = KernelAudit.VerifyAll();
+                Assert(audit2.Passed && audit2.FrameAccountingDelta == 0UL, "Round 5 test 2 KernelAudit failed");
+                Assert(PhysicalAllocator.FreeFrameCount == baseline, "Round 5 test 2 leaked frames");
+
+                for (int pass = 0; pass < 2; pass++)
+                {
+                    bool injectTimeout = pass == 1;
+                    resetWorld();
+                    baseline = PhysicalAllocator.FreeFrameCount;
+                    IommuDomainStore.ActivateHardware(IommuBackendKind.IntelVtd, slptLevels: 4, agawCode: 2, coherent: true);
+                    TaskControlBlock* sup3 = TaskManager.CreateHostTask(TaskFlags.None);
+                    Assert(sup3 != null, "Create sup3 failed in Round 5 test 3");
+                    Assert(SyscallContractCore.DispatchDualTargetCall(sup3, 0UL, 2UL * PageTables.Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, 10UL, out ulong fRing3, out _) == KernelStatus.Ok, "Create fRing3 failed");
+                    Assert(SyscallContractCore.DispatchDualTargetCall(sup3, 4UL, fRing3, 16UL, 0UL, 0UL, 0UL, 0UL, 10UL, out ulong fEpA3, out _) == KernelStatus.Ok, "Create fEpA3 failed");
+                    ulong[] fRingFrames = CaptureVmoBackingFrames(sup3, fRing3, 2u);
+                    uint* fRingWriteSeqPtr = (uint*)KernelPlatform.PhysToVirt(fRingFrames[0]);
+
+                    ulong[] fillers = new ulong[TaskManager.MaxTasks - 2];
+                    for (int i = 0; i < fillers.Length; i++)
+                    {
+                        Assert(SyscallContractCore.DispatchDualTargetCall(sup3, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 10UL, out fillers[i], out _) == KernelStatus.Ok, $"Round 5 test 3 filler {i} failed");
+                    }
+                    Assert(SyscallContractCore.DispatchDualTargetCall(sup3, 10UL, (ulong)TaskFlags.FaultTag, fEpA3, 0UL, 0xCAFE_0001UL + (ulong)pass, 0UL, 0UL, 10UL, out ulong victimCap, out _) == KernelStatus.Ok, "Round 5 test 3 victim create failed");
+                    TaskControlBlock* victim = ResolveChildTask(sup3, victimCap);
+                    Assert(SyscallContractCore.DispatchDualTargetCall(sup3, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 10UL, out _, out _) == KernelStatus.OutOfMemory, "Round 5 test 3 must be at 32/32 capacity");
+
+                    if (injectTimeout)
+                    {
+                        uint dev3 = RegisterSyntheticNvmeDevice(0x0080, 0x001C_0000UL);
+                        Assert(dev3 != 0u, "Register dev3 failed");
+                        Assert(IommuDomainStore.GrantDeviceToTask(victim, dev3, out ulong vDev3) == KernelStatus.Ok, "Grant dev3 failed");
+                        Assert(SyscallContractCore.DispatchDualTargetCall(victim, 0UL, PageTables.Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, 10UL, out ulong vDma3, out _) == KernelStatus.Ok, "Create vDma3 failed");
+                        Assert(SyscallContractCore.DispatchDualTargetCall(victim, 12UL, vDev3, vDma3, 0xA_0000_0000UL, (ulong)DmaRights.ReadWrite, 0UL, 0UL, 10UL, out _, out _) == KernelStatus.Ok, "Bind vDma3 failed");
+                    }
+
+                    uint victimId = victim->TaskId;
+                    uint victimGen = victim->ObjectGeneration;
+                    nint victimAddr = (nint)victim;
+                    nint sup3Addr = (nint)sup3;
+                    ulong replacementCap = 0UL;
+                    bool verifiedAtPublish = false;
+                    using var vEntered = new ManualResetEventSlim(false);
+                    using var vRelease = new ManualResetEventSlim(false);
+
+                    TaskManager.OnStoppingDrainWindow = () =>
+                    {
+                        TaskManager.OnStoppingDrainWindow = null;
+                        vEntered.Set();
+                        Assert(vRelease.Wait(5000), "Round 5 test 3 victim drain timed out");
+                    };
+                    TaskManager.OnAfterFaultPublish = () =>
+                    {
+                        TaskManager.OnAfterFaultPublish = null;
+                        uint seq = KernelPlatform.AtomicLoadAcquireU32(fRingWriteSeqPtr);
+                        Assert(seq == 1u, "Round 5 test 3 FaultRecord WriteSeq must be 1 on publish");
+                        Assert(((TaskControlBlock*)victimAddr)->State == TaskState.Free, "Round 5 test 3 victim slot must already be Free before FaultRecord delivery");
+                        KernelStatus repSt = SyscallContractCore.DispatchDualTargetCall((TaskControlBlock*)sup3Addr, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 11UL, out replacementCap, out _);
+                        Assert(repSt == KernelStatus.Ok && replacementCap != 0UL, "Round 5 test 3 replacement TaskCreate at 32/32 capacity must succeed immediately on FaultRecord delivery");
+                        verifiedAtPublish = true;
+                    };
+
+                    Task<bool> vFaultTask = Task.Run(() => TaskManager.SimulateFaultKill((TaskControlBlock*)victimAddr));
+                    Assert(vEntered.Wait(5000), "Round 5 test 3 victim did not reach stopping drain");
+
+                    Task<KernelStatus> vCloseTask = Task.Run(() =>
+                        SyscallContractCore.DispatchDualTargetCall((TaskControlBlock*)sup3Addr, 3UL, victimCap, 0UL, 0UL, 0UL, 0UL, 0UL, 11UL, out _, out _));
+
+                    SpinUntil(() => TaskManager.HasUncompletedCloseRegistration(victimId, victimGen), "Round 5 test 3 concurrent Call 3 did not register");
+                    Assert(!vCloseTask.Wait(15), "Round 5 test 3 concurrent Call 3 returned prematurely");
+
+                    if (injectTimeout)
+                    {
+                        KernelPlatform.FailNextIommuDomainSync = true;
+                    }
+                    vRelease.Set();
+                    Assert(vFaultTask.Wait(5000) && (vFaultTask.Result == !injectTimeout), "Round 5 test 3 fault teardown return mismatch");
+                    Assert(verifiedAtPublish, "Round 5 test 3 OnAfterFaultPublish did not execute");
+                    KernelStatus expectedCloseSt = injectTimeout ? KernelStatus.HardwareError : KernelStatus.Ok;
+                    Assert(vCloseTask.Wait(5000) && vCloseTask.Result == expectedCloseSt, "Round 5 test 3 concurrent Call 3 lost completion status across immediate slot reuse");
+
+                    TaskManager.DestroyHostTask(sup3);
+                    AuditReport audit3 = KernelAudit.VerifyAll();
+                    Assert(audit3.Passed && audit3.FrameAccountingDelta == 0UL && audit3.IommuFrames == IommuDomainStore.QuarantinedHwFrameCount, "Round 5 test 3 KernelAudit failed");
+                    Assert(PhysicalAllocator.FreeFrameCount + IommuDomainStore.QuarantinedHwFrameCount == baseline, "Round 5 test 3 frame accounting mismatch");
+                }
+            }
+            finally
+            {
+                TaskManager.OnStoppingDrainWindow = null;
+                TaskManager.OnTaskStoppingDrainWindow = null;
+                TaskManager.OnFreezeDrainWindow = null;
+                TaskManager.OnAfterFaultPublish = null;
                 ClearFaultInjectionFlags();
                 IommuDomainStore.ResetAllForTests();
             }

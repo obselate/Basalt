@@ -27,6 +27,10 @@ namespace Basalt.Kernel.Tasks
             }
             else if (caller->State == TaskState.Stopping || caller->State == TaskState.Killed || caller->State == TaskState.Free)
             {
+                if (frame->ReturnStatus == (long)KernelStatus.HardwareError)
+                {
+                    TaskManager.RecordStoppingCallerHardwareError(caller);
+                }
                 thread->State = ThreadState.Exited;
                 CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.KilledOnFault, PageTables.Pml4Physical);
             }
