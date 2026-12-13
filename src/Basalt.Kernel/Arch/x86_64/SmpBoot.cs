@@ -1,0 +1,315 @@
+using System.Runtime.InteropServices;
+using Basalt.Kernel.Memory;
+using Basalt.Kernel.Platform;
+using Basalt.Kernel.Sched;
+using Basalt.Kernel.Uefi;
+
+namespace Basalt.Kernel.Arch.X86_64
+{
+    /// <summary>Coordinates ACPI MADT discovery, Local APIC setup, and INIT-SIPI-SIPI Application Processor bring-up.</summary>
+    internal static unsafe class SmpBoot
+    {
+        /// <summary>CR0 Write Protect bit enforced on every AP (bit 16).</summary>
+        private const ulong Cr0Wp = 1UL << 16;
+
+        /// <summary>CR4 protection and extended state feature mask enforced on every AP.</summary>
+        private const ulong ApCr4BaseMask = (1UL << 9) | (1UL << 10) | (1UL << 11) | (1UL << 16) | (1UL << 18) | (1UL << 20) | (1UL << 21);
+
+        /// <summary>CR4 PCIDE bit enabled on APs when supported by the processor.</summary>
+        private const ulong Cr4Pcide = 1UL << 17;
+
+        /// <summary>Synchronization flag set to 1 by each Application Processor once fully online in higher half.</summary>
+        private static uint _apOnlineFlag;
+
+        /// <summary>Tracks whether SMP initialization has already completed during this boot.</summary>
+        internal static bool IsInitialized;
+
+        /// <summary>Parses MADT, initializes BSP Local APIC and clocks, and brings all discovered APs online in higher half.</summary>
+        /// <param name="memMapBuffer">Captured UEFI memory map buffer used to choose a safe low-memory startup page.</param>
+        /// <param name="memMapSize">Valid byte size of <paramref name="memMapBuffer"/>.</param>
+        /// <param name="descriptorSize">Byte stride of each <see cref="EfiMemoryDescriptor"/> entry.</param>
+        /// <returns>True when MADT, Local APIC, and all discovered processors are online.</returns>
+        internal static bool InitializeSmp(byte* memMapBuffer, nuint memMapSize, nuint descriptorSize)
+        {
+            if (IsInitialized)
+            {
+                return true;
+            }
+            if ((PageTables.Pml4Physical >> 32) != 0)
+            {
+                SerialCom1.WriteLine("[FAIL] Kernel PML4 physical address exceeds 4 GiB AP bootstrap range");
+                return false;
+            }
+
+            uint initialBspApicId = CpuLocal.GetCpuSlot(0u)->ApicId;
+            if (!AcpiMadt.ParseFromRsdp(CpuIdFloor.RsdpPhysicalAddress, initialBspApicId))
+            {
+                Telemetry.Begin("smp", "acpi_madt", "fail");
+                Telemetry.End();
+                SerialCom1.WriteLine("[FAIL] ACPI XSDT/MADT parsing failed");
+                return false;
+            }
+
+            LocalApic.InitializeBsp(AcpiMadt.LocalApicPhysAddr, AcpiMadt.PmTimerPort, AcpiMadt.PmTimerIs32Bit);
+            uint bspApicId = LocalApic.ReadId();
+            CpuLocal.GetCpuSlot(0u)->ApicId = bspApicId;
+            AcpiMadt.SyncBspApicId(bspApicId);
+
+            Telemetry.Begin("smp", "acpi_madt", "pass");
+            Telemetry.FieldDec("cpus", AcpiMadt.DiscoveredCpuCount);
+            Telemetry.FieldHex("lapic", AcpiMadt.LocalApicPhysAddr);
+            Telemetry.FieldHex("pm_port", AcpiMadt.PmTimerPort);
+            Telemetry.End();
+
+            Telemetry.Begin("smp", "lapic_timer", "pass");
+            Telemetry.FieldDec("tsc_dl", LocalApic.UseTscDeadline ? 1UL : 0UL);
+            Telemetry.FieldDec("x2apic", LocalApic.UseX2Apic ? 1UL : 0UL);
+            Telemetry.FieldDec("tsc_hz", LocalApic.TscHz);
+            Telemetry.End();
+
+            SerialCom1.Write("[BASALT] ACPI MADT discovered ");
+            SerialCom1.WriteDec(AcpiMadt.DiscoveredCpuCount);
+            SerialCom1.Write(" CPUs (x2apic=");
+            SerialCom1.WriteDec(LocalApic.UseX2Apic ? 1UL : 0UL);
+            SerialCom1.Write(" tsc_dl=");
+            SerialCom1.WriteDec(LocalApic.UseTscDeadline ? 1UL : 0UL);
+            SerialCom1.WriteLine(")");
+
+            if (AcpiMadt.DiscoveredCpuCount > 1u)
+            {
+                if (!BringUpAllAps(memMapBuffer, memMapSize, descriptorSize))
+                {
+                    Telemetry.Begin("smp", "smp_online", "fail");
+                    Telemetry.FieldDec("online", CpuLocal.OnlineCpuCount);
+                    Telemetry.FieldDec("discovered", AcpiMadt.DiscoveredCpuCount);
+                    Telemetry.End();
+                    return false;
+                }
+            }
+
+            IsInitialized = true;
+
+            Telemetry.Begin("smp", "smp_online", "pass");
+            Telemetry.FieldDec("online", CpuLocal.OnlineCpuCount);
+            Telemetry.FieldDec("discovered", AcpiMadt.DiscoveredCpuCount);
+            Telemetry.FieldDec("cpu_frames", CpuLocal.AllocatedFrameCount);
+            Telemetry.End();
+
+            SerialCom1.Write("[BASALT] SMP online (cpus=");
+            SerialCom1.WriteDec(CpuLocal.OnlineCpuCount);
+            SerialCom1.Write(" cpu_frames=");
+            SerialCom1.WriteDec(CpuLocal.AllocatedFrameCount);
+            SerialCom1.WriteLine(")");
+            return true;
+        }
+
+        /// <summary>Selects a 4 KiB-aligned conventional memory page in [0x8000, 0x70000] for the real-mode AP startup trampoline.</summary>
+        /// <param name="memMapBuffer">Captured UEFI memory map bytes.</param>
+        /// <param name="memMapSize">Valid byte length of the memory map.</param>
+        /// <param name="descriptorSize">Stride of each descriptor in bytes.</param>
+        /// <returns>4 KiB-aligned low physical address below 1 MiB.</returns>
+        private static ulong SelectTrampolinePage(byte* memMapBuffer, nuint memMapSize, nuint descriptorSize)
+        {
+            if (memMapBuffer != null && descriptorSize >= (nuint)sizeof(EfiMemoryDescriptor))
+            {
+                nuint count = memMapSize / descriptorSize;
+                for (nuint i = 0; i < count; i++)
+                {
+                    EfiMemoryDescriptor* d = (EfiMemoryDescriptor*)(memMapBuffer + (i * descriptorSize));
+                    if (d->Type != 7u || d->NumberOfPages == 0)
+                    {
+                        continue;
+                    }
+                    ulong start = d->PhysicalStart;
+                    ulong end = start + (d->NumberOfPages * PhysicalAllocator.Page4K);
+                    ulong candidate = start < 0x8000UL ? 0x8000UL : ((start + 0xFFFUL) & ~0xFFFUL);
+                    if (candidate >= 0x8000UL && candidate + PhysicalAllocator.Page4K <= 0x70000UL && candidate + PhysicalAllocator.Page4K <= end)
+                    {
+                        return candidate;
+                    }
+                }
+            }
+            return 0x8000UL;
+        }
+
+        /// <summary>Maps a temporary low-memory startup trampoline, starts every AP via INIT-SIPI-SIPI, restores memory, and clears PML4[0].</summary>
+        /// <param name="memMapBuffer">Captured UEFI memory map bytes.</param>
+        /// <param name="memMapSize">Valid byte length of the memory map.</param>
+        /// <param name="descriptorSize">Stride of each descriptor in bytes.</param>
+        /// <returns>True when every discovered AP signaled higher-half online completion.</returns>
+        private static bool BringUpAllAps(byte* memMapBuffer, nuint memMapSize, nuint descriptorSize)
+        {
+            ulong trampPhys = SelectTrampolinePage(memMapBuffer, memMapSize, descriptorSize);
+            ulong trampLen = CpuNative.GetApTrampolineEnd() - CpuNative.GetApTrampolineStart();
+            if (trampLen == 0 || trampLen > 0x0D00UL)
+            {
+                SerialCom1.WriteLine("[FAIL] AP trampoline size exceeds 0x0D00 bytes");
+                return false;
+            }
+
+            ulong backupPhys = PhysicalAllocator.AllocZeroFrame4K();
+            if (backupPhys == 0)
+            {
+                SerialCom1.WriteLine("[FAIL] Failed to allocate AP trampoline backup frame");
+                return false;
+            }
+
+            byte* trampVirt = (byte*)PhysicalAllocator.PhysToVirt(trampPhys);
+            byte* backupVirt = (byte*)PhysicalAllocator.PhysToVirt(backupPhys);
+            for (int i = 0; i < 4096; i++)
+            {
+                backupVirt[i] = trampVirt[i];
+                trampVirt[i] = 0;
+            }
+
+            byte* trampSrc = (byte*)CpuNative.GetApTrampolineStart();
+            for (ulong i = 0; i < trampLen; i++)
+            {
+                trampVirt[i] = trampSrc[i];
+            }
+
+            ulong pm32Off = CpuNative.GetApTrampolinePm32Offset();
+            ulong lm64Off = CpuNative.GetApTrampolineLm64Offset();
+            byte* mbox = trampVirt + 0x0F00;
+
+            *(ushort*)(mbox + 0x00) = 31;
+            *(uint*)(mbox + 0x02) = (uint)(trampPhys + 0x0F20UL);
+
+            *(uint*)(mbox + 0x08) = (uint)(trampPhys + pm32Off);
+            *(ushort*)(mbox + 0x0C) = 0x0008;
+
+            *(uint*)(mbox + 0x10) = (uint)(trampPhys + lm64Off);
+            *(ushort*)(mbox + 0x14) = 0x0018;
+
+            ulong* bootGdt = (ulong*)(mbox + 0x20);
+            bootGdt[0] = 0x0000000000000000UL;
+            bootGdt[1] = 0x00CF9B000000FFFFUL;
+            bootGdt[2] = 0x00CF93000000FFFFUL;
+            bootGdt[3] = 0x00AF9B000000FFFFUL;
+
+            *(ulong*)(mbox + 0x40) = PageTables.Pml4Physical;
+            ulong apEntryVirt = (ulong)(delegate* unmanaged<uint, void>)&ApEntry;
+            if (apEntryVirt < PageTables.HigherHalfBase)
+            {
+                apEntryVirt += PageTables.HigherHalfBase;
+            }
+            *(ulong*)(mbox + 0x50) = apEntryVirt;
+            *(ulong*)(mbox + 0x60) = CpuNative.ReadCr4();
+            *(ulong*)(mbox + 0x68) = CpuIdFloor.Xcr0Mask;
+
+            PageTables.Split2MAndSet4K(PageTables.Pml4Physical, trampPhys, trampPhys, PageTables.PtePresent);
+            KernelPlatform.FlushTlbGlobal();
+
+            byte vectorPage = (byte)(trampPhys >> 12);
+            bool allStarted = true;
+
+            for (uint cpuId = 1u; cpuId < AcpiMadt.DiscoveredCpuCount; cpuId++)
+            {
+                uint apicId = AcpiMadt.GetApicId(cpuId);
+                CpuLocal.PrepareApStacksAndSlot(cpuId, apicId, out ulong apSchedStackTop);
+
+                *(ulong*)(mbox + 0x48) = apSchedStackTop;
+                *(uint*)(mbox + 0x58) = cpuId;
+                CpuNative.VolatileWriteU32((uint*)(mbox + 0x5C), 0u);
+                fixed (uint* onlinePtr = &_apOnlineFlag)
+                {
+                    CpuNative.VolatileWriteU32(onlinePtr, 0u);
+                }
+
+                LocalApic.SendInitIpi(apicId);
+                LocalApic.DelayMicroseconds(10_000UL);
+
+                LocalApic.SendStartupIpi(apicId, vectorPage);
+                if (!WaitForApOnline(500UL))
+                {
+                    if (CpuNative.VolatileReadU32((uint*)(mbox + 0x5C)) == 0u)
+                    {
+                        LocalApic.SendStartupIpi(apicId, vectorPage);
+                    }
+                    if (!WaitForApOnline(500_000UL))
+                    {
+                        SerialCom1.Write("[FAIL] AP failed to come online (cpu=");
+                        SerialCom1.WriteDec(cpuId);
+                        SerialCom1.Write(" apic=");
+                        SerialCom1.WriteDec(apicId);
+                        SerialCom1.WriteLine(")");
+                        allStarted = false;
+                        break;
+                    }
+                }
+            }
+
+            for (int i = 0; i < 4096; i++)
+            {
+                trampVirt[i] = backupVirt[i];
+            }
+            PhysicalAllocator.FreeFrame4K(backupPhys);
+            PageTables.ReleaseLowerHalfIdentityMap();
+            TlbShootdown.Shootdown(0xFFFF_FFFF_FFFF_FFFFUL, 0, fullFlush: true);
+
+            return allStarted && CpuLocal.OnlineCpuCount == AcpiMadt.DiscoveredCpuCount;
+        }
+
+        /// <summary>Spins up to <paramref name="timeoutMicros"/> waiting for the booting AP to set <see cref="_apOnlineFlag"/>.</summary>
+        /// <param name="timeoutMicros">Maximum wait time in microseconds.</param>
+        /// <returns>True once the AP signaled higher-half readiness.</returns>
+        private static bool WaitForApOnline(ulong timeoutMicros)
+        {
+            ulong hz = LocalApic.TscHz != 0 ? LocalApic.TscHz : 2_000_000_000UL;
+            ulong maxTicks = (hz / 1_000_000UL) * timeoutMicros;
+            ulong start = CpuNative.Rdtsc();
+            fixed (uint* onlinePtr = &_apOnlineFlag)
+            {
+                while (CpuNative.VolatileReadU32(onlinePtr) == 0u)
+                {
+                    if ((CpuNative.Rdtsc() - start) >= maxTicks)
+                    {
+                        return false;
+                    }
+                    CpuNative.SpinPause();
+                }
+            }
+            return true;
+        }
+
+        /// <summary>Higher-half 64-bit C# entry point invoked by each Application Processor from the startup trampoline.</summary>
+        /// <param name="cpuId">Logical processor identifier assigned by the BSP.</param>
+        [UnmanagedCallersOnly]
+        private static void ApEntry(uint cpuId)
+        {
+            ulong cr0 = CpuNative.ReadCr0();
+            CpuNative.WriteCr0(cr0 | Cr0Wp);
+
+            ulong cr4 = CpuNative.ReadCr4() | ApCr4BaseMask;
+            if (CpuIdFloor.HasPcid)
+            {
+                cr4 |= Cr4Pcide;
+            }
+            CpuNative.WriteCr4(cr4);
+            CpuIdFloor.EnableCurrentCoreXsave();
+
+            DescriptorTables.LoadSharedIdt();
+            CpuLocal.ActivateAp(cpuId);
+            LocalApic.EnableCurrentCore();
+
+            CpuLocalData* self = CpuLocal.Current();
+            ulong rip = CpuNative.GetCurrentRip();
+            ulong rsp = CpuNative.ReadRsp();
+            if (self == null || self->CpuId != cpuId || (ulong)self < PageTables.HigherHalfBase ||
+                rip < PageTables.HigherHalfBase || rsp < PageTables.HigherHalfBase)
+            {
+                KernelPlatform.Panic("AP higher-half or CpuLocal verification failed");
+                return;
+            }
+
+            fixed (uint* onlineCountPtr = &CpuLocal.OnlineCpuCount)
+            fixed (uint* onlineFlagPtr = &_apOnlineFlag)
+            {
+                CpuNative.AtomicFetchAddU32(onlineCountPtr, 1u);
+                CpuNative.VolatileWriteU32(onlineFlagPtr, 1u);
+            }
+
+            Scheduler.ApWorkerLoop();
+        }
+    }
+}

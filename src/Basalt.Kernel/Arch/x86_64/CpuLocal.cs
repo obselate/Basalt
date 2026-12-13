@@ -4,7 +4,7 @@ using Basalt.Kernel.Platform;
 
 namespace Basalt.Kernel.Arch.X86_64
 {
-    /// <summary>Holds per-processor kernel state addressed directly through GS base (gs:[0x00..0x48]) with SWAPGS isolation.</summary>
+    /// <summary>Holds per-processor kernel state addressed directly through GS base (gs:[0x00..0x6F]) with SWAPGS isolation.</summary>
     [StructLayout(LayoutKind.Explicit, Size = 128)]
     internal struct CpuLocalData
     {
@@ -51,6 +51,30 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Bitmask of lock ranks currently held on this processor for SMP-03 order enforcement.</summary>
         [FieldOffset(0x48)]
         internal byte HeldLockRankMask;
+
+        /// <summary>Cumulative count of Local APIC timer interrupts handled on this core.</summary>
+        [FieldOffset(0x50)]
+        internal ulong TimerIrqCount;
+
+        /// <summary>Cumulative count of Ring-3 thread preemptions executed on this core.</summary>
+        [FieldOffset(0x58)]
+        internal ulong PreemptCount;
+
+        /// <summary>Cumulative count of cross-core TLB shootdown IPIs acknowledged by this core.</summary>
+        [FieldOffset(0x60)]
+        internal ulong TlbShootdownAckCount;
+
+        /// <summary>Cumulative count of cross-core reschedule IPIs serviced by this core.</summary>
+        [FieldOffset(0x68)]
+        internal ulong RescheduleIpiCount;
+
+        /// <summary>Top of this core's 16 KiB IST1 double-fault stack.</summary>
+        [FieldOffset(0x70)]
+        internal ulong Ist1Top;
+
+        /// <summary>Top of this core's 16 KiB IST2 NMI stack.</summary>
+        [FieldOffset(0x78)]
+        internal ulong Ist2Top;
     }
 
     /// <summary>Static storage buffer holding up to 32 per-CPU <see cref="CpuLocalData"/> control blocks.</summary>
@@ -77,7 +101,7 @@ namespace Basalt.Kernel.Arch.X86_64
         internal fixed byte Bytes[32 * 104];
     }
 
-    /// <summary>Manages per-processor GS-based local state, per-core GDT/TSS instances, SYSCALL MSRs, and kernel stacks.</summary>
+    /// <summary>Manages per-processor GS-based local state, per-core GDT/TSS instances, SYSCALL MSRs, and kernel stacks for BSP and APs.</summary>
     internal static unsafe class CpuLocal
     {
         /// <summary>Maximum number of logical processors supported in the static per-CPU tables.</summary>
@@ -199,6 +223,20 @@ namespace Basalt.Kernel.Arch.X86_64
             return regs[1] >> 24;
         }
 
+        /// <summary>Programs GS_BASE, KERNEL_GS_BASE, and SYSCALL MSRs on the executing processor for <paramref name="cpu"/>.</summary>
+        /// <param name="cpu">Pointer to this processor's higher-half <see cref="CpuLocalData"/> block.</param>
+        private static void LoadGsAndSyscallMsrs(CpuLocalData* cpu)
+        {
+            CpuNative.WriteMsr(MsrGsBase, (ulong)cpu);
+            CpuNative.WriteMsr(MsrKernelGsBase, 0UL);
+
+            ulong star = ((ulong)DescriptorTables.KernelDataSelector << 48)
+                       | ((ulong)DescriptorTables.KernelCodeSelector << 32);
+            CpuNative.WriteMsr(MsrStar, star);
+            CpuNative.WriteMsr(MsrLstar, CpuNative.GetSyscallEntryAddr());
+            CpuNative.WriteMsr(MsrSfmask, 0x0004_4700UL);
+        }
+
         /// <summary>Initializes the Bootstrap Processor per-CPU GDT, TSS, IST/RSP0/SYSCALL stacks, GS base, and SYSCALL MSRs.</summary>
         internal static void InitializeBsp()
         {
@@ -212,25 +250,14 @@ namespace Basalt.Kernel.Arch.X86_64
             cpu->SelfPtr = (ulong)cpu;
             cpu->KernelRsp0 = rsp0Top;
             cpu->SyscallStackTop = syscallTop;
-            cpu->ScratchUserRsp = 0;
-            cpu->CurrentThread = 0;
-            cpu->CurrentTask = 0;
-            cpu->KernelSchedulerRsp = 0;
+            cpu->Ist1Top = ist1Top;
+            cpu->Ist2Top = ist2Top;
             cpu->CpuId = 0u;
             cpu->ApicId = ReadInitialApicId();
             cpu->ActiveCr3 = PageTables.Pml4Physical;
-            cpu->HeldLockRankMask = 0;
 
             DescriptorTables.LoadCoreGdtAndTss(GetGdtSlot(0u), GetTssSlot(0u), rsp0Top, ist1Top, ist2Top);
-
-            CpuNative.WriteMsr(MsrGsBase, (ulong)cpu);
-            CpuNative.WriteMsr(MsrKernelGsBase, 0UL);
-
-            ulong star = ((ulong)DescriptorTables.KernelDataSelector << 48)
-                       | ((ulong)DescriptorTables.KernelCodeSelector << 32);
-            CpuNative.WriteMsr(MsrStar, star);
-            CpuNative.WriteMsr(MsrLstar, CpuNative.GetSyscallEntryAddr());
-            CpuNative.WriteMsr(MsrSfmask, 0x0004_4700UL);
+            LoadGsAndSyscallMsrs(cpu);
 
             OnlineCpuCount = 1u;
             IsInitialized = true;
@@ -252,6 +279,39 @@ namespace Basalt.Kernel.Arch.X86_64
             SerialCom1.Write("[BASALT] Per-CPU CpuLocal active (cpu=0 gs_base=");
             SerialCom1.WriteHex((ulong)check);
             SerialCom1.WriteLine(")");
+        }
+
+        /// <summary>Pre-allocates five 16 KiB kernel stacks on the BSP and initializes the <see cref="CpuLocalData"/> slot for an AP.</summary>
+        /// <param name="cpuId">Logical processor index (1 to <see cref="MaxCpus"/> - 1).</param>
+        /// <param name="apicId">Hardware Local APIC identifier discovered in MADT.</param>
+        /// <param name="apBootSchedStackTop">Receives the higher-half 16 KiB scheduler/boot stack top for the AP.</param>
+        internal static void PrepareApStacksAndSlot(uint cpuId, uint apicId, out ulong apBootSchedStackTop)
+        {
+            apBootSchedStackTop = AllocateCoreStack16KiB();
+            ulong rsp0Top = AllocateCoreStack16KiB();
+            ulong ist1Top = AllocateCoreStack16KiB();
+            ulong ist2Top = AllocateCoreStack16KiB();
+            ulong syscallTop = AllocateCoreStack16KiB();
+
+            CpuLocalData* cpu = GetCpuSlot(cpuId);
+            *cpu = default;
+            cpu->SelfPtr = (ulong)cpu;
+            cpu->KernelRsp0 = rsp0Top;
+            cpu->SyscallStackTop = syscallTop;
+            cpu->Ist1Top = ist1Top;
+            cpu->Ist2Top = ist2Top;
+            cpu->CpuId = cpuId;
+            cpu->ApicId = apicId;
+            cpu->ActiveCr3 = PageTables.Pml4Physical;
+        }
+
+        /// <summary>Loads per-core GDT, TSS, GS_BASE, KERNEL_GS_BASE, and SYSCALL MSRs on an Application Processor.</summary>
+        /// <param name="cpuId">Logical processor index assigned to this AP.</param>
+        internal static void ActivateAp(uint cpuId)
+        {
+            CpuLocalData* cpu = GetCpuSlot(cpuId);
+            DescriptorTables.LoadCoreGdtAndTss(GetGdtSlot(cpuId), GetTssSlot(cpuId), cpu->KernelRsp0, cpu->Ist1Top, cpu->Ist2Top);
+            LoadGsAndSyscallMsrs(cpu);
         }
     }
 }

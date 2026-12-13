@@ -145,6 +145,15 @@ namespace Basalt.Kernel.Arch.X86_64
             return true;
         }
 
+        /// <summary>Programs XCR0 on an Application Processor using the BSP-validated <see cref="Xcr0Mask"/>.</summary>
+        internal static void EnableCurrentCoreXsave()
+        {
+            if (Xcr0Mask != 0)
+            {
+                CpuNative.Xsetbv(0u, Xcr0Mask);
+            }
+        }
+
         /// <summary>Locates and validates the ACPI 2.0+ RSDP pointer inside the UEFI configuration table array.</summary>
         /// <param name="systemTable">Pointer to the UEFI system table.</param>
         /// <returns>True when a valid Revision 2+ RSDP is found.</returns>

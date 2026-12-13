@@ -32,26 +32,14 @@ namespace Basalt.Kernel.Platform
             CpuNative.WriteCr3(CpuNative.ReadCr3());
         }
 
-        /// <summary>Issues a TLB invalidation for a task active-CPU mask (local now, cross-core IPI hook ready for Stage 3A).</summary>
+        /// <summary>Issues a synchronous TLB invalidation across the local core and all remote cores in <paramref name="activeCpuMask"/>.</summary>
         /// <param name="activeCpuMask">Bitmask of logical CPUs currently holding this task's CR3.</param>
         /// <param name="vaddr">Virtual address invalidated when <paramref name="fullFlush"/> is false.</param>
         /// <param name="fullFlush">True to flush all non-global TLB entries for the target address space.</param>
         internal static void ShootdownTlb(ulong activeCpuMask, ulong vaddr, bool fullFlush)
         {
             TlbShootdownCount++;
-            if (fullFlush)
-            {
-                CpuNative.WriteCr3(CpuNative.ReadCr3());
-            }
-            else
-            {
-                CpuNative.Invlpg(vaddr);
-            }
-            ulong localBit = 1UL << (int)GetCurrentCpuId();
-            if ((activeCpuMask & ~localBit) != 0)
-            {
-                CpuNative.SpinPause();
-            }
+            TlbShootdown.Shootdown(activeCpuMask, vaddr, fullFlush);
         }
 
         /// <summary>Saves current RFLAGS and disables maskable interrupts on this processor.</summary>
@@ -77,12 +65,22 @@ namespace Basalt.Kernel.Platform
             return CpuNative.AtomicFetchAddU32(target, value);
         }
 
+        /// <summary>Atomically compares and exchanges a 32-bit unsigned integer.</summary>
+        /// <param name="target">Pointer to the 32-bit target.</param>
+        /// <param name="newValue">Replacement value.</param>
+        /// <param name="expected">Expected original value.</param>
+        /// <returns>Original 32-bit value observed.</returns>
+        internal static uint AtomicCompareExchangeU32(uint* target, uint newValue, uint expected)
+        {
+            return CpuNative.AtomicCompareExchangeU32(target, newValue, expected);
+        }
+
         /// <summary>Reads a 32-bit unsigned integer with acquire semantics on x86_64 TSO.</summary>
         /// <param name="target">Pointer to the 32-bit value.</param>
         /// <returns>The loaded value.</returns>
         internal static uint AtomicLoadAcquireU32(uint* target)
         {
-            return *(uint*)target;
+            return CpuNative.VolatileReadU32(target);
         }
 
         /// <summary>Writes a 32-bit unsigned integer with release semantics on x86_64 TSO.</summary>
@@ -90,7 +88,13 @@ namespace Basalt.Kernel.Platform
         /// <param name="value">Value to store.</param>
         internal static void AtomicStoreReleaseU32(uint* target, uint value)
         {
-            *(uint*)target = value;
+            CpuNative.VolatileWriteU32(target, value);
+        }
+
+        /// <summary>Services any pending cross-core TLB shootdown IPI targeting this core while spinning with IF=0.</summary>
+        internal static void PollIpiWhileSpinning()
+        {
+            TlbShootdown.ServicePendingIfTargeted();
         }
 
         /// <summary>Atomically sets bits in a 64-bit unsigned integer.</summary>

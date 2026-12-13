@@ -124,6 +124,21 @@ namespace Basalt.Kernel.Platform
             return Interlocked.Add(ref *target, value) - value;
         }
 
+        /// <summary>Atomically compares and exchanges a 32-bit unsigned integer.</summary>
+        /// <param name="target">Pointer to the 32-bit target.</param>
+        /// <param name="newValue">Replacement value.</param>
+        /// <param name="expected">Expected original value.</param>
+        /// <returns>Original 32-bit value observed.</returns>
+        internal static uint AtomicCompareExchangeU32(uint* target, uint newValue, uint expected)
+        {
+            return Interlocked.CompareExchange(ref *target, newValue, expected);
+        }
+
+        /// <summary>No-op IPI spin-wait poll hook in host tests.</summary>
+        internal static void PollIpiWhileSpinning()
+        {
+        }
+
         /// <summary>Reads a 32-bit unsigned integer with acquire semantics.</summary>
         /// <param name="target">Pointer to the 32-bit value.</param>
         /// <returns>The loaded value.</returns>

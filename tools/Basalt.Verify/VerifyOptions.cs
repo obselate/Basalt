@@ -58,7 +58,7 @@ namespace Basalt.Verify
                 }
             }
 
-            if (mode != "stage1" && mode != "stage2" && mode != "boot" && mode != "all")
+            if (mode != "stage1" && mode != "stage2" && mode != "stage3a" && mode != "boot" && mode != "all")
             {
                 options = null;
                 error = $"Unsupported verification mode: {mode}";

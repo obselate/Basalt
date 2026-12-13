@@ -28,6 +28,7 @@ namespace Basalt.Verify
             CheckNoPreprocessorConditionals(repoRoot, errors);
             CheckSmapAndLegacyHardwareBans(repoRoot, errors);
             CheckStage3Step0FoundationInvariants(repoRoot, errors);
+            CheckTicklessSchedulerInvariants(repoRoot, errors);
             CheckRing0VectorAndToolchainFlags(repoRoot, errors);
 
             if (errors.Count > 0)
@@ -35,7 +36,7 @@ namespace Basalt.Verify
                 throw new InvalidOperationException($"Engineering invariant audit failed ({errors.Count} issues):\n" + string.Join("\n", errors.Take(25)));
             }
 
-            Console.WriteLine("[VERIFY] Engineering invariant code audit ok (MEM-01, MEM-03, SMP-01, SMP-02, SCHED-02, SCHED-03, VER-01, VER-02)");
+            Console.WriteLine("[VERIFY] Engineering invariant code audit ok (MEM-01, MEM-03, SMP-01, SMP-02, SCHED-01, SCHED-02, SCHED-03, VER-01, VER-02)");
         }
 
         /// <summary>Enforces VER-02 requiring host tools to live in structured modular project folders rather than loose tools/*.cs scripts.</summary>
@@ -147,6 +148,35 @@ namespace Basalt.Verify
                     string rel = Path.GetRelativePath(repoRoot, file);
                     errors.Add($"[SCHED-02] {rel}: Ring-3 tasks must run with IF=1 (RFLAGS 0x202), not IF=0 (0x002)");
                 }
+            }
+        }
+
+        /// <summary>Enforces SCHED-01 tickless one-shot policy (no periodic Local APIC timer mode, disarm when &lt;= 1 runnable thread in boot mode).</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="errors">Error accumulator list.</param>
+        private static void CheckTicklessSchedulerInvariants(string repoRoot, List<string> errors)
+        {
+            string lapicFile = Path.Combine(repoRoot, "src", "Basalt.Kernel", "Arch", "x86_64", "LocalApic.cs");
+            if (!File.Exists(lapicFile))
+            {
+                errors.Add("[SCHED-01] Missing LocalApic.cs");
+            }
+            else
+            {
+                string lapicText = File.ReadAllText(lapicFile);
+                if (lapicText.Contains("1u << 17", StringComparison.Ordinal) ||
+                    lapicText.Contains("1 << 17", StringComparison.Ordinal) ||
+                    lapicText.Contains("0x20000", StringComparison.OrdinalIgnoreCase))
+                {
+                    errors.Add("[SCHED-01] LocalApic.cs must never program periodic LVT timer mode (bit 17)");
+                }
+            }
+
+            string policyFile = Path.Combine(repoRoot, "src", "Basalt.Kernel", "Sched", "TicklessPolicy.cs");
+            if (!File.Exists(policyFile) ||
+                !File.ReadAllText(policyFile).Contains("if (totalRunnableOnCore > 1u", StringComparison.Ordinal))
+            {
+                errors.Add("[SCHED-01] TicklessPolicy.cs must disarm quantum timers whenever totalRunnableOnCore <= 1 in boot mode");
             }
         }
 

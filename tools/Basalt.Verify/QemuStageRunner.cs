@@ -31,6 +31,7 @@ namespace Basalt.Verify
             {
                 "stage1" => $"mode=verify stage=1 seed={seedHex}",
                 "stage2" => $"mode=verify stage=2 seed={seedHex}",
+                "stage3a" => $"mode=verify stage=3 seed={seedHex}",
                 "boot" => $"mode=boot boot_smoke=1 seed={seedHex}",
                 _ => throw new InvalidOperationException($"Unsupported run mode {runMode}")
             };
@@ -86,6 +87,7 @@ namespace Basalt.Verify
                 "-monitor", "none",
                 "-no-reboot",
                 "-machine", "q35",
+                "-smp", "4",
                 "-m", "512M",
                 "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
                 "-drive", $"if=pflash,format=raw,file={ovmfVarsDst}",
@@ -223,15 +225,58 @@ namespace Basalt.Verify
                 {
                     throw new InvalidOperationException("Boot mode config telemetry mismatch");
                 }
+                AssertSmpBringUpEvents(events, runMode);
+                TelemetryEvent idle = TelemetryParser.RequirePass(events, "boot", "tickless_idle");
+                if (idle.GetUInt64("cpus") != 4 || idle.GetUInt64("timer_irqs") != 0)
+                {
+                    throw new InvalidOperationException("Boot mode tickless_idle expected 4 CPUs and 0 timer IRQs");
+                }
                 AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: true, expectVmosZero: true);
                 if (TelemetryParser.RequirePass(events, "boot", "ready").GetUInt64("smoke") != 1)
                 {
                     throw new InvalidOperationException("Boot mode ready event missing smoke=1");
                 }
-                if (TelemetryParser.Find(events, "stage2", "complete") != null)
+                if (TelemetryParser.Find(events, "stage2", "complete") != null ||
+                    TelemetryParser.Find(events, "stage3a", "complete") != null)
                 {
-                    throw new InvalidOperationException("Boot mode unexpectedly executed Stage 2");
+                    throw new InvalidOperationException("Boot mode unexpectedly executed verification stages");
                 }
+                return;
+            }
+
+            if (runMode == "stage3a")
+            {
+                if (cfg.GetString("mode") != "verify" || cfg.GetUInt64("stage_req") != 3 || cfg.GetUInt64("source") != 1)
+                {
+                    throw new InvalidOperationException("Stage 3A boot/config telemetry mismatch");
+                }
+                AssertSmpBringUpEvents(events, runMode);
+                TelemetryEvent tickless = TelemetryParser.RequirePass(events, "stage3a", "tickless_policy");
+                if (tickless.GetUInt64("idle_irqs") != 0 ||
+                    tickless.GetUInt64("sole_thread_irqs") != 0 ||
+                    tickless.GetUInt64("oneshot_irqs") != 1)
+                {
+                    throw new InvalidOperationException("Stage 3A tickless_policy telemetry mismatch");
+                }
+                TelemetryEvent avx = TelemetryParser.RequirePass(events, "stage3a", "preempt_avx2_smp");
+                if (avx.GetUInt64("cpus") != 4 ||
+                    avx.GetUInt64("threads") != 16 ||
+                    avx.GetUInt64("preemptions") < 24 ||
+                    avx.GetUInt64("leaked") != 0)
+                {
+                    throw new InvalidOperationException("Stage 3A preempt_avx2_smp telemetry mismatch");
+                }
+                AssertAuditEvent(TelemetryParser.RequirePass(events, "stage3a", "audit_live"), expectTasksZero: false, expectVmosZero: false);
+                TelemetryEvent tlb = TelemetryParser.RequirePass(events, "stage3a", "ipi_tlb_shootdown");
+                if (tlb.GetUInt64("remote_acks") != 3 ||
+                    tlb.GetUInt64("vec") != 14 ||
+                    tlb.GetUInt64("cr2") != 0x0000_0080_0060_0000UL ||
+                    tlb.GetUInt64("leaked") != 0)
+                {
+                    throw new InvalidOperationException("Stage 3A ipi_tlb_shootdown telemetry mismatch");
+                }
+                AssertAuditEvent(TelemetryParser.RequirePass(events, "stage3a", "audit"), expectTasksZero: true, expectVmosZero: true);
+                TelemetryParser.RequirePass(events, "stage3a", "complete");
                 return;
             }
 
@@ -239,6 +284,7 @@ namespace Basalt.Verify
             {
                 throw new InvalidOperationException("Stage 2 boot/config telemetry mismatch");
             }
+            AssertSmpBringUpEvents(events, runMode);
             if (TelemetryParser.RequirePass(events, "stage2", "alloc_2m").GetUInt64("leaked") != 0)
             {
                 throw new InvalidOperationException("Stage 2 2MiB alloc leaked frames");
@@ -278,6 +324,28 @@ namespace Basalt.Verify
             }
             AssertAuditEvent(TelemetryParser.RequirePass(events, "stage2", "audit"), expectTasksZero: true, expectVmosZero: true);
             TelemetryParser.RequirePass(events, "stage2", "complete");
+        }
+
+        /// <summary>Asserts ACPI MADT, Local APIC timer calibration, and 4-core SMP online events.</summary>
+        /// <param name="events">Parsed telemetry events.</param>
+        /// <param name="runMode">Mode label for error diagnostics.</param>
+        private static void AssertSmpBringUpEvents(List<TelemetryEvent> events, string runMode)
+        {
+            TelemetryEvent madt = TelemetryParser.RequirePass(events, "smp", "acpi_madt");
+            if (madt.GetUInt64("cpus") != 4 || madt.GetUInt64("lapic") == 0)
+            {
+                throw new InvalidOperationException($"Mode {runMode}: expected 4 MADT CPUs and non-zero LAPIC base");
+            }
+            TelemetryEvent lapic = TelemetryParser.RequirePass(events, "smp", "lapic_timer");
+            if (lapic.GetUInt64("tsc_hz") == 0)
+            {
+                throw new InvalidOperationException($"Mode {runMode}: expected calibrated non-zero TSC Hz");
+            }
+            TelemetryEvent smp = TelemetryParser.RequirePass(events, "smp", "smp_online");
+            if (smp.GetUInt64("online") != 4 || smp.GetUInt64("discovered") != 4 || smp.GetUInt64("cpu_frames") != 80)
+            {
+                throw new InvalidOperationException($"Mode {runMode}: expected 4/4 online SMP CPUs and 80 cpu_frames");
+            }
         }
 
         /// <summary>Validates exact zero-violation double-entry conservation invariants on an audit event.</summary>

@@ -19,6 +19,20 @@ AsmInByte:
     in al, dx
     ret
 
+.global AsmInDword
+AsmInDword:
+    mov dx, cx
+    in eax, dx
+    ret
+
+.global AsmRdtsc
+AsmRdtsc:
+    lfence
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    ret
+
 .global AsmCpuId
 AsmCpuId:
     push rbx
@@ -115,6 +129,39 @@ AsmRestoreIrqs:
 AsmAtomicFetchAddU32:
     mov eax, edx
     lock xadd dword ptr [rcx], eax
+    ret
+
+.global AsmAtomicCompareExchangeU32
+AsmAtomicCompareExchangeU32:
+    mov eax, r8d
+    lock cmpxchg dword ptr [rcx], edx
+    ret
+
+.global AsmVolatileReadU32
+AsmVolatileReadU32:
+    mov eax, dword ptr [rcx]
+    ret
+
+.global AsmVolatileWriteU32
+AsmVolatileWriteU32:
+    mov dword ptr [rcx], edx
+    ret
+
+.global AsmVolatileReadU64
+AsmVolatileReadU64:
+    mov rax, qword ptr [rcx]
+    ret
+
+.global AsmVolatileWriteU64
+AsmVolatileWriteU64:
+    mov qword ptr [rcx], rdx
+    ret
+
+.global AsmEnableIrqsAndHaltOnce
+AsmEnableIrqsAndHaltOnce:
+    sti
+    hlt
+    cli
     ret
 
 .global AsmAtomicOrU64
@@ -559,6 +606,245 @@ BasaltPeTestCodeStart:
     ud2
 BasaltPeTestCodeEnd:
 
+.p2align 4
+BasaltApTrampolineStart:
+.code16
+    cli
+    cld
+    mov ax, cs
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov sp, 0x0E00
+    movzx ebx, ax
+    shl ebx, 4
+    .byte 0x66
+    lgdt [0x0F00]
+    mov eax, cr0
+    or al, 1
+    mov cr0, eax
+    .byte 0x66
+    ljmp dword ptr [0x0F08]
+.p2align 3
+BasaltApTrampolinePm32:
+.code32
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov eax, cr4
+    or eax, 0x20
+    mov cr4, eax
+    mov eax, dword ptr [ebx + 0x0F40]
+    mov cr3, eax
+    mov ecx, 0xC0000080
+    rdmsr
+    or eax, 0x00000901
+    wrmsr
+    mov eax, cr0
+    and eax, 0x9FFFFFF3
+    or eax, 0x80000023
+    mov cr0, eax
+    ljmp fword ptr [ebx + 0x0F10]
+.p2align 3
+BasaltApTrampolineLm64:
+.code64
+    mov ebx, ebx
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    xor eax, eax
+    mov fs, ax
+    mov gs, ax
+    mov rax, qword ptr [rbx + 0x0F40]
+    mov cr3, rax
+    mov rsp, qword ptr [rbx + 0x0F48]
+    and rsp, -16
+    mov rax, qword ptr [rbx + 0x0F60]
+    mov cr4, rax
+    mov rax, qword ptr [rbx + 0x0F68]
+    test rax, rax
+    jz .Lap_skip_xsetbv
+    mov rdx, rax
+    shr rdx, 32
+    xor ecx, ecx
+    xsetbv
+.Lap_skip_xsetbv:
+    mov ecx, dword ptr [rbx + 0x0F58]
+    mov rdx, 0xFFFF800000000000
+    mov dword ptr [rbx + rdx + 0x0F5C], 1
+    mov rax, qword ptr [rbx + 0x0F50]
+    sub rsp, 32
+    call rax
+.Lap_tramp_halt:
+    cli
+    hlt
+    jmp .Lap_tramp_halt
+BasaltApTrampolineEnd:
+
+.p2align 4
+BasaltSmpAvx2CodeStart:
+    sub rsp, 136
+    mov rbp, rdi
+    mov rbx, rsi
+    mov r15, 0x00007FFFFFFF0000
+    mov rax, rbp
+    and rax, 0xFF
+    mov rdx, 0x0101010101010101
+    imul rax, rdx
+    mov rdx, 0x1020304050607080
+    add rax, rdx
+    mov r8, rax
+    mov rdx, 0x13579BDF2468ACE0
+    mov r9, rax
+    xor r9, rdx
+    mov rdx, 0x1111222233334444
+    mov r10, rax
+    add r10, rdx
+    mov rdx, 0xFEDCBA9876543210
+    mov r11, rax
+    xor r11, rdx
+    mov qword ptr [rsp + 0], r8
+    mov qword ptr [rsp + 8], r9
+    mov qword ptr [rsp + 16], r10
+    mov qword ptr [rsp + 24], r11
+    vmovdqu ymm0, ymmword ptr [rsp + 0]
+    mov qword ptr [rsp + 32], 0x101
+    mov qword ptr [rsp + 40], 0x203
+    mov qword ptr [rsp + 48], 0x405
+    mov qword ptr [rsp + 56], 0x807
+    vmovdqu ymm4, ymmword ptr [rsp + 32]
+    mov rdx, 0xA5A5A5A5A5A5A5A5
+    mov rcx, rax
+    xor rcx, rdx
+    mov qword ptr [rsp + 64], rcx
+    mov rdx, 0x5A5A5A5A5A5A5A5A
+    mov rcx, rax
+    xor rcx, rdx
+    mov qword ptr [rsp + 72], rcx
+    mov rdx, 0x3333333333333333
+    mov rcx, rax
+    add rcx, rdx
+    mov qword ptr [rsp + 80], rcx
+    mov rdx, 0x7777777777777777
+    mov rcx, rax
+    xor rcx, rdx
+    mov qword ptr [rsp + 88], rcx
+    vmovdqu ymm7, ymmword ptr [rsp + 64]
+    mov rdx, 0xDEADBEEFCAFEBABE
+    mov r13, rax
+    xor r13, rdx
+    mov rdx, 0x0F0E0D0C0B0A0908
+    mov r14, rax
+    add r14, rdx
+    xor r12d, r12d
+.Lavx_chunk:
+    mov ecx, 4096
+.Lavx_inner:
+    vpaddq ymm0, ymm0, ymm4
+    add r8, 0x101
+    add r9, 0x203
+    add r10, 0x405
+    add r11, 0x807
+    dec ecx
+    jnz .Lavx_inner
+    vmovdqu ymmword ptr [rsp + 0], ymm0
+    cmp qword ptr [rsp + 0], r8
+    jne .Lavx_fail
+    cmp qword ptr [rsp + 8], r9
+    jne .Lavx_fail
+    cmp qword ptr [rsp + 16], r10
+    jne .Lavx_fail
+    cmp qword ptr [rsp + 24], r11
+    jne .Lavx_fail
+    vmovdqu ymmword ptr [rsp + 96], ymm7
+    mov rax, qword ptr [rsp + 64]
+    cmp rax, qword ptr [rsp + 96]
+    jne .Lavx_fail
+    mov rax, qword ptr [rsp + 72]
+    cmp rax, qword ptr [rsp + 104]
+    jne .Lavx_fail
+    mov rax, qword ptr [rsp + 80]
+    cmp rax, qword ptr [rsp + 112]
+    jne .Lavx_fail
+    mov rax, qword ptr [rsp + 88]
+    cmp rax, qword ptr [rsp + 120]
+    jne .Lavx_fail
+    mov rax, rbp
+    and rax, 0xFF
+    mov rdx, 0x0101010101010101
+    imul rax, rdx
+    mov rdx, 0x1020304050607080
+    add rax, rdx
+    mov rdx, 0xDEADBEEFCAFEBABE
+    mov rcx, rax
+    xor rcx, rdx
+    cmp r13, rcx
+    jne .Lavx_fail
+    mov rdx, 0x0F0E0D0C0B0A0908
+    mov rcx, rax
+    add rcx, rdx
+    cmp r14, rcx
+    jne .Lavx_fail
+    inc r12
+    test ebp, 0x80000000
+    jnz .Lavx_sole_check
+    cmp r12, 16
+    jb .Lavx_chunk
+    cmp dword ptr [rbx + 0], 0
+    je .Lavx_chunk
+    mov eax, ebp
+    and eax, 0x1F
+    mov byte ptr [rbx + 64 + rax], 1
+    lock inc dword ptr [rbx + 4]
+.Lavx_done_yield:
+    mov rax, 8
+    call r15
+    jmp .Lavx_done_yield
+.Lavx_sole_check:
+    cmp r12, 64
+    jb .Lavx_chunk
+    mov dword ptr [rbx + 8], 1
+.Lavx_sole_yield:
+    mov rax, 8
+    call r15
+    jmp .Lavx_sole_yield
+.Lavx_fail:
+    ud2
+BasaltSmpAvx2CodeEnd:
+
+.p2align 4
+BasaltSmpTlbCodeStart:
+    mov r15, 0x00007FFFFFFF0000
+    mov r12, 0x0000008000600000
+    mov r13, rdi
+    mov r14, rsi
+    mov rax, qword ptr [r12]
+    mov rdx, 0xBA5A173ACAFEBEEF
+    cmp rax, rdx
+    jne .Ltlb_fail
+    lock inc dword ptr [r14 + 0]
+.Ltlb_wait_revoke:
+    pause
+    cmp dword ptr [r14 + 4], 0
+    je .Ltlb_wait_revoke
+    test r13, r13
+    jz .Ltlb_fault_worker
+    lock inc dword ptr [r14 + 8]
+.Ltlb_sibling_park:
+    mov rax, 8
+    call r15
+    jmp .Ltlb_sibling_park
+.Ltlb_fault_worker:
+    pause
+    cmp dword ptr [r14 + 12], 0
+    je .Ltlb_fault_worker
+    mov rax, qword ptr [r12]
+.Ltlb_fail:
+    ud2
+BasaltSmpTlbCodeEnd:
+
 .global AsmGetTaskAPayloadStart
 AsmGetTaskAPayloadStart:
     lea rax, [rip + BasaltTaskAPayloadStart]
@@ -604,6 +890,50 @@ AsmGetPeTestCodeStart:
 .global AsmGetPeTestCodeEnd
 AsmGetPeTestCodeEnd:
     lea rax, [rip + BasaltPeTestCodeEnd]
+    ret
+
+.global AsmGetApTrampolineStart
+AsmGetApTrampolineStart:
+    lea rax, [rip + BasaltApTrampolineStart]
+    ret
+
+.global AsmGetApTrampolineEnd
+AsmGetApTrampolineEnd:
+    lea rax, [rip + BasaltApTrampolineEnd]
+    ret
+
+.global AsmGetApTrampolinePm32Offset
+AsmGetApTrampolinePm32Offset:
+    lea rax, [rip + BasaltApTrampolinePm32]
+    lea rdx, [rip + BasaltApTrampolineStart]
+    sub rax, rdx
+    ret
+
+.global AsmGetApTrampolineLm64Offset
+AsmGetApTrampolineLm64Offset:
+    lea rax, [rip + BasaltApTrampolineLm64]
+    lea rdx, [rip + BasaltApTrampolineStart]
+    sub rax, rdx
+    ret
+
+.global AsmGetSmpAvx2CodeStart
+AsmGetSmpAvx2CodeStart:
+    lea rax, [rip + BasaltSmpAvx2CodeStart]
+    ret
+
+.global AsmGetSmpAvx2CodeEnd
+AsmGetSmpAvx2CodeEnd:
+    lea rax, [rip + BasaltSmpAvx2CodeEnd]
+    ret
+
+.global AsmGetSmpTlbCodeStart
+AsmGetSmpTlbCodeStart:
+    lea rax, [rip + BasaltSmpTlbCodeStart]
+    ret
+
+.global AsmGetSmpTlbCodeEnd
+AsmGetSmpTlbCodeEnd:
+    lea rax, [rip + BasaltSmpTlbCodeEnd]
     ret
 
 .global AsmQemuExit

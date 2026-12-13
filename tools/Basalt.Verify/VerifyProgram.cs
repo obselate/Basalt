@@ -47,7 +47,7 @@ namespace Basalt.Verify
                 PeImageAudit.VerifyPe32PlusWxAndSize(bootEfi, PeImageAudit.MaxEfiBytes);
 
                 string[] modesToRun = options.Mode == "all"
-                    ? ["stage1", "stage2", "boot"]
+                    ? ["stage1", "stage2", "stage3a", "boot"]
                     : [options.Mode];
 
                 foreach (string runMode in modesToRun)

@@ -36,7 +36,10 @@ namespace Basalt.Kernel.Tasks
         KilledOnFault = 1,
 
         /// <summary>Thread triggered a Ring-3 CPU exception with FreezeOnFault set and was suspended.</summary>
-        FrozenOnFault = 2
+        FrozenOnFault = 2,
+
+        /// <summary>Thread was preempted asynchronously by a Local APIC timer or reschedule interrupt.</summary>
+        Preempted = 3
     }
 
     /// <summary>Stores full preemptive TrapFrame, XSAVEOPT buffer address, and guard-paged user stack metadata for one thread.</summary>
@@ -52,8 +55,8 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Current execution state of the thread.</summary>
         internal ThreadState State;
 
-        /// <summary>Reserved alignment field.</summary>
-        internal uint Reserved;
+        /// <summary>When non-zero, a voluntary Call 8 yield parks the thread in Exited state instead of re-enqueuing.</summary>
+        internal uint ParkOnYield;
 
         /// <summary>Physical address of this thread's 4 KiB 64-byte-aligned XSAVE/XSAVEOPT state buffer.</summary>
         internal ulong XsaveAreaPhys;
@@ -124,6 +127,33 @@ namespace Basalt.Kernel.Tasks
             fixed (ThreadTableStorage* storage = &_threads)
             {
                 return ((ThreadControlBlock*)storage->Bytes) + index;
+            }
+        }
+
+        /// <summary>Looks up an active thread control block by its one-based thread identifier.</summary>
+        /// <param name="threadId">One-based thread identifier.</param>
+        /// <returns>Pointer to the matching <see cref="ThreadControlBlock"/>, or null if invalid or free.</returns>
+        internal static ThreadControlBlock* GetThreadById(uint threadId)
+        {
+            if (threadId == 0 || threadId > MaxThreads)
+            {
+                return null;
+            }
+            ThreadControlBlock* th = GetThreadSlot((int)(threadId - 1u));
+            return th->ThreadId == threadId && th->State != ThreadState.Free ? th : null;
+        }
+
+        /// <summary>Purges every thread belonging to <paramref name="taskId"/> from all per-CPU scheduler runqueues.</summary>
+        /// <param name="taskId">One-based owning task identifier.</param>
+        internal static void PurgeTaskThreadsFromQueuesLocked(uint taskId)
+        {
+            for (int i = 0; i < MaxThreads; i++)
+            {
+                ThreadControlBlock* th = GetThreadSlot(i);
+                if (th->State != ThreadState.Free && th->OwnerTaskId == taskId)
+                {
+                    Basalt.Kernel.Sched.TicklessPolicy.RemoveThreadEverywhere(th->ThreadId);
+                }
             }
         }
 
@@ -336,6 +366,49 @@ namespace Basalt.Kernel.Tasks
             cpu->ActiveCr3 = PageTables.Pml4Physical;
 
             return (ThreadRunOutcome)outcome;
+        }
+
+        /// <summary>Preempts the currently running Ring-3 thread from a Local APIC timer or reschedule ISR, preserving XSAVEOPT and TrapFrame state.</summary>
+        /// <param name="frame">Pointer to the full 22-qword hardware <see cref="TrapFrame"/> pushed by boot_trap.S.</param>
+        internal static void PreemptFromInterrupt(TrapFrame* frame)
+        {
+            CpuLocalData* cpu = CpuLocal.Current();
+            ThreadControlBlock* thread = (ThreadControlBlock*)cpu->CurrentThread;
+            TaskControlBlock* task = (TaskControlBlock*)cpu->CurrentTask;
+            if (thread == null || task == null)
+            {
+                return;
+            }
+
+            SaveThreadXsave(thread);
+            thread->Context = *frame;
+
+            ulong cpuBit = 1UL << (int)cpu->CpuId;
+            KernelPlatform.AtomicAndU64(&task->ActiveCpuMask, ~cpuBit);
+            cpu->CurrentThread = 0;
+            cpu->CurrentTask = 0;
+            cpu->ActiveCr3 = PageTables.Pml4Physical;
+            cpu->PreemptCount++;
+
+            if (task->State == TaskState.Killed)
+            {
+                thread->State = ThreadState.Exited;
+                CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.KilledOnFault, PageTables.Pml4Physical);
+                return;
+            }
+            if (task->State == TaskState.Frozen)
+            {
+                thread->State = ThreadState.Frozen;
+                CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.FrozenOnFault, PageTables.Pml4Physical);
+                return;
+            }
+
+            thread->State = ThreadState.Ready;
+            if (task->ActiveCpuMask == 0 && task->State == TaskState.Running)
+            {
+                task->State = TaskState.Ready;
+            }
+            CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Preempted, PageTables.Pml4Physical);
         }
 
         /// <summary>Handles a synchronous Ring-3 CPU exception (vector &lt; 32) by freezing or killing the faulting task.</summary>
