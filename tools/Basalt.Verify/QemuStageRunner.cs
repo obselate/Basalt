@@ -1,0 +1,289 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+
+namespace Basalt.Verify
+{
+    /// <summary>Repacks BOOT.CFG, boots headless QEMU with OVMF, and validates @EVENT and KernelAudit invariants per mode.</summary>
+    internal static class QemuStageRunner
+    {
+        /// <summary>Executes one verification mode (stage1, stage2, or boot) against the immutable BOOTX64.EFI binary.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="imageBuilderDll">Compiled Basalt.ImageBuilder.dll path.</param>
+        /// <param name="bootEfi">Immutable BOOTX64.EFI path.</param>
+        /// <param name="runMode">Target mode (stage1, stage2, or boot).</param>
+        /// <param name="seedHex">Hexadecimal 64-bit seed string.</param>
+        /// <param name="expectedSha256">Expected immutable SHA-256 digest of BOOTX64.EFI.</param>
+        internal static void RunMode(
+            string repoRoot,
+            string imageBuilderDll,
+            string bootEfi,
+            string runMode,
+            string seedHex,
+            string expectedSha256)
+        {
+            string bootCfg = runMode switch
+            {
+                "stage1" => $"mode=verify stage=1 seed={seedHex}",
+                "stage2" => $"mode=verify stage=2 seed={seedHex}",
+                "boot" => $"mode=boot boot_smoke=1 seed={seedHex}",
+                _ => throw new InvalidOperationException($"Unsupported run mode {runMode}")
+            };
+
+            ProcessRunner.RunChecked("dotnet", [
+                imageBuilderDll,
+                "--repack-cfg-only",
+                "--boot-cfg", bootCfg
+            ], repoRoot);
+
+            if (!string.Equals(ProcessRunner.ComputeSha256(bootEfi), expectedSha256, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("Repack modified BOOTX64.EFI unexpectedly");
+            }
+
+            string serialOutput = LaunchQemuAndReadSerial(repoRoot, runMode);
+            List<TelemetryEvent> events = TelemetryParser.Parse(serialOutput);
+            AssertCommonStage1Events(events, runMode);
+            AssertModeSpecificEvents(events, runMode);
+
+            Console.WriteLine($"[VERIFY] QEMU mode={runMode} ok ({events.Count} @EVENT records verified, exit=33)");
+        }
+
+        /// <summary>Launches headless QEMU with OVMF, enforces the 20s timeout and exit code 33, and returns the serial log.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="runMode">Mode label for log file naming.</param>
+        /// <returns>Complete captured COM1 serial output.</returns>
+        private static string LaunchQemuAndReadSerial(string repoRoot, string runMode)
+        {
+            string espImg = Path.Combine(repoRoot, "artifacts", "basalt-esp.img");
+            string ovmfCode = "/usr/share/edk2/x64/OVMF_CODE.4m.fd";
+            string ovmfVarsSrc = "/usr/share/edk2/x64/OVMF_VARS.4m.fd";
+            string ovmfVarsDst = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.4m.fd");
+            string serialLog = Path.Combine(repoRoot, "artifacts", $"serial-{runMode}.log");
+
+            if (!File.Exists(ovmfCode) || !File.Exists(ovmfVarsSrc))
+            {
+                throw new InvalidOperationException("Missing OVMF firmware files under /usr/share/edk2/x64");
+            }
+
+            File.Copy(ovmfVarsSrc, ovmfVarsDst, overwrite: true);
+            if (File.Exists(serialLog))
+            {
+                File.Delete(serialLog);
+            }
+
+            bool useKvm = ProcessRunner.CanAccessKvm();
+            var qemuArgs = new List<string>
+            {
+                "-nodefaults",
+                "-display", "none",
+                "-vga", "std",
+                "-monitor", "none",
+                "-no-reboot",
+                "-machine", "q35",
+                "-m", "512M",
+                "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
+                "-drive", $"if=pflash,format=raw,file={ovmfVarsDst}",
+                "-drive", $"if=none,id=esp,format=raw,file={espImg}",
+                "-device", "ide-hd,drive=esp,bootindex=1",
+                "-serial", $"file:{serialLog}",
+                "-boot", "strict=on",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"
+            };
+
+            if (useKvm)
+            {
+                qemuArgs.AddRange(["-accel", "kvm", "-cpu", "host,+x2apic,+tsc-deadline"]);
+            }
+            else
+            {
+                qemuArgs.AddRange(["-accel", "tcg", "-cpu", "max"]);
+            }
+
+            Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) for mode={runMode}...");
+            var psi = new ProcessStartInfo("qemu-system-x86_64")
+            {
+                WorkingDirectory = repoRoot,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            foreach (string a in qemuArgs)
+            {
+                psi.ArgumentList.Add(a);
+            }
+
+            using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start qemu-system-x86_64");
+            var stderrBuf = new StringBuilder();
+            proc.OutputDataReceived += (_, _) => { };
+            proc.ErrorDataReceived += (_, e) => { if (e.Data is not null) stderrBuf.AppendLine(e.Data); };
+            proc.BeginOutputReadLine();
+            proc.BeginErrorReadLine();
+
+            if (!proc.WaitForExit(20000))
+            {
+                proc.Kill(entireProcessTree: true);
+                if (File.Exists(serialLog))
+                {
+                    Console.Error.WriteLine(File.ReadAllText(serialLog));
+                }
+                Console.Error.WriteLine(stderrBuf.ToString());
+                throw new InvalidOperationException($"QEMU {runMode} timed out after 20s");
+            }
+
+            proc.WaitForExit();
+            string serialOutput = File.Exists(serialLog) ? File.ReadAllText(serialLog) : string.Empty;
+            if (stderrBuf.Length > 0)
+            {
+                Console.Error.WriteLine(stderrBuf.ToString());
+            }
+
+            if (proc.ExitCode != 33)
+            {
+                Console.Error.WriteLine(serialOutput);
+                throw new InvalidOperationException($"QEMU {runMode} expected exit code 33, got {proc.ExitCode}");
+            }
+
+            return serialOutput;
+        }
+
+        /// <summary>Asserts all mandatory Stage 1 telemetry events and double-entry audit invariants.</summary>
+        /// <param name="events">Parsed telemetry events.</param>
+        /// <param name="runMode">Mode label for error diagnostics.</param>
+        private static void AssertCommonStage1Events(List<TelemetryEvent> events, string runMode)
+        {
+            TelemetryParser.RequirePass(events, "stage1", "cpuid_floor");
+            TelemetryParser.RequirePass(events, "stage1", "acpi_rsdp");
+            TelemetryParser.RequirePass(events, "stage1", "exit_boot_services");
+            if (TelemetryParser.RequirePass(events, "stage1", "descriptor_tables").GetUInt64("idt_gates") != 256)
+            {
+                throw new InvalidOperationException($"Mode {runMode}: expected 256 IDT gates");
+            }
+            if (TelemetryParser.RequirePass(events, "stage1", "phys_alloc").GetUInt64("free") < 1024)
+            {
+                throw new InvalidOperationException($"Mode {runMode}: physical allocator free frames < 1024");
+            }
+            TelemetryEvent wx = TelemetryParser.RequirePass(events, "stage1", "pml4_wx");
+            if (wx.GetUInt64("rwx") != 0 || wx.GetUInt64("leaves") == 0)
+            {
+                throw new InvalidOperationException($"Mode {runMode}: PML4 W^X telemetry invalid");
+            }
+            if (TelemetryParser.RequirePass(events, "stage1", "selftest_pf").GetUInt64("vec") != 14)
+            {
+                throw new InvalidOperationException($"Mode {runMode}: self-test #PF vec != 14");
+            }
+            if (TelemetryParser.RequirePass(events, "stage1", "selftest_gp").GetUInt64("vec") != 13)
+            {
+                throw new InvalidOperationException($"Mode {runMode}: self-test #GP vec != 13");
+            }
+            AssertAuditEvent(TelemetryParser.RequirePass(events, "stage1", "audit"), expectTasksZero: true, expectVmosZero: true);
+            TelemetryParser.RequirePass(events, "stage1", "complete");
+        }
+
+        /// <summary>Asserts mode-specific config, proof, and audit telemetry records for stage1, stage2, or boot.</summary>
+        /// <param name="events">Parsed telemetry events.</param>
+        /// <param name="runMode">Mode identifier.</param>
+        private static void AssertModeSpecificEvents(List<TelemetryEvent> events, string runMode)
+        {
+            TelemetryEvent cfg = TelemetryParser.RequirePass(events, "boot", "config");
+            if (runMode == "stage1")
+            {
+                if (cfg.GetString("mode") != "verify" || cfg.GetUInt64("stage_req") != 1 || cfg.GetUInt64("source") != 1)
+                {
+                    throw new InvalidOperationException("Stage 1 boot/config telemetry mismatch");
+                }
+                if (TelemetryParser.Find(events, "stage2", "complete") != null)
+                {
+                    throw new InvalidOperationException("Stage 1 mode unexpectedly executed Stage 2");
+                }
+                return;
+            }
+
+            if (runMode == "boot")
+            {
+                if (cfg.GetString("mode") != "boot" || cfg.GetUInt64("smoke") != 1 || cfg.GetUInt64("source") != 1)
+                {
+                    throw new InvalidOperationException("Boot mode config telemetry mismatch");
+                }
+                AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: true, expectVmosZero: true);
+                if (TelemetryParser.RequirePass(events, "boot", "ready").GetUInt64("smoke") != 1)
+                {
+                    throw new InvalidOperationException("Boot mode ready event missing smoke=1");
+                }
+                if (TelemetryParser.Find(events, "stage2", "complete") != null)
+                {
+                    throw new InvalidOperationException("Boot mode unexpectedly executed Stage 2");
+                }
+                return;
+            }
+
+            if (cfg.GetString("mode") != "verify" || cfg.GetUInt64("stage_req") != 2 || cfg.GetUInt64("source") != 1)
+            {
+                throw new InvalidOperationException("Stage 2 boot/config telemetry mismatch");
+            }
+            if (TelemetryParser.RequirePass(events, "stage2", "alloc_2m").GetUInt64("leaked") != 0)
+            {
+                throw new InvalidOperationException("Stage 2 2MiB alloc leaked frames");
+            }
+            TelemetryParser.RequirePass(events, "stage2", "task_a_phase1");
+            if (TelemetryParser.RequirePass(events, "stage2", "task_b1_ro_pf").GetUInt64("vec") != 14)
+            {
+                throw new InvalidOperationException("Task B1 expected vec=14");
+            }
+            if (TelemetryParser.RequirePass(events, "stage2", "task_b2_revoke_pf").GetUInt64("vec") != 14)
+            {
+                throw new InvalidOperationException("Task B2 expected vec=14");
+            }
+            if (TelemetryParser.RequirePass(events, "stage2", "task_b3_freeze").GetUInt64("token") == 0)
+            {
+                throw new InvalidOperationException("Task B3 expected non-zero freeze token");
+            }
+            AssertAuditEvent(TelemetryParser.RequirePass(events, "stage2", "audit_live"), expectTasksZero: false, expectVmosZero: false);
+            if (TelemetryParser.RequirePass(events, "stage2", "teardown").GetUInt64("leaked") != 0)
+            {
+                throw new InvalidOperationException("Stage 2 teardown leaked frames");
+            }
+            TelemetryEvent fuzz = TelemetryParser.RequirePass(events, "stage2", "seed_fuzz");
+            if (fuzz.GetUInt64("ops") != 128 || fuzz.GetUInt64("leaked") != 0)
+            {
+                throw new InvalidOperationException("Stage 2 seeded fuzz telemetry mismatch");
+            }
+            AssertAuditEvent(TelemetryParser.RequirePass(events, "stage2", "audit"), expectTasksZero: true, expectVmosZero: true);
+            TelemetryParser.RequirePass(events, "stage2", "complete");
+        }
+
+        /// <summary>Validates exact zero-violation double-entry conservation invariants on an audit event.</summary>
+        /// <param name="ev">Parsed audit telemetry event.</param>
+        /// <param name="expectTasksZero">True when all task frames must equal zero.</param>
+        /// <param name="expectVmosZero">True when all VMO frames must equal zero.</param>
+        private static void AssertAuditEvent(TelemetryEvent ev, bool expectTasksZero, bool expectVmosZero)
+        {
+            ulong total = ev.GetUInt64("total");
+            ulong free = ev.GetUInt64("free");
+            ulong popcount = ev.GetUInt64("popcount");
+            ulong ktables = ev.GetUInt64("ktables");
+            ulong tasks = ev.GetUInt64("tasks");
+            ulong vmos = ev.GetUInt64("vmos");
+            ulong rwx = ev.GetUInt64("rwx");
+            ulong sup = ev.GetUInt64("sup");
+            ulong handles = ev.GetUInt64("handles");
+            ulong delta = ev.GetUInt64("delta");
+
+            if (free != popcount || delta != 0 || rwx != 0 || sup != 0 || handles != 0 ||
+                (free + ktables + tasks + vmos) != total)
+            {
+                throw new InvalidOperationException($"Audit failed on {ev.Stage}/{ev.Gate}: total={total} free={free} pop={popcount} ktables={ktables} tasks={tasks} vmos={vmos} rwx={rwx} sup={sup} handles={handles} delta={delta}");
+            }
+            if (expectTasksZero && tasks != 0)
+            {
+                throw new InvalidOperationException($"Audit {ev.Stage}/{ev.Gate} expected tasks=0, got {tasks}");
+            }
+            if (expectVmosZero && vmos != 0)
+            {
+                throw new InvalidOperationException($"Audit {ev.Stage}/{ev.Gate} expected vmos=0, got {vmos}");
+            }
+        }
+    }
+}
