@@ -86,10 +86,97 @@ AsmReadRsp:
     mov rax, rsp
     ret
 
+.global AsmGetCurrentRip
+AsmGetCurrentRip:
+    mov rax, qword ptr [rsp]
+    ret
+
 .global AsmInvlpg
 AsmInvlpg:
     invlpg [rcx]
     ret
+
+.global AsmSaveAndDisableIrqs
+AsmSaveAndDisableIrqs:
+    pushfq
+    pop rax
+    cli
+    ret
+
+.global AsmRestoreIrqs
+AsmRestoreIrqs:
+    test rcx, 0x200
+    jz .Lrestore_irq_done
+    sti
+.Lrestore_irq_done:
+    ret
+
+.global AsmAtomicFetchAddU32
+AsmAtomicFetchAddU32:
+    mov eax, edx
+    lock xadd dword ptr [rcx], eax
+    ret
+
+.global AsmAtomicOrU64
+AsmAtomicOrU64:
+    lock or qword ptr [rcx], rdx
+    ret
+
+.global AsmAtomicAndU64
+AsmAtomicAndU64:
+    lock and qword ptr [rcx], rdx
+    ret
+
+.global AsmSpinPause
+AsmSpinPause:
+    pause
+    ret
+
+.global AsmTzcnt64
+AsmTzcnt64:
+    tzcnt rax, rcx
+    ret
+
+.global AsmXsetbv
+AsmXsetbv:
+    mov eax, edx
+    shr rdx, 32
+    xsetbv
+    ret
+
+.global AsmXsave
+AsmXsave:
+    mov eax, 0xFFFFFFFF
+    mov edx, 0xFFFFFFFF
+    xsave64 [rcx]
+    ret
+
+.global AsmXsaveOpt
+AsmXsaveOpt:
+    mov eax, 0xFFFFFFFF
+    mov edx, 0xFFFFFFFF
+    xsaveopt64 [rcx]
+    ret
+
+.global AsmXrstor
+AsmXrstor:
+    mov eax, 0xFFFFFFFF
+    mov edx, 0xFFFFFFFF
+    xrstor64 [rcx]
+    ret
+
+.global AsmGetCurrentCpuLocal
+AsmGetCurrentCpuLocal:
+    mov rax, qword ptr gs:[0]
+    ret
+
+.global AsmJumpToHigherHalf
+AsmJumpToHigherHalf:
+    mov rsp, rcx
+    and rsp, -16
+    sub rsp, 32
+    call rdx
+    ud2
 
 .global AsmLoadGdtAndSegments
 AsmLoadGdtAndSegments:
@@ -146,11 +233,6 @@ AsmGetGpResumeRip:
     lea rax, [rip + basalt_gp_resume]
     ret
 
-.global AsmSetSyscallStackTop
-AsmSetSyscallStackTop:
-    mov qword ptr [rip + BasaltSyscallStackTop], rcx
-    ret
-
 .global AsmGetSyscallEntryAddr
 AsmGetSyscallEntryAddr:
     lea rax, [rip + AsmSyscallEntry]
@@ -166,8 +248,8 @@ AsmGetCapTrampolineEnd:
     lea rax, [rip + BasaltCapTrampolineEnd]
     ret
 
-.global AsmEnterRing3
-AsmEnterRing3:
+.global AsmDispatchThread
+AsmDispatchThread:
     push rbx
     push rbp
     push rdi
@@ -176,29 +258,37 @@ AsmEnterRing3:
     push r13
     push r14
     push r15
-    mov qword ptr [rip + BasaltKernelRunnerRsp], rsp
+    mov qword ptr gs:[0x30], rsp
     mov rax, rcx
     mov cr3, rdx
-    push 0x1B
-    push qword ptr [rax + 0x08]
-    push qword ptr [rax + 0x10]
-    push 0x23
-    push qword ptr [rax + 0x00]
-    mov rdi, qword ptr [rax + 0x18]
-    mov rsi, qword ptr [rax + 0x20]
-    mov rbx, qword ptr [rax + 0x28]
-    mov rbp, qword ptr [rax + 0x30]
-    mov r12, qword ptr [rax + 0x38]
-    mov r13, qword ptr [rax + 0x40]
-    mov r14, qword ptr [rax + 0x48]
-    mov r15, qword ptr [rax + 0x50]
-    xor eax, eax
+    mov rsp, qword ptr gs:[0x08]
+    push qword ptr [rax + 0xA8]
+    push qword ptr [rax + 0xA0]
+    push qword ptr [rax + 0x98]
+    push qword ptr [rax + 0x90]
+    push qword ptr [rax + 0x88]
+    mov rcx, qword ptr [rax + 0x08]
+    mov rdx, qword ptr [rax + 0x10]
+    mov rbx, qword ptr [rax + 0x18]
+    mov rbp, qword ptr [rax + 0x20]
+    mov rsi, qword ptr [rax + 0x28]
+    mov rdi, qword ptr [rax + 0x30]
+    mov r8,  qword ptr [rax + 0x38]
+    mov r9,  qword ptr [rax + 0x40]
+    mov r10, qword ptr [rax + 0x48]
+    mov r11, qword ptr [rax + 0x50]
+    mov r12, qword ptr [rax + 0x58]
+    mov r13, qword ptr [rax + 0x60]
+    mov r14, qword ptr [rax + 0x68]
+    mov r15, qword ptr [rax + 0x70]
+    mov rax, qword ptr [rax + 0x00]
+    swapgs
     iretq
 
-.global AsmReturnToKernelRunner
-AsmReturnToKernelRunner:
+.global AsmReturnToCpuScheduler
+AsmReturnToCpuScheduler:
     mov cr3, rdx
-    mov rsp, qword ptr [rip + BasaltKernelRunnerRsp]
+    mov rsp, qword ptr gs:[0x30]
     mov eax, ecx
     pop r15
     pop r14
@@ -211,8 +301,9 @@ AsmReturnToKernelRunner:
     ret
 
 AsmSyscallEntry:
-    mov qword ptr [rip + BasaltScratchUserRsp], rsp
-    mov rsp, qword ptr [rip + BasaltSyscallStackTop]
+    swapgs
+    mov qword ptr gs:[0x18], rsp
+    mov rsp, qword ptr gs:[0x10]
     sub rsp, 160
     mov qword ptr [rsp + 0x00], rax
     mov qword ptr [rsp + 0x08], rdi
@@ -223,7 +314,7 @@ AsmSyscallEntry:
     mov qword ptr [rsp + 0x30], r9
     mov qword ptr [rsp + 0x38], rcx
     mov qword ptr [rsp + 0x40], r11
-    mov rax, qword ptr [rip + BasaltScratchUserRsp]
+    mov rax, qword ptr gs:[0x18]
     mov qword ptr [rsp + 0x48], rax
     mov qword ptr [rsp + 0x50], rbx
     mov qword ptr [rsp + 0x58], rbp
@@ -251,8 +342,27 @@ AsmSyscallEntry:
     mov r8,  qword ptr [rsp + 0x90]
     mov rcx, qword ptr [rsp + 0x38]
     mov r11, qword ptr [rsp + 0x40]
+    mov r9, rcx
+    shr r9, 47
+    test r9, r9
+    jnz .Lsyscall_iret_return
+    mov r9, qword ptr [rsp + 0x48]
+    shr r9, 47
+    test r9, r9
+    jnz .Lsyscall_iret_return
     mov rsp, qword ptr [rsp + 0x48]
+    swapgs
     sysretq
+.Lsyscall_iret_return:
+    mov r10, qword ptr [rsp + 0x48]
+    mov rsp, qword ptr gs:[0x08]
+    push 0x1B
+    push r10
+    push r11
+    push 0x23
+    push rcx
+    swapgs
+    iretq
 
 BasaltCapTrampolineStart:
     syscall
@@ -405,6 +515,50 @@ BasaltTaskBRevokeFaultInstr:
     ud2
 BasaltTaskBRevokePayloadEnd:
 
+BasaltPeTestCodeStart:
+    mov r15, 0x00007FFFFFFF0000
+    mov r12, rdi
+    mov r13, rsi
+    mov rax, 0x0000000140002000
+    mov rdx, qword ptr [rax]
+    mov r8, 0x5445535450453332
+    cmp rdx, r8
+    jne .Lpe_test_ud2
+    inc rdx
+    mov rax, 0x0000000140003000
+    mov qword ptr [rax], rdx
+    mov rax, 0x0000000140004000
+    cmp qword ptr [rax], 0
+    jne .Lpe_test_ud2
+    mov rax, 0x1122334455667788
+    movq xmm3, rax
+    mov rax, 8
+    call r15
+    movq rcx, xmm3
+    mov rax, 0x1122334455667788
+    cmp rcx, rax
+    jne .Lpe_test_ud2
+    mov rax, 0x0000000140003008
+    mov qword ptr [rax], 1
+    mov rax, 8
+    call r15
+    cmp r12, 1
+    je .Lpe_null_fault
+    cmp r12, 2
+    je .Lpe_stack_guard_fault
+    mov rax, 8
+    call r15
+.Lpe_null_fault:
+    xor eax, eax
+    mov rax, qword ptr [rax]
+    ud2
+.Lpe_stack_guard_fault:
+    mov rax, qword ptr [r13]
+    ud2
+.Lpe_test_ud2:
+    ud2
+BasaltPeTestCodeEnd:
+
 .global AsmGetTaskAPayloadStart
 AsmGetTaskAPayloadStart:
     lea rax, [rip + BasaltTaskAPayloadStart]
@@ -440,6 +594,16 @@ AsmGetTaskBRevokeFaultOffset:
     lea rax, [rip + BasaltTaskBRevokeFaultInstr]
     lea rdx, [rip + BasaltTaskBRevokePayloadStart]
     sub rax, rdx
+    ret
+
+.global AsmGetPeTestCodeStart
+AsmGetPeTestCodeStart:
+    lea rax, [rip + BasaltPeTestCodeStart]
+    ret
+
+.global AsmGetPeTestCodeEnd
+AsmGetPeTestCodeEnd:
+    lea rax, [rip + BasaltPeTestCodeEnd]
     ret
 
 .global AsmQemuExit
@@ -546,11 +710,19 @@ isr_common_stub:
     push rdx
     push rcx
     push rax
+    test byte ptr [rsp + 144], 3
+    jz .Lisr_from_ring0
+    swapgs
+.Lisr_from_ring0:
     cld
     mov rcx, rsp
     sub rsp, 32
     call BasaltTrapDispatch
     add rsp, 32
+    test byte ptr [rsp + 144], 3
+    jz .Lisr_to_ring0
+    swapgs
+.Lisr_to_ring0:
     pop rax
     pop rcx
     pop rdx
@@ -610,12 +782,3 @@ BasaltIsrStubTable:
     EMIT_ISR_PTR %vec
     .set vec, vec + 1
 .endr
-
-.section .bss,"bw"
-.p2align 3
-BasaltKernelRunnerRsp:
-    .quad 0
-BasaltSyscallStackTop:
-    .quad 0
-BasaltScratchUserRsp:
-    .quad 0

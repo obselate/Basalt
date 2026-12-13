@@ -16,8 +16,8 @@ Basalt is a capability-based hybrid microkernel operating system built in `.NET 
 | Path | Responsibility |
 |---|---|
 | `src/Basalt.ZeroCore/` | Minimal `<NoStdLib>true</NoStdLib>` core library for zero-GC Ring-0 `C# 15` |
-| `src/Basalt.Kernel/` | Ring-0 `x86_64` capability microkernel (`Uefi/`, `Arch/x86_64/`, `Platform/`, `Capabilities/`, `Memory/`, `Tasks/`, `Audit/`) |
-| `tests/Basalt.Kernel.Tests/` | Dual-target Linux host unit tests and 50,000-step deterministic seeded fuzzer over pure Ring-0 modules (`KernelPlatform` seam, zero `#if`) |
+| `src/Basalt.Kernel/` | Ring-0 `x86_64` capability microkernel (`Uefi/`, `Arch/x86_64/`, `Platform/`, `Sync/`, `Capabilities/`, `Memory/`, `Tasks/`, `Audit/`) |
+| `tests/Basalt.Kernel.Tests/` | Dual-target Linux host unit tests (8 suites including 8-thread parallel spinlock stress, `PeImageLoader`, and a 50,000-step deterministic seeded fuzzer over pure Ring-0 modules with zero `#if`) |
 | `tools/Basalt.ImageBuilder/` | Modular `.NET 11` build tool driving `ilc 11.0.0`, `clang`, `lld-link /Brepro`, and FAT32 UEFI ESP packing |
 | `tools/Basalt.Verify/` | Modular `.NET 11` verification suite (`PeImageAudit`, `XmlDocCoverageAudit`, `SourceHygieneAudit`, `InvariantCodeAudit`, `TelemetryParser`, `QemuStageRunner`) |
 | `scripts/verify.sh` | Top-level entry script running documentation lint and the full `Basalt.Verify` pipeline |

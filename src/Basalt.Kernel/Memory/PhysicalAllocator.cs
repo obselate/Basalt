@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Platform;
+using Basalt.Kernel.Sync;
 
 namespace Basalt.Kernel.Memory
 {
@@ -11,7 +12,7 @@ namespace Basalt.Kernel.Memory
         internal fixed ulong Words[65536];
     }
 
-    /// <summary>Manages physical 4 KiB and 2 MiB frames with deterministic zero-on-allocate semantics.</summary>
+    /// <summary>Manages physical 4 KiB, contiguous multi-page, and 2 MiB frames with roving TZCNT allocation and IRQ-safe locking.</summary>
     internal static unsafe class PhysicalAllocator
     {
         /// <summary>Standard 4 KiB page size in bytes.</summary>
@@ -26,6 +27,15 @@ namespace Basalt.Kernel.Memory
         /// <summary>Lowest physical address eligible for dynamic allocation (2 MiB).</summary>
         internal const ulong MinUsablePhys = 0x20_0000UL;
 
+        /// <summary>First 64-bit bitmap word covering addresses at or above <see cref="MinUsablePhys"/>.</summary>
+        private const int MinSearchWord = 8;
+
+        /// <summary>Number of searchable bitmap words covering addresses at or above <see cref="MinUsablePhys"/>.</summary>
+        private const int SearchableWordCount = 65536 - MinSearchWord;
+
+        /// <summary>Rank-3 IRQ-safe ticket spinlock protecting the physical frame bitmap and counters.</summary>
+        internal static TicketSpinLock AllocLock;
+
         /// <summary>Static frame availability bitmap.</summary>
         internal static FrameBitmap512KiB FreeBitmap;
 
@@ -38,6 +48,9 @@ namespace Basalt.Kernel.Memory
         /// <summary>Highest observed physical byte address across firmware regions.</summary>
         internal static ulong MaxPhysicalAddress;
 
+        /// <summary>Roving bitmap word cursor avoiding repeated scans from word 0 on every allocation.</summary>
+        private static int _nextSearchWord;
+
         /// <summary>Translates a physical address to its active virtual address through <see cref="KernelPlatform"/>.</summary>
         /// <param name="phys">The physical byte address.</param>
         /// <returns>The accessible virtual byte address.</returns>
@@ -46,20 +59,26 @@ namespace Basalt.Kernel.Memory
             return KernelPlatform.PhysToVirt(phys);
         }
 
-        /// <summary>Clears the entire bitmap and resets frame accounting counters.</summary>
+        /// <summary>Clears the entire bitmap and resets frame accounting counters and the roving search cursor.</summary>
         /// <param name="initialMaxPhysicalAddress">Initial upper bound for <see cref="MaxPhysicalAddress"/>.</param>
         internal static void ResetEmpty(ulong initialMaxPhysicalAddress)
         {
-            FreeFrameCount = 0;
-            TotalFrameCount = 0;
-            MaxPhysicalAddress = initialMaxPhysicalAddress;
-            fixed (FrameBitmap512KiB* bmp = &FreeBitmap)
+            fixed (TicketSpinLock* lk = &AllocLock)
             {
-                ulong* words = bmp->Words;
-                for (int i = 0; i < 65536; i++)
+                SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.PhysicalAllocator);
+                FreeFrameCount = 0;
+                TotalFrameCount = 0;
+                MaxPhysicalAddress = initialMaxPhysicalAddress;
+                _nextSearchWord = MinSearchWord;
+                fixed (FrameBitmap512KiB* bmp = &FreeBitmap)
                 {
-                    words[i] = 0;
+                    ulong* words = bmp->Words;
+                    for (int i = 0; i < 65536; i++)
+                    {
+                        words[i] = 0;
+                    }
                 }
+                IrqSpinLock.Release(lk, tok);
             }
         }
 
@@ -87,20 +106,25 @@ namespace Basalt.Kernel.Memory
             {
                 endFrame = MaxManagedFrames;
             }
-            fixed (FrameBitmap512KiB* bmp = &FreeBitmap)
+            fixed (TicketSpinLock* lk = &AllocLock)
             {
-                ulong* words = bmp->Words;
-                for (ulong f = startFrame; f < endFrame; f++)
+                SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.PhysicalAllocator);
+                fixed (FrameBitmap512KiB* bmp = &FreeBitmap)
                 {
-                    ulong wordIdx = f >> 6;
-                    ulong bit = 1UL << (int)(f & 63UL);
-                    if ((words[wordIdx] & bit) == 0)
+                    ulong* words = bmp->Words;
+                    for (ulong f = startFrame; f < endFrame; f++)
                     {
-                        words[wordIdx] |= bit;
-                        FreeFrameCount++;
-                        TotalFrameCount++;
+                        ulong wordIdx = f >> 6;
+                        ulong bit = 1UL << (int)(f & 63UL);
+                        if ((words[wordIdx] & bit) == 0)
+                        {
+                            words[wordIdx] |= bit;
+                            FreeFrameCount++;
+                            TotalFrameCount++;
+                        }
                     }
                 }
+                IrqSpinLock.Release(lk, tok);
             }
         }
 
@@ -115,26 +139,31 @@ namespace Basalt.Kernel.Memory
             {
                 endFrame = MaxManagedFrames;
             }
-            fixed (FrameBitmap512KiB* bmp = &FreeBitmap)
+            fixed (TicketSpinLock* lk = &AllocLock)
             {
-                ulong* words = bmp->Words;
-                for (ulong f = startFrame; f < endFrame; f++)
+                SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.PhysicalAllocator);
+                fixed (FrameBitmap512KiB* bmp = &FreeBitmap)
                 {
-                    ulong wordIdx = f >> 6;
-                    ulong bit = 1UL << (int)(f & 63UL);
-                    if ((words[wordIdx] & bit) != 0)
+                    ulong* words = bmp->Words;
+                    for (ulong f = startFrame; f < endFrame; f++)
                     {
-                        words[wordIdx] &= ~bit;
-                        FreeFrameCount--;
-                        TotalFrameCount--;
+                        ulong wordIdx = f >> 6;
+                        ulong bit = 1UL << (int)(f & 63UL);
+                        if ((words[wordIdx] & bit) != 0)
+                        {
+                            words[wordIdx] &= ~bit;
+                            FreeFrameCount--;
+                            TotalFrameCount--;
+                        }
                     }
                 }
+                IrqSpinLock.Release(lk, tok);
             }
         }
 
-        /// <summary>Computes the exact population count of all free bits currently set in <see cref="FreeBitmap"/>.</summary>
+        /// <summary>Computes the exact population count of all free bits while the caller holds <see cref="AllocLock"/>.</summary>
         /// <returns>The total number of free 4 KiB frames represented in the bitmap.</returns>
-        internal static ulong CountBitmapFreeFrames()
+        internal static ulong CountBitmapFreeFramesLocked()
         {
             ulong total = 0;
             fixed (FrameBitmap512KiB* bmp = &FreeBitmap)
@@ -156,39 +185,142 @@ namespace Basalt.Kernel.Memory
             return total;
         }
 
-        /// <summary>Allocates and zero-fills a single 4 KiB physical frame.</summary>
+        /// <summary>Acquires <see cref="AllocLock"/> and returns the exact population count of all free bits.</summary>
+        /// <returns>The total number of free 4 KiB frames represented in the bitmap.</returns>
+        internal static ulong CountBitmapFreeFrames()
+        {
+            fixed (TicketSpinLock* lk = &AllocLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.PhysicalAllocator);
+                ulong total = CountBitmapFreeFramesLocked();
+                IrqSpinLock.Release(lk, tok);
+                return total;
+            }
+        }
+
+        /// <summary>Allocates and zero-fills a single 4 KiB physical frame using a roving cursor and BMI1 TZCNT.</summary>
         /// <returns>The 4 KiB-aligned physical address, or 0 if out of memory.</returns>
         internal static ulong AllocZeroFrame4K()
         {
-            fixed (FrameBitmap512KiB* bmp = &FreeBitmap)
+            ulong phys = 0;
+            fixed (TicketSpinLock* lk = &AllocLock)
             {
-                ulong* words = bmp->Words;
-                for (int w = 0; w < 65536; w++)
+                SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.PhysicalAllocator);
+                fixed (FrameBitmap512KiB* bmp = &FreeBitmap)
                 {
-                    ulong word = words[w];
-                    if (word == 0)
+                    ulong* words = bmp->Words;
+                    int start = _nextSearchWord;
+                    if (start < MinSearchWord || start >= 65536)
                     {
-                        continue;
+                        start = MinSearchWord;
                     }
-                    for (int b = 0; b < 64; b++)
+                    for (int offset = 0; offset < SearchableWordCount; offset++)
                     {
-                        ulong bit = 1UL << b;
-                        if ((word & bit) != 0)
+                        int w = start + offset;
+                        if (w >= 65536)
                         {
-                            words[w] = word & ~bit;
-                            FreeFrameCount--;
-                            ulong phys = (((ulong)(uint)w << 6) | (ulong)(uint)b) << 12;
-                            ulong* virt = (ulong*)PhysToVirt(phys);
-                            for (int i = 0; i < 512; i++)
+                            w -= SearchableWordCount;
+                        }
+                        ulong word = words[w];
+                        if (word == 0)
+                        {
+                            continue;
+                        }
+                        int b = KernelPlatform.TrailingZeroCount64(word);
+                        ulong bit = 1UL << b;
+                        words[w] = word & ~bit;
+                        FreeFrameCount--;
+                        _nextSearchWord = w;
+                        phys = (((ulong)(uint)w << 6) | (ulong)(uint)b) << 12;
+                        break;
+                    }
+                }
+                IrqSpinLock.Release(lk, tok);
+            }
+
+            if (phys != 0)
+            {
+                ulong* virt = (ulong*)PhysToVirt(phys);
+                for (int i = 0; i < 512; i++)
+                {
+                    virt[i] = 0;
+                }
+            }
+            return phys;
+        }
+
+        /// <summary>Allocates and zero-fills a physically contiguous run of 1 to 64 4 KiB frames for per-CPU stacks.</summary>
+        /// <param name="frameCount">Number of contiguous 4 KiB frames requested (1 to 64).</param>
+        /// <returns>Base physical address of the contiguous run, or 0 if unavailable.</returns>
+        internal static ulong AllocZeroContiguous4K(uint frameCount)
+        {
+            if (frameCount == 0 || frameCount > 64u)
+            {
+                return 0;
+            }
+            if (frameCount == 1u)
+            {
+                return AllocZeroFrame4K();
+            }
+
+            ulong baseMask = frameCount == 64u ? 0xFFFF_FFFF_FFFF_FFFFUL : ((1UL << (int)frameCount) - 1UL);
+            int maxShift = 64 - (int)frameCount;
+            ulong phys = 0;
+
+            fixed (TicketSpinLock* lk = &AllocLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.PhysicalAllocator);
+                fixed (FrameBitmap512KiB* bmp = &FreeBitmap)
+                {
+                    ulong* words = bmp->Words;
+                    int start = _nextSearchWord;
+                    if (start < MinSearchWord || start >= 65536)
+                    {
+                        start = MinSearchWord;
+                    }
+                    for (int offset = 0; offset < SearchableWordCount; offset++)
+                    {
+                        int w = start + offset;
+                        if (w >= 65536)
+                        {
+                            w -= SearchableWordCount;
+                        }
+                        ulong word = words[w];
+                        if (word == 0)
+                        {
+                            continue;
+                        }
+                        for (int b = 0; b <= maxShift; b++)
+                        {
+                            ulong shifted = baseMask << b;
+                            if ((word & shifted) == shifted)
                             {
-                                virt[i] = 0;
+                                words[w] = word & ~shifted;
+                                FreeFrameCount -= frameCount;
+                                _nextSearchWord = w;
+                                phys = (((ulong)(uint)w << 6) | (ulong)(uint)b) << 12;
+                                break;
                             }
-                            return phys;
+                        }
+                        if (phys != 0)
+                        {
+                            break;
                         }
                     }
                 }
+                IrqSpinLock.Release(lk, tok);
             }
-            return 0;
+
+            if (phys != 0)
+            {
+                ulong* virt = (ulong*)PhysToVirt(phys);
+                ulong qwordCount = (ulong)frameCount * 512UL;
+                for (ulong i = 0; i < qwordCount; i++)
+                {
+                    virt[i] = 0;
+                }
+            }
+            return phys;
         }
 
         /// <summary>Returns a previously allocated 4 KiB physical frame to the free bitmap.</summary>
@@ -204,16 +336,21 @@ namespace Basalt.Kernel.Memory
             {
                 return;
             }
-            fixed (FrameBitmap512KiB* bmp = &FreeBitmap)
+            fixed (TicketSpinLock* lk = &AllocLock)
             {
-                ulong* words = bmp->Words;
-                ulong wordIdx = frame >> 6;
-                ulong bit = 1UL << (int)(frame & 63UL);
-                if ((words[wordIdx] & bit) == 0)
+                SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.PhysicalAllocator);
+                fixed (FrameBitmap512KiB* bmp = &FreeBitmap)
                 {
-                    words[wordIdx] |= bit;
-                    FreeFrameCount++;
+                    ulong* words = bmp->Words;
+                    ulong wordIdx = frame >> 6;
+                    ulong bit = 1UL << (int)(frame & 63UL);
+                    if ((words[wordIdx] & bit) == 0)
+                    {
+                        words[wordIdx] |= bit;
+                        FreeFrameCount++;
+                    }
                 }
+                IrqSpinLock.Release(lk, tok);
             }
         }
 
@@ -221,39 +358,49 @@ namespace Basalt.Kernel.Memory
         /// <returns>The 2 MiB-aligned physical address, or 0 if no contiguous 2 MiB block is available.</returns>
         internal static ulong AllocZeroFrame2M()
         {
-            fixed (FrameBitmap512KiB* bmp = &FreeBitmap)
+            ulong phys = 0;
+            fixed (TicketSpinLock* lk = &AllocLock)
             {
-                ulong* words = bmp->Words;
-                for (int w = 8; w <= 65536 - 8; w += 8)
+                SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.PhysicalAllocator);
+                fixed (FrameBitmap512KiB* bmp = &FreeBitmap)
                 {
-                    bool allFree = true;
-                    for (int k = 0; k < 8; k++)
+                    ulong* words = bmp->Words;
+                    for (int w = MinSearchWord; w <= 65536 - 8; w += 8)
                     {
-                        if (words[w + k] != 0xFFFF_FFFF_FFFF_FFFFUL)
+                        bool allFree = true;
+                        for (int k = 0; k < 8; k++)
                         {
-                            allFree = false;
-                            break;
+                            if (words[w + k] != 0xFFFF_FFFF_FFFF_FFFFUL)
+                            {
+                                allFree = false;
+                                break;
+                            }
                         }
+                        if (!allFree)
+                        {
+                            continue;
+                        }
+                        for (int k = 0; k < 8; k++)
+                        {
+                            words[w + k] = 0;
+                        }
+                        FreeFrameCount -= 512UL;
+                        phys = ((ulong)w << 6) << 12;
+                        break;
                     }
-                    if (!allFree)
-                    {
-                        continue;
-                    }
-                    for (int k = 0; k < 8; k++)
-                    {
-                        words[w + k] = 0;
-                    }
-                    FreeFrameCount -= 512UL;
-                    ulong phys = ((ulong)w << 6) << 12;
-                    ulong* virt = (ulong*)PhysToVirt(phys);
-                    for (ulong i = 0; i < (Page2M / 8UL); i++)
-                    {
-                        virt[i] = 0;
-                    }
-                    return phys;
+                }
+                IrqSpinLock.Release(lk, tok);
+            }
+
+            if (phys != 0)
+            {
+                ulong* virt = (ulong*)PhysToVirt(phys);
+                for (ulong i = 0; i < (Page2M / 8UL); i++)
+                {
+                    virt[i] = 0;
                 }
             }
-            return 0;
+            return phys;
         }
 
         /// <summary>Returns a 2 MiB-aligned contiguous block to the free bitmap safely without double-counting.</summary>
@@ -269,24 +416,29 @@ namespace Basalt.Kernel.Memory
             {
                 return;
             }
-            fixed (FrameBitmap512KiB* bmp = &FreeBitmap)
+            fixed (TicketSpinLock* lk = &AllocLock)
             {
-                ulong* words = bmp->Words;
-                ulong startWord = startFrame >> 6;
-                for (ulong k = 0; k < 8; k++)
+                SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.PhysicalAllocator);
+                fixed (FrameBitmap512KiB* bmp = &FreeBitmap)
                 {
-                    ulong prev = words[startWord + k];
-                    ulong cleared = ~prev;
-                    if (cleared != 0)
+                    ulong* words = bmp->Words;
+                    ulong startWord = startFrame >> 6;
+                    for (ulong k = 0; k < 8; k++)
                     {
-                        words[startWord + k] = 0xFFFF_FFFF_FFFF_FFFFUL;
-                        ulong v = cleared;
-                        v -= (v >> 1) & 0x5555_5555_5555_5555UL;
-                        v = (v & 0x3333_3333_3333_3333UL) + ((v >> 2) & 0x3333_3333_3333_3333UL);
-                        v = (v + (v >> 4)) & 0x0F0F_0F0F_0F0F_0F0FUL;
-                        FreeFrameCount += (v * 0x0101_0101_0101_0101UL) >> 56;
+                        ulong prev = words[startWord + k];
+                        ulong cleared = ~prev;
+                        if (cleared != 0)
+                        {
+                            words[startWord + k] = 0xFFFF_FFFF_FFFF_FFFFUL;
+                            ulong v = cleared;
+                            v -= (v >> 1) & 0x5555_5555_5555_5555UL;
+                            v = (v & 0x3333_3333_3333_3333UL) + ((v >> 2) & 0x3333_3333_3333_3333UL);
+                            v = (v + (v >> 4)) & 0x0F0F_0F0F_0F0F_0F0FUL;
+                            FreeFrameCount += (v * 0x0101_0101_0101_0101UL) >> 56;
+                        }
                     }
                 }
+                IrqSpinLock.Release(lk, tok);
             }
         }
     }

@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Basalt.Kernel.Platform;
 
 namespace Basalt.Kernel.Arch.X86_64
 {
@@ -89,7 +90,7 @@ namespace Basalt.Kernel.Arch.X86_64
         internal ushort IoMapBase;
     }
 
-    /// <summary>Static storage for the 7-slot Global Descriptor Table (null, 4 code/data, 16-byte TSS).</summary>
+    /// <summary>Storage for one per-CPU 7-slot Global Descriptor Table (null, 4 code/data, 16-byte TSS).</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct GdtStorage
     {
@@ -97,7 +98,7 @@ namespace Basalt.Kernel.Arch.X86_64
         internal fixed ulong Entries[7];
     }
 
-    /// <summary>Static storage for the 256-entry 64-bit Interrupt Descriptor Table.</summary>
+    /// <summary>Static storage for the shared 256-entry 64-bit Interrupt Descriptor Table.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct IdtStorage
     {
@@ -105,15 +106,7 @@ namespace Basalt.Kernel.Arch.X86_64
         internal fixed byte Bytes[256 * 16];
     }
 
-    /// <summary>Static 16 KiB kernel stack allocation used for RSP0, IST1, IST2, and SYSCALL stacks.</summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct Stack16KiB
-    {
-        /// <summary>Raw 16 KiB stack byte buffer.</summary>
-        internal fixed byte Bytes[16384];
-    }
-
-    /// <summary>Configures the x86_64 GDT, 64-bit TSS with dedicated IST stacks, and 256-entry IDT.</summary>
+    /// <summary>Configures legacy 8259 PIC remapping and masking, per-core GDT/TSS instances, and the shared higher-half 256-entry IDT.</summary>
     internal static unsafe class DescriptorTables
     {
         /// <summary>GDT selector for 64-bit Ring-0 kernel code.</summary>
@@ -131,65 +124,77 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>GDT selector for the 16-byte 64-bit TSS descriptor.</summary>
         internal const ushort TssSelector = 0x28;
 
-        /// <summary>Static GDT storage.</summary>
-        internal static GdtStorage Gdt;
-
-        /// <summary>Static IDT storage.</summary>
+        /// <summary>Shared higher-half 256-entry IDT storage loaded by every online processor.</summary>
         internal static IdtStorage Idt;
 
-        /// <summary>Architectural 64-bit TSS instance.</summary>
-        private static Tss64 _tss;
-
-        /// <summary>Dedicated 16 KiB stack for Double Fault (#DF) via IST1.</summary>
-        internal static Stack16KiB Ist1Stack;
-
-        /// <summary>Dedicated 16 KiB stack for Non-Maskable Interrupt (NMI) via IST2.</summary>
-        internal static Stack16KiB Ist2Stack;
-
-        /// <summary>Dedicated 16 KiB Ring-0 privilege-transition stack stored in TSS RSP0.</summary>
-        internal static Stack16KiB Rsp0Stack;
-
-        /// <summary>Masks legacy 8259 PIC IRQs, installs the GDT and TSS, populates all 256 IDT gates, and loads IDTR.</summary>
-        internal static void Initialize()
+        /// <summary>Remaps the legacy dual 8259 PIC to vectors 0x20..0x2F and masks all 16 legacy IRQs so spurious IRQ7 cannot alias CPU exceptions.</summary>
+        internal static void RemapAndMask8259Pic()
         {
-            CpuNative.OutByte(0xA1, 0xFF);
+            CpuNative.OutByte(0x20, 0x11);
+            CpuNative.OutByte(0xA0, 0x11);
+            CpuNative.OutByte(0x21, 0x20);
+            CpuNative.OutByte(0xA1, 0x28);
+            CpuNative.OutByte(0x21, 0x04);
+            CpuNative.OutByte(0xA1, 0x02);
+            CpuNative.OutByte(0x21, 0x01);
+            CpuNative.OutByte(0xA1, 0x01);
             CpuNative.OutByte(0x21, 0xFF);
+            CpuNative.OutByte(0xA1, 0xFF);
+        }
 
-            fixed (Stack16KiB* rsp0 = &Rsp0Stack)
-            fixed (Stack16KiB* ist1 = &Ist1Stack)
-            fixed (Stack16KiB* ist2 = &Ist2Stack)
+        /// <summary>Populates a processor's private GDT and 64-bit TSS and loads GDTR, segment selectors, and TR.</summary>
+        /// <param name="gdtStorage">Pointer to this processor's private <see cref="GdtStorage"/>.</param>
+        /// <param name="tssPtr">Pointer to this processor's private <see cref="Tss64"/>.</param>
+        /// <param name="rsp0Top">16-byte-aligned top address of this core's Ring-0 transition stack.</param>
+        /// <param name="ist1Top">16-byte-aligned top address of this core's #DF IST1 stack.</param>
+        /// <param name="ist2Top">16-byte-aligned top address of this core's NMI IST2 stack.</param>
+        internal static void LoadCoreGdtAndTss(GdtStorage* gdtStorage, Tss64* tssPtr, ulong rsp0Top, ulong ist1Top, ulong ist2Top)
+        {
+            *tssPtr = default;
+            tssPtr->Rsp0 = rsp0Top;
+            tssPtr->Ist1 = ist1Top;
+            tssPtr->Ist2 = ist2Top;
+            tssPtr->IoMapBase = (ushort)sizeof(Tss64);
+
+            ulong* gdtPtr = gdtStorage->Entries;
+            ulong tssBase = (ulong)tssPtr;
+            ulong tssLimit = (ulong)(sizeof(Tss64) - 1);
+
+            gdtPtr[0] = 0x0000000000000000UL;
+            gdtPtr[1] = 0x00AF9A000000FFFFUL;
+            gdtPtr[2] = 0x00CF92000000FFFFUL;
+            gdtPtr[3] = 0x00CFF2000000FFFFUL;
+            gdtPtr[4] = 0x00AFFA000000FFFFUL;
+            gdtPtr[5] = (tssLimit & 0xFFFFUL)
+                      | ((tssBase & 0xFFFFFFUL) << 16)
+                      | (0x89UL << 40)
+                      | (((tssLimit >> 16) & 0xFUL) << 48)
+                      | (((tssBase >> 24) & 0xFFUL) << 56);
+            gdtPtr[6] = tssBase >> 32;
+
+            DescriptorTablePtr gdtr;
+            gdtr.Limit = (ushort)(7 * 8 - 1);
+            gdtr.Base = (ulong)gdtPtr;
+
+            CpuNative.LoadGdtAndSegments(&gdtr, KernelCodeSelector, KernelDataSelector, TssSelector);
+        }
+
+        /// <summary>Loads the shared higher-half 256-entry IDT into IDTR on the calling processor.</summary>
+        internal static void LoadSharedIdt()
+        {
+            fixed (IdtStorage* idtStorage = &Idt)
             {
-                _tss.Rsp0 = ((ulong)rsp0->Bytes + 16384UL) & ~0xFUL;
-                _tss.Ist1 = ((ulong)ist1->Bytes + 16384UL) & ~0xFUL;
-                _tss.Ist2 = ((ulong)ist2->Bytes + 16384UL) & ~0xFUL;
-                _tss.IoMapBase = (ushort)sizeof(Tss64);
+                DescriptorTablePtr idtr;
+                idtr.Limit = (ushort)(256 * 16 - 1);
+                idtr.Base = (ulong)idtStorage->Bytes;
+                CpuNative.LoadIdt(&idtr);
             }
+        }
 
-            fixed (Tss64* tssPtr = &_tss)
-            fixed (GdtStorage* gdtStorage = &Gdt)
-            {
-                ulong* gdtPtr = gdtStorage->Entries;
-                ulong tssBase = (ulong)tssPtr;
-                ulong tssLimit = (ulong)(sizeof(Tss64) - 1);
-
-                gdtPtr[0] = 0x0000000000000000UL;
-                gdtPtr[1] = 0x00AF9A000000FFFFUL;
-                gdtPtr[2] = 0x00CF92000000FFFFUL;
-                gdtPtr[3] = 0x00CFF2000000FFFFUL;
-                gdtPtr[4] = 0x00AFFA000000FFFFUL;
-                gdtPtr[5] = (tssLimit & 0xFFFFUL)
-                          | ((tssBase & 0xFFFFFFUL) << 16)
-                          | (0x89UL << 40)
-                          | (((tssLimit >> 16) & 0xFUL) << 48)
-                          | (((tssBase >> 24) & 0xFFUL) << 56);
-                gdtPtr[6] = tssBase >> 32;
-
-                DescriptorTablePtr gdtr;
-                gdtr.Limit = (ushort)(7 * 8 - 1);
-                gdtr.Base = (ulong)gdtPtr;
-
-                CpuNative.LoadGdtAndSegments(&gdtr, KernelCodeSelector, KernelDataSelector, TssSelector);
-            }
+        /// <summary>Remaps and masks the legacy 8259 PIC, populates all 256 higher-half IDT gates, and loads IDTR.</summary>
+        internal static void InitializeIdt()
+        {
+            RemapAndMask8259Pic();
 
             ulong* stubTable = CpuNative.GetIsrStubTable();
             fixed (IdtStorage* idtStorage = &Idt)
@@ -198,6 +203,11 @@ namespace Basalt.Kernel.Arch.X86_64
                 for (int vec = 0; vec < 256; vec++)
                 {
                     ulong addr = stubTable[vec];
+                    if (addr < PageTables.HigherHalfBase)
+                    {
+                        KernelPlatform.Panic("IDT ISR stub address is not in higher half");
+                        return;
+                    }
                     byte ist = vec == 8 ? (byte)1 : (vec == 2 ? (byte)2 : (byte)0);
                     gates[vec].OffsetLow = (ushort)(addr & 0xFFFFUL);
                     gates[vec].Selector = KernelCodeSelector;
@@ -207,17 +217,15 @@ namespace Basalt.Kernel.Arch.X86_64
                     gates[vec].OffsetHigh = (uint)(addr >> 32);
                     gates[vec].Reserved = 0;
                 }
-
-                DescriptorTablePtr idtr;
-                idtr.Limit = (ushort)(256 * 16 - 1);
-                idtr.Base = (ulong)idtStorage->Bytes;
-                CpuNative.LoadIdt(&idtr);
             }
+
+            LoadSharedIdt();
 
             Telemetry.Begin("stage1", "descriptor_tables", "pass");
             Telemetry.FieldDec("idt_gates", 256);
+            Telemetry.FieldDec("pic_remapped", 1);
             Telemetry.End();
-            SerialCom1.WriteLine("[BASALT] GDT/TSS/IDT active");
+            SerialCom1.WriteLine("[BASALT] Higher-half IDT active and 8259 PIC remapped to 0x20..0x2F and masked");
         }
     }
 }

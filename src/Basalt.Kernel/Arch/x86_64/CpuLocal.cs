@@ -1,0 +1,257 @@
+using System.Runtime.InteropServices;
+using Basalt.Kernel.Memory;
+using Basalt.Kernel.Platform;
+
+namespace Basalt.Kernel.Arch.X86_64
+{
+    /// <summary>Holds per-processor kernel state addressed directly through GS base (gs:[0x00..0x48]) with SWAPGS isolation.</summary>
+    [StructLayout(LayoutKind.Explicit, Size = 128)]
+    internal struct CpuLocalData
+    {
+        /// <summary>Self-referential higher-half pointer read by <c>mov rax, gs:[0]</c>.</summary>
+        [FieldOffset(0x00)]
+        internal ulong SelfPtr;
+
+        /// <summary>Top of this core's 16 KiB Ring-0 privilege-transition stack (TSS RSP0).</summary>
+        [FieldOffset(0x08)]
+        internal ulong KernelRsp0;
+
+        /// <summary>Top of this core's 16 KiB Ring-0 SYSCALL execution stack.</summary>
+        [FieldOffset(0x10)]
+        internal ulong SyscallStackTop;
+
+        /// <summary>Scratch slot preserving user RSP across the SYSCALL stack pivot.</summary>
+        [FieldOffset(0x18)]
+        internal ulong ScratchUserRsp;
+
+        /// <summary>Pointer to the currently running <c>ThreadControlBlock</c> on this core, or 0.</summary>
+        [FieldOffset(0x20)]
+        internal ulong CurrentThread;
+
+        /// <summary>Pointer to the currently running <c>TaskControlBlock</c> on this core, or 0.</summary>
+        [FieldOffset(0x28)]
+        internal ulong CurrentTask;
+
+        /// <summary>Saved kernel scheduler stack pointer used by <c>AsmReturnToCpuScheduler</c>.</summary>
+        [FieldOffset(0x30)]
+        internal ulong KernelSchedulerRsp;
+
+        /// <summary>Zero-based logical processor index assigned by Basalt.</summary>
+        [FieldOffset(0x38)]
+        internal uint CpuId;
+
+        /// <summary>Hardware Local APIC identifier for this processor.</summary>
+        [FieldOffset(0x3C)]
+        internal uint ApicId;
+
+        /// <summary>Physical PML4 base currently active in CR3 on this processor.</summary>
+        [FieldOffset(0x40)]
+        internal ulong ActiveCr3;
+
+        /// <summary>Bitmask of lock ranks currently held on this processor for SMP-03 order enforcement.</summary>
+        [FieldOffset(0x48)]
+        internal byte HeldLockRankMask;
+    }
+
+    /// <summary>Static storage buffer holding up to 32 per-CPU <see cref="CpuLocalData"/> control blocks.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct CpuLocalTableStorage
+    {
+        /// <summary>Raw byte backing store sized for 32 128-byte per-CPU blocks.</summary>
+        internal fixed byte Bytes[32 * 128];
+    }
+
+    /// <summary>Static storage buffer holding 32 per-CPU 7-slot GDT tables.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct CpuGdtTableStorage
+    {
+        /// <summary>Raw byte backing store sized for 32 <see cref="GdtStorage"/> tables.</summary>
+        internal fixed byte Bytes[32 * 56];
+    }
+
+    /// <summary>Static storage buffer holding 32 per-CPU 64-bit TSS instances.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct CpuTssTableStorage
+    {
+        /// <summary>Raw byte backing store sized for 32 <see cref="Tss64"/> structures.</summary>
+        internal fixed byte Bytes[32 * 104];
+    }
+
+    /// <summary>Manages per-processor GS-based local state, per-core GDT/TSS instances, SYSCALL MSRs, and kernel stacks.</summary>
+    internal static unsafe class CpuLocal
+    {
+        /// <summary>Maximum number of logical processors supported in the static per-CPU tables.</summary>
+        internal const int MaxCpus = 32;
+
+        /// <summary>Number of contiguous 4 KiB frames allocated for each 16 KiB per-CPU kernel stack.</summary>
+        private const uint StackFrames16KiB = 4u;
+
+        /// <summary>Byte size of each 16 KiB per-CPU kernel stack.</summary>
+        private const ulong StackBytes16KiB = 16384UL;
+
+        /// <summary>MSR address for IA32_STAR.</summary>
+        private const uint MsrStar = 0xC0000081u;
+
+        /// <summary>MSR address for IA32_LSTAR.</summary>
+        private const uint MsrLstar = 0xC0000082u;
+
+        /// <summary>MSR address for IA32_FMASK (SFMASK).</summary>
+        private const uint MsrSfmask = 0xC0000084u;
+
+        /// <summary>MSR address for IA32_GS_BASE.</summary>
+        private const uint MsrGsBase = 0xC0000101u;
+
+        /// <summary>MSR address for IA32_KERNEL_GS_BASE.</summary>
+        private const uint MsrKernelGsBase = 0xC0000102u;
+
+        /// <summary>Indicates whether the BSP <see cref="CpuLocalData"/> and GS base are active.</summary>
+        internal static bool IsInitialized;
+
+        /// <summary>Count of logical processors initialized and online.</summary>
+        internal static uint OnlineCpuCount;
+
+        /// <summary>Exact total count of 4 KiB physical frames allocated for boot and per-CPU kernel stacks.</summary>
+        internal static ulong AllocatedFrameCount;
+
+        /// <summary>Static array of per-CPU local data blocks.</summary>
+        private static CpuLocalTableStorage _cpus;
+
+        /// <summary>Static array of per-CPU Global Descriptor Tables.</summary>
+        private static CpuGdtTableStorage _gdts;
+
+        /// <summary>Static array of per-CPU 64-bit Task State Segments.</summary>
+        private static CpuTssTableStorage _tsses;
+
+        /// <summary>Returns a pointer to the <see cref="CpuLocalData"/> slot for <paramref name="cpuId"/>.</summary>
+        /// <param name="cpuId">Zero-based logical processor identifier.</param>
+        /// <returns>Pointer to the requested per-CPU data block.</returns>
+        internal static CpuLocalData* GetCpuSlot(uint cpuId)
+        {
+            fixed (CpuLocalTableStorage* storage = &_cpus)
+            {
+                return ((CpuLocalData*)storage->Bytes) + cpuId;
+            }
+        }
+
+        /// <summary>Returns a pointer to the <see cref="GdtStorage"/> slot for <paramref name="cpuId"/>.</summary>
+        /// <param name="cpuId">Zero-based logical processor identifier.</param>
+        /// <returns>Pointer to the requested per-CPU GDT storage.</returns>
+        private static GdtStorage* GetGdtSlot(uint cpuId)
+        {
+            fixed (CpuGdtTableStorage* storage = &_gdts)
+            {
+                return ((GdtStorage*)storage->Bytes) + cpuId;
+            }
+        }
+
+        /// <summary>Returns a pointer to the <see cref="Tss64"/> slot for <paramref name="cpuId"/>.</summary>
+        /// <param name="cpuId">Zero-based logical processor identifier.</param>
+        /// <returns>Pointer to the requested per-CPU TSS storage.</returns>
+        private static Tss64* GetTssSlot(uint cpuId)
+        {
+            fixed (CpuTssTableStorage* storage = &_tsses)
+            {
+                return ((Tss64*)storage->Bytes) + cpuId;
+            }
+        }
+
+        /// <summary>Returns the current processor's <see cref="CpuLocalData"/> directly from gs:[0].</summary>
+        /// <returns>Higher-half pointer to the executing processor's <see cref="CpuLocalData"/>.</returns>
+        internal static CpuLocalData* Current()
+        {
+            return CpuNative.GetCurrentCpuLocal();
+        }
+
+        /// <summary>Allocates a 16 KiB physically contiguous stack in the higher half for the permanent BSP boot pivot.</summary>
+        /// <returns>16-byte-aligned top virtual address of the new higher-half boot stack.</returns>
+        internal static ulong AllocateHigherHalfBootStack()
+        {
+            ulong phys = PhysicalAllocator.AllocZeroContiguous4K(StackFrames16KiB);
+            if (phys == 0)
+            {
+                KernelPlatform.Panic("Higher-half BSP boot stack allocation failed");
+                return 0;
+            }
+            AllocatedFrameCount += StackFrames16KiB;
+            return (PhysicalAllocator.PhysToVirt(phys) + StackBytes16KiB) & ~0xFUL;
+        }
+
+        /// <summary>Allocates a 16 KiB physically contiguous kernel stack and returns its aligned higher-half top address.</summary>
+        /// <returns>16-byte-aligned higher-half stack top address.</returns>
+        private static ulong AllocateCoreStack16KiB()
+        {
+            ulong phys = PhysicalAllocator.AllocZeroContiguous4K(StackFrames16KiB);
+            if (phys == 0)
+            {
+                KernelPlatform.Panic("Per-CPU 16 KiB kernel stack allocation failed");
+                return 0;
+            }
+            AllocatedFrameCount += StackFrames16KiB;
+            return (PhysicalAllocator.PhysToVirt(phys) + StackBytes16KiB) & ~0xFUL;
+        }
+
+        /// <summary>Reads the initial 8-bit hardware Local APIC ID from CPUID leaf 1 EBX[31:24].</summary>
+        /// <returns>Initial APIC identifier for this processor.</returns>
+        private static uint ReadInitialApicId()
+        {
+            uint* regs = stackalloc uint[4];
+            CpuNative.CpuId(1u, 0u, regs);
+            return regs[1] >> 24;
+        }
+
+        /// <summary>Initializes the Bootstrap Processor per-CPU GDT, TSS, IST/RSP0/SYSCALL stacks, GS base, and SYSCALL MSRs.</summary>
+        internal static void InitializeBsp()
+        {
+            ulong rsp0Top = AllocateCoreStack16KiB();
+            ulong ist1Top = AllocateCoreStack16KiB();
+            ulong ist2Top = AllocateCoreStack16KiB();
+            ulong syscallTop = AllocateCoreStack16KiB();
+
+            CpuLocalData* cpu = GetCpuSlot(0u);
+            *cpu = default;
+            cpu->SelfPtr = (ulong)cpu;
+            cpu->KernelRsp0 = rsp0Top;
+            cpu->SyscallStackTop = syscallTop;
+            cpu->ScratchUserRsp = 0;
+            cpu->CurrentThread = 0;
+            cpu->CurrentTask = 0;
+            cpu->KernelSchedulerRsp = 0;
+            cpu->CpuId = 0u;
+            cpu->ApicId = ReadInitialApicId();
+            cpu->ActiveCr3 = PageTables.Pml4Physical;
+            cpu->HeldLockRankMask = 0;
+
+            DescriptorTables.LoadCoreGdtAndTss(GetGdtSlot(0u), GetTssSlot(0u), rsp0Top, ist1Top, ist2Top);
+
+            CpuNative.WriteMsr(MsrGsBase, (ulong)cpu);
+            CpuNative.WriteMsr(MsrKernelGsBase, 0UL);
+
+            ulong star = ((ulong)DescriptorTables.KernelDataSelector << 48)
+                       | ((ulong)DescriptorTables.KernelCodeSelector << 32);
+            CpuNative.WriteMsr(MsrStar, star);
+            CpuNative.WriteMsr(MsrLstar, CpuNative.GetSyscallEntryAddr());
+            CpuNative.WriteMsr(MsrSfmask, 0x0004_4700UL);
+
+            OnlineCpuCount = 1u;
+            IsInitialized = true;
+
+            CpuLocalData* check = Current();
+            if (check != cpu || (ulong)check < PageTables.HigherHalfBase)
+            {
+                KernelPlatform.Panic("CpuLocal GS base verification failed");
+                return;
+            }
+
+            Telemetry.Begin("stage1", "cpu_local", "pass");
+            Telemetry.FieldDec("cpu_id", check->CpuId);
+            Telemetry.FieldDec("apic_id", check->ApicId);
+            Telemetry.FieldHex("gs_base", (ulong)check);
+            Telemetry.FieldDec("frames", AllocatedFrameCount);
+            Telemetry.End();
+
+            SerialCom1.Write("[BASALT] Per-CPU CpuLocal active (cpu=0 gs_base=");
+            SerialCom1.WriteHex((ulong)check);
+            SerialCom1.WriteLine(")");
+        }
+    }
+}

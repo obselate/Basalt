@@ -5,7 +5,7 @@ namespace Basalt.Kernel.Arch.X86_64
     /// <summary>Captures the UEFI Graphics Output Protocol linear framebuffer for early boot status banners.</summary>
     internal static unsafe class GopConsole
     {
-        /// <summary>Physical base address of the UEFI linear framebuffer.</summary>
+        /// <summary>Active virtual or physical base address of the UEFI linear framebuffer.</summary>
         internal static ulong FrameBufferBase;
 
         /// <summary>Total byte size of the UEFI linear framebuffer.</summary>
@@ -43,6 +43,16 @@ namespace Basalt.Kernel.Arch.X86_64
             Height = gop->Mode->Info->VerticalResolution;
             Stride = gop->Mode->Info->PixelsPerScanLine;
             return true;
+        }
+
+        /// <summary>Rebases the framebuffer pointer into the kernel higher-half direct physical map.</summary>
+        /// <param name="higherHalfBase">Higher-half direct physical map base address.</param>
+        internal static void RebaseToHigherHalf(ulong higherHalfBase)
+        {
+            if (FrameBufferBase != 0 && FrameBufferBase < higherHalfBase)
+            {
+                FrameBufferBase += higherHalfBase;
+            }
         }
 
         /// <summary>Draws a solid horizontal status banner at the top of the linear framebuffer.</summary>

@@ -2,17 +2,19 @@ using System;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
+using System.Threading;
 using Basalt.Kernel;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Audit;
 using Basalt.Kernel.Capabilities;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
+using Basalt.Kernel.Sync;
 using Basalt.Kernel.Tasks;
 
 namespace Basalt.Kernel.Tests
 {
-    /// <summary>Runs deterministic host-side unit tests and a 50,000-step seeded fuzzer against pure Ring-0 kernel code.</summary>
+    /// <summary>Runs deterministic host-side unit tests, parallel spinlock stress, PE32+ loader checks, and a 50,000-step seeded fuzzer against pure Ring-0 kernel code.</summary>
     internal static unsafe class KernelTestsProgram
     {
         /// <summary>Default number of deterministic fuzz operations executed per run.</summary>
@@ -21,9 +23,12 @@ namespace Basalt.Kernel.Tests
         /// <summary>Base Ring-3 virtual address used for host VMO mapping tests.</summary>
         private const ulong TestVirtBase = 0x0000_0080_0100_0000UL;
 
+        /// <summary>Standard PE32+ Ring-3 preferred load address inside PML4[0].</summary>
+        private const ulong PePreferredBase = 0x0000_0001_4000_0000UL;
+
         /// <summary>Entry point parsing optional seed and op count arguments and executing every kernel test suite.</summary>
         /// <param name="args">Command-line arguments supporting --seed and --ops.</param>
-        /// <returns>Zero when every unit test and seeded fuzz check passes, or 1 on failure.</returns>
+        /// <returns>Zero when every unit, concurrency, PE32+, and seeded fuzz check passes, or 1 on failure.</returns>
         internal static int Main(string[] args)
         {
             ulong seed = BootOptions.DefaultSeed;
@@ -52,10 +57,12 @@ namespace Basalt.Kernel.Tests
                 TestPhysicalAllocatorAnd2M();
                 TestPageTablesWxAndSupervisorBoundary();
                 TestVmoCapabilityLifecycle();
+                TestPeImageLoaderAndNullGuard();
+                TestParallelSpinLocksAndAllocator();
                 TestSeededFuzz(seed, fuzzOps);
 
                 sw.Stop();
-                Console.WriteLine($"[HOST-TEST] All 6 suites passed (fuzz_ops={fuzzOps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, elapsed={sw.ElapsedMilliseconds}ms)");
+                Console.WriteLine($"[HOST-TEST] All 8 suites passed (fuzz_ops={fuzzOps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, elapsed={sw.ElapsedMilliseconds}ms)");
                 return 0;
             }
             catch (Exception ex)
@@ -168,7 +175,7 @@ namespace Basalt.Kernel.Tests
             Assert(KernelAudit.VerifyAll().Passed, "Audit failed after TestHandleCodecAndGenerations");
         }
 
-        /// <summary>Verifies 4 KiB and 2 MiB zero-on-allocate, double-free safety, and bitmap popcount conservation.</summary>
+        /// <summary>Verifies 4 KiB, contiguous 16 KiB, and 2 MiB zero-on-allocate, double-free safety, and bitmap popcount conservation.</summary>
         private static void TestPhysicalAllocatorAnd2M()
         {
             ResetKernelWorld();
@@ -192,6 +199,16 @@ namespace Basalt.Kernel.Tests
             Assert(v2[0] == 0 && v2[511] == 0, "Reallocated 4 KiB frame was not zeroed");
             PhysicalAllocator.FreeFrame4K(f2);
 
+            ulong contig = PhysicalAllocator.AllocZeroContiguous4K(4u);
+            Assert(contig != 0 && (contig & 0xFFFUL) == 0, "16 KiB contiguous alloc failed");
+            ulong* cv = (ulong*)PhysicalAllocator.PhysToVirt(contig);
+            Assert(cv[0] == 0 && cv[(4 * 512) - 1] == 0, "16 KiB contiguous block not zeroed");
+            for (ulong i = 0; i < 4; i++)
+            {
+                PhysicalAllocator.FreeFrame4K(contig + (i * PhysicalAllocator.Page4K));
+            }
+            Assert(PhysicalAllocator.FreeFrameCount == baseline, "16 KiB contiguous free accounting mismatch");
+
             ulong m1 = PhysicalAllocator.AllocZeroFrame2M();
             Assert(m1 != 0 && (m1 & 0x1F_FFFFUL) == 0, "2 MiB alloc failed");
             ulong* mv = (ulong*)PhysicalAllocator.PhysToVirt(m1);
@@ -204,7 +221,7 @@ namespace Basalt.Kernel.Tests
             Assert(report.Passed && report.FreeBitmapPopcount == baseline, "Allocator popcount audit failed");
         }
 
-        /// <summary>Verifies PML4 W^X enforcement, user-range bounds, supervisor boundary auditing, and exact page-table reclamation.</summary>
+        /// <summary>Verifies PML4[0..255] user range, 64 KiB null guard, W^X enforcement, supervisor boundary auditing, and exact page-table reclamation.</summary>
         private static void TestPageTablesWxAndSupervisorBoundary()
         {
             ResetKernelWorld();
@@ -216,20 +233,23 @@ namespace Basalt.Kernel.Tests
             Assert(frame != 0, "AllocZeroFrame4K failed");
 
             Assert(!PageTables.MapUser4K(taskPml4, TestVirtBase, frame, writable: true, executable: true), "MapUser4K must reject RWX");
-            Assert(!PageTables.MapUser4K(taskPml4, 0x1000UL, frame, writable: true, executable: false), "MapUser4K must reject PML4[0]");
+            Assert(!PageTables.MapUser4K(taskPml4, 0x0UL, frame, writable: true, executable: false), "MapUser4K must reject address 0");
+            Assert(!PageTables.MapUser4K(taskPml4, 0xF000UL, frame, writable: true, executable: false), "MapUser4K must reject 64 KiB null guard");
             Assert(!PageTables.MapUser4K(taskPml4, PageTables.HigherHalfBase, frame, writable: true, executable: false), "MapUser4K must reject higher half");
             Assert(!PageTables.MapUser4K(taskPml4, TestVirtBase + 1UL, frame, writable: true, executable: false), "MapUser4K must reject unaligned vaddr");
 
+            Assert(PageTables.MapUser4K(taskPml4, PePreferredBase, frame, writable: false, executable: true), "MapUser4K must accept PML4[0] address 0x140000000");
             Assert(PageTables.MapUser4K(taskPml4, TestVirtBase, frame, writable: true, executable: false), "Valid RW+NX MapUser4K failed");
-            Assert(PageTables.CountUserTableFrames(taskPml4) == 4, "Expected PML4 + PDPT + PD + PT = 4 table frames");
+            Assert(PageTables.CountUserTableFrames(taskPml4) == 7, "Expected PML4 + 2*(PDPT+PD+PT) = 7 table frames");
             Assert(PageTables.AuditTaskUserWx(taskPml4) == 0, "Expected 0 W^X violations");
             Assert(PageTables.AuditSupervisorBoundary(taskPml4) == 0, "Expected 0 supervisor violations");
 
             ulong* kernelPml4 = (ulong*)KernelPlatform.PhysToVirt(PageTables.Pml4Physical);
             kernelPml4[0] = PageTables.PtePresent | PageTables.PteUser;
-            Assert(PageTables.AuditSupervisorBoundary(PageTables.Pml4Physical) >= 1, "Supervisor boundary audit must catch U=1 in PML4[0]");
+            Assert(PageTables.AuditSupervisorBoundary(PageTables.Pml4Physical) >= 1, "Supervisor boundary audit must catch present lower-half entry in kernel PML4");
             kernelPml4[0] = 0;
 
+            Assert(PageTables.UnmapUser4K(taskPml4, PePreferredBase), "UnmapUser4K in PML4[0] failed");
             Assert(PageTables.UnmapUser4K(taskPml4, TestVirtBase), "UnmapUser4K failed");
             Assert(!PageTables.UnmapUser4K(taskPml4, TestVirtBase), "Double unmap should return false");
 
@@ -239,7 +259,7 @@ namespace Basalt.Kernel.Tests
             Assert(KernelAudit.VerifyAll().Passed, "Final PageTables audit failed");
         }
 
-        /// <summary>Verifies VMO creation, cross-task mapping, W^X rejection, monotonic attenuation, revocation, and zero-leak teardown.</summary>
+        /// <summary>Verifies VMO creation, cross-task mapping, W^X rejection, monotonic attenuation, revocation shootdown, and zero-leak teardown.</summary>
         private static void TestVmoCapabilityLifecycle()
         {
             ResetKernelWorld();
@@ -262,15 +282,310 @@ namespace Basalt.Kernel.Tests
             Assert(KernelAudit.VerifyAll().Passed, "Live VMO audit failed");
 
             ulong flushBefore = KernelPlatform.TlbFlushCount;
+            ulong shootBefore = KernelPlatform.TlbShootdownCount;
             Assert(VmoStore.Revoke(owner, roCap) == KernelStatus.AccessDenied, "Derived handle cannot revoke");
             Assert(VmoStore.Revoke(owner, vmoCap) == KernelStatus.Ok, "Owner revoke failed");
             Assert(KernelPlatform.TlbFlushCount == flushBefore + 1, "Revoke must trigger global TLB flush");
+            Assert(KernelPlatform.TlbShootdownCount == shootBefore + 1, "Revoke must issue TLB shootdown");
             Assert(VmoStore.Map(owner, peerCap, roCap, TestVirtBase + 0x20_0000UL, 0, PageTables.Page4K, MapProt.Read, out _) == KernelStatus.InvalidHandle, "Revoked derived handle must be invalidated");
 
             TaskManager.DestroyHostTask(peer);
             TaskManager.DestroyHostTask(owner);
             Assert(PhysicalAllocator.FreeFrameCount == baseline, "VMO lifecycle leaked physical frames");
             Assert(KernelAudit.VerifyAll().Passed, "Post-teardown VMO audit failed");
+        }
+
+        /// <summary>Verifies multi-section PE32+ loading in PML4[0], DIR64 base relocation, W^X rejection, null-guard rejection, and clean teardown.</summary>
+        private static void TestPeImageLoaderAndNullGuard()
+        {
+            ResetKernelWorld();
+            ulong baseline = PhysicalAllocator.FreeFrameCount;
+
+            byte[] pe = BuildTestPe32PlusImage(PePreferredBase, makeRwx: false);
+            TaskControlBlock* task1 = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(task1 != null, "CreateHostTask failed");
+
+            fixed (byte* pePtr = pe)
+            {
+                KernelStatus st = PeImageLoader.LoadPe32Plus(task1, pePtr, (nuint)pe.Length, 0, out ulong entry, out ulong loadedBase);
+                Assert(st == KernelStatus.Ok, $"PeImageLoader preferred base load failed: {st}");
+                Assert(loadedBase == PePreferredBase && entry == PePreferredBase + 0x1000UL, "Unexpected PE entry or base");
+                Assert(KernelAudit.VerifyAll().Passed, "Audit failed after PE32+ load at 0x140000000");
+
+                TaskControlBlock* task2 = TaskManager.CreateHostTask(TaskFlags.None);
+                Assert(task2 != null, "CreateHostTask 2 failed");
+                ulong relocBase = 0x0000_0002_8000_0000UL;
+                KernelStatus relocSt = PeImageLoader.LoadPe32Plus(task2, pePtr, (nuint)pe.Length, relocBase, out ulong relocEntry, out ulong actualBase);
+                Assert(relocSt == KernelStatus.Ok && actualBase == relocBase && relocEntry == relocBase + 0x1000UL, "Relocated PE32+ load failed");
+
+                bool foundRelocatedPtr = false;
+                for (uint v = 0; v < VmoStore.MaxVmos; v++)
+                {
+                    VmoObject* vmo = VmoStore.GetVmoPtr(v);
+                    if (vmo->Active != 0 && vmo->OwnerTaskId == task2->TaskId && vmo->PageCount == 2u)
+                    {
+                        ulong* fl = (ulong*)PhysicalAllocator.PhysToVirt(vmo->FrameListPhys);
+                        ulong* dataPage = (ulong*)PhysicalAllocator.PhysToVirt(fl[0]);
+                        if (dataPage[0] == relocBase + 0x2000UL)
+                        {
+                            foundRelocatedPtr = true;
+                        }
+                    }
+                }
+                Assert(foundRelocatedPtr, "PE32+ DIR64 base relocation did not update .data pointer");
+
+                KernelStatus nullBaseSt = PeImageLoader.LoadPe32Plus(task2, pePtr, (nuint)pe.Length, 0x1000UL, out _, out _);
+                Assert(nullBaseSt == KernelStatus.InvalidArgument, "PE32+ loader must reject null-guard load base");
+                TaskManager.DestroyHostTask(task2);
+            }
+
+            byte[] rwxPe = BuildTestPe32PlusImage(PePreferredBase, makeRwx: true);
+            fixed (byte* rwxPtr = rwxPe)
+            {
+                KernelStatus wxSt = PeImageLoader.LoadPe32Plus(task1, rwxPtr, (nuint)rwxPe.Length, 0, out _, out _);
+                Assert(wxSt == KernelStatus.WxViolation, "PE32+ loader must reject RWX sections");
+            }
+
+            TaskManager.DestroyHostTask(task1);
+            Assert(PhysicalAllocator.FreeFrameCount == baseline, "PE32+ test leaked frames");
+            Assert(KernelAudit.VerifyAll().Passed, "Post-PE32+ audit failed");
+        }
+
+        /// <summary>Builds a 4-section PE32+ test image (.text, .rdata, .data+.bss, .reloc) in a managed byte array.</summary>
+        /// <param name="imageBase">Preferred 64-bit PE image base.</param>
+        /// <param name="makeRwx">True to mark .text as both writable and executable for negative W^X testing.</param>
+        /// <returns>Valid raw PE32+ image bytes.</returns>
+        private static byte[] BuildTestPe32PlusImage(ulong imageBase, bool makeRwx)
+        {
+            byte[] pe = new byte[0x5000];
+            fixed (byte* p = pe)
+            {
+                *(ushort*)(p + 0x00) = 0x5A4D;
+                *(uint*)(p + 0x3C) = 0x80u;
+                byte* hdr = p + 0x80;
+                *(uint*)(hdr + 0) = 0x00004550u;
+                *(ushort*)(hdr + 4) = 0x8664;
+                *(ushort*)(hdr + 6) = 4;
+                *(ushort*)(hdr + 20) = 0xF0;
+                *(ushort*)(hdr + 22) = 0x0022;
+                *(ushort*)(hdr + 24) = 0x020B;
+                *(uint*)(hdr + 40) = 0x1000u;
+                *(ulong*)(hdr + 48) = imageBase;
+                *(uint*)(hdr + 56) = 0x1000u;
+                *(uint*)(hdr + 60) = 0x1000u;
+                *(uint*)(hdr + 80) = 0x6000u;
+                *(uint*)(hdr + 84) = 0x1000u;
+                *(uint*)(hdr + 132) = 16u;
+                *(uint*)(hdr + 176) = 0x5000u;
+                *(uint*)(hdr + 180) = 12u;
+
+                byte* secs = hdr + 24 + 0xF0;
+                uint textChars = makeRwx ? 0xE0000020u : 0x60000020u;
+                *(uint*)(secs + 0 + 8) = 0x100u;
+                *(uint*)(secs + 0 + 12) = 0x1000u;
+                *(uint*)(secs + 0 + 16) = 0x1000u;
+                *(uint*)(secs + 0 + 20) = 0x1000u;
+                *(uint*)(secs + 0 + 36) = textChars;
+
+                *(uint*)(secs + 40 + 8) = 0x100u;
+                *(uint*)(secs + 40 + 12) = 0x2000u;
+                *(uint*)(secs + 40 + 16) = 0x1000u;
+                *(uint*)(secs + 40 + 20) = 0x2000u;
+                *(uint*)(secs + 40 + 36) = 0x40000040u;
+
+                *(uint*)(secs + 80 + 8) = 0x2000u;
+                *(uint*)(secs + 80 + 12) = 0x3000u;
+                *(uint*)(secs + 80 + 16) = 0x1000u;
+                *(uint*)(secs + 80 + 20) = 0x3000u;
+                *(uint*)(secs + 80 + 36) = 0xC0000040u;
+
+                *(uint*)(secs + 120 + 8) = 12u;
+                *(uint*)(secs + 120 + 12) = 0x5000u;
+                *(uint*)(secs + 120 + 16) = 0x1000u;
+                *(uint*)(secs + 120 + 20) = 0x4000u;
+                *(uint*)(secs + 120 + 36) = 0x42000040u;
+
+                p[0x1000] = 0xC3;
+                *(ulong*)(p + 0x2000) = 0x5445535450453332UL;
+                *(ulong*)(p + 0x3000) = imageBase + 0x2000UL;
+                *(uint*)(p + 0x4000) = 0x3000u;
+                *(uint*)(p + 0x4004) = 12u;
+                *(ushort*)(p + 0x4008) = (ushort)((10 << 12) | 0);
+                *(ushort*)(p + 0x400A) = 0;
+            }
+            return pe;
+        }
+
+        /// <summary>Verifies runtime SMP-03 lock rank violation panics and runs 8 concurrent OS threads pounding allocator, VMO, and audit locks.</summary>
+        private static void TestParallelSpinLocksAndAllocator()
+        {
+            ResetKernelWorld();
+            ulong baseline = PhysicalAllocator.FreeFrameCount;
+
+            bool rankViolationCaught = false;
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+            {
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                try
+                {
+                    IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                }
+                catch (InvalidOperationException ex)
+                {
+                    rankViolationCaught = ex.Message.Contains("Lock rank order violation", StringComparison.Ordinal);
+                }
+                finally
+                {
+                    IrqSpinLock.Release(vlk, vTok);
+                }
+            }
+            Assert(rankViolationCaught, "IrqSpinLock must panic on lock rank inversion (rank 1 inside rank 2)");
+
+            const int WorkerCount = 8;
+            const int AllocOpsPerWorker = 2000;
+            const int VmoOpsPerWorker = 1500;
+
+            Exception firstFailure = null;
+            using var allocGate = new ManualResetEventSlim(false);
+            Thread[] allocThreads = new Thread[WorkerCount];
+            for (int w = 0; w < WorkerCount; w++)
+            {
+                int workerIdx = w;
+                allocThreads[w] = new Thread(() =>
+                {
+                    try
+                    {
+                        allocGate.Wait();
+                        ulong rng = 0xBA5A170000000001UL + ((ulong)workerIdx * 0x9E3779B9UL);
+                        for (int i = 0; i < AllocOpsPerWorker; i++)
+                        {
+                            ulong r = NextRand(ref rng);
+                            if ((r & 1UL) == 0)
+                            {
+                                ulong f = PhysicalAllocator.AllocZeroFrame4K();
+                                if (f != 0)
+                                {
+                                    PhysicalAllocator.FreeFrame4K(f);
+                                }
+                            }
+                            else
+                            {
+                                ulong c = PhysicalAllocator.AllocZeroContiguous4K(4u);
+                                if (c != 0)
+                                {
+                                    for (ulong k = 0; k < 4; k++)
+                                    {
+                                        PhysicalAllocator.FreeFrame4K(c + (k * PhysicalAllocator.Page4K));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Interlocked.CompareExchange(ref firstFailure, ex, null);
+                    }
+                });
+                allocThreads[w].Start();
+            }
+
+            allocGate.Set();
+            for (int w = 0; w < WorkerCount; w++)
+            {
+                allocThreads[w].Join();
+            }
+            if (firstFailure != null)
+            {
+                throw new InvalidOperationException($"Parallel allocator worker failed: {firstFailure.Message}", firstFailure);
+            }
+            AuditReport allocAudit = KernelAudit.VerifyAll();
+            Assert(allocAudit.Passed && PhysicalAllocator.FreeFrameCount == baseline, $"Post-parallel allocator audit failed: delta={allocAudit.FrameAccountingDelta}");
+
+            TaskControlBlock*[] workerTasks = new TaskControlBlock*[WorkerCount];
+            for (int w = 0; w < WorkerCount; w++)
+            {
+                workerTasks[w] = TaskManager.CreateHostTask(TaskFlags.None);
+                Assert(workerTasks[w] != null, "Parallel worker task creation failed");
+            }
+
+            using var vmoGate = new ManualResetEventSlim(false);
+            Thread[] vmoThreads = new Thread[WorkerCount];
+            for (int w = 0; w < WorkerCount; w++)
+            {
+                int workerIdx = w;
+                vmoThreads[w] = new Thread(() =>
+                {
+                    try
+                    {
+                        vmoGate.Wait();
+                        TaskControlBlock* myTask = workerTasks[workerIdx];
+                        ulong rng = 0xBA5A170000000099UL + ((ulong)workerIdx * 0x9E3779B9UL);
+                        ulong workerVirtBase = TestVirtBase + ((ulong)workerIdx * 0x1000_0000UL);
+                        ulong lastVmo = 0;
+
+                        for (int i = 0; i < VmoOpsPerWorker; i++)
+                        {
+                            ulong r = NextRand(ref rng);
+                            uint mode = (uint)(r % 3UL);
+                            if (mode == 0)
+                            {
+                                if (lastVmo == 0)
+                                {
+                                    if (VmoStore.Create(myTask, PageTables.Page4K, 0, out ulong h) == KernelStatus.Ok)
+                                    {
+                                        lastVmo = h;
+                                        ulong va = workerVirtBase + (((ulong)(i & 0xFF)) * PageTables.Page4K);
+                                        VmoStore.Map(myTask, 0, h, va, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _);
+                                    }
+                                }
+                                else
+                                {
+                                    VmoStore.Grant(myTask, lastVmo, RightsMask.Read | RightsMask.Map, out _);
+                                }
+                            }
+                            else if (mode == 1 && lastVmo != 0)
+                            {
+                                VmoStore.Revoke(myTask, lastVmo);
+                                lastVmo = 0;
+                            }
+                            else if ((i & 63) == 0)
+                            {
+                                AuditReport audit = KernelAudit.VerifyAll();
+                                if (!audit.Passed)
+                                {
+                                    throw new InvalidOperationException($"Parallel audit failed on worker {workerIdx} iter {i}: delta={audit.FrameAccountingDelta}");
+                                }
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Interlocked.CompareExchange(ref firstFailure, ex, null);
+                    }
+                });
+                vmoThreads[w].Start();
+            }
+
+            vmoGate.Set();
+            for (int w = 0; w < WorkerCount; w++)
+            {
+                vmoThreads[w].Join();
+            }
+
+            if (firstFailure != null)
+            {
+                throw new InvalidOperationException($"Parallel VMO worker failed: {firstFailure.Message}", firstFailure);
+            }
+
+            for (int w = 0; w < WorkerCount; w++)
+            {
+                TaskManager.DestroyHostTask(workerTasks[w]);
+            }
+
+            AuditReport postAudit = KernelAudit.VerifyAll();
+            Assert(postAudit.Passed, $"Post-parallel audit failed: delta={postAudit.FrameAccountingDelta}");
+            Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Parallel stress leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
         }
 
         /// <summary>Executes a deterministic seeded fuzz run verifying double-entry RAM, W^X, and handle integrity at scale.</summary>

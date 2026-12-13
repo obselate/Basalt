@@ -4,9 +4,10 @@ Basalt is a capability-based hybrid microkernel operating system built in .NET 1
 
 ## Current Verified Status
 
-- **Stage 1 (Verified):** Direct 64-bit UEFI `PE32+` boot (`BOOTX64.EFI`), mandatory `2020+ x86_64` `CPUID` floor, ACPI 2.0+ `RSDP`, `ExitBootServices`, `GDT`/`TSS` (`IST1`/`IST2`)/256-entry `IDT`, 4-level `W^X` `PML4` with higher-half direct map, and live `#PF`/`#GP` recovery.
-- **Stage 2 (Verified):** Physical `4 KiB`/`2 MiB` zero-on-allocate frame allocator, isolated Ring-3 `CR3` tasks in `PML4[1..255]`, 64-bit generational capability handles, sealed syscall trampoline, `VmoCreate`/`VmoMap`/`VmoGrant`/`VmoRevoke`, `KillAndNotify` and `TaskFlags.FreezeOnFault`, and exact zero-leak reclamation.
-- **Verification Infrastructure (Verified):** Dual-target host unit and 50,000-step seeded fuzz suite (`tests/Basalt.Kernel.Tests`), double-entry RAM and `PML4` invariant auditor (`KernelAudit.VerifyAll`), runtime `\EFI\BASALT\BOOT.CFG` and UEFI `LoadOptions` mode control, structured `@EVENT` serial telemetry, reproducible `/Brepro` SHA-256 gate, and 100% XML documentation coverage across all assemblies and tools.
+- **Stage 1 (Verified):** Direct 64-bit UEFI `PE32+` boot (`BOOTX64.EFI`), mandatory `2020+ x86_64` `CPUID` floor, ACPI 2.0+ `RSDP`, `ExitBootServices`, 4-level `W^X` `PML4` with higher-half direct map (`0xFFFF_8000_0000_0000+`), permanent higher-half Ring-0 transition (`RIP`, `RSP`, `GDTR`, `IDTR`, and `GS_BASE` rebased via PE32+ `DIR64` fixups with `PML4[0]` cleared), remapped and masked 8259 PIC (`0x20..0x2F`), per-CPU `CpuLocal` + `SWAPGS` + per-core `GDT`/`TSS` (`IST1`/`IST2`), and live `#PF`/`#GP` recovery.
+- **Stage 2 (Verified):** Physical `4 KiB`, contiguous multi-page, and `2 MiB` zero-on-allocate frame allocator with roving `tzcnt` cursor, isolated Ring-3 `CR3` tasks across `PML4[0..255]` above the `64 KiB` null guard, 64-bit generational capability handles, sealed syscall trampoline, `VmoCreate`/`VmoMap`/`VmoGrant`/`VmoRevoke`, `KillAndNotify` and `TaskFlags.FreezeOnFault`, and exact zero-leak reclamation.
+- **Stage 3 Step 0 Pre-SMP Foundation (Verified):** Higher-half Ring-0 residency opening `0x10000..0x0000_7FFF_FFFF_FFFF` (`PML4[0..255]`) to Ring 3, per-CPU `CpuLocal` + `SWAPGS` + per-core `GDT`/`TSS`/stacks, preemptive `ThreadControlBlock` with `RFLAGS = 0x202` (`IF=1`), `XSAVEOPT`/`XRSTOR` SIMD preservation, and guard-paged `16 KiB` stack VMOs, multi-section `PE32+` `W^X` VMO loader (`PeImageLoader`) verified live at `0x0000_0001_4000_0000` with null-guard and stack-guard `#PF` traps, plus ranked IRQ-safe ticket spinlocks and per-task `ActiveCpuMask` TLB shootdown hooks.
+- **Verification Infrastructure (Verified):** Dual-target host test suite (8 suites including `PeImageLoader`, 8-thread parallel spinlock/allocator/VMO/audit stress, and a 50,000-step seeded fuzzer in `tests/Basalt.Kernel.Tests`), atomic double-entry RAM and `PML4` invariant auditor (`KernelAudit.VerifyAll`), runtime `\EFI\BASALT\BOOT.CFG` and UEFI `LoadOptions` mode control, structured `@EVENT` serial telemetry, reproducible `/Brepro` SHA-256 gate, static `InvariantCodeAudit`, and 100% XML documentation coverage across all five assemblies.
 
 ## Prerequisites
 
@@ -16,7 +17,7 @@ Basalt is a capability-based hybrid microkernel operating system built in .NET 1
 
 ## Build and Verify
 
-Run the full verification pipeline (docs lint, host tests and 50,000-step seeded fuzz, `/Brepro` determinism check, 100% XML-doc coverage audit, PE32+ `W^X` and LoC gates, plus `QEMU` `stage1`, `stage2`, and `boot` runs using one identical `BOOTX64.EFI`):
+Run the full verification pipeline (docs lint, 8 host test suites and 50,000-step seeded fuzz, `/Brepro` determinism check, 100% XML-doc coverage audit, PE32+ `W^X` and engineering invariant audits, plus `QEMU` `stage1`, `stage2`, and `boot` runs using one identical `BOOTX64.EFI`):
 
 ```sh
 bash scripts/verify.sh

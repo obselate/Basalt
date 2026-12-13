@@ -15,11 +15,14 @@ namespace Basalt.Kernel
         internal fixed byte Bytes[65536];
     }
 
-    /// <summary>Implements the UEFI EfiMain entry point, Stage 1 bring-up, runtime mode dispatch, and double-entry verification.</summary>
+    /// <summary>Implements the UEFI EfiMain entry point, higher-half kernel pivot, Stage 1 bring-up, and runtime mode dispatch.</summary>
     internal static unsafe class KernelEntry
     {
         /// <summary>Static memory map capture buffer.</summary>
         internal static MemoryMapBuffer64KiB MemoryMap;
+
+        /// <summary>Parsed boot configuration preserved across the permanent higher-half stack pivot.</summary>
+        private static BootConfig _bootConfig;
 
         /// <summary>Retries GetMemoryMap and ExitBootServices until firmware relinquishes platform ownership.</summary>
         /// <param name="imageHandle">UEFI image handle passed to EfiMain.</param>
@@ -66,7 +69,7 @@ namespace Basalt.Kernel
             return false;
         }
 
-        /// <summary>Triggers controlled Ring-0 #PF (write to RX kernel text) and #GP (non-canonical access) faults and verifies recovery.</summary>
+        /// <summary>Triggers controlled Ring-0 #PF (write to higher-half RX kernel text) and #GP (non-canonical access) faults and verifies recovery.</summary>
         /// <returns>True if both hardware exceptions were caught with expected vector, error code, and CR2.</returns>
         private static bool RunFaultSelfTests()
         {
@@ -119,10 +122,10 @@ namespace Basalt.Kernel
             return true;
         }
 
-        /// <summary>Primary UEFI PE32+ entry point for BOOTX64.EFI.</summary>
+        /// <summary>Primary UEFI PE32+ entry point for BOOTX64.EFI executing early firmware handoff and higher-half transition.</summary>
         /// <param name="imageHandle">Firmware handle identifying the loaded EFI image.</param>
         /// <param name="systemTable">Firmware pointer to the UEFI System Table.</param>
-        /// <returns>Zero on normal exit (never reached under bare-metal halt or QEMU debug-exit).</returns>
+        /// <returns>Zero on normal exit (never reached after pivoting to higher half).</returns>
         [UnmanagedCallersOnly(EntryPoint = "EfiMain")]
         internal static ulong EfiMain(void* imageHandle, EfiSystemTable* systemTable)
         {
@@ -135,13 +138,13 @@ namespace Basalt.Kernel
                 CpuNative.QemuExit(0x21);
             }
 
-            BootConfig config = UefiBootOptionsReader.Read(imageHandle, systemTable);
+            _bootConfig = UefiBootOptionsReader.Read(imageHandle, systemTable);
             Telemetry.Begin("boot", "config", "pass");
-            Telemetry.FieldStr("mode", config.Mode == BootMode.Verify ? "verify" : "boot");
-            Telemetry.FieldDec("stage_req", config.Stage);
-            Telemetry.FieldHex("seed", config.Seed);
-            Telemetry.FieldDec("smoke", config.BootSmoke);
-            Telemetry.FieldDec("source", (ulong)config.Source);
+            Telemetry.FieldStr("mode", _bootConfig.Mode == BootMode.Verify ? "verify" : "boot");
+            Telemetry.FieldDec("stage_req", _bootConfig.Stage);
+            Telemetry.FieldHex("seed", _bootConfig.Seed);
+            Telemetry.FieldDec("smoke", _bootConfig.BootSmoke);
+            Telemetry.FieldDec("source", (ulong)_bootConfig.Source);
             Telemetry.End();
 
             if (GopConsole.Initialize(systemTable))
@@ -170,8 +173,6 @@ namespace Basalt.Kernel
             Telemetry.End();
             SerialCom1.WriteLine("[BASALT] ExitBootServices complete");
 
-            DescriptorTables.Initialize();
-
             fixed (MemoryMapBuffer64KiB* mapStorage = &MemoryMap)
             {
                 if (!PhysicalAllocatorUefiInit.Initialize(mapStorage->Bytes, mapSize, descSize))
@@ -181,11 +182,58 @@ namespace Basalt.Kernel
                 }
             }
 
-            if (!PageTablesBootInit.Initialize())
+            if (!PageTablesBootInit.PrepareHigherHalfAndActivate(out _))
             {
                 GopConsole.FillBanner(0x00CC2222u, 32);
                 CpuNative.QemuExit(0x21);
             }
+
+            GopConsole.RebaseToHigherHalf(PageTables.HigherHalfBase);
+
+            ulong higherHalfStackTop = CpuLocal.AllocateHigherHalfBootStack();
+            ulong continuation = (ulong)(delegate* unmanaged<void>)&HigherHalfContinue;
+            if (continuation < PageTables.HigherHalfBase)
+            {
+                continuation += PageTables.HigherHalfBase;
+            }
+            CpuNative.JumpToHigherHalf(higherHalfStackTop, continuation);
+            return 0;
+        }
+
+        /// <summary>Higher-half kernel continuation invoked permanently on a higher-half stack with zero low-half return frames.</summary>
+        [UnmanagedCallersOnly]
+        private static void HigherHalfContinue()
+        {
+            ulong reclaimed = PageTables.ReleaseLowerHalfIdentityMap();
+            ulong currentRip = CpuNative.GetCurrentRip();
+            ulong currentRsp = CpuNative.ReadRsp();
+
+            if (currentRip < PageTables.HigherHalfBase ||
+                currentRsp < PageTables.HigherHalfBase ||
+                PageTablesBootInit.AppliedRelocationCount == 0)
+            {
+                Telemetry.Begin("stage1", "higher_half", "fail");
+                Telemetry.End();
+                SerialCom1.WriteLine("[FAIL] Higher-half RIP/RSP/relocation verification failed");
+                GopConsole.FillBanner(0x00CC2222u, 32);
+                CpuNative.QemuExit(0x21);
+            }
+
+            Telemetry.Begin("stage1", "higher_half", "pass");
+            Telemetry.FieldHex("rip", currentRip);
+            Telemetry.FieldHex("rsp", currentRsp);
+            Telemetry.FieldDec("relocs", PageTablesBootInit.AppliedRelocationCount);
+            Telemetry.FieldDec("reclaimed", reclaimed);
+            Telemetry.End();
+
+            SerialCom1.Write("[BASALT] Higher-half Ring-0 active (rip=");
+            SerialCom1.WriteHex(currentRip);
+            SerialCom1.Write(" relocs=");
+            SerialCom1.WriteDec(PageTablesBootInit.AppliedRelocationCount);
+            SerialCom1.WriteLine(")");
+
+            DescriptorTables.InitializeIdt();
+            CpuLocal.InitializeBsp();
 
             if (!RunFaultSelfTests())
             {
@@ -206,11 +254,13 @@ namespace Basalt.Kernel
             Telemetry.End();
             SerialCom1.WriteLine("[PASS] STAGE1");
 
+            BootConfig config = _bootConfig;
+
             if (config.Mode == BootMode.Verify && config.Stage == 1)
             {
                 GopConsole.FillBanner(0x0022AA44u, 32);
                 CpuNative.QemuExit(0x10);
-                return 0;
+                return;
             }
 
             if (config.Mode == BootMode.Boot)
@@ -239,7 +289,7 @@ namespace Basalt.Kernel
                 {
                     CpuNative.HaltLoop();
                 }
-                return 0;
+                return;
             }
 
             if (!Stage2Proof.Run(config.Seed))
@@ -262,7 +312,6 @@ namespace Basalt.Kernel
             Telemetry.End();
             SerialCom1.WriteLine("[PASS] STAGE2");
             CpuNative.QemuExit(0x10);
-            return 0;
         }
     }
 }

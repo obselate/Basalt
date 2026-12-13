@@ -74,7 +74,7 @@ namespace Basalt.Kernel.Arch.X86_64
         internal ulong Ss;
     }
 
-    /// <summary>Dispatches hardware exceptions from IDT stubs to Ring-3 fault handling or controlled Ring-0 self-tests.</summary>
+    /// <summary>Dispatches hardware exceptions and external interrupts from IDT stubs to thread handling or Ring-0 self-tests.</summary>
     internal static unsafe class TrapDispatcher
     {
         /// <summary>Armed exception vector expected by a Ring-0 boot self-test, or 0 when disarmed.</summary>
@@ -95,6 +95,9 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>CR2 linear address captured when the self-test fault was a #PF (vector 14).</summary>
         internal static ulong CapturedCr2;
 
+        /// <summary>Total count of non-exception external interrupt vectors (>= 32) observed safely without killing tasks.</summary>
+        internal static ulong ExternalInterruptCount;
+
         /// <summary>Arms a one-shot Ring-0 self-test fault trap that redirects execution to <paramref name="resumeRip"/>.</summary>
         /// <param name="expectedVector">Expected x86_64 exception vector number.</param>
         /// <param name="resumeRip">Instruction pointer to resume at after capturing fault telemetry.</param>
@@ -113,9 +116,15 @@ namespace Basalt.Kernel.Arch.X86_64
         [UnmanagedCallersOnly(EntryPoint = "BasaltTrapDispatch")]
         internal static void Dispatch(TrapFrame* frame)
         {
+            if (frame->Vector >= 32UL)
+            {
+                ExternalInterruptCount++;
+                return;
+            }
+
             if ((frame->Cs & 3UL) == 3UL)
             {
-                TaskManager.HandleRing3Fault(frame);
+                ThreadManager.HandleRing3Exception(frame);
                 return;
             }
 
@@ -130,15 +139,15 @@ namespace Basalt.Kernel.Arch.X86_64
                 return;
             }
 
-            SerialCom1.Write("[PANIC] Unhandled trap vec=");
-            SerialCom1.WriteDec(frame->Vector);
-            SerialCom1.Write(" err=");
-            SerialCom1.WriteHex(frame->ErrorCode);
-            SerialCom1.Write(" rip=");
-            SerialCom1.WriteHex(frame->Rip);
-            SerialCom1.Write(" cr2=");
-            SerialCom1.WriteHex(CpuNative.ReadCr2());
-            SerialCom1.WriteLine("");
+            SerialCom1.WriteUnlocked("[PANIC] Unhandled trap vec=");
+            SerialCom1.WriteDecUnlocked(frame->Vector);
+            SerialCom1.WriteUnlocked(" err=");
+            SerialCom1.WriteHexUnlocked(frame->ErrorCode);
+            SerialCom1.WriteUnlocked(" rip=");
+            SerialCom1.WriteHexUnlocked(frame->Rip);
+            SerialCom1.WriteUnlocked(" cr2=");
+            SerialCom1.WriteHexUnlocked(CpuNative.ReadCr2());
+            SerialCom1.WriteLineUnlocked("");
             GopConsole.FillBanner(0x00CC2222u, 32);
             CpuNative.QemuExit(0x21);
         }
