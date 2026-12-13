@@ -29,15 +29,15 @@ fn HandleSupervisorFault(fault: FaultRecord, debugger: Channel) -> int32 {
 | **Ring-0 Microkernel** | `.NET 11.0.100` SDK (`net11.0`, `C# 15`), direct `ilc 11.0.0` (`--systemmodule:Basalt.ZeroCore --instruction-set:base,-optimistic --noscan --noinlinetls -O`), `<NoStdLib>true</NoStdLib>`, `Basalt.ZeroCore`, `clang`, `lld-link /Brepro`, `boot_trap.S` | Deterministic standalone 64-bit `PE32+` `BOOTX64.EFI` (`/subsystem:efi_application /entry:EfiMain /nodefaultlib /base:0x100000`) with zero GC heap in Ring 0 |
 | **Dual-Target Host Tests** | `.NET 11.0.100` (`tests/Basalt.Kernel.Tests`, zero external NuGet dependencies) compiling pure Ring-0 `.cs` sources over a 32 MiB aligned host RAM arena | Sub-second unit test suite and 50,000-step deterministic seeded fuzzer executing before every `QEMU` boot |
 | **Ring-3 Native `SIPs`** | `G#` (`Gsharp.NET.Sdk` targeting `net11.0` NativeAOT, introduced in Stage 3) | Isolated user-space services (`Supervisor.gs`, `RingBench.gs`, `NvmeDriver.gs`, fuzz and chaos workers) |
-| **Host Build and CI Runners** | `.NET 11` file-based single-file execution (`dotnet run --file tools/mkimage.cs`, `dotnet run --file tools/verify.cs`) | Builds FAT32 UEFI disk images with `\EFI\BASALT\BOOT.CFG`, enforces `/Brepro` determinism, audits 100% XML doc coverage, launches `QEMU` (`OVMF` + `KVM`/`TCG`), and parses `@EVENT` telemetry |
+| **Host Build and CI Runners** | Modular `.NET 11` projects (`tools/Basalt.ImageBuilder`, `tools/Basalt.Verify`) | Builds FAT32 UEFI disk images with `\EFI\BASALT\BOOT.CFG`, enforces `/Brepro` determinism, audits 100% XML doc coverage across all five assemblies, checks static engineering invariants, launches `QEMU` (`OVMF` + `KVM`/`TCG`), and parses `@EVENT` telemetry |
 
 ### Five Permanent Verification Pillars
 
 1. **Dual-Target Host Unit and Seeded Fuzz Suite:** Pure Ring-0 modules (`CapabilityTypes`, `BootOptions`, `PhysicalAllocator`, `PageTables`, `VmoStore`, `KernelAudit`) route hardware access exclusively through `KernelPlatform` (`PhysToVirt`, `InvalidatePage`, `FlushTlbGlobal`, `Panic`) so identical source files compile into both `BOOTX64.EFI` and `tests/Basalt.Kernel.Tests` with zero preprocessor conditionals.
 2. **Double-Entry RAM and `PML4` Invariant Auditor (`KernelAudit.VerifyAll`):** Verifies `CountBitmapFreeFrames() == FreeFrameCount`, exact frame conservation (`Free + KernelTableFrames + TaskFrames + VmoFrames == TotalFrames`), `0` `W^X` violations across kernel and task tables, `0` supervisor-boundary violations (`U == 0` in `PML4[0]` and `PML4[256..511]`), and `0` handle or VMO cross-reference integrity errors.
 3. **Single-Binary Runtime Mode and Seed Control:** `UefiBootOptionsReader` parses `\EFI\BASALT\BOOT.CFG` (via `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL`) and UEFI `LoadOptions` (via `EFI_LOADED_IMAGE_PROTOCOL`, higher precedence) before `ExitBootServices`. Keys: `mode=boot|verify`, `stage=1|2`, `seed=0x...`, and `boot_smoke=0|1`. One immutable `BOOTX64.EFI` binary runs production boot and every verification stage.
-4. **Structured `@EVENT` Serial Telemetry:** Every gate emits `@EVENT stage=<stage> gate=<gate> status=<pass|fail> [key=value ...]` over `COM1`. `tools/verify.cs` parses these records into key-value dictionaries and asserts exact numeric invariants rather than fragile prose substring checks.
-5. **Reproducible `/Brepro` SHA-256 and 100% XML Documentation Gate:** `tools/verify.cs` executes a clean non-incremental rebuild requiring matching SHA-256 digests of `BOOTX64.EFI`, and audits every compiled assembly (`Basalt.ZeroCore.dll`, `Basalt.Kernel.dll`, `Basalt.Kernel.Tests.dll`) plus `tools/*.cs` via `System.Reflection.Metadata` to enforce 100% XML documentation on every type, enum, enum member, field, constant, property, indexer, constructor, method, `<typeparam>`, `<param>`, and non-void `<returns>`.
+4. **Structured `@EVENT` Serial Telemetry:** Every gate emits `@EVENT stage=<stage> gate=<gate> status=<pass|fail> [key=value ...]` over `COM1`. `tools/Basalt.Verify` (`TelemetryParser` and `QemuStageRunner`) parses these records into key-value dictionaries and asserts exact numeric invariants rather than fragile prose substring checks.
+5. **Reproducible `/Brepro` SHA-256 and 100% XML Documentation Gate:** `tools/Basalt.Verify` (`PeImageAudit`, `XmlDocCoverageAudit`, and `InvariantCodeAudit`) executes a clean non-incremental rebuild requiring matching SHA-256 digests of `BOOTX64.EFI`, enforces static `engineering-invariants.md` rules including anti-monolith per-file caps (`VER-02`), and audits all five compiled assemblies (`Basalt.ZeroCore.dll`, `Basalt.Kernel.dll`, `Basalt.Kernel.Tests.dll`, `Basalt.ImageBuilder.dll`, `Basalt.Verify.dll`) via `System.Reflection.Metadata` to enforce 100% XML documentation on every type, enum, enum member, field, constant, property, indexer, constructor, method, `<typeparam>`, `<param>`, and non-void `<returns>`.
 
 ### Mandatory 2020+ `x86_64` Hardware Floor
 
@@ -110,7 +110,7 @@ Native Ring-3 calls enter Ring 0 via `syscall` exclusively from the sealed capab
 
 - Zero page-table entries anywhere in `PML4` set `Write` and clear `NX` simultaneously (`W^X`), and zero entries in `PML4[0]` or `PML4[256..511]` expose `U=1`.
 - `KernelAudit.VerifyAll()` confirms `FreeBitmapPopcount == FreeFrameCount`, `Free + KernelTableFrames == TotalFrames` (`delta=0`), `rwx=0`, `sup=0`, and `handles=0`.
-- Verified via `dotnet run --file tools/verify.cs -- stage1` and `boot`: live `#PF` write to kernel `RX` text (`vec=14`) and `#GP` (`vec=13`) recover cleanly, `11` Stage 1 `@EVENT` records and `13` boot-mode `@EVENT` records pass with `QEMU` exit `33`.
+- Verified via `dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- stage1` and `boot`: live `#PF` write to kernel `RX` text (`vec=14`) and `#GP` (`vec=13`) recover cleanly, `11` Stage 1 `@EVENT` records and `13` boot-mode `@EVENT` records pass with `QEMU` exit `33`.
 
 ## Stage 2: Physical Frame Allocator, Handle Table, Ring-3 Tasks, and VMOs (Verified)
 
@@ -156,7 +156,7 @@ Before AP bring-up or Calls `4..9`, resolve all five Stage 1/2 bring-up shortcut
 
 ### Verification Gate
 
-Run `dotnet run --file tools/verify.cs -- stage3` on 4+ `QEMU` SMP vCPUs (`-smp 4`). Sixteen concurrent Ring-3 `G#` threads exchange 10,000,000 zero-copy ring messages and linear handle moves under `1 kHz` verify-mode preemption with zero lost wakeups. A forced worker kill verifies `FaultRecord` delivery to `Supervisor.gs`, zero leaked physical frames, clean worker respawn, and passing Stage 3 `@EVENT` telemetry. A paired `mode=boot` idle check confirms zero periodic ticks on uncontended cores.
+Run `dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- stage3` on 4+ `QEMU` SMP vCPUs (`-smp 4`). Sixteen concurrent Ring-3 `G#` threads exchange 10,000,000 zero-copy ring messages and linear handle moves under `1 kHz` verify-mode preemption with zero lost wakeups. A forced worker kill verifies `FaultRecord` delivery to `Supervisor.gs`, zero leaked physical frames, clean worker respawn, and passing Stage 3 `@EVENT` telemetry. A paired `mode=boot` idle check confirms zero periodic ticks on uncontended cores.
 
 ## Stage 4: Zero-Syscall Pico-Processes and User-Space Trap Reflection (Calls `10` to `11`)
 
@@ -174,7 +174,7 @@ Run `dotnet run --file tools/verify.cs -- stage3` on 4+ `QEMU` SMP vCPUs (`-smp 
 
 ### Verification Gate
 
-Run `dotnet run --file tools/verify.cs -- stage4`. Unmodified minimal static `ELF` and `PE32+` guest test binaries run concurrently in separate Pico-processes with 100% of guest `syscall` invocations handled by an in-process `G#` trap handler. Adversarial sub-tests pass non-canonical `RIP`/`RSP` values and issue raw `syscall` numbers outside the trampoline page, confirming Ring 3 containment, zero Ring-0 faults, and passing Stage 4 `@EVENT` telemetry.
+Run `dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- stage4`. Unmodified minimal static `ELF` and `PE32+` guest test binaries run concurrently in separate Pico-processes with 100% of guest `syscall` invocations handled by an in-process `G#` trap handler. Adversarial sub-tests pass non-canonical `RIP`/`RSP` values and issue raw `syscall` numbers outside the trampoline page, confirming Ring 3 containment, zero Ring-0 faults, and passing Stage 4 `@EVENT` telemetry.
 
 ## Stage 5: Mandatory `IOMMU` Default-Deny Jail and Ring-3 PCIe Driver Grants (Calls `12` to `14`)
 
@@ -193,7 +193,7 @@ Run `dotnet run --file tools/verify.cs -- stage4`. Unmodified minimal static `EL
 
 ### Verification Gate
 
-Run `dotnet run --file tools/verify.cs -- stage5` under `QEMU` (`-machine q35,kernel-irqchip=split -device intel-iommu,intremap=on,caching-mode=on -device nvme,drive=disk0,serial=deadbeef`) and bare metal:
+Run `dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- stage5` under `QEMU` (`-machine q35,kernel-irqchip=split -device intel-iommu,intremap=on,caching-mode=on -device nvme,drive=disk0,serial=deadbeef`) and bare metal:
 
 1. `NvmeDriver.gs` identifies the NVMe namespace and completes verified sector read/write DMA into an `IommuBindVmo`-pinned VMO.
 2. A negative security test programs the NVMe queue to DMA into an unbound physical RAM page containing a canary pattern.
@@ -203,7 +203,7 @@ Run `dotnet run --file tools/verify.cs -- stage5` under `QEMU` (`-machine q35,ke
 
 ### Deliverables
 
-- Host `.NET 11` verification harness (`dotnet run --file tools/verify.cs -- stage6`) driving all four release gates in headless `QEMU`.
+- Host `.NET 11` verification harness (`dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- stage6`) driving all four release gates in headless `QEMU`.
 - In-guest `G#` adversarial ABI fuzzer and mid-DMA chaos supervisor test `SIPs`.
 
 ### Mandatory Ring-0 Freeze Qualification Gates

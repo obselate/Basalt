@@ -22,18 +22,19 @@ Run the full verification pipeline (docs lint, host tests and 50,000-step seeded
 bash scripts/verify.sh
 ```
 
-Or run targeted modes or custom seeds with the single-file `.NET 11` verifier:
+Or run targeted modes or custom seeds with the modular `.NET 11` verifier:
 
 ```sh
-dotnet run --file tools/verify.cs -- all
-dotnet run --file tools/verify.cs -- stage1
-dotnet run --file tools/verify.cs -- stage2 --seed 0x123456789ABCDEF0
-dotnet run --file tools/verify.cs -- boot
+dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- all
+dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- stage1
+dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- stage2 --seed 0x123456789ABCDEF0
+dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- boot
 dotnet run --project tests/Basalt.Kernel.Tests/Basalt.Kernel.Tests.csproj -c Release
 ```
 
 ## Links
 
+- [Agent Directory](AGENTS.md)
+- [Engineering Invariants (MUST and NEVER)](docs/engineering-invariants.md)
 - [Architecture Specification](docs/architecture.md)
 - [Six-Stage Kernel Proof Specifications](docs/kernel-proof-specifications.md)
-- [Engineering Invariants (MUST and NEVER)](docs/engineering-invariants.md)

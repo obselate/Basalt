@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 python3 - <<'EOF'
 from pathlib import Path
 errors = []
-for p in [Path("README.md"), *sorted(Path("docs").glob("*.md"))]:
+for p in [Path("AGENTS.md"), Path("README.md"), *sorted(Path("docs").glob("*.md"))]:
     txt = p.read_text(encoding="utf-8")
     lower = txt.lower()
     for ch, name in [("\u2014", "em-dash"), ("\u2013", "en-dash"), (";", "semicolon"), ("$", "dollar")]:
@@ -21,4 +21,4 @@ if errors:
 print("[VERIFY] Docs lint ok")
 EOF
 
-dotnet run --file tools/verify.cs -- "${@:-all}"
+dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- "${@:-all}"
