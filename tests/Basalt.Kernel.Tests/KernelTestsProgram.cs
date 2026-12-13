@@ -67,9 +67,10 @@ namespace Basalt.Kernel.Tests
                 TestParallelSpinLocksAndAllocator();
                 TestSeededFuzz(seed, fuzzOps);
                 TestPreStage4Hardening();
+                TestStage4PicoTrapReflection();
 
                 sw.Stop();
-                Console.WriteLine($"[HOST-TEST] All 12 suites passed (fuzz_ops={fuzzOps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, elapsed={sw.ElapsedMilliseconds}ms)");
+                Console.WriteLine($"[HOST-TEST] All 13 suites passed (fuzz_ops={fuzzOps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, elapsed={sw.ElapsedMilliseconds}ms)");
                 return 0;
             }
             catch (Exception ex)
@@ -1111,6 +1112,112 @@ namespace Basalt.Kernel.Tests
             AuditReport cleanReport = KernelAudit.VerifyAll();
             Assert(cleanReport.Passed, $"Suite 12 final audit failed: delta={cleanReport.FrameAccountingDelta} handles={cleanReport.HandleIntegrityViolations}");
             Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Suite 12 leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
+        }
+
+        /// <summary>Suite 13: verifies Stage 4 BootOptions stage=4, PicoTrapRegister bounds/W^X/non-Pico checks, full 15-GPR reflection, non-canonical RSP capture, re-entrancy guard, and post-revoke safety.</summary>
+        private static void TestStage4PicoTrapReflection()
+        {
+            ResetKernelWorld();
+            Assert(KernelAudit.VerifyStorageLayouts(), "Storage layout verification failed in Suite 13");
+            Assert(sizeof(SyscallFrame) == 256 && sizeof(PicoTrapFrame) == 160, "Unexpected SyscallFrame or PicoTrapFrame struct size");
+
+            BootConfig cfg = BootOptions.CreateDefault();
+            byte[] cfgBytes = Encoding.ASCII.GetBytes("mode=verify stage=4 seed=0x1122334455667788");
+            fixed (byte* cfgPtr = cfgBytes)
+            {
+                Assert(BootOptions.ParseAscii(cfgPtr, cfgBytes.Length, BootConfigSource.BootCfgFile, ref cfg), "BootOptions stage=4 parse failed");
+            }
+            Assert(cfg.Mode == BootMode.Verify && cfg.Stage == 4u && cfg.Seed == 0x1122334455667788UL, "BootOptions stage=4 fields mismatch");
+
+            ulong baseline = PhysicalAllocator.FreeFrameCount;
+            TaskControlBlock* nativeTask = TaskManager.CreateHostTask(TaskFlags.None);
+            TaskControlBlock* ownerTask = TaskManager.CreateHostTask(TaskFlags.None);
+            TaskControlBlock* picoTask = TaskManager.CreateHostTask(TaskFlags.PicoProcess);
+            Assert(nativeTask != null && ownerTask != null && picoTask != null, "Suite 13 CreateHostTask failed");
+
+            const ulong HandlerVirt = 0x0000_0070_0001_0000UL;
+            const ulong TrapFrameVirt = 0x0000_0070_0110_0000UL;
+            const ulong HandlerStackVirt = 0x0000_0070_0120_1000UL;
+            const ulong RoVirt = 0x0000_0070_0130_0000UL;
+            const ulong RevokeFrameVirt = 0x0000_0070_0140_0000UL;
+
+            Assert(VmoStore.Create(picoTask, PageTables.Page4K, 0, out ulong codeVmo) == KernelStatus.Ok, "Pico code VMO create failed");
+            Assert(VmoStore.Map(picoTask, 0, codeVmo, HandlerVirt, 0, PageTables.Page4K, MapProt.Read | MapProt.Execute, out _) == KernelStatus.Ok, "Pico handler RX map failed");
+            Assert(VmoStore.Create(picoTask, PageTables.Page4K, 0, out ulong tfVmo) == KernelStatus.Ok, "Pico trap-frame VMO create failed");
+            Assert(VmoStore.Map(picoTask, 0, tfVmo, TrapFrameVirt, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "Pico trap-frame RW map failed");
+            Assert(VmoStore.Create(picoTask, 4UL * PageTables.Page4K, 0, out ulong hsVmo) == KernelStatus.Ok, "Pico handler-stack VMO create failed");
+            Assert(VmoStore.Map(picoTask, 0, hsVmo, HandlerStackVirt, 0, 4UL * PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "Pico handler-stack RW map failed");
+            Assert(VmoStore.Create(picoTask, PageTables.Page4K, 0, out ulong roVmo) == KernelStatus.Ok, "Pico RO VMO create failed");
+            Assert(VmoStore.Map(picoTask, 0, roVmo, RoVirt, 0, PageTables.Page4K, MapProt.Read, out _) == KernelStatus.Ok, "Pico RO map failed");
+
+            Assert(PicoTrap.ValidateRegistration(nativeTask->Flags, nativeTask->Pml4Physical, HandlerVirt, TrapFrameVirt) == KernelStatus.AccessDenied, "Non-Pico task must fail registration with AccessDenied");
+            Assert(PicoTrap.ValidateRegistration(picoTask->Flags, picoTask->Pml4Physical, 0UL, TrapFrameVirt) == KernelStatus.InvalidArgument, "Null handler RIP must fail");
+            Assert(PicoTrap.ValidateRegistration(picoTask->Flags, picoTask->Pml4Physical, 0x0000_8000_0000_0000UL, TrapFrameVirt) == KernelStatus.InvalidArgument, "Non-canonical handler RIP must fail");
+            Assert(PicoTrap.ValidateRegistration(picoTask->Flags, picoTask->Pml4Physical, 0xFFFF_8000_0010_1000UL, TrapFrameVirt) == KernelStatus.InvalidArgument, "Kernel higher-half handler RIP must fail");
+            Assert(PicoTrap.ValidateRegistration(picoTask->Flags, picoTask->Pml4Physical, 0x0000_7FFF_FFFF_0000UL, TrapFrameVirt) == KernelStatus.InvalidArgument, "Trampoline handler RIP must fail");
+            Assert(PicoTrap.ValidateRegistration(picoTask->Flags, picoTask->Pml4Physical, TrapFrameVirt, TrapFrameVirt) == KernelStatus.InvalidArgument, "RW non-executable handler RIP must fail");
+            Assert(PicoTrap.ValidateRegistration(picoTask->Flags, picoTask->Pml4Physical, HandlerVirt, 0x0000_8000_0000_0000UL) == KernelStatus.InvalidArgument, "Non-canonical trapFrameVaddr must fail");
+            Assert(PicoTrap.ValidateRegistration(picoTask->Flags, picoTask->Pml4Physical, HandlerVirt, 0xFFFF_8000_0020_0000UL) == KernelStatus.InvalidArgument, "Kernel higher-half trapFrameVaddr must fail");
+            Assert(PicoTrap.ValidateRegistration(picoTask->Flags, picoTask->Pml4Physical, HandlerVirt, RoVirt) == KernelStatus.InvalidArgument, "Read-only trapFrameVaddr must fail");
+            Assert(PicoTrap.ValidateRegistration(picoTask->Flags, picoTask->Pml4Physical, HandlerVirt, TrapFrameVirt + 3UL) == KernelStatus.InvalidArgument, "Unaligned trapFrameVaddr must fail");
+            Assert(PicoTrap.ValidateRegistration(picoTask->Flags, picoTask->Pml4Physical, HandlerVirt, TrapFrameVirt + 0xFA0UL) == KernelStatus.InvalidArgument, "Page-crossing trapFrameVaddr must fail");
+            Assert(PicoTrap.ValidateRegistration(picoTask->Flags, picoTask->Pml4Physical, HandlerVirt, TrapFrameVirt) == KernelStatus.Ok, "Valid Pico registration must succeed");
+
+            Assert(PageTables.TryLookupUserPte(picoTask->Pml4Physical, TrapFrameVirt, out ulong tfPte), "Lookup trap-frame PTE failed");
+            PicoTrapFrame* tf = (PicoTrapFrame*)KernelPlatform.PhysToVirt(tfPte & PageTables.AddrMask);
+            ulong handlerTop = HandlerStackVirt + (4UL * PageTables.Page4K);
+            tf->HandlerRsp = handlerTop;
+            tf->ActiveFlag = 0u;
+            tf->TrapCount = 0u;
+
+            SyscallFrame sf = default;
+            sf.CallId = 231UL;
+            sf.Arg0 = 0x1001UL;
+            sf.Arg1 = 0x1002UL;
+            sf.Arg2 = 0x1003UL;
+            sf.Arg3 = 0x1004UL;
+            sf.Arg4 = 0x1005UL;
+            sf.Arg5 = 0x1006UL;
+            sf.Rbx = 0x2001UL;
+            sf.Rbp = 0x2002UL;
+            sf.R12 = 0x2003UL;
+            sf.R13 = 0x2004UL;
+            sf.R14 = 0x2005UL;
+            sf.R15 = 0x2006UL;
+            sf.UserRip = 0x0000_0000_0040_2042UL;
+            sf.UserRsp = 0xDEAD_BEEF_CAFE_0000UL;
+            sf.UserRflags = 0x0000_7500UL;
+
+            Assert(PicoTrap.TryReflectSyscall(picoTask->Flags, picoTask->Pml4Physical, HandlerVirt, TrapFrameVirt, &sf) == KernelStatus.Ok, "PicoTrap.TryReflectSyscall failed on valid registration");
+            Assert(sf.UserRip == HandlerVirt && sf.UserRsp == handlerTop && sf.UserRflags == PicoTrap.InitialUserRflags, "Reflected SyscallFrame target RIP/RSP/RFLAGS mismatch");
+            Assert((ulong)sf.ReturnStatus == TrapFrameVirt && sf.OutValue0 == 231UL && sf.OutValue1 == 0x0000_0000_0040_2042UL, "Reflected SyscallFrame outputs mismatch");
+            Assert(tf->Rax == 231UL && tf->Rdi == 0x1001UL && tf->Rsi == 0x1002UL && tf->Rdx == 0x1003UL && tf->R10 == 0x1004UL && tf->R8 == 0x1005UL && tf->R9 == 0x1006UL, "Reflected guest arg GPRs mismatch");
+            Assert(tf->Rbx == 0x2001UL && tf->Rbp == 0x2002UL && tf->R12 == 0x2003UL && tf->R13 == 0x2004UL && tf->R14 == 0x2005UL && tf->R15 == 0x2006UL, "Reflected guest callee-saved GPRs mismatch");
+            Assert(tf->GuestRip == 0x0000_0000_0040_2042UL && tf->GuestRsp == 0xDEAD_BEEF_CAFE_0000UL, "Reflected GuestRip or non-canonical GuestRsp mismatch");
+            Assert((tf->GuestRflags & 0x7500UL) == 0x0400UL && (tf->GuestRflags & 0x202UL) == 0x202UL, "Reflected GuestRflags sanitization failed");
+            Assert(tf->ActiveFlag == 1u && tf->TrapCount == 1u, "ActiveFlag or TrapCount not updated");
+
+            Assert(PicoTrap.TryReflectSyscall(picoTask->Flags, picoTask->Pml4Physical, HandlerVirt, TrapFrameVirt, &sf) == KernelStatus.InvalidSyscallOrigin, "Re-entrant reflection while ActiveFlag=1 must fail");
+
+            tf->ActiveFlag = 0u;
+            tf->HandlerRsp = 0xFFFF_8000_0010_0000UL;
+            Assert(PicoTrap.TryReflectSyscall(picoTask->Flags, picoTask->Pml4Physical, HandlerVirt, TrapFrameVirt, &sf) == KernelStatus.InvalidArgument, "Non-canonical/kernel HandlerRsp must fail with InvalidArgument");
+
+            Assert(VmoStore.Create(ownerTask, PageTables.Page4K, 0, out ulong rootRevVmo) == KernelStatus.Ok, "Owner revocable VMO create failed");
+            Assert(VmoStore.Grant(ownerTask, rootRevVmo, RightsMask.Read | RightsMask.Write | RightsMask.Map, out ulong derivedRevVmo) == KernelStatus.Ok, "Derived revocable VMO grant failed");
+            Assert(TaskManager.TryInsertHandle(ownerTask, ObjectKind.Task, RightsMask.Map, picoTask->TaskId, 0, out ulong picoMapCap, out _), "Insert picoTask map cap failed");
+            Assert(VmoStore.Map(ownerTask, picoMapCap, derivedRevVmo, RevokeFrameVirt, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "Map revocable trap-frame failed");
+            Assert(PicoTrap.ValidateRegistration(picoTask->Flags, picoTask->Pml4Physical, HandlerVirt, RevokeFrameVirt) == KernelStatus.Ok, "Registration on derived trap-frame failed");
+            Assert(VmoStore.Revoke(ownerTask, rootRevVmo) == KernelStatus.Ok, "Revoke derived trap-frame VMO failed");
+            Assert(PicoTrap.TryReflectSyscall(picoTask->Flags, picoTask->Pml4Physical, HandlerVirt, RevokeFrameVirt, &sf) == KernelStatus.Revoked, "Reflection after trap-frame VMO revoke must return Revoked");
+
+            TaskManager.DestroyHostTask(picoTask);
+            TaskManager.DestroyHostTask(ownerTask);
+            TaskManager.DestroyHostTask(nativeTask);
+
+            AuditReport finalAudit = KernelAudit.VerifyAll();
+            Assert(finalAudit.Passed, $"Suite 13 final audit failed: delta={finalAudit.FrameAccountingDelta} handles={finalAudit.HandleIntegrityViolations}");
+            Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Suite 13 leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
         }
     }
 }

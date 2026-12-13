@@ -99,6 +99,12 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Saved Ring-3 GS segment base register preserved via IA32_KERNEL_GS_BASE.</summary>
         internal ulong UserGsBase;
 
+        /// <summary>Registered Ring-3 Pico-process trap handler RIP configured via Call 11, or 0 when unregistered.</summary>
+        internal ulong PicoTrapHandlerRip;
+
+        /// <summary>Registered Ring-3 <see cref="PicoTrapFrame"/> virtual address configured via Call 11, or 0 when unregistered.</summary>
+        internal ulong PicoTrapFrameVaddr;
+
         /// <summary>Full 22-qword saved architectural TrapFrame restored by <c>AsmDispatchThread</c>.</summary>
         internal TrapFrame Context;
     }
@@ -147,6 +153,10 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Clears all thread control blocks to the free state and initializes object generations to 1.</summary>
         internal static void Reset()
         {
+            if (sizeof(ThreadControlBlock) * MaxThreads > sizeof(ThreadTableStorage))
+            {
+                KernelPlatform.Panic("ThreadControlBlock storage overflow");
+            }
             fixed (ThreadTableStorage* storage = &_threads)
             {
                 int total = MaxThreads * sizeof(ThreadControlBlock);
@@ -812,13 +822,67 @@ namespace Basalt.Kernel.Tasks
             CpuNative.ReturnToCpuScheduler((int)outcome, PageTables.Pml4Physical);
         }
 
+        /// <summary>Validates and binds a per-thread Pico-process trap handler and VMO trap-frame address (Call 11).</summary>
+        /// <param name="caller">Calling Ring-3 task requiring <see cref="TaskFlags.PicoProcess"/>.</param>
+        /// <param name="thread">Active thread registering its trap reflection target.</param>
+        /// <param name="trapHandlerRip">User-executable Ring-3 trap handler instruction pointer.</param>
+        /// <param name="trapFrameVaddr">8-byte-aligned single-page user-writable <see cref="PicoTrapFrame"/> virtual address.</param>
+        /// <param name="extraArg2">Reserved argument 2 (must be zero).</param>
+        /// <param name="extraArg3">Reserved argument 3 (must be zero).</param>
+        /// <param name="extraArg4">Reserved argument 4 (must be zero).</param>
+        /// <param name="extraArg5">Reserved argument 5 (must be zero).</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
+        internal static KernelStatus RegisterPicoTrap(
+            TaskControlBlock* caller,
+            ThreadControlBlock* thread,
+            ulong trapHandlerRip,
+            ulong trapFrameVaddr,
+            ulong extraArg2,
+            ulong extraArg3,
+            ulong extraArg4,
+            ulong extraArg5)
+        {
+            if (caller == null || thread == null ||
+                extraArg2 != 0UL || extraArg3 != 0UL || extraArg4 != 0UL || extraArg5 != 0UL)
+            {
+                return KernelStatus.InvalidArgument;
+            }
+
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+
+                KernelStatus status;
+                if ((caller->State != TaskState.Ready && caller->State != TaskState.Running) ||
+                    thread->OwnerTaskId != caller->TaskId)
+                {
+                    status = KernelStatus.InvalidHandle;
+                }
+                else
+                {
+                    status = PicoTrap.ValidateRegistration(caller->Flags, caller->Pml4Physical, trapHandlerRip, trapFrameVaddr);
+                    if (status == KernelStatus.Ok)
+                    {
+                        thread->PicoTrapHandlerRip = trapHandlerRip;
+                        thread->PicoTrapFrameVaddr = trapFrameVaddr;
+                    }
+                }
+
+                IrqSpinLock.Release(vlk, vTok);
+                IrqSpinLock.Release(tlk, tTok);
+                return status;
+            }
+        }
+
         /// <summary>Populates a thread's resume <see cref="TrapFrame"/> from a Ring-3 <see cref="SyscallFrame"/> prior to yielding or blocking.</summary>
         /// <param name="thread">Thread control block receiving the saved register snapshot.</param>
         /// <param name="frame">Active syscall register frame.</param>
         /// <param name="returnStatus">Default status stored in RAX when resumed.</param>
         internal static void PopulateSyscallResumeContext(ThreadControlBlock* thread, SyscallFrame* frame, KernelStatus returnStatus)
         {
-            ulong restoredRflags = (frame->UserRflags & 0x0024_0CD5UL) | InitialUserRflags;
+            ulong restoredRflags = (frame->UserRflags & PicoTrap.SanitizedRflagsMask) | InitialUserRflags;
             thread->Context.Rax = (ulong)(long)returnStatus;
             thread->Context.Rcx = frame->UserRip;
             thread->Context.Rdx = 0;

@@ -65,6 +65,26 @@ SipVolatileWriteU32:
     mov dword ptr [rcx], edx
     ret
 
+.global SipVolatileReadU16
+SipVolatileReadU16:
+    movzx eax, word ptr [rcx]
+    ret
+
+.global SipVolatileWriteU16
+SipVolatileWriteU16:
+    mov word ptr [rcx], dx
+    ret
+
+.global SipVolatileReadU8
+SipVolatileReadU8:
+    movzx eax, byte ptr [rcx]
+    ret
+
+.global SipVolatileWriteU8
+SipVolatileWriteU8:
+    mov byte ptr [rcx], dl
+    ret
+
 .global SipAtomicAddU64
 SipAtomicAddU64:
     mov rax, rdx

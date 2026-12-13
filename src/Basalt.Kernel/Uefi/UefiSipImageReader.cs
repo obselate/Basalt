@@ -10,13 +10,13 @@ namespace Basalt.Kernel.Uefi
         internal fixed byte Bytes[65536];
     }
 
-    /// <summary>Loads Ring-3 G# NativeAOT SIP binaries (SUPERVISOR.EXE and RINGBENCH.EXE) from the UEFI boot volume prior to ExitBootServices.</summary>
+    /// <summary>Loads Ring-3 G# SIP binaries and Stage 4 guest executables from the UEFI boot volume prior to ExitBootServices.</summary>
     internal static unsafe class UefiSipImageReader
     {
         /// <summary>UEFI file open mode flag for read-only access.</summary>
         private const ulong EfiFileModeRead = 0x0000000000000001UL;
 
-        /// <summary>Maximum byte size supported per staged boot SIP PE32+ binary.</summary>
+        /// <summary>Maximum byte size supported per staged boot SIP or guest binary.</summary>
         internal const nuint MaxSipBytes = 65536;
 
         /// <summary>BSS staging buffer for \EFI\BASALT\SUPERVISOR.EXE.</summary>
@@ -25,19 +25,40 @@ namespace Basalt.Kernel.Uefi
         /// <summary>BSS staging buffer for \EFI\BASALT\RINGBENCH.EXE.</summary>
         internal static SipBootBlob64KiB RingBenchBlob;
 
+        /// <summary>BSS staging buffer for \EFI\BASALT\PICOHOST.EXE.</summary>
+        internal static SipBootBlob64KiB PicoHostBlob;
+
+        /// <summary>BSS staging buffer for \EFI\BASALT\GUESTELF.ELF.</summary>
+        internal static SipBootBlob64KiB GuestElfBlob;
+
+        /// <summary>BSS staging buffer for \EFI\BASALT\GUESTPE.EXE.</summary>
+        internal static SipBootBlob64KiB GuestPeBlob;
+
         /// <summary>Valid byte length of <see cref="SupervisorBlob"/>, or 0 if not present.</summary>
         internal static nuint SupervisorLength;
 
         /// <summary>Valid byte length of <see cref="RingBenchBlob"/>, or 0 if not present.</summary>
         internal static nuint RingBenchLength;
 
-        /// <summary>Reads SUPERVISOR.EXE and RINGBENCH.EXE from \EFI\BASALT\ on the boot volume before ExitBootServices.</summary>
+        /// <summary>Valid byte length of <see cref="PicoHostBlob"/>, or 0 if not present.</summary>
+        internal static nuint PicoHostLength;
+
+        /// <summary>Valid byte length of <see cref="GuestElfBlob"/>, or 0 if not present.</summary>
+        internal static nuint GuestElfLength;
+
+        /// <summary>Valid byte length of <see cref="GuestPeBlob"/>, or 0 if not present.</summary>
+        internal static nuint GuestPeLength;
+
+        /// <summary>Reads all staged SIP and Stage 4 guest binaries from \EFI\BASALT\ on the boot volume before ExitBootServices.</summary>
         /// <param name="imageHandle">UEFI image handle passed to EfiMain.</param>
         /// <param name="systemTable">UEFI system table passed to EfiMain.</param>
         internal static void StageFromBootVolume(void* imageHandle, EfiSystemTable* systemTable)
         {
             SupervisorLength = 0;
             RingBenchLength = 0;
+            PicoHostLength = 0;
+            GuestElfLength = 0;
+            GuestPeLength = 0;
             if (imageHandle == null || systemTable == null || systemTable->BootServices == null)
             {
                 return;
@@ -77,6 +98,18 @@ namespace Basalt.Kernel.Uefi
             fixed (SipBootBlob64KiB* benchBlob = &RingBenchBlob)
             {
                 RingBenchLength = ReadFileIntoBuffer(rootDir, "\\EFI\\BASALT\\RINGBENCH.EXE", benchBlob->Bytes, MaxSipBytes);
+            }
+            fixed (SipBootBlob64KiB* picoBlob = &PicoHostBlob)
+            {
+                PicoHostLength = ReadFileIntoBuffer(rootDir, "\\EFI\\BASALT\\PICOHOST.EXE", picoBlob->Bytes, MaxSipBytes);
+            }
+            fixed (SipBootBlob64KiB* elfBlob = &GuestElfBlob)
+            {
+                GuestElfLength = ReadFileIntoBuffer(rootDir, "\\EFI\\BASALT\\GUESTELF.ELF", elfBlob->Bytes, MaxSipBytes);
+            }
+            fixed (SipBootBlob64KiB* peBlob = &GuestPeBlob)
+            {
+                GuestPeLength = ReadFileIntoBuffer(rootDir, "\\EFI\\BASALT\\GUESTPE.EXE", peBlob->Bytes, MaxSipBytes);
             }
 
             rootDir->Close(rootDir);

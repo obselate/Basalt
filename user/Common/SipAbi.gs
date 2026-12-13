@@ -19,6 +19,27 @@ public shared class SipAbi {
     /// MapProt bitmask for read-write non-executable user mappings.
     public const ProtReadWrite uint64 = 3UL
 
+    /// MapProt bitmask for read-execute non-writable user mappings.
+    public const ProtReadExec uint64 = 5UL
+
+    /// Capability right bit permitting read access.
+    public const RightsRead uint64 = 1UL
+
+    /// Capability right bit permitting write access.
+    public const RightsWrite uint64 = 2UL
+
+    /// Capability right bit permitting execute access.
+    public const RightsExecute uint64 = 4UL
+
+    /// Capability right bit permitting virtual mapping.
+    public const RightsMap uint64 = 8UL
+
+    /// TaskFlags bit suspending a task on fault for inspection.
+    public const TaskFlagFreezeOnFault uint64 = 1UL
+
+    /// TaskFlags bit creating a Stage 4 Pico-process container.
+    public const TaskFlagPicoProcess uint64 = 2UL
+
     /// Explicit Call 8 sentinel terminating the calling thread cleanly.
     public const ThreadExitMagic uint64 = 0xBA5A1708E8170001UL
 
@@ -70,6 +91,30 @@ public shared class SipAbi {
     @DllImport("sip_abi", EntryPoint: "SipVolatileWriteU32")
     public func WriteU32(addr uint64, value uint32) void;
 
+    /// Performs a volatile 16-bit load from a mapped VMO virtual address.
+    /// @param addr 2-byte-aligned Ring-3 virtual address.
+    /// @returns The 16-bit value loaded from memory.
+    @DllImport("sip_abi", EntryPoint: "SipVolatileReadU16")
+    public func ReadU16(addr uint64) uint16;
+
+    /// Performs a volatile 16-bit store to a mapped VMO virtual address.
+    /// @param addr 2-byte-aligned Ring-3 virtual address.
+    /// @param value The 16-bit value to store.
+    @DllImport("sip_abi", EntryPoint: "SipVolatileWriteU16")
+    public func WriteU16(addr uint64, value uint16) void;
+
+    /// Performs a volatile 8-bit load from a mapped VMO virtual address.
+    /// @param addr Ring-3 virtual address.
+    /// @returns The byte loaded from memory.
+    @DllImport("sip_abi", EntryPoint: "SipVolatileReadU8")
+    public func ReadU8(addr uint64) uint8;
+
+    /// Performs a volatile 8-bit store to a mapped VMO virtual address.
+    /// @param addr Ring-3 virtual address.
+    /// @param value The byte value to store.
+    @DllImport("sip_abi", EntryPoint: "SipVolatileWriteU8")
+    public func WriteU8(addr uint64, value uint8) void;
+
     /// Atomically adds a 64-bit integer at <paramref name="addr"/> and returns the prior value.
     /// @param addr 8-byte-aligned Ring-3 virtual address.
     /// @param delta Signed-compatible unsigned addend.
@@ -116,6 +161,16 @@ public shared class SipAbi {
         return Syscall6(1UL, taskHandle, vmoHandle, vaddrHint, offset, length, prot, out mappedVaddr, out ignored)
     }
 
+    /// Derives a monotonically attenuated VMO capability handle (Call 2).
+    /// @param vmoHandle Source VMO capability handle with Grant rights.
+    /// @param restrictedRights Subset of source rights to encode in the derived handle.
+    /// @param derivedHandle Receives the attenuated VMO handle on success.
+    /// @returns Signed KernelStatus code.
+    public func VmoGrant(vmoHandle uint64, restrictedRights uint64, out derivedHandle uint64) int64 {
+        var ignored uint64 = 0UL
+        return Syscall6(2UL, vmoHandle, restrictedRights, 0UL, 0UL, 0UL, 0UL, out derivedHandle, out ignored)
+    }
+
     /// Revokes derived VMO grants or closes a VMO, channel, thread, or task capability handle (Call 3).
     /// @param handle Capability handle to revoke or close.
     /// @param flags 0 to revoke derived VMO grants or close channel/thread/task handles, 1 to close a root VMO handle.
@@ -134,6 +189,16 @@ public shared class SipAbi {
     public func TaskCreate(taskFlags uint64, faultEndpointHandle uint64, out taskHandle uint64) int64 {
         var ignored uint64 = 0UL
         return Syscall6(10UL, taskFlags, faultEndpointHandle, 0UL, 0UL, 0UL, 0UL, out taskHandle, out ignored)
+    }
+
+    /// Registers a per-thread Ring-3 Pico-process syscall trap handler and VMO trap-frame address (Call 11).
+    /// @param trapHandlerRip User-executable Ring-3 trap handler instruction pointer.
+    /// @param trapFrameVaddr Single-page user-writable PicoTrapFrame virtual address.
+    /// @returns Signed KernelStatus code.
+    public func PicoTrapRegister(trapHandlerRip uint64, trapFrameVaddr uint64) int64 {
+        var o0 uint64 = 0UL
+        var o1 uint64 = 0UL
+        return Syscall6(11UL, trapHandlerRip, trapFrameVaddr, 0UL, 0UL, 0UL, 0UL, out o0, out o1)
     }
 
     /// Creates a bidirectional zero-copy IPC channel bound to a ring VMO (Call 4).
