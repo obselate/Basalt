@@ -77,6 +77,28 @@ AbiFuzzGetSacrificialChildEnd:
     lea rax, [rip + AbiFuzzSacrificialChildEnd]
     ret
 
+.global AbiFuzzQuickExitThreadStub
+AbiFuzzQuickExitThreadStub:
+    mov rax, 8
+    mov rdi, 0xBA5A1708E8170001
+    mov r11, 0x00007FFFFFFF0000
+    call r11
+    ud2
+
+.global AbiFuzzGetQuickExitThreadStubAddr
+AbiFuzzGetQuickExitThreadStubAddr:
+    lea rax, [rip + AbiFuzzQuickExitThreadStub]
+    ret
+
+.global AbiFuzzDummyPicoHandler
+AbiFuzzDummyPicoHandler:
+    ret
+
+.global AbiFuzzGetDummyPicoHandlerAddr
+AbiFuzzGetDummyPicoHandlerAddr:
+    lea rax, [rip + AbiFuzzDummyPicoHandler]
+    ret
+
 .section .rdata,"dr"
 .balign 8
 .Ltorture_ymm_consts:

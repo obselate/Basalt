@@ -570,8 +570,8 @@ namespace Basalt.Kernel.Ipc
         /// <summary>Dequeues the oldest transferred capability handle from <paramref name="endpointHandle"/> while holding TaskLock.</summary>
         /// <param name="caller">Receiving task.</param>
         /// <param name="endpointHandle">Receiver's channel endpoint handle.</param>
-        /// <param name="outHandle">Receives the packed 64-bit handle already populated in <paramref name="caller"/>.</param>
-        /// <returns><see cref="KernelStatus.Ok"/>, <see cref="KernelStatus.TimedOut"/>, <see cref="KernelStatus.PeerClosed"/>, or an error code.</returns>
+        /// <param name="outHandle">Receives the packed 64-bit handle already populated in <paramref name="caller"/>, or 0 on error or revocation.</param>
+        /// <returns><see cref="KernelStatus.Ok"/>, <see cref="KernelStatus.Revoked"/> if the head entry was revoked before receipt, <see cref="KernelStatus.TimedOut"/> when empty with live peer, <see cref="KernelStatus.PeerClosed"/> when empty with closed peer, or an error code.</returns>
         private static KernelStatus ReceiveTransferredHandleLocked(
             TaskControlBlock* caller,
             ulong endpointHandle,
@@ -602,19 +602,103 @@ namespace Basalt.Kernel.Ipc
                 return peer->Active == 0 ? KernelStatus.PeerClosed : KernelStatus.TimedOut;
             }
 
-            outHandle = ep->TransferHandles[ep->TransferHead];
+            ulong candidate = ep->TransferHandles[ep->TransferHead];
             ep->TransferHandles[ep->TransferHead] = 0;
             ep->TransferHead = (ep->TransferHead + 1u) & (MaxTransferInbox - 1u);
             ep->TransferCount--;
-            if (CapabilityTableOps.TryResolveInFlightSlot(
+            if (!CapabilityTableOps.TryResolveInFlightSlot(
                 (CapabilitySlot*)caller->HandleSlots,
                 TaskManager.MaxHandlesPerTask,
-                outHandle,
+                candidate,
                 out CapabilitySlot* recvSlot))
             {
-                recvSlot->InFlightInbox = 0;
+                outHandle = 0;
+                return KernelStatus.Revoked;
             }
+            recvSlot->InFlightInbox = 0;
+            outHandle = candidate;
             return KernelStatus.Ok;
+        }
+
+        /// <summary>Reports whether <paramref name="threadId"/> currently holds an active single-channel wait registration on <paramref name="endpointId"/>.</summary>
+        /// <param name="threadId">One-based thread identifier.</param>
+        /// <param name="endpointId">Expected one-based channel endpoint identifier.</param>
+        /// <returns>True when the thread is actively registered in WaitSetWait on <paramref name="endpointId"/>.</returns>
+        internal static bool IsWaitSlotActiveOnEndpoint(uint threadId, uint endpointId)
+        {
+            if (threadId == 0u || threadId > MaxWaiters || endpointId == 0u || endpointId > MaxEndpoints)
+            {
+                return false;
+            }
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                WaitSlot* ws = GetWaitSlotPtr(threadId);
+                bool active = ws->Active != 0u &&
+                              ws->ThreadId == threadId &&
+                              ws->HandleCount == 1u &&
+                              ws->Kinds[0] == (byte)ObjectKind.Channel &&
+                              ws->ObjectIds[0] == endpointId;
+                IrqSpinLock.Release(tlk, tTok);
+                return active;
+            }
+        }
+
+        /// <summary>Locates an active wait registration owned by <paramref name="ownerTaskId"/> matching <paramref name="expectedHandleCount"/> and <paramref name="expectedMode"/>.</summary>
+        /// <param name="ownerTaskId">One-based task identifier owning the blocked thread.</param>
+        /// <param name="expectedHandleCount">Expected number of wait handles registered in the wait slot.</param>
+        /// <param name="expectedMode">Expected <see cref="WaitMode"/>.</param>
+        /// <param name="waiterThreadId">Receives the one-based identifier of the matching blocked thread, or 0.</param>
+        /// <returns>True when a matching active wait registration exists.</returns>
+        internal static bool FindActiveWaitSlotForTask(
+            uint ownerTaskId,
+            uint expectedHandleCount,
+            WaitMode expectedMode,
+            out uint waiterThreadId)
+        {
+            waiterThreadId = 0u;
+            if (ownerTaskId == 0u)
+            {
+                return false;
+            }
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                for (uint t = 1u; t <= MaxWaiters; t++)
+                {
+                    WaitSlot* ws = GetWaitSlotPtr(t);
+                    if (ws->Active != 0u &&
+                        ws->OwnerTaskId == ownerTaskId &&
+                        ws->HandleCount == expectedHandleCount &&
+                        ws->Mode == expectedMode)
+                    {
+                        waiterThreadId = ws->ThreadId;
+                        IrqSpinLock.Release(tlk, tTok);
+                        return true;
+                    }
+                }
+                IrqSpinLock.Release(tlk, tTok);
+                return false;
+            }
+        }
+
+        /// <summary>Reports whether <paramref name="threadId"/> currently holds any active <see cref="WaitSlot"/> registration.</summary>
+        /// <param name="threadId">One-based thread identifier.</param>
+        /// <returns>True when the thread is actively registered in a blocking WaitSetWait.</returns>
+        internal static bool IsWaitSlotActiveForThread(uint threadId)
+        {
+            if (threadId == 0u || threadId > MaxWaiters)
+            {
+                return false;
+            }
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                WaitSlot* ws = GetWaitSlotPtr(threadId);
+                bool active = ws->Active != 0u && ws->ThreadId == threadId;
+                IrqSpinLock.Release(tlk, tTok);
+                return active;
+            }
         }
 
         /// <summary>Wakes any blocked thread in <paramref name="ownerTaskId"/> waiting on a transferred channel or IRQ event with <see cref="KernelStatus.InvalidHandle"/>.</summary>

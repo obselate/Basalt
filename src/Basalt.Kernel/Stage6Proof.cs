@@ -82,7 +82,7 @@ namespace Basalt.Kernel
             {
                 return false;
             }
-            if (!RunAbiFreezeAndLatencyProof(baselineFrames))
+            if (!RunAbiFreezeAndLatencyProof(nvmeId, baselineFrames))
             {
                 return false;
             }
@@ -176,15 +176,97 @@ namespace Basalt.Kernel
                 Scheduler.SubmitThread(threads[i], (uint)i);
             }
 
+            uint* waitGateState = stackalloc uint[WorkerCount];
+            uint* waitTrackedTid = stackalloc uint[WorkerCount];
+            for (int i = 0; i < WorkerCount; i++)
+            {
+                waitGateState[i] = 0u;
+                waitTrackedTid[i] = 0u;
+                CpuNative.VolatileWriteU64(coords[i] + 32, 0UL);
+                CpuNative.VolatileWriteU64(coords[i] + 33, 0UL);
+            }
+            ulong verifiedBlockedWaits = 0UL;
+
             while ((CpuNative.Rdtsc() - startTsc) < timeoutTicks)
             {
                 bool allDone = true;
                 for (int i = 0; i < WorkerCount; i++)
                 {
+                    ulong req = CpuNative.VolatileReadU64(coords[i] + 32);
+                    uint gs = waitGateState[i];
+                    if (gs == 0u && req == 1UL)
+                    {
+                        if (ChannelStore.FindActiveWaitSlotForTask(tasks[i]->TaskId, 2u, WaitMode.WaitAll, out uint tid))
+                        {
+                            ThreadControlBlock* wth = ThreadManager.GetThreadById(tid);
+                            if (wth != null && wth->State == ThreadState.Blocked)
+                            {
+                                waitTrackedTid[i] = tid;
+                                waitGateState[i] = 1u;
+                                CpuNative.VolatileWriteU64(coords[i] + 33, 1UL);
+                            }
+                        }
+                    }
+                    else if (gs == 1u && req == 11UL)
+                    {
+                        ThreadControlBlock* wth = ThreadManager.GetThreadById(waitTrackedTid[i]);
+                        if (!ChannelStore.IsWaitSlotActiveForThread(waitTrackedTid[i]) && (wth == null || wth->State != ThreadState.Blocked))
+                        {
+                            verifiedBlockedWaits++;
+                            waitGateState[i] = 2u;
+                            CpuNative.VolatileWriteU64(coords[i] + 33, 11UL);
+                        }
+                    }
+                    else if (gs == 2u && req == 2UL)
+                    {
+                        if (ChannelStore.FindActiveWaitSlotForTask(tasks[i]->TaskId, 2u, WaitMode.WaitAll, out uint tid))
+                        {
+                            ThreadControlBlock* wth = ThreadManager.GetThreadById(tid);
+                            if (wth != null && wth->State == ThreadState.Blocked)
+                            {
+                                waitTrackedTid[i] = tid;
+                                waitGateState[i] = 3u;
+                                CpuNative.VolatileWriteU64(coords[i] + 33, 2UL);
+                            }
+                        }
+                    }
+                    else if (gs == 3u && req == 12UL)
+                    {
+                        ThreadControlBlock* wth = ThreadManager.GetThreadById(waitTrackedTid[i]);
+                        if (!ChannelStore.IsWaitSlotActiveForThread(waitTrackedTid[i]) && (wth == null || wth->State != ThreadState.Blocked))
+                        {
+                            verifiedBlockedWaits++;
+                            waitGateState[i] = 4u;
+                            CpuNative.VolatileWriteU64(coords[i] + 33, 12UL);
+                        }
+                    }
+                    else if (gs == 4u && req == 3UL)
+                    {
+                        if (ChannelStore.FindActiveWaitSlotForTask(tasks[i]->TaskId, 1u, WaitMode.WaitAny, out uint tid))
+                        {
+                            ThreadControlBlock* wth = ThreadManager.GetThreadById(tid);
+                            if (wth != null && wth->State == ThreadState.Blocked)
+                            {
+                                waitTrackedTid[i] = tid;
+                                waitGateState[i] = 5u;
+                                CpuNative.VolatileWriteU64(coords[i] + 33, 3UL);
+                            }
+                        }
+                    }
+                    else if (gs == 5u && req == 13UL)
+                    {
+                        ThreadControlBlock* wth = ThreadManager.GetThreadById(waitTrackedTid[i]);
+                        if (!ChannelStore.IsWaitSlotActiveForThread(waitTrackedTid[i]) && (wth == null || wth->State != ThreadState.Blocked))
+                        {
+                            verifiedBlockedWaits++;
+                            waitGateState[i] = 6u;
+                            CpuNative.VolatileWriteU64(coords[i] + 33, 13UL);
+                        }
+                    }
+
                     if (CpuNative.VolatileReadU64(coords[i] + 4) == 0UL)
                     {
                         allDone = false;
-                        break;
                     }
                 }
                 if (allDone)
@@ -196,6 +278,7 @@ namespace Basalt.Kernel
 
             ulong totalCalls = 0;
             ulong totalUnexpected = 0;
+            ulong totalChildLaunches = 0;
             ulong totalChildFaults = 0;
             ulong totalValidCalls = 0;
             ulong totalUnknownCalls = 0;
@@ -220,6 +303,7 @@ namespace Basalt.Kernel
                 totalUnknownCalls += CpuNative.VolatileReadU64(coords[i] + 9);
                 totalRegLeaks += CpuNative.VolatileReadU64(coords[i] + 10);
                 totalOutZeroErrors += CpuNative.VolatileReadU64(coords[i] + 11);
+                totalChildLaunches += CpuNative.VolatileReadU64(coords[i] + 12);
                 for (int c = 0; c < 15; c++)
                 {
                     perCall[c] += CpuNative.VolatileReadU64(coords[i] + 16 + c);
@@ -258,7 +342,9 @@ namespace Basalt.Kernel
                       totalUnknownCalls > 0UL &&
                       callsCovered == 15UL &&
                       minPerCall > 0UL &&
+                      totalChildLaunches == 32UL &&
                       totalChildFaults == 32UL &&
+                      verifiedBlockedWaits == 12UL &&
                       totalUnexpected == 0UL &&
                       totalRegLeaks == 0UL &&
                       totalOutZeroErrors == 0UL &&
@@ -270,7 +356,9 @@ namespace Basalt.Kernel
             Telemetry.FieldDec("unknown_id_calls", totalUnknownCalls);
             Telemetry.FieldDec("calls_covered", callsCovered);
             Telemetry.FieldDec("min_per_call", minPerCall);
+            Telemetry.FieldDec("child_launches", totalChildLaunches);
             Telemetry.FieldDec("child_faults", totalChildFaults);
+            Telemetry.FieldDec("blocked_waits", verifiedBlockedWaits);
             Telemetry.FieldDec("unexpected_ok", totalUnexpected);
             Telemetry.FieldDec("reg_leaks", totalRegLeaks);
             Telemetry.FieldDec("out_zero_errors", totalOutZeroErrors);
@@ -781,10 +869,11 @@ namespace Basalt.Kernel
             return true;
         }
 
-        /// <summary>Gate 4: measures cross-SIP zero-copy RingSignal + WaitSetWait IPC latency and Pico-process syscall bounce latency under frozen 15-call ABI.</summary>
+        /// <summary>Gate 4: measures cross-SIP zero-copy RingSignal + WaitSetWait IPC latency, Pico-process syscall bounce latency, and per-call cycle latencies across Calls 0..14.</summary>
+        /// <param name="nvmeId">One-based NVMe device identifier used for Calls 12..14 profiling.</param>
         /// <param name="baselineFrames">Expected free physical frame count after teardown.</param>
-        /// <returns>True when both cross-SIP IPC and Pico bounce measurements complete cleanly with zero leaks.</returns>
-        private static bool RunAbiFreezeAndLatencyProof(ulong baselineFrames)
+        /// <returns>True when IPC, Pico bounce, and 15-call latency measurements complete cleanly with zero leaks.</returns>
+        private static bool RunAbiFreezeAndLatencyProof(uint nvmeId, ulong baselineFrames)
         {
             ulong ipcHops = 0;
             ulong ipcCycles = 0;
@@ -922,11 +1011,63 @@ namespace Basalt.Kernel
                 TaskManager.DestroyTask(picoTask);
             }
 
+            ulong* callProfile = stackalloc ulong[21];
+            for (int m = 0; m < 21; m++)
+            {
+                callProfile[m] = 0UL;
+            }
+            bool profileOk = false;
+            TaskControlBlock* profTask = TaskManager.CreateEmptyTask(TaskFlags.PicoProcess);
+            if (profTask != null)
+            {
+                ulong profEntry;
+                KernelStatus profLoad;
+                fixed (SipBootBlob64KiB* blob = &UefiSipImageReader.AbiFuzzerBlob)
+                {
+                    profLoad = PeImageLoader.LoadPe32Plus(profTask, blob->Bytes, UefiSipImageReader.AbiFuzzerLength, 0, out profEntry, out _);
+                }
+                if (profLoad == KernelStatus.Ok &&
+                    IommuDomainStore.GrantDeviceToTask(profTask, nvmeId, out ulong profDevCap) == KernelStatus.Ok &&
+                    VmoStore.Create(profTask, PageTables.Page4K, 0, out ulong profCoordVmo) == KernelStatus.Ok &&
+                    VmoStore.Map(profTask, 0, profCoordVmo, CoordBaseVirtAddr, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok)
+                {
+                    ulong* profCoord = GetFirstVmoPageVirt(profTask, profCoordVmo);
+                    ThreadControlBlock* profTh = profCoord != null ? ThreadManager.CreateThread(profTask, profEntry, 5UL, CoordBaseVirtAddr) : null;
+                    if (profCoord != null && profTh != null)
+                    {
+                        profCoord[0] = profDevCap;
+                        profCoord[4] = 0UL;
+                        Scheduler.VerifyPreemption1kHz = false;
+                        Scheduler.SubmitThread(profTh, 1u);
+                        ulong bStart = CpuNative.Rdtsc();
+                        while (CpuNative.VolatileReadU64(profCoord + 4) == 0UL && (CpuNative.Rdtsc() - bStart) < timeoutTicks)
+                        {
+                            PumpBspSchedulerOnce();
+                        }
+                        if (CpuNative.VolatileReadU64(profCoord + 4) == 1UL)
+                        {
+                            profileOk = true;
+                            for (int m = 0; m < 21; m++)
+                            {
+                                callProfile[m] = CpuNative.VolatileReadU64(profCoord + 5 + m);
+                                if (callProfile[m] == 0UL)
+                                {
+                                    profileOk = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                Scheduler.DrainAndReset();
+                TaskManager.DestroyTask(profTask);
+            }
+
             ulong leaked = ComputeLeakDelta(baselineFrames, PhysicalAllocator.FreeFrameCount);
             bool ok = ipcHops == (TargetIpcRounds * 2UL) &&
                       ipcCycles > 0UL &&
                       picoBounces == 1000UL &&
                       picoCycles > 0UL &&
+                      profileOk &&
                       leaked == 0UL;
 
             Telemetry.Begin("stage6", "abi_freeze_latency", ok ? "pass" : "fail");
@@ -935,6 +1076,34 @@ namespace Basalt.Kernel
             Telemetry.FieldDec("ipc_cycles", ipcCycles);
             Telemetry.FieldDec("pico_bounces", picoBounces);
             Telemetry.FieldDec("pico_cycles", picoCycles);
+            Telemetry.FieldDec("leaked", leaked);
+            Telemetry.End();
+
+            Telemetry.Begin("stage6", "abi_call_profile", (profileOk && leaked == 0UL) ? "pass" : "fail");
+            Telemetry.FieldDec("tsc_hz", tscHz);
+            Telemetry.FieldDec("c0_vmo_create", callProfile[0]);
+            Telemetry.FieldDec("c1_vmo_map", callProfile[1]);
+            Telemetry.FieldDec("c1_vmo_reprot", callProfile[2]);
+            Telemetry.FieldDec("c1_vmo_unmap", callProfile[3]);
+            Telemetry.FieldDec("c2_cap_grant", callProfile[4]);
+            Telemetry.FieldDec("c3_cap_revoke", callProfile[5]);
+            Telemetry.FieldDec("c3_vmo_close", callProfile[6]);
+            Telemetry.FieldDec("c3_task_close", callProfile[7]);
+            Telemetry.FieldDec("c4_chan_create", callProfile[8]);
+            Telemetry.FieldDec("c5_ring_signal", callProfile[9]);
+            Telemetry.FieldDec("c6_xfer_send", callProfile[10]);
+            Telemetry.FieldDec("c6_xfer_recv", callProfile[11]);
+            Telemetry.FieldDec("c7_thread_spawn", callProfile[12]);
+            Telemetry.FieldDec("c8_thread_yield", callProfile[13]);
+            Telemetry.FieldDec("c9_wait_poll", callProfile[14]);
+            Telemetry.FieldDec("c10_task_create", callProfile[15]);
+            Telemetry.FieldDec("c11_pico_reg", callProfile[16]);
+            Telemetry.FieldDec("c12_iommu_bind", callProfile[17]);
+            Telemetry.FieldDec("c12_iommu_unbind", callProfile[18]);
+            Telemetry.FieldDec("c13_mmio_bar", callProfile[19]);
+            Telemetry.FieldDec("c14_irq_bind", callProfile[20]);
+            Telemetry.FieldDec("ipc_hop", ipcCycles);
+            Telemetry.FieldDec("pico_bounce", picoCycles);
             Telemetry.FieldDec("leaked", leaked);
             Telemetry.End();
 

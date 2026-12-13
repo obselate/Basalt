@@ -327,23 +327,25 @@ namespace Basalt.Kernel.Tasks
 
         /// <summary>Simulates a Ring-3 KillAndNotify fault teardown, reclaiming frames immediately while retaining <see cref="TaskState.Killed"/> if a parent Manage handle exists.</summary>
         /// <param name="task">Faulting task control block.</param>
-        internal static void SimulateFaultKill(TaskControlBlock* task)
+        /// <returns>True when all hardware IOMMU invalidations during fault teardown succeeded, or false on timeout.</returns>
+        internal static bool SimulateFaultKill(TaskControlBlock* task)
         {
-            DestroyHostTaskInternal(task, retainTombstoneIfManaged: true);
+            return DestroyHostTaskInternal(task, retainTombstoneIfManaged: true);
         }
 
         /// <summary>Destroys a simulated task with optional generation check and cascades to owned child tasks.</summary>
         /// <param name="task">Task control block to tear down.</param>
         /// <param name="expectedGeneration">Expected task generation, or 0 to match any live generation.</param>
-        internal static void DestroyTask(TaskControlBlock* task, uint expectedGeneration = 0u)
+        /// <returns>True when every hardware IOMMU invalidation across this task and its destroyed descendants succeeded, or false on timeout.</returns>
+        internal static bool DestroyTask(TaskControlBlock* task, uint expectedGeneration = 0u)
         {
             if (task == null)
             {
-                return;
+                return true;
             }
             if (expectedGeneration != 0u && task->ObjectGeneration != expectedGeneration)
             {
-                return;
+                return true;
             }
             fixed (TicketSpinLock* tlk = &TaskLock)
             {
@@ -355,25 +357,28 @@ namespace Basalt.Kernel.Tasks
                         ReleaseKilledTombstoneLocked(task, expectedGeneration);
                     }
                     IrqSpinLock.Release(tlk, tok);
-                    return;
+                    return true;
                 }
                 IrqSpinLock.Release(tlk, tok);
             }
-            DestroyHostTaskInternal(task, retainTombstoneIfManaged: false);
+            return DestroyHostTaskInternal(task, retainTombstoneIfManaged: false);
         }
 
         /// <summary>Destroys a simulated task, cascades to owned child tasks, and reclaims every owned VMO, handle, page table, and private frame.</summary>
         /// <param name="task">Task control block to tear down.</param>
-        internal static void DestroyHostTask(TaskControlBlock* task)
+        /// <returns>True when every hardware IOMMU invalidation succeeded, or false on timeout.</returns>
+        internal static bool DestroyHostTask(TaskControlBlock* task)
         {
-            DestroyHostTaskInternal(task, retainTombstoneIfManaged: false);
+            return DestroyHostTaskInternal(task, retainTombstoneIfManaged: false);
         }
 
         /// <summary>Executes host task reclamation with optional <see cref="TaskState.Killed"/> tombstone retention for faulted non-root child tasks.</summary>
         /// <param name="task">Task control block to tear down.</param>
         /// <param name="retainTombstoneIfManaged">True on simulated fault kill to keep <see cref="TaskState.Killed"/> while an owner Manage handle remains open.</param>
-        private static void DestroyHostTaskInternal(TaskControlBlock* task, bool retainTombstoneIfManaged)
+        /// <returns>True when all hardware IOMMU invalidations across this task and its destroyed children succeeded, or false on timeout.</returns>
+        private static bool DestroyHostTaskInternal(TaskControlBlock* task, bool retainTombstoneIfManaged)
         {
+            bool allSynced = true;
             uint* childIds = stackalloc uint[MaxTasks];
             uint* childGens = stackalloc uint[MaxTasks];
             int childCount = 0;
@@ -384,7 +389,7 @@ namespace Basalt.Kernel.Tasks
                 if (task == null || task->State == TaskState.Free)
                 {
                     IrqSpinLock.Release(tlk, tok);
-                    return;
+                    return true;
                 }
                 uint id = task->TaskId;
                 CapabilitySlot* slots = (CapabilitySlot*)task->HandleSlots;
@@ -404,15 +409,24 @@ namespace Basalt.Kernel.Tasks
                 fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
                 {
                     SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
-                    IommuDomainStore.OnTaskDestroyedLocked(id);
-                    VmoStore.DestroyOwnedByTaskLocked(id);
+                    if (!IommuDomainStore.OnTaskDestroyedLocked(id))
+                    {
+                        allSynced = false;
+                    }
+                    if (!VmoStore.DestroyOwnedByTaskLocked(id))
+                    {
+                        allSynced = false;
+                    }
                     VmoStore.RemoveTaskReferencesLocked(id);
 
                     for (uint s = 0; s < MaxHandlesPerTask; s++)
                     {
                         if (slots[s].Kind != ObjectKind.None)
                         {
-                            InvalidateHandleSlotLocked(task, s, childIds, childGens, ref childCount, MaxTasks);
+                            if (!InvalidateHandleSlotLocked(task, s, childIds, childGens, ref childCount, MaxTasks))
+                            {
+                                allSynced = false;
+                            }
                         }
                     }
 
@@ -460,9 +474,13 @@ namespace Basalt.Kernel.Tasks
                 TaskControlBlock* child = GetTaskById(childIds[i]);
                 if (child != null && child->State != TaskState.Free && child->ObjectGeneration == childGens[i])
                 {
-                    DestroyTask(child, childGens[i]);
+                    if (!DestroyTask(child, childGens[i]))
+                    {
+                        allSynced = false;
+                    }
                 }
             }
+            return allSynced;
         }
 
         /// <summary>Acquires <see cref="TaskLock"/> and inserts a capability binding into <paramref name="task"/>.</summary>
