@@ -36,3 +36,4 @@ dotnet run --project tests/Basalt.Kernel.Tests/Basalt.Kernel.Tests.csproj -c Rel
 
 - [Architecture Specification](docs/architecture.md)
 - [Six-Stage Kernel Proof Specifications](docs/kernel-proof-specifications.md)
+- [Engineering Invariants (MUST and NEVER)](docs/engineering-invariants.md)

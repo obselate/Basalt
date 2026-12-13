@@ -1,6 +1,6 @@
 # Basalt Six-Stage Kernel Proof Specifications (.NET 11 x86_64)
 
-This specification defines the executable build, ABI, security invariant, verification infrastructure, and stage pass gates required to qualify and freeze the Ring-0 `x86_64` capability microkernel described in [architecture.md](architecture.md). Each stage closes with automated host tests, reproducible binary checks, 100% XML documentation audits, and headless `QEMU` / bare-metal pass gates before advancing. Ring 0 freezes permanently once all four Stage 6 qualification gates pass.
+This specification defines the executable build, ABI, security invariant, verification infrastructure, and stage pass gates required to qualify and freeze the Ring-0 `x86_64` capability microkernel described in [architecture.md](architecture.md). Every implementation must also satisfy the paired `MUST` and `NEVER` rules in [engineering-invariants.md](engineering-invariants.md). Each stage closes with automated host tests, reproducible binary checks, 100% XML documentation audits, and headless `QEMU` / bare-metal pass gates before advancing. Ring 0 freezes permanently once all four Stage 6 qualification gates pass.
 
 ```gsharp
 struct FaultRecord {
@@ -54,12 +54,12 @@ fn HandleSupervisorFault(fault: FaultRecord, debugger: Channel) -> int32 {
 
 | Region | Virtual Range | Privilege | Role |
 |---|---|---|---|
-| **Low Identity Kernel Image** | `PML4[0]` (`0x0000_0000_0000_0000..0x0000_007F_FFFF_FFFF`) | Supervisor (`U=0`) | Boot image at `0x100000` with per-section `W^X` (`RX` `.text`, `RO+NX` headers/rdata, `RW+NX` `.data`) |
-| **Ring-3 User Code** | `0x0000_0080_0000_0000` (`PML4[1]`) | User (`U=1`, `RX`) | Task executable payload page |
-| **Ring-3 VMO Mapping Window** | `0x0000_0080_0010_0000..0x0000_7FFE_FFFF_FFFF` (`PML4[1..255]`) | User (`U=1`, `W^X`) | Dynamic `VmoMap` regions |
-| **Ring-3 User Stack** | `0x0000_7FFF_FFFE_0000` (initial `RSP = 0x0000_7FFF_FFFE_0FF8`) | User (`U=1`, `RW+NX`) | Per-task user stack page |
+| **Null Guard Window** | `0x0000_0000_0000_0000..0x0000_0000_0000_FFFF` | Unmapped | Traps null and near-null dereferences permanently once `PML4[0]` is released in Stage 3 |
+| **Stage 1/2 Identity Boot Window** | `PML4[0]` (`0x0000_0000_0000_0000..0x0000_007F_FFFF_FFFF`) | Supervisor (`U=0`, Stages 1/2 only) | Temporary identity boot image at `0x100000` with per-section `W^X`, vacated in Stage 3 when Ring 0 rebases to `PML4[256..511]` |
+| **Ring-3 User Address Space** | `0x0000_0080_0000_0000..0x0000_7FFE_FFFF_FFFF` (`0x10000..` after Stage 3 `PML4[0]` release) | User (`U=1`, `W^X`) | Task `PE32+`/`ELF` image sections and dynamic `VmoMap` regions |
+| **Ring-3 Guard-Paged Stack** | `0x0000_7FFF_FFFE_0000` (initial `RSP = 0x0000_7FFF_FFFE_0FF8`) | User (`U=1`, `RW+NX`) | Per-thread user stack VMO bracketed by unmapped guard pages |
 | **Sealed Syscall Trampoline** | `0x0000_7FFF_FFFF_0000` (return `RIP = 0x0000_7FFF_FFFF_0002`) | User (`U=1`, `RX`) | Kernel-mapped `syscall` + `ret` gate validated on every native capability call |
-| **Higher-Half Physical Map** | `PML4[256..511]` (`0xFFFF_8000_0000_0000+`) | Supervisor (`U=0`, `RW+NX`) | Direct physical RAM map for page-table and VMO management |
+| **Higher-Half Kernel and Physical Map** | `PML4[256..511]` (`0xFFFF_8000_0000_0000+`) | Supervisor (`U=0`, `W^X`) | Direct physical RAM map and permanent higher-half Ring-0 kernel execution space |
 
 ### 64-Bit Generational Handle Layout
 
@@ -128,12 +128,22 @@ Native Ring-3 calls enter Ring 0 via `syscall` exclusively from the sealed capab
 - `VmoRevoke` clears derived PTEs across every target task, invalidates derived handle slots with generation increment, and flushes TLB state before returning `KernelStatus.Ok`.
 - Verified via `bash scripts/verify.sh` (`BOOTX64.EFI` = `96,256` bytes `<= 256 KiB`, `/Brepro` deterministic SHA-256, `1,046` metadata members 100% XML-documented, 50,000-step host fuzz passing in `< 1 s`, and `QEMU` `stage2` passing `21` `@EVENT` records including live and post-teardown `KernelAudit.VerifyAll()` with `leaked=0` and `delta=0`).
 
-## Stage 3: Multicore SMP, Preemptive Scheduling, Wait Sets, and IPC Rings (Calls `4` to `9`)
+## Stage 3: Multicore SMP, Tickless Preemptive Scheduling, Wait Sets, and IPC Rings (Calls `4` to `9`)
+
+### Pre-SMP Foundation Remediation (Stage 3 Step 0)
+
+Before AP bring-up or Calls `4..9`, resolve all five Stage 1/2 bring-up shortcuts listed in [engineering-invariants.md](engineering-invariants.md):
+
+- Higher-half-only Ring-0 transition (`RIP`, `RSP`, `GDTR`, `IDTR` under `PML4[256..511]`) and clearing `PML4[0]` so `0x10000..0x0000_7FFF_FFFF_FFFF` is open to Ring 3.
+- Per-core cache-aligned `CpuLocal`, `IA32_KERNEL_GS_BASE` + `swapgs`, and per-core `GDT`/`TSS` (`RSP0`, `IST1`, `IST2`) plus private syscall stacks.
+- First-class `ThreadControlBlock` split from `TaskControlBlock`, entering Ring 3 with `RFLAGS = 0x202` (`IF=1`) and full `TrapFrame` + `XSAVEOPT` context switching.
+- Multi-section `PE32+` `W^X` VMO loader and guard-paged user thread stacks ready for `G#` NativeAOT `SIPs`.
+- Ranked IRQ-safe ticket spinlocks, roving `tzcnt` bitmap allocation cursor, and per-task active-CPU bitmasks for synchronous IPI TLB shootdowns.
 
 ### Deliverables
 
 - Static ACPI `MADT` parser (~120 lines `C#`), `X2APIC` (with MMIO `xAPIC` fallback), and `INIT-SIPI-SIPI` Application Processor bring-up across all cores.
-- Per-CPU `CpuLocal` runqueues addressed via `GS` base (`SWAPGS`), 1 kHz `TSC-Deadline` timer preemption (with calibrated APIC timer fallback), cross-core IPI TLB shootdowns, and `XSAVEOPT` FPU/AVX2 context save/restore.
+- Per-CPU `CpuLocal` runqueues addressed via `GS` base (`SWAPGS`), **tickless one-shot deadline scheduling** over `TSC-Deadline` (or one-shot calibrated APIC timer) that disarms slice timers whenever a core has `<= 1` runnable thread in `mode=boot` while enabling `1 kHz` preemption slices in `mode=verify`, cross-core IPI TLB shootdowns, and `XSAVEOPT` FPU/AVX2 context save/restore.
 - Capability calls `4` (`ChannelCreate`), `5` (`RingSignal`), `6` (`HandleTransfer`), `7` (`ThreadSpawn`), `8` (`ThreadYield`), and `9` (`WaitSetWait` supporting `WaitMode.WaitAny` and `WaitMode.WaitAll` across channels, timers, IRQs, and fault channels).
 - Initial Ring-3 `G#` NativeAOT `SIPs`: `Supervisor.gs` and `RingBench.gs`.
 
@@ -142,10 +152,11 @@ Native Ring-3 calls enter Ring 0 via `syscall` exclusively from the sealed capab
 - Payload bytes placed in a `ChannelCreate` shared-memory ring never copy through Ring 0.
 - `HandleTransfer` executes as an atomic linear move, revoking the sender handle slot at the exact moment it populates the receiver transfer slot.
 - Killing a Ring-3 `SIP` reclaims all task-owned frames and capability slots in `O(1)` time without global GC stalls, preserving `KernelAudit.VerifyAll()` conservation.
+- In `mode=boot`, idle or single-thread cores incur zero periodic quantum timer interrupts.
 
 ### Verification Gate
 
-Run `dotnet run --file tools/verify.cs -- stage3` on 4+ `QEMU` SMP vCPUs (`-smp 4`). Sixteen concurrent Ring-3 `G#` threads exchange 10,000,000 zero-copy ring messages and linear handle moves under 1 kHz preemption with zero lost wakeups. A forced worker kill verifies `FaultRecord` delivery to `Supervisor.gs`, zero leaked physical frames, clean worker respawn, and passing Stage 3 `@EVENT` telemetry.
+Run `dotnet run --file tools/verify.cs -- stage3` on 4+ `QEMU` SMP vCPUs (`-smp 4`). Sixteen concurrent Ring-3 `G#` threads exchange 10,000,000 zero-copy ring messages and linear handle moves under `1 kHz` verify-mode preemption with zero lost wakeups. A forced worker kill verifies `FaultRecord` delivery to `Supervisor.gs`, zero leaked physical frames, clean worker respawn, and passing Stage 3 `@EVENT` telemetry. A paired `mode=boot` idle check confirms zero periodic ticks on uncontended cores.
 
 ## Stage 4: Zero-Syscall Pico-Processes and User-Space Trap Reflection (Calls `10` to `11`)
 
