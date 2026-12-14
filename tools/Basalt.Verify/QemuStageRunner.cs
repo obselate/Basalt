@@ -188,7 +188,10 @@ namespace Basalt.Verify
             }
             if (attachVirtioGpu)
             {
-                qemuArgs.AddRange(["-device", "virtio-gpu-pci,iommu_platform=on,disable-legacy=on"]);
+                qemuArgs.AddRange([
+                    "-device", "virtio-gpu-pci,iommu_platform=on,disable-legacy=on",
+                    "-device", "ati-vga,model=rv100,vgamem_mb=16,x-linear-aper-size=16777216,rombar=0"
+                ]);
             }
             if (ioHarness != null)
             {

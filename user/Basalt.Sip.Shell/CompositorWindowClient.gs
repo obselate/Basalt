@@ -132,11 +132,18 @@ public shared class CompositorWindowClient {
         let deviceId = uint32((r0 >> 16) & 0xFFFFUL)
         let backendKind = uint32(r1 & 0xFFFFFFFFUL)
         let featWord1 = uint32(r1 >> 32)
-        if qSt != SipServiceProtocol.RpcOk ||
-            vendorId != 0x1AF4U ||
-            deviceId != 0x1050U ||
-            backendKind != VulkanCapsuleProtocol.GpuBackendVirtioVtd ||
-            featWord1 != 3U {
+        let isVirtioGpu = vendorId == 0x1AF4U &&
+            deviceId == 0x1050U &&
+            backendKind == VulkanCapsuleProtocol.GpuBackendVirtioVtd &&
+            featWord1 == 3U
+        let isVendorGpu = backendKind == VulkanCapsuleProtocol.GpuBackendVendorPcie &&
+            (
+            vendorId == uint32(VulkanCapsuleProtocol.PciVendorAmd) ||
+                vendorId == uint32(VulkanCapsuleProtocol.PciVendorIntel) ||
+                vendorId == uint32(VulkanCapsuleProtocol.PciVendorNvidia)
+        ) &&
+            deviceId != 0U
+        if qSt != SipServiceProtocol.RpcOk || (!isVirtioGpu && !isVendorGpu) {
             CleanupAll(gpuEp, gpuRingVmo, compEp, compRingVmo, cmdVmo, tlVmo, winAVmo, winBVmo)
             outGpuVkOk = 0xDEAD4C03UL
             return false

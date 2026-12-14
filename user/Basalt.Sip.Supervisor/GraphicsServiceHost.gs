@@ -70,6 +70,27 @@ public shared class GraphicsServiceHost {
     /// MSI-X vector count of PCIe virtio-gpu-pci.
     private var _gpuMsixVectors uint64 = 0UL
 
+    /// Root DeviceCap handle for a bare-metal vendor PCIe Class 0x03 GPU, or 0 if absent.
+    private var _vendorGpuRootDevCap uint64 = 0UL
+
+    /// Packed PCI Vendor ID (low 16) and Device ID (high 16) of the discovered vendor PCIe GPU.
+    private var _vendorGpuIds uint64 = 0UL
+
+    /// MSI-X vector count of the discovered vendor PCIe GPU.
+    private var _vendorGpuMsixVectors uint64 = 0UL
+
+    /// Packed MMIO register BAR index (bits 63..56) and byte size (bits 55..0) of the vendor PCIe GPU.
+    private var _vendorGpuMmioBar uint64 = 0UL
+
+    /// Packed linear VRAM BAR index (bits 63..56) and byte size (bits 55..0) of the vendor PCIe GPU.
+    private var _vendorGpuVramBar uint64 = 0UL
+
+    /// Physical base address of BAR 0 on the discovered vendor PCIe GPU.
+    private var _vendorGpuBar0Phys uint64 = 0UL
+
+    /// Physical base address of the UEFI GOP framebuffer from BasaltBootInfo.
+    private var _gopPhysBase uint64 = 0UL
+
     /// Staged read-only image VMO handle for GPUDRV.EXE.
     private var _gpuImgVmo uint64 = 0UL
 
@@ -140,9 +161,17 @@ public shared class GraphicsServiceHost {
         _gpuRootDevCap = 0UL
         _gpuBar4Size = 0UL
         _gpuMsixVectors = 0UL
+        _vendorGpuRootDevCap = 0UL
+        _vendorGpuIds = 0UL
+        _vendorGpuMsixVectors = 0UL
+        _vendorGpuMmioBar = 0UL
+        _vendorGpuVramBar = 0UL
+        _vendorGpuBar0Phys = 0UL
+        _gopPhysBase = 0UL
         LastStartError = 0UL
 
         GopVmoHandle = SipAbi.ReadU64(bootInfoVaddr + 0x50UL)
+        _gopPhysBase = SipAbi.ReadU64(bootInfoVaddr + 0x58UL)
         GopByteLen = SipAbi.ReadU64(bootInfoVaddr + 0x60UL)
         GopWidth = SipAbi.ReadU32(bootInfoVaddr + 0x68UL)
         GopHeight = SipAbi.ReadU32(bootInfoVaddr + 0x6CUL)
@@ -150,6 +179,7 @@ public shared class GraphicsServiceHost {
         GopFormat = SipAbi.ReadU32(bootInfoVaddr + 0x74UL)
 
         let _ = FindVirtioGpuBootDevice(bootInfoVaddr, out _gpuRootDevCap, out _gpuBar4Size, out _gpuMsixVectors)
+        let _ = FindVendorGpuBootDevice(bootInfoVaddr)
 
         var compImgVmo uint64 = 0UL
         var compImgBytes uint64 = 0UL
@@ -385,6 +415,11 @@ public shared class GraphicsServiceHost {
         } else {
             0UL
         }
+        let hasVendorDevCap = if _vendorGpuRootDevCap != 0UL {
+            1UL
+        } else {
+            0UL
+        }
         let gopLen = if GopVmoHandle != 0UL {
             GopByteLen
         } else {
@@ -397,6 +432,12 @@ public shared class GraphicsServiceHost {
         SipAbi.WriteU64(GpuCtrlRingBase + 0x20UL, gopLen)
         SipAbi.WriteU64(GpuCtrlRingBase + 0x28UL, (uint64(GopHeight) << 32) | uint64(GopWidth))
         SipAbi.WriteU64(GpuCtrlRingBase + 0x30UL, (uint64(GopFormat) << 32) | uint64(GopStride))
+        SipAbi.WriteU64(GpuCtrlRingBase + 0x38UL, hasVendorDevCap)
+        SipAbi.WriteU64(GpuCtrlRingBase + 0x40UL, _vendorGpuIds | (_vendorGpuMsixVectors << 32))
+        SipAbi.WriteU64(GpuCtrlRingBase + 0x48UL, _vendorGpuMmioBar)
+        SipAbi.WriteU64(GpuCtrlRingBase + 0x50UL, _vendorGpuVramBar)
+        SipAbi.WriteU64(GpuCtrlRingBase + 0x58UL, _vendorGpuBar0Phys)
+        SipAbi.WriteU64(GpuCtrlRingBase + 0x60UL, _gopPhysBase)
         SipAbi.MemoryFence()
 
         GpuLaunchTag = 0x3C010001UL + uint64(GpuRestartCount)
@@ -430,6 +471,13 @@ public shared class GraphicsServiceHost {
             sentOk = SipAbi.CapGrant(_gpuRootDevCap, leaseRights, out derivedDevCap) == 0L
             if sentOk {
                 sentOk = SipServiceProtocol.SendHandleBlocking(_gpuCtrlEp, derivedDevCap)
+            }
+        }
+        if sentOk && hasVendorDevCap != 0UL {
+            var derivedVendorCap uint64 = 0UL
+            sentOk = SipAbi.CapGrant(_vendorGpuRootDevCap, leaseRights, out derivedVendorCap) == 0L
+            if sentOk {
+                sentOk = SipServiceProtocol.SendHandleBlocking(_gpuCtrlEp, derivedVendorCap)
             }
         }
         if sentOk && gopLen > 0UL {
@@ -627,11 +675,75 @@ public shared class GraphicsServiceHost {
         return false
     }
 
+    /// Searches BasaltBootInfo for a bare-metal vendor PCIe Class 0x03 GPU (AMD 0x1002, Intel 0x8086, or NVIDIA 0x10DE) and records its BAR geometry.
+    /// @param bootInfoVaddr Mapped BasaltBootInfo virtual base address.
+    /// @returns True when a supported vendor PCIe GPU endpoint was discovered.
+    private func FindVendorGpuBootDevice(bootInfoVaddr uint64) bool {
+        let devCount = uint64(SipAbi.ReadU32(bootInfoVaddr + 0x28UL))
+        let devTableOff = uint64(SipAbi.ReadU32(bootInfoVaddr + 0x2CUL))
+        var i uint64 = 0UL
+        while i < devCount {
+            let entry = bootInfoVaddr + devTableOff + (i * 128UL)
+            let vendorId = SipAbi.ReadU16(entry + 0x0CUL)
+            let deviceId = SipAbi.ReadU16(entry + 0x0EUL)
+            let classRev = SipAbi.ReadU32(entry + 0x10UL)
+            let isSupportedVendor = vendorId == VulkanCapsuleProtocol.PciVendorAmd ||
+                vendorId == VulkanCapsuleProtocol.PciVendorIntel ||
+                vendorId == VulkanCapsuleProtocol.PciVendorNvidia
+            if isSupportedVendor && (classRev >> 24) == 0x03U {
+                let rootCap = SipAbi.ReadU64(entry + 0x00UL)
+                let msixCount = uint64(SipAbi.ReadU16(entry + 0x14UL))
+                let bar0 = SipAbi.ReadU64(entry + 0x28UL)
+                let bar1 = SipAbi.ReadU64(entry + 0x30UL)
+                let bar2 = SipAbi.ReadU64(entry + 0x38UL)
+                let bar5 = SipAbi.ReadU64(entry + 0x50UL)
+                let bar0Phys = SipAbi.ReadU64(entry + 0x70UL)
+
+                var mmioIdx uint64 = 2UL
+                var mmioSize uint64 = bar2
+                var vramIdx uint64 = 0UL
+                var vramSize uint64 = bar0
+
+                if vendorId == VulkanCapsuleProtocol.PciVendorAmd {
+                    if bar5 >= 0x4000UL && bar2 < 0x4000UL {
+                        mmioIdx = 5UL
+                        mmioSize = bar5
+                    }
+                } else if vendorId == VulkanCapsuleProtocol.PciVendorIntel {
+                    mmioIdx = 0UL
+                    mmioSize = bar0
+                    vramIdx = 2UL
+                    vramSize = bar2
+                } else if vendorId == VulkanCapsuleProtocol.PciVendorNvidia {
+                    mmioIdx = 0UL
+                    mmioSize = bar0
+                    vramIdx = 1UL
+                    vramSize = bar1
+                }
+
+                if rootCap != 0UL && mmioSize >= 0x4000UL && vramSize >= 0x400000UL {
+                    _vendorGpuRootDevCap = rootCap
+                    _vendorGpuIds = (uint64(deviceId) << 16) | uint64(vendorId)
+                    _vendorGpuMsixVectors = msixCount
+                    _vendorGpuMmioBar = (mmioIdx << 56) | (mmioSize & 0x00FFFFFFFFFFFFFFUL)
+                    _vendorGpuVramBar = (vramIdx << 56) | (vramSize & 0x00FFFFFFFFFFFFFFUL)
+                    _vendorGpuBar0Phys = bar0Phys
+                    return true
+                }
+            }
+            i = i + 1UL
+        }
+        return false
+    }
+
     /// Revokes the active GPU DeviceCap lease and releases all GPUDRV.EXE task, thread, channel, and tracked section VMOs.
     private func TeardownGpuResources() void {
         GpuHealthy = 0U
         if _gpuRootDevCap != 0UL {
             let _ = SipAbi.CapRevoke(_gpuRootDevCap, 0UL)
+        }
+        if _vendorGpuRootDevCap != 0UL {
+            let _ = SipAbi.CapRevoke(_vendorGpuRootDevCap, 0UL)
         }
         if _gpuThread != 0UL {
             let _ = SipAbi.CapRevoke(_gpuThread, 0UL)

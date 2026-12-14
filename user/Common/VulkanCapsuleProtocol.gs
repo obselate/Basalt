@@ -20,6 +20,21 @@ public shared class VulkanCapsuleProtocol {
     /// GPU backend identifier indicating UEFI GOP write-combining physical MMIO framebuffer fallback.
     public const GpuBackendGopFallback uint32 = 2U
 
+    /// GPU backend identifier indicating a bare-metal vendor PCIe Class 0x03 GPU hardware backend.
+    public const GpuBackendVendorPcie uint32 = 3U
+
+    /// PCI Vendor ID for VirtIO PCIe graphics adapters.
+    public const PciVendorVirtio uint16 = 0x1AF4U
+
+    /// PCI Vendor ID for AMD and ATI Radeon PCIe graphics adapters.
+    public const PciVendorAmd uint16 = 0x1002U
+
+    /// PCI Vendor ID for Intel PCIe graphics adapters.
+    public const PciVendorIntel uint16 = 0x8086U
+
+    /// PCI Vendor ID for NVIDIA PCIe graphics adapters.
+    public const PciVendorNvidia uint16 = 0x10DEU
+
     /// Vulkan surface pixel format identifier matching VK_FORMAT_B8G8R8A8_UNORM.
     public const VkFormatB8G8R8A8Unorm uint32 = 44U
 
@@ -64,6 +79,9 @@ public shared class VulkanCapsuleProtocol {
 
     /// GPU.VK RPC opcode presenting a registered image VMO over virtio-gpu-pci DMA and or UEFI GOP WC scanout.
     public const VkOpPresentScanout uint32 = 8U
+
+    /// GPU.VK RPC opcode querying bare-metal vendor PCIe GPU identity, mapped BAR sizes, hardware blit count, and VRAM scanout digest.
+    public const VkOpQueryVendorGpu uint32 = 9U
 
     /// Controlled fault-injection opcode triggering deterministic GPUDRV.EXE crash for supervised VT-d respawn verification.
     public const VkOpInjectCrashForTest uint32 = 255U
