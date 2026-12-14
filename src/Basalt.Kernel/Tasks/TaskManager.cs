@@ -119,12 +119,12 @@ namespace Basalt.Kernel.Tasks
         internal fixed byte HandleSlots[256 * 16];
     }
 
-    /// <summary>Static storage buffer holding up to 32 <see cref="TaskControlBlock"/> instances.</summary>
+    /// <summary>Static storage buffer holding up to 64 <see cref="TaskControlBlock"/> instances.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct TaskTableStorage
     {
-        /// <summary>Raw byte backing store sized for 32 task control blocks.</summary>
-        internal fixed byte Bytes[32 * 4480];
+        /// <summary>Raw byte backing store sized for 64 task control blocks.</summary>
+        internal fixed byte Bytes[64 * 4480];
     }
 
     /// <summary>Tracks ownership, completion, and hardware teardown status for one consumed task management close across task generations.</summary>
@@ -156,22 +156,22 @@ namespace Basalt.Kernel.Tasks
         internal byte Reserved;
     }
 
-    /// <summary>Static storage buffer holding up to 128 active <see cref="CloseRegistration"/> records.</summary>
+    /// <summary>Static storage buffer holding up to 256 active <see cref="CloseRegistration"/> records.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct CloseRegistrationStorage
     {
-        /// <summary>Raw byte backing store sized for 128 close registration entries.</summary>
-        internal fixed byte Bytes[128 * 20];
+        /// <summary>Raw byte backing store sized for 256 close registration entries.</summary>
+        internal fixed byte Bytes[256 * 20];
     }
 
     /// <summary>Manages isolated Ring-3 task address spaces, capability handle tables, and two-phase deadlock-free teardown.</summary>
     internal static unsafe class TaskManager
     {
         /// <summary>Maximum number of concurrent tasks supported in the static kernel table.</summary>
-        internal const int MaxTasks = 32;
+        internal const int MaxTasks = 64;
 
         /// <summary>Maximum number of concurrent task close registrations supported in the static kernel table.</summary>
-        internal const int MaxCloseRegistrations = 128;
+        internal const int MaxCloseRegistrations = 256;
 
         /// <summary>Maximum number of capability handle slots per task.</summary>
         internal const int MaxHandlesPerTask = 256;
@@ -209,6 +209,9 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Fault telemetry captured for the most recent Ring-3 hardware exception.</summary>
         internal static FaultRecord LastFault;
 
+        /// <summary>Roving allocation hint locating the next free task slot under <see cref="TaskLock"/>.</summary>
+        private static int _nextFreeTaskSlot;
+
         /// <summary>Cumulative count of FaultRecords dropped due to full, closed, or mismatched fault ring endpoints.</summary>
         internal static ulong TotalDroppedFaultRecords;
 
@@ -237,12 +240,14 @@ namespace Basalt.Kernel.Tasks
                 SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
                 _nextFrozenToken = 0;
                 _activeCloseRegCount = 0;
+                _nextFreeTaskSlot = 0;
                 fixed (TaskTableStorage* storage = &Tasks)
                 {
-                    int total = MaxTasks * sizeof(TaskControlBlock);
-                    for (int i = 0; i < total; i++)
+                    ulong* words = (ulong*)storage->Bytes;
+                    int totalWords = (MaxTasks * sizeof(TaskControlBlock)) / 8;
+                    for (int i = 0; i < totalWords; i++)
                     {
-                        storage->Bytes[i] = 0;
+                        words[i] = 0UL;
                     }
                     for (int i = 0; i < MaxTasks; i++)
                     {
@@ -369,11 +374,22 @@ namespace Basalt.Kernel.Tasks
         internal static TaskControlBlock* CreateTaskInternalLocked(TaskFlags flags, ulong payloadStart, ulong payloadLength)
         {
             int slot = -1;
-            for (int i = 0; i < MaxTasks; i++)
+            int start = _nextFreeTaskSlot;
+            if (start < 0 || start >= MaxTasks)
             {
+                start = 0;
+            }
+            for (int off = 0; off < MaxTasks; off++)
+            {
+                int i = start + off;
+                if (i >= MaxTasks)
+                {
+                    i -= MaxTasks;
+                }
                 if (GetTaskSlot(i)->State == TaskState.Free)
                 {
                     slot = i;
+                    _nextFreeTaskSlot = (i + 1) < MaxTasks ? (i + 1) : 0;
                     break;
                 }
             }

@@ -73,9 +73,10 @@ namespace Basalt.Kernel.Tests
                 TestStage6FreezeInspectorAndAbiHardening();
                 AbiModelOracleTests.Run(seed, ResetKernelWorld);
                 TestWave3APlatformScalingAndGopVmo();
+                TestKernelScalingAndZeroHitchWaiterFastPath();
 
                 sw.Stop();
-                Console.WriteLine($"[HOST-TEST] All 17 suites passed (fuzz_ops={fuzzOps}, model_steps={AbiModelOracleTests.ModelCheckerSteps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, iommu_syncs={KernelPlatform.IommuContextSyncCount}, elapsed={sw.ElapsedMilliseconds}ms)");
+                Console.WriteLine($"[HOST-TEST] All 18 suites passed (fuzz_ops={fuzzOps}, model_steps={AbiModelOracleTests.ModelCheckerSteps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, iommu_syncs={KernelPlatform.IommuContextSyncCount}, elapsed={sw.ElapsedMilliseconds}ms)");
                 return 0;
             }
             catch (Exception ex)
@@ -1965,6 +1966,114 @@ namespace Basalt.Kernel.Tests
 
             IommuDomainStore.ResetAllForTests();
             AcpiIommu.Reset();
+        }
+
+        /// <summary>Verifies scaled Ring-0 capacities, per-endpoint waiter refcount fast RingSignal isolation, lock-free earliest-deadline tracking, and bitmap run-queue deduplication.</summary>
+        private static void TestKernelScalingAndZeroHitchWaiterFastPath()
+        {
+            Assert(AcpiMadt.MaxCpus == 64, "AcpiMadt.MaxCpus must be 64");
+            Assert(TicklessPolicy.MaxCpus == 64, "TicklessPolicy.MaxCpus must be 64");
+            Assert(TicklessPolicy.QueueCapacity == 512, "TicklessPolicy.QueueCapacity must be 512");
+            Assert(TaskManager.MaxTasks == 64, "TaskManager.MaxTasks must be 64");
+            Assert(TaskManager.MaxCloseRegistrations == 256, "TaskManager.MaxCloseRegistrations must be 256");
+            Assert(VmoStore.MaxVmos == 2048, "VmoStore.MaxVmos must be 2048");
+            Assert(ChannelStore.MaxChannels == 256, "ChannelStore.MaxChannels must be 256");
+            Assert(ChannelStore.MaxEndpoints == 512, "ChannelStore.MaxEndpoints must be 512");
+            Assert(ChannelStore.MaxWaiters == 512, "ChannelStore.MaxWaiters must be 512");
+
+            ResetKernelWorld();
+            ulong baseline = PhysicalAllocator.FreeFrameCount;
+
+            TaskControlBlock* task = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(task != null, "Scaling test task creation failed");
+            Assert(VmoStore.Create(task, PageTables.Page4K, 0, out ulong ringVmo) == KernelStatus.Ok, "Ring VMO create failed");
+            Assert(ChannelStore.CreateCrossTaskChannel(task, task, ringVmo, 16u, out ulong a0, out ulong a1) == KernelStatus.Ok, "Channel pair A create failed");
+            Assert(ChannelStore.CreateCrossTaskChannel(task, task, ringVmo, 16u, out ulong b0, out ulong b1) == KernelStatus.Ok, "Channel pair B create failed");
+
+            ChannelStore.BeginWait(
+                task,
+                callerThreadId: 1u,
+                callerCpuId: 0u,
+                waitVmoHandle: 0UL,
+                offsetOrInlineHandle: a1,
+                count: 1u,
+                mode: WaitMode.WaitAny,
+                timeoutTscDelta: TicklessPolicy.NoDeadline,
+                nowTsc: 1000UL,
+                out KernelStatus immSt,
+                out _,
+                out bool shouldBlock);
+            Assert(shouldBlock && immSt == KernelStatus.Ok, "Thread 1 must block on channel A1");
+            Assert(ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(2000UL) == TicklessPolicy.NoDeadline, "Infinite wait must leave earliest deadline as NoDeadline");
+
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                bool fastUnwaited = ChannelStore.TryFastRingSignalLocked(task, b0, out KernelStatus bStatus);
+                bool fastWaited = ChannelStore.TryFastRingSignalLocked(task, a0, out _);
+                IrqSpinLock.Release(tlk, tok);
+                Assert(fastUnwaited && bStatus == KernelStatus.Ok, "TryFastRingSignalLocked must stay on fast path for unwaited peer B1");
+                Assert(!fastWaited, "TryFastRingSignalLocked must fall back when peer A1 has an active waiter");
+            }
+
+            Assert(ChannelStore.Signal(task, a0, 3000UL) == KernelStatus.Ok, "Channel A0 signal failed");
+            Assert(TaskManager.TotalWakeupCount == 1u && TaskManager.LastWokenThreadId == 1u && TaskManager.LastWokenStatus == KernelStatus.Ok, "Thread 1 must wake on A0 signal");
+
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                bool fastAfterWake = ChannelStore.TryFastRingSignalLocked(task, a0, out KernelStatus aStatus);
+                IrqSpinLock.Release(tlk, tok);
+                Assert(fastAfterWake && aStatus == KernelStatus.Ok, "TryFastRingSignalLocked must resume fast path once A1 waiter refcount returns to zero");
+            }
+
+            ChannelStore.BeginWait(
+                task,
+                callerThreadId: 2u,
+                callerCpuId: 0u,
+                waitVmoHandle: 0UL,
+                offsetOrInlineHandle: b1,
+                count: 1u,
+                mode: WaitMode.WaitAny,
+                timeoutTscDelta: 0UL,
+                nowTsc: 4000UL,
+                out KernelStatus pollB,
+                out _,
+                out bool pollBlock);
+            Assert(!pollBlock && pollB == KernelStatus.Ok, "B1 must deliver pending signal set by fast path");
+
+            ChannelStore.BeginWait(
+                task,
+                callerThreadId: 2u,
+                callerCpuId: 0u,
+                waitVmoHandle: 0UL,
+                offsetOrInlineHandle: b1,
+                count: 1u,
+                mode: WaitMode.WaitAny,
+                timeoutTscDelta: 500UL,
+                nowTsc: 10000UL,
+                out _,
+                out _,
+                out bool timedBlock);
+            Assert(timedBlock, "Thread 2 must block with finite timeout");
+            Assert(ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(10200UL) == 10500UL, "Earliest timed deadline must report 10500 before expiry");
+            Assert(TaskManager.TotalWakeupCount == 1u, "Thread 2 must not wake before deadline");
+            Assert(ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(10500UL) == TicklessPolicy.NoDeadline, "Earliest deadline must reset to NoDeadline after timer expiry");
+            Assert(TaskManager.TotalWakeupCount == 2u && TaskManager.LastWokenThreadId == 2u && TaskManager.LastWokenStatus == KernelStatus.TimedOut, "Thread 2 must wake with TimedOut at deadline");
+
+            TicklessPolicy.Reset();
+            Assert(TicklessPolicy.Enqueue(63u, 512u), "Enqueue thread 512 on core 63 failed");
+            Assert(!TicklessPolicy.Enqueue(63u, 512u), "QueuedBitmap must reject duplicate thread 512");
+            Assert(TicklessPolicy.Enqueue(63u, 257u), "Enqueue thread 257 on core 63 failed");
+            Assert(TicklessPolicy.GetRunnableCount(63u) == 2u, "QueuedBitmap must deduplicate thread 512 in O(1)");
+            TicklessPolicy.RemoveThreadEverywhere(512u);
+            Assert(TicklessPolicy.GetRunnableCount(63u) == 1u, "RemoveThreadEverywhere must purge thread 512 cleanly");
+            Assert(TicklessPolicy.TryPopOrSteal(0u, 64u, out uint popped, out _) && popped == 257u, "Work stealing across 64 cores must pop thread 257");
+            Assert(TicklessPolicy.GetRunnableCount(63u) == 0u, "Core 63 queue must be empty after steal");
+
+            TaskManager.DestroyHostTask(task);
+            Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Scaling test leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
+            Assert(KernelAudit.VerifyAll().Passed, "Post-scaling test audit failed");
         }
 
         /// <summary>Computes and writes the ACPI 8-bit checksum byte at offset 9 so total table bytes sum to zero mod 256.</summary>

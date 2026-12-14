@@ -61,8 +61,8 @@ namespace Basalt.Kernel.Audit
     /// <summary>Verifies global kernel invariants across physical RAM, PML4 hierarchies, CPUs, threads, VMOs, and task capability tables.</summary>
     internal static unsafe class KernelAudit
     {
-        /// <summary>Static 512 KiB bitmap in .bss verifying 1-to-1 physical frame uniqueness across all live kernel structures.</summary>
-        private static FrameBitmap512KiB _seenFrames;
+        /// <summary>Static 2 MiB bitmap in .bss verifying 1-to-1 physical frame uniqueness across all live kernel structures.</summary>
+        private static FrameBitmap2MiB _seenFrames;
 
         /// <summary>Verifies that every static .bss backing store is large enough for its struct layout and element count.</summary>
         /// <returns>True when every storage struct fits its element array with zero overflow.</returns>
@@ -251,15 +251,15 @@ namespace Basalt.Kernel.Audit
                 report.HandleIntegrityViolations++;
             }
 
-            int usedWords = 65536;
+            int usedWords = PhysicalAllocator.BitmapWordCount;
             if (PhysicalAllocator.MaxPhysicalAddress > 0 && PhysicalAllocator.MaxPhysicalAddress < (PhysicalAllocator.MaxManagedFrames << 12))
             {
                 ulong needed = ((PhysicalAllocator.MaxPhysicalAddress + 0x3FFFFUL) >> 18) + 1UL;
-                usedWords = needed < 65536UL ? (int)needed : 65536;
+                usedWords = needed < (ulong)PhysicalAllocator.BitmapWordCount ? (int)needed : PhysicalAllocator.BitmapWordCount;
             }
 
-            fixed (FrameBitmap512KiB* seenBmp = &_seenFrames)
-            fixed (FrameBitmap512KiB* freeBmp = &PhysicalAllocator.FreeBitmap)
+            fixed (FrameBitmap2MiB* seenBmp = &_seenFrames)
+            fixed (FrameBitmap2MiB* freeBmp = &PhysicalAllocator.FreeBitmap)
             {
                 ulong* seenWords = seenBmp->Words;
                 ulong* freeWords = freeBmp->Words;

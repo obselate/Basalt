@@ -1332,7 +1332,7 @@ public shared class SupervisorProgram {
         return false
     }
 
-    /// Verifies live Ring-3 faulted tombstone retention until parent CapRevoke, OutOfMemory at 31 retained tombstones, and task slot reuse after close.
+    /// Verifies live Ring-3 faulted tombstone retention until parent CapRevoke, OutOfMemory at 63 retained tombstones, and task slot reuse after close.
     /// @param faultEp Supervisor fault channel endpoint handle.
     /// @param faultRingBase Mapped virtual base address of the fault ring VMO.
     /// @param scratchVaddr Mapped 4 KiB read-write scratch buffer for retaining child task handles.
@@ -1362,7 +1362,7 @@ public shared class SupervisorProgram {
 
         var ok = true
         var heldCount uint64 = 0UL
-        while heldCount < 31UL {
+        while heldCount < 63UL {
             let tag = 0x5200UL + heldCount
             var childTask uint64 = 0UL
             var ignoredBoot uint64 = 0UL

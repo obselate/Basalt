@@ -113,12 +113,12 @@ namespace Basalt.Kernel.Tasks
         internal fixed byte HandleSlots[256 * 16];
     }
 
-    /// <summary>Static storage buffer holding up to 32 host-test <see cref="TaskControlBlock"/> entries.</summary>
+    /// <summary>Static storage buffer holding up to 64 host-test <see cref="TaskControlBlock"/> entries.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct TaskTableStorage
     {
-        /// <summary>Raw byte backing store sized for 32 task control blocks.</summary>
-        internal fixed byte Bytes[32 * 4352];
+        /// <summary>Raw byte backing store sized for 64 task control blocks.</summary>
+        internal fixed byte Bytes[64 * 4352];
     }
 
     /// <summary>Tracks ownership, completion, and hardware teardown status for one consumed task management close in host tests.</summary>
@@ -150,22 +150,22 @@ namespace Basalt.Kernel.Tasks
         internal byte Reserved;
     }
 
-    /// <summary>Static storage buffer holding up to 128 host-test <see cref="CloseRegistration"/> entries.</summary>
+    /// <summary>Static storage buffer holding up to 256 host-test <see cref="CloseRegistration"/> entries.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct CloseRegistrationStorage
     {
-        /// <summary>Raw byte backing store sized for 128 close registration entries.</summary>
-        internal fixed byte Bytes[128 * 20];
+        /// <summary>Raw byte backing store sized for 256 close registration entries.</summary>
+        internal fixed byte Bytes[256 * 20];
     }
 
     /// <summary>Provides the host-test task and capability-table harness delegating slot logic to shared <see cref="CapabilityTableOps"/>.</summary>
     internal static unsafe class TaskManager
     {
         /// <summary>Maximum number of concurrent tasks supported.</summary>
-        internal const int MaxTasks = 32;
+        internal const int MaxTasks = 64;
 
         /// <summary>Maximum number of concurrent task close registrations supported.</summary>
-        internal const int MaxCloseRegistrations = 128;
+        internal const int MaxCloseRegistrations = 256;
 
         /// <summary>Maximum number of capability handle slots per task.</summary>
         internal const int MaxHandlesPerTask = 256;
@@ -218,8 +218,8 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Bitmask of simulated thread IDs (1..64) marked exited for host WaitSetWait tests.</summary>
         internal static ulong HostExitedThreadMask;
 
-        /// <summary>Simulated generation counters for host thread IDs (1..128) used to verify K08 generation checks.</summary>
-        internal static readonly uint[] HostThreadGenerations = new uint[128];
+        /// <summary>Simulated generation counters for host thread IDs (1..512) used to verify K08 generation checks.</summary>
+        internal static readonly uint[] HostThreadGenerations = new uint[512];
 
         /// <summary>Most recent thread ID woken by <see cref="DeliverWaitWakeup"/> during host tests.</summary>
         internal static uint LastWokenThreadId;

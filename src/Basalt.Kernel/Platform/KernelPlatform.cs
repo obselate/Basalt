@@ -120,6 +120,15 @@ namespace Basalt.Kernel.Platform
             ((VolatileCellU32*)target)->Value = value;
         }
 
+        /// <summary>Reads a 64-bit unsigned integer with acquire semantics on x86_64 TSO.</summary>
+        /// <param name="target">Pointer to the 64-bit value.</param>
+        /// <returns>The loaded 64-bit value.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static ulong AtomicLoadAcquireU64(ulong* target)
+        {
+            return CpuNative.VolatileReadU64(target);
+        }
+
         /// <summary>Writes a 64-bit unsigned integer with release semantics on x86_64 TSO.</summary>
         /// <param name="target">Pointer to the 64-bit target.</param>
         /// <param name="value">Value to store.</param>

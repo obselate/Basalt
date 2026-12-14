@@ -48,8 +48,8 @@ namespace Basalt.Kernel.Ipc
         /// <summary>Monotonically incremented generation counter preventing stale fault-endpoint ID aliasing across reuse.</summary>
         internal uint EndpointGeneration;
 
-        /// <summary>Explicit alignment padding.</summary>
-        internal uint EndpointPad;
+        /// <summary>Count of active blocked wait slots currently monitoring this endpoint.</summary>
+        internal uint WaiterRefCount;
 
         /// <summary>Bounded 8-slot FIFO inbox storing packed 64-bit receiver capability handles already placed in the receiver table.</summary>
         internal fixed ulong TransferHandles[8];
@@ -78,12 +78,12 @@ namespace Basalt.Kernel.Ipc
         internal uint FrozenThreadCount;
     }
 
-    /// <summary>Static backing store for up to 128 <see cref="ChannelEndpoint"/> descriptors (64 bidirectional channels).</summary>
+    /// <summary>Static backing store for up to 512 <see cref="ChannelEndpoint"/> descriptors (256 bidirectional channels).</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct ChannelEndpointStorage
     {
-        /// <summary>Raw byte storage sized for 128 channel endpoints.</summary>
-        internal fixed byte Bytes[128 * 128];
+        /// <summary>Raw byte storage sized for 512 channel endpoints.</summary>
+        internal fixed byte Bytes[512 * 128];
     }
 
     /// <summary>Tracks one blocked thread registered in WaitSetWait across up to 16 channel or thread handles plus an optional deadline.</summary>
@@ -121,19 +121,27 @@ namespace Basalt.Kernel.Ipc
         internal fixed uint TargetGenerations[16];
     }
 
-    /// <summary>Static backing store for up to 128 blocked thread <see cref="WaitSlot"/> records.</summary>
+    /// <summary>Static backing store for up to 512 blocked thread <see cref="WaitSlot"/> records.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct WaitSlotStorage
     {
-        /// <summary>Raw byte storage sized for 128 thread wait slots.</summary>
-        internal fixed byte Bytes[128 * 256];
+        /// <summary>Raw byte storage sized for 512 thread wait slots.</summary>
+        internal fixed byte Bytes[512 * 256];
+    }
+
+    /// <summary>512-bit active waiter bitmask storage indexed by one-based thread ID minus one.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct ActiveWaiterMaskStorage
+    {
+        /// <summary>Eight 64-bit bitmask words covering blocked threads 1 through 512.</summary>
+        internal fixed ulong Words[8];
     }
 
     /// <summary>Implements dual-target IPC channels, RingSignal doorbells, atomic linear HandleTransfer, WaitSetWait, and FaultRecord delivery.</summary>
     internal static unsafe class ChannelStore
     {
         /// <summary>Maximum number of concurrent bidirectional IPC channels.</summary>
-        internal const int MaxChannels = 64;
+        internal const int MaxChannels = 256;
 
         /// <summary>Total number of channel endpoints (two per channel).</summary>
         internal const int MaxEndpoints = MaxChannels * 2;
@@ -145,7 +153,7 @@ namespace Basalt.Kernel.Ipc
         internal const int MaxWaitHandles = 16;
 
         /// <summary>Maximum number of concurrent blocked threads matching ThreadManager.MaxThreads.</summary>
-        internal const int MaxWaiters = 128;
+        internal const int MaxWaiters = 512;
 
         /// <summary>Minimum allowed power-of-two ring slot capacity for ChannelCreate.</summary>
         internal const uint MinRingCapacity = 4u;
@@ -168,8 +176,14 @@ namespace Basalt.Kernel.Ipc
         /// <summary>Count of currently active blocked wait slots enabling lock-free idle fast-path skipping.</summary>
         private static uint _activeWaiterCount;
 
+        /// <summary>Cached earliest absolute TSC deadline across all active timed waiters, or <see cref="TicklessPolicy.NoDeadline"/>.</summary>
+        private static ulong _earliestTimedDeadlineTsc;
+
         /// <summary>Roving cursor locating the next free bidirectional channel pair slot under TaskLock.</summary>
         private static uint _nextFreeChannelPair;
+
+        /// <summary>Static 512-bit bitmask tracking active blocked wait slots for O(active) wakeup scans.</summary>
+        private static ActiveWaiterMaskStorage _activeWaiterMask;
 
         /// <summary>Static storage for all channel endpoints.</summary>
         private static ChannelEndpointStorage _endpoints;
@@ -201,24 +215,47 @@ namespace Basalt.Kernel.Ipc
         /// <returns>Pointer to the <see cref="WaitSlot"/> entry.</returns>
         private static WaitSlot* GetWaitSlotPtr(uint threadId)
         {
-            fixed (WaitSlotStorage* storage = &_waiters)
-            {
-                return ((WaitSlot*)storage->Bytes) + (threadId - 1u);
-            }
+            WaitSlotStorage* storage = (WaitSlotStorage*)Unsafe.AsPointer(ref _waiters);
+            return ((WaitSlot*)storage->Bytes) + (threadId - 1u);
         }
 
-        /// <summary>Deactivates <paramref name="ws"/> if currently active and updates <see cref="_activeWaiterCount"/>.</summary>
+        /// <summary>Deactivates <paramref name="ws"/> if currently active, decrements watched endpoint waiter counts, and updates active bitmask and count.</summary>
         /// <param name="ws">Wait slot pointer to deactivate.</param>
         private static void DeactivateWaitSlotLocked(WaitSlot* ws)
         {
             if (ws->Active != 0)
             {
+                uint hCount = ws->HandleCount;
+                for (uint i = 0; i < hCount; i++)
+                {
+                    if ((ObjectKind)ws->Kinds[i] == ObjectKind.Channel)
+                    {
+                        uint epId = ws->ObjectIds[i];
+                        if (epId >= 1u && epId <= MaxEndpoints)
+                        {
+                            ChannelEndpoint* ep = GetEndpointPtr(epId);
+                            if (ep->WaiterRefCount > 0u)
+                            {
+                                ep->WaiterRefCount--;
+                            }
+                        }
+                    }
+                }
+                uint tid = ws->ThreadId;
+                if (tid >= 1u && tid <= MaxWaiters)
+                {
+                    ActiveWaiterMaskStorage* mask = (ActiveWaiterMaskStorage*)Unsafe.AsPointer(ref _activeWaiterMask);
+                    mask->Words[(int)((tid - 1u) >> 6)] &= ~(1UL << ((int)(tid - 1u) & 63));
+                }
                 ws->Active = 0;
                 if (_activeWaiterCount > 0u)
                 {
-                    fixed (uint* cnt = &_activeWaiterCount)
+                    uint* cnt = (uint*)Unsafe.AsPointer(ref _activeWaiterCount);
+                    uint prev = KernelPlatform.AtomicFetchAddU32(cnt, 0xFFFF_FFFFu);
+                    if (prev <= 1u)
                     {
-                        KernelPlatform.AtomicFetchAddU32(cnt, 0xFFFF_FFFFu);
+                        ulong* earliestPtr = (ulong*)Unsafe.AsPointer(ref _earliestTimedDeadlineTsc);
+                        KernelPlatform.AtomicStoreReleaseU64(earliestPtr, TicklessPolicy.NoDeadline);
                     }
                 }
             }
@@ -232,12 +269,24 @@ namespace Basalt.Kernel.Ipc
             {
                 KernelPlatform.AtomicStoreReleaseU32(cnt, 0u);
             }
+            fixed (ulong* earliestPtr = &_earliestTimedDeadlineTsc)
+            {
+                KernelPlatform.AtomicStoreReleaseU64(earliestPtr, TicklessPolicy.NoDeadline);
+            }
+            fixed (ActiveWaiterMaskStorage* mask = &_activeWaiterMask)
+            {
+                for (int w = 0; w < 8; w++)
+                {
+                    mask->Words[w] = 0UL;
+                }
+            }
             fixed (ChannelEndpointStorage* epStorage = &_endpoints)
             {
-                int epBytes = MaxEndpoints * sizeof(ChannelEndpoint);
-                for (int i = 0; i < epBytes; i++)
+                ulong* words = (ulong*)epStorage->Bytes;
+                int epWords = (MaxEndpoints * sizeof(ChannelEndpoint)) / 8;
+                for (int i = 0; i < epWords; i++)
                 {
-                    epStorage->Bytes[i] = 0;
+                    words[i] = 0UL;
                 }
                 for (uint id = 1u; id <= MaxEndpoints; id++)
                 {
@@ -246,10 +295,11 @@ namespace Basalt.Kernel.Ipc
             }
             fixed (WaitSlotStorage* waitStorage = &_waiters)
             {
-                int wBytes = MaxWaiters * sizeof(WaitSlot);
-                for (int i = 0; i < wBytes; i++)
+                ulong* words = (ulong*)waitStorage->Bytes;
+                int wWords = (MaxWaiters * sizeof(WaitSlot)) / 8;
+                for (int i = 0; i < wWords; i++)
                 {
-                    waitStorage->Bytes[i] = 0;
+                    words[i] = 0UL;
                 }
             }
         }
@@ -322,7 +372,7 @@ namespace Basalt.Kernel.Ipc
             epA->TransferHead = 0;
             epA->TransferTail = 0;
             epA->TransferCount = 0;
-            epA->EndpointPad = 0;
+            epA->WaiterRefCount = 0;
 
             epB->Active = 1;
             epB->HolderTaskId = taskB->TaskId;
@@ -335,7 +385,7 @@ namespace Basalt.Kernel.Ipc
             epB->TransferHead = 0;
             epB->TransferTail = 0;
             epB->TransferCount = 0;
-            epB->EndpointPad = 0;
+            epB->WaiterRefCount = 0;
 
             endpointA = handleA;
             endpointB = handleB;
@@ -493,19 +543,15 @@ namespace Basalt.Kernel.Ipc
             }
         }
 
-        /// <summary>Signals the peer endpoint without waking waiters when zero threads are blocked, returning false if waiters are active while holding TaskLock.</summary>
+        /// <summary>Signals the peer endpoint without waking waiters when zero threads are blocked on that peer endpoint, returning false only if the peer has active waiters while holding TaskLock.</summary>
         /// <param name="caller">Task invoking RingSignal.</param>
         /// <param name="endpointHandle">Sender channel endpoint handle.</param>
         /// <param name="status">Receives the resulting <see cref="KernelStatus"/> when returning true.</param>
-        /// <returns>True when handled completely without waiter wakeups, or false when active waiters require full dispatch.</returns>
+        /// <returns>True when handled completely without waiter wakeups, or false when peer waiters require full dispatch.</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static bool TryFastRingSignalLocked(TaskControlBlock* caller, ulong endpointHandle, out KernelStatus status)
         {
             status = KernelStatus.Ok;
-            if (_activeWaiterCount != 0u)
-            {
-                return false;
-            }
             if (!TaskManager.IsTaskAliveLocked(caller) ||
                 !TaskManager.TryResolveHandleLocked(caller, endpointHandle, ObjectKind.Channel, out CapabilitySlot* epSlot))
             {
@@ -534,6 +580,10 @@ namespace Basalt.Kernel.Ipc
             {
                 status = KernelStatus.PeerClosed;
                 return true;
+            }
+            if (peer->WaiterRefCount != 0u)
+            {
+                return false;
             }
             peer->SignalPending = 1u;
             return true;
@@ -1214,7 +1264,10 @@ namespace Basalt.Kernel.Ipc
                 }
 
                 WaitSlot* ws = GetWaitSlotPtr(callerThreadId);
-                bool wasActive = ws->Active != 0;
+                if (ws->Active != 0)
+                {
+                    DeactivateWaitSlotLocked(ws);
+                }
                 *ws = default;
                 ws->Active = 1u;
                 ws->ThreadId = callerThreadId;
@@ -1236,12 +1289,22 @@ namespace Basalt.Kernel.Ipc
                     ws->Kinds[i] = kinds[i];
                     ws->ObjectIds[i] = objIds[i];
                     ws->TargetGenerations[i] = targetGens[i];
-                }
-                if (!wasActive)
-                {
-                    fixed (uint* cnt = &_activeWaiterCount)
+                    if ((ObjectKind)kinds[i] == ObjectKind.Channel && objIds[i] >= 1u && objIds[i] <= MaxEndpoints)
                     {
-                        KernelPlatform.AtomicFetchAddU32(cnt, 1u);
+                        GetEndpointPtr(objIds[i])->WaiterRefCount++;
+                    }
+                }
+                ActiveWaiterMaskStorage* mask = (ActiveWaiterMaskStorage*)Unsafe.AsPointer(ref _activeWaiterMask);
+                mask->Words[(int)((callerThreadId - 1u) >> 6)] |= 1UL << ((int)(callerThreadId - 1u) & 63);
+                uint* cnt = (uint*)Unsafe.AsPointer(ref _activeWaiterCount);
+                KernelPlatform.AtomicFetchAddU32(cnt, 1u);
+                if (ws->DeadlineTsc != TicklessPolicy.NoDeadline)
+                {
+                    ulong* earliestPtr = (ulong*)Unsafe.AsPointer(ref _earliestTimedDeadlineTsc);
+                    ulong curEarliest = KernelPlatform.AtomicLoadAcquireU64(earliestPtr);
+                    if (ws->DeadlineTsc < curEarliest)
+                    {
+                        KernelPlatform.AtomicStoreReleaseU64(earliestPtr, ws->DeadlineTsc);
                     }
                 }
 
@@ -1428,73 +1491,86 @@ namespace Basalt.Kernel.Ipc
             return true;
         }
 
-        /// <summary>Scans active waiters while holding TaskLock, waking any whose predicate or deadline is now satisfied.</summary>
+        /// <summary>Scans only active blocked waiters via bitmask TZCNT while holding TaskLock, waking any whose predicate or deadline is now satisfied.</summary>
         /// <param name="nowTsc">Current monotonic TSC value.</param>
         /// <returns>Earliest remaining active deadline across all still-blocked waiters, or <see cref="TicklessPolicy.NoDeadline"/>.</returns>
         internal static ulong WakeSatisfiedWaitersLocked(ulong nowTsc)
         {
+            ulong* earliestPtr = (ulong*)Unsafe.AsPointer(ref _earliestTimedDeadlineTsc);
             if (_activeWaiterCount == 0u)
             {
+                KernelPlatform.AtomicStoreReleaseU64(earliestPtr, TicklessPolicy.NoDeadline);
                 return TicklessPolicy.NoDeadline;
             }
 
             ulong earliest = TicklessPolicy.NoDeadline;
-            for (uint t = 1u; t <= MaxWaiters; t++)
+            ActiveWaiterMaskStorage* maskStorage = (ActiveWaiterMaskStorage*)Unsafe.AsPointer(ref _activeWaiterMask);
+            for (int w = 0; w < 8; w++)
             {
-                WaitSlot* ws = GetWaitSlotPtr(t);
-                if (ws->Active == 0)
+                ulong bits = maskStorage->Words[w];
+                while (bits != 0UL)
                 {
-                    continue;
-                }
+                    int bit = KernelPlatform.TrailingZeroCount64(bits);
+                    bits &= bits - 1UL;
+                    uint t = (uint)((w << 6) + bit + 1);
+                    WaitSlot* ws = GetWaitSlotPtr(t);
+                    if (ws->Active == 0)
+                    {
+                        continue;
+                    }
 
-                if (ws->HandleCount > 0 && TryEvaluateWaitSetLocked(ws->Kinds, ws->ObjectIds, ws->TargetGenerations, ws->HandleCount, ws->Mode, out KernelStatus st, out ulong idx))
-                {
-                    uint tid = ws->ThreadId;
-                    uint cpu = ws->WaiterCpuId;
-                    DeactivateWaitSlotLocked(ws);
-                    TaskManager.DeliverWaitWakeup(tid, cpu, st, idx);
-                    continue;
-                }
-
-                if (ws->DeadlineTsc != TicklessPolicy.NoDeadline)
-                {
-                    if (nowTsc >= ws->DeadlineTsc)
+                    if (ws->HandleCount > 0 && TryEvaluateWaitSetLocked(ws->Kinds, ws->ObjectIds, ws->TargetGenerations, ws->HandleCount, ws->Mode, out KernelStatus st, out ulong idx))
                     {
                         uint tid = ws->ThreadId;
                         uint cpu = ws->WaiterCpuId;
                         DeactivateWaitSlotLocked(ws);
-                        TaskManager.DeliverWaitWakeup(tid, cpu, KernelStatus.TimedOut, 0);
+                        TaskManager.DeliverWaitWakeup(tid, cpu, st, idx);
                         continue;
                     }
-                    if (ws->DeadlineTsc < earliest)
+
+                    if (ws->DeadlineTsc != TicklessPolicy.NoDeadline)
                     {
-                        earliest = ws->DeadlineTsc;
+                        if (nowTsc >= ws->DeadlineTsc)
+                        {
+                            uint tid = ws->ThreadId;
+                            uint cpu = ws->WaiterCpuId;
+                            DeactivateWaitSlotLocked(ws);
+                            TaskManager.DeliverWaitWakeup(tid, cpu, KernelStatus.TimedOut, 0);
+                            continue;
+                        }
+                        if (ws->DeadlineTsc < earliest)
+                        {
+                            earliest = ws->DeadlineTsc;
+                        }
                     }
                 }
             }
+            KernelPlatform.AtomicStoreReleaseU64(earliestPtr, earliest);
             return earliest;
         }
 
-        /// <summary>Wakes any expired timed waiters and returns the earliest remaining wait deadline using an O(1) lock-free idle fast path.</summary>
+        /// <summary>Wakes any expired timed waiters and returns the earliest remaining wait deadline using an O(1) lock-free cached-deadline fast path.</summary>
         /// <param name="nowTsc">Current monotonic TSC value.</param>
         /// <returns>Earliest active wait deadline, or <see cref="TicklessPolicy.NoDeadline"/> if none are armed.</returns>
         internal static ulong WakeExpiredWaitersAndGetEarliestDeadline(ulong nowTsc)
         {
-            fixed (uint* cnt = &_activeWaiterCount)
+            uint* cnt = (uint*)Unsafe.AsPointer(ref _activeWaiterCount);
+            if (KernelPlatform.AtomicLoadAcquireU32(cnt) == 0u)
             {
-                if (KernelPlatform.AtomicLoadAcquireU32(cnt) == 0u)
-                {
-                    return TicklessPolicy.NoDeadline;
-                }
+                return TicklessPolicy.NoDeadline;
+            }
+            ulong* earliestPtr = (ulong*)Unsafe.AsPointer(ref _earliestTimedDeadlineTsc);
+            ulong cached = KernelPlatform.AtomicLoadAcquireU64(earliestPtr);
+            if (cached == TicklessPolicy.NoDeadline || nowTsc < cached)
+            {
+                return cached;
             }
 
-            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
-            {
-                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
-                ulong earliest = WakeSatisfiedWaitersLocked(nowTsc);
-                IrqSpinLock.Release(tlk, tTok);
-                return earliest;
-            }
+            TicketSpinLock* tlk = (TicketSpinLock*)Unsafe.AsPointer(ref TaskManager.TaskLock);
+            SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+            ulong earliest = WakeSatisfiedWaitersLocked(nowTsc);
+            IrqSpinLock.Release(tlk, tTok);
+            return earliest;
         }
 
         /// <summary>Notifies all blocked waiters that <paramref name="threadId"/> has exited or frozen.</summary>

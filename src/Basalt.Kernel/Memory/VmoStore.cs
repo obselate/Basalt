@@ -110,12 +110,12 @@ namespace Basalt.Kernel.Memory
         internal fixed ulong FrameListPages[32];
     }
 
-    /// <summary>Static storage buffer holding up to 512 <see cref="VmoObject"/> descriptors.</summary>
+    /// <summary>Static storage buffer holding up to 2048 <see cref="VmoObject"/> descriptors.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct VmoTableStorage
     {
         /// <summary>Raw byte backing store for the VMO descriptor array.</summary>
-        internal fixed byte Bytes[512 * 320];
+        internal fixed byte Bytes[2048 * 320];
     }
 
     /// <summary>Static storage buffer holding up to 32 <see cref="VmoMappingEntry"/> records per VMO.</summary>
@@ -123,7 +123,7 @@ namespace Basalt.Kernel.Memory
     internal unsafe struct VmoMappingStorage
     {
         /// <summary>Raw byte backing store for the VMO mapping table.</summary>
-        internal fixed byte Bytes[512 * 32 * 32];
+        internal fixed byte Bytes[2048 * 32 * 32];
     }
 
     /// <summary>Static storage buffer holding up to 32 <see cref="VmoDerivedHandleEntry"/> records per VMO.</summary>
@@ -131,14 +131,14 @@ namespace Basalt.Kernel.Memory
     internal unsafe struct VmoDerivedStorage
     {
         /// <summary>Raw byte backing store for the derived VMO handle table.</summary>
-        internal fixed byte Bytes[512 * 32 * 16];
+        internal fixed byte Bytes[2048 * 32 * 16];
     }
 
     /// <summary>Implements capability-checked Virtual Memory Object creation, mapping, attenuation, revocation, and shootdown-ordered teardown.</summary>
     internal static unsafe class VmoStore
     {
         /// <summary>Maximum number of concurrently active VMOs.</summary>
-        internal const int MaxVmos = 512;
+        internal const int MaxVmos = 2048;
 
         /// <summary>Maximum number of concurrent mappings tracked per VMO.</summary>
         internal const int MaxMappingsPerVmo = 32;
@@ -367,9 +367,11 @@ namespace Basalt.Kernel.Memory
                 _nextFreeVmo = 0;
                 fixed (VmoTableStorage* s = &Vmos)
                 {
-                    for (int i = 0; i < MaxVmos * sizeof(VmoObject); i++)
+                    ulong* words = (ulong*)s->Bytes;
+                    int totalWords = (MaxVmos * sizeof(VmoObject)) / 8;
+                    for (int i = 0; i < totalWords; i++)
                     {
-                        s->Bytes[i] = 0;
+                        words[i] = 0UL;
                     }
                     for (uint v = 0; v < MaxVmos; v++)
                     {
@@ -378,16 +380,20 @@ namespace Basalt.Kernel.Memory
                 }
                 fixed (VmoMappingStorage* s = &Mappings)
                 {
-                    for (int i = 0; i < MaxVmos * MaxMappingsPerVmo * sizeof(VmoMappingEntry); i++)
+                    ulong* words = (ulong*)s->Bytes;
+                    int totalWords = (MaxVmos * MaxMappingsPerVmo * sizeof(VmoMappingEntry)) / 8;
+                    for (int i = 0; i < totalWords; i++)
                     {
-                        s->Bytes[i] = 0;
+                        words[i] = 0UL;
                     }
                 }
                 fixed (VmoDerivedStorage* s = &DerivedHandles)
                 {
-                    for (int i = 0; i < MaxVmos * MaxDerivedPerVmo * sizeof(VmoDerivedHandleEntry); i++)
+                    ulong* words = (ulong*)s->Bytes;
+                    int totalWords = (MaxVmos * MaxDerivedPerVmo * sizeof(VmoDerivedHandleEntry)) / 8;
+                    for (int i = 0; i < totalWords; i++)
                     {
-                        s->Bytes[i] = 0;
+                        words[i] = 0UL;
                     }
                 }
                 IrqSpinLock.Release(lk, tok);
