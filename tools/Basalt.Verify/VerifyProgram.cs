@@ -41,6 +41,8 @@ namespace Basalt.Verify
             string appCElfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPCELF.ELF");
             string appCWinBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPCWIN.EXE");
             string sceneDllBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "SCENEDLL.DLL");
+            string qoiconvBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "QOICONV.ELF");
+            string brotliBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "BROTLI.ELF");
             string reproEfi = Path.Combine(repoRoot, "artifacts", "obj", "BOOTX64.repro.EFI");
 
             try
@@ -66,6 +68,7 @@ namespace Basalt.Verify
 
                 XmlDocCoverageAudit.VerifyAllAssemblies(repoRoot);
                 SourceHygieneAudit.VerifyAll(repoRoot);
+                ThirdPartySourceAudit.VerifyAll(repoRoot);
                 InvariantCodeAudit.VerifyAll(repoRoot);
                 PeImageAudit.VerifyPe32PlusWxAndSize(bootEfi, PeImageAudit.MaxEfiBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(supExe, PeImageAudit.MaxSipBytes);
@@ -88,6 +91,8 @@ namespace Basalt.Verify
                 PeImageAudit.VerifyElf64WxAndSize(appCElfBin, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(appCWinBin, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(sceneDllBin, PeImageAudit.MaxSipBytes);
+                PeImageAudit.VerifyElf64WxAndSize(qoiconvBin, PeImageAudit.MaxSipBytes);
+                PeImageAudit.VerifyElf64WxAndSize(brotliBin, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyRing0ObjectVectorClean(repoRoot, Path.Combine(repoRoot, "artifacts", "obj", "Basalt.Kernel.obj"));
 
                 string[] modesToRun = options.Mode == "all"

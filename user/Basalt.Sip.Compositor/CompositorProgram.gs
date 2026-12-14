@@ -161,7 +161,10 @@ public shared class CompositorProgram {
             var c int32 = 0
             while c < MaxClients {
                 if _clientActive[c] != 0U {
-                    if ProcessClientRequests(c) {
+                    if SipAbi.FastChannelPoll(_clientEp[c]) == -10L {
+                        CloseClientSlot(c)
+                        didWork = true
+                    } else if ProcessClientRequests(c) {
                         didWork = true
                     }
                 }

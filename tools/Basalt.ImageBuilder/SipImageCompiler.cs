@@ -30,6 +30,8 @@ namespace Basalt.ImageBuilder
         /// <param name="appCElfOut">Destination static-PIE ELF64 path for Wave 4A APPCELF.ELF.</param>
         /// <param name="appCWinOut">Destination PE32+ path for Wave 4A APPCWIN.EXE.</param>
         /// <param name="sceneDllOut">Destination PE32+ DLL path for Wave 4A SCENEDLL.DLL.</param>
+        /// <param name="qoiconvElfOut">Destination static-PIE ELF64 path for unmodified third-party C QOICONV.ELF.</param>
+        /// <param name="brotliElfOut">Destination static-PIE ELF64 path for unmodified third-party Rust BROTLI.ELF.</param>
         /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
         /// <param name="runProcess">Process runner callback.</param>
         internal static void BuildAllSips(
@@ -56,6 +58,8 @@ namespace Basalt.ImageBuilder
             string appCElfOut,
             string appCWinOut,
             string sceneDllOut,
+            string qoiconvElfOut,
+            string brotliElfOut,
             bool noIncremental,
             Action<string, string[], string> runProcess)
         {
@@ -376,6 +380,7 @@ namespace Basalt.ImageBuilder
             BuildGuestBinaries(repoRoot, objDir, guestElfOut, guestPeOut, runProcess);
             BuildWave3DForeignApps(repoRoot, objDir, appElfOut, appPeOut, runProcess);
             BuildWave4AOffTheShelfApps(repoRoot, objDir, appRustOut, appCElfOut, appCWinOut, sceneDllOut, runProcess);
+            BuildThirdPartyCliApps(repoRoot, objDir, qoiconvElfOut, brotliElfOut, noIncremental, runProcess);
         }
 
         /// <summary>Assembles and links unmodified static Linux ELF64 and Windows PE32+ Stage 4 guest test binaries.</summary>
@@ -685,6 +690,157 @@ namespace Basalt.ImageBuilder
                 "/base:0x140000000",
                 "/Brepro",
                 "/WX"
+            ], repoRoot);
+        }
+
+        /// <summary>Compiles unmodified upstream third-party C (qoiconv) and multi-threaded Rust (Dropbox brotli 9.1.1) apps into deterministic static-PIE ELF64 binaries.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="objDir">Intermediate object and rlib output directory.</param>
+        /// <param name="qoiconvElfOut">Destination static-PIE ELF64 path for QOICONV.ELF.</param>
+        /// <param name="brotliElfOut">Destination static-PIE ELF64 path for BROTLI.ELF.</param>
+        /// <param name="noIncremental">True during clean reproducibility rebuilds to isolate intermediate rlibs.</param>
+        /// <param name="runProcess">Process runner callback.</param>
+        private static void BuildThirdPartyCliApps(
+            string repoRoot,
+            string objDir,
+            string qoiconvElfOut,
+            string brotliElfOut,
+            bool noIncremental,
+            Action<string, string[], string> runProcess)
+        {
+            string[] outPaths = [qoiconvElfOut, brotliElfOut];
+            foreach (string p in outPaths)
+            {
+                string? d = Path.GetDirectoryName(p);
+                if (!string.IsNullOrEmpty(d))
+                {
+                    Directory.CreateDirectory(d);
+                }
+            }
+
+            string thirdPartyDir = Path.Combine(repoRoot, "third_party");
+            string qoiDir = Path.Combine(thirdPartyDir, "qoi");
+            string stbDir = Path.Combine(thirdPartyDir, "stb");
+            string brotliRoot = Path.Combine(thirdPartyDir, "rust-brotli");
+            string rlibDir = Path.Combine(objDir, noIncremental ? "tp_rlib_repro" : "tp_rlib");
+            if (Directory.Exists(rlibDir))
+            {
+                Directory.Delete(rlibDir, recursive: true);
+            }
+            Directory.CreateDirectory(rlibDir);
+
+            runProcess("clang", [
+                "--target=x86_64-unknown-linux-gnu",
+                "-Oz",
+                "-std=c99",
+                "-Werror",
+                "-static-pie",
+                "-fuse-ld=lld",
+                $"-ffile-prefix-map={thirdPartyDir}=/tp",
+                "-Wl,--build-id=none",
+                "-Wl,--strip-all",
+                $"-I{qoiDir}",
+                $"-I{stbDir}",
+                Path.Combine(qoiDir, "qoiconv.c"),
+                "-lm",
+                "-o", qoiconvElfOut
+            ], repoRoot);
+
+            string allocNoStdRlib = Path.Combine(rlibDir, "liballoc_no_stdlib.rlib");
+            string allocStdRlib = Path.Combine(rlibDir, "liballoc_stdlib.rlib");
+            string brotliDecRlib = Path.Combine(rlibDir, "libbrotli_decompressor.rlib");
+            string brotliLibRlib = Path.Combine(rlibDir, "libbrotli.rlib");
+
+            runProcess("rustc", [
+                "--cap-lints", "allow",
+                "--edition", "2015",
+                "--crate-name", "alloc_no_stdlib",
+                "--crate-type", "rlib",
+                "-C", "opt-level=z",
+                "-C", "panic=abort",
+                "-C", "codegen-units=1",
+                $"--remap-path-prefix={thirdPartyDir}=/tp",
+                $"--remap-path-prefix={rlibDir}=/obj",
+                Path.Combine(brotliRoot, "alloc-no-stdlib-3.0.0", "src", "lib.rs"),
+                "-o", allocNoStdRlib
+            ], repoRoot);
+
+            runProcess("rustc", [
+                "--cap-lints", "allow",
+                "--edition", "2015",
+                "--crate-name", "alloc_stdlib",
+                "--crate-type", "rlib",
+                "-C", "opt-level=z",
+                "-C", "panic=abort",
+                "-C", "codegen-units=1",
+                $"--remap-path-prefix={thirdPartyDir}=/tp",
+                $"--remap-path-prefix={rlibDir}=/obj",
+                "-L", rlibDir,
+                "--extern", $"alloc_no_stdlib={allocNoStdRlib}",
+                Path.Combine(brotliRoot, "alloc-stdlib-0.3.0", "src", "lib.rs"),
+                "-o", allocStdRlib
+            ], repoRoot);
+
+            runProcess("rustc", [
+                "--cap-lints", "allow",
+                "--edition", "2015",
+                "--crate-name", "brotli_decompressor",
+                "--crate-type", "rlib",
+                "--cfg", "feature=\"std\"",
+                "-C", "opt-level=z",
+                "-C", "panic=abort",
+                "-C", "codegen-units=1",
+                $"--remap-path-prefix={thirdPartyDir}=/tp",
+                $"--remap-path-prefix={rlibDir}=/obj",
+                "-L", rlibDir,
+                "--extern", $"alloc_no_stdlib={allocNoStdRlib}",
+                "--extern", $"alloc_stdlib={allocStdRlib}",
+                Path.Combine(brotliRoot, "brotli-decompressor-6.3.1", "src", "lib.rs"),
+                "-o", brotliDecRlib
+            ], repoRoot);
+
+            runProcess("rustc", [
+                "--cap-lints", "allow",
+                "--edition", "2015",
+                "--crate-name", "brotli",
+                "--crate-type", "rlib",
+                "--cfg", "feature=\"std\"",
+                "--cfg", "feature=\"default\"",
+                "-C", "opt-level=z",
+                "-C", "panic=abort",
+                "-C", "codegen-units=1",
+                $"--remap-path-prefix={thirdPartyDir}=/tp",
+                $"--remap-path-prefix={rlibDir}=/obj",
+                "-L", rlibDir,
+                "--extern", $"alloc_no_stdlib={allocNoStdRlib}",
+                "--extern", $"alloc_stdlib={allocStdRlib}",
+                "--extern", $"brotli_decompressor={brotliDecRlib}",
+                Path.Combine(brotliRoot, "brotli-9.1.1", "src", "lib.rs"),
+                "-o", brotliLibRlib
+            ], repoRoot);
+
+            runProcess("rustc", [
+                "--cap-lints", "allow",
+                "--edition", "2015",
+                "--crate-name", "brotli",
+                "--cfg", "feature=\"std\"",
+                "--cfg", "feature=\"default\"",
+                "-C", "opt-level=z",
+                "-C", "panic=abort",
+                "-C", "codegen-units=1",
+                "-C", "strip=symbols",
+                "-C", "target-feature=+crt-static",
+                "-C", "link-arg=-fuse-ld=lld",
+                "-C", "link-arg=-Wl,--build-id=none",
+                $"--remap-path-prefix={thirdPartyDir}=/tp",
+                $"--remap-path-prefix={rlibDir}=/obj",
+                "-L", rlibDir,
+                "--extern", $"alloc_no_stdlib={allocNoStdRlib}",
+                "--extern", $"alloc_stdlib={allocStdRlib}",
+                "--extern", $"brotli_decompressor={brotliDecRlib}",
+                "--extern", $"brotli={brotliLibRlib}",
+                Path.Combine(brotliRoot, "brotli-9.1.1", "src", "bin", "brotli.rs"),
+                "-o", brotliElfOut
             ], repoRoot);
         }
 

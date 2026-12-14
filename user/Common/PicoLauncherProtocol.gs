@@ -23,6 +23,12 @@ public shared class PicoLauncherProtocol {
     /// 8-byte little-endian ASCII image tag for SCENEDLL.DLL.
     public const ImageTagSceneDll uint64 = 0x4C4C44454E454353UL
 
+    /// 8-byte little-endian ASCII image tag for QOICONV.ELF.
+    public const ImageTagQoiconv uint64 = 0x00564E4F43494F51UL
+
+    /// 8-byte little-endian ASCII image tag for BROTLI.ELF.
+    public const ImageTagBrotli uint64 = 0x0000494C544F5242UL
+
     /// Magic signature validating a Wave 3D Pico sandbox control VMO.
     public const PicoCtrlMagic uint64 = 0xBA5A173D5049434FUL
 
@@ -94,6 +100,15 @@ public shared class PicoLauncherProtocol {
 
     /// Control VMO byte offset storing count of writable files persisted to BasaltFS v1 by the sandbox.
     public const OffWrittenFiles uint64 = 0x98UL
+
+    /// Control VMO byte offset storing the System V CLI argument count (0 defaults to argc=1, argv=["/bin/app"]).
+    public const OffArgc uint64 = 0xA0UL
+
+    /// Control VMO byte offset storing consecutive null-terminated ASCII CLI argument strings.
+    public const OffArgvBlob uint64 = 0x100UL
+
+    /// Maximum byte size of the null-terminated CLI argument blob in the control VMO.
+    public const MaxArgvBlobBytes uint64 = 512UL
 
     /// Expected 8-byte ASCII completion tag emitted by APPELF.ELF ("LINUX_VK").
     public const TagLinuxVk uint64 = 0x4B565F58554E494CUL

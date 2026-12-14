@@ -615,6 +615,9 @@ public shared class SupervisorProgram {
         var cWin64PeOk uint64 = 0UL
         var cRustFsOk uint64 = 0UL
         var cRustFrameHash uint64 = 0UL
+        var thirdPartyCOk uint64 = 0UL
+        var thirdPartyRustOk uint64 = 0UL
+        var thirdPartyHash uint64 = 0UL
         if !ServiceBus.BootAndVerifyWave3BStack(
             bootInfoVaddr,
             seed,
@@ -630,7 +633,10 @@ public shared class SupervisorProgram {
             out cRustElfOk,
             out cWin64PeOk,
             out cRustFsOk,
-            out cRustFrameHash
+            out cRustFrameHash,
+            out thirdPartyCOk,
+            out thirdPartyRustOk,
+            out thirdPartyHash
         ) {
             SipAbi.WriteU64(resultVaddr + 0x40UL, gopOk)
             SipAbi.WriteU64(resultVaddr + 0x48UL, gpuOk)
@@ -648,6 +654,9 @@ public shared class SupervisorProgram {
             SipAbi.WriteU64(resultVaddr + 0xB8UL, cWin64PeOk)
             SipAbi.WriteU64(resultVaddr + 0xC0UL, cRustFsOk)
             SipAbi.WriteU64(resultVaddr + 0xC8UL, cRustFrameHash)
+            SipAbi.WriteU64(resultVaddr + 0xD0UL, thirdPartyCOk)
+            SipAbi.WriteU64(resultVaddr + 0xD8UL, thirdPartyRustOk)
+            SipAbi.WriteU64(resultVaddr + 0xE0UL, thirdPartyHash)
             SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD110DUL)
             SipAbi.MemoryFence()
             return
@@ -683,6 +692,9 @@ public shared class SupervisorProgram {
         SipAbi.WriteU64(resultVaddr + 0xB8UL, cWin64PeOk)
         SipAbi.WriteU64(resultVaddr + 0xC0UL, cRustFsOk)
         SipAbi.WriteU64(resultVaddr + 0xC8UL, cRustFrameHash)
+        SipAbi.WriteU64(resultVaddr + 0xD0UL, thirdPartyCOk)
+        SipAbi.WriteU64(resultVaddr + 0xD8UL, thirdPartyRustOk)
+        SipAbi.WriteU64(resultVaddr + 0xE0UL, thirdPartyHash)
         SipAbi.MemoryFence()
         SipAbi.WriteU64(resultVaddr + 0x00UL, 1UL)
         SipAbi.MemoryFence()

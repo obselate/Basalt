@@ -170,10 +170,13 @@ public shared class PicoLibraryOsHost {
             var entryRip uint64 = 0UL
             var guestRsp uint64 = 0UL
             var loadedBase uint64 = 0UL
-            let loadSt = ElfPeGuestLoader.LoadElf64WithAuxv(
+            let guestArgc = SipAbi.ReadU64(CtrlRingBase + PicoLauncherProtocol.OffArgc)
+            let loadSt = ElfPeGuestLoader.LoadElf64WithArgsAndAuxv(
                 RawGuestImageBase,
                 guestImageBytes,
                 PicoVulkanBridge.GetSysvDlsymAddr(),
+                guestArgc,
+                CtrlRingBase + PicoLauncherProtocol.OffArgvBlob,
                 out entryRip,
                 out guestRsp,
                 out loadedBase
@@ -216,6 +219,7 @@ public shared class PicoLibraryOsHost {
             return
         }
 
+        PicoVfsClient.FlushAll()
         WriteControlMetrics(2UL)
         ShutdownAll(2UL)
     }
@@ -393,7 +397,7 @@ public shared class PicoLibraryOsHost {
                 SipAbi.WriteU64(tfAddr + 0x00UL, uint64(PicoVfsClient.Seek(int32(arg0 - 3UL), int64(arg1), arg2)))
                 return 0UL
             }
-            SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFF7UL)
+            SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFE3UL)
             return 0UL
         }
 

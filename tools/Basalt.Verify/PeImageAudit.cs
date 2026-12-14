@@ -66,6 +66,8 @@ namespace Basalt.Verify
             string appCElfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPCELF.ELF");
             string appCWinBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPCWIN.EXE");
             string sceneDllBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "SCENEDLL.DLL");
+            string qoiconvBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "QOICONV.ELF");
+            string brotliBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "BROTLI.ELF");
             string supHash1 = ProcessRunner.ComputeSha256(supExe);
             string benchHash1 = ProcessRunner.ComputeSha256(benchExe);
             string picoHash1 = ProcessRunner.ComputeSha256(picoExe);
@@ -86,6 +88,8 @@ namespace Basalt.Verify
             string appCElfHash1 = ProcessRunner.ComputeSha256(appCElfBin);
             string appCWinHash1 = ProcessRunner.ComputeSha256(appCWinBin);
             string sceneDllHash1 = ProcessRunner.ComputeSha256(sceneDllBin);
+            string qoiconvHash1 = ProcessRunner.ComputeSha256(qoiconvBin);
+            string brotliHash1 = ProcessRunner.ComputeSha256(brotliBin);
 
             ProcessRunner.RunChecked("dotnet", [
                 imageBuilderDll,
@@ -113,6 +117,8 @@ namespace Basalt.Verify
             string appCElfRepro = Path.Combine(repoRoot, "artifacts", "obj", "APPCELF.repro.ELF");
             string appCWinRepro = Path.Combine(repoRoot, "artifacts", "obj", "APPCWIN.repro.EXE");
             string sceneDllRepro = Path.Combine(repoRoot, "artifacts", "obj", "repro", "SCENEDLL.DLL");
+            string qoiconvRepro = Path.Combine(repoRoot, "artifacts", "obj", "QOICONV.repro.ELF");
+            string brotliRepro = Path.Combine(repoRoot, "artifacts", "obj", "BROTLI.repro.ELF");
             string supHash2 = ProcessRunner.ComputeSha256(supRepro);
             string benchHash2 = ProcessRunner.ComputeSha256(benchRepro);
             string picoHash2 = ProcessRunner.ComputeSha256(picoRepro);
@@ -133,6 +139,8 @@ namespace Basalt.Verify
             string appCElfHash2 = ProcessRunner.ComputeSha256(appCElfRepro);
             string appCWinHash2 = ProcessRunner.ComputeSha256(appCWinRepro);
             string sceneDllHash2 = ProcessRunner.ComputeSha256(sceneDllRepro);
+            string qoiconvHash2 = ProcessRunner.ComputeSha256(qoiconvRepro);
+            string brotliHash2 = ProcessRunner.ComputeSha256(brotliRepro);
 
             if (!string.Equals(hash1, hash2, StringComparison.Ordinal))
             {
@@ -218,8 +226,16 @@ namespace Basalt.Verify
             {
                 throw new InvalidOperationException($"Reproducible /Brepro SCENEDLL.DLL mismatch: {sceneDllHash1} != {sceneDllHash2}");
             }
+            if (!string.Equals(qoiconvHash1, qoiconvHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible QOICONV.ELF mismatch: {qoiconvHash1} != {qoiconvHash2}");
+            }
+            if (!string.Equals(brotliHash1, brotliHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible BROTLI.ELF mismatch: {brotliHash1} != {brotliHash2}");
+            }
 
-            Console.WriteLine($"[VERIFY] Reproducible /Brepro builds ok (boot={hash1.Substring(0, 12)} sup={supHash1.Substring(0, 12)} bench={benchHash1.Substring(0, 12)} pico={picoHash1.Substring(0, 12)} nvme={nvmeHash1.Substring(0, 12)} fs={fsHash1.Substring(0, 12)} shell={shellHash1.Substring(0, 12)} gpu={gpuHash1.Substring(0, 12)} comp={compHash1.Substring(0, 12)} fuzz={fuzzHash1.Substring(0, 12)} chaos={chaosHash1.Substring(0, 12)} abiclient={abiClientHash1.Substring(0, 12)} wave3a={wave3Hash1.Substring(0, 12)} elf={elfHash1.Substring(0, 12)} pe={peHash1.Substring(0, 12)} appelf={appElfHash1.Substring(0, 12)} apppe={appPeHash1.Substring(0, 12)} apprust={appRustHash1.Substring(0, 12)} appcelf={appCElfHash1.Substring(0, 12)} appcwin={appCWinHash1.Substring(0, 12)} scenedll={sceneDllHash1.Substring(0, 12)})");
+            Console.WriteLine($"[VERIFY] Reproducible /Brepro builds ok (boot={hash1.Substring(0, 12)} sup={supHash1.Substring(0, 12)} bench={benchHash1.Substring(0, 12)} pico={picoHash1.Substring(0, 12)} nvme={nvmeHash1.Substring(0, 12)} fs={fsHash1.Substring(0, 12)} shell={shellHash1.Substring(0, 12)} gpu={gpuHash1.Substring(0, 12)} comp={compHash1.Substring(0, 12)} fuzz={fuzzHash1.Substring(0, 12)} chaos={chaosHash1.Substring(0, 12)} abiclient={abiClientHash1.Substring(0, 12)} wave3a={wave3Hash1.Substring(0, 12)} elf={elfHash1.Substring(0, 12)} pe={peHash1.Substring(0, 12)} appelf={appElfHash1.Substring(0, 12)} apppe={appPeHash1.Substring(0, 12)} apprust={appRustHash1.Substring(0, 12)} appcelf={appCElfHash1.Substring(0, 12)} appcwin={appCWinHash1.Substring(0, 12)} scenedll={sceneDllHash1.Substring(0, 12)} qoiconv={qoiconvHash1.Substring(0, 12)} brotli={brotliHash1.Substring(0, 12)})");
             return hash1;
         }
 
