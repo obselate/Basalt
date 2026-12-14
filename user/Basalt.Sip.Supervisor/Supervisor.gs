@@ -410,7 +410,7 @@ public shared class SupervisorProgram {
     /// @param resultVaddr Result VMO virtual base address.
     private func RunBootSelfCheck(bootInfoVaddr uint64, tscHz uint64, seed uint64, resultVaddr uint64) void {
         let verifiedImages = VerifyBootImageInventory(bootInfoVaddr)
-        if verifiedImages < 14UL {
+        if verifiedImages < 16UL {
             SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1100UL)
             SipAbi.MemoryFence()
             return
@@ -608,6 +608,9 @@ public shared class SupervisorProgram {
         var gpuVkOk uint64 = 0UL
         var vkCompOk uint64 = 0UL
         var frameHash uint64 = 0UL
+        var picoElfOk uint64 = 0UL
+        var picoPeOk uint64 = 0UL
+        var picoFrameHash uint64 = 0UL
         if !ServiceBus.BootAndVerifyWave3BStack(
             bootInfoVaddr,
             seed,
@@ -616,7 +619,10 @@ public shared class SupervisorProgram {
             out shellPipesOk,
             out gpuVkOk,
             out vkCompOk,
-            out frameHash
+            out frameHash,
+            out picoElfOk,
+            out picoPeOk,
+            out picoFrameHash
         ) {
             SipAbi.WriteU64(resultVaddr + 0x40UL, gopOk)
             SipAbi.WriteU64(resultVaddr + 0x48UL, gpuOk)
@@ -627,6 +633,9 @@ public shared class SupervisorProgram {
             SipAbi.WriteU64(resultVaddr + 0x80UL, gpuVkOk)
             SipAbi.WriteU64(resultVaddr + 0x88UL, vkCompOk)
             SipAbi.WriteU64(resultVaddr + 0x90UL, frameHash)
+            SipAbi.WriteU64(resultVaddr + 0x98UL, picoElfOk)
+            SipAbi.WriteU64(resultVaddr + 0xA0UL, picoPeOk)
+            SipAbi.WriteU64(resultVaddr + 0xA8UL, picoFrameHash)
             SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD110DUL)
             SipAbi.MemoryFence()
             return
@@ -655,6 +664,9 @@ public shared class SupervisorProgram {
         SipAbi.WriteU64(resultVaddr + 0x80UL, gpuVkOk)
         SipAbi.WriteU64(resultVaddr + 0x88UL, vkCompOk)
         SipAbi.WriteU64(resultVaddr + 0x90UL, frameHash)
+        SipAbi.WriteU64(resultVaddr + 0x98UL, picoElfOk)
+        SipAbi.WriteU64(resultVaddr + 0xA0UL, picoPeOk)
+        SipAbi.WriteU64(resultVaddr + 0xA8UL, picoFrameHash)
         SipAbi.MemoryFence()
         SipAbi.WriteU64(resultVaddr + 0x00UL, 1UL)
         SipAbi.MemoryFence()

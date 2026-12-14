@@ -348,6 +348,9 @@ namespace Basalt.Kernel
                 Telemetry.FieldDec("gpu_vk", handoffRes[16]);
                 Telemetry.FieldDec("vk_comp", handoffRes[17]);
                 Telemetry.FieldHex("frame_hash", handoffRes[18]);
+                Telemetry.FieldDec("pico_elf", handoffRes[19]);
+                Telemetry.FieldDec("pico_pe", handoffRes[20]);
+                Telemetry.FieldHex("pico_frame_hash", handoffRes[21]);
                 Telemetry.End();
                 if (!handoffOk)
                 {
@@ -369,6 +372,10 @@ namespace Basalt.Kernel
                     SerialCom1.WriteHex(handoffRes[16]);
                     SerialCom1.Write(" cmp=");
                     SerialCom1.WriteHex(handoffRes[17]);
+                    SerialCom1.Write(" elf=");
+                    SerialCom1.WriteHex(handoffRes[19]);
+                    SerialCom1.Write(" pe=");
+                    SerialCom1.WriteHex(handoffRes[20]);
                     SerialCom1.WriteLine(")");
                     GopConsole.FillBanner(0x00CC2222u, 32);
                     CpuNative.QemuExit(0x21);

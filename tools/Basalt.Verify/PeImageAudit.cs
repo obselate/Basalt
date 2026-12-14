@@ -60,6 +60,8 @@ namespace Basalt.Verify
             string wave3ProbeExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "WAVE3A.EXE");
             string elfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTELF.ELF");
             string peBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTPE.EXE");
+            string appElfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPELF.ELF");
+            string appPeBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPPE.EXE");
             string supHash1 = ProcessRunner.ComputeSha256(supExe);
             string benchHash1 = ProcessRunner.ComputeSha256(benchExe);
             string picoHash1 = ProcessRunner.ComputeSha256(picoExe);
@@ -74,6 +76,8 @@ namespace Basalt.Verify
             string wave3Hash1 = ProcessRunner.ComputeSha256(wave3ProbeExe);
             string elfHash1 = ProcessRunner.ComputeSha256(elfBin);
             string peHash1 = ProcessRunner.ComputeSha256(peBin);
+            string appElfHash1 = ProcessRunner.ComputeSha256(appElfBin);
+            string appPeHash1 = ProcessRunner.ComputeSha256(appPeBin);
 
             ProcessRunner.RunChecked("dotnet", [
                 imageBuilderDll,
@@ -95,6 +99,8 @@ namespace Basalt.Verify
             string wave3Repro = Path.Combine(repoRoot, "artifacts", "obj", "WAVE3A.repro.EXE");
             string elfRepro = Path.Combine(repoRoot, "artifacts", "obj", "GUESTELF.repro.ELF");
             string peRepro = Path.Combine(repoRoot, "artifacts", "obj", "GUESTPE.repro.EXE");
+            string appElfRepro = Path.Combine(repoRoot, "artifacts", "obj", "APPELF.repro.ELF");
+            string appPeRepro = Path.Combine(repoRoot, "artifacts", "obj", "APPPE.repro.EXE");
             string supHash2 = ProcessRunner.ComputeSha256(supRepro);
             string benchHash2 = ProcessRunner.ComputeSha256(benchRepro);
             string picoHash2 = ProcessRunner.ComputeSha256(picoRepro);
@@ -109,6 +115,8 @@ namespace Basalt.Verify
             string wave3Hash2 = ProcessRunner.ComputeSha256(wave3Repro);
             string elfHash2 = ProcessRunner.ComputeSha256(elfRepro);
             string peHash2 = ProcessRunner.ComputeSha256(peRepro);
+            string appElfHash2 = ProcessRunner.ComputeSha256(appElfRepro);
+            string appPeHash2 = ProcessRunner.ComputeSha256(appPeRepro);
 
             if (!string.Equals(hash1, hash2, StringComparison.Ordinal))
             {
@@ -170,8 +178,16 @@ namespace Basalt.Verify
             {
                 throw new InvalidOperationException($"Reproducible /Brepro GUESTPE.EXE mismatch: {peHash1} != {peHash2}");
             }
+            if (!string.Equals(appElfHash1, appElfHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible APPELF.ELF mismatch: {appElfHash1} != {appElfHash2}");
+            }
+            if (!string.Equals(appPeHash1, appPeHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro APPPE.EXE mismatch: {appPeHash1} != {appPeHash2}");
+            }
 
-            Console.WriteLine($"[VERIFY] Reproducible /Brepro builds ok (boot={hash1.Substring(0, 12)} sup={supHash1.Substring(0, 12)} bench={benchHash1.Substring(0, 12)} pico={picoHash1.Substring(0, 12)} nvme={nvmeHash1.Substring(0, 12)} fs={fsHash1.Substring(0, 12)} shell={shellHash1.Substring(0, 12)} gpu={gpuHash1.Substring(0, 12)} comp={compHash1.Substring(0, 12)} fuzz={fuzzHash1.Substring(0, 12)} chaos={chaosHash1.Substring(0, 12)} abiclient={abiClientHash1.Substring(0, 12)} wave3a={wave3Hash1.Substring(0, 12)} elf={elfHash1.Substring(0, 12)} pe={peHash1.Substring(0, 12)})");
+            Console.WriteLine($"[VERIFY] Reproducible /Brepro builds ok (boot={hash1.Substring(0, 12)} sup={supHash1.Substring(0, 12)} bench={benchHash1.Substring(0, 12)} pico={picoHash1.Substring(0, 12)} nvme={nvmeHash1.Substring(0, 12)} fs={fsHash1.Substring(0, 12)} shell={shellHash1.Substring(0, 12)} gpu={gpuHash1.Substring(0, 12)} comp={compHash1.Substring(0, 12)} fuzz={fuzzHash1.Substring(0, 12)} chaos={chaosHash1.Substring(0, 12)} abiclient={abiClientHash1.Substring(0, 12)} wave3a={wave3Hash1.Substring(0, 12)} elf={elfHash1.Substring(0, 12)} pe={peHash1.Substring(0, 12)} appelf={appElfHash1.Substring(0, 12)} apppe={appPeHash1.Substring(0, 12)})");
             return hash1;
         }
 

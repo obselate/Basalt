@@ -336,12 +336,13 @@ namespace Basalt.Verify
                     throw new InvalidOperationException("Boot mode tickless_idle expected 4 CPUs and 0 timer IRQs");
                 }
                 ulong expectedFrameHash = Wave3CFrameOracle.ComputeExpectedDesktopFrameHash();
+                ulong expectedPicoFrameHash = Wave3DFrameOracle.ComputeExpectedForeignDesktopFrameHash();
                 TelemetryEvent handoff = TelemetryParser.RequirePass(events, "boot", "root_handoff");
                 if (handoff.GetUInt64("tsc_hz") == 0 ||
                     handoff.GetUInt64("child_ipc") != 1 ||
                     handoff.GetUInt64("vmo_reply") != 1 ||
                     handoff.GetUInt64("selective_vmo") != 1 ||
-                    handoff.GetUInt64("images_verified") != 14 ||
+                    handoff.GetUInt64("images_verified") != 16 ||
                     handoff.GetUInt64("live_sup_audit") != 1 ||
                     handoff.GetUInt64("gop_handoff") != 1 ||
                     handoff.GetUInt64("gpu_pci") != 1 ||
@@ -351,9 +352,12 @@ namespace Basalt.Verify
                     handoff.GetUInt64("shell_pipes") != 1 ||
                     handoff.GetUInt64("gpu_vk") != 1 ||
                     handoff.GetUInt64("vk_comp") != 1 ||
-                    handoff.GetUInt64("frame_hash") != expectedFrameHash)
+                    handoff.GetUInt64("frame_hash") != expectedFrameHash ||
+                    handoff.GetUInt64("pico_elf") != 1 ||
+                    handoff.GetUInt64("pico_pe") != 1 ||
+                    handoff.GetUInt64("pico_frame_hash") != expectedPicoFrameHash)
                 {
-                    throw new InvalidOperationException($"Boot mode root_handoff telemetry mismatch (expected frame_hash=0x{expectedFrameHash:X16}, got=0x{handoff.GetUInt64("frame_hash"):X16})");
+                    throw new InvalidOperationException($"Boot mode root_handoff telemetry mismatch (expected frame_hash=0x{expectedFrameHash:X16} got=0x{handoff.GetUInt64("frame_hash"):X16}, expected pico_frame_hash=0x{expectedPicoFrameHash:X16} got=0x{handoff.GetUInt64("pico_frame_hash"):X16})");
                 }
                 AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: true, expectVmosZero: true, expectLiveNonZero: false);
                 if (TelemetryParser.RequirePass(events, "boot", "ready").GetUInt64("smoke") != 1)

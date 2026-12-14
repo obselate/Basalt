@@ -69,6 +69,12 @@ namespace Basalt.ImageBuilder
             string guestPe = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "GUESTPE.repro.EXE")
                 : Path.Combine(efiBasaltDir, "GUESTPE.EXE");
+            string appElf = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "APPELF.repro.ELF")
+                : Path.Combine(efiBasaltDir, "APPELF.ELF");
+            string appPe = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "APPPE.repro.EXE")
+                : Path.Combine(efiBasaltDir, "APPPE.EXE");
             string bootCfgPath = Path.Combine(efiBasaltDir, "BOOT.CFG");
             string espImg = Path.Combine(artifactsDir, "basalt-esp.img");
 
@@ -78,7 +84,7 @@ namespace Basalt.ImageBuilder
 
             if (!options.RepackCfgOnly)
             {
-                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, fsExe, shellExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiClientCurrentExe, wave3ProbeExe, guestElf, guestPe, options.NoIncremental))
+                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, fsExe, shellExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiClientCurrentExe, wave3ProbeExe, guestElf, guestPe, appElf, appPe, options.NoIncremental))
                 {
                     return 1;
                 }
@@ -110,13 +116,15 @@ namespace Basalt.ImageBuilder
                 !File.Exists(abiV1StagedExe) ||
                 !File.Exists(wave3ProbeExe) ||
                 !File.Exists(guestElf) ||
-                !File.Exists(guestPe))
+                !File.Exists(guestPe) ||
+                !File.Exists(appElf) ||
+                !File.Exists(appPe))
             {
                 Console.Error.WriteLine($"Missing required EFI, SIP, snapshot, or guest binaries for ESP repacking");
                 return 1;
             }
 
-            PackEspImage(bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, fsExe, shellExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiV1StagedExe, wave3ProbeExe, guestElf, guestPe, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
+            PackEspImage(bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, fsExe, shellExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiV1StagedExe, wave3ProbeExe, guestElf, guestPe, appElf, appPe, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
             return 0;
         }
 
@@ -138,6 +146,8 @@ namespace Basalt.ImageBuilder
         /// <param name="wave3ProbeExe">Destination PE32+ path for WAVE3A.EXE.</param>
         /// <param name="guestElf">Destination static ELF64 path for GUESTELF.ELF.</param>
         /// <param name="guestPe">Destination PE32+ path for GUESTPE.EXE.</param>
+        /// <param name="appElf">Destination static ELF64 path for APPELF.ELF.</param>
+        /// <param name="appPe">Destination PE32+ path for APPPE.EXE.</param>
         /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
         /// <returns>True when BOOTX64.EFI and all SIP and guest executables are linked cleanly.</returns>
         private static bool BuildBootEfiAndSips(
@@ -158,6 +168,8 @@ namespace Basalt.ImageBuilder
             string wave3ProbeExe,
             string guestElf,
             string guestPe,
+            string appElf,
+            string appPe,
             bool noIncremental)
         {
             string nugetRoot = Environment.GetEnvironmentVariable("NUGET_PACKAGES")
@@ -249,6 +261,8 @@ namespace Basalt.ImageBuilder
                 wave3ProbeExe,
                 guestElf,
                 guestPe,
+                appElf,
+                appPe,
                 noIncremental,
                 RunProcess);
 
@@ -271,6 +285,8 @@ namespace Basalt.ImageBuilder
         /// <param name="wave3ProbeExe">Compiled WAVE3A.EXE Ring-3 G# Wave 3A runtime proof SIP path.</param>
         /// <param name="guestElf">Compiled static ELF64 GUESTELF.ELF path.</param>
         /// <param name="guestPe">Compiled Windows PE32+ GUESTPE.EXE path.</param>
+        /// <param name="appElf">Compiled static ELF64 Wave 3D APPELF.ELF path.</param>
+        /// <param name="appPe">Compiled Windows PE32+ Wave 3D APPPE.EXE path.</param>
         /// <param name="bootCfgPath">Staged BOOT.CFG file path.</param>
         /// <param name="espImg">Destination raw FAT32 image path.</param>
         /// <param name="bootCfgText">ASCII configuration text written into BOOT.CFG.</param>
@@ -291,6 +307,8 @@ namespace Basalt.ImageBuilder
             string wave3ProbeExe,
             string guestElf,
             string guestPe,
+            string appElf,
+            string appPe,
             string bootCfgPath,
             string espImg,
             string bootCfgText,
@@ -317,7 +335,9 @@ namespace Basalt.ImageBuilder
                     new Fat32PartitionWriter.StagedFile("ABIV1.EXE", abiV1Exe),
                     new Fat32PartitionWriter.StagedFile("WAVE3A.EXE", wave3ProbeExe),
                     new Fat32PartitionWriter.StagedFile("GUESTELF.ELF", guestElf),
-                    new Fat32PartitionWriter.StagedFile("GUESTPE.EXE", guestPe)
+                    new Fat32PartitionWriter.StagedFile("GUESTPE.EXE", guestPe),
+                    new Fat32PartitionWriter.StagedFile("APPELF.ELF", appElf),
+                    new Fat32PartitionWriter.StagedFile("APPPE.EXE", appPe)
                 ]);
 
             long efiSize = new FileInfo(bootEfi).Length;

@@ -35,6 +35,23 @@ public shared class ElfPeGuestLoader {
         out entryRip uint64,
         out guestRsp uint64,
         out loadedBase uint64
+    ) int64 -> LoadElf64WithAuxv(rawImageAddr, rawLength, 0UL, out entryRip, out guestRsp, out loadedBase)
+
+    /// Parses and W^X-loads an unmodified static x86_64 ELF64 executable with optional AT_BASALT_DLSYM auxiliary vector entry.
+    /// @param rawImageAddr Virtual address of the read-only raw ELF64 file VMO.
+    /// @param rawLength Total byte length of the raw ELF64 file image.
+    /// @param basaltDlsymAddr Optional System V dlsym entry address injected via AT_BASALT_DLSYM, or 0 to omit.
+    /// @param entryRip Receives the resolved guest ELF64 entry instruction pointer.
+    /// @param guestRsp Receives the initialized 16-byte-aligned System V initial stack pointer.
+    /// @param loadedBase Receives the lowest mapped ELF64 virtual base address.
+    /// @returns Zero on success, or a non-zero error code.
+    public func LoadElf64WithAuxv(
+        rawImageAddr uint64,
+        rawLength uint64,
+        basaltDlsymAddr uint64,
+        out entryRip uint64,
+        out guestRsp uint64,
+        out loadedBase uint64
     ) int64 {
         entryRip = 0UL
         guestRsp = 0UL
@@ -139,15 +156,24 @@ public shared class ElfPeGuestLoader {
         let argStrAddr = stackTop - 16UL
         SipAbi.WriteU64(argStrAddr, 0x00666C6574736567UL)
 
-        let sp = stackTop - 96UL
+        let sp = stackTop - 128UL
         SipAbi.WriteU64(sp + 0x00UL, 1UL)
         SipAbi.WriteU64(sp + 0x08UL, argStrAddr)
         SipAbi.WriteU64(sp + 0x10UL, 0UL)
         SipAbi.WriteU64(sp + 0x18UL, 0UL)
         SipAbi.WriteU64(sp + 0x20UL, 6UL)
         SipAbi.WriteU64(sp + 0x28UL, 4096UL)
-        SipAbi.WriteU64(sp + 0x30UL, 0UL)
-        SipAbi.WriteU64(sp + 0x38UL, 0UL)
+        if basaltDlsymAddr != 0UL {
+            SipAbi.WriteU64(sp + 0x30UL, 9UL)
+            SipAbi.WriteU64(sp + 0x38UL, eEntry)
+            SipAbi.WriteU64(sp + 0x40UL, PicoLauncherProtocol.AuxvBasaltDlsym)
+            SipAbi.WriteU64(sp + 0x48UL, basaltDlsymAddr)
+            SipAbi.WriteU64(sp + 0x50UL, 0UL)
+            SipAbi.WriteU64(sp + 0x58UL, 0UL)
+        } else {
+            SipAbi.WriteU64(sp + 0x30UL, 0UL)
+            SipAbi.WriteU64(sp + 0x38UL, 0UL)
+        }
 
         entryRip = eEntry
         guestRsp = sp
@@ -166,6 +192,33 @@ public shared class ElfPeGuestLoader {
     public func LoadPe32Plus(
         rawImageAddr uint64,
         rawLength uint64,
+        out entryRip uint64,
+        out guestRsp uint64,
+        out loadedBase uint64,
+        out tebBase uint64
+    ) int64 -> LoadPe32PlusWithImports(
+        rawImageAddr,
+        rawLength,
+        false,
+        out entryRip,
+        out guestRsp,
+        out loadedBase,
+        out tebBase
+    )
+
+    /// Parses and W^X-loads an unmodified x86_64 Windows PE32+ executable with optional DataDirectory[1] IAT resolution during staging.
+    /// @param rawImageAddr Virtual address of the read-only raw PE32+ file VMO.
+    /// @param rawLength Total byte length of the raw PE32+ file image.
+    /// @param resolveImports True to patch DataDirectory[1] PE32+ import address tables against projected boundary DLLs.
+    /// @param entryRip Receives the resolved guest PE32+ entry instruction pointer.
+    /// @param guestRsp Receives the initialized Windows x64 initial stack pointer.
+    /// @param loadedBase Receives the mapped PE32+ ImageBase virtual address.
+    /// @param tebBase Receives the mapped synthetic Windows TEB virtual address for GS_BASE.
+    /// @returns Zero on success, or a non-zero error code.
+    public func LoadPe32PlusWithImports(
+        rawImageAddr uint64,
+        rawLength uint64,
+        resolveImports bool,
         out entryRip uint64,
         out guestRsp uint64,
         out loadedBase uint64,
@@ -204,6 +257,16 @@ public shared class ElfPeGuestLoader {
 
         let entryRva = uint64(SipAbi.ReadU32(peHdr + 0x28UL))
         let imageBase = SipAbi.ReadU64(peHdr + 0x30UL)
+        let importRva = if optSize >= 128UL {
+            uint64(SipAbi.ReadU32(peHdr + 0x90UL))
+        } else {
+            0UL
+        }
+        let importSize = if optSize >= 128UL {
+            uint64(SipAbi.ReadU32(peHdr + 0x94UL))
+        } else {
+            0UL
+        }
         let secTable = peHdr + 24UL + optSize
         if peOff + 24UL + optSize + (secCount * 40UL) > rawLength {
             return -27L
@@ -239,11 +302,18 @@ public shared class ElfPeGuestLoader {
                     } else {
                         alignedSpan
                     }
-                    let mapSt = MapGuestSegment(
+                    let mapSt = MapPeSectionWithOptionalImports(
+                        rawImageAddr,
+                        rawLength,
+                        secTable,
+                        secCount,
+                        resolveImports,
+                        importRva,
+                        importSize,
                         rawImageAddr + rawPtr,
                         copyBytes,
                         imageBase + virtAddr,
-                        0UL,
+                        virtAddr,
                         alignedSpan,
                         isWrite,
                         isExec
@@ -293,9 +363,241 @@ public shared class ElfPeGuestLoader {
 
         entryRip = imageBase + entryRva
         guestRsp = (GuestStackBase + GuestStackBytes) - 40UL
+        if resolveImports {
+            SipAbi.WriteU64(guestRsp, PicoSyncTable.GetWinThreadExitThunkAddr())
+        }
         loadedBase = imageBase
         tebBase = GuestTebBase
         return 0L
+    }
+
+    /// Maps one PE32+ section with strict W^X enforcement, patching any DataDirectory[1] IAT slots inside the section while writable.
+    /// @param rawImageAddr Virtual base of raw PE32+ image VMO.
+    /// @param rawLength Exact raw PE32+ file byte length.
+    /// @param secTable Pointer to PE32+ section header table inside rawImageAddr.
+    /// @param secCount Number of PE32+ section headers.
+    /// @param resolveImports True to resolve PE32+ imports overlapping this section.
+    /// @param importRva RVA of DataDirectory[1] import descriptor table.
+    /// @param importSize Byte size of DataDirectory[1] import descriptor table.
+    /// @param rawSrc Source pointer to section raw bytes.
+    /// @param fileBytes Number of section bytes to copy.
+    /// @param pageBase Target 4 KiB-aligned guest virtual base address.
+    /// @param sectionRva Section virtual RVA relative to ImageBase.
+    /// @param mapBytes Page-rounded total virtual mapping size.
+    /// @param isWrite True for writable non-executable sections.
+    /// @param isExec True for executable non-writable sections.
+    /// @returns Zero on success, or a negative status code.
+    private func MapPeSectionWithOptionalImports(
+        rawImageAddr uint64,
+        rawLength uint64,
+        secTable uint64,
+        secCount uint64,
+        resolveImports bool,
+        importRva uint64,
+        importSize uint64,
+        rawSrc uint64,
+        fileBytes uint64,
+        pageBase uint64,
+        sectionRva uint64,
+        mapBytes uint64,
+        isWrite bool,
+        isExec bool
+    ) int64 {
+        var segVmo uint64 = 0UL
+        if SipAbi.VmoCreate(mapBytes, out segVmo) != 0L {
+            return -40L
+        }
+
+        if isWrite {
+            var mapped uint64 = 0UL
+            if SipAbi.VmoMap(0UL, segVmo, pageBase, 0UL, mapBytes, SipAbi.ProtReadWrite, out mapped) != 0L {
+                return -41L
+            }
+            CopyBytes(pageBase, rawSrc, fileBytes)
+            if resolveImports && importRva != 0UL && importSize >= 20UL {
+                let impSt = PatchImportsInStagedSection(
+                    rawImageAddr,
+                    rawLength,
+                    secTable,
+                    secCount,
+                    importRva,
+                    sectionRva,
+                    mapBytes,
+                    pageBase
+                )
+                if impSt != 0L {
+                    return impSt
+                }
+            }
+            return 0L
+        }
+
+        var rwGrant uint64 = 0UL
+        let rwRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap
+        if SipAbi.VmoGrant(segVmo, rwRights, out rwGrant) != 0L {
+            return -42L
+        }
+        var staging uint64 = 0UL
+        if SipAbi.VmoMap(0UL, rwGrant, LoaderScratchBase, 0UL, mapBytes, SipAbi.ProtReadWrite, out staging) != 0L {
+            return -43L
+        }
+        CopyBytes(LoaderScratchBase, rawSrc, fileBytes)
+        if resolveImports && importRva != 0UL && importSize >= 20UL {
+            let impSt = PatchImportsInStagedSection(
+                rawImageAddr,
+                rawLength,
+                secTable,
+                secCount,
+                importRva,
+                sectionRva,
+                mapBytes,
+                LoaderScratchBase
+            )
+            if impSt != 0L {
+                let _ = SipAbi.CapRevoke(segVmo, 0UL)
+                return impSt
+            }
+        }
+
+        if SipAbi.CapRevoke(segVmo, 0UL) != 0L {
+            return -44L
+        }
+
+        let finalProt = if isExec {
+            SipAbi.ProtReadExec
+        } else {
+            SipAbi.ProtRead
+        }
+        var finalMapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, segVmo, pageBase, 0UL, mapBytes, finalProt, out finalMapped) != 0L {
+            return -45L
+        }
+        return 0L
+    }
+
+    /// Walks DataDirectory[1] IMAGE_IMPORT_DESCRIPTOR entries and patches any FirstThunk IAT entries inside the staged section.
+    /// @param rawImageAddr Virtual base of raw PE32+ file VMO.
+    /// @param rawLength Exact raw PE32+ file byte length.
+    /// @param secTable Pointer to PE32+ section header table inside rawImageAddr.
+    /// @param secCount Number of PE32+ section headers.
+    /// @param importRva RVA of DataDirectory[1] import descriptor table.
+    /// @param sectionRva Section starting RVA.
+    /// @param sectionSpan Section mapped byte span.
+    /// @param stageBase Writable staging address for the section.
+    /// @returns Zero on success, or negative error code on malformed or unresolved import.
+    private func PatchImportsInStagedSection(
+        rawImageAddr uint64,
+        rawLength uint64,
+        secTable uint64,
+        secCount uint64,
+        importRva uint64,
+        sectionRva uint64,
+        sectionSpan uint64,
+        stageBase uint64
+    ) int64 {
+        var descOff uint64 = 0UL
+        if !TryRvaToFileOffset(secTable, secCount, importRva, rawLength, out descOff) {
+            return -34L
+        }
+        var dIdx uint64 = 0UL
+        while dIdx < 32UL {
+            let off = descOff + (dIdx * 20UL)
+            if off + 20UL > rawLength {
+                return -34L
+            }
+            let oftRva = uint64(SipAbi.ReadU32(rawImageAddr + off + 0x00UL))
+            let nameRva = uint64(SipAbi.ReadU32(rawImageAddr + off + 0x0CUL))
+            let ftRva = uint64(SipAbi.ReadU32(rawImageAddr + off + 0x10UL))
+            if oftRva == 0UL && nameRva == 0UL && ftRva == 0UL {
+                break
+            }
+            if ftRva >= sectionRva && ftRva < (sectionRva + sectionSpan) {
+                var dllNameOff uint64 = 0UL
+                let lookupRva = if oftRva != 0UL {
+                    oftRva
+                } else {
+                    ftRva
+                }
+                var lookupOff uint64 = 0UL
+                if !TryRvaToFileOffset(secTable, secCount, nameRva, rawLength, out dllNameOff) ||
+                    !TryRvaToFileOffset(secTable, secCount, lookupRva, rawLength, out lookupOff) {
+                    return -35L
+                }
+                var tIdx uint64 = 0UL
+                while tIdx < 128UL {
+                    let tOff = lookupOff + (tIdx * 8UL)
+                    if tOff + 8UL > rawLength {
+                        return -35L
+                    }
+                    let thunkVal = SipAbi.ReadU64(rawImageAddr + tOff)
+                    if thunkVal == 0UL {
+                        break
+                    }
+                    if (thunkVal & 0x8000000000000000UL) != 0UL {
+                        return -36L
+                    }
+                    var hintOff uint64 = 0UL
+                    if !TryRvaToFileOffset(secTable, secCount, thunkVal & 0x7FFFFFFFUL, rawLength, out hintOff) {
+                        return -36L
+                    }
+                    let resolved = Win64ModuleProjector.ResolveExportByDllAndName(
+                        rawImageAddr + dllNameOff,
+                        rawImageAddr + hintOff + 2UL
+                    )
+                    if resolved == 0UL {
+                        return -37L
+                    }
+                    let iatOff = (ftRva - sectionRva) + (tIdx * 8UL)
+                    if iatOff + 8UL > sectionSpan {
+                        return -38L
+                    }
+                    SipAbi.WriteU64(stageBase + iatOff, resolved)
+                    tIdx = tIdx + 1UL
+                }
+            }
+            dIdx = dIdx + 1UL
+        }
+        return 0L
+    }
+
+    /// Translates a PE32+ Relative Virtual Address (RVA) into its raw file byte offset using the PE section headers.
+    /// @param secTable Pointer to PE32+ section header table inside rawImageAddr.
+    /// @param secCount Number of PE32+ section headers.
+    /// @param rva Relative Virtual Address to translate.
+    /// @param rawLength Total raw PE32+ file byte length.
+    /// @param outOffset Receives the translated raw file offset.
+    /// @returns True when <paramref name="rva"/> maps inside a valid raw section.
+    private func TryRvaToFileOffset(
+        secTable uint64,
+        secCount uint64,
+        rva uint64,
+        rawLength uint64,
+        out outOffset uint64
+    ) bool {
+        outOffset = 0UL
+        var i uint64 = 0UL
+        while i < secCount {
+            let sec = secTable + (i * 40UL)
+            let vSize = uint64(SipAbi.ReadU32(sec + 0x08UL))
+            let vAddr = uint64(SipAbi.ReadU32(sec + 0x0CUL))
+            let rSize = uint64(SipAbi.ReadU32(sec + 0x10UL))
+            let rPtr = uint64(SipAbi.ReadU32(sec + 0x14UL))
+            let span = if vSize > rSize {
+                vSize
+            } else {
+                rSize
+            }
+            if rva >= vAddr && rva < (vAddr + span) {
+                let delta = rva - vAddr
+                if delta < rSize && (rPtr + delta) < rawLength {
+                    outOffset = rPtr + delta
+                    return true
+                }
+                return false
+            }
+            i = i + 1UL
+        }
+        return false
     }
 
     /// Maps one guest segment with strict W^X enforcement, revoking any temporary RW staging mapping before RX/RO mapping.

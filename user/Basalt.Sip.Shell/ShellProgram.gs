@@ -61,6 +61,10 @@ public shared class ShellProgram {
         let gopByteLen = SipAbi.ReadU64(ResultBase + 0x60UL)
         let gopDims = SipAbi.ReadU64(ResultBase + 0x68UL)
         let gopFmtStride = SipAbi.ReadU64(ResultBase + 0x70UL)
+        let tscHz = SipAbi.ReadU64(ResultBase + 0x78UL)
+        let picoHostImgBytes = SipAbi.ReadU64(ResultBase + 0x80UL)
+        let appElfImgBytes = SipAbi.ReadU64(ResultBase + 0x88UL)
+        let appPeImgBytes = SipAbi.ReadU64(ResultBase + 0x90UL)
         let gopWidth = uint32(gopDims & 0xFFFFFFFFUL)
         let gopHeight = uint32(gopDims >> 32)
         let gopStride = uint32(gopFmtStride & 0xFFFFFFFFUL)
@@ -68,6 +72,18 @@ public shared class ShellProgram {
         var gopRoVmo uint64 = 0UL
         if gopByteLen > 0UL {
             let _ = SipServiceProtocol.RecvHandleBlocking(childBootEp, out gopRoVmo)
+        }
+        var picoHostRoVmo uint64 = 0UL
+        var appElfRoVmo uint64 = 0UL
+        var appPeRoVmo uint64 = 0UL
+        if picoHostImgBytes > 0UL {
+            let _ = SipServiceProtocol.RecvHandleBlocking(childBootEp, out picoHostRoVmo)
+        }
+        if appElfImgBytes > 0UL {
+            let _ = SipServiceProtocol.RecvHandleBlocking(childBootEp, out appElfRoVmo)
+        }
+        if appPeImgBytes > 0UL {
+            let _ = SipServiceProtocol.RecvHandleBlocking(childBootEp, out appPeRoVmo)
         }
 
         var fsEp uint64 = 0UL
@@ -84,8 +100,20 @@ public shared class ShellProgram {
             if gopRoVmo != 0UL {
                 let _ = SipAbi.CapRevoke(gopRoVmo, 1UL)
             }
+            if picoHostRoVmo != 0UL {
+                let _ = SipAbi.CapRevoke(picoHostRoVmo, 1UL)
+            }
+            if appElfRoVmo != 0UL {
+                let _ = SipAbi.CapRevoke(appElfRoVmo, 1UL)
+            }
+            if appPeRoVmo != 0UL {
+                let _ = SipAbi.CapRevoke(appPeRoVmo, 1UL)
+            }
             WriteResultAndCleanup(
                 0xDEAD4001UL,
+                0UL,
+                0UL,
+                0UL,
                 0UL,
                 0UL,
                 0UL,
@@ -127,8 +155,45 @@ public shared class ShellProgram {
                 status = gpuVkOk
             }
         }
+
+        var picoElfOk uint64 = 0UL
+        var picoPeOk uint64 = 0UL
+        var picoFrameHash uint64 = 0UL
+        if status == 1UL {
+            if !ShellPicoPipeline.ExecuteAndVerify(
+                ctx,
+                tscHz,
+                picoHostRoVmo,
+                picoHostImgBytes,
+                appElfRoVmo,
+                appElfImgBytes,
+                appPeRoVmo,
+                appPeImgBytes,
+                gopRoVmo,
+                gopByteLen,
+                gopWidth,
+                gopHeight,
+                gopStride,
+                gopFormat,
+                out picoElfOk,
+                out picoPeOk,
+                out picoFrameHash
+            ) {
+                status = picoElfOk
+            }
+        }
+
         if gopRoVmo != 0UL {
             let _ = SipAbi.CapRevoke(gopRoVmo, 1UL)
+        }
+        if picoHostRoVmo != 0UL {
+            let _ = SipAbi.CapRevoke(picoHostRoVmo, 1UL)
+        }
+        if appElfRoVmo != 0UL {
+            let _ = SipAbi.CapRevoke(appElfRoVmo, 1UL)
+        }
+        if appPeRoVmo != 0UL {
+            let _ = SipAbi.CapRevoke(appPeRoVmo, 1UL)
         }
         SipHeap.Release(ctx)
 
@@ -145,6 +210,9 @@ public shared class ShellProgram {
             gpuVkOk,
             vkCompOk,
             frameHash,
+            picoElfOk,
+            picoPeOk,
+            picoFrameHash,
             dirEp,
             dirRingVmo,
             resVmo,
@@ -502,6 +570,9 @@ public shared class ShellProgram {
     /// @param gpuVkOk 1UL when Vulkan GPU driver checks passed.
     /// @param vkCompOk 1UL when compositor and GPU crash recovery checks passed.
     /// @param frameHash Verified 64-bit FNV-1a desktop scanout frame digest.
+    /// @param picoElfOk 1UL when Wave 3D Linux ELF64 foreign workload checks passed.
+    /// @param picoPeOk 1UL when Wave 3D Windows PE32+ foreign workload checks passed.
+    /// @param picoFrameHash Verified 64-bit FNV-1a Wave 3D two-window foreign desktop digest.
     /// @param dirEp Supervisor directory endpoint handle.
     /// @param dirRingVmo Derived directory ring VMO handle.
     /// @param resVmo Derived shell result VMO handle.
@@ -515,6 +586,9 @@ public shared class ShellProgram {
         gpuVkOk uint64,
         vkCompOk uint64,
         frameHash uint64,
+        picoElfOk uint64,
+        picoPeOk uint64,
+        picoFrameHash uint64,
         dirEp uint64,
         dirRingVmo uint64,
         resVmo uint64,
@@ -527,6 +601,9 @@ public shared class ShellProgram {
         SipAbi.WriteU64(ResultBase + 0x28UL, gpuVkOk)
         SipAbi.WriteU64(ResultBase + 0x30UL, vkCompOk)
         SipAbi.WriteU64(ResultBase + 0x38UL, frameHash)
+        SipAbi.WriteU64(ResultBase + 0x40UL, picoElfOk)
+        SipAbi.WriteU64(ResultBase + 0x48UL, picoPeOk)
+        SipAbi.WriteU64(ResultBase + 0x50UL, picoFrameHash)
         SipAbi.MemoryFence()
         SipAbi.WriteU64(ResultBase + 0x00UL, status)
         SipAbi.MemoryFence()
