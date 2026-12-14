@@ -6,7 +6,7 @@ import System.Runtime.InteropServices
 /// Multi-client Ring-3 G# Vulkan desktop compositor SIP serving UI.COMP over zero-copy swapchain VMO rings.
 public shared class CompositorProgram {
     /// Maximum concurrent client sessions supported by COMP.EXE.
-    private const MaxClients int32 = 4
+    private const MaxClients int32 = 8
 
     /// Virtual mapping base for the 4 KiB Supervisor control session ring.
     private const CtrlRingVaddr uint64 = 0x0000008001000000UL
@@ -21,13 +21,13 @@ public shared class CompositorProgram {
     private const ClientRingBase uint64 = 0x0000008001100000UL
 
     /// Per-client session active flags.
-    private var _clientActive[]uint32 = [4]uint32{}
+    private var _clientActive[]uint32 = [8]uint32{}
 
     /// Per-client channel endpoint handles.
-    private var _clientEp[]uint64 = [4]uint64{}
+    private var _clientEp[]uint64 = [8]uint64{}
 
     /// Per-client 4 KiB session ring VMO grants.
-    private var _clientRingVmo[]uint64 = [4]uint64{}
+    private var _clientRingVmo[]uint64 = [8]uint64{}
 
     /// Primary SIP entry point invoked by SipStart with the Supervisor control channel endpoint in slot 0.
     /// @param ctrlEp Packed Supervisor control channel endpoint handle.
@@ -247,7 +247,7 @@ public shared class CompositorProgram {
     }
 
     /// Processes all pending UI.COMP RPC requests queued by client session <paramref name="slot"/>.
-    /// @param slot Zero-based client session slot index (0..3).
+    /// @param slot Zero-based client session slot index (0..7).
     /// @returns True when at least one request was processed.
     private func ProcessClientRequests(slot int32) bool {
         let ep = _clientEp[slot]

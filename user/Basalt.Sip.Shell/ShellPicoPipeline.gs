@@ -35,7 +35,7 @@ public shared class ShellPicoPipeline {
     private const MaxGopVerifyBytes uint64 = 4194304UL
 
     /// Maximum PE32+ sections tracked for PICOHOST.EXE shared immutable and per-sandbox writable mappings.
-    private const MaxPicoSections int32 = 16
+    public const MaxPicoSections int32 = 16
 
     /// Inline 8-byte ASCII name for directory "bin".
     private const DirNameBin0 uint64 = 0x00000000006E6962UL
@@ -423,7 +423,7 @@ public shared class ShellPicoPipeline {
                 peDenials < 1UL ||
                 peTraps < 1UL {
                 errCode = 0xDEAD5D13UL
-            } else if !QueryCompositorForeignFrame(ctx, out compFrameHash) {
+            } else if !QueryCompositorForeignFrame(ctx, 2UL, out compFrameHash) {
                 errCode = 0xDEAD5D14UL
             } else if !VerifyForeignGopReadback(gopRoVmo, gopByteLen, gopWidth, gopHeight, gopStride, gopFormat) {
                 errCode = 0xDEAD5D15UL
@@ -480,7 +480,7 @@ public shared class ShellPicoPipeline {
     /// @param name1 Second 8-byte ASCII name chunk.
     /// @param outInode Receives the created directory inode identifier.
     /// @returns True when FsOpMkdir succeeded.
-    private func FsMkdir(ctx ShellContext, parentInode uint32, name0 uint64, name1 uint64, out outInode uint32) bool {
+    public func FsMkdir(ctx ShellContext, parentInode uint32, name0 uint64, name1 uint64, out outInode uint32) bool {
         outInode = 0U
         var r0 uint64 = 0UL
         var r1 uint64 = 0UL
@@ -519,7 +519,7 @@ public shared class ShellPicoPipeline {
     /// @param byteLen Exact valid file byte length.
     /// @param outInode Receives the created file inode identifier.
     /// @returns True when FsOpWriteFile succeeded.
-    private func FsWriteFromExistingVmo(
+    public func FsWriteFromExistingVmo(
         ctx ShellContext,
         dirInode uint32,
         name0 uint64,
@@ -577,7 +577,7 @@ public shared class ShellPicoPipeline {
     /// @param w3 Fourth 32-bit word stored at offset 12.
     /// @param outInode Receives the created file inode identifier.
     /// @returns True when the file persisted cleanly.
-    private func FsWriteConfig16(
+    public func FsWriteConfig16(
         ctx ShellContext,
         dirInode uint32,
         name0 uint64,
@@ -622,7 +622,7 @@ public shared class ShellPicoPipeline {
     /// @param outRoVmo Receives the zero-copy read-only VMO grant handle.
     /// @param outByteLen Receives the exact file byte length.
     /// @returns True when the file opened cleanly.
-    private func FsReadRoVmo(ctx ShellContext, inodeId uint32, out outRoVmo uint64, out outByteLen uint64) bool {
+    public func FsReadRoVmo(ctx ShellContext, inodeId uint32, out outRoVmo uint64, out outByteLen uint64) bool {
         outRoVmo = 0UL
         outByteLen = 0UL
         var r0 uint64 = 0UL
@@ -752,7 +752,7 @@ public shared class ShellPicoPipeline {
     /// @param picoHostImgVmo Read-only derived VMO grant of PICOHOST.EXE.
     /// @param picoHostImgBytes Exact valid byte length of PICOHOST.EXE.
     /// @returns True when all immutable sections were staged once and writable section descriptors were recorded.
-    private func PrepareSharedPicoHostTemplate(picoHostImgVmo uint64, picoHostImgBytes uint64) bool {
+    public func PrepareSharedPicoHostTemplate(picoHostImgVmo uint64, picoHostImgBytes uint64) bool {
         _sharedCount = 0
         _privCount = 0
         _picoEntryRip = 0UL
@@ -868,7 +868,7 @@ public shared class ShellPicoPipeline {
     /// Unmaps raw PICOHOST.EXE and destroys the shared immutable RX/RO section VMOs after all sandboxes exit.
     /// @param picoHostImgVmo Read-only derived VMO grant of PICOHOST.EXE.
     /// @param picoHostImgBytes Exact valid byte length of PICOHOST.EXE.
-    private func ReleaseSharedPicoHostTemplate(picoHostImgVmo uint64, picoHostImgBytes uint64) void {
+    public func ReleaseSharedPicoHostTemplate(picoHostImgVmo uint64, picoHostImgBytes uint64) void {
         var i int32 = 0
         while i < _sharedCount {
             if _sharedVmos[i] != 0UL {
@@ -896,7 +896,7 @@ public shared class ShellPicoPipeline {
     /// @param winZOrder Compositor Z-order priority.
     /// @param title0 First 8-byte ASCII window title chunk.
     /// @param title1 Second 8-byte ASCII window title chunk.
-    private func InitControlVmo(
+    public func InitControlVmo(
         ctrlBase uint64,
         guestKind uint64,
         tscHz uint64,
@@ -933,7 +933,7 @@ public shared class ShellPicoPipeline {
     /// @param outBootEp Receives the parent end of the sandbox bootstrap/control channel.
     /// @param outBootRing Receives the backing ring VMO of the bootstrap channel.
     /// @returns True when the sandbox launched and received all 8 bootstrap capabilities cleanly.
-    private func LaunchSharedPicoSandbox(
+    public func LaunchSharedPicoSandbox(
         ctx ShellContext,
         launchTag uint64,
         ctrlVmo uint64,
@@ -1152,7 +1152,7 @@ public shared class ShellPicoPipeline {
     /// @param bootEp Parent bootstrap channel endpoint handle.
     /// @param childThread Sandbox main thread capability handle.
     /// @returns True when control status reached 1 (presented).
-    private func WaitForControlStatus(ctrlBase uint64, bootEp uint64, childThread uint64) bool {
+    public func WaitForControlStatus(ctrlBase uint64, bootEp uint64, childThread uint64) bool {
         while true {
             SipAbi.MemoryFence()
             let st = SipAbi.ReadU64(ctrlBase + PicoLauncherProtocol.OffStatus)
@@ -1177,11 +1177,12 @@ public shared class ShellPicoPipeline {
         return false
     }
 
-    /// Connects briefly to UI.COMP while both foreign windows are active and verifies activeWindowCount == 2 and non-zero frame digest.
+    /// Connects briefly to UI.COMP while foreign windows are active and verifies activeWindowCount == <paramref name="expectedWindows"/> and non-zero frame digest.
     /// @param ctx Active shell execution context.
-    /// @param outFrameHash Receives CompositorScene.LastFrameHash for the live two-window foreign desktop.
-    /// @returns True when UI.COMP reported 2 active windows and a valid non-zero frame hash.
-    private func QueryCompositorForeignFrame(ctx ShellContext, out outFrameHash uint64) bool {
+    /// @param expectedWindows Expected live compositor window count.
+    /// @param outFrameHash Receives CompositorScene.LastFrameHash for the live foreign desktop.
+    /// @returns True when UI.COMP reported the expected active windows and a valid non-zero frame hash.
+    public func QueryCompositorForeignFrame(ctx ShellContext, expectedWindows uint64, out outFrameHash uint64) bool {
         outFrameHash = 0UL
         var compEp uint64 = 0UL
         var compRing uint64 = 0UL
@@ -1220,7 +1221,7 @@ public shared class ShellPicoPipeline {
         let _ = SipAbi.CapRevoke(compEp, 0UL)
         let _ = SipAbi.VmoUnmap(0UL, compRing, CompQueryRingBase, 0UL, 4096UL)
         let _ = SipAbi.CapRevoke(compRing, 1UL)
-        if st != SipServiceProtocol.RpcOk || r0 != 2UL || r2 == 0UL {
+        if st != SipServiceProtocol.RpcOk || r0 != expectedWindows || r2 == 0UL {
             return false
         }
         outFrameHash = r2
@@ -1305,7 +1306,7 @@ public shared class ShellPicoPipeline {
     /// @param bootEp Parent bootstrap channel endpoint, or 0.
     /// @param bootRing Bootstrap channel backing ring VMO, or 0.
     /// @param privVmos Array of per-sandbox private writable section VMOs to destroy.
-    private func TeardownSandbox(task uint64, thread uint64, bootEp uint64, bootRing uint64, privVmos[]uint64) void {
+    public func TeardownSandbox(task uint64, thread uint64, bootEp uint64, bootRing uint64, privVmos[]uint64) void {
         if thread != 0UL {
             let _ = SipAbi.CapRevoke(thread, 0UL)
         }

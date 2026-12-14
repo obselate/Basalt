@@ -1162,7 +1162,7 @@ public shared class PicoVulkanBridge {
         let fnTable = if sysvAbi {
             GetSysvVulkanTableAddr()
         } else {
-            Win64ModuleProjector.GetWinExportTableAddr() + (21UL * 8UL)
+            Win64ModuleProjector.GetWinExportTableAddr() + (44UL * 8UL)
         }
         let nameTable = GetSysvVulkanNameTableAddr()
         let count uint64 = if sysvAbi {

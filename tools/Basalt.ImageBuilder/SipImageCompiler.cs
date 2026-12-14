@@ -6,7 +6,7 @@ namespace Basalt.ImageBuilder
     /// <summary>Compiles Ring-3 G# NativeAOT SIP projects and unmodified Stage 4 ELF64/PE32+ guest binaries deterministically.</summary>
     internal static class SipImageCompiler
     {
-        /// <summary>Builds ZeroCore facades, SIP runtime, SUPERVISOR.EXE, RINGBENCH.EXE, PICOHOST.EXE, NVME.EXE, FS.EXE, SHELL.EXE, GPUDRV.EXE, COMP.EXE, ABIFUZZ.EXE, CHAOS.EXE, ABICLIENT.EXE, WAVE3A.EXE, GUESTELF.ELF, GUESTPE.EXE, APPELF.ELF, and APPPE.EXE.</summary>
+        /// <summary>Builds ZeroCore facades, SIP runtime, all G# SIPs, Stage 4 guests, Wave 3D apps, and Wave 4A C and Rust applications.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="ilcPath">Resolved path to the ilc 11.0.0 compiler executable.</param>
         /// <param name="objDir">Intermediate native object output directory.</param>
@@ -26,6 +26,10 @@ namespace Basalt.ImageBuilder
         /// <param name="guestPeOut">Destination PE32+ path for GUESTPE.EXE.</param>
         /// <param name="appElfOut">Destination static ELF64 path for Wave 3D APPELF.ELF.</param>
         /// <param name="appPeOut">Destination PE32+ path for Wave 3D APPPE.EXE.</param>
+        /// <param name="appRustOut">Destination static-PIE ELF64 path for Wave 4A APPRUST.ELF.</param>
+        /// <param name="appCElfOut">Destination static-PIE ELF64 path for Wave 4A APPCELF.ELF.</param>
+        /// <param name="appCWinOut">Destination PE32+ path for Wave 4A APPCWIN.EXE.</param>
+        /// <param name="sceneDllOut">Destination PE32+ DLL path for Wave 4A SCENEDLL.DLL.</param>
         /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
         /// <param name="runProcess">Process runner callback.</param>
         internal static void BuildAllSips(
@@ -48,6 +52,10 @@ namespace Basalt.ImageBuilder
             string guestPeOut,
             string appElfOut,
             string appPeOut,
+            string appRustOut,
+            string appCElfOut,
+            string appCWinOut,
+            string sceneDllOut,
             bool noIncremental,
             Action<string, string[], string> runProcess)
         {
@@ -367,6 +375,7 @@ namespace Basalt.ImageBuilder
 
             BuildGuestBinaries(repoRoot, objDir, guestElfOut, guestPeOut, runProcess);
             BuildWave3DForeignApps(repoRoot, objDir, appElfOut, appPeOut, runProcess);
+            BuildWave4AOffTheShelfApps(repoRoot, objDir, appRustOut, appCElfOut, appCWinOut, sceneDllOut, runProcess);
         }
 
         /// <summary>Assembles and links unmodified static Linux ELF64 and Windows PE32+ Stage 4 guest test binaries.</summary>
@@ -507,6 +516,171 @@ namespace Basalt.ImageBuilder
                 $"/out:{appPeOut}",
                 "/subsystem:windows",
                 "/entry:WinAppMain",
+                "/nodefaultlib",
+                "/base:0x140000000",
+                "/Brepro",
+                "/WX"
+            ], repoRoot);
+        }
+
+        /// <summary>Compiles and deterministically links Wave 4A off-the-shelf compiler-emitted C and Rust applications and relocated Win64 DLL.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="objDir">Intermediate object, archive, and import-library directory.</param>
+        /// <param name="appRustOut">Destination static-PIE ELF64 path for APPRUST.ELF.</param>
+        /// <param name="appCElfOut">Destination static-PIE ELF64 path for APPCELF.ELF.</param>
+        /// <param name="appCWinOut">Destination PE32+ path for APPCWIN.EXE.</param>
+        /// <param name="sceneDllOut">Destination PE32+ DLL path for SCENEDLL.DLL.</param>
+        /// <param name="runProcess">Process runner callback.</param>
+        private static void BuildWave4AOffTheShelfApps(
+            string repoRoot,
+            string objDir,
+            string appRustOut,
+            string appCElfOut,
+            string appCWinOut,
+            string sceneDllOut,
+            Action<string, string[], string> runProcess)
+        {
+            string[] outPaths = [appRustOut, appCElfOut, appCWinOut, sceneDllOut];
+            foreach (string p in outPaths)
+            {
+                string? d = Path.GetDirectoryName(p);
+                if (!string.IsNullOrEmpty(d))
+                {
+                    Directory.CreateDirectory(d);
+                }
+            }
+
+            string guestsDir = Path.Combine(repoRoot, "user", "Guests");
+
+            string vkIcdObj = Path.Combine(objDir, "basalt_vk_icd.o");
+            string wlIcdObj = Path.Combine(objDir, "basalt_wl_icd.o");
+            string libVulkanA = Path.Combine(objDir, "libvulkan.a");
+            string libWaylandA = Path.Combine(objDir, "libwayland-client.a");
+
+            runProcess("clang", [
+                "--target=x86_64-unknown-linux-gnu",
+                "-Oz",
+                "-Werror",
+                "-Wall",
+                "-Wextra",
+                "-fPIC",
+                "-c", Path.Combine(guestsDir, "basalt_vk_icd.c"),
+                "-o", vkIcdObj
+            ], repoRoot);
+            runProcess("clang", [
+                "--target=x86_64-unknown-linux-gnu",
+                "-Oz",
+                "-Werror",
+                "-Wall",
+                "-Wextra",
+                "-fPIC",
+                "-c", Path.Combine(guestsDir, "basalt_wl_icd.c"),
+                "-o", wlIcdObj
+            ], repoRoot);
+
+            if (File.Exists(libVulkanA))
+            {
+                File.Delete(libVulkanA);
+            }
+            if (File.Exists(libWaylandA))
+            {
+                File.Delete(libWaylandA);
+            }
+            runProcess("llvm-ar", ["rcsD", libVulkanA, vkIcdObj], repoRoot);
+            runProcess("llvm-ar", ["rcsD", libWaylandA, wlIcdObj], repoRoot);
+
+            runProcess("rustc", [
+                "-D", "warnings",
+                "--edition", "2021",
+                "-C", "opt-level=z",
+                "-C", "panic=abort",
+                "-C", "strip=symbols",
+                "-C", "target-feature=+crt-static",
+                "-C", "link-arg=-fuse-ld=lld",
+                "-C", "link-arg=-Wl,--build-id=none",
+                "-L", $"native={objDir}",
+                Path.Combine(guestsDir, "app_linux_rust.rs"),
+                "-o", appRustOut
+            ], repoRoot);
+
+            runProcess("clang", [
+                "--target=x86_64-unknown-linux-gnu",
+                "-Oz",
+                "-Werror",
+                "-Wall",
+                "-Wextra",
+                "-static-pie",
+                "-fuse-ld=lld",
+                "-Wl,--build-id=none",
+                "-Wl,--strip-all",
+                Path.Combine(guestsDir, "app_linux_c.c"),
+                $"-L{objDir}",
+                "-lvulkan",
+                "-lwayland-client",
+                "-lpthread",
+                "-o", appCElfOut
+            ], repoRoot);
+
+            string ntdllLib = Path.Combine(objDir, "win64_ntdll.lib");
+            string kbLib = Path.Combine(objDir, "win64_kernelbase.lib");
+            string user32Lib = Path.Combine(objDir, "win64_user32.lib");
+            string vkLib = Path.Combine(objDir, "win64_vulkan1.lib");
+            string ucrtLib = Path.Combine(objDir, "win64_ucrtbase.lib");
+            string sceneLib = Path.Combine(objDir, "win64_scenedll.lib");
+
+            BuildImportLibFromDef(Path.Combine(guestsDir, "win64_ucrtbase.def"), ucrtLib, repoRoot, runProcess);
+            BuildImportLibFromDef(Path.Combine(guestsDir, "win64_scenedll.def"), sceneLib, repoRoot, runProcess);
+
+            string sceneObj = Path.Combine(objDir, "win64_scenedll.obj");
+            runProcess("clang", [
+                "--target=x86_64-pc-windows-msvc",
+                "-Oz",
+                "-Werror",
+                "-Wall",
+                "-Wextra",
+                "-fno-stack-protector",
+                "-mno-stack-arg-probe",
+                "-fno-builtin",
+                "-c", Path.Combine(guestsDir, "win64_scenedll.c"),
+                "-o", sceneObj
+            ], repoRoot);
+            runProcess("lld-link", [
+                sceneObj,
+                ucrtLib,
+                "/dll",
+                "/noimplib",
+                $"/out:{sceneDllOut}",
+                "/entry:_DllMainCRTStartup",
+                "/nodefaultlib",
+                "/base:0x180000000",
+                "/Brepro",
+                "/WX"
+            ], repoRoot);
+
+            string appCWinObj = Path.Combine(objDir, "app_win64_c.obj");
+            runProcess("clang", [
+                "--target=x86_64-pc-windows-msvc",
+                "-Oz",
+                "-Werror",
+                "-Wall",
+                "-Wextra",
+                "-fno-stack-protector",
+                "-mno-stack-arg-probe",
+                "-fno-builtin",
+                "-c", Path.Combine(guestsDir, "app_win64_c.c"),
+                "-o", appCWinObj
+            ], repoRoot);
+            runProcess("lld-link", [
+                appCWinObj,
+                ntdllLib,
+                kbLib,
+                user32Lib,
+                vkLib,
+                ucrtLib,
+                sceneLib,
+                $"/out:{appCWinOut}",
+                "/subsystem:windows",
+                "/entry:WinMainCRTStartup",
                 "/nodefaultlib",
                 "/base:0x140000000",
                 "/Brepro",

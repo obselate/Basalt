@@ -17,14 +17,20 @@ public shared class PicoSyncTable {
     /// Virtual base address for per-thread 4 KiB Windows TEB VMOs (slot 0 matches ElfPeGuestLoader.GuestTebBase).
     public const GuestTebArrayBase uint64 = 0x0000006000100000UL
 
-    /// Virtual base address for per-thread 64 KiB guard-paged Windows worker stack regions (16 KiB mapped at +0x1000).
+    /// Virtual base address for per-thread 128 KiB guard-paged Windows worker stack regions (64 KiB mapped at +0x1000).
     public const WinWorkerStackArrayBase uint64 = 0x0000006000200000UL
 
-    /// Byte stride between adjacent guard-paged thread stack regions (64 KiB).
+    /// Byte stride between adjacent guard-paged handler stack regions (64 KiB).
     private const StackSlotStride uint64 = 0x10000UL
 
-    /// Byte size of each mapped handler or Win64 worker stack VMO (16 KiB).
+    /// Byte stride between adjacent guard-paged Windows worker stack regions (128 KiB).
+    private const WinStackSlotStride uint64 = 0x20000UL
+
+    /// Byte size of each mapped handler stack VMO (16 KiB).
     private const StackBytes uint64 = 16384UL
+
+    /// Byte size of each mapped Windows worker stack VMO (64 KiB).
+    private const WinWorkerStackBytes uint64 = 65536UL
 
     /// Cumulative count of worker threads spawned via Linux clone or Windows CreateThread.
     public var SpawnedWorkerCount uint64 = 0UL
@@ -76,6 +82,18 @@ public shared class PicoSyncTable {
 
     /// Per-slot active wait address for futex and WaitOnAddress, or 0 when not waiting.
     private var _waitAddr[]uint64 = [8]uint64{}
+
+    /// Per-slot active futex bitset mask for FUTEX_WAIT_BITSET and FUTEX_WAKE_BITSET.
+    private var _waitMask[]uint32 = [8]uint32{}
+
+    /// Per-slot Linux sigaltstack ss_sp base pointers.
+    private var _altStackSp[]uint64 = [8]uint64{}
+
+    /// Per-slot Linux sigaltstack ss_flags values (SS_DISABLE=2 initially).
+    private var _altStackFlags[]uint32 = [8]uint32{}
+
+    /// Per-slot Linux sigaltstack ss_size byte lengths.
+    private var _altStackSize[]uint64 = [8]uint64{}
 
     /// Per-slot Linux CLONE_CHILD_CLEARTID address cleared and woken on thread exit.
     private var _clearTidAddr[]uint64 = [8]uint64{}
@@ -174,6 +192,10 @@ public shared class PicoSyncTable {
             _waitRecvEp[i] = 0UL
             _waitSendEp[i] = 0UL
             _waitAddr[i] = 0UL
+            _waitMask[i] = 0xFFFFFFFFU
+            _altStackSp[i] = 0UL
+            _altStackFlags[i] = 2U
+            _altStackSize[i] = 0UL
             _clearTidAddr[i] = 0UL
             _winStartAddr[i] = 0UL
             _winStartRsp[i] = 0UL
@@ -227,6 +249,48 @@ public shared class PicoSyncTable {
             return 1001U
         }
         return _slotTid[slot]
+    }
+
+    /// Updates the Linux clear-child-TID pointer for <paramref name="slot"/> (sys_set_tid_address) and returns the thread TID.
+    /// @param slot Zero-based calling Pico thread slot index.
+    /// @param tidPtr Guest address cleared and futex-woken on thread exit.
+    /// @returns Calling thread numeric TID.
+    public func SetSlotClearTid(slot int32, tidPtr uint64) uint32 {
+        if slot < 0 || slot >= MaxThreads {
+            return 1001U
+        }
+        _clearTidAddr[slot] = tidPtr
+        return _slotTid[slot]
+    }
+
+    /// Implements per-thread Linux sigaltstack (syscall 131) state queries and updates.
+    /// @param slot Zero-based calling Pico thread slot index.
+    /// @param ssPtr Optional new stack_t pointer (24 bytes), or 0.
+    /// @param oldSsPtr Optional previous stack_t output pointer (24 bytes), or 0.
+    /// @returns 0 on success, or -22 (-EINVAL) on invalid slot.
+    public func HandleSigAltStack(slot int32, ssPtr uint64, oldSsPtr uint64) int64 {
+        if slot < 0 || slot >= MaxThreads {
+            return -22L
+        }
+        if oldSsPtr >= 0x10000UL {
+            SipAbi.WriteU64(oldSsPtr + 0x00UL, _altStackSp[slot])
+            SipAbi.WriteU32(oldSsPtr + 0x08UL, _altStackFlags[slot])
+            SipAbi.WriteU32(oldSsPtr + 0x0CUL, 0U)
+            SipAbi.WriteU64(oldSsPtr + 0x10UL, _altStackSize[slot])
+        }
+        if ssPtr >= 0x10000UL {
+            let fl = SipAbi.ReadU32(ssPtr + 0x08UL)
+            if (fl & 2U) != 0U {
+                _altStackSp[slot] = 0UL
+                _altStackFlags[slot] = 2U
+                _altStackSize[slot] = 0UL
+            } else {
+                _altStackSp[slot] = SipAbi.ReadU64(ssPtr + 0x00UL)
+                _altStackFlags[slot] = 0U
+                _altStackSize[slot] = SipAbi.ReadU64(ssPtr + 0x10UL)
+            }
+        }
+        return 0L
     }
 
     /// Spawns a concurrent Linux ELF64 worker thread via Call 7 ThreadSpawn cloning parent GPRs with RAX=0.
@@ -288,8 +352,10 @@ public shared class PicoSyncTable {
         if (cloneFlags & 0x00100000UL) != 0UL && parentTidPtr != 0UL {
             SipAbi.WriteU32(parentTidPtr, tid)
         }
-        if (cloneFlags & 0x00200000UL) != 0UL && childTidPtr != 0UL {
+        if (cloneFlags & 0x01200000UL) != 0UL && childTidPtr != 0UL {
             SipAbi.WriteU32(childTidPtr, tid)
+        }
+        if (cloneFlags & 0x00200000UL) != 0UL && childTidPtr != 0UL {
             _clearTidAddr[slot] = childTidPtr
         } else {
             _clearTidAddr[slot] = 0UL
@@ -344,7 +410,7 @@ public shared class PicoSyncTable {
         }
 
         let tebAddr = GuestTebArrayBase + (uint64(slot) * 4096UL)
-        let stackBase = WinWorkerStackArrayBase + (uint64(slot) * StackSlotStride) + 4096UL
+        let stackBase = WinWorkerStackArrayBase + (uint64(slot) * WinStackSlotStride) + 4096UL
         var mapped uint64 = 0UL
         var tebVmo uint64 = 0UL
         var stkVmo uint64 = 0UL
@@ -357,12 +423,12 @@ public shared class PicoSyncTable {
             SipAbi.ProtReadWrite,
             out mapped
         ) != 0L ||
-            SipAbi.VmoCreate(StackBytes, out stkVmo) != 0L || SipAbi.VmoMap(
+            SipAbi.VmoCreate(WinWorkerStackBytes, out stkVmo) != 0L || SipAbi.VmoMap(
             0UL,
             stkVmo,
             stackBase,
             0UL,
-            StackBytes,
+            WinWorkerStackBytes,
             SipAbi.ProtReadWrite,
             out mapped
         ) != 0L {
@@ -371,7 +437,7 @@ public shared class PicoSyncTable {
                 let _ = SipAbi.CapRevoke(tebVmo, 1UL)
             }
             if stkVmo != 0UL {
-                let _ = SipAbi.VmoUnmap(0UL, stkVmo, stackBase, 0UL, StackBytes)
+                let _ = SipAbi.VmoUnmap(0UL, stkVmo, stackBase, 0UL, WinWorkerStackBytes)
                 let _ = SipAbi.CapRevoke(stkVmo, 1UL)
             }
             AcquireSpinLock(0x00UL)
@@ -383,7 +449,7 @@ public shared class PicoSyncTable {
         _slotTebVmo[slot] = tebVmo
         _slotWinStackVmo[slot] = stkVmo
 
-        let stackTop = stackBase + StackBytes
+        let stackTop = stackBase + WinWorkerStackBytes
         SipAbi.WriteU64(tebAddr + 0x08UL, stackTop)
         SipAbi.WriteU64(tebAddr + 0x10UL, stackBase)
         SipAbi.WriteU64(tebAddr + 0x30UL, tebAddr)
@@ -498,8 +564,32 @@ public shared class PicoSyncTable {
     /// @param expectedVal Expected value compared atomically under lock before blocking.
     /// @param valSize Comparison byte width (1, 2, 4, or 8).
     /// @returns 0 when woken or after wait, or -11 (-EAGAIN) if value already differed.
-    public func FutexWait(slot int32, uaddr uint64, expectedVal uint64, valSize uint64) int64 {
-        if slot < 0 || slot >= MaxThreads || uaddr < 0x10000UL {
+    public func FutexWait(slot int32, uaddr uint64, expectedVal uint64, valSize uint64) int64 -> FutexWaitEx(
+        slot,
+        uaddr,
+        expectedVal,
+        valSize,
+        0xFFFFFFFFU,
+        SipAbi.NoDeadline
+    )
+
+    /// Blocks <paramref name="slot"/> ticklessly on Call 9 WaitSetWait with bitset matching and an optional absolute TSC deadline.
+    /// @param slot Zero-based calling Pico thread slot index.
+    /// @param uaddr Guest virtual address monitored for changes.
+    /// @param expectedVal Expected value compared atomically under lock before blocking.
+    /// @param valSize Comparison byte width (1, 2, 4, or 8).
+    /// @param bitset Bitmask matched against FutexWakeBitset masks.
+    /// @param deadlineTsc Absolute TSC timeout deadline, or SipAbi.NoDeadline for infinite wait.
+    /// @returns 0 when woken, -11 (-EAGAIN) if value differed, or -110 (-ETIMEDOUT) on timeout.
+    public func FutexWaitEx(
+        slot int32,
+        uaddr uint64,
+        expectedVal uint64,
+        valSize uint64,
+        bitset uint32,
+        deadlineTsc uint64
+    ) int64 {
+        if slot < 0 || slot >= MaxThreads || uaddr < 0x10000UL || bitset == 0U {
             return -22L
         }
         AcquireSpinLock(0x04UL)
@@ -511,31 +601,44 @@ public shared class PicoSyncTable {
         var pollIdx uint64 = 0UL
         let _ = SipAbi.WaitSetWait(0UL, _waitRecvEp[slot], 1UL, SipAbi.WaitAny, 0UL, out pollIdx)
         _waitAddr[slot] = uaddr
+        _waitMask[slot] = bitset
         ReleaseSpinLock(0x04UL)
 
         var waitIdx uint64 = 0UL
-        let _ = SipAbi.WaitSetWait(0UL, _waitRecvEp[slot], 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+        let wSt = SipAbi.WaitSetWait(0UL, _waitRecvEp[slot], 1UL, SipAbi.WaitAny, deadlineTsc, out waitIdx)
 
         AcquireSpinLock(0x04UL)
         _waitAddr[slot] = 0UL
+        _waitMask[slot] = 0xFFFFFFFFU
         ReleaseSpinLock(0x04UL)
+        if wSt == -11L {
+            return -110L
+        }
         return 0L
     }
 
-    /// Wakes up to <paramref name="maxWake"/> threads currently blocked on <paramref name="uaddr"/>.
+    /// Wakes up to <paramref name="maxWake"/> threads currently blocked on <paramref name="uaddr"/> matching all bits.
     /// @param uaddr Guest virtual address being signaled.
     /// @param maxWake Maximum number of waiters to wake.
     /// @returns Number of woken waiter threads.
-    public func FutexWake(uaddr uint64, maxWake uint32) uint64 {
-        if uaddr < 0x10000UL || maxWake == 0U {
+    public func FutexWake(uaddr uint64, maxWake uint32) uint64 -> FutexWakeBitset(uaddr, maxWake, 0xFFFFFFFFU)
+
+    /// Wakes up to <paramref name="maxWake"/> threads blocked on <paramref name="uaddr"/> whose wait bitset overlaps <paramref name="bitset"/>.
+    /// @param uaddr Guest virtual address being signaled.
+    /// @param maxWake Maximum number of waiters to wake.
+    /// @param bitset Bitmask compared against waiter masks.
+    /// @returns Number of woken waiter threads.
+    public func FutexWakeBitset(uaddr uint64, maxWake uint32, bitset uint32) uint64 {
+        if uaddr < 0x10000UL || maxWake == 0U || bitset == 0U {
             return 0UL
         }
         var woken uint64 = 0UL
         AcquireSpinLock(0x04UL)
         var i int32 = 0
         while i < MaxThreads && woken < uint64(maxWake) {
-            if _waitAddr[i] == uaddr && _waitSendEp[i] != 0UL {
+            if _waitAddr[i] == uaddr && (_waitMask[i] & bitset) != 0U && _waitSendEp[i] != 0UL {
                 _waitAddr[i] = 0UL
+                _waitMask[i] = 0xFFFFFFFFU
                 let _ = SipAbi.RingSignal(_waitSendEp[i])
                 woken = woken + 1UL
             }
@@ -543,6 +646,18 @@ public shared class PicoSyncTable {
         }
         ReleaseSpinLock(0x04UL)
         return woken
+    }
+
+    /// Suspends the calling thread ticklessly until <paramref name="deadlineTsc"/> via Call 9 WaitSetWait.
+    /// @param slot Zero-based calling Pico thread slot index.
+    /// @param deadlineTsc Absolute hardware TSC deadline.
+    public func SleepUntilTsc(slot int32, deadlineTsc uint64) void {
+        if slot < 0 || slot >= MaxThreads || _waitRecvEp[slot] == 0UL {
+            return
+        }
+        var pollIdx uint64 = 0UL
+        let _ = SipAbi.WaitSetWait(0UL, _waitRecvEp[slot], 1UL, SipAbi.WaitAny, 0UL, out pollIdx)
+        let _ = SipAbi.WaitSetWait(0UL, _waitRecvEp[slot], 1UL, SipAbi.WaitAny, deadlineTsc, out pollIdx)
     }
 
     /// Sums reflected SYSCALL trap counts recorded across all active and completed Pico thread slots.
@@ -588,8 +703,8 @@ public shared class PicoSyncTable {
                 _waitRingVmo[i] = 0UL
             }
             if _slotWinStackVmo[i] != 0UL {
-                let stackBase = WinWorkerStackArrayBase + (uint64(i) * StackSlotStride) + 4096UL
-                let _ = SipAbi.VmoUnmap(0UL, _slotWinStackVmo[i], stackBase, 0UL, StackBytes)
+                let stackBase = WinWorkerStackArrayBase + (uint64(i) * WinStackSlotStride) + 4096UL
+                let _ = SipAbi.VmoUnmap(0UL, _slotWinStackVmo[i], stackBase, 0UL, WinWorkerStackBytes)
                 let _ = SipAbi.CapRevoke(_slotWinStackVmo[i], 1UL)
                 _slotWinStackVmo[i] = 0UL
             }

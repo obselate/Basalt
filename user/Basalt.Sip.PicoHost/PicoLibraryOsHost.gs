@@ -2,24 +2,24 @@ package Basalt.Sip.PicoHost
 
 import Basalt.Sip.Common
 
-/// Ring-3 Drawbridge Library-OS host orchestrating Wave 3D multi-threaded Linux ELF64 and Windows PE32+ foreign workloads.
+/// Ring-3 Drawbridge Library-OS host orchestrating multi-threaded Linux ELF64 (static-PIE C and Rust std) and Windows PE32+ (EXE and user DLL) workloads.
 public shared class PicoLibraryOsHost {
     /// Virtual base address for the 4 KiB launcher control VMO.
     private const CtrlRingBase uint64 = 0x0000007001000000UL
 
-    /// Virtual base address for the read-only raw foreign guest image VMO mapped from BasaltFS v1.
-    private const RawGuestImageBase uint64 = 0x0000007005000000UL
+    /// Virtual base address for the read-only raw foreign guest image VMO mapped from BasaltFS v1 (disjoint from 32 MiB OpenFileMapBase).
+    private const RawGuestImageBase uint64 = 0x0000007008000000UL
 
-    /// Maximum concurrently tracked dynamic guest memory mappings (mmap, brk, VirtualAlloc).
-    private const MaxTrackedMaps int32 = 32
+    /// Maximum supported foreign executable size in bytes (4 MiB).
+    private const MaxGuestImageBytes uint64 = 4194304UL
 
-    /// True while a Wave 3D bootstrap Pico-process session is active.
+    /// True while a Wave 3D/4A bootstrap Pico-process session is active.
     public var IsWave3DActive bool = false
 
     /// Calibrated platform TSC frequency in Hz supplied by the launcher control VMO.
     public var PlatformTscHz uint64 = 1000000000UL
 
-    /// Active bootstrap/control channel endpoint handle shared with ShellPicoPipeline.
+    /// Active bootstrap/control channel endpoint handle shared with the launcher.
     private var _bootEp uint64 = 0UL
 
     /// Mapped 4 KiB launcher control VMO handle.
@@ -34,28 +34,13 @@ public shared class PicoLibraryOsHost {
     /// Active guest personality (1=Linux ELF64, 2=Win64 PE32+).
     private var _guestKind uint64 = 0UL
 
-    /// Next 4 KiB-aligned virtual base address for dynamic guest allocations.
-    private var _allocCursor uint64 = 0x0000005000000000UL
-
     /// Current Linux sys_brk program break address.
     private var _brkCurrent uint64 = 0x0000003000000000UL
 
     /// Highest mapped Linux sys_brk page boundary.
     private var _brkMappedEnd uint64 = 0x0000003000000000UL
 
-    /// Tracked guest dynamic mapping base virtual addresses.
-    private var _mapAddr[]uint64 = [32]uint64{}
-
-    /// Tracked guest dynamic mapping byte lengths.
-    private var _mapBytes[]uint64 = [32]uint64{}
-
-    /// Tracked guest dynamic mapping VMO handles.
-    private var _mapVmo[]uint64 = [32]uint64{}
-
-    /// Tracked guest dynamic mapping ownership flags (1=owned anonymous VMO, 0=borrowed VFS RO VMO).
-    private var _mapOwned[]uint32 = [32]uint32{}
-
-    /// Runs a full Drawbridge Wave 3D foreign application sandbox bootstrapped via <paramref name="bootEp"/>.
+    /// Runs a full Drawbridge foreign application sandbox bootstrapped via <paramref name="bootEp"/>.
     /// @param bootEp Child-local bootstrap channel endpoint moved into slot 0 at TaskCreate.
     public func RunFromBootstrap(bootEp uint64) void {
         IsWave3DActive = true
@@ -63,18 +48,9 @@ public shared class PicoLibraryOsHost {
         _ctrlVmo = 0UL
         _rawGuestVmo = 0UL
         _rawGuestMapBytes = 0UL
-        _allocCursor = PicoHostProgram.GuestAllocStart
         _brkCurrent = PicoHostProgram.GuestBrkStart
         _brkMappedEnd = PicoHostProgram.GuestBrkStart
-
-        var i int32 = 0
-        while i < MaxTrackedMaps {
-            _mapAddr[i] = 0UL
-            _mapBytes[i] = 0UL
-            _mapVmo[i] = 0UL
-            _mapOwned[i] = 0U
-            i = i + 1
-        }
+        PicoVmSpace.Reset()
 
         var ctrlVmo uint64 = 0UL
         var guestImgVmo uint64 = 0UL
@@ -132,7 +108,7 @@ public shared class PicoLibraryOsHost {
         let title0 = SipAbi.ReadU64(CtrlRingBase + PicoLauncherProtocol.OffTitle0)
         let title1 = SipAbi.ReadU64(CtrlRingBase + PicoLauncherProtocol.OffTitle1)
 
-        if guestImageBytes < 64UL || guestImageBytes > 1048576UL {
+        if guestImageBytes < 64UL || guestImageBytes > MaxGuestImageBytes {
             FailAndExit(0xDEAD3D04UL)
             return
         }
@@ -233,6 +209,7 @@ public shared class PicoLibraryOsHost {
             Win64ModuleProjector.AttachToPeb(pebAddr, loadedBase)
             PicoSyncTable.SharedPebAddr = pebAddr
             SipAbi.WriteU64(mainTf + 0xC8UL, tebBase)
+            Win64ModuleProjector.RunPendingDllMains(mainTf, guestRsp)
             let _ = PicoHostProgram.EnterGuest(entryRip, guestRsp, mainTf)
         } else {
             FailAndExit(0xDEAD3D0AUL)
@@ -243,7 +220,7 @@ public shared class PicoLibraryOsHost {
         ShutdownAll(2UL)
     }
 
-    /// Dispatches a reflected SYSCALL trap during Wave 3D execution across all main and worker threads.
+    /// Dispatches a reflected SYSCALL trap during Wave 3D/4A execution across all main and worker threads.
     /// @param tfAddr Active thread PicoTrapFrame virtual base address.
     /// @param sysno Trapped guest RAX value.
     /// @returns Zero to resume guest execution, or 1 to unwind cleanly out of the calling guest thread.
@@ -258,13 +235,23 @@ public shared class PicoLibraryOsHost {
     /// @param bufAddr Readable guest source buffer address.
     /// @param byteCount Number of bytes written to stdout.
     public func OnStdoutWrite(bufAddr uint64, byteCount uint64) void {
-        if byteCount >= 16UL && bufAddr >= 0x10000UL {
-            PicoHostProgram.DigestLo = SipAbi.ReadU64(bufAddr)
-            PicoHostProgram.DigestHi = SipAbi.ReadU64(bufAddr + 8UL)
-            WriteControlMetrics(1UL)
-            if _bootEp != 0UL {
-                let _ = SipAbi.RingSignal(_bootEp)
-            }
+        if byteCount < 16UL || bufAddr < 0x10000UL {
+            return
+        }
+        let lo = SipAbi.ReadU64(bufAddr)
+        let isKnownTag = lo == PicoLauncherProtocol.TagLinuxVk ||
+            lo == PicoLauncherProtocol.TagWin64Vk ||
+            lo == PicoLauncherProtocol.TagRustStd ||
+            lo == PicoLauncherProtocol.TagClangC ||
+            lo == PicoLauncherProtocol.TagWin64C
+        if !isKnownTag && (PicoHostProgram.DigestLo != 0UL || PicoVulkanBridge.PresentedFrames == 0UL) {
+            return
+        }
+        PicoHostProgram.DigestLo = lo
+        PicoHostProgram.DigestHi = SipAbi.ReadU64(bufAddr + 8UL)
+        WriteControlMetrics(1UL)
+        if _bootEp != 0UL {
+            let _ = SipAbi.RingSignal(_bootEp)
         }
     }
 
@@ -287,68 +274,7 @@ public shared class PicoLibraryOsHost {
         return 1UL
     }
 
-    /// Allocates and tracks a page-rounded anonymous guest VMO mapped with strict W^X protection.
-    /// @param byteLength Requested byte size (rounded up to 4 KiB).
-    /// @param mapProt Basalt MapProt protection flags (ProtRead or ProtReadWrite).
-    /// @returns Mapped Ring-3 virtual base address, or 0 on failure.
-    public func AllocTrackedAnonymousVmo(byteLength uint64, mapProt uint64) uint64 {
-        let aligned = (byteLength + 4095UL) & ElfPeGuestLoader.PageMask
-        if aligned == 0UL || aligned > 16777216UL {
-            return 0UL
-        }
-        PicoSyncTable.AcquireSpinLock(0x10UL)
-        let slot = FindFreeMapSlotLocked()
-        if slot < 0 {
-            PicoSyncTable.ReleaseSpinLock(0x10UL)
-            return 0UL
-        }
-        var vmo uint64 = 0UL
-        if SipAbi.VmoCreate(aligned, out vmo) != 0L {
-            PicoSyncTable.ReleaseSpinLock(0x10UL)
-            return 0UL
-        }
-        let target = _allocCursor
-        var mapped uint64 = 0UL
-        if SipAbi.VmoMap(0UL, vmo, target, 0UL, aligned, mapProt, out mapped) != 0L {
-            let _ = SipAbi.CapRevoke(vmo, 1UL)
-            PicoSyncTable.ReleaseSpinLock(0x10UL)
-            return 0UL
-        }
-        _allocCursor = _allocCursor + aligned + 4096UL
-        _mapAddr[slot] = mapped
-        _mapBytes[slot] = aligned
-        _mapVmo[slot] = vmo
-        _mapOwned[slot] = 1U
-        PicoSyncTable.ReleaseSpinLock(0x10UL)
-        return mapped
-    }
-
-    /// Unmaps and (when owned) revokes a tracked guest virtual mapping starting at <paramref name="baseAddr"/>.
-    /// @param baseAddr Virtual base address previously returned by AllocTrackedAnonymousVmo or file-backed mmap.
-    /// @returns True when a matching tracked mapping was found and released.
-    public func FreeTrackedVmo(baseAddr uint64) bool {
-        PicoSyncTable.AcquireSpinLock(0x10UL)
-        var i int32 = 0
-        while i < MaxTrackedMaps {
-            if _mapAddr[i] == baseAddr && _mapVmo[i] != 0UL {
-                let _ = SipAbi.VmoUnmap(0UL, _mapVmo[i], _mapAddr[i], 0UL, _mapBytes[i])
-                if _mapOwned[i] != 0U {
-                    let _ = SipAbi.CapRevoke(_mapVmo[i], 1UL)
-                }
-                _mapAddr[i] = 0UL
-                _mapBytes[i] = 0UL
-                _mapVmo[i] = 0UL
-                _mapOwned[i] = 0U
-                PicoSyncTable.ReleaseSpinLock(0x10UL)
-                return true
-            }
-            i = i + 1
-        }
-        PicoSyncTable.ReleaseSpinLock(0x10UL)
-        return false
-    }
-
-    /// Services the full Wave 3D x86_64 Linux syscall surface (VFS, VM, TLS, clock, clone, futex, exit).
+    /// Services the full Linux x86_64 syscall surface required by off-the-shelf clang C and rustc std static-PIE binaries.
     /// @param tfAddr Calling thread PicoTrapFrame virtual base address.
     /// @param sysno Linux x86_64 syscall number from guest RAX.
     /// @returns Zero to resume guest execution, or 1 on thread or process exit.
@@ -361,12 +287,330 @@ public shared class PicoLibraryOsHost {
         let arg5 = SipAbi.ReadU64(tfAddr + 0x40UL)
         let slot = PicoSyncTable.SlotFromTrapFrame(tfAddr)
 
+        if sysno == 0UL {
+            if arg0 == 0UL {
+                SipAbi.WriteU64(tfAddr + 0x00UL, ReadStdinQuitGate(arg1, arg2))
+                return 0UL
+            }
+            if arg0 >= 3UL {
+                SipAbi.WriteU64(tfAddr + 0x00UL, uint64(PicoVfsClient.Read(int32(arg0 - 3UL), arg1, arg2)))
+                return 0UL
+            }
+            SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFF7UL)
+            return 0UL
+        }
+
+        if sysno == 1UL {
+            if arg0 == 1UL || arg0 == 2UL {
+                if arg0 == 1UL {
+                    OnStdoutWrite(arg1, arg2)
+                }
+                SipAbi.WriteU64(tfAddr + 0x00UL, arg2)
+                return 0UL
+            }
+            if arg0 >= 3UL {
+                SipAbi.WriteU64(tfAddr + 0x00UL, uint64(PicoVfsClient.Write(int32(arg0 - 3UL), arg1, arg2)))
+                return 0UL
+            }
+            SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFF7UL)
+            return 0UL
+        }
+
+        if sysno == 2UL {
+            var vfsSlot int32 = -1
+            let st = PicoVfsClient.Open(arg0, arg1, false, out vfsSlot)
+            SipAbi.WriteU64(
+                tfAddr + 0x00UL,
+                if st < 0L {
+                    uint64(st)
+                } else {
+                    uint64(vfsSlot + 3)
+                }
+            )
+            return 0UL
+        }
+
+        if sysno == 3UL {
+            if arg0 >= 3UL && PicoVfsClient.Close(int32(arg0 - 3UL)) {
+                SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
+            } else {
+                SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFF7UL)
+            }
+            return 0UL
+        }
+
+        if sysno == 4UL || sysno == 6UL {
+            var k uint32 = 0U
+            var ino uint64 = 0UL
+            var sz uint64 = 0UL
+            let st = PicoVfsClient.StatPath(arg0, out k, out ino, out sz)
+            if st == 0L && arg1 >= 0x10000UL {
+                WriteLinuxStatStruct(arg1, k, ino, sz)
+                SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
+            } else {
+                SipAbi.WriteU64(tfAddr + 0x00UL, uint64(st))
+            }
+            return 0UL
+        }
+
+        if sysno == 5UL {
+            if arg1 < 0x10000UL {
+                SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFF2UL)
+                return 0UL
+            }
+            if arg0 <= 2UL {
+                WriteLinuxStatStruct(arg1, PicoVfsClient.FdKindDevNull, arg0 + 1UL, 0UL)
+                SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
+                return 0UL
+            }
+            var k uint32 = 0U
+            var ino uint64 = 0UL
+            var sz uint64 = 0UL
+            if PicoVfsClient.TryStatSlot(int32(arg0 - 3UL), out k, out ino, out sz) {
+                WriteLinuxStatStruct(arg1, k, ino, sz)
+                SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
+                return 0UL
+            }
+            SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFF7UL)
+            return 0UL
+        }
+
+        if sysno == 7UL || sysno == 271UL {
+            if arg0 >= 0x10000UL && arg1 <= 64UL {
+                var idx uint64 = 0UL
+                while idx < arg1 {
+                    let ent = arg0 + (idx * 8UL)
+                    SipAbi.WriteU16(ent + 6UL, 0U)
+                    idx = idx + 1UL
+                }
+            }
+            SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
+            return 0UL
+        }
+
+        if sysno == 8UL {
+            if arg0 >= 3UL {
+                SipAbi.WriteU64(tfAddr + 0x00UL, uint64(PicoVfsClient.Seek(int32(arg0 - 3UL), int64(arg1), arg2)))
+                return 0UL
+            }
+            SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFF7UL)
+            return 0UL
+        }
+
+        if sysno == 9UL {
+            SipAbi.WriteU64(tfAddr + 0x00UL, HandleLinuxMmap(arg0, arg1, arg2, arg3, arg4, arg5))
+            return 0UL
+        }
+
+        if sysno == 10UL {
+            SipAbi.WriteU64(tfAddr + 0x00UL, uint64(PicoVmSpace.ProtectRange(arg0, arg1, arg2)))
+            return 0UL
+        }
+
+        if sysno == 11UL {
+            SipAbi.WriteU64(tfAddr + 0x00UL, uint64(PicoVmSpace.UnmapRange(arg0, arg1)))
+            return 0UL
+        }
+
+        if sysno == 12UL {
+            SipAbi.WriteU64(tfAddr + 0x00UL, HandleLinuxBrk(arg0))
+            return 0UL
+        }
+
+        if sysno == 13UL {
+            if arg0 == 9UL || arg0 == 19UL {
+                SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFEAUL)
+                return 0UL
+            }
+            if arg2 >= 0x10000UL {
+                SipAbi.MemZero(arg2, 32UL)
+            }
+            SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
+            return 0UL
+        }
+
+        if sysno == 14UL {
+            if arg2 >= 0x10000UL {
+                let sz = if arg3 > 16UL {
+                    16UL
+                } else {
+                    arg3
+                }
+                SipAbi.MemZero(arg2, sz)
+            }
+            SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
+            return 0UL
+        }
+
+        if sysno == 16UL {
+            SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFE7UL)
+            return 0UL
+        }
+
+        if sysno == 17UL {
+            if arg0 >= 3UL {
+                SipAbi.WriteU64(tfAddr + 0x00UL, uint64(PicoVfsClient.PRead(int32(arg0 - 3UL), arg1, arg2, arg3)))
+                return 0UL
+            }
+            SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFF7UL)
+            return 0UL
+        }
+
+        if sysno == 18UL {
+            if arg0 >= 3UL {
+                SipAbi.WriteU64(tfAddr + 0x00UL, uint64(PicoVfsClient.PWrite(int32(arg0 - 3UL), arg1, arg2, arg3)))
+                return 0UL
+            }
+            SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFF7UL)
+            return 0UL
+        }
+
+        if sysno == 19UL || sysno == 20UL {
+            SipAbi.WriteU64(tfAddr + 0x00UL, uint64(HandleLinuxReadvWritev(sysno == 20UL, arg0, arg1, arg2)))
+            return 0UL
+        }
+
+        if sysno == 21UL {
+            var k uint32 = 0U
+            var ino uint64 = 0UL
+            var sz uint64 = 0UL
+            SipAbi.WriteU64(tfAddr + 0x00UL, uint64(PicoVfsClient.StatPath(arg0, out k, out ino, out sz)))
+            return 0UL
+        }
+
+        if sysno == 24UL {
+            let _ = SipAbi.ThreadYield()
+            SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
+            return 0UL
+        }
+
+        if sysno == 28UL {
+            if arg2 == 102UL {
+                SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFEAUL)
+            } else {
+                SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
+            }
+            return 0UL
+        }
+
+        if sysno == 35UL || sysno == 230UL {
+            let reqPtr = if sysno == 35UL {
+                arg0
+            } else {
+                arg2
+            }
+            if reqPtr >= 0x10000UL {
+                let sec = SipAbi.ReadU64(reqPtr + 0UL)
+                let nsec = SipAbi.ReadU64(reqPtr + 8UL)
+                let delta = (sec * PlatformTscHz) + ((nsec * PlatformTscHz) / 1000000000UL)
+                if delta > 0UL {
+                    PicoSyncTable.SleepUntilTsc(slot, PicoHostProgram.ReadTsc() + delta)
+                }
+            }
+            SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
+            return 0UL
+        }
+
         if sysno == 39UL {
             SipAbi.WriteU64(tfAddr + 0x00UL, 1001UL)
             return 0UL
         }
-        if sysno == 186UL {
-            SipAbi.WriteU64(tfAddr + 0x00UL, uint64(PicoSyncTable.GetSlotTid(slot)))
+
+        if sysno == 56UL {
+            SipAbi.WriteU64(tfAddr + 0x00UL, PicoSyncTable.SpawnLinuxCloneThread(tfAddr, arg1, arg2, arg3, arg4, arg0))
+            return 0UL
+        }
+
+        if sysno == 60UL {
+            if slot == 0 {
+                PicoHostProgram.GuestExitCode = arg0
+            }
+            return 1UL
+        }
+
+        if sysno == 63UL {
+            if arg0 >= 0x10000UL {
+                WriteLinuxUname(arg0)
+                SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
+            } else {
+                SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFF2UL)
+            }
+            return 0UL
+        }
+
+        if sysno == 72UL {
+            if arg1 == 1UL {
+                SipAbi.WriteU64(tfAddr + 0x00UL, 1UL)
+            } else if arg1 == 2UL || arg1 == 3UL || arg1 == 4UL {
+                SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
+            } else {
+                SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFEAUL)
+            }
+            return 0UL
+        }
+
+        if sysno == 74UL || sysno == 75UL {
+            if arg0 >= 3UL {
+                SipAbi.WriteU64(tfAddr + 0x00UL, uint64(PicoVfsClient.Flush(int32(arg0 - 3UL))))
+            } else {
+                SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
+            }
+            return 0UL
+        }
+
+        if sysno == 79UL {
+            if arg0 >= 0x10000UL && arg1 >= 2UL {
+                SipAbi.WriteU8(arg0 + 0UL, 0x2FU)
+                SipAbi.WriteU8(arg0 + 1UL, 0U)
+                SipAbi.WriteU64(tfAddr + 0x00UL, 2UL)
+            } else {
+                SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFDEUL)
+            }
+            return 0UL
+        }
+
+        if sysno == 87UL {
+            SipAbi.WriteU64(tfAddr + 0x00UL, uint64(PicoVfsClient.Unlink(arg0, false)))
+            return 0UL
+        }
+
+        if sysno == 89UL || sysno == 267UL {
+            let pAddr = if sysno == 89UL {
+                arg0
+            } else {
+                arg1
+            }
+            let bufAddr = if sysno == 89UL {
+                arg1
+            } else {
+                arg2
+            }
+            let bufLen = if sysno == 89UL {
+                arg2
+            } else {
+                arg3
+            }
+            if pAddr >= 0x10000UL && bufAddr >= 0x10000UL && MatchProcSelfExe(pAddr) && bufLen >= 8UL {
+                SipAbi.WriteU64(bufAddr, 0x7070612F6E69622FUL)
+                SipAbi.WriteU64(tfAddr + 0x00UL, 8UL)
+            } else {
+                SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFFEUL)
+            }
+            return 0UL
+        }
+
+        if sysno == 102UL || sysno == 104UL || sysno == 107UL || sysno == 108UL {
+            SipAbi.WriteU64(tfAddr + 0x00UL, 1000UL)
+            return 0UL
+        }
+
+        if sysno == 131UL {
+            SipAbi.WriteU64(tfAddr + 0x00UL, uint64(PicoSyncTable.HandleSigAltStack(slot, arg0, arg1)))
+            return 0UL
+        }
+
+        if sysno == 157UL {
+            SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
             return 0UL
         }
 
@@ -385,6 +629,46 @@ public shared class PicoLibraryOsHost {
             return 0UL
         }
 
+        if sysno == 186UL {
+            SipAbi.WriteU64(tfAddr + 0x00UL, uint64(PicoSyncTable.GetSlotTid(slot)))
+            return 0UL
+        }
+
+        if sysno == 202UL {
+            SipAbi.WriteU64(tfAddr + 0x00UL, HandleLinuxFutex(slot, arg0, arg1, arg2, arg3, arg5))
+            return 0UL
+        }
+
+        if sysno == 204UL {
+            if arg2 >= 0x10000UL && arg1 >= 8UL {
+                let clearLen = if arg1 > 128UL {
+                    128UL
+                } else {
+                    arg1
+                }
+                SipAbi.MemZero(arg2, clearLen)
+                SipAbi.WriteU64(arg2, 0x0FUL)
+                SipAbi.WriteU64(tfAddr + 0x00UL, 8UL)
+            } else {
+                SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFEAUL)
+            }
+            return 0UL
+        }
+
+        if sysno == 217UL {
+            if arg0 >= 3UL {
+                SipAbi.WriteU64(tfAddr + 0x00UL, uint64(PicoVfsClient.GetDents64(int32(arg0 - 3UL), arg1, arg2)))
+            } else {
+                SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFF7UL)
+            }
+            return 0UL
+        }
+
+        if sysno == 218UL {
+            SipAbi.WriteU64(tfAddr + 0x00UL, uint64(PicoSyncTable.SetSlotClearTid(slot, arg0)))
+            return 0UL
+        }
+
         if sysno == 228UL {
             if arg1 < 0x10000UL {
                 SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFF2UL)
@@ -400,224 +684,13 @@ public shared class PicoLibraryOsHost {
             return 0UL
         }
 
-        if sysno == 257UL {
-            var vfsSlot int32 = -1
-            let openSt = PicoVfsClient.OpenReadOnly(arg1, out vfsSlot)
-            if openSt < 0L {
-                SipAbi.WriteU64(tfAddr + 0x00UL, uint64(openSt))
-            } else {
-                SipAbi.WriteU64(tfAddr + 0x00UL, uint64(vfsSlot + 3))
+        if sysno == 229UL {
+            if arg1 >= 0x10000UL {
+                SipAbi.WriteU64(arg1 + 0x00UL, 0UL)
+                SipAbi.WriteU64(arg1 + 0x08UL, 1UL)
             }
+            SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
             return 0UL
-        }
-
-        if sysno == 0UL {
-            if arg0 == 0UL {
-                let n = ReadStdinQuitGate(arg1, arg2)
-                SipAbi.WriteU64(tfAddr + 0x00UL, n)
-                return 0UL
-            }
-            if arg0 >= 3UL {
-                let rd = PicoVfsClient.Read(int32(arg0 - 3UL), arg1, arg2)
-                SipAbi.WriteU64(tfAddr + 0x00UL, uint64(rd))
-                return 0UL
-            }
-            SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFF7UL)
-            return 0UL
-        }
-
-        if sysno == 17UL {
-            if arg0 >= 3UL {
-                let rd = PicoVfsClient.PRead(int32(arg0 - 3UL), arg1, arg2, arg3)
-                SipAbi.WriteU64(tfAddr + 0x00UL, uint64(rd))
-                return 0UL
-            }
-            SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFF7UL)
-            return 0UL
-        }
-
-        if sysno == 1UL {
-            if arg0 == 1UL {
-                OnStdoutWrite(arg1, arg2)
-            }
-            SipAbi.WriteU64(tfAddr + 0x00UL, arg2)
-            return 0UL
-        }
-
-        if sysno == 8UL {
-            if arg0 >= 3UL {
-                let pos = PicoVfsClient.Seek(int32(arg0 - 3UL), int64(arg1), arg2)
-                SipAbi.WriteU64(tfAddr + 0x00UL, uint64(pos))
-                return 0UL
-            }
-            SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFF7UL)
-            return 0UL
-        }
-
-        if sysno == 5UL {
-            if arg0 >= 3UL && arg1 >= 0x10000UL {
-                var sz uint64 = 0UL
-                if PicoVfsClient.TryGetFileSize(int32(arg0 - 3UL), out sz) {
-                    SipAbi.MemZero(arg1, 144UL)
-                    SipAbi.WriteU32(arg1 + 0x18UL, 0x8124U)
-                    SipAbi.WriteU64(arg1 + 0x30UL, sz)
-                    SipAbi.WriteU64(arg1 + 0x38UL, 4096UL)
-                    SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
-                    return 0UL
-                }
-            }
-            SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFF7UL)
-            return 0UL
-        }
-
-        if sysno == 3UL {
-            if arg0 >= 3UL && PicoVfsClient.Close(int32(arg0 - 3UL)) {
-                SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
-            } else {
-                SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFF7UL)
-            }
-            return 0UL
-        }
-
-        if sysno == 9UL {
-            if (arg2 & 6UL) == 6UL {
-                SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFF3UL)
-                return 0UL
-            }
-            if (arg3 & 0x20UL) != 0UL {
-                let prot = if (arg2 & 2UL) != 0UL {
-                    SipAbi.ProtReadWrite
-                } else {
-                    SipAbi.ProtRead
-                }
-                let addr = AllocTrackedAnonymousVmo(arg1, prot)
-                SipAbi.WriteU64(
-                    tfAddr + 0x00UL,
-                    if addr != 0UL {
-                        addr
-                    } else {
-                        0xFFFFFFFFFFFFFFF4UL
-                    }
-                )
-                return 0UL
-            }
-            if arg4 >= 3UL && (arg2 & 6UL) == 0UL {
-                let aligned = (arg1 + 4095UL) & ElfPeGuestLoader.PageMask
-                PicoSyncTable.AcquireSpinLock(0x10UL)
-                let mapSlot = FindFreeMapSlotLocked()
-                if mapSlot >= 0 {
-                    let target = _allocCursor
-                    var vmo uint64 = 0UL
-                    if PicoVfsClient.MapFileReadOnlyAt(int32(arg4 - 3UL), target, arg5, aligned, out vmo) {
-                        _allocCursor = _allocCursor + aligned + 4096UL
-                        _mapAddr[mapSlot] = target
-                        _mapBytes[mapSlot] = aligned
-                        _mapVmo[mapSlot] = vmo
-                        _mapOwned[mapSlot] = 0U
-                        PicoSyncTable.ReleaseSpinLock(0x10UL)
-                        SipAbi.WriteU64(tfAddr + 0x00UL, target)
-                        return 0UL
-                    }
-                }
-                PicoSyncTable.ReleaseSpinLock(0x10UL)
-                SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFEAUL)
-                return 0UL
-            }
-            SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFF3UL)
-            return 0UL
-        }
-
-        if sysno == 10UL {
-            if (arg2 & 6UL) == 6UL {
-                SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFF3UL)
-                return 0UL
-            }
-            let newProt = if (arg2 & 4UL) != 0UL {
-                SipAbi.ProtReadExec
-            } else if (arg2 & 2UL) != 0UL {
-                SipAbi.ProtReadWrite
-            } else {
-                SipAbi.ProtRead
-            }
-            let st = ProtectTrackedVmo(arg0, newProt)
-            SipAbi.WriteU64(tfAddr + 0x00UL, uint64(st))
-            return 0UL
-        }
-
-        if sysno == 11UL {
-            if FreeTrackedVmo(arg0) {
-                SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
-            } else {
-                SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFEAUL)
-            }
-            return 0UL
-        }
-
-        if sysno == 12UL {
-            PicoSyncTable.AcquireSpinLock(0x10UL)
-            if arg0 == 0UL {
-                let cur = _brkCurrent
-                PicoSyncTable.ReleaseSpinLock(0x10UL)
-                SipAbi.WriteU64(tfAddr + 0x00UL, cur)
-                return 0UL
-            }
-            if arg0 > _brkMappedEnd {
-                let growBytes = ((arg0 - _brkMappedEnd) + 4095UL) & ElfPeGuestLoader.PageMask
-                let mapSlot = FindFreeMapSlotLocked()
-                var brkVmo uint64 = 0UL
-                var mapped uint64 = 0UL
-                if mapSlot >= 0 && SipAbi.VmoCreate(growBytes, out brkVmo) == 0L && SipAbi.VmoMap(
-                    0UL,
-                    brkVmo,
-                    _brkMappedEnd,
-                    0UL,
-                    growBytes,
-                    SipAbi.ProtReadWrite,
-                    out mapped
-                ) == 0L {
-                    _mapAddr[mapSlot] = _brkMappedEnd
-                    _mapBytes[mapSlot] = growBytes
-                    _mapVmo[mapSlot] = brkVmo
-                    _mapOwned[mapSlot] = 1U
-                    _brkMappedEnd = _brkMappedEnd + growBytes
-                    _brkCurrent = arg0
-                }
-            } else if arg0 >= PicoHostProgram.GuestBrkStart {
-                _brkCurrent = arg0
-            }
-            let res = _brkCurrent
-            PicoSyncTable.ReleaseSpinLock(0x10UL)
-            SipAbi.WriteU64(tfAddr + 0x00UL, res)
-            return 0UL
-        }
-
-        if sysno == 56UL {
-            let childTid = PicoSyncTable.SpawnLinuxCloneThread(tfAddr, arg1, arg2, arg3, arg4, arg0)
-            SipAbi.WriteU64(tfAddr + 0x00UL, childTid)
-            return 0UL
-        }
-
-        if sysno == 202UL {
-            let futexOp = arg1 & 0x7FUL
-            if futexOp == 0UL {
-                let st = PicoSyncTable.FutexWait(slot, arg0, arg2 & 0xFFFFFFFFUL, 4UL)
-                SipAbi.WriteU64(tfAddr + 0x00UL, uint64(st))
-                return 0UL
-            }
-            if futexOp == 1UL {
-                let woken = PicoSyncTable.FutexWake(arg0, uint32(arg2 & 0xFFFFFFFFUL))
-                SipAbi.WriteU64(tfAddr + 0x00UL, woken)
-                return 0UL
-            }
-            SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFDAUL)
-            return 0UL
-        }
-
-        if sysno == 60UL {
-            if slot == 0 {
-                PicoHostProgram.GuestExitCode = arg0
-            }
-            return 1UL
         }
 
         if sysno == 231UL {
@@ -625,11 +698,390 @@ public shared class PicoLibraryOsHost {
             return 1UL
         }
 
+        if sysno == 257UL {
+            var vfsSlot int32 = -1
+            let openSt = PicoVfsClient.Open(arg1, arg2, false, out vfsSlot)
+            SipAbi.WriteU64(
+                tfAddr + 0x00UL,
+                if openSt < 0L {
+                    uint64(openSt)
+                } else {
+                    uint64(vfsSlot + 3)
+                }
+            )
+            return 0UL
+        }
+
+        if sysno == 262UL {
+            SipAbi.WriteU64(tfAddr + 0x00UL, uint64(HandleLinuxNewfstatat(arg0, arg1, arg2, arg3)))
+            return 0UL
+        }
+
+        if sysno == 263UL {
+            SipAbi.WriteU64(tfAddr + 0x00UL, uint64(PicoVfsClient.Unlink(arg1, false)))
+            return 0UL
+        }
+
+        if sysno == 273UL {
+            SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
+            return 0UL
+        }
+
+        if sysno == 302UL {
+            if arg3 >= 0x10000UL {
+                let lim = if arg1 == 3UL {
+                    2097152UL
+                } else if arg1 == 7UL {
+                    64UL
+                } else {
+                    0xFFFFFFFFFFFFFFFFUL
+                }
+                SipAbi.WriteU64(arg3 + 0UL, lim)
+                SipAbi.WriteU64(arg3 + 8UL, lim)
+            }
+            SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
+            return 0UL
+        }
+
+        if sysno == 318UL {
+            SipAbi.WriteU64(tfAddr + 0x00UL, PicoVfsClient.FillRandomBytes(arg0, arg1))
+            return 0UL
+        }
+
+        if sysno == 332UL {
+            SipAbi.WriteU64(tfAddr + 0x00UL, uint64(HandleLinuxStatx(arg0, arg1, arg2, arg4)))
+            return 0UL
+        }
+
         SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFDAUL)
         return 0UL
     }
 
-    /// Services reflected Windows x64 raw NT syscalls during Wave 3D execution.
+    /// Handles Linux mmap (syscall 9) supporting PROT_NONE virtual reservations, MAP_ANONYMOUS, MAP_FIXED, and zero-copy RO file mappings.
+    /// @param addr Hint or fixed target virtual address.
+    /// @param len Requested mapping byte length.
+    /// @param prot Linux PROT_* bitmask.
+    /// @param flags Linux MAP_* bitmask.
+    /// @param fd File descriptor for file-backed mappings.
+    /// @param offset Page-aligned file offset.
+    /// @returns Mapped virtual address, or negative Linux errno encoded as uint64.
+    private func HandleLinuxMmap(addr uint64, len uint64, prot uint64, flags uint64, fd uint64, offset uint64) uint64 {
+        if (prot & 6UL) == 6UL {
+            return 0xFFFFFFFFFFFFFFF3UL
+        }
+        let isAnon = (flags & 0x20UL) != 0UL
+        let isFixed = (flags & 0x10UL) != 0UL
+        if isAnon {
+            if prot == 0UL && !isFixed {
+                let res = PicoVmSpace.ReserveProtNone(len)
+                return if res != 0UL {
+                    res
+                } else {
+                    0xFFFFFFFFFFFFFFF4UL
+                }
+            }
+            let mapProt = if (prot & 2UL) != 0UL {
+                SipAbi.ProtReadWrite
+            } else {
+                SipAbi.ProtRead
+            }
+            let mapped = PicoVmSpace.AllocAnonymous(addr, len, isFixed, mapProt)
+            return if mapped != 0UL {
+                mapped
+            } else {
+                0xFFFFFFFFFFFFFFF4UL
+            }
+        }
+        if fd >= 3UL && (prot & 6UL) == 0UL {
+            let mapped = PicoVmSpace.MapVfsFileReadOnly(int32(fd - 3UL), offset, len)
+            return if mapped != 0UL {
+                mapped
+            } else {
+                0xFFFFFFFFFFFFFFEAUL
+            }
+        }
+        return 0xFFFFFFFFFFFFFFF3UL
+    }
+
+    /// Handles Linux sys_brk (syscall 12) growing the guest heap in 4 KiB-aligned chunks registered with PicoVmSpace.
+    /// @param reqEnd Requested new program break address, or 0 to query current break.
+    /// @returns Active program break virtual address.
+    private func HandleLinuxBrk(reqEnd uint64) uint64 {
+        PicoSyncTable.AcquireSpinLock(0x10UL)
+        if reqEnd == 0UL {
+            let cur = _brkCurrent
+            PicoSyncTable.ReleaseSpinLock(0x10UL)
+            return cur
+        }
+        if reqEnd > _brkMappedEnd {
+            let growBytes = ((reqEnd - _brkMappedEnd) + 4095UL) & ElfPeGuestLoader.PageMask
+            var brkVmo uint64 = 0UL
+            var mapped uint64 = 0UL
+            if SipAbi.VmoCreate(growBytes, out brkVmo) == 0L && SipAbi.VmoMap(
+                0UL,
+                brkVmo,
+                _brkMappedEnd,
+                0UL,
+                growBytes,
+                SipAbi.ProtReadWrite,
+                out mapped
+            ) == 0L {
+                let start = _brkMappedEnd
+                _brkMappedEnd = _brkMappedEnd + growBytes
+                _brkCurrent = reqEnd
+                PicoSyncTable.ReleaseSpinLock(0x10UL)
+                let _ = PicoVmSpace.RegisterExistingVmo(start, growBytes, brkVmo, PicoVmSpace.KindOwnedVmo)
+                return reqEnd
+            }
+            if brkVmo != 0UL {
+                let _ = SipAbi.CapRevoke(brkVmo, 1UL)
+            }
+        } else if reqEnd >= PicoHostProgram.GuestBrkStart {
+            _brkCurrent = reqEnd
+        }
+        let res = _brkCurrent
+        PicoSyncTable.ReleaseSpinLock(0x10UL)
+        return res
+    }
+
+    /// Handles Linux futex (syscall 202) supporting FUTEX_WAIT, FUTEX_WAKE, FUTEX_WAIT_BITSET, FUTEX_WAKE_BITSET, private flag, and timeouts.
+    /// @param slot Calling Pico thread slot index.
+    /// @param uaddr Guest 32-bit futex word address.
+    /// @param op Raw futex op including FUTEX_PRIVATE_FLAG and FUTEX_CLOCK_REALTIME bits.
+    /// @param val Expected value (wait) or max wake count (wake).
+    /// @param timeoutPtr Optional struct timespec pointer (relative for WAIT, absolute for WAIT_BITSET), or 0.
+    /// @param val3 Bitset mask for WAIT_BITSET and WAKE_BITSET.
+    /// @returns 0 or wake count on success, or negative Linux errno encoded as uint64.
+    private func HandleLinuxFutex(
+        slot int32,
+        uaddr uint64,
+        op uint64,
+        val uint64,
+        timeoutPtr uint64,
+        val3 uint64
+    ) uint64 {
+        let cmd = op & 0x7FUL
+        if cmd == 0UL || cmd == 9UL {
+            let bitset = if cmd == 9UL {
+                uint32(val3 & 0xFFFFFFFFUL)
+            } else {
+                0xFFFFFFFFU
+            }
+            var deadline = SipAbi.NoDeadline
+            if timeoutPtr >= 0x10000UL {
+                let sec = SipAbi.ReadU64(timeoutPtr + 0UL)
+                let nsec = SipAbi.ReadU64(timeoutPtr + 8UL)
+                let delta = (sec * PlatformTscHz) + ((nsec * PlatformTscHz) / 1000000000UL)
+                deadline = if cmd == 9UL {
+                    delta
+                } else {
+                    PicoHostProgram.ReadTsc() + delta
+                }
+            }
+            return uint64(PicoSyncTable.FutexWaitEx(slot, uaddr, val & 0xFFFFFFFFUL, 4UL, bitset, deadline))
+        }
+        if cmd == 1UL || cmd == 10UL {
+            let bitset = if cmd == 10UL {
+                uint32(val3 & 0xFFFFFFFFUL)
+            } else {
+                0xFFFFFFFFU
+            }
+            return PicoSyncTable.FutexWakeBitset(uaddr, uint32(val & 0xFFFFFFFFUL), bitset)
+        }
+        return 0xFFFFFFFFFFFFFFDAUL
+    }
+
+    /// Handles Linux readv (19) and writev (20) scatter-gather I/O across stdout, stderr, and VFS descriptors.
+    /// @param isWrite True for writev, false for readv.
+    /// @param fd Target file descriptor.
+    /// @param iovAddr Guest pointer to struct iovec array.
+    /// @param iovCnt Count of iovec elements.
+    /// @returns Total bytes transferred, or negative Linux errno.
+    private func HandleLinuxReadvWritev(isWrite bool, fd uint64, iovAddr uint64, iovCnt uint64) int64 {
+        if iovAddr < 0x10000UL || iovCnt > 64UL {
+            return -22L
+        }
+        var total int64 = 0L
+        var i uint64 = 0UL
+        while i < iovCnt {
+            let basePtr = SipAbi.ReadU64(iovAddr + (i * 16UL) + 0UL)
+            let len = SipAbi.ReadU64(iovAddr + (i * 16UL) + 8UL)
+            if len > 0UL {
+                if isWrite {
+                    if fd == 1UL || fd == 2UL {
+                        if fd == 1UL {
+                            OnStdoutWrite(basePtr, len)
+                        }
+                        total = total + int64(len)
+                    } else if fd >= 3UL {
+                        let w = PicoVfsClient.Write(int32(fd - 3UL), basePtr, len)
+                        if w < 0L {
+                            return w
+                        }
+                        total = total + w
+                    } else {
+                        return -9L
+                    }
+                } else {
+                    if fd == 0UL {
+                        total = total + int64(ReadStdinQuitGate(basePtr, len))
+                    } else if fd >= 3UL {
+                        let r = PicoVfsClient.Read(int32(fd - 3UL), basePtr, len)
+                        if r < 0L {
+                            return r
+                        }
+                        total = total + r
+                        if uint64(r) < len {
+                            break
+                        }
+                    } else {
+                        return -9L
+                    }
+                }
+            }
+            i = i + 1UL
+        }
+        return total
+    }
+
+    /// Handles Linux newfstatat (262) supporting AT_EMPTY_PATH (0x1000) and scoped path lookups.
+    /// @param dirfd Directory fd or AT_FDCWD (-100).
+    /// @param pathAddr Guest path string pointer.
+    /// @param statBuf Output struct stat buffer (144 bytes).
+    /// @param flags AT_* flags.
+    /// @returns 0 on success, or negative Linux errno.
+    private func HandleLinuxNewfstatat(dirfd uint64, pathAddr uint64, statBuf uint64, flags uint64) int64 {
+        if statBuf < 0x10000UL {
+            return -14L
+        }
+        var k uint32 = 0U
+        var ino uint64 = 0UL
+        var sz uint64 = 0UL
+        if (flags & 0x1000UL) != 0UL && (pathAddr < 0x10000UL || SipAbi.ReadU8(pathAddr) == 0U) {
+            if dirfd <= 2UL {
+                WriteLinuxStatStruct(statBuf, PicoVfsClient.FdKindDevNull, dirfd + 1UL, 0UL)
+                return 0L
+            }
+            if !PicoVfsClient.TryStatSlot(int32(dirfd - 3UL), out k, out ino, out sz) {
+                return -9L
+            }
+            WriteLinuxStatStruct(statBuf, k, ino, sz)
+            return 0L
+        }
+        let st = PicoVfsClient.StatPath(pathAddr, out k, out ino, out sz)
+        if st != 0L {
+            return st
+        }
+        WriteLinuxStatStruct(statBuf, k, ino, sz)
+        return 0L
+    }
+
+    /// Handles Linux statx (332) supporting AT_EMPTY_PATH (0x1000) on open fds and scoped path lookups.
+    /// @param dirfd File descriptor or AT_FDCWD (-100).
+    /// @param pathAddr Guest path pointer.
+    /// @param flags AT_* flags.
+    /// @param statxBuf Output struct statx buffer (256 bytes).
+    /// @returns 0 on success, or negative Linux errno.
+    private func HandleLinuxStatx(dirfd uint64, pathAddr uint64, flags uint64, statxBuf uint64) int64 {
+        if statxBuf < 0x10000UL {
+            return -14L
+        }
+        var k uint32 = 0U
+        var ino uint64 = 0UL
+        var sz uint64 = 0UL
+        if (flags & 0x1000UL) != 0UL && (pathAddr < 0x10000UL || SipAbi.ReadU8(pathAddr) == 0U) {
+            if dirfd <= 2UL {
+                WriteLinuxStatxStruct(statxBuf, PicoVfsClient.FdKindDevNull, dirfd + 1UL, 0UL)
+                return 0L
+            }
+            if !PicoVfsClient.TryStatSlot(int32(dirfd - 3UL), out k, out ino, out sz) {
+                return -9L
+            }
+            WriteLinuxStatxStruct(statxBuf, k, ino, sz)
+            return 0L
+        }
+        let st = PicoVfsClient.StatPath(pathAddr, out k, out ino, out sz)
+        if st != 0L {
+            return st
+        }
+        WriteLinuxStatxStruct(statxBuf, k, ino, sz)
+        return 0L
+    }
+
+    /// Populates a 144-byte x86_64 Linux struct stat buffer from VFS metadata.
+    /// @param dst Writable guest struct stat pointer.
+    /// @param fdKind VFS descriptor kind.
+    /// @param inodeId Inode number.
+    /// @param byteLen Exact file byte length.
+    private func WriteLinuxStatStruct(dst uint64, fdKind uint32, inodeId uint64, byteLen uint64) void {
+        SipAbi.MemZero(dst, 144UL)
+        let mode = if fdKind == PicoVfsClient.FdKindScopedDir {
+            0x41EDU
+        } else if fdKind == PicoVfsClient.FdKindDevNull || fdKind == PicoVfsClient.FdKindDevRandom {
+            0x21B6U
+        } else {
+            0x81A4U
+        }
+        SipAbi.WriteU64(dst + 0x00UL, 1UL)
+        SipAbi.WriteU64(dst + 0x08UL, inodeId)
+        SipAbi.WriteU64(dst + 0x10UL, 1UL)
+        SipAbi.WriteU32(dst + 0x18UL, mode)
+        SipAbi.WriteU32(dst + 0x1CUL, 1000U)
+        SipAbi.WriteU32(dst + 0x20UL, 1000U)
+        SipAbi.WriteU64(dst + 0x30UL, byteLen)
+        SipAbi.WriteU64(dst + 0x38UL, 4096UL)
+        SipAbi.WriteU64(dst + 0x40UL, (byteLen + 511UL) >> 9)
+    }
+
+    /// Populates a 256-byte x86_64 Linux struct statx buffer from VFS metadata.
+    /// @param dst Writable guest struct statx pointer.
+    /// @param fdKind VFS descriptor kind.
+    /// @param inodeId Inode number.
+    /// @param byteLen Exact file byte length.
+    private func WriteLinuxStatxStruct(dst uint64, fdKind uint32, inodeId uint64, byteLen uint64) void {
+        SipAbi.MemZero(dst, 256UL)
+        let mode = if fdKind == PicoVfsClient.FdKindScopedDir {
+            uint16(0x41EDU)
+        } else if fdKind == PicoVfsClient.FdKindDevNull || fdKind == PicoVfsClient.FdKindDevRandom {
+            uint16(0x21B6U)
+        } else {
+            uint16(0x81A4U)
+        }
+        SipAbi.WriteU32(dst + 0x00UL, 0x07FFU)
+        SipAbi.WriteU32(dst + 0x04UL, 4096U)
+        SipAbi.WriteU32(dst + 0x10UL, 1U)
+        SipAbi.WriteU32(dst + 0x14UL, 1000U)
+        SipAbi.WriteU32(dst + 0x18UL, 1000U)
+        SipAbi.WriteU16(dst + 0x1CUL, mode)
+        SipAbi.WriteU64(dst + 0x20UL, inodeId)
+        SipAbi.WriteU64(dst + 0x28UL, byteLen)
+        SipAbi.WriteU64(dst + 0x30UL, (byteLen + 511UL) >> 9)
+    }
+
+    /// Writes standard Linux utsname strings ("Linux", "basalt", "6.12.0", "#1 SMP", "x86_64") into a 390-byte buffer.
+    /// @param dst Writable guest struct utsname pointer.
+    private func WriteLinuxUname(dst uint64) void {
+        SipAbi.MemZero(dst, 390UL)
+        SipAbi.WriteU64(dst + 0UL, 0x00000078756E694CUL)
+        SipAbi.WriteU64(dst + 65UL, 0x0000746C61736162UL)
+        SipAbi.WriteU64(dst + 130UL, 0x0000302E32312E36UL)
+        SipAbi.WriteU64(dst + 195UL, 0x0000504D53203123UL)
+        SipAbi.WriteU64(dst + 260UL, 0x000034365F363878UL)
+    }
+
+    /// Checks whether <paramref name="p"/> equals "/proc/self/exe".
+    /// @param p Guest ASCII string pointer.
+    /// @returns True on exact match.
+    private func MatchProcSelfExe(p uint64) bool -> SipAbi.ReadU8(p + 0UL) == 0x2FU && SipAbi.ReadU8(
+        p + 1UL
+    ) == 0x70U &&
+        SipAbi.ReadU8(p + 2UL) == 0x72U && SipAbi.ReadU8(p + 3UL) == 0x6FU && SipAbi.ReadU8(p + 4UL) == 0x63U &&
+        SipAbi.ReadU8(p + 5UL) == 0x2FU && SipAbi.ReadU8(p + 6UL) == 0x73U && SipAbi.ReadU8(p + 7UL) == 0x65U &&
+        SipAbi.ReadU8(p + 8UL) == 0x6CU && SipAbi.ReadU8(p + 9UL) == 0x66U && SipAbi.ReadU8(p + 10UL) == 0x2FU &&
+        SipAbi.ReadU8(p + 11UL) == 0x65U && SipAbi.ReadU8(p + 12UL) == 0x78U && SipAbi.ReadU8(p + 13UL) == 0x65U &&
+        SipAbi.ReadU8(p + 14UL) == 0U
+
+    /// Services reflected Windows x64 raw NT syscalls during Wave 3D/4A execution.
     /// @param tfAddr Calling thread PicoTrapFrame virtual base address.
     /// @param ssn Windows x64 NT syscall service number from guest RAX.
     /// @returns Zero to resume guest execution, or 1 on NtTerminateThread or NtTerminateProcess.
@@ -652,7 +1104,7 @@ public shared class PicoLibraryOsHost {
         if ssn == 0x0018UL {
             let reqBytes = SipAbi.ReadU64(arg2)
             let alignedBytes = (reqBytes + 4095UL) & ElfPeGuestLoader.PageMask
-            let addr = AllocTrackedAnonymousVmo(alignedBytes, SipAbi.ProtReadWrite)
+            let addr = PicoVmSpace.AllocAnonymous(0UL, alignedBytes, false, SipAbi.ProtReadWrite)
             if addr == 0UL {
                 SipAbi.WriteU64(tfAddr + 0x00UL, 0xC0000017UL)
                 return 0UL
@@ -684,50 +1136,6 @@ public shared class PicoLibraryOsHost {
         return 0UL
     }
 
-    /// Updates protection flags in-place on a tracked anonymous guest mapping via MapProt.ProtReplace.
-    /// @param baseAddr Virtual base address of the tracked mapping.
-    /// @param newProt Replacement Basalt MapProt protection mask.
-    /// @returns 0 on success, or -22 (-EINVAL) if not found or invalid.
-    private func ProtectTrackedVmo(baseAddr uint64, newProt uint64) int64 {
-        PicoSyncTable.AcquireSpinLock(0x10UL)
-        var i int32 = 0
-        while i < MaxTrackedMaps {
-            if _mapAddr[i] == baseAddr && _mapVmo[i] != 0UL && _mapOwned[i] != 0U {
-                var mapped uint64 = 0UL
-                let st = SipAbi.VmoMap(
-                    0UL,
-                    _mapVmo[i],
-                    _mapAddr[i],
-                    0UL,
-                    _mapBytes[i],
-                    newProt | SipAbi.ProtReplace,
-                    out mapped
-                )
-                PicoSyncTable.ReleaseSpinLock(0x10UL)
-                if st == 0L {
-                    return 0L
-                }
-                return -13L
-            }
-            i = i + 1
-        }
-        PicoSyncTable.ReleaseSpinLock(0x10UL)
-        return -22L
-    }
-
-    /// Finds an unused slot in the tracked dynamic mapping table while holding lock 0x10.
-    /// @returns Free slot index (0..31), or -1 if full.
-    private func FindFreeMapSlotLocked() int32 {
-        var i int32 = 0
-        while i < MaxTrackedMaps {
-            if _mapVmo[i] == 0UL {
-                return i
-            }
-            i = i + 1
-        }
-        return -1
-    }
-
     /// Writes current sandbox telemetry metrics and lifecycle status into the launcher control VMO.
     /// @param status Lifecycle status value (1=presented, 2=exited, or 0xDEAD3Dxx error sentinel).
     private func WriteControlMetrics(status uint64) void {
@@ -741,6 +1149,7 @@ public shared class PicoLibraryOsHost {
         SipAbi.WriteU64(CtrlRingBase + PicoLauncherProtocol.OffDigestHi, PicoHostProgram.DigestHi)
         SipAbi.WriteU64(CtrlRingBase + PicoLauncherProtocol.OffPresentedFrames, PicoVulkanBridge.PresentedFrames)
         SipAbi.WriteU64(CtrlRingBase + PicoLauncherProtocol.OffTraversalDenied, PicoVfsClient.TraversalDeniedCount)
+        SipAbi.WriteU64(CtrlRingBase + PicoLauncherProtocol.OffWrittenFiles, PicoVfsClient.WrittenFilesCount)
         SipAbi.MemoryFence()
         SipAbi.WriteU64(CtrlRingBase + PicoLauncherProtocol.OffStatus, status)
         SipAbi.MemoryFence()
@@ -757,21 +1166,7 @@ public shared class PicoLibraryOsHost {
     /// @param finalStatus Final status code written prior to signaling the launcher.
     private func ShutdownAll(finalStatus uint64) void {
         let _ = finalStatus
-        var i int32 = 0
-        while i < MaxTrackedMaps {
-            if _mapVmo[i] != 0UL {
-                let _ = SipAbi.VmoUnmap(0UL, _mapVmo[i], _mapAddr[i], 0UL, _mapBytes[i])
-                if _mapOwned[i] != 0U {
-                    let _ = SipAbi.CapRevoke(_mapVmo[i], 1UL)
-                }
-                _mapAddr[i] = 0UL
-                _mapBytes[i] = 0UL
-                _mapVmo[i] = 0UL
-                _mapOwned[i] = 0U
-            }
-            i = i + 1
-        }
-
+        PicoVmSpace.ShutdownAll()
         PicoVulkanBridge.Shutdown()
         PicoVfsClient.Shutdown()
         if Win64ModuleProjector.IsInitialized {
@@ -798,6 +1193,5 @@ public shared class PicoLibraryOsHost {
             let _ = SipAbi.CapRevoke(_ctrlVmo, 1UL)
             _ctrlVmo = 0UL
         }
-        IsWave3DActive = false
     }
 }

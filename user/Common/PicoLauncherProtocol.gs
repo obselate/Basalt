@@ -11,6 +11,18 @@ public shared class PicoLauncherProtocol {
     /// 8-byte little-endian ASCII image tag for APPPE.EXE.
     public const ImageTagAppPe uint64 = 0x0000004550505041UL
 
+    /// 8-byte little-endian ASCII image tag for APPRUST.ELF.
+    public const ImageTagAppRust uint64 = 0x0054535552505041UL
+
+    /// 8-byte little-endian ASCII image tag for APPCELF.ELF.
+    public const ImageTagAppCElf uint64 = 0x00464C4543505041UL
+
+    /// 8-byte little-endian ASCII image tag for APPCWIN.EXE.
+    public const ImageTagAppCWin uint64 = 0x004E495743505041UL
+
+    /// 8-byte little-endian ASCII image tag for SCENEDLL.DLL.
+    public const ImageTagSceneDll uint64 = 0x4C4C44454E454353UL
+
     /// Magic signature validating a Wave 3D Pico sandbox control VMO.
     public const PicoCtrlMagic uint64 = 0xBA5A173D5049434FUL
 
@@ -80,9 +92,21 @@ public shared class PicoLauncherProtocol {
     /// Control VMO byte offset storing magic signature for bootstrap verification.
     public const OffMagic uint64 = 0x90UL
 
+    /// Control VMO byte offset storing count of writable files persisted to BasaltFS v1 by the sandbox.
+    public const OffWrittenFiles uint64 = 0x98UL
+
     /// Expected 8-byte ASCII completion tag emitted by APPELF.ELF ("LINUX_VK").
     public const TagLinuxVk uint64 = 0x4B565F58554E494CUL
 
     /// Expected 8-byte ASCII completion tag emitted by APPPE.EXE ("WIN64_VK").
     public const TagWin64Vk uint64 = 0x4B565F34364E4957UL
+
+    /// Expected 8-byte ASCII completion tag emitted by APPRUST.ELF ("RUST_STD").
+    public const TagRustStd uint64 = 0x4454535F54535552UL
+
+    /// Expected 8-byte ASCII completion tag emitted by APPCELF.ELF ("CLANG_C").
+    public const TagClangC uint64 = 0x00435F474E414C43UL
+
+    /// Expected 8-byte ASCII completion tag emitted by APPCWIN.EXE ("WIN64_C").
+    public const TagWin64C uint64 = 0x00435F34364E4957UL
 }

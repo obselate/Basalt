@@ -62,6 +62,10 @@ namespace Basalt.Verify
             string peBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTPE.EXE");
             string appElfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPELF.ELF");
             string appPeBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPPE.EXE");
+            string appRustBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPRUST.ELF");
+            string appCElfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPCELF.ELF");
+            string appCWinBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPCWIN.EXE");
+            string sceneDllBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "SCENEDLL.DLL");
             string supHash1 = ProcessRunner.ComputeSha256(supExe);
             string benchHash1 = ProcessRunner.ComputeSha256(benchExe);
             string picoHash1 = ProcessRunner.ComputeSha256(picoExe);
@@ -78,6 +82,10 @@ namespace Basalt.Verify
             string peHash1 = ProcessRunner.ComputeSha256(peBin);
             string appElfHash1 = ProcessRunner.ComputeSha256(appElfBin);
             string appPeHash1 = ProcessRunner.ComputeSha256(appPeBin);
+            string appRustHash1 = ProcessRunner.ComputeSha256(appRustBin);
+            string appCElfHash1 = ProcessRunner.ComputeSha256(appCElfBin);
+            string appCWinHash1 = ProcessRunner.ComputeSha256(appCWinBin);
+            string sceneDllHash1 = ProcessRunner.ComputeSha256(sceneDllBin);
 
             ProcessRunner.RunChecked("dotnet", [
                 imageBuilderDll,
@@ -101,6 +109,10 @@ namespace Basalt.Verify
             string peRepro = Path.Combine(repoRoot, "artifacts", "obj", "GUESTPE.repro.EXE");
             string appElfRepro = Path.Combine(repoRoot, "artifacts", "obj", "APPELF.repro.ELF");
             string appPeRepro = Path.Combine(repoRoot, "artifacts", "obj", "APPPE.repro.EXE");
+            string appRustRepro = Path.Combine(repoRoot, "artifacts", "obj", "APPRUST.repro.ELF");
+            string appCElfRepro = Path.Combine(repoRoot, "artifacts", "obj", "APPCELF.repro.ELF");
+            string appCWinRepro = Path.Combine(repoRoot, "artifacts", "obj", "APPCWIN.repro.EXE");
+            string sceneDllRepro = Path.Combine(repoRoot, "artifacts", "obj", "repro", "SCENEDLL.DLL");
             string supHash2 = ProcessRunner.ComputeSha256(supRepro);
             string benchHash2 = ProcessRunner.ComputeSha256(benchRepro);
             string picoHash2 = ProcessRunner.ComputeSha256(picoRepro);
@@ -117,6 +129,10 @@ namespace Basalt.Verify
             string peHash2 = ProcessRunner.ComputeSha256(peRepro);
             string appElfHash2 = ProcessRunner.ComputeSha256(appElfRepro);
             string appPeHash2 = ProcessRunner.ComputeSha256(appPeRepro);
+            string appRustHash2 = ProcessRunner.ComputeSha256(appRustRepro);
+            string appCElfHash2 = ProcessRunner.ComputeSha256(appCElfRepro);
+            string appCWinHash2 = ProcessRunner.ComputeSha256(appCWinRepro);
+            string sceneDllHash2 = ProcessRunner.ComputeSha256(sceneDllRepro);
 
             if (!string.Equals(hash1, hash2, StringComparison.Ordinal))
             {
@@ -186,8 +202,24 @@ namespace Basalt.Verify
             {
                 throw new InvalidOperationException($"Reproducible /Brepro APPPE.EXE mismatch: {appPeHash1} != {appPeHash2}");
             }
+            if (!string.Equals(appRustHash1, appRustHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible APPRUST.ELF mismatch: {appRustHash1} != {appRustHash2}");
+            }
+            if (!string.Equals(appCElfHash1, appCElfHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible APPCELF.ELF mismatch: {appCElfHash1} != {appCElfHash2}");
+            }
+            if (!string.Equals(appCWinHash1, appCWinHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro APPCWIN.EXE mismatch: {appCWinHash1} != {appCWinHash2}");
+            }
+            if (!string.Equals(sceneDllHash1, sceneDllHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro SCENEDLL.DLL mismatch: {sceneDllHash1} != {sceneDllHash2}");
+            }
 
-            Console.WriteLine($"[VERIFY] Reproducible /Brepro builds ok (boot={hash1.Substring(0, 12)} sup={supHash1.Substring(0, 12)} bench={benchHash1.Substring(0, 12)} pico={picoHash1.Substring(0, 12)} nvme={nvmeHash1.Substring(0, 12)} fs={fsHash1.Substring(0, 12)} shell={shellHash1.Substring(0, 12)} gpu={gpuHash1.Substring(0, 12)} comp={compHash1.Substring(0, 12)} fuzz={fuzzHash1.Substring(0, 12)} chaos={chaosHash1.Substring(0, 12)} abiclient={abiClientHash1.Substring(0, 12)} wave3a={wave3Hash1.Substring(0, 12)} elf={elfHash1.Substring(0, 12)} pe={peHash1.Substring(0, 12)} appelf={appElfHash1.Substring(0, 12)} apppe={appPeHash1.Substring(0, 12)})");
+            Console.WriteLine($"[VERIFY] Reproducible /Brepro builds ok (boot={hash1.Substring(0, 12)} sup={supHash1.Substring(0, 12)} bench={benchHash1.Substring(0, 12)} pico={picoHash1.Substring(0, 12)} nvme={nvmeHash1.Substring(0, 12)} fs={fsHash1.Substring(0, 12)} shell={shellHash1.Substring(0, 12)} gpu={gpuHash1.Substring(0, 12)} comp={compHash1.Substring(0, 12)} fuzz={fuzzHash1.Substring(0, 12)} chaos={chaosHash1.Substring(0, 12)} abiclient={abiClientHash1.Substring(0, 12)} wave3a={wave3Hash1.Substring(0, 12)} elf={elfHash1.Substring(0, 12)} pe={peHash1.Substring(0, 12)} appelf={appElfHash1.Substring(0, 12)} apppe={appPeHash1.Substring(0, 12)} apprust={appRustHash1.Substring(0, 12)} appcelf={appCElfHash1.Substring(0, 12)} appcwin={appCWinHash1.Substring(0, 12)} scenedll={sceneDllHash1.Substring(0, 12)})");
             return hash1;
         }
 
@@ -284,7 +316,7 @@ namespace Basalt.Verify
             }
             ushort elfType = BitConverter.ToUInt16(bytes, 16);
             ushort elfMachine = BitConverter.ToUInt16(bytes, 18);
-            if (elfType != 2 || elfMachine != 62)
+            if ((elfType != 2 && elfType != 3) || elfMachine != 62)
             {
                 throw new InvalidOperationException($"{fileName} unexpected ELF64 type={elfType} machine={elfMachine}");
             }

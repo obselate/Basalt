@@ -16,7 +16,7 @@ public shared class VulkanCommandProcessor {
     /// Per-slot active flags (non-zero when image slot is registered).
     public var Active[]uint32 = [16]uint32{}
 
-    /// Per-slot owning client session index (0..3).
+    /// Per-slot owning client session index (0..7).
     public var OwnerSession[]int32 = [16]int32{}
 
     /// Per-slot derived VMO capability handles.
@@ -47,7 +47,7 @@ public shared class VulkanCommandProcessor {
     public var BoundIova[]uint64 = [16]uint64{}
 
     /// Registers a client-transferred image VMO grant, maps it locally, and attaches it to hardware VirtIO GPU VT-d DMA.
-    /// @param sessionIdx Owning client session index (0..3).
+    /// @param sessionIdx Owning client session index (0..7).
     /// @param imgVmo Linearly received derived VMO grant handle.
     /// @param width Image width in pixels.
     /// @param height Image height in pixels.

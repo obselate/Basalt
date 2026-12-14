@@ -113,6 +113,9 @@ public shared class SipServiceProtocol {
     /// BasaltFS v1 opcode dropping cached page VMOs and remounting volume metadata from NVMe disk.
     public const FsOpRemountFromDisk uint32 = 6U
 
+    /// BasaltFS v1 opcode deleting a regular file under a parent directory inode and freeing its disk blocks.
+    public const FsOpUnlink uint32 = 7U
+
     /// Initializes a 4 KiB SPSC session ring VMO header and clears its sequence cursors.
     /// @param ringVaddr Mapped 4 KiB virtual base address of the session ring VMO.
     /// @param serverEpoch Initial server epoch counter stored in the ring header.

@@ -9,16 +9,39 @@
 .extern PicoWin_NtClose
 .extern PicoWin_NtQueryPerformanceCounter
 .extern PicoWin_RtlGetVersion
+.extern PicoWin_AcquireSRWLockExclusive
 .extern PicoWin_CloseHandle
 .extern PicoWin_CreateFileA
 .extern PicoWin_CreateThread
+.extern PicoWin_DeleteFileA
 .extern PicoWin_ExitProcess
+.extern PicoWin_FreeLibrary
+.extern PicoWin_GetCommandLineA
+.extern PicoWin_GetCurrentProcessId
 .extern PicoWin_GetCurrentThreadId
 .extern PicoWin_GetFileSizeEx
+.extern PicoWin_GetLastError
 .extern PicoWin_GetModuleHandleA
 .extern PicoWin_GetProcAddress
+.extern PicoWin_GetProcessHeap
+.extern PicoWin_GetStdHandle
+.extern PicoWin_GetSystemTimeAsFileTime
+.extern PicoWin_HeapAlloc
+.extern PicoWin_HeapFree
+.extern PicoWin_HeapReAlloc
+.extern PicoWin_InitializeSRWLock
+.extern PicoWin_LoadLibraryA
 .extern PicoWin_QueryPerformanceCounter
+.extern PicoWin_QueryPerformanceFrequency
 .extern PicoWin_ReadFile
+.extern PicoWin_ReleaseSRWLockExclusive
+.extern PicoWin_SetFilePointerEx
+.extern PicoWin_SetLastError
+.extern PicoWin_Sleep
+.extern PicoWin_TlsAlloc
+.extern PicoWin_TlsFree
+.extern PicoWin_TlsGetValue
+.extern PicoWin_TlsSetValue
 .extern PicoWin_VirtualAlloc
 .extern PicoWin_VirtualFree
 .extern PicoWin_WaitForSingleObject
@@ -47,6 +70,16 @@
 .extern PicoVk_GetSwapchainImagesKHR
 .extern PicoVk_QueuePresentKHR
 .extern PicoVk_QueueSubmit
+.extern PicoCrt_calloc
+.extern PicoCrt_free
+.extern PicoCrt_malloc
+.extern PicoCrt_memcmp
+.extern PicoCrt_memcpy
+.extern PicoCrt_memmove
+.extern PicoCrt_memset
+.extern PicoCrt_realloc
+.extern PicoCrt_strcmp
+.extern PicoCrt_strlen
 
 .global PicoTrapEntryStub
 PicoTrapEntryStub:
@@ -274,6 +307,55 @@ PicoEnterWinThread:
     xor r15d, r15d
     jmp r11
 
+.global PicoCallWinDllMain
+PicoCallWinDllMain:
+    push rbx
+    push rbp
+    push rdi
+    push rsi
+    push r12
+    push r13
+    push r14
+    push r15
+    mov qword ptr [r8 + 0xA0], rsp
+    rdfsbase rax
+    mov qword ptr [r8 + 0xA8], rax
+    rdgsbase rax
+    mov qword ptr [r8 + 0xB0], rax
+    mov rax, qword ptr [r8 + 0xC8]
+    test rax, rax
+    jz .Lpico_dllmain_skip_gs
+    wrgsbase rax
+.Lpico_dllmain_skip_gs:
+    mov r11, rcx
+    mov rsp, rdx
+    mov rcx, r9
+    mov edx, 1
+    xor r8d, r8d
+    xor eax, eax
+    xor ebx, ebx
+    xor esi, esi
+    xor edi, edi
+    xor ebp, ebp
+    xor r9d, r9d
+    xor r10d, r10d
+    xor r12d, r12d
+    xor r13d, r13d
+    xor r14d, r14d
+    xor r15d, r15d
+    jmp r11
+
+.global PicoInvokeWinDllMainDirect
+PicoInvokeWinDllMainDirect:
+    sub rsp, 40
+    mov rax, rcx
+    mov rcx, rdx
+    mov edx, 1
+    xor r8d, r8d
+    call rax
+    add rsp, 40
+    ret
+
 .global PicoWinThreadExitThunk
 PicoWinThreadExitThunk:
     mov edx, eax
@@ -486,16 +568,39 @@ PicoWinExportTable:
     .quad PicoWin_NtClose
     .quad PicoWin_NtQueryPerformanceCounter
     .quad PicoWin_RtlGetVersion
+    .quad PicoWin_AcquireSRWLockExclusive
     .quad PicoWin_CloseHandle
     .quad PicoWin_CreateFileA
     .quad PicoWin_CreateThread
+    .quad PicoWin_DeleteFileA
     .quad PicoWin_ExitProcess
+    .quad PicoWin_FreeLibrary
+    .quad PicoWin_GetCommandLineA
+    .quad PicoWin_GetCurrentProcessId
     .quad PicoWin_GetCurrentThreadId
     .quad PicoWin_GetFileSizeEx
+    .quad PicoWin_GetLastError
     .quad PicoWin_GetModuleHandleA
     .quad PicoWin_GetProcAddress
+    .quad PicoWin_GetProcessHeap
+    .quad PicoWin_GetStdHandle
+    .quad PicoWin_GetSystemTimeAsFileTime
+    .quad PicoWin_HeapAlloc
+    .quad PicoWin_HeapFree
+    .quad PicoWin_HeapReAlloc
+    .quad PicoWin_InitializeSRWLock
+    .quad PicoWin_LoadLibraryA
     .quad PicoWin_QueryPerformanceCounter
+    .quad PicoWin_QueryPerformanceFrequency
     .quad PicoWin_ReadFile
+    .quad PicoWin_ReleaseSRWLockExclusive
+    .quad PicoWin_SetFilePointerEx
+    .quad PicoWin_SetLastError
+    .quad PicoWin_Sleep
+    .quad PicoWin_TlsAlloc
+    .quad PicoWin_TlsFree
+    .quad PicoWin_TlsGetValue
+    .quad PicoWin_TlsSetValue
     .quad PicoWin_VirtualAlloc
     .quad PicoWin_VirtualFree
     .quad PicoWin_WaitForSingleObject
@@ -524,6 +629,16 @@ PicoWinExportTable:
     .quad PicoVk_GetSwapchainImagesKHR
     .quad PicoVk_QueuePresentKHR
     .quad PicoVk_QueueSubmit
+    .quad PicoCrt_calloc
+    .quad PicoCrt_free
+    .quad PicoCrt_malloc
+    .quad PicoCrt_memcmp
+    .quad PicoCrt_memcpy
+    .quad PicoCrt_memmove
+    .quad PicoCrt_memset
+    .quad PicoCrt_realloc
+    .quad PicoCrt_strcmp
+    .quad PicoCrt_strlen
 
 .p2align 3
 PicoSysvVulkanTable:
@@ -556,6 +671,7 @@ PicoWinDllNameTable:
     .quad .Ldll_kernelbase
     .quad .Ldll_user32
     .quad .Ldll_vulkan1
+    .quad .Ldll_ucrtbase
     .quad .Ldll_kernel32
 
 .p2align 3
@@ -563,16 +679,39 @@ PicoWinExportNameTable:
     .quad .Lsym_NtClose
     .quad .Lsym_NtQueryPerformanceCounter
     .quad .Lsym_RtlGetVersion
+    .quad .Lsym_AcquireSRWLockExclusive
     .quad .Lsym_CloseHandle
     .quad .Lsym_CreateFileA
     .quad .Lsym_CreateThread
+    .quad .Lsym_DeleteFileA
     .quad .Lsym_ExitProcess
+    .quad .Lsym_FreeLibrary
+    .quad .Lsym_GetCommandLineA
+    .quad .Lsym_GetCurrentProcessId
     .quad .Lsym_GetCurrentThreadId
     .quad .Lsym_GetFileSizeEx
+    .quad .Lsym_GetLastError
     .quad .Lsym_GetModuleHandleA
     .quad .Lsym_GetProcAddress
+    .quad .Lsym_GetProcessHeap
+    .quad .Lsym_GetStdHandle
+    .quad .Lsym_GetSystemTimeAsFileTime
+    .quad .Lsym_HeapAlloc
+    .quad .Lsym_HeapFree
+    .quad .Lsym_HeapReAlloc
+    .quad .Lsym_InitializeSRWLock
+    .quad .Lsym_LoadLibraryA
     .quad .Lsym_QueryPerformanceCounter
+    .quad .Lsym_QueryPerformanceFrequency
     .quad .Lsym_ReadFile
+    .quad .Lsym_ReleaseSRWLockExclusive
+    .quad .Lsym_SetFilePointerEx
+    .quad .Lsym_SetLastError
+    .quad .Lsym_Sleep
+    .quad .Lsym_TlsAlloc
+    .quad .Lsym_TlsFree
+    .quad .Lsym_TlsGetValue
+    .quad .Lsym_TlsSetValue
     .quad .Lsym_VirtualAlloc
     .quad .Lsym_VirtualFree
     .quad .Lsym_WaitForSingleObject
@@ -601,6 +740,16 @@ PicoWinExportNameTable:
     .quad .Lsym_vkGetSwapchainImagesKHR
     .quad .Lsym_vkQueuePresentKHR
     .quad .Lsym_vkQueueSubmit
+    .quad .Lsym_calloc
+    .quad .Lsym_free
+    .quad .Lsym_malloc
+    .quad .Lsym_memcmp
+    .quad .Lsym_memcpy
+    .quad .Lsym_memmove
+    .quad .Lsym_memset
+    .quad .Lsym_realloc
+    .quad .Lsym_strcmp
+    .quad .Lsym_strlen
 
 .p2align 3
 PicoSysvVulkanNameTable:
@@ -631,20 +780,44 @@ PicoSysvVulkanNameTable:
 .Ldll_kernelbase: .asciz "kernelbase.dll"
 .Ldll_user32: .asciz "user32.dll"
 .Ldll_vulkan1: .asciz "vulkan-1.dll"
+.Ldll_ucrtbase: .asciz "ucrtbase.dll"
 .Ldll_kernel32: .asciz "kernel32.dll"
 .Lsym_NtClose: .asciz "NtClose"
 .Lsym_NtQueryPerformanceCounter: .asciz "NtQueryPerformanceCounter"
 .Lsym_RtlGetVersion: .asciz "RtlGetVersion"
+.Lsym_AcquireSRWLockExclusive: .asciz "AcquireSRWLockExclusive"
 .Lsym_CloseHandle: .asciz "CloseHandle"
 .Lsym_CreateFileA: .asciz "CreateFileA"
 .Lsym_CreateThread: .asciz "CreateThread"
+.Lsym_DeleteFileA: .asciz "DeleteFileA"
 .Lsym_ExitProcess: .asciz "ExitProcess"
+.Lsym_FreeLibrary: .asciz "FreeLibrary"
+.Lsym_GetCommandLineA: .asciz "GetCommandLineA"
+.Lsym_GetCurrentProcessId: .asciz "GetCurrentProcessId"
 .Lsym_GetCurrentThreadId: .asciz "GetCurrentThreadId"
 .Lsym_GetFileSizeEx: .asciz "GetFileSizeEx"
+.Lsym_GetLastError: .asciz "GetLastError"
 .Lsym_GetModuleHandleA: .asciz "GetModuleHandleA"
 .Lsym_GetProcAddress: .asciz "GetProcAddress"
+.Lsym_GetProcessHeap: .asciz "GetProcessHeap"
+.Lsym_GetStdHandle: .asciz "GetStdHandle"
+.Lsym_GetSystemTimeAsFileTime: .asciz "GetSystemTimeAsFileTime"
+.Lsym_HeapAlloc: .asciz "HeapAlloc"
+.Lsym_HeapFree: .asciz "HeapFree"
+.Lsym_HeapReAlloc: .asciz "HeapReAlloc"
+.Lsym_InitializeSRWLock: .asciz "InitializeSRWLock"
+.Lsym_LoadLibraryA: .asciz "LoadLibraryA"
 .Lsym_QueryPerformanceCounter: .asciz "QueryPerformanceCounter"
+.Lsym_QueryPerformanceFrequency: .asciz "QueryPerformanceFrequency"
 .Lsym_ReadFile: .asciz "ReadFile"
+.Lsym_ReleaseSRWLockExclusive: .asciz "ReleaseSRWLockExclusive"
+.Lsym_SetFilePointerEx: .asciz "SetFilePointerEx"
+.Lsym_SetLastError: .asciz "SetLastError"
+.Lsym_Sleep: .asciz "Sleep"
+.Lsym_TlsAlloc: .asciz "TlsAlloc"
+.Lsym_TlsFree: .asciz "TlsFree"
+.Lsym_TlsGetValue: .asciz "TlsGetValue"
+.Lsym_TlsSetValue: .asciz "TlsSetValue"
 .Lsym_VirtualAlloc: .asciz "VirtualAlloc"
 .Lsym_VirtualFree: .asciz "VirtualFree"
 .Lsym_WaitForSingleObject: .asciz "WaitForSingleObject"
@@ -673,5 +846,15 @@ PicoSysvVulkanNameTable:
 .Lsym_vkGetSwapchainImagesKHR: .asciz "vkGetSwapchainImagesKHR"
 .Lsym_vkQueuePresentKHR: .asciz "vkQueuePresentKHR"
 .Lsym_vkQueueSubmit: .asciz "vkQueueSubmit"
+.Lsym_calloc: .asciz "calloc"
+.Lsym_free: .asciz "free"
+.Lsym_malloc: .asciz "malloc"
+.Lsym_memcmp: .asciz "memcmp"
+.Lsym_memcpy: .asciz "memcpy"
+.Lsym_memmove: .asciz "memmove"
+.Lsym_memset: .asciz "memset"
+.Lsym_realloc: .asciz "realloc"
+.Lsym_strcmp: .asciz "strcmp"
+.Lsym_strlen: .asciz "strlen"
 .Lsym_wl_display_connect: .asciz "wl_display_connect"
 .Lsym_wl_compositor_create_surface: .asciz "wl_compositor_create_surface"

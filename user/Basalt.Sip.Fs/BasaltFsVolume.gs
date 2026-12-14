@@ -31,8 +31,8 @@ public class BasaltFsVolume {
     /// Virtual scratch window for mapping client write/list VMOs and populating page-cache VMOs.
     private const ClientScratchBase uint64 = 0x0000008003300000UL
 
-    /// Maximum single file size supported by the Wave 3B scratch window (256 KiB).
-    private const MaxFileBytes uint64 = 262144UL
+    /// Maximum single file size supported by the BasaltFS v1 scratch window (4 MiB).
+    private const MaxFileBytes uint64 = 4194304UL
 
     /// Supervisor directory channel endpoint handle for connecting to BLK.NVME.
     private var _dirEp uint64
@@ -174,7 +174,7 @@ public class BasaltFsVolume {
 
     /// Creates or overwrites a regular file from a caller-transferred VMO grant, persists blocks via NVMe DMA, and commits A/B superblock.
     /// @param parentInodeId One-based parent directory inode identifier.
-    /// @param byteLen Exact file payload byte length (1..262144).
+    /// @param byteLen Exact file payload byte length (1..4194304).
     /// @param name0 First 8-byte inline ASCII filename chunk.
     /// @param name1 Second 8-byte inline ASCII filename chunk.
     /// @param srcVmoGrant Caller-transferred VMO grant carrying file payload bytes.
@@ -290,6 +290,52 @@ public class BasaltFsVolume {
         outInodeId = uint64(targetId)
         outGeneration = _generation
         outHash = contentHash
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Deletes a regular file under <paramref name="parentInodeId"/>, frees its data block extent, invalidates its cache VMO, and commits A/B metadata.
+    /// @param parentInodeId One-based parent directory inode identifier.
+    /// @param name0 First 8-byte inline ASCII filename chunk.
+    /// @param name1 Second 8-byte inline ASCII filename chunk.
+    /// @param outInodeId Receives the deleted file inode identifier.
+    /// @param outGeneration Receives the committed superblock generation.
+    /// @returns RpcOk on success, or an explicit negative RPC error code.
+    public func UnlinkFile(
+        parentInodeId uint32,
+        name0 uint64,
+        name1 uint64,
+        out outInodeId uint64,
+        out outGeneration uint64
+    ) int32 {
+        outInodeId = 0UL
+        outGeneration = _generation
+
+        let nameLen = SipServiceProtocol.MeasureInlineName16(name0, name1)
+        if nameLen == 0U || !IsLiveDirectory(parentInodeId) {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let fileId = FindChildInode(parentInodeId, name0, name1)
+        if fileId == 0U || fileId > uint32(MaxInodes) {
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        let addr = GetInodeAddr(fileId)
+        if SipAbi.ReadU32(addr + 0x04UL) != KindFile {
+            return SipServiceProtocol.RpcErrNotFound
+        }
+
+        InvalidateCachedInode(fileId)
+        let oldStart = SipAbi.ReadU32(addr + 0x18UL)
+        let oldCount = SipAbi.ReadU32(addr + 0x1CUL)
+        if oldStart >= DataStartBlock4K && oldCount > 0U {
+            FreeBlockExtent(oldStart, oldCount)
+        }
+        WriteInodeRecord(fileId, KindFree, 0U, 0U, 0UL, 0U, 0U, 0UL, 0UL, 0UL)
+        if !CommitMetadataAtomic() {
+            return SipServiceProtocol.RpcErrIo
+        }
+
+        outInodeId = uint64(fileId)
+        outGeneration = _generation
         return SipServiceProtocol.RpcOk
     }
 

@@ -1,15 +1,38 @@
 LIBRARY kernelbase.dll
 EXPORTS
+    AcquireSRWLockExclusive
     CloseHandle
     CreateFileA
     CreateThread
+    DeleteFileA
     ExitProcess
+    FreeLibrary
+    GetCommandLineA
+    GetCurrentProcessId
     GetCurrentThreadId
     GetFileSizeEx
+    GetLastError
     GetModuleHandleA
     GetProcAddress
+    GetProcessHeap
+    GetStdHandle
+    GetSystemTimeAsFileTime
+    HeapAlloc
+    HeapFree
+    HeapReAlloc
+    InitializeSRWLock
+    LoadLibraryA
     QueryPerformanceCounter
+    QueryPerformanceFrequency
     ReadFile
+    ReleaseSRWLockExclusive
+    SetFilePointerEx
+    SetLastError
+    Sleep
+    TlsAlloc
+    TlsFree
+    TlsGetValue
+    TlsSetValue
     VirtualAlloc
     VirtualFree
     WaitForSingleObject
