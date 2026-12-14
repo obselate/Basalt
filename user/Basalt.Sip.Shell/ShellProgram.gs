@@ -258,6 +258,8 @@ public shared class ShellProgram {
         let ctx = ShellContext(dirEp, DirRingBase, fsEp, FsRingBase, ScratchBase)
         ctx.NextReqId = 2UL
 
+        SipAbi.WriteU64(ResultBase + 0x00UL, 0xB0070401UL)
+        SipAbi.MemoryFence()
         var status = ExecuteVerificationPipelines(ctx, seed)
         let roDenials = ctx.RoWriteDenialsVerified
         let filesVerified = ctx.FilesVerified
@@ -266,6 +268,8 @@ public shared class ShellProgram {
         var vkCompOk uint64 = 0UL
         var frameHash uint64 = 0UL
         if status == 1UL {
+            SipAbi.WriteU64(ResultBase + 0x00UL, 0xB0070402UL)
+            SipAbi.MemoryFence()
             if !CompositorWindowClient.ExecuteAndVerify(
                 ctx,
                 gopRoVmo,
@@ -286,6 +290,8 @@ public shared class ShellProgram {
         var picoPeOk uint64 = 0UL
         var picoFrameHash uint64 = 0UL
         if status == 1UL {
+            SipAbi.WriteU64(ResultBase + 0x00UL, 0xB0070403UL)
+            SipAbi.MemoryFence()
             if !ElfPeGuestRunner.ExecuteAndVerify(
                 ctx,
                 tscHz,
@@ -314,6 +320,8 @@ public shared class ShellProgram {
         var cRustFsOk uint64 = 0UL
         var cRustFrameHash uint64 = 0UL
         if status == 1UL {
+            SipAbi.WriteU64(ResultBase + 0x00UL, 0xB0070404UL)
+            SipAbi.MemoryFence()
             if !WindowedAppRunner.ExecuteAndVerify(
                 ctx,
                 tscHz,
@@ -346,6 +354,8 @@ public shared class ShellProgram {
         var consoleRustOk uint64 = 0UL
         var consoleHash uint64 = 0UL
         if status == 1UL {
+            SipAbi.WriteU64(ResultBase + 0x00UL, 0xB0070405UL)
+            SipAbi.MemoryFence()
             if !ConsoleAppRunner.ExecuteAndVerify(
                 ctx,
                 tscHz,
@@ -373,6 +383,8 @@ public shared class ShellProgram {
         var netIpv4Ok uint64 = 0UL
         var ioDigest uint64 = 0UL
         if status == 1UL {
+            SipAbi.WriteU64(ResultBase + 0x00UL, 0xB0070406UL)
+            SipAbi.MemoryFence()
             if !InteractiveIoRunner.ExecuteAndVerify(ctx, out usbXhciOk, out netIpv4Ok, out ioDigest) {
                 status = if usbXhciOk != 0UL && usbXhciOk != 1UL {
                     usbXhciOk
@@ -389,6 +401,8 @@ public shared class ShellProgram {
         var vendorGpuOk uint64 = 0UL
         var dx12FrameHash uint64 = 0UL
         if status == 1UL {
+            SipAbi.WriteU64(ResultBase + 0x00UL, 0xB0070407UL)
+            SipAbi.MemoryFence()
             if !DynamicAppRunner.ExecuteAndVerify(
                 ctx,
                 tscHz,
@@ -430,6 +444,8 @@ public shared class ShellProgram {
         var frameP99Us uint64 = 0UL
         var frameP100Us uint64 = 0UL
         if status == 1UL {
+            SipAbi.WriteU64(ResultBase + 0x00UL, 0xB0070408UL)
+            SipAbi.MemoryFence()
             if !SystemPacingRunner.ExecuteAndVerify(
                 ctx,
                 tscHz,

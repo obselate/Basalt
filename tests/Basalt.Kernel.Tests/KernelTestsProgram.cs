@@ -2221,7 +2221,32 @@ namespace Basalt.Kernel.Tests
                 IommuDomainStore.TryLookupSlptLeaf(gfxPtr->SlptRootPhys, 0x4400_0000UL, out ulong rmrrLeaf) &&
                 (rmrrLeaf & PageTables.AddrMask) == 0x4400_0000UL,
                 "Active SLPT on RMRR device must retain 1-to-1 RMRR page leaf");
+            ulong root4L = IommuDomainStore.ResolveVtdUnitSlptRoot(gfxPtr->SlptRootPhys, 2);
+            ulong root3L = IommuDomainStore.ResolveVtdUnitSlptRoot(gfxPtr->SlptRootPhys, 1);
+            Assert(root4L == (gfxPtr->SlptRootPhys & PageTables.AddrMask) && root3L != 0UL && root3L != root4L,
+                "ResolveVtdUnitSlptRoot must expose PML4 for AW=2 and PDPT PML4[0] for AW=1");
+            IommuDomainStore.SlptLevels = 3;
+            Assert(IommuDomainStore.TryLookupSlptLeaf(root3L, 0x4400_0000UL, out ulong leaf3Rmrr) &&
+                (leaf3Rmrr & PageTables.AddrMask) == 0x4400_0000UL &&
+                IommuDomainStore.TryLookupSlptLeaf(root3L, 0x1_0000_0000UL, out ulong leaf3Dma) &&
+                (leaf3Dma & 1UL) != 0UL,
+                "3-level PDPT root extracted from 4-level SLPT must translate both RMRR and user DMA IOVAs");
+            IommuDomainStore.SlptLevels = 4;
             Assert(KernelAudit.VerifyAll().Passed, "Audit failed with active RMRR + DMA VMO SLPT");
+
+            const ulong SimEcamPhys = 0x0010_6000UL;
+            byte* simEcam = (byte*)KernelPlatform.PhysToVirt(SimEcamPhys);
+            for (int i = 0; i < 256; i++) simEcam[i] = 0;
+            *(ushort*)(simEcam + 0x60 + 2) = 0x0001;
+            *(ushort*)(simEcam + 0x80 + 2) = 0x4007;
+            PciConfig.ArmMsixFunctionMasked(SimEcamPhys, msixCapOffset: 0x80, msiCapOffset: 0x60);
+            Assert((*(ushort*)(simEcam + 0x60 + 2) & 0x0001u) == 0u,
+                "ArmMsixFunctionMasked must keep legacy MSI disabled");
+            Assert((*(ushort*)(simEcam + 0x80 + 2) & 0xC000u) == 0xC000u,
+                "ArmMsixFunctionMasked must set both MSI-X Enable and Function Mask before BAR table programming");
+            PciConfig.SetMsixState(SimEcamPhys, msixCapOffset: 0x80, msiCapOffset: 0x60, enable: true);
+            Assert((*(ushort*)(simEcam + 0x80 + 2) & 0xC000u) == 0x8000u,
+                "SetMsixState(enable: true) must leave MSI-X Enable set and Function Mask cleared");
 
             TaskManager.DestroyHostTask(task);
             Assert(gfxPtr->SlptRootPhys == 0UL && gfxPtr->RmrrSlptRootPhys == rmrrRoot,

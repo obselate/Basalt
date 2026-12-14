@@ -53,6 +53,9 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Non-zero when ECAP.IR indicates this VT-d unit supports hardware Interrupt Remapping.</summary>
         internal byte HasIr;
 
+        /// <summary>Hardware VT-d Context Entry AW encoding selected for this unit (1 for 3-level 39-bit, 2 for 4-level 48-bit).</summary>
+        internal byte AgawCode;
+
         /// <summary>PCI Bus/Device/Function of the AMD-Vi IOMMU capability function itself.</summary>
         internal ushort IommuPciBdf;
 
@@ -371,8 +374,7 @@ namespace Basalt.Kernel.Arch.X86_64
         private static bool InitializeIntelVtdUnits()
         {
             uint unitLimit = AcpiIommu.DrhdCount < MaxUnits ? AcpiIommu.DrhdCount : (uint)MaxUnits;
-            int selectedLevels = 4;
-            byte selectedAgaw = 2;
+            bool any39BitUnit = false;
             bool allCoherent = true;
             bool anyUnitHasIr = false;
 
@@ -411,8 +413,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 }
                 if ((sagaw & 0x04u) == 0u)
                 {
-                    selectedLevels = 3;
-                    selectedAgaw = 1;
+                    any39BitUnit = true;
                 }
                 if ((ecap & 1UL) == 0UL)
                 {
@@ -432,6 +433,8 @@ namespace Basalt.Kernel.Arch.X86_64
                 ulong cap = KernelPlatform.ReadMmioU64(mmio + VtdRegCap);
                 ulong ecap = KernelPlatform.ReadMmioU64(mmio + VtdRegEcap);
                 bool hasIr = (ecap & (1UL << 3)) != 0;
+                uint sagaw = (uint)((cap >> 8) & 0x1FUL);
+                byte unitAgaw = (sagaw & 0x04u) != 0u ? (byte)2 : (byte)1;
 
                 ulong rootPhys = PhysicalAllocator.AllocZeroFrame4K();
                 ulong irtaPhys = hasIr ? PhysicalAllocator.AllocZeroFrame4K() : 0UL;
@@ -468,15 +471,20 @@ namespace Basalt.Kernel.Arch.X86_64
                         }
                         if (dev->HasRmrr != 0)
                         {
-                            if (!IommuDomainStore.TryBuildPermanentRmrrSlpt(dev, IommuBackendKind.IntelVtd, selectedLevels, coherent, out ulong rmrrRoot))
+                            if (!IommuDomainStore.TryBuildPermanentRmrrSlpt(dev, IommuBackendKind.IntelVtd, 4, coherent, out ulong rmrrRoot))
+                            {
+                                return false;
+                            }
+                            ulong hwRmrrRoot = IommuDomainStore.ResolveVtdUnitSlptRoot(rmrrRoot, unitAgaw);
+                            if (hwRmrrRoot == 0UL)
                             {
                                 return false;
                             }
                             byte devFn = (byte)(dev->Bdf & 0xFF);
                             ulong ctxTablePhys = rootVirt[(int)bus * 2] & PageTables.AddrMask;
                             ulong* ctxEntry = (ulong*)(KernelPlatform.PhysToVirt(ctxTablePhys) + ((ulong)devFn * 16UL));
-                            ctxEntry[1] = ((ulong)dev->DomainId << 8) | ((ulong)selectedAgaw & 7UL);
-                            ctxEntry[0] = (rmrrRoot & PageTables.AddrMask) | 1UL;
+                            ctxEntry[1] = ((ulong)dev->DomainId << 8) | ((ulong)unitAgaw & 7UL);
+                            ctxEntry[0] = hwRmrrRoot | 1UL;
                             KernelPlatform.FlushCacheLineIfNeeded((ulong)ctxEntry, coherent);
                         }
                     }
@@ -496,6 +504,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 st->CachingMode = (cap & (1UL << 7)) != 0UL ? (byte)1 : (byte)0;
                 st->PsiSupported = (cap & (1UL << 39)) != 0UL ? (byte)1 : (byte)0;
                 st->HasIr = hasIr ? (byte)1 : (byte)0;
+                st->AgawCode = unitAgaw;
                 st->MmioBasePhys = mmio;
                 st->RootTablePhys = rootPhys;
                 st->IrtaTablePhys = irtaPhys;
@@ -561,7 +570,12 @@ namespace Basalt.Kernel.Arch.X86_64
                 return false;
             }
 
-            IommuDomainStore.ActivateHardware(IommuBackendKind.IntelVtd, selectedLevels, selectedAgaw, allCoherent);
+            IommuDomainStore.ActivateHardware(
+                IommuBackendKind.IntelVtd,
+                4,
+                2,
+                allCoherent,
+                maxIovaOverride: any39BitUnit ? (1UL << 39) : 0UL);
             return true;
         }
 
@@ -1074,11 +1088,13 @@ namespace Basalt.Kernel.Arch.X86_64
                 effAgaw = IommuDomainStore.AgawCode;
             }
 
-            if (installPresent)
+            byte hwAgaw = unit->AgawCode != 0 ? unit->AgawCode : effAgaw;
+            ulong hwRoot = installPresent ? IommuDomainStore.ResolveVtdUnitSlptRoot(effRoot, hwAgaw) : 0UL;
+            if (installPresent && hwRoot != 0UL)
             {
-                ctxEntry[1] = ((ulong)effDomain << 8) | ((ulong)effAgaw & 7UL);
+                ctxEntry[1] = ((ulong)effDomain << 8) | ((ulong)hwAgaw & 7UL);
                 KernelPlatform.FlushCacheLineIfNeeded((ulong)ctxEntry, unit->Coherent != 0);
-                ctxEntry[0] = (effRoot & PageTables.AddrMask) | 1UL;
+                ctxEntry[0] = hwRoot | 1UL;
                 KernelPlatform.FlushCacheLineIfNeeded((ulong)ctxEntry, unit->Coherent != 0);
             }
             else

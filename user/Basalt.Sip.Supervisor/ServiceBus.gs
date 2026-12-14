@@ -154,6 +154,7 @@ public shared class ServiceBus {
     /// Boots NVME.EXE, FS.EXE, GPUDRV.EXE, COMP.EXE, and SHELL.EXE via the production service bus, verifies all storage and graphics pipelines, and leaves core services resident.
     /// @param bootInfoVaddr Mapped virtual base address of BasaltBootInfo v1.
     /// @param seed Deterministic 64-bit boot seed.
+    /// @param resultVaddr Root supervisor result telemetry VMO virtual base address for live progress breadcrumbs.
     /// @param outSvcBusOk Receives 1 when service bus brokering and driver respawns succeeded, or an error diagnostic.
     /// @param outFsPersistedOk Receives 1 when BasaltFS v1 persisted across NVMe driver respawn, or 0.
     /// @param outShellPipesOk Receives 1 when all structured G# shell capability pipelines passed, or 0.
@@ -185,6 +186,7 @@ public shared class ServiceBus {
     public func BootAndVerifyServices(
         bootInfoVaddr uint64,
         seed uint64,
+        resultVaddr uint64,
         out outSvcBusOk uint64,
         out outFsPersistedOk uint64,
         out outShellPipesOk uint64,
@@ -503,18 +505,21 @@ public shared class ServiceBus {
         }
         _initialized = 1UL
 
+        WriteProgressBreadcrumb(resultVaddr, 0xB0070301UL)
         if !StartNvmeService() {
             ShutdownAllServices()
             outSvcBusOk = 0xDEAD3B05UL
             return false
         }
 
+        WriteProgressBreadcrumb(resultVaddr, 0xB0070302UL)
         if !StartFsService(fsImgVmo, fsImgBytes) {
             ShutdownAllServices()
             outSvcBusOk = 0xDEAD3B06UL
             return false
         }
 
+        WriteProgressBreadcrumb(resultVaddr, 0xB0070303UL)
         if !GraphicsServiceHost.StartGraphicsStack(bootInfoVaddr, _faultEp, TrackedHandlesBase) {
             outGpuVkOk = GraphicsServiceHost.LastStartError
             ShutdownAllServices()
@@ -522,12 +527,15 @@ public shared class ServiceBus {
             return false
         }
 
+        WriteProgressBreadcrumb(resultVaddr, 0xB0070304UL)
         if !IoServiceHost.StartIoStack(bootInfoVaddr, _faultEp, TrackedHandlesBase) {
             outUsbXhciOk = IoServiceHost.LastStartError
             ShutdownAllServices()
             outSvcBusOk = 0xDEAD6200UL
             return false
         }
+
+        WriteProgressBreadcrumb(resultVaddr, 0xB0070305UL)
 
         var shellDirRingVmo uint64 = 0UL
         var shellResVmo uint64 = 0UL
@@ -759,6 +767,10 @@ public shared class ServiceBus {
 
         var shellDone = false
         while !shellDone {
+            let curProgress = SipAbi.ReadU64(ShellResultBase + 0x00UL)
+            if (curProgress & 0xFFFF0000UL) == 0xB0070000UL {
+                WriteProgressBreadcrumb(resultVaddr, curProgress)
+            }
             var didWork = false
 
             if DrainFaultsAndRespawn() {
@@ -932,6 +944,16 @@ public shared class ServiceBus {
         outFsPersistedOk = 1UL
         outShellPipesOk = 1UL
         return true
+    }
+
+    /// Writes a live boot-progress breadcrumb into the root supervisor result VMO detail slot for bare-metal timeout diagnosis.
+    /// @param resultVaddr Root supervisor result telemetry VMO virtual base address.
+    /// @param stageCode 64-bit progress stage tag written into resultVaddr + 0x68.
+    private func WriteProgressBreadcrumb(resultVaddr uint64, stageCode uint64) void {
+        if resultVaddr != 0UL {
+            SipAbi.WriteU64(resultVaddr + 0x68UL, stageCode)
+            SipAbi.MemoryFence()
+        }
     }
 
     /// Cleanly shuts down resident COMP.EXE, GPUDRV.EXE, FS.EXE, and NVME.EXE services and releases all ServiceBus VMOs, handles, and DeviceCap leases.

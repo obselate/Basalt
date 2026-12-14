@@ -92,7 +92,8 @@ public shared class UsbInputProgram {
 
         SipAbi.MemoryFence()
         let tscHz = SipAbi.ReadU64(CtrlRingVaddr + 0x28UL)
-        if !XhciController.Initialize(devCap, tscHz) {
+        let bar0Bytes = SipAbi.ReadU64(CtrlRingVaddr + 0x30UL)
+        if !XhciController.Initialize(devCap, tscHz, bar0Bytes) {
             let err = if XhciController.LastInitError != 0UL {
                 XhciController.LastInitError
             } else {

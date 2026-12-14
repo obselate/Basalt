@@ -58,6 +58,9 @@ public shared class IoServiceHost {
     /// Root DeviceCap handle for the PCIe xHCI USB 3.0 controller.
     private var _xhciRootDevCap uint64 = 0UL
 
+    /// Page-rounded BAR 0 byte length for the selected PCIe xHCI controller.
+    private var _xhciBar0Size uint64 = 0UL
+
     /// Root DeviceCap handle for PCIe virtio-net-pci.
     private var _netRootDevCap uint64 = 0UL
 
@@ -125,6 +128,7 @@ public shared class IoServiceHost {
         NetHealthy = 0U
         NetPresent = 0U
         _xhciRootDevCap = 0UL
+        _xhciBar0Size = 0UL
         _netRootDevCap = 0UL
         LastStartError = 0UL
         let rawTsc = SipAbi.ReadU64(bootInfoVaddr + 0x10UL)
@@ -134,10 +138,6 @@ public shared class IoServiceHost {
             2000000000UL
         }
 
-        if !FindBootDeviceByClass(bootInfoVaddr, 0x0C0330U, 0xFFFFFFU, 0U, out _xhciRootDevCap) {
-            LastStartError = 0xDEAD6201UL
-            return false
-        }
         if FindBootDeviceByClass(bootInfoVaddr, 0x020000U, 0xFFFF00U, 0x1AF4U, out _netRootDevCap) {
             NetPresent = 1U
         }
@@ -160,7 +160,7 @@ public shared class IoServiceHost {
             return false
         }
 
-        if !StartUsbService() {
+        if !TryStartAnyXhciController(bootInfoVaddr) {
             ShutdownIoStack()
             return false
         }
@@ -375,6 +375,7 @@ public shared class IoServiceHost {
         SipServiceProtocol.InitSessionRing(UsbCtrlRingBase, 1U)
         SipAbi.WriteU64(UsbCtrlRingBase + 0x20UL, 0UL)
         SipAbi.WriteU64(UsbCtrlRingBase + 0x28UL, _tscHz)
+        SipAbi.WriteU64(UsbCtrlRingBase + 0x30UL, _xhciBar0Size)
         SipAbi.MemoryFence()
 
         UsbLaunchTag = 0x3E010001UL + uint64(UsbRestartCount)
@@ -507,6 +508,44 @@ public shared class IoServiceHost {
 
         NetHealthy = 1U
         return true
+    }
+
+    /// Attempts to start XHCI.EXE across all discovered PCIe xHCI controllers, trying MSI-X endpoints before legacy MSI endpoints.
+    /// @param bootInfoVaddr Mapped BasaltBootInfo virtual base address.
+    /// @returns True when an xHCI controller initialized cleanly.
+    private func TryStartAnyXhciController(bootInfoVaddr uint64) bool {
+        let devCount = uint64(SipAbi.ReadU32(bootInfoVaddr + 0x28UL))
+        let devTableOff = uint64(SipAbi.ReadU32(bootInfoVaddr + 0x2CUL))
+        var foundAny = false
+        var pass uint32 = 0U
+        while pass < 2U {
+            let wantMsix = pass == 0U
+            var i uint64 = 0UL
+            while i < devCount {
+                let entry = bootInfoVaddr + devTableOff + (i * 128UL)
+                let devCap = SipAbi.ReadU64(entry + 0x00UL)
+                let classRev = SipAbi.ReadU32(entry + 0x10UL)
+                let msixCount = uint64(SipAbi.ReadU16(entry + 0x14UL))
+                let bar0Size = SipAbi.ReadU64(entry + 0x28UL)
+                let hasMsix = msixCount > 0UL
+                if devCap != 0UL && (classRev >> 8) == 0x0C0330U && bar0Size >= 0x2000UL && hasMsix == wantMsix {
+                    foundAny = true
+                    _xhciRootDevCap = devCap
+                    _xhciBar0Size = bar0Size
+                    if StartUsbService() {
+                        return true
+                    }
+                    _xhciRootDevCap = 0UL
+                    _xhciBar0Size = 0UL
+                }
+                i = i + 1UL
+            }
+            pass = pass + 1U
+        }
+        if !foundAny && LastStartError == 0UL {
+            LastStartError = 0xDEAD6201UL
+        }
+        return false
     }
 
     /// Scans the BasaltBootInfo PCIe device directory for an endpoint matching class/subclass/prog-if and optional vendor ID.

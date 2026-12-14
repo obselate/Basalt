@@ -5,7 +5,7 @@ import Basalt.Sip.Common
 /// Drives bare-metal vendor PCIe Class 0x03 GPUs (AMD Radeon CRTC and 2D blit engine, Intel, and NVIDIA ReBAR VRAM apertures) inside the Ring-3 IOMMU capsule.
 public shared class VendorPcieGpuDevice {
     /// Virtual mapping base for the vendor GPU non-prefetchable MMIO control register BAR (UC+NX).
-    public const MmioVirtBase uint64 = 0x0000008004000000UL
+    public const MmioVirtBase uint64 = 0x0000008030000000UL
 
     /// Virtual mapping base for the vendor GPU 64 KiB IOMMU command ring DMA VMO.
     public const DmaVirtBase uint64 = 0x0000008005000000UL
