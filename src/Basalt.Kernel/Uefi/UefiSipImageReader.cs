@@ -18,12 +18,12 @@ namespace Basalt.Kernel.Uefi
         internal nuint ByteLength;
     }
 
-    /// <summary>Static descriptor table holding up to 32 dynamically discovered <see cref="StagedBootImage"/> entries.</summary>
+    /// <summary>Static descriptor table holding up to 48 dynamically discovered <see cref="StagedBootImage"/> entries.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct StagedBootImageTable
     {
-        /// <summary>Raw byte backing store sized for 32 staged boot image descriptors.</summary>
-        internal fixed byte Bytes[32 * 24];
+        /// <summary>Raw byte backing store sized for 48 staged boot image descriptors.</summary>
+        internal fixed byte Bytes[48 * 24];
     }
 
     /// <summary>Dynamically enumerates and stages Ring-3 G# SIPs and foreign guests from \EFI\BASALT\ prior to ExitBootServices.</summary>
@@ -42,7 +42,7 @@ namespace Basalt.Kernel.Uefi
         private const uint EfiLoaderData = 2u;
 
         /// <summary>Maximum number of binaries dynamically staged from \EFI\BASALT\.</summary>
-        internal const uint MaxStagedImages = 32u;
+        internal const uint MaxStagedImages = 48u;
 
         /// <summary>Maximum byte size supported per staged binary (32 MiB).</summary>
         internal const nuint MaxSipBytes = 32u * 1024u * 1024u;

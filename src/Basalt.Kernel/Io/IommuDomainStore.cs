@@ -125,6 +125,9 @@ namespace Basalt.Kernel.Io
 
         /// <summary>Ring-3 virtual base addresses currently mapped for BARs 0..5 inside <see cref="OwnerTaskId"/>, or 0 if unmapped.</summary>
         internal fixed ulong BarMappedVirt[6];
+
+        /// <summary>Actual Ring-3 mapped aperture byte lengths for BARs 0..5 (clamped to 256 MiB for large ReBAR VRAM windows).</summary>
+        internal fixed ulong BarMappedBytes[6];
     }
 
     /// <summary>Tracks one active VMO-to-IOVA hardware DMA binding inside a device's IOMMU domain.</summary>
@@ -220,7 +223,7 @@ namespace Basalt.Kernel.Io
     internal unsafe struct DeviceTableStorage
     {
         /// <summary>Raw byte backing store sized for 32 device descriptors.</summary>
-        internal fixed byte Bytes[32 * 320];
+        internal fixed byte Bytes[32 * 384];
     }
 
     /// <summary>Static storage buffer holding up to 128 <see cref="DmaBindingEntry"/> records.</summary>
@@ -239,12 +242,12 @@ namespace Basalt.Kernel.Io
         internal fixed byte Bytes[64 * 64];
     }
 
-    /// <summary>Static storage tracking up to 64 permanent boot IOMMU hardware table physical frame addresses.</summary>
+    /// <summary>Static storage tracking up to 1024 permanent boot IOMMU hardware table physical frame addresses.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct PermanentIommuFrameStorage
     {
         /// <summary>4 KiB-aligned physical frame addresses owned permanently by boot IOMMU hardware tables.</summary>
-        internal fixed ulong Frames[64];
+        internal fixed ulong Frames[1024];
     }
 
     /// <summary>Implements dual-target IOMMU domain tables, Second-Level Page Tables, Calls 12..14, IRQ events, and HW-01 synchronous teardown.</summary>
@@ -260,7 +263,10 @@ namespace Basalt.Kernel.Io
         internal const int MaxIrqEvents = 64;
 
         /// <summary>Maximum permanent boot IOMMU hardware table 4 KiB frames tracked for KernelAudit.</summary>
-        internal const int MaxPermanentHwFrames = 64;
+        internal const int MaxPermanentHwFrames = 1024;
+
+        /// <summary>Maximum Ring-3 BAR aperture window mapped per Call 13 invocation (256 MiB).</summary>
+        internal const ulong MaxMappedBarBytes = 256UL * 1024UL * 1024UL;
 
         /// <summary>First CPU IDT interrupt vector reserved for remapped PCIe MSI-X device events (0x40..0x7F).</summary>
         internal const byte VectorDeviceIrqBase = 0x40;
@@ -658,8 +664,10 @@ namespace Basalt.Kernel.Io
         /// <param name="coherent">True when hardware IOMMU page walks snoop CPU caches.</param>
         internal static void ActivateHardware(IommuBackendKind kind, int slptLevels, byte agawCode, bool coherent)
         {
-            BackendKind = kind == IommuBackendKind.IntelVtd ? IommuBackendKind.IntelVtd : IommuBackendKind.None;
-            IsHardwareActive = BackendKind == IommuBackendKind.IntelVtd;
+            BackendKind = (kind == IommuBackendKind.IntelVtd || kind == IommuBackendKind.AmdVi)
+                ? kind
+                : IommuBackendKind.None;
+            IsHardwareActive = BackendKind != IommuBackendKind.None;
             IsPageWalkCoherent = coherent;
             SlptLevels = slptLevels == 3 ? 3 : 4;
             AgawCode = agawCode;
@@ -694,6 +702,7 @@ namespace Basalt.Kernel.Io
                     for (int b = 0; b < 6; b++)
                     {
                         slot->BarMappedVirt[b] = 0;
+                        slot->BarMappedBytes[b] = 0;
                     }
                     DeviceCount++;
                     return id;
@@ -1403,11 +1412,12 @@ namespace Basalt.Kernel.Io
 
             ulong barPhys = dev->BarBasePhys[barIndex];
             ulong barSize = dev->BarByteSize[barIndex];
-            if (barPhys == 0 || barSize == 0 || barSize > (256UL * 1024UL * 1024UL))
+            if (barPhys == 0 || barSize == 0 || barSize > PciConfig.MaxBarByteSize)
             {
                 return KernelStatus.InvalidArgument;
             }
-            if (targetVaddr + barSize > VmoStore.UserMapMax || targetVaddr + barSize < targetVaddr)
+            ulong mapBytes = barSize > MaxMappedBarBytes ? MaxMappedBarBytes : barSize;
+            if (targetVaddr + mapBytes > VmoStore.UserMapMax || targetVaddr + mapBytes < targetVaddr)
             {
                 return KernelStatus.InvalidArgument;
             }
@@ -1416,7 +1426,7 @@ namespace Basalt.Kernel.Io
                 return KernelStatus.Busy;
             }
 
-            uint pageCount = (uint)(barSize >> 12);
+            uint pageCount = (uint)(mapBytes >> 12);
             uint mappablePages = 0;
             for (uint p = 0; p < pageCount; p++)
             {
@@ -1435,6 +1445,11 @@ namespace Basalt.Kernel.Io
                 return KernelStatus.AccessDenied;
             }
 
+            bool hasMsixOnBar = dev->MsixCapOffset != 0 &&
+                dev->MsixTableCount > 0 &&
+                (dev->MsixTableBir == barIndex || dev->MsixPbaBir == barIndex);
+            bool useWriteCombining = !hasMsixOnBar && (dev->BarPrefetchableMask & (byte)(1u << (int)barIndex)) != 0;
+
             caller->TrampolineOnlyPt = 0;
             for (uint p = 0; p < pageCount; p++)
             {
@@ -1443,7 +1458,10 @@ namespace Basalt.Kernel.Io
                 {
                     continue;
                 }
-                if (!PageTables.MapUserMmio4K(caller->Pml4Physical, targetVaddr + off, barPhys + off, flushLocalTlb: false))
+                bool mappedPage = useWriteCombining
+                    ? PageTables.MapUserWc4K(caller->Pml4Physical, targetVaddr + off, barPhys + off, writable: true, flushLocalTlb: false)
+                    : PageTables.MapUserMmio4K(caller->Pml4Physical, targetVaddr + off, barPhys + off, flushLocalTlb: false);
+                if (!mappedPage)
                 {
                     for (uint k = 0; k < p; k++)
                     {
@@ -1459,6 +1477,7 @@ namespace Basalt.Kernel.Io
 
             SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: dev->BoundVmoCount > 0, disableIntx: true);
             dev->BarMappedVirt[barIndex] = targetVaddr;
+            dev->BarMappedBytes[barIndex] = mapBytes;
             outMappedVaddr = targetVaddr;
             return KernelStatus.Ok;
         }
@@ -1515,16 +1534,26 @@ namespace Basalt.Kernel.Io
             {
                 return devSt;
             }
-            if (dev->MsixCapOffset == 0 || vectorIndex >= dev->MsixTableCount || dev->MsixTableBir >= 6)
+            bool useLegacyMsi = dev->MsixCapOffset == 0 && dev->MsiCapOffset >= 0x40 && vectorIndex == 0u && dev->EcamPhys != 0;
+            ulong msixEntryPhys = 0;
+            if (useLegacyMsi)
             {
-                return KernelStatus.InvalidArgument;
+                msixEntryPhys = dev->EcamPhys | ((ulong)dev->MsiCapOffset << 48) | 1UL;
             }
-            ulong tableBarPhys = dev->BarBasePhys[dev->MsixTableBir];
-            ulong tableBarSize = dev->BarByteSize[dev->MsixTableBir];
-            ulong entryOffset = (ulong)dev->MsixTableOffset + ((ulong)vectorIndex * 16UL);
-            if (tableBarPhys == 0 || entryOffset + 16UL > tableBarSize)
+            else
             {
-                return KernelStatus.InvalidArgument;
+                if (dev->MsixCapOffset == 0 || vectorIndex >= dev->MsixTableCount || dev->MsixTableBir >= 6)
+                {
+                    return KernelStatus.InvalidArgument;
+                }
+                ulong tableBarPhys = dev->BarBasePhys[dev->MsixTableBir];
+                ulong tableBarSize = dev->BarByteSize[dev->MsixTableBir];
+                ulong entryOffset = (ulong)dev->MsixTableOffset + ((ulong)vectorIndex * 16UL);
+                if (tableBarPhys == 0 || entryOffset + 16UL > tableBarSize)
+                {
+                    return KernelStatus.InvalidArgument;
+                }
+                msixEntryPhys = tableBarPhys + entryOffset;
             }
 
             uint freeIrqId = 0;
@@ -1594,11 +1623,13 @@ namespace Basalt.Kernel.Io
             ev->InterruptCount = 0;
             ev->CpuVector = cpuVec;
 
-            ulong msixEntryPhys = tableBarPhys + entryOffset;
             if (!KernelPlatform.IommuProgramIrteAndMsix(dev->UnitIndex, irteIdx, dev->Bdf, cpuVec, msixEntryPhys, enable: true))
             {
                 SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: false, disableIntx: true);
-                SyncDeviceMsixStateLocked(dev, enable: false);
+                if (!useLegacyMsi)
+                {
+                    SyncDeviceMsixStateLocked(dev, enable: false);
+                }
                 TaskManager.ClearSlotForLinearMoveLocked(caller, slotIdx);
                 ev->Active = 0;
                 ev->DeviceId = 0;
@@ -1610,7 +1641,10 @@ namespace Basalt.Kernel.Io
                 return KernelStatus.HardwareError;
             }
             dev->ActiveIrqCount++;
-            SyncDeviceMsixStateLocked(dev, enable: true);
+            if (!useLegacyMsi)
+            {
+                SyncDeviceMsixStateLocked(dev, enable: true);
+            }
             return KernelStatus.Ok;
         }
 
@@ -2160,10 +2194,10 @@ namespace Basalt.Kernel.Io
                 for (int b = 0; b < 6; b++)
                 {
                     ulong mappedVirt = dev->BarMappedVirt[b];
-                    ulong barSize = dev->BarByteSize[b];
-                    if (mappedVirt != 0 && barSize != 0)
+                    ulong mappedLen = dev->BarMappedBytes[b];
+                    if (mappedVirt != 0 && mappedLen != 0)
                     {
-                        uint pageCount = (uint)(barSize >> 12);
+                        uint pageCount = (uint)(mappedLen >> 12);
                         for (uint p = 0; p < pageCount; p++)
                         {
                             ulong off = (ulong)p * PageTables.Page4K;
@@ -2175,6 +2209,7 @@ namespace Basalt.Kernel.Io
                         }
                     }
                     dev->BarMappedVirt[b] = 0;
+                    dev->BarMappedBytes[b] = 0;
                 }
                 if (unmappedAnyBar)
                 {
@@ -2190,6 +2225,7 @@ namespace Basalt.Kernel.Io
                 for (int b = 0; b < 6; b++)
                 {
                     dev->BarMappedVirt[b] = 0;
+                    dev->BarMappedBytes[b] = 0;
                 }
             }
 
@@ -2245,13 +2281,24 @@ namespace Basalt.Kernel.Io
         {
             bool synced = true;
             DeviceDescriptor* dev = GetDevicePtr(ev->DeviceId);
-            if (dev != null && dev->Active != 0 && dev->MsixTableBir < 6 && IsHardwareActive)
+            if (dev != null && dev->Active != 0 && IsHardwareActive)
             {
-                ulong tableBarPhys = dev->BarBasePhys[dev->MsixTableBir];
-                ulong msixEntryPhys = tableBarPhys != 0
-                    ? (tableBarPhys + dev->MsixTableOffset + ((ulong)ev->MsixVectorIndex * 16UL))
-                    : 0UL;
-                synced = KernelPlatform.IommuProgramIrteAndMsix(dev->UnitIndex, ev->IrteIndex, dev->Bdf, ev->CpuVector, msixEntryPhys, enable: false);
+                ulong msixEntryPhys = 0UL;
+                if (dev->MsixCapOffset == 0 && dev->MsiCapOffset >= 0x40 && ev->MsixVectorIndex == 0u && dev->EcamPhys != 0)
+                {
+                    msixEntryPhys = dev->EcamPhys | ((ulong)dev->MsiCapOffset << 48) | 1UL;
+                }
+                else if (dev->MsixCapOffset != 0 && dev->MsixTableBir < 6)
+                {
+                    ulong tableBarPhys = dev->BarBasePhys[dev->MsixTableBir];
+                    msixEntryPhys = tableBarPhys != 0
+                        ? (tableBarPhys + dev->MsixTableOffset + ((ulong)ev->MsixVectorIndex * 16UL))
+                        : 0UL;
+                }
+                if (msixEntryPhys != 0UL || dev->MsixCapOffset != 0)
+                {
+                    synced = KernelPlatform.IommuProgramIrteAndMsix(dev->UnitIndex, ev->IrteIndex, dev->Bdf, ev->CpuVector, msixEntryPhys, enable: false);
+                }
                 if (!synced)
                 {
                     dev->Quarantined = 1u;

@@ -65,8 +65,14 @@ namespace Basalt.Verify
                 string vtdSerial = LaunchQemuAndReadSerial(repoRoot, "stage5-vtd", attachNvme: true, enableVtd: true);
                 List<TelemetryEvent> vtdEvents = TelemetryParser.Parse(vtdSerial);
                 AssertCommonStage1Events(vtdEvents, "stage5-vtd");
-                AssertStage5VtdEvents(vtdEvents, expectedSeed);
+                AssertStage5IommuEvents(vtdEvents, expectedSeed, "vtd");
                 Console.WriteLine($"[VERIFY] QEMU mode=stage5-vtd ok ({vtdEvents.Count} @EVENT records verified, exit=33)");
+
+                string amdviSerial = LaunchQemuAndReadSerial(repoRoot, "stage5-amdvi", attachNvme: true, enableVtd: false, enableAmdVi: true);
+                List<TelemetryEvent> amdviEvents = TelemetryParser.Parse(amdviSerial);
+                AssertCommonStage1Events(amdviEvents, "stage5-amdvi");
+                AssertStage5IommuEvents(amdviEvents, expectedSeed, "amdvi");
+                Console.WriteLine($"[VERIFY] QEMU mode=stage5-amdvi ok ({amdviEvents.Count} @EVENT records verified, exit=33)");
                 return;
             }
 
@@ -108,7 +114,7 @@ namespace Basalt.Verify
             Console.WriteLine($"[VERIFY] QEMU mode={runMode} ok ({events.Count} @EVENT records verified, exit=33)");
         }
 
-        /// <summary>Launches headless QEMU with OVMF, optional NVMe disk, and optional Intel VT-d IOMMU, enforcing exit code 33.</summary>
+        /// <summary>Launches headless QEMU with OVMF, optional NVMe disk, and optional Intel VT-d or AMD-Vi IOMMU, enforcing exit code 33.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="runMode">Mode label for log file naming.</param>
         /// <param name="attachNvme">True to attach a dedicated 16 MiB raw NVMe namespace with serial=deadbeef.</param>
@@ -116,8 +122,9 @@ namespace Basalt.Verify
         /// <param name="timeoutMs">Maximum wall-clock milliseconds allowed before killing QEMU.</param>
         /// <param name="attachVirtioGpu">True to attach a modern virtio-gpu-pci endpoint behind Intel VT-d (iommu_platform=on).</param>
         /// <param name="attachIoPeripherals">True to attach xHCI USB keyboard/mouse, virtio-net-pci behind VT-d, QMP socket, and host L2 UDP peer.</param>
+        /// <param name="enableAmdVi">True to enable q35 split irqchip and amd-iommu with intremap, dma-remap, and xtsup.</param>
         /// <returns>Complete captured COM1 serial output.</returns>
-        private static string LaunchQemuAndReadSerial(string repoRoot, string runMode, bool attachNvme, bool enableVtd, int timeoutMs = 20000, bool attachVirtioGpu = false, bool attachIoPeripherals = false)
+        private static string LaunchQemuAndReadSerial(string repoRoot, string runMode, bool attachNvme, bool enableVtd, int timeoutMs = 20000, bool attachVirtioGpu = false, bool attachIoPeripherals = false, bool enableAmdVi = false)
         {
             using QemuIoPeerHarness? ioHarness = attachIoPeripherals ? new QemuIoPeerHarness(repoRoot) : null;
             string espImg = Path.Combine(repoRoot, "artifacts", "basalt-esp.img");
@@ -144,6 +151,7 @@ namespace Basalt.Verify
             }
 
             bool useKvm = ProcessRunner.CanAccessKvm();
+            bool enableIommu = enableVtd || enableAmdVi;
             var qemuArgs = new List<string>
             {
                 "-nodefaults",
@@ -151,7 +159,7 @@ namespace Basalt.Verify
                 "-vga", "std",
                 "-monitor", "none",
                 "-no-reboot",
-                "-machine", enableVtd ? (attachIoPeripherals ? "q35,kernel-irqchip=split,i8042=off" : "q35,kernel-irqchip=split") : "q35",
+                "-machine", enableIommu ? (attachIoPeripherals ? "q35,kernel-irqchip=split,i8042=off" : "q35,kernel-irqchip=split") : "q35",
                 "-smp", "4",
                 "-m", "512M",
                 "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
@@ -166,6 +174,10 @@ namespace Basalt.Verify
             if (enableVtd)
             {
                 qemuArgs.AddRange(["-device", "intel-iommu,intremap=on,caching-mode=on,eim=on"]);
+            }
+            else if (enableAmdVi)
+            {
+                qemuArgs.AddRange(["-device", "amd-iommu,intremap=on,dma-remap=on,xtsup=on"]);
             }
             if (attachNvme)
             {
@@ -634,26 +646,28 @@ namespace Basalt.Verify
             TelemetryParser.RequirePass(events, "stage5", "complete");
         }
 
-        /// <summary>Asserts Stage 5 Boot 2 telemetry proving Intel VT-d default-deny, MSI-X mediation, Ring-3 G# NVMe DMA, and rogue DMA containment.</summary>
+        /// <summary>Asserts Stage 5 IOMMU telemetry proving Intel VT-d or AMD-Vi default-deny, MSI-X mediation, Ring-3 G# NVMe DMA, and rogue DMA containment.</summary>
         /// <param name="events">Parsed telemetry events.</param>
         /// <param name="expectedSeed">Expected 64-bit deterministic seed.</param>
-        private static void AssertStage5VtdEvents(List<TelemetryEvent> events, ulong expectedSeed)
+        /// <param name="expectedKind">Expected hardware IOMMU kind string ("vtd" or "amdvi").</param>
+        private static void AssertStage5IommuEvents(List<TelemetryEvent> events, ulong expectedSeed, string expectedKind)
         {
             TelemetryEvent cfg = TelemetryParser.RequirePass(events, "boot", "config");
             if (cfg.GetString("mode") != "verify" || cfg.GetUInt64("stage_req") != 5 || cfg.GetUInt64("seed") != expectedSeed || cfg.GetUInt64("source") != 1)
             {
-                throw new InvalidOperationException("Stage 5 VT-d boot/config telemetry mismatch");
+                throw new InvalidOperationException($"Stage 5 {expectedKind} boot/config telemetry mismatch");
             }
-            AssertSmpBringUpEvents(events, "stage5-vtd");
+            AssertSmpBringUpEvents(events, $"stage5-{expectedKind}");
             TelemetryEvent initEv = TelemetryParser.RequirePass(events, "iommu", "init");
+            ulong tableFound = expectedKind == "amdvi" ? initEv.GetUInt64("ivrs") : initEv.GetUInt64("dmar");
             if (initEv.GetUInt64("active") != 1 ||
-                initEv.GetString("kind") != "vtd" ||
+                initEv.GetString("kind") != expectedKind ||
                 initEv.GetUInt64("intremap") != 1 ||
-                initEv.GetUInt64("dmar") == 0 ||
+                tableFound == 0 ||
                 initEv.GetUInt64("devices") == 0 ||
                 initEv.GetUInt64("iommu_frames") == 0)
             {
-                throw new InvalidOperationException("Stage 5 VT-d iommu/init telemetry mismatch");
+                throw new InvalidOperationException($"Stage 5 {expectedKind} iommu/init telemetry mismatch");
             }
             TelemetryEvent stageEv = TelemetryParser.RequirePass(events, "stage5", "nvme_sip_stage");
             if (stageEv.GetUInt64("nvme_bytes") == 0 || stageEv.GetUInt64("msix_vectors") < 2 || stageEv.GetUInt64("leaked") != 0)

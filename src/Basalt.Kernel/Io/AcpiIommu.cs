@@ -59,10 +59,13 @@ namespace Basalt.Kernel.Io
 
     /// <summary>Stores one validated AMD-Vi I/O Virtualization Hardware Definition (IVHD) entry from ACPI IVRS.</summary>
     [StructLayout(LayoutKind.Sequential)]
-    internal struct IvrsIvhdUnit
+    internal unsafe struct IvrsIvhdUnit
     {
         /// <summary>MMIO register base physical address of this AMD-Vi IOMMU unit.</summary>
         internal ulong IommuBasePhys;
+
+        /// <summary>64-bit Extended Feature Register image from IVHD type 0x11 or 0x40 headers, or 0 for type 0x10.</summary>
+        internal ulong EfrImage;
 
         /// <summary>PCI segment group served by this IVHD unit.</summary>
         internal ushort Segment;
@@ -85,8 +88,26 @@ namespace Basalt.Kernel.Io
         /// <summary>IVHD flags byte (bit 4 indicates IOTLB support).</summary>
         internal byte Flags;
 
+        /// <summary>Non-zero when an IVHD All device entry or catch-all fallback applies to this segment.</summary>
+        internal byte IncludeAll;
+
+        /// <summary>Number of explicit PCI endpoint BDF scopes recorded in <see cref="ExplicitScopeBdfs"/>.</summary>
+        internal byte ScopeCount;
+
+        /// <summary>Number of explicit PCI BDF ranges recorded in <see cref="BdfRanges"/>.</summary>
+        internal byte RangeCount;
+
         /// <summary>Explicit alignment padding.</summary>
-        internal ushort Pad;
+        internal byte Pad0;
+
+        /// <summary>Explicit alignment padding.</summary>
+        internal ushort Pad1;
+
+        /// <summary>Up to 8 explicit PCI Bus/Device/Function scopes attached to this IVHD unit.</summary>
+        internal fixed ushort ExplicitScopeBdfs[8];
+
+        /// <summary>Up to 8 inclusive PCI Bus/Device/Function ranges packed as (endBdf &lt;&lt; 16) | startBdf.</summary>
+        internal fixed uint BdfRanges[8];
     }
 
     /// <summary>Fixed static backing store for up to 4 <see cref="McfgSegmentEntry"/> records.</summary>
@@ -110,7 +131,7 @@ namespace Basalt.Kernel.Io
     internal unsafe struct IvrsIvhdStorage
     {
         /// <summary>Raw byte storage for IVRS IVHD units.</summary>
-        internal fixed byte Bytes[4 * 48];
+        internal fixed byte Bytes[4 * 128];
     }
 
     /// <summary>Dual-target parser for static ACPI MCFG (PCIe ECAM), DMAR (Intel VT-d), and IVRS (AMD-Vi) hardware tables.</summary>
@@ -404,6 +425,65 @@ namespace Basalt.Kernel.Io
             return false;
         }
 
+        /// <summary>Matches a PCI segment and BDF to its owning AMD-Vi IVHD unit, checking explicit scopes and ranges before catch-all entries.</summary>
+        /// <param name="segment">PCI segment group number.</param>
+        /// <param name="bdf">16-bit PCI Bus/Device/Function identifier.</param>
+        /// <param name="unitIndex">Receives the matching zero-based IVHD unit index.</param>
+        /// <returns>True if an IVHD unit governs <paramref name="bdf"/>.</returns>
+        internal static bool TryMatchIvhdUnit(ushort segment, ushort bdf, out byte unitIndex)
+        {
+            unitIndex = 0;
+            for (uint i = 0; i < IvhdCount; i++)
+            {
+                IvrsIvhdUnit* unit = GetIvhdUnit(i);
+                if (unit->Segment != segment)
+                {
+                    continue;
+                }
+                for (byte s = 0; s < unit->ScopeCount; s++)
+                {
+                    if (unit->ExplicitScopeBdfs[s] == bdf)
+                    {
+                        unitIndex = (byte)i;
+                        return true;
+                    }
+                }
+                for (byte r = 0; r < unit->RangeCount; r++)
+                {
+                    uint range = unit->BdfRanges[r];
+                    ushort startBdf = (ushort)(range & 0xFFFFu);
+                    ushort endBdf = (ushort)(range >> 16);
+                    if (bdf >= startBdf && bdf <= endBdf)
+                    {
+                        unitIndex = (byte)i;
+                        return true;
+                    }
+                }
+            }
+
+            for (uint i = 0; i < IvhdCount; i++)
+            {
+                IvrsIvhdUnit* unit = GetIvhdUnit(i);
+                if (unit->Segment == segment && unit->IncludeAll != 0)
+                {
+                    unitIndex = (byte)i;
+                    return true;
+                }
+            }
+
+            for (uint i = 0; i < IvhdCount; i++)
+            {
+                IvrsIvhdUnit* unit = GetIvhdUnit(i);
+                if (unit->Segment == segment && unit->ScopeCount == 0 && unit->RangeCount == 0)
+                {
+                    unitIndex = (byte)i;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         /// <summary>Parses a validated ACPI MCFG table body into <see cref="_mcfgSegments"/>.</summary>
         /// <param name="table">Pointer to the MCFG header.</param>
         /// <param name="length">Total MCFG table byte length.</param>
@@ -571,7 +651,38 @@ namespace Basalt.Kernel.Io
 
                     if (iommuBase != 0 && (iommuBase & 0xFFFUL) == 0)
                     {
-                        IvrsIvhdUnit* unit = GetIvhdUnit(IvhdCount++);
+                        IvrsIvhdUnit* unit = null;
+                        for (uint existingIdx = 0; existingIdx < IvhdCount; existingIdx++)
+                        {
+                            IvrsIvhdUnit* existing = GetIvhdUnit(existingIdx);
+                            if (existing->Segment == segment && existing->IommuBasePhys == iommuBase)
+                            {
+                                if (blockType > existing->BlockType)
+                                {
+                                    unit = existing;
+                                }
+                                else
+                                {
+                                    unit = (IvrsIvhdUnit*)1;
+                                }
+                                break;
+                            }
+                        }
+                        if (unit == (IvrsIvhdUnit*)1)
+                        {
+                            offset += blockLen;
+                            continue;
+                        }
+                        if (unit == null)
+                        {
+                            if (IvhdCount >= MaxIvhdUnits)
+                            {
+                                offset += blockLen;
+                                continue;
+                            }
+                            unit = GetIvhdUnit(IvhdCount++);
+                        }
+                        *unit = default;
                         unit->IommuBasePhys = iommuBase;
                         unit->Segment = segment;
                         unit->DeviceId = devId;
@@ -580,7 +691,61 @@ namespace Basalt.Kernel.Io
                         unit->FeatureInfo = feature;
                         unit->BlockType = blockType;
                         unit->Flags = flags;
-                        unit->Pad = 0;
+
+                        uint devEntryOff = 24u;
+                        if ((blockType == 0x11u || blockType == 0x40u) && blockLen >= 40u)
+                        {
+                            unit->EfrImage = *(ulong*)(table + offset + 24u);
+                            devEntryOff = 40u;
+                        }
+
+                        uint cursor = offset + devEntryOff;
+                        uint blockEnd = offset + blockLen;
+                        bool haveRangeStart = false;
+                        ushort rangeStartBdf = 0;
+                        while (cursor + 4u <= blockEnd)
+                        {
+                            byte entryType = table[cursor];
+                            uint entryLen = entryType < 64u ? 4u : (entryType < 128u ? 8u : 0u);
+                            if (entryLen == 0u || cursor + entryLen > blockEnd)
+                            {
+                                break;
+                            }
+
+                            ushort entryBdf = *(ushort*)(table + cursor + 1u);
+                            if (entryType == 1u)
+                            {
+                                unit->IncludeAll = 1;
+                                haveRangeStart = false;
+                            }
+                            else if (entryType == 2u || entryType == 66u || entryType == 70u)
+                            {
+                                if (unit->ScopeCount < 8)
+                                {
+                                    unit->ExplicitScopeBdfs[unit->ScopeCount++] = entryBdf;
+                                }
+                                haveRangeStart = false;
+                            }
+                            else if (entryType == 3u || entryType == 67u || entryType == 71u)
+                            {
+                                rangeStartBdf = entryBdf;
+                                haveRangeStart = true;
+                            }
+                            else if (entryType == 4u && haveRangeStart)
+                            {
+                                if (rangeStartBdf == 0u && entryBdf == 0xFFFFu)
+                                {
+                                    unit->IncludeAll = 1;
+                                }
+                                else if (unit->RangeCount < 8 && entryBdf >= rangeStartBdf)
+                                {
+                                    unit->BdfRanges[unit->RangeCount++] = ((uint)entryBdf << 16) | rangeStartBdf;
+                                }
+                                haveRangeStart = false;
+                            }
+
+                            cursor += entryLen;
+                        }
                     }
                 }
 
