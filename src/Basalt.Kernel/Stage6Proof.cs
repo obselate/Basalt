@@ -122,12 +122,7 @@ namespace Basalt.Kernel
                     break;
                 }
 
-                ulong entry;
-                KernelStatus loadSt;
-                fixed (SipBootBlob64KiB* blob = &UefiSipImageReader.AbiFuzzerBlob)
-                {
-                    loadSt = PeImageLoader.LoadPe32Plus(tasks[i], blob->Bytes, UefiSipImageReader.AbiFuzzerLength, 0, out entry, out _);
-                }
+                KernelStatus loadSt = PeImageLoader.LoadPe32Plus(tasks[i], UefiSipImageReader.AbiFuzzerPtr, UefiSipImageReader.AbiFuzzerLength, 0, out ulong entry, out _);
                 ulong devCap = 0;
                 if (loadSt != KernelStatus.Ok ||
                     VmoStore.Create(tasks[i], PageTables.Page4K, 0, out ulong coordVmo) != KernelStatus.Ok ||
@@ -416,16 +411,8 @@ namespace Basalt.Kernel
                 return false;
             }
 
-            ulong supEntry;
-            ulong chaosEntry;
-            KernelStatus supSt;
-            KernelStatus chaosSt;
-            fixed (SipBootBlob64KiB* supBlob = &UefiSipImageReader.SupervisorBlob)
-            fixed (SipBootBlob64KiB* chaosBlob = &UefiSipImageReader.ChaosInspectorBlob)
-            {
-                supSt = PeImageLoader.LoadPe32Plus(supTask, supBlob->Bytes, UefiSipImageReader.SupervisorLength, 0, out supEntry, out _);
-                chaosSt = PeImageLoader.LoadPe32Plus(chaosTask, chaosBlob->Bytes, UefiSipImageReader.ChaosInspectorLength, 0, out chaosEntry, out _);
-            }
+            KernelStatus supSt = PeImageLoader.LoadPe32Plus(supTask, UefiSipImageReader.SupervisorPtr, UefiSipImageReader.SupervisorLength, 0, out ulong supEntry, out _);
+            KernelStatus chaosSt = PeImageLoader.LoadPe32Plus(chaosTask, UefiSipImageReader.ChaosInspectorPtr, UefiSipImageReader.ChaosInspectorLength, 0, out ulong chaosEntry, out _);
 
             if (supSt != KernelStatus.Ok ||
                 chaosSt != KernelStatus.Ok ||
@@ -512,11 +499,7 @@ namespace Basalt.Kernel
                     break;
                 }
 
-                KernelStatus loadSt;
-                fixed (SipBootBlob64KiB* nvmeBlob = &UefiSipImageReader.NvmeDriverBlob)
-                {
-                    loadSt = PeImageLoader.LoadPe32Plus(nvmeTask, nvmeBlob->Bytes, UefiSipImageReader.NvmeDriverLength, 0, out _, out _);
-                }
+                KernelStatus loadSt = PeImageLoader.LoadPe32Plus(nvmeTask, UefiSipImageReader.NvmeDriverPtr, UefiSipImageReader.NvmeDriverLength, 0, out _, out _);
                 if (loadSt != KernelStatus.Ok ||
                     IommuDomainStore.GrantDeviceToTask(nvmeTask, nvmeId, out ulong devCap) != KernelStatus.Ok)
                 {
@@ -682,19 +665,9 @@ namespace Basalt.Kernel
             }
 
             ulong supEntry;
-            ulong inspEntry;
-            ulong targetEntry;
-            KernelStatus supSt;
-            KernelStatus inspSt;
-            KernelStatus targetSt;
-            fixed (SipBootBlob64KiB* supBlob = &UefiSipImageReader.SupervisorBlob)
-            fixed (SipBootBlob64KiB* inspBlob = &UefiSipImageReader.ChaosInspectorBlob)
-            fixed (SipBootBlob64KiB* fuzzBlob = &UefiSipImageReader.AbiFuzzerBlob)
-            {
-                supSt = PeImageLoader.LoadPe32Plus(supTask, supBlob->Bytes, UefiSipImageReader.SupervisorLength, 0, out supEntry, out _);
-                inspSt = PeImageLoader.LoadPe32Plus(inspTask, inspBlob->Bytes, UefiSipImageReader.ChaosInspectorLength, 0, out inspEntry, out _);
-                targetSt = PeImageLoader.LoadPe32Plus(targetTask, fuzzBlob->Bytes, UefiSipImageReader.AbiFuzzerLength, 0, out targetEntry, out _);
-            }
+            KernelStatus supSt = PeImageLoader.LoadPe32Plus(supTask, UefiSipImageReader.SupervisorPtr, UefiSipImageReader.SupervisorLength, 0, out supEntry, out _);
+            KernelStatus inspSt = PeImageLoader.LoadPe32Plus(inspTask, UefiSipImageReader.ChaosInspectorPtr, UefiSipImageReader.ChaosInspectorLength, 0, out ulong inspEntry, out _);
+            KernelStatus targetSt = PeImageLoader.LoadPe32Plus(targetTask, UefiSipImageReader.AbiFuzzerPtr, UefiSipImageReader.AbiFuzzerLength, 0, out ulong targetEntry, out _);
 
             if (supSt != KernelStatus.Ok ||
                 inspSt != KernelStatus.Ok ||
@@ -893,14 +866,8 @@ namespace Basalt.Kernel
                 return false;
             }
 
-            ulong fuzzEntry;
-            KernelStatus pingLoad;
-            KernelStatus pongLoad;
-            fixed (SipBootBlob64KiB* blob = &UefiSipImageReader.AbiFuzzerBlob)
-            {
-                pingLoad = PeImageLoader.LoadPe32Plus(pingTask, blob->Bytes, UefiSipImageReader.AbiFuzzerLength, 0, out fuzzEntry, out _);
-                pongLoad = PeImageLoader.LoadPe32Plus(pongTask, blob->Bytes, UefiSipImageReader.AbiFuzzerLength, 0, out _, out _);
-            }
+            KernelStatus pingLoad = PeImageLoader.LoadPe32Plus(pingTask, UefiSipImageReader.AbiFuzzerPtr, UefiSipImageReader.AbiFuzzerLength, 0, out ulong fuzzEntry, out _);
+            KernelStatus pongLoad = PeImageLoader.LoadPe32Plus(pongTask, UefiSipImageReader.AbiFuzzerPtr, UefiSipImageReader.AbiFuzzerLength, 0, out _, out _);
 
             if (pingLoad != KernelStatus.Ok ||
                 pongLoad != KernelStatus.Ok ||
@@ -981,12 +948,7 @@ namespace Basalt.Kernel
             TaskControlBlock* picoTask = TaskManager.CreateEmptyTask(TaskFlags.PicoProcess);
             if (picoTask != null)
             {
-                ulong picoEntry;
-                KernelStatus picoLoad;
-                fixed (SipBootBlob64KiB* blob = &UefiSipImageReader.PicoHostBlob)
-                {
-                    picoLoad = PeImageLoader.LoadPe32Plus(picoTask, blob->Bytes, UefiSipImageReader.PicoHostLength, 0, out picoEntry, out _);
-                }
+                KernelStatus picoLoad = PeImageLoader.LoadPe32Plus(picoTask, UefiSipImageReader.PicoHostPtr, UefiSipImageReader.PicoHostLength, 0, out ulong picoEntry, out _);
                 if (picoLoad == KernelStatus.Ok &&
                     VmoStore.Create(picoTask, PageTables.Page4K, 0, out ulong picoCoordVmo) == KernelStatus.Ok &&
                     VmoStore.Map(picoTask, 0, picoCoordVmo, PicoCoordVirtAddr, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok)
@@ -1035,12 +997,7 @@ namespace Basalt.Kernel
             TaskControlBlock* profTask = TaskManager.CreateEmptyTask(TaskFlags.PicoProcess);
             if (profTask != null)
             {
-                ulong profEntry;
-                KernelStatus profLoad;
-                fixed (SipBootBlob64KiB* blob = &UefiSipImageReader.AbiFuzzerBlob)
-                {
-                    profLoad = PeImageLoader.LoadPe32Plus(profTask, blob->Bytes, UefiSipImageReader.AbiFuzzerLength, 0, out profEntry, out _);
-                }
+                KernelStatus profLoad = PeImageLoader.LoadPe32Plus(profTask, UefiSipImageReader.AbiFuzzerPtr, UefiSipImageReader.AbiFuzzerLength, 0, out ulong profEntry, out _);
                 if (profLoad == KernelStatus.Ok &&
                     IommuDomainStore.GrantDeviceToTask(profTask, nvmeId, out ulong profDevCap) == KernelStatus.Ok &&
                     VmoStore.Create(profTask, ProfCoordBytes, 0, out ulong profCoordVmo) == KernelStatus.Ok &&
@@ -1186,11 +1143,7 @@ namespace Basalt.Kernel
                 return false;
             }
 
-            KernelStatus loadSt;
-            fixed (SipBootBlob64KiB* blob = &UefiSipImageReader.NvmeDriverBlob)
-            {
-                loadSt = PeImageLoader.LoadPe32Plus(nvmeTask, blob->Bytes, UefiSipImageReader.NvmeDriverLength, 0, out nvmeEntry, out _);
-            }
+            KernelStatus loadSt = PeImageLoader.LoadPe32Plus(nvmeTask, UefiSipImageReader.NvmeDriverPtr, UefiSipImageReader.NvmeDriverLength, 0, out nvmeEntry, out _);
             if (loadSt != KernelStatus.Ok ||
                 IommuDomainStore.GrantDeviceToTask(nvmeTask, nvmeId, out ulong devCap) != KernelStatus.Ok ||
                 VmoStore.Create(ctrlTask, PageTables.Page4K, 0, out ulong coordVmo) != KernelStatus.Ok ||
@@ -1278,7 +1231,7 @@ namespace Basalt.Kernel
         /// <returns>True when all 3 autonomous NVMe instances succeed with 2 matched fault records and zero frame leaks.</returns>
         private static bool RunAutonomousSupervisorLifecycleProof(ulong seed, ulong baselineFrames)
         {
-            ulong* res = stackalloc ulong[12];
+            ulong* res = stackalloc ulong[16];
             bool ranOk = RootBootHandoff.RunAutonomousSupervisor(
                 RootBootHandoff.RoleAutonomousNvmeLifecycle,
                 targetRounds: 2UL,
@@ -1326,7 +1279,7 @@ namespace Basalt.Kernel
         /// <returns>True when ABIV1.EXE completes with all 15 syscalls verified, zero register leaks, and zero leaked frames.</returns>
         private static bool RunAbiBinaryCompatV1Proof(ulong seed, ulong baselineFrames)
         {
-            ulong* res = stackalloc ulong[12];
+            ulong* res = stackalloc ulong[16];
             bool ranOk = RootBootHandoff.RunAutonomousSupervisor(
                 RootBootHandoff.RoleAbiBinaryCompatV1,
                 targetRounds: 1UL,

@@ -57,11 +57,20 @@ namespace Basalt.Kernel.Io
         /// <summary>PCI Programming Interface for NVM Express (NVMe).</summary>
         internal const byte ProgIfNvme = 0x02;
 
+        /// <summary>PCI Class Code for Display and GPU Controllers.</summary>
+        internal const byte ClassDisplay = 0x03;
+
         /// <summary>Maximum capability pointer hops permitted to prevent infinite loops on malformed devices.</summary>
         private const int MaxCapHops = 48;
 
         /// <summary>Maximum physical PCIe address accepted for higher-half kernel direct mapping.</summary>
         internal const ulong MaxDirectMapMmioPhys = 0x0000_7FFF_0000_0000UL;
+
+        /// <summary>Maximum physical PCIe BAR address accepted for 64-bit Ring-3 MMIO mapping (64 TiB).</summary>
+        internal const ulong MaxRing3BarPhys = 1UL << 46;
+
+        /// <summary>Maximum PCIe BAR aperture size accepted during discovery (64 GiB resizable BAR floor).</summary>
+        internal const ulong MaxBarByteSize = 64UL * 1024UL * 1024UL * 1024UL;
 
         /// <summary>Builds a 16-bit PCI Bus/Device/Function requester identifier.</summary>
         /// <param name="bus">PCI bus number (0..255).</param>
@@ -73,7 +82,7 @@ namespace Basalt.Kernel.Io
             return (ushort)(((uint)bus << 8) | (((uint)dev & 0x1Fu) << 3) | ((uint)func & 0x7u));
         }
 
-        /// <summary>Scans PCIe ECAM buses covered by <see cref="AcpiIommu"/> and registers non-bridge, non-display endpoints in <see cref="IommuDomainStore"/>.</summary>
+        /// <summary>Scans PCIe ECAM buses covered by <see cref="AcpiIommu"/> and registers non-bridge endpoints (including Class 0x03 GPUs) in <see cref="IommuDomainStore"/>.</summary>
         /// <param name="maxBusToScan">Inclusive maximum bus number to scan per MCFG segment.</param>
         /// <returns>Number of PCIe endpoint devices registered.</returns>
         internal static uint DiscoverEndpoints(byte maxBusToScan)
@@ -115,7 +124,7 @@ namespace Basalt.Kernel.Io
                             uint classRev = KernelPlatform.ReadMmioU32(funcPhys + RegClassRev);
                             byte classCode = (byte)(classRev >> 24);
 
-                            if (headerType != 0 || classCode == 0x06 || classCode == 0x03)
+                            if (headerType != 0 || classCode == 0x06)
                             {
                                 continue;
                             }
@@ -167,11 +176,12 @@ namespace Basalt.Kernel.Io
                 }
 
                 uint memType = (lowOrig >> 1) & 0x3u;
+                bool isPrefetchable = (lowOrig & 0x08u) != 0u;
                 if (memType == 2u && bar < 5)
                 {
                     uint highOrig = KernelPlatform.ReadMmioU32(ecamFuncPhys + barOff + 4u);
                     ulong basePhys = ((ulong)highOrig << 32) | (ulong)(lowOrig & ~0xFu);
-                    if (basePhys != 0 && basePhys < MaxDirectMapMmioPhys)
+                    if (basePhys != 0 && basePhys < MaxRing3BarPhys)
                     {
                         KernelPlatform.WriteMmioU32(ecamFuncPhys + barOff, 0xFFFF_FFFFu);
                         KernelPlatform.WriteMmioU32(ecamFuncPhys + barOff + 4u, 0xFFFF_FFFFu);
@@ -185,10 +195,14 @@ namespace Basalt.Kernel.Io
                         {
                             ulong size = (~mask64) + 1UL;
                             ulong alignedSize = (size + PageTables.Page4K - 1UL) & ~(PageTables.Page4K - 1UL);
-                            if (alignedSize >= PageTables.Page4K && alignedSize <= (256UL * 1024UL * 1024UL))
+                            if (alignedSize >= PageTables.Page4K && alignedSize <= MaxBarByteSize)
                             {
                                 desc.BarBasePhys[bar] = basePhys;
                                 desc.BarByteSize[bar] = alignedSize;
+                                if (isPrefetchable)
+                                {
+                                    desc.BarPrefetchableMask |= (byte)(1u << bar);
+                                }
                             }
                         }
                     }
@@ -208,10 +222,14 @@ namespace Basalt.Kernel.Io
                         {
                             ulong size = (~mask64) + 1UL;
                             ulong alignedSize = (size + PageTables.Page4K - 1UL) & ~(PageTables.Page4K - 1UL);
-                            if (alignedSize >= PageTables.Page4K && alignedSize <= (256UL * 1024UL * 1024UL))
+                            if (alignedSize >= PageTables.Page4K && alignedSize <= MaxBarByteSize)
                             {
                                 desc.BarBasePhys[bar] = basePhys;
                                 desc.BarByteSize[bar] = alignedSize;
+                                if (isPrefetchable)
+                                {
+                                    desc.BarPrefetchableMask |= (byte)(1u << bar);
+                                }
                             }
                         }
                     }

@@ -2,24 +2,27 @@ package Basalt.Sip.Supervisor
 
 import Basalt.Sip.Common
 
-/// Pure Ring-3 G# PE32+ child loader mapping section VMOs with W^X transitions via public Calls 0, 1, 2, 3, 4, 7, and 10.
+/// Pure Ring-3 G# PE32+ child loader supporting relocation and W^X section mapping via public Calls 0, 1, 2, 3, 4, 7, and 10.
 public shared class Ring3PeChildLauncher {
     /// Fixed scratch virtual base in the supervisor address space for mapping raw read-only boot image VMOs.
     public const RawImageScratchBase uint64 = 0x0000008010000000UL
 
     /// Fixed scratch virtual base in the supervisor address space for staging writable child PE32+ sections.
-    public const SectionScratchBase uint64 = 0x0000008011000000UL
+    public const SectionScratchBase uint64 = 0x0000008012000000UL
+
+    /// Maximum raw PE32+ image byte length supported by the Ring-3 loader (16 MiB).
+    public const MaxImageBytes uint64 = 16777216UL
 
     /// Maximum number of PE32+ sections supported per Ring-3 launched child SIP.
-    public const MaxTrackedSections uint64 = 12UL
+    public const MaxTrackedSections uint64 = 24UL
 
-    /// Loads a staged PE32+ SIP image VMO into a freshly created child task with an atomic bootstrap channel and spawns its entry thread.
+    /// Loads a staged PE32+ SIP image VMO at its preferred image base into a freshly created child task and spawns its entry thread.
     /// @param imageVmoHandle Read-only VMO handle holding the raw PE32+ image bytes.
     /// @param imageBytes Exact valid byte length of the PE32+ image.
     /// @param childFlags Additional TaskFlags (such as FreezeOnFault or PicoProcess) combined with BootstrapChannel and FaultTag.
     /// @param faultEp Validated supervisor fault channel endpoint handle, or 0.
     /// @param launchTag Non-zero 64-bit launch correlation tag recorded in FaultRecord.FaultingTask.
-    /// @param trackedVmosBase Virtual address of a 12-qword caller buffer receiving created section VMO handles for later cleanup.
+    /// @param trackedVmosBase Virtual address of a 24-qword caller buffer receiving created section VMO handles for later cleanup.
     /// @param outTrackedCount Receives the number of section VMO handles written to <paramref name="trackedVmosBase"/>.
     /// @param outChildTask Receives the parent's packed Task capability handle.
     /// @param outChildThread Receives the spawned thread capability handle.
@@ -38,6 +41,48 @@ public shared class Ring3PeChildLauncher {
         out outChildThread uint64,
         out outSupBootEp uint64,
         out outBootRingVmo uint64
+    ) bool -> LaunchPeChildAtBase(
+        imageVmoHandle,
+        imageBytes,
+        childFlags,
+        faultEp,
+        launchTag,
+        0UL,
+        trackedVmosBase,
+        out outTrackedCount,
+        out outChildTask,
+        out outChildThread,
+        out outSupBootEp,
+        out outBootRingVmo
+    )
+
+    /// Loads a staged PE32+ SIP image VMO into a freshly created child task at <paramref name="preferredBaseOverride"/> (applying DIR64 base relocations when relocated) and spawns its entry thread.
+    /// @param imageVmoHandle Read-only VMO handle holding the raw PE32+ image bytes.
+    /// @param imageBytes Exact valid byte length of the PE32+ image.
+    /// @param childFlags Additional TaskFlags combined with BootstrapChannel and FaultTag.
+    /// @param faultEp Validated supervisor fault channel endpoint handle, or 0.
+    /// @param launchTag Non-zero 64-bit launch correlation tag recorded in FaultRecord.FaultingTask.
+    /// @param preferredBaseOverride Explicit 4 KiB-aligned target virtual base address, or 0 to use PE OptionalHeader.ImageBase.
+    /// @param trackedVmosBase Virtual address of a 24-qword caller buffer receiving created section VMO handles for later cleanup.
+    /// @param outTrackedCount Receives the number of section VMO handles written to <paramref name="trackedVmosBase"/>.
+    /// @param outChildTask Receives the parent's packed Task capability handle.
+    /// @param outChildThread Receives the spawned thread capability handle.
+    /// @param outSupBootEp Receives the supervisor's end of the bootstrap channel connected to child slot 0.
+    /// @param outBootRingVmo Receives the backing ring VMO handle of the bootstrap channel.
+    /// @returns True when the child was created, relocated if needed, loaded with strict W^X, and spawned cleanly.
+    public func LaunchPeChildAtBase(
+        imageVmoHandle uint64,
+        imageBytes uint64,
+        childFlags uint64,
+        faultEp uint64,
+        launchTag uint64,
+        preferredBaseOverride uint64,
+        trackedVmosBase uint64,
+        out outTrackedCount uint64,
+        out outChildTask uint64,
+        out outChildThread uint64,
+        out outSupBootEp uint64,
+        out outBootRingVmo uint64
     ) bool {
         outTrackedCount = 0UL
         outChildTask = 0UL
@@ -45,8 +90,12 @@ public shared class Ring3PeChildLauncher {
         outSupBootEp = 0UL
         outBootRingVmo = 0UL
 
+        if (preferredBaseOverride & 4095UL) != 0UL {
+            return false
+        }
+
         let rawMapBytes = (imageBytes + 4095UL) & 0xFFFFFFFFFFFFF000UL
-        if rawMapBytes == 0UL || rawMapBytes > 65536UL {
+        if rawMapBytes == 0UL || rawMapBytes > MaxImageBytes {
             return false
         }
 
@@ -76,15 +125,52 @@ public shared class Ring3PeChildLauncher {
         let sectionCount = uint64(SipAbi.ReadU16(rawBase + peOff + 6UL))
         let optHeaderSize = uint64(SipAbi.ReadU16(rawBase + peOff + 20UL))
         let optOff = peOff + 24UL
-        if SipAbi.ReadU16(rawBase + optOff) != 0x020BU || sectionCount == 0UL || sectionCount > MaxTrackedSections {
+        let secTableOff = optOff + optHeaderSize
+        if optHeaderSize < 112UL || SipAbi.ReadU16(rawBase + optOff) != 0x020BU ||
+            sectionCount == 0UL ||
+            sectionCount > MaxTrackedSections ||
+            secTableOff +
+            (sectionCount * 40UL) > imageBytes {
             let _ = SipAbi.VmoUnmap(0UL, imageVmoHandle, RawImageScratchBase, 0UL, rawMapBytes)
             return false
         }
 
         let entryRva = uint64(SipAbi.ReadU32(rawBase + optOff + 16UL))
         let imageBase = SipAbi.ReadU64(rawBase + optOff + 24UL)
-        let entryRip = imageBase + entryRva
-        let secTableOff = optOff + optHeaderSize
+        let targetBase = if preferredBaseOverride != 0UL {
+            preferredBaseOverride
+        } else {
+            imageBase
+        }
+        let relocDelta = targetBase - imageBase
+        let entryRip = targetBase + entryRva
+
+        var relocFileOff uint64 = 0UL
+        var relocSize uint64 = 0UL
+        if relocDelta != 0UL {
+            if optHeaderSize < 160UL {
+                let _ = SipAbi.VmoUnmap(0UL, imageVmoHandle, RawImageScratchBase, 0UL, rawMapBytes)
+                return false
+            }
+            let numDataDirs = uint64(SipAbi.ReadU32(rawBase + optOff + 108UL))
+            let relocRva = uint64(SipAbi.ReadU32(rawBase + optOff + 152UL))
+            relocSize = uint64(SipAbi.ReadU32(rawBase + optOff + 156UL))
+            if numDataDirs <= 5UL ||
+                relocRva == 0UL ||
+                relocSize < 8UL ||
+                !TryRvaToFileOffset(
+                rawBase,
+                secTableOff,
+                sectionCount,
+                imageBytes,
+                relocRva,
+                relocSize,
+                out relocFileOff
+            ) {
+                let _ = SipAbi.VmoUnmap(0UL, imageVmoHandle, RawImageScratchBase, 0UL, rawMapBytes)
+                return false
+            }
+        }
 
         var bootRingVmo uint64 = 0UL
         var supBootEp uint64 = 0UL
@@ -137,9 +223,9 @@ public shared class Ring3PeChildLauncher {
             } else {
                 rawSize
             }
-            if span > 0UL {
+            if (chars & 0x02000000U) == 0U && span > 0UL {
                 let mapBytes = (span + 4095UL) & 0xFFFFFFFFFFFFF000UL
-                let targetVirt = imageBase + virtRva
+                let targetVirt = targetBase + virtRva
                 let isExec = (chars & 0x20000000U) != 0U
                 let isWrite = (chars & 0x80000000U) != 0U
                 if isExec && isWrite {
@@ -178,10 +264,21 @@ public shared class Ring3PeChildLauncher {
                     loadOk = false
                     break
                 }
-                var b uint64 = 0UL
-                while b < copyBytes {
-                    SipAbi.WriteU8(SectionScratchBase + b, SipAbi.ReadU8(rawBase + rawPtr + b))
-                    b = b + 1UL
+                if copyBytes > 0UL {
+                    SipAbi.MemCopy(SectionScratchBase, rawBase + rawPtr, copyBytes)
+                }
+                if relocDelta != 0UL &&
+                    !ApplySectionRelocations(
+                    rawBase + relocFileOff,
+                    relocSize,
+                    virtRva,
+                    mapBytes,
+                    SectionScratchBase,
+                    relocDelta
+                ) {
+                    let _ = SipAbi.VmoUnmap(0UL, secVmo, SectionScratchBase, 0UL, mapBytes)
+                    loadOk = false
+                    break
                 }
                 SipAbi.MemoryFence()
 
@@ -230,6 +327,88 @@ public shared class Ring3PeChildLauncher {
         outChildThread = childThread
         outSupBootEp = supBootEp
         outBootRingVmo = bootRingVmo
+        return true
+    }
+
+    /// Translates a PE32+ relative virtual address range to a bounds-checked raw file offset via section headers.
+    /// @param rawBase Mapped base virtual address of the raw PE32+ image.
+    /// @param secTableOff Byte offset to the COFF section header table.
+    /// @param sectionCount Number of COFF section headers.
+    /// @param imageBytes Exact valid byte length of the raw PE32+ image.
+    /// @param rva Target relative virtual address.
+    /// @param byteLen Required byte length starting at <paramref name="rva"/>.
+    /// @param outFileOff Receives the resolved file byte offset on success.
+    /// @returns True when the RVA range falls wholly within one initialized section in the raw image.
+    private func TryRvaToFileOffset(
+        rawBase uint64,
+        secTableOff uint64,
+        sectionCount uint64,
+        imageBytes uint64,
+        rva uint64,
+        byteLen uint64,
+        out outFileOff uint64
+    ) bool {
+        outFileOff = 0UL
+        var i uint64 = 0UL
+        while i < sectionCount {
+            let sh = rawBase + secTableOff + (i * 40UL)
+            let virtRva = uint64(SipAbi.ReadU32(sh + 12UL))
+            let rawSize = uint64(SipAbi.ReadU32(sh + 16UL))
+            let rawPtr = uint64(SipAbi.ReadU32(sh + 20UL))
+            if rva >= virtRva && rva + byteLen <= virtRva + rawSize {
+                let fileOff = rawPtr + (rva - virtRva)
+                if fileOff + byteLen <= imageBytes {
+                    outFileOff = fileOff
+                    return true
+                }
+            }
+            i = i + 1UL
+        }
+        return false
+    }
+
+    /// Applies all PE32+ IMAGE_REL_BASED_DIR64 base relocations targeting the currently staged section scratch buffer.
+    /// @param relocBase Virtual address of the raw .reloc base relocation table.
+    /// @param relocSize Total byte length of the .reloc directory.
+    /// @param secVirtRva Starting relative virtual address of the section being staged.
+    /// @param secMapBytes Page-rounded virtual byte length of the section being staged.
+    /// @param secScratchBase Writable scratch base address holding the section bytes.
+    /// @param relocDelta Signed-compatible 64-bit relocation delta (targetBase - preferredBase).
+    /// @returns True when every relocation block was valid and all matching DIR64 fixups were applied.
+    private func ApplySectionRelocations(
+        relocBase uint64,
+        relocSize uint64,
+        secVirtRva uint64,
+        secMapBytes uint64,
+        secScratchBase uint64,
+        relocDelta uint64
+    ) bool {
+        var pos uint64 = 0UL
+        while pos + 8UL <= relocSize {
+            let pageRva = uint64(SipAbi.ReadU32(relocBase + pos))
+            let blockSize = uint64(SipAbi.ReadU32(relocBase + pos + 4UL))
+            if blockSize < 8UL || (blockSize & 1UL) != 0UL || pos + blockSize > relocSize {
+                return false
+            }
+            var entryOff uint64 = 8UL
+            while entryOff < blockSize {
+                let entry = uint64(SipAbi.ReadU16(relocBase + pos + entryOff))
+                let relType = entry >> 12
+                let relOff = entry & 0x0FFFUL
+                if relType == 10UL {
+                    let targetRva = pageRva + relOff
+                    if targetRva >= secVirtRva && targetRva + 8UL <= secVirtRva + secMapBytes {
+                        let patchAddr = secScratchBase + (targetRva - secVirtRva)
+                        let currentVal = SipAbi.ReadU64(patchAddr)
+                        SipAbi.WriteU64(patchAddr, currentVal + relocDelta)
+                    }
+                } else if relType != 0UL {
+                    return false
+                }
+                entryOff = entryOff + 2UL
+            }
+            pos = pos + blockSize
+        }
         return true
     }
 

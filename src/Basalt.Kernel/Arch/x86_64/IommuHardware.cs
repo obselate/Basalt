@@ -289,7 +289,7 @@ namespace Basalt.Kernel.Arch.X86_64
                     }
                 }
                 KernelPlatform.FlushTlbGlobal();
-                PciConfig.DiscoverEndpoints(maxBusToScan: 15);
+                PciConfig.DiscoverEndpoints(maxBusToScan: 255);
 
                 for (uint id = 1u; id <= IommuDomainStore.MaxDevices; id++)
                 {
@@ -374,6 +374,14 @@ namespace Basalt.Kernel.Arch.X86_64
 
                 ulong cap = KernelPlatform.ReadMmioU64(mmio + VtdRegCap);
                 ulong ecap = KernelPlatform.ReadMmioU64(mmio + VtdRegEcap);
+
+                ulong faultEnd = (((cap >> 24) & 0x3FFUL) * 16UL) + ((((cap >> 40) & 0xFFUL) + 1UL) * 16UL);
+                ulong iotlbEnd = ((((ecap >> 8) & 0x3FFUL) * 16UL) + 16UL);
+                ulong maxDrhdOff = faultEnd > iotlbEnd ? faultEnd : iotlbEnd;
+                for (ulong extraOff = 2UL * PageTables.Page4K; extraOff < maxDrhdOff; extraOff += PageTables.Page4K)
+                {
+                    PageTables.MapKernelMmio4K(mmio + extraOff);
+                }
 
                 bool hasIr = (ecap & (1UL << 3)) != 0;
                 bool hasQi = (ecap & (1UL << 1)) != 0;

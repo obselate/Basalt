@@ -115,8 +115,8 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Captured CPU trap frame when <see cref="State"/> is <see cref="TaskState.Frozen"/>.</summary>
         internal TrapFrame FrozenTrapFrame;
 
-        /// <summary>Fixed array of 128 16-byte <see cref="CapabilitySlot"/> entries.</summary>
-        internal fixed byte HandleSlots[128 * 16];
+        /// <summary>Fixed array of 256 16-byte <see cref="CapabilitySlot"/> entries.</summary>
+        internal fixed byte HandleSlots[256 * 16];
     }
 
     /// <summary>Static storage buffer holding up to 32 <see cref="TaskControlBlock"/> instances.</summary>
@@ -124,7 +124,7 @@ namespace Basalt.Kernel.Tasks
     internal unsafe struct TaskTableStorage
     {
         /// <summary>Raw byte backing store sized for 32 task control blocks.</summary>
-        internal fixed byte Bytes[32 * 2432];
+        internal fixed byte Bytes[32 * 4480];
     }
 
     /// <summary>Tracks ownership, completion, and hardware teardown status for one consumed task management close across task generations.</summary>
@@ -174,7 +174,7 @@ namespace Basalt.Kernel.Tasks
         internal const int MaxCloseRegistrations = 128;
 
         /// <summary>Maximum number of capability handle slots per task.</summary>
-        internal const int MaxHandlesPerTask = 128;
+        internal const int MaxHandlesPerTask = 256;
 
         /// <summary>Fixed Ring-3 virtual address where raw Stage 2 payload code is mapped RX.</summary>
         internal const ulong UserCodeVirtAddr = 0x0000_0080_0000_0000UL;

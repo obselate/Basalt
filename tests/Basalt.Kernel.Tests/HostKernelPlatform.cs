@@ -5,11 +5,11 @@ using System.Threading;
 
 namespace Basalt.Kernel.Platform
 {
-    /// <summary>Implements the Ring-0 <see cref="KernelPlatform"/> contract over a 64 MiB host RAM arena for Linux unit, parallel, and fuzz tests.</summary>
+    /// <summary>Implements the Ring-0 <see cref="KernelPlatform"/> contract over a 128 MiB host RAM arena for Linux unit, parallel, and fuzz tests.</summary>
     internal static unsafe class KernelPlatform
     {
-        /// <summary>Total simulated physical RAM size in bytes (64 MiB).</summary>
-        internal const ulong ArenaSize = 64UL * 1024UL * 1024UL;
+        /// <summary>Total simulated physical RAM size in bytes (128 MiB).</summary>
+        internal const ulong ArenaSize = 128UL * 1024UL * 1024UL;
 
         /// <summary>Base pointer to the 4 KiB-aligned unmanaged host memory arena.</summary>
         private static byte* _arenaBase;
@@ -75,7 +75,7 @@ namespace Basalt.Kernel.Platform
         /// <summary>Gets whether the most recent <see cref="IommuSyncDomain"/> call set the context present.</summary>
         internal static bool LastSyncedPresent => Volatile.Read(ref _lastSyncedPresent) != 0u;
 
-        /// <summary>Allocates or zeroes the 32 MiB host physical RAM arena and resets TLB and IOMMU instrumentation counters.</summary>
+        /// <summary>Allocates or zeroes the 128 MiB host physical RAM arena and resets TLB and IOMMU instrumentation counters.</summary>
         internal static void ResetArena()
         {
             if (_arenaBase == null)
@@ -114,7 +114,7 @@ namespace Basalt.Kernel.Platform
         {
             if (_arenaBase == null || phys >= ArenaSize)
             {
-                throw new InvalidOperationException($"Physical address 0x{phys:X} outside 32 MiB host arena");
+                throw new InvalidOperationException($"Physical address 0x{phys:X} outside 128 MiB host arena");
             }
             return (ulong)_arenaBase + phys;
         }

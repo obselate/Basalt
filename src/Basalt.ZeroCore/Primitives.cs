@@ -3,8 +3,32 @@ namespace System
     /// <summary>Root base class of all managed and value types in the minimal Ring-0 core library.</summary>
     public class Object
     {
+        /// <summary>Runtime MethodTable header pointer stored at offset 0 of every NativeAOT heap object.</summary>
+        internal unsafe Internal.Runtime.MethodTable* m_pEEType;
+
         /// <summary>Initializes a new instance of the <see cref="Object"/> class.</summary>
         public Object() { }
+
+        /// <summary>Returns the runtime MethodTable pointer stored in this object's header slot.</summary>
+        /// <returns>Pointer to the object's MethodTable header.</returns>
+        internal unsafe Internal.Runtime.MethodTable* GetMethodTable() => m_pEEType;
+
+        /// <summary>Initializes the runtime MethodTable pointer in this object's header slot.</summary>
+        /// <param name="mt">Target MethodTable pointer.</param>
+        internal unsafe void SetMethodTable(Internal.Runtime.MethodTable* mt) => m_pEEType = mt;
+
+        /// <summary>Determines whether the specified object reference equals this instance.</summary>
+        /// <param name="obj">Object to compare against.</param>
+        /// <returns>True when both references point to the same object.</returns>
+        public virtual bool Equals(object obj) => this == obj;
+
+        /// <summary>Returns a deterministic hash code for this instance.</summary>
+        /// <returns>Default zero hash code unless overridden by a derived type.</returns>
+        public virtual int GetHashCode() => 0;
+
+        /// <summary>Returns a string representation of this instance.</summary>
+        /// <returns>Empty string unless overridden by a derived type.</returns>
+        public virtual string ToString() => "";
     }
 
     /// <summary>Base class for all value types in the minimal Ring-0 core library.</summary>
@@ -98,11 +122,42 @@ namespace System
         public unsafe void* ToPointer() => _value;
     }
 
+    /// <summary>Internal layout overlay exposing the 32-bit length header of a NativeAOT single-dimensional array.</summary>
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    internal sealed class RawArrayData
+    {
+        /// <summary>Number of elements stored in the array.</summary>
+        internal uint Length;
+
+        /// <summary>Alignment padding preceding the first array element on x64.</summary>
+        internal uint Padding;
+
+        /// <summary>First byte of the contiguous array element storage.</summary>
+        internal byte Data;
+
+        /// <summary>Prevents direct instantiation of the layout overlay.</summary>
+        private RawArrayData() { }
+    }
+
     /// <summary>Base class for compiler-synthesized array types.</summary>
     public abstract class Array : Object
     {
         /// <summary>Initializes a new instance of the <see cref="Array"/> class.</summary>
         protected Array() { }
+
+        /// <summary>Gets the total number of elements in the single-dimensional array.</summary>
+        public int Length => (int)System.Runtime.CompilerServices.Unsafe.As<RawArrayData>(this).Length;
+
+        /// <summary>Gets the total number of elements in the single-dimensional array as a 64-bit integer.</summary>
+        public long LongLength => (long)Length;
+    }
+
+    /// <summary>Compiler-referenced generic single-dimensional array helper type required by NativeAOT SZArray lowering.</summary>
+    /// <typeparam name="T">Element type of the single-dimensional array.</typeparam>
+    internal sealed class Array<T> : Array
+    {
+        /// <summary>Prevents direct instantiation of the array helper class.</summary>
+        private Array() { }
     }
 
     /// <summary>Represents an immutable sequence of UTF-16 code units stored as a frozen NativeAOT literal.</summary>
@@ -137,6 +192,24 @@ namespace System
 
         /// <summary>Gets the first UTF-16 code unit stored in the string header.</summary>
         public char FirstChar => _firstChar;
+
+        /// <summary>Gets the UTF-16 code unit at zero-based <paramref name="index"/>.</summary>
+        /// <param name="index">Zero-based character index.</param>
+        /// <returns>The UTF-16 character at <paramref name="index"/>.</returns>
+        public unsafe char this[int index]
+        {
+            get
+            {
+                if ((uint)index >= (uint)Length)
+                {
+                    Internal.Runtime.CompilerHelpers.ThrowHelpers.ThrowIndexOutOfRangeException();
+                }
+                fixed (char* ptr = this)
+                {
+                    return ptr[index];
+                }
+            }
+        }
     }
 
     /// <summary>Base class for delegate types.</summary>
@@ -158,6 +231,13 @@ namespace System
     {
         /// <summary>Initializes a new instance of the <see cref="Type"/> class.</summary>
         protected Type() { }
+    }
+
+    /// <summary>Concrete runtime type placeholder required by RyuJIT builtin class lookups.</summary>
+    internal sealed class RuntimeType : Type
+    {
+        /// <summary>Initializes a new instance of the <see cref="RuntimeType"/> class.</summary>
+        private RuntimeType() { }
     }
 
     /// <summary>Minimal placeholder base class required by compiler metadata resolution.</summary>

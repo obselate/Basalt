@@ -62,6 +62,12 @@ namespace Basalt.Kernel.Io
         /// <summary>Cached PCI_COMMAND and MSI-X enable state avoiding redundant ECAM MMIO writes.</summary>
         internal byte CachedCommandState;
 
+        /// <summary>Bitmask of PCI BARs 0..5 marked prefetchable in their PCI BAR header.</summary>
+        internal byte BarPrefetchableMask;
+
+        /// <summary>Explicit alignment padding.</summary>
+        internal byte DevicePad0;
+
         /// <summary>Number of MSI-X table entries supported by this endpoint (1..2048).</summary>
         internal ushort MsixTableCount;
 
@@ -1211,6 +1217,10 @@ namespace Basalt.Kernel.Io
                 return KernelStatus.InvalidHandle;
             }
             VmoObject* vmo = VmoStore.GetVmoPtr(vmoId);
+            if (vmo->MmioPhysBase != 0UL)
+            {
+                return KernelStatus.AccessDenied;
+            }
             if (vmo->Revoked != 0 && vmoSlot->IsDerivedGrant != 0)
             {
                 return KernelStatus.Revoked;
@@ -1391,7 +1401,7 @@ namespace Basalt.Kernel.Io
 
             ulong barPhys = dev->BarBasePhys[barIndex];
             ulong barSize = dev->BarByteSize[barIndex];
-            if (barPhys == 0 || barSize == 0)
+            if (barPhys == 0 || barSize == 0 || barSize > (256UL * 1024UL * 1024UL))
             {
                 return KernelStatus.InvalidArgument;
             }

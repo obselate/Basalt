@@ -48,6 +48,9 @@ namespace Basalt.ImageBuilder
                 : Path.Combine(objDir, "ABICLIENT.current.EXE");
             string abiV1SnapshotExe = Path.Combine(repoRoot, "tests", "AbiSnapshots", "ABICLIENT_V1.EXE");
             string abiV1StagedExe = Path.Combine(efiBasaltDir, "ABIV1.EXE");
+            string wave3ProbeExe = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "WAVE3A.repro.EXE")
+                : Path.Combine(efiBasaltDir, "WAVE3A.EXE");
             string guestElf = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "GUESTELF.repro.ELF")
                 : Path.Combine(efiBasaltDir, "GUESTELF.ELF");
@@ -63,7 +66,7 @@ namespace Basalt.ImageBuilder
 
             if (!options.RepackCfgOnly)
             {
-                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, abiFuzzExe, chaosExe, abiClientCurrentExe, guestElf, guestPe, options.NoIncremental))
+                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, abiFuzzExe, chaosExe, abiClientCurrentExe, wave3ProbeExe, guestElf, guestPe, options.NoIncremental))
                 {
                     return 1;
                 }
@@ -89,6 +92,7 @@ namespace Basalt.ImageBuilder
                 !File.Exists(abiFuzzExe) ||
                 !File.Exists(chaosExe) ||
                 !File.Exists(abiV1StagedExe) ||
+                !File.Exists(wave3ProbeExe) ||
                 !File.Exists(guestElf) ||
                 !File.Exists(guestPe))
             {
@@ -96,7 +100,7 @@ namespace Basalt.ImageBuilder
                 return 1;
             }
 
-            PackEspImage(repoRoot, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, abiFuzzExe, chaosExe, abiV1StagedExe, guestElf, guestPe, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
+            PackEspImage(bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, abiFuzzExe, chaosExe, abiV1StagedExe, wave3ProbeExe, guestElf, guestPe, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
             return 0;
         }
 
@@ -111,6 +115,7 @@ namespace Basalt.ImageBuilder
         /// <param name="abiFuzzExe">Destination PE32+ path for ABIFUZZ.EXE.</param>
         /// <param name="chaosExe">Destination PE32+ path for CHAOS.EXE.</param>
         /// <param name="abiClientOutExe">Destination PE32+ path for ABICLIENT current build verification.</param>
+        /// <param name="wave3ProbeExe">Destination PE32+ path for WAVE3A.EXE.</param>
         /// <param name="guestElf">Destination static ELF64 path for GUESTELF.ELF.</param>
         /// <param name="guestPe">Destination PE32+ path for GUESTPE.EXE.</param>
         /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
@@ -126,6 +131,7 @@ namespace Basalt.ImageBuilder
             string abiFuzzExe,
             string chaosExe,
             string abiClientOutExe,
+            string wave3ProbeExe,
             string guestElf,
             string guestPe,
             bool noIncremental)
@@ -212,6 +218,7 @@ namespace Basalt.ImageBuilder
                 abiFuzzExe,
                 chaosExe,
                 abiClientOutExe,
+                wave3ProbeExe,
                 guestElf,
                 guestPe,
                 noIncremental,
@@ -220,8 +227,7 @@ namespace Basalt.ImageBuilder
             return true;
         }
 
-        /// <summary>Creates a fresh 64 MiB FAT32 ESP image containing BOOTX64.EFI, BOOT.CFG, all G# SIPs, and guest test binaries.</summary>
-        /// <param name="repoRoot">Repository root directory.</param>
+        /// <summary>Creates a fresh 256 MiB FAT32 ESP image containing BOOTX64.EFI, BOOT.CFG, all G# SIPs, and guest test binaries.</summary>
         /// <param name="bootEfi">Compiled BOOTX64.EFI file path.</param>
         /// <param name="supervisorExe">Compiled SUPERVISOR.EXE Ring-3 G# SIP path.</param>
         /// <param name="ringBenchExe">Compiled RINGBENCH.EXE Ring-3 G# SIP path.</param>
@@ -230,6 +236,7 @@ namespace Basalt.ImageBuilder
         /// <param name="abiFuzzExe">Compiled ABIFUZZ.EXE Ring-3 G# Stage 6 ABI fuzzer SIP path.</param>
         /// <param name="chaosExe">Compiled CHAOS.EXE Ring-3 G# Stage 6 chaos inspector SIP path.</param>
         /// <param name="abiV1Exe">Immutable frozen-ABI V1 snapshot binary staged as ABIV1.EXE.</param>
+        /// <param name="wave3ProbeExe">Compiled WAVE3A.EXE Ring-3 G# Wave 3A runtime proof SIP path.</param>
         /// <param name="guestElf">Compiled static ELF64 GUESTELF.ELF path.</param>
         /// <param name="guestPe">Compiled Windows PE32+ GUESTPE.EXE path.</param>
         /// <param name="bootCfgPath">Staged BOOT.CFG file path.</param>
@@ -237,7 +244,6 @@ namespace Basalt.ImageBuilder
         /// <param name="bootCfgText">ASCII configuration text written into BOOT.CFG.</param>
         /// <param name="repackCfgOnly">True when logging a config-only repack.</param>
         private static void PackEspImage(
-            string repoRoot,
             string bootEfi,
             string supervisorExe,
             string ringBenchExe,
@@ -246,6 +252,7 @@ namespace Basalt.ImageBuilder
             string abiFuzzExe,
             string chaosExe,
             string abiV1Exe,
+            string wave3ProbeExe,
             string guestElf,
             string guestPe,
             string bootCfgPath,
@@ -256,29 +263,22 @@ namespace Basalt.ImageBuilder
             File.WriteAllText(bootCfgPath, bootCfgText.EndsWith('\n') ? bootCfgText : bootCfgText + "\n", Encoding.ASCII);
 
             GptDiskFormatter.InitializeEspDisk(espImg);
-            string espPart = $"{espImg}@@1M";
-
-            RunProcess("mformat", [
-                "-i", espPart,
-                "-T", GptDiskFormatter.EspSectorCount.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                "-h", "64",
-                "-s", "32",
-                "-F", "::"
-            ], repoRoot);
-            RunProcess("mmd", ["-i", espPart, "::/EFI"], repoRoot);
-            RunProcess("mmd", ["-i", espPart, "::/EFI/BOOT"], repoRoot);
-            RunProcess("mmd", ["-i", espPart, "::/EFI/BASALT"], repoRoot);
-            RunProcess("mcopy", ["-i", espPart, bootEfi, "::/EFI/BOOT/BOOTX64.EFI"], repoRoot);
-            RunProcess("mcopy", ["-i", espPart, bootCfgPath, "::/EFI/BASALT/BOOT.CFG"], repoRoot);
-            RunProcess("mcopy", ["-i", espPart, supervisorExe, "::/EFI/BASALT/SUPERVISOR.EXE"], repoRoot);
-            RunProcess("mcopy", ["-i", espPart, ringBenchExe, "::/EFI/BASALT/RINGBENCH.EXE"], repoRoot);
-            RunProcess("mcopy", ["-i", espPart, picoHostExe, "::/EFI/BASALT/PICOHOST.EXE"], repoRoot);
-            RunProcess("mcopy", ["-i", espPart, nvmeExe, "::/EFI/BASALT/NVME.EXE"], repoRoot);
-            RunProcess("mcopy", ["-i", espPart, abiFuzzExe, "::/EFI/BASALT/ABIFUZZ.EXE"], repoRoot);
-            RunProcess("mcopy", ["-i", espPart, chaosExe, "::/EFI/BASALT/CHAOS.EXE"], repoRoot);
-            RunProcess("mcopy", ["-i", espPart, abiV1Exe, "::/EFI/BASALT/ABIV1.EXE"], repoRoot);
-            RunProcess("mcopy", ["-i", espPart, guestElf, "::/EFI/BASALT/GUESTELF.ELF"], repoRoot);
-            RunProcess("mcopy", ["-i", espPart, guestPe, "::/EFI/BASALT/GUESTPE.EXE"], repoRoot);
+            Fat32PartitionWriter.WriteEspPartition(
+                espImg,
+                [new Fat32PartitionWriter.StagedFile("BOOTX64.EFI", bootEfi)],
+                [
+                    new Fat32PartitionWriter.StagedFile("BOOT.CFG", bootCfgPath),
+                    new Fat32PartitionWriter.StagedFile("SUPERVISOR.EXE", supervisorExe),
+                    new Fat32PartitionWriter.StagedFile("RINGBENCH.EXE", ringBenchExe),
+                    new Fat32PartitionWriter.StagedFile("PICOHOST.EXE", picoHostExe),
+                    new Fat32PartitionWriter.StagedFile("NVME.EXE", nvmeExe),
+                    new Fat32PartitionWriter.StagedFile("ABIFUZZ.EXE", abiFuzzExe),
+                    new Fat32PartitionWriter.StagedFile("CHAOS.EXE", chaosExe),
+                    new Fat32PartitionWriter.StagedFile("ABIV1.EXE", abiV1Exe),
+                    new Fat32PartitionWriter.StagedFile("WAVE3A.EXE", wave3ProbeExe),
+                    new Fat32PartitionWriter.StagedFile("GUESTELF.ELF", guestElf),
+                    new Fat32PartitionWriter.StagedFile("GUESTPE.EXE", guestPe)
+                ]);
 
             long efiSize = new FileInfo(bootEfi).Length;
             string verb = repackCfgOnly ? "Repacked" : "Built";

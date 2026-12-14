@@ -565,6 +565,29 @@ namespace System.Runtime.CompilerServices
         /// <returns>The size of <typeparamref name="T"/> in bytes.</returns>
         [Intrinsic]
         public static extern int SizeOf<T>();
+
+        /// <summary>Reinterprets a managed object reference as <typeparamref name="T"/> without runtime type checking.</summary>
+        /// <typeparam name="T">Destination reference type.</typeparam>
+        /// <param name="o">Source object reference.</param>
+        /// <returns>The reinterpreted object reference.</returns>
+        [Intrinsic]
+        public static extern T As<T>(object o) where T : class;
+
+        /// <summary>Reinterprets a managed reference from <typeparamref name="TFrom"/> to <typeparamref name="TTo"/>.</summary>
+        /// <typeparam name="TFrom">Source element type.</typeparam>
+        /// <typeparam name="TTo">Destination element type.</typeparam>
+        /// <param name="source">Reference to reinterpret.</param>
+        /// <returns>The reinterpreted managed reference.</returns>
+        [Intrinsic]
+        public static extern ref TTo As<TFrom, TTo>(ref TFrom source);
+    }
+
+    /// <summary>Tracks lazy one-time execution state of a NativeAOT static class constructor (.cctor).</summary>
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    public struct StaticClassConstructionContext
+    {
+        /// <summary>Native entry pointer of the static constructor, cleared to 0 once initialization finishes.</summary>
+        public nint cctorMethodAddress;
     }
 
     /// <summary>Forwards a type reference from a facade assembly to its defining core assembly.</summary>

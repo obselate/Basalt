@@ -6,7 +6,7 @@ namespace Basalt.ImageBuilder
     /// <summary>Compiles Ring-3 G# NativeAOT SIP projects and unmodified Stage 4 ELF64/PE32+ guest binaries deterministically.</summary>
     internal static class SipImageCompiler
     {
-        /// <summary>Builds ZeroCore facades, SUPERVISOR.EXE, RINGBENCH.EXE, PICOHOST.EXE, NVME.EXE, ABIFUZZ.EXE, CHAOS.EXE, ABICLIENT.EXE, GUESTELF.ELF, and GUESTPE.EXE.</summary>
+        /// <summary>Builds ZeroCore facades, SIP runtime, SUPERVISOR.EXE, RINGBENCH.EXE, PICOHOST.EXE, NVME.EXE, ABIFUZZ.EXE, CHAOS.EXE, ABICLIENT.EXE, WAVE3A.EXE, GUESTELF.ELF, and GUESTPE.EXE.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="ilcPath">Resolved path to the ilc 11.0.0 compiler executable.</param>
         /// <param name="objDir">Intermediate native object output directory.</param>
@@ -17,6 +17,7 @@ namespace Basalt.ImageBuilder
         /// <param name="abiFuzzOutExe">Destination PE32+ path for ABIFUZZ.EXE.</param>
         /// <param name="chaosOutExe">Destination PE32+ path for CHAOS.EXE.</param>
         /// <param name="abiClientOutExe">Destination PE32+ path for ABICLIENT current build verification.</param>
+        /// <param name="wave3ProbeOutExe">Destination PE32+ path for WAVE3A.EXE.</param>
         /// <param name="guestElfOut">Destination static ELF64 path for GUESTELF.ELF.</param>
         /// <param name="guestPeOut">Destination PE32+ path for GUESTPE.EXE.</param>
         /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
@@ -32,6 +33,7 @@ namespace Basalt.ImageBuilder
             string abiFuzzOutExe,
             string chaosOutExe,
             string abiClientOutExe,
+            string wave3ProbeOutExe,
             string guestElfOut,
             string guestPeOut,
             bool noIncremental,
@@ -39,6 +41,8 @@ namespace Basalt.ImageBuilder
         {
             string sysRuntimeProj = Path.Combine(repoRoot, "user", "Interop", "Basalt.ZeroCore.SystemRuntime", "Basalt.ZeroCore.SystemRuntime.csproj");
             string sysInteropProj = Path.Combine(repoRoot, "user", "Interop", "Basalt.ZeroCore.InteropServices", "Basalt.ZeroCore.InteropServices.csproj");
+            string sipHeapProj = Path.Combine(repoRoot, "user", "Interop", "Basalt.Sip.Heap", "Basalt.Sip.Heap.csproj");
+            string sipRuntimeProj = Path.Combine(repoRoot, "user", "Runtime", "Basalt.Sip.Runtime", "Basalt.Sip.Runtime.csproj");
             string supProj = Path.Combine(repoRoot, "user", "Basalt.Sip.Supervisor", "Basalt.Sip.Supervisor.gsproj");
             string benchProj = Path.Combine(repoRoot, "user", "Basalt.Sip.RingBench", "Basalt.Sip.RingBench.gsproj");
             string picoProj = Path.Combine(repoRoot, "user", "Basalt.Sip.PicoHost", "Basalt.Sip.PicoHost.gsproj");
@@ -46,9 +50,12 @@ namespace Basalt.ImageBuilder
             string abiFuzzProj = Path.Combine(repoRoot, "user", "Basalt.Sip.AbiFuzzer", "Basalt.Sip.AbiFuzzer.gsproj");
             string chaosProj = Path.Combine(repoRoot, "user", "Basalt.Sip.ChaosInspector", "Basalt.Sip.ChaosInspector.gsproj");
             string abiClientProj = Path.Combine(repoRoot, "user", "Basalt.Sip.AbiClient", "Basalt.Sip.AbiClient.gsproj");
+            string wave3ProbeProj = Path.Combine(repoRoot, "user", "Basalt.Sip.Wave3Probe", "Basalt.Sip.Wave3Probe.gsproj");
 
             BuildDotnetProject(sysRuntimeProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(sysInteropProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(sipHeapProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(sipRuntimeProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(supProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(benchProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(picoProj, repoRoot, noIncremental, runProcess);
@@ -56,10 +63,13 @@ namespace Basalt.ImageBuilder
             BuildDotnetProject(abiFuzzProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(chaosProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(abiClientProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(wave3ProbeProj, repoRoot, noIncremental, runProcess);
 
             string zeroCoreDll = Path.Combine(repoRoot, "src", "Basalt.ZeroCore", "bin", "Release", "net11.0", "Basalt.ZeroCore.dll");
             string sysRuntimeDll = Path.Combine(repoRoot, "user", "Interop", "Basalt.ZeroCore.SystemRuntime", "bin", "Release", "net11.0", "System.Runtime.dll");
             string sysInteropDll = Path.Combine(repoRoot, "user", "Interop", "Basalt.ZeroCore.InteropServices", "bin", "Release", "net11.0", "System.Runtime.InteropServices.dll");
+            string sipHeapDll = Path.Combine(repoRoot, "user", "Interop", "Basalt.Sip.Heap", "bin", "Release", "net11.0", "Basalt.Sip.Heap.dll");
+            string sipRuntimeDll = Path.Combine(repoRoot, "user", "Runtime", "Basalt.Sip.Runtime", "bin", "Release", "net11.0", "Basalt.Sip.Runtime.dll");
 
             string sipAbiAsm = Path.Combine(repoRoot, "user", "Common", "sip_abi.S");
             string sipAbiObj = Path.Combine(objDir, "sip_abi.obj");
@@ -121,12 +131,24 @@ namespace Basalt.ImageBuilder
                 "-o", abiClientHelperObj
             ], repoRoot);
 
+            string wave3ProbeAsm = Path.Combine(repoRoot, "user", "Basalt.Sip.Wave3Probe", "wave3probe_helper.S");
+            string wave3ProbeHelperObj = Path.Combine(objDir, "wave3probe_helper.obj");
+            runProcess("clang", [
+                "--target=x86_64-pc-windows-msvc",
+                "-Werror",
+                "-x", "assembler",
+                "-c", wave3ProbeAsm,
+                "-o", wave3ProbeHelperObj
+            ], repoRoot);
+
             string supDll = Path.Combine(repoRoot, "user", "Basalt.Sip.Supervisor", "bin", "Release", "net11.0", "Basalt.Sip.Supervisor.dll");
             string supObj = Path.Combine(objDir, "Basalt.Sip.Supervisor.obj");
             CompileAndLinkSip(
                 repoRoot,
                 ilcPath,
                 supDll,
+                sipHeapDll,
+                sipRuntimeDll,
                 zeroCoreDll,
                 sysRuntimeDll,
                 sysInteropDll,
@@ -142,6 +164,8 @@ namespace Basalt.ImageBuilder
                 repoRoot,
                 ilcPath,
                 benchDll,
+                sipHeapDll,
+                sipRuntimeDll,
                 zeroCoreDll,
                 sysRuntimeDll,
                 sysInteropDll,
@@ -157,6 +181,8 @@ namespace Basalt.ImageBuilder
                 repoRoot,
                 ilcPath,
                 picoDll,
+                sipHeapDll,
+                sipRuntimeDll,
                 zeroCoreDll,
                 sysRuntimeDll,
                 sysInteropDll,
@@ -172,6 +198,8 @@ namespace Basalt.ImageBuilder
                 repoRoot,
                 ilcPath,
                 nvmeDll,
+                sipHeapDll,
+                sipRuntimeDll,
                 zeroCoreDll,
                 sysRuntimeDll,
                 sysInteropDll,
@@ -187,6 +215,8 @@ namespace Basalt.ImageBuilder
                 repoRoot,
                 ilcPath,
                 abiFuzzDll,
+                sipHeapDll,
+                sipRuntimeDll,
                 zeroCoreDll,
                 sysRuntimeDll,
                 sysInteropDll,
@@ -202,6 +232,8 @@ namespace Basalt.ImageBuilder
                 repoRoot,
                 ilcPath,
                 chaosDll,
+                sipHeapDll,
+                sipRuntimeDll,
                 zeroCoreDll,
                 sysRuntimeDll,
                 sysInteropDll,
@@ -217,6 +249,8 @@ namespace Basalt.ImageBuilder
                 repoRoot,
                 ilcPath,
                 abiClientDll,
+                sipHeapDll,
+                sipRuntimeDll,
                 zeroCoreDll,
                 sysRuntimeDll,
                 sysInteropDll,
@@ -224,6 +258,23 @@ namespace Basalt.ImageBuilder
                 [abiClientObj, sipAbiObj, abiClientHelperObj],
                 "0x140000000",
                 abiClientOutExe,
+                runProcess);
+
+            string wave3ProbeDll = Path.Combine(repoRoot, "user", "Basalt.Sip.Wave3Probe", "bin", "Release", "net11.0", "Basalt.Sip.Wave3Probe.dll");
+            string wave3ProbeObj = Path.Combine(objDir, "Basalt.Sip.Wave3Probe.obj");
+            CompileAndLinkSip(
+                repoRoot,
+                ilcPath,
+                wave3ProbeDll,
+                sipHeapDll,
+                sipRuntimeDll,
+                zeroCoreDll,
+                sysRuntimeDll,
+                sysInteropDll,
+                wave3ProbeObj,
+                [wave3ProbeObj, sipAbiObj, wave3ProbeHelperObj],
+                "0x140000000",
+                wave3ProbeOutExe,
                 runProcess);
 
             BuildGuestBinaries(repoRoot, objDir, guestElfOut, guestPeOut, runProcess);
@@ -315,6 +366,8 @@ namespace Basalt.ImageBuilder
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="ilcPath">Resolved ilc executable path.</param>
         /// <param name="sipDll">Compiled G# SIP assembly path.</param>
+        /// <param name="sipHeapDll">Path to Basalt.Sip.Heap.dll managed release bridge.</param>
+        /// <param name="sipRuntimeDll">Path to Basalt.Sip.Runtime.dll Ring-3 allocator and dispatch runtime.</param>
         /// <param name="zeroCoreDll">Path to Basalt.ZeroCore.dll.</param>
         /// <param name="sysRuntimeDll">Path to System.Runtime type-forwarder facade.</param>
         /// <param name="sysInteropDll">Path to System.Runtime.InteropServices type-forwarder facade.</param>
@@ -327,6 +380,8 @@ namespace Basalt.ImageBuilder
             string repoRoot,
             string ilcPath,
             string sipDll,
+            string sipHeapDll,
+            string sipRuntimeDll,
             string zeroCoreDll,
             string sysRuntimeDll,
             string sysInteropDll,
@@ -338,6 +393,8 @@ namespace Basalt.ImageBuilder
         {
             runProcess(ilcPath, [
                 sipDll,
+                sipHeapDll,
+                sipRuntimeDll,
                 "-r", zeroCoreDll,
                 "-r", sysRuntimeDll,
                 "-r", sysInteropDll,

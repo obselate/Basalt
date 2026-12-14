@@ -489,26 +489,39 @@ namespace Basalt.Kernel.Audit
                         continue;
                     }
 
-                    uint expectedListPages = vmo->PageCount <= VmoStore.MaxFrameListPagesPerVmo
-                        ? 0u
-                        : ((vmo->PageCount + 511u) >> 9);
-                    if (vmo->PageCount == 0 ||
-                        vmo->PageCount > VmoStore.MaxPagesPerVmo ||
-                        vmo->FrameListPageCount != expectedListPages)
+                    if (vmo->MmioPhysBase != 0UL)
                     {
-                        report.HandleIntegrityViolations++;
+                        if (vmo->PageCount == 0 ||
+                            vmo->PageCount > VmoStore.MaxPagesPerVmo ||
+                            vmo->FrameListPageCount != 0u ||
+                            (vmo->MmioPhysBase & (PageTables.Page4K - 1UL)) != 0UL)
+                        {
+                            report.HandleIntegrityViolations++;
+                        }
                     }
                     else
                     {
-                        report.VmoFrames += (ulong)vmo->FrameListPageCount + vmo->PageCount;
-                        for (uint l = 0; l < vmo->FrameListPageCount; l++)
+                        uint expectedListPages = vmo->PageCount <= VmoStore.MaxFrameListPagesPerVmo
+                            ? 0u
+                            : ((vmo->PageCount + 511u) >> 9);
+                        if (vmo->PageCount == 0 ||
+                            vmo->PageCount > VmoStore.MaxPagesPerVmo ||
+                            vmo->FrameListPageCount != expectedListPages)
                         {
-                            MarkUniqueOwnedFrame(vmo->FrameListPages[l], seenWords, freeWords, usedWords, ref report.HandleIntegrityViolations);
+                            report.HandleIntegrityViolations++;
                         }
-                        for (uint p = 0; p < vmo->PageCount; p++)
+                        else
                         {
-                            ulong frame = VmoStore.GetBackingFramePhys(vmo, p);
-                            MarkUniqueOwnedFrame(frame, seenWords, freeWords, usedWords, ref report.HandleIntegrityViolations);
+                            report.VmoFrames += (ulong)vmo->FrameListPageCount + vmo->PageCount;
+                            for (uint l = 0; l < vmo->FrameListPageCount; l++)
+                            {
+                                MarkUniqueOwnedFrame(vmo->FrameListPages[l], seenWords, freeWords, usedWords, ref report.HandleIntegrityViolations);
+                            }
+                            for (uint p = 0; p < vmo->PageCount; p++)
+                            {
+                                ulong frame = VmoStore.GetBackingFramePhys(vmo, p);
+                                MarkUniqueOwnedFrame(frame, seenWords, freeWords, usedWords, ref report.HandleIntegrityViolations);
+                            }
                         }
                     }
 

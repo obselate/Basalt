@@ -72,9 +72,10 @@ namespace Basalt.Kernel.Tests
                 TestStage5IommuAndPcieGrants();
                 TestStage6FreezeInspectorAndAbiHardening();
                 AbiModelOracleTests.Run(seed, ResetKernelWorld);
+                TestWave3APlatformScalingAndGopVmo();
 
                 sw.Stop();
-                Console.WriteLine($"[HOST-TEST] All 16 suites passed (fuzz_ops={fuzzOps}, model_steps={AbiModelOracleTests.ModelCheckerSteps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, iommu_syncs={KernelPlatform.IommuContextSyncCount}, elapsed={sw.ElapsedMilliseconds}ms)");
+                Console.WriteLine($"[HOST-TEST] All 17 suites passed (fuzz_ops={fuzzOps}, model_steps={AbiModelOracleTests.ModelCheckerSteps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, iommu_syncs={KernelPlatform.IommuContextSyncCount}, elapsed={sw.ElapsedMilliseconds}ms)");
                 return 0;
             }
             catch (Exception ex)
@@ -1826,6 +1827,108 @@ namespace Basalt.Kernel.Tests
             Assert(audit.Passed && audit.IommuFrames == IommuDomainStore.QuarantinedHwFrameCount, $"ISR timeout audit failed: delta={audit.FrameAccountingDelta} iommu={audit.IommuFrames}");
             Assert(PhysicalAllocator.FreeFrameCount + IommuDomainStore.QuarantinedHwFrameCount == baseline, "ISR timeout frame conservation mismatch");
             IommuDomainStore.ResetAllForTests();
+        }
+
+        /// <summary>Suite 17: verifies Wave 3A 64 MiB VMO scaling, 256 handles per task, physical MMIO WC GOP VMO auditing and DMA rejection, and PCIe Class 0x03 4 GiB ReBAR + DMAR bridge discovery.</summary>
+        private static void TestWave3APlatformScalingAndGopVmo()
+        {
+            ResetKernelWorld();
+            ulong baseline = PhysicalAllocator.FreeFrameCount;
+
+            TaskControlBlock* task = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(task != null, "Wave 3A CreateHostTask failed");
+
+            const ulong Size64MiB = 64UL * 1024UL * 1024UL;
+            Assert(VmoStore.Create(task, Size64MiB, 0, out ulong bigVmo) == KernelStatus.Ok, "64 MiB VmoCreate failed");
+            Assert(VmoStore.Map(task, 0, bigVmo, 0x0000_0090_0000_0000UL, 0, Size64MiB, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "64 MiB VmoMap failed");
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed with live 64 MiB VMO");
+            Assert(VmoStore.Create(task, Size64MiB + PageTables.Page4K, 0, out _) == KernelStatus.InvalidArgument, "VMO above 64 MiB must fail");
+
+            const ulong FakeGopPhys = 0x0000_0000_FD00_0000UL;
+            const ulong FakeGopSize = 4UL * 1024UL * 1024UL;
+            Assert(VmoStore.CreatePhysicalMmio(task, FakeGopPhys, FakeGopSize, writeCombining: true, out ulong gopVmo) == KernelStatus.Ok, "CreatePhysicalMmio failed");
+            Assert(VmoStore.Map(task, 0, gopVmo, 0x0000_00A0_0000_0000UL, 0, FakeGopSize, MapProt.Read | MapProt.Execute, out _) == KernelStatus.AccessDenied, "Physical MMIO VMO must reject Execute");
+            Assert(VmoStore.Map(task, 0, gopVmo, 0x0000_00A0_0000_0000UL, 0, FakeGopSize, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "Physical MMIO WC VmoMap failed");
+            Assert(PageTables.TryLookupUserPte(task->Pml4Physical, 0x0000_00A0_0000_0000UL, out ulong gopPte), "Missing GOP user PTE");
+            Assert((gopPte & PageTables.AddrMask) == FakeGopPhys && (gopPte & PageTables.PtePat4K) != 0 && (gopPte & PageTables.PteNx) != 0, "GOP PTE must map physical base with PAT WC and NX");
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed with live physical MMIO GOP VMO");
+
+            IommuDomainStore.ActivateHardware(IommuBackendKind.IntelVtd, 4, 2, coherent: true);
+            DeviceDescriptor gpuDesc = default;
+            gpuDesc.Segment = 0;
+            gpuDesc.Bdf = PciConfig.PackBdf(1, 0, 0);
+            gpuDesc.VendorDeviceId = 0x1050_1AF4u;
+            gpuDesc.ClassRev = 0x0380_0001u;
+            gpuDesc.BarBasePhys[0] = 0x0000_0000_FE00_0000UL;
+            gpuDesc.BarByteSize[0] = 0x10000UL;
+            gpuDesc.BarBasePhys[2] = 0x0000_0010_0000_0000UL;
+            gpuDesc.BarByteSize[2] = 4UL * 1024UL * 1024UL * 1024UL;
+            gpuDesc.BarPrefetchableMask = 1 << 2;
+            uint gpuDevId = IommuDomainStore.RegisterDiscoveredDevice(in gpuDesc);
+            ulong gpuCap = 0UL;
+            Assert(gpuDevId != 0u && IommuDomainStore.GrantDeviceToTask(task, gpuDevId, out gpuCap) == KernelStatus.Ok, "GPU device grant failed");
+            Assert(IommuDomainStore.BindVmo(task, gpuCap, gopVmo, 0x1_0000_0000UL, DmaRights.ReadWrite) == KernelStatus.AccessDenied, "Call 12 must reject physical MMIO VMO");
+
+            ulong[] extraVmos = new ulong[250];
+            for (int i = 0; i < extraVmos.Length; i++)
+            {
+                Assert(VmoStore.Create(task, PageTables.Page4K, 0, out extraVmos[i]) == KernelStatus.Ok, $"Handle slot scaling VmoCreate failed at {i}");
+            }
+            Assert(task->LiveHandleCount >= 253u, "Task must hold > 250 concurrent capability handles");
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed with > 250 concurrent handles");
+
+            TaskManager.DestroyHostTask(task);
+            Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Wave 3A teardown leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
+            Assert(KernelAudit.VerifyAll().Passed, "Post-teardown Wave 3A audit failed");
+
+            AcpiIommu.Reset();
+            byte[] mcfg = new byte[44 + 16];
+            fixed (byte* mPtr = mcfg)
+            {
+                *(uint*)(mPtr + 0) = AcpiIommu.McfgSignature;
+                *(uint*)(mPtr + 4) = (uint)mcfg.Length;
+                *(ulong*)(mPtr + 44) = 0x0020_0000UL;
+                *(ushort*)(mPtr + 52) = 0;
+                mPtr[54] = 0;
+                mPtr[55] = 3;
+            }
+            FixAcpiChecksum(mcfg);
+            fixed (byte* mPtr = mcfg)
+            {
+                AcpiIommu.ParseMcfgTable(mPtr, (uint)mcfg.Length);
+            }
+            Assert(AcpiIommu.McfgFound, "Synthetic MCFG parse failed");
+
+            Assert(AcpiIommu.TryResolveEcamAddress(0, 0, 1, 0, 0x18u, out ulong bridgeBusPhys), "Bridge ECAM resolve failed");
+            KernelPlatform.WriteMmioU32(bridgeBusPhys, 0x0002_0100u);
+
+            byte[] dmar = new byte[48 + 16 + 8];
+            fixed (byte* dPtr = dmar)
+            {
+                *(uint*)(dPtr + 0) = AcpiIommu.DmarSignature;
+                *(uint*)(dPtr + 4) = (uint)dmar.Length;
+                dPtr[36] = 38;
+                dPtr[37] = AcpiIommu.DmarFlagIntrRemap;
+                *(ushort*)(dPtr + 48) = 0;
+                *(ushort*)(dPtr + 50) = 24;
+                dPtr[52] = 0;
+                *(ulong*)(dPtr + 56) = 0xFED9_0000UL;
+                dPtr[64] = 2;
+                dPtr[65] = 8;
+                dPtr[69] = 0;
+                dPtr[70] = 1;
+                dPtr[71] = 0;
+            }
+            FixAcpiChecksum(dmar);
+            fixed (byte* dPtr = dmar)
+            {
+                AcpiIommu.ParseDmarTable(dPtr, (uint)dmar.Length);
+            }
+            Assert(AcpiIommu.DmarFound && AcpiIommu.TryMatchDrhdUnit(0, PciConfig.PackBdf(1, 0, 0), out byte matchedUnit) && matchedUnit == 0, "DMAR bridge scope (type 2) failed to match bus 1 endpoint");
+            Assert(!AcpiIommu.TryMatchDrhdUnit(0, PciConfig.PackBdf(3, 0, 0), out _), "DMAR bridge scope must not match bus outside subordinate range");
+
+            IommuDomainStore.ResetAllForTests();
+            AcpiIommu.Reset();
         }
 
         /// <summary>Computes and writes the ACPI 8-bit checksum byte at offset 9 so total table bytes sum to zero mod 256.</summary>

@@ -185,6 +185,65 @@ public shared class SipAbi {
     @SuppressGCTransition
     public func AtomicAddU64(addr uint64, delta uint64) uint64;
 
+    /// Atomically compares and exchanges a 32-bit integer at <paramref name="addr"/>.
+    /// @param addr 4-byte-aligned Ring-3 virtual address.
+    /// @param expected Expected prior 32-bit value.
+    /// @param desired Replacement 32-bit value.
+    /// @returns Prior 32-bit value observed at <paramref name="addr"/>.
+    @DllImport("sip_abi", EntryPoint: "SipAtomicCmpXchgU32")
+    @SuppressGCTransition
+    public func AtomicCmpXchgU32(addr uint64, expected uint32, desired uint32) uint32;
+
+    /// Copies <paramref name="byteLen"/> bytes from <paramref name="src"/> to <paramref name="dst"/> using REP MOVSB.
+    /// @param dst Destination Ring-3 virtual address.
+    /// @param src Source Ring-3 virtual address.
+    /// @param byteLen Number of bytes to copy.
+    @DllImport("sip_abi", EntryPoint: "SipMemCopy")
+    @SuppressGCTransition
+    public func MemCopy(dst uint64, src uint64, byteLen uint64) void;
+
+    /// Zeroes <paramref name="byteLen"/> bytes starting at <paramref name="dst"/> using REP STOSB.
+    /// @param dst Destination Ring-3 virtual address.
+    /// @param byteLen Number of bytes to zero.
+    @DllImport("sip_abi", EntryPoint: "SipMemZero")
+    @SuppressGCTransition
+    public func MemZero(dst uint64, byteLen uint64) void;
+
+    /// Fills <paramref name="byteLen"/> bytes starting at <paramref name="dst"/> with <paramref name="value"/>.
+    /// @param dst Destination Ring-3 virtual address.
+    /// @param value Byte value to write.
+    /// @param byteLen Number of bytes to fill.
+    @DllImport("sip_abi", EntryPoint: "SipMemSet")
+    @SuppressGCTransition
+    public func MemSet(dst uint64, value uint8, byteLen uint64) void;
+
+    /// Compares <paramref name="byteLen"/> bytes between <paramref name="a"/> and <paramref name="b"/>.
+    /// @param a First Ring-3 virtual address.
+    /// @param b Second Ring-3 virtual address.
+    /// @param byteLen Number of bytes to compare.
+    /// @returns Zero when equal, negative when a is less than b, or positive when a is greater than b.
+    @DllImport("sip_abi", EntryPoint: "SipMemCompare")
+    @SuppressGCTransition
+    public func MemCompare(a uint64, b uint64, byteLen uint64) int64;
+
+    /// Recycles a heap allocation given its raw virtual address back to its segregated free list.
+    /// @param addr Raw object header address returned by the per-SIP heap.
+    @DllImport("sip_abi", EntryPoint: "SipHeapReleaseRaw")
+    @SuppressGCTransition
+    public func HeapReleaseRaw(addr uint64) void;
+
+    /// Returns the current live byte count allocated across the per-SIP local heap.
+    /// @returns Active live heap bytes.
+    @DllImport("sip_abi", EntryPoint: "SipHeapGetLiveBytes")
+    @SuppressGCTransition
+    public func HeapGetLiveBytes() uint64;
+
+    /// Returns the number of 256 KiB VMO segments mapped by the per-SIP local heap.
+    /// @returns Mapped 256 KiB heap segment count.
+    @DllImport("sip_abi", EntryPoint: "SipHeapGetSegmentCount")
+    @SuppressGCTransition
+    public func HeapGetSegmentCount() uint64;
+
     /// Emits a CPU PAUSE hint inside brief spin-wait loops.
     @DllImport("sip_abi", EntryPoint: "SipSpinPause")
     @SuppressGCTransition

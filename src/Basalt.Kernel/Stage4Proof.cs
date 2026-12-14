@@ -99,12 +99,7 @@ namespace Basalt.Kernel
                 return false;
             }
 
-            KernelStatus loadSt;
-            ulong loadedBase;
-            fixed (SipBootBlob64KiB* hostBlob = &UefiSipImageReader.PicoHostBlob)
-            {
-                loadSt = PeImageLoader.LoadPe32Plus(picoTask, hostBlob->Bytes, UefiSipImageReader.PicoHostLength, 0, out _, out loadedBase);
-            }
+            KernelStatus loadSt = PeImageLoader.LoadPe32Plus(picoTask, UefiSipImageReader.PicoHostPtr, UefiSipImageReader.PicoHostLength, 0, out _, out ulong loadedBase);
 
             AuditReport audit = KernelAudit.VerifyAll();
             TaskManager.DestroyTask(picoTask);
@@ -174,12 +169,7 @@ namespace Basalt.Kernel
                     break;
                 }
 
-                KernelStatus hostLoadSt;
-                ulong hostEntry;
-                fixed (SipBootBlob64KiB* hostBlob = &UefiSipImageReader.PicoHostBlob)
-                {
-                    hostLoadSt = PeImageLoader.LoadPe32Plus(picoTasks[i], hostBlob->Bytes, UefiSipImageReader.PicoHostLength, 0, out hostEntry, out _);
-                }
+                KernelStatus hostLoadSt = PeImageLoader.LoadPe32Plus(picoTasks[i], UefiSipImageReader.PicoHostPtr, UefiSipImageReader.PicoHostLength, 0, out ulong hostEntry, out _);
                 if (hostLoadSt != KernelStatus.Ok ||
                     VmoStore.Create(picoTasks[i], PageTables.Page4K, 0, out ulong coordVmo) != KernelStatus.Ok ||
                     VmoStore.Map(picoTasks[i], 0, coordVmo, PicoCoordVirtAddr, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) != KernelStatus.Ok ||
@@ -197,21 +187,12 @@ namespace Basalt.Kernel
                     break;
                 }
 
-                KernelStatus writeSt;
-                if (isElf)
-                {
-                    fixed (SipBootBlob64KiB* elfBlob = &UefiSipImageReader.GuestElfBlob)
-                    {
-                        writeSt = VmoStore.WriteBytes(ctrlTask, rawRootVmo, 0UL, elfBlob->Bytes, (ulong)rawLen);
-                    }
-                }
-                else
-                {
-                    fixed (SipBootBlob64KiB* peBlob = &UefiSipImageReader.GuestPeBlob)
-                    {
-                        writeSt = VmoStore.WriteBytes(ctrlTask, rawRootVmo, 0UL, peBlob->Bytes, (ulong)rawLen);
-                    }
-                }
+                KernelStatus writeSt = VmoStore.WriteBytes(
+                    ctrlTask,
+                    rawRootVmo,
+                    0UL,
+                    isElf ? UefiSipImageReader.GuestElfPtr : UefiSipImageReader.GuestPePtr,
+                    (ulong)rawLen);
 
                 if (writeSt != KernelStatus.Ok ||
                     VmoStore.Grant(ctrlTask, rawRootVmo, RightsMask.Read | RightsMask.Map, out ulong rawRoGrant) != KernelStatus.Ok ||
@@ -407,12 +388,7 @@ namespace Basalt.Kernel
                 return false;
             }
 
-            KernelStatus loadSt;
-            ulong hostEntry;
-            fixed (SipBootBlob64KiB* hostBlob = &UefiSipImageReader.PicoHostBlob)
-            {
-                loadSt = PeImageLoader.LoadPe32Plus(advPico, hostBlob->Bytes, UefiSipImageReader.PicoHostLength, 0, out hostEntry, out _);
-            }
+            KernelStatus loadSt = PeImageLoader.LoadPe32Plus(advPico, UefiSipImageReader.PicoHostPtr, UefiSipImageReader.PicoHostLength, 0, out ulong hostEntry, out _);
             if (loadSt != KernelStatus.Ok ||
                 VmoStore.Create(advPico, PageTables.Page4K, 0, out ulong coordVmo) != KernelStatus.Ok ||
                 VmoStore.Map(advPico, 0, coordVmo, PicoCoordVirtAddr, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) != KernelStatus.Ok)

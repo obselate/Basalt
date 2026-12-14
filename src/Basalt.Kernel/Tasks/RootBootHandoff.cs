@@ -67,8 +67,11 @@ namespace Basalt.Kernel.Tasks
         /// <summary>8-byte ASCII image tag for ABIV1.EXE.</summary>
         internal const ulong ImageTagAbiV1 = 0x0000_0031_5649_4241UL;
 
-        /// <summary>Exact number of required \EFI\BASALT\ binaries staged into BasaltBootInfo v1.</summary>
-        internal const uint ExpectedBootImageCount = 9u;
+        /// <summary>Minimum number of required \EFI\BASALT\ binaries staged into BasaltBootInfo v1.</summary>
+        internal const uint MinimumBootImageCount = 9u;
+
+        /// <summary>Maximum number of staged boot image descriptors that fit inside the 8 KiB BasaltBootInfo VMO.</summary>
+        internal const uint MaxBootImageEntries = 64u;
 
         /// <summary>Launches SUPERVISOR.EXE as the root Ring-3 task with one BasaltBootInfo handoff and waits for clean completion.</summary>
         /// <param name="role">Root supervisor execution role selector.</param>
@@ -76,7 +79,7 @@ namespace Basalt.Kernel.Tasks
         /// <param name="seed">Deterministic 64-bit boot seed.</param>
         /// <param name="bootSmoke">Non-zero when booted in automated boot_smoke mode.</param>
         /// <param name="timeoutSeconds">Maximum wall-clock seconds to wait before aborting.</param>
-        /// <param name="outResults">Receives up to 12 64-bit result words written by the root supervisor into ResultVirtAddr.</param>
+        /// <param name="outResults">Receives up to 16 64-bit result words written by the root supervisor into ResultVirtAddr.</param>
         /// <returns>True when the root supervisor completed with status word 1 and zero frame leaks.</returns>
         internal static bool RunAutonomousSupervisor(
             uint role,
@@ -86,11 +89,12 @@ namespace Basalt.Kernel.Tasks
             ulong timeoutSeconds,
             ulong* outResults)
         {
-            for (int i = 0; i < 12; i++)
+            for (int i = 0; i < 16; i++)
             {
                 outResults[i] = 0UL;
             }
-            if (UefiSipImageReader.SupervisorLength == 0)
+            byte* supBytes = UefiSipImageReader.SupervisorPtr;
+            if (supBytes == null || UefiSipImageReader.SupervisorLength == 0)
             {
                 return false;
             }
@@ -102,12 +106,7 @@ namespace Basalt.Kernel.Tasks
             }
             supTask->IsRootTask = 1u;
 
-            KernelStatus loadSt;
-            ulong supEntry;
-            fixed (SipBootBlob64KiB* supBlob = &UefiSipImageReader.SupervisorBlob)
-            {
-                loadSt = PeImageLoader.LoadPe32Plus(supTask, supBlob->Bytes, UefiSipImageReader.SupervisorLength, 0, out supEntry, out _);
-            }
+            KernelStatus loadSt = PeImageLoader.LoadPe32Plus(supTask, supBytes, UefiSipImageReader.SupervisorLength, 0, out ulong supEntry, out _);
             if (loadSt != KernelStatus.Ok)
             {
                 TaskManager.DestroyTask(supTask);
@@ -140,6 +139,26 @@ namespace Basalt.Kernel.Tasks
             hdr.SupervisorRole = role;
             hdr.TargetRounds = targetRounds;
             hdr.Seed = seed;
+
+            if (GopConsole.PhysicalBase != 0UL && GopConsole.FrameBufferSize != 0UL)
+            {
+                ulong gopBytes = (GopConsole.FrameBufferSize + PageTables.Page4K - 1UL) & ~(PageTables.Page4K - 1UL);
+                ulong maxVmoBytes = (ulong)VmoStore.MaxPagesPerVmo * PageTables.Page4K;
+                if (gopBytes > maxVmoBytes)
+                {
+                    gopBytes = maxVmoBytes;
+                }
+                if (VmoStore.CreatePhysicalMmio(supTask, GopConsole.PhysicalBase, gopBytes, writeCombining: true, out ulong gopVmoHandle) == KernelStatus.Ok)
+                {
+                    hdr.GopFramebufferVmoHandle = gopVmoHandle;
+                    hdr.GopPhysicalBase = GopConsole.PhysicalBase;
+                    hdr.GopByteLength = gopBytes;
+                    hdr.GopWidth = GopConsole.Width;
+                    hdr.GopHeight = GopConsole.Height;
+                    hdr.GopPixelsPerScanLine = GopConsole.Stride;
+                    hdr.GopPixelFormat = GopConsole.PixelFormat;
+                }
+            }
 
             uint devCount = 0;
             for (uint id = 1u; id <= IommuDomainStore.MaxDevices; id++)
@@ -184,6 +203,8 @@ namespace Basalt.Kernel.Tasks
                     entry.MsixPbaExcludedPageOffset = pStart;
                     entry.MsixPbaExcludedPageCount = (pEnd - pStart) >> 12;
                 }
+                entry.BarPrefetchableMask = dev->BarPrefetchableMask;
+                entry.Bar0PhysicalBase = dev->BarBasePhys[0];
 
                 ulong entryOff = (ulong)hdr.DeviceTableOffset + ((ulong)devCount * (ulong)sizeof(BasaltBootDeviceEntry));
                 if (VmoStore.WriteBytes(supTask, bootInfoRootVmo, entryOff, (byte*)&entry, (ulong)sizeof(BasaltBootDeviceEntry)) != KernelStatus.Ok)
@@ -197,27 +218,16 @@ namespace Basalt.Kernel.Tasks
 
             uint imgCount = 0;
             bool stagedAllImages = true;
-            fixed (SipBootBlob64KiB* supImg = &UefiSipImageReader.SupervisorBlob)
-            fixed (SipBootBlob64KiB* benchImg = &UefiSipImageReader.RingBenchBlob)
-            fixed (SipBootBlob64KiB* picoImg = &UefiSipImageReader.PicoHostBlob)
-            fixed (SipBootBlob64KiB* nvmeImg = &UefiSipImageReader.NvmeDriverBlob)
-            fixed (SipBootBlob64KiB* elfImg = &UefiSipImageReader.GuestElfBlob)
-            fixed (SipBootBlob64KiB* peImg = &UefiSipImageReader.GuestPeBlob)
-            fixed (SipBootBlob64KiB* fuzzImg = &UefiSipImageReader.AbiFuzzerBlob)
-            fixed (SipBootBlob64KiB* chaosImg = &UefiSipImageReader.ChaosInspectorBlob)
-            fixed (SipBootBlob64KiB* abiImg = &UefiSipImageReader.AbiClientV1Blob)
+            for (uint i = 0; i < UefiSipImageReader.StagedCount; i++)
             {
-                stagedAllImages &= StageImageVmoEntry(supTask, bootInfoRootVmo, hdr.ImageTableOffset, ref imgCount, ImageTagSupervisor, supImg->Bytes, UefiSipImageReader.SupervisorLength);
-                stagedAllImages &= StageImageVmoEntry(supTask, bootInfoRootVmo, hdr.ImageTableOffset, ref imgCount, ImageTagRingBench, benchImg->Bytes, UefiSipImageReader.RingBenchLength);
-                stagedAllImages &= StageImageVmoEntry(supTask, bootInfoRootVmo, hdr.ImageTableOffset, ref imgCount, ImageTagPicoHost, picoImg->Bytes, UefiSipImageReader.PicoHostLength);
-                stagedAllImages &= StageImageVmoEntry(supTask, bootInfoRootVmo, hdr.ImageTableOffset, ref imgCount, ImageTagNvme, nvmeImg->Bytes, UefiSipImageReader.NvmeDriverLength);
-                stagedAllImages &= StageImageVmoEntry(supTask, bootInfoRootVmo, hdr.ImageTableOffset, ref imgCount, ImageTagGuestElf, elfImg->Bytes, UefiSipImageReader.GuestElfLength);
-                stagedAllImages &= StageImageVmoEntry(supTask, bootInfoRootVmo, hdr.ImageTableOffset, ref imgCount, ImageTagGuestPe, peImg->Bytes, UefiSipImageReader.GuestPeLength);
-                stagedAllImages &= StageImageVmoEntry(supTask, bootInfoRootVmo, hdr.ImageTableOffset, ref imgCount, ImageTagAbiFuzz, fuzzImg->Bytes, UefiSipImageReader.AbiFuzzerLength);
-                stagedAllImages &= StageImageVmoEntry(supTask, bootInfoRootVmo, hdr.ImageTableOffset, ref imgCount, ImageTagChaos, chaosImg->Bytes, UefiSipImageReader.ChaosInspectorLength);
-                stagedAllImages &= StageImageVmoEntry(supTask, bootInfoRootVmo, hdr.ImageTableOffset, ref imgCount, ImageTagAbiV1, abiImg->Bytes, UefiSipImageReader.AbiClientV1Length);
+                if (!UefiSipImageReader.TryGetImage(i, out ulong tag, out byte* imgPtr, out nuint imgLen))
+                {
+                    stagedAllImages = false;
+                    break;
+                }
+                stagedAllImages &= StageImageVmoEntry(supTask, bootInfoRootVmo, hdr.ImageTableOffset, ref imgCount, tag, imgPtr, imgLen);
             }
-            if (!stagedAllImages || imgCount != ExpectedBootImageCount)
+            if (!stagedAllImages || imgCount < MinimumBootImageCount)
             {
                 TaskManager.DestroyTask(supTask);
                 return false;
@@ -280,7 +290,7 @@ namespace Basalt.Kernel.Tasks
                 PumpOnce();
             }
 
-            for (int i = 0; i < 12; i++)
+            for (int i = 0; i < 16; i++)
             {
                 outResults[i] = CpuNative.VolatileReadU64(resultPtr + i);
             }
@@ -422,7 +432,7 @@ namespace Basalt.Kernel.Tasks
             byte* bytes,
             nuint byteLen)
         {
-            if (imgCount >= 16u || bytes == null || byteLen == 0)
+            if (imgCount >= MaxBootImageEntries || bytes == null || byteLen == 0)
             {
                 return false;
             }

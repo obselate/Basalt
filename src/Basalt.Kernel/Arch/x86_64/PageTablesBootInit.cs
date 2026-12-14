@@ -179,6 +179,7 @@ namespace Basalt.Kernel.Arch.X86_64
 
             ulong efer = CpuNative.ReadMsr(MsrEfer);
             CpuNative.WriteMsr(MsrEfer, efer | EferNxe | EferSce);
+            CpuNative.WriteMsr(PageTables.MsrPat, PageTables.PatMsrValue);
 
             ulong cr0 = CpuNative.ReadCr0();
             CpuNative.WriteCr0(cr0 | Cr0Wp);

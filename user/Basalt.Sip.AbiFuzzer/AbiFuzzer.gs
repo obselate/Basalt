@@ -303,7 +303,7 @@ public shared class AbiFuzzerProgram {
                 } else if modeSel == 1UL {
                     0xFFFFFFFFFFFFFFFFUL
                 } else if modeSel == 2UL {
-                    0x0000000002000000UL
+                    0x0000000008000000UL
                 } else {
                     4096UL
                 }
@@ -1928,7 +1928,7 @@ public shared class AbiFuzzerProgram {
             var sumBindReuse uint64 = 0UL
             var sumUnbindIotlb uint64 = 0UL
             var dmaRep uint64 = 0UL
-            while dmaRep < 24UL {
+            while dmaRep < 64UL {
                 let tC12B1a = SipAbi.ReadTsc()
                 k = 0UL
                 while k < 64UL {
@@ -1967,8 +1967,8 @@ public shared class AbiFuzzerProgram {
 
             if record {
                 WriteBenchSample(samplesBase, 18UL, wIdx, sumBind0 / 8UL)
-                WriteBenchSample(samplesBase, 19UL, wIdx, sumBindReuse / 1536UL)
-                WriteBenchSample(samplesBase, 20UL, wIdx, sumUnbindIotlb / 1536UL)
+                WriteBenchSample(samplesBase, 19UL, wIdx, sumBindReuse / 4096UL)
+                WriteBenchSample(samplesBase, 20UL, wIdx, sumUnbindIotlb / 4096UL)
                 WriteBenchSample(samplesBase, 21UL, wIdx, sumUnbind0 / 8UL)
             }
             iter = iter + 1UL
