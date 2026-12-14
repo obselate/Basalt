@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Capabilities;
@@ -1088,6 +1089,7 @@ namespace Basalt.Kernel.Io
         /// <param name="vmoHandle">VMO capability handle previously bound at <paramref name="iova"/>.</param>
         /// <param name="iova">4 KiB-aligned IOVA base address of the binding to remove.</param>
         /// <returns><see cref="KernelStatus.Ok"/>, <see cref="KernelStatus.HardwareError"/> on timeout, or another negative error code.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static KernelStatus UnbindSingleVmoIovaLocked(
             TaskControlBlock* caller,
             ulong deviceCapHandle,
@@ -2345,6 +2347,7 @@ namespace Basalt.Kernel.Io
         /// <param name="rootPhys">Physical address of the SLPT root table.</param>
         /// <param name="iova">4 KiB-aligned I/O virtual address to unmap.</param>
         /// <returns>True if a present leaf entry was cleared.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static bool UnmapSlpt4K(ulong rootPhys, ulong iova)
         {
             ulong curTablePhys = rootPhys;

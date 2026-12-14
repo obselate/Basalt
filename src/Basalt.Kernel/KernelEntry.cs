@@ -323,7 +323,7 @@ namespace Basalt.Kernel
                 Telemetry.FieldDec("timer_irqs", bootIdleIrqs);
                 Telemetry.End();
 
-                ulong* handoffRes = stackalloc ulong[29];
+                ulong* handoffRes = stackalloc ulong[32];
                 bool handoffOk = RootBootHandoff.RunAutonomousSupervisor(
                     RootBootHandoff.RoleBootSelfCheck,
                     targetRounds: 1UL,
@@ -331,7 +331,7 @@ namespace Basalt.Kernel
                     bootSmoke: config.BootSmoke,
                     timeoutSeconds: 30UL,
                     handoffRes,
-                    outResultCount: 29);
+                    outResultCount: 32);
                 Telemetry.Begin("boot", "root_handoff", handoffOk ? "pass" : "fail");
                 Telemetry.FieldDec("tsc_hz", handoffRes[1]);
                 Telemetry.FieldDec("child_ipc", handoffRes[2]);
@@ -358,6 +358,9 @@ namespace Basalt.Kernel
                 Telemetry.FieldDec("console_c", handoffRes[26]);
                 Telemetry.FieldDec("console_rust", handoffRes[27]);
                 Telemetry.FieldHex("console_hash", handoffRes[28]);
+                Telemetry.FieldDec("usb_xhci", handoffRes[29]);
+                Telemetry.FieldDec("net_ipv4", handoffRes[30]);
+                Telemetry.FieldHex("io_digest", handoffRes[31]);
                 Telemetry.End();
                 if (!handoffOk)
                 {
@@ -389,6 +392,10 @@ namespace Basalt.Kernel
                     SerialCom1.WriteHex(handoffRes[23]);
                     SerialCom1.Write(" cfs=");
                     SerialCom1.WriteHex(handoffRes[24]);
+                    SerialCom1.Write(" usb=");
+                    SerialCom1.WriteHex(handoffRes[29]);
+                    SerialCom1.Write(" net=");
+                    SerialCom1.WriteHex(handoffRes[30]);
                     SerialCom1.WriteLine(")");
                     GopConsole.FillBanner(0x00CC2222u, 32);
                     CpuNative.QemuExit(0x21);

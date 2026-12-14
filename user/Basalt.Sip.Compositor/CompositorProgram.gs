@@ -321,6 +321,19 @@ public shared class CompositorProgram {
                 r1 = CompositorScene.CompositedFrames
                 r2 = CompositorScene.LastFrameHash
                 r3 = (uint64(CompositorScene.GpuReconnectCount) << 32) | uint64(CompositorScene.GpuBackendKind)
+            } else if op == VulkanCapsuleProtocol.CompOpPointerInput {
+                var focusedId uint32 = 0U
+                var topZ uint32 = 0U
+                status = CompositorScene.HandlePointerInput(
+                    uint32(a0 & 0xFFFFFFFFUL),
+                    uint32(a0 >> 32),
+                    uint32(a1 & 0xFFFFFFFFUL),
+                    out focusedId,
+                    out topZ
+                )
+                r0 = uint64(focusedId)
+                r1 = uint64(topZ)
+                r2 = (uint64(CompositorScene.CursorY) << 32) | uint64(CompositorScene.CursorX)
             } else {
                 status = SipServiceProtocol.RpcErrInvalid
             }

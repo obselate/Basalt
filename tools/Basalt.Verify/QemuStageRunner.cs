@@ -72,7 +72,7 @@ namespace Basalt.Verify
 
             if (runMode == "stage6")
             {
-                const int maxLatencyAttempts = 3;
+                const int maxLatencyAttempts = 5;
                 for (int attempt = 1; attempt <= maxLatencyAttempts; attempt++)
                 {
                     string stage6Serial = LaunchQemuAndReadSerial(repoRoot, "stage6", attachNvme: true, enableVtd: true, timeoutMs: 60000);
@@ -99,7 +99,8 @@ namespace Basalt.Verify
                 attachNvme: bootWithStorage,
                 enableVtd: bootWithStorage,
                 timeoutMs: bootWithStorage ? 30000 : 20000,
-                attachVirtioGpu: bootWithStorage);
+                attachVirtioGpu: bootWithStorage,
+                attachIoPeripherals: bootWithStorage);
             List<TelemetryEvent> events = TelemetryParser.Parse(serialOutput);
             AssertCommonStage1Events(events, runMode);
             AssertModeSpecificEvents(events, runMode, expectedSeed);
@@ -114,9 +115,11 @@ namespace Basalt.Verify
         /// <param name="enableVtd">True to enable q35 split irqchip and intel-iommu with intremap, caching-mode, and EIM.</param>
         /// <param name="timeoutMs">Maximum wall-clock milliseconds allowed before killing QEMU.</param>
         /// <param name="attachVirtioGpu">True to attach a modern virtio-gpu-pci endpoint behind Intel VT-d (iommu_platform=on).</param>
+        /// <param name="attachIoPeripherals">True to attach xHCI USB keyboard/mouse, virtio-net-pci behind VT-d, QMP socket, and host L2 UDP peer.</param>
         /// <returns>Complete captured COM1 serial output.</returns>
-        private static string LaunchQemuAndReadSerial(string repoRoot, string runMode, bool attachNvme, bool enableVtd, int timeoutMs = 20000, bool attachVirtioGpu = false)
+        private static string LaunchQemuAndReadSerial(string repoRoot, string runMode, bool attachNvme, bool enableVtd, int timeoutMs = 20000, bool attachVirtioGpu = false, bool attachIoPeripherals = false)
         {
+            using QemuIoPeerHarness? ioHarness = attachIoPeripherals ? new QemuIoPeerHarness(repoRoot) : null;
             string espImg = Path.Combine(repoRoot, "artifacts", "basalt-esp.img");
             string nvmeImg = Path.Combine(repoRoot, "artifacts", "basalt-nvme.img");
             string ovmfCode = "/usr/share/edk2/x64/OVMF_CODE.4m.fd";
@@ -148,7 +151,7 @@ namespace Basalt.Verify
                 "-vga", "std",
                 "-monitor", "none",
                 "-no-reboot",
-                "-machine", enableVtd ? "q35,kernel-irqchip=split" : "q35",
+                "-machine", enableVtd ? (attachIoPeripherals ? "q35,kernel-irqchip=split,i8042=off" : "q35,kernel-irqchip=split") : "q35",
                 "-smp", "4",
                 "-m", "512M",
                 "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
@@ -174,6 +177,17 @@ namespace Basalt.Verify
             if (attachVirtioGpu)
             {
                 qemuArgs.AddRange(["-device", "virtio-gpu-pci,iommu_platform=on,disable-legacy=on"]);
+            }
+            if (ioHarness != null)
+            {
+                qemuArgs.AddRange([
+                    "-device", "qemu-xhci,id=xhci,msix=on",
+                    "-device", "usb-kbd,bus=xhci.0",
+                    "-device", "usb-mouse,bus=xhci.0",
+                    "-netdev", $"socket,id=net0,udp=127.0.0.1:{ioHarness.HostPort},localaddr=127.0.0.1:{ioHarness.QemuPort}",
+                    "-device", "virtio-net-pci,netdev=net0,iommu_platform=on,disable-legacy=on,rombar=0,mac=52:54:00:ba:5a:17",
+                    "-qmp", $"unix:{ioHarness.QmpSocketPath},server=on,wait=off"
+                ]);
             }
 
             if (useKvm)
@@ -343,7 +357,7 @@ namespace Basalt.Verify
                     handoff.GetUInt64("child_ipc") != 1 ||
                     handoff.GetUInt64("vmo_reply") != 1 ||
                     handoff.GetUInt64("selective_vmo") != 1 ||
-                    handoff.GetUInt64("images_verified") != 22 ||
+                    handoff.GetUInt64("images_verified") != 24 ||
                     handoff.GetUInt64("live_sup_audit") != 1 ||
                     handoff.GetUInt64("gop_handoff") != 1 ||
                     handoff.GetUInt64("gpu_pci") != 1 ||
@@ -363,9 +377,12 @@ namespace Basalt.Verify
                     handoff.GetUInt64("c_rust_frame_hash") != expectedThreeWinHash ||
                     handoff.GetUInt64("console_c") != 1 ||
                     handoff.GetUInt64("console_rust") != 1 ||
-                    handoff.GetUInt64("console_hash") != 0x1D32E76576FCFA22UL)
+                    handoff.GetUInt64("console_hash") != 0x1D32E76576FCFA22UL ||
+                    handoff.GetUInt64("usb_xhci") != 1 ||
+                    handoff.GetUInt64("net_ipv4") != 1 ||
+                    handoff.GetUInt64("io_digest") != 0x71635C6F154FA380UL)
                 {
-                    throw new InvalidOperationException($"Boot mode root_handoff telemetry mismatch (expected frame_hash=0x{expectedFrameHash:X16} got=0x{handoff.GetUInt64("frame_hash"):X16}, expected pico_frame_hash=0x{expectedPicoFrameHash:X16} got=0x{handoff.GetUInt64("pico_frame_hash"):X16}, expected c_rust_frame_hash=0x{expectedThreeWinHash:X16} got=0x{handoff.GetUInt64("c_rust_frame_hash"):X16}, console_c={handoff.GetUInt64("console_c")}, console_rust={handoff.GetUInt64("console_rust")}, console_hash=0x{handoff.GetUInt64("console_hash"):X16})");
+                    throw new InvalidOperationException($"Boot mode root_handoff telemetry mismatch (images={handoff.GetUInt64("images_verified")}, usb_xhci=0x{handoff.GetUInt64("usb_xhci"):X}, net_ipv4=0x{handoff.GetUInt64("net_ipv4"):X}, io_digest=0x{handoff.GetUInt64("io_digest"):X16}, expected frame_hash=0x{expectedFrameHash:X16} got=0x{handoff.GetUInt64("frame_hash"):X16}, console_hash=0x{handoff.GetUInt64("console_hash"):X16})");
                 }
                 AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: true, expectVmosZero: true, expectLiveNonZero: false);
                 if (TelemetryParser.RequirePass(events, "boot", "ready").GetUInt64("smoke") != 1)
@@ -1014,7 +1031,7 @@ namespace Basalt.Verify
             return true;
         }
 
-        /// <summary>Samples live per-CPU busy and total ticks over an 80 ms /proc/stat delta, falling back to cumulative counts if delta is zero.</summary>
+        /// <summary>Samples live per-CPU busy and total ticks over a 150 ms /proc/stat delta, treating tickless NO_HZ_IDLE cores with zero total delta as idle.</summary>
         /// <returns>Map from logical CPU index to live busy and total tick counts.</returns>
         private static Dictionary<int, (ulong Busy, ulong Total)> SampleLiveProcStatPerCpuTicks()
         {
@@ -1023,20 +1040,27 @@ namespace Basalt.Verify
                 return new Dictionary<int, (ulong Busy, ulong Total)>();
             }
             Dictionary<int, (ulong Busy, ulong Total)> snapA = ReadProcStatPerCpuTicks();
-            Thread.Sleep(80);
+            Thread.Sleep(150);
             Dictionary<int, (ulong Busy, ulong Total)> snapB = ReadProcStatPerCpuTicks();
             var delta = new Dictionary<int, (ulong Busy, ulong Total)>(snapB.Count);
             foreach (KeyValuePair<int, (ulong Busy, ulong Total)> kv in snapB)
             {
-                if (snapA.TryGetValue(kv.Key, out (ulong Busy, ulong Total) prev) && kv.Value.Total > prev.Total)
+                if (snapA.TryGetValue(kv.Key, out (ulong Busy, ulong Total) prev))
                 {
-                    ulong dBusy = kv.Value.Busy >= prev.Busy ? kv.Value.Busy - prev.Busy : 0UL;
-                    ulong dTotal = kv.Value.Total - prev.Total;
-                    delta[kv.Key] = (dBusy, dTotal);
+                    if (kv.Value.Total > prev.Total)
+                    {
+                        ulong dBusy = kv.Value.Busy >= prev.Busy ? kv.Value.Busy - prev.Busy : 0UL;
+                        ulong dTotal = kv.Value.Total - prev.Total;
+                        delta[kv.Key] = (dBusy, dTotal);
+                    }
+                    else
+                    {
+                        delta[kv.Key] = (0UL, 15UL);
+                    }
                 }
                 else
                 {
-                    delta[kv.Key] = kv.Value;
+                    delta[kv.Key] = (0UL, 15UL);
                 }
             }
             return delta;

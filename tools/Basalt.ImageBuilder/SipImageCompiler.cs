@@ -22,6 +22,8 @@ namespace Basalt.ImageBuilder
         /// <param name="chaosOutExe">Destination PE32+ path for CHAOS.EXE.</param>
         /// <param name="abiClientOutExe">Destination PE32+ path for ABICLIENT current build verification.</param>
         /// <param name="diagnosticsOutExe">Destination PE32+ path for DIAG.EXE.</param>
+        /// <param name="xhciOutExe">Destination PE32+ path for XHCI.EXE.</param>
+        /// <param name="netOutExe">Destination PE32+ path for NET.EXE.</param>
         /// <param name="guestElfOut">Destination static ELF64 path for GUESTELF.ELF.</param>
         /// <param name="guestPeOut">Destination PE32+ path for GUESTPE.EXE.</param>
         /// <param name="appElfOut">Destination static ELF64 path for Wave 3D APPELF.ELF.</param>
@@ -50,6 +52,8 @@ namespace Basalt.ImageBuilder
             string chaosOutExe,
             string abiClientOutExe,
             string diagnosticsOutExe,
+            string xhciOutExe,
+            string netOutExe,
             string guestElfOut,
             string guestPeOut,
             string appElfOut,
@@ -79,6 +83,8 @@ namespace Basalt.ImageBuilder
             string chaosProj = Path.Combine(repoRoot, "user", "Basalt.Sip.ChaosInspector", "Basalt.Sip.ChaosInspector.gsproj");
             string abiClientProj = Path.Combine(repoRoot, "user", "Basalt.Sip.AbiClient", "Basalt.Sip.AbiClient.gsproj");
             string diagnosticsProj = Path.Combine(repoRoot, "user", "Basalt.Sip.Diagnostics", "Basalt.Sip.Diagnostics.gsproj");
+            string xhciProj = Path.Combine(repoRoot, "user", "Basalt.Sip.UsbInput", "Basalt.Sip.UsbInput.gsproj");
+            string netProj = Path.Combine(repoRoot, "user", "Basalt.Sip.Network", "Basalt.Sip.Network.gsproj");
 
             BuildDotnetProject(sysRuntimeProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(sysInteropProj, repoRoot, noIncremental, runProcess);
@@ -96,6 +102,8 @@ namespace Basalt.ImageBuilder
             BuildDotnetProject(chaosProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(abiClientProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(diagnosticsProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(xhciProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(netProj, repoRoot, noIncremental, runProcess);
 
             string zeroCoreDll = Path.Combine(repoRoot, "src", "Basalt.ZeroCore", "bin", "Release", "net11.0", "Basalt.ZeroCore.dll");
             string sysRuntimeDll = Path.Combine(repoRoot, "user", "Interop", "Basalt.ZeroCore.SystemRuntime", "bin", "Release", "net11.0", "System.Runtime.dll");
@@ -375,6 +383,40 @@ namespace Basalt.ImageBuilder
                 [diagnosticsObj, sipAbiObj, diagnosticsHelperObj],
                 "0x140000000",
                 diagnosticsOutExe,
+                runProcess);
+
+            string xhciDll = Path.Combine(repoRoot, "user", "Basalt.Sip.UsbInput", "bin", "Release", "net11.0", "Basalt.Sip.UsbInput.dll");
+            string xhciObj = Path.Combine(objDir, "Basalt.Sip.UsbInput.obj");
+            CompileAndLinkSip(
+                repoRoot,
+                ilcPath,
+                xhciDll,
+                sipHeapDll,
+                sipRuntimeDll,
+                zeroCoreDll,
+                sysRuntimeDll,
+                sysInteropDll,
+                xhciObj,
+                [xhciObj, sipAbiObj],
+                "0x140000000",
+                xhciOutExe,
+                runProcess);
+
+            string netDll = Path.Combine(repoRoot, "user", "Basalt.Sip.Network", "bin", "Release", "net11.0", "Basalt.Sip.Network.dll");
+            string netObj = Path.Combine(objDir, "Basalt.Sip.Network.obj");
+            CompileAndLinkSip(
+                repoRoot,
+                ilcPath,
+                netDll,
+                sipHeapDll,
+                sipRuntimeDll,
+                zeroCoreDll,
+                sysRuntimeDll,
+                sysInteropDll,
+                netObj,
+                [netObj, sipAbiObj],
+                "0x140000000",
+                netOutExe,
                 runProcess);
 
             BuildGuestBinaries(repoRoot, objDir, guestElfOut, guestPeOut, runProcess);

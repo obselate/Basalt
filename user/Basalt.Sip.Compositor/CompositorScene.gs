@@ -32,6 +32,15 @@ public shared class CompositorScene {
     /// Number of transparent GPU.VK reconnects completed after driver respawns.
     public var GpuReconnectCount uint32 = 0U
 
+    /// Current desktop cursor X coordinate updated by CompOpPointerInput.
+    public var CursorX uint32 = 0U
+
+    /// Current desktop cursor Y coordinate updated by CompOpPointerInput.
+    public var CursorY uint32 = 0U
+
+    /// One-based identifier of the currently focused compositor window, or 0 if none.
+    public var FocusedWindowId uint32 = 0U
+
     /// Directory channel endpoint connected to Supervisor SUP.DIR.
     private var _dirEp uint64 = 0UL
 
@@ -1000,6 +1009,81 @@ public shared class CompositorScene {
             let _ = SipAbi.CapRevoke(_gpuRingVmo, 1UL)
             _gpuRingVmo = 0UL
         }
+    }
+
+    /// Updates pointer coordinates, hit-tests active windows from highest Z-order down, and focuses plus raises the clicked window on left-button press.
+    /// @param x Pointer X coordinate in pixels.
+    /// @param y Pointer Y coordinate in pixels.
+    /// @param buttons Button bitmask (bit 0 = primary left button).
+    /// @param outFocusedWinId Receives the one-based focused window identifier, or 0 when no window was hit.
+    /// @param outTopZ Receives the updated Z-order of the focused window, or 0.
+    /// @returns RpcOk after applying pointer hit-testing and focus updates.
+    public func HandlePointerInput(
+        x uint32,
+        y uint32,
+        buttons uint32,
+        out outFocusedWinId uint32,
+        out outTopZ uint32
+    ) int32 {
+        CursorX = if x >= VulkanCapsuleProtocol.DesktopWidth {
+            VulkanCapsuleProtocol.DesktopWidth - 1U
+        } else {
+            x
+        }
+        CursorY = if y >= VulkanCapsuleProtocol.DesktopHeight {
+            VulkanCapsuleProtocol.DesktopHeight - 1U
+        } else {
+            y
+        }
+
+        var hitIdx int32 = -1
+        var hitZ uint32 = 0U
+        var maxZ uint32 = 0U
+        var i int32 = 0
+        while i < MaxWindows {
+            if _winActive[i] != 0U {
+                if _winZ[i] > maxZ {
+                    maxZ = _winZ[i]
+                }
+                let x0 = if _winX[i] >= 2U {
+                    _winX[i] - 2U
+                } else {
+                    0U
+                }
+                let y0 = if _winY[i] >= 20U {
+                    _winY[i] - 20U
+                } else {
+                    0U
+                }
+                let x1 = _winX[i] + _winW[i] + 2U
+                let y1 = _winY[i] + _winH[i] + 2U
+                if CursorX >= x0 && CursorX < x1 && CursorY >= y0 && CursorY < y1 {
+                    if hitIdx < 0 || _winZ[i] >= hitZ {
+                        hitIdx = i
+                        hitZ = _winZ[i]
+                    }
+                }
+            }
+            i = i + 1
+        }
+
+        if hitIdx >= 0 && (buttons & 1U) != 0U {
+            FocusedWindowId = uint32(hitIdx + 1)
+            if _winZ[hitIdx] < maxZ {
+                _winZ[hitIdx] = maxZ + 1U
+            }
+            outFocusedWinId = FocusedWindowId
+            outTopZ = _winZ[hitIdx]
+            return SipServiceProtocol.RpcOk
+        }
+
+        outFocusedWinId = FocusedWindowId
+        outTopZ = if hitIdx >= 0 {
+            _winZ[hitIdx]
+        } else {
+            0U
+        }
+        return SipServiceProtocol.RpcOk
     }
 
     /// Allocates the next monotonic 64-bit RPC correlation identifier.

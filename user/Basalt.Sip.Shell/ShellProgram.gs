@@ -177,6 +177,9 @@ public shared class ShellProgram {
                 0UL,
                 0UL,
                 0UL,
+                0UL,
+                0UL,
+                0UL,
                 dirEp,
                 dirRingVmo,
                 resVmo,
@@ -300,6 +303,21 @@ public shared class ShellProgram {
             }
         }
 
+        var usbXhciOk uint64 = 0UL
+        var netIpv4Ok uint64 = 0UL
+        var ioDigest uint64 = 0UL
+        if status == 1UL {
+            if !InteractiveIoRunner.ExecuteAndVerify(ctx, out usbXhciOk, out netIpv4Ok, out ioDigest) {
+                status = if usbXhciOk != 0UL && usbXhciOk != 1UL {
+                    usbXhciOk
+                } else if netIpv4Ok != 0UL && netIpv4Ok != 1UL {
+                    netIpv4Ok
+                } else {
+                    0xDEAD8AFFUL
+                }
+            }
+        }
+
         if gopRoVmo != 0UL {
             let _ = SipAbi.CapRevoke(gopRoVmo, 1UL)
         }
@@ -355,6 +373,9 @@ public shared class ShellProgram {
             consoleCOk,
             consoleRustOk,
             consoleHash,
+            usbXhciOk,
+            netIpv4Ok,
+            ioDigest,
             dirEp,
             dirRingVmo,
             resVmo,
@@ -568,16 +589,18 @@ public shared class ShellProgram {
         return 1UL
     }
 
-    /// Checks that BLK.NVME (with expected restart count), FS.ROOT, GPU.VK, UI.COMP, and SUP.DIR are present and healthy in <paramref name="items"/>.
+    /// Checks that BLK.NVME (with expected restart count), FS.ROOT, GPU.VK, UI.COMP, HID.IN, NET.IP, and SUP.DIR are present and healthy in <paramref name="items"/>.
     /// @param items Typed objects emitted by SvcListStage and WhereHealthyServiceStage.
     /// @param count Count of objects in <paramref name="items"/>.
     /// @param expectedNvmeRestarts Expected RestartCount on BLK.NVME.
-    /// @returns True when all five services match.
+    /// @returns True when all seven services match.
     private func VerifyServicesPresent(items[]ShellObject, count int32, expectedNvmeRestarts uint32) bool {
         var foundNvme = false
         var foundFs = false
         var foundGpu = false
         var foundComp = false
+        var foundHid = false
+        var foundNet = false
         var foundSup = false
         var i int32 = 0
         while i < count {
@@ -597,13 +620,19 @@ public shared class ShellProgram {
                 if item.ServiceTag == VulkanCapsuleProtocol.ServiceTagUiComp && item.IsHealthy {
                     foundComp = true
                 }
+                if item.ServiceTag == InputNetworkProtocol.ServiceTagHidIn && item.IsHealthy {
+                    foundHid = true
+                }
+                if item.ServiceTag == InputNetworkProtocol.ServiceTagNetIp && item.IsHealthy {
+                    foundNet = true
+                }
                 if item.ServiceTag == SipServiceProtocol.ServiceTagSupDir && item.IsHealthy {
                     foundSup = true
                 }
             }
             i = i + 1
         }
-        return foundNvme && foundFs && foundGpu && foundComp && foundSup
+        return foundNvme && foundFs && foundGpu && foundComp && foundHid && foundNet && foundSup
     }
 
     /// Allocates a client-owned 4 KiB session ring VMO and requests a brokered peer-to-peer service channel from SUP.DIR.
@@ -722,6 +751,9 @@ public shared class ShellProgram {
     /// @param consoleCOk 1UL when unmodified C qoiconv checks passed.
     /// @param consoleRustOk 1UL when unmodified multi-threaded Rust brotli checks passed.
     /// @param consoleHash Combined XOR 64-bit FNV-1a digest of console codec outputs.
+    /// @param usbXhciOk 1UL when xHCI USB HID enumeration, interrupts, and compositor focus passed.
+    /// @param netIpv4Ok 1UL when VirtIO-Net ARP, ICMP, UDP, and TCP HTTP checks passed.
+    /// @param ioDigest Combined deterministic 64-bit interactive I/O verification digest.
     /// @param dirEp Supervisor directory endpoint handle.
     /// @param dirRingVmo Derived directory ring VMO handle.
     /// @param resVmo Derived shell result VMO handle.
@@ -745,6 +777,9 @@ public shared class ShellProgram {
         consoleCOk uint64,
         consoleRustOk uint64,
         consoleHash uint64,
+        usbXhciOk uint64,
+        netIpv4Ok uint64,
+        ioDigest uint64,
         dirEp uint64,
         dirRingVmo uint64,
         resVmo uint64,
@@ -767,6 +802,9 @@ public shared class ShellProgram {
         SipAbi.WriteU64(ResultBase + 0xE8UL, consoleCOk)
         SipAbi.WriteU64(ResultBase + 0xF0UL, consoleRustOk)
         SipAbi.WriteU64(ResultBase + 0xF8UL, consoleHash)
+        SipAbi.WriteU64(ResultBase + 0x100UL, usbXhciOk)
+        SipAbi.WriteU64(ResultBase + 0x108UL, netIpv4Ok)
+        SipAbi.WriteU64(ResultBase + 0x110UL, ioDigest)
         SipAbi.MemoryFence()
         SipAbi.WriteU64(ResultBase + 0x00UL, status)
         SipAbi.MemoryFence()
