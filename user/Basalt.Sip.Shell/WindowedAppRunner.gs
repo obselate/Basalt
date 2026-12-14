@@ -19,8 +19,8 @@ public shared class WindowedAppRunner {
     /// Virtual mapping base for read-only UEFI GOP WC scanout pixel verification.
     private const GopVerifyBase uint64 = 0x0000008008400000UL
 
-    /// Maximum UEFI GOP bytes mapped read-only for scanline verification (4 MiB).
-    private const MaxGopVerifyBytes uint64 = 4194304UL
+    /// Maximum UEFI GOP bytes mapped read-only for scanline verification (16 MiB for HiDPI pitches).
+    private const MaxGopVerifyBytes uint64 = 16777216UL
 
     /// Expected deterministic 64-bit digest produced by APPRUST.ELF across 2 std::thread workers.
     private const ExpectedRustDigest uint64 = 0xA4AA0000000009E3UL

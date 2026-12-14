@@ -110,6 +110,58 @@ namespace Basalt.Kernel.Io
         internal fixed uint BdfRanges[8];
     }
 
+    /// <summary>Stores one validated Intel VT-d Reserved Memory Region Reporting (RMRR) entry from ACPI DMAR.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct DmarRmrrRegion
+    {
+        /// <summary>4 KiB-aligned inclusive base physical address of this reserved DMA region.</summary>
+        internal ulong BasePhys;
+
+        /// <summary>Page-rounded inclusive limit physical address of this reserved DMA region.</summary>
+        internal ulong LimitPhys;
+
+        /// <summary>PCI segment group served by this RMRR entry.</summary>
+        internal ushort Segment;
+
+        /// <summary>Number of explicit PCI endpoint BDF scopes recorded in <see cref="ExplicitScopeBdfs"/>.</summary>
+        internal byte ScopeCount;
+
+        /// <summary>Number of explicit PCI sub-hierarchy bridge bus ranges recorded in <see cref="BridgeBusRanges"/>.</summary>
+        internal byte BridgeRangeCount;
+
+        /// <summary>Non-zero when an AMD-Vi IVMD type 0x20 unity block applies to all BDFs on <see cref="Segment"/>.</summary>
+        internal byte IncludeAll;
+
+        /// <summary>Non-zero when an AMD-Vi IVMD type 0x22 unity block covers <see cref="BdfRangeStart"/> through <see cref="BdfRangeEnd"/>.</summary>
+        internal byte HasBdfRange;
+
+        /// <summary>Inclusive starting BDF for an AMD-Vi IVMD type 0x22 unity range.</summary>
+        internal ushort BdfRangeStart;
+
+        /// <summary>Up to 8 explicit PCI Bus/Device/Function endpoint scopes governed by this RMRR or IVMD region.</summary>
+        internal fixed ushort ExplicitScopeBdfs[8];
+
+        /// <summary>Up to 8 explicit PCI sub-hierarchy bridge bus ranges encoded as (subordinate &lt;&lt; 8) | secondary.</summary>
+        internal fixed ushort BridgeBusRanges[8];
+
+        /// <summary>Inclusive ending BDF for an AMD-Vi IVMD type 0x22 unity range.</summary>
+        internal ushort BdfRangeEnd;
+
+        /// <summary>Explicit alignment padding.</summary>
+        internal ushort Pad0;
+
+        /// <summary>Explicit alignment padding.</summary>
+        internal uint Pad1;
+    }
+
+    /// <summary>Fixed static backing store for up to 8 <see cref="DmarRmrrRegion"/> records.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct DmarRmrrStorage
+    {
+        /// <summary>Raw byte storage for DMAR RMRR regions.</summary>
+        internal fixed byte Bytes[8 * 64];
+    }
+
     /// <summary>Fixed static backing store for up to 4 <see cref="McfgSegmentEntry"/> records.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct McfgStorage
@@ -142,6 +194,9 @@ namespace Basalt.Kernel.Io
 
         /// <summary>Maximum Intel VT-d DRHD units retained from ACPI DMAR.</summary>
         internal const int MaxDrhdUnits = 4;
+
+        /// <summary>Maximum Intel VT-d RMRR regions retained from ACPI DMAR.</summary>
+        internal const int MaxRmrrRegions = 8;
 
         /// <summary>Maximum AMD-Vi IVHD units retained from ACPI IVRS.</summary>
         internal const int MaxIvhdUnits = 4;
@@ -188,6 +243,9 @@ namespace Basalt.Kernel.Io
         /// <summary>Number of RMRR structures observed inside DMAR for diagnostic telemetry.</summary>
         internal static uint DmarRmrrCount;
 
+        /// <summary>Number of validated RMRR regions retained in <see cref="_rmrrRegions"/>.</summary>
+        internal static uint RmrrRegionCount;
+
         /// <summary>True when a valid checksum-verified ACPI IVRS table was parsed.</summary>
         internal static bool IvrsFound;
 
@@ -203,6 +261,9 @@ namespace Basalt.Kernel.Io
         /// <summary>Static storage for parsed DMAR DRHD units.</summary>
         private static DmarDrhdStorage _drhdUnits;
 
+        /// <summary>Static storage for parsed DMAR RMRR regions.</summary>
+        private static DmarRmrrStorage _rmrrRegions;
+
         /// <summary>Static storage for parsed IVRS IVHD units.</summary>
         private static IvrsIvhdStorage _ivhdUnits;
 
@@ -217,6 +278,7 @@ namespace Basalt.Kernel.Io
             DmarIntrRemapSupported = false;
             DrhdCount = 0;
             DmarRmrrCount = 0;
+            RmrrRegionCount = 0;
             IvrsFound = false;
             IvrsIvInfo = 0;
             IvhdCount = 0;
@@ -233,6 +295,13 @@ namespace Basalt.Kernel.Io
                 for (int i = 0; i < sizeof(DmarDrhdStorage); i++)
                 {
                     d->Bytes[i] = 0;
+                }
+            }
+            fixed (DmarRmrrStorage* r = &_rmrrRegions)
+            {
+                for (int i = 0; i < sizeof(DmarRmrrStorage); i++)
+                {
+                    r->Bytes[i] = 0;
                 }
             }
             fixed (IvrsIvhdStorage* v = &_ivhdUnits)
@@ -264,6 +333,100 @@ namespace Basalt.Kernel.Io
             {
                 return ((DmarDrhdUnit*)d->Bytes) + index;
             }
+        }
+
+        /// <summary>Returns a pointer to the parsed DMAR RMRR region at zero-based <paramref name="index"/>.</summary>
+        /// <param name="index">Zero-based region index below <see cref="RmrrRegionCount"/>.</param>
+        /// <returns>Pointer to the <see cref="DmarRmrrRegion"/> record.</returns>
+        internal static DmarRmrrRegion* GetRmrrRegion(uint index)
+        {
+            fixed (DmarRmrrStorage* r = &_rmrrRegions)
+            {
+                return ((DmarRmrrRegion*)r->Bytes) + index;
+            }
+        }
+
+        /// <summary>Checks whether <paramref name="region"/> governs PCI endpoint <paramref name="bdf"/> on <paramref name="segment"/>.</summary>
+        /// <param name="region">Validated RMRR region descriptor.</param>
+        /// <param name="segment">PCI segment group number.</param>
+        /// <param name="bdf">16-bit PCI Bus/Device/Function identifier.</param>
+        /// <returns>True when the RMRR scope matches <paramref name="bdf"/>.</returns>
+        internal static bool DoesRmrrApplyToBdf(DmarRmrrRegion* region, ushort segment, ushort bdf)
+        {
+            if (region == null || region->Segment != segment)
+            {
+                return false;
+            }
+            if (region->IncludeAll != 0)
+            {
+                return true;
+            }
+            if (region->HasBdfRange != 0 && bdf >= region->BdfRangeStart && bdf <= region->BdfRangeEnd)
+            {
+                return true;
+            }
+            if (region->ScopeCount == 0 && region->BridgeRangeCount == 0 && region->HasBdfRange == 0)
+            {
+                return true;
+            }
+            for (byte s = 0; s < region->ScopeCount; s++)
+            {
+                if (region->ExplicitScopeBdfs[s] == bdf)
+                {
+                    return true;
+                }
+            }
+            byte devBus = (byte)(bdf >> 8);
+            for (byte b = 0; b < region->BridgeRangeCount; b++)
+            {
+                ushort range = region->BridgeBusRanges[b];
+                byte secBus = (byte)(range & 0xFFu);
+                byte subBus = (byte)(range >> 8);
+                if (devBus >= secBus && devBus <= subBus)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>Reports whether any validated DMAR RMRR region applies to PCI endpoint <paramref name="bdf"/> on <paramref name="segment"/>.</summary>
+        /// <param name="segment">PCI segment group number.</param>
+        /// <param name="bdf">16-bit PCI Bus/Device/Function identifier.</param>
+        /// <returns>True when at least one RMRR region covers this endpoint.</returns>
+        internal static bool HasRmrrForBdf(ushort segment, ushort bdf)
+        {
+            for (uint i = 0; i < RmrrRegionCount; i++)
+            {
+                if (DoesRmrrApplyToBdf(GetRmrrRegion(i), segment, bdf))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>Reports whether the half-open IOVA range [<paramref name="iovaStart"/>, <paramref name="iovaEndExclusive"/>) overlaps any RMRR region for <paramref name="bdf"/>.</summary>
+        /// <param name="segment">PCI segment group number.</param>
+        /// <param name="bdf">16-bit PCI Bus/Device/Function identifier.</param>
+        /// <param name="iovaStart">4 KiB-aligned inclusive start IOVA.</param>
+        /// <param name="iovaEndExclusive">4 KiB-aligned exclusive end IOVA.</param>
+        /// <returns>True when any matching RMRR region overlaps the requested IOVA range.</returns>
+        internal static bool DoesIovaOverlapRmrr(ushort segment, ushort bdf, ulong iovaStart, ulong iovaEndExclusive)
+        {
+            for (uint i = 0; i < RmrrRegionCount; i++)
+            {
+                DmarRmrrRegion* region = GetRmrrRegion(i);
+                if (!DoesRmrrApplyToBdf(region, segment, bdf))
+                {
+                    continue;
+                }
+                if (iovaStart <= region->LimitPhys && region->BasePhys < iovaEndExclusive)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         /// <summary>Returns a pointer to the parsed IVRS IVHD unit at zero-based <paramref name="index"/>.</summary>
@@ -609,6 +772,68 @@ namespace Basalt.Kernel.Io
                 else if (structType == 1u)
                 {
                     DmarRmrrCount++;
+                    if (structLen >= 24u && RmrrRegionCount < MaxRmrrRegions)
+                    {
+                        ushort seg = *(ushort*)(table + offset + 6u);
+                        ulong rawBase = *(ulong*)(table + offset + 8u);
+                        ulong rawLimit = *(ulong*)(table + offset + 16u);
+                        if (rawBase <= rawLimit)
+                        {
+                            DmarRmrrRegion* region = GetRmrrRegion(RmrrRegionCount++);
+                            *region = default;
+                            region->BasePhys = rawBase & ~0xFFFUL;
+                            region->LimitPhys = rawLimit | 0xFFFUL;
+                            region->Segment = seg;
+
+                            uint scopeOff = offset + 24u;
+                            uint structEnd = offset + structLen;
+                            while (scopeOff + 8u <= structEnd)
+                            {
+                                byte scopeType = table[scopeOff + 0u];
+                                byte scopeLen = table[scopeOff + 1u];
+                                if (scopeLen < 8u || scopeOff + scopeLen > structEnd)
+                                {
+                                    break;
+                                }
+                                if (scopeType == 1u && region->ScopeCount < 8)
+                                {
+                                    byte startBus = table[scopeOff + 5u];
+                                    byte pathDev = table[scopeOff + 6u];
+                                    byte pathFunc = table[scopeOff + 7u];
+                                    ushort bdf = (ushort)(((uint)startBus << 8) | (((uint)pathDev & 0x1Fu) << 3) | ((uint)pathFunc & 0x7u));
+                                    region->ExplicitScopeBdfs[region->ScopeCount++] = bdf;
+                                }
+                                else if (scopeType == 2u && region->BridgeRangeCount < 8)
+                                {
+                                    byte curBus = table[scopeOff + 5u];
+                                    byte secBus = curBus;
+                                    byte subBus = curBus;
+                                    uint pathOff = scopeOff + 6u;
+                                    uint scopeEnd = scopeOff + scopeLen;
+                                    while (pathOff + 2u <= scopeEnd)
+                                    {
+                                        byte pDev = table[pathOff + 0u];
+                                        byte pFunc = table[pathOff + 1u];
+                                        if (McfgFound && TryResolveEcamAddress(seg, curBus, pDev, pFunc, 0x18u, out ulong busRegPhys))
+                                        {
+                                            uint busReg = KernelPlatform.ReadMmioU32(busRegPhys);
+                                            byte candSec = (byte)((busReg >> 8) & 0xFFu);
+                                            byte candSub = (byte)((busReg >> 16) & 0xFFu);
+                                            if (candSec != 0 && candSub >= candSec)
+                                            {
+                                                secBus = candSec;
+                                                subBus = candSub;
+                                                curBus = candSec;
+                                            }
+                                        }
+                                        pathOff += 2u;
+                                    }
+                                    region->BridgeBusRanges[region->BridgeRangeCount++] = (ushort)(((uint)subBus << 8) | secBus);
+                                }
+                                scopeOff += scopeLen;
+                            }
+                        }
+                    }
                 }
 
                 offset += structLen;
@@ -745,6 +970,44 @@ namespace Basalt.Kernel.Io
                             }
 
                             cursor += entryLen;
+                        }
+                    }
+                }
+                else if ((blockType == 0x20u || blockType == 0x21u || blockType == 0x22u) &&
+                    blockLen >= 32u &&
+                    (flags & 0x01u) != 0u &&
+                    RmrrRegionCount < MaxRmrrRegions)
+                {
+                    ushort devId = *(ushort*)(table + offset + 4u);
+                    ushort auxData = *(ushort*)(table + offset + 6u);
+                    ulong startPhys = *(ulong*)(table + offset + 16u);
+                    ulong byteLen = *(ulong*)(table + offset + 24u);
+                    ushort seg = IvhdCount > 0 ? GetIvhdUnit(IvhdCount - 1u)->Segment : (ushort)0;
+                    if (byteLen != 0UL && startPhys <= (0xFFFF_FFFF_FFFF_FFFFUL - (byteLen - 1UL)))
+                    {
+                        bool validScope = blockType != 0x22u || auxData >= devId;
+                        if (validScope)
+                        {
+                            DmarRmrrRegion* region = GetRmrrRegion(RmrrRegionCount++);
+                            *region = default;
+                            region->BasePhys = startPhys & ~0xFFFUL;
+                            region->LimitPhys = (startPhys + byteLen - 1UL) | 0xFFFUL;
+                            region->Segment = seg;
+                            if (blockType == 0x20u)
+                            {
+                                region->IncludeAll = 1;
+                            }
+                            else if (blockType == 0x21u)
+                            {
+                                region->ExplicitScopeBdfs[0] = devId;
+                                region->ScopeCount = 1;
+                            }
+                            else
+                            {
+                                region->HasBdfRange = 1;
+                                region->BdfRangeStart = devId;
+                                region->BdfRangeEnd = auxData;
+                            }
                         }
                     }
                 }

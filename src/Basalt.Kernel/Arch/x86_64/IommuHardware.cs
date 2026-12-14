@@ -50,8 +50,8 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Non-zero when CAP.PSI page-selective IOTLB invalidation is supported.</summary>
         internal byte PsiSupported;
 
-        /// <summary>Explicit alignment padding.</summary>
-        internal byte Pad0;
+        /// <summary>Non-zero when ECAP.IR indicates this VT-d unit supports hardware Interrupt Remapping.</summary>
+        internal byte HasIr;
 
         /// <summary>PCI Bus/Device/Function of the AMD-Vi IOMMU capability function itself.</summary>
         internal ushort IommuPciBdf;
@@ -366,14 +366,15 @@ namespace Basalt.Kernel.Arch.X86_64
             SerialCom1.WriteLine(")");
         }
 
-        /// <summary>Initializes all discovered Intel VT-d DRHD units with default-deny Root/Context tables, QI, IRTE, and fault IRQs.</summary>
-        /// <returns>True when at least one VT-d unit activated both DMA Translation and Interrupt Remapping.</returns>
+        /// <summary>Initializes all discovered Intel VT-d DRHD units with default-deny Root/Context tables, pre-installed RMRR continuity, QI, IRTE, and fault IRQs.</summary>
+        /// <returns>True when all active VT-d units initialized DMA Translation and at least one unit activated Interrupt Remapping.</returns>
         private static bool InitializeIntelVtdUnits()
         {
             uint unitLimit = AcpiIommu.DrhdCount < MaxUnits ? AcpiIommu.DrhdCount : (uint)MaxUnits;
             int selectedLevels = 4;
             byte selectedAgaw = 2;
             bool allCoherent = true;
+            bool anyUnitHasIr = false;
 
             for (uint u = 0; u < unitLimit; u++)
             {
@@ -400,11 +401,14 @@ namespace Basalt.Kernel.Arch.X86_64
                 bool hasIr = (ecap & (1UL << 3)) != 0;
                 bool hasQi = (ecap & (1UL << 1)) != 0;
                 uint sagaw = (uint)((cap >> 8) & 0x1FUL);
-                if (!hasIr || !hasQi || (sagaw & 0x06u) == 0u)
+                if (!hasQi || (sagaw & 0x06u) == 0u)
                 {
                     return false;
                 }
-
+                if (hasIr)
+                {
+                    anyUnitHasIr = true;
+                }
                 if ((sagaw & 0x04u) == 0u)
                 {
                     selectedLevels = 3;
@@ -414,17 +418,34 @@ namespace Basalt.Kernel.Arch.X86_64
                 {
                     allCoherent = false;
                 }
+            }
+
+            if (!anyUnitHasIr || unitLimit == 0)
+            {
+                return false;
+            }
+
+            for (uint u = 0; u < unitLimit; u++)
+            {
+                DmarDrhdUnit* drhd = AcpiIommu.GetDrhdUnit(u);
+                ulong mmio = drhd->RegisterBasePhys;
+                ulong cap = KernelPlatform.ReadMmioU64(mmio + VtdRegCap);
+                ulong ecap = KernelPlatform.ReadMmioU64(mmio + VtdRegEcap);
+                bool hasIr = (ecap & (1UL << 3)) != 0;
 
                 ulong rootPhys = PhysicalAllocator.AllocZeroFrame4K();
-                ulong irtaPhys = PhysicalAllocator.AllocZeroFrame4K();
+                ulong irtaPhys = hasIr ? PhysicalAllocator.AllocZeroFrame4K() : 0UL;
                 ulong qiRingPhys = PhysicalAllocator.AllocZeroFrame4K();
                 ulong qiStatPhys = PhysicalAllocator.AllocZeroFrame4K();
-                if (rootPhys == 0 || irtaPhys == 0 || qiRingPhys == 0 || qiStatPhys == 0)
+                if (rootPhys == 0 || (hasIr && irtaPhys == 0) || qiRingPhys == 0 || qiStatPhys == 0)
                 {
                     return false;
                 }
                 IommuDomainStore.RegisterPermanentHardwareFrame(rootPhys);
-                IommuDomainStore.RegisterPermanentHardwareFrame(irtaPhys);
+                if (hasIr)
+                {
+                    IommuDomainStore.RegisterPermanentHardwareFrame(irtaPhys);
+                }
                 IommuDomainStore.RegisterPermanentHardwareFrame(qiRingPhys);
                 IommuDomainStore.RegisterPermanentHardwareFrame(qiStatPhys);
 
@@ -445,6 +466,19 @@ namespace Basalt.Kernel.Arch.X86_64
                         {
                             return false;
                         }
+                        if (dev->HasRmrr != 0)
+                        {
+                            if (!IommuDomainStore.TryBuildPermanentRmrrSlpt(dev, IommuBackendKind.IntelVtd, selectedLevels, coherent, out ulong rmrrRoot))
+                            {
+                                return false;
+                            }
+                            byte devFn = (byte)(dev->Bdf & 0xFF);
+                            ulong ctxTablePhys = rootVirt[(int)bus * 2] & PageTables.AddrMask;
+                            ulong* ctxEntry = (ulong*)(KernelPlatform.PhysToVirt(ctxTablePhys) + ((ulong)devFn * 16UL));
+                            ctxEntry[1] = ((ulong)dev->DomainId << 8) | ((ulong)selectedAgaw & 7UL);
+                            ctxEntry[0] = (rmrrRoot & PageTables.AddrMask) | 1UL;
+                            KernelPlatform.FlushCacheLineIfNeeded((ulong)ctxEntry, coherent);
+                        }
                     }
                 }
 
@@ -456,11 +490,12 @@ namespace Basalt.Kernel.Arch.X86_64
                 st->IotlbRegOffset = (uint)((((ecap >> 8) & 0x3FFUL) * 16UL) + 8UL);
                 st->QiTail = 0;
                 st->QiWaitSeq = 0;
-                st->UseEim = (LocalApic.UseX2Apic && (ecap & (1UL << 4)) != 0UL) ? (byte)1 : (byte)0;
+                st->UseEim = (hasIr && LocalApic.UseX2Apic && (ecap & (1UL << 4)) != 0UL) ? (byte)1 : (byte)0;
                 st->Coherent = coherent ? (byte)1 : (byte)0;
                 st->RequireWbf = (cap & (1UL << 4)) != 0UL ? (byte)1 : (byte)0;
                 st->CachingMode = (cap & (1UL << 7)) != 0UL ? (byte)1 : (byte)0;
                 st->PsiSupported = (cap & (1UL << 39)) != 0UL ? (byte)1 : (byte)0;
+                st->HasIr = hasIr ? (byte)1 : (byte)0;
                 st->MmioBasePhys = mmio;
                 st->RootTablePhys = rootPhys;
                 st->IrtaTablePhys = irtaPhys;
@@ -493,19 +528,22 @@ namespace Basalt.Kernel.Arch.X86_64
                     return false;
                 }
 
-                ulong irtaVal = (irtaPhys & PageTables.AddrMask) | (st->UseEim != 0 ? (1UL << 11) : 0UL) | 7UL;
-                KernelPlatform.WriteMmioU64(mmio + VtdRegIrta, irtaVal);
-                if (!PulseVtdOneShotGcmd(mmio, VtdGcmdSirtp))
+                if (st->HasIr != 0)
                 {
-                    return false;
-                }
-                if (!SubmitVtdQiIecWait(st, 0xFFFF_FFFFu))
-                {
-                    return false;
-                }
-                if (!SetVtdGcmdBit(mmio, VtdGcmdIre, enable: true))
-                {
-                    return false;
+                    ulong irtaVal = (irtaPhys & PageTables.AddrMask) | (st->UseEim != 0 ? (1UL << 11) : 0UL) | 7UL;
+                    KernelPlatform.WriteMmioU64(mmio + VtdRegIrta, irtaVal);
+                    if (!PulseVtdOneShotGcmd(mmio, VtdGcmdSirtp))
+                    {
+                        return false;
+                    }
+                    if (!SubmitVtdQiIecWait(st, 0xFFFF_FFFFu))
+                    {
+                        return false;
+                    }
+                    if (!SetVtdGcmdBit(mmio, VtdGcmdIre, enable: true))
+                    {
+                        return false;
+                    }
                 }
 
                 ClearAllVtdFaultRecords(st);
@@ -557,7 +595,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 {
                     if (IommuDomainStore.BackendKind == IommuBackendKind.IntelVtd)
                     {
-                        ok = WriteVtdContextEntryAndFlushLocked(unit, bdf, domainId, slptRootPhys, agawCode, present);
+                        ok = WriteVtdContextEntryAndFlushLocked(unit, bdf, domainId, slptRootPhys, agawCode, present, allowRmrrFallback: true);
                         if (!present)
                         {
                             ClearVtdFaultRecordsForBdfLocked(unit, bdf);
@@ -565,7 +603,7 @@ namespace Basalt.Kernel.Arch.X86_64
                     }
                     else if (IommuDomainStore.BackendKind == IommuBackendKind.AmdVi)
                     {
-                        ok = AmdViHardware.WriteDteAndFlushLocked(unit, bdf, domainId, slptRootPhys, present);
+                        ok = AmdViHardware.WriteDteAndFlushLocked(unit, bdf, domainId, slptRootPhys, present, allowRmrrFallback: true);
                         if (!present)
                         {
                             ClearPendingFaultsForBdfLocked(unit->Segment, bdf);
@@ -708,76 +746,84 @@ namespace Basalt.Kernel.Arch.X86_64
                 }
                 else if (unit->Active != 0 && IommuDomainStore.BackendKind == IommuBackendKind.IntelVtd)
                 {
-                    bool isLegacyMsi = (msixEntryPhys & 1UL) != 0UL;
-                    ulong ecamPhys = isLegacyMsi ? (msixEntryPhys & 0x0000_FFFF_FFFF_FFFEUL) : 0UL;
-                    byte msiCapOff = isLegacyMsi ? (byte)((msixEntryPhys >> 48) & 0xFFUL) : (byte)0;
-                    ulong* irte = (ulong*)(KernelPlatform.PhysToVirt(unit->IrtaTablePhys) + ((ulong)irteIndex * 16UL));
-                    if (!enable)
+                    HardwareIommuUnitState* irUnit = unit;
+                    if (irUnit->HasIr == 0)
                     {
-                        if (isLegacyMsi)
-                        {
-                            PciConfig.ProgramMsiCapability(ecamPhys, msiCapOff, 0u, 0u, 0, enable: false);
-                        }
-                        else if (msixEntryPhys != 0 && (unit->IrteLastMsixPhys[irteIndex] != msixEntryPhys || unit->IrteMsixUnmasked[irteIndex] != 0))
-                        {
-                            KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 1u);
-                        }
-                        unit->IrteMsixUnmasked[irteIndex] = 0;
-                        irte[0] = 0UL;
-                        irte[1] = 0UL;
-                        KernelPlatform.FlushCacheLineIfNeeded((ulong)irte, unit->Coherent != 0);
-                        ok = SubmitVtdQiIecWait(unit, irteIndex);
+                        irUnit = FindIrUnitForSegmentLocked(unit->Segment);
                     }
-                    else
+                    if (irUnit != null && irUnit->IrtaTablePhys != 0UL)
                     {
-                        uint apicId = AcpiMadt.BspApicId;
-                        ulong dstField = unit->UseEim != 0
-                            ? ((ulong)apicId << 32)
-                            : ((ulong)(apicId & 0xFFu) << 40);
-                        ulong irteLow = 1UL | ((ulong)cpuVector << 16) | dstField;
-                        ulong irteHigh = (ulong)bdf | (1UL << 18);
-
-                        bool sameMsix = !isLegacyMsi && msixEntryPhys != 0 && unit->IrteLastMsixPhys[irteIndex] == msixEntryPhys;
-                        if (!isLegacyMsi && msixEntryPhys != 0 && (!sameMsix || unit->IrteMsixUnmasked[irteIndex] != 0))
+                        bool isLegacyMsi = (msixEntryPhys & 1UL) != 0UL;
+                        ulong ecamPhys = isLegacyMsi ? (msixEntryPhys & 0x0000_FFFF_FFFF_FFFEUL) : 0UL;
+                        byte msiCapOff = isLegacyMsi ? (byte)((msixEntryPhys >> 48) & 0xFFUL) : (byte)0;
+                        ulong* irte = (ulong*)(KernelPlatform.PhysToVirt(irUnit->IrtaTablePhys) + ((ulong)irteIndex * 16UL));
+                        if (!enable)
                         {
-                            KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 1u);
-                            unit->IrteMsixUnmasked[irteIndex] = 0;
-                        }
-                        irte[1] = irteHigh;
-                        irte[0] = irteLow;
-                        KernelPlatform.FlushCacheLineIfNeeded((ulong)irte, unit->Coherent != 0);
-                        ok = SubmitVtdQiIecWait(unit, irteIndex);
-
-                        if (!ok)
-                        {
+                            if (isLegacyMsi)
+                            {
+                                PciConfig.ProgramMsiCapability(ecamPhys, msiCapOff, 0u, 0u, 0, enable: false);
+                            }
+                            else if (msixEntryPhys != 0 && (irUnit->IrteLastMsixPhys[irteIndex] != msixEntryPhys || irUnit->IrteMsixUnmasked[irteIndex] != 0))
+                            {
+                                KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 1u);
+                            }
+                            irUnit->IrteMsixUnmasked[irteIndex] = 0;
                             irte[0] = 0UL;
                             irte[1] = 0UL;
-                            KernelPlatform.FlushCacheLineIfNeeded((ulong)irte, unit->Coherent != 0);
+                            KernelPlatform.FlushCacheLineIfNeeded((ulong)irte, irUnit->Coherent != 0);
+                            ok = SubmitVtdQiIecWait(irUnit, irteIndex);
                         }
-                        else if (isLegacyMsi)
+                        else
                         {
-                            uint msgAddrLow = 0xFEE0_0010u | ((irteIndex & 0x7FFFu) << 5);
-                            PciConfig.ProgramMsiCapability(ecamPhys, msiCapOff, msgAddrLow, 0u, 0, enable: true);
-                        }
-                        else if (msixEntryPhys != 0)
-                        {
-                            if (!sameMsix)
+                            uint apicId = AcpiMadt.BspApicId;
+                            ulong dstField = irUnit->UseEim != 0
+                                ? ((ulong)apicId << 32)
+                                : ((ulong)(apicId & 0xFFu) << 40);
+                            ulong irteLow = 1UL | ((ulong)cpuVector << 16) | dstField;
+                            ulong irteHigh = (ulong)bdf | (1UL << 18);
+
+                            bool sameMsix = !isLegacyMsi && msixEntryPhys != 0 && irUnit->IrteLastMsixPhys[irteIndex] == msixEntryPhys;
+                            if (!isLegacyMsi && msixEntryPhys != 0 && (!sameMsix || irUnit->IrteMsixUnmasked[irteIndex] != 0))
                             {
-                                for (uint j = 0; j < 256u; j++)
-                                {
-                                    if (j != irteIndex && unit->IrteLastMsixPhys[j] == msixEntryPhys)
-                                    {
-                                        unit->IrteLastMsixPhys[j] = 0UL;
-                                    }
-                                }
-                                uint msgAddrLow = 0xFEE0_0010u | ((irteIndex & 0x7FFFu) << 5);
-                                KernelPlatform.WriteMmioU32(msixEntryPhys + 0UL, msgAddrLow);
-                                KernelPlatform.WriteMmioU32(msixEntryPhys + 4UL, 0u);
-                                KernelPlatform.WriteMmioU32(msixEntryPhys + 8UL, 0u);
-                                unit->IrteLastMsixPhys[irteIndex] = msixEntryPhys;
+                                KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 1u);
+                                irUnit->IrteMsixUnmasked[irteIndex] = 0;
                             }
-                            KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 0u);
-                            unit->IrteMsixUnmasked[irteIndex] = 1;
+                            irte[1] = irteHigh;
+                            irte[0] = irteLow;
+                            KernelPlatform.FlushCacheLineIfNeeded((ulong)irte, irUnit->Coherent != 0);
+                            ok = SubmitVtdQiIecWait(irUnit, irteIndex);
+
+                            if (!ok)
+                            {
+                                irte[0] = 0UL;
+                                irte[1] = 0UL;
+                                KernelPlatform.FlushCacheLineIfNeeded((ulong)irte, irUnit->Coherent != 0);
+                            }
+                            else if (isLegacyMsi)
+                            {
+                                uint msgAddrLow = 0xFEE0_0010u | ((irteIndex & 0x7FFFu) << 5);
+                                PciConfig.ProgramMsiCapability(ecamPhys, msiCapOff, msgAddrLow, 0u, 0, enable: true);
+                            }
+                            else if (msixEntryPhys != 0)
+                            {
+                                if (!sameMsix)
+                                {
+                                    for (uint j = 0; j < 256u; j++)
+                                    {
+                                        if (j != irteIndex && irUnit->IrteLastMsixPhys[j] == msixEntryPhys)
+                                        {
+                                            irUnit->IrteLastMsixPhys[j] = 0UL;
+                                        }
+                                    }
+                                    uint msgAddrLow = 0xFEE0_0010u | ((irteIndex & 0x7FFFu) << 5);
+                                    KernelPlatform.WriteMmioU32(msixEntryPhys + 0UL, msgAddrLow);
+                                    KernelPlatform.WriteMmioU32(msixEntryPhys + 4UL, 0u);
+                                    KernelPlatform.WriteMmioU32(msixEntryPhys + 8UL, 0u);
+                                    irUnit->IrteLastMsixPhys[irteIndex] = msixEntryPhys;
+                                }
+                                KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 0u);
+                                irUnit->IrteMsixUnmasked[irteIndex] = 1;
+                            }
                         }
                     }
                 }
@@ -841,7 +887,7 @@ namespace Basalt.Kernel.Arch.X86_64
                         {
                             PciConfig.SetCommandFlags(ecamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
                         }
-                        bool faultFlushOk = WriteVtdContextEntryAndFlushLocked(unit, sid, domainId: 0, slptRootPhys: 0, agawCode: 0, present: false);
+                        bool faultFlushOk = WriteVtdContextEntryAndFlushLocked(unit, sid, domainId: 0, slptRootPhys: 0, agawCode: 0, present: false, allowRmrrFallback: false);
                         RecordPendingFaultLocked(unit->Segment, sid, reason, isRead, faultFlushOk, faultIova);
                     }
 
@@ -965,13 +1011,30 @@ namespace Basalt.Kernel.Arch.X86_64
             return true;
         }
 
+        /// <summary>Finds an active VT-d hardware unit on <paramref name="segment"/> with hardware Interrupt Remapping enabled.</summary>
+        /// <param name="segment">PCI segment group number.</param>
+        /// <returns>Pointer to the IR-capable unit, or null if none exists on <paramref name="segment"/>.</returns>
+        private static HardwareIommuUnitState* FindIrUnitForSegmentLocked(ushort segment)
+        {
+            for (uint u = 0; u < ActiveUnitCount; u++)
+            {
+                HardwareIommuUnitState* cand = GetUnitPtr(u);
+                if (cand->Active != 0 && cand->Segment == segment && cand->HasIr != 0)
+                {
+                    return cand;
+                }
+            }
+            return null;
+        }
+
         /// <summary>Writes a VT-d Context Entry for <paramref name="bdf"/> and executes synchronous Context-Cache and IOTLB invalidation under IommuHwLock.</summary>
         /// <param name="unit">Target VT-d hardware unit state.</param>
         /// <param name="bdf">16-bit PCI Bus/Device/Function identifier.</param>
         /// <param name="domainId">Non-zero hardware domain identifier when installing, or 0 for global flush.</param>
         /// <param name="slptRootPhys">4 KiB physical root address of the device SLPT.</param>
         /// <param name="agawCode">VT-d AW encoding.</param>
-        /// <param name="present">True to install active translation, or false to clear.</param>
+        /// <param name="present">True to install active translation, or false to clear or restore RMRR continuity.</param>
+        /// <param name="allowRmrrFallback">True to restore a non-quarantined device's permanent RMRR SLPT when <paramref name="present"/> is false.</param>
         /// <returns>True once hardware confirmed completion of write-buffer flush and QI invalidation.</returns>
         private static bool WriteVtdContextEntryAndFlushLocked(
             HardwareIommuUnitState* unit,
@@ -979,7 +1042,8 @@ namespace Basalt.Kernel.Arch.X86_64
             ushort domainId,
             ulong slptRootPhys,
             byte agawCode,
-            bool present)
+            bool present,
+            bool allowRmrrFallback)
         {
             byte bus = (byte)(bdf >> 8);
             byte devFn = (byte)(bdf & 0xFF);
@@ -993,25 +1057,50 @@ namespace Basalt.Kernel.Arch.X86_64
             ulong ctxTablePhys = rootLow & PageTables.AddrMask;
             ulong* ctxEntry = (ulong*)(KernelPlatform.PhysToVirt(ctxTablePhys) + ((ulong)devFn * 16UL));
 
-            ctxEntry[0] = 0UL;
-            ctxEntry[1] = 0UL;
-            KernelPlatform.FlushCacheLineIfNeeded((ulong)ctxEntry, unit->Coherent != 0);
+            bool installPresent = false;
+            ushort effDomain = domainId;
+            ulong effRoot = slptRootPhys;
+            byte effAgaw = agawCode;
 
             if (present && slptRootPhys != 0 && domainId != 0)
             {
-                ctxEntry[1] = ((ulong)domainId << 8) | ((ulong)agawCode & 7UL);
-                ctxEntry[0] = (slptRootPhys & PageTables.AddrMask) | 1UL;
+                installPresent = true;
+            }
+            else if (!present && allowRmrrFallback && IommuDomainStore.TryGetDeviceRmrrFallback(unit->Segment, bdf, out ushort fbDomain, out ulong fbRoot))
+            {
+                installPresent = true;
+                effDomain = fbDomain;
+                effRoot = fbRoot;
+                effAgaw = IommuDomainStore.AgawCode;
+            }
+
+            if (installPresent)
+            {
+                ctxEntry[1] = ((ulong)effDomain << 8) | ((ulong)effAgaw & 7UL);
+                KernelPlatform.FlushCacheLineIfNeeded((ulong)ctxEntry, unit->Coherent != 0);
+                ctxEntry[0] = (effRoot & PageTables.AddrMask) | 1UL;
+                KernelPlatform.FlushCacheLineIfNeeded((ulong)ctxEntry, unit->Coherent != 0);
+            }
+            else
+            {
+                ctxEntry[0] = 0UL;
+                ctxEntry[1] = 0UL;
                 KernelPlatform.FlushCacheLineIfNeeded((ulong)ctxEntry, unit->Coherent != 0);
             }
 
             if (unit->RequireWbf != 0 && !TriggerVtdWriteBufferFlush(unit->MmioBasePhys))
             {
-                ctxEntry[0] = 0UL;
-                ctxEntry[1] = 0UL;
-                KernelPlatform.FlushCacheLineIfNeeded((ulong)ctxEntry, unit->Coherent != 0);
+                if (!allowRmrrFallback || !installPresent)
+                {
+                    ctxEntry[0] = 0UL;
+                    ctxEntry[1] = 0UL;
+                    KernelPlatform.FlushCacheLineIfNeeded((ulong)ctxEntry, unit->Coherent != 0);
+                }
                 return false;
             }
-            bool flushed = SubmitVtdQiContextAndIotlbWait(unit, flushContext: true, domainId: domainId, bdf: bdf);
+            ushort flushDomain = present ? effDomain : (ushort)0;
+            ushort flushBdf = present ? bdf : (ushort)0;
+            bool flushed = SubmitVtdQiContextAndIotlbWait(unit, flushContext: true, domainId: flushDomain, bdf: flushBdf);
             if (!flushed && present)
             {
                 ctxEntry[0] = 0UL;

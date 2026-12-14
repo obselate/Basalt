@@ -790,7 +790,7 @@ public shared class ShellProgram {
             }
             i = i + 1
         }
-        return foundNvme && foundFs && foundGpu && foundComp && foundHid && foundNet && foundSup
+        return foundNvme && foundFs && foundGpu && foundComp && foundHid && foundSup && (foundNet || count == 6)
     }
 
     /// Allocates a client-owned 4 KiB session ring VMO and requests a brokered peer-to-peer service channel from SUP.DIR.

@@ -29,8 +29,8 @@ public shared class CompositorWindowClient {
     /// Page-aligned byte length for Window B (280 x 180 x 4 = 201,600 B -> 50 pages = 204,800 B).
     private const WinBBytes uint64 = 204800UL
 
-    /// Maximum UEFI GOP bytes mapped read-only for scanline verification (4 MiB).
-    private const MaxGopVerifyBytes uint64 = 4194304UL
+    /// Maximum UEFI GOP bytes mapped read-only for scanline verification (16 MiB for HiDPI pitches).
+    private const MaxGopVerifyBytes uint64 = 16777216UL
 
     /// Inline 8-byte ASCII chunk 0 for Window A title "BASALT.HUD".
     private const TitleA0 uint64 = 0x482E544C41534142UL

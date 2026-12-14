@@ -40,8 +40,14 @@ public shared class IoServiceHost {
     /// Non-zero when NET.EXE is online and healthy.
     public var NetHealthy uint32 = 0U
 
+    /// Non-zero when a supported virtio-net-pci NIC was discovered in BasaltBootInfo.
+    public var NetPresent uint32 = 0U
+
     /// Last startup diagnostic failure code recorded by StartIoStack.
     public var LastStartError uint64 = 0UL
+
+    /// Calibrated TSC frequency in Hz from BasaltBootInfo passed to XHCI.EXE for bounded timeouts.
+    private var _tscHz uint64 = 2000000000UL
 
     /// Supervisor fault channel endpoint shared with ServiceBus.
     private var _faultEp uint64 = 0UL
@@ -117,26 +123,39 @@ public shared class IoServiceHost {
         NetSessions = 0U
         UsbHealthy = 0U
         NetHealthy = 0U
+        NetPresent = 0U
         _xhciRootDevCap = 0UL
         _netRootDevCap = 0UL
         LastStartError = 0UL
+        let rawTsc = SipAbi.ReadU64(bootInfoVaddr + 0x10UL)
+        _tscHz = if rawTsc >= 1000000UL {
+            rawTsc
+        } else {
+            2000000000UL
+        }
 
         if !FindBootDeviceByClass(bootInfoVaddr, 0x0C0330U, 0xFFFFFFU, 0U, out _xhciRootDevCap) {
             LastStartError = 0xDEAD6201UL
             return false
         }
-        if !FindBootDeviceByClass(bootInfoVaddr, 0x020000U, 0xFFFF00U, 0x1AF4U, out _netRootDevCap) {
-            LastStartError = 0xDEAD6202UL
-            return false
+        if FindBootDeviceByClass(bootInfoVaddr, 0x020000U, 0xFFFF00U, 0x1AF4U, out _netRootDevCap) {
+            NetPresent = 1U
         }
         if !SupervisorProgram.FindBootImage(
             bootInfoVaddr,
             InputNetworkProtocol.ImageTagXhci,
             out _usbImgVmo,
             out _usbImgBytes
-        ) ||
-            !SupervisorProgram
-            .FindBootImage(bootInfoVaddr, InputNetworkProtocol.ImageTagNet, out _netImgVmo, out _netImgBytes) {
+        ) {
+            LastStartError = 0xDEAD6203UL
+            return false
+        }
+        if NetPresent != 0U && !SupervisorProgram.FindBootImage(
+            bootInfoVaddr,
+            InputNetworkProtocol.ImageTagNet,
+            out _netImgVmo,
+            out _netImgBytes
+        ) {
             LastStartError = 0xDEAD6203UL
             return false
         }
@@ -145,7 +164,7 @@ public shared class IoServiceHost {
             ShutdownIoStack()
             return false
         }
-        if !StartNetService() {
+        if NetPresent != 0U && !StartNetService() {
             ShutdownIoStack()
             return false
         }
@@ -355,6 +374,7 @@ public shared class IoServiceHost {
 
         SipServiceProtocol.InitSessionRing(UsbCtrlRingBase, 1U)
         SipAbi.WriteU64(UsbCtrlRingBase + 0x20UL, 0UL)
+        SipAbi.WriteU64(UsbCtrlRingBase + 0x28UL, _tscHz)
         SipAbi.MemoryFence()
 
         UsbLaunchTag = 0x3E010001UL + uint64(UsbRestartCount)

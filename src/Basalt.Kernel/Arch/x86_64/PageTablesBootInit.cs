@@ -186,6 +186,7 @@ namespace Basalt.Kernel.Arch.X86_64
 
             CpuNative.WriteCr3(PageTables.Pml4Physical);
             PageTables.IsActive = true;
+            GopConsole.RebaseToHigherHalf(PageTables.HigherHalfBase);
 
             if (relocRva != 0 && relocSize >= 8u)
             {

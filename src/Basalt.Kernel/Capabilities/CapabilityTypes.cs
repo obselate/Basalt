@@ -392,8 +392,8 @@ namespace Basalt.Kernel.Capabilities
         /// <summary>Physical base address of PCI Memory BAR 0, or 0 if absent.</summary>
         internal ulong Bar0PhysicalBase;
 
-        /// <summary>Reserved tail word keeping each device descriptor exactly 128 bytes.</summary>
-        internal ulong ReservedTail0;
+        /// <summary>Physical base address of PCI Memory BAR 2 when present, or BAR 1 otherwise, keeping each descriptor 128 bytes.</summary>
+        internal ulong SecondaryBarPhysicalBase;
     }
 
     /// <summary>Fixed 32-byte staged boot SIP executable descriptor published in the root supervisor boot handoff VMO.</summary>

@@ -208,6 +208,7 @@ namespace Basalt.Kernel.Tasks
                 }
                 entry.BarPrefetchableMask = dev->BarPrefetchableMask;
                 entry.Bar0PhysicalBase = dev->BarBasePhys[0];
+                entry.SecondaryBarPhysicalBase = dev->BarBasePhys[2] != 0UL ? dev->BarBasePhys[2] : dev->BarBasePhys[1];
 
                 ulong entryOff = (ulong)hdr.DeviceTableOffset + ((ulong)devCount * (ulong)sizeof(BasaltBootDeviceEntry));
                 if (VmoStore.WriteBytes(supTask, bootInfoRootVmo, entryOff, (byte*)&entry, (ulong)sizeof(BasaltBootDeviceEntry)) != KernelStatus.Ok)

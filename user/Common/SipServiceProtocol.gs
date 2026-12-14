@@ -95,6 +95,27 @@ public shared class SipServiceProtocol {
     /// Guard magic required in Arg0 of BlkOpInjectCrashForTest to authorize controlled crash injection.
     public const CrashInjectMagic uint64 = 0xFA173B00DEADBEEFUL
 
+    /// Low 64 bits of the dedicated BasaltFS v1 GPT partition type GUID.
+    public const BasaltFsPartitionGuidLow uint64 = 0x4F534653BA5A1701UL
+
+    /// High 64 bits of the dedicated BasaltFS v1 GPT partition type GUID.
+    public const BasaltFsPartitionGuidHigh uint64 = 0x544C415341420080UL
+
+    /// Standard 8-byte UEFI GPT header signature ("EFI PART").
+    public const GptHeaderMagic uint64 = 0x5452415020494645UL
+
+    /// Deterministic QEMU verification NVMe serial prefix ("deadbeef") authorizing whole-disk qualification I/O.
+    public const QemuNvmeSerialMagic uint64 = 0x6665656264616564UL
+
+    /// BasaltFS v1 committed superblock magic identifying a dedicated Basalt volume on LBA 0 or LBA 8.
+    public const BasaltFsSuperblockMagic uint64 = 0xBA5A174653563031UL
+
+    /// Byte size of the persistent supervisor-owned RAM-disk fallback VMO (64 MiB = 131,072 512-byte sectors).
+    public const RamDiskBytes uint64 = 67108864UL
+
+    /// Default 8-byte ASCII serial identifier reported when NVME.EXE runs on the RAM-disk fallback ("BRAMDISK").
+    public const RamDiskSerialMagic uint64 = 0x4B5349444D415242UL
+
     /// BasaltFS v1 opcode querying volume block counts, live inode count, and committed superblock generation.
     public const FsOpStatVolume uint32 = 1U
 

@@ -1302,10 +1302,15 @@ public shared class SupervisorProgram {
                 let msixCount = uint64(SipAbi.ReadU16(entry + 0x14UL))
                 let bar0 = SipAbi.ReadU64(entry + 0x28UL)
                 let msixExclPages = uint64(SipAbi.ReadU32(entry + 0x5CUL))
-                if rootCap != 0UL && vendorId != 0U && bar0 >= 0x4000UL && msixCount >= 2UL && msixExclPages >= 1UL {
+                let msixOk = (msixCount >= 2UL && msixExclPages >= 1UL) || msixCount == 0UL
+                if rootCap != 0UL && vendorId != 0U && bar0 >= 0x4000UL && msixOk {
                     outRootDevCap = rootCap
                     outBar0Size = bar0
-                    outMsixVectors = msixCount
+                    outMsixVectors = if msixCount == 0UL {
+                        1UL
+                    } else {
+                        msixCount
+                    }
                     return true
                 }
             }

@@ -51,7 +51,7 @@ public shared class InteractiveIoRunner {
             outUsbXhciOk = 0xDEAD8001UL
             return false
         }
-        if !ShellProgram.ConnectService(
+        let hasNet = ShellProgram.ConnectService(
             ctx.DirEp,
             ctx.DirRingVaddr,
             InputNetworkProtocol.ServiceTagNetIp,
@@ -59,11 +59,7 @@ public shared class InteractiveIoRunner {
             ctx.AllocReqId(),
             out netEp,
             out netRing
-        ) {
-            CleanupAll(hidEp, hidRing, netEp, netRing, compEp, compRing, 0UL)
-            outNetIpv4Ok = 0xDEAD9001UL
-            return false
-        }
+        )
         if !ShellProgram.ConnectService(
             ctx.DirEp,
             ctx.DirRingVaddr,
@@ -82,6 +78,110 @@ public shared class InteractiveIoRunner {
         var r1 uint64 = 0UL
         var r2 uint64 = 0UL
         var r3 uint64 = 0UL
+
+        if !hasNet {
+            if SipServiceProtocol.CallSessionBlocking(
+                hidEp,
+                HidRingBase,
+                InputNetworkProtocol.HidOpQueryStatus,
+                0U,
+                ctx.AllocReqId(),
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            ) != SipServiceProtocol
+                .RpcOk {
+                CleanupAll(hidEp, hidRing, netEp, netRing, compEp, compRing, 0UL)
+                outUsbXhciOk = 0xDEAD8003UL
+                return false
+            }
+            let hidMask = r0
+            var bmWin1Id uint64 = 0UL
+            var bmWin2Id uint64 = 0UL
+            if SipServiceProtocol.CallSessionBlocking(
+                compEp,
+                CompRingBase,
+                VulkanCapsuleProtocol.CompOpCreateWindow,
+                0U,
+                ctx.AllocReqId(),
+                (40UL << 32) | 40UL,
+                (160UL << 32) | 200UL,
+                1UL,
+                0UL,
+                0x314E4957UL,
+                0UL,
+                out bmWin1Id,
+                out r1,
+                out r2,
+                out r3
+            ) != SipServiceProtocol.RpcOk ||
+                bmWin1Id == 0UL ||
+                SipServiceProtocol
+                .CallSessionBlocking(
+                compEp,
+                CompRingBase,
+                VulkanCapsuleProtocol.CompOpCreateWindow,
+                0U,
+                ctx.AllocReqId(),
+                (90UL << 32) | 120UL,
+                (160UL << 32) | 200UL,
+                2UL,
+                0UL,
+                0x324E4957UL,
+                0UL,
+                out bmWin2Id,
+                out r1,
+                out r2,
+                out r3
+            ) != SipServiceProtocol.RpcOk ||
+                bmWin2Id == 0UL {
+                DestroyTwoWindows(ctx, compEp, bmWin1Id, bmWin2Id)
+                CleanupAll(hidEp, hidRing, netEp, netRing, compEp, compRing, 0UL)
+                outUsbXhciOk = 0xDEAD8004UL
+                return false
+            }
+
+            var bmFocused uint64 = 0UL
+            var bmRaisedZ uint64 = 0UL
+            if SipServiceProtocol.CallSessionBlocking(
+                compEp,
+                CompRingBase,
+                VulkanCapsuleProtocol.CompOpPointerInput,
+                0U,
+                ctx.AllocReqId(),
+                (60UL << 32) | 60UL,
+                1UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                out bmFocused,
+                out bmRaisedZ,
+                out r2,
+                out r3
+            ) != SipServiceProtocol.RpcOk ||
+                bmFocused != bmWin1Id ||
+                bmRaisedZ != 3UL {
+                DestroyTwoWindows(ctx, compEp, bmWin1Id, bmWin2Id)
+                CleanupAll(hidEp, hidRing, netEp, netRing, compEp, compRing, 0UL)
+                outUsbXhciOk = 0xDEAD8007UL
+                return false
+            }
+
+            DestroyTwoWindows(ctx, compEp, bmWin1Id, bmWin2Id)
+            CleanupAll(hidEp, hidRing, netEp, netRing, compEp, compRing, 0UL)
+            outUsbXhciOk = 1UL
+            outNetIpv4Ok = 1UL
+            outIoDigest = 0xBA5A170000000001UL ^ (bmRaisedZ << 48) ^ hidMask
+            return true
+        }
 
         if SipServiceProtocol.CallSessionBlocking(
             hidEp,

@@ -106,6 +106,15 @@ public shared class ServiceBus {
     /// Non-zero when NVME.EXE is online and healthy.
     private var _nvmeHealthy uint32 = 0U
 
+    /// Supervisor-owned persistent 64 MiB RAM-disk fallback VMO retained across NVME.EXE respawns when no dedicated Basalt NVMe partition exists.
+    private var _nvmeRamDiskVmo uint64 = 0UL
+
+    /// Non-zero when NVME.EXE is serving the persistent RAM-disk fallback rather than raw NVMe hardware.
+    private var _nvmeRamDiskActive uint32 = 0U
+
+    /// 8-byte serial identifier retained for RAM-disk fallback restarts.
+    private var _nvmeRamDiskSerial uint64 = 0UL
+
     /// Live task handle for FS.EXE.
     private var _fsTask uint64 = 0UL
 
@@ -236,6 +245,8 @@ public shared class ServiceBus {
         _nvmeRestartCount = 0U
         _nvmeSessions = 0U
         _nvmeHealthy = 0U
+        _nvmeRamDiskActive = 0U
+        _nvmeRamDiskSerial = SipServiceProtocol.RamDiskSerialMagic
         _fsSessions = 0U
         _fsHealthy = 0U
 
@@ -251,8 +262,10 @@ public shared class ServiceBus {
             out _nvmeBar0Size,
             out _nvmeMsixVectors
         ) {
-            outSvcBusOk = 0xDEAD3B02UL
-            return false
+            _nvmeRootDevCap = 0UL
+            _nvmeBar0Size = 0UL
+            _nvmeMsixVectors = 0UL
+            _nvmeRamDiskActive = 1U
         }
 
         var fsImgVmo uint64 = 0UL
@@ -876,10 +889,15 @@ public shared class ServiceBus {
             outSvcBusOk = 0xDEAD3C02UL
             return false
         }
-        if IoServiceHost.UsbHealthy == 0U || IoServiceHost.NetHealthy == 0U {
+        if IoServiceHost.UsbHealthy == 0U || (IoServiceHost.NetPresent != 0U && IoServiceHost.NetHealthy == 0U) {
             ShutdownAllServices()
             outSvcBusOk = 0xDEAD6204UL
             return false
+        }
+        let ioDigestOk = if IoServiceHost.NetPresent != 0U {
+            ioDigest == InputNetworkProtocol.ExpectedIoDigest
+        } else {
+            ioDigest != 0UL
         }
         if filesVerified != 3UL ||
             roDenials != 3UL ||
@@ -898,7 +916,7 @@ public shared class ServiceBus {
             consoleHash != 0x1D32E76576FCFA22UL ||
             usbXhciOk != 1UL ||
             netIpv4Ok != 1UL ||
-            ioDigest != InputNetworkProtocol.ExpectedIoDigest ||
+            !ioDigestOk ||
             dynElfCppOk != 1UL ||
             win64Dx12Ok != 1UL ||
             vendorGpuOk != 1UL ||
@@ -987,6 +1005,12 @@ public shared class ServiceBus {
             TeardownNvmeResources()
         }
 
+        if _nvmeRamDiskVmo != 0UL {
+            let _ = SipAbi.CapRevoke(_nvmeRamDiskVmo, 1UL)
+            _nvmeRamDiskVmo = 0UL
+        }
+        _nvmeRamDiskActive = 0U
+
         if _faultEp != 0UL {
             let _ = SipAbi.CapRevoke(_faultEp, 0UL)
             _faultEp = 0UL
@@ -1013,8 +1037,17 @@ public shared class ServiceBus {
         _initialized = 0UL
     }
 
-    /// Launches relocated NVME.EXE in ModeBlockService with a fresh Call 2 DeviceCap lease and waits until ready.
-    /// @returns True when NVME.EXE completed controller bring-up and opened its control ring.
+    /// Ensures the persistent 64 MiB supervisor-owned RAM-disk fallback VMO is allocated.
+    /// @returns True when <see cref="_nvmeRamDiskVmo"/> holds a valid VMO capability handle.
+    private func EnsureRamDiskVmo() bool {
+        if _nvmeRamDiskVmo != 0UL {
+            return true
+        }
+        return SipAbi.VmoCreate(SipServiceProtocol.RamDiskBytes, out _nvmeRamDiskVmo) == 0L && _nvmeRamDiskVmo != 0UL
+    }
+
+    /// Launches relocated NVME.EXE in ModeBlockService or ModeRamDiskBlockService and waits until ready.
+    /// @returns True when NVME.EXE completed bring-up and opened its control ring.
     private func StartNvmeService() bool {
         var mapped uint64 = 0UL
         if SipAbi.VmoCreate(4096UL, out _nvmeCtrlRingVmo) != 0L || SipAbi.VmoMap(
@@ -1030,11 +1063,24 @@ public shared class ServiceBus {
             return false
         }
 
+        let useRamDisk = _nvmeRamDiskActive != 0U || _nvmeRootDevCap == 0UL
+        if useRamDisk && !EnsureRamDiskVmo() {
+            TeardownNvmeResources()
+            return false
+        }
+
         SipAbi.MemZero(NvmeCtrlRingBase, 4096UL)
-        SipAbi.WriteU64(NvmeCtrlRingBase + 0x00UL, 10UL)
-        SipAbi.WriteU64(NvmeCtrlRingBase + 0x08UL, _seed)
-        SipAbi.WriteU64(NvmeCtrlRingBase + 0x10UL, _nvmeBar0Size)
-        SipAbi.WriteU64(NvmeCtrlRingBase + 0x18UL, _nvmeMsixVectors)
+        if useRamDisk {
+            SipAbi.WriteU64(NvmeCtrlRingBase + 0x00UL, 11UL)
+            SipAbi.WriteU64(NvmeCtrlRingBase + 0x08UL, _seed)
+            SipAbi.WriteU64(NvmeCtrlRingBase + 0x10UL, SipServiceProtocol.RamDiskBytes)
+            SipAbi.WriteU64(NvmeCtrlRingBase + 0x18UL, _nvmeRamDiskSerial)
+        } else {
+            SipAbi.WriteU64(NvmeCtrlRingBase + 0x00UL, 10UL)
+            SipAbi.WriteU64(NvmeCtrlRingBase + 0x08UL, _seed)
+            SipAbi.WriteU64(NvmeCtrlRingBase + 0x10UL, _nvmeBar0Size)
+            SipAbi.WriteU64(NvmeCtrlRingBase + 0x18UL, _nvmeMsixVectors)
+        }
         SipAbi.MemoryFence()
 
         _nvmeLaunchTag = 0x3B010001UL + uint64(_nvmeRestartCount)
@@ -1059,15 +1105,18 @@ public shared class ServiceBus {
         let leaseRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer |
         SipAbi.RightsManage
         let ringRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
-        var derivedDevCap uint64 = 0UL
+        var firstCap uint64 = 0UL
         var ctrlRingGrant uint64 = 0UL
-        if SipAbi.CapGrant(_nvmeRootDevCap, leaseRights, out derivedDevCap) != 0L || SipAbi.VmoGrant(
-            _nvmeCtrlRingVmo,
-            ringRights,
-            out ctrlRingGrant
-        ) != 0L ||
-            !SipServiceProtocol.SendHandleBlocking(_nvmeCtrlEp, derivedDevCap) ||
-            !SipServiceProtocol.SendHandleBlocking(_nvmeCtrlEp, ctrlRingGrant) {
+        let grantFirstOk = if useRamDisk {
+            SipAbi.VmoGrant(_nvmeRamDiskVmo, ringRights, out firstCap) == 0L
+        } else {
+            SipAbi.CapGrant(_nvmeRootDevCap, leaseRights, out firstCap) == 0L
+        }
+        if !grantFirstOk || SipAbi.VmoGrant(_nvmeCtrlRingVmo, ringRights, out ctrlRingGrant) != 0L ||
+            !SipServiceProtocol.SendHandleBlocking(_nvmeCtrlEp, firstCap) || !SipServiceProtocol.SendHandleBlocking(
+            _nvmeCtrlEp,
+            ctrlRingGrant
+        ) {
             TeardownNvmeResources()
             return false
         }
@@ -1078,9 +1127,35 @@ public shared class ServiceBus {
             return false
         }
         SipAbi.MemoryFence()
-        if SipAbi.ReadU64(NvmeCtrlRingBase + 0x00UL) != SipServiceProtocol.SessionRingMagic || SipAbi.ReadU64(
-            NvmeCtrlRingBase + 0x20UL
-        ) != 1UL {
+
+        var stWord = SipAbi.ReadU64(NvmeCtrlRingBase + 0x20UL)
+        if !useRamDisk && stWord == 2UL {
+            let hwSerial = SipAbi.ReadU64(NvmeCtrlRingBase + 0x38UL)
+            if hwSerial != 0UL {
+                _nvmeRamDiskSerial = hwSerial
+            }
+            if _nvmeRootDevCap != 0UL {
+                let _ = SipAbi.CapRevoke(_nvmeRootDevCap, 0UL)
+            }
+            _nvmeRamDiskActive = 1U
+            var ramGrant uint64 = 0UL
+            if !EnsureRamDiskVmo() || SipAbi.VmoGrant(_nvmeRamDiskVmo, ringRights, out ramGrant) != 0L ||
+                !SipServiceProtocol.SendHandleBlocking(_nvmeCtrlEp, ramGrant) || SipAbi.WaitSetWait(
+                0UL,
+                _nvmeCtrlEp,
+                1UL,
+                SipAbi.WaitAny,
+                SipAbi.NoDeadline,
+                out waitIdx
+            ) != 0L {
+                TeardownNvmeResources()
+                return false
+            }
+            SipAbi.MemoryFence()
+            stWord = SipAbi.ReadU64(NvmeCtrlRingBase + 0x20UL)
+        }
+
+        if SipAbi.ReadU64(NvmeCtrlRingBase + 0x00UL) != SipServiceProtocol.SessionRingMagic || stWord != 1UL {
             TeardownNvmeResources()
             return false
         }
@@ -1453,23 +1528,27 @@ public shared class ServiceBus {
         SipAbi.WriteU32(DirListScratchBase + 0xB4UL, IoServiceHost.UsbSessions)
         SipAbi.WriteU32(DirListScratchBase + 0xB8UL, IoServiceHost.UsbHealthy)
 
-        SipAbi.WriteU64(DirListScratchBase + 0xC0UL, InputNetworkProtocol.ServiceTagNetIp)
-        SipAbi.WriteU64(DirListScratchBase + 0xC8UL, IoServiceHost.NetLaunchTag)
-        SipAbi.WriteU32(DirListScratchBase + 0xD0UL, IoServiceHost.NetRestartCount)
-        SipAbi.WriteU32(DirListScratchBase + 0xD4UL, IoServiceHost.NetSessions)
-        SipAbi.WriteU32(DirListScratchBase + 0xD8UL, IoServiceHost.NetHealthy)
+        var svcCount uint64 = 6UL
+        if IoServiceHost.NetPresent != 0U {
+            SipAbi.WriteU64(DirListScratchBase + 0xC0UL, InputNetworkProtocol.ServiceTagNetIp)
+            SipAbi.WriteU64(DirListScratchBase + 0xC8UL, IoServiceHost.NetLaunchTag)
+            SipAbi.WriteU32(DirListScratchBase + 0xD0UL, IoServiceHost.NetRestartCount)
+            SipAbi.WriteU32(DirListScratchBase + 0xD4UL, IoServiceHost.NetSessions)
+            SipAbi.WriteU32(DirListScratchBase + 0xD8UL, IoServiceHost.NetHealthy)
+            svcCount = 7UL
+        }
         SipAbi.MemoryFence()
 
         let _ = SipAbi.VmoUnmap(0UL, outVmoGrant, DirListScratchBase, 0UL, 4096UL)
         let _ = SipAbi.CapRevoke(outVmoGrant, 1UL)
-        outCount = 7UL
+        outCount = svcCount
         return SipServiceProtocol.RpcOk
     }
 
     /// Revokes the active NVMe DeviceCap lease and closes all NVME.EXE task, thread, channel, and tracked section VMO handles.
     private func TeardownNvmeResources() void {
         _nvmeHealthy = 0U
-        if _nvmeRootDevCap != 0UL {
+        if _nvmeRootDevCap != 0UL && _nvmeRamDiskActive == 0U {
             let _ = SipAbi.CapRevoke(_nvmeRootDevCap, 0UL)
         }
         if _nvmeThread != 0UL {

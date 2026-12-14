@@ -66,8 +66,8 @@ namespace Basalt.Kernel.Io
         /// <summary>Bitmask of PCI BARs 0..5 marked prefetchable in their PCI BAR header.</summary>
         internal byte BarPrefetchableMask;
 
-        /// <summary>Explicit alignment padding.</summary>
-        internal byte DevicePad0;
+        /// <summary>Non-zero when ACPI DMAR defines one or more RMRR regions for this endpoint.</summary>
+        internal byte HasRmrr;
 
         /// <summary>Number of MSI-X table entries supported by this endpoint (1..2048).</summary>
         internal ushort MsixTableCount;
@@ -116,6 +116,9 @@ namespace Basalt.Kernel.Io
 
         /// <summary>4 KiB-aligned physical address of the device SLPT root table, or 0 when zero VMOs are bound.</summary>
         internal ulong SlptRootPhys;
+
+        /// <summary>Permanent 4 KiB-aligned SLPT root preserving 1-to-1 RMRR translations when zero user VMOs are bound, or 0.</summary>
+        internal ulong RmrrSlptRootPhys;
 
         /// <summary>Physical base addresses of PCI Memory BARs 0..5.</summary>
         internal fixed ulong BarBasePhys[6];
@@ -264,6 +267,9 @@ namespace Basalt.Kernel.Io
 
         /// <summary>Maximum permanent boot IOMMU hardware table 4 KiB frames tracked for KernelAudit.</summary>
         internal const int MaxPermanentHwFrames = 1024;
+
+        /// <summary>Maximum 4 KiB pages permitted per DMAR RMRR region when constructing 1-to-1 SLPT mappings (256 MiB).</summary>
+        private const ulong MaxRmrrPagesPerRegion = 65536UL;
 
         /// <summary>Maximum Ring-3 BAR aperture window mapped per Call 13 invocation (256 MiB).</summary>
         internal const ulong MaxMappedBarBytes = 256UL * 1024UL * 1024UL;
@@ -572,6 +578,10 @@ namespace Basalt.Kernel.Io
             {
                 return;
             }
+            if (!enableBusMaster && dev->HasRmrr != 0 && dev->Quarantined == 0 && dev->PermanentlyQuarantined == 0)
+            {
+                enableBusMaster = true;
+            }
             byte desiredCmd = (byte)(0x01 | (enableMemory ? 0x02 : 0) | (enableBusMaster ? 0x04 : 0) | (disableIntx ? 0x08 : 0));
             if ((dev->CachedCommandState & 0x0F) == desiredCmd)
             {
@@ -657,6 +667,190 @@ namespace Basalt.Kernel.Io
             AllocatedFrameCount++;
         }
 
+        /// <summary>Builds a permanent 1-to-1 VT-d or AMD-Vi SLPT hierarchy covering all firmware unity regions applicable to <paramref name="dev"/>.</summary>
+        /// <param name="dev">Discovered device descriptor with <see cref="DeviceDescriptor.HasRmrr"/> set.</param>
+        /// <param name="backendKind">Hardware IOMMU backend kind determining page-table entry bit layout.</param>
+        /// <param name="slptLevels">Number of SLPT page-table levels (3 or 4).</param>
+        /// <param name="coherent">True when hardware IOMMU page walks snoop CPU caches.</param>
+        /// <param name="outRootPhys">Receives the permanent 4 KiB SLPT root physical address on success.</param>
+        /// <returns>True when every unity region for <paramref name="dev"/> was mapped 1-to-1 cleanly.</returns>
+        internal static bool TryBuildPermanentRmrrSlpt(DeviceDescriptor* dev, IommuBackendKind backendKind, int slptLevels, bool coherent, out ulong outRootPhys)
+        {
+            outRootPhys = 0UL;
+            if (dev == null || dev->Active == 0 || dev->HasRmrr == 0)
+            {
+                return false;
+            }
+            if (dev->RmrrSlptRootPhys != 0UL)
+            {
+                outRootPhys = dev->RmrrSlptRootPhys;
+                return true;
+            }
+            if (PermanentHwFrameCount >= MaxPermanentHwFrames)
+            {
+                return false;
+            }
+
+            ulong rootPhys = PhysicalAllocator.AllocZeroFrame4K();
+            if (rootPhys == 0UL)
+            {
+                return false;
+            }
+            RegisterPermanentHardwareFrame(rootPhys);
+
+            int levels = slptLevels == 3 ? 3 : 4;
+            for (uint r = 0; r < AcpiIommu.RmrrRegionCount; r++)
+            {
+                DmarRmrrRegion* region = AcpiIommu.GetRmrrRegion(r);
+                if (!AcpiIommu.DoesRmrrApplyToBdf(region, dev->Segment, dev->Bdf))
+                {
+                    continue;
+                }
+                ulong startPage = region->BasePhys & ~0xFFFUL;
+                ulong endPage = region->LimitPhys & ~0xFFFUL;
+                if (endPage < startPage)
+                {
+                    continue;
+                }
+                ulong pageCount = ((endPage - startPage) >> 12) + 1UL;
+                if (pageCount > MaxRmrrPagesPerRegion)
+                {
+                    return false;
+                }
+                for (ulong p = 0; p < pageCount; p++)
+                {
+                    ulong phys = startPage + (p << 12);
+                    if (!MapPermanentRmrrPage4K(rootPhys, backendKind, levels, coherent, phys))
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            dev->RmrrSlptRootPhys = rootPhys;
+            outRootPhys = rootPhys;
+            return true;
+        }
+
+        /// <summary>Maps one 4 KiB 1-to-1 VT-d RMRR or AMD-Vi IVMD leaf inside a permanent SLPT tree tracked in <see cref="_permanentFrames"/>.</summary>
+        /// <param name="rootPhys">Permanent SLPT root physical address.</param>
+        /// <param name="backendKind">Hardware IOMMU backend kind determining page-table entry bit layout.</param>
+        /// <param name="slptLevels">Number of SLPT levels (3 or 4).</param>
+        /// <param name="coherent">True when IOMMU page walks snoop CPU caches.</param>
+        /// <param name="phys">4 KiB-aligned physical address mapped at identical IOVA.</param>
+        /// <returns>True when the 1-to-1 leaf entry was installed.</returns>
+        private static bool MapPermanentRmrrPage4K(ulong rootPhys, IommuBackendKind backendKind, int slptLevels, bool coherent, ulong phys)
+        {
+            ulong curTablePhys = rootPhys;
+            for (int level = slptLevels; level > 1; level--)
+            {
+                int shift = 12 + ((level - 1) * 9);
+                int idx = (int)((phys >> shift) & 0x1FFUL);
+                ulong* table = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
+                ulong entry = table[idx];
+                bool present = backendKind == IommuBackendKind.AmdVi ? ((entry & 1UL) != 0UL) : ((entry & 3UL) != 0UL);
+                if (!present)
+                {
+                    if (PermanentHwFrameCount >= MaxPermanentHwFrames)
+                    {
+                        return false;
+                    }
+                    ulong childPhys = PhysicalAllocator.AllocZeroFrame4K();
+                    if (childPhys == 0UL)
+                    {
+                        return false;
+                    }
+                    RegisterPermanentHardwareFrame(childPhys);
+                    int nextLevel = level - 1;
+                    ulong dirBits = backendKind == IommuBackendKind.AmdVi
+                        ? (1UL | ((ulong)(nextLevel & 7) << 9) | (1UL << 61) | (1UL << 62))
+                        : 0x3UL;
+                    table[idx] = (childPhys & PageTables.AddrMask) | dirBits;
+                    KernelPlatform.FlushCacheLineIfNeeded((ulong)(table + idx), coherent);
+                    curTablePhys = childPhys;
+                }
+                else
+                {
+                    curTablePhys = entry & PageTables.AddrMask;
+                }
+            }
+
+            int leafIdx = (int)((phys >> 12) & 0x1FFUL);
+            ulong* leafTable = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
+            ulong leafBits = backendKind == IommuBackendKind.AmdVi
+                ? (1UL | (1UL << 61) | (1UL << 62))
+                : 0x3UL;
+            leafTable[leafIdx] = (phys & PageTables.AddrMask) | leafBits;
+            KernelPlatform.FlushCacheLineIfNeeded((ulong)(leafTable + leafIdx), coherent);
+            return true;
+        }
+
+        /// <summary>Looks up a non-quarantined RMRR device's permanent fallback SLPT root for seamless hardware context continuity.</summary>
+        /// <param name="segment">PCI segment group number.</param>
+        /// <param name="bdf">16-bit PCI Bus/Device/Function requester identifier.</param>
+        /// <param name="domainId">Receives the device's hardware IOMMU domain identifier.</param>
+        /// <param name="rmrrRootPhys">Receives the permanent 4 KiB RMRR SLPT root physical address.</param>
+        /// <returns>True when the endpoint should revert to its permanent RMRR SLPT rather than not-present.</returns>
+        internal static bool TryGetDeviceRmrrFallback(ushort segment, ushort bdf, out ushort domainId, out ulong rmrrRootPhys)
+        {
+            domainId = 0;
+            rmrrRootPhys = 0UL;
+            uint devId = FindDeviceByBdf(segment, bdf);
+            if (devId == 0)
+            {
+                return false;
+            }
+            DeviceDescriptor* dev = GetDevicePtr(devId);
+            if (dev == null ||
+                dev->Active == 0 ||
+                dev->HasRmrr == 0 ||
+                dev->RmrrSlptRootPhys == 0UL ||
+                dev->Quarantined != 0 ||
+                dev->PermanentlyQuarantined != 0)
+            {
+                return false;
+            }
+            domainId = dev->DomainId;
+            rmrrRootPhys = dev->RmrrSlptRootPhys;
+            return true;
+        }
+
+        /// <summary>Seeds 1-to-1 RMRR page translations inside a freshly allocated active device SLPT root.</summary>
+        /// <param name="dev">Target RMRR device descriptor.</param>
+        /// <param name="slptRootPhys">Freshly allocated active SLPT root physical address.</param>
+        /// <returns>True when every applicable RMRR page was mapped.</returns>
+        private static bool SeedActiveSlptRmrrMappings(DeviceDescriptor* dev, ulong slptRootPhys)
+        {
+            for (uint r = 0; r < AcpiIommu.RmrrRegionCount; r++)
+            {
+                DmarRmrrRegion* region = AcpiIommu.GetRmrrRegion(r);
+                if (!AcpiIommu.DoesRmrrApplyToBdf(region, dev->Segment, dev->Bdf))
+                {
+                    continue;
+                }
+                ulong startPage = region->BasePhys & ~0xFFFUL;
+                ulong endPage = region->LimitPhys & ~0xFFFUL;
+                if (endPage < startPage)
+                {
+                    continue;
+                }
+                ulong pageCount = ((endPage - startPage) >> 12) + 1UL;
+                if (pageCount > MaxRmrrPagesPerRegion)
+                {
+                    return false;
+                }
+                for (ulong p = 0; p < pageCount; p++)
+                {
+                    ulong phys = startPage + (p << 12);
+                    if (!MapSlpt4K(slptRootPhys, phys, phys, DmaRights.ReadWrite))
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
         /// <summary>Activates the IOMMU capability layer with verified DMA and interrupt remapping parameters.</summary>
         /// <param name="kind">Active hardware backend kind (Intel VT-d or AMD-Vi).</param>
         /// <param name="slptLevels">Number of SLPT page-table levels (3 for 39-bit, 4 for 48-bit).</param>
@@ -699,6 +893,7 @@ namespace Basalt.Kernel.Io
                     slot->Quarantined = 0;
                     slot->PermanentlyQuarantined = 0;
                     slot->SlptRootPhys = 0;
+                    slot->RmrrSlptRootPhys = 0;
                     for (int b = 0; b < 6; b++)
                     {
                         slot->BarMappedVirt[b] = 0;
@@ -1242,6 +1437,10 @@ namespace Basalt.Kernel.Io
             }
 
             ulong reqEnd = iova + vmo->ByteSize;
+            if (dev->HasRmrr != 0 && AcpiIommu.DoesIovaOverlapRmrr(dev->Segment, dev->Bdf, iova, reqEnd))
+            {
+                return KernelStatus.Busy;
+            }
             int freeBindIdx = -1;
             uint remainingDevBindings = dev->BoundVmoCount;
             for (int i = 0; i < MaxDmaBindings; i++)
@@ -1284,6 +1483,11 @@ namespace Basalt.Kernel.Io
                 ulong rootPhys = AllocSlptFrame();
                 if (rootPhys == 0)
                 {
+                    return KernelStatus.OutOfMemory;
+                }
+                if (dev->HasRmrr != 0 && !SeedActiveSlptRmrrMappings(dev, rootPhys))
+                {
+                    DestroySlptTree(rootPhys, SlptLevels);
                     return KernelStatus.OutOfMemory;
                 }
                 dev->SlptRootPhys = rootPhys;

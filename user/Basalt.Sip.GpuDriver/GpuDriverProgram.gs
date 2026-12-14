@@ -145,7 +145,9 @@ public shared class GpuDriverProgram {
                 vendorMmioBar,
                 vendorVramBar,
                 vendorBar0Phys,
-                gopPhysBase
+                gopPhysBase,
+                gopStride,
+                gopFormat
             ) {
                 let vErr = if VendorPcieGpuDevice.LastInitError != 0UL {
                     VendorPcieGpuDevice.LastInitError
@@ -231,7 +233,7 @@ public shared class GpuDriverProgram {
                         SipServiceProtocol.RpcOk,
                         reqId,
                         _presentedFrames,
-                        VirtioGpuDevice.DmaCmdCount,
+                        VirtioGpuDevice.DmaCmdCount + VendorPcieGpuDevice.HwBlitCount,
                         VirtioGpuDevice.MsixIrqCount,
                         0UL
                     )
@@ -739,7 +741,7 @@ public shared class GpuDriverProgram {
             if !VendorPcieGpuDevice.PresentFrameRect(srcVaddr, imgW, imgH, stride, dx, dy, dw, dh) {
                 return SipServiceProtocol.RpcErrIo
             }
-            if mirrorGop {
+            if mirrorGop && !VendorPcieGpuDevice.SharesGopAperture {
                 let _ = VirtioGpuDevice.BlitToGopWc(srcVaddr, stride, dx, dy, dw, dh)
             }
         } else {
@@ -762,7 +764,7 @@ public shared class GpuDriverProgram {
 
         outFrameSeq = _presentedFrames
         outFrameHash = digest
-        outDmaCmds = VirtioGpuDevice.DmaCmdCount
+        outDmaCmds = VirtioGpuDevice.DmaCmdCount + VendorPcieGpuDevice.HwBlitCount
         outMsixIrqs = VirtioGpuDevice.MsixIrqCount
         return SipServiceProtocol.RpcOk
     }

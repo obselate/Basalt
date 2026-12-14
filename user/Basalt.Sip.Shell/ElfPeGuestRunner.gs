@@ -19,8 +19,8 @@ public shared class ElfPeGuestRunner {
     /// Virtual mapping base for read-only UEFI GOP write-combining verification mapping.
     private const GopVerifyBase uint64 = 0x0000008008400000UL
 
-    /// Maximum UEFI GOP bytes mapped read-only for scanline verification (4 MiB).
-    private const MaxGopVerifyBytes uint64 = 4194304UL
+    /// Maximum UEFI GOP bytes mapped read-only for scanline verification (16 MiB for HiDPI pitches).
+    private const MaxGopVerifyBytes uint64 = 16777216UL
 
     /// Inline 8-byte ASCII name for directory "bin".
     private const DirNameBin0 uint64 = 0x00000000006E6962UL

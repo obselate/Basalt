@@ -28,7 +28,7 @@ namespace Basalt.Kernel.Memory
                 EfiMemoryDescriptor* desc = (EfiMemoryDescriptor*)(memMapBuffer + (i * descriptorSize));
                 ulong regionStart = desc->PhysicalStart;
                 ulong regionEnd = regionStart + (desc->NumberOfPages * PhysicalAllocator.Page4K);
-                if (regionEnd > PhysicalAllocator.MaxPhysicalAddress)
+                if (desc->Type != 11 && desc->Type != 12 && regionEnd > PhysicalAllocator.MaxPhysicalAddress)
                 {
                     PhysicalAllocator.MaxPhysicalAddress = regionEnd;
                 }
