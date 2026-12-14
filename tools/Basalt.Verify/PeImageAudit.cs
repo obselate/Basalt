@@ -70,6 +70,13 @@ namespace Basalt.Verify
             string sceneDllBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "SCENEDLL.DLL");
             string qoiconvBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "QOICONV.ELF");
             string brotliBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "BROTLI.ELF");
+            string ldBasaltBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "LDBASALT.SO");
+            string libCppBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "LIBCPP.SO");
+            string appCppBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPCPP.ELF");
+            string mathCpBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "MATHCP.DLL");
+            string engineCpBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "ENGINECP.DLL");
+            string addonCpBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "ADDONCP.DLL");
+            string appDx12Bin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPDX12.EXE");
             string supHash1 = ProcessRunner.ComputeSha256(supExe);
             string benchHash1 = ProcessRunner.ComputeSha256(benchExe);
             string picoHash1 = ProcessRunner.ComputeSha256(picoExe);
@@ -94,6 +101,13 @@ namespace Basalt.Verify
             string sceneDllHash1 = ProcessRunner.ComputeSha256(sceneDllBin);
             string qoiconvHash1 = ProcessRunner.ComputeSha256(qoiconvBin);
             string brotliHash1 = ProcessRunner.ComputeSha256(brotliBin);
+            string ldBasaltHash1 = ProcessRunner.ComputeSha256(ldBasaltBin);
+            string libCppHash1 = ProcessRunner.ComputeSha256(libCppBin);
+            string appCppHash1 = ProcessRunner.ComputeSha256(appCppBin);
+            string mathCpHash1 = ProcessRunner.ComputeSha256(mathCpBin);
+            string engineCpHash1 = ProcessRunner.ComputeSha256(engineCpBin);
+            string addonCpHash1 = ProcessRunner.ComputeSha256(addonCpBin);
+            string appDx12Hash1 = ProcessRunner.ComputeSha256(appDx12Bin);
 
             ProcessRunner.RunChecked("dotnet", [
                 imageBuilderDll,
@@ -125,6 +139,13 @@ namespace Basalt.Verify
             string sceneDllRepro = Path.Combine(repoRoot, "artifacts", "obj", "repro", "SCENEDLL.DLL");
             string qoiconvRepro = Path.Combine(repoRoot, "artifacts", "obj", "QOICONV.repro.ELF");
             string brotliRepro = Path.Combine(repoRoot, "artifacts", "obj", "BROTLI.repro.ELF");
+            string ldBasaltRepro = Path.Combine(repoRoot, "artifacts", "obj", "repro", "LDBASALT.SO");
+            string libCppRepro = Path.Combine(repoRoot, "artifacts", "obj", "repro", "LIBCPP.SO");
+            string appCppRepro = Path.Combine(repoRoot, "artifacts", "obj", "APPCPP.repro.ELF");
+            string mathCpRepro = Path.Combine(repoRoot, "artifacts", "obj", "repro", "MATHCP.DLL");
+            string engineCpRepro = Path.Combine(repoRoot, "artifacts", "obj", "repro", "ENGINECP.DLL");
+            string addonCpRepro = Path.Combine(repoRoot, "artifacts", "obj", "repro", "ADDONCP.DLL");
+            string appDx12Repro = Path.Combine(repoRoot, "artifacts", "obj", "APPDX12.repro.EXE");
             string supHash2 = ProcessRunner.ComputeSha256(supRepro);
             string benchHash2 = ProcessRunner.ComputeSha256(benchRepro);
             string picoHash2 = ProcessRunner.ComputeSha256(picoRepro);
@@ -149,6 +170,13 @@ namespace Basalt.Verify
             string sceneDllHash2 = ProcessRunner.ComputeSha256(sceneDllRepro);
             string qoiconvHash2 = ProcessRunner.ComputeSha256(qoiconvRepro);
             string brotliHash2 = ProcessRunner.ComputeSha256(brotliRepro);
+            string ldBasaltHash2 = ProcessRunner.ComputeSha256(ldBasaltRepro);
+            string libCppHash2 = ProcessRunner.ComputeSha256(libCppRepro);
+            string appCppHash2 = ProcessRunner.ComputeSha256(appCppRepro);
+            string mathCpHash2 = ProcessRunner.ComputeSha256(mathCpRepro);
+            string engineCpHash2 = ProcessRunner.ComputeSha256(engineCpRepro);
+            string addonCpHash2 = ProcessRunner.ComputeSha256(addonCpRepro);
+            string appDx12Hash2 = ProcessRunner.ComputeSha256(appDx12Repro);
 
             if (!string.Equals(hash1, hash2, StringComparison.Ordinal))
             {
@@ -250,8 +278,36 @@ namespace Basalt.Verify
             {
                 throw new InvalidOperationException($"Reproducible BROTLI.ELF mismatch: {brotliHash1} != {brotliHash2}");
             }
+            if (!string.Equals(ldBasaltHash1, ldBasaltHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible LDBASALT.SO mismatch: {ldBasaltHash1} != {ldBasaltHash2}");
+            }
+            if (!string.Equals(libCppHash1, libCppHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible LIBCPP.SO mismatch: {libCppHash1} != {libCppHash2}");
+            }
+            if (!string.Equals(appCppHash1, appCppHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible APPCPP.ELF mismatch: {appCppHash1} != {appCppHash2}");
+            }
+            if (!string.Equals(mathCpHash1, mathCpHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro MATHCP.DLL mismatch: {mathCpHash1} != {mathCpHash2}");
+            }
+            if (!string.Equals(engineCpHash1, engineCpHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro ENGINECP.DLL mismatch: {engineCpHash1} != {engineCpHash2}");
+            }
+            if (!string.Equals(addonCpHash1, addonCpHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro ADDONCP.DLL mismatch: {addonCpHash1} != {addonCpHash2}");
+            }
+            if (!string.Equals(appDx12Hash1, appDx12Hash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro APPDX12.EXE mismatch: {appDx12Hash1} != {appDx12Hash2}");
+            }
 
-            Console.WriteLine($"[VERIFY] Reproducible /Brepro builds ok (boot={hash1.Substring(0, 12)} sup={supHash1.Substring(0, 12)} bench={benchHash1.Substring(0, 12)} pico={picoHash1.Substring(0, 12)} nvme={nvmeHash1.Substring(0, 12)} fs={fsHash1.Substring(0, 12)} shell={shellHash1.Substring(0, 12)} gpu={gpuHash1.Substring(0, 12)} comp={compHash1.Substring(0, 12)} fuzz={fuzzHash1.Substring(0, 12)} chaos={chaosHash1.Substring(0, 12)} abiclient={abiClientHash1.Substring(0, 12)} diag={diagHash1.Substring(0, 12)} xhci={xhciHash1.Substring(0, 12)} net={netHash1.Substring(0, 12)} elf={elfHash1.Substring(0, 12)} pe={peHash1.Substring(0, 12)} appelf={appElfHash1.Substring(0, 12)} apppe={appPeHash1.Substring(0, 12)} apprust={appRustHash1.Substring(0, 12)} appcelf={appCElfHash1.Substring(0, 12)} appcwin={appCWinHash1.Substring(0, 12)} scenedll={sceneDllHash1.Substring(0, 12)} qoiconv={qoiconvHash1.Substring(0, 12)} brotli={brotliHash1.Substring(0, 12)})");
+            Console.WriteLine($"[VERIFY] Reproducible /Brepro builds ok (boot={hash1.Substring(0, 12)} sup={supHash1.Substring(0, 12)} bench={benchHash1.Substring(0, 12)} pico={picoHash1.Substring(0, 12)} nvme={nvmeHash1.Substring(0, 12)} fs={fsHash1.Substring(0, 12)} shell={shellHash1.Substring(0, 12)} gpu={gpuHash1.Substring(0, 12)} comp={compHash1.Substring(0, 12)} fuzz={fuzzHash1.Substring(0, 12)} chaos={chaosHash1.Substring(0, 12)} abiclient={abiClientHash1.Substring(0, 12)} diag={diagHash1.Substring(0, 12)} xhci={xhciHash1.Substring(0, 12)} net={netHash1.Substring(0, 12)} elf={elfHash1.Substring(0, 12)} pe={peHash1.Substring(0, 12)} appelf={appElfHash1.Substring(0, 12)} apppe={appPeHash1.Substring(0, 12)} apprust={appRustHash1.Substring(0, 12)} appcelf={appCElfHash1.Substring(0, 12)} appcwin={appCWinHash1.Substring(0, 12)} scenedll={sceneDllHash1.Substring(0, 12)} qoiconv={qoiconvHash1.Substring(0, 12)} brotli={brotliHash1.Substring(0, 12)} ld={ldBasaltHash1.Substring(0, 12)} libcpp={libCppHash1.Substring(0, 12)} appcpp={appCppHash1.Substring(0, 12)} mathcp={mathCpHash1.Substring(0, 12)} enginecp={engineCpHash1.Substring(0, 12)} addoncp={addonCpHash1.Substring(0, 12)} appdx12={appDx12Hash1.Substring(0, 12)})");
             return hash1;
         }
 

@@ -164,7 +164,11 @@ public shared class ServiceBus {
     /// @param outUsbXhciOk Receives 1 when Ring-3 USB xHCI HID input and compositor focus checks passed, or a diagnostic code.
     /// @param outNetIpv4Ok Receives 1 when Ring-3 VirtIO-Net IPv4/ARP/ICMP/UDP/TCP checks passed, or a diagnostic code.
     /// @param outIoDigest Receives the combined deterministic 64-bit interactive I/O verification digest.
-    /// @returns True when all core services, graphics, guest apps, console tools, and interactive I/O checks succeeded.
+    /// @param outDynElfCppOk Receives 1 when dynamically linked C++20 ELF64 checks passed, or a diagnostic code.
+    /// @param outWin64Dx12Ok Receives 1 when Win64 multi-DLL and DirectX 12 checks passed, or a diagnostic code.
+    /// @param outVendorGpuOk Receives 1 when bare-metal vendor PCIe GPU hardware VRAM blit scanout parity passed.
+    /// @param outDx12FrameHash Receives the verified 64-bit FNV-1a two-window C++20 and DirectX 12 desktop frame digest.
+    /// @returns True when all core services, graphics, guest apps, console tools, interactive I/O, dynamic linking, DirectX 12, and vendor GPU checks succeeded.
     public func BootAndVerifyServices(
         bootInfoVaddr uint64,
         seed uint64,
@@ -186,7 +190,11 @@ public shared class ServiceBus {
         out outConsoleHash uint64,
         out outUsbXhciOk uint64,
         out outNetIpv4Ok uint64,
-        out outIoDigest uint64
+        out outIoDigest uint64,
+        out outDynElfCppOk uint64,
+        out outWin64Dx12Ok uint64,
+        out outVendorGpuOk uint64,
+        out outDx12FrameHash uint64
     ) bool {
         outSvcBusOk = 0UL
         outFsPersistedOk = 0UL
@@ -207,6 +215,10 @@ public shared class ServiceBus {
         outUsbXhciOk = 0UL
         outNetIpv4Ok = 0UL
         outIoDigest = 0UL
+        outDynElfCppOk = 0UL
+        outWin64Dx12Ok = 0UL
+        outVendorGpuOk = 0UL
+        outDx12FrameHash = 0UL
         _seed = seed
         _nextCtrlReqId = 1UL
         _nvmeRestartCount = 0U
@@ -253,6 +265,20 @@ public shared class ServiceBus {
         var qoiconvImgBytes uint64 = 0UL
         var brotliImgVmo uint64 = 0UL
         var brotliImgBytes uint64 = 0UL
+        var ldBasaltImgVmo uint64 = 0UL
+        var ldBasaltImgBytes uint64 = 0UL
+        var libCppImgVmo uint64 = 0UL
+        var libCppImgBytes uint64 = 0UL
+        var appCppImgVmo uint64 = 0UL
+        var appCppImgBytes uint64 = 0UL
+        var mathCpImgVmo uint64 = 0UL
+        var mathCpImgBytes uint64 = 0UL
+        var engineCpImgVmo uint64 = 0UL
+        var engineCpImgBytes uint64 = 0UL
+        var addonCpImgVmo uint64 = 0UL
+        var addonCpImgBytes uint64 = 0UL
+        var appDx12ImgVmo uint64 = 0UL
+        var appDx12ImgBytes uint64 = 0UL
         var imgsOk bool = SupervisorProgram.FindBootImage(
             bootInfoVaddr,
             SipServiceProtocol.ImageTagNvme,
@@ -345,6 +371,62 @@ public shared class ServiceBus {
                 PicoLauncherProtocol.ImageTagBrotli,
                 out brotliImgVmo,
                 out brotliImgBytes
+            )
+        }
+        if imgsOk {
+            imgsOk = SupervisorProgram.FindBootImage(
+                bootInfoVaddr,
+                PicoLauncherProtocol.ImageTagLdBasalt,
+                out ldBasaltImgVmo,
+                out ldBasaltImgBytes
+            )
+        }
+        if imgsOk {
+            imgsOk = SupervisorProgram.FindBootImage(
+                bootInfoVaddr,
+                PicoLauncherProtocol.ImageTagLibCpp,
+                out libCppImgVmo,
+                out libCppImgBytes
+            )
+        }
+        if imgsOk {
+            imgsOk = SupervisorProgram.FindBootImage(
+                bootInfoVaddr,
+                PicoLauncherProtocol.ImageTagAppCpp,
+                out appCppImgVmo,
+                out appCppImgBytes
+            )
+        }
+        if imgsOk {
+            imgsOk = SupervisorProgram.FindBootImage(
+                bootInfoVaddr,
+                PicoLauncherProtocol.ImageTagMathCp,
+                out mathCpImgVmo,
+                out mathCpImgBytes
+            )
+        }
+        if imgsOk {
+            imgsOk = SupervisorProgram.FindBootImage(
+                bootInfoVaddr,
+                PicoLauncherProtocol.ImageTagEngineCp,
+                out engineCpImgVmo,
+                out engineCpImgBytes
+            )
+        }
+        if imgsOk {
+            imgsOk = SupervisorProgram.FindBootImage(
+                bootInfoVaddr,
+                PicoLauncherProtocol.ImageTagAddonCp,
+                out addonCpImgVmo,
+                out addonCpImgBytes
+            )
+        }
+        if imgsOk {
+            imgsOk = SupervisorProgram.FindBootImage(
+                bootInfoVaddr,
+                PicoLauncherProtocol.ImageTagAppDx12,
+                out appDx12ImgVmo,
+                out appDx12ImgBytes
             )
         }
         if !imgsOk {
@@ -452,7 +534,7 @@ public shared class ServiceBus {
         }
 
         SipServiceProtocol.InitSessionRing(ShellDirRingBase, 1U)
-        SipAbi.MemZero(ShellResultBase, 512UL)
+        SipAbi.MemZero(ShellResultBase, 1024UL)
         SipAbi.WriteU64(ShellResultBase + 0x08UL, _seed)
         let shellGopLen = if GraphicsServiceHost.GopVmoHandle != 0UL {
             GraphicsServiceHost.GopByteLen
@@ -478,6 +560,13 @@ public shared class ServiceBus {
         SipAbi.WriteU64(ShellResultBase + 0xB0UL, sceneDllImgBytes)
         SipAbi.WriteU64(ShellResultBase + 0xD8UL, qoiconvImgBytes)
         SipAbi.WriteU64(ShellResultBase + 0xE0UL, brotliImgBytes)
+        SipAbi.WriteU64(ShellResultBase + 0x120UL, ldBasaltImgBytes)
+        SipAbi.WriteU64(ShellResultBase + 0x128UL, libCppImgBytes)
+        SipAbi.WriteU64(ShellResultBase + 0x130UL, appCppImgBytes)
+        SipAbi.WriteU64(ShellResultBase + 0x138UL, mathCpImgBytes)
+        SipAbi.WriteU64(ShellResultBase + 0x140UL, engineCpImgBytes)
+        SipAbi.WriteU64(ShellResultBase + 0x148UL, addonCpImgBytes)
+        SipAbi.WriteU64(ShellResultBase + 0x150UL, appDx12ImgBytes)
         SipAbi.MemoryFence()
 
         var shellTracked uint64 = 0UL
@@ -580,6 +669,52 @@ public shared class ServiceBus {
             sentShellBoot = SipAbi.VmoGrant(brotliImgVmo, imgRoGrantRights, out brotliGrant) == 0L &&
                 SipServiceProtocol.SendHandleBlocking(shellBootEp, brotliGrant)
         }
+        if sentShellBoot {
+            var ackIdx2 uint64 = 0UL
+            sentShellBoot = SipAbi.WaitSetWait(
+                0UL,
+                shellBootEp,
+                1UL,
+                SipAbi.WaitAny,
+                SipAbi.NoDeadline,
+                out ackIdx2
+            ) == 0L
+        }
+        if sentShellBoot {
+            var ldBasaltGrant uint64 = 0UL
+            sentShellBoot = SipAbi.VmoGrant(ldBasaltImgVmo, imgRoGrantRights, out ldBasaltGrant) == 0L &&
+                SipServiceProtocol.SendHandleBlocking(shellBootEp, ldBasaltGrant)
+        }
+        if sentShellBoot {
+            var libCppGrant uint64 = 0UL
+            sentShellBoot = SipAbi.VmoGrant(libCppImgVmo, imgRoGrantRights, out libCppGrant) == 0L &&
+                SipServiceProtocol.SendHandleBlocking(shellBootEp, libCppGrant)
+        }
+        if sentShellBoot {
+            var appCppGrant uint64 = 0UL
+            sentShellBoot = SipAbi.VmoGrant(appCppImgVmo, imgRoGrantRights, out appCppGrant) == 0L &&
+                SipServiceProtocol.SendHandleBlocking(shellBootEp, appCppGrant)
+        }
+        if sentShellBoot {
+            var mathCpGrant uint64 = 0UL
+            sentShellBoot = SipAbi.VmoGrant(mathCpImgVmo, imgRoGrantRights, out mathCpGrant) == 0L &&
+                SipServiceProtocol.SendHandleBlocking(shellBootEp, mathCpGrant)
+        }
+        if sentShellBoot {
+            var engineCpGrant uint64 = 0UL
+            sentShellBoot = SipAbi.VmoGrant(engineCpImgVmo, imgRoGrantRights, out engineCpGrant) == 0L &&
+                SipServiceProtocol.SendHandleBlocking(shellBootEp, engineCpGrant)
+        }
+        if sentShellBoot {
+            var addonCpGrant uint64 = 0UL
+            sentShellBoot = SipAbi.VmoGrant(addonCpImgVmo, imgRoGrantRights, out addonCpGrant) == 0L &&
+                SipServiceProtocol.SendHandleBlocking(shellBootEp, addonCpGrant)
+        }
+        if sentShellBoot {
+            var appDx12Grant uint64 = 0UL
+            sentShellBoot = SipAbi.VmoGrant(appDx12ImgVmo, imgRoGrantRights, out appDx12Grant) == 0L &&
+                SipServiceProtocol.SendHandleBlocking(shellBootEp, appDx12Grant)
+        }
         if !sentShellBoot {
             CleanupShellResources(
                 shellTask,
@@ -666,6 +801,10 @@ public shared class ServiceBus {
         let usbXhciOk = SipAbi.ReadU64(ShellResultBase + 0x100UL)
         let netIpv4Ok = SipAbi.ReadU64(ShellResultBase + 0x108UL)
         let ioDigest = SipAbi.ReadU64(ShellResultBase + 0x110UL)
+        let dynElfCppOk = SipAbi.ReadU64(ShellResultBase + 0x160UL)
+        let win64Dx12Ok = SipAbi.ReadU64(ShellResultBase + 0x168UL)
+        let vendorGpuOk = SipAbi.ReadU64(ShellResultBase + 0x170UL)
+        let dx12FrameHash = SipAbi.ReadU64(ShellResultBase + 0x178UL)
 
         CleanupShellResources(
             shellTask,
@@ -695,6 +834,10 @@ public shared class ServiceBus {
         outUsbXhciOk = usbXhciOk
         outNetIpv4Ok = netIpv4Ok
         outIoDigest = ioDigest
+        outDynElfCppOk = dynElfCppOk
+        outWin64Dx12Ok = win64Dx12Ok
+        outVendorGpuOk = vendorGpuOk
+        outDx12FrameHash = dx12FrameHash
 
         if shellStatus != 1UL {
             ShutdownAllServices()
@@ -735,7 +878,11 @@ public shared class ServiceBus {
             consoleHash != 0x1D32E76576FCFA22UL ||
             usbXhciOk != 1UL ||
             netIpv4Ok != 1UL ||
-            ioDigest != InputNetworkProtocol.ExpectedIoDigest {
+            ioDigest != InputNetworkProtocol.ExpectedIoDigest ||
+            dynElfCppOk != 1UL ||
+            win64Dx12Ok != 1UL ||
+            vendorGpuOk != 1UL ||
+            dx12FrameHash == 0UL {
             ShutdownAllServices()
             outSvcBusOk = 0xDEAD3B0BUL
             return false

@@ -29,6 +29,27 @@ public shared class PicoLauncherProtocol {
     /// 8-byte little-endian ASCII image tag for BROTLI.ELF.
     public const ImageTagBrotli uint64 = 0x0000494C544F5242UL
 
+    /// 8-byte little-endian ASCII image tag for LDBASALT.SO.
+    public const ImageTagLdBasalt uint64 = 0x544C41534142444CUL
+
+    /// 8-byte little-endian ASCII image tag for LIBCPP.SO.
+    public const ImageTagLibCpp uint64 = 0x000050504342494CUL
+
+    /// 8-byte little-endian ASCII image tag for APPCPP.ELF.
+    public const ImageTagAppCpp uint64 = 0x0000505043505041UL
+
+    /// 8-byte little-endian ASCII image tag for MATHCP.DLL.
+    public const ImageTagMathCp uint64 = 0x000050434854414DUL
+
+    /// 8-byte little-endian ASCII image tag for ENGINECP.DLL.
+    public const ImageTagEngineCp uint64 = 0x5043454E49474E45UL
+
+    /// 8-byte little-endian ASCII image tag for ADDONCP.DLL.
+    public const ImageTagAddonCp uint64 = 0x0050434E4F444441UL
+
+    /// 8-byte little-endian ASCII image tag for APPDX12.EXE.
+    public const ImageTagAppDx12 uint64 = 0x0032315844505041UL
+
     /// Magic signature validating a Wave 3D Pico sandbox control VMO.
     public const PicoCtrlMagic uint64 = 0xBA5A173D5049434FUL
 
@@ -124,4 +145,10 @@ public shared class PicoLauncherProtocol {
 
     /// Expected 8-byte ASCII completion tag emitted by APPCWIN.EXE ("WIN64_C").
     public const TagWin64C uint64 = 0x00435F34364E4957UL
+
+    /// Expected 8-byte ASCII completion tag emitted by APPCPP.ELF ("CPP_DYN").
+    public const TagCppElf uint64 = 0x004E59445F505043UL
+
+    /// Expected 8-byte ASCII completion tag emitted by APPDX12.EXE ("DX12_CPP").
+    public const TagDx12Win uint64 = 0x5050435F32315844UL
 }

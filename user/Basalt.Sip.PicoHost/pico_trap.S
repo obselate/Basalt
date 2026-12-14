@@ -11,6 +11,8 @@
 .extern PicoWin_RtlGetVersion
 .extern PicoWin_AcquireSRWLockExclusive
 .extern PicoWin_CloseHandle
+.extern PicoWin_CreateEventA
+.extern PicoWin_CreateEventW
 .extern PicoWin_CreateFileA
 .extern PicoWin_CreateThread
 .extern PicoWin_DeleteFileA
@@ -22,6 +24,7 @@
 .extern PicoWin_GetFileSizeEx
 .extern PicoWin_GetLastError
 .extern PicoWin_GetModuleHandleA
+.extern PicoWin_GetModuleHandleW
 .extern PicoWin_GetProcAddress
 .extern PicoWin_GetProcessHeap
 .extern PicoWin_GetStdHandle
@@ -31,10 +34,14 @@
 .extern PicoWin_HeapReAlloc
 .extern PicoWin_InitializeSRWLock
 .extern PicoWin_LoadLibraryA
+.extern PicoWin_LoadLibraryExA
+.extern PicoWin_LoadLibraryExW
+.extern PicoWin_LoadLibraryW
 .extern PicoWin_QueryPerformanceCounter
 .extern PicoWin_QueryPerformanceFrequency
 .extern PicoWin_ReadFile
 .extern PicoWin_ReleaseSRWLockExclusive
+.extern PicoWin_SetEvent
 .extern PicoWin_SetFilePointerEx
 .extern PicoWin_SetLastError
 .extern PicoWin_Sleep
@@ -80,6 +87,43 @@
 .extern PicoCrt_realloc
 .extern PicoCrt_strcmp
 .extern PicoCrt_strlen
+.extern PicoDxgi_CreateDXGIFactory1
+.extern PicoDxgi_CreateDXGIFactory2
+.extern PicoD3d12_CreateDevice
+.extern PicoD3d12_GetDebugInterface
+.extern PicoDx12_QueryInterface
+.extern PicoDx12_AddRef
+.extern PicoDx12_Release
+.extern PicoDx12_StubOk
+.extern PicoDx12_StubVoid
+.extern PicoDxgi_EnumAdapters1
+.extern PicoDxgiAdapter_GetDesc1
+.extern PicoDxgi_CreateSwapChainForHwnd
+.extern PicoDxgiSwap_Present
+.extern PicoDxgiSwap_GetBuffer
+.extern PicoDxgiSwap_GetCurrentBackBufferIndex
+.extern PicoD3d12Dev_CreateCommandQueue
+.extern PicoD3d12Dev_CreateCommandAllocator
+.extern PicoD3d12Dev_CreateGraphicsPipelineState
+.extern PicoD3d12Dev_CreateCommandList
+.extern PicoD3d12Dev_CreateDescriptorHeap
+.extern PicoD3d12Dev_GetDescriptorHandleIncrementSize
+.extern PicoD3d12Dev_CreateRootSignature
+.extern PicoD3d12Dev_CreateCommittedResource
+.extern PicoD3d12Dev_CreateFence
+.extern PicoD3d12Heap_GetCPUStart
+.extern PicoD3d12Queue_ExecuteCommandLists
+.extern PicoD3d12Queue_Signal
+.extern PicoD3d12List_Close
+.extern PicoD3d12List_Reset
+.extern PicoD3d12List_IASetVertexBuffers
+.extern PicoD3d12List_ClearRenderTargetView
+.extern PicoD3d12List_DrawInstanced
+.extern PicoD3d12List_Dispatch
+.extern PicoD3d12Res_Map
+.extern PicoD3d12Res_GetGPUVirtualAddress
+.extern PicoD3d12Fence_GetCompletedValue
+.extern PicoD3d12Fence_SetEventOnCompletion
 
 .global PicoTrapEntryStub
 PicoTrapEntryStub:
@@ -356,6 +400,17 @@ PicoInvokeWinDllMainDirect:
     add rsp, 40
     ret
 
+.global PicoInvokeWinDllMainReason
+PicoInvokeWinDllMainReason:
+    sub rsp, 40
+    mov rax, rcx
+    mov rcx, rdx
+    mov edx, r8d
+    xor r8d, r8d
+    call rax
+    add rsp, 40
+    ret
+
 .global PicoWinThreadExitThunk
 PicoWinThreadExitThunk:
     mov edx, eax
@@ -429,6 +484,11 @@ PicoGetSysvVulkanNameTableAddr:
 .global PicoGetSysvDlsymAddr
 PicoGetSysvDlsymAddr:
     lea rax, [rip + PicoSysv_Dlsym]
+    ret
+
+.global PicoGetDx12VtableTableAddr
+PicoGetDx12VtableTableAddr:
+    lea rax, [rip + PicoDx12VtableTable]
     ret
 
 .global PicoReadFsBase
@@ -570,6 +630,8 @@ PicoWinExportTable:
     .quad PicoWin_RtlGetVersion
     .quad PicoWin_AcquireSRWLockExclusive
     .quad PicoWin_CloseHandle
+    .quad PicoWin_CreateEventA
+    .quad PicoWin_CreateEventW
     .quad PicoWin_CreateFileA
     .quad PicoWin_CreateThread
     .quad PicoWin_DeleteFileA
@@ -581,6 +643,7 @@ PicoWinExportTable:
     .quad PicoWin_GetFileSizeEx
     .quad PicoWin_GetLastError
     .quad PicoWin_GetModuleHandleA
+    .quad PicoWin_GetModuleHandleW
     .quad PicoWin_GetProcAddress
     .quad PicoWin_GetProcessHeap
     .quad PicoWin_GetStdHandle
@@ -590,10 +653,14 @@ PicoWinExportTable:
     .quad PicoWin_HeapReAlloc
     .quad PicoWin_InitializeSRWLock
     .quad PicoWin_LoadLibraryA
+    .quad PicoWin_LoadLibraryExA
+    .quad PicoWin_LoadLibraryExW
+    .quad PicoWin_LoadLibraryW
     .quad PicoWin_QueryPerformanceCounter
     .quad PicoWin_QueryPerformanceFrequency
     .quad PicoWin_ReadFile
     .quad PicoWin_ReleaseSRWLockExclusive
+    .quad PicoWin_SetEvent
     .quad PicoWin_SetFilePointerEx
     .quad PicoWin_SetLastError
     .quad PicoWin_Sleep
@@ -639,6 +706,10 @@ PicoWinExportTable:
     .quad PicoCrt_realloc
     .quad PicoCrt_strcmp
     .quad PicoCrt_strlen
+    .quad PicoDxgi_CreateDXGIFactory1
+    .quad PicoDxgi_CreateDXGIFactory2
+    .quad PicoD3d12_CreateDevice
+    .quad PicoD3d12_GetDebugInterface
 
 .p2align 3
 PicoSysvVulkanTable:
@@ -673,6 +744,8 @@ PicoWinDllNameTable:
     .quad .Ldll_vulkan1
     .quad .Ldll_ucrtbase
     .quad .Ldll_kernel32
+    .quad .Ldll_dxgi
+    .quad .Ldll_d3d12
 
 .p2align 3
 PicoWinExportNameTable:
@@ -681,6 +754,8 @@ PicoWinExportNameTable:
     .quad .Lsym_RtlGetVersion
     .quad .Lsym_AcquireSRWLockExclusive
     .quad .Lsym_CloseHandle
+    .quad .Lsym_CreateEventA
+    .quad .Lsym_CreateEventW
     .quad .Lsym_CreateFileA
     .quad .Lsym_CreateThread
     .quad .Lsym_DeleteFileA
@@ -692,6 +767,7 @@ PicoWinExportNameTable:
     .quad .Lsym_GetFileSizeEx
     .quad .Lsym_GetLastError
     .quad .Lsym_GetModuleHandleA
+    .quad .Lsym_GetModuleHandleW
     .quad .Lsym_GetProcAddress
     .quad .Lsym_GetProcessHeap
     .quad .Lsym_GetStdHandle
@@ -701,10 +777,14 @@ PicoWinExportNameTable:
     .quad .Lsym_HeapReAlloc
     .quad .Lsym_InitializeSRWLock
     .quad .Lsym_LoadLibraryA
+    .quad .Lsym_LoadLibraryExA
+    .quad .Lsym_LoadLibraryExW
+    .quad .Lsym_LoadLibraryW
     .quad .Lsym_QueryPerformanceCounter
     .quad .Lsym_QueryPerformanceFrequency
     .quad .Lsym_ReadFile
     .quad .Lsym_ReleaseSRWLockExclusive
+    .quad .Lsym_SetEvent
     .quad .Lsym_SetFilePointerEx
     .quad .Lsym_SetLastError
     .quad .Lsym_Sleep
@@ -750,6 +830,10 @@ PicoWinExportNameTable:
     .quad .Lsym_realloc
     .quad .Lsym_strcmp
     .quad .Lsym_strlen
+    .quad .Lsym_CreateDXGIFactory1
+    .quad .Lsym_CreateDXGIFactory2
+    .quad .Lsym_D3D12CreateDevice
+    .quad .Lsym_D3D12GetDebugInterface
 
 .p2align 3
 PicoSysvVulkanNameTable:
@@ -858,3 +942,307 @@ PicoSysvVulkanNameTable:
 .Lsym_strlen: .asciz "strlen"
 .Lsym_wl_display_connect: .asciz "wl_display_connect"
 .Lsym_wl_compositor_create_surface: .asciz "wl_compositor_create_surface"
+.Ldll_dxgi: .asciz "dxgi.dll"
+.Ldll_d3d12: .asciz "d3d12.dll"
+.Lsym_CreateEventA: .asciz "CreateEventA"
+.Lsym_CreateEventW: .asciz "CreateEventW"
+.Lsym_GetModuleHandleW: .asciz "GetModuleHandleW"
+.Lsym_LoadLibraryExA: .asciz "LoadLibraryExA"
+.Lsym_LoadLibraryExW: .asciz "LoadLibraryExW"
+.Lsym_LoadLibraryW: .asciz "LoadLibraryW"
+.Lsym_SetEvent: .asciz "SetEvent"
+.Lsym_CreateDXGIFactory1: .asciz "CreateDXGIFactory1"
+.Lsym_CreateDXGIFactory2: .asciz "CreateDXGIFactory2"
+.Lsym_D3D12CreateDevice: .asciz "D3D12CreateDevice"
+.Lsym_D3D12GetDebugInterface: .asciz "D3D12GetDebugInterface"
+
+.p2align 3
+PicoDx12VtableTable:
+    .quad PicoVt_IDXGIFactory4
+    .quad PicoVt_IDXGIAdapter1
+    .quad PicoVt_IDXGISwapChain3
+    .quad PicoVt_ID3D12Device
+    .quad PicoVt_ID3D12CommandQueue
+    .quad PicoVt_ID3D12CommandAllocator
+    .quad PicoVt_ID3D12GraphicsCommandList
+    .quad PicoVt_ID3D12Resource
+    .quad PicoVt_ID3D12Fence
+    .quad PicoVt_ID3D12DescriptorHeap
+
+.p2align 3
+PicoVt_IDXGIFactory4:
+    .quad PicoDx12_QueryInterface
+    .quad PicoDx12_AddRef
+    .quad PicoDx12_Release
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDxgi_EnumAdapters1
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDxgi_EnumAdapters1
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDxgi_CreateSwapChainForHwnd
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+
+.p2align 3
+PicoVt_IDXGIAdapter1:
+    .quad PicoDx12_QueryInterface
+    .quad PicoDx12_AddRef
+    .quad PicoDx12_Release
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDxgiAdapter_GetDesc1
+    .quad PicoDx12_StubOk
+    .quad PicoDxgiAdapter_GetDesc1
+
+.p2align 3
+PicoVt_IDXGISwapChain3:
+    .quad PicoDx12_QueryInterface
+    .quad PicoDx12_AddRef
+    .quad PicoDx12_Release
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDxgiSwap_Present
+    .quad PicoDxgiSwap_GetBuffer
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDxgiSwap_Present
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDxgiSwap_GetCurrentBackBufferIndex
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+
+.p2align 3
+PicoVt_ID3D12Device:
+    .quad PicoDx12_QueryInterface
+    .quad PicoDx12_AddRef
+    .quad PicoDx12_Release
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoD3d12Dev_CreateCommandQueue
+    .quad PicoD3d12Dev_CreateCommandAllocator
+    .quad PicoD3d12Dev_CreateGraphicsPipelineState
+    .quad PicoD3d12Dev_CreateGraphicsPipelineState
+    .quad PicoD3d12Dev_CreateCommandList
+    .quad PicoDx12_StubOk
+    .quad PicoD3d12Dev_CreateDescriptorHeap
+    .quad PicoD3d12Dev_GetDescriptorHandleIncrementSize
+    .quad PicoD3d12Dev_CreateRootSignature
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoD3d12Dev_CreateCommittedResource
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoD3d12Dev_CreateFence
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubOk
+
+.p2align 3
+PicoVt_ID3D12CommandQueue:
+    .quad PicoDx12_QueryInterface
+    .quad PicoDx12_AddRef
+    .quad PicoDx12_Release
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoD3d12Queue_ExecuteCommandLists
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoD3d12Queue_Signal
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+
+.p2align 3
+PicoVt_ID3D12CommandAllocator:
+    .quad PicoDx12_QueryInterface
+    .quad PicoDx12_AddRef
+    .quad PicoDx12_Release
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+
+.p2align 3
+PicoVt_ID3D12GraphicsCommandList:
+    .quad PicoDx12_QueryInterface
+    .quad PicoDx12_AddRef
+    .quad PicoDx12_Release
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoD3d12List_Close
+    .quad PicoD3d12List_Reset
+    .quad PicoDx12_StubVoid
+    .quad PicoD3d12List_DrawInstanced
+    .quad PicoDx12_StubVoid
+    .quad PicoD3d12List_Dispatch
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoD3d12List_IASetVertexBuffers
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoD3d12List_ClearRenderTargetView
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubVoid
+
+.p2align 3
+PicoVt_ID3D12Resource:
+    .quad PicoDx12_QueryInterface
+    .quad PicoDx12_AddRef
+    .quad PicoDx12_Release
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoD3d12Res_Map
+    .quad PicoDx12_StubVoid
+    .quad PicoDx12_StubOk
+    .quad PicoD3d12Res_GetGPUVirtualAddress
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+
+.p2align 3
+PicoVt_ID3D12Fence:
+    .quad PicoDx12_QueryInterface
+    .quad PicoDx12_AddRef
+    .quad PicoDx12_Release
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoD3d12Fence_GetCompletedValue
+    .quad PicoD3d12Fence_SetEventOnCompletion
+    .quad PicoDx12_StubOk
+
+.p2align 3
+PicoVt_ID3D12DescriptorHeap:
+    .quad PicoDx12_QueryInterface
+    .quad PicoDx12_AddRef
+    .quad PicoDx12_Release
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoDx12_StubOk
+    .quad PicoD3d12Heap_GetCPUStart
+    .quad PicoD3d12Heap_GetCPUStart

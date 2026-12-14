@@ -53,16 +53,16 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Explicit alignment padding.</summary>
         internal byte Pad0;
 
-        /// <summary>Explicit alignment padding.</summary>
-        internal ushort Pad1;
+        /// <summary>PCI Bus/Device/Function of the AMD-Vi IOMMU capability function itself.</summary>
+        internal ushort IommuPciBdf;
 
-        /// <summary>Explicit alignment padding.</summary>
-        internal uint Pad2;
+        /// <summary>Bitmask of devices 1..32 whose AMD-Vi DTE already links a dedicated per-device Interrupt Table.</summary>
+        internal uint AmdDeviceIntLinkedMask;
 
         /// <summary>MMIO physical base address of the IOMMU register aperture.</summary>
         internal ulong MmioBasePhys;
 
-        /// <summary>4 KiB physical address of the VT-d Root Table (or AMD-Vi Device Table).</summary>
+        /// <summary>4 KiB physical address of the VT-d Root Table (or 2 MiB AMD-Vi Device Table).</summary>
         internal ulong RootTablePhys;
 
         /// <summary>4 KiB physical address of the 256-entry Interrupt Remapping Table.</summary>
@@ -71,8 +71,17 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>4 KiB physical address of the 256-entry Queued Invalidation ring (or AMD-Vi Command Buffer).</summary>
         internal ulong QiRingPhys;
 
-        /// <summary>4 KiB physical address of the hardware Invalidation Wait completion status page (or AMD-Vi Event Log).</summary>
+        /// <summary>4 KiB physical address of the hardware Invalidation Wait completion status page.</summary>
         internal ulong QiStatusPhys;
+
+        /// <summary>4 KiB physical address of the zeroed default-deny AMD-Vi dummy SLPT root page.</summary>
+        internal ulong DummyRootPhys;
+
+        /// <summary>4 KiB physical address of the 256-entry AMD-Vi Event Log ring buffer.</summary>
+        internal ulong EventLogPhys;
+
+        /// <summary>Eight permanent 4 KiB pages sliced into 32 dedicated 1 KiB AMD-Vi per-device Interrupt Remapping Tables.</summary>
+        internal fixed ulong AmdIntTabPages[8];
 
         /// <summary>Last MSI-X entry physical address programmed for each IRTE slot whose upper words (+4, +8) are known zero.</summary>
         internal fixed ulong IrteLastMsixPhys[256];
@@ -112,7 +121,7 @@ namespace Basalt.Kernel.Arch.X86_64
     internal unsafe struct HardwareIommuUnitStorage
     {
         /// <summary>Raw byte backing store sized for 4 hardware IOMMU units.</summary>
-        internal fixed byte Bytes[4 * 2432];
+        internal fixed byte Bytes[4 * 2560];
     }
 
     /// <summary>Static 16-slot FIFO buffer staging asynchronous hardware IOMMU faults between ISR and scheduler teardown.</summary>
@@ -187,7 +196,7 @@ namespace Basalt.Kernel.Arch.X86_64
         private const uint VtdGcmdPreserveMask = VtdGcmdTe | VtdGcmdQie | VtdGcmdIre;
 
         /// <summary>Maximum hardware IOMMU units managed concurrently.</summary>
-        private const int MaxUnits = 4;
+        internal const int MaxUnits = 4;
 
         /// <summary>Capacity of the pending hardware IOMMU fault FIFO.</summary>
         private const int MaxPendingFaults = 16;
@@ -231,7 +240,7 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Returns a pointer to hardware unit <paramref name="index"/>.</summary>
         /// <param name="index">Zero-based hardware unit index (0..3).</param>
         /// <returns>Pointer to the <see cref="HardwareIommuUnitState"/> slot.</returns>
-        private static HardwareIommuUnitState* GetUnitPtr(uint index)
+        internal static HardwareIommuUnitState* GetUnitPtr(uint index)
         {
             fixed (HardwareIommuUnitStorage* s = &_units)
             {
@@ -323,6 +332,11 @@ namespace Basalt.Kernel.Arch.X86_64
             if (AcpiIommu.DmarFound && AcpiIommu.DmarIntrRemapSupported && AcpiIommu.DrhdCount > 0)
             {
                 activated = InitializeIntelVtdUnits();
+                intRemapActive = activated;
+            }
+            else if (AcpiIommu.IvrsFound && AcpiIommu.IvhdCount > 0)
+            {
+                activated = AmdViHardware.InitializeUnits();
                 intRemapActive = activated;
             }
 
@@ -539,12 +553,23 @@ namespace Basalt.Kernel.Arch.X86_64
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.IommuHardware);
                 HardwareIommuUnitState* unit = GetUnitPtr(unitIndex);
-                if (unit->Active != 0 && IommuDomainStore.BackendKind == IommuBackendKind.IntelVtd)
+                if (unit->Active != 0)
                 {
-                    ok = WriteVtdContextEntryAndFlushLocked(unit, bdf, domainId, slptRootPhys, agawCode, present);
-                    if (!present)
+                    if (IommuDomainStore.BackendKind == IommuBackendKind.IntelVtd)
                     {
-                        ClearVtdFaultRecordsForBdfLocked(unit, bdf);
+                        ok = WriteVtdContextEntryAndFlushLocked(unit, bdf, domainId, slptRootPhys, agawCode, present);
+                        if (!present)
+                        {
+                            ClearVtdFaultRecordsForBdfLocked(unit, bdf);
+                        }
+                    }
+                    else if (IommuDomainStore.BackendKind == IommuBackendKind.AmdVi)
+                    {
+                        ok = AmdViHardware.WriteDteAndFlushLocked(unit, bdf, domainId, slptRootPhys, present);
+                        if (!present)
+                        {
+                            ClearPendingFaultsForBdfLocked(unit->Segment, bdf);
+                        }
                     }
                 }
                 IrqSpinLock.Release(lk, tok);
@@ -568,9 +593,16 @@ namespace Basalt.Kernel.Arch.X86_64
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.IommuHardware);
                 HardwareIommuUnitState* unit = GetUnitPtr(unitIndex);
-                if (unit->Active != 0 && IommuDomainStore.BackendKind == IommuBackendKind.IntelVtd)
+                if (unit->Active != 0)
                 {
-                    ok = SubmitVtdQiContextAndIotlbWait(unit, flushContext: false, domainId: domainId, bdf: 0);
+                    if (IommuDomainStore.BackendKind == IommuBackendKind.IntelVtd)
+                    {
+                        ok = SubmitVtdQiContextAndIotlbWait(unit, flushContext: false, domainId: domainId, bdf: 0);
+                    }
+                    else if (IommuDomainStore.BackendKind == IommuBackendKind.AmdVi)
+                    {
+                        ok = AmdViHardware.FlushIotlbRangeLocked(unit, domainId, 0UL, 0u);
+                    }
                 }
                 IrqSpinLock.Release(lk, tok);
             }
@@ -608,21 +640,28 @@ namespace Basalt.Kernel.Arch.X86_64
 
             bool ok = false;
             HardwareIommuUnitState* unit = GetUnitPtr(unitIndex);
-            if (unit->Active != 0 && IommuDomainStore.BackendKind == IommuBackendKind.IntelVtd)
+            if (unit->Active != 0)
             {
-                if (!wasPresent && unit->CachingMode == 0)
+                if (IommuDomainStore.BackendKind == IommuBackendKind.IntelVtd)
                 {
-                    ok = true;
+                    if (!wasPresent && unit->CachingMode == 0)
+                    {
+                        ok = true;
+                    }
+                    else if (domainId != 0 && unit->PsiSupported != 0 && pageCount == 1u)
+                    {
+                        ulong iotlbLow = (3UL << 4) | (1UL << 6) | (1UL << 7) | 0x02UL | ((ulong)domainId << 16);
+                        ulong iotlbHigh = iova & PageTables.AddrMask;
+                        ok = EnqueueTwoVtdQiDescriptorsAndWait(unit, iotlbLow, iotlbHigh);
+                    }
+                    else
+                    {
+                        ok = SubmitVtdQiContextAndIotlbWait(unit, flushContext: false, domainId: domainId, bdf: 0);
+                    }
                 }
-                else if (domainId != 0 && unit->PsiSupported != 0 && pageCount == 1u)
+                else if (IommuDomainStore.BackendKind == IommuBackendKind.AmdVi)
                 {
-                    ulong iotlbLow = (3UL << 4) | (1UL << 6) | (1UL << 7) | 0x02UL | ((ulong)domainId << 16);
-                    ulong iotlbHigh = iova & PageTables.AddrMask;
-                    ok = EnqueueTwoVtdQiDescriptorsAndWait(unit, iotlbLow, iotlbHigh);
-                }
-                else
-                {
-                    ok = SubmitVtdQiContextAndIotlbWait(unit, flushContext: false, domainId: domainId, bdf: 0);
+                    ok = AmdViHardware.FlushIotlbRangeLocked(unit, domainId, iova, pageCount);
                 }
             }
 
@@ -663,12 +702,23 @@ namespace Basalt.Kernel.Arch.X86_64
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.IommuHardware);
                 HardwareIommuUnitState* unit = GetUnitPtr(unitIndex);
-                if (unit->Active != 0 && IommuDomainStore.BackendKind == IommuBackendKind.IntelVtd)
+                if (unit->Active != 0 && IommuDomainStore.BackendKind == IommuBackendKind.AmdVi)
                 {
+                    ok = AmdViHardware.ProgramIrteAndMsixLocked(unit, irteIndex, bdf, cpuVector, msixEntryPhys, enable);
+                }
+                else if (unit->Active != 0 && IommuDomainStore.BackendKind == IommuBackendKind.IntelVtd)
+                {
+                    bool isLegacyMsi = (msixEntryPhys & 1UL) != 0UL;
+                    ulong ecamPhys = isLegacyMsi ? (msixEntryPhys & 0x0000_FFFF_FFFF_FFFEUL) : 0UL;
+                    byte msiCapOff = isLegacyMsi ? (byte)((msixEntryPhys >> 48) & 0xFFUL) : (byte)0;
                     ulong* irte = (ulong*)(KernelPlatform.PhysToVirt(unit->IrtaTablePhys) + ((ulong)irteIndex * 16UL));
                     if (!enable)
                     {
-                        if (msixEntryPhys != 0 && (unit->IrteLastMsixPhys[irteIndex] != msixEntryPhys || unit->IrteMsixUnmasked[irteIndex] != 0))
+                        if (isLegacyMsi)
+                        {
+                            PciConfig.ProgramMsiCapability(ecamPhys, msiCapOff, 0u, 0u, 0, enable: false);
+                        }
+                        else if (msixEntryPhys != 0 && (unit->IrteLastMsixPhys[irteIndex] != msixEntryPhys || unit->IrteMsixUnmasked[irteIndex] != 0))
                         {
                             KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 1u);
                         }
@@ -687,8 +737,8 @@ namespace Basalt.Kernel.Arch.X86_64
                         ulong irteLow = 1UL | ((ulong)cpuVector << 16) | dstField;
                         ulong irteHigh = (ulong)bdf | (1UL << 18);
 
-                        bool sameMsix = msixEntryPhys != 0 && unit->IrteLastMsixPhys[irteIndex] == msixEntryPhys;
-                        if (msixEntryPhys != 0 && (!sameMsix || unit->IrteMsixUnmasked[irteIndex] != 0))
+                        bool sameMsix = !isLegacyMsi && msixEntryPhys != 0 && unit->IrteLastMsixPhys[irteIndex] == msixEntryPhys;
+                        if (!isLegacyMsi && msixEntryPhys != 0 && (!sameMsix || unit->IrteMsixUnmasked[irteIndex] != 0))
                         {
                             KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 1u);
                             unit->IrteMsixUnmasked[irteIndex] = 0;
@@ -703,6 +753,11 @@ namespace Basalt.Kernel.Arch.X86_64
                             irte[0] = 0UL;
                             irte[1] = 0UL;
                             KernelPlatform.FlushCacheLineIfNeeded((ulong)irte, unit->Coherent != 0);
+                        }
+                        else if (isLegacyMsi)
+                        {
+                            uint msgAddrLow = 0xFEE0_0010u | ((irteIndex & 0x7FFFu) << 5);
+                            PciConfig.ProgramMsiCapability(ecamPhys, msiCapOff, msgAddrLow, 0u, 0, enable: true);
                         }
                         else if (msixEntryPhys != 0)
                         {
@@ -740,7 +795,16 @@ namespace Basalt.Kernel.Arch.X86_64
                 for (uint u = 0; u < ActiveUnitCount; u++)
                 {
                     HardwareIommuUnitState* unit = GetUnitPtr(u);
-                    if (unit->Active == 0 || IommuDomainStore.BackendKind != IommuBackendKind.IntelVtd)
+                    if (unit->Active == 0)
+                    {
+                        continue;
+                    }
+                    if (IommuDomainStore.BackendKind == IommuBackendKind.AmdVi)
+                    {
+                        AmdViHardware.DrainEventLogFaultsLocked(unit);
+                        continue;
+                    }
+                    if (IommuDomainStore.BackendKind != IommuBackendKind.IntelVtd)
                     {
                         continue;
                     }
@@ -778,24 +842,7 @@ namespace Basalt.Kernel.Arch.X86_64
                             PciConfig.SetCommandFlags(ecamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
                         }
                         bool faultFlushOk = WriteVtdContextEntryAndFlushLocked(unit, sid, domainId: 0, slptRootPhys: 0, agawCode: 0, present: false);
-
-                        if (_faultCount < MaxPendingFaults)
-                        {
-                            PendingIommuFault* dst = GetPendingFaultPtr(_faultTail);
-                            dst->Segment = unit->Segment;
-                            dst->SourceBdf = sid;
-                            dst->FaultReason = reason;
-                            dst->IsRead = isRead;
-                            dst->FlushTimedOut = faultFlushOk ? (byte)0 : (byte)1;
-                            dst->Pad = 0;
-                            dst->FaultIova = faultIova;
-                            _faultTail = (_faultTail + 1u) & (MaxPendingFaults - 1u);
-                            _faultCount++;
-                            fixed (uint* hp = &HasPendingFaults)
-                            {
-                                CpuNative.VolatileWriteU32(hp, 1u);
-                            }
-                        }
+                        RecordPendingFaultLocked(unit->Segment, sid, reason, isRead, faultFlushOk, faultIova);
                     }
 
                     KernelPlatform.WriteMmioU32(mmio + VtdRegFsts, 0x7Du);
@@ -1151,6 +1198,77 @@ namespace Basalt.Kernel.Arch.X86_64
             return EnqueueTwoVtdQiDescriptorsAndWait(unit, iecLow, 0UL);
         }
 
+        /// <summary>Appends one hardware IOMMU fault notification into the ISR-to-scheduler ring while holding <see cref="IommuHwLock"/>.</summary>
+        /// <param name="segment">PCI segment group of the faulting requester.</param>
+        /// <param name="sid">16-bit PCI Bus/Device/Function requester identifier.</param>
+        /// <param name="reason">VT-d fault reason or AMD-Vi event code.</param>
+        /// <param name="isRead">Non-zero when the faulting DMA was a read.</param>
+        /// <param name="flushOk">True when hardware context/DTE and IOTLB invalidation completed synchronously.</param>
+        /// <param name="faultIova">Page-aligned faulting IOVA.</param>
+        internal static void RecordPendingFaultLocked(
+            ushort segment,
+            ushort sid,
+            byte reason,
+            byte isRead,
+            bool flushOk,
+            ulong faultIova)
+        {
+            if (_faultCount < MaxPendingFaults)
+            {
+                PendingIommuFault* dst = GetPendingFaultPtr(_faultTail);
+                dst->Segment = segment;
+                dst->SourceBdf = sid;
+                dst->FaultReason = reason;
+                dst->IsRead = isRead;
+                dst->FlushTimedOut = flushOk ? (byte)0 : (byte)1;
+                dst->Pad = 0;
+                dst->FaultIova = faultIova;
+                _faultTail = (_faultTail + 1u) & (MaxPendingFaults - 1u);
+                _faultCount++;
+                fixed (uint* hp = &HasPendingFaults)
+                {
+                    CpuNative.VolatileWriteU32(hp, 1u);
+                }
+            }
+        }
+
+        /// <summary>Removes queued software fault notifications matching <paramref name="segment"/> and <paramref name="bdf"/> under <see cref="IommuHwLock"/>.</summary>
+        /// <param name="segment">PCI segment group number.</param>
+        /// <param name="bdf">16-bit PCI Bus/Device/Function requester identifier.</param>
+        private static void ClearPendingFaultsForBdfLocked(ushort segment, ushort bdf)
+        {
+            if (_faultCount == 0u)
+            {
+                return;
+            }
+            PendingIommuFault* kept = stackalloc PendingIommuFault[MaxPendingFaults];
+            uint keptCount = 0u;
+            for (uint i = 0; i < _faultCount; i++)
+            {
+                uint idx = (_faultHead + i) & (MaxPendingFaults - 1u);
+                PendingIommuFault* cur = GetPendingFaultPtr(idx);
+                if (cur->Segment == segment && cur->SourceBdf == bdf)
+                {
+                    continue;
+                }
+                kept[keptCount++] = *cur;
+            }
+            for (uint i = 0; i < keptCount; i++)
+            {
+                *GetPendingFaultPtr(i) = kept[i];
+            }
+            _faultHead = 0u;
+            _faultTail = keptCount & (MaxPendingFaults - 1u);
+            _faultCount = keptCount;
+            if (_faultCount == 0u)
+            {
+                fixed (uint* hp = &HasPendingFaults)
+                {
+                    CpuNative.VolatileWriteU32(hp, 0u);
+                }
+            }
+        }
+
         /// <summary>Clears residual hardware VT-d fault records and queued software fault notifications for <paramref name="bdf"/> during domain teardown.</summary>
         /// <param name="unit">Target VT-d hardware unit.</param>
         /// <param name="bdf">16-bit PCI Bus/Device/Function requester identifier being torn down.</param>
@@ -1176,35 +1294,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 }
             }
 
-            if (_faultCount > 0u)
-            {
-                PendingIommuFault* kept = stackalloc PendingIommuFault[MaxPendingFaults];
-                uint keptCount = 0u;
-                for (uint i = 0; i < _faultCount; i++)
-                {
-                    uint idx = (_faultHead + i) & (MaxPendingFaults - 1u);
-                    PendingIommuFault* cur = GetPendingFaultPtr(idx);
-                    if (cur->Segment == unit->Segment && cur->SourceBdf == bdf)
-                    {
-                        continue;
-                    }
-                    kept[keptCount++] = *cur;
-                }
-                for (uint i = 0; i < keptCount; i++)
-                {
-                    *GetPendingFaultPtr(i) = kept[i];
-                }
-                _faultHead = 0u;
-                _faultTail = keptCount & (MaxPendingFaults - 1u);
-                _faultCount = keptCount;
-                if (_faultCount == 0u)
-                {
-                    fixed (uint* hp = &HasPendingFaults)
-                    {
-                        CpuNative.VolatileWriteU32(hp, 0u);
-                    }
-                }
-            }
+            ClearPendingFaultsForBdfLocked(unit->Segment, bdf);
         }
 
         /// <summary>Clears any pre-existing firmware fault status or fault recording entries before unmasking fault interrupts.</summary>

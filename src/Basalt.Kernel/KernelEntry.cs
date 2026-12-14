@@ -323,7 +323,7 @@ namespace Basalt.Kernel
                 Telemetry.FieldDec("timer_irqs", bootIdleIrqs);
                 Telemetry.End();
 
-                ulong* handoffRes = stackalloc ulong[32];
+                ulong* handoffRes = stackalloc ulong[36];
                 bool handoffOk = RootBootHandoff.RunAutonomousSupervisor(
                     RootBootHandoff.RoleBootSelfCheck,
                     targetRounds: 1UL,
@@ -331,7 +331,7 @@ namespace Basalt.Kernel
                     bootSmoke: config.BootSmoke,
                     timeoutSeconds: 30UL,
                     handoffRes,
-                    outResultCount: 32);
+                    outResultCount: 36);
                 Telemetry.Begin("boot", "root_handoff", handoffOk ? "pass" : "fail");
                 Telemetry.FieldDec("tsc_hz", handoffRes[1]);
                 Telemetry.FieldDec("child_ipc", handoffRes[2]);
@@ -361,6 +361,10 @@ namespace Basalt.Kernel
                 Telemetry.FieldDec("usb_xhci", handoffRes[29]);
                 Telemetry.FieldDec("net_ipv4", handoffRes[30]);
                 Telemetry.FieldHex("io_digest", handoffRes[31]);
+                Telemetry.FieldDec("dyn_elf_cpp", handoffRes[32]);
+                Telemetry.FieldDec("win64_dx12", handoffRes[33]);
+                Telemetry.FieldDec("vendor_gpu", handoffRes[34]);
+                Telemetry.FieldHex("dx12_frame_hash", handoffRes[35]);
                 Telemetry.End();
                 if (!handoffOk)
                 {
@@ -396,6 +400,12 @@ namespace Basalt.Kernel
                     SerialCom1.WriteHex(handoffRes[29]);
                     SerialCom1.Write(" net=");
                     SerialCom1.WriteHex(handoffRes[30]);
+                    SerialCom1.Write(" cpp=");
+                    SerialCom1.WriteHex(handoffRes[32]);
+                    SerialCom1.Write(" dx12=");
+                    SerialCom1.WriteHex(handoffRes[33]);
+                    SerialCom1.Write(" vgpu=");
+                    SerialCom1.WriteHex(handoffRes[34]);
                     SerialCom1.WriteLine(")");
                     GopConsole.FillBanner(0x00CC2222u, 32);
                     CpuNative.QemuExit(0x21);

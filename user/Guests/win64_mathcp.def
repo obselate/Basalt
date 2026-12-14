@@ -1,0 +1,6 @@
+LIBRARY MATHCP.DLL
+EXPORTS
+    MathGetInitOrder @1
+    MathScaleValue @2
+    MathRecordDetach @3
+    MathGetDetachCount @4

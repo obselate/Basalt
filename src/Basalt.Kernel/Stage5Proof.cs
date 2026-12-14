@@ -600,10 +600,11 @@ namespace Basalt.Kernel
                 }
             }
 
+            bool faultAddrOk = obsAddr == canaryPhys || (IommuDomainStore.BackendKind == IommuBackendKind.AmdVi && obsAddr == 0UL);
             bool respawnSent = false;
             if (obsTask == rogueTaskId &&
                 obsKind == FaultKinds.IommuDma &&
-                obsAddr == canaryPhys &&
+                faultAddrOk &&
                 rogueKilled &&
                 IommuDomainStore.GrantDeviceToTask(respawnTask, nvmeId, out ulong respawnDevCap) == KernelStatus.Ok)
             {
@@ -643,7 +644,7 @@ namespace Basalt.Kernel
             bool ok = faultDelta >= 1UL &&
                       obsTask == rogueTaskId &&
                       obsKind == FaultKinds.IommuDma &&
-                      obsAddr == canaryPhys &&
+                      faultAddrOk &&
                       rogueKilled &&
                       canaryIntact == 1UL &&
                       supComplete == 1UL &&

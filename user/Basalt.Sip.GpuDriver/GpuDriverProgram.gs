@@ -75,6 +75,12 @@ public shared class GpuDriverProgram {
         let gopByteLen = SipAbi.ReadU64(CtrlRingVaddr + 0x20UL)
         let gopDims = SipAbi.ReadU64(CtrlRingVaddr + 0x28UL)
         let gopFmtStride = SipAbi.ReadU64(CtrlRingVaddr + 0x30UL)
+        let hasVendorDevCap = SipAbi.ReadU64(CtrlRingVaddr + 0x38UL)
+        let vendorIdsAndMsix = SipAbi.ReadU64(CtrlRingVaddr + 0x40UL)
+        let vendorMmioBar = SipAbi.ReadU64(CtrlRingVaddr + 0x48UL)
+        let vendorVramBar = SipAbi.ReadU64(CtrlRingVaddr + 0x50UL)
+        let vendorBar0Phys = SipAbi.ReadU64(CtrlRingVaddr + 0x58UL)
+        let gopPhysBase = SipAbi.ReadU64(CtrlRingVaddr + 0x60UL)
         let gopWidth = uint32(gopDims & 0xFFFFFFFFUL)
         let gopHeight = uint32(gopDims >> 32)
         let gopStride = uint32(gopFmtStride & 0xFFFFFFFFUL)
@@ -88,11 +94,25 @@ public shared class GpuDriverProgram {
             }
         }
 
+        var vendorDevCap uint64 = 0UL
+        if hasVendorDevCap != 0UL {
+            if !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out vendorDevCap) {
+                if devCap != 0UL {
+                    let _ = SipAbi.CapRevoke(devCap, 0UL)
+                }
+                SignalFailureAndCleanup(ctrlEp, ctrlRingVmo, 0UL, 0xDEAD3C05UL)
+                return
+            }
+        }
+
         var gopVmo uint64 = 0UL
         if gopByteLen > 0UL {
             if !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out gopVmo) {
                 if devCap != 0UL {
                     let _ = SipAbi.CapRevoke(devCap, 0UL)
+                }
+                if vendorDevCap != 0UL {
+                    let _ = SipAbi.CapRevoke(vendorDevCap, 0UL)
                 }
                 SignalFailureAndCleanup(ctrlEp, ctrlRingVmo, 0UL, 0xDEAD3C02UL)
                 return
@@ -108,6 +128,9 @@ public shared class GpuDriverProgram {
             if devCap != 0UL {
                 let _ = SipAbi.CapRevoke(devCap, 0UL)
             }
+            if vendorDevCap != 0UL {
+                let _ = SipAbi.CapRevoke(vendorDevCap, 0UL)
+            }
             if gopVmo != 0UL {
                 let _ = SipAbi.CapRevoke(gopVmo, 1UL)
             }
@@ -115,12 +138,39 @@ public shared class GpuDriverProgram {
             return
         }
 
-        if !VirtioGpuDevice.Initialize(devCap, gopVmo, gopByteLen, gopWidth, gopHeight, gopStride, gopFormat) {
+        if vendorDevCap != 0UL {
+            if !VendorPcieGpuDevice.Initialize(
+                vendorDevCap,
+                vendorIdsAndMsix,
+                vendorMmioBar,
+                vendorVramBar,
+                vendorBar0Phys,
+                gopPhysBase
+            ) {
+                let vErr = if VendorPcieGpuDevice.LastInitError != 0UL {
+                    VendorPcieGpuDevice.LastInitError
+                } else {
+                    0xDEAD3C60UL
+                }
+                if devCap != 0UL {
+                    let _ = SipAbi.CapRevoke(devCap, 0UL)
+                }
+                if gopVmo != 0UL {
+                    let _ = SipAbi.CapRevoke(gopVmo, 1UL)
+                }
+                SignalFailureAndCleanup(ctrlEp, ctrlRingVmo, waitVmo, vErr)
+                return
+            }
+        }
+
+        let virtioOk = VirtioGpuDevice.Initialize(devCap, gopVmo, gopByteLen, gopWidth, gopHeight, gopStride, gopFormat)
+        if !virtioOk && !VendorPcieGpuDevice.IsActive {
             let errCode = if VirtioGpuDevice.LastInitError != 0UL {
                 VirtioGpuDevice.LastInitError
             } else {
                 0xDEAD3C04UL
             }
+            VendorPcieGpuDevice.ShutdownHardware()
             SignalFailureAndCleanup(ctrlEp, ctrlRingVmo, waitVmo, errCode)
             return
         }
@@ -173,6 +223,7 @@ public shared class GpuDriverProgram {
                     CloseAllClients()
                     VulkanCommandProcessor.UnregisterAllForSession(-1)
                     CloseAllTimelines(-1)
+                    VendorPcieGpuDevice.ShutdownHardware()
                     VirtioGpuDevice.ShutdownHardware()
                     let _ = SipServiceProtocol.PushResponseAndSignal(
                         ctrlEp,
@@ -250,6 +301,7 @@ public shared class GpuDriverProgram {
         CloseAllClients()
         VulkanCommandProcessor.UnregisterAllForSession(-1)
         CloseAllTimelines(-1)
+        VendorPcieGpuDevice.ShutdownHardware()
         VirtioGpuDevice.ShutdownHardware()
         let _ = SipAbi.VmoUnmap(0UL, waitVmo, WaitArrayVaddr, 0UL, 4096UL)
         let _ = SipAbi.CapRevoke(waitVmo, 1UL)
@@ -356,10 +408,30 @@ public shared class GpuDriverProgram {
             var r3 uint64 = 0UL
 
             if op == VulkanCapsuleProtocol.VkOpQueryPhysicalDevice {
-                r0 = (uint64(VirtioGpuDevice.DeviceId) << 16) | uint64(VirtioGpuDevice.VendorId)
-                r1 = (uint64(VirtioGpuDevice.NegotiatedFeaturesWord1) << 32) | uint64(VirtioGpuDevice.BackendKind)
-                r2 = (uint64(VirtioGpuDevice.DisplayHeight) << 32) | uint64(VirtioGpuDevice.DisplayWidth)
-                r3 = (VirtioGpuDevice.MsixIrqCount << 32) | (VirtioGpuDevice.DmaCmdCount & 0xFFFFFFFFUL)
+                if VirtioGpuDevice.BackendKind != VulkanCapsuleProtocol.GpuBackendVirtioVtd &&
+                    VendorPcieGpuDevice
+                    .IsActive {
+                    r0 = (uint64(VendorPcieGpuDevice.DeviceId) << 16) | uint64(VendorPcieGpuDevice.VendorId)
+                    r1 = uint64(VulkanCapsuleProtocol.GpuBackendVendorPcie)
+                    r2 = (uint64(VirtioGpuDevice.DisplayHeight) << 32) | uint64(VirtioGpuDevice.DisplayWidth)
+                    r3 = VendorPcieGpuDevice.HwBlitCount
+                } else {
+                    r0 = (uint64(VirtioGpuDevice.DeviceId) << 16) | uint64(VirtioGpuDevice.VendorId)
+                    r1 = (uint64(VirtioGpuDevice.NegotiatedFeaturesWord1) << 32) | uint64(VirtioGpuDevice.BackendKind)
+                    r2 = (uint64(VirtioGpuDevice.DisplayHeight) << 32) | uint64(VirtioGpuDevice.DisplayWidth)
+                    r3 = (VirtioGpuDevice.MsixIrqCount << 32) | (VirtioGpuDevice.DmaCmdCount & 0xFFFFFFFFUL)
+                }
+            } else if op == VulkanCapsuleProtocol.VkOpQueryVendorGpu {
+                if !VendorPcieGpuDevice.IsActive {
+                    status = SipServiceProtocol.RpcErrNotFound
+                } else {
+                    r0 = (uint64(VendorPcieGpuDevice.DeviceId) << 16) | uint64(VendorPcieGpuDevice.VendorId)
+                    r1 = (VendorPcieGpuDevice.MmioMappedBytes << 32) | (
+                        VendorPcieGpuDevice.VramMappedBytes & 0xFFFFFFFFUL
+                    )
+                    r2 = VendorPcieGpuDevice.HwBlitCount
+                    r3 = VendorPcieGpuDevice.LastVramScanoutHash
+                }
             } else if op == VulkanCapsuleProtocol.VkOpRegisterImageVmo {
                 var imgVmo uint64 = 0UL
                 if !SipServiceProtocol.RecvHandleBlocking(ep, out imgVmo) {
@@ -650,6 +722,16 @@ public shared class GpuDriverProgram {
         if VirtioGpuDevice.BackendKind == VulkanCapsuleProtocol.GpuBackendVirtioVtd && !forceGopOnly {
             let resId = VulkanCommandProcessor.VirtioResId[imgSlot]
             if !VirtioGpuDevice.PresentVirtio2D(resId, imgW, imgH, stride, dx, dy, dw, dh) {
+                return SipServiceProtocol.RpcErrIo
+            }
+            if VendorPcieGpuDevice.IsActive {
+                let _ = VendorPcieGpuDevice.PresentFrame(srcVaddr, imgW, imgH, stride)
+            }
+            if mirrorGop {
+                let _ = VirtioGpuDevice.BlitToGopWc(srcVaddr, stride, dx, dy, dw, dh)
+            }
+        } else if VendorPcieGpuDevice.IsActive && !forceGopOnly {
+            if !VendorPcieGpuDevice.PresentFrame(srcVaddr, imgW, imgH, stride) {
                 return SipServiceProtocol.RpcErrIo
             }
             if mirrorGop {

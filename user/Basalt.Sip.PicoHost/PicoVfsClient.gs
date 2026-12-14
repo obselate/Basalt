@@ -5,7 +5,7 @@ import Basalt.Sip.Common
 /// Capability-scoped BasaltFS v1 client inside Basalt.Sip.PicoHost enforcing chroot containment, zero-copy RO reads, writable file persistence, unlink, and directory enumeration.
 public shared class PicoVfsClient {
     /// Maximum concurrently open foreign file descriptors or Win32 file handles.
-    public const MaxOpenFiles int32 = 8
+    public const MaxOpenFiles int32 = 16
 
     /// Virtual base address for the pre-brokered 4 KiB FS.ROOT session ring.
     private const FsRingBase uint64 = 0x0000007002000000UL
@@ -13,7 +13,7 @@ public shared class PicoVfsClient {
     /// Virtual base address for the 4 KiB directory-listing scratch VMO.
     private const DirScratchBase uint64 = 0x0000007002010000UL
 
-    /// Virtual base address for mapped open file VMOs (4 MiB stride per slot across 0x70_0400_0000..0x70_0600_0000).
+    /// Virtual base address for mapped open file VMOs (4 MiB stride per slot across 0x70_0400_0000..0x70_0800_0000).
     private const OpenFileMapBase uint64 = 0x0000007004000000UL
 
     /// Stride in bytes reserved per open file mapping slot (4 MiB).
@@ -65,31 +65,31 @@ public shared class PicoVfsClient {
     private var _rngState uint64 = 0x9E3779B97F4A7C15UL
 
     /// Per-slot descriptor kinds (FdKind*).
-    private var _fdKind[]uint32 = [8]uint32{}
+    private var _fdKind[]uint32 = [16]uint32{}
 
     /// Per-slot VMO handles backing open files.
-    private var _fdVmo[]uint64 = [8]uint64{}
+    private var _fdVmo[]uint64 = [16]uint64{}
 
     /// Per-slot exact valid file byte lengths.
-    private var _fdByteLen[]uint64 = [8]uint64{}
+    private var _fdByteLen[]uint64 = [16]uint64{}
 
     /// Per-slot mapped VMO capacity byte lengths.
-    private var _fdMapBytes[]uint64 = [8]uint64{}
+    private var _fdMapBytes[]uint64 = [16]uint64{}
 
     /// Per-slot current read, write, or directory entry cursor offsets.
-    private var _fdCursor[]uint64 = [8]uint64{}
+    private var _fdCursor[]uint64 = [16]uint64{}
 
     /// Per-slot BasaltFS v1 inode identifiers.
-    private var _fdInode[]uint64 = [8]uint64{}
+    private var _fdInode[]uint64 = [16]uint64{}
 
     /// Per-slot dirty flags indicating uncommitted writable file mutations.
-    private var _fdDirty[]uint32 = [8]uint32{}
+    private var _fdDirty[]uint32 = [16]uint32{}
 
     /// Per-slot inline ASCII filename chunk 0 for writable file commits.
-    private var _fdName0[]uint64 = [8]uint64{}
+    private var _fdName0[]uint64 = [16]uint64{}
 
     /// Per-slot inline ASCII filename chunk 1 for writable file commits.
-    private var _fdName1[]uint64 = [8]uint64{}
+    private var _fdName1[]uint64 = [16]uint64{}
 
     /// Initializes the capability-scoped VFS client with pre-brokered FS.ROOT handles and root inode.
     /// @param fsEp Pre-brokered FS.ROOT session endpoint handle.
@@ -1181,7 +1181,10 @@ public shared class PicoVfsClient {
         }
 
         var pos uint64 = 0UL
-        if b0 == 0x2EU && (b1 == 0x2FU || b1 == 0x5CU) {
+        let libPrefixLen = MatchScopedLibPrefix(pathAddr)
+        if libPrefixLen > 0UL {
+            pos = libPrefixLen
+        } else if b0 == 0x2EU && (b1 == 0x2FU || b1 == 0x5CU) {
             pos = 2UL
         } else if b0 == 0x2FU || b0 == 0x5CU {
             pos = 1UL
@@ -1253,7 +1256,27 @@ public shared class PicoVfsClient {
             SipAbi.ReadU8(p + off + 6UL) == 0U
     }
 
-    /// Checks whether <paramref name="p"/> begins with /proc/, /sys/, /etc/, /usr/, or /lib.
+    /// Returns the byte length of a leading "/lib/" (5) or "/lib64/" (7) prefix when followed by a non-empty leaf name, or 0 otherwise.
+    /// @param p Guest ASCII string pointer.
+    /// @returns 5 for "/lib/<name>", 7 for "/lib64/<name>", or 0 if not a scoped library prefix.
+    private func MatchScopedLibPrefix(p uint64) uint64 {
+        if SipAbi.ReadU8(p + 0UL) != 0x2FU || SipAbi.ReadU8(p + 1UL) != 0x6CU || SipAbi.ReadU8(p + 2UL) != 0x69U ||
+            SipAbi.ReadU8(p + 3UL) != 0x62U {
+            return 0UL
+        }
+        let b4 = SipAbi.ReadU8(p + 4UL)
+        if b4 == 0x2FU && SipAbi.ReadU8(p + 5UL) != 0U {
+            return 5UL
+        }
+        if b4 == 0x36U && SipAbi.ReadU8(p + 5UL) == 0x34U && SipAbi.ReadU8(p + 6UL) == 0x2FU && SipAbi.ReadU8(
+            p + 7UL
+        ) != 0U {
+            return 7UL
+        }
+        return 0UL
+    }
+
+    /// Checks whether <paramref name="p"/> begins with /proc/, /sys/, /etc/, /usr/, or bare /lib without a scoped leaf.
     /// @param p Guest ASCII string pointer.
     /// @returns True when the path targets a non-existent host system prefix.
     private func IsVirtualSystemPrefix(p uint64) bool {
@@ -1277,7 +1300,7 @@ public shared class PicoVfsClient {
         if b1 == 0x75U && b2 == 0x73U && b3 == 0x72U && b4 == 0x2FU {
             return true
         }
-        if b1 == 0x6CU && b2 == 0x69U && b3 == 0x62U {
+        if b1 == 0x6CU && b2 == 0x69U && b3 == 0x62U && MatchScopedLibPrefix(p) == 0UL {
             return true
         }
         return false

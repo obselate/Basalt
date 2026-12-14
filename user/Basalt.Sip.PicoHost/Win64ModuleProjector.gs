@@ -3,7 +3,7 @@ package Basalt.Sip.PicoHost
 import Basalt.Sip.Common
 import System.Runtime.InteropServices
 
-/// Projects 5 read-only PE32+ boundary DLLs (ntdll, kernelbase, user32, vulkan-1, ucrtbase), loads relocated user-mode PE32+ DLLs from BasaltFS v1 into PEB->Ldr, and exports Win64 APIs.
+/// Projects 7 read-only PE32+ boundary DLLs (ntdll, kernelbase, user32, vulkan-1, ucrtbase, dxgi, d3d12), loads relocated user-mode PE32+ DLL dependency graphs from BasaltFS v1 into PEB->Ldr, and exports Win64 APIs.
 public shared class Win64ModuleProjector {
     /// Virtual base address of the projected read-only ntdll.dll PE32+ image.
     public const NtdllBase uint64 = 0x0000006FFF000000UL
@@ -20,8 +20,17 @@ public shared class Win64ModuleProjector {
     /// Virtual base address of the projected read-only ucrtbase.dll PE32+ image.
     public const UcrtbaseBase uint64 = 0x0000006FFF040000UL
 
-    /// Virtual base address of the 4 KiB page storing PEB_LDR_DATA, LDR_DATA_TABLE_ENTRY nodes, and ASCII command line.
-    public const LdrDataBase uint64 = 0x00000060000FF000UL
+    /// Virtual base address of the projected read-only dxgi.dll PE32+ image.
+    public const DxgiBase uint64 = 0x0000006FFF050000UL
+
+    /// Virtual base address of the projected read-only d3d12.dll PE32+ image.
+    public const D3d12Base uint64 = 0x0000006FFF060000UL
+
+    /// Virtual base address of the 8 KiB page pair storing PEB_LDR_DATA, up to 20 LDR_DATA_TABLE_ENTRY nodes, scratch strings, and ASCII command line.
+    public const LdrDataBase uint64 = 0x00000060000FE000UL
+
+    /// Total byte size of the mapped PEB_LDR_DATA region (8 KiB).
+    private const LdrDataBytes uint64 = 8192UL
 
     /// Base virtual address aperture for dynamically loaded and relocated user-mode PE32+ DLLs (16 MiB stride per DLL).
     private const UserDllLoadBase uint64 = 0x0000000200000000UL
@@ -30,7 +39,7 @@ public shared class Win64ModuleProjector {
     private const UserDllStride uint64 = 0x01000000UL
 
     /// Maximum number of dynamically loaded user-mode PE32+ DLLs per Pico-process.
-    private const MaxUserDlls int32 = 4
+    private const MaxUserDlls int32 = 12
 
     /// Synthetic Win32 file handle base (0x100 + VFS slot).
     private const WinFileHandleBase uint64 = 0x100UL
@@ -50,50 +59,65 @@ public shared class Win64ModuleProjector {
     /// Guest executable ImageBase returned by GetModuleHandleA(null).
     public var GuestImageBase uint64 = 0UL
 
-    /// True once all five projected PE32+ boundary DLLs and PEB_LDR_DATA are mapped.
+    /// True once all seven projected PE32+ boundary DLLs and PEB_LDR_DATA are mapped.
     public var IsInitialized bool = false
 
-    /// Root VMO handles for the 5 projected read-only PE32+ boundary DLLs.
-    private var _dllVmos[]uint64 = [5]uint64{}
+    /// Root VMO handles for the 7 projected read-only PE32+ boundary DLLs.
+    private var _dllVmos[]uint64 = [7]uint64{}
 
-    /// Root VMO handle for the PEB_LDR_DATA page.
+    /// Root VMO handle for the PEB_LDR_DATA 8 KiB region.
     private var _ldrVmo uint64 = 0UL
 
-    /// Current total number of LDR_DATA_TABLE_ENTRY nodes linked in PEB_LDR_DATA (4 baseline projected + ucrtbase on demand + loaded user DLLs).
+    /// Current total number of LDR_DATA_TABLE_ENTRY nodes linked in PEB_LDR_DATA.
     private var _ldrNodeCount int32 = 0
 
-    /// True once ucrtbase.dll has been linked into PEB_LDR_DATA on first import or LoadLibraryA.
+    /// True once ucrtbase.dll has been linked into PEB_LDR_DATA on first import or LoadLibrary.
     private var _ucrtLinkedInLdr bool = false
 
+    /// True once dxgi.dll has been linked into PEB_LDR_DATA on first import or LoadLibrary.
+    private var _dxgiLinkedInLdr bool = false
+
+    /// True once d3d12.dll has been linked into PEB_LDR_DATA on first import or LoadLibrary.
+    private var _d3d12LinkedInLdr bool = false
+
     /// Mapped base virtual addresses of dynamically loaded user-mode PE32+ DLLs.
-    private var _userDllBase[]uint64 = [4]uint64{}
+    private var _userDllBase[]uint64 = [12]uint64{}
 
     /// SizeOfImage values of dynamically loaded user-mode PE32+ DLLs.
-    private var _userDllSize[]uint64 = [4]uint64{}
+    private var _userDllSize[]uint64 = [12]uint64{}
 
     /// Entry point addresses (DllMain) of dynamically loaded user-mode PE32+ DLLs.
-    private var _userDllEntry[]uint64 = [4]uint64{}
+    private var _userDllEntry[]uint64 = [12]uint64{}
 
     /// Flags recording whether DllMain(DLL_PROCESS_ATTACH) has already executed (1=done, 0=pending).
-    private var _userDllAttached[]uint32 = [4]uint32{}
+    private var _userDllAttached[]uint32 = [12]uint32{}
+
+    /// Reference counts for dynamically loaded user-mode DLL slots (decremented by FreeLibrary).
+    private var _userDllRefCount[]uint32 = [12]uint32{}
 
     /// Packed lowercase ASCII name chunk 0 for each dynamically loaded user-mode DLL.
-    private var _userDllName0[]uint64 = [4]uint64{}
+    private var _userDllName0[]uint64 = [12]uint64{}
 
     /// Packed lowercase ASCII name chunk 1 for each dynamically loaded user-mode DLL.
-    private var _userDllName1[]uint64 = [4]uint64{}
+    private var _userDllName1[]uint64 = [12]uint64{}
 
-    /// Returns the address of PicoWinExportTable in .rdata containing all 74 Win64 export pointers.
+    /// Post-order topological initialization queue recording user DLL slot indices (dependencies before dependents).
+    private var _userDllInitOrder[]int32 = [12]int32{}
+
+    /// Count of recorded entries in _userDllInitOrder.
+    private var _userDllInitCount int32 = 0
+
+    /// Returns the address of PicoWinExportTable in .rdata containing all 85 Win64 export pointers.
     /// @returns Virtual base address of PicoWinExportTable.
     @DllImport("sip_abi", EntryPoint: "PicoGetWinExportTableAddr")
     public func GetWinExportTableAddr() uint64;
 
-    /// Returns the address of PicoWinExportNameTable in .rdata containing all 74 ASCII export name pointers.
+    /// Returns the address of PicoWinExportNameTable in .rdata containing all 85 ASCII export name pointers.
     /// @returns Virtual base address of PicoWinExportNameTable.
     @DllImport("sip_abi", EntryPoint: "PicoGetWinExportNameTableAddr")
     public func GetWinExportNameTableAddr() uint64;
 
-    /// Returns the address of PicoWinDllNameTable in .rdata containing the 6 ASCII projected DLL name pointers.
+    /// Returns the address of PicoWinDllNameTable in .rdata containing the 8 ASCII projected DLL name pointers.
     /// @returns Virtual base address of PicoWinDllNameTable.
     @DllImport("sip_abi", EntryPoint: "PicoGetWinDllNameTableAddr")
     public func GetWinDllNameTableAddr() uint64;
@@ -112,22 +136,27 @@ public shared class Win64ModuleProjector {
     @DllImport("sip_abi", EntryPoint: "PicoCallWinDllMain")
     public func CallWinDllMain(entryRip uint64, guestRsp uint64, tfVaddr uint64, hinstDll uint64) uint64;
 
-    /// Directly invokes a user-mode DLL DllMain(hinst, DLL_PROCESS_ATTACH, 0) when already executing inside guest context (LoadLibraryA).
+    /// Directly invokes a user-mode DLL DllMain(hinst, reason, 0) when already executing inside guest context.
     /// @param entryRip Relocated DllMain entry instruction pointer.
     /// @param hinstDll Relocated DLL base address passed in RCX.
+    /// @param reason DLL_PROCESS_ATTACH (1) or DLL_PROCESS_DETACH (0) passed in EDX.
     /// @returns BOOL return value from DllMain.
-    @DllImport("sip_abi", EntryPoint: "PicoInvokeWinDllMainDirect")
-    public func InvokeWinDllMainDirect(entryRip uint64, hinstDll uint64) uint32;
+    @DllImport("sip_abi", EntryPoint: "PicoInvokeWinDllMainReason")
+    public func InvokeWinDllMainReason(entryRip uint64, hinstDll uint64, reason uint32) uint32;
 
-    /// Projects all five read-only PE32+ boundary DLLs and builds the linked PEB_LDR_DATA list at LdrDataBase.
-    /// @returns True when all five projected DLLs and the loader list mapped cleanly.
+    /// Projects all seven read-only PE32+ boundary DLLs and builds the linked PEB_LDR_DATA list at LdrDataBase.
+    /// @returns True when all seven projected DLLs and the loader list mapped cleanly.
     public func InitializeProjectedDlls() bool {
         IsInitialized = false
         Win64CrtRuntime.Reset()
+        Win64Dx12Bridge.Reset()
         _ldrNodeCount = 0
         _ucrtLinkedInLdr = false
+        _dxgiLinkedInLdr = false
+        _d3d12LinkedInLdr = false
+        _userDllInitCount = 0
         var i int32 = 0
-        while i < 5 {
+        while i < 7 {
             _dllVmos[i] = 0UL
             i = i + 1
         }
@@ -137,8 +166,10 @@ public shared class Win64ModuleProjector {
             _userDllSize[i] = 0UL
             _userDllEntry[i] = 0UL
             _userDllAttached[i] = 0U
+            _userDllRefCount[i] = 0U
             _userDllName0[i] = 0UL
             _userDllName1[i] = 0UL
+            _userDllInitOrder[i] = -1
             i = i + 1
         }
         _ldrVmo = 0UL
@@ -150,35 +181,41 @@ public shared class Win64ModuleProjector {
         if !BuildProjectedPeDll(0, NtdllBase, SipAbi.ReadU64(dllNames + 0UL), expTable, nameTable, 0, 3) {
             return false
         }
-        if !BuildProjectedPeDll(1, KernelbaseBase, SipAbi.ReadU64(dllNames + 8UL), expTable, nameTable, 3, 39) {
+        if !BuildProjectedPeDll(1, KernelbaseBase, SipAbi.ReadU64(dllNames + 8UL), expTable, nameTable, 3, 46) {
             return false
         }
-        if !BuildProjectedPeDll(2, User32Base, SipAbi.ReadU64(dllNames + 16UL), expTable, nameTable, 42, 2) {
+        if !BuildProjectedPeDll(2, User32Base, SipAbi.ReadU64(dllNames + 16UL), expTable, nameTable, 49, 2) {
             return false
         }
-        if !BuildProjectedPeDll(3, Vulkan1Base, SipAbi.ReadU64(dllNames + 24UL), expTable, nameTable, 44, 20) {
+        if !BuildProjectedPeDll(3, Vulkan1Base, SipAbi.ReadU64(dllNames + 24UL), expTable, nameTable, 51, 20) {
             return false
         }
-        if !BuildProjectedPeDll(4, UcrtbaseBase, SipAbi.ReadU64(dllNames + 32UL), expTable, nameTable, 64, 10) {
+        if !BuildProjectedPeDll(4, UcrtbaseBase, SipAbi.ReadU64(dllNames + 32UL), expTable, nameTable, 71, 10) {
+            return false
+        }
+        if !BuildProjectedPeDll(5, DxgiBase, SipAbi.ReadU64(dllNames + 48UL), expTable, nameTable, 81, 2) {
+            return false
+        }
+        if !BuildProjectedPeDll(6, D3d12Base, SipAbi.ReadU64(dllNames + 56UL), expTable, nameTable, 83, 2) {
             return false
         }
 
         var mapped uint64 = 0UL
-        if SipAbi.VmoCreate(4096UL, out _ldrVmo) != 0L || SipAbi.VmoMap(
+        if SipAbi.VmoCreate(LdrDataBytes, out _ldrVmo) != 0L || SipAbi.VmoMap(
             0UL,
             _ldrVmo,
             LdrDataBase,
             0UL,
-            4096UL,
+            LdrDataBytes,
             SipAbi.ProtReadWrite,
             out mapped
         ) != 0L {
             return false
         }
-        SipAbi.MemZero(LdrDataBase, 4096UL)
+        SipAbi.MemZero(LdrDataBase, LdrDataBytes)
         BuildPebLdrData()
-        SipAbi.WriteU64(LdrDataBase + 0xF00UL, 0x2E6E697763707061UL)
-        SipAbi.WriteU32(LdrDataBase + 0xF08UL, 0x00657865U)
+        SipAbi.WriteU64(LdrDataBase + 0x1F00UL, 0x2E6E697763707061UL)
+        SipAbi.WriteU32(LdrDataBase + 0x1F08UL, 0x00657865U)
         IsInitialized = true
         return true
     }
@@ -192,32 +229,38 @@ public shared class Win64ModuleProjector {
         SipAbi.WriteU64(pebAddr + 0x18UL, LdrDataBase)
     }
 
-    /// Runs pending DllMain(DLL_PROCESS_ATTACH) entry points for any user-mode DLLs loaded during EXE .idata resolution.
+    /// Runs pending DllMain(DLL_PROCESS_ATTACH) entry points in topological dependency order for user-mode DLLs loaded during EXE .idata resolution.
     /// @param mainTf Main thread PicoTrapFrame virtual base address (with TEB GS_BASE stored at +0xC8).
     /// @param mainGuestRsp Initial main thread guest stack pointer.
     public func RunPendingDllMains(mainTf uint64, mainGuestRsp uint64) void {
-        var i int32 = 0
-        while i < MaxUserDlls {
-            if _userDllBase[i] != 0UL && _userDllEntry[i] != 0UL && _userDllAttached[i] == 0U {
-                _userDllAttached[i] = 1U
+        var k int32 = 0
+        while k < _userDllInitCount {
+            let slot = _userDllInitOrder[k]
+            if slot >= 0 &&
+                slot < MaxUserDlls &&
+                _userDllBase[slot] != 0UL &&
+                _userDllEntry[slot] != 0UL &&
+                _userDllAttached[slot] == 0U {
+                _userDllAttached[slot] = 1U
                 let dllRsp = ((mainGuestRsp - 256UL) & 0xFFFFFFFFFFFFFFF0UL) - 8UL
                 SipAbi.WriteU64(dllRsp, PicoSyncTable.GetWinThreadExitThunkAddr())
-                let _ = CallWinDllMain(_userDllEntry[i], dllRsp, mainTf, _userDllBase[i])
+                let _ = CallWinDllMain(_userDllEntry[slot], dllRsp, mainTf, _userDllBase[slot])
             }
-            i = i + 1
+            k = k + 1
         }
     }
 
-    /// Unmaps and revokes all five projected read-only boundary DLL VMOs and the PEB_LDR_DATA page.
+    /// Unmaps and revokes all seven projected read-only boundary DLL VMOs, DirectX 12 COM state, and the PEB_LDR_DATA region.
     public func Shutdown() void {
+        Win64Dx12Bridge.Shutdown()
         if _ldrVmo != 0UL {
-            let _ = SipAbi.VmoUnmap(0UL, _ldrVmo, LdrDataBase, 0UL, 4096UL)
+            let _ = SipAbi.VmoUnmap(0UL, _ldrVmo, LdrDataBase, 0UL, LdrDataBytes)
             let _ = SipAbi.CapRevoke(_ldrVmo, 1UL)
             _ldrVmo = 0UL
         }
-        let bases = [5]uint64{NtdllBase, KernelbaseBase, User32Base, Vulkan1Base, UcrtbaseBase}
+        let bases = [7]uint64{NtdllBase, KernelbaseBase, User32Base, Vulkan1Base, UcrtbaseBase, DxgiBase, D3d12Base}
         var i int32 = 0
-        while i < 5 {
+        while i < 7 {
             if _dllVmos[i] != 0UL {
                 let _ = SipAbi.VmoUnmap(0UL, _dllVmos[i], bases[i], 0UL, 4096UL)
                 let _ = SipAbi.CapRevoke(_dllVmos[i], 1UL)
@@ -228,7 +271,7 @@ public shared class Win64ModuleProjector {
         IsInitialized = false
     }
 
-    /// Resolves a projected or already-loaded user-mode DLL base address by case-insensitive ASCII module name.
+    /// Resolves a projected or already-loaded user-mode DLL base address by case-insensitive ASCII module name (stripping optional directory prefixes).
     /// @param dllNamePtr Null-terminated ASCII module name pointer, or 0 for the guest executable.
     /// @returns Mapped PE32+ base address of the module, or 0 if not loaded.
     public func ResolveModuleBase(dllNamePtr uint64) uint64 {
@@ -238,27 +281,34 @@ public shared class Win64ModuleProjector {
         if dllNamePtr < 0x10000UL {
             return 0UL
         }
+        let leafPtr = StripDirectoryPrefixAscii(dllNamePtr)
         let dllNames = GetWinDllNameTableAddr()
-        if MatchAsciiIgnoreCasePtr(dllNamePtr, SipAbi.ReadU64(dllNames + 0UL)) {
+        if MatchAsciiIgnoreCasePtr(leafPtr, SipAbi.ReadU64(dllNames + 0UL)) {
             return NtdllBase
         }
-        if MatchAsciiIgnoreCasePtr(dllNamePtr, SipAbi.ReadU64(dllNames + 8UL)) ||
-            MatchAsciiIgnoreCasePtr(dllNamePtr, SipAbi.ReadU64(dllNames + 40UL)) {
+        if MatchAsciiIgnoreCasePtr(leafPtr, SipAbi.ReadU64(dllNames + 8UL)) ||
+            MatchAsciiIgnoreCasePtr(leafPtr, SipAbi.ReadU64(dllNames + 40UL)) {
             return KernelbaseBase
         }
-        if MatchAsciiIgnoreCasePtr(dllNamePtr, SipAbi.ReadU64(dllNames + 16UL)) {
+        if MatchAsciiIgnoreCasePtr(leafPtr, SipAbi.ReadU64(dllNames + 16UL)) {
             return User32Base
         }
-        if MatchAsciiIgnoreCasePtr(dllNamePtr, SipAbi.ReadU64(dllNames + 24UL)) {
+        if MatchAsciiIgnoreCasePtr(leafPtr, SipAbi.ReadU64(dllNames + 24UL)) {
             return Vulkan1Base
         }
-        if MatchAsciiIgnoreCasePtr(dllNamePtr, SipAbi.ReadU64(dllNames + 32UL)) {
+        if MatchAsciiIgnoreCasePtr(leafPtr, SipAbi.ReadU64(dllNames + 32UL)) {
             return UcrtbaseBase
+        }
+        if MatchAsciiIgnoreCasePtr(leafPtr, SipAbi.ReadU64(dllNames + 48UL)) {
+            return DxgiBase
+        }
+        if MatchAsciiIgnoreCasePtr(leafPtr, SipAbi.ReadU64(dllNames + 56UL)) {
+            return D3d12Base
         }
 
         var n0 uint64 = 0UL
         var n1 uint64 = 0UL
-        PackLowercaseModuleName(dllNamePtr, out n0, out n1)
+        PackLowercaseModuleName(leafPtr, out n0, out n1)
         var i int32 = 0
         while i < MaxUserDlls {
             if _userDllBase[i] != 0UL && _userDllName0[i] == n0 && _userDllName1[i] == n1 {
@@ -269,17 +319,36 @@ public shared class Win64ModuleProjector {
         return 0UL
     }
 
-    /// Resolves a module base or dynamically loads and relocates a user-mode PE32+ DLL from the capability-scoped BasaltFS v1 directory.
+    /// Resolves a module base or dynamically loads and relocates a user-mode PE32+ DLL graph from BasaltFS v1 in topological order.
     /// @param dllNamePtr Null-terminated ASCII DLL name pointer.
-    /// @param runDllMainDirect True when called from runtime LoadLibraryA to run DllMain immediately.
+    /// @param runDllMainDirect True when called from runtime LoadLibrary* to run pending DllMain(DLL_PROCESS_ATTACH) callbacks immediately in topological order.
     /// @returns Mapped PE32+ base address, or 0 on failure.
     public func ResolveOrLoadModule(dllNamePtr uint64, runDllMainDirect bool) uint64 {
-        let existing = ResolveModuleBase(dllNamePtr)
-        if existing != 0UL || dllNamePtr < 0x10000UL {
+        if dllNamePtr < 0x10000UL {
+            return 0UL
+        }
+        let leafPtr = StripDirectoryPrefixAscii(dllNamePtr)
+        let existing = ResolveModuleBase(leafPtr)
+        if existing != 0UL {
+            let dllNames = GetWinDllNameTableAddr()
             if existing == UcrtbaseBase && !_ucrtLinkedInLdr {
                 _ucrtLinkedInLdr = true
-                let dllNames = GetWinDllNameTableAddr()
                 AppendModuleToPebLdr(UcrtbaseBase, 0x2000UL, SipAbi.ReadU64(dllNames + 32UL))
+            } else if existing == DxgiBase && !_dxgiLinkedInLdr {
+                _dxgiLinkedInLdr = true
+                AppendModuleToPebLdr(DxgiBase, 0x2000UL, SipAbi.ReadU64(dllNames + 48UL))
+            } else if existing == D3d12Base && !_d3d12LinkedInLdr {
+                _d3d12LinkedInLdr = true
+                AppendModuleToPebLdr(D3d12Base, 0x2000UL, SipAbi.ReadU64(dllNames + 56UL))
+            } else {
+                var uIdx int32 = 0
+                while uIdx < MaxUserDlls {
+                    if _userDllBase[uIdx] == existing {
+                        _userDllRefCount[uIdx] = _userDllRefCount[uIdx] + 1U
+                        break
+                    }
+                    uIdx = uIdx + 1
+                }
             }
             return existing
         }
@@ -298,7 +367,7 @@ public shared class Win64ModuleProjector {
         }
 
         var vfsSlot int32 = -1
-        if PicoVfsClient.Open(dllNamePtr, 0UL, true, out vfsSlot) != 0L || vfsSlot < 0 {
+        if PicoVfsClient.Open(leafPtr, 0UL, true, out vfsSlot) != 0L || vfsSlot < 0 {
             return 0UL
         }
         var rawBase uint64 = 0UL
@@ -308,7 +377,15 @@ public shared class Win64ModuleProjector {
             return 0UL
         }
 
+        var n0 uint64 = 0UL
+        var n1 uint64 = 0UL
+        PackLowercaseModuleName(leafPtr, out n0, out n1)
         let targetBase = UserDllLoadBase + (uint64(slot) * UserDllStride)
+        _userDllBase[slot] = targetBase
+        _userDllName0[slot] = n0
+        _userDllName1[slot] = n1
+        _userDllRefCount[slot] = 1U
+
         var dllEntry uint64 = 0UL
         var actualBase uint64 = 0UL
         var imgSize uint64 = 0UL
@@ -323,33 +400,46 @@ public shared class Win64ModuleProjector {
         )
         let _ = PicoVfsClient.Close(vfsSlot)
         if loadSt != 0L || actualBase != targetBase {
+            _userDllBase[slot] = 0UL
+            _userDllName0[slot] = 0UL
+            _userDllName1[slot] = 0UL
+            _userDllRefCount[slot] = 0U
             return 0UL
         }
 
-        var n0 uint64 = 0UL
-        var n1 uint64 = 0UL
-        PackLowercaseModuleName(dllNamePtr, out n0, out n1)
-        _userDllBase[slot] = actualBase
         _userDllSize[slot] = imgSize
         _userDllEntry[slot] = dllEntry
         _userDllAttached[slot] = 0U
-        _userDllName0[slot] = n0
-        _userDllName1[slot] = n1
-        AppendModuleToPebLdr(actualBase, imgSize, dllNamePtr)
+        if _userDllInitCount < MaxUserDlls {
+            _userDllInitOrder[_userDllInitCount] = slot
+            _userDllInitCount = _userDllInitCount + 1
+        }
+        AppendModuleToPebLdr(actualBase, imgSize, leafPtr)
 
-        if runDllMainDirect && dllEntry != 0UL {
-            _userDllAttached[slot] = 1U
-            let _ = InvokeWinDllMainDirect(dllEntry, actualBase)
+        if runDllMainDirect {
+            var k int32 = 0
+            while k < _userDllInitCount {
+                let depSlot = _userDllInitOrder[k]
+                if depSlot >= 0 &&
+                    depSlot < MaxUserDlls &&
+                    _userDllBase[depSlot] != 0UL &&
+                    _userDllEntry[depSlot] != 0UL &&
+                    _userDllAttached[depSlot] == 0U {
+                    _userDllAttached[depSlot] = 1U
+                    let _ = InvokeWinDllMainReason(_userDllEntry[depSlot], _userDllBase[depSlot], 1U)
+                }
+                k = k + 1
+            }
         }
         return actualBase
     }
 
-    /// Parses the genuine IMAGE_EXPORT_DIRECTORY of any projected or user-mode loaded PE32+ DLL at <paramref name="dllBase"/>.
+    /// Parses the genuine IMAGE_EXPORT_DIRECTORY of any projected or user-mode loaded PE32+ DLL at <paramref name="dllBase"/>, supporting named exports, ordinal lookups, and export forwarders.
     /// @param dllBase Virtual base address of a projected or loaded PE32+ DLL.
-    /// @param procNamePtr Null-terminated ASCII export name pointer.
+    /// @param procNamePtr Null-terminated ASCII export name pointer, or 16-bit ordinal when less than 0x10000.
     /// @returns Resolved Win64 function virtual address, or 0 if not found.
     public func ResolveExportFromProjectedPe(dllBase uint64, procNamePtr uint64) uint64 {
-        if !IsKnownModuleBase(dllBase) || procNamePtr < 0x10000UL {
+        if !IsKnownModuleBase(dllBase) || procNamePtr == 0UL {
             return 0UL
         }
         if SipAbi.ReadU16(dllBase + 0x00UL) != 0x5A4D {
@@ -361,26 +451,99 @@ public shared class Win64ModuleProjector {
             return 0UL
         }
         let expRva = uint64(SipAbi.ReadU32(peHdr + 0x88UL))
+        let expSize = uint64(SipAbi.ReadU32(peHdr + 0x8CUL))
         if expRva == 0UL || expRva >= UserDllStride {
             return 0UL
         }
         let expDir = dllBase + expRva
+        let ordBase = uint64(SipAbi.ReadU32(expDir + 0x10UL))
+        let numFuncs = uint64(SipAbi.ReadU32(expDir + 0x14UL))
         let numNames = SipAbi.ReadU32(expDir + 0x18UL)
         let funcsRva = uint64(SipAbi.ReadU32(expDir + 0x1CUL))
         let namesRva = uint64(SipAbi.ReadU32(expDir + 0x20UL))
         let ordsRva = uint64(SipAbi.ReadU32(expDir + 0x24UL))
 
-        var i uint32 = 0U
-        while i < numNames {
-            let nameRva = uint64(SipAbi.ReadU32(dllBase + namesRva + (uint64(i) * 4UL)))
-            if CompareGuestAscii(dllBase + nameRva, procNamePtr) {
-                let ord = uint64(SipAbi.ReadU16(dllBase + ordsRva + (uint64(i) * 2UL)))
-                let fnRva = uint64(SipAbi.ReadU32(dllBase + funcsRva + (ord * 4UL)))
-                return dllBase + fnRva
+        var fnRva uint64 = 0UL
+        if procNamePtr < 0x10000UL {
+            if procNamePtr < ordBase {
+                return 0UL
             }
-            i = i + 1U
+            let funcIdx = procNamePtr - ordBase
+            if funcIdx >= numFuncs {
+                return 0UL
+            }
+            fnRva = uint64(SipAbi.ReadU32(dllBase + funcsRva + (funcIdx * 4UL)))
+        } else {
+            var i uint32 = 0U
+            while i < numNames {
+                let nameRva = uint64(SipAbi.ReadU32(dllBase + namesRva + (uint64(i) * 4UL)))
+                if CompareGuestAscii(dllBase + nameRva, procNamePtr) {
+                    let ord = uint64(SipAbi.ReadU16(dllBase + ordsRva + (uint64(i) * 2UL)))
+                    if ord < numFuncs {
+                        fnRva = uint64(SipAbi.ReadU32(dllBase + funcsRva + (ord * 4UL)))
+                    }
+                    break
+                }
+                i = i + 1U
+            }
         }
-        return 0UL
+        if fnRva == 0UL {
+            return 0UL
+        }
+        if expSize > 0UL && fnRva >= expRva && fnRva < (expRva + expSize) {
+            return ResolveForwardedExport(dllBase + fnRva)
+        }
+        return dllBase + fnRva
+    }
+
+    /// Resolves a PE32+ export forwarder string of the form "TARGETDLL.SymbolName" or "TARGETDLL.#Ordinal".
+    /// @param forwardStrPtr Null-terminated ASCII forwarder string inside the exporting DLL's export directory.
+    /// @returns Resolved target function address, or 0 on failure.
+    private func ResolveForwardedExport(forwardStrPtr uint64) uint64 {
+        let dllBuf = LdrDataBase + 0x1C00UL
+        let symBuf = LdrDataBase + 0x1C80UL
+        var dotPos uint64 = 0UL
+        var foundDot = false
+        while dotPos < 48UL {
+            let ch = SipAbi.ReadU8(forwardStrPtr + dotPos)
+            if ch == 0U {
+                return 0UL
+            }
+            if ch == 0x2EU {
+                foundDot = true
+                break
+            }
+            SipAbi.WriteU8(dllBuf + dotPos, ch)
+            dotPos = dotPos + 1UL
+        }
+        if !foundDot || dotPos == 0UL {
+            return 0UL
+        }
+        SipAbi.WriteU8(dllBuf + dotPos + 0UL, 0x2EU)
+        SipAbi.WriteU8(dllBuf + dotPos + 1UL, 0x64U)
+        SipAbi.WriteU8(dllBuf + dotPos + 2UL, 0x6CU)
+        SipAbi.WriteU8(dllBuf + dotPos + 3UL, 0x6CU)
+        SipAbi.WriteU8(dllBuf + dotPos + 4UL, 0U)
+
+        let symStart = forwardStrPtr + dotPos + 1UL
+        if SipAbi.ReadU8(symStart) == 0x23U {
+            var ord uint64 = 0UL
+            var p uint64 = 1UL
+            while p < 8UL {
+                let d = SipAbi.ReadU8(symStart + p)
+                if d == 0U {
+                    break
+                }
+                if d < 0x30U || d > 0x39U {
+                    return 0UL
+                }
+                ord = (ord * 10UL) + uint64(d - 0x30U)
+                p = p + 1UL
+            }
+            return ResolveExportByDllAndName(dllBuf, ord)
+        }
+        let _ = CopyAsciiString(symBuf, symStart)
+        return ResolveExportByDllAndName(dllBuf, symBuf)
     }
 
     /// Resolves a Win64 import by DLL name and function name, dynamically loading user-mode PE32+ DLLs from BasaltFS v1 when needed.
@@ -436,7 +599,7 @@ public shared class Win64ModuleProjector {
         return 0U
     }
 
-    /// Implements kernelbase.dll CloseHandle for VFS file handles (0x100..0x107) and thread handles (0x200..0x207).
+    /// Implements kernelbase.dll CloseHandle for VFS file handles, thread handles, and Win32 event handles.
     /// @param handle Win32 handle to close.
     /// @returns 1 (TRUE) on success, or 0 (FALSE) on invalid handle.
     @UnmanagedCallersOnly(EntryPoint: "PicoWin_CloseHandle")
@@ -447,7 +610,7 @@ public shared class Win64ModuleProjector {
             }
             return 0U
         }
-        if PicoSyncTable.CloseWinThreadHandle(handle) {
+        if PicoSyncTable.CloseWinThreadHandle(handle) || PicoSyncTable.CloseWinEventHandle(handle) {
             return 1U
         }
         return 0U
@@ -615,20 +778,146 @@ public shared class Win64ModuleProjector {
     @UnmanagedCallersOnly(EntryPoint: "PicoWin_GetModuleHandleA")
     public func WinGetModuleHandleA(lpModuleName uint64) uint64 -> ResolveModuleBase(lpModuleName)
 
+    /// Implements kernelbase.dll GetModuleHandleW returning the base address of a projected DLL, loaded user DLL, or the guest executable.
+    /// @param lpModuleName Null-terminated UTF-16LE module name pointer, or 0 for the guest executable.
+    /// @returns Module HMODULE base address, or 0 if not found.
+    @UnmanagedCallersOnly(EntryPoint: "PicoWin_GetModuleHandleW")
+    public func WinGetModuleHandleW(lpModuleName uint64) uint64 {
+        if lpModuleName == 0UL {
+            return GuestImageBase
+        }
+        let asciiBuf = LdrDataBase + 0x1B00UL
+        if !CopyWideToAscii(asciiBuf, lpModuleName) {
+            return 0UL
+        }
+        return ResolveModuleBase(asciiBuf)
+    }
+
     /// Implements kernelbase.dll LoadLibraryA loading a projected or user-mode PE32+ DLL from BasaltFS v1 and invoking DllMain.
     /// @param lpLibFileName Null-terminated ASCII DLL filename pointer.
     /// @returns Loaded HMODULE base address, or 0 on failure.
     @UnmanagedCallersOnly(EntryPoint: "PicoWin_LoadLibraryA")
     public func WinLoadLibraryA(lpLibFileName uint64) uint64 -> ResolveOrLoadModule(lpLibFileName, true)
 
-    /// Implements kernelbase.dll FreeLibrary validating an HMODULE handle.
-    /// @param hLibModule Module base address.
-    /// @returns 1 (TRUE) when recognized, or 0 (FALSE).
-    @UnmanagedCallersOnly(EntryPoint: "PicoWin_FreeLibrary")
-    public func WinFreeLibrary(hLibModule uint64) uint32 -> if IsKnownModuleBase(hLibModule) {
+    /// Implements kernelbase.dll LoadLibraryW loading a projected or user-mode PE32+ DLL by UTF-16LE filename.
+    /// @param lpLibFileName Null-terminated UTF-16LE DLL filename pointer.
+    /// @returns Loaded HMODULE base address, or 0 on failure.
+    @UnmanagedCallersOnly(EntryPoint: "PicoWin_LoadLibraryW")
+    public func WinLoadLibraryW(lpLibFileName uint64) uint64 {
+        let asciiBuf = LdrDataBase + 0x1B00UL
+        if !CopyWideToAscii(asciiBuf, lpLibFileName) {
+            return 0UL
+        }
+        return ResolveOrLoadModule(asciiBuf, true)
+    }
+
+    /// Implements kernelbase.dll LoadLibraryExA loading a projected or user-mode PE32+ DLL by ASCII filename.
+    /// @param lpLibFileName Null-terminated ASCII DLL filename pointer.
+    /// @param hFile Reserved file handle (must be 0).
+    /// @param dwFlags Load flags.
+    /// @returns Loaded HMODULE base address, or 0 on failure.
+    @UnmanagedCallersOnly(EntryPoint: "PicoWin_LoadLibraryExA")
+    public func WinLoadLibraryExA(lpLibFileName uint64, hFile uint64, dwFlags uint32) uint64 {
+        let _ = hFile
+        let _ = dwFlags
+        return ResolveOrLoadModule(lpLibFileName, true)
+    }
+
+    /// Implements kernelbase.dll LoadLibraryExW loading a projected or user-mode PE32+ DLL by UTF-16LE filename.
+    /// @param lpLibFileName Null-terminated UTF-16LE DLL filename pointer.
+    /// @param hFile Reserved file handle (must be 0).
+    /// @param dwFlags Load flags.
+    /// @returns Loaded HMODULE base address, or 0 on failure.
+    @UnmanagedCallersOnly(EntryPoint: "PicoWin_LoadLibraryExW")
+    public func WinLoadLibraryExW(lpLibFileName uint64, hFile uint64, dwFlags uint32) uint64 {
+        let _ = hFile
+        let _ = dwFlags
+        return WinLoadLibraryW(lpLibFileName)
+    }
+
+    /// Implements kernelbase.dll CreateEventA creating a synthetic Win32 event handle backed by PicoSyncTable.
+    /// @param lpEventAttributes Optional security attributes pointer.
+    /// @param bManualReset Non-zero for manual-reset event.
+    /// @param bInitialState Non-zero for initially signaled event.
+    /// @param lpName Optional event name pointer.
+    /// @returns Synthetic Win32 event handle (0x300..0x30F), or 0 on failure.
+    @UnmanagedCallersOnly(EntryPoint: "PicoWin_CreateEventA")
+    public func WinCreateEventA(
+        lpEventAttributes uint64,
+        bManualReset uint32,
+        bInitialState uint32,
+        lpName uint64
+    ) uint64 {
+        let _ = lpEventAttributes
+        let _ = lpName
+        return PicoSyncTable.CreateWinEvent(bManualReset != 0U, bInitialState != 0U)
+    }
+
+    /// Implements kernelbase.dll CreateEventW creating a synthetic Win32 event handle backed by PicoSyncTable.
+    /// @param lpEventAttributes Optional security attributes pointer.
+    /// @param bManualReset Non-zero for manual-reset event.
+    /// @param bInitialState Non-zero for initially signaled event.
+    /// @param lpName Optional UTF-16LE event name pointer.
+    /// @returns Synthetic Win32 event handle (0x300..0x30F), or 0 on failure.
+    @UnmanagedCallersOnly(EntryPoint: "PicoWin_CreateEventW")
+    public func WinCreateEventW(
+        lpEventAttributes uint64,
+        bManualReset uint32,
+        bInitialState uint32,
+        lpName uint64
+    ) uint64 {
+        let _ = lpEventAttributes
+        let _ = lpName
+        return PicoSyncTable.CreateWinEvent(bManualReset != 0U, bInitialState != 0U)
+    }
+
+    /// Implements kernelbase.dll SetEvent signaling a synthetic Win32 event handle and waking tickless waiters.
+    /// @param hEvent Synthetic Win32 event handle.
+    /// @returns 1 (TRUE) on success, or 0 (FALSE) on invalid handle.
+    @UnmanagedCallersOnly(EntryPoint: "PicoWin_SetEvent")
+    public func WinSetEvent(hEvent uint64) uint32 -> if PicoSyncTable.SetWinEvent(hEvent) {
         1U
     } else {
         0U
+    }
+
+    /// Implements kernelbase.dll FreeLibrary decrementing a user DLL reference count, invoking DllMain(DLL_PROCESS_DETACH), and unmapping its image on zero.
+    /// @param hLibModule Module base address.
+    /// @returns 1 (TRUE) when recognized, or 0 (FALSE).
+    @UnmanagedCallersOnly(EntryPoint: "PicoWin_FreeLibrary")
+    public func WinFreeLibrary(hLibModule uint64) uint32 {
+        var i int32 = 0
+        while i < MaxUserDlls {
+            if _userDllBase[i] != 0UL && _userDllBase[i] == hLibModule {
+                if _userDllRefCount[i] > 1U {
+                    _userDllRefCount[i] = _userDllRefCount[i] - 1U
+                    return 1U
+                }
+                let entry = _userDllEntry[i]
+                let imgSize = _userDllSize[i]
+                if entry != 0UL && _userDllAttached[i] != 0U {
+                    let _ = InvokeWinDllMainReason(entry, hLibModule, 0U)
+                }
+                let span = (imgSize + 4095UL) & ElfPeGuestLoader.PageMask
+                if span > 0UL {
+                    let _ = PicoVmSpace.UnmapRange(hLibModule, span)
+                }
+                _userDllBase[i] = 0UL
+                _userDllSize[i] = 0UL
+                _userDllEntry[i] = 0UL
+                _userDllAttached[i] = 0U
+                _userDllRefCount[i] = 0U
+                _userDllName0[i] = 0UL
+                _userDllName1[i] = 0UL
+                return 1U
+            }
+            i = i + 1
+        }
+        return if IsKnownModuleBase(hLibModule) {
+            1U
+        } else {
+            0U
+        }
     }
 
     /// Implements kernelbase.dll GetProcAddress parsing the PE32+ IMAGE_EXPORT_DIRECTORY of <paramref name="hModule"/>.
@@ -727,13 +1016,17 @@ public shared class Win64ModuleProjector {
         return 0U
     }
 
-    /// Implements kernelbase.dll WaitForSingleObject waiting ticklessly on a Win32 thread handle via Call 9 WaitSetWait.
-    /// @param hHandle Synthetic Win32 thread handle returned by CreateThread.
+    /// Implements kernelbase.dll WaitForSingleObject waiting ticklessly on a Win32 thread or event handle via Call 9 WaitSetWait.
+    /// @param hHandle Synthetic Win32 thread handle (0x200..0x207) or event handle (0x300..0x30F).
     /// @param dwMilliseconds Timeout in milliseconds (INFINITE supported).
     /// @returns 0 (WAIT_OBJECT_0) on completion, or 0xFFFFFFFF (WAIT_FAILED).
     @UnmanagedCallersOnly(EntryPoint: "PicoWin_WaitForSingleObject")
     public func WinWaitForSingleObject(hHandle uint64, dwMilliseconds uint32) uint32 {
         let _ = dwMilliseconds
+        if hHandle >= PicoSyncTable.WinEventHandleBase &&
+            hHandle < (PicoSyncTable.WinEventHandleBase + uint64(PicoSyncTable.MaxWinEvents)) {
+            return PicoSyncTable.WaitForWinEventHandle(hHandle)
+        }
         return PicoSyncTable.WaitForWinThreadHandle(hHandle)
     }
 
@@ -823,7 +1116,9 @@ public shared class Win64ModuleProjector {
             dllBase == KernelbaseBase ||
             dllBase == User32Base ||
             dllBase == Vulkan1Base ||
-            dllBase == UcrtbaseBase {
+            dllBase == UcrtbaseBase ||
+            dllBase == DxgiBase ||
+            dllBase == D3d12Base {
             return true
         }
         var i int32 = 0
@@ -963,7 +1258,7 @@ public shared class Win64ModuleProjector {
     /// @param modSize Image virtual size in bytes.
     /// @param asciiNamePtr Null-terminated ASCII module filename pointer.
     private func AppendModuleToPebLdr(modBase uint64, modSize uint64, asciiNamePtr uint64) void {
-        if _ldrNodeCount >= 9 {
+        if _ldrNodeCount >= 20 {
             return
         }
         let idx = _ldrNodeCount
@@ -988,7 +1283,7 @@ public shared class Win64ModuleProjector {
         SipAbi.WriteU64(node + 0x30UL, modBase)
         SipAbi.WriteU32(node + 0x40UL, uint32(modSize))
 
-        let strBuf = LdrDataBase + 0xA00UL + (uint64(idx) * 64UL)
+        let strBuf = LdrDataBase + 0x1500UL + (uint64(idx) * 64UL)
         var c uint64 = 0UL
         while c < 30UL {
             let ch = SipAbi.ReadU8(asciiNamePtr + c)
@@ -1002,6 +1297,50 @@ public shared class Win64ModuleProjector {
         SipAbi.WriteU16(node + 0x58UL, byteLen)
         SipAbi.WriteU16(node + 0x5AUL, uint16((c + 1UL) * 2UL))
         SipAbi.WriteU64(node + 0x60UL, strBuf)
+    }
+
+    /// Strips any leading forward or backward slash directory prefixes from an ASCII module path.
+    /// @param pathPtr Null-terminated ASCII module path pointer.
+    /// @returns Pointer to the basename component.
+    private func StripDirectoryPrefixAscii(pathPtr uint64) uint64 {
+        var lastLeaf = pathPtr
+        var i uint64 = 0UL
+        while i < 128UL {
+            let ch = SipAbi.ReadU8(pathPtr + i)
+            if ch == 0U {
+                break
+            }
+            if (ch == 0x2FU || ch == 0x5CU) && SipAbi.ReadU8(pathPtr + i + 1UL) != 0U {
+                lastLeaf = pathPtr + i + 1UL
+            }
+            i = i + 1UL
+        }
+        return lastLeaf
+    }
+
+    /// Converts a null-terminated UTF-16LE module path into an ASCII string in <paramref name="dstAscii"/>.
+    /// @param dstAscii Writable destination buffer (at least 128 bytes).
+    /// @param srcWide Guest pointer to null-terminated UTF-16LE string.
+    /// @returns True when at least one ASCII character was converted.
+    private func CopyWideToAscii(dstAscii uint64, srcWide uint64) bool {
+        if srcWide < 0x10000UL {
+            return false
+        }
+        var i uint64 = 0UL
+        while i < 120UL {
+            let wc = SipAbi.ReadU16(srcWide + (i * 2UL))
+            if wc == 0U {
+                SipAbi.WriteU8(dstAscii + i, 0U)
+                return i > 0UL
+            }
+            if wc > 0x7FU {
+                return false
+            }
+            SipAbi.WriteU8(dstAscii + i, uint8(wc & 0x7FU))
+            i = i + 1UL
+        }
+        SipAbi.WriteU8(dstAscii + 120UL, 0U)
+        return true
     }
 
     /// Packs a case-normalized lowercase module filename (up to 16 chars) into two 8-byte words.

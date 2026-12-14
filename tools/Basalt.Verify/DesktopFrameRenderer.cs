@@ -77,6 +77,26 @@ namespace Basalt.Verify
             return ComputeFnv1a64(desktop);
         }
 
+        /// <summary>Computes the expected 64-bit FNV-1a digest for the concurrent C++20 dynamic ELF and Win64 DirectX 12 two-window desktop scene.</summary>
+        /// <returns>Exact 64-bit FNV-1a digest of the 640x480 B8G8R8A8 scanout framebuffer.</returns>
+        internal static ulong ComputeCppDx12DesktopHash()
+        {
+            uint[] winCpp = new uint[220 * 168];
+            FillRect(winCpp, 220, 168, 0, 0, 220, 168, 0xFF142230u);
+            ComputeXorTile(winCpp, 220, 168, 12, 12, 92, 92, 0x4Du);
+            RasterizeGradientTriangle(winCpp, 220, 168, 118, 20, 0xFF38BDF8u, 204, 152, 0xFF34D399u, 108, 152, 0xFFA78BFAu);
+
+            uint[] winDx12 = new uint[236 * 172];
+            FillRect(winDx12, 236, 172, 0, 0, 236, 172, 0xFF1A182Cu);
+            FillRect(winDx12, 236, 172, 12, 12, 212, 22, 0xFF2B3652u);
+            RasterizeGradientTriangle(winDx12, 236, 172, 118, 46, 0xFFF59E0Bu, 212, 156, 0xFFEC4899u, 24, 156, 0xFF22D3EEu);
+
+            uint[] desktop = CreateDesktopBackdrop();
+            ComposeWindow(desktop, winCpp, 28, 52, 220, 168);
+            ComposeWindow(desktop, winDx12, 268, 148, 236, 172);
+            return ComputeFnv1a64(desktop);
+        }
+
         /// <summary>Allocates and clears a 640x480 desktop buffer with the standard background and top status bar.</summary>
         /// <returns>Initialized 640x480 B8G8R8A8 desktop pixel buffer.</returns>
         private static uint[] CreateDesktopBackdrop()

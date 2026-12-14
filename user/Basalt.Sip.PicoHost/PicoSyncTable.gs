@@ -110,6 +110,18 @@ public shared class PicoSyncTable {
     /// Per-slot kernel thread handle closed-by-guest flag (1 when Win64 CloseHandle already closed it).
     private var _slotHandleClosed[]uint32 = [8]uint32{}
 
+    /// Maximum concurrently open synthetic Win32 event handles (0x300..0x30F).
+    public const MaxWinEvents int32 = 16
+
+    /// Synthetic Win32 event handle base (0x300 + event slot).
+    public const WinEventHandleBase uint64 = 0x300UL
+
+    /// Per-event active flags (0=free, 1=active).
+    private var _winEventActive[]uint32 = [16]uint32{}
+
+    /// Per-event manual-reset flags (1=manual reset, 0=auto reset).
+    private var _winEventManual[]uint32 = [16]uint32{}
+
     /// Monotonic guest thread identifier generator.
     private var _nextTid uint32 = 1002U
 
@@ -202,6 +214,13 @@ public shared class PicoSyncTable {
             _winStartParam[i] = 0UL
             _slotHandleClosed[i] = 0U
             i = i + 1
+        }
+
+        var evIdx int32 = 0
+        while evIdx < MaxWinEvents {
+            _winEventActive[evIdx] = 0U
+            _winEventManual[evIdx] = 0U
+            evIdx = evIdx + 1
         }
 
         if !AllocateSlotCoreResources(0) {
@@ -507,6 +526,105 @@ public shared class PicoSyncTable {
             return 0xFFFFFFFFU
         }
         return 0U
+    }
+
+    /// Allocates a synthetic Win32 event handle (0x300..0x30F) backed by an atomic word in LockVmoBase for tickless waits.
+    /// @param manualReset True for manual-reset event, false for auto-reset event.
+    /// @param initialState True to create the event in the signaled state.
+    /// @returns Synthetic Win32 event handle, or 0 when the event table is full.
+    public func CreateWinEvent(manualReset bool, initialState bool) uint64 {
+        AcquireSpinLock(0x00UL)
+        var slot int32 = -1
+        var i int32 = 0
+        while i < MaxWinEvents {
+            if _winEventActive[i] == 0U {
+                slot = i
+                break
+            }
+            i = i + 1
+        }
+        if slot < 0 {
+            ReleaseSpinLock(0x00UL)
+            return 0UL
+        }
+        _winEventActive[slot] = 1U
+        _winEventManual[slot] = if manualReset {
+            1U
+        } else {
+            0U
+        }
+        let wordAddr = _lockWordBase + 0x100UL + (uint64(slot) * 4UL)
+        SipAbi.WriteU32(
+            wordAddr,
+            if initialState {
+                1U
+            } else {
+                0U
+            }
+        )
+        SipAbi.MemoryFence()
+        ReleaseSpinLock(0x00UL)
+        return WinEventHandleBase + uint64(slot)
+    }
+
+    /// Signals a synthetic Win32 event handle and wakes all blocked waiters ticklessly.
+    /// @param eventHandle Synthetic Win32 event handle (0x300..0x30F).
+    /// @returns True when the event handle was valid and signaled.
+    public func SetWinEvent(eventHandle uint64) bool {
+        if eventHandle < WinEventHandleBase || eventHandle >= (WinEventHandleBase + uint64(MaxWinEvents)) {
+            return false
+        }
+        let slot = int32(eventHandle - WinEventHandleBase)
+        if _winEventActive[slot] == 0U {
+            return false
+        }
+        let wordAddr = _lockWordBase + 0x100UL + (uint64(slot) * 4UL)
+        SipAbi.WriteU32(wordAddr, 1U)
+        SipAbi.MemoryFence()
+        let _ = FutexWake(wordAddr, 2147483647U)
+        return true
+    }
+
+    /// Waits ticklessly on a synthetic Win32 event handle until signaled.
+    /// @param eventHandle Synthetic Win32 event handle (0x300..0x30F).
+    /// @returns 0 (WAIT_OBJECT_0) when signaled, or 0xFFFFFFFF (WAIT_FAILED) on invalid handle.
+    public func WaitForWinEventHandle(eventHandle uint64) uint32 {
+        if eventHandle < WinEventHandleBase || eventHandle >= (WinEventHandleBase + uint64(MaxWinEvents)) {
+            return 0xFFFFFFFFU
+        }
+        let slot = int32(eventHandle - WinEventHandleBase)
+        if _winEventActive[slot] == 0U {
+            return 0xFFFFFFFFU
+        }
+        let wordAddr = _lockWordBase + 0x100UL + (uint64(slot) * 4UL)
+        let threadSlot = SlotFromCurrentWinTeb()
+        while SipAbi.ReadU32(wordAddr) == 0U {
+            let _ = FutexWait(threadSlot, wordAddr, 0UL, 4UL)
+        }
+        if _winEventManual[slot] == 0U {
+            let _ = SipAbi.AtomicCmpXchgU32(wordAddr, 1U, 0U)
+        }
+        return 0U
+    }
+
+    /// Closes a synthetic Win32 event handle (0x300..0x30F) and releases its slot.
+    /// @param eventHandle Synthetic Win32 event handle.
+    /// @returns True when the handle was valid and closed.
+    public func CloseWinEventHandle(eventHandle uint64) bool {
+        if eventHandle < WinEventHandleBase || eventHandle >= (WinEventHandleBase + uint64(MaxWinEvents)) {
+            return false
+        }
+        let slot = int32(eventHandle - WinEventHandleBase)
+        AcquireSpinLock(0x00UL)
+        if _winEventActive[slot] == 0U {
+            ReleaseSpinLock(0x00UL)
+            return false
+        }
+        _winEventActive[slot] = 0U
+        _winEventManual[slot] = 0U
+        SipAbi.WriteU32(_lockWordBase + 0x100UL + (uint64(slot) * 4UL), 0U)
+        ReleaseSpinLock(0x00UL)
+        return true
     }
 
     /// Closes a Win32 thread handle (0x200 + slot) by revoking its underlying kernel Thread capability.

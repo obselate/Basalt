@@ -60,6 +60,12 @@ namespace Basalt.Kernel.Io
         /// <summary>PCI Class Code for Display and GPU Controllers.</summary>
         internal const byte ClassDisplay = 0x03;
 
+        /// <summary>PCI Class Code for Base System Peripherals.</summary>
+        internal const byte ClassSystemPeripheral = 0x08;
+
+        /// <summary>PCI Subclass Code for IOMMU System Peripheral functions.</summary>
+        internal const byte SubclassIommu = 0x06;
+
         /// <summary>Maximum capability pointer hops permitted to prevent infinite loops on malformed devices.</summary>
         private const int MaxCapHops = 48;
 
@@ -123,8 +129,9 @@ namespace Basalt.Kernel.Io
                             byte headerType = (byte)(KernelPlatform.ReadMmioU8(funcPhys + RegHeaderType) & 0x7F);
                             uint classRev = KernelPlatform.ReadMmioU32(funcPhys + RegClassRev);
                             byte classCode = (byte)(classRev >> 24);
+                            byte subclass = (byte)((classRev >> 16) & 0xFFu);
 
-                            if (headerType != 0 || classCode == 0x06)
+                            if (headerType != 0 || classCode == 0x06 || (classCode == ClassSystemPeripheral && subclass == SubclassIommu))
                             {
                                 continue;
                             }
@@ -134,6 +141,10 @@ namespace Basalt.Kernel.Io
                             if (AcpiIommu.DmarFound)
                             {
                                 AcpiIommu.TryMatchDrhdUnit(seg->Segment, bdf, out unitIdx);
+                            }
+                            else if (AcpiIommu.IvrsFound)
+                            {
+                                AcpiIommu.TryMatchIvhdUnit(seg->Segment, bdf, out unitIdx);
                             }
 
                             DeviceDescriptor desc = default;
@@ -367,6 +378,96 @@ namespace Basalt.Kernel.Io
                 }
                 KernelPlatform.WriteMmioU16(ecamFuncPhys + msixCapOffset + 2u, ctrl);
             }
+        }
+
+        /// <summary>Locates the first PCI capability with <paramref name="targetCapId"/> on an ECAM function.</summary>
+        /// <param name="ecamFuncPhys">Physical ECAM base address of the PCIe function.</param>
+        /// <param name="targetCapId">PCI Capability ID (for example <see cref="CapIdMsi"/>).</param>
+        /// <returns>Byte offset of the matching capability header, or 0 if absent.</returns>
+        internal static byte FindCapability(ulong ecamFuncPhys, byte targetCapId)
+        {
+            if (ecamFuncPhys == 0)
+            {
+                return 0;
+            }
+            ushort status = KernelPlatform.ReadMmioU16(ecamFuncPhys + RegStatus);
+            if ((status & StatusCapList) == 0)
+            {
+                return 0;
+            }
+            byte capOff = (byte)(KernelPlatform.ReadMmioU8(ecamFuncPhys + RegCapPtr) & 0xFC);
+            int hops = 0;
+            while (capOff >= 0x40 && hops < MaxCapHops)
+            {
+                byte capId = KernelPlatform.ReadMmioU8(ecamFuncPhys + capOff);
+                if (capId == targetCapId)
+                {
+                    return capOff;
+                }
+                byte nextOff = (byte)(KernelPlatform.ReadMmioU8(ecamFuncPhys + capOff + 1u) & 0xFC);
+                if (nextOff == capOff)
+                {
+                    break;
+                }
+                capOff = nextOff;
+                hops++;
+            }
+            return 0;
+        }
+
+        /// <summary>Programs a 32-bit or 64-bit PCI MSI capability structure via ECAM for remapped or IOMMU event interrupts.</summary>
+        /// <param name="ecamFuncPhys">Physical ECAM base address of the PCIe function.</param>
+        /// <param name="msiCapOffset">Byte offset of the MSI capability header.</param>
+        /// <param name="msgAddrLow">Lower 32-bit MSI target address.</param>
+        /// <param name="msgAddrHigh">Upper 32-bit MSI target address when 64-bit addressing is supported.</param>
+        /// <param name="msgData">16-bit MSI message data payload.</param>
+        /// <param name="enable">True to unmask and enable MSI delivery, or false to disable MSI.</param>
+        internal static void ProgramMsiCapability(
+            ulong ecamFuncPhys,
+            byte msiCapOffset,
+            uint msgAddrLow,
+            uint msgAddrHigh,
+            ushort msgData,
+            bool enable)
+        {
+            if (ecamFuncPhys == 0 || msiCapOffset < 0x40)
+            {
+                return;
+            }
+            ushort ctrl = KernelPlatform.ReadMmioU16(ecamFuncPhys + msiCapOffset + 2u);
+            bool is64Bit = (ctrl & 0x0080u) != 0u;
+            bool hasPerVectorMask = (ctrl & 0x0100u) != 0u;
+            ushort disabledCtrl = (ushort)(ctrl & ~0x0071u);
+            KernelPlatform.WriteMmioU16(ecamFuncPhys + msiCapOffset + 2u, disabledCtrl);
+
+            if (!enable)
+            {
+                if (hasPerVectorMask)
+                {
+                    KernelPlatform.WriteMmioU32(ecamFuncPhys + msiCapOffset + (is64Bit ? 16u : 12u), 0xFFFF_FFFFu);
+                }
+                return;
+            }
+
+            KernelPlatform.WriteMmioU32(ecamFuncPhys + msiCapOffset + 4u, msgAddrLow);
+            if (is64Bit)
+            {
+                KernelPlatform.WriteMmioU32(ecamFuncPhys + msiCapOffset + 8u, msgAddrHigh);
+                KernelPlatform.WriteMmioU16(ecamFuncPhys + msiCapOffset + 12u, msgData);
+                if (hasPerVectorMask)
+                {
+                    KernelPlatform.WriteMmioU32(ecamFuncPhys + msiCapOffset + 16u, 0u);
+                }
+            }
+            else
+            {
+                KernelPlatform.WriteMmioU16(ecamFuncPhys + msiCapOffset + 8u, msgData);
+                if (hasPerVectorMask)
+                {
+                    KernelPlatform.WriteMmioU32(ecamFuncPhys + msiCapOffset + 12u, 0u);
+                }
+            }
+            KernelPlatform.WriteMmioU16(ecamFuncPhys + msiCapOffset + 2u, (ushort)(disabledCtrl | 0x0001u));
         }
 
         /// <summary>Determines whether a 4 KiB page at <paramref name="pageOffsetInBar"/> overlaps the device MSI-X Table or PBA.</summary>

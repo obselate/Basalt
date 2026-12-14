@@ -45,6 +45,13 @@ namespace Basalt.Verify
             string sceneDllBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "SCENEDLL.DLL");
             string qoiconvBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "QOICONV.ELF");
             string brotliBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "BROTLI.ELF");
+            string ldBasaltBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "LDBASALT.SO");
+            string libCppBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "LIBCPP.SO");
+            string appCppBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPCPP.ELF");
+            string mathCpBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "MATHCP.DLL");
+            string engineCpBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "ENGINECP.DLL");
+            string addonCpBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "ADDONCP.DLL");
+            string appDx12Bin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPDX12.EXE");
             string reproEfi = Path.Combine(repoRoot, "artifacts", "obj", "BOOTX64.repro.EFI");
 
             try
@@ -97,6 +104,13 @@ namespace Basalt.Verify
                 PeImageAudit.VerifyPe32PlusWxAndSize(sceneDllBin, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyElf64WxAndSize(qoiconvBin, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyElf64WxAndSize(brotliBin, PeImageAudit.MaxSipBytes);
+                PeImageAudit.VerifyElf64WxAndSize(ldBasaltBin, PeImageAudit.MaxSipBytes);
+                PeImageAudit.VerifyElf64WxAndSize(libCppBin, PeImageAudit.MaxSipBytes);
+                PeImageAudit.VerifyElf64WxAndSize(appCppBin, PeImageAudit.MaxSipBytes);
+                PeImageAudit.VerifyPe32PlusWxAndSize(mathCpBin, PeImageAudit.MaxSipBytes);
+                PeImageAudit.VerifyPe32PlusWxAndSize(engineCpBin, PeImageAudit.MaxSipBytes);
+                PeImageAudit.VerifyPe32PlusWxAndSize(addonCpBin, PeImageAudit.MaxSipBytes);
+                PeImageAudit.VerifyPe32PlusWxAndSize(appDx12Bin, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyRing0ObjectVectorClean(repoRoot, Path.Combine(repoRoot, "artifacts", "obj", "Basalt.Kernel.obj"));
 
                 string[] modesToRun = options.Mode == "all"

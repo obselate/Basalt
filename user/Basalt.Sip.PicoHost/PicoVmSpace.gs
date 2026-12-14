@@ -19,6 +19,12 @@ public shared class PicoVmSpace {
     /// Region kind indicating an unbacked PROT_NONE virtual address reservation.
     public const KindProtNone uint32 = 3U
 
+    /// Temporary 4 MiB RW staging aperture for populating private file-backed mmap VMOs before W^X RX or RO mapping.
+    private const PrivateStageBase uint64 = 0x0000007008800000UL
+
+    /// Maximum byte size supported for one private file-backed mmap call (4 MiB).
+    private const MaxPrivateFileMapBytes uint64 = 4194304UL
+
     /// Next 4 KiB-aligned virtual base address for dynamic guest allocations and reservations.
     private var _allocCursor uint64 = 0x0000005000000000UL
 
@@ -183,6 +189,132 @@ public shared class PicoVmSpace {
         _kind[slot] = KindBorrowedVmo
         PicoSyncTable.ReleaseSpinLock(0x10UL)
         return target
+    }
+
+    /// Maps a private copy-on-write VFS file slice into guest memory with strict W^X enforcement and optional MAP_FIXED placement.
+    /// @param reqAddr Hint or fixed target virtual address.
+    /// @param length Requested byte length (rounded up to 4 KiB).
+    /// @param linuxProt Linux PROT_* bitmask (0=NONE, 1=READ, 2=WRITE, 4=EXEC, WRITE|EXEC denied).
+    /// @param fixedMap True when MAP_FIXED requires exact placement at <paramref name="reqAddr"/>.
+    /// @param fileBase Readable mapped virtual base address of the source VFS file.
+    /// @param fileLen Exact byte length of the source VFS file.
+    /// @param fileOff Page-aligned byte offset inside the source VFS file.
+    /// @returns Mapped Ring-3 virtual base address, or a negative Linux errno.
+    public func MapVfsFilePrivate(
+        reqAddr uint64,
+        length uint64,
+        linuxProt uint64,
+        fixedMap bool,
+        fileBase uint64,
+        fileLen uint64,
+        fileOff uint64
+    ) int64 {
+        if (linuxProt & 6UL) == 6UL {
+            return -22L
+        }
+        if length == 0UL || (fileOff & 4095UL) != 0UL || fileBase < 0x10000UL {
+            return -22L
+        }
+        let aligned = (length + 4095UL) & ElfPeGuestLoader.PageMask
+        if aligned == 0UL || aligned > MaxPrivateFileMapBytes {
+            return -12L
+        }
+
+        PicoSyncTable.AcquireSpinLock(0x10UL)
+        var target = _allocCursor
+        if fixedMap {
+            if reqAddr < 0x10000UL || (reqAddr & 4095UL) != 0UL || reqAddr >= 0x0000700000000000UL {
+                PicoSyncTable.ReleaseSpinLock(0x10UL)
+                return -22L
+            }
+            let _ = UnmapRangeLocked(reqAddr, aligned)
+            target = reqAddr
+        }
+        let slot = FindFreeSlotLocked()
+        if slot < 0 {
+            PicoSyncTable.ReleaseSpinLock(0x10UL)
+            return -12L
+        }
+
+        var vmo uint64 = 0UL
+        if SipAbi.VmoCreate(aligned, out vmo) != 0L {
+            PicoSyncTable.ReleaseSpinLock(0x10UL)
+            return -12L
+        }
+
+        var copyLen uint64 = 0UL
+        if fileOff < fileLen {
+            let avail = fileLen - fileOff
+            copyLen = if avail < length {
+                avail
+            } else {
+                length
+            }
+            if copyLen > aligned {
+                copyLen = aligned
+            }
+        }
+
+        let isWrite = (linuxProt & 2UL) != 0UL
+        let isExec = (linuxProt & 4UL) != 0UL
+        var mapped uint64 = 0UL
+
+        if isWrite {
+            if SipAbi.VmoMap(0UL, vmo, target, 0UL, aligned, SipAbi.ProtReadWrite, out mapped) != 0L {
+                let _ = SipAbi.CapRevoke(vmo, 1UL)
+                PicoSyncTable.ReleaseSpinLock(0x10UL)
+                return -12L
+            }
+            if copyLen > 0UL {
+                SipAbi.MemCopy(mapped, fileBase + fileOff, copyLen)
+            }
+        } else {
+            var rwGrant uint64 = 0UL
+            let rwRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap
+            var stage uint64 = 0UL
+            if SipAbi.VmoGrant(vmo, rwRights, out rwGrant) != 0L || SipAbi.VmoMap(
+                0UL,
+                rwGrant,
+                PrivateStageBase,
+                0UL,
+                aligned,
+                SipAbi.ProtReadWrite,
+                out stage
+            ) != 0L {
+                let _ = SipAbi.CapRevoke(vmo, 1UL)
+                PicoSyncTable.ReleaseSpinLock(0x10UL)
+                return -12L
+            }
+            if copyLen > 0UL {
+                SipAbi.MemCopy(stage, fileBase + fileOff, copyLen)
+            }
+            if SipAbi.CapRevoke(vmo, 0UL) != 0L {
+                let _ = SipAbi.CapRevoke(vmo, 1UL)
+                PicoSyncTable.ReleaseSpinLock(0x10UL)
+                return -12L
+            }
+            let finalProt = if isExec {
+                SipAbi.ProtReadExec
+            } else {
+                SipAbi.ProtRead
+            }
+            if SipAbi.VmoMap(0UL, vmo, target, 0UL, aligned, finalProt, out mapped) != 0L {
+                let _ = SipAbi.CapRevoke(vmo, 1UL)
+                PicoSyncTable.ReleaseSpinLock(0x10UL)
+                return -12L
+            }
+        }
+
+        if !fixedMap {
+            _allocCursor = target + aligned + 4096UL
+        }
+        _addr[slot] = mapped
+        _bytes[slot] = aligned
+        _vmo[slot] = vmo
+        _vmoOff[slot] = 0UL
+        _kind[slot] = KindOwnedVmo
+        PicoSyncTable.ReleaseSpinLock(0x10UL)
+        return int64(mapped)
     }
 
     /// Applies Linux mprotect semantics across a page-aligned range, enforcing W^X, committing PROT_NONE reservations, and unmapping PROT_NONE guard pages.

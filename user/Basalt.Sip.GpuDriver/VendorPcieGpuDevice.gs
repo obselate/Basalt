@@ -1,0 +1,316 @@
+package Basalt.Sip.GpuDriver
+
+import Basalt.Sip.Common
+
+/// Drives bare-metal vendor PCIe Class 0x03 GPUs (AMD Radeon CRTC and 2D blit engine, Intel, and NVIDIA ReBAR VRAM apertures) inside the Ring-3 IOMMU capsule.
+public shared class VendorPcieGpuDevice {
+    /// Virtual mapping base for the vendor GPU non-prefetchable MMIO control register BAR (UC+NX).
+    public const MmioVirtBase uint64 = 0x0000008004000000UL
+
+    /// Virtual mapping base for the vendor GPU 64 KiB IOMMU command ring DMA VMO.
+    public const DmaVirtBase uint64 = 0x0000008005000000UL
+
+    /// Virtual mapping base for the vendor GPU prefetchable linear VRAM aperture (WC+NX, up to 256 MiB).
+    public const VramVirtBase uint64 = 0x0000008020000000UL
+
+    /// Non-identity 4 GiB IOVA base for the vendor GPU 64 KiB DMA command ring VMO.
+    public const QueueIova uint64 = 0x0000000100000000UL
+
+    /// Byte length of the vendor GPU command ring DMA VMO (64 KiB).
+    public const DmaVmoBytes uint64 = 65536UL
+
+    /// Maximum linear VRAM BAR aperture mapped by Call 13 (256 MiB).
+    private const MaxMappedVramBytes uint64 = 268435456UL
+
+    /// Offscreen VRAM byte offset used as the source surface for AMD Radeon hardware 2D GUI engine blits (2 MiB).
+    private const StagingVramOffset uint64 = 0x00200000UL
+
+    /// Radeon MMIO register offset for CRTC_GEN_CNTL.
+    private const RegCrtcGenCntl uint64 = 0x0050UL
+
+    /// Radeon MMIO register offset for CRTC_EXT_CNTL.
+    private const RegCrtcExtCntl uint64 = 0x0054UL
+
+    /// Radeon MMIO register offset for CRTC_H_TOTAL_DISP.
+    private const RegCrtcHTotalDisp uint64 = 0x0200UL
+
+    /// Radeon MMIO register offset for CRTC_V_TOTAL_DISP.
+    private const RegCrtcVTotalDisp uint64 = 0x0208UL
+
+    /// Radeon MMIO register offset for CRTC_OFFSET.
+    private const RegCrtcOffset uint64 = 0x0224UL
+
+    /// Radeon MMIO register offset for CRTC_PITCH.
+    private const RegCrtcPitch uint64 = 0x022CUL
+
+    /// Radeon 2D engine MMIO register offset for SRC_PITCH_OFFSET.
+    private const RegSrcPitchOffset uint64 = 0x1428UL
+
+    /// Radeon 2D engine MMIO register offset for DST_PITCH_OFFSET.
+    private const RegDstPitchOffset uint64 = 0x142CUL
+
+    /// Radeon 2D engine MMIO register offset for SRC_Y_X.
+    private const RegSrcYX uint64 = 0x1434UL
+
+    /// Radeon 2D engine MMIO register offset for DST_Y_X.
+    private const RegDstYX uint64 = 0x1438UL
+
+    /// Radeon 2D engine MMIO register offset for DST_HEIGHT_WIDTH (triggers 2D blit).
+    private const RegDstHeightWidth uint64 = 0x143CUL
+
+    /// Radeon 2D engine MMIO register offset for DP_GUI_MASTER_CNTL.
+    private const RegDpGuiMasterCntl uint64 = 0x146CUL
+
+    /// Radeon 2D engine MMIO register offset for DP_CNTL.
+    private const RegDpCntl uint64 = 0x16C0UL
+
+    /// Radeon 2D engine MMIO register offset for DEFAULT_SC_BOTTOM_RIGHT.
+    private const RegDefaultScBottomRight uint64 = 0x16E8UL
+
+    /// Non-zero when a vendor PCIe Class 0x03 GPU initialized cleanly inside GPUDRV.EXE.
+    public var IsActive bool = false
+
+    /// Discovered PCI Vendor ID (0x1002 AMD, 0x8086 Intel, or 0x10DE NVIDIA).
+    public var VendorId uint16 = 0U
+
+    /// Discovered PCI Device ID of the vendor GPU.
+    public var DeviceId uint16 = 0U
+
+    /// Mapped byte length of the vendor GPU MMIO control register BAR.
+    public var MmioMappedBytes uint64 = 0UL
+
+    /// Mapped byte length of the vendor GPU linear VRAM BAR aperture.
+    public var VramMappedBytes uint64 = 0UL
+
+    /// Cumulative count of hardware VRAM scanout presents or 2D engine blits executed.
+    public var HwBlitCount uint64 = 0UL
+
+    /// 64-bit FNV-1a digest read back directly from active hardware VRAM scanout memory after the most recent present.
+    public var LastVramScanoutHash uint64 = 0UL
+
+    /// Diagnostic code recorded if vendor PCIe GPU initialization fails.
+    public var LastInitError uint64 = 0UL
+
+    /// Derived DeviceCap lease handle for the vendor PCIe GPU.
+    private var _devCap uint64 = 0UL
+
+    /// 64 KiB DMA command ring VMO bound into the vendor GPU IOMMU domain.
+    private var _dmaVmo uint64 = 0UL
+
+    /// Optional kernel-mediated MSI-X or MSI IRQ event handle.
+    private var _irqHandle uint64 = 0UL
+
+    /// True when direct AMD Radeon RV100 or Rage128 CRTC and 2D GUI hardware blit registers are active.
+    private var _useRadeon2DEngine bool = false
+
+    /// Active byte offset inside mapped BAR VRAM where scanout pixels reside.
+    private var _scanoutVramOffset uint64 = 0UL
+
+    /// Active hardware scanout width in pixels.
+    private var _scanoutWidth uint32 = VulkanCapsuleProtocol.DesktopWidth
+
+    /// Active hardware scanout height in pixels.
+    private var _scanoutHeight uint32 = VulkanCapsuleProtocol.DesktopHeight
+
+    /// Active hardware scanout stride in bytes.
+    private var _scanoutStrideBytes uint32 = VulkanCapsuleProtocol.DesktopStrideBytes
+
+    /// Initializes the bare-metal vendor PCIe GPU backend, mapping MMIO and WC VRAM BARs via Call 13 and binding an IOMMU command ring via Call 12.
+    /// @param devCap Derived DeviceCap lease handle for the vendor PCIe GPU.
+    /// @param vendorAndDevicePacked Low 16 bits Vendor ID, bits 31..16 Device ID, high 32 bits MSI-X vector count.
+    /// @param mmioBarPacked Bits 63..56 MMIO BAR index, bits 55..0 BAR byte size.
+    /// @param vramBarPacked Bits 63..56 VRAM BAR index, bits 55..0 BAR byte size.
+    /// @param bar0Phys Physical base address of BAR 0 for bare-metal UEFI GOP aperture overlap detection.
+    /// @param gopPhysBase Physical base address of the UEFI GOP framebuffer, or 0.
+    /// @returns True when the vendor PCIe GPU initialized cleanly.
+    public func Initialize(
+        devCap uint64,
+        vendorAndDevicePacked uint64,
+        mmioBarPacked uint64,
+        vramBarPacked uint64,
+        bar0Phys uint64,
+        gopPhysBase uint64
+    ) bool {
+        IsActive = false
+        VendorId = 0U
+        DeviceId = 0U
+        MmioMappedBytes = 0UL
+        VramMappedBytes = 0UL
+        HwBlitCount = 0UL
+        LastVramScanoutHash = 0UL
+        LastInitError = 0UL
+        _devCap = devCap
+        _dmaVmo = 0UL
+        _irqHandle = 0UL
+        _useRadeon2DEngine = false
+        _scanoutVramOffset = 0UL
+
+        if devCap == 0UL {
+            return false
+        }
+
+        VendorId = uint16(vendorAndDevicePacked & 0xFFFFUL)
+        DeviceId = uint16((vendorAndDevicePacked >> 16) & 0xFFFFUL)
+        let msixCount = vendorAndDevicePacked >> 32
+        let mmioBarIdx = mmioBarPacked >> 56
+        let mmioSize = mmioBarPacked & 0x00FFFFFFFFFFFFFFUL
+        let vramBarIdx = vramBarPacked >> 56
+        let vramSize = vramBarPacked & 0x00FFFFFFFFFFFFFFUL
+
+        if mmioBarIdx >= 6UL || vramBarIdx >= 6UL || mmioSize < 0x4000UL || vramSize < 0x400000UL {
+            LastInitError = 0xDEAD3C61UL
+            return false
+        }
+
+        let clampedVram = if vramSize > MaxMappedVramBytes {
+            MaxMappedVramBytes
+        } else {
+            vramSize
+        }
+
+        var mmioVirt uint64 = 0UL
+        if SipAbi.MmioMapBar(devCap, mmioBarIdx, MmioVirtBase, out mmioVirt) != 0L {
+            LastInitError = 0xDEAD3C62UL
+            return false
+        }
+        MmioMappedBytes = mmioSize
+
+        var vramVirt uint64 = 0UL
+        if SipAbi.MmioMapBar(devCap, vramBarIdx, VramVirtBase, out vramVirt) != 0L {
+            LastInitError = 0xDEAD3C63UL
+            ShutdownHardware()
+            return false
+        }
+        VramMappedBytes = clampedVram
+
+        var dmaMapped uint64 = 0UL
+        if SipAbi.VmoCreate(DmaVmoBytes, out _dmaVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            _dmaVmo,
+            DmaVirtBase,
+            0UL,
+            DmaVmoBytes,
+            SipAbi.ProtReadWrite,
+            out dmaMapped
+        ) != 0L ||
+            SipAbi.IommuBindVmo(devCap, _dmaVmo, QueueIova, SipAbi.DmaReadWrite) != 0L {
+            LastInitError = 0xDEAD3C64UL
+            ShutdownHardware()
+            return false
+        }
+        SipAbi.MemZero(DmaVirtBase, DmaVmoBytes)
+
+        if msixCount > 0UL {
+            var irqH uint64 = 0UL
+            if SipAbi.IrqBindEvent(devCap, 0UL, out irqH) == 0L {
+                _irqHandle = irqH
+            }
+        }
+
+        if VendorId == VulkanCapsuleProtocol.PciVendorAmd &&
+            (DeviceId == 0x5159U || DeviceId == 0x5046U || DeviceId == 0x5056U) &&
+            clampedVram >= 0x00400000UL {
+            _useRadeon2DEngine = true
+            _scanoutVramOffset = 0UL
+            _scanoutWidth = VulkanCapsuleProtocol.DesktopWidth
+            _scanoutHeight = VulkanCapsuleProtocol.DesktopHeight
+            _scanoutStrideBytes = VulkanCapsuleProtocol.DesktopStrideBytes
+            ConfigureRadeonCrtc()
+        } else if bar0Phys != 0UL && gopPhysBase >= bar0Phys && (gopPhysBase - bar0Phys) < clampedVram {
+            _scanoutVramOffset = gopPhysBase - bar0Phys
+        }
+
+        IsActive = true
+        return true
+    }
+
+    /// Programs AMD Radeon RV100 or Rage128 CRTC registers for 640x480 32-bpp B8G8R8A8 linear scanout at VRAM offset 0.
+    private func ConfigureRadeonCrtc() void {
+        let crtcGen = (6U << 8) | (1U << 24) | (1U << 25)
+        let hTotalDisp = (((_scanoutWidth / 8U) - 1U) << 16) | ((800U / 8U) - 1U)
+        let vTotalDisp = ((_scanoutHeight - 1U) << 16) | (525U - 1U)
+        SipAbi.WriteU32(MmioVirtBase + RegCrtcExtCntl, 0x00008048U)
+        SipAbi.WriteU32(MmioVirtBase + RegCrtcGenCntl, crtcGen)
+        SipAbi.WriteU32(MmioVirtBase + RegCrtcHTotalDisp, hTotalDisp)
+        SipAbi.WriteU32(MmioVirtBase + RegCrtcVTotalDisp, vTotalDisp)
+        SipAbi.WriteU32(MmioVirtBase + RegCrtcOffset, 0U)
+        SipAbi.WriteU32(MmioVirtBase + RegCrtcPitch, _scanoutWidth / 8U)
+        SipAbi.WriteU32(MmioVirtBase + RegDefaultScBottomRight, 0x1FFF1FFFU)
+        SipAbi.MemoryFence()
+    }
+
+    /// Presents a composited B8G8R8A8 frame into hardware vendor GPU VRAM, invoking the Radeon 2D GUI hardware blit engine when active and reading back the VRAM scanout digest.
+    /// @param srcVaddr Readable virtual base address of the source swapchain image.
+    /// @param width Frame width in pixels.
+    /// @param height Frame height in pixels.
+    /// @param strideBytes Source row stride in bytes.
+    /// @returns True when the hardware present and VRAM scanout readback succeeded.
+    public func PresentFrame(srcVaddr uint64, width uint32, height uint32, strideBytes uint32) bool {
+        if !IsActive || srcVaddr < 0x10000UL || width == 0U || height == 0U || strideBytes < (width * 4U) {
+            return false
+        }
+
+        let frameBytes = uint64(strideBytes) * uint64(height)
+        if _useRadeon2DEngine && (StagingVramOffset + frameBytes) <= VramMappedBytes {
+            SipAbi.MemCopy(VramVirtBase + StagingVramOffset, srcVaddr, frameBytes)
+            SipAbi.MemoryFence()
+
+            let pitchField = (strideBytes >> 6) << 22
+            let srcPitchOff = pitchField | uint32(StagingVramOffset >> 10)
+            let dstPitchOff = pitchField | uint32(_scanoutVramOffset >> 10)
+            let guiMaster = 0x03U | (15U << 4) | (6U << 8) | (3U << 12) | (0xCCU << 16) | (2U << 24)
+
+            SipAbi.WriteU32(MmioVirtBase + RegDefaultScBottomRight, 0x1FFF1FFFU)
+            SipAbi.WriteU32(MmioVirtBase + RegSrcPitchOffset, srcPitchOff)
+            SipAbi.WriteU32(MmioVirtBase + RegDstPitchOffset, dstPitchOff)
+            SipAbi.WriteU32(MmioVirtBase + RegDpGuiMasterCntl, guiMaster)
+            SipAbi.WriteU32(MmioVirtBase + RegDpCntl, 0x03U)
+            SipAbi.WriteU32(MmioVirtBase + RegSrcYX, 0U)
+            SipAbi.WriteU32(MmioVirtBase + RegDstYX, 0U)
+            SipAbi.WriteU32(MmioVirtBase + RegDstHeightWidth, (height << 16) | width)
+            SipAbi.MemoryFence()
+
+            LastVramScanoutHash = VulkanCapsuleProtocol.ComputeFnv1a64Aligned8(
+                VramVirtBase + _scanoutVramOffset,
+                frameBytes
+            )
+            HwBlitCount = HwBlitCount + 1UL
+            return true
+        }
+
+        if (_scanoutVramOffset + frameBytes) > VramMappedBytes {
+            return false
+        }
+        SipAbi.MemCopy(VramVirtBase + _scanoutVramOffset, srcVaddr, frameBytes)
+        SipAbi.MemoryFence()
+        LastVramScanoutHash = VulkanCapsuleProtocol.ComputeFnv1a64Aligned8(
+            VramVirtBase + _scanoutVramOffset,
+            frameBytes
+        )
+        HwBlitCount = HwBlitCount + 1UL
+        return true
+    }
+
+    /// Unbinds DMA rings, revokes IRQ handles, and releases the vendor GPU DeviceCap lease cleanly.
+    public func ShutdownHardware() void {
+        IsActive = false
+        if _irqHandle != 0UL {
+            let _ = SipAbi.CapRevoke(_irqHandle, 0UL)
+            _irqHandle = 0UL
+        }
+        if _dmaVmo != 0UL {
+            if _devCap != 0UL {
+                let _ = SipAbi.IommuUnbindVmo(_devCap, _dmaVmo, QueueIova)
+            }
+            let _ = SipAbi.VmoUnmap(0UL, _dmaVmo, DmaVirtBase, 0UL, DmaVmoBytes)
+            let _ = SipAbi.CapRevoke(_dmaVmo, 1UL)
+            _dmaVmo = 0UL
+        }
+        if _devCap != 0UL {
+            let _ = SipAbi.CapRevoke(_devCap, 0UL)
+            _devCap = 0UL
+        }
+        MmioMappedBytes = 0UL
+        VramMappedBytes = 0UL
+    }
+}

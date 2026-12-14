@@ -1335,19 +1335,30 @@ namespace Basalt.Kernel.Tests
             Assert(AcpiIommu.TryMatchDrhdUnit(0, (ushort)((4 << 3) | 0), out byte explicitUnit) && explicitUnit == 0, "Explicit DMAR device scope match failed");
             Assert(AcpiIommu.TryMatchDrhdUnit(0, (ushort)((9 << 3) | 0), out byte fallbackUnit) && fallbackUnit == 1, "INCLUDE_PCI_ALL fallback match failed");
 
-            byte[] ivrs = new byte[48 + 24];
+            byte[] ivrs = new byte[48 + 40 + 4 + 4 + 4 + 4];
             ivrs[0] = (byte)'I'; ivrs[1] = (byte)'V'; ivrs[2] = (byte)'R'; ivrs[3] = (byte)'S';
             BitConverter.TryWriteBytes(ivrs.AsSpan(4, 4), (uint)ivrs.Length);
-            ivrs[48] = 0x10;
-            BitConverter.TryWriteBytes(ivrs.AsSpan(50, 2), (ushort)24);
-            BitConverter.TryWriteBytes(ivrs.AsSpan(52, 2), (ushort)0x0002);
+            ivrs[48] = 0x11;
+            BitConverter.TryWriteBytes(ivrs.AsSpan(50, 2), (ushort)(40 + 16));
+            BitConverter.TryWriteBytes(ivrs.AsSpan(52, 2), (ushort)0x0008);
             BitConverter.TryWriteBytes(ivrs.AsSpan(56, 8), 0xFEB0_0000UL);
+            BitConverter.TryWriteBytes(ivrs.AsSpan(72, 8), 0x0000_0000_0000_29D7UL);
+            ivrs[88] = 2;
+            BitConverter.TryWriteBytes(ivrs.AsSpan(89, 2), (ushort)0x0020);
+            ivrs[92] = 3;
+            BitConverter.TryWriteBytes(ivrs.AsSpan(93, 2), (ushort)0x0100);
+            ivrs[96] = 4;
+            BitConverter.TryWriteBytes(ivrs.AsSpan(97, 2), (ushort)0x01FF);
+            ivrs[100] = 1;
             FixAcpiChecksum(ivrs);
             fixed (byte* ip = ivrs)
             {
                 AcpiIommu.ParseIvrsTable(ip, (uint)ivrs.Length);
             }
-            Assert(AcpiIommu.IvrsFound && AcpiIommu.IvhdCount == 1u && AcpiIommu.GetIvhdUnit(0)->IommuBasePhys == 0xFEB0_0000UL, "IVRS IVHD parse mismatch");
+            Assert(AcpiIommu.IvrsFound && AcpiIommu.IvhdCount == 1u && AcpiIommu.GetIvhdUnit(0)->IommuBasePhys == 0xFEB0_0000UL && AcpiIommu.GetIvhdUnit(0)->EfrImage == 0x29D7UL, "IVRS IVHD parse mismatch");
+            Assert(AcpiIommu.TryMatchIvhdUnit(0, 0x0020, out byte ivhdMatch0) && ivhdMatch0 == 0, "IVHD explicit BDF scope match failed");
+            Assert(AcpiIommu.TryMatchIvhdUnit(0, 0x0140, out byte ivhdMatch1) && ivhdMatch1 == 0, "IVHD range BDF scope match failed");
+            Assert(AcpiIommu.TryMatchIvhdUnit(0, 0x0500, out byte ivhdMatch2) && ivhdMatch2 == 0, "IVHD IncludeAll fallback match failed");
 
             ulong baseline = PhysicalAllocator.FreeFrameCount;
             const ulong synthBarPhys = 0x0008_0000UL;
@@ -1441,10 +1452,35 @@ namespace Basalt.Kernel.Tests
             Assert(IommuDomainStore.GetDevicePtr(devId)->OwnerTaskId == 0 && IommuDomainStore.GetDevicePtr(devId)->SlptRootPhys == 0, "Task destruction must release DeviceCap and SLPT frames");
 
             IommuDomainStore.ActivateHardware(IommuBackendKind.AmdVi, slptLevels: 4, agawCode: 2, coherent: true);
-            Assert(!IommuDomainStore.IsHardwareActive && IommuDomainStore.BackendKind == IommuBackendKind.None, "Unsupported AMD-Vi runtime backend must remain inactive at IommuRequired");
+            Assert(IommuDomainStore.IsHardwareActive && IommuDomainStore.BackendKind == IommuBackendKind.AmdVi, "AMD-Vi runtime backend activation failed");
             Assert(IommuDomainStore.GrantDeviceToTask(drvB, devId, out ulong devCapB) == KernelStatus.Ok, "Re-grant DeviceCap after teardown failed");
             Assert(VmoStore.Create(drvB, PageTables.Page4K, 0, out ulong amdVmo) == KernelStatus.Ok, "AMD-Vi VMO create failed");
-            Assert(IommuDomainStore.BindVmo(drvB, devCapB, amdVmo, 0x1_0000_0000UL, DmaRights.ReadWrite) == KernelStatus.IommuRequired, "AMD-Vi BindVmo must fail closed with IommuRequired");
+            Assert(IommuDomainStore.BindVmo(drvB, devCapB, amdVmo, 0x1_0000_0000UL, DmaRights.ReadWrite) == KernelStatus.Ok, "AMD-Vi BindVmo RW failed");
+            ulong amdSlptRoot = IommuDomainStore.GetDevicePtr(devId)->SlptRootPhys;
+            ulong amdDirEntry = *(ulong*)KernelPlatform.PhysToVirt(amdSlptRoot);
+            Assert((amdDirEntry & 1UL) == 1UL && ((amdDirEntry >> 9) & 7UL) == 3UL && (amdDirEntry & (3UL << 61)) == (3UL << 61), "AMD-Vi L4 directory PTE encoding mismatch");
+            Assert(IommuDomainStore.TryLookupSlptLeaf(amdSlptRoot, 0x1_0000_0000UL, out ulong amdLeaf) && (amdLeaf & 1UL) == 1UL && ((amdLeaf >> 9) & 7UL) == 0UL && (amdLeaf & (3UL << 61)) == (3UL << 61), "AMD-Vi RW leaf PTE encoding mismatch");
+
+            Assert(IommuDomainStore.BindVmo(drvB, devCapB, amdVmo, 0x1_0000_0000UL, DmaRights.None) == KernelStatus.Ok, "AMD-Vi selective unbind failed");
+            IommuDomainStore.ActivateHardware(IommuBackendKind.None, slptLevels: 4, agawCode: 2, coherent: true);
+            Assert(!IommuDomainStore.IsHardwareActive && IommuDomainStore.BackendKind == IommuBackendKind.None, "Inactive IOMMU backend must remain fail-closed");
+            Assert(IommuDomainStore.BindVmo(drvB, devCapB, amdVmo, 0x1_0000_0000UL, DmaRights.ReadWrite) == KernelStatus.IommuRequired, "Inactive IOMMU BindVmo must fail closed with IommuRequired");
+
+            DeviceDescriptor gpuDesc = default;
+            gpuDesc.Segment = 0;
+            gpuDesc.Bdf = (ushort)((2 << 3) | 0);
+            gpuDesc.VendorDeviceId = 0x5159_1002u;
+            gpuDesc.ClassRev = 0x0300_0000u;
+            gpuDesc.UnitIndex = 0;
+            gpuDesc.BarPrefetchableMask = 0x01;
+            gpuDesc.BarBasePhys[0] = synthBarPhys;
+            gpuDesc.BarByteSize[0] = 2UL * PageTables.Page4K;
+            uint gpuDevId = IommuDomainStore.RegisterDiscoveredDevice(in gpuDesc);
+            Assert(gpuDevId == 2u, "Vendor GPU synthetic device registration failed");
+            IommuDomainStore.ActivateHardware(IommuBackendKind.AmdVi, slptLevels: 4, agawCode: 2, coherent: true);
+            Assert(IommuDomainStore.GrantDeviceToTask(drvB, gpuDevId, out ulong gpuCapB) == KernelStatus.Ok, "Vendor GPU DeviceCap grant failed");
+            Assert(IommuDomainStore.MapMmioBar(drvB, gpuCapB, 0u, 0x0000_0080_0300_0000UL, out ulong gpuVramMapped) == KernelStatus.Ok, "Prefetchable VRAM BAR map failed");
+            Assert(PageTables.TryLookupUserPte(drvB->Pml4Physical, gpuVramMapped, out ulong vramPte) && (vramPte & (PageTables.PtePat4K | PageTables.PteNx)) == (PageTables.PtePat4K | PageTables.PteNx) && (vramPte & (PageTables.PtePcd | PageTables.PtePwt)) == 0UL, "Prefetchable non-MSI-X BAR must map WC+NX (PAT PA4)");
 
             TaskManager.DestroyHostTask(drvB);
 
