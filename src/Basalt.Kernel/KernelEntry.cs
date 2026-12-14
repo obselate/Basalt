@@ -329,7 +329,7 @@ namespace Basalt.Kernel
                     targetRounds: 1UL,
                     seed: config.Seed,
                     bootSmoke: config.BootSmoke,
-                    timeoutSeconds: 10UL,
+                    timeoutSeconds: 20UL,
                     handoffRes);
                 Telemetry.Begin("boot", "root_handoff", handoffOk ? "pass" : "fail");
                 Telemetry.FieldDec("tsc_hz", handoffRes[1]);
@@ -341,6 +341,9 @@ namespace Basalt.Kernel
                 Telemetry.FieldDec("gop_handoff", handoffRes[8]);
                 Telemetry.FieldDec("gpu_pci", handoffRes[9]);
                 Telemetry.FieldDec("wave3a_runtime", handoffRes[12]);
+                Telemetry.FieldDec("svc_bus", handoffRes[13]);
+                Telemetry.FieldDec("fs_persisted", handoffRes[14]);
+                Telemetry.FieldDec("shell_pipes", handoffRes[15]);
                 Telemetry.End();
                 if (!handoffOk)
                 {
@@ -352,6 +355,12 @@ namespace Basalt.Kernel
                     SerialCom1.WriteHex(handoffRes[9]);
                     SerialCom1.Write(" w3=");
                     SerialCom1.WriteHex(handoffRes[12]);
+                    SerialCom1.Write(" svc=");
+                    SerialCom1.WriteHex(handoffRes[13]);
+                    SerialCom1.Write(" fs=");
+                    SerialCom1.WriteHex(handoffRes[14]);
+                    SerialCom1.Write(" sh=");
+                    SerialCom1.WriteHex(handoffRes[15]);
                     SerialCom1.WriteLine(")");
                     GopConsole.FillBanner(0x00CC2222u, 32);
                     CpuNative.QemuExit(0x21);

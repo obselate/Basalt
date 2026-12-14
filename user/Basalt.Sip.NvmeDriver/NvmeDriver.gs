@@ -44,6 +44,9 @@ public shared class NvmeDriverProgram {
     /// Execution mode running continuous 2-queue NVMe DMA until force-killed mid-DMA in Stage 6.
     public const ModeContinuousMultiQueueDma uint64 = 4UL
 
+    /// Autonomous bootstrap sub-mode running the production multi-client zero-copy block-I/O service.
+    public const ModeBlockService uint64 = 10UL
+
     /// Number of entries in each NVMe Submission and Completion Queue.
     private const QueueDepth uint32 = 16U
 
@@ -95,17 +98,25 @@ public shared class NvmeDriverProgram {
             let _ = SipAbi.RingSignal(childBootEp)
             return
         }
-        if SipAbi.CapRevoke(coordVmo, 1UL) != 0L {
-            FailAndSignal(CoordBase, childBootEp, 0xDEAD0901UL)
-            return
-        }
 
         let subMode = SipAbi.ReadU64(CoordBase + 0x00UL)
         let seed = SipAbi.ReadU64(CoordBase + 0x08UL)
         let bar0Size = SipAbi.ReadU64(CoordBase + 0x10UL)
         let msixVectors = SipAbi.ReadU64(CoordBase + 0x18UL)
         if bar0Size < 0x4000UL || msixVectors < 2UL {
-            FailAndSignal(CoordBase, childBootEp, 0xDEAD0902UL)
+            let _ = SipAbi.VmoUnmap(0UL, coordVmo, CoordBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(coordVmo, 1UL)
+            let _ = SipAbi.RingSignal(childBootEp)
+            return
+        }
+
+        if subMode == ModeBlockService {
+            NvmeBlockService.Run(devCap, childBootEp, coordVmo, CoordBase)
+            return
+        }
+
+        if SipAbi.CapRevoke(coordVmo, 1UL) != 0L {
+            FailAndSignal(CoordBase, childBootEp, 0xDEAD0901UL)
             return
         }
 
@@ -844,7 +855,7 @@ public shared class NvmeDriverProgram {
     /// @param dw10 Command-specific dword 10.
     /// @param dw11 Command-specific dword 11.
     /// @param dw12 Command-specific dword 12.
-    private func WriteSqe(
+    public func WriteSqe(
         sqVaddr uint64,
         slot uint32,
         opcode uint32,
@@ -888,7 +899,7 @@ public shared class NvmeDriverProgram {
     /// @param phase Expected Completion Queue phase bit flipped on wrap.
     /// @param irqWakeups Running count of WaitSetWait interrupt wakeups observed.
     /// @returns True when the CQE completes with zero NVMe status code.
-    private func SubmitAndAwait(
+    public func SubmitAndAwait(
         barVirt uint64,
         dstrdBytes uint64,
         qid uint64,
@@ -951,7 +962,7 @@ public shared class NvmeDriverProgram {
     /// @param barVirt Mapped BAR0 virtual base address.
     /// @param expectReady True to wait for RDY=1, or false to wait for RDY=0.
     /// @returns True when CSTS.RDY reaches the expected state without CFS fatal error.
-    private func WaitControllerReady(barVirt uint64, expectReady bool) bool {
+    public func WaitControllerReady(barVirt uint64, expectReady bool) bool {
         var i uint64 = 0UL
         while i < ReadySpinLimit {
             let csts = SipAbi.ReadU32(barVirt + 0x1CUL)

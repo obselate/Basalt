@@ -1,0 +1,879 @@
+package Basalt.Sip.NvmeDriver
+
+import Basalt.Sip.Common
+
+/// Production Ring-3 NVMe zero-copy block-I/O service multiplexing up to 4 concurrent client sessions over hardware VT-d DMA and MSI-X.
+public shared class NvmeBlockService {
+    /// Virtual base address for the 4 KiB WaitSetWait handle-array VMO.
+    private const WaitArrayVaddr uint64 = 0x0000008002700000UL
+
+    /// Virtual base address for mapped client 4 KiB SPSC block session rings.
+    private const ClientRingBase uint64 = 0x0000008002800000UL
+
+    /// Non-identity 12 GiB IOVA base aperture for client-registered DMA buffer VMOs.
+    private const ClientDmaIovaBase uint64 = 0x0000000300000000UL
+
+    /// Maximum concurrent client sessions supported by the block service.
+    private const MaxClients int32 = 4
+
+    /// Maximum registered DMA buffer VMOs per client session.
+    private const MaxBufsPerClient int32 = 8
+
+    /// Maximum 4 KiB pages allowed per registered client DMA buffer (64 KiB).
+    private const MaxPagesPerBuffer uint64 = 16UL
+
+    /// Executes the persistent multi-client NVMe zero-copy block-I/O service loop until CtrlOpShutdown or control-channel closure.
+    /// @param devCap Leased DeviceCap capability handle for the PCIe NVMe controller.
+    /// @param ctrlEp Supervisor control channel endpoint handle (slot 0).
+    /// @param ctrlRingVmo Derived VMO handle backing <paramref name="ctrlRingVaddr"/>.
+    /// @param ctrlRingVaddr Mapped 4 KiB virtual address of the supervisor control ring.
+    public func Run(devCap uint64, ctrlEp uint64, ctrlRingVmo uint64, ctrlRingVaddr uint64) void {
+        var barVirt uint64 = 0UL
+        var queueVmo uint64 = 0UL
+        var idVmo uint64 = 0UL
+        var waitVmo uint64 = 0UL
+        var queueMapped uint64 = 0UL
+        var idMapped uint64 = 0UL
+        var waitMapped uint64 = 0UL
+        var adminIrq uint64 = 0UL
+        var ioIrq uint64 = 0UL
+
+        var initOk bool = SipAbi.MmioMapBar(devCap, 0UL, NvmeDriverProgram.Bar0Base, out barVirt) == 0L
+        if initOk {
+            initOk = SipAbi.VmoCreate(NvmeDriverProgram.BufferVmoBytes, out queueVmo) == 0L
+        }
+        if initOk {
+            initOk = SipAbi.VmoMap(
+                0UL,
+                queueVmo,
+                NvmeDriverProgram.QueueVaddr,
+                0UL,
+                NvmeDriverProgram.BufferVmoBytes,
+                SipAbi.ProtReadWrite,
+                out queueMapped
+            ) == 0L
+        }
+        if initOk {
+            initOk = SipAbi.IommuBindVmo(devCap, queueVmo, NvmeDriverProgram.QueueIova, SipAbi.DmaReadWrite) == 0L
+        }
+        if initOk {
+            initOk = SipAbi.VmoCreate(4096UL, out idVmo) == 0L
+        }
+        if initOk {
+            initOk = SipAbi.VmoMap(
+                0UL,
+                idVmo,
+                NvmeDriverProgram.DataVaddr,
+                0UL,
+                4096UL,
+                SipAbi.ProtReadWrite,
+                out idMapped
+            ) == 0L
+        }
+        if initOk {
+            initOk = SipAbi.IommuBindVmo(devCap, idVmo, NvmeDriverProgram.DataIova, SipAbi.DmaReadWrite) == 0L
+        }
+        if initOk {
+            initOk = SipAbi.VmoCreate(4096UL, out waitVmo) == 0L
+        }
+        if initOk {
+            initOk = SipAbi.VmoMap(
+                0UL,
+                waitVmo,
+                WaitArrayVaddr,
+                0UL,
+                4096UL,
+                SipAbi.ProtReadWrite,
+                out waitMapped
+            ) == 0L
+        }
+        if initOk {
+            initOk = SipAbi.IrqBindEvent(devCap, 0UL, out adminIrq) == 0L
+        }
+        if initOk {
+            initOk = SipAbi.IrqBindEvent(devCap, 1UL, out ioIrq) == 0L
+        }
+        if !initOk {
+            CleanupHardware(
+                devCap,
+                queueVmo,
+                idVmo,
+                waitVmo,
+                adminIrq,
+                ioIrq,
+                ctrlRingVmo,
+                ctrlRingVaddr,
+                ctrlEp,
+                0xDEAD3B01UL
+            )
+            return
+        }
+
+        let cap = SipAbi.ReadU64(barVirt + 0x00UL)
+        let dstrdBytes = 4UL << int32((cap >> 32) & 0xFUL)
+
+        let ccCur = SipAbi.ReadU32(barVirt + 0x14UL)
+        if (ccCur & 1U) != 0U {
+            SipAbi.WriteU32(barVirt + 0x14UL, ccCur & 0xFFFFFFFEU)
+            if !NvmeDriverProgram.WaitControllerReady(barVirt, false) {
+                CleanupHardware(
+                    devCap,
+                    queueVmo,
+                    idVmo,
+                    waitVmo,
+                    adminIrq,
+                    ioIrq,
+                    ctrlRingVmo,
+                    ctrlRingVaddr,
+                    ctrlEp,
+                    0xDEAD3B02UL
+                )
+                return
+            }
+        }
+
+        SipAbi.WriteU32(barVirt + 0x24UL, 0x000F000FU)
+        SipAbi.WriteU64(barVirt + 0x28UL, NvmeDriverProgram.QueueIova)
+        SipAbi.WriteU64(barVirt + 0x30UL, NvmeDriverProgram.QueueIova + 0x1000UL)
+        SipAbi.MemoryFence()
+        SipAbi.WriteU32(barVirt + 0x14UL, 0x00460001U)
+        if !NvmeDriverProgram.WaitControllerReady(barVirt, true) {
+            CleanupHardware(
+                devCap,
+                queueVmo,
+                idVmo,
+                waitVmo,
+                adminIrq,
+                ioIrq,
+                ctrlRingVmo,
+                ctrlRingVaddr,
+                ctrlEp,
+                0xDEAD3B03UL
+            )
+            return
+        }
+
+        var adminSqTail uint32 = 0U
+        var adminCqHead uint32 = 0U
+        var adminPhase uint32 = 1U
+        var adminIrqs uint64 = 0UL
+        var nextCid uint32 = 1U
+
+        if !NvmeDriverProgram.SubmitAndAwait(
+            barVirt,
+            dstrdBytes,
+            0UL,
+            NvmeDriverProgram.QueueVaddr + 0x0000UL,
+            NvmeDriverProgram.QueueVaddr + 0x1000UL,
+            adminIrq,
+            0x06U,
+            nextCid,
+            0U,
+            NvmeDriverProgram.DataIova,
+            1U,
+            0U,
+            0U,
+            ref adminSqTail,
+            ref adminCqHead,
+            ref adminPhase,
+            ref adminIrqs
+        ) {
+            CleanupHardware(
+                devCap,
+                queueVmo,
+                idVmo,
+                waitVmo,
+                adminIrq,
+                ioIrq,
+                ctrlRingVmo,
+                ctrlRingVaddr,
+                ctrlEp,
+                0xDEAD3B04UL
+            )
+            return
+        }
+        nextCid = nextCid + 1U
+
+        let serialWord = SipAbi.ReadU64(NvmeDriverProgram.DataVaddr + 4UL)
+        let hasVwc = (SipAbi.ReadU8(NvmeDriverProgram.DataVaddr + 525UL) & 1U) != 0U
+
+        if !NvmeDriverProgram.SubmitAndAwait(
+            barVirt,
+            dstrdBytes,
+            0UL,
+            NvmeDriverProgram.QueueVaddr + 0x0000UL,
+            NvmeDriverProgram.QueueVaddr + 0x1000UL,
+            adminIrq,
+            0x06U,
+            nextCid,
+            1U,
+            NvmeDriverProgram.DataIova,
+            0U,
+            0U,
+            0U,
+            ref adminSqTail,
+            ref adminCqHead,
+            ref adminPhase,
+            ref adminIrqs
+        ) {
+            CleanupHardware(
+                devCap,
+                queueVmo,
+                idVmo,
+                waitVmo,
+                adminIrq,
+                ioIrq,
+                ctrlRingVmo,
+                ctrlRingVaddr,
+                ctrlEp,
+                0xDEAD3B05UL
+            )
+            return
+        }
+        nextCid = nextCid + 1U
+        let nsBlocks = SipAbi.ReadU64(NvmeDriverProgram.DataVaddr + 0x00UL)
+
+        if !NvmeDriverProgram.SubmitAndAwait(
+            barVirt,
+            dstrdBytes,
+            0UL,
+            NvmeDriverProgram.QueueVaddr + 0x0000UL,
+            NvmeDriverProgram.QueueVaddr + 0x1000UL,
+            adminIrq,
+            0x05U,
+            nextCid,
+            0U,
+            NvmeDriverProgram.QueueIova + 0x3000UL,
+            0x000F0001U,
+            0x00010003U,
+            0U,
+            ref adminSqTail,
+            ref adminCqHead,
+            ref adminPhase,
+            ref adminIrqs
+        ) {
+            CleanupHardware(
+                devCap,
+                queueVmo,
+                idVmo,
+                waitVmo,
+                adminIrq,
+                ioIrq,
+                ctrlRingVmo,
+                ctrlRingVaddr,
+                ctrlEp,
+                0xDEAD3B06UL
+            )
+            return
+        }
+        nextCid = nextCid + 1U
+
+        if !NvmeDriverProgram.SubmitAndAwait(
+            barVirt,
+            dstrdBytes,
+            0UL,
+            NvmeDriverProgram.QueueVaddr + 0x0000UL,
+            NvmeDriverProgram.QueueVaddr + 0x1000UL,
+            adminIrq,
+            0x01U,
+            nextCid,
+            0U,
+            NvmeDriverProgram.QueueIova + 0x2000UL,
+            0x000F0001U,
+            0x00010001U,
+            0U,
+            ref adminSqTail,
+            ref adminCqHead,
+            ref adminPhase,
+            ref adminIrqs
+        ) {
+            CleanupHardware(
+                devCap,
+                queueVmo,
+                idVmo,
+                waitVmo,
+                adminIrq,
+                ioIrq,
+                ctrlRingVmo,
+                ctrlRingVaddr,
+                ctrlEp,
+                0xDEAD3B07UL
+            )
+            return
+        }
+        nextCid = nextCid + 1U
+
+        var ioSqTail uint32 = 0U
+        var ioCqHead uint32 = 0U
+        var ioPhase uint32 = 1U
+        var ioIrqs uint64 = 0UL
+
+        SipServiceProtocol.InitSessionRing(ctrlRingVaddr, 1U)
+        SipAbi.WriteU64(ctrlRingVaddr + 0x20UL, 1UL)
+        SipAbi.WriteU64(ctrlRingVaddr + 0x28UL, nsBlocks)
+        SipAbi.WriteU64(ctrlRingVaddr + 0x30UL, 512UL)
+        SipAbi.WriteU64(ctrlRingVaddr + 0x38UL, serialWord)
+        SipAbi.MemoryFence()
+        let _ = SipAbi.RingSignal(ctrlEp)
+
+        let clientEp = [4]uint64{}
+        let clientRingVmo = [4]uint64{}
+        let bufVmo = [32]uint64{}
+        let bufPages = [32]uint64{}
+        let bufIova = [32]uint64{}
+
+        var running = true
+        while running {
+            var didWork = false
+
+            var opCode uint32 = 0U
+            var flags uint32 = 0U
+            var reqId uint64 = 0UL
+            var arg0 uint64 = 0UL
+            var arg1 uint64 = 0UL
+            var arg2 uint64 = 0UL
+            var arg3 uint64 = 0UL
+            var name0 uint64 = 0UL
+            var name1 uint64 = 0UL
+            while SipServiceProtocol.TryPopRequest(
+                ctrlRingVaddr,
+                out opCode,
+                out flags,
+                out reqId,
+                out arg0,
+                out arg1,
+                out arg2,
+                out arg3,
+                out name0,
+                out name1
+            ) {
+                didWork = true
+                if opCode == SipServiceProtocol.CtrlOpAcceptClient {
+                    let st = AcceptClientSession(ctrlEp, clientEp, clientRingVmo)
+                    let _ = SipServiceProtocol.PushResponseAndSignal(
+                        ctrlEp,
+                        ctrlRingVaddr,
+                        st,
+                        reqId,
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL
+                    )
+                } else if opCode == SipServiceProtocol.CtrlOpShutdown {
+                    let _ = SipServiceProtocol.PushResponseAndSignal(
+                        ctrlEp,
+                        ctrlRingVaddr,
+                        SipServiceProtocol.RpcOk,
+                        reqId,
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL
+                    )
+                    running = false
+                    break
+                } else {
+                    let _ = SipServiceProtocol.PushResponseAndSignal(
+                        ctrlEp,
+                        ctrlRingVaddr,
+                        SipServiceProtocol.RpcErrInvalid,
+                        reqId,
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL
+                    )
+                }
+            }
+
+            if !running {
+                break
+            }
+
+            var s int32 = 0
+            while s < MaxClients {
+                if clientEp[s] != 0UL {
+                    let ringAddr = ClientRingBase + (uint64(s) * 4096UL)
+                    while SipServiceProtocol.TryPopRequest(
+                        ringAddr,
+                        out opCode,
+                        out flags,
+                        out reqId,
+                        out arg0,
+                        out arg1,
+                        out arg2,
+                        out arg3,
+                        out name0,
+                        out name1
+                    ) {
+                        didWork = true
+                        var r0 uint64 = 0UL
+                        var r1 uint64 = 0UL
+                        var r2 uint64 = 0UL
+                        var r3 uint64 = 0UL
+                        let st = HandleClientRequest(
+                            devCap,
+                            barVirt,
+                            dstrdBytes,
+                            ioIrq,
+                            nsBlocks,
+                            serialWord,
+                            hasVwc,
+                            s,
+                            clientEp[s],
+                            opCode,
+                            arg0,
+                            arg1,
+                            arg2,
+                            arg3,
+                            bufVmo,
+                            bufPages,
+                            bufIova,
+                            ref nextCid,
+                            ref ioSqTail,
+                            ref ioCqHead,
+                            ref ioPhase,
+                            ref ioIrqs,
+                            out r0,
+                            out r1,
+                            out r2,
+                            out r3
+                        )
+                        let _ = SipServiceProtocol.PushResponseAndSignal(
+                            clientEp[s],
+                            ringAddr,
+                            st,
+                            reqId,
+                            r0,
+                            r1,
+                            r2,
+                            r3
+                        )
+                    }
+
+                    if SipAbi.FastChannelPoll(clientEp[s]) == -10L {
+                        CloseClientSession(devCap, s, clientEp, clientRingVmo, bufVmo, bufPages, bufIova)
+                        didWork = true
+                    }
+                }
+                s = s + 1
+            }
+
+            if !didWork {
+                if SipAbi.FastChannelPoll(ctrlEp) == -10L {
+                    break
+                }
+                var waitCount uint64 = 0UL
+                SipAbi.WriteU64(WaitArrayVaddr + (waitCount * 8UL), ctrlEp)
+                waitCount = waitCount + 1UL
+                s = 0
+                while s < MaxClients {
+                    if clientEp[s] != 0UL {
+                        SipAbi.WriteU64(WaitArrayVaddr + (waitCount * 8UL), clientEp[s])
+                        waitCount = waitCount + 1UL
+                    }
+                    s = s + 1
+                }
+                SipAbi.MemoryFence()
+                var waitIdx uint64 = 0UL
+                let wSt = SipAbi.WaitSetWait(waitVmo, 0UL, waitCount, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+                if wSt == -10L {
+                    if SipAbi.FastChannelPoll(ctrlEp) == -10L {
+                        break
+                    }
+                    s = 0
+                    while s < MaxClients {
+                        if clientEp[s] != 0UL && SipAbi.FastChannelPoll(clientEp[s]) == -10L {
+                            CloseClientSession(devCap, s, clientEp, clientRingVmo, bufVmo, bufPages, bufIova)
+                        }
+                        s = s + 1
+                    }
+                } else if wSt != 0L {
+                    break
+                }
+            }
+        }
+
+        var c int32 = 0
+        while c < MaxClients {
+            if clientEp[c] != 0UL {
+                CloseClientSession(devCap, c, clientEp, clientRingVmo, bufVmo, bufPages, bufIova)
+            }
+            c = c + 1
+        }
+        CleanupHardware(devCap, queueVmo, idVmo, waitVmo, adminIrq, ioIrq, ctrlRingVmo, ctrlRingVaddr, 0UL, 0UL)
+    }
+
+    /// Receives a linearly transferred client session endpoint and ring VMO grant from Supervisor into a free client slot.
+    /// @param ctrlEp Supervisor control channel endpoint.
+    /// @param clientEp Active client endpoint table.
+    /// @param clientRingVmo Active client session ring VMO grant table.
+    /// @returns RpcOk on success, or an explicit negative RPC error code.
+    private func AcceptClientSession(ctrlEp uint64, clientEp[]uint64, clientRingVmo[]uint64) int32 {
+        var ep uint64 = 0UL
+        var ringVmo uint64 = 0UL
+        if !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out ep) || !SipServiceProtocol.RecvHandleBlocking(
+            ctrlEp,
+            out ringVmo
+        ) {
+            if ep != 0UL {
+                let _ = SipAbi.CapRevoke(ep, 0UL)
+            }
+            if ringVmo != 0UL {
+                let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            }
+            return SipServiceProtocol.RpcErrInvalid
+        }
+
+        var slot int32 = -1
+        var i int32 = 0
+        while i < MaxClients {
+            if clientEp[i] == 0UL {
+                slot = i
+                break
+            }
+            i = i + 1
+        }
+        if slot < 0 {
+            let _ = SipAbi.CapRevoke(ep, 0UL)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return SipServiceProtocol.RpcErrNoSpace
+        }
+
+        let targetAddr = ClientRingBase + (uint64(slot) * 4096UL)
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, ringVmo, targetAddr, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(ep, 0UL)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return SipServiceProtocol.RpcErrIo
+        }
+
+        clientEp[slot] = ep
+        clientRingVmo[slot] = ringVmo
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Dispatches one block-I/O request for client session <paramref name="sessionSlot"/>.
+    /// @param devCap Leased NVMe DeviceCap capability handle.
+    /// @param barVirt Mapped BAR0 Ring-3 virtual base address.
+    /// @param dstrdBytes NVMe doorbell stride in bytes.
+    /// @param ioIrq Bound I/O MSI-X IrqEvent capability handle.
+    /// @param nsBlocks Total 512-byte sectors reported by NVMe Namespace 1.
+    /// @param serialWord First 8 bytes of the NVMe controller serial number.
+    /// @param hasVwc True when NVMe Identify Controller advertises a volatile write cache.
+    /// @param sessionSlot Zero-based client session slot (0..3).
+    /// @param ep Client session channel endpoint handle.
+    /// @param opCode Block-I/O operation code.
+    /// @param arg0 First request argument word.
+    /// @param arg1 Second request argument word.
+    /// @param arg2 Third request argument word.
+    /// @param arg3 Fourth request argument word.
+    /// @param bufVmo Flat 32-entry table of registered client DMA VMO handles.
+    /// @param bufPages Flat 32-entry table of registered DMA buffer page counts.
+    /// @param bufIova Flat 32-entry table of bound non-identity IOVAs.
+    /// @param nextCid Running NVMe command identifier.
+    /// @param ioSqTail Running I/O SQ1 tail index.
+    /// @param ioCqHead Running I/O CQ1 head index.
+    /// @param ioPhase Expected I/O CQ1 phase bit.
+    /// @param ioIrqs Cumulative I/O MSI-X interrupt count.
+    /// @param outR0 Receives response Res0.
+    /// @param outR1 Receives response Res1.
+    /// @param outR2 Receives response Res2.
+    /// @param outR3 Receives response Res3.
+    /// @returns Signed RPC status code.
+    private func HandleClientRequest(
+        devCap uint64,
+        barVirt uint64,
+        dstrdBytes uint64,
+        ioIrq uint64,
+        nsBlocks uint64,
+        serialWord uint64,
+        hasVwc bool,
+        sessionSlot int32,
+        ep uint64,
+        opCode uint32,
+        arg0 uint64,
+        arg1 uint64,
+        arg2 uint64,
+        arg3 uint64,
+        bufVmo[]uint64,
+        bufPages[]uint64,
+        bufIova[]uint64,
+        ref nextCid uint32,
+        ref ioSqTail uint32,
+        ref ioCqHead uint32,
+        ref ioPhase uint32,
+        ref ioIrqs uint64,
+        out outR0 uint64,
+        out outR1 uint64,
+        out outR2 uint64,
+        out outR3 uint64
+    ) int32 {
+        outR0 = 0UL
+        outR1 = 0UL
+        outR2 = 0UL
+        outR3 = 0UL
+
+        if opCode == SipServiceProtocol.BlkOpQueryGeometry {
+            outR0 = nsBlocks
+            outR1 = 512UL
+            outR2 = MaxPagesPerBuffer
+            outR3 = serialWord
+            return SipServiceProtocol.RpcOk
+        }
+
+        if opCode == SipServiceProtocol.BlkOpRegisterBuffer {
+            var vmoHandle uint64 = 0UL
+            if !SipServiceProtocol.RecvHandleBlocking(ep, out vmoHandle) {
+                return SipServiceProtocol.RpcErrInvalid
+            }
+            let pageCount = (arg0 + 4095UL) >> 12
+            let dmaRights = if arg1 == 0UL {
+                SipAbi.DmaReadWrite
+            } else {
+                arg1
+            }
+            if pageCount == 0UL || pageCount > MaxPagesPerBuffer || (dmaRights & 3UL) == 0UL {
+                let _ = SipAbi.CapRevoke(vmoHandle, 1UL)
+                return SipServiceProtocol.RpcErrInvalid
+            }
+
+            let baseSlot = sessionSlot * MaxBufsPerClient
+            var freeIdx int32 = -1
+            var b int32 = 0
+            while b < MaxBufsPerClient {
+                if bufVmo[baseSlot + b] == 0UL {
+                    freeIdx = b
+                    break
+                }
+                b = b + 1
+            }
+            if freeIdx < 0 {
+                let _ = SipAbi.CapRevoke(vmoHandle, 1UL)
+                return SipServiceProtocol.RpcErrNoSpace
+            }
+
+            let iova = ClientDmaIovaBase + (uint64(sessionSlot) * 0x10000000UL) + (uint64(freeIdx) * 0x10000UL)
+            if SipAbi.IommuBindVmo(devCap, vmoHandle, iova, dmaRights) != 0L {
+                let _ = SipAbi.CapRevoke(vmoHandle, 1UL)
+                return SipServiceProtocol.RpcErrDenied
+            }
+
+            bufVmo[baseSlot + freeIdx] = vmoHandle
+            bufPages[baseSlot + freeIdx] = pageCount
+            bufIova[baseSlot + freeIdx] = iova
+            outR0 = uint64(freeIdx)
+            outR1 = iova
+            return SipServiceProtocol.RpcOk
+        }
+
+        if opCode == SipServiceProtocol.BlkOpUnregisterBuffer {
+            if arg0 >= uint64(MaxBufsPerClient) {
+                return SipServiceProtocol.RpcErrInvalid
+            }
+            let flat = (sessionSlot * MaxBufsPerClient) + int32(arg0)
+            if bufVmo[flat] == 0UL {
+                return SipServiceProtocol.RpcErrNotFound
+            }
+            let _ = SipAbi.IommuUnbindVmo(devCap, bufVmo[flat], bufIova[flat])
+            let _ = SipAbi.CapRevoke(bufVmo[flat], 1UL)
+            bufVmo[flat] = 0UL
+            bufPages[flat] = 0UL
+            bufIova[flat] = 0UL
+            return SipServiceProtocol.RpcOk
+        }
+
+        if opCode == SipServiceProtocol.BlkOpReadBlocks || opCode == SipServiceProtocol.BlkOpWriteBlocks {
+            if arg0 >= uint64(MaxBufsPerClient) || arg3 == 0UL || arg3 > 128UL || arg2 + arg3 > nsBlocks {
+                return SipServiceProtocol.RpcErrInvalid
+            }
+            let flat = (sessionSlot * MaxBufsPerClient) + int32(arg0)
+            if bufVmo[flat] == 0UL {
+                return SipServiceProtocol.RpcErrNotFound
+            }
+            let pagesNeeded = (arg3 + 7UL) >> 3
+            if arg1 + pagesNeeded > bufPages[flat] {
+                return SipServiceProtocol.RpcErrInvalid
+            }
+
+            let nvmeOp = if opCode == SipServiceProtocol.BlkOpWriteBlocks {
+                0x01U
+            } else {
+                0x02U
+            }
+            var remBlocks = arg3
+            var curLba = arg2
+            var curPage = arg1
+            while remBlocks > 0UL {
+                let chunk = if remBlocks > 8UL {
+                    8UL
+                } else {
+                    remBlocks
+                }
+                let prp1 = bufIova[flat] + (curPage * 4096UL)
+                let lbaLow = uint32(curLba & 0xFFFFFFFFUL)
+                let lbaHigh = uint32(curLba >> 32)
+                let nlb = uint32(chunk - 1UL)
+                if !NvmeDriverProgram.SubmitAndAwait(
+                    barVirt,
+                    dstrdBytes,
+                    1UL,
+                    NvmeDriverProgram.QueueVaddr + 0x2000UL,
+                    NvmeDriverProgram.QueueVaddr + 0x3000UL,
+                    ioIrq,
+                    nvmeOp,
+                    nextCid,
+                    1U,
+                    prp1,
+                    lbaLow,
+                    lbaHigh,
+                    nlb,
+                    ref ioSqTail,
+                    ref ioCqHead,
+                    ref ioPhase,
+                    ref ioIrqs
+                ) {
+                    return SipServiceProtocol.RpcErrIo
+                }
+                nextCid = nextCid + 1U
+                remBlocks = remBlocks - chunk
+                curLba = curLba + chunk
+                curPage = curPage + 1UL
+            }
+            outR0 = arg3
+            return SipServiceProtocol.RpcOk
+        }
+
+        if opCode == SipServiceProtocol.BlkOpFlush {
+            if hasVwc {
+                if !NvmeDriverProgram.SubmitAndAwait(
+                    barVirt,
+                    dstrdBytes,
+                    1UL,
+                    NvmeDriverProgram.QueueVaddr + 0x2000UL,
+                    NvmeDriverProgram.QueueVaddr + 0x3000UL,
+                    ioIrq,
+                    0x00U,
+                    nextCid,
+                    1U,
+                    0UL,
+                    0U,
+                    0U,
+                    0U,
+                    ref ioSqTail,
+                    ref ioCqHead,
+                    ref ioPhase,
+                    ref ioIrqs
+                ) {
+                    return SipServiceProtocol.RpcErrIo
+                }
+                nextCid = nextCid + 1U
+            }
+            return SipServiceProtocol.RpcOk
+        }
+
+        if opCode == SipServiceProtocol.BlkOpInjectCrashForTest && arg0 == SipServiceProtocol.CrashInjectMagic {
+            let _ = SipAbi.ReadU64(0x0000000000000FE0UL)
+        }
+
+        return SipServiceProtocol.RpcErrInvalid
+    }
+
+    /// Unbinds all registered DMA buffers and releases ring and endpoint handles for one closed client session.
+    /// @param devCap Leased NVMe DeviceCap capability handle.
+    /// @param sessionSlot Zero-based client session slot (0..3).
+    /// @param clientEp Active client endpoint table.
+    /// @param clientRingVmo Active client session ring VMO grant table.
+    /// @param bufVmo Flat 32-entry registered DMA buffer VMO handle table.
+    /// @param bufPages Flat 32-entry registered DMA buffer page count table.
+    /// @param bufIova Flat 32-entry registered DMA buffer IOVA table.
+    private func CloseClientSession(
+        devCap uint64,
+        sessionSlot int32,
+        clientEp[]uint64,
+        clientRingVmo[]uint64,
+        bufVmo[]uint64,
+        bufPages[]uint64,
+        bufIova[]uint64
+    ) void {
+        let baseSlot = sessionSlot * MaxBufsPerClient
+        var b int32 = 0
+        while b < MaxBufsPerClient {
+            let flat = baseSlot + b
+            if bufVmo[flat] != 0UL {
+                let _ = SipAbi.IommuUnbindVmo(devCap, bufVmo[flat], bufIova[flat])
+                let _ = SipAbi.CapRevoke(bufVmo[flat], 1UL)
+                bufVmo[flat] = 0UL
+                bufPages[flat] = 0UL
+                bufIova[flat] = 0UL
+            }
+            b = b + 1
+        }
+
+        let ringAddr = ClientRingBase + (uint64(sessionSlot) * 4096UL)
+        if clientRingVmo[sessionSlot] != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, clientRingVmo[sessionSlot], ringAddr, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(clientRingVmo[sessionSlot], 1UL)
+            clientRingVmo[sessionSlot] = 0UL
+        }
+        if clientEp[sessionSlot] != 0UL {
+            let _ = SipAbi.CapRevoke(clientEp[sessionSlot], 0UL)
+            clientEp[sessionSlot] = 0UL
+        }
+    }
+
+    /// Unbinds driver DMA queues, closes IRQ and VMO handles, and optionally writes a startup failure code before exiting.
+    /// @param devCap Leased NVMe DeviceCap capability handle.
+    /// @param queueVmo 16 KiB Admin and I/O queue VMO handle, or 0.
+    /// @param idVmo 4 KiB Identify scratch VMO handle, or 0.
+    /// @param waitVmo 4 KiB WaitSetWait handle-array VMO handle, or 0.
+    /// @param adminIrq Admin MSI-X IrqEvent handle, or 0.
+    /// @param ioIrq I/O MSI-X IrqEvent handle, or 0.
+    /// @param ctrlRingVmo Derived control ring VMO grant handle, or 0.
+    /// @param ctrlRingVaddr Mapped virtual base address of the control ring.
+    /// @param failSignalEp Non-zero control endpoint to signal on startup failure, or 0 on orderly shutdown.
+    /// @param failCode Diagnostic failure code written to ctrlRingVaddr + 0x20 when <paramref name="failSignalEp"/> is non-zero.
+    private func CleanupHardware(
+        devCap uint64,
+        queueVmo uint64,
+        idVmo uint64,
+        waitVmo uint64,
+        adminIrq uint64,
+        ioIrq uint64,
+        ctrlRingVmo uint64,
+        ctrlRingVaddr uint64,
+        failSignalEp uint64,
+        failCode uint64
+    ) void {
+        if failSignalEp != 0UL {
+            SipAbi.WriteU64(ctrlRingVaddr + 0x20UL, failCode)
+            SipAbi.MemoryFence()
+            let _ = SipAbi.RingSignal(failSignalEp)
+        }
+        if ioIrq != 0UL {
+            let _ = SipAbi.CapRevoke(ioIrq, 0UL)
+        }
+        if adminIrq != 0UL {
+            let _ = SipAbi.CapRevoke(adminIrq, 0UL)
+        }
+        if queueVmo != 0UL {
+            let _ = SipAbi.IommuUnbindVmo(devCap, queueVmo, NvmeDriverProgram.QueueIova)
+            let _ = SipAbi.VmoUnmap(0UL, queueVmo, NvmeDriverProgram.QueueVaddr, 0UL, NvmeDriverProgram.BufferVmoBytes)
+            let _ = SipAbi.CapRevoke(queueVmo, 1UL)
+        }
+        if idVmo != 0UL {
+            let _ = SipAbi.IommuUnbindVmo(devCap, idVmo, NvmeDriverProgram.DataIova)
+            let _ = SipAbi.VmoUnmap(0UL, idVmo, NvmeDriverProgram.DataVaddr, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(idVmo, 1UL)
+        }
+        if waitVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, waitVmo, WaitArrayVaddr, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(waitVmo, 1UL)
+        }
+        if ctrlRingVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, ctrlRingVmo, ctrlRingVaddr, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(ctrlRingVmo, 1UL)
+        }
+    }
+}

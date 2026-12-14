@@ -92,7 +92,13 @@ namespace Basalt.Verify
                 }
             }
 
-            string serialOutput = LaunchQemuAndReadSerial(repoRoot, runMode, attachNvme: false, enableVtd: false);
+            bool bootWithStorage = runMode == "boot";
+            string serialOutput = LaunchQemuAndReadSerial(
+                repoRoot,
+                runMode,
+                attachNvme: bootWithStorage,
+                enableVtd: bootWithStorage,
+                timeoutMs: bootWithStorage ? 30000 : 20000);
             List<TelemetryEvent> events = TelemetryParser.Parse(serialOutput);
             AssertCommonStage1Events(events, runMode);
             AssertModeSpecificEvents(events, runMode, expectedSeed);
@@ -311,6 +317,13 @@ namespace Basalt.Verify
                     throw new InvalidOperationException("Boot mode config telemetry mismatch");
                 }
                 AssertSmpBringUpEvents(events, runMode);
+                TelemetryEvent initEv = TelemetryParser.RequirePass(events, "iommu", "init");
+                if (initEv.GetUInt64("active") != 1 ||
+                    initEv.GetString("kind") != "vtd" ||
+                    initEv.GetUInt64("intremap") != 1)
+                {
+                    throw new InvalidOperationException("Boot mode VT-d iommu/init telemetry mismatch");
+                }
                 TelemetryEvent idle = TelemetryParser.RequirePass(events, "boot", "tickless_idle");
                 if (idle.GetUInt64("cpus") != 4 || idle.GetUInt64("timer_irqs") != 0)
                 {
@@ -321,11 +334,14 @@ namespace Basalt.Verify
                     handoff.GetUInt64("child_ipc") != 1 ||
                     handoff.GetUInt64("vmo_reply") != 1 ||
                     handoff.GetUInt64("selective_vmo") != 1 ||
-                    handoff.GetUInt64("images_verified") != 10 ||
+                    handoff.GetUInt64("images_verified") != 12 ||
                     handoff.GetUInt64("live_sup_audit") != 1 ||
                     handoff.GetUInt64("gop_handoff") != 1 ||
                     handoff.GetUInt64("gpu_pci") != 1 ||
-                    handoff.GetUInt64("wave3a_runtime") != 1)
+                    handoff.GetUInt64("wave3a_runtime") != 1 ||
+                    handoff.GetUInt64("svc_bus") != 1 ||
+                    handoff.GetUInt64("fs_persisted") != 1 ||
+                    handoff.GetUInt64("shell_pipes") != 1)
                 {
                     throw new InvalidOperationException("Boot mode root_handoff telemetry mismatch");
                 }

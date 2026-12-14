@@ -37,6 +37,12 @@ namespace Basalt.ImageBuilder
             string nvmeExe = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "NVME.repro.EXE")
                 : Path.Combine(efiBasaltDir, "NVME.EXE");
+            string fsExe = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "FS.repro.EXE")
+                : Path.Combine(efiBasaltDir, "FS.EXE");
+            string shellExe = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "SHELL.repro.EXE")
+                : Path.Combine(efiBasaltDir, "SHELL.EXE");
             string abiFuzzExe = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "ABIFUZZ.repro.EXE")
                 : Path.Combine(efiBasaltDir, "ABIFUZZ.EXE");
@@ -66,7 +72,7 @@ namespace Basalt.ImageBuilder
 
             if (!options.RepackCfgOnly)
             {
-                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, abiFuzzExe, chaosExe, abiClientCurrentExe, wave3ProbeExe, guestElf, guestPe, options.NoIncremental))
+                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, fsExe, shellExe, abiFuzzExe, chaosExe, abiClientCurrentExe, wave3ProbeExe, guestElf, guestPe, options.NoIncremental))
                 {
                     return 1;
                 }
@@ -89,6 +95,8 @@ namespace Basalt.ImageBuilder
                 !File.Exists(ringBenchExe) ||
                 !File.Exists(picoHostExe) ||
                 !File.Exists(nvmeExe) ||
+                !File.Exists(fsExe) ||
+                !File.Exists(shellExe) ||
                 !File.Exists(abiFuzzExe) ||
                 !File.Exists(chaosExe) ||
                 !File.Exists(abiV1StagedExe) ||
@@ -100,7 +108,7 @@ namespace Basalt.ImageBuilder
                 return 1;
             }
 
-            PackEspImage(bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, abiFuzzExe, chaosExe, abiV1StagedExe, wave3ProbeExe, guestElf, guestPe, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
+            PackEspImage(bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, fsExe, shellExe, abiFuzzExe, chaosExe, abiV1StagedExe, wave3ProbeExe, guestElf, guestPe, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
             return 0;
         }
 
@@ -112,6 +120,8 @@ namespace Basalt.ImageBuilder
         /// <param name="ringBenchExe">Destination PE32+ path for RINGBENCH.EXE.</param>
         /// <param name="picoHostExe">Destination PE32+ path for PICOHOST.EXE.</param>
         /// <param name="nvmeExe">Destination PE32+ path for NVME.EXE.</param>
+        /// <param name="fsExe">Destination PE32+ path for FS.EXE.</param>
+        /// <param name="shellExe">Destination PE32+ path for SHELL.EXE.</param>
         /// <param name="abiFuzzExe">Destination PE32+ path for ABIFUZZ.EXE.</param>
         /// <param name="chaosExe">Destination PE32+ path for CHAOS.EXE.</param>
         /// <param name="abiClientOutExe">Destination PE32+ path for ABICLIENT current build verification.</param>
@@ -128,6 +138,8 @@ namespace Basalt.ImageBuilder
             string ringBenchExe,
             string picoHostExe,
             string nvmeExe,
+            string fsExe,
+            string shellExe,
             string abiFuzzExe,
             string chaosExe,
             string abiClientOutExe,
@@ -215,6 +227,8 @@ namespace Basalt.ImageBuilder
                 ringBenchExe,
                 picoHostExe,
                 nvmeExe,
+                fsExe,
+                shellExe,
                 abiFuzzExe,
                 chaosExe,
                 abiClientOutExe,
@@ -233,6 +247,8 @@ namespace Basalt.ImageBuilder
         /// <param name="ringBenchExe">Compiled RINGBENCH.EXE Ring-3 G# SIP path.</param>
         /// <param name="picoHostExe">Compiled PICOHOST.EXE Ring-3 G# SIP path.</param>
         /// <param name="nvmeExe">Compiled NVME.EXE Ring-3 G# NVMe driver SIP path.</param>
+        /// <param name="fsExe">Compiled FS.EXE Ring-3 G# BasaltFS v1 filesystem SIP path.</param>
+        /// <param name="shellExe">Compiled SHELL.EXE Ring-3 G# object shell SIP path.</param>
         /// <param name="abiFuzzExe">Compiled ABIFUZZ.EXE Ring-3 G# Stage 6 ABI fuzzer SIP path.</param>
         /// <param name="chaosExe">Compiled CHAOS.EXE Ring-3 G# Stage 6 chaos inspector SIP path.</param>
         /// <param name="abiV1Exe">Immutable frozen-ABI V1 snapshot binary staged as ABIV1.EXE.</param>
@@ -249,6 +265,8 @@ namespace Basalt.ImageBuilder
             string ringBenchExe,
             string picoHostExe,
             string nvmeExe,
+            string fsExe,
+            string shellExe,
             string abiFuzzExe,
             string chaosExe,
             string abiV1Exe,
@@ -272,6 +290,8 @@ namespace Basalt.ImageBuilder
                     new Fat32PartitionWriter.StagedFile("RINGBENCH.EXE", ringBenchExe),
                     new Fat32PartitionWriter.StagedFile("PICOHOST.EXE", picoHostExe),
                     new Fat32PartitionWriter.StagedFile("NVME.EXE", nvmeExe),
+                    new Fat32PartitionWriter.StagedFile("FS.EXE", fsExe),
+                    new Fat32PartitionWriter.StagedFile("SHELL.EXE", shellExe),
                     new Fat32PartitionWriter.StagedFile("ABIFUZZ.EXE", abiFuzzExe),
                     new Fat32PartitionWriter.StagedFile("CHAOS.EXE", chaosExe),
                     new Fat32PartitionWriter.StagedFile("ABIV1.EXE", abiV1Exe),
