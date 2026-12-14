@@ -52,6 +52,8 @@ namespace Basalt.Verify
             string nvmeExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "NVME.EXE");
             string fsExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "FS.EXE");
             string shellExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "SHELL.EXE");
+            string gpuDrvExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GPUDRV.EXE");
+            string compExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "COMP.EXE");
             string abiFuzzExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "ABIFUZZ.EXE");
             string chaosExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "CHAOS.EXE");
             string abiClientCur = Path.Combine(repoRoot, "artifacts", "obj", "ABICLIENT.current.EXE");
@@ -64,6 +66,8 @@ namespace Basalt.Verify
             string nvmeHash1 = ProcessRunner.ComputeSha256(nvmeExe);
             string fsHash1 = ProcessRunner.ComputeSha256(fsExe);
             string shellHash1 = ProcessRunner.ComputeSha256(shellExe);
+            string gpuHash1 = ProcessRunner.ComputeSha256(gpuDrvExe);
+            string compHash1 = ProcessRunner.ComputeSha256(compExe);
             string fuzzHash1 = ProcessRunner.ComputeSha256(abiFuzzExe);
             string chaosHash1 = ProcessRunner.ComputeSha256(chaosExe);
             string abiClientHash1 = ProcessRunner.ComputeSha256(abiClientCur);
@@ -83,6 +87,8 @@ namespace Basalt.Verify
             string nvmeRepro = Path.Combine(repoRoot, "artifacts", "obj", "NVME.repro.EXE");
             string fsRepro = Path.Combine(repoRoot, "artifacts", "obj", "FS.repro.EXE");
             string shellRepro = Path.Combine(repoRoot, "artifacts", "obj", "SHELL.repro.EXE");
+            string gpuRepro = Path.Combine(repoRoot, "artifacts", "obj", "GPUDRV.repro.EXE");
+            string compRepro = Path.Combine(repoRoot, "artifacts", "obj", "COMP.repro.EXE");
             string fuzzRepro = Path.Combine(repoRoot, "artifacts", "obj", "ABIFUZZ.repro.EXE");
             string chaosRepro = Path.Combine(repoRoot, "artifacts", "obj", "CHAOS.repro.EXE");
             string abiClientRepro = Path.Combine(repoRoot, "artifacts", "obj", "ABICLIENT.repro.EXE");
@@ -95,6 +101,8 @@ namespace Basalt.Verify
             string nvmeHash2 = ProcessRunner.ComputeSha256(nvmeRepro);
             string fsHash2 = ProcessRunner.ComputeSha256(fsRepro);
             string shellHash2 = ProcessRunner.ComputeSha256(shellRepro);
+            string gpuHash2 = ProcessRunner.ComputeSha256(gpuRepro);
+            string compHash2 = ProcessRunner.ComputeSha256(compRepro);
             string fuzzHash2 = ProcessRunner.ComputeSha256(fuzzRepro);
             string chaosHash2 = ProcessRunner.ComputeSha256(chaosRepro);
             string abiClientHash2 = ProcessRunner.ComputeSha256(abiClientRepro);
@@ -130,6 +138,14 @@ namespace Basalt.Verify
             {
                 throw new InvalidOperationException($"Reproducible /Brepro SHELL.EXE mismatch: {shellHash1} != {shellHash2}");
             }
+            if (!string.Equals(gpuHash1, gpuHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro GPUDRV.EXE mismatch: {gpuHash1} != {gpuHash2}");
+            }
+            if (!string.Equals(compHash1, compHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro COMP.EXE mismatch: {compHash1} != {compHash2}");
+            }
             if (!string.Equals(fuzzHash1, fuzzHash2, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException($"Reproducible /Brepro ABIFUZZ.EXE mismatch: {fuzzHash1} != {fuzzHash2}");
@@ -155,7 +171,7 @@ namespace Basalt.Verify
                 throw new InvalidOperationException($"Reproducible /Brepro GUESTPE.EXE mismatch: {peHash1} != {peHash2}");
             }
 
-            Console.WriteLine($"[VERIFY] Reproducible /Brepro builds ok (boot={hash1.Substring(0, 12)} sup={supHash1.Substring(0, 12)} bench={benchHash1.Substring(0, 12)} pico={picoHash1.Substring(0, 12)} nvme={nvmeHash1.Substring(0, 12)} fs={fsHash1.Substring(0, 12)} shell={shellHash1.Substring(0, 12)} fuzz={fuzzHash1.Substring(0, 12)} chaos={chaosHash1.Substring(0, 12)} abiclient={abiClientHash1.Substring(0, 12)} wave3a={wave3Hash1.Substring(0, 12)} elf={elfHash1.Substring(0, 12)} pe={peHash1.Substring(0, 12)})");
+            Console.WriteLine($"[VERIFY] Reproducible /Brepro builds ok (boot={hash1.Substring(0, 12)} sup={supHash1.Substring(0, 12)} bench={benchHash1.Substring(0, 12)} pico={picoHash1.Substring(0, 12)} nvme={nvmeHash1.Substring(0, 12)} fs={fsHash1.Substring(0, 12)} shell={shellHash1.Substring(0, 12)} gpu={gpuHash1.Substring(0, 12)} comp={compHash1.Substring(0, 12)} fuzz={fuzzHash1.Substring(0, 12)} chaos={chaosHash1.Substring(0, 12)} abiclient={abiClientHash1.Substring(0, 12)} wave3a={wave3Hash1.Substring(0, 12)} elf={elfHash1.Substring(0, 12)} pe={peHash1.Substring(0, 12)})");
             return hash1;
         }
 

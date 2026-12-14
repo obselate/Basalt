@@ -79,7 +79,8 @@ namespace Basalt.Kernel.Tasks
         /// <param name="seed">Deterministic 64-bit boot seed.</param>
         /// <param name="bootSmoke">Non-zero when booted in automated boot_smoke mode.</param>
         /// <param name="timeoutSeconds">Maximum wall-clock seconds to wait before aborting.</param>
-        /// <param name="outResults">Receives up to 16 64-bit result words written by the root supervisor into ResultVirtAddr.</param>
+        /// <param name="outResults">Receives up to <paramref name="outResultCount"/> 64-bit result words written by the root supervisor into ResultVirtAddr.</param>
+        /// <param name="outResultCount">Number of 64-bit result words allocated in <paramref name="outResults"/> (default 16, maximum 64).</param>
         /// <returns>True when the root supervisor completed with status word 1 and zero frame leaks.</returns>
         internal static bool RunAutonomousSupervisor(
             uint role,
@@ -87,9 +88,11 @@ namespace Basalt.Kernel.Tasks
             ulong seed,
             byte bootSmoke,
             ulong timeoutSeconds,
-            ulong* outResults)
+            ulong* outResults,
+            int outResultCount = 16)
         {
-            for (int i = 0; i < 16; i++)
+            int copyCount = outResultCount < 16 ? 16 : (outResultCount > 64 ? 64 : outResultCount);
+            for (int i = 0; i < copyCount; i++)
             {
                 outResults[i] = 0UL;
             }
@@ -290,7 +293,7 @@ namespace Basalt.Kernel.Tasks
                 PumpOnce();
             }
 
-            for (int i = 0; i < 16; i++)
+            for (int i = 0; i < copyCount; i++)
             {
                 outResults[i] = CpuNative.VolatileReadU64(resultPtr + i);
             }
