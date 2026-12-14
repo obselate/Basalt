@@ -2,6 +2,8 @@ LIBRARY kernelbase.dll
 EXPORTS
     AcquireSRWLockExclusive
     CloseHandle
+    CreateEventA
+    CreateEventW
     CreateFileA
     CreateThread
     DeleteFileA
@@ -13,6 +15,7 @@ EXPORTS
     GetFileSizeEx
     GetLastError
     GetModuleHandleA
+    GetModuleHandleW
     GetProcAddress
     GetProcessHeap
     GetStdHandle
@@ -22,10 +25,14 @@ EXPORTS
     HeapReAlloc
     InitializeSRWLock
     LoadLibraryA
+    LoadLibraryExA
+    LoadLibraryExW
+    LoadLibraryW
     QueryPerformanceCounter
     QueryPerformanceFrequency
     ReadFile
     ReleaseSRWLockExclusive
+    SetEvent
     SetFilePointerEx
     SetLastError
     Sleep

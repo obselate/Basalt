@@ -7,8 +7,8 @@ public shared class PicoLibraryOsHost {
     /// Virtual base address for the 4 KiB launcher control VMO.
     private const CtrlRingBase uint64 = 0x0000007001000000UL
 
-    /// Virtual base address for the read-only raw foreign guest image VMO mapped from BasaltFS v1 (disjoint from 32 MiB OpenFileMapBase).
-    private const RawGuestImageBase uint64 = 0x0000007008000000UL
+    /// Virtual base address for the read-only raw foreign guest image VMO mapped from BasaltFS v1 (disjoint from 64 MiB OpenFileMapBase and PrivateStageBase).
+    private const RawGuestImageBase uint64 = 0x0000007009000000UL
 
     /// Maximum supported foreign executable size in bytes (4 MiB).
     private const MaxGuestImageBytes uint64 = 4194304UL
@@ -247,7 +247,9 @@ public shared class PicoLibraryOsHost {
             lo == PicoLauncherProtocol.TagWin64Vk ||
             lo == PicoLauncherProtocol.TagRustStd ||
             lo == PicoLauncherProtocol.TagClangC ||
-            lo == PicoLauncherProtocol.TagWin64C
+            lo == PicoLauncherProtocol.TagWin64C ||
+            lo == PicoLauncherProtocol.TagCppElf ||
+            lo == PicoLauncherProtocol.TagDx12Win
         if !isKnownTag && (PicoHostProgram.DigestLo != 0UL || PicoVulkanBridge.PresentedFrames == 0UL) {
             return
         }
@@ -796,8 +798,19 @@ public shared class PicoLibraryOsHost {
                 0xFFFFFFFFFFFFFFF4UL
             }
         }
-        if fd >= 3UL && (prot & 6UL) == 0UL {
-            let mapped = PicoVmSpace.MapVfsFileReadOnly(int32(fd - 3UL), offset, len)
+        if fd >= 3UL {
+            let vfsSlot = int32(fd - 3UL)
+            let isPrivate = (flags & 0x02UL) != 0UL
+            if isPrivate || isFixed || (prot & 6UL) != 0UL {
+                var fileBase uint64 = 0UL
+                var fileLen uint64 = 0UL
+                if !PicoVfsClient.TryGetMappedView(vfsSlot, out fileBase, out fileLen) {
+                    return 0xFFFFFFFFFFFFFFF7UL
+                }
+                let st = PicoVmSpace.MapVfsFilePrivate(addr, len, prot, isFixed, fileBase, fileLen, offset)
+                return uint64(st)
+            }
+            let mapped = PicoVmSpace.MapVfsFileReadOnly(vfsSlot, offset, len)
             return if mapped != 0UL {
                 mapped
             } else {

@@ -34,6 +34,13 @@ namespace Basalt.ImageBuilder
         /// <param name="sceneDllOut">Destination PE32+ DLL path for Wave 4A SCENEDLL.DLL.</param>
         /// <param name="qoiconvElfOut">Destination static-PIE ELF64 path for unmodified third-party C QOICONV.ELF.</param>
         /// <param name="brotliElfOut">Destination static-PIE ELF64 path for unmodified third-party Rust BROTLI.ELF.</param>
+        /// <param name="ldBasaltSoOut">Destination ELF64 dynamic linker path for LDBASALT.SO.</param>
+        /// <param name="libCppSoOut">Destination C++20 shared library path for LIBCPP.SO.</param>
+        /// <param name="appCppElfOut">Destination dynamically linked C++20 ELF64 path for APPCPP.ELF.</param>
+        /// <param name="mathCpDllOut">Destination Win64 C++20 DLL path for MATHCP.DLL.</param>
+        /// <param name="engineCpDllOut">Destination Win64 C++20 DLL path for ENGINECP.DLL.</param>
+        /// <param name="addonCpDllOut">Destination Win64 C++20 plugin DLL path for ADDONCP.DLL.</param>
+        /// <param name="appDx12ExeOut">Destination Win64 C++20 DirectX 12 executable path for APPDX12.EXE.</param>
         /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
         /// <param name="runProcess">Process runner callback.</param>
         internal static void BuildAllSips(
@@ -64,6 +71,13 @@ namespace Basalt.ImageBuilder
             string sceneDllOut,
             string qoiconvElfOut,
             string brotliElfOut,
+            string ldBasaltSoOut,
+            string libCppSoOut,
+            string appCppElfOut,
+            string mathCpDllOut,
+            string engineCpDllOut,
+            string addonCpDllOut,
+            string appDx12ExeOut,
             bool noIncremental,
             Action<string, string[], string> runProcess)
         {
@@ -423,6 +437,17 @@ namespace Basalt.ImageBuilder
             BuildVulkanGuestApps(repoRoot, objDir, appElfOut, appPeOut, runProcess);
             BuildWindowedGuestApps(repoRoot, objDir, appRustOut, appCElfOut, appCWinOut, sceneDllOut, runProcess);
             BuildVendoredConsoleApps(repoRoot, objDir, qoiconvElfOut, brotliElfOut, noIncremental, runProcess);
+            BuildDynamicCppAndDx12Apps(
+                repoRoot,
+                objDir,
+                ldBasaltSoOut,
+                libCppSoOut,
+                appCppElfOut,
+                mathCpDllOut,
+                engineCpDllOut,
+                addonCpDllOut,
+                appDx12ExeOut,
+                runProcess);
         }
 
         /// <summary>Assembles and links unmodified static Linux ELF64 and Windows PE32+ Stage 4 guest test binaries.</summary>
@@ -883,6 +908,255 @@ namespace Basalt.ImageBuilder
                 "--extern", $"brotli={brotliLibRlib}",
                 Path.Combine(brotliRoot, "brotli-9.1.1", "src", "bin", "brotli.rs"),
                 "-o", brotliElfOut
+            ], repoRoot);
+        }
+
+        /// <summary>Compiles the self-contained ELF64 dynamic linker, C++20 shared library and executable, transitive Win64 C++20 DLL graph, and DirectX 12 application deterministically.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="objDir">Intermediate object and import-library directory.</param>
+        /// <param name="ldBasaltSoOut">Destination ELF64 path for LDBASALT.SO.</param>
+        /// <param name="libCppSoOut">Destination ELF64 shared library path for LIBCPP.SO.</param>
+        /// <param name="appCppElfOut">Destination dynamically linked ELF64 path for APPCPP.ELF.</param>
+        /// <param name="mathCpDllOut">Destination Win64 PE32+ DLL path for MATHCP.DLL.</param>
+        /// <param name="engineCpDllOut">Destination Win64 PE32+ DLL path for ENGINECP.DLL.</param>
+        /// <param name="addonCpDllOut">Destination Win64 PE32+ plugin DLL path for ADDONCP.DLL.</param>
+        /// <param name="appDx12ExeOut">Destination Win64 PE32+ executable path for APPDX12.EXE.</param>
+        /// <param name="runProcess">Process runner callback.</param>
+        private static void BuildDynamicCppAndDx12Apps(
+            string repoRoot,
+            string objDir,
+            string ldBasaltSoOut,
+            string libCppSoOut,
+            string appCppElfOut,
+            string mathCpDllOut,
+            string engineCpDllOut,
+            string addonCpDllOut,
+            string appDx12ExeOut,
+            Action<string, string[], string> runProcess)
+        {
+            string[] outPaths = [ldBasaltSoOut, libCppSoOut, appCppElfOut, mathCpDllOut, engineCpDllOut, addonCpDllOut, appDx12ExeOut];
+            foreach (string p in outPaths)
+            {
+                string? d = Path.GetDirectoryName(p);
+                if (!string.IsNullOrEmpty(d))
+                {
+                    Directory.CreateDirectory(d);
+                }
+            }
+
+            string guestsDir = Path.Combine(repoRoot, "user", "Guests");
+
+            runProcess("clang", [
+                "--target=x86_64-unknown-linux-gnu",
+                "-Oz",
+                "-std=c11",
+                "-Werror",
+                "-Wall",
+                "-Wextra",
+                "-fPIC",
+                "-fno-stack-protector",
+                "-nostdlib",
+                "-shared",
+                "-fuse-ld=lld",
+                "-Wl,-Bsymbolic",
+                "-Wl,-e,_dl_entry",
+                "-Wl,-soname,ldbasalt.so",
+                "-Wl,--hash-style=sysv",
+                "-Wl,--build-id=none",
+                "-Wl,--strip-all",
+                "-Wl,-z,max-page-size=4096",
+                "-Wl,-z,separate-code",
+                Path.Combine(guestsDir, "ld_basalt.c"),
+                "-o", ldBasaltSoOut
+            ], repoRoot);
+
+            runProcess("clang++", [
+                "--target=x86_64-unknown-linux-gnu",
+                "-Oz",
+                "-std=c++20",
+                "-Werror",
+                "-Wall",
+                "-Wextra",
+                "-fno-exceptions",
+                "-fno-rtti",
+                "-fno-stack-protector",
+                "-fPIC",
+                "-nostdlib",
+                "-shared",
+                "-fuse-ld=lld",
+                "-Wl,-soname,libcpp.so",
+                "-Wl,--hash-style=sysv",
+                "-Wl,--allow-shlib-undefined",
+                "-Wl,--build-id=none",
+                "-Wl,--strip-all",
+                "-Wl,-z,max-page-size=4096",
+                "-Wl,-z,separate-code",
+                Path.Combine(guestsDir, "linux_cpp_engine.cpp"),
+                "-o", libCppSoOut
+            ], repoRoot);
+
+            runProcess("clang++", [
+                "--target=x86_64-unknown-linux-gnu",
+                "-Oz",
+                "-std=c++20",
+                "-Werror",
+                "-Wall",
+                "-Wextra",
+                "-fno-exceptions",
+                "-fno-rtti",
+                "-fno-stack-protector",
+                "-fPIE",
+                "-pie",
+                "-nostdlib",
+                "-fuse-ld=lld",
+                "-Wl,--dynamic-linker,/lib/ldbasalt.so",
+                "-Wl,--hash-style=sysv",
+                "-Wl,--no-as-needed",
+                "-Wl,--allow-shlib-undefined",
+                "-Wl,--unresolved-symbols=ignore-all",
+                "-Wl,--build-id=none",
+                "-Wl,--strip-all",
+                "-Wl,-z,max-page-size=4096",
+                "-Wl,-z,separate-code",
+                Path.Combine(guestsDir, "app_linux_cpp.cpp"),
+                libCppSoOut,
+                "-o", appCppElfOut
+            ], repoRoot);
+
+            string kbLib = Path.Combine(objDir, "win64_kernelbase.lib");
+            string user32Lib = Path.Combine(objDir, "win64_user32.lib");
+            string ucrtLib = Path.Combine(objDir, "win64_ucrtbase.lib");
+            string dxgiLib = Path.Combine(objDir, "win64_dxgi.lib");
+            string d3d12Lib = Path.Combine(objDir, "win64_d3d12.lib");
+            string mathLib = Path.Combine(objDir, "win64_mathcp.lib");
+            string engineLib = Path.Combine(objDir, "win64_enginecp.lib");
+
+            BuildImportLibFromDef(Path.Combine(guestsDir, "win64_dxgi.def"), dxgiLib, repoRoot, runProcess);
+            BuildImportLibFromDef(Path.Combine(guestsDir, "win64_d3d12.def"), d3d12Lib, repoRoot, runProcess);
+            BuildImportLibFromDef(Path.Combine(guestsDir, "win64_mathcp.def"), mathLib, repoRoot, runProcess);
+            BuildImportLibFromDef(Path.Combine(guestsDir, "win64_enginecp.def"), engineLib, repoRoot, runProcess);
+
+            string mathObj = Path.Combine(objDir, "win64_mathcp.obj");
+            runProcess("clang++", [
+                "--target=x86_64-pc-windows-msvc",
+                "-Oz",
+                "-std=c++20",
+                "-Werror",
+                "-Wall",
+                "-Wextra",
+                "-fno-exceptions",
+                "-fno-rtti",
+                "-fno-stack-protector",
+                "-mno-stack-arg-probe",
+                "-fno-builtin",
+                "-c", Path.Combine(guestsDir, "win64_mathcp.cpp"),
+                "-o", mathObj
+            ], repoRoot);
+            runProcess("lld-link", [
+                mathObj,
+                $"/def:{Path.Combine(guestsDir, "win64_mathcp.def")}",
+                "/dll",
+                "/noimplib",
+                $"/out:{mathCpDllOut}",
+                "/entry:_DllMainCRTStartup",
+                "/nodefaultlib",
+                "/base:0x180000000",
+                "/Brepro",
+                "/WX"
+            ], repoRoot);
+
+            string engineObj = Path.Combine(objDir, "win64_enginecp.obj");
+            runProcess("clang++", [
+                "--target=x86_64-pc-windows-msvc",
+                "-Oz",
+                "-std=c++20",
+                "-Werror",
+                "-Wall",
+                "-Wextra",
+                "-fno-exceptions",
+                "-fno-rtti",
+                "-fno-stack-protector",
+                "-mno-stack-arg-probe",
+                "-fno-builtin",
+                "-c", Path.Combine(guestsDir, "win64_enginecp.cpp"),
+                "-o", engineObj
+            ], repoRoot);
+            runProcess("lld-link", [
+                engineObj,
+                mathLib,
+                $"/def:{Path.Combine(guestsDir, "win64_enginecp.def")}",
+                "/dll",
+                "/noimplib",
+                $"/out:{engineCpDllOut}",
+                "/entry:_DllMainCRTStartup",
+                "/nodefaultlib",
+                "/base:0x180000000",
+                "/Brepro",
+                "/WX"
+            ], repoRoot);
+
+            string addonObj = Path.Combine(objDir, "win64_addoncp.obj");
+            runProcess("clang++", [
+                "--target=x86_64-pc-windows-msvc",
+                "-Oz",
+                "-std=c++20",
+                "-Werror",
+                "-Wall",
+                "-Wextra",
+                "-fno-exceptions",
+                "-fno-rtti",
+                "-fno-stack-protector",
+                "-mno-stack-arg-probe",
+                "-fno-builtin",
+                "-c", Path.Combine(guestsDir, "win64_addoncp.cpp"),
+                "-o", addonObj
+            ], repoRoot);
+            runProcess("lld-link", [
+                addonObj,
+                mathLib,
+                $"/def:{Path.Combine(guestsDir, "win64_addoncp.def")}",
+                "/dll",
+                "/noimplib",
+                $"/out:{addonCpDllOut}",
+                "/entry:_DllMainCRTStartup",
+                "/nodefaultlib",
+                "/base:0x180000000",
+                "/Brepro",
+                "/WX"
+            ], repoRoot);
+
+            string appDx12Obj = Path.Combine(objDir, "app_win64_dx12.obj");
+            runProcess("clang++", [
+                "--target=x86_64-pc-windows-msvc",
+                "-Oz",
+                "-std=c++20",
+                "-Werror",
+                "-Wall",
+                "-Wextra",
+                "-fno-exceptions",
+                "-fno-rtti",
+                "-fno-stack-protector",
+                "-mno-stack-arg-probe",
+                "-fno-builtin",
+                "-c", Path.Combine(guestsDir, "app_win64_dx12.cpp"),
+                "-o", appDx12Obj
+            ], repoRoot);
+            runProcess("lld-link", [
+                appDx12Obj,
+                kbLib,
+                user32Lib,
+                ucrtLib,
+                dxgiLib,
+                d3d12Lib,
+                mathLib,
+                engineLib,
+                $"/out:{appDx12ExeOut}",
+                "/subsystem:windows",
+                "/entry:WinMainCRTStartup",
+                "/nodefaultlib",
+                "/base:0x140000000",
+                "/Brepro",
+                "/WX"
             ], repoRoot);
         }
 

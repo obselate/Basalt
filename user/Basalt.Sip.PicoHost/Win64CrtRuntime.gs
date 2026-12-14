@@ -85,10 +85,10 @@ public shared class Win64CrtRuntime {
         return 0xFFFFFFFFFFFFFFFFUL
     }
 
-    /// Returns a pointer to the static ASCII command line stored in LdrDataBase + 0xF00.
+    /// Returns a pointer to the static ASCII command line stored in LdrDataBase + 0x1F00.
     /// @returns Pointer to null-terminated ASCII command line string.
     @UnmanagedCallersOnly(EntryPoint: "PicoWin_GetCommandLineA")
-    public func WinGetCommandLineA() uint64 -> Win64ModuleProjector.LdrDataBase + 0xF00UL
+    public func WinGetCommandLineA() uint64 -> Win64ModuleProjector.LdrDataBase + 0x1F00UL
 
     /// Returns the synthetic process default heap handle.
     /// @returns Synthetic process heap handle.

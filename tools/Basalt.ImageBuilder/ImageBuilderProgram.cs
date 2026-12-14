@@ -99,6 +99,27 @@ namespace Basalt.ImageBuilder
             string brotliElf = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "BROTLI.repro.ELF")
                 : Path.Combine(efiBasaltDir, "BROTLI.ELF");
+            string ldBasaltSo = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "repro", "LDBASALT.SO")
+                : Path.Combine(efiBasaltDir, "LDBASALT.SO");
+            string libCppSo = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "repro", "LIBCPP.SO")
+                : Path.Combine(efiBasaltDir, "LIBCPP.SO");
+            string appCppElf = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "APPCPP.repro.ELF")
+                : Path.Combine(efiBasaltDir, "APPCPP.ELF");
+            string mathCpDll = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "repro", "MATHCP.DLL")
+                : Path.Combine(efiBasaltDir, "MATHCP.DLL");
+            string engineCpDll = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "repro", "ENGINECP.DLL")
+                : Path.Combine(efiBasaltDir, "ENGINECP.DLL");
+            string addonCpDll = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "repro", "ADDONCP.DLL")
+                : Path.Combine(efiBasaltDir, "ADDONCP.DLL");
+            string appDx12Exe = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "APPDX12.repro.EXE")
+                : Path.Combine(efiBasaltDir, "APPDX12.EXE");
             string bootCfgPath = Path.Combine(efiBasaltDir, "BOOT.CFG");
             string espImg = Path.Combine(artifactsDir, "basalt-esp.img");
 
@@ -108,7 +129,7 @@ namespace Basalt.ImageBuilder
 
             if (!options.RepackCfgOnly)
             {
-                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, fsExe, shellExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiClientCurrentExe, diagnosticsExe, xhciExe, netExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, options.NoIncremental))
+                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, fsExe, shellExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiClientCurrentExe, diagnosticsExe, xhciExe, netExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, options.NoIncremental))
                 {
                     return 1;
                 }
@@ -150,13 +171,20 @@ namespace Basalt.ImageBuilder
                 !File.Exists(appCWin) ||
                 !File.Exists(sceneDll) ||
                 !File.Exists(qoiconvElf) ||
-                !File.Exists(brotliElf))
+                !File.Exists(brotliElf) ||
+                !File.Exists(ldBasaltSo) ||
+                !File.Exists(libCppSo) ||
+                !File.Exists(appCppElf) ||
+                !File.Exists(mathCpDll) ||
+                !File.Exists(engineCpDll) ||
+                !File.Exists(addonCpDll) ||
+                !File.Exists(appDx12Exe))
             {
                 Console.Error.WriteLine($"Missing required EFI, SIP, snapshot, or guest binaries for ESP repacking");
                 return 1;
             }
 
-            PackEspImage(bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, fsExe, shellExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiV1StagedExe, diagnosticsExe, xhciExe, netExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
+            PackEspImage(bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, fsExe, shellExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiV1StagedExe, diagnosticsExe, xhciExe, netExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
             return 0;
         }
 
@@ -188,6 +216,13 @@ namespace Basalt.ImageBuilder
         /// <param name="sceneDll">Destination PE32+ DLL path for SCENEDLL.DLL.</param>
         /// <param name="qoiconvElf">Destination static-PIE ELF64 path for QOICONV.ELF.</param>
         /// <param name="brotliElf">Destination static-PIE ELF64 path for BROTLI.ELF.</param>
+        /// <param name="ldBasaltSo">Destination ELF64 dynamic linker path for LDBASALT.SO.</param>
+        /// <param name="libCppSo">Destination ELF64 C++20 shared library path for LIBCPP.SO.</param>
+        /// <param name="appCppElf">Destination dynamically linked ELF64 C++20 path for APPCPP.ELF.</param>
+        /// <param name="mathCpDll">Destination Win64 C++20 DLL path for MATHCP.DLL.</param>
+        /// <param name="engineCpDll">Destination Win64 C++20 DLL path for ENGINECP.DLL.</param>
+        /// <param name="addonCpDll">Destination Win64 C++20 plugin DLL path for ADDONCP.DLL.</param>
+        /// <param name="appDx12Exe">Destination Win64 C++20 DirectX 12 path for APPDX12.EXE.</param>
         /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
         /// <returns>True when BOOTX64.EFI and all SIP and guest executables are linked cleanly.</returns>
         private static bool BuildBootEfiAndSips(
@@ -218,6 +253,13 @@ namespace Basalt.ImageBuilder
             string sceneDll,
             string qoiconvElf,
             string brotliElf,
+            string ldBasaltSo,
+            string libCppSo,
+            string appCppElf,
+            string mathCpDll,
+            string engineCpDll,
+            string addonCpDll,
+            string appDx12Exe,
             bool noIncremental)
         {
             string nugetRoot = Environment.GetEnvironmentVariable("NUGET_PACKAGES")
@@ -319,6 +361,13 @@ namespace Basalt.ImageBuilder
                 sceneDll,
                 qoiconvElf,
                 brotliElf,
+                ldBasaltSo,
+                libCppSo,
+                appCppElf,
+                mathCpDll,
+                engineCpDll,
+                addonCpDll,
+                appDx12Exe,
                 noIncremental,
                 RunProcess);
 
@@ -351,6 +400,13 @@ namespace Basalt.ImageBuilder
         /// <param name="sceneDll">Compiled Windows PE32+ DLL Wave 4A SCENEDLL.DLL path.</param>
         /// <param name="qoiconvElf">Compiled unmodified third-party C QOICONV.ELF path.</param>
         /// <param name="brotliElf">Compiled unmodified third-party Rust BROTLI.ELF path.</param>
+        /// <param name="ldBasaltSo">Compiled ELF64 dynamic linker LDBASALT.SO path.</param>
+        /// <param name="libCppSo">Compiled C++20 shared library LIBCPP.SO path.</param>
+        /// <param name="appCppElf">Compiled dynamically linked C++20 APPCPP.ELF path.</param>
+        /// <param name="mathCpDll">Compiled Win64 C++20 DLL MATHCP.DLL path.</param>
+        /// <param name="engineCpDll">Compiled Win64 C++20 DLL ENGINECP.DLL path.</param>
+        /// <param name="addonCpDll">Compiled Win64 C++20 plugin DLL ADDONCP.DLL path.</param>
+        /// <param name="appDx12Exe">Compiled Win64 C++20 DirectX 12 APPDX12.EXE path.</param>
         /// <param name="bootCfgPath">Staged BOOT.CFG file path.</param>
         /// <param name="espImg">Destination raw FAT32 image path.</param>
         /// <param name="bootCfgText">ASCII configuration text written into BOOT.CFG.</param>
@@ -381,6 +437,13 @@ namespace Basalt.ImageBuilder
             string sceneDll,
             string qoiconvElf,
             string brotliElf,
+            string ldBasaltSo,
+            string libCppSo,
+            string appCppElf,
+            string mathCpDll,
+            string engineCpDll,
+            string addonCpDll,
+            string appDx12Exe,
             string bootCfgPath,
             string espImg,
             string bootCfgText,
@@ -417,7 +480,14 @@ namespace Basalt.ImageBuilder
                     new Fat32PartitionWriter.StagedFile("APPCWIN.EXE", appCWin),
                     new Fat32PartitionWriter.StagedFile("SCENEDLL.DLL", sceneDll),
                     new Fat32PartitionWriter.StagedFile("QOICONV.ELF", qoiconvElf),
-                    new Fat32PartitionWriter.StagedFile("BROTLI.ELF", brotliElf)
+                    new Fat32PartitionWriter.StagedFile("BROTLI.ELF", brotliElf),
+                    new Fat32PartitionWriter.StagedFile("LDBASALT.SO", ldBasaltSo),
+                    new Fat32PartitionWriter.StagedFile("LIBCPP.SO", libCppSo),
+                    new Fat32PartitionWriter.StagedFile("APPCPP.ELF", appCppElf),
+                    new Fat32PartitionWriter.StagedFile("MATHCP.DLL", mathCpDll),
+                    new Fat32PartitionWriter.StagedFile("ENGINECP.DLL", engineCpDll),
+                    new Fat32PartitionWriter.StagedFile("ADDONCP.DLL", addonCpDll),
+                    new Fat32PartitionWriter.StagedFile("APPDX12.EXE", appDx12Exe)
                 ]);
 
             long efiSize = new FileInfo(bootEfi).Length;

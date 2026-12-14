@@ -1151,6 +1151,275 @@ public shared class PicoVulkanBridge {
         return ok && _tlId != 0U
     }
 
+    /// Queries physical adapter PCI vendor and device IDs plus backend kind from GPU.VK for DXGI adapter enumeration.
+    /// @param outVendorAndDevice Receives packed ((deviceId << 16) | vendorId).
+    /// @param outBackend Receives active GPU backend kind.
+    /// @returns True when GPU.VK responded cleanly.
+    public func QueryAdapterDesc(out outVendorAndDevice uint64, out outBackend uint64) bool {
+        outVendorAndDevice = 0UL
+        outBackend = 0UL
+        if _gpuEp == 0UL {
+            return false
+        }
+        PicoSyncTable.AcquireSpinLock(0x0CUL)
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _gpuEp,
+            GpuRingBase,
+            VulkanCapsuleProtocol.VkOpQueryPhysicalDevice,
+            0U,
+            AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        PicoSyncTable.ReleaseSpinLock(0x0CUL)
+        if st != SipServiceProtocol.RpcOk {
+            return false
+        }
+        outVendorAndDevice = r0
+        outBackend = r1 & 0xFFFFFFFFUL
+        return true
+    }
+
+    /// Prepares the GPU.VK session, allocates the shared swapchain VMO, and creates the UI.COMP window for DirectX 12 swapchain creation.
+    /// @param reqW Requested swapchain width in pixels (0 uses launcher default).
+    /// @param reqH Requested swapchain height in pixels (0 uses launcher default).
+    /// @param outImageId Receives the registered GPU.VK image identifier.
+    /// @returns True when device and swapchain initialization succeeded.
+    public func PrepareDx12Swapchain(reqW uint32, reqH uint32, out outImageId uint32) bool {
+        outImageId = 0U
+        if _gpuEp == 0UL || _compEp == 0UL {
+            return false
+        }
+        PicoSyncTable.AcquireSpinLock(0x0CUL)
+        if !_gpuPrepared {
+            if !PrepareGpuSessionLocked() {
+                PicoSyncTable.ReleaseSpinLock(0x0CUL)
+                return false
+            }
+            _gpuPrepared = true
+        }
+        let w = if reqW >= 32U && reqW <= 640U {
+            reqW
+        } else {
+            _winW
+        }
+        let h = if reqH >= 32U && reqH <= 480U {
+            reqH
+        } else {
+            _winH
+        }
+        _winW = w
+        _winH = h
+
+        if _gpuImageId != 0U && _compWindowId != 0U {
+            outImageId = _gpuImageId
+            PicoSyncTable.ReleaseSpinLock(0x0CUL)
+            return true
+        }
+
+        let stride = uint64(w) * 4UL
+        let byteLen = ((stride * uint64(h)) + 4095UL) & ElfPeGuestLoader.PageMask
+        if SipAbi.VmoCreate(byteLen, out _swapVmo) != 0L {
+            PicoSyncTable.ReleaseSpinLock(0x0CUL)
+            return false
+        }
+        let rwRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        let roGrantRights = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsGrant | SipAbi.RightsTransfer
+        var gpuImgGrant uint64 = 0UL
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        var ok bool = SipAbi.VmoGrant(_swapVmo, rwRights, out gpuImgGrant) == 0L
+        if ok {
+            ok = SipServiceProtocol.SendHandleBlocking(_gpuEp, gpuImgGrant)
+        }
+        if ok {
+            ok = SipServiceProtocol.CallSessionBlocking(
+                _gpuEp,
+                GpuRingBase,
+                VulkanCapsuleProtocol.VkOpRegisterImageVmo,
+                0U,
+                AllocReqId(),
+                (uint64(h) << 32) | uint64(w),
+                (uint64(VulkanCapsuleProtocol.VkFormatB8G8R8A8Unorm) << 32) | stride,
+                byteLen,
+                0UL,
+                0UL,
+                0UL,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            ) == SipServiceProtocol.RpcOk
+            _gpuImageId = uint32(r0 & 0xFFFFFFFFUL)
+        }
+        if ok {
+            ok = SipServiceProtocol.CallSessionBlocking(
+                _compEp,
+                CompRingBase,
+                VulkanCapsuleProtocol.CompOpCreateWindow,
+                0U,
+                AllocReqId(),
+                (uint64(_winY) << 32) | uint64(_winX),
+                (uint64(h) << 32) | uint64(w),
+                uint64(_winZOrder),
+                0UL,
+                _title0,
+                _title1,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            ) == SipServiceProtocol.RpcOk
+            _compWindowId = uint32(r0 & 0xFFFFFFFFUL)
+        }
+        var compGrant uint64 = 0UL
+        if ok {
+            ok = SipAbi.VmoGrant(_swapVmo, roGrantRights, out compGrant) == 0L
+        }
+        if ok {
+            ok = SipServiceProtocol.SendHandleBlocking(_compEp, compGrant)
+        }
+        if ok {
+            ok = SipServiceProtocol.CallSessionBlocking(
+                _compEp,
+                CompRingBase,
+                VulkanCapsuleProtocol.CompOpAttachSwapchainVmo,
+                0U,
+                AllocReqId(),
+                uint64(_compWindowId),
+                stride,
+                byteLen,
+                0UL,
+                0UL,
+                0UL,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            ) == SipServiceProtocol.RpcOk
+        }
+        outImageId = _gpuImageId
+        PicoSyncTable.ReleaseSpinLock(0x0CUL)
+        return ok && _gpuImageId != 0U && _compWindowId != 0U
+    }
+
+    /// Resets the shared GPU.VK command stream and begins a render pass targeting the active swapchain image.
+    /// @param clearOnLoad Non-zero to clear on pass begin, or 0 to preserve existing pixels.
+    /// @param clearBgra 32-bit B8G8R8A8 clear color when <paramref name="clearOnLoad"/> is non-zero.
+    public func Dx12ResetAndBeginPass(clearOnLoad uint32, clearBgra uint32) void {
+        PicoSyncTable.AcquireSpinLock(0x0CUL)
+        _cmdCursor = 0UL
+        _boundVbAddr = 0UL
+        _boundVbOffset = 0UL
+        if _gpuImageId != 0U && _cmdCursor + 24UL <= CmdBufBytes {
+            _cmdCursor = VulkanCapsuleProtocol.WriteCmdBeginRendering(
+                CmdBufBase,
+                _cmdCursor,
+                _gpuImageId,
+                clearOnLoad,
+                clearBgra
+            )
+        }
+        PicoSyncTable.ReleaseSpinLock(0x0CUL)
+    }
+
+    /// Appends a clipped solid color clear rectangle packet into the active GPU.VK command stream.
+    /// @param x Left X coordinate.
+    /// @param y Top Y coordinate.
+    /// @param w Rectangle width in pixels.
+    /// @param h Rectangle height in pixels.
+    /// @param colorBgra 32-bit B8G8R8A8 fill color.
+    public func Dx12RecordClearRect(x uint32, y uint32, w uint32, h uint32, colorBgra uint32) void {
+        PicoSyncTable.AcquireSpinLock(0x0CUL)
+        if _cmdCursor + 32UL <= CmdBufBytes {
+            _cmdCursor = VulkanCapsuleProtocol.WriteCmdClearColorRect(CmdBufBase, _cmdCursor, x, y, w, h, colorBgra)
+        }
+        PicoSyncTable.ReleaseSpinLock(0x0CUL)
+    }
+
+    /// Appends a deterministic compute XOR tile packet into the active GPU.VK command stream.
+    /// @param x Tile left X coordinate.
+    /// @param y Tile top Y coordinate.
+    /// @param w Tile width in pixels.
+    /// @param h Tile height in pixels.
+    /// @param seed Deterministic 32-bit XOR seed mask.
+    public func Dx12RecordComputeXor(x uint32, y uint32, w uint32, h uint32, seed uint32) void {
+        PicoSyncTable.AcquireSpinLock(0x0CUL)
+        if _cmdCursor + 32UL <= CmdBufBytes {
+            _cmdCursor = VulkanCapsuleProtocol.WriteCmdComputeXorPattern(CmdBufBase, _cmdCursor, x, y, w, h, seed)
+        }
+        PicoSyncTable.ReleaseSpinLock(0x0CUL)
+    }
+
+    /// Appends gradient triangle rasterization packets from <paramref name="vbAddr"/> into the active GPU.VK command stream.
+    /// @param vbAddr Readable guest vertex buffer base address (12 bytes per vertex: int32 x, int32 y, uint32 bgra).
+    /// @param vertexCount Number of vertices in groups of 3.
+    /// @param startVertex First vertex index.
+    public func Dx12RecordDrawTriangles(vbAddr uint64, vertexCount uint32, startVertex uint32) void {
+        if vbAddr < 0x10000UL || vertexCount < 3U {
+            return
+        }
+        PicoSyncTable.AcquireSpinLock(0x0CUL)
+        var v = startVertex
+        let endV = startVertex + vertexCount
+        while (v + 3U) <= endV && (_cmdCursor + 48UL) <= CmdBufBytes {
+            let b0 = vbAddr + (uint64(v) * 12UL)
+            let b1 = b0 + 12UL
+            let b2 = b0 + 24UL
+            _cmdCursor = VulkanCapsuleProtocol.WriteCmdDrawGradientTriangle(
+                CmdBufBase,
+                _cmdCursor,
+                int32(SipAbi.ReadU32(b0 + 0UL)),
+                int32(SipAbi.ReadU32(b0 + 4UL)),
+                SipAbi.ReadU32(b0 + 8UL),
+                int32(SipAbi.ReadU32(b1 + 0UL)),
+                int32(SipAbi.ReadU32(b1 + 4UL)),
+                SipAbi.ReadU32(b1 + 8UL),
+                int32(SipAbi.ReadU32(b2 + 0UL)),
+                int32(SipAbi.ReadU32(b2 + 4UL)),
+                SipAbi.ReadU32(b2 + 8UL)
+            )
+            v = v + 3U
+        }
+        PicoSyncTable.ReleaseSpinLock(0x0CUL)
+    }
+
+    /// Ends the active GPU.VK render pass and flushes command buffer writes for ExecuteCommandLists.
+    public func Dx12EndAndClosePass() void {
+        PicoSyncTable.AcquireSpinLock(0x0CUL)
+        if _cmdCursor + 16UL <= CmdBufBytes {
+            _cmdCursor = VulkanCapsuleProtocol.WriteCmdEndRendering(CmdBufBase, _cmdCursor, 0U)
+        }
+        SipAbi.MemoryFence()
+        PicoSyncTable.ReleaseSpinLock(0x0CUL)
+    }
+
+    /// Returns the active window width and height configured on the Vulkan/DX12 swapchain.
+    /// @param outW Receives active window width in pixels.
+    /// @param outH Receives active window height in pixels.
+    public func GetWindowDims(out outW uint32, out outH uint32) void {
+        outW = _winW
+        outH = _winH
+    }
+
+    /// Returns the latest completed GPU.VK timeline semaphore value.
+    /// @returns Monotonic 64-bit completed timeline value.
+    public func GetCompletedTimelineValue() uint64 -> _tlValue
+
     /// Resolves a Vulkan or Wayland symbol name to either a System V thunk (Linux) or Win64 export (Windows).
     /// @param namePtr Null-terminated ASCII symbol name pointer.
     /// @param sysvAbi True to return System V AMD64 thunk pointers, false for Win64 x64 pointers.
@@ -1162,7 +1431,7 @@ public shared class PicoVulkanBridge {
         let fnTable = if sysvAbi {
             GetSysvVulkanTableAddr()
         } else {
-            Win64ModuleProjector.GetWinExportTableAddr() + (44UL * 8UL)
+            Win64ModuleProjector.GetWinExportTableAddr() + (51UL * 8UL)
         }
         let nameTable = GetSysvVulkanNameTableAddr()
         let count uint64 = if sysvAbi {

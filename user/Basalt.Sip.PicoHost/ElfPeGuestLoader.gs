@@ -25,6 +25,12 @@ public shared class ElfPeGuestLoader {
     /// Default virtual load bias applied to position-independent ET_DYN ELF64 executables (256 MiB).
     public const ElfPieLoadBias uint64 = 0x0000000010000000UL
 
+    /// Fixed virtual load bias applied to the Ring-3 ELF64 PT_INTERP dynamic linker (LDBASALT.SO).
+    public const ElfInterpLoadBias uint64 = 0x0000006800000000UL
+
+    /// Active recursive PE32+ image load depth used to assign disjoint scratch virtual apertures for transitive DLL imports.
+    private var _peLoadDepth int32 = 0
+
     /// Mapped virtual address of the synthetic Windows x64 TEB and PEB page.
     public const GuestTebBase uint64 = 0x0000006000100000UL
 
@@ -133,12 +139,17 @@ public shared class ElfPeGuestLoader {
 
         var minBase uint64 = 0xFFFFFFFFFFFFFFFFUL
         var phdrVaddr uint64 = 0UL
+        var interpOff uint64 = 0UL
+        var interpSize uint64 = 0UL
         var loadedCount uint64 = 0UL
         var idx uint64 = 0UL
         while idx < ePhnum {
             let ph = rawImageAddr + ePhoff + (idx * ePhentsize)
             let pType = SipAbi.ReadU32(ph + 0x00UL)
-            if pType == 6u {
+            if pType == 3u {
+                interpOff = SipAbi.ReadU64(ph + 0x08UL)
+                interpSize = SipAbi.ReadU64(ph + 0x20UL)
+            } else if pType == 6u {
                 phdrVaddr = loadBias + SipAbi.ReadU64(ph + 0x10UL)
             } else if pType == 1u {
                 let pFlags = SipAbi.ReadU32(ph + 0x04UL)
@@ -185,6 +196,18 @@ public shared class ElfPeGuestLoader {
 
         if loadedCount == 0UL || minBase == 0xFFFFFFFFFFFFFFFFUL {
             return -8L
+        }
+
+        var interpBase uint64 = 0UL
+        var interpEntry uint64 = 0UL
+        if interpSize > 0UL {
+            if interpOff >= rawLength || interpSize > 256UL || (interpOff + interpSize) > rawLength {
+                return -12L
+            }
+            let interpSt = LoadElf64Interpreter(rawImageAddr + interpOff, out interpBase, out interpEntry)
+            if interpSt != 0L {
+                return interpSt
+            }
         }
 
         let stackBytes = if PicoLibraryOsHost.IsLibraryOsActive {
@@ -267,7 +290,7 @@ public shared class ElfPeGuestLoader {
             off = WriteAuxvPair(sp, off, 5UL, ePhnum)
         }
         off = WriteAuxvPair(sp, off, 6UL, 4096UL)
-        off = WriteAuxvPair(sp, off, 7UL, 0UL)
+        off = WriteAuxvPair(sp, off, 7UL, interpBase)
         off = WriteAuxvPair(sp, off, 8UL, 0UL)
         off = WriteAuxvPair(sp, off, 9UL, resolvedEntry)
         off = WriteAuxvPair(sp, off, 11UL, 1000UL)
@@ -282,9 +305,102 @@ public shared class ElfPeGuestLoader {
         }
         let _ = WriteAuxvPair(sp, off, 0UL, 0UL)
 
-        entryRip = resolvedEntry
+        entryRip = if interpEntry != 0UL {
+            interpEntry
+        } else {
+            resolvedEntry
+        }
         guestRsp = sp
         loadedBase = minBase
+        return 0L
+    }
+
+    /// Loads an ELF64 PT_INTERP dynamic linker from BasaltFS v1 at ElfInterpLoadBias with strict W^X VMOs.
+    /// @param interpPathAddr Null-terminated ASCII PT_INTERP path inside the raw executable VMO.
+    /// @param outInterpBase Receives ElfInterpLoadBias on success.
+    /// @param outInterpEntry Receives ElfInterpLoadBias plus the interpreter e_entry offset.
+    /// @returns Zero on success, or a negative error code.
+    private func LoadElf64Interpreter(
+        interpPathAddr uint64,
+        out outInterpBase uint64,
+        out outInterpEntry uint64
+    ) int64 {
+        outInterpBase = 0UL
+        outInterpEntry = 0UL
+
+        var vfsSlot int32 = -1
+        if PicoVfsClient.Open(interpPathAddr, 0UL, true, out vfsSlot) != 0L || vfsSlot < 0 {
+            return -13L
+        }
+        var rawAddr uint64 = 0UL
+        var rawLen uint64 = 0UL
+        if !PicoVfsClient.TryGetMappedView(vfsSlot, out rawAddr, out rawLen) || rawLen < 64UL {
+            let _ = PicoVfsClient.Close(vfsSlot)
+            return -14L
+        }
+
+        if SipAbi.ReadU32(rawAddr + 0x00UL) != 0x464C457Fu || SipAbi.ReadU8(rawAddr + 0x04UL) != 2 || SipAbi.ReadU8(
+            rawAddr + 0x05UL
+        ) != 1 ||
+            SipAbi.ReadU16(rawAddr + 0x10UL) != 3 || SipAbi.ReadU16(rawAddr + 0x12UL) != 62 {
+            let _ = PicoVfsClient.Close(vfsSlot)
+            return -15L
+        }
+
+        let iEntry = SipAbi.ReadU64(rawAddr + 0x18UL)
+        let iPhoff = SipAbi.ReadU64(rawAddr + 0x20UL)
+        let iPhentsize = uint64(SipAbi.ReadU16(rawAddr + 0x36UL))
+        let iPhnum = uint64(SipAbi.ReadU16(rawAddr + 0x38UL))
+        if iPhentsize < 56UL || iPhnum == 0UL || iPhnum > 32UL || (iPhoff + (iPhnum * iPhentsize)) > rawLen {
+            let _ = PicoVfsClient.Close(vfsSlot)
+            return -16L
+        }
+
+        var segCount uint64 = 0UL
+        var idx uint64 = 0UL
+        while idx < iPhnum {
+            let ph = rawAddr + iPhoff + (idx * iPhentsize)
+            if SipAbi.ReadU32(ph + 0x00UL) == 1u {
+                let pFlags = SipAbi.ReadU32(ph + 0x04UL)
+                let pOffset = SipAbi.ReadU64(ph + 0x08UL)
+                let pVaddr = ElfInterpLoadBias + SipAbi.ReadU64(ph + 0x10UL)
+                let pFilesz = SipAbi.ReadU64(ph + 0x20UL)
+                let pMemsz = SipAbi.ReadU64(ph + 0x28UL)
+                let isExec = (pFlags & 1u) != 0u
+                let isWrite = (pFlags & 2u) != 0u
+                if (isExec && isWrite) || pMemsz < pFilesz || (pOffset + pFilesz) > rawLen {
+                    let _ = PicoVfsClient.Close(vfsSlot)
+                    return -17L
+                }
+                if pMemsz > 0UL {
+                    let pageBase = pVaddr & PageMask
+                    let leadPad = pVaddr - pageBase
+                    let mapBytes = (leadPad + pMemsz + (Page4K - 1UL)) & PageMask
+                    let mapSt = MapGuestSegment(
+                        rawAddr + pOffset,
+                        pFilesz,
+                        pageBase,
+                        leadPad,
+                        mapBytes,
+                        isWrite,
+                        isExec
+                    )
+                    if mapSt != 0L {
+                        let _ = PicoVfsClient.Close(vfsSlot)
+                        return mapSt
+                    }
+                    segCount = segCount + 1UL
+                }
+            }
+            idx = idx + 1UL
+        }
+
+        let _ = PicoVfsClient.Close(vfsSlot)
+        if segCount == 0UL {
+            return -18L
+        }
+        outInterpBase = ElfInterpLoadBias
+        outInterpEntry = ElfInterpLoadBias + iEntry
         return 0L
     }
 
@@ -482,10 +598,15 @@ public shared class ElfPeGuestLoader {
             return -27L
         }
 
-        let scratchBase = if targetBaseOverride != 0UL {
-            DllLoaderScratchBase
-        } else {
+        if _peLoadDepth >= 6 {
+            return -27L
+        }
+        let curDepth = _peLoadDepth
+        _peLoadDepth = _peLoadDepth + 1
+        let scratchBase = if curDepth == 0 {
             LoaderScratchBase
+        } else {
+            DllLoaderScratchBase + (uint64(curDepth - 1) * 0x00200000UL)
         }
 
         if targetBaseOverride != 0UL {
@@ -507,6 +628,7 @@ public shared class ElfPeGuestLoader {
                 scratchBase
             )
             if hdrSt != 0L {
+                _peLoadDepth = curDepth
                 return hdrSt
             }
         }
@@ -530,9 +652,11 @@ public shared class ElfPeGuestLoader {
                     let isExec = (chars & 0x20000000u) != 0u
                     let isWrite = (chars & 0x80000000u) != 0u
                     if isExec && isWrite {
+                        _peLoadDepth = curDepth
                         return -28L
                     }
                     if rawSize > 0UL && (rawPtr + rawSize > rawLength) {
+                        _peLoadDepth = curDepth
                         return -29L
                     }
                     let alignedSpan = (span + (Page4K - 1UL)) & PageMask
@@ -562,6 +686,7 @@ public shared class ElfPeGuestLoader {
                         scratchBase
                     )
                     if mapSt != 0L {
+                        _peLoadDepth = curDepth
                         return mapSt
                     }
                 }
@@ -569,6 +694,7 @@ public shared class ElfPeGuestLoader {
             idx = idx + 1UL
         }
 
+        _peLoadDepth = curDepth
         entryRip = if entryRva != 0UL {
             targetBase + entryRva
         } else {
@@ -857,17 +983,22 @@ public shared class ElfPeGuestLoader {
                     if thunkVal == 0UL {
                         break
                     }
+                    var resolved uint64 = 0UL
                     if (thunkVal & 0x8000000000000000UL) != 0UL {
-                        return -36L
+                        resolved = Win64ModuleProjector.ResolveExportByDllAndName(
+                            rawImageAddr + dllNameOff,
+                            thunkVal & 0xFFFFUL
+                        )
+                    } else {
+                        var hintOff uint64 = 0UL
+                        if !TryRvaToFileOffset(secTable, secCount, thunkVal & 0x7FFFFFFFUL, rawLength, out hintOff) {
+                            return -36L
+                        }
+                        resolved = Win64ModuleProjector.ResolveExportByDllAndName(
+                            rawImageAddr + dllNameOff,
+                            rawImageAddr + hintOff + 2UL
+                        )
                     }
-                    var hintOff uint64 = 0UL
-                    if !TryRvaToFileOffset(secTable, secCount, thunkVal & 0x7FFFFFFFUL, rawLength, out hintOff) {
-                        return -36L
-                    }
-                    let resolved = Win64ModuleProjector.ResolveExportByDllAndName(
-                        rawImageAddr + dllNameOff,
-                        rawImageAddr + hintOff + 2UL
-                    )
                     if resolved == 0UL {
                         return -37L
                     }

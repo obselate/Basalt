@@ -71,6 +71,13 @@ public shared class ShellProgram {
         let sceneDllImgBytes = SipAbi.ReadU64(ResultBase + 0xB0UL)
         let qoiconvImgBytes = SipAbi.ReadU64(ResultBase + 0xD8UL)
         let brotliImgBytes = SipAbi.ReadU64(ResultBase + 0xE0UL)
+        let ldBasaltImgBytes = SipAbi.ReadU64(ResultBase + 0x120UL)
+        let libCppImgBytes = SipAbi.ReadU64(ResultBase + 0x128UL)
+        let appCppImgBytes = SipAbi.ReadU64(ResultBase + 0x130UL)
+        let mathCpImgBytes = SipAbi.ReadU64(ResultBase + 0x138UL)
+        let engineCpImgBytes = SipAbi.ReadU64(ResultBase + 0x140UL)
+        let addonCpImgBytes = SipAbi.ReadU64(ResultBase + 0x148UL)
+        let appDx12ImgBytes = SipAbi.ReadU64(ResultBase + 0x150UL)
         let gopWidth = uint32(gopDims & 0xFFFFFFFFUL)
         let gopHeight = uint32(gopDims >> 32)
         let gopStride = uint32(gopFmtStride & 0xFFFFFFFFUL)
@@ -118,6 +125,36 @@ public shared class ShellProgram {
             }
         }
 
+        var ldBasaltRoVmo uint64 = 0UL
+        var libCppRoVmo uint64 = 0UL
+        var appCppRoVmo uint64 = 0UL
+        var mathCpRoVmo uint64 = 0UL
+        var engineCpRoVmo uint64 = 0UL
+        var addonCpRoVmo uint64 = 0UL
+        var appDx12RoVmo uint64 = 0UL
+        if ldBasaltImgBytes > 0UL {
+            let _ = SipAbi.RingSignal(childBootEp)
+            let _ = SipServiceProtocol.RecvHandleBlocking(childBootEp, out ldBasaltRoVmo)
+            if libCppImgBytes > 0UL {
+                let _ = SipServiceProtocol.RecvHandleBlocking(childBootEp, out libCppRoVmo)
+            }
+            if appCppImgBytes > 0UL {
+                let _ = SipServiceProtocol.RecvHandleBlocking(childBootEp, out appCppRoVmo)
+            }
+            if mathCpImgBytes > 0UL {
+                let _ = SipServiceProtocol.RecvHandleBlocking(childBootEp, out mathCpRoVmo)
+            }
+            if engineCpImgBytes > 0UL {
+                let _ = SipServiceProtocol.RecvHandleBlocking(childBootEp, out engineCpRoVmo)
+            }
+            if addonCpImgBytes > 0UL {
+                let _ = SipServiceProtocol.RecvHandleBlocking(childBootEp, out addonCpRoVmo)
+            }
+            if appDx12ImgBytes > 0UL {
+                let _ = SipServiceProtocol.RecvHandleBlocking(childBootEp, out appDx12RoVmo)
+            }
+        }
+
         var fsEp uint64 = 0UL
         var fsRingVmo uint64 = 0UL
         if !ConnectService(
@@ -159,8 +196,33 @@ public shared class ShellProgram {
             if brotliRoVmo != 0UL {
                 let _ = SipAbi.CapRevoke(brotliRoVmo, 1UL)
             }
+            if ldBasaltRoVmo != 0UL {
+                let _ = SipAbi.CapRevoke(ldBasaltRoVmo, 1UL)
+            }
+            if libCppRoVmo != 0UL {
+                let _ = SipAbi.CapRevoke(libCppRoVmo, 1UL)
+            }
+            if appCppRoVmo != 0UL {
+                let _ = SipAbi.CapRevoke(appCppRoVmo, 1UL)
+            }
+            if mathCpRoVmo != 0UL {
+                let _ = SipAbi.CapRevoke(mathCpRoVmo, 1UL)
+            }
+            if engineCpRoVmo != 0UL {
+                let _ = SipAbi.CapRevoke(engineCpRoVmo, 1UL)
+            }
+            if addonCpRoVmo != 0UL {
+                let _ = SipAbi.CapRevoke(addonCpRoVmo, 1UL)
+            }
+            if appDx12RoVmo != 0UL {
+                let _ = SipAbi.CapRevoke(appDx12RoVmo, 1UL)
+            }
             WriteResultAndCleanup(
                 0xDEAD4001UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
                 0UL,
                 0UL,
                 0UL,
@@ -318,6 +380,47 @@ public shared class ShellProgram {
             }
         }
 
+        var dynElfCppOk uint64 = 0UL
+        var win64Dx12Ok uint64 = 0UL
+        var vendorGpuOk uint64 = 0UL
+        var dx12FrameHash uint64 = 0UL
+        if status == 1UL {
+            if !DynamicAppRunner.ExecuteAndVerify(
+                ctx,
+                tscHz,
+                picoHostRoVmo,
+                picoHostImgBytes,
+                ldBasaltRoVmo,
+                ldBasaltImgBytes,
+                libCppRoVmo,
+                libCppImgBytes,
+                appCppRoVmo,
+                appCppImgBytes,
+                mathCpRoVmo,
+                mathCpImgBytes,
+                engineCpRoVmo,
+                engineCpImgBytes,
+                addonCpRoVmo,
+                addonCpImgBytes,
+                appDx12RoVmo,
+                appDx12ImgBytes,
+                out dynElfCppOk,
+                out win64Dx12Ok,
+                out vendorGpuOk,
+                out dx12FrameHash
+            ) {
+                status = if dynElfCppOk != 0UL && dynElfCppOk != 1UL {
+                    dynElfCppOk
+                } else if win64Dx12Ok != 0UL && win64Dx12Ok != 1UL {
+                    win64Dx12Ok
+                } else if vendorGpuOk != 0UL && vendorGpuOk != 1UL {
+                    vendorGpuOk
+                } else {
+                    0xDEADAFFFUL
+                }
+            }
+        }
+
         if gopRoVmo != 0UL {
             let _ = SipAbi.CapRevoke(gopRoVmo, 1UL)
         }
@@ -348,6 +451,27 @@ public shared class ShellProgram {
         if brotliRoVmo != 0UL {
             let _ = SipAbi.CapRevoke(brotliRoVmo, 1UL)
         }
+        if ldBasaltRoVmo != 0UL {
+            let _ = SipAbi.CapRevoke(ldBasaltRoVmo, 1UL)
+        }
+        if libCppRoVmo != 0UL {
+            let _ = SipAbi.CapRevoke(libCppRoVmo, 1UL)
+        }
+        if appCppRoVmo != 0UL {
+            let _ = SipAbi.CapRevoke(appCppRoVmo, 1UL)
+        }
+        if mathCpRoVmo != 0UL {
+            let _ = SipAbi.CapRevoke(mathCpRoVmo, 1UL)
+        }
+        if engineCpRoVmo != 0UL {
+            let _ = SipAbi.CapRevoke(engineCpRoVmo, 1UL)
+        }
+        if addonCpRoVmo != 0UL {
+            let _ = SipAbi.CapRevoke(addonCpRoVmo, 1UL)
+        }
+        if appDx12RoVmo != 0UL {
+            let _ = SipAbi.CapRevoke(appDx12RoVmo, 1UL)
+        }
         SipHeap.Release(ctx)
 
         let svcBusOk = if status == 1UL {
@@ -376,6 +500,10 @@ public shared class ShellProgram {
             usbXhciOk,
             netIpv4Ok,
             ioDigest,
+            dynElfCppOk,
+            win64Dx12Ok,
+            vendorGpuOk,
+            dx12FrameHash,
             dirEp,
             dirRingVmo,
             resVmo,
@@ -754,6 +882,10 @@ public shared class ShellProgram {
     /// @param usbXhciOk 1UL when xHCI USB HID enumeration, interrupts, and compositor focus passed.
     /// @param netIpv4Ok 1UL when VirtIO-Net ARP, ICMP, UDP, and TCP HTTP checks passed.
     /// @param ioDigest Combined deterministic 64-bit interactive I/O verification digest.
+    /// @param dynElfCppOk 1UL when dynamically linked C++20 ELF64 checks passed.
+    /// @param win64Dx12Ok 1UL when Win64 multi-DLL and DirectX 12 checks passed.
+    /// @param vendorGpuOk 1UL when bare-metal vendor PCIe GPU VRAM blit scanout parity passed.
+    /// @param dx12FrameHash Verified 64-bit FNV-1a two-window C++20 and DirectX 12 desktop frame digest.
     /// @param dirEp Supervisor directory endpoint handle.
     /// @param dirRingVmo Derived directory ring VMO handle.
     /// @param resVmo Derived shell result VMO handle.
@@ -780,6 +912,10 @@ public shared class ShellProgram {
         usbXhciOk uint64,
         netIpv4Ok uint64,
         ioDigest uint64,
+        dynElfCppOk uint64,
+        win64Dx12Ok uint64,
+        vendorGpuOk uint64,
+        dx12FrameHash uint64,
         dirEp uint64,
         dirRingVmo uint64,
         resVmo uint64,
@@ -805,6 +941,10 @@ public shared class ShellProgram {
         SipAbi.WriteU64(ResultBase + 0x100UL, usbXhciOk)
         SipAbi.WriteU64(ResultBase + 0x108UL, netIpv4Ok)
         SipAbi.WriteU64(ResultBase + 0x110UL, ioDigest)
+        SipAbi.WriteU64(ResultBase + 0x160UL, dynElfCppOk)
+        SipAbi.WriteU64(ResultBase + 0x168UL, win64Dx12Ok)
+        SipAbi.WriteU64(ResultBase + 0x170UL, vendorGpuOk)
+        SipAbi.WriteU64(ResultBase + 0x178UL, dx12FrameHash)
         SipAbi.MemoryFence()
         SipAbi.WriteU64(ResultBase + 0x00UL, status)
         SipAbi.MemoryFence()

@@ -1,0 +1,5 @@
+LIBRARY ENGINECP.DLL
+EXPORTS
+    EngineGetInitOrder @1
+    EngineBuildDx12Triangle @2
+    EngineForwardedScale=MATHCP.MathScaleValue @3

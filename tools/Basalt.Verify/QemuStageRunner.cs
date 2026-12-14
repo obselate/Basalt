@@ -367,12 +367,13 @@ namespace Basalt.Verify
                 ulong expectedFrameHash = DesktopFrameRenderer.ComputeTwoWindowCompositorHash();
                 ulong expectedPicoFrameHash = DesktopFrameRenderer.ComputeTwoGuestDesktopHash();
                 ulong expectedThreeWinHash = DesktopFrameRenderer.ComputeThreeWindowDesktopHash();
+                ulong expectedDx12Hash = DesktopFrameRenderer.ComputeCppDx12DesktopHash();
                 TelemetryEvent handoff = TelemetryParser.RequirePass(events, "boot", "root_handoff");
                 if (handoff.GetUInt64("tsc_hz") == 0 ||
                     handoff.GetUInt64("child_ipc") != 1 ||
                     handoff.GetUInt64("vmo_reply") != 1 ||
                     handoff.GetUInt64("selective_vmo") != 1 ||
-                    handoff.GetUInt64("images_verified") != 24 ||
+                    handoff.GetUInt64("images_verified") != 31 ||
                     handoff.GetUInt64("live_sup_audit") != 1 ||
                     handoff.GetUInt64("gop_handoff") != 1 ||
                     handoff.GetUInt64("gpu_pci") != 1 ||
@@ -395,9 +396,13 @@ namespace Basalt.Verify
                     handoff.GetUInt64("console_hash") != 0x1D32E76576FCFA22UL ||
                     handoff.GetUInt64("usb_xhci") != 1 ||
                     handoff.GetUInt64("net_ipv4") != 1 ||
-                    handoff.GetUInt64("io_digest") != 0x71635C6F154FA380UL)
+                    handoff.GetUInt64("io_digest") != 0x71635C6F154FA380UL ||
+                    handoff.GetUInt64("dyn_elf_cpp") != 1 ||
+                    handoff.GetUInt64("win64_dx12") != 1 ||
+                    handoff.GetUInt64("vendor_gpu") != 1 ||
+                    handoff.GetUInt64("dx12_frame_hash") != expectedDx12Hash)
                 {
-                    throw new InvalidOperationException($"Boot mode root_handoff telemetry mismatch (images={handoff.GetUInt64("images_verified")}, usb_xhci=0x{handoff.GetUInt64("usb_xhci"):X}, net_ipv4=0x{handoff.GetUInt64("net_ipv4"):X}, io_digest=0x{handoff.GetUInt64("io_digest"):X16}, expected frame_hash=0x{expectedFrameHash:X16} got=0x{handoff.GetUInt64("frame_hash"):X16}, console_hash=0x{handoff.GetUInt64("console_hash"):X16})");
+                    throw new InvalidOperationException($"Boot mode root_handoff telemetry mismatch (images={handoff.GetUInt64("images_verified")}, usb_xhci=0x{handoff.GetUInt64("usb_xhci"):X}, net_ipv4=0x{handoff.GetUInt64("net_ipv4"):X}, dyn_elf_cpp=0x{handoff.GetUInt64("dyn_elf_cpp"):X}, win64_dx12=0x{handoff.GetUInt64("win64_dx12"):X}, vendor_gpu=0x{handoff.GetUInt64("vendor_gpu"):X}, expected dx12_frame_hash=0x{expectedDx12Hash:X16} got=0x{handoff.GetUInt64("dx12_frame_hash"):X16}, expected frame_hash=0x{expectedFrameHash:X16} got=0x{handoff.GetUInt64("frame_hash"):X16})");
                 }
                 AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: true, expectVmosZero: true, expectLiveNonZero: false);
                 if (TelemetryParser.RequirePass(events, "boot", "ready").GetUInt64("smoke") != 1)
