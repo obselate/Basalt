@@ -2,6 +2,51 @@
 .text
 
 .extern PicoTrapHandle
+.extern PicoWorkerMain
+.extern PicoLinux_Dlsym
+.extern PicoWl_DisplayConnect
+.extern PicoWl_CompositorCreateSurface
+.extern PicoWin_NtClose
+.extern PicoWin_NtQueryPerformanceCounter
+.extern PicoWin_RtlGetVersion
+.extern PicoWin_CloseHandle
+.extern PicoWin_CreateFileA
+.extern PicoWin_CreateThread
+.extern PicoWin_ExitProcess
+.extern PicoWin_GetCurrentThreadId
+.extern PicoWin_GetFileSizeEx
+.extern PicoWin_GetModuleHandleA
+.extern PicoWin_GetProcAddress
+.extern PicoWin_QueryPerformanceCounter
+.extern PicoWin_ReadFile
+.extern PicoWin_VirtualAlloc
+.extern PicoWin_VirtualFree
+.extern PicoWin_WaitForSingleObject
+.extern PicoWin_WaitOnAddress
+.extern PicoWin_WakeByAddressAll
+.extern PicoWin_WriteFile
+.extern PicoWin_CreateWindowExW
+.extern PicoWin_DestroyWindow
+.extern PicoVk_AllocateCommandBuffers
+.extern PicoVk_BeginCommandBuffer
+.extern PicoVk_CmdBeginRendering
+.extern PicoVk_CmdBindVertexBuffers
+.extern PicoVk_CmdClearAttachments
+.extern PicoVk_CmdDispatch
+.extern PicoVk_CmdDraw
+.extern PicoVk_CmdEndRendering
+.extern PicoVk_CmdPipelineBarrier
+.extern PicoVk_CreateDevice
+.extern PicoVk_CreateInstance
+.extern PicoVk_CreateSwapchainKHR
+.extern PicoVk_CreateWaylandSurfaceKHR
+.extern PicoVk_CreateWin32SurfaceKHR
+.extern PicoVk_EndCommandBuffer
+.extern PicoVk_EnumeratePhysicalDevices
+.extern PicoVk_GetInstanceProcAddr
+.extern PicoVk_GetSwapchainImagesKHR
+.extern PicoVk_QueuePresentKHR
+.extern PicoVk_QueueSubmit
 
 .global PicoTrapEntryStub
 PicoTrapEntryStub:
@@ -153,9 +198,155 @@ PicoEnterGuest:
     xor r15d, r15d
     jmp r11
 
+.global PicoEnterLinuxCloneChild
+PicoEnterLinuxCloneChild:
+    push rbx
+    push rbp
+    push rdi
+    push rsi
+    push r12
+    push r13
+    push r14
+    push r15
+    mov qword ptr [rcx + 0xA0], rsp
+    rdfsbase rax
+    mov qword ptr [rcx + 0xA8], rax
+    rdgsbase rax
+    mov qword ptr [rcx + 0xB0], rax
+    mov rax, qword ptr [rcx + 0xC0]
+    test rax, rax
+    jz .Lpico_clone_skip_fs
+    wrfsbase rax
+.Lpico_clone_skip_fs:
+    mov dword ptr [rcx + 0x98], 0
+    xor eax, eax
+    mov rdx, qword ptr [rcx + 0x08]
+    mov rbx, qword ptr [rcx + 0x18]
+    mov rbp, qword ptr [rcx + 0x20]
+    mov rsi, qword ptr [rcx + 0x28]
+    mov rdi, qword ptr [rcx + 0x30]
+    mov r8,  qword ptr [rcx + 0x38]
+    mov r9,  qword ptr [rcx + 0x40]
+    mov r10, qword ptr [rcx + 0x48]
+    mov r11, qword ptr [rcx + 0x50]
+    mov r12, qword ptr [rcx + 0x58]
+    mov r13, qword ptr [rcx + 0x60]
+    mov r14, qword ptr [rcx + 0x68]
+    mov r15, qword ptr [rcx + 0x70]
+    mov rsp, qword ptr [rcx + 0x80]
+    jmp qword ptr [rcx + 0x78]
+
+.global PicoEnterWinThread
+PicoEnterWinThread:
+    push rbx
+    push rbp
+    push rdi
+    push rsi
+    push r12
+    push r13
+    push r14
+    push r15
+    mov qword ptr [r8 + 0xA0], rsp
+    rdfsbase rax
+    mov qword ptr [r8 + 0xA8], rax
+    rdgsbase rax
+    mov qword ptr [r8 + 0xB0], rax
+    mov rax, qword ptr [r8 + 0xC8]
+    test rax, rax
+    jz .Lpico_winth_skip_gs
+    wrgsbase rax
+.Lpico_winth_skip_gs:
+    mov r11, rcx
+    mov rsp, rdx
+    mov rcx, r9
+    xor eax, eax
+    xor ebx, ebx
+    xor edx, edx
+    xor esi, esi
+    xor edi, edi
+    xor ebp, ebp
+    xor r8d, r8d
+    xor r9d, r9d
+    xor r10d, r10d
+    xor r12d, r12d
+    xor r13d, r13d
+    xor r14d, r14d
+    xor r15d, r15d
+    jmp r11
+
+.global PicoWinThreadExitThunk
+PicoWinThreadExitThunk:
+    mov edx, eax
+    mov rcx, -2
+    mov r10, rcx
+    mov eax, 0x0053
+    syscall
+    ud2
+
+.global PicoTriggerProcessExit
+PicoTriggerProcessExit:
+    mov edx, ecx
+    mov rcx, -1
+    mov r10, rcx
+    mov eax, 0x002C
+    syscall
+    ud2
+
+.global PicoWorkerThreadStart
+PicoWorkerThreadStart:
+    mov rcx, rdi
+    and rsp, -16
+    sub rsp, 32
+    call PicoWorkerMain
+    mov rax, 8
+    mov rdi, 0xBA5A1708E8170001
+    mov r11, 0x00007FFFFFFF0000
+    call r11
+    ud2
+
 .global PicoGetTrapEntryStubAddr
 PicoGetTrapEntryStubAddr:
     lea rax, [rip + PicoTrapEntryStub]
+    ret
+
+.global PicoGetWorkerThreadStartAddr
+PicoGetWorkerThreadStartAddr:
+    lea rax, [rip + PicoWorkerThreadStart]
+    ret
+
+.global PicoGetWinThreadExitThunkAddr
+PicoGetWinThreadExitThunkAddr:
+    lea rax, [rip + PicoWinThreadExitThunk]
+    ret
+
+.global PicoGetWinExportTableAddr
+PicoGetWinExportTableAddr:
+    lea rax, [rip + PicoWinExportTable]
+    ret
+
+.global PicoGetWinExportNameTableAddr
+PicoGetWinExportNameTableAddr:
+    lea rax, [rip + PicoWinExportNameTable]
+    ret
+
+.global PicoGetWinDllNameTableAddr
+PicoGetWinDllNameTableAddr:
+    lea rax, [rip + PicoWinDllNameTable]
+    ret
+
+.global PicoGetSysvVulkanTableAddr
+PicoGetSysvVulkanTableAddr:
+    lea rax, [rip + PicoSysvVulkanTable]
+    ret
+
+.global PicoGetSysvVulkanNameTableAddr
+PicoGetSysvVulkanNameTableAddr:
+    lea rax, [rip + PicoSysvVulkanNameTable]
+    ret
+
+.global PicoGetSysvDlsymAddr
+PicoGetSysvDlsymAddr:
+    lea rax, [rip + PicoSysv_Dlsym]
     ret
 
 .global PicoReadFsBase
@@ -185,6 +376,45 @@ PicoRdtsc:
     shl rdx, 32
     or rax, rdx
     ret
+
+.macro DEFINE_SYSV_THUNK sysv_sym, win64_sym
+.global \sysv_sym
+\sysv_sym:
+    sub rsp, 56
+    mov qword ptr [rsp + 32], r8
+    mov qword ptr [rsp + 40], r9
+    mov r9, rcx
+    mov r8, rdx
+    mov rdx, rsi
+    mov rcx, rdi
+    call \win64_sym
+    add rsp, 56
+    ret
+.endm
+
+DEFINE_SYSV_THUNK PicoSysv_Dlsym, PicoLinux_Dlsym
+DEFINE_SYSV_THUNK PicoSysv_wl_display_connect, PicoWl_DisplayConnect
+DEFINE_SYSV_THUNK PicoSysv_wl_compositor_create_surface, PicoWl_CompositorCreateSurface
+DEFINE_SYSV_THUNK PicoSysv_vkAllocateCommandBuffers, PicoVk_AllocateCommandBuffers
+DEFINE_SYSV_THUNK PicoSysv_vkBeginCommandBuffer, PicoVk_BeginCommandBuffer
+DEFINE_SYSV_THUNK PicoSysv_vkCmdBeginRendering, PicoVk_CmdBeginRendering
+DEFINE_SYSV_THUNK PicoSysv_vkCmdBindVertexBuffers, PicoVk_CmdBindVertexBuffers
+DEFINE_SYSV_THUNK PicoSysv_vkCmdClearAttachments, PicoVk_CmdClearAttachments
+DEFINE_SYSV_THUNK PicoSysv_vkCmdDispatch, PicoVk_CmdDispatch
+DEFINE_SYSV_THUNK PicoSysv_vkCmdDraw, PicoVk_CmdDraw
+DEFINE_SYSV_THUNK PicoSysv_vkCmdEndRendering, PicoVk_CmdEndRendering
+DEFINE_SYSV_THUNK PicoSysv_vkCmdPipelineBarrier, PicoVk_CmdPipelineBarrier
+DEFINE_SYSV_THUNK PicoSysv_vkCreateDevice, PicoVk_CreateDevice
+DEFINE_SYSV_THUNK PicoSysv_vkCreateInstance, PicoVk_CreateInstance
+DEFINE_SYSV_THUNK PicoSysv_vkCreateSwapchainKHR, PicoVk_CreateSwapchainKHR
+DEFINE_SYSV_THUNK PicoSysv_vkCreateWaylandSurfaceKHR, PicoVk_CreateWaylandSurfaceKHR
+DEFINE_SYSV_THUNK PicoSysv_vkCreateWin32SurfaceKHR, PicoVk_CreateWin32SurfaceKHR
+DEFINE_SYSV_THUNK PicoSysv_vkEndCommandBuffer, PicoVk_EndCommandBuffer
+DEFINE_SYSV_THUNK PicoSysv_vkEnumeratePhysicalDevices, PicoVk_EnumeratePhysicalDevices
+DEFINE_SYSV_THUNK PicoSysv_vkGetInstanceProcAddr, PicoVk_GetInstanceProcAddr
+DEFINE_SYSV_THUNK PicoSysv_vkGetSwapchainImagesKHR, PicoVk_GetSwapchainImagesKHR
+DEFINE_SYSV_THUNK PicoSysv_vkQueuePresentKHR, PicoVk_QueuePresentKHR
+DEFINE_SYSV_THUNK PicoSysv_vkQueueSubmit, PicoVk_QueueSubmit
 
 PicoAdvSpoofGuest:
     xor ebx, ebx
@@ -249,3 +479,199 @@ PicoBounceGuest:
 PicoGetBounceGuestAddr:
     lea rax, [rip + PicoBounceGuest]
     ret
+
+.section .rdata,"dr"
+.p2align 3
+PicoWinExportTable:
+    .quad PicoWin_NtClose
+    .quad PicoWin_NtQueryPerformanceCounter
+    .quad PicoWin_RtlGetVersion
+    .quad PicoWin_CloseHandle
+    .quad PicoWin_CreateFileA
+    .quad PicoWin_CreateThread
+    .quad PicoWin_ExitProcess
+    .quad PicoWin_GetCurrentThreadId
+    .quad PicoWin_GetFileSizeEx
+    .quad PicoWin_GetModuleHandleA
+    .quad PicoWin_GetProcAddress
+    .quad PicoWin_QueryPerformanceCounter
+    .quad PicoWin_ReadFile
+    .quad PicoWin_VirtualAlloc
+    .quad PicoWin_VirtualFree
+    .quad PicoWin_WaitForSingleObject
+    .quad PicoWin_WaitOnAddress
+    .quad PicoWin_WakeByAddressAll
+    .quad PicoWin_WriteFile
+    .quad PicoWin_CreateWindowExW
+    .quad PicoWin_DestroyWindow
+    .quad PicoVk_AllocateCommandBuffers
+    .quad PicoVk_BeginCommandBuffer
+    .quad PicoVk_CmdBeginRendering
+    .quad PicoVk_CmdBindVertexBuffers
+    .quad PicoVk_CmdClearAttachments
+    .quad PicoVk_CmdDispatch
+    .quad PicoVk_CmdDraw
+    .quad PicoVk_CmdEndRendering
+    .quad PicoVk_CmdPipelineBarrier
+    .quad PicoVk_CreateDevice
+    .quad PicoVk_CreateInstance
+    .quad PicoVk_CreateSwapchainKHR
+    .quad PicoVk_CreateWaylandSurfaceKHR
+    .quad PicoVk_CreateWin32SurfaceKHR
+    .quad PicoVk_EndCommandBuffer
+    .quad PicoVk_EnumeratePhysicalDevices
+    .quad PicoVk_GetInstanceProcAddr
+    .quad PicoVk_GetSwapchainImagesKHR
+    .quad PicoVk_QueuePresentKHR
+    .quad PicoVk_QueueSubmit
+
+.p2align 3
+PicoSysvVulkanTable:
+    .quad PicoSysv_vkAllocateCommandBuffers
+    .quad PicoSysv_vkBeginCommandBuffer
+    .quad PicoSysv_vkCmdBeginRendering
+    .quad PicoSysv_vkCmdBindVertexBuffers
+    .quad PicoSysv_vkCmdClearAttachments
+    .quad PicoSysv_vkCmdDispatch
+    .quad PicoSysv_vkCmdDraw
+    .quad PicoSysv_vkCmdEndRendering
+    .quad PicoSysv_vkCmdPipelineBarrier
+    .quad PicoSysv_vkCreateDevice
+    .quad PicoSysv_vkCreateInstance
+    .quad PicoSysv_vkCreateSwapchainKHR
+    .quad PicoSysv_vkCreateWaylandSurfaceKHR
+    .quad PicoSysv_vkCreateWin32SurfaceKHR
+    .quad PicoSysv_vkEndCommandBuffer
+    .quad PicoSysv_vkEnumeratePhysicalDevices
+    .quad PicoSysv_vkGetInstanceProcAddr
+    .quad PicoSysv_vkGetSwapchainImagesKHR
+    .quad PicoSysv_vkQueuePresentKHR
+    .quad PicoSysv_vkQueueSubmit
+    .quad PicoSysv_wl_display_connect
+    .quad PicoSysv_wl_compositor_create_surface
+
+.p2align 3
+PicoWinDllNameTable:
+    .quad .Ldll_ntdll
+    .quad .Ldll_kernelbase
+    .quad .Ldll_user32
+    .quad .Ldll_vulkan1
+    .quad .Ldll_kernel32
+
+.p2align 3
+PicoWinExportNameTable:
+    .quad .Lsym_NtClose
+    .quad .Lsym_NtQueryPerformanceCounter
+    .quad .Lsym_RtlGetVersion
+    .quad .Lsym_CloseHandle
+    .quad .Lsym_CreateFileA
+    .quad .Lsym_CreateThread
+    .quad .Lsym_ExitProcess
+    .quad .Lsym_GetCurrentThreadId
+    .quad .Lsym_GetFileSizeEx
+    .quad .Lsym_GetModuleHandleA
+    .quad .Lsym_GetProcAddress
+    .quad .Lsym_QueryPerformanceCounter
+    .quad .Lsym_ReadFile
+    .quad .Lsym_VirtualAlloc
+    .quad .Lsym_VirtualFree
+    .quad .Lsym_WaitForSingleObject
+    .quad .Lsym_WaitOnAddress
+    .quad .Lsym_WakeByAddressAll
+    .quad .Lsym_WriteFile
+    .quad .Lsym_CreateWindowExW
+    .quad .Lsym_DestroyWindow
+    .quad .Lsym_vkAllocateCommandBuffers
+    .quad .Lsym_vkBeginCommandBuffer
+    .quad .Lsym_vkCmdBeginRendering
+    .quad .Lsym_vkCmdBindVertexBuffers
+    .quad .Lsym_vkCmdClearAttachments
+    .quad .Lsym_vkCmdDispatch
+    .quad .Lsym_vkCmdDraw
+    .quad .Lsym_vkCmdEndRendering
+    .quad .Lsym_vkCmdPipelineBarrier
+    .quad .Lsym_vkCreateDevice
+    .quad .Lsym_vkCreateInstance
+    .quad .Lsym_vkCreateSwapchainKHR
+    .quad .Lsym_vkCreateWaylandSurfaceKHR
+    .quad .Lsym_vkCreateWin32SurfaceKHR
+    .quad .Lsym_vkEndCommandBuffer
+    .quad .Lsym_vkEnumeratePhysicalDevices
+    .quad .Lsym_vkGetInstanceProcAddr
+    .quad .Lsym_vkGetSwapchainImagesKHR
+    .quad .Lsym_vkQueuePresentKHR
+    .quad .Lsym_vkQueueSubmit
+
+.p2align 3
+PicoSysvVulkanNameTable:
+    .quad .Lsym_vkAllocateCommandBuffers
+    .quad .Lsym_vkBeginCommandBuffer
+    .quad .Lsym_vkCmdBeginRendering
+    .quad .Lsym_vkCmdBindVertexBuffers
+    .quad .Lsym_vkCmdClearAttachments
+    .quad .Lsym_vkCmdDispatch
+    .quad .Lsym_vkCmdDraw
+    .quad .Lsym_vkCmdEndRendering
+    .quad .Lsym_vkCmdPipelineBarrier
+    .quad .Lsym_vkCreateDevice
+    .quad .Lsym_vkCreateInstance
+    .quad .Lsym_vkCreateSwapchainKHR
+    .quad .Lsym_vkCreateWaylandSurfaceKHR
+    .quad .Lsym_vkCreateWin32SurfaceKHR
+    .quad .Lsym_vkEndCommandBuffer
+    .quad .Lsym_vkEnumeratePhysicalDevices
+    .quad .Lsym_vkGetInstanceProcAddr
+    .quad .Lsym_vkGetSwapchainImagesKHR
+    .quad .Lsym_vkQueuePresentKHR
+    .quad .Lsym_vkQueueSubmit
+    .quad .Lsym_wl_display_connect
+    .quad .Lsym_wl_compositor_create_surface
+
+.Ldll_ntdll: .asciz "ntdll.dll"
+.Ldll_kernelbase: .asciz "kernelbase.dll"
+.Ldll_user32: .asciz "user32.dll"
+.Ldll_vulkan1: .asciz "vulkan-1.dll"
+.Ldll_kernel32: .asciz "kernel32.dll"
+.Lsym_NtClose: .asciz "NtClose"
+.Lsym_NtQueryPerformanceCounter: .asciz "NtQueryPerformanceCounter"
+.Lsym_RtlGetVersion: .asciz "RtlGetVersion"
+.Lsym_CloseHandle: .asciz "CloseHandle"
+.Lsym_CreateFileA: .asciz "CreateFileA"
+.Lsym_CreateThread: .asciz "CreateThread"
+.Lsym_ExitProcess: .asciz "ExitProcess"
+.Lsym_GetCurrentThreadId: .asciz "GetCurrentThreadId"
+.Lsym_GetFileSizeEx: .asciz "GetFileSizeEx"
+.Lsym_GetModuleHandleA: .asciz "GetModuleHandleA"
+.Lsym_GetProcAddress: .asciz "GetProcAddress"
+.Lsym_QueryPerformanceCounter: .asciz "QueryPerformanceCounter"
+.Lsym_ReadFile: .asciz "ReadFile"
+.Lsym_VirtualAlloc: .asciz "VirtualAlloc"
+.Lsym_VirtualFree: .asciz "VirtualFree"
+.Lsym_WaitForSingleObject: .asciz "WaitForSingleObject"
+.Lsym_WaitOnAddress: .asciz "WaitOnAddress"
+.Lsym_WakeByAddressAll: .asciz "WakeByAddressAll"
+.Lsym_WriteFile: .asciz "WriteFile"
+.Lsym_CreateWindowExW: .asciz "CreateWindowExW"
+.Lsym_DestroyWindow: .asciz "DestroyWindow"
+.Lsym_vkAllocateCommandBuffers: .asciz "vkAllocateCommandBuffers"
+.Lsym_vkBeginCommandBuffer: .asciz "vkBeginCommandBuffer"
+.Lsym_vkCmdBeginRendering: .asciz "vkCmdBeginRendering"
+.Lsym_vkCmdBindVertexBuffers: .asciz "vkCmdBindVertexBuffers"
+.Lsym_vkCmdClearAttachments: .asciz "vkCmdClearAttachments"
+.Lsym_vkCmdDispatch: .asciz "vkCmdDispatch"
+.Lsym_vkCmdDraw: .asciz "vkCmdDraw"
+.Lsym_vkCmdEndRendering: .asciz "vkCmdEndRendering"
+.Lsym_vkCmdPipelineBarrier: .asciz "vkCmdPipelineBarrier"
+.Lsym_vkCreateDevice: .asciz "vkCreateDevice"
+.Lsym_vkCreateInstance: .asciz "vkCreateInstance"
+.Lsym_vkCreateSwapchainKHR: .asciz "vkCreateSwapchainKHR"
+.Lsym_vkCreateWaylandSurfaceKHR: .asciz "vkCreateWaylandSurfaceKHR"
+.Lsym_vkCreateWin32SurfaceKHR: .asciz "vkCreateWin32SurfaceKHR"
+.Lsym_vkEndCommandBuffer: .asciz "vkEndCommandBuffer"
+.Lsym_vkEnumeratePhysicalDevices: .asciz "vkEnumeratePhysicalDevices"
+.Lsym_vkGetInstanceProcAddr: .asciz "vkGetInstanceProcAddr"
+.Lsym_vkGetSwapchainImagesKHR: .asciz "vkGetSwapchainImagesKHR"
+.Lsym_vkQueuePresentKHR: .asciz "vkQueuePresentKHR"
+.Lsym_vkQueueSubmit: .asciz "vkQueueSubmit"
+.Lsym_wl_display_connect: .asciz "wl_display_connect"
+.Lsym_wl_compositor_create_surface: .asciz "wl_compositor_create_surface"

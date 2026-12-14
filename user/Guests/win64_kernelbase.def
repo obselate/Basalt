@@ -1,0 +1,18 @@
+LIBRARY kernelbase.dll
+EXPORTS
+    CloseHandle
+    CreateFileA
+    CreateThread
+    ExitProcess
+    GetCurrentThreadId
+    GetFileSizeEx
+    GetModuleHandleA
+    GetProcAddress
+    QueryPerformanceCounter
+    ReadFile
+    VirtualAlloc
+    VirtualFree
+    WaitForSingleObject
+    WaitOnAddress
+    WakeByAddressAll
+    WriteFile

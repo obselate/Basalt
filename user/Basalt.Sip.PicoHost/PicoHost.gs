@@ -17,8 +17,8 @@ public shared class PicoHostProgram {
     /// Starting virtual base address for dynamic guest mmap and NtAllocateVirtualMemory allocations.
     public const GuestAllocStart uint64 = 0x0000005000000000UL
 
-    /// Starting virtual base address for Linux sys_brk heap allocations.
-    public const GuestBrkStart uint64 = 0x0000004000000000UL
+    /// Starting virtual base address for Linux sys_brk heap allocations (disjoint from SipLocalHeap at 0x40_0000_0000).
+    public const GuestBrkStart uint64 = 0x0000003000000000UL
 
     /// Virtual address of a read-only test VMO used during adversarial PicoTrapRegister rejection checks.
     public const AdvRoTestVaddr uint64 = 0x0000007001300000UL
@@ -112,11 +112,15 @@ public shared class PicoHostProgram {
     @DllImport("sip_abi", EntryPoint: "PicoGetBounceGuestAddr")
     public func GetBounceGuestAddr() uint64;
 
-    /// Primary SIP entry point invoked by SipStart with mode selector and coordination VMO address.
-    /// @param mode Execution mode (1 = ELF64, 2 = PE32+, 3 = Adversarial and latency).
-    /// @param coordVaddr Mapped virtual base address of the coordination VMO.
+    /// Primary SIP entry point invoked by SipStart with mode selector and coordination VMO address, or a Wave 3D bootstrap endpoint.
+    /// @param mode Execution mode (1 = ELF64, 2 = PE32+, 3 = Adversarial and latency) or child-local Wave 3D bootstrap channel handle.
+    /// @param coordVaddr Mapped virtual base address of the coordination VMO, or 0 for Wave 3D Ring-3 bootstrap mode.
     @UnmanagedCallersOnly(EntryPoint: "SipMain")
     public func Main(mode uint64, coordVaddr uint64) void {
+        if mode >= 0x100000000UL && coordVaddr == 0UL {
+            PicoLibraryOsHost.RunFromBootstrap(mode)
+            return
+        }
         ActiveMode = mode
         CoordAddr = coordVaddr
         WorkerId = SipAbi.ReadU64(coordVaddr + 0x18UL)
@@ -405,6 +409,9 @@ public shared class PicoHostProgram {
     @UnmanagedCallersOnly(EntryPoint: "PicoTrapHandle")
     public func TrapHandle(tfAddr uint64) uint64 {
         let sysno = SipAbi.ReadU64(tfAddr + 0x00UL)
+        if PicoLibraryOsHost.IsWave3DActive {
+            return PicoLibraryOsHost.HandleTrappedSyscall(tfAddr, sysno)
+        }
         if ActiveMode == 1UL {
             return HandleLinuxSyscall(tfAddr, sysno)
         }

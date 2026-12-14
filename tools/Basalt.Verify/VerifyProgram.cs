@@ -35,6 +35,8 @@ namespace Basalt.Verify
             string wave3Exe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "WAVE3A.EXE");
             string elfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTELF.ELF");
             string peBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTPE.EXE");
+            string appElfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPELF.ELF");
+            string appPeBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPPE.EXE");
             string reproEfi = Path.Combine(repoRoot, "artifacts", "obj", "BOOTX64.repro.EFI");
 
             try
@@ -76,6 +78,8 @@ namespace Basalt.Verify
                 PeImageAudit.VerifyImmutableAbiSnapshot(repoRoot);
                 PeImageAudit.VerifyPe32PlusWxAndSize(peBin, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyElf64WxAndSize(elfBin, PeImageAudit.MaxSipBytes);
+                PeImageAudit.VerifyPe32PlusWxAndSize(appPeBin, PeImageAudit.MaxSipBytes);
+                PeImageAudit.VerifyElf64WxAndSize(appElfBin, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyRing0ObjectVectorClean(repoRoot, Path.Combine(repoRoot, "artifacts", "obj", "Basalt.Kernel.obj"));
 
                 string[] modesToRun = options.Mode == "all"

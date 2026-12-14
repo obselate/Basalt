@@ -151,7 +151,10 @@ public shared class ServiceBus {
     /// @param outGpuVkOk Receives 1 when GPU.VK virtio-gpu-pci VT-d DMA, timeline semaphores, and respawn succeeded, or an error diagnostic.
     /// @param outVkCompOk Receives 1 when UI.COMP multi-window composition and GPU crash recovery succeeded, or 0.
     /// @param outFrameHash Receives the verified 64-bit FNV-1a digest of the composited 640x480 desktop scanout frame.
-    /// @returns True when all Wave 3B and Wave 3C service bus, storage, graphics, compositor, and shell checks succeeded.
+    /// @param outPicoElfOk Receives 1 when Wave 3D Linux ELF64 foreign workload checks passed, or an error diagnostic.
+    /// @param outPicoPeOk Receives 1 when Wave 3D Windows PE32+ foreign workload checks passed, or 0.
+    /// @param outPicoFrameHash Receives the verified 64-bit FNV-1a digest of the Wave 3D two-window foreign desktop frame.
+    /// @returns True when all Wave 3B, Wave 3C, and Wave 3D checks succeeded.
     public func BootAndVerifyWave3BStack(
         bootInfoVaddr uint64,
         seed uint64,
@@ -160,7 +163,10 @@ public shared class ServiceBus {
         out outShellPipesOk uint64,
         out outGpuVkOk uint64,
         out outVkCompOk uint64,
-        out outFrameHash uint64
+        out outFrameHash uint64,
+        out outPicoElfOk uint64,
+        out outPicoPeOk uint64,
+        out outPicoFrameHash uint64
     ) bool {
         outSvcBusOk = 0UL
         outFsPersistedOk = 0UL
@@ -168,6 +174,9 @@ public shared class ServiceBus {
         outGpuVkOk = 0UL
         outVkCompOk = 0UL
         outFrameHash = 0UL
+        outPicoElfOk = 0UL
+        outPicoPeOk = 0UL
+        outPicoFrameHash = 0UL
         _seed = seed
         _nextCtrlReqId = 1UL
         _nvmeRestartCount = 0U
@@ -196,6 +205,12 @@ public shared class ServiceBus {
         var fsImgBytes uint64 = 0UL
         var shellImgVmo uint64 = 0UL
         var shellImgBytes uint64 = 0UL
+        var picoHostImgVmo uint64 = 0UL
+        var picoHostImgBytes uint64 = 0UL
+        var appElfImgVmo uint64 = 0UL
+        var appElfImgBytes uint64 = 0UL
+        var appPeImgVmo uint64 = 0UL
+        var appPeImgBytes uint64 = 0UL
         var imgsOk bool = SupervisorProgram.FindBootImage(
             bootInfoVaddr,
             SipServiceProtocol.ImageTagNvme,
@@ -216,6 +231,30 @@ public shared class ServiceBus {
                 SipServiceProtocol.ImageTagShell,
                 out shellImgVmo,
                 out shellImgBytes
+            )
+        }
+        if imgsOk {
+            imgsOk = SupervisorProgram.FindBootImage(
+                bootInfoVaddr,
+                PicoLauncherProtocol.ImageTagPicoHost,
+                out picoHostImgVmo,
+                out picoHostImgBytes
+            )
+        }
+        if imgsOk {
+            imgsOk = SupervisorProgram.FindBootImage(
+                bootInfoVaddr,
+                PicoLauncherProtocol.ImageTagAppElf,
+                out appElfImgVmo,
+                out appElfImgBytes
+            )
+        }
+        if imgsOk {
+            imgsOk = SupervisorProgram.FindBootImage(
+                bootInfoVaddr,
+                PicoLauncherProtocol.ImageTagAppPe,
+                out appPeImgVmo,
+                out appPeImgBytes
             )
         }
         if !imgsOk {
@@ -316,7 +355,7 @@ public shared class ServiceBus {
         }
 
         SipServiceProtocol.InitSessionRing(ShellDirRingBase, 1U)
-        SipAbi.MemZero(ShellResultBase, 128UL)
+        SipAbi.MemZero(ShellResultBase, 256UL)
         SipAbi.WriteU64(ShellResultBase + 0x08UL, _seed)
         let shellGopLen = if GraphicsServiceHost.GopVmoHandle != 0UL {
             GraphicsServiceHost.GopByteLen
@@ -332,6 +371,10 @@ public shared class ServiceBus {
             ShellResultBase + 0x70UL,
             (uint64(GraphicsServiceHost.GopFormat) << 32) | uint64(GraphicsServiceHost.GopStride)
         )
+        SipAbi.WriteU64(ShellResultBase + 0x78UL, SipAbi.ReadU64(bootInfoVaddr + 0x10UL))
+        SipAbi.WriteU64(ShellResultBase + 0x80UL, picoHostImgBytes)
+        SipAbi.WriteU64(ShellResultBase + 0x88UL, appElfImgBytes)
+        SipAbi.WriteU64(ShellResultBase + 0x90UL, appPeImgBytes)
         SipAbi.MemoryFence()
 
         var shellTracked uint64 = 0UL
@@ -376,6 +419,22 @@ public shared class ServiceBus {
             if sentShellBoot {
                 sentShellBoot = SipServiceProtocol.SendHandleBlocking(shellBootEp, shellGopRoGrant)
             }
+        }
+        let imgRoGrantRights = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsGrant | SipAbi.RightsTransfer
+        if sentShellBoot {
+            var picoGrant uint64 = 0UL
+            sentShellBoot = SipAbi.VmoGrant(picoHostImgVmo, imgRoGrantRights, out picoGrant) == 0L &&
+                SipServiceProtocol.SendHandleBlocking(shellBootEp, picoGrant)
+        }
+        if sentShellBoot {
+            var appElfGrant uint64 = 0UL
+            sentShellBoot = SipAbi.VmoGrant(appElfImgVmo, imgRoGrantRights, out appElfGrant) == 0L &&
+                SipServiceProtocol.SendHandleBlocking(shellBootEp, appElfGrant)
+        }
+        if sentShellBoot {
+            var appPeGrant uint64 = 0UL
+            sentShellBoot = SipAbi.VmoGrant(appPeImgVmo, imgRoGrantRights, out appPeGrant) == 0L &&
+                SipServiceProtocol.SendHandleBlocking(shellBootEp, appPeGrant)
         }
         if !sentShellBoot {
             CleanupShellResources(
@@ -450,6 +509,9 @@ public shared class ServiceBus {
         let gpuVkOk = SipAbi.ReadU64(ShellResultBase + 0x28UL)
         let vkCompOk = SipAbi.ReadU64(ShellResultBase + 0x30UL)
         let frameHash = SipAbi.ReadU64(ShellResultBase + 0x38UL)
+        let picoElfOk = SipAbi.ReadU64(ShellResultBase + 0x40UL)
+        let picoPeOk = SipAbi.ReadU64(ShellResultBase + 0x48UL)
+        let picoFrameHash = SipAbi.ReadU64(ShellResultBase + 0x50UL)
 
         CleanupShellResources(
             shellTask,
@@ -466,6 +528,9 @@ public shared class ServiceBus {
         outGpuVkOk = gpuVkOk
         outVkCompOk = vkCompOk
         outFrameHash = frameHash
+        outPicoElfOk = picoElfOk
+        outPicoPeOk = picoPeOk
+        outPicoFrameHash = picoFrameHash
 
         if shellStatus != 1UL {
             ShutdownAllServices()
@@ -484,7 +549,14 @@ public shared class ServiceBus {
             outSvcBusOk = 0xDEAD3C02UL
             return false
         }
-        if filesVerified != 3UL || roDenials != 3UL || gpuVkOk != 1UL || vkCompOk != 1UL || frameHash == 0UL {
+        if filesVerified != 3UL ||
+            roDenials != 3UL ||
+            gpuVkOk != 1UL ||
+            vkCompOk != 1UL ||
+            frameHash == 0UL ||
+            picoElfOk != 1UL ||
+            picoPeOk != 1UL ||
+            picoFrameHash == 0UL {
             ShutdownAllServices()
             outSvcBusOk = 0xDEAD3B0BUL
             return false

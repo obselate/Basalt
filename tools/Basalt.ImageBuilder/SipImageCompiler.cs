@@ -6,7 +6,7 @@ namespace Basalt.ImageBuilder
     /// <summary>Compiles Ring-3 G# NativeAOT SIP projects and unmodified Stage 4 ELF64/PE32+ guest binaries deterministically.</summary>
     internal static class SipImageCompiler
     {
-        /// <summary>Builds ZeroCore facades, SIP runtime, SUPERVISOR.EXE, RINGBENCH.EXE, PICOHOST.EXE, NVME.EXE, FS.EXE, SHELL.EXE, GPUDRV.EXE, COMP.EXE, ABIFUZZ.EXE, CHAOS.EXE, ABICLIENT.EXE, WAVE3A.EXE, GUESTELF.ELF, and GUESTPE.EXE.</summary>
+        /// <summary>Builds ZeroCore facades, SIP runtime, SUPERVISOR.EXE, RINGBENCH.EXE, PICOHOST.EXE, NVME.EXE, FS.EXE, SHELL.EXE, GPUDRV.EXE, COMP.EXE, ABIFUZZ.EXE, CHAOS.EXE, ABICLIENT.EXE, WAVE3A.EXE, GUESTELF.ELF, GUESTPE.EXE, APPELF.ELF, and APPPE.EXE.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="ilcPath">Resolved path to the ilc 11.0.0 compiler executable.</param>
         /// <param name="objDir">Intermediate native object output directory.</param>
@@ -24,6 +24,8 @@ namespace Basalt.ImageBuilder
         /// <param name="wave3ProbeOutExe">Destination PE32+ path for WAVE3A.EXE.</param>
         /// <param name="guestElfOut">Destination static ELF64 path for GUESTELF.ELF.</param>
         /// <param name="guestPeOut">Destination PE32+ path for GUESTPE.EXE.</param>
+        /// <param name="appElfOut">Destination static ELF64 path for Wave 3D APPELF.ELF.</param>
+        /// <param name="appPeOut">Destination PE32+ path for Wave 3D APPPE.EXE.</param>
         /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
         /// <param name="runProcess">Process runner callback.</param>
         internal static void BuildAllSips(
@@ -44,6 +46,8 @@ namespace Basalt.ImageBuilder
             string wave3ProbeOutExe,
             string guestElfOut,
             string guestPeOut,
+            string appElfOut,
+            string appPeOut,
             bool noIncremental,
             Action<string, string[], string> runProcess)
         {
@@ -362,6 +366,7 @@ namespace Basalt.ImageBuilder
                 runProcess);
 
             BuildGuestBinaries(repoRoot, objDir, guestElfOut, guestPeOut, runProcess);
+            BuildWave3DForeignApps(repoRoot, objDir, appElfOut, appPeOut, runProcess);
         }
 
         /// <summary>Assembles and links unmodified static Linux ELF64 and Windows PE32+ Stage 4 guest test binaries.</summary>
@@ -424,6 +429,106 @@ namespace Basalt.ImageBuilder
                 "/entry:WinGuestEntry",
                 "/nodefaultlib",
                 "/base:0x140000000",
+                "/Brepro",
+                "/WX"
+            ], repoRoot);
+        }
+
+        /// <summary>Compiles and deterministically links Wave 3D unmodified foreign applications APPELF.ELF and APPPE.EXE using clang, ld.lld, and lld-link /def:.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="objDir">Intermediate object and import-library directory.</param>
+        /// <param name="appElfOut">Destination static ELF64 path for APPELF.ELF.</param>
+        /// <param name="appPeOut">Destination PE32+ path for APPPE.EXE.</param>
+        /// <param name="runProcess">Process runner callback.</param>
+        private static void BuildWave3DForeignApps(
+            string repoRoot,
+            string objDir,
+            string appElfOut,
+            string appPeOut,
+            Action<string, string[], string> runProcess)
+        {
+            string? appElfDir = Path.GetDirectoryName(appElfOut);
+            if (!string.IsNullOrEmpty(appElfDir))
+            {
+                Directory.CreateDirectory(appElfDir);
+            }
+            string? appPeDir = Path.GetDirectoryName(appPeOut);
+            if (!string.IsNullOrEmpty(appPeDir))
+            {
+                Directory.CreateDirectory(appPeDir);
+            }
+
+            string guestsDir = Path.Combine(repoRoot, "user", "Guests");
+            string appElfAsm = Path.Combine(guestsDir, "app_linux_vulkan.S");
+            string appElfObj = Path.Combine(objDir, "app_linux_vulkan.o");
+            runProcess("clang", [
+                "--target=x86_64-unknown-linux-gnu",
+                "-Werror",
+                "-x", "assembler",
+                "-c", appElfAsm,
+                "-o", appElfObj
+            ], repoRoot);
+            runProcess("ld.lld", [
+                "-static",
+                "--build-id=none",
+                "-z", "max-page-size=0x1000",
+                "-z", "separate-code",
+                "--image-base=0x400000",
+                "-e", "_start",
+                appElfObj,
+                "-o", appElfOut
+            ], repoRoot);
+
+            string ntdllLib = Path.Combine(objDir, "win64_ntdll.lib");
+            string kbLib = Path.Combine(objDir, "win64_kernelbase.lib");
+            string user32Lib = Path.Combine(objDir, "win64_user32.lib");
+            string vkLib = Path.Combine(objDir, "win64_vulkan1.lib");
+
+            BuildImportLibFromDef(Path.Combine(guestsDir, "win64_ntdll.def"), ntdllLib, repoRoot, runProcess);
+            BuildImportLibFromDef(Path.Combine(guestsDir, "win64_kernelbase.def"), kbLib, repoRoot, runProcess);
+            BuildImportLibFromDef(Path.Combine(guestsDir, "win64_user32.def"), user32Lib, repoRoot, runProcess);
+            BuildImportLibFromDef(Path.Combine(guestsDir, "win64_vulkan1.def"), vkLib, repoRoot, runProcess);
+
+            string appPeAsm = Path.Combine(guestsDir, "app_win64_gamecore.S");
+            string appPeObj = Path.Combine(objDir, "app_win64_gamecore.obj");
+            runProcess("clang", [
+                "--target=x86_64-pc-windows-msvc",
+                "-Werror",
+                "-x", "assembler",
+                "-c", appPeAsm,
+                "-o", appPeObj
+            ], repoRoot);
+            runProcess("lld-link", [
+                appPeObj,
+                ntdllLib,
+                kbLib,
+                user32Lib,
+                vkLib,
+                $"/out:{appPeOut}",
+                "/subsystem:windows",
+                "/entry:WinAppMain",
+                "/nodefaultlib",
+                "/base:0x140000000",
+                "/Brepro",
+                "/WX"
+            ], repoRoot);
+        }
+
+        /// <summary>Generates a deterministic x64 COFF import library directly via lld-link /def: without extra host SDK tools.</summary>
+        /// <param name="defPath">Input module-definition (.def) file path.</param>
+        /// <param name="outLibPath">Destination COFF import library (.lib) path.</param>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="runProcess">Process runner callback.</param>
+        private static void BuildImportLibFromDef(
+            string defPath,
+            string outLibPath,
+            string repoRoot,
+            Action<string, string[], string> runProcess)
+        {
+            runProcess("lld-link", [
+                $"/def:{defPath}",
+                $"/out:{outLibPath}",
+                "/machine:x64",
                 "/Brepro",
                 "/WX"
             ], repoRoot);
