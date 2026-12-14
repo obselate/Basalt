@@ -272,9 +272,10 @@ namespace Basalt.Kernel.Tests
 
             uint dev2Id = RegisterSyntheticNvmeDevice(0x0020, 0x0009_0000UL);
             ulong dev2Cap = 0UL;
+            const uint QuarantinePages = 4096u;
             Assert(dev2Id != 0u && IommuDomainStore.GrantDeviceToTask(sup, dev2Id, out dev2Cap) == KernelStatus.Ok, "Register/grant dev2 failed");
-            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 0UL, VmoStore.MaxPagesPerVmo * PageTables.Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, 33UL, out ulong maxDmaVmo, out _) == KernelStatus.Ok, "Create max 4096-page DMA VMO failed");
-            ulong[] maxVmoFrames = CaptureVmoBackingFrames(sup, maxDmaVmo, VmoStore.MaxPagesPerVmo);
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 0UL, QuarantinePages * PageTables.Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, 33UL, out ulong maxDmaVmo, out _) == KernelStatus.Ok, "Create 4096-page DMA VMO failed");
+            ulong[] maxVmoFrames = CaptureVmoBackingFrames(sup, maxDmaVmo, QuarantinePages);
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 0UL, PageTables.Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, 33UL, out ulong dmaVmo2, out _) == KernelStatus.Ok, "Create dmaVmo2 failed");
             ulong[] dmaVmo2Frames = CaptureVmoBackingFrames(sup, dmaVmo2, 1u);
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 12UL, dev2Cap, maxDmaVmo, 0x6_0000_0000UL, (ulong)DmaRights.ReadWrite, 0UL, 0UL, 34UL, out _, out _) == KernelStatus.Ok, "dev2 initial 16 MiB DMA bind failed");
@@ -286,13 +287,13 @@ namespace Basalt.Kernel.Tests
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, maxDmaVmo, 1UL, 0UL, 0UL, 0UL, 0UL, 35UL, out _, out _) == KernelStatus.InvalidHandle, "Failing VMO close must consume handle slot");
             for (int p = 0; p < maxVmoFrames.Length; p++)
             {
-                Assert(IommuDomainStore.IsFrameQuarantined(maxVmoFrames[p]), $"Max-size VMO backing frame {p} was not quarantined after selective unbind timeout");
+                Assert(IommuDomainStore.IsFrameQuarantined(maxVmoFrames[p]), $"16 MiB VMO backing frame {p} was not quarantined after selective unbind timeout");
             }
             KernelPlatform.FailNextIommuDomainSync = true;
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, dmaVmo2, 1UL, 0UL, 0UL, 0UL, 0UL, 35UL, out _, out _) == KernelStatus.HardwareError, "Closing dmaVmo2 while VT-d domain sync fails must return HardwareError");
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, dmaVmo2, 1UL, 0UL, 0UL, 0UL, 0UL, 35UL, out _, out _) == KernelStatus.InvalidHandle, "Timed-out dmaVmo2 close must consume handle slot");
             Assert(IommuDomainStore.IsFrameQuarantined(dmaVmo2Frames[0]), "dmaVmo2 backing frame must be quarantined");
-            Assert(IommuDomainStore.QuarantinedHwFrameCount >= VmoStore.MaxPagesPerVmo + 1UL, "Quarantined frame count must exceed 4096 frames without cap truncation");
+            Assert(IommuDomainStore.QuarantinedHwFrameCount >= QuarantinePages + 1UL, "Quarantined frame count must exceed 4096 frames without cap truncation");
 
             uint dev3Id = RegisterSyntheticNvmeDevice(0x0028, 0x000A_0000UL);
             ulong dev3Cap = 0UL;

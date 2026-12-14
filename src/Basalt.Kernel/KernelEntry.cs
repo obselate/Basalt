@@ -323,7 +323,7 @@ namespace Basalt.Kernel
                 Telemetry.FieldDec("timer_irqs", bootIdleIrqs);
                 Telemetry.End();
 
-                ulong* handoffRes = stackalloc ulong[12];
+                ulong* handoffRes = stackalloc ulong[16];
                 bool handoffOk = RootBootHandoff.RunAutonomousSupervisor(
                     RootBootHandoff.RoleBootSelfCheck,
                     targetRounds: 1UL,
@@ -338,10 +338,21 @@ namespace Basalt.Kernel
                 Telemetry.FieldDec("selective_vmo", handoffRes[4]);
                 Telemetry.FieldDec("images_verified", handoffRes[5]);
                 Telemetry.FieldDec("live_sup_audit", handoffRes[6]);
+                Telemetry.FieldDec("gop_handoff", handoffRes[8]);
+                Telemetry.FieldDec("gpu_pci", handoffRes[9]);
+                Telemetry.FieldDec("wave3a_runtime", handoffRes[12]);
                 Telemetry.End();
                 if (!handoffOk)
                 {
-                    SerialCom1.WriteLine("[FAIL] Boot mode autonomous root supervisor handoff failed");
+                    SerialCom1.Write("[FAIL] Boot mode autonomous root supervisor handoff failed (status=");
+                    SerialCom1.WriteHex(handoffRes[0]);
+                    SerialCom1.Write(" gop=");
+                    SerialCom1.WriteHex(handoffRes[8]);
+                    SerialCom1.Write(" gpu=");
+                    SerialCom1.WriteHex(handoffRes[9]);
+                    SerialCom1.Write(" w3=");
+                    SerialCom1.WriteHex(handoffRes[12]);
+                    SerialCom1.WriteLine(")");
                     GopConsole.FillBanner(0x00CC2222u, 32);
                     CpuNative.QemuExit(0x21);
                 }

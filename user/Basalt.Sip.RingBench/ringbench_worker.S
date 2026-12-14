@@ -4,7 +4,8 @@
 .global RingBenchWorkerStub
 RingBenchWorkerStub:
     mov rcx, rdi
-    sub rsp, 40
+    and rsp, -16
+    sub rsp, 32
     call RingBenchWorkerEntry
     mov rax, 8
     mov rdi, 0xBA5A1708E8170001

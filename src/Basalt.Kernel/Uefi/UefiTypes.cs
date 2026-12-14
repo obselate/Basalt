@@ -98,6 +98,10 @@ namespace Basalt.Kernel.Uefi
     [StructLayout(LayoutKind.Explicit)]
     internal unsafe struct EfiBootServices
     {
+        /// <summary>Function pointer for EFI_BOOT_SERVICES.AllocatePages.</summary>
+        [FieldOffset(40)]
+        internal delegate* unmanaged<uint, uint, nuint, ulong*, ulong> AllocatePages;
+
         /// <summary>Function pointer for EFI_BOOT_SERVICES.GetMemoryMap.</summary>
         [FieldOffset(56)]
         internal delegate* unmanaged<nuint*, void*, nuint*, nuint*, uint*, ulong> GetMemoryMap;
@@ -164,6 +168,10 @@ namespace Basalt.Kernel.Uefi
         /// <summary>Function pointer that reads bytes from this file handle into a caller buffer.</summary>
         [FieldOffset(32)]
         internal delegate* unmanaged<EfiFileProtocol*, nuint*, void*, ulong> Read;
+
+        /// <summary>Function pointer that sets the current byte position of a file or resets a directory iterator to 0.</summary>
+        [FieldOffset(56)]
+        internal delegate* unmanaged<EfiFileProtocol*, ulong, ulong> SetPosition;
     }
 
     /// <summary>Represents a physical memory map entry returned by UEFI GetMemoryMap.</summary>

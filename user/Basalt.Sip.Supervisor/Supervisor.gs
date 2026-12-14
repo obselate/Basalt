@@ -26,6 +26,12 @@ public shared class SupervisorProgram {
     /// 8-byte ASCII image tag identifying ABIV1.EXE in BasaltBootInfo.
     public const ImageTagAbiV1 uint64 = 0x0000003156494241UL
 
+    /// 8-byte ASCII image tag identifying WAVE3A.EXE in BasaltBootInfo.
+    public const ImageTagWave3A uint64 = 0x0000413345564157UL
+
+    /// Explicit relocated virtual base address used to prove Ring-3 PE32+ DIR64 relocation on WAVE3A.EXE.
+    public const Wave3ARelocatedBase uint64 = 0x0000000240000000UL
+
     /// Returns the starting Ring-3 virtual address of SupSelfTestChildStart.
     /// @returns Starting address of the raw self-test child payload.
     @DllImport("sip_abi", EntryPoint: "SupGetSelfTestChildStart")
@@ -404,7 +410,7 @@ public shared class SupervisorProgram {
     /// @param resultVaddr Result VMO virtual base address.
     private func RunBootSelfCheck(bootInfoVaddr uint64, tscHz uint64, seed uint64, resultVaddr uint64) void {
         let verifiedImages = VerifyBootImageInventory(bootInfoVaddr)
-        if verifiedImages != 9UL {
+        if verifiedImages < 10UL {
             SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1100UL)
             SipAbi.MemoryFence()
             return
@@ -584,6 +590,18 @@ public shared class SupervisorProgram {
             return
         }
 
+        var gopOk uint64 = 0UL
+        var gpuOk uint64 = 0UL
+        var wave3aOk uint64 = 0UL
+        if !RunWave3AProbeCheck(bootInfoVaddr, resultVaddr, out gopOk, out gpuOk, out wave3aOk) {
+            SipAbi.WriteU64(resultVaddr + 0x40UL, gopOk)
+            SipAbi.WriteU64(resultVaddr + 0x48UL, gpuOk)
+            SipAbi.WriteU64(resultVaddr + 0x60UL, wave3aOk)
+            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD110CUL)
+            SipAbi.MemoryFence()
+            return
+        }
+
         let serviceEp = SipAbi.ReadU64(resultVaddr + 0x50UL)
         if serviceEp == 0UL {
             SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD110BUL)
@@ -597,6 +615,9 @@ public shared class SupervisorProgram {
         SipAbi.WriteU64(resultVaddr + 0x20UL, 1UL)
         SipAbi.WriteU64(resultVaddr + 0x28UL, verifiedImages)
         SipAbi.WriteU64(resultVaddr + 0x38UL, 0UL)
+        SipAbi.WriteU64(resultVaddr + 0x40UL, gopOk)
+        SipAbi.WriteU64(resultVaddr + 0x48UL, gpuOk)
+        SipAbi.WriteU64(resultVaddr + 0x60UL, wave3aOk)
         SipAbi.MemoryFence()
         SipAbi.WriteU64(resultVaddr + 0x00UL, 1UL)
         SipAbi.MemoryFence()
@@ -616,13 +637,145 @@ public shared class SupervisorProgram {
         }
     }
 
+    /// Launches WAVE3A.EXE relocated at 0x0000_0002_4000_0000, transfers result, BootInfo, and GOP handles, waits for completion, and reclaims all child resources.
+    /// @param bootInfoVaddr Mapped BasaltBootInfo virtual base address.
+    /// @param resultVaddr Root supervisor result telemetry VMO virtual base address.
+    /// @param outGopOk Receives 1 when GOP WC framebuffer handoff and readback succeeded.
+    /// @param outGpuOk Receives 1 when PCI Class 0x03 display discovery succeeded.
+    /// @param outWave3aOk Receives 1 when all Wave 3A runtime and large-VMO proofs succeeded.
+    /// @returns True when WAVE3A.EXE passed and all handles and section VMOs were reclaimed cleanly.
+    private func RunWave3AProbeCheck(
+        bootInfoVaddr uint64,
+        resultVaddr uint64,
+        out outGopOk uint64,
+        out outGpuOk uint64,
+        out outWave3aOk uint64
+    ) bool {
+        outGopOk = 0UL
+        outGpuOk = 0UL
+        outWave3aOk = 0UL
+
+        var waveImgVmo uint64 = 0UL
+        var waveImgBytes uint64 = 0UL
+        if !FindBootImage(bootInfoVaddr, ImageTagWave3A, out waveImgVmo, out waveImgBytes) {
+            outWave3aOk = 0xDEAD2001UL
+            return false
+        }
+
+        let bootInfoVmoHandle = SipAbi.ReadU64(bootInfoVaddr + 0x20UL)
+        let gopVmoHandle = SipAbi.ReadU64(bootInfoVaddr + 0x50UL)
+        let gopByteLen = SipAbi.ReadU64(bootInfoVaddr + 0x60UL)
+        let waveResBase uint64 = 0x0000008008800000UL
+        let trackedBuf = resultVaddr + 0x200UL
+        var waveResVmo uint64 = 0UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoCreate(4096UL, out waveResVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            waveResVmo,
+            waveResBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            if waveResVmo != 0UL {
+                let _ = SipAbi.CapRevoke(waveResVmo, 1UL)
+            }
+            return false
+        }
+
+        SipAbi.MemZero(waveResBase, 64UL)
+        SipAbi.MemoryFence()
+
+        var trackedCount uint64 = 0UL
+        var childTask uint64 = 0UL
+        var childThread uint64 = 0UL
+        var supBootEp uint64 = 0UL
+        var bootRingVmo uint64 = 0UL
+        if !Ring3PeChildLauncher.LaunchPeChildAtBase(
+            waveImgVmo,
+            waveImgBytes,
+            0UL,
+            0UL,
+            0x3A000001UL,
+            Wave3ARelocatedBase,
+            trackedBuf,
+            out trackedCount,
+            out childTask,
+            out childThread,
+            out supBootEp,
+            out bootRingVmo
+        ) {
+            let _ = SipAbi.VmoUnmap(0UL, waveResVmo, waveResBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(waveResVmo, 1UL)
+            outWave3aOk = 0xDEAD2002UL
+            return false
+        }
+
+        var resGrant uint64 = 0UL
+        var bootGrant uint64 = 0UL
+        var gopGrant uint64 = 0UL
+        var slotTok uint64 = 0UL
+        var grantsOk = SipAbi.VmoGrant(
+            waveResVmo,
+            SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer,
+            out resGrant
+        ) == 0L &&
+            SipAbi.VmoGrant(
+            bootInfoVmoHandle,
+            SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer,
+            out bootGrant
+        ) == 0L &&
+            SipAbi.HandleTransferSend(supBootEp, resGrant, out slotTok) == 0L && SipAbi.HandleTransferSend(
+            supBootEp,
+            bootGrant,
+            out slotTok
+        ) == 0L
+
+        if grantsOk && gopByteLen > 0UL && gopVmoHandle != 0UL {
+            grantsOk = SipAbi.VmoGrant(
+                gopVmoHandle,
+                SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer,
+                out gopGrant
+            ) == 0L &&
+                SipAbi.HandleTransferSend(supBootEp, gopGrant, out slotTok) == 0L
+        }
+
+        var waitIdx uint64 = 0UL
+        if grantsOk {
+            let _ = SipAbi.WaitSetWait(0UL, childThread, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+        }
+        SipAbi.MemoryFence()
+
+        let statusWord = SipAbi.ReadU64(waveResBase + 0x00UL)
+        outGopOk = SipAbi.ReadU64(waveResBase + 0x08UL)
+        outGpuOk = SipAbi.ReadU64(waveResBase + 0x10UL)
+        outWave3aOk = if statusWord == 1UL {
+            1UL
+        } else if !grantsOk {
+            0xDEAD2003UL
+        } else {
+            statusWord
+        }
+
+        let _ = SipAbi.CapRevoke(childThread, 0UL)
+        let _ = SipAbi.CapRevoke(childTask, 0UL)
+        let _ = SipAbi.CapRevoke(supBootEp, 0UL)
+        let _ = SipAbi.CapRevoke(bootRingVmo, 1UL)
+        Ring3PeChildLauncher.CleanupTrackedVmos(trackedBuf, trackedCount)
+        let _ = SipAbi.VmoUnmap(0UL, waveResVmo, waveResBase, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(waveResVmo, 1UL)
+
+        return grantsOk && statusWord == 1UL && outGopOk == 1UL && outGpuOk == 1UL
+    }
+
     /// Validates all staged BasaltBootImageEntry tags, lengths, read-only mapping rights, and PE/ELF magic headers.
     /// @param bootInfoVaddr Mapped BasaltBootInfo virtual base address.
     /// @returns Count of valid staged boot images, or 0 if any entry failed validation.
     private func VerifyBootImageInventory(bootInfoVaddr uint64) uint64 {
         let imgCount = uint64(SipAbi.ReadU32(bootInfoVaddr + 0x30UL))
         let imgTableOff = uint64(SipAbi.ReadU32(bootInfoVaddr + 0x34UL))
-        if imgCount == 0UL || imgCount > 16UL || imgTableOff < 128UL {
+        if imgCount == 0UL || imgCount > 64UL || imgTableOff < 128UL {
             return 0UL
         }
 

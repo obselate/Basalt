@@ -44,14 +44,17 @@ namespace Basalt.Kernel.Io
         /// <summary>Size encoding from VT-d 4.0+ DRHD header (0 indicates at least 4 KiB).</summary>
         internal byte SizeEncoding;
 
-        /// <summary>Explicit alignment padding.</summary>
-        internal byte Pad0;
+        /// <summary>Number of explicit PCI sub-hierarchy bridge bus ranges recorded in <see cref="BridgeBusRanges"/>.</summary>
+        internal byte BridgeRangeCount;
 
         /// <summary>Explicit alignment padding.</summary>
         internal ushort Pad1;
 
         /// <summary>Up to 8 explicit PCI Bus/Device/Function scopes attached to this non-catch-all DRHD unit.</summary>
         internal fixed ushort ExplicitScopeBdfs[8];
+
+        /// <summary>Up to 8 explicit PCI sub-hierarchy bridge bus ranges encoded as (subordinate &lt;&lt; 8) | secondary.</summary>
+        internal fixed ushort BridgeBusRanges[8];
     }
 
     /// <summary>Stores one validated AMD-Vi I/O Virtualization Hardware Definition (IVHD) entry from ACPI IVRS.</summary>
@@ -99,7 +102,7 @@ namespace Basalt.Kernel.Io
     internal unsafe struct DmarDrhdStorage
     {
         /// <summary>Raw byte storage for DMAR DRHD units.</summary>
-        internal fixed byte Bytes[4 * 64];
+        internal fixed byte Bytes[4 * 96];
     }
 
     /// <summary>Fixed static backing store for up to 4 <see cref="IvrsIvhdUnit"/> records.</summary>
@@ -359,6 +362,7 @@ namespace Basalt.Kernel.Io
         internal static bool TryMatchDrhdUnit(ushort segment, ushort bdf, out byte unitIndex)
         {
             unitIndex = 0;
+            byte devBus = (byte)(bdf >> 8);
             for (uint i = 0; i < DrhdCount; i++)
             {
                 DmarDrhdUnit* unit = GetDrhdUnit(i);
@@ -369,6 +373,17 @@ namespace Basalt.Kernel.Io
                 for (byte s = 0; s < unit->ScopeCount; s++)
                 {
                     if (unit->ExplicitScopeBdfs[s] == bdf)
+                    {
+                        unitIndex = (byte)i;
+                        return true;
+                    }
+                }
+                for (byte b = 0; b < unit->BridgeRangeCount; b++)
+                {
+                    ushort range = unit->BridgeBusRanges[b];
+                    byte secBus = (byte)(range & 0xFFu);
+                    byte subBus = (byte)(range >> 8);
+                    if (devBus >= secBus && devBus <= subBus)
                     {
                         unitIndex = (byte)i;
                         return true;
@@ -464,7 +479,7 @@ namespace Basalt.Kernel.Io
 
                         uint scopeOff = offset + 16u;
                         uint structEnd = offset + structLen;
-                        while (scopeOff + 8u <= structEnd && unit->ScopeCount < 8)
+                        while (scopeOff + 8u <= structEnd)
                         {
                             byte scopeType = table[scopeOff + 0u];
                             byte scopeLen = table[scopeOff + 1u];
@@ -472,13 +487,40 @@ namespace Basalt.Kernel.Io
                             {
                                 break;
                             }
-                            if (scopeType == 1u)
+                            if (scopeType == 1u && unit->ScopeCount < 8)
                             {
                                 byte startBus = table[scopeOff + 5u];
                                 byte pathDev = table[scopeOff + 6u];
                                 byte pathFunc = table[scopeOff + 7u];
                                 ushort bdf = (ushort)(((uint)startBus << 8) | (((uint)pathDev & 0x1Fu) << 3) | ((uint)pathFunc & 0x7u));
                                 unit->ExplicitScopeBdfs[unit->ScopeCount++] = bdf;
+                            }
+                            else if (scopeType == 2u && unit->BridgeRangeCount < 8)
+                            {
+                                byte curBus = table[scopeOff + 5u];
+                                byte secBus = curBus;
+                                byte subBus = curBus;
+                                uint pathOff = scopeOff + 6u;
+                                uint scopeEnd = scopeOff + scopeLen;
+                                while (pathOff + 2u <= scopeEnd)
+                                {
+                                    byte pDev = table[pathOff + 0u];
+                                    byte pFunc = table[pathOff + 1u];
+                                    if (McfgFound && TryResolveEcamAddress(segment, curBus, pDev, pFunc, 0x18u, out ulong busRegPhys))
+                                    {
+                                        uint busReg = KernelPlatform.ReadMmioU32(busRegPhys);
+                                        byte candSec = (byte)((busReg >> 8) & 0xFFu);
+                                        byte candSub = (byte)((busReg >> 16) & 0xFFu);
+                                        if (candSec != 0 && candSub >= candSec)
+                                        {
+                                            secBus = candSec;
+                                            subBus = candSub;
+                                            curBus = candSec;
+                                        }
+                                    }
+                                    pathOff += 2u;
+                                }
+                                unit->BridgeBusRanges[unit->BridgeRangeCount++] = (ushort)(((uint)subBus << 8) | secBus);
                             }
                             scopeOff += scopeLen;
                         }

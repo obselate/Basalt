@@ -190,12 +190,7 @@ namespace Basalt.Kernel
                 return false;
             }
 
-            KernelStatus loadSt;
-            ulong loadedBase;
-            fixed (SipBootBlob64KiB* blob = &UefiSipImageReader.NvmeDriverBlob)
-            {
-                loadSt = PeImageLoader.LoadPe32Plus(task, blob->Bytes, UefiSipImageReader.NvmeDriverLength, 0, out _, out loadedBase);
-            }
+            KernelStatus loadSt = PeImageLoader.LoadPe32Plus(task, UefiSipImageReader.NvmeDriverPtr, UefiSipImageReader.NvmeDriverLength, 0, out _, out ulong loadedBase);
             AuditReport audit = KernelAudit.VerifyAll();
             TaskManager.DestroyTask(task);
 
@@ -321,12 +316,7 @@ namespace Basalt.Kernel
                 return false;
             }
 
-            KernelStatus loadSt;
-            ulong nvmeEntry;
-            fixed (SipBootBlob64KiB* blob = &UefiSipImageReader.NvmeDriverBlob)
-            {
-                loadSt = PeImageLoader.LoadPe32Plus(nvmeTask, blob->Bytes, UefiSipImageReader.NvmeDriverLength, 0, out nvmeEntry, out _);
-            }
+            KernelStatus loadSt = PeImageLoader.LoadPe32Plus(nvmeTask, UefiSipImageReader.NvmeDriverPtr, UefiSipImageReader.NvmeDriverLength, 0, out ulong nvmeEntry, out _);
 
             if (loadSt != KernelStatus.Ok ||
                 IommuDomainStore.GrantDeviceToTask(nvmeTask, nvmeId, out ulong devCap) != KernelStatus.Ok ||
@@ -483,18 +473,9 @@ namespace Basalt.Kernel
                 return false;
             }
 
-            KernelStatus supLoadSt;
-            KernelStatus rogueLoadSt;
-            KernelStatus respawnLoadSt;
-            ulong supEntry;
-            ulong nvmeEntry;
-            fixed (SipBootBlob64KiB* supBlob = &UefiSipImageReader.SupervisorBlob)
-            fixed (SipBootBlob64KiB* nvmeBlob = &UefiSipImageReader.NvmeDriverBlob)
-            {
-                supLoadSt = PeImageLoader.LoadPe32Plus(supTask, supBlob->Bytes, UefiSipImageReader.SupervisorLength, 0, out supEntry, out _);
-                rogueLoadSt = PeImageLoader.LoadPe32Plus(rogueTask, nvmeBlob->Bytes, UefiSipImageReader.NvmeDriverLength, 0, out nvmeEntry, out _);
-                respawnLoadSt = PeImageLoader.LoadPe32Plus(respawnTask, nvmeBlob->Bytes, UefiSipImageReader.NvmeDriverLength, 0, out _, out _);
-            }
+            KernelStatus supLoadSt = PeImageLoader.LoadPe32Plus(supTask, UefiSipImageReader.SupervisorPtr, UefiSipImageReader.SupervisorLength, 0, out ulong supEntry, out _);
+            KernelStatus rogueLoadSt = PeImageLoader.LoadPe32Plus(rogueTask, UefiSipImageReader.NvmeDriverPtr, UefiSipImageReader.NvmeDriverLength, 0, out ulong nvmeEntry, out _);
+            KernelStatus respawnLoadSt = PeImageLoader.LoadPe32Plus(respawnTask, UefiSipImageReader.NvmeDriverPtr, UefiSipImageReader.NvmeDriverLength, 0, out _, out _);
 
             if (supLoadSt != KernelStatus.Ok ||
                 rogueLoadSt != KernelStatus.Ok ||

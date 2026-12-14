@@ -11,10 +11,10 @@ using System.Xml.Linq;
 
 namespace Basalt.Verify
 {
-    /// <summary>Audits 100% XML documentation coverage across all twelve compiled Basalt assemblies via System.Reflection.Metadata.</summary>
+    /// <summary>Audits 100% XML documentation coverage across all fifteen compiled Basalt assemblies via System.Reflection.Metadata.</summary>
     internal static class XmlDocCoverageAudit
     {
-        /// <summary>Verifies every non-compiler-generated symbol across ZeroCore, Kernel, all seven G# SIPs, Tests, ImageBuilder, and Verify assemblies.</summary>
+        /// <summary>Verifies every non-compiler-generated symbol across ZeroCore, Kernel, SIP runtime/heap bridges, all eight G# SIPs, Tests, ImageBuilder, and Verify assemblies.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         internal static void VerifyAllAssemblies(string repoRoot)
         {
@@ -22,6 +22,8 @@ namespace Basalt.Verify
             [
                 AssemblyPair(repoRoot, "src", "Basalt.ZeroCore"),
                 AssemblyPair(repoRoot, "src", "Basalt.Kernel"),
+                AssemblyPair(repoRoot, Path.Combine("user", "Runtime"), "Basalt.Sip.Runtime"),
+                AssemblyPair(repoRoot, Path.Combine("user", "Interop"), "Basalt.Sip.Heap"),
                 AssemblyPair(repoRoot, "user", "Basalt.Sip.Supervisor"),
                 AssemblyPair(repoRoot, "user", "Basalt.Sip.RingBench"),
                 AssemblyPair(repoRoot, "user", "Basalt.Sip.PicoHost"),
@@ -29,6 +31,7 @@ namespace Basalt.Verify
                 AssemblyPair(repoRoot, "user", "Basalt.Sip.AbiFuzzer"),
                 AssemblyPair(repoRoot, "user", "Basalt.Sip.ChaosInspector"),
                 AssemblyPair(repoRoot, "user", "Basalt.Sip.AbiClient"),
+                AssemblyPair(repoRoot, "user", "Basalt.Sip.Wave3Probe"),
                 AssemblyPair(repoRoot, "tests", "Basalt.Kernel.Tests"),
                 AssemblyPair(repoRoot, "tools", "Basalt.ImageBuilder"),
                 AssemblyPair(repoRoot, "tools", "Basalt.Verify")

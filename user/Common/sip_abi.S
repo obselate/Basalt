@@ -1,11 +1,34 @@
 .intel_syntax noprefix
+
+.section .modules$A,"dr"
+.p2align 3
+.global __modules_a
+__modules_a:
+    .quad 0
+
+.section .modules$Z,"dr"
+.p2align 3
+.global __modules_z
+__modules_z:
+    .quad 0
+
 .text
+
+.extern SipMain
+.extern SipRuntimeInitialize
+.extern SipCidResolve
 
 .global SipStart
 SipStart:
-    mov rcx, rdi
-    mov rdx, rsi
-    sub rsp, 40
+    mov r12, rdi
+    mov r13, rsi
+    and rsp, -16
+    sub rsp, 32
+    lea rcx, [rip + __modules_a]
+    lea rdx, [rip + __modules_z]
+    call SipRuntimeInitialize
+    mov rcx, r12
+    mov rdx, r13
     call SipMain
     mov rax, 8
     mov rdi, 0xBA5A1708E8170001
@@ -117,6 +140,71 @@ SipAtomicAddU64:
     lock xadd qword ptr [rcx], rax
     ret
 
+.global SipAtomicCmpXchgU32
+SipAtomicCmpXchgU32:
+    mov eax, edx
+    lock cmpxchg dword ptr [rcx], r8d
+    ret
+
+.global SipMemCopy
+SipMemCopy:
+    push rdi
+    push rsi
+    mov rdi, rcx
+    mov rsi, rdx
+    mov rcx, r8
+    cld
+    rep movsb
+    pop rsi
+    pop rdi
+    ret
+
+.global SipMemZero
+SipMemZero:
+    push rdi
+    mov rdi, rcx
+    xor eax, eax
+    mov rcx, rdx
+    cld
+    rep stosb
+    pop rdi
+    ret
+
+.global SipMemSet
+SipMemSet:
+    push rdi
+    mov rdi, rcx
+    mov eax, edx
+    mov rcx, r8
+    cld
+    rep stosb
+    pop rdi
+    ret
+
+.global SipMemCompare
+SipMemCompare:
+    push rdi
+    push rsi
+    mov rdi, rcx
+    mov rsi, rdx
+    mov rcx, r8
+    test rcx, rcx
+    jz .Lmemcmp_eq
+    cld
+    repe cmpsb
+    je .Lmemcmp_eq
+    movzx eax, byte ptr [rdi - 1]
+    movzx edx, byte ptr [rsi - 1]
+    sub rax, rdx
+    pop rsi
+    pop rdi
+    ret
+.Lmemcmp_eq:
+    xor eax, eax
+    pop rsi
+    pop rdi
+    ret
+
 .global SipSpinPause
 SipSpinPause:
     pause
@@ -134,6 +222,89 @@ SipRdtsc:
     shl rdx, 32
     or rax, rdx
     ret
+
+.global RhpAssignRef
+.global RhpAssignRefEDX
+.global RhpAssignRefAVLocation
+.global RhpCheckedAssignRef
+.global RhpCheckedAssignRefEDX
+.global RhpCheckedAssignRefAVLocation
+RhpAssignRef:
+RhpAssignRefEDX:
+RhpAssignRefAVLocation:
+RhpCheckedAssignRef:
+RhpCheckedAssignRefEDX:
+RhpCheckedAssignRefAVLocation:
+    mov qword ptr [rcx], rdx
+    ret
+
+.global RhpByRefAssignRef
+RhpByRefAssignRef:
+    movsq
+    ret
+
+.global RhpCheckedLockCmpXchg
+RhpCheckedLockCmpXchg:
+    mov rax, r8
+    lock cmpxchg qword ptr [rcx], rdx
+    ret
+
+.global RhpCheckedXchg
+RhpCheckedXchg:
+    mov rax, rdx
+    xchg qword ptr [rcx], rax
+    ret
+
+.global RhpStackProbe
+RhpStackProbe:
+    mov rax, rsp
+    and rax, -4096
+.Lstack_probe_loop:
+    sub rax, 4096
+    test dword ptr [rax], eax
+    cmp rax, r11
+    jg .Lstack_probe_loop
+    ret
+
+.global RhpInterfaceDispatch
+.global RhpInterfaceDispatchGuarded
+RhpInterfaceDispatch:
+RhpInterfaceDispatchGuarded:
+    mov r10, qword ptr [rcx]
+    cmp qword ptr [r11], r10
+    jne .Lcid_miss
+    mov rax, qword ptr [r11 + 8]
+    jmp rax
+.Lcid_miss:
+    sub rsp, 136
+    mov qword ptr [rsp + 32], rcx
+    mov qword ptr [rsp + 40], rdx
+    mov qword ptr [rsp + 48], r8
+    mov qword ptr [rsp + 56], r9
+    movups xmmword ptr [rsp + 64], xmm0
+    movups xmmword ptr [rsp + 80], xmm1
+    movups xmmword ptr [rsp + 96], xmm2
+    movups xmmword ptr [rsp + 112], xmm3
+    mov rdx, r11
+    call SipCidResolve
+    movups xmm3, xmmword ptr [rsp + 112]
+    movups xmm2, xmmword ptr [rsp + 96]
+    movups xmm1, xmmword ptr [rsp + 80]
+    movups xmm0, xmmword ptr [rsp + 64]
+    mov r9, qword ptr [rsp + 56]
+    mov r8, qword ptr [rsp + 48]
+    mov rdx, qword ptr [rsp + 40]
+    mov rcx, qword ptr [rsp + 32]
+    add rsp, 136
+    test rax, rax
+    jz .Lcid_fail
+    jmp rax
+.Lcid_fail:
+    ud2
+
+.global RhpDispatchResolve
+RhpDispatchResolve:
+    jmp SipCidResolve
 
 .global RhpPInvoke
 .global RhpPInvokeReturn

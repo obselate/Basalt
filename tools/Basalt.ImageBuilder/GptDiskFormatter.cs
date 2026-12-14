@@ -5,11 +5,11 @@ using System.Text;
 
 namespace Basalt.ImageBuilder
 {
-    /// <summary>Creates a UEFI-compliant 64 MiB GPT raw disk image containing one 1 MiB-aligned EFI System Partition.</summary>
+    /// <summary>Creates a UEFI-compliant 256 MiB GPT raw disk image containing one 1 MiB-aligned EFI System Partition.</summary>
     internal static class GptDiskFormatter
     {
-        /// <summary>Total size of the 64 MiB disk image in 512-byte sectors.</summary>
-        internal const ulong TotalSectors = 131072UL;
+        /// <summary>Total size of the 256 MiB disk image in 512-byte sectors.</summary>
+        internal const ulong TotalSectors = 524288UL;
 
         /// <summary>Starting LBA of the EFI System Partition (1 MiB offset).</summary>
         internal const ulong EspStartLba = 2048UL;
@@ -17,7 +17,7 @@ namespace Basalt.ImageBuilder
         /// <summary>Inclusive ending LBA of the EFI System Partition.</summary>
         internal const ulong EspEndLba = TotalSectors - 2048UL - 1UL;
 
-        /// <summary>Exact sector count of the EFI System Partition (126,976 sectors = 62 * 64 * 32).</summary>
+        /// <summary>Exact sector count of the EFI System Partition (520,192 sectors = 254 MiB).</summary>
         internal const ulong EspSectorCount = EspEndLba - EspStartLba + 1UL;
 
         /// <summary>UEFI EFI System Partition type GUID (C12A7328-F81F-11D2-BA4B-00A0C93EC93B) in mixed-endian GPT layout.</summary>
@@ -41,7 +41,7 @@ namespace Basalt.ImageBuilder
             0x80, 0x00, 0xBA, 0x5A, 0x17, 0x00, 0x00, 0x02
         ];
 
-        /// <summary>Creates and truncates <paramref name="imagePath"/> to 64 MiB and writes protective MBR plus primary and backup GPT structures.</summary>
+        /// <summary>Creates and truncates <paramref name="imagePath"/> to 256 MiB and writes protective MBR plus primary and backup GPT structures.</summary>
         /// <param name="imagePath">Destination raw disk image path.</param>
         internal static void InitializeEspDisk(string imagePath)
         {

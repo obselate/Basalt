@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
+using System.Threading;
 
 namespace Basalt.Verify
 {
@@ -320,8 +321,11 @@ namespace Basalt.Verify
                     handoff.GetUInt64("child_ipc") != 1 ||
                     handoff.GetUInt64("vmo_reply") != 1 ||
                     handoff.GetUInt64("selective_vmo") != 1 ||
-                    handoff.GetUInt64("images_verified") != 9 ||
-                    handoff.GetUInt64("live_sup_audit") != 1)
+                    handoff.GetUInt64("images_verified") != 10 ||
+                    handoff.GetUInt64("live_sup_audit") != 1 ||
+                    handoff.GetUInt64("gop_handoff") != 1 ||
+                    handoff.GetUInt64("gpu_pci") != 1 ||
+                    handoff.GetUInt64("wave3a_runtime") != 1)
                 {
                     throw new InvalidOperationException("Boot mode root_handoff telemetry mismatch");
                 }
@@ -901,7 +905,7 @@ namespace Basalt.Verify
             }
         }
 
-        /// <summary>Resolves the least loaded single host L3 cache domain CPU list covering at least <paramref name="minLogicalCpus"/> logical CPUs so KVM -smp 4 matches one shared L3 topology.</summary>
+        /// <summary>Resolves the least loaded single host L3 cache domain CPU list covering at least <paramref name="minLogicalCpus"/> logical CPUs so KVM -smp 4 matches one shared L3 topology without SMT sibling contention.</summary>
         /// <param name="minLogicalCpus">Minimum required logical CPUs in the selected L3 domain.</param>
         /// <param name="cpuList">Receives the Linux taskset CPU list string when available.</param>
         /// <returns>True when /usr/bin/taskset and a sufficiently wide L3 shared_cpu_list are available.</returns>
@@ -937,10 +941,11 @@ namespace Basalt.Verify
             {
                 return false;
             }
-            string bestList = candidates[0].RawList;
-            if (candidates.Count > 1 && File.Exists("/proc/stat"))
+
+            Dictionary<int, (ulong Busy, ulong Total)> liveTicks = SampleLiveProcStatPerCpuTicks();
+            (string RawList, List<int> Cpus) bestCandidate = candidates[0];
+            if (candidates.Count > 1 && liveTicks.Count > 0)
             {
-                Dictionary<int, (ulong Busy, ulong Total)> snap = ReadProcStatPerCpuTicks();
                 double bestBusyRatio = double.MaxValue;
                 foreach ((string raw, List<int> cpus) in candidates)
                 {
@@ -948,7 +953,7 @@ namespace Basalt.Verify
                     ulong totalSum = 0;
                     foreach (int cpuId in cpus)
                     {
-                        if (snap.TryGetValue(cpuId, out (ulong Busy, ulong Total) s))
+                        if (liveTicks.TryGetValue(cpuId, out (ulong Busy, ulong Total) s))
                         {
                             busySum += s.Busy;
                             totalSum += s.Total;
@@ -957,18 +962,46 @@ namespace Basalt.Verify
                     double ratio = totalSum > 0UL ? (double)busySum / (double)totalSum : 1.0;
                     if (cpus.Contains(0))
                     {
-                        ratio += 0.25;
+                        ratio += 0.03;
                     }
                     if (ratio < bestBusyRatio)
                     {
                         bestBusyRatio = ratio;
-                        bestList = raw;
+                        bestCandidate = (raw, cpus);
                     }
                 }
             }
 
-            cpuList = bestList;
+            cpuList = bestCandidate.RawList;
             return true;
+        }
+
+        /// <summary>Samples live per-CPU busy and total ticks over an 80 ms /proc/stat delta, falling back to cumulative counts if delta is zero.</summary>
+        /// <returns>Map from logical CPU index to live busy and total tick counts.</returns>
+        private static Dictionary<int, (ulong Busy, ulong Total)> SampleLiveProcStatPerCpuTicks()
+        {
+            if (!File.Exists("/proc/stat"))
+            {
+                return new Dictionary<int, (ulong Busy, ulong Total)>();
+            }
+            Dictionary<int, (ulong Busy, ulong Total)> snapA = ReadProcStatPerCpuTicks();
+            Thread.Sleep(80);
+            Dictionary<int, (ulong Busy, ulong Total)> snapB = ReadProcStatPerCpuTicks();
+            var delta = new Dictionary<int, (ulong Busy, ulong Total)>(snapB.Count);
+            foreach (KeyValuePair<int, (ulong Busy, ulong Total)> kv in snapB)
+            {
+                if (snapA.TryGetValue(kv.Key, out (ulong Busy, ulong Total) prev) && kv.Value.Total > prev.Total)
+                {
+                    ulong dBusy = kv.Value.Busy >= prev.Busy ? kv.Value.Busy - prev.Busy : 0UL;
+                    ulong dTotal = kv.Value.Total - prev.Total;
+                    delta[kv.Key] = (dBusy, dTotal);
+                }
+                else
+                {
+                    delta[kv.Key] = kv.Value;
+                }
+            }
+            return delta;
         }
 
         /// <summary>Parses a Linux sysfs CPU list string such as 0-3,8-11 into individual logical CPU identifiers.</summary>

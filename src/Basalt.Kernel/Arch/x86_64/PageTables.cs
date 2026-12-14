@@ -36,6 +36,15 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>PDE/PDPTE Page Size bit indicating a huge leaf mapping (bit 7).</summary>
         internal const ulong PtePs = 1UL << 7;
 
+        /// <summary>4 KiB leaf PTE Page Attribute Table selector bit selecting PA4 Write-Combining when PCD=0 and PWT=0 (bit 7).</summary>
+        internal const ulong PtePat4K = 1UL << 7;
+
+        /// <summary>IA32_PAT MSR address configuring x86_64 memory cache types.</summary>
+        internal const uint MsrPat = 0x277u;
+
+        /// <summary>IA32_PAT value keeping PA0=WB, PA1=WT, PA2=UC-, PA3=UC, and setting PA4=WC (0x01) for write-combining framebuffers.</summary>
+        internal const ulong PatMsrValue = 0x0007_0401_0007_0406UL;
+
         /// <summary>PTE No-Execute bit (bit 63).</summary>
         internal const ulong PteNx = 1UL << 63;
 
@@ -696,6 +705,68 @@ namespace Basalt.Kernel.Arch.X86_64
             if ((oldPte & PtePresent) != 0 && flushLocalTlb && KernelPlatform.IsActiveCr3(taskPml4Phys))
             {
                 KernelPlatform.InvalidatePage(userVirt);
+            }
+            return true;
+        }
+
+        /// <summary>Maps a 4 KiB physical framebuffer or prefetchable MMIO page into Ring 3 with PAT PA4 Write-Combining and NX.</summary>
+        /// <param name="taskPml4Phys">Physical address of the target task PML4.</param>
+        /// <param name="userVirt">4 KiB-aligned Ring-3 virtual address inside PML4[0..255] above the 64 KiB null guard.</param>
+        /// <param name="mmioPhys">4 KiB-aligned physical address of the framebuffer or MMIO page.</param>
+        /// <param name="writable">True to grant write permission, or false for read-only write-combining access.</param>
+        /// <param name="flushLocalTlb">True to invalidate the local CPU TLB entry when replacing an existing present mapping.</param>
+        /// <returns>True if the write-combining user page was mapped successfully.</returns>
+        internal static bool MapUserWc4K(ulong taskPml4Phys, ulong userVirt, ulong mmioPhys, bool writable, bool flushLocalTlb = true)
+        {
+            if ((userVirt & (Page4K - 1)) != 0 || (mmioPhys & (Page4K - 1)) != 0)
+            {
+                return false;
+            }
+            if (userVirt < UserVirtMin || userVirt >= UserVirtMax)
+            {
+                return false;
+            }
+
+            int pml4Idx = (int)((userVirt >> 39) & 0x1FFUL);
+            int pdptIdx = (int)((userVirt >> 30) & 0x1FFUL);
+            int pdIdx = (int)((userVirt >> 21) & 0x1FFUL);
+            int ptIdx = (int)((userVirt >> 12) & 0x1FFUL);
+
+            ulong pdptPhys = GetOrCreateTablePhys(taskPml4Phys, pml4Idx, PteUser, isKernelTable: false);
+            if (pdptPhys == 0)
+            {
+                return false;
+            }
+            ulong pdPhys = GetOrCreateTablePhys(pdptPhys, pdptIdx, PteUser, isKernelTable: false);
+            if (pdPhys == 0)
+            {
+                return false;
+            }
+            ulong ptPhys = GetOrCreateTablePhys(pdPhys, pdIdx, PteUser, isKernelTable: false);
+            if (ptPhys == 0)
+            {
+                return false;
+            }
+
+            ulong flags = PtePresent | PteUser | (writable ? PteWrite : 0UL) | PtePat4K | PteNx;
+            ulong* pt = TableVirt(ptPhys);
+            ulong oldPte = pt[ptIdx];
+            ulong newPte = (mmioPhys & AddrMask) | flags;
+            pt[ptIdx] = newPte;
+            if ((oldPte & PtePresent) != 0)
+            {
+                if (oldPte != newPte)
+                {
+                    MutationEpoch++;
+                    if (MutationEpoch == 0UL)
+                    {
+                        MutationEpoch = 1UL;
+                    }
+                }
+                if (flushLocalTlb && KernelPlatform.IsActiveCr3(taskPml4Phys))
+                {
+                    KernelPlatform.InvalidatePage(userVirt);
+                }
             }
             return true;
         }

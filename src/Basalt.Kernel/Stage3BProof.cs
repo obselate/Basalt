@@ -102,17 +102,8 @@ namespace Basalt.Kernel
                 return false;
             }
 
-            KernelStatus supSt;
-            KernelStatus benchSt;
-            ulong supBase;
-            ulong benchBase;
-
-            fixed (SipBootBlob64KiB* supBlob = &UefiSipImageReader.SupervisorBlob)
-            fixed (SipBootBlob64KiB* benchBlob = &UefiSipImageReader.RingBenchBlob)
-            {
-                supSt = PeImageLoader.LoadPe32Plus(supTask, supBlob->Bytes, UefiSipImageReader.SupervisorLength, 0, out _, out supBase);
-                benchSt = PeImageLoader.LoadPe32Plus(benchTask, benchBlob->Bytes, UefiSipImageReader.RingBenchLength, 0, out _, out benchBase);
-            }
+            KernelStatus supSt = PeImageLoader.LoadPe32Plus(supTask, UefiSipImageReader.SupervisorPtr, UefiSipImageReader.SupervisorLength, 0, out _, out ulong supBase);
+            KernelStatus benchSt = PeImageLoader.LoadPe32Plus(benchTask, UefiSipImageReader.RingBenchPtr, UefiSipImageReader.RingBenchLength, 0, out _, out ulong benchBase);
 
             AuditReport audit = KernelAudit.VerifyAll();
             TaskManager.DestroyTask(benchTask);
@@ -369,12 +360,7 @@ namespace Basalt.Kernel
             TaskControlBlock* timerTask = TaskManager.CreateEmptyTask(TaskFlags.None);
             if (timerTask != null)
             {
-                KernelStatus ldSt;
-                ulong entryRip;
-                fixed (SipBootBlob64KiB* benchBlob = &UefiSipImageReader.RingBenchBlob)
-                {
-                    ldSt = PeImageLoader.LoadPe32Plus(timerTask, benchBlob->Bytes, UefiSipImageReader.RingBenchLength, 0, out entryRip, out _);
-                }
+                KernelStatus ldSt = PeImageLoader.LoadPe32Plus(timerTask, UefiSipImageReader.RingBenchPtr, UefiSipImageReader.RingBenchLength, 0, out ulong entryRip, out _);
                 if (ldSt == KernelStatus.Ok &&
                     VmoStore.Create(timerTask, PageTables.Page4K, 0, out ulong tCoordVmo) == KernelStatus.Ok &&
                     VmoStore.Map(timerTask, 0, tCoordVmo, CoordVirtAddr, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok)
@@ -461,12 +447,7 @@ namespace Basalt.Kernel
                     break;
                 }
 
-                KernelStatus loadSt;
-                ulong entryRip;
-                fixed (SipBootBlob64KiB* benchBlob = &UefiSipImageReader.RingBenchBlob)
-                {
-                    loadSt = PeImageLoader.LoadPe32Plus(victimTask, benchBlob->Bytes, UefiSipImageReader.RingBenchLength, 0, out entryRip, out _);
-                }
+                KernelStatus loadSt = PeImageLoader.LoadPe32Plus(victimTask, UefiSipImageReader.RingBenchPtr, UefiSipImageReader.RingBenchLength, 0, out ulong entryRip, out _);
                 if (loadSt != KernelStatus.Ok ||
                     VmoStore.Create(ownerTask, PageTables.Page4K, 0, out ulong sharedVmo) != KernelStatus.Ok ||
                     VmoStore.Grant(ownerTask, sharedVmo, RightsMask.Read | RightsMask.Map, out ulong derivedVmo) != KernelStatus.Ok ||
@@ -528,12 +509,7 @@ namespace Basalt.Kernel
             TaskControlBlock* reapTask = TaskManager.CreateEmptyTask(TaskFlags.None);
             if (reapTask != null)
             {
-                KernelStatus ldSt;
-                ulong entryRip;
-                fixed (SipBootBlob64KiB* benchBlob = &UefiSipImageReader.RingBenchBlob)
-                {
-                    ldSt = PeImageLoader.LoadPe32Plus(reapTask, benchBlob->Bytes, UefiSipImageReader.RingBenchLength, 0, out entryRip, out _);
-                }
+                KernelStatus ldSt = PeImageLoader.LoadPe32Plus(reapTask, UefiSipImageReader.RingBenchPtr, UefiSipImageReader.RingBenchLength, 0, out ulong entryRip, out _);
                 if (ldSt == KernelStatus.Ok &&
                     VmoStore.Create(reapTask, PageTables.Page4K, 0, out ulong rCoordVmo) == KernelStatus.Ok &&
                     VmoStore.Map(reapTask, 0, rCoordVmo, CoordVirtAddr, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok)
@@ -604,12 +580,7 @@ namespace Basalt.Kernel
                 return false;
             }
 
-            KernelStatus loadSt;
-            ulong entryRip;
-            fixed (SipBootBlob64KiB* benchBlob = &UefiSipImageReader.RingBenchBlob)
-            {
-                loadSt = PeImageLoader.LoadPe32Plus(benchTask, benchBlob->Bytes, UefiSipImageReader.RingBenchLength, 0, out entryRip, out _);
-            }
+            KernelStatus loadSt = PeImageLoader.LoadPe32Plus(benchTask, UefiSipImageReader.RingBenchPtr, UefiSipImageReader.RingBenchLength, 0, out ulong entryRip, out _);
             if (loadSt != KernelStatus.Ok ||
                 VmoStore.Create(benchTask, PageTables.Page4K, 0, out ulong coordHandle) != KernelStatus.Ok ||
                 VmoStore.Map(benchTask, 0, coordHandle, CoordVirtAddr, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) != KernelStatus.Ok)
@@ -733,12 +704,7 @@ namespace Basalt.Kernel
                 return false;
             }
 
-            KernelStatus supLoadSt;
-            ulong supEntryRip;
-            fixed (SipBootBlob64KiB* supBlob = &UefiSipImageReader.SupervisorBlob)
-            {
-                supLoadSt = PeImageLoader.LoadPe32Plus(supTask, supBlob->Bytes, UefiSipImageReader.SupervisorLength, 0, out supEntryRip, out _);
-            }
+            KernelStatus supLoadSt = PeImageLoader.LoadPe32Plus(supTask, UefiSipImageReader.SupervisorPtr, UefiSipImageReader.SupervisorLength, 0, out ulong supEntryRip, out _);
             if (supLoadSt != KernelStatus.Ok ||
                 VmoStore.Create(supTask, PageTables.Page4K, 0, out ulong supCoordVmo) != KernelStatus.Ok ||
                 VmoStore.Map(supTask, 0, supCoordVmo, CoordVirtAddr, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) != KernelStatus.Ok ||
@@ -789,15 +755,8 @@ namespace Basalt.Kernel
                     break;
                 }
 
-                KernelStatus cLoadSt;
-                KernelStatus hLoadSt;
-                ulong cEntry;
-                ulong hEntry;
-                fixed (SipBootBlob64KiB* benchBlob = &UefiSipImageReader.RingBenchBlob)
-                {
-                    cLoadSt = PeImageLoader.LoadPe32Plus(crashWorkers[r], benchBlob->Bytes, UefiSipImageReader.RingBenchLength, 0, out cEntry, out _);
-                    hLoadSt = PeImageLoader.LoadPe32Plus(healthyWorkers[r], benchBlob->Bytes, UefiSipImageReader.RingBenchLength, 0, out hEntry, out _);
-                }
+                KernelStatus cLoadSt = PeImageLoader.LoadPe32Plus(crashWorkers[r], UefiSipImageReader.RingBenchPtr, UefiSipImageReader.RingBenchLength, 0, out ulong cEntry, out _);
+                KernelStatus hLoadSt = PeImageLoader.LoadPe32Plus(healthyWorkers[r], UefiSipImageReader.RingBenchPtr, UefiSipImageReader.RingBenchLength, 0, out ulong hEntry, out _);
                 if (cLoadSt != KernelStatus.Ok || hLoadSt != KernelStatus.Ok)
                 {
                     setupOk = false;

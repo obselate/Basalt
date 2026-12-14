@@ -290,6 +290,7 @@ namespace Basalt.Kernel.Arch.X86_64
         {
             ulong cr0 = CpuNative.ReadCr0();
             CpuNative.WriteCr0(cr0 | Cr0Wp);
+            CpuNative.WriteMsr(PageTables.MsrPat, PageTables.PatMsrValue);
 
             ulong cr4 = CpuNative.ReadCr4() | ApCr4BaseMask;
             if (CpuIdFloor.HasPcid)

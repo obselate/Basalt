@@ -303,8 +303,29 @@ namespace Basalt.Kernel.Capabilities
         /// <summary>Deterministic 64-bit boot seed from BOOT.CFG.</summary>
         internal ulong Seed;
 
-        /// <summary>Reserved tail padding keeping the header exactly 128 bytes.</summary>
-        internal fixed ulong ReservedTail[6];
+        /// <summary>Packed write-combining physical MMIO VMO handle backing the UEFI GOP framebuffer, or 0 if unavailable.</summary>
+        internal ulong GopFramebufferVmoHandle;
+
+        /// <summary>Physical base address of the UEFI GOP linear framebuffer, or 0 if unavailable.</summary>
+        internal ulong GopPhysicalBase;
+
+        /// <summary>Page-rounded byte size of the UEFI GOP linear framebuffer VMO.</summary>
+        internal ulong GopByteLength;
+
+        /// <summary>Visible horizontal resolution of the UEFI GOP framebuffer in pixels.</summary>
+        internal uint GopWidth;
+
+        /// <summary>Visible vertical resolution of the UEFI GOP framebuffer in pixels.</summary>
+        internal uint GopHeight;
+
+        /// <summary>Scanline stride of the UEFI GOP framebuffer in 32-bit pixels.</summary>
+        internal uint GopPixelsPerScanLine;
+
+        /// <summary>UEFI GOP pixel format enumeration value (0=RGBX, 1=BGRX).</summary>
+        internal uint GopPixelFormat;
+
+        /// <summary>Reserved tail word keeping the header exactly 128 bytes.</summary>
+        internal ulong ReservedTail0;
     }
 
     /// <summary>Fixed 128-byte PCIe device descriptor published in the root supervisor boot handoff VMO.</summary>
@@ -365,8 +386,14 @@ namespace Basalt.Kernel.Capabilities
         /// <summary>Count of 4 KiB pages excluded for the MSI-X PBA inside <see cref="MsixPbaBir"/>.</summary>
         internal uint MsixPbaExcludedPageCount;
 
-        /// <summary>Reserved tail padding keeping each device descriptor exactly 128 bytes.</summary>
-        internal fixed ulong ReservedTail[3];
+        /// <summary>Bitmask of PCI BARs 0..5 marked prefetchable in their PCI BAR header.</summary>
+        internal ulong BarPrefetchableMask;
+
+        /// <summary>Physical base address of PCI Memory BAR 0, or 0 if absent.</summary>
+        internal ulong Bar0PhysicalBase;
+
+        /// <summary>Reserved tail word keeping each device descriptor exactly 128 bytes.</summary>
+        internal ulong ReservedTail0;
     }
 
     /// <summary>Fixed 32-byte staged boot SIP executable descriptor published in the root supervisor boot handoff VMO.</summary>

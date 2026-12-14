@@ -8,6 +8,9 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Active virtual or physical base address of the UEFI linear framebuffer.</summary>
         internal static ulong FrameBufferBase;
 
+        /// <summary>Immutable physical base address of the UEFI linear framebuffer captured prior to higher-half rebase.</summary>
+        internal static ulong PhysicalBase;
+
         /// <summary>Total byte size of the UEFI linear framebuffer.</summary>
         internal static ulong FrameBufferSize;
 
@@ -19,6 +22,9 @@ namespace Basalt.Kernel.Arch.X86_64
 
         /// <summary>Scanline stride in 32-bit pixels.</summary>
         internal static uint Stride;
+
+        /// <summary>UEFI GOP pixel format enumeration value captured from EFI_GRAPHICS_OUTPUT_MODE_INFORMATION.</summary>
+        internal static uint PixelFormat;
 
         /// <summary>Queries UEFI LocateProtocol for GOP and records framebuffer geometry before ExitBootServices.</summary>
         /// <param name="systemTable">Pointer to the UEFI system table.</param>
@@ -38,10 +44,12 @@ namespace Basalt.Kernel.Arch.X86_64
                 return false;
             }
             FrameBufferBase = gop->Mode->FrameBufferBase;
+            PhysicalBase = gop->Mode->FrameBufferBase;
             FrameBufferSize = gop->Mode->FrameBufferSize;
             Width = gop->Mode->Info->HorizontalResolution;
             Height = gop->Mode->Info->VerticalResolution;
             Stride = gop->Mode->Info->PixelsPerScanLine;
+            PixelFormat = gop->Mode->Info->PixelFormat;
             return true;
         }
 
