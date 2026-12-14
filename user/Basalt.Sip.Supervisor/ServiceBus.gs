@@ -1,0 +1,1064 @@
+package Basalt.Sip.Supervisor
+
+import Basalt.Sip.Common
+
+/// Production Ring-3 capability service bus launching, brokering, supervising, respawning, and shutting down NVME.EXE, FS.EXE, and SHELL.EXE.
+public shared class ServiceBus {
+    /// Relocated virtual base address for supervised NVME.EXE.
+    private const NvmeRelocatedBase uint64 = 0x0000000300000000UL
+
+    /// Relocated virtual base address for supervised FS.EXE.
+    private const FsRelocatedBase uint64 = 0x0000000340000000UL
+
+    /// Relocated virtual base address for SHELL.EXE.
+    private const ShellRelocatedBase uint64 = 0x0000000380000000UL
+
+    /// Virtual base address for the 4 KiB supervisor fault ring VMO.
+    private const FaultRingBase uint64 = 0x0000008020000000UL
+
+    /// Virtual base address for the 4 KiB WaitSetWait handle-array VMO.
+    private const WaitSetBase uint64 = 0x0000008020010000UL
+
+    /// Virtual base address for the 4 KiB NVMe control session ring VMO.
+    private const NvmeCtrlRingBase uint64 = 0x0000008020020000UL
+
+    /// Virtual base address for the 4 KiB FS control session ring VMO.
+    private const FsCtrlRingBase uint64 = 0x0000008020030000UL
+
+    /// Virtual base address for the 4 KiB FS directory channel ring VMO.
+    private const FsDirRingBase uint64 = 0x0000008020040000UL
+
+    /// Virtual base address for the 4 KiB Shell directory channel ring VMO.
+    private const ShellDirRingBase uint64 = 0x0000008020050000UL
+
+    /// Virtual base address for the 4 KiB Shell result VMO.
+    private const ShellResultBase uint64 = 0x0000008020060000UL
+
+    /// Virtual scratch window for writing DirOpListServices output records.
+    private const DirListScratchBase uint64 = 0x0000008020070000UL
+
+    /// Virtual base address for the 4 KiB tracked section-VMO handle table (NVMe +0x000, FS +0x100, Shell +0x200).
+    private const TrackedHandlesBase uint64 = 0x0000008020080000UL
+
+    /// Non-zero once ServiceBus infrastructure VMOs are initialized.
+    private var _initialized uint64 = 0UL
+
+    /// Root DeviceCap handle for the PCIe NVMe controller.
+    private var _nvmeRootDevCap uint64 = 0UL
+
+    /// NVMe PCIe BAR0 byte length from BasaltBootInfo.
+    private var _nvmeBar0Size uint64 = 0UL
+
+    /// NVMe PCIe MSI-X vector count from BasaltBootInfo.
+    private var _nvmeMsixVectors uint64 = 0UL
+
+    /// Staged read-only VMO handle for NVME.EXE.
+    private var _nvmeImgVmo uint64 = 0UL
+
+    /// Exact byte length of NVME.EXE.
+    private var _nvmeImgBytes uint64 = 0UL
+
+    /// Deterministic boot seed retained across driver respawns.
+    private var _seed uint64 = 0UL
+
+    /// Supervisor fault channel ring VMO handle.
+    private var _faultRingVmo uint64 = 0UL
+
+    /// Supervisor fault channel receiving endpoint handle.
+    private var _faultEp uint64 = 0UL
+
+    /// Supervisor fault channel peer endpoint handle.
+    private var _faultPeerEp uint64 = 0UL
+
+    /// 4 KiB WaitSetWait handle-array VMO handle.
+    private var _waitSetVmo uint64 = 0UL
+
+    /// 4 KiB tracked child section-VMO table VMO handle.
+    private var _trackedVmo uint64 = 0UL
+
+    /// Live task handle for NVME.EXE.
+    private var _nvmeTask uint64 = 0UL
+
+    /// Live thread handle for NVME.EXE.
+    private var _nvmeThread uint64 = 0UL
+
+    /// Supervisor control endpoint connected to NVME.EXE slot 0.
+    private var _nvmeCtrlEp uint64 = 0UL
+
+    /// Bootstrap channel backing ring VMO for NVME.EXE.
+    private var _nvmeBootRingVmo uint64 = 0UL
+
+    /// Supervisor-owned 4 KiB control session ring VMO for NVME.EXE.
+    private var _nvmeCtrlRingVmo uint64 = 0UL
+
+    /// Number of tracked PE section VMOs for NVME.EXE.
+    private var _nvmeTrackedCount uint64 = 0UL
+
+    /// Current launch correlation tag for NVME.EXE.
+    private var _nvmeLaunchTag uint64 = 0UL
+
+    /// Cumulative supervisor restart count for NVME.EXE.
+    private var _nvmeRestartCount uint32 = 0U
+
+    /// Cumulative brokered session count accepted by NVME.EXE.
+    private var _nvmeSessions uint32 = 0U
+
+    /// Non-zero when NVME.EXE is online and healthy.
+    private var _nvmeHealthy uint32 = 0U
+
+    /// Live task handle for FS.EXE.
+    private var _fsTask uint64 = 0UL
+
+    /// Live thread handle for FS.EXE.
+    private var _fsThread uint64 = 0UL
+
+    /// Supervisor control endpoint connected to FS.EXE slot 0.
+    private var _fsCtrlEp uint64 = 0UL
+
+    /// Bootstrap channel backing ring VMO for FS.EXE.
+    private var _fsBootRingVmo uint64 = 0UL
+
+    /// Supervisor-owned 4 KiB control session ring VMO for FS.EXE.
+    private var _fsCtrlRingVmo uint64 = 0UL
+
+    /// Supervisor directory endpoint serving FS.EXE.
+    private var _fsDirSupEp uint64 = 0UL
+
+    /// Supervisor-owned 4 KiB directory ring VMO serving FS.EXE.
+    private var _fsDirRingVmo uint64 = 0UL
+
+    /// Number of tracked PE section VMOs for FS.EXE.
+    private var _fsTrackedCount uint64 = 0UL
+
+    /// Launch correlation tag for FS.EXE.
+    private var _fsLaunchTag uint64 = 0UL
+
+    /// Cumulative brokered session count accepted by FS.EXE.
+    private var _fsSessions uint32 = 0U
+
+    /// Non-zero when FS.EXE is online and healthy.
+    private var _fsHealthy uint32 = 0U
+
+    /// Running monotonic control-RPC correlation counter.
+    private var _nextCtrlReqId uint64 = 1UL
+
+    /// Boots NVME.EXE, FS.EXE, and SHELL.EXE via the production service bus, verifies all pipelines including live NVMe crash/respawn persistence, and leaves NVME.EXE and FS.EXE resident.
+    /// @param bootInfoVaddr Mapped virtual base address of BasaltBootInfo v1.
+    /// @param seed Deterministic 64-bit boot seed.
+    /// @param outSvcBusOk Receives 1 when service bus brokering and NVMe respawn succeeded, or an error diagnostic.
+    /// @param outFsPersistedOk Receives 1 when BasaltFS v1 persisted across NVMe driver respawn, or 0.
+    /// @param outShellPipesOk Receives 1 when all structured G# shell capability pipelines passed, or 0.
+    /// @returns True when all Wave 3B service bus, filesystem, and shell checks succeeded.
+    public func BootAndVerifyWave3BStack(
+        bootInfoVaddr uint64,
+        seed uint64,
+        out outSvcBusOk uint64,
+        out outFsPersistedOk uint64,
+        out outShellPipesOk uint64
+    ) bool {
+        outSvcBusOk = 0UL
+        outFsPersistedOk = 0UL
+        outShellPipesOk = 0UL
+        _seed = seed
+        _nextCtrlReqId = 1UL
+        _nvmeRestartCount = 0U
+        _nvmeSessions = 0U
+        _nvmeHealthy = 0U
+        _fsSessions = 0U
+        _fsHealthy = 0U
+
+        let iommuActive = SipAbi.ReadU8(bootInfoVaddr + 0x1CUL)
+        if iommuActive == 0U {
+            outSvcBusOk = 0xDEAD3B01UL
+            return false
+        }
+
+        if !SupervisorProgram.FindNvmeBootDevice(
+            bootInfoVaddr,
+            out _nvmeRootDevCap,
+            out _nvmeBar0Size,
+            out _nvmeMsixVectors
+        ) {
+            outSvcBusOk = 0xDEAD3B02UL
+            return false
+        }
+
+        var fsImgVmo uint64 = 0UL
+        var fsImgBytes uint64 = 0UL
+        var shellImgVmo uint64 = 0UL
+        var shellImgBytes uint64 = 0UL
+        var imgsOk bool = SupervisorProgram.FindBootImage(
+            bootInfoVaddr,
+            SipServiceProtocol.ImageTagNvme,
+            out _nvmeImgVmo,
+            out _nvmeImgBytes
+        )
+        if imgsOk {
+            imgsOk = SupervisorProgram.FindBootImage(
+                bootInfoVaddr,
+                SipServiceProtocol.ImageTagFs,
+                out fsImgVmo,
+                out fsImgBytes
+            )
+        }
+        if imgsOk {
+            imgsOk = SupervisorProgram.FindBootImage(
+                bootInfoVaddr,
+                SipServiceProtocol.ImageTagShell,
+                out shellImgVmo,
+                out shellImgBytes
+            )
+        }
+        if !imgsOk {
+            outSvcBusOk = 0xDEAD3B03UL
+            return false
+        }
+
+        var mapped uint64 = 0UL
+        var vmosOk bool = SipAbi.VmoCreate(4096UL, out _faultRingVmo) == 0L
+        if vmosOk {
+            vmosOk = SipAbi.VmoMap(
+                0UL,
+                _faultRingVmo,
+                FaultRingBase,
+                0UL,
+                4096UL,
+                SipAbi.ProtReadWrite,
+                out mapped
+            ) == 0L
+        }
+        if vmosOk {
+            vmosOk = SipAbi.ChannelCreate(_faultRingVmo, 16UL, out _faultEp, out _faultPeerEp) == 0L
+        }
+        if vmosOk {
+            vmosOk = SipAbi.VmoCreate(4096UL, out _waitSetVmo) == 0L
+        }
+        if vmosOk {
+            vmosOk = SipAbi.VmoMap(0UL, _waitSetVmo, WaitSetBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) == 0L
+        }
+        if vmosOk {
+            vmosOk = SipAbi.VmoCreate(4096UL, out _trackedVmo) == 0L
+        }
+        if vmosOk {
+            vmosOk = SipAbi.VmoMap(
+                0UL,
+                _trackedVmo,
+                TrackedHandlesBase,
+                0UL,
+                4096UL,
+                SipAbi.ProtReadWrite,
+                out mapped
+            ) == 0L
+        }
+        if !vmosOk {
+            _initialized = 1UL
+            ShutdownAllServices()
+            outSvcBusOk = 0xDEAD3B04UL
+            return false
+        }
+        _initialized = 1UL
+
+        if !StartNvmeService() {
+            ShutdownAllServices()
+            outSvcBusOk = 0xDEAD3B05UL
+            return false
+        }
+
+        if !StartFsService(fsImgVmo, fsImgBytes) {
+            ShutdownAllServices()
+            outSvcBusOk = 0xDEAD3B06UL
+            return false
+        }
+
+        var shellDirRingVmo uint64 = 0UL
+        var shellResVmo uint64 = 0UL
+        var supShellDirEp uint64 = 0UL
+        var childShellDirEp uint64 = 0UL
+        var shellDirGrant uint64 = 0UL
+        var shellResGrant uint64 = 0UL
+        let rwGrantRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoCreate(4096UL, out shellDirRingVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            shellDirRingVmo,
+            ShellDirRingBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L ||
+            SipAbi.ChannelCreate(shellDirRingVmo, 16UL, out supShellDirEp, out childShellDirEp) != 0L ||
+            SipAbi.VmoGrant(shellDirRingVmo, rwGrantRights, out shellDirGrant) != 0L || SipAbi.VmoCreate(
+            4096UL,
+            out shellResVmo
+        ) != 0L ||
+            SipAbi.VmoMap(0UL, shellResVmo, ShellResultBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L ||
+            SipAbi.VmoGrant(shellResVmo, rwGrantRights, out shellResGrant) != 0L {
+            CleanupShellResources(0UL, 0UL, 0UL, 0UL, 0UL, supShellDirEp, childShellDirEp, shellDirRingVmo, shellResVmo)
+            ShutdownAllServices()
+            outSvcBusOk = 0xDEAD3B07UL
+            return false
+        }
+
+        SipServiceProtocol.InitSessionRing(ShellDirRingBase, 1U)
+        SipAbi.MemZero(ShellResultBase, 64UL)
+        SipAbi.WriteU64(ShellResultBase + 0x08UL, _seed)
+        SipAbi.MemoryFence()
+
+        var shellTracked uint64 = 0UL
+        var shellTask uint64 = 0UL
+        var shellThread uint64 = 0UL
+        var shellBootEp uint64 = 0UL
+        var shellBootRingVmo uint64 = 0UL
+        if !Ring3PeChildLauncher.LaunchPeChildAtBase(
+            shellImgVmo,
+            shellImgBytes,
+            0UL,
+            _faultEp,
+            0x3B030001UL,
+            ShellRelocatedBase,
+            TrackedHandlesBase + 0x200UL,
+            out shellTracked,
+            out shellTask,
+            out shellThread,
+            out shellBootEp,
+            out shellBootRingVmo
+        ) {
+            CleanupShellResources(0UL, 0UL, 0UL, 0UL, 0UL, supShellDirEp, childShellDirEp, shellDirRingVmo, shellResVmo)
+            ShutdownAllServices()
+            outSvcBusOk = 0xDEAD3B08UL
+            return false
+        }
+
+        var sentShellBoot bool = SipServiceProtocol.SendHandleBlocking(shellBootEp, childShellDirEp)
+        if sentShellBoot {
+            sentShellBoot = SipServiceProtocol.SendHandleBlocking(shellBootEp, shellDirGrant)
+        }
+        if sentShellBoot {
+            sentShellBoot = SipServiceProtocol.SendHandleBlocking(shellBootEp, shellResGrant)
+        }
+        if !sentShellBoot {
+            CleanupShellResources(
+                shellTask,
+                shellThread,
+                shellBootEp,
+                shellBootRingVmo,
+                shellTracked,
+                supShellDirEp,
+                0UL,
+                shellDirRingVmo,
+                shellResVmo
+            )
+            ShutdownAllServices()
+            outSvcBusOk = 0xDEAD3B09UL
+            return false
+        }
+
+        var shellDone = false
+        while !shellDone {
+            var didWork = false
+
+            if DrainFaultsAndRespawn() {
+                didWork = true
+            }
+            if DrainDirectoryEndpoint(_fsDirSupEp, FsDirRingBase) {
+                didWork = true
+            }
+            if DrainDirectoryEndpoint(supShellDirEp, ShellDirRingBase) {
+                didWork = true
+            }
+
+            var thIdx uint64 = 0UL
+            if SipAbi.WaitSetWait(0UL, shellThread, 1UL, SipAbi.WaitAny, 0UL, out thIdx) == 0L {
+                shellDone = true
+                break
+            }
+
+            if !didWork {
+                SipAbi.WriteU64(WaitSetBase + 0x00UL, _faultEp)
+                SipAbi.WriteU64(WaitSetBase + 0x08UL, _fsDirSupEp)
+                SipAbi.WriteU64(WaitSetBase + 0x10UL, supShellDirEp)
+                SipAbi.WriteU64(WaitSetBase + 0x18UL, shellThread)
+                SipAbi.MemoryFence()
+                var waitIdx uint64 = 0UL
+                let wSt = SipAbi.WaitSetWait(_waitSetVmo, 0UL, 4UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+                if wSt == -10L {
+                    let _ = DrainFaultsAndRespawn()
+                    if SipAbi.WaitSetWait(0UL, shellThread, 1UL, SipAbi.WaitAny, 0UL, out thIdx) == 0L {
+                        shellDone = true
+                    } else if SipAbi.FastChannelPoll(supShellDirEp) == -10L {
+                        let _ = SipAbi.WaitSetWait(0UL, shellThread, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out thIdx)
+                        shellDone = true
+                    }
+                } else if wSt != 0L {
+                    break
+                }
+            }
+        }
+
+        let _ = DrainFaultsAndRespawn()
+        SipAbi.MemoryFence()
+        let shellStatus = SipAbi.ReadU64(ShellResultBase + 0x00UL)
+        let filesVerified = SipAbi.ReadU64(ShellResultBase + 0x18UL)
+        let roDenials = SipAbi.ReadU64(ShellResultBase + 0x20UL)
+
+        CleanupShellResources(
+            shellTask,
+            shellThread,
+            shellBootEp,
+            shellBootRingVmo,
+            shellTracked,
+            supShellDirEp,
+            0UL,
+            shellDirRingVmo,
+            shellResVmo
+        )
+
+        if shellStatus != 1UL {
+            ShutdownAllServices()
+            outSvcBusOk = shellStatus
+            return false
+        }
+        if _nvmeRestartCount != 1U || _nvmeHealthy == 0U || _fsHealthy == 0U {
+            ShutdownAllServices()
+            outSvcBusOk = 0xDEAD3B0AUL
+            return false
+        }
+        if filesVerified != 3UL || roDenials != 3UL {
+            ShutdownAllServices()
+            outSvcBusOk = 0xDEAD3B0BUL
+            return false
+        }
+
+        outSvcBusOk = 1UL
+        outFsPersistedOk = 1UL
+        outShellPipesOk = 1UL
+        return true
+    }
+
+    /// Cleanly shuts down resident FS.EXE and NVME.EXE services and releases all ServiceBus VMOs, handles, and DeviceCap leases.
+    public func ShutdownAllServices() void {
+        if _initialized == 0UL {
+            return
+        }
+
+        if _fsTask != 0UL {
+            if _fsHealthy != 0U && _fsCtrlEp != 0UL {
+                var r0 uint64 = 0UL
+                var r1 uint64 = 0UL
+                var r2 uint64 = 0UL
+                var r3 uint64 = 0UL
+                let _ = SipServiceProtocol.CallSessionBlocking(
+                    _fsCtrlEp,
+                    FsCtrlRingBase,
+                    SipServiceProtocol.CtrlOpShutdown,
+                    0U,
+                    AllocCtrlReqId(),
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    out r0,
+                    out r1,
+                    out r2,
+                    out r3
+                )
+                if _fsThread != 0UL {
+                    var waitIdx uint64 = 0UL
+                    let _ = SipAbi.WaitSetWait(0UL, _fsThread, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+                }
+            }
+            TeardownFsResources()
+        }
+
+        if _nvmeTask != 0UL {
+            if _nvmeHealthy != 0U && _nvmeCtrlEp != 0UL {
+                var r0 uint64 = 0UL
+                var r1 uint64 = 0UL
+                var r2 uint64 = 0UL
+                var r3 uint64 = 0UL
+                let _ = SipServiceProtocol.CallSessionBlocking(
+                    _nvmeCtrlEp,
+                    NvmeCtrlRingBase,
+                    SipServiceProtocol.CtrlOpShutdown,
+                    0U,
+                    AllocCtrlReqId(),
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    out r0,
+                    out r1,
+                    out r2,
+                    out r3
+                )
+                if _nvmeThread != 0UL {
+                    var waitIdx uint64 = 0UL
+                    let _ = SipAbi.WaitSetWait(0UL, _nvmeThread, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+                }
+            }
+            TeardownNvmeResources()
+        }
+
+        if _faultEp != 0UL {
+            let _ = SipAbi.CapRevoke(_faultEp, 0UL)
+            _faultEp = 0UL
+        }
+        if _faultPeerEp != 0UL {
+            let _ = SipAbi.CapRevoke(_faultPeerEp, 0UL)
+            _faultPeerEp = 0UL
+        }
+        if _faultRingVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, _faultRingVmo, FaultRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(_faultRingVmo, 1UL)
+            _faultRingVmo = 0UL
+        }
+        if _waitSetVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, _waitSetVmo, WaitSetBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(_waitSetVmo, 1UL)
+            _waitSetVmo = 0UL
+        }
+        if _trackedVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, _trackedVmo, TrackedHandlesBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(_trackedVmo, 1UL)
+            _trackedVmo = 0UL
+        }
+        _initialized = 0UL
+    }
+
+    /// Launches relocated NVME.EXE in ModeBlockService with a fresh Call 2 DeviceCap lease and waits until ready.
+    /// @returns True when NVME.EXE completed controller bring-up and opened its control ring.
+    private func StartNvmeService() bool {
+        var mapped uint64 = 0UL
+        if SipAbi.VmoCreate(4096UL, out _nvmeCtrlRingVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            _nvmeCtrlRingVmo,
+            NvmeCtrlRingBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            TeardownNvmeResources()
+            return false
+        }
+
+        SipAbi.MemZero(NvmeCtrlRingBase, 4096UL)
+        SipAbi.WriteU64(NvmeCtrlRingBase + 0x00UL, 10UL)
+        SipAbi.WriteU64(NvmeCtrlRingBase + 0x08UL, _seed)
+        SipAbi.WriteU64(NvmeCtrlRingBase + 0x10UL, _nvmeBar0Size)
+        SipAbi.WriteU64(NvmeCtrlRingBase + 0x18UL, _nvmeMsixVectors)
+        SipAbi.MemoryFence()
+
+        _nvmeLaunchTag = 0x3B010001UL + uint64(_nvmeRestartCount)
+        if !Ring3PeChildLauncher.LaunchPeChildAtBase(
+            _nvmeImgVmo,
+            _nvmeImgBytes,
+            0UL,
+            _faultEp,
+            _nvmeLaunchTag,
+            NvmeRelocatedBase,
+            TrackedHandlesBase + 0x000UL,
+            out _nvmeTrackedCount,
+            out _nvmeTask,
+            out _nvmeThread,
+            out _nvmeCtrlEp,
+            out _nvmeBootRingVmo
+        ) {
+            TeardownNvmeResources()
+            return false
+        }
+
+        let leaseRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer |
+        SipAbi.RightsManage
+        let ringRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        var derivedDevCap uint64 = 0UL
+        var ctrlRingGrant uint64 = 0UL
+        if SipAbi.CapGrant(_nvmeRootDevCap, leaseRights, out derivedDevCap) != 0L || SipAbi.VmoGrant(
+            _nvmeCtrlRingVmo,
+            ringRights,
+            out ctrlRingGrant
+        ) != 0L ||
+            !SipServiceProtocol.SendHandleBlocking(_nvmeCtrlEp, derivedDevCap) ||
+            !SipServiceProtocol.SendHandleBlocking(_nvmeCtrlEp, ctrlRingGrant) {
+            TeardownNvmeResources()
+            return false
+        }
+
+        var waitIdx uint64 = 0UL
+        if SipAbi.WaitSetWait(0UL, _nvmeCtrlEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx) != 0L {
+            TeardownNvmeResources()
+            return false
+        }
+        SipAbi.MemoryFence()
+        if SipAbi.ReadU64(NvmeCtrlRingBase + 0x00UL) != SipServiceProtocol.SessionRingMagic || SipAbi.ReadU64(
+            NvmeCtrlRingBase + 0x20UL
+        ) != 1UL {
+            TeardownNvmeResources()
+            return false
+        }
+
+        _nvmeHealthy = 1U
+        return true
+    }
+
+    /// Launches relocated FS.EXE, services its startup BLK.NVME directory connection, and waits until BasaltFS v1 mounts.
+    /// @param fsImgVmo Staged read-only VMO handle for FS.EXE.
+    /// @param fsImgBytes Exact byte length of FS.EXE.
+    /// @returns True when FS.EXE mounted BasaltFS v1 and opened its control ring.
+    private func StartFsService(fsImgVmo uint64, fsImgBytes uint64) bool {
+        var mapped uint64 = 0UL
+        var childFsDirEp uint64 = 0UL
+        var fsCtrlGrant uint64 = 0UL
+        var fsDirGrant uint64 = 0UL
+        let ringRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoCreate(4096UL, out _fsCtrlRingVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            _fsCtrlRingVmo,
+            FsCtrlRingBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L ||
+            SipAbi.VmoGrant(_fsCtrlRingVmo, ringRights, out fsCtrlGrant) != 0L || SipAbi.VmoCreate(
+            4096UL,
+            out _fsDirRingVmo
+        ) != 0L ||
+            SipAbi.VmoMap(0UL, _fsDirRingVmo, FsDirRingBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L ||
+            SipAbi.ChannelCreate(_fsDirRingVmo, 16UL, out _fsDirSupEp, out childFsDirEp) != 0L || SipAbi.VmoGrant(
+            _fsDirRingVmo,
+            ringRights,
+            out fsDirGrant
+        ) != 0L {
+            if childFsDirEp != 0UL {
+                let _ = SipAbi.CapRevoke(childFsDirEp, 0UL)
+            }
+            TeardownFsResources()
+            return false
+        }
+
+        SipAbi.MemZero(FsCtrlRingBase, 4096UL)
+        SipServiceProtocol.InitSessionRing(FsDirRingBase, 1U)
+
+        _fsLaunchTag = 0x3B020001UL
+        if !Ring3PeChildLauncher.LaunchPeChildAtBase(
+            fsImgVmo,
+            fsImgBytes,
+            0UL,
+            _faultEp,
+            _fsLaunchTag,
+            FsRelocatedBase,
+            TrackedHandlesBase + 0x100UL,
+            out _fsTrackedCount,
+            out _fsTask,
+            out _fsThread,
+            out _fsCtrlEp,
+            out _fsBootRingVmo
+        ) {
+            let _ = SipAbi.CapRevoke(childFsDirEp, 0UL)
+            TeardownFsResources()
+            return false
+        }
+
+        if !SipServiceProtocol.SendHandleBlocking(_fsCtrlEp, fsCtrlGrant) || !SipServiceProtocol.SendHandleBlocking(
+            _fsCtrlEp,
+            childFsDirEp
+        ) ||
+            !SipServiceProtocol.SendHandleBlocking(_fsCtrlEp, fsDirGrant) {
+            TeardownFsResources()
+            return false
+        }
+
+        while true {
+            let _ = DrainDirectoryEndpoint(_fsDirSupEp, FsDirRingBase)
+            SipAbi.MemoryFence()
+            if SipAbi.ReadU64(FsCtrlRingBase + 0x00UL) == SipServiceProtocol.SessionRingMagic && SipAbi.ReadU64(
+                FsCtrlRingBase + 0x20UL
+            ) == 1UL {
+                _fsHealthy = 1U
+                return true
+            }
+            if SipAbi.ReadU64(FsCtrlRingBase + 0x20UL) > 1UL {
+                TeardownFsResources()
+                return false
+            }
+
+            SipAbi.WriteU64(WaitSetBase + 0x00UL, _faultEp)
+            SipAbi.WriteU64(WaitSetBase + 0x08UL, _fsDirSupEp)
+            SipAbi.WriteU64(WaitSetBase + 0x10UL, _fsCtrlEp)
+            SipAbi.MemoryFence()
+            var waitIdx uint64 = 0UL
+            let wSt = SipAbi.WaitSetWait(_waitSetVmo, 0UL, 3UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+            if wSt == -10L {
+                TeardownFsResources()
+                return false
+            }
+            if wSt != 0L {
+                TeardownFsResources()
+                return false
+            }
+            let _ = DrainFaultsAndRespawn()
+        }
+    }
+
+    /// Drains all unread FaultRecords from FaultRingBase and automatically respawns NVME.EXE if its launch tag faulted.
+    /// @returns True when at least one fault record was processed.
+    private func DrainFaultsAndRespawn() bool {
+        var processed = false
+        while true {
+            let readSeq = SipAbi.ReadU32(FaultRingBase + 0x04UL)
+            let writeSeq = SipAbi.ReadU32(FaultRingBase + 0x00UL)
+            if readSeq == writeSeq {
+                break
+            }
+            SipAbi.MemoryFence()
+            let rawMask = SipAbi.ReadU32(FaultRingBase + 0x08UL)
+            let capMask = if rawMask != 0U {
+                uint64(rawMask)
+            } else {
+                15UL
+            }
+            let faultSlot = FaultRingBase + 0x40UL + ((uint64(readSeq) & capMask) * 48UL)
+            let faultingTag = SipAbi.ReadU64(faultSlot + 0x00UL)
+            SipAbi.MemoryFence()
+            SipAbi.WriteU32(FaultRingBase + 0x04UL, readSeq + 1U)
+            processed = true
+
+            if faultingTag == _nvmeLaunchTag {
+                _nvmeHealthy = 0U
+                TeardownNvmeResources()
+                _nvmeRestartCount = _nvmeRestartCount + 1U
+                let _ = StartNvmeService()
+            }
+        }
+        return processed
+    }
+
+    /// Drains all pending SUP.DIR requests from one client directory endpoint and brokers connections or lists services.
+    /// @param dirEp Supervisor-side directory channel endpoint handle.
+    /// @param dirRingVaddr Mapped 4 KiB directory session ring virtual base address.
+    /// @returns True when at least one request was processed.
+    private func DrainDirectoryEndpoint(dirEp uint64, dirRingVaddr uint64) bool {
+        var processed = false
+        var opCode uint32 = 0U
+        var flags uint32 = 0U
+        var reqId uint64 = 0UL
+        var arg0 uint64 = 0UL
+        var arg1 uint64 = 0UL
+        var arg2 uint64 = 0UL
+        var arg3 uint64 = 0UL
+        var name0 uint64 = 0UL
+        var name1 uint64 = 0UL
+
+        while SipServiceProtocol.TryPopRequest(
+            dirRingVaddr,
+            out opCode,
+            out flags,
+            out reqId,
+            out arg0,
+            out arg1,
+            out arg2,
+            out arg3,
+            out name0,
+            out name1
+        ) {
+            processed = true
+            if opCode == SipServiceProtocol.DirOpConnect {
+                let st = BrokerClientConnection(dirEp, arg0)
+                let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, dirRingVaddr, st, reqId, 0UL, 0UL, 0UL, 0UL)
+            } else if opCode == SipServiceProtocol.DirOpListServices {
+                var count uint64 = 0UL
+                let st = HandleListServices(dirEp, out count)
+                let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, dirRingVaddr, st, reqId, count, 0UL, 0UL, 0UL)
+            } else {
+                let _ = SipServiceProtocol.PushResponseAndSignal(
+                    dirEp,
+                    dirRingVaddr,
+                    SipServiceProtocol.RpcErrInvalid,
+                    reqId,
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL
+                )
+            }
+        }
+        return processed
+    }
+
+    /// Linearly forwards a client's newly created server endpoint and ring VMO grant to the requested registered service without retaining any handles in Supervisor.
+    /// @param callerDirEp Calling client's directory endpoint handle.
+    /// @param targetServiceTag 8-byte ASCII service tag (BLK.NVME or FS.ROOT).
+    /// @returns RpcOk when the target service accepted the client session, or an explicit negative RPC error code.
+    private func BrokerClientConnection(callerDirEp uint64, targetServiceTag uint64) int32 {
+        var serverEp uint64 = 0UL
+        var serverRingGrant uint64 = 0UL
+        if !SipServiceProtocol.RecvHandleBlocking(callerDirEp, out serverEp) || !SipServiceProtocol.RecvHandleBlocking(
+            callerDirEp,
+            out serverRingGrant
+        ) {
+            if serverEp != 0UL {
+                let _ = SipAbi.CapRevoke(serverEp, 0UL)
+            }
+            if serverRingGrant != 0UL {
+                let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+            }
+            return SipServiceProtocol.RpcErrInvalid
+        }
+
+        if targetServiceTag == SipServiceProtocol.ServiceTagBlockNvme {
+            if _nvmeHealthy == 0U || _nvmeCtrlEp == 0UL {
+                let _ = SipAbi.CapRevoke(serverEp, 0UL)
+                let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+                return SipServiceProtocol.RpcErrPeerClosed
+            }
+            if !SipServiceProtocol.SendHandleBlocking(_nvmeCtrlEp, serverEp) || !SipServiceProtocol.SendHandleBlocking(
+                _nvmeCtrlEp,
+                serverRingGrant
+            ) {
+                return SipServiceProtocol.RpcErrPeerClosed
+            }
+            var r0 uint64 = 0UL
+            var r1 uint64 = 0UL
+            var r2 uint64 = 0UL
+            var r3 uint64 = 0UL
+            let st = SipServiceProtocol.CallSessionBlocking(
+                _nvmeCtrlEp,
+                NvmeCtrlRingBase,
+                SipServiceProtocol.CtrlOpAcceptClient,
+                0U,
+                AllocCtrlReqId(),
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            )
+            if st == SipServiceProtocol.RpcOk {
+                _nvmeSessions = _nvmeSessions + 1U
+            }
+            return st
+        }
+
+        if targetServiceTag == SipServiceProtocol.ServiceTagFsRoot {
+            if _fsHealthy == 0U || _fsCtrlEp == 0UL {
+                let _ = SipAbi.CapRevoke(serverEp, 0UL)
+                let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+                return SipServiceProtocol.RpcErrPeerClosed
+            }
+            if !SipServiceProtocol.SendHandleBlocking(_fsCtrlEp, serverEp) || !SipServiceProtocol.SendHandleBlocking(
+                _fsCtrlEp,
+                serverRingGrant
+            ) {
+                return SipServiceProtocol.RpcErrPeerClosed
+            }
+            var r0 uint64 = 0UL
+            var r1 uint64 = 0UL
+            var r2 uint64 = 0UL
+            var r3 uint64 = 0UL
+            let st = SipServiceProtocol.CallSessionBlocking(
+                _fsCtrlEp,
+                FsCtrlRingBase,
+                SipServiceProtocol.CtrlOpAcceptClient,
+                0U,
+                AllocCtrlReqId(),
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            )
+            if st == SipServiceProtocol.RpcOk {
+                _fsSessions = _fsSessions + 1U
+            }
+            return st
+        }
+
+        let _ = SipAbi.CapRevoke(serverEp, 0UL)
+        let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+        return SipServiceProtocol.RpcErrNotFound
+    }
+
+    /// Writes 32-byte registered service descriptors for BLK.NVME and FS.ROOT into a caller-transferred output VMO grant.
+    /// @param callerDirEp Calling client's directory endpoint handle.
+    /// @param outCount Receives the number of 32-byte service records written.
+    /// @returns RpcOk on success, or an explicit negative RPC error code.
+    private func HandleListServices(callerDirEp uint64, out outCount uint64) int32 {
+        outCount = 0UL
+        var outVmoGrant uint64 = 0UL
+        if !SipServiceProtocol.RecvHandleBlocking(callerDirEp, out outVmoGrant) {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, outVmoGrant, DirListScratchBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(outVmoGrant, 1UL)
+            return SipServiceProtocol.RpcErrDenied
+        }
+
+        SipAbi.MemZero(DirListScratchBase, 128UL)
+        SipAbi.WriteU64(DirListScratchBase + 0x00UL, SipServiceProtocol.ServiceTagBlockNvme)
+        SipAbi.WriteU64(DirListScratchBase + 0x08UL, _nvmeLaunchTag)
+        SipAbi.WriteU32(DirListScratchBase + 0x10UL, _nvmeRestartCount)
+        SipAbi.WriteU32(DirListScratchBase + 0x14UL, _nvmeSessions)
+        SipAbi.WriteU32(DirListScratchBase + 0x18UL, _nvmeHealthy)
+
+        SipAbi.WriteU64(DirListScratchBase + 0x20UL, SipServiceProtocol.ServiceTagFsRoot)
+        SipAbi.WriteU64(DirListScratchBase + 0x28UL, _fsLaunchTag)
+        SipAbi.WriteU32(DirListScratchBase + 0x30UL, 0U)
+        SipAbi.WriteU32(DirListScratchBase + 0x34UL, _fsSessions)
+        SipAbi.WriteU32(DirListScratchBase + 0x38UL, _fsHealthy)
+        SipAbi.MemoryFence()
+
+        let _ = SipAbi.VmoUnmap(0UL, outVmoGrant, DirListScratchBase, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(outVmoGrant, 1UL)
+        outCount = 2UL
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Revokes the active NVMe DeviceCap lease and closes all NVME.EXE task, thread, channel, and tracked section VMO handles.
+    private func TeardownNvmeResources() void {
+        _nvmeHealthy = 0U
+        if _nvmeRootDevCap != 0UL {
+            let _ = SipAbi.CapRevoke(_nvmeRootDevCap, 0UL)
+        }
+        if _nvmeThread != 0UL {
+            let _ = SipAbi.CapRevoke(_nvmeThread, 0UL)
+            _nvmeThread = 0UL
+        }
+        if _nvmeTask != 0UL {
+            let _ = SipAbi.CapRevoke(_nvmeTask, 0UL)
+            _nvmeTask = 0UL
+        }
+        if _nvmeCtrlEp != 0UL {
+            let _ = SipAbi.CapRevoke(_nvmeCtrlEp, 0UL)
+            _nvmeCtrlEp = 0UL
+        }
+        if _nvmeBootRingVmo != 0UL {
+            let _ = SipAbi.CapRevoke(_nvmeBootRingVmo, 1UL)
+            _nvmeBootRingVmo = 0UL
+        }
+        if _nvmeCtrlRingVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, _nvmeCtrlRingVmo, NvmeCtrlRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(_nvmeCtrlRingVmo, 1UL)
+            _nvmeCtrlRingVmo = 0UL
+        }
+        if _nvmeTrackedCount > 0UL {
+            Ring3PeChildLauncher.CleanupTrackedVmos(TrackedHandlesBase + 0x000UL, _nvmeTrackedCount)
+            _nvmeTrackedCount = 0UL
+        }
+    }
+
+    /// Closes all FS.EXE task, thread, control/directory channel, and tracked section VMO handles.
+    private func TeardownFsResources() void {
+        _fsHealthy = 0U
+        if _fsThread != 0UL {
+            let _ = SipAbi.CapRevoke(_fsThread, 0UL)
+            _fsThread = 0UL
+        }
+        if _fsTask != 0UL {
+            let _ = SipAbi.CapRevoke(_fsTask, 0UL)
+            _fsTask = 0UL
+        }
+        if _fsCtrlEp != 0UL {
+            let _ = SipAbi.CapRevoke(_fsCtrlEp, 0UL)
+            _fsCtrlEp = 0UL
+        }
+        if _fsBootRingVmo != 0UL {
+            let _ = SipAbi.CapRevoke(_fsBootRingVmo, 1UL)
+            _fsBootRingVmo = 0UL
+        }
+        if _fsCtrlRingVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, _fsCtrlRingVmo, FsCtrlRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(_fsCtrlRingVmo, 1UL)
+            _fsCtrlRingVmo = 0UL
+        }
+        if _fsDirSupEp != 0UL {
+            let _ = SipAbi.CapRevoke(_fsDirSupEp, 0UL)
+            _fsDirSupEp = 0UL
+        }
+        if _fsDirRingVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, _fsDirRingVmo, FsDirRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(_fsDirRingVmo, 1UL)
+            _fsDirRingVmo = 0UL
+        }
+        if _fsTrackedCount > 0UL {
+            Ring3PeChildLauncher.CleanupTrackedVmos(TrackedHandlesBase + 0x100UL, _fsTrackedCount)
+            _fsTrackedCount = 0UL
+        }
+    }
+
+    /// Reaps SHELL.EXE task, thread, channel, result VMO, and tracked PE section VMOs cleanly.
+    /// @param shellTask Shell task capability handle, or 0.
+    /// @param shellThread Shell thread capability handle, or 0.
+    /// @param shellBootEp Shell bootstrap channel endpoint, or 0.
+    /// @param shellBootRingVmo Shell bootstrap ring VMO, or 0.
+    /// @param shellTracked Count of tracked PE section VMOs at TrackedHandlesBase + 0x200.
+    /// @param supDirEp Supervisor-side directory endpoint for Shell, or 0.
+    /// @param childDirEp Unsent child-side directory endpoint for Shell, or 0.
+    /// @param dirRingVmo Directory ring VMO for Shell, or 0.
+    /// @param resVmo Shell result VMO, or 0.
+    private func CleanupShellResources(
+        shellTask uint64,
+        shellThread uint64,
+        shellBootEp uint64,
+        shellBootRingVmo uint64,
+        shellTracked uint64,
+        supDirEp uint64,
+        childDirEp uint64,
+        dirRingVmo uint64,
+        resVmo uint64
+    ) void {
+        if shellThread != 0UL {
+            let _ = SipAbi.CapRevoke(shellThread, 0UL)
+        }
+        if shellTask != 0UL {
+            let _ = SipAbi.CapRevoke(shellTask, 0UL)
+        }
+        if shellBootEp != 0UL {
+            let _ = SipAbi.CapRevoke(shellBootEp, 0UL)
+        }
+        if shellBootRingVmo != 0UL {
+            let _ = SipAbi.CapRevoke(shellBootRingVmo, 1UL)
+        }
+        if shellTracked > 0UL {
+            Ring3PeChildLauncher.CleanupTrackedVmos(TrackedHandlesBase + 0x200UL, shellTracked)
+        }
+        if supDirEp != 0UL {
+            let _ = SipAbi.CapRevoke(supDirEp, 0UL)
+        }
+        if childDirEp != 0UL {
+            let _ = SipAbi.CapRevoke(childDirEp, 0UL)
+        }
+        if dirRingVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, dirRingVmo, ShellDirRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(dirRingVmo, 1UL)
+        }
+        if resVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, resVmo, ShellResultBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(resVmo, 1UL)
+        }
+    }
+
+    /// Allocates the next monotonic control-RPC correlation identifier.
+    /// @returns Non-zero 64-bit request identifier.
+    private func AllocCtrlReqId() uint64 {
+        let id = _nextCtrlReqId
+        _nextCtrlReqId = _nextCtrlReqId + 1UL
+        return id
+    }
+}

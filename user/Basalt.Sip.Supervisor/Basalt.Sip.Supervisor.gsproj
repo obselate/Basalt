@@ -14,6 +14,8 @@
     <GsharpRunSourceGenerators>false</GsharpRunSourceGenerators>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="..\Interop\Basalt.Sip.Heap\Basalt.Sip.Heap.csproj" />
     <Compile Include="..\Common\SipAbi.gs" Link="SipAbi.gs" />
+    <Compile Include="..\Common\SipServiceProtocol.gs" Link="SipServiceProtocol.gs" />
   </ItemGroup>
 </Project>

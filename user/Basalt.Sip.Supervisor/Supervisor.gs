@@ -410,7 +410,7 @@ public shared class SupervisorProgram {
     /// @param resultVaddr Result VMO virtual base address.
     private func RunBootSelfCheck(bootInfoVaddr uint64, tscHz uint64, seed uint64, resultVaddr uint64) void {
         let verifiedImages = VerifyBootImageInventory(bootInfoVaddr)
-        if verifiedImages < 10UL {
+        if verifiedImages < 12UL {
             SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1100UL)
             SipAbi.MemoryFence()
             return
@@ -602,8 +602,30 @@ public shared class SupervisorProgram {
             return
         }
 
+        var svcBusOk uint64 = 0UL
+        var fsPersistedOk uint64 = 0UL
+        var shellPipesOk uint64 = 0UL
+        if !ServiceBus.BootAndVerifyWave3BStack(
+            bootInfoVaddr,
+            seed,
+            out svcBusOk,
+            out fsPersistedOk,
+            out shellPipesOk
+        ) {
+            SipAbi.WriteU64(resultVaddr + 0x40UL, gopOk)
+            SipAbi.WriteU64(resultVaddr + 0x48UL, gpuOk)
+            SipAbi.WriteU64(resultVaddr + 0x60UL, wave3aOk)
+            SipAbi.WriteU64(resultVaddr + 0x68UL, svcBusOk)
+            SipAbi.WriteU64(resultVaddr + 0x70UL, fsPersistedOk)
+            SipAbi.WriteU64(resultVaddr + 0x78UL, shellPipesOk)
+            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD110DUL)
+            SipAbi.MemoryFence()
+            return
+        }
+
         let serviceEp = SipAbi.ReadU64(resultVaddr + 0x50UL)
         if serviceEp == 0UL {
+            ServiceBus.ShutdownAllServices()
             SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD110BUL)
             SipAbi.MemoryFence()
             return
@@ -618,6 +640,9 @@ public shared class SupervisorProgram {
         SipAbi.WriteU64(resultVaddr + 0x40UL, gopOk)
         SipAbi.WriteU64(resultVaddr + 0x48UL, gpuOk)
         SipAbi.WriteU64(resultVaddr + 0x60UL, wave3aOk)
+        SipAbi.WriteU64(resultVaddr + 0x68UL, svcBusOk)
+        SipAbi.WriteU64(resultVaddr + 0x70UL, fsPersistedOk)
+        SipAbi.WriteU64(resultVaddr + 0x78UL, shellPipesOk)
         SipAbi.MemoryFence()
         SipAbi.WriteU64(resultVaddr + 0x00UL, 1UL)
         SipAbi.MemoryFence()
@@ -627,6 +652,7 @@ public shared class SupervisorProgram {
             var svcIdx uint64 = 0UL
             let wSt = SipAbi.WaitSetWait(0UL, serviceEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out svcIdx)
             if wSt != 0L {
+                ServiceBus.ShutdownAllServices()
                 SipAbi.WriteU64(resultVaddr + 0x38UL, 0xDEAD57C1UL)
                 SipAbi.MemoryFence()
                 return
@@ -635,6 +661,7 @@ public shared class SupervisorProgram {
             SipAbi.WriteU64(resultVaddr + 0x38UL, 0x53564341434B0000UL + wakeLoops)
             SipAbi.MemoryFence()
         }
+        ServiceBus.ShutdownAllServices()
     }
 
     /// Launches WAVE3A.EXE relocated at 0x0000_0002_4000_0000, transfers result, BootInfo, and GOP handles, waits for completion, and reclaims all child resources.
@@ -1157,7 +1184,7 @@ public shared class SupervisorProgram {
     /// @param outBar0Size Receives the page-rounded byte length of BAR0.
     /// @param outMsixVectors Receives the hardware MSI-X vector count.
     /// @returns True when a valid NVMe controller descriptor was found.
-    private func FindNvmeBootDevice(
+    public func FindNvmeBootDevice(
         bootInfoVaddr uint64,
         out outRootDevCap uint64,
         out outBar0Size uint64,
@@ -1197,7 +1224,7 @@ public shared class SupervisorProgram {
     /// @param outImageVmo Receives the read-only image VMO handle.
     /// @param outByteLen Receives the exact byte length of the staged binary.
     /// @returns True when a matching image descriptor was found.
-    private func FindBootImage(
+    public func FindBootImage(
         bootInfoVaddr uint64,
         nameTag uint64,
         out outImageVmo uint64,

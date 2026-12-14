@@ -1,0 +1,477 @@
+package Basalt.Sip.Shell
+
+import Basalt.Sip.Common
+import Basalt.Sip.Heap
+import System.Runtime.InteropServices
+
+/// Ring-3 G# structured capability-piping shell verifying service discovery, BasaltFS v1 VMO pipelines, RO attenuation, and live NVMe respawn persistence.
+public shared class ShellProgram {
+    /// Virtual base address for the 4 KiB Supervisor directory ring.
+    private const DirRingBase uint64 = 0x0000008004000000UL
+
+    /// Virtual base address for the 4 KiB shell verification result VMO.
+    private const ResultBase uint64 = 0x0000008004010000UL
+
+    /// Virtual base address for the client-owned 4 KiB FS.ROOT session ring.
+    private const FsRingBase uint64 = 0x0000008004020000UL
+
+    /// Virtual base address for the temporary client-owned 4 KiB BLK.NVME session ring.
+    private const BlkRingBase uint64 = 0x0000008004030000UL
+
+    /// Virtual base address for temporary VMO scratch mappings up to 64 KiB.
+    private const ScratchBase uint64 = 0x0000008004100000UL
+
+    /// Inline 8-byte ASCII name for directory "cfg".
+    private const DirNameCfg0 uint64 = 0x0000000000676663UL
+
+    /// Inline 8-byte ASCII chunk 0 for file "manifest.bin".
+    private const FileManifest0 uint64 = 0x74736566696E616DUL
+
+    /// Inline 8-byte ASCII chunk 1 for file "manifest.bin".
+    private const FileManifest1 uint64 = 0x000000006E69622EUL
+
+    /// Inline 8-byte ASCII chunk 0 for file "abi.bin".
+    private const FileAbi0 uint64 = 0x006E69622E696261UL
+
+    /// Primary SIP entry point invoked by SipStart with the Supervisor bootstrap channel handle in slot 0.
+    /// @param childBootEp Packed bootstrap channel endpoint handle connected to Supervisor.
+    /// @param reserved Unused secondary entry argument.
+    @UnmanagedCallersOnly(EntryPoint: "SipMain")
+    public func Main(childBootEp uint64, reserved uint64) void {
+        let _ = reserved
+        var dirEp uint64 = 0UL
+        var dirRingVmo uint64 = 0UL
+        var resVmo uint64 = 0UL
+        if !SipServiceProtocol.RecvHandleBlocking(childBootEp, out dirEp) || !SipServiceProtocol.RecvHandleBlocking(
+            childBootEp,
+            out dirRingVmo
+        ) ||
+            !SipServiceProtocol.RecvHandleBlocking(childBootEp, out resVmo) {
+            return
+        }
+
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, dirRingVmo, DirRingBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L ||
+            SipAbi.VmoMap(0UL, resVmo, ResultBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L {
+            CleanupBootstrap(dirEp, dirRingVmo, resVmo, 0UL, 0UL)
+            return
+        }
+
+        let seed = SipAbi.ReadU64(ResultBase + 0x08UL)
+        var fsEp uint64 = 0UL
+        var fsRingVmo uint64 = 0UL
+        if !ConnectService(
+            dirEp,
+            DirRingBase,
+            SipServiceProtocol.ServiceTagFsRoot,
+            FsRingBase,
+            1UL,
+            out fsEp,
+            out fsRingVmo
+        ) {
+            WriteResultAndCleanup(0xDEAD4001UL, 0UL, 0UL, 0UL, dirEp, dirRingVmo, resVmo, fsEp, fsRingVmo)
+            return
+        }
+
+        let ctx = ShellContext(dirEp, DirRingBase, fsEp, FsRingBase, ScratchBase)
+        ctx.NextReqId = 2UL
+
+        let status = ExecuteVerificationPipelines(ctx, seed)
+        let roDenials = ctx.RoWriteDenialsVerified
+        let filesVerified = ctx.FilesVerified
+        SipHeap.Release(ctx)
+
+        let svcBusOk = if status == 1UL {
+            1UL
+        } else {
+            0UL
+        }
+        WriteResultAndCleanup(status, svcBusOk, filesVerified, roDenials, dirEp, dirRingVmo, resVmo, fsEp, fsRingVmo)
+    }
+
+    /// Executes all four structured G# capability pipelines including live NVMe crash injection, respawn detection, and persisted remount verification.
+    /// @param ctx Active shell execution context.
+    /// @param seed Deterministic 64-bit boot seed.
+    /// @returns 1UL when all pipelines pass, or a diagnostic 0xDEAD4xxx code on failure.
+    private func ExecuteVerificationPipelines(ctx ShellContext, seed uint64) uint64 {
+        let outBuf = [32]ShellObject{}
+        var outCount int32 = 0
+
+        let p1 = [2]IShellStage{}
+        let s1a = SvcListStage()
+        let s1b = WhereHealthyServiceStage()
+        p1[0] = s1a
+        p1[1] = s1b
+        let p1Ok = ShellPipeline.RunChain(ctx, p1, 2, outBuf, out outCount)
+        SipHeap.Release(s1a)
+        SipHeap.Release(s1b)
+        SipHeap.Release(p1)
+        if !p1Ok || !VerifyServicesPresent(outBuf, outCount, 0U) {
+            ShellPipeline.ReleaseItems(outBuf, outCount)
+            SipHeap.Release(outBuf)
+            return 0xDEAD4010UL
+        }
+        ShellPipeline.ReleaseItems(outBuf, outCount)
+
+        let pMkdir = [1]IShellStage{}
+        let sMkdir = FsMkdirStage(1U, DirNameCfg0, 0UL)
+        pMkdir[0] = sMkdir
+        let mkdirOk = ShellPipeline.RunChain(ctx, pMkdir, 1, outBuf, out outCount)
+        SipHeap.Release(sMkdir)
+        SipHeap.Release(pMkdir)
+        var cfgInodeId uint32 = 0U
+        if mkdirOk && outCount == 1 {
+            let dirObj = outBuf[0]
+            if dirObj is FileEntryObject {
+                cfgInodeId = dirObj.InodeId
+            }
+        }
+        ShellPipeline.ReleaseItems(outBuf, outCount)
+        if cfgInodeId == 0U {
+            SipHeap.Release(outBuf)
+            return 0xDEAD4011UL
+        }
+
+        let pW1 = [2]IShellStage{}
+        let sEmit1 = VmoEmitStage(12288UL, seed ^ 0x11111111UL)
+        let sWr1 = FsWriteVmoStage(cfgInodeId, FileManifest0, FileManifest1)
+        pW1[0] = sEmit1
+        pW1[1] = sWr1
+        let w1Ok = ShellPipeline.RunChain(ctx, pW1, 2, outBuf, out outCount)
+        SipHeap.Release(sEmit1)
+        SipHeap.Release(sWr1)
+        SipHeap.Release(pW1)
+        ShellPipeline.ReleaseItems(outBuf, outCount)
+        if !w1Ok || outCount != 1 {
+            SipHeap.Release(outBuf)
+            return 0xDEAD4012UL
+        }
+
+        let pW2 = [2]IShellStage{}
+        let sEmit2 = VmoEmitStage(6144UL, seed ^ 0x22222222UL)
+        let sWr2 = FsWriteVmoStage(cfgInodeId, FileAbi0, 0UL)
+        pW2[0] = sEmit2
+        pW2[1] = sWr2
+        let w2Ok = ShellPipeline.RunChain(ctx, pW2, 2, outBuf, out outCount)
+        SipHeap.Release(sEmit2)
+        SipHeap.Release(sWr2)
+        SipHeap.Release(pW2)
+        ShellPipeline.ReleaseItems(outBuf, outCount)
+        if !w2Ok || outCount != 1 {
+            SipHeap.Release(outBuf)
+            return 0xDEAD4013UL
+        }
+
+        let pReadFiltered = [4]IShellStage{}
+        let sLs1 = FsLsStage(cfgInodeId)
+        let sMin = WhereFileMinBytesStage(8192UL)
+        let sOpen1 = FsOpenRoStage()
+        let sVer1 = VmoVerifyRoStage()
+        pReadFiltered[0] = sLs1
+        pReadFiltered[1] = sMin
+        pReadFiltered[2] = sOpen1
+        pReadFiltered[3] = sVer1
+        let read1Ok = ShellPipeline.RunChain(ctx, pReadFiltered, 4, outBuf, out outCount)
+        SipHeap.Release(sLs1)
+        SipHeap.Release(sMin)
+        SipHeap.Release(sOpen1)
+        SipHeap.Release(sVer1)
+        SipHeap.Release(pReadFiltered)
+        if !read1Ok || ctx.FilesVerified != 1UL || ctx.RoWriteDenialsVerified != 1UL {
+            SipHeap.Release(outBuf)
+            return 0xDEAD4014UL
+        }
+
+        var blkEp uint64 = 0UL
+        var blkRingVmo uint64 = 0UL
+        if !ConnectService(
+            ctx.DirEp,
+            ctx.DirRingVaddr,
+            SipServiceProtocol.ServiceTagBlockNvme,
+            BlkRingBase,
+            ctx.AllocReqId(),
+            out blkEp,
+            out blkRingVmo
+        ) {
+            SipHeap.Release(outBuf)
+            return 0xDEAD4015UL
+        }
+
+        var cr0 uint64 = 0UL
+        var cr1 uint64 = 0UL
+        var cr2 uint64 = 0UL
+        var cr3 uint64 = 0UL
+        let crashSt = SipServiceProtocol.CallSessionBlocking(
+            blkEp,
+            BlkRingBase,
+            SipServiceProtocol.BlkOpInjectCrashForTest,
+            0U,
+            ctx.AllocReqId(),
+            SipServiceProtocol.CrashInjectMagic,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out cr0,
+            out cr1,
+            out cr2,
+            out cr3
+        )
+        let _ = SipAbi.CapRevoke(blkEp, 0UL)
+        let _ = SipAbi.VmoUnmap(0UL, blkRingVmo, BlkRingBase, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(blkRingVmo, 1UL)
+        if crashSt != SipServiceProtocol.RpcErrPeerClosed {
+            SipHeap.Release(outBuf)
+            return 0xDEAD4016UL
+        }
+
+        var respawned = false
+        var poll int32 = 0
+        while poll < 128 {
+            let pCheck = [2]IShellStage{}
+            let sC1 = SvcListStage()
+            let sC2 = WhereHealthyServiceStage()
+            pCheck[0] = sC1
+            pCheck[1] = sC2
+            let chkOk = ShellPipeline.RunChain(ctx, pCheck, 2, outBuf, out outCount)
+            SipHeap.Release(sC1)
+            SipHeap.Release(sC2)
+            SipHeap.Release(pCheck)
+            if chkOk && VerifyServicesPresent(outBuf, outCount, 1U) {
+                respawned = true
+                ShellPipeline.ReleaseItems(outBuf, outCount)
+                break
+            }
+            ShellPipeline.ReleaseItems(outBuf, outCount)
+            let _ = SipAbi.ThreadYield()
+            poll = poll + 1
+        }
+        if !respawned {
+            SipHeap.Release(outBuf)
+            return 0xDEAD4017UL
+        }
+
+        let remountSt = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpRemountFromDisk,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out cr0,
+            out cr1,
+            out cr2,
+            out cr3
+        )
+        if remountSt != SipServiceProtocol.RpcOk || cr3 < 3UL {
+            SipHeap.Release(outBuf)
+            return 0xDEAD4018UL
+        }
+
+        let pVerifyAll = [3]IShellStage{}
+        let sLs2 = FsLsStage(cfgInodeId)
+        let sOpen2 = FsOpenRoStage()
+        let sVer2 = VmoVerifyRoStage()
+        pVerifyAll[0] = sLs2
+        pVerifyAll[1] = sOpen2
+        pVerifyAll[2] = sVer2
+        let read2Ok = ShellPipeline.RunChain(ctx, pVerifyAll, 3, outBuf, out outCount)
+        SipHeap.Release(sLs2)
+        SipHeap.Release(sOpen2)
+        SipHeap.Release(sVer2)
+        SipHeap.Release(pVerifyAll)
+        SipHeap.Release(outBuf)
+
+        if !read2Ok || ctx.FilesVerified != 3UL || ctx.RoWriteDenialsVerified != 3UL {
+            return 0xDEAD4019UL
+        }
+        return 1UL
+    }
+
+    /// Checks that both BLK.NVME (with expected restart count) and FS.ROOT are present and healthy in <paramref name="items"/>.
+    /// @param items Typed objects emitted by SvcListStage and WhereHealthyServiceStage.
+    /// @param count Count of objects in <paramref name="items"/>.
+    /// @param expectedNvmeRestarts Expected RestartCount on BLK.NVME.
+    /// @returns True when both services match.
+    private func VerifyServicesPresent(items[]ShellObject, count int32, expectedNvmeRestarts uint32) bool {
+        var foundNvme = false
+        var foundFs = false
+        var i int32 = 0
+        while i < count {
+            let item = items[i]
+            if item is ServiceRecordObject {
+                if item.ServiceTag == SipServiceProtocol.ServiceTagBlockNvme &&
+                    item.IsHealthy &&
+                    item.RestartCount == expectedNvmeRestarts {
+                    foundNvme = true
+                }
+                if item.ServiceTag == SipServiceProtocol.ServiceTagFsRoot && item.IsHealthy {
+                    foundFs = true
+                }
+            }
+            i = i + 1
+        }
+        return foundNvme && foundFs
+    }
+
+    /// Allocates a client-owned 4 KiB session ring VMO and requests a brokered peer-to-peer service channel from SUP.DIR.
+    /// @param dirEp Supervisor directory channel endpoint handle.
+    /// @param dirRingVaddr Mapped virtual base address of the directory ring.
+    /// @param serviceTag Target 8-byte ASCII service tag.
+    /// @param ringMapVaddr Virtual address in SHELL.EXE where the new session ring is mapped.
+    /// @param reqId Correlation identifier for DirOpConnect.
+    /// @param outClientEp Receives the connected client session endpoint handle.
+    /// @param outRingVmo Receives the client-owned root 4 KiB ring VMO handle.
+    /// @returns True when the brokered connection succeeded.
+    private func ConnectService(
+        dirEp uint64,
+        dirRingVaddr uint64,
+        serviceTag uint64,
+        ringMapVaddr uint64,
+        reqId uint64,
+        out outClientEp uint64,
+        out outRingVmo uint64
+    ) bool {
+        outClientEp = 0UL
+        outRingVmo = 0UL
+
+        var ringVmo uint64 = 0UL
+        var mapped uint64 = 0UL
+        var clientEp uint64 = 0UL
+        var serverEp uint64 = 0UL
+        var serverGrant uint64 = 0UL
+        let ringRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoCreate(4096UL, out ringVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            ringVmo,
+            ringMapVaddr,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L ||
+            SipAbi.ChannelCreate(ringVmo, 16UL, out clientEp, out serverEp) != 0L || SipAbi.VmoGrant(
+            ringVmo,
+            ringRights,
+            out serverGrant
+        ) != 0L {
+            if serverEp != 0UL {
+                let _ = SipAbi.CapRevoke(serverEp, 0UL)
+            }
+            if clientEp != 0UL {
+                let _ = SipAbi.CapRevoke(clientEp, 0UL)
+            }
+            if ringVmo != 0UL {
+                let _ = SipAbi.VmoUnmap(0UL, ringVmo, ringMapVaddr, 0UL, 4096UL)
+                let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            }
+            return false
+        }
+
+        SipServiceProtocol.InitSessionRing(ringMapVaddr, 1U)
+        if !SipServiceProtocol.SendHandleBlocking(dirEp, serverEp) || !SipServiceProtocol.SendHandleBlocking(
+            dirEp,
+            serverGrant
+        ) {
+            let _ = SipAbi.CapRevoke(clientEp, 0UL)
+            let _ = SipAbi.VmoUnmap(0UL, ringVmo, ringMapVaddr, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return false
+        }
+
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            dirEp,
+            dirRingVaddr,
+            SipServiceProtocol.DirOpConnect,
+            0U,
+            reqId,
+            serviceTag,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st != SipServiceProtocol.RpcOk {
+            let _ = SipAbi.CapRevoke(clientEp, 0UL)
+            let _ = SipAbi.VmoUnmap(0UL, ringVmo, ringMapVaddr, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return false
+        }
+
+        outClientEp = clientEp
+        outRingVmo = ringVmo
+        return true
+    }
+
+    /// Writes verification results into ResultBase and releases all client session and bootstrap handles cleanly.
+    /// @param status 1UL on success, or 0xDEAD4xxx diagnostic code.
+    /// @param svcBusOk 1UL when service bus checks passed.
+    /// @param filesVerified Total verified file payload reads.
+    /// @param roDenials Total verified read-only write-denial checks.
+    /// @param dirEp Supervisor directory endpoint handle.
+    /// @param dirRingVmo Derived directory ring VMO handle.
+    /// @param resVmo Derived shell result VMO handle.
+    /// @param fsEp Connected FS.ROOT client endpoint handle, or 0.
+    /// @param fsRingVmo Client-owned FS.ROOT ring VMO handle, or 0.
+    private func WriteResultAndCleanup(
+        status uint64,
+        svcBusOk uint64,
+        filesVerified uint64,
+        roDenials uint64,
+        dirEp uint64,
+        dirRingVmo uint64,
+        resVmo uint64,
+        fsEp uint64,
+        fsRingVmo uint64
+    ) void {
+        SipAbi.WriteU64(ResultBase + 0x10UL, svcBusOk)
+        SipAbi.WriteU64(ResultBase + 0x18UL, filesVerified)
+        SipAbi.WriteU64(ResultBase + 0x20UL, roDenials)
+        SipAbi.MemoryFence()
+        SipAbi.WriteU64(ResultBase + 0x00UL, status)
+        SipAbi.MemoryFence()
+        CleanupBootstrap(dirEp, dirRingVmo, resVmo, fsEp, fsRingVmo)
+    }
+
+    /// Unmaps and closes all client session and bootstrap handles before SHELL.EXE exits.
+    /// @param dirEp Supervisor directory endpoint handle.
+    /// @param dirRingVmo Derived directory ring VMO handle.
+    /// @param resVmo Derived shell result VMO handle.
+    /// @param fsEp Connected FS.ROOT client endpoint handle, or 0.
+    /// @param fsRingVmo Client-owned FS.ROOT ring VMO handle, or 0.
+    private func CleanupBootstrap(dirEp uint64, dirRingVmo uint64, resVmo uint64, fsEp uint64, fsRingVmo uint64) void {
+        if fsEp != 0UL {
+            let _ = SipAbi.CapRevoke(fsEp, 0UL)
+        }
+        if fsRingVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, fsRingVmo, FsRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(fsRingVmo, 1UL)
+        }
+        if dirRingVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, dirRingVmo, DirRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(dirRingVmo, 1UL)
+        }
+        if dirEp != 0UL {
+            let _ = SipAbi.CapRevoke(dirEp, 0UL)
+        }
+        if resVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, resVmo, ResultBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(resVmo, 1UL)
+        }
+    }
+}
