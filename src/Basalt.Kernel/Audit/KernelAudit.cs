@@ -489,10 +489,12 @@ namespace Basalt.Kernel.Audit
                         continue;
                     }
 
-                    if (vmo->FrameListPageCount == 0 ||
-                        vmo->FrameListPageCount > VmoStore.MaxFrameListPagesPerVmo ||
-                        vmo->PageCount == 0 ||
-                        vmo->PageCount > VmoStore.MaxPagesPerVmo)
+                    uint expectedListPages = vmo->PageCount <= VmoStore.MaxFrameListPagesPerVmo
+                        ? 0u
+                        : ((vmo->PageCount + 511u) >> 9);
+                    if (vmo->PageCount == 0 ||
+                        vmo->PageCount > VmoStore.MaxPagesPerVmo ||
+                        vmo->FrameListPageCount != expectedListPages)
                     {
                         report.HandleIntegrityViolations++;
                     }

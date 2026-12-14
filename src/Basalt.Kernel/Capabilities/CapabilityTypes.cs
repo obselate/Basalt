@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Basalt.Kernel.Capabilities
@@ -394,6 +395,7 @@ namespace Basalt.Kernel.Capabilities
         /// <param name="kind">4-bit object kind tag.</param>
         /// <param name="slotIndex">20-bit per-task handle table index.</param>
         /// <returns>The packed 64-bit capability handle.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static ulong Pack(uint generation, RightsMask rights, ObjectKind kind, uint slotIndex)
         {
             return ((ulong)generation << 32)
@@ -405,21 +407,25 @@ namespace Basalt.Kernel.Capabilities
         /// <summary>Extracts the 32-bit generation counter from a packed capability handle.</summary>
         /// <param name="handle">The packed 64-bit handle.</param>
         /// <returns>The encoded generation counter.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static uint GetGeneration(ulong handle) => (uint)(handle >> 32);
 
         /// <summary>Extracts the permission bitmask from a packed capability handle.</summary>
         /// <param name="handle">The packed 64-bit handle.</param>
         /// <returns>The encoded rights mask.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static RightsMask GetRights(ulong handle) => (RightsMask)(byte)((handle >> 24) & 0xFFUL);
 
         /// <summary>Extracts the object kind tag from a packed capability handle.</summary>
         /// <param name="handle">The packed 64-bit handle.</param>
         /// <returns>The encoded object kind.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static ObjectKind GetKind(ulong handle) => (ObjectKind)(byte)((handle >> 20) & 0xFUL);
 
         /// <summary>Extracts the 20-bit per-task slot index from a packed capability handle.</summary>
         /// <param name="handle">The packed 64-bit handle.</param>
         /// <returns>The zero-based slot index.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static uint GetSlotIndex(ulong handle) => (uint)(handle & 0xFFFFFUL);
     }
 }

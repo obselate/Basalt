@@ -344,18 +344,23 @@ public shared class PicoHostProgram {
         let _ = EnterGuest(GetAdvBadRspGuestAddr(), advRsp, TrapFrameVaddr)
 
         let _ = EnterGuest(GetBounceGuestAddr(), advRsp, TrapFrameVaddr)
+        let _ = EnterGuest(GetBounceGuestAddr(), advRsp, TrapFrameVaddr)
         let sampleBase = coordVaddr + 0x200UL
         var pass uint64 = 0UL
-        while pass < 7UL {
+        while pass < 100UL {
             let t0 = ReadTsc()
-            let _ = EnterGuest(GetBounceGuestAddr(), advRsp, TrapFrameVaddr)
+            var rep uint64 = 0UL
+            while rep < 16UL {
+                let _ = EnterGuest(GetBounceGuestAddr(), advRsp, TrapFrameVaddr)
+                rep = rep + 1UL
+            }
             let t1 = ReadTsc()
-            SipAbi.WriteU64(sampleBase + (pass * 8UL), (t1 - t0) / 1000UL)
+            SipAbi.WriteU64(sampleBase + (pass * 8UL), (t1 - t0) / 16000UL)
             pass = pass + 1UL
         }
 
         var si uint64 = 1UL
-        while si < 7UL {
+        while si < 100UL {
             let key = SipAbi.ReadU64(sampleBase + (si * 8UL))
             var sj = si
             while sj > 0UL {
@@ -369,7 +374,9 @@ public shared class PicoHostProgram {
             SipAbi.WriteU64(sampleBase + (sj * 8UL), key)
             si = si + 1UL
         }
-        let avgCycles = SipAbi.ReadU64(sampleBase + 0x18UL)
+        let avgCycles = SipAbi.ReadU64(sampleBase + (50UL * 8UL))
+        let p99Cycles = SipAbi.ReadU64(sampleBase + (98UL * 8UL))
+        let p100Cycles = SipAbi.ReadU64(sampleBase + (99UL * 8UL))
 
         SipAbi.WriteU64(coordVaddr + 0x50UL, badRejected)
         SipAbi.WriteU64(
@@ -383,6 +390,8 @@ public shared class PicoHostProgram {
         SipAbi.WriteU64(coordVaddr + 0x60UL, AdvBadRspContained)
         SipAbi.WriteU64(coordVaddr + 0x68UL, 1000UL)
         SipAbi.WriteU64(coordVaddr + 0x70UL, avgCycles)
+        SipAbi.WriteU64(coordVaddr + 0x78UL, p99Cycles)
+        SipAbi.WriteU64(coordVaddr + 0x80UL, p100Cycles)
         SipAbi.WriteU64(coordVaddr + 0x20UL, 1UL)
         SipAbi.MemoryFence()
         if doneEp != 0UL {

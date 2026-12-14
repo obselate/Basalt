@@ -126,6 +126,21 @@ namespace Basalt.Kernel.Platform
             Interlocked.Increment(ref _invlpgCount);
         }
 
+        /// <summary>Zero-fills a 4 KiB page at simulated host virtual address <paramref name="virtAddr"/>.</summary>
+        /// <param name="virtAddr">Host virtual address of the 4 KiB page to clear.</param>
+        internal static void ZeroPage4K(ulong virtAddr)
+        {
+            new Span<byte>((void*)virtAddr, 4096).Clear();
+        }
+
+        /// <summary>Reports whether <paramref name="pml4Phys"/> is active in host tests (always true).</summary>
+        /// <param name="pml4Phys">Simulated physical address of a task or kernel PML4.</param>
+        /// <returns>True in host tests.</returns>
+        internal static bool IsActiveCr3(ulong pml4Phys)
+        {
+            return pml4Phys != 0UL;
+        }
+
         /// <summary>Records a global TLB flush event atomically.</summary>
         internal static void FlushTlbGlobal()
         {
@@ -406,6 +421,18 @@ namespace Basalt.Kernel.Platform
                 return false;
             }
             return true;
+        }
+
+        /// <summary>Records a simulated page-selective or domain-selective IOMMU IOTLB flush in host tests.</summary>
+        /// <param name="unitIndex">Simulated IOMMU unit index.</param>
+        /// <param name="domainId">Non-zero domain identifier.</param>
+        /// <param name="iova">Starting I/O virtual address.</param>
+        /// <param name="pageCount">Count of contiguous 4 KiB pages.</param>
+        /// <param name="wasPresent">True for unmap or update, false for initial mapping.</param>
+        /// <returns>True when hardware completion succeeded, or false when simulated failure is armed.</returns>
+        internal static bool IommuSyncIotlbRange(byte unitIndex, ushort domainId, ulong iova, uint pageCount, bool wasPresent)
+        {
+            return IommuSyncIotlb(unitIndex, domainId);
         }
 
         /// <summary>Records an IEC flush and writes a VT-d remappable MSI-X entry into the simulated BAR when in range.</summary>

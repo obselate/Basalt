@@ -2,6 +2,7 @@
 .text
 
 .extern BasaltTrapDispatch
+.extern BasaltSyscallFastDispatch
 .extern BasaltSyscallDispatch
 .extern __ImageBase
 
@@ -110,6 +111,17 @@ AsmInvlpg:
     invlpg [rcx]
     ret
 
+.global AsmZeroPage4K
+AsmZeroPage4K:
+    mov r8, rdi
+    mov rdi, rcx
+    xor eax, eax
+    mov ecx, 512
+    cld
+    rep stosq
+    mov rdi, r8
+    ret
+
 .global AsmSaveAndDisableIrqs
 AsmSaveAndDisableIrqs:
     pushfq
@@ -179,8 +191,8 @@ AsmVolatileWriteU64:
 
 .global AsmClflush
 AsmClflush:
-    clflush [rcx]
-    mfence
+    clflushopt [rcx]
+    sfence
     ret
 
 .global AsmEnableIrqsAndHaltOnce
@@ -447,6 +459,14 @@ AsmSyscallEntry:
     mov qword ptr [rsp + 0x68], r13
     mov qword ptr [rsp + 0x70], r14
     mov qword ptr [rsp + 0x78], r15
+    cld
+    mov rcx, rsp
+    mov rdx, qword ptr gs:[0x00]
+    sub rsp, 32
+    call BasaltSyscallFastDispatch
+    add rsp, 32
+    test eax, eax
+    jnz .Lsyscall_fast_return
     mov qword ptr [rsp + 0x80], 0
     mov qword ptr [rsp + 0x88], 0
     mov qword ptr [rsp + 0x90], 0
@@ -457,7 +477,6 @@ AsmSyscallEntry:
     movups xmmword ptr [rsp + 0xD0], xmm3
     movups xmmword ptr [rsp + 0xE0], xmm4
     movups xmmword ptr [rsp + 0xF0], xmm5
-    cld
     mov rcx, rsp
     sub rsp, 32
     call BasaltSyscallDispatch
@@ -491,6 +510,19 @@ AsmSyscallEntry:
     shr r9, 47
     test r9, r9
     jnz .Lsyscall_iret_return
+    xor r10d, r10d
+    mov rsp, qword ptr [rsp + 0x48]
+    swapgs
+    sysretq
+.Lsyscall_fast_return:
+    mov rax, qword ptr [rsp + 0x80]
+    mov rdx, qword ptr [rsp + 0x88]
+    mov r8,  qword ptr [rsp + 0x90]
+    mov rcx, qword ptr [rsp + 0x38]
+    mov r11, qword ptr [rsp + 0x40]
+    and r11, 0x00240CD5
+    or  r11, 0x00000202
+    xor r9d, r9d
     xor r10d, r10d
     mov rsp, qword ptr [rsp + 0x48]
     swapgs

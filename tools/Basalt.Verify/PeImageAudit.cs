@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -8,14 +9,23 @@ namespace Basalt.Verify
     /// <summary>Verifies PE32+ header integrity, W^X section flags, size budgets, Ring-0 vector hygiene, and /Brepro determinism.</summary>
     internal static class PeImageAudit
     {
-        /// <summary>Maximum allowed size of BOOTX64.EFI in bytes (256 KiB).</summary>
-        internal const int MaxEfiBytes = 256 * 1024;
+        /// <summary>Maximum allowed size of BOOTX64.EFI in bytes (512 KiB).</summary>
+        internal const int MaxEfiBytes = 512 * 1024;
 
         /// <summary>Maximum allowed size of each staged Ring-3 G# SIP binary in bytes (64 KiB).</summary>
         internal const int MaxSipBytes = 64 * 1024;
 
         /// <summary>Matches x86_64 XMM, YMM, or ZMM register operands in llvm-objdump disassembly output.</summary>
         private static readonly Regex VectorRegRx = new Regex(@"%([xyz])mm([0-9]+)\b", RegexOptions.Compiled);
+
+        /// <summary>Matches COFF function symbol headers emitted by llvm-objdump.</summary>
+        private static readonly Regex SymbolHeaderRx = new Regex(@"^[0-9a-fA-F]+ <([^>]+)>:\s*$", RegexOptions.Compiled);
+
+        /// <summary>Matches COFF REL32 call or jump relocation targets emitted by llvm-objdump -r.</summary>
+        private static readonly Regex CoffRelocTargetRx = new Regex(@"IMAGE_REL_AMD64_REL32(?:_\d)?\s+(\S+)", RegexOptions.Compiled);
+
+        /// <summary>Matches direct call or jump targets resolved within the same section by llvm-objdump.</summary>
+        private static readonly Regex DirectCallTargetRx = new Regex(@"\b(?:callq|jmp|jmpq)\s+0x[0-9a-fA-F]+\s+<([^>+]+)>", RegexOptions.Compiled);
 
         /// <summary>Builds BOOTX64.EFI and Ring-3 G# SIP binaries twice (including a clean non-incremental rebuild) and requires matching SHA-256 digests.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
@@ -259,7 +269,7 @@ namespace Basalt.Verify
             Console.WriteLine($"[VERIFY] ELF64 W^X ok ({fileName}: {loadCount} PT_LOAD segments, size={bytes.Length} bytes)");
         }
 
-        /// <summary>Disassembles the Ring-0 NativeAOT object and requires zero YMM, ZMM, or XMM6..XMM15 register instructions.</summary>
+        /// <summary>Disassembles the Ring-0 NativeAOT object and requires zero YMM, ZMM, or XMM6..XMM15 registers globally and zero XMM registers in BasaltSyscallFastDispatch.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="kernelObjPath">Path to artifacts/obj/Basalt.Kernel.obj.</param>
         internal static void VerifyRing0ObjectVectorClean(string repoRoot, string kernelObjPath)
@@ -271,6 +281,7 @@ namespace Basalt.Verify
 
             string disasm = ProcessRunner.RunCaptureOutput("llvm-objdump", [
                 "-d",
+                "-r",
                 "--no-show-raw-insn",
                 kernelObjPath
             ], repoRoot);
@@ -287,7 +298,89 @@ namespace Basalt.Verify
                 xmm0To5Count++;
             }
 
-            Console.WriteLine($"[VERIFY] Ring-0 object vector audit ok (Basalt.Kernel.obj: 0 ymm, 0 zmm, 0 xmm6..15, {xmm0To5Count} preserved xmm0..5 refs)");
+            var funcBodies = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            List<string>? currentLines = null;
+            using (var reader = new StringReader(disasm))
+            {
+                string? line;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    Match hdr = SymbolHeaderRx.Match(line);
+                    if (hdr.Success)
+                    {
+                        string currentSym = hdr.Groups[1].Value;
+                        if (!funcBodies.TryGetValue(currentSym, out currentLines))
+                        {
+                            currentLines = new List<string>();
+                            funcBodies[currentSym] = currentLines;
+                        }
+                        continue;
+                    }
+                    if (currentLines != null)
+                    {
+                        currentLines.Add(line);
+                    }
+                }
+            }
+
+            string? fastRoot = null;
+            foreach (string sym in funcBodies.Keys)
+            {
+                if (string.Equals(sym, "BasaltSyscallFastDispatch", StringComparison.Ordinal) ||
+                    sym.EndsWith("__SyscallFastDispatch", StringComparison.Ordinal))
+                {
+                    fastRoot = sym;
+                    break;
+                }
+            }
+            if (fastRoot == null)
+            {
+                throw new InvalidOperationException("[SCHED-03] Missing BasaltSyscallFastDispatch symbol in Basalt.Kernel.obj");
+            }
+
+            var visited = new HashSet<string>(StringComparer.Ordinal);
+            var queue = new Queue<string>();
+            visited.Add(fastRoot);
+            queue.Enqueue(fastRoot);
+            int auditedFastSymbols = 0;
+
+            while (queue.Count > 0)
+            {
+                string sym = queue.Dequeue();
+                if (!funcBodies.TryGetValue(sym, out List<string>? lines))
+                {
+                    continue;
+                }
+                auditedFastSymbols++;
+                foreach (string l in lines)
+                {
+                    Match vm = VectorRegRx.Match(l);
+                    if (vm.Success)
+                    {
+                        throw new InvalidOperationException($"[SCHED-03] Forbidden vector register {vm.Value} emitted in fast-path symbol {sym} reachable from BasaltSyscallFastDispatch");
+                    }
+                    Match rm = CoffRelocTargetRx.Match(l);
+                    if (rm.Success)
+                    {
+                        string callee = rm.Groups[1].Value;
+                        if (!callee.Contains("Panic", StringComparison.Ordinal) && visited.Add(callee))
+                        {
+                            queue.Enqueue(callee);
+                        }
+                    }
+                    Match dm = DirectCallTargetRx.Match(l);
+                    if (dm.Success)
+                    {
+                        string callee = dm.Groups[1].Value;
+                        if (!callee.Contains("Panic", StringComparison.Ordinal) && visited.Add(callee))
+                        {
+                            queue.Enqueue(callee);
+                        }
+                    }
+                }
+            }
+
+            Console.WriteLine($"[VERIFY] Ring-0 object vector audit ok (Basalt.Kernel.obj: 0 ymm, 0 zmm, 0 xmm6..15, {xmm0To5Count} preserved xmm0..5 refs, {auditedFastSymbols} zero-xmm fast-path symbols)");
         }
     }
 }

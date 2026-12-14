@@ -59,8 +59,8 @@ namespace Basalt.Kernel.Io
         /// <summary>PCI BAR index (0..5) hosting the MSI-X Pending Bit Array.</summary>
         internal byte MsixPbaBir;
 
-        /// <summary>Explicit alignment padding.</summary>
-        internal byte Pad0;
+        /// <summary>Cached PCI_COMMAND and MSI-X enable state avoiding redundant ECAM MMIO writes.</summary>
+        internal byte CachedCommandState;
 
         /// <summary>Number of MSI-X table entries supported by this endpoint (1..2048).</summary>
         internal ushort MsixTableCount;
@@ -68,8 +68,8 @@ namespace Basalt.Kernel.Io
         /// <summary>Non-zero IOMMU hardware domain identifier (1..32, avoiding reserved domain 0 under VT-d CM=1).</summary>
         internal ushort DomainId;
 
-        /// <summary>Explicit alignment padding.</summary>
-        internal ushort Pad1;
+        /// <summary>Cached 16-bit PCI Command register value avoiding redundant ECAM reads.</summary>
+        internal ushort CachedPciCommand;
 
         /// <summary>Byte offset of the MSI-X Table inside <see cref="MsixTableBir"/>.</summary>
         internal uint MsixTableOffset;
@@ -88,6 +88,9 @@ namespace Basalt.Kernel.Io
 
         /// <summary>Number of active VMO DMA bindings currently mapped in this device's SLPT.</summary>
         internal uint BoundVmoCount;
+
+        /// <summary>Number of active MSI-X IRQ events currently bound to this device.</summary>
+        internal uint ActiveIrqCount;
 
         /// <summary>Non-zero after a hardware IOMMU fault quarantined this device until explicitly released.</summary>
         internal uint Quarantined;
@@ -290,6 +293,9 @@ namespace Basalt.Kernel.Io
 
         /// <summary>Static table of active VMO-to-IOVA DMA bindings.</summary>
         private static DmaBindingStorage _bindings;
+
+        /// <summary>Roving start index accelerating sequential selective DMA unbind scans.</summary>
+        private static int _nextUnbindHint;
 
         /// <summary>Static table of active MSI-X IRQ event bindings.</summary>
         private static IrqEventStorage _irqEvents;
@@ -539,6 +545,51 @@ namespace Basalt.Kernel.Io
             QuarantinedHwFrameCount = 0;
             _quarantinedMinWord = 0;
             _quarantinedMaxWord = 0;
+            _nextUnbindHint = 0;
+        }
+
+        /// <summary>Updates PCIe Command flags via ECAM only when the desired Memory, BusMaster, or INTx state differs from cache.</summary>
+        /// <param name="dev">Target device descriptor.</param>
+        /// <param name="enableMemory">True to set PCI_COMMAND.MemorySpace.</param>
+        /// <param name="enableBusMaster">True to set PCI_COMMAND.BusMaster.</param>
+        /// <param name="disableIntx">True to set PCI_COMMAND.IntxDisable.</param>
+        private static void SyncDeviceCommandFlagsLocked(DeviceDescriptor* dev, bool enableMemory, bool enableBusMaster, bool disableIntx)
+        {
+            if (dev->EcamPhys == 0)
+            {
+                return;
+            }
+            byte desiredCmd = (byte)(0x01 | (enableMemory ? 0x02 : 0) | (enableBusMaster ? 0x04 : 0) | (disableIntx ? 0x08 : 0));
+            if ((dev->CachedCommandState & 0x0F) == desiredCmd)
+            {
+                return;
+            }
+            PciConfig.UpdateCommandFlags(
+                dev->EcamPhys,
+                ref dev->CachedPciCommand,
+                (dev->CachedCommandState & 0x01) != 0,
+                enableMemory,
+                enableBusMaster,
+                disableIntx);
+            dev->CachedCommandState = (byte)((dev->CachedCommandState & 0xF0) | desiredCmd);
+        }
+
+        /// <summary>Updates PCIe MSI-X enable state via ECAM only when it differs from <see cref="DeviceDescriptor.CachedCommandState"/>.</summary>
+        /// <param name="dev">Target device descriptor.</param>
+        /// <param name="enable">True to enable MSI-X and mask legacy MSI, false to disable both.</param>
+        private static void SyncDeviceMsixStateLocked(DeviceDescriptor* dev, bool enable)
+        {
+            if (dev->EcamPhys == 0)
+            {
+                return;
+            }
+            byte desiredMsix = (byte)(0x10 | (enable ? 0x20 : 0));
+            if ((dev->CachedCommandState & 0x30) == desiredMsix)
+            {
+                return;
+            }
+            PciConfig.SetMsixState(dev->EcamPhys, dev->MsixCapOffset, dev->MsiCapOffset, enable);
+            dev->CachedCommandState = (byte)((dev->CachedCommandState & 0xCF) | desiredMsix);
         }
 
         /// <summary>Clears all runtime task/VMO/IRQ bindings while preserving discovered hardware devices and boot IOMMU tables.</summary>
@@ -557,6 +608,7 @@ namespace Basalt.Kernel.Io
                     {
                         continue;
                     }
+                    dev->CachedCommandState = 0;
                     if (dev->OwnerTaskId != 0 || dev->AuthorityTaskId != 0 || dev->SlptRootPhys != 0 || dev->BoundVmoCount != 0 || dev->Quarantined != 0)
                     {
                         ReleaseDeviceInternalLocked(TaskManager.GetTaskById(dev->OwnerTaskId), dev, quarantine: false, releaseAuthority: true);
@@ -798,6 +850,10 @@ namespace Basalt.Kernel.Io
             out ulong outLeaseHandle)
         {
             outLeaseHandle = 0;
+            if (!TaskManager.IsTaskAliveLocked(caller))
+            {
+                return KernelStatus.InvalidHandle;
+            }
             if (!TaskManager.TryResolveHandleLocked(caller, rootDeviceHandle, ObjectKind.DeviceCap, out CapabilitySlot* sourceSlot))
             {
                 return KernelStatus.InvalidHandle;
@@ -868,21 +924,13 @@ namespace Basalt.Kernel.Io
         /// <returns>True when any hardware resource is still active on the device.</returns>
         private static bool HasActiveDeviceBindingsLocked(DeviceDescriptor* dev, uint deviceId)
         {
-            if (dev->BoundVmoCount != 0)
+            if (dev->BoundVmoCount != 0 || dev->ActiveIrqCount != 0)
             {
                 return true;
             }
             for (int b = 0; b < 6; b++)
             {
                 if (dev->BarMappedVirt[b] != 0)
-                {
-                    return true;
-                }
-            }
-            for (uint q = 1u; q <= MaxIrqEvents; q++)
-            {
-                IrqEventEntry* ev = GetIrqEventPtr(q);
-                if (ev->Active != 0 && ev->DeviceId == deviceId)
                 {
                     return true;
                 }
@@ -906,6 +954,10 @@ namespace Basalt.Kernel.Io
         {
             outDevSlot = null;
             outDev = null;
+            if (!TaskManager.IsTaskAliveLocked(caller))
+            {
+                return KernelStatus.InvalidHandle;
+            }
             if (!TaskManager.TryResolveHandleLocked(caller, deviceCapHandle, ObjectKind.DeviceCap, out CapabilitySlot* devSlot))
             {
                 return KernelStatus.InvalidHandle;
@@ -1030,7 +1082,7 @@ namespace Basalt.Kernel.Io
         /// <param name="vmoHandle">VMO capability handle previously bound at <paramref name="iova"/>.</param>
         /// <param name="iova">4 KiB-aligned IOVA base address of the binding to remove.</param>
         /// <returns><see cref="KernelStatus.Ok"/>, <see cref="KernelStatus.HardwareError"/> on timeout, or another negative error code.</returns>
-        private static KernelStatus UnbindSingleVmoIovaLocked(
+        internal static KernelStatus UnbindSingleVmoIovaLocked(
             TaskControlBlock* caller,
             ulong deviceCapHandle,
             ulong vmoHandle,
@@ -1057,8 +1109,14 @@ namespace Basalt.Kernel.Io
             }
 
             DmaBindingEntry* match = null;
-            for (int i = 0; i < MaxDmaBindings; i++)
+            int startIdx = _nextUnbindHint;
+            if (GetBindingPtr(startIdx)->Active == 0)
             {
+                startIdx = 0;
+            }
+            for (int step = 0; step < MaxDmaBindings; step++)
+            {
+                int i = (startIdx + step) & (MaxDmaBindings - 1);
                 DmaBindingEntry* b = GetBindingPtr(i);
                 if (b->Active != 0 && b->DeviceId == devSlot->ObjectId && b->VmoId == vmoId && b->IovaBase == iova)
                 {
@@ -1067,6 +1125,7 @@ namespace Basalt.Kernel.Io
                         return KernelStatus.AccessDenied;
                     }
                     match = b;
+                    _nextUnbindHint = (i + 1) & (MaxDmaBindings - 1);
                     break;
                 }
             }
@@ -1075,47 +1134,33 @@ namespace Basalt.Kernel.Io
                 return KernelStatus.InvalidArgument;
             }
 
+            uint unbindPages = match->PageCount;
             if (dev->SlptRootPhys != 0)
             {
-                for (uint p = 0; p < match->PageCount; p++)
+                for (uint p = 0; p < unbindPages; p++)
                 {
                     UnmapSlpt4K(dev->SlptRootPhys, iova + ((ulong)p * PageTables.Page4K));
                 }
             }
             match->Active = 0;
+            VmoStore.OnDmaUnboundLocked(vmoId);
             if (dev->BoundVmoCount > 0)
             {
                 dev->BoundVmoCount--;
             }
 
-            bool synced;
-            if (dev->BoundVmoCount == 0)
-            {
-                PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
-                synced = KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, 0UL, AgawCode, present: false);
-                if (dev->SlptRootPhys != 0)
-                {
-                    if (synced)
-                    {
-                        DestroySlptTree(dev->SlptRootPhys, SlptLevels);
-                    }
-                    else
-                    {
-                        QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
-                    }
-                    dev->SlptRootPhys = 0;
-                }
-            }
-            else
-            {
-                synced = KernelPlatform.IommuSyncIotlb(dev->UnitIndex, dev->DomainId);
-            }
+            bool synced = KernelPlatform.IommuSyncIotlbRange(dev->UnitIndex, dev->DomainId, iova, unbindPages, wasPresent: true);
 
             if (!synced)
             {
                 VmoStore.MarkUnconfirmedDmaLocked(vmoId);
-                PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
-                PciConfig.SetMsixState(dev->EcamPhys, dev->MsixCapOffset, dev->MsiCapOffset, enable: false);
+                SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: false, disableIntx: true);
+                SyncDeviceMsixStateLocked(dev, enable: false);
+                if (dev->BoundVmoCount == 0 && dev->SlptRootPhys != 0)
+                {
+                    QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
+                    dev->SlptRootPhys = 0;
+                }
                 dev->Quarantined = 1u;
                 dev->PermanentlyQuarantined = 1u;
                 return KernelStatus.HardwareError;
@@ -1177,8 +1222,13 @@ namespace Basalt.Kernel.Io
 
             ulong reqEnd = iova + vmo->ByteSize;
             int freeBindIdx = -1;
+            uint remainingDevBindings = dev->BoundVmoCount;
             for (int i = 0; i < MaxDmaBindings; i++)
             {
+                if (freeBindIdx >= 0 && remainingDevBindings == 0u)
+                {
+                    break;
+                }
                 DmaBindingEntry* b = GetBindingPtr(i);
                 if (b->Active == 0)
                 {
@@ -1195,6 +1245,10 @@ namespace Basalt.Kernel.Io
                     if (iova < bEnd && bStart < reqEnd)
                     {
                         return KernelStatus.Busy;
+                    }
+                    if (remainingDevBindings > 0u)
+                    {
+                        remainingDevBindings--;
                     }
                 }
             }
@@ -1244,17 +1298,22 @@ namespace Basalt.Kernel.Io
             binding->IsDerivedGrant = vmoSlot->IsDerivedGrant;
             binding->IovaBase = iova;
             dev->BoundVmoCount++;
+            VmoStore.OnDmaBoundLocked(vmoId);
 
-            if (!KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, dev->SlptRootPhys, AgawCode, present: true))
+            bool syncOk = createdRoot
+                ? KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, dev->SlptRootPhys, AgawCode, present: true)
+                : KernelPlatform.IommuSyncIotlbRange(dev->UnitIndex, dev->DomainId, iova, vmo->PageCount, wasPresent: false);
+            if (!syncOk)
             {
                 VmoStore.MarkUnconfirmedDmaLocked(vmoId);
-                PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
-                PciConfig.SetMsixState(dev->EcamPhys, dev->MsixCapOffset, dev->MsiCapOffset, enable: false);
+                SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: false, disableIntx: true);
+                SyncDeviceMsixStateLocked(dev, enable: false);
                 for (uint p = 0; p < vmo->PageCount; p++)
                 {
                     UnmapSlpt4K(dev->SlptRootPhys, iova + ((ulong)p * PageTables.Page4K));
                 }
                 binding->Active = 0;
+                VmoStore.OnDmaUnboundLocked(vmoId);
                 dev->BoundVmoCount--;
                 if (createdRoot && dev->SlptRootPhys != 0)
                 {
@@ -1265,7 +1324,7 @@ namespace Basalt.Kernel.Io
                 dev->PermanentlyQuarantined = 1u;
                 return KernelStatus.HardwareError;
             }
-            PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: true, disableIntx: true);
+            SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: true, disableIntx: true);
             return KernelStatus.Ok;
         }
 
@@ -1364,6 +1423,7 @@ namespace Basalt.Kernel.Io
                 return KernelStatus.AccessDenied;
             }
 
+            caller->TrampolineOnlyPt = 0;
             for (uint p = 0; p < pageCount; p++)
             {
                 ulong off = (ulong)p * PageTables.Page4K;
@@ -1371,7 +1431,7 @@ namespace Basalt.Kernel.Io
                 {
                     continue;
                 }
-                if (!PageTables.MapUserMmio4K(caller->Pml4Physical, targetVaddr + off, barPhys + off))
+                if (!PageTables.MapUserMmio4K(caller->Pml4Physical, targetVaddr + off, barPhys + off, flushLocalTlb: false))
                 {
                     for (uint k = 0; k < p; k++)
                     {
@@ -1385,7 +1445,7 @@ namespace Basalt.Kernel.Io
                 }
             }
 
-            PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: dev->BoundVmoCount > 0, disableIntx: true);
+            SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: dev->BoundVmoCount > 0, disableIntx: true);
             dev->BarMappedVirt[barIndex] = targetVaddr;
             outMappedVaddr = targetVaddr;
             return KernelStatus.Ok;
@@ -1456,14 +1516,26 @@ namespace Basalt.Kernel.Io
             }
 
             uint freeIrqId = 0;
+            uint remainingDevIrqs = dev->ActiveIrqCount;
             for (uint id = 1u; id <= MaxIrqEvents; id++)
             {
+                if (freeIrqId != 0u && remainingDevIrqs == 0u)
+                {
+                    break;
+                }
                 IrqEventEntry* existing = GetIrqEventPtr(id);
                 if (existing->Active != 0)
                 {
-                    if (existing->DeviceId == devSlot->ObjectId && existing->MsixVectorIndex == vectorIndex)
+                    if (existing->DeviceId == devSlot->ObjectId)
                     {
-                        return KernelStatus.Busy;
+                        if (existing->MsixVectorIndex == vectorIndex)
+                        {
+                            return KernelStatus.Busy;
+                        }
+                        if (remainingDevIrqs > 0u)
+                        {
+                            remainingDevIrqs--;
+                        }
                     }
                 }
                 else if (freeIrqId == 0)
@@ -1513,8 +1585,8 @@ namespace Basalt.Kernel.Io
             ulong msixEntryPhys = tableBarPhys + entryOffset;
             if (!KernelPlatform.IommuProgramIrteAndMsix(dev->UnitIndex, irteIdx, dev->Bdf, cpuVec, msixEntryPhys, enable: true))
             {
-                PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
-                PciConfig.SetMsixState(dev->EcamPhys, dev->MsixCapOffset, dev->MsiCapOffset, enable: false);
+                SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: false, disableIntx: true);
+                SyncDeviceMsixStateLocked(dev, enable: false);
                 TaskManager.ClearSlotForLinearMoveLocked(caller, slotIdx);
                 ev->Active = 0;
                 ev->DeviceId = 0;
@@ -1525,7 +1597,8 @@ namespace Basalt.Kernel.Io
                 outIrqHandle = 0;
                 return KernelStatus.HardwareError;
             }
-            PciConfig.SetMsixState(dev->EcamPhys, dev->MsixCapOffset, dev->MsiCapOffset, enable: true);
+            dev->ActiveIrqCount++;
+            SyncDeviceMsixStateLocked(dev, enable: true);
             return KernelStatus.Ok;
         }
 
@@ -1705,6 +1778,7 @@ namespace Basalt.Kernel.Io
                     touchedDeviceMask |= 1u << (int)(b->DeviceId - 1u);
                 }
                 b->Active = 0;
+                VmoStore.OnDmaUnboundLocked(vmoId);
             }
 
             if (touchedDeviceMask == 0)
@@ -1727,7 +1801,7 @@ namespace Basalt.Kernel.Io
                 bool synced;
                 if (dev->BoundVmoCount == 0)
                 {
-                    PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
+                    SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: false, disableIntx: true);
                     synced = KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, 0UL, AgawCode, present: false);
                     if (dev->SlptRootPhys != 0)
                     {
@@ -1749,8 +1823,8 @@ namespace Basalt.Kernel.Io
                 if (!synced)
                 {
                     VmoStore.MarkUnconfirmedDmaLocked(vmoId);
-                    PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
-                    PciConfig.SetMsixState(dev->EcamPhys, dev->MsixCapOffset, dev->MsiCapOffset, enable: false);
+                    SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: false, disableIntx: true);
+                    SyncDeviceMsixStateLocked(dev, enable: false);
                     dev->Quarantined = 1u;
                     dev->PermanentlyQuarantined = 1u;
                     allConfirmed = false;
@@ -1884,8 +1958,9 @@ namespace Basalt.Kernel.Io
         /// <param name="bdf">16-bit faulting PCI Bus/Device/Function requester identifier.</param>
         /// <param name="ownerTaskId">Receives the owning one-based task identifier, or 0 if unassigned.</param>
         /// <param name="ownerTaskGen">Receives the owning task object generation, or 0 if unassigned.</param>
+        /// <param name="isrFlushTimedOut">True when the fault ISR context or IOTLB invalidation timed out and bound frames must be quarantined.</param>
         /// <returns>True when an active owned device matched <paramref name="bdf"/>.</returns>
-        internal static bool QuarantineFaultingDeviceByBdfLocked(ushort segment, ushort bdf, out uint ownerTaskId, out uint ownerTaskGen)
+        internal static bool QuarantineFaultingDeviceByBdfLocked(ushort segment, ushort bdf, out uint ownerTaskId, out uint ownerTaskGen, bool isrFlushTimedOut = false)
         {
             ownerTaskId = 0;
             ownerTaskGen = 0;
@@ -1903,8 +1978,10 @@ namespace Basalt.Kernel.Io
             TaskControlBlock* owner = TaskManager.GetTaskById(ownerTaskId);
             ownerTaskGen = owner != null ? owner->ObjectGeneration : 0u;
             dev->Quarantined = 1u;
-            PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
-            if (!KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, 0UL, AgawCode, present: false))
+            dev->CachedCommandState = 0;
+            SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: false, disableIntx: true);
+            bool syncOk = !isrFlushTimedOut && KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, 0UL, AgawCode, present: false);
+            if (!syncOk)
             {
                 dev->PermanentlyQuarantined = 1u;
                 for (int i = 0; i < MaxDmaBindings; i++)
@@ -1913,7 +1990,15 @@ namespace Basalt.Kernel.Io
                     if (b->Active != 0 && b->DeviceId == devId)
                     {
                         VmoStore.MarkUnconfirmedDmaLocked(b->VmoId);
+                        VmoStore.OnDmaUnboundLocked(b->VmoId);
+                        b->Active = 0;
                     }
+                }
+                dev->BoundVmoCount = 0;
+                if (dev->SlptRootPhys != 0)
+                {
+                    QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
+                    dev->SlptRootPhys = 0;
                 }
             }
             return true;
@@ -1937,8 +2022,8 @@ namespace Basalt.Kernel.Io
                     continue;
                 }
 
-                PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
-                PciConfig.SetMsixState(dev->EcamPhys, dev->MsixCapOffset, dev->MsiCapOffset, enable: false);
+                SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: false, disableIntx: true);
+                SyncDeviceMsixStateLocked(dev, enable: false);
                 bool synced = KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, 0UL, AgawCode, present: false);
 
                 for (int i = 0; i < MaxDmaBindings; i++)
@@ -1950,6 +2035,7 @@ namespace Basalt.Kernel.Io
                         {
                             VmoStore.MarkUnconfirmedDmaLocked(b->VmoId);
                         }
+                        VmoStore.OnDmaUnboundLocked(b->VmoId);
                         b->Active = 0;
                         revokedBindings++;
                     }
@@ -1986,28 +2072,34 @@ namespace Basalt.Kernel.Io
         private static bool ReleaseDeviceInternalLocked(TaskControlBlock* owner, DeviceDescriptor* dev, bool quarantine, bool releaseAuthority)
         {
             uint devId = dev->DomainId;
-            PciConfig.SetCommandFlags(dev->EcamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
-            PciConfig.SetMsixState(dev->EcamPhys, dev->MsixCapOffset, dev->MsiCapOffset, enable: false);
+            SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: false, disableIntx: true);
+            if (quarantine || releaseAuthority)
+            {
+                SyncDeviceMsixStateLocked(dev, enable: false);
+            }
 
             bool hadBindings = dev->SlptRootPhys != 0 || dev->BoundVmoCount != 0;
             bool allSynced = true;
 
-            for (uint q = 1u; q <= MaxIrqEvents; q++)
+            if (dev->ActiveIrqCount != 0)
             {
-                IrqEventEntry* ev = GetIrqEventPtr(q);
-                if (ev->Active != 0 && ev->DeviceId == devId)
+                for (uint q = 1u; q <= MaxIrqEvents && dev->ActiveIrqCount != 0; q++)
                 {
-                    if (ev->HolderTaskId != 0)
+                    IrqEventEntry* ev = GetIrqEventPtr(q);
+                    if (ev->Active != 0 && ev->DeviceId == devId)
                     {
-                        TaskControlBlock* irqHolder = TaskManager.GetTaskById(ev->HolderTaskId);
-                        if (irqHolder != null && ev->HolderSlotIndex < TaskManager.MaxHandlesPerTask)
+                        if (ev->HolderTaskId != 0)
                         {
-                            TaskManager.ClearSlotForLinearMoveLocked(irqHolder, ev->HolderSlotIndex);
+                            TaskControlBlock* irqHolder = TaskManager.GetTaskById(ev->HolderTaskId);
+                            if (irqHolder != null && ev->HolderSlotIndex < TaskManager.MaxHandlesPerTask)
+                            {
+                                TaskManager.ClearSlotForLinearMoveLocked(irqHolder, ev->HolderSlotIndex);
+                            }
                         }
-                    }
-                    if (!DisableIrqEventLocked(ev))
-                    {
-                        allSynced = false;
+                        if (!DisableIrqEventLocked(ev))
+                        {
+                            allSynced = false;
+                        }
                     }
                 }
             }
@@ -2031,6 +2123,7 @@ namespace Basalt.Kernel.Io
                     {
                         VmoStore.MarkUnconfirmedDmaLocked(b->VmoId);
                     }
+                    VmoStore.OnDmaUnboundLocked(b->VmoId);
                     b->Active = 0;
                 }
             }
@@ -2090,6 +2183,7 @@ namespace Basalt.Kernel.Io
 
             if (!allSynced)
             {
+                SyncDeviceMsixStateLocked(dev, enable: false);
                 dev->PermanentlyQuarantined = 1u;
             }
 
@@ -2151,6 +2245,11 @@ namespace Basalt.Kernel.Io
                     dev->Quarantined = 1u;
                     dev->PermanentlyQuarantined = 1u;
                 }
+            }
+
+            if (dev != null && dev->ActiveIrqCount > 0)
+            {
+                dev->ActiveIrqCount--;
             }
 
             uint nextGen = ev->ObjectGeneration + 1u;

@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Capabilities;
 using Basalt.Kernel.Io;
@@ -46,6 +47,18 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Non-zero when CAP.CM caching mode is active.</summary>
         internal byte CachingMode;
 
+        /// <summary>Non-zero when CAP.PSI page-selective IOTLB invalidation is supported.</summary>
+        internal byte PsiSupported;
+
+        /// <summary>Explicit alignment padding.</summary>
+        internal byte Pad0;
+
+        /// <summary>Explicit alignment padding.</summary>
+        internal ushort Pad1;
+
+        /// <summary>Explicit alignment padding.</summary>
+        internal uint Pad2;
+
         /// <summary>MMIO physical base address of the IOMMU register aperture.</summary>
         internal ulong MmioBasePhys;
 
@@ -60,6 +73,12 @@ namespace Basalt.Kernel.Arch.X86_64
 
         /// <summary>4 KiB physical address of the hardware Invalidation Wait completion status page (or AMD-Vi Event Log).</summary>
         internal ulong QiStatusPhys;
+
+        /// <summary>Last MSI-X entry physical address programmed for each IRTE slot whose upper words (+4, +8) are known zero.</summary>
+        internal fixed ulong IrteLastMsixPhys[256];
+
+        /// <summary>Non-zero when the corresponding IRTE MSI-X vector is currently unmasked.</summary>
+        internal fixed byte IrteMsixUnmasked[256];
     }
 
     /// <summary>Represents one hardware IOMMU DMA or interrupt-remapping fault captured asynchronously inside the fault ISR.</summary>
@@ -78,8 +97,11 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Non-zero when the faulting DMA transaction was a read rather than a write.</summary>
         internal byte IsRead;
 
+        /// <summary>Non-zero when the fault ISR context-cache or IOTLB invalidation timed out.</summary>
+        internal byte FlushTimedOut;
+
         /// <summary>Explicit alignment padding.</summary>
-        internal ushort Pad;
+        internal byte Pad;
 
         /// <summary>Page-aligned faulting I/O virtual address captured from FRCD.</summary>
         internal ulong FaultIova;
@@ -90,7 +112,7 @@ namespace Basalt.Kernel.Arch.X86_64
     internal unsafe struct HardwareIommuUnitStorage
     {
         /// <summary>Raw byte backing store sized for 4 hardware IOMMU units.</summary>
-        internal fixed byte Bytes[4 * 96];
+        internal fixed byte Bytes[4 * 2432];
     }
 
     /// <summary>Static 16-slot FIFO buffer staging asynchronous hardware IOMMU faults between ISR and scheduler teardown.</summary>
@@ -416,6 +438,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 st->Coherent = coherent ? (byte)1 : (byte)0;
                 st->RequireWbf = (cap & (1UL << 4)) != 0UL ? (byte)1 : (byte)0;
                 st->CachingMode = (cap & (1UL << 7)) != 0UL ? (byte)1 : (byte)0;
+                st->PsiSupported = (cap & (1UL << 39)) != 0UL ? (byte)1 : (byte)0;
                 st->MmioBasePhys = mmio;
                 st->RootTablePhys = rootPhys;
                 st->IrtaTablePhys = irtaPhys;
@@ -439,7 +462,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 {
                     return false;
                 }
-                if (!SubmitVtdQiContextAndIotlbWait(st, flushContext: true, domainId: 0))
+                if (!SubmitVtdQiContextAndIotlbWait(st, flushContext: true, domainId: 0, bdf: 0))
                 {
                     return false;
                 }
@@ -454,7 +477,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 {
                     return false;
                 }
-                if (!SubmitVtdQiIecWait(st))
+                if (!SubmitVtdQiIecWait(st, 0xFFFF_FFFFu))
                 {
                     return false;
                 }
@@ -539,8 +562,67 @@ namespace Basalt.Kernel.Arch.X86_64
                 HardwareIommuUnitState* unit = GetUnitPtr(unitIndex);
                 if (unit->Active != 0 && IommuDomainStore.BackendKind == IommuBackendKind.IntelVtd)
                 {
-                    ok = SubmitVtdQiContextAndIotlbWait(unit, flushContext: false, domainId: domainId);
+                    ok = SubmitVtdQiContextAndIotlbWait(unit, flushContext: false, domainId: domainId, bdf: 0);
                 }
+                IrqSpinLock.Release(lk, tok);
+            }
+            return ok;
+        }
+
+        /// <summary>Executes a page-selective or domain-selective synchronous hardware IOTLB flush under <see cref="IommuHwLock"/>.</summary>
+        /// <param name="unitIndex">Owning IOMMU unit index.</param>
+        /// <param name="domainId">Non-zero hardware domain identifier.</param>
+        /// <param name="iova">4 KiB-aligned starting I/O virtual address.</param>
+        /// <param name="pageCount">Number of contiguous 4 KiB pages affected.</param>
+        /// <param name="wasPresent">True when unmapping or replacing an existing translation, false for a new mapping.</param>
+        /// <returns>True once hardware confirmed completion or no invalidation was required.</returns>
+        internal static bool FlushIotlbRangeSynchronous(byte unitIndex, ushort domainId, ulong iova, uint pageCount, bool wasPresent)
+        {
+            if (unitIndex >= ActiveUnitCount)
+            {
+                return false;
+            }
+
+            TicketSpinLock* lk = (TicketSpinLock*)Unsafe.AsPointer(ref IommuHwLock);
+            CpuLocalData* cpu = CpuLocal.IsInitialized ? CpuLocal.Current() : null;
+            bool fastNested = cpu != null && cpu->HeldLockRankMask != 0;
+            byte prevRank = 0;
+            SpinLockToken tok = default;
+            if (fastNested)
+            {
+                prevRank = IrqSpinLock.AcquireWithIrqsDisabled(lk, LockRank.IommuHardware, ref cpu->HeldLockRankMask);
+            }
+            else
+            {
+                tok = IrqSpinLock.Acquire(lk, LockRank.IommuHardware);
+            }
+
+            bool ok = false;
+            HardwareIommuUnitState* unit = GetUnitPtr(unitIndex);
+            if (unit->Active != 0 && IommuDomainStore.BackendKind == IommuBackendKind.IntelVtd)
+            {
+                if (!wasPresent && unit->CachingMode == 0)
+                {
+                    ok = true;
+                }
+                else if (domainId != 0 && unit->PsiSupported != 0 && pageCount == 1u)
+                {
+                    ulong iotlbLow = (3UL << 4) | (1UL << 6) | (1UL << 7) | 0x02UL | ((ulong)domainId << 16);
+                    ulong iotlbHigh = iova & PageTables.AddrMask;
+                    ok = EnqueueTwoVtdQiDescriptorsAndWait(unit, iotlbLow, iotlbHigh);
+                }
+                else
+                {
+                    ok = SubmitVtdQiContextAndIotlbWait(unit, flushContext: false, domainId: domainId, bdf: 0);
+                }
+            }
+
+            if (fastNested)
+            {
+                IrqSpinLock.ReleaseWithIrqsDisabled(lk, prevRank, ref cpu->HeldLockRankMask);
+            }
+            else
+            {
                 IrqSpinLock.Release(lk, tok);
             }
             return ok;
@@ -577,14 +659,15 @@ namespace Basalt.Kernel.Arch.X86_64
                     ulong* irte = (ulong*)(KernelPlatform.PhysToVirt(unit->IrtaTablePhys) + ((ulong)irteIndex * 16UL));
                     if (!enable)
                     {
-                        if (msixEntryPhys != 0)
+                        if (msixEntryPhys != 0 && (unit->IrteLastMsixPhys[irteIndex] != msixEntryPhys || unit->IrteMsixUnmasked[irteIndex] != 0))
                         {
                             KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 1u);
                         }
+                        unit->IrteMsixUnmasked[irteIndex] = 0;
                         irte[0] = 0UL;
                         irte[1] = 0UL;
                         KernelPlatform.FlushCacheLineIfNeeded((ulong)irte, unit->Coherent != 0);
-                        ok = SubmitVtdQiIecWait(unit);
+                        ok = SubmitVtdQiIecWait(unit, irteIndex);
                     }
                     else
                     {
@@ -595,14 +678,16 @@ namespace Basalt.Kernel.Arch.X86_64
                         ulong irteLow = 1UL | ((ulong)cpuVector << 16) | dstField;
                         ulong irteHigh = (ulong)bdf | (1UL << 18);
 
-                        if (msixEntryPhys != 0)
+                        bool sameMsix = msixEntryPhys != 0 && unit->IrteLastMsixPhys[irteIndex] == msixEntryPhys;
+                        if (msixEntryPhys != 0 && (!sameMsix || unit->IrteMsixUnmasked[irteIndex] != 0))
                         {
                             KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 1u);
+                            unit->IrteMsixUnmasked[irteIndex] = 0;
                         }
                         irte[1] = irteHigh;
                         irte[0] = irteLow;
                         KernelPlatform.FlushCacheLineIfNeeded((ulong)irte, unit->Coherent != 0);
-                        ok = SubmitVtdQiIecWait(unit);
+                        ok = SubmitVtdQiIecWait(unit, irteIndex);
 
                         if (!ok)
                         {
@@ -612,11 +697,23 @@ namespace Basalt.Kernel.Arch.X86_64
                         }
                         else if (msixEntryPhys != 0)
                         {
-                            uint msgAddrLow = 0xFEE0_0010u | ((irteIndex & 0x7FFFu) << 5);
-                            KernelPlatform.WriteMmioU32(msixEntryPhys + 0UL, msgAddrLow);
-                            KernelPlatform.WriteMmioU32(msixEntryPhys + 4UL, 0u);
-                            KernelPlatform.WriteMmioU32(msixEntryPhys + 8UL, 0u);
+                            if (!sameMsix)
+                            {
+                                for (uint j = 0; j < 256u; j++)
+                                {
+                                    if (j != irteIndex && unit->IrteLastMsixPhys[j] == msixEntryPhys)
+                                    {
+                                        unit->IrteLastMsixPhys[j] = 0UL;
+                                    }
+                                }
+                                uint msgAddrLow = 0xFEE0_0010u | ((irteIndex & 0x7FFFu) << 5);
+                                KernelPlatform.WriteMmioU32(msixEntryPhys + 0UL, msgAddrLow);
+                                KernelPlatform.WriteMmioU32(msixEntryPhys + 4UL, 0u);
+                                KernelPlatform.WriteMmioU32(msixEntryPhys + 8UL, 0u);
+                                unit->IrteLastMsixPhys[irteIndex] = msixEntryPhys;
+                            }
                             KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 0u);
+                            unit->IrteMsixUnmasked[irteIndex] = 1;
                         }
                     }
                 }
@@ -671,7 +768,7 @@ namespace Basalt.Kernel.Arch.X86_64
                         {
                             PciConfig.SetCommandFlags(ecamPhys, enableMemory: true, enableBusMaster: false, disableIntx: true);
                         }
-                        WriteVtdContextEntryAndFlushLocked(unit, sid, domainId: 0, slptRootPhys: 0, agawCode: 0, present: false);
+                        bool faultFlushOk = WriteVtdContextEntryAndFlushLocked(unit, sid, domainId: 0, slptRootPhys: 0, agawCode: 0, present: false);
 
                         if (_faultCount < MaxPendingFaults)
                         {
@@ -680,6 +777,7 @@ namespace Basalt.Kernel.Arch.X86_64
                             dst->SourceBdf = sid;
                             dst->FaultReason = reason;
                             dst->IsRead = isRead;
+                            dst->FlushTimedOut = faultFlushOk ? (byte)0 : (byte)1;
                             dst->Pad = 0;
                             dst->FaultIova = faultIova;
                             _faultTail = (_faultTail + 1u) & (MaxPendingFaults - 1u);
@@ -753,7 +851,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 {
                     SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
                     SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
-                    foundOwner = IommuDomainStore.QuarantineFaultingDeviceByBdfLocked(rec.Segment, rec.SourceBdf, out ownerTaskId, out ownerTaskGen);
+                    foundOwner = IommuDomainStore.QuarantineFaultingDeviceByBdfLocked(rec.Segment, rec.SourceBdf, out ownerTaskId, out ownerTaskGen, rec.FlushTimedOut != 0);
                     IrqSpinLock.Release(vlk, vTok);
                     if (foundOwner)
                     {
@@ -857,7 +955,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 KernelPlatform.FlushCacheLineIfNeeded((ulong)ctxEntry, unit->Coherent != 0);
                 return false;
             }
-            bool flushed = SubmitVtdQiContextAndIotlbWait(unit, flushContext: true, domainId: 0);
+            bool flushed = SubmitVtdQiContextAndIotlbWait(unit, flushContext: true, domainId: domainId, bdf: bdf);
             if (!flushed && present)
             {
                 ctxEntry[0] = 0UL;
@@ -935,7 +1033,6 @@ namespace Basalt.Kernel.Arch.X86_64
             ulong* slot = (ulong*)(KernelPlatform.PhysToVirt(unit->QiRingPhys) + ((ulong)unit->QiTail << 4));
             slot[0] = low;
             slot[1] = high;
-            KernelPlatform.FlushCacheLineIfNeeded((ulong)slot, unit->Coherent != 0);
             unit->QiTail = (unit->QiTail + 1u) & 255u;
         }
 
@@ -960,7 +1057,48 @@ namespace Basalt.Kernel.Arch.X86_64
             uint* statusWord = (uint*)KernelPlatform.PhysToVirt(unit->QiStatusPhys);
             for (uint i = 0; i < 10_000_000u; i++)
             {
-                if (CpuNative.VolatileReadU32(statusWord) == seq)
+                if (KernelPlatform.AtomicLoadAcquireU32(statusWord) == seq)
+                {
+                    return true;
+                }
+                CpuNative.SpinPause();
+            }
+            return false;
+        }
+
+        /// <summary>Enqueues one invalidation descriptor paired with an Invalidation Wait descriptor and spins for completion.</summary>
+        /// <param name="unit">Target VT-d hardware unit.</param>
+        /// <param name="desc0Low">Low 64-bit word of the invalidation descriptor.</param>
+        /// <param name="desc0High">High 64-bit word of the invalidation descriptor.</param>
+        /// <returns>True once hardware confirmed completion of the queued invalidation.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool EnqueueTwoVtdQiDescriptorsAndWait(HardwareIommuUnitState* unit, ulong desc0Low, ulong desc0High)
+        {
+            uint seq = unit->QiWaitSeq + 1u;
+            if (seq == 0u)
+            {
+                seq = 1u;
+            }
+            unit->QiWaitSeq = seq;
+
+            ulong ringVirt = KernelPlatform.PhysToVirt(unit->QiRingPhys);
+            uint tail0 = unit->QiTail;
+            uint tail1 = (tail0 + 1u) & 255u;
+            unit->QiTail = (tail0 + 2u) & 255u;
+
+            ulong* slot0 = (ulong*)(ringVirt + ((ulong)tail0 << 4));
+            ulong* slot1 = (ulong*)(ringVirt + ((ulong)tail1 << 4));
+            slot0[0] = desc0Low;
+            slot0[1] = desc0High;
+            slot1[0] = 0x05UL | (1UL << 5) | ((ulong)seq << 32);
+            slot1[1] = unit->QiStatusPhys & ~0x3UL;
+
+            KernelPlatform.WriteMmioU64(unit->MmioBasePhys + VtdRegIqt, (ulong)unit->QiTail << 4);
+
+            uint* statusWord = (uint*)KernelPlatform.PhysToVirt(unit->QiStatusPhys);
+            for (uint i = 0; i < 10_000_000u; i++)
+            {
+                if (KernelPlatform.AtomicLoadAcquireU32(statusWord) == seq)
                 {
                     return true;
                 }
@@ -971,29 +1109,37 @@ namespace Basalt.Kernel.Arch.X86_64
 
         /// <summary>Submits synchronous VT-d Context-Cache and IOTLB invalidations through Queued Invalidation.</summary>
         /// <param name="unit">Target VT-d hardware unit.</param>
-        /// <param name="flushContext">True to include a Global Context-Cache invalidation descriptor.</param>
-        /// <param name="domainId">Non-zero domain identifier for domain-selective IOTLB flush, or 0 for global IOTLB flush.</param>
+        /// <param name="flushContext">True to include a Device-Selective or Global Context-Cache invalidation descriptor.</param>
+        /// <param name="domainId">Non-zero domain identifier for device/domain-selective invalidation, or 0 for global flush.</param>
+        /// <param name="bdf">16-bit PCI Bus/Device/Function identifier for device-selective context invalidation when <paramref name="domainId"/> is non-zero.</param>
         /// <returns>True when hardware acknowledged completion.</returns>
-        private static bool SubmitVtdQiContextAndIotlbWait(HardwareIommuUnitState* unit, bool flushContext, ushort domainId)
+        private static bool SubmitVtdQiContextAndIotlbWait(HardwareIommuUnitState* unit, bool flushContext, ushort domainId, ushort bdf)
         {
-            if (flushContext)
-            {
-                EnqueueVtdQiDescriptor(unit, (1UL << 4) | 0x01UL, 0UL);
-            }
             ulong iotlbLow = domainId != 0
                 ? ((2UL << 4) | (1UL << 6) | (1UL << 7) | 0x02UL | ((ulong)domainId << 16))
                 : ((1UL << 4) | (1UL << 6) | (1UL << 7) | 0x02UL);
+            if (!flushContext)
+            {
+                return EnqueueTwoVtdQiDescriptorsAndWait(unit, iotlbLow, 0UL);
+            }
+            ulong ccLow = domainId != 0
+                ? ((3UL << 4) | 0x01UL | ((ulong)domainId << 16) | ((ulong)bdf << 32))
+                : ((1UL << 4) | 0x01UL);
+            EnqueueVtdQiDescriptor(unit, ccLow, 0UL);
             EnqueueVtdQiDescriptor(unit, iotlbLow, 0UL);
             return CommitAndWaitVtdQi(unit);
         }
 
-        /// <summary>Submits a synchronous global Interrupt Entry Cache invalidation through Queued Invalidation.</summary>
+        /// <summary>Submits a synchronous global or index-selective Interrupt Entry Cache invalidation through Queued Invalidation.</summary>
         /// <param name="unit">Target VT-d hardware unit.</param>
+        /// <param name="irteIndex">Zero-based IRTE slot index to invalidate, or 0xFFFFFFFF for global IEC flush.</param>
         /// <returns>True when hardware acknowledged completion.</returns>
-        private static bool SubmitVtdQiIecWait(HardwareIommuUnitState* unit)
+        private static bool SubmitVtdQiIecWait(HardwareIommuUnitState* unit, uint irteIndex)
         {
-            EnqueueVtdQiDescriptor(unit, 0x04UL, 0UL);
-            return CommitAndWaitVtdQi(unit);
+            ulong iecLow = irteIndex == 0xFFFF_FFFFu
+                ? 0x04UL
+                : (0x04UL | (1UL << 4) | ((ulong)(irteIndex & 0xFFFFu) << 32));
+            return EnqueueTwoVtdQiDescriptorsAndWait(unit, iecLow, 0UL);
         }
 
         /// <summary>Clears residual hardware VT-d fault records and queued software fault notifications for <paramref name="bdf"/> during domain teardown.</summary>
@@ -1002,20 +1148,23 @@ namespace Basalt.Kernel.Arch.X86_64
         private static void ClearVtdFaultRecordsForBdfLocked(HardwareIommuUnitState* unit, ushort bdf)
         {
             ulong mmio = unit->MmioBasePhys;
-            bool clearedAny = false;
-            for (uint i = 0; i < unit->FaultRegCount; i++)
+            if ((KernelPlatform.ReadMmioU32(mmio + VtdRegFsts) & 0x02u) != 0u)
             {
-                ulong frcdAddr = mmio + unit->FaultRegOffset + ((ulong)i * 16UL);
-                ulong high = KernelPlatform.ReadMmioU64(frcdAddr + 8UL);
-                if ((high & (1UL << 63)) != 0UL && (ushort)(high & 0xFFFFUL) == bdf)
+                bool clearedAny = false;
+                for (uint i = 0; i < unit->FaultRegCount; i++)
                 {
-                    KernelPlatform.WriteMmioU32(frcdAddr + 12UL, 1u << 31);
-                    clearedAny = true;
+                    ulong frcdAddr = mmio + unit->FaultRegOffset + ((ulong)i * 16UL);
+                    ulong high = KernelPlatform.ReadMmioU64(frcdAddr + 8UL);
+                    if ((high & (1UL << 63)) != 0UL && (ushort)(high & 0xFFFFUL) == bdf)
+                    {
+                        KernelPlatform.WriteMmioU32(frcdAddr + 12UL, 1u << 31);
+                        clearedAny = true;
+                    }
                 }
-            }
-            if (clearedAny)
-            {
-                KernelPlatform.WriteMmioU32(mmio + VtdRegFsts, 0x7Du);
+                if (clearedAny)
+                {
+                    KernelPlatform.WriteMmioU32(mmio + VtdRegFsts, 0x7Du);
+                }
             }
 
             if (_faultCount > 0u)

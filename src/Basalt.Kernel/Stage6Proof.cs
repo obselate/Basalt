@@ -869,7 +869,7 @@ namespace Basalt.Kernel
             return true;
         }
 
-        /// <summary>Gate 4: measures cross-SIP zero-copy RingSignal + WaitSetWait IPC latency, Pico-process syscall bounce latency, and per-call cycle latencies across Calls 0..14.</summary>
+        /// <summary>Gate 4: measures cross-SIP zero-copy RingSignal + WaitSetWait IPC latency, Pico-process syscall bounce latency, and 100-window p50/p99/p100 cycle latencies across Calls 0..14.</summary>
         /// <param name="nvmeId">One-based NVMe device identifier used for Calls 12..14 profiling.</param>
         /// <param name="baselineFrames">Expected free physical frame count after teardown.</param>
         /// <returns>True when IPC, Pico bounce, and 15-call latency measurements complete cleanly with zero leaks.</returns>
@@ -877,8 +877,12 @@ namespace Basalt.Kernel
         {
             ulong ipcHops = 0;
             ulong ipcCycles = 0;
+            ulong ipcP99 = 0;
+            ulong ipcP100 = 0;
             ulong picoBounces = 0;
             ulong picoCycles = 0;
+            ulong picoP99 = 0;
+            ulong picoP100 = 0;
 
             TaskControlBlock* pingTask = TaskManager.CreateEmptyTask(TaskFlags.None);
             TaskControlBlock* pongTask = TaskManager.CreateEmptyTask(TaskFlags.None);
@@ -939,20 +943,22 @@ namespace Basalt.Kernel
 
             ulong tscHz = GetTscHz();
             ulong startTsc = CpuNative.Rdtsc();
-            ulong timeoutTicks = tscHz * 10UL;
+            ulong timeoutTicks = tscHz * 20UL;
+            bool pinToApCores = CpuLocal.OnlineCpuCount >= 3u;
             Scheduler.VerifyPreemption1kHz = false;
+            Scheduler.BspParticipatesInScheduling = !pinToApCores;
             Scheduler.SubmitThread(pongTh, 2u);
             Scheduler.SubmitThread(pingTh, 1u);
 
-            ulong sliceTicks = tscHz / 1000UL;
+            ulong sliceTicks = tscHz / 50UL;
             if (sliceTicks == 0UL)
             {
-                sliceTicks = 2_000_000UL;
+                sliceTicks = 40_000_000UL;
             }
             while ((CpuNative.VolatileReadU64(pingCoord + 4) == 0UL || CpuNative.VolatileReadU64(pongCoord + 4) == 0UL) &&
                    (CpuNative.Rdtsc() - startTsc) < timeoutTicks)
             {
-                if (!Scheduler.TryRunNextOnCurrentCore())
+                if (pinToApCores || !Scheduler.TryRunNextOnCurrentCore())
                 {
                     LocalApic.ArmOneShotTscDeadline(CpuNative.Rdtsc() + sliceTicks);
                     CpuNative.EnableIrqsAndHaltOnce();
@@ -964,6 +970,8 @@ namespace Basalt.Kernel
             {
                 ipcHops = CpuNative.VolatileReadU64(pingCoord + 2);
                 ipcCycles = CpuNative.VolatileReadU64(pingCoord + 3);
+                ipcP99 = CpuNative.VolatileReadU64(pingCoord + 5);
+                ipcP100 = CpuNative.VolatileReadU64(pingCoord + 6);
             }
 
             Scheduler.DrainAndReset();
@@ -993,7 +1001,7 @@ namespace Basalt.Kernel
                         ulong pStart = CpuNative.Rdtsc();
                         while (CpuNative.VolatileReadU64(picoCoord + 4) == 0UL && (CpuNative.Rdtsc() - pStart) < timeoutTicks)
                         {
-                            if (!Scheduler.TryRunNextOnCurrentCore())
+                            if (pinToApCores || !Scheduler.TryRunNextOnCurrentCore())
                             {
                                 LocalApic.ArmOneShotTscDeadline(CpuNative.Rdtsc() + sliceTicks);
                                 CpuNative.EnableIrqsAndHaltOnce();
@@ -1004,6 +1012,8 @@ namespace Basalt.Kernel
                         {
                             picoBounces = CpuNative.VolatileReadU64(picoCoord + 13);
                             picoCycles = CpuNative.VolatileReadU64(picoCoord + 14);
+                            picoP99 = CpuNative.VolatileReadU64(picoCoord + 15);
+                            picoP100 = CpuNative.VolatileReadU64(picoCoord + 16);
                         }
                     }
                 }
@@ -1011,12 +1021,17 @@ namespace Basalt.Kernel
                 TaskManager.DestroyTask(picoTask);
             }
 
-            ulong* callProfile = stackalloc ulong[24];
+            ulong* callProfileP50 = stackalloc ulong[24];
+            ulong* callProfileP99 = stackalloc ulong[24];
+            ulong* callProfileP100 = stackalloc ulong[24];
             for (int m = 0; m < 24; m++)
             {
-                callProfile[m] = 0UL;
+                callProfileP50[m] = 0UL;
+                callProfileP99[m] = 0UL;
+                callProfileP100[m] = 0UL;
             }
             bool profileOk = false;
+            const ulong ProfCoordBytes = 8UL * PageTables.Page4K;
             TaskControlBlock* profTask = TaskManager.CreateEmptyTask(TaskFlags.PicoProcess);
             if (profTask != null)
             {
@@ -1028,8 +1043,8 @@ namespace Basalt.Kernel
                 }
                 if (profLoad == KernelStatus.Ok &&
                     IommuDomainStore.GrantDeviceToTask(profTask, nvmeId, out ulong profDevCap) == KernelStatus.Ok &&
-                    VmoStore.Create(profTask, PageTables.Page4K, 0, out ulong profCoordVmo) == KernelStatus.Ok &&
-                    VmoStore.Map(profTask, 0, profCoordVmo, CoordBaseVirtAddr, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok)
+                    VmoStore.Create(profTask, ProfCoordBytes, 0, out ulong profCoordVmo) == KernelStatus.Ok &&
+                    VmoStore.Map(profTask, 0, profCoordVmo, CoordBaseVirtAddr, 0, ProfCoordBytes, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok)
                 {
                     ulong* profCoord = GetFirstVmoPageVirt(profTask, profCoordVmo);
                     ThreadControlBlock* profTh = profCoord != null ? ThreadManager.CreateThread(profTask, profEntry, 5UL, CoordBaseVirtAddr) : null;
@@ -1042,15 +1057,23 @@ namespace Basalt.Kernel
                         ulong bStart = CpuNative.Rdtsc();
                         while (CpuNative.VolatileReadU64(profCoord + 4) == 0UL && (CpuNative.Rdtsc() - bStart) < timeoutTicks)
                         {
-                            PumpBspSchedulerOnce();
+                            IommuHardware.DrainPendingFaults();
+                            if (pinToApCores || !Scheduler.TryRunNextOnCurrentCore())
+                            {
+                                LocalApic.ArmOneShotTscDeadline(CpuNative.Rdtsc() + sliceTicks);
+                                CpuNative.EnableIrqsAndHaltOnce();
+                            }
                         }
+                        LocalApic.DisarmTimer();
                         if (CpuNative.VolatileReadU64(profCoord + 4) == 1UL)
                         {
                             profileOk = true;
                             for (int m = 0; m < 24; m++)
                             {
-                                callProfile[m] = CpuNative.VolatileReadU64(profCoord + 5 + m);
-                                if (callProfile[m] == 0UL)
+                                callProfileP50[m] = CpuNative.VolatileReadU64(profCoord + 5 + m);
+                                callProfileP99[m] = CpuNative.VolatileReadU64(profCoord + 29 + m);
+                                callProfileP100[m] = CpuNative.VolatileReadU64(profCoord + 53 + m);
+                                if (callProfileP50[m] == 0UL || callProfileP99[m] == 0UL || callProfileP100[m] == 0UL)
                                 {
                                     profileOk = false;
                                 }
@@ -1061,12 +1084,17 @@ namespace Basalt.Kernel
                 Scheduler.DrainAndReset();
                 TaskManager.DestroyTask(profTask);
             }
+            Scheduler.BspParticipatesInScheduling = true;
 
             ulong leaked = ComputeLeakDelta(baselineFrames, PhysicalAllocator.FreeFrameCount);
             bool ok = ipcHops == (TargetIpcRounds * 2UL) &&
                       ipcCycles > 0UL &&
+                      ipcP99 > 0UL &&
+                      ipcP100 > 0UL &&
                       picoBounces == 1000UL &&
                       picoCycles > 0UL &&
+                      picoP99 > 0UL &&
+                      picoP100 > 0UL &&
                       profileOk &&
                       leaked == 0UL;
 
@@ -1079,36 +1107,10 @@ namespace Basalt.Kernel
             Telemetry.FieldDec("leaked", leaked);
             Telemetry.End();
 
-            Telemetry.Begin("stage6", "abi_call_profile", (profileOk && leaked == 0UL) ? "pass" : "fail");
-            Telemetry.FieldDec("tsc_hz", tscHz);
-            Telemetry.FieldDec("c0_vmo_create", callProfile[0]);
-            Telemetry.FieldDec("c1_vmo_map", callProfile[1]);
-            Telemetry.FieldDec("c1_vmo_reprot", callProfile[2]);
-            Telemetry.FieldDec("c1_vmo_unmap", callProfile[3]);
-            Telemetry.FieldDec("c2_cap_grant", callProfile[4]);
-            Telemetry.FieldDec("c3_cap_revoke", callProfile[5]);
-            Telemetry.FieldDec("c3_vmo_close", callProfile[6]);
-            Telemetry.FieldDec("c3_task_close", callProfile[7]);
-            Telemetry.FieldDec("c4_chan_create", callProfile[8]);
-            Telemetry.FieldDec("c5_ring_signal", callProfile[9]);
-            Telemetry.FieldDec("c6_xfer_send", callProfile[10]);
-            Telemetry.FieldDec("c6_xfer_recv", callProfile[11]);
-            Telemetry.FieldDec("c7_thread_spawn", callProfile[12]);
-            Telemetry.FieldDec("c8_thread_yield", callProfile[13]);
-            Telemetry.FieldDec("c9_wait_poll", callProfile[14]);
-            Telemetry.FieldDec("c9_poll_ready", callProfile[15]);
-            Telemetry.FieldDec("c10_task_create", callProfile[16]);
-            Telemetry.FieldDec("c11_pico_reg", callProfile[17]);
-            Telemetry.FieldDec("c12_iommu_bind", callProfile[18]);
-            Telemetry.FieldDec("c12_bind_reuse", callProfile[19]);
-            Telemetry.FieldDec("c12_unbind_iotlb", callProfile[20]);
-            Telemetry.FieldDec("c12_iommu_unbind", callProfile[21]);
-            Telemetry.FieldDec("c13_mmio_bar", callProfile[22]);
-            Telemetry.FieldDec("c14_irq_bind", callProfile[23]);
-            Telemetry.FieldDec("ipc_hop", ipcCycles);
-            Telemetry.FieldDec("pico_bounce", picoCycles);
-            Telemetry.FieldDec("leaked", leaked);
-            Telemetry.End();
+            bool profPass = profileOk && leaked == 0UL;
+            EmitAbiCallProfileEvent("abi_call_profile", tscHz, callProfileP50, ipcCycles, picoCycles, leaked, profPass);
+            EmitAbiCallProfileEvent("abi_call_profile_p99", tscHz, callProfileP99, ipcP99, picoP99, leaked, profPass && ipcP99 > 0UL && picoP99 > 0UL);
+            EmitAbiCallProfileEvent("abi_call_profile_p100", tscHz, callProfileP100, ipcP100, picoP100, leaked, profPass && ipcP100 > 0UL && picoP100 > 0UL);
 
             if (!ok)
             {
@@ -1122,6 +1124,48 @@ namespace Basalt.Kernel
             SerialCom1.WriteDec(picoCycles);
             SerialCom1.WriteLine(" leaked=0)");
             return true;
+        }
+
+        /// <summary>Emits one structured Stage 6 ABI cycle-profile telemetry event for p50, p99, or p100 across all 26 metrics.</summary>
+        /// <param name="gate">Telemetry gate name.</param>
+        /// <param name="tscHz">Calibrated hardware TSC frequency in Hz.</param>
+        /// <param name="vals">Pointer to the 24 per-syscall cycle values.</param>
+        /// <param name="ipcVal">Cross-SIP IPC hop cycle value.</param>
+        /// <param name="picoVal">Pico-process bounce cycle value.</param>
+        /// <param name="leaked">Frame leak delta.</param>
+        /// <param name="passed">True when the profile event succeeded.</param>
+        private static void EmitAbiCallProfileEvent(string gate, ulong tscHz, ulong* vals, ulong ipcVal, ulong picoVal, ulong leaked, bool passed)
+        {
+            Telemetry.Begin("stage6", gate, passed ? "pass" : "fail");
+            Telemetry.FieldDec("tsc_hz", tscHz);
+            Telemetry.FieldDec("c0_vmo_create", vals[0]);
+            Telemetry.FieldDec("c1_vmo_map", vals[1]);
+            Telemetry.FieldDec("c1_vmo_reprot", vals[2]);
+            Telemetry.FieldDec("c1_vmo_unmap", vals[3]);
+            Telemetry.FieldDec("c2_cap_grant", vals[4]);
+            Telemetry.FieldDec("c3_cap_revoke", vals[5]);
+            Telemetry.FieldDec("c3_vmo_close", vals[6]);
+            Telemetry.FieldDec("c3_task_close", vals[7]);
+            Telemetry.FieldDec("c4_chan_create", vals[8]);
+            Telemetry.FieldDec("c5_ring_signal", vals[9]);
+            Telemetry.FieldDec("c6_xfer_send", vals[10]);
+            Telemetry.FieldDec("c6_xfer_recv", vals[11]);
+            Telemetry.FieldDec("c7_thread_spawn", vals[12]);
+            Telemetry.FieldDec("c8_thread_yield", vals[13]);
+            Telemetry.FieldDec("c9_wait_poll", vals[14]);
+            Telemetry.FieldDec("c9_poll_ready", vals[15]);
+            Telemetry.FieldDec("c10_task_create", vals[16]);
+            Telemetry.FieldDec("c11_pico_reg", vals[17]);
+            Telemetry.FieldDec("c12_iommu_bind", vals[18]);
+            Telemetry.FieldDec("c12_bind_reuse", vals[19]);
+            Telemetry.FieldDec("c12_unbind_iotlb", vals[20]);
+            Telemetry.FieldDec("c12_iommu_unbind", vals[21]);
+            Telemetry.FieldDec("c13_mmio_bar", vals[22]);
+            Telemetry.FieldDec("c14_irq_bind", vals[23]);
+            Telemetry.FieldDec("ipc_hop", ipcVal);
+            Telemetry.FieldDec("pico_bounce", picoVal);
+            Telemetry.FieldDec("leaked", leaked);
+            Telemetry.End();
         }
 
         /// <summary>Executes NVME.EXE once in Mode 1 (seed write) or Mode 3 (readback verify) and returns its entry RIP.</summary>
