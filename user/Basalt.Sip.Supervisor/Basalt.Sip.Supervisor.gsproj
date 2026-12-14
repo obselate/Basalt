@@ -19,5 +19,6 @@
     <Compile Include="..\Common\SipServiceProtocol.gs" Link="SipServiceProtocol.gs" />
     <Compile Include="..\Common\VulkanCapsuleProtocol.gs" Link="VulkanCapsuleProtocol.gs" />
     <Compile Include="..\Common\PicoLauncherProtocol.gs" Link="PicoLauncherProtocol.gs" />
+    <Compile Include="..\Common\InputNetworkProtocol.gs" Link="InputNetworkProtocol.gs" />
   </ItemGroup>
 </Project>

@@ -161,7 +161,10 @@ public shared class ServiceBus {
     /// @param outConsoleCOk Receives 1 when unmodified C qoiconv checks passed, or a diagnostic code.
     /// @param outConsoleRustOk Receives 1 when unmodified multi-threaded Rust brotli checks passed, or a diagnostic code.
     /// @param outConsoleHash Receives the combined XOR 64-bit FNV-1a digest of console codec outputs.
-    /// @returns True when all core services, graphics, guest apps, and console tool checks succeeded.
+    /// @param outUsbXhciOk Receives 1 when Ring-3 USB xHCI HID input and compositor focus checks passed, or a diagnostic code.
+    /// @param outNetIpv4Ok Receives 1 when Ring-3 VirtIO-Net IPv4/ARP/ICMP/UDP/TCP checks passed, or a diagnostic code.
+    /// @param outIoDigest Receives the combined deterministic 64-bit interactive I/O verification digest.
+    /// @returns True when all core services, graphics, guest apps, console tools, and interactive I/O checks succeeded.
     public func BootAndVerifyServices(
         bootInfoVaddr uint64,
         seed uint64,
@@ -180,7 +183,10 @@ public shared class ServiceBus {
         out outCRustFrameHash uint64,
         out outConsoleCOk uint64,
         out outConsoleRustOk uint64,
-        out outConsoleHash uint64
+        out outConsoleHash uint64,
+        out outUsbXhciOk uint64,
+        out outNetIpv4Ok uint64,
+        out outIoDigest uint64
     ) bool {
         outSvcBusOk = 0UL
         outFsPersistedOk = 0UL
@@ -198,6 +204,9 @@ public shared class ServiceBus {
         outConsoleCOk = 0UL
         outConsoleRustOk = 0UL
         outConsoleHash = 0UL
+        outUsbXhciOk = 0UL
+        outNetIpv4Ok = 0UL
+        outIoDigest = 0UL
         _seed = seed
         _nextCtrlReqId = 1UL
         _nvmeRestartCount = 0U
@@ -403,6 +412,13 @@ public shared class ServiceBus {
             outGpuVkOk = GraphicsServiceHost.LastStartError
             ShutdownAllServices()
             outSvcBusOk = 0xDEAD3C01UL
+            return false
+        }
+
+        if !IoServiceHost.StartIoStack(bootInfoVaddr, _faultEp, TrackedHandlesBase) {
+            outUsbXhciOk = IoServiceHost.LastStartError
+            ShutdownAllServices()
+            outSvcBusOk = 0xDEAD6200UL
             return false
         }
 
@@ -647,6 +663,9 @@ public shared class ServiceBus {
         let consoleCOk = SipAbi.ReadU64(ShellResultBase + 0xE8UL)
         let consoleRustOk = SipAbi.ReadU64(ShellResultBase + 0xF0UL)
         let consoleHash = SipAbi.ReadU64(ShellResultBase + 0xF8UL)
+        let usbXhciOk = SipAbi.ReadU64(ShellResultBase + 0x100UL)
+        let netIpv4Ok = SipAbi.ReadU64(ShellResultBase + 0x108UL)
+        let ioDigest = SipAbi.ReadU64(ShellResultBase + 0x110UL)
 
         CleanupShellResources(
             shellTask,
@@ -673,6 +692,9 @@ public shared class ServiceBus {
         outConsoleCOk = consoleCOk
         outConsoleRustOk = consoleRustOk
         outConsoleHash = consoleHash
+        outUsbXhciOk = usbXhciOk
+        outNetIpv4Ok = netIpv4Ok
+        outIoDigest = ioDigest
 
         if shellStatus != 1UL {
             ShutdownAllServices()
@@ -691,6 +713,11 @@ public shared class ServiceBus {
             outSvcBusOk = 0xDEAD3C02UL
             return false
         }
+        if IoServiceHost.UsbHealthy == 0U || IoServiceHost.NetHealthy == 0U {
+            ShutdownAllServices()
+            outSvcBusOk = 0xDEAD6204UL
+            return false
+        }
         if filesVerified != 3UL ||
             roDenials != 3UL ||
             gpuVkOk != 1UL ||
@@ -705,7 +732,10 @@ public shared class ServiceBus {
             cRustFrameHash == 0UL ||
             consoleCOk != 1UL ||
             consoleRustOk != 1UL ||
-            consoleHash != 0x1D32E76576FCFA22UL {
+            consoleHash != 0x1D32E76576FCFA22UL ||
+            usbXhciOk != 1UL ||
+            netIpv4Ok != 1UL ||
+            ioDigest != InputNetworkProtocol.ExpectedIoDigest {
             ShutdownAllServices()
             outSvcBusOk = 0xDEAD3B0BUL
             return false
@@ -723,6 +753,7 @@ public shared class ServiceBus {
             return
         }
 
+        IoServiceHost.ShutdownIoStack()
         GraphicsServiceHost.ShutdownGraphicsStack()
 
         if _fsTask != 0UL {
@@ -1019,6 +1050,10 @@ public shared class ServiceBus {
                 let _ = StartNvmeService()
             } else if faultingTag == GraphicsServiceHost.GpuLaunchTag {
                 let _ = GraphicsServiceHost.RespawnGpuDriver()
+            } else if faultingTag == IoServiceHost.UsbLaunchTag {
+                let _ = IoServiceHost.RespawnUsbDriver()
+            } else if faultingTag == IoServiceHost.NetLaunchTag {
+                let _ = IoServiceHost.RespawnNetDriver()
             }
         }
         return processed
@@ -1182,12 +1217,20 @@ public shared class ServiceBus {
             return GraphicsServiceHost.AcceptCompClient(serverEp, serverRingGrant, AllocCtrlReqId())
         }
 
+        if targetServiceTag == InputNetworkProtocol.ServiceTagHidIn {
+            return IoServiceHost.AcceptUsbClient(serverEp, serverRingGrant, AllocCtrlReqId())
+        }
+
+        if targetServiceTag == InputNetworkProtocol.ServiceTagNetIp {
+            return IoServiceHost.AcceptNetClient(serverEp, serverRingGrant, AllocCtrlReqId())
+        }
+
         let _ = SipAbi.CapRevoke(serverEp, 0UL)
         let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
         return SipServiceProtocol.RpcErrNotFound
     }
 
-    /// Writes 32-byte registered service descriptors for BLK.NVME, FS.ROOT, GPU.VK, UI.COMP, and SUP.DIR into a caller-transferred output VMO grant.
+    /// Writes 32-byte registered service descriptors for BLK.NVME, FS.ROOT, GPU.VK, UI.COMP, SUP.DIR, HID.IN, and NET.IP into a caller-transferred output VMO grant.
     /// @param callerDirEp Calling client's directory endpoint handle.
     /// @param outCount Receives the number of 32-byte service records written.
     /// @returns RpcOk on success, or an explicit negative RPC error code.
@@ -1234,11 +1277,23 @@ public shared class ServiceBus {
         SipAbi.WriteU32(DirListScratchBase + 0x90UL, 0U)
         SipAbi.WriteU32(DirListScratchBase + 0x94UL, 3U)
         SipAbi.WriteU32(DirListScratchBase + 0x98UL, 1U)
+
+        SipAbi.WriteU64(DirListScratchBase + 0xA0UL, InputNetworkProtocol.ServiceTagHidIn)
+        SipAbi.WriteU64(DirListScratchBase + 0xA8UL, IoServiceHost.UsbLaunchTag)
+        SipAbi.WriteU32(DirListScratchBase + 0xB0UL, IoServiceHost.UsbRestartCount)
+        SipAbi.WriteU32(DirListScratchBase + 0xB4UL, IoServiceHost.UsbSessions)
+        SipAbi.WriteU32(DirListScratchBase + 0xB8UL, IoServiceHost.UsbHealthy)
+
+        SipAbi.WriteU64(DirListScratchBase + 0xC0UL, InputNetworkProtocol.ServiceTagNetIp)
+        SipAbi.WriteU64(DirListScratchBase + 0xC8UL, IoServiceHost.NetLaunchTag)
+        SipAbi.WriteU32(DirListScratchBase + 0xD0UL, IoServiceHost.NetRestartCount)
+        SipAbi.WriteU32(DirListScratchBase + 0xD4UL, IoServiceHost.NetSessions)
+        SipAbi.WriteU32(DirListScratchBase + 0xD8UL, IoServiceHost.NetHealthy)
         SipAbi.MemoryFence()
 
         let _ = SipAbi.VmoUnmap(0UL, outVmoGrant, DirListScratchBase, 0UL, 4096UL)
         let _ = SipAbi.CapRevoke(outVmoGrant, 1UL)
-        outCount = 5UL
+        outCount = 7UL
         return SipServiceProtocol.RpcOk
     }
 

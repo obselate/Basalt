@@ -11,10 +11,10 @@ using System.Xml.Linq;
 
 namespace Basalt.Verify
 {
-    /// <summary>Audits 100% XML documentation coverage across all nineteen compiled Basalt assemblies via System.Reflection.Metadata.</summary>
+    /// <summary>Audits 100% XML documentation coverage across all twenty-one compiled Basalt assemblies via System.Reflection.Metadata.</summary>
     internal static class XmlDocCoverageAudit
     {
-        /// <summary>Verifies every non-compiler-generated symbol across ZeroCore, Kernel, SIP runtime/heap bridges, all twelve G# SIPs, Tests, ImageBuilder, and Verify assemblies.</summary>
+        /// <summary>Verifies every non-compiler-generated symbol across ZeroCore, Kernel, SIP runtime/heap bridges, all fourteen G# SIPs, Tests, ImageBuilder, and Verify assemblies.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         internal static void VerifyAllAssemblies(string repoRoot)
         {
@@ -36,6 +36,8 @@ namespace Basalt.Verify
                 AssemblyPair(repoRoot, "user", "Basalt.Sip.ChaosInspector"),
                 AssemblyPair(repoRoot, "user", "Basalt.Sip.AbiClient"),
                 AssemblyPair(repoRoot, "user", "Basalt.Sip.Diagnostics"),
+                AssemblyPair(repoRoot, "user", "Basalt.Sip.UsbInput"),
+                AssemblyPair(repoRoot, "user", "Basalt.Sip.Network"),
                 AssemblyPair(repoRoot, "tests", "Basalt.Kernel.Tests"),
                 AssemblyPair(repoRoot, "tools", "Basalt.ImageBuilder"),
                 AssemblyPair(repoRoot, "tools", "Basalt.Verify")

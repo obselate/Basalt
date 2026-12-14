@@ -569,7 +569,7 @@ public shared class GraphicsServiceHost {
             if SipAbi.WaitSetWait(0UL, _compThread, 1UL, SipAbi.WaitAny, 0UL, out pollIdx) == 0L {
                 break
             }
-            if SipAbi.ReadU64(CompCtrlRingBase + 0x20UL) != 0UL {
+            if SipAbi.ReadU64(CompCtrlRingBase + 0x20UL) > 1UL {
                 break
             }
             let _ = SipAbi.ThreadYield()

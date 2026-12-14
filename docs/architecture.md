@@ -134,3 +134,15 @@ Foreign applications run natively on the host CPU without full-machine virtualiz
 | **POSIX-backed Win32 translation daemons** | Bridged NT handles, multi-object waits, and `PE32+` images onto Unix `fork`, POSIX signals, and central coordination sockets | The native kernel directly provides NT-style capability handles, multi-wait sets, and `PE32+` loading, enabling compact `G#` GameCore `.dll` shims to map 1-to-1 in user space |
 | **OS-bundled DirectX and OpenGL driver stacks** | Maintained parallel graphics API pipelines inside the operating system | Standardizing the OS strictly on Vulkan unifies native and cross-OS rendering, while legacy DirectX or OpenGL translation remains an optional per-application user-space `.dll` or `.so` layered over `vulkan-1.dll` |
 | **Custom binary linkers and multi-language systems toolchains** | Worked around 16-bit BIOS bootloaders, fragmented C cross-compilers, and mismatched language runtimes | Direct 64-bit UEFI `PE32+` boot, `.NET 11` `ilc` + `lld-link /Brepro` with a compact `.S` stub, and unified `.NET` CIL compilation cover both Ring-0 `C#` and user-space `G#` in one deterministic toolchain |
+
+---
+
+## 7. Roadmap
+
+With the Ring-0 15-call capability ABI frozen (`ABI-03`), post-freeze development progresses through five focused tracks without breaking binary compatibility:
+
+1. **Interactive Ring-3 I/O Drivers (`XHCI.EXE` and `NET.EXE`):** Hardware Ring-3 USB 3.0 xHCI HID keyboard and mouse input (`HID.IN`) and VirtIO-Net Ethernet/ARP/IPv4/ICMP/UDP/TCP networking (`NET.IP`) running strictly behind hardware `IOMMU` DMA isolation and mediated `MSI-X`, wired into interactive compositor pointer focus and Z-order management.
+2. **Dynamic Shared-Library Loading:** Ring-3 ELF `PT_INTERP` dynamic linker (`ld-linux-x86-64.so.2` / `musl` libc) and multi-DLL PE32+ transitive import resolution inside `PICOHOST.EXE` so dynamically linked Linux and Windows binaries execute without static-PIE recompilation.
+3. **Broader C++ and DirectX Compatibility:** Expanded Win64 / POSIX Library-OS surface in `PICOHOST.EXE` covering C++ exception unwinding, sockets over `NET.IP`, input event routing over `HID.IN`, and `DXGI` / `D3D12` translation onto the Ring-3 Vulkan GPU capsule (`GPU.VK`).
+4. **Hardware AMD-Vi and Bare-Metal Vendor GPU Bring-Up:** Real bare-metal validation of AMD-Vi (`IVRS`) alongside Intel VT-d (`DMAR`), native PCIe vendor GPU drivers (AMD RDNA / Intel Xe / NVIDIA OpenRM) in isolated Ring-3 `GPU.VK` capsules, and real-hardware NVMe / USB / NIC qualification.
+5. **User-Space Desktop Experience and `.NET` Package Extensibility:** Designing how Basalt presents itself to users as an interactive desktop environment (window management, launcher, terminal, file browser, and capability-scoped app permissions) paired with a capability-aware `.NET` NativeAOT package manager allowing users to install modular Ring-3 user-space extensions and compatibility personalities (such as POSIX or BSD service packages) without bloating the minimal base OS image.

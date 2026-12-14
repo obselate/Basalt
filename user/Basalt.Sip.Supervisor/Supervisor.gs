@@ -618,6 +618,9 @@ public shared class SupervisorProgram {
         var consoleCOk uint64 = 0UL
         var consoleRustOk uint64 = 0UL
         var consoleHash uint64 = 0UL
+        var usbXhciOk uint64 = 0UL
+        var netIpv4Ok uint64 = 0UL
+        var ioDigest uint64 = 0UL
         if !ServiceBus.BootAndVerifyServices(
             bootInfoVaddr,
             seed,
@@ -636,7 +639,10 @@ public shared class SupervisorProgram {
             out cRustFrameHash,
             out consoleCOk,
             out consoleRustOk,
-            out consoleHash
+            out consoleHash,
+            out usbXhciOk,
+            out netIpv4Ok,
+            out ioDigest
         ) {
             SipAbi.WriteU64(resultVaddr + 0x40UL, gopOk)
             SipAbi.WriteU64(resultVaddr + 0x48UL, gpuOk)
@@ -657,6 +663,9 @@ public shared class SupervisorProgram {
             SipAbi.WriteU64(resultVaddr + 0xD0UL, consoleCOk)
             SipAbi.WriteU64(resultVaddr + 0xD8UL, consoleRustOk)
             SipAbi.WriteU64(resultVaddr + 0xE0UL, consoleHash)
+            SipAbi.WriteU64(resultVaddr + 0xE8UL, usbXhciOk)
+            SipAbi.WriteU64(resultVaddr + 0xF0UL, netIpv4Ok)
+            SipAbi.WriteU64(resultVaddr + 0xF8UL, ioDigest)
             SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD110DUL)
             SipAbi.MemoryFence()
             return
@@ -695,6 +704,9 @@ public shared class SupervisorProgram {
         SipAbi.WriteU64(resultVaddr + 0xD0UL, consoleCOk)
         SipAbi.WriteU64(resultVaddr + 0xD8UL, consoleRustOk)
         SipAbi.WriteU64(resultVaddr + 0xE0UL, consoleHash)
+        SipAbi.WriteU64(resultVaddr + 0xE8UL, usbXhciOk)
+        SipAbi.WriteU64(resultVaddr + 0xF0UL, netIpv4Ok)
+        SipAbi.WriteU64(resultVaddr + 0xF8UL, ioDigest)
         SipAbi.MemoryFence()
         SipAbi.WriteU64(resultVaddr + 0x00UL, 1UL)
         SipAbi.MemoryFence()

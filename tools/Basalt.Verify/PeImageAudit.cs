@@ -58,6 +58,8 @@ namespace Basalt.Verify
             string chaosExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "CHAOS.EXE");
             string abiClientCur = Path.Combine(repoRoot, "artifacts", "obj", "ABICLIENT.current.EXE");
             string diagnosticsExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "DIAG.EXE");
+            string xhciExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "XHCI.EXE");
+            string netExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "NET.EXE");
             string elfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTELF.ELF");
             string peBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTPE.EXE");
             string appElfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPELF.ELF");
@@ -80,6 +82,8 @@ namespace Basalt.Verify
             string chaosHash1 = ProcessRunner.ComputeSha256(chaosExe);
             string abiClientHash1 = ProcessRunner.ComputeSha256(abiClientCur);
             string diagHash1 = ProcessRunner.ComputeSha256(diagnosticsExe);
+            string xhciHash1 = ProcessRunner.ComputeSha256(xhciExe);
+            string netHash1 = ProcessRunner.ComputeSha256(netExe);
             string elfHash1 = ProcessRunner.ComputeSha256(elfBin);
             string peHash1 = ProcessRunner.ComputeSha256(peBin);
             string appElfHash1 = ProcessRunner.ComputeSha256(appElfBin);
@@ -109,6 +113,8 @@ namespace Basalt.Verify
             string chaosRepro = Path.Combine(repoRoot, "artifacts", "obj", "CHAOS.repro.EXE");
             string abiClientRepro = Path.Combine(repoRoot, "artifacts", "obj", "ABICLIENT.repro.EXE");
             string diagRepro = Path.Combine(repoRoot, "artifacts", "obj", "DIAG.repro.EXE");
+            string xhciRepro = Path.Combine(repoRoot, "artifacts", "obj", "XHCI.repro.EXE");
+            string netRepro = Path.Combine(repoRoot, "artifacts", "obj", "NET.repro.EXE");
             string elfRepro = Path.Combine(repoRoot, "artifacts", "obj", "GUESTELF.repro.ELF");
             string peRepro = Path.Combine(repoRoot, "artifacts", "obj", "GUESTPE.repro.EXE");
             string appElfRepro = Path.Combine(repoRoot, "artifacts", "obj", "APPELF.repro.ELF");
@@ -131,6 +137,8 @@ namespace Basalt.Verify
             string chaosHash2 = ProcessRunner.ComputeSha256(chaosRepro);
             string abiClientHash2 = ProcessRunner.ComputeSha256(abiClientRepro);
             string diagHash2 = ProcessRunner.ComputeSha256(diagRepro);
+            string xhciHash2 = ProcessRunner.ComputeSha256(xhciRepro);
+            string netHash2 = ProcessRunner.ComputeSha256(netRepro);
             string elfHash2 = ProcessRunner.ComputeSha256(elfRepro);
             string peHash2 = ProcessRunner.ComputeSha256(peRepro);
             string appElfHash2 = ProcessRunner.ComputeSha256(appElfRepro);
@@ -194,6 +202,14 @@ namespace Basalt.Verify
             {
                 throw new InvalidOperationException($"Reproducible /Brepro DIAG.EXE mismatch: {diagHash1} != {diagHash2}");
             }
+            if (!string.Equals(xhciHash1, xhciHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro XHCI.EXE mismatch: {xhciHash1} != {xhciHash2}");
+            }
+            if (!string.Equals(netHash1, netHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro NET.EXE mismatch: {netHash1} != {netHash2}");
+            }
             if (!string.Equals(elfHash1, elfHash2, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException($"Reproducible GUESTELF.ELF mismatch: {elfHash1} != {elfHash2}");
@@ -235,7 +251,7 @@ namespace Basalt.Verify
                 throw new InvalidOperationException($"Reproducible BROTLI.ELF mismatch: {brotliHash1} != {brotliHash2}");
             }
 
-            Console.WriteLine($"[VERIFY] Reproducible /Brepro builds ok (boot={hash1.Substring(0, 12)} sup={supHash1.Substring(0, 12)} bench={benchHash1.Substring(0, 12)} pico={picoHash1.Substring(0, 12)} nvme={nvmeHash1.Substring(0, 12)} fs={fsHash1.Substring(0, 12)} shell={shellHash1.Substring(0, 12)} gpu={gpuHash1.Substring(0, 12)} comp={compHash1.Substring(0, 12)} fuzz={fuzzHash1.Substring(0, 12)} chaos={chaosHash1.Substring(0, 12)} abiclient={abiClientHash1.Substring(0, 12)} diag={diagHash1.Substring(0, 12)} elf={elfHash1.Substring(0, 12)} pe={peHash1.Substring(0, 12)} appelf={appElfHash1.Substring(0, 12)} apppe={appPeHash1.Substring(0, 12)} apprust={appRustHash1.Substring(0, 12)} appcelf={appCElfHash1.Substring(0, 12)} appcwin={appCWinHash1.Substring(0, 12)} scenedll={sceneDllHash1.Substring(0, 12)} qoiconv={qoiconvHash1.Substring(0, 12)} brotli={brotliHash1.Substring(0, 12)})");
+            Console.WriteLine($"[VERIFY] Reproducible /Brepro builds ok (boot={hash1.Substring(0, 12)} sup={supHash1.Substring(0, 12)} bench={benchHash1.Substring(0, 12)} pico={picoHash1.Substring(0, 12)} nvme={nvmeHash1.Substring(0, 12)} fs={fsHash1.Substring(0, 12)} shell={shellHash1.Substring(0, 12)} gpu={gpuHash1.Substring(0, 12)} comp={compHash1.Substring(0, 12)} fuzz={fuzzHash1.Substring(0, 12)} chaos={chaosHash1.Substring(0, 12)} abiclient={abiClientHash1.Substring(0, 12)} diag={diagHash1.Substring(0, 12)} xhci={xhciHash1.Substring(0, 12)} net={netHash1.Substring(0, 12)} elf={elfHash1.Substring(0, 12)} pe={peHash1.Substring(0, 12)} appelf={appElfHash1.Substring(0, 12)} apppe={appPeHash1.Substring(0, 12)} apprust={appRustHash1.Substring(0, 12)} appcelf={appCElfHash1.Substring(0, 12)} appcwin={appCWinHash1.Substring(0, 12)} scenedll={sceneDllHash1.Substring(0, 12)} qoiconv={qoiconvHash1.Substring(0, 12)} brotli={brotliHash1.Substring(0, 12)})");
             return hash1;
         }
 

@@ -83,6 +83,9 @@ public shared class VulkanCapsuleProtocol {
     /// UI.COMP RPC opcode querying active window count, composited frame count, last frame digest, and GPU reconnect stats.
     public const CompOpQueryStats uint32 = 5U
 
+    /// UI.COMP RPC opcode delivering pointer coordinates and button state for window hit-testing, focus, and Z-order raise.
+    public const CompOpPointerInput uint32 = 6U
+
     /// Vulkan command packet opcode beginning a rendering pass on a registered target image (24 bytes).
     public const VkCmdBeginRendering uint32 = 1U
 

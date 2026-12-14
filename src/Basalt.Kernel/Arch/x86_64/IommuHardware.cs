@@ -584,6 +584,7 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <param name="pageCount">Number of contiguous 4 KiB pages affected.</param>
         /// <param name="wasPresent">True when unmapping or replacing an existing translation, false for a new mapping.</param>
         /// <returns>True once hardware confirmed completion or no invalidation was required.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static bool FlushIotlbRangeSynchronous(byte unitIndex, ushort domainId, ulong iova, uint pageCount, bool wasPresent)
         {
             if (unitIndex >= ActiveUnitCount)

@@ -338,6 +338,7 @@ namespace Basalt.Kernel.Platform
         /// <param name="pageCount">Number of contiguous 4 KiB pages affected.</param>
         /// <param name="wasPresent">True when removing or replacing an existing mapping, or false for a newly mapped range.</param>
         /// <returns>True once hardware confirmed completion or no flush was required.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static bool IommuSyncIotlbRange(byte unitIndex, ushort domainId, ulong iova, uint pageCount, bool wasPresent)
         {
             return IommuHardware.FlushIotlbRangeSynchronous(unitIndex, domainId, iova, pageCount, wasPresent);

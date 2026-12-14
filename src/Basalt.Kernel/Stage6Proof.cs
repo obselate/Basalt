@@ -1012,12 +1012,17 @@ namespace Basalt.Kernel
                         Scheduler.VerifyPreemption1kHz = false;
                         Scheduler.SubmitThread(profTh, 1u);
                         ulong bStart = CpuNative.Rdtsc();
+                        ulong profPollTicks = tscHz / 8UL;
+                        if (profPollTicks == 0UL)
+                        {
+                            profPollTicks = sliceTicks;
+                        }
                         while (CpuNative.VolatileReadU64(profCoord + 4) == 0UL && (CpuNative.Rdtsc() - bStart) < timeoutTicks)
                         {
                             IommuHardware.DrainPendingFaults();
                             if (pinToApCores || !Scheduler.TryRunNextOnCurrentCore())
                             {
-                                LocalApic.ArmOneShotTscDeadline(CpuNative.Rdtsc() + sliceTicks);
+                                LocalApic.ArmOneShotTscDeadline(CpuNative.Rdtsc() + profPollTicks);
                                 CpuNative.EnableIrqsAndHaltOnce();
                             }
                         }
