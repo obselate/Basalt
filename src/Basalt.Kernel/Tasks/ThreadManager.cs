@@ -156,6 +156,9 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Round-robin cursor distributing spawned Ring-3 threads across all online SMP cores.</summary>
         private static uint _nextSpawnCpuCursor;
 
+        /// <summary>Roving cursor locating the next free thread control block slot under TaskLock.</summary>
+        private static int _nextFreeThreadSlot;
+
         /// <summary>Static storage backing all thread control blocks.</summary>
         private static ThreadTableStorage _threads;
 
@@ -181,6 +184,7 @@ namespace Basalt.Kernel.Tasks
                 }
             }
             _nextSpawnCpuCursor = 0;
+            _nextFreeThreadSlot = 0;
         }
 
         /// <summary>Returns a pointer to the thread control block at zero-based slot <paramref name="index"/>.</summary>
@@ -308,11 +312,14 @@ namespace Basalt.Kernel.Tasks
             ulong argR14)
         {
             int slot = -1;
-            for (int i = 0; i < MaxThreads; i++)
+            int startSlot = _nextFreeThreadSlot;
+            for (int step = 0; step < MaxThreads; step++)
             {
+                int i = (startSlot + step) & (MaxThreads - 1);
                 if (GetThreadSlot(i)->State == ThreadState.Free)
                 {
                     slot = i;
+                    _nextFreeThreadSlot = (i + 1) & (MaxThreads - 1);
                     break;
                 }
             }
@@ -578,6 +585,13 @@ namespace Basalt.Kernel.Tasks
                 SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
                 SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
 
+                if (!TaskManager.IsTaskAliveLocked(caller))
+                {
+                    IrqSpinLock.Release(vlk, vTok);
+                    IrqSpinLock.Release(tlk, tTok);
+                    return KernelStatus.InvalidHandle;
+                }
+
                 TaskControlBlock* targetTask = caller;
                 if (taskHandle != 0)
                 {
@@ -594,26 +608,13 @@ namespace Basalt.Kernel.Tasks
                         return KernelStatus.AccessDenied;
                     }
                     targetTask = TaskManager.GetTaskById(tSlot->ObjectId);
-                    if (targetTask == null ||
-                        targetTask->ObjectGeneration != tSlot->TargetGeneration ||
-                        targetTask->State == TaskState.Free ||
-                        targetTask->State == TaskState.Killed ||
-                        targetTask->State == TaskState.Stopping ||
-                        targetTask->State == TaskState.Frozen)
+                    if (!TaskManager.IsTaskAliveLocked(targetTask) ||
+                        targetTask->ObjectGeneration != tSlot->TargetGeneration)
                     {
                         IrqSpinLock.Release(vlk, vTok);
                         IrqSpinLock.Release(tlk, tTok);
                         return KernelStatus.InvalidHandle;
                     }
-                }
-                else if (caller->State == TaskState.Free ||
-                         caller->State == TaskState.Killed ||
-                         caller->State == TaskState.Stopping ||
-                         caller->State == TaskState.Frozen)
-                {
-                    IrqSpinLock.Release(vlk, vTok);
-                    IrqSpinLock.Release(tlk, tTok);
-                    return KernelStatus.InvalidHandle;
                 }
 
                 if (!PageTables.IsUserExecutableAddress(targetTask->Pml4Physical, entryRip))
@@ -666,7 +667,14 @@ namespace Basalt.Kernel.Tasks
                 }
 
                 uint online = CpuLocal.OnlineCpuCount > 0 ? CpuLocal.OnlineCpuCount : 1u;
-                targetCpu = _nextSpawnCpuCursor % online;
+                if (!Scheduler.BspParticipatesInScheduling && online > 1u)
+                {
+                    targetCpu = 1u + (_nextSpawnCpuCursor % (online - 1u));
+                }
+                else
+                {
+                    targetCpu = _nextSpawnCpuCursor % online;
+                }
                 _nextSpawnCpuCursor++;
 
                 IrqSpinLock.Release(vlk, vTok);
@@ -891,20 +899,20 @@ namespace Basalt.Kernel.Tasks
                 SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
 
                 KernelStatus status;
-                if ((caller->State != TaskState.Ready && caller->State != TaskState.Running) ||
+                if (!TaskManager.IsTaskAliveLocked(caller) ||
                     thread->OwnerTaskId != caller->TaskId)
                 {
                     status = KernelStatus.InvalidHandle;
                 }
                 else
                 {
-                    status = PicoTrap.ValidateRegistration(caller->Flags, caller->Pml4Physical, trapHandlerRip, trapFrameVaddr);
+                    status = PicoTrap.ValidateRegistrationAndResolve(caller->Flags, caller->Pml4Physical, trapHandlerRip, trapFrameVaddr, out ulong framePhys);
                     if (status == KernelStatus.Ok)
                     {
                         thread->PicoTrapHandlerRip = trapHandlerRip;
                         thread->PicoTrapFrameVaddr = trapFrameVaddr;
-                        thread->CachedPicoEpoch = 0UL;
-                        thread->CachedPicoFramePhys = 0UL;
+                        thread->CachedPicoEpoch = PageTables.MutationEpoch;
+                        thread->CachedPicoFramePhys = framePhys;
                         thread->CachedPicoStackPage = 0UL;
                     }
                 }

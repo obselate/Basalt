@@ -11,6 +11,9 @@ namespace Basalt.Kernel.Sched
         /// <summary>True only inside mode=verify preemption stress runs enabling 1 kHz time slices.</summary>
         internal static bool VerifyPreemption1kHz;
 
+        /// <summary>Controls whether CPU 0 accepts scheduled Ring 3 threads when dedicated AP cores are online.</summary>
+        internal static bool BspParticipatesInScheduling = true;
+
         /// <summary>Non-zero while draining all cores back to quiescent idle state.</summary>
         internal static uint DrainStop;
 
@@ -34,6 +37,7 @@ namespace Basalt.Kernel.Sched
         {
             TicklessPolicy.Reset();
             VerifyPreemption1kHz = false;
+            BspParticipatesInScheduling = true;
             fixed (uint* d = &DrainStop)
             fixed (uint* t = &TotalTimerIrqs)
             fixed (uint* p = &TotalTimerPreemptions)
@@ -108,6 +112,21 @@ namespace Basalt.Kernel.Sched
             return false;
         }
 
+        /// <summary>Reports whether any online logical processor currently has at least one queued runnable thread.</summary>
+        /// <returns>True when any online core runqueue is non-empty.</returns>
+        internal static bool HasAnyQueuedRunnableThreads()
+        {
+            uint online = CpuLocal.OnlineCpuCount > 0 ? CpuLocal.OnlineCpuCount : 1u;
+            for (uint c = 0; c < online; c++)
+            {
+                if (TicklessPolicy.PeekRunnableCount(c) != 0u)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         /// <summary>Enqueues <paramref name="thread"/> onto <paramref name="targetCpuId"/> and sends a reschedule IPI if targeting a remote core.</summary>
         /// <param name="thread">Ready thread control block to schedule.</param>
         /// <param name="targetCpuId">Preferred logical processor index.</param>
@@ -119,6 +138,11 @@ namespace Basalt.Kernel.Sched
             }
             uint online = CpuLocal.OnlineCpuCount > 0 ? CpuLocal.OnlineCpuCount : 1u;
             uint cpu = targetCpuId % online;
+            bool avoidBsp = !BspParticipatesInScheduling && online > 1u;
+            if (avoidBsp && cpu == 0u)
+            {
+                cpu = 1u;
+            }
             uint currentCpu = CpuLocal.IsInitialized ? CpuLocal.Current()->CpuId : 0u;
             ulong activeMask;
             fixed (ulong* activePtr = &ActiveRunningCpuMask)
@@ -131,6 +155,10 @@ namespace Basalt.Kernel.Sched
                 for (uint step = 1u; step < online; step++)
                 {
                     uint cand = (cpu + step) % online;
+                    if (avoidBsp && cand == 0u)
+                    {
+                        continue;
+                    }
                     if ((activeMask & (1UL << (int)cand)) == 0UL)
                     {
                         if (TicklessPolicy.PeekRunnableCount(cand) == 0u)

@@ -244,11 +244,7 @@ namespace Basalt.Kernel.Memory
 
             if (phys != 0)
             {
-                ulong* virt = (ulong*)PhysToVirt(phys);
-                for (int i = 0; i < 512; i++)
-                {
-                    virt[i] = 0;
-                }
+                KernelPlatform.ZeroPage4K(PhysToVirt(phys));
             }
             return phys;
         }
@@ -360,11 +356,10 @@ namespace Basalt.Kernel.Memory
 
             if (phys != 0)
             {
-                ulong* virt = (ulong*)PhysToVirt(phys);
-                ulong qwordCount = (ulong)frameCount * 512UL;
-                for (ulong i = 0; i < qwordCount; i++)
+                ulong baseVirt = PhysToVirt(phys);
+                for (uint i = 0; i < frameCount; i++)
                 {
-                    virt[i] = 0;
+                    KernelPlatform.ZeroPage4K(baseVirt + ((ulong)i * Page4K));
                 }
             }
             return phys;
@@ -395,6 +390,10 @@ namespace Basalt.Kernel.Memory
                     {
                         words[wordIdx] |= bit;
                         FreeFrameCount++;
+                        if ((int)wordIdx >= MinSearchWord && (int)wordIdx < _nextSearchWord)
+                        {
+                            _nextSearchWord = (int)wordIdx;
+                        }
                     }
                 }
                 IrqSpinLock.Release(lk, tok);

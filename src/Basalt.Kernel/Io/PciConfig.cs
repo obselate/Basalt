@@ -261,20 +261,30 @@ namespace Basalt.Kernel.Io
 
             ushort defaultDenyCmd = (ushort)((origCmd & ~CmdBusMaster) | CmdMemorySpace | CmdIntxDisable);
             KernelPlatform.WriteMmioU16(ecamFuncPhys + RegCommand, defaultDenyCmd);
+            desc.CachedPciCommand = defaultDenyCmd;
+            desc.CachedCommandState = 0x1B;
         }
 
-        /// <summary>Updates PCI Command Memory Space, Bus Master Enable, and legacy INTx disable bits via ECAM.</summary>
+        /// <summary>Updates PCI Command Memory Space, Bus Master Enable, and legacy INTx disable bits via ECAM, reusing a cached register image when available.</summary>
         /// <param name="ecamFuncPhys">Physical ECAM base address of the PCIe function, or 0 for synthetic devices.</param>
+        /// <param name="cachedCmd">Cached 16-bit PCI Command register value updated in place.</param>
+        /// <param name="hasCachedCmd">True when <paramref name="cachedCmd"/> holds the current register image and ECAM read can be skipped.</param>
         /// <param name="enableMemory">True to enable MMIO BAR decoding.</param>
         /// <param name="enableBusMaster">True to enable PCIe bus-master DMA.</param>
         /// <param name="disableIntx">True to mask legacy INTx pin interrupts.</param>
-        internal static void SetCommandFlags(ulong ecamFuncPhys, bool enableMemory, bool enableBusMaster, bool disableIntx)
+        internal static void UpdateCommandFlags(
+            ulong ecamFuncPhys,
+            ref ushort cachedCmd,
+            bool hasCachedCmd,
+            bool enableMemory,
+            bool enableBusMaster,
+            bool disableIntx)
         {
             if (ecamFuncPhys == 0)
             {
                 return;
             }
-            ushort cmd = KernelPlatform.ReadMmioU16(ecamFuncPhys + RegCommand);
+            ushort cmd = hasCachedCmd ? cachedCmd : KernelPlatform.ReadMmioU16(ecamFuncPhys + RegCommand);
             if (enableMemory)
             {
                 cmd |= CmdMemorySpace;
@@ -295,7 +305,19 @@ namespace Basalt.Kernel.Io
             {
                 cmd |= CmdIntxDisable;
             }
+            cachedCmd = cmd;
             KernelPlatform.WriteMmioU16(ecamFuncPhys + RegCommand, cmd);
+        }
+
+        /// <summary>Updates PCI Command Memory Space, Bus Master Enable, and legacy INTx disable bits via ECAM.</summary>
+        /// <param name="ecamFuncPhys">Physical ECAM base address of the PCIe function, or 0 for synthetic devices.</param>
+        /// <param name="enableMemory">True to enable MMIO BAR decoding.</param>
+        /// <param name="enableBusMaster">True to enable PCIe bus-master DMA.</param>
+        /// <param name="disableIntx">True to mask legacy INTx pin interrupts.</param>
+        internal static void SetCommandFlags(ulong ecamFuncPhys, bool enableMemory, bool enableBusMaster, bool disableIntx)
+        {
+            ushort cmd = 0;
+            UpdateCommandFlags(ecamFuncPhys, ref cmd, hasCachedCmd: false, enableMemory, enableBusMaster, disableIntx);
         }
 
         /// <summary>Enables or disables PCIe MSI-X delivery in the endpoint's MSI-X capability register.</summary>

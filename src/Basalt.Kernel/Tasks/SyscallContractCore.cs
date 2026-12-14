@@ -66,7 +66,7 @@ namespace Basalt.Kernel.Tasks
                 SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
                 SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
 
-                if (!TaskManager.TryResolveAnyHandleLocked(caller, handle, out CapabilitySlot* slot))
+                if (!TaskManager.IsTaskAliveLocked(caller) || !TaskManager.TryResolveAnyHandleLocked(caller, handle, out CapabilitySlot* slot))
                 {
                     status = KernelStatus.InvalidHandle;
                 }
@@ -225,6 +225,13 @@ namespace Basalt.Kernel.Tasks
             {
                 SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
                 SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+
+                if (!TaskManager.IsTaskAliveLocked(caller))
+                {
+                    IrqSpinLock.Release(vlk, vTok);
+                    IrqSpinLock.Release(tlk, tTok);
+                    return KernelStatus.InvalidHandle;
+                }
 
                 uint faultEpId = 0;
                 uint faultEpGen = 0;

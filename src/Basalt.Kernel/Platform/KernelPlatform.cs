@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch.X86_64;
 
 namespace Basalt.Kernel.Platform
@@ -5,6 +7,14 @@ namespace Basalt.Kernel.Platform
     /// <summary>Provides Ring-0 hardware hooks used by pure kernel subsystems that also compile into host tests.</summary>
     internal static unsafe class KernelPlatform
     {
+        /// <summary>Wraps a 32-bit unsigned integer with C# volatile acquire and release semantics for inline TSO access.</summary>
+        [StructLayout(LayoutKind.Sequential)]
+        private struct VolatileCellU32
+        {
+            /// <summary>Volatile 32-bit unsigned integer field.</summary>
+            internal volatile uint Value;
+        }
+
         /// <summary>Fallback held lock-rank mask used during early boot prior to CpuLocal initialization.</summary>
         private static byte _earlyLockRankMask;
 
@@ -14,6 +24,7 @@ namespace Basalt.Kernel.Platform
         /// <summary>Translates a physical address to its active kernel virtual address.</summary>
         /// <param name="phys">The physical byte address.</param>
         /// <returns>The direct-mapped higher-half virtual address when paging is active, or <paramref name="phys"/> during early identity boot.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static ulong PhysToVirt(ulong phys)
         {
             return PageTables.IsActive ? (PageTables.HigherHalfBase + phys) : phys;
@@ -24,6 +35,21 @@ namespace Basalt.Kernel.Platform
         internal static void InvalidatePage(ulong vaddr)
         {
             CpuNative.Invlpg(vaddr);
+        }
+
+        /// <summary>Zero-fills a 4 KiB page at virtual address <paramref name="virtAddr"/> using REP STOSQ.</summary>
+        /// <param name="virtAddr">Virtual address of the 4 KiB page to clear.</param>
+        internal static void ZeroPage4K(ulong virtAddr)
+        {
+            CpuNative.ZeroPage4K(virtAddr);
+        }
+
+        /// <summary>Reports whether <paramref name="pml4Phys"/> is currently active in CR3 on this processor.</summary>
+        /// <param name="pml4Phys">Physical address of a task or kernel PML4.</param>
+        /// <returns>True when local TLB invalidations apply to <paramref name="pml4Phys"/>.</returns>
+        internal static bool IsActiveCr3(ulong pml4Phys)
+        {
+            return !CpuLocal.IsInitialized || CpuLocal.Current()->ActiveCr3 == pml4Phys;
         }
 
         /// <summary>Flushes non-global TLB translations on the current processor by reloading CR3.</summary>
@@ -60,6 +86,7 @@ namespace Basalt.Kernel.Platform
         /// <param name="target">Pointer to the 32-bit target.</param>
         /// <param name="value">Addend.</param>
         /// <returns>Previous 32-bit value.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static uint AtomicFetchAddU32(uint* target, uint value)
         {
             return CpuNative.AtomicFetchAddU32(target, value);
@@ -78,28 +105,32 @@ namespace Basalt.Kernel.Platform
         /// <summary>Reads a 32-bit unsigned integer with acquire semantics on x86_64 TSO.</summary>
         /// <param name="target">Pointer to the 32-bit value.</param>
         /// <returns>The loaded value.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static uint AtomicLoadAcquireU32(uint* target)
         {
-            return CpuNative.VolatileReadU32(target);
+            return ((VolatileCellU32*)target)->Value;
         }
 
         /// <summary>Writes a 32-bit unsigned integer with release semantics on x86_64 TSO.</summary>
         /// <param name="target">Pointer to the 32-bit target.</param>
         /// <param name="value">Value to store.</param>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static void AtomicStoreReleaseU32(uint* target, uint value)
         {
-            CpuNative.VolatileWriteU32(target, value);
+            ((VolatileCellU32*)target)->Value = value;
         }
 
         /// <summary>Writes a 64-bit unsigned integer with release semantics on x86_64 TSO.</summary>
         /// <param name="target">Pointer to the 64-bit target.</param>
         /// <param name="value">Value to store.</param>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static void AtomicStoreReleaseU64(ulong* target, ulong value)
         {
             CpuNative.VolatileWriteU64(target, value);
         }
 
         /// <summary>Services any pending cross-core TLB shootdown IPI targeting this core while spinning with IF=0.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static void PollIpiWhileSpinning()
         {
             TlbShootdown.ServicePendingIfTargeted();
@@ -131,6 +162,7 @@ namespace Basalt.Kernel.Platform
         }
 
         /// <summary>Emits a CPU pause hint inside spin-wait loops.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static void SpinPause()
         {
             CpuNative.SpinPause();
@@ -253,6 +285,7 @@ namespace Basalt.Kernel.Platform
         /// <summary>Writes a volatile 64-bit hardware MMIO register at physical address <paramref name="physAddr"/>.</summary>
         /// <param name="physAddr">8-byte-aligned physical address.</param>
         /// <param name="value">64-bit value to store.</param>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static void WriteMmioU64(ulong physAddr, ulong value)
         {
             CpuNative.VolatileWriteU64((ulong*)PhysToVirt(physAddr), value);
@@ -261,6 +294,7 @@ namespace Basalt.Kernel.Platform
         /// <summary>Flushes a modified IOMMU translation table cache line when hardware page-walk coherency is absent.</summary>
         /// <param name="virtAddr">Virtual address inside the modified table entry.</param>
         /// <param name="coherent">True when hardware IOMMU page walks snoop CPU caches.</param>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static void FlushCacheLineIfNeeded(ulong virtAddr, bool coherent)
         {
             if (!coherent)
@@ -295,6 +329,18 @@ namespace Basalt.Kernel.Platform
         internal static bool IommuSyncIotlb(byte unitIndex, ushort domainId)
         {
             return IommuHardware.FlushIotlbSynchronous(unitIndex, domainId);
+        }
+
+        /// <summary>Executes a page-selective or domain-selective synchronous IOTLB invalidation for a DMA mapping update.</summary>
+        /// <param name="unitIndex">Owning IOMMU hardware unit index.</param>
+        /// <param name="domainId">Non-zero hardware domain identifier.</param>
+        /// <param name="iova">4 KiB-aligned starting I/O virtual address.</param>
+        /// <param name="pageCount">Number of contiguous 4 KiB pages affected.</param>
+        /// <param name="wasPresent">True when removing or replacing an existing mapping, or false for a newly mapped range.</param>
+        /// <returns>True once hardware confirmed completion or no flush was required.</returns>
+        internal static bool IommuSyncIotlbRange(byte unitIndex, ushort domainId, ulong iova, uint pageCount, bool wasPresent)
+        {
+            return IommuHardware.FlushIotlbRangeSynchronous(unitIndex, domainId, iova, pageCount, wasPresent);
         }
 
         /// <summary>Programs an IOMMU interrupt-remapping entry, flushes IEC synchronously, and updates the hardware MSI-X table entry.</summary>

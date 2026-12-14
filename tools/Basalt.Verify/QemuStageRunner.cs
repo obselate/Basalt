@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
+using System.Threading;
 
 namespace Basalt.Verify
 {
@@ -721,51 +722,63 @@ namespace Basalt.Verify
             }
 
             TelemetryEvent prof = TelemetryParser.RequirePass(events, "stage6", "abi_call_profile");
+            TelemetryEvent profP99 = TelemetryParser.RequirePass(events, "stage6", "abi_call_profile_p99");
+            TelemetryEvent profP100 = TelemetryParser.RequirePass(events, "stage6", "abi_call_profile_p100");
             ulong profTscHz = prof.GetUInt64("tsc_hz");
+            (string Key, ulong PriorP50)[] latencyBudgets =
+            [
+                ("c0_vmo_create", 2898UL),
+                ("c1_vmo_map", 1071UL),
+                ("c1_vmo_reprot", 1863UL),
+                ("c1_vmo_unmap", 2160UL),
+                ("c2_cap_grant", 603UL),
+                ("c3_cap_revoke", 2475UL),
+                ("c3_vmo_close", 1539UL),
+                ("c3_task_close", 18576UL),
+                ("c4_chan_create", 693UL),
+                ("c5_ring_signal", 235UL),
+                ("c6_xfer_send", 702UL),
+                ("c6_xfer_recv", 378UL),
+                ("c7_thread_spawn", 25740UL),
+                ("c8_thread_yield", 6634UL),
+                ("c9_wait_poll", 264UL),
+                ("c9_poll_ready", 297UL),
+                ("c10_task_create", 7650UL),
+                ("c11_pico_reg", 394UL),
+                ("c12_iommu_bind", 908604UL),
+                ("c12_bind_reuse", 87516UL),
+                ("c12_unbind_iotlb", 29016UL),
+                ("c12_iommu_unbind", 926640UL),
+                ("c13_mmio_bar", 48888UL),
+                ("c14_irq_bind", 304902UL),
+                ("ipc_hop", 729UL),
+                ("pico_bounce", 223UL)
+            ];
             if (profTscHz == 0UL ||
-                prof.GetUInt64("c0_vmo_create") == 0UL ||
-                prof.GetUInt64("c1_vmo_map") == 0UL ||
-                prof.GetUInt64("c1_vmo_reprot") == 0UL ||
-                prof.GetUInt64("c1_vmo_unmap") == 0UL ||
-                prof.GetUInt64("c2_cap_grant") == 0UL ||
-                prof.GetUInt64("c3_cap_revoke") == 0UL ||
-                prof.GetUInt64("c3_vmo_close") == 0UL ||
-                prof.GetUInt64("c3_task_close") == 0UL ||
-                prof.GetUInt64("c4_chan_create") == 0UL ||
-                prof.GetUInt64("c5_ring_signal") == 0UL ||
-                prof.GetUInt64("c6_xfer_send") == 0UL ||
-                prof.GetUInt64("c6_xfer_recv") == 0UL ||
-                prof.GetUInt64("c7_thread_spawn") == 0UL ||
-                prof.GetUInt64("c8_thread_yield") == 0UL ||
-                prof.GetUInt64("c9_wait_poll") == 0UL ||
-                prof.GetUInt64("c9_poll_ready") == 0UL ||
-                prof.GetUInt64("c10_task_create") == 0UL ||
-                prof.GetUInt64("c11_pico_reg") == 0UL ||
-                prof.GetUInt64("c12_iommu_bind") == 0UL ||
-                prof.GetUInt64("c12_bind_reuse") == 0UL ||
-                prof.GetUInt64("c12_unbind_iotlb") == 0UL ||
-                prof.GetUInt64("c12_iommu_unbind") == 0UL ||
-                prof.GetUInt64("c13_mmio_bar") == 0UL ||
-                prof.GetUInt64("c14_irq_bind") == 0UL ||
-                prof.GetUInt64("leaked") != 0UL)
+                prof.GetUInt64("leaked") != 0UL ||
+                profP99.GetUInt64("leaked") != 0UL ||
+                profP100.GetUInt64("leaked") != 0UL)
             {
                 throw new InvalidOperationException("Stage 6 abi_call_profile telemetry mismatch");
             }
-            Console.WriteLine(
-                $"[VERIFY] ABI 15-call median cycles (tsc_hz={profTscHz}): " +
-                $"c0={prof.GetUInt64("c0_vmo_create")} " +
-                $"c1_map={prof.GetUInt64("c1_vmo_map")} c1_reprot={prof.GetUInt64("c1_vmo_reprot")} c1_unmap={prof.GetUInt64("c1_vmo_unmap")} " +
-                $"c2={prof.GetUInt64("c2_cap_grant")} " +
-                $"c3_rev={prof.GetUInt64("c3_cap_revoke")} c3_vmo={prof.GetUInt64("c3_vmo_close")} c3_task={prof.GetUInt64("c3_task_close")} " +
-                $"c4={prof.GetUInt64("c4_chan_create")} c5={prof.GetUInt64("c5_ring_signal")} " +
-                $"c6_send={prof.GetUInt64("c6_xfer_send")} c6_recv={prof.GetUInt64("c6_xfer_recv")} " +
-                $"c7={prof.GetUInt64("c7_thread_spawn")} c8={prof.GetUInt64("c8_thread_yield")} " +
-                $"c9_empty={prof.GetUInt64("c9_wait_poll")} c9_ready={prof.GetUInt64("c9_poll_ready")} " +
-                $"c10={prof.GetUInt64("c10_task_create")} c11={prof.GetUInt64("c11_pico_reg")} " +
-                $"c12_bind_init={prof.GetUInt64("c12_iommu_bind")} c12_bind_reuse={prof.GetUInt64("c12_bind_reuse")} " +
-                $"c12_unbind_iotlb={prof.GetUInt64("c12_unbind_iotlb")} c12_unbind_teardown={prof.GetUInt64("c12_iommu_unbind")} " +
-                $"c13={prof.GetUInt64("c13_mmio_bar")} c14={prof.GetUInt64("c14_irq_bind")} " +
-                $"ipc_hop={ipcCycles} pico_bounce={picoCycles}");
+            foreach ((string key, ulong priorP50) in latencyBudgets)
+            {
+                ulong v50 = prof.GetUInt64(key);
+                ulong v99 = profP99.GetUInt64(key);
+                ulong v100 = profP100.GetUInt64(key);
+                if (v50 == 0UL || v99 == 0UL || v100 == 0UL)
+                {
+                    throw new InvalidOperationException($"Stage 6 abi_call_profile missing non-zero metric {key}");
+                }
+                if (ProcessRunner.CanAccessKvm() && (v99 >= priorP50 || v100 >= priorP50))
+                {
+                    throw new InvalidOperationException(
+                        $"Stage 6 tail-latency regression on {key}: p50={v50} p99={v99} p100={v100} (must beat prior p50={priorP50})");
+                }
+            }
+            LogAbiProfileLine("p50", profTscHz, prof);
+            LogAbiProfileLine("p99", profTscHz, profP99);
+            LogAbiProfileLine("p100", profTscHz, profP100);
 
             TelemetryEvent autoSup = TelemetryParser.RequirePass(events, "stage6", "autonomous_supervisor_lifecycle");
             if (autoSup.GetUInt64("replacements") != 2UL ||
@@ -790,6 +803,29 @@ namespace Basalt.Verify
 
             AssertAuditEvent(TelemetryParser.RequirePass(events, "stage6", "audit"), expectTasksZero: true, expectVmosZero: true, expectLiveNonZero: false);
             TelemetryParser.RequirePass(events, "stage6", "complete");
+        }
+
+        /// <summary>Prints one compact summary line of all 26 ABI cycle metrics for the requested percentile.</summary>
+        /// <param name="percentile">Percentile label (p50, p99, or p100).</param>
+        /// <param name="tscHz">Calibrated TSC frequency in Hz.</param>
+        /// <param name="ev">Parsed Stage 6 ABI profile telemetry event.</param>
+        private static void LogAbiProfileLine(string percentile, ulong tscHz, TelemetryEvent ev)
+        {
+            Console.WriteLine(
+                $"[VERIFY] ABI 15-call {percentile} cycles (tsc_hz={tscHz}): " +
+                $"c0={ev.GetUInt64("c0_vmo_create")} " +
+                $"c1_map={ev.GetUInt64("c1_vmo_map")} c1_reprot={ev.GetUInt64("c1_vmo_reprot")} c1_unmap={ev.GetUInt64("c1_vmo_unmap")} " +
+                $"c2={ev.GetUInt64("c2_cap_grant")} " +
+                $"c3_rev={ev.GetUInt64("c3_cap_revoke")} c3_vmo={ev.GetUInt64("c3_vmo_close")} c3_task={ev.GetUInt64("c3_task_close")} " +
+                $"c4={ev.GetUInt64("c4_chan_create")} c5={ev.GetUInt64("c5_ring_signal")} " +
+                $"c6_send={ev.GetUInt64("c6_xfer_send")} c6_recv={ev.GetUInt64("c6_xfer_recv")} " +
+                $"c7={ev.GetUInt64("c7_thread_spawn")} c8={ev.GetUInt64("c8_thread_yield")} " +
+                $"c9_empty={ev.GetUInt64("c9_wait_poll")} c9_ready={ev.GetUInt64("c9_poll_ready")} " +
+                $"c10={ev.GetUInt64("c10_task_create")} c11={ev.GetUInt64("c11_pico_reg")} " +
+                $"c12_bind_init={ev.GetUInt64("c12_iommu_bind")} c12_bind_reuse={ev.GetUInt64("c12_bind_reuse")} " +
+                $"c12_unbind_iotlb={ev.GetUInt64("c12_unbind_iotlb")} c12_unbind_teardown={ev.GetUInt64("c12_iommu_unbind")} " +
+                $"c13={ev.GetUInt64("c13_mmio_bar")} c14={ev.GetUInt64("c14_irq_bind")} " +
+                $"ipc_hop={ev.GetUInt64("ipc_hop")} pico_bounce={ev.GetUInt64("pico_bounce")}");
         }
 
         /// <summary>Asserts ACPI MADT, Local APIC timer calibration, and 4-core SMP online events.</summary>
@@ -854,52 +890,155 @@ namespace Basalt.Verify
             }
         }
 
-        /// <summary>Resolves a single host L3 cache domain CPU list covering at least <paramref name="minLogicalCpus"/> logical CPUs so KVM -smp 4 matches one shared L3 topology.</summary>
+        /// <summary>Resolves the least loaded single host L3 cache domain CPU list covering at least <paramref name="minLogicalCpus"/> logical CPUs so KVM -smp 4 matches one shared L3 topology.</summary>
         /// <param name="minLogicalCpus">Minimum required logical CPUs in the selected L3 domain.</param>
         /// <param name="cpuList">Receives the Linux taskset CPU list string when available.</param>
         /// <returns>True when /usr/bin/taskset and a sufficiently wide L3 shared_cpu_list are available.</returns>
         private static bool TryResolveSingleL3CpuList(int minLogicalCpus, out string cpuList)
         {
             cpuList = string.Empty;
-            const string sysfsPath = "/sys/devices/system/cpu/cpu0/cache/index3/shared_cpu_list";
-            if (!File.Exists("/usr/bin/taskset") || !File.Exists(sysfsPath))
+            if (!File.Exists("/usr/bin/taskset"))
             {
                 return false;
             }
-            string raw = File.ReadAllText(sysfsPath).Trim();
-            if (raw.Length == 0)
+
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var candidates = new List<(string RawList, List<int> Cpus)>();
+            for (int c = 0; c < 256; c++)
+            {
+                string sysfsPath = $"/sys/devices/system/cpu/cpu{c}/cache/index3/shared_cpu_list";
+                if (!File.Exists(sysfsPath))
+                {
+                    continue;
+                }
+                string raw = File.ReadAllText(sysfsPath).Trim();
+                if (raw.Length == 0 || !seen.Add(raw))
+                {
+                    continue;
+                }
+                if (TryParseLinuxCpuList(raw, out List<int> cpus) && cpus.Count >= minLogicalCpus)
+                {
+                    candidates.Add((raw, cpus));
+                }
+            }
+
+            if (candidates.Count == 0)
             {
                 return false;
             }
-            int count = 0;
+            if (candidates.Count == 1 || !File.Exists("/proc/stat"))
+            {
+                cpuList = candidates[0].RawList;
+                return true;
+            }
+
+            Dictionary<int, (ulong Busy, ulong Total)> snap0 = ReadProcStatPerCpuTicks();
+            Thread.Sleep(200);
+            Dictionary<int, (ulong Busy, ulong Total)> snap1 = ReadProcStatPerCpuTicks();
+
+            string bestList = candidates[0].RawList;
+            double bestBusyRatio = double.MaxValue;
+            foreach ((string raw, List<int> cpus) in candidates)
+            {
+                ulong busyDelta = 0;
+                ulong totalDelta = 0;
+                foreach (int cpuId in cpus)
+                {
+                    if (snap0.TryGetValue(cpuId, out (ulong Busy, ulong Total) s0) &&
+                        snap1.TryGetValue(cpuId, out (ulong Busy, ulong Total) s1) &&
+                        s1.Total >= s0.Total &&
+                        s1.Busy >= s0.Busy)
+                    {
+                        busyDelta += s1.Busy - s0.Busy;
+                        totalDelta += s1.Total - s0.Total;
+                    }
+                }
+                double ratio = totalDelta > 0UL ? (double)busyDelta / (double)totalDelta : 1.0;
+                if (cpus.Contains(0))
+                {
+                    ratio += 0.03;
+                }
+                if (ratio < bestBusyRatio)
+                {
+                    bestBusyRatio = ratio;
+                    bestList = raw;
+                }
+            }
+
+            cpuList = bestList;
+            return true;
+        }
+
+        /// <summary>Parses a Linux sysfs CPU list string such as 0-3,8-11 into individual logical CPU identifiers.</summary>
+        /// <param name="raw">Trimmed Linux CPU list string.</param>
+        /// <param name="cpus">Receives the parsed logical CPU identifiers.</param>
+        /// <returns>True when every range or index parsed cleanly.</returns>
+        private static bool TryParseLinuxCpuList(string raw, out List<int> cpus)
+        {
+            cpus = new List<int>();
             foreach (string part in raw.Split(',', StringSplitOptions.RemoveEmptyEntries))
             {
                 int dash = part.IndexOf('-');
                 if (dash < 0)
                 {
-                    if (!int.TryParse(part, out _))
+                    if (!int.TryParse(part, out int id) || id < 0)
                     {
                         return false;
                     }
-                    count++;
+                    cpus.Add(id);
                 }
                 else
                 {
                     if (!int.TryParse(part.AsSpan(0, dash), out int start) ||
                         !int.TryParse(part.AsSpan(dash + 1), out int end) ||
+                        start < 0 ||
                         end < start)
                     {
                         return false;
                     }
-                    count += (end - start) + 1;
+                    for (int id = start; id <= end; id++)
+                    {
+                        cpus.Add(id);
+                    }
                 }
             }
-            if (count < minLogicalCpus)
+            return cpus.Count > 0;
+        }
+
+        /// <summary>Reads cumulative busy and total jiffies per logical CPU from /proc/stat.</summary>
+        /// <returns>Map from logical CPU index to cumulative busy and total tick counts.</returns>
+        private static Dictionary<int, (ulong Busy, ulong Total)> ReadProcStatPerCpuTicks()
+        {
+            var result = new Dictionary<int, (ulong Busy, ulong Total)>();
+            foreach (string line in File.ReadLines("/proc/stat"))
             {
-                return false;
+                if (!line.StartsWith("cpu", StringComparison.Ordinal) || line.Length < 5 || !char.IsDigit(line[3]))
+                {
+                    continue;
+                }
+                string[] parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 6 || !int.TryParse(parts[0].AsSpan(3), out int cpuId))
+                {
+                    continue;
+                }
+                ulong total = 0;
+                ulong idle = 0;
+                for (int i = 1; i < parts.Length; i++)
+                {
+                    if (!ulong.TryParse(parts[i], out ulong val))
+                    {
+                        continue;
+                    }
+                    total += val;
+                    if (i == 4 || i == 5)
+                    {
+                        idle += val;
+                    }
+                }
+                ulong busy = total >= idle ? total - idle : 0UL;
+                result[cpuId] = (busy, total);
             }
-            cpuList = raw;
-            return true;
+            return result;
         }
     }
 }

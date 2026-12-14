@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace Basalt.Kernel.Capabilities
 {
     /// <summary>Provides shared dual-target capability slot initialization, insertion, resolution, and generational invalidation.</summary>
@@ -32,6 +34,58 @@ namespace Basalt.Kernel.Capabilities
             }
         }
 
+        /// <summary>Allocates the lowest unused capability slot starting from <paramref name="firstFreeSlot"/> and packs a 64-bit generational capability handle.</summary>
+        /// <param name="slots">Pointer to the task capability table.</param>
+        /// <param name="maxHandles">Total number of slots in the table.</param>
+        /// <param name="firstFreeSlot">Maintained lower-bound hint of the first unoccupied capability slot.</param>
+        /// <param name="kind">Kernel object kind bound to the slot.</param>
+        /// <param name="rights">Effective rights bitmask for the handle.</param>
+        /// <param name="objectId">Kernel object identifier.</param>
+        /// <param name="targetGeneration">Expected object generation counter for task or thread targets, or 0 otherwise.</param>
+        /// <param name="isDerivedGrant">Non-zero when the handle was derived via attenuation.</param>
+        /// <param name="handle">Receives the packed 64-bit capability handle.</param>
+        /// <param name="slotIndex">Receives the allocated zero-based slot index.</param>
+        /// <returns>True when a free slot was found and populated.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool TryInsertSlot(
+            CapabilitySlot* slots,
+            int maxHandles,
+            ref uint firstFreeSlot,
+            ObjectKind kind,
+            RightsMask rights,
+            uint objectId,
+            uint targetGeneration,
+            byte isDerivedGrant,
+            out ulong handle,
+            out uint slotIndex)
+        {
+            handle = 0;
+            slotIndex = 0;
+            uint start = firstFreeSlot < (uint)maxHandles ? firstFreeSlot : (uint)maxHandles;
+            for (uint i = start; i < (uint)maxHandles; i++)
+            {
+                if (slots[i].Kind == ObjectKind.None)
+                {
+                    if (slots[i].Generation == 0u)
+                    {
+                        slots[i].Generation = 1u;
+                    }
+                    slots[i].ObjectId = objectId;
+                    slots[i].Kind = kind;
+                    slots[i].Rights = rights;
+                    slots[i].IsDerivedGrant = isDerivedGrant;
+                    slots[i].InFlightInbox = 0;
+                    slots[i].TargetGeneration = targetGeneration;
+                    slotIndex = i;
+                    firstFreeSlot = i + 1u;
+                    handle = HandleCodec.Pack(slots[i].Generation, rights, kind, i);
+                    return true;
+                }
+            }
+            firstFreeSlot = (uint)maxHandles;
+            return false;
+        }
+
         /// <summary>Allocates the first unused capability slot and packs a 64-bit generational capability handle.</summary>
         /// <param name="slots">Pointer to the task capability table.</param>
         /// <param name="maxHandles">Total number of slots in the table.</param>
@@ -54,28 +108,8 @@ namespace Basalt.Kernel.Capabilities
             out ulong handle,
             out uint slotIndex)
         {
-            handle = 0;
-            slotIndex = 0;
-            for (uint i = 0; i < (uint)maxHandles; i++)
-            {
-                if (slots[i].Kind == ObjectKind.None)
-                {
-                    if (slots[i].Generation == 0u)
-                    {
-                        slots[i].Generation = 1u;
-                    }
-                    slots[i].ObjectId = objectId;
-                    slots[i].Kind = kind;
-                    slots[i].Rights = rights;
-                    slots[i].IsDerivedGrant = isDerivedGrant;
-                    slots[i].InFlightInbox = 0;
-                    slots[i].TargetGeneration = targetGeneration;
-                    slotIndex = i;
-                    handle = HandleCodec.Pack(slots[i].Generation, rights, kind, i);
-                    return true;
-                }
-            }
-            return false;
+            uint start = 0u;
+            return TryInsertSlot(slots, maxHandles, ref start, kind, rights, objectId, targetGeneration, isDerivedGrant, out handle, out slotIndex);
         }
 
         /// <summary>Validates a packed 64-bit capability handle of any non-None object kind against a task slot table.</summary>
@@ -84,6 +118,7 @@ namespace Basalt.Kernel.Capabilities
         /// <param name="handle">Packed 64-bit handle presented by Ring 3.</param>
         /// <param name="outSlot">Receives the matching <see cref="CapabilitySlot"/> pointer.</param>
         /// <returns>True when slot index, kind, generation, and rights match an occupied slot.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static bool TryResolveAnySlot(
             CapabilitySlot* slots,
             int maxHandles,
@@ -162,6 +197,7 @@ namespace Basalt.Kernel.Capabilities
         /// <param name="expectedKind">Required object kind.</param>
         /// <param name="outSlot">Receives the matching <see cref="CapabilitySlot"/> pointer.</param>
         /// <returns>True when slot index, expected kind, generation, and rights match.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static bool TryResolveSlot(
             CapabilitySlot* slots,
             int maxHandles,

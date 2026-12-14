@@ -369,7 +369,23 @@ namespace Basalt.Kernel.Tasks
                     SerialCom1.WriteLine("[FAIL] Persistent root supervisor exited unexpectedly");
                     CpuNative.QemuExit(0x21);
                 }
-                PumpOnce();
+
+                CpuNative.SaveAndDisableIrqs();
+                IommuHardware.DrainPendingFaults();
+                ulong nextWaitDeadline = ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(CpuNative.Rdtsc());
+                if (Scheduler.TryRunNextOnCurrentCore())
+                {
+                    continue;
+                }
+                if (nextWaitDeadline != TicklessPolicy.NoDeadline)
+                {
+                    LocalApic.ArmOneShotTscDeadline(nextWaitDeadline);
+                }
+                else
+                {
+                    LocalApic.DisarmTimer();
+                }
+                CpuNative.EnableIrqsAndHaltOnce();
             }
         }
 

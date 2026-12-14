@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Capabilities;
@@ -163,6 +164,24 @@ namespace Basalt.Kernel.Tasks
             ulong trapHandlerRip,
             ulong trapFrameVaddr)
         {
+            return ValidateRegistrationAndResolve(taskFlags, taskPml4Phys, trapHandlerRip, trapFrameVaddr, out _);
+        }
+
+        /// <summary>Validates a Call 11 registration and resolves the physical address of <see cref="PicoTrapFrame"/> for immediate epoch caching.</summary>
+        /// <param name="taskFlags">Calling task flags requiring <see cref="TaskFlags.PicoProcess"/>.</param>
+        /// <param name="taskPml4Phys">Physical address of the calling task PML4.</param>
+        /// <param name="trapHandlerRip">User-executable Ring-3 trap handler instruction pointer.</param>
+        /// <param name="trapFrameVaddr">8-byte-aligned single-page user-writable virtual address of <see cref="PicoTrapFrame"/>.</param>
+        /// <param name="outFramePhys">Receives the validated physical address of <paramref name="trapFrameVaddr"/> on success.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> when valid, <see cref="KernelStatus.AccessDenied"/> for non-Pico tasks, or <see cref="KernelStatus.InvalidArgument"/>.</returns>
+        internal static KernelStatus ValidateRegistrationAndResolve(
+            TaskFlags taskFlags,
+            ulong taskPml4Phys,
+            ulong trapHandlerRip,
+            ulong trapFrameVaddr,
+            out ulong outFramePhys)
+        {
+            outFramePhys = 0UL;
             if ((taskFlags & TaskFlags.PicoProcess) == 0)
             {
                 return KernelStatus.AccessDenied;
@@ -191,11 +210,101 @@ namespace Basalt.Kernel.Tasks
             {
                 return KernelStatus.InvalidArgument;
             }
-            if (!PageTables.IsUserWritableAddress(taskPml4Phys, trapFrameVaddr))
+            if (!PageTables.TryLookupUserPte(taskPml4Phys, trapFrameVaddr, out ulong leafPte) ||
+                (leafPte & (PageTables.PteWrite | PageTables.PteNx)) != (PageTables.PteWrite | PageTables.PteNx))
             {
                 return KernelStatus.InvalidArgument;
             }
+            outFramePhys = (leafPte & PageTables.AddrMask) + (trapFrameVaddr & (PageTables.Page4K - 1UL));
             return KernelStatus.Ok;
+        }
+
+        /// <summary>Reflects a Pico-process SYSCALL using integer-only epoch-cache hit validation without touching vector registers while holding VmoLock.</summary>
+        /// <param name="taskFlags">Calling task flags.</param>
+        /// <param name="taskPml4Phys">Physical address of the calling task PML4.</param>
+        /// <param name="trapHandlerRip">Registered Ring-3 trap handler RIP.</param>
+        /// <param name="trapFrameVaddr">Registered Ring-3 <see cref="PicoTrapFrame"/> virtual address.</param>
+        /// <param name="frame">Active kernel <see cref="SyscallFrame"/> redirected to the handler on hit.</param>
+        /// <param name="cachedEpoch">Per-thread cached <see cref="PageTables.MutationEpoch"/>.</param>
+        /// <param name="cachedFramePhys">Per-thread cached physical address of <see cref="PicoTrapFrame"/>.</param>
+        /// <param name="cachedStackPage">Per-thread cached verified writable handler stack page index.</param>
+        /// <returns>True when reflected cleanly on a cache hit, or false without mutating state when slow fallback is required.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool TryReflectSyscallFast(
+            TaskFlags taskFlags,
+            ulong taskPml4Phys,
+            ulong trapHandlerRip,
+            ulong trapFrameVaddr,
+            SyscallFrame* frame,
+            ulong cachedEpoch,
+            ulong cachedFramePhys,
+            ulong cachedStackPage)
+        {
+            if (frame == null ||
+                (taskFlags & TaskFlags.PicoProcess) == 0 ||
+                taskPml4Phys == 0 ||
+                trapHandlerRip == 0UL ||
+                trapFrameVaddr == 0UL ||
+                cachedEpoch == 0UL ||
+                cachedFramePhys == 0UL ||
+                cachedStackPage == 0UL ||
+                cachedEpoch != PageTables.MutationEpoch)
+            {
+                return false;
+            }
+
+            PicoTrapFrame* tf = (PicoTrapFrame*)KernelPlatform.PhysToVirt(cachedFramePhys);
+            if (tf->ActiveFlag != 0u)
+            {
+                return false;
+            }
+
+            ulong configuredRsp = tf->HandlerRsp;
+            ulong candidateRsp = configuredRsp != 0UL ? configuredRsp : frame->UserRsp;
+            ulong alignMask = configuredRsp != 0UL ? 0xFUL : 7UL;
+            if ((candidateRsp & alignMask) != 0UL ||
+                candidateRsp < PageTables.UserVirtMin + 64UL ||
+                candidateRsp >= VmoStore.SystemUserMapMax)
+            {
+                return false;
+            }
+
+            ulong pageTop = (candidateRsp - 8UL) >> 12;
+            ulong pageLow = (candidateRsp - 64UL) >> 12;
+            if (pageTop != cachedStackPage || pageLow != cachedStackPage)
+            {
+                return false;
+            }
+
+            ulong sanitizedGuestRflags = (frame->UserRflags & SanitizedRflagsMask) | InitialUserRflags;
+            tf->Rax = frame->CallId;
+            tf->Rdx = frame->Arg2;
+            tf->Rcx = frame->UserRip;
+            tf->Rbx = frame->Rbx;
+            tf->Rbp = frame->Rbp;
+            tf->Rsi = frame->Arg1;
+            tf->Rdi = frame->Arg0;
+            tf->R8 = frame->Arg4;
+            tf->R9 = frame->Arg5;
+            tf->R10 = frame->Arg3;
+            tf->R11 = sanitizedGuestRflags;
+            tf->R12 = frame->R12;
+            tf->R13 = frame->R13;
+            tf->R14 = frame->R14;
+            tf->R15 = frame->R15;
+            tf->GuestRip = frame->UserRip;
+            tf->GuestRsp = frame->UserRsp;
+            tf->GuestRflags = sanitizedGuestRflags;
+            tf->ActiveFlag = 1u;
+            tf->TrapCount++;
+
+            frame->UserRip = trapHandlerRip;
+            frame->UserRsp = candidateRsp;
+            frame->UserRflags = InitialUserRflags;
+            frame->ReturnStatus = (long)trapFrameVaddr;
+            frame->OutValue0 = tf->Rax;
+            frame->OutValue1 = tf->GuestRip;
+            return true;
         }
 
         /// <summary>Reflects a non-trampoline Pico-process SYSCALL to the thread's registered Ring-3 handler while holding VmoLock.</summary>

@@ -61,13 +61,17 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <param name="fullFlush">True to reload CR3 across all targeted cores.</param>
         internal static void Shootdown(ulong activeCpuMask, ulong vaddr, bool fullFlush)
         {
-            if (fullFlush)
+            bool flushLocal = !CpuLocal.IsInitialized || (activeCpuMask & (1UL << (int)CpuLocal.Current()->CpuId)) != 0UL;
+            if (flushLocal)
             {
-                CpuNative.WriteCr3(CpuNative.ReadCr3());
-            }
-            else
-            {
-                CpuNative.Invlpg(vaddr);
+                if (fullFlush)
+                {
+                    CpuNative.WriteCr3(CpuNative.ReadCr3());
+                }
+                else
+                {
+                    CpuNative.Invlpg(vaddr);
+                }
             }
 
             if (!CpuLocal.IsInitialized || CpuLocal.OnlineCpuCount <= 1u)

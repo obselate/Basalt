@@ -63,6 +63,18 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Monotonically incremented counter bumped whenever any Ring-3 PTE is unmapped or task PML4 is destroyed.</summary>
         internal static ulong MutationEpoch;
 
+        /// <summary>Bitmask of populated higher-half kernel entries in PML4[256..319].</summary>
+        private static ulong _kernelPml4Mask0;
+
+        /// <summary>Bitmask of populated higher-half kernel entries in PML4[320..383].</summary>
+        private static ulong _kernelPml4Mask1;
+
+        /// <summary>Bitmask of populated higher-half kernel entries in PML4[384..447].</summary>
+        private static ulong _kernelPml4Mask2;
+
+        /// <summary>Bitmask of populated higher-half kernel entries in PML4[448..511].</summary>
+        private static ulong _kernelPml4Mask3;
+
         /// <summary>Translates a page-table physical frame address to a writable entry array pointer.</summary>
         /// <param name="phys">Physical address of the 4 KiB page-table frame.</param>
         /// <returns>Pointer to the 512 64-bit entries of the table.</returns>
@@ -79,6 +91,43 @@ namespace Basalt.Kernel.Arch.X86_64
             KernelTextSampleAddress = 0;
             KernelTableFrameCount = 0;
             MutationEpoch = 1UL;
+            _kernelPml4Mask0 = 0UL;
+            _kernelPml4Mask1 = 0UL;
+            _kernelPml4Mask2 = 0UL;
+            _kernelPml4Mask3 = 0UL;
+        }
+
+        /// <summary>Records that higher-half kernel <paramref name="pml4Index"/> (256..511) is populated for O(1) task PML4 creation.</summary>
+        /// <param name="pml4Index">Zero-based PML4 slot index.</param>
+        private static void RecordKernelPml4Slot(int pml4Index)
+        {
+            if (pml4Index < 256 || pml4Index >= 512)
+            {
+                return;
+            }
+            int rel = pml4Index - 256;
+            ulong bit = 1UL << (rel & 63);
+            int group = rel >> 6;
+            if (group == 0) _kernelPml4Mask0 |= bit;
+            else if (group == 1) _kernelPml4Mask1 |= bit;
+            else if (group == 2) _kernelPml4Mask2 |= bit;
+            else _kernelPml4Mask3 |= bit;
+        }
+
+        /// <summary>Copies all active higher-half entries covered by <paramref name="mask"/> from <paramref name="src"/> to <paramref name="dst"/>.</summary>
+        /// <param name="dst">Destination task PML4 pointer.</param>
+        /// <param name="src">Source root kernel PML4 pointer.</param>
+        /// <param name="baseSlot">Starting PML4 slot index (256, 320, 384, or 448).</param>
+        /// <param name="mask">Bitmask of populated slots within this 64-slot group.</param>
+        private static void CopyMaskedPml4Slots(ulong* dst, ulong* src, int baseSlot, ulong mask)
+        {
+            while (mask != 0UL)
+            {
+                int bit = KernelPlatform.TrailingZeroCount64(mask);
+                int idx = baseSlot + bit;
+                dst[idx] = src[idx];
+                mask &= mask - 1UL;
+            }
         }
 
         /// <summary>Allocates a zeroed 4 KiB page-table frame and updates <see cref="KernelTableFrameCount"/> for kernel tables.</summary>
@@ -132,6 +181,10 @@ namespace Basalt.Kernel.Arch.X86_64
                 return 0;
             }
             parent[index] = (childPhys & AddrMask) | PtePresent | PteWrite | extraFlags;
+            if (isKernelTable && parentPhys == Pml4Physical && index >= 256)
+            {
+                RecordKernelPml4Slot(index);
+            }
             return childPhys;
         }
 
@@ -515,10 +568,10 @@ namespace Basalt.Kernel.Arch.X86_64
             }
             ulong* src = TableVirt(Pml4Physical);
             ulong* dst = TableVirt(taskPml4Phys);
-            for (int i = 256; i < 512; i++)
-            {
-                dst[i] = src[i];
-            }
+            CopyMaskedPml4Slots(dst, src, 256, _kernelPml4Mask0);
+            CopyMaskedPml4Slots(dst, src, 320, _kernelPml4Mask1);
+            CopyMaskedPml4Slots(dst, src, 384, _kernelPml4Mask2);
+            CopyMaskedPml4Slots(dst, src, 448, _kernelPml4Mask3);
             return taskPml4Phys;
         }
 
@@ -528,8 +581,9 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <param name="physFrame">4 KiB-aligned physical backing frame address.</param>
         /// <param name="writable">True to grant write permission.</param>
         /// <param name="executable">True to grant instruction execute permission (disallowed when <paramref name="writable"/> is true).</param>
+        /// <param name="flushLocalTlb">True to invalidate the local CPU TLB entry when replacing an existing present mapping.</param>
         /// <returns>True if the page was mapped successfully.</returns>
-        internal static bool MapUser4K(ulong taskPml4Phys, ulong userVirt, ulong physFrame, bool writable, bool executable)
+        internal static bool MapUser4K(ulong taskPml4Phys, ulong userVirt, ulong physFrame, bool writable, bool executable, bool flushLocalTlb = true)
         {
             if (writable && executable)
             {
@@ -576,8 +630,24 @@ namespace Basalt.Kernel.Arch.X86_64
             }
 
             ulong* pt = TableVirt(ptPhys);
-            pt[ptIdx] = (physFrame & AddrMask) | flags;
-            KernelPlatform.InvalidatePage(userVirt);
+            ulong oldPte = pt[ptIdx];
+            ulong newPte = (physFrame & AddrMask) | flags;
+            pt[ptIdx] = newPte;
+            if ((oldPte & PtePresent) != 0)
+            {
+                if (oldPte != newPte)
+                {
+                    MutationEpoch++;
+                    if (MutationEpoch == 0UL)
+                    {
+                        MutationEpoch = 1UL;
+                    }
+                }
+                if (flushLocalTlb && KernelPlatform.IsActiveCr3(taskPml4Phys))
+                {
+                    KernelPlatform.InvalidatePage(userVirt);
+                }
+            }
             return true;
         }
 
@@ -585,8 +655,9 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <param name="taskPml4Phys">Physical address of the target task PML4.</param>
         /// <param name="userVirt">4 KiB-aligned Ring-3 virtual address inside PML4[0..255] above the 64 KiB null guard.</param>
         /// <param name="mmioPhys">4 KiB-aligned physical address of the PCIe MMIO BAR page.</param>
+        /// <param name="flushLocalTlb">True to invalidate the local CPU TLB entry when replacing an existing present mapping.</param>
         /// <returns>True if the uncacheable user MMIO page was mapped successfully.</returns>
-        internal static bool MapUserMmio4K(ulong taskPml4Phys, ulong userVirt, ulong mmioPhys)
+        internal static bool MapUserMmio4K(ulong taskPml4Phys, ulong userVirt, ulong mmioPhys, bool flushLocalTlb = true)
         {
             if ((userVirt & (Page4K - 1)) != 0 || (mmioPhys & (Page4K - 1)) != 0)
             {
@@ -620,16 +691,21 @@ namespace Basalt.Kernel.Arch.X86_64
 
             ulong flags = PtePresent | PteUser | PteWrite | PtePwt | PtePcd | PteNx;
             ulong* pt = TableVirt(ptPhys);
+            ulong oldPte = pt[ptIdx];
             pt[ptIdx] = (mmioPhys & AddrMask) | flags;
-            KernelPlatform.InvalidatePage(userVirt);
+            if ((oldPte & PtePresent) != 0 && flushLocalTlb && KernelPlatform.IsActiveCr3(taskPml4Phys))
+            {
+                KernelPlatform.InvalidatePage(userVirt);
+            }
             return true;
         }
 
-        /// <summary>Unmaps a 4 KiB Ring-3 virtual page from a task address space and invalidates its TLB entry.</summary>
+        /// <summary>Unmaps a 4 KiB Ring-3 virtual page from a task address space and optionally invalidates its local TLB entry.</summary>
         /// <param name="taskPml4Phys">Physical address of the target task PML4.</param>
         /// <param name="userVirt">4 KiB-aligned Ring-3 virtual address to clear.</param>
+        /// <param name="flushLocalTlb">True to invoke local INVLPG when active in CR3.</param>
         /// <returns>True if a present PTE was cleared.</returns>
-        internal static bool UnmapUser4K(ulong taskPml4Phys, ulong userVirt)
+        internal static bool UnmapUser4K(ulong taskPml4Phys, ulong userVirt, bool flushLocalTlb = true)
         {
             if ((userVirt & (Page4K - 1)) != 0 || userVirt < UserVirtMin || userVirt >= UserVirtMax)
             {
@@ -668,7 +744,10 @@ namespace Basalt.Kernel.Arch.X86_64
             {
                 MutationEpoch = 1UL;
             }
-            KernelPlatform.InvalidatePage(userVirt);
+            if (flushLocalTlb && KernelPlatform.IsActiveCr3(taskPml4Phys))
+            {
+                KernelPlatform.InvalidatePage(userVirt);
+            }
             return true;
         }
 
@@ -766,6 +845,43 @@ namespace Basalt.Kernel.Arch.X86_64
                         }
                         ulong ptPhys = pd[k] & AddrMask;
                         PhysicalAllocator.FreeFrame4K(ptPhys);
+                    }
+                    PhysicalAllocator.FreeFrame4K(pdPhys);
+                }
+                PhysicalAllocator.FreeFrame4K(pdptPhys);
+            }
+            PhysicalAllocator.FreeFrame4K(taskPml4Phys);
+            MutationEpoch++;
+            if (MutationEpoch == 0UL)
+            {
+                MutationEpoch = 1UL;
+            }
+        }
+
+        /// <summary>Frees a trampoline-only task PML4 hierarchy in O(1) without scanning all lower-half entries.</summary>
+        /// <param name="taskPml4Phys">Physical address of the task PML4 to reclaim.</param>
+        /// <param name="trampVirt">4 KiB-aligned virtual address of the sole trampoline mapping.</param>
+        internal static void DestroyTrampolineOnlyPml4(ulong taskPml4Phys, ulong trampVirt)
+        {
+            if (taskPml4Phys == 0 || taskPml4Phys == Pml4Physical)
+            {
+                return;
+            }
+            int pml4Idx = (int)((trampVirt >> 39) & 0x1FFUL);
+            int pdptIdx = (int)((trampVirt >> 30) & 0x1FFUL);
+            int pdIdx = (int)((trampVirt >> 21) & 0x1FFUL);
+            ulong* pml4 = TableVirt(taskPml4Phys);
+            if ((pml4[pml4Idx] & PtePresent) != 0)
+            {
+                ulong pdptPhys = pml4[pml4Idx] & AddrMask;
+                ulong* pdpt = TableVirt(pdptPhys);
+                if ((pdpt[pdptIdx] & PtePresent) != 0 && (pdpt[pdptIdx] & PtePs) == 0)
+                {
+                    ulong pdPhys = pdpt[pdptIdx] & AddrMask;
+                    ulong* pd = TableVirt(pdPhys);
+                    if ((pd[pdIdx] & PtePresent) != 0 && (pd[pdIdx] & PtePs) == 0)
+                    {
+                        PhysicalAllocator.FreeFrame4K(pd[pdIdx] & AddrMask);
                     }
                     PhysicalAllocator.FreeFrame4K(pdPhys);
                 }

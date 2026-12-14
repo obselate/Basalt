@@ -114,6 +114,12 @@ namespace Basalt.Kernel.Arch.X86_64
         [DllImport("boot_trap", EntryPoint = "AsmInvlpg")]
         internal static extern void Invlpg(ulong vaddr);
 
+        /// <summary>Zero-fills a 4 KiB-aligned page at <paramref name="virtAddr"/> using hardware REP STOSQ.</summary>
+        /// <param name="virtAddr">Virtual address of the 4 KiB page to zero.</param>
+        [SuppressGCTransition]
+        [DllImport("boot_trap", EntryPoint = "AsmZeroPage4K")]
+        internal static extern void ZeroPage4K(ulong virtAddr);
+
         /// <summary>Saves RFLAGS and disables maskable interrupts via CLI.</summary>
         /// <returns>The RFLAGS value prior to CLI.</returns>
         [SuppressGCTransition]

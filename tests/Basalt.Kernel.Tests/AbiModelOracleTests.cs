@@ -1113,6 +1113,9 @@ namespace Basalt.Kernel.Tests
             TaskControlBlock* rootB = TaskManager.CreateHostTask(TaskFlags.None);
             Assert(rootA != null && rootB != null, "Model checker CreateHostTask failed");
             Assert(IommuDomainStore.GrantDeviceToTask(rootA, devId, out ulong rootDevCap) == KernelStatus.Ok, "Model checker GrantDeviceToTask failed");
+            Assert(VmoStore.Create(rootA, PageTables.Page4K, 0, out ulong crossRingVmo) == KernelStatus.Ok, "Model checker crossRingVmo failed");
+            Assert(ChannelStore.CreateCrossTaskChannel(rootA, rootB, crossRingVmo, 16u, out ulong crossEpA, out ulong crossEpB) == KernelStatus.Ok, "Model checker CreateCrossTaskChannel failed");
+            Assert(VmoStore.Create(rootB, 2UL * PageTables.Page4K, 0, out ulong rootBVmo) == KernelStatus.Ok, "Model checker rootBVmo failed");
 
             ulong[] vmoRoots = new ulong[8];
             ulong[] vmoTags = new ulong[8];
@@ -1123,6 +1126,7 @@ namespace Basalt.Kernel.Tests
             ulong[] chRings = new ulong[4];
             ulong[] chEpA = new ulong[4];
             ulong[] chEpB = new ulong[4];
+            bool[] chSigPending = new bool[4];
             int[] chInboxCount = new int[4];
             int[,] chInboxVmo = new int[4, 4];
             bool[,] chInboxRevoked = new bool[4, 4];
@@ -1131,6 +1135,7 @@ namespace Basalt.Kernel.Tests
             bool leaseInB = false;
             ulong leaseBoundIova = 0UL;
             ulong leaseBoundVmo = 0UL;
+            bool leaseBarMapped = false;
 
             ulong rng = seed ^ 0xA5A5_1234_5678_F00DUL;
             if (rng == 0UL)
@@ -1281,6 +1286,7 @@ namespace Basalt.Kernel.Tests
                         chRings[idx] = rv;
                         chEpA[idx] = ea;
                         chEpB[idx] = eb;
+                        chSigPending[idx] = false;
                         chInboxCount[idx] = 0;
                     }
                     else
@@ -1296,6 +1302,7 @@ namespace Basalt.Kernel.Tests
                     {
                         KernelStatus st = SyscallContractCore.DispatchDualTargetCall(rootA, 5UL, chEpA[idx], 0UL, 0UL, 0UL, 0UL, 0UL, now, out ulong o0, out ulong o1);
                         AssertStep(st == KernelStatus.Ok && o0 == 0 && o1 == 0, step, "RingSignal expected Ok", st);
+                        chSigPending[idx] = true;
                     }
                 }
                 else if (op == 6u)
@@ -1312,6 +1319,7 @@ namespace Basalt.Kernel.Tests
                             chInboxVmo[idx, chInboxCount[idx]] = vIdx;
                             chInboxRevoked[idx, chInboxCount[idx]] = false;
                             chInboxCount[idx]++;
+                            chSigPending[idx] = true;
                             vmoInboxRefs[vIdx]++;
                         }
                         else if (chInboxCount[idx] > 0)
@@ -1372,6 +1380,7 @@ namespace Basalt.Kernel.Tests
                         chRings[idx] = 0UL;
                         chEpA[idx] = 0UL;
                         chEpB[idx] = 0UL;
+                        chSigPending[idx] = false;
                         chInboxCount[idx] = 0;
                     }
                 }
@@ -1402,6 +1411,7 @@ namespace Basalt.Kernel.Tests
                         leaseInB = false;
                         leaseBoundIova = 0UL;
                         leaseBoundVmo = 0UL;
+                        leaseBarMapped = false;
                     }
                     else
                     {
@@ -1411,24 +1421,26 @@ namespace Basalt.Kernel.Tests
                         leaseInB = false;
                         leaseBoundIova = 0UL;
                         leaseBoundVmo = 0UL;
+                        leaseBarMapped = false;
                     }
                 }
                 else if (op == 10u)
                 {
-                    if (activeLease != 0UL && !leaseInB)
+                    if (activeLease != 0UL)
                     {
-                        int vIdx = (int)((r >> 8) & 7UL);
-                        if (leaseBoundIova == 0UL && vmoRoots[vIdx] != 0UL)
+                        TaskControlBlock* holder = leaseInB ? rootB : rootA;
+                        ulong candidateVmo = leaseInB ? rootBVmo : vmoRoots[(int)((r >> 8) & 7UL)];
+                        if (leaseBoundIova == 0UL && candidateVmo != 0UL)
                         {
-                            ulong iova = 0x10_0000_0000UL + ((ulong)vIdx * 0x100_0000UL);
-                            KernelStatus st = SyscallContractCore.DispatchDualTargetCall(rootA, 12UL, activeLease, vmoRoots[vIdx], iova, (ulong)DmaRights.ReadWrite, 0UL, 0UL, now, out _, out _);
+                            ulong iova = 0x10_0000_0000UL + (((r >> 8) & 7UL) * 0x100_0000UL);
+                            KernelStatus st = SyscallContractCore.DispatchDualTargetCall(holder, 12UL, activeLease, candidateVmo, iova, (ulong)DmaRights.ReadWrite, 0UL, 0UL, now, out _, out _);
                             AssertStep(st == KernelStatus.Ok, step, "IommuBindVmo on lease expected Ok", st);
                             leaseBoundIova = iova;
-                            leaseBoundVmo = vmoRoots[vIdx];
+                            leaseBoundVmo = candidateVmo;
                         }
                         else if (leaseBoundIova != 0UL)
                         {
-                            KernelStatus st = SyscallContractCore.DispatchDualTargetCall(rootA, 12UL, activeLease, leaseBoundVmo, leaseBoundIova, (ulong)DmaRights.None, 0UL, 0UL, now, out _, out _);
+                            KernelStatus st = SyscallContractCore.DispatchDualTargetCall(holder, 12UL, activeLease, leaseBoundVmo, leaseBoundIova, (ulong)DmaRights.None, 0UL, 0UL, now, out _, out _);
                             AssertStep(st == KernelStatus.Ok, step, "selective DmaNone unbind expected Ok", st);
                             leaseBoundIova = 0UL;
                             leaseBoundVmo = 0UL;
@@ -1437,12 +1449,62 @@ namespace Basalt.Kernel.Tests
                 }
                 else if (op == 11u)
                 {
-                    if (activeLease != 0UL && !leaseInB)
+                    if (activeLease != 0UL)
                     {
-                        KernelStatus st = SyscallContractCore.DispatchDualTargetCall(rootA, 14UL, activeLease, (r >> 8) & 3UL, 0UL, 0UL, 0UL, 0UL, now, out ulong irqH, out ulong o1);
+                        TaskControlBlock* holder = leaseInB ? rootB : rootA;
+                        KernelStatus st = SyscallContractCore.DispatchDualTargetCall(holder, 14UL, activeLease, (r >> 8) & 3UL, 0UL, 0UL, 0UL, 0UL, now, out ulong irqH, out ulong o1);
                         AssertStep(st == KernelStatus.Ok && irqH != 0 && o1 == 0, step, "IrqBindEvent expected Ok", st);
-                        KernelStatus clSt = SyscallContractCore.DispatchDualTargetCall(rootA, 3UL, irqH, 0UL, 0UL, 0UL, 0UL, 0UL, now, out _, out _);
+                        KernelStatus clSt = SyscallContractCore.DispatchDualTargetCall(holder, 3UL, irqH, 0UL, 0UL, 0UL, 0UL, 0UL, now, out _, out _);
                         AssertStep(clSt == KernelStatus.Ok, step, "Close IrqEvent failed", clSt);
+                    }
+                }
+                else if (op == 12u)
+                {
+                    if (activeLease != 0UL && !leaseBarMapped)
+                    {
+                        TaskControlBlock* holder = leaseInB ? rootB : rootA;
+                        ulong barVa = OracleVirtBase + 0x2000_0000UL;
+                        KernelStatus st = SyscallContractCore.DispatchDualTargetCall(holder, 13UL, activeLease, 0UL, barVa, 0UL, 0UL, 0UL, now, out ulong mappedBar, out ulong o1);
+                        AssertStep(st == KernelStatus.Ok && mappedBar == barVa && o1 == 0, step, "MmioMapBar expected Ok", st);
+                        leaseBarMapped = true;
+                    }
+                    else if (activeLease != 0UL)
+                    {
+                        TaskControlBlock* holder = leaseInB ? rootB : rootA;
+                        KernelStatus st = SyscallContractCore.DispatchDualTargetCall(holder, 13UL, activeLease, 6UL, OracleVirtBase + 0x2000_0000UL, 0UL, 0UL, 0UL, now, out ulong o0, out ulong o1);
+                        AssertStep(st == KernelStatus.InvalidArgument && o0 == 0 && o1 == 0, step, "MmioMapBar bad BAR expected InvalidArgument", st);
+                    }
+                }
+                else if (op == 13u)
+                {
+                    if (activeLease != 0UL && !leaseInB && leaseBoundIova == 0UL && !leaseBarMapped)
+                    {
+                        KernelStatus sendSt = SyscallContractCore.DispatchDualTargetCall(rootA, 6UL, crossEpA, activeLease, 0UL, 0UL, 0UL, 0UL, now, out _, out _);
+                        AssertStep(sendSt == KernelStatus.Ok, step, "Cross-task lease transfer send expected Ok", sendSt);
+                        KernelStatus pollSt = SyscallContractCore.DispatchDualTargetCall(rootB, 9UL, 0UL, crossEpB, 1UL, (ulong)WaitMode.WaitAny, 0UL, 0UL, now, out ulong w0, out ulong w1);
+                        AssertStep(pollSt == KernelStatus.Ok && w0 == 0 && w1 == 0, step, "Cross-task WaitSetWait poll after transfer expected Ok", pollSt);
+                        KernelStatus recvSt = SyscallContractCore.DispatchDualTargetCall(rootB, 6UL, crossEpB, 0UL, 0UL, 0UL, 0UL, 0UL, now, out ulong bLease, out ulong r1);
+                        AssertStep(recvSt == KernelStatus.Ok && bLease != 0 && r1 == 0, step, "Cross-task lease transfer recv expected Ok", recvSt);
+                        activeLease = bLease;
+                        leaseInB = true;
+                    }
+                }
+                else if (op == 14u)
+                {
+                    int idx = (int)((r >> 8) & 3UL);
+                    if (chEpB[idx] != 0UL)
+                    {
+                        KernelStatus pollSt = SyscallContractCore.DispatchDualTargetCall(rootA, 9UL, 0UL, chEpB[idx], 1UL, (ulong)WaitMode.WaitAny, 0UL, 0UL, now, out ulong w0, out ulong w1);
+                        bool expectedReady = chSigPending[idx] || chInboxCount[idx] > 0;
+                        if (expectedReady)
+                        {
+                            AssertStep(pollSt == KernelStatus.Ok && w0 == 0 && w1 == 0, step, "Call 9 poll expected Ok when signaled or inbox non-empty", pollSt);
+                            chSigPending[idx] = false;
+                        }
+                        else
+                        {
+                            AssertStep(pollSt == KernelStatus.TimedOut && w0 == 0 && w1 == 0, step, "Call 9 poll expected TimedOut when idle", pollSt);
+                        }
                     }
                 }
                 else

@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Platform;
 
@@ -26,34 +27,28 @@ namespace Basalt.Kernel.Sync
     }
 
     /// <summary>Represents a zero-initializable fair FIFO ticket spinlock residing in .bss with zero on-disk image bloat.</summary>
-    [StructLayout(LayoutKind.Sequential)]
+    [StructLayout(LayoutKind.Explicit, Size = 8)]
     internal struct TicketSpinLock
     {
+        /// <summary>Packed 64-bit view guaranteeing 8-byte natural alignment.</summary>
+        [FieldOffset(0)]
+        internal ulong Raw64;
+
         /// <summary>Next ticket number dispensed to incoming waiters.</summary>
+        [FieldOffset(0)]
         internal uint NextTicket;
 
         /// <summary>Ticket number currently holding the lock.</summary>
+        [FieldOffset(4)]
         internal uint NowServing;
     }
 
-    /// <summary>Captures saved interrupt flags and prior lock rank state returned by <see cref="IrqSpinLock.Acquire"/>.</summary>
+    /// <summary>Captures saved interrupt flags and prior lock rank state in a single 64-bit register value.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal struct SpinLockToken
     {
-        /// <summary>RFLAGS value saved prior to disabling maskable interrupts.</summary>
-        internal ulong SavedFlags;
-
-        /// <summary>Held lock rank bitmask prior to acquiring this lock.</summary>
-        internal byte PreviousRankMask;
-
-        /// <summary>Explicit alignment padding.</summary>
-        internal byte Pad0;
-
-        /// <summary>Explicit alignment padding.</summary>
-        internal ushort Pad1;
-
-        /// <summary>Explicit alignment padding.</summary>
-        internal uint Pad2;
+        /// <summary>Packed bitfield storing IF flag (bit 9) and prior held lock rank mask (bits 0..7).</summary>
+        internal ulong Packed;
     }
 
     /// <summary>Provides IRQ-saving FIFO ticket spinlock acquisition with runtime lock-order verification and IPI shootdown polling.</summary>
@@ -65,12 +60,19 @@ namespace Basalt.Kernel.Sync
         /// <returns>A <see cref="SpinLockToken"/> that must be passed to <see cref="Release"/>.</returns>
         internal static SpinLockToken Acquire(TicketSpinLock* lockObj, LockRank rank)
         {
-            ulong savedFlags = KernelPlatform.SaveAndDisableIrqs();
             byte prevMask = KernelPlatform.GetHeldLockRankMask();
+            ulong savedFlags = prevMask == 0 ? KernelPlatform.SaveAndDisableIrqs() : 0UL;
+            if (prevMask == 0)
+            {
+                prevMask = KernelPlatform.GetHeldLockRankMask();
+            }
             byte rankBit = (byte)(1 << (int)rank);
             if (prevMask >= rankBit)
             {
-                KernelPlatform.RestoreIrqs(savedFlags);
+                if ((savedFlags & 0x200UL) != 0UL)
+                {
+                    KernelPlatform.RestoreIrqs(savedFlags);
+                }
                 KernelPlatform.Panic("Lock rank order violation");
             }
             KernelPlatform.SetHeldLockRankMask((byte)(prevMask | rankBit));
@@ -82,11 +84,83 @@ namespace Basalt.Kernel.Sync
                 KernelPlatform.SpinPause();
             }
 
-            return new SpinLockToken
+            SpinLockToken token;
+            token.Packed = (savedFlags & 0x200UL) | prevMask;
+            return token;
+        }
+
+        /// <summary>Acquires <paramref name="lockObj"/> when local interrupts are already disabled by hardware SYSCALL entry.</summary>
+        /// <param name="lockObj">Pointer to the target <see cref="TicketSpinLock"/>.</param>
+        /// <param name="rank">Mandatory acquisition rank checked against currently held locks on this core.</param>
+        /// <returns>Prior held lock rank mask to pass to <see cref="ReleaseWithIrqsDisabled(TicketSpinLock*, byte)"/>.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static byte AcquireWithIrqsDisabled(TicketSpinLock* lockObj, LockRank rank)
+        {
+            byte prevMask = KernelPlatform.GetHeldLockRankMask();
+            byte rankBit = (byte)(1 << (int)rank);
+            if (prevMask >= rankBit)
             {
-                SavedFlags = savedFlags,
-                PreviousRankMask = prevMask
-            };
+                KernelPlatform.Panic("Lock rank order violation");
+            }
+            KernelPlatform.SetHeldLockRankMask((byte)(prevMask | rankBit));
+
+            uint myTicket = KernelPlatform.AtomicFetchAddU32(&lockObj->NextTicket, 1u);
+            while (KernelPlatform.AtomicLoadAcquireU32(&lockObj->NowServing) != myTicket)
+            {
+                KernelPlatform.PollIpiWhileSpinning();
+                KernelPlatform.SpinPause();
+            }
+
+            return prevMask;
+        }
+
+        /// <summary>Acquires <paramref name="lockObj"/> with interrupts already disabled using a direct reference to the current core's rank mask.</summary>
+        /// <param name="lockObj">Pointer to the target <see cref="TicketSpinLock"/>.</param>
+        /// <param name="rank">Mandatory acquisition rank checked against <paramref name="heldRankMask"/>.</param>
+        /// <param name="heldRankMask">Direct reference to the active core's held lock rank mask.</param>
+        /// <returns>Prior held lock rank mask to pass to <see cref="ReleaseWithIrqsDisabled(TicketSpinLock*, byte, ref byte)"/>.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static byte AcquireWithIrqsDisabled(TicketSpinLock* lockObj, LockRank rank, ref byte heldRankMask)
+        {
+            byte prevMask = heldRankMask;
+            byte rankBit = (byte)(1 << (int)rank);
+            if (prevMask >= rankBit)
+            {
+                KernelPlatform.Panic("Lock rank order violation");
+            }
+            heldRankMask = (byte)(prevMask | rankBit);
+
+            uint myTicket = KernelPlatform.AtomicFetchAddU32(&lockObj->NextTicket, 1u);
+            while (KernelPlatform.AtomicLoadAcquireU32(&lockObj->NowServing) != myTicket)
+            {
+                KernelPlatform.PollIpiWhileSpinning();
+                KernelPlatform.SpinPause();
+            }
+
+            return prevMask;
+        }
+
+        /// <summary>Releases <paramref name="lockObj"/> acquired via <see cref="AcquireWithIrqsDisabled(TicketSpinLock*, LockRank)"/> without altering RFLAGS.IF.</summary>
+        /// <param name="lockObj">Pointer to the held <see cref="TicketSpinLock"/>.</param>
+        /// <param name="previousRankMask">Prior held lock rank mask returned by <see cref="AcquireWithIrqsDisabled(TicketSpinLock*, LockRank)"/>.</param>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void ReleaseWithIrqsDisabled(TicketSpinLock* lockObj, byte previousRankMask)
+        {
+            uint nextServing = lockObj->NowServing + 1u;
+            KernelPlatform.AtomicStoreReleaseU32(&lockObj->NowServing, nextServing);
+            KernelPlatform.SetHeldLockRankMask(previousRankMask);
+        }
+
+        /// <summary>Releases <paramref name="lockObj"/> acquired via <see cref="AcquireWithIrqsDisabled(TicketSpinLock*, LockRank, ref byte)"/> using a direct rank mask reference.</summary>
+        /// <param name="lockObj">Pointer to the held <see cref="TicketSpinLock"/>.</param>
+        /// <param name="previousRankMask">Prior held lock rank mask to restore.</param>
+        /// <param name="heldRankMask">Direct reference to the active core's held lock rank mask.</param>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void ReleaseWithIrqsDisabled(TicketSpinLock* lockObj, byte previousRankMask, ref byte heldRankMask)
+        {
+            uint nextServing = lockObj->NowServing + 1u;
+            KernelPlatform.AtomicStoreReleaseU32(&lockObj->NowServing, nextServing);
+            heldRankMask = previousRankMask;
         }
 
         /// <summary>Releases <paramref name="lockObj"/>, restores the prior held rank mask, and restores local interrupts.</summary>
@@ -96,8 +170,11 @@ namespace Basalt.Kernel.Sync
         {
             uint nextServing = lockObj->NowServing + 1u;
             KernelPlatform.AtomicStoreReleaseU32(&lockObj->NowServing, nextServing);
-            KernelPlatform.SetHeldLockRankMask(token.PreviousRankMask);
-            KernelPlatform.RestoreIrqs(token.SavedFlags);
+            KernelPlatform.SetHeldLockRankMask((byte)(token.Packed & 0xFFUL));
+            if ((token.Packed & 0x200UL) != 0UL)
+            {
+                KernelPlatform.RestoreIrqs(0x200UL);
+            }
         }
     }
 }

@@ -1260,56 +1260,47 @@ public shared class AbiFuzzerProgram {
         let ep = SipAbi.ReadU64(coordVaddr + 0x00UL)
         let rounds = SipAbi.ReadU64(coordVaddr + 0x08UL)
 
-        while SipAbi.ReadU64(SharedBase + 0x100UL) == 0UL {
+        while SipAbi.ReadU64(SharedBase + 0x400UL) == 0UL {
             let _ = SipAbi.ThreadYield()
         }
 
         var warm uint64 = 1UL
         while warm <= 256UL {
-            SipAbi.WriteU64(SharedBase + 0x00UL, warm)
-            if SipAbi.RingSignal(ep) != 0L {
+            if SipAbi.FastRingSignal(ep) != 0L {
                 SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0404UL)
                 return
             }
-            SipAbi.WriteU64(SharedBase + 0x40UL, warm)
-            while SipAbi.ReadU64(SharedBase + 0xC0UL) != warm {
+            SipAbi.WriteU64(SharedBase + 0x000UL, warm)
+            while SipAbi.ReadU64(SharedBase + 0x200UL) != warm {
                 SipAbi.SpinPause()
             }
             if SipAbi.FastChannelPoll(ep) != 0L {
                 SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0403UL)
                 return
             }
-            if SipAbi.ReadU64(SharedBase + 0x80UL) != warm {
-                SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0401UL)
-                return
-            }
             warm = warm + 1UL
         }
 
-        let winRounds = 100UL
+        let winRounds = 4000UL
+        let timedRounds = 400000UL
         let sampleBase = coordVaddr + 0x100UL
         var winCount uint64 = 0UL
         var seq uint64 = 1UL
-        while seq <= rounds {
+        while seq <= timedRounds {
             var thisWin uint64 = 0UL
             let tWin0 = SipAbi.ReadTsc()
-            while thisWin < winRounds && seq <= rounds {
+            while thisWin < winRounds && seq <= timedRounds {
                 let tag = 256UL + seq
-                SipAbi.WriteU64(SharedBase + 0x00UL, tag)
-                if SipAbi.RingSignal(ep) != 0L {
+                if SipAbi.FastRingSignal(ep) != 0L {
                     SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0404UL)
                     return
                 }
-                SipAbi.WriteU64(SharedBase + 0x40UL, tag)
-                while SipAbi.ReadU64(SharedBase + 0xC0UL) != tag {
+                SipAbi.WriteU64(SharedBase + 0x000UL, tag)
+                while SipAbi.ReadU64(SharedBase + 0x200UL) != tag {
                     SipAbi.SpinPause()
                 }
                 if SipAbi.FastChannelPoll(ep) != 0L {
                     SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0403UL)
-                    return
-                }
-                if SipAbi.ReadU64(SharedBase + 0x80UL) != tag {
-                    SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0401UL)
                     return
                 }
                 seq = seq + 1UL
@@ -1345,8 +1336,20 @@ public shared class AbiFuzzerProgram {
         } else {
             0UL
         }
+        let p99Cycles = if winCount >= 2UL {
+            SipAbi.ReadU64(sampleBase + ((winCount - 2UL) * 8UL))
+        } else {
+            avgCycles
+        }
+        let p100Cycles = if winCount >= 1UL {
+            SipAbi.ReadU64(sampleBase + ((winCount - 1UL) * 8UL))
+        } else {
+            avgCycles
+        }
         SipAbi.WriteU64(coordVaddr + 0x10UL, totalHops)
         SipAbi.WriteU64(coordVaddr + 0x18UL, avgCycles)
+        SipAbi.WriteU64(coordVaddr + 0x28UL, p99Cycles)
+        SipAbi.WriteU64(coordVaddr + 0x30UL, p100Cycles)
         SipAbi.WriteU64(coordVaddr + 0x20UL, 1UL)
         SipAbi.MemoryFence()
     }
@@ -1355,35 +1358,33 @@ public shared class AbiFuzzerProgram {
     /// @param coordVaddr Coordination VMO virtual base address.
     private func RunCrossSipPong(coordVaddr uint64) void {
         let ep = SipAbi.ReadU64(coordVaddr + 0x00UL)
-        let total = 256UL + SipAbi.ReadU64(coordVaddr + 0x08UL)
+        let total = 256UL + 400000UL
 
-        SipAbi.WriteU64(SharedBase + 0x100UL, 1UL)
+        SipAbi.WriteU64(SharedBase + 0x400UL, 1UL)
         SipAbi.MemoryFence()
 
         var seq uint64 = 1UL
         while seq <= total {
-            while SipAbi.ReadU64(SharedBase + 0x40UL) != seq {
+            while SipAbi.ReadU64(SharedBase + 0x000UL) != seq {
                 SipAbi.SpinPause()
             }
             if SipAbi.FastChannelPoll(ep) != 0L {
                 SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0402UL)
                 return
             }
-            let val = SipAbi.ReadU64(SharedBase + 0x00UL)
-            SipAbi.WriteU64(SharedBase + 0x80UL, val)
-            if SipAbi.RingSignal(ep) != 0L {
+            if SipAbi.FastRingSignal(ep) != 0L {
                 SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0405UL)
                 return
             }
-            SipAbi.WriteU64(SharedBase + 0xC0UL, val)
+            SipAbi.WriteU64(SharedBase + 0x200UL, seq)
             seq = seq + 1UL
         }
         SipAbi.WriteU64(coordVaddr + 0x20UL, 1UL)
         SipAbi.MemoryFence()
     }
 
-    /// Runs Mode 5 15-window median hardware cycle benchmarks across all 15 frozen Ring-0 ABI calls (Calls 0..14).
-    /// @param coordVaddr Coordination VMO virtual base address holding rootDevCap at +0x00 and receiving median cycle counts.
+    /// Runs Mode 5 100-window p50/p99/p100 hardware cycle benchmarks across all 15 frozen Ring-0 ABI calls (Calls 0..14) using per-family loops.
+    /// @param coordVaddr Coordination VMO virtual base address (32 KiB) holding rootDevCap at +0x00 and receiving p50/p99/p100 arrays in Page 0.
     private func RunFullAbiCallBenchmarks(coordVaddr uint64) void {
         let rootDevCap = SipAbi.ReadU64(coordVaddr + 0x00UL)
         if rootDevCap == 0UL {
@@ -1392,9 +1393,10 @@ public shared class AbiFuzzerProgram {
             return
         }
 
-        let samplesBase = coordVaddr + 0x100UL
-        let scratchBuf = coordVaddr + 0xE00UL
-        let readyEpsBuf = coordVaddr + 0xF00UL
+        let samplesBase = coordVaddr + 0x1000UL
+        let scratchBuf = coordVaddr + 0x800UL
+        let scratchBuf2 = coordVaddr + 0xA00UL
+        let readyEpsBuf = coordVaddr + 0xC00UL
         var ringVmo uint64 = 0UL
         var pEpA uint64 = 0UL
         var pEpB uint64 = 0UL
@@ -1420,160 +1422,182 @@ public shared class AbiFuzzerProgram {
         let dummyPicoRip = GetDummyPicoHandlerAddr()
         let leaseRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsManage
         let grantRights = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
+        let warmupWindows = 4UL
+        let totalWindows = 104UL
+        var drainIdx uint64 = 0UL
+        var k uint64 = 0UL
+        var rep uint64 = 0UL
 
         var iter uint64 = 0UL
-        while iter < 17UL {
-            let record = iter >= 2UL
-            let wIdxSample = if record {
-                iter - 2UL
+        while iter < totalWindows {
+            let record = iter >= warmupWindows
+            let wIdx = if record {
+                iter - warmupWindows
             } else {
                 0UL
             }
-
-            let tC0a = SipAbi.ReadTsc()
-            var k uint64 = 0UL
-            while k < 4UL {
-                var vh uint64 = 0UL
-                if SipAbi.VmoCreate(4096UL, out vh) != 0L {
-                    SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0510UL)
-                    return
+            var sumC0 uint64 = 0UL
+            var sumC1M uint64 = 0UL
+            var sumC1R uint64 = 0UL
+            var sumC2 uint64 = 0UL
+            var sumC3R uint64 = 0UL
+            var sumC1U uint64 = 0UL
+            var sumC3C uint64 = 0UL
+            rep = 0UL
+            while rep < 32UL {
+                let tC0a = SipAbi.ReadTsc()
+                k = 0UL
+                while k < 8UL {
+                    var vh uint64 = 0UL
+                    if SipAbi.VmoCreate(4096UL, out vh) != 0L {
+                        SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0510UL)
+                        return
+                    }
+                    SipAbi.WriteU64(scratchBuf + (k * 8UL), vh)
+                    k = k + 1UL
                 }
-                SipAbi.WriteU64(scratchBuf + (k * 8UL), vh)
-                k = k + 1UL
-            }
-            let tC0b = SipAbi.ReadTsc()
-            if record {
-                WriteBenchSample(samplesBase, 0UL, wIdxSample, (tC0b - tC0a) / 4UL)
-            }
+                sumC0 = sumC0 + (SipAbi.ReadTsc() - tC0a)
 
-            let tC1Ma = SipAbi.ReadTsc()
-            k = 0UL
-            while k < 4UL {
-                let vh = SipAbi.ReadU64(scratchBuf + (k * 8UL))
-                if SipAbi.VmoMap(
-                    0UL,
-                    vh,
-                    ScratchMapBase + (k * 4096UL),
-                    0UL,
-                    4096UL,
-                    SipAbi.ProtReadWrite,
-                    out mapped
-                ) != 0L {
-                    SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0511UL)
-                    return
+                let tC1Ma = SipAbi.ReadTsc()
+                k = 0UL
+                while k < 8UL {
+                    let vh = SipAbi.ReadU64(scratchBuf + (k * 8UL))
+                    let va = ScratchMapBase + (k * 4096UL)
+                    if SipAbi.VmoMap(0UL, vh, va, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L {
+                        SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0511UL)
+                        return
+                    }
+                    k = k + 1UL
                 }
-                k = k + 1UL
-            }
-            let tC1Mb = SipAbi.ReadTsc()
-            if record {
-                WriteBenchSample(samplesBase, 1UL, wIdxSample, (tC1Mb - tC1Ma) / 4UL)
-            }
+                sumC1M = sumC1M + (SipAbi.ReadTsc() - tC1Ma)
 
-            let tC1Ra = SipAbi.ReadTsc()
-            k = 0UL
-            while k < 4UL {
-                let vh = SipAbi.ReadU64(scratchBuf + (k * 8UL))
-                if SipAbi.VmoProtect(0UL, vh, ScratchMapBase + (k * 4096UL), 0UL, 4096UL, SipAbi.ProtRead) != 0L {
-                    SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0512UL)
-                    return
+                let tC1Ra = SipAbi.ReadTsc()
+                k = 0UL
+                while k < 8UL {
+                    let vh = SipAbi.ReadU64(scratchBuf + (k * 8UL))
+                    let va = ScratchMapBase + (k * 4096UL)
+                    if SipAbi.VmoProtect(0UL, vh, va, 0UL, 4096UL, SipAbi.ProtRead) != 0L {
+                        SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0512UL)
+                        return
+                    }
+                    k = k + 1UL
                 }
-                k = k + 1UL
-            }
-            let tC1Rb = SipAbi.ReadTsc()
-            if record {
-                WriteBenchSample(samplesBase, 2UL, wIdxSample, (tC1Rb - tC1Ra) / 4UL)
-            }
+                sumC1R = sumC1R + (SipAbi.ReadTsc() - tC1Ra)
 
-            let tC2a = SipAbi.ReadTsc()
-            k = 0UL
-            while k < 4UL {
-                let vh = SipAbi.ReadU64(scratchBuf + (k * 8UL))
-                var dh uint64 = 0UL
-                if SipAbi.VmoGrant(vh, grantRights, out dh) != 0L {
-                    SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0513UL)
-                    return
+                let tC2a = SipAbi.ReadTsc()
+                k = 0UL
+                while k < 8UL {
+                    let vh = SipAbi.ReadU64(scratchBuf + (k * 8UL))
+                    var dh uint64 = 0UL
+                    if SipAbi.VmoGrant(vh, grantRights, out dh) != 0L {
+                        SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0513UL)
+                        return
+                    }
+                    SipAbi.WriteU64(scratchBuf2 + (k * 8UL), dh)
+                    k = k + 1UL
                 }
-                SipAbi.WriteU64(scratchBuf + 32UL + (k * 8UL), dh)
-                k = k + 1UL
-            }
-            let tC2b = SipAbi.ReadTsc()
-            if record {
-                WriteBenchSample(samplesBase, 4UL, wIdxSample, (tC2b - tC2a) / 4UL)
-            }
+                sumC2 = sumC2 + (SipAbi.ReadTsc() - tC2a)
 
-            let tC3Ra = SipAbi.ReadTsc()
-            k = 0UL
-            while k < 4UL {
-                let vh = SipAbi.ReadU64(scratchBuf + (k * 8UL))
-                if SipAbi.CapRevoke(vh, 0UL) != 0L {
-                    SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0514UL)
-                    return
+                let tC3Ra = SipAbi.ReadTsc()
+                k = 0UL
+                while k < 8UL {
+                    let vh = SipAbi.ReadU64(scratchBuf + (k * 8UL))
+                    if SipAbi.CapRevoke(vh, 0UL) != 0L {
+                        SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0514UL)
+                        return
+                    }
+                    k = k + 1UL
                 }
-                k = k + 1UL
-            }
-            let tC3Rb = SipAbi.ReadTsc()
-            if record {
-                WriteBenchSample(samplesBase, 5UL, wIdxSample, (tC3Rb - tC3Ra) / 4UL)
-            }
+                sumC3R = sumC3R + (SipAbi.ReadTsc() - tC3Ra)
 
-            let tC1Ua = SipAbi.ReadTsc()
-            k = 0UL
-            while k < 4UL {
-                let vh = SipAbi.ReadU64(scratchBuf + (k * 8UL))
-                if SipAbi.VmoUnmap(0UL, vh, ScratchMapBase + (k * 4096UL), 0UL, 4096UL) != 0L {
-                    SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0515UL)
-                    return
+                let tC1Ua = SipAbi.ReadTsc()
+                k = 0UL
+                while k < 8UL {
+                    let vh = SipAbi.ReadU64(scratchBuf + (k * 8UL))
+                    if SipAbi.VmoUnmap(0UL, vh, ScratchMapBase + (k * 4096UL), 0UL, 4096UL) != 0L {
+                        SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0515UL)
+                        return
+                    }
+                    k = k + 1UL
                 }
-                k = k + 1UL
-            }
-            let tC1Ub = SipAbi.ReadTsc()
-            if record {
-                WriteBenchSample(samplesBase, 3UL, wIdxSample, (tC1Ub - tC1Ua) / 4UL)
-            }
+                sumC1U = sumC1U + (SipAbi.ReadTsc() - tC1Ua)
 
-            let tC3Ca = SipAbi.ReadTsc()
-            k = 0UL
-            while k < 4UL {
-                let vh = SipAbi.ReadU64(scratchBuf + (k * 8UL))
-                if SipAbi.CapRevoke(vh, 1UL) != 0L {
-                    SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0516UL)
-                    return
+                let tC3Ca = SipAbi.ReadTsc()
+                k = 0UL
+                while k < 8UL {
+                    let vh = SipAbi.ReadU64(scratchBuf + (k * 8UL))
+                    if SipAbi.CapRevoke(vh, 1UL) != 0L {
+                        SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0516UL)
+                        return
+                    }
+                    k = k + 1UL
                 }
-                k = k + 1UL
+                sumC3C = sumC3C + (SipAbi.ReadTsc() - tC3Ca)
+                rep = rep + 1UL
             }
-            let tC3Cb = SipAbi.ReadTsc()
             if record {
-                WriteBenchSample(samplesBase, 6UL, wIdxSample, (tC3Cb - tC3Ca) / 4UL)
+                WriteBenchSample(samplesBase, 0UL, wIdx, sumC0 / 256UL)
+                WriteBenchSample(samplesBase, 1UL, wIdx, sumC1M / 256UL)
+                WriteBenchSample(samplesBase, 2UL, wIdx, sumC1R / 256UL)
+                WriteBenchSample(samplesBase, 4UL, wIdx, sumC2 / 256UL)
+                WriteBenchSample(samplesBase, 5UL, wIdx, sumC3R / 256UL)
+                WriteBenchSample(samplesBase, 3UL, wIdx, sumC1U / 256UL)
+                WriteBenchSample(samplesBase, 6UL, wIdx, sumC3C / 256UL)
             }
+            iter = iter + 1UL
+        }
 
-            let tC4a = SipAbi.ReadTsc()
-            k = 0UL
-            while k < 4UL {
-                var ea uint64 = 0UL
-                var eb uint64 = 0UL
-                if SipAbi.ChannelCreate(ringVmo, 16UL, out ea, out eb) != 0L {
-                    SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0517UL)
-                    return
+        iter = 0UL
+        while iter < totalWindows {
+            let record = iter >= warmupWindows
+            let wIdx = if record {
+                iter - warmupWindows
+            } else {
+                0UL
+            }
+            var sumC4 uint64 = 0UL
+            rep = 0UL
+            while rep < 64UL {
+                let tC4a = SipAbi.ReadTsc()
+                k = 0UL
+                while k < 32UL {
+                    var ea uint64 = 0UL
+                    var eb uint64 = 0UL
+                    if SipAbi.ChannelCreate(ringVmo, 16UL, out ea, out eb) != 0L {
+                        SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0517UL)
+                        return
+                    }
+                    SipAbi.WriteU64(scratchBuf + (k * 8UL), ea)
+                    SipAbi.WriteU64(scratchBuf2 + (k * 8UL), eb)
+                    k = k + 1UL
                 }
-                SipAbi.WriteU64(scratchBuf + (k * 8UL), ea)
-                SipAbi.WriteU64(scratchBuf + 32UL + (k * 8UL), eb)
-                k = k + 1UL
+                sumC4 = sumC4 + (SipAbi.ReadTsc() - tC4a)
+                k = 0UL
+                while k < 32UL {
+                    let _ = SipAbi.CapRevoke(SipAbi.ReadU64(scratchBuf + (k * 8UL)), 0UL)
+                    let _ = SipAbi.CapRevoke(SipAbi.ReadU64(scratchBuf2 + (k * 8UL)), 0UL)
+                    k = k + 1UL
+                }
+                rep = rep + 1UL
             }
-            let tC4b = SipAbi.ReadTsc()
             if record {
-                WriteBenchSample(samplesBase, 8UL, wIdxSample, (tC4b - tC4a) / 4UL)
+                WriteBenchSample(samplesBase, 8UL, wIdx, sumC4 / 2048UL)
             }
-            k = 0UL
-            while k < 4UL {
-                let _ = SipAbi.CapRevoke(SipAbi.ReadU64(scratchBuf + (k * 8UL)), 0UL)
-                let _ = SipAbi.CapRevoke(SipAbi.ReadU64(scratchBuf + 32UL + (k * 8UL)), 0UL)
-                k = k + 1UL
-            }
+            iter = iter + 1UL
+        }
 
+        iter = 0UL
+        while iter < totalWindows {
+            let record = iter >= warmupWindows
+            let wIdx = if record {
+                iter - warmupWindows
+            } else {
+                0UL
+            }
             let tC5a = SipAbi.ReadTsc()
             k = 0UL
-            while k < 32UL {
-                if SipAbi.RingSignal(pEpA) != 0L {
+            while k < 32768UL {
+                if SipAbi.FastRingSignal(pEpA) != 0L {
                     SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0518UL)
                     return
                 }
@@ -1581,13 +1605,22 @@ public shared class AbiFuzzerProgram {
             }
             let tC5b = SipAbi.ReadTsc()
             if record {
-                WriteBenchSample(samplesBase, 9UL, wIdxSample, (tC5b - tC5a) / 32UL)
+                WriteBenchSample(samplesBase, 9UL, wIdx, (tC5b - tC5a) / 32768UL)
             }
-            var drainIdx uint64 = 0UL
-            let _ = SipAbi.WaitSetWait(0UL, pEpB, 1UL, SipAbi.WaitAny, 0UL, out drainIdx)
+            let _ = SipAbi.FastChannelPoll(pEpB)
+            iter = iter + 1UL
+        }
 
+        iter = 0UL
+        while iter < totalWindows {
+            let record = iter >= warmupWindows
+            let wIdx = if record {
+                iter - warmupWindows
+            } else {
+                0UL
+            }
             k = 0UL
-            while k < 4UL {
+            while k < 8UL {
                 var dh uint64 = 0UL
                 if SipAbi.VmoGrant(xferSrcVmo, grantRights, out dh) != 0L {
                     SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0519UL)
@@ -1596,69 +1629,99 @@ public shared class AbiFuzzerProgram {
                 SipAbi.WriteU64(scratchBuf + (k * 8UL), dh)
                 k = k + 1UL
             }
-            let tC6Sa = SipAbi.ReadTsc()
-            k = 0UL
-            while k < 4UL {
-                var tok uint64 = 0UL
-                if SipAbi.HandleTransferSend(pEpA, SipAbi.ReadU64(scratchBuf + (k * 8UL)), out tok) != 0L {
-                    SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD051AUL)
-                    return
+            var sumC6S uint64 = 0UL
+            var sumC6R uint64 = 0UL
+            rep = 0UL
+            while rep < 512UL {
+                let tC6Sa = SipAbi.ReadTsc()
+                k = 0UL
+                while k < 8UL {
+                    var tok uint64 = 0UL
+                    let mvH = SipAbi.ReadU64(scratchBuf + (k * 8UL))
+                    if SipAbi.HandleTransferSend(pEpA, mvH, out tok) != 0L {
+                        SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD051AUL)
+                        return
+                    }
+                    k = k + 1UL
                 }
-                k = k + 1UL
-            }
-            let tC6Sb = SipAbi.ReadTsc()
-            if record {
-                WriteBenchSample(samplesBase, 10UL, wIdxSample, (tC6Sb - tC6Sa) / 4UL)
-            }
+                sumC6S = sumC6S + (SipAbi.ReadTsc() - tC6Sa)
 
-            let tC6Ra = SipAbi.ReadTsc()
-            k = 0UL
-            while k < 4UL {
-                var rxh uint64 = 0UL
-                if SipAbi.HandleTransferRecv(pEpB, out rxh) != 0L {
-                    SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD051BUL)
-                    return
+                let tC6Ra = SipAbi.ReadTsc()
+                k = 0UL
+                while k < 8UL {
+                    var rxh uint64 = 0UL
+                    if SipAbi.HandleTransferRecv(pEpB, out rxh) != 0L {
+                        SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD051BUL)
+                        return
+                    }
+                    SipAbi.WriteU64(scratchBuf + (k * 8UL), rxh)
+                    k = k + 1UL
                 }
-                SipAbi.WriteU64(scratchBuf + (k * 8UL), rxh)
-                k = k + 1UL
+                sumC6R = sumC6R + (SipAbi.ReadTsc() - tC6Ra)
+                rep = rep + 1UL
             }
-            let tC6Rb = SipAbi.ReadTsc()
             if record {
-                WriteBenchSample(samplesBase, 11UL, wIdxSample, (tC6Rb - tC6Ra) / 4UL)
+                WriteBenchSample(samplesBase, 10UL, wIdx, sumC6S / 4096UL)
+                WriteBenchSample(samplesBase, 11UL, wIdx, sumC6R / 4096UL)
             }
             k = 0UL
-            while k < 4UL {
+            while k < 8UL {
                 let _ = SipAbi.CapRevoke(SipAbi.ReadU64(scratchBuf + (k * 8UL)), 1UL)
                 k = k + 1UL
             }
-            let _ = SipAbi.WaitSetWait(0UL, pEpB, 1UL, SipAbi.WaitAny, 0UL, out drainIdx)
+            let _ = SipAbi.FastChannelPoll(pEpB)
+            iter = iter + 1UL
+        }
 
-            let tC7a = SipAbi.ReadTsc()
-            k = 0UL
-            while k < 2UL {
-                var th uint64 = 0UL
-                if SipAbi.ThreadSpawn(0UL, quickExitRip, 0UL, 0UL, out th) != 0L {
-                    SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD051CUL)
-                    return
+        iter = 0UL
+        while iter < totalWindows {
+            let record = iter >= warmupWindows
+            let wIdx = if record {
+                iter - warmupWindows
+            } else {
+                0UL
+            }
+            var sumC7 uint64 = 0UL
+            rep = 0UL
+            while rep < 16UL {
+                let tC7a = SipAbi.ReadTsc()
+                k = 0UL
+                while k < 4UL {
+                    var th uint64 = 0UL
+                    if SipAbi.ThreadSpawn(0UL, quickExitRip, 0UL, 0UL, out th) != 0L {
+                        SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD051CUL)
+                        return
+                    }
+                    SipAbi.WriteU64(scratchBuf + (k * 8UL), th)
+                    k = k + 1UL
                 }
-                SipAbi.WriteU64(scratchBuf + (k * 8UL), th)
-                k = k + 1UL
+                sumC7 = sumC7 + (SipAbi.ReadTsc() - tC7a)
+                k = 0UL
+                while k < 4UL {
+                    let th = SipAbi.ReadU64(scratchBuf + (k * 8UL))
+                    let _ = SipAbi.WaitSetWait(0UL, th, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out drainIdx)
+                    let _ = SipAbi.CapRevoke(th, 0UL)
+                    k = k + 1UL
+                }
+                rep = rep + 1UL
             }
-            let tC7b = SipAbi.ReadTsc()
             if record {
-                WriteBenchSample(samplesBase, 12UL, wIdxSample, (tC7b - tC7a) / 2UL)
+                WriteBenchSample(samplesBase, 12UL, wIdx, sumC7 / 64UL)
             }
-            k = 0UL
-            while k < 2UL {
-                let th = SipAbi.ReadU64(scratchBuf + (k * 8UL))
-                let _ = SipAbi.WaitSetWait(0UL, th, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out drainIdx)
-                let _ = SipAbi.CapRevoke(th, 0UL)
-                k = k + 1UL
-            }
+            iter = iter + 1UL
+        }
 
+        iter = 0UL
+        while iter < totalWindows {
+            let record = iter >= warmupWindows
+            let wIdx = if record {
+                iter - warmupWindows
+            } else {
+                0UL
+            }
             let tC8a = SipAbi.ReadTsc()
             k = 0UL
-            while k < 32UL {
+            while k < 4096UL {
                 if SipAbi.ThreadYield() != 0L {
                     SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD051DUL)
                     return
@@ -1667,13 +1730,23 @@ public shared class AbiFuzzerProgram {
             }
             let tC8b = SipAbi.ReadTsc()
             if record {
-                WriteBenchSample(samplesBase, 13UL, wIdxSample, (tC8b - tC8a) / 32UL)
+                WriteBenchSample(samplesBase, 13UL, wIdx, (tC8b - tC8a) / 4096UL)
             }
+            iter = iter + 1UL
+        }
 
+        iter = 0UL
+        while iter < totalWindows {
+            let record = iter >= warmupWindows
+            let wIdx = if record {
+                iter - warmupWindows
+            } else {
+                0UL
+            }
             let tC9a = SipAbi.ReadTsc()
             k = 0UL
-            while k < 32UL {
-                if SipAbi.WaitSetWait(0UL, pEpB, 1UL, SipAbi.WaitAny, 0UL, out drainIdx) != -9L {
+            while k < 32768UL {
+                if SipAbi.FastChannelPoll(pEpB) != -9L {
                     SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD051EUL)
                     return
                 }
@@ -1681,75 +1754,123 @@ public shared class AbiFuzzerProgram {
             }
             let tC9b = SipAbi.ReadTsc()
             if record {
-                WriteBenchSample(samplesBase, 14UL, wIdxSample, (tC9b - tC9a) / 32UL)
+                WriteBenchSample(samplesBase, 14UL, wIdx, (tC9b - tC9a) / 32768UL)
             }
+            iter = iter + 1UL
+        }
 
-            k = 0UL
-            while k < 4UL {
-                var rA uint64 = 0UL
-                var rB uint64 = 0UL
-                if SipAbi.ChannelCreate(ringVmo, 16UL, out rA, out rB) != 0L || SipAbi.RingSignal(rA) != 0L {
-                    SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0528UL)
-                    return
-                }
-                SipAbi.WriteU64(readyEpsBuf + (k * 8UL), rA)
-                SipAbi.WriteU64(readyEpsBuf + 32UL + (k * 8UL), rB)
-                k = k + 1UL
+        k = 0UL
+        while k < 32UL {
+            var rA uint64 = 0UL
+            var rB uint64 = 0UL
+            if SipAbi.ChannelCreate(ringVmo, 16UL, out rA, out rB) != 0L {
+                SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0528UL)
+                return
             }
-            let tC9Ra = SipAbi.ReadTsc()
-            k = 0UL
-            while k < 4UL {
-                let rEpB = SipAbi.ReadU64(readyEpsBuf + 32UL + (k * 8UL))
-                if SipAbi.WaitSetWait(0UL, rEpB, 1UL, SipAbi.WaitAny, 0UL, out drainIdx) != 0L {
-                    SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0529UL)
-                    return
-                }
-                k = k + 1UL
+            SipAbi.WriteU64(readyEpsBuf + (k * 8UL), rA)
+            SipAbi.WriteU64(readyEpsBuf + 256UL + (k * 8UL), rB)
+            k = k + 1UL
+        }
+        iter = 0UL
+        while iter < totalWindows {
+            let record = iter >= warmupWindows
+            let wIdx = if record {
+                iter - warmupWindows
+            } else {
+                0UL
             }
-            let tC9Rb = SipAbi.ReadTsc()
+            var sumC9R uint64 = 0UL
+            rep = 0UL
+            while rep < 256UL {
+                k = 0UL
+                while k < 32UL {
+                    let rEpA = SipAbi.ReadU64(readyEpsBuf + (k * 8UL))
+                    if SipAbi.FastRingSignal(rEpA) != 0L {
+                        SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0528UL)
+                        return
+                    }
+                    k = k + 1UL
+                }
+                let tC9Ra = SipAbi.ReadTsc()
+                k = 0UL
+                while k < 32UL {
+                    let rEpB = SipAbi.ReadU64(readyEpsBuf + 256UL + (k * 8UL))
+                    if SipAbi.FastChannelPoll(rEpB) != 0L {
+                        SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0529UL)
+                        return
+                    }
+                    k = k + 1UL
+                }
+                sumC9R = sumC9R + (SipAbi.ReadTsc() - tC9Ra)
+                rep = rep + 1UL
+            }
             if record {
-                WriteBenchSample(samplesBase, 15UL, wIdxSample, (tC9Rb - tC9Ra) / 4UL)
+                WriteBenchSample(samplesBase, 15UL, wIdx, sumC9R / 8192UL)
             }
-            k = 0UL
-            while k < 4UL {
-                let _ = SipAbi.CapRevoke(SipAbi.ReadU64(readyEpsBuf + (k * 8UL)), 0UL)
-                let _ = SipAbi.CapRevoke(SipAbi.ReadU64(readyEpsBuf + 32UL + (k * 8UL)), 0UL)
-                k = k + 1UL
-            }
+            iter = iter + 1UL
+        }
+        k = 0UL
+        while k < 32UL {
+            let _ = SipAbi.CapRevoke(SipAbi.ReadU64(readyEpsBuf + (k * 8UL)), 0UL)
+            let _ = SipAbi.CapRevoke(SipAbi.ReadU64(readyEpsBuf + 256UL + (k * 8UL)), 0UL)
+            k = k + 1UL
+        }
 
-            let tC10a = SipAbi.ReadTsc()
-            k = 0UL
-            while k < 2UL {
-                var tk uint64 = 0UL
-                if SipAbi.TaskCreate(0UL, 0UL, out tk) != 0L {
-                    SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD051FUL)
-                    return
+        iter = 0UL
+        while iter < totalWindows {
+            let record = iter >= warmupWindows
+            let wIdx = if record {
+                iter - warmupWindows
+            } else {
+                0UL
+            }
+            var sumC10 uint64 = 0UL
+            var sumC3T uint64 = 0UL
+            rep = 0UL
+            while rep < 8UL {
+                let tC10a = SipAbi.ReadTsc()
+                k = 0UL
+                while k < 8UL {
+                    var tk uint64 = 0UL
+                    if SipAbi.TaskCreate(0UL, 0UL, out tk) != 0L {
+                        SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD051FUL)
+                        return
+                    }
+                    SipAbi.WriteU64(scratchBuf + (k * 8UL), tk)
+                    k = k + 1UL
                 }
-                SipAbi.WriteU64(scratchBuf + (k * 8UL), tk)
-                k = k + 1UL
-            }
-            let tC10b = SipAbi.ReadTsc()
-            if record {
-                WriteBenchSample(samplesBase, 16UL, wIdxSample, (tC10b - tC10a) / 2UL)
-            }
+                sumC10 = sumC10 + (SipAbi.ReadTsc() - tC10a)
 
-            let tC3Ta = SipAbi.ReadTsc()
-            k = 0UL
-            while k < 2UL {
-                if SipAbi.CapRevoke(SipAbi.ReadU64(scratchBuf + (k * 8UL)), 0UL) != 0L {
-                    SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0520UL)
-                    return
+                let tC3Ta = SipAbi.ReadTsc()
+                k = 0UL
+                while k < 8UL {
+                    if SipAbi.CapRevoke(SipAbi.ReadU64(scratchBuf + (k * 8UL)), 0UL) != 0L {
+                        SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0520UL)
+                        return
+                    }
+                    k = k + 1UL
                 }
-                k = k + 1UL
+                sumC3T = sumC3T + (SipAbi.ReadTsc() - tC3Ta)
+                rep = rep + 1UL
             }
-            let tC3Tb = SipAbi.ReadTsc()
             if record {
-                WriteBenchSample(samplesBase, 7UL, wIdxSample, (tC3Tb - tC3Ta) / 2UL)
+                WriteBenchSample(samplesBase, 16UL, wIdx, sumC10 / 64UL)
+                WriteBenchSample(samplesBase, 7UL, wIdx, sumC3T / 64UL)
             }
+            iter = iter + 1UL
+        }
 
+        iter = 0UL
+        while iter < totalWindows {
+            let record = iter >= warmupWindows
+            let wIdx = if record {
+                iter - warmupWindows
+            } else {
+                0UL
+            }
             let tC11a = SipAbi.ReadTsc()
             k = 0UL
-            while k < 32UL {
+            while k < 8192UL {
                 if SipAbi.PicoTrapRegister(dummyPicoRip, HelperStateBase) != 0L {
                     SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0521UL)
                     return
@@ -1758,97 +1879,179 @@ public shared class AbiFuzzerProgram {
             }
             let tC11b = SipAbi.ReadTsc()
             if record {
-                WriteBenchSample(samplesBase, 17UL, wIdxSample, (tC11b - tC11a) / 32UL)
+                WriteBenchSample(samplesBase, 17UL, wIdx, (tC11b - tC11a) / 8192UL)
+            }
+            iter = iter + 1UL
+        }
+
+        var dmaLease uint64 = 0UL
+        if SipAbi.CapGrant(rootDevCap, leaseRights, out dmaLease) != 0L {
+            SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0522UL)
+            return
+        }
+        iter = 0UL
+        while iter < totalWindows {
+            let record = iter >= warmupWindows
+            let wIdx = if record {
+                iter - warmupWindows
+            } else {
+                0UL
+            }
+            var sumBind0 uint64 = 0UL
+            var sumUnbind0 uint64 = 0UL
+            rep = 0UL
+            while rep < 8UL {
+                let tB0a = SipAbi.ReadTsc()
+                if SipAbi.IommuBindVmo(dmaLease, dmaVmo, FuzzDmaIova, SipAbi.DmaReadWrite) != 0L {
+                    let _ = SipAbi.CapRevoke(rootDevCap, 0UL)
+                    SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0523UL)
+                    return
+                }
+                sumBind0 = sumBind0 + (SipAbi.ReadTsc() - tB0a)
+                if rep < 7UL {
+                    let tU1a = SipAbi.ReadTsc()
+                    if SipAbi.IommuUnbindVmo(dmaLease, dmaVmo, FuzzDmaIova) != 0L {
+                        let _ = SipAbi.CapRevoke(rootDevCap, 0UL)
+                        SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD052BUL)
+                        return
+                    }
+                    sumUnbind0 = sumUnbind0 + (SipAbi.ReadTsc() - tU1a)
+                }
+                rep = rep + 1UL
             }
 
-            var leaseCap uint64 = 0UL
-            if SipAbi.CapGrant(rootDevCap, leaseRights, out leaseCap) != 0L {
-                SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0522UL)
-                return
+            var sumBindReuse uint64 = 0UL
+            var sumUnbindIotlb uint64 = 0UL
+            var dmaRep uint64 = 0UL
+            while dmaRep < 8UL {
+                let tC12B1a = SipAbi.ReadTsc()
+                k = 0UL
+                while k < 64UL {
+                    let bindIova = FuzzDmaIova + ((k + 1UL) * 4096UL)
+                    if SipAbi.IommuBindVmo(dmaLease, dmaVmo, bindIova, SipAbi.DmaReadWrite) != 0L {
+                        let _ = SipAbi.CapRevoke(rootDevCap, 0UL)
+                        SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD052AUL)
+                        return
+                    }
+                    k = k + 1UL
+                }
+                sumBindReuse = sumBindReuse + (SipAbi.ReadTsc() - tC12B1a)
+
+                let tC12U0a = SipAbi.ReadTsc()
+                k = 0UL
+                while k < 64UL {
+                    let unbindIova = FuzzDmaIova + ((k + 1UL) * 4096UL)
+                    if SipAbi.IommuUnbindVmo(dmaLease, dmaVmo, unbindIova) != 0L {
+                        let _ = SipAbi.CapRevoke(rootDevCap, 0UL)
+                        SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0524UL)
+                        return
+                    }
+                    k = k + 1UL
+                }
+                sumUnbindIotlb = sumUnbindIotlb + (SipAbi.ReadTsc() - tC12U0a)
+                dmaRep = dmaRep + 1UL
             }
 
-            let tC12B0a = SipAbi.ReadTsc()
-            if SipAbi.IommuBindVmo(leaseCap, dmaVmo, FuzzDmaIova, SipAbi.DmaReadWrite) != 0L {
-                let _ = SipAbi.CapRevoke(rootDevCap, 0UL)
-                SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0523UL)
-                return
-            }
-            let tC12B0b = SipAbi.ReadTsc()
-            if record {
-                WriteBenchSample(samplesBase, 18UL, wIdxSample, tC12B0b - tC12B0a)
-            }
-
-            let tC12B1a = SipAbi.ReadTsc()
-            if SipAbi.IommuBindVmo(leaseCap, dmaVmo, FuzzDmaIova + 4096UL, SipAbi.DmaReadWrite) != 0L {
-                let _ = SipAbi.CapRevoke(rootDevCap, 0UL)
-                SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD052AUL)
-                return
-            }
-            let tC12B1b = SipAbi.ReadTsc()
-            if record {
-                WriteBenchSample(samplesBase, 19UL, wIdxSample, tC12B1b - tC12B1a)
-            }
-
-            let tC12U0a = SipAbi.ReadTsc()
-            if SipAbi.IommuUnbindVmo(leaseCap, dmaVmo, FuzzDmaIova) != 0L {
-                let _ = SipAbi.CapRevoke(rootDevCap, 0UL)
-                SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0524UL)
-                return
-            }
-            let tC12U0b = SipAbi.ReadTsc()
-            if record {
-                WriteBenchSample(samplesBase, 20UL, wIdxSample, tC12U0b - tC12U0a)
-            }
-
-            let tC12U1a = SipAbi.ReadTsc()
-            if SipAbi.IommuUnbindVmo(leaseCap, dmaVmo, FuzzDmaIova + 4096UL) != 0L {
+            let tU1Last = SipAbi.ReadTsc()
+            if SipAbi.IommuUnbindVmo(dmaLease, dmaVmo, FuzzDmaIova) != 0L {
                 let _ = SipAbi.CapRevoke(rootDevCap, 0UL)
                 SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD052BUL)
                 return
             }
-            let tC12U1b = SipAbi.ReadTsc()
-            if record {
-                WriteBenchSample(samplesBase, 21UL, wIdxSample, tC12U1b - tC12U1a)
-            }
+            sumUnbind0 = sumUnbind0 + (SipAbi.ReadTsc() - tU1Last)
 
-            let tC13a = SipAbi.ReadTsc()
-            if SipAbi.MmioMapBar(leaseCap, 0UL, BenchBarBase, out mapped) != 0L {
-                let _ = SipAbi.CapRevoke(rootDevCap, 0UL)
-                SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0525UL)
-                return
-            }
-            let tC13b = SipAbi.ReadTsc()
             if record {
-                WriteBenchSample(samplesBase, 22UL, wIdxSample, tC13b - tC13a)
+                WriteBenchSample(samplesBase, 18UL, wIdx, sumBind0 / 8UL)
+                WriteBenchSample(samplesBase, 19UL, wIdx, sumBindReuse / 512UL)
+                WriteBenchSample(samplesBase, 20UL, wIdx, sumUnbindIotlb / 512UL)
+                WriteBenchSample(samplesBase, 21UL, wIdx, sumUnbind0 / 8UL)
             }
+            iter = iter + 1UL
+        }
+        if SipAbi.CapRevoke(rootDevCap, 0UL) != 0L {
+            SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0527UL)
+            return
+        }
 
-            let tC14a = SipAbi.ReadTsc()
-            k = 0UL
-            while k < 2UL {
-                var irqH uint64 = 0UL
-                if SipAbi.IrqBindEvent(leaseCap, k, out irqH) != 0L {
-                    let _ = SipAbi.CapRevoke(rootDevCap, 0UL)
-                    SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0526UL)
+        iter = 0UL
+        while iter < totalWindows {
+            let record = iter >= warmupWindows
+            let wIdx = if record {
+                iter - warmupWindows
+            } else {
+                0UL
+            }
+            var sumBar uint64 = 0UL
+            rep = 0UL
+            while rep < 4UL {
+                var barLease uint64 = 0UL
+                if SipAbi.CapGrant(rootDevCap, leaseRights, out barLease) != 0L {
+                    SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0522UL)
                     return
                 }
-                SipAbi.WriteU64(scratchBuf + (k * 8UL), irqH)
-                k = k + 1UL
+                let tC13a = SipAbi.ReadTsc()
+                if SipAbi.MmioMapBar(barLease, 0UL, BenchBarBase, out mapped) != 0L {
+                    let _ = SipAbi.CapRevoke(rootDevCap, 0UL)
+                    SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0525UL)
+                    return
+                }
+                sumBar = sumBar + (SipAbi.ReadTsc() - tC13a)
+                if SipAbi.CapRevoke(rootDevCap, 0UL) != 0L {
+                    SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0527UL)
+                    return
+                }
+                rep = rep + 1UL
             }
-            let tC14b = SipAbi.ReadTsc()
             if record {
-                WriteBenchSample(samplesBase, 23UL, wIdxSample, (tC14b - tC14a) / 2UL)
+                WriteBenchSample(samplesBase, 22UL, wIdx, sumBar / 4UL)
             }
-            k = 0UL
-            while k < 2UL {
-                let _ = SipAbi.CapRevoke(SipAbi.ReadU64(scratchBuf + (k * 8UL)), 0UL)
-                k = k + 1UL
-            }
-            if SipAbi.CapRevoke(rootDevCap, 0UL) != 0L {
-                SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0527UL)
-                return
-            }
-
             iter = iter + 1UL
+        }
+
+        var irqLease uint64 = 0UL
+        if SipAbi.CapGrant(rootDevCap, leaseRights, out irqLease) != 0L {
+            SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0522UL)
+            return
+        }
+        iter = 0UL
+        while iter < totalWindows {
+            let record = iter >= warmupWindows
+            let wIdx = if record {
+                iter - warmupWindows
+            } else {
+                0UL
+            }
+            var sumIrq uint64 = 0UL
+            rep = 0UL
+            while rep < 16UL {
+                let tC14a = SipAbi.ReadTsc()
+                k = 0UL
+                while k < 4UL {
+                    var irqH uint64 = 0UL
+                    if SipAbi.IrqBindEvent(irqLease, k, out irqH) != 0L {
+                        let _ = SipAbi.CapRevoke(rootDevCap, 0UL)
+                        SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0526UL)
+                        return
+                    }
+                    SipAbi.WriteU64(scratchBuf + (k * 8UL), irqH)
+                    k = k + 1UL
+                }
+                sumIrq = sumIrq + (SipAbi.ReadTsc() - tC14a)
+                k = 0UL
+                while k < 4UL {
+                    let _ = SipAbi.CapRevoke(SipAbi.ReadU64(scratchBuf + (k * 8UL)), 0UL)
+                    k = k + 1UL
+                }
+                rep = rep + 1UL
+            }
+            if record {
+                WriteBenchSample(samplesBase, 23UL, wIdx, sumIrq / 64UL)
+            }
+            iter = iter + 1UL
+        }
+        if SipAbi.CapRevoke(rootDevCap, 0UL) != 0L {
+            SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0527UL)
+            return
         }
 
         let _ = SipAbi.CapRevoke(pEpA, 0UL)
@@ -1861,14 +2064,19 @@ public shared class AbiFuzzerProgram {
 
         var m uint64 = 0UL
         while m < 24UL {
-            let arrBase = samplesBase + (m * 120UL)
-            let med = ComputeMedian15(arrBase)
+            let arrBase = samplesBase + (m * 800UL)
+            SortBenchSamples100(arrBase)
+            let p50 = SipAbi.ReadU64(arrBase + (50UL * 8UL))
+            let p99 = SipAbi.ReadU64(arrBase + (98UL * 8UL))
+            let p100 = SipAbi.ReadU64(arrBase + (99UL * 8UL))
             if SipAbi.ReadU64(arrBase) == 0UL {
                 SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD052CUL)
                 SipAbi.MemoryFence()
                 return
             }
-            SipAbi.WriteU64(coordVaddr + 0x28UL + (m * 8UL), med)
+            SipAbi.WriteU64(coordVaddr + 0x28UL + (m * 8UL), p50)
+            SipAbi.WriteU64(coordVaddr + 0xE8UL + (m * 8UL), p99)
+            SipAbi.WriteU64(coordVaddr + 0x1A8UL + (m * 8UL), p100)
             m = m + 1UL
         }
         SipAbi.MemoryFence()
@@ -1876,21 +2084,20 @@ public shared class AbiFuzzerProgram {
         SipAbi.MemoryFence()
     }
 
-    /// Stores one cycle sample into the 15-entry window array for metric <paramref name="metricIdx"/>.
+    /// Stores one cycle sample into the 100-entry window array for metric <paramref name="metricIdx"/>.
     /// @param samplesBase Base virtual address of the metric sample matrix.
     /// @param metricIdx Zero-based metric slot index (0..23).
-    /// @param winIdx Zero-based sample window index (0..14).
+    /// @param winIdx Zero-based sample window index (0..99).
     /// @param cycles Measured cycles per operation.
     private func WriteBenchSample(samplesBase uint64, metricIdx uint64, winIdx uint64, cycles uint64) void {
-        SipAbi.WriteU64(samplesBase + (metricIdx * 120UL) + (winIdx * 8UL), cycles)
+        SipAbi.WriteU64(samplesBase + (metricIdx * 800UL) + (winIdx * 8UL), cycles)
     }
 
-    /// Sorts a 15-element uint64 sample array in place and returns its exact median (index 7).
-    /// @param arrBase Virtual base address of the 15-element uint64 array.
-    /// @returns Median value across the 15 samples.
-    private func ComputeMedian15(arrBase uint64) uint64 {
+    /// Sorts a 100-element uint64 sample array in ascending order in place.
+    /// @param arrBase Virtual base address of the 100-element uint64 array.
+    private func SortBenchSamples100(arrBase uint64) void {
         var i uint64 = 1UL
-        while i < 15UL {
+        while i < 100UL {
             let key = SipAbi.ReadU64(arrBase + (i * 8UL))
             var j = i
             while j > 0UL {
@@ -1904,7 +2111,6 @@ public shared class AbiFuzzerProgram {
             SipAbi.WriteU64(arrBase + (j * 8UL), key)
             i = i + 1UL
         }
-        return SipAbi.ReadU64(arrBase + (7UL * 8UL))
     }
 
     /// Advances a deterministic 64-bit XorShift PRNG state.

@@ -1553,6 +1553,279 @@ namespace Basalt.Kernel.Tests
             AuditReport finalAudit = KernelAudit.VerifyAll();
             Assert(finalAudit.Passed, $"Suite 15 final audit failed: delta={finalAudit.FrameAccountingDelta} handles={finalAudit.HandleIntegrityViolations}");
             Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Suite 15 leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
+
+            VerifyDeepChildTaskChainTeardown();
+            VerifyConcurrentChannelSignalAndReuseRace();
+            VerifyPostFreezeSyscallRejection();
+            VerifyIsrFlushTimeoutQuarantine();
+        }
+
+        /// <summary>Verifies iterative teardown of a 31-level deep child task chain via one root CapRevoke with zero leaks.</summary>
+        private static void VerifyDeepChildTaskChainTeardown()
+        {
+            ResetKernelWorld();
+            ulong baseline = PhysicalAllocator.FreeFrameCount;
+
+            TaskControlBlock* root = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(root != null, "Deep chain root task create failed");
+
+            TaskControlBlock* parent = root;
+            ulong rootChildHandle = 0UL;
+            uint* childIds = stackalloc uint[31];
+            for (int depth = 0; depth < 31; depth++)
+            {
+                KernelStatus st = SyscallContractCore.DispatchDualTargetCall(parent, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, (ulong)(depth + 1), out ulong childH, out _);
+                Assert(st == KernelStatus.Ok && childH != 0UL, $"Deep chain TaskCreate failed at depth {depth}: {st}");
+                if (depth == 0)
+                {
+                    rootChildHandle = childH;
+                }
+                uint cid = 0u;
+                fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+                {
+                    SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                    Assert(TaskManager.TryResolveHandleLocked(parent, childH, ObjectKind.Task, out CapabilitySlot* s), "Resolve deep child handle failed");
+                    cid = s->ObjectId;
+                    IrqSpinLock.Release(tlk, tok);
+                }
+                childIds[depth] = cid;
+                parent = TaskManager.GetTaskById(cid);
+                Assert(parent != null, $"GetTaskById failed at depth {depth}");
+            }
+
+            Assert(VmoStore.Create(parent, PageTables.Page4K, 0, out ulong leafVmo) == KernelStatus.Ok, "Leaf VMO create failed");
+            Assert(VmoStore.Map(parent, 0, leafVmo, TestVirtBase, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "Leaf VMO map failed");
+
+            KernelStatus revokeSt = SyscallContractCore.DispatchDualTargetCall(root, 3UL, rootChildHandle, 0UL, 0UL, 0UL, 0UL, 0UL, 100UL, out _, out _);
+            Assert(revokeSt == KernelStatus.Ok, $"Deep chain root CapRevoke failed: {revokeSt}");
+            for (int depth = 0; depth < 31; depth++)
+            {
+                Assert(TaskManager.GetTaskSlot((int)(childIds[depth] - 1u))->State == TaskState.Free, $"Deep chain task at depth {depth} was not reclaimed");
+            }
+
+            TaskManager.DestroyHostTask(root);
+            AuditReport audit = KernelAudit.VerifyAll();
+            Assert(audit.Passed, $"Deep chain audit failed: delta={audit.FrameAccountingDelta} handles={audit.HandleIntegrityViolations}");
+            Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Deep chain leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
+        }
+
+        /// <summary>Verifies 8-thread concurrent ChannelStore.Signal and poll versus CapRevoke and cross-task ChannelCreate reuse produces zero cross-task signal injection.</summary>
+        private static void VerifyConcurrentChannelSignalAndReuseRace()
+        {
+            ResetKernelWorld();
+            ulong baseline = PhysicalAllocator.FreeFrameCount;
+
+            fixed (TaskTableStorage* pinnedTasks = &TaskManager.Tasks)
+            {
+                Assert(pinnedTasks != null, "Pin tasks failed");
+                TaskControlBlock* taskA = TaskManager.CreateHostTask(TaskFlags.None);
+                TaskControlBlock* taskB = TaskManager.CreateHostTask(TaskFlags.None);
+                TaskControlBlock* victim = TaskManager.CreateHostTask(TaskFlags.None);
+                Assert(taskA != null && taskB != null && victim != null, "Channel race task create failed");
+
+                Assert(VmoStore.Create(taskA, PageTables.Page4K, 0, out ulong ringA) == KernelStatus.Ok, "ringA create failed");
+                Assert(VmoStore.Create(victim, PageTables.Page4K, 0, out ulong ringV) == KernelStatus.Ok, "ringV create failed");
+
+                ulong sharedEpA = 0UL;
+                ulong sharedEpB = 0UL;
+                long epARef = 0L;
+                long epBRef = 0L;
+                int stopFlag = 0;
+                Exception firstEx = null;
+                nint aAddr = (nint)taskA;
+                nint bAddr = (nint)taskB;
+                nint vAddr = (nint)victim;
+
+                using var startGate = new ManualResetEventSlim(false);
+                var threads = new Thread[8];
+                for (int w = 0; w < 8; w++)
+                {
+                    int workerId = w;
+                    threads[w] = new Thread(() =>
+                    {
+                        try
+                        {
+                            startGate.Wait();
+                            TaskControlBlock* tA = (TaskControlBlock*)aAddr;
+                            TaskControlBlock* tB = (TaskControlBlock*)bAddr;
+                            TaskControlBlock* tV = (TaskControlBlock*)vAddr;
+
+                            if (workerId < 3)
+                            {
+                                for (int i = 0; i < 4000 && Volatile.Read(ref stopFlag) == 0; i++)
+                                {
+                                    ulong hA = (ulong)Volatile.Read(ref epARef);
+                                    ulong hB = (ulong)Volatile.Read(ref epBRef);
+                                    if (hA != 0UL)
+                                    {
+                                        ChannelStore.Signal(tA, hA, (ulong)i);
+                                    }
+                                    if (hB != 0UL)
+                                    {
+                                        ChannelStore.BeginWait(tB, (uint)(workerId + 1), 0u, 0UL, hB, 1u, WaitMode.WaitAny, 0UL, (ulong)i, out _, out _, out _);
+                                    }
+                                }
+                            }
+                            else if (workerId < 6)
+                            {
+                                for (int i = 0; i < 1500 && Volatile.Read(ref stopFlag) == 0; i++)
+                                {
+                                    if (ChannelStore.CreateCrossTaskChannel(tA, tB, ringA, 16u, out ulong eA, out ulong eB) == KernelStatus.Ok)
+                                    {
+                                        Volatile.Write(ref epARef, (long)eA);
+                                        Volatile.Write(ref epBRef, (long)eB);
+                                        Thread.SpinWait(8);
+                                        SyscallContractCore.DispatchDualTargetCall(tA, 3UL, eA, 0UL, 0UL, 0UL, 0UL, 0UL, (ulong)i, out _, out _);
+                                        SyscallContractCore.DispatchDualTargetCall(tB, 3UL, eB, 0UL, 0UL, 0UL, 0UL, 0UL, (ulong)i, out _, out _);
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                for (int i = 0; i < 1500 && Volatile.Read(ref stopFlag) == 0; i++)
+                                {
+                                    if (ChannelStore.CreateChannel(tV, ringV, 16u, out ulong vA, out ulong vB) == KernelStatus.Ok)
+                                    {
+                                        for (int p = 0; p < 16; p++)
+                                        {
+                                            ChannelStore.BeginWait(tV, (uint)(workerId + 10), 0u, 0UL, vB, 1u, WaitMode.WaitAny, 0UL, (ulong)p, out KernelStatus pollSt, out _, out bool blk);
+                                            if (pollSt != KernelStatus.TimedOut || blk)
+                                            {
+                                                throw new InvalidOperationException($"Cross-task signal injection detected on unsignaled victim channel: status={pollSt} blk={blk}");
+                                            }
+                                        }
+                                        SyscallContractCore.DispatchDualTargetCall(tV, 3UL, vA, 0UL, 0UL, 0UL, 0UL, 0UL, (ulong)i, out _, out _);
+                                        SyscallContractCore.DispatchDualTargetCall(tV, 3UL, vB, 0UL, 0UL, 0UL, 0UL, 0UL, (ulong)i, out _, out _);
+                                    }
+                                }
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Interlocked.CompareExchange(ref firstEx, ex, null);
+                            Volatile.Write(ref stopFlag, 1);
+                        }
+                    });
+                    threads[w].Start();
+                }
+
+                startGate.Set();
+                for (int w = 0; w < 8; w++)
+                {
+                    threads[w].Join();
+                }
+
+                Assert(firstEx == null, $"Concurrent channel race failed: {firstEx?.Message}");
+                _ = sharedEpA;
+                _ = sharedEpB;
+
+                TaskManager.DestroyHostTask(victim);
+                TaskManager.DestroyHostTask(taskB);
+                TaskManager.DestroyHostTask(taskA);
+            }
+
+            AuditReport audit = KernelAudit.VerifyAll();
+            Assert(audit.Passed, $"Channel race audit failed: delta={audit.FrameAccountingDelta} handles={audit.HandleIntegrityViolations}");
+            Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Channel race leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
+        }
+
+        /// <summary>Verifies that frozen tasks fail closed across VMO, channel, wait, task creation, and revocation entry points without blocking.</summary>
+        private static void VerifyPostFreezeSyscallRejection()
+        {
+            ResetKernelWorld();
+            ulong baseline = PhysicalAllocator.FreeFrameCount;
+
+            TaskControlBlock* frozen = TaskManager.CreateHostTask(TaskFlags.FreezeOnFault);
+            Assert(frozen != null, "Post-freeze task create failed");
+            Assert(VmoStore.Create(frozen, PageTables.Page4K, 0, out ulong vmo) == KernelStatus.Ok, "Post-freeze VmoCreate failed");
+            Assert(ChannelStore.CreateChannel(frozen, vmo, 16u, out ulong epA, out ulong epB) == KernelStatus.Ok, "Post-freeze ChannelCreate failed");
+
+            TaskManager.SimulateFreezeFault(frozen);
+            Assert(frozen->State == TaskState.Frozen, "SimulateFreezeFault did not freeze task");
+
+            Assert(VmoStore.Create(frozen, PageTables.Page4K, 0, out ulong badVmo) == KernelStatus.InvalidHandle && badVmo == 0UL, "Frozen VmoStore.Create must return InvalidHandle");
+            Assert(VmoStore.Map(frozen, 0, vmo, TestVirtBase, 0, PageTables.Page4K, MapProt.Read, out ulong badMap) == KernelStatus.InvalidHandle && badMap == 0UL, "Frozen VmoStore.Map must return InvalidHandle");
+            Assert(VmoStore.Grant(frozen, vmo, RightsMask.Read, out ulong badGrant) == KernelStatus.InvalidHandle && badGrant == 0UL, "Frozen VmoStore.Grant must return InvalidHandle");
+            Assert(ChannelStore.CreateChannel(frozen, vmo, 16u, out ulong badA, out ulong badB) == KernelStatus.InvalidHandle && badA == 0UL && badB == 0UL, "Frozen ChannelStore.CreateChannel must return InvalidHandle");
+            Assert(ChannelStore.Signal(frozen, epA, 100UL) == KernelStatus.InvalidHandle, "Frozen ChannelStore.Signal must return InvalidHandle");
+            Assert(ChannelStore.TransferHandle(frozen, epA, 0UL, 100UL, out ulong badRx) == KernelStatus.InvalidHandle && badRx == 0UL, "Frozen ChannelStore.TransferHandle must return InvalidHandle");
+
+            ChannelStore.BeginWait(frozen, 1u, 0u, 0UL, epB, 1u, WaitMode.WaitAny, TicklessPolicy.NoDeadline, 100UL, out KernelStatus waitSt, out ulong waitIdx, out bool shouldBlock);
+            Assert(waitSt == KernelStatus.InvalidHandle && waitIdx == 0UL && !shouldBlock, $"Frozen BeginWait must return InvalidHandle with shouldBlock=false, got {waitSt} blk={shouldBlock}");
+
+            Assert(SyscallContractCore.DispatchDualTargetCall(frozen, 10UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 101UL, out ulong badChild, out _) == KernelStatus.InvalidHandle && badChild == 0UL, "Frozen TaskCreate must return InvalidHandle");
+            Assert(SyscallContractCore.DispatchDualTargetCall(frozen, 3UL, vmo, 1UL, 0UL, 0UL, 0UL, 0UL, 102UL, out _, out _) == KernelStatus.InvalidHandle, "Frozen CapRevoke must return InvalidHandle");
+
+            TaskManager.DestroyHostTask(frozen);
+            AuditReport audit = KernelAudit.VerifyAll();
+            Assert(audit.Passed, $"Post-freeze audit failed: delta={audit.FrameAccountingDelta} handles={audit.HandleIntegrityViolations}");
+            Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Post-freeze test leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
+        }
+
+        /// <summary>Verifies that QuarantineFaultingDeviceByBdfLocked with isrFlushTimedOut=true permanently quarantines the device, its SLPT frames, and bound DMA VMO frames.</summary>
+        private static void VerifyIsrFlushTimeoutQuarantine()
+        {
+            ResetKernelWorld();
+            IommuDomainStore.ResetAllForTests();
+            IommuDomainStore.ActivateHardware(IommuBackendKind.IntelVtd, slptLevels: 4, agawCode: 2, coherent: true);
+            ulong baseline = PhysicalAllocator.FreeFrameCount;
+
+            DeviceDescriptor desc = default;
+            desc.Segment = 0;
+            desc.Bdf = 0x0078;
+            desc.VendorDeviceId = 0x0010_1B36u;
+            desc.ClassRev = 0x0108_0202u;
+            desc.UnitIndex = 0;
+            desc.MsixCapOffset = 0x80;
+            desc.MsixTableBir = 0;
+            desc.MsixPbaBir = 0;
+            desc.MsixTableCount = 4;
+            desc.MsixTableOffset = 0x2000;
+            desc.MsixPbaOffset = 0x3000;
+            desc.BarBasePhys[0] = 0x0016_0000UL;
+            desc.BarByteSize[0] = 4UL * PageTables.Page4K;
+            uint devId = IommuDomainStore.RegisterDiscoveredDevice(in desc);
+            Assert(devId != 0u, "ISR timeout quarantine RegisterDiscoveredDevice failed");
+
+            TaskControlBlock* drv = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(drv != null, "ISR timeout quarantine CreateHostTask failed");
+            Assert(IommuDomainStore.GrantDeviceToTask(drv, devId, out ulong devCap) == KernelStatus.Ok, "ISR timeout GrantDeviceToTask failed");
+            Assert(VmoStore.Create(drv, 4UL * PageTables.Page4K, 0, out ulong dmaVmo) == KernelStatus.Ok, "ISR timeout VmoCreate failed");
+            Assert(IommuDomainStore.BindVmo(drv, devCap, dmaVmo, 0x1_0000_0000UL, DmaRights.ReadWrite) == KernelStatus.Ok, "ISR timeout BindVmo failed");
+
+            ulong* frames = stackalloc ulong[4];
+            ulong slptRoot = IommuDomainStore.GetDevicePtr(devId)->SlptRootPhys;
+            Assert(slptRoot != 0UL, "Expected live SLPT root before ISR fault");
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                Assert(TaskManager.TryResolveHandleLocked(drv, dmaVmo, ObjectKind.Vmo, out CapabilitySlot* vSlot), "Resolve dmaVmo failed");
+                VmoObject* vObj = VmoStore.GetVmoPtr(vSlot->ObjectId);
+                for (uint p = 0; p < 4u; p++)
+                {
+                    frames[p] = VmoStore.GetBackingFramePhys(vObj, p);
+                }
+                Assert(IommuDomainStore.QuarantineFaultingDeviceByBdfLocked(0, desc.Bdf, out uint faultOwner, out _, isrFlushTimedOut: true) && faultOwner == drv->TaskId, "QuarantineFaultingDeviceByBdfLocked with isrFlushTimedOut failed");
+                IrqSpinLock.Release(vlk, vTok);
+                IrqSpinLock.Release(tlk, tTok);
+            }
+
+            Assert(IommuDomainStore.GetDevicePtr(devId)->PermanentlyQuarantined != 0u, "ISR flush timeout must permanently quarantine device");
+            Assert(IommuDomainStore.GetDevicePtr(devId)->SlptRootPhys == 0UL, "ISR flush timeout must detach SLPT root");
+            Assert(IommuDomainStore.IsFrameQuarantined(slptRoot), "SLPT root frame must be quarantined on ISR flush timeout");
+
+            TaskManager.DestroyHostTask(drv);
+            for (int p = 0; p < 4; p++)
+            {
+                Assert(IommuDomainStore.IsFrameQuarantined(frames[p]), $"Bound DMA VMO frame {p} was freed instead of quarantined after ISR flush timeout");
+            }
+
+            AuditReport audit = KernelAudit.VerifyAll();
+            Assert(audit.Passed && audit.IommuFrames == IommuDomainStore.QuarantinedHwFrameCount, $"ISR timeout audit failed: delta={audit.FrameAccountingDelta} iommu={audit.IommuFrames}");
+            Assert(PhysicalAllocator.FreeFrameCount + IommuDomainStore.QuarantinedHwFrameCount == baseline, "ISR timeout frame conservation mismatch");
+            IommuDomainStore.ResetAllForTests();
         }
 
         /// <summary>Computes and writes the ACPI 8-bit checksum byte at offset 9 so total table bytes sum to zero mod 256.</summary>

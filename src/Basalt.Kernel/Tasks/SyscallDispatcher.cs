@@ -1,3 +1,5 @@
+using System.Runtime;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Capabilities;
@@ -5,6 +7,7 @@ using Basalt.Kernel.Io;
 using Basalt.Kernel.Ipc;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
+using Basalt.Kernel.Sched;
 using Basalt.Kernel.Sync;
 
 namespace Basalt.Kernel.Tasks
@@ -33,6 +36,237 @@ namespace Basalt.Kernel.Tasks
                 }
                 thread->State = ThreadState.Exited;
                 CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.KilledOnFault, PageTables.Pml4Physical);
+            }
+        }
+
+        /// <summary>Zero-XMM native fast-path entry point invoked by boot_trap.S before saving caller XMM0..XMM5 lanes.</summary>
+        /// <param name="frame">Pointer to the saved GPR <see cref="SyscallFrame"/> on this core's kernel syscall stack.</param>
+        /// <param name="cpu">Pointer to this core's <see cref="CpuLocalData"/> loaded directly from gs:[0x00].</param>
+        /// <returns>1 when the syscall completed cleanly and boot_trap.S may SYSRETQ immediately without touching XMM0..XMM5, or 0 to fall back to <see cref="SyscallDispatch"/>.</returns>
+        [SkipLocalsInit]
+        [RuntimeExport("BasaltSyscallFastDispatch")]
+        internal static int SyscallFastDispatch(SyscallFrame* frame, CpuLocalData* cpu)
+        {
+            if (cpu == null)
+            {
+                return 0;
+            }
+            ThreadControlBlock* thread = (ThreadControlBlock*)cpu->CurrentThread;
+            TaskControlBlock* caller = (TaskControlBlock*)cpu->CurrentTask;
+            if (thread == null || caller == null || caller->State >= TaskState.Frozen)
+            {
+                return 0;
+            }
+
+            if (frame->UserRip != TaskManager.TrampolineReturnRip)
+            {
+                if ((caller->Flags & TaskFlags.PicoProcess) == 0 ||
+                    thread->PicoTrapHandlerRip == 0UL ||
+                    thread->PicoTrapFrameVaddr == 0UL ||
+                    thread->CachedPicoEpoch == 0UL)
+                {
+                    return 0;
+                }
+
+                TicketSpinLock* vlk = (TicketSpinLock*)Unsafe.AsPointer(ref VmoStore.VmoLock);
+                byte prevRank = IrqSpinLock.AcquireWithIrqsDisabled(vlk, LockRank.VmoTable, ref cpu->HeldLockRankMask);
+                bool reflected = caller->State < TaskState.Frozen &&
+                                 PicoTrap.TryReflectSyscallFast(
+                                     caller->Flags,
+                                     caller->Pml4Physical,
+                                     thread->PicoTrapHandlerRip,
+                                     thread->PicoTrapFrameVaddr,
+                                     frame,
+                                     thread->CachedPicoEpoch,
+                                     thread->CachedPicoFramePhys,
+                                     thread->CachedPicoStackPage);
+                IrqSpinLock.ReleaseWithIrqsDisabled(vlk, prevRank, ref cpu->HeldLockRankMask);
+                return reflected && caller->State < TaskState.Frozen ? 1 : 0;
+            }
+
+            if (frame->UserRip >= PageTables.UserVirtMax ||
+                frame->UserRsp < PageTables.UserVirtMin ||
+                frame->UserRsp >= PageTables.UserVirtMax)
+            {
+                return 0;
+            }
+
+            switch (frame->CallId)
+            {
+                case 2UL:
+                {
+                    if ((frame->Arg1 & ~0xFFUL) != 0UL || HandleCodec.GetKind(frame->Arg0) != ObjectKind.Vmo)
+                    {
+                        return 0;
+                    }
+                    TicketSpinLock* tlk = (TicketSpinLock*)Unsafe.AsPointer(ref TaskManager.TaskLock);
+                    TicketSpinLock* vlk = (TicketSpinLock*)Unsafe.AsPointer(ref VmoStore.VmoLock);
+                    byte prevTaskRank = IrqSpinLock.AcquireWithIrqsDisabled(tlk, LockRank.TaskTable, ref cpu->HeldLockRankMask);
+                    byte prevVmoRank = IrqSpinLock.AcquireWithIrqsDisabled(vlk, LockRank.VmoTable, ref cpu->HeldLockRankMask);
+                    KernelStatus st = VmoStore.GrantLocked(caller, frame->Arg0, (RightsMask)(byte)frame->Arg1, out ulong derivedHandle);
+                    IrqSpinLock.ReleaseWithIrqsDisabled(vlk, prevVmoRank, ref cpu->HeldLockRankMask);
+                    IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevTaskRank, ref cpu->HeldLockRankMask);
+                    frame->ReturnStatus = (long)st;
+                    frame->OutValue0 = st == KernelStatus.Ok ? derivedHandle : 0UL;
+                    frame->OutValue1 = 0;
+                    return caller->State < TaskState.Frozen ? 1 : 0;
+                }
+
+                case 4UL:
+                {
+                    if (frame->Arg1 > 0xFFFF_FFFFUL)
+                    {
+                        return 0;
+                    }
+                    TicketSpinLock* tlk = (TicketSpinLock*)Unsafe.AsPointer(ref TaskManager.TaskLock);
+                    TicketSpinLock* vlk = (TicketSpinLock*)Unsafe.AsPointer(ref VmoStore.VmoLock);
+                    byte prevTaskRank = IrqSpinLock.AcquireWithIrqsDisabled(tlk, LockRank.TaskTable, ref cpu->HeldLockRankMask);
+                    byte prevVmoRank = IrqSpinLock.AcquireWithIrqsDisabled(vlk, LockRank.VmoTable, ref cpu->HeldLockRankMask);
+                    KernelStatus st = ChannelStore.CreateChannelLocked(caller, frame->Arg0, (uint)frame->Arg1, out ulong epA, out ulong epB);
+                    IrqSpinLock.ReleaseWithIrqsDisabled(vlk, prevVmoRank, ref cpu->HeldLockRankMask);
+                    IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevTaskRank, ref cpu->HeldLockRankMask);
+                    frame->ReturnStatus = (long)st;
+                    frame->OutValue0 = st == KernelStatus.Ok ? epA : 0UL;
+                    frame->OutValue1 = st == KernelStatus.Ok ? epB : 0UL;
+                    return caller->State < TaskState.Frozen ? 1 : 0;
+                }
+
+                case 5UL:
+                {
+                    if (ChannelStore.HasActiveWaiters)
+                    {
+                        return 0;
+                    }
+                    TicketSpinLock* tlk = (TicketSpinLock*)Unsafe.AsPointer(ref TaskManager.TaskLock);
+                    byte prevRank = IrqSpinLock.AcquireWithIrqsDisabled(tlk, LockRank.TaskTable, ref cpu->HeldLockRankMask);
+                    bool handled = ChannelStore.TryFastRingSignalLocked(caller, frame->Arg0, out KernelStatus st);
+                    IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevRank, ref cpu->HeldLockRankMask);
+                    if (!handled)
+                    {
+                        return 0;
+                    }
+                    frame->ReturnStatus = (long)st;
+                    frame->OutValue0 = 0;
+                    frame->OutValue1 = 0;
+                    return caller->State < TaskState.Frozen ? 1 : 0;
+                }
+
+                case 6UL:
+                {
+                    if (frame->Arg1 != 0UL && ChannelStore.HasActiveWaiters)
+                    {
+                        return 0;
+                    }
+                    TicketSpinLock* tlk = (TicketSpinLock*)Unsafe.AsPointer(ref TaskManager.TaskLock);
+                    byte prevRank = IrqSpinLock.AcquireWithIrqsDisabled(tlk, LockRank.TaskTable, ref cpu->HeldLockRankMask);
+                    KernelStatus st = frame->Arg1 == 0UL
+                        ? ChannelStore.ReceiveTransferredHandleLocked(caller, frame->Arg0, out ulong outVal)
+                        : ChannelStore.SendLinearHandleMoveLocked(caller, frame->Arg0, frame->Arg1, 0UL, out outVal);
+                    IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevRank, ref cpu->HeldLockRankMask);
+                    frame->ReturnStatus = (long)st;
+                    frame->OutValue0 = st == KernelStatus.Ok ? outVal : 0UL;
+                    frame->OutValue1 = 0;
+                    return caller->State < TaskState.Frozen ? 1 : 0;
+                }
+
+                case 8UL:
+                {
+                    if (cpu->CpuId == 0u ||
+                        frame->Arg0 == ThreadManager.ThreadExitMagic ||
+                        thread->ParkOnYield != 0u ||
+                        Scheduler.VerifyPreemption1kHz ||
+                        ChannelStore.HasActiveWaiters)
+                    {
+                        return 0;
+                    }
+                    uint* drainPtr = (uint*)Unsafe.AsPointer(ref Scheduler.DrainStop);
+                    if (KernelPlatform.AtomicLoadAcquireU32(drainPtr) != 0u)
+                    {
+                        return 0;
+                    }
+                    if (Scheduler.HasAnyQueuedRunnableThreads())
+                    {
+                        return 0;
+                    }
+                    frame->ReturnStatus = 0L;
+                    frame->OutValue0 = 0;
+                    frame->OutValue1 = 0;
+                    return caller->State < TaskState.Frozen ? 1 : 0;
+                }
+
+                case 9UL:
+                {
+                    if (frame->Arg0 != 0UL ||
+                        frame->Arg2 != 1UL ||
+                        frame->Arg3 != 0UL ||
+                        frame->Arg4 != 0UL ||
+                        HandleCodec.GetKind(frame->Arg1) != ObjectKind.Channel)
+                    {
+                        return 0;
+                    }
+                    TicketSpinLock* tlk = (TicketSpinLock*)Unsafe.AsPointer(ref TaskManager.TaskLock);
+                    byte prevRank = IrqSpinLock.AcquireWithIrqsDisabled(tlk, LockRank.TaskTable, ref cpu->HeldLockRankMask);
+                    KernelStatus st = ChannelStore.PollSingleChannelLocked(caller, frame->Arg1);
+                    IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevRank, ref cpu->HeldLockRankMask);
+                    frame->ReturnStatus = (long)st;
+                    frame->OutValue0 = 0;
+                    frame->OutValue1 = 0;
+                    return caller->State < TaskState.Frozen ? 1 : 0;
+                }
+
+                case 11UL:
+                {
+                    if (frame->Arg2 != 0UL ||
+                        frame->Arg3 != 0UL ||
+                        frame->Arg4 != 0UL ||
+                        frame->Arg5 != 0UL ||
+                        (caller->Flags & TaskFlags.PicoProcess) == 0 ||
+                        thread->PicoTrapHandlerRip != frame->Arg0 ||
+                        thread->PicoTrapFrameVaddr != frame->Arg1 ||
+                        thread->CachedPicoEpoch == 0UL)
+                    {
+                        return 0;
+                    }
+                    TicketSpinLock* vlk = (TicketSpinLock*)Unsafe.AsPointer(ref VmoStore.VmoLock);
+                    byte prevRank = IrqSpinLock.AcquireWithIrqsDisabled(vlk, LockRank.VmoTable, ref cpu->HeldLockRankMask);
+                    bool epochMatched = TaskManager.IsTaskAliveLocked(caller) &&
+                                        thread->OwnerTaskId == caller->TaskId &&
+                                        thread->CachedPicoEpoch == PageTables.MutationEpoch;
+                    IrqSpinLock.ReleaseWithIrqsDisabled(vlk, prevRank, ref cpu->HeldLockRankMask);
+                    if (!epochMatched)
+                    {
+                        return 0;
+                    }
+                    frame->ReturnStatus = 0L;
+                    frame->OutValue0 = 0;
+                    frame->OutValue1 = 0;
+                    return caller->State < TaskState.Frozen ? 1 : 0;
+                }
+
+                case 12UL:
+                {
+                    if (frame->Arg3 != 0UL ||
+                        !IommuDomainStore.IsHardwareActive ||
+                        (frame->Arg2 & (PageTables.Page4K - 1UL)) != 0UL ||
+                        frame->Arg2 >= IommuDomainStore.MaxIovaAddress)
+                    {
+                        return 0;
+                    }
+                    TicketSpinLock* tlk = (TicketSpinLock*)Unsafe.AsPointer(ref TaskManager.TaskLock);
+                    TicketSpinLock* vlk = (TicketSpinLock*)Unsafe.AsPointer(ref VmoStore.VmoLock);
+                    byte prevTaskRank = IrqSpinLock.AcquireWithIrqsDisabled(tlk, LockRank.TaskTable, ref cpu->HeldLockRankMask);
+                    byte prevVmoRank = IrqSpinLock.AcquireWithIrqsDisabled(vlk, LockRank.VmoTable, ref cpu->HeldLockRankMask);
+                    KernelStatus st = IommuDomainStore.UnbindSingleVmoIovaLocked(caller, frame->Arg0, frame->Arg1, frame->Arg2);
+                    IrqSpinLock.ReleaseWithIrqsDisabled(vlk, prevVmoRank, ref cpu->HeldLockRankMask);
+                    IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevTaskRank, ref cpu->HeldLockRankMask);
+                    frame->ReturnStatus = (long)st;
+                    frame->OutValue0 = 0;
+                    frame->OutValue1 = 0;
+                    return caller->State < TaskState.Frozen ? 1 : 0;
+                }
+
+                default:
+                    return 0;
             }
         }
 
@@ -176,7 +410,11 @@ namespace Basalt.Kernel.Tasks
                     break;
 
                 case 3:
-                    frame->ReturnStatus = (long)SyscallContractCore.DispatchCapRevoke(caller, frame->Arg0, frame->Arg1, CpuNative.Rdtsc());
+                    frame->ReturnStatus = (long)SyscallContractCore.DispatchCapRevoke(
+                        caller,
+                        frame->Arg0,
+                        frame->Arg1,
+                        ChannelStore.HasActiveWaiters ? CpuNative.Rdtsc() : 0UL);
                     break;
 
                 case 4:
@@ -207,7 +445,7 @@ namespace Basalt.Kernel.Tasks
                         caller,
                         frame->Arg0,
                         frame->Arg1,
-                        CpuNative.Rdtsc(),
+                        (frame->Arg1 != 0UL && ChannelStore.HasActiveWaiters) ? CpuNative.Rdtsc() : 0UL,
                         out frame->OutValue0);
                     break;
 
