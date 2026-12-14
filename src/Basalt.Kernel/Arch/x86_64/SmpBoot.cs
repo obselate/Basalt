@@ -205,7 +205,8 @@ namespace Basalt.Kernel.Arch.X86_64
                 apEntryVirt += PageTables.HigherHalfBase;
             }
             *(ulong*)(mbox + 0x50) = apEntryVirt;
-            *(ulong*)(mbox + 0x60) = CpuNative.ReadCr4();
+            ulong sanitizedApCr4 = (1UL << 5) | ApCr4BaseMask | (CpuIdFloor.HasPcid ? Cr4Pcide : 0UL);
+            *(ulong*)(mbox + 0x60) = sanitizedApCr4;
             *(ulong*)(mbox + 0x68) = CpuIdFloor.Xcr0Mask;
 
             PageTables.Split2MAndSet4K(PageTables.Pml4Physical, trampPhys, trampPhys, PageTables.PtePresent);
@@ -292,7 +293,7 @@ namespace Basalt.Kernel.Arch.X86_64
             CpuNative.WriteCr0(cr0 | Cr0Wp);
             CpuNative.WriteMsr(PageTables.MsrPat, PageTables.PatMsrValue);
 
-            ulong cr4 = CpuNative.ReadCr4() | ApCr4BaseMask;
+            ulong cr4 = (1UL << 5) | ApCr4BaseMask;
             if (CpuIdFloor.HasPcid)
             {
                 cr4 |= Cr4Pcide;

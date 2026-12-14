@@ -194,6 +194,7 @@ namespace Basalt.Kernel
                 CpuNative.QemuExit(0x21);
             }
 
+            CpuNative.SaveAndDisableIrqs();
             _savedMapSize = mapSize;
             _savedDescSize = descSize;
 
@@ -246,6 +247,7 @@ namespace Basalt.Kernel
                 Telemetry.End();
                 SerialCom1.WriteLine("[FAIL] Higher-half RIP/RSP/relocation verification failed");
                 GopConsole.FillBanner(0x00CC2222u, 32);
+                GopConsole.RenderBootFailureSummary("HIGHER_HALF_FAIL", currentRip, PageTablesBootInit.AppliedRelocationCount);
                 CpuNative.QemuExit(0x21);
             }
 
@@ -268,6 +270,7 @@ namespace Basalt.Kernel
             if (!RunFaultSelfTests())
             {
                 GopConsole.FillBanner(0x00CC2222u, 32);
+                GopConsole.RenderBootFailureSummary("SELFTEST_FAIL", TrapDispatcher.CapturedVector, TrapDispatcher.CapturedErrorCode);
                 CpuNative.QemuExit(0x21);
             }
 
@@ -277,6 +280,10 @@ namespace Basalt.Kernel
             {
                 SerialCom1.WriteLine("[FAIL] Stage 1 double-entry kernel audit failed");
                 GopConsole.FillBanner(0x00CC2222u, 32);
+                GopConsole.RenderBootFailureSummary(
+                    "STAGE1_AUDIT_FAIL",
+                    stage1Audit.FrameAccountingDelta,
+                    stage1Audit.HandleIntegrityViolations + stage1Audit.RwxViolations + stage1Audit.SupervisorBoundaryViolations);
                 CpuNative.QemuExit(0x21);
             }
 
@@ -298,6 +305,7 @@ namespace Basalt.Kernel
                 if (!SmpBoot.InitializeSmp(mapStorage->Bytes, _savedMapSize, _savedDescSize))
                 {
                     GopConsole.FillBanner(0x00CC2222u, 32);
+                    GopConsole.RenderBootFailureSummary("SMP_INIT_FAIL", CpuLocal.OnlineCpuCount, AcpiMadt.DiscoveredCpuCount);
                     CpuNative.QemuExit(0x21);
                 }
             }
@@ -315,6 +323,7 @@ namespace Basalt.Kernel
                     Telemetry.End();
                     SerialCom1.WriteLine("[FAIL] Boot mode tickless idle check saw periodic timer IRQs");
                     GopConsole.FillBanner(0x00CC2222u, 32);
+                    GopConsole.RenderBootFailureSummary("TICKLESS_IDLE_FAIL", CpuLocal.OnlineCpuCount, bootIdleIrqs);
                     CpuNative.QemuExit(0x21);
                 }
 
@@ -424,6 +433,10 @@ namespace Basalt.Kernel
                 {
                     SerialCom1.WriteLine("[FAIL] Boot mode double-entry kernel audit failed");
                     GopConsole.FillBanner(0x00CC2222u, 32);
+                    GopConsole.RenderBootFailureSummary(
+                        "BOOT_AUDIT_FAIL",
+                        bootAudit.FrameAccountingDelta,
+                        bootAudit.HandleIntegrityViolations + bootAudit.RwxViolations + bootAudit.SupervisorBoundaryViolations);
                     CpuNative.QemuExit(0x21);
                 }
 
