@@ -173,8 +173,13 @@ namespace Basalt.Kernel.Io
         /// <param name="desc">Device descriptor populated with BAR geometry and MSI-X metadata.</param>
         internal static void ProbeBarsAndCapabilities(ulong ecamFuncPhys, ref DeviceDescriptor desc)
         {
+            bool hasRmrr = (AcpiIommu.DmarFound || AcpiIommu.IvrsFound) && AcpiIommu.HasRmrrForBdf(desc.Segment, desc.Bdf);
+            desc.HasRmrr = hasRmrr ? (byte)1 : (byte)0;
+
             ushort origCmd = KernelPlatform.ReadMmioU16(ecamFuncPhys + RegCommand);
-            ushort safeOffCmd = (ushort)((origCmd & ~(CmdIoSpace | CmdMemorySpace | CmdBusMaster)) | CmdIntxDisable);
+            ushort safeOffCmd = hasRmrr
+                ? (ushort)((origCmd & ~CmdIoSpace) | CmdIntxDisable)
+                : (ushort)((origCmd & ~(CmdIoSpace | CmdMemorySpace | CmdBusMaster)) | CmdIntxDisable);
             KernelPlatform.WriteMmioU16(ecamFuncPhys + RegCommand, safeOffCmd);
 
             for (int bar = 0; bar < 6; bar++)
@@ -288,10 +293,12 @@ namespace Basalt.Kernel.Io
                 }
             }
 
-            ushort defaultDenyCmd = (ushort)((origCmd & ~CmdBusMaster) | CmdMemorySpace | CmdIntxDisable);
+            ushort defaultDenyCmd = hasRmrr
+                ? (ushort)(origCmd | CmdMemorySpace | CmdBusMaster | CmdIntxDisable)
+                : (ushort)((origCmd & ~CmdBusMaster) | CmdMemorySpace | CmdIntxDisable);
             KernelPlatform.WriteMmioU16(ecamFuncPhys + RegCommand, defaultDenyCmd);
             desc.CachedPciCommand = defaultDenyCmd;
-            desc.CachedCommandState = 0x1B;
+            desc.CachedCommandState = hasRmrr ? (byte)0x1F : (byte)0x1B;
         }
 
         /// <summary>Updates PCI Command Memory Space, Bus Master Enable, and legacy INTx disable bits via ECAM, reusing a cached register image when available.</summary>

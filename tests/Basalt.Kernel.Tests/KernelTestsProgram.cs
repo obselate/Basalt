@@ -74,9 +74,10 @@ namespace Basalt.Kernel.Tests
                 AbiModelOracleTests.Run(seed, ResetKernelWorld);
                 TestWave3APlatformScalingAndGopVmo();
                 TestKernelScalingAndZeroHitchWaiterFastPath();
+                TestBareMetalHardwareAcpiAndUnityMappingContinuity();
 
                 sw.Stop();
-                Console.WriteLine($"[HOST-TEST] All 18 suites passed (fuzz_ops={fuzzOps}, model_steps={AbiModelOracleTests.ModelCheckerSteps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, iommu_syncs={KernelPlatform.IommuContextSyncCount}, elapsed={sw.ElapsedMilliseconds}ms)");
+                Console.WriteLine($"[HOST-TEST] All 19 suites passed (fuzz_ops={fuzzOps}, model_steps={AbiModelOracleTests.ModelCheckerSteps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, iommu_syncs={KernelPlatform.IommuContextSyncCount}, elapsed={sw.ElapsedMilliseconds}ms)");
                 return 0;
             }
             catch (Exception ex)
@@ -2074,6 +2075,214 @@ namespace Basalt.Kernel.Tests
             TaskManager.DestroyHostTask(task);
             Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Scaling test leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
             Assert(KernelAudit.VerifyAll().Passed, "Post-scaling test audit failed");
+        }
+
+        /// <summary>Verifies real captured x86_64 ACPI MADT/FADT/MCFG/DMAR parsing, Intel VT-d RMRR SLPT continuity, and AMD-Vi IVRS IVMD unity-mapping parity.</summary>
+        private static void TestBareMetalHardwareAcpiAndUnityMappingContinuity()
+        {
+            ResetKernelWorld();
+
+            byte[] apicBytes = Convert.FromBase64String(
+                "QVBJQ9wBAAAF+01TRlQgIE1TRlQgICAgAgAAAE1TRlQhERkgAADg/gEAAAAACAAAAQAAAAAIAQEBAAAAAAgCCAEAAAAACAMJAQAAAAAIBBABAAAAAAgFEgEAAAAACAYUAQAAAAAIBxYBAAAAAAgIGAEAAAAACAkaAQAAAAAIChwBAAAAAAgLHgEAAAAACAz/AAAAAAAIDf8AAAAAAAgO/wAAAAAACA//AAAAAAAIEP8AAAAAAAgR/wAAAAAACBL/AAAAAAAIE/8AAAAAAAgU/wAAAAAACBX/AAAAAAAIFv8AAAAAAAgX/wAAAAAACBj/AAAAAAAIGf8AAAAAAAga/wAAAAAACBv/AAAAAAAIHP8AAAAAAAgd/wAAAAAACB7/AAAAAAAIH/8AAAAAAQwCAAAAwP4AAAAAAgoAAAIAAAAAAAIKAAkJAAAADQAEBgEFAAEEBgIFAAEEBgMFAAEEBgQFAAEEBgUFAAEEBgYFAAEEBgcFAAEEBggFAAEEBgkFAAEEBgoFAAEEBgsFAAEEBgwFAAEEBg0FAAEEBg4FAAEEBg8FAAEEBhAFAAEEBhEFAAEEBhIFAAEEBhMFAAEEBhQFAAEEBhUFAAEEBhYFAAEEBhcFAAEEBgAFAAE=");
+            byte[] dmarBytes = Convert.FromBase64String(
+                "RE1BUqAAAAAB4klOVEVMIEVESzIgICAgAgAAACAgICATAAABJgUAAAAAAAAAAAAAAAAYAAAAAAAAANn+AAAAAAEIAAAAAAIAAAAYAAAAAAAAINn+AAAAAAEIAAAAAAUAAAAgAAEAAAAAENn+AAAAAAMIAAACAB4HBAgAAAAAHgYBACAAAAAAAAAAAEQAAAAA//8/SAAAAAABCAAAAAACAA==");
+            byte[] mcfgBytes = Convert.FromBase64String(
+                "TUNGRzwAAAABDE1TRlQgIE1TRlQgICAgAgAAAE1TRlQhERkgAAAAAAAAAAAAAADAAAAAAAAAAP8AAAAA");
+            byte[] facpBytes = Convert.FromBase64String(
+                "RkFDUBQBAAAGe01TRlQgIE1TRlQgICAgAgAAAE1TRlQhERkgALC0PQDguz0ACAkAsgAAAPDxAAAAGAAAAAAAAAQYAAAAAAAAUBgAAAgYAABgGAAAAAAAAAQCAQQgAAAAZQDpAwAAAAABAw0AMgEAAPXEIAABCAAB+QwAAAAAAAAGAAADAAAAAAAAAAAA4Ls9AAAAAAEgAAIAGAAAAAAAAAEAAAAAAAAAAAAAAAEQAAIEGAAAAAAAAAEAAAAAAAAAAAAAAAEIAABQGAAAAAAAAAEgAAMIGAAAAAAAAAEAAAFgGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+
+            const ulong RsdpPhys = 0x0010_0000UL;
+            const ulong XsdtPhys = 0x0010_1000UL;
+            const ulong ApicPhys = 0x0010_2000UL;
+            const ulong FacpPhys = 0x0010_3000UL;
+            const ulong McfgPhys = 0x0010_4000UL;
+            const ulong DmarPhys = 0x0010_5000UL;
+
+            byte* rsdp = (byte*)KernelPlatform.PhysToVirt(RsdpPhys);
+            byte* xsdt = (byte*)KernelPlatform.PhysToVirt(XsdtPhys);
+            byte* apicDst = (byte*)KernelPlatform.PhysToVirt(ApicPhys);
+            byte* facpDst = (byte*)KernelPlatform.PhysToVirt(FacpPhys);
+            byte* mcfgDst = (byte*)KernelPlatform.PhysToVirt(McfgPhys);
+            byte* dmarDst = (byte*)KernelPlatform.PhysToVirt(DmarPhys);
+
+            for (int i = 0; i < apicBytes.Length; i++) apicDst[i] = apicBytes[i];
+            for (int i = 0; i < facpBytes.Length; i++) facpDst[i] = facpBytes[i];
+            for (int i = 0; i < mcfgBytes.Length; i++) mcfgDst[i] = mcfgBytes[i];
+            for (int i = 0; i < dmarBytes.Length; i++) dmarDst[i] = dmarBytes[i];
+
+            uint xsdtLen = 36u + 32u;
+            *(uint*)(xsdt + 0) = AcpiMadt.XsdtSignature;
+            *(uint*)(xsdt + 4) = xsdtLen;
+            xsdt[8] = 1;
+            *(ulong*)(xsdt + 36) = ApicPhys;
+            *(ulong*)(xsdt + 44) = FacpPhys;
+            *(ulong*)(xsdt + 52) = McfgPhys;
+            *(ulong*)(xsdt + 60) = DmarPhys;
+            SetAcpiChecksum(xsdt, xsdtLen, 9u);
+
+            *(ulong*)(rsdp + 0) = AcpiMadt.RsdpSignature;
+            rsdp[15] = 2;
+            *(uint*)(rsdp + 20) = 36u;
+            *(ulong*)(rsdp + 24) = XsdtPhys;
+            SetAcpiChecksum(rsdp, 20u, 8u);
+            SetAcpiChecksum(rsdp, 36u, 32u);
+
+            Assert(AcpiMadt.ParseFromRsdp(RsdpPhys, 0u), "AcpiMadt.ParseFromRsdp failed on captured bare-metal tables");
+            Assert(AcpiMadt.DiscoveredCpuCount == 12u, $"Expected 12 logical CPUs, got {AcpiMadt.DiscoveredCpuCount}");
+            Assert(AcpiMadt.LocalApicPhysAddr == 0xFEE0_0000UL, "Unexpected LAPIC base address");
+            uint[] expectedApics = new uint[] { 0u, 1u, 8u, 9u, 16u, 18u, 20u, 22u, 24u, 26u, 28u, 30u };
+            for (uint c = 0; c < (uint)expectedApics.Length; c++)
+            {
+                Assert(AcpiMadt.GetApicId(c) == expectedApics[c], $"Unexpected APIC ID at index {c}: got {AcpiMadt.GetApicId(c)}");
+            }
+            Assert(AcpiMadt.PmTimerPort == 0x1808u && !AcpiMadt.PmTimerIs32Bit, "Expected 24-bit PM Timer at 0x1808");
+
+            Assert(AcpiIommu.ParseFromRsdp(RsdpPhys), "AcpiIommu.ParseFromRsdp failed on captured bare-metal tables");
+            Assert(AcpiIommu.McfgFound && AcpiIommu.McfgSegmentCount == 1u, "Expected single MCFG segment");
+            McfgSegmentEntry* seg0 = AcpiIommu.GetMcfgSegment(0u);
+            Assert(seg0->EcamBasePhys == 0xC000_0000UL && seg0->StartBus == 0 && seg0->EndBus == 255, "Unexpected MCFG ECAM geometry");
+
+            Assert(AcpiIommu.DmarFound && AcpiIommu.DmarHostAddressWidth == 39 && AcpiIommu.DmarIntrRemapSupported, "Unexpected DMAR header properties");
+            Assert(AcpiIommu.DrhdCount == 3u, $"Expected 3 DRHD units, got {AcpiIommu.DrhdCount}");
+            Assert(AcpiIommu.GetDrhdUnit(0u)->RegisterBasePhys == 0xFED9_0000UL, "Unexpected DRHD 0 register base");
+            Assert(AcpiIommu.GetDrhdUnit(1u)->RegisterBasePhys == 0xFED9_2000UL, "Unexpected DRHD 1 register base");
+            Assert(AcpiIommu.GetDrhdUnit(2u)->RegisterBasePhys == 0xFED9_1000UL, "Unexpected DRHD 2 register base");
+
+            ushort igpuBdf = PciConfig.PackBdf(0, 2, 0);
+            ushort ipuBdf = PciConfig.PackBdf(0, 5, 0);
+            ushort nvmeBdf = PciConfig.PackBdf(1, 0, 0);
+            ushort xhciBdf = PciConfig.PackBdf(0, 13, 0);
+            Assert(AcpiIommu.TryMatchDrhdUnit(0, igpuBdf, out byte uGfx) && uGfx == 0, "00:02.0 must map to DRHD 0");
+            Assert(AcpiIommu.TryMatchDrhdUnit(0, ipuBdf, out byte uIpu) && uIpu == 1, "00:05.0 must map to DRHD 1");
+            Assert(AcpiIommu.TryMatchDrhdUnit(0, nvmeBdf, out byte uNvme) && uNvme == 2, "01:00.0 must map to INCLUDE_ALL DRHD 2");
+            Assert(AcpiIommu.TryMatchDrhdUnit(0, xhciBdf, out byte uXhci) && uXhci == 2, "00:0D.0 must map to INCLUDE_ALL DRHD 2");
+
+            Assert(AcpiIommu.RmrrRegionCount == 1u, $"Expected 1 DMAR RMRR region, got {AcpiIommu.RmrrRegionCount}");
+            DmarRmrrRegion* r0 = AcpiIommu.GetRmrrRegion(0u);
+            Assert(r0->BasePhys == 0x4400_0000UL && r0->LimitPhys == 0x483F_FFFFUL, "Unexpected RMRR physical range");
+            Assert(AcpiIommu.HasRmrrForBdf(0, igpuBdf), "00:02.0 must match RMRR");
+            Assert(!AcpiIommu.HasRmrrForBdf(0, nvmeBdf), "01:00.0 must not match 00:02.0 RMRR");
+
+            ResetKernelWorld();
+            AcpiIommu.Reset();
+            byte[] synthDmar = new byte[48 + 16 + 32];
+            fixed (byte* dPtr = synthDmar)
+            {
+                *(uint*)(dPtr + 0) = AcpiIommu.DmarSignature;
+                *(uint*)(dPtr + 4) = (uint)synthDmar.Length;
+                dPtr[36] = 38;
+                dPtr[37] = AcpiIommu.DmarFlagIntrRemap;
+                *(ushort*)(dPtr + 48) = 0;
+                *(ushort*)(dPtr + 50) = 16;
+                dPtr[52] = 1;
+                *(ulong*)(dPtr + 56) = 0xFED9_1000UL;
+                *(ushort*)(dPtr + 64) = 1;
+                *(ushort*)(dPtr + 66) = 32;
+                *(ushort*)(dPtr + 70) = 0;
+                *(ulong*)(dPtr + 72) = 0x4400_0000UL;
+                *(ulong*)(dPtr + 80) = 0x4400_3FFFUL;
+                dPtr[88] = 1;
+                dPtr[89] = 8;
+                dPtr[93] = 0;
+                dPtr[94] = 2;
+                dPtr[95] = 0;
+            }
+            FixAcpiChecksum(synthDmar);
+            fixed (byte* dPtr = synthDmar)
+            {
+                AcpiIommu.ParseDmarTable(dPtr, (uint)synthDmar.Length);
+            }
+            Assert(AcpiIommu.RmrrRegionCount == 1u && AcpiIommu.HasRmrrForBdf(0, igpuBdf), "Synthetic RMRR parse failed");
+
+            DeviceDescriptor gfxDesc = default;
+            gfxDesc.Active = 1;
+            gfxDesc.Segment = 0;
+            gfxDesc.Bdf = igpuBdf;
+            gfxDesc.VendorDeviceId = 0x46A8_8086u;
+            gfxDesc.ClassRev = 0x0300_0000u;
+            gfxDesc.HasRmrr = 1;
+            uint gfxDevId = IommuDomainStore.RegisterDiscoveredDevice(in gfxDesc);
+            Assert(gfxDevId != 0u, "Failed to register synthetic RMRR GPU device");
+            DeviceDescriptor* gfxPtr = IommuDomainStore.GetDevicePtr(gfxDevId);
+            Assert(IommuDomainStore.TryBuildPermanentRmrrSlpt(gfxPtr, IommuBackendKind.IntelVtd, 4, true, out ulong rmrrRoot) && rmrrRoot != 0UL,
+                "TryBuildPermanentRmrrSlpt failed for Intel VT-d");
+            IommuDomainStore.ActivateHardware(IommuBackendKind.IntelVtd, 4, 2, true);
+            Assert(KernelAudit.VerifyAll().Passed, "Audit must pass with permanent Intel VT-d RMRR SLPT frames");
+
+            TaskControlBlock* task = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(task != null, "Failed to create RMRR continuity test task");
+            Assert(IommuDomainStore.GrantDeviceToTask(task, gfxDevId, out ulong gfxCap) == KernelStatus.Ok, "Failed to grant RMRR GPU device");
+            Assert(VmoStore.Create(task, PageTables.Page4K, 0, out ulong dmaVmo) == KernelStatus.Ok, "Failed to create DMA VMO");
+            Assert(IommuDomainStore.BindVmo(task, gfxCap, dmaVmo, 0x4400_1000UL, DmaRights.ReadWrite) == KernelStatus.Busy,
+                "BindVmo overlapping RMRR must be rejected with KernelStatus.Busy");
+            Assert(IommuDomainStore.BindVmo(task, gfxCap, dmaVmo, 0x1_0000_0000UL, DmaRights.ReadWrite) == KernelStatus.Ok,
+                "Non-overlapping BindVmo on RMRR device failed");
+            Assert(gfxPtr->SlptRootPhys != 0UL &&
+                IommuDomainStore.TryLookupSlptLeaf(gfxPtr->SlptRootPhys, 0x4400_0000UL, out ulong rmrrLeaf) &&
+                (rmrrLeaf & PageTables.AddrMask) == 0x4400_0000UL,
+                "Active SLPT on RMRR device must retain 1-to-1 RMRR page leaf");
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed with active RMRR + DMA VMO SLPT");
+
+            TaskManager.DestroyHostTask(task);
+            Assert(gfxPtr->SlptRootPhys == 0UL && gfxPtr->RmrrSlptRootPhys == rmrrRoot,
+                "Teardown must release active SLPT while preserving permanent RMRR fallback root");
+            AuditReport intelReport = KernelAudit.VerifyAll();
+            Assert(intelReport.Passed && intelReport.FrameAccountingDelta == 0,
+                $"Post-teardown RMRR audit failed (delta={intelReport.FrameAccountingDelta})");
+
+            ResetKernelWorld();
+            AcpiIommu.Reset();
+            ushort amdGpuBdf = PciConfig.PackBdf(6, 0, 0);
+            ushort amdNvmeBdf = PciConfig.PackBdf(3, 0, 0);
+            byte[] synthIvrs = new byte[48 + 28 + 32];
+            fixed (byte* ivPtr = synthIvrs)
+            {
+                *(uint*)(ivPtr + 0) = AcpiIommu.IvrsSignature;
+                *(uint*)(ivPtr + 4) = (uint)synthIvrs.Length;
+                *(uint*)(ivPtr + 36) = 0x0020_0040u;
+                ivPtr[48] = 0x10;
+                *(ushort*)(ivPtr + 50) = 28;
+                *(ushort*)(ivPtr + 52) = PciConfig.PackBdf(0, 0, 2);
+                *(ulong*)(ivPtr + 56) = 0xFED8_0000UL;
+                *(ushort*)(ivPtr + 64) = 0;
+                ivPtr[72] = 1;
+                ivPtr[76] = 0x21;
+                ivPtr[77] = 0x07;
+                *(ushort*)(ivPtr + 78) = 32;
+                *(ushort*)(ivPtr + 80) = amdGpuBdf;
+                *(ulong*)(ivPtr + 92) = 0x7800_0000UL;
+                *(ulong*)(ivPtr + 100) = 0x4000UL;
+            }
+            FixAcpiChecksum(synthIvrs);
+            fixed (byte* ivPtr = synthIvrs)
+            {
+                AcpiIommu.ParseIvrsTable(ivPtr, (uint)synthIvrs.Length);
+            }
+            Assert(AcpiIommu.IvrsFound && AcpiIommu.IvhdCount == 1u && AcpiIommu.RmrrRegionCount == 1u, "Synthetic IVRS IVMD parse failed");
+            Assert(AcpiIommu.HasRmrrForBdf(0, amdGpuBdf) && !AcpiIommu.HasRmrrForBdf(0, amdNvmeBdf), "IVMD type 0x21 scope matching failed");
+
+            DeviceDescriptor amdDesc = default;
+            amdDesc.Active = 1;
+            amdDesc.Segment = 0;
+            amdDesc.Bdf = amdGpuBdf;
+            amdDesc.VendorDeviceId = 0x2216_10DEu;
+            amdDesc.ClassRev = 0x0300_0000u;
+            amdDesc.HasRmrr = 1;
+            uint amdDevId = IommuDomainStore.RegisterDiscoveredDevice(in amdDesc);
+            DeviceDescriptor* amdPtr = IommuDomainStore.GetDevicePtr(amdDevId);
+            Assert(IommuDomainStore.TryBuildPermanentRmrrSlpt(amdPtr, IommuBackendKind.AmdVi, 4, true, out ulong amdUnityRoot) && amdUnityRoot != 0UL,
+                "TryBuildPermanentRmrrSlpt failed for AMD-Vi IVMD");
+            IommuDomainStore.ActivateHardware(IommuBackendKind.AmdVi, 4, 2, true);
+            Assert(IommuDomainStore.TryLookupSlptLeaf(amdUnityRoot, 0x7800_0000UL, out ulong amdLeaf) &&
+                (amdLeaf & PageTables.AddrMask) == 0x7800_0000UL &&
+                (amdLeaf & (1UL | (1UL << 61) | (1UL << 62))) == (1UL | (1UL << 61) | (1UL << 62)),
+                "AMD-Vi permanent IVMD leaf must set PR, IR, and IW bits");
+            AuditReport amdReport = KernelAudit.VerifyAll();
+            Assert(amdReport.Passed && amdReport.FrameAccountingDelta == 0,
+                $"AMD-Vi IVMD audit failed (delta={amdReport.FrameAccountingDelta})");
+
+            IommuDomainStore.ResetAllForTests();
+            AcpiIommu.Reset();
         }
 
         /// <summary>Computes and writes the ACPI 8-bit checksum byte at offset 9 so total table bytes sum to zero mod 256.</summary>

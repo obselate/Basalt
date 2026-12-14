@@ -172,11 +172,20 @@ public shared class XhciController {
     /// Previous USB mouse button bitmask used for edge-triggered click detection.
     private var _prevButtons uint32 = 0U
 
-    /// Maps BAR 0, binds VT-d DMA and MSI-X vector 0, resets xHCI, and enumerates attached USB Boot Keyboard and Mouse devices.
+    /// Calibrated TSC ticks per millisecond used for bounded hardware reset and command timeouts.
+    private var _tscPerMs uint64 = 2000000UL
+
+    /// Maps BAR 0, releases BIOS USB legacy ownership, binds IOMMU DMA and IRQ vector 0, resets xHCI, and enumerates attached USB Boot Keyboard and Mouse devices.
     /// @param devCap Derived DeviceCap lease for the PCIe xHCI controller.
-    /// @returns True when xHCI initialized cleanly and enumerated both keyboard and mouse HID interfaces.
-    public func Initialize(devCap uint64) bool {
+    /// @param tscHz Calibrated CPU TSC frequency in Hz from Supervisor, or 0 for 2 GHz default.
+    /// @returns True when the xHCI controller initialized and entered running state cleanly.
+    public func Initialize(devCap uint64, tscHz uint64) bool {
         _devCap = devCap
+        _tscPerMs = if tscHz >= 1000000UL {
+            tscHz / 1000UL
+        } else {
+            2000000UL
+        }
         _dmaVmo = 0UL
         IrqHandle = 0UL
         EnumeratedMask = 0U
@@ -271,22 +280,22 @@ public shared class XhciController {
             return false
         }
 
+        ReleaseBiosOwnership(hcc1)
+
         let cmdNow = SipAbi.ReadU32(_opBase + 0x00UL)
         SipAbi.WriteU32(_opBase + 0x00UL, cmdNow & 0xFFFFFFFEU)
         SipAbi.MemoryFence()
-        var spins uint64 = 0UL
-        while (SipAbi.ReadU32(_opBase + 0x04UL) & 1U) == 0U && spins < 200000UL {
+        let haltDeadline = SipAbi.ReadTsc() + (_tscPerMs * 50UL)
+        while (SipAbi.ReadU32(_opBase + 0x04UL) & 1U) == 0U && SipAbi.ReadTsc() < haltDeadline {
             SipAbi.SpinPause()
-            spins = spins + 1UL
         }
 
         SipAbi.WriteU32(_opBase + 0x00UL, 2U)
         SipAbi.MemoryFence()
-        spins = 0UL
+        let resetDeadline = SipAbi.ReadTsc() + (_tscPerMs * 250UL)
         while ((SipAbi.ReadU32(_opBase + 0x00UL) & 2U) != 0U || (SipAbi.ReadU32(_opBase + 0x04UL) & 0x800U) != 0U) &&
-            spins < 500000UL {
+            SipAbi.ReadTsc() < resetDeadline {
             SipAbi.SpinPause()
-            spins = spins + 1UL
         }
         if (SipAbi.ReadU32(_opBase + 0x00UL) & 2U) != 0U || (SipAbi.ReadU32(_opBase + 0x04UL) & 0x800U) != 0U {
             LastInitError = 0xDEAD6009UL
@@ -344,10 +353,9 @@ public shared class XhciController {
         SipAbi.WriteU32(_opBase + 0x00UL, 5U)
         SipAbi.MemoryFence()
 
-        spins = 0UL
-        while (SipAbi.ReadU32(_opBase + 0x04UL) & 1U) != 0U && spins < 200000UL {
+        let runDeadline = SipAbi.ReadTsc() + (_tscPerMs * 50UL)
+        while (SipAbi.ReadU32(_opBase + 0x04UL) & 1U) != 0U && SipAbi.ReadTsc() < runDeadline {
             SipAbi.SpinPause()
-            spins = spins + 1UL
         }
         if (SipAbi.ReadU32(_opBase + 0x04UL) & 1U) != 0U {
             LastInitError = 0xDEAD600AUL
@@ -355,11 +363,43 @@ public shared class XhciController {
         }
 
         EnumerateHidPorts()
-        if (EnumeratedMask & 3U) != 3U {
-            LastInitError = 0xDEAD600BUL | (uint64(EnumeratedMask) << 32)
-            return false
-        }
         return true
+    }
+
+    /// Walks the xHCI Extended Capabilities list in BAR 0 and performs the USBLEGSUP (ID 1) OS ownership semaphore handoff and SMI disable.
+    /// @param hcc1 Value of the xHCI HCCPARAMS1 capability register.
+    private func ReleaseBiosOwnership(hcc1 uint32) void {
+        let xecpDwords = (hcc1 >> 16) & 0xFFFFU
+        if xecpDwords == 0U {
+            return
+        }
+        var capOff = uint64(xecpDwords) * 4UL
+        var hops uint32 = 0U
+        while hops < 64U && capOff >= 0x20UL && capOff < 0x8000UL {
+            let capHdr = SipAbi.ReadU32(Bar0VirtBase + capOff)
+            let capId = capHdr & 0xFFU
+            if capId == 1U {
+                if (capHdr & (1U << 16)) != 0U {
+                    SipAbi.WriteU32(Bar0VirtBase + capOff, capHdr | (1U << 24))
+                    SipAbi.MemoryFence()
+                    let handoffDeadline = SipAbi.ReadTsc() + (_tscPerMs * 200UL)
+                    while (SipAbi.ReadU32(Bar0VirtBase + capOff) & (1U << 16)) != 0U &&
+                        SipAbi.ReadTsc() < handoffDeadline {
+                        SipAbi.SpinPause()
+                    }
+                }
+                let legCtl = SipAbi.ReadU32(Bar0VirtBase + capOff + 4UL)
+                SipAbi.WriteU32(Bar0VirtBase + capOff + 4UL, (legCtl & 0x1F1E0000U) | 0xE0000000U)
+                SipAbi.MemoryFence()
+                return
+            }
+            let nextDwords = (capHdr >> 8) & 0xFFU
+            if nextDwords == 0U {
+                return
+            }
+            capOff = capOff + (uint64(nextDwords) * 4UL)
+            hops = hops + 1U
+        }
     }
 
     /// Processes all pending xHCI Event Ring TRBs after a hardware MSI-X interrupt and re-arms HID Interrupt IN transfers.
@@ -446,14 +486,13 @@ public shared class XhciController {
             if (sc0 & 1U) != 0U {
                 SipAbi.WriteU32(portAddr, (sc0 & 0x0E00U) | (1U << 4))
                 SipAbi.MemoryFence()
-                var rSpins uint64 = 0UL
-                while rSpins < 200000UL {
+                let portDeadline = SipAbi.ReadTsc() + (_tscPerMs * 50UL)
+                while SipAbi.ReadTsc() < portDeadline {
                     let cur = SipAbi.ReadU32(portAddr)
                     if (cur & (1U << 21)) != 0U || (cur & 2U) != 0U {
                         break
                     }
                     SipAbi.SpinPause()
-                    rSpins = rSpins + 1UL
                 }
                 let sc1 = SipAbi.ReadU32(portAddr)
                 SipAbi.WriteU32(portAddr, (sc1 & 0x0E00U) | 0x00FE0000U)
@@ -755,8 +794,9 @@ public shared class XhciController {
         outSlotId = 0U
         outCompCode = 0U
         let ir0 = _rtBase + 0x20UL
+        let stepTimeout = _tscPerMs * 20UL
         var attempts uint32 = 0U
-        while attempts < 128U {
+        while attempts < 16U {
             var drained uint32 = 0U
             while drained < EvtRingCount {
                 let evtAddr = DmaVirtBase + OffEvtRing + (uint64(_evtDequeue) * 16UL)
@@ -787,11 +827,12 @@ public shared class XhciController {
                 SipAbi.MemoryFence()
             }
             var waitIdx uint64 = 0UL
-            let wSt = SipAbi.WaitSetWait(0UL, IrqHandle, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
-            if wSt != 0L {
+            let wSt = SipAbi.WaitSetWait(0UL, IrqHandle, 1UL, SipAbi.WaitAny, stepTimeout, out waitIdx)
+            if wSt == 0L {
+                IrqCount = IrqCount + 1UL
+            } else if wSt != -9L {
                 return false
             }
-            IrqCount = IrqCount + 1UL
             attempts = attempts + 1U
         }
         return false

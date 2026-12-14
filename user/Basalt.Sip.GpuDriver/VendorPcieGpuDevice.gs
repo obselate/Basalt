@@ -91,6 +91,9 @@ public shared class VendorPcieGpuDevice {
     /// Diagnostic code recorded if vendor PCIe GPU initialization fails.
     public var LastInitError uint64 = 0UL
 
+    /// True when the active vendor VRAM BAR aperture directly backs the live UEFI GOP framebuffer.
+    public var SharesGopAperture bool = false
+
     /// Derived DeviceCap lease handle for the vendor PCIe GPU.
     private var _devCap uint64 = 0UL
 
@@ -115,21 +118,28 @@ public shared class VendorPcieGpuDevice {
     /// Active hardware scanout stride in bytes.
     private var _scanoutStrideBytes uint32 = VulkanCapsuleProtocol.DesktopStrideBytes
 
+    /// Active UEFI GOP pixel format when <see cref="SharesGopAperture"/> is true (0=RGBX, 1=BGRX).
+    private var _scanoutPixelFormat uint32 = 1U
+
     /// Initializes the bare-metal vendor PCIe GPU backend, mapping MMIO and WC VRAM BARs via Call 13 and binding an IOMMU command ring via Call 12.
     /// @param devCap Derived DeviceCap lease handle for the vendor PCIe GPU.
     /// @param vendorAndDevicePacked Low 16 bits Vendor ID, bits 31..16 Device ID, high 32 bits MSI-X vector count.
     /// @param mmioBarPacked Bits 63..56 MMIO BAR index, bits 55..0 BAR byte size.
     /// @param vramBarPacked Bits 63..56 VRAM BAR index, bits 55..0 BAR byte size.
-    /// @param bar0Phys Physical base address of BAR 0 for bare-metal UEFI GOP aperture overlap detection.
+    /// @param vramPhysBase Physical base address of the linear VRAM BAR for bare-metal UEFI GOP aperture overlap detection.
     /// @param gopPhysBase Physical base address of the UEFI GOP framebuffer, or 0.
+    /// @param gopStridePixels UEFI GOP scanline pitch in 32-bit pixels, or 0.
+    /// @param gopPixelFormat UEFI GOP pixel format (0=RGBX, 1=BGRX).
     /// @returns True when the vendor PCIe GPU initialized cleanly.
     public func Initialize(
         devCap uint64,
         vendorAndDevicePacked uint64,
         mmioBarPacked uint64,
         vramBarPacked uint64,
-        bar0Phys uint64,
-        gopPhysBase uint64
+        vramPhysBase uint64,
+        gopPhysBase uint64,
+        gopStridePixels uint32,
+        gopPixelFormat uint32
     ) bool {
         IsActive = false
         VendorId = 0U
@@ -139,11 +149,16 @@ public shared class VendorPcieGpuDevice {
         HwBlitCount = 0UL
         LastVramScanoutHash = 0UL
         LastInitError = 0UL
+        SharesGopAperture = false
         _devCap = devCap
         _dmaVmo = 0UL
         _irqHandle = 0UL
         _useRadeon2DEngine = false
         _scanoutVramOffset = 0UL
+        _scanoutWidth = VulkanCapsuleProtocol.DesktopWidth
+        _scanoutHeight = VulkanCapsuleProtocol.DesktopHeight
+        _scanoutStrideBytes = VulkanCapsuleProtocol.DesktopStrideBytes
+        _scanoutPixelFormat = 1U
 
         if devCap == 0UL {
             return false
@@ -216,8 +231,13 @@ public shared class VendorPcieGpuDevice {
             _scanoutHeight = VulkanCapsuleProtocol.DesktopHeight
             _scanoutStrideBytes = VulkanCapsuleProtocol.DesktopStrideBytes
             ConfigureRadeonCrtc()
-        } else if bar0Phys != 0UL && gopPhysBase >= bar0Phys && (gopPhysBase - bar0Phys) < clampedVram {
-            _scanoutVramOffset = gopPhysBase - bar0Phys
+        } else if vramPhysBase != 0UL && gopPhysBase >= vramPhysBase && (gopPhysBase - vramPhysBase) < clampedVram {
+            _scanoutVramOffset = gopPhysBase - vramPhysBase
+            SharesGopAperture = true
+            if gopStridePixels >= VulkanCapsuleProtocol.DesktopWidth {
+                _scanoutStrideBytes = gopStridePixels * 4U
+            }
+            _scanoutPixelFormat = gopPixelFormat
         }
 
         IsActive = true
@@ -324,17 +344,40 @@ public shared class VendorPcieGpuDevice {
             return true
         }
 
-        if (_scanoutVramOffset + frameBytes) > VramMappedBytes {
+        let dstStride64 = if SharesGopAperture {
+            uint64(_scanoutStrideBytes)
+        } else {
+            stride64
+        }
+        let dstRequiredBytes = dstStride64 * uint64(height)
+        if (_scanoutVramOffset + dstRequiredBytes) > VramMappedBytes {
             return false
         }
-        if dirtyX == 0U && dirtyW == width {
+        if SharesGopAperture && _scanoutPixelFormat == 0U {
+            var row uint32 = 0U
+            while row < dirtyH {
+                let y = uint64(dirtyY + row)
+                let srcRow = srcVaddr + (y * stride64) + xByteOff
+                let dstRow = VramVirtBase + _scanoutVramOffset + (y * dstStride64) + xByteOff
+                var col uint32 = 0U
+                while col < dirtyW {
+                    let bgra = SipAbi.ReadU32(srcRow + (uint64(col) * 4UL))
+                    let rgba = (bgra & 0xFF00FF00U) | ((bgra & 0x00FF0000U) >> 16) | ((bgra & 0x000000FFU) << 16)
+                    SipAbi.WriteU32(dstRow + (uint64(col) * 4UL), rgba)
+                    col = col + 1U
+                }
+                row = row + 1U
+            }
+        } else if !SharesGopAperture && dirtyX == 0U && dirtyW == width {
             let bandOff = uint64(dirtyY) * stride64
             SipAbi.MemCopy(VramVirtBase + _scanoutVramOffset + bandOff, srcVaddr + bandOff, uint64(dirtyH) * stride64)
         } else {
             var row uint32 = 0U
             while row < dirtyH {
-                let off = (uint64(dirtyY + row) * stride64) + xByteOff
-                SipAbi.MemCopy(VramVirtBase + _scanoutVramOffset + off, srcVaddr + off, rowCopyBytes)
+                let y = uint64(dirtyY + row)
+                let srcOff = (y * stride64) + xByteOff
+                let dstOff = (y * dstStride64) + xByteOff
+                SipAbi.MemCopy(VramVirtBase + _scanoutVramOffset + dstOff, srcVaddr + srcOff, rowCopyBytes)
                 row = row + 1U
             }
         }
@@ -349,15 +392,61 @@ public shared class VendorPcieGpuDevice {
         if !IsActive {
             return 0UL
         }
-        let frameBytes = uint64(_scanoutStrideBytes) * uint64(_scanoutHeight)
+        let dstStride64 = uint64(_scanoutStrideBytes)
+        let frameBytes = dstStride64 * uint64(_scanoutHeight)
         if (_scanoutVramOffset + frameBytes) > VramMappedBytes {
             return 0UL
         }
         SipAbi.MemoryFence()
-        LastVramScanoutHash = VulkanCapsuleProtocol.ComputeFnv1a64Aligned8(
-            VramVirtBase + _scanoutVramOffset,
-            frameBytes
-        )
+        if _useRadeon2DEngine || !SharesGopAperture {
+            LastVramScanoutHash = VulkanCapsuleProtocol.ComputeFnv1a64Aligned8(
+                VramVirtBase + _scanoutVramOffset,
+                frameBytes
+            )
+            return LastVramScanoutHash
+        }
+
+        var hash uint64 = 0xCBF29CE484222325UL
+        let prime uint64 = 0x00000100000001B3UL
+        let rowBytes = uint64(_scanoutWidth) * 4UL
+        var row uint32 = 0U
+        while row < _scanoutHeight {
+            let rowAddr = VramVirtBase + _scanoutVramOffset + (uint64(row) * dstStride64)
+            if _scanoutPixelFormat == 1U {
+                var off uint64 = 0UL
+                let alignedEnd = rowBytes & 0xFFFFFFFFFFFFFFF8UL
+                while off < alignedEnd {
+                    let word = SipAbi.ReadU64(rowAddr + off)
+                    hash = (hash ^ (word & 0xFFUL)) * prime
+                    hash = (hash ^ ((word >> 8) & 0xFFUL)) * prime
+                    hash = (hash ^ ((word >> 16) & 0xFFUL)) * prime
+                    hash = (hash ^ ((word >> 24) & 0xFFUL)) * prime
+                    hash = (hash ^ ((word >> 32) & 0xFFUL)) * prime
+                    hash = (hash ^ ((word >> 40) & 0xFFUL)) * prime
+                    hash = (hash ^ ((word >> 48) & 0xFFUL)) * prime
+                    hash = (hash ^ ((word >> 56) & 0xFFUL)) * prime
+                    off = off + 8UL
+                }
+                while off < rowBytes {
+                    let b = uint64(SipAbi.ReadU8(rowAddr + off))
+                    hash = (hash ^ b) * prime
+                    off = off + 1UL
+                }
+            } else {
+                var col uint32 = 0U
+                while col < _scanoutWidth {
+                    let rgba = SipAbi.ReadU32(rowAddr + (uint64(col) * 4UL))
+                    let bgra = (rgba & 0xFF00FF00U) | ((rgba & 0x00FF0000U) >> 16) | ((rgba & 0x000000FFU) << 16)
+                    hash = (hash ^ uint64(bgra & 0xFFU)) * prime
+                    hash = (hash ^ uint64((bgra >> 8) & 0xFFU)) * prime
+                    hash = (hash ^ uint64((bgra >> 16) & 0xFFU)) * prime
+                    hash = (hash ^ uint64((bgra >> 24) & 0xFFU)) * prime
+                    col = col + 1U
+                }
+            }
+            row = row + 1U
+        }
+        LastVramScanoutHash = hash
         return LastVramScanoutHash
     }
 

@@ -8,12 +8,35 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Base I/O port address for COM1 UART.</summary>
         private const ushort Com1Base = 0x3F8;
 
+        /// <summary>Maximum LSR transmit-ready spin iterations before abandoning a stalled UART.</summary>
+        private const uint MaxTxPollSpins = 65536u;
+
+        /// <summary>True when a responsive 16550-compatible COM1 UART was detected during early initialization.</summary>
+        internal static bool IsPresent;
+
         /// <summary>Innermost rank-5 IRQ-safe ticket spinlock serializing COM1 and telemetry lines across cores.</summary>
         internal static TicketSpinLock SerialLock;
 
-        /// <summary>Configures COM1 UART at 115200 baud, 8 data bits, no parity, 1 stop bit, with FIFO enabled.</summary>
+        /// <summary>Detects COM1 UART presence and configures 115200 baud, 8 data bits, no parity, 1 stop bit, with FIFO enabled.</summary>
         internal static void Initialize()
         {
+            byte lsr = CpuNative.InByte((ushort)(Com1Base + 5));
+            if (lsr == 0xFF)
+            {
+                IsPresent = false;
+                return;
+            }
+
+            CpuNative.OutByte((ushort)(Com1Base + 7), 0x5A);
+            byte r0 = CpuNative.InByte((ushort)(Com1Base + 7));
+            CpuNative.OutByte((ushort)(Com1Base + 7), 0xA5);
+            byte r1 = CpuNative.InByte((ushort)(Com1Base + 7));
+            if (r0 != 0x5A || r1 != 0xA5)
+            {
+                IsPresent = false;
+                return;
+            }
+
             CpuNative.OutByte((ushort)(Com1Base + 1), 0x00);
             CpuNative.OutByte((ushort)(Com1Base + 3), 0x80);
             CpuNative.OutByte((ushort)(Com1Base + 0), 0x01);
@@ -21,13 +44,25 @@ namespace Basalt.Kernel.Arch.X86_64
             CpuNative.OutByte((ushort)(Com1Base + 3), 0x03);
             CpuNative.OutByte((ushort)(Com1Base + 2), 0xC7);
             CpuNative.OutByte((ushort)(Com1Base + 4), 0x0B);
+            IsPresent = true;
         }
 
         /// <summary>Waits until the UART transmit holding register is empty and writes one byte without acquiring <see cref="SerialLock"/>.</summary>
         /// <param name="value">Raw byte to transmit.</param>
         internal static void WriteByteUnlocked(byte value)
         {
-            while ((CpuNative.InByte((ushort)(Com1Base + 5)) & 0x20) == 0) { }
+            if (!IsPresent)
+            {
+                return;
+            }
+            for (uint spins = 0; spins < MaxTxPollSpins; spins++)
+            {
+                if ((CpuNative.InByte((ushort)(Com1Base + 5)) & 0x20) != 0)
+                {
+                    break;
+                }
+                CpuNative.SpinPause();
+            }
             CpuNative.OutByte(Com1Base, value);
         }
 

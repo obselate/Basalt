@@ -47,6 +47,9 @@ public shared class NvmeDriverProgram {
     /// Autonomous bootstrap sub-mode running the production multi-client zero-copy block-I/O service.
     public const ModeBlockService uint64 = 10UL
 
+    /// Autonomous bootstrap sub-mode running the supervisor-backed persistent 64 MiB RAM-disk block service.
+    public const ModeRamDiskBlockService uint64 = 11UL
+
     /// Number of entries in each NVMe Submission and Completion Queue.
     private const QueueDepth uint32 = 16U
 
@@ -54,7 +57,7 @@ public shared class NvmeDriverProgram {
     private const SectorCount uint64 = 8UL
 
     /// Maximum poll iterations waiting for NVMe controller RDY transitions.
-    private const ReadySpinLimit uint64 = 2000000UL
+    private const ReadySpinLimit uint64 = 50000000UL
 
     /// Entry point invoked by SipStart with execution mode or Ring-3 bootstrap channel handle and optional coordination VMO address.
     /// @param mode Execution mode selector (1..4), or packed child bootstrap channel handle (> 0xFFFF) in autonomous mode.
@@ -103,15 +106,26 @@ public shared class NvmeDriverProgram {
         let seed = SipAbi.ReadU64(CoordBase + 0x08UL)
         let bar0Size = SipAbi.ReadU64(CoordBase + 0x10UL)
         let msixVectors = SipAbi.ReadU64(CoordBase + 0x18UL)
-        if bar0Size < 0x4000UL || msixVectors < 2UL {
-            let _ = SipAbi.VmoUnmap(0UL, coordVmo, CoordBase, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(coordVmo, 1UL)
-            let _ = SipAbi.RingSignal(childBootEp)
+        if subMode == ModeRamDiskBlockService {
+            NvmeBlockService.RunRamDisk(devCap, bar0Size, msixVectors, childBootEp, coordVmo, CoordBase)
             return
         }
 
         if subMode == ModeBlockService {
-            NvmeBlockService.Run(devCap, childBootEp, coordVmo, CoordBase)
+            if bar0Size < 0x4000UL || msixVectors < 1UL {
+                let _ = SipAbi.VmoUnmap(0UL, coordVmo, CoordBase, 0UL, 4096UL)
+                let _ = SipAbi.CapRevoke(coordVmo, 1UL)
+                let _ = SipAbi.RingSignal(childBootEp)
+                return
+            }
+            NvmeBlockService.Run(devCap, msixVectors, childBootEp, coordVmo, CoordBase)
+            return
+        }
+
+        if bar0Size < 0x4000UL || msixVectors < 2UL {
+            let _ = SipAbi.VmoUnmap(0UL, coordVmo, CoordBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(coordVmo, 1UL)
+            let _ = SipAbi.RingSignal(childBootEp)
             return
         }
 

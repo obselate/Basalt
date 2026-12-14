@@ -25,8 +25,8 @@ public shared class VirtioGpuDevice {
     /// Byte length of the VirtIO queue and command/response DMA VMO (64 KiB).
     public const DmaVmoBytes uint64 = 65536UL
 
-    /// Maximum UEFI GOP bytes mapped locally (16 MiB).
-    public const MaxGopMapBytes uint64 = 16777216UL
+    /// Maximum UEFI GOP bytes mapped locally (64 MiB for HiDPI scanout apertures).
+    public const MaxGopMapBytes uint64 = 67108864UL
 
     /// Byte offset to the VirtIO Available Ring inside the 64 KiB DMA VMO.
     private const AvailOff uint64 = 0x1000UL

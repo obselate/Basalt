@@ -414,6 +414,7 @@ namespace Basalt.Kernel
                     SerialCom1.WriteHex(handoffRes[36]);
                     SerialCom1.WriteLine(")");
                     GopConsole.FillBanner(0x00CC2222u, 32);
+                    GopConsole.RenderBootFailureSummary("ROOT_HANDOFF_FAIL", handoffRes[0], handoffRes[13]);
                     CpuNative.QemuExit(0x21);
                 }
 
@@ -438,6 +439,13 @@ namespace Basalt.Kernel
                 }
                 else
                 {
+                    GopConsole.RenderBootQualificationSummary(
+                        CpuLocal.OnlineCpuCount,
+                        LocalApic.TscHz,
+                        (byte)IommuDomainStore.BackendKind,
+                        IommuDomainStore.DeviceCount,
+                        bootAudit.FreeReported,
+                        handoffRes);
                     RootBootHandoff.RunPersistentServiceLoop();
                 }
                 return;

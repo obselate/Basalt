@@ -181,6 +181,22 @@ namespace Basalt.Kernel.Arch.X86_64
                     }
                 }
 
+                uint curUnitIdx = IommuHardware.ActiveUnitCount;
+                for (uint d = 1u; d <= IommuDomainStore.MaxDevices; d++)
+                {
+                    DeviceDescriptor* dev = IommuDomainStore.GetDevicePtr(d);
+                    if (dev->Active != 0 && dev->UnitIndex == curUnitIdx && dev->HasRmrr != 0 && dev->Bdf != ivhd->DeviceId)
+                    {
+                        if (!IommuDomainStore.TryBuildPermanentRmrrSlpt(dev, IommuBackendKind.AmdVi, slptLevels: 4, coherent: true, out ulong rmrrRoot))
+                        {
+                            return false;
+                        }
+                        ulong* dte = dteBase + ((uint)dev->Bdf * 4u);
+                        dte[0] = 0x3UL | (4UL << 9) | (rmrrRoot & PageTables.AddrMask) | (3UL << 61);
+                        dte[1] = dev->DomainId;
+                    }
+                }
+
                 if (AcpiIommu.TryResolveEcamAddress(
                     ivhd->Segment,
                     (byte)(ivhd->DeviceId >> 8),
@@ -245,14 +261,16 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <param name="bdf">16-bit PCI Bus/Device/Function requester identifier.</param>
         /// <param name="domainId">Non-zero hardware domain identifier (1..32), or 0 when clearing.</param>
         /// <param name="slptRootPhys">4 KiB physical address of the AMD-Vi 4-level host page table root, or 0 when clearing.</param>
-        /// <param name="present">True to enable DMA translation for <paramref name="slptRootPhys"/>, false to revert to default-deny.</param>
+        /// <param name="present">True to enable DMA translation for <paramref name="slptRootPhys"/>, false to revert to default-deny or IVMD unity fallback.</param>
+        /// <param name="allowRmrrFallback">True to restore a non-quarantined device's permanent IVMD unity SLPT when <paramref name="present"/> is false.</param>
         /// <returns>True once COMPLETION_WAIT confirmed hardware completion.</returns>
         internal static bool WriteDteAndFlushLocked(
             HardwareIommuUnitState* unit,
             ushort bdf,
             ushort domainId,
             ulong slptRootPhys,
-            bool present)
+            bool present,
+            bool allowRmrrFallback)
         {
             if (bdf == unit->IommuPciBdf)
             {
@@ -278,8 +296,16 @@ namespace Basalt.Kernel.Arch.X86_64
             }
             else
             {
-                dte0 = 0x3UL | (4UL << 9) | (unit->DummyRootPhys & PageTables.AddrMask);
-                dte1 = 1UL;
+                if (allowRmrrFallback && IommuDomainStore.TryGetDeviceRmrrFallback(unit->Segment, bdf, out ushort rmrrDom, out ulong rmrrRoot))
+                {
+                    dte0 = 0x3UL | (4UL << 9) | (rmrrRoot & PageTables.AddrMask) | (3UL << 61);
+                    dte1 = rmrrDom;
+                }
+                else
+                {
+                    dte0 = 0x3UL | (4UL << 9) | (unit->DummyRootPhys & PageTables.AddrMask);
+                    dte1 = 1UL;
+                }
                 dte[2] = 1UL;
                 if (domainId >= 1 && domainId <= 32)
                 {
@@ -501,7 +527,7 @@ namespace Basalt.Kernel.Arch.X86_64
 
                 uint devId = IommuDomainStore.FindDeviceByBdf(unit->Segment, sid);
                 ushort domId = devId != 0 && devId <= IommuDomainStore.MaxDevices ? (ushort)devId : (ushort)0;
-                bool flushOk = WriteDteAndFlushLocked(unit, sid, domId, slptRootPhys: 0, present: false);
+                bool flushOk = WriteDteAndFlushLocked(unit, sid, domId, slptRootPhys: 0, present: false, allowRmrrFallback: false);
                 IommuHardware.RecordPendingFaultLocked(unit->Segment, sid, eventCode, isRead, flushOk, faultIova);
             }
 

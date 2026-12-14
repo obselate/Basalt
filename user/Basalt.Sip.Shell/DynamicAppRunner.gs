@@ -526,7 +526,11 @@ public shared class DynamicAppRunner {
             outDiag = 0xDEADA311UL
             return false
         }
-        if (r0 & 0xFFFFUL) != uint64(VulkanCapsuleProtocol.PciVendorAmd) {
+        let vendorId = r0 & 0xFFFFUL
+        let supportedVendor = vendorId == uint64(VulkanCapsuleProtocol.PciVendorAmd) ||
+            vendorId == uint64(VulkanCapsuleProtocol.PciVendorIntel) ||
+            vendorId == uint64(VulkanCapsuleProtocol.PciVendorNvidia)
+        if !supportedVendor {
             outDiag = 0xDEADA312UL
             return false
         }

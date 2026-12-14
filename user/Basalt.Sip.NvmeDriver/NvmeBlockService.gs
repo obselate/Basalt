@@ -10,6 +10,12 @@ public shared class NvmeBlockService {
     /// Virtual base address for mapped client 4 KiB SPSC block session rings.
     private const ClientRingBase uint64 = 0x0000008002800000UL
 
+    /// Virtual base address where the supervisor-backed persistent 64 MiB RAM-disk VMO is mapped.
+    private const RamDiskVaddr uint64 = 0x0000008010000000UL
+
+    /// Virtual base aperture for client-registered buffer VMOs in RAM-disk mode (1 MiB per flat slot).
+    private const RamClientBufBase uint64 = 0x0000008020000000UL
+
     /// Non-identity 12 GiB IOVA base aperture for client-registered DMA buffer VMOs.
     private const ClientDmaIovaBase uint64 = 0x0000000300000000UL
 
@@ -33,10 +39,11 @@ public shared class NvmeBlockService {
 
     /// Executes the persistent multi-client NVMe zero-copy block-I/O service loop until CtrlOpShutdown or control-channel closure.
     /// @param devCap Leased DeviceCap capability handle for the PCIe NVMe controller.
+    /// @param msixVectors Available hardware interrupt vector count (1 for legacy MSI or >= 2 for MSI-X).
     /// @param ctrlEp Supervisor control channel endpoint handle (slot 0).
     /// @param ctrlRingVmo Derived VMO handle backing <paramref name="ctrlRingVaddr"/>.
     /// @param ctrlRingVaddr Mapped 4 KiB virtual address of the supervisor control ring.
-    public func Run(devCap uint64, ctrlEp uint64, ctrlRingVmo uint64, ctrlRingVaddr uint64) void {
+    public func Run(devCap uint64, msixVectors uint64, ctrlEp uint64, ctrlRingVmo uint64, ctrlRingVaddr uint64) void {
         var barVirt uint64 = 0UL
         var queueVmo uint64 = 0UL
         var idVmo uint64 = 0UL
@@ -46,6 +53,7 @@ public shared class NvmeBlockService {
         var waitMapped uint64 = 0UL
         var adminIrq uint64 = 0UL
         var ioIrq uint64 = 0UL
+        let sharedIrq = msixVectors < 2UL
 
         var initOk bool = SipAbi.MmioMapBar(devCap, 0UL, NvmeDriverProgram.Bar0Base, out barVirt) == 0L
         if initOk {
@@ -100,7 +108,11 @@ public shared class NvmeBlockService {
             initOk = SipAbi.IrqBindEvent(devCap, 0UL, out adminIrq) == 0L
         }
         if initOk {
-            initOk = SipAbi.IrqBindEvent(devCap, 1UL, out ioIrq) == 0L
+            if sharedIrq {
+                ioIrq = adminIrq
+            } else {
+                initOk = SipAbi.IrqBindEvent(devCap, 1UL, out ioIrq) == 0L
+            }
         }
         if !initOk {
             CleanupHardware(
@@ -247,6 +259,11 @@ public shared class NvmeBlockService {
         nextCid = nextCid + 1U
         let nsBlocks = SipAbi.ReadU64(NvmeDriverProgram.DataVaddr + 0x00UL)
 
+        let ioCqCdw11 = if sharedIrq {
+            0x00000003U
+        } else {
+            0x00010003U
+        }
         if !NvmeDriverProgram.SubmitAndAwait(
             barVirt,
             dstrdBytes,
@@ -259,7 +276,7 @@ public shared class NvmeBlockService {
             0U,
             NvmeDriverProgram.QueueIova + 0x3000UL,
             0x000F0001U,
-            0x00010003U,
+            ioCqCdw11,
             0U,
             ref adminSqTail,
             ref adminCqHead,
@@ -322,9 +339,62 @@ public shared class NvmeBlockService {
         var ioPhase uint32 = 1U
         var ioIrqs uint64 = 0UL
 
+        var partitionBaseLba uint64 = 0UL
+        var visibleBlocks uint64 = nsBlocks
+        let allowHwWrite = InspectNamespaceWriteSafety(
+            barVirt,
+            dstrdBytes,
+            ioIrq,
+            nsBlocks,
+            serialWord,
+            ref nextCid,
+            ref ioSqTail,
+            ref ioCqHead,
+            ref ioPhase,
+            ref ioIrqs,
+            out partitionBaseLba,
+            out visibleBlocks
+        )
+        if !allowHwWrite {
+            let ccNow = SipAbi.ReadU32(barVirt + 0x14UL)
+            if (ccNow & 1U) != 0U {
+                SipAbi.WriteU32(barVirt + 0x14UL, ccNow & 0xFFFFFFFEU)
+                let _ = NvmeDriverProgram.WaitControllerReady(barVirt, false)
+            }
+            if ioIrq != 0UL && ioIrq != adminIrq {
+                let _ = SipAbi.CapRevoke(ioIrq, 0UL)
+            }
+            if adminIrq != 0UL {
+                let _ = SipAbi.CapRevoke(adminIrq, 0UL)
+            }
+            let _ = SipAbi.IommuUnbindVmo(devCap, queueVmo, NvmeDriverProgram.QueueIova)
+            let _ = SipAbi.VmoUnmap(0UL, queueVmo, NvmeDriverProgram.QueueVaddr, 0UL, ServiceQueueVmoBytes)
+            let _ = SipAbi.CapRevoke(queueVmo, 1UL)
+            let _ = SipAbi.IommuUnbindVmo(devCap, idVmo, NvmeDriverProgram.DataIova)
+            let _ = SipAbi.VmoUnmap(0UL, idVmo, NvmeDriverProgram.DataVaddr, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(idVmo, 1UL)
+            let _ = SipAbi.VmoUnmap(0UL, waitVmo, WaitArrayVaddr, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(waitVmo, 1UL)
+            let _ = SipAbi.CapRevoke(devCap, 0UL)
+
+            SipAbi.WriteU64(ctrlRingVaddr + 0x20UL, 2UL)
+            SipAbi.WriteU64(ctrlRingVaddr + 0x38UL, serialWord)
+            SipAbi.MemoryFence()
+            let _ = SipAbi.RingSignal(ctrlEp)
+
+            var ramDiskVmo uint64 = 0UL
+            if !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out ramDiskVmo) {
+                let _ = SipAbi.VmoUnmap(0UL, ctrlRingVmo, ctrlRingVaddr, 0UL, 4096UL)
+                let _ = SipAbi.CapRevoke(ctrlRingVmo, 1UL)
+                return
+            }
+            RunRamDisk(ramDiskVmo, SipServiceProtocol.RamDiskBytes, serialWord, ctrlEp, ctrlRingVmo, ctrlRingVaddr)
+            return
+        }
+
         SipServiceProtocol.InitSessionRing(ctrlRingVaddr, 1U)
         SipAbi.WriteU64(ctrlRingVaddr + 0x20UL, 1UL)
-        SipAbi.WriteU64(ctrlRingVaddr + 0x28UL, nsBlocks)
+        SipAbi.WriteU64(ctrlRingVaddr + 0x28UL, visibleBlocks)
         SipAbi.WriteU64(ctrlRingVaddr + 0x30UL, 512UL)
         SipAbi.WriteU64(ctrlRingVaddr + 0x38UL, serialWord)
         SipAbi.MemoryFence()
@@ -435,7 +505,8 @@ public shared class NvmeBlockService {
                                 barVirt,
                                 dstrdBytes,
                                 ioIrq,
-                                nsBlocks,
+                                partitionBaseLba,
+                                visibleBlocks,
                                 serialWord,
                                 maxPagesPerCmd,
                                 hasVwc,
@@ -574,7 +645,8 @@ public shared class NvmeBlockService {
     /// @param barVirt Mapped BAR0 Ring-3 virtual base address.
     /// @param dstrdBytes NVMe doorbell stride in bytes.
     /// @param ioIrq Bound I/O MSI-X IrqEvent capability handle.
-    /// @param nsBlocks Total 512-byte sectors reported by NVMe Namespace 1.
+    /// @param partitionBaseLba First physical 512-byte sector of the authorized disk extent.
+    /// @param visibleBlocks Total authorized 512-byte sectors exposed to clients.
     /// @param serialWord First 8 bytes of the NVMe controller serial number.
     /// @param maxPagesPerCmd Maximum 4 KiB pages allowed in a single NVMe PRP-list command per controller MDTS.
     /// @param hasVwc True when NVMe Identify Controller advertises a volatile write cache.
@@ -603,7 +675,8 @@ public shared class NvmeBlockService {
         barVirt uint64,
         dstrdBytes uint64,
         ioIrq uint64,
-        nsBlocks uint64,
+        partitionBaseLba uint64,
+        visibleBlocks uint64,
         serialWord uint64,
         maxPagesPerCmd uint64,
         hasVwc bool,
@@ -633,7 +706,7 @@ public shared class NvmeBlockService {
         outR3 = 0UL
 
         if opCode == SipServiceProtocol.BlkOpQueryGeometry {
-            outR0 = nsBlocks
+            outR0 = visibleBlocks
             outR1 = 512UL
             outR2 = MaxPagesPerBuffer
             outR3 = serialWord
@@ -703,7 +776,11 @@ public shared class NvmeBlockService {
 
         if opCode == SipServiceProtocol.BlkOpReadBlocks || opCode == SipServiceProtocol.BlkOpWriteBlocks {
             let maxSectorsPerRpc = MaxPagesPerBuffer * 8UL
-            if arg0 >= uint64(MaxBufsPerClient) || arg3 == 0UL || arg3 > maxSectorsPerRpc || arg2 + arg3 > nsBlocks {
+            if arg0 >= uint64(MaxBufsPerClient) ||
+                arg3 == 0UL ||
+                arg3 > maxSectorsPerRpc ||
+                arg2 +
+                arg3 > visibleBlocks {
                 return SipServiceProtocol.RpcErrInvalid
             }
             let flat = (sessionSlot * MaxBufsPerClient) + int32(arg0)
@@ -724,7 +801,7 @@ public shared class NvmeBlockService {
             let prpListVaddr = NvmeDriverProgram.QueueVaddr + PrpListPageOffset
             let prpListIova = NvmeDriverProgram.QueueIova + PrpListPageOffset
             var remBlocks = arg3
-            var curLba = arg2
+            var curLba = partitionBaseLba + arg2
             var curPage = arg1
             while remBlocks > 0UL {
                 let chunkSectors = if remBlocks > maxSectorsPerCmd {
@@ -885,7 +962,7 @@ public shared class NvmeBlockService {
             SipAbi.MemoryFence()
             let _ = SipAbi.RingSignal(failSignalEp)
         }
-        if ioIrq != 0UL {
+        if ioIrq != 0UL && ioIrq != adminIrq {
             let _ = SipAbi.CapRevoke(ioIrq, 0UL)
         }
         if adminIrq != 0UL {
@@ -908,6 +985,641 @@ public shared class NvmeBlockService {
         if ctrlRingVmo != 0UL {
             let _ = SipAbi.VmoUnmap(0UL, ctrlRingVmo, ctrlRingVaddr, 0UL, 4096UL)
             let _ = SipAbi.CapRevoke(ctrlRingVmo, 1UL)
+        }
+    }
+
+    /// Reads NVMe Namespace 1 metadata strictly read-only to authorize whole-disk QEMU/BasaltFS volumes or a dedicated GPT BasaltFS partition while protecting foreign OS drives.
+    /// @param barVirt Mapped BAR0 Ring-3 virtual base address.
+    /// @param dstrdBytes NVMe doorbell stride in bytes.
+    /// @param ioIrq Bound I/O interrupt event handle.
+    /// @param nsBlocks Total 512-byte sectors reported by Namespace 1.
+    /// @param serialWord First 8 bytes of the NVMe controller serial number.
+    /// @param nextCid Running NVMe command identifier.
+    /// @param ioSqTail Running I/O SQ1 tail index.
+    /// @param ioCqHead Running I/O CQ1 head index.
+    /// @param ioPhase Expected I/O CQ1 phase bit.
+    /// @param ioIrqs Cumulative I/O interrupt count.
+    /// @param outBaseLba Receives the authorized starting physical LBA (0 for whole disk or GPT FirstLba).
+    /// @param outVisibleBlocks Receives the authorized visible 512-byte sector count.
+    /// @returns True when hardware read/write access is authorized on the returned extent, or false for foreign OS disks.
+    private func InspectNamespaceWriteSafety(
+        barVirt uint64,
+        dstrdBytes uint64,
+        ioIrq uint64,
+        nsBlocks uint64,
+        serialWord uint64,
+        ref nextCid uint32,
+        ref ioSqTail uint32,
+        ref ioCqHead uint32,
+        ref ioPhase uint32,
+        ref ioIrqs uint64,
+        out outBaseLba uint64,
+        out outVisibleBlocks uint64
+    ) bool {
+        outBaseLba = 0UL
+        outVisibleBlocks = nsBlocks
+        if serialWord == SipServiceProtocol.QemuNvmeSerialMagic {
+            return true
+        }
+        if nsBlocks < 64UL {
+            return false
+        }
+
+        if !ReadInspect8Sectors(
+            barVirt,
+            dstrdBytes,
+            ioIrq,
+            0UL,
+            ref nextCid,
+            ref ioSqTail,
+            ref ioCqHead,
+            ref ioPhase,
+            ref ioIrqs
+        ) {
+            return false
+        }
+        if SipAbi.ReadU64(NvmeDriverProgram.DataVaddr) == SipServiceProtocol.BasaltFsSuperblockMagic {
+            return true
+        }
+
+        let isGpt = SipAbi.ReadU64(NvmeDriverProgram.DataVaddr + 512UL) == SipServiceProtocol.GptHeaderMagic
+        let partEntryLba = SipAbi.ReadU64(NvmeDriverProgram.DataVaddr + 512UL + 72UL)
+        let numPartEntries = uint64(SipAbi.ReadU32(NvmeDriverProgram.DataVaddr + 512UL + 80UL))
+        let partEntrySize = uint64(SipAbi.ReadU32(NvmeDriverProgram.DataVaddr + 512UL + 84UL))
+
+        if ReadInspect8Sectors(
+            barVirt,
+            dstrdBytes,
+            ioIrq,
+            8UL,
+            ref nextCid,
+            ref ioSqTail,
+            ref ioCqHead,
+            ref ioPhase,
+            ref ioIrqs
+        ) {
+            if SipAbi.ReadU64(NvmeDriverProgram.DataVaddr) == SipServiceProtocol.BasaltFsSuperblockMagic {
+                return true
+            }
+        }
+
+        if !isGpt || partEntryLba < 2UL || partEntrySize != 128UL || numPartEntries == 0UL || numPartEntries > 128UL {
+            return false
+        }
+
+        var checked uint64 = 0UL
+        var chunk uint64 = 0UL
+        while checked < numPartEntries {
+            let curLba = partEntryLba + (chunk * 8UL)
+            if curLba + 8UL > nsBlocks {
+                break
+            }
+            if !ReadInspect8Sectors(
+                barVirt,
+                dstrdBytes,
+                ioIrq,
+                curLba,
+                ref nextCid,
+                ref ioSqTail,
+                ref ioCqHead,
+                ref ioPhase,
+                ref ioIrqs
+            ) {
+                return false
+            }
+            var slot uint64 = 0UL
+            while slot < 32UL && checked < numPartEntries {
+                let ent = NvmeDriverProgram.DataVaddr + (slot * 128UL)
+                let typeLow = SipAbi.ReadU64(ent + 0UL)
+                let typeHigh = SipAbi.ReadU64(ent + 8UL)
+                let firstLba = SipAbi.ReadU64(ent + 32UL)
+                let lastLba = SipAbi.ReadU64(ent + 40UL)
+                if typeLow == SipServiceProtocol.BasaltFsPartitionGuidLow &&
+                    typeHigh == SipServiceProtocol.BasaltFsPartitionGuidHigh &&
+                    firstLba >= 34UL &&
+                    lastLba >= firstLba &&
+                    lastLba < nsBlocks &&
+                    (lastLba - firstLba + 1UL) >= 32768UL {
+                    outBaseLba = firstLba
+                    outVisibleBlocks = lastLba - firstLba + 1UL
+                    return true
+                }
+                slot = slot + 1UL
+                checked = checked + 1UL
+            }
+            chunk = chunk + 1UL
+        }
+
+        return false
+    }
+
+    /// Reads 8 contiguous 512-byte sectors into DataVaddr strictly read-only during namespace safety inspection.
+    /// @param barVirt Mapped BAR0 Ring-3 virtual base address.
+    /// @param dstrdBytes NVMe doorbell stride in bytes.
+    /// @param ioIrq Bound I/O interrupt event handle.
+    /// @param startLba Starting 512-byte logical block address.
+    /// @param nextCid Running NVMe command identifier.
+    /// @param ioSqTail Running I/O SQ1 tail index.
+    /// @param ioCqHead Running I/O CQ1 head index.
+    /// @param ioPhase Expected I/O CQ1 phase bit.
+    /// @param ioIrqs Cumulative I/O interrupt count.
+    /// @returns True when the 4 KiB read completed without error.
+    private func ReadInspect8Sectors(
+        barVirt uint64,
+        dstrdBytes uint64,
+        ioIrq uint64,
+        startLba uint64,
+        ref nextCid uint32,
+        ref ioSqTail uint32,
+        ref ioCqHead uint32,
+        ref ioPhase uint32,
+        ref ioIrqs uint64
+    ) bool {
+        let lbaLow = uint32(startLba & 0xFFFFFFFFUL)
+        let lbaHigh = uint32(startLba >> 32)
+        let ok = NvmeDriverProgram.SubmitAndAwaitPrp(
+            barVirt,
+            dstrdBytes,
+            1UL,
+            NvmeDriverProgram.QueueVaddr + 0x2000UL,
+            NvmeDriverProgram.QueueVaddr + 0x3000UL,
+            ioIrq,
+            0x02U,
+            nextCid,
+            1U,
+            NvmeDriverProgram.DataIova,
+            0UL,
+            lbaLow,
+            lbaHigh,
+            7U,
+            ref ioSqTail,
+            ref ioCqHead,
+            ref ioPhase,
+            ref ioIrqs
+        )
+        nextCid = nextCid + 1U
+        return ok
+    }
+
+    /// Runs the persistent multi-client BLK.NVME block service backed by a supervisor-owned RAM-disk VMO when no writable Basalt NVMe partition is present.
+    /// @param ramDiskVmo Derived read-write VMO handle backing the persistent RAM-disk volume.
+    /// @param ramDiskBytes Exact byte length of <paramref name="ramDiskVmo"/> (must be >= 16 MiB and page-aligned).
+    /// @param serialWord 8-byte ASCII serial identifier reported by BlkOpQueryGeometry.
+    /// @param ctrlEp Supervisor control channel endpoint handle (slot 0).
+    /// @param ctrlRingVmo Derived VMO handle backing <paramref name="ctrlRingVaddr"/>.
+    /// @param ctrlRingVaddr Mapped 4 KiB virtual address of the supervisor control ring.
+    public func RunRamDisk(
+        ramDiskVmo uint64,
+        ramDiskBytes uint64,
+        serialWord uint64,
+        ctrlEp uint64,
+        ctrlRingVmo uint64,
+        ctrlRingVaddr uint64
+    ) void {
+        let effBytes = if ramDiskBytes >= 16777216UL && (ramDiskBytes & 4095UL) == 0UL {
+            ramDiskBytes
+        } else {
+            SipServiceProtocol.RamDiskBytes
+        }
+        let effSerial = if serialWord != 0UL {
+            serialWord
+        } else {
+            SipServiceProtocol.RamDiskSerialMagic
+        }
+        let nsBlocks = effBytes >> 9
+
+        var ramMapped uint64 = 0UL
+        var waitVmo uint64 = 0UL
+        var waitMapped uint64 = 0UL
+        var initOk bool = ramDiskVmo != 0UL && SipAbi.VmoMap(
+            0UL,
+            ramDiskVmo,
+            RamDiskVaddr,
+            0UL,
+            effBytes,
+            SipAbi.ProtReadWrite,
+            out ramMapped
+        ) == 0L
+        if initOk {
+            initOk = SipAbi.VmoCreate(4096UL, out waitVmo) == 0L && SipAbi.VmoMap(
+                0UL,
+                waitVmo,
+                WaitArrayVaddr,
+                0UL,
+                4096UL,
+                SipAbi.ProtReadWrite,
+                out waitMapped
+            ) == 0L
+        }
+        if !initOk {
+            SipAbi.WriteU64(ctrlRingVaddr + 0x20UL, 0xDEAD3B81UL)
+            SipAbi.MemoryFence()
+            let _ = SipAbi.RingSignal(ctrlEp)
+            if waitVmo != 0UL {
+                let _ = SipAbi.VmoUnmap(0UL, waitVmo, WaitArrayVaddr, 0UL, 4096UL)
+                let _ = SipAbi.CapRevoke(waitVmo, 1UL)
+            }
+            if ramDiskVmo != 0UL {
+                let _ = SipAbi.VmoUnmap(0UL, ramDiskVmo, RamDiskVaddr, 0UL, effBytes)
+                let _ = SipAbi.CapRevoke(ramDiskVmo, 1UL)
+            }
+            let _ = SipAbi.VmoUnmap(0UL, ctrlRingVmo, ctrlRingVaddr, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(ctrlRingVmo, 1UL)
+            return
+        }
+
+        SipServiceProtocol.InitSessionRing(ctrlRingVaddr, 1U)
+        SipAbi.WriteU64(ctrlRingVaddr + 0x20UL, 1UL)
+        SipAbi.WriteU64(ctrlRingVaddr + 0x28UL, nsBlocks)
+        SipAbi.WriteU64(ctrlRingVaddr + 0x30UL, 512UL)
+        SipAbi.WriteU64(ctrlRingVaddr + 0x38UL, effSerial)
+        SipAbi.MemoryFence()
+        let _ = SipAbi.RingSignal(ctrlEp)
+
+        let clientEp = [15]uint64{}
+        let clientRingVmo = [15]uint64{}
+        let bufVmo = [120]uint64{}
+        let bufPages = [120]uint64{}
+        let bufRights = [120]uint64{}
+
+        var running = true
+        while running {
+            var didWork = false
+
+            var opCode uint32 = 0U
+            var flags uint32 = 0U
+            var reqId uint64 = 0UL
+            var arg0 uint64 = 0UL
+            var arg1 uint64 = 0UL
+            var arg2 uint64 = 0UL
+            var arg3 uint64 = 0UL
+            var name0 uint64 = 0UL
+            var name1 uint64 = 0UL
+            while SipServiceProtocol.TryPopRequest(
+                ctrlRingVaddr,
+                out opCode,
+                out flags,
+                out reqId,
+                out arg0,
+                out arg1,
+                out arg2,
+                out arg3,
+                out name0,
+                out name1
+            ) {
+                didWork = true
+                if opCode == SipServiceProtocol.CtrlOpAcceptClient {
+                    let st = AcceptClientSession(ctrlEp, clientEp, clientRingVmo)
+                    let _ = SipServiceProtocol.PushResponseAndSignal(
+                        ctrlEp,
+                        ctrlRingVaddr,
+                        st,
+                        reqId,
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL
+                    )
+                } else if opCode == SipServiceProtocol.CtrlOpShutdown {
+                    let _ = SipServiceProtocol.PushResponseAndSignal(
+                        ctrlEp,
+                        ctrlRingVaddr,
+                        SipServiceProtocol.RpcOk,
+                        reqId,
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL
+                    )
+                    running = false
+                    break
+                } else {
+                    let _ = SipServiceProtocol.PushResponseAndSignal(
+                        ctrlEp,
+                        ctrlRingVaddr,
+                        SipServiceProtocol.RpcErrInvalid,
+                        reqId,
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL
+                    )
+                }
+            }
+
+            if !running {
+                break
+            }
+
+            var s int32 = 0
+            while s < MaxClients {
+                if clientEp[s] != 0UL {
+                    if SipAbi.FastChannelPoll(clientEp[s]) == -10L {
+                        CloseRamDiskClientSession(s, clientEp, clientRingVmo, bufVmo, bufPages, bufRights)
+                        didWork = true
+                    } else {
+                        let ringAddr = ClientRingBase + (uint64(s) * 4096UL)
+                        while SipServiceProtocol.TryPopRequest(
+                            ringAddr,
+                            out opCode,
+                            out flags,
+                            out reqId,
+                            out arg0,
+                            out arg1,
+                            out arg2,
+                            out arg3,
+                            out name0,
+                            out name1
+                        ) {
+                            didWork = true
+                            var r0 uint64 = 0UL
+                            var r1 uint64 = 0UL
+                            var r2 uint64 = 0UL
+                            var r3 uint64 = 0UL
+                            let st = HandleRamDiskClientRequest(
+                                nsBlocks,
+                                effSerial,
+                                s,
+                                clientEp[s],
+                                opCode,
+                                arg0,
+                                arg1,
+                                arg2,
+                                arg3,
+                                bufVmo,
+                                bufPages,
+                                bufRights,
+                                out r0,
+                                out r1,
+                                out r2,
+                                out r3
+                            )
+                            let _ = SipServiceProtocol.PushResponseAndSignal(
+                                clientEp[s],
+                                ringAddr,
+                                st,
+                                reqId,
+                                r0,
+                                r1,
+                                r2,
+                                r3
+                            )
+                        }
+                    }
+                }
+                s = s + 1
+            }
+
+            if !didWork {
+                if SipAbi.FastChannelPoll(ctrlEp) == -10L {
+                    break
+                }
+                var waitCount uint64 = 0UL
+                SipAbi.WriteU64(WaitArrayVaddr + (waitCount * 8UL), ctrlEp)
+                waitCount = waitCount + 1UL
+                s = 0
+                while s < MaxClients {
+                    if clientEp[s] != 0UL {
+                        SipAbi.WriteU64(WaitArrayVaddr + (waitCount * 8UL), clientEp[s])
+                        waitCount = waitCount + 1UL
+                    }
+                    s = s + 1
+                }
+                SipAbi.MemoryFence()
+                var waitIdx uint64 = 0UL
+                let wSt = SipAbi.WaitSetWait(waitVmo, 0UL, waitCount, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+                if wSt == -10L {
+                    if SipAbi.FastChannelPoll(ctrlEp) == -10L {
+                        break
+                    }
+                    s = 0
+                    while s < MaxClients {
+                        if clientEp[s] != 0UL && SipAbi.FastChannelPoll(clientEp[s]) == -10L {
+                            CloseRamDiskClientSession(s, clientEp, clientRingVmo, bufVmo, bufPages, bufRights)
+                        }
+                        s = s + 1
+                    }
+                } else if wSt != 0L {
+                    break
+                }
+            }
+        }
+
+        var c int32 = 0
+        while c < MaxClients {
+            if clientEp[c] != 0UL {
+                CloseRamDiskClientSession(c, clientEp, clientRingVmo, bufVmo, bufPages, bufRights)
+            }
+            c = c + 1
+        }
+        let _ = SipAbi.VmoUnmap(0UL, waitVmo, WaitArrayVaddr, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(waitVmo, 1UL)
+        let _ = SipAbi.VmoUnmap(0UL, ramDiskVmo, RamDiskVaddr, 0UL, effBytes)
+        let _ = SipAbi.CapRevoke(ramDiskVmo, 1UL)
+        let _ = SipAbi.VmoUnmap(0UL, ctrlRingVmo, ctrlRingVaddr, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(ctrlRingVmo, 1UL)
+    }
+
+    /// Dispatches one BLK.NVME request against the persistent RAM-disk backing VMO.
+    /// @param nsBlocks Total 512-byte sectors in the RAM-disk volume.
+    /// @param serialWord 8-byte serial identifier reported by BlkOpQueryGeometry.
+    /// @param sessionSlot Zero-based client session slot (0..14).
+    /// @param ep Client session channel endpoint handle.
+    /// @param opCode Block-I/O operation code.
+    /// @param arg0 First request argument word.
+    /// @param arg1 Second request argument word.
+    /// @param arg2 Third request argument word.
+    /// @param arg3 Fourth request argument word.
+    /// @param bufVmo Flat 120-entry table of registered client buffer VMO handles.
+    /// @param bufPages Flat 120-entry table of registered client buffer page counts.
+    /// @param bufRights Flat 120-entry table of client buffer DMA direction rights.
+    /// @param outR0 Receives response Res0.
+    /// @param outR1 Receives response Res1.
+    /// @param outR2 Receives response Res2.
+    /// @param outR3 Receives response Res3.
+    /// @returns Signed RPC status code.
+    private func HandleRamDiskClientRequest(
+        nsBlocks uint64,
+        serialWord uint64,
+        sessionSlot int32,
+        ep uint64,
+        opCode uint32,
+        arg0 uint64,
+        arg1 uint64,
+        arg2 uint64,
+        arg3 uint64,
+        bufVmo[]uint64,
+        bufPages[]uint64,
+        bufRights[]uint64,
+        out outR0 uint64,
+        out outR1 uint64,
+        out outR2 uint64,
+        out outR3 uint64
+    ) int32 {
+        outR0 = 0UL
+        outR1 = 0UL
+        outR2 = 0UL
+        outR3 = 0UL
+
+        if opCode == SipServiceProtocol.BlkOpQueryGeometry {
+            outR0 = nsBlocks
+            outR1 = 512UL
+            outR2 = MaxPagesPerBuffer
+            outR3 = serialWord
+            return SipServiceProtocol.RpcOk
+        }
+
+        if opCode == SipServiceProtocol.BlkOpRegisterBuffer {
+            var vmoHandle uint64 = 0UL
+            if !SipServiceProtocol.RecvHandleBlocking(ep, out vmoHandle) {
+                return SipServiceProtocol.RpcErrInvalid
+            }
+            let pageCount = (arg0 + 4095UL) >> 12
+            let dmaRights = if arg1 == 0UL {
+                SipAbi.DmaReadWrite
+            } else {
+                arg1
+            }
+            if pageCount == 0UL || pageCount > MaxPagesPerBuffer || (dmaRights & 3UL) == 0UL {
+                let _ = SipAbi.CapRevoke(vmoHandle, 1UL)
+                return SipServiceProtocol.RpcErrInvalid
+            }
+
+            let baseSlot = sessionSlot * MaxBufsPerClient
+            var freeIdx int32 = -1
+            var b int32 = 0
+            while b < MaxBufsPerClient {
+                if bufVmo[baseSlot + b] == 0UL {
+                    freeIdx = b
+                    break
+                }
+                b = b + 1
+            }
+            if freeIdx < 0 {
+                let _ = SipAbi.CapRevoke(vmoHandle, 1UL)
+                return SipServiceProtocol.RpcErrNoSpace
+            }
+
+            let flat = baseSlot + freeIdx
+            let vaddr = RamClientBufBase + (uint64(flat) * 0x100000UL)
+            let mapProt = if (dmaRights & SipAbi.DmaWrite) != 0UL {
+                SipAbi.ProtReadWrite
+            } else {
+                SipAbi.ProtRead
+            }
+            var mapped uint64 = 0UL
+            if SipAbi.VmoMap(0UL, vmoHandle, vaddr, 0UL, pageCount * 4096UL, mapProt, out mapped) != 0L {
+                let _ = SipAbi.CapRevoke(vmoHandle, 1UL)
+                return SipServiceProtocol.RpcErrDenied
+            }
+
+            bufVmo[flat] = vmoHandle
+            bufPages[flat] = pageCount
+            bufRights[flat] = dmaRights
+            outR0 = uint64(freeIdx)
+            outR1 = vaddr
+            return SipServiceProtocol.RpcOk
+        }
+
+        if opCode == SipServiceProtocol.BlkOpUnregisterBuffer {
+            if arg0 >= uint64(MaxBufsPerClient) {
+                return SipServiceProtocol.RpcErrInvalid
+            }
+            let flat = (sessionSlot * MaxBufsPerClient) + int32(arg0)
+            if bufVmo[flat] == 0UL {
+                return SipServiceProtocol.RpcErrNotFound
+            }
+            let vaddr = RamClientBufBase + (uint64(flat) * 0x100000UL)
+            let _ = SipAbi.VmoUnmap(0UL, bufVmo[flat], vaddr, 0UL, bufPages[flat] * 4096UL)
+            let _ = SipAbi.CapRevoke(bufVmo[flat], 1UL)
+            bufVmo[flat] = 0UL
+            bufPages[flat] = 0UL
+            bufRights[flat] = 0UL
+            return SipServiceProtocol.RpcOk
+        }
+
+        if opCode == SipServiceProtocol.BlkOpReadBlocks || opCode == SipServiceProtocol.BlkOpWriteBlocks {
+            let maxSectorsPerRpc = MaxPagesPerBuffer * 8UL
+            if arg0 >= uint64(MaxBufsPerClient) || arg3 == 0UL || arg3 > maxSectorsPerRpc || arg2 + arg3 > nsBlocks {
+                return SipServiceProtocol.RpcErrInvalid
+            }
+            let flat = (sessionSlot * MaxBufsPerClient) + int32(arg0)
+            if bufVmo[flat] == 0UL {
+                return SipServiceProtocol.RpcErrNotFound
+            }
+            let pagesNeeded = (arg3 + 7UL) >> 3
+            if arg1 + pagesNeeded > bufPages[flat] {
+                return SipServiceProtocol.RpcErrInvalid
+            }
+            let byteCount = arg3 * 512UL
+            let diskAddr = RamDiskVaddr + (arg2 * 512UL)
+            let bufAddr = RamClientBufBase + (uint64(flat) * 0x100000UL) + (arg1 * 4096UL)
+            if opCode == SipServiceProtocol.BlkOpReadBlocks {
+                if (bufRights[flat] & SipAbi.DmaWrite) == 0UL {
+                    return SipServiceProtocol.RpcErrDenied
+                }
+                SipAbi.MemCopy(bufAddr, diskAddr, byteCount)
+            } else {
+                if (bufRights[flat] & SipAbi.DmaRead) == 0UL {
+                    return SipServiceProtocol.RpcErrDenied
+                }
+                SipAbi.MemCopy(diskAddr, bufAddr, byteCount)
+            }
+            outR0 = arg3
+            return SipServiceProtocol.RpcOk
+        }
+
+        if opCode == SipServiceProtocol.BlkOpFlush {
+            SipAbi.MemoryFence()
+            return SipServiceProtocol.RpcOk
+        }
+
+        if opCode == SipServiceProtocol.BlkOpInjectCrashForTest && arg0 == SipServiceProtocol.CrashInjectMagic {
+            let _ = SipAbi.ReadU64(0x0000000000000FE0UL)
+        }
+
+        return SipServiceProtocol.RpcErrInvalid
+    }
+
+    /// Unmaps all registered client buffer VMOs and closes ring and endpoint handles for one closed RAM-disk client session.
+    /// @param sessionSlot Zero-based client session slot (0..14).
+    /// @param clientEp Active client endpoint table.
+    /// @param clientRingVmo Active client session ring VMO grant table.
+    /// @param bufVmo Flat 120-entry registered client buffer VMO handle table.
+    /// @param bufPages Flat 120-entry registered client buffer page count table.
+    /// @param bufRights Flat 120-entry registered client buffer DMA rights table.
+    private func CloseRamDiskClientSession(
+        sessionSlot int32,
+        clientEp[]uint64,
+        clientRingVmo[]uint64,
+        bufVmo[]uint64,
+        bufPages[]uint64,
+        bufRights[]uint64
+    ) void {
+        let baseSlot = sessionSlot * MaxBufsPerClient
+        var b int32 = 0
+        while b < MaxBufsPerClient {
+            let flat = baseSlot + b
+            if bufVmo[flat] != 0UL {
+                let vaddr = RamClientBufBase + (uint64(flat) * 0x100000UL)
+                let _ = SipAbi.VmoUnmap(0UL, bufVmo[flat], vaddr, 0UL, bufPages[flat] * 4096UL)
+                let _ = SipAbi.CapRevoke(bufVmo[flat], 1UL)
+                bufVmo[flat] = 0UL
+                bufPages[flat] = 0UL
+                bufRights[flat] = 0UL
+            }
+            b = b + 1
+        }
+
+        let ringAddr = ClientRingBase + (uint64(sessionSlot) * 4096UL)
+        if clientRingVmo[sessionSlot] != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, clientRingVmo[sessionSlot], ringAddr, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(clientRingVmo[sessionSlot], 1UL)
+            clientRingVmo[sessionSlot] = 0UL
+        }
+        if clientEp[sessionSlot] != 0UL {
+            let _ = SipAbi.CapRevoke(clientEp[sessionSlot], 0UL)
+            clientEp[sessionSlot] = 0UL
         }
     }
 }

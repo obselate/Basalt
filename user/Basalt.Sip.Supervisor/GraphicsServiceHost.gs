@@ -85,8 +85,8 @@ public shared class GraphicsServiceHost {
     /// Packed linear VRAM BAR index (bits 63..56) and byte size (bits 55..0) of the vendor PCIe GPU.
     private var _vendorGpuVramBar uint64 = 0UL
 
-    /// Physical base address of BAR 0 on the discovered vendor PCIe GPU.
-    private var _vendorGpuBar0Phys uint64 = 0UL
+    /// Physical base address of the linear VRAM BAR on the discovered vendor PCIe GPU.
+    private var _vendorGpuVramPhys uint64 = 0UL
 
     /// Physical base address of the UEFI GOP framebuffer from BasaltBootInfo.
     private var _gopPhysBase uint64 = 0UL
@@ -166,7 +166,7 @@ public shared class GraphicsServiceHost {
         _vendorGpuMsixVectors = 0UL
         _vendorGpuMmioBar = 0UL
         _vendorGpuVramBar = 0UL
-        _vendorGpuBar0Phys = 0UL
+        _vendorGpuVramPhys = 0UL
         _gopPhysBase = 0UL
         LastStartError = 0UL
 
@@ -436,7 +436,7 @@ public shared class GraphicsServiceHost {
         SipAbi.WriteU64(GpuCtrlRingBase + 0x40UL, _vendorGpuIds | (_vendorGpuMsixVectors << 32))
         SipAbi.WriteU64(GpuCtrlRingBase + 0x48UL, _vendorGpuMmioBar)
         SipAbi.WriteU64(GpuCtrlRingBase + 0x50UL, _vendorGpuVramBar)
-        SipAbi.WriteU64(GpuCtrlRingBase + 0x58UL, _vendorGpuBar0Phys)
+        SipAbi.WriteU64(GpuCtrlRingBase + 0x58UL, _vendorGpuVramPhys)
         SipAbi.WriteU64(GpuCtrlRingBase + 0x60UL, _gopPhysBase)
         SipAbi.MemoryFence()
 
@@ -698,11 +698,13 @@ public shared class GraphicsServiceHost {
                 let bar2 = SipAbi.ReadU64(entry + 0x38UL)
                 let bar5 = SipAbi.ReadU64(entry + 0x50UL)
                 let bar0Phys = SipAbi.ReadU64(entry + 0x70UL)
+                let secondaryBarPhys = SipAbi.ReadU64(entry + 0x78UL)
 
                 var mmioIdx uint64 = 2UL
                 var mmioSize uint64 = bar2
                 var vramIdx uint64 = 0UL
                 var vramSize uint64 = bar0
+                var vramPhys uint64 = bar0Phys
 
                 if vendorId == VulkanCapsuleProtocol.PciVendorAmd {
                     if bar5 >= 0x4000UL && bar2 < 0x4000UL {
@@ -714,11 +716,21 @@ public shared class GraphicsServiceHost {
                     mmioSize = bar0
                     vramIdx = 2UL
                     vramSize = bar2
+                    vramPhys = if secondaryBarPhys != 0UL {
+                        secondaryBarPhys
+                    } else {
+                        bar0Phys
+                    }
                 } else if vendorId == VulkanCapsuleProtocol.PciVendorNvidia {
                     mmioIdx = 0UL
                     mmioSize = bar0
                     vramIdx = 1UL
                     vramSize = bar1
+                    vramPhys = if secondaryBarPhys != 0UL {
+                        secondaryBarPhys
+                    } else {
+                        bar0Phys
+                    }
                 }
 
                 if rootCap != 0UL && mmioSize >= 0x4000UL && vramSize >= 0x400000UL {
@@ -727,7 +739,7 @@ public shared class GraphicsServiceHost {
                     _vendorGpuMsixVectors = msixCount
                     _vendorGpuMmioBar = (mmioIdx << 56) | (mmioSize & 0x00FFFFFFFFFFFFFFUL)
                     _vendorGpuVramBar = (vramIdx << 56) | (vramSize & 0x00FFFFFFFFFFFFFFUL)
-                    _vendorGpuBar0Phys = bar0Phys
+                    _vendorGpuVramPhys = vramPhys
                     return true
                 }
             }
