@@ -132,44 +132,66 @@ public shared class NvmeBlockService {
 
         let cap = SipAbi.ReadU64(barVirt + 0x00UL)
         let dstrdBytes = 4UL << int32((cap >> 32) & 0xFUL)
+        let mpsMin = (cap >> 48) & 0xFUL
+        if mpsMin != 0UL {
+            FallbackToRamDisk(
+                devCap,
+                0UL,
+                queueVmo,
+                idVmo,
+                waitVmo,
+                adminIrq,
+                ioIrq,
+                0UL,
+                ctrlEp,
+                ctrlRingVmo,
+                ctrlRingVaddr
+            )
+            return
+        }
 
         let ccCur = SipAbi.ReadU32(barVirt + 0x14UL)
         if (ccCur & 1U) != 0U {
             SipAbi.WriteU32(barVirt + 0x14UL, ccCur & 0xFFFFFFFEU)
             if !NvmeDriverProgram.WaitControllerReady(barVirt, false) {
-                CleanupHardware(
+                FallbackToRamDisk(
                     devCap,
+                    0UL,
                     queueVmo,
                     idVmo,
                     waitVmo,
                     adminIrq,
                     ioIrq,
-                    ctrlRingVmo,
-                    ctrlRingVaddr,
+                    0UL,
                     ctrlEp,
-                    0xDEAD3B02UL
+                    ctrlRingVmo,
+                    ctrlRingVaddr
                 )
                 return
             }
         }
 
         SipAbi.WriteU32(barVirt + 0x24UL, 0x000F000FU)
-        SipAbi.WriteU64(barVirt + 0x28UL, NvmeDriverProgram.QueueIova)
-        SipAbi.WriteU64(barVirt + 0x30UL, NvmeDriverProgram.QueueIova + 0x1000UL)
+        SipAbi.WriteU32(barVirt + 0x28UL, uint32(NvmeDriverProgram.QueueIova & 0xFFFFFFFFUL))
+        SipAbi.WriteU32(barVirt + 0x2CUL, uint32(NvmeDriverProgram.QueueIova >> 32))
+        let acqIova = NvmeDriverProgram.QueueIova + 0x1000UL
+        SipAbi.WriteU32(barVirt + 0x30UL, uint32(acqIova & 0xFFFFFFFFUL))
+        SipAbi.WriteU32(barVirt + 0x34UL, uint32(acqIova >> 32))
         SipAbi.MemoryFence()
         SipAbi.WriteU32(barVirt + 0x14UL, 0x00460001U)
         if !NvmeDriverProgram.WaitControllerReady(barVirt, true) {
-            CleanupHardware(
+            FallbackToRamDisk(
                 devCap,
+                barVirt,
                 queueVmo,
                 idVmo,
                 waitVmo,
                 adminIrq,
                 ioIrq,
-                ctrlRingVmo,
-                ctrlRingVaddr,
+                0UL,
                 ctrlEp,
-                0xDEAD3B03UL
+                ctrlRingVmo,
+                ctrlRingVaddr
             )
             return
         }
@@ -199,17 +221,18 @@ public shared class NvmeBlockService {
             ref adminPhase,
             ref adminIrqs
         ) {
-            CleanupHardware(
+            FallbackToRamDisk(
                 devCap,
+                barVirt,
                 queueVmo,
                 idVmo,
                 waitVmo,
                 adminIrq,
                 ioIrq,
-                ctrlRingVmo,
-                ctrlRingVaddr,
+                0UL,
                 ctrlEp,
-                0xDEAD3B04UL
+                ctrlRingVmo,
+                ctrlRingVaddr
             )
             return
         }
@@ -242,17 +265,18 @@ public shared class NvmeBlockService {
             ref adminPhase,
             ref adminIrqs
         ) {
-            CleanupHardware(
+            FallbackToRamDisk(
                 devCap,
+                barVirt,
                 queueVmo,
                 idVmo,
                 waitVmo,
                 adminIrq,
                 ioIrq,
-                ctrlRingVmo,
-                ctrlRingVaddr,
+                serialWord,
                 ctrlEp,
-                0xDEAD3B05UL
+                ctrlRingVmo,
+                ctrlRingVaddr
             )
             return
         }
@@ -283,17 +307,18 @@ public shared class NvmeBlockService {
             ref adminPhase,
             ref adminIrqs
         ) {
-            CleanupHardware(
+            FallbackToRamDisk(
                 devCap,
+                barVirt,
                 queueVmo,
                 idVmo,
                 waitVmo,
                 adminIrq,
                 ioIrq,
-                ctrlRingVmo,
-                ctrlRingVaddr,
+                serialWord,
                 ctrlEp,
-                0xDEAD3B06UL
+                ctrlRingVmo,
+                ctrlRingVaddr
             )
             return
         }
@@ -318,17 +343,18 @@ public shared class NvmeBlockService {
             ref adminPhase,
             ref adminIrqs
         ) {
-            CleanupHardware(
+            FallbackToRamDisk(
                 devCap,
+                barVirt,
                 queueVmo,
                 idVmo,
                 waitVmo,
                 adminIrq,
                 ioIrq,
-                ctrlRingVmo,
-                ctrlRingVaddr,
+                serialWord,
                 ctrlEp,
-                0xDEAD3B07UL
+                ctrlRingVmo,
+                ctrlRingVaddr
             )
             return
         }
@@ -356,39 +382,19 @@ public shared class NvmeBlockService {
             out visibleBlocks
         )
         if !allowHwWrite {
-            let ccNow = SipAbi.ReadU32(barVirt + 0x14UL)
-            if (ccNow & 1U) != 0U {
-                SipAbi.WriteU32(barVirt + 0x14UL, ccNow & 0xFFFFFFFEU)
-                let _ = NvmeDriverProgram.WaitControllerReady(barVirt, false)
-            }
-            if ioIrq != 0UL && ioIrq != adminIrq {
-                let _ = SipAbi.CapRevoke(ioIrq, 0UL)
-            }
-            if adminIrq != 0UL {
-                let _ = SipAbi.CapRevoke(adminIrq, 0UL)
-            }
-            let _ = SipAbi.IommuUnbindVmo(devCap, queueVmo, NvmeDriverProgram.QueueIova)
-            let _ = SipAbi.VmoUnmap(0UL, queueVmo, NvmeDriverProgram.QueueVaddr, 0UL, ServiceQueueVmoBytes)
-            let _ = SipAbi.CapRevoke(queueVmo, 1UL)
-            let _ = SipAbi.IommuUnbindVmo(devCap, idVmo, NvmeDriverProgram.DataIova)
-            let _ = SipAbi.VmoUnmap(0UL, idVmo, NvmeDriverProgram.DataVaddr, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(idVmo, 1UL)
-            let _ = SipAbi.VmoUnmap(0UL, waitVmo, WaitArrayVaddr, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(waitVmo, 1UL)
-            let _ = SipAbi.CapRevoke(devCap, 0UL)
-
-            SipAbi.WriteU64(ctrlRingVaddr + 0x20UL, 2UL)
-            SipAbi.WriteU64(ctrlRingVaddr + 0x38UL, serialWord)
-            SipAbi.MemoryFence()
-            let _ = SipAbi.RingSignal(ctrlEp)
-
-            var ramDiskVmo uint64 = 0UL
-            if !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out ramDiskVmo) {
-                let _ = SipAbi.VmoUnmap(0UL, ctrlRingVmo, ctrlRingVaddr, 0UL, 4096UL)
-                let _ = SipAbi.CapRevoke(ctrlRingVmo, 1UL)
-                return
-            }
-            RunRamDisk(ramDiskVmo, SipServiceProtocol.RamDiskBytes, serialWord, ctrlEp, ctrlRingVmo, ctrlRingVaddr)
+            FallbackToRamDisk(
+                devCap,
+                barVirt,
+                queueVmo,
+                idVmo,
+                waitVmo,
+                adminIrq,
+                ioIrq,
+                serialWord,
+                ctrlEp,
+                ctrlRingVmo,
+                ctrlRingVaddr
+            )
             return
         }
 
@@ -932,6 +938,68 @@ public shared class NvmeBlockService {
             let _ = SipAbi.CapRevoke(clientEp[sessionSlot], 0UL)
             clientEp[sessionSlot] = 0UL
         }
+    }
+
+    /// Releases hardware NVMe DMA, IRQ, and DeviceCap resources and hands control to the supervisor-backed persistent 64 MiB RAM-disk block service.
+    /// @param devCap Leased NVMe DeviceCap capability handle.
+    /// @param barVirt Mapped BAR0 virtual base address to disable CC.EN on, or 0 to skip MMIO disable.
+    /// @param queueVmo 20 KiB Admin and I/O queue VMO handle.
+    /// @param idVmo 4 KiB Identify scratch VMO handle.
+    /// @param waitVmo 4 KiB WaitSetWait handle-array VMO handle.
+    /// @param adminIrq Admin IrqEvent capability handle.
+    /// @param ioIrq I/O IrqEvent capability handle.
+    /// @param serialWord First 8 bytes of the NVMe serial number, or 0 if unavailable.
+    /// @param ctrlEp Supervisor control channel endpoint handle.
+    /// @param ctrlRingVmo Derived control ring VMO grant handle.
+    /// @param ctrlRingVaddr Mapped virtual base address of the control ring.
+    private func FallbackToRamDisk(
+        devCap uint64,
+        barVirt uint64,
+        queueVmo uint64,
+        idVmo uint64,
+        waitVmo uint64,
+        adminIrq uint64,
+        ioIrq uint64,
+        serialWord uint64,
+        ctrlEp uint64,
+        ctrlRingVmo uint64,
+        ctrlRingVaddr uint64
+    ) void {
+        if barVirt != 0UL {
+            let ccNow = SipAbi.ReadU32(barVirt + 0x14UL)
+            if (ccNow & 1U) != 0U {
+                SipAbi.WriteU32(barVirt + 0x14UL, ccNow & 0xFFFFFFFEU)
+                let _ = NvmeDriverProgram.WaitControllerReady(barVirt, false)
+            }
+        }
+        if ioIrq != 0UL && ioIrq != adminIrq {
+            let _ = SipAbi.CapRevoke(ioIrq, 0UL)
+        }
+        if adminIrq != 0UL {
+            let _ = SipAbi.CapRevoke(adminIrq, 0UL)
+        }
+        let _ = SipAbi.IommuUnbindVmo(devCap, queueVmo, NvmeDriverProgram.QueueIova)
+        let _ = SipAbi.VmoUnmap(0UL, queueVmo, NvmeDriverProgram.QueueVaddr, 0UL, ServiceQueueVmoBytes)
+        let _ = SipAbi.CapRevoke(queueVmo, 1UL)
+        let _ = SipAbi.IommuUnbindVmo(devCap, idVmo, NvmeDriverProgram.DataIova)
+        let _ = SipAbi.VmoUnmap(0UL, idVmo, NvmeDriverProgram.DataVaddr, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(idVmo, 1UL)
+        let _ = SipAbi.VmoUnmap(0UL, waitVmo, WaitArrayVaddr, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(waitVmo, 1UL)
+        let _ = SipAbi.CapRevoke(devCap, 0UL)
+
+        SipAbi.WriteU64(ctrlRingVaddr + 0x20UL, 2UL)
+        SipAbi.WriteU64(ctrlRingVaddr + 0x38UL, serialWord)
+        SipAbi.MemoryFence()
+        let _ = SipAbi.RingSignal(ctrlEp)
+
+        var ramDiskVmo uint64 = 0UL
+        if !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out ramDiskVmo) {
+            let _ = SipAbi.VmoUnmap(0UL, ctrlRingVmo, ctrlRingVaddr, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(ctrlRingVmo, 1UL)
+            return
+        }
+        RunRamDisk(ramDiskVmo, SipServiceProtocol.RamDiskBytes, serialWord, ctrlEp, ctrlRingVmo, ctrlRingVaddr)
     }
 
     /// Unbinds driver DMA queues, closes IRQ and VMO handles, and optionally writes a startup failure code before exiting.

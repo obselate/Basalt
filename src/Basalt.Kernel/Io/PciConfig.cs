@@ -356,6 +356,28 @@ namespace Basalt.Kernel.Io
             UpdateCommandFlags(ecamFuncPhys, ref cmd, hasCachedCmd: false, enableMemory, enableBusMaster, disableIntx);
         }
 
+        /// <summary>Enables PCIe MSI-X with Function Mask asserted while disabling legacy MSI so hardware MSI-X Table SRAM accepts writes safely.</summary>
+        /// <param name="ecamFuncPhys">Physical ECAM base address of the PCIe function, or 0 for synthetic devices.</param>
+        /// <param name="msixCapOffset">Byte offset of the MSI-X capability structure.</param>
+        /// <param name="msiCapOffset">Optional byte offset of legacy MSI capability to keep disabled.</param>
+        internal static void ArmMsixFunctionMasked(ulong ecamFuncPhys, byte msixCapOffset, byte msiCapOffset)
+        {
+            if (ecamFuncPhys == 0)
+            {
+                return;
+            }
+            if (msiCapOffset >= 0x40)
+            {
+                ushort msiCtrl = KernelPlatform.ReadMmioU16(ecamFuncPhys + msiCapOffset + 2u);
+                KernelPlatform.WriteMmioU16(ecamFuncPhys + msiCapOffset + 2u, (ushort)(msiCtrl & ~0x0001));
+            }
+            if (msixCapOffset >= 0x40)
+            {
+                ushort ctrl = KernelPlatform.ReadMmioU16(ecamFuncPhys + msixCapOffset + 2u);
+                KernelPlatform.WriteMmioU16(ecamFuncPhys + msixCapOffset + 2u, (ushort)((ctrl | 0x8000u) | 0x4000u));
+            }
+        }
+
         /// <summary>Enables or disables PCIe MSI-X delivery in the endpoint's MSI-X capability register.</summary>
         /// <param name="ecamFuncPhys">Physical ECAM base address of the PCIe function, or 0 for synthetic devices.</param>
         /// <param name="msixCapOffset">Byte offset of the MSI-X capability structure.</param>

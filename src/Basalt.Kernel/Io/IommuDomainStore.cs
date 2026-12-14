@@ -851,12 +851,32 @@ namespace Basalt.Kernel.Io
             return true;
         }
 
+        /// <summary>Resolves the hardware SLPT root physical address for a VT-d unit from a 4-level software SLPT root.</summary>
+        /// <param name="fourLevelRootPhys">4 KiB physical address of the 4-level software SLPT PML4 root.</param>
+        /// <param name="unitAgaw">Target unit AW encoding (1 for 3-level 39-bit PDPT root, 2 for 4-level 48-bit PML4 root).</param>
+        /// <returns>4 KiB physical root address matching <paramref name="unitAgaw"/>, or 0 if unmapped.</returns>
+        internal static ulong ResolveVtdUnitSlptRoot(ulong fourLevelRootPhys, byte unitAgaw)
+        {
+            if (fourLevelRootPhys == 0UL)
+            {
+                return 0UL;
+            }
+            ulong alignedRoot = fourLevelRootPhys & PageTables.AddrMask;
+            if (unitAgaw == 1)
+            {
+                ulong pml4e0 = *(ulong*)KernelPlatform.PhysToVirt(alignedRoot);
+                return (pml4e0 & 1UL) != 0UL ? (pml4e0 & PageTables.AddrMask) : 0UL;
+            }
+            return alignedRoot;
+        }
+
         /// <summary>Activates the IOMMU capability layer with verified DMA and interrupt remapping parameters.</summary>
         /// <param name="kind">Active hardware backend kind (Intel VT-d or AMD-Vi).</param>
         /// <param name="slptLevels">Number of SLPT page-table levels (3 for 39-bit, 4 for 48-bit).</param>
         /// <param name="agawCode">VT-d Context Entry AW code (1 or 2).</param>
         /// <param name="coherent">True when hardware IOMMU page walks snoop CPU caches.</param>
-        internal static void ActivateHardware(IommuBackendKind kind, int slptLevels, byte agawCode, bool coherent)
+        /// <param name="maxIovaOverride">Optional exclusive maximum IOVA ceiling when heterogeneous units mix 3-level and 4-level widths, or 0 for default.</param>
+        internal static void ActivateHardware(IommuBackendKind kind, int slptLevels, byte agawCode, bool coherent, ulong maxIovaOverride = 0UL)
         {
             BackendKind = (kind == IommuBackendKind.IntelVtd || kind == IommuBackendKind.AmdVi)
                 ? kind
@@ -865,7 +885,9 @@ namespace Basalt.Kernel.Io
             IsPageWalkCoherent = coherent;
             SlptLevels = slptLevels == 3 ? 3 : 4;
             AgawCode = agawCode;
-            MaxIovaAddress = SlptLevels == 3 ? (1UL << 39) : (1UL << 48);
+            MaxIovaAddress = maxIovaOverride != 0UL
+                ? maxIovaOverride
+                : (SlptLevels == 3 ? (1UL << 39) : (1UL << 48));
         }
 
         /// <summary>Registers a discovered PCIe endpoint descriptor and returns its one-based device identifier.</summary>
@@ -1826,6 +1848,12 @@ namespace Basalt.Kernel.Io
             ev->SignalPending = 0;
             ev->InterruptCount = 0;
             ev->CpuVector = cpuVec;
+
+            if (!useLegacyMsi && (dev->CachedCommandState & 0x30) != 0x30)
+            {
+                PciConfig.ArmMsixFunctionMasked(dev->EcamPhys, dev->MsixCapOffset, dev->MsiCapOffset);
+                dev->CachedCommandState = (byte)(dev->CachedCommandState & 0xCF);
+            }
 
             if (!KernelPlatform.IommuProgramIrteAndMsix(dev->UnitIndex, irteIdx, dev->Bdf, cpuVec, msixEntryPhys, enable: true))
             {

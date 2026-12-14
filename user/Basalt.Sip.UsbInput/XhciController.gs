@@ -178,8 +178,14 @@ public shared class XhciController {
     /// Maps BAR 0, releases BIOS USB legacy ownership, binds IOMMU DMA and IRQ vector 0, resets xHCI, and enumerates attached USB Boot Keyboard and Mouse devices.
     /// @param devCap Derived DeviceCap lease for the PCIe xHCI controller.
     /// @param tscHz Calibrated CPU TSC frequency in Hz from Supervisor, or 0 for 2 GHz default.
+    /// @param bar0Bytes Page-rounded byte length of PCIe BAR 0 from BasaltBootInfo, or 0 for 64 KiB default.
     /// @returns True when the xHCI controller initialized and entered running state cleanly.
-    public func Initialize(devCap uint64, tscHz uint64) bool {
+    public func Initialize(devCap uint64, tscHz uint64, bar0Bytes uint64) bool {
+        let effBar0 = if bar0Bytes >= 0x2000UL {
+            bar0Bytes
+        } else {
+            0x10000UL
+        }
         _devCap = devCap
         _tscPerMs = if tscHz >= 1000000UL {
             tscHz / 1000UL
@@ -254,13 +260,22 @@ public shared class XhciController {
         SipAbi.MemZero(DmaVirtBase, DmaVmoBytes)
         SipAbi.MemoryFence()
 
-        let capLen = uint64(SipAbi.ReadU8(Bar0VirtBase + 0x00UL))
+        let capWord0 = SipAbi.ReadU32(Bar0VirtBase + 0x00UL)
+        let capLen = uint64(capWord0 & 0xFFU)
         let hcs1 = SipAbi.ReadU32(Bar0VirtBase + 0x04UL)
         let hcs2 = SipAbi.ReadU32(Bar0VirtBase + 0x08UL)
         let hcc1 = SipAbi.ReadU32(Bar0VirtBase + 0x10UL)
         let dbOff = uint64(SipAbi.ReadU32(Bar0VirtBase + 0x14UL) & 0xFFFFFFFCU)
         let rtsOff = uint64(SipAbi.ReadU32(Bar0VirtBase + 0x18UL) & 0xFFFFFFE0U)
-        if capLen < 0x20UL || capLen > 0x200UL || dbOff == 0UL || rtsOff == 0UL {
+        if capWord0 == 0xFFFFFFFFU ||
+            capWord0 == 0U ||
+            hcs1 == 0xFFFFFFFFU ||
+            capLen < 0x20UL ||
+            capLen > 0x100UL ||
+            dbOff < capLen ||
+            (dbOff + 0x400UL) > effBar0 ||
+            rtsOff < capLen ||
+            (rtsOff + 0x40UL) > effBar0 {
             LastInitError = 0xDEAD6007UL
             return false
         }
@@ -280,7 +295,7 @@ public shared class XhciController {
             return false
         }
 
-        ReleaseBiosOwnership(hcc1)
+        ReleaseBiosOwnership(hcc1, effBar0)
 
         let cmdNow = SipAbi.ReadU32(_opBase + 0x00UL)
         SipAbi.WriteU32(_opBase + 0x00UL, cmdNow & 0xFFFFFFFEU)
@@ -368,15 +383,19 @@ public shared class XhciController {
 
     /// Walks the xHCI Extended Capabilities list in BAR 0 and performs the USBLEGSUP (ID 1) OS ownership semaphore handoff and SMI disable.
     /// @param hcc1 Value of the xHCI HCCPARAMS1 capability register.
-    private func ReleaseBiosOwnership(hcc1 uint32) void {
+    /// @param bar0Bytes Mapped byte length of PCIe BAR 0 for bounds verification.
+    private func ReleaseBiosOwnership(hcc1 uint32, bar0Bytes uint64) void {
         let xecpDwords = (hcc1 >> 16) & 0xFFFFU
         if xecpDwords == 0U {
             return
         }
         var capOff = uint64(xecpDwords) * 4UL
         var hops uint32 = 0U
-        while hops < 64U && capOff >= 0x20UL && capOff < 0x8000UL {
+        while hops < 64U && capOff >= 0x20UL && (capOff + 8UL) <= bar0Bytes {
             let capHdr = SipAbi.ReadU32(Bar0VirtBase + capOff)
+            if capHdr == 0xFFFFFFFFU {
+                return
+            }
             let capId = capHdr & 0xFFU
             if capId == 1U {
                 if (capHdr & (1U << 16)) != 0U {

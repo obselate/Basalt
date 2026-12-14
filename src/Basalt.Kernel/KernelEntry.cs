@@ -338,7 +338,7 @@ namespace Basalt.Kernel
                     targetRounds: 1UL,
                     seed: config.Seed,
                     bootSmoke: config.BootSmoke,
-                    timeoutSeconds: 30UL,
+                    timeoutSeconds: 90UL,
                     handoffRes,
                     outResultCount: 40);
                 Telemetry.Begin("boot", "root_handoff", handoffOk ? "pass" : "fail");

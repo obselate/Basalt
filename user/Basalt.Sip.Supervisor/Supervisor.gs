@@ -409,6 +409,8 @@ public shared class SupervisorProgram {
     /// @param seed Deterministic boot seed.
     /// @param resultVaddr Result VMO virtual base address.
     private func RunBootSelfCheck(bootInfoVaddr uint64, tscHz uint64, seed uint64, resultVaddr uint64) void {
+        SipAbi.WriteU64(resultVaddr + 0x68UL, 0xB0070100UL)
+        SipAbi.MemoryFence()
         let verifiedImages = VerifyBootImageInventory(bootInfoVaddr)
         if verifiedImages < 16UL {
             SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1100UL)
@@ -590,6 +592,8 @@ public shared class SupervisorProgram {
             return
         }
 
+        SipAbi.WriteU64(resultVaddr + 0x68UL, 0xB0070200UL)
+        SipAbi.MemoryFence()
         var gopOk uint64 = 0UL
         var gpuOk uint64 = 0UL
         var diagOk uint64 = 0UL
@@ -632,6 +636,7 @@ public shared class SupervisorProgram {
         if !ServiceBus.BootAndVerifyServices(
             bootInfoVaddr,
             seed,
+            resultVaddr,
             out svcBusOk,
             out fsPersistedOk,
             out shellPipesOk,
@@ -1300,10 +1305,19 @@ public shared class SupervisorProgram {
                 let rootCap = SipAbi.ReadU64(entry + 0x00UL)
                 let vendorId = SipAbi.ReadU16(entry + 0x0CUL)
                 let msixCount = uint64(SipAbi.ReadU16(entry + 0x14UL))
+                let tableBir = SipAbi.ReadU8(entry + 0x16UL)
+                let pbaBir = SipAbi.ReadU8(entry + 0x17UL)
                 let bar0 = SipAbi.ReadU64(entry + 0x28UL)
+                let tableExclOff = uint64(SipAbi.ReadU32(entry + 0x58UL))
                 let msixExclPages = uint64(SipAbi.ReadU32(entry + 0x5CUL))
-                let msixOk = (msixCount >= 2UL && msixExclPages >= 1UL) || msixCount == 0UL
-                if rootCap != 0UL && vendorId != 0U && bar0 >= 0x4000UL && msixOk {
+                let pbaExclOff = uint64(SipAbi.ReadU32(entry + 0x60UL))
+                let pbaExclPages = uint64(SipAbi.ReadU32(entry + 0x64UL))
+                let bar0RegOverlap = (
+                    msixCount > 0UL && tableBir == 0U && msixExclPages > 0UL && tableExclOff < 0x2000UL
+                ) ||
+                    (msixCount > 0UL && pbaBir == 0U && pbaExclPages > 0UL && pbaExclOff < 0x2000UL)
+                let msixOk = ((msixCount >= 1UL && msixExclPages >= 1UL) || msixCount == 0UL) && !bar0RegOverlap
+                if rootCap != 0UL && vendorId != 0U && bar0 >= 0x2000UL && msixOk {
                     outRootDevCap = rootCap
                     outBar0Size = bar0
                     outMsixVectors = if msixCount == 0UL {
