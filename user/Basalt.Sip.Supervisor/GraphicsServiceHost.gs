@@ -1,0 +1,701 @@
+package Basalt.Sip.Supervisor
+
+import Basalt.Sip.Common
+
+/// Supervises the Ring-3 GPU driver capsule (GPUDRV.EXE) and G# desktop compositor (COMP.EXE), handling brokering, fault respawns, and shutdown.
+public shared class GraphicsServiceHost {
+    /// Relocated virtual base address for supervised GPUDRV.EXE.
+    private const GpuRelocatedBase uint64 = 0x00000003C0000000UL
+
+    /// Relocated virtual base address for supervised COMP.EXE.
+    private const CompRelocatedBase uint64 = 0x0000000400000000UL
+
+    /// Virtual base address for the 4 KiB GPUDRV.EXE control session ring.
+    private const GpuCtrlRingBase uint64 = 0x0000008020090000UL
+
+    /// Virtual base address for the 4 KiB COMP.EXE control session ring.
+    private const CompCtrlRingBase uint64 = 0x00000080200A0000UL
+
+    /// Virtual base address for the 4 KiB COMP.EXE SUP.DIR directory ring.
+    public const CompDirRingBase uint64 = 0x00000080200B0000UL
+
+    /// Supervisor-side directory endpoint serving COMP.EXE.
+    public var CompDirSupEp uint64 = 0UL
+
+    /// Launch correlation tag for the active GPUDRV.EXE instance.
+    public var GpuLaunchTag uint64 = 0UL
+
+    /// Launch correlation tag for the active COMP.EXE instance.
+    public var CompLaunchTag uint64 = 0UL
+
+    /// Cumulative supervisor restart count for GPUDRV.EXE.
+    public var GpuRestartCount uint32 = 0U
+
+    /// Cumulative brokered session count accepted by GPUDRV.EXE.
+    public var GpuSessions uint32 = 0U
+
+    /// Cumulative brokered session count accepted by COMP.EXE.
+    public var CompSessions uint32 = 0U
+
+    /// Non-zero when GPUDRV.EXE is online and healthy.
+    public var GpuHealthy uint32 = 0U
+
+    /// Non-zero when COMP.EXE is online and healthy.
+    public var CompHealthy uint32 = 0U
+
+    /// Root GOP framebuffer VMO handle from BasaltBootInfo, or 0 if unavailable.
+    public var GopVmoHandle uint64 = 0UL
+
+    /// Page-rounded byte length of the UEFI GOP framebuffer VMO.
+    public var GopByteLen uint64 = 0UL
+
+    /// Visible GOP horizontal resolution in pixels.
+    public var GopWidth uint32 = 0U
+
+    /// Visible GOP vertical resolution in pixels.
+    public var GopHeight uint32 = 0U
+
+    /// GOP scanline stride in 32-bit pixels.
+    public var GopStride uint32 = 0U
+
+    /// UEFI GOP pixel format (0=RGBX, 1=BGRX).
+    public var GopFormat uint32 = 0U
+
+    /// Root DeviceCap handle for PCIe virtio-gpu-pci, or 0 when running GOP-only fallback.
+    private var _gpuRootDevCap uint64 = 0UL
+
+    /// BAR 4 byte length of PCIe virtio-gpu-pci.
+    private var _gpuBar4Size uint64 = 0UL
+
+    /// MSI-X vector count of PCIe virtio-gpu-pci.
+    private var _gpuMsixVectors uint64 = 0UL
+
+    /// Staged read-only image VMO handle for GPUDRV.EXE.
+    private var _gpuImgVmo uint64 = 0UL
+
+    /// Exact byte length of GPUDRV.EXE.
+    private var _gpuImgBytes uint64 = 0UL
+
+    /// Supervisor fault channel endpoint shared with ServiceBus.
+    private var _faultEp uint64 = 0UL
+
+    /// Virtual base address of the ServiceBus tracked section-VMO table.
+    private var _trackedHandlesBase uint64 = 0UL
+
+    /// Live task handle for GPUDRV.EXE.
+    private var _gpuTask uint64 = 0UL
+
+    /// Live thread handle for GPUDRV.EXE.
+    private var _gpuThread uint64 = 0UL
+
+    /// Supervisor control endpoint connected to GPUDRV.EXE slot 0.
+    private var _gpuCtrlEp uint64 = 0UL
+
+    /// Bootstrap channel backing ring VMO for GPUDRV.EXE.
+    private var _gpuBootRingVmo uint64 = 0UL
+
+    /// Supervisor-owned 4 KiB control session ring VMO for GPUDRV.EXE.
+    private var _gpuCtrlRingVmo uint64 = 0UL
+
+    /// Count of tracked PE section VMOs for GPUDRV.EXE at +0x300.
+    private var _gpuTrackedCount uint64 = 0UL
+
+    /// Live task handle for COMP.EXE.
+    private var _compTask uint64 = 0UL
+
+    /// Live thread handle for COMP.EXE.
+    private var _compThread uint64 = 0UL
+
+    /// Supervisor control endpoint connected to COMP.EXE slot 0.
+    private var _compCtrlEp uint64 = 0UL
+
+    /// Bootstrap channel backing ring VMO for COMP.EXE.
+    private var _compBootRingVmo uint64 = 0UL
+
+    /// Supervisor-owned 4 KiB control session ring VMO for COMP.EXE.
+    private var _compCtrlRingVmo uint64 = 0UL
+
+    /// Supervisor-owned 4 KiB directory ring VMO serving COMP.EXE.
+    private var _compDirRingVmo uint64 = 0UL
+
+    /// Count of tracked PE section VMOs for COMP.EXE at +0x400.
+    private var _compTrackedCount uint64 = 0UL
+
+    /// Last startup failure diagnostic code recorded by StartGraphicsStack.
+    public var LastStartError uint64 = 0UL
+
+    /// Discovers virtio-gpu-pci and GOP handoff metadata, then boots GPUDRV.EXE and COMP.EXE.
+    /// @param bootInfoVaddr Mapped virtual base address of BasaltBootInfo v1.
+    /// @param faultEp Supervisor fault channel endpoint handle.
+    /// @param trackedHandlesBase Virtual base address of ServiceBus TrackedHandlesBase VMO.
+    /// @returns True when both GPUDRV.EXE and COMP.EXE initialized and opened their control rings.
+    public func StartGraphicsStack(bootInfoVaddr uint64, faultEp uint64, trackedHandlesBase uint64) bool {
+        _faultEp = faultEp
+        _trackedHandlesBase = trackedHandlesBase
+        GpuRestartCount = 0U
+        GpuSessions = 0U
+        CompSessions = 0U
+        GpuHealthy = 0U
+        CompHealthy = 0U
+        _gpuRootDevCap = 0UL
+        _gpuBar4Size = 0UL
+        _gpuMsixVectors = 0UL
+        LastStartError = 0UL
+
+        GopVmoHandle = SipAbi.ReadU64(bootInfoVaddr + 0x50UL)
+        GopByteLen = SipAbi.ReadU64(bootInfoVaddr + 0x60UL)
+        GopWidth = SipAbi.ReadU32(bootInfoVaddr + 0x68UL)
+        GopHeight = SipAbi.ReadU32(bootInfoVaddr + 0x6CUL)
+        GopStride = SipAbi.ReadU32(bootInfoVaddr + 0x70UL)
+        GopFormat = SipAbi.ReadU32(bootInfoVaddr + 0x74UL)
+
+        let _ = FindVirtioGpuBootDevice(bootInfoVaddr, out _gpuRootDevCap, out _gpuBar4Size, out _gpuMsixVectors)
+
+        var compImgVmo uint64 = 0UL
+        var compImgBytes uint64 = 0UL
+        var imgsOk bool = SupervisorProgram.FindBootImage(
+            bootInfoVaddr,
+            VulkanCapsuleProtocol.ImageTagGpuDrv,
+            out _gpuImgVmo,
+            out _gpuImgBytes
+        )
+        if imgsOk {
+            imgsOk = SupervisorProgram.FindBootImage(
+                bootInfoVaddr,
+                VulkanCapsuleProtocol.ImageTagComp,
+                out compImgVmo,
+                out compImgBytes
+            )
+        }
+        if !imgsOk {
+            LastStartError = 0xDEAD3C50UL
+            return false
+        }
+
+        if !StartGpuDriverService() {
+            if LastStartError == 0UL {
+                LastStartError = 0xDEAD3C51UL
+            }
+            ShutdownGraphicsStack()
+            return false
+        }
+        if !StartCompositorService(compImgVmo, compImgBytes) {
+            if LastStartError == 0UL {
+                LastStartError = 0xDEAD3C52UL
+            }
+            ShutdownGraphicsStack()
+            return false
+        }
+        return true
+    }
+
+    /// Respawns GPUDRV.EXE with a fresh Call 2 DeviceCap lease and GOP VMO grant after a supervised fault.
+    /// @returns True when GPUDRV.EXE recovered and signaled readiness.
+    public func RespawnGpuDriver() bool {
+        GpuHealthy = 0U
+        TeardownGpuResources()
+        GpuRestartCount = GpuRestartCount + 1U
+        return StartGpuDriverService()
+    }
+
+    /// Forwards a linearly transferred client endpoint and ring grant to GPUDRV.EXE (GPU.VK).
+    /// @param serverEp Server-side client channel endpoint handle.
+    /// @param serverRingGrant Derived 4 KiB client session ring VMO grant.
+    /// @param ctrlReqId Unique control RPC request identifier.
+    /// @returns RpcOk on success, or a negative RPC error code.
+    public func AcceptGpuClient(serverEp uint64, serverRingGrant uint64, ctrlReqId uint64) int32 {
+        if GpuHealthy == 0U || _gpuCtrlEp == 0UL {
+            let _ = SipAbi.CapRevoke(serverEp, 0UL)
+            let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_gpuCtrlEp, serverEp) {
+            let _ = SipAbi.CapRevoke(serverEp, 0UL)
+            let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_gpuCtrlEp, serverRingGrant) {
+            let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _gpuCtrlEp,
+            GpuCtrlRingBase,
+            SipServiceProtocol.CtrlOpAcceptClient,
+            0U,
+            ctrlReqId,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st == SipServiceProtocol.RpcOk {
+            GpuSessions = GpuSessions + 1U
+        }
+        return st
+    }
+
+    /// Forwards a linearly transferred client endpoint and ring grant to COMP.EXE (UI.COMP).
+    /// @param serverEp Server-side client channel endpoint handle.
+    /// @param serverRingGrant Derived 4 KiB client session ring VMO grant.
+    /// @param ctrlReqId Unique control RPC request identifier.
+    /// @returns RpcOk on success, or a negative RPC error code.
+    public func AcceptCompClient(serverEp uint64, serverRingGrant uint64, ctrlReqId uint64) int32 {
+        if CompHealthy == 0U || _compCtrlEp == 0UL {
+            let _ = SipAbi.CapRevoke(serverEp, 0UL)
+            let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_compCtrlEp, serverEp) {
+            let _ = SipAbi.CapRevoke(serverEp, 0UL)
+            let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_compCtrlEp, serverRingGrant) {
+            let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _compCtrlEp,
+            CompCtrlRingBase,
+            SipServiceProtocol.CtrlOpAcceptClient,
+            0U,
+            ctrlReqId,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st == SipServiceProtocol.RpcOk {
+            CompSessions = CompSessions + 1U
+        }
+        return st
+    }
+
+    /// Shuts down COMP.EXE first and then GPUDRV.EXE in reverse dependency order, releasing all handles and DeviceCap leases.
+    public func ShutdownGraphicsStack() void {
+        if _compTask != 0UL {
+            if CompHealthy != 0U && _compCtrlEp != 0UL {
+                var r0 uint64 = 0UL
+                var r1 uint64 = 0UL
+                var r2 uint64 = 0UL
+                var r3 uint64 = 0UL
+                let _ = SipServiceProtocol.CallSessionBlocking(
+                    _compCtrlEp,
+                    CompCtrlRingBase,
+                    SipServiceProtocol.CtrlOpShutdown,
+                    0U,
+                    ServiceBus.AllocCtrlReqId(),
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    out r0,
+                    out r1,
+                    out r2,
+                    out r3
+                )
+                if _compThread != 0UL {
+                    var waitIdx uint64 = 0UL
+                    let _ = SipAbi.WaitSetWait(0UL, _compThread, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+                }
+            }
+            TeardownCompResources()
+        }
+
+        if _gpuTask != 0UL {
+            if GpuHealthy != 0U && _gpuCtrlEp != 0UL {
+                var r0 uint64 = 0UL
+                var r1 uint64 = 0UL
+                var r2 uint64 = 0UL
+                var r3 uint64 = 0UL
+                let _ = SipServiceProtocol.CallSessionBlocking(
+                    _gpuCtrlEp,
+                    GpuCtrlRingBase,
+                    SipServiceProtocol.CtrlOpShutdown,
+                    0U,
+                    ServiceBus.AllocCtrlReqId(),
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    out r0,
+                    out r1,
+                    out r2,
+                    out r3
+                )
+                if _gpuThread != 0UL {
+                    var waitIdx uint64 = 0UL
+                    let _ = SipAbi.WaitSetWait(0UL, _gpuThread, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+                }
+            }
+            TeardownGpuResources()
+        }
+    }
+
+    /// Launches relocated GPUDRV.EXE with a revocable virtio-gpu-pci DeviceCap lease and GOP WC VMO grant.
+    /// @returns True when GPUDRV.EXE completed initialization and signaled readiness.
+    private func StartGpuDriverService() bool {
+        var mapped uint64 = 0UL
+        var ringOk bool = SipAbi.VmoCreate(4096UL, out _gpuCtrlRingVmo) == 0L
+        if ringOk {
+            ringOk = SipAbi.VmoMap(
+                0UL,
+                _gpuCtrlRingVmo,
+                GpuCtrlRingBase,
+                0UL,
+                4096UL,
+                SipAbi.ProtReadWrite,
+                out mapped
+            ) == 0L
+        }
+        if !ringOk {
+            TeardownGpuResources()
+            return false
+        }
+
+        let hasDevCap = if _gpuRootDevCap != 0UL {
+            1UL
+        } else {
+            0UL
+        }
+        let gopLen = if GopVmoHandle != 0UL {
+            GopByteLen
+        } else {
+            0UL
+        }
+        SipAbi.MemZero(GpuCtrlRingBase, 4096UL)
+        SipAbi.WriteU64(GpuCtrlRingBase + 0x08UL, hasDevCap)
+        SipAbi.WriteU64(GpuCtrlRingBase + 0x10UL, _gpuBar4Size)
+        SipAbi.WriteU64(GpuCtrlRingBase + 0x18UL, _gpuMsixVectors)
+        SipAbi.WriteU64(GpuCtrlRingBase + 0x20UL, gopLen)
+        SipAbi.WriteU64(GpuCtrlRingBase + 0x28UL, (uint64(GopHeight) << 32) | uint64(GopWidth))
+        SipAbi.WriteU64(GpuCtrlRingBase + 0x30UL, (uint64(GopFormat) << 32) | uint64(GopStride))
+        SipAbi.MemoryFence()
+
+        GpuLaunchTag = 0x3C010001UL + uint64(GpuRestartCount)
+        if !Ring3PeChildLauncher.LaunchPeChildAtBase(
+            _gpuImgVmo,
+            _gpuImgBytes,
+            0UL,
+            _faultEp,
+            GpuLaunchTag,
+            GpuRelocatedBase,
+            _trackedHandlesBase + 0x300UL,
+            out _gpuTrackedCount,
+            out _gpuTask,
+            out _gpuThread,
+            out _gpuCtrlEp,
+            out _gpuBootRingVmo
+        ) {
+            TeardownGpuResources()
+            return false
+        }
+
+        let rwRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        let leaseRights = rwRights | SipAbi.RightsManage
+        var ctrlRingGrant uint64 = 0UL
+        var sentOk bool = SipAbi.VmoGrant(_gpuCtrlRingVmo, rwRights, out ctrlRingGrant) == 0L
+        if sentOk {
+            sentOk = SipServiceProtocol.SendHandleBlocking(_gpuCtrlEp, ctrlRingGrant)
+        }
+        if sentOk && hasDevCap != 0UL {
+            var derivedDevCap uint64 = 0UL
+            sentOk = SipAbi.CapGrant(_gpuRootDevCap, leaseRights, out derivedDevCap) == 0L
+            if sentOk {
+                sentOk = SipServiceProtocol.SendHandleBlocking(_gpuCtrlEp, derivedDevCap)
+            }
+        }
+        if sentOk && gopLen > 0UL {
+            var gopGrant uint64 = 0UL
+            sentOk = SipAbi.VmoGrant(GopVmoHandle, rwRights, out gopGrant) == 0L
+            if sentOk {
+                sentOk = SipServiceProtocol.SendHandleBlocking(_gpuCtrlEp, gopGrant)
+            }
+        }
+        if !sentOk {
+            TeardownGpuResources()
+            return false
+        }
+
+        var waitIdx uint64 = 0UL
+        if SipAbi.WaitSetWait(0UL, _gpuCtrlEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx) != 0L {
+            TeardownGpuResources()
+            return false
+        }
+        SipAbi.MemoryFence()
+        if SipAbi.ReadU64(GpuCtrlRingBase + 0x00UL) != SipServiceProtocol.SessionRingMagic || SipAbi.ReadU64(
+            GpuCtrlRingBase + 0x20UL
+        ) != 1UL {
+            LastStartError = SipAbi.ReadU64(GpuCtrlRingBase + 0x20UL)
+            if LastStartError == 0UL {
+                LastStartError = 0xDEAD3C53UL
+            }
+            TeardownGpuResources()
+            return false
+        }
+
+        GpuHealthy = 1U
+        return true
+    }
+
+    /// Launches relocated COMP.EXE, pumps its startup SUP.DIR connection to GPU.VK, and waits for control ring readiness.
+    /// @param compImgVmo Staged read-only VMO handle for COMP.EXE.
+    /// @param compImgBytes Exact byte length of COMP.EXE.
+    /// @returns True when COMP.EXE initialized and registered its scanout swapchains.
+    private func StartCompositorService(compImgVmo uint64, compImgBytes uint64) bool {
+        var mapped uint64 = 0UL
+        var childCompDirEp uint64 = 0UL
+        var compCtrlGrant uint64 = 0UL
+        var compDirGrant uint64 = 0UL
+        let rwRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+
+        var setupOk bool = SipAbi.VmoCreate(4096UL, out _compCtrlRingVmo) == 0L
+        if setupOk {
+            setupOk = SipAbi.VmoMap(
+                0UL,
+                _compCtrlRingVmo,
+                CompCtrlRingBase,
+                0UL,
+                4096UL,
+                SipAbi.ProtReadWrite,
+                out mapped
+            ) == 0L
+        }
+        if setupOk {
+            setupOk = SipAbi.VmoGrant(_compCtrlRingVmo, rwRights, out compCtrlGrant) == 0L
+        }
+        if setupOk {
+            setupOk = SipAbi.VmoCreate(4096UL, out _compDirRingVmo) == 0L
+        }
+        if setupOk {
+            setupOk = SipAbi.VmoMap(
+                0UL,
+                _compDirRingVmo,
+                CompDirRingBase,
+                0UL,
+                4096UL,
+                SipAbi.ProtReadWrite,
+                out mapped
+            ) == 0L
+        }
+        if setupOk {
+            setupOk = SipAbi.ChannelCreate(_compDirRingVmo, 16UL, out CompDirSupEp, out childCompDirEp) == 0L
+        }
+        if setupOk {
+            setupOk = SipAbi.VmoGrant(_compDirRingVmo, rwRights, out compDirGrant) == 0L
+        }
+        if !setupOk {
+            if childCompDirEp != 0UL {
+                let _ = SipAbi.CapRevoke(childCompDirEp, 0UL)
+            }
+            TeardownCompResources()
+            return false
+        }
+
+        SipAbi.MemZero(CompCtrlRingBase, 4096UL)
+        SipServiceProtocol.InitSessionRing(CompDirRingBase, 1U)
+        SipAbi.MemoryFence()
+
+        CompLaunchTag = 0x3C020001UL
+        if !Ring3PeChildLauncher.LaunchPeChildAtBase(
+            compImgVmo,
+            compImgBytes,
+            0UL,
+            _faultEp,
+            CompLaunchTag,
+            CompRelocatedBase,
+            _trackedHandlesBase + 0x400UL,
+            out _compTrackedCount,
+            out _compTask,
+            out _compThread,
+            out _compCtrlEp,
+            out _compBootRingVmo
+        ) {
+            let _ = SipAbi.CapRevoke(childCompDirEp, 0UL)
+            TeardownCompResources()
+            return false
+        }
+
+        var sentOk bool = SipServiceProtocol.SendHandleBlocking(_compCtrlEp, compCtrlGrant)
+        if sentOk {
+            sentOk = SipServiceProtocol.SendHandleBlocking(_compCtrlEp, childCompDirEp)
+        }
+        if sentOk {
+            sentOk = SipServiceProtocol.SendHandleBlocking(_compCtrlEp, compDirGrant)
+        }
+        if !sentOk {
+            TeardownCompResources()
+            return false
+        }
+
+        var ready = false
+        while !ready {
+            let _ = ServiceBus.DrainDirectoryEndpoint(CompDirSupEp, CompDirRingBase)
+            SipAbi.MemoryFence()
+            if SipAbi.ReadU64(CompCtrlRingBase + 0x00UL) == SipServiceProtocol.SessionRingMagic && SipAbi.ReadU64(
+                CompCtrlRingBase + 0x20UL
+            ) == 1UL {
+                ready = true
+                break
+            }
+            var pollIdx uint64 = 0UL
+            if SipAbi.WaitSetWait(0UL, _compThread, 1UL, SipAbi.WaitAny, 0UL, out pollIdx) == 0L {
+                break
+            }
+            if SipAbi.ReadU64(CompCtrlRingBase + 0x20UL) != 0UL {
+                break
+            }
+            let _ = SipAbi.ThreadYield()
+        }
+
+        if !ready {
+            LastStartError = SipAbi.ReadU64(CompCtrlRingBase + 0x20UL)
+            if LastStartError == 0UL {
+                LastStartError = 0xDEAD3C54UL
+            }
+            TeardownCompResources()
+            return false
+        }
+        CompHealthy = 1U
+        return true
+    }
+
+    /// Searches BasaltBootInfo for the PCIe virtio-gpu-pci (0x1AF4:0x1050) Class 0x03 endpoint with BAR 4 and MSI-X.
+    /// @param bootInfoVaddr Mapped BasaltBootInfo virtual base address.
+    /// @param outRootDevCap Receives the root DeviceCap handle for Call 2 lease delegation.
+    /// @param outBar4Size Receives the page-rounded byte length of BAR 4.
+    /// @param outMsixVectors Receives the MSI-X vector count.
+    /// @returns True when virtio-gpu-pci was discovered with valid BAR 4 and MSI-X metadata.
+    private func FindVirtioGpuBootDevice(
+        bootInfoVaddr uint64,
+        out outRootDevCap uint64,
+        out outBar4Size uint64,
+        out outMsixVectors uint64
+    ) bool {
+        outRootDevCap = 0UL
+        outBar4Size = 0UL
+        outMsixVectors = 0UL
+
+        let devCount = uint64(SipAbi.ReadU32(bootInfoVaddr + 0x28UL))
+        let devTableOff = uint64(SipAbi.ReadU32(bootInfoVaddr + 0x2CUL))
+        var i uint64 = 0UL
+        while i < devCount {
+            let entry = bootInfoVaddr + devTableOff + (i * 128UL)
+            let vendorId = SipAbi.ReadU16(entry + 0x0CUL)
+            let deviceId = SipAbi.ReadU16(entry + 0x0EUL)
+            let classRev = SipAbi.ReadU32(entry + 0x10UL)
+            if vendorId == 0x1AF4U && deviceId == 0x1050U && (classRev >> 24) == 0x03U {
+                let rootCap = SipAbi.ReadU64(entry + 0x00UL)
+                let msixCount = uint64(SipAbi.ReadU16(entry + 0x14UL))
+                let bar4 = SipAbi.ReadU64(entry + 0x48UL)
+                if rootCap != 0UL && bar4 >= 0x4000UL && msixCount >= 2UL {
+                    outRootDevCap = rootCap
+                    outBar4Size = bar4
+                    outMsixVectors = msixCount
+                    return true
+                }
+            }
+            i = i + 1UL
+        }
+        return false
+    }
+
+    /// Revokes the active GPU DeviceCap lease and releases all GPUDRV.EXE task, thread, channel, and tracked section VMOs.
+    private func TeardownGpuResources() void {
+        GpuHealthy = 0U
+        if _gpuRootDevCap != 0UL {
+            let _ = SipAbi.CapRevoke(_gpuRootDevCap, 0UL)
+        }
+        if _gpuThread != 0UL {
+            let _ = SipAbi.CapRevoke(_gpuThread, 0UL)
+            _gpuThread = 0UL
+        }
+        if _gpuTask != 0UL {
+            let _ = SipAbi.CapRevoke(_gpuTask, 0UL)
+            _gpuTask = 0UL
+        }
+        if _gpuCtrlEp != 0UL {
+            let _ = SipAbi.CapRevoke(_gpuCtrlEp, 0UL)
+            _gpuCtrlEp = 0UL
+        }
+        if _gpuBootRingVmo != 0UL {
+            let _ = SipAbi.CapRevoke(_gpuBootRingVmo, 1UL)
+            _gpuBootRingVmo = 0UL
+        }
+        if _gpuCtrlRingVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, _gpuCtrlRingVmo, GpuCtrlRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(_gpuCtrlRingVmo, 1UL)
+            _gpuCtrlRingVmo = 0UL
+        }
+        if _gpuTrackedCount > 0UL {
+            Ring3PeChildLauncher.CleanupTrackedVmos(_trackedHandlesBase + 0x300UL, _gpuTrackedCount)
+            _gpuTrackedCount = 0UL
+        }
+    }
+
+    /// Releases all COMP.EXE task, thread, control/directory channel, and tracked section VMOs.
+    private func TeardownCompResources() void {
+        CompHealthy = 0U
+        if _compThread != 0UL {
+            let _ = SipAbi.CapRevoke(_compThread, 0UL)
+            _compThread = 0UL
+        }
+        if _compTask != 0UL {
+            let _ = SipAbi.CapRevoke(_compTask, 0UL)
+            _compTask = 0UL
+        }
+        if _compCtrlEp != 0UL {
+            let _ = SipAbi.CapRevoke(_compCtrlEp, 0UL)
+            _compCtrlEp = 0UL
+        }
+        if _compBootRingVmo != 0UL {
+            let _ = SipAbi.CapRevoke(_compBootRingVmo, 1UL)
+            _compBootRingVmo = 0UL
+        }
+        if _compCtrlRingVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, _compCtrlRingVmo, CompCtrlRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(_compCtrlRingVmo, 1UL)
+            _compCtrlRingVmo = 0UL
+        }
+        if CompDirSupEp != 0UL {
+            let _ = SipAbi.CapRevoke(CompDirSupEp, 0UL)
+            CompDirSupEp = 0UL
+        }
+        if _compDirRingVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, _compDirRingVmo, CompDirRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(_compDirRingVmo, 1UL)
+            _compDirRingVmo = 0UL
+        }
+        if _compTrackedCount > 0UL {
+            Ring3PeChildLauncher.CleanupTrackedVmos(_trackedHandlesBase + 0x400UL, _compTrackedCount)
+            _compTrackedCount = 0UL
+        }
+    }
+}

@@ -1,0 +1,1012 @@
+package Basalt.Sip.Compositor
+
+import Basalt.Sip.Common
+import Basalt.Sip.Heap
+
+/// Manages compositor desktop swapchains, client window Z-ordering, Vulkan command recording, and transparent GPU.VK reconnects.
+public shared class CompositorScene {
+    /// Maximum concurrently tracked compositor client windows.
+    public const MaxWindows int32 = 8
+
+    /// Virtual mapping base for the client-owned 4 KiB GPU.VK session ring.
+    private const GpuRingBase uint64 = 0x0000008002000000UL
+
+    /// Virtual mapping base for the 16 KiB compositor Vulkan command buffer VMO.
+    private const CmdBufBase uint64 = 0x0000008002100000UL
+
+    /// Virtual mapping base for the 4 KiB compositor timeline semaphore VMO.
+    private const TimelineBase uint64 = 0x0000008002110000UL
+
+    /// Byte length of the compositor Vulkan command buffer VMO (16 KiB).
+    private const CmdBufBytes uint64 = 16384UL
+
+    /// Cumulative composited desktop frame counter.
+    public var CompositedFrames uint64 = 0UL
+
+    /// FNV-1a 64-bit digest of the most recently presented desktop scanout frame.
+    public var LastFrameHash uint64 = 0UL
+
+    /// Active hardware backend kind reported by GPU.VK.
+    public var GpuBackendKind uint32 = 0U
+
+    /// Number of transparent GPU.VK reconnects completed after driver respawns.
+    public var GpuReconnectCount uint32 = 0U
+
+    /// Directory channel endpoint connected to Supervisor SUP.DIR.
+    private var _dirEp uint64 = 0UL
+
+    /// Mapped virtual base address of the Supervisor directory ring.
+    private var _dirRingVaddr uint64 = 0UL
+
+    /// Active GPU.VK client session endpoint handle.
+    private var _gpuEp uint64 = 0UL
+
+    /// Client-owned 4 KiB GPU.VK session ring VMO handle.
+    private var _gpuRingVmo uint64 = 0UL
+
+    /// Root 640x480 desktop scanout swapchain buffer 0 VMO handle.
+    private var _scanoutVmo0 uint64 = 0UL
+
+    /// Root 640x480 desktop scanout swapchain buffer 1 VMO handle.
+    private var _scanoutVmo1 uint64 = 0UL
+
+    /// Registered GPU.VK image identifier for scanout buffer 0.
+    private var _scanoutImg0 uint32 = 0U
+
+    /// Registered GPU.VK image identifier for scanout buffer 1.
+    private var _scanoutImg1 uint32 = 0U
+
+    /// Root 16 KiB compositor Vulkan command buffer VMO handle.
+    private var _cmdVmo uint64 = 0UL
+
+    /// Root 4 KiB compositor Vulkan timeline semaphore VMO handle.
+    private var _timelineVmo uint64 = 0UL
+
+    /// Registered GPU.VK timeline semaphore identifier.
+    private var _gpuTimelineId uint32 = 0U
+
+    /// Monotonic compositor timeline semaphore counter.
+    private var _timelineSeq uint64 = 0UL
+
+    /// Monotonic RPC request correlation identifier.
+    private var _nextReqId uint64 = 1UL
+
+    /// Per-window active flags.
+    private var _winActive[]uint32 = [8]uint32{}
+
+    /// Per-window owning client session indices.
+    private var _winOwner[]int32 = [8]int32{}
+
+    /// Per-window screen X coordinates.
+    private var _winX[]uint32 = [8]uint32{}
+
+    /// Per-window screen Y coordinates.
+    private var _winY[]uint32 = [8]uint32{}
+
+    /// Per-window widths in pixels.
+    private var _winW[]uint32 = [8]uint32{}
+
+    /// Per-window heights in pixels.
+    private var _winH[]uint32 = [8]uint32{}
+
+    /// Per-window Z-order priorities (higher values composite on top).
+    private var _winZ[]uint32 = [8]uint32{}
+
+    /// Per-window first 8-byte ASCII title chunks.
+    private var _winTitle0[]uint64 = [8]uint64{}
+
+    /// Per-window second 8-byte ASCII title chunks.
+    private var _winTitle1[]uint64 = [8]uint64{}
+
+    /// Per-window retained client swapchain VMO grants (carrying RightsGrant for GPU re-registration).
+    private var _winSurfaceVmo[]uint64 = [8]uint64{}
+
+    /// Per-window swapchain VMO page-aligned byte lengths.
+    private var _winByteLen[]uint64 = [8]uint64{}
+
+    /// Per-window swapchain row strides in bytes.
+    private var _winStride[]uint32 = [8]uint32{}
+
+    /// Per-window GPU.VK registered image identifiers.
+    private var _winGpuImg[]uint32 = [8]uint32{}
+
+    /// Initializes compositor root VMOs and connects to GPU.VK through SUP.DIR.
+    /// @param dirEp Supervisor SUP.DIR channel endpoint handle.
+    /// @param dirRingVaddr Mapped virtual base address of the directory ring.
+    /// @returns True when scanout swapchains and GPU.VK registration succeeded.
+    public func Initialize(dirEp uint64, dirRingVaddr uint64) bool {
+        _dirEp = dirEp
+        _dirRingVaddr = dirRingVaddr
+        CompositedFrames = 0UL
+        LastFrameHash = 0UL
+        GpuBackendKind = 0U
+        GpuReconnectCount = 0U
+        _timelineSeq = 0UL
+        _nextReqId = 1UL
+
+        var mapped uint64 = 0UL
+        var ok bool = SipAbi.VmoCreate(VulkanCapsuleProtocol.DesktopByteLength, out _scanoutVmo0) == 0L
+        if ok {
+            ok = SipAbi.VmoCreate(VulkanCapsuleProtocol.DesktopByteLength, out _scanoutVmo1) == 0L
+        }
+        if ok {
+            ok = SipAbi.VmoCreate(CmdBufBytes, out _cmdVmo) == 0L
+        }
+        if ok {
+            ok = SipAbi.VmoMap(0UL, _cmdVmo, CmdBufBase, 0UL, CmdBufBytes, SipAbi.ProtReadWrite, out mapped) == 0L
+        }
+        if ok {
+            ok = SipAbi.VmoCreate(4096UL, out _timelineVmo) == 0L
+        }
+        if ok {
+            ok = SipAbi.VmoMap(0UL, _timelineVmo, TimelineBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) == 0L
+        }
+        if !ok {
+            Shutdown()
+            return false
+        }
+
+        SipAbi.WriteU64(TimelineBase + 0x00UL, 0UL)
+        SipAbi.MemoryFence()
+
+        if !ConnectAndRegisterGpuResources(false) {
+            Shutdown()
+            return false
+        }
+        return true
+    }
+
+    /// Creates a positioned Z-ordered compositor client window and returns its one-based WindowId.
+    /// @param sessionIdx Owning client session index.
+    /// @param x Screen left X coordinate.
+    /// @param y Screen top Y coordinate.
+    /// @param w Window width in pixels.
+    /// @param h Window height in pixels.
+    /// @param zOrder Window Z-order priority.
+    /// @param title0 First 8-byte ASCII title chunk.
+    /// @param title1 Second 8-byte ASCII title chunk.
+    /// @param outWinId Receives the allocated one-based WindowId (1..8).
+    /// @returns RpcOk on success, or a negative RPC error code.
+    public func CreateWindow(
+        sessionIdx int32,
+        x uint32,
+        y uint32,
+        w uint32,
+        h uint32,
+        zOrder uint32,
+        title0 uint64,
+        title1 uint64,
+        out outWinId uint32
+    ) int32 {
+        outWinId = 0U
+        if w == 0U || h == 0U || w > VulkanCapsuleProtocol.DesktopWidth || h > VulkanCapsuleProtocol.DesktopHeight {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        var slot int32 = -1
+        var i int32 = 0
+        while i < MaxWindows {
+            if _winActive[i] == 0U {
+                slot = i
+                break
+            }
+            i = i + 1
+        }
+        if slot < 0 {
+            return SipServiceProtocol.RpcErrNoSpace
+        }
+
+        _winActive[slot] = 1U
+        _winOwner[slot] = sessionIdx
+        _winX[slot] = x
+        _winY[slot] = y
+        _winW[slot] = w
+        _winH[slot] = h
+        _winZ[slot] = zOrder
+        _winTitle0[slot] = title0
+        _winTitle1[slot] = title1
+        _winSurfaceVmo[slot] = 0UL
+        _winByteLen[slot] = 0UL
+        _winStride[slot] = 0U
+        _winGpuImg[slot] = 0U
+        outWinId = uint32(slot + 1)
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Attaches a client-transferred surface VMO grant to <paramref name="winId"/> and registers it zero-copy with GPU.VK.
+    /// @param sessionIdx Owning client session index.
+    /// @param winId One-based window identifier (1..8).
+    /// @param surfaceVmo Linearly transferred surface VMO grant carrying RightsGrant.
+    /// @param strideBytes Surface row stride in bytes.
+    /// @param byteLen Page-aligned surface VMO byte length.
+    /// @returns RpcOk on success, or a negative RPC error code.
+    public func AttachSwapchainVmo(
+        sessionIdx int32,
+        winId uint32,
+        surfaceVmo uint64,
+        strideBytes uint32,
+        byteLen uint64
+    ) int32 {
+        if winId == 0U || winId > uint32(MaxWindows) || surfaceVmo == 0UL {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let slot = int32(winId - 1U)
+        if _winActive[slot] == 0U {
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        if _winOwner[slot] != sessionIdx {
+            return SipServiceProtocol.RpcErrDenied
+        }
+        if strideBytes < (_winW[slot] * 4U) || (byteLen & 4095UL) != 0UL {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        if (uint64(strideBytes) * uint64(_winH[slot])) > byteLen {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+
+        if _winGpuImg[slot] != 0U {
+            UnregisterGpuImageBestEffort(_winGpuImg[slot])
+            _winGpuImg[slot] = 0U
+        }
+        if _winSurfaceVmo[slot] != 0UL {
+            let _ = SipAbi.CapRevoke(_winSurfaceVmo[slot], 1UL)
+            _winSurfaceVmo[slot] = 0UL
+        }
+
+        _winSurfaceVmo[slot] = surfaceVmo
+        _winStride[slot] = strideBytes
+        _winByteLen[slot] = byteLen
+
+        var imgId uint32 = 0U
+        var st = RegisterWindowSurfaceOnGpu(slot, out imgId)
+        if st == SipServiceProtocol.RpcErrPeerClosed {
+            if ConnectAndRegisterGpuResources(true) {
+                if _winGpuImg[slot] != 0U {
+                    return SipServiceProtocol.RpcOk
+                }
+                st = RegisterWindowSurfaceOnGpu(slot, out imgId)
+            }
+        }
+        if st != SipServiceProtocol.RpcOk {
+            let _ = SipAbi.CapRevoke(_winSurfaceVmo[slot], 1UL)
+            _winSurfaceVmo[slot] = 0UL
+            _winStride[slot] = 0U
+            _winByteLen[slot] = 0UL
+            return st
+        }
+        _winGpuImg[slot] = imgId
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Composites all active windows in Z-order onto the next double-buffered scanout image and presents it via GPU.VK.
+    /// @param sessionIdx Calling client session index.
+    /// @param winId Target window identifier triggering presentation.
+    /// @param presentFlags Present flags forwarded to VkOpPresentScanout (such as PresentFlagMirrorGop or PresentFlagForceGopOnly).
+    /// @param outFrameSeq Receives the updated composited desktop frame sequence number.
+    /// @param outFrameHash Receives the 64-bit FNV-1a digest of the composited 640x480 desktop frame.
+    /// @param outDmaCmds Receives cumulative hardware VirtIO GPU DMA command count.
+    /// @param outTimelineVal Receives the updated compositor timeline semaphore value.
+    /// @returns RpcOk on success, or a negative RPC error code.
+    public func PresentDesktop(
+        sessionIdx int32,
+        winId uint32,
+        presentFlags uint32,
+        out outFrameSeq uint64,
+        out outFrameHash uint64,
+        out outDmaCmds uint64,
+        out outTimelineVal uint64
+    ) int32 {
+        outFrameSeq = 0UL
+        outFrameHash = 0UL
+        outDmaCmds = 0UL
+        outTimelineVal = 0UL
+
+        if winId == 0U || winId > uint32(MaxWindows) {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let slot = int32(winId - 1U)
+        if _winActive[slot] == 0U {
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        if _winOwner[slot] != sessionIdx {
+            return SipServiceProtocol.RpcErrDenied
+        }
+
+        var st = ComposeAndPresentOnce(
+            presentFlags,
+            out outFrameSeq,
+            out outFrameHash,
+            out outDmaCmds,
+            out outTimelineVal
+        )
+        if st == SipServiceProtocol.RpcErrPeerClosed {
+            if ConnectAndRegisterGpuResources(true) {
+                st = ComposeAndPresentOnce(
+                    presentFlags,
+                    out outFrameSeq,
+                    out outFrameHash,
+                    out outDmaCmds,
+                    out outTimelineVal
+                )
+            }
+        }
+        return st
+    }
+
+    /// Destroys a client window and releases its GPU.VK image registration and retained swapchain VMO grant.
+    /// @param sessionIdx Calling client session index, or -1 for forced teardown.
+    /// @param winId One-based window identifier (1..8).
+    /// @returns RpcOk on success, or a negative RPC error code.
+    public func DestroyWindow(sessionIdx int32, winId uint32) int32 {
+        if winId == 0U || winId > uint32(MaxWindows) {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let slot = int32(winId - 1U)
+        if _winActive[slot] == 0U {
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        if sessionIdx >= 0 && _winOwner[slot] != sessionIdx {
+            return SipServiceProtocol.RpcErrDenied
+        }
+        if _winGpuImg[slot] != 0U {
+            UnregisterGpuImageBestEffort(_winGpuImg[slot])
+            _winGpuImg[slot] = 0U
+        }
+        if _winSurfaceVmo[slot] != 0UL {
+            let _ = SipAbi.CapRevoke(_winSurfaceVmo[slot], 1UL)
+            _winSurfaceVmo[slot] = 0UL
+        }
+        _winActive[slot] = 0U
+        _winOwner[slot] = -1
+        _winX[slot] = 0U
+        _winY[slot] = 0U
+        _winW[slot] = 0U
+        _winH[slot] = 0U
+        _winZ[slot] = 0U
+        _winTitle0[slot] = 0UL
+        _winTitle1[slot] = 0UL
+        _winByteLen[slot] = 0UL
+        _winStride[slot] = 0U
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Releases every window owned by <paramref name="sessionIdx"/>, or all windows when negative.
+    /// @param sessionIdx Target client session index, or -1 for full shutdown.
+    public func DestroyAllWindowsForSession(sessionIdx int32) void {
+        var i int32 = 0
+        while i < MaxWindows {
+            if _winActive[i] != 0U {
+                if sessionIdx < 0 || _winOwner[i] == sessionIdx {
+                    let _ = DestroyWindow(-1, uint32(i + 1))
+                }
+            }
+            i = i + 1
+        }
+    }
+
+    /// Counts currently active client windows across all sessions.
+    /// @returns Active window count in the range 0..8.
+    public func CountActiveWindows() uint64 {
+        var count uint64 = 0UL
+        var i int32 = 0
+        while i < MaxWindows {
+            if _winActive[i] != 0U {
+                count = count + 1UL
+            }
+            i = i + 1
+        }
+        return count
+    }
+
+    /// Unregisters all GPU.VK resources, disconnects from GPU.VK, and destroys all compositor root VMOs cleanly.
+    public func Shutdown() void {
+        DestroyAllWindowsForSession(-1)
+        if _gpuEp != 0UL {
+            if _scanoutImg0 != 0U {
+                UnregisterGpuImageBestEffort(_scanoutImg0)
+                _scanoutImg0 = 0U
+            }
+            if _scanoutImg1 != 0U {
+                UnregisterGpuImageBestEffort(_scanoutImg1)
+                _scanoutImg1 = 0U
+            }
+            if _gpuTimelineId != 0U {
+                var r0 uint64 = 0UL
+                var r1 uint64 = 0UL
+                var r2 uint64 = 0UL
+                var r3 uint64 = 0UL
+                let _ = SipServiceProtocol.CallSessionBlocking(
+                    _gpuEp,
+                    GpuRingBase,
+                    VulkanCapsuleProtocol.VkOpDestroyTimelineSemaphore,
+                    0U,
+                    AllocReqId(),
+                    uint64(_gpuTimelineId),
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    out r0,
+                    out r1,
+                    out r2,
+                    out r3
+                )
+                _gpuTimelineId = 0U
+            }
+        }
+        CloseGpuSession()
+
+        if _timelineVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, _timelineVmo, TimelineBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(_timelineVmo, 1UL)
+            _timelineVmo = 0UL
+        }
+        if _cmdVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, _cmdVmo, CmdBufBase, 0UL, CmdBufBytes)
+            let _ = SipAbi.CapRevoke(_cmdVmo, 1UL)
+            _cmdVmo = 0UL
+        }
+        if _scanoutVmo0 != 0UL {
+            let _ = SipAbi.CapRevoke(_scanoutVmo0, 1UL)
+            _scanoutVmo0 = 0UL
+        }
+        if _scanoutVmo1 != 0UL {
+            let _ = SipAbi.CapRevoke(_scanoutVmo1, 1UL)
+            _scanoutVmo1 = 0UL
+        }
+    }
+
+    /// Records the deterministic multi-window desktop scene command stream, submits it to GPU.VK, and presents the scanout frame.
+    /// @param presentFlags Present flags passed to VkOpPresentScanout.
+    /// @param outFrameSeq Receives the updated frame sequence number.
+    /// @param outFrameHash Receives the 64-bit FNV-1a desktop frame digest.
+    /// @param outDmaCmds Receives hardware VirtIO GPU DMA command count.
+    /// @param outTimelineVal Receives updated timeline semaphore value.
+    /// @returns RpcOk on success, or RpcErrPeerClosed / another negative error code.
+    private func ComposeAndPresentOnce(
+        presentFlags uint32,
+        out outFrameSeq uint64,
+        out outFrameHash uint64,
+        out outDmaCmds uint64,
+        out outTimelineVal uint64
+    ) int32 {
+        outFrameSeq = 0UL
+        outFrameHash = 0UL
+        outDmaCmds = 0UL
+        outTimelineVal = 0UL
+        if _gpuEp == 0UL || _scanoutImg0 == 0U || _scanoutImg1 == 0U || _gpuTimelineId == 0U {
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+
+        let backIdx = uint32(CompositedFrames & 1UL)
+        let targetImgId = if backIdx == 0U {
+            _scanoutImg0
+        } else {
+            _scanoutImg1
+        }
+
+        var cursor uint64 = 0UL
+        cursor = VulkanCapsuleProtocol.WriteCmdBeginRendering(CmdBufBase, cursor, targetImgId, 1U, 0xFF141A24U)
+        cursor = VulkanCapsuleProtocol.WriteCmdClearColorRect(CmdBufBase, cursor, 0U, 0U, 640U, 24U, 0xFF1E293BU)
+        cursor = VulkanCapsuleProtocol.WriteCmdClearColorRect(CmdBufBase, cursor, 0U, 23U, 640U, 1U, 0xFF38BDF8U)
+
+        let emitted = [8]uint32{}
+        var emittedCount int32 = 0
+        while emittedCount < MaxWindows {
+            var bestSlot int32 = -1
+            var bestZ uint32 = 0xFFFFFFFFU
+            var i int32 = 0
+            while i < MaxWindows {
+                if _winActive[i] != 0U && emitted[i] == 0U {
+                    if bestSlot < 0 || _winZ[i] < bestZ {
+                        bestSlot = i
+                        bestZ = _winZ[i]
+                    }
+                }
+                i = i + 1
+            }
+            if bestSlot < 0 {
+                break
+            }
+            emitted[bestSlot] = 1U
+            emittedCount = emittedCount + 1
+
+            let wx = _winX[bestSlot]
+            let wy = _winY[bestSlot]
+            let ww = _winW[bestSlot]
+            let wh = _winH[bestSlot]
+            let bx = if wx >= 2U {
+                wx - 2U
+            } else {
+                0U
+            }
+            let by = if wy >= 20U {
+                wy - 20U
+            } else {
+                0U
+            }
+            let bw = (wx + ww + 2U) - bx
+            let bh = (wy + wh + 2U) - by
+            cursor = VulkanCapsuleProtocol.WriteCmdClearColorRect(CmdBufBase, cursor, bx, by, bw, bh, 0xFF334155U)
+
+            let ty = if wy >= 18U {
+                wy - 18U
+            } else {
+                0U
+            }
+            let th = wy - ty
+            if th > 0U {
+                cursor = VulkanCapsuleProtocol.WriteCmdClearColorRect(CmdBufBase, cursor, wx, ty, ww, th, 0xFF0F172AU)
+            }
+            if wy >= 13U {
+                cursor = VulkanCapsuleProtocol.WriteCmdClearColorRect(
+                    CmdBufBase,
+                    cursor,
+                    wx + 4U,
+                    wy - 13U,
+                    24U,
+                    8U,
+                    0xFF38BDF8U
+                )
+            }
+            if _winGpuImg[bestSlot] != 0U {
+                cursor = VulkanCapsuleProtocol.WriteCmdBlitImage(
+                    CmdBufBase,
+                    cursor,
+                    _winGpuImg[bestSlot],
+                    0U,
+                    0U,
+                    0U,
+                    wx,
+                    wy,
+                    ww,
+                    wh
+                )
+            }
+        }
+        cursor = VulkanCapsuleProtocol.WriteCmdEndRendering(CmdBufBase, cursor, 0U)
+        SipAbi.MemoryFence()
+        SipHeap.Release(emitted)
+
+        let waitVal = _timelineSeq
+        let renderSigVal = _timelineSeq + 1UL
+        let presentSigVal = _timelineSeq + 2UL
+        let waitSigPacked = (uint64(_gpuTimelineId) << 32) | uint64(_gpuTimelineId)
+
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let subSt = SipServiceProtocol.CallSessionBlocking(
+            _gpuEp,
+            GpuRingBase,
+            VulkanCapsuleProtocol.VkOpSubmitCommandBuffer,
+            0U,
+            AllocReqId(),
+            cursor << 32,
+            waitSigPacked,
+            waitVal,
+            renderSigVal,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if subSt != SipServiceProtocol.RpcOk {
+            return subSt
+        }
+
+        let imgFlags = (uint64(presentFlags) << 32) | uint64(targetImgId)
+        let whPacked = (uint64(VulkanCapsuleProtocol.DesktopHeight) << 32) | uint64(VulkanCapsuleProtocol.DesktopWidth)
+        let presSt = SipServiceProtocol.CallSessionBlocking(
+            _gpuEp,
+            GpuRingBase,
+            VulkanCapsuleProtocol.VkOpPresentScanout,
+            0U,
+            AllocReqId(),
+            imgFlags,
+            0UL,
+            whPacked,
+            presentSigVal,
+            uint64(_gpuTimelineId),
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if presSt != SipServiceProtocol.RpcOk {
+            return presSt
+        }
+
+        _timelineSeq = presentSigVal
+        CompositedFrames = CompositedFrames + 1UL
+        LastFrameHash = r1
+        outFrameSeq = CompositedFrames
+        outFrameHash = r1
+        outDmaCmds = r2
+        SipAbi.MemoryFence()
+        outTimelineVal = SipAbi.ReadU64(TimelineBase + 0x00UL)
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Connects (or reconnects after a crash) to GPU.VK via SUP.DIR and re-registers all compositor and window VMOs.
+    /// @param isReconnect True when recovering from RpcErrPeerClosed after a GPUDRV.EXE crash and respawn.
+    /// @returns True when GPU.VK is connected and all scanout and client window resources are registered.
+    private func ConnectAndRegisterGpuResources(isReconnect bool) bool {
+        CloseGpuSession()
+        _scanoutImg0 = 0U
+        _scanoutImg1 = 0U
+        _gpuTimelineId = 0U
+        var w int32 = 0
+        while w < MaxWindows {
+            _winGpuImg[w] = 0U
+            w = w + 1
+        }
+
+        var connected = false
+        var attempt int32 = 0
+        while attempt < 128 {
+            if TryConnectGpuSessionOnce() {
+                connected = true
+                break
+            }
+            let _ = SipAbi.ThreadYield()
+            attempt = attempt + 1
+        }
+        if !connected {
+            return false
+        }
+
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        if SipServiceProtocol.CallSessionBlocking(
+            _gpuEp,
+            GpuRingBase,
+            VulkanCapsuleProtocol.VkOpQueryPhysicalDevice,
+            0U,
+            AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcOk {
+            CloseGpuSession()
+            return false
+        }
+        GpuBackendKind = uint32(r1 & 0xFFFFFFFFUL)
+
+        var cmdGrant uint64 = 0UL
+        if SipAbi.VmoGrant(_cmdVmo, SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer, out cmdGrant) != 0L {
+            CloseGpuSession()
+            return false
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_gpuEp, cmdGrant) {
+            let _ = SipAbi.CapRevoke(cmdGrant, 1UL)
+            CloseGpuSession()
+            return false
+        }
+        if SipServiceProtocol.CallSessionBlocking(
+            _gpuEp,
+            GpuRingBase,
+            VulkanCapsuleProtocol.VkOpRegisterCommandVmo,
+            0U,
+            AllocReqId(),
+            CmdBufBytes,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcOk {
+            CloseGpuSession()
+            return false
+        }
+
+        var tlGrant uint64 = 0UL
+        let rwRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoGrant(_timelineVmo, rwRights, out tlGrant) != 0L {
+            CloseGpuSession()
+            return false
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_gpuEp, tlGrant) {
+            let _ = SipAbi.CapRevoke(tlGrant, 1UL)
+            CloseGpuSession()
+            return false
+        }
+        if SipServiceProtocol.CallSessionBlocking(
+            _gpuEp,
+            GpuRingBase,
+            VulkanCapsuleProtocol.VkOpCreateTimelineSemaphore,
+            0U,
+            AllocReqId(),
+            _timelineSeq,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcOk {
+            CloseGpuSession()
+            return false
+        }
+        _gpuTimelineId = uint32(r0 & 0xFFFFFFFFUL)
+
+        if RegisterScanoutVmo(_scanoutVmo0, out _scanoutImg0) != SipServiceProtocol.RpcOk {
+            CloseGpuSession()
+            return false
+        }
+        if RegisterScanoutVmo(_scanoutVmo1, out _scanoutImg1) != SipServiceProtocol.RpcOk {
+            CloseGpuSession()
+            return false
+        }
+
+        w = 0
+        while w < MaxWindows {
+            if _winActive[w] != 0U && _winSurfaceVmo[w] != 0UL {
+                var winImg uint32 = 0U
+                if RegisterWindowSurfaceOnGpu(w, out winImg) != SipServiceProtocol.RpcOk {
+                    CloseGpuSession()
+                    return false
+                }
+                _winGpuImg[w] = winImg
+            }
+            w = w + 1
+        }
+
+        if isReconnect {
+            GpuReconnectCount = GpuReconnectCount + 1U
+        }
+        return true
+    }
+
+    /// Performs one Supervisor SUP.DIR DirOpConnect attempt to establish a fresh GPU.VK session channel.
+    /// @returns True when GPU.VK accepted the new session ring.
+    private func TryConnectGpuSessionOnce() bool {
+        var ringVmo uint64 = 0UL
+        var mapped uint64 = 0UL
+        var cliEp uint64 = 0UL
+        var srvEp uint64 = 0UL
+        var srvRingGrant uint64 = 0UL
+        let rwRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+
+        var ok bool = SipAbi.VmoCreate(4096UL, out ringVmo) == 0L
+        if ok {
+            ok = SipAbi.VmoMap(0UL, ringVmo, GpuRingBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) == 0L
+        }
+        if ok {
+            SipServiceProtocol.InitSessionRing(GpuRingBase, 1U)
+            ok = SipAbi.ChannelCreate(ringVmo, 16UL, out cliEp, out srvEp) == 0L
+        }
+        if ok {
+            ok = SipAbi.VmoGrant(ringVmo, rwRights, out srvRingGrant) == 0L
+        }
+        if !ok {
+            if cliEp != 0UL {
+                let _ = SipAbi.CapRevoke(cliEp, 0UL)
+            }
+            if srvEp != 0UL {
+                let _ = SipAbi.CapRevoke(srvEp, 0UL)
+            }
+            if srvRingGrant != 0UL {
+                let _ = SipAbi.CapRevoke(srvRingGrant, 1UL)
+            }
+            if ringVmo != 0UL {
+                let _ = SipAbi.VmoUnmap(0UL, ringVmo, GpuRingBase, 0UL, 4096UL)
+                let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            }
+            return false
+        }
+
+        if !SipServiceProtocol.SendHandleBlocking(_dirEp, srvEp) {
+            let _ = SipAbi.CapRevoke(srvEp, 0UL)
+            let _ = SipAbi.CapRevoke(srvRingGrant, 1UL)
+            let _ = SipAbi.CapRevoke(cliEp, 0UL)
+            let _ = SipAbi.VmoUnmap(0UL, ringVmo, GpuRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return false
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_dirEp, srvRingGrant) {
+            let _ = SipAbi.CapRevoke(srvRingGrant, 1UL)
+            let _ = SipAbi.CapRevoke(cliEp, 0UL)
+            let _ = SipAbi.VmoUnmap(0UL, ringVmo, GpuRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return false
+        }
+
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _dirEp,
+            _dirRingVaddr,
+            SipServiceProtocol.DirOpConnect,
+            0U,
+            AllocReqId(),
+            VulkanCapsuleProtocol.ServiceTagGpuVk,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st != SipServiceProtocol.RpcOk {
+            let _ = SipAbi.CapRevoke(cliEp, 0UL)
+            let _ = SipAbi.VmoUnmap(0UL, ringVmo, GpuRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return false
+        }
+
+        _gpuEp = cliEp
+        _gpuRingVmo = ringVmo
+        return true
+    }
+
+    /// Registers one 640x480 compositor scanout root VMO with GPU.VK via an attenuated RW grant.
+    /// @param rootVmo Root scanout VMO handle owned by COMP.EXE.
+    /// @param outImageId Receives the allocated GPU.VK image identifier.
+    /// @returns RpcOk on success, or a negative RPC error code.
+    private func RegisterScanoutVmo(rootVmo uint64, out outImageId uint32) int32 {
+        outImageId = 0U
+        let rwRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        var grant uint64 = 0UL
+        if SipAbi.VmoGrant(rootVmo, rwRights, out grant) != 0L {
+            return SipServiceProtocol.RpcErrDenied
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_gpuEp, grant) {
+            let _ = SipAbi.CapRevoke(grant, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+
+        let wh = (uint64(VulkanCapsuleProtocol.DesktopHeight) << 32) | uint64(VulkanCapsuleProtocol.DesktopWidth)
+        let sf = (uint64(VulkanCapsuleProtocol.VkFormatB8G8R8A8Unorm) << 32) | uint64(
+            VulkanCapsuleProtocol.DesktopStrideBytes
+        )
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _gpuEp,
+            GpuRingBase,
+            VulkanCapsuleProtocol.VkOpRegisterImageVmo,
+            0U,
+            AllocReqId(),
+            wh,
+            sf,
+            VulkanCapsuleProtocol.DesktopByteLength,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st == SipServiceProtocol.RpcOk {
+            outImageId = uint32(r0 & 0xFFFFFFFFUL)
+        }
+        return st
+    }
+
+    /// Derives a read-only sub-grant from window <paramref name="slot"/> and registers it zero-copy with GPU.VK.
+    /// @param slot Zero-based compositor window slot index.
+    /// @param outImageId Receives the allocated GPU.VK image identifier.
+    /// @returns RpcOk on success, or a negative RPC error code.
+    private func RegisterWindowSurfaceOnGpu(slot int32, out outImageId uint32) int32 {
+        outImageId = 0U
+        if _gpuEp == 0UL {
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        let roRights = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
+        var subGrant uint64 = 0UL
+        if SipAbi.VmoGrant(_winSurfaceVmo[slot], roRights, out subGrant) != 0L {
+            return SipServiceProtocol.RpcErrDenied
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_gpuEp, subGrant) {
+            let _ = SipAbi.CapRevoke(subGrant, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+
+        let wh = (uint64(_winH[slot]) << 32) | uint64(_winW[slot])
+        let sf = (uint64(VulkanCapsuleProtocol.VkFormatB8G8R8A8Unorm) << 32) | uint64(_winStride[slot])
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _gpuEp,
+            GpuRingBase,
+            VulkanCapsuleProtocol.VkOpRegisterImageVmo,
+            0U,
+            AllocReqId(),
+            wh,
+            sf,
+            _winByteLen[slot],
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st == SipServiceProtocol.RpcOk {
+            outImageId = uint32(r0 & 0xFFFFFFFFUL)
+        }
+        return st
+    }
+
+    /// Sends VkOpUnregisterImageVmo to GPU.VK when the GPU session is alive.
+    /// @param gpuImgId One-based GPU.VK image identifier.
+    private func UnregisterGpuImageBestEffort(gpuImgId uint32) void {
+        if _gpuEp == 0UL || gpuImgId == 0U {
+            return
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let _ = SipServiceProtocol.CallSessionBlocking(
+            _gpuEp,
+            GpuRingBase,
+            VulkanCapsuleProtocol.VkOpUnregisterImageVmo,
+            0U,
+            AllocReqId(),
+            uint64(gpuImgId),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+    }
+
+    /// Closes the active GPU.VK session endpoint and unmaps/closes its client-owned 4 KiB session ring VMO.
+    private func CloseGpuSession() void {
+        if _gpuEp != 0UL {
+            let _ = SipAbi.CapRevoke(_gpuEp, 0UL)
+            _gpuEp = 0UL
+        }
+        if _gpuRingVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, _gpuRingVmo, GpuRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(_gpuRingVmo, 1UL)
+            _gpuRingVmo = 0UL
+        }
+    }
+
+    /// Allocates the next monotonic 64-bit RPC correlation identifier.
+    /// @returns Unique non-zero request identifier.
+    private func AllocReqId() uint64 {
+        let id = _nextReqId
+        _nextReqId = _nextReqId + 1UL
+        return id
+    }
+}

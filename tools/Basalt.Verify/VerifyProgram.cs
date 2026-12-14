@@ -3,7 +3,7 @@ using System.IO;
 
 namespace Basalt.Verify
 {
-    /// <summary>Entry point orchestrating host tests, /Brepro checks, 17-assembly XML doc audits, invariant checks, and QEMU runs.</summary>
+    /// <summary>Entry point orchestrating host tests, /Brepro checks, 19-assembly XML doc audits, invariant checks, and QEMU runs.</summary>
     internal static class VerifyProgram
     {
         /// <summary>Runs the full Basalt verification pipeline for the requested mode and deterministic seed.</summary>
@@ -28,6 +28,8 @@ namespace Basalt.Verify
             string nvmeExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "NVME.EXE");
             string fsExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "FS.EXE");
             string shellExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "SHELL.EXE");
+            string gpuDrvExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GPUDRV.EXE");
+            string compExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "COMP.EXE");
             string abiFuzzExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "ABIFUZZ.EXE");
             string chaosExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "CHAOS.EXE");
             string wave3Exe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "WAVE3A.EXE");
@@ -66,6 +68,8 @@ namespace Basalt.Verify
                 PeImageAudit.VerifyPe32PlusWxAndSize(nvmeExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(fsExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(shellExe, PeImageAudit.MaxSipBytes);
+                PeImageAudit.VerifyPe32PlusWxAndSize(gpuDrvExe, PeImageAudit.MaxSipBytes);
+                PeImageAudit.VerifyPe32PlusWxAndSize(compExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(abiFuzzExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(chaosExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(wave3Exe, PeImageAudit.MaxSipBytes);

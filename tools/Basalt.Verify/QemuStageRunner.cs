@@ -98,7 +98,8 @@ namespace Basalt.Verify
                 runMode,
                 attachNvme: bootWithStorage,
                 enableVtd: bootWithStorage,
-                timeoutMs: bootWithStorage ? 30000 : 20000);
+                timeoutMs: bootWithStorage ? 30000 : 20000,
+                attachVirtioGpu: bootWithStorage);
             List<TelemetryEvent> events = TelemetryParser.Parse(serialOutput);
             AssertCommonStage1Events(events, runMode);
             AssertModeSpecificEvents(events, runMode, expectedSeed);
@@ -112,8 +113,9 @@ namespace Basalt.Verify
         /// <param name="attachNvme">True to attach a dedicated 16 MiB raw NVMe namespace with serial=deadbeef.</param>
         /// <param name="enableVtd">True to enable q35 split irqchip and intel-iommu with intremap, caching-mode, and EIM.</param>
         /// <param name="timeoutMs">Maximum wall-clock milliseconds allowed before killing QEMU.</param>
+        /// <param name="attachVirtioGpu">True to attach a modern virtio-gpu-pci endpoint behind Intel VT-d (iommu_platform=on).</param>
         /// <returns>Complete captured COM1 serial output.</returns>
-        private static string LaunchQemuAndReadSerial(string repoRoot, string runMode, bool attachNvme, bool enableVtd, int timeoutMs = 20000)
+        private static string LaunchQemuAndReadSerial(string repoRoot, string runMode, bool attachNvme, bool enableVtd, int timeoutMs = 20000, bool attachVirtioGpu = false)
         {
             string espImg = Path.Combine(repoRoot, "artifacts", "basalt-esp.img");
             string nvmeImg = Path.Combine(repoRoot, "artifacts", "basalt-nvme.img");
@@ -168,6 +170,10 @@ namespace Basalt.Verify
                     "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
                     "-device", "nvme,drive=nvmedisk,serial=deadbeef"
                 ]);
+            }
+            if (attachVirtioGpu)
+            {
+                qemuArgs.AddRange(["-device", "virtio-gpu-pci,iommu_platform=on,disable-legacy=on"]);
             }
 
             if (useKvm)
@@ -329,21 +335,25 @@ namespace Basalt.Verify
                 {
                     throw new InvalidOperationException("Boot mode tickless_idle expected 4 CPUs and 0 timer IRQs");
                 }
+                ulong expectedFrameHash = Wave3CFrameOracle.ComputeExpectedDesktopFrameHash();
                 TelemetryEvent handoff = TelemetryParser.RequirePass(events, "boot", "root_handoff");
                 if (handoff.GetUInt64("tsc_hz") == 0 ||
                     handoff.GetUInt64("child_ipc") != 1 ||
                     handoff.GetUInt64("vmo_reply") != 1 ||
                     handoff.GetUInt64("selective_vmo") != 1 ||
-                    handoff.GetUInt64("images_verified") != 12 ||
+                    handoff.GetUInt64("images_verified") != 14 ||
                     handoff.GetUInt64("live_sup_audit") != 1 ||
                     handoff.GetUInt64("gop_handoff") != 1 ||
                     handoff.GetUInt64("gpu_pci") != 1 ||
                     handoff.GetUInt64("wave3a_runtime") != 1 ||
                     handoff.GetUInt64("svc_bus") != 1 ||
                     handoff.GetUInt64("fs_persisted") != 1 ||
-                    handoff.GetUInt64("shell_pipes") != 1)
+                    handoff.GetUInt64("shell_pipes") != 1 ||
+                    handoff.GetUInt64("gpu_vk") != 1 ||
+                    handoff.GetUInt64("vk_comp") != 1 ||
+                    handoff.GetUInt64("frame_hash") != expectedFrameHash)
                 {
-                    throw new InvalidOperationException("Boot mode root_handoff telemetry mismatch");
+                    throw new InvalidOperationException($"Boot mode root_handoff telemetry mismatch (expected frame_hash=0x{expectedFrameHash:X16}, got=0x{handoff.GetUInt64("frame_hash"):X16})");
                 }
                 AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: true, expectVmosZero: true, expectLiveNonZero: false);
                 if (TelemetryParser.RequirePass(events, "boot", "ready").GetUInt64("smoke") != 1)

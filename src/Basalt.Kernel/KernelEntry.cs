@@ -323,14 +323,15 @@ namespace Basalt.Kernel
                 Telemetry.FieldDec("timer_irqs", bootIdleIrqs);
                 Telemetry.End();
 
-                ulong* handoffRes = stackalloc ulong[16];
+                ulong* handoffRes = stackalloc ulong[24];
                 bool handoffOk = RootBootHandoff.RunAutonomousSupervisor(
                     RootBootHandoff.RoleBootSelfCheck,
                     targetRounds: 1UL,
                     seed: config.Seed,
                     bootSmoke: config.BootSmoke,
-                    timeoutSeconds: 20UL,
-                    handoffRes);
+                    timeoutSeconds: 30UL,
+                    handoffRes,
+                    outResultCount: 24);
                 Telemetry.Begin("boot", "root_handoff", handoffOk ? "pass" : "fail");
                 Telemetry.FieldDec("tsc_hz", handoffRes[1]);
                 Telemetry.FieldDec("child_ipc", handoffRes[2]);
@@ -344,6 +345,9 @@ namespace Basalt.Kernel
                 Telemetry.FieldDec("svc_bus", handoffRes[13]);
                 Telemetry.FieldDec("fs_persisted", handoffRes[14]);
                 Telemetry.FieldDec("shell_pipes", handoffRes[15]);
+                Telemetry.FieldDec("gpu_vk", handoffRes[16]);
+                Telemetry.FieldDec("vk_comp", handoffRes[17]);
+                Telemetry.FieldHex("frame_hash", handoffRes[18]);
                 Telemetry.End();
                 if (!handoffOk)
                 {
@@ -361,6 +365,10 @@ namespace Basalt.Kernel
                     SerialCom1.WriteHex(handoffRes[14]);
                     SerialCom1.Write(" sh=");
                     SerialCom1.WriteHex(handoffRes[15]);
+                    SerialCom1.Write(" gvk=");
+                    SerialCom1.WriteHex(handoffRes[16]);
+                    SerialCom1.Write(" cmp=");
+                    SerialCom1.WriteHex(handoffRes[17]);
                     SerialCom1.WriteLine(")");
                     GopConsole.FillBanner(0x00CC2222u, 32);
                     CpuNative.QemuExit(0x21);

@@ -24,6 +24,9 @@ namespace Basalt.Sip.Runtime
         /// <summary>ReadyToRun module header magic signature ("RTR\0").</summary>
         private const uint ReadyToRunMagic = 0x0052_5452u;
 
+        /// <summary>ReadyToRun section identifier for the 4-byte relative pointer GCStaticRegion fixup table.</summary>
+        private const uint SectionGcStaticRegion = 0x0000_00C9u;
+
         /// <summary>ReadyToRun section identifier for the compact NativeArray of interface dispatch cell descriptors.</summary>
         private const uint SectionInterfaceDispatchCellInfo = 0x0000_00D1u;
 
@@ -99,7 +102,59 @@ namespace Basalt.Sip.Runtime
                         _nativeRefsStart = ptr;
                         _nativeRefsBytes = len;
                     }
+                    else if (id == SectionGcStaticRegion)
+                    {
+                        InitializeGcStaticRegion(ptr, len);
+                    }
                 }
+            }
+        }
+
+        /// <summary>Allocates and pre-initializes static reference-type holder objects for all ReadyToRun GCStaticRegion cells.</summary>
+        /// <param name="regionStart">Start pointer of the 4-byte relative pointer GCStaticRegion table.</param>
+        /// <param name="regionBytes">Byte length of the GCStaticRegion table.</param>
+        private static void InitializeGcStaticRegion(byte* regionStart, uint regionBytes)
+        {
+            if (regionStart == null || regionBytes < 4u)
+            {
+                return;
+            }
+
+            uint count = regionBytes >> 2;
+            for (uint i = 0; i < count; i++)
+            {
+                byte* entryAddr = regionStart + ((nuint)i * 4u);
+                byte* cell = entryAddr + *(int*)entryAddr;
+                int mtRelRaw = *(int*)cell;
+                if ((mtRelRaw & 1) == 0)
+                {
+                    continue;
+                }
+
+                MethodTable* mt = (mtRelRaw & 4) != 0
+                    ? *(MethodTable**)(cell + (mtRelRaw & ~7))
+                    : (MethodTable*)(cell + (mtRelRaw & ~3));
+                if (mt == null)
+                {
+                    ThrowHelpers.ThrowNullReferenceException();
+                }
+
+                ulong payloadBytes = mt->BaseSize >= 8u ? (ulong)(mt->BaseSize - 8u) : 16UL;
+                byte* mem = SipLocalHeap.AllocZeroed(payloadBytes);
+                if (mem == null)
+                {
+                    ThrowHelpers.ThrowOverflowException();
+                }
+
+                *(MethodTable**)mem = mt;
+                if ((mtRelRaw & 2) != 0 && mt->BaseSize > 16u)
+                {
+                    byte* preInitAddr = (cell + 4) + *(int*)(cell + 4);
+                    SipLocalHeap.MemCopy(mem + 8, preInitAddr, mt->BaseSize - 16u);
+                }
+
+                SipLocalHeap.MemoryFence();
+                *(byte**)cell = mem;
             }
         }
 

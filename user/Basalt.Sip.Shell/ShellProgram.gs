@@ -58,6 +58,18 @@ public shared class ShellProgram {
         }
 
         let seed = SipAbi.ReadU64(ResultBase + 0x08UL)
+        let gopByteLen = SipAbi.ReadU64(ResultBase + 0x60UL)
+        let gopDims = SipAbi.ReadU64(ResultBase + 0x68UL)
+        let gopFmtStride = SipAbi.ReadU64(ResultBase + 0x70UL)
+        let gopWidth = uint32(gopDims & 0xFFFFFFFFUL)
+        let gopHeight = uint32(gopDims >> 32)
+        let gopStride = uint32(gopFmtStride & 0xFFFFFFFFUL)
+        let gopFormat = uint32(gopFmtStride >> 32)
+        var gopRoVmo uint64 = 0UL
+        if gopByteLen > 0UL {
+            let _ = SipServiceProtocol.RecvHandleBlocking(childBootEp, out gopRoVmo)
+        }
+
         var fsEp uint64 = 0UL
         var fsRingVmo uint64 = 0UL
         if !ConnectService(
@@ -69,16 +81,55 @@ public shared class ShellProgram {
             out fsEp,
             out fsRingVmo
         ) {
-            WriteResultAndCleanup(0xDEAD4001UL, 0UL, 0UL, 0UL, dirEp, dirRingVmo, resVmo, fsEp, fsRingVmo)
+            if gopRoVmo != 0UL {
+                let _ = SipAbi.CapRevoke(gopRoVmo, 1UL)
+            }
+            WriteResultAndCleanup(
+                0xDEAD4001UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                dirEp,
+                dirRingVmo,
+                resVmo,
+                fsEp,
+                fsRingVmo
+            )
             return
         }
 
         let ctx = ShellContext(dirEp, DirRingBase, fsEp, FsRingBase, ScratchBase)
         ctx.NextReqId = 2UL
 
-        let status = ExecuteVerificationPipelines(ctx, seed)
+        var status = ExecuteVerificationPipelines(ctx, seed)
         let roDenials = ctx.RoWriteDenialsVerified
         let filesVerified = ctx.FilesVerified
+
+        var gpuVkOk uint64 = 0UL
+        var vkCompOk uint64 = 0UL
+        var frameHash uint64 = 0UL
+        if status == 1UL {
+            if !ShellGraphicsPipeline.ExecuteAndVerify(
+                ctx,
+                gopRoVmo,
+                gopByteLen,
+                gopWidth,
+                gopHeight,
+                gopStride,
+                gopFormat,
+                out gpuVkOk,
+                out vkCompOk,
+                out frameHash
+            ) {
+                status = gpuVkOk
+            }
+        }
+        if gopRoVmo != 0UL {
+            let _ = SipAbi.CapRevoke(gopRoVmo, 1UL)
+        }
         SipHeap.Release(ctx)
 
         let svcBusOk = if status == 1UL {
@@ -86,7 +137,20 @@ public shared class ShellProgram {
         } else {
             0UL
         }
-        WriteResultAndCleanup(status, svcBusOk, filesVerified, roDenials, dirEp, dirRingVmo, resVmo, fsEp, fsRingVmo)
+        WriteResultAndCleanup(
+            status,
+            svcBusOk,
+            filesVerified,
+            roDenials,
+            gpuVkOk,
+            vkCompOk,
+            frameHash,
+            dirEp,
+            dirRingVmo,
+            resVmo,
+            fsEp,
+            fsRingVmo
+        )
     }
 
     /// Executes all four structured G# capability pipelines including live NVMe crash injection, respawn detection, and persisted remount verification.
@@ -294,14 +358,17 @@ public shared class ShellProgram {
         return 1UL
     }
 
-    /// Checks that both BLK.NVME (with expected restart count) and FS.ROOT are present and healthy in <paramref name="items"/>.
+    /// Checks that BLK.NVME (with expected restart count), FS.ROOT, GPU.VK, UI.COMP, and SUP.DIR are present and healthy in <paramref name="items"/>.
     /// @param items Typed objects emitted by SvcListStage and WhereHealthyServiceStage.
     /// @param count Count of objects in <paramref name="items"/>.
     /// @param expectedNvmeRestarts Expected RestartCount on BLK.NVME.
-    /// @returns True when both services match.
+    /// @returns True when all five services match.
     private func VerifyServicesPresent(items[]ShellObject, count int32, expectedNvmeRestarts uint32) bool {
         var foundNvme = false
         var foundFs = false
+        var foundGpu = false
+        var foundComp = false
+        var foundSup = false
         var i int32 = 0
         while i < count {
             let item = items[i]
@@ -314,10 +381,19 @@ public shared class ShellProgram {
                 if item.ServiceTag == SipServiceProtocol.ServiceTagFsRoot && item.IsHealthy {
                     foundFs = true
                 }
+                if item.ServiceTag == VulkanCapsuleProtocol.ServiceTagGpuVk && item.IsHealthy {
+                    foundGpu = true
+                }
+                if item.ServiceTag == VulkanCapsuleProtocol.ServiceTagUiComp && item.IsHealthy {
+                    foundComp = true
+                }
+                if item.ServiceTag == SipServiceProtocol.ServiceTagSupDir && item.IsHealthy {
+                    foundSup = true
+                }
             }
             i = i + 1
         }
-        return foundNvme && foundFs
+        return foundNvme && foundFs && foundGpu && foundComp && foundSup
     }
 
     /// Allocates a client-owned 4 KiB session ring VMO and requests a brokered peer-to-peer service channel from SUP.DIR.
@@ -329,7 +405,7 @@ public shared class ShellProgram {
     /// @param outClientEp Receives the connected client session endpoint handle.
     /// @param outRingVmo Receives the client-owned root 4 KiB ring VMO handle.
     /// @returns True when the brokered connection succeeded.
-    private func ConnectService(
+    public func ConnectService(
         dirEp uint64,
         dirRingVaddr uint64,
         serviceTag uint64,
@@ -423,6 +499,9 @@ public shared class ShellProgram {
     /// @param svcBusOk 1UL when service bus checks passed.
     /// @param filesVerified Total verified file payload reads.
     /// @param roDenials Total verified read-only write-denial checks.
+    /// @param gpuVkOk 1UL when Vulkan GPU driver checks passed.
+    /// @param vkCompOk 1UL when compositor and GPU crash recovery checks passed.
+    /// @param frameHash Verified 64-bit FNV-1a desktop scanout frame digest.
     /// @param dirEp Supervisor directory endpoint handle.
     /// @param dirRingVmo Derived directory ring VMO handle.
     /// @param resVmo Derived shell result VMO handle.
@@ -433,6 +512,9 @@ public shared class ShellProgram {
         svcBusOk uint64,
         filesVerified uint64,
         roDenials uint64,
+        gpuVkOk uint64,
+        vkCompOk uint64,
+        frameHash uint64,
         dirEp uint64,
         dirRingVmo uint64,
         resVmo uint64,
@@ -442,6 +524,9 @@ public shared class ShellProgram {
         SipAbi.WriteU64(ResultBase + 0x10UL, svcBusOk)
         SipAbi.WriteU64(ResultBase + 0x18UL, filesVerified)
         SipAbi.WriteU64(ResultBase + 0x20UL, roDenials)
+        SipAbi.WriteU64(ResultBase + 0x28UL, gpuVkOk)
+        SipAbi.WriteU64(ResultBase + 0x30UL, vkCompOk)
+        SipAbi.WriteU64(ResultBase + 0x38UL, frameHash)
         SipAbi.MemoryFence()
         SipAbi.WriteU64(ResultBase + 0x00UL, status)
         SipAbi.MemoryFence()

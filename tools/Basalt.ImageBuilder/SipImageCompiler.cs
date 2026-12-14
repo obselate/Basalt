@@ -6,7 +6,7 @@ namespace Basalt.ImageBuilder
     /// <summary>Compiles Ring-3 G# NativeAOT SIP projects and unmodified Stage 4 ELF64/PE32+ guest binaries deterministically.</summary>
     internal static class SipImageCompiler
     {
-        /// <summary>Builds ZeroCore facades, SIP runtime, SUPERVISOR.EXE, RINGBENCH.EXE, PICOHOST.EXE, NVME.EXE, FS.EXE, SHELL.EXE, ABIFUZZ.EXE, CHAOS.EXE, ABICLIENT.EXE, WAVE3A.EXE, GUESTELF.ELF, and GUESTPE.EXE.</summary>
+        /// <summary>Builds ZeroCore facades, SIP runtime, SUPERVISOR.EXE, RINGBENCH.EXE, PICOHOST.EXE, NVME.EXE, FS.EXE, SHELL.EXE, GPUDRV.EXE, COMP.EXE, ABIFUZZ.EXE, CHAOS.EXE, ABICLIENT.EXE, WAVE3A.EXE, GUESTELF.ELF, and GUESTPE.EXE.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="ilcPath">Resolved path to the ilc 11.0.0 compiler executable.</param>
         /// <param name="objDir">Intermediate native object output directory.</param>
@@ -16,6 +16,8 @@ namespace Basalt.ImageBuilder
         /// <param name="nvmeOutExe">Destination PE32+ path for NVME.EXE.</param>
         /// <param name="fsOutExe">Destination PE32+ path for FS.EXE.</param>
         /// <param name="shellOutExe">Destination PE32+ path for SHELL.EXE.</param>
+        /// <param name="gpuDrvOutExe">Destination PE32+ path for GPUDRV.EXE.</param>
+        /// <param name="compOutExe">Destination PE32+ path for COMP.EXE.</param>
         /// <param name="abiFuzzOutExe">Destination PE32+ path for ABIFUZZ.EXE.</param>
         /// <param name="chaosOutExe">Destination PE32+ path for CHAOS.EXE.</param>
         /// <param name="abiClientOutExe">Destination PE32+ path for ABICLIENT current build verification.</param>
@@ -34,6 +36,8 @@ namespace Basalt.ImageBuilder
             string nvmeOutExe,
             string fsOutExe,
             string shellOutExe,
+            string gpuDrvOutExe,
+            string compOutExe,
             string abiFuzzOutExe,
             string chaosOutExe,
             string abiClientOutExe,
@@ -53,6 +57,8 @@ namespace Basalt.ImageBuilder
             string nvmeProj = Path.Combine(repoRoot, "user", "Basalt.Sip.NvmeDriver", "Basalt.Sip.NvmeDriver.gsproj");
             string fsProj = Path.Combine(repoRoot, "user", "Basalt.Sip.Fs", "Basalt.Sip.Fs.gsproj");
             string shellProj = Path.Combine(repoRoot, "user", "Basalt.Sip.Shell", "Basalt.Sip.Shell.gsproj");
+            string gpuDrvProj = Path.Combine(repoRoot, "user", "Basalt.Sip.GpuDriver", "Basalt.Sip.GpuDriver.gsproj");
+            string compProj = Path.Combine(repoRoot, "user", "Basalt.Sip.Compositor", "Basalt.Sip.Compositor.gsproj");
             string abiFuzzProj = Path.Combine(repoRoot, "user", "Basalt.Sip.AbiFuzzer", "Basalt.Sip.AbiFuzzer.gsproj");
             string chaosProj = Path.Combine(repoRoot, "user", "Basalt.Sip.ChaosInspector", "Basalt.Sip.ChaosInspector.gsproj");
             string abiClientProj = Path.Combine(repoRoot, "user", "Basalt.Sip.AbiClient", "Basalt.Sip.AbiClient.gsproj");
@@ -68,6 +74,8 @@ namespace Basalt.ImageBuilder
             BuildDotnetProject(nvmeProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(fsProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(shellProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(gpuDrvProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(compProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(abiFuzzProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(chaosProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(abiClientProj, repoRoot, noIncremental, runProcess);
@@ -249,6 +257,40 @@ namespace Basalt.ImageBuilder
                 [shellObj, sipAbiObj],
                 "0x140000000",
                 shellOutExe,
+                runProcess);
+
+            string gpuDrvDll = Path.Combine(repoRoot, "user", "Basalt.Sip.GpuDriver", "bin", "Release", "net11.0", "Basalt.Sip.GpuDriver.dll");
+            string gpuDrvObj = Path.Combine(objDir, "Basalt.Sip.GpuDriver.obj");
+            CompileAndLinkSip(
+                repoRoot,
+                ilcPath,
+                gpuDrvDll,
+                sipHeapDll,
+                sipRuntimeDll,
+                zeroCoreDll,
+                sysRuntimeDll,
+                sysInteropDll,
+                gpuDrvObj,
+                [gpuDrvObj, sipAbiObj],
+                "0x140000000",
+                gpuDrvOutExe,
+                runProcess);
+
+            string compDll = Path.Combine(repoRoot, "user", "Basalt.Sip.Compositor", "bin", "Release", "net11.0", "Basalt.Sip.Compositor.dll");
+            string compObj = Path.Combine(objDir, "Basalt.Sip.Compositor.obj");
+            CompileAndLinkSip(
+                repoRoot,
+                ilcPath,
+                compDll,
+                sipHeapDll,
+                sipRuntimeDll,
+                zeroCoreDll,
+                sysRuntimeDll,
+                sysInteropDll,
+                compObj,
+                [compObj, sipAbiObj],
+                "0x140000000",
+                compOutExe,
                 runProcess);
 
             string abiFuzzDll = Path.Combine(repoRoot, "user", "Basalt.Sip.AbiFuzzer", "bin", "Release", "net11.0", "Basalt.Sip.AbiFuzzer.dll");

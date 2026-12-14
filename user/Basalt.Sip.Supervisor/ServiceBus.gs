@@ -142,23 +142,32 @@ public shared class ServiceBus {
     /// Running monotonic control-RPC correlation counter.
     private var _nextCtrlReqId uint64 = 1UL
 
-    /// Boots NVME.EXE, FS.EXE, and SHELL.EXE via the production service bus, verifies all pipelines including live NVMe crash/respawn persistence, and leaves NVME.EXE and FS.EXE resident.
+    /// Boots NVME.EXE, FS.EXE, GPUDRV.EXE, COMP.EXE, and SHELL.EXE via the production service bus, verifies all storage and graphics pipelines, and leaves core services resident.
     /// @param bootInfoVaddr Mapped virtual base address of BasaltBootInfo v1.
     /// @param seed Deterministic 64-bit boot seed.
-    /// @param outSvcBusOk Receives 1 when service bus brokering and NVMe respawn succeeded, or an error diagnostic.
+    /// @param outSvcBusOk Receives 1 when service bus brokering and driver respawns succeeded, or an error diagnostic.
     /// @param outFsPersistedOk Receives 1 when BasaltFS v1 persisted across NVMe driver respawn, or 0.
     /// @param outShellPipesOk Receives 1 when all structured G# shell capability pipelines passed, or 0.
-    /// @returns True when all Wave 3B service bus, filesystem, and shell checks succeeded.
+    /// @param outGpuVkOk Receives 1 when GPU.VK virtio-gpu-pci VT-d DMA, timeline semaphores, and respawn succeeded, or an error diagnostic.
+    /// @param outVkCompOk Receives 1 when UI.COMP multi-window composition and GPU crash recovery succeeded, or 0.
+    /// @param outFrameHash Receives the verified 64-bit FNV-1a digest of the composited 640x480 desktop scanout frame.
+    /// @returns True when all Wave 3B and Wave 3C service bus, storage, graphics, compositor, and shell checks succeeded.
     public func BootAndVerifyWave3BStack(
         bootInfoVaddr uint64,
         seed uint64,
         out outSvcBusOk uint64,
         out outFsPersistedOk uint64,
-        out outShellPipesOk uint64
+        out outShellPipesOk uint64,
+        out outGpuVkOk uint64,
+        out outVkCompOk uint64,
+        out outFrameHash uint64
     ) bool {
         outSvcBusOk = 0UL
         outFsPersistedOk = 0UL
         outShellPipesOk = 0UL
+        outGpuVkOk = 0UL
+        outVkCompOk = 0UL
+        outFrameHash = 0UL
         _seed = seed
         _nextCtrlReqId = 1UL
         _nvmeRestartCount = 0U
@@ -270,6 +279,13 @@ public shared class ServiceBus {
             return false
         }
 
+        if !GraphicsServiceHost.StartGraphicsStack(bootInfoVaddr, _faultEp, TrackedHandlesBase) {
+            outGpuVkOk = GraphicsServiceHost.LastStartError
+            ShutdownAllServices()
+            outSvcBusOk = 0xDEAD3C01UL
+            return false
+        }
+
         var shellDirRingVmo uint64 = 0UL
         var shellResVmo uint64 = 0UL
         var supShellDirEp uint64 = 0UL
@@ -300,8 +316,22 @@ public shared class ServiceBus {
         }
 
         SipServiceProtocol.InitSessionRing(ShellDirRingBase, 1U)
-        SipAbi.MemZero(ShellResultBase, 64UL)
+        SipAbi.MemZero(ShellResultBase, 128UL)
         SipAbi.WriteU64(ShellResultBase + 0x08UL, _seed)
+        let shellGopLen = if GraphicsServiceHost.GopVmoHandle != 0UL {
+            GraphicsServiceHost.GopByteLen
+        } else {
+            0UL
+        }
+        SipAbi.WriteU64(ShellResultBase + 0x60UL, shellGopLen)
+        SipAbi.WriteU64(
+            ShellResultBase + 0x68UL,
+            (uint64(GraphicsServiceHost.GopHeight) << 32) | uint64(GraphicsServiceHost.GopWidth)
+        )
+        SipAbi.WriteU64(
+            ShellResultBase + 0x70UL,
+            (uint64(GraphicsServiceHost.GopFormat) << 32) | uint64(GraphicsServiceHost.GopStride)
+        )
         SipAbi.MemoryFence()
 
         var shellTracked uint64 = 0UL
@@ -336,6 +366,17 @@ public shared class ServiceBus {
         if sentShellBoot {
             sentShellBoot = SipServiceProtocol.SendHandleBlocking(shellBootEp, shellResGrant)
         }
+        if sentShellBoot && shellGopLen > 0UL {
+            var shellGopRoGrant uint64 = 0UL
+            sentShellBoot = SipAbi.VmoGrant(
+                GraphicsServiceHost.GopVmoHandle,
+                SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer,
+                out shellGopRoGrant
+            ) == 0L
+            if sentShellBoot {
+                sentShellBoot = SipServiceProtocol.SendHandleBlocking(shellBootEp, shellGopRoGrant)
+            }
+        }
         if !sentShellBoot {
             CleanupShellResources(
                 shellTask,
@@ -363,6 +404,11 @@ public shared class ServiceBus {
             if DrainDirectoryEndpoint(_fsDirSupEp, FsDirRingBase) {
                 didWork = true
             }
+            if GraphicsServiceHost.CompDirSupEp != 0UL {
+                if DrainDirectoryEndpoint(GraphicsServiceHost.CompDirSupEp, GraphicsServiceHost.CompDirRingBase) {
+                    didWork = true
+                }
+            }
             if DrainDirectoryEndpoint(supShellDirEp, ShellDirRingBase) {
                 didWork = true
             }
@@ -376,11 +422,12 @@ public shared class ServiceBus {
             if !didWork {
                 SipAbi.WriteU64(WaitSetBase + 0x00UL, _faultEp)
                 SipAbi.WriteU64(WaitSetBase + 0x08UL, _fsDirSupEp)
-                SipAbi.WriteU64(WaitSetBase + 0x10UL, supShellDirEp)
-                SipAbi.WriteU64(WaitSetBase + 0x18UL, shellThread)
+                SipAbi.WriteU64(WaitSetBase + 0x10UL, GraphicsServiceHost.CompDirSupEp)
+                SipAbi.WriteU64(WaitSetBase + 0x18UL, supShellDirEp)
+                SipAbi.WriteU64(WaitSetBase + 0x20UL, shellThread)
                 SipAbi.MemoryFence()
                 var waitIdx uint64 = 0UL
-                let wSt = SipAbi.WaitSetWait(_waitSetVmo, 0UL, 4UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+                let wSt = SipAbi.WaitSetWait(_waitSetVmo, 0UL, 5UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
                 if wSt == -10L {
                     let _ = DrainFaultsAndRespawn()
                     if SipAbi.WaitSetWait(0UL, shellThread, 1UL, SipAbi.WaitAny, 0UL, out thIdx) == 0L {
@@ -400,6 +447,9 @@ public shared class ServiceBus {
         let shellStatus = SipAbi.ReadU64(ShellResultBase + 0x00UL)
         let filesVerified = SipAbi.ReadU64(ShellResultBase + 0x18UL)
         let roDenials = SipAbi.ReadU64(ShellResultBase + 0x20UL)
+        let gpuVkOk = SipAbi.ReadU64(ShellResultBase + 0x28UL)
+        let vkCompOk = SipAbi.ReadU64(ShellResultBase + 0x30UL)
+        let frameHash = SipAbi.ReadU64(ShellResultBase + 0x38UL)
 
         CleanupShellResources(
             shellTask,
@@ -413,6 +463,10 @@ public shared class ServiceBus {
             shellResVmo
         )
 
+        outGpuVkOk = gpuVkOk
+        outVkCompOk = vkCompOk
+        outFrameHash = frameHash
+
         if shellStatus != 1UL {
             ShutdownAllServices()
             outSvcBusOk = shellStatus
@@ -423,7 +477,14 @@ public shared class ServiceBus {
             outSvcBusOk = 0xDEAD3B0AUL
             return false
         }
-        if filesVerified != 3UL || roDenials != 3UL {
+        if GraphicsServiceHost.GpuRestartCount != 1U ||
+            GraphicsServiceHost.GpuHealthy == 0U ||
+            GraphicsServiceHost.CompHealthy == 0U {
+            ShutdownAllServices()
+            outSvcBusOk = 0xDEAD3C02UL
+            return false
+        }
+        if filesVerified != 3UL || roDenials != 3UL || gpuVkOk != 1UL || vkCompOk != 1UL || frameHash == 0UL {
             ShutdownAllServices()
             outSvcBusOk = 0xDEAD3B0BUL
             return false
@@ -435,11 +496,13 @@ public shared class ServiceBus {
         return true
     }
 
-    /// Cleanly shuts down resident FS.EXE and NVME.EXE services and releases all ServiceBus VMOs, handles, and DeviceCap leases.
+    /// Cleanly shuts down resident COMP.EXE, GPUDRV.EXE, FS.EXE, and NVME.EXE services and releases all ServiceBus VMOs, handles, and DeviceCap leases.
     public func ShutdownAllServices() void {
         if _initialized == 0UL {
             return
         }
+
+        GraphicsServiceHost.ShutdownGraphicsStack()
 
         if _fsTask != 0UL {
             if _fsHealthy != 0U && _fsCtrlEp != 0UL {
@@ -733,6 +796,8 @@ public shared class ServiceBus {
                 TeardownNvmeResources()
                 _nvmeRestartCount = _nvmeRestartCount + 1U
                 let _ = StartNvmeService()
+            } else if faultingTag == GraphicsServiceHost.GpuLaunchTag {
+                let _ = GraphicsServiceHost.RespawnGpuDriver()
             }
         }
         return processed
@@ -742,7 +807,7 @@ public shared class ServiceBus {
     /// @param dirEp Supervisor-side directory channel endpoint handle.
     /// @param dirRingVaddr Mapped 4 KiB directory session ring virtual base address.
     /// @returns True when at least one request was processed.
-    private func DrainDirectoryEndpoint(dirEp uint64, dirRingVaddr uint64) bool {
+    public func DrainDirectoryEndpoint(dirEp uint64, dirRingVaddr uint64) bool {
         var processed = false
         var opCode uint32 = 0U
         var flags uint32 = 0U
@@ -888,12 +953,20 @@ public shared class ServiceBus {
             return st
         }
 
+        if targetServiceTag == VulkanCapsuleProtocol.ServiceTagGpuVk {
+            return GraphicsServiceHost.AcceptGpuClient(serverEp, serverRingGrant, AllocCtrlReqId())
+        }
+
+        if targetServiceTag == VulkanCapsuleProtocol.ServiceTagUiComp {
+            return GraphicsServiceHost.AcceptCompClient(serverEp, serverRingGrant, AllocCtrlReqId())
+        }
+
         let _ = SipAbi.CapRevoke(serverEp, 0UL)
         let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
         return SipServiceProtocol.RpcErrNotFound
     }
 
-    /// Writes 32-byte registered service descriptors for BLK.NVME and FS.ROOT into a caller-transferred output VMO grant.
+    /// Writes 32-byte registered service descriptors for BLK.NVME, FS.ROOT, GPU.VK, UI.COMP, and SUP.DIR into a caller-transferred output VMO grant.
     /// @param callerDirEp Calling client's directory endpoint handle.
     /// @param outCount Receives the number of 32-byte service records written.
     /// @returns RpcOk on success, or an explicit negative RPC error code.
@@ -910,7 +983,7 @@ public shared class ServiceBus {
             return SipServiceProtocol.RpcErrDenied
         }
 
-        SipAbi.MemZero(DirListScratchBase, 128UL)
+        SipAbi.MemZero(DirListScratchBase, 256UL)
         SipAbi.WriteU64(DirListScratchBase + 0x00UL, SipServiceProtocol.ServiceTagBlockNvme)
         SipAbi.WriteU64(DirListScratchBase + 0x08UL, _nvmeLaunchTag)
         SipAbi.WriteU32(DirListScratchBase + 0x10UL, _nvmeRestartCount)
@@ -922,11 +995,29 @@ public shared class ServiceBus {
         SipAbi.WriteU32(DirListScratchBase + 0x30UL, 0U)
         SipAbi.WriteU32(DirListScratchBase + 0x34UL, _fsSessions)
         SipAbi.WriteU32(DirListScratchBase + 0x38UL, _fsHealthy)
+
+        SipAbi.WriteU64(DirListScratchBase + 0x40UL, VulkanCapsuleProtocol.ServiceTagGpuVk)
+        SipAbi.WriteU64(DirListScratchBase + 0x48UL, GraphicsServiceHost.GpuLaunchTag)
+        SipAbi.WriteU32(DirListScratchBase + 0x50UL, GraphicsServiceHost.GpuRestartCount)
+        SipAbi.WriteU32(DirListScratchBase + 0x54UL, GraphicsServiceHost.GpuSessions)
+        SipAbi.WriteU32(DirListScratchBase + 0x58UL, GraphicsServiceHost.GpuHealthy)
+
+        SipAbi.WriteU64(DirListScratchBase + 0x60UL, VulkanCapsuleProtocol.ServiceTagUiComp)
+        SipAbi.WriteU64(DirListScratchBase + 0x68UL, GraphicsServiceHost.CompLaunchTag)
+        SipAbi.WriteU32(DirListScratchBase + 0x70UL, 0U)
+        SipAbi.WriteU32(DirListScratchBase + 0x74UL, GraphicsServiceHost.CompSessions)
+        SipAbi.WriteU32(DirListScratchBase + 0x78UL, GraphicsServiceHost.CompHealthy)
+
+        SipAbi.WriteU64(DirListScratchBase + 0x80UL, SipServiceProtocol.ServiceTagSupDir)
+        SipAbi.WriteU64(DirListScratchBase + 0x88UL, 0x3B000001UL)
+        SipAbi.WriteU32(DirListScratchBase + 0x90UL, 0U)
+        SipAbi.WriteU32(DirListScratchBase + 0x94UL, 3U)
+        SipAbi.WriteU32(DirListScratchBase + 0x98UL, 1U)
         SipAbi.MemoryFence()
 
         let _ = SipAbi.VmoUnmap(0UL, outVmoGrant, DirListScratchBase, 0UL, 4096UL)
         let _ = SipAbi.CapRevoke(outVmoGrant, 1UL)
-        outCount = 2UL
+        outCount = 5UL
         return SipServiceProtocol.RpcOk
     }
 
@@ -1056,7 +1147,7 @@ public shared class ServiceBus {
 
     /// Allocates the next monotonic control-RPC correlation identifier.
     /// @returns Non-zero 64-bit request identifier.
-    private func AllocCtrlReqId() uint64 {
+    public func AllocCtrlReqId() uint64 {
         let id = _nextCtrlReqId
         _nextCtrlReqId = _nextCtrlReqId + 1UL
         return id
