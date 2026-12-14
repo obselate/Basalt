@@ -1,0 +1,4 @@
+LIBRARY SCENEDLL.DLL
+EXPORTS
+    SceneDllComputeDigest
+    SceneDllGetAttachState

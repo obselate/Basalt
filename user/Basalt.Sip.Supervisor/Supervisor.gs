@@ -611,6 +611,10 @@ public shared class SupervisorProgram {
         var picoElfOk uint64 = 0UL
         var picoPeOk uint64 = 0UL
         var picoFrameHash uint64 = 0UL
+        var cRustElfOk uint64 = 0UL
+        var cWin64PeOk uint64 = 0UL
+        var cRustFsOk uint64 = 0UL
+        var cRustFrameHash uint64 = 0UL
         if !ServiceBus.BootAndVerifyWave3BStack(
             bootInfoVaddr,
             seed,
@@ -622,7 +626,11 @@ public shared class SupervisorProgram {
             out frameHash,
             out picoElfOk,
             out picoPeOk,
-            out picoFrameHash
+            out picoFrameHash,
+            out cRustElfOk,
+            out cWin64PeOk,
+            out cRustFsOk,
+            out cRustFrameHash
         ) {
             SipAbi.WriteU64(resultVaddr + 0x40UL, gopOk)
             SipAbi.WriteU64(resultVaddr + 0x48UL, gpuOk)
@@ -636,6 +644,10 @@ public shared class SupervisorProgram {
             SipAbi.WriteU64(resultVaddr + 0x98UL, picoElfOk)
             SipAbi.WriteU64(resultVaddr + 0xA0UL, picoPeOk)
             SipAbi.WriteU64(resultVaddr + 0xA8UL, picoFrameHash)
+            SipAbi.WriteU64(resultVaddr + 0xB0UL, cRustElfOk)
+            SipAbi.WriteU64(resultVaddr + 0xB8UL, cWin64PeOk)
+            SipAbi.WriteU64(resultVaddr + 0xC0UL, cRustFsOk)
+            SipAbi.WriteU64(resultVaddr + 0xC8UL, cRustFrameHash)
             SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD110DUL)
             SipAbi.MemoryFence()
             return
@@ -667,6 +679,10 @@ public shared class SupervisorProgram {
         SipAbi.WriteU64(resultVaddr + 0x98UL, picoElfOk)
         SipAbi.WriteU64(resultVaddr + 0xA0UL, picoPeOk)
         SipAbi.WriteU64(resultVaddr + 0xA8UL, picoFrameHash)
+        SipAbi.WriteU64(resultVaddr + 0xB0UL, cRustElfOk)
+        SipAbi.WriteU64(resultVaddr + 0xB8UL, cWin64PeOk)
+        SipAbi.WriteU64(resultVaddr + 0xC0UL, cRustFsOk)
+        SipAbi.WriteU64(resultVaddr + 0xC8UL, cRustFrameHash)
         SipAbi.MemoryFence()
         SipAbi.WriteU64(resultVaddr + 0x00UL, 1UL)
         SipAbi.MemoryFence()

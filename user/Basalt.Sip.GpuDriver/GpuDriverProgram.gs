@@ -6,10 +6,10 @@ import System.Runtime.InteropServices
 /// Multi-client Ring-3 G# Vulkan GPU driver capsule serving GPU.VK over zero-copy session rings, VT-d DMA, MSI-X, and GOP WC scanout.
 public shared class GpuDriverProgram {
     /// Maximum concurrent client sessions supported by GPUDRV.EXE.
-    private const MaxClients int32 = 4
+    private const MaxClients int32 = 8
 
     /// Maximum concurrently registered Vulkan timeline semaphore VMOs.
-    private const MaxTimelines int32 = 8
+    private const MaxTimelines int32 = 16
 
     /// Virtual mapping base for the 4 KiB Supervisor control session ring.
     private const CtrlRingVaddr uint64 = 0x0000008001000000UL
@@ -27,28 +27,28 @@ public shared class GpuDriverProgram {
     private const TimelineBase uint64 = 0x0000008001300000UL
 
     /// Per-client session active flags.
-    private var _clientActive[]uint32 = [4]uint32{}
+    private var _clientActive[]uint32 = [8]uint32{}
 
     /// Per-client channel endpoint handles.
-    private var _clientEp[]uint64 = [4]uint64{}
+    private var _clientEp[]uint64 = [8]uint64{}
 
     /// Per-client 4 KiB session ring VMO grants.
-    private var _clientRingVmo[]uint64 = [4]uint64{}
+    private var _clientRingVmo[]uint64 = [8]uint64{}
 
     /// Per-client registered command buffer VMO grants.
-    private var _clientCmdVmo[]uint64 = [4]uint64{}
+    private var _clientCmdVmo[]uint64 = [8]uint64{}
 
     /// Per-client registered command buffer byte lengths.
-    private var _clientCmdBytes[]uint64 = [4]uint64{}
+    private var _clientCmdBytes[]uint64 = [8]uint64{}
 
     /// Per-timeline semaphore active flags.
-    private var _tlActive[]uint32 = [8]uint32{}
+    private var _tlActive[]uint32 = [16]uint32{}
 
     /// Per-timeline semaphore owning client session indices.
-    private var _tlOwner[]int32 = [8]int32{}
+    private var _tlOwner[]int32 = [16]int32{}
 
     /// Per-timeline semaphore 4 KiB shared VMO grants.
-    private var _tlVmo[]uint64 = [8]uint64{}
+    private var _tlVmo[]uint64 = [16]uint64{}
 
     /// Cumulative presented frame count across all clients.
     private var _presentedFrames uint64 = 0UL

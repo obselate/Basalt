@@ -2,16 +2,28 @@ package Basalt.Sip.PicoHost
 
 import Basalt.Sip.Common
 
-/// Pure Ring-3 G# W^X loader for unmodified static ELF64 and Windows PE32+ guest binaries inside a Pico-process.
+/// Pure Ring-3 G# W^X loader for unmodified ELF64 (ET_EXEC and ET_DYN static-PIE) and Windows PE32+ executables and user-mode DLLs inside a Pico-process.
 public shared class ElfPeGuestLoader {
     /// Temporary scratch virtual address used while populating RX or RO guest VMOs via derived RW grants.
     public const LoaderScratchBase uint64 = 0x0000007003000000UL
 
-    /// Guard-paged 16 KiB guest stack mapped base address (lower guard at 0x6000000000, upper guard at 0x6000005000).
+    /// Temporary scratch virtual address used while populating RX or RO user-mode DLL VMOs during nested PE32+ import resolution.
+    public const DllLoaderScratchBase uint64 = 0x0000007003400000UL
+
+    /// Guard-paged guest main stack mapped base address (lower guard at 0x60_0000_0000).
     public const GuestStackBase uint64 = 0x0000006000001000UL
 
-    /// Byte size of the guest initial stack VMO (16 KiB).
+    /// Byte size of the Stage 4 guest initial stack VMO (16 KiB).
     public const GuestStackBytes uint64 = 16384UL
+
+    /// Byte size of the Wave 3D/4A Linux ELF64 initial main stack VMO (256 KiB).
+    public const Wave3DLinuxStackBytes uint64 = 262144UL
+
+    /// Byte size of the Wave 3D/4A Windows PE32+ initial main stack VMO (64 KiB).
+    public const Wave3DWinStackBytes uint64 = 65536UL
+
+    /// Default virtual load bias applied to position-independent ET_DYN ELF64 executables (256 MiB).
+    public const ElfPieLoadBias uint64 = 0x0000000010000000UL
 
     /// Mapped virtual address of the synthetic Windows x64 TEB and PEB page.
     public const GuestTebBase uint64 = 0x0000006000100000UL
@@ -37,7 +49,7 @@ public shared class ElfPeGuestLoader {
         out loadedBase uint64
     ) int64 -> LoadElf64WithAuxv(rawImageAddr, rawLength, 0UL, out entryRip, out guestRsp, out loadedBase)
 
-    /// Parses and W^X-loads an unmodified static x86_64 ELF64 executable with optional AT_BASALT_DLSYM auxiliary vector entry.
+    /// Parses and W^X-loads an unmodified x86_64 ELF64 executable (ET_EXEC or ET_DYN PIE) with full System V auxiliary vector setup.
     /// @param rawImageAddr Virtual address of the read-only raw ELF64 file VMO.
     /// @param rawLength Total byte length of the raw ELF64 file image.
     /// @param basaltDlsymAddr Optional System V dlsym entry address injected via AT_BASALT_DLSYM, or 0 to omit.
@@ -68,15 +80,21 @@ public shared class ElfPeGuestLoader {
         let elfData = SipAbi.ReadU8(rawImageAddr + 0x05UL)
         let elfType = SipAbi.ReadU16(rawImageAddr + 0x10UL)
         let elfMachine = SipAbi.ReadU16(rawImageAddr + 0x12UL)
-        if elfClass != 2 || elfData != 1 || elfType != 2 || elfMachine != 62 {
+        if elfClass != 2 || elfData != 1 || (elfType != 2 && elfType != 3) || elfMachine != 62 {
             return -3L
+        }
+
+        let loadBias = if elfType == 3 {
+            ElfPieLoadBias
+        } else {
+            0UL
         }
 
         let eEntry = SipAbi.ReadU64(rawImageAddr + 0x18UL)
         let ePhoff = SipAbi.ReadU64(rawImageAddr + 0x20UL)
         let ePhentsize = uint64(SipAbi.ReadU16(rawImageAddr + 0x36UL))
         let ePhnum = uint64(SipAbi.ReadU16(rawImageAddr + 0x38UL))
-        if ePhentsize < 56UL || ePhnum == 0UL || ePhnum > 16UL {
+        if ePhentsize < 56UL || ePhnum == 0UL || ePhnum > 32UL {
             return -4L
         }
         if ePhoff + (ePhnum * ePhentsize) > rawLength {
@@ -84,15 +102,18 @@ public shared class ElfPeGuestLoader {
         }
 
         var minBase uint64 = 0xFFFFFFFFFFFFFFFFUL
+        var phdrVaddr uint64 = 0UL
         var loadedCount uint64 = 0UL
         var idx uint64 = 0UL
         while idx < ePhnum {
             let ph = rawImageAddr + ePhoff + (idx * ePhentsize)
             let pType = SipAbi.ReadU32(ph + 0x00UL)
-            if pType == 1u {
+            if pType == 6u {
+                phdrVaddr = loadBias + SipAbi.ReadU64(ph + 0x10UL)
+            } else if pType == 1u {
                 let pFlags = SipAbi.ReadU32(ph + 0x04UL)
                 let pOffset = SipAbi.ReadU64(ph + 0x08UL)
-                let pVaddr = SipAbi.ReadU64(ph + 0x10UL)
+                let pVaddr = loadBias + SipAbi.ReadU64(ph + 0x10UL)
                 let pFilesz = SipAbi.ReadU64(ph + 0x20UL)
                 let pMemsz = SipAbi.ReadU64(ph + 0x28UL)
 
@@ -103,6 +124,9 @@ public shared class ElfPeGuestLoader {
                 }
                 if pMemsz < pFilesz || pOffset + pFilesz > rawLength {
                     return -7L
+                }
+                if pOffset == 0UL && phdrVaddr == 0UL {
+                    phdrVaddr = pVaddr + ePhoff
                 }
                 if pMemsz > 0UL {
                     let pageBase = pVaddr & PageMask
@@ -133,49 +157,69 @@ public shared class ElfPeGuestLoader {
             return -8L
         }
 
+        let stackBytes = if PicoLibraryOsHost.IsWave3DActive {
+            Wave3DLinuxStackBytes
+        } else {
+            GuestStackBytes
+        }
         var stackVmo uint64 = 0UL
-        let stCreate = SipAbi.VmoCreate(GuestStackBytes, out stackVmo)
+        let stCreate = SipAbi.VmoCreate(stackBytes, out stackVmo)
         if stCreate != 0L {
             return -9L
         }
         var mappedStack uint64 = 0UL
-        let stMap = SipAbi.VmoMap(
-            0UL,
-            stackVmo,
-            GuestStackBase,
-            0UL,
-            GuestStackBytes,
-            SipAbi.ProtReadWrite,
-            out mappedStack
-        )
+        let stMap = SipAbi.VmoMap(0UL, stackVmo, GuestStackBase, 0UL, stackBytes, SipAbi.ProtReadWrite, out mappedStack)
         if stMap != 0L {
+            let _ = SipAbi.CapRevoke(stackVmo, 1UL)
             return -10L
         }
-
-        let stackTop = GuestStackBase + GuestStackBytes
-        let argStrAddr = stackTop - 16UL
-        SipAbi.WriteU64(argStrAddr, 0x00666C6574736567UL)
-
-        let sp = stackTop - 128UL
-        SipAbi.WriteU64(sp + 0x00UL, 1UL)
-        SipAbi.WriteU64(sp + 0x08UL, argStrAddr)
-        SipAbi.WriteU64(sp + 0x10UL, 0UL)
-        SipAbi.WriteU64(sp + 0x18UL, 0UL)
-        SipAbi.WriteU64(sp + 0x20UL, 6UL)
-        SipAbi.WriteU64(sp + 0x28UL, 4096UL)
-        if basaltDlsymAddr != 0UL {
-            SipAbi.WriteU64(sp + 0x30UL, 9UL)
-            SipAbi.WriteU64(sp + 0x38UL, eEntry)
-            SipAbi.WriteU64(sp + 0x40UL, PicoLauncherProtocol.AuxvBasaltDlsym)
-            SipAbi.WriteU64(sp + 0x48UL, basaltDlsymAddr)
-            SipAbi.WriteU64(sp + 0x50UL, 0UL)
-            SipAbi.WriteU64(sp + 0x58UL, 0UL)
-        } else {
-            SipAbi.WriteU64(sp + 0x30UL, 0UL)
-            SipAbi.WriteU64(sp + 0x38UL, 0UL)
+        if PicoLibraryOsHost.IsWave3DActive {
+            let _ = PicoVmSpace.RegisterExistingVmo(GuestStackBase, stackBytes, stackVmo, PicoVmSpace.KindOwnedVmo)
         }
 
-        entryRip = eEntry
+        let stackTop = GuestStackBase + stackBytes
+        let argStrAddr = stackTop - 16UL
+        SipAbi.WriteU64(argStrAddr + 0UL, 0x7070612F6E69622FUL)
+        SipAbi.WriteU64(argStrAddr + 8UL, 0UL)
+
+        let randAddr = stackTop - 32UL
+        SipAbi.WriteU64(randAddr + 0UL, 0x9E3779B97F4A7C15UL)
+        SipAbi.WriteU64(randAddr + 8UL, 0xBF58476D1CE4E5B9UL)
+
+        let resolvedEntry = loadBias + eEntry
+        let sp = stackTop - 320UL
+        var off uint64 = 0UL
+        SipAbi.WriteU64(sp + off, 1UL)
+        off = off + 8UL
+        SipAbi.WriteU64(sp + off, argStrAddr)
+        off = off + 8UL
+        SipAbi.WriteU64(sp + off, 0UL)
+        off = off + 8UL
+        SipAbi.WriteU64(sp + off, 0UL)
+        off = off + 8UL
+
+        if phdrVaddr != 0UL {
+            off = WriteAuxvPair(sp, off, 3UL, phdrVaddr)
+            off = WriteAuxvPair(sp, off, 4UL, ePhentsize)
+            off = WriteAuxvPair(sp, off, 5UL, ePhnum)
+        }
+        off = WriteAuxvPair(sp, off, 6UL, 4096UL)
+        off = WriteAuxvPair(sp, off, 7UL, 0UL)
+        off = WriteAuxvPair(sp, off, 8UL, 0UL)
+        off = WriteAuxvPair(sp, off, 9UL, resolvedEntry)
+        off = WriteAuxvPair(sp, off, 11UL, 1000UL)
+        off = WriteAuxvPair(sp, off, 12UL, 1000UL)
+        off = WriteAuxvPair(sp, off, 13UL, 1000UL)
+        off = WriteAuxvPair(sp, off, 14UL, 1000UL)
+        off = WriteAuxvPair(sp, off, 23UL, 0UL)
+        off = WriteAuxvPair(sp, off, 25UL, randAddr)
+        off = WriteAuxvPair(sp, off, 31UL, argStrAddr)
+        if basaltDlsymAddr != 0UL {
+            off = WriteAuxvPair(sp, off, PicoLauncherProtocol.AuxvBasaltDlsym, basaltDlsymAddr)
+        }
+        let _ = WriteAuxvPair(sp, off, 0UL, 0UL)
+
+        entryRip = resolvedEntry
         guestRsp = sp
         loadedBase = minBase
         return 0L
@@ -206,10 +250,10 @@ public shared class ElfPeGuestLoader {
         out tebBase
     )
 
-    /// Parses and W^X-loads an unmodified x86_64 Windows PE32+ executable with optional DataDirectory[1] IAT resolution during staging.
+    /// Parses and W^X-loads an unmodified x86_64 Windows PE32+ executable with optional DataDirectory[1] IAT resolution and relocation.
     /// @param rawImageAddr Virtual address of the read-only raw PE32+ file VMO.
     /// @param rawLength Total byte length of the raw PE32+ file image.
-    /// @param resolveImports True to patch DataDirectory[1] PE32+ import address tables against projected boundary DLLs.
+    /// @param resolveImports True to patch DataDirectory[1] PE32+ import address tables against projected and user-mode DLLs.
     /// @param entryRip Receives the resolved guest PE32+ entry instruction pointer.
     /// @param guestRsp Receives the initialized Windows x64 initial stack pointer.
     /// @param loadedBase Receives the mapped PE32+ ImageBase virtual address.
@@ -228,6 +272,90 @@ public shared class ElfPeGuestLoader {
         guestRsp = 0UL
         loadedBase = 0UL
         tebBase = 0UL
+
+        var imageSize uint64 = 0UL
+        let coreSt = LoadPe32PlusImageCore(
+            rawImageAddr,
+            rawLength,
+            0UL,
+            resolveImports,
+            out entryRip,
+            out loadedBase,
+            out imageSize
+        )
+        if coreSt != 0L {
+            return coreSt
+        }
+
+        let stackBytes = if PicoLibraryOsHost.IsWave3DActive {
+            Wave3DWinStackBytes
+        } else {
+            GuestStackBytes
+        }
+        var stackVmo uint64 = 0UL
+        if SipAbi.VmoCreate(stackBytes, out stackVmo) != 0L {
+            return -30L
+        }
+        var mappedStack uint64 = 0UL
+        if SipAbi.VmoMap(0UL, stackVmo, GuestStackBase, 0UL, stackBytes, SipAbi.ProtReadWrite, out mappedStack) != 0L {
+            let _ = SipAbi.CapRevoke(stackVmo, 1UL)
+            return -31L
+        }
+        if PicoLibraryOsHost.IsWave3DActive {
+            let _ = PicoVmSpace.RegisterExistingVmo(GuestStackBase, stackBytes, stackVmo, PicoVmSpace.KindOwnedVmo)
+        }
+
+        var tebVmo uint64 = 0UL
+        if SipAbi.VmoCreate(Page4K, out tebVmo) != 0L {
+            return -32L
+        }
+        var mappedTeb uint64 = 0UL
+        if SipAbi.VmoMap(0UL, tebVmo, GuestTebBase, 0UL, Page4K, SipAbi.ProtReadWrite, out mappedTeb) != 0L {
+            let _ = SipAbi.CapRevoke(tebVmo, 1UL)
+            return -33L
+        }
+        if PicoLibraryOsHost.IsWave3DActive {
+            let _ = PicoVmSpace.RegisterExistingVmo(GuestTebBase, Page4K, tebVmo, PicoVmSpace.KindOwnedVmo)
+        }
+
+        let pebAddr = GuestTebBase + 0x200UL
+        SipAbi.WriteU64(GuestTebBase + 0x08UL, GuestStackBase + stackBytes)
+        SipAbi.WriteU64(GuestTebBase + 0x10UL, GuestStackBase)
+        SipAbi.WriteU64(GuestTebBase + 0x30UL, GuestTebBase)
+        SipAbi.WriteU64(GuestTebBase + 0x40UL, 4000UL)
+        SipAbi.WriteU64(GuestTebBase + 0x48UL, 4001UL)
+        SipAbi.WriteU64(GuestTebBase + 0x60UL, pebAddr)
+        SipAbi.WriteU64(pebAddr + 0x10UL, loadedBase)
+
+        guestRsp = (GuestStackBase + stackBytes) - 40UL
+        if resolveImports {
+            SipAbi.WriteU64(guestRsp, PicoSyncTable.GetWinThreadExitThunkAddr())
+        }
+        tebBase = GuestTebBase
+        return 0L
+    }
+
+    /// Maps a PE32+ executable or user-mode DLL at its preferred base or <paramref name="targetBaseOverride"/> with W^X, DIR64 relocations, and IAT resolution.
+    /// @param rawImageAddr Virtual address of the raw PE32+ file bytes.
+    /// @param rawLength Exact raw PE32+ file byte length.
+    /// @param targetBaseOverride Explicit 4 KiB-aligned target base address for relocation, or 0 to use ImageBase.
+    /// @param resolveImports True to patch DataDirectory[1] IAT imports during staging.
+    /// @param entryRip Receives the relocated entry point address (or 0 if AddressOfEntryPoint is 0).
+    /// @param actualBase Receives the mapped virtual base address of the PE32+ image.
+    /// @param imageSize Receives OptionalHeader.SizeOfImage.
+    /// @returns Zero on success, or a negative error code.
+    public func LoadPe32PlusImageCore(
+        rawImageAddr uint64,
+        rawLength uint64,
+        targetBaseOverride uint64,
+        resolveImports bool,
+        out entryRip uint64,
+        out actualBase uint64,
+        out imageSize uint64
+    ) int64 {
+        entryRip = 0UL
+        actualBase = 0UL
+        imageSize = 0UL
 
         if rawImageAddr == 0UL || rawLength < 128UL {
             return -20L
@@ -256,7 +384,16 @@ public shared class ElfPeGuestLoader {
         }
 
         let entryRva = uint64(SipAbi.ReadU32(peHdr + 0x28UL))
-        let imageBase = SipAbi.ReadU64(peHdr + 0x30UL)
+        let preferredBase = SipAbi.ReadU64(peHdr + 0x30UL)
+        let sizeOfImage = uint64(SipAbi.ReadU32(peHdr + 0x50UL))
+        let sizeOfHeaders = uint64(SipAbi.ReadU32(peHdr + 0x54UL))
+        let targetBase = if targetBaseOverride != 0UL {
+            targetBaseOverride
+        } else {
+            preferredBase
+        }
+        let relocDelta = targetBase - preferredBase
+
         let importRva = if optSize >= 128UL {
             uint64(SipAbi.ReadU32(peHdr + 0x90UL))
         } else {
@@ -267,9 +404,48 @@ public shared class ElfPeGuestLoader {
         } else {
             0UL
         }
+        let relocRva = if optSize >= 160UL {
+            uint64(SipAbi.ReadU32(peHdr + 0xB0UL))
+        } else {
+            0UL
+        }
+        let relocSize = if optSize >= 160UL {
+            uint64(SipAbi.ReadU32(peHdr + 0xB4UL))
+        } else {
+            0UL
+        }
         let secTable = peHdr + 24UL + optSize
         if peOff + 24UL + optSize + (secCount * 40UL) > rawLength {
             return -27L
+        }
+
+        let scratchBase = if targetBaseOverride != 0UL {
+            DllLoaderScratchBase
+        } else {
+            LoaderScratchBase
+        }
+
+        if targetBaseOverride != 0UL {
+            let hdrBytes = if sizeOfHeaders > 0UL && sizeOfHeaders <= rawLength && sizeOfHeaders <= Page4K {
+                sizeOfHeaders
+            } else if rawLength < Page4K {
+                rawLength
+            } else {
+                Page4K
+            }
+            let hdrSt = MapGuestSegmentAtScratch(
+                rawImageAddr,
+                hdrBytes,
+                targetBase,
+                0UL,
+                Page4K,
+                false,
+                false,
+                scratchBase
+            )
+            if hdrSt != 0L {
+                return hdrSt
+            }
         }
 
         var idx uint64 = 0UL
@@ -302,7 +478,7 @@ public shared class ElfPeGuestLoader {
                     } else {
                         alignedSpan
                     }
-                    let mapSt = MapPeSectionWithOptionalImports(
+                    let mapSt = MapPeSectionWithRelocsAndImports(
                         rawImageAddr,
                         rawLength,
                         secTable,
@@ -310,13 +486,17 @@ public shared class ElfPeGuestLoader {
                         resolveImports,
                         importRva,
                         importSize,
+                        relocRva,
+                        relocSize,
+                        relocDelta,
                         rawImageAddr + rawPtr,
                         copyBytes,
-                        imageBase + virtAddr,
+                        targetBase + virtAddr,
                         virtAddr,
                         alignedSpan,
                         isWrite,
-                        isExec
+                        isExec,
+                        scratchBase
                     )
                     if mapSt != 0L {
                         return mapSt
@@ -326,52 +506,17 @@ public shared class ElfPeGuestLoader {
             idx = idx + 1UL
         }
 
-        var stackVmo uint64 = 0UL
-        if SipAbi.VmoCreate(GuestStackBytes, out stackVmo) != 0L {
-            return -30L
+        entryRip = if entryRva != 0UL {
+            targetBase + entryRva
+        } else {
+            0UL
         }
-        var mappedStack uint64 = 0UL
-        if SipAbi.VmoMap(
-            0UL,
-            stackVmo,
-            GuestStackBase,
-            0UL,
-            GuestStackBytes,
-            SipAbi.ProtReadWrite,
-            out mappedStack
-        ) != 0L {
-            return -31L
-        }
-
-        var tebVmo uint64 = 0UL
-        if SipAbi.VmoCreate(Page4K, out tebVmo) != 0L {
-            return -32L
-        }
-        var mappedTeb uint64 = 0UL
-        if SipAbi.VmoMap(0UL, tebVmo, GuestTebBase, 0UL, Page4K, SipAbi.ProtReadWrite, out mappedTeb) != 0L {
-            return -33L
-        }
-
-        let pebAddr = GuestTebBase + 0x200UL
-        SipAbi.WriteU64(GuestTebBase + 0x08UL, GuestStackBase + GuestStackBytes)
-        SipAbi.WriteU64(GuestTebBase + 0x10UL, GuestStackBase)
-        SipAbi.WriteU64(GuestTebBase + 0x30UL, GuestTebBase)
-        SipAbi.WriteU64(GuestTebBase + 0x40UL, 4000UL)
-        SipAbi.WriteU64(GuestTebBase + 0x48UL, 4001UL)
-        SipAbi.WriteU64(GuestTebBase + 0x60UL, pebAddr)
-        SipAbi.WriteU64(pebAddr + 0x10UL, imageBase)
-
-        entryRip = imageBase + entryRva
-        guestRsp = (GuestStackBase + GuestStackBytes) - 40UL
-        if resolveImports {
-            SipAbi.WriteU64(guestRsp, PicoSyncTable.GetWinThreadExitThunkAddr())
-        }
-        loadedBase = imageBase
-        tebBase = GuestTebBase
+        actualBase = targetBase
+        imageSize = sizeOfImage
         return 0L
     }
 
-    /// Maps one PE32+ section with strict W^X enforcement, patching any DataDirectory[1] IAT slots inside the section while writable.
+    /// Maps one PE32+ section with strict W^X enforcement, applying DIR64 base relocations and DataDirectory[1] IAT patching while writable.
     /// @param rawImageAddr Virtual base of raw PE32+ image VMO.
     /// @param rawLength Exact raw PE32+ file byte length.
     /// @param secTable Pointer to PE32+ section header table inside rawImageAddr.
@@ -379,6 +524,9 @@ public shared class ElfPeGuestLoader {
     /// @param resolveImports True to resolve PE32+ imports overlapping this section.
     /// @param importRva RVA of DataDirectory[1] import descriptor table.
     /// @param importSize Byte size of DataDirectory[1] import descriptor table.
+    /// @param relocRva RVA of DataDirectory[5] base relocation table.
+    /// @param relocSize Byte size of DataDirectory[5] base relocation table.
+    /// @param relocDelta Signed relocation delta (targetBase - preferredBase).
     /// @param rawSrc Source pointer to section raw bytes.
     /// @param fileBytes Number of section bytes to copy.
     /// @param pageBase Target 4 KiB-aligned guest virtual base address.
@@ -386,8 +534,9 @@ public shared class ElfPeGuestLoader {
     /// @param mapBytes Page-rounded total virtual mapping size.
     /// @param isWrite True for writable non-executable sections.
     /// @param isExec True for executable non-writable sections.
+    /// @param scratchBase Temporary RW staging virtual base address for RX or RO sections.
     /// @returns Zero on success, or a negative status code.
-    private func MapPeSectionWithOptionalImports(
+    private func MapPeSectionWithRelocsAndImports(
         rawImageAddr uint64,
         rawLength uint64,
         secTable uint64,
@@ -395,13 +544,17 @@ public shared class ElfPeGuestLoader {
         resolveImports bool,
         importRva uint64,
         importSize uint64,
+        relocRva uint64,
+        relocSize uint64,
+        relocDelta uint64,
         rawSrc uint64,
         fileBytes uint64,
         pageBase uint64,
         sectionRva uint64,
         mapBytes uint64,
         isWrite bool,
-        isExec bool
+        isExec bool,
+        scratchBase uint64
     ) int64 {
         var segVmo uint64 = 0UL
         if SipAbi.VmoCreate(mapBytes, out segVmo) != 0L {
@@ -411,9 +564,29 @@ public shared class ElfPeGuestLoader {
         if isWrite {
             var mapped uint64 = 0UL
             if SipAbi.VmoMap(0UL, segVmo, pageBase, 0UL, mapBytes, SipAbi.ProtReadWrite, out mapped) != 0L {
+                let _ = SipAbi.CapRevoke(segVmo, 1UL)
                 return -41L
             }
             CopyBytes(pageBase, rawSrc, fileBytes)
+            if relocDelta != 0UL && relocRva != 0UL && relocSize >= 8UL {
+                let relSt = ApplyPeRelocationsInStagedSection(
+                    rawImageAddr,
+                    rawLength,
+                    secTable,
+                    secCount,
+                    relocRva,
+                    relocSize,
+                    relocDelta,
+                    sectionRva,
+                    mapBytes,
+                    pageBase
+                )
+                if relSt != 0L {
+                    let _ = SipAbi.VmoUnmap(0UL, segVmo, pageBase, 0UL, mapBytes)
+                    let _ = SipAbi.CapRevoke(segVmo, 1UL)
+                    return relSt
+                }
+            }
             if resolveImports && importRva != 0UL && importSize >= 20UL {
                 let impSt = PatchImportsInStagedSection(
                     rawImageAddr,
@@ -426,8 +599,13 @@ public shared class ElfPeGuestLoader {
                     pageBase
                 )
                 if impSt != 0L {
+                    let _ = SipAbi.VmoUnmap(0UL, segVmo, pageBase, 0UL, mapBytes)
+                    let _ = SipAbi.CapRevoke(segVmo, 1UL)
                     return impSt
                 }
+            }
+            if PicoLibraryOsHost.IsWave3DActive {
+                let _ = PicoVmSpace.RegisterExistingVmo(pageBase, mapBytes, segVmo, PicoVmSpace.KindOwnedVmo)
             }
             return 0L
         }
@@ -435,13 +613,33 @@ public shared class ElfPeGuestLoader {
         var rwGrant uint64 = 0UL
         let rwRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap
         if SipAbi.VmoGrant(segVmo, rwRights, out rwGrant) != 0L {
+            let _ = SipAbi.CapRevoke(segVmo, 1UL)
             return -42L
         }
         var staging uint64 = 0UL
-        if SipAbi.VmoMap(0UL, rwGrant, LoaderScratchBase, 0UL, mapBytes, SipAbi.ProtReadWrite, out staging) != 0L {
+        if SipAbi.VmoMap(0UL, rwGrant, scratchBase, 0UL, mapBytes, SipAbi.ProtReadWrite, out staging) != 0L {
+            let _ = SipAbi.CapRevoke(segVmo, 1UL)
             return -43L
         }
-        CopyBytes(LoaderScratchBase, rawSrc, fileBytes)
+        CopyBytes(scratchBase, rawSrc, fileBytes)
+        if relocDelta != 0UL && relocRva != 0UL && relocSize >= 8UL {
+            let relSt = ApplyPeRelocationsInStagedSection(
+                rawImageAddr,
+                rawLength,
+                secTable,
+                secCount,
+                relocRva,
+                relocSize,
+                relocDelta,
+                sectionRva,
+                mapBytes,
+                scratchBase
+            )
+            if relSt != 0L {
+                let _ = SipAbi.CapRevoke(segVmo, 1UL)
+                return relSt
+            }
+        }
         if resolveImports && importRva != 0UL && importSize >= 20UL {
             let impSt = PatchImportsInStagedSection(
                 rawImageAddr,
@@ -451,15 +649,16 @@ public shared class ElfPeGuestLoader {
                 importRva,
                 sectionRva,
                 mapBytes,
-                LoaderScratchBase
+                scratchBase
             )
             if impSt != 0L {
-                let _ = SipAbi.CapRevoke(segVmo, 0UL)
+                let _ = SipAbi.CapRevoke(segVmo, 1UL)
                 return impSt
             }
         }
 
         if SipAbi.CapRevoke(segVmo, 0UL) != 0L {
+            let _ = SipAbi.CapRevoke(segVmo, 1UL)
             return -44L
         }
 
@@ -470,7 +669,69 @@ public shared class ElfPeGuestLoader {
         }
         var finalMapped uint64 = 0UL
         if SipAbi.VmoMap(0UL, segVmo, pageBase, 0UL, mapBytes, finalProt, out finalMapped) != 0L {
+            let _ = SipAbi.CapRevoke(segVmo, 1UL)
             return -45L
+        }
+        if PicoLibraryOsHost.IsWave3DActive {
+            let _ = PicoVmSpace.RegisterExistingVmo(pageBase, mapBytes, segVmo, PicoVmSpace.KindOwnedVmo)
+        }
+        return 0L
+    }
+
+    /// Walks PE32+ DataDirectory[5] base relocation blocks and applies IMAGE_REL_BASED_DIR64 entries overlapping the staged section.
+    /// @param rawImageAddr Virtual base of raw PE32+ image VMO.
+    /// @param rawLength Exact raw PE32+ file byte length.
+    /// @param secTable Pointer to PE32+ section header table inside rawImageAddr.
+    /// @param secCount Number of PE32+ section headers.
+    /// @param relocRva RVA of DataDirectory[5] base relocation directory.
+    /// @param relocSize Byte size of DataDirectory[5] base relocation directory.
+    /// @param relocDelta Relocation delta added to each DIR64 64-bit slot.
+    /// @param sectionRva Section starting RVA.
+    /// @param sectionSpan Section mapped byte span.
+    /// @param stageBase Writable staging virtual base address.
+    /// @returns Zero on success, or negative error code on malformed relocation block.
+    private func ApplyPeRelocationsInStagedSection(
+        rawImageAddr uint64,
+        rawLength uint64,
+        secTable uint64,
+        secCount uint64,
+        relocRva uint64,
+        relocSize uint64,
+        relocDelta uint64,
+        sectionRva uint64,
+        sectionSpan uint64,
+        stageBase uint64
+    ) int64 {
+        var relocOff uint64 = 0UL
+        if !TryRvaToFileOffset(secTable, secCount, relocRva, rawLength, out relocOff) {
+            return -39L
+        }
+        var cursor uint64 = 0UL
+        while cursor + 8UL <= relocSize {
+            if relocOff + cursor + 8UL > rawLength {
+                return -39L
+            }
+            let pageRva = uint64(SipAbi.ReadU32(rawImageAddr + relocOff + cursor + 0UL))
+            let blockSize = uint64(SipAbi.ReadU32(rawImageAddr + relocOff + cursor + 4UL))
+            if blockSize < 8UL || (cursor + blockSize) > relocSize || (relocOff + cursor + blockSize) > rawLength {
+                break
+            }
+            var entOff uint64 = 8UL
+            while entOff + 2UL <= blockSize {
+                let ent = uint64(SipAbi.ReadU16(rawImageAddr + relocOff + cursor + entOff))
+                let relType = ent >> 12
+                let relOff = ent & 0x0FFFUL
+                if relType == 10UL {
+                    let targetRva = pageRva + relOff
+                    if targetRva >= sectionRva && (targetRva + 8UL) <= (sectionRva + sectionSpan) {
+                        let slotAddr = stageBase + (targetRva - sectionRva)
+                        let orig = SipAbi.ReadU64(slotAddr)
+                        SipAbi.WriteU64(slotAddr, orig + relocDelta)
+                    }
+                }
+                entOff = entOff + 2UL
+            }
+            cursor = cursor + blockSize
         }
         return 0L
     }
@@ -617,6 +878,36 @@ public shared class ElfPeGuestLoader {
         mapBytes uint64,
         isWrite bool,
         isExec bool
+    ) int64 -> MapGuestSegmentAtScratch(
+        rawSrc,
+        fileBytes,
+        pageBase,
+        leadPad,
+        mapBytes,
+        isWrite,
+        isExec,
+        LoaderScratchBase
+    )
+
+    /// Maps one guest segment with strict W^X enforcement using an explicit temporary RW staging virtual base address.
+    /// @param rawSrc Source address of raw segment bytes in the raw guest image VMO.
+    /// @param fileBytes Number of initialized file bytes to copy.
+    /// @param pageBase Target 4 KiB-aligned guest virtual base address.
+    /// @param leadPad Byte offset within the first mapped page where rawSrc begins.
+    /// @param mapBytes Page-rounded total virtual mapping size in bytes.
+    /// @param isWrite True for writable non-executable data segments.
+    /// @param isExec True for executable non-writable code segments.
+    /// @param scratchBase Temporary RW staging virtual base address for RX or RO mappings.
+    /// @returns Zero on success, or a negative status code.
+    private func MapGuestSegmentAtScratch(
+        rawSrc uint64,
+        fileBytes uint64,
+        pageBase uint64,
+        leadPad uint64,
+        mapBytes uint64,
+        isWrite bool,
+        isExec bool,
+        scratchBase uint64
     ) int64 {
         var segVmo uint64 = 0UL
         if SipAbi.VmoCreate(mapBytes, out segVmo) != 0L {
@@ -626,24 +917,31 @@ public shared class ElfPeGuestLoader {
         if isWrite {
             var mapped uint64 = 0UL
             if SipAbi.VmoMap(0UL, segVmo, pageBase, 0UL, mapBytes, SipAbi.ProtReadWrite, out mapped) != 0L {
+                let _ = SipAbi.CapRevoke(segVmo, 1UL)
                 return -41L
             }
             CopyBytes(pageBase + leadPad, rawSrc, fileBytes)
+            if PicoLibraryOsHost.IsWave3DActive {
+                let _ = PicoVmSpace.RegisterExistingVmo(pageBase, mapBytes, segVmo, PicoVmSpace.KindOwnedVmo)
+            }
             return 0L
         }
 
         var rwGrant uint64 = 0UL
         let rwRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap
         if SipAbi.VmoGrant(segVmo, rwRights, out rwGrant) != 0L {
+            let _ = SipAbi.CapRevoke(segVmo, 1UL)
             return -42L
         }
         var staging uint64 = 0UL
-        if SipAbi.VmoMap(0UL, rwGrant, LoaderScratchBase, 0UL, mapBytes, SipAbi.ProtReadWrite, out staging) != 0L {
+        if SipAbi.VmoMap(0UL, rwGrant, scratchBase, 0UL, mapBytes, SipAbi.ProtReadWrite, out staging) != 0L {
+            let _ = SipAbi.CapRevoke(segVmo, 1UL)
             return -43L
         }
-        CopyBytes(LoaderScratchBase + leadPad, rawSrc, fileBytes)
+        CopyBytes(scratchBase + leadPad, rawSrc, fileBytes)
 
         if SipAbi.CapRevoke(segVmo, 0UL) != 0L {
+            let _ = SipAbi.CapRevoke(segVmo, 1UL)
             return -44L
         }
 
@@ -654,9 +952,25 @@ public shared class ElfPeGuestLoader {
         }
         var finalMapped uint64 = 0UL
         if SipAbi.VmoMap(0UL, segVmo, pageBase, 0UL, mapBytes, finalProt, out finalMapped) != 0L {
+            let _ = SipAbi.CapRevoke(segVmo, 1UL)
             return -45L
         }
+        if PicoLibraryOsHost.IsWave3DActive {
+            let _ = PicoVmSpace.RegisterExistingVmo(pageBase, mapBytes, segVmo, PicoVmSpace.KindOwnedVmo)
+        }
         return 0L
+    }
+
+    /// Writes one 16-byte System V ELF64 auxiliary vector (type, value) pair onto the initial guest stack.
+    /// @param sp Base stack pointer.
+    /// @param off Current byte offset from <paramref name="sp"/>.
+    /// @param auxType Auxiliary vector entry tag.
+    /// @param auxVal Auxiliary vector entry value.
+    /// @returns Updated byte offset (<paramref name="off"/> + 16).
+    private func WriteAuxvPair(sp uint64, off uint64, auxType uint64, auxVal uint64) uint64 {
+        SipAbi.WriteU64(sp + off + 0UL, auxType)
+        SipAbi.WriteU64(sp + off + 8UL, auxVal)
+        return off + 16UL
     }
 
     /// Copies len bytes from src to dst in Ring 3.
@@ -664,11 +978,8 @@ public shared class ElfPeGuestLoader {
     /// @param src Source readable Ring-3 virtual address.
     /// @param len Number of bytes to copy.
     public func CopyBytes(dst uint64, src uint64, len uint64) void {
-        var i uint64 = 0UL
-        while i < len {
-            let b = SipAbi.ReadU8(src + i)
-            SipAbi.WriteU8(dst + i, b)
-            i = i + 1UL
+        if len > 0UL {
+            SipAbi.MemCopy(dst, src, len)
         }
     }
 }

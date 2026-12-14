@@ -1,0 +1,12 @@
+LIBRARY ucrtbase.dll
+EXPORTS
+    calloc
+    free
+    malloc
+    memcmp
+    memcpy
+    memmove
+    memset
+    realloc
+    strcmp
+    strlen

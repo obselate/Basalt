@@ -65,6 +65,10 @@ public shared class ShellProgram {
         let picoHostImgBytes = SipAbi.ReadU64(ResultBase + 0x80UL)
         let appElfImgBytes = SipAbi.ReadU64(ResultBase + 0x88UL)
         let appPeImgBytes = SipAbi.ReadU64(ResultBase + 0x90UL)
+        let appRustImgBytes = SipAbi.ReadU64(ResultBase + 0x98UL)
+        let appCElfImgBytes = SipAbi.ReadU64(ResultBase + 0xA0UL)
+        let appCWinImgBytes = SipAbi.ReadU64(ResultBase + 0xA8UL)
+        let sceneDllImgBytes = SipAbi.ReadU64(ResultBase + 0xB0UL)
         let gopWidth = uint32(gopDims & 0xFFFFFFFFUL)
         let gopHeight = uint32(gopDims >> 32)
         let gopStride = uint32(gopFmtStride & 0xFFFFFFFFUL)
@@ -84,6 +88,24 @@ public shared class ShellProgram {
         }
         if appPeImgBytes > 0UL {
             let _ = SipServiceProtocol.RecvHandleBlocking(childBootEp, out appPeRoVmo)
+        }
+
+        var appRustRoVmo uint64 = 0UL
+        var appCElfRoVmo uint64 = 0UL
+        var appCWinRoVmo uint64 = 0UL
+        var sceneDllRoVmo uint64 = 0UL
+        if appRustImgBytes > 0UL {
+            let _ = SipAbi.RingSignal(childBootEp)
+            let _ = SipServiceProtocol.RecvHandleBlocking(childBootEp, out appRustRoVmo)
+            if appCElfImgBytes > 0UL {
+                let _ = SipServiceProtocol.RecvHandleBlocking(childBootEp, out appCElfRoVmo)
+            }
+            if appCWinImgBytes > 0UL {
+                let _ = SipServiceProtocol.RecvHandleBlocking(childBootEp, out appCWinRoVmo)
+            }
+            if sceneDllImgBytes > 0UL {
+                let _ = SipServiceProtocol.RecvHandleBlocking(childBootEp, out sceneDllRoVmo)
+            }
         }
 
         var fsEp uint64 = 0UL
@@ -109,8 +131,24 @@ public shared class ShellProgram {
             if appPeRoVmo != 0UL {
                 let _ = SipAbi.CapRevoke(appPeRoVmo, 1UL)
             }
+            if appRustRoVmo != 0UL {
+                let _ = SipAbi.CapRevoke(appRustRoVmo, 1UL)
+            }
+            if appCElfRoVmo != 0UL {
+                let _ = SipAbi.CapRevoke(appCElfRoVmo, 1UL)
+            }
+            if appCWinRoVmo != 0UL {
+                let _ = SipAbi.CapRevoke(appCWinRoVmo, 1UL)
+            }
+            if sceneDllRoVmo != 0UL {
+                let _ = SipAbi.CapRevoke(sceneDllRoVmo, 1UL)
+            }
             WriteResultAndCleanup(
                 0xDEAD4001UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
                 0UL,
                 0UL,
                 0UL,
@@ -183,6 +221,39 @@ public shared class ShellProgram {
             }
         }
 
+        var cRustElfOk uint64 = 0UL
+        var cWin64PeOk uint64 = 0UL
+        var cRustFsOk uint64 = 0UL
+        var cRustFrameHash uint64 = 0UL
+        if status == 1UL {
+            if !ShellOffTheShelfPipeline.ExecuteAndVerify(
+                ctx,
+                tscHz,
+                picoHostRoVmo,
+                picoHostImgBytes,
+                appRustRoVmo,
+                appRustImgBytes,
+                appCElfRoVmo,
+                appCElfImgBytes,
+                appCWinRoVmo,
+                appCWinImgBytes,
+                sceneDllRoVmo,
+                sceneDllImgBytes,
+                gopRoVmo,
+                gopByteLen,
+                gopWidth,
+                gopHeight,
+                gopStride,
+                gopFormat,
+                out cRustElfOk,
+                out cWin64PeOk,
+                out cRustFsOk,
+                out cRustFrameHash
+            ) {
+                status = cRustElfOk
+            }
+        }
+
         if gopRoVmo != 0UL {
             let _ = SipAbi.CapRevoke(gopRoVmo, 1UL)
         }
@@ -194,6 +265,18 @@ public shared class ShellProgram {
         }
         if appPeRoVmo != 0UL {
             let _ = SipAbi.CapRevoke(appPeRoVmo, 1UL)
+        }
+        if appRustRoVmo != 0UL {
+            let _ = SipAbi.CapRevoke(appRustRoVmo, 1UL)
+        }
+        if appCElfRoVmo != 0UL {
+            let _ = SipAbi.CapRevoke(appCElfRoVmo, 1UL)
+        }
+        if appCWinRoVmo != 0UL {
+            let _ = SipAbi.CapRevoke(appCWinRoVmo, 1UL)
+        }
+        if sceneDllRoVmo != 0UL {
+            let _ = SipAbi.CapRevoke(sceneDllRoVmo, 1UL)
         }
         SipHeap.Release(ctx)
 
@@ -213,6 +296,10 @@ public shared class ShellProgram {
             picoElfOk,
             picoPeOk,
             picoFrameHash,
+            cRustElfOk,
+            cWin64PeOk,
+            cRustFsOk,
+            cRustFrameHash,
             dirEp,
             dirRingVmo,
             resVmo,
@@ -573,6 +660,10 @@ public shared class ShellProgram {
     /// @param picoElfOk 1UL when Wave 3D Linux ELF64 foreign workload checks passed.
     /// @param picoPeOk 1UL when Wave 3D Windows PE32+ foreign workload checks passed.
     /// @param picoFrameHash Verified 64-bit FNV-1a Wave 3D two-window foreign desktop digest.
+    /// @param cRustElfOk 1UL when Wave 4A off-the-shelf C and Rust ELF64 checks passed.
+    /// @param cWin64PeOk 1UL when Wave 4A Win64 C + relocated DLL checks passed.
+    /// @param cRustFsOk 1UL when Wave 4A cold NVMe remount persistence checks passed.
+    /// @param cRustFrameHash Verified 64-bit FNV-1a Wave 4A three-window desktop digest.
     /// @param dirEp Supervisor directory endpoint handle.
     /// @param dirRingVmo Derived directory ring VMO handle.
     /// @param resVmo Derived shell result VMO handle.
@@ -589,6 +680,10 @@ public shared class ShellProgram {
         picoElfOk uint64,
         picoPeOk uint64,
         picoFrameHash uint64,
+        cRustElfOk uint64,
+        cWin64PeOk uint64,
+        cRustFsOk uint64,
+        cRustFrameHash uint64,
         dirEp uint64,
         dirRingVmo uint64,
         resVmo uint64,
@@ -604,6 +699,10 @@ public shared class ShellProgram {
         SipAbi.WriteU64(ResultBase + 0x40UL, picoElfOk)
         SipAbi.WriteU64(ResultBase + 0x48UL, picoPeOk)
         SipAbi.WriteU64(ResultBase + 0x50UL, picoFrameHash)
+        SipAbi.WriteU64(ResultBase + 0xB8UL, cRustElfOk)
+        SipAbi.WriteU64(ResultBase + 0xC0UL, cWin64PeOk)
+        SipAbi.WriteU64(ResultBase + 0xC8UL, cRustFsOk)
+        SipAbi.WriteU64(ResultBase + 0xD0UL, cRustFrameHash)
         SipAbi.MemoryFence()
         SipAbi.WriteU64(ResultBase + 0x00UL, status)
         SipAbi.MemoryFence()

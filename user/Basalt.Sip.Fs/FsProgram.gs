@@ -4,7 +4,7 @@ import Basalt.Sip.Common
 import Basalt.Sip.Heap
 import System.Runtime.InteropServices
 
-/// Ring-3 G# BasaltFS v1 filesystem service multiplexing up to 4 client sessions over zero-copy VMO rings and BLK.NVME.
+/// Ring-3 G# BasaltFS v1 filesystem service multiplexing up to 8 client sessions over zero-copy VMO rings and BLK.NVME.
 public shared class FsProgram {
     /// Virtual base address for the 4 KiB Supervisor control session ring.
     private const CtrlRingBase uint64 = 0x0000008003000000UL
@@ -19,7 +19,7 @@ public shared class FsProgram {
     private const ClientRingBase uint64 = 0x0000008003200000UL
 
     /// Maximum concurrent filesystem client sessions supported.
-    private const MaxClients int32 = 4
+    private const MaxClients int32 = 8
 
     /// Primary SIP entry point invoked by SipStart with the Supervisor bootstrap control channel in slot 0.
     /// @param childBootEp Packed Supervisor control channel endpoint handle.
@@ -77,8 +77,8 @@ public shared class FsProgram {
         SipAbi.MemoryFence()
         let _ = SipAbi.RingSignal(childBootEp)
 
-        let clientEp = [4]uint64{}
-        let clientRingVmo = [4]uint64{}
+        let clientEp = [8]uint64{}
+        let clientRingVmo = [8]uint64{}
 
         var running = true
         while running {
@@ -328,6 +328,9 @@ public shared class FsProgram {
                 volume.StatVolume(out outR0, out outR1, out outR2, out outR3)
             }
             return st
+        }
+        if opCode == SipServiceProtocol.FsOpUnlink {
+            return volume.UnlinkFile(uint32(arg0), name0, name1, out outR0, out outR1)
         }
         return SipServiceProtocol.RpcErrInvalid
     }

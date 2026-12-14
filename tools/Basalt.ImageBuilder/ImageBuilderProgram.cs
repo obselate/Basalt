@@ -75,6 +75,18 @@ namespace Basalt.ImageBuilder
             string appPe = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "APPPE.repro.EXE")
                 : Path.Combine(efiBasaltDir, "APPPE.EXE");
+            string appRust = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "APPRUST.repro.ELF")
+                : Path.Combine(efiBasaltDir, "APPRUST.ELF");
+            string appCElf = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "APPCELF.repro.ELF")
+                : Path.Combine(efiBasaltDir, "APPCELF.ELF");
+            string appCWin = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "APPCWIN.repro.EXE")
+                : Path.Combine(efiBasaltDir, "APPCWIN.EXE");
+            string sceneDll = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "repro", "SCENEDLL.DLL")
+                : Path.Combine(efiBasaltDir, "SCENEDLL.DLL");
             string bootCfgPath = Path.Combine(efiBasaltDir, "BOOT.CFG");
             string espImg = Path.Combine(artifactsDir, "basalt-esp.img");
 
@@ -84,7 +96,7 @@ namespace Basalt.ImageBuilder
 
             if (!options.RepackCfgOnly)
             {
-                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, fsExe, shellExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiClientCurrentExe, wave3ProbeExe, guestElf, guestPe, appElf, appPe, options.NoIncremental))
+                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, fsExe, shellExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiClientCurrentExe, wave3ProbeExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, options.NoIncremental))
                 {
                     return 1;
                 }
@@ -118,13 +130,17 @@ namespace Basalt.ImageBuilder
                 !File.Exists(guestElf) ||
                 !File.Exists(guestPe) ||
                 !File.Exists(appElf) ||
-                !File.Exists(appPe))
+                !File.Exists(appPe) ||
+                !File.Exists(appRust) ||
+                !File.Exists(appCElf) ||
+                !File.Exists(appCWin) ||
+                !File.Exists(sceneDll))
             {
                 Console.Error.WriteLine($"Missing required EFI, SIP, snapshot, or guest binaries for ESP repacking");
                 return 1;
             }
 
-            PackEspImage(bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, fsExe, shellExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiV1StagedExe, wave3ProbeExe, guestElf, guestPe, appElf, appPe, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
+            PackEspImage(bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, fsExe, shellExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiV1StagedExe, wave3ProbeExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
             return 0;
         }
 
@@ -148,6 +164,10 @@ namespace Basalt.ImageBuilder
         /// <param name="guestPe">Destination PE32+ path for GUESTPE.EXE.</param>
         /// <param name="appElf">Destination static ELF64 path for APPELF.ELF.</param>
         /// <param name="appPe">Destination PE32+ path for APPPE.EXE.</param>
+        /// <param name="appRust">Destination static-PIE ELF64 path for APPRUST.ELF.</param>
+        /// <param name="appCElf">Destination static-PIE ELF64 path for APPCELF.ELF.</param>
+        /// <param name="appCWin">Destination PE32+ path for APPCWIN.EXE.</param>
+        /// <param name="sceneDll">Destination PE32+ DLL path for SCENEDLL.DLL.</param>
         /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
         /// <returns>True when BOOTX64.EFI and all SIP and guest executables are linked cleanly.</returns>
         private static bool BuildBootEfiAndSips(
@@ -170,6 +190,10 @@ namespace Basalt.ImageBuilder
             string guestPe,
             string appElf,
             string appPe,
+            string appRust,
+            string appCElf,
+            string appCWin,
+            string sceneDll,
             bool noIncremental)
         {
             string nugetRoot = Environment.GetEnvironmentVariable("NUGET_PACKAGES")
@@ -263,6 +287,10 @@ namespace Basalt.ImageBuilder
                 guestPe,
                 appElf,
                 appPe,
+                appRust,
+                appCElf,
+                appCWin,
+                sceneDll,
                 noIncremental,
                 RunProcess);
 
@@ -287,6 +315,10 @@ namespace Basalt.ImageBuilder
         /// <param name="guestPe">Compiled Windows PE32+ GUESTPE.EXE path.</param>
         /// <param name="appElf">Compiled static ELF64 Wave 3D APPELF.ELF path.</param>
         /// <param name="appPe">Compiled Windows PE32+ Wave 3D APPPE.EXE path.</param>
+        /// <param name="appRust">Compiled static-PIE ELF64 Wave 4A APPRUST.ELF path.</param>
+        /// <param name="appCElf">Compiled static-PIE ELF64 Wave 4A APPCELF.ELF path.</param>
+        /// <param name="appCWin">Compiled Windows PE32+ Wave 4A APPCWIN.EXE path.</param>
+        /// <param name="sceneDll">Compiled Windows PE32+ DLL Wave 4A SCENEDLL.DLL path.</param>
         /// <param name="bootCfgPath">Staged BOOT.CFG file path.</param>
         /// <param name="espImg">Destination raw FAT32 image path.</param>
         /// <param name="bootCfgText">ASCII configuration text written into BOOT.CFG.</param>
@@ -309,6 +341,10 @@ namespace Basalt.ImageBuilder
             string guestPe,
             string appElf,
             string appPe,
+            string appRust,
+            string appCElf,
+            string appCWin,
+            string sceneDll,
             string bootCfgPath,
             string espImg,
             string bootCfgText,
@@ -337,7 +373,11 @@ namespace Basalt.ImageBuilder
                     new Fat32PartitionWriter.StagedFile("GUESTELF.ELF", guestElf),
                     new Fat32PartitionWriter.StagedFile("GUESTPE.EXE", guestPe),
                     new Fat32PartitionWriter.StagedFile("APPELF.ELF", appElf),
-                    new Fat32PartitionWriter.StagedFile("APPPE.EXE", appPe)
+                    new Fat32PartitionWriter.StagedFile("APPPE.EXE", appPe),
+                    new Fat32PartitionWriter.StagedFile("APPRUST.ELF", appRust),
+                    new Fat32PartitionWriter.StagedFile("APPCELF.ELF", appCElf),
+                    new Fat32PartitionWriter.StagedFile("APPCWIN.EXE", appCWin),
+                    new Fat32PartitionWriter.StagedFile("SCENEDLL.DLL", sceneDll)
                 ]);
 
             long efiSize = new FileInfo(bootEfi).Length;
