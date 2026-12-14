@@ -168,7 +168,11 @@ public shared class ServiceBus {
     /// @param outWin64Dx12Ok Receives 1 when Win64 multi-DLL and DirectX 12 checks passed, or a diagnostic code.
     /// @param outVendorGpuOk Receives 1 when bare-metal vendor PCIe GPU hardware VRAM blit scanout parity passed.
     /// @param outDx12FrameHash Receives the verified 64-bit FNV-1a two-window C++20 and DirectX 12 desktop frame digest.
-    /// @returns True when all core services, graphics, guest apps, console tools, interactive I/O, dynamic linking, DirectX 12, and vendor GPU checks succeeded.
+    /// @param outScalePacingOk Receives 1 when scaled storage, multi-page NVMe PRP-list DMA, 16-window compositing, and 240-frame pacing passed.
+    /// @param outFrameP50Us Receives median damage-tracked frame presentation latency in microseconds.
+    /// @param outFrameP99Us Receives 99th-percentile damage-tracked frame presentation latency in microseconds.
+    /// @param outFrameP100Us Receives worst-case damage-tracked frame presentation latency in microseconds.
+    /// @returns True when all core services, graphics, guest apps, console tools, interactive I/O, dynamic linking, DirectX 12, vendor GPU, and scaling checks succeeded.
     public func BootAndVerifyServices(
         bootInfoVaddr uint64,
         seed uint64,
@@ -194,7 +198,11 @@ public shared class ServiceBus {
         out outDynElfCppOk uint64,
         out outWin64Dx12Ok uint64,
         out outVendorGpuOk uint64,
-        out outDx12FrameHash uint64
+        out outDx12FrameHash uint64,
+        out outScalePacingOk uint64,
+        out outFrameP50Us uint64,
+        out outFrameP99Us uint64,
+        out outFrameP100Us uint64
     ) bool {
         outSvcBusOk = 0UL
         outFsPersistedOk = 0UL
@@ -219,6 +227,10 @@ public shared class ServiceBus {
         outWin64Dx12Ok = 0UL
         outVendorGpuOk = 0UL
         outDx12FrameHash = 0UL
+        outScalePacingOk = 0UL
+        outFrameP50Us = 0UL
+        outFrameP99Us = 0UL
+        outFrameP100Us = 0UL
         _seed = seed
         _nextCtrlReqId = 1UL
         _nvmeRestartCount = 0U
@@ -805,6 +817,10 @@ public shared class ServiceBus {
         let win64Dx12Ok = SipAbi.ReadU64(ShellResultBase + 0x168UL)
         let vendorGpuOk = SipAbi.ReadU64(ShellResultBase + 0x170UL)
         let dx12FrameHash = SipAbi.ReadU64(ShellResultBase + 0x178UL)
+        let scalePacingOk = SipAbi.ReadU64(ShellResultBase + 0x180UL)
+        let frameP50Us = SipAbi.ReadU64(ShellResultBase + 0x188UL)
+        let frameP99Us = SipAbi.ReadU64(ShellResultBase + 0x190UL)
+        let frameP100Us = SipAbi.ReadU64(ShellResultBase + 0x198UL)
 
         CleanupShellResources(
             shellTask,
@@ -838,6 +854,10 @@ public shared class ServiceBus {
         outWin64Dx12Ok = win64Dx12Ok
         outVendorGpuOk = vendorGpuOk
         outDx12FrameHash = dx12FrameHash
+        outScalePacingOk = scalePacingOk
+        outFrameP50Us = frameP50Us
+        outFrameP99Us = frameP99Us
+        outFrameP100Us = frameP100Us
 
         if shellStatus != 1UL {
             ShutdownAllServices()
@@ -882,7 +902,9 @@ public shared class ServiceBus {
             dynElfCppOk != 1UL ||
             win64Dx12Ok != 1UL ||
             vendorGpuOk != 1UL ||
-            dx12FrameHash == 0UL {
+            dx12FrameHash == 0UL ||
+            scalePacingOk != 1UL ||
+            frameP50Us == 0UL {
             ShutdownAllServices()
             outSvcBusOk = 0xDEAD3B0BUL
             return false

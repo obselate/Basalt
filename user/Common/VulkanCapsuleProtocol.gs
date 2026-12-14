@@ -44,6 +44,12 @@ public shared class VulkanCapsuleProtocol {
     /// Present flag mirroring presented VirtIO GPU scanout pixels to the UEFI GOP write-combining framebuffer.
     public const PresentFlagMirrorGop uint32 = 2U
 
+    /// Present flag skipping full-frame FNV-1a scanout readback on high-rate animation frames.
+    public const PresentFlagSkipHash uint32 = 4U
+
+    /// Command-buffer submission flag skipping full-target FNV-1a readback when caller does not consume the intermediate render hash.
+    public const SubmitFlagSkipHash uint32 = 1U
+
     /// Default compositor desktop scanout width in pixels.
     public const DesktopWidth uint32 = 640U
 
@@ -103,6 +109,9 @@ public shared class VulkanCapsuleProtocol {
 
     /// UI.COMP RPC opcode delivering pointer coordinates and button state for window hit-testing, focus, and Z-order raise.
     public const CompOpPointerInput uint32 = 6U
+
+    /// UI.COMP RPC opcode querying composited frame count, partial-damage frame count, and recent/max frame cycle pacing counters.
+    public const CompOpQueryPacingStats uint32 = 7U
 
     /// Vulkan command packet opcode beginning a rendering pass on a registered target image (24 bytes).
     public const VkCmdBeginRendering uint32 = 1U

@@ -118,19 +118,19 @@ namespace Basalt.Kernel.Tasks
         internal TrapFrame Context;
     }
 
-    /// <summary>Static storage buffer holding up to 128 <see cref="ThreadControlBlock"/> instances.</summary>
+    /// <summary>Static storage buffer holding up to 512 <see cref="ThreadControlBlock"/> instances.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct ThreadTableStorage
     {
-        /// <summary>Raw byte backing store sized for 128 thread control blocks.</summary>
-        internal fixed byte Bytes[128 * 352];
+        /// <summary>Raw byte backing store sized for 512 thread control blocks.</summary>
+        internal fixed byte Bytes[512 * 352];
     }
 
     /// <summary>Manages preemptive Ring-3 threads with IF=1, XSAVEOPT/FSGSBASE preservation, guard-paged internal stacks, and thread reaping.</summary>
     internal static unsafe class ThreadManager
     {
         /// <summary>Maximum number of concurrent threads supported in the static kernel table.</summary>
-        internal const int MaxThreads = 128;
+        internal const int MaxThreads = 512;
 
         /// <summary>Sentinel <see cref="ThreadControlBlock.StackVmoId"/> value when no kernel-allocated stack VMO is owned.</summary>
         internal const uint NoStackVmo = 0xFFFF_FFFFu;
@@ -141,8 +141,8 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Byte size of each thread's mapped user stack VMO (16 KiB, 4 pages).</summary>
         internal const ulong ThreadStackBytes = 16384UL;
 
-        /// <summary>Virtual window base where per-thread guard-paged stacks are placed.</summary>
-        internal const ulong StackWindowBase = 0x0000_7FFF_FE00_0000UL;
+        /// <summary>Virtual window base where per-thread guard-paged stacks are placed (64 MiB below the sealed trampoline).</summary>
+        internal const ulong StackWindowBase = 0x0000_7FFF_FC00_0000UL;
 
         /// <summary>Virtual address stride per thread stack slot (64 KiB, including lower and upper unmapped guard pages).</summary>
         internal const ulong StackSlotStride = 0x1_0000UL;
@@ -171,10 +171,11 @@ namespace Basalt.Kernel.Tasks
             }
             fixed (ThreadTableStorage* storage = &_threads)
             {
-                int total = MaxThreads * sizeof(ThreadControlBlock);
-                for (int i = 0; i < total; i++)
+                ulong* words = (ulong*)storage->Bytes;
+                int totalWords = (MaxThreads * sizeof(ThreadControlBlock)) / 8;
+                for (int i = 0; i < totalWords; i++)
                 {
-                    storage->Bytes[i] = 0;
+                    words[i] = 0UL;
                 }
                 for (int i = 0; i < MaxThreads; i++)
                 {

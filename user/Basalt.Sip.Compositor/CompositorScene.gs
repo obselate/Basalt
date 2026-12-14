@@ -1,27 +1,35 @@
 package Basalt.Sip.Compositor
 
 import Basalt.Sip.Common
-import Basalt.Sip.Heap
 
-/// Manages compositor desktop swapchains, client window Z-ordering, Vulkan command recording, and transparent GPU.VK reconnects.
+/// Manages compositor desktop swapchains, client window Z-ordering, double-buffered scissor damage tracking, Vulkan command recording, and transparent GPU.VK reconnects.
 public shared class CompositorScene {
     /// Maximum concurrently tracked compositor client windows.
-    public const MaxWindows int32 = 8
+    public const MaxWindows int32 = 64
 
     /// Virtual mapping base for the client-owned 4 KiB GPU.VK session ring.
     private const GpuRingBase uint64 = 0x0000008002000000UL
 
-    /// Virtual mapping base for the 16 KiB compositor Vulkan command buffer VMO.
+    /// Virtual mapping base for the 32 KiB compositor Vulkan command buffer VMO.
     private const CmdBufBase uint64 = 0x0000008002100000UL
 
     /// Virtual mapping base for the 4 KiB compositor timeline semaphore VMO.
     private const TimelineBase uint64 = 0x0000008002110000UL
 
-    /// Byte length of the compositor Vulkan command buffer VMO (16 KiB).
-    private const CmdBufBytes uint64 = 16384UL
+    /// Byte length of the compositor Vulkan command buffer VMO (32 KiB).
+    private const CmdBufBytes uint64 = 32768UL
 
     /// Cumulative composited desktop frame counter.
     public var CompositedFrames uint64 = 0UL
+
+    /// Cumulative count of composited frames that used partial scissor damage tracking instead of full-screen repaint.
+    public var PartialDamageFrames uint64 = 0UL
+
+    /// Elapsed TSC cycles spent composing and presenting the most recent desktop frame.
+    public var LastFrameCycles uint64 = 0UL
+
+    /// Peak TSC cycles observed across all composited desktop frames since initialization.
+    public var MaxFrameCycles uint64 = 0UL
 
     /// FNV-1a 64-bit digest of the most recently presented desktop scanout frame.
     public var LastFrameHash uint64 = 0UL
@@ -81,43 +89,64 @@ public shared class CompositorScene {
     private var _nextReqId uint64 = 1UL
 
     /// Per-window active flags.
-    private var _winActive[]uint32 = [8]uint32{}
+    private var _winActive[]uint32 = [64]uint32{}
 
     /// Per-window owning client session indices.
-    private var _winOwner[]int32 = [8]int32{}
+    private var _winOwner[]int32 = [64]int32{}
 
     /// Per-window screen X coordinates.
-    private var _winX[]uint32 = [8]uint32{}
+    private var _winX[]uint32 = [64]uint32{}
 
     /// Per-window screen Y coordinates.
-    private var _winY[]uint32 = [8]uint32{}
+    private var _winY[]uint32 = [64]uint32{}
 
     /// Per-window widths in pixels.
-    private var _winW[]uint32 = [8]uint32{}
+    private var _winW[]uint32 = [64]uint32{}
 
     /// Per-window heights in pixels.
-    private var _winH[]uint32 = [8]uint32{}
+    private var _winH[]uint32 = [64]uint32{}
 
     /// Per-window Z-order priorities (higher values composite on top).
-    private var _winZ[]uint32 = [8]uint32{}
+    private var _winZ[]uint32 = [64]uint32{}
 
     /// Per-window first 8-byte ASCII title chunks.
-    private var _winTitle0[]uint64 = [8]uint64{}
+    private var _winTitle0[]uint64 = [64]uint64{}
 
     /// Per-window second 8-byte ASCII title chunks.
-    private var _winTitle1[]uint64 = [8]uint64{}
+    private var _winTitle1[]uint64 = [64]uint64{}
 
     /// Per-window retained client swapchain VMO grants (carrying RightsGrant for GPU re-registration).
-    private var _winSurfaceVmo[]uint64 = [8]uint64{}
+    private var _winSurfaceVmo[]uint64 = [64]uint64{}
 
     /// Per-window swapchain VMO page-aligned byte lengths.
-    private var _winByteLen[]uint64 = [8]uint64{}
+    private var _winByteLen[]uint64 = [64]uint64{}
 
     /// Per-window swapchain row strides in bytes.
-    private var _winStride[]uint32 = [8]uint32{}
+    private var _winStride[]uint32 = [64]uint32{}
 
     /// Per-window GPU.VK registered image identifiers.
-    private var _winGpuImg[]uint32 = [8]uint32{}
+    private var _winGpuImg[]uint32 = [64]uint32{}
+
+    /// Pre-sorted active window slot indices ordered ascending by Z-order for zero-allocation frame recording.
+    private var _zSortedSlots[]int32 = [64]int32{}
+
+    /// Count of active windows currently stored in <see cref="_zSortedSlots"/>.
+    private var _activeWinCount int32 = 0
+
+    /// Per-scanout-buffer dirty flag (index 0 or 1).
+    private var _bufDirtyValid[]uint32 = [2]uint32{}
+
+    /// Per-scanout-buffer dirty bounding box left X coordinate.
+    private var _bufDirtyX0[]uint32 = [2]uint32{}
+
+    /// Per-scanout-buffer dirty bounding box top Y coordinate.
+    private var _bufDirtyY0[]uint32 = [2]uint32{}
+
+    /// Per-scanout-buffer dirty bounding box exclusive right X coordinate.
+    private var _bufDirtyX1[]uint32 = [2]uint32{}
+
+    /// Per-scanout-buffer dirty bounding box exclusive bottom Y coordinate.
+    private var _bufDirtyY1[]uint32 = [2]uint32{}
 
     /// Initializes compositor root VMOs and connects to GPU.VK through SUP.DIR.
     /// @param dirEp Supervisor SUP.DIR channel endpoint handle.
@@ -127,11 +156,16 @@ public shared class CompositorScene {
         _dirEp = dirEp
         _dirRingVaddr = dirRingVaddr
         CompositedFrames = 0UL
+        PartialDamageFrames = 0UL
+        LastFrameCycles = 0UL
+        MaxFrameCycles = 0UL
         LastFrameHash = 0UL
         GpuBackendKind = 0U
         GpuReconnectCount = 0U
         _timelineSeq = 0UL
         _nextReqId = 1UL
+        _activeWinCount = 0
+        MarkFullScreenDirty()
 
         var mapped uint64 = 0UL
         var ok bool = SipAbi.VmoCreate(VulkanCapsuleProtocol.DesktopByteLength, out _scanoutVmo0) == 0L
@@ -217,6 +251,8 @@ public shared class CompositorScene {
         _winByteLen[slot] = 0UL
         _winStride[slot] = 0U
         _winGpuImg[slot] = 0U
+        RebuildZOrder()
+        MarkWindowChromeDirty(slot)
         outWinId = uint32(slot + 1)
         return SipServiceProtocol.RpcOk
     }
@@ -283,15 +319,18 @@ public shared class CompositorScene {
             return st
         }
         _winGpuImg[slot] = imgId
+        MarkWindowChromeDirty(slot)
         return SipServiceProtocol.RpcOk
     }
 
-    /// Composites all active windows in Z-order onto the next double-buffered scanout image and presents it via GPU.VK.
+    /// Composites damaged regions of all active windows in Z-order onto the next double-buffered scanout image and presents it via GPU.VK.
     /// @param sessionIdx Calling client session index.
     /// @param winId Target window identifier triggering presentation.
-    /// @param presentFlags Present flags forwarded to VkOpPresentScanout (such as PresentFlagMirrorGop or PresentFlagForceGopOnly).
+    /// @param presentFlags Present flags forwarded to VkOpPresentScanout (such as PresentFlagMirrorGop, PresentFlagForceGopOnly, or PresentFlagSkipHash).
+    /// @param dirtyXYPacked Optional window-local dirty origin (low 32 bits X, high 32 bits Y).
+    /// @param dirtyWHPacked Optional window-local dirty extent (low 32 bits W, high 32 bits H, or 0 for full window chrome damage).
     /// @param outFrameSeq Receives the updated composited desktop frame sequence number.
-    /// @param outFrameHash Receives the 64-bit FNV-1a digest of the composited 640x480 desktop frame.
+    /// @param outFrameHash Receives the 64-bit FNV-1a digest of the composited 640x480 desktop frame, or 0 when PresentFlagSkipHash is set.
     /// @param outDmaCmds Receives cumulative hardware VirtIO GPU DMA command count.
     /// @param outTimelineVal Receives the updated compositor timeline semaphore value.
     /// @returns RpcOk on success, or a negative RPC error code.
@@ -299,6 +338,8 @@ public shared class CompositorScene {
         sessionIdx int32,
         winId uint32,
         presentFlags uint32,
+        dirtyXYPacked uint64,
+        dirtyWHPacked uint64,
         out outFrameSeq uint64,
         out outFrameHash uint64,
         out outDmaCmds uint64,
@@ -318,6 +359,28 @@ public shared class CompositorScene {
         }
         if _winOwner[slot] != sessionIdx {
             return SipServiceProtocol.RpcErrDenied
+        }
+
+        if dirtyWHPacked != 0UL {
+            let subX = uint32(dirtyXYPacked & 0xFFFFFFFFUL)
+            let subY = uint32(dirtyXYPacked >> 32)
+            let subW = uint32(dirtyWHPacked & 0xFFFFFFFFUL)
+            let subH = uint32(dirtyWHPacked >> 32)
+            if subW > 0U && subH > 0U && subX < _winW[slot] && subY < _winH[slot] {
+                var endX = subX + subW
+                if endX > _winW[slot] || endX < subX {
+                    endX = _winW[slot]
+                }
+                var endY = subY + subH
+                if endY > _winH[slot] || endY < subY {
+                    endY = _winH[slot]
+                }
+                MarkRectDirty(_winX[slot] + subX, _winY[slot] + subY, _winX[slot] + endX, _winY[slot] + endY)
+            } else {
+                MarkWindowChromeDirty(slot)
+            }
+        } else {
+            MarkWindowChromeDirty(slot)
         }
 
         var st = ComposeAndPresentOnce(
@@ -364,6 +427,7 @@ public shared class CompositorScene {
             let _ = SipAbi.CapRevoke(_winSurfaceVmo[slot], 1UL)
             _winSurfaceVmo[slot] = 0UL
         }
+        MarkWindowChromeDirty(slot)
         _winActive[slot] = 0U
         _winOwner[slot] = -1
         _winX[slot] = 0U
@@ -375,6 +439,7 @@ public shared class CompositorScene {
         _winTitle1[slot] = 0UL
         _winByteLen[slot] = 0UL
         _winStride[slot] = 0U
+        RebuildZOrder()
         return SipServiceProtocol.RpcOk
     }
 
@@ -465,10 +530,10 @@ public shared class CompositorScene {
         }
     }
 
-    /// Records the deterministic multi-window desktop scene command stream, submits it to GPU.VK, and presents the scanout frame.
+    /// Records the clipped deterministic multi-window desktop scene command stream for the active dirty scissor, submits it to GPU.VK, and presents the scanout rectangle.
     /// @param presentFlags Present flags passed to VkOpPresentScanout.
     /// @param outFrameSeq Receives the updated frame sequence number.
-    /// @param outFrameHash Receives the 64-bit FNV-1a desktop frame digest.
+    /// @param outFrameHash Receives the 64-bit FNV-1a desktop frame digest, or 0 when PresentFlagSkipHash is set.
     /// @param outDmaCmds Receives hardware VirtIO GPU DMA command count.
     /// @param outTimelineVal Receives updated timeline semaphore value.
     /// @returns RpcOk on success, or RpcErrPeerClosed / another negative error code.
@@ -487,43 +552,58 @@ public shared class CompositorScene {
             return SipServiceProtocol.RpcErrPeerClosed
         }
 
-        let backIdx = uint32(CompositedFrames & 1UL)
-        let targetImgId = if backIdx == 0U {
+        let tStart = SipAbi.ReadTsc()
+        let backIdx = int32(CompositedFrames & 1UL)
+        let targetImgId = if backIdx == 0 {
             _scanoutImg0
         } else {
             _scanoutImg1
         }
 
+        var scX0 uint32 = 0U
+        var scY0 uint32 = 0U
+        var scX1 uint32 = VulkanCapsuleProtocol.DesktopWidth
+        var scY1 uint32 = VulkanCapsuleProtocol.DesktopHeight
+        if _bufDirtyValid[backIdx] != 0U {
+            scX0 = _bufDirtyX0[backIdx]
+            scY0 = _bufDirtyY0[backIdx]
+            scX1 = _bufDirtyX1[backIdx]
+            scY1 = _bufDirtyY1[backIdx]
+        }
+        let dirtyW = scX1 - scX0
+        let dirtyH = scY1 - scY0
+        let isFull = scX0 == 0U &&
+            scY0 == 0U &&
+            dirtyW == VulkanCapsuleProtocol.DesktopWidth &&
+            dirtyH == VulkanCapsuleProtocol.DesktopHeight
+
         var cursor uint64 = 0UL
-        cursor = VulkanCapsuleProtocol.WriteCmdBeginRendering(CmdBufBase, cursor, targetImgId, 1U, 0xFF141A24U)
-        cursor = VulkanCapsuleProtocol.WriteCmdClearColorRect(CmdBufBase, cursor, 0U, 0U, 640U, 24U, 0xFF1E293BU)
-        cursor = VulkanCapsuleProtocol.WriteCmdClearColorRect(CmdBufBase, cursor, 0U, 23U, 640U, 1U, 0xFF38BDF8U)
+        if isFull {
+            cursor = VulkanCapsuleProtocol.WriteCmdBeginRendering(CmdBufBase, cursor, targetImgId, 1U, 0xFF141A24U)
+        } else {
+            cursor = VulkanCapsuleProtocol.WriteCmdBeginRendering(CmdBufBase, cursor, targetImgId, 0U, 0xFF141A24U)
+            cursor = VulkanCapsuleProtocol.WriteCmdClearColorRect(
+                CmdBufBase,
+                cursor,
+                scX0,
+                scY0,
+                dirtyW,
+                dirtyH,
+                0xFF141A24U
+            )
+        }
+        EmitClippedClearRect(ref cursor, 0U, 0U, 640U, 24U, scX0, scY0, scX1, scY1, 0xFF1E293BU)
+        EmitClippedClearRect(ref cursor, 0U, 23U, 640U, 1U, scX0, scY0, scX1, scY1, 0xFF38BDF8U)
 
-        let emitted = [8]uint32{}
-        var emittedCount int32 = 0
-        while emittedCount < MaxWindows {
-            var bestSlot int32 = -1
-            var bestZ uint32 = 0xFFFFFFFFU
-            var i int32 = 0
-            while i < MaxWindows {
-                if _winActive[i] != 0U && emitted[i] == 0U {
-                    if bestSlot < 0 || _winZ[i] < bestZ {
-                        bestSlot = i
-                        bestZ = _winZ[i]
-                    }
-                }
-                i = i + 1
-            }
-            if bestSlot < 0 {
-                break
-            }
-            emitted[bestSlot] = 1U
-            emittedCount = emittedCount + 1
+        var idx int32 = 0
+        while idx < _activeWinCount {
+            let slot = _zSortedSlots[idx]
+            idx = idx + 1
 
-            let wx = _winX[bestSlot]
-            let wy = _winY[bestSlot]
-            let ww = _winW[bestSlot]
-            let wh = _winH[bestSlot]
+            let wx = _winX[slot]
+            let wy = _winY[slot]
+            let ww = _winW[slot]
+            let wh = _winH[slot]
             let bx = if wx >= 2U {
                 wx - 2U
             } else {
@@ -534,9 +614,15 @@ public shared class CompositorScene {
             } else {
                 0U
             }
-            let bw = (wx + ww + 2U) - bx
-            let bh = (wy + wh + 2U) - by
-            cursor = VulkanCapsuleProtocol.WriteCmdClearColorRect(CmdBufBase, cursor, bx, by, bw, bh, 0xFF334155U)
+            let bxEnd = wx + ww + 2U
+            let byEnd = wy + wh + 2U
+            if bxEnd <= scX0 || bx >= scX1 || byEnd <= scY0 || by >= scY1 {
+                continue
+            }
+
+            let bw = bxEnd - bx
+            let bh = byEnd - by
+            EmitClippedClearRect(ref cursor, bx, by, bw, bh, scX0, scY0, scX1, scY1, 0xFF334155U)
 
             let ty = if wy >= 18U {
                 wy - 18U
@@ -545,37 +631,51 @@ public shared class CompositorScene {
             }
             let th = wy - ty
             if th > 0U {
-                cursor = VulkanCapsuleProtocol.WriteCmdClearColorRect(CmdBufBase, cursor, wx, ty, ww, th, 0xFF0F172AU)
+                EmitClippedClearRect(ref cursor, wx, ty, ww, th, scX0, scY0, scX1, scY1, 0xFF0F172AU)
             }
             if wy >= 13U {
-                cursor = VulkanCapsuleProtocol.WriteCmdClearColorRect(
-                    CmdBufBase,
-                    cursor,
-                    wx + 4U,
-                    wy - 13U,
-                    24U,
-                    8U,
-                    0xFF38BDF8U
-                )
+                EmitClippedClearRect(ref cursor, wx + 4U, wy - 13U, 24U, 8U, scX0, scY0, scX1, scY1, 0xFF38BDF8U)
             }
-            if _winGpuImg[bestSlot] != 0U {
-                cursor = VulkanCapsuleProtocol.WriteCmdBlitImage(
-                    CmdBufBase,
-                    cursor,
-                    _winGpuImg[bestSlot],
-                    0U,
-                    0U,
-                    0U,
-                    wx,
-                    wy,
-                    ww,
-                    wh
-                )
+            if _winGpuImg[slot] != 0U {
+                let cx0 = if wx > scX0 {
+                    wx
+                } else {
+                    scX0
+                }
+                let cy0 = if wy > scY0 {
+                    wy
+                } else {
+                    scY0
+                }
+                let wxEnd = wx + ww
+                let wyEnd = wy + wh
+                let cx1 = if wxEnd < scX1 {
+                    wxEnd
+                } else {
+                    scX1
+                }
+                let cy1 = if wyEnd < scY1 {
+                    wyEnd
+                } else {
+                    scY1
+                }
+                if cx0 < cx1 && cy0 < cy1 {
+                    cursor = VulkanCapsuleProtocol.WriteCmdBlitImage(
+                        CmdBufBase,
+                        cursor,
+                        _winGpuImg[slot],
+                        0U,
+                        cx0 - wx,
+                        cy0 - wy,
+                        cx0,
+                        cy0,
+                        cx1 - cx0,
+                        cy1 - cy0
+                    )
+                }
             }
         }
         cursor = VulkanCapsuleProtocol.WriteCmdEndRendering(CmdBufBase, cursor, 0U)
-        SipAbi.MemoryFence()
-        SipHeap.Release(emitted)
 
         let waitVal = _timelineSeq
         let renderSigVal = _timelineSeq + 1UL
@@ -590,7 +690,7 @@ public shared class CompositorScene {
             _gpuEp,
             GpuRingBase,
             VulkanCapsuleProtocol.VkOpSubmitCommandBuffer,
-            0U,
+            VulkanCapsuleProtocol.SubmitFlagSkipHash,
             AllocReqId(),
             cursor << 32,
             waitSigPacked,
@@ -608,7 +708,8 @@ public shared class CompositorScene {
         }
 
         let imgFlags = (uint64(presentFlags) << 32) | uint64(targetImgId)
-        let whPacked = (uint64(VulkanCapsuleProtocol.DesktopHeight) << 32) | uint64(VulkanCapsuleProtocol.DesktopWidth)
+        let xyPacked = (uint64(scY0) << 32) | uint64(scX0)
+        let whPacked = (uint64(dirtyH) << 32) | uint64(dirtyW)
         let presSt = SipServiceProtocol.CallSessionBlocking(
             _gpuEp,
             GpuRingBase,
@@ -616,7 +717,7 @@ public shared class CompositorScene {
             0U,
             AllocReqId(),
             imgFlags,
-            0UL,
+            xyPacked,
             whPacked,
             presentSigVal,
             uint64(_gpuTimelineId),
@@ -630,15 +731,179 @@ public shared class CompositorScene {
             return presSt
         }
 
+        _bufDirtyValid[backIdx] = 0U
+        if !isFull {
+            PartialDamageFrames = PartialDamageFrames + 1UL
+        }
         _timelineSeq = presentSigVal
         CompositedFrames = CompositedFrames + 1UL
-        LastFrameHash = r1
+        if r1 != 0UL {
+            LastFrameHash = r1
+        }
+        let elapsed = SipAbi.ReadTsc() - tStart
+        LastFrameCycles = elapsed
+        if elapsed > MaxFrameCycles {
+            MaxFrameCycles = elapsed
+        }
         outFrameSeq = CompositedFrames
         outFrameHash = r1
         outDmaCmds = r2
-        SipAbi.MemoryFence()
         outTimelineVal = SipAbi.ReadU64(TimelineBase + 0x00UL)
         return SipServiceProtocol.RpcOk
+    }
+
+    /// Rebuilds the pre-sorted active window slot list ordered ascending by Z-order with stable slot-index tie breaking.
+    private func RebuildZOrder() void {
+        var count int32 = 0
+        var s int32 = 0
+        while s < MaxWindows {
+            if _winActive[s] != 0U {
+                let z = _winZ[s]
+                var pos = count
+                while pos > 0 && _winZ[_zSortedSlots[pos - 1]] > z {
+                    _zSortedSlots[pos] = _zSortedSlots[pos - 1]
+                    pos = pos - 1
+                }
+                _zSortedSlots[pos] = s
+                count = count + 1
+            }
+            s = s + 1
+        }
+        _activeWinCount = count
+    }
+
+    /// Marks the full 640x480 desktop dirty on both double-buffered scanout images.
+    private func MarkFullScreenDirty() void {
+        var b int32 = 0
+        while b < 2 {
+            _bufDirtyValid[b] = 1U
+            _bufDirtyX0[b] = 0U
+            _bufDirtyY0[b] = 0U
+            _bufDirtyX1[b] = VulkanCapsuleProtocol.DesktopWidth
+            _bufDirtyY1[b] = VulkanCapsuleProtocol.DesktopHeight
+            b = b + 1
+        }
+    }
+
+    /// Clamps and unions a screen-space dirty rectangle into both double-buffered scanout damage bounding boxes.
+    /// @param inX0 Left X coordinate.
+    /// @param inY0 Top Y coordinate.
+    /// @param inX1 Exclusive right X coordinate.
+    /// @param inY1 Exclusive bottom Y coordinate.
+    private func MarkRectDirty(inX0 uint32, inY0 uint32, inX1 uint32, inY1 uint32) void {
+        let x0 = inX0
+        let y0 = inY0
+        var x1 = inX1
+        var y1 = inY1
+        if x1 > VulkanCapsuleProtocol.DesktopWidth {
+            x1 = VulkanCapsuleProtocol.DesktopWidth
+        }
+        if y1 > VulkanCapsuleProtocol.DesktopHeight {
+            y1 = VulkanCapsuleProtocol.DesktopHeight
+        }
+        if x0 >= x1 || y0 >= y1 {
+            return
+        }
+        var b int32 = 0
+        while b < 2 {
+            if _bufDirtyValid[b] == 0U {
+                _bufDirtyValid[b] = 1U
+                _bufDirtyX0[b] = x0
+                _bufDirtyY0[b] = y0
+                _bufDirtyX1[b] = x1
+                _bufDirtyY1[b] = y1
+            } else {
+                if x0 < _bufDirtyX0[b] {
+                    _bufDirtyX0[b] = x0
+                }
+                if y0 < _bufDirtyY0[b] {
+                    _bufDirtyY0[b] = y0
+                }
+                if x1 > _bufDirtyX1[b] {
+                    _bufDirtyX1[b] = x1
+                }
+                if y1 > _bufDirtyY1[b] {
+                    _bufDirtyY1[b] = y1
+                }
+            }
+            b = b + 1
+        }
+    }
+
+    /// Marks the full outer chrome and client surface rectangle of window <paramref name="slot"/> dirty on both scanout buffers.
+    /// @param slot Zero-based compositor window slot index.
+    private func MarkWindowChromeDirty(slot int32) void {
+        let wx = _winX[slot]
+        let wy = _winY[slot]
+        let bx0 = if wx >= 2U {
+            wx - 2U
+        } else {
+            0U
+        }
+        let by0 = if wy >= 20U {
+            wy - 20U
+        } else {
+            0U
+        }
+        MarkRectDirty(bx0, by0, wx + _winW[slot] + 2U, wy + _winH[slot] + 2U)
+    }
+
+    /// Intersects a solid fill rectangle against the active scissor rectangle and emits a VkCmdClearColorRect packet when non-empty.
+    /// @param cursor Current command buffer write cursor updated when a packet is emitted.
+    /// @param rx Rectangle left X coordinate.
+    /// @param ry Rectangle top Y coordinate.
+    /// @param rw Rectangle width in pixels.
+    /// @param rh Rectangle height in pixels.
+    /// @param scX0 Scissor left X coordinate.
+    /// @param scY0 Scissor top Y coordinate.
+    /// @param scX1 Scissor exclusive right X coordinate.
+    /// @param scY1 Scissor exclusive bottom Y coordinate.
+    /// @param colorBgra 32-bit B8G8R8A8 fill color.
+    private func EmitClippedClearRect(
+        ref cursor uint64,
+        rx uint32,
+        ry uint32,
+        rw uint32,
+        rh uint32,
+        scX0 uint32,
+        scY0 uint32,
+        scX1 uint32,
+        scY1 uint32,
+        colorBgra uint32
+    ) void {
+        let x0 = if rx > scX0 {
+            rx
+        } else {
+            scX0
+        }
+        let y0 = if ry > scY0 {
+            ry
+        } else {
+            scY0
+        }
+        let rxEnd = rx + rw
+        let ryEnd = ry + rh
+        let x1 = if rxEnd < scX1 {
+            rxEnd
+        } else {
+            scX1
+        }
+        let y1 = if ryEnd < scY1 {
+            ryEnd
+        } else {
+            scY1
+        }
+        if x0 < x1 && y0 < y1 {
+            cursor = VulkanCapsuleProtocol.WriteCmdClearColorRect(
+                CmdBufBase,
+                cursor,
+                x0,
+                y0,
+                x1 - x0,
+                y1 - y0,
+                colorBgra
+            )
+        }
     }
 
     /// Connects (or reconnects after a crash) to GPU.VK via SUP.DIR and re-registers all compositor and window VMOs.
@@ -784,6 +1049,7 @@ public shared class CompositorScene {
         if isReconnect {
             GpuReconnectCount = GpuReconnectCount + 1U
         }
+        MarkFullScreenDirty()
         return true
     }
 
@@ -1071,6 +1337,8 @@ public shared class CompositorScene {
             FocusedWindowId = uint32(hitIdx + 1)
             if _winZ[hitIdx] < maxZ {
                 _winZ[hitIdx] = maxZ + 1U
+                RebuildZOrder()
+                MarkWindowChromeDirty(hitIdx)
             }
             outFocusedWinId = FocusedWindowId
             outTopZ = _winZ[hitIdx]

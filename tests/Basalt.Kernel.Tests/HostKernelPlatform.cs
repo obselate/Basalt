@@ -217,6 +217,14 @@ namespace Basalt.Kernel.Platform
             Volatile.Write(ref *target, value);
         }
 
+        /// <summary>Reads a 64-bit unsigned integer with acquire semantics.</summary>
+        /// <param name="target">Pointer to the 64-bit value.</param>
+        /// <returns>The loaded 64-bit value.</returns>
+        internal static ulong AtomicLoadAcquireU64(ulong* target)
+        {
+            return Volatile.Read(ref *target);
+        }
+
         /// <summary>Writes a 64-bit unsigned integer with release semantics.</summary>
         /// <param name="target">Pointer to the 64-bit target.</param>
         /// <param name="value">Value to store.</param>
@@ -265,10 +273,10 @@ namespace Basalt.Kernel.Platform
         }
 
         /// <summary>Returns a bounded logical processor identifier derived from the managed thread ID.</summary>
-        /// <returns>Zero-based simulated CPU identifier (0..31).</returns>
+        /// <returns>Zero-based simulated CPU identifier (0..63).</returns>
         internal static uint GetCurrentCpuId()
         {
-            return (uint)(Environment.CurrentManagedThreadId & 31);
+            return (uint)(Environment.CurrentManagedThreadId & 63);
         }
 
         /// <summary>Gets the thread-local held lock rank bitmask.</summary>

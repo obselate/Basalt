@@ -5,7 +5,7 @@ import Basalt.Sip.Common
 /// Bounds-checked Ring-3 Vulkan command-buffer processor executing render passes, compute tiles, integer-barycentric triangles, and image blits.
 public shared class VulkanCommandProcessor {
     /// Maximum number of concurrently registered image VMOs tracked by GPUDRV.EXE.
-    public const MaxImages int32 = 16
+    public const MaxImages int32 = 64
 
     /// Virtual base address for mapped registered image VMOs (16 MiB stride per slot).
     public const ImageMapBase uint64 = 0x0000008100000000UL
@@ -14,37 +14,37 @@ public shared class VulkanCommandProcessor {
     public const ImageMapStride uint64 = 0x01000000UL
 
     /// Per-slot active flags (non-zero when image slot is registered).
-    public var Active[]uint32 = [16]uint32{}
+    public var Active[]uint32 = [64]uint32{}
 
-    /// Per-slot owning client session index (0..7).
-    public var OwnerSession[]int32 = [16]int32{}
+    /// Per-slot owning client session index (0..14).
+    public var OwnerSession[]int32 = [64]int32{}
 
     /// Per-slot derived VMO capability handles.
-    public var VmoHandle[]uint64 = [16]uint64{}
+    public var VmoHandle[]uint64 = [64]uint64{}
 
     /// Per-slot mapped Ring-3 virtual base addresses.
-    public var MappedVirt[]uint64 = [16]uint64{}
+    public var MappedVirt[]uint64 = [64]uint64{}
 
     /// Per-slot page-aligned mapped byte lengths.
-    public var ByteLength[]uint64 = [16]uint64{}
+    public var ByteLength[]uint64 = [64]uint64{}
 
     /// Per-slot image widths in pixels.
-    public var Width[]uint32 = [16]uint32{}
+    public var Width[]uint32 = [64]uint32{}
 
     /// Per-slot image heights in pixels.
-    public var Height[]uint32 = [16]uint32{}
+    public var Height[]uint32 = [64]uint32{}
 
     /// Per-slot row strides in bytes.
-    public var StrideBytes[]uint32 = [16]uint32{}
+    public var StrideBytes[]uint32 = [64]uint32{}
 
     /// Per-slot writable mapping flags (1 when mapped RW, 0 when mapped RO).
-    public var IsWritable[]uint32 = [16]uint32{}
+    public var IsWritable[]uint32 = [64]uint32{}
 
     /// Per-slot VirtIO GPU 2D resource identifiers.
-    public var VirtioResId[]uint32 = [16]uint32{}
+    public var VirtioResId[]uint32 = [64]uint32{}
 
     /// Per-slot bound non-identity VT-d IOVAs.
-    public var BoundIova[]uint64 = [16]uint64{}
+    public var BoundIova[]uint64 = [64]uint64{}
 
     /// Registers a client-transferred image VMO grant, maps it locally, and attaches it to hardware VirtIO GPU VT-d DMA.
     /// @param sessionIdx Owning client session index (0..7).
@@ -184,16 +184,18 @@ public shared class VulkanCommandProcessor {
     }
 
     /// Parses and executes a validated Vulkan command stream inside <paramref name="cmdVaddr"/> for <paramref name="sessionIdx"/>.
-    /// @param sessionIdx Calling client session index (0..3).
+    /// @param sessionIdx Calling client session index (0..14).
     /// @param cmdVaddr Mapped readable virtual base address of the command stream slice.
     /// @param cmdByteLen Exact byte length of the command stream slice.
+    /// @param computeHash True to compute the full-target 64-bit FNV-1a digest after execution, or false to skip it.
     /// @param outCmdCount Receives the number of executed Vulkan command packets.
-    /// @param outTargetHash Receives the 64-bit FNV-1a digest of the last rendered target image, or 0 if none.
+    /// @param outTargetHash Receives the 64-bit FNV-1a digest of the last rendered target image, or 0 if none or skipped.
     /// @returns RpcOk on success, or a negative RPC error code.
     public func ExecuteCommandStream(
         sessionIdx int32,
         cmdVaddr uint64,
         cmdByteLen uint64,
+        computeHash bool,
         out outCmdCount uint64,
         out outTargetHash uint64
     ) int32 {
@@ -316,14 +318,14 @@ public shared class VulkanCommandProcessor {
         }
 
         outCmdCount = executed
-        if lastRenderedSlot >= 0 {
+        if computeHash && lastRenderedSlot >= 0 {
             let hashBytes = uint64(StrideBytes[lastRenderedSlot]) * uint64(Height[lastRenderedSlot])
             outTargetHash = VulkanCapsuleProtocol.ComputeFnv1a64Aligned8(MappedVirt[lastRenderedSlot], hashBytes)
         }
         return SipServiceProtocol.RpcOk
     }
 
-    /// Fills a clipped axis-aligned rectangle in target image <paramref name="slot"/> with <paramref name="colorBgra"/>.
+    /// Fills a clipped axis-aligned rectangle in target image <paramref name="slot"/> with <paramref name="colorBgra"/> using 64-bit REP STOSQ stores.
     /// @param slot Zero-based registered target image slot.
     /// @param x Left X pixel coordinate.
     /// @param y Top Y pixel coordinate.
@@ -346,14 +348,15 @@ public shared class VulkanCommandProcessor {
         }
         let baseVirt = MappedVirt[slot]
         let stride = uint64(StrideBytes[slot])
+        let fillW = uint64(endX - x)
+        if x == 0U && endX == imgW && stride == (uint64(imgW) * 4UL) {
+            SipAbi.FillU32(baseVirt + (uint64(y) * stride), colorBgra, uint64(endY - y) * fillW)
+            return
+        }
+        let xOff = uint64(x) * 4UL
         var py = y
         while py < endY {
-            let rowPtr = baseVirt + (uint64(py) * stride)
-            var px = x
-            while px < endX {
-                SipAbi.WriteU32(rowPtr + (uint64(px) * 4UL), colorBgra)
-                px = px + 1U
-            }
+            SipAbi.FillU32(baseVirt + (uint64(py) * stride) + xOff, colorBgra, fillW)
             py = py + 1U
         }
     }

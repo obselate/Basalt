@@ -1,17 +1,30 @@
 package Basalt.Sip.Fs
 
 import Basalt.Sip.Common
+import Basalt.Sip.Heap
 
-/// Crash-consistent persistent BasaltFS v1 volume manager over zero-copy NVMe block rings with A/B atomic superblocks and read-only VMO page cache.
+/// Crash-consistent persistent BasaltFS v1 volume manager over multi-page PRP-list NVMe block rings with A/B atomic superblocks, dirty-only metadata commits, O(1) directory indexing, and bounded FIFO VMO page cache.
 public class BasaltFsVolume {
     /// Magic signature identifying a formatted BasaltFS v1 superblock.
     public const SuperblockMagic uint64 = 0xBA5A174653563031UL
 
-    /// Maximum inodes in the fixed 16 KiB on-disk inode table (blocks 2..5).
-    public const MaxInodes int32 = 64
+    /// Maximum inodes in the fixed 128 KiB on-disk inode table (blocks 2..33).
+    public const MaxInodes int32 = 512
 
-    /// First 4 KiB filesystem block allocated to file data extents.
-    public const DataStartBlock4K uint32 = 8U
+    /// Starting 4 KiB block index of the 32 KiB (1 GiB volume) block allocation bitmap (blocks 34..41).
+    private const BitmapStartBlock4K uint32 = 34U
+
+    /// Byte offset of the 32 KiB block allocation bitmap inside <see cref="DmaStagingBase"/>.
+    private const BitmapByteOffset uint64 = 0x22000UL
+
+    /// Maximum 4 KiB volume blocks addressable by the 32 KiB allocation bitmap (262,144 blocks = 1 GiB).
+    private const MaxBitmapBlocks4K uint32 = 262144U
+
+    /// First 4 KiB filesystem block allocated to file data extents (after superblocks 0..1, inodes 2..33, and bitmap 34..41).
+    public const DataStartBlock4K uint32 = 42U
+
+    /// Count of on-disk metadata blocks following the A/B superblocks (blocks 2..41).
+    private const MetadataBlockCount uint32 = 40U
 
     /// Inode kind value for an unused slot.
     public const KindFree uint32 = 0U
@@ -25,14 +38,41 @@ public class BasaltFsVolume {
     /// Virtual base address for the client-owned 4 KiB block-service session ring.
     private const BlkRingBase uint64 = 0x0000008003030000UL
 
-    /// Virtual base address for the 64 KiB DMA staging and metadata cache VMO (16 pages).
-    private const DmaStagingBase uint64 = 0x0000008003100000UL
+    /// Virtual base address for the 1 MiB DMA staging and metadata cache VMO (256 pages).
+    private const DmaStagingBase uint64 = 0x0000008003400000UL
 
-    /// Virtual scratch window for mapping client write/list VMOs and populating page-cache VMOs.
-    private const ClientScratchBase uint64 = 0x0000008003300000UL
+    /// Total byte length of the DMA staging and metadata cache VMO (1 MiB).
+    private const DmaStagingBytes uint64 = 1048576UL
 
-    /// Maximum single file size supported by the BasaltFS v1 scratch window (4 MiB).
-    private const MaxFileBytes uint64 = 4194304UL
+    /// Starting 4 KiB page index inside <see cref="DmaStagingBase"/> reserved for multi-page file data transfers (offset +256 KiB).
+    private const DataTransferStagingPage uint64 = 64UL
+
+    /// Byte offset inside <see cref="DmaStagingBase"/> reserved for multi-page file data transfers (+256 KiB).
+    private const DataTransferByteOffset uint64 = 0x40000UL
+
+    /// Maximum 4 KiB blocks transferred in a single NVMe PRP-list RPC chunk (128 blocks = 512 KiB).
+    private const MaxTransferChunkBlocks4K uint32 = 128U
+
+    /// Virtual scratch window for mapping client write/list VMOs and populating page-cache VMOs (64 MiB window).
+    private const ClientScratchBase uint64 = 0x0000008004000000UL
+
+    /// Maximum single file size supported by the BasaltFS v1 scratch window (64 MiB).
+    private const MaxFileBytes uint64 = 67108864UL
+
+    /// Open-addressed directory child hash table slot count (power of two, load factor at most 0.5).
+    private const DirHashCapacity int32 = 1024
+
+    /// Bitmask for wrapping indices inside the directory child hash table.
+    private const DirHashMask int32 = 1023
+
+    /// Sentinel stored in deleted directory hash table slots so linear probing continues cleanly.
+    private const DirHashTombstone uint32 = 0xFFFFFFFFU
+
+    /// Maximum simultaneously cached root file VMOs retained by FS.EXE to stay bounded below the 256-handle task ceiling.
+    private const MaxCachedFiles int32 = 128
+
+    /// Bitmask for wrapping indices inside the 128-slot FIFO page-cache eviction ring.
+    private const CacheFifoMask int32 = 127
 
     /// Supervisor directory channel endpoint handle for connecting to BLK.NVME.
     private var _dirEp uint64
@@ -49,7 +89,7 @@ public class BasaltFsVolume {
     /// Client-owned root VMO backing the BLK.NVME session ring.
     private var _blkRingVmo uint64
 
-    /// Root 64 KiB DMA staging and metadata cache VMO handle.
+    /// Root 1 MiB DMA staging and metadata cache VMO handle.
     private var _dmaVmo uint64
 
     /// Registered buffer slot index on BLK.NVME for <see cref="_dmaVmo"/>.
@@ -64,8 +104,38 @@ public class BasaltFsVolume {
     /// Next candidate 4 KiB data block index for extent allocation.
     private var _nextFreeBlock4K uint32
 
-    /// Bounded inode-indexed root VMO page cache (64 slots) deriving read-only shared views.
+    /// Next candidate inode slot (2..512) for roving O(1) inode allocation.
+    private var _nextFreeInode uint32
+
+    /// Bitmask tracking which metadata blocks (2..41, bits 0..39) were modified since the last atomic commit.
+    private var _dirtyMetaMask uint64
+
+    /// Incrementally maintained count of active directory and file inodes for O(1) StatVolume.
+    private var _liveInodeCount uint64
+
+    /// Incrementally maintained count of allocated 4 KiB disk blocks for O(1) StatVolume.
+    private var _allocatedBlockCount uint64
+
+    /// Inode-indexed root VMO page cache (512 slots) bounded by FIFO eviction to at most 128 active handles.
     private let _cacheVmo[]uint64
+
+    /// Circular FIFO ring tracking cached inode IDs in insertion order for O(1) cache eviction.
+    private let _cacheFifoInode[]uint32
+
+    /// Read head index into <see cref="_cacheFifoInode"/>.
+    private var _cacheFifoHead int32
+
+    /// Write tail index into <see cref="_cacheFifoInode"/>.
+    private var _cacheFifoTail int32
+
+    /// Number of queued entries currently stored in <see cref="_cacheFifoInode"/>.
+    private var _cacheFifoCount int32
+
+    /// Exact count of non-zero cached root VMO handles currently live in <see cref="_cacheVmo"/>.
+    private var _activeCachedCount int32
+
+    /// Open-addressed 1024-slot hash table mapping (parentInodeId, name0, name1) to one-based child inode IDs in O(1).
+    private let _dirHashSlotInode[]uint32
 
     /// Initializes a new unmounted BasaltFS v1 volume manager bound to the Supervisor directory channel.
     /// @param dirEp Supervisor directory channel endpoint handle.
@@ -81,19 +151,29 @@ public class BasaltFsVolume {
         _totalBlocks4K = 0U
         _generation = 0UL
         _nextFreeBlock4K = DataStartBlock4K
-        _cacheVmo = [64]uint64{}
+        _nextFreeInode = 2U
+        _dirtyMetaMask = 0UL
+        _liveInodeCount = 0UL
+        _allocatedBlockCount = 0UL
+        _cacheVmo = [512]uint64{}
+        _cacheFifoInode = [128]uint32{}
+        _cacheFifoHead = 0
+        _cacheFifoTail = 0
+        _cacheFifoCount = 0
+        _activeCachedCount = 0
+        _dirHashSlotInode = [1024]uint32{}
     }
 
-    /// Allocates the 64 KiB DMA staging VMO, connects to BLK.NVME, and mounts or auto-formats BasaltFS v1.
+    /// Allocates the 1 MiB DMA staging VMO, connects to BLK.NVME, and mounts or auto-formats BasaltFS v1.
     /// @returns True when the volume is mounted and ready for filesystem operations.
     public func InitializeAndMount() bool {
         var mapped uint64 = 0UL
-        if SipAbi.VmoCreate(65536UL, out _dmaVmo) != 0L || SipAbi.VmoMap(
+        if SipAbi.VmoCreate(DmaStagingBytes, out _dmaVmo) != 0L || SipAbi.VmoMap(
             0UL,
             _dmaVmo,
             DmaStagingBase,
             0UL,
-            65536UL,
+            DmaStagingBytes,
             SipAbi.ProtReadWrite,
             out mapped
         ) != 0L {
@@ -127,8 +207,8 @@ public class BasaltFsVolume {
         out outGeneration uint64
     ) void {
         outTotalBlocks = uint64(_totalBlocks4K)
-        outUsedBlocks = CountAllocatedBlocks()
-        outLiveInodes = CountLiveInodes()
+        outUsedBlocks = _allocatedBlockCount
+        outLiveInodes = _liveInodeCount
         outGeneration = _generation
     }
 
@@ -162,7 +242,9 @@ public class BasaltFsVolume {
         }
 
         WriteInodeRecord(newId, KindDirectory, parentInodeId, nameLen, 0UL, 0U, 0U, 0UL, name0, name1)
+        IndexInsert(newId, parentInodeId, name0, name1)
         if !CommitMetadataAtomic() {
+            IndexRemove(newId, parentInodeId, name0, name1)
             WriteInodeRecord(newId, KindFree, 0U, 0U, 0UL, 0U, 0U, 0UL, 0UL, 0UL)
             return SipServiceProtocol.RpcErrIo
         }
@@ -246,16 +328,16 @@ public class BasaltFsVolume {
         var writeOk = true
         while doneBlocks < blocksNeeded {
             let rem = blocksNeeded - doneBlocks
-            let chunk = if rem > 8U {
-                8U
+            let chunk = if rem > MaxTransferChunkBlocks4K {
+                MaxTransferChunkBlocks4K
             } else {
                 rem
             }
             let chunkBytes = uint64(chunk) * 4096UL
             let srcOff = uint64(doneBlocks) * 4096UL
-            SipAbi.MemCopy(DmaStagingBase + 0x8000UL, ClientScratchBase + srcOff, chunkBytes)
+            SipAbi.MemCopy(DmaStagingBase + DataTransferByteOffset, ClientScratchBase + srcOff, chunkBytes)
             SipAbi.MemoryFence()
-            if !WriteBlocks4K(8UL, startBlock + doneBlocks, chunk) {
+            if !WriteBlocks4K(DataTransferStagingPage, startBlock + doneBlocks, chunk) {
                 writeOk = false
                 break
             }
@@ -282,7 +364,14 @@ public class BasaltFsVolume {
             name0,
             name1
         )
+        if existingId == 0U {
+            IndexInsert(targetId, parentInodeId, name0, name1)
+        }
         if !CommitMetadataAtomic() {
+            if existingId == 0U {
+                IndexRemove(targetId, parentInodeId, name0, name1)
+                WriteInodeRecord(targetId, KindFree, 0U, 0U, 0UL, 0U, 0U, 0UL, 0UL, 0UL)
+            }
             FreeBlockExtent(startBlock, blocksNeeded)
             return SipServiceProtocol.RpcErrIo
         }
@@ -329,6 +418,7 @@ public class BasaltFsVolume {
         if oldStart >= DataStartBlock4K && oldCount > 0U {
             FreeBlockExtent(oldStart, oldCount)
         }
+        IndexRemove(fileId, parentInodeId, name0, name1)
         WriteInodeRecord(fileId, KindFree, 0U, 0U, 0UL, 0U, 0U, 0UL, 0UL, 0UL)
         if !CommitMetadataAtomic() {
             return SipServiceProtocol.RpcErrIo
@@ -407,18 +497,18 @@ public class BasaltFsVolume {
             var readOk = true
             while doneBlocks < allocBlocks {
                 let rem = allocBlocks - doneBlocks
-                let chunk = if rem > 8U {
-                    8U
+                let chunk = if rem > MaxTransferChunkBlocks4K {
+                    MaxTransferChunkBlocks4K
                 } else {
                     rem
                 }
-                if !ReadBlocks4K(8UL, startBlock + doneBlocks, chunk) {
+                if !ReadBlocks4K(DataTransferStagingPage, startBlock + doneBlocks, chunk) {
                     readOk = false
                     break
                 }
                 let chunkBytes = uint64(chunk) * 4096UL
                 let dstOff = uint64(doneBlocks) * 4096UL
-                SipAbi.MemCopy(ClientScratchBase + dstOff, DmaStagingBase + 0x8000UL, chunkBytes)
+                SipAbi.MemCopy(ClientScratchBase + dstOff, DmaStagingBase + DataTransferByteOffset, chunkBytes)
                 doneBlocks = doneBlocks + chunk
             }
             SipAbi.MemoryFence()
@@ -432,7 +522,7 @@ public class BasaltFsVolume {
                 let _ = SipAbi.CapRevoke(rootVmo, 1UL)
                 return SipServiceProtocol.RpcErrIo
             }
-            _cacheVmo[cacheIdx] = rootVmo
+            InsertCachedInode(fileId, rootVmo)
         }
 
         let roRights = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsGrant | SipAbi.RightsTransfer
@@ -524,15 +614,18 @@ public class BasaltFsVolume {
             DisconnectBlockSession()
         }
         if _dmaVmo != 0UL {
-            let _ = SipAbi.VmoUnmap(0UL, _dmaVmo, DmaStagingBase, 0UL, 65536UL)
+            let _ = SipAbi.VmoUnmap(0UL, _dmaVmo, DmaStagingBase, 0UL, DmaStagingBytes)
             let _ = SipAbi.CapRevoke(_dmaVmo, 1UL)
             _dmaVmo = 0UL
         }
+        SipHeap.Release(_cacheVmo)
+        SipHeap.Release(_cacheFifoInode)
+        SipHeap.Release(_dirHashSlotInode)
     }
 
     /// Reads Superblocks A and B from disk, mounts the highest valid generation, or formats a fresh volume when <paramref name="allowFormat"/> is true.
     /// @param allowFormat True to initialize an empty BasaltFS v1 volume if neither superblock is valid.
-    /// @returns True when volume metadata is loaded cleanly into DmaStagingBase pages 0..7.
+    /// @returns True when volume metadata is loaded cleanly into DmaStagingBase pages 0..41.
     private func MountOrFormatInternal(allowFormat bool) bool {
         if !ReadBlocks4K(0UL, 0U, 2U) {
             return false
@@ -560,30 +653,57 @@ public class BasaltFsVolume {
             _generation = SipAbi.ReadU64(activeSb + 0x08UL)
             _totalBlocks4K = SipAbi.ReadU32(activeSb + 0x10UL)
             _nextFreeBlock4K = SipAbi.ReadU32(activeSb + 0x1CUL)
-            return ReadBlocks4K(2UL, 2U, 6U)
+            if !ReadBlocks4K(2UL, 2U, MetadataBlockCount) {
+                return false
+            }
+            _dirtyMetaMask = 0UL
+            RebuildDirIndex()
+            RecomputeVolumeCounts()
+            return true
         }
 
         if !allowFormat {
             return false
         }
 
-        SipAbi.MemZero(DmaStagingBase, 32768UL)
+        SipAbi.MemZero(DmaStagingBase, uint64(DataStartBlock4K) * 4096UL)
         _generation = 0UL
         _nextFreeBlock4K = DataStartBlock4K
+        _nextFreeInode = 2U
+        _liveInodeCount = 0UL
+        _allocatedBlockCount = 0UL
+        _dirtyMetaMask = (1UL << int32(MetadataBlockCount)) - 1UL
         var metaBlk uint32 = 0U
         while metaBlk < DataStartBlock4K {
             SetBlockBit(metaBlk, true)
             metaBlk = metaBlk + 1U
         }
         WriteInodeRecord(1U, KindDirectory, 1U, 1U, 0UL, 0U, 0U, 0UL, 0x2FUL, 0UL)
+        RebuildDirIndex()
+        RecomputeVolumeCounts()
         return CommitMetadataAtomic()
     }
 
-    /// Writes the inode table and bitmap blocks (2..7) to NVMe, then atomically commits the inactive A/B superblock slot.
-    /// @returns True when all metadata blocks and the new superblock generation persisted cleanly.
+    /// Writes only modified inode and bitmap metadata blocks (coalesced from <see cref="_dirtyMetaMask"/>) to NVMe, then atomically commits the inactive A/B superblock slot.
+    /// @returns True when all modified metadata blocks and the new superblock generation persisted cleanly.
     private func CommitMetadataAtomic() bool {
-        if !WriteBlocks4K(2UL, 2U, 6U) {
-            return false
+        let mask = _dirtyMetaMask
+        var b uint32 = 0U
+        while b < MetadataBlockCount {
+            if (mask & (1UL << int32(b))) != 0UL {
+                let runStart = b
+                var runLen uint32 = 1U
+                while (runStart + runLen) < MetadataBlockCount && (mask & (1UL << int32(runStart + runLen))) != 0UL {
+                    runLen = runLen + 1U
+                }
+                let blk = 2U + runStart
+                if !WriteBlocks4K(uint64(blk), blk, runLen) {
+                    return false
+                }
+                b = runStart + runLen
+            } else {
+                b = b + 1U
+            }
         }
         let nextGen = _generation + 1UL
         let targetBlock = uint32(nextGen & 1UL)
@@ -604,21 +724,27 @@ public class BasaltFsVolume {
         if !FlushDisk() {
             return false
         }
+        _dirtyMetaMask = 0UL
         _generation = nextGen
         return true
     }
 
     /// Validates magic, generation, geometry, and 64-bit FNV-1a checksum of a 4 KiB superblock page.
     /// @param sbVaddr Virtual base address of the 4 KiB superblock page.
-    /// @returns True when the superblock is valid.
+    /// @returns True when the superblock is valid and matches the current BasaltFS geometry.
     private func IsValidSuperblock(sbVaddr uint64) bool {
         if SipAbi.ReadU64(sbVaddr + 0x00UL) != SuperblockMagic {
             return false
         }
         let gen = SipAbi.ReadU64(sbVaddr + 0x08UL)
         let total = SipAbi.ReadU32(sbVaddr + 0x10UL)
+        let sbMaxInodes = SipAbi.ReadU32(sbVaddr + 0x14UL)
+        let sbDataStart = SipAbi.ReadU32(sbVaddr + 0x18UL)
         let stored = SipAbi.ReadU64(sbVaddr + 0xFF8UL)
-        if gen == 0UL || total < 16U {
+        if gen == 0UL ||
+            total < DataStartBlock4K ||
+            sbMaxInodes != uint32(MaxInodes) ||
+            sbDataStart != DataStartBlock4K {
             return false
         }
         return SipServiceProtocol.ComputeFnv1a64(sbVaddr, 4088UL) == stored
@@ -731,6 +857,9 @@ public class BasaltFsVolume {
                 continue
             }
             _totalBlocks4K = uint32(r0 >> 3)
+            if _totalBlocks4K > MaxBitmapBlocks4K {
+                _totalBlocks4K = MaxBitmapBlocks4K
+            }
 
             var dmaGrant uint64 = 0UL
             if SipAbi.VmoGrant(_dmaVmo, ringRights, out dmaGrant) != 0L || !SipServiceProtocol.SendHandleBlocking(
@@ -746,7 +875,7 @@ public class BasaltFsVolume {
                 SipServiceProtocol.BlkOpRegisterBuffer,
                 0U,
                 NextReqId(),
-                65536UL,
+                DmaStagingBytes,
                 SipAbi.DmaReadWrite,
                 0UL,
                 0UL,
@@ -895,7 +1024,7 @@ public class BasaltFsVolume {
         return false
     }
 
-    /// Invalidates and destroys every cached root file VMO in <see cref="_cacheVmo"/>.
+    /// Invalidates and destroys every cached root file VMO in <see cref="_cacheVmo"/> and resets the FIFO eviction ring.
     private func InvalidateAllCaches() void {
         var i int32 = 0
         while i < MaxInodes {
@@ -905,6 +1034,10 @@ public class BasaltFsVolume {
             }
             i = i + 1
         }
+        _cacheFifoHead = 0
+        _cacheFifoTail = 0
+        _cacheFifoCount = 0
+        _activeCachedCount = 0
     }
 
     /// Invalidates and destroys the cached root file VMO for one inode.
@@ -915,16 +1048,54 @@ public class BasaltFsVolume {
             if _cacheVmo[idx] != 0UL {
                 let _ = SipAbi.CapRevoke(_cacheVmo[idx], 1UL)
                 _cacheVmo[idx] = 0UL
+                if _activeCachedCount > 0 {
+                    _activeCachedCount = _activeCachedCount - 1
+                }
             }
         }
     }
 
+    /// Inserts <paramref name="rootVmo"/> into the inode page cache, evicting the oldest cached inode via FIFO when at capacity.
+    /// @param inodeId One-based inode identifier (1..512).
+    /// @param rootVmo Root VMO capability handle holding verified file bytes.
+    private func InsertCachedInode(inodeId uint32, rootVmo uint64) void {
+        while (_activeCachedCount >= MaxCachedFiles || _cacheFifoCount >= MaxCachedFiles) && _cacheFifoCount > 0 {
+            let oldId = _cacheFifoInode[_cacheFifoHead]
+            _cacheFifoHead = (_cacheFifoHead + 1) & CacheFifoMask
+            _cacheFifoCount = _cacheFifoCount - 1
+            if oldId >= 1U && oldId <= uint32(MaxInodes) {
+                let oldIdx = int32(oldId - 1U)
+                if _cacheVmo[oldIdx] != 0UL {
+                    let _ = SipAbi.CapRevoke(_cacheVmo[oldIdx], 1UL)
+                    _cacheVmo[oldIdx] = 0UL
+                    if _activeCachedCount > 0 {
+                        _activeCachedCount = _activeCachedCount - 1
+                    }
+                }
+            }
+        }
+        let idx = int32(inodeId - 1U)
+        _cacheVmo[idx] = rootVmo
+        _activeCachedCount = _activeCachedCount + 1
+        _cacheFifoInode[_cacheFifoTail] = inodeId
+        _cacheFifoTail = (_cacheFifoTail + 1) & CacheFifoMask
+        _cacheFifoCount = _cacheFifoCount + 1
+    }
+
     /// Returns the virtual address of inode <paramref name="inodeId"/> inside the cached inode table.
-    /// @param inodeId One-based inode identifier (1..64).
+    /// @param inodeId One-based inode identifier (1..512).
     /// @returns Virtual address of the 256-byte inode slot.
     private func GetInodeAddr(inodeId uint32) uint64 -> DmaStagingBase + 0x2000UL + (uint64(inodeId - 1U) * 256UL)
 
-    /// Writes all fields of one 256-byte BasaltFS v1 inode record.
+    /// Marks one metadata disk block (2..41) dirty in <see cref="_dirtyMetaMask"/> for dirty-only atomic commits.
+    /// @param diskBlock4K On-disk 4 KiB metadata block index (2..41).
+    private func MarkMetaBlockDirty(diskBlock4K uint32) void {
+        if diskBlock4K >= 2U && diskBlock4K < DataStartBlock4K {
+            _dirtyMetaMask = _dirtyMetaMask | (1UL << int32(diskBlock4K - 2U))
+        }
+    }
+
+    /// Writes all fields of one 256-byte BasaltFS v1 inode record, updating live inode count and dirty metadata bitmask.
     /// @param inodeId One-based inode identifier.
     /// @param kind Inode kind (Free, Directory, File).
     /// @param parentId Parent directory inode identifier.
@@ -948,6 +1119,12 @@ public class BasaltFsVolume {
         name1 uint64
     ) void {
         let addr = GetInodeAddr(inodeId)
+        let oldKind = SipAbi.ReadU32(addr + 0x04UL)
+        if oldKind == KindFree && kind != KindFree {
+            _liveInodeCount = _liveInodeCount + 1UL
+        } else if oldKind != KindFree && kind == KindFree && _liveInodeCount > 0UL {
+            _liveInodeCount = _liveInodeCount - 1UL
+        }
         SipAbi.MemZero(addr, 256UL)
         SipAbi.WriteU32(addr + 0x00UL, inodeId)
         SipAbi.WriteU32(addr + 0x04UL, kind)
@@ -959,6 +1136,7 @@ public class BasaltFsVolume {
         SipAbi.WriteU64(addr + 0x20UL, hash64)
         SipAbi.WriteU64(addr + 0x28UL, name0)
         SipAbi.WriteU64(addr + 0x30UL, name1)
+        MarkMetaBlockDirty(2U + ((inodeId - 1U) >> 4))
     }
 
     /// Checks whether <paramref name="inodeId"/> refers to an active directory inode.
@@ -971,48 +1149,174 @@ public class BasaltFsVolume {
         return SipAbi.ReadU32(GetInodeAddr(inodeId) + 0x04UL) == KindDirectory
     }
 
-    /// Locates an active child inode inside <paramref name="parentInodeId"/> matching (<paramref name="name0"/>, <paramref name="name1"/>).
+    /// Computes the initial open-addressed directory child hash bucket for (<paramref name="parentId"/>, <paramref name="name0"/>, <paramref name="name1"/>).
+    /// @param parentId Parent directory inode identifier.
+    /// @param name0 First 8-byte inline ASCII name chunk.
+    /// @param name1 Second 8-byte inline ASCII name chunk.
+    /// @returns Bucket index in the range 0..1023.
+    private func HashDirChild(parentId uint32, name0 uint64, name1 uint64) int32 {
+        let mix = (uint64(parentId) * 0x9E3779B97F4A7C15UL) ^ name0 ^ (name1 * 0x517CC1B727220A95UL)
+        let folded = (mix ^ (mix >> 32)) * 0xBF58476D1CE4E5B9UL
+        return int32((folded ^ (folded >> 31)) & uint64(DirHashMask))
+    }
+
+    /// Rebuilds the 1024-slot open-addressed directory child hash table from the mounted inode table.
+    private func RebuildDirIndex() void {
+        var i int32 = 0
+        while i < DirHashCapacity {
+            _dirHashSlotInode[i] = 0U
+            i = i + 1
+        }
+        var id uint32 = 2U
+        while id <= uint32(MaxInodes) {
+            let addr = GetInodeAddr(id)
+            if SipAbi.ReadU32(addr + 0x04UL) != KindFree {
+                let parentId = SipAbi.ReadU32(addr + 0x08UL)
+                let name0 = SipAbi.ReadU64(addr + 0x28UL)
+                let name1 = SipAbi.ReadU64(addr + 0x30UL)
+                IndexInsert(id, parentId, name0, name1)
+            }
+            id = id + 1U
+        }
+    }
+
+    /// Inserts an active child inode into <see cref="_dirHashSlotInode"/> in O(1) expected time.
+    /// @param inodeId One-based child inode identifier.
+    /// @param parentId Parent directory inode identifier.
+    /// @param name0 First 8-byte inline ASCII name chunk.
+    /// @param name1 Second 8-byte inline ASCII name chunk.
+    private func IndexInsert(inodeId uint32, parentId uint32, name0 uint64, name1 uint64) void {
+        var slot = HashDirChild(parentId, name0, name1)
+        var step int32 = 0
+        while step < DirHashCapacity {
+            let cur = _dirHashSlotInode[slot]
+            if cur == 0U || cur == DirHashTombstone || cur == inodeId {
+                _dirHashSlotInode[slot] = inodeId
+                return
+            }
+            slot = (slot + 1) & DirHashMask
+            step = step + 1
+        }
+    }
+
+    /// Marks an unlinked child inode slot as a tombstone in <see cref="_dirHashSlotInode"/>.
+    /// @param inodeId One-based child inode identifier to remove.
+    /// @param parentId Parent directory inode identifier.
+    /// @param name0 First 8-byte inline ASCII name chunk.
+    /// @param name1 Second 8-byte inline ASCII name chunk.
+    private func IndexRemove(inodeId uint32, parentId uint32, name0 uint64, name1 uint64) void {
+        var slot = HashDirChild(parentId, name0, name1)
+        var step int32 = 0
+        while step < DirHashCapacity {
+            let cur = _dirHashSlotInode[slot]
+            if cur == 0U {
+                return
+            }
+            if cur == inodeId {
+                _dirHashSlotInode[slot] = DirHashTombstone
+                return
+            }
+            slot = (slot + 1) & DirHashMask
+            step = step + 1
+        }
+    }
+
+    /// Locates an active child inode inside <paramref name="parentInodeId"/> in O(1) using <see cref="_dirHashSlotInode"/>.
     /// @param parentInodeId Parent directory inode identifier.
     /// @param name0 First 8-byte inline ASCII name chunk.
     /// @param name1 Second 8-byte inline ASCII name chunk.
     /// @returns Matching one-based inode identifier, or 0 if absent.
     private func FindChildInode(parentInodeId uint32, name0 uint64, name1 uint64) uint32 {
-        var id uint32 = 1U
-        while id <= uint32(MaxInodes) {
-            let addr = GetInodeAddr(id)
-            if SipAbi.ReadU32(addr + 0x04UL) != KindFree && SipAbi.ReadU32(addr + 0x08UL) == parentInodeId &&
-                SipAbi.ReadU64(addr + 0x28UL) == name0 && SipAbi.ReadU64(addr + 0x30UL) == name1 {
-                return id
+        var slot = HashDirChild(parentInodeId, name0, name1)
+        var step int32 = 0
+        while step < DirHashCapacity {
+            let cur = _dirHashSlotInode[slot]
+            if cur == 0U {
+                return 0U
             }
-            id = id + 1U
+            if cur != DirHashTombstone {
+                let addr = GetInodeAddr(cur)
+                if SipAbi.ReadU32(addr + 0x04UL) != KindFree && SipAbi.ReadU32(addr + 0x08UL) == parentInodeId &&
+                    SipAbi.ReadU64(addr + 0x28UL) == name0 && SipAbi.ReadU64(addr + 0x30UL) == name1 {
+                    return cur
+                }
+            }
+            slot = (slot + 1) & DirHashMask
+            step = step + 1
         }
         return 0U
     }
 
-    /// Allocates the lowest unused inode slot (2..64).
+    /// Allocates the next unused inode slot (2..512) using a roving cursor for O(1) amortized allocation.
     /// @returns Allocated one-based inode identifier, or 0 if full.
     private func AllocateFreeInode() uint32 {
-        var id uint32 = 2U
-        while id <= uint32(MaxInodes) {
+        var start = _nextFreeInode
+        if start < 2U || start > uint32(MaxInodes) {
+            start = 2U
+        }
+        var checked int32 = 0
+        var id = start
+        while checked < (MaxInodes - 1) {
             if SipAbi.ReadU32(GetInodeAddr(id) + 0x04UL) == KindFree {
+                _nextFreeInode = if id >= uint32(MaxInodes) {
+                    2U
+                } else {
+                    id + 1U
+                }
                 return id
             }
-            id = id + 1U
+            id = if id >= uint32(MaxInodes) {
+                2U
+            } else {
+                id + 1U
+            }
+            checked = checked + 1
         }
         return 0U
     }
 
-    /// Allocates <paramref name="count"/> contiguous free 4 KiB data blocks in the on-disk allocation bitmap.
+    /// Allocates <paramref name="count"/> contiguous free 4 KiB data blocks using roving start and 64-bit word skipping.
     /// @param count Number of contiguous 4 KiB blocks required.
     /// @returns Starting 4 KiB block index, or 0 if insufficient contiguous space exists.
     private func AllocateBlockExtent(count uint32) uint32 {
         if count == 0U || _totalBlocks4K <= DataStartBlock4K {
             return 0U
         }
-        var runStart = DataStartBlock4K
+        var startHint = _nextFreeBlock4K
+        if startHint < DataStartBlock4K || startHint >= _totalBlocks4K {
+            startHint = DataStartBlock4K
+        }
+        let firstTry = ScanAndAllocateExtent(startHint, _totalBlocks4K, count)
+        if firstTry != 0U {
+            return firstTry
+        }
+        if startHint > DataStartBlock4K {
+            var wrapEnd = startHint + count
+            if wrapEnd > _totalBlocks4K || wrapEnd < startHint {
+                wrapEnd = _totalBlocks4K
+            }
+            return ScanAndAllocateExtent(DataStartBlock4K, wrapEnd, count)
+        }
+        return 0U
+    }
+
+    /// Scans [<paramref name="scanStart"/>, <paramref name="scanEnd"/>) for <paramref name="count"/> contiguous free blocks, skipping fully allocated 64-block words in O(1).
+    /// @param scanStart First 4 KiB block index to inspect.
+    /// @param scanEnd Exclusive ending 4 KiB block index.
+    /// @param count Contiguous block count required.
+    /// @returns Starting 4 KiB block index when allocated, or 0 if not found.
+    private func ScanAndAllocateExtent(scanStart uint32, scanEnd uint32, count uint32) uint32 {
+        var runStart = scanStart
         var runLen uint32 = 0U
-        var blk = DataStartBlock4K
-        while blk < _totalBlocks4K {
+        var blk = scanStart
+        while blk < scanEnd {
+            if runLen == 0U && (blk & 63U) == 0U && (blk + 64U) <= scanEnd {
+                let word = SipAbi.ReadU64(DmaStagingBase + BitmapByteOffset + (uint64(blk >> 6) * 8UL))
+                if word == 0xFFFFFFFFFFFFFFFFUL {
+                    blk = blk + 64U
+                    continue
+                }
+            }
             if !GetBlockBit(blk) {
                 if runLen == 0U {
                     runStart = blk
@@ -1046,62 +1350,76 @@ public class BasaltFsVolume {
         }
     }
 
-    /// Reads one bit from the 8 KiB on-disk block allocation bitmap.
+    /// Reads one bit from the 32 KiB on-disk block allocation bitmap.
     /// @param blk Zero-based 4 KiB block index.
     /// @returns True when the block is marked allocated.
     private func GetBlockBit(blk uint32) bool {
-        if blk >= 65536U {
+        if blk >= MaxBitmapBlocks4K {
             return true
         }
         let byteOff = uint64(blk >> 3)
         let bitMask = uint8(1U << int32(blk & 7U))
-        return (SipAbi.ReadU8(DmaStagingBase + 0x6000UL + byteOff) & bitMask) != 0U
+        return (SipAbi.ReadU8(DmaStagingBase + BitmapByteOffset + byteOff) & bitMask) != 0U
     }
 
-    /// Updates one bit in the 8 KiB on-disk block allocation bitmap.
+    /// Updates one bit in the 32 KiB on-disk block allocation bitmap, maintaining <see cref="_allocatedBlockCount"/> and <see cref="_dirtyMetaMask"/>.
     /// @param blk Zero-based 4 KiB block index.
     /// @param allocated True to mark allocated, false to mark free.
     private func SetBlockBit(blk uint32, allocated bool) void {
-        if blk >= 65536U {
+        if blk >= MaxBitmapBlocks4K {
             return
         }
-        let addr = DmaStagingBase + 0x6000UL + uint64(blk >> 3)
+        let addr = DmaStagingBase + BitmapByteOffset + uint64(blk >> 3)
         let bitMask = uint8(1U << int32(blk & 7U))
         let cur = SipAbi.ReadU8(addr)
+        let wasSet = (cur & bitMask) != 0U
+        if wasSet == allocated {
+            return
+        }
         let next = if allocated {
             cur | bitMask
         } else {
             cur & uint8(0xFFU ^ uint32(bitMask))
         }
         SipAbi.WriteU8(addr, next)
+        if allocated {
+            _allocatedBlockCount = _allocatedBlockCount + 1UL
+        } else if _allocatedBlockCount > 0UL {
+            _allocatedBlockCount = _allocatedBlockCount - 1UL
+        }
+        MarkMetaBlockDirty(BitmapStartBlock4K + (blk >> 15))
     }
 
-    /// Counts all allocated 4 KiB blocks recorded in the allocation bitmap.
-    /// @returns Number of allocated 4 KiB blocks.
-    private func CountAllocatedBlocks() uint64 {
-        var count uint64 = 0UL
+    /// Recomputes live inode and allocated block counters once during mount or format for subsequent O(1) StatVolume calls.
+    private func RecomputeVolumeCounts() void {
+        var used uint64 = 0UL
         var blk uint32 = 0U
         while blk < _totalBlocks4K {
-            if GetBlockBit(blk) {
-                count = count + 1UL
+            if (blk & 63U) == 0U && (blk + 64U) <= _totalBlocks4K {
+                var w = SipAbi.ReadU64(DmaStagingBase + BitmapByteOffset + (uint64(blk >> 6) * 8UL))
+                while w != 0UL {
+                    used = used + 1UL
+                    w = w & (w - 1UL)
+                }
+                blk = blk + 64U
+            } else {
+                if GetBlockBit(blk) {
+                    used = used + 1UL
+                }
+                blk = blk + 1U
             }
-            blk = blk + 1U
         }
-        return count
-    }
+        _allocatedBlockCount = used
 
-    /// Counts all live directory and file inodes in the inode table.
-    /// @returns Number of active inodes.
-    private func CountLiveInodes() uint64 {
-        var count uint64 = 0UL
+        var live uint64 = 0UL
         var id uint32 = 1U
         while id <= uint32(MaxInodes) {
             if SipAbi.ReadU32(GetInodeAddr(id) + 0x04UL) != KindFree {
-                count = count + 1UL
+                live = live + 1UL
             }
             id = id + 1U
         }
-        return count
+        _liveInodeCount = live
     }
 
     /// Returns the next monotonic client RPC correlation identifier.

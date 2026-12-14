@@ -77,43 +77,43 @@ namespace Basalt.Kernel.Arch.X86_64
         internal ulong Ist2Top;
     }
 
-    /// <summary>Static storage buffer holding up to 32 cache-line-aligned per-CPU <see cref="CpuLocalData"/> control blocks.</summary>
+    /// <summary>Static storage buffer holding up to 64 cache-line-aligned per-CPU <see cref="CpuLocalData"/> control blocks.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct CpuLocalTableStorage
     {
         /// <summary>Raw byte backing store over-allocated by 64 bytes so slot 0 aligns on a 64-byte cache line.</summary>
-        internal fixed byte Bytes[(32 * 128) + 64];
+        internal fixed byte Bytes[(64 * 128) + 64];
     }
 
     /// <summary>Static storage buffer recording physical addresses of all 4 KiB per-CPU kernel stack frames.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct CpuStackFramesStorage
     {
-        /// <summary>Physical addresses of up to 32 CPUs times 20 stack frames plus 4 BSP boot stack frames.</summary>
-        internal fixed ulong Frames[(32 * 20) + 4];
+        /// <summary>Physical addresses of up to 64 CPUs times 20 stack frames plus 4 BSP boot stack frames.</summary>
+        internal fixed ulong Frames[(64 * 20) + 4];
     }
 
-    /// <summary>Static storage buffer holding 32 per-CPU 7-slot GDT tables.</summary>
+    /// <summary>Static storage buffer holding 64 per-CPU 7-slot GDT tables.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct CpuGdtTableStorage
     {
-        /// <summary>Raw byte backing store sized for 32 <see cref="GdtStorage"/> tables.</summary>
-        internal fixed byte Bytes[32 * 56];
+        /// <summary>Raw byte backing store sized for 64 <see cref="GdtStorage"/> tables.</summary>
+        internal fixed byte Bytes[64 * 56];
     }
 
-    /// <summary>Static storage buffer holding 32 per-CPU 64-bit TSS instances.</summary>
+    /// <summary>Static storage buffer holding 64 per-CPU 64-bit TSS instances.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct CpuTssTableStorage
     {
-        /// <summary>Raw byte backing store sized for 32 <see cref="Tss64"/> structures.</summary>
-        internal fixed byte Bytes[32 * 104];
+        /// <summary>Raw byte backing store sized for 64 <see cref="Tss64"/> structures.</summary>
+        internal fixed byte Bytes[64 * 104];
     }
 
     /// <summary>Manages per-processor GS-based local state, per-core GDT/TSS instances, SYSCALL MSRs, and kernel stacks for BSP and APs.</summary>
     internal static unsafe class CpuLocal
     {
         /// <summary>Maximum number of logical processors supported in the static per-CPU tables.</summary>
-        internal const int MaxCpus = 32;
+        internal const int MaxCpus = 64;
 
         /// <summary>Number of contiguous 4 KiB frames allocated for each 16 KiB per-CPU kernel stack.</summary>
         private const uint StackFrames16KiB = 4u;

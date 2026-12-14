@@ -6,10 +6,10 @@ import System.Runtime.InteropServices
 /// Multi-client Ring-3 G# Vulkan GPU driver capsule serving GPU.VK over zero-copy session rings, VT-d DMA, MSI-X, and GOP WC scanout.
 public shared class GpuDriverProgram {
     /// Maximum concurrent client sessions supported by GPUDRV.EXE.
-    private const MaxClients int32 = 8
+    private const MaxClients int32 = 15
 
     /// Maximum concurrently registered Vulkan timeline semaphore VMOs.
-    private const MaxTimelines int32 = 16
+    private const MaxTimelines int32 = 64
 
     /// Virtual mapping base for the 4 KiB Supervisor control session ring.
     private const CtrlRingVaddr uint64 = 0x0000008001000000UL
@@ -27,28 +27,28 @@ public shared class GpuDriverProgram {
     private const TimelineBase uint64 = 0x0000008001300000UL
 
     /// Per-client session active flags.
-    private var _clientActive[]uint32 = [8]uint32{}
+    private var _clientActive[]uint32 = [15]uint32{}
 
     /// Per-client channel endpoint handles.
-    private var _clientEp[]uint64 = [8]uint64{}
+    private var _clientEp[]uint64 = [15]uint64{}
 
     /// Per-client 4 KiB session ring VMO grants.
-    private var _clientRingVmo[]uint64 = [8]uint64{}
+    private var _clientRingVmo[]uint64 = [15]uint64{}
 
     /// Per-client registered command buffer VMO grants.
-    private var _clientCmdVmo[]uint64 = [8]uint64{}
+    private var _clientCmdVmo[]uint64 = [15]uint64{}
 
     /// Per-client registered command buffer byte lengths.
-    private var _clientCmdBytes[]uint64 = [8]uint64{}
+    private var _clientCmdBytes[]uint64 = [15]uint64{}
 
     /// Per-timeline semaphore active flags.
-    private var _tlActive[]uint32 = [16]uint32{}
+    private var _tlActive[]uint32 = [64]uint32{}
 
     /// Per-timeline semaphore owning client session indices.
-    private var _tlOwner[]int32 = [16]int32{}
+    private var _tlOwner[]int32 = [64]int32{}
 
     /// Per-timeline semaphore 4 KiB shared VMO grants.
-    private var _tlVmo[]uint64 = [16]uint64{}
+    private var _tlVmo[]uint64 = [64]uint64{}
 
     /// Cumulative presented frame count across all clients.
     private var _presentedFrames uint64 = 0UL
@@ -430,7 +430,7 @@ public shared class GpuDriverProgram {
                         VendorPcieGpuDevice.VramMappedBytes & 0xFFFFFFFFUL
                     )
                     r2 = VendorPcieGpuDevice.HwBlitCount
-                    r3 = VendorPcieGpuDevice.LastVramScanoutHash
+                    r3 = VendorPcieGpuDevice.ComputeScanoutHash()
                 }
             } else if op == VulkanCapsuleProtocol.VkOpRegisterImageVmo {
                 var imgVmo uint64 = 0UL
@@ -476,7 +476,7 @@ public shared class GpuDriverProgram {
             } else if op == VulkanCapsuleProtocol.VkOpDestroyTimelineSemaphore {
                 status = HandleDestroyTimeline(slot, uint32(a0 & 0xFFFFFFFFUL))
             } else if op == VulkanCapsuleProtocol.VkOpSubmitCommandBuffer {
-                status = HandleSubmitCommandBuffer(slot, a0, a1, a2, a3, out r0, out r1)
+                status = HandleSubmitCommandBuffer(slot, fl, a0, a1, a2, a3, out r0, out r1)
             } else if op == VulkanCapsuleProtocol.VkOpPresentScanout {
                 status = HandlePresentScanout(slot, a0, a1, a2, a3, n0, out r0, out r1, out r2, out r3)
             } else if op == VulkanCapsuleProtocol.VkOpInjectCrashForTest && a0 == SipServiceProtocol.CrashInjectMagic {
@@ -594,15 +594,17 @@ public shared class GpuDriverProgram {
 
     /// Executes a validated Vulkan command stream with optional timeline semaphore wait and signal advancement.
     /// @param slot Calling client session index.
+    /// @param submitFlags Submission flags bitmask (SubmitFlagSkipHash skips full-target digest computation).
     /// @param offsetAndLen Low 32 bits command byte offset, high 32 bits command byte length.
     /// @param waitAndSignalIds Low 32 bits wait timeline ID, high 32 bits signal timeline ID.
     /// @param waitValue Minimum counter value required on the wait timeline semaphore.
     /// @param signalValue New monotonic counter value written to the signal timeline semaphore.
     /// @param outCmdCount Receives the number of executed Vulkan commands.
-    /// @param outTargetHash Receives the 64-bit FNV-1a digest of the rendered target image.
+    /// @param outTargetHash Receives the 64-bit FNV-1a digest of the rendered target image, or 0 when skipped.
     /// @returns RpcOk on success, or a negative RPC error code.
     private func HandleSubmitCommandBuffer(
         slot int32,
+        submitFlags uint32,
         offsetAndLen uint64,
         waitAndSignalIds uint64,
         waitValue uint64,
@@ -636,10 +638,12 @@ public shared class GpuDriverProgram {
         }
 
         let cmdAddr = ClientCmdBase + (uint64(slot) * 65536UL) + cmdOff
+        let computeHash = (submitFlags & VulkanCapsuleProtocol.SubmitFlagSkipHash) == 0U
         let execSt = VulkanCommandProcessor.ExecuteCommandStream(
             slot,
             cmdAddr,
             cmdLen,
+            computeHash,
             out outCmdCount,
             out outTargetHash
         )
@@ -718,6 +722,7 @@ public shared class GpuDriverProgram {
 
         let forceGopOnly = (flags & VulkanCapsuleProtocol.PresentFlagForceGopOnly) != 0U
         let mirrorGop = (flags & VulkanCapsuleProtocol.PresentFlagMirrorGop) != 0U
+        let skipHash = (flags & VulkanCapsuleProtocol.PresentFlagSkipHash) != 0U
 
         if VirtioGpuDevice.BackendKind == VulkanCapsuleProtocol.GpuBackendVirtioVtd && !forceGopOnly {
             let resId = VulkanCommandProcessor.VirtioResId[imgSlot]
@@ -725,13 +730,13 @@ public shared class GpuDriverProgram {
                 return SipServiceProtocol.RpcErrIo
             }
             if VendorPcieGpuDevice.IsActive {
-                let _ = VendorPcieGpuDevice.PresentFrame(srcVaddr, imgW, imgH, stride)
+                let _ = VendorPcieGpuDevice.PresentFrameRect(srcVaddr, imgW, imgH, stride, dx, dy, dw, dh)
             }
             if mirrorGop {
                 let _ = VirtioGpuDevice.BlitToGopWc(srcVaddr, stride, dx, dy, dw, dh)
             }
         } else if VendorPcieGpuDevice.IsActive && !forceGopOnly {
-            if !VendorPcieGpuDevice.PresentFrame(srcVaddr, imgW, imgH, stride) {
+            if !VendorPcieGpuDevice.PresentFrameRect(srcVaddr, imgW, imgH, stride, dx, dy, dw, dh) {
                 return SipServiceProtocol.RpcErrIo
             }
             if mirrorGop {
@@ -744,7 +749,11 @@ public shared class GpuDriverProgram {
         }
 
         let hashBytes = uint64(stride) * uint64(imgH)
-        let digest = VulkanCapsuleProtocol.ComputeFnv1a64Aligned8(srcVaddr, hashBytes)
+        let digest = if skipHash {
+            0UL
+        } else {
+            VulkanCapsuleProtocol.ComputeFnv1a64Aligned8(srcVaddr, hashBytes)
+        }
         _presentedFrames = _presentedFrames + 1UL
 
         if sigTlId != 0U {

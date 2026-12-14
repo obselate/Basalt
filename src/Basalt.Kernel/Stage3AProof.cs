@@ -277,7 +277,7 @@ namespace Basalt.Kernel
             uint* completedCountPtr = (uint*)(coordBytes + 4);
 
             uint onlineCpus = CpuLocal.OnlineCpuCount;
-            ulong* preemptsBefore = stackalloc ulong[32];
+            ulong* preemptsBefore = stackalloc ulong[64];
             for (uint c = 0; c < onlineCpus; c++)
             {
                 preemptsBefore[c] = CpuLocal.GetCpuSlot(c)->PreemptCount;
@@ -450,7 +450,7 @@ namespace Basalt.Kernel
             uint* triggerFaultPtr = (uint*)(coordBytes + 12);
 
             Scheduler.VerifyPreemption1kHz = false;
-            ThreadControlBlock** workers = stackalloc ThreadControlBlock*[32];
+            ThreadControlBlock** workers = stackalloc ThreadControlBlock*[64];
             for (uint w = 0; w < remoteReaders; w++)
             {
                 workers[w] = ThreadManager.CreateThread(readerTask, entryRip, w, CoordVirtAddr);

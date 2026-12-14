@@ -316,8 +316,8 @@ namespace Basalt.Kernel.Io
         /// <summary>Static list of permanent boot IOMMU hardware table frames for 1-to-1 KernelAudit uniqueness verification.</summary>
         private static PermanentIommuFrameStorage _permanentFrames;
 
-        /// <summary>Full-RAM 512 KiB bitmap tracking every unconfirmed 4 KiB physical frame quarantined after hardware IOMMU timeout.</summary>
-        private static FrameBitmap512KiB _quarantinedBitmap;
+        /// <summary>Full-RAM 2 MiB bitmap tracking every unconfirmed 4 KiB physical frame quarantined after hardware IOMMU timeout.</summary>
+        private static FrameBitmap2MiB _quarantinedBitmap;
 
         /// <summary>Lowest dirty word index set in <see cref="_quarantinedBitmap"/> when <see cref="QuarantinedHwFrameCount"/> is non-zero.</summary>
         private static int _quarantinedMinWord;
@@ -397,7 +397,7 @@ namespace Basalt.Kernel.Io
             }
             int wordIdx = (int)(frame >> 6);
             ulong bit = 1UL << (int)(frame & 63UL);
-            fixed (FrameBitmap512KiB* q = &_quarantinedBitmap)
+            fixed (FrameBitmap2MiB* q = &_quarantinedBitmap)
             {
                 return (q->Words[wordIdx] & bit) != 0UL;
             }
@@ -420,7 +420,7 @@ namespace Basalt.Kernel.Io
                 return 0UL;
             }
             ulong count = 0UL;
-            fixed (FrameBitmap512KiB* q = &_quarantinedBitmap)
+            fixed (FrameBitmap2MiB* q = &_quarantinedBitmap)
             {
                 for (int w = _quarantinedMinWord; w <= _quarantinedMaxWord; w++)
                 {
@@ -461,7 +461,7 @@ namespace Basalt.Kernel.Io
             }
             int wordIdx = (int)(frame >> 6);
             ulong bit = 1UL << (int)(frame & 63UL);
-            fixed (FrameBitmap512KiB* q = &_quarantinedBitmap)
+            fixed (FrameBitmap2MiB* q = &_quarantinedBitmap)
             {
                 if ((q->Words[wordIdx] & bit) != 0UL)
                 {
@@ -547,7 +547,7 @@ namespace Basalt.Kernel.Io
             }
             if (QuarantinedHwFrameCount > 0)
             {
-                fixed (FrameBitmap512KiB* q = &_quarantinedBitmap)
+                fixed (FrameBitmap2MiB* q = &_quarantinedBitmap)
                 {
                     for (int w = _quarantinedMinWord; w <= _quarantinedMaxWord; w++)
                     {

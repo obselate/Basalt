@@ -2,7 +2,7 @@ package Basalt.Sip.NvmeDriver
 
 import Basalt.Sip.Common
 
-/// Production Ring-3 NVMe zero-copy block-I/O service multiplexing up to 4 concurrent client sessions over hardware VT-d DMA and MSI-X.
+/// Production Ring-3 NVMe zero-copy block-I/O service multiplexing up to 15 concurrent client sessions over multi-page PRP-list VT-d DMA and MSI-X.
 public shared class NvmeBlockService {
     /// Virtual base address for the 4 KiB WaitSetWait handle-array VMO.
     private const WaitArrayVaddr uint64 = 0x0000008002700000UL
@@ -13,14 +13,23 @@ public shared class NvmeBlockService {
     /// Non-identity 12 GiB IOVA base aperture for client-registered DMA buffer VMOs.
     private const ClientDmaIovaBase uint64 = 0x0000000300000000UL
 
+    /// Byte size of the persistent service queue VMO (5 pages: ASQ, ACQ, IOSQ, IOCQ, and 4 KiB PRP list page).
+    private const ServiceQueueVmoBytes uint64 = 20480UL
+
+    /// Byte offset inside the service queue VMO holding the 4 KiB NVMe PRP list page.
+    private const PrpListPageOffset uint64 = 0x4000UL
+
     /// Maximum concurrent client sessions supported by the block service.
-    private const MaxClients int32 = 4
+    private const MaxClients int32 = 15
 
     /// Maximum registered DMA buffer VMOs per client session.
     private const MaxBufsPerClient int32 = 8
 
-    /// Maximum 4 KiB pages allowed per registered client DMA buffer (64 KiB).
-    private const MaxPagesPerBuffer uint64 = 16UL
+    /// Maximum 4 KiB pages allowed per registered client DMA buffer (1 MiB).
+    private const MaxPagesPerBuffer uint64 = 256UL
+
+    /// Maximum 4 KiB pages submitted in a single multi-page NVMe PRP-list command (512 KiB).
+    private const MaxPagesPerNvmeCommand uint64 = 128UL
 
     /// Executes the persistent multi-client NVMe zero-copy block-I/O service loop until CtrlOpShutdown or control-channel closure.
     /// @param devCap Leased DeviceCap capability handle for the PCIe NVMe controller.
@@ -40,7 +49,7 @@ public shared class NvmeBlockService {
 
         var initOk bool = SipAbi.MmioMapBar(devCap, 0UL, NvmeDriverProgram.Bar0Base, out barVirt) == 0L
         if initOk {
-            initOk = SipAbi.VmoCreate(NvmeDriverProgram.BufferVmoBytes, out queueVmo) == 0L
+            initOk = SipAbi.VmoCreate(ServiceQueueVmoBytes, out queueVmo) == 0L
         }
         if initOk {
             initOk = SipAbi.VmoMap(
@@ -48,7 +57,7 @@ public shared class NvmeBlockService {
                 queueVmo,
                 NvmeDriverProgram.QueueVaddr,
                 0UL,
-                NvmeDriverProgram.BufferVmoBytes,
+                ServiceQueueVmoBytes,
                 SipAbi.ProtReadWrite,
                 out queueMapped
             ) == 0L
@@ -195,6 +204,11 @@ public shared class NvmeBlockService {
         nextCid = nextCid + 1U
 
         let serialWord = SipAbi.ReadU64(NvmeDriverProgram.DataVaddr + 4UL)
+        let mdtsRaw = SipAbi.ReadU8(NvmeDriverProgram.DataVaddr + 77UL)
+        var maxPagesPerCmd uint64 = MaxPagesPerNvmeCommand
+        if mdtsRaw > 0U && mdtsRaw < 7U {
+            maxPagesPerCmd = 1UL << int32(mdtsRaw)
+        }
         let hasVwc = (SipAbi.ReadU8(NvmeDriverProgram.DataVaddr + 525UL) & 1U) != 0U
 
         if !NvmeDriverProgram.SubmitAndAwait(
@@ -316,11 +330,11 @@ public shared class NvmeBlockService {
         SipAbi.MemoryFence()
         let _ = SipAbi.RingSignal(ctrlEp)
 
-        let clientEp = [4]uint64{}
-        let clientRingVmo = [4]uint64{}
-        let bufVmo = [32]uint64{}
-        let bufPages = [32]uint64{}
-        let bufIova = [32]uint64{}
+        let clientEp = [15]uint64{}
+        let clientRingVmo = [15]uint64{}
+        let bufVmo = [120]uint64{}
+        let bufPages = [120]uint64{}
+        let bufIova = [120]uint64{}
 
         var running = true
         while running {
@@ -423,6 +437,7 @@ public shared class NvmeBlockService {
                                 ioIrq,
                                 nsBlocks,
                                 serialWord,
+                                maxPagesPerCmd,
                                 hasVwc,
                                 s,
                                 clientEp[s],
@@ -561,17 +576,18 @@ public shared class NvmeBlockService {
     /// @param ioIrq Bound I/O MSI-X IrqEvent capability handle.
     /// @param nsBlocks Total 512-byte sectors reported by NVMe Namespace 1.
     /// @param serialWord First 8 bytes of the NVMe controller serial number.
+    /// @param maxPagesPerCmd Maximum 4 KiB pages allowed in a single NVMe PRP-list command per controller MDTS.
     /// @param hasVwc True when NVMe Identify Controller advertises a volatile write cache.
-    /// @param sessionSlot Zero-based client session slot (0..3).
+    /// @param sessionSlot Zero-based client session slot (0..14).
     /// @param ep Client session channel endpoint handle.
     /// @param opCode Block-I/O operation code.
     /// @param arg0 First request argument word.
     /// @param arg1 Second request argument word.
     /// @param arg2 Third request argument word.
     /// @param arg3 Fourth request argument word.
-    /// @param bufVmo Flat 32-entry table of registered client DMA VMO handles.
-    /// @param bufPages Flat 32-entry table of registered DMA buffer page counts.
-    /// @param bufIova Flat 32-entry table of bound non-identity IOVAs.
+    /// @param bufVmo Flat 120-entry table of registered client DMA VMO handles.
+    /// @param bufPages Flat 120-entry table of registered DMA buffer page counts.
+    /// @param bufIova Flat 120-entry table of bound non-identity IOVAs.
     /// @param nextCid Running NVMe command identifier.
     /// @param ioSqTail Running I/O SQ1 tail index.
     /// @param ioCqHead Running I/O CQ1 head index.
@@ -589,6 +605,7 @@ public shared class NvmeBlockService {
         ioIrq uint64,
         nsBlocks uint64,
         serialWord uint64,
+        maxPagesPerCmd uint64,
         hasVwc bool,
         sessionSlot int32,
         ep uint64,
@@ -654,7 +671,7 @@ public shared class NvmeBlockService {
                 return SipServiceProtocol.RpcErrNoSpace
             }
 
-            let iova = ClientDmaIovaBase + (uint64(sessionSlot) * 0x10000000UL) + (uint64(freeIdx) * 0x10000UL)
+            let iova = ClientDmaIovaBase + (uint64(sessionSlot) * 0x10000000UL) + (uint64(freeIdx) * 0x200000UL)
             if SipAbi.IommuBindVmo(devCap, vmoHandle, iova, dmaRights) != 0L {
                 let _ = SipAbi.CapRevoke(vmoHandle, 1UL)
                 return SipServiceProtocol.RpcErrDenied
@@ -685,7 +702,8 @@ public shared class NvmeBlockService {
         }
 
         if opCode == SipServiceProtocol.BlkOpReadBlocks || opCode == SipServiceProtocol.BlkOpWriteBlocks {
-            if arg0 >= uint64(MaxBufsPerClient) || arg3 == 0UL || arg3 > 128UL || arg2 + arg3 > nsBlocks {
+            let maxSectorsPerRpc = MaxPagesPerBuffer * 8UL
+            if arg0 >= uint64(MaxBufsPerClient) || arg3 == 0UL || arg3 > maxSectorsPerRpc || arg2 + arg3 > nsBlocks {
                 return SipServiceProtocol.RpcErrInvalid
             }
             let flat = (sessionSlot * MaxBufsPerClient) + int32(arg0)
@@ -702,20 +720,35 @@ public shared class NvmeBlockService {
             } else {
                 0x02U
             }
+            let maxSectorsPerCmd = maxPagesPerCmd * 8UL
+            let prpListVaddr = NvmeDriverProgram.QueueVaddr + PrpListPageOffset
+            let prpListIova = NvmeDriverProgram.QueueIova + PrpListPageOffset
             var remBlocks = arg3
             var curLba = arg2
             var curPage = arg1
             while remBlocks > 0UL {
-                let chunk = if remBlocks > 8UL {
-                    8UL
+                let chunkSectors = if remBlocks > maxSectorsPerCmd {
+                    maxSectorsPerCmd
                 } else {
                     remBlocks
                 }
+                let chunkPages = (chunkSectors + 7UL) >> 3
                 let prp1 = bufIova[flat] + (curPage * 4096UL)
+                var prp2 uint64 = 0UL
+                if chunkPages == 2UL {
+                    prp2 = prp1 + 4096UL
+                } else if chunkPages > 2UL {
+                    var p uint64 = 1UL
+                    while p < chunkPages {
+                        SipAbi.WriteU64(prpListVaddr + ((p - 1UL) * 8UL), prp1 + (p * 4096UL))
+                        p = p + 1UL
+                    }
+                    prp2 = prpListIova
+                }
                 let lbaLow = uint32(curLba & 0xFFFFFFFFUL)
                 let lbaHigh = uint32(curLba >> 32)
-                let nlb = uint32(chunk - 1UL)
-                if !NvmeDriverProgram.SubmitAndAwait(
+                let nlb = uint32(chunkSectors - 1UL)
+                if !NvmeDriverProgram.SubmitAndAwaitPrp(
                     barVirt,
                     dstrdBytes,
                     1UL,
@@ -726,6 +759,7 @@ public shared class NvmeBlockService {
                     nextCid,
                     1U,
                     prp1,
+                    prp2,
                     lbaLow,
                     lbaHigh,
                     nlb,
@@ -737,9 +771,9 @@ public shared class NvmeBlockService {
                     return SipServiceProtocol.RpcErrIo
                 }
                 nextCid = nextCid + 1U
-                remBlocks = remBlocks - chunk
-                curLba = curLba + chunk
-                curPage = curPage + 1UL
+                remBlocks = remBlocks - chunkSectors
+                curLba = curLba + chunkSectors
+                curPage = curPage + chunkPages
             }
             outR0 = arg3
             return SipServiceProtocol.RpcOk
@@ -859,7 +893,7 @@ public shared class NvmeBlockService {
         }
         if queueVmo != 0UL {
             let _ = SipAbi.IommuUnbindVmo(devCap, queueVmo, NvmeDriverProgram.QueueIova)
-            let _ = SipAbi.VmoUnmap(0UL, queueVmo, NvmeDriverProgram.QueueVaddr, 0UL, NvmeDriverProgram.BufferVmoBytes)
+            let _ = SipAbi.VmoUnmap(0UL, queueVmo, NvmeDriverProgram.QueueVaddr, 0UL, ServiceQueueVmoBytes)
             let _ = SipAbi.CapRevoke(queueVmo, 1UL)
         }
         if idVmo != 0UL {

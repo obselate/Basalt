@@ -217,6 +217,14 @@ public shared class SipAbi {
     @SuppressGCTransition
     public func MemSet(dst uint64, value uint8, byteLen uint64) void;
 
+    /// Fills <paramref name="count"/> 32-bit pixels starting at <paramref name="dst"/> with <paramref name="value"/> using 64-bit REP STOSQ stores.
+    /// @param dst 4-byte-aligned destination Ring-3 virtual address.
+    /// @param value 32-bit pixel value to replicate.
+    /// @param count Number of 32-bit words to fill.
+    @DllImport("sip_abi", EntryPoint: "SipFillU32")
+    @SuppressGCTransition
+    public func FillU32(dst uint64, value uint32, count uint64) void;
+
     /// Compares <paramref name="byteLen"/> bytes between <paramref name="a"/> and <paramref name="b"/>.
     /// @param a First Ring-3 virtual address.
     /// @param b Second Ring-3 virtual address.

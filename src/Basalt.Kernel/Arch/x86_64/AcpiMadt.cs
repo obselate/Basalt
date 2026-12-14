@@ -36,19 +36,19 @@ namespace Basalt.Kernel.Arch.X86_64
         internal uint CreatorRevision;
     }
 
-    /// <summary>Fixed storage holding up to 32 discovered hardware Local APIC identifiers.</summary>
+    /// <summary>Fixed storage holding up to 64 discovered hardware Local APIC identifiers.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct CpuApicIdStorage
     {
         /// <summary>Hardware APIC IDs indexed by logical Basalt CPU ID (slot 0 is always the BSP).</summary>
-        internal fixed uint Ids[32];
+        internal fixed uint Ids[64];
     }
 
     /// <summary>Parses static ACPI 2.0+ XSDT, MADT (APIC), and FADT (FACP) tables without dynamic allocations or legacy fallbacks.</summary>
     internal static unsafe class AcpiMadt
     {
         /// <summary>Maximum number of logical processors captured from MADT.</summary>
-        internal const int MaxCpus = 32;
+        internal const int MaxCpus = 64;
 
         /// <summary>ACPI 2.0+ RSDP 8-byte signature ("RSD PTR ").</summary>
         internal const ulong RsdpSignature = 0x2052545020445352UL;
