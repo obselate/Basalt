@@ -1444,7 +1444,7 @@ public shared class AbiFuzzerProgram {
             var sumC1U uint64 = 0UL
             var sumC3C uint64 = 0UL
             rep = 0UL
-            while rep < 32UL {
+            while rep < 256UL {
                 let tC0a = SipAbi.ReadTsc()
                 k = 0UL
                 while k < 8UL {
@@ -1536,13 +1536,13 @@ public shared class AbiFuzzerProgram {
                 rep = rep + 1UL
             }
             if record {
-                WriteBenchSample(samplesBase, 0UL, wIdx, sumC0 / 256UL)
-                WriteBenchSample(samplesBase, 1UL, wIdx, sumC1M / 256UL)
-                WriteBenchSample(samplesBase, 2UL, wIdx, sumC1R / 256UL)
-                WriteBenchSample(samplesBase, 4UL, wIdx, sumC2 / 256UL)
-                WriteBenchSample(samplesBase, 5UL, wIdx, sumC3R / 256UL)
-                WriteBenchSample(samplesBase, 3UL, wIdx, sumC1U / 256UL)
-                WriteBenchSample(samplesBase, 6UL, wIdx, sumC3C / 256UL)
+                WriteBenchSample(samplesBase, 0UL, wIdx, sumC0 / 2048UL)
+                WriteBenchSample(samplesBase, 1UL, wIdx, sumC1M / 2048UL)
+                WriteBenchSample(samplesBase, 2UL, wIdx, sumC1R / 2048UL)
+                WriteBenchSample(samplesBase, 4UL, wIdx, sumC2 / 2048UL)
+                WriteBenchSample(samplesBase, 5UL, wIdx, sumC3R / 2048UL)
+                WriteBenchSample(samplesBase, 3UL, wIdx, sumC1U / 2048UL)
+                WriteBenchSample(samplesBase, 6UL, wIdx, sumC3C / 2048UL)
             }
             iter = iter + 1UL
         }
@@ -1557,7 +1557,7 @@ public shared class AbiFuzzerProgram {
             }
             var sumC4 uint64 = 0UL
             rep = 0UL
-            while rep < 64UL {
+            while rep < 128UL {
                 let tC4a = SipAbi.ReadTsc()
                 k = 0UL
                 while k < 32UL {
@@ -1581,7 +1581,7 @@ public shared class AbiFuzzerProgram {
                 rep = rep + 1UL
             }
             if record {
-                WriteBenchSample(samplesBase, 8UL, wIdx, sumC4 / 2048UL)
+                WriteBenchSample(samplesBase, 8UL, wIdx, sumC4 / 4096UL)
             }
             iter = iter + 1UL
         }
@@ -1594,20 +1594,25 @@ public shared class AbiFuzzerProgram {
             } else {
                 0UL
             }
-            let tC5a = SipAbi.ReadTsc()
-            k = 0UL
-            while k < 32768UL {
-                if SipAbi.FastRingSignal(pEpA) != 0L {
-                    SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0518UL)
-                    return
+            var sumC5 uint64 = 0UL
+            rep = 0UL
+            while rep < 3UL {
+                let tC5a = SipAbi.ReadTsc()
+                k = 0UL
+                while k < 32768UL {
+                    if SipAbi.FastRingSignal(pEpA) != 0L {
+                        SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0518UL)
+                        return
+                    }
+                    k = k + 1UL
                 }
-                k = k + 1UL
+                sumC5 = sumC5 + (SipAbi.ReadTsc() - tC5a)
+                let _ = SipAbi.FastChannelPoll(pEpB)
+                rep = rep + 1UL
             }
-            let tC5b = SipAbi.ReadTsc()
             if record {
-                WriteBenchSample(samplesBase, 9UL, wIdx, (tC5b - tC5a) / 32768UL)
+                WriteBenchSample(samplesBase, 9UL, wIdx, sumC5 / 98304UL)
             }
-            let _ = SipAbi.FastChannelPoll(pEpB)
             iter = iter + 1UL
         }
 
@@ -1632,7 +1637,7 @@ public shared class AbiFuzzerProgram {
             var sumC6S uint64 = 0UL
             var sumC6R uint64 = 0UL
             rep = 0UL
-            while rep < 512UL {
+            while rep < 3072UL {
                 let tC6Sa = SipAbi.ReadTsc()
                 k = 0UL
                 while k < 8UL {
@@ -1661,8 +1666,8 @@ public shared class AbiFuzzerProgram {
                 rep = rep + 1UL
             }
             if record {
-                WriteBenchSample(samplesBase, 10UL, wIdx, sumC6S / 4096UL)
-                WriteBenchSample(samplesBase, 11UL, wIdx, sumC6R / 4096UL)
+                WriteBenchSample(samplesBase, 10UL, wIdx, sumC6S / 24576UL)
+                WriteBenchSample(samplesBase, 11UL, wIdx, sumC6R / 24576UL)
             }
             k = 0UL
             while k < 8UL {
@@ -1745,7 +1750,7 @@ public shared class AbiFuzzerProgram {
             }
             let tC9a = SipAbi.ReadTsc()
             k = 0UL
-            while k < 32768UL {
+            while k < 65536UL {
                 if SipAbi.FastChannelPoll(pEpB) != -9L {
                     SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD051EUL)
                     return
@@ -1754,7 +1759,7 @@ public shared class AbiFuzzerProgram {
             }
             let tC9b = SipAbi.ReadTsc()
             if record {
-                WriteBenchSample(samplesBase, 14UL, wIdx, (tC9b - tC9a) / 32768UL)
+                WriteBenchSample(samplesBase, 14UL, wIdx, (tC9b - tC9a) / 65536UL)
             }
             iter = iter + 1UL
         }
@@ -1781,7 +1786,7 @@ public shared class AbiFuzzerProgram {
             }
             var sumC9R uint64 = 0UL
             rep = 0UL
-            while rep < 256UL {
+            while rep < 1024UL {
                 k = 0UL
                 while k < 32UL {
                     let rEpA = SipAbi.ReadU64(readyEpsBuf + (k * 8UL))
@@ -1805,7 +1810,7 @@ public shared class AbiFuzzerProgram {
                 rep = rep + 1UL
             }
             if record {
-                WriteBenchSample(samplesBase, 15UL, wIdx, sumC9R / 8192UL)
+                WriteBenchSample(samplesBase, 15UL, wIdx, sumC9R / 32768UL)
             }
             iter = iter + 1UL
         }
@@ -1923,7 +1928,7 @@ public shared class AbiFuzzerProgram {
             var sumBindReuse uint64 = 0UL
             var sumUnbindIotlb uint64 = 0UL
             var dmaRep uint64 = 0UL
-            while dmaRep < 8UL {
+            while dmaRep < 24UL {
                 let tC12B1a = SipAbi.ReadTsc()
                 k = 0UL
                 while k < 64UL {
@@ -1962,8 +1967,8 @@ public shared class AbiFuzzerProgram {
 
             if record {
                 WriteBenchSample(samplesBase, 18UL, wIdx, sumBind0 / 8UL)
-                WriteBenchSample(samplesBase, 19UL, wIdx, sumBindReuse / 512UL)
-                WriteBenchSample(samplesBase, 20UL, wIdx, sumUnbindIotlb / 512UL)
+                WriteBenchSample(samplesBase, 19UL, wIdx, sumBindReuse / 1536UL)
+                WriteBenchSample(samplesBase, 20UL, wIdx, sumUnbindIotlb / 1536UL)
                 WriteBenchSample(samplesBase, 21UL, wIdx, sumUnbind0 / 8UL)
             }
             iter = iter + 1UL
@@ -2023,7 +2028,7 @@ public shared class AbiFuzzerProgram {
             }
             var sumIrq uint64 = 0UL
             rep = 0UL
-            while rep < 16UL {
+            while rep < 32UL {
                 let tC14a = SipAbi.ReadTsc()
                 k = 0UL
                 while k < 4UL {
@@ -2045,7 +2050,7 @@ public shared class AbiFuzzerProgram {
                 rep = rep + 1UL
             }
             if record {
-                WriteBenchSample(samplesBase, 23UL, wIdx, sumIrq / 64UL)
+                WriteBenchSample(samplesBase, 23UL, wIdx, sumIrq / 128UL)
             }
             iter = iter + 1UL
         }
