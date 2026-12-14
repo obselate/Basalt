@@ -17,10 +17,10 @@ public shared class ElfPeGuestLoader {
     public const GuestStackBytes uint64 = 16384UL
 
     /// Byte size of the Wave 3D/4A Linux ELF64 initial main stack VMO (512 KiB).
-    public const Wave3DLinuxStackBytes uint64 = 524288UL
+    public const LinuxMainStackBytes uint64 = 524288UL
 
     /// Byte size of the Wave 3D/4A Windows PE32+ initial main stack VMO (64 KiB).
-    public const Wave3DWinStackBytes uint64 = 65536UL
+    public const Win64MainStackBytes uint64 = 65536UL
 
     /// Default virtual load bias applied to position-independent ET_DYN ELF64 executables (256 MiB).
     public const ElfPieLoadBias uint64 = 0x0000000010000000UL
@@ -187,8 +187,8 @@ public shared class ElfPeGuestLoader {
             return -8L
         }
 
-        let stackBytes = if PicoLibraryOsHost.IsWave3DActive {
-            Wave3DLinuxStackBytes
+        let stackBytes = if PicoLibraryOsHost.IsLibraryOsActive {
+            LinuxMainStackBytes
         } else {
             GuestStackBytes
         }
@@ -203,7 +203,7 @@ public shared class ElfPeGuestLoader {
             let _ = SipAbi.CapRevoke(stackVmo, 1UL)
             return -10L
         }
-        if PicoLibraryOsHost.IsWave3DActive {
+        if PicoLibraryOsHost.IsLibraryOsActive {
             let _ = PicoVmSpace.RegisterExistingVmo(GuestStackBase, stackBytes, stackVmo, PicoVmSpace.KindOwnedVmo)
         }
 
@@ -350,8 +350,8 @@ public shared class ElfPeGuestLoader {
             return coreSt
         }
 
-        let stackBytes = if PicoLibraryOsHost.IsWave3DActive {
-            Wave3DWinStackBytes
+        let stackBytes = if PicoLibraryOsHost.IsLibraryOsActive {
+            Win64MainStackBytes
         } else {
             GuestStackBytes
         }
@@ -364,7 +364,7 @@ public shared class ElfPeGuestLoader {
             let _ = SipAbi.CapRevoke(stackVmo, 1UL)
             return -31L
         }
-        if PicoLibraryOsHost.IsWave3DActive {
+        if PicoLibraryOsHost.IsLibraryOsActive {
             let _ = PicoVmSpace.RegisterExistingVmo(GuestStackBase, stackBytes, stackVmo, PicoVmSpace.KindOwnedVmo)
         }
 
@@ -377,7 +377,7 @@ public shared class ElfPeGuestLoader {
             let _ = SipAbi.CapRevoke(tebVmo, 1UL)
             return -33L
         }
-        if PicoLibraryOsHost.IsWave3DActive {
+        if PicoLibraryOsHost.IsLibraryOsActive {
             let _ = PicoVmSpace.RegisterExistingVmo(GuestTebBase, Page4K, tebVmo, PicoVmSpace.KindOwnedVmo)
         }
 
@@ -667,7 +667,7 @@ public shared class ElfPeGuestLoader {
                     return impSt
                 }
             }
-            if PicoLibraryOsHost.IsWave3DActive {
+            if PicoLibraryOsHost.IsLibraryOsActive {
                 let _ = PicoVmSpace.RegisterExistingVmo(pageBase, mapBytes, segVmo, PicoVmSpace.KindOwnedVmo)
             }
             return 0L
@@ -735,7 +735,7 @@ public shared class ElfPeGuestLoader {
             let _ = SipAbi.CapRevoke(segVmo, 1UL)
             return -45L
         }
-        if PicoLibraryOsHost.IsWave3DActive {
+        if PicoLibraryOsHost.IsLibraryOsActive {
             let _ = PicoVmSpace.RegisterExistingVmo(pageBase, mapBytes, segVmo, PicoVmSpace.KindOwnedVmo)
         }
         return 0L
@@ -984,7 +984,7 @@ public shared class ElfPeGuestLoader {
                 return -41L
             }
             CopyBytes(pageBase + leadPad, rawSrc, fileBytes)
-            if PicoLibraryOsHost.IsWave3DActive {
+            if PicoLibraryOsHost.IsLibraryOsActive {
                 let _ = PicoVmSpace.RegisterExistingVmo(pageBase, mapBytes, segVmo, PicoVmSpace.KindOwnedVmo)
             }
             return 0L
@@ -1018,7 +1018,7 @@ public shared class ElfPeGuestLoader {
             let _ = SipAbi.CapRevoke(segVmo, 1UL)
             return -45L
         }
-        if PicoLibraryOsHost.IsWave3DActive {
+        if PicoLibraryOsHost.IsLibraryOsActive {
             let _ = PicoVmSpace.RegisterExistingVmo(pageBase, mapBytes, segVmo, PicoVmSpace.KindOwnedVmo)
         }
         return 0L

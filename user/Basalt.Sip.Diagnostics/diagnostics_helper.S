@@ -2,7 +2,7 @@
 
 .text
 
-.global Wave3GetCurrentRip
-Wave3GetCurrentRip:
+.global DiagGetCurrentRip
+DiagGetCurrentRip:
     lea rax, [rip]
     ret

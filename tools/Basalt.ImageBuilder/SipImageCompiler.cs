@@ -21,7 +21,7 @@ namespace Basalt.ImageBuilder
         /// <param name="abiFuzzOutExe">Destination PE32+ path for ABIFUZZ.EXE.</param>
         /// <param name="chaosOutExe">Destination PE32+ path for CHAOS.EXE.</param>
         /// <param name="abiClientOutExe">Destination PE32+ path for ABICLIENT current build verification.</param>
-        /// <param name="wave3ProbeOutExe">Destination PE32+ path for WAVE3A.EXE.</param>
+        /// <param name="diagnosticsOutExe">Destination PE32+ path for DIAG.EXE.</param>
         /// <param name="guestElfOut">Destination static ELF64 path for GUESTELF.ELF.</param>
         /// <param name="guestPeOut">Destination PE32+ path for GUESTPE.EXE.</param>
         /// <param name="appElfOut">Destination static ELF64 path for Wave 3D APPELF.ELF.</param>
@@ -49,7 +49,7 @@ namespace Basalt.ImageBuilder
             string abiFuzzOutExe,
             string chaosOutExe,
             string abiClientOutExe,
-            string wave3ProbeOutExe,
+            string diagnosticsOutExe,
             string guestElfOut,
             string guestPeOut,
             string appElfOut,
@@ -78,7 +78,7 @@ namespace Basalt.ImageBuilder
             string abiFuzzProj = Path.Combine(repoRoot, "user", "Basalt.Sip.AbiFuzzer", "Basalt.Sip.AbiFuzzer.gsproj");
             string chaosProj = Path.Combine(repoRoot, "user", "Basalt.Sip.ChaosInspector", "Basalt.Sip.ChaosInspector.gsproj");
             string abiClientProj = Path.Combine(repoRoot, "user", "Basalt.Sip.AbiClient", "Basalt.Sip.AbiClient.gsproj");
-            string wave3ProbeProj = Path.Combine(repoRoot, "user", "Basalt.Sip.Wave3Probe", "Basalt.Sip.Wave3Probe.gsproj");
+            string diagnosticsProj = Path.Combine(repoRoot, "user", "Basalt.Sip.Diagnostics", "Basalt.Sip.Diagnostics.gsproj");
 
             BuildDotnetProject(sysRuntimeProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(sysInteropProj, repoRoot, noIncremental, runProcess);
@@ -95,7 +95,7 @@ namespace Basalt.ImageBuilder
             BuildDotnetProject(abiFuzzProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(chaosProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(abiClientProj, repoRoot, noIncremental, runProcess);
-            BuildDotnetProject(wave3ProbeProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(diagnosticsProj, repoRoot, noIncremental, runProcess);
 
             string zeroCoreDll = Path.Combine(repoRoot, "src", "Basalt.ZeroCore", "bin", "Release", "net11.0", "Basalt.ZeroCore.dll");
             string sysRuntimeDll = Path.Combine(repoRoot, "user", "Interop", "Basalt.ZeroCore.SystemRuntime", "bin", "Release", "net11.0", "System.Runtime.dll");
@@ -163,14 +163,14 @@ namespace Basalt.ImageBuilder
                 "-o", abiClientHelperObj
             ], repoRoot);
 
-            string wave3ProbeAsm = Path.Combine(repoRoot, "user", "Basalt.Sip.Wave3Probe", "wave3probe_helper.S");
-            string wave3ProbeHelperObj = Path.Combine(objDir, "wave3probe_helper.obj");
+            string diagnosticsAsm = Path.Combine(repoRoot, "user", "Basalt.Sip.Diagnostics", "diagnostics_helper.S");
+            string diagnosticsHelperObj = Path.Combine(objDir, "diagnostics_helper.obj");
             runProcess("clang", [
                 "--target=x86_64-pc-windows-msvc",
                 "-Werror",
                 "-x", "assembler",
-                "-c", wave3ProbeAsm,
-                "-o", wave3ProbeHelperObj
+                "-c", diagnosticsAsm,
+                "-o", diagnosticsHelperObj
             ], repoRoot);
 
             string supDll = Path.Combine(repoRoot, "user", "Basalt.Sip.Supervisor", "bin", "Release", "net11.0", "Basalt.Sip.Supervisor.dll");
@@ -360,27 +360,27 @@ namespace Basalt.ImageBuilder
                 abiClientOutExe,
                 runProcess);
 
-            string wave3ProbeDll = Path.Combine(repoRoot, "user", "Basalt.Sip.Wave3Probe", "bin", "Release", "net11.0", "Basalt.Sip.Wave3Probe.dll");
-            string wave3ProbeObj = Path.Combine(objDir, "Basalt.Sip.Wave3Probe.obj");
+            string diagnosticsDll = Path.Combine(repoRoot, "user", "Basalt.Sip.Diagnostics", "bin", "Release", "net11.0", "Basalt.Sip.Diagnostics.dll");
+            string diagnosticsObj = Path.Combine(objDir, "Basalt.Sip.Diagnostics.obj");
             CompileAndLinkSip(
                 repoRoot,
                 ilcPath,
-                wave3ProbeDll,
+                diagnosticsDll,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,
                 sysRuntimeDll,
                 sysInteropDll,
-                wave3ProbeObj,
-                [wave3ProbeObj, sipAbiObj, wave3ProbeHelperObj],
+                diagnosticsObj,
+                [diagnosticsObj, sipAbiObj, diagnosticsHelperObj],
                 "0x140000000",
-                wave3ProbeOutExe,
+                diagnosticsOutExe,
                 runProcess);
 
             BuildGuestBinaries(repoRoot, objDir, guestElfOut, guestPeOut, runProcess);
-            BuildWave3DForeignApps(repoRoot, objDir, appElfOut, appPeOut, runProcess);
-            BuildWave4AOffTheShelfApps(repoRoot, objDir, appRustOut, appCElfOut, appCWinOut, sceneDllOut, runProcess);
-            BuildThirdPartyCliApps(repoRoot, objDir, qoiconvElfOut, brotliElfOut, noIncremental, runProcess);
+            BuildVulkanGuestApps(repoRoot, objDir, appElfOut, appPeOut, runProcess);
+            BuildWindowedGuestApps(repoRoot, objDir, appRustOut, appCElfOut, appCWinOut, sceneDllOut, runProcess);
+            BuildVendoredConsoleApps(repoRoot, objDir, qoiconvElfOut, brotliElfOut, noIncremental, runProcess);
         }
 
         /// <summary>Assembles and links unmodified static Linux ELF64 and Windows PE32+ Stage 4 guest test binaries.</summary>
@@ -454,7 +454,7 @@ namespace Basalt.ImageBuilder
         /// <param name="appElfOut">Destination static ELF64 path for APPELF.ELF.</param>
         /// <param name="appPeOut">Destination PE32+ path for APPPE.EXE.</param>
         /// <param name="runProcess">Process runner callback.</param>
-        private static void BuildWave3DForeignApps(
+        private static void BuildVulkanGuestApps(
             string repoRoot,
             string objDir,
             string appElfOut,
@@ -536,7 +536,7 @@ namespace Basalt.ImageBuilder
         /// <param name="appCWinOut">Destination PE32+ path for APPCWIN.EXE.</param>
         /// <param name="sceneDllOut">Destination PE32+ DLL path for SCENEDLL.DLL.</param>
         /// <param name="runProcess">Process runner callback.</param>
-        private static void BuildWave4AOffTheShelfApps(
+        private static void BuildWindowedGuestApps(
             string repoRoot,
             string objDir,
             string appRustOut,
@@ -700,7 +700,7 @@ namespace Basalt.ImageBuilder
         /// <param name="brotliElfOut">Destination static-PIE ELF64 path for BROTLI.ELF.</param>
         /// <param name="noIncremental">True during clean reproducibility rebuilds to isolate intermediate rlibs.</param>
         /// <param name="runProcess">Process runner callback.</param>
-        private static void BuildThirdPartyCliApps(
+        private static void BuildVendoredConsoleApps(
             string repoRoot,
             string objDir,
             string qoiconvElfOut,

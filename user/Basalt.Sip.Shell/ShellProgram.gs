@@ -197,7 +197,7 @@ public shared class ShellProgram {
         var vkCompOk uint64 = 0UL
         var frameHash uint64 = 0UL
         if status == 1UL {
-            if !ShellGraphicsPipeline.ExecuteAndVerify(
+            if !CompositorWindowClient.ExecuteAndVerify(
                 ctx,
                 gopRoVmo,
                 gopByteLen,
@@ -217,7 +217,7 @@ public shared class ShellProgram {
         var picoPeOk uint64 = 0UL
         var picoFrameHash uint64 = 0UL
         if status == 1UL {
-            if !ShellPicoPipeline.ExecuteAndVerify(
+            if !ElfPeGuestRunner.ExecuteAndVerify(
                 ctx,
                 tscHz,
                 picoHostRoVmo,
@@ -245,7 +245,7 @@ public shared class ShellProgram {
         var cRustFsOk uint64 = 0UL
         var cRustFrameHash uint64 = 0UL
         if status == 1UL {
-            if !ShellOffTheShelfPipeline.ExecuteAndVerify(
+            if !WindowedAppRunner.ExecuteAndVerify(
                 ctx,
                 tscHz,
                 picoHostRoVmo,
@@ -273,11 +273,11 @@ public shared class ShellProgram {
             }
         }
 
-        var thirdPartyCOk uint64 = 0UL
-        var thirdPartyRustOk uint64 = 0UL
-        var thirdPartyHash uint64 = 0UL
+        var consoleCOk uint64 = 0UL
+        var consoleRustOk uint64 = 0UL
+        var consoleHash uint64 = 0UL
         if status == 1UL {
-            if !ShellThirdPartyPipeline.ExecuteAndVerify(
+            if !ConsoleAppRunner.ExecuteAndVerify(
                 ctx,
                 tscHz,
                 picoHostRoVmo,
@@ -286,14 +286,14 @@ public shared class ShellProgram {
                 qoiconvImgBytes,
                 brotliRoVmo,
                 brotliImgBytes,
-                out thirdPartyCOk,
-                out thirdPartyRustOk,
-                out thirdPartyHash
+                out consoleCOk,
+                out consoleRustOk,
+                out consoleHash
             ) {
-                status = if thirdPartyCOk != 0UL && thirdPartyCOk != 1UL {
-                    thirdPartyCOk
-                } else if thirdPartyRustOk != 0UL && thirdPartyRustOk != 1UL {
-                    thirdPartyRustOk
+                status = if consoleCOk != 0UL && consoleCOk != 1UL {
+                    consoleCOk
+                } else if consoleRustOk != 0UL && consoleRustOk != 1UL {
+                    consoleRustOk
                 } else {
                     0xDEAD7AFFUL
                 }
@@ -352,9 +352,9 @@ public shared class ShellProgram {
             cWin64PeOk,
             cRustFsOk,
             cRustFrameHash,
-            thirdPartyCOk,
-            thirdPartyRustOk,
-            thirdPartyHash,
+            consoleCOk,
+            consoleRustOk,
+            consoleHash,
             dirEp,
             dirRingVmo,
             resVmo,
@@ -719,9 +719,9 @@ public shared class ShellProgram {
     /// @param cWin64PeOk 1UL when Wave 4A Win64 C + relocated DLL checks passed.
     /// @param cRustFsOk 1UL when Wave 4A cold NVMe remount persistence checks passed.
     /// @param cRustFrameHash Verified 64-bit FNV-1a Wave 4A three-window desktop digest.
-    /// @param thirdPartyCOk 1UL when unmodified third-party C qoiconv checks passed.
-    /// @param thirdPartyRustOk 1UL when unmodified multi-threaded Rust brotli checks passed.
-    /// @param thirdPartyHash Combined XOR 64-bit FNV-1a digest of third-party codec outputs.
+    /// @param consoleCOk 1UL when unmodified C qoiconv checks passed.
+    /// @param consoleRustOk 1UL when unmodified multi-threaded Rust brotli checks passed.
+    /// @param consoleHash Combined XOR 64-bit FNV-1a digest of console codec outputs.
     /// @param dirEp Supervisor directory endpoint handle.
     /// @param dirRingVmo Derived directory ring VMO handle.
     /// @param resVmo Derived shell result VMO handle.
@@ -742,9 +742,9 @@ public shared class ShellProgram {
         cWin64PeOk uint64,
         cRustFsOk uint64,
         cRustFrameHash uint64,
-        thirdPartyCOk uint64,
-        thirdPartyRustOk uint64,
-        thirdPartyHash uint64,
+        consoleCOk uint64,
+        consoleRustOk uint64,
+        consoleHash uint64,
         dirEp uint64,
         dirRingVmo uint64,
         resVmo uint64,
@@ -764,9 +764,9 @@ public shared class ShellProgram {
         SipAbi.WriteU64(ResultBase + 0xC0UL, cWin64PeOk)
         SipAbi.WriteU64(ResultBase + 0xC8UL, cRustFsOk)
         SipAbi.WriteU64(ResultBase + 0xD0UL, cRustFrameHash)
-        SipAbi.WriteU64(ResultBase + 0xE8UL, thirdPartyCOk)
-        SipAbi.WriteU64(ResultBase + 0xF0UL, thirdPartyRustOk)
-        SipAbi.WriteU64(ResultBase + 0xF8UL, thirdPartyHash)
+        SipAbi.WriteU64(ResultBase + 0xE8UL, consoleCOk)
+        SipAbi.WriteU64(ResultBase + 0xF0UL, consoleRustOk)
+        SipAbi.WriteU64(ResultBase + 0xF8UL, consoleHash)
         SipAbi.MemoryFence()
         SipAbi.WriteU64(ResultBase + 0x00UL, status)
         SipAbi.MemoryFence()

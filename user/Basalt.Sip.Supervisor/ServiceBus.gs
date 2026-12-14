@@ -158,11 +158,11 @@ public shared class ServiceBus {
     /// @param outCWin64PeOk Receives 1 when Wave 4A Win64 C + relocated DLL checks passed, or 0.
     /// @param outCRustFsOk Receives 1 when Wave 4A cold NVMe remount persistence checks passed, or 0.
     /// @param outCRustFrameHash Receives the verified 64-bit FNV-1a digest of the Wave 4A three-window desktop frame.
-    /// @param outThirdPartyCOk Receives 1 when unmodified third-party C qoiconv checks passed, or a diagnostic code.
-    /// @param outThirdPartyRustOk Receives 1 when unmodified multi-threaded Rust brotli checks passed, or a diagnostic code.
-    /// @param outThirdPartyHash Receives the combined XOR 64-bit FNV-1a digest of third-party codec outputs.
-    /// @returns True when all Wave 3B, Wave 3C, Wave 3D, Wave 4A, and third-party C and Rust checks succeeded.
-    public func BootAndVerifyWave3BStack(
+    /// @param outConsoleCOk Receives 1 when unmodified C qoiconv checks passed, or a diagnostic code.
+    /// @param outConsoleRustOk Receives 1 when unmodified multi-threaded Rust brotli checks passed, or a diagnostic code.
+    /// @param outConsoleHash Receives the combined XOR 64-bit FNV-1a digest of console codec outputs.
+    /// @returns True when all core services, graphics, guest apps, and console tool checks succeeded.
+    public func BootAndVerifyServices(
         bootInfoVaddr uint64,
         seed uint64,
         out outSvcBusOk uint64,
@@ -178,9 +178,9 @@ public shared class ServiceBus {
         out outCWin64PeOk uint64,
         out outCRustFsOk uint64,
         out outCRustFrameHash uint64,
-        out outThirdPartyCOk uint64,
-        out outThirdPartyRustOk uint64,
-        out outThirdPartyHash uint64
+        out outConsoleCOk uint64,
+        out outConsoleRustOk uint64,
+        out outConsoleHash uint64
     ) bool {
         outSvcBusOk = 0UL
         outFsPersistedOk = 0UL
@@ -195,9 +195,9 @@ public shared class ServiceBus {
         outCWin64PeOk = 0UL
         outCRustFsOk = 0UL
         outCRustFrameHash = 0UL
-        outThirdPartyCOk = 0UL
-        outThirdPartyRustOk = 0UL
-        outThirdPartyHash = 0UL
+        outConsoleCOk = 0UL
+        outConsoleRustOk = 0UL
+        outConsoleHash = 0UL
         _seed = seed
         _nextCtrlReqId = 1UL
         _nvmeRestartCount = 0U
@@ -644,9 +644,9 @@ public shared class ServiceBus {
         let cWin64PeOk = SipAbi.ReadU64(ShellResultBase + 0xC0UL)
         let cRustFsOk = SipAbi.ReadU64(ShellResultBase + 0xC8UL)
         let cRustFrameHash = SipAbi.ReadU64(ShellResultBase + 0xD0UL)
-        let thirdPartyCOk = SipAbi.ReadU64(ShellResultBase + 0xE8UL)
-        let thirdPartyRustOk = SipAbi.ReadU64(ShellResultBase + 0xF0UL)
-        let thirdPartyHash = SipAbi.ReadU64(ShellResultBase + 0xF8UL)
+        let consoleCOk = SipAbi.ReadU64(ShellResultBase + 0xE8UL)
+        let consoleRustOk = SipAbi.ReadU64(ShellResultBase + 0xF0UL)
+        let consoleHash = SipAbi.ReadU64(ShellResultBase + 0xF8UL)
 
         CleanupShellResources(
             shellTask,
@@ -670,9 +670,9 @@ public shared class ServiceBus {
         outCWin64PeOk = cWin64PeOk
         outCRustFsOk = cRustFsOk
         outCRustFrameHash = cRustFrameHash
-        outThirdPartyCOk = thirdPartyCOk
-        outThirdPartyRustOk = thirdPartyRustOk
-        outThirdPartyHash = thirdPartyHash
+        outConsoleCOk = consoleCOk
+        outConsoleRustOk = consoleRustOk
+        outConsoleHash = consoleHash
 
         if shellStatus != 1UL {
             ShutdownAllServices()
@@ -703,9 +703,9 @@ public shared class ServiceBus {
             cWin64PeOk != 1UL ||
             cRustFsOk != 1UL ||
             cRustFrameHash == 0UL ||
-            thirdPartyCOk != 1UL ||
-            thirdPartyRustOk != 1UL ||
-            thirdPartyHash != 0x1D32E76576FCFA22UL {
+            consoleCOk != 1UL ||
+            consoleRustOk != 1UL ||
+            consoleHash != 0x1D32E76576FCFA22UL {
             ShutdownAllServices()
             outSvcBusOk = 0xDEAD3B0BUL
             return false

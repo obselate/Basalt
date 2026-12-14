@@ -3,8 +3,8 @@ package Basalt.Sip.Shell
 import Basalt.Sip.Common
 import Basalt.Sip.Heap
 
-/// Executes the Wave 3C Ring-3 Vulkan GPU driver, timeline semaphore, multi-window compositor, GPU crash/respawn recovery, and GOP scanout pipeline.
-public shared class ShellGraphicsPipeline {
+/// Connects to GPU.VK and UI.COMP, renders two native Vulkan windows, exercises GPU driver crash recovery, and verifies GOP scanout parity.
+public shared class CompositorWindowClient {
     /// Virtual mapping base for the client-owned 4 KiB GPU.VK session ring.
     private const GpuRingBase uint64 = 0x0000008005000000UL
 

@@ -60,9 +60,9 @@ namespace Basalt.ImageBuilder
                 : Path.Combine(objDir, "ABICLIENT.current.EXE");
             string abiV1SnapshotExe = Path.Combine(repoRoot, "tests", "AbiSnapshots", "ABICLIENT_V1.EXE");
             string abiV1StagedExe = Path.Combine(efiBasaltDir, "ABIV1.EXE");
-            string wave3ProbeExe = options.CustomOutEfi != null
-                ? Path.Combine(objDir, "WAVE3A.repro.EXE")
-                : Path.Combine(efiBasaltDir, "WAVE3A.EXE");
+            string diagnosticsExe = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "DIAG.repro.EXE")
+                : Path.Combine(efiBasaltDir, "DIAG.EXE");
             string guestElf = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "GUESTELF.repro.ELF")
                 : Path.Combine(efiBasaltDir, "GUESTELF.ELF");
@@ -102,7 +102,7 @@ namespace Basalt.ImageBuilder
 
             if (!options.RepackCfgOnly)
             {
-                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, fsExe, shellExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiClientCurrentExe, wave3ProbeExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, options.NoIncremental))
+                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, fsExe, shellExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiClientCurrentExe, diagnosticsExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, options.NoIncremental))
                 {
                     return 1;
                 }
@@ -132,7 +132,7 @@ namespace Basalt.ImageBuilder
                 !File.Exists(abiFuzzExe) ||
                 !File.Exists(chaosExe) ||
                 !File.Exists(abiV1StagedExe) ||
-                !File.Exists(wave3ProbeExe) ||
+                !File.Exists(diagnosticsExe) ||
                 !File.Exists(guestElf) ||
                 !File.Exists(guestPe) ||
                 !File.Exists(appElf) ||
@@ -148,7 +148,7 @@ namespace Basalt.ImageBuilder
                 return 1;
             }
 
-            PackEspImage(bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, fsExe, shellExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiV1StagedExe, wave3ProbeExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
+            PackEspImage(bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, fsExe, shellExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiV1StagedExe, diagnosticsExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
             return 0;
         }
 
@@ -167,7 +167,7 @@ namespace Basalt.ImageBuilder
         /// <param name="abiFuzzExe">Destination PE32+ path for ABIFUZZ.EXE.</param>
         /// <param name="chaosExe">Destination PE32+ path for CHAOS.EXE.</param>
         /// <param name="abiClientOutExe">Destination PE32+ path for ABICLIENT current build verification.</param>
-        /// <param name="wave3ProbeExe">Destination PE32+ path for WAVE3A.EXE.</param>
+        /// <param name="diagnosticsExe">Destination PE32+ path for DIAG.EXE.</param>
         /// <param name="guestElf">Destination static ELF64 path for GUESTELF.ELF.</param>
         /// <param name="guestPe">Destination PE32+ path for GUESTPE.EXE.</param>
         /// <param name="appElf">Destination static ELF64 path for APPELF.ELF.</param>
@@ -195,7 +195,7 @@ namespace Basalt.ImageBuilder
             string abiFuzzExe,
             string chaosExe,
             string abiClientOutExe,
-            string wave3ProbeExe,
+            string diagnosticsExe,
             string guestElf,
             string guestPe,
             string appElf,
@@ -294,7 +294,7 @@ namespace Basalt.ImageBuilder
                 abiFuzzExe,
                 chaosExe,
                 abiClientOutExe,
-                wave3ProbeExe,
+                diagnosticsExe,
                 guestElf,
                 guestPe,
                 appElf,
@@ -324,7 +324,7 @@ namespace Basalt.ImageBuilder
         /// <param name="abiFuzzExe">Compiled ABIFUZZ.EXE Ring-3 G# Stage 6 ABI fuzzer SIP path.</param>
         /// <param name="chaosExe">Compiled CHAOS.EXE Ring-3 G# Stage 6 chaos inspector SIP path.</param>
         /// <param name="abiV1Exe">Immutable frozen-ABI V1 snapshot binary staged as ABIV1.EXE.</param>
-        /// <param name="wave3ProbeExe">Compiled WAVE3A.EXE Ring-3 G# Wave 3A runtime proof SIP path.</param>
+        /// <param name="diagnosticsExe">Compiled DIAG.EXE Ring-3 G# boot diagnostics SIP path.</param>
         /// <param name="guestElf">Compiled static ELF64 GUESTELF.ELF path.</param>
         /// <param name="guestPe">Compiled Windows PE32+ GUESTPE.EXE path.</param>
         /// <param name="appElf">Compiled static ELF64 Wave 3D APPELF.ELF path.</param>
@@ -352,7 +352,7 @@ namespace Basalt.ImageBuilder
             string abiFuzzExe,
             string chaosExe,
             string abiV1Exe,
-            string wave3ProbeExe,
+            string diagnosticsExe,
             string guestElf,
             string guestPe,
             string appElf,
@@ -387,7 +387,7 @@ namespace Basalt.ImageBuilder
                     new Fat32PartitionWriter.StagedFile("ABIFUZZ.EXE", abiFuzzExe),
                     new Fat32PartitionWriter.StagedFile("CHAOS.EXE", chaosExe),
                     new Fat32PartitionWriter.StagedFile("ABIV1.EXE", abiV1Exe),
-                    new Fat32PartitionWriter.StagedFile("WAVE3A.EXE", wave3ProbeExe),
+                    new Fat32PartitionWriter.StagedFile("DIAG.EXE", diagnosticsExe),
                     new Fat32PartitionWriter.StagedFile("GUESTELF.ELF", guestElf),
                     new Fat32PartitionWriter.StagedFile("GUESTPE.EXE", guestPe),
                     new Fat32PartitionWriter.StagedFile("APPELF.ELF", appElf),

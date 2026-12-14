@@ -18,6 +18,12 @@ namespace Basalt.Verify
         /// <summary>Matches prohibited single-core global scratch stack symbols removed by SMP-01.</summary>
         private static readonly Regex GlobalScratchSymbolsRx = new Regex(@"\b(BasaltScratchUserRsp|BasaltSyscallStackTop|BasaltKernelRunnerRsp)\b", RegexOptions.Compiled);
 
+        /// <summary>Matches prohibited milestone, prompt-phrase, or jargon tokens in non-test filenames, directories, staged binaries, and type declarations (VER-03).</summary>
+        private static readonly Regex BannedNamingTokensRx = new Regex(@"(wave|smoke|probe|oracle|off[_-]?the[_-]?shelf|third[_-]?party)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        /// <summary>Matches package, class, struct, interface, or enum declarations in C# and G# source files.</summary>
+        private static readonly Regex TypeOrPackageDeclRx = new Regex(@"^\s*(?:(?:public|internal|private|protected|static|shared|open|abstract|sealed|partial|unsafe|readonly|ref)\s+)*(package|class|struct|interface|enum)\s+([A-Za-z0-9_.]+)", RegexOptions.Compiled);
+
         /// <summary>Runs every static engineering-invariant rule and throws if any rule is violated.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         internal static void VerifyAll(string repoRoot)
@@ -34,13 +40,14 @@ namespace Basalt.Verify
             CheckSipInvariants(repoRoot, errors);
             CheckIommuHardwareInvariants(repoRoot, errors);
             CheckAbi03FifteenCallFreeze(repoRoot, errors);
+            CheckSourceNamingConventions(repoRoot, errors);
 
             if (errors.Count > 0)
             {
                 throw new InvalidOperationException($"Engineering invariant audit failed ({errors.Count} issues):\n" + string.Join("\n", errors.Take(25)));
             }
 
-            Console.WriteLine("[VERIFY] Engineering invariant code audit ok (MEM-01, MEM-03, SMP-01, SMP-02, SCHED-01, SCHED-02, SCHED-03, SIP-02, HW-01, HW-02, ABI-03, VER-01, VER-02)");
+            Console.WriteLine("[VERIFY] Engineering invariant code audit ok (MEM-01, MEM-03, SMP-01, SMP-02, SCHED-01, SCHED-02, SCHED-03, SIP-02, HW-01, HW-02, ABI-03, VER-01, VER-02, VER-03)");
         }
 
         /// <summary>Enforces VER-02 requiring host tools to live in structured modular project folders rather than loose tools/*.cs scripts.</summary>
@@ -450,6 +457,84 @@ namespace Basalt.Verify
                 if (!seen.Contains(req))
                 {
                     errors.Add($"[ABI-03] SyscallDispatcher.cs missing frozen syscall case {req}");
+                }
+            }
+        }
+
+        /// <summary>Enforces VER-03 banning milestone, prompt-phrase, and jargon tokens from non-test directories, filenames, staged binaries, and type declarations.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="errors">Error accumulator list.</param>
+        private static void CheckSourceNamingConventions(string repoRoot, List<string> errors)
+        {
+            string[] roots =
+            [
+                Path.Combine(repoRoot, "src"),
+                Path.Combine(repoRoot, "user"),
+                Path.Combine(repoRoot, "tools")
+            ];
+
+            foreach (string root in roots)
+            {
+                if (!Directory.Exists(root))
+                {
+                    continue;
+                }
+
+                foreach (string entry in Directory.EnumerateFileSystemEntries(root, "*", SearchOption.AllDirectories))
+                {
+                    string norm = entry.Replace('\\', '/');
+                    if (norm.Contains("/bin/", StringComparison.Ordinal) ||
+                        norm.Contains("/obj/", StringComparison.Ordinal) ||
+                        norm.EndsWith("/bin", StringComparison.Ordinal) ||
+                        norm.EndsWith("/obj", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    string leaf = Path.GetFileName(entry);
+                    if (BannedNamingTokensRx.IsMatch(leaf))
+                    {
+                        string rel = Path.GetRelativePath(repoRoot, entry);
+                        errors.Add($"[VER-03] {rel}: prohibited milestone or jargon naming in filename or directory");
+                    }
+                }
+
+                foreach (string file in SourceHygieneAudit.EnumerateSourceFiles(root, includeAssembly: false))
+                {
+                    string[] lines = File.ReadAllLines(file);
+                    for (int i = 0; i < lines.Length; i++)
+                    {
+                        string trimmed = lines[i].TrimStart();
+                        if (trimmed.Length == 0 || trimmed.StartsWith("///", StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+
+                        Match m = TypeOrPackageDeclRx.Match(lines[i]);
+                        if (m.Success)
+                        {
+                            string ident = m.Groups[2].Value;
+                            if (BannedNamingTokensRx.IsMatch(ident))
+                            {
+                                string rel = Path.GetRelativePath(repoRoot, file);
+                                errors.Add($"[VER-03] {rel}:{i + 1}: prohibited milestone or jargon naming in {m.Groups[1].Value} '{ident}'");
+                            }
+                        }
+                    }
+                }
+            }
+
+            string stagedDir = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT");
+            if (Directory.Exists(stagedDir))
+            {
+                foreach (string file in Directory.EnumerateFiles(stagedDir, "*", SearchOption.TopDirectoryOnly))
+                {
+                    string leaf = Path.GetFileName(file);
+                    if (BannedNamingTokensRx.IsMatch(leaf))
+                    {
+                        string rel = Path.GetRelativePath(repoRoot, file);
+                        errors.Add($"[VER-03] {rel}: prohibited milestone or jargon naming in staged binary");
+                    }
                 }
             }
         }
