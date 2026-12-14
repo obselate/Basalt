@@ -394,67 +394,67 @@ public shared class NvmeBlockService {
             var s int32 = 0
             while s < MaxClients {
                 if clientEp[s] != 0UL {
-                    let ringAddr = ClientRingBase + (uint64(s) * 4096UL)
-                    while SipServiceProtocol.TryPopRequest(
-                        ringAddr,
-                        out opCode,
-                        out flags,
-                        out reqId,
-                        out arg0,
-                        out arg1,
-                        out arg2,
-                        out arg3,
-                        out name0,
-                        out name1
-                    ) {
-                        didWork = true
-                        var r0 uint64 = 0UL
-                        var r1 uint64 = 0UL
-                        var r2 uint64 = 0UL
-                        var r3 uint64 = 0UL
-                        let st = HandleClientRequest(
-                            devCap,
-                            barVirt,
-                            dstrdBytes,
-                            ioIrq,
-                            nsBlocks,
-                            serialWord,
-                            hasVwc,
-                            s,
-                            clientEp[s],
-                            opCode,
-                            arg0,
-                            arg1,
-                            arg2,
-                            arg3,
-                            bufVmo,
-                            bufPages,
-                            bufIova,
-                            ref nextCid,
-                            ref ioSqTail,
-                            ref ioCqHead,
-                            ref ioPhase,
-                            ref ioIrqs,
-                            out r0,
-                            out r1,
-                            out r2,
-                            out r3
-                        )
-                        let _ = SipServiceProtocol.PushResponseAndSignal(
-                            clientEp[s],
-                            ringAddr,
-                            st,
-                            reqId,
-                            r0,
-                            r1,
-                            r2,
-                            r3
-                        )
-                    }
-
                     if SipAbi.FastChannelPoll(clientEp[s]) == -10L {
                         CloseClientSession(devCap, s, clientEp, clientRingVmo, bufVmo, bufPages, bufIova)
                         didWork = true
+                    } else {
+                        let ringAddr = ClientRingBase + (uint64(s) * 4096UL)
+                        while SipServiceProtocol.TryPopRequest(
+                            ringAddr,
+                            out opCode,
+                            out flags,
+                            out reqId,
+                            out arg0,
+                            out arg1,
+                            out arg2,
+                            out arg3,
+                            out name0,
+                            out name1
+                        ) {
+                            didWork = true
+                            var r0 uint64 = 0UL
+                            var r1 uint64 = 0UL
+                            var r2 uint64 = 0UL
+                            var r3 uint64 = 0UL
+                            let st = HandleClientRequest(
+                                devCap,
+                                barVirt,
+                                dstrdBytes,
+                                ioIrq,
+                                nsBlocks,
+                                serialWord,
+                                hasVwc,
+                                s,
+                                clientEp[s],
+                                opCode,
+                                arg0,
+                                arg1,
+                                arg2,
+                                arg3,
+                                bufVmo,
+                                bufPages,
+                                bufIova,
+                                ref nextCid,
+                                ref ioSqTail,
+                                ref ioCqHead,
+                                ref ioPhase,
+                                ref ioIrqs,
+                                out r0,
+                                out r1,
+                                out r2,
+                                out r3
+                            )
+                            let _ = SipServiceProtocol.PushResponseAndSignal(
+                                clientEp[s],
+                                ringAddr,
+                                st,
+                                reqId,
+                                r0,
+                                r1,
+                                r2,
+                                r3
+                            )
+                        }
                     }
                 }
                 s = s + 1

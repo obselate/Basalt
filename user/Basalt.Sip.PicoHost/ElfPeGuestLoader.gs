@@ -16,8 +16,8 @@ public shared class ElfPeGuestLoader {
     /// Byte size of the Stage 4 guest initial stack VMO (16 KiB).
     public const GuestStackBytes uint64 = 16384UL
 
-    /// Byte size of the Wave 3D/4A Linux ELF64 initial main stack VMO (256 KiB).
-    public const Wave3DLinuxStackBytes uint64 = 262144UL
+    /// Byte size of the Wave 3D/4A Linux ELF64 initial main stack VMO (512 KiB).
+    public const Wave3DLinuxStackBytes uint64 = 524288UL
 
     /// Byte size of the Wave 3D/4A Windows PE32+ initial main stack VMO (64 KiB).
     public const Wave3DWinStackBytes uint64 = 65536UL
@@ -49,7 +49,7 @@ public shared class ElfPeGuestLoader {
         out loadedBase uint64
     ) int64 -> LoadElf64WithAuxv(rawImageAddr, rawLength, 0UL, out entryRip, out guestRsp, out loadedBase)
 
-    /// Parses and W^X-loads an unmodified x86_64 ELF64 executable (ET_EXEC or ET_DYN PIE) with full System V auxiliary vector setup.
+    /// Parses and W^X-loads an unmodified x86_64 ELF64 executable (ET_EXEC or ET_DYN PIE) with default argc=1 and System V auxiliary vector setup.
     /// @param rawImageAddr Virtual address of the read-only raw ELF64 file VMO.
     /// @param rawLength Total byte length of the raw ELF64 file image.
     /// @param basaltDlsymAddr Optional System V dlsym entry address injected via AT_BASALT_DLSYM, or 0 to omit.
@@ -61,6 +61,36 @@ public shared class ElfPeGuestLoader {
         rawImageAddr uint64,
         rawLength uint64,
         basaltDlsymAddr uint64,
+        out entryRip uint64,
+        out guestRsp uint64,
+        out loadedBase uint64
+    ) int64 -> LoadElf64WithArgsAndAuxv(
+        rawImageAddr,
+        rawLength,
+        basaltDlsymAddr,
+        0UL,
+        0UL,
+        out entryRip,
+        out guestRsp,
+        out loadedBase
+    )
+
+    /// Parses and W^X-loads an unmodified x86_64 ELF64 executable (ET_EXEC or ET_DYN PIE) with optional CLI arguments and System V auxiliary vector setup.
+    /// @param rawImageAddr Virtual address of the read-only raw ELF64 file VMO.
+    /// @param rawLength Total byte length of the raw ELF64 file image.
+    /// @param basaltDlsymAddr Optional System V dlsym entry address injected via AT_BASALT_DLSYM, or 0 to omit.
+    /// @param argc Number of CLI argument strings in <paramref name="argvBlobAddr"/> (0 defaults to argc=1, argv=["/bin/app"]).
+    /// @param argvBlobAddr Virtual address of up to 512 bytes of consecutive null-terminated ASCII CLI argument strings, or 0.
+    /// @param entryRip Receives the resolved guest ELF64 entry instruction pointer.
+    /// @param guestRsp Receives the initialized 16-byte-aligned System V initial stack pointer.
+    /// @param loadedBase Receives the lowest mapped ELF64 virtual base address.
+    /// @returns Zero on success, or a non-zero error code.
+    public func LoadElf64WithArgsAndAuxv(
+        rawImageAddr uint64,
+        rawLength uint64,
+        basaltDlsymAddr uint64,
+        argc uint64,
+        argvBlobAddr uint64,
         out entryRip uint64,
         out guestRsp uint64,
         out loadedBase uint64
@@ -178,21 +208,54 @@ public shared class ElfPeGuestLoader {
         }
 
         let stackTop = GuestStackBase + stackBytes
-        let argStrAddr = stackTop - 16UL
-        SipAbi.WriteU64(argStrAddr + 0UL, 0x7070612F6E69622FUL)
-        SipAbi.WriteU64(argStrAddr + 8UL, 0UL)
-
         let randAddr = stackTop - 32UL
         SipAbi.WriteU64(randAddr + 0UL, 0x9E3779B97F4A7C15UL)
         SipAbi.WriteU64(randAddr + 8UL, 0xBF58476D1CE4E5B9UL)
 
+        let strArena = stackTop - 560UL
+        let argPtrs = [16]uint64{}
+        var actualArgc int32 = 0
+        if argc >= 1UL && argc <= 16UL && argvBlobAddr >= 0x10000UL {
+            SipAbi.MemCopy(strArena, argvBlobAddr, PicoLauncherProtocol.MaxArgvBlobBytes)
+            SipAbi.WriteU8(strArena + PicoLauncherProtocol.MaxArgvBlobBytes - 1UL, 0U)
+            var scanPos uint64 = 0UL
+            while uint64(actualArgc) < argc && scanPos < PicoLauncherProtocol.MaxArgvBlobBytes {
+                argPtrs[actualArgc] = strArena + scanPos
+                actualArgc = actualArgc + 1
+                while scanPos < PicoLauncherProtocol.MaxArgvBlobBytes && SipAbi.ReadU8(strArena + scanPos) != 0U {
+                    scanPos = scanPos + 1UL
+                }
+                scanPos = scanPos + 1UL
+            }
+            if actualArgc == 0 {
+                return -11L
+            }
+        } else {
+            SipAbi.WriteU64(strArena + 0UL, 0x7070612F6E69622FUL)
+            SipAbi.WriteU64(strArena + 8UL, 0UL)
+            argPtrs[0] = strArena
+            actualArgc = 1
+        }
+
         let resolvedEntry = loadBias + eEntry
-        let sp = stackTop - 320UL
+        var auxvPairs uint64 = 12UL
+        if phdrVaddr != 0UL {
+            auxvPairs = auxvPairs + 3UL
+        }
+        if basaltDlsymAddr != 0UL {
+            auxvPairs = auxvPairs + 1UL
+        }
+        let totalWords = uint64(actualArgc) + 3UL + (auxvPairs * 2UL)
+        let sp = (strArena - (totalWords * 8UL)) & 0xFFFFFFFFFFFFFFF0UL
         var off uint64 = 0UL
-        SipAbi.WriteU64(sp + off, 1UL)
+        SipAbi.WriteU64(sp + off, uint64(actualArgc))
         off = off + 8UL
-        SipAbi.WriteU64(sp + off, argStrAddr)
-        off = off + 8UL
+        var argIdx int32 = 0
+        while argIdx < actualArgc {
+            SipAbi.WriteU64(sp + off, argPtrs[argIdx])
+            off = off + 8UL
+            argIdx = argIdx + 1
+        }
         SipAbi.WriteU64(sp + off, 0UL)
         off = off + 8UL
         SipAbi.WriteU64(sp + off, 0UL)
@@ -213,7 +276,7 @@ public shared class ElfPeGuestLoader {
         off = WriteAuxvPair(sp, off, 14UL, 1000UL)
         off = WriteAuxvPair(sp, off, 23UL, 0UL)
         off = WriteAuxvPair(sp, off, 25UL, randAddr)
-        off = WriteAuxvPair(sp, off, 31UL, argStrAddr)
+        off = WriteAuxvPair(sp, off, 31UL, argPtrs[0])
         if basaltDlsymAddr != 0UL {
             off = WriteAuxvPair(sp, off, PicoLauncherProtocol.AuxvBasaltDlsym, basaltDlsymAddr)
         }

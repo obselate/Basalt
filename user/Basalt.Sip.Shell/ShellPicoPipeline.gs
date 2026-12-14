@@ -1177,6 +1177,22 @@ public shared class ShellPicoPipeline {
         return false
     }
 
+    /// Waits ticklessly until a CLI Pico-process exits and verifies clean lifecycle status 2 and exit code 0.
+    /// @param ctrlBase Mapped virtual base of the sandbox control VMO.
+    /// @param childThread Sandbox main thread capability handle.
+    /// @returns True when the guest exited with status 2 and GuestExitCode == 0.
+    public func WaitForCleanExit(ctrlBase uint64, childThread uint64) bool {
+        var wIdx uint64 = 0UL
+        let wSt = SipAbi.WaitSetWait(0UL, childThread, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
+        SipAbi.MemoryFence()
+        if wSt != 0L {
+            return false
+        }
+        let st = SipAbi.ReadU64(ctrlBase + PicoLauncherProtocol.OffStatus)
+        let exitCode = SipAbi.ReadU64(ctrlBase + PicoLauncherProtocol.OffGuestExitCode)
+        return st == 2UL && exitCode == 0UL
+    }
+
     /// Connects briefly to UI.COMP while foreign windows are active and verifies activeWindowCount == <paramref name="expectedWindows"/> and non-zero frame digest.
     /// @param ctx Active shell execution context.
     /// @param expectedWindows Expected live compositor window count.

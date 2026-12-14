@@ -69,6 +69,8 @@ public shared class ShellProgram {
         let appCElfImgBytes = SipAbi.ReadU64(ResultBase + 0xA0UL)
         let appCWinImgBytes = SipAbi.ReadU64(ResultBase + 0xA8UL)
         let sceneDllImgBytes = SipAbi.ReadU64(ResultBase + 0xB0UL)
+        let qoiconvImgBytes = SipAbi.ReadU64(ResultBase + 0xD8UL)
+        let brotliImgBytes = SipAbi.ReadU64(ResultBase + 0xE0UL)
         let gopWidth = uint32(gopDims & 0xFFFFFFFFUL)
         let gopHeight = uint32(gopDims >> 32)
         let gopStride = uint32(gopFmtStride & 0xFFFFFFFFUL)
@@ -94,6 +96,8 @@ public shared class ShellProgram {
         var appCElfRoVmo uint64 = 0UL
         var appCWinRoVmo uint64 = 0UL
         var sceneDllRoVmo uint64 = 0UL
+        var qoiconvRoVmo uint64 = 0UL
+        var brotliRoVmo uint64 = 0UL
         if appRustImgBytes > 0UL {
             let _ = SipAbi.RingSignal(childBootEp)
             let _ = SipServiceProtocol.RecvHandleBlocking(childBootEp, out appRustRoVmo)
@@ -105,6 +109,12 @@ public shared class ShellProgram {
             }
             if sceneDllImgBytes > 0UL {
                 let _ = SipServiceProtocol.RecvHandleBlocking(childBootEp, out sceneDllRoVmo)
+            }
+            if qoiconvImgBytes > 0UL {
+                let _ = SipServiceProtocol.RecvHandleBlocking(childBootEp, out qoiconvRoVmo)
+            }
+            if brotliImgBytes > 0UL {
+                let _ = SipServiceProtocol.RecvHandleBlocking(childBootEp, out brotliRoVmo)
             }
         }
 
@@ -143,8 +153,17 @@ public shared class ShellProgram {
             if sceneDllRoVmo != 0UL {
                 let _ = SipAbi.CapRevoke(sceneDllRoVmo, 1UL)
             }
+            if qoiconvRoVmo != 0UL {
+                let _ = SipAbi.CapRevoke(qoiconvRoVmo, 1UL)
+            }
+            if brotliRoVmo != 0UL {
+                let _ = SipAbi.CapRevoke(brotliRoVmo, 1UL)
+            }
             WriteResultAndCleanup(
                 0xDEAD4001UL,
+                0UL,
+                0UL,
+                0UL,
                 0UL,
                 0UL,
                 0UL,
@@ -254,6 +273,33 @@ public shared class ShellProgram {
             }
         }
 
+        var thirdPartyCOk uint64 = 0UL
+        var thirdPartyRustOk uint64 = 0UL
+        var thirdPartyHash uint64 = 0UL
+        if status == 1UL {
+            if !ShellThirdPartyPipeline.ExecuteAndVerify(
+                ctx,
+                tscHz,
+                picoHostRoVmo,
+                picoHostImgBytes,
+                qoiconvRoVmo,
+                qoiconvImgBytes,
+                brotliRoVmo,
+                brotliImgBytes,
+                out thirdPartyCOk,
+                out thirdPartyRustOk,
+                out thirdPartyHash
+            ) {
+                status = if thirdPartyCOk != 0UL && thirdPartyCOk != 1UL {
+                    thirdPartyCOk
+                } else if thirdPartyRustOk != 0UL && thirdPartyRustOk != 1UL {
+                    thirdPartyRustOk
+                } else {
+                    0xDEAD7AFFUL
+                }
+            }
+        }
+
         if gopRoVmo != 0UL {
             let _ = SipAbi.CapRevoke(gopRoVmo, 1UL)
         }
@@ -278,6 +324,12 @@ public shared class ShellProgram {
         if sceneDllRoVmo != 0UL {
             let _ = SipAbi.CapRevoke(sceneDllRoVmo, 1UL)
         }
+        if qoiconvRoVmo != 0UL {
+            let _ = SipAbi.CapRevoke(qoiconvRoVmo, 1UL)
+        }
+        if brotliRoVmo != 0UL {
+            let _ = SipAbi.CapRevoke(brotliRoVmo, 1UL)
+        }
         SipHeap.Release(ctx)
 
         let svcBusOk = if status == 1UL {
@@ -300,6 +352,9 @@ public shared class ShellProgram {
             cWin64PeOk,
             cRustFsOk,
             cRustFrameHash,
+            thirdPartyCOk,
+            thirdPartyRustOk,
+            thirdPartyHash,
             dirEp,
             dirRingVmo,
             resVmo,
@@ -664,6 +719,9 @@ public shared class ShellProgram {
     /// @param cWin64PeOk 1UL when Wave 4A Win64 C + relocated DLL checks passed.
     /// @param cRustFsOk 1UL when Wave 4A cold NVMe remount persistence checks passed.
     /// @param cRustFrameHash Verified 64-bit FNV-1a Wave 4A three-window desktop digest.
+    /// @param thirdPartyCOk 1UL when unmodified third-party C qoiconv checks passed.
+    /// @param thirdPartyRustOk 1UL when unmodified multi-threaded Rust brotli checks passed.
+    /// @param thirdPartyHash Combined XOR 64-bit FNV-1a digest of third-party codec outputs.
     /// @param dirEp Supervisor directory endpoint handle.
     /// @param dirRingVmo Derived directory ring VMO handle.
     /// @param resVmo Derived shell result VMO handle.
@@ -684,6 +742,9 @@ public shared class ShellProgram {
         cWin64PeOk uint64,
         cRustFsOk uint64,
         cRustFrameHash uint64,
+        thirdPartyCOk uint64,
+        thirdPartyRustOk uint64,
+        thirdPartyHash uint64,
         dirEp uint64,
         dirRingVmo uint64,
         resVmo uint64,
@@ -703,6 +764,9 @@ public shared class ShellProgram {
         SipAbi.WriteU64(ResultBase + 0xC0UL, cWin64PeOk)
         SipAbi.WriteU64(ResultBase + 0xC8UL, cRustFsOk)
         SipAbi.WriteU64(ResultBase + 0xD0UL, cRustFrameHash)
+        SipAbi.WriteU64(ResultBase + 0xE8UL, thirdPartyCOk)
+        SipAbi.WriteU64(ResultBase + 0xF0UL, thirdPartyRustOk)
+        SipAbi.WriteU64(ResultBase + 0xF8UL, thirdPartyHash)
         SipAbi.MemoryFence()
         SipAbi.WriteU64(ResultBase + 0x00UL, status)
         SipAbi.MemoryFence()

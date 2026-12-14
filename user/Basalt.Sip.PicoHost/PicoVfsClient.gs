@@ -19,8 +19,8 @@ public shared class PicoVfsClient {
     /// Stride in bytes reserved per open file mapping slot (4 MiB).
     private const OpenFileSlotStride uint64 = 0x00400000UL
 
-    /// Default writable file backing buffer capacity per open writable handle (64 KiB).
-    private const WritableBufBytes uint64 = 65536UL
+    /// Default writable file backing buffer capacity per open writable handle (512 KiB).
+    private const WritableBufBytes uint64 = 524288UL
 
     /// Descriptor kind for an unused slot.
     public const FdKindClosed uint32 = 0U
@@ -558,6 +558,19 @@ public shared class PicoVfsClient {
         let st = FlushLocked(slot)
         PicoSyncTable.ReleaseSpinLock(0x08UL)
         return st
+    }
+
+    /// Commits all dirty open writable file slots to BasaltFS v1 prior to publishing guest exit telemetry.
+    public func FlushAll() void {
+        PicoSyncTable.AcquireSpinLock(0x08UL)
+        var i int32 = 0
+        while i < MaxOpenFiles {
+            if _fdKind[i] == FdKindRwFile {
+                let _ = FlushLocked(i)
+            }
+            i = i + 1
+        }
+        PicoSyncTable.ReleaseSpinLock(0x08UL)
     }
 
     /// Deletes a scoped regular file inside ScopedRootInode via FsOpUnlink while enforcing traversal containment.

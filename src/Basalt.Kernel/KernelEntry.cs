@@ -323,7 +323,7 @@ namespace Basalt.Kernel
                 Telemetry.FieldDec("timer_irqs", bootIdleIrqs);
                 Telemetry.End();
 
-                ulong* handoffRes = stackalloc ulong[28];
+                ulong* handoffRes = stackalloc ulong[29];
                 bool handoffOk = RootBootHandoff.RunAutonomousSupervisor(
                     RootBootHandoff.RoleBootSelfCheck,
                     targetRounds: 1UL,
@@ -331,7 +331,7 @@ namespace Basalt.Kernel
                     bootSmoke: config.BootSmoke,
                     timeoutSeconds: 30UL,
                     handoffRes,
-                    outResultCount: 28);
+                    outResultCount: 29);
                 Telemetry.Begin("boot", "root_handoff", handoffOk ? "pass" : "fail");
                 Telemetry.FieldDec("tsc_hz", handoffRes[1]);
                 Telemetry.FieldDec("child_ipc", handoffRes[2]);
@@ -355,6 +355,9 @@ namespace Basalt.Kernel
                 Telemetry.FieldDec("c_win64_pe", handoffRes[23]);
                 Telemetry.FieldDec("c_rust_fs", handoffRes[24]);
                 Telemetry.FieldHex("c_rust_frame_hash", handoffRes[25]);
+                Telemetry.FieldDec("third_party_c", handoffRes[26]);
+                Telemetry.FieldDec("third_party_rust", handoffRes[27]);
+                Telemetry.FieldHex("third_party_hash", handoffRes[28]);
                 Telemetry.End();
                 if (!handoffOk)
                 {

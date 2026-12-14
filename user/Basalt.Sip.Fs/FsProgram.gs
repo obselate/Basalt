@@ -152,52 +152,52 @@ public shared class FsProgram {
             var s int32 = 0
             while s < MaxClients {
                 if clientEp[s] != 0UL {
-                    let ringAddr = ClientRingBase + (uint64(s) * 4096UL)
-                    while SipServiceProtocol.TryPopRequest(
-                        ringAddr,
-                        out opCode,
-                        out flags,
-                        out reqId,
-                        out arg0,
-                        out arg1,
-                        out arg2,
-                        out arg3,
-                        out name0,
-                        out name1
-                    ) {
-                        didWork = true
-                        var r0 uint64 = 0UL
-                        var r1 uint64 = 0UL
-                        var r2 uint64 = 0UL
-                        var r3 uint64 = 0UL
-                        let st = DispatchFsOp(
-                            volume,
-                            clientEp[s],
-                            opCode,
-                            arg0,
-                            arg1,
-                            name0,
-                            name1,
-                            out r0,
-                            out r1,
-                            out r2,
-                            out r3
-                        )
-                        let _ = SipServiceProtocol.PushResponseAndSignal(
-                            clientEp[s],
-                            ringAddr,
-                            st,
-                            reqId,
-                            r0,
-                            r1,
-                            r2,
-                            r3
-                        )
-                    }
-
                     if SipAbi.FastChannelPoll(clientEp[s]) == -10L {
                         CloseClient(s, clientEp, clientRingVmo)
                         didWork = true
+                    } else {
+                        let ringAddr = ClientRingBase + (uint64(s) * 4096UL)
+                        while SipServiceProtocol.TryPopRequest(
+                            ringAddr,
+                            out opCode,
+                            out flags,
+                            out reqId,
+                            out arg0,
+                            out arg1,
+                            out arg2,
+                            out arg3,
+                            out name0,
+                            out name1
+                        ) {
+                            didWork = true
+                            var r0 uint64 = 0UL
+                            var r1 uint64 = 0UL
+                            var r2 uint64 = 0UL
+                            var r3 uint64 = 0UL
+                            let st = DispatchFsOp(
+                                volume,
+                                clientEp[s],
+                                opCode,
+                                arg0,
+                                arg1,
+                                name0,
+                                name1,
+                                out r0,
+                                out r1,
+                                out r2,
+                                out r3
+                            )
+                            let _ = SipServiceProtocol.PushResponseAndSignal(
+                                clientEp[s],
+                                ringAddr,
+                                st,
+                                reqId,
+                                r0,
+                                r1,
+                                r2,
+                                r3
+                            )
+                        }
                     }
                 }
                 s = s + 1
