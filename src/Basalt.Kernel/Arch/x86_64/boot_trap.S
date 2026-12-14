@@ -779,7 +779,7 @@ BasaltApTrampolinePm32:
     wrmsr
     mov eax, cr0
     and eax, 0x9FFFFFF3
-    or eax, 0x80000023
+    or eax, 0x80010023
     mov cr0, eax
     ljmp fword ptr [ebx + 0x0F10]
 .p2align 3
