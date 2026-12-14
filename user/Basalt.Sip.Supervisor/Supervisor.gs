@@ -625,6 +625,10 @@ public shared class SupervisorProgram {
         var win64Dx12Ok uint64 = 0UL
         var vendorGpuOk uint64 = 0UL
         var dx12FrameHash uint64 = 0UL
+        var scalePacingOk uint64 = 0UL
+        var frameP50Us uint64 = 0UL
+        var frameP99Us uint64 = 0UL
+        var frameP100Us uint64 = 0UL
         if !ServiceBus.BootAndVerifyServices(
             bootInfoVaddr,
             seed,
@@ -650,7 +654,11 @@ public shared class SupervisorProgram {
             out dynElfCppOk,
             out win64Dx12Ok,
             out vendorGpuOk,
-            out dx12FrameHash
+            out dx12FrameHash,
+            out scalePacingOk,
+            out frameP50Us,
+            out frameP99Us,
+            out frameP100Us
         ) {
             SipAbi.WriteU64(resultVaddr + 0x40UL, gopOk)
             SipAbi.WriteU64(resultVaddr + 0x48UL, gpuOk)
@@ -678,6 +686,10 @@ public shared class SupervisorProgram {
             SipAbi.WriteU64(resultVaddr + 0x108UL, win64Dx12Ok)
             SipAbi.WriteU64(resultVaddr + 0x110UL, vendorGpuOk)
             SipAbi.WriteU64(resultVaddr + 0x118UL, dx12FrameHash)
+            SipAbi.WriteU64(resultVaddr + 0x120UL, scalePacingOk)
+            SipAbi.WriteU64(resultVaddr + 0x128UL, frameP50Us)
+            SipAbi.WriteU64(resultVaddr + 0x130UL, frameP99Us)
+            SipAbi.WriteU64(resultVaddr + 0x138UL, frameP100Us)
             SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD110DUL)
             SipAbi.MemoryFence()
             return
@@ -723,6 +735,10 @@ public shared class SupervisorProgram {
         SipAbi.WriteU64(resultVaddr + 0x108UL, win64Dx12Ok)
         SipAbi.WriteU64(resultVaddr + 0x110UL, vendorGpuOk)
         SipAbi.WriteU64(resultVaddr + 0x118UL, dx12FrameHash)
+        SipAbi.WriteU64(resultVaddr + 0x120UL, scalePacingOk)
+        SipAbi.WriteU64(resultVaddr + 0x128UL, frameP50Us)
+        SipAbi.WriteU64(resultVaddr + 0x130UL, frameP99Us)
+        SipAbi.WriteU64(resultVaddr + 0x138UL, frameP100Us)
         SipAbi.MemoryFence()
         SipAbi.WriteU64(resultVaddr + 0x00UL, 1UL)
         SipAbi.MemoryFence()

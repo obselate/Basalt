@@ -242,6 +242,10 @@ public shared class ShellProgram {
                 0UL,
                 0UL,
                 0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
                 dirEp,
                 dirRingVmo,
                 resVmo,
@@ -421,6 +425,28 @@ public shared class ShellProgram {
             }
         }
 
+        var scalePacingOk uint64 = 0UL
+        var frameP50Us uint64 = 0UL
+        var frameP99Us uint64 = 0UL
+        var frameP100Us uint64 = 0UL
+        if status == 1UL {
+            if !SystemPacingRunner.ExecuteAndVerify(
+                ctx,
+                tscHz,
+                seed,
+                out scalePacingOk,
+                out frameP50Us,
+                out frameP99Us,
+                out frameP100Us
+            ) {
+                status = if scalePacingOk != 0UL && scalePacingOk != 1UL {
+                    scalePacingOk
+                } else {
+                    0xDEAD9FFFUL
+                }
+            }
+        }
+
         if gopRoVmo != 0UL {
             let _ = SipAbi.CapRevoke(gopRoVmo, 1UL)
         }
@@ -504,6 +530,10 @@ public shared class ShellProgram {
             win64Dx12Ok,
             vendorGpuOk,
             dx12FrameHash,
+            scalePacingOk,
+            frameP50Us,
+            frameP99Us,
+            frameP100Us,
             dirEp,
             dirRingVmo,
             resVmo,
@@ -886,6 +916,10 @@ public shared class ShellProgram {
     /// @param win64Dx12Ok 1UL when Win64 multi-DLL and DirectX 12 checks passed.
     /// @param vendorGpuOk 1UL when bare-metal vendor PCIe GPU VRAM blit scanout parity passed.
     /// @param dx12FrameHash Verified 64-bit FNV-1a two-window C++20 and DirectX 12 desktop frame digest.
+    /// @param scalePacingOk 1UL when scaled BasaltFS, multi-page PRP-list DMA, 16-window compositing, and 240-frame pacing checks passed.
+    /// @param frameP50Us Median damage-tracked frame presentation latency in microseconds.
+    /// @param frameP99Us 99th-percentile damage-tracked frame presentation latency in microseconds.
+    /// @param frameP100Us Worst-case damage-tracked frame presentation latency in microseconds.
     /// @param dirEp Supervisor directory endpoint handle.
     /// @param dirRingVmo Derived directory ring VMO handle.
     /// @param resVmo Derived shell result VMO handle.
@@ -916,6 +950,10 @@ public shared class ShellProgram {
         win64Dx12Ok uint64,
         vendorGpuOk uint64,
         dx12FrameHash uint64,
+        scalePacingOk uint64,
+        frameP50Us uint64,
+        frameP99Us uint64,
+        frameP100Us uint64,
         dirEp uint64,
         dirRingVmo uint64,
         resVmo uint64,
@@ -945,6 +983,10 @@ public shared class ShellProgram {
         SipAbi.WriteU64(ResultBase + 0x168UL, win64Dx12Ok)
         SipAbi.WriteU64(ResultBase + 0x170UL, vendorGpuOk)
         SipAbi.WriteU64(ResultBase + 0x178UL, dx12FrameHash)
+        SipAbi.WriteU64(ResultBase + 0x180UL, scalePacingOk)
+        SipAbi.WriteU64(ResultBase + 0x188UL, frameP50Us)
+        SipAbi.WriteU64(ResultBase + 0x190UL, frameP99Us)
+        SipAbi.WriteU64(ResultBase + 0x198UL, frameP100Us)
         SipAbi.MemoryFence()
         SipAbi.WriteU64(ResultBase + 0x00UL, status)
         SipAbi.MemoryFence()

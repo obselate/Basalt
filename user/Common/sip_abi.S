@@ -181,6 +181,25 @@ SipMemSet:
     pop rdi
     ret
 
+.global SipFillU32
+SipFillU32:
+    push rdi
+    mov rdi, rcx
+    mov eax, edx
+    mov edx, eax
+    shl rdx, 32
+    or rax, rdx
+    mov rcx, r8
+    shr rcx, 1
+    cld
+    rep stosq
+    test r8, 1
+    jz .Lfill32_done
+    stosd
+.Lfill32_done:
+    pop rdi
+    ret
+
 .global SipMemCompare
 SipMemCompare:
     push rdi

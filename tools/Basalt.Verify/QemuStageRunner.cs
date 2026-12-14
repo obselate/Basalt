@@ -117,7 +117,7 @@ namespace Basalt.Verify
         /// <summary>Launches headless QEMU with OVMF, optional NVMe disk, and optional Intel VT-d or AMD-Vi IOMMU, enforcing exit code 33.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="runMode">Mode label for log file naming.</param>
-        /// <param name="attachNvme">True to attach a dedicated 16 MiB raw NVMe namespace with serial=deadbeef.</param>
+        /// <param name="attachNvme">True to attach a dedicated 64 MiB raw NVMe namespace with serial=deadbeef.</param>
         /// <param name="enableVtd">True to enable q35 split irqchip and intel-iommu with intremap, caching-mode, and EIM.</param>
         /// <param name="timeoutMs">Maximum wall-clock milliseconds allowed before killing QEMU.</param>
         /// <param name="attachVirtioGpu">True to attach a modern virtio-gpu-pci endpoint behind Intel VT-d (iommu_platform=on).</param>
@@ -147,7 +147,7 @@ namespace Basalt.Verify
             if (attachNvme)
             {
                 using var fs = new FileStream(nvmeImg, FileMode.Create, FileAccess.Write, FileShare.None);
-                fs.SetLength(16L * 1024L * 1024L);
+                fs.SetLength(64L * 1024L * 1024L);
             }
 
             bool useKvm = ProcessRunner.CanAccessKvm();
@@ -400,10 +400,20 @@ namespace Basalt.Verify
                     handoff.GetUInt64("dyn_elf_cpp") != 1 ||
                     handoff.GetUInt64("win64_dx12") != 1 ||
                     handoff.GetUInt64("vendor_gpu") != 1 ||
-                    handoff.GetUInt64("dx12_frame_hash") != expectedDx12Hash)
+                    handoff.GetUInt64("dx12_frame_hash") != expectedDx12Hash ||
+                    handoff.GetUInt64("scale_pacing") != 1 ||
+                    handoff.GetUInt64("frame_p50_us") == 0)
                 {
-                    throw new InvalidOperationException($"Boot mode root_handoff telemetry mismatch (images={handoff.GetUInt64("images_verified")}, usb_xhci=0x{handoff.GetUInt64("usb_xhci"):X}, net_ipv4=0x{handoff.GetUInt64("net_ipv4"):X}, dyn_elf_cpp=0x{handoff.GetUInt64("dyn_elf_cpp"):X}, win64_dx12=0x{handoff.GetUInt64("win64_dx12"):X}, vendor_gpu=0x{handoff.GetUInt64("vendor_gpu"):X}, expected dx12_frame_hash=0x{expectedDx12Hash:X16} got=0x{handoff.GetUInt64("dx12_frame_hash"):X16}, expected frame_hash=0x{expectedFrameHash:X16} got=0x{handoff.GetUInt64("frame_hash"):X16})");
+                    throw new InvalidOperationException($"Boot mode root_handoff telemetry mismatch (images={handoff.GetUInt64("images_verified")}, usb_xhci=0x{handoff.GetUInt64("usb_xhci"):X}, net_ipv4=0x{handoff.GetUInt64("net_ipv4"):X}, dyn_elf_cpp=0x{handoff.GetUInt64("dyn_elf_cpp"):X}, win64_dx12=0x{handoff.GetUInt64("win64_dx12"):X}, vendor_gpu=0x{handoff.GetUInt64("vendor_gpu"):X}, scale_pacing=0x{handoff.GetUInt64("scale_pacing"):X}, frame_us={handoff.GetUInt64("frame_p50_us")}/{handoff.GetUInt64("frame_p99_us")}/{handoff.GetUInt64("frame_p100_us")}, expected dx12_frame_hash=0x{expectedDx12Hash:X16} got=0x{handoff.GetUInt64("dx12_frame_hash"):X16}, expected frame_hash=0x{expectedFrameHash:X16} got=0x{handoff.GetUInt64("frame_hash"):X16})");
                 }
+                ulong frameP50Us = handoff.GetUInt64("frame_p50_us");
+                ulong frameP99Us = handoff.GetUInt64("frame_p99_us");
+                ulong frameP100Us = handoff.GetUInt64("frame_p100_us");
+                if (ProcessRunner.CanAccessKvm() && (frameP99Us > 4166UL || frameP100Us > 16666UL))
+                {
+                    throw new InvalidOperationException($"Boot mode zero-hitch pacing budget exceeded: p50={frameP50Us}us p99={frameP99Us}us (max 4166us) p100={frameP100Us}us (max 16666us)");
+                }
+                Console.WriteLine($"[VERIFY] Boot 240-frame damage pacing ok (16 windows, p50={frameP50Us}us, p99={frameP99Us}us, p100={frameP100Us}us)");
                 AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: true, expectVmosZero: true, expectLiveNonZero: false);
                 if (TelemetryParser.RequirePass(events, "boot", "ready").GetUInt64("smoke") != 1)
                 {

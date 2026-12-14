@@ -239,41 +239,87 @@ public shared class VendorPcieGpuDevice {
         SipAbi.MemoryFence()
     }
 
-    /// Presents a composited B8G8R8A8 frame into hardware vendor GPU VRAM, invoking the Radeon 2D GUI hardware blit engine when active and reading back the VRAM scanout digest.
+    /// Presents a composited B8G8R8A8 frame into hardware vendor GPU VRAM using full-frame coordinates.
     /// @param srcVaddr Readable virtual base address of the source swapchain image.
     /// @param width Frame width in pixels.
     /// @param height Frame height in pixels.
     /// @param strideBytes Source row stride in bytes.
-    /// @returns True when the hardware present and VRAM scanout readback succeeded.
-    public func PresentFrame(srcVaddr uint64, width uint32, height uint32, strideBytes uint32) bool {
+    /// @returns True when the hardware present succeeded.
+    public func PresentFrame(srcVaddr uint64, width uint32, height uint32, strideBytes uint32) bool ->
+    PresentFrameRect(srcVaddr, width, height, strideBytes, 0U, 0U, width, height)
+
+    /// Presents a clipped dirty rectangle of a B8G8R8A8 frame into hardware vendor GPU VRAM without PCIe VRAM readback stalls.
+    /// @param srcVaddr Readable virtual base address of the source swapchain image.
+    /// @param width Frame width in pixels.
+    /// @param height Frame height in pixels.
+    /// @param strideBytes Source row stride in bytes.
+    /// @param dirtyX Dirty rectangle left X coordinate in pixels.
+    /// @param dirtyY Dirty rectangle top Y coordinate in pixels.
+    /// @param dirtyW Dirty rectangle width in pixels.
+    /// @param dirtyH Dirty rectangle height in pixels.
+    /// @returns True when the hardware sub-rectangle present succeeded.
+    public func PresentFrameRect(
+        srcVaddr uint64,
+        width uint32,
+        height uint32,
+        strideBytes uint32,
+        dirtyX uint32,
+        dirtyY uint32,
+        dirtyW uint32,
+        dirtyH uint32
+    ) bool {
         if !IsActive || srcVaddr < 0x10000UL || width == 0U || height == 0U || strideBytes < (width * 4U) {
+            return false
+        }
+        if dirtyX >= width ||
+            dirtyY >= height ||
+            dirtyW == 0U ||
+            dirtyH == 0U ||
+            (dirtyX + dirtyW) > width ||
+            (dirtyY + dirtyH) > height {
             return false
         }
 
         let frameBytes = uint64(strideBytes) * uint64(height)
+        let stride64 = uint64(strideBytes)
+        let rowCopyBytes = uint64(dirtyW) * 4UL
+        let xByteOff = uint64(dirtyX) * 4UL
+
         if _useRadeon2DEngine && (StagingVramOffset + frameBytes) <= VramMappedBytes {
-            SipAbi.MemCopy(VramVirtBase + StagingVramOffset, srcVaddr, frameBytes)
+            if dirtyX == 0U && dirtyW == width {
+                let bandOff = uint64(dirtyY) * stride64
+                SipAbi.MemCopy(
+                    VramVirtBase + StagingVramOffset + bandOff,
+                    srcVaddr + bandOff,
+                    uint64(dirtyH) * stride64
+                )
+            } else {
+                var row uint32 = 0U
+                while row < dirtyH {
+                    let off = (uint64(dirtyY + row) * stride64) + xByteOff
+                    SipAbi.MemCopy(VramVirtBase + StagingVramOffset + off, srcVaddr + off, rowCopyBytes)
+                    row = row + 1U
+                }
+            }
             SipAbi.MemoryFence()
 
             let pitchField = (strideBytes >> 6) << 22
             let srcPitchOff = pitchField | uint32(StagingVramOffset >> 10)
             let dstPitchOff = pitchField | uint32(_scanoutVramOffset >> 10)
             let guiMaster = 0x03U | (15U << 4) | (6U << 8) | (3U << 12) | (0xCCU << 16) | (2U << 24)
+            let yxPacked = ((dirtyY & 0x3FFFU) << 16) | (dirtyX & 0x3FFFU)
+            let hwPacked = ((dirtyH & 0x3FFFU) << 16) | (dirtyW & 0x3FFFU)
 
             SipAbi.WriteU32(MmioVirtBase + RegDefaultScBottomRight, 0x1FFF1FFFU)
             SipAbi.WriteU32(MmioVirtBase + RegSrcPitchOffset, srcPitchOff)
             SipAbi.WriteU32(MmioVirtBase + RegDstPitchOffset, dstPitchOff)
             SipAbi.WriteU32(MmioVirtBase + RegDpGuiMasterCntl, guiMaster)
             SipAbi.WriteU32(MmioVirtBase + RegDpCntl, 0x03U)
-            SipAbi.WriteU32(MmioVirtBase + RegSrcYX, 0U)
-            SipAbi.WriteU32(MmioVirtBase + RegDstYX, 0U)
-            SipAbi.WriteU32(MmioVirtBase + RegDstHeightWidth, (height << 16) | width)
+            SipAbi.WriteU32(MmioVirtBase + RegSrcYX, yxPacked)
+            SipAbi.WriteU32(MmioVirtBase + RegDstYX, yxPacked)
+            SipAbi.WriteU32(MmioVirtBase + RegDstHeightWidth, hwPacked)
             SipAbi.MemoryFence()
 
-            LastVramScanoutHash = VulkanCapsuleProtocol.ComputeFnv1a64Aligned8(
-                VramVirtBase + _scanoutVramOffset,
-                frameBytes
-            )
             HwBlitCount = HwBlitCount + 1UL
             return true
         }
@@ -281,14 +327,38 @@ public shared class VendorPcieGpuDevice {
         if (_scanoutVramOffset + frameBytes) > VramMappedBytes {
             return false
         }
-        SipAbi.MemCopy(VramVirtBase + _scanoutVramOffset, srcVaddr, frameBytes)
+        if dirtyX == 0U && dirtyW == width {
+            let bandOff = uint64(dirtyY) * stride64
+            SipAbi.MemCopy(VramVirtBase + _scanoutVramOffset + bandOff, srcVaddr + bandOff, uint64(dirtyH) * stride64)
+        } else {
+            var row uint32 = 0U
+            while row < dirtyH {
+                let off = (uint64(dirtyY + row) * stride64) + xByteOff
+                SipAbi.MemCopy(VramVirtBase + _scanoutVramOffset + off, srcVaddr + off, rowCopyBytes)
+                row = row + 1U
+            }
+        }
+        SipAbi.MemoryFence()
+        HwBlitCount = HwBlitCount + 1UL
+        return true
+    }
+
+    /// Lazily computes and caches the 64-bit FNV-1a digest directly from active hardware VRAM scanout memory upon explicit query.
+    /// @returns 64-bit FNV-1a digest of the hardware VRAM scanout aperture, or 0 when inactive.
+    public func ComputeScanoutHash() uint64 {
+        if !IsActive {
+            return 0UL
+        }
+        let frameBytes = uint64(_scanoutStrideBytes) * uint64(_scanoutHeight)
+        if (_scanoutVramOffset + frameBytes) > VramMappedBytes {
+            return 0UL
+        }
         SipAbi.MemoryFence()
         LastVramScanoutHash = VulkanCapsuleProtocol.ComputeFnv1a64Aligned8(
             VramVirtBase + _scanoutVramOffset,
             frameBytes
         )
-        HwBlitCount = HwBlitCount + 1UL
-        return true
+        return LastVramScanoutHash
     }
 
     /// Unbinds DMA rings, revokes IRQ handles, and releases the vendor GPU DeviceCap lease cleanly.

@@ -182,9 +182,7 @@ public shared class SipServiceProtocol {
         SipAbi.WriteU64(slot + 0x28UL, arg3)
         SipAbi.WriteU64(slot + 0x30UL, name0)
         SipAbi.WriteU64(slot + 0x38UL, name1)
-        SipAbi.MemoryFence()
         SipAbi.WriteU32(ringVaddr + 0x08UL, reqWrite + 1U)
-        SipAbi.MemoryFence()
 
         let sigSt = SipAbi.RingSignal(ep)
         if sigSt == -10L {
@@ -225,7 +223,6 @@ public shared class SipServiceProtocol {
         while respRead == respWrite {
             var waitIdx uint64 = 0UL
             let wSt = SipAbi.WaitSetWait(0UL, ep, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
-            SipAbi.MemoryFence()
             respWrite = SipAbi.ReadU32(ringVaddr + 0x10UL)
             if respRead != respWrite {
                 break
@@ -238,7 +235,6 @@ public shared class SipServiceProtocol {
             }
         }
 
-        SipAbi.MemoryFence()
         let slot = ringVaddr + RespSlotsOffset + (uint64(respRead & RingSlotMask) * SlotStride)
         let status = int32(SipAbi.ReadU32(slot + 0x00UL))
         let reqId = SipAbi.ReadU64(slot + 0x08UL)
@@ -246,9 +242,7 @@ public shared class SipServiceProtocol {
         outRes1 = SipAbi.ReadU64(slot + 0x18UL)
         outRes2 = SipAbi.ReadU64(slot + 0x20UL)
         outRes3 = SipAbi.ReadU64(slot + 0x28UL)
-        SipAbi.MemoryFence()
         SipAbi.WriteU32(ringVaddr + 0x14UL, respRead + 1U)
-        SipAbi.MemoryFence()
 
         if reqId != expectedReqId {
             return RpcErrIo
@@ -290,7 +284,6 @@ public shared class SipServiceProtocol {
         outName0 = 0UL
         outName1 = 0UL
 
-        SipAbi.MemoryFence()
         let reqRead = SipAbi.ReadU32(ringVaddr + 0x0CUL)
         let reqWrite = SipAbi.ReadU32(ringVaddr + 0x08UL)
         if reqRead == reqWrite {
@@ -307,9 +300,7 @@ public shared class SipServiceProtocol {
         outArg3 = SipAbi.ReadU64(slot + 0x28UL)
         outName0 = SipAbi.ReadU64(slot + 0x30UL)
         outName1 = SipAbi.ReadU64(slot + 0x38UL)
-        SipAbi.MemoryFence()
         SipAbi.WriteU32(ringVaddr + 0x0CUL, reqRead + 1U)
-        SipAbi.MemoryFence()
         return true
     }
 
@@ -349,9 +340,7 @@ public shared class SipServiceProtocol {
         SipAbi.WriteU64(slot + 0x28UL, res3)
         SipAbi.WriteU64(slot + 0x30UL, 0UL)
         SipAbi.WriteU64(slot + 0x38UL, 0UL)
-        SipAbi.MemoryFence()
         SipAbi.WriteU32(ringVaddr + 0x10UL, respWrite + 1U)
-        SipAbi.MemoryFence()
         let _ = SipAbi.RingSignal(ep)
         return true
     }

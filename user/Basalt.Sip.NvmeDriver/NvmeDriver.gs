@@ -880,6 +880,120 @@ public shared class NvmeDriverProgram {
         SipAbi.WriteU32(entry + 0x30UL, dw12)
     }
 
+    /// Writes one 64-byte NVMe Submission Queue Entry with both PRP1 and PRP2/PRP-list IOVA fields into <paramref name="sqVaddr"/>.
+    /// @param sqVaddr Virtual base address of the Submission Queue page.
+    /// @param slot Zero-based queue entry index (0 to 15).
+    /// @param opcode NVMe command opcode byte.
+    /// @param cid Command identifier written into DW0 upper 16 bits.
+    /// @param nsid Target NVMe namespace identifier.
+    /// @param prp1 4 KiB-aligned IOVA for PRP1.
+    /// @param prp2 4 KiB-aligned IOVA for second page or PRP list page, or 0 for single-page transfers.
+    /// @param dw10 Command-specific dword 10.
+    /// @param dw11 Command-specific dword 11.
+    /// @param dw12 Command-specific dword 12.
+    public func WriteSqePrp(
+        sqVaddr uint64,
+        slot uint32,
+        opcode uint32,
+        cid uint32,
+        nsid uint32,
+        prp1 uint64,
+        prp2 uint64,
+        dw10 uint32,
+        dw11 uint32,
+        dw12 uint32
+    ) void {
+        let entry = sqVaddr + (uint64(slot) * 64UL)
+        SipAbi.MemZero(entry, 64UL)
+        SipAbi.WriteU32(entry + 0x00UL, (opcode & 0xFFU) | ((cid & 0xFFFFU) << 16))
+        SipAbi.WriteU32(entry + 0x04UL, nsid)
+        SipAbi.WriteU64(entry + 0x18UL, prp1)
+        SipAbi.WriteU64(entry + 0x20UL, prp2)
+        SipAbi.WriteU32(entry + 0x28UL, dw10)
+        SipAbi.WriteU32(entry + 0x2CUL, dw11)
+        SipAbi.WriteU32(entry + 0x30UL, dw12)
+    }
+
+    /// Submits one multi-page PRP-list NVMe command, rings the SQ tail doorbell, awaits its MSI-X IrqEvent via WaitSetWait, and checks CQE status.
+    /// @param barVirt Mapped BAR0 Ring-3 virtual base address.
+    /// @param dstrdBytes NVMe doorbell stride in bytes.
+    /// @param qid Queue identifier (0 for Admin, 1 for I/O).
+    /// @param sqVaddr Virtual base address of the Submission Queue page.
+    /// @param cqVaddr Virtual base address of the Completion Queue page.
+    /// @param irqHandle Bound IrqEvent capability handle for this queue's MSI-X vector.
+    /// @param opcode NVMe command opcode byte.
+    /// @param cid Unique 16-bit command identifier.
+    /// @param nsid Target NVMe namespace identifier.
+    /// @param prp1 4 KiB-aligned IOVA for PRP1.
+    /// @param prp2 4 KiB-aligned IOVA for second page or PRP list page, or 0.
+    /// @param dw10 Command-specific dword 10.
+    /// @param dw11 Command-specific dword 11.
+    /// @param dw12 Command-specific dword 12.
+    /// @param sqTail Running Submission Queue tail index updated on submission.
+    /// @param cqHead Running Completion Queue head index updated on completion.
+    /// @param phase Expected Completion Queue phase bit flipped on wrap.
+    /// @param irqWakeups Running count of WaitSetWait interrupt wakeups observed.
+    /// @returns True when the CQE completes with zero NVMe status code.
+    public func SubmitAndAwaitPrp(
+        barVirt uint64,
+        dstrdBytes uint64,
+        qid uint64,
+        sqVaddr uint64,
+        cqVaddr uint64,
+        irqHandle uint64,
+        opcode uint32,
+        cid uint32,
+        nsid uint32,
+        prp1 uint64,
+        prp2 uint64,
+        dw10 uint32,
+        dw11 uint32,
+        dw12 uint32,
+        ref sqTail uint32,
+        ref cqHead uint32,
+        ref phase uint32,
+        ref irqWakeups uint64
+    ) bool {
+        WriteSqePrp(sqVaddr, sqTail, opcode, cid, nsid, prp1, prp2, dw10, dw11, dw12)
+        sqTail = (sqTail + 1U) & (QueueDepth - 1U)
+        SipAbi.MemoryFence()
+        let sqDoorbell = barVirt + 0x1000UL + ((2UL * qid) * dstrdBytes)
+        SipAbi.WriteU32(sqDoorbell, sqTail)
+
+        let cqeAddr = cqVaddr + (uint64(cqHead) * 16UL)
+        var dw3 uint32 = 0U
+        var spins uint64 = 0UL
+        while spins < 64UL {
+            SipAbi.MemoryFence()
+            dw3 = SipAbi.ReadU32(cqeAddr + 0x0CUL)
+            if ((dw3 >> 16) & 1U) == phase {
+                break
+            }
+            var waitIdx uint64 = 0UL
+            let wst = SipAbi.WaitSetWait(0UL, irqHandle, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+            if wst != 0L {
+                return false
+            }
+            irqWakeups = irqWakeups + 1UL
+            spins = spins + 1UL
+        }
+
+        if ((dw3 >> 16) & 1U) != phase {
+            return false
+        }
+        let statusField = (dw3 >> 17) & 0x7FFFU
+        let nextHead = cqHead + 1U
+        if nextHead >= QueueDepth {
+            cqHead = 0U
+            phase = phase ^ 1U
+        } else {
+            cqHead = nextHead
+        }
+        let cqDoorbell = barVirt + 0x1000UL + (((2UL * qid) + 1UL) * dstrdBytes)
+        SipAbi.WriteU32(cqDoorbell, cqHead)
+        return statusField == 0U
+    }
+
     /// Submits one NVMe command, rings the SQ tail doorbell, awaits its MSI-X IrqEvent via WaitSetWait, and checks CQE status.
     /// @param barVirt Mapped BAR0 Ring-3 virtual base address.
     /// @param dstrdBytes NVMe doorbell stride in bytes.

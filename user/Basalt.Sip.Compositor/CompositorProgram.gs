@@ -6,7 +6,7 @@ import System.Runtime.InteropServices
 /// Multi-client Ring-3 G# Vulkan desktop compositor SIP serving UI.COMP over zero-copy swapchain VMO rings.
 public shared class CompositorProgram {
     /// Maximum concurrent client sessions supported by COMP.EXE.
-    private const MaxClients int32 = 8
+    private const MaxClients int32 = 15
 
     /// Virtual mapping base for the 4 KiB Supervisor control session ring.
     private const CtrlRingVaddr uint64 = 0x0000008001000000UL
@@ -21,13 +21,13 @@ public shared class CompositorProgram {
     private const ClientRingBase uint64 = 0x0000008001100000UL
 
     /// Per-client session active flags.
-    private var _clientActive[]uint32 = [8]uint32{}
+    private var _clientActive[]uint32 = [15]uint32{}
 
     /// Per-client channel endpoint handles.
-    private var _clientEp[]uint64 = [8]uint64{}
+    private var _clientEp[]uint64 = [15]uint64{}
 
     /// Per-client 4 KiB session ring VMO grants.
-    private var _clientRingVmo[]uint64 = [8]uint64{}
+    private var _clientRingVmo[]uint64 = [15]uint64{}
 
     /// Primary SIP entry point invoked by SipStart with the Supervisor control channel endpoint in slot 0.
     /// @param ctrlEp Packed Supervisor control channel endpoint handle.
@@ -313,7 +313,17 @@ public shared class CompositorProgram {
                 } else {
                     fl
                 }
-                status = CompositorScene.PresentDesktop(slot, winId, presentFlags, out r0, out r1, out r2, out r3)
+                status = CompositorScene.PresentDesktop(
+                    slot,
+                    winId,
+                    presentFlags,
+                    a1,
+                    a2,
+                    out r0,
+                    out r1,
+                    out r2,
+                    out r3
+                )
             } else if op == VulkanCapsuleProtocol.CompOpDestroyWindow {
                 status = CompositorScene.DestroyWindow(slot, uint32(a0 & 0xFFFFFFFFUL))
             } else if op == VulkanCapsuleProtocol.CompOpQueryStats {
@@ -321,6 +331,11 @@ public shared class CompositorProgram {
                 r1 = CompositorScene.CompositedFrames
                 r2 = CompositorScene.LastFrameHash
                 r3 = (uint64(CompositorScene.GpuReconnectCount) << 32) | uint64(CompositorScene.GpuBackendKind)
+            } else if op == VulkanCapsuleProtocol.CompOpQueryPacingStats {
+                r0 = CompositorScene.CompositedFrames
+                r1 = CompositorScene.PartialDamageFrames
+                r2 = CompositorScene.LastFrameCycles
+                r3 = CompositorScene.MaxFrameCycles
             } else if op == VulkanCapsuleProtocol.CompOpPointerInput {
                 var focusedId uint32 = 0U
                 var topZ uint32 = 0U
