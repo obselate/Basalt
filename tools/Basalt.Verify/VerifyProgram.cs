@@ -32,7 +32,7 @@ namespace Basalt.Verify
             string compExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "COMP.EXE");
             string abiFuzzExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "ABIFUZZ.EXE");
             string chaosExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "CHAOS.EXE");
-            string wave3Exe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "WAVE3A.EXE");
+            string diagExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "DIAG.EXE");
             string elfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTELF.ELF");
             string peBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTPE.EXE");
             string appElfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPELF.ELF");
@@ -68,7 +68,7 @@ namespace Basalt.Verify
 
                 XmlDocCoverageAudit.VerifyAllAssemblies(repoRoot);
                 SourceHygieneAudit.VerifyAll(repoRoot);
-                ThirdPartySourceAudit.VerifyAll(repoRoot);
+                VendoredSourceAudit.VerifyAll(repoRoot);
                 InvariantCodeAudit.VerifyAll(repoRoot);
                 PeImageAudit.VerifyPe32PlusWxAndSize(bootEfi, PeImageAudit.MaxEfiBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(supExe, PeImageAudit.MaxSipBytes);
@@ -81,7 +81,7 @@ namespace Basalt.Verify
                 PeImageAudit.VerifyPe32PlusWxAndSize(compExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(abiFuzzExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(chaosExe, PeImageAudit.MaxSipBytes);
-                PeImageAudit.VerifyPe32PlusWxAndSize(wave3Exe, PeImageAudit.MaxSipBytes);
+                PeImageAudit.VerifyPe32PlusWxAndSize(diagExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyImmutableAbiSnapshot(repoRoot);
                 PeImageAudit.VerifyPe32PlusWxAndSize(peBin, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyElf64WxAndSize(elfBin, PeImageAudit.MaxSipBytes);

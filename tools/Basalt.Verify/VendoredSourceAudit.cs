@@ -6,7 +6,7 @@ using System.Linq;
 namespace Basalt.Verify
 {
     /// <summary>Cryptographically verifies that all vendored third-party C and Rust sources remain unmodified against pinned upstream SHA-256 digests.</summary>
-    internal static class ThirdPartySourceAudit
+    internal static class VendoredSourceAudit
     {
         /// <summary>Pinned SHA-256 digest of the canonical third_party/SHA256SUMS manifest.</summary>
         private const string PinnedManifestSha256 = "dfd3b9613c4bc22a147d415257fe2c1dcad00378ba77c3c610b641ba9fa9ac47";

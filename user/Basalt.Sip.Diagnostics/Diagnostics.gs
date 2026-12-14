@@ -1,11 +1,11 @@
-package Basalt.Sip.Wave3Probe
+package Basalt.Sip.Diagnostics
 
 import Basalt.Sip.Common
 import System.Runtime.CompilerServices
 import System.Runtime.InteropServices
 
 /// Interface exercising dynamic interface dispatch resolution and polymorphic inline cache misses in Ring 3.
-public interface IWaveProbeOp {
+public interface IDispatchOperation {
     /// Evaluates an arithmetic operation over <paramref name="input"/>.
     /// @param input Unsigned 64-bit input operand.
     /// @returns Computed unsigned 64-bit result.
@@ -13,11 +13,11 @@ public interface IWaveProbeOp {
 }
 
 /// Base class verifying virtual method tables, inheritance, and runtime type checks in Ring-3 G# SIPs.
-public open class ProbeBase {
+public open class TransformBase {
     /// Per-instance bias stored on the per-SIP managed heap.
     public var Bias uint64
 
-    /// Initializes a new instance of <see cref="ProbeBase"/>.
+    /// Initializes a new instance of <see cref="TransformBase"/>.
     /// @param bias Initial per-instance bias value.
     public init(bias uint64) {
         Bias = bias
@@ -29,12 +29,12 @@ public open class ProbeBase {
     public open func Transform(value uint64) uint64 -> value + Bias
 }
 
-/// Derived class implementing <see cref="IWaveProbeOp"/> and overriding <see cref="ProbeBase.Transform"/>.
-public class ProbeAlpha : ProbeBase, IWaveProbeOp {
+/// Derived class implementing <see cref="IDispatchOperation"/> and overriding <see cref="TransformBase.Transform"/>.
+public class ScaledTransform : TransformBase, IDispatchOperation {
     /// Multiplicative factor applied by this implementation.
     public var Scale uint64
 
-    /// Initializes a new instance of <see cref="ProbeAlpha"/>.
+    /// Initializes a new instance of <see cref="ScaledTransform"/>.
     /// @param bias Per-instance bias value.
     /// @param scale Per-instance multiplier.
     public init(bias uint64, scale uint64) : base(bias) {
@@ -48,20 +48,20 @@ public class ProbeAlpha : ProbeBase, IWaveProbeOp {
 
     /// Returns a derived-only bonus value after smart-cast narrowing.
     /// @returns Bonus value computed from scale and bias.
-    public func AlphaBonus() uint64 -> Scale + Bias + 100UL
+    public func ScaledBonus() uint64 -> Scale + Bias + 100UL
 
-    /// Implements <see cref="IWaveProbeOp.Evaluate"/> via scaled addition.
+    /// Implements <see cref="IDispatchOperation.Evaluate"/> via scaled addition.
     /// @param input Unsigned 64-bit input operand.
     /// @returns Computed result.
     public func Evaluate(input uint64) uint64 -> (input * Scale) + Bias
 }
 
 /// Secondary derived class providing a distinct vtable and interface target to force polymorphic cache misses.
-public class ProbeBeta : ProbeBase, IWaveProbeOp {
+public class MaskedTransform : TransformBase, IDispatchOperation {
     /// XOR mask applied by this implementation.
     public var Mask uint64
 
-    /// Initializes a new instance of <see cref="ProbeBeta"/>.
+    /// Initializes a new instance of <see cref="MaskedTransform"/>.
     /// @param bias Per-instance bias value.
     /// @param mask Bitwise XOR mask.
     public init(bias uint64, mask uint64) : base(bias) {
@@ -73,7 +73,7 @@ public class ProbeBeta : ProbeBase, IWaveProbeOp {
     /// @returns Masked and biased value.
     public override func Transform(value uint64) uint64 -> (value ^ Mask) + Bias
 
-    /// Implements <see cref="IWaveProbeOp.Evaluate"/> via bitwise XOR and bias addition.
+    /// Implements <see cref="IDispatchOperation.Evaluate"/> via bitwise XOR and bias addition.
     /// @param input Unsigned 64-bit input operand.
     /// @returns Computed result.
     public func Evaluate(input uint64) uint64 -> (input ^ Mask) + Bias
@@ -92,7 +92,7 @@ public struct Float32Bits {
 }
 
 /// Static initializer holder verifying .cctor execution via Basalt.ZeroCore ClassConstructorRunner.
-public shared class ProbeStaticState {
+public shared class StaticChecksumState {
     /// Precomputed static checksum initialized once by the type static constructor.
     public var Checksum uint64 = ComputeSeedChecksum()
 
@@ -101,8 +101,8 @@ public shared class ProbeStaticState {
     private func ComputeSeedChecksum() uint64 -> (0xBA5A17UL * 17UL) + 33UL
 }
 
-/// Ring-3 G# Wave 3A proof SIP validating relocated execution, managed heap recycling, OOP dispatch, 24 MiB VMOs, PCI GPU discovery, and GOP framebuffer WC mapping.
-public shared class Wave3ProbeProgram {
+/// Ring-3 G# boot diagnostics SIP validating relocated execution, managed heap recycling, OOP dispatch, 24 MiB VMOs, PCI GPU discovery, and GOP framebuffer WC mapping.
+public shared class DiagnosticsProgram {
     /// Minimum relocated RIP expected when launched at 0x0000_0002_4000_0000.
     public const RelocatedBaseMin uint64 = 0x0000000240000000UL
 
@@ -121,9 +121,9 @@ public shared class Wave3ProbeProgram {
     /// Byte length of the large-VMO proof (24 MiB).
     public const LargeVmoBytes uint64 = 25165824UL
 
-    /// Returns the current instruction pointer inside WAVE3A.EXE.
+    /// Returns the current instruction pointer inside DIAG.EXE.
     /// @returns Current 64-bit RIP.
-    @DllImport("sip_abi", EntryPoint: "Wave3GetCurrentRip")
+    @DllImport("sip_abi", EntryPoint: "DiagGetCurrentRip")
     @SuppressGCTransition
     public func GetCurrentRip() uint64;
 
@@ -164,7 +164,7 @@ public shared class Wave3ProbeProgram {
         }
 
         let relocOk = GetCurrentRip() >= RelocatedBaseMin
-        let cctorOk = ProbeStaticState.Checksum == ((0xBA5A17UL * 17UL) + 33UL)
+        let cctorOk = StaticChecksumState.Checksum == ((0xBA5A17UL * 17UL) + 33UL)
         let oopOk = VerifyOopAndInterfaceDispatch()
         let arraysFloatOk = VerifyArraysAndFloats()
         let heapOk = VerifyHeapRecycling()
@@ -240,27 +240,27 @@ public shared class Wave3ProbeProgram {
         return st == 0L && outHandle != 0UL
     }
 
-    /// Dispatches <see cref="IWaveProbeOp.Evaluate"/> through a non-inlined call site to test monomorphic cache hits and polymorphic misses.
+    /// Dispatches <see cref="IDispatchOperation.Evaluate"/> through a non-inlined call site to test monomorphic cache hits and polymorphic misses.
     /// @param op Interface reference to invoke.
-    /// @param x Operand passed to <see cref="IWaveProbeOp.Evaluate"/>.
+    /// @param x Operand passed to <see cref="IDispatchOperation.Evaluate"/>.
     /// @returns Result returned by the concrete implementation.
     @MethodImpl(MethodImplOptions.NoInlining)
-    private func InvokeInterfaceOp(op IWaveProbeOp, x uint64) uint64 -> op.Evaluate(x)
+    private func InvokeInterfaceOp(op IDispatchOperation, x uint64) uint64 -> op.Evaluate(x)
 
-    /// Dispatches <see cref="ProbeBase.Transform"/> through a non-inlined virtual call site.
+    /// Dispatches <see cref="TransformBase.Transform"/> through a non-inlined virtual call site.
     /// @param target Base class reference.
-    /// @param x Operand passed to <see cref="ProbeBase.Transform"/>.
+    /// @param x Operand passed to <see cref="TransformBase.Transform"/>.
     /// @returns Result returned by the concrete virtual override.
     @MethodImpl(MethodImplOptions.NoInlining)
-    private func InvokeVirtualTransform(target ProbeBase, x uint64) uint64 -> target.Transform(x)
+    private func InvokeVirtualTransform(target TransformBase, x uint64) uint64 -> target.Transform(x)
 
-    /// Evaluates a non-inlined runtime type test and smart-cast against <see cref="ProbeAlpha"/>.
+    /// Evaluates a non-inlined runtime type test and smart-cast against <see cref="ScaledTransform"/>.
     /// @param target Candidate base class reference.
-    /// @returns <see cref="ProbeAlpha.AlphaBonus"/> when <paramref name="target"/> is a <see cref="ProbeAlpha"/>, or 0 otherwise.
+    /// @returns <see cref="ScaledTransform.ScaledBonus"/> when <paramref name="target"/> is a <see cref="ScaledTransform"/>, or 0 otherwise.
     @MethodImpl(MethodImplOptions.NoInlining)
-    private func CheckIsAlpha(target ProbeBase) uint64 {
-        if target is ProbeAlpha {
-            return target.AlphaBonus()
+    private func CheckIsAlpha(target TransformBase) uint64 {
+        if target is ScaledTransform {
+            return target.ScaledBonus()
         }
         return 0UL
     }
@@ -268,8 +268,8 @@ public shared class Wave3ProbeProgram {
     /// Verifies class inheritance, virtual overrides, smart-cast type tests, and monomorphic plus polymorphic interface dispatch.
     /// @returns True when all OOP and interface dispatch checks pass.
     private func VerifyOopAndInterfaceDispatch() bool {
-        let a = ProbeAlpha(7UL, 3UL)
-        let b = ProbeBeta(5UL, 0xFFUL)
+        let a = ScaledTransform(7UL, 3UL)
+        let b = MaskedTransform(5UL, 0xFFUL)
 
         let vA = InvokeVirtualTransform(a, 10UL)
         let vB = InvokeVirtualTransform(b, 10UL)
@@ -317,9 +317,9 @@ public shared class Wave3ProbeProgram {
             return false
         }
 
-        let refs = [2]ProbeBase{}
-        let item0 = ProbeAlpha(2UL, 4UL)
-        let item1 = ProbeBeta(1UL, 0x0FUL)
+        let refs = [2]TransformBase{}
+        let item0 = ScaledTransform(2UL, 4UL)
+        let item1 = MaskedTransform(1UL, 0x0FUL)
         refs[0] = item0
         refs[1] = item1
         let refSum = refs[0].Transform(5UL) + refs[1].Transform(5UL)
@@ -347,7 +347,7 @@ public shared class Wave3ProbeProgram {
     private func VerifyHeapRecycling() bool {
         var i uint64 = 0UL
         while i < 4096UL {
-            let obj = ProbeAlpha(i, 2UL)
+            let obj = ScaledTransform(i, 2UL)
             let buf = [16]uint64{}
             buf[0] = obj.Transform(10UL)
             buf[15] = i

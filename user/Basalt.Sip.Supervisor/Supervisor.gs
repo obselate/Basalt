@@ -26,11 +26,11 @@ public shared class SupervisorProgram {
     /// 8-byte ASCII image tag identifying ABIV1.EXE in BasaltBootInfo.
     public const ImageTagAbiV1 uint64 = 0x0000003156494241UL
 
-    /// 8-byte ASCII image tag identifying WAVE3A.EXE in BasaltBootInfo.
-    public const ImageTagWave3A uint64 = 0x0000413345564157UL
+    /// 8-byte ASCII image tag identifying DIAG.EXE in BasaltBootInfo.
+    public const ImageTagDiag uint64 = 0x0000000047414944UL
 
-    /// Explicit relocated virtual base address used to prove Ring-3 PE32+ DIR64 relocation on WAVE3A.EXE.
-    public const Wave3ARelocatedBase uint64 = 0x0000000240000000UL
+    /// Explicit relocated virtual base address used to prove Ring-3 PE32+ DIR64 relocation on DIAG.EXE.
+    public const DiagRelocatedBase uint64 = 0x0000000240000000UL
 
     /// Returns the starting Ring-3 virtual address of SupSelfTestChildStart.
     /// @returns Starting address of the raw self-test child payload.
@@ -592,11 +592,11 @@ public shared class SupervisorProgram {
 
         var gopOk uint64 = 0UL
         var gpuOk uint64 = 0UL
-        var wave3aOk uint64 = 0UL
-        if !RunWave3AProbeCheck(bootInfoVaddr, resultVaddr, out gopOk, out gpuOk, out wave3aOk) {
+        var diagOk uint64 = 0UL
+        if !RunBootDiagnostics(bootInfoVaddr, resultVaddr, out gopOk, out gpuOk, out diagOk) {
             SipAbi.WriteU64(resultVaddr + 0x40UL, gopOk)
             SipAbi.WriteU64(resultVaddr + 0x48UL, gpuOk)
-            SipAbi.WriteU64(resultVaddr + 0x60UL, wave3aOk)
+            SipAbi.WriteU64(resultVaddr + 0x60UL, diagOk)
             SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD110CUL)
             SipAbi.MemoryFence()
             return
@@ -615,10 +615,10 @@ public shared class SupervisorProgram {
         var cWin64PeOk uint64 = 0UL
         var cRustFsOk uint64 = 0UL
         var cRustFrameHash uint64 = 0UL
-        var thirdPartyCOk uint64 = 0UL
-        var thirdPartyRustOk uint64 = 0UL
-        var thirdPartyHash uint64 = 0UL
-        if !ServiceBus.BootAndVerifyWave3BStack(
+        var consoleCOk uint64 = 0UL
+        var consoleRustOk uint64 = 0UL
+        var consoleHash uint64 = 0UL
+        if !ServiceBus.BootAndVerifyServices(
             bootInfoVaddr,
             seed,
             out svcBusOk,
@@ -634,13 +634,13 @@ public shared class SupervisorProgram {
             out cWin64PeOk,
             out cRustFsOk,
             out cRustFrameHash,
-            out thirdPartyCOk,
-            out thirdPartyRustOk,
-            out thirdPartyHash
+            out consoleCOk,
+            out consoleRustOk,
+            out consoleHash
         ) {
             SipAbi.WriteU64(resultVaddr + 0x40UL, gopOk)
             SipAbi.WriteU64(resultVaddr + 0x48UL, gpuOk)
-            SipAbi.WriteU64(resultVaddr + 0x60UL, wave3aOk)
+            SipAbi.WriteU64(resultVaddr + 0x60UL, diagOk)
             SipAbi.WriteU64(resultVaddr + 0x68UL, svcBusOk)
             SipAbi.WriteU64(resultVaddr + 0x70UL, fsPersistedOk)
             SipAbi.WriteU64(resultVaddr + 0x78UL, shellPipesOk)
@@ -654,9 +654,9 @@ public shared class SupervisorProgram {
             SipAbi.WriteU64(resultVaddr + 0xB8UL, cWin64PeOk)
             SipAbi.WriteU64(resultVaddr + 0xC0UL, cRustFsOk)
             SipAbi.WriteU64(resultVaddr + 0xC8UL, cRustFrameHash)
-            SipAbi.WriteU64(resultVaddr + 0xD0UL, thirdPartyCOk)
-            SipAbi.WriteU64(resultVaddr + 0xD8UL, thirdPartyRustOk)
-            SipAbi.WriteU64(resultVaddr + 0xE0UL, thirdPartyHash)
+            SipAbi.WriteU64(resultVaddr + 0xD0UL, consoleCOk)
+            SipAbi.WriteU64(resultVaddr + 0xD8UL, consoleRustOk)
+            SipAbi.WriteU64(resultVaddr + 0xE0UL, consoleHash)
             SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD110DUL)
             SipAbi.MemoryFence()
             return
@@ -678,7 +678,7 @@ public shared class SupervisorProgram {
         SipAbi.WriteU64(resultVaddr + 0x38UL, 0UL)
         SipAbi.WriteU64(resultVaddr + 0x40UL, gopOk)
         SipAbi.WriteU64(resultVaddr + 0x48UL, gpuOk)
-        SipAbi.WriteU64(resultVaddr + 0x60UL, wave3aOk)
+        SipAbi.WriteU64(resultVaddr + 0x60UL, diagOk)
         SipAbi.WriteU64(resultVaddr + 0x68UL, svcBusOk)
         SipAbi.WriteU64(resultVaddr + 0x70UL, fsPersistedOk)
         SipAbi.WriteU64(resultVaddr + 0x78UL, shellPipesOk)
@@ -692,9 +692,9 @@ public shared class SupervisorProgram {
         SipAbi.WriteU64(resultVaddr + 0xB8UL, cWin64PeOk)
         SipAbi.WriteU64(resultVaddr + 0xC0UL, cRustFsOk)
         SipAbi.WriteU64(resultVaddr + 0xC8UL, cRustFrameHash)
-        SipAbi.WriteU64(resultVaddr + 0xD0UL, thirdPartyCOk)
-        SipAbi.WriteU64(resultVaddr + 0xD8UL, thirdPartyRustOk)
-        SipAbi.WriteU64(resultVaddr + 0xE0UL, thirdPartyHash)
+        SipAbi.WriteU64(resultVaddr + 0xD0UL, consoleCOk)
+        SipAbi.WriteU64(resultVaddr + 0xD8UL, consoleRustOk)
+        SipAbi.WriteU64(resultVaddr + 0xE0UL, consoleHash)
         SipAbi.MemoryFence()
         SipAbi.WriteU64(resultVaddr + 0x00UL, 1UL)
         SipAbi.MemoryFence()
@@ -716,54 +716,54 @@ public shared class SupervisorProgram {
         ServiceBus.ShutdownAllServices()
     }
 
-    /// Launches WAVE3A.EXE relocated at 0x0000_0002_4000_0000, transfers result, BootInfo, and GOP handles, waits for completion, and reclaims all child resources.
+    /// Launches DIAG.EXE relocated at 0x0000_0002_4000_0000, transfers result, BootInfo, and GOP handles, waits for completion, and reclaims all child resources.
     /// @param bootInfoVaddr Mapped BasaltBootInfo virtual base address.
     /// @param resultVaddr Root supervisor result telemetry VMO virtual base address.
     /// @param outGopOk Receives 1 when GOP WC framebuffer handoff and readback succeeded.
     /// @param outGpuOk Receives 1 when PCI Class 0x03 display discovery succeeded.
-    /// @param outWave3aOk Receives 1 when all Wave 3A runtime and large-VMO proofs succeeded.
-    /// @returns True when WAVE3A.EXE passed and all handles and section VMOs were reclaimed cleanly.
-    private func RunWave3AProbeCheck(
+    /// @param outDiagOk Receives 1 when all Ring-3 managed runtime and large-VMO checks succeeded.
+    /// @returns True when DIAG.EXE passed and all handles and section VMOs were reclaimed cleanly.
+    private func RunBootDiagnostics(
         bootInfoVaddr uint64,
         resultVaddr uint64,
         out outGopOk uint64,
         out outGpuOk uint64,
-        out outWave3aOk uint64
+        out outDiagOk uint64
     ) bool {
         outGopOk = 0UL
         outGpuOk = 0UL
-        outWave3aOk = 0UL
+        outDiagOk = 0UL
 
-        var waveImgVmo uint64 = 0UL
-        var waveImgBytes uint64 = 0UL
-        if !FindBootImage(bootInfoVaddr, ImageTagWave3A, out waveImgVmo, out waveImgBytes) {
-            outWave3aOk = 0xDEAD2001UL
+        var diagImgVmo uint64 = 0UL
+        var diagImgBytes uint64 = 0UL
+        if !FindBootImage(bootInfoVaddr, ImageTagDiag, out diagImgVmo, out diagImgBytes) {
+            outDiagOk = 0xDEAD2001UL
             return false
         }
 
         let bootInfoVmoHandle = SipAbi.ReadU64(bootInfoVaddr + 0x20UL)
         let gopVmoHandle = SipAbi.ReadU64(bootInfoVaddr + 0x50UL)
         let gopByteLen = SipAbi.ReadU64(bootInfoVaddr + 0x60UL)
-        let waveResBase uint64 = 0x0000008008800000UL
+        let diagResBase uint64 = 0x0000008008800000UL
         let trackedBuf = resultVaddr + 0x200UL
-        var waveResVmo uint64 = 0UL
+        var diagResVmo uint64 = 0UL
         var mapped uint64 = 0UL
-        if SipAbi.VmoCreate(4096UL, out waveResVmo) != 0L || SipAbi.VmoMap(
+        if SipAbi.VmoCreate(4096UL, out diagResVmo) != 0L || SipAbi.VmoMap(
             0UL,
-            waveResVmo,
-            waveResBase,
+            diagResVmo,
+            diagResBase,
             0UL,
             4096UL,
             SipAbi.ProtReadWrite,
             out mapped
         ) != 0L {
-            if waveResVmo != 0UL {
-                let _ = SipAbi.CapRevoke(waveResVmo, 1UL)
+            if diagResVmo != 0UL {
+                let _ = SipAbi.CapRevoke(diagResVmo, 1UL)
             }
             return false
         }
 
-        SipAbi.MemZero(waveResBase, 64UL)
+        SipAbi.MemZero(diagResBase, 64UL)
         SipAbi.MemoryFence()
 
         var trackedCount uint64 = 0UL
@@ -772,12 +772,12 @@ public shared class SupervisorProgram {
         var supBootEp uint64 = 0UL
         var bootRingVmo uint64 = 0UL
         if !Ring3PeChildLauncher.LaunchPeChildAtBase(
-            waveImgVmo,
-            waveImgBytes,
+            diagImgVmo,
+            diagImgBytes,
             0UL,
             0UL,
             0x3A000001UL,
-            Wave3ARelocatedBase,
+            DiagRelocatedBase,
             trackedBuf,
             out trackedCount,
             out childTask,
@@ -785,9 +785,9 @@ public shared class SupervisorProgram {
             out supBootEp,
             out bootRingVmo
         ) {
-            let _ = SipAbi.VmoUnmap(0UL, waveResVmo, waveResBase, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(waveResVmo, 1UL)
-            outWave3aOk = 0xDEAD2002UL
+            let _ = SipAbi.VmoUnmap(0UL, diagResVmo, diagResBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(diagResVmo, 1UL)
+            outDiagOk = 0xDEAD2002UL
             return false
         }
 
@@ -796,7 +796,7 @@ public shared class SupervisorProgram {
         var gopGrant uint64 = 0UL
         var slotTok uint64 = 0UL
         var grantsOk = SipAbi.VmoGrant(
-            waveResVmo,
+            diagResVmo,
             SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer,
             out resGrant
         ) == 0L &&
@@ -826,10 +826,10 @@ public shared class SupervisorProgram {
         }
         SipAbi.MemoryFence()
 
-        let statusWord = SipAbi.ReadU64(waveResBase + 0x00UL)
-        outGopOk = SipAbi.ReadU64(waveResBase + 0x08UL)
-        outGpuOk = SipAbi.ReadU64(waveResBase + 0x10UL)
-        outWave3aOk = if statusWord == 1UL {
+        let statusWord = SipAbi.ReadU64(diagResBase + 0x00UL)
+        outGopOk = SipAbi.ReadU64(diagResBase + 0x08UL)
+        outGpuOk = SipAbi.ReadU64(diagResBase + 0x10UL)
+        outDiagOk = if statusWord == 1UL {
             1UL
         } else if !grantsOk {
             0xDEAD2003UL
@@ -842,8 +842,8 @@ public shared class SupervisorProgram {
         let _ = SipAbi.CapRevoke(supBootEp, 0UL)
         let _ = SipAbi.CapRevoke(bootRingVmo, 1UL)
         Ring3PeChildLauncher.CleanupTrackedVmos(trackedBuf, trackedCount)
-        let _ = SipAbi.VmoUnmap(0UL, waveResVmo, waveResBase, 0UL, 4096UL)
-        let _ = SipAbi.CapRevoke(waveResVmo, 1UL)
+        let _ = SipAbi.VmoUnmap(0UL, diagResVmo, diagResBase, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(diagResVmo, 1UL)
 
         return grantsOk && statusWord == 1UL && outGopOk == 1UL && outGpuOk == 1UL
     }

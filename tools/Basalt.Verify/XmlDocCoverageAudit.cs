@@ -35,7 +35,7 @@ namespace Basalt.Verify
                 AssemblyPair(repoRoot, "user", "Basalt.Sip.AbiFuzzer"),
                 AssemblyPair(repoRoot, "user", "Basalt.Sip.ChaosInspector"),
                 AssemblyPair(repoRoot, "user", "Basalt.Sip.AbiClient"),
-                AssemblyPair(repoRoot, "user", "Basalt.Sip.Wave3Probe"),
+                AssemblyPair(repoRoot, "user", "Basalt.Sip.Diagnostics"),
                 AssemblyPair(repoRoot, "tests", "Basalt.Kernel.Tests"),
                 AssemblyPair(repoRoot, "tools", "Basalt.ImageBuilder"),
                 AssemblyPair(repoRoot, "tools", "Basalt.Verify")

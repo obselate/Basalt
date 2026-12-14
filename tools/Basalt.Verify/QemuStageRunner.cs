@@ -335,9 +335,9 @@ namespace Basalt.Verify
                 {
                     throw new InvalidOperationException("Boot mode tickless_idle expected 4 CPUs and 0 timer IRQs");
                 }
-                ulong expectedFrameHash = Wave3CFrameOracle.ComputeExpectedDesktopFrameHash();
-                ulong expectedPicoFrameHash = Wave3DFrameOracle.ComputeExpectedForeignDesktopFrameHash();
-                ulong expectedOffTheShelfHash = Wave4AFrameOracle.ComputeExpectedOffTheShelfDesktopFrameHash();
+                ulong expectedFrameHash = DesktopFrameRenderer.ComputeTwoWindowCompositorHash();
+                ulong expectedPicoFrameHash = DesktopFrameRenderer.ComputeTwoGuestDesktopHash();
+                ulong expectedThreeWinHash = DesktopFrameRenderer.ComputeThreeWindowDesktopHash();
                 TelemetryEvent handoff = TelemetryParser.RequirePass(events, "boot", "root_handoff");
                 if (handoff.GetUInt64("tsc_hz") == 0 ||
                     handoff.GetUInt64("child_ipc") != 1 ||
@@ -347,7 +347,7 @@ namespace Basalt.Verify
                     handoff.GetUInt64("live_sup_audit") != 1 ||
                     handoff.GetUInt64("gop_handoff") != 1 ||
                     handoff.GetUInt64("gpu_pci") != 1 ||
-                    handoff.GetUInt64("wave3a_runtime") != 1 ||
+                    handoff.GetUInt64("runtime_diag") != 1 ||
                     handoff.GetUInt64("svc_bus") != 1 ||
                     handoff.GetUInt64("fs_persisted") != 1 ||
                     handoff.GetUInt64("shell_pipes") != 1 ||
@@ -360,12 +360,12 @@ namespace Basalt.Verify
                     handoff.GetUInt64("c_rust_elf") != 1 ||
                     handoff.GetUInt64("c_win64_pe") != 1 ||
                     handoff.GetUInt64("c_rust_fs") != 1 ||
-                    handoff.GetUInt64("c_rust_frame_hash") != expectedOffTheShelfHash ||
-                    handoff.GetUInt64("third_party_c") != 1 ||
-                    handoff.GetUInt64("third_party_rust") != 1 ||
-                    handoff.GetUInt64("third_party_hash") != 0x1D32E76576FCFA22UL)
+                    handoff.GetUInt64("c_rust_frame_hash") != expectedThreeWinHash ||
+                    handoff.GetUInt64("console_c") != 1 ||
+                    handoff.GetUInt64("console_rust") != 1 ||
+                    handoff.GetUInt64("console_hash") != 0x1D32E76576FCFA22UL)
                 {
-                    throw new InvalidOperationException($"Boot mode root_handoff telemetry mismatch (expected frame_hash=0x{expectedFrameHash:X16} got=0x{handoff.GetUInt64("frame_hash"):X16}, expected pico_frame_hash=0x{expectedPicoFrameHash:X16} got=0x{handoff.GetUInt64("pico_frame_hash"):X16}, expected c_rust_frame_hash=0x{expectedOffTheShelfHash:X16} got=0x{handoff.GetUInt64("c_rust_frame_hash"):X16}, third_party_c={handoff.GetUInt64("third_party_c")}, third_party_rust={handoff.GetUInt64("third_party_rust")}, third_party_hash=0x{handoff.GetUInt64("third_party_hash"):X16})");
+                    throw new InvalidOperationException($"Boot mode root_handoff telemetry mismatch (expected frame_hash=0x{expectedFrameHash:X16} got=0x{handoff.GetUInt64("frame_hash"):X16}, expected pico_frame_hash=0x{expectedPicoFrameHash:X16} got=0x{handoff.GetUInt64("pico_frame_hash"):X16}, expected c_rust_frame_hash=0x{expectedThreeWinHash:X16} got=0x{handoff.GetUInt64("c_rust_frame_hash"):X16}, console_c={handoff.GetUInt64("console_c")}, console_rust={handoff.GetUInt64("console_rust")}, console_hash=0x{handoff.GetUInt64("console_hash"):X16})");
                 }
                 AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: true, expectVmosZero: true, expectLiveNonZero: false);
                 if (TelemetryParser.RequirePass(events, "boot", "ready").GetUInt64("smoke") != 1)

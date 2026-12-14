@@ -341,7 +341,7 @@ namespace Basalt.Kernel
                 Telemetry.FieldDec("live_sup_audit", handoffRes[6]);
                 Telemetry.FieldDec("gop_handoff", handoffRes[8]);
                 Telemetry.FieldDec("gpu_pci", handoffRes[9]);
-                Telemetry.FieldDec("wave3a_runtime", handoffRes[12]);
+                Telemetry.FieldDec("runtime_diag", handoffRes[12]);
                 Telemetry.FieldDec("svc_bus", handoffRes[13]);
                 Telemetry.FieldDec("fs_persisted", handoffRes[14]);
                 Telemetry.FieldDec("shell_pipes", handoffRes[15]);
@@ -355,9 +355,9 @@ namespace Basalt.Kernel
                 Telemetry.FieldDec("c_win64_pe", handoffRes[23]);
                 Telemetry.FieldDec("c_rust_fs", handoffRes[24]);
                 Telemetry.FieldHex("c_rust_frame_hash", handoffRes[25]);
-                Telemetry.FieldDec("third_party_c", handoffRes[26]);
-                Telemetry.FieldDec("third_party_rust", handoffRes[27]);
-                Telemetry.FieldHex("third_party_hash", handoffRes[28]);
+                Telemetry.FieldDec("console_c", handoffRes[26]);
+                Telemetry.FieldDec("console_rust", handoffRes[27]);
+                Telemetry.FieldHex("console_hash", handoffRes[28]);
                 Telemetry.End();
                 if (!handoffOk)
                 {

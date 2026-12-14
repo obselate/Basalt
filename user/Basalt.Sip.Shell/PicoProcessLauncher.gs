@@ -2,19 +2,13 @@ package Basalt.Sip.Shell
 
 import Basalt.Sip.Common
 
-/// Executes the Wave 3D Drawbridge foreign Library-OS verification pipeline launching concurrent multi-threaded Linux ELF64 and Windows PE32+ Vulkan apps.
-public shared class ShellPicoPipeline {
+/// Manages shared immutable PICOHOST.EXE section VMOs, BasaltFS v1 file staging, isolated Pico-process sandbox launches, and teardown.
+public shared class PicoProcessLauncher {
     /// Virtual mapping base for mapping raw PICOHOST.EXE read-only while constructing shared immutable section VMOs.
     private const RawPicoBase uint64 = 0x0000008007000000UL
 
     /// Virtual mapping base for temporarily populating shared and private PICOHOST.EXE section VMOs.
     private const SecScratchBase uint64 = 0x0000008007800000UL
-
-    /// Virtual mapping base for the Linux ELF64 sandbox 4 KiB launcher control VMO.
-    private const ElfCtrlBase uint64 = 0x0000008008000000UL
-
-    /// Virtual mapping base for the Windows PE32+ sandbox 4 KiB launcher control VMO.
-    private const PeCtrlBase uint64 = 0x0000008008010000UL
 
     /// Virtual mapping base for the temporary 4 KiB scratch VMO used when initializing pre-brokered client session rings.
     private const BrokerRingScratch uint64 = 0x0000008008020000UL
@@ -22,68 +16,11 @@ public shared class ShellPicoPipeline {
     /// Virtual mapping base for the 4 KiB shell-side UI.COMP query session ring.
     private const CompQueryRingBase uint64 = 0x0000008008030000UL
 
-    /// Virtual mapping base for the sacrificial rogue Pico-process 4 KiB fault ring.
-    private const RogueFaultRingBase uint64 = 0x0000008008040000UL
-
-    /// Virtual mapping base for the 4 KiB scratch VMO used to stage rogue code and small app config files.
+    /// Virtual mapping base for the 4 KiB scratch VMO used to stage small guest config files.
     private const SmallScratchBase uint64 = 0x0000008008050000UL
-
-    /// Virtual mapping base for read-only UEFI GOP write-combining verification mapping.
-    private const GopVerifyBase uint64 = 0x0000008008400000UL
-
-    /// Maximum UEFI GOP bytes mapped read-only for scanline verification (4 MiB).
-    private const MaxGopVerifyBytes uint64 = 4194304UL
 
     /// Maximum PE32+ sections tracked for PICOHOST.EXE shared immutable and per-sandbox writable mappings.
     public const MaxPicoSections int32 = 16
-
-    /// Inline 8-byte ASCII name for directory "bin".
-    private const DirNameBin0 uint64 = 0x00000000006E6962UL
-
-    /// Inline 8-byte ASCII name for directory "apps".
-    private const DirNameApps0 uint64 = 0x0000000073707061UL
-
-    /// Inline 8-byte ASCII name for directory "linux".
-    private const DirNameLinux0 uint64 = 0x00000078756E696CUL
-
-    /// Inline 8-byte ASCII name for directory "win64".
-    private const DirNameWin640 uint64 = 0x00000034366E6977UL
-
-    /// Inline 8-byte ASCII chunk 0 for file "appelf.elf".
-    private const FileAppElf0 uint64 = 0x652E666C65707061UL
-
-    /// Inline 8-byte ASCII chunk 1 for file "appelf.elf".
-    private const FileAppElf1 uint64 = 0x000000000000666CUL
-
-    /// Inline 8-byte ASCII chunk 0 for file "apppe.exe".
-    private const FileAppPe0 uint64 = 0x78652E6570707061UL
-
-    /// Inline 8-byte ASCII chunk 1 for file "apppe.exe".
-    private const FileAppPe1 uint64 = 0x0000000000000065UL
-
-    /// Inline 8-byte ASCII chunk 0 for file "linux.cfg".
-    private const FileLinuxCfg0 uint64 = 0x66632E78756E696CUL
-
-    /// Inline 8-byte ASCII chunk 1 for file "linux.cfg".
-    private const FileLinuxCfg1 uint64 = 0x0000000000000067UL
-
-    /// Inline 8-byte ASCII chunk 0 for file "win64.cfg".
-    private const FileWin64Cfg0 uint64 = 0x66632E34366E6977UL
-
-    /// Inline 8-byte ASCII chunk 1 for file "win64.cfg".
-    private const FileWin64Cfg1 uint64 = 0x0000000000000067UL
-
-    /// Inline 8-byte ASCII chunk 0 for Linux window title "LINUX.ELF.VK".
-    private const TitleLinux0 uint64 = 0x4C452E58554E494CUL
-
-    /// Inline 8-byte ASCII chunk 1 for Linux window title "LINUX.ELF.VK".
-    private const TitleLinux1 uint64 = 0x000000004B562E46UL
-
-    /// Inline 8-byte ASCII chunk 0 for Windows window title "WIN64.PE.VK".
-    private const TitleWin640 uint64 = 0x45502E34364E4957UL
-
-    /// Inline 8-byte ASCII chunk 1 for Windows window title "WIN64.PE.VK".
-    private const TitleWin641 uint64 = 0x00000000004B562EUL
 
     /// Shared immutable (RX/RO) PICOHOST.EXE section VMO handles mapped concurrently into every Pico-process.
     private var _sharedVmos[]uint64 = [16]uint64{}
@@ -115,363 +52,8 @@ public shared class ShellPicoPipeline {
     /// Number of writable PICOHOST.EXE sections cloned per sandbox.
     private var _privCount int32 = 0
 
-    /// Per-sandbox private writable section VMOs for the Linux ELF64 sandbox.
-    private var _elfPrivVmos[]uint64 = [16]uint64{}
-
-    /// Per-sandbox private writable section VMOs for the Windows PE32+ sandbox.
-    private var _pePrivVmos[]uint64 = [16]uint64{}
-
     /// Entry instruction pointer of PICOHOST.EXE.
     private var _picoEntryRip uint64 = 0UL
-
-    /// Runs the complete Wave 3D foreign app persistence, shared Library-OS mapping, rogue fault containment, concurrent ELF64 + PE32+ execution, and GOP parity pipeline.
-    /// @param ctx Active shell execution context.
-    /// @param tscHz Calibrated platform TSC frequency in Hz.
-    /// @param picoHostImgVmo Read-only derived VMO grant of PICOHOST.EXE.
-    /// @param picoHostImgBytes Exact valid byte length of PICOHOST.EXE.
-    /// @param appElfImgVmo Read-only derived VMO grant of APPELF.ELF.
-    /// @param appElfImgBytes Exact valid byte length of APPELF.ELF.
-    /// @param appPeImgVmo Read-only derived VMO grant of APPPE.EXE.
-    /// @param appPeImgBytes Exact valid byte length of APPPE.EXE.
-    /// @param gopRoVmo Optional read-only derived UEFI GOP VMO grant, or 0.
-    /// @param gopByteLen Total byte length of the GOP framebuffer VMO.
-    /// @param gopWidth Visible GOP horizontal resolution in pixels.
-    /// @param gopHeight Visible GOP vertical resolution in pixels.
-    /// @param gopStride GOP scanline stride in 32-bit pixels.
-    /// @param gopFormat UEFI GOP pixel format (0=RGBX, 1=BGRX).
-    /// @param outPicoElfOk Receives 1UL on pass or a diagnostic 0xDEAD5Dxx code on failure.
-    /// @param outPicoPeOk Receives 1UL when Win64 PE32+ checks pass.
-    /// @param outPicoFrameHash Receives the verified 64-bit FNV-1a foreign two-window desktop digest.
-    /// @returns True when all Wave 3D assertions succeeded.
-    public func ExecuteAndVerify(
-        ctx ShellContext,
-        tscHz uint64,
-        picoHostImgVmo uint64,
-        picoHostImgBytes uint64,
-        appElfImgVmo uint64,
-        appElfImgBytes uint64,
-        appPeImgVmo uint64,
-        appPeImgBytes uint64,
-        gopRoVmo uint64,
-        gopByteLen uint64,
-        gopWidth uint32,
-        gopHeight uint32,
-        gopStride uint32,
-        gopFormat uint32,
-        out outPicoElfOk uint64,
-        out outPicoPeOk uint64,
-        out outPicoFrameHash uint64
-    ) bool {
-        outPicoElfOk = 0UL
-        outPicoPeOk = 0UL
-        outPicoFrameHash = 0UL
-
-        if picoHostImgVmo == 0UL ||
-            appElfImgVmo == 0UL ||
-            appPeImgVmo == 0UL ||
-            picoHostImgBytes < 512UL ||
-            appElfImgBytes < 64UL ||
-            appPeImgBytes < 128UL {
-            outPicoElfOk = 0xDEAD5D01UL
-            return false
-        }
-
-        var binDirInode uint32 = 0U
-        var appsDirInode uint32 = 0U
-        var linuxDirInode uint32 = 0U
-        var winDirInode uint32 = 0U
-        if !FsMkdir(ctx, 1U, DirNameBin0, 0UL, out binDirInode) ||
-            !FsMkdir(ctx, 1U, DirNameApps0, 0UL, out appsDirInode) ||
-            !FsMkdir(ctx, appsDirInode, DirNameLinux0, 0UL, out linuxDirInode) ||
-            !FsMkdir(ctx, appsDirInode, DirNameWin640, 0UL, out winDirInode) {
-            outPicoElfOk = 0xDEAD5D02UL
-            return false
-        }
-
-        var elfInode uint32 = 0U
-        var peInode uint32 = 0U
-        if !FsWriteFromExistingVmo(
-            ctx,
-            binDirInode,
-            FileAppElf0,
-            FileAppElf1,
-            appElfImgVmo,
-            appElfImgBytes,
-            out elfInode
-        ) ||
-            !FsWriteFromExistingVmo(ctx, binDirInode, FileAppPe0, FileAppPe1, appPeImgVmo, appPeImgBytes, out peInode) {
-            outPicoElfOk = 0xDEAD5D03UL
-            return false
-        }
-
-        var linuxCfgInode uint32 = 0U
-        var winCfgInode uint32 = 0U
-        if !FsWriteConfig16(
-            ctx,
-            linuxDirInode,
-            FileLinuxCfg0,
-            FileLinuxCfg1,
-            0x5AU,
-            0xFF162032U,
-            260U,
-            180U,
-            out linuxCfgInode
-        ) ||
-            !FsWriteConfig16(
-            ctx,
-            winDirInode,
-            FileWin64Cfg0,
-            FileWin64Cfg1,
-            0xFF181826U,
-            0xFF27273FU,
-            280U,
-            184U,
-            out winCfgInode
-        ) {
-            outPicoElfOk = 0xDEAD5D04UL
-            return false
-        }
-
-        var elfFsRoVmo uint64 = 0UL
-        var peFsRoVmo uint64 = 0UL
-        var elfReadLen uint64 = 0UL
-        var peReadLen uint64 = 0UL
-        if !FsReadRoVmo(ctx, elfInode, out elfFsRoVmo, out elfReadLen) ||
-            elfReadLen != appElfImgBytes ||
-            !FsReadRoVmo(ctx, peInode, out peFsRoVmo, out peReadLen) ||
-            peReadLen != appPeImgBytes {
-            if elfFsRoVmo != 0UL {
-                let _ = SipAbi.CapRevoke(elfFsRoVmo, 1UL)
-            }
-            if peFsRoVmo != 0UL {
-                let _ = SipAbi.CapRevoke(peFsRoVmo, 1UL)
-            }
-            outPicoElfOk = 0xDEAD5D05UL
-            return false
-        }
-
-        if !VerifyRoguePicoFaultContainment() {
-            let _ = SipAbi.CapRevoke(elfFsRoVmo, 1UL)
-            let _ = SipAbi.CapRevoke(peFsRoVmo, 1UL)
-            outPicoElfOk = 0xDEAD5D06UL
-            return false
-        }
-
-        if !PrepareSharedPicoHostTemplate(picoHostImgVmo, picoHostImgBytes) {
-            let _ = SipAbi.CapRevoke(elfFsRoVmo, 1UL)
-            let _ = SipAbi.CapRevoke(peFsRoVmo, 1UL)
-            outPicoElfOk = 0xDEAD5D07UL
-            return false
-        }
-
-        var elfCtrlVmo uint64 = 0UL
-        var peCtrlVmo uint64 = 0UL
-        var mapped uint64 = 0UL
-        if SipAbi.VmoCreate(4096UL, out elfCtrlVmo) != 0L || SipAbi.VmoMap(
-            0UL,
-            elfCtrlVmo,
-            ElfCtrlBase,
-            0UL,
-            4096UL,
-            SipAbi.ProtReadWrite,
-            out mapped
-        ) != 0L ||
-            SipAbi.VmoCreate(4096UL, out peCtrlVmo) != 0L || SipAbi.VmoMap(
-            0UL,
-            peCtrlVmo,
-            PeCtrlBase,
-            0UL,
-            4096UL,
-            SipAbi.ProtReadWrite,
-            out mapped
-        ) != 0L {
-            if elfCtrlVmo != 0UL {
-                let _ = SipAbi.VmoUnmap(0UL, elfCtrlVmo, ElfCtrlBase, 0UL, 4096UL)
-                let _ = SipAbi.CapRevoke(elfCtrlVmo, 1UL)
-            }
-            if peCtrlVmo != 0UL {
-                let _ = SipAbi.VmoUnmap(0UL, peCtrlVmo, PeCtrlBase, 0UL, 4096UL)
-                let _ = SipAbi.CapRevoke(peCtrlVmo, 1UL)
-            }
-            let _ = SipAbi.CapRevoke(elfFsRoVmo, 1UL)
-            let _ = SipAbi.CapRevoke(peFsRoVmo, 1UL)
-            ReleaseSharedPicoHostTemplate(picoHostImgVmo, picoHostImgBytes)
-            outPicoElfOk = 0xDEAD5D08UL
-            return false
-        }
-
-        InitControlVmo(
-            ElfCtrlBase,
-            PicoLauncherProtocol.GuestKindLinuxElf64,
-            tscHz,
-            appElfImgBytes,
-            linuxDirInode,
-            (56UL << 32) | 36UL,
-            (180UL << 32) | 260UL,
-            1UL,
-            TitleLinux0,
-            TitleLinux1
-        )
-        InitControlVmo(
-            PeCtrlBase,
-            PicoLauncherProtocol.GuestKindWin64Pe,
-            tscHz,
-            appPeImgBytes,
-            winDirInode,
-            (148UL << 32) | 256UL,
-            (184UL << 32) | 280UL,
-            2UL,
-            TitleWin640,
-            TitleWin641
-        )
-
-        var elfTask uint64 = 0UL
-        var elfThread uint64 = 0UL
-        var elfBootEp uint64 = 0UL
-        var elfBootRing uint64 = 0UL
-        var peTask uint64 = 0UL
-        var peThread uint64 = 0UL
-        var peBootEp uint64 = 0UL
-        var peBootRing uint64 = 0UL
-
-        let elfLaunchOk = LaunchSharedPicoSandbox(
-            ctx,
-            0x3D010001UL,
-            elfCtrlVmo,
-            elfFsRoVmo,
-            _elfPrivVmos,
-            out elfTask,
-            out elfThread,
-            out elfBootEp,
-            out elfBootRing
-        )
-        let peLaunchOk = if elfLaunchOk {
-            LaunchSharedPicoSandbox(
-                ctx,
-                0x3D020001UL,
-                peCtrlVmo,
-                peFsRoVmo,
-                _pePrivVmos,
-                out peTask,
-                out peThread,
-                out peBootEp,
-                out peBootRing
-            )
-        } else {
-            false
-        }
-
-        if !elfLaunchOk || !peLaunchOk {
-            if !elfLaunchOk {
-                let _ = SipAbi.CapRevoke(elfFsRoVmo, 1UL)
-            }
-            if !peLaunchOk {
-                let _ = SipAbi.CapRevoke(peFsRoVmo, 1UL)
-            }
-            TeardownSandbox(elfTask, elfThread, elfBootEp, elfBootRing, _elfPrivVmos)
-            TeardownSandbox(peTask, peThread, peBootEp, peBootRing, _pePrivVmos)
-            let _ = SipAbi.VmoUnmap(0UL, elfCtrlVmo, ElfCtrlBase, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(elfCtrlVmo, 1UL)
-            let _ = SipAbi.VmoUnmap(0UL, peCtrlVmo, PeCtrlBase, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(peCtrlVmo, 1UL)
-            ReleaseSharedPicoHostTemplate(picoHostImgVmo, picoHostImgBytes)
-            outPicoElfOk = 0xDEAD5D09UL
-            return false
-        }
-
-        let elfReady = WaitForControlStatus(ElfCtrlBase, elfBootEp, elfThread)
-        let peReady = WaitForControlStatus(PeCtrlBase, peBootEp, peThread)
-
-        var errCode uint64 = 0UL
-        var compFrameHash uint64 = 0UL
-        if !elfReady {
-            errCode = SipAbi.ReadU64(ElfCtrlBase + PicoLauncherProtocol.OffStatus)
-            if errCode == 0UL {
-                errCode = 0xDEAD5D10UL
-            }
-        } else if !peReady {
-            errCode = SipAbi.ReadU64(PeCtrlBase + PicoLauncherProtocol.OffStatus)
-            if errCode == 0UL {
-                errCode = 0xDEAD5D11UL
-            }
-        } else {
-            let elfDigLo = SipAbi.ReadU64(ElfCtrlBase + PicoLauncherProtocol.OffDigestLo)
-            let elfDigHi = SipAbi.ReadU64(ElfCtrlBase + PicoLauncherProtocol.OffDigestHi)
-            let elfThreads = SipAbi.ReadU64(ElfCtrlBase + PicoLauncherProtocol.OffSpawnedThreads)
-            let elfFrames = SipAbi.ReadU64(ElfCtrlBase + PicoLauncherProtocol.OffPresentedFrames)
-            let elfDenials = SipAbi.ReadU64(ElfCtrlBase + PicoLauncherProtocol.OffTraversalDenied)
-            let elfTraps = SipAbi.ReadU64(ElfCtrlBase + PicoLauncherProtocol.OffReflectedSyscalls)
-
-            let peDigLo = SipAbi.ReadU64(PeCtrlBase + PicoLauncherProtocol.OffDigestLo)
-            let peDigHi = SipAbi.ReadU64(PeCtrlBase + PicoLauncherProtocol.OffDigestHi)
-            let peThreads = SipAbi.ReadU64(PeCtrlBase + PicoLauncherProtocol.OffSpawnedThreads)
-            let peFrames = SipAbi.ReadU64(PeCtrlBase + PicoLauncherProtocol.OffPresentedFrames)
-            let peDenials = SipAbi.ReadU64(PeCtrlBase + PicoLauncherProtocol.OffTraversalDenied)
-            let peTraps = SipAbi.ReadU64(PeCtrlBase + PicoLauncherProtocol.OffReflectedSyscalls)
-
-            if elfDigLo != PicoLauncherProtocol.TagLinuxVk ||
-                elfDigHi != 0x5AUL ||
-                elfThreads < 1UL ||
-                elfFrames < 1UL ||
-                elfDenials < 1UL ||
-                elfTraps < 15UL {
-                errCode = 0xDEAD5D12UL
-            } else if peDigLo != PicoLauncherProtocol.TagWin64Vk ||
-                peDigHi != 0x57UL ||
-                peThreads < 1UL ||
-                peFrames < 1UL ||
-                peDenials < 1UL ||
-                peTraps < 1UL {
-                errCode = 0xDEAD5D13UL
-            } else if !QueryCompositorForeignFrame(ctx, 2UL, out compFrameHash) {
-                errCode = 0xDEAD5D14UL
-            } else if !VerifyForeignGopReadback(gopRoVmo, gopByteLen, gopWidth, gopHeight, gopStride, gopFormat) {
-                errCode = 0xDEAD5D15UL
-            }
-        }
-
-        SipAbi.WriteU64(ElfCtrlBase + PicoLauncherProtocol.OffQuitGate, 1UL)
-        SipAbi.WriteU64(PeCtrlBase + PicoLauncherProtocol.OffQuitGate, 1UL)
-        SipAbi.MemoryFence()
-        let _ = SipAbi.RingSignal(elfBootEp)
-        let _ = SipAbi.RingSignal(peBootEp)
-
-        var wIdx uint64 = 0UL
-        let _ = SipAbi.WaitSetWait(0UL, elfThread, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
-        let _ = SipAbi.WaitSetWait(0UL, peThread, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
-        SipAbi.MemoryFence()
-
-        let elfFinalSt = SipAbi.ReadU64(ElfCtrlBase + PicoLauncherProtocol.OffStatus)
-        let elfExit = SipAbi.ReadU64(ElfCtrlBase + PicoLauncherProtocol.OffGuestExitCode)
-        let peFinalSt = SipAbi.ReadU64(PeCtrlBase + PicoLauncherProtocol.OffStatus)
-        let peExit = SipAbi.ReadU64(PeCtrlBase + PicoLauncherProtocol.OffGuestExitCode)
-
-        TeardownSandbox(elfTask, elfThread, elfBootEp, elfBootRing, _elfPrivVmos)
-        TeardownSandbox(peTask, peThread, peBootEp, peBootRing, _pePrivVmos)
-        let _ = SipAbi.VmoUnmap(0UL, elfCtrlVmo, ElfCtrlBase, 0UL, 4096UL)
-        let _ = SipAbi.CapRevoke(elfCtrlVmo, 1UL)
-        let _ = SipAbi.VmoUnmap(0UL, peCtrlVmo, PeCtrlBase, 0UL, 4096UL)
-        let _ = SipAbi.CapRevoke(peCtrlVmo, 1UL)
-        ReleaseSharedPicoHostTemplate(picoHostImgVmo, picoHostImgBytes)
-
-        if errCode != 0UL {
-            outPicoElfOk = errCode
-            return false
-        }
-        if elfFinalSt != 2UL || elfExit != 0UL {
-            outPicoElfOk = 0xDEAD5D16UL
-            return false
-        }
-        if peFinalSt != 2UL || peExit != 0UL {
-            outPicoElfOk = 0xDEAD5D17UL
-            return false
-        }
-
-        outPicoElfOk = 1UL
-        outPicoPeOk = 1UL
-        outPicoFrameHash = compFrameHash
-        return true
-    }
 
     /// Creates one BasaltFS v1 directory under <paramref name="parentInode"/> and returns its allocated inode ID.
     /// @param ctx Active shell execution context.
@@ -658,96 +240,6 @@ public shared class ShellPicoPipeline {
         return true
     }
 
-    /// Launches a sacrificial rogue Pico-process executing ud2 and verifies structured FaultRecord delivery and zero-leak cleanup.
-    /// @returns True when the #UD fault was delivered with matching correlation tag and all resources were reclaimed.
-    private func VerifyRoguePicoFaultContainment() bool {
-        var faultRingVmo uint64 = 0UL
-        var faultRecvEp uint64 = 0UL
-        var faultSendEp uint64 = 0UL
-        var codeVmo uint64 = 0UL
-        var mapped uint64 = 0UL
-        if SipAbi.VmoCreate(4096UL, out faultRingVmo) != 0L || SipAbi.VmoMap(
-            0UL,
-            faultRingVmo,
-            RogueFaultRingBase,
-            0UL,
-            4096UL,
-            SipAbi.ProtReadWrite,
-            out mapped
-        ) != 0L ||
-            SipAbi.ChannelCreate(faultRingVmo, 16UL, out faultRecvEp, out faultSendEp) != 0L || SipAbi.VmoCreate(
-            4096UL,
-            out codeVmo
-        ) != 0L ||
-            SipAbi.VmoMap(0UL, codeVmo, SmallScratchBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L {
-            if faultRecvEp != 0UL {
-                let _ = SipAbi.CapRevoke(faultRecvEp, 0UL)
-            }
-            if faultSendEp != 0UL {
-                let _ = SipAbi.CapRevoke(faultSendEp, 0UL)
-            }
-            if faultRingVmo != 0UL {
-                let _ = SipAbi.VmoUnmap(0UL, faultRingVmo, RogueFaultRingBase, 0UL, 4096UL)
-                let _ = SipAbi.CapRevoke(faultRingVmo, 1UL)
-            }
-            if codeVmo != 0UL {
-                let _ = SipAbi.VmoUnmap(0UL, codeVmo, SmallScratchBase, 0UL, 4096UL)
-                let _ = SipAbi.CapRevoke(codeVmo, 1UL)
-            }
-            return false
-        }
-
-        SipAbi.MemZero(RogueFaultRingBase, 4096UL)
-        SipAbi.WriteU8(SmallScratchBase + 0UL, 0x0F)
-        SipAbi.WriteU8(SmallScratchBase + 1UL, 0x0B)
-        SipAbi.MemoryFence()
-        let _ = SipAbi.VmoUnmap(0UL, codeVmo, SmallScratchBase, 0UL, 4096UL)
-
-        let rogueTag uint64 = 0x3DF00001UL
-        var rogueTask uint64 = 0UL
-        var rogueThread uint64 = 0UL
-        var dummyLocal uint64 = 0UL
-        let flags = SipAbi.TaskFlagPicoProcess | SipAbi.TaskFlagFaultTag
-        var ok bool = SipAbi.TaskCreateWithBootstrap(
-            flags,
-            faultRecvEp,
-            0UL,
-            rogueTag,
-            out rogueTask,
-            out dummyLocal
-        ) == 0L
-        if ok {
-            ok = SipAbi.VmoMap(rogueTask, codeVmo, 0x400000UL, 0UL, 4096UL, SipAbi.ProtReadExec, out mapped) == 0L
-        }
-        if ok {
-            ok = SipAbi.ThreadSpawn(rogueTask, 0x400000UL, 0UL, 0UL, out rogueThread) == 0L
-        }
-        if ok {
-            var wIdx uint64 = 0UL
-            ok = SipAbi.WaitSetWait(0UL, faultRecvEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx) == 0L
-            let _ = SipAbi.WaitSetWait(0UL, rogueThread, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
-            SipAbi.MemoryFence()
-            let head = SipAbi.ReadU32(RogueFaultRingBase + 0x00UL)
-            let slot = RogueFaultRingBase + 0x40UL
-            let fTask = SipAbi.ReadU64(slot + 0x00UL)
-            let fVec = uint64(SipAbi.ReadU32(slot + 0x08UL))
-            ok = ok && head >= 1U && fTask == rogueTag && fVec == 6UL
-        }
-
-        if rogueThread != 0UL {
-            let _ = SipAbi.CapRevoke(rogueThread, 0UL)
-        }
-        if rogueTask != 0UL {
-            let _ = SipAbi.CapRevoke(rogueTask, 0UL)
-        }
-        let _ = SipAbi.CapRevoke(codeVmo, 1UL)
-        let _ = SipAbi.CapRevoke(faultSendEp, 0UL)
-        let _ = SipAbi.CapRevoke(faultRecvEp, 0UL)
-        let _ = SipAbi.VmoUnmap(0UL, faultRingVmo, RogueFaultRingBase, 0UL, 4096UL)
-        let _ = SipAbi.CapRevoke(faultRingVmo, 1UL)
-        return ok
-    }
-
     /// Parses PICOHOST.EXE once and creates ONE shared immutable set of RX/RO section VMOs reused across all concurrent Pico-processes.
     /// @param picoHostImgVmo Read-only derived VMO grant of PICOHOST.EXE.
     /// @param picoHostImgBytes Exact valid byte length of PICOHOST.EXE.
@@ -759,8 +251,6 @@ public shared class ShellPicoPipeline {
         var i int32 = 0
         while i < MaxPicoSections {
             _sharedVmos[i] = 0UL
-            _elfPrivVmos[i] = 0UL
-            _pePrivVmos[i] = 0UL
             i = i + 1
         }
 
@@ -885,7 +375,7 @@ public shared class ShellPicoPipeline {
         }
     }
 
-    /// Populates a 4 KiB Wave 3D launcher control VMO with guest personality, window geometry, and magic signature.
+    /// Populates a 4 KiB launcher control VMO with guest personality, window geometry, and magic signature.
     /// @param ctrlBase Mapped writable virtual base address of the control VMO.
     /// @param guestKind Guest personality selector (1=Linux ELF64, 2=Win64 PE32+).
     /// @param tscHz Platform calibrated TSC frequency in Hz.
@@ -1177,7 +667,7 @@ public shared class ShellPicoPipeline {
         return false
     }
 
-    /// Waits ticklessly until a CLI Pico-process exits and verifies clean lifecycle status 2 and exit code 0.
+    /// Waits ticklessly until a console Pico-process exits and verifies clean lifecycle status 2 and exit code 0.
     /// @param ctrlBase Mapped virtual base of the sandbox control VMO.
     /// @param childThread Sandbox main thread capability handle.
     /// @returns True when the guest exited with status 2 and GuestExitCode == 0.
@@ -1193,10 +683,10 @@ public shared class ShellPicoPipeline {
         return st == 2UL && exitCode == 0UL
     }
 
-    /// Connects briefly to UI.COMP while foreign windows are active and verifies activeWindowCount == <paramref name="expectedWindows"/> and non-zero frame digest.
+    /// Connects briefly to UI.COMP while guest windows are active and verifies activeWindowCount == <paramref name="expectedWindows"/> and non-zero frame digest.
     /// @param ctx Active shell execution context.
     /// @param expectedWindows Expected live compositor window count.
-    /// @param outFrameHash Receives CompositorScene.LastFrameHash for the live foreign desktop.
+    /// @param outFrameHash Receives CompositorScene.LastFrameHash for the live desktop.
     /// @returns True when UI.COMP reported the expected active windows and a valid non-zero frame hash.
     public func QueryCompositorForeignFrame(ctx ShellContext, expectedWindows uint64, out outFrameHash uint64) bool {
         outFrameHash = 0UL
@@ -1242,66 +732,6 @@ public shared class ShellPicoPipeline {
         }
         outFrameHash = r2
         return true
-    }
-
-    /// Verifies direct read-only UEFI GOP WC pixel parity across the top bar, background, Linux XOR tile, and Z-occluding Win64 banner.
-    /// @param gopRoVmo Read-only derived GOP VMO grant handle.
-    /// @param gopByteLen Total byte length of the GOP VMO.
-    /// @param gopWidth Visible GOP horizontal resolution.
-    /// @param gopHeight Visible GOP vertical resolution.
-    /// @param gopStride GOP scanline stride in 32-bit pixels.
-    /// @param gopFormat UEFI GOP pixel format (0=RGBX, 1=BGRX).
-    /// @returns True when all four sampled GOP pixels match expected Wave 3D colors.
-    private func VerifyForeignGopReadback(
-        gopRoVmo uint64,
-        gopByteLen uint64,
-        gopWidth uint32,
-        gopHeight uint32,
-        gopStride uint32,
-        gopFormat uint32
-    ) bool {
-        if gopRoVmo == 0UL || gopByteLen < 4096UL || gopWidth < 320U || gopHeight < 220U || gopStride < gopWidth {
-            return false
-        }
-        let mapLen = if gopByteLen > MaxGopVerifyBytes {
-            MaxGopVerifyBytes
-        } else {
-            gopByteLen
-        }
-        var mapped uint64 = 0UL
-        if SipAbi.VmoMap(0UL, gopRoVmo, GopVerifyBase, 0UL, mapLen, SipAbi.ProtRead, out mapped) != 0L {
-            return false
-        }
-        SipAbi.MemoryFence()
-
-        let pxTopBar = ReadGopPixelRgb24(8U, 8U, gopStride, gopFormat)
-        let pxBg = ReadGopPixelRgb24(8U, 40U, gopStride, gopFormat)
-        let pxLinuxXor = ReadGopPixelRgb24(60U, 80U, gopStride, gopFormat)
-        let pxWin64Banner = ReadGopPixelRgb24(276U, 168U, gopStride, gopFormat)
-
-        let _ = SipAbi.VmoUnmap(0UL, gopRoVmo, GopVerifyBase, 0UL, mapLen)
-        return pxTopBar == 0x001E293BU &&
-            pxBg == 0x00141A24U &&
-            pxLinuxXor == 0x005A0EC2U &&
-            pxWin64Banner == 0x0027273FU
-    }
-
-    /// Reads one pixel from the mapped GOP framebuffer and normalizes its 24-bit RGB channels into 0x00RRGGBB format.
-    /// @param x Pixel X coordinate.
-    /// @param y Pixel Y coordinate.
-    /// @param gopStride Scanline stride in 32-bit pixels.
-    /// @param gopFormat UEFI GOP pixel format (0=RGBX, 1=BGRX).
-    /// @returns Normalized 24-bit 0x00RRGGBB color value.
-    private func ReadGopPixelRgb24(x uint32, y uint32, gopStride uint32, gopFormat uint32) uint32 {
-        let off = ((uint64(y) * uint64(gopStride)) + uint64(x)) * 4UL
-        let raw = SipAbi.ReadU32(GopVerifyBase + off)
-        if gopFormat == 1U {
-            return raw & 0x00FFFFFFU
-        }
-        let r = raw & 0xFFU
-        let g = (raw >> 8) & 0xFFU
-        let b = (raw >> 16) & 0xFFU
-        return (r << 16) | (g << 8) | b
     }
 
     /// Revokes an optional (endpoint, ringVmo) pair if non-zero during error cleanup.

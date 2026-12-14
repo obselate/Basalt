@@ -2,8 +2,8 @@ package Basalt.Sip.Shell
 
 import Basalt.Sip.Common
 
-/// Executes the Wave 4A off-the-shelf C and Rust concurrent three-window desktop and writable NVMe persistence verification pipeline.
-public shared class ShellOffTheShelfPipeline {
+/// Runs concurrent C and Rust windowed desktop applications across shared PICOHOST.EXE sandboxes and verifies cold NVMe persistence.
+public shared class WindowedAppRunner {
     /// Virtual mapping base for the Rust std sandbox 4 KiB launcher control VMO.
     private const RustCtrlBase uint64 = 0x0000008008100000UL
 
@@ -212,7 +212,7 @@ public shared class ShellOffTheShelfPipeline {
         }
 
         var i int32 = 0
-        while i < ShellPicoPipeline.MaxPicoSections {
+        while i < PicoProcessLauncher.MaxPicoSections {
             _rustPrivVmos[i] = 0UL
             _cElfPrivVmos[i] = 0UL
             _cWinPrivVmos[i] = 0UL
@@ -224,21 +224,21 @@ public shared class ShellOffTheShelfPipeline {
         var rustDir uint32 = 0U
         var linuxCDir uint32 = 0U
         var winCDir uint32 = 0U
-        if !ShellPicoPipeline.FsMkdir(ctx, 1U, DirBin4, 0UL, out binDir) || !ShellPicoPipeline.FsMkdir(
+        if !PicoProcessLauncher.FsMkdir(ctx, 1U, DirBin4, 0UL, out binDir) || !PicoProcessLauncher.FsMkdir(
             ctx,
             1U,
             DirApps4,
             0UL,
             out appsDir
         ) ||
-            !ShellPicoPipeline.FsMkdir(ctx, appsDir, DirRust, 0UL, out rustDir) || !ShellPicoPipeline.FsMkdir(
+            !PicoProcessLauncher.FsMkdir(ctx, appsDir, DirRust, 0UL, out rustDir) || !PicoProcessLauncher.FsMkdir(
             ctx,
             appsDir,
             DirLinuxC,
             0UL,
             out linuxCDir
         ) ||
-            !ShellPicoPipeline.FsMkdir(ctx, appsDir, DirWinC, 0UL, out winCDir) {
+            !PicoProcessLauncher.FsMkdir(ctx, appsDir, DirWinC, 0UL, out winCDir) {
             outCRustElfOk = 0xDEAD6A02UL
             return false
         }
@@ -247,7 +247,7 @@ public shared class ShellOffTheShelfPipeline {
         var cElfBinIno uint32 = 0U
         var cWinBinIno uint32 = 0U
         var sceneDllIno uint32 = 0U
-        if !ShellPicoPipeline.FsWriteFromExistingVmo(
+        if !PicoProcessLauncher.FsWriteFromExistingVmo(
             ctx,
             binDir,
             FileAppRust0,
@@ -256,7 +256,7 @@ public shared class ShellOffTheShelfPipeline {
             appRustImgBytes,
             out rustBinIno
         ) ||
-            !ShellPicoPipeline
+            !PicoProcessLauncher
             .FsWriteFromExistingVmo(
             ctx,
             binDir,
@@ -266,7 +266,7 @@ public shared class ShellOffTheShelfPipeline {
             appCElfImgBytes,
             out cElfBinIno
         ) ||
-            !ShellPicoPipeline
+            !PicoProcessLauncher
             .FsWriteFromExistingVmo(
             ctx,
             binDir,
@@ -276,7 +276,7 @@ public shared class ShellOffTheShelfPipeline {
             appCWinImgBytes,
             out cWinBinIno
         ) ||
-            !ShellPicoPipeline
+            !PicoProcessLauncher
             .FsWriteFromExistingVmo(
             ctx,
             winCDir,
@@ -291,7 +291,7 @@ public shared class ShellOffTheShelfPipeline {
         }
 
         var cfgIno uint32 = 0U
-        if !ShellPicoPipeline.FsWriteConfig16(
+        if !PicoProcessLauncher.FsWriteConfig16(
             ctx,
             rustDir,
             FileRustCfg0,
@@ -302,7 +302,7 @@ public shared class ShellOffTheShelfPipeline {
             160U,
             out cfgIno
         ) ||
-            !ShellPicoPipeline.FsWriteConfig16(
+            !PicoProcessLauncher.FsWriteConfig16(
             ctx,
             linuxCDir,
             FileLinuxCCfg0,
@@ -313,7 +313,7 @@ public shared class ShellOffTheShelfPipeline {
             164U,
             out cfgIno
         ) ||
-            !ShellPicoPipeline
+            !PicoProcessLauncher
             .FsWriteConfig16(ctx, winCDir, FileWinCCfg0, 0UL, 0xFF17242AU, 0xFF233B45U, 208U, 168U, out cfgIno) {
             outCRustElfOk = 0xDEAD6A04UL
             return false
@@ -325,11 +325,11 @@ public shared class ShellOffTheShelfPipeline {
         var rustReadLen uint64 = 0UL
         var cElfReadLen uint64 = 0UL
         var cWinReadLen uint64 = 0UL
-        if !ShellPicoPipeline.FsReadRoVmo(ctx, rustBinIno, out rustFsVmo, out rustReadLen) ||
+        if !PicoProcessLauncher.FsReadRoVmo(ctx, rustBinIno, out rustFsVmo, out rustReadLen) ||
             rustReadLen != appRustImgBytes ||
-            !ShellPicoPipeline.FsReadRoVmo(ctx, cElfBinIno, out cElfFsVmo, out cElfReadLen) ||
+            !PicoProcessLauncher.FsReadRoVmo(ctx, cElfBinIno, out cElfFsVmo, out cElfReadLen) ||
             cElfReadLen != appCElfImgBytes ||
-            !ShellPicoPipeline.FsReadRoVmo(ctx, cWinBinIno, out cWinFsVmo, out cWinReadLen) ||
+            !PicoProcessLauncher.FsReadRoVmo(ctx, cWinBinIno, out cWinFsVmo, out cWinReadLen) ||
             cWinReadLen != appCWinImgBytes {
             RevokeOptionalVmo(rustFsVmo)
             RevokeOptionalVmo(cElfFsVmo)
@@ -338,7 +338,7 @@ public shared class ShellOffTheShelfPipeline {
             return false
         }
 
-        if !ShellPicoPipeline.PrepareSharedPicoHostTemplate(picoHostImgVmo, picoHostImgBytes) {
+        if !PicoProcessLauncher.PrepareSharedPicoHostTemplate(picoHostImgVmo, picoHostImgBytes) {
             RevokeOptionalVmo(rustFsVmo)
             RevokeOptionalVmo(cElfFsVmo)
             RevokeOptionalVmo(cWinFsVmo)
@@ -358,12 +358,12 @@ public shared class ShellOffTheShelfPipeline {
             RevokeOptionalVmo(rustFsVmo)
             RevokeOptionalVmo(cElfFsVmo)
             RevokeOptionalVmo(cWinFsVmo)
-            ShellPicoPipeline.ReleaseSharedPicoHostTemplate(picoHostImgVmo, picoHostImgBytes)
+            PicoProcessLauncher.ReleaseSharedPicoHostTemplate(picoHostImgVmo, picoHostImgBytes)
             outCRustElfOk = 0xDEAD6A07UL
             return false
         }
 
-        ShellPicoPipeline.InitControlVmo(
+        PicoProcessLauncher.InitControlVmo(
             RustCtrlBase,
             PicoLauncherProtocol.GuestKindLinuxElf64,
             tscHz,
@@ -375,7 +375,7 @@ public shared class ShellOffTheShelfPipeline {
             TitleRust0,
             TitleRust1
         )
-        ShellPicoPipeline.InitControlVmo(
+        PicoProcessLauncher.InitControlVmo(
             CElfCtrlBase,
             PicoLauncherProtocol.GuestKindLinuxElf64,
             tscHz,
@@ -387,7 +387,7 @@ public shared class ShellOffTheShelfPipeline {
             TitleCElf0,
             TitleCElf1
         )
-        ShellPicoPipeline.InitControlVmo(
+        PicoProcessLauncher.InitControlVmo(
             CWinCtrlBase,
             PicoLauncherProtocol.GuestKindWin64Pe,
             tscHz,
@@ -413,7 +413,7 @@ public shared class ShellOffTheShelfPipeline {
         var cWinBootEp uint64 = 0UL
         var cWinBootRing uint64 = 0UL
 
-        let rustLaunchOk = ShellPicoPipeline.LaunchSharedPicoSandbox(
+        let rustLaunchOk = PicoProcessLauncher.LaunchSharedPicoSandbox(
             ctx,
             0x4A010001UL,
             rustCtrlVmo,
@@ -425,7 +425,7 @@ public shared class ShellOffTheShelfPipeline {
             out rustBootRing
         )
         let cElfLaunchOk = if rustLaunchOk {
-            ShellPicoPipeline.LaunchSharedPicoSandbox(
+            PicoProcessLauncher.LaunchSharedPicoSandbox(
                 ctx,
                 0x4A020001UL,
                 cElfCtrlVmo,
@@ -440,7 +440,7 @@ public shared class ShellOffTheShelfPipeline {
             false
         }
         let cWinLaunchOk = if cElfLaunchOk {
-            ShellPicoPipeline.LaunchSharedPicoSandbox(
+            PicoProcessLauncher.LaunchSharedPicoSandbox(
                 ctx,
                 0x4A030001UL,
                 cWinCtrlVmo,
@@ -465,20 +465,20 @@ public shared class ShellOffTheShelfPipeline {
             if !cWinLaunchOk {
                 RevokeOptionalVmo(cWinFsVmo)
             }
-            ShellPicoPipeline.TeardownSandbox(rustTask, rustThread, rustBootEp, rustBootRing, _rustPrivVmos)
-            ShellPicoPipeline.TeardownSandbox(cElfTask, cElfThread, cElfBootEp, cElfBootRing, _cElfPrivVmos)
-            ShellPicoPipeline.TeardownSandbox(cWinTask, cWinThread, cWinBootEp, cWinBootRing, _cWinPrivVmos)
+            PicoProcessLauncher.TeardownSandbox(rustTask, rustThread, rustBootEp, rustBootRing, _rustPrivVmos)
+            PicoProcessLauncher.TeardownSandbox(cElfTask, cElfThread, cElfBootEp, cElfBootRing, _cElfPrivVmos)
+            PicoProcessLauncher.TeardownSandbox(cWinTask, cWinThread, cWinBootEp, cWinBootRing, _cWinPrivVmos)
             UnmapAndRevokeCtrlVmo(rustCtrlVmo, RustCtrlBase)
             UnmapAndRevokeCtrlVmo(cElfCtrlVmo, CElfCtrlBase)
             UnmapAndRevokeCtrlVmo(cWinCtrlVmo, CWinCtrlBase)
-            ShellPicoPipeline.ReleaseSharedPicoHostTemplate(picoHostImgVmo, picoHostImgBytes)
+            PicoProcessLauncher.ReleaseSharedPicoHostTemplate(picoHostImgVmo, picoHostImgBytes)
             outCRustElfOk = 0xDEAD6A08UL
             return false
         }
 
-        let rustReady = ShellPicoPipeline.WaitForControlStatus(RustCtrlBase, rustBootEp, rustThread)
-        let cElfReady = ShellPicoPipeline.WaitForControlStatus(CElfCtrlBase, cElfBootEp, cElfThread)
-        let cWinReady = ShellPicoPipeline.WaitForControlStatus(CWinCtrlBase, cWinBootEp, cWinThread)
+        let rustReady = PicoProcessLauncher.WaitForControlStatus(RustCtrlBase, rustBootEp, rustThread)
+        let cElfReady = PicoProcessLauncher.WaitForControlStatus(CElfCtrlBase, cElfBootEp, cElfThread)
+        let cWinReady = PicoProcessLauncher.WaitForControlStatus(CWinCtrlBase, cWinBootEp, cWinThread)
 
         var errCode uint64 = 0UL
         var compFrameHash uint64 = 0UL
@@ -495,7 +495,7 @@ public shared class ShellOffTheShelfPipeline {
                 errCode = 0xDEAD6A22UL
             } else if !VerifySandboxMetrics(CWinCtrlBase, PicoLauncherProtocol.TagWin64C, ExpectedCWinDigest) {
                 errCode = 0xDEAD6A32UL
-            } else if !ShellPicoPipeline.QueryCompositorForeignFrame(ctx, 3UL, out compFrameHash) {
+            } else if !PicoProcessLauncher.QueryCompositorForeignFrame(ctx, 3UL, out compFrameHash) {
                 errCode = 0xDEAD6A40UL
             } else if !VerifyThreeWindowGopReadback(gopRoVmo, gopByteLen, gopWidth, gopHeight, gopStride, gopFormat) {
                 errCode = 0xDEAD6A41UL
@@ -526,13 +526,13 @@ public shared class ShellOffTheShelfPipeline {
         let cWinFinalSt = SipAbi.ReadU64(CWinCtrlBase + PicoLauncherProtocol.OffStatus)
         let cWinExit = SipAbi.ReadU64(CWinCtrlBase + PicoLauncherProtocol.OffGuestExitCode)
 
-        ShellPicoPipeline.TeardownSandbox(rustTask, rustThread, rustBootEp, rustBootRing, _rustPrivVmos)
-        ShellPicoPipeline.TeardownSandbox(cElfTask, cElfThread, cElfBootEp, cElfBootRing, _cElfPrivVmos)
-        ShellPicoPipeline.TeardownSandbox(cWinTask, cWinThread, cWinBootEp, cWinBootRing, _cWinPrivVmos)
+        PicoProcessLauncher.TeardownSandbox(rustTask, rustThread, rustBootEp, rustBootRing, _rustPrivVmos)
+        PicoProcessLauncher.TeardownSandbox(cElfTask, cElfThread, cElfBootEp, cElfBootRing, _cElfPrivVmos)
+        PicoProcessLauncher.TeardownSandbox(cWinTask, cWinThread, cWinBootEp, cWinBootRing, _cWinPrivVmos)
         UnmapAndRevokeCtrlVmo(rustCtrlVmo, RustCtrlBase)
         UnmapAndRevokeCtrlVmo(cElfCtrlVmo, CElfCtrlBase)
         UnmapAndRevokeCtrlVmo(cWinCtrlVmo, CWinCtrlBase)
-        ShellPicoPipeline.ReleaseSharedPicoHostTemplate(picoHostImgVmo, picoHostImgBytes)
+        PicoProcessLauncher.ReleaseSharedPicoHostTemplate(picoHostImgVmo, picoHostImgBytes)
 
         if errCode != 0UL {
             outCRustElfOk = if !rustReady {

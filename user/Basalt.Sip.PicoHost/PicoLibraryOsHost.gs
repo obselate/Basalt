@@ -14,7 +14,7 @@ public shared class PicoLibraryOsHost {
     private const MaxGuestImageBytes uint64 = 4194304UL
 
     /// True while a Wave 3D/4A bootstrap Pico-process session is active.
-    public var IsWave3DActive bool = false
+    public var IsLibraryOsActive bool = false
 
     /// Calibrated platform TSC frequency in Hz supplied by the launcher control VMO.
     public var PlatformTscHz uint64 = 1000000000UL
@@ -43,7 +43,7 @@ public shared class PicoLibraryOsHost {
     /// Runs a full Drawbridge foreign application sandbox bootstrapped via <paramref name="bootEp"/>.
     /// @param bootEp Child-local bootstrap channel endpoint moved into slot 0 at TaskCreate.
     public func RunFromBootstrap(bootEp uint64) void {
-        IsWave3DActive = true
+        IsLibraryOsActive = true
         _bootEp = bootEp
         _ctrlVmo = 0UL
         _rawGuestVmo = 0UL
@@ -230,9 +230,9 @@ public shared class PicoLibraryOsHost {
     /// @returns Zero to resume guest execution, or 1 to unwind cleanly out of the calling guest thread.
     public func HandleTrappedSyscall(tfAddr uint64, sysno uint64) uint64 {
         if _guestKind == PicoLauncherProtocol.GuestKindLinuxElf64 {
-            return HandleLinuxWave3DSyscall(tfAddr, sysno)
+            return HandleLinuxSyscall(tfAddr, sysno)
         }
-        return HandleWindowsWave3DSyscall(tfAddr, sysno)
+        return HandleWindowsSyscall(tfAddr, sysno)
     }
 
     /// Records guest stdout completion digest words and signals the launcher with Status=1 (presented).
@@ -282,7 +282,7 @@ public shared class PicoLibraryOsHost {
     /// @param tfAddr Calling thread PicoTrapFrame virtual base address.
     /// @param sysno Linux x86_64 syscall number from guest RAX.
     /// @returns Zero to resume guest execution, or 1 on thread or process exit.
-    private func HandleLinuxWave3DSyscall(tfAddr uint64, sysno uint64) uint64 {
+    private func HandleLinuxSyscall(tfAddr uint64, sysno uint64) uint64 {
         let arg0 = SipAbi.ReadU64(tfAddr + 0x30UL)
         let arg1 = SipAbi.ReadU64(tfAddr + 0x28UL)
         let arg2 = SipAbi.ReadU64(tfAddr + 0x08UL)
@@ -1089,7 +1089,7 @@ public shared class PicoLibraryOsHost {
     /// @param tfAddr Calling thread PicoTrapFrame virtual base address.
     /// @param ssn Windows x64 NT syscall service number from guest RAX.
     /// @returns Zero to resume guest execution, or 1 on NtTerminateThread or NtTerminateProcess.
-    private func HandleWindowsWave3DSyscall(tfAddr uint64, ssn uint64) uint64 {
+    private func HandleWindowsSyscall(tfAddr uint64, ssn uint64) uint64 {
         let arg0 = SipAbi.ReadU64(tfAddr + 0x48UL)
         let arg1 = SipAbi.ReadU64(tfAddr + 0x08UL)
         let arg2 = SipAbi.ReadU64(tfAddr + 0x38UL)

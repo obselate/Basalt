@@ -409,7 +409,7 @@ public shared class PicoHostProgram {
     @UnmanagedCallersOnly(EntryPoint: "PicoTrapHandle")
     public func TrapHandle(tfAddr uint64) uint64 {
         let sysno = SipAbi.ReadU64(tfAddr + 0x00UL)
-        if PicoLibraryOsHost.IsWave3DActive {
+        if PicoLibraryOsHost.IsLibraryOsActive {
             return PicoLibraryOsHost.HandleTrappedSyscall(tfAddr, sysno)
         }
         if ActiveMode == 1UL {
