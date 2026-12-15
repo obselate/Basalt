@@ -113,7 +113,9 @@ public shared class AbiFuzzChaosCheck {
             seed
         ) &&
             RunFreezeOnFaultInspectorGate(fuzzImgVmo, fuzzImgBytes, chaosImgVmo, chaosImgBytes, rootDevCap, tscHz) &&
-            AbiLatencyCompatCheck.RunLatencyAndProfileGates(
+            AbiLatencyCompatCheck
+            .RunLatencyAndProfileGates(
+            bootInfoVaddr,
             fuzzImgVmo,
             fuzzImgBytes,
             picoImgVmo,

@@ -501,7 +501,6 @@ namespace Basalt.Kernel.Arch.X86_64
                 processed++;
 
                 byte eventCode = (byte)((ev0 >> 60) & 0x0FUL);
-                ushort sid = (ushort)(ev0 & 0xFFFFUL);
                 byte isRead = (ev0 & (1UL << 52)) == 0UL ? (byte)1 : (byte)0;
                 ulong faultIova = ev1 & ~0xFFFUL;
 
@@ -509,6 +508,8 @@ namespace Basalt.Kernel.Arch.X86_64
                 {
                     continue;
                 }
+
+                ushort sid = IommuDomainStore.ResolveAmdViFaultSourceBdf(unit->Segment, eventCode, ev0);
 
                 IommuHardware.TotalHardwareFaults++;
                 IommuHardware.LastFaultBdf = sid;

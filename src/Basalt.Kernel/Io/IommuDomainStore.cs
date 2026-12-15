@@ -298,6 +298,37 @@ namespace Basalt.Kernel.Io
             return 0;
         }
 
+        /// <summary>Resolves the 16-bit PCI BDF of an AMD-Vi Event Log record, falling back to hardware DomainId matching when bus bits are omitted.</summary>
+        /// <param name="segment">PCI segment group number of the reporting AMD-Vi unit.</param>
+        /// <param name="eventCode">4-bit AMD-Vi event code from bits 63..60 of event word 0.</param>
+        /// <param name="ev0">Low 64-bit word of the 128-bit AMD-Vi Event Log entry.</param>
+        /// <returns>Resolved 16-bit PCI Bus/Device/Function identifier.</returns>
+        internal static ushort ResolveAmdViFaultSourceBdf(ushort segment, byte eventCode, ulong ev0)
+        {
+            ushort sid = (ushort)(ev0 & 0xFFFFUL);
+            if (FindDeviceByBdf(segment, sid) != 0u)
+            {
+                return sid;
+            }
+            if (eventCode == 2)
+            {
+                ushort evDomId = (ushort)((ev0 >> 32) & 0xFFFFUL);
+                if (evDomId >= 1 && evDomId <= MaxDevices)
+                {
+                    DeviceDescriptor* domDev = GetDevicePtr(evDomId);
+                    if (domDev != null &&
+                        domDev->Active != 0 &&
+                        domDev->Segment == segment &&
+                        domDev->DomainId == evDomId &&
+                        (domDev->Bdf & 0xFFu) == (sid & 0xFFu))
+                    {
+                        return domDev->Bdf;
+                    }
+                }
+            }
+            return sid;
+        }
+
         /// <summary>Grants exclusive ownership of PCIe endpoint <paramref name="deviceId"/> into <paramref name="targetTask"/>.</summary>
         /// <param name="targetTask">Driver or supervisor task receiving the DeviceCap capability.</param>
         /// <param name="deviceId">One-based device identifier.</param>

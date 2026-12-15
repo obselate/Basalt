@@ -1354,20 +1354,30 @@ public shared class AbiFuzzerProgram {
     private func RunCrossSipPing(coordVaddr uint64) void {
         let ep = SipAbi.ReadU64(coordVaddr + 0x00UL)
         let rounds = SipAbi.ReadU64(coordVaddr + 0x08UL)
+        let singleCore = SipAbi.ReadU64(coordVaddr + 0x38UL) == 1UL
+        let warmLimit = if singleCore {
+            16UL
+        } else {
+            256UL
+        }
 
         while SipAbi.ReadU64(SharedBase + 0x400UL) == 0UL {
             let _ = SipAbi.ThreadYield()
         }
 
         var warm uint64 = 1UL
-        while warm <= 256UL {
+        while warm <= warmLimit {
             if SipAbi.FastRingSignal(ep) != 0L {
                 SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0404UL)
                 return
             }
             SipAbi.WriteU64(SharedBase + 0x000UL, warm)
             while SipAbi.ReadU64(SharedBase + 0x200UL) != warm {
-                SipAbi.SpinPause()
+                if singleCore {
+                    let _ = SipAbi.ThreadYield()
+                } else {
+                    SipAbi.SpinPause()
+                }
             }
             if SipAbi.FastChannelPoll(ep) != 0L {
                 SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0403UL)
@@ -1376,8 +1386,16 @@ public shared class AbiFuzzerProgram {
             warm = warm + 1UL
         }
 
-        let winRounds = 4000UL
-        let timedRounds = 400000UL
+        let winRounds = if singleCore {
+            100UL
+        } else {
+            4000UL
+        }
+        let timedRounds = if singleCore {
+            1600UL
+        } else {
+            400000UL
+        }
         let sampleBase = coordVaddr + 0x100UL
         var winCount uint64 = 0UL
         var seq uint64 = 1UL
@@ -1385,14 +1403,18 @@ public shared class AbiFuzzerProgram {
             var thisWin uint64 = 0UL
             let tWin0 = SipAbi.ReadTsc()
             while thisWin < winRounds && seq <= timedRounds {
-                let tag = 256UL + seq
+                let tag = warmLimit + seq
                 if SipAbi.FastRingSignal(ep) != 0L {
                     SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0404UL)
                     return
                 }
                 SipAbi.WriteU64(SharedBase + 0x000UL, tag)
                 while SipAbi.ReadU64(SharedBase + 0x200UL) != tag {
-                    SipAbi.SpinPause()
+                    if singleCore {
+                        let _ = SipAbi.ThreadYield()
+                    } else {
+                        SipAbi.SpinPause()
+                    }
                 }
                 if SipAbi.FastChannelPoll(ep) != 0L {
                     SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0403UL)
@@ -1453,7 +1475,12 @@ public shared class AbiFuzzerProgram {
     /// @param coordVaddr Coordination VMO virtual base address.
     private func RunCrossSipPong(coordVaddr uint64) void {
         let ep = SipAbi.ReadU64(coordVaddr + 0x00UL)
-        let total = 256UL + 400000UL
+        let singleCore = SipAbi.ReadU64(coordVaddr + 0x38UL) == 1UL
+        let total = if singleCore {
+            16UL + 1600UL
+        } else {
+            256UL + 400000UL
+        }
 
         SipAbi.WriteU64(SharedBase + 0x400UL, 1UL)
         SipAbi.MemoryFence()
@@ -1461,7 +1488,11 @@ public shared class AbiFuzzerProgram {
         var seq uint64 = 1UL
         while seq <= total {
             while SipAbi.ReadU64(SharedBase + 0x000UL) != seq {
-                SipAbi.SpinPause()
+                if singleCore {
+                    let _ = SipAbi.ThreadYield()
+                } else {
+                    SipAbi.SpinPause()
+                }
             }
             if SipAbi.FastChannelPoll(ep) != 0L {
                 SipAbi.WriteU64(coordVaddr + 0x20UL, 0xDEAD0402UL)

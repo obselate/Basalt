@@ -28,7 +28,7 @@ namespace Basalt.Kernel
         /// <summary>Numeric boot profile identifier forwarded to the root Ring-3 task.</summary>
         internal uint Profile;
 
-        /// <summary>Non-zero when the root task should halt cleanly after bounded profile execution.</summary>
+        /// <summary>Completion action mode: 0 for interactive stay-up, 1 for halt after bounded profile execution, or 2 for hardware reboot on completion or panic.</summary>
         internal byte AutoHalt;
 
         /// <summary>Non-zero when <see cref="AutoHalt"/> was explicitly set by a boot option token.</summary>
@@ -402,7 +402,7 @@ namespace Basalt.Kernel
             {
                 if (TryParseU64(val, valLen, out ulong haltVal))
                 {
-                    config.AutoHalt = haltVal != 0 ? (byte)1 : (byte)0;
+                    config.AutoHalt = haltVal == 0UL ? (byte)0 : (haltVal == 2UL ? (byte)2 : (byte)1);
                     config.AutoHaltExplicit = 1;
                     return true;
                 }

@@ -861,6 +861,7 @@ public shared class NvmeDriverProgram {
         let cq2Db = barVirt + 0x1000UL + (5UL * dstrdBytes)
 
         var signaled uint64 = 0UL
+        var pollSpins uint64 = 0UL
         var inFlight1 uint32 = 0U
         var inFlight2 uint32 = 0U
         while true {
@@ -939,7 +940,12 @@ public shared class NvmeDriverProgram {
                 }
                 SipAbi.WriteU32(cq2Db, io2CqHead)
             }
-            SipAbi.SpinPause()
+            pollSpins = pollSpins + 1UL
+            if signaled != 0UL && (pollSpins & 63UL) == 63UL {
+                let _ = SipAbi.ThreadYield()
+            } else {
+                SipAbi.SpinPause()
+            }
         }
     }
 
