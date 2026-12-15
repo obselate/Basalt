@@ -205,11 +205,17 @@ namespace Basalt.Kernel.Arch.X86_64
         [DllImport("boot_trap", EntryPoint = "AsmVolatileWriteU64")]
         internal static extern void VolatileWriteU64(ulong* target, ulong value);
 
-        /// <summary>Flushes a single CPU cache line via CLFLUSH followed by MFENCE for non-coherent IOMMU page tables.</summary>
+        /// <summary>Flushes a single CPU cache line via CLFLUSHOPT followed by SFENCE for non-coherent IOMMU page tables.</summary>
         /// <param name="virtAddr">Virtual address inside the cache line to flush.</param>
         [SuppressGCTransition]
         [DllImport("boot_trap", EntryPoint = "AsmClflush")]
         internal static extern void Clflush(ulong virtAddr);
+
+        /// <summary>Flushes a single CPU cache line via baseline CLFLUSH followed by SFENCE when CLFLUSHOPT is absent.</summary>
+        /// <param name="virtAddr">Virtual address inside the cache line to flush.</param>
+        [SuppressGCTransition]
+        [DllImport("boot_trap", EntryPoint = "AsmClflushLegacy")]
+        internal static extern void ClflushLegacy(ulong virtAddr);
 
         /// <summary>Enables maskable interrupts, halts for one interrupt wakeup, and clears interrupts on return.</summary>
         [DllImport("boot_trap", EntryPoint = "AsmEnableIrqsAndHaltOnce")]

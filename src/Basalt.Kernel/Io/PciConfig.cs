@@ -140,11 +140,17 @@ namespace Basalt.Kernel.Io
                             byte unitIdx = 0;
                             if (AcpiIommu.DmarFound)
                             {
-                                AcpiIommu.TryMatchDrhdUnit(seg->Segment, bdf, out unitIdx);
+                                if (!AcpiIommu.TryMatchDrhdUnit(seg->Segment, bdf, out unitIdx))
+                                {
+                                    continue;
+                                }
                             }
                             else if (AcpiIommu.IvrsFound)
                             {
-                                AcpiIommu.TryMatchIvhdUnit(seg->Segment, bdf, out unitIdx);
+                                if (!AcpiIommu.TryMatchIvhdUnit(seg->Segment, bdf, out unitIdx))
+                                {
+                                    continue;
+                                }
                             }
 
                             DeviceDescriptor desc = default;
@@ -174,11 +180,41 @@ namespace Basalt.Kernel.Io
         internal static void ProbeBarsAndCapabilities(ulong ecamFuncPhys, ref DeviceDescriptor desc)
         {
             bool hasRmrr = (AcpiIommu.DmarFound || AcpiIommu.IvrsFound) && AcpiIommu.HasRmrrForBdf(desc.Segment, desc.Bdf);
+            byte classCode = (byte)(desc.ClassRev >> 24);
+            ushort vendorId = (ushort)(desc.VendorDeviceId & 0xFFFFu);
+            if (!hasRmrr &&
+                AcpiIommu.DmarFound &&
+                desc.Segment == 0 &&
+                desc.Bdf == PackBdf(0, 2, 0) &&
+                vendorId == 0x8086 &&
+                classCode == ClassDisplay)
+            {
+                uint bdsm = KernelPlatform.ReadMmioU32(ecamFuncPhys + 0x5Cu);
+                ulong stolenBase = (ulong)(bdsm & 0xFFF0_0000u);
+                ushort ggc = KernelPlatform.ReadMmioU16(ecamFuncPhys + 0x50u);
+                uint gms = (uint)((ggc >> 8) & 0xFFu);
+                ulong stolenBytes = 0UL;
+                if (gms >= 0x01u && gms <= 0x10u)
+                {
+                    stolenBytes = (ulong)gms * (32UL * 1024UL * 1024UL);
+                }
+                else if (gms >= 0xF0u && gms <= 0xFEu)
+                {
+                    stolenBytes = (ulong)(gms - 0xEFu) * (4UL * 1024UL * 1024UL);
+                }
+                if (stolenBase != 0UL &&
+                    stolenBytes >= 4UL * 1024UL * 1024UL &&
+                    stolenBytes <= 256UL * 1024UL * 1024UL &&
+                    AcpiIommu.TryRegisterSyntheticRmrr(desc.Segment, desc.Bdf, stolenBase, stolenBase + stolenBytes - 1UL))
+                {
+                    hasRmrr = true;
+                }
+            }
             desc.HasRmrr = hasRmrr ? (byte)1 : (byte)0;
 
             ushort origCmd = KernelPlatform.ReadMmioU16(ecamFuncPhys + RegCommand);
             ushort safeOffCmd = hasRmrr
-                ? (ushort)((origCmd & ~CmdIoSpace) | CmdIntxDisable)
+                ? (ushort)((origCmd & ~(CmdIoSpace | CmdMemorySpace)) | CmdIntxDisable)
                 : (ushort)((origCmd & ~(CmdIoSpace | CmdMemorySpace | CmdBusMaster)) | CmdIntxDisable);
             KernelPlatform.WriteMmioU16(ecamFuncPhys + RegCommand, safeOffCmd);
 

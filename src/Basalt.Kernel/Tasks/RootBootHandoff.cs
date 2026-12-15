@@ -13,14 +13,14 @@ namespace Basalt.Kernel.Tasks
     /// <summary>Constructs the documented Basalt Boot Info v1 handoff VMO and launches the root Ring-3 G# Supervisor SIP with zero post-handoff kernel assistance.</summary>
     internal static unsafe class RootBootHandoff
     {
-        /// <summary>Fixed Ring-3 virtual base address where the 8 KiB read-only BasaltBootInfo VMO is mapped into the root supervisor.</summary>
+        /// <summary>Fixed Ring-3 virtual base address where the 16 KiB read-only BasaltBootInfo VMO is mapped into the root supervisor.</summary>
         internal const ulong BootInfoVirtAddr = 0x0000_0080_0000_0000UL;
 
-        /// <summary>Fixed Ring-3 virtual base address where the 4 KiB result telemetry VMO is mapped into the root supervisor.</summary>
-        internal const ulong ResultVirtAddr = 0x0000_0080_0000_2000UL;
+        /// <summary>Fixed Ring-3 virtual base address where the 4 KiB system control and telemetry VMO is mapped into the root supervisor.</summary>
+        internal const ulong ResultVirtAddr = 0x0000_0080_0001_0000UL;
 
-        /// <summary>Byte length of the read-only BasaltBootInfo VMO (two 4 KiB pages).</summary>
-        internal const ulong BootInfoVmoBytes = 2UL * PageTables.Page4K;
+        /// <summary>Byte length of the read-only BasaltBootInfo VMO (four 4 KiB pages).</summary>
+        internal const ulong BootInfoVmoBytes = 4UL * PageTables.Page4K;
 
         /// <summary>Root supervisor role executing boot self-check (child creation, bootstrap channel, VMO transfer, reply, and cleanup).</summary>
         internal const uint RoleBootSelfCheck = 10u;
@@ -76,8 +76,8 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Minimum number of required \EFI\BASALT\ binaries staged into BasaltBootInfo v1.</summary>
         internal const uint MinimumBootImageCount = 5u;
 
-        /// <summary>Maximum number of staged boot image descriptors that fit inside the 8 KiB BasaltBootInfo VMO.</summary>
-        internal const uint MaxBootImageEntries = 64u;
+        /// <summary>Maximum number of staged boot image descriptors that fit inside the 16 KiB BasaltBootInfo VMO.</summary>
+        internal const uint MaxBootImageEntries = 240u;
 
         /// <summary>Launches SUPERVISOR.EXE as the root Ring-3 task with one BasaltBootInfo handoff and waits for clean completion.</summary>
         /// <param name="role">Root supervisor execution role selector.</param>
@@ -123,8 +123,7 @@ namespace Basalt.Kernel.Tasks
             }
 
             if (VmoStore.Create(supTask, BootInfoVmoBytes, 0, out ulong bootInfoRootVmo) != KernelStatus.Ok ||
-                VmoStore.Grant(supTask, bootInfoRootVmo, RightsMask.Read | RightsMask.Map | RightsMask.Grant | RightsMask.Transfer, out ulong bootInfoRoHandle) != KernelStatus.Ok ||
-                VmoStore.Map(supTask, 0, bootInfoRoHandle, BootInfoVirtAddr, 0, BootInfoVmoBytes, MapProt.Read, out _) != KernelStatus.Ok ||
+                VmoStore.Map(supTask, 0, bootInfoRootVmo, BootInfoVirtAddr, 0, BootInfoVmoBytes, MapProt.Read, out _) != KernelStatus.Ok ||
                 VmoStore.Create(supTask, PageTables.Page4K, 0, out ulong resultVmo) != KernelStatus.Ok ||
                 VmoStore.Map(supTask, 0, resultVmo, ResultVirtAddr, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) != KernelStatus.Ok)
             {
@@ -132,6 +131,7 @@ namespace Basalt.Kernel.Tasks
                 return false;
             }
 
+            const RightsMask BootRoRights = RightsMask.Read | RightsMask.Map | RightsMask.Grant | RightsMask.Transfer;
             BasaltBootInfoHeader hdr = default;
             hdr.Magic = BasaltBootInfoHeader.ExpectedMagic;
             hdr.AbiVersion = 1u;
@@ -142,7 +142,6 @@ namespace Basalt.Kernel.Tasks
             hdr.IommuBackendKind = (byte)IommuDomainStore.BackendKind;
             hdr.InterruptRemapActive = IommuDomainStore.IsHardwareActive ? (byte)1 : (byte)0;
             hdr.BootSmoke = bootSmoke;
-            hdr.BootInfoVmoHandle = bootInfoRoHandle;
             hdr.DeviceTableOffset = (uint)sizeof(BasaltBootInfoHeader);
             hdr.ImageTableOffset = (uint)sizeof(BasaltBootInfoHeader) + ((uint)IommuDomainStore.MaxDevices * (uint)sizeof(BasaltBootDeviceEntry));
             hdr.SupervisorRole = role;
@@ -243,11 +242,21 @@ namespace Basalt.Kernel.Tasks
                 return false;
             }
             hdr.ImageCount = imgCount;
+            uint bootInfoSlot = HandleCodec.GetSlotIndex(bootInfoRootVmo);
+            uint bootInfoGen = HandleCodec.GetGeneration(bootInfoRootVmo);
+            hdr.BootInfoVmoHandle = HandleCodec.Pack(bootInfoGen, BootRoRights, ObjectKind.Vmo, bootInfoSlot);
 
-            if (VmoStore.WriteBytes(supTask, bootInfoRootVmo, 0UL, (byte*)&hdr, (ulong)sizeof(BasaltBootInfoHeader)) != KernelStatus.Ok)
+            if (VmoStore.WriteBytes(supTask, bootInfoRootVmo, 0UL, (byte*)&hdr, (ulong)sizeof(BasaltBootInfoHeader)) != KernelStatus.Ok ||
+                !TaskManager.TryAttenuateHandleRights(supTask, bootInfoRootVmo, ObjectKind.Vmo, BootRoRights, out ulong attenuatedBootInfo) ||
+                attenuatedBootInfo != hdr.BootInfoVmoHandle)
             {
                 TaskManager.DestroyTask(supTask);
                 return false;
+            }
+
+            if (bootSmoke == 0)
+            {
+                UefiSipImageReader.ReclaimStagingFrames();
             }
 
             ulong* resultPtr = GetFirstVmoPageVirt(supTask, resultVmo);
@@ -465,14 +474,27 @@ namespace Basalt.Kernel.Tasks
             if (cmd == 2UL)
             {
                 CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);
+                LocalApic.HaltOtherCpus();
+                if (AcpiMadt.ResetRegSupported && AcpiMadt.ResetRegAddr != 0UL)
+                {
+                    if (AcpiMadt.ResetRegSpace == 1 && AcpiMadt.ResetRegAddr <= 0xFFFFUL)
+                    {
+                        CpuNative.OutByte((ushort)AcpiMadt.ResetRegAddr, AcpiMadt.ResetValue);
+                    }
+                    else if (AcpiMadt.ResetRegSpace == 0 && AcpiMadt.ResetRegAddr < PciConfig.MaxDirectMapMmioPhys)
+                    {
+                        PageTables.MapKernelMmio4K(AcpiMadt.ResetRegAddr);
+                        Platform.KernelPlatform.FlushTlbGlobal();
+                        Platform.KernelPlatform.WriteMmioU8(AcpiMadt.ResetRegAddr, AcpiMadt.ResetValue);
+                    }
+                }
                 CpuNative.OutByte(0x0CF9, 0x06);
                 CpuNative.HaltLoop();
             }
             if (cmd == 3UL)
             {
                 CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);
-                CpuNative.QemuExit(0x10);
-                CpuNative.HaltLoop();
+                Platform.KernelPlatform.HaltOrQemuExit(0x10);
             }
             CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);
         }
@@ -531,7 +553,12 @@ namespace Basalt.Kernel.Tasks
             }
             if (VmoStore.Create(supTask, (ulong)byteLen, 0, out ulong rootImgVmo) != KernelStatus.Ok ||
                 VmoStore.WriteBytes(supTask, rootImgVmo, 0UL, bytes, (ulong)byteLen) != KernelStatus.Ok ||
-                VmoStore.Grant(supTask, rootImgVmo, RightsMask.Read | RightsMask.Map | RightsMask.Grant | RightsMask.Transfer, out ulong roImgHandle) != KernelStatus.Ok)
+                !TaskManager.TryAttenuateHandleRights(
+                    supTask,
+                    rootImgVmo,
+                    ObjectKind.Vmo,
+                    RightsMask.Read | RightsMask.Map | RightsMask.Grant | RightsMask.Transfer,
+                    out ulong roImgHandle))
             {
                 return false;
             }

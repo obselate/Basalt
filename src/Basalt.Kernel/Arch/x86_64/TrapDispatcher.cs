@@ -51,6 +51,13 @@ namespace Basalt.Kernel.Arch.X86_64
         [UnmanagedCallersOnly(EntryPoint = "BasaltTrapDispatch")]
         internal static void Dispatch(TrapFrame* frame, byte* savedXmm0To5)
         {
+            if (frame->Vector == LocalApic.VectorHaltCpu)
+            {
+                LocalApic.SendEoi();
+                CpuNative.HaltLoop();
+                return;
+            }
+
             if (frame->Vector == LocalApic.VectorTlbShootdown)
             {
                 TlbShootdown.HandleIpi();
@@ -135,6 +142,7 @@ namespace Basalt.Kernel.Arch.X86_64
             if (frame->Vector >= 32UL)
             {
                 ExternalInterruptCount++;
+                LocalApic.SendEoi();
                 return;
             }
 
@@ -155,6 +163,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 return;
             }
 
+            LocalApic.HaltOtherCpus();
             SerialCom1.WriteUnlocked("[PANIC] Unhandled trap vec=");
             SerialCom1.WriteDecUnlocked(frame->Vector);
             SerialCom1.WriteUnlocked(" err=");
@@ -165,7 +174,8 @@ namespace Basalt.Kernel.Arch.X86_64
             SerialCom1.WriteHexUnlocked(CpuNative.ReadCr2());
             SerialCom1.WriteLineUnlocked("");
             GopConsole.FillBanner(0x00CC2222u, 32);
-            CpuNative.QemuExit(0x21);
+            GopConsole.RenderBootFailureSummary("KERNEL_TRAP", frame->Vector, frame->Rip);
+            Platform.KernelPlatform.HaltOrQemuExit(0x21);
         }
     }
 }

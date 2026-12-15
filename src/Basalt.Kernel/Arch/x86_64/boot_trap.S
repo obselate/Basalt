@@ -195,6 +195,12 @@ AsmClflush:
     sfence
     ret
 
+.global AsmClflushLegacy
+AsmClflushLegacy:
+    clflush [rcx]
+    sfence
+    ret
+
 .global AsmEnableIrqsAndHaltOnce
 AsmEnableIrqsAndHaltOnce:
     sti

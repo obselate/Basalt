@@ -118,20 +118,20 @@ namespace Basalt.Kernel.Memory
         internal fixed byte Bytes[2048 * 320];
     }
 
-    /// <summary>Static storage buffer holding up to 32 <see cref="VmoMappingEntry"/> records per VMO.</summary>
+    /// <summary>Static storage buffer holding up to 64 <see cref="VmoMappingEntry"/> records per VMO.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct VmoMappingStorage
     {
         /// <summary>Raw byte backing store for the VMO mapping table.</summary>
-        internal fixed byte Bytes[2048 * 32 * 32];
+        internal fixed byte Bytes[2048 * 64 * 32];
     }
 
-    /// <summary>Static storage buffer holding up to 32 <see cref="VmoDerivedHandleEntry"/> records per VMO.</summary>
+    /// <summary>Static storage buffer holding up to 64 <see cref="VmoDerivedHandleEntry"/> records per VMO.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct VmoDerivedStorage
     {
         /// <summary>Raw byte backing store for the derived VMO handle table.</summary>
-        internal fixed byte Bytes[2048 * 32 * 16];
+        internal fixed byte Bytes[2048 * 64 * 16];
     }
 
     /// <summary>Implements capability-checked Virtual Memory Object creation, mapping, attenuation, revocation, and shootdown-ordered teardown.</summary>
@@ -141,10 +141,10 @@ namespace Basalt.Kernel.Memory
         internal const int MaxVmos = 2048;
 
         /// <summary>Maximum number of concurrent mappings tracked per VMO.</summary>
-        internal const int MaxMappingsPerVmo = 32;
+        internal const int MaxMappingsPerVmo = 64;
 
         /// <summary>Maximum number of derived handles tracked per VMO.</summary>
-        internal const int MaxDerivedPerVmo = 32;
+        internal const int MaxDerivedPerVmo = 64;
 
         /// <summary>Maximum number of 4 KiB frame-list pages per VMO (32 pages * 512 entries = 64 MiB).</summary>
         internal const uint MaxFrameListPagesPerVmo = 32u;

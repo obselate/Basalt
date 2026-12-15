@@ -124,8 +124,8 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Captured CPU trap frame when <see cref="State"/> is <see cref="TaskState.Frozen"/>.</summary>
         internal TrapFrame FrozenTrapFrame;
 
-        /// <summary>Fixed array of 256 16-byte <see cref="CapabilitySlot"/> entries.</summary>
-        internal fixed byte HandleSlots[256 * 16];
+        /// <summary>Fixed array of 512 16-byte <see cref="CapabilitySlot"/> entries.</summary>
+        internal fixed byte HandleSlots[512 * 16];
     }
 
     /// <summary>Static storage buffer holding up to 64 <see cref="TaskControlBlock"/> instances.</summary>
@@ -133,7 +133,7 @@ namespace Basalt.Kernel.Tasks
     internal unsafe struct TaskTableStorage
     {
         /// <summary>Raw byte backing store sized for 64 task control blocks.</summary>
-        internal fixed byte Bytes[64 * 4608];
+        internal fixed byte Bytes[64 * 8704];
     }
 
     /// <summary>Tracks ownership, completion, and hardware teardown status for one consumed task management close across task generations.</summary>
@@ -186,7 +186,7 @@ namespace Basalt.Kernel.Tasks
         internal const int MaxWorklistRegs = 128;
 
         /// <summary>Maximum number of capability handle slots per task.</summary>
-        internal const int MaxHandlesPerTask = 256;
+        internal const int MaxHandlesPerTask = 512;
 
         /// <summary>Fixed Ring-3 virtual address where raw Stage 2 payload code is mapped RX.</summary>
         internal const ulong UserCodeVirtAddr = 0x0000_0080_0000_0000UL;
@@ -499,6 +499,42 @@ namespace Basalt.Kernel.Tasks
                 task->LiveHandleCount = 0;
             }
             return task;
+        }
+
+        /// <summary>Atomically attenuates a capability slot's rights in-place to a strict subset of its current rights and returns the repacked handle.</summary>
+        /// <param name="task">Owning task holding <paramref name="handle"/>.</param>
+        /// <param name="handle">Existing packed 64-bit capability handle.</param>
+        /// <param name="expectedKind">Expected object kind.</param>
+        /// <param name="newRights">Subset rights bitmask to install.</param>
+        /// <param name="outAttenuatedHandle">Receives the repacked 64-bit handle reflecting <paramref name="newRights"/>.</param>
+        /// <returns>True when the handle resolved and rights were attenuated in-place.</returns>
+        internal static bool TryAttenuateHandleRights(
+            TaskControlBlock* task,
+            ulong handle,
+            ObjectKind expectedKind,
+            RightsMask newRights,
+            out ulong outAttenuatedHandle)
+        {
+            outAttenuatedHandle = 0UL;
+            if (task == null)
+            {
+                return false;
+            }
+            fixed (TicketSpinLock* tlk = &TaskLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                bool ok = false;
+                if (TryResolveHandleLocked(task, handle, expectedKind, out CapabilitySlot* slot) &&
+                    (newRights & ~slot->Rights) == 0)
+                {
+                    uint slotIdx = HandleCodec.GetSlotIndex(handle);
+                    slot->Rights = newRights;
+                    outAttenuatedHandle = HandleCodec.Pack(slot->Generation, newRights, slot->Kind, slotIdx);
+                    ok = true;
+                }
+                IrqSpinLock.Release(tlk, tok);
+                return ok;
+            }
         }
 
         /// <summary>Acquires <see cref="TaskLock"/> and inserts a new capability handle into <paramref name="task"/>.</summary>

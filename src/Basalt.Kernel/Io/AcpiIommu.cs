@@ -154,12 +154,12 @@ namespace Basalt.Kernel.Io
         internal uint Pad1;
     }
 
-    /// <summary>Fixed static backing store for up to 8 <see cref="DmarRmrrRegion"/> records.</summary>
+    /// <summary>Fixed static backing store for up to 16 <see cref="DmarRmrrRegion"/> records.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct DmarRmrrStorage
     {
         /// <summary>Raw byte storage for DMAR RMRR regions.</summary>
-        internal fixed byte Bytes[8 * 64];
+        internal fixed byte Bytes[16 * 64];
     }
 
     /// <summary>Fixed static backing store for up to 4 <see cref="McfgSegmentEntry"/> records.</summary>
@@ -170,20 +170,20 @@ namespace Basalt.Kernel.Io
         internal fixed byte Bytes[4 * 32];
     }
 
-    /// <summary>Fixed static backing store for up to 4 <see cref="DmarDrhdUnit"/> records.</summary>
+    /// <summary>Fixed static backing store for up to 16 <see cref="DmarDrhdUnit"/> records.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct DmarDrhdStorage
     {
         /// <summary>Raw byte storage for DMAR DRHD units.</summary>
-        internal fixed byte Bytes[4 * 96];
+        internal fixed byte Bytes[16 * 96];
     }
 
-    /// <summary>Fixed static backing store for up to 4 <see cref="IvrsIvhdUnit"/> records.</summary>
+    /// <summary>Fixed static backing store for up to 8 <see cref="IvrsIvhdUnit"/> records.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct IvrsIvhdStorage
     {
         /// <summary>Raw byte storage for IVRS IVHD units.</summary>
-        internal fixed byte Bytes[4 * 128];
+        internal fixed byte Bytes[8 * 128];
     }
 
     /// <summary>Dual-target parser for static ACPI MCFG (PCIe ECAM), DMAR (Intel VT-d), and IVRS (AMD-Vi) hardware tables.</summary>
@@ -193,13 +193,13 @@ namespace Basalt.Kernel.Io
         internal const int MaxMcfgSegments = 4;
 
         /// <summary>Maximum Intel VT-d DRHD units retained from ACPI DMAR.</summary>
-        internal const int MaxDrhdUnits = 4;
+        internal const int MaxDrhdUnits = 16;
 
         /// <summary>Maximum Intel VT-d RMRR regions retained from ACPI DMAR.</summary>
-        internal const int MaxRmrrRegions = 8;
+        internal const int MaxRmrrRegions = 16;
 
         /// <summary>Maximum AMD-Vi IVHD units retained from ACPI IVRS.</summary>
-        internal const int MaxIvhdUnits = 4;
+        internal const int MaxIvhdUnits = 8;
 
         /// <summary>ACPI MCFG 4-byte signature ("MCFG").</summary>
         internal const uint McfgSignature = 0x4746434Du;
@@ -365,10 +365,6 @@ namespace Basalt.Kernel.Io
             {
                 return true;
             }
-            if (region->ScopeCount == 0 && region->BridgeRangeCount == 0 && region->HasBdfRange == 0)
-            {
-                return true;
-            }
             for (byte s = 0; s < region->ScopeCount; s++)
             {
                 if (region->ExplicitScopeBdfs[s] == bdf)
@@ -440,17 +436,41 @@ namespace Basalt.Kernel.Io
             }
         }
 
-        /// <summary>Parses MCFG, DMAR, and IVRS tables from the ACPI 2.0+ RSDP and XSDT via <see cref="KernelPlatform.PhysToVirt"/>.</summary>
-        /// <param name="rsdpPhys">Physical address of the verified ACPI 2.0+ RSDP.</param>
-        /// <returns>True when RSDP and XSDT checksums were valid and scanned successfully.</returns>
-        internal static bool ParseFromRsdp(ulong rsdpPhys)
+        /// <summary>Registers a synthetic RMRR unity-mapped region (for example Intel IGD stolen memory when BIOS omits a DMAR RMRR).</summary>
+        /// <param name="segment">PCI segment group number.</param>
+        /// <param name="bdf">16-bit PCI Bus/Device/Function identifier governed by the region.</param>
+        /// <param name="basePhys">Inclusive physical base address.</param>
+        /// <param name="limitPhys">Inclusive physical limit address.</param>
+        /// <returns>True when the region was recorded in <see cref="_rmrrRegions"/>.</returns>
+        internal static bool TryRegisterSyntheticRmrr(ushort segment, ushort bdf, ulong basePhys, ulong limitPhys)
         {
-            Reset();
+            if (basePhys > limitPhys || RmrrRegionCount >= MaxRmrrRegions)
+            {
+                return false;
+            }
+            DmarRmrrRegion* region = GetRmrrRegion(RmrrRegionCount++);
+            *region = default;
+            region->BasePhys = basePhys & ~0xFFFUL;
+            region->LimitPhys = limitPhys | 0xFFFUL;
+            region->Segment = segment;
+            region->ExplicitScopeBdfs[0] = bdf;
+            region->ScopeCount = 1;
+            return true;
+        }
+
+        /// <summary>Validates RSDP and XSDT and returns the XSDT table entries pointer and count.</summary>
+        /// <param name="rsdpPhys">Physical address of the ACPI 2.0+ RSDP.</param>
+        /// <param name="entries">Receives pointer to the 64-bit XSDT entry array.</param>
+        /// <param name="entryCount">Receives number of XSDT entries.</param>
+        /// <returns>True when RSDP and XSDT signatures and checksums are valid.</returns>
+        private static bool TryResolveXsdtEntries(ulong rsdpPhys, out ulong* entries, out uint entryCount)
+        {
+            entries = null;
+            entryCount = 0;
             if (rsdpPhys == 0)
             {
                 return false;
             }
-
             AcpiRsdp20* rsdp = (AcpiRsdp20*)KernelPlatform.PhysToVirt(rsdpPhys);
             if (rsdp->Signature != AcpiMadt.RsdpSignature || rsdp->Revision < 2 || rsdp->Length < 36u || rsdp->XsdtAddress == 0)
             {
@@ -460,16 +480,51 @@ namespace Basalt.Kernel.Io
             {
                 return false;
             }
-
             AcpiSdtHeader* xsdt = (AcpiSdtHeader*)KernelPlatform.PhysToVirt(rsdp->XsdtAddress);
             if (xsdt->Signature != AcpiMadt.XsdtSignature || xsdt->Length < 36u || !AcpiMadt.VerifyChecksum((byte*)xsdt, xsdt->Length))
             {
                 return false;
             }
+            entryCount = (xsdt->Length - 36u) >> 3;
+            entries = (ulong*)((byte*)xsdt + 36);
+            return true;
+        }
 
-            uint entryCount = (xsdt->Length - 36u) >> 3;
-            ulong* entries = (ulong*)((byte*)xsdt + 36);
+        /// <summary>Resets parsed state and scans only ACPI MCFG from <paramref name="rsdpPhys"/> so callers can map ECAM uncacheable before parsing DMAR or IVRS.</summary>
+        /// <param name="rsdpPhys">Physical address of the verified ACPI 2.0+ RSDP.</param>
+        /// <returns>True when RSDP and XSDT checksums were valid and scanned successfully.</returns>
+        internal static bool ParseMcfgFromRsdp(ulong rsdpPhys)
+        {
+            Reset();
+            if (!TryResolveXsdtEntries(rsdpPhys, out ulong* entries, out uint entryCount))
+            {
+                return false;
+            }
+            for (uint i = 0; i < entryCount; i++)
+            {
+                ulong tablePhys = entries[i];
+                if (tablePhys == 0)
+                {
+                    continue;
+                }
+                AcpiSdtHeader* header = (AcpiSdtHeader*)KernelPlatform.PhysToVirt(tablePhys);
+                if (header->Length >= 36u && header->Signature == McfgSignature && !McfgFound)
+                {
+                    ParseMcfgTable((byte*)header, header->Length);
+                }
+            }
+            return true;
+        }
 
+        /// <summary>Scans ACPI DMAR and IVRS tables from <paramref name="rsdpPhys"/> after ECAM windows have been mapped uncacheable.</summary>
+        /// <param name="rsdpPhys">Physical address of the verified ACPI 2.0+ RSDP.</param>
+        /// <returns>True when RSDP and XSDT checksums were valid and scanned successfully.</returns>
+        internal static bool ParseIommuTablesFromRsdp(ulong rsdpPhys)
+        {
+            if (!TryResolveXsdtEntries(rsdpPhys, out ulong* entries, out uint entryCount))
+            {
+                return false;
+            }
             for (uint i = 0; i < entryCount; i++)
             {
                 ulong tablePhys = entries[i];
@@ -482,12 +537,7 @@ namespace Basalt.Kernel.Io
                 {
                     continue;
                 }
-
-                if (header->Signature == McfgSignature && !McfgFound)
-                {
-                    ParseMcfgTable((byte*)header, header->Length);
-                }
-                else if (header->Signature == DmarSignature && !DmarFound)
+                if (header->Signature == DmarSignature && !DmarFound)
                 {
                     ParseDmarTable((byte*)header, header->Length);
                 }
@@ -496,8 +546,19 @@ namespace Basalt.Kernel.Io
                     ParseIvrsTable((byte*)header, header->Length);
                 }
             }
-
             return true;
+        }
+
+        /// <summary>Parses MCFG, DMAR, and IVRS tables from the ACPI 2.0+ RSDP and XSDT via <see cref="KernelPlatform.PhysToVirt"/>.</summary>
+        /// <param name="rsdpPhys">Physical address of the verified ACPI 2.0+ RSDP.</param>
+        /// <returns>True when RSDP and XSDT checksums were valid and scanned successfully.</returns>
+        internal static bool ParseFromRsdp(ulong rsdpPhys)
+        {
+            if (!ParseMcfgFromRsdp(rsdpPhys))
+            {
+                return false;
+            }
+            return ParseIommuTablesFromRsdp(rsdpPhys);
         }
 
         /// <summary>Resolves the physical ECAM configuration address for a PCIe segment, bus, device, function, and register offset.</summary>
@@ -732,38 +793,17 @@ namespace Basalt.Kernel.Io
                             }
                             if (scopeType == 1u && unit->ScopeCount < 8)
                             {
-                                byte startBus = table[scopeOff + 5u];
-                                byte pathDev = table[scopeOff + 6u];
-                                byte pathFunc = table[scopeOff + 7u];
-                                ushort bdf = (ushort)(((uint)startBus << 8) | (((uint)pathDev & 0x1Fu) << 3) | ((uint)pathFunc & 0x7u));
-                                unit->ExplicitScopeBdfs[unit->ScopeCount++] = bdf;
+                                if (TryResolveDmarEndpointPath(segment, table, scopeOff, scopeLen, out ushort bdf))
+                                {
+                                    unit->ExplicitScopeBdfs[unit->ScopeCount++] = bdf;
+                                }
                             }
                             else if (scopeType == 2u && unit->BridgeRangeCount < 8)
                             {
-                                byte curBus = table[scopeOff + 5u];
-                                byte secBus = curBus;
-                                byte subBus = curBus;
-                                uint pathOff = scopeOff + 6u;
-                                uint scopeEnd = scopeOff + scopeLen;
-                                while (pathOff + 2u <= scopeEnd)
+                                if (TryResolveDmarBridgeRange(segment, table, scopeOff, scopeLen, out ushort busRange))
                                 {
-                                    byte pDev = table[pathOff + 0u];
-                                    byte pFunc = table[pathOff + 1u];
-                                    if (McfgFound && TryResolveEcamAddress(segment, curBus, pDev, pFunc, 0x18u, out ulong busRegPhys))
-                                    {
-                                        uint busReg = KernelPlatform.ReadMmioU32(busRegPhys);
-                                        byte candSec = (byte)((busReg >> 8) & 0xFFu);
-                                        byte candSub = (byte)((busReg >> 16) & 0xFFu);
-                                        if (candSec != 0 && candSub >= candSec)
-                                        {
-                                            secBus = candSec;
-                                            subBus = candSub;
-                                            curBus = candSec;
-                                        }
-                                    }
-                                    pathOff += 2u;
+                                    unit->BridgeBusRanges[unit->BridgeRangeCount++] = busRange;
                                 }
-                                unit->BridgeBusRanges[unit->BridgeRangeCount++] = (ushort)(((uint)subBus << 8) | secBus);
                             }
                             scopeOff += scopeLen;
                         }
@@ -797,38 +837,17 @@ namespace Basalt.Kernel.Io
                                 }
                                 if (scopeType == 1u && region->ScopeCount < 8)
                                 {
-                                    byte startBus = table[scopeOff + 5u];
-                                    byte pathDev = table[scopeOff + 6u];
-                                    byte pathFunc = table[scopeOff + 7u];
-                                    ushort bdf = (ushort)(((uint)startBus << 8) | (((uint)pathDev & 0x1Fu) << 3) | ((uint)pathFunc & 0x7u));
-                                    region->ExplicitScopeBdfs[region->ScopeCount++] = bdf;
+                                    if (TryResolveDmarEndpointPath(seg, table, scopeOff, scopeLen, out ushort bdf))
+                                    {
+                                        region->ExplicitScopeBdfs[region->ScopeCount++] = bdf;
+                                    }
                                 }
                                 else if (scopeType == 2u && region->BridgeRangeCount < 8)
                                 {
-                                    byte curBus = table[scopeOff + 5u];
-                                    byte secBus = curBus;
-                                    byte subBus = curBus;
-                                    uint pathOff = scopeOff + 6u;
-                                    uint scopeEnd = scopeOff + scopeLen;
-                                    while (pathOff + 2u <= scopeEnd)
+                                    if (TryResolveDmarBridgeRange(seg, table, scopeOff, scopeLen, out ushort busRange))
                                     {
-                                        byte pDev = table[pathOff + 0u];
-                                        byte pFunc = table[pathOff + 1u];
-                                        if (McfgFound && TryResolveEcamAddress(seg, curBus, pDev, pFunc, 0x18u, out ulong busRegPhys))
-                                        {
-                                            uint busReg = KernelPlatform.ReadMmioU32(busRegPhys);
-                                            byte candSec = (byte)((busReg >> 8) & 0xFFu);
-                                            byte candSub = (byte)((busReg >> 16) & 0xFFu);
-                                            if (candSec != 0 && candSub >= candSec)
-                                            {
-                                                secBus = candSec;
-                                                subBus = candSub;
-                                                curBus = candSec;
-                                            }
-                                        }
-                                        pathOff += 2u;
+                                        region->BridgeBusRanges[region->BridgeRangeCount++] = busRange;
                                     }
-                                    region->BridgeBusRanges[region->BridgeRangeCount++] = (ushort)(((uint)subBus << 8) | secBus);
                                 }
                                 scopeOff += scopeLen;
                             }
@@ -840,6 +859,92 @@ namespace Basalt.Kernel.Io
             }
 
             DmarFound = DrhdCount > 0;
+        }
+
+        /// <summary>Walks a DMAR Device Scope Type 1 PCI Endpoint path (including multi-hop PCIe bridges via ECAM) to resolve the leaf endpoint BDF.</summary>
+        /// <param name="segment">PCI segment group number.</param>
+        /// <param name="table">Pointer to the DMAR table base.</param>
+        /// <param name="scopeOff">Byte offset of the Device Scope header.</param>
+        /// <param name="scopeLen">Total byte length of the Device Scope structure (at least 8).</param>
+        /// <param name="outBdf">Receives the resolved leaf 16-bit PCI BDF on success.</param>
+        /// <returns>True when the endpoint path resolved cleanly.</returns>
+        private static bool TryResolveDmarEndpointPath(ushort segment, byte* table, uint scopeOff, byte scopeLen, out ushort outBdf)
+        {
+            outBdf = 0;
+            uint scopeEnd = scopeOff + scopeLen;
+            byte curBus = table[scopeOff + 5u];
+            uint pathOff = scopeOff + 6u;
+            if (pathOff + 2u > scopeEnd)
+            {
+                return false;
+            }
+            while (pathOff + 4u <= scopeEnd)
+            {
+                byte pDev = table[pathOff + 0u];
+                byte pFunc = table[pathOff + 1u];
+                if (!McfgFound || !TryResolveEcamAddress(segment, curBus, pDev, pFunc, 0x18u, out ulong busRegPhys))
+                {
+                    return false;
+                }
+                uint busReg = KernelPlatform.ReadMmioU32(busRegPhys);
+                byte candSec = (byte)((busReg >> 8) & 0xFFu);
+                byte candSub = (byte)((busReg >> 16) & 0xFFu);
+                if (candSec == 0 || candSub < candSec || candSec == 0xFF)
+                {
+                    return false;
+                }
+                curBus = candSec;
+                pathOff += 2u;
+            }
+            byte leafDev = table[pathOff + 0u];
+            byte leafFunc = table[pathOff + 1u];
+            outBdf = (ushort)(((uint)curBus << 8) | (((uint)leafDev & 0x1Fu) << 3) | ((uint)leafFunc & 0x7u));
+            return true;
+        }
+
+        /// <summary>Walks a DMAR Device Scope Type 2 PCI Sub-hierarchy bridge path via ECAM and validates a non-zero subordinate bus window.</summary>
+        /// <param name="segment">PCI segment group number.</param>
+        /// <param name="table">Pointer to the DMAR table base.</param>
+        /// <param name="scopeOff">Byte offset of the Device Scope header.</param>
+        /// <param name="scopeLen">Total byte length of the Device Scope structure (at least 8).</param>
+        /// <param name="outBusRange">Receives the packed (subordinate &lt;&lt; 8) | secondary bus range when valid.</param>
+        /// <returns>True when ECAM returned a valid populated secondary-to-subordinate bus range.</returns>
+        private static bool TryResolveDmarBridgeRange(ushort segment, byte* table, uint scopeOff, byte scopeLen, out ushort outBusRange)
+        {
+            outBusRange = 0;
+            byte curBus = table[scopeOff + 5u];
+            byte secBus = 0;
+            byte subBus = 0;
+            bool validBridge = false;
+            uint pathOff = scopeOff + 6u;
+            uint scopeEnd = scopeOff + scopeLen;
+            while (pathOff + 2u <= scopeEnd)
+            {
+                byte pDev = table[pathOff + 0u];
+                byte pFunc = table[pathOff + 1u];
+                if (!McfgFound || !TryResolveEcamAddress(segment, curBus, pDev, pFunc, 0x18u, out ulong busRegPhys))
+                {
+                    return false;
+                }
+                uint busReg = KernelPlatform.ReadMmioU32(busRegPhys);
+                byte candSec = (byte)((busReg >> 8) & 0xFFu);
+                byte candSub = (byte)((busReg >> 16) & 0xFFu);
+                if (candSec == 0 || candSub < candSec || candSec == 0xFF)
+                {
+                    return false;
+                }
+                secBus = candSec;
+                subBus = candSub;
+                curBus = candSec;
+                validBridge = true;
+                pathOff += 2u;
+            }
+            if (!validBridge)
+            {
+                return false;
+            }
+            outBusRange = (ushort)(((uint)subBus << 8) | secBus);
+            return true;
         }
 
         /// <summary>Parses a validated ACPI IVRS table body into <see cref="_ivhdUnits"/>.</summary>
@@ -931,7 +1036,27 @@ namespace Basalt.Kernel.Io
                         while (cursor + 4u <= blockEnd)
                         {
                             byte entryType = table[cursor];
-                            uint entryLen = entryType < 64u ? 4u : (entryType < 128u ? 8u : 0u);
+                            uint entryLen;
+                            if (entryType < 64u)
+                            {
+                                entryLen = 4u;
+                            }
+                            else if (entryType < 128u)
+                            {
+                                entryLen = 8u;
+                            }
+                            else if (entryType == 0xF0u)
+                            {
+                                if (cursor + 22u > blockEnd)
+                                {
+                                    break;
+                                }
+                                entryLen = 22u + (uint)table[cursor + 21u];
+                            }
+                            else
+                            {
+                                break;
+                            }
                             if (entryLen == 0u || cursor + entryLen > blockEnd)
                             {
                                 break;

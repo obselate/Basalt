@@ -55,13 +55,20 @@ namespace Basalt.Kernel.Arch.X86_64
             {
                 return;
             }
+            bool ready = false;
             for (uint spins = 0; spins < MaxTxPollSpins; spins++)
             {
                 if ((CpuNative.InByte((ushort)(Com1Base + 5)) & 0x20) != 0)
                 {
+                    ready = true;
                     break;
                 }
                 CpuNative.SpinPause();
+            }
+            if (!ready)
+            {
+                IsPresent = false;
+                return;
             }
             CpuNative.OutByte(Com1Base, value);
         }
@@ -70,6 +77,10 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <param name="text">The text string to emit.</param>
         internal static void WriteUnlocked(string text)
         {
+            if (!IsPresent)
+            {
+                return;
+            }
             fixed (char* ptr = text)
             {
                 int len = text.Length;
@@ -89,6 +100,10 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <param name="value">The value to format.</param>
         internal static void WriteHexUnlocked(ulong value)
         {
+            if (!IsPresent)
+            {
+                return;
+            }
             WriteUnlocked("0x");
             for (int shift = 60; shift >= 0; shift -= 4)
             {
@@ -102,6 +117,10 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <param name="value">The value to format.</param>
         internal static void WriteDecUnlocked(ulong value)
         {
+            if (!IsPresent)
+            {
+                return;
+            }
             byte* digits = stackalloc byte[24];
             int count = 0;
             if (value == 0)
@@ -124,6 +143,10 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <param name="value">Raw byte to transmit.</param>
         internal static void WriteByte(byte value)
         {
+            if (!IsPresent)
+            {
+                return;
+            }
             fixed (TicketSpinLock* lk = &SerialLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.SerialTelemetry);
@@ -136,6 +159,10 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <param name="text">The text string to emit.</param>
         internal static void Write(string text)
         {
+            if (!IsPresent)
+            {
+                return;
+            }
             fixed (TicketSpinLock* lk = &SerialLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.SerialTelemetry);
@@ -148,6 +175,10 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <param name="text">The line text to emit.</param>
         internal static void WriteLine(string text)
         {
+            if (!IsPresent)
+            {
+                return;
+            }
             fixed (TicketSpinLock* lk = &SerialLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.SerialTelemetry);
@@ -162,6 +193,10 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <param name="text">The line text to emit.</param>
         internal static void WriteLineUnlocked(string text)
         {
+            if (!IsPresent)
+            {
+                return;
+            }
             WriteUnlocked(text);
             WriteByteUnlocked((byte)'\r');
             WriteByteUnlocked((byte)'\n');
@@ -171,6 +206,10 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <param name="value">The value to format.</param>
         internal static void WriteHex(ulong value)
         {
+            if (!IsPresent)
+            {
+                return;
+            }
             fixed (TicketSpinLock* lk = &SerialLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.SerialTelemetry);
@@ -183,6 +222,10 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <param name="value">The value to format.</param>
         internal static void WriteDec(ulong value)
         {
+            if (!IsPresent)
+            {
+                return;
+            }
             fixed (TicketSpinLock* lk = &SerialLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.SerialTelemetry);

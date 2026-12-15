@@ -147,7 +147,7 @@ public shared class DiagnosticsProgram {
             return
         }
 
-        if SipAbi.VmoMap(0UL, bootInfoVmo, BootInfoVaddr, 0UL, 8192UL, SipAbi.ProtRead, out mapped) != 0L {
+        if SipAbi.VmoMap(0UL, bootInfoVmo, BootInfoVaddr, 0UL, 16384UL, SipAbi.ProtRead, out mapped) != 0L {
             SipAbi.WriteU64(ResultVaddr + 0x00UL, 0xDEAD3A01UL)
             SipAbi.MemoryFence()
             let _ = SipAbi.VmoUnmap(0UL, resVmo, ResultVaddr, 0UL, 4096UL)
@@ -216,7 +216,7 @@ public shared class DiagnosticsProgram {
         if gopVmo != 0UL {
             let _ = SipAbi.CapRevoke(gopVmo, 1UL)
         }
-        let _ = SipAbi.VmoUnmap(0UL, bootInfoVmo, BootInfoVaddr, 0UL, 8192UL)
+        let _ = SipAbi.VmoUnmap(0UL, bootInfoVmo, BootInfoVaddr, 0UL, 16384UL)
         let _ = SipAbi.CapRevoke(bootInfoVmo, 1UL)
         let _ = SipAbi.VmoUnmap(0UL, resVmo, ResultVaddr, 0UL, 4096UL)
         let _ = SipAbi.CapRevoke(resVmo, 1UL)

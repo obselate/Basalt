@@ -39,6 +39,9 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>4 KiB leaf PTE Page Attribute Table selector bit selecting PA4 Write-Combining when PCD=0 and PWT=0 (bit 7).</summary>
         internal const ulong PtePat4K = 1UL << 7;
 
+        /// <summary>2 MiB huge PDE Page Attribute Table selector bit selecting PA4 Write-Combining when PCD=0 and PWT=0 (bit 12).</summary>
+        internal const ulong PtePat2M = 1UL << 12;
+
         /// <summary>IA32_PAT MSR address configuring x86_64 memory cache types.</summary>
         internal const uint MsrPat = 0x277u;
 
@@ -276,7 +279,8 @@ namespace Basalt.Kernel.Arch.X86_64
             if ((pde & PtePresent) != 0 && (pde & PtePs) != 0)
             {
                 ulong basePhys = pde & ~0x1F_FFFFUL;
-                ulong inheritedFlags = pde & (PtePresent | PteWrite | PteNx);
+                ulong inheritedFlags = (pde & (PtePresent | PteWrite | PtePwt | PtePcd | PteNx))
+                    | ((pde & PtePat2M) != 0UL ? PtePat4K : 0UL);
                 ptPhys = AllocZeroTablePhys(isKernelTable: true);
                 if (ptPhys == 0)
                 {

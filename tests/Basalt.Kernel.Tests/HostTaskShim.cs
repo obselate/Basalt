@@ -118,8 +118,8 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Explicit alignment padding.</summary>
         internal ushort TaskMetaPad;
 
-        /// <summary>Fixed array of 256 16-byte <see cref="CapabilitySlot"/> records.</summary>
-        internal fixed byte HandleSlots[256 * 16];
+        /// <summary>Fixed array of 512 16-byte <see cref="CapabilitySlot"/> records.</summary>
+        internal fixed byte HandleSlots[512 * 16];
     }
 
     /// <summary>Static storage buffer holding up to 64 host-test <see cref="TaskControlBlock"/> entries.</summary>
@@ -127,7 +127,7 @@ namespace Basalt.Kernel.Tasks
     internal unsafe struct TaskTableStorage
     {
         /// <summary>Raw byte backing store sized for 64 task control blocks.</summary>
-        internal fixed byte Bytes[64 * 4480];
+        internal fixed byte Bytes[64 * 8576];
     }
 
     /// <summary>Tracks ownership, completion, and hardware teardown status for one consumed task management close in host tests.</summary>
@@ -180,7 +180,7 @@ namespace Basalt.Kernel.Tasks
         internal const int MaxWorklistRegs = 128;
 
         /// <summary>Maximum number of capability handle slots per task.</summary>
-        internal const int MaxHandlesPerTask = 256;
+        internal const int MaxHandlesPerTask = 512;
 
         /// <summary>Maximum wall-clock milliseconds allowed for any host teardown spin wait before failing fast.</summary>
         private const long MaxHostSpinMs = 5000L;

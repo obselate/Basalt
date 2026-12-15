@@ -53,14 +53,17 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Non-zero when ECAP.IR indicates this VT-d unit supports hardware Interrupt Remapping.</summary>
         internal byte HasIr;
 
-        /// <summary>Hardware VT-d Context Entry AW encoding selected for this unit (1 for 3-level 39-bit, 2 for 4-level 48-bit).</summary>
+        /// <summary>Hardware VT-d Context Entry AW encoding selected for this unit (1 for 3-level 39-bit, 2 for 4-level 48-bit, 3 for 5-level 57-bit).</summary>
         internal byte AgawCode;
+
+        /// <summary>Non-zero when this DRHD unit has INCLUDE_PCI_ALL set in ACPI DMAR.</summary>
+        internal byte IncludePciAll;
 
         /// <summary>PCI Bus/Device/Function of the AMD-Vi IOMMU capability function itself.</summary>
         internal ushort IommuPciBdf;
 
-        /// <summary>Bitmask of devices 1..32 whose AMD-Vi DTE already links a dedicated per-device Interrupt Table.</summary>
-        internal uint AmdDeviceIntLinkedMask;
+        /// <summary>Bitmask of devices 1..64 whose AMD-Vi DTE already links a dedicated per-device Interrupt Table.</summary>
+        internal ulong AmdDeviceIntLinkedMask;
 
         /// <summary>MMIO physical base address of the IOMMU register aperture.</summary>
         internal ulong MmioBasePhys;
@@ -83,8 +86,8 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>4 KiB physical address of the 256-entry AMD-Vi Event Log ring buffer.</summary>
         internal ulong EventLogPhys;
 
-        /// <summary>Eight permanent 4 KiB pages sliced into 32 dedicated 1 KiB AMD-Vi per-device Interrupt Remapping Tables.</summary>
-        internal fixed ulong AmdIntTabPages[8];
+        /// <summary>Sixteen permanent 4 KiB pages sliced into 64 dedicated 1 KiB AMD-Vi per-device Interrupt Remapping Tables.</summary>
+        internal fixed ulong AmdIntTabPages[16];
 
         /// <summary>Last MSI-X entry physical address programmed for each IRTE slot whose upper words (+4, +8) are known zero.</summary>
         internal fixed ulong IrteLastMsixPhys[256];
@@ -119,12 +122,12 @@ namespace Basalt.Kernel.Arch.X86_64
         internal ulong FaultIova;
     }
 
-    /// <summary>Static storage holding up to 4 <see cref="HardwareIommuUnitState"/> descriptors.</summary>
+    /// <summary>Static storage holding up to 16 <see cref="HardwareIommuUnitState"/> descriptors.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct HardwareIommuUnitStorage
     {
-        /// <summary>Raw byte backing store sized for 4 hardware IOMMU units.</summary>
-        internal fixed byte Bytes[4 * 2560];
+        /// <summary>Raw byte backing store sized for 16 hardware IOMMU units.</summary>
+        internal fixed byte Bytes[16 * 2688];
     }
 
     /// <summary>Static 16-slot FIFO buffer staging asynchronous hardware IOMMU faults between ISR and scheduler teardown.</summary>
@@ -168,6 +171,9 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>VT-d Fault Event Upper Address Register offset.</summary>
         private const uint VtdRegFeuaddr = 0x44u;
 
+        /// <summary>VT-d Protected Memory Enable Register offset.</summary>
+        private const uint VtdRegPmen = 0x64u;
+
         /// <summary>VT-d Invalidation Queue Tail Register offset.</summary>
         private const uint VtdRegIqt = 0x88u;
 
@@ -199,7 +205,7 @@ namespace Basalt.Kernel.Arch.X86_64
         private const uint VtdGcmdPreserveMask = VtdGcmdTe | VtdGcmdQie | VtdGcmdIre;
 
         /// <summary>Maximum hardware IOMMU units managed concurrently.</summary>
-        internal const int MaxUnits = 4;
+        internal const int MaxUnits = 16;
 
         /// <summary>Capacity of the pending hardware IOMMU fault FIFO.</summary>
         private const int MaxPendingFaults = 16;
@@ -286,7 +292,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 }
             }
 
-            AcpiIommu.ParseFromRsdp(CpuIdFloor.RsdpPhysicalAddress);
+            AcpiIommu.ParseMcfgFromRsdp(CpuIdFloor.RsdpPhysicalAddress);
 
             if (AcpiIommu.McfgFound)
             {
@@ -300,7 +306,15 @@ namespace Basalt.Kernel.Arch.X86_64
                         PageTables.MapKernelMmio2M(p);
                     }
                 }
-                KernelPlatform.FlushTlbGlobal();
+                ulong onlineCount = CpuLocal.IsInitialized ? CpuLocal.OnlineCpuCount : 1UL;
+                ulong allMask = onlineCount >= 64UL ? 0xFFFF_FFFF_FFFF_FFFFUL : ((1UL << (int)onlineCount) - 1UL);
+                KernelPlatform.ShootdownTlb(allMask, 0UL, fullFlush: true);
+            }
+
+            AcpiIommu.ParseIommuTablesFromRsdp(CpuIdFloor.RsdpPhysicalAddress);
+
+            if (AcpiIommu.McfgFound)
+            {
                 PciConfig.DiscoverEndpoints(maxBusToScan: 255);
 
                 for (uint id = 1u; id <= IommuDomainStore.MaxDevices; id++)
@@ -375,6 +389,7 @@ namespace Basalt.Kernel.Arch.X86_64
         {
             uint unitLimit = AcpiIommu.DrhdCount < MaxUnits ? AcpiIommu.DrhdCount : (uint)MaxUnits;
             bool any39BitUnit = false;
+            bool any57BitOnlyUnit = false;
             bool allCoherent = true;
             bool anyUnitHasIr = false;
 
@@ -403,7 +418,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 bool hasIr = (ecap & (1UL << 3)) != 0;
                 bool hasQi = (ecap & (1UL << 1)) != 0;
                 uint sagaw = (uint)((cap >> 8) & 0x1FUL);
-                if (!hasQi || (sagaw & 0x06u) == 0u)
+                if (!hasQi || (sagaw & 0x0Eu) == 0u)
                 {
                     return false;
                 }
@@ -411,7 +426,11 @@ namespace Basalt.Kernel.Arch.X86_64
                 {
                     anyUnitHasIr = true;
                 }
-                if ((sagaw & 0x04u) == 0u)
+                if ((sagaw & 0x06u) == 0u && (sagaw & 0x08u) != 0u)
+                {
+                    any57BitOnlyUnit = true;
+                }
+                else if ((sagaw & 0x04u) == 0u)
                 {
                     any39BitUnit = true;
                 }
@@ -426,6 +445,9 @@ namespace Basalt.Kernel.Arch.X86_64
                 return false;
             }
 
+            int swSlptLevels = any57BitOnlyUnit ? 5 : 4;
+            byte swAgawCode = any57BitOnlyUnit ? (byte)3 : (byte)2;
+
             for (uint u = 0; u < unitLimit; u++)
             {
                 DmarDrhdUnit* drhd = AcpiIommu.GetDrhdUnit(u);
@@ -434,7 +456,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 ulong ecap = KernelPlatform.ReadMmioU64(mmio + VtdRegEcap);
                 bool hasIr = (ecap & (1UL << 3)) != 0;
                 uint sagaw = (uint)((cap >> 8) & 0x1FUL);
-                byte unitAgaw = (sagaw & 0x04u) != 0u ? (byte)2 : (byte)1;
+                byte unitAgaw = (sagaw & 0x04u) != 0u ? (byte)2 : ((sagaw & 0x02u) != 0u ? (byte)1 : (byte)3);
 
                 ulong rootPhys = PhysicalAllocator.AllocZeroFrame4K();
                 ulong irtaPhys = hasIr ? PhysicalAllocator.AllocZeroFrame4K() : 0UL;
@@ -471,11 +493,11 @@ namespace Basalt.Kernel.Arch.X86_64
                         }
                         if (dev->HasRmrr != 0)
                         {
-                            if (!IommuDomainStore.TryBuildPermanentRmrrSlpt(dev, IommuBackendKind.IntelVtd, 4, coherent, out ulong rmrrRoot))
+                            if (!IommuDomainStore.TryBuildPermanentRmrrSlpt(dev, IommuBackendKind.IntelVtd, swSlptLevels, coherent, out ulong rmrrRoot))
                             {
                                 return false;
                             }
-                            ulong hwRmrrRoot = IommuDomainStore.ResolveVtdUnitSlptRoot(rmrrRoot, unitAgaw);
+                            ulong hwRmrrRoot = IommuDomainStore.ResolveVtdUnitSlptRoot(rmrrRoot, unitAgaw, swSlptLevels);
                             if (hwRmrrRoot == 0UL)
                             {
                                 return false;
@@ -505,11 +527,40 @@ namespace Basalt.Kernel.Arch.X86_64
                 st->PsiSupported = (cap & (1UL << 39)) != 0UL ? (byte)1 : (byte)0;
                 st->HasIr = hasIr ? (byte)1 : (byte)0;
                 st->AgawCode = unitAgaw;
+                st->IncludePciAll = (drhd->Flags & AcpiIommu.DrhdFlagIncludePciAll) != 0 ? (byte)1 : (byte)0;
                 st->MmioBasePhys = mmio;
                 st->RootTablePhys = rootPhys;
                 st->IrtaTablePhys = irtaPhys;
                 st->QiRingPhys = qiRingPhys;
                 st->QiStatusPhys = qiStatPhys;
+
+                uint pmen = KernelPlatform.ReadMmioU32(mmio + VtdRegPmen);
+                if ((pmen & ((1u << 31) | 1u)) != 0u)
+                {
+                    KernelPlatform.WriteMmioU32(mmio + VtdRegPmen, 0u);
+                    for (uint w = 0; w < 10_000_000u; w++)
+                    {
+                        if ((KernelPlatform.ReadMmioU32(mmio + VtdRegPmen) & 1u) == 0u)
+                        {
+                            break;
+                        }
+                        if ((w & 0x3FFu) == 0u)
+                        {
+                            TlbShootdown.ServicePendingIfTargeted();
+                        }
+                        CpuNative.SpinPause();
+                    }
+                }
+
+                uint preGsts = KernelPlatform.ReadMmioU32(mmio + VtdRegGsts);
+                if ((preGsts & VtdGcmdIre) != 0u && !SetVtdGcmdBit(mmio, VtdGcmdIre, enable: false))
+                {
+                    return false;
+                }
+                if ((preGsts & VtdGcmdQie) != 0u && !SetVtdGcmdBit(mmio, VtdGcmdQie, enable: false))
+                {
+                    return false;
+                }
 
                 if (st->RequireWbf != 0)
                 {
@@ -559,7 +610,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 uint bspApic = AcpiMadt.BspApicId;
                 KernelPlatform.WriteMmioU32(mmio + VtdRegFedata, LocalApic.VectorIommuFault);
                 KernelPlatform.WriteMmioU32(mmio + VtdRegFeaddr, 0xFEE0_0000u | ((bspApic & 0xFFu) << 12));
-                KernelPlatform.WriteMmioU32(mmio + VtdRegFeuaddr, bspApic >> 8);
+                KernelPlatform.WriteMmioU32(mmio + VtdRegFeuaddr, bspApic & 0xFFFF_FF00u);
                 KernelPlatform.WriteMmioU32(mmio + VtdRegFectl, 0u);
 
                 ActiveUnitCount++;
@@ -572,8 +623,8 @@ namespace Basalt.Kernel.Arch.X86_64
 
             IommuDomainStore.ActivateHardware(
                 IommuBackendKind.IntelVtd,
-                4,
-                2,
+                swSlptLevels,
+                swAgawCode,
                 allCoherent,
                 maxIovaOverride: any39BitUnit ? (1UL << 39) : 0UL);
             return true;
@@ -782,6 +833,7 @@ namespace Basalt.Kernel.Arch.X86_64
                                 KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 1u);
                             }
                             irUnit->IrteMsixUnmasked[irteIndex] = 0;
+                            irUnit->IrteLastMsixPhys[irteIndex] = 0UL;
                             irte[0] = 0UL;
                             irte[1] = 0UL;
                             KernelPlatform.FlushCacheLineIfNeeded((ulong)irte, irUnit->Coherent != 0);
@@ -1030,15 +1082,23 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <returns>Pointer to the IR-capable unit, or null if none exists on <paramref name="segment"/>.</returns>
         private static HardwareIommuUnitState* FindIrUnitForSegmentLocked(ushort segment)
         {
+            HardwareIommuUnitState* fallback = null;
             for (uint u = 0; u < ActiveUnitCount; u++)
             {
                 HardwareIommuUnitState* cand = GetUnitPtr(u);
                 if (cand->Active != 0 && cand->Segment == segment && cand->HasIr != 0)
                 {
-                    return cand;
+                    if (cand->IncludePciAll != 0)
+                    {
+                        return cand;
+                    }
+                    if (fallback == null)
+                    {
+                        fallback = cand;
+                    }
                 }
             }
-            return null;
+            return fallback;
         }
 
         /// <summary>Writes a VT-d Context Entry for <paramref name="bdf"/> and executes synchronous Context-Cache and IOTLB invalidation under IommuHwLock.</summary>
@@ -1143,6 +1203,10 @@ namespace Basalt.Kernel.Arch.X86_64
                 {
                     return true;
                 }
+                if ((i & 0x3FFu) == 0u)
+                {
+                    TlbShootdown.ServicePendingIfTargeted();
+                }
                 CpuNative.SpinPause();
             }
             return false;
@@ -1162,6 +1226,10 @@ namespace Basalt.Kernel.Arch.X86_64
                 {
                     return true;
                 }
+                if ((i & 0x3FFu) == 0u)
+                {
+                    TlbShootdown.ServicePendingIfTargeted();
+                }
                 CpuNative.SpinPause();
             }
             return false;
@@ -1179,6 +1247,10 @@ namespace Basalt.Kernel.Arch.X86_64
                 if ((KernelPlatform.ReadMmioU32(mmio + VtdRegGsts) & VtdGcmdWbf) == 0u)
                 {
                     return true;
+                }
+                if ((i & 0x3FFu) == 0u)
+                {
+                    TlbShootdown.ServicePendingIfTargeted();
                 }
                 CpuNative.SpinPause();
             }
@@ -1222,6 +1294,10 @@ namespace Basalt.Kernel.Arch.X86_64
                 {
                     return true;
                 }
+                if (i != 0u && (i & 0x3FFu) == 0u)
+                {
+                    TlbShootdown.ServicePendingIfTargeted();
+                }
                 CpuNative.SpinPause();
             }
             return false;
@@ -1262,6 +1338,10 @@ namespace Basalt.Kernel.Arch.X86_64
                 if (KernelPlatform.AtomicLoadAcquireU32(statusWord) == seq)
                 {
                     return true;
+                }
+                if (i != 0u && (i & 0x3FFu) == 0u)
+                {
+                    TlbShootdown.ServicePendingIfTargeted();
                 }
                 CpuNative.SpinPause();
             }

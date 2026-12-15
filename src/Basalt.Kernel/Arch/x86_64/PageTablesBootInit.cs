@@ -26,6 +26,9 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>CR0 Write Protect bit enforcing read-only pages in Ring 0 (bit 16).</summary>
         private const ulong Cr0Wp = 1UL << 16;
 
+        /// <summary>CR4 Page Global Enable bit cleared consistently across BSP and APs (bit 7).</summary>
+        private const ulong Cr4Pge = 1UL << 7;
+
         /// <summary>CR4 OSFXSR bit enabling SSE state save/restore (bit 9).</summary>
         private const ulong Cr4Osfxsr = 1UL << 9;
 
@@ -98,16 +101,33 @@ namespace Basalt.Kernel.Arch.X86_64
                 PageTables.Map2M(PageTables.Pml4Physical, PageTables.HigherHalfBase + phys, phys, rwNx2M);
             }
 
+            ulong bootRsp = CpuNative.ReadRsp();
+            EnsureDualMapped2M(imageBase, imageBase + sizeOfImage, mapLimit, rwNx2M);
+            ulong rspLow = bootRsp > PageTables.Page2M ? (bootRsp - PageTables.Page2M) : 0UL;
+            EnsureDualMapped2M(rspLow, bootRsp + PageTables.Page2M, mapLimit, rwNx2M);
+            if (CpuIdFloor.RsdpPhysicalAddress != 0UL)
+            {
+                EnsureDualMapped2M(CpuIdFloor.RsdpPhysicalAddress, CpuIdFloor.RsdpPhysicalAddress + PageTables.Page2M, mapLimit, rwNx2M);
+            }
+
             if (GopConsole.FrameBufferBase != 0 && GopConsole.FrameBufferSize != 0)
             {
-                ulong fbStart2M = GopConsole.FrameBufferBase & ~(PageTables.Page2M - 1);
-                ulong fbEnd2M = (GopConsole.FrameBufferBase + GopConsole.FrameBufferSize + PageTables.Page2M - 1) & ~(PageTables.Page2M - 1);
-                if (fbEnd2M > fbStart2M && fbEnd2M > mapLimit)
+                ulong fbStart4K = GopConsole.FrameBufferBase & ~(PageTables.Page4K - 1UL);
+                ulong fbEnd4K = (GopConsole.FrameBufferBase + GopConsole.FrameBufferSize + PageTables.Page4K - 1UL) & ~(PageTables.Page4K - 1UL);
+                ulong wcNx2M = PageTables.PtePresent | PageTables.PteWrite | PageTables.PtePat2M | PageTables.PteNx;
+                ulong wcNx4K = PageTables.PtePresent | PageTables.PteWrite | PageTables.PtePat4K | PageTables.PteNx;
+                ulong cur = fbStart4K;
+                while (cur < fbEnd4K)
                 {
-                    ulong mapStart = fbStart2M < mapLimit ? mapLimit : fbStart2M;
-                    for (ulong phys = mapStart; phys < fbEnd2M; phys += PageTables.Page2M)
+                    if ((cur & (PageTables.Page2M - 1UL)) == 0UL && (fbEnd4K - cur) >= PageTables.Page2M)
                     {
-                        PageTables.Map2M(PageTables.Pml4Physical, PageTables.HigherHalfBase + phys, phys, rwNx2M);
+                        PageTables.Map2M(PageTables.Pml4Physical, PageTables.HigherHalfBase + cur, cur, wcNx2M);
+                        cur += PageTables.Page2M;
+                    }
+                    else
+                    {
+                        PageTables.Split2MAndSet4K(PageTables.Pml4Physical, PageTables.HigherHalfBase + cur, cur, wcNx4K);
+                        cur += PageTables.Page4K;
                     }
                 }
             }
@@ -267,8 +287,12 @@ namespace Basalt.Kernel.Arch.X86_64
                 return false;
             }
 
-            ulong cr4 = CpuNative.ReadCr4();
-            ulong desiredCr4 = Cr4Osfxsr | Cr4Osxmmexcpt | Cr4Umip | Cr4Fsgsbase | Cr4Osxsave | Cr4Smep | Cr4Smap;
+            ulong cr4 = CpuNative.ReadCr4() & ~Cr4Pge;
+            ulong desiredCr4 = Cr4Osfxsr | Cr4Osxmmexcpt | Cr4Fsgsbase | Cr4Osxsave | Cr4Smep | Cr4Smap;
+            if (CpuIdFloor.HasUmip)
+            {
+                desiredCr4 |= Cr4Umip;
+            }
             if (CpuIdFloor.HasPcid)
             {
                 desiredCr4 |= Cr4Pcide;
@@ -298,6 +322,30 @@ namespace Basalt.Kernel.Arch.X86_64
             SerialCom1.WriteDec(leafCount);
             SerialCom1.WriteLine(" leaf mappings)");
             return true;
+        }
+
+        /// <summary>Ensures any 2 MiB physical pages in [<paramref name="startPhys"/>, <paramref name="endPhys"/>) above <paramref name="mapLimit"/> are mapped in both lower and higher halves.</summary>
+        /// <param name="startPhys">Inclusive physical start address.</param>
+        /// <param name="endPhys">Exclusive physical end address.</param>
+        /// <param name="mapLimit">Upper physical address already identity and direct mapped.</param>
+        /// <param name="flags">2 MiB leaf page flags.</param>
+        private static void EnsureDualMapped2M(ulong startPhys, ulong endPhys, ulong mapLimit, ulong flags)
+        {
+            if (endPhys <= mapLimit || endPhys <= startPhys)
+            {
+                return;
+            }
+            ulong start2M = startPhys & ~(PageTables.Page2M - 1UL);
+            ulong end2M = (endPhys + PageTables.Page2M - 1UL) & ~(PageTables.Page2M - 1UL);
+            if (start2M < mapLimit)
+            {
+                start2M = mapLimit;
+            }
+            for (ulong phys = start2M; phys < end2M; phys += PageTables.Page2M)
+            {
+                PageTables.Map2M(PageTables.Pml4Physical, phys, phys, flags);
+                PageTables.Map2M(PageTables.Pml4Physical, PageTables.HigherHalfBase + phys, phys, flags);
+            }
         }
     }
 }

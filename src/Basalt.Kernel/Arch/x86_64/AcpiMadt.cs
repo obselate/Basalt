@@ -80,6 +80,21 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>True when the ACPI FADT PM Timer counter is 32-bit wide rather than 24-bit.</summary>
         internal static bool PmTimerIs32Bit;
 
+        /// <summary>True when FADT bit 20 advertises HW-Reduced ACPI (no legacy PM Timer or fixed-hardware registers).</summary>
+        internal static bool HwReducedAcpi;
+
+        /// <summary>True when FADT bit 10 advertises an ACPI RESET_REG system reset register.</summary>
+        internal static bool ResetRegSupported;
+
+        /// <summary>ACPI Generic Address Structure space ID for RESET_REG (0 for MMIO, 1 for System I/O).</summary>
+        internal static byte ResetRegSpace;
+
+        /// <summary>Byte value written to <see cref="ResetRegAddr"/> to trigger a hardware reset.</summary>
+        internal static byte ResetValue;
+
+        /// <summary>Physical MMIO address or I/O port address of ACPI FADT RESET_REG.</summary>
+        internal static ulong ResetRegAddr;
+
         /// <summary>True when MADT contained at least one Type 9 Processor Local x2APIC entry.</summary>
         internal static bool HasX2ApicEntries;
 
@@ -168,6 +183,11 @@ namespace Basalt.Kernel.Arch.X86_64
             BspApicId = bspApicId;
             PmTimerPort = 0;
             PmTimerIs32Bit = false;
+            HwReducedAcpi = false;
+            ResetRegSupported = false;
+            ResetRegSpace = 0;
+            ResetValue = 0;
+            ResetRegAddr = 0;
             HasX2ApicEntries = false;
 
             fixed (CpuApicIdStorage* storage = &CpuApicIds)
@@ -263,9 +283,9 @@ namespace Basalt.Kernel.Arch.X86_64
                 if (entryType == 0 && entryLen >= 8)
                 {
                     uint flags = *(uint*)(madt + offset + 4u);
-                    if ((flags & 3u) != 0)
+                    uint apicId = madt[offset + 3u];
+                    if ((flags & 1u) != 0 && apicId != 0xFFu)
                     {
-                        uint apicId = madt[offset + 3u];
                         AddUniqueApicId(apicId);
                     }
                 }
@@ -280,9 +300,9 @@ namespace Basalt.Kernel.Arch.X86_64
                 else if (entryType == 9 && entryLen >= 16)
                 {
                     uint flags = *(uint*)(madt + offset + 8u);
-                    if ((flags & 3u) != 0)
+                    uint x2ApicId = *(uint*)(madt + offset + 4u);
+                    if ((flags & 1u) != 0 && x2ApicId != 0xFFFF_FFFFu)
                     {
-                        uint x2ApicId = *(uint*)(madt + offset + 4u);
                         HasX2ApicEntries = true;
                         AddUniqueApicId(x2ApicId);
                     }
@@ -306,6 +326,34 @@ namespace Basalt.Kernel.Arch.X86_64
 
             uint flags = *(uint*)(fadt + 112u);
             PmTimerIs32Bit = (flags & (1u << 8)) != 0;
+            HwReducedAcpi = (flags & (1u << 20)) != 0;
+            ResetRegSupported = (flags & (1u << 10)) != 0;
+
+            if (ResetRegSupported && length >= 129u)
+            {
+                byte rSpace = fadt[116u];
+                ulong rAddr = *(ulong*)(fadt + 120u);
+                byte rVal = fadt[128u];
+                if ((rSpace == 0 || rSpace == 1) && rAddr != 0UL)
+                {
+                    ResetRegSpace = rSpace;
+                    ResetRegAddr = rAddr;
+                    ResetValue = rVal;
+                }
+                else
+                {
+                    ResetRegSupported = false;
+                }
+            }
+            else
+            {
+                ResetRegSupported = false;
+            }
+
+            if (HwReducedAcpi)
+            {
+                return;
+            }
 
             if (length >= 220u)
             {

@@ -26,30 +26,66 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>UEFI GOP pixel format enumeration value captured from EFI_GRAPHICS_OUTPUT_MODE_INFORMATION.</summary>
         internal static uint PixelFormat;
 
-        /// <summary>Queries UEFI LocateProtocol for GOP and records framebuffer geometry before ExitBootServices.</summary>
+        /// <summary>Queries UEFI ConsoleOutHandle then LocateProtocol for GOP and validates framebuffer geometry before ExitBootServices.</summary>
         /// <param name="systemTable">Pointer to the UEFI system table.</param>
-        /// <returns>True when a valid linear framebuffer was discovered.</returns>
+        /// <returns>True when a valid linear 32-bit pixel framebuffer was discovered.</returns>
         internal static bool Initialize(EfiSystemTable* systemTable)
         {
+            if (systemTable == null || systemTable->BootServices == null)
+            {
+                return false;
+            }
             EfiGuid guid = EfiGuids.GraphicsOutputProtocol;
             void* iface = null;
-            ulong status = systemTable->BootServices->LocateProtocol(&guid, null, &iface);
-            if (status != 0 || iface == null)
+            if (systemTable->ConsoleOutHandle != null &&
+                systemTable->BootServices->HandleProtocol(systemTable->ConsoleOutHandle, &guid, &iface) == 0 &&
+                TryAdoptGopInterface(iface))
+            {
+                return true;
+            }
+            iface = null;
+            if (systemTable->BootServices->LocateProtocol(&guid, null, &iface) == 0 &&
+                TryAdoptGopInterface(iface))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>Validates a candidate UEFI GOP interface and adopts its linear framebuffer geometry when safe.</summary>
+        /// <param name="iface">Raw protocol interface pointer returned by HandleProtocol or LocateProtocol.</param>
+        /// <returns>True when the GOP mode exposes a bounded linear 32-bit framebuffer.</returns>
+        private static bool TryAdoptGopInterface(void* iface)
+        {
+            if (iface == null)
             {
                 return false;
             }
             EfiGraphicsOutputProtocol* gop = (EfiGraphicsOutputProtocol*)iface;
-            if (gop->Mode == null || gop->Mode->Info == null || gop->Mode->FrameBufferBase == 0)
+            if (gop->Mode == null || gop->Mode->Info == null || gop->Mode->FrameBufferBase == 0 || gop->Mode->FrameBufferSize == 0)
+            {
+                return false;
+            }
+            uint pixelFmt = gop->Mode->Info->PixelFormat;
+            uint width = gop->Mode->Info->HorizontalResolution;
+            uint height = gop->Mode->Info->VerticalResolution;
+            uint stride = gop->Mode->Info->PixelsPerScanLine;
+            if (pixelFmt >= 3u || width == 0u || height == 0u || stride < width)
+            {
+                return false;
+            }
+            ulong minBytes = (ulong)height * (ulong)stride * 4UL;
+            if (minBytes == 0UL || minBytes > gop->Mode->FrameBufferSize)
             {
                 return false;
             }
             FrameBufferBase = gop->Mode->FrameBufferBase;
             PhysicalBase = gop->Mode->FrameBufferBase;
             FrameBufferSize = gop->Mode->FrameBufferSize;
-            Width = gop->Mode->Info->HorizontalResolution;
-            Height = gop->Mode->Info->VerticalResolution;
-            Stride = gop->Mode->Info->PixelsPerScanLine;
-            PixelFormat = gop->Mode->Info->PixelFormat;
+            Width = width;
+            Height = height;
+            Stride = stride;
+            PixelFormat = pixelFmt;
             return true;
         }
 

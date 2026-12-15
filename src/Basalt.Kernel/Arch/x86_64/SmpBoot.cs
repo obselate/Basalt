@@ -12,8 +12,11 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>CR0 Write Protect bit enforced on every AP (bit 16).</summary>
         private const ulong Cr0Wp = 1UL << 16;
 
-        /// <summary>CR4 protection and extended state feature mask enforced on every AP.</summary>
-        private const ulong ApCr4BaseMask = (1UL << 9) | (1UL << 10) | (1UL << 11) | (1UL << 16) | (1UL << 18) | (1UL << 20) | (1UL << 21);
+        /// <summary>CR4 protection and extended state feature mask enforced on every AP (without opportunistic UMIP).</summary>
+        private const ulong ApCr4BaseMask = (1UL << 9) | (1UL << 10) | (1UL << 16) | (1UL << 18) | (1UL << 20) | (1UL << 21);
+
+        /// <summary>CR4 UMIP bit enabled on APs when supported by the processor.</summary>
+        private const ulong Cr4Umip = 1UL << 11;
 
         /// <summary>CR4 PCIDE bit enabled on APs when supported by the processor.</summary>
         private const ulong Cr4Pcide = 1UL << 17;
@@ -109,29 +112,35 @@ namespace Basalt.Kernel.Arch.X86_64
             return true;
         }
 
-        /// <summary>Selects a 4 KiB-aligned conventional memory page in [0x8000, 0x70000] for the real-mode AP startup trampoline.</summary>
+        /// <summary>Selects a 4 KiB-aligned low-memory page in [0x8000, 0x9F000) for the real-mode AP startup trampoline (preferring Conventional Memory, falling back to reclaimable UEFI Loader/BootServices types).</summary>
         /// <param name="memMapBuffer">Captured UEFI memory map bytes.</param>
         /// <param name="memMapSize">Valid byte length of the memory map.</param>
         /// <param name="descriptorSize">Stride of each descriptor in bytes.</param>
-        /// <returns>4 KiB-aligned low physical address below 1 MiB, or 0 if no conventional page is available.</returns>
+        /// <returns>4 KiB-aligned low physical address below 1 MiB, or 0 if no usable page is available.</returns>
         internal static ulong SelectTrampolinePage(byte* memMapBuffer, nuint memMapSize, nuint descriptorSize)
         {
             if (memMapBuffer != null && descriptorSize >= (nuint)sizeof(EfiMemoryDescriptor))
             {
                 nuint count = memMapSize / descriptorSize;
-                for (nuint i = 0; i < count; i++)
+                for (int pass = 0; pass < 2; pass++)
                 {
-                    EfiMemoryDescriptor* d = (EfiMemoryDescriptor*)(memMapBuffer + (i * descriptorSize));
-                    if (d->Type != 7u || d->NumberOfPages == 0)
+                    for (nuint i = 0; i < count; i++)
                     {
-                        continue;
-                    }
-                    ulong start = d->PhysicalStart;
-                    ulong end = start + (d->NumberOfPages * PhysicalAllocator.Page4K);
-                    ulong candidate = start < 0x8000UL ? 0x8000UL : ((start + 0xFFFUL) & ~0xFFFUL);
-                    if (candidate >= 0x8000UL && candidate + PhysicalAllocator.Page4K <= 0x70000UL && candidate + PhysicalAllocator.Page4K <= end)
-                    {
-                        return candidate;
+                        EfiMemoryDescriptor* d = (EfiMemoryDescriptor*)(memMapBuffer + (i * descriptorSize));
+                        bool eligible = pass == 0
+                            ? (d->Type == 7u)
+                            : (d->Type >= 1u && d->Type <= 4u);
+                        if (!eligible || d->NumberOfPages == 0)
+                        {
+                            continue;
+                        }
+                        ulong start = d->PhysicalStart;
+                        ulong end = start + (d->NumberOfPages * PhysicalAllocator.Page4K);
+                        ulong candidate = start < 0x8000UL ? 0x8000UL : ((start + 0xFFFUL) & ~0xFFFUL);
+                        if (candidate >= 0x8000UL && candidate + PhysicalAllocator.Page4K <= 0x9F000UL && candidate + PhysicalAllocator.Page4K <= end)
+                        {
+                            return candidate;
+                        }
                     }
                 }
             }
@@ -205,7 +214,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 apEntryVirt += PageTables.HigherHalfBase;
             }
             *(ulong*)(mbox + 0x50) = apEntryVirt;
-            ulong sanitizedApCr4 = (1UL << 5) | ApCr4BaseMask | (CpuIdFloor.HasPcid ? Cr4Pcide : 0UL);
+            ulong sanitizedApCr4 = (1UL << 5) | ApCr4BaseMask | (CpuIdFloor.HasUmip ? Cr4Umip : 0UL) | (CpuIdFloor.HasPcid ? Cr4Pcide : 0UL);
             *(ulong*)(mbox + 0x60) = sanitizedApCr4;
             *(ulong*)(mbox + 0x68) = CpuIdFloor.Xcr0Mask;
 
@@ -294,6 +303,10 @@ namespace Basalt.Kernel.Arch.X86_64
             CpuNative.WriteMsr(PageTables.MsrPat, PageTables.PatMsrValue);
 
             ulong cr4 = (1UL << 5) | ApCr4BaseMask;
+            if (CpuIdFloor.HasUmip)
+            {
+                cr4 |= Cr4Umip;
+            }
             if (CpuIdFloor.HasPcid)
             {
                 cr4 |= Cr4Pcide;

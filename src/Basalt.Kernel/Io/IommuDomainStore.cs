@@ -224,12 +224,12 @@ namespace Basalt.Kernel.Io
         internal uint Pad3;
     }
 
-    /// <summary>Static storage buffer holding up to 32 <see cref="DeviceDescriptor"/> records.</summary>
+    /// <summary>Static storage buffer holding up to 64 <see cref="DeviceDescriptor"/> records.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct DeviceTableStorage
     {
-        /// <summary>Raw byte backing store sized for 32 device descriptors.</summary>
-        internal fixed byte Bytes[32 * 384];
+        /// <summary>Raw byte backing store sized for 64 device descriptors.</summary>
+        internal fixed byte Bytes[64 * 384];
     }
 
     /// <summary>Static storage buffer holding up to 128 <see cref="DmaBindingEntry"/> records.</summary>
@@ -248,19 +248,19 @@ namespace Basalt.Kernel.Io
         internal fixed byte Bytes[64 * 64];
     }
 
-    /// <summary>Static storage tracking up to 1024 permanent boot IOMMU hardware table physical frame addresses.</summary>
+    /// <summary>Static storage tracking up to 8192 permanent boot IOMMU hardware table physical frame addresses.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct PermanentIommuFrameStorage
     {
         /// <summary>4 KiB-aligned physical frame addresses owned permanently by boot IOMMU hardware tables.</summary>
-        internal fixed ulong Frames[1024];
+        internal fixed ulong Frames[8192];
     }
 
     /// <summary>Implements dual-target IOMMU domain tables, Second-Level Page Tables, Calls 12..14, IRQ events, and HW-01 synchronous teardown.</summary>
     internal static unsafe class IommuDomainStore
     {
         /// <summary>Maximum PCIe endpoint devices tracked in static kernel storage.</summary>
-        internal const int MaxDevices = 32;
+        internal const int MaxDevices = 64;
 
         /// <summary>Maximum concurrent VMO-to-IOVA DMA bindings across all devices.</summary>
         internal const int MaxDmaBindings = 128;
@@ -269,7 +269,7 @@ namespace Basalt.Kernel.Io
         internal const int MaxIrqEvents = 64;
 
         /// <summary>Maximum permanent boot IOMMU hardware table 4 KiB frames tracked for KernelAudit.</summary>
-        internal const int MaxPermanentHwFrames = 1024;
+        internal const int MaxPermanentHwFrames = 8192;
 
         /// <summary>Maximum 4 KiB pages permitted per DMAR RMRR region when constructing 1-to-1 SLPT mappings (256 MiB).</summary>
         private const ulong MaxRmrrPagesPerRegion = 65536UL;
@@ -854,31 +854,42 @@ namespace Basalt.Kernel.Io
             return true;
         }
 
-        /// <summary>Resolves the hardware SLPT root physical address for a VT-d unit from a 4-level software SLPT root.</summary>
-        /// <param name="fourLevelRootPhys">4 KiB physical address of the 4-level software SLPT PML4 root.</param>
-        /// <param name="unitAgaw">Target unit AW encoding (1 for 3-level 39-bit PDPT root, 2 for 4-level 48-bit PML4 root).</param>
+        /// <summary>Resolves the hardware SLPT root physical address for a VT-d unit from a 4-level or 5-level software SLPT root.</summary>
+        /// <param name="softwareRootPhys">4 KiB physical address of the software SLPT root table.</param>
+        /// <param name="unitAgaw">Target unit AW encoding (1 for 3-level 39-bit, 2 for 4-level 48-bit, 3 for 5-level 57-bit).</param>
+        /// <param name="softwareLevels">Software SLPT depth (defaults to active <see cref="SlptLevels"/> when 0).</param>
         /// <returns>4 KiB physical root address matching <paramref name="unitAgaw"/>, or 0 if unmapped.</returns>
-        internal static ulong ResolveVtdUnitSlptRoot(ulong fourLevelRootPhys, byte unitAgaw)
+        internal static ulong ResolveVtdUnitSlptRoot(ulong softwareRootPhys, byte unitAgaw, int softwareLevels = 0)
         {
-            if (fourLevelRootPhys == 0UL)
+            if (softwareRootPhys == 0UL)
             {
                 return 0UL;
             }
-            ulong alignedRoot = fourLevelRootPhys & PageTables.AddrMask;
-            if (unitAgaw == 1)
+            int swLevels = softwareLevels != 0 ? softwareLevels : (SlptLevels != 0 ? SlptLevels : 4);
+            int targetLevels = unitAgaw == 1 ? 3 : (unitAgaw == 3 ? 5 : 4);
+            ulong curPhys = softwareRootPhys & PageTables.AddrMask;
+            if (targetLevels > swLevels)
             {
-                ulong pml4e0 = *(ulong*)KernelPlatform.PhysToVirt(alignedRoot);
-                return (pml4e0 & 1UL) != 0UL ? (pml4e0 & PageTables.AddrMask) : 0UL;
+                return 0UL;
             }
-            return alignedRoot;
+            for (int d = swLevels; d > targetLevels; d--)
+            {
+                ulong entry0 = *(ulong*)KernelPlatform.PhysToVirt(curPhys);
+                if ((entry0 & 1UL) == 0UL)
+                {
+                    return 0UL;
+                }
+                curPhys = entry0 & PageTables.AddrMask;
+            }
+            return curPhys;
         }
 
         /// <summary>Activates the IOMMU capability layer with verified DMA and interrupt remapping parameters.</summary>
         /// <param name="kind">Active hardware backend kind (Intel VT-d or AMD-Vi).</param>
-        /// <param name="slptLevels">Number of SLPT page-table levels (3 for 39-bit, 4 for 48-bit).</param>
-        /// <param name="agawCode">VT-d Context Entry AW code (1 or 2).</param>
+        /// <param name="slptLevels">Number of SLPT page-table levels (3 for 39-bit, 4 for 48-bit, 5 for 57-bit).</param>
+        /// <param name="agawCode">VT-d Context Entry AW code (1, 2, or 3).</param>
         /// <param name="coherent">True when hardware IOMMU page walks snoop CPU caches.</param>
-        /// <param name="maxIovaOverride">Optional exclusive maximum IOVA ceiling when heterogeneous units mix 3-level and 4-level widths, or 0 for default.</param>
+        /// <param name="maxIovaOverride">Optional exclusive maximum IOVA ceiling when heterogeneous units mix widths, or 0 for default.</param>
         internal static void ActivateHardware(IommuBackendKind kind, int slptLevels, byte agawCode, bool coherent, ulong maxIovaOverride = 0UL)
         {
             BackendKind = (kind == IommuBackendKind.IntelVtd || kind == IommuBackendKind.AmdVi)
@@ -886,7 +897,7 @@ namespace Basalt.Kernel.Io
                 : IommuBackendKind.None;
             IsHardwareActive = BackendKind != IommuBackendKind.None;
             IsPageWalkCoherent = coherent;
-            SlptLevels = slptLevels == 3 ? 3 : 4;
+            SlptLevels = slptLevels == 3 ? 3 : (slptLevels == 5 ? 5 : 4);
             AgawCode = agawCode;
             MaxIovaAddress = maxIovaOverride != 0UL
                 ? maxIovaOverride
@@ -2283,7 +2294,7 @@ namespace Basalt.Kernel.Io
                 return false;
             }
             DeviceDescriptor* dev = GetDevicePtr(devId);
-            if (dev == null || dev->Active == 0 || dev->OwnerTaskId == 0 || dev->SlptRootPhys == 0)
+            if (dev == null || dev->Active == 0 || dev->OwnerTaskId == 0)
             {
                 return false;
             }
@@ -2523,9 +2534,19 @@ namespace Basalt.Kernel.Io
                     nextGen = 1u;
                 }
                 dev->ObjectGeneration = nextGen;
+                uint wasQuarantined = dev->Quarantined;
                 dev->OwnerTaskId = 0;
                 dev->HolderSlotIndex = 0;
                 dev->Quarantined = dev->PermanentlyQuarantined;
+                if (IsHardwareActive && wasQuarantined != 0 && dev->Quarantined == 0 && dev->HasRmrr != 0 && dev->RmrrSlptRootPhys != 0)
+                {
+                    if (!KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, 0UL, AgawCode, present: false))
+                    {
+                        dev->Quarantined = 1u;
+                        dev->PermanentlyQuarantined = 1u;
+                        allSynced = false;
+                    }
+                }
             }
 
             if (releaseAuthority)

@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch.X86_64;
+using Basalt.Kernel.Memory;
 using Basalt.Kernel.Tasks;
 
 namespace Basalt.Kernel.Uefi
@@ -40,6 +41,9 @@ namespace Basalt.Kernel.Uefi
 
         /// <summary>UEFI memory type preserved across ExitBootServices as non-conventional loader data.</summary>
         private const uint EfiLoaderData = 2u;
+
+        /// <summary>UEFI status code indicating the caller-supplied directory entry buffer was too small.</summary>
+        private const ulong EfiBufferTooSmall = 0x8000000000000005UL;
 
         /// <summary>Maximum number of binaries dynamically staged from \EFI\BASALT\.</summary>
         internal const uint MaxStagedImages = 48u;
@@ -235,11 +239,15 @@ namespace Basalt.Kernel.Uefi
             }
 
             basaltDir->SetPosition(basaltDir, 0);
-            byte* infoBuf = stackalloc byte[512];
+            byte* infoBuf = stackalloc byte[1024];
             while (StagedCount < MaxStagedImages)
             {
-                nuint infoSize = 512;
+                nuint infoSize = 1024;
                 ulong readSt = basaltDir->Read(basaltDir, &infoSize, infoBuf);
+                if (readSt == EfiBufferTooSmall)
+                {
+                    continue;
+                }
                 if (readSt != 0 || infoSize == 0)
                 {
                     break;
@@ -276,7 +284,7 @@ namespace Basalt.Kernel.Uefi
                 }
 
                 nuint bytesRead = ReadFileIntoBuffer(basaltDir, fileName, (byte*)allocPhys, (nuint)fileSize);
-                if (bytesRead == 0)
+                if (bytesRead != (nuint)fileSize)
                 {
                     continue;
                 }
@@ -291,6 +299,24 @@ namespace Basalt.Kernel.Uefi
 
             basaltDir->Close(basaltDir);
             rootDir->Close(rootDir);
+        }
+
+        /// <summary>Returns all EfiLoaderData physical pages used for boot binary staging back to <see cref="PhysicalAllocator"/> after VMO copy completes.</summary>
+        internal static void ReclaimStagingFrames()
+        {
+            for (uint i = 0; i < StagedCount; i++)
+            {
+                StagedBootImage* slot = GetSlot(i);
+                if (slot->PhysicalAddress != 0UL && slot->ByteLength > 0)
+                {
+                    ulong startPhys = slot->PhysicalAddress & ~(PhysicalAllocator.Page4K - 1UL);
+                    ulong pageCount = ((ulong)slot->ByteLength + PhysicalAllocator.Page4K - 1UL) >> 12;
+                    ulong endPhys = startPhys + (pageCount * PhysicalAllocator.Page4K);
+                    PhysicalAllocator.MarkRangeFree(startPhys, endPhys);
+                }
+                *slot = default;
+            }
+            StagedCount = 0;
         }
 
         /// <summary>Sorts <see cref="_images"/> in ascending order of <see cref="StagedBootImage.NameTag"/> for deterministic boot handoff ordering.</summary>
