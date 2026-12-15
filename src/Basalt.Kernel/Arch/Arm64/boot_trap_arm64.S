@@ -527,6 +527,12 @@ SkipGicEl2:
     eret
 
 AtEl1DropDone:
+    dsb sy
+    mrs x9, sctlr_el1
+    bic x9, x9, #1
+    msr sctlr_el1, x9
+    isb
+
     mov x10, #3
     lsl x10, x10, #20
     msr cpacr_el1, x10
