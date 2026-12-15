@@ -47,7 +47,7 @@ namespace Basalt.Kernel.Sync
     [StructLayout(LayoutKind.Sequential)]
     internal struct SpinLockToken
     {
-        /// <summary>Packed bitfield storing IF flag (bit 9) and prior held lock rank mask (bits 0..7).</summary>
+        /// <summary>Packed bitfield storing saved interrupt flags in bits 16..63, outermost-restore bit 8, and prior held lock rank mask in bits 0..7.</summary>
         internal ulong Packed;
     }
 
@@ -61,15 +61,16 @@ namespace Basalt.Kernel.Sync
         internal static SpinLockToken Acquire(TicketSpinLock* lockObj, LockRank rank)
         {
             byte prevMask = KernelPlatform.GetHeldLockRankMask();
-            ulong savedFlags = prevMask == 0 ? KernelPlatform.SaveAndDisableIrqs() : 0UL;
-            if (prevMask == 0)
+            bool isOutermost = prevMask == 0;
+            ulong savedFlags = isOutermost ? KernelPlatform.SaveAndDisableIrqs() : 0UL;
+            if (isOutermost)
             {
                 prevMask = KernelPlatform.GetHeldLockRankMask();
             }
             byte rankBit = (byte)(1 << (int)rank);
             if (prevMask >= rankBit)
             {
-                if ((savedFlags & 0x200UL) != 0UL)
+                if (isOutermost)
                 {
                     KernelPlatform.RestoreIrqs(savedFlags);
                 }
@@ -85,7 +86,7 @@ namespace Basalt.Kernel.Sync
             }
 
             SpinLockToken token;
-            token.Packed = (savedFlags & 0x200UL) | prevMask;
+            token.Packed = (isOutermost ? ((savedFlags << 16) | 0x100UL) : 0UL) | prevMask;
             return token;
         }
 
@@ -171,9 +172,9 @@ namespace Basalt.Kernel.Sync
             uint nextServing = lockObj->NowServing + 1u;
             KernelPlatform.AtomicStoreReleaseU32(&lockObj->NowServing, nextServing);
             KernelPlatform.SetHeldLockRankMask((byte)(token.Packed & 0xFFUL));
-            if ((token.Packed & 0x200UL) != 0UL)
+            if ((token.Packed & 0x100UL) != 0UL)
             {
-                KernelPlatform.RestoreIrqs(0x200UL);
+                KernelPlatform.RestoreIrqs(token.Packed >> 16);
             }
         }
     }

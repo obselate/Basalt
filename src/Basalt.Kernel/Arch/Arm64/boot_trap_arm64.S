@@ -229,6 +229,7 @@ CommonEl0SyncEntry:
     mov sp, x19
 
 SyscallReturnToEl0:
+    msr daifset, #0xF
     ldp x11, x12, [sp, #0x38]
     ldr x13, [sp, #0x48]
     and x12, x12, #0xF0000000
@@ -404,6 +405,7 @@ CommonEl1IrqEntry:
     bl BasaltArm64IrqHandler
 
 CommonRestoreTrapAndEret:
+    msr daifset, #0xF
     add x1, sp, #0x130
     RESTORE_FPSIMD_AT x1
     ldp x9, x10, [sp, #0x100]
