@@ -341,14 +341,43 @@ public shared class UsbInputProgram {
             }
             SipAbi.MemoryFence()
 
+            let pollTicks = if tscHz >= 125000UL {
+                tscHz / 125UL
+            } else {
+                16000000UL
+            }
+            var hasInteractiveWaiter = false
+            c = 0
+            while c < MaxClients {
+                if _clientActive[c] != 0U && _waitPending[c] == 2U {
+                    hasInteractiveWaiter = true
+                    break
+                }
+                c = c + 1
+            }
+            let waitDeadline = if hasInteractiveWaiter {
+                pollTicks
+            } else {
+                SipAbi.NoDeadline
+            }
             var sigIdx uint64 = 0UL
-            let wSt = SipAbi.WaitSetWait(waitVmo, 0UL, waitCount, SipAbi.WaitAny, SipAbi.NoDeadline, out sigIdx)
+            let wSt = SipAbi.WaitSetWait(waitVmo, 0UL, waitCount, SipAbi.WaitAny, waitDeadline, out sigIdx)
             if wSt == 0L && sigIdx >= firstIrqWaitIdx && sigIdx < irqWaitEnd {
                 let targetCtrl = int32(sigIdx - firstIrqWaitIdx)
                 if targetCtrl >= 0 && targetCtrl < _ctrlCount {
                     let _ = _ctrls[targetCtrl].ProcessInterruptEvents()
                     CompleteSatisfiedWaiters()
                 }
+            } else if wSt == -9L {
+                hIdx = 0
+                while hIdx < _ctrlCount {
+                    let hc = _ctrls[hIdx]
+                    if hc.IsActive {
+                        let _ = hc.PollController()
+                    }
+                    hIdx = hIdx + 1
+                }
+                CompleteSatisfiedWaiters()
             } else if wSt == -10L {
                 if SipAbi.FastChannelPoll(ctrlEp) == -10L {
                     break

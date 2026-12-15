@@ -388,7 +388,7 @@ public shared class ConsoleProgram {
             return
         }
 
-        if code == 8U {
+        if code == 8U || code == 127U {
             if _caret > 0 {
                 var i = _caret - 1
                 while i + 1 < _inputLen {

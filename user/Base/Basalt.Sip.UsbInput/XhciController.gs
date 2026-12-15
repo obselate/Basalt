@@ -115,6 +115,9 @@ public class XhciController {
     /// Virtual base address of xHCI Doorbell Array.
     private var _dbBase uint64 = 0UL
 
+    /// True when the xHCI controller supports native 64-bit MMIO register writes (HCCPARAMS1.AC64).
+    private var _ac64 bool = false
+
     /// xHCI context structure byte stride (32 or 64 bytes).
     private var _ctxSize uint64 = 32UL
 
@@ -181,8 +184,11 @@ public class XhciController {
     /// Hub index (0..3) associated with a pipe when _pipeKind == 3.
     private var _pipeHubIdx[]int32 = [16]int32{}
 
-    /// Per-pipe previous 6-key rollover usage array (16 * 6 = 96 entries).
-    private var _pipePrevKeys[]uint32 = [96]uint32{}
+    /// Per-pipe previous 256-bit keyboard usage bitmap array (16 * 8 = 128 words).
+    private var _pipePrevKeyBits[]uint32 = [128]uint32{}
+
+    /// Parsed or boot-configured HID report bit layout per Interrupt IN pipe (0..15).
+    private var _pipeFormats[]HidPipeFormat = [16]HidPipeFormat{}
 
     /// Per-pipe previous mouse button bitmask.
     private var _pipePrevButtons[]uint32 = [16]uint32{}
@@ -238,6 +244,11 @@ public class XhciController {
         ControllerIndex = ctrlIndex
         Bar0VirtBase = Bar0WindowBase + (uint64(ctrlIndex) * Bar0WindowStride)
         DmaVirtBase = DmaWindowBase + (uint64(ctrlIndex) * DmaWindowStride)
+        var i int32 = 0
+        while i < MaxPipes {
+            _pipeFormats[i] = HidPipeFormat()
+            i = i + 1
+        }
     }
 
     /// Maps BAR 0, releases BIOS legacy ownership, binds IOMMU DMA and IRQ vector 0, resets xHCI, powers root ports, and enumerates attached HID, Hub, and Mass Storage devices.
@@ -326,6 +337,7 @@ public class XhciController {
         _opBase = Bar0VirtBase + capLen
         _rtBase = Bar0VirtBase + rtsOff
         _dbBase = Bar0VirtBase + dbOff
+        _ac64 = (hcc1 & 1U) != 0U
         _ctxSize = if (hcc1 & 4U) != 0U {
             64UL
         } else {
@@ -439,42 +451,83 @@ public class XhciController {
             return false
         }
         HidInputState.IrqCount = HidInputState.IrqCount + 1UL
-        SipAbi.WriteU32(_opBase + 0x04UL, 0x18U)
-        let ir0 = _rtBase + 0x20UL
-        SipAbi.WriteU32(ir0 + 0x00UL, 3U)
-        SipAbi.MemoryFence()
+        let decodedAny = DrainEventRingAndRearm()
+        DrainPendingHotplugWork()
+        return decodedAny
+    }
 
+    /// Polls the xHCI Event Ring and root-hub PORTSC registers without requiring a fresh MSI-X edge, ensuring resilient interactive input and hotplug recovery.
+    /// @returns True when at least one keyboard or pointer HID event was decoded.
+    public func PollController() bool {
+        if !IsActive {
+            return false
+        }
         var decodedAny = false
-        var processed uint32 = 0U
-        while processed < EvtRingCount {
-            let evtAddr = DmaVirtBase + OffEvtRing + (uint64(_evtDequeue) * 16UL)
-            let ctrl = SipAbi.ReadU32(evtAddr + 0x0CUL)
-            if (ctrl & 1U) != _evtCycle {
+        let nextEvtAddr = DmaVirtBase + OffEvtRing + (uint64(_evtDequeue) * 16UL)
+        if (SipAbi.ReadU32(nextEvtAddr + 0x0CUL) & 1U) == _evtCycle {
+            decodedAny = DrainEventRingAndRearm()
+        }
+        var port uint32 = 1U
+        while port <= _maxPorts {
+            let portAddr = _opBase + 0x400UL + (uint64(port - 1U) * 0x10UL)
+            let sc = SipAbi.ReadU32(portAddr)
+            let connected = (sc & 1U) != 0U
+            let hasSlot = _rootPortSlot[int32(port)] != 0U
+            if (sc & 0x00FE0000U) != 0U || connected != hasSlot {
+                _pendingRootScan = true
                 break
             }
-            let status = SipAbi.ReadU32(evtAddr + 0x08UL)
-            let trbType = (ctrl >> 10) & 0x3FU
-            let epId = (ctrl >> 16) & 0x1FU
-            let slotId = (ctrl >> 24) & 0xFFU
-            let compCode = (status >> 24) & 0xFFU
+            port = port + 1U
+        }
+        DrainPendingHotplugWork()
+        return decodedAny
+    }
 
-            AdvanceEventDequeue()
-            processed = processed + 1U
+    /// Acknowledges USBSTS/IMAN before draining all pending Event Ring TRBs and updates ERDP (EHB=1) last per xHCI 1.2 Section 4.17.2.
+    /// @returns True when at least one keyboard or pointer HID event was decoded.
+    private func DrainEventRingAndRearm() bool {
+        let ir0 = _rtBase + 0x20UL
+        var decodedAny = false
+        var pass int32 = 0
+        while pass < 4 {
+            SipAbi.WriteU32(_opBase + 0x04UL, 0x18U)
+            SipAbi.WriteU32(ir0 + 0x00UL, 3U)
+            SipAbi.MemoryFence()
 
-            if trbType == 34U {
-                _pendingRootScan = true
-            } else if trbType == 32U {
-                if HandleInterruptTransferEvent(slotId, epId, compCode) {
-                    decodedAny = true
+            var processed uint32 = 0U
+            while processed < EvtRingCount {
+                let evtAddr = DmaVirtBase + OffEvtRing + (uint64(_evtDequeue) * 16UL)
+                let ctrl = SipAbi.ReadU32(evtAddr + 0x0CUL)
+                if (ctrl & 1U) != _evtCycle {
+                    break
+                }
+                let status = SipAbi.ReadU32(evtAddr + 0x08UL)
+                let trbType = (ctrl >> 10) & 0x3FU
+                let epId = (ctrl >> 16) & 0x1FU
+                let slotId = (ctrl >> 24) & 0xFFU
+                let compCode = (status >> 24) & 0xFFU
+
+                AdvanceEventDequeue()
+                processed = processed + 1U
+
+                if trbType == 34U {
+                    _pendingRootScan = true
+                } else if trbType == 32U {
+                    if HandleInterruptTransferEvent(slotId, epId, compCode, status) {
+                        decodedAny = true
+                    }
                 }
             }
+
+            WriteMmioU64(ir0 + 0x18UL, (DmaIovaBase + OffEvtRing + (uint64(_evtDequeue) * 16UL)) | 8UL)
+            SipAbi.MemoryFence()
+
+            let peekAddr = DmaVirtBase + OffEvtRing + (uint64(_evtDequeue) * 16UL)
+            if (SipAbi.ReadU32(peekAddr + 0x0CUL) & 1U) != _evtCycle {
+                break
+            }
+            pass = pass + 1
         }
-
-        WriteMmioU64(ir0 + 0x18UL, (DmaIovaBase + OffEvtRing + (uint64(_evtDequeue) * 16UL)) | 8UL)
-        SipAbi.WriteU32(ir0 + 0x00UL, 3U)
-        SipAbi.MemoryFence()
-
-        DrainPendingHotplugWork()
         return decodedAny
     }
 
@@ -587,11 +640,12 @@ public class XhciController {
             _pipeCycle[i] = 1U
             _pipeHubIdx[i] = -1
             _pipePrevButtons[i] = 0U
+            _pipeFormats[i].Reset()
             i = i + 1
         }
         i = 0
-        while i < 96 {
-            _pipePrevKeys[i] = 0U
+        while i < 128 {
+            _pipePrevKeyBits[i] = 0U
             i = i + 1
         }
         i = 0
@@ -848,17 +902,14 @@ public class XhciController {
         var hubIntMaxPkt uint32 = 2U
         var isHub = devClass == 9U
 
-        let hidKinds = [4]uint32{}
-        let hidIfaces = [4]uint32{}
-        let hidSubs = [4]uint32{}
-        let hidEps = [4]uint32{}
-        let hidMaxPkts = [4]uint32{}
-        var hidCount int32 = 0
-        var sawBootKbd = false
-
-        var fallbackEp uint32 = 0U
-        var fallbackIface uint32 = 0U
-        var fallbackMaxPkt uint32 = 8U
+        let candIfaces = [6]uint32{}
+        let candSubs = [6]uint32{}
+        let candProtos = [6]uint32{}
+        let candEps = [6]uint32{}
+        let candMaxPkts = [6]uint32{}
+        let candIntervals = [6]uint32{}
+        let candRepLens = [6]uint32{}
+        var candCount int32 = 0
 
         var mscOutEp uint32 = 0U
         var mscOutMaxPkt uint32 = 512U
@@ -868,6 +919,9 @@ public class XhciController {
         var curMode uint32 = 0U
         var curIface uint32 = 0U
         var curSub uint32 = 0U
+        var curProto uint32 = 0U
+        var curRepDescLen uint32 = 0U
+        var curCandIdx int32 = -1
 
         var off uint32 = 0U
         while off + 2U <= fetchLen {
@@ -883,24 +937,31 @@ public class XhciController {
                 let proto = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 7UL))
                 curIface = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 2UL))
                 curSub = sub
+                curProto = proto
+                curRepDescLen = 0U
+                curCandIdx = -1
                 if altSet == 0U && cls == 9U {
                     isHub = true
                     curMode = 4U
-                } else if altSet == 0U && cls == 3U && proto == 1U {
+                } else if altSet == 0U && cls == 3U {
                     curMode = 1U
-                } else if altSet == 0U && cls == 3U && proto == 2U {
-                    curMode = 2U
-                } else if altSet == 0U && cls == 3U && proto == 0U {
-                    curMode = 5U
                 } else if altSet == 0U && cls == 8U && sub == 6U && proto == 0x50U && !UsbMassStorage.IsReady {
                     curMode = 3U
                 } else {
                     curMode = 0U
                 }
+            } else if dType == 0x21U && dLen >= 9U && curMode == 1U {
+                if uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 6UL)) == 0x22U {
+                    curRepDescLen = uint32(SipAbi.ReadU16(DmaVirtBase + OffCtrlData + uint64(off) + 7UL))
+                    if curCandIdx >= 0 {
+                        candRepLens[curCandIdx] = curRepDescLen
+                    }
+                }
             } else if dType == 5U && dLen >= 7U {
                 let epAddr = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 2UL))
                 let bmAttr = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 3UL))
                 let rawMaxPkt = uint32(SipAbi.ReadU16(DmaVirtBase + OffCtrlData + uint64(off) + 4UL)) & 0x7FFU
+                let rawIntv = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 6UL))
                 let epNum = epAddr & 0x0FU
                 let isIn = (epAddr & 0x80U) != 0U
                 let xferType = bmAttr & 3U
@@ -911,29 +972,20 @@ public class XhciController {
                     } else {
                         rawMaxPkt
                     }
-                } else if (curMode == 1U || curMode == 2U) && isIn && xferType == 3U && hidCount < 4 {
-                    hidKinds[hidCount] = curMode
-                    hidIfaces[hidCount] = curIface
-                    hidSubs[hidCount] = curSub
-                    hidEps[hidCount] = epNum
-                    hidMaxPkts[hidCount] = if rawMaxPkt == 0U || rawMaxPkt > 64U {
-                        8U
+                } else if curMode == 1U && isIn && xferType == 3U && curCandIdx < 0 && candCount < 6 {
+                    curCandIdx = candCount
+                    candIfaces[candCount] = curIface
+                    candSubs[candCount] = curSub
+                    candProtos[candCount] = curProto
+                    candEps[candCount] = epNum
+                    candMaxPkts[candCount] = if rawMaxPkt == 0U || rawMaxPkt > 64U {
+                        64U
                     } else {
                         rawMaxPkt
                     }
-                    if curMode == 1U {
-                        sawBootKbd = true
-                    }
-                    hidCount = hidCount + 1
-                } else if curMode == 5U &&
-                    isIn &&
-                    xferType == 3U &&
-                    fallbackEp == 0U &&
-                    rawMaxPkt >= 8U &&
-                    rawMaxPkt <= 64U {
-                    fallbackEp = epNum
-                    fallbackIface = curIface
-                    fallbackMaxPkt = rawMaxPkt
+                    candIntervals[candCount] = rawIntv
+                    candRepLens[candCount] = curRepDescLen
+                    candCount = candCount + 1
                 } else if curMode == 3U && xferType == 2U {
                     let bulkPkt = if rawMaxPkt >= 64U {
                         rawMaxPkt
@@ -954,17 +1006,8 @@ public class XhciController {
             off = off + dLen
         }
 
-        if !sawBootKbd && !isHub && fallbackEp != 0U && hidCount < 4 {
-            hidKinds[hidCount] = 1U
-            hidIfaces[hidCount] = fallbackIface
-            hidSubs[hidCount] = 0U
-            hidEps[hidCount] = fallbackEp
-            hidMaxPkts[hidCount] = fallbackMaxPkt
-            hidCount = hidCount + 1
-        }
-
         let wantMsc = mscOutEp != 0U && mscInEp != 0U && !UsbMassStorage.IsReady
-        if !isHub && hidCount == 0 && !wantMsc {
+        if !isHub && candCount == 0 && !wantMsc {
             TeardownSlotRecursive(slotId)
             return 0U
         }
@@ -998,36 +1041,91 @@ public class XhciController {
         var maxDci uint32 = 1U
         SipAbi.MemZero(DmaVirtBase + OffInputCtx, 0x800UL)
         SipAbi.MemCopy(DmaVirtBase + OffInputCtx + _ctxSize, DmaVirtBase + outCtxOff, _ctxSize)
+        SipAbi.WriteU32(DmaVirtBase + OffInputCtx + _ctxSize + 0x0CUL, 0U)
 
         let pipeSlots = [4]int32{}
         var pCount int32 = 0
+        var haveKbdPipe = false
+        var haveMousePipe = false
+        let tempFmt = HidPipeFormat()
+
         var h int32 = 0
-        while h < hidCount {
-            if hidSubs[h] == 1U {
-                let _ = RunEp0Control(slotId, 0x0B21UL | (uint64(hidIfaces[h]) << 32), 0U, false)
-            }
-            let _ = RunEp0Control(slotId, 0x0A21UL | (uint64(hidIfaces[h]) << 32), 0U, false)
-            let pIdx = AllocPipeSlot()
-            if pIdx >= 0 {
-                let dci = (hidEps[h] * 2U) + 1U
-                let ringOff = OffPipeRingBase + (uint64(pIdx) * 0x400UL)
-                InitPipeRing(ringOff)
-                WriteInterruptEpCtx(dci, hidMaxPkts[h], ringOff, 6U)
-                addFlags = addFlags | (1U << int32(dci))
-                if dci > maxDci {
-                    maxDci = dci
+        while h < candCount && pCount < 4 {
+            let iface = candIfaces[h]
+            let sub = candSubs[h]
+            let proto = candProtos[h]
+            tempFmt.Reset()
+
+            let _ = RunEp0Control(slotId, 0x0A21UL | (uint64(iface) << 32), 0U, false)
+            var fmtResolved = false
+            if sub == 1U && (proto == 1U || proto == 2U) {
+                if RunEp0Control(slotId, 0x0B21UL | (uint64(iface) << 32), 0U, false) {
+                    if proto == 1U {
+                        tempFmt.ConfigureBootKeyboard()
+                    } else {
+                        tempFmt.ConfigureBootMouse()
+                    }
+                    fmtResolved = true
                 }
-                _pipeKind[pIdx] = hidKinds[h]
-                _pipeSlot[pIdx] = slotId
-                _pipeDci[pIdx] = dci
-                _pipeMaxPkt[pIdx] = hidMaxPkts[h]
-                _pipeEnq[pIdx] = 0U
-                _pipeCycle[pIdx] = 1U
-                _pipeHubIdx[pIdx] = -1
-                _pipePrevButtons[pIdx] = 0U
-                ClearPipePrevKeys(pIdx)
-                pipeSlots[pCount] = pIdx
-                pCount = pCount + 1
+            }
+            if !fmtResolved {
+                let rawRepLen = if candRepLens[h] > 0U {
+                    candRepLens[h]
+                } else {
+                    256U
+                }
+                let repFetchLen = if rawRepLen > 512U {
+                    512U
+                } else if rawRepLen < 16U {
+                    16U
+                } else {
+                    rawRepLen
+                }
+                SipAbi.MemZero(DmaVirtBase + OffCtrlData, 512UL)
+                let getRepSetup = 0x0000000022000681UL | (uint64(iface) << 32) | (uint64(repFetchLen) << 48)
+                if RunEp0Control(slotId, getRepSetup, repFetchLen, true) {
+                    fmtResolved = HidReportDescriptorParser.TryParse(DmaVirtBase + OffCtrlData, repFetchLen, tempFmt)
+                }
+                if !fmtResolved && (proto == 1U || proto == 2U) {
+                    if proto == 1U {
+                        tempFmt.ConfigureBootKeyboard()
+                    } else {
+                        tempFmt.ConfigureBootMouse()
+                    }
+                    fmtResolved = true
+                }
+            }
+
+            if fmtResolved && ((tempFmt.Kind == 1U && !haveKbdPipe) || (tempFmt.Kind == 2U && !haveMousePipe)) {
+                let pIdx = AllocPipeSlot()
+                if pIdx >= 0 {
+                    let dci = (candEps[h] * 2U) + 1U
+                    let ringOff = OffPipeRingBase + (uint64(pIdx) * 0x400UL)
+                    let xhciIntv = ComputeXhciInterval(speed, candIntervals[h])
+                    InitPipeRing(ringOff)
+                    WriteInterruptEpCtx(dci, candMaxPkts[h], ringOff, xhciIntv)
+                    addFlags = addFlags | (1U << int32(dci))
+                    if dci > maxDci {
+                        maxDci = dci
+                    }
+                    CopyPipeFormat(tempFmt, _pipeFormats[pIdx])
+                    _pipeKind[pIdx] = tempFmt.Kind
+                    _pipeSlot[pIdx] = slotId
+                    _pipeDci[pIdx] = dci
+                    _pipeMaxPkt[pIdx] = candMaxPkts[h]
+                    _pipeEnq[pIdx] = 0U
+                    _pipeCycle[pIdx] = 1U
+                    _pipeHubIdx[pIdx] = -1
+                    _pipePrevButtons[pIdx] = 0U
+                    ClearPipePrevKeys(pIdx)
+                    pipeSlots[pCount] = pIdx
+                    pCount = pCount + 1
+                    if tempFmt.Kind == 1U {
+                        haveKbdPipe = true
+                    } else if tempFmt.Kind == 2U {
+                        haveMousePipe = true
+                    }
+                }
             }
             h = h + 1
         }
@@ -1180,6 +1278,7 @@ public class XhciController {
 
         SipAbi.MemZero(DmaVirtBase + OffInputCtx, 0x800UL)
         SipAbi.MemCopy(DmaVirtBase + OffInputCtx + _ctxSize, DmaVirtBase + outCtxOff, _ctxSize)
+        SipAbi.WriteU32(DmaVirtBase + OffInputCtx + _ctxSize + 0x0CUL, 0U)
         SipAbi.WriteU32(DmaVirtBase + OffInputCtx + 0x04UL, 1U | (1U << int32(dci)))
 
         let slotCtx = DmaVirtBase + OffInputCtx + _ctxSize
@@ -1269,6 +1368,9 @@ public class XhciController {
             }
             if (pChg & 0x10U) != 0U {
                 let _ = RunEp0Control(hubSlotId, 0x00140123UL | (uint64(hp) << 32), 0U, false)
+            }
+            if hubSpeed >= 4U && (pChg & 0x20U) != 0U {
+                let _ = RunEp0Control(hubSlotId, 0x001D0123UL | (uint64(hp) << 32), 0U, false)
             }
 
             if !connected {
@@ -1377,6 +1479,7 @@ public class XhciController {
                 _pipeDci[pi] = 0U
                 _pipeHubIdx[pi] = -1
                 _pipePrevButtons[pi] = 0U
+                _pipeFormats[pi].Reset()
                 ClearPipePrevKeys(pi)
             }
             pi = pi + 1
@@ -1400,20 +1503,34 @@ public class XhciController {
     /// @param slotId Event Slot ID.
     /// @param epId Event Endpoint DCI.
     /// @param compCode xHCI TRB completion code.
+    /// @param status Raw 32-bit Transfer Event status word carrying residual length in bits 23:0.
     /// @returns True when a keyboard or mouse report produced a new user event.
-    private func HandleInterruptTransferEvent(slotId uint32, epId uint32, compCode uint32) bool {
+    private func HandleInterruptTransferEvent(slotId uint32, epId uint32, compCode uint32, status uint32) bool {
         var p int32 = 0
         while p < MaxPipes {
             let kind = _pipeKind[p]
             if kind != 0U && _pipeSlot[p] == slotId && _pipeDci[p] == epId {
                 var decoded = false
                 if compCode == 1U || compCode == 13U {
+                    let residual = status & 0x00FFFFFFU
+                    let maxPkt = _pipeMaxPkt[p]
+                    let actualLen = if maxPkt > residual {
+                        maxPkt - residual
+                    } else {
+                        0U
+                    }
                     let bufAddr = DmaVirtBase + OffPipeBufBase + (uint64(p) * 64UL)
                     if kind == 1U {
-                        decoded = HidInputState.DecodeKeyboardReport(bufAddr, _pipeMaxPkt[p], _pipePrevKeys, p * 6)
+                        decoded = HidInputState.DecodeKeyboardReport(
+                            bufAddr,
+                            actualLen,
+                            _pipeFormats[p],
+                            _pipePrevKeyBits,
+                            p * 8
+                        )
                     } else if kind == 2U {
                         var pb = _pipePrevButtons[p]
-                        decoded = HidInputState.DecodeMouseReport(bufAddr, ref pb)
+                        decoded = HidInputState.DecodeMouseReport(bufAddr, actualLen, _pipeFormats[p], ref pb)
                         _pipePrevButtons[p] = pb
                     } else if kind == 3U {
                         let hIdx = _pipeHubIdx[p]
@@ -1421,6 +1538,15 @@ public class XhciController {
                             _hubPendingScan[hIdx] = 1U
                         }
                     }
+                    PostPipeInterruptTrb(p)
+                } else if compCode != 5U &&
+                    compCode != 19U &&
+                    compCode != 26U &&
+                    compCode != 27U &&
+                    slotId > 0U &&
+                    slotId <= uint32(MaxSlots) &&
+                    _slotActive[int32(slotId)] != 0U {
+                    RecoverHaltedPipe(slotId, epId, p, compCode == 6U)
                     PostPipeInterruptTrb(p)
                 }
                 return decoded
@@ -1430,21 +1556,100 @@ public class XhciController {
         return false
     }
 
-    /// Updates EP0 Maximum Packet Size for Full-Speed devices that report 16, 32, or 64 bytes in their Device Descriptor.
+    /// Resets a halted Interrupt IN endpoint after a USB stall, babble, or transient transaction error and synchronizes its TR Dequeue Pointer.
     /// @param slotId Target xHCI Slot ID.
-    /// @param outCtxOff Byte offset of the slot's Output Context.
+    /// @param epId Target Interrupt IN endpoint DCI.
+    /// @param pipeIdx Pipe slot index (0..15).
+    /// @param clearFeatureHalt True to also send USB CLEAR_FEATURE(ENDPOINT_HALT) on EP0.
+    private func RecoverHaltedPipe(slotId uint32, epId uint32, pipeIdx int32, clearFeatureHalt bool) void {
+        let outEpAddr = DmaVirtBase + OffOutCtxBase + (uint64(slotId - 1U) * 0x800UL) + (_ctxSize * uint64(epId))
+        let epState = SipAbi.ReadU32(outEpAddr) & 7U
+        if epState == 2U || clearFeatureHalt {
+            var outSlot uint32 = 0U
+            var cc uint32 = 0U
+            let _ = RunCommand(0UL, 0U, (slotId << 24) | (epId << 16) | (14U << 10), out outSlot, out cc)
+            let ringOff = OffPipeRingBase + (uint64(pipeIdx) * 0x400UL)
+            let deqPtr = (DmaIovaBase + ringOff + (uint64(_pipeEnq[pipeIdx]) * 16UL)) | uint64(_pipeCycle[pipeIdx])
+            let _ = RunCommand(deqPtr, 0U, (slotId << 24) | (epId << 16) | (16U << 10), out outSlot, out cc)
+            if clearFeatureHalt {
+                let epAddr = (uint64(epId >> 1) | 0x80UL) << 32
+                let _ = RunEp0Control(slotId, 0x00000102UL | epAddr, 0U, false)
+            }
+        }
+    }
+
+    /// Updates EP0 Maximum Packet Size for Full-Speed devices that report 16, 32, or 64 bytes in their Device Descriptor using a clean xHCI 1.2 Input EP0 Context.
+    /// @param slotId Target xHCI Slot ID.
+    /// @param outCtxOff Byte offset of the slot's Output Context (unused for clean Evaluate Context).
     /// @param newMaxPkt Validated EP0 max packet size.
     private func UpdateEp0MaxPacketSize(slotId uint32, outCtxOff uint64, newMaxPkt uint32) void {
+        let _ = outCtxOff
         SipAbi.MemZero(DmaVirtBase + OffInputCtx, 0x800UL)
         SipAbi.WriteU32(DmaVirtBase + OffInputCtx + 0x04UL, 2U)
-        SipAbi.MemCopy(DmaVirtBase + OffInputCtx + (_ctxSize * 2UL), DmaVirtBase + outCtxOff + _ctxSize, _ctxSize)
         let ep0Ctx = DmaVirtBase + OffInputCtx + (_ctxSize * 2UL)
-        let dw1 = SipAbi.ReadU32(ep0Ctx + 0x04UL)
-        SipAbi.WriteU32(ep0Ctx + 0x04UL, (dw1 & 0x0000FFFFU) | (newMaxPkt << 16))
+        SipAbi.WriteU32(ep0Ctx + 0x00UL, 0U)
+        SipAbi.WriteU32(ep0Ctx + 0x04UL, (newMaxPkt << 16) | (4U << 3) | (3U << 1))
+        SipAbi.WriteU64(ep0Ctx + 0x08UL, 0UL)
+        SipAbi.WriteU32(ep0Ctx + 0x10UL, 8U)
         SipAbi.MemoryFence()
         var outSlot uint32 = 0U
         var cc uint32 = 0U
         let _ = RunCommand(DmaIovaBase + OffInputCtx, 0U, (slotId << 24) | (13U << 10), out outSlot, out cc)
+    }
+
+    /// Converts a USB Endpoint Descriptor bInterval field and device speed into a spec-compliant xHCI 1.2 Interval exponent (2..10).
+    /// @param speed xHCI device speed code (1=FS, 2=LS, 3=HS, 4=SS, 5=SS+).
+    /// @param rawInterval Raw bInterval byte from the USB Endpoint Descriptor.
+    /// @returns Clamped xHCI Interval exponent.
+    private func ComputeXhciInterval(speed uint32, rawInterval uint32) uint32 {
+        if speed >= 3U {
+            let exp = if rawInterval == 0U {
+                6U
+            } else {
+                rawInterval - 1U
+            }
+            if exp < 2U {
+                return 2U
+            }
+            if exp > 10U {
+                return 10U
+            }
+            return exp
+        }
+        let frames = if rawInterval == 0U {
+            8U
+        } else if rawInterval > 128U {
+            128U
+        } else {
+            rawInterval
+        }
+        let uframes = frames * 8U
+        var exp uint32 = 3U
+        while exp < 10U && (1U << int32(exp + 1U)) <= uframes {
+            exp = exp + 1U
+        }
+        return exp
+    }
+
+    /// Copies all parsed HID bit-layout fields from <paramref name="src"/> into <paramref name="dst"/>.
+    /// @param src Source format object.
+    /// @param dst Destination per-pipe format object.
+    private func CopyPipeFormat(src HidPipeFormat, dst HidPipeFormat) void {
+        dst.Kind = src.Kind
+        dst.ReportId = src.ReportId
+        dst.HasModBits = src.HasModBits
+        dst.ModBitOffset = src.ModBitOffset
+        dst.ArrayBitOffset = src.ArrayBitOffset
+        dst.ArrayCount = src.ArrayCount
+        dst.BitmapBitOffset = src.BitmapBitOffset
+        dst.BitmapBitCount = src.BitmapBitCount
+        dst.BitmapUsageMin = src.BitmapUsageMin
+        dst.ButtonBitOffset = src.ButtonBitOffset
+        dst.ButtonBitCount = src.ButtonBitCount
+        dst.XBitOffset = src.XBitOffset
+        dst.XBitSize = src.XBitSize
+        dst.YBitOffset = src.YBitOffset
+        dst.YBitSize = src.YBitSize
     }
 
     /// Allocates a free Interrupt IN pipe index (0..15), or returns -1 when full.
@@ -1460,13 +1665,13 @@ public class XhciController {
         return -1
     }
 
-    /// Zeroes the 6-key rollover history slice for pipe <paramref name="pipeIdx"/>.
+    /// Zeroes the 256-bit keyboard usage history slice for pipe <paramref name="pipeIdx"/>.
     /// @param pipeIdx Pipe slot index (0..15).
     private func ClearPipePrevKeys(pipeIdx int32) void {
-        let baseIdx = pipeIdx * 6
+        let baseIdx = pipeIdx * 8
         var k int32 = 0
-        while k < 6 {
-            _pipePrevKeys[baseIdx + k] = 0U
+        while k < 8 {
+            _pipePrevKeyBits[baseIdx + k] = 0U
             k = k + 1
         }
     }
@@ -1522,6 +1727,7 @@ public class XhciController {
         }
         let ringOff = OffPipeRingBase + (uint64(pipeIdx) * 0x400UL)
         let bufOff = OffPipeBufBase + (uint64(pipeIdx) * 64UL)
+        SipAbi.MemZero(DmaVirtBase + bufOff, 64UL)
         let enq = _pipeEnq[pipeIdx]
         let cyc = _pipeCycle[pipeIdx]
         let addr = DmaVirtBase + ringOff + (uint64(enq) * 16UL)
@@ -1726,6 +1932,9 @@ public class XhciController {
         let stepTimeout = _tscPerMs * 20UL
         var attempts uint32 = 0U
         while attempts < 20U {
+            SipAbi.WriteU32(_opBase + 0x04UL, 0x18U)
+            SipAbi.WriteU32(ir0 + 0x00UL, 3U)
+            SipAbi.MemoryFence()
             var drained uint32 = 0U
             while drained < EvtRingCount {
                 let evtAddr = DmaVirtBase + OffEvtRing + (uint64(_evtDequeue) * 16UL)
@@ -1745,8 +1954,6 @@ public class XhciController {
                     (filterSlot == 0U || slotId == filterSlot) &&
                     (filterEpId == 0U || epId == filterEpId) {
                     WriteMmioU64(ir0 + 0x18UL, (DmaIovaBase + OffEvtRing + (uint64(_evtDequeue) * 16UL)) | 8UL)
-                    SipAbi.WriteU32(_opBase + 0x04UL, 0x18U)
-                    SipAbi.WriteU32(ir0 + 0x00UL, 3U)
                     SipAbi.MemoryFence()
                     outSlotId = slotId
                     outCompCode = compCode
@@ -1755,13 +1962,11 @@ public class XhciController {
                 if trbType == 34U {
                     _pendingRootScan = true
                 } else if trbType == 32U {
-                    let _ = HandleInterruptTransferEvent(slotId, epId, compCode)
+                    let _ = HandleInterruptTransferEvent(slotId, epId, compCode, status)
                 }
             }
             if drained > 0U {
                 WriteMmioU64(ir0 + 0x18UL, (DmaIovaBase + OffEvtRing + (uint64(_evtDequeue) * 16UL)) | 8UL)
-                SipAbi.WriteU32(_opBase + 0x04UL, 0x18U)
-                SipAbi.WriteU32(ir0 + 0x00UL, 3U)
                 SipAbi.MemoryFence()
             }
             var waitIdx uint64 = 0UL
@@ -1778,33 +1983,7 @@ public class XhciController {
 
     /// Drains any queued events currently present in the Event Ring without blocking, preserving port-change notifications.
     private func DrainNonBlockingEvents() void {
-        let ir0 = _rtBase + 0x20UL
-        var drained uint32 = 0U
-        while drained < EvtRingCount {
-            let evtAddr = DmaVirtBase + OffEvtRing + (uint64(_evtDequeue) * 16UL)
-            let ctrl = SipAbi.ReadU32(evtAddr + 0x0CUL)
-            if (ctrl & 1U) != _evtCycle {
-                break
-            }
-            let status = SipAbi.ReadU32(evtAddr + 0x08UL)
-            let trbType = (ctrl >> 10) & 0x3FU
-            let epId = (ctrl >> 16) & 0x1FU
-            let slotId = (ctrl >> 24) & 0xFFU
-            let compCode = (status >> 24) & 0xFFU
-            AdvanceEventDequeue()
-            drained = drained + 1U
-            if trbType == 34U {
-                _pendingRootScan = true
-            } else if trbType == 32U {
-                let _ = HandleInterruptTransferEvent(slotId, epId, compCode)
-            }
-        }
-        if drained > 0U {
-            WriteMmioU64(ir0 + 0x18UL, (DmaIovaBase + OffEvtRing + (uint64(_evtDequeue) * 16UL)) | 8UL)
-            SipAbi.WriteU32(_opBase + 0x04UL, 0x18U)
-            SipAbi.WriteU32(ir0 + 0x00UL, 3U)
-            SipAbi.MemoryFence()
-        }
+        let _ = DrainEventRingAndRearm()
     }
 
     /// Advances the Event Ring dequeue pointer by one slot, wrapping at EvtRingCount and toggling the consumer cycle bit.
@@ -1816,11 +1995,15 @@ public class XhciController {
         }
     }
 
-    /// Writes a 64-bit xHCI MMIO register as ordered low and high 32-bit writes.
+    /// Writes a 64-bit xHCI MMIO register atomically when AC64 is supported, or as ordered low and high 32-bit writes otherwise.
     /// @param addr Mapped MMIO virtual register address.
     /// @param value 64-bit register value to store.
     private func WriteMmioU64(addr uint64, value uint64) void {
-        SipAbi.WriteU32(addr, uint32(value & 0xFFFFFFFFUL))
-        SipAbi.WriteU32(addr + 4UL, uint32(value >> 32))
+        if _ac64 {
+            SipAbi.WriteU64(addr, value)
+        } else {
+            SipAbi.WriteU32(addr, uint32(value & 0xFFFFFFFFUL))
+            SipAbi.WriteU32(addr + 4UL, uint32(value >> 32))
+        }
     }
 }
