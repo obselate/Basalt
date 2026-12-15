@@ -235,10 +235,33 @@ public shared class PicoLibraryOsHost {
         return HandleWindowsSyscall(tfAddr, sysno)
     }
 
+    /// Appends guest stdout or stderr bytes into the launcher control VMO capture ring for interactive console display.
+    /// @param bufAddr Readable guest source buffer address.
+    /// @param byteCount Number of bytes written by the guest.
+    public func AppendCapturedOutput(bufAddr uint64, byteCount uint64) void {
+        if !IsLibraryOsActive || _ctrlVmo == 0UL || bufAddr < 0x10000UL || byteCount == 0UL {
+            return
+        }
+        let curLen = SipAbi.ReadU64(CtrlRingBase + PicoLauncherProtocol.OffStdoutLen)
+        if curLen >= PicoLauncherProtocol.MaxStdoutBlobBytes {
+            return
+        }
+        let avail = PicoLauncherProtocol.MaxStdoutBlobBytes - curLen
+        let copyLen = if byteCount < avail {
+            byteCount
+        } else {
+            avail
+        }
+        SipAbi.MemCopy(CtrlRingBase + PicoLauncherProtocol.OffStdoutBlob + curLen, bufAddr, copyLen)
+        SipAbi.WriteU64(CtrlRingBase + PicoLauncherProtocol.OffStdoutLen, curLen + copyLen)
+        SipAbi.MemoryFence()
+    }
+
     /// Records guest stdout completion digest words and signals the launcher with Status=1 (presented).
     /// @param bufAddr Readable guest source buffer address.
     /// @param byteCount Number of bytes written to stdout.
     public func OnStdoutWrite(bufAddr uint64, byteCount uint64) void {
+        AppendCapturedOutput(bufAddr, byteCount)
         if byteCount < 16UL || bufAddr < 0x10000UL {
             return
         }
@@ -310,6 +333,8 @@ public shared class PicoLibraryOsHost {
             if arg0 == 1UL || arg0 == 2UL {
                 if arg0 == 1UL {
                     OnStdoutWrite(arg1, arg2)
+                } else {
+                    AppendCapturedOutput(arg1, arg2)
                 }
                 SipAbi.WriteU64(tfAddr + 0x00UL, arg2)
                 return 0UL
@@ -928,6 +953,8 @@ public shared class PicoLibraryOsHost {
                     if fd == 1UL || fd == 2UL {
                         if fd == 1UL {
                             OnStdoutWrite(basePtr, len)
+                        } else {
+                            AppendCapturedOutput(basePtr, len)
                         }
                         total = total + int64(len)
                     } else if fd >= 3UL {

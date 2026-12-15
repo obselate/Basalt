@@ -78,6 +78,8 @@ public shared class ShellProgram {
         let engineCpImgBytes = SipAbi.ReadU64(ResultBase + 0x140UL)
         let addonCpImgBytes = SipAbi.ReadU64(ResultBase + 0x148UL)
         let appDx12ImgBytes = SipAbi.ReadU64(ResultBase + 0x150UL)
+        let interactiveMode = SipAbi.ReadU64(ResultBase + 0x1A0UL)
+        let bootInfoBytes = SipAbi.ReadU64(ResultBase + 0x1A8UL)
         let gopWidth = uint32(gopDims & 0xFFFFFFFFUL)
         let gopHeight = uint32(gopDims >> 32)
         let gopStride = uint32(gopFmtStride & 0xFFFFFFFFUL)
@@ -153,6 +155,10 @@ public shared class ShellProgram {
             if appDx12ImgBytes > 0UL {
                 let _ = SipServiceProtocol.RecvHandleBlocking(childBootEp, out appDx12RoVmo)
             }
+        }
+        var bootInfoRoVmo uint64 = 0UL
+        if interactiveMode == 1UL && bootInfoBytes > 0UL {
+            let _ = SipServiceProtocol.RecvHandleBlocking(childBootEp, out bootInfoRoVmo)
         }
 
         var fsEp uint64 = 0UL
@@ -257,6 +263,95 @@ public shared class ShellProgram {
 
         let ctx = ShellContext(dirEp, DirRingBase, fsEp, FsRingBase, ScratchBase)
         ctx.NextReqId = 2UL
+
+        if interactiveMode == 1UL {
+            let stageVmos = [16]uint64{}
+            let stageBytes = [16]uint64{}
+            stageVmos[0] = appElfRoVmo
+            stageBytes[0] = appElfImgBytes
+            stageVmos[1] = appPeRoVmo
+            stageBytes[1] = appPeImgBytes
+            stageVmos[2] = appRustRoVmo
+            stageBytes[2] = appRustImgBytes
+            stageVmos[3] = appCElfRoVmo
+            stageBytes[3] = appCElfImgBytes
+            stageVmos[4] = appCWinRoVmo
+            stageBytes[4] = appCWinImgBytes
+            stageVmos[5] = sceneDllRoVmo
+            stageBytes[5] = sceneDllImgBytes
+            stageVmos[6] = qoiconvRoVmo
+            stageBytes[6] = qoiconvImgBytes
+            stageVmos[7] = brotliRoVmo
+            stageBytes[7] = brotliImgBytes
+            stageVmos[8] = ldBasaltRoVmo
+            stageBytes[8] = ldBasaltImgBytes
+            stageVmos[9] = libCppRoVmo
+            stageBytes[9] = libCppImgBytes
+            stageVmos[10] = appCppRoVmo
+            stageBytes[10] = appCppImgBytes
+            stageVmos[11] = mathCpRoVmo
+            stageBytes[11] = mathCpImgBytes
+            stageVmos[12] = engineCpRoVmo
+            stageBytes[12] = engineCpImgBytes
+            stageVmos[13] = addonCpRoVmo
+            stageBytes[13] = addonCpImgBytes
+            stageVmos[14] = appDx12RoVmo
+            stageBytes[14] = appDx12ImgBytes
+            DesktopSession.Run(
+                ctx,
+                childBootEp,
+                ResultBase,
+                bootInfoRoVmo,
+                bootInfoBytes,
+                tscHz,
+                gopWidth,
+                gopHeight,
+                picoHostRoVmo,
+                picoHostImgBytes,
+                stageVmos,
+                stageBytes
+            )
+            return
+        }
+
+        if !CommandCompleter.VerifyGrammarAndPipes() {
+            WriteResultAndCleanup(
+                0xDEAD4002UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                dirEp,
+                dirRingVmo,
+                resVmo,
+                fsEp,
+                fsRingVmo
+            )
+            return
+        }
 
         SipAbi.WriteU64(ResultBase + 0x00UL, 0xB0070401UL)
         SipAbi.MemoryFence()

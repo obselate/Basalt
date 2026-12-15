@@ -11,20 +11,32 @@ public class BasaltFsVolume {
     /// Maximum inodes in the fixed 128 KiB on-disk inode table (blocks 2..33).
     public const MaxInodes int32 = 512
 
-    /// Starting 4 KiB block index of the 32 KiB (1 GiB volume) block allocation bitmap (blocks 34..41).
+    /// Starting 4 KiB block index of the dynamic block allocation bitmap (blocks 34..34+bitmapBlocks-1).
     private const BitmapStartBlock4K uint32 = 34U
 
-    /// Byte offset of the 32 KiB block allocation bitmap inside <see cref="DmaStagingBase"/>.
+    /// Byte offset of the block allocation bitmap inside <see cref="DmaStagingBase"/>.
     private const BitmapByteOffset uint64 = 0x22000UL
 
-    /// Maximum 4 KiB volume blocks addressable by the 32 KiB allocation bitmap (262,144 blocks = 1 GiB).
-    private const MaxBitmapBlocks4K uint32 = 262144U
+    /// Maximum 4 KiB volume blocks addressable by the 1 MiB allocation bitmap (8,388,608 blocks = 32 GiB).
+    private const MaxBitmapBlocks4K uint32 = 8388608U
 
-    /// First 4 KiB filesystem block allocated to file data extents (after superblocks 0..1, inodes 2..33, and bitmap 34..41).
+    /// Default first 4 KiB data block index for volumes up to 1 GiB (superblocks 0..1, inodes 2..33, bitmap 34..41).
     public const DataStartBlock4K uint32 = 42U
 
-    /// Count of on-disk metadata blocks following the A/B superblocks (blocks 2..41).
-    private const MetadataBlockCount uint32 = 40U
+    /// Virtual base address for the client-owned 4 KiB block-service session ring.
+    private const BlkRingBase uint64 = 0x0000008003030000UL
+
+    /// Virtual base address for the 2 MiB DMA staging and metadata cache VMO (512 pages).
+    private const DmaStagingBase uint64 = 0x0000008003400000UL
+
+    /// Total byte length of the DMA staging and metadata cache VMO (2 MiB).
+    private const DmaStagingBytes uint64 = 2097152UL
+
+    /// Starting 4 KiB page index inside <see cref="DmaStagingBase"/> reserved for multi-page file data transfers (offset +1280 KiB).
+    private const DataTransferStagingPage uint64 = 320UL
+
+    /// Byte offset inside <see cref="DmaStagingBase"/> reserved for multi-page file data transfers (+1280 KiB).
+    private const DataTransferByteOffset uint64 = 0x140000UL
 
     /// Inode kind value for an unused slot.
     public const KindFree uint32 = 0U
@@ -34,21 +46,6 @@ public class BasaltFsVolume {
 
     /// Inode kind value for a regular file.
     public const KindFile uint32 = 2U
-
-    /// Virtual base address for the client-owned 4 KiB block-service session ring.
-    private const BlkRingBase uint64 = 0x0000008003030000UL
-
-    /// Virtual base address for the 1 MiB DMA staging and metadata cache VMO (256 pages).
-    private const DmaStagingBase uint64 = 0x0000008003400000UL
-
-    /// Total byte length of the DMA staging and metadata cache VMO (1 MiB).
-    private const DmaStagingBytes uint64 = 1048576UL
-
-    /// Starting 4 KiB page index inside <see cref="DmaStagingBase"/> reserved for multi-page file data transfers (offset +256 KiB).
-    private const DataTransferStagingPage uint64 = 64UL
-
-    /// Byte offset inside <see cref="DmaStagingBase"/> reserved for multi-page file data transfers (+256 KiB).
-    private const DataTransferByteOffset uint64 = 0x40000UL
 
     /// Maximum 4 KiB blocks transferred in a single NVMe PRP-list RPC chunk (128 blocks = 512 KiB).
     private const MaxTransferChunkBlocks4K uint32 = 128U
@@ -107,8 +104,23 @@ public class BasaltFsVolume {
     /// Next candidate inode slot (2..512) for roving O(1) inode allocation.
     private var _nextFreeInode uint32
 
-    /// Bitmask tracking which metadata blocks (2..41, bits 0..39) were modified since the last atomic commit.
-    private var _dirtyMetaMask uint64
+    /// Active block backend service tag (BLK.NVME or BLK.USB).
+    private var _backendServiceTag uint64
+
+    /// 8-byte ASCII serial identifier reported by the active block backend.
+    private var _backendSerial uint64
+
+    /// Active count of 4 KiB bitmap blocks (8 for <= 1 GiB, up to 256 for 32 GiB).
+    private var _bitmapBlocks4K uint32
+
+    /// Active first 4 KiB data block index (34 + _bitmapBlocks4K).
+    private var _dataStartBlock4K uint32
+
+    /// Active count of metadata blocks following superblocks 0..1 (_dataStartBlock4K - 2).
+    private var _metaBlockCount uint32
+
+    /// Multi-word dirty metadata bitmap covering up to 320 metadata blocks (blocks 2..321).
+    private let _dirtyMetaWords[]uint64
 
     /// Incrementally maintained count of active directory and file inodes for O(1) StatVolume.
     private var _liveInodeCount uint64
@@ -140,19 +152,29 @@ public class BasaltFsVolume {
     /// Initializes a new unmounted BasaltFS v1 volume manager bound to the Supervisor directory channel.
     /// @param dirEp Supervisor directory channel endpoint handle.
     /// @param dirRingVaddr Mapped virtual base address of the Supervisor directory ring.
-    public init(dirEp uint64, dirRingVaddr uint64) {
+    /// @param preferredBackendTag Preferred block service tag (BLK.USB or BLK.NVME, or 0 for BLK.NVME).
+    public init(dirEp uint64, dirRingVaddr uint64, preferredBackendTag uint64) {
         _dirEp = dirEp
         _dirRingVaddr = dirRingVaddr
+        _backendServiceTag = if preferredBackendTag != 0UL {
+            preferredBackendTag
+        } else {
+            SipServiceProtocol.ServiceTagBlockNvme
+        }
+        _backendSerial = 0UL
         _nextReqId = 1UL
         _blkEp = 0UL
         _blkRingVmo = 0UL
         _dmaVmo = 0UL
         _dmaBufSlot = 0UL
         _totalBlocks4K = 0U
+        _bitmapBlocks4K = 8U
+        _dataStartBlock4K = DataStartBlock4K
+        _metaBlockCount = 40U
         _generation = 0UL
         _nextFreeBlock4K = DataStartBlock4K
         _nextFreeInode = 2U
-        _dirtyMetaMask = 0UL
+        _dirtyMetaWords = [5]uint64{}
         _liveInodeCount = 0UL
         _allocatedBlockCount = 0UL
         _cacheVmo = [512]uint64{}
@@ -210,6 +232,37 @@ public class BasaltFsVolume {
         outUsedBlocks = _allocatedBlockCount
         outLiveInodes = _liveInodeCount
         outGeneration = _generation
+    }
+
+    /// Returns the active block backend service tag, total 4 KiB blocks, allocated 4 KiB blocks, and backend serial word.
+    /// @param outBackendTag Receives BLK.NVME or BLK.USB.
+    /// @param outTotalBlocks Receives total 4 KiB volume blocks.
+    /// @param outUsedBlocks Receives allocated 4 KiB volume blocks.
+    /// @param outSerial Receives the 8-byte ASCII serial identifier of the active block backend.
+    public func QueryBackend(
+        out outBackendTag uint64,
+        out outTotalBlocks uint64,
+        out outUsedBlocks uint64,
+        out outSerial uint64
+    ) void {
+        outBackendTag = _backendServiceTag
+        outTotalBlocks = uint64(_totalBlocks4K)
+        outUsedBlocks = _allocatedBlockCount
+        outSerial = _backendSerial
+    }
+
+    /// Formats a clean BasaltFS v1 filesystem on the currently authorized block backend after verifying confirmation magic.
+    /// @param confirmMagic Must equal SipServiceProtocol.FormatConfirmMagic.
+    /// @returns RpcOk on success, or a negative RPC error code.
+    public func FormatVolume(confirmMagic uint64) int32 {
+        if confirmMagic != SipServiceProtocol.FormatConfirmMagic {
+            return SipServiceProtocol.RpcErrDenied
+        }
+        InvalidateAllCaches()
+        if !FormatFreshVolume() {
+            return SipServiceProtocol.RpcErrIo
+        }
+        return SipServiceProtocol.RpcOk
     }
 
     /// Creates a new subdirectory under <paramref name="parentInodeId"/> and atomically commits metadata to NVMe.
@@ -305,7 +358,7 @@ public class BasaltFsVolume {
             InvalidateCachedInode(targetId)
             let oldStart = SipAbi.ReadU32(existingAddr + 0x18UL)
             let oldCount = SipAbi.ReadU32(existingAddr + 0x1CUL)
-            if oldStart >= DataStartBlock4K && oldCount > 0U {
+            if oldStart >= _dataStartBlock4K && oldCount > 0U {
                 FreeBlockExtent(oldStart, oldCount)
             }
         } else {
@@ -415,7 +468,7 @@ public class BasaltFsVolume {
         InvalidateCachedInode(fileId)
         let oldStart = SipAbi.ReadU32(addr + 0x18UL)
         let oldCount = SipAbi.ReadU32(addr + 0x1CUL)
-        if oldStart >= DataStartBlock4K && oldCount > 0U {
+        if oldStart >= _dataStartBlock4K && oldCount > 0U {
             FreeBlockExtent(oldStart, oldCount)
         }
         IndexRemove(fileId, parentInodeId, name0, name1)
@@ -425,6 +478,98 @@ public class BasaltFsVolume {
         }
 
         outInodeId = uint64(fileId)
+        outGeneration = _generation
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Removes an empty subdirectory under <paramref name="parentInodeId"/> and commits updated metadata.
+    /// @param parentInodeId Parent directory inode identifier.
+    /// @param name0 First 8-byte inline ASCII directory name chunk.
+    /// @param name1 Second 8-byte inline ASCII directory name chunk.
+    /// @param outInodeId Receives the removed directory inode identifier.
+    /// @param outGeneration Receives the committed superblock generation.
+    /// @returns RpcOk on success, or a negative RPC error code.
+    public func RemoveDirectory(
+        parentInodeId uint32,
+        name0 uint64,
+        name1 uint64,
+        out outInodeId uint64,
+        out outGeneration uint64
+    ) int32 {
+        outInodeId = 0UL
+        outGeneration = _generation
+        let nameLen = SipServiceProtocol.MeasureInlineName16(name0, name1)
+        if nameLen == 0U || !IsLiveDirectory(parentInodeId) {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let dirId = FindChildInode(parentInodeId, name0, name1)
+        if dirId <= 1U || dirId > uint32(MaxInodes) {
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        if SipAbi.ReadU32(GetInodeAddr(dirId) + 0x04UL) != KindDirectory {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        var id uint32 = 2U
+        while id <= uint32(MaxInodes) {
+            let a = GetInodeAddr(id)
+            if SipAbi.ReadU32(a + 0x04UL) != KindFree && SipAbi.ReadU32(a + 0x08UL) == dirId {
+                return SipServiceProtocol.RpcErrExists
+            }
+            id = id + 1U
+        }
+        IndexRemove(dirId, parentInodeId, name0, name1)
+        WriteInodeRecord(dirId, KindFree, 0U, 0U, 0UL, 0U, 0U, 0UL, 0UL, 0UL)
+        if !CommitMetadataAtomic() {
+            return SipServiceProtocol.RpcErrIo
+        }
+        outInodeId = uint64(dirId)
+        outGeneration = _generation
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Atomically moves or renames an existing file or directory inode into <paramref name="dstParentId"/> with a new inline name.
+    /// @param targetInodeId Existing one-based file or directory inode identifier (must be > 1).
+    /// @param dstParentId Destination parent directory inode identifier.
+    /// @param newName0 First 8-byte inline ASCII name chunk.
+    /// @param newName1 Second 8-byte inline ASCII name chunk.
+    /// @param outGeneration Receives the committed superblock generation.
+    /// @returns RpcOk on success, or a negative RPC error code.
+    public func RenameEntry(
+        targetInodeId uint32,
+        dstParentId uint32,
+        newName0 uint64,
+        newName1 uint64,
+        out outGeneration uint64
+    ) int32 {
+        outGeneration = _generation
+        let newLen = SipServiceProtocol.MeasureInlineName16(newName0, newName1)
+        if targetInodeId <= 1U || targetInodeId > uint32(MaxInodes) || newLen == 0U || !IsLiveDirectory(dstParentId) {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        if targetInodeId == dstParentId {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let addr = GetInodeAddr(targetInodeId)
+        let kind = SipAbi.ReadU32(addr + 0x04UL)
+        if kind == KindFree {
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        if FindChildInode(dstParentId, newName0, newName1) != 0U {
+            return SipServiceProtocol.RpcErrExists
+        }
+        let oldParent = SipAbi.ReadU32(addr + 0x08UL)
+        let oldName0 = SipAbi.ReadU64(addr + 0x28UL)
+        let oldName1 = SipAbi.ReadU64(addr + 0x30UL)
+        IndexRemove(targetInodeId, oldParent, oldName0, oldName1)
+        SipAbi.WriteU32(addr + 0x08UL, dstParentId)
+        SipAbi.WriteU32(addr + 0x0CUL, newLen)
+        SipAbi.WriteU64(addr + 0x28UL, newName0)
+        SipAbi.WriteU64(addr + 0x30UL, newName1)
+        MarkMetaBlockDirty(2U + ((targetInodeId - 1U) >> 4))
+        IndexInsert(targetInodeId, dstParentId, newName0, newName1)
+        if !CommitMetadataAtomic() {
+            return SipServiceProtocol.RpcErrIo
+        }
         outGeneration = _generation
         return SipServiceProtocol.RpcOk
     }
@@ -469,7 +614,7 @@ public class BasaltFsVolume {
         let startBlock = SipAbi.ReadU32(addr + 0x18UL)
         let allocBlocks = SipAbi.ReadU32(addr + 0x1CUL)
         let expectedHash = SipAbi.ReadU64(addr + 0x20UL)
-        if byteLen == 0UL || byteLen > MaxFileBytes || allocBlocks == 0U || startBlock < DataStartBlock4K {
+        if byteLen == 0UL || byteLen > MaxFileBytes || allocBlocks == 0U || startBlock < _dataStartBlock4K {
             return SipServiceProtocol.RpcErrIo
         }
 
@@ -621,11 +766,12 @@ public class BasaltFsVolume {
         SipHeap.Release(_cacheVmo)
         SipHeap.Release(_cacheFifoInode)
         SipHeap.Release(_dirHashSlotInode)
+        SipHeap.Release(_dirtyMetaWords)
     }
 
     /// Reads Superblocks A and B from disk, mounts the highest valid generation, or formats a fresh volume when <paramref name="allowFormat"/> is true.
     /// @param allowFormat True to initialize an empty BasaltFS v1 volume if neither superblock is valid.
-    /// @returns True when volume metadata is loaded cleanly into DmaStagingBase pages 0..41.
+    /// @returns True when volume metadata is loaded cleanly into DmaStagingBase.
     private func MountOrFormatInternal(allowFormat bool) bool {
         if !ReadBlocks4K(0UL, 0U, 2U) {
             return false
@@ -652,11 +798,24 @@ public class BasaltFsVolume {
             }
             _generation = SipAbi.ReadU64(activeSb + 0x08UL)
             _totalBlocks4K = SipAbi.ReadU32(activeSb + 0x10UL)
+            _dataStartBlock4K = SipAbi.ReadU32(activeSb + 0x18UL)
+            _bitmapBlocks4K = _dataStartBlock4K - BitmapStartBlock4K
+            _metaBlockCount = _dataStartBlock4K - 2U
             _nextFreeBlock4K = SipAbi.ReadU32(activeSb + 0x1CUL)
-            if !ReadBlocks4K(2UL, 2U, MetadataBlockCount) {
-                return false
+            var loaded uint32 = 0U
+            while loaded < _metaBlockCount {
+                let rem = _metaBlockCount - loaded
+                let chunk = if rem > MaxTransferChunkBlocks4K {
+                    MaxTransferChunkBlocks4K
+                } else {
+                    rem
+                }
+                if !ReadBlocks4K(uint64(2U + loaded), 2U + loaded, chunk) {
+                    return false
+                }
+                loaded = loaded + chunk
             }
-            _dirtyMetaMask = 0UL
+            ClearDirtyMetaBits()
             RebuildDirIndex()
             RecomputeVolumeCounts()
             return true
@@ -666,15 +825,27 @@ public class BasaltFsVolume {
             return false
         }
 
-        SipAbi.MemZero(DmaStagingBase, uint64(DataStartBlock4K) * 4096UL)
+        return FormatFreshVolume()
+    }
+
+    /// Initializes a clean empty BasaltFS v1 root directory and allocation bitmap and commits Superblock generation 1.
+    /// @returns True when the formatted volume committed cleanly.
+    private func FormatFreshVolume() bool {
+        ComputeDynamicMetadataLayout(_totalBlocks4K)
+        SipAbi.MemZero(DmaStagingBase, uint64(_dataStartBlock4K) * 4096UL)
         _generation = 0UL
-        _nextFreeBlock4K = DataStartBlock4K
+        _nextFreeBlock4K = _dataStartBlock4K
         _nextFreeInode = 2U
         _liveInodeCount = 0UL
         _allocatedBlockCount = 0UL
-        _dirtyMetaMask = (1UL << int32(MetadataBlockCount)) - 1UL
+        ClearDirtyMetaBits()
+        var m uint32 = 0U
+        while m < _metaBlockCount {
+            MarkMetaBlockDirty(2U + m)
+            m = m + 1U
+        }
         var metaBlk uint32 = 0U
-        while metaBlk < DataStartBlock4K {
+        while metaBlk < _dataStartBlock4K {
             SetBlockBit(metaBlk, true)
             metaBlk = metaBlk + 1U
         }
@@ -684,16 +855,32 @@ public class BasaltFsVolume {
         return CommitMetadataAtomic()
     }
 
-    /// Writes only modified inode and bitmap metadata blocks (coalesced from <see cref="_dirtyMetaMask"/>) to NVMe, then atomically commits the inactive A/B superblock slot.
+    /// Computes dynamic bitmap and data-start block geometry for <paramref name="totalBlocks"/> (keeping 42 for volumes <= 1 GiB and scaling up to 32 GiB).
+    /// @param totalBlocks Total addressable 4 KiB blocks on the volume.
+    private func ComputeDynamicMetadataLayout(totalBlocks uint32) void {
+        var bmBlocks = (totalBlocks + 32767U) >> 15
+        if bmBlocks < 8U {
+            bmBlocks = 8U
+        }
+        if bmBlocks > 256U {
+            bmBlocks = 256U
+        }
+        _bitmapBlocks4K = bmBlocks
+        _dataStartBlock4K = BitmapStartBlock4K + bmBlocks
+        _metaBlockCount = _dataStartBlock4K - 2U
+    }
+
+    /// Writes only modified inode and bitmap metadata blocks to the block device, then atomically commits the inactive A/B superblock slot.
     /// @returns True when all modified metadata blocks and the new superblock generation persisted cleanly.
     private func CommitMetadataAtomic() bool {
-        let mask = _dirtyMetaMask
         var b uint32 = 0U
-        while b < MetadataBlockCount {
-            if (mask & (1UL << int32(b))) != 0UL {
+        while b < _metaBlockCount {
+            if IsMetaBlockDirty(b) {
                 let runStart = b
                 var runLen uint32 = 1U
-                while (runStart + runLen) < MetadataBlockCount && (mask & (1UL << int32(runStart + runLen))) != 0UL {
+                while (runStart + runLen) < _metaBlockCount &&
+                    runLen < MaxTransferChunkBlocks4K &&
+                    IsMetaBlockDirty(runStart + runLen) {
                     runLen = runLen + 1U
                 }
                 let blk = 2U + runStart
@@ -713,7 +900,7 @@ public class BasaltFsVolume {
         SipAbi.WriteU64(sbVaddr + 0x08UL, nextGen)
         SipAbi.WriteU32(sbVaddr + 0x10UL, _totalBlocks4K)
         SipAbi.WriteU32(sbVaddr + 0x14UL, uint32(MaxInodes))
-        SipAbi.WriteU32(sbVaddr + 0x18UL, DataStartBlock4K)
+        SipAbi.WriteU32(sbVaddr + 0x18UL, _dataStartBlock4K)
         SipAbi.WriteU32(sbVaddr + 0x1CUL, _nextFreeBlock4K)
         let checksum = SipServiceProtocol.ComputeFnv1a64(sbVaddr, 4088UL)
         SipAbi.WriteU64(sbVaddr + 0xFF8UL, checksum)
@@ -724,14 +911,14 @@ public class BasaltFsVolume {
         if !FlushDisk() {
             return false
         }
-        _dirtyMetaMask = 0UL
+        ClearDirtyMetaBits()
         _generation = nextGen
         return true
     }
 
     /// Validates magic, generation, geometry, and 64-bit FNV-1a checksum of a 4 KiB superblock page.
     /// @param sbVaddr Virtual base address of the 4 KiB superblock page.
-    /// @returns True when the superblock is valid and matches the current BasaltFS geometry.
+    /// @returns True when the superblock is valid and matches the supported BasaltFS geometry.
     private func IsValidSuperblock(sbVaddr uint64) bool {
         if SipAbi.ReadU64(sbVaddr + 0x00UL) != SuperblockMagic {
             return false
@@ -742,9 +929,10 @@ public class BasaltFsVolume {
         let sbDataStart = SipAbi.ReadU32(sbVaddr + 0x18UL)
         let stored = SipAbi.ReadU64(sbVaddr + 0xFF8UL)
         if gen == 0UL ||
-            total < DataStartBlock4K ||
             sbMaxInodes != uint32(MaxInodes) ||
-            sbDataStart != DataStartBlock4K {
+            sbDataStart < DataStartBlock4K ||
+            sbDataStart > (BitmapStartBlock4K + 256U) ||
+            total <= sbDataStart {
             return false
         }
         return SipServiceProtocol.ComputeFnv1a64(sbVaddr, 4088UL) == stored
@@ -811,7 +999,7 @@ public class BasaltFsVolume {
                 SipServiceProtocol.DirOpConnect,
                 0U,
                 NextReqId(),
-                SipServiceProtocol.ServiceTagBlockNvme,
+                _backendServiceTag,
                 0UL,
                 0UL,
                 0UL,
@@ -826,6 +1014,9 @@ public class BasaltFsVolume {
                 let _ = SipAbi.CapRevoke(clientEp, 0UL)
                 let _ = SipAbi.VmoUnmap(0UL, ringVmo, BlkRingBase, 0UL, 4096UL)
                 let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+                if _backendServiceTag == SipServiceProtocol.ServiceTagBlockUsb && attempt >= 2 {
+                    _backendServiceTag = SipServiceProtocol.ServiceTagBlockNvme
+                }
                 let _ = SipAbi.ThreadYield()
                 attempt = attempt + 1
                 continue
@@ -856,10 +1047,14 @@ public class BasaltFsVolume {
                 attempt = attempt + 1
                 continue
             }
-            _totalBlocks4K = uint32(r0 >> 3)
-            if _totalBlocks4K > MaxBitmapBlocks4K {
-                _totalBlocks4K = MaxBitmapBlocks4K
+            _backendSerial = r3
+            let rawBlocks4K = r0 >> 3
+            _totalBlocks4K = if rawBlocks4K > uint64(MaxBitmapBlocks4K) {
+                MaxBitmapBlocks4K
+            } else {
+                uint32(rawBlocks4K)
             }
+            ComputeDynamicMetadataLayout(_totalBlocks4K)
 
             var dmaGrant uint64 = 0UL
             if SipAbi.VmoGrant(_dmaVmo, ringRights, out dmaGrant) != 0L || !SipServiceProtocol.SendHandleBlocking(
@@ -1087,11 +1282,35 @@ public class BasaltFsVolume {
     /// @returns Virtual address of the 256-byte inode slot.
     private func GetInodeAddr(inodeId uint32) uint64 -> DmaStagingBase + 0x2000UL + (uint64(inodeId - 1U) * 256UL)
 
-    /// Marks one metadata disk block (2..41) dirty in <see cref="_dirtyMetaMask"/> for dirty-only atomic commits.
-    /// @param diskBlock4K On-disk 4 KiB metadata block index (2..41).
+    /// Marks one metadata disk block (2.._dataStartBlock4K-1) dirty in <see cref="_dirtyMetaWords"/> for dirty-only atomic commits.
+    /// @param diskBlock4K On-disk 4 KiB metadata block index.
     private func MarkMetaBlockDirty(diskBlock4K uint32) void {
-        if diskBlock4K >= 2U && diskBlock4K < DataStartBlock4K {
-            _dirtyMetaMask = _dirtyMetaMask | (1UL << int32(diskBlock4K - 2U))
+        if diskBlock4K >= 2U && diskBlock4K < _dataStartBlock4K {
+            let bitIdx = diskBlock4K - 2U
+            let wordIdx = int32(bitIdx >> 6)
+            if wordIdx >= 0 && wordIdx < 5 {
+                _dirtyMetaWords[wordIdx] = _dirtyMetaWords[wordIdx] | (1UL << int32(bitIdx & 63U))
+            }
+        }
+    }
+
+    /// Tests whether metadata block offset <paramref name="metaOffset"/> (0-based from block 2) is marked dirty.
+    /// @param metaOffset Zero-based metadata block index.
+    /// @returns True when the metadata block has uncommitted modifications.
+    private func IsMetaBlockDirty(metaOffset uint32) bool {
+        let wordIdx = int32(metaOffset >> 6)
+        if wordIdx < 0 || wordIdx >= 5 {
+            return false
+        }
+        return (_dirtyMetaWords[wordIdx] & (1UL << int32(metaOffset & 63U))) != 0UL
+    }
+
+    /// Clears all dirty metadata block tracking bits after a committed superblock flush.
+    private func ClearDirtyMetaBits() void {
+        var i int32 = 0
+        while i < 5 {
+            _dirtyMetaWords[i] = 0UL
+            i = i + 1
         }
     }
 
@@ -1279,23 +1498,23 @@ public class BasaltFsVolume {
     /// @param count Number of contiguous 4 KiB blocks required.
     /// @returns Starting 4 KiB block index, or 0 if insufficient contiguous space exists.
     private func AllocateBlockExtent(count uint32) uint32 {
-        if count == 0U || _totalBlocks4K <= DataStartBlock4K {
+        if count == 0U || _totalBlocks4K <= _dataStartBlock4K {
             return 0U
         }
         var startHint = _nextFreeBlock4K
-        if startHint < DataStartBlock4K || startHint >= _totalBlocks4K {
-            startHint = DataStartBlock4K
+        if startHint < _dataStartBlock4K || startHint >= _totalBlocks4K {
+            startHint = _dataStartBlock4K
         }
         let firstTry = ScanAndAllocateExtent(startHint, _totalBlocks4K, count)
         if firstTry != 0U {
             return firstTry
         }
-        if startHint > DataStartBlock4K {
+        if startHint > _dataStartBlock4K {
             var wrapEnd = startHint + count
             if wrapEnd > _totalBlocks4K || wrapEnd < startHint {
                 wrapEnd = _totalBlocks4K
             }
-            return ScanAndAllocateExtent(DataStartBlock4K, wrapEnd, count)
+            return ScanAndAllocateExtent(_dataStartBlock4K, wrapEnd, count)
         }
         return 0U
     }

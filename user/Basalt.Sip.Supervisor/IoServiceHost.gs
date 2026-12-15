@@ -34,8 +34,14 @@ public shared class IoServiceHost {
     /// Cumulative brokered session count accepted by NET.EXE.
     public var NetSessions uint32 = 0U
 
+    /// Cumulative brokered USB block client session count accepted by XHCI.EXE.
+    public var UsbBlockSessions uint32 = 0U
+
     /// Non-zero when XHCI.EXE is online and healthy.
     public var UsbHealthy uint32 = 0U
+
+    /// Non-zero when XHCI.EXE detected a dedicated BasaltFS GPT partition on a USB mass-storage device.
+    public var UsbMassStorageReady uint32 = 0U
 
     /// Non-zero when NET.EXE is online and healthy.
     public var NetHealthy uint32 = 0U
@@ -124,7 +130,9 @@ public shared class IoServiceHost {
         NetRestartCount = 0U
         UsbSessions = 0U
         NetSessions = 0U
+        UsbBlockSessions = 0U
         UsbHealthy = 0U
+        UsbMassStorageReady = 0U
         NetHealthy = 0U
         NetPresent = 0U
         _xhciRootDevCap = 0UL
@@ -215,6 +223,50 @@ public shared class IoServiceHost {
         return st
     }
 
+    /// Forwards a brokered block client session endpoint and ring VMO grant to XHCI.EXE ("BLK.USB").
+    /// @param serverEp Server-side client channel endpoint handle.
+    /// @param serverRingGrant Derived RW client session ring VMO grant.
+    /// @param reqId Monotonic control-RPC correlation identifier.
+    /// @returns RpcOk when XHCI.EXE accepted the USB mass-storage client session.
+    public func AcceptUsbBlockClient(serverEp uint64, serverRingGrant uint64, reqId uint64) int32 {
+        if UsbHealthy == 0U || UsbMassStorageReady == 0U || _usbCtrlEp == 0UL {
+            let _ = SipAbi.CapRevoke(serverEp, 0UL)
+            let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_usbCtrlEp, serverEp) || !SipServiceProtocol.SendHandleBlocking(
+            _usbCtrlEp,
+            serverRingGrant
+        ) {
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _usbCtrlEp,
+            UsbCtrlRingBase,
+            SipServiceProtocol.CtrlOpAcceptBlockClient,
+            0U,
+            reqId,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st == SipServiceProtocol.RpcOk {
+            UsbBlockSessions = UsbBlockSessions + 1U
+        }
+        return st
+    }
+
     /// Forwards a brokered client session endpoint and ring VMO grant to NET.EXE ("NET.IP").
     /// @param serverEp Server-side client channel endpoint handle.
     /// @param serverRingGrant Derived RW client session ring VMO grant.
@@ -275,6 +327,128 @@ public shared class IoServiceHost {
         TeardownNetResources()
         NetRestartCount = NetRestartCount + 1U
         return StartNetService()
+    }
+
+    /// Executes an interactive service lifecycle command (1=start, 2=stop, 3=restart) for XHCI.EXE.
+    /// @param action Lifecycle verb selector (1=start, 2=stop, 3=restart).
+    /// @returns RpcOk on success, or an explicit negative RPC error code.
+    public func ControlUsbService(action uint64) int32 {
+        if _xhciRootDevCap == 0UL {
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        if action == 1UL {
+            if UsbHealthy != 0U {
+                return SipServiceProtocol.RpcOk
+            }
+            return if StartUsbService() {
+                SipServiceProtocol.RpcOk
+            } else {
+                SipServiceProtocol.RpcErrIo
+            }
+        }
+        if action == 2UL || action == 3UL {
+            if _usbTask != 0UL {
+                if UsbHealthy != 0U && _usbCtrlEp != 0UL {
+                    var r0 uint64 = 0UL
+                    var r1 uint64 = 0UL
+                    var r2 uint64 = 0UL
+                    var r3 uint64 = 0UL
+                    let _ = SipServiceProtocol.CallSessionBlocking(
+                        _usbCtrlEp,
+                        UsbCtrlRingBase,
+                        SipServiceProtocol.CtrlOpShutdown,
+                        0U,
+                        ServiceBus.AllocCtrlReqId(),
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL,
+                        out r0,
+                        out r1,
+                        out r2,
+                        out r3
+                    )
+                    if _usbThread != 0UL {
+                        var wIdx uint64 = 0UL
+                        let _ = SipAbi.WaitSetWait(0UL, _usbThread, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
+                    }
+                }
+                TeardownUsbResources()
+            }
+            if action == 2UL {
+                return SipServiceProtocol.RpcOk
+            }
+            UsbRestartCount = UsbRestartCount + 1U
+            return if StartUsbService() {
+                SipServiceProtocol.RpcOk
+            } else {
+                SipServiceProtocol.RpcErrIo
+            }
+        }
+        return SipServiceProtocol.RpcErrInvalid
+    }
+
+    /// Executes an interactive service lifecycle command (1=start, 2=stop, 3=restart) for NET.EXE.
+    /// @param action Lifecycle verb selector (1=start, 2=stop, 3=restart).
+    /// @returns RpcOk on success, or an explicit negative RPC error code.
+    public func ControlNetService(action uint64) int32 {
+        if NetPresent == 0U || _netRootDevCap == 0UL {
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        if action == 1UL {
+            if NetHealthy != 0U {
+                return SipServiceProtocol.RpcOk
+            }
+            return if StartNetService() {
+                SipServiceProtocol.RpcOk
+            } else {
+                SipServiceProtocol.RpcErrIo
+            }
+        }
+        if action == 2UL || action == 3UL {
+            if _netTask != 0UL {
+                if NetHealthy != 0U && _netCtrlEp != 0UL {
+                    var r0 uint64 = 0UL
+                    var r1 uint64 = 0UL
+                    var r2 uint64 = 0UL
+                    var r3 uint64 = 0UL
+                    let _ = SipServiceProtocol.CallSessionBlocking(
+                        _netCtrlEp,
+                        NetCtrlRingBase,
+                        SipServiceProtocol.CtrlOpShutdown,
+                        0U,
+                        ServiceBus.AllocCtrlReqId(),
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL,
+                        out r0,
+                        out r1,
+                        out r2,
+                        out r3
+                    )
+                    if _netThread != 0UL {
+                        var wIdx uint64 = 0UL
+                        let _ = SipAbi.WaitSetWait(0UL, _netThread, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
+                    }
+                }
+                TeardownNetResources()
+            }
+            if action == 2UL {
+                return SipServiceProtocol.RpcOk
+            }
+            NetRestartCount = NetRestartCount + 1U
+            return if StartNetService() {
+                SipServiceProtocol.RpcOk
+            } else {
+                SipServiceProtocol.RpcErrIo
+            }
+        }
+        return SipServiceProtocol.RpcErrInvalid
     }
 
     /// Cleanly shuts down resident NET.EXE and XHCI.EXE services and releases all handles, VMOs, and DeviceCap leases.
@@ -376,6 +550,7 @@ public shared class IoServiceHost {
         SipAbi.WriteU64(UsbCtrlRingBase + 0x20UL, 0UL)
         SipAbi.WriteU64(UsbCtrlRingBase + 0x28UL, _tscHz)
         SipAbi.WriteU64(UsbCtrlRingBase + 0x30UL, _xhciBar0Size)
+        SipAbi.WriteU64(UsbCtrlRingBase + 0x38UL, 0UL)
         SipAbi.MemoryFence()
 
         UsbLaunchTag = 0x3E010001UL + uint64(UsbRestartCount)
@@ -423,6 +598,11 @@ public shared class IoServiceHost {
             return false
         }
 
+        UsbMassStorageReady = if SipAbi.ReadU64(UsbCtrlRingBase + 0x38UL) != 0UL {
+            1U
+        } else {
+            0U
+        }
         UsbHealthy = 1U
         return true
     }
@@ -586,6 +766,7 @@ public shared class IoServiceHost {
     /// Revokes the active xHCI DeviceCap lease and reclaims all XHCI.EXE handles and tracked section VMOs.
     private func TeardownUsbResources() void {
         UsbHealthy = 0U
+        UsbMassStorageReady = 0U
         if _xhciRootDevCap != 0UL {
             let _ = SipAbi.CapRevoke(_xhciRootDevCap, 0UL)
         }

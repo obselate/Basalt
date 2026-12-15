@@ -31,6 +31,9 @@ public shared class GraphicsServiceHost {
     /// Cumulative supervisor restart count for GPUDRV.EXE.
     public var GpuRestartCount uint32 = 0U
 
+    /// Cumulative supervisor restart count for COMP.EXE.
+    public var CompRestartCount uint32 = 0U
+
     /// Cumulative brokered session count accepted by GPUDRV.EXE.
     public var GpuSessions uint32 = 0U
 
@@ -97,6 +100,15 @@ public shared class GraphicsServiceHost {
     /// Exact byte length of GPUDRV.EXE.
     private var _gpuImgBytes uint64 = 0UL
 
+    /// Staged read-only image VMO handle for COMP.EXE.
+    private var _compImgVmo uint64 = 0UL
+
+    /// Exact byte length of COMP.EXE.
+    private var _compImgBytes uint64 = 0UL
+
+    /// Non-zero when COMP.EXE is configured for full-resolution interactive desktop mode.
+    private var _interactiveMode uint32 = 0U
+
     /// Supervisor fault channel endpoint shared with ServiceBus.
     private var _faultEp uint64 = 0UL
 
@@ -149,11 +161,23 @@ public shared class GraphicsServiceHost {
     /// @param bootInfoVaddr Mapped virtual base address of BasaltBootInfo v1.
     /// @param faultEp Supervisor fault channel endpoint handle.
     /// @param trackedHandlesBase Virtual base address of ServiceBus TrackedHandlesBase VMO.
+    /// @param interactiveMode True to start COMP.EXE in full native GOP interactive desktop mode.
     /// @returns True when both GPUDRV.EXE and COMP.EXE initialized and opened their control rings.
-    public func StartGraphicsStack(bootInfoVaddr uint64, faultEp uint64, trackedHandlesBase uint64) bool {
+    public func StartGraphicsStack(
+        bootInfoVaddr uint64,
+        faultEp uint64,
+        trackedHandlesBase uint64,
+        interactiveMode bool
+    ) bool {
         _faultEp = faultEp
         _trackedHandlesBase = trackedHandlesBase
+        _interactiveMode = if interactiveMode {
+            1U
+        } else {
+            0U
+        }
         GpuRestartCount = 0U
+        CompRestartCount = 0U
         GpuSessions = 0U
         CompSessions = 0U
         GpuHealthy = 0U
@@ -181,8 +205,6 @@ public shared class GraphicsServiceHost {
         let _ = FindVirtioGpuBootDevice(bootInfoVaddr, out _gpuRootDevCap, out _gpuBar4Size, out _gpuMsixVectors)
         let _ = FindVendorGpuBootDevice(bootInfoVaddr)
 
-        var compImgVmo uint64 = 0UL
-        var compImgBytes uint64 = 0UL
         var imgsOk bool = SupervisorProgram.FindBootImage(
             bootInfoVaddr,
             VulkanCapsuleProtocol.ImageTagGpuDrv,
@@ -193,8 +215,8 @@ public shared class GraphicsServiceHost {
             imgsOk = SupervisorProgram.FindBootImage(
                 bootInfoVaddr,
                 VulkanCapsuleProtocol.ImageTagComp,
-                out compImgVmo,
-                out compImgBytes
+                out _compImgVmo,
+                out _compImgBytes
             )
         }
         if !imgsOk {
@@ -209,7 +231,7 @@ public shared class GraphicsServiceHost {
             ShutdownGraphicsStack()
             return false
         }
-        if !StartCompositorService(compImgVmo, compImgBytes) {
+        if !StartCompositorService(_compImgVmo, _compImgBytes) {
             if LastStartError == 0UL {
                 LastStartError = 0xDEAD3C52UL
             }
@@ -226,6 +248,129 @@ public shared class GraphicsServiceHost {
         TeardownGpuResources()
         GpuRestartCount = GpuRestartCount + 1U
         return StartGpuDriverService()
+    }
+
+    /// Executes an interactive service lifecycle command (1=start, 2=stop, 3=restart) for GPUDRV.EXE.
+    /// @param action Lifecycle verb selector (1=start, 2=stop, 3=restart).
+    /// @returns RpcOk on success, or an explicit negative RPC error code.
+    public func ControlGpuService(action uint64) int32 {
+        if action == 1UL {
+            if GpuHealthy != 0U {
+                return SipServiceProtocol.RpcOk
+            }
+            return if StartGpuDriverService() {
+                SipServiceProtocol.RpcOk
+            } else {
+                SipServiceProtocol.RpcErrIo
+            }
+        }
+        if action == 2UL || action == 3UL {
+            if _gpuTask != 0UL {
+                if GpuHealthy != 0U && _gpuCtrlEp != 0UL {
+                    var r0 uint64 = 0UL
+                    var r1 uint64 = 0UL
+                    var r2 uint64 = 0UL
+                    var r3 uint64 = 0UL
+                    let _ = SipServiceProtocol.CallSessionBlocking(
+                        _gpuCtrlEp,
+                        GpuCtrlRingBase,
+                        SipServiceProtocol.CtrlOpShutdown,
+                        0U,
+                        ServiceBus.AllocCtrlReqId(),
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL,
+                        out r0,
+                        out r1,
+                        out r2,
+                        out r3
+                    )
+                    if _gpuThread != 0UL {
+                        var waitIdx uint64 = 0UL
+                        let _ = SipAbi.WaitSetWait(0UL, _gpuThread, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+                    }
+                }
+                TeardownGpuResources()
+            }
+            if action == 2UL {
+                return SipServiceProtocol.RpcOk
+            }
+            GpuRestartCount = GpuRestartCount + 1U
+            return if StartGpuDriverService() {
+                SipServiceProtocol.RpcOk
+            } else {
+                SipServiceProtocol.RpcErrIo
+            }
+        }
+        return SipServiceProtocol.RpcErrInvalid
+    }
+
+    /// Executes an interactive service lifecycle command (1=start, 2=stop, 3=restart) for COMP.EXE.
+    /// @param action Lifecycle verb selector (1=start, 2=stop, 3=restart).
+    /// @returns RpcOk on success, or an explicit negative RPC error code.
+    public func ControlCompService(action uint64) int32 {
+        if action == 1UL {
+            if CompHealthy != 0U {
+                return SipServiceProtocol.RpcOk
+            }
+            return if StartCompositorService(_compImgVmo, _compImgBytes) {
+                SipServiceProtocol.RpcOk
+            } else {
+                SipServiceProtocol.RpcErrIo
+            }
+        }
+        if action == 2UL || action == 3UL {
+            if _compTask != 0UL {
+                if CompHealthy != 0U && _compCtrlEp != 0UL {
+                    var r0 uint64 = 0UL
+                    var r1 uint64 = 0UL
+                    var r2 uint64 = 0UL
+                    var r3 uint64 = 0UL
+                    let _ = SipServiceProtocol.CallSessionBlocking(
+                        _compCtrlEp,
+                        CompCtrlRingBase,
+                        SipServiceProtocol.CtrlOpShutdown,
+                        0U,
+                        ServiceBus.AllocCtrlReqId(),
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL,
+                        out r0,
+                        out r1,
+                        out r2,
+                        out r3
+                    )
+                    if _compThread != 0UL {
+                        var waitIdx uint64 = 0UL
+                        let _ = SipAbi.WaitSetWait(
+                            0UL,
+                            _compThread,
+                            1UL,
+                            SipAbi.WaitAny,
+                            SipAbi.NoDeadline,
+                            out waitIdx
+                        )
+                    }
+                }
+                TeardownCompResources()
+            }
+            if action == 2UL {
+                return SipServiceProtocol.RpcOk
+            }
+            CompRestartCount = CompRestartCount + 1U
+            return if StartCompositorService(_compImgVmo, _compImgBytes) {
+                SipServiceProtocol.RpcOk
+            } else {
+                SipServiceProtocol.RpcErrIo
+            }
+        }
+        return SipServiceProtocol.RpcErrInvalid
     }
 
     /// Forwards a linearly transferred client endpoint and ring grant to GPUDRV.EXE (GPU.VK).
@@ -568,10 +713,14 @@ public shared class GraphicsServiceHost {
         }
 
         SipAbi.MemZero(CompCtrlRingBase, 4096UL)
+        if _interactiveMode != 0U {
+            SipAbi.WriteU64(CompCtrlRingBase + 0x28UL, (uint64(GopHeight) << 32) | uint64(GopWidth))
+            SipAbi.WriteU64(CompCtrlRingBase + 0x30UL, 1UL)
+        }
         SipServiceProtocol.InitSessionRing(CompDirRingBase, 1U)
         SipAbi.MemoryFence()
 
-        CompLaunchTag = 0x3C020001UL
+        CompLaunchTag = 0x3C020001UL + uint64(CompRestartCount)
         if !Ring3PeChildLauncher.LaunchPeChildAtBase(
             compImgVmo,
             compImgBytes,

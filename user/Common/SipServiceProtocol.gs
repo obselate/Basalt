@@ -17,6 +17,9 @@ public shared class SipServiceProtocol {
     /// 8-byte little-endian ASCII service tag for the Ring-3 NVMe block driver (BLK.NVME).
     public const ServiceTagBlockNvme uint64 = 0x454D564E2E4B4C42UL
 
+    /// 8-byte little-endian ASCII service tag for the Ring-3 USB Mass Storage block driver (BLK.USB).
+    public const ServiceTagBlockUsb uint64 = 0x004253552E4B4C42UL
+
     /// 8-byte little-endian ASCII service tag for the root BasaltFS v1 service (FS.ROOT).
     public const ServiceTagFsRoot uint64 = 0x00544F4F522E5346UL
 
@@ -65,8 +68,17 @@ public shared class SipServiceProtocol {
     /// Directory opcode enumerating registered service descriptors into a caller-transferred output VMO.
     public const DirOpListServices uint32 = 2U
 
+    /// Directory opcode requesting Supervisor to start (1), stop (2), or restart (3) a named service tag.
+    public const DirOpServiceControl uint32 = 3U
+
+    /// Directory opcode requesting Supervisor to execute a Ring-0 system audit (1), reboot (2), or halt (3).
+    public const DirOpSystemControl uint32 = 4U
+
     /// Supervisor control opcode forwarding a linearly transferred client session endpoint and ring VMO to a service.
     public const CtrlOpAcceptClient uint32 = 10U
+
+    /// Supervisor control opcode forwarding a linearly transferred BLK.USB client session endpoint and ring VMO to XHCI.EXE.
+    public const CtrlOpAcceptBlockClient uint32 = 11U
 
     /// Supervisor control opcode instructing a service to unbind hardware resources and exit cleanly.
     public const CtrlOpShutdown uint32 = 254U
@@ -136,6 +148,21 @@ public shared class SipServiceProtocol {
 
     /// BasaltFS v1 opcode deleting a regular file under a parent directory inode and freeing its disk blocks.
     public const FsOpUnlink uint32 = 7U
+
+    /// BasaltFS v1 opcode deleting an empty directory under a parent directory inode.
+    public const FsOpRmdir uint32 = 8U
+
+    /// BasaltFS v1 opcode atomically renaming or moving a file or directory inode to a new parent and inline name.
+    public const FsOpRename uint32 = 9U
+
+    /// BasaltFS v1 opcode formatting a fresh BasaltFS v1 volume on the active block backend when authorized with FormatConfirmMagic.
+    public const FsOpFormatVolume uint32 = 10U
+
+    /// BasaltFS v1 opcode querying the active block backend service tag, capacity, used blocks, and hardware serial word.
+    public const FsOpQueryBackend uint32 = 11U
+
+    /// Confirmation guard magic required in Arg0 of FsOpFormatVolume ("FORMATOK").
+    public const FormatConfirmMagic uint64 = 0x4B4F54414D524F46UL
 
     /// Initializes a 4 KiB SPSC session ring VMO header and clears its sequence cursors.
     /// @param ringVaddr Mapped 4 KiB virtual base address of the session ring VMO.

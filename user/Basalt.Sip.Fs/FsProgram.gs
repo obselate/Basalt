@@ -56,7 +56,9 @@ public shared class FsProgram {
             return
         }
 
-        let volume = BasaltFsVolume(dirEp, DirRingBase)
+        SipAbi.MemoryFence()
+        let preferredBackendTag = SipAbi.ReadU64(CtrlRingBase + 0x38UL)
+        let volume = BasaltFsVolume(dirEp, DirRingBase, preferredBackendTag)
         if !volume.InitializeAndMount() {
             volume.Shutdown()
             SipHeap.Release(volume)
@@ -331,6 +333,23 @@ public shared class FsProgram {
         }
         if opCode == SipServiceProtocol.FsOpUnlink {
             return volume.UnlinkFile(uint32(arg0), name0, name1, out outR0, out outR1)
+        }
+        if opCode == SipServiceProtocol.FsOpRmdir {
+            return volume.RemoveDirectory(uint32(arg0), name0, name1, out outR0, out outR1)
+        }
+        if opCode == SipServiceProtocol.FsOpRename {
+            return volume.RenameEntry(uint32(arg0), uint32(arg1), name0, name1, out outR0)
+        }
+        if opCode == SipServiceProtocol.FsOpFormatVolume {
+            let st = volume.FormatVolume(arg0)
+            if st == SipServiceProtocol.RpcOk {
+                volume.StatVolume(out outR0, out outR1, out outR2, out outR3)
+            }
+            return st
+        }
+        if opCode == SipServiceProtocol.FsOpQueryBackend {
+            volume.QueryBackend(out outR0, out outR1, out outR2, out outR3)
+            return SipServiceProtocol.RpcOk
         }
         return SipServiceProtocol.RpcErrInvalid
     }

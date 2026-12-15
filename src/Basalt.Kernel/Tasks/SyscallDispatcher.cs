@@ -374,6 +374,7 @@ namespace Basalt.Kernel.Tasks
                     out bool shouldBlock);
                 if (shouldBlock)
                 {
+                    RootBootHandoff.NotifyBspIfSystemCommandPending(caller);
                     CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Blocked, PageTables.Pml4Physical);
                     return;
                 }

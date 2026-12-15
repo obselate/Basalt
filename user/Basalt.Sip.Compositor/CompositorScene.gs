@@ -16,8 +16,32 @@ public shared class CompositorScene {
     /// Virtual mapping base for the 4 KiB compositor timeline semaphore VMO.
     private const TimelineBase uint64 = 0x0000008002110000UL
 
+    /// Virtual scratch mapping base for populating the 4 KiB 32x32 cursor sprite VMO.
+    private const CursorScratchBase uint64 = 0x0000008002120000UL
+
+    /// Virtual scratch mapping base for writing CompOpListWindows output records.
+    private const ListScratchBase uint64 = 0x0000008002130000UL
+
     /// Byte length of the compositor Vulkan command buffer VMO (32 KiB).
     private const CmdBufBytes uint64 = 32768UL
+
+    /// Active desktop scanout width in pixels (640 in CI mode or native GOP width in interactive mode).
+    public var ActiveWidth uint32 = VulkanCapsuleProtocol.DesktopWidth
+
+    /// Active desktop scanout height in pixels (480 in CI mode or native GOP height in interactive mode).
+    public var ActiveHeight uint32 = VulkanCapsuleProtocol.DesktopHeight
+
+    /// Active desktop scanout stride in bytes.
+    public var ActiveStrideBytes uint32 = VulkanCapsuleProtocol.DesktopStrideBytes
+
+    /// Active page-aligned desktop scanout swapchain VMO byte length.
+    public var ActiveByteLength uint64 = VulkanCapsuleProtocol.DesktopByteLength
+
+    /// Active integer HiDPI UI scaling factor (2 when ActiveWidth >= 1920, otherwise 1).
+    public var UiScale uint32 = 1U
+
+    /// True when running in full-resolution interactive desktop mode rather than 640x480 automated verification mode.
+    public var InteractiveMode bool = false
 
     /// Cumulative composited desktop frame counter.
     public var CompositedFrames uint64 = 0UL
@@ -73,6 +97,24 @@ public shared class CompositorScene {
     /// Registered GPU.VK image identifier for scanout buffer 1.
     private var _scanoutImg1 uint32 = 0U
 
+    /// Root 4 KiB 32x32 B8G8R8A8 alpha-blended cursor sprite VMO handle used in interactive desktop mode.
+    private var _cursorVmo uint64 = 0UL
+
+    /// Registered GPU.VK image identifier for the 32x32 cursor sprite.
+    private var _cursorGpuImg uint32 = 0U
+
+    /// Previous pointer button bitmask used for click and title-bar drag edge detection.
+    private var _prevPointerButtons uint32 = 0U
+
+    /// Zero-based window slot currently being dragged by its title bar, or -1 when idle.
+    private var _dragSlot int32 = -1
+
+    /// Horizontal offset from window left edge to pointer X captured at drag start.
+    private var _dragOffX int32 = 0
+
+    /// Vertical offset from window top edge to pointer Y captured at drag start.
+    private var _dragOffY int32 = 0
+
     /// Root 16 KiB compositor Vulkan command buffer VMO handle.
     private var _cmdVmo uint64 = 0UL
 
@@ -108,6 +150,9 @@ public shared class CompositorScene {
 
     /// Per-window Z-order priorities (higher values composite on top).
     private var _winZ[]uint32 = [64]uint32{}
+
+    /// Per-window creation flags (such as WindowFlagChromeless).
+    private var _winFlags[]uint32 = [64]uint32{}
 
     /// Per-window first 8-byte ASCII title chunks.
     private var _winTitle0[]uint64 = [64]uint64{}
@@ -151,8 +196,17 @@ public shared class CompositorScene {
     /// Initializes compositor root VMOs and connects to GPU.VK through SUP.DIR.
     /// @param dirEp Supervisor SUP.DIR channel endpoint handle.
     /// @param dirRingVaddr Mapped virtual base address of the directory ring.
+    /// @param reqWidth Requested interactive desktop width in pixels, or 0 for default 640.
+    /// @param reqHeight Requested interactive desktop height in pixels, or 0 for default 480.
+    /// @param interactive True to enable full-resolution HiDPI desktop chrome and cursor overlay.
     /// @returns True when scanout swapchains and GPU.VK registration succeeded.
-    public func Initialize(dirEp uint64, dirRingVaddr uint64) bool {
+    public func Initialize(
+        dirEp uint64,
+        dirRingVaddr uint64,
+        reqWidth uint32,
+        reqHeight uint32,
+        interactive bool
+    ) bool {
         _dirEp = dirEp
         _dirRingVaddr = dirRingVaddr
         CompositedFrames = 0UL
@@ -165,12 +219,42 @@ public shared class CompositorScene {
         _timelineSeq = 0UL
         _nextReqId = 1UL
         _activeWinCount = 0
+        _prevPointerButtons = 0U
+        _dragSlot = -1
+        InteractiveMode = interactive
+
+        ActiveWidth = VulkanCapsuleProtocol.DesktopWidth
+        ActiveHeight = VulkanCapsuleProtocol.DesktopHeight
+        if interactive && reqWidth >= 640U && reqHeight >= 480U && reqWidth <= 4096U && reqHeight <= 2160U {
+            let candidateBytes = ((uint64(reqWidth) * 4UL * uint64(reqHeight)) + 4095UL) & 0xFFFFFFFFFFFFF000UL
+            if candidateBytes <= 67108864UL {
+                ActiveWidth = reqWidth
+                ActiveHeight = reqHeight
+            }
+        }
+        ActiveStrideBytes = ActiveWidth * 4U
+        ActiveByteLength = ((uint64(ActiveStrideBytes) * uint64(ActiveHeight)) + 4095UL) & 0xFFFFFFFFFFFFF000UL
+        UiScale = if interactive && ActiveWidth >= 1920U {
+            2U
+        } else {
+            1U
+        }
+        CursorX = if interactive {
+            ActiveWidth / 2U
+        } else {
+            0U
+        }
+        CursorY = if interactive {
+            ActiveHeight / 2U
+        } else {
+            0U
+        }
         MarkFullScreenDirty()
 
         var mapped uint64 = 0UL
-        var ok bool = SipAbi.VmoCreate(VulkanCapsuleProtocol.DesktopByteLength, out _scanoutVmo0) == 0L
+        var ok bool = SipAbi.VmoCreate(ActiveByteLength, out _scanoutVmo0) == 0L
         if ok {
-            ok = SipAbi.VmoCreate(VulkanCapsuleProtocol.DesktopByteLength, out _scanoutVmo1) == 0L
+            ok = SipAbi.VmoCreate(ActiveByteLength, out _scanoutVmo1) == 0L
         }
         if ok {
             ok = SipAbi.VmoCreate(CmdBufBytes, out _cmdVmo) == 0L
@@ -183,6 +267,9 @@ public shared class CompositorScene {
         }
         if ok {
             ok = SipAbi.VmoMap(0UL, _timelineVmo, TimelineBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) == 0L
+        }
+        if ok && interactive {
+            ok = CreateCursorSpriteVmo()
         }
         if !ok {
             Shutdown()
@@ -206,9 +293,10 @@ public shared class CompositorScene {
     /// @param w Window width in pixels.
     /// @param h Window height in pixels.
     /// @param zOrder Window Z-order priority.
+    /// @param winFlags Window creation flags (such as WindowFlagChromeless).
     /// @param title0 First 8-byte ASCII title chunk.
     /// @param title1 Second 8-byte ASCII title chunk.
-    /// @param outWinId Receives the allocated one-based WindowId (1..8).
+    /// @param outWinId Receives the allocated one-based WindowId.
     /// @returns RpcOk on success, or a negative RPC error code.
     public func CreateWindow(
         sessionIdx int32,
@@ -217,12 +305,13 @@ public shared class CompositorScene {
         w uint32,
         h uint32,
         zOrder uint32,
+        winFlags uint32,
         title0 uint64,
         title1 uint64,
         out outWinId uint32
     ) int32 {
         outWinId = 0U
-        if w == 0U || h == 0U || w > VulkanCapsuleProtocol.DesktopWidth || h > VulkanCapsuleProtocol.DesktopHeight {
+        if w == 0U || h == 0U || w > ActiveWidth || h > ActiveHeight {
             return SipServiceProtocol.RpcErrInvalid
         }
         var slot int32 = -1
@@ -245,6 +334,7 @@ public shared class CompositorScene {
         _winW[slot] = w
         _winH[slot] = h
         _winZ[slot] = zOrder
+        _winFlags[slot] = winFlags
         _winTitle0[slot] = title0
         _winTitle1[slot] = title1
         _winSurfaceVmo[slot] = 0UL
@@ -435,10 +525,17 @@ public shared class CompositorScene {
         _winW[slot] = 0U
         _winH[slot] = 0U
         _winZ[slot] = 0U
+        _winFlags[slot] = 0U
         _winTitle0[slot] = 0UL
         _winTitle1[slot] = 0UL
         _winByteLen[slot] = 0UL
         _winStride[slot] = 0U
+        if _dragSlot == slot {
+            _dragSlot = -1
+        }
+        if FocusedWindowId == winId {
+            FocusedWindowId = 0U
+        }
         RebuildZOrder()
         return SipServiceProtocol.RpcOk
     }
@@ -482,6 +579,10 @@ public shared class CompositorScene {
             if _scanoutImg1 != 0U {
                 UnregisterGpuImageBestEffort(_scanoutImg1)
                 _scanoutImg1 = 0U
+            }
+            if _cursorGpuImg != 0U {
+                UnregisterGpuImageBestEffort(_cursorGpuImg)
+                _cursorGpuImg = 0U
             }
             if _gpuTimelineId != 0U {
                 var r0 uint64 = 0UL
@@ -528,6 +629,194 @@ public shared class CompositorScene {
             let _ = SipAbi.CapRevoke(_scanoutVmo1, 1UL)
             _scanoutVmo1 = 0UL
         }
+        if _cursorVmo != 0UL {
+            let _ = SipAbi.CapRevoke(_cursorVmo, 1UL)
+            _cursorVmo = 0UL
+        }
+    }
+
+    /// Composites and presents any currently accumulated desktop, cursor, or window damage rectangles.
+    /// @param presentFlags Present flags forwarded to VkOpPresentScanout.
+    /// @param outFrameSeq Receives the updated desktop frame sequence number.
+    /// @param outFrameHash Receives the frame digest, or 0 when PresentFlagSkipHash is set.
+    /// @param outDmaCmds Receives cumulative GPU present count.
+    /// @param outLastCycles Receives elapsed TSC cycles for this composited frame.
+    /// @returns RpcOk on success, or a negative RPC error code.
+    public func PresentCurrentDesktop(
+        presentFlags uint32,
+        out outFrameSeq uint64,
+        out outFrameHash uint64,
+        out outDmaCmds uint64,
+        out outLastCycles uint64
+    ) int32 {
+        outFrameSeq = CompositedFrames
+        outFrameHash = 0UL
+        outDmaCmds = 0UL
+        outLastCycles = LastFrameCycles
+        let backIdx = int32(CompositedFrames & 1UL)
+        if _bufDirtyValid[backIdx] == 0U {
+            return SipServiceProtocol.RpcOk
+        }
+        var tlVal uint64 = 0UL
+        var st = ComposeAndPresentOnce(presentFlags, out outFrameSeq, out outFrameHash, out outDmaCmds, out tlVal)
+        if st == SipServiceProtocol.RpcErrPeerClosed {
+            if ConnectAndRegisterGpuResources(true) {
+                st = ComposeAndPresentOnce(presentFlags, out outFrameSeq, out outFrameHash, out outDmaCmds, out tlVal)
+            }
+        }
+        outLastCycles = LastFrameCycles
+        return st
+    }
+
+    /// Writes 64-byte active window descriptor records into a caller-transferred 4 KiB output VMO grant.
+    /// @param outVmoGrant Caller-transferred writable 4 KiB VMO grant.
+    /// @param outCount Receives the number of 64-byte active window records written.
+    /// @returns RpcOk on success, or a negative RPC error code.
+    public func ListWindows(outVmoGrant uint64, out outCount uint64) int32 {
+        outCount = 0UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, outVmoGrant, ListScratchBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(outVmoGrant, 1UL)
+            return SipServiceProtocol.RpcErrDenied
+        }
+        SipAbi.MemZero(ListScratchBase, 4096UL)
+        var count uint64 = 0UL
+        var i int32 = 0
+        while i < MaxWindows && count < 64UL {
+            if _winActive[i] != 0U {
+                let dst = ListScratchBase + (count * 64UL)
+                let winId = uint32(i + 1)
+                SipAbi.WriteU32(dst + 0x00UL, winId)
+                SipAbi.WriteU32(dst + 0x04UL, _winX[i])
+                SipAbi.WriteU32(dst + 0x08UL, _winY[i])
+                SipAbi.WriteU32(dst + 0x0CUL, _winW[i])
+                SipAbi.WriteU32(dst + 0x10UL, _winH[i])
+                SipAbi.WriteU32(dst + 0x14UL, _winZ[i])
+                SipAbi.WriteU32(dst + 0x18UL, _winFlags[i])
+                SipAbi.WriteU32(
+                    dst + 0x1CUL,
+                    if FocusedWindowId == winId {
+                        1U
+                    } else {
+                        0U
+                    }
+                )
+                SipAbi.WriteU64(dst + 0x20UL, _winTitle0[i])
+                SipAbi.WriteU64(dst + 0x28UL, _winTitle1[i])
+                count = count + 1UL
+            }
+            i = i + 1
+        }
+        SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, outVmoGrant, ListScratchBase, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(outVmoGrant, 1UL)
+        outCount = count
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Focuses and raises <paramref name="winId"/> above all other non-chromeless windows.
+    /// @param winId One-based window identifier.
+    /// @param outNewZ Receives the updated Z-order value.
+    /// @returns RpcOk on success, or a negative RPC error code.
+    public func FocusWindow(winId uint32, out outNewZ uint64) int32 {
+        outNewZ = 0UL
+        if winId == 0U || winId > uint32(MaxWindows) {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let slot = int32(winId - 1U)
+        if _winActive[slot] == 0U {
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        var maxNormalZ uint32 = 0U
+        var i int32 = 0
+        while i < MaxWindows {
+            if _winActive[i] != 0U && (_winFlags[i] & VulkanCapsuleProtocol.WindowFlagChromeless) == 0U {
+                if _winZ[i] > maxNormalZ {
+                    maxNormalZ = _winZ[i]
+                }
+            }
+            i = i + 1
+        }
+        let prevFocused = FocusedWindowId
+        FocusedWindowId = winId
+        if (_winFlags[slot] & VulkanCapsuleProtocol.WindowFlagChromeless) == 0U && _winZ[slot] <= maxNormalZ {
+            _winZ[slot] = maxNormalZ + 1U
+            RebuildZOrder()
+        }
+        if prevFocused != 0U && prevFocused <= uint32(MaxWindows) && _winActive[int32(prevFocused - 1U)] != 0U {
+            MarkWindowChromeDirty(int32(prevFocused - 1U))
+        }
+        MarkWindowChromeDirty(slot)
+        outNewZ = uint64(_winZ[slot])
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Moves <paramref name="winId"/> to screen coordinates (<paramref name="newX"/>, <paramref name="newY"/>) clamped to the active desktop.
+    /// @param winId One-based window identifier.
+    /// @param newX Target left X coordinate.
+    /// @param newY Target top Y coordinate.
+    /// @returns RpcOk on success, or a negative RPC error code.
+    public func MoveWindow(winId uint32, newX uint32, newY uint32) int32 {
+        if winId == 0U || winId > uint32(MaxWindows) {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let slot = int32(winId - 1U)
+        if _winActive[slot] == 0U {
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        let minY = if InteractiveMode && (_winFlags[slot] & VulkanCapsuleProtocol.WindowFlagChromeless) == 0U {
+            (36U * UiScale) + (26U * UiScale)
+        } else {
+            0U
+        }
+        var clampedX = newX
+        var clampedY = if newY < minY {
+            minY
+        } else {
+            newY
+        }
+        if clampedX + 64U > ActiveWidth {
+            clampedX = if ActiveWidth > 64U {
+                ActiveWidth - 64U
+            } else {
+                0U
+            }
+        }
+        if clampedY + 32U > ActiveHeight {
+            clampedY = if ActiveHeight > 32U {
+                ActiveHeight - 32U
+            } else {
+                0U
+            }
+        }
+        MarkWindowChromeDirty(slot)
+        _winX[slot] = clampedX
+        _winY[slot] = clampedY
+        MarkWindowChromeDirty(slot)
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Updates the visible width and height of <paramref name="winId"/> clamped to the active desktop bounds.
+    /// @param winId One-based window identifier.
+    /// @param newW Requested visible width in pixels.
+    /// @param newH Requested visible height in pixels.
+    /// @returns RpcOk on success, or a negative RPC error code.
+    public func ResizeWindow(winId uint32, newW uint32, newH uint32) int32 {
+        if winId == 0U || winId > uint32(MaxWindows) || newW < 64U || newH < 48U {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let slot = int32(winId - 1U)
+        if _winActive[slot] == 0U {
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        if newW > ActiveWidth || newH > ActiveHeight {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        MarkWindowChromeDirty(slot)
+        _winW[slot] = newW
+        _winH[slot] = newH
+        MarkWindowChromeDirty(slot)
+        return SipServiceProtocol.RpcOk
     }
 
     /// Records the clipped deterministic multi-window desktop scene command stream for the active dirty scissor, submits it to GPU.VK, and presents the scanout rectangle.
@@ -562,8 +851,8 @@ public shared class CompositorScene {
 
         var scX0 uint32 = 0U
         var scY0 uint32 = 0U
-        var scX1 uint32 = VulkanCapsuleProtocol.DesktopWidth
-        var scY1 uint32 = VulkanCapsuleProtocol.DesktopHeight
+        var scX1 uint32 = ActiveWidth
+        var scY1 uint32 = ActiveHeight
         if _bufDirtyValid[backIdx] != 0U {
             scX0 = _bufDirtyX0[backIdx]
             scY0 = _bufDirtyY0[backIdx]
@@ -572,16 +861,18 @@ public shared class CompositorScene {
         }
         let dirtyW = scX1 - scX0
         let dirtyH = scY1 - scY0
-        let isFull = scX0 == 0U &&
-            scY0 == 0U &&
-            dirtyW == VulkanCapsuleProtocol.DesktopWidth &&
-            dirtyH == VulkanCapsuleProtocol.DesktopHeight
+        let isFull = scX0 == 0U && scY0 == 0U && dirtyW == ActiveWidth && dirtyH == ActiveHeight
 
         var cursor uint64 = 0UL
-        if isFull {
-            cursor = VulkanCapsuleProtocol.WriteCmdBeginRendering(CmdBufBase, cursor, targetImgId, 1U, 0xFF141A24U)
+        let bgColor = if InteractiveMode {
+            0xFF0F172AU
         } else {
-            cursor = VulkanCapsuleProtocol.WriteCmdBeginRendering(CmdBufBase, cursor, targetImgId, 0U, 0xFF141A24U)
+            0xFF141A24U
+        }
+        if isFull {
+            cursor = VulkanCapsuleProtocol.WriteCmdBeginRendering(CmdBufBase, cursor, targetImgId, 1U, bgColor)
+        } else {
+            cursor = VulkanCapsuleProtocol.WriteCmdBeginRendering(CmdBufBase, cursor, targetImgId, 0U, bgColor)
             cursor = VulkanCapsuleProtocol.WriteCmdClearColorRect(
                 CmdBufBase,
                 cursor,
@@ -589,11 +880,25 @@ public shared class CompositorScene {
                 scY0,
                 dirtyW,
                 dirtyH,
-                0xFF141A24U
+                bgColor
             )
         }
-        EmitClippedClearRect(ref cursor, 0U, 0U, 640U, 24U, scX0, scY0, scX1, scY1, 0xFF1E293BU)
-        EmitClippedClearRect(ref cursor, 0U, 23U, 640U, 1U, scX0, scY0, scX1, scY1, 0xFF38BDF8U)
+        if !InteractiveMode {
+            EmitClippedClearRect(ref cursor, 0U, 0U, 640U, 24U, scX0, scY0, scX1, scY1, 0xFF1E293BU)
+            EmitClippedClearRect(ref cursor, 0U, 23U, 640U, 1U, scX0, scY0, scX1, scY1, 0xFF38BDF8U)
+        }
+
+        let borderPx = if InteractiveMode {
+            2U * UiScale
+        } else {
+            2U
+        }
+        let titleBarH = if InteractiveMode {
+            26U * UiScale
+        } else {
+            18U
+        }
+        let chromeTop = titleBarH + borderPx
 
         var idx int32 = 0
         while idx < _activeWinCount {
@@ -604,37 +909,103 @@ public shared class CompositorScene {
             let wy = _winY[slot]
             let ww = _winW[slot]
             let wh = _winH[slot]
-            let bx = if wx >= 2U {
-                wx - 2U
-            } else {
-                0U
-            }
-            let by = if wy >= 20U {
-                wy - 20U
-            } else {
-                0U
-            }
-            let bxEnd = wx + ww + 2U
-            let byEnd = wy + wh + 2U
-            if bxEnd <= scX0 || bx >= scX1 || byEnd <= scY0 || by >= scY1 {
-                continue
-            }
+            let isChromeless = (_winFlags[slot] & VulkanCapsuleProtocol.WindowFlagChromeless) != 0U
 
-            let bw = bxEnd - bx
-            let bh = byEnd - by
-            EmitClippedClearRect(ref cursor, bx, by, bw, bh, scX0, scY0, scX1, scY1, 0xFF334155U)
+            if !isChromeless {
+                let bx = if wx >= borderPx {
+                    wx - borderPx
+                } else {
+                    0U
+                }
+                let by = if wy >= chromeTop {
+                    wy - chromeTop
+                } else {
+                    0U
+                }
+                let bxEnd = wx + ww + borderPx
+                let byEnd = wy + wh + borderPx
+                if bxEnd <= scX0 || bx >= scX1 || byEnd <= scY0 || by >= scY1 {
+                    continue
+                }
 
-            let ty = if wy >= 18U {
-                wy - 18U
+                let isFocused = InteractiveMode && FocusedWindowId == uint32(slot + 1)
+                let frameCol = if isFocused {
+                    0xFF38BDF8U
+                } else {
+                    0xFF334155U
+                }
+                let titleCol = if InteractiveMode && !isFocused {
+                    0xFF1E293BU
+                } else {
+                    0xFF0F172AU
+                }
+                EmitClippedClearRect(ref cursor, bx, by, bxEnd - bx, byEnd - by, scX0, scY0, scX1, scY1, frameCol)
+
+                let ty = if wy >= titleBarH {
+                    wy - titleBarH
+                } else {
+                    0U
+                }
+                let th = wy - ty
+                if th > 0U {
+                    EmitClippedClearRect(ref cursor, wx, ty, ww, th, scX0, scY0, scX1, scY1, titleCol)
+                }
+                if InteractiveMode {
+                    if wy >= titleBarH {
+                        let accentCol = if isFocused {
+                            0xFF38BDF8U
+                        } else {
+                            0xFF64748BU
+                        }
+                        EmitClippedClearRect(
+                            ref cursor,
+                            wx + (6U * UiScale),
+                            ty + (7U * UiScale),
+                            28U * UiScale,
+                            10U * UiScale,
+                            scX0,
+                            scY0,
+                            scX1,
+                            scY1,
+                            accentCol
+                        )
+                        let closeSz = 16U * UiScale
+                        if ww > (closeSz + (8U * UiScale)) {
+                            let closeX = wx + ww - closeSz - (5U * UiScale)
+                            let closeY = ty + (5U * UiScale)
+                            EmitClippedClearRect(
+                                ref cursor,
+                                closeX,
+                                closeY,
+                                closeSz,
+                                closeSz,
+                                scX0,
+                                scY0,
+                                scX1,
+                                scY1,
+                                0xFFDC2626U
+                            )
+                            EmitClippedClearRect(
+                                ref cursor,
+                                closeX + (4U * UiScale),
+                                closeY + (7U * UiScale),
+                                8U * UiScale,
+                                2U * UiScale,
+                                scX0,
+                                scY0,
+                                scX1,
+                                scY1,
+                                0xFFF8FAFCU
+                            )
+                        }
+                    }
+                } else if wy >= 13U {
+                    EmitClippedClearRect(ref cursor, wx + 4U, wy - 13U, 24U, 8U, scX0, scY0, scX1, scY1, 0xFF38BDF8U)
+                }
             } else {
-                0U
-            }
-            let th = wy - ty
-            if th > 0U {
-                EmitClippedClearRect(ref cursor, wx, ty, ww, th, scX0, scY0, scX1, scY1, 0xFF0F172AU)
-            }
-            if wy >= 13U {
-                EmitClippedClearRect(ref cursor, wx + 4U, wy - 13U, 24U, 8U, scX0, scY0, scX1, scY1, 0xFF38BDF8U)
+                if (wx + ww) <= scX0 || wx >= scX1 || (wy + wh) <= scY0 || wy >= scY1 {
+                    continue
+                }
             }
             if _winGpuImg[slot] != 0U {
                 let cx0 = if wx > scX0 {
@@ -673,6 +1044,46 @@ public shared class CompositorScene {
                         cy1 - cy0
                     )
                 }
+            }
+        }
+        if InteractiveMode && _cursorGpuImg != 0U {
+            let curW = 32U
+            let curH = 32U
+            let cx0 = if CursorX > scX0 {
+                CursorX
+            } else {
+                scX0
+            }
+            let cy0 = if CursorY > scY0 {
+                CursorY
+            } else {
+                scY0
+            }
+            let curEndX = CursorX + curW
+            let curEndY = CursorY + curH
+            let cx1 = if curEndX < scX1 {
+                curEndX
+            } else {
+                scX1
+            }
+            let cy1 = if curEndY < scY1 {
+                curEndY
+            } else {
+                scY1
+            }
+            if cx0 < cx1 && cy0 < cy1 {
+                cursor = VulkanCapsuleProtocol.WriteCmdBlitImage(
+                    CmdBufBase,
+                    cursor,
+                    _cursorGpuImg,
+                    1U,
+                    cx0 - CursorX,
+                    cy0 - CursorY,
+                    cx0,
+                    cy0,
+                    cx1 - cx0,
+                    cy1 - cy0
+                )
             }
         }
         cursor = VulkanCapsuleProtocol.WriteCmdEndRendering(CmdBufBase, cursor, 0U)
@@ -772,15 +1183,15 @@ public shared class CompositorScene {
         _activeWinCount = count
     }
 
-    /// Marks the full 640x480 desktop dirty on both double-buffered scanout images.
+    /// Marks the full active desktop dirty on both double-buffered scanout images.
     private func MarkFullScreenDirty() void {
         var b int32 = 0
         while b < 2 {
             _bufDirtyValid[b] = 1U
             _bufDirtyX0[b] = 0U
             _bufDirtyY0[b] = 0U
-            _bufDirtyX1[b] = VulkanCapsuleProtocol.DesktopWidth
-            _bufDirtyY1[b] = VulkanCapsuleProtocol.DesktopHeight
+            _bufDirtyX1[b] = ActiveWidth
+            _bufDirtyY1[b] = ActiveHeight
             b = b + 1
         }
     }
@@ -795,11 +1206,11 @@ public shared class CompositorScene {
         let y0 = inY0
         var x1 = inX1
         var y1 = inY1
-        if x1 > VulkanCapsuleProtocol.DesktopWidth {
-            x1 = VulkanCapsuleProtocol.DesktopWidth
+        if x1 > ActiveWidth {
+            x1 = ActiveWidth
         }
-        if y1 > VulkanCapsuleProtocol.DesktopHeight {
-            y1 = VulkanCapsuleProtocol.DesktopHeight
+        if y1 > ActiveHeight {
+            y1 = ActiveHeight
         }
         if x0 >= x1 || y0 >= y1 {
             return
@@ -835,17 +1246,31 @@ public shared class CompositorScene {
     private func MarkWindowChromeDirty(slot int32) void {
         let wx = _winX[slot]
         let wy = _winY[slot]
-        let bx0 = if wx >= 2U {
-            wx - 2U
+        if (_winFlags[slot] & VulkanCapsuleProtocol.WindowFlagChromeless) != 0U {
+            MarkRectDirty(wx, wy, wx + _winW[slot], wy + _winH[slot])
+            return
+        }
+        let borderPx = if InteractiveMode {
+            2U * UiScale
+        } else {
+            2U
+        }
+        let chromeTop = if InteractiveMode {
+            28U * UiScale
+        } else {
+            20U
+        }
+        let bx0 = if wx >= borderPx {
+            wx - borderPx
         } else {
             0U
         }
-        let by0 = if wy >= 20U {
-            wy - 20U
+        let by0 = if wy >= chromeTop {
+            wy - chromeTop
         } else {
             0U
         }
-        MarkRectDirty(bx0, by0, wx + _winW[slot] + 2U, wy + _winH[slot] + 2U)
+        MarkRectDirty(bx0, by0, wx + _winW[slot] + borderPx, wy + _winH[slot] + borderPx)
     }
 
     /// Intersects a solid fill rectangle against the active scissor rectangle and emits a VkCmdClearColorRect packet when non-empty.
@@ -913,6 +1338,7 @@ public shared class CompositorScene {
         CloseGpuSession()
         _scanoutImg0 = 0U
         _scanoutImg1 = 0U
+        _cursorGpuImg = 0U
         _gpuTimelineId = 0U
         var w int32 = 0
         while w < MaxWindows {
@@ -1031,6 +1457,12 @@ public shared class CompositorScene {
         if RegisterScanoutVmo(_scanoutVmo1, out _scanoutImg1) != SipServiceProtocol.RpcOk {
             CloseGpuSession()
             return false
+        }
+        if _cursorVmo != 0UL {
+            if RegisterCursorVmo(out _cursorGpuImg) != SipServiceProtocol.RpcOk {
+                CloseGpuSession()
+                return false
+            }
         }
 
         w = 0
@@ -1156,10 +1588,8 @@ public shared class CompositorScene {
             return SipServiceProtocol.RpcErrPeerClosed
         }
 
-        let wh = (uint64(VulkanCapsuleProtocol.DesktopHeight) << 32) | uint64(VulkanCapsuleProtocol.DesktopWidth)
-        let sf = (uint64(VulkanCapsuleProtocol.VkFormatB8G8R8A8Unorm) << 32) | uint64(
-            VulkanCapsuleProtocol.DesktopStrideBytes
-        )
+        let wh = (uint64(ActiveHeight) << 32) | uint64(ActiveWidth)
+        let sf = (uint64(VulkanCapsuleProtocol.VkFormatB8G8R8A8Unorm) << 32) | uint64(ActiveStrideBytes)
         var r0 uint64 = 0UL
         var r1 uint64 = 0UL
         var r2 uint64 = 0UL
@@ -1172,7 +1602,111 @@ public shared class CompositorScene {
             AllocReqId(),
             wh,
             sf,
-            VulkanCapsuleProtocol.DesktopByteLength,
+            ActiveByteLength,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st == SipServiceProtocol.RpcOk {
+            outImageId = uint32(r0 & 0xFFFFFFFFUL)
+        }
+        return st
+    }
+
+    /// Allocates and renders a crisp 32x32 alpha-blended arrow cursor sprite into <see cref="_cursorVmo"/>.
+    /// @returns True when the 4 KiB cursor sprite VMO was created and populated cleanly.
+    private func CreateCursorSpriteVmo() bool {
+        var mapped uint64 = 0UL
+        if SipAbi.VmoCreate(4096UL, out _cursorVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            _cursorVmo,
+            CursorScratchBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            if _cursorVmo != 0UL {
+                let _ = SipAbi.CapRevoke(_cursorVmo, 1UL)
+                _cursorVmo = 0UL
+            }
+            return false
+        }
+
+        SipAbi.MemZero(CursorScratchBase, 4096UL)
+        let scale = UiScale
+        var row uint32 = 0U
+        while row < 16U {
+            let maxCol = if row < 11U {
+                row + 1U
+            } else if row == 11U {
+                8U
+            } else {
+                16U - row
+            }
+            var col uint32 = 0U
+            while col < maxCol {
+                let isBorder = col == 0U || col == (maxCol - 1U) || row == 0U || (row == 11U && col >= 5U) || row == 15U
+                let pxColor = if isBorder {
+                    0xFF0F172AU
+                } else {
+                    0xFFF8FAFCU
+                }
+                var sy uint32 = 0U
+                while sy < scale {
+                    let py = (row * scale) + sy
+                    var sx uint32 = 0U
+                    while sx < scale {
+                        let px = (col * scale) + sx
+                        if px < 32U && py < 32U {
+                            SipAbi.WriteU32(CursorScratchBase + (uint64(py) * 128UL) + (uint64(px) * 4UL), pxColor)
+                        }
+                        sx = sx + 1U
+                    }
+                    sy = sy + 1U
+                }
+                col = col + 1U
+            }
+            row = row + 1U
+        }
+        SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, _cursorVmo, CursorScratchBase, 0UL, 4096UL)
+        return true
+    }
+
+    /// Registers the 32x32 read-only cursor sprite VMO with GPU.VK.
+    /// @param outImageId Receives the allocated GPU.VK image identifier.
+    /// @returns RpcOk on success, or a negative RPC error code.
+    private func RegisterCursorVmo(out outImageId uint32) int32 {
+        outImageId = 0U
+        let roRights = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
+        var grant uint64 = 0UL
+        if SipAbi.VmoGrant(_cursorVmo, roRights, out grant) != 0L {
+            return SipServiceProtocol.RpcErrDenied
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_gpuEp, grant) {
+            let _ = SipAbi.CapRevoke(grant, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        let wh = (32UL << 32) | 32UL
+        let sf = (uint64(VulkanCapsuleProtocol.VkFormatB8G8R8A8Unorm) << 32) | 128UL
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _gpuEp,
+            GpuRingBase,
+            VulkanCapsuleProtocol.VkOpRegisterImageVmo,
+            0U,
+            AllocReqId(),
+            wh,
+            sf,
+            4096UL,
             0UL,
             0UL,
             0UL,
@@ -1277,30 +1811,82 @@ public shared class CompositorScene {
         }
     }
 
-    /// Updates pointer coordinates, hit-tests active windows from highest Z-order down, and focuses plus raises the clicked window on left-button press.
+    /// Updates pointer coordinates, hit-tests active windows from highest Z-order down, supports interactive title-bar drag and close buttons, and focuses plus raises clicked windows.
     /// @param x Pointer X coordinate in pixels.
     /// @param y Pointer Y coordinate in pixels.
     /// @param buttons Button bitmask (bit 0 = primary left button).
     /// @param outFocusedWinId Receives the one-based focused window identifier, or 0 when no window was hit.
     /// @param outTopZ Receives the updated Z-order of the focused window, or 0.
-    /// @returns RpcOk after applying pointer hit-testing and focus updates.
+    /// @param outHitWinId Receives the one-based window identifier currently under the pointer, or 0.
+    /// @param outClosedWinId Receives the one-based window identifier whose close box was clicked, or 0.
+    /// @returns RpcOk after applying pointer hit-testing, drag, close, and focus updates.
     public func HandlePointerInput(
         x uint32,
         y uint32,
         buttons uint32,
         out outFocusedWinId uint32,
-        out outTopZ uint32
+        out outTopZ uint32,
+        out outHitWinId uint32,
+        out outClosedWinId uint32
     ) int32 {
-        CursorX = if x >= VulkanCapsuleProtocol.DesktopWidth {
-            VulkanCapsuleProtocol.DesktopWidth - 1U
+        outHitWinId = 0U
+        outClosedWinId = 0U
+        let prevX = CursorX
+        let prevY = CursorY
+        CursorX = if x >= ActiveWidth {
+            ActiveWidth - 1U
         } else {
             x
         }
-        CursorY = if y >= VulkanCapsuleProtocol.DesktopHeight {
-            VulkanCapsuleProtocol.DesktopHeight - 1U
+        CursorY = if y >= ActiveHeight {
+            ActiveHeight - 1U
         } else {
             y
         }
+
+        if InteractiveMode && (CursorX != prevX || CursorY != prevY) {
+            MarkRectDirty(prevX, prevY, prevX + 32U, prevY + 32U)
+            MarkRectDirty(CursorX, CursorY, CursorX + 32U, CursorY + 32U)
+        }
+
+        let leftNow = (buttons & 1U) != 0U
+        let leftPrev = (_prevPointerButtons & 1U) != 0U
+        _prevPointerButtons = buttons
+
+        if InteractiveMode && !leftNow {
+            _dragSlot = -1
+        }
+        if InteractiveMode && leftNow && _dragSlot >= 0 && _winActive[_dragSlot] != 0U {
+            let rawX = int32(CursorX) - _dragOffX
+            let rawY = int32(CursorY) - _dragOffY
+            let targetX = if rawX < 0 {
+                0U
+            } else {
+                uint32(rawX)
+            }
+            let targetY = if rawY < 0 {
+                0U
+            } else {
+                uint32(rawY)
+            }
+            let _ = MoveWindow(uint32(_dragSlot + 1), targetX, targetY)
+            outFocusedWinId = FocusedWindowId
+            outTopZ = _winZ[_dragSlot]
+            outHitWinId = uint32(_dragSlot + 1)
+            return SipServiceProtocol.RpcOk
+        }
+
+        let borderPx = if InteractiveMode {
+            2U * UiScale
+        } else {
+            2U
+        }
+        let titleBarH = if InteractiveMode {
+            26U * UiScale
+        } else {
+            18U
+        }
+        let chromeTop = titleBarH + borderPx
 
         var hitIdx int32 = -1
         var hitZ uint32 = 0U
@@ -1308,21 +1894,42 @@ public shared class CompositorScene {
         var i int32 = 0
         while i < MaxWindows {
             if _winActive[i] != 0U {
-                if _winZ[i] > maxZ {
+                let isChromeless = (_winFlags[i] & VulkanCapsuleProtocol.WindowFlagChromeless) != 0U
+                if !isChromeless && _winZ[i] > maxZ {
                     maxZ = _winZ[i]
                 }
-                let x0 = if _winX[i] >= 2U {
-                    _winX[i] - 2U
+                let x0 = if isChromeless {
+                    _winX[i]
+                } else if _winX[i] >= borderPx {
+                    _winX[i] - borderPx
                 } else {
                     0U
                 }
-                let y0 = if _winY[i] >= 20U {
-                    _winY[i] - 20U
+                let y0 = if isChromeless {
+                    _winY[i]
+                } else if _winY[i] >= chromeTop {
+                    _winY[i] - chromeTop
                 } else {
                     0U
                 }
-                let x1 = _winX[i] + _winW[i] + 2U
-                let y1 = _winY[i] + _winH[i] + 2U
+                let x1 = _winX[i] +
+                    _winW[i] +
+                    (
+                    if isChromeless {
+                        0U
+                    } else {
+                        borderPx
+                    }
+                )
+                let y1 = _winY[i] +
+                    _winH[i] +
+                    (
+                    if isChromeless {
+                        0U
+                    } else {
+                        borderPx
+                    }
+                )
                 if CursorX >= x0 && CursorX < x1 && CursorY >= y0 && CursorY < y1 {
                     if hitIdx < 0 || _winZ[i] >= hitZ {
                         hitIdx = i
@@ -1333,12 +1940,40 @@ public shared class CompositorScene {
             i = i + 1
         }
 
-        if hitIdx >= 0 && (buttons & 1U) != 0U {
-            FocusedWindowId = uint32(hitIdx + 1)
-            if _winZ[hitIdx] < maxZ {
-                _winZ[hitIdx] = maxZ + 1U
-                RebuildZOrder()
-                MarkWindowChromeDirty(hitIdx)
+        if hitIdx >= 0 {
+            outHitWinId = uint32(hitIdx + 1)
+        }
+
+        if hitIdx >= 0 && leftNow {
+            let isChromeless = (_winFlags[hitIdx] & VulkanCapsuleProtocol.WindowFlagChromeless) != 0U
+            if !isChromeless {
+                let winId = uint32(hitIdx + 1)
+                let prevFocused = FocusedWindowId
+                FocusedWindowId = winId
+                if _winZ[hitIdx] < maxZ {
+                    _winZ[hitIdx] = maxZ + 1U
+                    RebuildZOrder()
+                    MarkWindowChromeDirty(hitIdx)
+                } else if InteractiveMode && prevFocused != winId {
+                    if prevFocused != 0U &&
+                        prevFocused <= uint32(MaxWindows) &&
+                        _winActive[int32(prevFocused - 1U)] != 0U {
+                        MarkWindowChromeDirty(int32(prevFocused - 1U))
+                    }
+                    MarkWindowChromeDirty(hitIdx)
+                }
+
+                if InteractiveMode && !leftPrev && CursorY < _winY[hitIdx] && CursorY >= (_winY[hitIdx] - titleBarH) {
+                    let closeSz = 16U * UiScale
+                    let closeX = _winX[hitIdx] + _winW[hitIdx] - closeSz - (5U * UiScale)
+                    if CursorX >= closeX && CursorX < (closeX + closeSz) {
+                        outClosedWinId = winId
+                    } else {
+                        _dragSlot = hitIdx
+                        _dragOffX = int32(CursorX) - int32(_winX[hitIdx])
+                        _dragOffY = int32(CursorY) - int32(_winY[hitIdx])
+                    }
+                }
             }
             outFocusedWinId = FocusedWindowId
             outTopZ = _winZ[hitIdx]

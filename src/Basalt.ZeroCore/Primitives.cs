@@ -196,6 +196,7 @@ namespace System
         /// <summary>Gets the UTF-16 code unit at zero-based <paramref name="index"/>.</summary>
         /// <param name="index">Zero-based character index.</param>
         /// <returns>The UTF-16 character at <paramref name="index"/>.</returns>
+        [System.Runtime.CompilerServices.IndexerName("Chars")]
         public unsafe char this[int index]
         {
             get

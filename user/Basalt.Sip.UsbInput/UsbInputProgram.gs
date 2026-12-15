@@ -14,19 +14,22 @@ public shared class UsbInputProgram {
     /// Virtual mapping base for the 4 KiB WaitSetWait handle array VMO.
     private const WaitArrayVaddr uint64 = 0x0000008001010000UL
 
-    /// Base virtual address for mapped per-client 4 KiB session rings (4 KiB stride).
+    /// Base virtual address for mapped per-client 4 KiB HID.IN session rings (4 KiB stride).
     private const ClientRingBase uint64 = 0x0000008001100000UL
 
-    /// Active flag per client session slot.
+    /// Base virtual address for mapped per-client 4 KiB BLK.USB session rings (4 KiB stride).
+    private const BlockRingBase uint64 = 0x0000008001180000UL
+
+    /// Active flag per HID.IN client session slot.
     private var _clientActive[]uint32 = [4]uint32{}
 
-    /// Client channel endpoint handles per slot.
+    /// Client channel endpoint handles per HID.IN slot.
     private var _clientEp[]uint64 = [4]uint64{}
 
-    /// Client 4 KiB session ring VMO grants per slot.
+    /// Client 4 KiB session ring VMO grants per HID.IN slot.
     private var _clientRingVmo[]uint64 = [4]uint64{}
 
-    /// Non-zero when a client slot has a parked HidOpAwaitInput request waiting for hardware HID interrupts.
+    /// Non-zero when a client slot has a parked HidOpAwaitInput (1) or HidOpAwaitEvents (2) request waiting for hardware HID interrupts.
     private var _waitPending[]uint32 = [4]uint32{}
 
     /// Parked RPC request correlation identifier per client slot.
@@ -37,6 +40,15 @@ public shared class UsbInputProgram {
 
     /// Minimum mouse left-button press count required to complete a parked HidOpAwaitInput request.
     private var _waitMinButtons[]uint64 = [4]uint64{}
+
+    /// Active flag per BLK.USB client session slot.
+    private var _blkActive[]uint32 = [4]uint32{}
+
+    /// Client channel endpoint handles per BLK.USB slot.
+    private var _blkEp[]uint64 = [4]uint64{}
+
+    /// Client 4 KiB session ring VMO grants per BLK.USB slot.
+    private var _blkRingVmo[]uint64 = [4]uint64{}
 
     /// Primary SIP entry point receiving the Supervisor control endpoint in slot 0.
     /// @param ctrlEp Bootstrap control channel endpoint connected to Supervisor IoServiceHost.
@@ -87,6 +99,9 @@ public shared class UsbInputProgram {
             _waitReqId[i] = 0UL
             _waitMinKeys[i] = 0UL
             _waitMinButtons[i] = 0UL
+            _blkActive[i] = 0U
+            _blkEp[i] = 0UL
+            _blkRingVmo[i] = 0UL
             i = i + 1
         }
 
@@ -105,6 +120,14 @@ public shared class UsbInputProgram {
         }
 
         SipAbi.WriteU64(CtrlRingVaddr + 0x20UL, 1UL)
+        SipAbi.WriteU64(
+            CtrlRingVaddr + 0x38UL,
+            if UsbMassStorage.IsReady {
+                1UL
+            } else {
+                0UL
+            }
+        )
         SipAbi.MemoryFence()
         let _ = SipAbi.RingSignal(ctrlEp)
 
@@ -143,6 +166,18 @@ public shared class UsbInputProgram {
                 didWork = true
                 if op == SipServiceProtocol.CtrlOpAcceptClient {
                     let st = AcceptClientSession(ctrlEp)
+                    let _ = SipServiceProtocol.PushResponseAndSignal(
+                        ctrlEp,
+                        CtrlRingVaddr,
+                        st,
+                        reqId,
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL
+                    )
+                } else if op == SipServiceProtocol.CtrlOpAcceptBlockClient {
+                    let st = AcceptBlockClientSession(ctrlEp)
                     let _ = SipServiceProtocol.PushResponseAndSignal(
                         ctrlEp,
                         CtrlRingVaddr,
@@ -194,6 +229,14 @@ public shared class UsbInputProgram {
                         didWork = true
                     }
                 }
+                if _blkActive[c] != 0U {
+                    if SipAbi.FastChannelPoll(_blkEp[c]) == -10L {
+                        CloseBlockClientSlot(c)
+                        didWork = true
+                    } else if ProcessBlockClientRequests(c) {
+                        didWork = true
+                    }
+                }
                 c = c + 1
             }
 
@@ -210,6 +253,10 @@ public shared class UsbInputProgram {
             while c < MaxClients {
                 if _clientActive[c] != 0U {
                     SipAbi.WriteU64(WaitArrayVaddr + (waitCount * 8UL), _clientEp[c])
+                    waitCount = waitCount + 1UL
+                }
+                if _blkActive[c] != 0U {
+                    SipAbi.WriteU64(WaitArrayVaddr + (waitCount * 8UL), _blkEp[c])
                     waitCount = waitCount + 1UL
                 }
                 c = c + 1
@@ -229,6 +276,9 @@ public shared class UsbInputProgram {
                 while c < MaxClients {
                     if _clientActive[c] != 0U && SipAbi.FastChannelPoll(_clientEp[c]) == -10L {
                         CloseClientSlot(c)
+                    }
+                    if _blkActive[c] != 0U && SipAbi.FastChannelPoll(_blkEp[c]) == -10L {
+                        CloseBlockClientSlot(c)
                     }
                     c = c + 1
                 }
@@ -362,6 +412,25 @@ public shared class UsbInputProgram {
                     _waitMinKeys[slot] = a0
                     _waitMinButtons[slot] = a1
                 }
+            } else if op == InputNetworkProtocol.HidOpSetBounds {
+                XhciController.SetCursorBounds(uint32(a0 & 0xFFFFFFFFUL), uint32(a1 & 0xFFFFFFFFUL))
+                let _ = SipServiceProtocol.PushResponseAndSignal(
+                    ep,
+                    ring,
+                    SipServiceProtocol.RpcOk,
+                    reqId,
+                    uint64(XhciController.CursorX) | (uint64(XhciController.CursorY) << 32),
+                    0UL,
+                    0UL,
+                    0UL
+                )
+            } else if op == InputNetworkProtocol.HidOpAwaitEvents {
+                if a0 == 0UL || XhciController.PendingKeyEventCount() > 0U || XhciController.PointerDirty != 0U {
+                    SendEventsResponse(slot, reqId)
+                } else {
+                    _waitPending[slot] = 2U
+                    _waitReqId[slot] = reqId
+                }
             } else {
                 let _ = SipServiceProtocol.PushResponseAndSignal(
                     ep,
@@ -378,19 +447,142 @@ public shared class UsbInputProgram {
         return handled
     }
 
-    /// Completes any parked HidOpAwaitInput requests whose keyboard and pointer thresholds are now satisfied.
+    /// Completes any parked HidOpAwaitInput or HidOpAwaitEvents requests whose thresholds or events are now satisfied.
     private func CompleteSatisfiedWaiters() void {
         var c int32 = 0
         while c < MaxClients {
-            if _clientActive[c] != 0U && _waitPending[c] != 0U {
+            if _clientActive[c] != 0U && _waitPending[c] == 1U {
                 if XhciController.TotalKeys >= _waitMinKeys[c] &&
                     XhciController.TotalButtonDowns >= _waitMinButtons[c] {
                     _waitPending[c] = 0U
                     SendAwaitResponse(c, _waitReqId[c])
                 }
+            } else if _clientActive[c] != 0U && _waitPending[c] == 2U {
+                if XhciController.PendingKeyEventCount() > 0U || XhciController.PointerDirty != 0U {
+                    _waitPending[c] = 0U
+                    SendEventsResponse(c, _waitReqId[c])
+                }
             }
             c = c + 1
         }
+    }
+
+    /// Pops up to two keyboard events plus latest cursor and button state and sends a HidOpAwaitEvents response.
+    /// @param slot Zero-based HID.IN client session slot index.
+    /// @param reqId Correlation identifier of the HidOpAwaitEvents request.
+    private func SendEventsResponse(slot int32, reqId uint64) void {
+        let ep = _clientEp[slot]
+        let ring = ClientRingBase + (uint64(slot) * 4096UL)
+        let ev0 = uint64(XhciController.PopKeyEvent())
+        let ev1 = uint64(XhciController.PopKeyEvent())
+        let rem = uint64(XhciController.PendingKeyEventCount())
+        XhciController.PointerDirty = 0U
+        let r0 = ev0 | (ev1 << 32)
+        let r1 = uint64(XhciController.CursorX) | (uint64(XhciController.CursorY) << 32)
+        let r2 = uint64(XhciController.CurrentButtons) | (rem << 32)
+        let r3 = uint64(XhciController.EnumeratedMask) | (XhciController.TotalKeys << 32)
+        let _ = SipServiceProtocol.PushResponseAndSignal(ep, ring, SipServiceProtocol.RpcOk, reqId, r0, r1, r2, r3)
+    }
+
+    /// Accepts a linearly transferred BLK.USB client session endpoint and 4 KiB ring VMO grant from Supervisor.
+    /// @param ctrlEp Supervisor control channel endpoint.
+    /// @returns RpcOk on success, or an explicit error code.
+    private func AcceptBlockClientSession(ctrlEp uint64) int32 {
+        var cliEp uint64 = 0UL
+        var ringVmo uint64 = 0UL
+        if !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out cliEp) {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        if !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out ringVmo) {
+            let _ = SipAbi.CapRevoke(cliEp, 0UL)
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        if !UsbMassStorage.IsReady {
+            let _ = SipAbi.CapRevoke(cliEp, 0UL)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        var slot int32 = -1
+        var i int32 = 0
+        while i < MaxClients {
+            if _blkActive[i] == 0U {
+                slot = i
+                break
+            }
+            i = i + 1
+        }
+        if slot < 0 {
+            let _ = SipAbi.CapRevoke(cliEp, 0UL)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return SipServiceProtocol.RpcErrNoSpace
+        }
+        let ringAddr = BlockRingBase + (uint64(slot) * 4096UL)
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, ringVmo, ringAddr, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(cliEp, 0UL)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return SipServiceProtocol.RpcErrDenied
+        }
+        _blkActive[slot] = 1U
+        _blkEp[slot] = cliEp
+        _blkRingVmo[slot] = ringVmo
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Processes all queued BLK.USB RPC requests for block client <paramref name="slot"/>.
+    /// @param slot Zero-based BLK.USB client session slot index.
+    /// @returns True when at least one request was popped.
+    private func ProcessBlockClientRequests(slot int32) bool {
+        let ep = _blkEp[slot]
+        let ring = BlockRingBase + (uint64(slot) * 4096UL)
+        var handled = false
+        var op uint32 = 0U
+        var fl uint32 = 0U
+        var reqId uint64 = 0UL
+        var a0 uint64 = 0UL
+        var a1 uint64 = 0UL
+        var a2 uint64 = 0UL
+        var a3 uint64 = 0UL
+        var n0 uint64 = 0UL
+        var n1 uint64 = 0UL
+        while SipServiceProtocol.TryPopRequest(
+            ring,
+            out op,
+            out fl,
+            out reqId,
+            out a0,
+            out a1,
+            out a2,
+            out a3,
+            out n0,
+            out n1
+        ) {
+            handled = true
+            var r0 uint64 = 0UL
+            var r1 uint64 = 0UL
+            var r2 uint64 = 0UL
+            var r3 uint64 = 0UL
+            let st = UsbMassStorage.HandleBlockRequest(slot, ep, op, a0, a1, a2, a3, out r0, out r1, out r2, out r3)
+            let _ = SipServiceProtocol.PushResponseAndSignal(ep, ring, st, reqId, r0, r1, r2, r3)
+        }
+        return handled
+    }
+
+    /// Closes one BLK.USB client session slot and unmaps its session ring VMO grant.
+    /// @param slot Zero-based BLK.USB client session slot index.
+    private func CloseBlockClientSlot(slot int32) void {
+        UsbMassStorage.CloseClientSession(slot)
+        if _blkEp[slot] != 0UL {
+            let _ = SipAbi.CapRevoke(_blkEp[slot], 0UL)
+            _blkEp[slot] = 0UL
+        }
+        if _blkRingVmo[slot] != 0UL {
+            let ringAddr = BlockRingBase + (uint64(slot) * 4096UL)
+            let _ = SipAbi.VmoUnmap(0UL, _blkRingVmo[slot], ringAddr, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(_blkRingVmo[slot], 1UL)
+            _blkRingVmo[slot] = 0UL
+        }
+        _blkActive[slot] = 0U
     }
 
     /// Pushes the packed ASCII keystrokes, cursor coordinates, and event counters for a completed HidOpAwaitInput request.
@@ -412,6 +604,9 @@ public shared class UsbInputProgram {
         while i < MaxClients {
             if _clientActive[i] != 0U {
                 CloseClientSlot(i)
+            }
+            if _blkActive[i] != 0U {
+                CloseBlockClientSlot(i)
             }
             i = i + 1
         }

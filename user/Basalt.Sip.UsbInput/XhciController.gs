@@ -7,14 +7,14 @@ public shared class XhciController {
     /// Virtual mapping base for PCIe BAR 0 (xHCI Capability, Operational, Runtime, and Doorbell registers, with MSI-X page excluded by Ring 0).
     public const Bar0VirtBase uint64 = 0x0000008002000000UL
 
-    /// Virtual mapping base for the 128 KiB xHCI DMA VMO backing DCBAA, rings, device contexts, and HID buffers.
+    /// Virtual mapping base for the 256 KiB xHCI DMA VMO backing DCBAA, rings, device contexts, HID buffers, and USB BOT storage.
     public const DmaVirtBase uint64 = 0x0000008003000000UL
 
-    /// Non-identity VT-d IOVA base for the 128 KiB xHCI DMA VMO.
+    /// Non-identity VT-d IOVA base for the 256 KiB xHCI DMA VMO.
     public const DmaIovaBase uint64 = 0x0000000140000000UL
 
-    /// Byte length of the xHCI DMA VMO (128 KiB).
-    public const DmaVmoBytes uint64 = 131072UL
+    /// Byte length of the xHCI DMA VMO (256 KiB).
+    public const DmaVmoBytes uint64 = 262144UL
 
     /// Offset of the Device Context Base Address Array inside the DMA VMO.
     private const OffDcbaa uint64 = 0x0000UL
@@ -79,11 +79,23 @@ public shared class XhciController {
     /// xHCI Slot ID assigned to the USB HID mouse, or 0 if absent.
     public var MouseSlot uint32 = 0U
 
-    /// Accumulated desktop cursor X coordinate (0..639).
+    /// Accumulated desktop cursor X coordinate clamped to [0..MaxCursorX].
     public var CursorX uint32 = 0U
 
-    /// Accumulated desktop cursor Y coordinate (0..479).
+    /// Accumulated desktop cursor Y coordinate clamped to [0..MaxCursorY].
     public var CursorY uint32 = 0U
+
+    /// Inclusive maximum desktop cursor X coordinate (639 by default, updated by HidOpSetBounds).
+    public var MaxCursorX uint32 = 639U
+
+    /// Inclusive maximum desktop cursor Y coordinate (479 by default, updated by HidOpSetBounds).
+    public var MaxCursorY uint32 = 479U
+
+    /// Latest live USB mouse button bitmask (bit 0 = left, bit 1 = right, bit 2 = middle).
+    public var CurrentButtons uint32 = 0U
+
+    /// Non-zero when pointer coordinates or button state changed since the last HidOpAwaitEvents pop.
+    public var PointerDirty uint32 = 0U
 
     /// Cumulative number of decoded USB HID key-press events.
     public var TotalKeys uint64 = 0UL
@@ -172,6 +184,27 @@ public shared class XhciController {
     /// Previous USB mouse button bitmask used for edge-triggered click detection.
     private var _prevButtons uint32 = 0U
 
+    /// Bulk-OUT transfer ring enqueue index for USB Mass Storage (0..62).
+    private var _bulkOutEnq uint32 = 0U
+
+    /// Bulk-OUT transfer ring producer cycle state.
+    private var _bulkOutCycle uint32 = 1U
+
+    /// Bulk-IN transfer ring enqueue index for USB Mass Storage (0..62).
+    private var _bulkInEnq uint32 = 0U
+
+    /// Bulk-IN transfer ring producer cycle state.
+    private var _bulkInCycle uint32 = 1U
+
+    /// Circular 64-entry keyboard event ring storing packed ((mods << 16) | keyCode) words.
+    private var _keyEvtRing[]uint32 = [64]uint32{}
+
+    /// Read head index into <see cref="_keyEvtRing"/>.
+    private var _keyEvtHead uint32 = 0U
+
+    /// Write tail index into <see cref="_keyEvtRing"/>.
+    private var _keyEvtTail uint32 = 0U
+
     /// Calibrated TSC ticks per millisecond used for bounded hardware reset and command timeouts.
     private var _tscPerMs uint64 = 2000000UL
 
@@ -199,6 +232,10 @@ public shared class XhciController {
         MouseSlot = 0U
         CursorX = 0U
         CursorY = 0U
+        MaxCursorX = 639U
+        MaxCursorY = 479U
+        CurrentButtons = 0U
+        PointerDirty = 0U
         TotalKeys = 0UL
         TotalPointerMoves = 0UL
         TotalButtonDowns = 0UL
@@ -215,7 +252,14 @@ public shared class XhciController {
         _kbdCycle = 1U
         _mouseEnq = 0U
         _mouseCycle = 1U
+        _bulkOutEnq = 0U
+        _bulkOutCycle = 1U
+        _bulkInEnq = 0U
+        _bulkInCycle = 1U
+        _keyEvtHead = 0U
+        _keyEvtTail = 0U
         _prevButtons = 0U
+        UsbMassStorage.ResetState()
 
         var k int32 = 0
         while k < 6 {
@@ -468,8 +512,96 @@ public shared class XhciController {
         return decodedAny
     }
 
+    /// Configures desktop cursor clamping bounds and centers the cursor for interactive HiDPI display sessions.
+    /// @param width Active desktop width in pixels.
+    /// @param height Active desktop height in pixels.
+    public func SetCursorBounds(width uint32, height uint32) void {
+        if width >= 64U && height >= 64U && width <= 4096U && height <= 4096U {
+            MaxCursorX = width - 1U
+            MaxCursorY = height - 1U
+            CursorX = width / 2U
+            CursorY = height / 2U
+            PointerDirty = 1U
+        }
+    }
+
+    /// Returns the number of unread keyboard events queued in the circular event ring.
+    /// @returns Count of pending keyboard events (0..63).
+    public func PendingKeyEventCount() uint32 -> (_keyEvtTail - _keyEvtHead) & 63U
+
+    /// Pops the next queued packed keyboard event ((mods << 16) | keyCode), or returns 0 when empty.
+    /// @returns Packed 32-bit keyboard event, or 0 when the ring is empty.
+    public func PopKeyEvent() uint32 {
+        if _keyEvtHead == _keyEvtTail {
+            return 0U
+        }
+        let ev = _keyEvtRing[int32(_keyEvtHead & 63U)]
+        _keyEvtHead = (_keyEvtHead + 1U) & 63U
+        return ev
+    }
+
+    /// Submits one synchronous Normal Transfer TRB on a configured Bulk-OUT or Bulk-IN ring and awaits completion on MSI-X.
+    /// @param slotId Target xHCI Slot ID.
+    /// @param dci Target Bulk endpoint Device Context Index.
+    /// @param isIn True for Bulk-IN, false for Bulk-OUT.
+    /// @param bufIova Non-identity VT-d IOVA of the transfer buffer.
+    /// @param byteLen Transfer length in bytes.
+    /// @returns True when the Bulk transfer completed with Success (1) or Short Packet (13).
+    public func SubmitBulkTransfer(slotId uint32, dci uint32, isIn bool, bufIova uint64, byteLen uint32) bool {
+        let ringOff = if isIn {
+            UsbMassStorage.OffBulkInRing
+        } else {
+            UsbMassStorage.OffBulkOutRing
+        }
+        let enq = if isIn {
+            _bulkInEnq
+        } else {
+            _bulkOutEnq
+        }
+        let cyc = if isIn {
+            _bulkInCycle
+        } else {
+            _bulkOutCycle
+        }
+        let addr = DmaVirtBase + ringOff + (uint64(enq) * 16UL)
+        SipAbi.WriteU64(addr + 0x00UL, bufIova)
+        SipAbi.WriteU32(addr + 0x08UL, byteLen)
+        SipAbi.MemoryFence()
+        let ispBit uint32 = if isIn {
+            1U << 2
+        } else {
+            0U
+        }
+        SipAbi.WriteU32(addr + 0x0CUL, (1U << 10) | (1U << 5) | ispBit | cyc)
+        var nextEnq = enq + 1U
+        var nextCyc = cyc
+        if nextEnq >= 63U {
+            let linkAddr = DmaVirtBase + ringOff + (63UL * 16UL)
+            SipAbi.WriteU64(linkAddr + 0x00UL, DmaIovaBase + ringOff)
+            SipAbi.WriteU32(linkAddr + 0x08UL, 0U)
+            SipAbi.WriteU32(linkAddr + 0x0CUL, (6U << 10) | 2U | cyc)
+            nextEnq = 0U
+            nextCyc = cyc ^ 1U
+        }
+        if isIn {
+            _bulkInEnq = nextEnq
+            _bulkInCycle = nextCyc
+        } else {
+            _bulkOutEnq = nextEnq
+            _bulkOutCycle = nextCyc
+        }
+        SipAbi.MemoryFence()
+        SipAbi.WriteU32(_dbBase + (uint64(slotId) * 4UL), dci)
+        SipAbi.MemoryFence()
+
+        var evtSlot uint32 = 0U
+        var cc uint32 = 0U
+        return WaitForEventType(32U, slotId, out evtSlot, out cc) && (cc == 1U || cc == 13U)
+    }
+
     /// Halts the xHCI controller and cleanly unbinds and revokes all DMA VMOs, IRQ events, and BAR mappings.
     public func Shutdown() void {
+        UsbMassStorage.Shutdown()
         if _opBase != 0UL {
             let cmd = SipAbi.ReadU32(_opBase + 0x00UL)
             SipAbi.WriteU32(_opBase + 0x00UL, cmd & 0xFFFFFFFAU)
@@ -496,22 +628,24 @@ public shared class XhciController {
         _dbBase = 0UL
     }
 
-    /// Scans all xHCI root-hub ports, resets connected ports, addresses devices, and configures USB Boot Keyboard and Mouse Interrupt IN pipes.
+    /// Scans all xHCI root-hub ports, resets connected USB 2.0 ports, addresses devices, and configures HID keyboard/mouse and USB BOT Mass Storage pipes.
     private func EnumerateHidPorts() void {
         var port uint32 = 1U
         while port <= _maxPorts {
             let portAddr = _opBase + 0x400UL + (uint64(port - 1U) * 0x10UL)
             let sc0 = SipAbi.ReadU32(portAddr)
             if (sc0 & 1U) != 0U {
-                SipAbi.WriteU32(portAddr, (sc0 & 0x0E00U) | (1U << 4))
-                SipAbi.MemoryFence()
-                let portDeadline = SipAbi.ReadTsc() + (_tscPerMs * 50UL)
-                while SipAbi.ReadTsc() < portDeadline {
-                    let cur = SipAbi.ReadU32(portAddr)
-                    if (cur & (1U << 21)) != 0U || (cur & 2U) != 0U {
-                        break
+                if (sc0 & 2U) == 0U {
+                    SipAbi.WriteU32(portAddr, (sc0 & 0x0E00U) | (1U << 4))
+                    SipAbi.MemoryFence()
+                    let portDeadline = SipAbi.ReadTsc() + (_tscPerMs * 100UL)
+                    while SipAbi.ReadTsc() < portDeadline {
+                        let cur = SipAbi.ReadU32(portAddr)
+                        if (cur & (1U << 4)) == 0U && ((cur & (1U << 21)) != 0U || (cur & 2U) != 0U) {
+                            break
+                        }
+                        SipAbi.SpinPause()
                     }
-                    SipAbi.SpinPause()
                 }
                 let sc1 = SipAbi.ReadU32(portAddr)
                 SipAbi.WriteU32(portAddr, (sc1 & 0x0E00U) | 0x00FE0000U)
@@ -528,9 +662,9 @@ public shared class XhciController {
         }
     }
 
-    /// Enables an xHCI slot for the device on <paramref name="port"/>, reads its USB descriptors, and activates HID Boot Interrupt IN transfers.
+    /// Enables an xHCI slot for the device on <paramref name="port"/>, reads up to 256 bytes of USB configuration descriptors, and activates HID Boot or USB BOT Mass Storage pipes.
     /// @param port One-based root-hub port number.
-    /// @param speed xHCI port speed identifier (1=Full, 2=Low, 3=High, 4=Super).
+    /// @param speed xHCI port speed identifier (1=Full, 2=Low, 3=High, 4=Super, 5=SuperPlus).
     private func ConfigureHidDeviceOnPort(port uint32, speed uint32) void {
         var slotId uint32 = 0U
         var cc uint32 = 0U
@@ -544,9 +678,7 @@ public shared class XhciController {
         SipAbi.MemZero(DmaVirtBase + ep0RingOff, 0x400UL)
         SipAbi.WriteU64(DmaVirtBase + OffDcbaa + (uint64(slotId) * 8UL), DmaIovaBase + outCtxOff)
 
-        let ep0MaxPkt uint32 = if speed == 2U {
-            8U
-        } else if speed == 1U {
+        let ep0MaxPkt uint32 = if speed == 2U || speed == 1U {
             8U
         } else if speed == 3U {
             64U
@@ -570,26 +702,44 @@ public shared class XhciController {
             return
         }
 
-        SipAbi.MemZero(DmaVirtBase + OffCtrlData, 128UL)
-        let getCfgSetup uint64 = 0x0040000002000680UL
-        if !RunEp0Control(slotId, getCfgSetup, 64U, true) {
-            return
+        SipAbi.MemZero(DmaVirtBase + OffCtrlData, 256UL)
+        let getCfgSetup uint64 = 0x0100000002000680UL
+        if !RunEp0Control(slotId, getCfgSetup, 256U, true) {
+            SipAbi.MemZero(DmaVirtBase + OffCtrlData, 64UL)
+            if !RunEp0Control(slotId, 0x0040000002000680UL, 64U, true) {
+                return
+            }
         }
 
         let cfgVal = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + 5UL))
         let totalLen = uint32(SipAbi.ReadU16(DmaVirtBase + OffCtrlData + 2UL))
-        let parseLimit = if totalLen > 64U {
-            64U
+        let parseLimit = if totalLen > 256U {
+            256U
         } else {
             totalLen
         }
+        if cfgVal == 0U || parseLimit < 9U {
+            return
+        }
 
-        var foundHid = false
-        var ifaceNum uint32 = 0U
-        var ifaceSub uint32 = 0U
-        var ifaceProto uint32 = 0U
-        var epNum uint32 = 0U
-        var epMaxPkt uint32 = 8U
+        var kbdIface uint32 = 0U
+        var kbdSub uint32 = 0U
+        var kbdEpNum uint32 = 0U
+        var kbdEpMaxPkt uint32 = 8U
+
+        var mouseIface uint32 = 0U
+        var mouseSub uint32 = 0U
+        var mouseEpNum uint32 = 0U
+        var mouseEpMaxPkt uint32 = 4U
+
+        var mscOutEp uint32 = 0U
+        var mscOutMaxPkt uint32 = 512U
+        var mscInEp uint32 = 0U
+        var mscInMaxPkt uint32 = 512U
+
+        var curMode uint32 = 0U
+        var curIface uint32 = 0U
+        var curSub uint32 = 0U
 
         var off uint32 = 0U
         while off + 2U <= parseLimit {
@@ -599,40 +749,70 @@ public shared class XhciController {
                 break
             }
             if dType == 4U && dLen >= 9U {
+                let altSet = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 3UL))
                 let cls = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 5UL))
-                if cls == 3U {
-                    foundHid = true
-                    ifaceNum = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 2UL))
-                    ifaceSub = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 6UL))
-                    ifaceProto = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 7UL))
+                let sub = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 6UL))
+                let proto = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 7UL))
+                curIface = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 2UL))
+                curSub = sub
+                if altSet == 0U && cls == 3U && proto == 1U && KbdSlot == 0U && kbdEpNum == 0U {
+                    curMode = 1U
+                } else if altSet == 0U && cls == 3U && proto == 2U && MouseSlot == 0U && mouseEpNum == 0U {
+                    curMode = 2U
+                } else if altSet == 0U && cls == 8U && sub == 6U && proto == 0x50U && !UsbMassStorage.IsReady {
+                    curMode = 3U
+                } else {
+                    curMode = 0U
                 }
-            } else if foundHid && dType == 5U && dLen >= 7U && epNum == 0U {
+            } else if dType == 5U && dLen >= 7U {
                 let epAddr = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 2UL))
                 let bmAttr = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 3UL))
-                if (epAddr & 0x80U) != 0U && (bmAttr & 3U) == 3U {
-                    epNum = epAddr & 0x0FU
-                    epMaxPkt = uint32(SipAbi.ReadU16(DmaVirtBase + OffCtrlData + uint64(off) + 4UL)) & 0x7FFU
-                    if epMaxPkt == 0U || epMaxPkt > 64U {
-                        epMaxPkt = 8U
+                let rawMaxPkt = uint32(SipAbi.ReadU16(DmaVirtBase + OffCtrlData + uint64(off) + 4UL)) & 0x7FFU
+                let epNum = epAddr & 0x0FU
+                let isIn = (epAddr & 0x80U) != 0U
+                let xferType = bmAttr & 3U
+                if curMode == 1U && isIn && xferType == 3U && kbdEpNum == 0U {
+                    kbdIface = curIface
+                    kbdSub = curSub
+                    kbdEpNum = epNum
+                    kbdEpMaxPkt = if rawMaxPkt == 0U || rawMaxPkt > 64U {
+                        8U
+                    } else {
+                        rawMaxPkt
+                    }
+                } else if curMode == 2U && isIn && xferType == 3U && mouseEpNum == 0U {
+                    mouseIface = curIface
+                    mouseSub = curSub
+                    mouseEpNum = epNum
+                    mouseEpMaxPkt = if rawMaxPkt == 0U || rawMaxPkt > 64U {
+                        4U
+                    } else {
+                        rawMaxPkt
+                    }
+                } else if curMode == 3U && xferType == 2U {
+                    let bulkPkt = if rawMaxPkt >= 64U {
+                        rawMaxPkt
+                    } else if speed >= 4U {
+                        1024U
+                    } else {
+                        512U
+                    }
+                    if isIn && mscInEp == 0U {
+                        mscInEp = epNum
+                        mscInMaxPkt = bulkPkt
+                    } else if !isIn && mscOutEp == 0U {
+                        mscOutEp = epNum
+                        mscOutMaxPkt = bulkPkt
                     }
                 }
             }
             off = off + dLen
         }
 
-        if !foundHid || epNum == 0U || cfgVal == 0U {
-            return
-        }
-
-        let isKbd = ifaceProto == 1U
-        let isMouse = ifaceProto == 2U
-        if !isKbd && !isMouse {
-            return
-        }
-        if isKbd && KbdSlot != 0U {
-            return
-        }
-        if isMouse && MouseSlot != 0U {
+        let wantKbd = kbdEpNum != 0U
+        let wantMouse = mouseEpNum != 0U
+        let wantMsc = mscOutEp != 0U && mscInEp != 0U && !UsbMassStorage.IsReady
+        if !wantKbd && !wantMouse && !wantMsc {
             return
         }
 
@@ -640,59 +820,146 @@ public shared class XhciController {
         if !RunEp0Control(slotId, setCfgSetup, 0U, false) {
             return
         }
-        if ifaceSub == 1U {
-            let setProtoSetup uint64 = 0x0B21UL | (uint64(ifaceNum) << 32)
-            let _ = RunEp0Control(slotId, setProtoSetup, 0U, false)
-        }
-        let setIdleSetup uint64 = 0x0A21UL | (uint64(ifaceNum) << 32)
-        let _ = RunEp0Control(slotId, setIdleSetup, 0U, false)
 
-        let dci = (epNum * 2U) + 1U
-        let intrRingOff = if isKbd {
-            OffKbdRing
-        } else {
-            OffMouseRing
-        }
-        SipAbi.MemZero(DmaVirtBase + intrRingOff, 0x800UL)
-        let linkAddr = DmaVirtBase + intrRingOff + (uint64(IntrRingCount - 1U) * 16UL)
-        SipAbi.WriteU64(linkAddr + 0x00UL, DmaIovaBase + intrRingOff)
-        SipAbi.WriteU32(linkAddr + 0x08UL, 0U)
-        SipAbi.WriteU32(linkAddr + 0x0CUL, (6U << 10) | 2U)
-
+        var addFlags uint32 = 1U
+        var maxDci uint32 = 1U
         SipAbi.MemZero(DmaVirtBase + OffInputCtx, 0x800UL)
-        SipAbi.WriteU32(DmaVirtBase + OffInputCtx + 0x04UL, 1U | (1U << int32(dci)))
         SipAbi.MemCopy(DmaVirtBase + OffInputCtx + _ctxSize, DmaVirtBase + outCtxOff, _ctxSize)
-        let sDw0 = SipAbi.ReadU32(DmaVirtBase + OffInputCtx + _ctxSize)
-        SipAbi.WriteU32(DmaVirtBase + OffInputCtx + _ctxSize, (dci << 27) | (sDw0 & 0x07FFFFFFU))
 
-        let epCtx = DmaVirtBase + OffInputCtx + (_ctxSize * uint64(dci + 1U))
-        SipAbi.WriteU32(epCtx + 0x00UL, 6U << 16)
-        SipAbi.WriteU32(epCtx + 0x04UL, (epMaxPkt << 16) | (7U << 3) | (3U << 1))
-        SipAbi.WriteU64(epCtx + 0x08UL, (DmaIovaBase + intrRingOff) | 1UL)
-        SipAbi.WriteU32(epCtx + 0x10UL, (epMaxPkt << 16) | epMaxPkt)
+        var kbdDci uint32 = 0U
+        if wantKbd {
+            if kbdSub == 1U {
+                let _ = RunEp0Control(slotId, 0x0B21UL | (uint64(kbdIface) << 32), 0U, false)
+            }
+            let _ = RunEp0Control(slotId, 0x0A21UL | (uint64(kbdIface) << 32), 0U, false)
+            kbdDci = (kbdEpNum * 2U) + 1U
+            InitInterruptRing(OffKbdRing)
+            WriteInterruptEpCtx(kbdDci, kbdEpMaxPkt, OffKbdRing)
+            addFlags = addFlags | (1U << int32(kbdDci))
+            if kbdDci > maxDci {
+                maxDci = kbdDci
+            }
+        }
+
+        var mouseDci uint32 = 0U
+        if wantMouse {
+            if mouseSub == 1U {
+                let _ = RunEp0Control(slotId, 0x0B21UL | (uint64(mouseIface) << 32), 0U, false)
+            }
+            let _ = RunEp0Control(slotId, 0x0A21UL | (uint64(mouseIface) << 32), 0U, false)
+            mouseDci = (mouseEpNum * 2U) + 1U
+            InitInterruptRing(OffMouseRing)
+            WriteInterruptEpCtx(mouseDci, mouseEpMaxPkt, OffMouseRing)
+            addFlags = addFlags | (1U << int32(mouseDci))
+            if mouseDci > maxDci {
+                maxDci = mouseDci
+            }
+        }
+
+        var bulkOutDci uint32 = 0U
+        var bulkInDci uint32 = 0U
+        if wantMsc {
+            bulkOutDci = mscOutEp * 2U
+            bulkInDci = (mscInEp * 2U) + 1U
+            InitBulkRing(UsbMassStorage.OffBulkOutRing)
+            InitBulkRing(UsbMassStorage.OffBulkInRing)
+            WriteBulkEpCtx(bulkOutDci, false, mscOutMaxPkt, UsbMassStorage.OffBulkOutRing)
+            WriteBulkEpCtx(bulkInDci, true, mscInMaxPkt, UsbMassStorage.OffBulkInRing)
+            addFlags = addFlags | (1U << int32(bulkOutDci)) | (1U << int32(bulkInDci))
+            if bulkOutDci > maxDci {
+                maxDci = bulkOutDci
+            }
+            if bulkInDci > maxDci {
+                maxDci = bulkInDci
+            }
+        }
+
+        SipAbi.WriteU32(DmaVirtBase + OffInputCtx + 0x04UL, addFlags)
+        let sDw0 = SipAbi.ReadU32(DmaVirtBase + OffInputCtx + _ctxSize)
+        SipAbi.WriteU32(DmaVirtBase + OffInputCtx + _ctxSize, (maxDci << 27) | (sDw0 & 0x07FFFFFFU))
         SipAbi.MemoryFence()
 
         if !RunCommand(DmaIovaBase + OffInputCtx, 0U, (slotId << 24) | (12U << 10), out outSlot, out cc) || cc != 1U {
             return
         }
 
-        if isKbd {
+        if wantKbd {
             KbdSlot = slotId
-            _kbdDci = dci
-            _kbdMaxPkt = epMaxPkt
+            _kbdDci = kbdDci
+            _kbdMaxPkt = kbdEpMaxPkt
             _kbdEnq = 0U
             _kbdCycle = 1U
             EnumeratedMask = EnumeratedMask | 1U
             PostKeyboardInterruptTrb()
-        } else {
+        }
+        if wantMouse {
             MouseSlot = slotId
-            _mouseDci = dci
-            _mouseMaxPkt = epMaxPkt
+            _mouseDci = mouseDci
+            _mouseMaxPkt = mouseEpMaxPkt
             _mouseEnq = 0U
             _mouseCycle = 1U
             EnumeratedMask = EnumeratedMask | 2U
             PostMouseInterruptTrb()
         }
+        if wantMsc {
+            _bulkOutEnq = 0U
+            _bulkOutCycle = 1U
+            _bulkInEnq = 0U
+            _bulkInCycle = 1U
+            if UsbMassStorage.InitializeDevice(slotId, bulkOutDci, bulkInDci) {
+                EnumeratedMask = EnumeratedMask | 4U
+            }
+        }
+    }
+
+    /// Zeroes a 16-TRB Interrupt IN ring and initializes its trailing Link TRB.
+    /// @param ringOff Byte offset inside DmaVirtBase.
+    private func InitInterruptRing(ringOff uint64) void {
+        SipAbi.MemZero(DmaVirtBase + ringOff, 0x800UL)
+        let linkAddr = DmaVirtBase + ringOff + (uint64(IntrRingCount - 1U) * 16UL)
+        SipAbi.WriteU64(linkAddr + 0x00UL, DmaIovaBase + ringOff)
+        SipAbi.WriteU32(linkAddr + 0x08UL, 0U)
+        SipAbi.WriteU32(linkAddr + 0x0CUL, (6U << 10) | 2U)
+    }
+
+    /// Zeroes a 64-TRB Bulk transfer ring and initializes its trailing Link TRB.
+    /// @param ringOff Byte offset inside DmaVirtBase.
+    private func InitBulkRing(ringOff uint64) void {
+        SipAbi.MemZero(DmaVirtBase + ringOff, 0x400UL)
+        let linkAddr = DmaVirtBase + ringOff + (63UL * 16UL)
+        SipAbi.WriteU64(linkAddr + 0x00UL, DmaIovaBase + ringOff)
+        SipAbi.WriteU32(linkAddr + 0x08UL, 0U)
+        SipAbi.WriteU32(linkAddr + 0x0CUL, (6U << 10) | 2U)
+    }
+
+    /// Writes an xHCI Interrupt IN Endpoint Context into OffInputCtx for <paramref name="dci"/>.
+    /// @param dci Target endpoint Device Context Index.
+    /// @param maxPkt Maximum packet size in bytes.
+    /// @param ringOff Byte offset of the transfer ring inside DmaVirtBase.
+    private func WriteInterruptEpCtx(dci uint32, maxPkt uint32, ringOff uint64) void {
+        let epCtx = DmaVirtBase + OffInputCtx + (_ctxSize * uint64(dci + 1U))
+        SipAbi.WriteU32(epCtx + 0x00UL, 6U << 16)
+        SipAbi.WriteU32(epCtx + 0x04UL, (maxPkt << 16) | (7U << 3) | (3U << 1))
+        SipAbi.WriteU64(epCtx + 0x08UL, (DmaIovaBase + ringOff) | 1UL)
+        SipAbi.WriteU32(epCtx + 0x10UL, (maxPkt << 16) | maxPkt)
+    }
+
+    /// Writes an xHCI Bulk-OUT or Bulk-IN Endpoint Context into OffInputCtx for <paramref name="dci"/>.
+    /// @param dci Target endpoint Device Context Index.
+    /// @param isIn True for Bulk-IN (EPType 6), false for Bulk-OUT (EPType 2).
+    /// @param maxPkt Maximum packet size in bytes.
+    /// @param ringOff Byte offset of the transfer ring inside DmaVirtBase.
+    private func WriteBulkEpCtx(dci uint32, isIn bool, maxPkt uint32, ringOff uint64) void {
+        let epCtx = DmaVirtBase + OffInputCtx + (_ctxSize * uint64(dci + 1U))
+        let epType uint32 = if isIn {
+            6U
+        } else {
+            2U
+        }
+        SipAbi.WriteU32(epCtx + 0x00UL, 0U)
+        SipAbi.WriteU32(epCtx + 0x04UL, (maxPkt << 16) | (epType << 3) | (3U << 1))
+        SipAbi.WriteU64(epCtx + 0x08UL, (DmaIovaBase + ringOff) | 1UL)
+        SipAbi.WriteU32(epCtx + 0x10UL, 4096U)
     }
 
     /// Submits one Command TRB on the xHCI Command Ring and blocks on MSI-X until Command Completion Event (Type 33) arrives.
@@ -931,9 +1198,22 @@ public shared class XhciController {
         SipAbi.MemoryFence()
     }
 
-    /// Decodes an 8-byte USB Boot Keyboard HID report into edge-triggered ASCII keystrokes.
+    /// Decodes an 8-byte USB Boot Keyboard HID report into edge-triggered ASCII and special navigation key events with Shift, Ctrl, and Alt modifiers.
     /// @returns True when at least one new key press was decoded.
     private func DecodeKeyboardReport() bool {
+        let rawMods = uint32(SipAbi.ReadU8(DmaVirtBase + OffKbdBuf + 0UL))
+        var mods uint32 = 0U
+        if (rawMods & 0x22U) != 0U {
+            mods = mods | InputNetworkProtocol.ModShift
+        }
+        if (rawMods & 0x11U) != 0U {
+            mods = mods | InputNetworkProtocol.ModCtrl
+        }
+        if (rawMods & 0x44U) != 0U {
+            mods = mods | InputNetworkProtocol.ModAlt
+        }
+        let shifted = (mods & InputNetworkProtocol.ModShift) != 0U
+
         var added = false
         var i int32 = 0
         while i < 6 {
@@ -949,12 +1229,17 @@ public shared class XhciController {
                     j = j + 1
                 }
                 if !wasDown {
-                    let ch = TranslateHidUsageToAscii(usage)
-                    if ch != 0U {
-                        if TotalKeys < 8UL {
-                            PackedAscii = PackedAscii | (uint64(ch) << int32(TotalKeys * 8UL))
+                    let keyCode = TranslateHidUsage(usage, shifted)
+                    if keyCode != 0U {
+                        if keyCode < 0x80U && TotalKeys < 8UL {
+                            PackedAscii = PackedAscii | (uint64(keyCode) << int32(TotalKeys * 8UL))
                         }
                         TotalKeys = TotalKeys + 1UL
+                        let nextTail = (_keyEvtTail + 1U) & 63U
+                        if nextTail != _keyEvtHead {
+                            _keyEvtRing[int32(_keyEvtTail & 63U)] = (mods << 16) | keyCode
+                            _keyEvtTail = nextTail
+                        }
                         added = true
                     }
                 }
@@ -969,29 +1254,178 @@ public shared class XhciController {
         return added
     }
 
-    /// Translates a standard USB HID Keyboard Usage ID into its lowercase ASCII byte.
+    /// Translates a standard USB HID Keyboard Usage ID (Page 0x07) into an ASCII byte or special navigation key code.
     /// @param usage USB HID usage code (Page 0x07).
-    /// @returns Printable or newline ASCII byte, or 0 for unmapped usages.
-    private func TranslateHidUsageToAscii(usage uint32) uint32 {
+    /// @param shifted True when Left or Right Shift is held.
+    /// @returns Printable ASCII byte, control key, special key code (0x101..0x109), or 0 for unmapped usages.
+    private func TranslateHidUsage(usage uint32, shifted bool) uint32 {
         if usage >= 0x04U && usage <= 0x1DU {
-            return 0x61U + (usage - 0x04U)
+            let baseChar = if shifted {
+                0x41U
+            } else {
+                0x61U
+            }
+            return baseChar + (usage - 0x04U)
         }
-        if usage >= 0x1EU && usage <= 0x26U {
-            return 0x31U + (usage - 0x1EU)
-        }
-        if usage == 0x27U {
-            return 0x30U
+        if usage >= 0x1EU && usage <= 0x27U {
+            if !shifted {
+                if usage == 0x27U {
+                    return 0x30U
+                }
+                return 0x31U + (usage - 0x1EU)
+            }
+            if usage == 0x1EU {
+                return 0x21U
+            }
+            if usage == 0x1FU {
+                return 0x40U
+            }
+            if usage == 0x20U {
+                return 0x23U
+            }
+            if usage == 0x21U {
+                return 0x24U
+            }
+            if usage == 0x22U {
+                return 0x25U
+            }
+            if usage == 0x23U {
+                return 0x5EU
+            }
+            if usage == 0x24U {
+                return 0x26U
+            }
+            if usage == 0x25U {
+                return 0x2AU
+            }
+            if usage == 0x26U {
+                return 0x28U
+            }
+            return 0x29U
         }
         if usage == 0x28U {
             return 0x0AU
         }
+        if usage == 0x29U {
+            return 0x1BU
+        }
+        if usage == 0x2AU {
+            return 0x08U
+        }
+        if usage == 0x2BU {
+            return 0x09U
+        }
         if usage == 0x2CU {
             return 0x20U
+        }
+        if usage == 0x2DU {
+            return if shifted {
+                0x5FU
+            } else {
+                0x2DU
+            }
+        }
+        if usage == 0x2EU {
+            return if shifted {
+                0x2BU
+            } else {
+                0x3DU
+            }
+        }
+        if usage == 0x2FU {
+            return if shifted {
+                0x7BU
+            } else {
+                0x5BU
+            }
+        }
+        if usage == 0x30U {
+            return if shifted {
+                0x7DU
+            } else {
+                0x5DU
+            }
+        }
+        if usage == 0x31U {
+            return if shifted {
+                0x7CU
+            } else {
+                0x5CU
+            }
+        }
+        if usage == 0x33U {
+            return if shifted {
+                0x3AU
+            } else {
+                0x3BU
+            }
+        }
+        if usage == 0x34U {
+            return if shifted {
+                0x22U
+            } else {
+                0x27U
+            }
+        }
+        if usage == 0x35U {
+            return if shifted {
+                0x7EU
+            } else {
+                0x60U
+            }
+        }
+        if usage == 0x36U {
+            return if shifted {
+                0x3CU
+            } else {
+                0x2CU
+            }
+        }
+        if usage == 0x37U {
+            return if shifted {
+                0x3EU
+            } else {
+                0x2EU
+            }
+        }
+        if usage == 0x38U {
+            return if shifted {
+                0x3FU
+            } else {
+                0x2FU
+            }
+        }
+        if usage == 0x4AU {
+            return InputNetworkProtocol.KeyHome
+        }
+        if usage == 0x4BU {
+            return InputNetworkProtocol.KeyPageUp
+        }
+        if usage == 0x4CU {
+            return InputNetworkProtocol.KeyDelete
+        }
+        if usage == 0x4DU {
+            return InputNetworkProtocol.KeyEnd
+        }
+        if usage == 0x4EU {
+            return InputNetworkProtocol.KeyPageDown
+        }
+        if usage == 0x4FU {
+            return InputNetworkProtocol.KeyRight
+        }
+        if usage == 0x50U {
+            return InputNetworkProtocol.KeyLeft
+        }
+        if usage == 0x51U {
+            return InputNetworkProtocol.KeyDown
+        }
+        if usage == 0x52U {
+            return InputNetworkProtocol.KeyUp
         }
         return 0U
     }
 
-    /// Decodes a USB Boot Mouse HID report into clamped screen cursor coordinates and left-button press transitions.
+    /// Decodes a USB Boot Mouse HID report into clamped screen cursor coordinates and button state transitions.
     /// @returns True when motion or button state changed.
     private func DecodeMouseReport() bool {
         let buttons = uint32(SipAbi.ReadU8(DmaVirtBase + OffMouseBuf + 0UL))
@@ -1013,24 +1447,29 @@ public shared class XhciController {
             var nx = int32(CursorX) + dx
             if nx < 0 {
                 nx = 0
-            } else if nx > 639 {
-                nx = 639
+            } else if nx > int32(MaxCursorX) {
+                nx = int32(MaxCursorX)
             }
             var ny = int32(CursorY) + dy
             if ny < 0 {
                 ny = 0
-            } else if ny > 479 {
-                ny = 479
+            } else if ny > int32(MaxCursorY) {
+                ny = int32(MaxCursorY)
             }
             CursorX = uint32(nx)
             CursorY = uint32(ny)
             TotalPointerMoves = TotalPointerMoves + 1UL
+            PointerDirty = 1U
+            changed = true
+        }
+        if buttons != _prevButtons {
+            PointerDirty = 1U
             changed = true
         }
         if (buttons & 1U) != 0U && (_prevButtons & 1U) == 0U {
             TotalButtonDowns = TotalButtonDowns + 1UL
-            changed = true
         }
+        CurrentButtons = buttons
         _prevButtons = buttons
         return changed
     }

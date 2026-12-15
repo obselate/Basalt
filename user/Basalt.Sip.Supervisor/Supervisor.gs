@@ -418,6 +418,52 @@ public shared class SupervisorProgram {
             return
         }
 
+        let bootSmoke = SipAbi.ReadU8(bootInfoVaddr + 0x1FUL)
+        if bootSmoke == 0U {
+            if !ServiceBus.StartInteractiveDesktopServices(bootInfoVaddr, seed, resultVaddr) {
+                SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD110DUL)
+                SipAbi.MemoryFence()
+                return
+            }
+            let liveServiceEp = SipAbi.ReadU64(resultVaddr + 0x50UL)
+            if liveServiceEp == 0UL {
+                ServiceBus.ShutdownAllServices()
+                SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD110BUL)
+                SipAbi.MemoryFence()
+                return
+            }
+            SipAbi.WriteU64(resultVaddr + 0x08UL, tscHz)
+            SipAbi.WriteU64(resultVaddr + 0x10UL, 1UL)
+            SipAbi.WriteU64(resultVaddr + 0x18UL, 1UL)
+            SipAbi.WriteU64(resultVaddr + 0x20UL, 1UL)
+            SipAbi.WriteU64(resultVaddr + 0x28UL, verifiedImages)
+            SipAbi.WriteU64(resultVaddr + 0x38UL, 0UL)
+            SipAbi.MemoryFence()
+            SipAbi.WriteU64(resultVaddr + 0x00UL, 1UL)
+            SipAbi.MemoryFence()
+
+            var liveWakes uint64 = 0UL
+            while SipAbi.ReadU64(resultVaddr + 0x58UL) == 0UL {
+                var liveIdx uint64 = 0UL
+                let wSt = SipAbi.WaitSetWait(0UL, liveServiceEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out liveIdx)
+                if wSt != 0L {
+                    ServiceBus.ShutdownAllServices()
+                    SipAbi.WriteU64(resultVaddr + 0x38UL, 0xDEAD57C1UL)
+                    SipAbi.MemoryFence()
+                    return
+                }
+                liveWakes = liveWakes + 1UL
+                SipAbi.WriteU64(resultVaddr + 0x38UL, 0x53564341434B0000UL + liveWakes)
+                SipAbi.MemoryFence()
+            }
+            if SipAbi.ReadU64(resultVaddr + 0x58UL) == 2UL {
+                ServiceBus.RunInteractiveSupervisorLoop(liveServiceEp, resultVaddr)
+                return
+            }
+            ServiceBus.ShutdownAllServices()
+            return
+        }
+
         let scratchBase uint64 = 0x0000008005000000UL
         var scratchVmo uint64 = 0UL
         var mapped uint64 = 0UL
