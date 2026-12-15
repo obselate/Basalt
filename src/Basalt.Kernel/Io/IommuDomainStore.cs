@@ -757,23 +757,15 @@ namespace Basalt.Kernel.Io
             }
 
             uint unbindPages = match->PageCount;
-            ulong* unlinkedSlpt = stackalloc ulong[16];
-            uint unlinkedSlptCount = 0u;
+            if (dev->SlptRootPhys != 0 && dev->SlptFrameCount > 64u)
+            {
+                return FinishUnbindWithLeafReclaimLocked(dev, match, vmoId, iova, unbindPages);
+            }
             if (dev->SlptRootPhys != 0)
             {
                 for (uint p = 0; p < unbindPages; p++)
                 {
                     UnmapSlpt4K(dev->SlptRootPhys, iova + ((ulong)p * PageTables.Page4K));
-                }
-                if (dev->SlptFrameCount > 64u)
-                {
-                    unlinkedSlptCount = UnlinkEmptySlptLeafTablesInRange(
-                        dev->SlptRootPhys,
-                        iova,
-                        unbindPages,
-                        &dev->SlptFrameCount,
-                        unlinkedSlpt,
-                        16u);
                 }
             }
             match->Active = 0;
@@ -783,25 +775,55 @@ namespace Basalt.Kernel.Io
                 dev->BoundVmoCount--;
             }
 
-            bool synced = KernelPlatform.IommuSyncIotlbRange(dev->UnitIndex, dev->DomainId, iova, unbindPages, wasPresent: true);
+            if (!KernelPlatform.IommuSyncIotlbRange(dev->UnitIndex, dev->DomainId, iova, unbindPages, wasPresent: true))
+            {
+                QuarantineDeviceOnUnbindSyncFailureLocked(dev, vmoId);
+                return KernelStatus.HardwareError;
+            }
+            return KernelStatus.Ok;
+        }
 
-            if (!synced)
+        /// <summary>Unmaps SLPT entries, reclaims empty leaf tables when frame usage exceeds 64 frames, and flushes the hardware IOTLB synchronously.</summary>
+        /// <param name="dev">Active device descriptor owning the SLPT.</param>
+        /// <param name="match">Matched active DMA binding entry to clear.</param>
+        /// <param name="vmoId">Target VMO identifier.</param>
+        /// <param name="iova">4 KiB-aligned starting IOVA.</param>
+        /// <param name="unbindPages">Number of 4 KiB pages to unmap.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> or <see cref="KernelStatus.HardwareError"/> on IOTLB timeout.</returns>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static KernelStatus FinishUnbindWithLeafReclaimLocked(
+            DeviceDescriptor* dev,
+            DmaBindingEntry* match,
+            uint vmoId,
+            ulong iova,
+            uint unbindPages)
+        {
+            ulong* unlinkedSlpt = stackalloc ulong[16];
+            for (uint p = 0; p < unbindPages; p++)
+            {
+                UnmapSlpt4K(dev->SlptRootPhys, iova + ((ulong)p * PageTables.Page4K));
+            }
+            uint unlinkedSlptCount = UnlinkEmptySlptLeafTablesInRange(
+                dev->SlptRootPhys,
+                iova,
+                unbindPages,
+                &dev->SlptFrameCount,
+                unlinkedSlpt,
+                16u);
+            match->Active = 0;
+            VmoStore.OnDmaUnboundLocked(vmoId);
+            if (dev->BoundVmoCount > 0)
+            {
+                dev->BoundVmoCount--;
+            }
+
+            if (!KernelPlatform.IommuSyncIotlbRange(dev->UnitIndex, dev->DomainId, iova, unbindPages, wasPresent: true))
             {
                 for (uint f = 0; f < unlinkedSlptCount; f++)
                 {
                     QuarantineFrameInternal(unlinkedSlpt[f], alreadyCountedInAllocated: true);
                 }
-                VmoStore.MarkUnconfirmedDmaLocked(vmoId);
-                SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: false, disableIntx: true);
-                SyncDeviceMsixStateLocked(dev, enable: false);
-                if (dev->BoundVmoCount == 0 && dev->SlptRootPhys != 0)
-                {
-                    QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
-                    dev->SlptRootPhys = 0;
-                    dev->SlptFrameCount = 0;
-                }
-                dev->Quarantined = 1u;
-                dev->PermanentlyQuarantined = 1u;
+                QuarantineDeviceOnUnbindSyncFailureLocked(dev, vmoId);
                 return KernelStatus.HardwareError;
             }
             for (uint f = 0; f < unlinkedSlptCount; f++)
@@ -809,6 +831,25 @@ namespace Basalt.Kernel.Io
                 FreeSlptFrame(unlinkedSlpt[f]);
             }
             return KernelStatus.Ok;
+        }
+
+        /// <summary>Quarantines a device and its remaining SLPT state when synchronous hardware IOTLB invalidation times out during unbind.</summary>
+        /// <param name="dev">Device descriptor that failed IOTLB invalidation.</param>
+        /// <param name="vmoId">VMO identifier whose DMA unbind could not be hardware-confirmed.</param>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void QuarantineDeviceOnUnbindSyncFailureLocked(DeviceDescriptor* dev, uint vmoId)
+        {
+            VmoStore.MarkUnconfirmedDmaLocked(vmoId);
+            SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: false, disableIntx: true);
+            SyncDeviceMsixStateLocked(dev, enable: false);
+            if (dev->BoundVmoCount == 0 && dev->SlptRootPhys != 0)
+            {
+                QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
+                dev->SlptRootPhys = 0;
+                dev->SlptFrameCount = 0;
+            }
+            dev->Quarantined = 1u;
+            dev->PermanentlyQuarantined = 1u;
         }
 
         /// <summary>Maps a VMO into a device's IOMMU SLPT while holding TaskLock and VmoLock.</summary>
