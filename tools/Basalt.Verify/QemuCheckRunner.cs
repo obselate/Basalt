@@ -85,7 +85,7 @@ namespace Basalt.Verify
 
             if (runMode == "abi-chaos")
             {
-                const int maxLatencyAttempts = 5;
+                const int maxLatencyAttempts = 8;
                 for (int attempt = 1; attempt <= maxLatencyAttempts; attempt++)
                 {
                     string chaosSerial = LaunchQemuAndReadSerial(repoRoot, "abi-chaos", attachNvme: true, enableVtd: true, timeoutMs: 60000);

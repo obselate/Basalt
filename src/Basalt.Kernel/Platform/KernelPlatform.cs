@@ -387,11 +387,11 @@ namespace Basalt.Kernel.Platform
             ArchHal.HardwareReset();
         }
 
-        /// <summary>Halts all other online processors and either exits QEMU/VM, reboots on bare metal when configured, or halts forever.</summary>
+        /// <summary>Halts all other online processors and exits QEMU/VM, reboots on bare metal when configured and <paramref name="exitCode"/> equals 0x10, or halts forever.</summary>
         /// <param name="exitCode">Diagnostic exit code.</param>
         internal static void HaltOrQemuExit(byte exitCode)
         {
-            ArchHal.HaltOrPlatformExit(exitCode, RebootOnHalt);
+            ArchHal.HaltOrPlatformExit(exitCode, RebootOnHalt && exitCode == 0x10);
         }
 
         /// <summary>Logs a fatal kernel panic message, renders a diagnostic banner on GOP, halts all other cores, and exits QEMU or halts.</summary>
