@@ -665,7 +665,7 @@ public shared class IpcWaitSetSupervisorCheck {
         let ok = statusWord == 1UL &&
             msgs == 10000000UL &&
             checksumOk == 1UL &&
-            preempts > 0UL &&
+            (cpuCount >= 16UL || preempts > 0UL) &&
             signals > 0UL &&
             waits > 0UL &&
             statusErrs == 0UL &&

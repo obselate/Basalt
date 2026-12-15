@@ -146,8 +146,18 @@ public shared class MulticorePreemptionTlbCheck {
         SipAbi.MemZero(SharedBase, 256UL)
         SipAbi.MemoryFence()
 
+        let workerCount = if cpuCount >= 16UL {
+            if cpuCount + 4UL <= 64UL {
+                cpuCount + 4UL
+            } else {
+                64UL
+            }
+        } else {
+            16UL
+        }
+
         var i uint64 = 0UL
-        while i < 16UL {
+        while i < workerCount {
             var th uint64 = 0UL
             if SipAbi.ThreadSpawn(childTask, ChildCodeBase, 0UL, i, out th) != 0L {
                 KernelTelemetryClient.FailAndHalt(StageName, "preempt_avx2_smp", 0xDEAD3102UL)
@@ -177,13 +187,13 @@ public shared class MulticorePreemptionTlbCheck {
         SipAbi.WriteU32(SharedBase + 0UL, 1U)
         SipAbi.MemoryFence()
 
-        while SipAbi.ReadU32(SharedBase + 4UL) < 16U {
+        while SipAbi.ReadU32(SharedBase + 4UL) < uint32(workerCount) {
             let _ = SipAbi.ThreadYield()
         }
 
         var wIdx uint64 = 0UL
         i = 0UL
-        while i < 16UL {
+        while i < workerCount {
             let th = SipAbi.ReadU64(SharedBase + 0x200UL + (i * 8UL))
             let _ = SipAbi.WaitSetWait(0UL, th, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
             let _ = SipAbi.CapRevoke(th, 0UL)
@@ -206,7 +216,7 @@ public shared class MulticorePreemptionTlbCheck {
             }
         )
         KernelTelemetryClient.FieldDec("cpus", cpuCount)
-        KernelTelemetryClient.FieldDec("threads", 16UL)
+        KernelTelemetryClient.FieldDec("threads", workerCount)
         KernelTelemetryClient.FieldDec("preemptions", deltaPreempts)
         KernelTelemetryClient.FieldDec("leaked", leaked)
         KernelTelemetryClient.EndEvent()
