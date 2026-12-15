@@ -254,13 +254,15 @@ RhpCheckedAssignRef:
 .global RhpByRefAssignRefArm64
 RhpByRefAssignRefArm64:
     ldr x15, [x13], #8
-    stlr x15, [x14], #8
+    stlr x15, [x14]
+    add x14, x14, #8
     ret
 
 .global RhpByRefAssignRef
 RhpByRefAssignRef:
     ldr x2, [x1], #8
-    stlr x2, [x0], #8
+    stlr x2, [x0]
+    add x0, x0, #8
     ret
 
 .global RhpCheckedLockCmpXchg
