@@ -158,22 +158,77 @@ public shared class HidInputState {
         return changed
     }
 
-    /// Decodes an 8-byte USB Boot Keyboard HID report (or Report-ID-prefixed report) into edge-triggered key events.
+    /// Decodes a USB Keyboard HID report (Boot 6KRO, Report-ID-prefixed, or NKRO bitmap) into edge-triggered key events using <paramref name="fmt"/>.
     /// @param bufAddr Mapped DMA virtual address of the HID report buffer.
-    /// @param maxPkt Maximum packet byte length of the Interrupt IN endpoint.
-    /// @param prevKeys Shared array storing 6 previous usage codes per pipe.
-    /// @param prevBase Starting index into <paramref name="prevKeys"/> (pipeIndex * 6).
+    /// @param actualLen Valid transferred byte length of the HID report.
+    /// @param fmt Parsed or boot-configured bit layout for this keyboard pipe.
+    /// @param prevKeyBits Shared 256-bit per-pipe previous usage bitmap array (pipeIndex * 8 words).
+    /// @param prevBitBase Starting word index into <paramref name="prevKeyBits"/> (pipeIndex * 8).
     /// @returns True when at least one new key press was decoded.
-    public func DecodeKeyboardReport(bufAddr uint64, maxPkt uint32, prevKeys[]uint32, prevBase int32) bool {
-        var baseOff uint64 = 0UL
-        let b0 = uint32(SipAbi.ReadU8(bufAddr + 0UL))
-        let b1 = uint32(SipAbi.ReadU8(bufAddr + 1UL))
-        let b2 = uint32(SipAbi.ReadU8(bufAddr + 2UL))
-        if maxPkt >= 9U && b0 >= 1U && b0 <= 8U && b1 != 0U && b2 == 0U {
-            baseOff = 1UL
+    public func DecodeKeyboardReport(
+        bufAddr uint64,
+        actualLen uint32,
+        fmt HidPipeFormat,
+        prevKeyBits[]uint32,
+        prevBitBase int32
+    ) bool {
+        if actualLen == 0U || fmt.Kind != 1U {
+            return false
+        }
+        if fmt.ReportId != 0U && uint32(SipAbi.ReadU8(bufAddr)) != fmt.ReportId {
+            return false
         }
 
-        let rawMods = uint32(SipAbi.ReadU8(bufAddr + baseOff))
+        var rawMods uint32 = 0U
+        if fmt.HasModBits {
+            rawMods = HidReportDescriptorParser.ReadUnsignedBits(bufAddr, actualLen, fmt.ModBitOffset, 8U)
+        }
+
+        let curBits = [8]uint32{}
+        if fmt.ArrayCount > 0U {
+            var i uint32 = 0U
+            while i < fmt.ArrayCount {
+                let usage = HidReportDescriptorParser.ReadUnsignedBits(
+                    bufAddr,
+                    actualLen,
+                    fmt.ArrayBitOffset + (i * 8U),
+                    8U
+                )
+                if usage == 1U {
+                    return false
+                }
+                if usage >= 0xE0U && usage <= 0xE7U {
+                    rawMods = rawMods | (1U << int32(usage - 0xE0U))
+                } else if usage >= 4U && usage < 256U {
+                    let w = int32(usage >> 5)
+                    curBits[w] = curBits[w] | (1U << int32(usage & 31U))
+                }
+                i = i + 1U
+            }
+        }
+
+        if fmt.BitmapBitCount > 0U {
+            let maxBits = actualLen * 8U
+            var b uint32 = 0U
+            while b < fmt.BitmapBitCount {
+                let absBit = fmt.BitmapBitOffset + b
+                if absBit >= maxBits {
+                    break
+                }
+                let bVal = uint32(SipAbi.ReadU8(bufAddr + uint64(absBit >> 3)))
+                if ((bVal >> int32(absBit & 7U)) & 1U) != 0U {
+                    let u = fmt.BitmapUsageMin + b
+                    if u >= 0xE0U && u <= 0xE7U {
+                        rawMods = rawMods | (1U << int32(u - 0xE0U))
+                    } else if u >= 4U && u < 256U {
+                        let w = int32(u >> 5)
+                        curBits[w] = curBits[w] | (1U << int32(u & 31U))
+                    }
+                }
+                b = b + 1U
+            }
+        }
+
         var mods uint32 = 0U
         if (rawMods & 0x22U) != 0U {
             mods = mods | InputNetworkProtocol.ModShift
@@ -187,55 +242,57 @@ public shared class HidInputState {
         let shifted = (mods & InputNetworkProtocol.ModShift) != 0U
 
         var added = false
-        var i int32 = 0
-        while i < 6 {
-            let usage = uint32(SipAbi.ReadU8(bufAddr + baseOff + 2UL + uint64(i)))
-            if usage != 0U && usage != 1U {
-                var wasDown = false
-                var j int32 = 0
-                while j < 6 {
-                    if prevKeys[prevBase + j] == usage {
-                        wasDown = true
-                        break
+        var wIdx int32 = 0
+        while wIdx < 8 {
+            let newly = curBits[wIdx] & (prevKeyBits[prevBitBase + wIdx] ^ 0xFFFFFFFFU)
+            if newly != 0U {
+                var bit int32 = 0
+                while bit < 32 {
+                    if ((newly >> bit) & 1U) != 0U {
+                        let usage = uint32((wIdx * 32) + bit)
+                        let keyCode = TranslateHidUsage(usage, shifted)
+                        if keyCode != 0U {
+                            PushKeyEvent(mods, keyCode)
+                            added = true
+                        }
                     }
-                    j = j + 1
-                }
-                if !wasDown {
-                    let keyCode = TranslateHidUsage(usage, shifted)
-                    if keyCode != 0U {
-                        PushKeyEvent(mods, keyCode)
-                        added = true
-                    }
+                    bit = bit + 1
                 }
             }
-            i = i + 1
-        }
-        i = 0
-        while i < 6 {
-            prevKeys[prevBase + i] = uint32(SipAbi.ReadU8(bufAddr + baseOff + 2UL + uint64(i)))
-            i = i + 1
+            prevKeyBits[prevBitBase + wIdx] = curBits[wIdx]
+            wIdx = wIdx + 1
         }
         return added
     }
 
-    /// Decodes a USB Boot Mouse HID report into clamped screen cursor coordinates and button state transitions.
+    /// Decodes a USB Mouse HID report (Boot 8-bit or Report-Descriptor 12/16-bit signed relative) into clamped screen cursor coordinates and button transitions.
     /// @param bufAddr Mapped DMA virtual address of the HID report buffer.
+    /// @param actualLen Valid transferred byte length of the HID report.
+    /// @param fmt Parsed or boot-configured bit layout for this mouse pipe.
     /// @param prevButtons Per-pipe previous button bitmask updated in place.
     /// @returns True when pointer coordinates or button state changed.
-    public func DecodeMouseReport(bufAddr uint64, ref prevButtons uint32) bool {
-        let buttons = uint32(SipAbi.ReadU8(bufAddr + 0UL))
-        let rawDx = uint32(SipAbi.ReadU8(bufAddr + 1UL))
-        let rawDy = uint32(SipAbi.ReadU8(bufAddr + 2UL))
-        let dx int32 = if rawDx >= 128U {
-            int32(rawDx) - 256
-        } else {
-            int32(rawDx)
+    public func DecodeMouseReport(bufAddr uint64, actualLen uint32, fmt HidPipeFormat, ref prevButtons uint32) bool {
+        if actualLen == 0U || fmt.Kind != 2U {
+            return false
         }
-        let dy int32 = if rawDy >= 128U {
-            int32(rawDy) - 256
-        } else {
-            int32(rawDy)
+        if fmt.ReportId != 0U && uint32(SipAbi.ReadU8(bufAddr)) != fmt.ReportId {
+            return false
         }
+        let totalBits = actualLen * 8U
+        if fmt.XBitSize == 0U ||
+            fmt.YBitSize == 0U ||
+            (fmt.XBitOffset + fmt.XBitSize) > totalBits ||
+            (fmt.YBitOffset + fmt.YBitSize) > totalBits {
+            return false
+        }
+
+        let buttons = if fmt.ButtonBitCount > 0U {
+            HidReportDescriptorParser.ReadUnsignedBits(bufAddr, actualLen, fmt.ButtonBitOffset, fmt.ButtonBitCount)
+        } else {
+            prevButtons
+        }
+        let dx = HidReportDescriptorParser.ReadSignedBits(bufAddr, actualLen, fmt.XBitOffset, fmt.XBitSize)
+        let dy = HidReportDescriptorParser.ReadSignedBits(bufAddr, actualLen, fmt.YBitOffset, fmt.YBitSize)
 
         var changed = ApplyMotionDelta(dx, dy)
         if buttons != prevButtons {
@@ -444,6 +501,27 @@ public shared class HidInputState {
         }
         if usage == 0x52U {
             return InputNetworkProtocol.KeyUp
+        }
+        if usage == 0x54U {
+            return 0x2FU
+        }
+        if usage == 0x55U {
+            return 0x2AU
+        }
+        if usage == 0x56U {
+            return 0x2DU
+        }
+        if usage == 0x57U {
+            return 0x2BU
+        }
+        if usage >= 0x59U && usage <= 0x61U {
+            return 0x31U + (usage - 0x59U)
+        }
+        if usage == 0x62U {
+            return 0x30U
+        }
+        if usage == 0x63U {
+            return 0x2EU
         }
         return 0U
     }
