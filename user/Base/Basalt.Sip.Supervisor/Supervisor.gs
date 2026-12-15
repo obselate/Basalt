@@ -109,6 +109,7 @@ public shared class SupervisorProgram {
             return
         }
 
+        PrewarmSysqualScratchPageTables()
         if !RootSystemConsole.RequestAudit() {
             RootSystemConsole.WriteLine("[FAIL] Baseline kernel audit failed")
             RootSystemConsole.RequestHalt(1UL)
@@ -729,5 +730,32 @@ public shared class SupervisorProgram {
             i = i + 1UL
         }
         return false
+    }
+
+    /// Pre-allocates intermediate user page-table frames for fixed Supervisor qualification scratch windows before baseline audit capture.
+    private func PrewarmSysqualScratchPageTables() void {
+        var vmo uint64 = 0UL
+        if SipAbi.VmoCreate(4096UL, out vmo) != 0L {
+            return
+        }
+        TouchSysqualWindow(vmo, 0x0000008005000000UL)
+        TouchSysqualWindow(vmo, 0x0000008005800000UL)
+        TouchSysqualWindow(vmo, 0x0000008006000000UL)
+        TouchSysqualWindow(vmo, 0x0000008007000000UL)
+        TouchSysqualWindow(vmo, 0x0000008008800000UL)
+        TouchSysqualWindow(vmo, 0x0000008010000000UL)
+        TouchSysqualWindow(vmo, 0x0000008012000000UL)
+        TouchSysqualWindow(vmo, 0x0000008020000000UL)
+        let _ = SipAbi.CapRevoke(vmo, 1UL)
+    }
+
+    /// Maps and unmaps one 4 KiB page at <paramref name="vaddr"/> to materialize its intermediate page-table frame.
+    /// @param vmo Temporary 4 KiB VMO handle.
+    /// @param vaddr 4 KiB-aligned Ring-3 scratch virtual address.
+    private func TouchSysqualWindow(vmo uint64, vaddr uint64) void {
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, vmo, vaddr, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) == 0L {
+            let _ = SipAbi.VmoUnmap(0UL, vmo, vaddr, 0UL, 4096UL)
+        }
     }
 }

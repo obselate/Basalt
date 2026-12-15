@@ -3,11 +3,11 @@ using System.IO;
 
 namespace Basalt.Verify
 {
-    /// <summary>Entry point orchestrating host tests, /Brepro checks, 19-assembly XML doc audits, invariant checks, and QEMU runs.</summary>
+    /// <summary>Entry point orchestrating host tests, /Brepro checks, 27-assembly XML doc audits, invariant checks, and QEMU runs.</summary>
     internal static class VerifyProgram
     {
         /// <summary>Runs the full Basalt verification pipeline for the requested mode and deterministic seed.</summary>
-        /// <param name="args">Command-line arguments supporting mode (stage1, stage2, stage3a, stage3b, stage4, stage5, stage6, boot, all) and --seed.</param>
+        /// <param name="args">Command-line arguments supporting descriptive check modes (or legacy stage aliases) and --seed.</param>
         /// <returns>Zero when every gate passes, or 1 on failure.</returns>
         internal static int Main(string[] args)
         {
@@ -36,6 +36,7 @@ namespace Basalt.Verify
             string abiFuzzExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "ABIFUZZ.EXE");
             string chaosExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "CHAOS.EXE");
             string diagExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "DIAG.EXE");
+            string kernChkExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "KERNCHK.EXE");
             string xhciExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "XHCI.EXE");
             string netExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "NET.EXE");
             string elfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTELF.ELF");
@@ -97,6 +98,7 @@ namespace Basalt.Verify
                 PeImageAudit.VerifyPe32PlusWxAndSize(abiFuzzExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(chaosExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(diagExe, PeImageAudit.MaxSipBytes);
+                PeImageAudit.VerifyPe32PlusWxAndSize(kernChkExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(xhciExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(netExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyImmutableAbiSnapshot(repoRoot);
@@ -120,12 +122,12 @@ namespace Basalt.Verify
                 PeImageAudit.VerifyRing0ObjectVectorClean(repoRoot, Path.Combine(repoRoot, "artifacts", "obj", "Basalt.Kernel.obj"));
 
                 string[] modesToRun = options.Mode == "all"
-                    ? ["stage1", "stage2", "stage3a", "stage3b", "stage4", "stage5", "stage6", "boot"]
+                    ? ["early-boot", "memory-caps", "smp-preempt", "ipc-supervisor", "pico-isolation", "iommu-dma", "abi-chaos", "boot"]
                     : [options.Mode];
 
                 foreach (string runMode in modesToRun)
                 {
-                    QemuStageRunner.RunMode(repoRoot, imageBuilderDll, bootEfi, runMode, options.Seed, options.SeedHex, expectedSha256);
+                    QemuCheckRunner.RunMode(repoRoot, imageBuilderDll, bootEfi, runMode, options.Seed, options.SeedHex, expectedSha256);
                 }
 
                 if (!string.Equals(ProcessRunner.ComputeSha256(bootEfi), expectedSha256, StringComparison.Ordinal))

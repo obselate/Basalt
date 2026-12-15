@@ -72,6 +72,9 @@ namespace Basalt.ImageBuilder
             string diagnosticsExe = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "DIAG.repro.EXE")
                 : Path.Combine(efiBasaltDir, "DIAG.EXE");
+            string kernChkExe = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "KERNCHK.repro.EXE")
+                : Path.Combine(efiBasaltDir, "KERNCHK.EXE");
             string xhciExe = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "XHCI.repro.EXE")
                 : Path.Combine(efiBasaltDir, "XHCI.EXE");
@@ -138,7 +141,7 @@ namespace Basalt.ImageBuilder
 
             if (!options.RepackCfgOnly)
             {
-                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, ahciExe, fsExe, consoleExe, shellExe, sysQualExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiClientCurrentExe, diagnosticsExe, xhciExe, netExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, options.NoIncremental))
+                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, ahciExe, fsExe, consoleExe, shellExe, sysQualExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiClientCurrentExe, diagnosticsExe, kernChkExe, xhciExe, netExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, options.NoIncremental))
                 {
                     return 1;
                 }
@@ -172,6 +175,7 @@ namespace Basalt.ImageBuilder
                 !File.Exists(chaosExe) ||
                 !File.Exists(abiV1StagedExe) ||
                 !File.Exists(diagnosticsExe) ||
+                !File.Exists(kernChkExe) ||
                 !File.Exists(xhciExe) ||
                 !File.Exists(netExe) ||
                 !File.Exists(guestElf) ||
@@ -196,7 +200,7 @@ namespace Basalt.ImageBuilder
                 return 1;
             }
 
-            PackEspImage(bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, ahciExe, fsExe, consoleExe, shellExe, sysQualExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiV1StagedExe, diagnosticsExe, xhciExe, netExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
+            PackEspImage(bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, ahciExe, fsExe, consoleExe, shellExe, sysQualExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiV1StagedExe, diagnosticsExe, kernChkExe, xhciExe, netExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
             if (!options.RepackCfgOnly)
             {
                 StageAndPackBaseOs(artifactsDir, bootEfi, supervisorExe, nvmeExe, ahciExe, fsExe, xhciExe, netExe, consoleExe);
@@ -224,6 +228,7 @@ namespace Basalt.ImageBuilder
         /// <param name="chaosExe">Destination PE32+ path for CHAOS.EXE.</param>
         /// <param name="abiClientOutExe">Destination PE32+ path for ABICLIENT current build verification.</param>
         /// <param name="diagnosticsExe">Destination PE32+ path for DIAG.EXE.</param>
+        /// <param name="kernChkExe">Destination PE32+ path for KERNCHK.EXE.</param>
         /// <param name="xhciExe">Destination PE32+ path for XHCI.EXE.</param>
         /// <param name="netExe">Destination PE32+ path for NET.EXE.</param>
         /// <param name="guestElf">Destination static ELF64 path for GUESTELF.ELF.</param>
@@ -264,6 +269,7 @@ namespace Basalt.ImageBuilder
             string chaosExe,
             string abiClientOutExe,
             string diagnosticsExe,
+            string kernChkExe,
             string xhciExe,
             string netExe,
             string guestElf,
@@ -375,6 +381,7 @@ namespace Basalt.ImageBuilder
                 chaosExe,
                 abiClientOutExe,
                 diagnosticsExe,
+                kernChkExe,
                 xhciExe,
                 netExe,
                 guestElf,
@@ -417,6 +424,7 @@ namespace Basalt.ImageBuilder
         /// <param name="chaosExe">Compiled CHAOS.EXE Ring-3 G# Stage 6 chaos inspector SIP path.</param>
         /// <param name="abiV1Exe">Immutable frozen-ABI V1 snapshot binary staged as ABIV1.EXE.</param>
         /// <param name="diagnosticsExe">Compiled DIAG.EXE Ring-3 G# boot diagnostics SIP path.</param>
+        /// <param name="kernChkExe">Compiled KERNCHK.EXE Ring-3 G# kernel check suite SIP path.</param>
         /// <param name="xhciExe">Compiled XHCI.EXE Ring-3 G# USB xHCI HID input driver SIP path.</param>
         /// <param name="netExe">Compiled NET.EXE Ring-3 G# VirtIO-Net IPv4/TCP service SIP path.</param>
         /// <param name="guestElf">Compiled static ELF64 GUESTELF.ELF path.</param>
@@ -457,6 +465,7 @@ namespace Basalt.ImageBuilder
             string chaosExe,
             string abiV1Exe,
             string diagnosticsExe,
+            string kernChkExe,
             string xhciExe,
             string netExe,
             string guestElf,
@@ -504,6 +513,7 @@ namespace Basalt.ImageBuilder
                     new Fat32PartitionWriter.StagedFile("CHAOS.EXE", chaosExe),
                     new Fat32PartitionWriter.StagedFile("ABIV1.EXE", abiV1Exe),
                     new Fat32PartitionWriter.StagedFile("DIAG.EXE", diagnosticsExe),
+                    new Fat32PartitionWriter.StagedFile("KERNCHK.EXE", kernChkExe),
                     new Fat32PartitionWriter.StagedFile("XHCI.EXE", xhciExe),
                     new Fat32PartitionWriter.StagedFile("NET.EXE", netExe),
                     new Fat32PartitionWriter.StagedFile("GUESTELF.ELF", guestElf),
@@ -579,7 +589,7 @@ namespace Basalt.ImageBuilder
             File.Copy(xhciExe, stagedXhci, overwrite: true);
             File.Copy(netExe, stagedNet, overwrite: true);
             File.Copy(consoleExe, stagedConsole, overwrite: true);
-            File.WriteAllText(stagedBootCfg, "mode=boot boot_smoke=0\n", Encoding.ASCII);
+            File.WriteAllText(stagedBootCfg, "root=SUPERVISOR profile=default auto_halt=0\n", Encoding.ASCII);
 
             string baseEspImg = Path.Combine(artifactsDir, "basalt-base-esp.img");
             GptDiskFormatter.InitializeEspDisk(baseEspImg);

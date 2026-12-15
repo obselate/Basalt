@@ -6,11 +6,11 @@ namespace Basalt.Verify
     /// <summary>Holds parsed command-line arguments controlling verification mode and PRNG seed.</summary>
     internal sealed class VerifyOptions
     {
-        /// <summary>Default deterministic 64-bit PRNG seed shared across host and in-kernel fuzzers.</summary>
+        /// <summary>Default deterministic 64-bit PRNG seed shared across host and Ring-3 kernel checks.</summary>
         internal const ulong DefaultSeed = 0xBADA550000000001UL;
 
         /// <summary>Initializes a new instance of <see cref="VerifyOptions"/>.</summary>
-        /// <param name="mode">Requested verification target (stage1, stage2, stage3a, stage3b, stage4, stage5, stage6, boot, or all).</param>
+        /// <param name="mode">Canonical verification mode (early-boot, memory-caps, smp-preempt, ipc-supervisor, pico-isolation, iommu-dma, abi-chaos, boot, or all).</param>
         /// <param name="seed">Deterministic 64-bit PRNG seed.</param>
         internal VerifyOptions(string mode, ulong seed)
         {
@@ -18,7 +18,7 @@ namespace Basalt.Verify
             Seed = seed;
         }
 
-        /// <summary>Gets the requested verification mode.</summary>
+        /// <summary>Gets the requested canonical verification mode.</summary>
         internal string Mode { get; }
 
         /// <summary>Gets the 64-bit deterministic fuzz seed.</summary>
@@ -27,7 +27,7 @@ namespace Basalt.Verify
         /// <summary>Gets the seed formatted as a 16-digit 0x-prefixed uppercase hexadecimal string.</summary>
         internal string SeedHex => $"0x{Seed:X16}";
 
-        /// <summary>Parses verifier command-line arguments into <see cref="VerifyOptions"/>.</summary>
+        /// <summary>Parses verifier command-line arguments into <see cref="VerifyOptions"/>, mapping legacy stage aliases to descriptive check names.</summary>
         /// <param name="args">Raw CLI arguments.</param>
         /// <param name="options">Receives the parsed options on success.</param>
         /// <param name="error">Receives an error diagnostic on failure.</param>
@@ -70,22 +70,28 @@ namespace Basalt.Verify
                 }
             }
 
-            if (mode != "stage1" &&
-                mode != "stage2" &&
-                mode != "stage3a" &&
-                mode != "stage3b" &&
-                mode != "stage4" &&
-                mode != "stage5" &&
-                mode != "stage6" &&
-                mode != "boot" &&
-                mode != "all")
+            string canonical = mode switch
+            {
+                "stage1" or "early-boot" => "early-boot",
+                "stage2" or "memory-caps" => "memory-caps",
+                "stage3a" or "smp-preempt" => "smp-preempt",
+                "stage3b" or "ipc-supervisor" => "ipc-supervisor",
+                "stage4" or "pico-isolation" => "pico-isolation",
+                "stage5" or "iommu-dma" => "iommu-dma",
+                "stage6" or "abi-chaos" => "abi-chaos",
+                "boot" => "boot",
+                "all" => "all",
+                _ => string.Empty
+            };
+
+            if (canonical.Length == 0)
             {
                 options = null;
                 error = $"Unsupported verification mode: {mode}";
                 return false;
             }
 
-            options = new VerifyOptions(mode, seed);
+            options = new VerifyOptions(canonical, seed);
             error = null;
             return true;
         }

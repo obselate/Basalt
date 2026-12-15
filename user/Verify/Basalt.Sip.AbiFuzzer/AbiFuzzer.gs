@@ -204,6 +204,13 @@ public shared class AbiFuzzerProgram {
             }
             SipAbi.WriteU64(CoordBase + 0x00UL, receivedDevCap)
         }
+        if (handleMask & 32UL) != 0UL {
+            var fuzzDevCap uint64 = 0UL
+            if !SipServiceProtocol.RecvHandleBlocking(bootEp, out fuzzDevCap) {
+                return
+            }
+            SipAbi.WriteU64(CoordBase + 0x18UL, fuzzDevCap)
+        }
         SipAbi.MemoryFence()
 
         DispatchSubMode(subMode, CoordBase)

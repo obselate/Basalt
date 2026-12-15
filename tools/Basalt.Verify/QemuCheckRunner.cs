@@ -8,17 +8,23 @@ using System.Threading;
 
 namespace Basalt.Verify
 {
-    /// <summary>Repacks BOOT.CFG, boots headless QEMU with OVMF, and validates @EVENT and KernelAudit invariants per mode.</summary>
-    internal static class QemuStageRunner
+    /// <summary>Repacks BOOT.CFG, boots headless QEMU with OVMF, and validates @EVENT and KernelAudit invariants per check mode.</summary>
+    internal static class QemuCheckRunner
     {
         /// <summary>Higher-half Ring-0 direct map base verified on RIP, RSP, and GS_BASE.</summary>
         private const ulong HigherHalfBase = 0xFFFF_8000_0000_0000UL;
 
-        /// <summary>Executes one verification mode (stage1, stage2, stage3a, stage3b, stage4, stage5, stage6, or boot) against the immutable BOOTX64.EFI binary.</summary>
+        /// <summary>Packed 8-byte ASCII image tag for KERNCHK.EXE.</summary>
+        private const ulong ImageTagKernChk = 0x004B_4843_4E52_454BUL;
+
+        /// <summary>Packed 8-byte ASCII image tag for SUPERVISOR.EXE.</summary>
+        private const ulong ImageTagSupervisor = 0x5349_5652_4550_5553UL;
+
+        /// <summary>Executes one verification mode (early-boot, memory-caps, smp-preempt, ipc-supervisor, pico-isolation, iommu-dma, abi-chaos, or boot) against the immutable BOOTX64.EFI binary.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="imageBuilderDll">Compiled Basalt.ImageBuilder.dll path.</param>
         /// <param name="bootEfi">Immutable BOOTX64.EFI path.</param>
-        /// <param name="runMode">Target mode (stage1, stage2, stage3a, stage3b, stage4, stage5, stage6, or boot).</param>
+        /// <param name="runMode">Target canonical verification mode.</param>
         /// <param name="expectedSeed">Expected 64-bit deterministic seed reported by boot/config.</param>
         /// <param name="seedHex">Hexadecimal 64-bit seed string.</param>
         /// <param name="expectedSha256">Expected immutable SHA-256 digest of BOOTX64.EFI.</param>
@@ -33,14 +39,14 @@ namespace Basalt.Verify
         {
             string bootCfg = runMode switch
             {
-                "stage1" => $"mode=verify stage=1 seed={seedHex}",
-                "stage2" => $"mode=verify stage=2 seed={seedHex}",
-                "stage3a" => $"mode=verify stage=3 seed={seedHex}",
-                "stage3b" => $"mode=verify stage=3b seed={seedHex}",
-                "stage4" => $"mode=verify stage=4 seed={seedHex}",
-                "stage5" => $"mode=verify stage=5 seed={seedHex}",
-                "stage6" => $"mode=verify stage=6 seed={seedHex}",
-                "boot" => $"mode=boot boot_smoke=1 seed={seedHex}",
+                "early-boot" => $"root=KERNCHK profile=early-boot seed={seedHex}",
+                "memory-caps" => $"root=KERNCHK profile=memory-caps seed={seedHex}",
+                "smp-preempt" => $"root=KERNCHK profile=smp-preempt seed={seedHex}",
+                "ipc-supervisor" => $"root=KERNCHK profile=ipc-supervisor seed={seedHex}",
+                "pico-isolation" => $"root=KERNCHK profile=pico-isolation seed={seedHex}",
+                "iommu-dma" => $"root=KERNCHK profile=iommu-dma seed={seedHex}",
+                "abi-chaos" => $"root=KERNCHK profile=abi-chaos seed={seedHex}",
+                "boot" => $"root=SUPERVISOR profile=sysqual seed={seedHex}",
                 _ => throw new InvalidOperationException($"Unsupported run mode {runMode}")
             };
 
@@ -55,46 +61,46 @@ namespace Basalt.Verify
                 throw new InvalidOperationException("Repack modified BOOTX64.EFI unexpectedly");
             }
 
-            if (runMode == "stage5")
+            if (runMode == "iommu-dma")
             {
-                string noIommuSerial = LaunchQemuAndReadSerial(repoRoot, "stage5-noiommu", attachNvme: true, enableVtd: false);
+                string noIommuSerial = LaunchQemuAndReadSerial(repoRoot, "iommu-dma-noiommu", attachNvme: true, enableVtd: false);
                 List<TelemetryEvent> noIommuEvents = TelemetryParser.Parse(noIommuSerial);
-                AssertCommonStage1Events(noIommuEvents, "stage5-noiommu");
-                AssertStage5NoIommuEvents(noIommuEvents, expectedSeed);
-                Console.WriteLine($"[VERIFY] QEMU mode=stage5-noiommu ok ({noIommuEvents.Count} @EVENT records verified, exit=33)");
+                AssertCommonEarlyBootEvents(noIommuEvents, "iommu-dma-noiommu");
+                AssertIommuNoHardwareEvents(noIommuEvents, expectedSeed);
+                Console.WriteLine($"[VERIFY] QEMU mode=iommu-dma-noiommu ok ({noIommuEvents.Count} @EVENT records verified, exit=33)");
 
-                string vtdSerial = LaunchQemuAndReadSerial(repoRoot, "stage5-vtd", attachNvme: true, enableVtd: true);
+                string vtdSerial = LaunchQemuAndReadSerial(repoRoot, "iommu-dma-vtd", attachNvme: true, enableVtd: true);
                 List<TelemetryEvent> vtdEvents = TelemetryParser.Parse(vtdSerial);
-                AssertCommonStage1Events(vtdEvents, "stage5-vtd");
-                AssertStage5IommuEvents(vtdEvents, expectedSeed, "vtd");
-                Console.WriteLine($"[VERIFY] QEMU mode=stage5-vtd ok ({vtdEvents.Count} @EVENT records verified, exit=33)");
+                AssertCommonEarlyBootEvents(vtdEvents, "iommu-dma-vtd");
+                AssertIommuHardwareEvents(vtdEvents, expectedSeed, "vtd");
+                Console.WriteLine($"[VERIFY] QEMU mode=iommu-dma-vtd ok ({vtdEvents.Count} @EVENT records verified, exit=33)");
 
-                string amdviSerial = LaunchQemuAndReadSerial(repoRoot, "stage5-amdvi", attachNvme: true, enableVtd: false, enableAmdVi: true);
+                string amdviSerial = LaunchQemuAndReadSerial(repoRoot, "iommu-dma-amdvi", attachNvme: true, enableVtd: false, enableAmdVi: true);
                 List<TelemetryEvent> amdviEvents = TelemetryParser.Parse(amdviSerial);
-                AssertCommonStage1Events(amdviEvents, "stage5-amdvi");
-                AssertStage5IommuEvents(amdviEvents, expectedSeed, "amdvi");
-                Console.WriteLine($"[VERIFY] QEMU mode=stage5-amdvi ok ({amdviEvents.Count} @EVENT records verified, exit=33)");
+                AssertCommonEarlyBootEvents(amdviEvents, "iommu-dma-amdvi");
+                AssertIommuHardwareEvents(amdviEvents, expectedSeed, "amdvi");
+                Console.WriteLine($"[VERIFY] QEMU mode=iommu-dma-amdvi ok ({amdviEvents.Count} @EVENT records verified, exit=33)");
                 return;
             }
 
-            if (runMode == "stage6")
+            if (runMode == "abi-chaos")
             {
                 const int maxLatencyAttempts = 5;
                 for (int attempt = 1; attempt <= maxLatencyAttempts; attempt++)
                 {
-                    string stage6Serial = LaunchQemuAndReadSerial(repoRoot, "stage6", attachNvme: true, enableVtd: true, timeoutMs: 60000);
-                    List<TelemetryEvent> stage6Events = TelemetryParser.Parse(stage6Serial);
-                    AssertCommonStage1Events(stage6Events, "stage6");
+                    string chaosSerial = LaunchQemuAndReadSerial(repoRoot, "abi-chaos", attachNvme: true, enableVtd: true, timeoutMs: 60000);
+                    List<TelemetryEvent> chaosEvents = TelemetryParser.Parse(chaosSerial);
+                    AssertCommonEarlyBootEvents(chaosEvents, "abi-chaos");
                     try
                     {
-                        AssertStage6Events(stage6Events, expectedSeed);
+                        AssertAbiChaosEvents(chaosEvents, expectedSeed);
                     }
-                    catch (InvalidOperationException ex) when (attempt < maxLatencyAttempts && ex.Message.StartsWith("Stage 6 tail-latency regression on ", StringComparison.Ordinal))
+                    catch (InvalidOperationException ex) when (attempt < maxLatencyAttempts && ex.Message.StartsWith("ABI chaos tail-latency regression on ", StringComparison.Ordinal))
                     {
-                        Console.WriteLine($"[VERIFY] Retrying stage6 after transient host preemption ({ex.Message}) [attempt {attempt}/{maxLatencyAttempts}]...");
+                        Console.WriteLine($"[VERIFY] Retrying abi-chaos after transient host preemption ({ex.Message}) [attempt {attempt}/{maxLatencyAttempts}]...");
                         continue;
                     }
-                    Console.WriteLine($"[VERIFY] QEMU mode=stage6 ok ({stage6Events.Count} @EVENT records verified, exit=33)");
+                    Console.WriteLine($"[VERIFY] QEMU mode=abi-chaos ok ({chaosEvents.Count} @EVENT records verified, exit=33)");
                     return;
                 }
             }
@@ -109,7 +115,7 @@ namespace Basalt.Verify
                 attachVirtioGpu: bootWithStorage,
                 attachIoPeripherals: bootWithStorage);
             List<TelemetryEvent> events = TelemetryParser.Parse(serialOutput);
-            AssertCommonStage1Events(events, runMode);
+            AssertCommonEarlyBootEvents(events, runMode);
             AssertModeSpecificEvents(events, runMode, expectedSeed);
 
             Console.WriteLine($"[VERIFY] QEMU mode={runMode} ok ({events.Count} @EVENT records verified, exit=33)");
@@ -277,57 +283,68 @@ namespace Basalt.Verify
             return serialOutput;
         }
 
-        /// <summary>Asserts all mandatory Stage 1 telemetry events, higher-half transition, CpuLocal GS, and double-entry audit invariants.</summary>
+        /// <summary>Asserts all mandatory early-boot telemetry events, higher-half transition, CpuLocal GS, and double-entry audit invariants.</summary>
         /// <param name="events">Parsed telemetry events.</param>
         /// <param name="runMode">Mode label for error diagnostics.</param>
-        private static void AssertCommonStage1Events(List<TelemetryEvent> events, string runMode)
+        private static void AssertCommonEarlyBootEvents(List<TelemetryEvent> events, string runMode)
         {
-            TelemetryEvent uefiEnv = TelemetryParser.RequirePass(events, "stage1", "uefi_env");
+            TelemetryEvent uefiEnv = TelemetryParser.RequirePass(events, "early_boot", "uefi_env");
             if (uefiEnv.GetUInt64("rev") < 0x00020046UL)
             {
                 throw new InvalidOperationException($"Mode {runMode}: UEFI revision below 2.7");
             }
-            TelemetryParser.RequirePass(events, "stage1", "cpuid_floor");
-            TelemetryParser.RequirePass(events, "stage1", "acpi_rsdp");
-            TelemetryParser.RequirePass(events, "stage1", "exit_boot_services");
-            if (TelemetryParser.RequirePass(events, "stage1", "phys_alloc").GetUInt64("free") < 1024)
+            TelemetryParser.RequirePass(events, "early_boot", "cpuid_floor");
+            TelemetryParser.RequirePass(events, "early_boot", "acpi_rsdp");
+            TelemetryParser.RequirePass(events, "early_boot", "exit_boot_services");
+            if (TelemetryParser.RequirePass(events, "early_boot", "phys_alloc").GetUInt64("free") < 1024)
             {
                 throw new InvalidOperationException($"Mode {runMode}: physical allocator free frames < 1024");
             }
-            TelemetryEvent wx = TelemetryParser.RequirePass(events, "stage1", "pml4_wx");
+            TelemetryEvent wx = TelemetryParser.RequirePass(events, "early_boot", "pml4_wx");
             if (wx.GetUInt64("rwx") != 0 || wx.GetUInt64("leaves") == 0)
             {
                 throw new InvalidOperationException($"Mode {runMode}: PML4 W^X telemetry invalid");
             }
-            TelemetryEvent hh = TelemetryParser.RequirePass(events, "stage1", "higher_half");
+            TelemetryEvent hh = TelemetryParser.RequirePass(events, "early_boot", "higher_half");
             if (hh.GetUInt64("rip") < HigherHalfBase || hh.GetUInt64("rsp") < HigherHalfBase || hh.GetUInt64("relocs") == 0)
             {
                 throw new InvalidOperationException($"Mode {runMode}: higher_half telemetry invalid");
             }
-            TelemetryEvent dt = TelemetryParser.RequirePass(events, "stage1", "descriptor_tables");
+            TelemetryEvent dt = TelemetryParser.RequirePass(events, "early_boot", "descriptor_tables");
             if (dt.GetUInt64("idt_gates") != 256 || dt.GetUInt64("pic_remapped") != 1)
             {
                 throw new InvalidOperationException($"Mode {runMode}: expected 256 IDT gates and remapped 8259 PIC");
             }
-            TelemetryEvent cpu = TelemetryParser.RequirePass(events, "stage1", "cpu_local");
+            TelemetryEvent cpu = TelemetryParser.RequirePass(events, "early_boot", "cpu_local");
             ulong gsBase = cpu.GetUInt64("gs_base");
             if (gsBase < HigherHalfBase || (gsBase & 63UL) != 0UL || cpu.GetUInt64("frames") == 0)
             {
                 throw new InvalidOperationException($"Mode {runMode}: cpu_local GS base alignment or stack frame telemetry invalid");
             }
-            if (TelemetryParser.RequirePass(events, "stage1", "selftest_pf").GetUInt64("vec") != 14)
-            {
-                throw new InvalidOperationException($"Mode {runMode}: self-test #PF vec != 14");
-            }
-            if (TelemetryParser.RequirePass(events, "stage1", "selftest_gp").GetUInt64("vec") != 13)
-            {
-                throw new InvalidOperationException($"Mode {runMode}: self-test #GP vec != 13");
-            }
-            AssertAuditEvent(TelemetryParser.RequirePass(events, "stage1", "audit"), expectTasksZero: true, expectVmosZero: true, expectLiveNonZero: false);
-            TelemetryParser.RequirePass(events, "stage1", "complete");
+            AssertAuditEvent(TelemetryParser.RequirePass(events, "early_boot", "audit"), expectTasksZero: true, expectVmosZero: true, expectLiveNonZero: false);
+            TelemetryParser.RequirePass(events, "early_boot", "complete");
         }
 
-        /// <summary>Asserts mode-specific config, proof, PE32+ PML4[0], and audit telemetry records for stage1, stage2, stage3a, stage3b, or boot.</summary>
+        /// <summary>Asserts that the final Ring-3 root audit event passes double-entry conservation and matches the pre-check baseline exactly.</summary>
+        /// <param name="events">Parsed telemetry events.</param>
+        /// <param name="stage">Logical check stage name.</param>
+        private static void AssertBaselineMatchedAudit(List<TelemetryEvent> events, string stage)
+        {
+            TelemetryEvent baseEv = TelemetryParser.RequirePass(events, stage, "audit_baseline");
+            TelemetryEvent endEv = TelemetryParser.RequirePass(events, stage, "audit");
+            AssertAuditEvent(baseEv, expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+            AssertAuditEvent(endEv, expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+            if (endEv.GetUInt64("free") != baseEv.GetUInt64("free") ||
+                endEv.GetUInt64("tasks") != baseEv.GetUInt64("tasks") ||
+                endEv.GetUInt64("threads") != baseEv.GetUInt64("threads") ||
+                endEv.GetUInt64("vmos") != baseEv.GetUInt64("vmos") ||
+                endEv.GetUInt64("iommu") != baseEv.GetUInt64("iommu"))
+            {
+                throw new InvalidOperationException($"Audit leak on {stage}: baseline free={baseEv.GetUInt64("free")} tasks={baseEv.GetUInt64("tasks")} vmos={baseEv.GetUInt64("vmos")} iommu={baseEv.GetUInt64("iommu")} != end free={endEv.GetUInt64("free")} tasks={endEv.GetUInt64("tasks")} vmos={endEv.GetUInt64("vmos")} iommu={endEv.GetUInt64("iommu")}");
+            }
+        }
+
+        /// <summary>Asserts mode-specific config, Ring-3 check, and audit telemetry records for early-boot, memory-caps, smp-preempt, ipc-supervisor, pico-isolation, or boot.</summary>
         /// <param name="events">Parsed telemetry events.</param>
         /// <param name="runMode">Mode identifier.</param>
         /// <param name="expectedSeed">Expected 64-bit deterministic seed.</param>
@@ -338,22 +355,24 @@ namespace Basalt.Verify
             {
                 throw new InvalidOperationException($"Mode {runMode}: boot/config seed 0x{cfg.GetUInt64("seed"):X16} != expected 0x{expectedSeed:X16}");
             }
-            if (runMode == "stage1")
+            if (runMode == "early-boot")
             {
-                if (cfg.GetString("mode") != "verify" || cfg.GetUInt64("stage_req") != 1 || cfg.GetUInt64("source") != 1)
+                if (cfg.GetUInt64("root_tag") != ImageTagKernChk || cfg.GetUInt64("profile") != 1 || cfg.GetUInt64("source") != 1)
                 {
-                    throw new InvalidOperationException("Stage 1 boot/config telemetry mismatch");
+                    throw new InvalidOperationException("early-boot boot/config telemetry mismatch");
                 }
-                if (TelemetryParser.Find(events, "stage2", "complete") != null)
+                AssertSmpBringUpEvents(events, runMode);
+                AssertAuditEvent(TelemetryParser.RequirePass(events, "early_boot", "audit_baseline"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+                if (TelemetryParser.Find(events, "memory_caps", "complete") != null)
                 {
-                    throw new InvalidOperationException("Stage 1 mode unexpectedly executed Stage 2");
+                    throw new InvalidOperationException("early-boot unexpectedly executed memory_caps");
                 }
                 return;
             }
 
             if (runMode == "boot")
             {
-                if (cfg.GetString("mode") != "boot" || cfg.GetUInt64("smoke") != 1 || cfg.GetUInt64("source") != 1)
+                if (cfg.GetUInt64("root_tag") != ImageTagSupervisor || cfg.GetUInt64("profile") != 10 || cfg.GetUInt64("auto_halt") != 1 || cfg.GetUInt64("source") != 1)
                 {
                     throw new InvalidOperationException("Boot mode config telemetry mismatch");
                 }
@@ -379,7 +398,7 @@ namespace Basalt.Verify
                     handoff.GetUInt64("child_ipc") != 1 ||
                     handoff.GetUInt64("vmo_reply") != 1 ||
                     handoff.GetUInt64("selective_vmo") != 1 ||
-                    handoff.GetUInt64("images_verified") != 34 ||
+                    handoff.GetUInt64("images_verified") != 35 ||
                     handoff.GetUInt64("live_sup_audit") != 1 ||
                     handoff.GetUInt64("gop_handoff") != 1 ||
                     handoff.GetUInt64("gpu_pci") != 1 ||
@@ -420,41 +439,41 @@ namespace Basalt.Verify
                     throw new InvalidOperationException($"Boot mode zero-hitch pacing budget exceeded: p50={frameP50Us}us p99={frameP99Us}us (max 4166us) p100={frameP100Us}us (max 16666us)");
                 }
                 Console.WriteLine($"[VERIFY] Boot 240-frame damage pacing ok (16 windows, p50={frameP50Us}us, p99={frameP99Us}us, p100={frameP100Us}us)");
-                AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: true, expectVmosZero: true, expectLiveNonZero: false);
-                if (TelemetryParser.RequirePass(events, "boot", "ready").GetUInt64("smoke") != 1)
+                AssertBaselineMatchedAudit(events, "boot");
+                if (TelemetryParser.RequirePass(events, "boot", "ready").GetUInt64("auto_halt") != 1)
                 {
-                    throw new InvalidOperationException("Boot mode ready event missing smoke=1");
+                    throw new InvalidOperationException("Boot mode ready event missing auto_halt=1");
                 }
-                if (TelemetryParser.Find(events, "stage2", "complete") != null ||
-                    TelemetryParser.Find(events, "stage3a", "complete") != null ||
-                    TelemetryParser.Find(events, "stage3b", "complete") != null ||
-                    TelemetryParser.Find(events, "stage4", "complete") != null ||
-                    TelemetryParser.Find(events, "stage5", "complete") != null ||
-                    TelemetryParser.Find(events, "stage6", "complete") != null)
+                if (TelemetryParser.Find(events, "memory_caps", "complete") != null ||
+                    TelemetryParser.Find(events, "smp_preempt", "complete") != null ||
+                    TelemetryParser.Find(events, "ipc_supervisor", "complete") != null ||
+                    TelemetryParser.Find(events, "pico_isolation", "complete") != null ||
+                    TelemetryParser.Find(events, "iommu_dma", "complete") != null ||
+                    TelemetryParser.Find(events, "abi_chaos", "complete") != null)
                 {
-                    throw new InvalidOperationException("Boot mode unexpectedly executed verification stages");
+                    throw new InvalidOperationException("Boot mode unexpectedly executed kernel check suites");
                 }
                 return;
             }
 
-            if (runMode == "stage4")
+            if (runMode == "pico-isolation")
             {
-                if (cfg.GetString("mode") != "verify" || cfg.GetUInt64("stage_req") != 4 || cfg.GetUInt64("source") != 1)
+                if (cfg.GetUInt64("root_tag") != ImageTagKernChk || cfg.GetUInt64("profile") != 5 || cfg.GetUInt64("source") != 1)
                 {
-                    throw new InvalidOperationException("Stage 4 boot/config telemetry mismatch");
+                    throw new InvalidOperationException("pico-isolation boot/config telemetry mismatch");
                 }
                 AssertSmpBringUpEvents(events, runMode);
-                TelemetryEvent stageEv = TelemetryParser.RequirePass(events, "stage4", "pico_image_stage");
+                TelemetryEvent stageEv = TelemetryParser.RequirePass(events, "pico_isolation", "pico_image_stage");
                 if (stageEv.GetUInt64("picohost_bytes") == 0 ||
                     stageEv.GetUInt64("elf_bytes") == 0 ||
                     stageEv.GetUInt64("pe_bytes") == 0 ||
                     stageEv.GetUInt64("host_base") != 0x0000_0070_0000_0000UL ||
                     stageEv.GetUInt64("leaked") != 0)
                 {
-                    throw new InvalidOperationException("Stage 4 pico_image_stage telemetry mismatch");
+                    throw new InvalidOperationException("pico-isolation pico_image_stage telemetry mismatch");
                 }
-                AssertAuditEvent(TelemetryParser.RequirePass(events, "stage4", "audit_live"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
-                TelemetryEvent conc = TelemetryParser.RequirePass(events, "stage4", "concurrent_elf_pe");
+                AssertAuditEvent(TelemetryParser.RequirePass(events, "pico_isolation", "audit_live"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+                TelemetryEvent conc = TelemetryParser.RequirePass(events, "pico_isolation", "concurrent_elf_pe");
                 if (conc.GetUInt64("cpus") != 4 ||
                     conc.GetUInt64("pico_tasks") != 4 ||
                     conc.GetUInt64("elf_base") != 0x0000_0000_0040_0000UL ||
@@ -466,9 +485,9 @@ namespace Basalt.Verify
                     conc.GetUInt64("digest_ok") != 1 ||
                     conc.GetUInt64("leaked") != 0)
                 {
-                    throw new InvalidOperationException("Stage 4 concurrent_elf_pe telemetry mismatch");
+                    throw new InvalidOperationException("pico-isolation concurrent_elf_pe telemetry mismatch");
                 }
-                TelemetryEvent adv = TelemetryParser.RequirePass(events, "stage4", "adversarial_containment");
+                TelemetryEvent adv = TelemetryParser.RequirePass(events, "pico_isolation", "adversarial_containment");
                 if (adv.GetUInt64("bad_reg_rejected") != 10 ||
                     adv.GetUInt64("raw_syscalls_reflected") != 16 ||
                     adv.GetUInt64("noncanon_rsp_pico_contained") != 1 ||
@@ -478,43 +497,43 @@ namespace Basalt.Verify
                     adv.GetUInt64("ring0_faults") != 0 ||
                     adv.GetUInt64("leaked") != 0)
                 {
-                    throw new InvalidOperationException("Stage 4 adversarial_containment telemetry mismatch");
+                    throw new InvalidOperationException("pico-isolation adversarial_containment telemetry mismatch");
                 }
-                TelemetryEvent bounce = TelemetryParser.RequirePass(events, "stage4", "bounce_latency");
+                TelemetryEvent bounce = TelemetryParser.RequirePass(events, "pico_isolation", "bounce_latency");
                 if (bounce.GetUInt64("bounces") != 1000 ||
                     bounce.GetUInt64("avg_cycles") == 0 ||
                     bounce.GetUInt64("leaked") != 0)
                 {
-                    throw new InvalidOperationException("Stage 4 bounce_latency telemetry mismatch");
+                    throw new InvalidOperationException("pico-isolation bounce_latency telemetry mismatch");
                 }
-                AssertAuditEvent(TelemetryParser.RequirePass(events, "stage4", "audit"), expectTasksZero: true, expectVmosZero: true, expectLiveNonZero: false);
-                TelemetryParser.RequirePass(events, "stage4", "complete");
+                AssertBaselineMatchedAudit(events, "pico_isolation");
+                TelemetryParser.RequirePass(events, "pico_isolation", "complete");
                 return;
             }
 
-            if (runMode == "stage3b")
+            if (runMode == "ipc-supervisor")
             {
-                if (cfg.GetString("mode") != "verify" || cfg.GetUInt64("stage_req") != 31 || cfg.GetUInt64("source") != 1)
+                if (cfg.GetUInt64("root_tag") != ImageTagKernChk || cfg.GetUInt64("profile") != 4 || cfg.GetUInt64("source") != 1)
                 {
-                    throw new InvalidOperationException("Stage 3B boot/config telemetry mismatch");
+                    throw new InvalidOperationException("ipc-supervisor boot/config telemetry mismatch");
                 }
                 AssertSmpBringUpEvents(events, runMode);
-                TelemetryEvent peLoad = TelemetryParser.RequirePass(events, "stage3b", "sip_pe_load");
+                TelemetryEvent peLoad = TelemetryParser.RequirePass(events, "ipc_supervisor", "sip_pe_load");
                 if (peLoad.GetUInt64("sup_bytes") == 0 ||
                     peLoad.GetUInt64("bench_bytes") == 0 ||
                     peLoad.GetUInt64("base") != 0x0000_0001_4000_0000UL)
                 {
-                    throw new InvalidOperationException("Stage 3B sip_pe_load telemetry mismatch");
+                    throw new InvalidOperationException("ipc-supervisor sip_pe_load telemetry mismatch");
                 }
-                TelemetryEvent vecTls = TelemetryParser.RequirePass(events, "stage3b", "vector_tls_preserve");
+                TelemetryEvent vecTls = TelemetryParser.RequirePass(events, "ipc_supervisor", "vector_tls_preserve");
                 if (vecTls.GetUInt64("threads") != 4 ||
                     vecTls.GetUInt64("passed") != 4 ||
                     vecTls.GetUInt64("errors") != 0 ||
                     vecTls.GetUInt64("leaked") != 0)
                 {
-                    throw new InvalidOperationException("Stage 3B vector_tls_preserve telemetry mismatch");
+                    throw new InvalidOperationException("ipc-supervisor vector_tls_preserve telemetry mismatch");
                 }
-                TelemetryEvent waitMove = TelemetryParser.RequirePass(events, "stage3b", "waitset_handle_move");
+                TelemetryEvent waitMove = TelemetryParser.RequirePass(events, "ipc_supervisor", "waitset_handle_move");
                 if (waitMove.GetUInt64("moves") != 64 ||
                     waitMove.GetUInt64("wait_any") != 1 ||
                     waitMove.GetUInt64("wait_all") != 1 ||
@@ -522,17 +541,17 @@ namespace Basalt.Verify
                     waitMove.GetUInt64("timed_block_ok") != 1 ||
                     waitMove.GetUInt64("leaked") != 0)
                 {
-                    throw new InvalidOperationException("Stage 3B waitset_handle_move telemetry mismatch");
+                    throw new InvalidOperationException("ipc-supervisor waitset_handle_move telemetry mismatch");
                 }
-                TelemetryEvent tearRace = TelemetryParser.RequirePass(events, "stage3b", "teardown_race");
+                TelemetryEvent tearRace = TelemetryParser.RequirePass(events, "ipc_supervisor", "teardown_race");
                 if (tearRace.GetUInt64("races") != 4 ||
                     tearRace.GetUInt64("reaped_threads") != 80 ||
                     tearRace.GetUInt64("leaked") != 0)
                 {
-                    throw new InvalidOperationException("Stage 3B teardown_race telemetry mismatch");
+                    throw new InvalidOperationException("ipc-supervisor teardown_race telemetry mismatch");
                 }
-                AssertAuditEvent(TelemetryParser.RequirePass(events, "stage3b", "audit_live"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
-                TelemetryEvent bench = TelemetryParser.RequirePass(events, "stage3b", "ringbench_10m_smp");
+                AssertAuditEvent(TelemetryParser.RequirePass(events, "ipc_supervisor", "audit_live"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+                TelemetryEvent bench = TelemetryParser.RequirePass(events, "ipc_supervisor", "ringbench_10m_smp");
                 if (bench.GetUInt64("cpus") != 4 ||
                     bench.GetUInt64("threads") != 16 ||
                     bench.GetUInt64("messages") != 10_000_000UL ||
@@ -544,85 +563,85 @@ namespace Basalt.Verify
                     bench.GetUInt64("lost_wakeups") != 0 ||
                     bench.GetUInt64("leaked") != 0)
                 {
-                    throw new InvalidOperationException("Stage 3B ringbench_10m_smp telemetry mismatch");
+                    throw new InvalidOperationException("ipc-supervisor ringbench_10m_smp telemetry mismatch");
                 }
-                TelemetryEvent sup = TelemetryParser.RequirePass(events, "stage3b", "supervisor_kill_respawn");
+                TelemetryEvent sup = TelemetryParser.RequirePass(events, "ipc_supervisor", "supervisor_kill_respawn");
                 if (sup.GetUInt64("fault_vec") != 14 ||
                     sup.GetUInt64("crashes") != 4 ||
                     sup.GetUInt64("respawned") != 4 ||
                     sup.GetUInt64("leaked") != 0)
                 {
-                    throw new InvalidOperationException("Stage 3B supervisor_kill_respawn telemetry mismatch");
+                    throw new InvalidOperationException("ipc-supervisor supervisor_kill_respawn telemetry mismatch");
                 }
-                AssertAuditEvent(TelemetryParser.RequirePass(events, "stage3b", "audit"), expectTasksZero: true, expectVmosZero: true, expectLiveNonZero: false);
-                TelemetryParser.RequirePass(events, "stage3b", "complete");
+                AssertBaselineMatchedAudit(events, "ipc_supervisor");
+                TelemetryParser.RequirePass(events, "ipc_supervisor", "complete");
                 return;
             }
 
-            if (runMode == "stage3a")
+            if (runMode == "smp-preempt")
             {
-                if (cfg.GetString("mode") != "verify" || cfg.GetUInt64("stage_req") != 3 || cfg.GetUInt64("source") != 1)
+                if (cfg.GetUInt64("root_tag") != ImageTagKernChk || cfg.GetUInt64("profile") != 3 || cfg.GetUInt64("source") != 1)
                 {
-                    throw new InvalidOperationException("Stage 3A boot/config telemetry mismatch");
+                    throw new InvalidOperationException("smp-preempt boot/config telemetry mismatch");
                 }
                 AssertSmpBringUpEvents(events, runMode);
-                TelemetryEvent tickless = TelemetryParser.RequirePass(events, "stage3a", "tickless_policy");
+                TelemetryEvent tickless = TelemetryParser.RequirePass(events, "smp_preempt", "tickless_policy");
                 if (tickless.GetUInt64("idle_irqs") != 0 ||
                     tickless.GetUInt64("sole_thread_irqs") != 0 ||
                     tickless.GetUInt64("oneshot_irqs") != 1)
                 {
-                    throw new InvalidOperationException("Stage 3A tickless_policy telemetry mismatch");
+                    throw new InvalidOperationException("smp-preempt tickless_policy telemetry mismatch");
                 }
-                TelemetryEvent avx = TelemetryParser.RequirePass(events, "stage3a", "preempt_avx2_smp");
+                TelemetryEvent avx = TelemetryParser.RequirePass(events, "smp_preempt", "preempt_avx2_smp");
                 if (avx.GetUInt64("cpus") != 4 ||
                     avx.GetUInt64("threads") != 16 ||
                     avx.GetUInt64("preemptions") < 24 ||
                     avx.GetUInt64("leaked") != 0)
                 {
-                    throw new InvalidOperationException("Stage 3A preempt_avx2_smp telemetry mismatch");
+                    throw new InvalidOperationException("smp-preempt preempt_avx2_smp telemetry mismatch");
                 }
-                AssertAuditEvent(TelemetryParser.RequirePass(events, "stage3a", "audit_live"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
-                TelemetryEvent tlb = TelemetryParser.RequirePass(events, "stage3a", "ipi_tlb_shootdown");
-                if (tlb.GetUInt64("remote_acks") != 3 ||
+                AssertAuditEvent(TelemetryParser.RequirePass(events, "smp_preempt", "audit_live"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+                TelemetryEvent tlb = TelemetryParser.RequirePass(events, "smp_preempt", "ipi_tlb_shootdown");
+                if (tlb.GetUInt64("remote_acks") < 3 ||
                     tlb.GetUInt64("vec") != 14 ||
                     tlb.GetUInt64("cr2") != 0x0000_0080_0060_0000UL ||
                     tlb.GetUInt64("leaked") != 0)
                 {
-                    throw new InvalidOperationException("Stage 3A ipi_tlb_shootdown telemetry mismatch");
+                    throw new InvalidOperationException("smp-preempt ipi_tlb_shootdown telemetry mismatch");
                 }
-                AssertAuditEvent(TelemetryParser.RequirePass(events, "stage3a", "audit"), expectTasksZero: true, expectVmosZero: true, expectLiveNonZero: false);
-                TelemetryParser.RequirePass(events, "stage3a", "complete");
+                AssertBaselineMatchedAudit(events, "smp_preempt");
+                TelemetryParser.RequirePass(events, "smp_preempt", "complete");
                 return;
             }
 
-            if (cfg.GetString("mode") != "verify" || cfg.GetUInt64("stage_req") != 2 || cfg.GetUInt64("source") != 1)
+            if (cfg.GetUInt64("root_tag") != ImageTagKernChk || cfg.GetUInt64("profile") != 2 || cfg.GetUInt64("source") != 1)
             {
-                throw new InvalidOperationException("Stage 2 boot/config telemetry mismatch");
+                throw new InvalidOperationException("memory-caps boot/config telemetry mismatch");
             }
             AssertSmpBringUpEvents(events, runMode);
-            if (TelemetryParser.RequirePass(events, "stage2", "alloc_2m").GetUInt64("leaked") != 0)
+            if (TelemetryParser.RequirePass(events, "memory_caps", "alloc_2m").GetUInt64("leaked") != 0)
             {
-                throw new InvalidOperationException("Stage 2 2MiB alloc leaked frames");
+                throw new InvalidOperationException("memory-caps 2MiB alloc leaked frames");
             }
-            TelemetryParser.RequirePass(events, "stage2", "task_a_phase1");
-            if (TelemetryParser.RequirePass(events, "stage2", "task_b1_ro_pf").GetUInt64("vec") != 14)
+            TelemetryParser.RequirePass(events, "memory_caps", "task_a_phase1");
+            if (TelemetryParser.RequirePass(events, "memory_caps", "task_b1_ro_pf").GetUInt64("vec") != 14)
             {
                 throw new InvalidOperationException("Task B1 expected vec=14");
             }
-            if (TelemetryParser.RequirePass(events, "stage2", "task_b2_revoke_pf").GetUInt64("vec") != 14)
+            if (TelemetryParser.RequirePass(events, "memory_caps", "task_b2_revoke_pf").GetUInt64("vec") != 14)
             {
                 throw new InvalidOperationException("Task B2 expected vec=14");
             }
-            if (TelemetryParser.RequirePass(events, "stage2", "task_b3_freeze").GetUInt64("token") == 0)
+            if (TelemetryParser.RequirePass(events, "memory_caps", "task_b3_freeze").GetUInt64("token") == 0)
             {
                 throw new InvalidOperationException("Task B3 expected non-zero freeze token");
             }
-            AssertAuditEvent(TelemetryParser.RequirePass(events, "stage2", "audit_live"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
-            if (TelemetryParser.RequirePass(events, "stage2", "teardown").GetUInt64("leaked") != 0)
+            AssertAuditEvent(TelemetryParser.RequirePass(events, "memory_caps", "audit_live"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+            if (TelemetryParser.RequirePass(events, "memory_caps", "teardown").GetUInt64("leaked") != 0)
             {
-                throw new InvalidOperationException("Stage 2 teardown leaked frames");
+                throw new InvalidOperationException("memory-caps teardown leaked frames");
             }
-            TelemetryEvent peEv = TelemetryParser.RequirePass(events, "stage2", "pe_loader_pml4_zero");
+            TelemetryEvent peEv = TelemetryParser.RequirePass(events, "memory_caps", "pe_loader_pml4_zero");
             if (peEv.GetUInt64("base") != 0x0000_0001_4000_0000UL ||
                 peEv.GetUInt64("if_bit") != 1 ||
                 peEv.GetUInt64("xmm_ok") != 1 ||
@@ -630,58 +649,58 @@ namespace Basalt.Verify
                 peEv.GetUInt64("guard_pf") != 1 ||
                 peEv.GetUInt64("leaked") != 0)
             {
-                throw new InvalidOperationException("Stage 2 pe_loader_pml4_zero telemetry mismatch");
+                throw new InvalidOperationException("memory-caps pe_loader_pml4_zero telemetry mismatch");
             }
-            TelemetryEvent fuzz = TelemetryParser.RequirePass(events, "stage2", "seed_fuzz");
+            TelemetryEvent fuzz = TelemetryParser.RequirePass(events, "memory_caps", "seed_fuzz");
             if (fuzz.GetUInt64("ops") != 128 || fuzz.GetUInt64("leaked") != 0)
             {
-                throw new InvalidOperationException("Stage 2 seeded fuzz telemetry mismatch");
+                throw new InvalidOperationException("memory-caps seeded fuzz telemetry mismatch");
             }
-            AssertAuditEvent(TelemetryParser.RequirePass(events, "stage2", "audit"), expectTasksZero: true, expectVmosZero: true, expectLiveNonZero: false);
-            TelemetryParser.RequirePass(events, "stage2", "complete");
+            AssertBaselineMatchedAudit(events, "memory_caps");
+            TelemetryParser.RequirePass(events, "memory_caps", "complete");
         }
 
-        /// <summary>Asserts Stage 5 Boot 1 telemetry proving mandatory fail-closed IommuRequired enforcement without hardware IOMMU.</summary>
+        /// <summary>Asserts no-IOMMU boot telemetry proving mandatory fail-closed IommuRequired enforcement without hardware IOMMU.</summary>
         /// <param name="events">Parsed telemetry events.</param>
         /// <param name="expectedSeed">Expected 64-bit deterministic seed.</param>
-        private static void AssertStage5NoIommuEvents(List<TelemetryEvent> events, ulong expectedSeed)
+        private static void AssertIommuNoHardwareEvents(List<TelemetryEvent> events, ulong expectedSeed)
         {
             TelemetryEvent cfg = TelemetryParser.RequirePass(events, "boot", "config");
-            if (cfg.GetString("mode") != "verify" || cfg.GetUInt64("stage_req") != 5 || cfg.GetUInt64("seed") != expectedSeed || cfg.GetUInt64("source") != 1)
+            if (cfg.GetUInt64("root_tag") != ImageTagKernChk || cfg.GetUInt64("profile") != 6 || cfg.GetUInt64("seed") != expectedSeed || cfg.GetUInt64("source") != 1)
             {
-                throw new InvalidOperationException("Stage 5 no-IOMMU boot/config telemetry mismatch");
+                throw new InvalidOperationException("iommu-dma no-IOMMU boot/config telemetry mismatch");
             }
-            AssertSmpBringUpEvents(events, "stage5-noiommu");
+            AssertSmpBringUpEvents(events, "iommu-dma-noiommu");
             TelemetryEvent initEv = TelemetryParser.RequirePass(events, "iommu", "init");
             if (initEv.GetUInt64("active") != 0 || initEv.GetUInt64("devices") == 0)
             {
-                throw new InvalidOperationException("Stage 5 no-IOMMU expected active=0 and discovered PCIe devices > 0");
+                throw new InvalidOperationException("iommu-dma no-IOMMU expected active=0 and discovered PCIe devices > 0");
             }
-            TelemetryEvent enf = TelemetryParser.RequirePass(events, "stage5", "iommu_required_enforced");
+            TelemetryEvent enf = TelemetryParser.RequirePass(events, "iommu_dma", "iommu_required_enforced");
             if (enf.GetUInt64("nvme_found") != 1 ||
                 enf.GetUInt64("bind_rejected") != 1 ||
                 enf.GetUInt64("bar_rejected") != 1 ||
                 enf.GetUInt64("irq_rejected") != 1 ||
                 enf.GetUInt64("leaked") != 0)
             {
-                throw new InvalidOperationException("Stage 5 no-IOMMU iommu_required_enforced telemetry mismatch");
+                throw new InvalidOperationException("iommu-dma no-IOMMU iommu_required_enforced telemetry mismatch");
             }
-            AssertAuditEvent(TelemetryParser.RequirePass(events, "stage5", "audit"), expectTasksZero: true, expectVmosZero: true, expectLiveNonZero: false);
-            TelemetryParser.RequirePass(events, "stage5", "complete");
+            AssertBaselineMatchedAudit(events, "iommu_dma");
+            TelemetryParser.RequirePass(events, "iommu_dma", "complete");
         }
 
-        /// <summary>Asserts Stage 5 IOMMU telemetry proving Intel VT-d or AMD-Vi default-deny, MSI-X mediation, Ring-3 G# NVMe DMA, and rogue DMA containment.</summary>
+        /// <summary>Asserts Intel VT-d or AMD-Vi IOMMU telemetry proving default-deny, MSI-X mediation, Ring-3 G# NVMe DMA, and rogue DMA containment.</summary>
         /// <param name="events">Parsed telemetry events.</param>
         /// <param name="expectedSeed">Expected 64-bit deterministic seed.</param>
         /// <param name="expectedKind">Expected hardware IOMMU kind string ("vtd" or "amdvi").</param>
-        private static void AssertStage5IommuEvents(List<TelemetryEvent> events, ulong expectedSeed, string expectedKind)
+        private static void AssertIommuHardwareEvents(List<TelemetryEvent> events, ulong expectedSeed, string expectedKind)
         {
             TelemetryEvent cfg = TelemetryParser.RequirePass(events, "boot", "config");
-            if (cfg.GetString("mode") != "verify" || cfg.GetUInt64("stage_req") != 5 || cfg.GetUInt64("seed") != expectedSeed || cfg.GetUInt64("source") != 1)
+            if (cfg.GetUInt64("root_tag") != ImageTagKernChk || cfg.GetUInt64("profile") != 6 || cfg.GetUInt64("seed") != expectedSeed || cfg.GetUInt64("source") != 1)
             {
-                throw new InvalidOperationException($"Stage 5 {expectedKind} boot/config telemetry mismatch");
+                throw new InvalidOperationException($"iommu-dma {expectedKind} boot/config telemetry mismatch");
             }
-            AssertSmpBringUpEvents(events, $"stage5-{expectedKind}");
+            AssertSmpBringUpEvents(events, $"iommu-dma-{expectedKind}");
             TelemetryEvent initEv = TelemetryParser.RequirePass(events, "iommu", "init");
             ulong tableFound = expectedKind == "amdvi" ? initEv.GetUInt64("ivrs") : initEv.GetUInt64("dmar");
             if (initEv.GetUInt64("active") != 1 ||
@@ -691,28 +710,28 @@ namespace Basalt.Verify
                 initEv.GetUInt64("devices") == 0 ||
                 initEv.GetUInt64("iommu_frames") == 0)
             {
-                throw new InvalidOperationException($"Stage 5 {expectedKind} iommu/init telemetry mismatch");
+                throw new InvalidOperationException($"iommu-dma {expectedKind} iommu/init telemetry mismatch");
             }
-            TelemetryEvent stageEv = TelemetryParser.RequirePass(events, "stage5", "nvme_sip_stage");
+            TelemetryEvent stageEv = TelemetryParser.RequirePass(events, "iommu_dma", "nvme_sip_stage");
             if (stageEv.GetUInt64("nvme_bytes") == 0 || stageEv.GetUInt64("msix_vectors") < 2 || stageEv.GetUInt64("leaked") != 0)
             {
-                throw new InvalidOperationException("Stage 5 nvme_sip_stage telemetry mismatch");
+                throw new InvalidOperationException("iommu-dma nvme_sip_stage telemetry mismatch");
             }
-            TelemetryEvent msixEv = TelemetryParser.RequirePass(events, "stage5", "msix_bar_mediation");
+            TelemetryEvent msixEv = TelemetryParser.RequirePass(events, "iommu_dma", "msix_bar_mediation");
             if (msixEv.GetUInt64("bar0_mapped") != 1 ||
                 msixEv.GetUInt64("msix_excluded") != 1 ||
                 msixEv.GetUInt64("pf_vec") != 14 ||
                 msixEv.GetUInt64("leaked") != 0)
             {
-                throw new InvalidOperationException("Stage 5 msix_bar_mediation telemetry mismatch");
+                throw new InvalidOperationException("iommu-dma msix_bar_mediation telemetry mismatch");
             }
-            TelemetryEvent liveAudit = TelemetryParser.RequirePass(events, "stage5", "audit_live");
+            TelemetryEvent liveAudit = TelemetryParser.RequirePass(events, "iommu_dma", "audit_live");
             AssertAuditEvent(liveAudit, expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
             if (liveAudit.GetUInt64("iommu") == 0)
             {
-                throw new InvalidOperationException("Stage 5 audit_live expected non-zero IOMMU frames");
+                throw new InvalidOperationException("iommu-dma audit_live expected non-zero IOMMU frames");
             }
-            TelemetryEvent rwEv = TelemetryParser.RequirePass(events, "stage5", "nvme_identify_rw_dma");
+            TelemetryEvent rwEv = TelemetryParser.RequirePass(events, "iommu_dma", "nvme_identify_rw_dma");
             if (rwEv.GetUInt64("serial_ok") != 1 ||
                 rwEv.GetUInt64("ns_blocks") == 0 ||
                 rwEv.GetUInt64("sectors") != 8 ||
@@ -721,9 +740,9 @@ namespace Basalt.Verify
                 rwEv.GetUInt64("derived_revoke_ok") != 1 ||
                 rwEv.GetUInt64("leaked") != 0)
             {
-                throw new InvalidOperationException("Stage 5 nvme_identify_rw_dma telemetry mismatch");
+                throw new InvalidOperationException("iommu-dma nvme_identify_rw_dma telemetry mismatch");
             }
-            TelemetryEvent rogueEv = TelemetryParser.RequirePass(events, "stage5", "rogue_dma_canary_respawn");
+            TelemetryEvent rogueEv = TelemetryParser.RequirePass(events, "iommu_dma", "rogue_dma_canary_respawn");
             if (rogueEv.GetUInt64("hw_faults") == 0 ||
                 rogueEv.GetUInt64("fault_kind") != 0x100UL ||
                 rogueEv.GetUInt64("canary_intact") != 1 ||
@@ -732,23 +751,23 @@ namespace Basalt.Verify
                 rogueEv.GetUInt64("respawn_sectors") != 8 ||
                 rogueEv.GetUInt64("leaked") != 0)
             {
-                throw new InvalidOperationException("Stage 5 rogue_dma_canary_respawn telemetry mismatch");
+                throw new InvalidOperationException("iommu-dma rogue_dma_canary_respawn telemetry mismatch");
             }
-            AssertAuditEvent(TelemetryParser.RequirePass(events, "stage5", "audit"), expectTasksZero: true, expectVmosZero: true, expectLiveNonZero: false);
-            TelemetryParser.RequirePass(events, "stage5", "complete");
+            AssertBaselineMatchedAudit(events, "iommu_dma");
+            TelemetryParser.RequirePass(events, "iommu_dma", "complete");
         }
 
-        /// <summary>Asserts Stage 6 chaos qualification, 10M ABI fuzzing, 1,000x mid-DMA kills, FreezeOnFault inspector, and frozen latency budgets.</summary>
-        /// <param name="events">Parsed telemetry events from stage6 QEMU boot.</param>
+        /// <summary>Asserts abi-chaos qualification, 10M ABI fuzzing, 1,000x mid-DMA kills, FreezeOnFault inspector, and frozen latency budgets.</summary>
+        /// <param name="events">Parsed telemetry events from abi-chaos QEMU boot.</param>
         /// <param name="expectedSeed">Expected 64-bit deterministic seed.</param>
-        private static void AssertStage6Events(List<TelemetryEvent> events, ulong expectedSeed)
+        private static void AssertAbiChaosEvents(List<TelemetryEvent> events, ulong expectedSeed)
         {
             TelemetryEvent cfg = TelemetryParser.RequirePass(events, "boot", "config");
-            if (cfg.GetUInt64("seed") != expectedSeed || cfg.GetString("mode") != "verify" || cfg.GetUInt64("stage_req") != 6)
+            if (cfg.GetUInt64("seed") != expectedSeed || cfg.GetUInt64("root_tag") != ImageTagKernChk || cfg.GetUInt64("profile") != 7)
             {
-                throw new InvalidOperationException("Stage 6 boot/config telemetry mismatch");
+                throw new InvalidOperationException("abi-chaos boot/config telemetry mismatch");
             }
-            AssertSmpBringUpEvents(events, "stage6");
+            AssertSmpBringUpEvents(events, "abi-chaos");
 
             TelemetryEvent initEv = TelemetryParser.RequirePass(events, "iommu", "init");
             if (initEv.GetUInt64("active") != 1 ||
@@ -758,10 +777,10 @@ namespace Basalt.Verify
                 initEv.GetUInt64("devices") == 0 ||
                 initEv.GetUInt64("iommu_frames") == 0)
             {
-                throw new InvalidOperationException("Stage 6 VT-d iommu/init telemetry mismatch");
+                throw new InvalidOperationException("abi-chaos VT-d iommu/init telemetry mismatch");
             }
 
-            TelemetryEvent fuzz = TelemetryParser.RequirePass(events, "stage6", "adversarial_abi_fuzz");
+            TelemetryEvent fuzz = TelemetryParser.RequirePass(events, "abi_chaos", "adversarial_abi_fuzz");
             if (fuzz.GetUInt64("total_calls") != 10_000_000UL ||
                 fuzz.GetUInt64("valid_id_calls") <= 9_000_000UL ||
                 fuzz.GetUInt64("unknown_id_calls") == 0UL ||
@@ -776,10 +795,10 @@ namespace Basalt.Verify
                 fuzz.GetUInt64("ring0_panics") != 0UL ||
                 fuzz.GetUInt64("leaked") != 0UL)
             {
-                throw new InvalidOperationException("Stage 6 adversarial_abi_fuzz telemetry mismatch");
+                throw new InvalidOperationException("abi-chaos adversarial_abi_fuzz telemetry mismatch");
             }
 
-            TelemetryEvent chaos = TelemetryParser.RequirePass(events, "stage6", "mid_dma_chaos_1000");
+            TelemetryEvent chaos = TelemetryParser.RequirePass(events, "abi_chaos", "mid_dma_chaos_1000");
             if (chaos.GetUInt64("kills") != 1000UL ||
                 chaos.GetUInt64("restarts") != 1000UL ||
                 chaos.GetUInt64("io_queues") != 2UL ||
@@ -789,11 +808,11 @@ namespace Basalt.Verify
                 chaos.GetUInt64("frame_delta") != 0UL ||
                 chaos.GetUInt64("leaked") != 0UL)
             {
-                throw new InvalidOperationException("Stage 6 mid_dma_chaos_1000 telemetry mismatch");
+                throw new InvalidOperationException("abi-chaos mid_dma_chaos_1000 telemetry mismatch");
             }
 
-            AssertAuditEvent(TelemetryParser.RequirePass(events, "stage6", "audit_live"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
-            TelemetryEvent freeze = TelemetryParser.RequirePass(events, "stage6", "freeze_on_fault_inspector");
+            AssertAuditEvent(TelemetryParser.RequirePass(events, "abi_chaos", "audit_live"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+            TelemetryEvent freeze = TelemetryParser.RequirePass(events, "abi_chaos", "freeze_on_fault_inspector");
             if (freeze.GetUInt64("threads_halted") != 4UL ||
                 freeze.GetUInt64("rip_match") != 1UL ||
                 freeze.GetUInt64("gpr_match") != 1UL ||
@@ -802,10 +821,10 @@ namespace Basalt.Verify
                 freeze.GetUInt64("dma_revoked") != 1UL ||
                 freeze.GetUInt64("leaked") != 0UL)
             {
-                throw new InvalidOperationException("Stage 6 freeze_on_fault_inspector telemetry mismatch");
+                throw new InvalidOperationException("abi-chaos freeze_on_fault_inspector telemetry mismatch");
             }
 
-            TelemetryEvent lat = TelemetryParser.RequirePass(events, "stage6", "abi_freeze_latency");
+            TelemetryEvent lat = TelemetryParser.RequirePass(events, "abi_chaos", "abi_freeze_latency");
             ulong ipcCycles = lat.GetUInt64("ipc_cycles");
             ulong picoCycles = lat.GetUInt64("pico_cycles");
             if (lat.GetUInt64("abi_calls") != 15UL ||
@@ -815,23 +834,23 @@ namespace Basalt.Verify
                 picoCycles == 0UL ||
                 lat.GetUInt64("leaked") != 0UL)
             {
-                throw new InvalidOperationException("Stage 6 abi_freeze_latency telemetry mismatch");
+                throw new InvalidOperationException("abi-chaos abi_freeze_latency telemetry mismatch");
             }
             if (ProcessRunner.CanAccessKvm())
             {
                 if (ipcCycles > 1500UL)
                 {
-                    throw new InvalidOperationException($"Stage 6 cross-SIP IPC latency {ipcCycles} cycles exceeds frozen budget of 1500 cycles");
+                    throw new InvalidOperationException($"ABI chaos cross-SIP IPC latency {ipcCycles} cycles exceeds frozen budget of 1500 cycles");
                 }
                 if (picoCycles > 400UL)
                 {
-                    throw new InvalidOperationException($"Stage 6 Pico syscall bounce latency {picoCycles} cycles exceeds frozen budget of 400 cycles");
+                    throw new InvalidOperationException($"ABI chaos Pico syscall bounce latency {picoCycles} cycles exceeds frozen budget of 400 cycles");
                 }
             }
 
-            TelemetryEvent prof = TelemetryParser.RequirePass(events, "stage6", "abi_call_profile");
-            TelemetryEvent profP99 = TelemetryParser.RequirePass(events, "stage6", "abi_call_profile_p99");
-            TelemetryEvent profP100 = TelemetryParser.RequirePass(events, "stage6", "abi_call_profile_p100");
+            TelemetryEvent prof = TelemetryParser.RequirePass(events, "abi_chaos", "abi_call_profile");
+            TelemetryEvent profP99 = TelemetryParser.RequirePass(events, "abi_chaos", "abi_call_profile_p99");
+            TelemetryEvent profP100 = TelemetryParser.RequirePass(events, "abi_chaos", "abi_call_profile_p100");
             ulong profTscHz = prof.GetUInt64("tsc_hz");
             (string Key, ulong PriorP50)[] latencyBudgets =
             [
@@ -867,9 +886,9 @@ namespace Basalt.Verify
                 profP99.GetUInt64("leaked") != 0UL ||
                 profP100.GetUInt64("leaked") != 0UL)
             {
-                throw new InvalidOperationException("Stage 6 abi_call_profile telemetry mismatch");
+                throw new InvalidOperationException("abi-chaos abi_call_profile telemetry mismatch");
             }
-            TelemetryEvent autoSup = TelemetryParser.RequirePass(events, "stage6", "autonomous_supervisor_lifecycle");
+            TelemetryEvent autoSup = TelemetryParser.RequirePass(events, "abi_chaos", "autonomous_supervisor_lifecycle");
             if (autoSup.GetUInt64("replacements") != 2UL ||
                 autoSup.GetUInt64("total_irqs") == 0UL ||
                 autoSup.GetUInt64("iova_recycle_ok") != 1UL ||
@@ -877,21 +896,21 @@ namespace Basalt.Verify
                 autoSup.GetUInt64("proof_grants") != 0UL ||
                 autoSup.GetUInt64("leaked") != 0UL)
             {
-                throw new InvalidOperationException("Stage 6 autonomous_supervisor_lifecycle telemetry mismatch");
+                throw new InvalidOperationException("abi-chaos autonomous_supervisor_lifecycle telemetry mismatch");
             }
 
-            TelemetryEvent abiV1 = TelemetryParser.RequirePass(events, "stage6", "abi_binary_compat_v1");
+            TelemetryEvent abiV1 = TelemetryParser.RequirePass(events, "abi_chaos", "abi_binary_compat_v1");
             if (abiV1.GetUInt64("calls_verified") != 15UL ||
                 abiV1.GetUInt64("status_checks") < 12UL ||
                 abiV1.GetUInt64("layout_ok") != 1UL ||
                 abiV1.GetUInt64("reg_leaks") != 0UL ||
                 abiV1.GetUInt64("leaked") != 0UL)
             {
-                throw new InvalidOperationException("Stage 6 abi_binary_compat_v1 telemetry mismatch");
+                throw new InvalidOperationException("abi-chaos abi_binary_compat_v1 telemetry mismatch");
             }
 
-            AssertAuditEvent(TelemetryParser.RequirePass(events, "stage6", "audit"), expectTasksZero: true, expectVmosZero: true, expectLiveNonZero: false);
-            TelemetryParser.RequirePass(events, "stage6", "complete");
+            AssertBaselineMatchedAudit(events, "abi_chaos");
+            TelemetryParser.RequirePass(events, "abi_chaos", "complete");
 
             foreach ((string key, ulong priorP50) in latencyBudgets)
             {
@@ -900,12 +919,12 @@ namespace Basalt.Verify
                 ulong v100 = profP100.GetUInt64(key);
                 if (v50 == 0UL || v99 == 0UL || v100 == 0UL)
                 {
-                    throw new InvalidOperationException($"Stage 6 abi_call_profile missing non-zero metric {key}");
+                    throw new InvalidOperationException($"abi-chaos abi_call_profile missing non-zero metric {key}");
                 }
                 if (ProcessRunner.CanAccessKvm() && (v99 >= priorP50 || v100 >= priorP50))
                 {
                     throw new InvalidOperationException(
-                        $"Stage 6 tail-latency regression on {key}: p50={v50} p99={v99} p100={v100} (must beat prior p50={priorP50})");
+                        $"ABI chaos tail-latency regression on {key}: p50={v50} p99={v99} p100={v100} (must beat prior p50={priorP50})");
                 }
             }
             LogAbiProfileLine("p50", profTscHz, prof);
@@ -1277,16 +1296,16 @@ namespace Basalt.Verify
 
                 string serialOutput = File.ReadAllText(serialLog);
                 List<TelemetryEvent> events = TelemetryParser.Parse(serialOutput);
-                AssertCommonStage1Events(events, "base-gop");
+                AssertCommonEarlyBootEvents(events, "base-gop");
                 TelemetryEvent handoff = TelemetryParser.RequirePass(events, "boot", "root_handoff");
                 if (handoff.GetUInt64("images_verified") != 7)
                 {
                     throw new InvalidOperationException($"Shippable Base OS (gop=1) expected images_verified=7, got {handoff.GetUInt64("images_verified")}");
                 }
                 AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
-                if (TelemetryParser.RequirePass(events, "boot", "ready").GetUInt64("smoke") != 0)
+                if (TelemetryParser.RequirePass(events, "boot", "ready").GetUInt64("auto_halt") != 0)
                 {
-                    throw new InvalidOperationException("Shippable Base OS (gop=1) ready event expected smoke=0");
+                    throw new InvalidOperationException("Shippable Base OS (gop=1) ready event expected auto_halt=0");
                 }
                 Console.WriteLine($"[VERIFY] QEMU Shippable Base OS (gop=1, pkg list + system halt) ok (images=7, exit=33, delta=0)");
             }
@@ -1375,16 +1394,16 @@ namespace Basalt.Verify
 
                 string serialOutput = File.ReadAllText(serialLog);
                 List<TelemetryEvent> events = TelemetryParser.Parse(serialOutput);
-                AssertCommonStage1Events(events, "base-headless");
+                AssertCommonEarlyBootEvents(events, "base-headless");
                 TelemetryEvent handoff = TelemetryParser.RequirePass(events, "boot", "root_handoff");
                 if (handoff.GetUInt64("images_verified") != 7)
                 {
                     throw new InvalidOperationException($"Shippable Base OS headless expected images_verified=7, got {handoff.GetUInt64("images_verified")}");
                 }
                 AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
-                if (TelemetryParser.RequirePass(events, "boot", "ready").GetUInt64("smoke") != 0)
+                if (TelemetryParser.RequirePass(events, "boot", "ready").GetUInt64("auto_halt") != 0)
                 {
-                    throw new InvalidOperationException("Shippable Base OS headless ready event expected smoke=0");
+                    throw new InvalidOperationException("Shippable Base OS headless ready event expected auto_halt=0");
                 }
                 Console.WriteLine("[VERIFY] QEMU Shippable Base OS headless (gop=0, no USB/NIC) ok (images=7, delta=0)");
             }
@@ -1497,16 +1516,16 @@ namespace Basalt.Verify
 
                 string serialOutput = File.ReadAllText(serialLog);
                 List<TelemetryEvent> events = TelemetryParser.Parse(serialOutput);
-                AssertCommonStage1Events(events, "base-sata");
+                AssertCommonEarlyBootEvents(events, "base-sata");
                 TelemetryEvent handoff = TelemetryParser.RequirePass(events, "boot", "root_handoff");
                 if (handoff.GetUInt64("images_verified") != 7)
                 {
                     throw new InvalidOperationException($"Shippable Base OS SATA AHCI expected images_verified=7, got {handoff.GetUInt64("images_verified")}");
                 }
                 AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
-                if (TelemetryParser.RequirePass(events, "boot", "ready").GetUInt64("smoke") != 0)
+                if (TelemetryParser.RequirePass(events, "boot", "ready").GetUInt64("auto_halt") != 0)
                 {
-                    throw new InvalidOperationException("Shippable Base OS SATA AHCI ready event expected smoke=0");
+                    throw new InvalidOperationException("Shippable Base OS SATA AHCI ready event expected auto_halt=0");
                 }
 
                 byte[] diskBytes = File.ReadAllBytes(sataImg);

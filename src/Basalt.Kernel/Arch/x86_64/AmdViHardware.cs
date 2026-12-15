@@ -404,7 +404,10 @@ namespace Basalt.Kernel.Arch.X86_64
                     KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 1u);
                 }
                 unit->IrteMsixUnmasked[irteIndex] = 0;
-                unit->IrteLastMsixPhys[irteIndex] = 0UL;
+                if (isLegacyMsi)
+                {
+                    unit->IrteLastMsixPhys[irteIndex] = 0UL;
+                }
 
                 if (unit->UseEim != 0)
                 {

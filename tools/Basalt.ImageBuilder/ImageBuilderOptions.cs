@@ -6,7 +6,7 @@ namespace Basalt.ImageBuilder
     internal sealed class ImageBuilderOptions
     {
         /// <summary>Default \EFI\BASALT\BOOT.CFG payload written when no --boot-cfg argument is supplied.</summary>
-        internal const string DefaultBootCfg = "mode=verify stage=2 seed=0xBADA550000000001\n";
+        internal const string DefaultBootCfg = "root=SUPERVISOR profile=default auto_halt=0\n";
 
         /// <summary>Initializes a new instance of <see cref="ImageBuilderOptions"/>.</summary>
         /// <param name="bootCfgText">ASCII text written into \EFI\BASALT\BOOT.CFG.</param>

@@ -833,7 +833,10 @@ namespace Basalt.Kernel.Arch.X86_64
                                 KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 1u);
                             }
                             irUnit->IrteMsixUnmasked[irteIndex] = 0;
-                            irUnit->IrteLastMsixPhys[irteIndex] = 0UL;
+                            if (isLegacyMsi)
+                            {
+                                irUnit->IrteLastMsixPhys[irteIndex] = 0UL;
+                            }
                             irte[0] = 0UL;
                             irte[1] = 0UL;
                             KernelPlatform.FlushCacheLineIfNeeded((ulong)irte, irUnit->Coherent != 0);

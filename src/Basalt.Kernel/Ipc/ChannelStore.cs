@@ -522,6 +522,13 @@ namespace Basalt.Kernel.Ipc
             get => KernelPlatform.AtomicLoadAcquireU32((uint*)Unsafe.AsPointer(ref _activeWaiterCount)) != 0u;
         }
 
+        /// <summary>Gets a value indicating whether at least one active wait registration carries a finite TSC timeout deadline.</summary>
+        internal static bool HasTimedWaiters
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => KernelPlatform.AtomicLoadAcquireU64((ulong*)Unsafe.AsPointer(ref _earliestTimedDeadlineTsc)) != TicklessPolicy.NoDeadline;
+        }
+
         /// <summary>Signals the peer endpoint of <paramref name="endpointHandle"/> and wakes matching blocked waiters (Call 5).</summary>
         /// <param name="caller">Task invoking RingSignal.</param>
         /// <param name="endpointHandle">Capability handle to the sender's channel endpoint.</param>
@@ -879,7 +886,47 @@ namespace Basalt.Kernel.Ipc
             ulong nowTsc,
             out ulong outSlotToken)
         {
+            return SendLinearHandleMoveCoreLocked(caller, endpointHandle, handleToMove, nowTsc, fastNoWake: false, out outSlotToken, out _);
+        }
+
+        /// <summary>Executes Call 6 linear handle transfer on the fast path while holding TaskLock, deferring to full dispatch only when peer or moved-object waiters require wakeup.</summary>
+        /// <param name="caller">Sending task.</param>
+        /// <param name="endpointHandle">Sender's channel endpoint handle.</param>
+        /// <param name="handleToMove">Capability handle to move linearly.</param>
+        /// <param name="status">Receives the resulting <see cref="KernelStatus"/> when returning true.</param>
+        /// <param name="outSlotToken">Receives the receiver capability slot index on success.</param>
+        /// <returns>True when handled completely without waiter wakeups, or false when full dispatch is required.</returns>
+        internal static bool TryFastSendLinearHandleMoveLocked(
+            TaskControlBlock* caller,
+            ulong endpointHandle,
+            ulong handleToMove,
+            out KernelStatus status,
+            out ulong outSlotToken)
+        {
+            status = SendLinearHandleMoveCoreLocked(caller, endpointHandle, handleToMove, 0UL, fastNoWake: true, out outSlotToken, out bool deferredToSlow);
+            return !deferredToSlow;
+        }
+
+        /// <summary>Core implementation of Call 6 linear handle transfer shared between fast-path and slow-path dispatch while holding TaskLock.</summary>
+        /// <param name="caller">Sending task.</param>
+        /// <param name="endpointHandle">Sender's channel endpoint handle.</param>
+        /// <param name="handleToMove">Capability handle to move linearly.</param>
+        /// <param name="nowTsc">Current monotonic TSC value.</param>
+        /// <param name="fastNoWake">True to defer before mutation when waiters must be woken or cancelled.</param>
+        /// <param name="outSlotToken">Receives the receiver capability slot index populated by the atomic move.</param>
+        /// <param name="deferredToSlow">Receives true when <paramref name="fastNoWake"/> deferred to slow-path dispatch without mutating state.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
+        private static KernelStatus SendLinearHandleMoveCoreLocked(
+            TaskControlBlock* caller,
+            ulong endpointHandle,
+            ulong handleToMove,
+            ulong nowTsc,
+            bool fastNoWake,
+            out ulong outSlotToken,
+            out bool deferredToSlow)
+        {
             outSlotToken = 0;
+            deferredToSlow = false;
             if (!TaskManager.IsTaskAliveLocked(caller) ||
                 !TaskManager.TryResolveHandleLocked(caller, endpointHandle, ObjectKind.Channel, out CapabilitySlot* epSlot))
             {
@@ -912,6 +959,11 @@ namespace Basalt.Kernel.Ipc
             {
                 return KernelStatus.Busy;
             }
+            if (fastNoWake && peer->WaiterRefCount != 0u)
+            {
+                deferredToSlow = true;
+                return KernelStatus.Ok;
+            }
 
             TaskControlBlock* receiverTask = TaskManager.GetTaskById(peer->HolderTaskId);
             if (receiverTask == null ||
@@ -943,6 +995,11 @@ namespace Basalt.Kernel.Ipc
             }
 
             ObjectKind movedKind = moveSlot->Kind;
+            if (fastNoWake && _activeWaiterCount != 0u && (movedKind == ObjectKind.Channel || movedKind == ObjectKind.IrqEvent))
+            {
+                deferredToSlow = true;
+                return KernelStatus.Ok;
+            }
             RightsMask movedRights = moveSlot->Rights;
             uint movedObjId = moveSlot->ObjectId;
             uint movedTargetGen = moveSlot->TargetGeneration;
@@ -1050,7 +1107,10 @@ namespace Basalt.Kernel.Ipc
             peer->SignalPending = 1u;
             outSlotToken = receiverSlotIndex;
 
-            WakeSatisfiedWaitersLocked(nowTsc);
+            if (!fastNoWake)
+            {
+                WakeSatisfiedWaitersLocked(nowTsc);
+            }
             return KernelStatus.Ok;
         }
 

@@ -19,7 +19,10 @@ namespace Basalt.Verify
         private static readonly Regex GlobalScratchSymbolsRx = new Regex(@"\b(BasaltScratchUserRsp|BasaltSyscallStackTop|BasaltKernelRunnerRsp)\b", RegexOptions.Compiled);
 
         /// <summary>Matches prohibited milestone, prompt-phrase, or jargon tokens in non-test filenames, directories, staged binaries, and type declarations (VER-03).</summary>
-        private static readonly Regex BannedNamingTokensRx = new Regex(@"(wave|smoke|probe|oracle|off[_-]?the[_-]?shelf|third[_-]?party)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex BannedNamingTokensRx = new Regex(@"(wave|smoke|probe|oracle|stage[0-9]|proof|off[_-]?the[_-]?shelf|third[_-]?party)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        /// <summary>Matches prohibited non-kernel test, verification, benchmark, fuzz, or chaos tokens in src/Basalt.Kernel filenames and type names (KERN-01).</summary>
+        private static readonly Regex KernelPurityBannedRx = new Regex(@"(check|test|verify|bench|fuzz|chaos|qual|selftest)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         /// <summary>Matches package, class, struct, interface, or enum declarations in C# and G# source files.</summary>
         private static readonly Regex TypeOrPackageDeclRx = new Regex(@"^\s*(?:(?:public|internal|private|protected|static|shared|open|abstract|sealed|partial|unsafe|readonly|ref)\s+)*(package|class|struct|interface|enum)\s+([A-Za-z0-9_.]+)", RegexOptions.Compiled);
@@ -41,6 +44,7 @@ namespace Basalt.Verify
             CheckIommuHardwareInvariants(repoRoot, errors);
             CheckAbi03FifteenCallFreeze(repoRoot, errors);
             CheckSourceNamingConventions(repoRoot, errors);
+            CheckKernelPurity(repoRoot, errors);
             CheckTierBoundarySeparation(repoRoot, errors);
 
             if (errors.Count > 0)
@@ -48,7 +52,7 @@ namespace Basalt.Verify
                 throw new InvalidOperationException($"Engineering invariant audit failed ({errors.Count} issues):\n" + string.Join("\n", errors.Take(25)));
             }
 
-            Console.WriteLine("[VERIFY] Engineering invariant code audit ok (MEM-01, MEM-03, SMP-01, SMP-02, SCHED-01, SCHED-02, SCHED-03, SIP-02, HW-01, HW-02, ABI-03, VER-01, VER-02, VER-03, TIER-01)");
+            Console.WriteLine("[VERIFY] Engineering invariant code audit ok (MEM-01, MEM-03, SMP-01, SMP-02, SCHED-01, SCHED-02, SCHED-03, SIP-02, HW-01, HW-02, ABI-03, VER-01, VER-02, VER-03, KERN-01, TIER-01)");
         }
 
         /// <summary>Enforces VER-02 requiring host tools to live in structured modular project folders rather than loose tools/*.cs scripts.</summary>
@@ -535,6 +539,60 @@ namespace Basalt.Verify
                     {
                         string rel = Path.GetRelativePath(repoRoot, file);
                         errors.Add($"[VER-03] {rel}: prohibited milestone or jargon naming in staged binary");
+                    }
+                }
+            }
+        }
+
+        /// <summary>Enforces KERN-01 keeping src/Basalt.Kernel/ strictly Ring-0 kernel only with zero test, proof, or benchmark files or types.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="errors">Error accumulator list.</param>
+        private static void CheckKernelPurity(string repoRoot, List<string> errors)
+        {
+            string kernelDir = Path.Combine(repoRoot, "src", "Basalt.Kernel");
+            if (!Directory.Exists(kernelDir))
+            {
+                errors.Add("[KERN-01] Missing src/Basalt.Kernel directory");
+                return;
+            }
+
+            foreach (string entry in Directory.EnumerateFileSystemEntries(kernelDir, "*", SearchOption.AllDirectories))
+            {
+                string norm = entry.Replace('\\', '/');
+                if (norm.Contains("/bin/", StringComparison.Ordinal) ||
+                    norm.Contains("/obj/", StringComparison.Ordinal) ||
+                    norm.EndsWith("/bin", StringComparison.Ordinal) ||
+                    norm.EndsWith("/obj", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                string leaf = Path.GetFileName(entry);
+                if (KernelPurityBannedRx.IsMatch(leaf))
+                {
+                    string rel = Path.GetRelativePath(repoRoot, entry);
+                    errors.Add($"[KERN-01] {rel}: non-kernel test, check, or benchmark artifact is prohibited inside src/Basalt.Kernel");
+                }
+            }
+
+            foreach (string file in SourceHygieneAudit.EnumerateSourceFiles(kernelDir, includeAssembly: false))
+            {
+                string[] lines = File.ReadAllLines(file);
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string trimmed = lines[i].TrimStart();
+                    if (trimmed.Length == 0 || trimmed.StartsWith("///", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+                    Match m = TypeOrPackageDeclRx.Match(lines[i]);
+                    if (m.Success)
+                    {
+                        string ident = m.Groups[2].Value;
+                        if (KernelPurityBannedRx.IsMatch(ident))
+                        {
+                            string rel = Path.GetRelativePath(repoRoot, file);
+                            errors.Add($"[KERN-01] {rel}:{i + 1}: non-kernel type '{ident}' is prohibited inside src/Basalt.Kernel");
+                        }
                     }
                 }
             }

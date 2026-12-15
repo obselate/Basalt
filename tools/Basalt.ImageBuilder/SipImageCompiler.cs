@@ -25,6 +25,7 @@ namespace Basalt.ImageBuilder
         /// <param name="chaosOutExe">Destination PE32+ path for CHAOS.EXE.</param>
         /// <param name="abiClientOutExe">Destination PE32+ path for ABICLIENT current build verification.</param>
         /// <param name="diagnosticsOutExe">Destination PE32+ path for DIAG.EXE.</param>
+        /// <param name="kernChkOutExe">Destination PE32+ path for KERNCHK.EXE.</param>
         /// <param name="xhciOutExe">Destination PE32+ path for XHCI.EXE.</param>
         /// <param name="netOutExe">Destination PE32+ path for NET.EXE.</param>
         /// <param name="guestElfOut">Destination static ELF64 path for GUESTELF.ELF.</param>
@@ -65,6 +66,7 @@ namespace Basalt.ImageBuilder
             string chaosOutExe,
             string abiClientOutExe,
             string diagnosticsOutExe,
+            string kernChkOutExe,
             string xhciOutExe,
             string netOutExe,
             string guestElfOut,
@@ -109,6 +111,7 @@ namespace Basalt.ImageBuilder
             string chaosProj = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.ChaosInspector", "Basalt.Sip.ChaosInspector.gsproj");
             string abiClientProj = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.AbiClient", "Basalt.Sip.AbiClient.gsproj");
             string diagnosticsProj = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.Diagnostics", "Basalt.Sip.Diagnostics.gsproj");
+            string kernChkProj = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.KernelChecks", "Basalt.Sip.KernelChecks.gsproj");
             string sysQualProj = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.SystemQualification", "Basalt.Sip.SystemQualification.gsproj");
 
             BuildDotnetProject(sysRuntimeProj, repoRoot, noIncremental, runProcess);
@@ -133,6 +136,7 @@ namespace Basalt.ImageBuilder
             BuildDotnetProject(chaosProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(abiClientProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(diagnosticsProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(kernChkProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(sysQualProj, repoRoot, noIncremental, runProcess);
 
             string zeroCoreDll = Path.Combine(repoRoot, "src", "Basalt.ZeroCore", "bin", "Release", "net11.0", "Basalt.ZeroCore.dll");
@@ -211,6 +215,16 @@ namespace Basalt.ImageBuilder
                 "-x", "assembler",
                 "-c", diagnosticsAsm,
                 "-o", diagnosticsHelperObj
+            ], repoRoot);
+
+            string kernChkAsm = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.KernelChecks", "check_payloads.S");
+            string kernChkPayloadsObj = Path.Combine(objDir, "check_payloads.obj");
+            runProcess("clang", [
+                "--target=x86_64-pc-windows-msvc",
+                "-Werror",
+                "-x", "assembler",
+                "-c", kernChkAsm,
+                "-o", kernChkPayloadsObj
             ], repoRoot);
 
             string[] sdkInputs = [basaltSdkDll];
@@ -484,6 +498,24 @@ namespace Basalt.ImageBuilder
                 [diagnosticsObj, sipAbiObj, diagnosticsHelperObj],
                 "0x140000000",
                 diagnosticsOutExe,
+                runProcess);
+
+            string kernChkDll = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.KernelChecks", "bin", "Release", "net11.0", "Basalt.Sip.KernelChecks.dll");
+            string kernChkObj = Path.Combine(objDir, "Basalt.Sip.KernelChecks.obj");
+            CompileAndLinkSip(
+                repoRoot,
+                ilcPath,
+                kernChkDll,
+                sdkInputs,
+                sipHeapDll,
+                sipRuntimeDll,
+                zeroCoreDll,
+                sysRuntimeDll,
+                sysInteropDll,
+                kernChkObj,
+                [kernChkObj, sipAbiObj, kernChkPayloadsObj],
+                "0x140000000",
+                kernChkOutExe,
                 runProcess);
 
             string xhciDll = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.UsbInput", "bin", "Release", "net11.0", "Basalt.Sip.UsbInput.dll");

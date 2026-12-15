@@ -130,11 +130,11 @@ public shared class NvmeDriverProgram {
 
         if subMode == 20UL || subMode == 22UL || subMode == 23UL || subMode == 24UL {
             if subMode == 24UL {
-                let cycleId = SipAbi.ReadU64(CoordBase + 0x20UL)
+                let cycleId = SipAbi.ReadU64(CoordBase + 0x28UL)
                 RunContinuousMultiQueueDma(CoordBase, devCap, childBootEp, seed, cycleId)
                 return
             }
-            let rogueIova = SipAbi.ReadU64(CoordBase + 0x20UL)
+            let rogueIova = SipAbi.ReadU64(CoordBase + 0x28UL)
             let checkMode = if subMode == 20UL {
                 ModeIdentifyAndRw
             } else if subMode == 22UL {

@@ -146,10 +146,6 @@ namespace Basalt.Kernel.Tasks
 
                 case 5UL:
                 {
-                    if (ChannelStore.HasActiveWaiters)
-                    {
-                        return 0;
-                    }
                     TicketSpinLock* tlk = (TicketSpinLock*)Unsafe.AsPointer(ref TaskManager.TaskLock);
                     byte prevRank = IrqSpinLock.AcquireWithIrqsDisabled(tlk, LockRank.TaskTable, ref cpu->HeldLockRankMask);
                     if (caller->State >= TaskState.Frozen)
@@ -171,10 +167,6 @@ namespace Basalt.Kernel.Tasks
 
                 case 6UL:
                 {
-                    if (frame->Arg1 != 0UL && ChannelStore.HasActiveWaiters)
-                    {
-                        return 0;
-                    }
                     TicketSpinLock* tlk = (TicketSpinLock*)Unsafe.AsPointer(ref TaskManager.TaskLock);
                     byte prevRank = IrqSpinLock.AcquireWithIrqsDisabled(tlk, LockRank.TaskTable, ref cpu->HeldLockRankMask);
                     if (caller->State >= TaskState.Frozen)
@@ -182,9 +174,17 @@ namespace Basalt.Kernel.Tasks
                         IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevRank, ref cpu->HeldLockRankMask);
                         return 0;
                     }
-                    KernelStatus st = frame->Arg1 == 0UL
-                        ? ChannelStore.ReceiveTransferredHandleLocked(caller, frame->Arg0, out ulong outVal)
-                        : ChannelStore.SendLinearHandleMoveLocked(caller, frame->Arg0, frame->Arg1, 0UL, out outVal);
+                    KernelStatus st;
+                    ulong outVal;
+                    if (frame->Arg1 == 0UL)
+                    {
+                        st = ChannelStore.ReceiveTransferredHandleLocked(caller, frame->Arg0, out outVal);
+                    }
+                    else if (!ChannelStore.TryFastSendLinearHandleMoveLocked(caller, frame->Arg0, frame->Arg1, out st, out outVal))
+                    {
+                        IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevRank, ref cpu->HeldLockRankMask);
+                        return 0;
+                    }
                     IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevRank, ref cpu->HeldLockRankMask);
                     frame->ReturnStatus = (long)st;
                     frame->OutValue0 = st == KernelStatus.Ok ? outVal : 0UL;
@@ -194,9 +194,9 @@ namespace Basalt.Kernel.Tasks
 
                 case 8UL:
                 {
-                    if (cpu->CpuId == 0u ||
-                        frame->Arg0 == ThreadManager.ThreadExitMagic ||
-                        ChannelStore.HasActiveWaiters)
+                    if (frame->Arg0 == ThreadManager.ThreadExitMagic ||
+                        (cpu->CpuId == 0u && RootBootHandoff.HasPendingSystemCommand()) ||
+                        ChannelStore.HasTimedWaiters)
                     {
                         return 0;
                     }
