@@ -56,8 +56,29 @@ namespace Basalt.Kernel.Sched
         /// <summary>Bitmask wrapping circular indices inside <see cref="QueueCapacity"/>.</summary>
         private const uint QueueMask = 511u;
 
-        /// <summary>Zero-initialized static storage for all 32 per-CPU runqueues.</summary>
+        /// <summary>Zero-initialized static storage for all 64 per-CPU runqueues.</summary>
         private static AllCoreRunQueuesStorage _queues;
+
+        /// <summary>Upper bound of active logical CPU queues scanned by <see cref="RemoveThreadEverywhere"/>.</summary>
+        private static uint _activeCpuCount = MaxCpus;
+
+        /// <summary>Configures the active logical processor count bounding queue scans.</summary>
+        /// <param name="onlineCpuCount">Number of online logical processors (clamped to 1..MaxCpus).</param>
+        internal static void SetActiveCpuCount(uint onlineCpuCount)
+        {
+            if (onlineCpuCount == 0u)
+            {
+                _activeCpuCount = 1u;
+            }
+            else if (onlineCpuCount > MaxCpus)
+            {
+                _activeCpuCount = MaxCpus;
+            }
+            else
+            {
+                _activeCpuCount = onlineCpuCount;
+            }
+        }
 
         /// <summary>Returns a 64-byte-aligned pointer to the <see cref="CoreRunQueue"/> belonging to <paramref name="cpuId"/>.</summary>
         /// <param name="cpuId">Zero-based logical processor identifier.</param>
@@ -80,7 +101,8 @@ namespace Basalt.Kernel.Sched
         /// <summary>Clears every per-CPU runqueue to empty acquiring one per-core lock at a time.</summary>
         internal static void ClearAllQueues()
         {
-            for (uint c = 0; c < MaxCpus; c++)
+            uint scanLimit = _activeCpuCount > MaxCpus ? (uint)MaxCpus : _activeCpuCount;
+            for (uint c = 0; c < scanLimit; c++)
             {
                 CoreRunQueue* q = GetQueuePtr(c);
                 SpinLockToken tok = IrqSpinLock.Acquire(&q->Lock, LockRank.Scheduler);
@@ -167,8 +189,10 @@ namespace Basalt.Kernel.Sched
 
             uint victimCpu = localCpuId;
             uint bestCount = 0;
-            for (uint c = 0; c < cpuLimit; c++)
+            uint startCpu = (localCpuId + 1u) % cpuLimit;
+            for (uint step = 0; step < cpuLimit; step++)
             {
+                uint c = (startCpu + step) % cpuLimit;
                 if (c == localCpuId)
                 {
                     continue;
@@ -203,8 +227,9 @@ namespace Basalt.Kernel.Sched
                 IrqSpinLock.Release(&victimQ->Lock, vTok);
             }
 
-            for (uint c = 0; c < cpuLimit; c++)
+            for (uint step = 0; step < cpuLimit; step++)
             {
+                uint c = (startCpu + step) % cpuLimit;
                 if (c == localCpuId || c == victimCpu)
                 {
                     continue;
@@ -274,7 +299,8 @@ namespace Basalt.Kernel.Sched
             }
             int wordIdx = (int)((threadId - 1u) >> 6);
             ulong bit = 1UL << ((int)(threadId - 1u) & 63);
-            for (uint c = 0; c < MaxCpus; c++)
+            uint scanLimit = _activeCpuCount > MaxCpus ? (uint)MaxCpus : _activeCpuCount;
+            for (uint c = 0; c < scanLimit; c++)
             {
                 CoreRunQueue* q = GetQueuePtr(c);
                 SpinLockToken tok = IrqSpinLock.Acquire(&q->Lock, LockRank.Scheduler);
@@ -302,13 +328,11 @@ namespace Basalt.Kernel.Sched
             }
         }
 
-        /// <summary>Computes the next one-shot TSC timer deadline enforcing SCHED-01 tickless disarm when &lt;= 1 thread is runnable in boot mode.</summary>
+        /// <summary>Computes the next one-shot TSC timer deadline enforcing SCHED-01 tickless disarm when &lt;= 1 thread is runnable.</summary>
         /// <param name="totalRunnableOnCore">Total runnable threads on this core (running thread plus queued local contenders).</param>
         /// <param name="nowTsc">Current 64-bit TSC counter reading.</param>
-        /// <param name="quantumTscTicks">Contended preemption slice in TSC ticks for production boot mode.</param>
+        /// <param name="quantumTscTicks">Contended preemption slice in TSC ticks.</param>
         /// <param name="earliestSleepDeadlineTsc">Earliest waiting thread deadline in TSC ticks, or <see cref="NoDeadline"/> when none.</param>
-        /// <param name="verify1kHzMode">True only inside mode=verify preemption stress tests enabling 1 kHz slices.</param>
-        /// <param name="verify1kHzTscTicks">1 ms slice duration in TSC ticks used when <paramref name="verify1kHzMode"/> is true.</param>
         /// <param name="armDeadlineTsc">Receives the target absolute TSC deadline when returning true, or 0 when disarmed.</param>
         /// <returns>True when the one-shot Local APIC timer must be armed, or false when the timer must be disarmed.</returns>
         internal static bool ComputeNextTimerDeadline(
@@ -316,25 +340,12 @@ namespace Basalt.Kernel.Sched
             ulong nowTsc,
             ulong quantumTscTicks,
             ulong earliestSleepDeadlineTsc,
-            bool verify1kHzMode,
-            ulong verify1kHzTscTicks,
             out ulong armDeadlineTsc)
         {
             ulong sliceDeadline = NoDeadline;
-
-            if (verify1kHzMode)
+            if (totalRunnableOnCore > 1u && quantumTscTicks > 0)
             {
-                if (totalRunnableOnCore >= 1u && verify1kHzTscTicks > 0)
-                {
-                    sliceDeadline = nowTsc + verify1kHzTscTicks;
-                }
-            }
-            else
-            {
-                if (totalRunnableOnCore > 1u && quantumTscTicks > 0)
-                {
-                    sliceDeadline = nowTsc + quantumTscTicks;
-                }
+                sliceDeadline = nowTsc + quantumTscTicks;
             }
 
             ulong chosen = sliceDeadline < earliestSleepDeadlineTsc ? sliceDeadline : earliestSleepDeadlineTsc;

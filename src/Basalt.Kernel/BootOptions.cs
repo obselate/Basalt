@@ -2,16 +2,6 @@ using System.Runtime.InteropServices;
 
 namespace Basalt.Kernel
 {
-    /// <summary>Selects the runtime execution mode for a single Basalt EFI image.</summary>
-    internal enum BootMode : uint
-    {
-        /// <summary>Standard production kernel boot path without self-verification harness workloads.</summary>
-        Boot = 0,
-
-        /// <summary>Executes in-kernel stage verification proofs selected by <see cref="BootConfig.Stage"/>.</summary>
-        Verify = 1
-    }
-
     /// <summary>Identifies which configuration source supplied the active <see cref="BootConfig"/>.</summary>
     internal enum BootConfigSource : byte
     {
@@ -25,27 +15,30 @@ namespace Basalt.Kernel
         LoadOptions = 2
     }
 
-    /// <summary>Holds parsed runtime boot parameters controlling mode, verification stage, seed, and smoke exit.</summary>
+    /// <summary>Holds parsed runtime boot parameters selecting the root Ring-3 image, profile, seed, and auto-halt policy.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal struct BootConfig
     {
-        /// <summary>Selected kernel execution mode.</summary>
-        internal BootMode Mode;
+        /// <summary>Little-endian 8-byte ASCII image tag of the root Ring-3 PE32+ image to launch.</summary>
+        internal ulong RootImageTag;
 
-        /// <summary>Target verification stage when <see cref="Mode"/> is <see cref="BootMode.Verify"/>.</summary>
-        internal uint Stage;
-
-        /// <summary>Deterministic 64-bit PRNG seed used by verification fuzz workloads.</summary>
+        /// <summary>Deterministic 64-bit boot seed forwarded to the root Ring-3 task.</summary>
         internal ulong Seed;
 
-        /// <summary>Non-zero to exit cleanly after reaching the ready state in <see cref="BootMode.Boot"/>.</summary>
-        internal byte BootSmoke;
+        /// <summary>Numeric boot profile identifier forwarded to the root Ring-3 task.</summary>
+        internal uint Profile;
+
+        /// <summary>Non-zero when the root task should halt cleanly after bounded profile execution.</summary>
+        internal byte AutoHalt;
+
+        /// <summary>Non-zero when <see cref="AutoHalt"/> was explicitly set by a boot option token.</summary>
+        internal byte AutoHaltExplicit;
 
         /// <summary>Indicates the highest-precedence source that configured these values.</summary>
         internal BootConfigSource Source;
 
         /// <summary>Reserved alignment padding.</summary>
-        internal ushort Reserved;
+        internal byte Reserved;
     }
 
     /// <summary>Parses ASCII and UTF-16 key-value boot configuration text without heap allocations.</summary>
@@ -54,17 +47,22 @@ namespace Basalt.Kernel
         /// <summary>Default deterministic 64-bit seed used when no seed key is provided.</summary>
         internal const ulong DefaultSeed = 0xBADA550000000001UL;
 
-        /// <summary>Creates a <see cref="BootConfig"/> populated with safe production boot defaults.</summary>
+        /// <summary>Default 8-byte ASCII image tag for SUPERVISOR.EXE.</summary>
+        internal const ulong DefaultRootImageTag = 0x5349_5652_4550_5553UL;
+
+        /// <summary>Creates a <see cref="BootConfig"/> populated with production boot defaults.</summary>
         /// <returns>The default boot configuration structure.</returns>
         internal static BootConfig CreateDefault()
         {
             return new BootConfig
             {
-                Mode = BootMode.Boot,
-                Stage = 0,
+                RootImageTag = DefaultRootImageTag,
                 Seed = DefaultSeed,
-                BootSmoke = 0,
-                Source = BootConfigSource.Default
+                Profile = 0u,
+                AutoHalt = 0,
+                AutoHaltExplicit = 0,
+                Source = BootConfigSource.Default,
+                Reserved = 0
             };
         }
 
@@ -147,6 +145,47 @@ namespace Basalt.Kernel
                 scratch[outLen++] = c < 128 ? (byte)c : (byte)' ';
             }
             return ParseAscii(scratch, outLen, source, ref config);
+        }
+
+        /// <summary>Packs up to 8 uppercase ASCII stem characters from an image name into a little-endian 64-bit tag.</summary>
+        /// <param name="ptr">Pointer to the ASCII image name or stem.</param>
+        /// <param name="len">Length of the ASCII slice in bytes.</param>
+        /// <returns>Packed 64-bit image tag, or 0 if invalid.</returns>
+        internal static ulong PackImageStemTag(byte* ptr, int len)
+        {
+            if (ptr == null || len <= 0)
+            {
+                return 0UL;
+            }
+            int lastDot = -1;
+            for (int i = 0; i < len; i++)
+            {
+                if (ptr[i] == (byte)'.')
+                {
+                    lastDot = i;
+                }
+            }
+            int stemLen = lastDot > 0 ? lastDot : len;
+            if (stemLen <= 0)
+            {
+                return 0UL;
+            }
+            int copyLen = stemLen < 8 ? stemLen : 8;
+            ulong tag = 0UL;
+            for (int i = 0; i < copyLen; i++)
+            {
+                byte b = ptr[i];
+                if (b >= (byte)'a' && b <= (byte)'z')
+                {
+                    b = (byte)(b - 32);
+                }
+                if (b < 0x20 || b > 0x7E)
+                {
+                    return 0UL;
+                }
+                tag |= ((ulong)b) << (i * 8);
+            }
+            return tag;
         }
 
         /// <summary>Checks whether a character acts as a token delimiter.</summary>
@@ -270,36 +309,80 @@ namespace Basalt.Kernel
             byte* val = token + eq + 1;
             int valLen = length - eq - 1;
 
-            if (EqualsIgnoreCase(key, keyLen, "mode"))
+            if (EqualsIgnoreCase(key, keyLen, "root"))
             {
-                if (EqualsIgnoreCase(val, valLen, "boot"))
+                ulong tag = PackImageStemTag(val, valLen);
+                if (tag == 0UL)
                 {
-                    config.Mode = BootMode.Boot;
-                    return true;
+                    return false;
                 }
-                if (EqualsIgnoreCase(val, valLen, "verify"))
+                config.RootImageTag = tag;
+                if (config.AutoHaltExplicit == 0 && tag != DefaultRootImageTag)
                 {
-                    config.Mode = BootMode.Verify;
-                    return true;
+                    config.AutoHalt = 1;
                 }
-                return false;
+                return true;
             }
 
-            if (EqualsIgnoreCase(key, keyLen, "stage"))
+            if (EqualsIgnoreCase(key, keyLen, "profile"))
             {
-                if (EqualsIgnoreCase(val, valLen, "3a"))
+                if (EqualsIgnoreCase(val, valLen, "default"))
                 {
-                    config.Stage = 3;
+                    config.Profile = 0u;
                     return true;
                 }
-                if (EqualsIgnoreCase(val, valLen, "3b"))
+                if (EqualsIgnoreCase(val, valLen, "sysqual"))
                 {
-                    config.Stage = 31;
+                    config.Profile = 10u;
+                    if (config.AutoHaltExplicit == 0)
+                    {
+                        config.AutoHalt = 1;
+                    }
                     return true;
                 }
-                if (TryParseU64(val, valLen, out ulong stageVal) && stageVal <= 64UL)
+                if (EqualsIgnoreCase(val, valLen, "early-boot"))
                 {
-                    config.Stage = (uint)stageVal;
+                    config.Profile = 1u;
+                    return true;
+                }
+                if (EqualsIgnoreCase(val, valLen, "memory-caps"))
+                {
+                    config.Profile = 2u;
+                    return true;
+                }
+                if (EqualsIgnoreCase(val, valLen, "smp-preempt"))
+                {
+                    config.Profile = 3u;
+                    return true;
+                }
+                if (EqualsIgnoreCase(val, valLen, "ipc-supervisor"))
+                {
+                    config.Profile = 4u;
+                    return true;
+                }
+                if (EqualsIgnoreCase(val, valLen, "pico-isolation"))
+                {
+                    config.Profile = 5u;
+                    return true;
+                }
+                if (EqualsIgnoreCase(val, valLen, "iommu-dma"))
+                {
+                    config.Profile = 6u;
+                    return true;
+                }
+                if (EqualsIgnoreCase(val, valLen, "abi-chaos"))
+                {
+                    config.Profile = 7u;
+                    return true;
+                }
+                if (EqualsIgnoreCase(val, valLen, "all-checks"))
+                {
+                    config.Profile = 99u;
+                    return true;
+                }
+                if (TryParseU64(val, valLen, out ulong profileVal) && profileVal <= 255UL)
+                {
+                    config.Profile = (uint)profileVal;
                     return true;
                 }
                 return false;
@@ -315,11 +398,12 @@ namespace Basalt.Kernel
                 return false;
             }
 
-            if (EqualsIgnoreCase(key, keyLen, "boot_smoke"))
+            if (EqualsIgnoreCase(key, keyLen, "auto_halt"))
             {
-                if (TryParseU64(val, valLen, out ulong smokeVal))
+                if (TryParseU64(val, valLen, out ulong haltVal))
                 {
-                    config.BootSmoke = smokeVal != 0 ? (byte)1 : (byte)0;
+                    config.AutoHalt = haltVal != 0 ? (byte)1 : (byte)0;
+                    config.AutoHaltExplicit = 1;
                     return true;
                 }
                 return false;

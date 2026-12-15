@@ -10,16 +10,25 @@ namespace Basalt.Kernel
         /// <summary>Lock token held between <see cref="Begin"/> and <see cref="End"/> for atomic line output.</summary>
         private static SpinLockToken _activeToken;
 
+        /// <summary>True while <see cref="SerialCom1.SerialLock"/> is held for the current telemetry line.</summary>
+        private static bool _activeLocked;
+
         /// <summary>Acquires <see cref="SerialCom1.SerialLock"/> and starts a structured telemetry line.</summary>
         /// <param name="stage">Logical stage identifier such as boot, stage1, or stage2.</param>
         /// <param name="gate">Specific verification gate or checkpoint name.</param>
         /// <param name="status">Outcome tag, normally pass or fail.</param>
         internal static void Begin(string stage, string gate, string status)
         {
+            if (!SerialCom1.IsPresent)
+            {
+                _activeLocked = false;
+                return;
+            }
             fixed (TicketSpinLock* lk = &SerialCom1.SerialLock)
             {
                 _activeToken = IrqSpinLock.Acquire(lk, LockRank.SerialTelemetry);
             }
+            _activeLocked = true;
             SerialCom1.WriteUnlocked("@EVENT stage=");
             SerialCom1.WriteUnlocked(stage);
             SerialCom1.WriteUnlocked(" gate=");
@@ -33,6 +42,10 @@ namespace Basalt.Kernel
         /// <param name="value">Unsigned 64-bit decimal value.</param>
         internal static void FieldDec(string key, ulong value)
         {
+            if (!_activeLocked)
+            {
+                return;
+            }
             SerialCom1.WriteUnlocked(" ");
             SerialCom1.WriteUnlocked(key);
             SerialCom1.WriteUnlocked("=");
@@ -44,6 +57,10 @@ namespace Basalt.Kernel
         /// <param name="value">Unsigned 64-bit hexadecimal value.</param>
         internal static void FieldHex(string key, ulong value)
         {
+            if (!_activeLocked)
+            {
+                return;
+            }
             SerialCom1.WriteUnlocked(" ");
             SerialCom1.WriteUnlocked(key);
             SerialCom1.WriteUnlocked("=");
@@ -55,6 +72,10 @@ namespace Basalt.Kernel
         /// <param name="value">String field value without spaces.</param>
         internal static void FieldStr(string key, string value)
         {
+            if (!_activeLocked)
+            {
+                return;
+            }
             SerialCom1.WriteUnlocked(" ");
             SerialCom1.WriteUnlocked(key);
             SerialCom1.WriteUnlocked("=");
@@ -64,8 +85,13 @@ namespace Basalt.Kernel
         /// <summary>Terminates the telemetry line with CRLF and releases <see cref="SerialCom1.SerialLock"/>.</summary>
         internal static void End()
         {
+            if (!_activeLocked)
+            {
+                return;
+            }
             SerialCom1.WriteByteUnlocked((byte)'\r');
             SerialCom1.WriteByteUnlocked((byte)'\n');
+            _activeLocked = false;
             fixed (TicketSpinLock* lk = &SerialCom1.SerialLock)
             {
                 IrqSpinLock.Release(lk, _activeToken);

@@ -1,8 +1,6 @@
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Capabilities;
-using Basalt.Kernel.Ipc;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
 using Basalt.Kernel.Sync;
@@ -10,272 +8,17 @@ using Basalt.Kernel.Tasks;
 
 namespace Basalt.Kernel.Io
 {
-    /// <summary>Identifies the active hardware IOMMU translation backend.</summary>
-    internal enum IommuBackendKind : byte
-    {
-        /// <summary>No active hardware IOMMU with DMA and interrupt remapping is present.</summary>
-        None = 0,
-
-        /// <summary>Intel VT-d DMA and Interrupt Remapping hardware.</summary>
-        IntelVtd = 1,
-
-        /// <summary>AMD-Vi I/O Virtualization hardware.</summary>
-        AmdVi = 2
-    }
-
-    /// <summary>Stores hardware PCIe BAR geometry, MSI-X capability metadata, ownership, and SLPT root for one device capability.</summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct DeviceDescriptor
-    {
-        /// <summary>Non-zero while this PCIe endpoint slot is populated.</summary>
-        internal uint Active;
-
-        /// <summary>PCI segment group number.</summary>
-        internal ushort Segment;
-
-        /// <summary>Packed 16-bit PCI Bus/Device/Function requester identifier.</summary>
-        internal ushort Bdf;
-
-        /// <summary>Packed 32-bit PCI Vendor ID (low 16) and Device ID (high 16).</summary>
-        internal uint VendorDeviceId;
-
-        /// <summary>Packed 32-bit PCI Class/Subclass/ProgIf/Revision register.</summary>
-        internal uint ClassRev;
-
-        /// <summary>4 KiB physical ECAM base address of this PCIe function, or 0 for synthetic devices.</summary>
-        internal ulong EcamPhys;
-
-        /// <summary>Zero-based owning IOMMU DRHD or IVHD hardware unit index.</summary>
-        internal byte UnitIndex;
-
-        /// <summary>PCI capability offset of MSI-X, or 0 if absent.</summary>
-        internal byte MsixCapOffset;
-
-        /// <summary>PCI capability offset of legacy MSI, or 0 if absent.</summary>
-        internal byte MsiCapOffset;
-
-        /// <summary>PCI BAR index (0..5) hosting the MSI-X Table.</summary>
-        internal byte MsixTableBir;
-
-        /// <summary>PCI BAR index (0..5) hosting the MSI-X Pending Bit Array.</summary>
-        internal byte MsixPbaBir;
-
-        /// <summary>Cached PCI_COMMAND and MSI-X enable state avoiding redundant ECAM MMIO writes.</summary>
-        internal byte CachedCommandState;
-
-        /// <summary>Bitmask of PCI BARs 0..5 marked prefetchable in their PCI BAR header.</summary>
-        internal byte BarPrefetchableMask;
-
-        /// <summary>Non-zero when ACPI DMAR defines one or more RMRR regions for this endpoint.</summary>
-        internal byte HasRmrr;
-
-        /// <summary>Number of MSI-X table entries supported by this endpoint (1..2048).</summary>
-        internal ushort MsixTableCount;
-
-        /// <summary>Non-zero IOMMU hardware domain identifier (1..32, avoiding reserved domain 0 under VT-d CM=1).</summary>
-        internal ushort DomainId;
-
-        /// <summary>Cached 16-bit PCI Command register value avoiding redundant ECAM reads.</summary>
-        internal ushort CachedPciCommand;
-
-        /// <summary>Byte offset of the MSI-X Table inside <see cref="MsixTableBir"/>.</summary>
-        internal uint MsixTableOffset;
-
-        /// <summary>Byte offset of the MSI-X PBA inside <see cref="MsixPbaBir"/>.</summary>
-        internal uint MsixPbaOffset;
-
-        /// <summary>One-based task identifier holding the exclusive DeviceCap handle, or 0 if unassigned.</summary>
-        internal uint OwnerTaskId;
-
-        /// <summary>Zero-based handle slot index inside <see cref="OwnerTaskId"/>.</summary>
-        internal uint HolderSlotIndex;
-
-        /// <summary>Monotonically incremented generation counter preventing stale DeviceCap handle reuse.</summary>
-        internal uint ObjectGeneration;
-
-        /// <summary>Number of active VMO DMA bindings currently mapped in this device's SLPT.</summary>
-        internal uint BoundVmoCount;
-
-        /// <summary>Number of active MSI-X IRQ events currently bound to this device.</summary>
-        internal uint ActiveIrqCount;
-
-        /// <summary>Non-zero after a hardware IOMMU fault quarantined this device until explicitly released.</summary>
-        internal uint Quarantined;
-
-        /// <summary>One-based task identifier holding the root DeviceCap reassignment authority, or 0 if unassigned.</summary>
-        internal uint AuthorityTaskId;
-
-        /// <summary>Zero-based handle slot index of the root DeviceCap inside <see cref="AuthorityTaskId"/>.</summary>
-        internal uint AuthoritySlotIndex;
-
-        /// <summary>Monotonically incremented generation counter for root DeviceCap authority handles.</summary>
-        internal uint AuthorityGeneration;
-
-        /// <summary>Non-zero after a hardware IOMMU completion timeout permanently quarantined this device for the remainder of uptime.</summary>
-        internal uint PermanentlyQuarantined;
-
-        /// <summary>4 KiB-aligned physical address of the device SLPT root table, or 0 when zero VMOs are bound.</summary>
-        internal ulong SlptRootPhys;
-
-        /// <summary>Permanent 4 KiB-aligned SLPT root preserving 1-to-1 RMRR translations when zero user VMOs are bound, or 0.</summary>
-        internal ulong RmrrSlptRootPhys;
-
-        /// <summary>Physical base addresses of PCI Memory BARs 0..5.</summary>
-        internal fixed ulong BarBasePhys[6];
-
-        /// <summary>Page-rounded byte sizes of PCI Memory BARs 0..5 (0 for absent or I/O-port BARs).</summary>
-        internal fixed ulong BarByteSize[6];
-
-        /// <summary>Ring-3 virtual base addresses currently mapped for BARs 0..5 inside <see cref="OwnerTaskId"/>, or 0 if unmapped.</summary>
-        internal fixed ulong BarMappedVirt[6];
-
-        /// <summary>Actual Ring-3 mapped aperture byte lengths for BARs 0..5 (clamped to 256 MiB for large ReBAR VRAM windows).</summary>
-        internal fixed ulong BarMappedBytes[6];
-    }
-
-    /// <summary>Tracks one active VMO-to-IOVA hardware DMA binding inside a device's IOMMU domain.</summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct DmaBindingEntry
-    {
-        /// <summary>Non-zero while this DMA binding is live in the device SLPT.</summary>
-        internal uint Active;
-
-        /// <summary>One-based device descriptor identifier (1..32).</summary>
-        internal uint DeviceId;
-
-        /// <summary>Zero-based VMO descriptor identifier bound for DMA.</summary>
-        internal uint VmoId;
-
-        /// <summary>One-based task identifier that created this binding.</summary>
-        internal uint TaskId;
-
-        /// <summary>Number of contiguous 4 KiB VMO backing pages mapped at <see cref="IovaBase"/>.</summary>
-        internal uint PageCount;
-
-        /// <summary>Hardware DMA read/write permission mask.</summary>
-        internal DmaRights Rights;
-
-        /// <summary>Non-zero if created through an attenuated derived VMO grant handle.</summary>
-        internal byte IsDerivedGrant;
-
-        /// <summary>Explicit alignment padding.</summary>
-        internal byte Pad0;
-
-        /// <summary>Explicit alignment padding.</summary>
-        internal ushort Pad1;
-
-        /// <summary>Explicit alignment padding.</summary>
-        internal uint Pad2;
-
-        /// <summary>4 KiB-aligned I/O virtual base address mapped in the device SLPT.</summary>
-        internal ulong IovaBase;
-    }
-
-    /// <summary>Tracks one kernel-mediated PCIe MSI-X interrupt event bound to an IRTE and CPU IDT vector.</summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct IrqEventEntry
-    {
-        /// <summary>Non-zero while this IRQ event binding is active.</summary>
-        internal uint Active;
-
-        /// <summary>One-based IRQ event object identifier (1..64).</summary>
-        internal uint IrqEventId;
-
-        /// <summary>One-based owning device descriptor identifier.</summary>
-        internal uint DeviceId;
-
-        /// <summary>Zero-based PCIe MSI-X table entry index on the device.</summary>
-        internal uint MsixVectorIndex;
-
-        /// <summary>Zero-based hardware IOMMU IRTE slot index.</summary>
-        internal uint IrteIndex;
-
-        /// <summary>One-based task identifier holding this IrqEvent handle.</summary>
-        internal uint HolderTaskId;
-
-        /// <summary>Zero-based capability slot index inside <see cref="HolderTaskId"/>.</summary>
-        internal uint HolderSlotIndex;
-
-        /// <summary>Monotonically incremented generation counter preventing stale IrqEvent handle reuse.</summary>
-        internal uint ObjectGeneration;
-
-        /// <summary>Auto-reset pending interrupt flag consumed by WaitSetWait.</summary>
-        internal uint SignalPending;
-
-        /// <summary>Explicit alignment padding.</summary>
-        internal uint Pad0;
-
-        /// <summary>Cumulative hardware interrupts delivered on this IRQ event.</summary>
-        internal ulong InterruptCount;
-
-        /// <summary>Assigned CPU IDT interrupt vector in [0x40..0x7F].</summary>
-        internal byte CpuVector;
-
-        /// <summary>Explicit alignment padding.</summary>
-        internal byte Pad1;
-
-        /// <summary>Explicit alignment padding.</summary>
-        internal ushort Pad2;
-
-        /// <summary>Explicit alignment padding.</summary>
-        internal uint Pad3;
-    }
-
-    /// <summary>Static storage buffer holding up to 32 <see cref="DeviceDescriptor"/> records.</summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct DeviceTableStorage
-    {
-        /// <summary>Raw byte backing store sized for 32 device descriptors.</summary>
-        internal fixed byte Bytes[32 * 384];
-    }
-
-    /// <summary>Static storage buffer holding up to 128 <see cref="DmaBindingEntry"/> records.</summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct DmaBindingStorage
-    {
-        /// <summary>Raw byte backing store sized for 128 DMA binding entries.</summary>
-        internal fixed byte Bytes[128 * 64];
-    }
-
-    /// <summary>Static storage buffer holding up to 64 <see cref="IrqEventEntry"/> records.</summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct IrqEventStorage
-    {
-        /// <summary>Raw byte backing store sized for 64 IRQ event entries.</summary>
-        internal fixed byte Bytes[64 * 64];
-    }
-
-    /// <summary>Static storage tracking up to 1024 permanent boot IOMMU hardware table physical frame addresses.</summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct PermanentIommuFrameStorage
-    {
-        /// <summary>4 KiB-aligned physical frame addresses owned permanently by boot IOMMU hardware tables.</summary>
-        internal fixed ulong Frames[1024];
-    }
-
-    /// <summary>Implements dual-target IOMMU domain tables, Second-Level Page Tables, Calls 12..14, IRQ events, and HW-01 synchronous teardown.</summary>
-    internal static unsafe class IommuDomainStore
+    /// <summary>Implements dual-target IOMMU device registry, capability leases, Calls 12..13 DMA and BAR mapping, and HW-01 synchronous teardown.</summary>
+    internal static unsafe partial class IommuDomainStore
     {
         /// <summary>Maximum PCIe endpoint devices tracked in static kernel storage.</summary>
-        internal const int MaxDevices = 32;
+        internal const int MaxDevices = 64;
 
         /// <summary>Maximum concurrent VMO-to-IOVA DMA bindings across all devices.</summary>
         internal const int MaxDmaBindings = 128;
 
-        /// <summary>Maximum concurrent kernel-mediated MSI-X IRQ event bindings.</summary>
-        internal const int MaxIrqEvents = 64;
-
-        /// <summary>Maximum permanent boot IOMMU hardware table 4 KiB frames tracked for KernelAudit.</summary>
-        internal const int MaxPermanentHwFrames = 1024;
-
-        /// <summary>Maximum 4 KiB pages permitted per DMAR RMRR region when constructing 1-to-1 SLPT mappings (256 MiB).</summary>
-        private const ulong MaxRmrrPagesPerRegion = 65536UL;
-
         /// <summary>Maximum Ring-3 BAR aperture window mapped per Call 13 invocation (256 MiB).</summary>
         internal const ulong MaxMappedBarBytes = 256UL * 1024UL * 1024UL;
-
-        /// <summary>First CPU IDT interrupt vector reserved for remapped PCIe MSI-X device events (0x40..0x7F).</summary>
-        internal const byte VectorDeviceIrqBase = 0x40;
 
         /// <summary>Active hardware IOMMU backend kind (<see cref="IommuBackendKind.None"/> when absent).</summary>
         internal static IommuBackendKind BackendKind;
@@ -286,10 +29,10 @@ namespace Basalt.Kernel.Io
         /// <summary>True when hardware IOMMU page walks snoop CPU caches without requiring CLFLUSH.</summary>
         internal static bool IsPageWalkCoherent;
 
-        /// <summary>Number of Second-Level Page Table levels (3 for 39-bit AGAW, 4 for 48-bit AGAW).</summary>
+        /// <summary>Number of Second-Level Page Table levels (3 for 39-bit AGAW, 4 for 48-bit AGAW, 5 for 57-bit AGAW).</summary>
         internal static int SlptLevels;
 
-        /// <summary>VT-d Context Entry AW field code (1 for 39-bit 3-level, 2 for 48-bit 4-level).</summary>
+        /// <summary>VT-d Context Entry AW field code (1 for 39-bit 3-level, 2 for 48-bit 4-level, 3 for 57-bit 5-level).</summary>
         internal static byte AgawCode;
 
         /// <summary>Exclusive maximum IOVA supported by the active IOMMU domain width.</summary>
@@ -297,15 +40,6 @@ namespace Basalt.Kernel.Io
 
         /// <summary>Count of discovered PCIe endpoints stored in <see cref="_devices"/>.</summary>
         internal static uint DeviceCount;
-
-        /// <summary>Count of permanent boot IOMMU 4 KiB hardware frames recorded in <see cref="_permanentFrames"/>.</summary>
-        internal static uint PermanentHwFrameCount;
-
-        /// <summary>Count of unconfirmed 4 KiB frames quarantined in <see cref="_quarantinedBitmap"/> after invalidation timeouts.</summary>
-        internal static ulong QuarantinedHwFrameCount;
-
-        /// <summary>Exact total count of 4 KiB frames currently allocated to permanent IOMMU tables, quarantined frames, and active SLPTs.</summary>
-        internal static ulong AllocatedFrameCount;
 
         /// <summary>Static table of PCIe device descriptors.</summary>
         private static DeviceTableStorage _devices;
@@ -316,23 +50,8 @@ namespace Basalt.Kernel.Io
         /// <summary>Roving start index accelerating sequential selective DMA unbind scans.</summary>
         private static int _nextUnbindHint;
 
-        /// <summary>Static table of active MSI-X IRQ event bindings.</summary>
-        private static IrqEventStorage _irqEvents;
-
-        /// <summary>Static list of permanent boot IOMMU hardware table frames for 1-to-1 KernelAudit uniqueness verification.</summary>
-        private static PermanentIommuFrameStorage _permanentFrames;
-
-        /// <summary>Full-RAM 2 MiB bitmap tracking every unconfirmed 4 KiB physical frame quarantined after hardware IOMMU timeout.</summary>
-        private static FrameBitmap2MiB _quarantinedBitmap;
-
-        /// <summary>Lowest dirty word index set in <see cref="_quarantinedBitmap"/> when <see cref="QuarantinedHwFrameCount"/> is non-zero.</summary>
-        private static int _quarantinedMinWord;
-
-        /// <summary>Highest dirty word index set in <see cref="_quarantinedBitmap"/> when <see cref="QuarantinedHwFrameCount"/> is non-zero.</summary>
-        private static int _quarantinedMaxWord;
-
         /// <summary>Returns a pointer to the <see cref="DeviceDescriptor"/> for one-based <paramref name="deviceId"/>.</summary>
-        /// <param name="deviceId">One-based device identifier (1..32).</param>
+        /// <param name="deviceId">One-based device identifier (1..64).</param>
         /// <returns>Pointer to the descriptor, or null if out of range.</returns>
         internal static DeviceDescriptor* GetDevicePtr(uint deviceId)
         {
@@ -357,147 +76,6 @@ namespace Basalt.Kernel.Io
             }
         }
 
-        /// <summary>Returns a pointer to the <see cref="IrqEventEntry"/> for one-based <paramref name="irqEventId"/>.</summary>
-        /// <param name="irqEventId">One-based IRQ event identifier (1..64).</param>
-        /// <returns>Pointer to the IRQ event entry, or null if out of range.</returns>
-        internal static IrqEventEntry* GetIrqEventPtr(uint irqEventId)
-        {
-            if (irqEventId == 0 || irqEventId > MaxIrqEvents)
-            {
-                return null;
-            }
-            fixed (IrqEventStorage* s = &_irqEvents)
-            {
-                return ((IrqEventEntry*)s->Bytes) + (irqEventId - 1u);
-            }
-        }
-
-        /// <summary>Returns the physical address of permanent boot IOMMU hardware frame <paramref name="index"/>.</summary>
-        /// <param name="index">Zero-based index below <see cref="PermanentHwFrameCount"/>.</param>
-        /// <returns>4 KiB physical frame address, or 0 if out of range.</returns>
-        internal static ulong GetPermanentHwFramePhys(uint index)
-        {
-            if (index >= PermanentHwFrameCount)
-            {
-                return 0;
-            }
-            fixed (PermanentIommuFrameStorage* s = &_permanentFrames)
-            {
-                return s->Frames[index];
-            }
-        }
-
-        /// <summary>Reports whether <paramref name="framePhys"/> is currently quarantined against allocator reuse.</summary>
-        /// <param name="framePhys">4 KiB-aligned physical frame address.</param>
-        /// <returns>True when the frame bit is set in <see cref="_quarantinedBitmap"/>.</returns>
-        internal static bool IsFrameQuarantined(ulong framePhys)
-        {
-            if (framePhys == 0 || (framePhys & (PhysicalAllocator.Page4K - 1UL)) != 0 || QuarantinedHwFrameCount == 0)
-            {
-                return false;
-            }
-            ulong frame = framePhys >> 12;
-            if (frame < (PhysicalAllocator.MinUsablePhys >> 12) || frame >= PhysicalAllocator.MaxManagedFrames)
-            {
-                return false;
-            }
-            int wordIdx = (int)(frame >> 6);
-            ulong bit = 1UL << (int)(frame & 63UL);
-            fixed (FrameBitmap2MiB* q = &_quarantinedBitmap)
-            {
-                return (q->Words[wordIdx] & bit) != 0UL;
-            }
-        }
-
-        /// <summary>Walks every quarantined 4 KiB physical frame in <see cref="_quarantinedBitmap"/> and marks it unique in <see cref="Audit.KernelAudit"/>.</summary>
-        /// <param name="seenWords">Audit uniqueness bitmap words.</param>
-        /// <param name="freeWords">Physical allocator free bitmap words.</param>
-        /// <param name="usedWords">Active word count in the bitmaps.</param>
-        /// <param name="violations">Violation counter incremented on duplicate, free-bit, or invalid frame collisions.</param>
-        /// <returns>Exact count of quarantined 4 KiB frames visited.</returns>
-        internal static ulong WalkQuarantinedUniqueFrames(
-            ulong* seenWords,
-            ulong* freeWords,
-            int usedWords,
-            ref ulong violations)
-        {
-            if (QuarantinedHwFrameCount == 0 || _quarantinedMinWord > _quarantinedMaxWord)
-            {
-                return 0UL;
-            }
-            ulong count = 0UL;
-            fixed (FrameBitmap2MiB* q = &_quarantinedBitmap)
-            {
-                for (int w = _quarantinedMinWord; w <= _quarantinedMaxWord; w++)
-                {
-                    ulong word = q->Words[w];
-                    while (word != 0UL)
-                    {
-                        int bit = KernelPlatform.TrailingZeroCount64(word);
-                        ulong phys = (((ulong)w << 6) + (ulong)bit) << 12;
-                        MarkSlptFrameUnique(phys, seenWords, freeWords, usedWords, ref violations);
-                        count++;
-                        word &= word - 1UL;
-                    }
-                }
-            }
-            return count;
-        }
-
-        /// <summary>Records an unconfirmed 4 KiB physical frame withheld from physical allocator reuse after an IOMMU timeout.</summary>
-        /// <param name="framePhys">4 KiB-aligned physical frame address.</param>
-        internal static void QuarantineUnconfirmedFrame(ulong framePhys)
-        {
-            QuarantineFrameInternal(framePhys, alreadyCountedInAllocated: false);
-        }
-
-        /// <summary>Records an unconfirmed 4 KiB physical frame in <see cref="_quarantinedBitmap"/> without returning it to <see cref="PhysicalAllocator"/>.</summary>
-        /// <param name="framePhys">4 KiB-aligned physical frame address.</param>
-        /// <param name="alreadyCountedInAllocated">True when the frame is already accounted in <see cref="AllocatedFrameCount"/> (such as an SLPT frame).</param>
-        private static void QuarantineFrameInternal(ulong framePhys, bool alreadyCountedInAllocated)
-        {
-            if (framePhys == 0 || (framePhys & (PhysicalAllocator.Page4K - 1UL)) != 0)
-            {
-                return;
-            }
-            ulong frame = framePhys >> 12;
-            if (frame < (PhysicalAllocator.MinUsablePhys >> 12) || frame >= PhysicalAllocator.MaxManagedFrames)
-            {
-                return;
-            }
-            int wordIdx = (int)(frame >> 6);
-            ulong bit = 1UL << (int)(frame & 63UL);
-            fixed (FrameBitmap2MiB* q = &_quarantinedBitmap)
-            {
-                if ((q->Words[wordIdx] & bit) != 0UL)
-                {
-                    return;
-                }
-                q->Words[wordIdx] |= bit;
-            }
-            if (QuarantinedHwFrameCount == 0)
-            {
-                _quarantinedMinWord = wordIdx;
-                _quarantinedMaxWord = wordIdx;
-            }
-            else
-            {
-                if (wordIdx < _quarantinedMinWord)
-                {
-                    _quarantinedMinWord = wordIdx;
-                }
-                if (wordIdx > _quarantinedMaxWord)
-                {
-                    _quarantinedMaxWord = wordIdx;
-                }
-            }
-            QuarantinedHwFrameCount++;
-            if (!alreadyCountedInAllocated)
-            {
-                AllocatedFrameCount++;
-            }
-        }
-
         /// <summary>Resets all devices, bindings, IRQ events, and IOMMU hardware state for boot or host test initialization.</summary>
         internal static void ResetAllForTests()
         {
@@ -508,8 +86,6 @@ namespace Basalt.Kernel.Io
             AgawCode = 2;
             MaxIovaAddress = 1UL << 48;
             DeviceCount = 0;
-            PermanentHwFrameCount = 0;
-            AllocatedFrameCount = 0;
 
             fixed (DeviceTableStorage* d = &_devices)
             {
@@ -532,38 +108,8 @@ namespace Basalt.Kernel.Io
                     b->Bytes[i] = 0;
                 }
             }
-            fixed (IrqEventStorage* q = &_irqEvents)
-            {
-                for (int i = 0; i < sizeof(IrqEventStorage); i++)
-                {
-                    q->Bytes[i] = 0;
-                }
-            }
-            for (uint id = 1u; id <= MaxIrqEvents; id++)
-            {
-                IrqEventEntry* ev = GetIrqEventPtr(id);
-                ev->ObjectGeneration = 1u;
-            }
-            fixed (PermanentIommuFrameStorage* p = &_permanentFrames)
-            {
-                for (int i = 0; i < MaxPermanentHwFrames; i++)
-                {
-                    p->Frames[i] = 0;
-                }
-            }
-            if (QuarantinedHwFrameCount > 0)
-            {
-                fixed (FrameBitmap2MiB* q = &_quarantinedBitmap)
-                {
-                    for (int w = _quarantinedMinWord; w <= _quarantinedMaxWord; w++)
-                    {
-                        q->Words[w] = 0;
-                    }
-                }
-            }
-            QuarantinedHwFrameCount = 0;
-            _quarantinedMinWord = 0;
-            _quarantinedMaxWord = 0;
+            ResetIrqEventTable();
+            ResetPageTableLedgers();
             _nextUnbindHint = 0;
         }
 
@@ -652,230 +198,12 @@ namespace Basalt.Kernel.Io
             }
         }
 
-        /// <summary>Records one permanent 4 KiB physical frame owned by boot IOMMU Root, Context, IRTA, or QI hardware tables.</summary>
-        /// <param name="framePhys">4 KiB-aligned physical frame address allocated from <see cref="PhysicalAllocator"/>.</param>
-        internal static void RegisterPermanentHardwareFrame(ulong framePhys)
-        {
-            if (framePhys == 0 || PermanentHwFrameCount >= MaxPermanentHwFrames)
-            {
-                return;
-            }
-            fixed (PermanentIommuFrameStorage* p = &_permanentFrames)
-            {
-                p->Frames[PermanentHwFrameCount++] = framePhys;
-            }
-            AllocatedFrameCount++;
-        }
-
-        /// <summary>Builds a permanent 1-to-1 VT-d or AMD-Vi SLPT hierarchy covering all firmware unity regions applicable to <paramref name="dev"/>.</summary>
-        /// <param name="dev">Discovered device descriptor with <see cref="DeviceDescriptor.HasRmrr"/> set.</param>
-        /// <param name="backendKind">Hardware IOMMU backend kind determining page-table entry bit layout.</param>
-        /// <param name="slptLevels">Number of SLPT page-table levels (3 or 4).</param>
-        /// <param name="coherent">True when hardware IOMMU page walks snoop CPU caches.</param>
-        /// <param name="outRootPhys">Receives the permanent 4 KiB SLPT root physical address on success.</param>
-        /// <returns>True when every unity region for <paramref name="dev"/> was mapped 1-to-1 cleanly.</returns>
-        internal static bool TryBuildPermanentRmrrSlpt(DeviceDescriptor* dev, IommuBackendKind backendKind, int slptLevels, bool coherent, out ulong outRootPhys)
-        {
-            outRootPhys = 0UL;
-            if (dev == null || dev->Active == 0 || dev->HasRmrr == 0)
-            {
-                return false;
-            }
-            if (dev->RmrrSlptRootPhys != 0UL)
-            {
-                outRootPhys = dev->RmrrSlptRootPhys;
-                return true;
-            }
-            if (PermanentHwFrameCount >= MaxPermanentHwFrames)
-            {
-                return false;
-            }
-
-            ulong rootPhys = PhysicalAllocator.AllocZeroFrame4K();
-            if (rootPhys == 0UL)
-            {
-                return false;
-            }
-            RegisterPermanentHardwareFrame(rootPhys);
-
-            int levels = slptLevels == 3 ? 3 : 4;
-            for (uint r = 0; r < AcpiIommu.RmrrRegionCount; r++)
-            {
-                DmarRmrrRegion* region = AcpiIommu.GetRmrrRegion(r);
-                if (!AcpiIommu.DoesRmrrApplyToBdf(region, dev->Segment, dev->Bdf))
-                {
-                    continue;
-                }
-                ulong startPage = region->BasePhys & ~0xFFFUL;
-                ulong endPage = region->LimitPhys & ~0xFFFUL;
-                if (endPage < startPage)
-                {
-                    continue;
-                }
-                ulong pageCount = ((endPage - startPage) >> 12) + 1UL;
-                if (pageCount > MaxRmrrPagesPerRegion)
-                {
-                    return false;
-                }
-                for (ulong p = 0; p < pageCount; p++)
-                {
-                    ulong phys = startPage + (p << 12);
-                    if (!MapPermanentRmrrPage4K(rootPhys, backendKind, levels, coherent, phys))
-                    {
-                        return false;
-                    }
-                }
-            }
-
-            dev->RmrrSlptRootPhys = rootPhys;
-            outRootPhys = rootPhys;
-            return true;
-        }
-
-        /// <summary>Maps one 4 KiB 1-to-1 VT-d RMRR or AMD-Vi IVMD leaf inside a permanent SLPT tree tracked in <see cref="_permanentFrames"/>.</summary>
-        /// <param name="rootPhys">Permanent SLPT root physical address.</param>
-        /// <param name="backendKind">Hardware IOMMU backend kind determining page-table entry bit layout.</param>
-        /// <param name="slptLevels">Number of SLPT levels (3 or 4).</param>
-        /// <param name="coherent">True when IOMMU page walks snoop CPU caches.</param>
-        /// <param name="phys">4 KiB-aligned physical address mapped at identical IOVA.</param>
-        /// <returns>True when the 1-to-1 leaf entry was installed.</returns>
-        private static bool MapPermanentRmrrPage4K(ulong rootPhys, IommuBackendKind backendKind, int slptLevels, bool coherent, ulong phys)
-        {
-            ulong curTablePhys = rootPhys;
-            for (int level = slptLevels; level > 1; level--)
-            {
-                int shift = 12 + ((level - 1) * 9);
-                int idx = (int)((phys >> shift) & 0x1FFUL);
-                ulong* table = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
-                ulong entry = table[idx];
-                bool present = backendKind == IommuBackendKind.AmdVi ? ((entry & 1UL) != 0UL) : ((entry & 3UL) != 0UL);
-                if (!present)
-                {
-                    if (PermanentHwFrameCount >= MaxPermanentHwFrames)
-                    {
-                        return false;
-                    }
-                    ulong childPhys = PhysicalAllocator.AllocZeroFrame4K();
-                    if (childPhys == 0UL)
-                    {
-                        return false;
-                    }
-                    RegisterPermanentHardwareFrame(childPhys);
-                    int nextLevel = level - 1;
-                    ulong dirBits = backendKind == IommuBackendKind.AmdVi
-                        ? (1UL | ((ulong)(nextLevel & 7) << 9) | (1UL << 61) | (1UL << 62))
-                        : 0x3UL;
-                    table[idx] = (childPhys & PageTables.AddrMask) | dirBits;
-                    KernelPlatform.FlushCacheLineIfNeeded((ulong)(table + idx), coherent);
-                    curTablePhys = childPhys;
-                }
-                else
-                {
-                    curTablePhys = entry & PageTables.AddrMask;
-                }
-            }
-
-            int leafIdx = (int)((phys >> 12) & 0x1FFUL);
-            ulong* leafTable = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
-            ulong leafBits = backendKind == IommuBackendKind.AmdVi
-                ? (1UL | (1UL << 61) | (1UL << 62))
-                : 0x3UL;
-            leafTable[leafIdx] = (phys & PageTables.AddrMask) | leafBits;
-            KernelPlatform.FlushCacheLineIfNeeded((ulong)(leafTable + leafIdx), coherent);
-            return true;
-        }
-
-        /// <summary>Looks up a non-quarantined RMRR device's permanent fallback SLPT root for seamless hardware context continuity.</summary>
-        /// <param name="segment">PCI segment group number.</param>
-        /// <param name="bdf">16-bit PCI Bus/Device/Function requester identifier.</param>
-        /// <param name="domainId">Receives the device's hardware IOMMU domain identifier.</param>
-        /// <param name="rmrrRootPhys">Receives the permanent 4 KiB RMRR SLPT root physical address.</param>
-        /// <returns>True when the endpoint should revert to its permanent RMRR SLPT rather than not-present.</returns>
-        internal static bool TryGetDeviceRmrrFallback(ushort segment, ushort bdf, out ushort domainId, out ulong rmrrRootPhys)
-        {
-            domainId = 0;
-            rmrrRootPhys = 0UL;
-            uint devId = FindDeviceByBdf(segment, bdf);
-            if (devId == 0)
-            {
-                return false;
-            }
-            DeviceDescriptor* dev = GetDevicePtr(devId);
-            if (dev == null ||
-                dev->Active == 0 ||
-                dev->HasRmrr == 0 ||
-                dev->RmrrSlptRootPhys == 0UL ||
-                dev->Quarantined != 0 ||
-                dev->PermanentlyQuarantined != 0)
-            {
-                return false;
-            }
-            domainId = dev->DomainId;
-            rmrrRootPhys = dev->RmrrSlptRootPhys;
-            return true;
-        }
-
-        /// <summary>Seeds 1-to-1 RMRR page translations inside a freshly allocated active device SLPT root.</summary>
-        /// <param name="dev">Target RMRR device descriptor.</param>
-        /// <param name="slptRootPhys">Freshly allocated active SLPT root physical address.</param>
-        /// <returns>True when every applicable RMRR page was mapped.</returns>
-        private static bool SeedActiveSlptRmrrMappings(DeviceDescriptor* dev, ulong slptRootPhys)
-        {
-            for (uint r = 0; r < AcpiIommu.RmrrRegionCount; r++)
-            {
-                DmarRmrrRegion* region = AcpiIommu.GetRmrrRegion(r);
-                if (!AcpiIommu.DoesRmrrApplyToBdf(region, dev->Segment, dev->Bdf))
-                {
-                    continue;
-                }
-                ulong startPage = region->BasePhys & ~0xFFFUL;
-                ulong endPage = region->LimitPhys & ~0xFFFUL;
-                if (endPage < startPage)
-                {
-                    continue;
-                }
-                ulong pageCount = ((endPage - startPage) >> 12) + 1UL;
-                if (pageCount > MaxRmrrPagesPerRegion)
-                {
-                    return false;
-                }
-                for (ulong p = 0; p < pageCount; p++)
-                {
-                    ulong phys = startPage + (p << 12);
-                    if (!MapSlpt4K(slptRootPhys, phys, phys, DmaRights.ReadWrite))
-                    {
-                        return false;
-                    }
-                }
-            }
-            return true;
-        }
-
-        /// <summary>Resolves the hardware SLPT root physical address for a VT-d unit from a 4-level software SLPT root.</summary>
-        /// <param name="fourLevelRootPhys">4 KiB physical address of the 4-level software SLPT PML4 root.</param>
-        /// <param name="unitAgaw">Target unit AW encoding (1 for 3-level 39-bit PDPT root, 2 for 4-level 48-bit PML4 root).</param>
-        /// <returns>4 KiB physical root address matching <paramref name="unitAgaw"/>, or 0 if unmapped.</returns>
-        internal static ulong ResolveVtdUnitSlptRoot(ulong fourLevelRootPhys, byte unitAgaw)
-        {
-            if (fourLevelRootPhys == 0UL)
-            {
-                return 0UL;
-            }
-            ulong alignedRoot = fourLevelRootPhys & PageTables.AddrMask;
-            if (unitAgaw == 1)
-            {
-                ulong pml4e0 = *(ulong*)KernelPlatform.PhysToVirt(alignedRoot);
-                return (pml4e0 & 1UL) != 0UL ? (pml4e0 & PageTables.AddrMask) : 0UL;
-            }
-            return alignedRoot;
-        }
-
         /// <summary>Activates the IOMMU capability layer with verified DMA and interrupt remapping parameters.</summary>
         /// <param name="kind">Active hardware backend kind (Intel VT-d or AMD-Vi).</param>
-        /// <param name="slptLevels">Number of SLPT page-table levels (3 for 39-bit, 4 for 48-bit).</param>
-        /// <param name="agawCode">VT-d Context Entry AW code (1 or 2).</param>
+        /// <param name="slptLevels">Number of SLPT page-table levels (3 for 39-bit, 4 for 48-bit, 5 for 57-bit).</param>
+        /// <param name="agawCode">VT-d Context Entry AW code (1, 2, or 3).</param>
         /// <param name="coherent">True when hardware IOMMU page walks snoop CPU caches.</param>
-        /// <param name="maxIovaOverride">Optional exclusive maximum IOVA ceiling when heterogeneous units mix 3-level and 4-level widths, or 0 for default.</param>
+        /// <param name="maxIovaOverride">Optional exclusive maximum IOVA ceiling when heterogeneous units mix widths, or 0 for default.</param>
         internal static void ActivateHardware(IommuBackendKind kind, int slptLevels, byte agawCode, bool coherent, ulong maxIovaOverride = 0UL)
         {
             BackendKind = (kind == IommuBackendKind.IntelVtd || kind == IommuBackendKind.AmdVi)
@@ -883,7 +211,7 @@ namespace Basalt.Kernel.Io
                 : IommuBackendKind.None;
             IsHardwareActive = BackendKind != IommuBackendKind.None;
             IsPageWalkCoherent = coherent;
-            SlptLevels = slptLevels == 3 ? 3 : 4;
+            SlptLevels = slptLevels == 3 ? 3 : (slptLevels == 5 ? 5 : 4);
             AgawCode = agawCode;
             MaxIovaAddress = maxIovaOverride != 0UL
                 ? maxIovaOverride
@@ -892,7 +220,7 @@ namespace Basalt.Kernel.Io
 
         /// <summary>Registers a discovered PCIe endpoint descriptor and returns its one-based device identifier.</summary>
         /// <param name="desc">Populated endpoint descriptor.</param>
-        /// <returns>One-based device identifier (1..32), or 0 if the device table is full.</returns>
+        /// <returns>One-based device identifier (1..64), or 0 if the device table is full.</returns>
         internal static uint RegisterDiscoveredDevice(in DeviceDescriptor desc)
         {
             for (uint id = 1u; id <= MaxDevices; id++)
@@ -1259,15 +587,6 @@ namespace Basalt.Kernel.Io
             return dev != null && dev->Active != 0 ? dev->ObjectGeneration : 0u;
         }
 
-        /// <summary>Returns the current object generation counter for <paramref name="irqEventId"/> while holding TaskLock.</summary>
-        /// <param name="irqEventId">One-based IRQ event identifier.</param>
-        /// <returns>Current generation counter, or 0 if invalid.</returns>
-        internal static uint GetIrqEventGenerationLocked(uint irqEventId)
-        {
-            IrqEventEntry* ev = GetIrqEventPtr(irqEventId);
-            return ev != null && ev->Active != 0 ? ev->ObjectGeneration : 0u;
-        }
-
         /// <summary>Maps a VMO into a PCIe device's hardware IOMMU Second-Level Page Table at <paramref name="iova"/> (Call 12).</summary>
         /// <param name="caller">Task invoking IommuBindVmo.</param>
         /// <param name="deviceCapHandle">Exclusive DeviceCap handle with Map rights.</param>
@@ -1369,11 +688,23 @@ namespace Basalt.Kernel.Io
             }
 
             uint unbindPages = match->PageCount;
+            ulong* unlinkedSlpt = stackalloc ulong[16];
+            uint unlinkedSlptCount = 0u;
             if (dev->SlptRootPhys != 0)
             {
                 for (uint p = 0; p < unbindPages; p++)
                 {
                     UnmapSlpt4K(dev->SlptRootPhys, iova + ((ulong)p * PageTables.Page4K));
+                }
+                if (dev->SlptFrameCount > 64u)
+                {
+                    unlinkedSlptCount = UnlinkEmptySlptLeafTablesInRange(
+                        dev->SlptRootPhys,
+                        iova,
+                        unbindPages,
+                        &dev->SlptFrameCount,
+                        unlinkedSlpt,
+                        16u);
                 }
             }
             match->Active = 0;
@@ -1387,6 +718,10 @@ namespace Basalt.Kernel.Io
 
             if (!synced)
             {
+                for (uint f = 0; f < unlinkedSlptCount; f++)
+                {
+                    QuarantineFrameInternal(unlinkedSlpt[f], alreadyCountedInAllocated: true);
+                }
                 VmoStore.MarkUnconfirmedDmaLocked(vmoId);
                 SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: false, disableIntx: true);
                 SyncDeviceMsixStateLocked(dev, enable: false);
@@ -1394,10 +729,15 @@ namespace Basalt.Kernel.Io
                 {
                     QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
                     dev->SlptRootPhys = 0;
+                    dev->SlptFrameCount = 0;
                 }
                 dev->Quarantined = 1u;
                 dev->PermanentlyQuarantined = 1u;
                 return KernelStatus.HardwareError;
+            }
+            for (uint f = 0; f < unlinkedSlptCount; f++)
+            {
+                FreeSlptFrame(unlinkedSlpt[f]);
             }
             return KernelStatus.Ok;
         }
@@ -1459,6 +799,15 @@ namespace Basalt.Kernel.Io
             }
 
             ulong reqEnd = iova + vmo->ByteSize;
+            const ulong X86MsiWindowStart = 0xFEE0_0000UL;
+            const ulong X86MsiWindowEnd = 0xFEF0_0000UL;
+            const ulong AmdHtMsiWindowStart = 0x00FD_0000_0000UL;
+            const ulong AmdHtMsiWindowEnd = 0x0100_0000_0000UL;
+            if ((iova < X86MsiWindowEnd && reqEnd > X86MsiWindowStart) ||
+                (iova < AmdHtMsiWindowEnd && reqEnd > AmdHtMsiWindowStart))
+            {
+                return KernelStatus.InvalidArgument;
+            }
             if (dev->HasRmrr != 0 && AcpiIommu.DoesIovaOverlapRmrr(dev->Segment, dev->Bdf, iova, reqEnd))
             {
                 return KernelStatus.Busy;
@@ -1513,6 +862,7 @@ namespace Basalt.Kernel.Io
                     return KernelStatus.OutOfMemory;
                 }
                 dev->SlptRootPhys = rootPhys;
+                dev->SlptFrameCount = 0u;
                 createdRoot = true;
             }
 
@@ -1520,7 +870,7 @@ namespace Basalt.Kernel.Io
             {
                 ulong framePhys = VmoStore.GetBackingFramePhys(vmo, p);
                 ulong pageIova = iova + ((ulong)p * PageTables.Page4K);
-                if (!MapSlpt4K(dev->SlptRootPhys, pageIova, framePhys, rights))
+                if (!MapSlpt4K(dev->SlptRootPhys, pageIova, framePhys, rights, &dev->SlptFrameCount))
                 {
                     for (uint k = 0; k < p; k++)
                     {
@@ -1530,6 +880,7 @@ namespace Basalt.Kernel.Io
                     {
                         DestroySlptTree(dev->SlptRootPhys, SlptLevels);
                         dev->SlptRootPhys = 0;
+                        dev->SlptFrameCount = 0u;
                     }
                     return KernelStatus.OutOfMemory;
                 }
@@ -1566,6 +917,7 @@ namespace Basalt.Kernel.Io
                 {
                     QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
                     dev->SlptRootPhys = 0;
+                    dev->SlptFrameCount = 0u;
                 }
                 dev->Quarantined = 1u;
                 dev->PermanentlyQuarantined = 1u;
@@ -1685,8 +1037,8 @@ namespace Basalt.Kernel.Io
                     continue;
                 }
                 bool mappedPage = useWriteCombining
-                    ? PageTables.MapUserWc4K(caller->Pml4Physical, targetVaddr + off, barPhys + off, writable: true, flushLocalTlb: false)
-                    : PageTables.MapUserMmio4K(caller->Pml4Physical, targetVaddr + off, barPhys + off, flushLocalTlb: false);
+                    ? PageTables.MapUserWc4K(caller->Pml4Physical, targetVaddr + off, barPhys + off, writable: true, flushLocalTlb: false, mutationEpoch: &caller->Pml4MutationEpoch, userTableFrameCount: &caller->UserTableFrameCount)
+                    : PageTables.MapUserMmio4K(caller->Pml4Physical, targetVaddr + off, barPhys + off, writable: true, flushLocalTlb: false, mutationEpoch: &caller->Pml4MutationEpoch, userTableFrameCount: &caller->UserTableFrameCount);
                 if (!mappedPage)
                 {
                     for (uint k = 0; k < p; k++)
@@ -1694,7 +1046,7 @@ namespace Basalt.Kernel.Io
                         ulong kOff = (ulong)k * PageTables.Page4K;
                         if (!PciConfig.DoesPageOverlapMsix(in *dev, barIndex, kOff))
                         {
-                            PageTables.UnmapUser4K(caller->Pml4Physical, targetVaddr + kOff);
+                            PageTables.UnmapUser4K(caller->Pml4Physical, targetVaddr + kOff, flushLocalTlb: true, mutationEpoch: &caller->Pml4MutationEpoch);
                         }
                     }
                     return KernelStatus.OutOfMemory;
@@ -1706,240 +1058,6 @@ namespace Basalt.Kernel.Io
             dev->BarMappedBytes[barIndex] = mapBytes;
             outMappedVaddr = targetVaddr;
             return KernelStatus.Ok;
-        }
-
-        /// <summary>Allocates an IOMMU IRTE slot, programs the kernel-mediated MSI-X table entry, and returns an IrqEvent handle (Call 14).</summary>
-        /// <param name="caller">Task invoking IrqBindEvent.</param>
-        /// <param name="deviceCapHandle">Exclusive DeviceCap handle with Manage rights.</param>
-        /// <param name="vectorIndex">Zero-based PCIe MSI-X vector index.</param>
-        /// <param name="outIrqHandle">Receives the packed 64-bit IrqEvent capability handle on success.</param>
-        /// <returns><see cref="KernelStatus.Ok"/> on success, <see cref="KernelStatus.IommuRequired"/> when no IOMMU is active, or another error code.</returns>
-        internal static KernelStatus BindIrqEvent(
-            TaskControlBlock* caller,
-            ulong deviceCapHandle,
-            uint vectorIndex,
-            out ulong outIrqHandle)
-        {
-            outIrqHandle = 0;
-            if (!IsHardwareActive)
-            {
-                return KernelStatus.IommuRequired;
-            }
-            if (caller == null)
-            {
-                return KernelStatus.InvalidArgument;
-            }
-
-            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
-            fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
-            {
-                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
-                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
-                KernelStatus status = BindIrqEventLocked(caller, deviceCapHandle, vectorIndex, out outIrqHandle);
-                IrqSpinLock.Release(vlk, vTok);
-                IrqSpinLock.Release(tlk, tTok);
-                return status;
-            }
-        }
-
-        /// <summary>Allocates an IRTE and programs MSI-X while holding TaskLock and VmoLock.</summary>
-        /// <param name="caller">Calling task.</param>
-        /// <param name="deviceCapHandle">Device capability handle.</param>
-        /// <param name="vectorIndex">Zero-based MSI-X vector index.</param>
-        /// <param name="outIrqHandle">Receives the IrqEvent capability handle.</param>
-        /// <returns><see cref="KernelStatus.Ok"/> or an error code.</returns>
-        private static KernelStatus BindIrqEventLocked(
-            TaskControlBlock* caller,
-            ulong deviceCapHandle,
-            uint vectorIndex,
-            out ulong outIrqHandle)
-        {
-            outIrqHandle = 0;
-            KernelStatus devSt = ResolveActiveDeviceOwnerLocked(caller, deviceCapHandle, RightsMask.Manage, out CapabilitySlot* devSlot, out DeviceDescriptor* dev);
-            if (devSt != KernelStatus.Ok)
-            {
-                return devSt;
-            }
-            bool useLegacyMsi = dev->MsixCapOffset == 0 && dev->MsiCapOffset >= 0x40 && vectorIndex == 0u && dev->EcamPhys != 0;
-            ulong msixEntryPhys = 0;
-            if (useLegacyMsi)
-            {
-                msixEntryPhys = dev->EcamPhys | ((ulong)dev->MsiCapOffset << 48) | 1UL;
-            }
-            else
-            {
-                if (dev->MsixCapOffset == 0 || vectorIndex >= dev->MsixTableCount || dev->MsixTableBir >= 6)
-                {
-                    return KernelStatus.InvalidArgument;
-                }
-                ulong tableBarPhys = dev->BarBasePhys[dev->MsixTableBir];
-                ulong tableBarSize = dev->BarByteSize[dev->MsixTableBir];
-                ulong entryOffset = (ulong)dev->MsixTableOffset + ((ulong)vectorIndex * 16UL);
-                if (tableBarPhys == 0 || entryOffset + 16UL > tableBarSize)
-                {
-                    return KernelStatus.InvalidArgument;
-                }
-                msixEntryPhys = tableBarPhys + entryOffset;
-            }
-
-            uint freeIrqId = 0;
-            uint remainingDevIrqs = dev->ActiveIrqCount;
-            for (uint id = 1u; id <= MaxIrqEvents; id++)
-            {
-                if (freeIrqId != 0u && remainingDevIrqs == 0u)
-                {
-                    break;
-                }
-                IrqEventEntry* existing = GetIrqEventPtr(id);
-                if (existing->Active != 0)
-                {
-                    if (existing->DeviceId == devSlot->ObjectId)
-                    {
-                        if (existing->MsixVectorIndex == vectorIndex)
-                        {
-                            return KernelStatus.Busy;
-                        }
-                        if (remainingDevIrqs > 0u)
-                        {
-                            remainingDevIrqs--;
-                        }
-                    }
-                }
-                else if (freeIrqId == 0)
-                {
-                    freeIrqId = id;
-                }
-            }
-            if (freeIrqId == 0)
-            {
-                return KernelStatus.OutOfMemory;
-            }
-
-            IrqEventEntry* ev = GetIrqEventPtr(freeIrqId);
-            uint nextGen = ev->ObjectGeneration + 1u;
-            if (nextGen == 0u)
-            {
-                nextGen = 1u;
-            }
-            if (!TaskManager.TryInsertHandleWithTargetGenLocked(
-                caller,
-                ObjectKind.IrqEvent,
-                RightsMask.AllIrqEvent,
-                freeIrqId,
-                nextGen,
-                0,
-                incrementThreadRef: false,
-                out outIrqHandle,
-                out uint slotIdx))
-            {
-                return KernelStatus.OutOfMemory;
-            }
-
-            uint irteIdx = freeIrqId - 1u;
-            byte cpuVec = (byte)(VectorDeviceIrqBase + irteIdx);
-            ev->Active = 1u;
-            ev->IrqEventId = freeIrqId;
-            ev->DeviceId = devSlot->ObjectId;
-            ev->MsixVectorIndex = vectorIndex;
-            ev->IrteIndex = irteIdx;
-            ev->HolderTaskId = caller->TaskId;
-            ev->HolderSlotIndex = slotIdx;
-            ev->ObjectGeneration = nextGen;
-            ev->SignalPending = 0;
-            ev->InterruptCount = 0;
-            ev->CpuVector = cpuVec;
-
-            if (!useLegacyMsi && (dev->CachedCommandState & 0x30) != 0x30)
-            {
-                PciConfig.ArmMsixFunctionMasked(dev->EcamPhys, dev->MsixCapOffset, dev->MsiCapOffset);
-                dev->CachedCommandState = (byte)(dev->CachedCommandState & 0xCF);
-            }
-
-            if (!KernelPlatform.IommuProgramIrteAndMsix(dev->UnitIndex, irteIdx, dev->Bdf, cpuVec, msixEntryPhys, enable: true))
-            {
-                SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: false, disableIntx: true);
-                if (!useLegacyMsi)
-                {
-                    SyncDeviceMsixStateLocked(dev, enable: false);
-                }
-                TaskManager.ClearSlotForLinearMoveLocked(caller, slotIdx);
-                ev->Active = 0;
-                ev->DeviceId = 0;
-                ev->HolderTaskId = 0;
-                ev->HolderSlotIndex = 0;
-                dev->Quarantined = 1u;
-                dev->PermanentlyQuarantined = 1u;
-                outIrqHandle = 0;
-                return KernelStatus.HardwareError;
-            }
-            dev->ActiveIrqCount++;
-            if (!useLegacyMsi)
-            {
-                SyncDeviceMsixStateLocked(dev, enable: true);
-            }
-            return KernelStatus.Ok;
-        }
-
-        /// <summary>Signals an active <see cref="IrqEventEntry"/> from a hardware MSI-X interrupt vector and wakes blocked waiters.</summary>
-        /// <param name="irqEventId">One-based IRQ event identifier decoded from IDT vector.</param>
-        /// <param name="nowTsc">Current monotonic TSC value.</param>
-        internal static void SignalIrqEventFromIsr(uint irqEventId, ulong nowTsc)
-        {
-            if (irqEventId == 0 || irqEventId > MaxIrqEvents)
-            {
-                return;
-            }
-            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
-            {
-                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
-                IrqEventEntry* ev = GetIrqEventPtr(irqEventId);
-                if (ev != null && ev->Active != 0)
-                {
-                    ev->SignalPending = 1u;
-                    ev->InterruptCount++;
-                    ChannelStore.WakeSatisfiedWaitersLocked(nowTsc);
-                }
-                IrqSpinLock.Release(tlk, tTok);
-            }
-        }
-
-        /// <summary>Checks whether <paramref name="irqEventId"/> is active and matches <paramref name="targetGen"/> while holding TaskLock.</summary>
-        /// <param name="irqEventId">One-based IRQ event identifier.</param>
-        /// <param name="targetGen">Captured object generation counter.</param>
-        /// <returns>True when the IRQ event is live and valid for WaitSetWait.</returns>
-        internal static bool IsIrqEventActiveLocked(uint irqEventId, uint targetGen)
-        {
-            IrqEventEntry* ev = GetIrqEventPtr(irqEventId);
-            return ev != null && ev->Active != 0 && (targetGen == 0u || ev->ObjectGeneration == targetGen);
-        }
-
-        /// <summary>Reports whether <paramref name="irqEventId"/> currently has a pending interrupt signal while holding TaskLock.</summary>
-        /// <param name="irqEventId">One-based IRQ event identifier.</param>
-        /// <returns>True when <see cref="IrqEventEntry.SignalPending"/> is non-zero.</returns>
-        internal static bool IsIrqSignaledLocked(uint irqEventId)
-        {
-            IrqEventEntry* ev = GetIrqEventPtr(irqEventId);
-            return ev != null && ev->Active != 0 && ev->SignalPending != 0;
-        }
-
-        /// <summary>Clears the auto-reset signal flag on <paramref name="irqEventId"/> when consumed by WaitSetWait.</summary>
-        /// <param name="irqEventId">One-based IRQ event identifier.</param>
-        internal static void ConsumeIrqSignalLocked(uint irqEventId)
-        {
-            IrqEventEntry* ev = GetIrqEventPtr(irqEventId);
-            if (ev != null && ev->Active != 0)
-            {
-                ev->SignalPending = 0;
-            }
-        }
-
-        /// <summary>Reads the total hardware interrupts observed on <paramref name="irqEventId"/> for telemetry.</summary>
-        /// <param name="irqEventId">One-based IRQ event identifier.</param>
-        /// <returns>Cumulative interrupt count.</returns>
-        internal static ulong GetIrqInterruptCount(uint irqEventId)
-        {
-            IrqEventEntry* ev = GetIrqEventPtr(irqEventId);
-            return ev != null ? ev->InterruptCount : 0UL;
         }
 
         /// <summary>Checks whether a root or derived DeviceCap can be linearly transferred via HandleTransfer (must have zero active BAR/DMA/IRQ bindings).</summary>
@@ -2029,7 +1147,7 @@ namespace Basalt.Kernel.Io
         /// <returns>True when every touched hardware IOMMU unit confirmed invalidation, or false if any timeout occurred.</returns>
         internal static bool UnbindVmoDmaLocked(uint vmoId, bool derivedOnly)
         {
-            uint touchedDeviceMask = 0;
+            ulong touchedDeviceMask = 0UL;
             for (int i = 0; i < MaxDmaBindings; i++)
             {
                 DmaBindingEntry* b = GetBindingPtr(i);
@@ -2053,13 +1171,13 @@ namespace Basalt.Kernel.Io
                     {
                         dev->BoundVmoCount--;
                     }
-                    touchedDeviceMask |= 1u << (int)(b->DeviceId - 1u);
+                    touchedDeviceMask |= 1UL << (int)(b->DeviceId - 1u);
                 }
                 b->Active = 0;
                 VmoStore.OnDmaUnboundLocked(vmoId);
             }
 
-            if (touchedDeviceMask == 0)
+            if (touchedDeviceMask == 0UL)
             {
                 return true;
             }
@@ -2067,7 +1185,7 @@ namespace Basalt.Kernel.Io
             bool allConfirmed = true;
             for (uint id = 1u; id <= MaxDevices; id++)
             {
-                if ((touchedDeviceMask & (1u << (int)(id - 1u))) == 0)
+                if ((touchedDeviceMask & (1UL << (int)(id - 1u))) == 0UL)
                 {
                     continue;
                 }
@@ -2092,6 +1210,7 @@ namespace Basalt.Kernel.Io
                             QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
                         }
                         dev->SlptRootPhys = 0;
+                        dev->SlptFrameCount = 0;
                     }
                 }
                 else
@@ -2216,21 +1335,6 @@ namespace Basalt.Kernel.Io
             }
         }
 
-        /// <summary>Handles explicit CapRevoke or handle-slot closure for an IrqEvent handle while holding TaskLock.</summary>
-        /// <param name="irqEventId">One-based IRQ event identifier.</param>
-        /// <param name="expectedGen">Expected IRQ event object generation.</param>
-        /// <param name="nowTsc">Current monotonic TSC value for waking any cancelled waiters.</param>
-        /// <returns>True when IEC invalidation completed cleanly, or false on hardware timeout.</returns>
-        internal static bool OnIrqEventClosedLocked(uint irqEventId, uint expectedGen, ulong nowTsc)
-        {
-            IrqEventEntry* ev = GetIrqEventPtr(irqEventId);
-            if (ev == null || ev->Active == 0 || (expectedGen != 0u && ev->ObjectGeneration != expectedGen))
-            {
-                return true;
-            }
-            return DisableIrqEventLocked(ev);
-        }
-
         /// <summary>Quarantines a faulting PCIe endpoint by BDF and returns its owning task ID and generation while holding TaskLock and VmoLock.</summary>
         /// <param name="segment">PCI segment group.</param>
         /// <param name="bdf">16-bit faulting PCI Bus/Device/Function requester identifier.</param>
@@ -2248,7 +1352,7 @@ namespace Basalt.Kernel.Io
                 return false;
             }
             DeviceDescriptor* dev = GetDevicePtr(devId);
-            if (dev == null || dev->Active == 0 || dev->OwnerTaskId == 0 || dev->SlptRootPhys == 0)
+            if (dev == null || dev->Active == 0 || dev->OwnerTaskId == 0)
             {
                 return false;
             }
@@ -2277,6 +1381,7 @@ namespace Basalt.Kernel.Io
                 {
                     QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
                     dev->SlptRootPhys = 0;
+                    dev->SlptFrameCount = 0;
                 }
             }
             return true;
@@ -2336,6 +1441,7 @@ namespace Basalt.Kernel.Io
                         QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
                     }
                     dev->SlptRootPhys = 0;
+                    dev->SlptFrameCount = 0;
                 }
             }
             return revokedBindings;
@@ -2418,6 +1524,7 @@ namespace Basalt.Kernel.Io
                     QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
                 }
                 dev->SlptRootPhys = 0;
+                dev->SlptFrameCount = 0;
             }
 
             bool unmappedAnyBar = false;
@@ -2435,7 +1542,7 @@ namespace Basalt.Kernel.Io
                             ulong off = (ulong)p * PageTables.Page4K;
                             if (!PciConfig.DoesPageOverlapMsix(in *dev, (uint)b, off))
                             {
-                                PageTables.UnmapUser4K(owner->Pml4Physical, mappedVirt + off);
+                                PageTables.UnmapUser4K(owner->Pml4Physical, mappedVirt + off, flushLocalTlb: true, mutationEpoch: &owner->Pml4MutationEpoch);
                                 unmappedAnyBar = true;
                             }
                         }
@@ -2487,9 +1594,19 @@ namespace Basalt.Kernel.Io
                     nextGen = 1u;
                 }
                 dev->ObjectGeneration = nextGen;
+                uint wasQuarantined = dev->Quarantined;
                 dev->OwnerTaskId = 0;
                 dev->HolderSlotIndex = 0;
                 dev->Quarantined = dev->PermanentlyQuarantined;
+                if (IsHardwareActive && wasQuarantined != 0 && dev->Quarantined == 0 && dev->HasRmrr != 0 && dev->RmrrSlptRootPhys != 0)
+                {
+                    if (!KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, 0UL, AgawCode, present: false))
+                    {
+                        dev->Quarantined = 1u;
+                        dev->PermanentlyQuarantined = 1u;
+                        allSynced = false;
+                    }
+                }
             }
 
             if (releaseAuthority)
@@ -2504,272 +1621,6 @@ namespace Basalt.Kernel.Io
                 dev->AuthoritySlotIndex = 0;
             }
             return allSynced;
-        }
-
-        /// <summary>Masks the hardware MSI-X entry, clears the IRTE, flushes IEC, and deactivates <paramref name="ev"/>.</summary>
-        /// <param name="ev">Active IRQ event descriptor to disable.</param>
-        /// <returns>True when hardware IEC invalidation confirmed cleanly.</returns>
-        private static bool DisableIrqEventLocked(IrqEventEntry* ev)
-        {
-            bool synced = true;
-            DeviceDescriptor* dev = GetDevicePtr(ev->DeviceId);
-            if (dev != null && dev->Active != 0 && IsHardwareActive)
-            {
-                ulong msixEntryPhys = 0UL;
-                if (dev->MsixCapOffset == 0 && dev->MsiCapOffset >= 0x40 && ev->MsixVectorIndex == 0u && dev->EcamPhys != 0)
-                {
-                    msixEntryPhys = dev->EcamPhys | ((ulong)dev->MsiCapOffset << 48) | 1UL;
-                }
-                else if (dev->MsixCapOffset != 0 && dev->MsixTableBir < 6)
-                {
-                    ulong tableBarPhys = dev->BarBasePhys[dev->MsixTableBir];
-                    msixEntryPhys = tableBarPhys != 0
-                        ? (tableBarPhys + dev->MsixTableOffset + ((ulong)ev->MsixVectorIndex * 16UL))
-                        : 0UL;
-                }
-                if (msixEntryPhys != 0UL || dev->MsixCapOffset != 0)
-                {
-                    synced = KernelPlatform.IommuProgramIrteAndMsix(dev->UnitIndex, ev->IrteIndex, dev->Bdf, ev->CpuVector, msixEntryPhys, enable: false);
-                }
-                if (!synced)
-                {
-                    dev->Quarantined = 1u;
-                    dev->PermanentlyQuarantined = 1u;
-                }
-            }
-
-            if (dev != null && dev->ActiveIrqCount > 0)
-            {
-                dev->ActiveIrqCount--;
-            }
-
-            uint nextGen = ev->ObjectGeneration + 1u;
-            if (nextGen == 0u)
-            {
-                nextGen = 1u;
-            }
-            ev->Active = 0;
-            ev->DeviceId = 0;
-            ev->HolderTaskId = 0;
-            ev->HolderSlotIndex = 0;
-            ev->SignalPending = 0;
-            ev->ObjectGeneration = nextGen;
-            return synced;
-        }
-
-        /// <summary>Allocates one zeroed 4 KiB SLPT frame and increments <see cref="AllocatedFrameCount"/>.</summary>
-        /// <returns>4 KiB physical frame address, or 0 on allocation failure.</returns>
-        private static ulong AllocSlptFrame()
-        {
-            ulong phys = PhysicalAllocator.AllocZeroFrame4K();
-            if (phys != 0)
-            {
-                AllocatedFrameCount++;
-            }
-            return phys;
-        }
-
-        /// <summary>Frees one 4 KiB SLPT frame and decrements <see cref="AllocatedFrameCount"/>.</summary>
-        /// <param name="phys">4 KiB physical frame address.</param>
-        private static void FreeSlptFrame(ulong phys)
-        {
-            if (phys != 0)
-            {
-                PhysicalAllocator.FreeFrame4K(phys);
-                if (AllocatedFrameCount > 0)
-                {
-                    AllocatedFrameCount--;
-                }
-            }
-        }
-
-        /// <summary>Maps one 4 KiB physical page at <paramref name="iova"/> inside a VT-d or AMD-Vi Second-Level Page Table.</summary>
-        /// <param name="rootPhys">Physical address of the SLPT root table.</param>
-        /// <param name="iova">4 KiB-aligned I/O virtual address.</param>
-        /// <param name="framePhys">4 KiB-aligned physical backing frame address.</param>
-        /// <param name="rights">Requested DMA read/write permissions.</param>
-        /// <returns>True when the leaf entry was written successfully.</returns>
-        internal static bool MapSlpt4K(ulong rootPhys, ulong iova, ulong framePhys, DmaRights rights)
-        {
-            ulong curTablePhys = rootPhys;
-            for (int level = SlptLevels; level > 1; level--)
-            {
-                int shift = 12 + ((level - 1) * 9);
-                int idx = (int)((iova >> shift) & 0x1FFUL);
-                ulong* table = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
-                ulong entry = table[idx];
-                if (!IsSlptEntryPresent(entry))
-                {
-                    ulong childPhys = AllocSlptFrame();
-                    if (childPhys == 0)
-                    {
-                        return false;
-                    }
-                    table[idx] = FormatSlptDirEntry(childPhys, level - 1);
-                    KernelPlatform.FlushCacheLineIfNeeded((ulong)(table + idx), IsPageWalkCoherent);
-                    curTablePhys = childPhys;
-                }
-                else
-                {
-                    curTablePhys = entry & PageTables.AddrMask;
-                }
-            }
-
-            int leafIdx = (int)((iova >> 12) & 0x1FFUL);
-            ulong* leafTable = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
-            leafTable[leafIdx] = FormatSlptLeafEntry(framePhys, rights);
-            KernelPlatform.FlushCacheLineIfNeeded((ulong)(leafTable + leafIdx), IsPageWalkCoherent);
-            return true;
-        }
-
-        /// <summary>Clears one 4 KiB leaf entry at <paramref name="iova"/> inside a device Second-Level Page Table.</summary>
-        /// <param name="rootPhys">Physical address of the SLPT root table.</param>
-        /// <param name="iova">4 KiB-aligned I/O virtual address to unmap.</param>
-        /// <returns>True if a present leaf entry was cleared.</returns>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static bool UnmapSlpt4K(ulong rootPhys, ulong iova)
-        {
-            ulong curTablePhys = rootPhys;
-            for (int level = SlptLevels; level > 1; level--)
-            {
-                int shift = 12 + ((level - 1) * 9);
-                int idx = (int)((iova >> shift) & 0x1FFUL);
-                ulong* table = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
-                ulong entry = table[idx];
-                if (!IsSlptEntryPresent(entry))
-                {
-                    return false;
-                }
-                curTablePhys = entry & PageTables.AddrMask;
-            }
-
-            int leafIdx = (int)((iova >> 12) & 0x1FFUL);
-            ulong* leafTable = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
-            if (!IsSlptEntryPresent(leafTable[leafIdx]))
-            {
-                return false;
-            }
-            leafTable[leafIdx] = 0UL;
-            KernelPlatform.FlushCacheLineIfNeeded((ulong)(leafTable + leafIdx), IsPageWalkCoherent);
-            return true;
-        }
-
-        /// <summary>Looks up a raw 64-bit SLPT leaf entry for <paramref name="iova"/> inside <paramref name="rootPhys"/>.</summary>
-        /// <param name="rootPhys">Physical address of the SLPT root table.</param>
-        /// <param name="iova">4 KiB-aligned I/O virtual address.</param>
-        /// <param name="leafEntry">Receives the raw 64-bit leaf entry when present.</param>
-        /// <returns>True when a present leaf entry exists at <paramref name="iova"/>.</returns>
-        internal static bool TryLookupSlptLeaf(ulong rootPhys, ulong iova, out ulong leafEntry)
-        {
-            leafEntry = 0;
-            if (rootPhys == 0)
-            {
-                return false;
-            }
-            ulong curTablePhys = rootPhys;
-            for (int level = SlptLevels; level > 1; level--)
-            {
-                int shift = 12 + ((level - 1) * 9);
-                int idx = (int)((iova >> shift) & 0x1FFUL);
-                ulong* table = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
-                ulong entry = table[idx];
-                if (!IsSlptEntryPresent(entry))
-                {
-                    return false;
-                }
-                curTablePhys = entry & PageTables.AddrMask;
-            }
-            int leafIdx = (int)((iova >> 12) & 0x1FFUL);
-            ulong* leafTable = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
-            ulong leaf = leafTable[leafIdx];
-            if (!IsSlptEntryPresent(leaf))
-            {
-                return false;
-            }
-            leafEntry = leaf;
-            return true;
-        }
-
-        /// <summary>Recursively frees every 4 KiB table frame in a device SLPT hierarchy after synchronous IOTLB flush.</summary>
-        /// <param name="tablePhys">Physical address of the current SLPT table.</param>
-        /// <param name="level">Current table level (3 or 4 at root, 1 at leaf PT).</param>
-        private static void DestroySlptTree(ulong tablePhys, int level)
-        {
-            if (tablePhys == 0)
-            {
-                return;
-            }
-            if (level > 1)
-            {
-                ulong* table = (ulong*)KernelPlatform.PhysToVirt(tablePhys);
-                for (int i = 0; i < 512; i++)
-                {
-                    ulong entry = table[i];
-                    if (IsSlptEntryPresent(entry))
-                    {
-                        DestroySlptTree(entry & PageTables.AddrMask, level - 1);
-                    }
-                }
-            }
-            FreeSlptFrame(tablePhys);
-        }
-
-        /// <summary>Recursively quarantines every 4 KiB table frame in an SLPT hierarchy whose hardware invalidation timed out.</summary>
-        /// <param name="tablePhys">Physical address of the current SLPT table.</param>
-        /// <param name="level">Current table level (3 or 4 at root, 1 at leaf PT).</param>
-        private static void QuarantineSlptTree(ulong tablePhys, int level)
-        {
-            if (tablePhys == 0)
-            {
-                return;
-            }
-            if (level > 1)
-            {
-                ulong* table = (ulong*)KernelPlatform.PhysToVirt(tablePhys);
-                for (int i = 0; i < 512; i++)
-                {
-                    ulong entry = table[i];
-                    if (IsSlptEntryPresent(entry))
-                    {
-                        QuarantineSlptTree(entry & PageTables.AddrMask, level - 1);
-                    }
-                }
-            }
-            QuarantineFrameInternal(tablePhys, alreadyCountedInAllocated: true);
-        }
-
-        /// <summary>Recursively walks an active device SLPT tree, marking every table frame unique in <see cref="Audit.KernelAudit"/>.</summary>
-        /// <param name="tablePhys">Physical address of the current SLPT table.</param>
-        /// <param name="level">Current level (3 or 4 at root, 1 at leaf PT).</param>
-        /// <param name="seenWords">Audit uniqueness bitmap words.</param>
-        /// <param name="freeWords">Physical allocator free bitmap words.</param>
-        /// <param name="usedWords">Active word count in the bitmaps.</param>
-        /// <param name="violations">Violation counter incremented on duplicate or invalid frames.</param>
-        /// <returns>Exact count of 4 KiB SLPT frames visited.</returns>
-        internal static ulong WalkSlptUniqueFrames(
-            ulong tablePhys,
-            int level,
-            ulong* seenWords,
-            ulong* freeWords,
-            int usedWords,
-            ref ulong violations)
-        {
-            MarkSlptFrameUnique(tablePhys, seenWords, freeWords, usedWords, ref violations);
-            ulong count = 1;
-            if (level <= 1)
-            {
-                return count;
-            }
-            ulong* table = (ulong*)KernelPlatform.PhysToVirt(tablePhys);
-            for (int i = 0; i < 512; i++)
-            {
-                ulong entry = table[i];
-                if (IsSlptEntryPresent(entry))
-                {
-                    count += WalkSlptUniqueFrames(entry & PageTables.AddrMask, level - 1, seenWords, freeWords, usedWords, ref violations);
-                }
-            }
-            return count;
         }
 
         /// <summary>Audits device handles, IRQ event handles, DMA bindings, and SLPT leaf mappings while holding TaskLock, VmoLock, and AllocLock.</summary>
@@ -2908,104 +1759,6 @@ namespace Basalt.Kernel.Io
             return dev->OwnerTaskId == taskId &&
                 dev->HolderSlotIndex == slotIndex &&
                 dev->ObjectGeneration == targetGen;
-        }
-
-        /// <summary>Verifies that an IrqEvent handle slot is back-referenced by an active IRQ event descriptor.</summary>
-        /// <param name="irqEventId">One-based IRQ event identifier.</param>
-        /// <param name="taskId">Expected holding task identifier.</param>
-        /// <param name="slotIndex">Expected handle slot index.</param>
-        /// <param name="targetGen">Expected IRQ event object generation.</param>
-        /// <returns>True when the IRQ event descriptor matches the slot exactly.</returns>
-        internal static bool IsIrqEventHeldByLocked(uint irqEventId, uint taskId, uint slotIndex, uint targetGen)
-        {
-            IrqEventEntry* ev = GetIrqEventPtr(irqEventId);
-            return ev != null &&
-                ev->Active != 0 &&
-                ev->HolderTaskId == taskId &&
-                ev->HolderSlotIndex == slotIndex &&
-                ev->ObjectGeneration == targetGen;
-        }
-
-        /// <summary>Checks whether a 64-bit VT-d or AMD-Vi SLPT entry is present.</summary>
-        /// <param name="entry">Raw 64-bit SLPT entry.</param>
-        /// <returns>True when present according to the active <see cref="BackendKind"/>.</returns>
-        private static bool IsSlptEntryPresent(ulong entry)
-        {
-            return BackendKind == IommuBackendKind.AmdVi ? ((entry & 1UL) != 0) : ((entry & 3UL) != 0);
-        }
-
-        /// <summary>Formats a non-leaf SLPT directory entry for Intel VT-d or AMD-Vi with zero illegal reserved bits.</summary>
-        /// <param name="childPhys">4 KiB-aligned physical address of the child SLPT table.</param>
-        /// <param name="nextLevel">Child level number (3, 2, or 1) used by AMD-Vi NextLevel bits [11:9].</param>
-        /// <returns>Encoded 64-bit SLPT directory entry.</returns>
-        private static ulong FormatSlptDirEntry(ulong childPhys, int nextLevel)
-        {
-            ulong addr = childPhys & PageTables.AddrMask;
-            if (BackendKind == IommuBackendKind.AmdVi)
-            {
-                return addr | 1UL | ((ulong)(nextLevel & 7) << 9) | (1UL << 61) | (1UL << 62);
-            }
-            return addr | 0x3UL;
-        }
-
-        /// <summary>Formats a 4 KiB leaf SLPT entry for Intel VT-d (R=bit0, W=bit1) or AMD-Vi (PR=bit0, IR=bit61, IW=bit62).</summary>
-        /// <param name="framePhys">4 KiB-aligned physical backing frame address.</param>
-        /// <param name="rights">Requested hardware DMA read/write permissions.</param>
-        /// <returns>Encoded 64-bit SLPT leaf entry.</returns>
-        private static ulong FormatSlptLeafEntry(ulong framePhys, DmaRights rights)
-        {
-            ulong addr = framePhys & PageTables.AddrMask;
-            if (BackendKind == IommuBackendKind.AmdVi)
-            {
-                ulong bits = 1UL;
-                if ((rights & DmaRights.Read) != 0) bits |= 1UL << 61;
-                if ((rights & DmaRights.Write) != 0) bits |= 1UL << 62;
-                return addr | bits;
-            }
-
-            ulong vtdBits = 0UL;
-            if ((rights & DmaRights.Read) != 0) vtdBits |= 1UL << 0;
-            if ((rights & DmaRights.Write) != 0) vtdBits |= 1UL << 1;
-            return addr | vtdBits;
-        }
-
-        /// <summary>Marks one 4 KiB SLPT physical frame in the audit uniqueness bitmap.</summary>
-        /// <param name="phys">4 KiB physical frame address.</param>
-        /// <param name="seenWords">Audit seen bitmap words.</param>
-        /// <param name="freeWords">Free bitmap words.</param>
-        /// <param name="usedWords">Active word count.</param>
-        /// <param name="violations">Violation counter incremented on collision or invalid frame.</param>
-        private static void MarkSlptFrameUnique(
-            ulong phys,
-            ulong* seenWords,
-            ulong* freeWords,
-            int usedWords,
-            ref ulong violations)
-        {
-            if (phys == 0 || (phys & (PhysicalAllocator.Page4K - 1UL)) != 0)
-            {
-                violations++;
-                return;
-            }
-            ulong frame = phys >> 12;
-            if (frame < (PhysicalAllocator.MinUsablePhys >> 12) || frame >= PhysicalAllocator.MaxManagedFrames)
-            {
-                violations++;
-                return;
-            }
-            int wordIdx = (int)(frame >> 6);
-            if (wordIdx >= usedWords)
-            {
-                violations++;
-                return;
-            }
-            ulong bit = 1UL << (int)(frame & 63UL);
-            if ((freeWords[wordIdx] & bit) != 0 || (seenWords[wordIdx] & bit) != 0)
-            {
-                violations++;
-                return;
-            }
-            seenWords[wordIdx] |= bit;
         }
     }
 }

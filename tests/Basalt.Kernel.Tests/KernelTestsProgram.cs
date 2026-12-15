@@ -75,9 +75,10 @@ namespace Basalt.Kernel.Tests
                 TestWave3APlatformScalingAndGopVmo();
                 TestKernelScalingAndZeroHitchWaiterFastPath();
                 TestBareMetalHardwareAcpiAndUnityMappingContinuity();
+                KernelHardeningRegressionTests.Run(ResetKernelWorld);
 
                 sw.Stop();
-                Console.WriteLine($"[HOST-TEST] All 19 suites passed (fuzz_ops={fuzzOps}, model_steps={AbiModelOracleTests.ModelCheckerSteps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, iommu_syncs={KernelPlatform.IommuContextSyncCount}, elapsed={sw.ElapsedMilliseconds}ms)");
+                Console.WriteLine($"[HOST-TEST] All 20 suites passed (fuzz_ops={fuzzOps}, model_steps={AbiModelOracleTests.ModelCheckerSteps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, iommu_syncs={KernelPlatform.IommuContextSyncCount}, elapsed={sw.ElapsedMilliseconds}ms)");
                 return 0;
             }
             catch (Exception ex)
@@ -130,45 +131,46 @@ namespace Basalt.Kernel.Tests
         private static void TestBootOptionsParser()
         {
             BootConfig cfg = BootOptions.CreateDefault();
-            Assert(cfg.Mode == BootMode.Boot && cfg.Stage == 0 && cfg.Seed == BootOptions.DefaultSeed && cfg.BootSmoke == 0, "Unexpected BootConfig defaults");
+            Assert(cfg.RootImageTag == BootOptions.DefaultRootImageTag && cfg.Profile == 0 && cfg.Seed == BootOptions.DefaultSeed && cfg.AutoHalt == 0, "Unexpected BootConfig defaults");
 
-            byte[] ascii = Encoding.ASCII.GetBytes("# comment line\nmode=verify stage=2 seed=0x1234ABCD boot_smoke=1 unknown=foo\n");
+            byte[] ascii = Encoding.ASCII.GetBytes("# comment line\nroot=KERNCHK profile=memory-caps seed=0x1234ABCD auto_halt=1 unknown=foo\n");
             fixed (byte* ptr = ascii)
             {
                 bool parsed = BootOptions.ParseAscii(ptr, ascii.Length, BootConfigSource.BootCfgFile, ref cfg);
                 Assert(parsed, "ParseAscii should apply recognized keys");
             }
-            Assert(cfg.Mode == BootMode.Verify, "Expected Verify mode");
-            Assert(cfg.Stage == 2, "Expected stage=2");
+            Assert(cfg.RootImageTag == 0x004B_4843_4E52_454BUL, "Expected KERNCHK root tag");
+            Assert(cfg.Profile == 2u, "Expected memory-caps profile=2");
             Assert(cfg.Seed == 0x1234ABCDUL, "Expected hex seed");
-            Assert(cfg.BootSmoke == 1, "Expected boot_smoke=1");
+            Assert(cfg.AutoHalt == 1, "Expected auto_halt=1");
             Assert(cfg.Source == BootConfigSource.BootCfgFile, "Expected BootCfgFile source");
 
-            string utf16 = "BOOTX64.EFI MODE=boot stage=1 seed=999 boot_smoke=0";
+            string utf16 = "BOOTX64.EFI ROOT=SUPERVISOR.EXE profile=default seed=999 auto_halt=0";
             fixed (char* uptr = utf16)
             {
                 bool parsed = BootOptions.ParseUtf16(uptr, utf16.Length, BootConfigSource.LoadOptions, ref cfg);
                 Assert(parsed, "ParseUtf16 should override config");
             }
-            Assert(cfg.Mode == BootMode.Boot, "LoadOptions should override mode");
-            Assert(cfg.Stage == 1, "LoadOptions should override stage");
+            Assert(cfg.RootImageTag == BootOptions.DefaultRootImageTag, "LoadOptions should override root image");
+            Assert(cfg.Profile == 0u, "LoadOptions should override profile");
             Assert(cfg.Seed == 999UL, "LoadOptions should parse decimal seed");
-            Assert(cfg.BootSmoke == 0, "LoadOptions should override boot_smoke");
+            Assert(cfg.AutoHalt == 0, "LoadOptions should override auto_halt");
             Assert(cfg.Source == BootConfigSource.LoadOptions, "Expected LoadOptions source");
 
-            byte[] stage3aBytes = Encoding.ASCII.GetBytes("mode=verify stage=3a");
-            fixed (byte* s3a = stage3aBytes)
+            byte[] sysqualBytes = Encoding.ASCII.GetBytes("root=SUPERVISOR profile=sysqual");
+            cfg = BootOptions.CreateDefault();
+            fixed (byte* sq = sysqualBytes)
             {
-                Assert(BootOptions.ParseAscii(s3a, stage3aBytes.Length, BootConfigSource.BootCfgFile, ref cfg), "stage=3a parse failed");
+                Assert(BootOptions.ParseAscii(sq, sysqualBytes.Length, BootConfigSource.BootCfgFile, ref cfg), "profile=sysqual parse failed");
             }
-            Assert(cfg.Stage == 3, "stage=3a must map to Stage 3");
+            Assert(cfg.Profile == 10u && cfg.AutoHalt == 1, "profile=sysqual must map to profile 10 with auto_halt=1");
 
-            byte[] stage3bBytes = Encoding.ASCII.GetBytes("mode=verify stage=3b");
-            fixed (byte* s3b = stage3bBytes)
+            byte[] ipcBytes = Encoding.ASCII.GetBytes("root=KERNCHK profile=ipc-supervisor");
+            fixed (byte* ip = ipcBytes)
             {
-                Assert(BootOptions.ParseAscii(s3b, stage3bBytes.Length, BootConfigSource.BootCfgFile, ref cfg), "stage=3b parse failed");
+                Assert(BootOptions.ParseAscii(ip, ipcBytes.Length, BootConfigSource.BootCfgFile, ref cfg), "profile=ipc-supervisor parse failed");
             }
-            Assert(cfg.Stage == 31, "stage=3b must map to Stage 31");
+            Assert(cfg.Profile == 4u, "profile=ipc-supervisor must map to profile 4");
         }
 
         /// <summary>Verifies 64-bit handle packing, generation invalidation, and rejection of forged handles.</summary>
@@ -555,20 +557,17 @@ namespace Basalt.Kernel.Tests
 
             const ulong Now = 1_000_000UL;
             const ulong Quantum = 8_000_000UL;
-            const ulong VerifySlice = 2_000_000UL;
 
-            Assert(!TicklessPolicy.ComputeNextTimerDeadline(0u, Now, Quantum, ulong.MaxValue, false, VerifySlice, out ulong d0) && d0 == 0,
-                "Boot mode idle core must disarm timer");
-            Assert(!TicklessPolicy.ComputeNextTimerDeadline(1u, Now, Quantum, ulong.MaxValue, false, VerifySlice, out ulong d1) && d1 == 0,
-                "Boot mode sole runnable thread (<= 1) must disarm timer");
-            Assert(TicklessPolicy.ComputeNextTimerDeadline(1u, Now, Quantum, Now + 500UL, false, VerifySlice, out ulong dSleep) && dSleep == Now + 500UL,
+            Assert(!TicklessPolicy.ComputeNextTimerDeadline(0u, Now, Quantum, ulong.MaxValue, out ulong d0) && d0 == 0,
+                "Idle core must disarm timer");
+            Assert(!TicklessPolicy.ComputeNextTimerDeadline(1u, Now, Quantum, ulong.MaxValue, out ulong d1) && d1 == 0,
+                "Sole runnable thread (<= 1) must disarm timer");
+            Assert(TicklessPolicy.ComputeNextTimerDeadline(1u, Now, Quantum, Now + 500UL, out ulong dSleep) && dSleep == Now + 500UL,
                 "Sole runnable thread with explicit wait deadline must arm exact wait deadline");
-            Assert(TicklessPolicy.ComputeNextTimerDeadline(2u, Now, Quantum, ulong.MaxValue, false, VerifySlice, out ulong dContended) && dContended == Now + Quantum,
-                "Contended boot mode core (> 1 runnable) must arm quantum deadline");
-            Assert(TicklessPolicy.ComputeNextTimerDeadline(2u, Now, Quantum, Now + 300UL, false, VerifySlice, out ulong dMin) && dMin == Now + 300UL,
-                "Contended boot mode core must choose min(quantum, sleep)");
-            Assert(TicklessPolicy.ComputeNextTimerDeadline(1u, Now, Quantum, ulong.MaxValue, true, VerifySlice, out ulong dVerify) && dVerify == Now + VerifySlice,
-                "Verify 1 kHz mode must arm 1 ms slice when >= 1 thread is runnable");
+            Assert(TicklessPolicy.ComputeNextTimerDeadline(2u, Now, Quantum, ulong.MaxValue, out ulong dContended) && dContended == Now + Quantum,
+                "Contended core (> 1 runnable) must arm quantum deadline");
+            Assert(TicklessPolicy.ComputeNextTimerDeadline(2u, Now, Quantum, Now + 300UL, out ulong dMin) && dMin == Now + 300UL,
+                "Contended core must choose min(quantum, sleep)");
 
             Assert(TicklessPolicy.Enqueue(0u, 11u), "Enqueue 11 on CPU 0 failed");
             Assert(!TicklessPolicy.Enqueue(0u, 11u), "Duplicate enqueue must be rejected");
@@ -1180,12 +1179,12 @@ namespace Basalt.Kernel.Tests
             Assert(sizeof(SyscallFrame) == 256 && sizeof(PicoTrapFrame) == 160, "Unexpected SyscallFrame or PicoTrapFrame struct size");
 
             BootConfig cfg = BootOptions.CreateDefault();
-            byte[] cfgBytes = Encoding.ASCII.GetBytes("mode=verify stage=4 seed=0x1122334455667788");
+            byte[] cfgBytes = Encoding.ASCII.GetBytes("root=KERNCHK profile=pico-isolation seed=0x1122334455667788");
             fixed (byte* cfgPtr = cfgBytes)
             {
-                Assert(BootOptions.ParseAscii(cfgPtr, cfgBytes.Length, BootConfigSource.BootCfgFile, ref cfg), "BootOptions stage=4 parse failed");
+                Assert(BootOptions.ParseAscii(cfgPtr, cfgBytes.Length, BootConfigSource.BootCfgFile, ref cfg), "BootOptions pico-isolation parse failed");
             }
-            Assert(cfg.Mode == BootMode.Verify && cfg.Stage == 4u && cfg.Seed == 0x1122334455667788UL, "BootOptions stage=4 fields mismatch");
+            Assert(cfg.RootImageTag == 0x004B_4843_4E52_454BUL && cfg.Profile == 5u && cfg.Seed == 0x1122334455667788UL, "BootOptions pico-isolation fields mismatch");
 
             ulong baseline = PhysicalAllocator.FreeFrameCount;
             TaskControlBlock* nativeTask = TaskManager.CreateHostTask(TaskFlags.None);
@@ -1285,12 +1284,12 @@ namespace Basalt.Kernel.Tests
             Assert(KernelAudit.VerifyStorageLayouts(), "Storage layout verification failed in Suite 14");
 
             BootConfig cfg = BootOptions.CreateDefault();
-            byte[] cfgBytes = Encoding.ASCII.GetBytes("mode=verify stage=5 seed=0x55AA112233445566");
+            byte[] cfgBytes = Encoding.ASCII.GetBytes("root=KERNCHK profile=iommu-dma seed=0x55AA112233445566");
             fixed (byte* cfgPtr = cfgBytes)
             {
-                Assert(BootOptions.ParseAscii(cfgPtr, cfgBytes.Length, BootConfigSource.BootCfgFile, ref cfg), "BootOptions stage=5 parse failed");
+                Assert(BootOptions.ParseAscii(cfgPtr, cfgBytes.Length, BootConfigSource.BootCfgFile, ref cfg), "BootOptions iommu-dma parse failed");
             }
-            Assert(cfg.Mode == BootMode.Verify && cfg.Stage == 5u && cfg.Seed == 0x55AA112233445566UL, "BootOptions stage=5 mismatch");
+            Assert(cfg.RootImageTag == 0x004B_4843_4E52_454BUL && cfg.Profile == 6u && cfg.Seed == 0x55AA112233445566UL, "BootOptions iommu-dma mismatch");
 
             AcpiIommu.Reset();
             byte[] mcfg = new byte[60];
@@ -1576,13 +1575,13 @@ namespace Basalt.Kernel.Tests
             ulong cachedEpoch = 0;
             ulong cachedFramePhys = 0;
             ulong cachedStackPage = 0;
-            Assert(PicoTrap.TryReflectSyscallCached(TaskFlags.PicoProcess, pico->Pml4Physical, PicoHandlerVirt, PicoFrameVirt, &sf, ref cachedEpoch, ref cachedFramePhys, ref cachedStackPage) == KernelStatus.Ok, "Initial cached Pico reflection failed");
+            Assert(PicoTrap.TryReflectSyscallCached(TaskFlags.PicoProcess, pico->Pml4Physical, pico->Pml4MutationEpoch, PicoHandlerVirt, PicoFrameVirt, &sf, ref cachedEpoch, ref cachedFramePhys, ref cachedStackPage) == KernelStatus.Ok, "Initial cached Pico reflection failed");
             Assert(cachedEpoch != 0UL && cachedFramePhys != 0UL && cachedStackPage == (PicoStackVirt >> 12), "Pico reflection did not populate cache fields");
 
             Assert(VmoStore.Revoke(pico, picoRootFrame) == KernelStatus.Ok, "Revoking picoRootFrame failed");
             sf.UserRip = PicoHandlerVirt + 0x100UL;
             sf.UserRsp = PicoStackVirt + 0xF00UL;
-            Assert(PicoTrap.TryReflectSyscallCached(TaskFlags.PicoProcess, pico->Pml4Physical, PicoHandlerVirt, PicoFrameVirt, &sf, ref cachedEpoch, ref cachedFramePhys, ref cachedStackPage) == KernelStatus.Revoked, "Revoked trap frame must invalidate Pico PTE cache");
+            Assert(PicoTrap.TryReflectSyscallCached(TaskFlags.PicoProcess, pico->Pml4Physical, pico->Pml4MutationEpoch, PicoHandlerVirt, PicoFrameVirt, &sf, ref cachedEpoch, ref cachedFramePhys, ref cachedStackPage) == KernelStatus.Revoked, "Revoked trap frame must invalidate Pico PTE cache");
             Assert(sf.ReturnStatus == (long)KernelStatus.Revoked, "Revoked cached Pico reflection must return KernelStatus.Revoked");
 
             TaskManager.DestroyHostTask(pico);
@@ -1976,7 +1975,7 @@ namespace Basalt.Kernel.Tests
             Assert(TicklessPolicy.MaxCpus == 64, "TicklessPolicy.MaxCpus must be 64");
             Assert(TicklessPolicy.QueueCapacity == 512, "TicklessPolicy.QueueCapacity must be 512");
             Assert(TaskManager.MaxTasks == 64, "TaskManager.MaxTasks must be 64");
-            Assert(TaskManager.MaxCloseRegistrations == 256, "TaskManager.MaxCloseRegistrations must be 256");
+            Assert(TaskManager.MaxCloseRegistrations == 512, "TaskManager.MaxCloseRegistrations must be 512");
             Assert(VmoStore.MaxVmos == 2048, "VmoStore.MaxVmos must be 2048");
             Assert(ChannelStore.MaxChannels == 256, "ChannelStore.MaxChannels must be 256");
             Assert(ChannelStore.MaxEndpoints == 512, "ChannelStore.MaxEndpoints must be 512");

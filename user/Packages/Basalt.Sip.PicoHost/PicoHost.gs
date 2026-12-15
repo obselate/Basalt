@@ -23,6 +23,9 @@ public shared class PicoHostProgram {
     /// Virtual address of a read-only test VMO used during adversarial PicoTrapRegister rejection checks.
     public const AdvRoTestVaddr uint64 = 0x0000007001300000UL
 
+    /// Default virtual base address of the coordination VMO when launched in direct modes 1..3 with coordVaddr == 0.
+    public const DefaultCoordBase uint64 = 0x0000007002000000UL
+
     /// Mode selector active for this Pico-process (1 = Linux ELF64, 2 = Windows PE32+, 3 = Adversarial and bounce latency).
     public var ActiveMode uint64 = 0UL
 
@@ -112,18 +115,23 @@ public shared class PicoHostProgram {
     @DllImport("sip_abi", EntryPoint: "PicoGetBounceGuestAddr")
     public func GetBounceGuestAddr() uint64;
 
-    /// Primary SIP entry point invoked by SipStart with mode selector and coordination VMO address, or a Wave 3D bootstrap endpoint.
-    /// @param mode Execution mode (1 = ELF64, 2 = PE32+, 3 = Adversarial and latency) or child-local Wave 3D bootstrap channel handle.
-    /// @param coordVaddr Mapped virtual base address of the coordination VMO, or 0 for Wave 3D Ring-3 bootstrap mode.
+    /// Primary SIP entry point invoked by SipStart with mode selector and coordination VMO address, or a Ring-3 bootstrap endpoint.
+    /// @param mode Execution mode (1 = ELF64, 2 = PE32+, 3 = Adversarial and latency) or child-local bootstrap channel handle.
+    /// @param coordVaddr Mapped virtual base address of the coordination VMO, or 0 to use DefaultCoordBase in modes 1..3.
     @UnmanagedCallersOnly(EntryPoint: "SipMain")
     public func Main(mode uint64, coordVaddr uint64) void {
         if mode >= 0x100000000UL && coordVaddr == 0UL {
             PicoLibraryOsHost.RunFromBootstrap(mode)
             return
         }
+        let effectiveCoord = if coordVaddr != 0UL {
+            coordVaddr
+        } else {
+            DefaultCoordBase
+        }
         ActiveMode = mode
-        CoordAddr = coordVaddr
-        WorkerId = SipAbi.ReadU64(coordVaddr + 0x18UL)
+        CoordAddr = effectiveCoord
+        WorkerId = SipAbi.ReadU64(effectiveCoord + 0x18UL)
         AllocCursor = GuestAllocStart
         BrkCurrent = GuestBrkStart
         BrkMappedEnd = GuestBrkStart
@@ -134,24 +142,24 @@ public shared class PicoHostProgram {
         AdvBadRspContained = 0UL
         AdvCleanDfObserved = 0UL
 
-        let doneEp = SipAbi.ReadU64(coordVaddr + 0x00UL)
-        let rawGuestAddr = SipAbi.ReadU64(coordVaddr + 0x08UL)
-        let rawGuestLen = SipAbi.ReadU64(coordVaddr + 0x10UL)
+        let doneEp = SipAbi.ReadU64(effectiveCoord + 0x00UL)
+        let rawGuestAddr = SipAbi.ReadU64(effectiveCoord + 0x08UL)
+        let rawGuestLen = SipAbi.ReadU64(effectiveCoord + 0x10UL)
 
         var tfVmo uint64 = 0UL
         if SipAbi.VmoCreate(4096UL, out tfVmo) != 0L {
-            FinishWithError(coordVaddr, doneEp, 0xDEAD0101UL)
+            FinishWithError(effectiveCoord, doneEp, 0xDEAD0101UL)
             return
         }
         var mappedTf uint64 = 0UL
         if SipAbi.VmoMap(0UL, tfVmo, TrapFrameVaddr, 0UL, 4096UL, SipAbi.ProtReadWrite, out mappedTf) != 0L {
-            FinishWithError(coordVaddr, doneEp, 0xDEAD0102UL)
+            FinishWithError(effectiveCoord, doneEp, 0xDEAD0102UL)
             return
         }
 
         var hsVmo uint64 = 0UL
         if SipAbi.VmoCreate(HandlerStackBytes, out hsVmo) != 0L {
-            FinishWithError(coordVaddr, doneEp, 0xDEAD0103UL)
+            FinishWithError(effectiveCoord, doneEp, 0xDEAD0103UL)
             return
         }
         var mappedHs uint64 = 0UL
@@ -164,7 +172,7 @@ public shared class PicoHostProgram {
             SipAbi.ProtReadWrite,
             out mappedHs
         ) != 0L {
-            FinishWithError(coordVaddr, doneEp, 0xDEAD0104UL)
+            FinishWithError(effectiveCoord, doneEp, 0xDEAD0104UL)
             return
         }
 
@@ -176,13 +184,13 @@ public shared class PicoHostProgram {
 
         let stubRip = GetTrapEntryStubAddr()
         if mode == 3UL {
-            RunAdversarialAndBounceSuite(coordVaddr, doneEp, stubRip)
+            RunAdversarialAndBounceSuite(effectiveCoord, doneEp, stubRip)
             return
         }
 
         let regSt = SipAbi.PicoTrapRegister(stubRip, TrapFrameVaddr)
         if regSt != 0L {
-            FinishWithError(coordVaddr, doneEp, 0xDEAD0105UL)
+            FinishWithError(effectiveCoord, doneEp, 0xDEAD0105UL)
             return
         }
 
@@ -198,26 +206,26 @@ public shared class PicoHostProgram {
                 out loadedBase
             )
             if loadSt != 0L {
-                FinishWithError(coordVaddr, doneEp, 0xDEAD0200UL + uint64(-loadSt))
+                FinishWithError(effectiveCoord, doneEp, 0xDEAD0200UL + uint64(-loadSt))
                 return
             }
 
             let _ = EnterGuest(entryRip, guestRsp, TrapFrameVaddr)
             let traps = uint64(SipAbi.ReadU32(TrapFrameVaddr + 0x9CUL))
-            SipAbi.WriteU64(coordVaddr + 0x28UL, traps)
-            SipAbi.WriteU64(coordVaddr + 0x30UL, GuestExitCode)
-            SipAbi.WriteU64(coordVaddr + 0x38UL, loadedBase)
-            SipAbi.WriteU64(coordVaddr + 0x40UL, DigestLo)
-            SipAbi.WriteU64(coordVaddr + 0x48UL, DigestHi)
+            SipAbi.WriteU64(effectiveCoord + 0x28UL, traps)
+            SipAbi.WriteU64(effectiveCoord + 0x30UL, GuestExitCode)
+            SipAbi.WriteU64(effectiveCoord + 0x38UL, loadedBase)
+            SipAbi.WriteU64(effectiveCoord + 0x40UL, DigestLo)
+            SipAbi.WriteU64(effectiveCoord + 0x48UL, DigestHi)
             SipAbi.WriteU64(
-                coordVaddr + 0x50UL,
+                effectiveCoord + 0x50UL,
                 if GuestExitCode == 0UL {
                     1UL
                 } else {
                     0UL
                 }
             )
-            SipAbi.WriteU64(coordVaddr + 0x20UL, 1UL)
+            SipAbi.WriteU64(effectiveCoord + 0x20UL, 1UL)
             SipAbi.MemoryFence()
             if doneEp != 0UL {
                 let _ = SipAbi.RingSignal(doneEp)
@@ -239,27 +247,27 @@ public shared class PicoHostProgram {
                 out tebBase
             )
             if loadSt != 0L {
-                FinishWithError(coordVaddr, doneEp, 0xDEAD0300UL + uint64(-loadSt))
+                FinishWithError(effectiveCoord, doneEp, 0xDEAD0300UL + uint64(-loadSt))
                 return
             }
 
             SipAbi.WriteU64(TrapFrameVaddr + 0xC8UL, tebBase)
             let _ = EnterGuest(entryRip, guestRsp, TrapFrameVaddr)
             let traps = uint64(SipAbi.ReadU32(TrapFrameVaddr + 0x9CUL))
-            SipAbi.WriteU64(coordVaddr + 0x28UL, traps)
-            SipAbi.WriteU64(coordVaddr + 0x30UL, GuestExitCode)
-            SipAbi.WriteU64(coordVaddr + 0x38UL, loadedBase)
-            SipAbi.WriteU64(coordVaddr + 0x40UL, DigestLo)
-            SipAbi.WriteU64(coordVaddr + 0x48UL, DigestHi)
+            SipAbi.WriteU64(effectiveCoord + 0x28UL, traps)
+            SipAbi.WriteU64(effectiveCoord + 0x30UL, GuestExitCode)
+            SipAbi.WriteU64(effectiveCoord + 0x38UL, loadedBase)
+            SipAbi.WriteU64(effectiveCoord + 0x40UL, DigestLo)
+            SipAbi.WriteU64(effectiveCoord + 0x48UL, DigestHi)
             SipAbi.WriteU64(
-                coordVaddr + 0x50UL,
+                effectiveCoord + 0x50UL,
                 if GuestExitCode == 0UL {
                     1UL
                 } else {
                     0UL
                 }
             )
-            SipAbi.WriteU64(coordVaddr + 0x20UL, 1UL)
+            SipAbi.WriteU64(effectiveCoord + 0x20UL, 1UL)
             SipAbi.MemoryFence()
             if doneEp != 0UL {
                 let _ = SipAbi.RingSignal(doneEp)
@@ -267,7 +275,7 @@ public shared class PicoHostProgram {
             return
         }
 
-        FinishWithError(coordVaddr, doneEp, 0xDEAD01FFUL)
+        FinishWithError(effectiveCoord, doneEp, 0xDEAD01FFUL)
     }
 
     /// Executes Mode 3 adversarial PicoTrapRegister boundary tests, raw syscall reflection, non-canonical RSP containment, and 1,000-bounce timing.

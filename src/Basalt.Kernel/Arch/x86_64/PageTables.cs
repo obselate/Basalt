@@ -39,6 +39,9 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>4 KiB leaf PTE Page Attribute Table selector bit selecting PA4 Write-Combining when PCD=0 and PWT=0 (bit 7).</summary>
         internal const ulong PtePat4K = 1UL << 7;
 
+        /// <summary>2 MiB huge PDE Page Attribute Table selector bit selecting PA4 Write-Combining when PCD=0 and PWT=0 (bit 12).</summary>
+        internal const ulong PtePat2M = 1UL << 12;
+
         /// <summary>IA32_PAT MSR address configuring x86_64 memory cache types.</summary>
         internal const uint MsrPat = 0x277u;
 
@@ -63,14 +66,11 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Physical address of the root kernel PML4 table.</summary>
         internal static ulong Pml4Physical;
 
-        /// <summary>Higher-half sample virtual address inside the RX kernel code section used by fault self-tests.</summary>
-        internal static ulong KernelTextSampleAddress;
-
         /// <summary>Exact count of 4 KiB frames allocated for the root kernel page-table hierarchy.</summary>
         internal static ulong KernelTableFrameCount;
 
-        /// <summary>Monotonically incremented counter bumped whenever any Ring-3 PTE is unmapped or task PML4 is destroyed.</summary>
-        internal static ulong MutationEpoch;
+        /// <summary>Threshold of per-task user page-table frames above which empty tables are reclaimed on unmap.</summary>
+        internal const uint UserTablePruneThreshold = 512u;
 
         /// <summary>Bitmask of populated higher-half kernel entries in PML4[256..319].</summary>
         private static ulong _kernelPml4Mask0;
@@ -97,9 +97,7 @@ namespace Basalt.Kernel.Arch.X86_64
         {
             IsActive = false;
             Pml4Physical = 0;
-            KernelTextSampleAddress = 0;
             KernelTableFrameCount = 0;
-            MutationEpoch = 1UL;
             _kernelPml4Mask0 = 0UL;
             _kernelPml4Mask1 = 0UL;
             _kernelPml4Mask2 = 0UL;
@@ -166,13 +164,41 @@ namespace Basalt.Kernel.Arch.X86_64
             return true;
         }
 
+        /// <summary>Increments a per-task PML4 mutation epoch pointer while preserving the non-zero invariant.</summary>
+        /// <param name="mutationEpoch">Optional pointer to the task's <c>Pml4MutationEpoch</c> counter mutated under VmoLock.</param>
+        private static void BumpMutationEpoch(ulong* mutationEpoch)
+        {
+            if (mutationEpoch == null)
+            {
+                return;
+            }
+            ulong next = (*mutationEpoch) + 1UL;
+            *mutationEpoch = next == 0UL ? 1UL : next;
+        }
+
+        /// <summary>Checks whether all 512 entries of a 4 KiB page-table frame are non-present.</summary>
+        /// <param name="table">Pointer to the 512-entry page table.</param>
+        /// <returns>True when every entry in the table has its Present bit clear.</returns>
+        private static bool IsTableEmpty(ulong* table)
+        {
+            for (int i = 0; i < 512; i++)
+            {
+                if ((table[i] & PtePresent) != 0UL)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         /// <summary>Returns the physical address of an existing child page table or allocates a new zeroed table.</summary>
         /// <param name="parentPhys">Physical address of the parent table.</param>
         /// <param name="index">Zero-based entry index (0 to 511).</param>
         /// <param name="extraFlags">Additional permission flags such as <see cref="PteUser"/>.</param>
         /// <param name="isKernelTable">True when allocating for the root kernel table hierarchy.</param>
+        /// <param name="userTableFrameCount">Optional per-task counter incremented when a new user page-table frame is allocated.</param>
         /// <returns>The physical address of the child table, or 0 on allocation failure.</returns>
-        private static ulong GetOrCreateTablePhys(ulong parentPhys, int index, ulong extraFlags, bool isKernelTable)
+        private static ulong GetOrCreateTablePhys(ulong parentPhys, int index, ulong extraFlags, bool isKernelTable, uint* userTableFrameCount = null)
         {
             ulong* parent = TableVirt(parentPhys);
             ulong entry = parent[index];
@@ -188,6 +214,10 @@ namespace Basalt.Kernel.Arch.X86_64
             if (childPhys == 0)
             {
                 return 0;
+            }
+            if (!isKernelTable && userTableFrameCount != null)
+            {
+                (*userTableFrameCount)++;
             }
             parent[index] = (childPhys & AddrMask) | PtePresent | PteWrite | extraFlags;
             if (isKernelTable && parentPhys == Pml4Physical && index >= 256)
@@ -245,7 +275,8 @@ namespace Basalt.Kernel.Arch.X86_64
             if ((pde & PtePresent) != 0 && (pde & PtePs) != 0)
             {
                 ulong basePhys = pde & ~0x1F_FFFFUL;
-                ulong inheritedFlags = pde & (PtePresent | PteWrite | PteNx);
+                ulong inheritedFlags = (pde & (PtePresent | PteWrite | PtePwt | PtePcd | PteNx))
+                    | ((pde & PtePat2M) != 0UL ? PtePat4K : 0UL);
                 ptPhys = AllocZeroTablePhys(isKernelTable: true);
                 if (ptPhys == 0)
                 {
@@ -591,8 +622,18 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <param name="writable">True to grant write permission.</param>
         /// <param name="executable">True to grant instruction execute permission (disallowed when <paramref name="writable"/> is true).</param>
         /// <param name="flushLocalTlb">True to invalidate the local CPU TLB entry when replacing an existing present mapping.</param>
+        /// <param name="mutationEpoch">Optional per-task epoch pointer bumped when an existing present PTE changes.</param>
+        /// <param name="userTableFrameCount">Optional per-task counter tracking allocated intermediate user page-table frames.</param>
         /// <returns>True if the page was mapped successfully.</returns>
-        internal static bool MapUser4K(ulong taskPml4Phys, ulong userVirt, ulong physFrame, bool writable, bool executable, bool flushLocalTlb = true)
+        internal static bool MapUser4K(
+            ulong taskPml4Phys,
+            ulong userVirt,
+            ulong physFrame,
+            bool writable,
+            bool executable,
+            bool flushLocalTlb = true,
+            ulong* mutationEpoch = null,
+            uint* userTableFrameCount = null)
         {
             if (writable && executable)
             {
@@ -612,17 +653,17 @@ namespace Basalt.Kernel.Arch.X86_64
             int pdIdx = (int)((userVirt >> 21) & 0x1FFUL);
             int ptIdx = (int)((userVirt >> 12) & 0x1FFUL);
 
-            ulong pdptPhys = GetOrCreateTablePhys(taskPml4Phys, pml4Idx, PteUser, isKernelTable: false);
+            ulong pdptPhys = GetOrCreateTablePhys(taskPml4Phys, pml4Idx, PteUser, isKernelTable: false, userTableFrameCount);
             if (pdptPhys == 0)
             {
                 return false;
             }
-            ulong pdPhys = GetOrCreateTablePhys(pdptPhys, pdptIdx, PteUser, isKernelTable: false);
+            ulong pdPhys = GetOrCreateTablePhys(pdptPhys, pdptIdx, PteUser, isKernelTable: false, userTableFrameCount);
             if (pdPhys == 0)
             {
                 return false;
             }
-            ulong ptPhys = GetOrCreateTablePhys(pdPhys, pdIdx, PteUser, isKernelTable: false);
+            ulong ptPhys = GetOrCreateTablePhys(pdPhys, pdIdx, PteUser, isKernelTable: false, userTableFrameCount);
             if (ptPhys == 0)
             {
                 return false;
@@ -646,11 +687,7 @@ namespace Basalt.Kernel.Arch.X86_64
             {
                 if (oldPte != newPte)
                 {
-                    MutationEpoch++;
-                    if (MutationEpoch == 0UL)
-                    {
-                        MutationEpoch = 1UL;
-                    }
+                    BumpMutationEpoch(mutationEpoch);
                 }
                 if (flushLocalTlb && KernelPlatform.IsActiveCr3(taskPml4Phys))
                 {
@@ -660,13 +697,23 @@ namespace Basalt.Kernel.Arch.X86_64
             return true;
         }
 
-        /// <summary>Maps a 4 KiB hardware MMIO BAR page into a Ring-3 task virtual address as strongly uncacheable RW+NX.</summary>
+        /// <summary>Maps a 4 KiB hardware MMIO BAR page into a Ring-3 task virtual address as strongly uncacheable NX with caller-controlled write permission.</summary>
         /// <param name="taskPml4Phys">Physical address of the target task PML4.</param>
         /// <param name="userVirt">4 KiB-aligned Ring-3 virtual address inside PML4[0..255] above the 64 KiB null guard.</param>
         /// <param name="mmioPhys">4 KiB-aligned physical address of the PCIe MMIO BAR page.</param>
+        /// <param name="writable">True to grant write permission, or false for read-only uncacheable MMIO access.</param>
         /// <param name="flushLocalTlb">True to invalidate the local CPU TLB entry when replacing an existing present mapping.</param>
+        /// <param name="mutationEpoch">Optional per-task epoch pointer bumped when an existing present PTE changes.</param>
+        /// <param name="userTableFrameCount">Optional per-task counter tracking allocated intermediate user page-table frames.</param>
         /// <returns>True if the uncacheable user MMIO page was mapped successfully.</returns>
-        internal static bool MapUserMmio4K(ulong taskPml4Phys, ulong userVirt, ulong mmioPhys, bool flushLocalTlb = true)
+        internal static bool MapUserMmio4K(
+            ulong taskPml4Phys,
+            ulong userVirt,
+            ulong mmioPhys,
+            bool writable = true,
+            bool flushLocalTlb = true,
+            ulong* mutationEpoch = null,
+            uint* userTableFrameCount = null)
         {
             if ((userVirt & (Page4K - 1)) != 0 || (mmioPhys & (Page4K - 1)) != 0)
             {
@@ -682,29 +729,37 @@ namespace Basalt.Kernel.Arch.X86_64
             int pdIdx = (int)((userVirt >> 21) & 0x1FFUL);
             int ptIdx = (int)((userVirt >> 12) & 0x1FFUL);
 
-            ulong pdptPhys = GetOrCreateTablePhys(taskPml4Phys, pml4Idx, PteUser, isKernelTable: false);
+            ulong pdptPhys = GetOrCreateTablePhys(taskPml4Phys, pml4Idx, PteUser, isKernelTable: false, userTableFrameCount);
             if (pdptPhys == 0)
             {
                 return false;
             }
-            ulong pdPhys = GetOrCreateTablePhys(pdptPhys, pdptIdx, PteUser, isKernelTable: false);
+            ulong pdPhys = GetOrCreateTablePhys(pdptPhys, pdptIdx, PteUser, isKernelTable: false, userTableFrameCount);
             if (pdPhys == 0)
             {
                 return false;
             }
-            ulong ptPhys = GetOrCreateTablePhys(pdPhys, pdIdx, PteUser, isKernelTable: false);
+            ulong ptPhys = GetOrCreateTablePhys(pdPhys, pdIdx, PteUser, isKernelTable: false, userTableFrameCount);
             if (ptPhys == 0)
             {
                 return false;
             }
 
-            ulong flags = PtePresent | PteUser | PteWrite | PtePwt | PtePcd | PteNx;
+            ulong flags = PtePresent | PteUser | (writable ? PteWrite : 0UL) | PtePwt | PtePcd | PteNx;
             ulong* pt = TableVirt(ptPhys);
             ulong oldPte = pt[ptIdx];
-            pt[ptIdx] = (mmioPhys & AddrMask) | flags;
-            if ((oldPte & PtePresent) != 0 && flushLocalTlb && KernelPlatform.IsActiveCr3(taskPml4Phys))
+            ulong newPte = (mmioPhys & AddrMask) | flags;
+            pt[ptIdx] = newPte;
+            if ((oldPte & PtePresent) != 0)
             {
-                KernelPlatform.InvalidatePage(userVirt);
+                if (oldPte != newPte)
+                {
+                    BumpMutationEpoch(mutationEpoch);
+                }
+                if (flushLocalTlb && KernelPlatform.IsActiveCr3(taskPml4Phys))
+                {
+                    KernelPlatform.InvalidatePage(userVirt);
+                }
             }
             return true;
         }
@@ -715,8 +770,17 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <param name="mmioPhys">4 KiB-aligned physical address of the framebuffer or MMIO page.</param>
         /// <param name="writable">True to grant write permission, or false for read-only write-combining access.</param>
         /// <param name="flushLocalTlb">True to invalidate the local CPU TLB entry when replacing an existing present mapping.</param>
+        /// <param name="mutationEpoch">Optional per-task epoch pointer bumped when an existing present PTE changes.</param>
+        /// <param name="userTableFrameCount">Optional per-task counter tracking allocated intermediate user page-table frames.</param>
         /// <returns>True if the write-combining user page was mapped successfully.</returns>
-        internal static bool MapUserWc4K(ulong taskPml4Phys, ulong userVirt, ulong mmioPhys, bool writable, bool flushLocalTlb = true)
+        internal static bool MapUserWc4K(
+            ulong taskPml4Phys,
+            ulong userVirt,
+            ulong mmioPhys,
+            bool writable,
+            bool flushLocalTlb = true,
+            ulong* mutationEpoch = null,
+            uint* userTableFrameCount = null)
         {
             if ((userVirt & (Page4K - 1)) != 0 || (mmioPhys & (Page4K - 1)) != 0)
             {
@@ -732,17 +796,17 @@ namespace Basalt.Kernel.Arch.X86_64
             int pdIdx = (int)((userVirt >> 21) & 0x1FFUL);
             int ptIdx = (int)((userVirt >> 12) & 0x1FFUL);
 
-            ulong pdptPhys = GetOrCreateTablePhys(taskPml4Phys, pml4Idx, PteUser, isKernelTable: false);
+            ulong pdptPhys = GetOrCreateTablePhys(taskPml4Phys, pml4Idx, PteUser, isKernelTable: false, userTableFrameCount);
             if (pdptPhys == 0)
             {
                 return false;
             }
-            ulong pdPhys = GetOrCreateTablePhys(pdptPhys, pdptIdx, PteUser, isKernelTable: false);
+            ulong pdPhys = GetOrCreateTablePhys(pdptPhys, pdptIdx, PteUser, isKernelTable: false, userTableFrameCount);
             if (pdPhys == 0)
             {
                 return false;
             }
-            ulong ptPhys = GetOrCreateTablePhys(pdPhys, pdIdx, PteUser, isKernelTable: false);
+            ulong ptPhys = GetOrCreateTablePhys(pdPhys, pdIdx, PteUser, isKernelTable: false, userTableFrameCount);
             if (ptPhys == 0)
             {
                 return false;
@@ -757,11 +821,7 @@ namespace Basalt.Kernel.Arch.X86_64
             {
                 if (oldPte != newPte)
                 {
-                    MutationEpoch++;
-                    if (MutationEpoch == 0UL)
-                    {
-                        MutationEpoch = 1UL;
-                    }
+                    BumpMutationEpoch(mutationEpoch);
                 }
                 if (flushLocalTlb && KernelPlatform.IsActiveCr3(taskPml4Phys))
                 {
@@ -771,12 +831,19 @@ namespace Basalt.Kernel.Arch.X86_64
             return true;
         }
 
-        /// <summary>Unmaps a 4 KiB Ring-3 virtual page from a task address space and optionally invalidates its local TLB entry.</summary>
+        /// <summary>Unmaps a 4 KiB Ring-3 virtual page from a task address space, prunes empty tables above the frame threshold, and optionally invalidates its local TLB entry.</summary>
         /// <param name="taskPml4Phys">Physical address of the target task PML4.</param>
         /// <param name="userVirt">4 KiB-aligned Ring-3 virtual address to clear.</param>
         /// <param name="flushLocalTlb">True to invoke local INVLPG when active in CR3.</param>
+        /// <param name="mutationEpoch">Optional per-task epoch pointer bumped when a present PTE is cleared.</param>
+        /// <param name="userTableFrameCount">Optional per-task counter guiding bounded empty page-table reclamation.</param>
         /// <returns>True if a present PTE was cleared.</returns>
-        internal static bool UnmapUser4K(ulong taskPml4Phys, ulong userVirt, bool flushLocalTlb = true)
+        internal static bool UnmapUser4K(
+            ulong taskPml4Phys,
+            ulong userVirt,
+            bool flushLocalTlb = true,
+            ulong* mutationEpoch = null,
+            uint* userTableFrameCount = null)
         {
             if ((userVirt & (Page4K - 1)) != 0 || userVirt < UserVirtMin || userVirt >= UserVirtMax)
             {
@@ -793,33 +860,119 @@ namespace Basalt.Kernel.Arch.X86_64
             {
                 return false;
             }
-            ulong* pdpt = TableVirt(pml4[pml4Idx] & AddrMask);
+            ulong pdptPhys = pml4[pml4Idx] & AddrMask;
+            ulong* pdpt = TableVirt(pdptPhys);
             if ((pdpt[pdptIdx] & PtePresent) == 0 || (pdpt[pdptIdx] & PtePs) != 0)
             {
                 return false;
             }
-            ulong* pd = TableVirt(pdpt[pdptIdx] & AddrMask);
+            ulong pdPhys = pdpt[pdptIdx] & AddrMask;
+            ulong* pd = TableVirt(pdPhys);
             if ((pd[pdIdx] & PtePresent) == 0 || (pd[pdIdx] & PtePs) != 0)
             {
                 return false;
             }
-            ulong* pt = TableVirt(pd[pdIdx] & AddrMask);
+            ulong ptPhys = pd[pdIdx] & AddrMask;
+            ulong* pt = TableVirt(ptPhys);
             if ((pt[ptIdx] & PtePresent) == 0)
             {
                 return false;
             }
 
             pt[ptIdx] = 0;
-            MutationEpoch++;
-            if (MutationEpoch == 0UL)
-            {
-                MutationEpoch = 1UL;
-            }
+            BumpMutationEpoch(mutationEpoch);
             if (flushLocalTlb && KernelPlatform.IsActiveCr3(taskPml4Phys))
             {
                 KernelPlatform.InvalidatePage(userVirt);
             }
             return true;
+        }
+
+        /// <summary>Unlinks empty user PT, PD, and PDPT frames covering [<paramref name="startVirt"/>, <paramref name="startVirt"/> + <paramref name="pageCount"/> * 4 KiB) without freeing them so the caller can perform a TLB shootdown before physical frame release.</summary>
+        /// <param name="taskPml4Phys">Physical address of the target task PML4.</param>
+        /// <param name="startVirt">4 KiB-aligned starting Ring-3 virtual address.</param>
+        /// <param name="pageCount">Number of 4 KiB pages unmapped in this operation.</param>
+        /// <param name="userTableFrameCount">Per-task counter of allocated intermediate user page-table frames.</param>
+        /// <param name="outFreedFrames">Output buffer receiving unlinked 4 KiB table frame physical addresses to free after shootdown.</param>
+        /// <param name="maxFreedFrames">Maximum number of frame addresses that fit in <paramref name="outFreedFrames"/>.</param>
+        /// <returns>Number of unlinked table frame addresses written to <paramref name="outFreedFrames"/>.</returns>
+        internal static uint UnlinkEmptyUserTablesInRange(
+            ulong taskPml4Phys,
+            ulong startVirt,
+            ulong pageCount,
+            uint* userTableFrameCount,
+            ulong* outFreedFrames,
+            uint maxFreedFrames)
+        {
+            if (taskPml4Phys == 0 ||
+                pageCount == 0 ||
+                userTableFrameCount == null ||
+                *userTableFrameCount <= UserTablePruneThreshold ||
+                outFreedFrames == null ||
+                maxFreedFrames == 0u)
+            {
+                return 0u;
+            }
+            ulong endVirt = startVirt + (pageCount * Page4K);
+            if (startVirt < UserVirtMin || endVirt > UserVirtMax || endVirt < startVirt)
+            {
+                return 0u;
+            }
+
+            uint unlinked = 0u;
+            ulong* pml4 = TableVirt(taskPml4Phys);
+            ulong cur = startVirt & ~(Page2M - 1UL);
+            while (cur < endVirt && unlinked < maxFreedFrames && *userTableFrameCount > UserTablePruneThreshold)
+            {
+                int pml4Idx = (int)((cur >> 39) & 0x1FFUL);
+                int pdptIdx = (int)((cur >> 30) & 0x1FFUL);
+                int pdIdx = (int)((cur >> 21) & 0x1FFUL);
+
+                if ((pml4[pml4Idx] & PtePresent) != 0UL)
+                {
+                    ulong pdptPhys = pml4[pml4Idx] & AddrMask;
+                    ulong* pdpt = TableVirt(pdptPhys);
+                    if ((pdpt[pdptIdx] & PtePresent) != 0UL && (pdpt[pdptIdx] & PtePs) == 0UL)
+                    {
+                        ulong pdPhys = pdpt[pdptIdx] & AddrMask;
+                        ulong* pd = TableVirt(pdPhys);
+                        if ((pd[pdIdx] & PtePresent) != 0UL && (pd[pdIdx] & PtePs) == 0UL)
+                        {
+                            ulong ptPhys = pd[pdIdx] & AddrMask;
+                            ulong* pt = TableVirt(ptPhys);
+                            if (IsTableEmpty(pt))
+                            {
+                                pd[pdIdx] = 0UL;
+                                outFreedFrames[unlinked++] = ptPhys;
+                                if (*userTableFrameCount > 0u)
+                                {
+                                    (*userTableFrameCount)--;
+                                }
+                                if (unlinked < maxFreedFrames && IsTableEmpty(pd))
+                                {
+                                    pdpt[pdptIdx] = 0UL;
+                                    outFreedFrames[unlinked++] = pdPhys;
+                                    if (*userTableFrameCount > 0u)
+                                    {
+                                        (*userTableFrameCount)--;
+                                    }
+                                    if (unlinked < maxFreedFrames && IsTableEmpty(pdpt))
+                                    {
+                                        pml4[pml4Idx] = 0UL;
+                                        outFreedFrames[unlinked++] = pdptPhys;
+                                        if (*userTableFrameCount > 0u)
+                                        {
+                                            (*userTableFrameCount)--;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                cur += Page2M;
+            }
+            return unlinked;
         }
 
         /// <summary>Looks up the leaf 4 KiB page-table entry for a user-space virtual address in <paramref name="taskPml4Phys"/>.</summary>
@@ -922,11 +1075,6 @@ namespace Basalt.Kernel.Arch.X86_64
                 PhysicalAllocator.FreeFrame4K(pdptPhys);
             }
             PhysicalAllocator.FreeFrame4K(taskPml4Phys);
-            MutationEpoch++;
-            if (MutationEpoch == 0UL)
-            {
-                MutationEpoch = 1UL;
-            }
         }
 
         /// <summary>Frees a trampoline-only task PML4 hierarchy in O(1) without scanning all lower-half entries.</summary>
@@ -959,11 +1107,6 @@ namespace Basalt.Kernel.Arch.X86_64
                 PhysicalAllocator.FreeFrame4K(pdptPhys);
             }
             PhysicalAllocator.FreeFrame4K(taskPml4Phys);
-            MutationEpoch++;
-            if (MutationEpoch == 0UL)
-            {
-                MutationEpoch = 1UL;
-            }
         }
     }
 }

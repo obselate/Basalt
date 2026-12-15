@@ -328,11 +328,6 @@ namespace Basalt.Kernel.Audit
                         report.TaskFrames++;
                         MarkUniqueOwnedFrame(task->TrampolinePhys, seenWords, freeWords, usedWords, ref report.HandleIntegrityViolations);
                     }
-                    if (task->CodePhys != 0)
-                    {
-                        report.TaskFrames++;
-                        MarkUniqueOwnedFrame(task->CodePhys, seenWords, freeWords, usedWords, ref report.HandleIntegrityViolations);
-                    }
 
                     CapabilitySlot* slots = (CapabilitySlot*)task->HandleSlots;
                     for (int s = 0; s < TaskManager.MaxHandlesPerTask; s++)
@@ -382,6 +377,10 @@ namespace Basalt.Kernel.Audit
                             {
                                 report.HandleIntegrityViolations++;
                             }
+                        }
+                        else if (slots[s].Kind != ObjectKind.None)
+                        {
+                            report.HandleIntegrityViolations++;
                         }
                     }
                 }

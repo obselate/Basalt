@@ -222,10 +222,11 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Reflects a Pico-process SYSCALL using integer-only epoch-cache hit validation without touching vector registers while holding VmoLock.</summary>
         /// <param name="taskFlags">Calling task flags.</param>
         /// <param name="taskPml4Phys">Physical address of the calling task PML4.</param>
+        /// <param name="currentTaskEpoch">Current per-task <see cref="TaskControlBlock.Pml4MutationEpoch"/> read under VmoLock.</param>
         /// <param name="trapHandlerRip">Registered Ring-3 trap handler RIP.</param>
         /// <param name="trapFrameVaddr">Registered Ring-3 <see cref="PicoTrapFrame"/> virtual address.</param>
         /// <param name="frame">Active kernel <see cref="SyscallFrame"/> redirected to the handler on hit.</param>
-        /// <param name="cachedEpoch">Per-thread cached <see cref="PageTables.MutationEpoch"/>.</param>
+        /// <param name="cachedEpoch">Per-thread cached <see cref="TaskControlBlock.Pml4MutationEpoch"/>.</param>
         /// <param name="cachedFramePhys">Per-thread cached physical address of <see cref="PicoTrapFrame"/>.</param>
         /// <param name="cachedStackPage">Per-thread cached verified writable handler stack page index.</param>
         /// <returns>True when reflected cleanly on a cache hit, or false without mutating state when slow fallback is required.</returns>
@@ -233,6 +234,7 @@ namespace Basalt.Kernel.Tasks
         internal static bool TryReflectSyscallFast(
             TaskFlags taskFlags,
             ulong taskPml4Phys,
+            ulong currentTaskEpoch,
             ulong trapHandlerRip,
             ulong trapFrameVaddr,
             SyscallFrame* frame,
@@ -243,12 +245,13 @@ namespace Basalt.Kernel.Tasks
             if (frame == null ||
                 (taskFlags & TaskFlags.PicoProcess) == 0 ||
                 taskPml4Phys == 0 ||
+                currentTaskEpoch == 0UL ||
                 trapHandlerRip == 0UL ||
                 trapFrameVaddr == 0UL ||
                 cachedEpoch == 0UL ||
                 cachedFramePhys == 0UL ||
                 cachedStackPage == 0UL ||
-                cachedEpoch != PageTables.MutationEpoch)
+                cachedEpoch != currentTaskEpoch)
             {
                 return false;
             }
@@ -327,6 +330,7 @@ namespace Basalt.Kernel.Tasks
             return TryReflectSyscallCached(
                 taskFlags,
                 taskPml4Phys,
+                currentTaskEpoch: 1UL,
                 trapHandlerRip,
                 trapFrameVaddr,
                 frame,
@@ -338,16 +342,18 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Reflects a non-trampoline Pico-process SYSCALL using epoch-validated PTE caching while holding VmoLock.</summary>
         /// <param name="taskFlags">Calling task flags.</param>
         /// <param name="taskPml4Phys">Physical address of the calling task PML4.</param>
+        /// <param name="currentTaskEpoch">Current per-task <see cref="TaskControlBlock.Pml4MutationEpoch"/> read under VmoLock.</param>
         /// <param name="trapHandlerRip">Registered Ring-3 trap handler RIP.</param>
         /// <param name="trapFrameVaddr">Registered Ring-3 <see cref="PicoTrapFrame"/> virtual address.</param>
         /// <param name="frame">Active kernel <see cref="SyscallFrame"/> redirected to the handler on success.</param>
-        /// <param name="cachedEpoch">Per-thread cached <see cref="PageTables.MutationEpoch"/>.</param>
+        /// <param name="cachedEpoch">Per-thread cached <see cref="TaskControlBlock.Pml4MutationEpoch"/>.</param>
         /// <param name="cachedFramePhys">Per-thread cached physical address of <see cref="PicoTrapFrame"/>.</param>
         /// <param name="cachedStackPage">Per-thread cached verified writable handler stack page index.</param>
         /// <returns><see cref="KernelStatus.Ok"/> when reflected, or a negative status code written into <see cref="SyscallFrame.ReturnStatus"/>.</returns>
         internal static KernelStatus TryReflectSyscallCached(
             TaskFlags taskFlags,
             ulong taskPml4Phys,
+            ulong currentTaskEpoch,
             ulong trapHandlerRip,
             ulong trapFrameVaddr,
             SyscallFrame* frame,
@@ -368,7 +374,7 @@ namespace Basalt.Kernel.Tasks
                 return KernelStatus.InvalidSyscallOrigin;
             }
 
-            ulong currentEpoch = PageTables.MutationEpoch;
+            ulong currentEpoch = currentTaskEpoch != 0UL ? currentTaskEpoch : 1UL;
             ulong framePhys;
             bool cacheHit = cachedEpoch != 0UL && cachedEpoch == currentEpoch && cachedFramePhys != 0UL;
             if (cacheHit)

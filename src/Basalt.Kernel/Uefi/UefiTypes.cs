@@ -81,6 +81,10 @@ namespace Basalt.Kernel.Uefi
         [FieldOffset(8)]
         internal uint Revision;
 
+        /// <summary>Firmware handle associated with the active console output device.</summary>
+        [FieldOffset(56)]
+        internal void* ConsoleOutHandle;
+
         /// <summary>Pointer to the UEFI Boot Services dispatch table.</summary>
         [FieldOffset(96)]
         internal EfiBootServices* BootServices;

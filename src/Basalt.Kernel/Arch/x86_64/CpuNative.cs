@@ -205,11 +205,17 @@ namespace Basalt.Kernel.Arch.X86_64
         [DllImport("boot_trap", EntryPoint = "AsmVolatileWriteU64")]
         internal static extern void VolatileWriteU64(ulong* target, ulong value);
 
-        /// <summary>Flushes a single CPU cache line via CLFLUSH followed by MFENCE for non-coherent IOMMU page tables.</summary>
+        /// <summary>Flushes a single CPU cache line via CLFLUSHOPT followed by SFENCE for non-coherent IOMMU page tables.</summary>
         /// <param name="virtAddr">Virtual address inside the cache line to flush.</param>
         [SuppressGCTransition]
         [DllImport("boot_trap", EntryPoint = "AsmClflush")]
         internal static extern void Clflush(ulong virtAddr);
+
+        /// <summary>Flushes a single CPU cache line via baseline CLFLUSH followed by SFENCE when CLFLUSHOPT is absent.</summary>
+        /// <param name="virtAddr">Virtual address inside the cache line to flush.</param>
+        [SuppressGCTransition]
+        [DllImport("boot_trap", EntryPoint = "AsmClflushLegacy")]
+        internal static extern void ClflushLegacy(ulong virtAddr);
 
         /// <summary>Enables maskable interrupts, halts for one interrupt wakeup, and clears interrupts on return.</summary>
         [DllImport("boot_trap", EntryPoint = "AsmEnableIrqsAndHaltOnce")]
@@ -337,27 +343,6 @@ namespace Basalt.Kernel.Arch.X86_64
         [DllImport("boot_trap", EntryPoint = "AsmGetIsrStubTable")]
         internal static extern ulong* GetIsrStubTable();
 
-        /// <summary>Deliberately writes to an RX kernel code address to trigger a controlled #PF self-test.</summary>
-        /// <param name="rxAddress">Virtual address of an executable read-only page.</param>
-        [DllImport("boot_trap", EntryPoint = "AsmTriggerWriteRxFault")]
-        internal static extern void TriggerWriteRxFault(ulong rxAddress);
-
-        /// <summary>Returns the recovery instruction pointer for the #PF self-test.</summary>
-        /// <returns>The RIP address immediately following the faulting store instruction.</returns>
-        [SuppressGCTransition]
-        [DllImport("boot_trap", EntryPoint = "AsmGetPfResumeRip")]
-        internal static extern ulong GetPfResumeRip();
-
-        /// <summary>Deliberately accesses a non-canonical address to trigger a controlled #GP self-test.</summary>
-        [DllImport("boot_trap", EntryPoint = "AsmTriggerGpFault")]
-        internal static extern void TriggerGpFault();
-
-        /// <summary>Returns the recovery instruction pointer for the #GP self-test.</summary>
-        /// <returns>The RIP address immediately following the faulting instruction.</returns>
-        [SuppressGCTransition]
-        [DllImport("boot_trap", EntryPoint = "AsmGetGpResumeRip")]
-        internal static extern ulong GetGpResumeRip();
-
         /// <summary>Returns the entry point address installed into IA32_LSTAR.</summary>
         /// <returns>The virtual address of the SYSCALL assembly entry stub.</returns>
         [SuppressGCTransition]
@@ -389,60 +374,6 @@ namespace Basalt.Kernel.Arch.X86_64
         [DllImport("boot_trap", EntryPoint = "AsmReturnToCpuScheduler")]
         internal static extern void ReturnToCpuScheduler(int outcome, ulong kernelCr3);
 
-        /// <summary>Returns the start address of the Stage 2 Task A machine-code payload.</summary>
-        /// <returns>Start address of Task A payload bytes.</returns>
-        [SuppressGCTransition]
-        [DllImport("boot_trap", EntryPoint = "AsmGetTaskAPayloadStart")]
-        internal static extern ulong GetTaskAPayloadStart();
-
-        /// <summary>Returns the exclusive end address of the Stage 2 Task A machine-code payload.</summary>
-        /// <returns>End address of Task A payload bytes.</returns>
-        [SuppressGCTransition]
-        [DllImport("boot_trap", EntryPoint = "AsmGetTaskAPayloadEnd")]
-        internal static extern ulong GetTaskAPayloadEnd();
-
-        /// <summary>Returns the start address of the Stage 2 Task B write-violation payload.</summary>
-        /// <returns>Start address of Task B write-violation payload bytes.</returns>
-        [SuppressGCTransition]
-        [DllImport("boot_trap", EntryPoint = "AsmGetTaskBWritePayloadStart")]
-        internal static extern ulong GetTaskBWritePayloadStart();
-
-        /// <summary>Returns the exclusive end address of the Stage 2 Task B write-violation payload.</summary>
-        /// <returns>End address of Task B write-violation payload bytes.</returns>
-        [SuppressGCTransition]
-        [DllImport("boot_trap", EntryPoint = "AsmGetTaskBWritePayloadEnd")]
-        internal static extern ulong GetTaskBWritePayloadEnd();
-
-        /// <summary>Returns the start address of the Stage 2 Task B post-revoke read payload.</summary>
-        /// <returns>Start address of Task B revoke payload bytes.</returns>
-        [SuppressGCTransition]
-        [DllImport("boot_trap", EntryPoint = "AsmGetTaskBRevokePayloadStart")]
-        internal static extern ulong GetTaskBRevokePayloadStart();
-
-        /// <summary>Returns the exclusive end address of the Stage 2 Task B post-revoke read payload.</summary>
-        /// <returns>End address of Task B revoke payload bytes.</returns>
-        [SuppressGCTransition]
-        [DllImport("boot_trap", EntryPoint = "AsmGetTaskBRevokePayloadEnd")]
-        internal static extern ulong GetTaskBRevokePayloadEnd();
-
-        /// <summary>Returns the byte offset of the faulting load instruction inside the Task B revoke payload.</summary>
-        /// <returns>Offset in bytes from the start of the Task B revoke payload.</returns>
-        [SuppressGCTransition]
-        [DllImport("boot_trap", EntryPoint = "AsmGetTaskBRevokeFaultOffset")]
-        internal static extern ulong GetTaskBRevokeFaultOffset();
-
-        /// <summary>Returns the start address of the PE32+ higher-half/PML4[0]/XSAVEOPT test payload machine code.</summary>
-        /// <returns>Start address of the PE32+ test payload bytes.</returns>
-        [SuppressGCTransition]
-        [DllImport("boot_trap", EntryPoint = "AsmGetPeTestCodeStart")]
-        internal static extern ulong GetPeTestCodeStart();
-
-        /// <summary>Returns the exclusive end address of the PE32+ higher-half/PML4[0]/XSAVEOPT test payload machine code.</summary>
-        /// <returns>End address of the PE32+ test payload bytes.</returns>
-        [SuppressGCTransition]
-        [DllImport("boot_trap", EntryPoint = "AsmGetPeTestCodeEnd")]
-        internal static extern ulong GetPeTestCodeEnd();
-
         /// <summary>Returns the start address of the 16-bit to 64-bit SMP Application Processor startup trampoline.</summary>
         /// <returns>Start address of the AP trampoline machine code.</returns>
         [SuppressGCTransition]
@@ -466,66 +397,6 @@ namespace Basalt.Kernel.Arch.X86_64
         [SuppressGCTransition]
         [DllImport("boot_trap", EntryPoint = "AsmGetApTrampolineLm64Offset")]
         internal static extern ulong GetApTrampolineLm64Offset();
-
-        /// <summary>Returns the start address of the Stage 3A Ring-3 AVX2 preemption stress payload.</summary>
-        /// <returns>Start address of the AVX2 stress payload bytes.</returns>
-        [SuppressGCTransition]
-        [DllImport("boot_trap", EntryPoint = "AsmGetSmpAvx2CodeStart")]
-        internal static extern ulong GetSmpAvx2CodeStart();
-
-        /// <summary>Returns the exclusive end address of the Stage 3A Ring-3 AVX2 preemption stress payload.</summary>
-        /// <returns>End address of the AVX2 stress payload bytes.</returns>
-        [SuppressGCTransition]
-        [DllImport("boot_trap", EntryPoint = "AsmGetSmpAvx2CodeEnd")]
-        internal static extern ulong GetSmpAvx2CodeEnd();
-
-        /// <summary>Returns the start address of the Stage 3A Ring-3 cross-core TLB shootdown test payload.</summary>
-        /// <returns>Start address of the TLB shootdown test payload bytes.</returns>
-        [SuppressGCTransition]
-        [DllImport("boot_trap", EntryPoint = "AsmGetSmpTlbCodeStart")]
-        internal static extern ulong GetSmpTlbCodeStart();
-
-        /// <summary>Returns the exclusive end address of the Stage 3A Ring-3 cross-core TLB shootdown test payload.</summary>
-        /// <returns>End address of the TLB shootdown test payload bytes.</returns>
-        [SuppressGCTransition]
-        [DllImport("boot_trap", EntryPoint = "AsmGetSmpTlbCodeEnd")]
-        internal static extern ulong GetSmpTlbCodeEnd();
-
-        /// <summary>Returns the start address of the Stage 3B Ring-3 YMM0..15 and FS/GS preservation stress payload.</summary>
-        /// <returns>Start address of the vector and TLS payload bytes.</returns>
-        [SuppressGCTransition]
-        [DllImport("boot_trap", EntryPoint = "AsmGetVectorTlsCodeStart")]
-        internal static extern ulong GetVectorTlsCodeStart();
-
-        /// <summary>Returns the exclusive end address of the Stage 3B Ring-3 YMM0..15 and FS/GS preservation stress payload.</summary>
-        /// <returns>End address of the vector and TLS payload bytes.</returns>
-        [SuppressGCTransition]
-        [DllImport("boot_trap", EntryPoint = "AsmGetVectorTlsCodeEnd")]
-        internal static extern ulong GetVectorTlsCodeEnd();
-
-        /// <summary>Returns the start address of the Stage 4 Ring-3 adversarial containment micro-payload.</summary>
-        /// <returns>Start address of the Stage 4 adversarial payload bytes.</returns>
-        [SuppressGCTransition]
-        [DllImport("boot_trap", EntryPoint = "AsmGetStage4AdvCodeStart")]
-        internal static extern ulong GetStage4AdvCodeStart();
-
-        /// <summary>Returns the exclusive end address of the Stage 4 Ring-3 adversarial containment micro-payload.</summary>
-        /// <returns>End address of the Stage 4 adversarial payload bytes.</returns>
-        [SuppressGCTransition]
-        [DllImport("boot_trap", EntryPoint = "AsmGetStage4AdvCodeEnd")]
-        internal static extern ulong GetStage4AdvCodeEnd();
-
-        /// <summary>Returns the start address of the Stage 5 Ring-3 IOMMU and MSI-X mediation probe micro-payload.</summary>
-        /// <returns>Start address of the Stage 5 probe payload bytes.</returns>
-        [SuppressGCTransition]
-        [DllImport("boot_trap", EntryPoint = "AsmGetStage5ProbeCodeStart")]
-        internal static extern ulong GetStage5ProbeCodeStart();
-
-        /// <summary>Returns the exclusive end address of the Stage 5 Ring-3 IOMMU and MSI-X mediation probe micro-payload.</summary>
-        /// <returns>End address of the Stage 5 probe payload bytes.</returns>
-        [SuppressGCTransition]
-        [DllImport("boot_trap", EntryPoint = "AsmGetStage5ProbeCodeEnd")]
-        internal static extern ulong GetStage5ProbeCodeEnd();
 
         /// <summary>Writes an exit code to QEMU isa-debug-exit port 0xF4 and halts.</summary>
         /// <param name="code">Exit code shifted by QEMU to (code &lt;&lt; 1) | 1.</param>

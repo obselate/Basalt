@@ -1348,7 +1348,7 @@ public shared class ServiceBus {
             SipAbi.WriteU64(ShellResultBase + 0x70UL, (uint64(baseGopFmt) << 32) | uint64(baseGopStride))
             SipAbi.WriteU64(ShellResultBase + 0x78UL, SipAbi.ReadU64(bootInfoVaddr + 0x10UL))
             SipAbi.WriteU64(ShellResultBase + 0x1A0UL, 1UL)
-            SipAbi.WriteU64(ShellResultBase + 0x1A8UL, 8192UL)
+            SipAbi.WriteU64(ShellResultBase + 0x1A8UL, 16384UL)
             SipAbi.MemoryFence()
 
             if !Ring3PeChildLauncher.LaunchPeChildAtBase(
@@ -1424,7 +1424,7 @@ public shared class ServiceBus {
             SipAbi.WriteU64(ShellResultBase + 0x148UL, addonCpImgBytes)
             SipAbi.WriteU64(ShellResultBase + 0x150UL, appDx12ImgBytes)
             SipAbi.WriteU64(ShellResultBase + 0x1A0UL, 1UL)
-            SipAbi.WriteU64(ShellResultBase + 0x1A8UL, 8192UL)
+            SipAbi.WriteU64(ShellResultBase + 0x1A8UL, 16384UL)
             SipAbi.MemoryFence()
 
             if !Ring3PeChildLauncher.LaunchPeChildAtBase(
@@ -2631,6 +2631,7 @@ public shared class ServiceBus {
                 0UL
             )
             if _sysServiceEp != 0UL {
+                SipAbi.WriteU64(_sysResultVaddr + 0x178UL, 0UL)
                 SipAbi.WriteU64(_sysResultVaddr + 0x180UL, cmd)
                 SipAbi.MemoryFence()
                 while true {

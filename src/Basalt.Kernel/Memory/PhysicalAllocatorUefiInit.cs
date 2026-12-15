@@ -51,14 +51,14 @@ namespace Basalt.Kernel.Memory
 
             if (PhysicalAllocator.FreeFrameCount < 1024)
             {
-                Telemetry.Begin("stage1", "phys_alloc", "fail");
+                Telemetry.Begin("early_boot", "phys_alloc", "fail");
                 Telemetry.FieldDec("free", PhysicalAllocator.FreeFrameCount);
                 Telemetry.End();
                 SerialCom1.WriteLine("[FAIL] Insufficient physical frames");
                 return false;
             }
 
-            Telemetry.Begin("stage1", "phys_alloc", "pass");
+            Telemetry.Begin("early_boot", "phys_alloc", "pass");
             Telemetry.FieldDec("total", PhysicalAllocator.TotalFrameCount);
             Telemetry.FieldDec("free", PhysicalAllocator.FreeFrameCount);
             Telemetry.FieldHex("max_phys", PhysicalAllocator.MaxPhysicalAddress);

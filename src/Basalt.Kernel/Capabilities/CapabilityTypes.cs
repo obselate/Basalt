@@ -273,8 +273,8 @@ namespace Basalt.Kernel.Capabilities
         /// <summary>Non-zero when hardware IOMMU interrupt remapping is active.</summary>
         internal byte InterruptRemapActive;
 
-        /// <summary>Non-zero when booted with boot_smoke=1 for bounded automated boot verification.</summary>
-        internal byte BootSmoke;
+        /// <summary>Bit 0 is non-zero when booted for a bounded auto-halt profile.</summary>
+        internal byte BootFlags;
 
         /// <summary>Packed read-only VMO handle to this boot handoff VMO installed in the root supervisor.</summary>
         internal ulong BootInfoVmoHandle;
@@ -288,7 +288,7 @@ namespace Basalt.Kernel.Capabilities
         /// <summary>Number of populated <see cref="BasaltBootImageEntry"/> records starting at <see cref="ImageTableOffset"/>.</summary>
         internal uint ImageCount;
 
-        /// <summary>Byte offset from the start of the boot handoff VMO to the staged image descriptor array (4224).</summary>
+        /// <summary>Byte offset from the start of the boot handoff VMO to the staged image descriptor array (8320).</summary>
         internal uint ImageTableOffset;
 
         /// <summary>Requested root supervisor execution role selector.</summary>

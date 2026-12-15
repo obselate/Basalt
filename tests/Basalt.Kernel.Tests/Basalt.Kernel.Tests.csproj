@@ -29,6 +29,9 @@
     <Compile Include="..\..\src\Basalt.Kernel\Tasks\SyscallContractCore.cs" Link="Kernel\SyscallContractCore.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Io\AcpiIommu.cs" Link="Kernel\AcpiIommu.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Io\PciConfig.cs" Link="Kernel\PciConfig.cs" />
+    <Compile Include="..\..\src\Basalt.Kernel\Io\IommuTypes.cs" Link="Kernel\IommuTypes.cs" />
+    <Compile Include="..\..\src\Basalt.Kernel\Io\IommuPageTables.cs" Link="Kernel\IommuPageTables.cs" />
+    <Compile Include="..\..\src\Basalt.Kernel\Io\IommuIrqStore.cs" Link="Kernel\IommuIrqStore.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Io\IommuDomainStore.cs" Link="Kernel\IommuDomainStore.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Audit\KernelAudit.cs" Link="Kernel\KernelAudit.cs" />
   </ItemGroup>

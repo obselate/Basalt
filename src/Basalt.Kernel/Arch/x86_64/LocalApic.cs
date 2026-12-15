@@ -36,6 +36,9 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>IDT vector assigned to hardware IOMMU DMA and interrupt-remapping fault events.</summary>
         internal const byte VectorIommuFault = 0xE3;
 
+        /// <summary>IDT vector assigned to multi-core halt IPIs sent during kernel panic, reboot, or shutdown.</summary>
+        internal const byte VectorHaltCpu = 0xEF;
+
         /// <summary>IDT vector assigned to Local APIC spurious interrupts (never receives EOI).</summary>
         internal const byte VectorSpurious = 0xFF;
 
@@ -47,6 +50,9 @@ namespace Basalt.Kernel.Arch.X86_64
 
         /// <summary>x2APIC MSR address for Local APIC ID.</summary>
         private const uint MsrX2ApicId = 0x802u;
+
+        /// <summary>x2APIC MSR address for Local APIC Version Register.</summary>
+        private const uint MsrX2ApicVersion = 0x803u;
 
         /// <summary>x2APIC MSR address for End Of Interrupt.</summary>
         private const uint MsrX2ApicEoi = 0x80Bu;
@@ -62,6 +68,21 @@ namespace Basalt.Kernel.Arch.X86_64
 
         /// <summary>x2APIC MSR address for LVT Timer Register.</summary>
         private const uint MsrX2ApicLvtTimer = 0x832u;
+
+        /// <summary>x2APIC MSR address for LVT Thermal Monitor Register.</summary>
+        private const uint MsrX2ApicLvtThermal = 0x833u;
+
+        /// <summary>x2APIC MSR address for LVT Performance Counter Register.</summary>
+        private const uint MsrX2ApicLvtPerf = 0x834u;
+
+        /// <summary>x2APIC MSR address for LVT LINT0 Register.</summary>
+        private const uint MsrX2ApicLvtLint0 = 0x835u;
+
+        /// <summary>x2APIC MSR address for LVT LINT1 Register.</summary>
+        private const uint MsrX2ApicLvtLint1 = 0x836u;
+
+        /// <summary>x2APIC MSR address for LVT Error Register.</summary>
+        private const uint MsrX2ApicLvtError = 0x837u;
 
         /// <summary>x2APIC MSR address for Timer Initial Count Register.</summary>
         private const uint MsrX2ApicTimerInit = 0x838u;
@@ -181,6 +202,19 @@ namespace Basalt.Kernel.Arch.X86_64
             WriteReg(MsrX2ApicEsr, 0x280u, 0u);
             WriteReg(MsrX2ApicTimerDiv, 0x3E0u, 0x03u);
 
+            uint maxLvt = (ReadReg(MsrX2ApicVersion, 0x030u) >> 16) & 0xFFu;
+            WriteReg(MsrX2ApicLvtLint0, 0x350u, LvtMasked);
+            WriteReg(MsrX2ApicLvtLint1, 0x360u, LvtMasked);
+            WriteReg(MsrX2ApicLvtError, 0x370u, LvtMasked);
+            if (maxLvt >= 4u)
+            {
+                WriteReg(MsrX2ApicLvtPerf, 0x340u, LvtMasked);
+            }
+            if (maxLvt >= 5u)
+            {
+                WriteReg(MsrX2ApicLvtThermal, 0x330u, LvtMasked);
+            }
+
             if (UseTscDeadline)
             {
                 WriteReg(MsrX2ApicLvtTimer, 0x320u, LvtModeTscDeadline | VectorTimer);
@@ -224,13 +258,21 @@ namespace Basalt.Kernel.Arch.X86_64
             {
                 CpuNative.CpuId(0u, 0u, regs);
                 uint maxBasic = regs[0];
+                uint leaf15Den = 0u;
+                uint leaf15Num = 0u;
                 if (maxBasic >= 0x15u)
                 {
                     CpuNative.CpuId(0x15u, 0u, regs);
-                    if (regs[0] != 0 && regs[1] != 0 && regs[2] != 0)
+                    leaf15Den = regs[0];
+                    leaf15Num = regs[1];
+                    if (leaf15Den != 0 && leaf15Num != 0 && regs[2] != 0)
                     {
-                        TscHz = ((ulong)regs[2] * regs[1]) / regs[0];
+                        TscHz = ((ulong)regs[2] * leaf15Num) / leaf15Den;
                         CalibrationSource = ClockCalibrationSource.CpuidLeaf15;
+                        if (ApicTimerDiv16Hz == 0)
+                        {
+                            ApicTimerDiv16Hz = (ulong)regs[2] >> 4;
+                        }
                     }
                 }
                 if (TscHz == 0 && maxBasic >= 0x16u)
@@ -241,6 +283,11 @@ namespace Basalt.Kernel.Arch.X86_64
                     {
                         TscHz = (ulong)baseMhz * 1_000_000UL;
                         CalibrationSource = ClockCalibrationSource.CpuidLeaf16;
+                        if (ApicTimerDiv16Hz == 0 && leaf15Den != 0 && leaf15Num != 0)
+                        {
+                            ulong crystalHz = (TscHz * leaf15Den) / leaf15Num;
+                            ApicTimerDiv16Hz = crystalHz >> 4;
+                        }
                     }
                 }
             }
@@ -327,6 +374,28 @@ namespace Basalt.Kernel.Arch.X86_64
         internal static void SendEoi()
         {
             WriteReg(MsrX2ApicEoi, 0x0B0u, 0u);
+        }
+
+        /// <summary>Sends a halt IPI (<see cref="VectorHaltCpu"/>) to every other online logical processor before halting or rebooting.</summary>
+        internal static void HaltOtherCpus()
+        {
+            if (!CpuLocal.IsInitialized || CpuLocal.OnlineCpuCount <= 1u)
+            {
+                return;
+            }
+            if (!UseX2Apic && MmioVirtBase == 0UL)
+            {
+                return;
+            }
+            uint selfCpu = CpuLocal.Current()->CpuId;
+            uint online = CpuLocal.OnlineCpuCount;
+            for (uint c = 0; c < online; c++)
+            {
+                if (c != selfCpu)
+                {
+                    SendIpi(CpuLocal.GetCpuSlot(c)->ApicId, VectorHaltCpu);
+                }
+            }
         }
 
         /// <summary>Computes a clamped 32-bit Local APIC divide-by-16 initial count from <paramref name="deltaTsc"/> without 64-bit multiplication overflow.</summary>

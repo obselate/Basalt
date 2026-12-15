@@ -3,29 +3,8 @@ package Basalt.Sip.Supervisor
 import Basalt.Sip.Common
 import System.Runtime.InteropServices
 
-/// Ring-3 G# Supervisor SIP monitoring fault channels and respawning crashed worker services across consecutive rounds.
+/// Ring-3 G# production root Supervisor SIP bootstrapping Basalt OS services from BasaltBootInfo v1.
 public shared class SupervisorProgram {
-    /// Worker mode selector passed to respawned healthy worker instances.
-    public const RespawnHealthyMode uint64 = 3UL
-
-    /// Number of consecutive crash, fault-notification, and Ring-3 respawn cycles verified per run.
-    public const RoundCount uint64 = 4UL
-
-    /// Root supervisor role executing boot self-check (child creation, bootstrap channel, VMO transfer, and selective VMO ops).
-    public const RoleBootSelfCheck uint64 = 10UL
-
-    /// Root supervisor role executing autonomous Ring-3 NVMe launch and two consecutive post-crash driver replacements.
-    public const RoleAutonomousNvmeLifecycle uint64 = 11UL
-
-    /// Root supervisor role launching the immutable frozen-ABI compatibility client ABIV1.EXE purely from Ring 3.
-    public const RoleAbiBinaryCompatV1 uint64 = 12UL
-
-    /// 8-byte ASCII image tag identifying NVME.EXE in BasaltBootInfo.
-    public const ImageTagNvme uint64 = 0x00000000454D564EUL
-
-    /// 8-byte ASCII image tag identifying ABIV1.EXE in BasaltBootInfo.
-    public const ImageTagAbiV1 uint64 = 0x0000003156494241UL
-
     /// 8-byte ASCII image tag identifying DIAG.EXE in BasaltBootInfo.
     public const ImageTagDiag uint64 = 0x0000000047414944UL
 
@@ -34,439 +13,109 @@ public shared class SupervisorProgram {
 
     /// Returns the starting Ring-3 virtual address of SupSelfTestChildStart.
     /// @returns Starting address of the raw self-test child payload.
-    @DllImport("sip_abi", EntryPoint: "SupGetSelfTestChildStart")
+    @DllImport("sip_abi", EntryPoint = "SupGetSelfTestChildStart")
     public func GetSelfTestChildStart() uint64;
 
     /// Returns the exclusive ending Ring-3 virtual address of SupSelfTestChildEnd.
     /// @returns Exclusive end address of the raw self-test child payload.
-    @DllImport("sip_abi", EntryPoint: "SupGetSelfTestChildEnd")
+    @DllImport("sip_abi", EntryPoint = "SupGetSelfTestChildEnd")
     public func GetSelfTestChildEnd() uint64;
 
-    /// Entry point invoked by SipStart with coordination or BasaltBootInfo and fault-ring or result VMO virtual addresses.
-    /// @param coordVaddr Virtual base address of the coordination VMO or read-only BasaltBootInfo VMO.
-    /// @param faultRingVaddr Virtual base address of the fault channel ring VMO or root supervisor result VMO.
-    @UnmanagedCallersOnly(EntryPoint: "SipMain")
-    public func Main(coordVaddr uint64, faultRingVaddr uint64) void {
-        if SipAbi.ReadU64(coordVaddr + 0x00UL) == SipAbi.BootInfoMagic {
-            RunRootBootSupervisor(coordVaddr, faultRingVaddr)
-            return
-        }
-
-        let faultEp = SipAbi.ReadU64(coordVaddr + 0x00UL)
-        let ctrlEp = SipAbi.ReadU64(coordVaddr + 0x08UL)
-        let respawnEntry = SipAbi.ReadU64(coordVaddr + 0x10UL)
-        let configuredRounds = SipAbi.ReadU64(coordVaddr + 0x18UL)
-        let targetRounds = if configuredRounds != 0UL {
-            configuredRounds
-        } else {
-            RoundCount
-        }
-        let configuredMode = SipAbi.ReadU64(coordVaddr + 0x60UL)
-        let spawnMode = if configuredMode != 0UL {
-            configuredMode
-        } else {
-            RespawnHealthyMode
-        }
-        let role = SipAbi.ReadU64(coordVaddr + 0x68UL)
-        if role == 1UL {
-            RunChaosDmaRestartLoop(coordVaddr, ctrlEp, respawnEntry, targetRounds, spawnMode)
-            return
-        }
-        if role == 2UL {
-            RunFreezeOnFaultForwarder(coordVaddr, faultRingVaddr, faultEp, ctrlEp)
-            return
-        }
-
-        SipAbi.WriteU64(coordVaddr + 0x20UL, 1UL)
-        SipAbi.MemoryFence()
-
-        var round uint64 = 0UL
-        while round < targetRounds {
-            var faultTask uint64 = 0UL
-            var faultKind uint64 = 0UL
-            var faultAddr uint64 = 0UL
-            var frozenToken uint64 = 0UL
-            if !DrainNextFaultRecord(
-                faultEp,
-                faultRingVaddr,
-                out faultTask,
-                out faultKind,
-                out faultAddr,
-                out frozenToken
-            ) {
-                SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0001UL)
-                return
-            }
-
-            SipAbi.WriteU64(coordVaddr + 0x28UL, faultTask)
-            SipAbi.WriteU64(coordVaddr + 0x30UL, faultKind)
-            SipAbi.WriteU64(coordVaddr + 0x38UL, faultAddr)
-            SipAbi.WriteU64(coordVaddr + 0x40UL, frozenToken)
-            SipAbi.WriteU64(coordVaddr + 0x48UL, round + 1UL)
-            SipAbi.MemoryFence()
-
-            let sigSt = SipAbi.RingSignal(ctrlEp)
-            if sigSt != 0L {
-                SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0002UL)
-                return
-            }
-
-            var waitIdx uint64 = 0UL
-            let waitCtrlSt = SipAbi.WaitSetWait(0UL, ctrlEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
-            if waitCtrlSt != 0L {
-                SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0003UL)
-                return
-            }
-
-            var respawnTaskCap uint64 = 0UL
-            let recvSt = SipAbi.HandleTransferRecv(ctrlEp, out respawnTaskCap)
-            if recvSt != 0L || respawnTaskCap == 0UL {
-                SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0004UL)
-                return
-            }
-
-            let respawnDoneEp = SipAbi.ReadU64(coordVaddr + 0x80UL + (round * 8UL))
-            var respawnThreadCap uint64 = 0UL
-            let spawnSt = SipAbi.ThreadSpawn(respawnTaskCap, respawnEntry, 0UL, spawnMode, out respawnThreadCap)
-            if spawnSt != 0L || respawnThreadCap == 0UL {
-                SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0005UL)
-                return
-            }
-
-            let waitDoneSt = SipAbi.WaitSetWait(0UL, respawnDoneEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
-            if waitDoneSt != 0L {
-                SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0006UL)
-                return
-            }
-
-            let waitExitSt = SipAbi.WaitSetWait(
-                0UL,
-                respawnThreadCap,
-                1UL,
-                SipAbi.WaitAny,
-                SipAbi.NoDeadline,
-                out waitIdx
-            )
-            if waitExitSt != 0L {
-                SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0007UL)
-                return
-            }
-
-            let closeThSt = SipAbi.CapRevoke(respawnThreadCap, 0UL)
-            if closeThSt != 0L {
-                SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0008UL)
-                return
-            }
-
-            let closeTaskSt = SipAbi.CapRevoke(respawnTaskCap, 0UL)
-            if closeTaskSt != 0L {
-                SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0009UL)
-                return
-            }
-
-            round = round + 1UL
-            SipAbi.WriteU64(coordVaddr + 0x58UL, round)
-            SipAbi.MemoryFence()
-        }
-
-        SipAbi.WriteU64(coordVaddr + 0x50UL, 1UL)
-        SipAbi.MemoryFence()
-    }
-
-    /// Runs Stage 6 Gate 2 continuous chaos restart supervision over targetRounds mid-DMA NVMe driver cycles.
-    /// @param coordVaddr Virtual base address of the supervisor coordination VMO.
-    /// @param ctrlEp Control channel endpoint exchanging replacement Task handles with the host harness.
-    /// @param respawnEntry Entry instruction pointer of NvmeDriver.gs.
-    /// @param targetRounds Total restart cycles to complete (1,000 in Stage 6).
-    /// @param spawnMode Execution mode selector passed to NvmeDriver.gs (Mode 4).
-    private func RunChaosDmaRestartLoop(
-        coordVaddr uint64,
-        ctrlEp uint64,
-        respawnEntry uint64,
-        targetRounds uint64,
-        spawnMode uint64
-    ) void {
-        let inspectorEp = SipAbi.ReadU64(coordVaddr + 0x70UL)
-        SipAbi.WriteU64(coordVaddr + 0x20UL, 1UL)
-        SipAbi.MemoryFence()
-
-        var round uint64 = 0UL
-        while round < targetRounds {
-            var waitIdx uint64 = 0UL
-            var taskCap uint64 = 0UL
-            var recvSt = SipAbi.HandleTransferRecv(ctrlEp, out taskCap)
-            while recvSt == -9L {
-                let wSt = SipAbi.WaitSetWait(0UL, ctrlEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
-                if wSt != 0L {
-                    SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0101UL)
-                    return
-                }
-                recvSt = SipAbi.HandleTransferRecv(ctrlEp, out taskCap)
-            }
-            if recvSt != 0L || taskCap == 0UL {
-                SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0102UL)
-                return
-            }
-
-            var thCap uint64 = 0UL
-            let spSt = SipAbi.ThreadSpawn(taskCap, respawnEntry, 0UL, spawnMode, out thCap)
-            if spSt != 0L || thCap == 0UL {
-                SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0103UL)
-                return
-            }
-            let _ = SipAbi.CapRevoke(thCap, 0UL)
-
-            var slotTok uint64 = 0UL
-            let sendSt = SipAbi.HandleTransferSend(inspectorEp, taskCap, out slotTok)
-            if sendSt != 0L {
-                SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0104UL)
-                return
-            }
-
-            let ackSt = SipAbi.WaitSetWait(0UL, inspectorEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
-            if ackSt != 0L {
-                SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0105UL)
-                return
-            }
-
-            round = round + 1UL
-            SipAbi.WriteU64(coordVaddr + 0x58UL, round)
-            SipAbi.MemoryFence()
-
-            let sigSt = SipAbi.RingSignal(ctrlEp)
-            if sigSt != 0L {
-                SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0106UL)
-                return
-            }
-        }
-
-        SipAbi.WriteU64(coordVaddr + 0x50UL, 1UL)
-        SipAbi.MemoryFence()
-    }
-
-    /// Runs Stage 6 Gate 3 FreezeOnFault supervision, forwarding frozen task capabilities to the Ring-3 inspector SIP.
-    /// @param coordVaddr Virtual base address of the supervisor coordination VMO.
-    /// @param faultRingVaddr Virtual base address of the fault channel ring VMO.
-    /// @param faultEp Fault channel endpoint receiving FaultRecords from Ring 0.
-    /// @param ctrlEp Control channel endpoint supplying the frozen target Task capability.
-    private func RunFreezeOnFaultForwarder(
-        coordVaddr uint64,
-        faultRingVaddr uint64,
-        faultEp uint64,
-        ctrlEp uint64
-    ) void {
-        let inspectorEp = SipAbi.ReadU64(coordVaddr + 0x70UL)
-        SipAbi.WriteU64(coordVaddr + 0x20UL, 1UL)
-        SipAbi.MemoryFence()
-
-        var waitIdx uint64 = 0UL
-        var faultTask uint64 = 0UL
-        var faultKind uint64 = 0UL
-        var faultAddr uint64 = 0UL
-        var frozenToken uint64 = 0UL
-        if !DrainNextFaultRecord(
-            faultEp,
-            faultRingVaddr,
-            out faultTask,
-            out faultKind,
-            out faultAddr,
-            out frozenToken
-        ) {
-            SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0201UL)
-            return
-        }
-        if frozenToken == 0UL {
-            SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0202UL)
-            return
-        }
-
-        SipAbi.WriteU64(coordVaddr + 0x28UL, faultTask)
-        SipAbi.WriteU64(coordVaddr + 0x30UL, faultKind)
-        SipAbi.WriteU64(coordVaddr + 0x38UL, faultAddr)
-        SipAbi.WriteU64(coordVaddr + 0x40UL, frozenToken)
-        SipAbi.WriteU64(coordVaddr + 0x48UL, 1UL)
-        SipAbi.MemoryFence()
-
-        if SipAbi.RingSignal(ctrlEp) != 0L {
-            SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0203UL)
-            return
-        }
-
-        var frozenTaskCap uint64 = 0UL
-        var recvSt = SipAbi.HandleTransferRecv(ctrlEp, out frozenTaskCap)
-        while recvSt == -9L {
-            if SipAbi.WaitSetWait(0UL, ctrlEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx) != 0L {
-                SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0204UL)
-                return
-            }
-            recvSt = SipAbi.HandleTransferRecv(ctrlEp, out frozenTaskCap)
-        }
-        if recvSt != 0L || frozenTaskCap == 0UL {
-            SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0205UL)
-            return
-        }
-
-        var slotTok uint64 = 0UL
-        if SipAbi.HandleTransferSend(inspectorEp, frozenTaskCap, out slotTok) != 0L {
-            SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0206UL)
-            return
-        }
-
-        if SipAbi.WaitSetWait(0UL, inspectorEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx) != 0L {
-            SipAbi.WriteU64(coordVaddr + 0x50UL, 0xDEAD0207UL)
-            return
-        }
-
-        SipAbi.WriteU64(coordVaddr + 0x58UL, 1UL)
-        SipAbi.WriteU64(coordVaddr + 0x50UL, 1UL)
-        SipAbi.MemoryFence()
-    }
-
-    /// Waits for and drains the next unread FaultRecord from <paramref name="faultRingVaddr"/> by advancing ReadSeq.
-    /// @param faultEp Fault channel endpoint handle.
-    /// @param faultRingVaddr Mapped fault channel ring VMO virtual base address.
-    /// @param outTask Receives FaultRecord.FaultingTask.
-    /// @param outKind Receives FaultRecord.FaultKind.
-    /// @param outAddr Receives FaultRecord.FaultAddress.
-    /// @param outFrozenToken Receives FaultRecord.FrozenStateHandle.
-    /// @returns True when one record was drained and ReadSeq advanced.
-    private func DrainNextFaultRecord(
-        faultEp uint64,
-        faultRingVaddr uint64,
-        out outTask uint64,
-        out outKind uint64,
-        out outAddr uint64,
-        out outFrozenToken uint64
-    ) bool {
-        outTask = 0UL
-        outKind = 0UL
-        outAddr = 0UL
-        outFrozenToken = 0UL
-
-        let readSeq = SipAbi.ReadU32(faultRingVaddr + 0x04UL)
-        var writeSeq = SipAbi.ReadU32(faultRingVaddr + 0x00UL)
-        while readSeq == writeSeq {
-            var waitIdx uint64 = 0UL
-            if SipAbi.WaitSetWait(0UL, faultEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx) != 0L {
-                return false
-            }
-            writeSeq = SipAbi.ReadU32(faultRingVaddr + 0x00UL)
-        }
-        SipAbi.MemoryFence()
-
-        let rawMask = SipAbi.ReadU32(faultRingVaddr + 0x08UL)
-        let capMask = if rawMask != 0U {
-            uint64(rawMask)
-        } else {
-            15UL
-        }
-        let faultSlot = faultRingVaddr + 0x40UL + ((uint64(readSeq) & capMask) * 48UL)
-        outTask = SipAbi.ReadU64(faultSlot + 0x00UL)
-        outKind = uint64(SipAbi.ReadU32(faultSlot + 0x08UL))
-        outAddr = SipAbi.ReadU64(faultSlot + 0x18UL)
-        outFrozenToken = SipAbi.ReadU64(faultSlot + 0x20UL)
-        SipAbi.MemoryFence()
-        SipAbi.WriteU32(faultRingVaddr + 0x04UL, readSeq + 1U)
-        return true
-    }
-
-    /// Dispatches autonomous root Ring-3 supervisor roles bootstrapped solely from BasaltBootInfo v1.
+    /// Entry point invoked by SipStart with BasaltBootInfo and root system control VMO virtual addresses.
     /// @param bootInfoVaddr Virtual base address of the read-only BasaltBootInfo VMO.
-    /// @param resultVaddr Virtual base address of the 4 KiB result telemetry VMO.
+    /// @param resultVaddr Virtual base address of the 4 KiB root control and telemetry VMO.
+    @UnmanagedCallersOnly(EntryPoint = "SipMain")
+    public func Main(bootInfoVaddr uint64, resultVaddr uint64) void {
+        if SipAbi.ReadU64(bootInfoVaddr + 0x00UL) != SipAbi.BootInfoMagic {
+            return
+        }
+        RunRootBootSupervisor(bootInfoVaddr, resultVaddr)
+    }
+
+    /// Validates BasaltBootInfo v1 and runs either live interactive Base OS boot or automated system qualification.
+    /// @param bootInfoVaddr Virtual base address of the read-only BasaltBootInfo VMO.
+    /// @param resultVaddr Virtual base address of the 4 KiB root control VMO.
     private func RunRootBootSupervisor(bootInfoVaddr uint64, resultVaddr uint64) void {
+        let serviceEp = SipAbi.ReadU64(resultVaddr + 0x50UL)
+        RootSystemConsole.Init(serviceEp, resultVaddr)
+
         let abiVersion = SipAbi.ReadU32(bootInfoVaddr + 0x08UL)
         let headerBytes = SipAbi.ReadU32(bootInfoVaddr + 0x0CUL)
         let tscHz = SipAbi.ReadU64(bootInfoVaddr + 0x10UL)
-        let cpuCount = SipAbi.ReadU32(bootInfoVaddr + 0x18UL)
-        let role = uint64(SipAbi.ReadU32(bootInfoVaddr + 0x38UL))
+        let cpuCount = uint64(SipAbi.ReadU32(bootInfoVaddr + 0x18UL))
         let seed = SipAbi.ReadU64(bootInfoVaddr + 0x48UL)
-        if abiVersion != 1U || headerBytes != 128U || tscHz == 0UL || cpuCount == 0U {
-            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1001UL)
-            SipAbi.MemoryFence()
+        if abiVersion != 1U || headerBytes != 128U || tscHz == 0UL || cpuCount == 0UL || serviceEp == 0UL {
+            RootSystemConsole.WriteLine("[FAIL] Invalid BasaltBootInfo v1 header")
+            RootSystemConsole.RequestHalt(1UL)
             return
         }
 
-        if role == RoleBootSelfCheck {
-            RunBootSelfCheck(bootInfoVaddr, tscHz, seed, resultVaddr)
-            return
-        }
-        if role == RoleAutonomousNvmeLifecycle {
-            RunAutonomousNvmeLifecycle(bootInfoVaddr, seed, resultVaddr)
-            return
-        }
-        if role == RoleAbiBinaryCompatV1 {
-            RunAbiBinaryCompatV1(bootInfoVaddr, seed, resultVaddr)
-            return
-        }
-
-        SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1002UL)
-        SipAbi.MemoryFence()
+        RunBootSelfCheck(bootInfoVaddr, tscHz, cpuCount, seed, serviceEp, resultVaddr)
     }
 
-    /// Verifies BasaltBootInfo inventory, Call 1 split-and-refill coalescing, child bootstrap IPC, and persistent service wait.
+    /// Verifies BasaltBootInfo inventory, boots interactive Base OS or runs automated qualification, emits telemetry, and enters service loop or halts.
     /// @param bootInfoVaddr Virtual base address of the read-only BasaltBootInfo VMO.
     /// @param tscHz Calibrated TSC frequency from BasaltBootInfoHeader.
+    /// @param cpuCount Online logical CPU count from BasaltBootInfoHeader.
     /// @param seed Deterministic boot seed.
+    /// @param serviceEp Root task kernel service endpoint handle.
     /// @param resultVaddr Result VMO virtual base address.
-    private func RunBootSelfCheck(bootInfoVaddr uint64, tscHz uint64, seed uint64, resultVaddr uint64) void {
-        SipAbi.WriteU64(resultVaddr + 0x68UL, 0xB0070100UL)
-        SipAbi.MemoryFence()
+    private func RunBootSelfCheck(
+        bootInfoVaddr uint64,
+        tscHz uint64,
+        cpuCount uint64,
+        seed uint64,
+        serviceEp uint64,
+        resultVaddr uint64
+    ) void {
         let verifiedImages = VerifyBootImageInventory(bootInfoVaddr)
-        let bootSmoke = SipAbi.ReadU8(bootInfoVaddr + 0x1FUL)
-        let minImages = if bootSmoke == 0U {
+        let autoHalt = SipAbi.ReadU8(bootInfoVaddr + 0x1FUL)
+        let minImages = if autoHalt == 0U {
             5UL
         } else {
             16UL
         }
         if verifiedImages < minImages {
-            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1100UL)
-            SipAbi.MemoryFence()
+            RootSystemConsole.WriteLine("[FAIL] Boot image inventory verification failed")
+            RootSystemConsole.RequestHalt(1UL)
             return
         }
-        if bootSmoke == 0U {
-            if !ServiceBus.StartInteractiveDesktopServices(bootInfoVaddr, seed, resultVaddr) {
-                SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD110DUL)
-                SipAbi.MemoryFence()
-                return
-            }
-            let liveServiceEp = SipAbi.ReadU64(resultVaddr + 0x50UL)
-            if liveServiceEp == 0UL {
-                ServiceBus.ShutdownAllServices()
-                SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD110BUL)
-                SipAbi.MemoryFence()
-                return
-            }
-            SipAbi.WriteU64(resultVaddr + 0x08UL, tscHz)
-            SipAbi.WriteU64(resultVaddr + 0x10UL, 1UL)
-            SipAbi.WriteU64(resultVaddr + 0x18UL, 1UL)
-            SipAbi.WriteU64(resultVaddr + 0x20UL, 1UL)
-            SipAbi.WriteU64(resultVaddr + 0x28UL, verifiedImages)
-            SipAbi.WriteU64(resultVaddr + 0x38UL, 0UL)
-            SipAbi.MemoryFence()
-            SipAbi.WriteU64(resultVaddr + 0x00UL, 1UL)
-            SipAbi.MemoryFence()
 
-            var liveWakes uint64 = 0UL
-            while SipAbi.ReadU64(resultVaddr + 0x58UL) == 0UL {
-                var liveIdx uint64 = 0UL
-                let wSt = SipAbi.WaitSetWait(0UL, liveServiceEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out liveIdx)
-                if wSt != 0L {
-                    ServiceBus.ShutdownAllServices()
-                    SipAbi.WriteU64(resultVaddr + 0x38UL, 0xDEAD57C1UL)
-                    SipAbi.MemoryFence()
-                    return
-                }
-                liveWakes = liveWakes + 1UL
-                SipAbi.WriteU64(resultVaddr + 0x38UL, 0x53564341434B0000UL + liveWakes)
-                SipAbi.MemoryFence()
-            }
-            if SipAbi.ReadU64(resultVaddr + 0x58UL) == 2UL {
-                ServiceBus.RunInteractiveSupervisorLoop(liveServiceEp, resultVaddr)
+        if autoHalt == 0U {
+            if !ServiceBus.StartInteractiveDesktopServices(bootInfoVaddr, seed, resultVaddr) {
+                RootSystemConsole.WriteLine("[FAIL] Interactive Base OS service startup failed")
+                RootSystemConsole.RequestHalt(1UL)
                 return
             }
-            ServiceBus.ShutdownAllServices()
+
+            let liveAuditOk = RootSystemConsole.RequestAudit()
+            RootSystemConsole.BeginEvent("boot", "root_handoff", "pass")
+            RootSystemConsole.FieldDec("tsc_hz", tscHz)
+            RootSystemConsole.FieldDec("images_verified", verifiedImages)
+            RootSystemConsole.EndEvent()
+            RootSystemConsole.EmitCurrentAuditEvent("boot", "audit")
+            if !liveAuditOk {
+                ServiceBus.ShutdownAllServices()
+                RootSystemConsole.WriteLine("[FAIL] Live Base OS kernel audit failed")
+                RootSystemConsole.RequestHalt(1UL)
+                return
+            }
+            RootSystemConsole.BeginEvent("boot", "ready", "pass")
+            RootSystemConsole.FieldDec("auto_halt", 0UL)
+            RootSystemConsole.EndEvent()
+            RootSystemConsole.WriteLine("[PASS] BOOT_READY")
+
+            ServiceBus.RunInteractiveSupervisorLoop(serviceEp, resultVaddr)
             return
         }
+
+        PrewarmSysqualScratchPageTables()
+        if !RootSystemConsole.RequestAudit() {
+            RootSystemConsole.WriteLine("[FAIL] Baseline kernel audit failed")
+            RootSystemConsole.RequestHalt(1UL)
+            return
+        }
+        RootSystemConsole.EmitCurrentAuditEvent("boot", "audit_baseline")
 
         let scratchBase uint64 = 0x0000008005000000UL
         var scratchVmo uint64 = 0UL
@@ -480,8 +129,8 @@ public shared class SupervisorProgram {
             SipAbi.ProtReadWrite,
             out mapped
         ) != 0L {
-            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1101UL)
-            SipAbi.MemoryFence()
+            RootSystemConsole.WriteLine("[FAIL] Selective VMO setup failed")
+            RootSystemConsole.RequestHalt(1UL)
             return
         }
 
@@ -505,8 +154,8 @@ public shared class SupervisorProgram {
         ) != 0xCAFEBABE00112233UL ||
             SipAbi.VmoProtect(0UL, scratchVmo, scratchBase, 0UL, 4096UL, SipAbi.ProtReadWrite) != 0L {
             let _ = SipAbi.CapRevoke(scratchVmo, 1UL)
-            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1102UL)
-            SipAbi.MemoryFence()
+            RootSystemConsole.WriteLine("[FAIL] Selective VMO reprotect check failed")
+            RootSystemConsole.RequestHalt(1UL)
             return
         }
         SipAbi.WriteU64(scratchBase + 0x0000UL, 0xAA55AA5512345678UL)
@@ -514,8 +163,8 @@ public shared class SupervisorProgram {
             scratchVmo,
             1UL
         ) != 0L {
-            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1103UL)
-            SipAbi.MemoryFence()
+            RootSystemConsole.WriteLine("[FAIL] Selective VMO cleanup failed")
+            RootSystemConsole.RequestHalt(1UL)
             return
         }
 
@@ -528,8 +177,8 @@ public shared class SupervisorProgram {
             out supEp,
             out childEp
         ) != 0L {
-            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1104UL)
-            SipAbi.MemoryFence()
+            RootSystemConsole.WriteLine("[FAIL] Bootstrap channel create failed")
+            RootSystemConsole.RequestHalt(1UL)
             return
         }
 
@@ -538,8 +187,8 @@ public shared class SupervisorProgram {
         let flags = SipAbi.TaskFlagBootstrapChannel | SipAbi.TaskFlagFaultTag
         if SipAbi.TaskCreateWithBootstrap(flags, 0UL, childEp, 0xB0070001UL, out childTask, out childLocalEp) != 0L ||
             childLocalEp == 0UL {
-            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1105UL)
-            SipAbi.MemoryFence()
+            RootSystemConsole.WriteLine("[FAIL] Bootstrap child task create failed")
+            RootSystemConsole.RequestHalt(1UL)
             return
         }
 
@@ -557,8 +206,8 @@ public shared class SupervisorProgram {
             SipAbi.ProtReadWrite,
             out mapped
         ) != 0L {
-            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1106UL)
-            SipAbi.MemoryFence()
+            RootSystemConsole.WriteLine("[FAIL] Bootstrap child code staging failed")
+            RootSystemConsole.RequestHalt(1UL)
             return
         }
         var b uint64 = 0UL
@@ -576,8 +225,8 @@ public shared class SupervisorProgram {
             SipAbi.ProtReadExec,
             out mapped
         ) != 0L {
-            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1107UL)
-            SipAbi.MemoryFence()
+            RootSystemConsole.WriteLine("[FAIL] Bootstrap child code map failed")
+            RootSystemConsole.RequestHalt(1UL)
             return
         }
 
@@ -599,8 +248,8 @@ public shared class SupervisorProgram {
             SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer,
             out sharedGrant
         ) != 0L {
-            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1108UL)
-            SipAbi.MemoryFence()
+            RootSystemConsole.WriteLine("[FAIL] Bootstrap shared VMO setup failed")
+            RootSystemConsole.RequestHalt(1UL)
             return
         }
         SipAbi.WriteU64(sharedBase + 0x00UL, magic)
@@ -619,8 +268,8 @@ public shared class SupervisorProgram {
             SipAbi.NoDeadline,
             out waitIdx
         ) != 0L {
-            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1109UL)
-            SipAbi.MemoryFence()
+            RootSystemConsole.WriteLine("[FAIL] Bootstrap child IPC failed")
+            RootSystemConsole.RequestHalt(1UL)
             return
         }
 
@@ -637,22 +286,21 @@ public shared class SupervisorProgram {
         let _ = SipAbi.CapRevoke(sharedVmo, 1UL)
 
         if !replyOk || closeTaskFirst != 0L || closeTaskRepeat != -2L {
-            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD110AUL)
-            SipAbi.MemoryFence()
+            RootSystemConsole.WriteLine("[FAIL] Bootstrap child reply or teardown failed")
+            RootSystemConsole.RequestHalt(1UL)
             return
         }
 
-        SipAbi.WriteU64(resultVaddr + 0x68UL, 0xB0070200UL)
-        SipAbi.MemoryFence()
         var gopOk uint64 = 0UL
         var gpuOk uint64 = 0UL
         var diagOk uint64 = 0UL
         if !RunBootDiagnostics(bootInfoVaddr, resultVaddr, out gopOk, out gpuOk, out diagOk) {
-            SipAbi.WriteU64(resultVaddr + 0x40UL, gopOk)
-            SipAbi.WriteU64(resultVaddr + 0x48UL, gpuOk)
-            SipAbi.WriteU64(resultVaddr + 0x60UL, diagOk)
-            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD110CUL)
-            SipAbi.MemoryFence()
+            RootSystemConsole.BeginEvent("boot", "root_handoff", "fail")
+            RootSystemConsole.FieldHex("gop_handoff", gopOk)
+            RootSystemConsole.FieldHex("gpu_pci", gpuOk)
+            RootSystemConsole.FieldHex("runtime_diag", diagOk)
+            RootSystemConsole.EndEvent()
+            RootSystemConsole.RequestHalt(1UL)
             return
         }
 
@@ -715,104 +363,106 @@ public shared class SupervisorProgram {
             out frameP99Us,
             out frameP100Us
         ) {
-            SipAbi.WriteU64(resultVaddr + 0x40UL, gopOk)
-            SipAbi.WriteU64(resultVaddr + 0x48UL, gpuOk)
-            SipAbi.WriteU64(resultVaddr + 0x60UL, diagOk)
-            SipAbi.WriteU64(resultVaddr + 0x68UL, svcBusOk)
-            SipAbi.WriteU64(resultVaddr + 0x70UL, fsPersistedOk)
-            SipAbi.WriteU64(resultVaddr + 0x78UL, shellPipesOk)
-            SipAbi.WriteU64(resultVaddr + 0x80UL, gpuVkOk)
-            SipAbi.WriteU64(resultVaddr + 0x88UL, vkCompOk)
-            SipAbi.WriteU64(resultVaddr + 0x90UL, frameHash)
-            SipAbi.WriteU64(resultVaddr + 0x98UL, picoElfOk)
-            SipAbi.WriteU64(resultVaddr + 0xA0UL, picoPeOk)
-            SipAbi.WriteU64(resultVaddr + 0xA8UL, picoFrameHash)
-            SipAbi.WriteU64(resultVaddr + 0xB0UL, cRustElfOk)
-            SipAbi.WriteU64(resultVaddr + 0xB8UL, cWin64PeOk)
-            SipAbi.WriteU64(resultVaddr + 0xC0UL, cRustFsOk)
-            SipAbi.WriteU64(resultVaddr + 0xC8UL, cRustFrameHash)
-            SipAbi.WriteU64(resultVaddr + 0xD0UL, consoleCOk)
-            SipAbi.WriteU64(resultVaddr + 0xD8UL, consoleRustOk)
-            SipAbi.WriteU64(resultVaddr + 0xE0UL, consoleHash)
-            SipAbi.WriteU64(resultVaddr + 0xE8UL, usbXhciOk)
-            SipAbi.WriteU64(resultVaddr + 0xF0UL, netIpv4Ok)
-            SipAbi.WriteU64(resultVaddr + 0xF8UL, ioDigest)
-            SipAbi.WriteU64(resultVaddr + 0x100UL, dynElfCppOk)
-            SipAbi.WriteU64(resultVaddr + 0x108UL, win64Dx12Ok)
-            SipAbi.WriteU64(resultVaddr + 0x110UL, vendorGpuOk)
-            SipAbi.WriteU64(resultVaddr + 0x118UL, dx12FrameHash)
-            SipAbi.WriteU64(resultVaddr + 0x120UL, scalePacingOk)
-            SipAbi.WriteU64(resultVaddr + 0x128UL, frameP50Us)
-            SipAbi.WriteU64(resultVaddr + 0x130UL, frameP99Us)
-            SipAbi.WriteU64(resultVaddr + 0x138UL, frameP100Us)
-            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD110DUL)
-            SipAbi.MemoryFence()
+            RootSystemConsole.BeginEvent("boot", "root_handoff", "fail")
+            RootSystemConsole.FieldHex("svc_bus", svcBusOk)
+            RootSystemConsole.FieldHex("gpu_vk", gpuVkOk)
+            RootSystemConsole.FieldHex("usb_xhci", usbXhciOk)
+            RootSystemConsole.FieldHex("net_ipv4", netIpv4Ok)
+            RootSystemConsole.FieldHex("dyn_elf_cpp", dynElfCppOk)
+            RootSystemConsole.FieldHex("win64_dx12", win64Dx12Ok)
+            RootSystemConsole.FieldHex("vendor_gpu", vendorGpuOk)
+            RootSystemConsole.FieldHex("scale_pacing", scalePacingOk)
+            RootSystemConsole.EndEvent()
+            RootSystemConsole.RequestHalt(1UL)
             return
         }
 
-        let serviceEp = SipAbi.ReadU64(resultVaddr + 0x50UL)
-        if serviceEp == 0UL {
-            ServiceBus.ShutdownAllServices()
-            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD110BUL)
-            SipAbi.MemoryFence()
-            return
+        let liveSupAudit = if RootSystemConsole.RequestAudit() {
+            1UL
+        } else {
+            0UL
         }
 
-        SipAbi.WriteU64(resultVaddr + 0x08UL, tscHz)
-        SipAbi.WriteU64(resultVaddr + 0x10UL, 1UL)
-        SipAbi.WriteU64(resultVaddr + 0x18UL, 1UL)
-        SipAbi.WriteU64(resultVaddr + 0x20UL, 1UL)
-        SipAbi.WriteU64(resultVaddr + 0x28UL, verifiedImages)
-        SipAbi.WriteU64(resultVaddr + 0x38UL, 0UL)
-        SipAbi.WriteU64(resultVaddr + 0x40UL, gopOk)
-        SipAbi.WriteU64(resultVaddr + 0x48UL, gpuOk)
-        SipAbi.WriteU64(resultVaddr + 0x60UL, diagOk)
-        SipAbi.WriteU64(resultVaddr + 0x68UL, svcBusOk)
-        SipAbi.WriteU64(resultVaddr + 0x70UL, fsPersistedOk)
-        SipAbi.WriteU64(resultVaddr + 0x78UL, shellPipesOk)
-        SipAbi.WriteU64(resultVaddr + 0x80UL, gpuVkOk)
-        SipAbi.WriteU64(resultVaddr + 0x88UL, vkCompOk)
-        SipAbi.WriteU64(resultVaddr + 0x90UL, frameHash)
-        SipAbi.WriteU64(resultVaddr + 0x98UL, picoElfOk)
-        SipAbi.WriteU64(resultVaddr + 0xA0UL, picoPeOk)
-        SipAbi.WriteU64(resultVaddr + 0xA8UL, picoFrameHash)
-        SipAbi.WriteU64(resultVaddr + 0xB0UL, cRustElfOk)
-        SipAbi.WriteU64(resultVaddr + 0xB8UL, cWin64PeOk)
-        SipAbi.WriteU64(resultVaddr + 0xC0UL, cRustFsOk)
-        SipAbi.WriteU64(resultVaddr + 0xC8UL, cRustFrameHash)
-        SipAbi.WriteU64(resultVaddr + 0xD0UL, consoleCOk)
-        SipAbi.WriteU64(resultVaddr + 0xD8UL, consoleRustOk)
-        SipAbi.WriteU64(resultVaddr + 0xE0UL, consoleHash)
-        SipAbi.WriteU64(resultVaddr + 0xE8UL, usbXhciOk)
-        SipAbi.WriteU64(resultVaddr + 0xF0UL, netIpv4Ok)
-        SipAbi.WriteU64(resultVaddr + 0xF8UL, ioDigest)
-        SipAbi.WriteU64(resultVaddr + 0x100UL, dynElfCppOk)
-        SipAbi.WriteU64(resultVaddr + 0x108UL, win64Dx12Ok)
-        SipAbi.WriteU64(resultVaddr + 0x110UL, vendorGpuOk)
-        SipAbi.WriteU64(resultVaddr + 0x118UL, dx12FrameHash)
-        SipAbi.WriteU64(resultVaddr + 0x120UL, scalePacingOk)
-        SipAbi.WriteU64(resultVaddr + 0x128UL, frameP50Us)
-        SipAbi.WriteU64(resultVaddr + 0x130UL, frameP99Us)
-        SipAbi.WriteU64(resultVaddr + 0x138UL, frameP100Us)
-        SipAbi.MemoryFence()
-        SipAbi.WriteU64(resultVaddr + 0x00UL, 1UL)
-        SipAbi.MemoryFence()
-
-        var wakeLoops uint64 = 0UL
-        while SipAbi.ReadU64(resultVaddr + 0x58UL) == 0UL {
-            var svcIdx uint64 = 0UL
-            let wSt = SipAbi.WaitSetWait(0UL, serviceEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out svcIdx)
-            if wSt != 0L {
-                ServiceBus.ShutdownAllServices()
-                SipAbi.WriteU64(resultVaddr + 0x38UL, 0xDEAD57C1UL)
-                SipAbi.MemoryFence()
-                return
-            }
-            wakeLoops = wakeLoops + 1UL
-            SipAbi.WriteU64(resultVaddr + 0x38UL, 0x53564341434B0000UL + wakeLoops)
-            SipAbi.MemoryFence()
-        }
         ServiceBus.ShutdownAllServices()
+
+        let _ = RootSystemConsole.RequestAudit()
+        let irqsBefore = RootSystemConsole.ReadSnapshotSlot(65UL) & 0xFFFFFFFFUL
+        let spinEnd = SipAbi.ReadTsc() + (tscHz / 50UL)
+        while SipAbi.ReadTsc() < spinEnd {
+            SipAbi.SpinPause()
+        }
+        let postAuditOk = RootSystemConsole.RequestAudit()
+        let irqsAfter = RootSystemConsole.ReadSnapshotSlot(65UL) & 0xFFFFFFFFUL
+        let idleIrqs = if irqsAfter >= irqsBefore {
+            irqsAfter - irqsBefore
+        } else {
+            0xDEADUL
+        }
+
+        RootSystemConsole.BeginEvent(
+            "boot",
+            "tickless_idle",
+            if idleIrqs == 0UL {
+                "pass"
+            } else {
+                "fail"
+            }
+        )
+        RootSystemConsole.FieldDec("cpus", cpuCount)
+        RootSystemConsole.FieldDec("timer_irqs", idleIrqs)
+        RootSystemConsole.EndEvent()
+
+        RootSystemConsole.BeginEvent("boot", "root_handoff", "pass")
+        RootSystemConsole.FieldDec("tsc_hz", tscHz)
+        RootSystemConsole.FieldDec("child_ipc", 1UL)
+        RootSystemConsole.FieldDec("vmo_reply", 1UL)
+        RootSystemConsole.FieldDec("selective_vmo", 1UL)
+        RootSystemConsole.FieldDec("images_verified", verifiedImages)
+        RootSystemConsole.FieldDec("live_sup_audit", liveSupAudit)
+        RootSystemConsole.FieldDec("gop_handoff", gopOk)
+        RootSystemConsole.FieldDec("gpu_pci", gpuOk)
+        RootSystemConsole.FieldDec("runtime_diag", diagOk)
+        RootSystemConsole.FieldDec("svc_bus", svcBusOk)
+        RootSystemConsole.FieldDec("fs_persisted", fsPersistedOk)
+        RootSystemConsole.FieldDec("shell_pipes", shellPipesOk)
+        RootSystemConsole.FieldDec("gpu_vk", gpuVkOk)
+        RootSystemConsole.FieldDec("vk_comp", vkCompOk)
+        RootSystemConsole.FieldHex("frame_hash", frameHash)
+        RootSystemConsole.FieldDec("pico_elf", picoElfOk)
+        RootSystemConsole.FieldDec("pico_pe", picoPeOk)
+        RootSystemConsole.FieldHex("pico_frame_hash", picoFrameHash)
+        RootSystemConsole.FieldDec("c_rust_elf", cRustElfOk)
+        RootSystemConsole.FieldDec("c_win64_pe", cWin64PeOk)
+        RootSystemConsole.FieldDec("c_rust_fs", cRustFsOk)
+        RootSystemConsole.FieldHex("c_rust_frame_hash", cRustFrameHash)
+        RootSystemConsole.FieldDec("console_c", consoleCOk)
+        RootSystemConsole.FieldDec("console_rust", consoleRustOk)
+        RootSystemConsole.FieldHex("console_hash", consoleHash)
+        RootSystemConsole.FieldDec("usb_xhci", usbXhciOk)
+        RootSystemConsole.FieldDec("net_ipv4", netIpv4Ok)
+        RootSystemConsole.FieldHex("io_digest", ioDigest)
+        RootSystemConsole.FieldDec("dyn_elf_cpp", dynElfCppOk)
+        RootSystemConsole.FieldDec("win64_dx12", win64Dx12Ok)
+        RootSystemConsole.FieldDec("vendor_gpu", vendorGpuOk)
+        RootSystemConsole.FieldHex("dx12_frame_hash", dx12FrameHash)
+        RootSystemConsole.FieldDec("scale_pacing", scalePacingOk)
+        RootSystemConsole.FieldDec("frame_p50_us", frameP50Us)
+        RootSystemConsole.FieldDec("frame_p99_us", frameP99Us)
+        RootSystemConsole.FieldDec("frame_p100_us", frameP100Us)
+        RootSystemConsole.EndEvent()
+
+        RootSystemConsole.EmitCurrentAuditEvent("boot", "audit")
+        if !postAuditOk || liveSupAudit != 1UL || idleIrqs != 0UL {
+            RootSystemConsole.WriteLine("[FAIL] Post-shutdown audit or tickless idle check failed")
+            RootSystemConsole.RequestHalt(1UL)
+            return
+        }
+
+        RootSystemConsole.BeginEvent("boot", "ready", "pass")
+        RootSystemConsole.FieldDec("auto_halt", 1UL)
+        RootSystemConsole.EndEvent()
+        RootSystemConsole.WriteLine("[PASS] BOOT_READY")
+        RootSystemConsole.RequestHalt(0UL)
     }
 
     /// Launches DIAG.EXE relocated at 0x0000_0002_4000_0000, transfers result, BootInfo, and GOP handles, waits for completion, and reclaims all child resources.
@@ -844,7 +494,7 @@ public shared class SupervisorProgram {
         let gopVmoHandle = SipAbi.ReadU64(bootInfoVaddr + 0x50UL)
         let gopByteLen = SipAbi.ReadU64(bootInfoVaddr + 0x60UL)
         let diagResBase uint64 = 0x0000008008800000UL
-        let trackedBuf = resultVaddr + 0x200UL
+        let trackedBuf = resultVaddr + 0x240UL
         var diagResVmo uint64 = 0UL
         var mapped uint64 = 0UL
         if SipAbi.VmoCreate(4096UL, out diagResVmo) != 0L || SipAbi.VmoMap(
@@ -953,7 +603,7 @@ public shared class SupervisorProgram {
     private func VerifyBootImageInventory(bootInfoVaddr uint64) uint64 {
         let imgCount = uint64(SipAbi.ReadU32(bootInfoVaddr + 0x30UL))
         let imgTableOff = uint64(SipAbi.ReadU32(bootInfoVaddr + 0x34UL))
-        if imgCount == 0UL || imgCount > 64UL || imgTableOff < 128UL {
+        if imgCount == 0UL || imgCount > 240UL || imgTableOff < 128UL {
             return 0UL
         }
 
@@ -992,341 +642,6 @@ public shared class SupervisorProgram {
             i = i + 1UL
         }
         return imgCount
-    }
-
-    /// Locates the NVMe root DeviceCap and NVME.EXE image in BasaltBootInfo, then executes 3 autonomous Ring-3 launches (2 crash replacements).
-    /// @param bootInfoVaddr Virtual base address of the read-only BasaltBootInfo VMO.
-    /// @param seed Deterministic run seed.
-    /// @param resultVaddr Virtual base address of the 4 KiB result telemetry VMO.
-    private func RunAutonomousNvmeLifecycle(bootInfoVaddr uint64, seed uint64, resultVaddr uint64) void {
-        var rootDevCap uint64 = 0UL
-        var bar0Size uint64 = 0UL
-        var msixVectors uint64 = 0UL
-        if !FindNvmeBootDevice(bootInfoVaddr, out rootDevCap, out bar0Size, out msixVectors) {
-            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1201UL)
-            SipAbi.MemoryFence()
-            return
-        }
-
-        var nvmeImgVmo uint64 = 0UL
-        var nvmeImgBytes uint64 = 0UL
-        if !FindBootImage(bootInfoVaddr, ImageTagNvme, out nvmeImgVmo, out nvmeImgBytes) {
-            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1202UL)
-            SipAbi.MemoryFence()
-            return
-        }
-
-        let faultRingBase uint64 = 0x0000008008000000UL
-        let coordBase uint64 = 0x0000008009000000UL
-        let trackedBuf = resultVaddr + 0x200UL
-        var faultRingVmo uint64 = 0UL
-        var faultEp uint64 = 0UL
-        var faultPeerEp uint64 = 0UL
-        var coordVmo uint64 = 0UL
-        var mapped uint64 = 0UL
-        if SipAbi.VmoCreate(4096UL, out faultRingVmo) != 0L || SipAbi.VmoMap(
-            0UL,
-            faultRingVmo,
-            faultRingBase,
-            0UL,
-            4096UL,
-            SipAbi.ProtReadWrite,
-            out mapped
-        ) != 0L ||
-            SipAbi.ChannelCreate(faultRingVmo, 16UL, out faultEp, out faultPeerEp) != 0L || SipAbi.VmoCreate(
-            4096UL,
-            out coordVmo
-        ) != 0L ||
-            SipAbi.VmoMap(0UL, coordVmo, coordBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L {
-            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1203UL)
-            SipAbi.MemoryFence()
-            return
-        }
-
-        let leaseRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer |
-        SipAbi.RightsManage
-        var totalIrqs uint64 = 0UL
-        var faultsMatched uint64 = 0UL
-        var iovaRecycleAll uint64 = 1UL
-        var inst uint64 = 1UL
-        while inst <= 3UL {
-            var z uint64 = 0UL
-            while z < 128UL {
-                SipAbi.WriteU64(coordBase + z, 0UL)
-                z = z + 8UL
-            }
-            SipAbi.WriteU64(coordBase + 0x00UL, inst)
-            SipAbi.WriteU64(coordBase + 0x08UL, seed)
-            SipAbi.WriteU64(coordBase + 0x10UL, bar0Size)
-            SipAbi.WriteU64(coordBase + 0x18UL, msixVectors)
-            SipAbi.MemoryFence()
-
-            let launchTag = 0x5000UL + inst
-            var trackedCount uint64 = 0UL
-            var childTask uint64 = 0UL
-            var childThread uint64 = 0UL
-            var supBootEp uint64 = 0UL
-            var bootRingVmo uint64 = 0UL
-            if !Ring3PeChildLauncher.LaunchPeChild(
-                nvmeImgVmo,
-                nvmeImgBytes,
-                0UL,
-                faultEp,
-                launchTag,
-                trackedBuf,
-                out trackedCount,
-                out childTask,
-                out childThread,
-                out supBootEp,
-                out bootRingVmo
-            ) {
-                SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1210UL + inst)
-                SipAbi.MemoryFence()
-                return
-            }
-
-            var derivedDevCap uint64 = 0UL
-            var coordGrant uint64 = 0UL
-            var slotTok uint64 = 0UL
-            if SipAbi.CapGrant(rootDevCap, leaseRights, out derivedDevCap) != 0L || SipAbi.VmoGrant(
-                coordVmo,
-                SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer,
-                out coordGrant
-            ) != 0L ||
-                SipAbi.HandleTransferSend(supBootEp, derivedDevCap, out slotTok) != 0L || SipAbi.HandleTransferSend(
-                supBootEp,
-                coordGrant,
-                out slotTok
-            ) != 0L {
-                Ring3PeChildLauncher.CleanupTrackedVmos(trackedBuf, trackedCount)
-                let _ = SipAbi.CapRevoke(rootDevCap, 0UL)
-                let _ = SipAbi.CapRevoke(childThread, 0UL)
-                let _ = SipAbi.CapRevoke(childTask, 0UL)
-                let _ = SipAbi.CapRevoke(supBootEp, 0UL)
-                let _ = SipAbi.CapRevoke(bootRingVmo, 1UL)
-                SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1220UL + inst)
-                SipAbi.MemoryFence()
-                return
-            }
-
-            var waitIdx uint64 = 0UL
-            if SipAbi.WaitSetWait(0UL, supBootEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx) != 0L {
-                SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1230UL + inst)
-                SipAbi.MemoryFence()
-                return
-            }
-            SipAbi.MemoryFence()
-            if SipAbi.ReadU64(coordBase + 0x20UL) != 1UL {
-                SipAbi.WriteU64(resultVaddr + 0x08UL, SipAbi.ReadU64(coordBase + 0x20UL))
-                SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1240UL + inst)
-                SipAbi.MemoryFence()
-                return
-            }
-            totalIrqs = totalIrqs + SipAbi.ReadU64(coordBase + 0x40UL) + SipAbi.ReadU64(coordBase + 0x48UL)
-            if SipAbi.ReadU64(coordBase + 0x50UL) != 1UL {
-                iovaRecycleAll = 0UL
-            }
-
-            if inst < 3UL {
-                var faultTask uint64 = 0UL
-                var faultKind uint64 = 0UL
-                var faultAddr uint64 = 0UL
-                var frozenToken uint64 = 0UL
-                if !DrainNextFaultRecord(
-                    faultEp,
-                    faultRingBase,
-                    out faultTask,
-                    out faultKind,
-                    out faultAddr,
-                    out frozenToken
-                ) ||
-                    faultTask != launchTag ||
-                    faultKind != 14UL ||
-                    faultAddr != 0x0FE0UL {
-                    SipAbi.WriteU64(resultVaddr + 0x08UL, faultTask)
-                    SipAbi.WriteU64(resultVaddr + 0x10UL, faultKind)
-                    SipAbi.WriteU64(resultVaddr + 0x18UL, faultAddr)
-                    SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1250UL + inst)
-                    SipAbi.MemoryFence()
-                    return
-                }
-                faultsMatched = faultsMatched + 1UL
-            }
-
-            let _ = SipAbi.WaitSetWait(0UL, childThread, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
-            if SipAbi.CapRevoke(rootDevCap, 0UL) != 0L {
-                SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1260UL + inst)
-                SipAbi.MemoryFence()
-                return
-            }
-            let _ = SipAbi.CapRevoke(childThread, 0UL)
-            if SipAbi.CapRevoke(childTask, 0UL) != 0L || SipAbi.CapRevoke(childTask, 0UL) != -2L {
-                SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1270UL + inst)
-                SipAbi.MemoryFence()
-                return
-            }
-            let _ = SipAbi.CapRevoke(supBootEp, 0UL)
-            let _ = SipAbi.CapRevoke(bootRingVmo, 1UL)
-            Ring3PeChildLauncher.CleanupTrackedVmos(trackedBuf, trackedCount)
-            inst = inst + 1UL
-        }
-
-        if !VerifyTombstoneRetentionAndSlotReuse(faultEp, faultRingBase, coordBase) {
-            let _ = SipAbi.CapRevoke(faultEp, 0UL)
-            let _ = SipAbi.CapRevoke(faultPeerEp, 0UL)
-            let _ = SipAbi.VmoUnmap(0UL, faultRingVmo, faultRingBase, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(faultRingVmo, 1UL)
-            let _ = SipAbi.VmoUnmap(0UL, coordVmo, coordBase, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(coordVmo, 1UL)
-            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1280UL)
-            SipAbi.MemoryFence()
-            return
-        }
-
-        let _ = SipAbi.CapRevoke(faultEp, 0UL)
-        let _ = SipAbi.CapRevoke(faultPeerEp, 0UL)
-        let _ = SipAbi.VmoUnmap(0UL, faultRingVmo, faultRingBase, 0UL, 4096UL)
-        let _ = SipAbi.CapRevoke(faultRingVmo, 1UL)
-        let _ = SipAbi.VmoUnmap(0UL, coordVmo, coordBase, 0UL, 4096UL)
-        let _ = SipAbi.CapRevoke(coordVmo, 1UL)
-
-        SipAbi.WriteU64(resultVaddr + 0x08UL, 2UL)
-        SipAbi.WriteU64(resultVaddr + 0x10UL, totalIrqs)
-        SipAbi.WriteU64(resultVaddr + 0x18UL, iovaRecycleAll)
-        SipAbi.WriteU64(resultVaddr + 0x20UL, faultsMatched)
-        SipAbi.WriteU64(resultVaddr + 0x28UL, 0UL)
-        SipAbi.MemoryFence()
-        SipAbi.WriteU64(resultVaddr + 0x00UL, 1UL)
-        SipAbi.MemoryFence()
-    }
-
-    /// Launches the immutable frozen-ABI compatibility binary ABIV1.EXE from Ring 3 with a derived DeviceCap lease.
-    /// @param bootInfoVaddr Virtual base address of the read-only BasaltBootInfo VMO.
-    /// @param seed Deterministic run seed.
-    /// @param resultVaddr Virtual base address of the 4 KiB result telemetry VMO.
-    private func RunAbiBinaryCompatV1(bootInfoVaddr uint64, seed uint64, resultVaddr uint64) void {
-        var rootDevCap uint64 = 0UL
-        var bar0Size uint64 = 0UL
-        var msixVectors uint64 = 0UL
-        if !FindNvmeBootDevice(bootInfoVaddr, out rootDevCap, out bar0Size, out msixVectors) {
-            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1301UL)
-            SipAbi.MemoryFence()
-            return
-        }
-
-        var abiImgVmo uint64 = 0UL
-        var abiImgBytes uint64 = 0UL
-        if !FindBootImage(bootInfoVaddr, ImageTagAbiV1, out abiImgVmo, out abiImgBytes) {
-            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1302UL)
-            SipAbi.MemoryFence()
-            return
-        }
-
-        let bootInfoVmoHandle = SipAbi.ReadU64(bootInfoVaddr + 0x20UL)
-        let clientResBase uint64 = 0x0000008009000000UL
-        let trackedBuf = resultVaddr + 0x200UL
-        var clientResVmo uint64 = 0UL
-        var mapped uint64 = 0UL
-        if SipAbi.VmoCreate(4096UL, out clientResVmo) != 0L || SipAbi.VmoMap(
-            0UL,
-            clientResVmo,
-            clientResBase,
-            0UL,
-            4096UL,
-            SipAbi.ProtReadWrite,
-            out mapped
-        ) != 0L {
-            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1303UL)
-            SipAbi.MemoryFence()
-            return
-        }
-        var z uint64 = 0UL
-        while z < 128UL {
-            SipAbi.WriteU64(clientResBase + z, 0UL)
-            z = z + 8UL
-        }
-        SipAbi.WriteU64(clientResBase + 0x60UL, seed)
-        SipAbi.WriteU64(clientResBase + 0x68UL, bar0Size)
-        SipAbi.WriteU64(clientResBase + 0x70UL, msixVectors)
-        SipAbi.MemoryFence()
-
-        var trackedCount uint64 = 0UL
-        var childTask uint64 = 0UL
-        var childThread uint64 = 0UL
-        var supBootEp uint64 = 0UL
-        var bootRingVmo uint64 = 0UL
-        if !Ring3PeChildLauncher.LaunchPeChild(
-            abiImgVmo,
-            abiImgBytes,
-            SipAbi.TaskFlagPicoProcess,
-            0UL,
-            0xAB100001UL,
-            trackedBuf,
-            out trackedCount,
-            out childTask,
-            out childThread,
-            out supBootEp,
-            out bootRingVmo
-        ) {
-            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1304UL)
-            SipAbi.MemoryFence()
-            return
-        }
-
-        let leaseRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer |
-        SipAbi.RightsManage
-        var derivedDevCap uint64 = 0UL
-        var resGrant uint64 = 0UL
-        var bootGrant uint64 = 0UL
-        var slotTok uint64 = 0UL
-        if SipAbi.CapGrant(rootDevCap, leaseRights, out derivedDevCap) != 0L || SipAbi.VmoGrant(
-            clientResVmo,
-            SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer,
-            out resGrant
-        ) != 0L ||
-            SipAbi.VmoGrant(
-            bootInfoVmoHandle,
-            SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer,
-            out bootGrant
-        ) != 0L ||
-            SipAbi.HandleTransferSend(supBootEp, resGrant, out slotTok) != 0L || SipAbi.HandleTransferSend(
-            supBootEp,
-            bootGrant,
-            out slotTok
-        ) != 0L ||
-            SipAbi.HandleTransferSend(supBootEp, derivedDevCap, out slotTok) != 0L {
-            SipAbi.WriteU64(resultVaddr + 0x00UL, 0xDEAD1305UL)
-            SipAbi.MemoryFence()
-            return
-        }
-
-        var waitIdx uint64 = 0UL
-        let _ = SipAbi.WaitSetWait(0UL, supBootEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
-        let _ = SipAbi.WaitSetWait(0UL, childThread, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
-        SipAbi.MemoryFence()
-
-        let statusWord = SipAbi.ReadU64(clientResBase + 0x00UL)
-        let callsVerified = SipAbi.ReadU64(clientResBase + 0x08UL)
-        let statusChecks = SipAbi.ReadU64(clientResBase + 0x10UL)
-        let layoutOk = SipAbi.ReadU64(clientResBase + 0x18UL)
-        let regLeaks = SipAbi.ReadU64(clientResBase + 0x20UL)
-
-        let _ = SipAbi.CapRevoke(rootDevCap, 0UL)
-        let _ = SipAbi.CapRevoke(childThread, 0UL)
-        let _ = SipAbi.CapRevoke(childTask, 0UL)
-        let _ = SipAbi.CapRevoke(supBootEp, 0UL)
-        let _ = SipAbi.CapRevoke(bootRingVmo, 1UL)
-        Ring3PeChildLauncher.CleanupTrackedVmos(trackedBuf, trackedCount)
-        let _ = SipAbi.VmoUnmap(0UL, clientResVmo, clientResBase, 0UL, 4096UL)
-        let _ = SipAbi.CapRevoke(clientResVmo, 1UL)
-
-        SipAbi.WriteU64(resultVaddr + 0x08UL, callsVerified)
-        SipAbi.WriteU64(resultVaddr + 0x10UL, statusChecks)
-        SipAbi.WriteU64(resultVaddr + 0x18UL, layoutOk)
-        SipAbi.WriteU64(resultVaddr + 0x20UL, regLeaks)
-        SipAbi.MemoryFence()
-        SipAbi.WriteU64(resultVaddr + 0x00UL, statusWord)
-        SipAbi.MemoryFence()
     }
 
     /// Searches the BasaltBootInfo device directory for the PCIe NVMe controller entry and validates its BAR0 and MSI-X metadata.
@@ -1417,159 +732,30 @@ public shared class SupervisorProgram {
         return false
     }
 
-    /// Verifies live Ring-3 faulted tombstone retention until parent CapRevoke, OutOfMemory at 63 retained tombstones, and task slot reuse after close.
-    /// @param faultEp Supervisor fault channel endpoint handle.
-    /// @param faultRingBase Mapped virtual base address of the fault ring VMO.
-    /// @param scratchVaddr Mapped 4 KiB read-write scratch buffer for retaining child task handles.
-    /// @returns True when tombstone retention, table exhaustion, close status transitions, and slot reuse all match the V1 contract.
-    private func VerifyTombstoneRetentionAndSlotReuse(faultEp uint64, faultRingBase uint64, scratchVaddr uint64) bool {
-        let codeScratch uint64 = 0x000000800A000000UL
-        let childCodeBase uint64 = 0x0000002000000000UL
-        var codeVmo uint64 = 0UL
+    /// Pre-allocates intermediate user page-table frames for fixed Supervisor qualification scratch windows before baseline audit capture.
+    private func PrewarmSysqualScratchPageTables() void {
+        var vmo uint64 = 0UL
+        if SipAbi.VmoCreate(4096UL, out vmo) != 0L {
+            return
+        }
+        TouchSysqualWindow(vmo, 0x0000008005000000UL)
+        TouchSysqualWindow(vmo, 0x0000008005800000UL)
+        TouchSysqualWindow(vmo, 0x0000008006000000UL)
+        TouchSysqualWindow(vmo, 0x0000008007000000UL)
+        TouchSysqualWindow(vmo, 0x0000008008800000UL)
+        TouchSysqualWindow(vmo, 0x0000008010000000UL)
+        TouchSysqualWindow(vmo, 0x0000008012000000UL)
+        TouchSysqualWindow(vmo, 0x0000008020000000UL)
+        let _ = SipAbi.CapRevoke(vmo, 1UL)
+    }
+
+    /// Maps and unmaps one 4 KiB page at <paramref name="vaddr"/> to materialize its intermediate page-table frame.
+    /// @param vmo Temporary 4 KiB VMO handle.
+    /// @param vaddr 4 KiB-aligned Ring-3 scratch virtual address.
+    private func TouchSysqualWindow(vmo uint64, vaddr uint64) void {
         var mapped uint64 = 0UL
-        if SipAbi.VmoCreate(4096UL, out codeVmo) != 0L {
-            return false
+        if SipAbi.VmoMap(0UL, vmo, vaddr, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) == 0L {
+            let _ = SipAbi.VmoUnmap(0UL, vmo, vaddr, 0UL, 4096UL)
         }
-        if SipAbi.VmoMap(0UL, codeVmo, codeScratch, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L {
-            let _ = SipAbi.CapRevoke(codeVmo, 1UL)
-            return false
-        }
-        SipAbi.WriteU8(codeScratch + 0UL, 0x0F)
-        SipAbi.WriteU8(codeScratch + 1UL, 0x0B)
-        SipAbi.MemoryFence()
-        let _ = SipAbi.VmoUnmap(0UL, codeVmo, codeScratch, 0UL, 4096UL)
-
-        var rxGrant uint64 = 0UL
-        if SipAbi.VmoGrant(codeVmo, SipAbi.RightsRead | SipAbi.RightsExecute | SipAbi.RightsMap, out rxGrant) != 0L {
-            let _ = SipAbi.CapRevoke(codeVmo, 1UL)
-            return false
-        }
-
-        var ok = true
-        var heldCount uint64 = 0UL
-        while heldCount < 63UL {
-            let tag = 0x5200UL + heldCount
-            var childTask uint64 = 0UL
-            var ignoredBoot uint64 = 0UL
-            var childTh uint64 = 0UL
-            var waitIdx uint64 = 0UL
-            if SipAbi.TaskCreateWithBootstrap(
-                SipAbi.TaskFlagFaultTag,
-                faultEp,
-                0UL,
-                tag,
-                out childTask,
-                out ignoredBoot
-            ) != 0L {
-                ok = false
-                break
-            }
-            if SipAbi.VmoMap(childTask, rxGrant, childCodeBase, 0UL, 4096UL, SipAbi.ProtReadExec, out mapped) != 0L ||
-                SipAbi.ThreadSpawn(childTask, childCodeBase, 0UL, 0UL, out childTh) != 0L {
-                let _ = SipAbi.CapRevoke(childTask, 0UL)
-                ok = false
-                break
-            }
-            let _ = SipAbi.WaitSetWait(0UL, childTh, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
-            let thCloseSt = SipAbi.CapRevoke(childTh, 0UL)
-            var fTask uint64 = 0UL
-            var fKind uint64 = 0UL
-            var fAddr uint64 = 0UL
-            var fFrozen uint64 = 0UL
-            let drained = DrainNextFaultRecord(faultEp, faultRingBase, out fTask, out fKind, out fAddr, out fFrozen)
-            let deadMapSt = SipAbi.VmoMap(
-                childTask,
-                rxGrant,
-                childCodeBase + 0x1000UL,
-                0UL,
-                4096UL,
-                SipAbi.ProtRead,
-                out mapped
-            )
-            SipAbi.WriteU64(scratchVaddr + (heldCount * 8UL), childTask)
-            heldCount = heldCount + 1UL
-            if thCloseSt != 0L || !drained || fTask != tag || fKind != 6UL || fFrozen != 0UL || deadMapSt != -2L {
-                ok = false
-                break
-            }
-        }
-
-        if ok {
-            var overflowTask uint64 = 0UL
-            var overflowBoot uint64 = 0UL
-            if SipAbi.TaskCreateWithBootstrap(
-                SipAbi.TaskFlagFaultTag,
-                faultEp,
-                0UL,
-                0x5299UL,
-                out overflowTask,
-                out overflowBoot
-            ) != -5L {
-                if overflowTask != 0UL {
-                    let _ = SipAbi.CapRevoke(overflowTask, 0UL)
-                }
-                ok = false
-            }
-        }
-
-        var idx uint64 = 0UL
-        while idx < heldCount {
-            let held = SipAbi.ReadU64(scratchVaddr + (idx * 8UL))
-            if SipAbi.CapRevoke(held, 0UL) != 0L || SipAbi.CapRevoke(held, 0UL) != -2L {
-                ok = false
-            }
-            idx = idx + 1UL
-        }
-
-        if ok {
-            var reusedTask uint64 = 0UL
-            var reusedBoot uint64 = 0UL
-            var reusedTh uint64 = 0UL
-            var waitIdx uint64 = 0UL
-            if SipAbi.TaskCreateWithBootstrap(
-                SipAbi.TaskFlagFaultTag,
-                faultEp,
-                0UL,
-                0x52FFUL,
-                out reusedTask,
-                out reusedBoot
-            ) != 0L {
-                ok = false
-            } else {
-                if SipAbi.VmoMap(
-                    reusedTask,
-                    rxGrant,
-                    childCodeBase,
-                    0UL,
-                    4096UL,
-                    SipAbi.ProtReadExec,
-                    out mapped
-                ) != 0L ||
-                    SipAbi.ThreadSpawn(reusedTask, childCodeBase, 0UL, 0UL, out reusedTh) != 0L {
-                    ok = false
-                } else {
-                    let _ = SipAbi.WaitSetWait(0UL, reusedTh, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
-                    let thCloseSt = SipAbi.CapRevoke(reusedTh, 0UL)
-                    var fTask uint64 = 0UL
-                    var fKind uint64 = 0UL
-                    var fAddr uint64 = 0UL
-                    var fFrozen uint64 = 0UL
-                    if thCloseSt != 0L ||
-                        !DrainNextFaultRecord(faultEp, faultRingBase, out fTask, out fKind, out fAddr, out fFrozen) ||
-                        fTask != 0x52FFUL ||
-                        fKind != 6UL ||
-                        fFrozen != 0UL {
-                        ok = false
-                    }
-                }
-                if SipAbi.CapRevoke(reusedTask, 0UL) != 0L || SipAbi.CapRevoke(reusedTask, 0UL) != -2L {
-                    ok = false
-                }
-            }
-        }
-
-        let _ = SipAbi.CapRevoke(rxGrant, 0UL)
-        let _ = SipAbi.CapRevoke(codeVmo, 1UL)
-        return ok
     }
 }

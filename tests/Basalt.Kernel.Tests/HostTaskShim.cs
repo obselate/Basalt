@@ -76,11 +76,17 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Physical address of the task private PML4 table.</summary>
         internal ulong Pml4Physical;
 
+        /// <summary>Per-task monotonically incremented epoch bumped strictly under VmoLock whenever this task's PML4 changes.</summary>
+        internal ulong Pml4MutationEpoch;
+
+        /// <summary>Count of allocated intermediate user page-table frames (PDPT, PD, PT) in this task's PML4.</summary>
+        internal uint UserTableFrameCount;
+
+        /// <summary>One-based identifier of the parent task holding the linear Manage capability for this task, or 0 for root tasks.</summary>
+        internal uint ParentTaskId;
+
         /// <summary>Simulated physical address of the task trampoline frame.</summary>
         internal ulong TrampolinePhys;
-
-        /// <summary>Simulated physical address of an optional single-page raw code frame, or 0.</summary>
-        internal ulong CodePhys;
 
         /// <summary>Inspector handle token assigned when frozen on fault.</summary>
         internal ulong FrozenInspectorToken;
@@ -109,8 +115,8 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Explicit alignment padding.</summary>
         internal ushort TaskMetaPad;
 
-        /// <summary>Fixed array of 256 16-byte <see cref="CapabilitySlot"/> records.</summary>
-        internal fixed byte HandleSlots[256 * 16];
+        /// <summary>Fixed array of 512 16-byte <see cref="CapabilitySlot"/> records.</summary>
+        internal fixed byte HandleSlots[512 * 16];
     }
 
     /// <summary>Static storage buffer holding up to 64 host-test <see cref="TaskControlBlock"/> entries.</summary>
@@ -118,7 +124,7 @@ namespace Basalt.Kernel.Tasks
     internal unsafe struct TaskTableStorage
     {
         /// <summary>Raw byte backing store sized for 64 task control blocks.</summary>
-        internal fixed byte Bytes[64 * 4352];
+        internal fixed byte Bytes[64 * 8576];
     }
 
     /// <summary>Tracks ownership, completion, and hardware teardown status for one consumed task management close in host tests.</summary>
@@ -150,12 +156,12 @@ namespace Basalt.Kernel.Tasks
         internal byte Reserved;
     }
 
-    /// <summary>Static storage buffer holding up to 256 host-test <see cref="CloseRegistration"/> entries.</summary>
+    /// <summary>Static storage buffer holding up to 512 host-test <see cref="CloseRegistration"/> entries.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct CloseRegistrationStorage
     {
-        /// <summary>Raw byte backing store sized for 256 close registration entries.</summary>
-        internal fixed byte Bytes[256 * 20];
+        /// <summary>Raw byte backing store sized for 512 close registration entries.</summary>
+        internal fixed byte Bytes[512 * 20];
     }
 
     /// <summary>Provides the host-test task and capability-table harness delegating slot logic to shared <see cref="CapabilityTableOps"/>.</summary>
@@ -165,10 +171,13 @@ namespace Basalt.Kernel.Tasks
         internal const int MaxTasks = 64;
 
         /// <summary>Maximum number of concurrent task close registrations supported.</summary>
-        internal const int MaxCloseRegistrations = 256;
+        internal const int MaxCloseRegistrations = 512;
+
+        /// <summary>Maximum number of child task close registrations queued in a single stack worklist.</summary>
+        internal const int MaxWorklistRegs = 128;
 
         /// <summary>Maximum number of capability handle slots per task.</summary>
-        internal const int MaxHandlesPerTask = 256;
+        internal const int MaxHandlesPerTask = 512;
 
         /// <summary>Maximum wall-clock milliseconds allowed for any host teardown spin wait before failing fast.</summary>
         private const long MaxHostSpinMs = 5000L;
@@ -342,7 +351,7 @@ namespace Basalt.Kernel.Tasks
             fixed (TicketSpinLock* tlk = &TaskLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
-                TaskControlBlock* task = CreateTaskInternalLocked(flags, 0, 0);
+                TaskControlBlock* task = CreateTaskInternalLocked(flags);
                 IrqSpinLock.Release(tlk, tok);
                 return task;
             }
@@ -350,10 +359,8 @@ namespace Basalt.Kernel.Tasks
 
         /// <summary>Allocates a simulated Ring-3 task while the caller holds <see cref="TaskLock"/>.</summary>
         /// <param name="flags">Fault and isolation policy flags.</param>
-        /// <param name="unusedPayloadStart">Unused raw payload start address matching Ring-0 signature.</param>
-        /// <param name="unusedPayloadLength">Unused raw payload length matching Ring-0 signature.</param>
         /// <returns>Pointer to the initialized task, or null on failure.</returns>
-        internal static TaskControlBlock* CreateTaskInternalLocked(TaskFlags flags, ulong unusedPayloadStart, ulong unusedPayloadLength)
+        internal static TaskControlBlock* CreateTaskInternalLocked(TaskFlags flags)
         {
             int slot = -1;
             for (int i = 0; i < MaxTasks; i++)
@@ -384,6 +391,11 @@ namespace Basalt.Kernel.Tasks
             {
                 nextGen = 1u;
             }
+            ulong nextEpoch = task->Pml4MutationEpoch + 1UL;
+            if (nextEpoch == 0UL)
+            {
+                nextEpoch = 1UL;
+            }
             task->TaskId = (uint)(slot + 1);
             task->State = TaskState.Ready;
             task->Flags = flags;
@@ -398,8 +410,10 @@ namespace Basalt.Kernel.Tasks
             task->FaultCorrelationId = task->TaskId;
             task->ActiveCpuMask = 0;
             task->Pml4Physical = pml4;
+            task->Pml4MutationEpoch = nextEpoch;
+            task->UserTableFrameCount = 0u;
+            task->ParentTaskId = 0u;
             task->TrampolinePhys = tramp;
-            task->CodePhys = 0;
             task->FrozenInspectorToken = 0;
             task->FirstFreeSlot = 0;
             task->ManageHandleRefCount = 0;
@@ -502,11 +516,38 @@ namespace Basalt.Kernel.Tasks
             }
         }
 
+        /// <summary>Reports whether <paramref name="candidateAncestorId"/> equals <paramref name="taskId"/> or lies on its parent-ownership ancestor chain while holding <see cref="TaskLock"/>.</summary>
+        /// <param name="candidateAncestorId">One-based task identifier being checked as a potential cycle ancestor.</param>
+        /// <param name="taskId">One-based receiving task identifier.</param>
+        /// <returns>True when transferring management of <paramref name="candidateAncestorId"/> to <paramref name="taskId"/> would create an ownership cycle.</returns>
+        internal static bool IsAncestorOrSelfLocked(uint candidateAncestorId, uint taskId)
+        {
+            if (candidateAncestorId == 0u || taskId == 0u)
+            {
+                return false;
+            }
+            uint cursor = taskId;
+            for (int depth = 0; depth < MaxTasks && cursor != 0u; depth++)
+            {
+                if (cursor == candidateAncestorId)
+                {
+                    return true;
+                }
+                TaskControlBlock* cur = GetTaskById(cursor);
+                if (cur == null || cur->State == TaskState.Free)
+                {
+                    return false;
+                }
+                cursor = cur->ParentTaskId;
+            }
+            return false;
+        }
+
         /// <summary>Allocates a close registration entry pinned to <paramref name="targetTaskId"/> and <paramref name="targetGeneration"/> while holding <see cref="TaskLock"/>.</summary>
         /// <param name="targetTaskId">One-based target task identifier.</param>
         /// <param name="targetGeneration">Expected target task object generation.</param>
         /// <param name="ownerTask">Optional closing supervisor task owning this registration until completion.</param>
-        /// <returns>Zero-based registration index.</returns>
+        /// <returns>Zero-based registration index, or -1 if the registration table is full.</returns>
         private static int AllocateCloseRegistrationLocked(uint targetTaskId, uint targetGeneration, TaskControlBlock* ownerTask)
         {
             for (int r = 0; r < MaxCloseRegistrations; r++)
@@ -526,7 +567,7 @@ namespace Basalt.Kernel.Tasks
                     return r;
                 }
             }
-            throw new System.InvalidOperationException("Host CloseRegistration table exhausted");
+            return -1;
         }
 
         /// <summary>Marks every active close registration targeting <paramref name="targetTaskId"/> and <paramref name="targetGeneration"/> completed with <paramref name="allSynced"/> while holding <see cref="TaskLock"/>.</summary>
@@ -1320,6 +1361,8 @@ namespace Basalt.Kernel.Tasks
                     }
                 }
 
+                ulong nextEpoch = task->Pml4MutationEpoch + 1UL;
+                task->Pml4MutationEpoch = nextEpoch == 0UL ? 1UL : nextEpoch;
                 IrqSpinLock.Release(vlk, vTok);
             }
 
@@ -1340,11 +1383,6 @@ namespace Basalt.Kernel.Tasks
                 }
                 task->Pml4Physical = 0;
             }
-            if (task->CodePhys != 0)
-            {
-                PhysicalAllocator.FreeFrame4K(task->CodePhys);
-                task->CodePhys = 0;
-            }
             if (task->TrampolinePhys != 0)
             {
                 PhysicalAllocator.FreeFrame4K(task->TrampolinePhys);
@@ -1358,6 +1396,8 @@ namespace Basalt.Kernel.Tasks
             task->FaultCorrelationId = 0;
             task->FirstFreeSlot = 0;
             task->LiveHandleCount = 0;
+            task->UserTableFrameCount = 0;
+            task->ParentTaskId = 0;
             task->OwnedVmoCount = 0;
             task->VmoRefCount = 0;
             task->TrampolineOnlyPt = 0;

@@ -38,7 +38,7 @@ public shared class RingBenchProgram {
     public func GetWorkerStubAddr() uint64;
 
     /// Primary entry point dispatching benchmark, crash, respawn, timed-wait, reap, or teardown-race modes.
-    /// @param mode Execution mode selector passed in RDI.
+    /// @param mode Execution mode selector passed in RDI, or child-local bootstrap channel handle (> 0xFFFF).
     /// @param coordVaddr Virtual base address of the mapped coordination VMO, or 0 to use CoordBase.
     @UnmanagedCallersOnly(EntryPoint: "SipMain")
     public func Main(mode uint64, coordVaddr uint64) void {
@@ -46,6 +46,35 @@ public shared class RingBenchProgram {
             coordVaddr
         } else {
             CoordBase
+        }
+        if mode > 0xFFFFUL {
+            let subMode = SipAbi.ReadU64(baseAddr + 0x1F8UL)
+            let handleMask = SipAbi.ReadU64(baseAddr + 0x1F0UL)
+            var h uint64 = 0UL
+            if (handleMask & 1UL) != 0UL {
+                if !RecvBootstrapHandle(mode, out h) {
+                    SipAbi.WriteU64(baseAddr + 0x30UL, 0xDEAD0001UL)
+                    return
+                }
+                SipAbi.WriteU64(baseAddr + 0x00UL, h)
+            }
+            if (handleMask & 2UL) != 0UL {
+                if !RecvBootstrapHandle(mode, out h) {
+                    SipAbi.WriteU64(baseAddr + 0x30UL, 0xDEAD0002UL)
+                    return
+                }
+                SipAbi.WriteU64(baseAddr + 0x08UL, h)
+            }
+            if (handleMask & 4UL) != 0UL {
+                if !RecvBootstrapHandle(mode, out h) {
+                    SipAbi.WriteU64(baseAddr + 0x30UL, 0xDEAD0003UL)
+                    return
+                }
+                SipAbi.WriteU64(baseAddr + 0x10UL, h)
+            }
+            SipAbi.MemoryFence()
+            Main(subMode, baseAddr)
+            return
         }
         if mode == 1UL {
             RunTenMillionBench(baseAddr)
@@ -71,6 +100,23 @@ public shared class RingBenchProgram {
             RunTeardownRaceWorker(baseAddr)
             return
         }
+    }
+
+    /// Blocks on <paramref name="bootEp"/> until one transferred capability handle is dequeued.
+    /// @param bootEp Child-local bootstrap channel endpoint handle.
+    /// @param outHandle Receives the dequeued packed 64-bit capability handle.
+    /// @returns True when a non-zero capability handle was received.
+    private func RecvBootstrapHandle(bootEp uint64, out outHandle uint64) bool {
+        outHandle = 0UL
+        var st = SipAbi.HandleTransferRecv(bootEp, out outHandle)
+        while st == -9L {
+            var waitIdx uint64 = 0UL
+            if SipAbi.WaitSetWait(0UL, bootEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx) != 0L {
+                return false
+            }
+            st = SipAbi.HandleTransferRecv(bootEp, out outHandle)
+        }
+        return st == 0L && outHandle != 0UL
     }
 
     /// Runs 8 producer and 8 consumer G# threads exchanging 10,000,000 zero-copy ring messages under preemption.

@@ -308,7 +308,14 @@ namespace Basalt.Kernel.Platform
         {
             if (!coherent)
             {
-                CpuNative.Clflush(virtAddr);
+                if (CpuIdFloor.HasClflushOpt)
+                {
+                    CpuNative.Clflush(virtAddr);
+                }
+                else
+                {
+                    CpuNative.ClflushLegacy(virtAddr);
+                }
             }
         }
 
@@ -372,14 +379,28 @@ namespace Basalt.Kernel.Platform
             return IommuHardware.ProgramIrteAndMsix(unitIndex, irteIndex, bdf, cpuVector, msixEntryPhys, enable);
         }
 
-        /// <summary>Logs a fatal kernel panic message, signals failure on GOP, and exits QEMU with a failure code.</summary>
+        /// <summary>Halts all other online processors and either exits QEMU (when running under a hypervisor) or halts the current processor forever.</summary>
+        /// <param name="exitCode">Exit code written to QEMU isa-debug-exit port 0xF4 when a hypervisor is present.</param>
+        internal static void HaltOrQemuExit(byte exitCode)
+        {
+            LocalApic.HaltOtherCpus();
+            if (CpuIdFloor.IsHypervisorPresent)
+            {
+                CpuNative.QemuExit(exitCode);
+            }
+            CpuNative.HaltLoop();
+        }
+
+        /// <summary>Logs a fatal kernel panic message, renders a diagnostic banner on GOP, halts all other cores, and exits QEMU or halts.</summary>
         /// <param name="message">The diagnostic panic message.</param>
         internal static void Panic(string message)
         {
+            LocalApic.HaltOtherCpus();
             SerialCom1.WriteUnlocked("[PANIC] ");
             SerialCom1.WriteLineUnlocked(message);
             GopConsole.FillBanner(0x00CC2222u, 32);
-            CpuNative.QemuExit(0x21);
+            GopConsole.RenderBootFailureSummary("KERNEL_PANIC", 0xDEADUL, 0UL);
+            HaltOrQemuExit(0x21);
         }
     }
 }

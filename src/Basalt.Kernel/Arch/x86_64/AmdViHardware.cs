@@ -114,7 +114,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 KernelPlatform.FlushTlbGlobal();
 
                 ulong efr = KernelPlatform.ReadMmioU64(mmio + RegExtFeatures);
-                bool useGaXt = bspApic >= 255u && (efr & EfrGaSup) != 0UL && (efr & EfrXtSup) != 0UL;
+                bool useGaXt = LocalApic.UseX2Apic && (efr & EfrGaSup) != 0UL && (efr & EfrXtSup) != 0UL;
 
                 ulong devTabPhys = PhysicalAllocator.AllocZeroFrame2M();
                 ulong dummyRootPhys = PhysicalAllocator.AllocZeroFrame4K();
@@ -149,7 +149,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 st->QiStatusPhys = waitStatPhys;
                 st->EventLogPhys = evtLogPhys;
 
-                for (int pg = 0; pg < 8; pg++)
+                for (int pg = 0; pg < 16; pg++)
                 {
                     ulong irPage = PhysicalAllocator.AllocZeroFrame4K();
                     if (irPage == 0)
@@ -210,8 +210,7 @@ namespace Basalt.Kernel.Arch.X86_64
                     if (msiCap >= 0x40)
                     {
                         uint msiAddrLow = 0xFEE0_0000u | ((bspApic & 0xFFu) << 12);
-                        uint msiAddrHigh = bspApic >> 8;
-                        PciConfig.ProgramMsiCapability(iommuEcamPhys, msiCap, msiAddrLow, msiAddrHigh, LocalApic.VectorIommuFault, enable: true);
+                        PciConfig.ProgramMsiCapability(iommuEcamPhys, msiCap, msiAddrLow, 0u, LocalApic.VectorIommuFault, enable: true);
                     }
                 }
 
@@ -220,9 +219,10 @@ namespace Basalt.Kernel.Arch.X86_64
                 KernelPlatform.WriteMmioU64(mmio + RegCmdBufBase, (cmdBufPhys & PageTables.AddrMask) | (8UL << 56));
                 KernelPlatform.WriteMmioU64(mmio + RegEvtLogBase, (evtLogPhys & PageTables.AddrMask) | (8UL << 56));
                 KernelPlatform.WriteMmioU64(mmio + RegCmdBufHead, 0UL);
+                KernelPlatform.WriteMmioU64(mmio + RegCmdBufTail, 0UL);
                 KernelPlatform.WriteMmioU64(mmio + RegEvtLogHead, 0UL);
                 KernelPlatform.WriteMmioU64(mmio + RegEvtLogTail, 0UL);
-                KernelPlatform.WriteMmioU64(mmio + RegStatus, 0UL);
+                KernelPlatform.WriteMmioU64(mmio + RegStatus, 0xFFFF_FFFF_FFFF_FFFFUL);
 
                 ulong ctrl = CtrlIommuEn | CtrlEventLogEn | CtrlEventIntEn | CtrlCmdBufEn;
                 if (useGaXt)
@@ -288,9 +288,9 @@ namespace Basalt.Kernel.Arch.X86_64
                 if (intTabPhys != 0)
                 {
                     dte[2] = 1UL | DteIntTabLen64 | (intTabPhys & DteIntTabAddrMask) | DteIntCtlRemap;
-                    if (domainId >= 1 && domainId <= 32)
+                    if (domainId >= 1 && domainId <= IommuDomainStore.MaxDevices)
                     {
-                        unit->AmdDeviceIntLinkedMask |= 1u << (domainId - 1);
+                        unit->AmdDeviceIntLinkedMask |= 1UL << (domainId - 1);
                     }
                 }
             }
@@ -306,10 +306,13 @@ namespace Basalt.Kernel.Arch.X86_64
                     dte0 = 0x3UL | (4UL << 9) | (unit->DummyRootPhys & PageTables.AddrMask);
                     dte1 = 1UL;
                 }
-                dte[2] = 1UL;
-                if (domainId >= 1 && domainId <= 32)
+                if (!allowRmrrFallback)
                 {
-                    unit->AmdDeviceIntLinkedMask &= ~(1u << (domainId - 1));
+                    dte[2] = 1UL;
+                    if (domainId >= 1 && domainId <= IommuDomainStore.MaxDevices)
+                    {
+                        unit->AmdDeviceIntLinkedMask &= ~(1UL << (domainId - 1));
+                    }
                 }
             }
 
@@ -379,8 +382,8 @@ namespace Basalt.Kernel.Arch.X86_64
             ulong ecamPhys = isLegacyMsi ? (msixEntryPhys & 0x0000_FFFF_FFFF_FFFEUL) : 0UL;
             byte msiCapOff = isLegacyMsi ? (byte)((msixEntryPhys >> 48) & 0xFFUL) : (byte)0;
 
-            uint devBit = 1u << (int)(devId - 1u);
-            if (enable && (unit->AmdDeviceIntLinkedMask & devBit) == 0u)
+            ulong devBit = 1UL << (int)(devId - 1u);
+            if (enable && (unit->AmdDeviceIntLinkedMask & devBit) == 0UL)
             {
                 ulong* dte = GetDtePtr(unit, bdf);
                 dte[2] = 1UL | DteIntTabLen64 | (intTabPhys & DteIntTabAddrMask) | DteIntCtlRemap;
@@ -401,6 +404,10 @@ namespace Basalt.Kernel.Arch.X86_64
                     KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 1u);
                 }
                 unit->IrteMsixUnmasked[irteIndex] = 0;
+                if (isLegacyMsi)
+                {
+                    unit->IrteLastMsixPhys[irteIndex] = 0UL;
+                }
 
                 if (unit->UseEim != 0)
                 {
@@ -553,7 +560,7 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <returns>Physical base address of the 1 KiB interrupt table slice, or 0 if out of range.</returns>
         private static ulong GetDeviceIntTabPhys(HardwareIommuUnitState* unit, ushort domainId)
         {
-            if (domainId == 0 || domainId > 32)
+            if (domainId == 0 || domainId > IommuDomainStore.MaxDevices)
             {
                 return 0UL;
             }
@@ -601,6 +608,10 @@ namespace Basalt.Kernel.Arch.X86_64
                 if (KernelPlatform.AtomicLoadAcquireU32(statusWord) == seq)
                 {
                     return true;
+                }
+                if (i != 0u && (i & 0x3FFu) == 0u)
+                {
+                    TlbShootdown.ServicePendingIfTargeted();
                 }
                 CpuNative.SpinPause();
             }

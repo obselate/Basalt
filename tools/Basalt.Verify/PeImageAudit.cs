@@ -43,7 +43,7 @@ namespace Basalt.Verify
         {
             ProcessRunner.RunChecked("dotnet", [
                 imageBuilderDll,
-                "--boot-cfg", $"mode=verify stage=2 seed={seedHex}"
+                "--boot-cfg", $"root=KERNCHK profile=memory-caps seed={seedHex}"
             ], repoRoot);
             string hash1 = ProcessRunner.ComputeSha256(bootEfi);
             string supExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "SUPERVISOR.EXE");
@@ -61,6 +61,7 @@ namespace Basalt.Verify
             string chaosExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "CHAOS.EXE");
             string abiClientCur = Path.Combine(repoRoot, "artifacts", "obj", "ABICLIENT.current.EXE");
             string diagnosticsExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "DIAG.EXE");
+            string kernChkExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "KERNCHK.EXE");
             string xhciExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "XHCI.EXE");
             string netExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "NET.EXE");
             string elfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTELF.ELF");
@@ -95,6 +96,7 @@ namespace Basalt.Verify
             string chaosHash1 = ProcessRunner.ComputeSha256(chaosExe);
             string abiClientHash1 = ProcessRunner.ComputeSha256(abiClientCur);
             string diagHash1 = ProcessRunner.ComputeSha256(diagnosticsExe);
+            string kernChkHash1 = ProcessRunner.ComputeSha256(kernChkExe);
             string xhciHash1 = ProcessRunner.ComputeSha256(xhciExe);
             string netHash1 = ProcessRunner.ComputeSha256(netExe);
             string elfHash1 = ProcessRunner.ComputeSha256(elfBin);
@@ -136,6 +138,7 @@ namespace Basalt.Verify
             string chaosRepro = Path.Combine(repoRoot, "artifacts", "obj", "CHAOS.repro.EXE");
             string abiClientRepro = Path.Combine(repoRoot, "artifacts", "obj", "ABICLIENT.repro.EXE");
             string diagRepro = Path.Combine(repoRoot, "artifacts", "obj", "DIAG.repro.EXE");
+            string kernChkRepro = Path.Combine(repoRoot, "artifacts", "obj", "KERNCHK.repro.EXE");
             string xhciRepro = Path.Combine(repoRoot, "artifacts", "obj", "XHCI.repro.EXE");
             string netRepro = Path.Combine(repoRoot, "artifacts", "obj", "NET.repro.EXE");
             string elfRepro = Path.Combine(repoRoot, "artifacts", "obj", "GUESTELF.repro.ELF");
@@ -170,6 +173,7 @@ namespace Basalt.Verify
             string chaosHash2 = ProcessRunner.ComputeSha256(chaosRepro);
             string abiClientHash2 = ProcessRunner.ComputeSha256(abiClientRepro);
             string diagHash2 = ProcessRunner.ComputeSha256(diagRepro);
+            string kernChkHash2 = ProcessRunner.ComputeSha256(kernChkRepro);
             string xhciHash2 = ProcessRunner.ComputeSha256(xhciRepro);
             string netHash2 = ProcessRunner.ComputeSha256(netRepro);
             string elfHash2 = ProcessRunner.ComputeSha256(elfRepro);
@@ -245,6 +249,10 @@ namespace Basalt.Verify
             if (!string.Equals(diagHash1, diagHash2, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException($"Reproducible /Brepro DIAG.EXE mismatch: {diagHash1} != {diagHash2}");
+            }
+            if (!string.Equals(kernChkHash1, kernChkHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro KERNCHK.EXE mismatch: {kernChkHash1} != {kernChkHash2}");
             }
             if (!string.Equals(xhciHash1, xhciHash2, StringComparison.Ordinal))
             {

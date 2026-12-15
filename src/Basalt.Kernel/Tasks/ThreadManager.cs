@@ -66,8 +66,8 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Current execution state of the thread.</summary>
         internal ThreadState State;
 
-        /// <summary>When non-zero, a voluntary Call 8 yield parks the thread in Exited state instead of re-enqueuing.</summary>
-        internal uint ParkOnYield;
+        /// <summary>Reserved alignment padding.</summary>
+        internal uint Reserved0;
 
         /// <summary>Monotonically incremented generation counter preventing stale Thread handle aliasing across slot reuse.</summary>
         internal uint ObjectGeneration;
@@ -105,7 +105,7 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Registered Ring-3 <see cref="PicoTrapFrame"/> virtual address configured via Call 11, or 0 when unregistered.</summary>
         internal ulong PicoTrapFrameVaddr;
 
-        /// <summary>Cached <see cref="PageTables.MutationEpoch"/> validating <see cref="CachedPicoFramePhys"/> and <see cref="CachedPicoStackPage"/>.</summary>
+        /// <summary>Cached <see cref="TaskControlBlock.Pml4MutationEpoch"/> validating <see cref="CachedPicoFramePhys"/> and <see cref="CachedPicoStackPage"/>.</summary>
         internal ulong CachedPicoEpoch;
 
         /// <summary>Cached physical address of <see cref="PicoTrapFrame"/> validated under <see cref="CachedPicoEpoch"/>.</summary>
@@ -668,14 +668,7 @@ namespace Basalt.Kernel.Tasks
                 }
 
                 uint online = CpuLocal.OnlineCpuCount > 0 ? CpuLocal.OnlineCpuCount : 1u;
-                if (!Scheduler.BspParticipatesInScheduling && online > 1u)
-                {
-                    targetCpu = 1u + (_nextSpawnCpuCursor % (online - 1u));
-                }
-                else
-                {
-                    targetCpu = _nextSpawnCpuCursor % online;
-                }
+                targetCpu = _nextSpawnCpuCursor % online;
                 _nextSpawnCpuCursor++;
 
                 IrqSpinLock.Release(vlk, vTok);
@@ -912,7 +905,7 @@ namespace Basalt.Kernel.Tasks
                     {
                         thread->PicoTrapHandlerRip = trapHandlerRip;
                         thread->PicoTrapFrameVaddr = trapFrameVaddr;
-                        thread->CachedPicoEpoch = PageTables.MutationEpoch;
+                        thread->CachedPicoEpoch = caller->Pml4MutationEpoch;
                         thread->CachedPicoFramePhys = framePhys;
                         thread->CachedPicoStackPage = 0UL;
                     }
