@@ -346,7 +346,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 return;
             }
 
-            Telemetry.Begin("stage1", "cpu_local", "pass");
+            Telemetry.Begin("early_boot", "cpu_local", "pass");
             Telemetry.FieldDec("cpu_id", check->CpuId);
             Telemetry.FieldDec("apic_id", check->ApicId);
             Telemetry.FieldHex("gs_base", (ulong)check);

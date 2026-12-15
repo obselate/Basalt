@@ -328,13 +328,11 @@ namespace Basalt.Kernel.Sched
             }
         }
 
-        /// <summary>Computes the next one-shot TSC timer deadline enforcing SCHED-01 tickless disarm when &lt;= 1 thread is runnable in boot mode.</summary>
+        /// <summary>Computes the next one-shot TSC timer deadline enforcing SCHED-01 tickless disarm when &lt;= 1 thread is runnable.</summary>
         /// <param name="totalRunnableOnCore">Total runnable threads on this core (running thread plus queued local contenders).</param>
         /// <param name="nowTsc">Current 64-bit TSC counter reading.</param>
-        /// <param name="quantumTscTicks">Contended preemption slice in TSC ticks for production boot mode.</param>
+        /// <param name="quantumTscTicks">Contended preemption slice in TSC ticks.</param>
         /// <param name="earliestSleepDeadlineTsc">Earliest waiting thread deadline in TSC ticks, or <see cref="NoDeadline"/> when none.</param>
-        /// <param name="verify1kHzMode">True only inside mode=verify preemption stress tests enabling 1 kHz slices.</param>
-        /// <param name="verify1kHzTscTicks">1 ms slice duration in TSC ticks used when <paramref name="verify1kHzMode"/> is true.</param>
         /// <param name="armDeadlineTsc">Receives the target absolute TSC deadline when returning true, or 0 when disarmed.</param>
         /// <returns>True when the one-shot Local APIC timer must be armed, or false when the timer must be disarmed.</returns>
         internal static bool ComputeNextTimerDeadline(
@@ -342,25 +340,12 @@ namespace Basalt.Kernel.Sched
             ulong nowTsc,
             ulong quantumTscTicks,
             ulong earliestSleepDeadlineTsc,
-            bool verify1kHzMode,
-            ulong verify1kHzTscTicks,
             out ulong armDeadlineTsc)
         {
             ulong sliceDeadline = NoDeadline;
-
-            if (verify1kHzMode)
+            if (totalRunnableOnCore > 1u && quantumTscTicks > 0)
             {
-                if (totalRunnableOnCore >= 1u && verify1kHzTscTicks > 0)
-                {
-                    sliceDeadline = nowTsc + verify1kHzTscTicks;
-                }
-            }
-            else
-            {
-                if (totalRunnableOnCore > 1u && quantumTscTicks > 0)
-                {
-                    sliceDeadline = nowTsc + quantumTscTicks;
-                }
+                sliceDeadline = nowTsc + quantumTscTicks;
             }
 
             ulong chosen = sliceDeadline < earliestSleepDeadlineTsc ? sliceDeadline : earliestSleepDeadlineTsc;

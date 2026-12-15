@@ -48,7 +48,7 @@ namespace Basalt.Kernel.Arch.X86_64
             uint maxBasicLeaf = regs[0];
             if (maxBasicLeaf < 0x0D)
             {
-                Telemetry.Begin("stage1", "cpuid_floor", "fail");
+                Telemetry.Begin("early_boot", "cpuid_floor", "fail");
                 Telemetry.End();
                 SerialCom1.WriteLine("[FAIL] CPUID max leaf < 0x0D");
                 return false;
@@ -58,7 +58,7 @@ namespace Basalt.Kernel.Arch.X86_64
             uint maxExtLeaf = regs[0];
             if (maxExtLeaf < 0x80000001)
             {
-                Telemetry.Begin("stage1", "cpuid_floor", "fail");
+                Telemetry.Begin("early_boot", "cpuid_floor", "fail");
                 Telemetry.End();
                 SerialCom1.WriteLine("[FAIL] CPUID max ext leaf < 0x80000001");
                 return false;
@@ -104,13 +104,13 @@ namespace Basalt.Kernel.Arch.X86_64
                 !hasFsGsBase || !hasBmi1 || !hasAvx2 || !hasSmep || !hasBmi2 || !hasSmap ||
                 !hasLzcnt || !hasNx)
             {
-                Telemetry.Begin("stage1", "cpuid_floor", "fail");
+                Telemetry.Begin("early_boot", "cpuid_floor", "fail");
                 Telemetry.End();
                 SerialCom1.WriteLine("[FAIL] Mandatory 2020+ x86_64 CPUID floor unmet");
                 return false;
             }
 
-            Telemetry.Begin("stage1", "cpuid_floor", "pass");
+            Telemetry.Begin("early_boot", "cpuid_floor", "pass");
             Telemetry.FieldDec("pcid", HasPcid ? 1UL : 0UL);
             Telemetry.FieldDec("invpcid", HasInvpcid ? 1UL : 0UL);
             Telemetry.FieldDec("x2apic", HasX2Apic ? 1UL : 0UL);
@@ -182,7 +182,7 @@ namespace Basalt.Kernel.Arch.X86_64
                     if (rsdp != null && rsdp->Signature == 0x2052545020445352UL && rsdp->Revision >= 2)
                     {
                         RsdpPhysicalAddress = (ulong)rsdp;
-                        Telemetry.Begin("stage1", "acpi_rsdp", "pass");
+                        Telemetry.Begin("early_boot", "acpi_rsdp", "pass");
                         Telemetry.FieldHex("rsdp", RsdpPhysicalAddress);
                         Telemetry.End();
 
@@ -194,7 +194,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 }
             }
 
-            Telemetry.Begin("stage1", "acpi_rsdp", "fail");
+            Telemetry.Begin("early_boot", "acpi_rsdp", "fail");
             Telemetry.End();
             SerialCom1.WriteLine("[FAIL] ACPI 2.0+ RSDP missing");
             return false;

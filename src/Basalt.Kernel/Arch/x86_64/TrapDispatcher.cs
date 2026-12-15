@@ -8,42 +8,11 @@ namespace Basalt.Kernel.Arch.X86_64
     /// <summary>Dispatches hardware exceptions, Local APIC timer interrupts, and SMP IPIs from IDT stubs.</summary>
     internal static unsafe class TrapDispatcher
     {
-        /// <summary>Armed exception vector expected by a Ring-0 boot self-test, or 0 when disarmed.</summary>
-        internal static ulong ExpectedTestVector;
-
-        /// <summary>Recovery RIP installed into the trap frame when an armed self-test exception arrives.</summary>
-        internal static ulong TestResumeRip;
-
-        /// <summary>True once the armed self-test fault has been intercepted.</summary>
-        internal static bool TestFaultCaptured;
-
-        /// <summary>Vector number captured during the most recent self-test fault.</summary>
-        internal static ulong CapturedVector;
-
-        /// <summary>Hardware error code captured during the most recent self-test fault.</summary>
-        internal static ulong CapturedErrorCode;
-
-        /// <summary>CR2 linear address captured when the self-test fault was a #PF (vector 14).</summary>
-        internal static ulong CapturedCr2;
-
         /// <summary>Total count of spurious or unclassified external interrupt vectors (&gt;= 32) safely ignored.</summary>
         internal static ulong ExternalInterruptCount;
 
         /// <summary>Total count of hardware Non-Maskable Interrupts (vector 2) safely acknowledged via IRETQ.</summary>
         internal static ulong NmiCount;
-
-        /// <summary>Arms a one-shot Ring-0 self-test fault trap that redirects execution to <paramref name="resumeRip"/>.</summary>
-        /// <param name="expectedVector">Expected x86_64 exception vector number.</param>
-        /// <param name="resumeRip">Instruction pointer to resume at after capturing fault telemetry.</param>
-        internal static void ArmSelfTest(ulong expectedVector, ulong resumeRip)
-        {
-            ExpectedTestVector = expectedVector;
-            TestResumeRip = resumeRip;
-            TestFaultCaptured = false;
-            CapturedVector = 0;
-            CapturedErrorCode = 0;
-            CapturedCr2 = 0;
-        }
 
         /// <summary>Native entry point invoked by the common IDT stub in boot_trap.S.</summary>
         /// <param name="frame">Pointer to the saved <see cref="TrapFrame"/> on the interrupt stack.</param>
@@ -149,17 +118,6 @@ namespace Basalt.Kernel.Arch.X86_64
             if ((frame->Cs & 3UL) == 3UL)
             {
                 ThreadManager.HandleRing3Exception(frame, savedXmm0To5);
-                return;
-            }
-
-            if (ExpectedTestVector != 0 && frame->Vector == ExpectedTestVector)
-            {
-                TestFaultCaptured = true;
-                CapturedVector = frame->Vector;
-                CapturedErrorCode = frame->ErrorCode;
-                CapturedCr2 = frame->Vector == 14 ? CpuNative.ReadCr2() : 0;
-                ExpectedTestVector = 0;
-                frame->Rip = TestResumeRip;
                 return;
             }
 

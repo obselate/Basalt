@@ -259,7 +259,7 @@ namespace Basalt.Kernel.Tasks
                     }
                 }
 
-                TaskControlBlock* newTask = TaskManager.CreateTaskInternalLocked(flags & (TaskFlags.FreezeOnFault | TaskFlags.PicoProcess), 0, 0);
+                TaskControlBlock* newTask = TaskManager.CreateTaskInternalLocked(flags & (TaskFlags.FreezeOnFault | TaskFlags.PicoProcess));
                 if (newTask == null)
                 {
                     IrqSpinLock.Release(vlk, vTok);

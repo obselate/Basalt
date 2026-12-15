@@ -218,6 +218,31 @@ namespace Basalt.Kernel.Arch.X86_64
             }
         }
 
+        /// <summary>Writes a raw ASCII byte buffer to COM1 atomically under <see cref="SerialLock"/>, expanding LF to CRLF.</summary>
+        /// <param name="data">Pointer to the ASCII byte buffer.</param>
+        /// <param name="length">Number of bytes to emit.</param>
+        internal static void WriteAsciiBuffer(byte* data, int length)
+        {
+            if (!IsPresent || data == null || length <= 0)
+            {
+                return;
+            }
+            fixed (TicketSpinLock* lk = &SerialLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.SerialTelemetry);
+                for (int i = 0; i < length; i++)
+                {
+                    byte b = data[i];
+                    if (b == (byte)'\n')
+                    {
+                        WriteByteUnlocked((byte)'\r');
+                    }
+                    WriteByteUnlocked(b);
+                }
+                IrqSpinLock.Release(lk, tok);
+            }
+        }
+
         /// <summary>Writes a 64-bit unsigned integer formatted in base 10 under <see cref="SerialLock"/>.</summary>
         /// <param name="value">The value to format.</param>
         internal static void WriteDec(ulong value)

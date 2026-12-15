@@ -66,8 +66,8 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Current execution state of the thread.</summary>
         internal ThreadState State;
 
-        /// <summary>When non-zero, a voluntary Call 8 yield parks the thread in Exited state instead of re-enqueuing.</summary>
-        internal uint ParkOnYield;
+        /// <summary>Reserved alignment padding.</summary>
+        internal uint Reserved0;
 
         /// <summary>Monotonically incremented generation counter preventing stale Thread handle aliasing across slot reuse.</summary>
         internal uint ObjectGeneration;
@@ -668,14 +668,7 @@ namespace Basalt.Kernel.Tasks
                 }
 
                 uint online = CpuLocal.OnlineCpuCount > 0 ? CpuLocal.OnlineCpuCount : 1u;
-                if (!Scheduler.BspParticipatesInScheduling && online > 1u)
-                {
-                    targetCpu = 1u + (_nextSpawnCpuCursor % (online - 1u));
-                }
-                else
-                {
-                    targetCpu = _nextSpawnCpuCursor % online;
-                }
+                targetCpu = _nextSpawnCpuCursor % online;
                 _nextSpawnCpuCursor++;
 
                 IrqSpinLock.Release(vlk, vTok);

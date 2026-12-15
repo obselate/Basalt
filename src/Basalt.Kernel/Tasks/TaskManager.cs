@@ -91,9 +91,6 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Physical address of the sealed Ring-3 syscall trampoline page.</summary>
         internal ulong TrampolinePhys;
 
-        /// <summary>Physical address of an optional single-page raw payload, or 0 for PE32+ VMO-loaded tasks.</summary>
-        internal ulong CodePhys;
-
         /// <summary>Inspector handle token assigned when frozen on fault.</summary>
         internal ulong FrozenInspectorToken;
 
@@ -218,9 +215,6 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Static array of task close registrations.</summary>
         internal static CloseRegistrationStorage CloseRegistrations;
 
-        /// <summary>Fault telemetry captured for the most recent Ring-3 hardware exception.</summary>
-        internal static FaultRecord LastFault;
-
         /// <summary>Roving allocation hint locating the next free task slot under <see cref="TaskLock"/>.</summary>
         private static int _nextFreeTaskSlot;
 
@@ -244,7 +238,6 @@ namespace Basalt.Kernel.Tasks
             VmoStore.Reset();
             ChannelStore.Reset();
             ThreadManager.Reset();
-            LastFault = default;
             TotalDroppedFaultRecords = 0;
 
             fixed (TicketSpinLock* tlk = &TaskLock)
@@ -353,38 +346,16 @@ namespace Basalt.Kernel.Tasks
             fixed (TicketSpinLock* tlk = &TaskLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
-                TaskControlBlock* task = CreateTaskInternalLocked(flags, 0, 0);
+                TaskControlBlock* task = CreateTaskInternalLocked(flags);
                 IrqSpinLock.Release(tlk, tok);
                 return task;
             }
         }
 
-        /// <summary>Creates an isolated Ring-3 task pre-mapped with a single RX raw machine-code page at <see cref="UserCodeVirtAddr"/>.</summary>
-        /// <param name="flags">Fault policy flags for the new task.</param>
-        /// <param name="payloadStart">Start address of machine-code bytes to copy into the user code page.</param>
-        /// <param name="payloadLength">Byte length of the machine-code payload (1 to 4096 bytes).</param>
-        /// <returns>Pointer to the newly initialized <see cref="TaskControlBlock"/>, or null on failure.</returns>
-        internal static TaskControlBlock* CreateRawPayloadTask(TaskFlags flags, ulong payloadStart, ulong payloadLength)
-        {
-            if (payloadLength == 0 || payloadLength > 4096)
-            {
-                return null;
-            }
-            fixed (TicketSpinLock* tlk = &TaskLock)
-            {
-                SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
-                TaskControlBlock* task = CreateTaskInternalLocked(flags, payloadStart, payloadLength);
-                IrqSpinLock.Release(tlk, tok);
-                return task;
-            }
-        }
-
-        /// <summary>Allocates a task slot, PML4, sealed trampoline, and optional raw payload page while holding <see cref="TaskLock"/>.</summary>
+        /// <summary>Allocates a task slot, PML4, and sealed syscall trampoline page while holding <see cref="TaskLock"/>.</summary>
         /// <param name="flags">Fault and isolation policy flags.</param>
-        /// <param name="payloadStart">Optional raw payload start address, or 0 for PE-loaded tasks.</param>
-        /// <param name="payloadLength">Optional raw payload byte length, or 0 for PE-loaded tasks.</param>
         /// <returns>Pointer to the initialized <see cref="TaskControlBlock"/>, or null on failure.</returns>
-        internal static TaskControlBlock* CreateTaskInternalLocked(TaskFlags flags, ulong payloadStart, ulong payloadLength)
+        internal static TaskControlBlock* CreateTaskInternalLocked(TaskFlags flags)
         {
             int slot = -1;
             int start = _nextFreeTaskSlot;
@@ -413,11 +384,9 @@ namespace Basalt.Kernel.Tasks
 
             ulong pml4 = PageTables.CreateTaskPml4();
             ulong trampPhys = PhysicalAllocator.AllocZeroFrame4K();
-            ulong codePhys = payloadLength > 0 ? PhysicalAllocator.AllocZeroFrame4K() : 0;
 
-            if (pml4 == 0 || trampPhys == 0 || (payloadLength > 0 && codePhys == 0))
+            if (pml4 == 0 || trampPhys == 0)
             {
-                if (codePhys != 0) PhysicalAllocator.FreeFrame4K(codePhys);
                 if (trampPhys != 0) PhysicalAllocator.FreeFrame4K(trampPhys);
                 if (pml4 != 0) PageTables.DestroyTaskPml4(pml4);
                 return null;
@@ -434,20 +403,8 @@ namespace Basalt.Kernel.Tasks
 
             uint userTableFrames = 0u;
             bool mapped = PageTables.MapUser4K(pml4, TrampolineVirtAddr, trampPhys, writable: false, executable: true, flushLocalTlb: true, mutationEpoch: null, userTableFrameCount: &userTableFrames);
-            if (mapped && payloadLength > 0)
-            {
-                byte* codeDst = (byte*)PhysicalAllocator.PhysToVirt(codePhys);
-                byte* codeSrc = (byte*)payloadStart;
-                for (ulong i = 0; i < payloadLength; i++)
-                {
-                    codeDst[i] = codeSrc[i];
-                }
-                mapped = PageTables.MapUser4K(pml4, UserCodeVirtAddr, codePhys, writable: false, executable: true, flushLocalTlb: true, mutationEpoch: null, userTableFrameCount: &userTableFrames);
-            }
-
             if (!mapped)
             {
-                if (codePhys != 0) PhysicalAllocator.FreeFrame4K(codePhys);
                 PhysicalAllocator.FreeFrame4K(trampPhys);
                 PageTables.DestroyTaskPml4(pml4);
                 return null;
@@ -482,13 +439,12 @@ namespace Basalt.Kernel.Tasks
             task->UserTableFrameCount = userTableFrames;
             task->ParentTaskId = 0u;
             task->TrampolinePhys = trampPhys;
-            task->CodePhys = codePhys;
             task->FrozenInspectorToken = 0;
             task->FirstFreeSlot = 0;
             task->ManageHandleRefCount = 0;
             task->OwnedVmoCount = 0;
             task->VmoRefCount = 0;
-            task->TrampolineOnlyPt = payloadLength == 0 ? (byte)1 : (byte)0;
+            task->TrampolineOnlyPt = 1;
             task->TaskMetaPad = 0;
             task->FrozenTrapFrame = default;
 
@@ -1318,7 +1274,6 @@ namespace Basalt.Kernel.Tasks
                         task->FrozenTrapFrame = *faultFrame;
                     }
                     localFault.FrozenStateHandle = token;
-                    LastFault = localFault;
                 }
                 else
                 {
@@ -1487,10 +1442,6 @@ namespace Basalt.Kernel.Tasks
                     task->TeardownGeneration = taskGen;
                     task->TeardownOwnerId = currentOwnerId;
                     task->TeardownFlags = (task->TeardownFlags & ~FlagTeardownFailed) | FlagTeardownInProgress;
-                    if (localFault.FaultingTask != 0)
-                    {
-                        LastFault = localFault;
-                    }
                 }
 
                 if (task->ThreadCount != 0u)
@@ -1970,11 +1921,6 @@ namespace Basalt.Kernel.Tasks
                     PageTables.DestroyTaskPml4(task->Pml4Physical);
                 }
                 task->Pml4Physical = 0;
-            }
-            if (task->CodePhys != 0)
-            {
-                PhysicalAllocator.FreeFrame4K(task->CodePhys);
-                task->CodePhys = 0;
             }
             if (task->TrampolinePhys != 0)
             {

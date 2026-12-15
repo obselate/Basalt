@@ -221,7 +221,7 @@ namespace Basalt.Kernel.Arch.X86_64
 
             LoadSharedIdt();
 
-            Telemetry.Begin("stage1", "descriptor_tables", "pass");
+            Telemetry.Begin("early_boot", "descriptor_tables", "pass");
             Telemetry.FieldDec("idt_gates", 256);
             Telemetry.FieldDec("pic_remapped", 1);
             Telemetry.End();

@@ -54,10 +54,14 @@ public shared class ChaosInspectorProgram {
     public const ExpectedPayload1 uint64 = 0xBA5A1706DDEEFF02UL
 
     /// Primary entry point invoked by SipStart selecting chaos DMA killer or frozen task inspector mode.
-    /// @param mode Execution mode selector (1 chaos DMA killer, 2 FreezeOnFault inspector).
+    /// @param mode Execution mode selector (1..2), or packed bootstrap channel handle (> 0xFFFF) for Ring-3 launches.
     /// @param coordVaddr Virtual base address of the coordination VMO, or 0 to use CoordBase.
     @UnmanagedCallersOnly(EntryPoint = "SipMain")
     public func Main(mode uint64, coordVaddr uint64) void {
+        if mode > 0xFFFFUL {
+            RunBootstrappedMode(mode)
+            return
+        }
         let baseAddr = if coordVaddr != 0UL {
             coordVaddr
         } else {
@@ -69,6 +73,79 @@ public shared class ChaosInspectorProgram {
         }
         if mode == ModeFrozenInspector {
             RunFrozenTaskInspector(baseAddr)
+            return
+        }
+    }
+
+    /// Receives coordination and peer handles over <paramref name="bootEp"/> before running the selected inspector mode.
+    /// @param bootEp Bootstrap channel endpoint handle supplied by the Ring-3 check launcher.
+    private func RunBootstrappedMode(bootEp uint64) void {
+        var coordVmo uint64 = 0UL
+        if !SipServiceProtocol.RecvHandleBlocking(bootEp, out coordVmo) {
+            return
+        }
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, coordVmo, CoordBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L {
+            return
+        }
+        let handleMask = SipAbi.ReadU64(CoordBase + 0x1F0UL)
+        let subMode = SipAbi.ReadU64(CoordBase + 0x1F8UL)
+        if (handleMask & 1UL) != 0UL {
+            var peerEp uint64 = 0UL
+            if !SipServiceProtocol.RecvHandleBlocking(bootEp, out peerEp) {
+                return
+            }
+            SipAbi.WriteU64(CoordBase + 0x00UL, peerEp)
+        }
+        if (handleMask & 2UL) != 0UL {
+            var nvmeCoordVmo uint64 = 0UL
+            if !SipServiceProtocol.RecvHandleBlocking(bootEp, out nvmeCoordVmo) || SipAbi.VmoMap(
+                0UL,
+                nvmeCoordVmo,
+                NvmeCoordView,
+                0UL,
+                4096UL,
+                SipAbi.ProtReadWrite,
+                out mapped
+            ) != 0L {
+                return
+            }
+        }
+        if (handleMask & 4UL) != 0UL {
+            var targetSharedVmo uint64 = 0UL
+            if !SipServiceProtocol.RecvHandleBlocking(bootEp, out targetSharedVmo) || SipAbi.VmoMap(
+                0UL,
+                targetSharedVmo,
+                TargetSharedView,
+                0UL,
+                4096UL,
+                SipAbi.ProtRead,
+                out mapped
+            ) != 0L {
+                return
+            }
+        }
+        if (handleMask & 8UL) != 0UL {
+            var snapshotRingVmo uint64 = 0UL
+            if !SipServiceProtocol.RecvHandleBlocking(bootEp, out snapshotRingVmo) || SipAbi.VmoMap(
+                0UL,
+                snapshotRingVmo,
+                SnapshotRingView,
+                0UL,
+                4096UL,
+                SipAbi.ProtRead,
+                out mapped
+            ) != 0L {
+                return
+            }
+        }
+        SipAbi.MemoryFence()
+        if subMode == ModeChaosDmaKiller {
+            RunMidDmaChaosKiller(CoordBase)
+            return
+        }
+        if subMode == ModeFrozenInspector {
+            RunFrozenTaskInspector(CoordBase)
             return
         }
     }

@@ -62,6 +62,9 @@ public shared class NvmeDriverProgram {
     /// Bounded TSC tick delta per WaitSetWait step while awaiting NVMe CQE MSI-X delivery.
     private const IrqWaitStepTicks uint64 = 50000000UL
 
+    /// Expected 8-byte little-endian ASCII serial ("deadbeef") required before issuing raw test sector writes.
+    private const QualificationDiskSerial uint64 = 0x6665656264616564UL
+
     /// Entry point invoked by SipStart with execution mode or Ring-3 bootstrap channel handle and optional coordination VMO address.
     /// @param mode Execution mode selector (1..4), or packed child bootstrap channel handle (> 0xFFFF) in autonomous mode.
     /// @param coordVaddr Virtual base address of the coordination VMO, or 0 to use CoordBase.
@@ -122,6 +125,24 @@ public shared class NvmeDriverProgram {
                 return
             }
             NvmeBlockService.Run(devCap, msixVectors, childBootEp, coordVmo, CoordBase)
+            return
+        }
+
+        if subMode == 20UL || subMode == 22UL || subMode == 23UL || subMode == 24UL {
+            if subMode == 24UL {
+                let cycleId = SipAbi.ReadU64(CoordBase + 0x20UL)
+                RunContinuousMultiQueueDma(CoordBase, devCap, childBootEp, seed, cycleId)
+                return
+            }
+            let rogueIova = SipAbi.ReadU64(CoordBase + 0x20UL)
+            let checkMode = if subMode == 20UL {
+                ModeIdentifyAndRw
+            } else if subMode == 22UL {
+                ModeRogueDma
+            } else {
+                ModeRespawnReadback
+            }
+            RunStandardNvmeFlow(checkMode, CoordBase, devCap, childBootEp, seed, rogueIova, false)
             return
         }
 
@@ -270,6 +291,34 @@ public shared class NvmeDriverProgram {
             ref adminPhase,
             ref adminIrqCount
         ) {
+            FailAndSignal(baseAddr, doneEp, 0xDEAD0410UL)
+            return
+        }
+        nextCid = nextCid + 1U
+        if SipAbi.ReadU64(DataVaddr + 0x04UL) != QualificationDiskSerial {
+            FailAndSignal(baseAddr, doneEp, 0xDEAD0411UL)
+            return
+        }
+
+        if !SubmitAndAwait(
+            barVirt,
+            dstrdBytes,
+            0UL,
+            QueueVaddr + 0x0000UL,
+            QueueVaddr + 0x1000UL,
+            adminIrq,
+            0x06U,
+            nextCid,
+            0U,
+            DataIova,
+            1U,
+            0U,
+            0U,
+            ref adminSqTail,
+            ref adminCqHead,
+            ref adminPhase,
+            ref adminIrqCount
+        ) {
             FailAndSignal(baseAddr, doneEp, 0xDEAD0008UL)
             return
         }
@@ -373,6 +422,10 @@ public shared class NvmeDriverProgram {
         }
 
         if mode == ModeIdentifyAndRw {
+            if serial0 != QualificationDiskSerial {
+                FailAndSignal(baseAddr, doneEp, 0xDEAD000FUL)
+                return
+            }
             FillPattern(DataVaddr + 0x1000UL, seed)
             if !SubmitAndAwait(
                 barVirt,
@@ -560,6 +613,34 @@ public shared class NvmeDriverProgram {
         var adminPhase uint32 = 1U
         var adminIrqCount uint64 = 0UL
         var nextCid uint32 = 1U
+
+        if !SubmitAndAwait(
+            barVirt,
+            dstrdBytes,
+            0UL,
+            QueueVaddr + 0x0000UL,
+            QueueVaddr + 0x1000UL,
+            adminIrq,
+            0x06U,
+            nextCid,
+            0U,
+            DataIova,
+            1U,
+            0U,
+            0U,
+            ref adminSqTail,
+            ref adminCqHead,
+            ref adminPhase,
+            ref adminIrqCount
+        ) {
+            FailAndSignal(baseAddr, doneEp, 0xDEAD0410UL)
+            return
+        }
+        nextCid = nextCid + 1U
+        if SipAbi.ReadU64(DataVaddr + 0x04UL) != QualificationDiskSerial {
+            FailAndSignal(baseAddr, doneEp, 0xDEAD0411UL)
+            return
+        }
 
         if !SubmitAndAwait(
             barVirt,

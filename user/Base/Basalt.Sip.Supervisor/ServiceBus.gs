@@ -2631,6 +2631,7 @@ public shared class ServiceBus {
                 0UL
             )
             if _sysServiceEp != 0UL {
+                SipAbi.WriteU64(_sysResultVaddr + 0x178UL, 0UL)
                 SipAbi.WriteU64(_sysResultVaddr + 0x180UL, cmd)
                 SipAbi.MemoryFence()
                 while true {

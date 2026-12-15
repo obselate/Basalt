@@ -57,60 +57,6 @@ namespace Basalt.Kernel.Uefi
         /// <summary>Count of binaries currently staged in <see cref="_images"/>.</summary>
         internal static uint StagedCount;
 
-        /// <summary>Gets a pointer to the staged SUPERVISOR.EXE bytes, or null if absent.</summary>
-        internal static byte* SupervisorPtr => GetPtrByTag(RootBootHandoff.ImageTagSupervisor);
-
-        /// <summary>Gets the staged byte length of SUPERVISOR.EXE, or 0 if absent.</summary>
-        internal static nuint SupervisorLength => GetLengthByTag(RootBootHandoff.ImageTagSupervisor);
-
-        /// <summary>Gets a pointer to the staged RINGBENCH.EXE bytes, or null if absent.</summary>
-        internal static byte* RingBenchPtr => GetPtrByTag(RootBootHandoff.ImageTagRingBench);
-
-        /// <summary>Gets the staged byte length of RINGBENCH.EXE, or 0 if absent.</summary>
-        internal static nuint RingBenchLength => GetLengthByTag(RootBootHandoff.ImageTagRingBench);
-
-        /// <summary>Gets a pointer to the staged PICOHOST.EXE bytes, or null if absent.</summary>
-        internal static byte* PicoHostPtr => GetPtrByTag(RootBootHandoff.ImageTagPicoHost);
-
-        /// <summary>Gets the staged byte length of PICOHOST.EXE, or 0 if absent.</summary>
-        internal static nuint PicoHostLength => GetLengthByTag(RootBootHandoff.ImageTagPicoHost);
-
-        /// <summary>Gets a pointer to the staged NVME.EXE bytes, or null if absent.</summary>
-        internal static byte* NvmeDriverPtr => GetPtrByTag(RootBootHandoff.ImageTagNvme);
-
-        /// <summary>Gets the staged byte length of NVME.EXE, or 0 if absent.</summary>
-        internal static nuint NvmeDriverLength => GetLengthByTag(RootBootHandoff.ImageTagNvme);
-
-        /// <summary>Gets a pointer to the staged GUESTELF.ELF bytes, or null if absent.</summary>
-        internal static byte* GuestElfPtr => GetPtrByTag(RootBootHandoff.ImageTagGuestElf);
-
-        /// <summary>Gets the staged byte length of GUESTELF.ELF, or 0 if absent.</summary>
-        internal static nuint GuestElfLength => GetLengthByTag(RootBootHandoff.ImageTagGuestElf);
-
-        /// <summary>Gets a pointer to the staged GUESTPE.EXE bytes, or null if absent.</summary>
-        internal static byte* GuestPePtr => GetPtrByTag(RootBootHandoff.ImageTagGuestPe);
-
-        /// <summary>Gets the staged byte length of GUESTPE.EXE, or 0 if absent.</summary>
-        internal static nuint GuestPeLength => GetLengthByTag(RootBootHandoff.ImageTagGuestPe);
-
-        /// <summary>Gets a pointer to the staged ABIFUZZ.EXE bytes, or null if absent.</summary>
-        internal static byte* AbiFuzzerPtr => GetPtrByTag(RootBootHandoff.ImageTagAbiFuzz);
-
-        /// <summary>Gets the staged byte length of ABIFUZZ.EXE, or 0 if absent.</summary>
-        internal static nuint AbiFuzzerLength => GetLengthByTag(RootBootHandoff.ImageTagAbiFuzz);
-
-        /// <summary>Gets a pointer to the staged CHAOS.EXE bytes, or null if absent.</summary>
-        internal static byte* ChaosInspectorPtr => GetPtrByTag(RootBootHandoff.ImageTagChaos);
-
-        /// <summary>Gets the staged byte length of CHAOS.EXE, or 0 if absent.</summary>
-        internal static nuint ChaosInspectorLength => GetLengthByTag(RootBootHandoff.ImageTagChaos);
-
-        /// <summary>Gets a pointer to the staged ABIV1.EXE bytes, or null if absent.</summary>
-        internal static byte* AbiClientV1Ptr => GetPtrByTag(RootBootHandoff.ImageTagAbiV1);
-
-        /// <summary>Gets the staged byte length of ABIV1.EXE, or 0 if absent.</summary>
-        internal static nuint AbiClientV1Length => GetLengthByTag(RootBootHandoff.ImageTagAbiV1);
-
         /// <summary>Returns a pointer to the descriptor slot at zero-based <paramref name="index"/>.</summary>
         /// <param name="index">Zero-based staged image index.</param>
         /// <returns>Pointer to the <see cref="StagedBootImage"/> record.</returns>
@@ -372,11 +318,6 @@ namespace Basalt.Kernel.Uefi
                 return 0;
             }
 
-            if (stemLen == 9 && StartsWithIgnoreCaseAscii(fileName, "RINGBENCH"))
-            {
-                return RootBootHandoff.ImageTagRingBench;
-            }
-
             int copyLen = stemLen < 8 ? stemLen : 8;
             ulong tag = 0;
             for (int i = 0; i < copyLen; i++)
@@ -419,31 +360,6 @@ namespace Basalt.Kernel.Uefi
                     i++;
                 }
                 return utf16[i] == '\0';
-            }
-        }
-
-        /// <summary>Checks whether a UTF-16 string starts with an ASCII literal ignoring ASCII case.</summary>
-        /// <param name="utf16">Null-terminated UTF-16 string pointer.</param>
-        /// <param name="ascii">Expected uppercase ASCII prefix.</param>
-        /// <returns>True when the prefix matches case-insensitively.</returns>
-        private static bool StartsWithIgnoreCaseAscii(char* utf16, string ascii)
-        {
-            fixed (char* asc = ascii)
-            {
-                int len = ascii.Length;
-                for (int i = 0; i < len; i++)
-                {
-                    char c = utf16[i];
-                    if (c >= 'a' && c <= 'z')
-                    {
-                        c = (char)(c - 32);
-                    }
-                    if (c != asc[i])
-                    {
-                        return false;
-                    }
-                }
-                return true;
             }
         }
 

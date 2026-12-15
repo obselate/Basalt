@@ -140,7 +140,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 PageTables.Split2MAndSet4K(PageTables.Pml4Physical, addr, addr, PageTables.PtePresent | PageTables.PteNx);
             }
 
-            PageTables.KernelTextSampleAddress = 0;
+            bool foundExecSection = false;
             for (int s = 0; s < sectionCount; s++)
             {
                 byte* sec = sections + (s * 40);
@@ -171,10 +171,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 if (isExec)
                 {
                     pageFlags = PageTables.PtePresent;
-                    if (PageTables.KernelTextSampleAddress == 0)
-                    {
-                        PageTables.KernelTextSampleAddress = PageTables.HigherHalfBase + secStart;
-                    }
+                    foundExecSection = true;
                 }
                 else if (isWrite)
                 {
@@ -191,7 +188,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 }
             }
 
-            if (PageTables.KernelTextSampleAddress == 0)
+            if (!foundExecSection)
             {
                 SerialCom1.WriteLine("[FAIL] No RX kernel text page found");
                 return false;
@@ -312,7 +309,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 return false;
             }
 
-            Telemetry.Begin("stage1", "pml4_wx", "pass");
+            Telemetry.Begin("early_boot", "pml4_wx", "pass");
             Telemetry.FieldDec("rwx", rwxViolations);
             Telemetry.FieldDec("leaves", leafCount);
             Telemetry.FieldDec("ktables", PageTables.KernelTableFrameCount);

@@ -119,16 +119,104 @@ public shared class AbiFuzzerProgram {
         out leakMask uint64
     ) int64;
 
-    /// Primary SIP entry point dispatching Stage 6 fuzzing, FreezeOnFault target, or cross-SIP latency modes.
-    /// @param mode Execution mode selector (1 fuzz, 2 freeze target, 3 ping, 4 pong).
+    /// Primary SIP entry point dispatching fuzzing, FreezeOnFault target, cross-SIP latency, or ABI benchmark modes.
+    /// @param mode Execution mode selector (1..5), or packed bootstrap channel handle (> 0xFFFF) for Ring-3 launches.
     /// @param coordVaddr Virtual base address of the coordination VMO, or 0 to use CoordBase.
     @UnmanagedCallersOnly(EntryPoint = "SipMain")
     public func Main(mode uint64, coordVaddr uint64) void {
+        if mode > 0xFFFFUL {
+            RunBootstrappedMode(mode)
+            return
+        }
         let baseAddr = if coordVaddr != 0UL {
             coordVaddr
         } else {
             CoordBase
         }
+        DispatchSubMode(mode, baseAddr)
+    }
+
+    /// Receives coordination and optional sibling handles over <paramref name="bootEp"/> before running the selected sub-mode.
+    /// @param bootEp Bootstrap channel endpoint handle supplied by the Ring-3 check launcher.
+    private func RunBootstrappedMode(bootEp uint64) void {
+        var coordVmo uint64 = 0UL
+        if !SipServiceProtocol.RecvHandleBlocking(bootEp, out coordVmo) {
+            return
+        }
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, coordVmo, CoordBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L {
+            return
+        }
+        let handleMask = SipAbi.ReadU64(CoordBase + 0x1F0UL)
+        let subMode = SipAbi.ReadU64(CoordBase + 0x1F8UL)
+        if subMode == ModeAbiCallProfile {
+            if SipAbi.VmoUnmap(0UL, coordVmo, CoordBase, 0UL, 4096UL) != 0L || SipAbi.VmoMap(
+                0UL,
+                coordVmo,
+                CoordBase,
+                0UL,
+                32768UL,
+                SipAbi.ProtReadWrite,
+                out mapped
+            ) != 0L {
+                return
+            }
+        }
+        if (handleMask & 1UL) != 0UL {
+            var faultEp uint64 = 0UL
+            if !SipServiceProtocol.RecvHandleBlocking(bootEp, out faultEp) {
+                return
+            }
+            SipAbi.WriteU64(CoordBase + 0x08UL, faultEp)
+        }
+        if (handleMask & 2UL) != 0UL {
+            var faultRingVmo uint64 = 0UL
+            if !SipServiceProtocol.RecvHandleBlocking(bootEp, out faultRingVmo) || SipAbi.VmoMap(
+                0UL,
+                faultRingVmo,
+                FaultRingMapBase,
+                0UL,
+                4096UL,
+                SipAbi.ProtReadWrite,
+                out mapped
+            ) != 0L {
+                return
+            }
+        }
+        if (handleMask & 4UL) != 0UL {
+            var sharedVmo uint64 = 0UL
+            if !SipServiceProtocol.RecvHandleBlocking(bootEp, out sharedVmo) || SipAbi.VmoMap(
+                0UL,
+                sharedVmo,
+                SharedBase,
+                0UL,
+                4096UL,
+                SipAbi.ProtReadWrite,
+                out mapped
+            ) != 0L {
+                return
+            }
+        }
+        var receivedDevCap uint64 = 0UL
+        if (handleMask & 8UL) != 0UL {
+            if !SipServiceProtocol.RecvHandleBlocking(bootEp, out receivedDevCap) {
+                return
+            }
+            SipAbi.WriteU64(CoordBase + 0x00UL, receivedDevCap)
+        }
+        SipAbi.MemoryFence()
+
+        DispatchSubMode(subMode, CoordBase)
+
+        if (handleMask & 16UL) != 0UL && receivedDevCap != 0UL {
+            let _ = SipServiceProtocol.SendHandleBlocking(bootEp, receivedDevCap)
+        }
+    }
+
+    /// Dispatches one numeric AbiFuzzer execution mode against <paramref name="baseAddr"/>.
+    /// @param mode Numeric mode selector (1..5).
+    /// @param baseAddr Mapped coordination VMO base virtual address.
+    private func DispatchSubMode(mode uint64, baseAddr uint64) void {
         if mode == ModeAdversarialFuzz {
             RunAdversarialFuzz(baseAddr)
             return

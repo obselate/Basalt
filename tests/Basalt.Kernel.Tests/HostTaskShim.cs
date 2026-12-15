@@ -88,9 +88,6 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Simulated physical address of the task trampoline frame.</summary>
         internal ulong TrampolinePhys;
 
-        /// <summary>Simulated physical address of an optional single-page raw code frame, or 0.</summary>
-        internal ulong CodePhys;
-
         /// <summary>Inspector handle token assigned when frozen on fault.</summary>
         internal ulong FrozenInspectorToken;
 
@@ -354,7 +351,7 @@ namespace Basalt.Kernel.Tasks
             fixed (TicketSpinLock* tlk = &TaskLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
-                TaskControlBlock* task = CreateTaskInternalLocked(flags, 0, 0);
+                TaskControlBlock* task = CreateTaskInternalLocked(flags);
                 IrqSpinLock.Release(tlk, tok);
                 return task;
             }
@@ -362,10 +359,8 @@ namespace Basalt.Kernel.Tasks
 
         /// <summary>Allocates a simulated Ring-3 task while the caller holds <see cref="TaskLock"/>.</summary>
         /// <param name="flags">Fault and isolation policy flags.</param>
-        /// <param name="unusedPayloadStart">Unused raw payload start address matching Ring-0 signature.</param>
-        /// <param name="unusedPayloadLength">Unused raw payload length matching Ring-0 signature.</param>
         /// <returns>Pointer to the initialized task, or null on failure.</returns>
-        internal static TaskControlBlock* CreateTaskInternalLocked(TaskFlags flags, ulong unusedPayloadStart, ulong unusedPayloadLength)
+        internal static TaskControlBlock* CreateTaskInternalLocked(TaskFlags flags)
         {
             int slot = -1;
             for (int i = 0; i < MaxTasks; i++)
@@ -419,7 +414,6 @@ namespace Basalt.Kernel.Tasks
             task->UserTableFrameCount = 0u;
             task->ParentTaskId = 0u;
             task->TrampolinePhys = tramp;
-            task->CodePhys = 0;
             task->FrozenInspectorToken = 0;
             task->FirstFreeSlot = 0;
             task->ManageHandleRefCount = 0;
@@ -1388,11 +1382,6 @@ namespace Basalt.Kernel.Tasks
                     PageTables.DestroyTaskPml4(task->Pml4Physical);
                 }
                 task->Pml4Physical = 0;
-            }
-            if (task->CodePhys != 0)
-            {
-                PhysicalAllocator.FreeFrame4K(task->CodePhys);
-                task->CodePhys = 0;
             }
             if (task->TrampolinePhys != 0)
             {

@@ -196,14 +196,7 @@ namespace Basalt.Kernel.Tasks
                 {
                     if (cpu->CpuId == 0u ||
                         frame->Arg0 == ThreadManager.ThreadExitMagic ||
-                        thread->ParkOnYield != 0u ||
-                        Scheduler.VerifyPreemption1kHz ||
                         ChannelStore.HasActiveWaiters)
-                    {
-                        return 0;
-                    }
-                    uint* drainPtr = (uint*)Unsafe.AsPointer(ref Scheduler.DrainStop);
-                    if (KernelPlatform.AtomicLoadAcquireU32(drainPtr) != 0u)
                     {
                         return 0;
                     }

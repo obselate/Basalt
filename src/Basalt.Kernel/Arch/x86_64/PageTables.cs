@@ -66,9 +66,6 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Physical address of the root kernel PML4 table.</summary>
         internal static ulong Pml4Physical;
 
-        /// <summary>Higher-half sample virtual address inside the RX kernel code section used by fault self-tests.</summary>
-        internal static ulong KernelTextSampleAddress;
-
         /// <summary>Exact count of 4 KiB frames allocated for the root kernel page-table hierarchy.</summary>
         internal static ulong KernelTableFrameCount;
 
@@ -100,7 +97,6 @@ namespace Basalt.Kernel.Arch.X86_64
         {
             IsActive = false;
             Pml4Physical = 0;
-            KernelTextSampleAddress = 0;
             KernelTableFrameCount = 0;
             _kernelPml4Mask0 = 0UL;
             _kernelPml4Mask1 = 0UL;
