@@ -85,11 +85,17 @@ public shared class PicoVfsClient {
     /// Per-slot dirty flags indicating uncommitted writable file mutations.
     private var _fdDirty[]uint32 = [16]uint32{}
 
-    /// Per-slot inline ASCII filename chunk 0 for writable file commits.
-    private var _fdName0[]uint64 = [16]uint64{}
+    /// Per-slot UTF-8 filename byte lengths (1..255) for BasaltFS v2 writable commits.
+    private var _fdNameLen[]uint32 = [16]uint32{}
 
-    /// Per-slot inline ASCII filename chunk 1 for writable file commits.
-    private var _fdName1[]uint64 = [16]uint64{}
+    /// Flat per-slot UTF-8 filename byte buffer (16 slots x 256 bytes).
+    private var _fdNameBuf[]uint8 = [4096]uint8{}
+
+    /// Scratch UTF-8 filename buffer populated under lock 0x08 during Open and Unlink.
+    private var _curNameBuf[]uint8 = [256]uint8{}
+
+    /// Case-insensitive match scratch UTF-8 buffer populated under lock 0x08.
+    private var _matchNameBuf[]uint8 = [256]uint8{}
 
     /// Initializes the capability-scoped VFS client with pre-brokered FS.ROOT handles and root inode.
     /// @param fsEp Pre-brokered FS.ROOT session endpoint handle.
@@ -115,8 +121,7 @@ public shared class PicoVfsClient {
             _fdCursor[i] = 0UL
             _fdInode[i] = 0UL
             _fdDirty[i] = 0U
-            _fdName0[i] = 0UL
-            _fdName1[i] = 0UL
+            _fdNameLen[i] = 0U
             i = i + 1
         }
 
@@ -187,19 +192,17 @@ public shared class PicoVfsClient {
             return -22L
         }
 
-        var name0 uint64 = 0UL
-        var name1 uint64 = 0UL
-        let cls = ClassifyScopedPath(pathAddr, caseInsensitive, out name0, out name1)
+        PicoSyncTable.AcquireSpinLock(0x08UL)
+        var nameLen uint32 = 0U
+        let cls = ClassifyScopedPathLocked(pathAddr, caseInsensitive, out nameLen)
         if cls < 0L {
             if cls == -13L {
-                PicoSyncTable.AcquireSpinLock(0x08UL)
                 TraversalDeniedCount = TraversalDeniedCount + 1UL
-                PicoSyncTable.ReleaseSpinLock(0x08UL)
             }
+            PicoSyncTable.ReleaseSpinLock(0x08UL)
             return cls
         }
 
-        PicoSyncTable.AcquireSpinLock(0x08UL)
         let slot = FindFreeSlotLocked()
         if slot < 0 {
             PicoSyncTable.ReleaseSpinLock(0x08UL)
@@ -266,7 +269,13 @@ public shared class PicoVfsClient {
             var loadedExisting = false
             if !wantTrunc {
                 var tmpRoVmo uint64 = 0UL
-                let rdSt = OpenFsReadOnlyLocked(name0, name1, out tmpRoVmo, out existingInode, out existingLen)
+                let rdSt = OpenFsReadOnlyUtf8Locked(
+                    _curNameBuf,
+                    nameLen,
+                    out tmpRoVmo,
+                    out existingInode,
+                    out existingLen
+                )
                 if rdSt == 0L && tmpRoVmo != 0UL {
                     if existingLen > WritableBufBytes {
                         let _ = SipAbi.CapRevoke(tmpRoVmo, 1UL)
@@ -318,8 +327,7 @@ public shared class PicoVfsClient {
             } else {
                 0U
             }
-            _fdName0[slot] = name0
-            _fdName1[slot] = name1
+            StoreSlotNameLocked(slot, _curNameBuf, nameLen)
             outSlot = slot
             PicoSyncTable.ReleaseSpinLock(0x08UL)
             return 0L
@@ -328,12 +336,19 @@ public shared class PicoVfsClient {
         var roVmo uint64 = 0UL
         var fileInode uint64 = 0UL
         var fileLen uint64 = 0UL
-        var rdSt = OpenFsReadOnlyLocked(name0, name1, out roVmo, out fileInode, out fileLen)
+        var rdSt = OpenFsReadOnlyUtf8Locked(_curNameBuf, nameLen, out roVmo, out fileInode, out fileLen)
         if rdSt != 0L && caseInsensitive {
-            var matched0 uint64 = 0UL
-            var matched1 uint64 = 0UL
-            if TryFindCaseInsensitiveNameLocked(name0, name1, out matched0, out matched1) {
-                rdSt = OpenFsReadOnlyLocked(matched0, matched1, out roVmo, out fileInode, out fileLen)
+            var matchedLen uint32 = 0U
+            if TryFindCaseInsensitiveUtf8Locked(_curNameBuf, nameLen, out matchedLen) {
+                rdSt = OpenFsReadOnlyUtf8Locked(_matchNameBuf, matchedLen, out roVmo, out fileInode, out fileLen)
+                if rdSt == 0L {
+                    var mi uint32 = 0U
+                    while mi < matchedLen {
+                        _curNameBuf[int32(mi)] = _matchNameBuf[int32(mi)]
+                        mi = mi + 1U
+                    }
+                    nameLen = matchedLen
+                }
             }
         }
         if rdSt != 0L || roVmo == 0UL || fileLen == 0UL {
@@ -366,8 +381,7 @@ public shared class PicoVfsClient {
         _fdCursor[slot] = 0UL
         _fdInode[slot] = fileInode
         _fdDirty[slot] = 0U
-        _fdName0[slot] = name0
-        _fdName1[slot] = name1
+        StoreSlotNameLocked(slot, _curNameBuf, nameLen)
         outSlot = slot
         PicoSyncTable.ReleaseSpinLock(0x08UL)
         return 0L
@@ -581,22 +595,25 @@ public shared class PicoVfsClient {
         if pathAddr < 0x10000UL || _fsEp == 0UL || _scopedRootInode == 0U {
             return -22L
         }
-        var name0 uint64 = 0UL
-        var name1 uint64 = 0UL
-        let cls = ClassifyScopedPath(pathAddr, caseInsensitive, out name0, out name1)
+        PicoSyncTable.AcquireSpinLock(0x08UL)
+        var nameLen uint32 = 0U
+        let cls = ClassifyScopedPathLocked(pathAddr, caseInsensitive, out nameLen)
         if cls < 0L {
             if cls == -13L {
-                PicoSyncTable.AcquireSpinLock(0x08UL)
                 TraversalDeniedCount = TraversalDeniedCount + 1UL
-                PicoSyncTable.ReleaseSpinLock(0x08UL)
             }
+            PicoSyncTable.ReleaseSpinLock(0x08UL)
             return cls
         }
         if cls != 0L {
+            PicoSyncTable.ReleaseSpinLock(0x08UL)
             return -13L
         }
 
-        PicoSyncTable.AcquireSpinLock(0x08UL)
+        if !SipServiceProtocol.WriteRingPathSlice(FsRingBase, _curNameBuf, 0, int32(nameLen)) {
+            PicoSyncTable.ReleaseSpinLock(0x08UL)
+            return -22L
+        }
         var r0 uint64 = 0UL
         var r1 uint64 = 0UL
         var r2 uint64 = 0UL
@@ -605,14 +622,14 @@ public shared class PicoVfsClient {
             _fsEp,
             FsRingBase,
             SipServiceProtocol.FsOpUnlink,
-            0U,
+            SipServiceProtocol.FsFlagRingPath,
             AllocReqIdLocked(),
             uint64(_scopedRootInode),
             0UL,
             0UL,
             0UL,
-            name0,
-            name1,
+            SipServiceProtocol.RingPathOffset,
+            uint64(nameLen),
             out r0,
             out r1,
             out r2,
@@ -721,58 +738,73 @@ public shared class PicoVfsClient {
         if pathAddr < 0x10000UL || _fsEp == 0UL || _scopedRootInode == 0U {
             return -22L
         }
-        var name0 uint64 = 0UL
-        var name1 uint64 = 0UL
-        let cls = ClassifyScopedPath(pathAddr, false, out name0, out name1)
+        PicoSyncTable.AcquireSpinLock(0x08UL)
+        var nameLen uint32 = 0U
+        let cls = ClassifyScopedPathLocked(pathAddr, false, out nameLen)
         if cls < 0L {
             if cls == -13L {
-                PicoSyncTable.AcquireSpinLock(0x08UL)
                 TraversalDeniedCount = TraversalDeniedCount + 1UL
-                PicoSyncTable.ReleaseSpinLock(0x08UL)
             }
+            PicoSyncTable.ReleaseSpinLock(0x08UL)
             return cls
         }
         if cls == 100L {
             outKind = FdKindDevNull
             outInode = 9001UL
+            PicoSyncTable.ReleaseSpinLock(0x08UL)
             return 0L
         }
         if cls == 101L {
             outKind = FdKindDevRandom
             outInode = 9002UL
+            PicoSyncTable.ReleaseSpinLock(0x08UL)
             return 0L
         }
         if cls == 102L {
             outKind = FdKindScopedDir
             outInode = uint64(_scopedRootInode)
+            PicoSyncTable.ReleaseSpinLock(0x08UL)
             return 0L
         }
 
-        PicoSyncTable.AcquireSpinLock(0x08UL)
-        var count uint64 = 0UL
-        if !ListScopedDirIntoScratchLocked(out count) {
+        if !SipServiceProtocol.WriteRingPathSlice(FsRingBase, _curNameBuf, 0, int32(nameLen)) {
             PicoSyncTable.ReleaseSpinLock(0x08UL)
-            return -5L
+            return -22L
         }
-        var idx uint64 = 0UL
-        while idx < count {
-            let rec = DirScratchBase + (idx * 64UL)
-            if SipAbi.ReadU64(rec + 0x28UL) == name0 && SipAbi.ReadU64(rec + 0x30UL) == name1 {
-                let fsKind = SipAbi.ReadU32(rec + 0x04UL)
-                outKind = if fsKind == 1U {
-                    FdKindScopedDir
-                } else {
-                    FdKindRoFile
-                }
-                outInode = uint64(SipAbi.ReadU32(rec + 0x00UL))
-                outSize = SipAbi.ReadU64(rec + 0x10UL)
-                PicoSyncTable.ReleaseSpinLock(0x08UL)
-                return 0L
-            }
-            idx = idx + 1UL
-        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _fsEp,
+            FsRingBase,
+            SipServiceProtocol.FsOpLookupPath,
+            SipServiceProtocol.FsFlagRingPath,
+            AllocReqIdLocked(),
+            uint64(_scopedRootInode),
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(nameLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
         PicoSyncTable.ReleaseSpinLock(0x08UL)
-        return -2L
+        if st != SipServiceProtocol.RpcOk || r0 == 0UL {
+            return -2L
+        }
+        let fsKind = uint32(r2 & 0xFFFFUL)
+        outKind = if fsKind == 1U {
+            FdKindScopedDir
+        } else {
+            FdKindRoFile
+        }
+        outInode = r0
+        outSize = r3
+        return 0L
     }
 
     /// Formats directory entries for an open scoped directory descriptor into standard Linux linux_dirent64 records.
@@ -899,8 +931,7 @@ public shared class PicoVfsClient {
         _fdCursor[slot] = 0UL
         _fdInode[slot] = 0UL
         _fdDirty[slot] = 0U
-        _fdName0[slot] = 0UL
-        _fdName1[slot] = 0UL
+        _fdNameLen[slot] = 0U
         PicoSyncTable.ReleaseSpinLock(0x08UL)
         return flushOk
     }
@@ -940,6 +971,10 @@ public shared class PicoVfsClient {
         if _fdDirty[slot] == 0U || _fdByteLen[slot] == 0UL {
             return 0L
         }
+        let nLen = _fdNameLen[slot]
+        if nLen == 0U || !SipServiceProtocol.WriteRingPathSlice(FsRingBase, _fdNameBuf, slot * 256, int32(nLen)) {
+            return -22L
+        }
         var roGrant uint64 = 0UL
         let roRights = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
         if SipAbi.VmoGrant(_fdVmo[slot], roRights, out roGrant) != 0L {
@@ -957,14 +992,14 @@ public shared class PicoVfsClient {
             _fsEp,
             FsRingBase,
             SipServiceProtocol.FsOpWriteFile,
-            0U,
+            SipServiceProtocol.FsFlagRingPath,
             AllocReqIdLocked(),
             uint64(_scopedRootInode),
             _fdByteLen[slot],
             0UL,
             0UL,
-            _fdName0[slot],
-            _fdName1[slot],
+            SipServiceProtocol.RingPathOffset,
+            uint64(nLen),
             out r0,
             out r1,
             out r2,
@@ -979,16 +1014,30 @@ public shared class PicoVfsClient {
         return 0L
     }
 
-    /// Opens a file read-only from BasaltFS v1 inside ScopedRootInode while holding lock 0x08.
-    /// @param name0 Inline ASCII filename chunk 0.
-    /// @param name1 Inline ASCII filename chunk 1.
+    /// Stores a validated 1..255 byte UTF-8 filename into per-slot storage while holding lock 0x08.
+    /// @param slot Zero-based VFS file slot index.
+    /// @param nameBuf Source UTF-8 byte array.
+    /// @param nameLen Byte length (1..255).
+    private func StoreSlotNameLocked(slot int32, nameBuf[]uint8, nameLen uint32) void {
+        _fdNameLen[slot] = nameLen
+        let dstBase = slot * 256
+        var i uint32 = 0U
+        while i < nameLen && i < 255U {
+            _fdNameBuf[dstBase + int32(i)] = nameBuf[int32(i)]
+            i = i + 1U
+        }
+    }
+
+    /// Opens a file read-only from BasaltFS v2 by 1..255 byte UTF-8 filename inside ScopedRootInode while holding lock 0x08.
+    /// @param nameBuf Source UTF-8 filename buffer.
+    /// @param nameLen Byte length (1..255).
     /// @param outRoVmo Receives the zero-copy read-only VMO grant handle.
     /// @param outInode Receives the opened file inode identifier.
     /// @param outByteLen Receives the exact file byte length.
     /// @returns 0 on success, or negative Linux errno.
-    private func OpenFsReadOnlyLocked(
-        name0 uint64,
-        name1 uint64,
+    private func OpenFsReadOnlyUtf8Locked(
+        nameBuf[]uint8,
+        nameLen uint32,
         out outRoVmo uint64,
         out outInode uint64,
         out outByteLen uint64
@@ -996,6 +1045,9 @@ public shared class PicoVfsClient {
         outRoVmo = 0UL
         outInode = 0UL
         outByteLen = 0UL
+        if nameLen == 0U || !SipServiceProtocol.WriteRingPathSlice(FsRingBase, nameBuf, 0, int32(nameLen)) {
+            return -22L
+        }
         var r0 uint64 = 0UL
         var r1 uint64 = 0UL
         var r2 uint64 = 0UL
@@ -1004,14 +1056,14 @@ public shared class PicoVfsClient {
             _fsEp,
             FsRingBase,
             SipServiceProtocol.FsOpReadFileRoVmo,
-            0U,
+            SipServiceProtocol.FsFlagRingPath,
             AllocReqIdLocked(),
             uint64(_scopedRootInode),
             0UL,
             0UL,
             0UL,
-            name0,
-            name1,
+            SipServiceProtocol.RingPathOffset,
+            uint64(nameLen),
             out r0,
             out r1,
             out r2,
@@ -1075,74 +1127,105 @@ public shared class PicoVfsClient {
         return true
     }
 
-    /// Searches ScopedRootInode directory entries for an ASCII case-insensitive filename match while holding lock 0x08.
-    /// @param target0 Lowercase target ASCII chunk 0.
-    /// @param target1 Lowercase target ASCII chunk 1.
-    /// @param outName0 Receives exact stored ASCII chunk 0.
-    /// @param outName1 Receives exact stored ASCII chunk 1.
+    /// Searches ScopedRootInode directory entries via FsOpListDirUtf8 for an ASCII case-insensitive UTF-8 filename match (up to 255 bytes) while holding lock 0x08.
+    /// @param targetBuf Lowercased target filename bytes.
+    /// @param targetLen Target byte length (1..255).
+    /// @param outMatchLen Receives matched stored filename byte length copied into <see cref="_matchNameBuf"/>.
     /// @returns True when a matching filename was found.
-    private func TryFindCaseInsensitiveNameLocked(
-        target0 uint64,
-        target1 uint64,
-        out outName0 uint64,
-        out outName1 uint64
-    ) bool {
-        outName0 = 0UL
-        outName1 = 0UL
-        var count uint64 = 0UL
-        if !ListScopedDirIntoScratchLocked(out count) {
+    private func TryFindCaseInsensitiveUtf8Locked(targetBuf[]uint8, targetLen uint32, out outMatchLen uint32) bool {
+        outMatchLen = 0U
+        if _dirScratchVmo == 0UL {
             return false
         }
-        var idx uint64 = 0UL
-        while idx < count {
-            let rec = DirScratchBase + (idx * 64UL)
-            let c0 = SipAbi.ReadU64(rec + 0x28UL)
-            let c1 = SipAbi.ReadU64(rec + 0x30UL)
-            if LowercaseWord8(c0) == target0 && LowercaseWord8(c1) == target1 {
-                outName0 = c0
-                outName1 = c1
-                return true
+        var cursor uint64 = 0UL
+        var page int32 = 0
+        while page < 32 {
+            var grant uint64 = 0UL
+            let rwRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+            if SipAbi.VmoGrant(_dirScratchVmo, rwRights, out grant) != 0L {
+                return false
             }
-            idx = idx + 1UL
+            if !SipServiceProtocol.SendHandleBlocking(_fsEp, grant) {
+                let _ = SipAbi.CapRevoke(grant, 1UL)
+                return false
+            }
+            var r0 uint64 = 0UL
+            var r1 uint64 = 0UL
+            var r2 uint64 = 0UL
+            var r3 uint64 = 0UL
+            let st = SipServiceProtocol.CallSessionBlocking(
+                _fsEp,
+                FsRingBase,
+                SipServiceProtocol.FsOpListDirUtf8,
+                0U,
+                AllocReqIdLocked(),
+                uint64(_scopedRootInode),
+                cursor,
+                4096UL,
+                0UL,
+                0UL,
+                0UL,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            )
+            if st != SipServiceProtocol.RpcOk {
+                return false
+            }
+            var off uint64 = 0UL
+            var i uint64 = 0UL
+            while i < r0 && off < 4096UL {
+                let rec = DirScratchBase + off
+                let recLen = uint64(SipAbi.ReadU16(rec + 0x18UL))
+                if recLen < 32UL || (off + recLen) > 4096UL {
+                    break
+                }
+                let eLen = uint32(SipAbi.ReadU16(rec + 0x1AUL))
+                if eLen == targetLen {
+                    var eq = true
+                    var j uint32 = 0U
+                    while j < eLen {
+                        var ch = SipAbi.ReadU8(rec + 0x20UL + uint64(j))
+                        let raw = ch
+                        if ch >= 0x41U && ch <= 0x5AU {
+                            ch = uint8(ch + 0x20U)
+                        }
+                        if ch != targetBuf[int32(j)] {
+                            eq = false
+                            break
+                        }
+                        _matchNameBuf[int32(j)] = raw
+                        j = j + 1U
+                    }
+                    if eq {
+                        outMatchLen = eLen
+                        return true
+                    }
+                }
+                off = off + recLen
+                i = i + 1UL
+            }
+            if r1 == 0UL {
+                break
+            }
+            cursor = r1
+            page = page + 1
         }
         return false
     }
 
-    /// Lowercases every ASCII A..Z byte inside an 8-byte inline name word.
-    /// @param word 8-byte little-endian ASCII chunk.
-    /// @returns Word with uppercase ASCII letters converted to lowercase.
-    private func LowercaseWord8(word uint64) uint64 {
-        var res uint64 = 0UL
-        var i int32 = 0
-        while i < 8 {
-            var ch = (word >> (i * 8)) & 0xFFUL
-            if ch >= 0x41UL && ch <= 0x5AUL {
-                ch = ch + 0x20UL
-            }
-            res = res | (ch << (i * 8))
-            i = i + 1
-        }
-        return res
-    }
-
-    /// Classifies a null-terminated guest path into traversal denial (-13), missing system path (-2), virtual device (100/101), scoped dir (102), or single-component filename (0).
-    /// @param pathAddr Guest virtual address of null-terminated ASCII path.
+    /// Classifies a null-terminated guest path into traversal denial (-13), missing system path (-2), virtual device (100/101), scoped dir (102), or 1..255 byte single-component UTF-8 filename (0) copied into <see cref="_curNameBuf"/>.
+    /// @param pathAddr Guest virtual address of null-terminated UTF-8 path.
     /// @param lowercaseAscii True to normalize uppercase A..Z to lowercase.
-    /// @param outName0 Receives inline ASCII chunk 0 when returning 0.
-    /// @param outName1 Receives inline ASCII chunk 1 when returning 0.
+    /// @param outNameLen Receives extracted filename byte length when returning 0.
     /// @returns 0 for scoped file, 100 for /dev/null, 101 for /dev/urandom, 102 for scoped root dir, or negative errno.
-    private func ClassifyScopedPath(
-        pathAddr uint64,
-        lowercaseAscii bool,
-        out outName0 uint64,
-        out outName1 uint64
-    ) int64 {
-        outName0 = 0UL
-        outName1 = 0UL
+    private func ClassifyScopedPathLocked(pathAddr uint64, lowercaseAscii bool, out outNameLen uint32) int64 {
+        outNameLen = 0U
 
         var scan uint64 = 0UL
         var compStart = true
-        while scan < 256UL {
+        while scan < 512UL {
             let ch = SipAbi.ReadU8(pathAddr + scan)
             if ch == 0U {
                 break
@@ -1190,10 +1273,8 @@ public shared class PicoVfsClient {
             pos = 1UL
         }
 
-        var n0 uint64 = 0UL
-        var n1 uint64 = 0UL
-        var len uint64 = 0UL
-        while len < 64UL {
+        var len uint32 = 0U
+        while len < 260U {
             var ch = SipAbi.ReadU8(pathAddr + pos)
             if ch == 0U {
                 break
@@ -1201,25 +1282,20 @@ public shared class PicoVfsClient {
             if ch == 0x2FU || ch == 0x5CU {
                 return -2L
             }
-            if len >= 16UL {
+            if len >= SipServiceProtocol.MaxUtf8NameBytes {
                 return -22L
             }
             if lowercaseAscii && ch >= 0x41U && ch <= 0x5AU {
                 ch = uint8(ch + 0x20U)
             }
-            if len < 8UL {
-                n0 = n0 | (uint64(ch) << (int32(len) * 8))
-            } else {
-                n1 = n1 | (uint64(ch) << (int32(len - 8UL) * 8))
-            }
-            len = len + 1UL
+            _curNameBuf[int32(len)] = ch
+            len = len + 1U
             pos = pos + 1UL
         }
-        if len == 0UL {
+        if len == 0U {
             return -22L
         }
-        outName0 = n0
-        outName1 = n1
+        outNameLen = len
         return 0L
     }
 

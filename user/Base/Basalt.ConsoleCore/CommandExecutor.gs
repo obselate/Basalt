@@ -173,66 +173,101 @@ public class CommandExecutor {
         }
     }
 
-    /// Seeds `/apps`, `/lib`, `/work`, and `/pkgs` on a fresh mounted BasaltFS volume and ensures `/pkgs` exists idempotently.
+    /// Seeds default workspace welcome note and optional staged foreign demo binaries without adding extra directories to root "/".
     public func SeedDefaultVolumeIfEmpty() void {
-        let _ = EnsurePkgsDirectory()
+        var parentIno uint32 = 0U
         var appsId uint32 = 0U
         var appsKind uint32 = 0U
         var appsLen uint64 = 0UL
-        var n0 uint64 = 0UL
-        var n1 uint64 = 0UL
-        let appsLit = [8]uint8{}
-        var aLen int32 = 0
-        TextBuf.AppendLiteral(appsLit, ref aLen, 8, "apps")
-        let _ = TextBuf.EncodeName16(appsLit, 0, aLen, out n0, out n1)
-        if LookupChildEntry(1U, n0, n1, out appsId, out appsKind, out appsLen) && appsKind == 1U {
-            RefreshStatusTelemetry()
-            return
-        }
+        var leafOff int32 = 0
+        var leafLen int32 = 0
 
-        let _ = PicoProcessLauncher.FsMkdir(Ctx, 1U, n0, n1, out appsId)
-        var libId uint32 = 0U
+        let pBuf = [64]uint8{}
+        var pLen int32 = 0
+        TextBuf.AppendLiteral(pBuf, ref pLen, 64, "/users/default/work")
         var workId uint32 = 0U
-        let tmp = [16]uint8{}
-        var tLen int32 = 0
-        TextBuf.AppendLiteral(tmp, ref tLen, 16, "lib")
-        let _ = TextBuf.EncodeName16(tmp, 0, tLen, out n0, out n1)
-        let _ = PicoProcessLauncher.FsMkdir(Ctx, 1U, n0, n1, out libId)
-
-        tLen = 0
-        TextBuf.AppendLiteral(tmp, ref tLen, 16, "work")
-        let _ = TextBuf.EncodeName16(tmp, 0, tLen, out n0, out n1)
-        let _ = PicoProcessLauncher.FsMkdir(Ctx, 1U, n0, n1, out workId)
-
-        if appsId != 0U {
-            SeedStagedFile(appsId, "app_elf.elf", 0)
-            SeedStagedFile(appsId, "app_pe.exe", 1)
-            SeedStagedFile(appsId, "app_rust.elf", 2)
-            SeedStagedFile(appsId, "app_c_elf.elf", 3)
-            SeedStagedFile(appsId, "app_c_win.exe", 4)
-            SeedStagedFile(appsId, "qoiconv.elf", 6)
-            SeedStagedFile(appsId, "brotli.elf", 7)
-            SeedStagedFile(appsId, "app_cpp.elf", 10)
-            SeedStagedFile(appsId, "app_dx12.exe", 14)
+        var workKind uint32 = 0U
+        var workLen uint64 = 0UL
+        if ResolvePathUtf8(
+            pBuf,
+            0,
+            pLen,
+            out parentIno,
+            out workId,
+            out workKind,
+            out workLen,
+            out leafOff,
+            out leafLen
+        ) &&
+            workId != 0U &&
+            workKind == 1U {
+            pLen = 0
+            TextBuf.AppendLiteral(pBuf, ref pLen, 64, "/users/default/work/welcome.txt")
+            var wIno uint32 = 0U
+            var wKind uint32 = 0U
+            var wLen uint64 = 0UL
+            if ResolvePathUtf8(pBuf, 0, pLen, out parentIno, out wIno, out wKind, out wLen, out leafOff, out leafLen) &&
+                wIno == 0U {
+                let msg = [256]uint8{}
+                var mLen int32 = 0
+                TextBuf.AppendLiteral(
+                    msg,
+                    ref mLen,
+                    256,
+                    "Basalt OS interactive workspace.\nTry: system audit\nTry: file list / | sort name\nTry: file info /users/default/work/welcome.txt\nTry: service list\n"
+                )
+                let _ = WriteBytesFile(workId, "welcome.txt", msg, 0, mLen)
+            }
         }
-        if libId != 0U {
-            SeedStagedFile(libId, "scene.dll", 5)
-            SeedStagedFile(libId, "ldbasalt.so", 8)
-            SeedStagedFile(libId, "libcpp.so", 9)
-            SeedStagedFile(libId, "mathcp.dll", 11)
-            SeedStagedFile(libId, "enginecp.dll", 12)
-            SeedStagedFile(libId, "addoncp.dll", 13)
-        }
-        if workId != 0U {
-            let msg = [256]uint8{}
-            var mLen int32 = 0
-            TextBuf.AppendLiteral(
-                msg,
-                ref mLen,
-                256,
-                "Basalt OS interactive workspace.\nTry: system audit\nTry: file list /apps | sort size order:desc\nTry: service list\n"
-            )
-            let _ = WriteBytesFile(workId, "welcome.txt", msg, 0, mLen)
+
+        pLen = 0
+        TextBuf.AppendLiteral(pBuf, ref pLen, 64, "/apps")
+        if ResolvePathUtf8(
+            pBuf,
+            0,
+            pLen,
+            out parentIno,
+            out appsId,
+            out appsKind,
+            out appsLen,
+            out leafOff,
+            out leafLen
+        ) &&
+            appsId != 0U &&
+            appsKind == 1U {
+            pLen = 0
+            TextBuf.AppendLiteral(pBuf, ref pLen, 64, "/apps/app_elf.elf")
+            var checkIno uint32 = 0U
+            var checkKind uint32 = 0U
+            var checkLen uint64 = 0UL
+            if ResolvePathUtf8(
+                pBuf,
+                0,
+                pLen,
+                out parentIno,
+                out checkIno,
+                out checkKind,
+                out checkLen,
+                out leafOff,
+                out leafLen
+            ) &&
+                checkIno == 0U {
+                SeedStagedFile(appsId, "app_elf.elf", 0)
+                SeedStagedFile(appsId, "app_pe.exe", 1)
+                SeedStagedFile(appsId, "app_rust.elf", 2)
+                SeedStagedFile(appsId, "app_c_elf.elf", 3)
+                SeedStagedFile(appsId, "app_c_win.exe", 4)
+                SeedStagedFile(appsId, "scene.dll", 5)
+                SeedStagedFile(appsId, "qoiconv.elf", 6)
+                SeedStagedFile(appsId, "brotli.elf", 7)
+                SeedStagedFile(appsId, "ldbasalt.so", 8)
+                SeedStagedFile(appsId, "libcpp.so", 9)
+                SeedStagedFile(appsId, "app_cpp.elf", 10)
+                SeedStagedFile(appsId, "mathcp.dll", 11)
+                SeedStagedFile(appsId, "enginecp.dll", 12)
+                SeedStagedFile(appsId, "addoncp.dll", 13)
+                SeedStagedFile(appsId, "app_dx12.exe", 14)
+            }
         }
         RefreshStatusTelemetry()
     }
@@ -496,10 +531,11 @@ public class CommandExecutor {
         let _ = result.AddColumn("size", true)
         let _ = result.AddColumn("hash", false)
 
+        let listBytes uint64 = 16384UL
         var outVmo uint64 = 0UL
         var outGrant uint64 = 0UL
         let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
-        if SipAbi.VmoCreate(4096UL, out outVmo) != 0L || SipAbi.VmoGrant(outVmo, rwGrant, out outGrant) != 0L {
+        if SipAbi.VmoCreate(listBytes, out outVmo) != 0L || SipAbi.VmoGrant(outVmo, rwGrant, out outGrant) != 0L {
             if outVmo != 0UL {
                 let _ = SipAbi.CapRevoke(outVmo, 1UL)
             }
@@ -519,12 +555,12 @@ public class CommandExecutor {
         let st = SipServiceProtocol.CallSessionBlocking(
             Ctx.FsEp,
             Ctx.FsRingVaddr,
-            SipServiceProtocol.FsOpListDir,
+            SipServiceProtocol.FsOpListDirUtf8,
             0U,
             Ctx.AllocReqId(),
             uint64(dirInode),
             0UL,
-            0UL,
+            listBytes,
             0UL,
             0UL,
             0UL,
@@ -539,7 +575,7 @@ public class CommandExecutor {
             outVmo,
             ScratchBase,
             0UL,
-            4096UL,
+            listBytes,
             SipAbi.ProtRead,
             out mapped
         ) != 0L {
@@ -548,16 +584,20 @@ public class CommandExecutor {
             return
         }
 
-        let tmp = [32]uint8{}
+        let tmp = [256]uint8{}
+        var off uint64 = 0UL
         var i uint64 = 0UL
-        while i < r0 && i < 64UL {
-            let rec = ScratchBase + (i * 64UL)
+        while i < r0 && off < listBytes {
+            let rec = ScratchBase + off
+            let recLen = uint64(SipAbi.ReadU16(rec + 0x18UL))
+            if recLen < 32UL || (off + recLen) > listBytes {
+                break
+            }
             let id = SipAbi.ReadU32(rec + 0x00UL)
             let kind = SipAbi.ReadU32(rec + 0x04UL)
-            let byteLen = SipAbi.ReadU64(rec + 0x10UL)
-            let hash64 = SipAbi.ReadU64(rec + 0x20UL)
-            let n0 = SipAbi.ReadU64(rec + 0x28UL)
-            let n1 = SipAbi.ReadU64(rec + 0x30UL)
+            let byteLen = SipAbi.ReadU64(rec + 0x08UL)
+            let hash64 = SipAbi.ReadU64(rec + 0x10UL)
+            let nameLen = int32(SipAbi.ReadU16(rec + 0x1AUL))
             let row = result.AddRow()
             if row >= 0 {
                 result.SetCellU64(row, 0, uint64(id))
@@ -571,18 +611,27 @@ public class CommandExecutor {
                     },
                     uint64(kind)
                 )
-                var tLen int32 = 0
-                TextBuf.AppendName16(tmp, ref tLen, 32, n0, n1)
-                result.SetCellSlice(row, 2, tmp, 0, tLen, 0UL)
+                let copyN = if nameLen > 255 {
+                    255
+                } else {
+                    nameLen
+                }
+                var j int32 = 0
+                while j < copyN {
+                    tmp[j] = SipAbi.ReadU8(rec + 0x20UL + uint64(j))
+                    j = j + 1
+                }
+                result.SetCellSlice(row, 2, tmp, 0, copyN, 0UL)
                 result.SetCellU64(row, 3, byteLen)
-                tLen = 0
-                TextBuf.AppendHexFixed(tmp, ref tLen, 32, hash64, 16)
+                var tLen int32 = 0
+                TextBuf.AppendHexFixed(tmp, ref tLen, 256, hash64, 16)
                 result.SetCellSlice(row, 4, tmp, 0, tLen, hash64)
             }
+            off = off + recLen
             i = i + 1UL
         }
 
-        let _ = SipAbi.VmoUnmap(0UL, outVmo, ScratchBase, 0UL, 4096UL)
+        let _ = SipAbi.VmoUnmap(0UL, outVmo, ScratchBase, 0UL, listBytes)
         let _ = SipAbi.CapRevoke(outVmo, 1UL)
     }
 
@@ -1243,19 +1292,29 @@ public class CommandExecutor {
 
         var mapped uint64 = 0UL
         var guestKind uint64 = 0UL
+        var detectedFmt uint32 = FileFormatInspector.FormatBinary
         if SipAbi.VmoMap(0UL, guestRoVmo, ScratchBase, 0UL, 4096UL, SipAbi.ProtRead, out mapped) == 0L {
-            let magic32 = SipAbi.ReadU32(ScratchBase)
-            let magic16 = SipAbi.ReadU16(ScratchBase)
-            if magic32 == 0x464C457FU {
+            let sampleLen = if guestBytes < 4096UL {
+                guestBytes
+            } else {
+                4096UL
+            }
+            detectedFmt = FileFormatInspector.Classify(ScratchBase, sampleLen, guestBytes)
+            if detectedFmt == FileFormatInspector.FormatElf64X64 {
                 guestKind = 1UL
-            } else if magic16 == 0x5A4DU {
+            } else if detectedFmt == FileFormatInspector.FormatPe64X64 {
                 guestKind = 2UL
             }
             let _ = SipAbi.VmoUnmap(0UL, guestRoVmo, ScratchBase, 0UL, 4096UL)
         }
         if guestKind == 0UL {
             let _ = SipAbi.CapRevoke(guestRoVmo, 1UL)
-            result.SetError("File is neither ELF64 nor Win64 PE32+")
+            if detectedFmt == FileFormatInspector.FormatElf64Arm64 ||
+                detectedFmt == FileFormatInspector.FormatPe64Arm64 {
+                result.SetError("Executable targets ARM64, host is x86_64")
+            } else {
+                result.SetError("File is not an x86_64 ELF64 or Win64 PE32+ executable")
+            }
             return
         }
 
@@ -1533,10 +1592,10 @@ public class CommandExecutor {
             var r1 uint64 = 0UL
             var r2 uint64 = 0UL
             var r3 uint64 = 0UL
-            let rpcSt = SipServiceProtocol.CallSessionBlocking(
+            let syncSt = SipServiceProtocol.CallSessionBlocking(
                 Ctx.FsEp,
                 Ctx.FsRingVaddr,
-                SipServiceProtocol.FsOpRemountFromDisk,
+                SipServiceProtocol.FsOpSyncVolume,
                 0U,
                 Ctx.AllocReqId(),
                 0UL,
@@ -1550,6 +1609,27 @@ public class CommandExecutor {
                 out r2,
                 out r3
             )
+            let rpcSt = if syncSt == SipServiceProtocol.RpcOk {
+                SipServiceProtocol.CallSessionBlocking(
+                    Ctx.FsEp,
+                    Ctx.FsRingVaddr,
+                    SipServiceProtocol.FsOpRemountFromDisk,
+                    0U,
+                    Ctx.AllocReqId(),
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    out r0,
+                    out r1,
+                    out r2,
+                    out r3
+                )
+            } else {
+                syncSt
+            }
             if rpcSt != SipServiceProtocol.RpcOk {
                 result.SetError("Volume sync/verify failed")
                 return
@@ -1600,7 +1680,7 @@ public class CommandExecutor {
             CwdPath[0] = 47U
             CwdPathLen = 1
             SeedDefaultVolumeIfEmpty()
-            result.SetText("BasaltFS formatted cleanly and /apps, /lib, /work re-seeded")
+            result.SetText("BasaltFS v2 formatted cleanly (/system, /pkgs, /apps, /users, /volumes)")
             return
         }
 
@@ -1690,26 +1770,43 @@ public class CommandExecutor {
             var ino uint32 = 0U
             var k uint32 = 0U
             var bl uint64 = 0UL
-            var n0 uint64 = 0UL
-            var n1 uint64 = 0UL
-            if !ResolvePath(
-                line,
-                st.TokOffs[st.TargetTok],
-                st.TokLens[st.TargetTok],
-                out pIno,
-                out ino,
-                out k,
-                out bl,
-                out n0,
-                out n1
-            ) ||
+            var lOff int32 = 0
+            var lLen int32 = 0
+            let tOff = st.TokOffs[st.TargetTok]
+            let tLen = st.TokLens[st.TargetTok]
+            if !ResolvePathUtf8(line, tOff, tLen, out pIno, out ino, out k, out bl, out lOff, out lLen) ||
                 pIno == 0U ||
-                n0 == 0UL {
-                result.SetError("Invalid parent directory or directory name (max 16 chars)")
+                lLen <= 0 ||
+                lLen > 255 {
+                result.SetError("Invalid parent directory or UTF-8 directory name (max 255 bytes)")
                 return
             }
-            var created uint32 = 0U
-            if !PicoProcessLauncher.FsMkdir(Ctx, pIno, n0, n1, out created) {
+            if !SipServiceProtocol.WriteRingPathSlice(Ctx.FsRingVaddr, line, tOff + lOff, lLen) {
+                result.SetError("Failed to stage UTF-8 directory name")
+                return
+            }
+            var r0 uint64 = 0UL
+            var r1 uint64 = 0UL
+            var r2 uint64 = 0UL
+            var r3 uint64 = 0UL
+            let mkSt = SipServiceProtocol.CallSessionBlocking(
+                Ctx.FsEp,
+                Ctx.FsRingVaddr,
+                SipServiceProtocol.FsOpMkdir,
+                SipServiceProtocol.FsFlagRingPath,
+                Ctx.AllocReqId(),
+                uint64(pIno),
+                0UL,
+                0UL,
+                0UL,
+                SipServiceProtocol.RingPathOffset,
+                uint64(lLen),
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            )
+            if mkSt != SipServiceProtocol.RpcOk || r0 == 0UL {
                 result.SetError("Failed to create directory (may already exist)")
                 return
             }
@@ -1732,9 +1829,39 @@ public class CommandExecutor {
             var ino uint32 = 0U
             var k uint32 = 0U
             var bl uint64 = 0UL
-            var n0 uint64 = 0UL
-            var n1 uint64 = 0UL
-            if !ResolvePath(
+            var lOff int32 = 0
+            var lLen int32 = 0
+            let tOff = st.TokOffs[st.TargetTok]
+            let tLen = st.TokLens[st.TargetTok]
+            if !ResolvePathUtf8(line, tOff, tLen, out pIno, out ino, out k, out bl, out lOff, out lLen) ||
+                pIno == 0U ||
+                lLen <= 0 ||
+                lLen > 255 {
+                result.SetError("Invalid file path")
+                return
+            }
+            if !WriteBytesFileUtf8(pIno, line, tOff + lOff, lLen, line, txtOff, txtLen) {
+                result.SetError("File write failed")
+                return
+            }
+            RefreshStatusTelemetry()
+            result.SetText("File written")
+            return
+        }
+
+        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "info") || TextBuf.EqualsIgnoreCase(line, vOff, vLen, "open") {
+            let isOpen = TextBuf.EqualsIgnoreCase(line, vOff, vLen, "open")
+            if st.TargetTok < 0 {
+                result.SetError("Usage: file info|open <path>")
+                return
+            }
+            var pIno uint32 = 0U
+            var ino uint32 = 0U
+            var k uint32 = 0U
+            var bl uint64 = 0UL
+            var lOff int32 = 0
+            var lLen int32 = 0
+            if !ResolvePathUtf8(
                 line,
                 st.TokOffs[st.TargetTok],
                 st.TokLens[st.TargetTok],
@@ -1742,20 +1869,84 @@ public class CommandExecutor {
                 out ino,
                 out k,
                 out bl,
-                out n0,
-                out n1
+                out lOff,
+                out lLen
             ) ||
-                pIno == 0U ||
-                n0 == 0UL {
-                result.SetError("Invalid file path")
+                ino == 0U {
+                result.SetError("Path not found")
                 return
             }
-            if !WriteBytesFileRaw(pIno, n0, n1, line, txtOff, txtLen) {
-                result.SetError("File write failed")
+            if k == 1U {
+                if isOpen {
+                    PopulateFileList(ino, result)
+                    return
+                }
+                result.Reset(ConsoleTable.KindKeyValue)
+                let _ = result.AddColumn("field", false)
+                let _ = result.AddColumn("value", false)
+                AddKvU64(result, "inode", uint64(ino))
+                AddKvLiteral(result, "kind", "dir")
+                AddKvU64(result, "entries", bl)
                 return
             }
-            RefreshStatusTelemetry()
-            result.SetText("File written")
+
+            var readBytes uint64 = 0UL
+            var totalBytes uint64 = 0UL
+            var fileHash uint64 = 0UL
+            var sampleVmo uint64 = 0UL
+            if !ReadLeadingRangeVmo(ino, 4096UL, out sampleVmo, out readBytes, out totalBytes, out fileHash) {
+                result.SetError("Failed to inspect file header")
+                return
+            }
+            var mapped uint64 = 0UL
+            var fmtCode uint32 = FileFormatInspector.FormatEmpty
+            if SipAbi.VmoMap(0UL, sampleVmo, ScratchBase, 0UL, 4096UL, SipAbi.ProtRead, out mapped) == 0L {
+                fmtCode = FileFormatInspector.Classify(ScratchBase, readBytes, totalBytes)
+                if isOpen && FileFormatInspector.IsTextFormat(fmtCode) {
+                    result.Reset(ConsoleTable.KindText)
+                    let showN = if readBytes < 2048UL {
+                        readBytes
+                    } else {
+                        2048UL
+                    }
+                    var b uint64 = 0UL
+                    while b < showN && result.TextLen < 3900 {
+                        TextBuf.AppendByte(result.TextPool, ref result.TextLen, 4096, SipAbi.ReadU8(ScratchBase + b))
+                        b = b + 1UL
+                    }
+                    let _ = SipAbi.VmoUnmap(0UL, sampleVmo, ScratchBase, 0UL, 4096UL)
+                    let _ = SipAbi.CapRevoke(sampleVmo, 1UL)
+                    return
+                }
+                let _ = SipAbi.VmoUnmap(0UL, sampleVmo, ScratchBase, 0UL, 4096UL)
+            }
+            let _ = SipAbi.CapRevoke(sampleVmo, 1UL)
+
+            if isOpen {
+                if fmtCode == FileFormatInspector.FormatBpkg {
+                    result.SetText("Basalt Package (.bpkg) detected. Run 'pkg install <path>' to verify and install")
+                    return
+                }
+                result.Reset(ConsoleTable.KindError)
+                TextBuf.AppendLiteral(result.TextPool, ref result.TextLen, 4096, "No installed app handles ")
+                TextBuf.AppendLiteral(
+                    result.TextPool,
+                    ref result.TextLen,
+                    4096,
+                    FileFormatInspector.FormatLabel(fmtCode)
+                )
+                return
+            }
+
+            result.Reset(ConsoleTable.KindKeyValue)
+            let _ = result.AddColumn("field", false)
+            let _ = result.AddColumn("value", false)
+            AddKvU64(result, "inode", uint64(ino))
+            AddKvLiteral(result, "kind", "file")
+            AddKvBytes(result, "size", totalBytes)
+            AddKvHex(result, "fnv1a_64", fileHash, 16)
+            AddKvLiteral(result, "format", FileFormatInspector.FormatLabel(fmtCode))
+            AddKvLiteral(result, "handler", FileFormatInspector.DefaultHandler(fmtCode))
             return
         }
 
@@ -1768,9 +1959,9 @@ public class CommandExecutor {
             var ino uint32 = 0U
             var k uint32 = 0U
             var bl uint64 = 0UL
-            var n0 uint64 = 0UL
-            var n1 uint64 = 0UL
-            if !ResolvePath(
+            var lOff int32 = 0
+            var lLen int32 = 0
+            if !ResolvePathUtf8(
                 line,
                 st.TokOffs[st.TargetTok],
                 st.TokLens[st.TargetTok],
@@ -1778,55 +1969,38 @@ public class CommandExecutor {
                 out ino,
                 out k,
                 out bl,
-                out n0,
-                out n1
+                out lOff,
+                out lLen
             ) ||
                 ino == 0U ||
                 k != 2U {
                 result.SetError("File not found")
                 return
             }
-            var roVmo uint64 = 0UL
+            var sampleVmo uint64 = 0UL
+            var readBytes uint64 = 0UL
             var byteLen uint64 = 0UL
-            if !PicoProcessLauncher.FsReadRoVmo(Ctx, ino, out roVmo, out byteLen) {
-                result.SetError("Failed to open file VMO")
-                return
-            }
-            let mapBytes = ((byteLen + 4095UL) & 0xFFFFFFFFFFFFF000UL)
-            let clampedMap = if mapBytes > 262144UL {
-                262144UL
-            } else if mapBytes == 0UL {
-                4096UL
-            } else {
-                mapBytes
-            }
-            var mapped uint64 = 0UL
-            if SipAbi.VmoMap(0UL, roVmo, ScratchBase, 0UL, clampedMap, SipAbi.ProtRead, out mapped) != 0L {
-                let _ = SipAbi.CapRevoke(roVmo, 1UL)
-                result.SetError("Failed to map file VMO")
+            var fileHash uint64 = 0UL
+            if !ReadLeadingRangeVmo(ino, 4096UL, out sampleVmo, out readBytes, out byteLen, out fileHash) {
+                result.SetError("Failed to read file from FS.ROOT")
                 return
             }
 
             if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "hash") {
-                let hashLen = if byteLen < clampedMap {
-                    byteLen
-                } else {
-                    clampedMap
-                }
-                var h uint64 = 0xCBF29CE484222325UL
-                var hb uint64 = 0UL
-                while hb < hashLen {
-                    h = (h ^ uint64(SipAbi.ReadU8(ScratchBase + hb))) * 0x100000001B3UL
-                    hb = hb + 1UL
-                }
-                let _ = SipAbi.VmoUnmap(0UL, roVmo, ScratchBase, 0UL, clampedMap)
-                let _ = SipAbi.CapRevoke(roVmo, 1UL)
+                let _ = SipAbi.CapRevoke(sampleVmo, 1UL)
                 result.Reset(ConsoleTable.KindKeyValue)
                 let _ = result.AddColumn("field", false)
                 let _ = result.AddColumn("value", false)
                 AddKvU64(result, "inode", uint64(ino))
                 AddKvU64(result, "bytes", byteLen)
-                AddKvHex(result, "fnv1a_64", h, 16)
+                AddKvHex(result, "fnv1a_64", fileHash, 16)
+                return
+            }
+
+            var mapped uint64 = 0UL
+            if SipAbi.VmoMap(0UL, sampleVmo, ScratchBase, 0UL, 4096UL, SipAbi.ProtRead, out mapped) != 0L {
+                let _ = SipAbi.CapRevoke(sampleVmo, 1UL)
+                result.SetError("Failed to map file read buffer")
                 return
             }
 
@@ -1836,26 +2010,44 @@ public class CommandExecutor {
             if st.TryGetOption(line, "as", out aOff, out aLen) && TextBuf.EqualsIgnoreCase(line, aOff, aLen, "bytes") {
                 asHex = true
             }
+            let fmtCode = FileFormatInspector.Classify(ScratchBase, readBytes, byteLen)
+            if !asHex && !FileFormatInspector.IsTextFormat(fmtCode) {
+                let _ = SipAbi.VmoUnmap(0UL, sampleVmo, ScratchBase, 0UL, 4096UL)
+                let _ = SipAbi.CapRevoke(sampleVmo, 1UL)
+                result.Reset(ConsoleTable.KindError)
+                TextBuf.AppendLiteral(result.TextPool, ref result.TextLen, 4096, "Binary file (")
+                TextBuf.AppendLiteral(
+                    result.TextPool,
+                    ref result.TextLen,
+                    4096,
+                    FileFormatInspector.FormatLabel(fmtCode)
+                )
+                TextBuf.AppendLiteral(
+                    result.TextPool,
+                    ref result.TextLen,
+                    4096,
+                    "). Use 'file read <path> as:bytes' or 'file info <path>'"
+                )
+                return
+            }
+
             var limit uint64 = if asHex {
                 256UL
             } else {
                 2048UL
             }
-            var lOff int32 = 0
-            var lLen int32 = 0
-            if st.TryGetOption(line, "limit", out lOff, out lLen) {
+            var lOptOff int32 = 0
+            var lOptLen int32 = 0
+            if st.TryGetOption(line, "limit", out lOptOff, out lOptLen) {
                 var parsedLim uint64 = 0UL
-                if TextBuf.TryParseSizeOrU64(line, lOff, lLen, out parsedLim) && parsedLim > 0UL {
+                if TextBuf.TryParseSizeOrU64(line, lOptOff, lOptLen, out parsedLim) && parsedLim > 0UL {
                     limit = parsedLim
                 }
             }
-            var showBytes = if byteLen < limit {
-                byteLen
+            let showBytes = if readBytes < limit {
+                readBytes
             } else {
                 limit
-            }
-            if showBytes > clampedMap {
-                showBytes = clampedMap
             }
 
             result.Reset(ConsoleTable.KindText)
@@ -1891,8 +2083,8 @@ public class CommandExecutor {
                     b = b + 1UL
                 }
             }
-            let _ = SipAbi.VmoUnmap(0UL, roVmo, ScratchBase, 0UL, clampedMap)
-            let _ = SipAbi.CapRevoke(roVmo, 1UL)
+            let _ = SipAbi.VmoUnmap(0UL, sampleVmo, ScratchBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(sampleVmo, 1UL)
             return
         }
 
@@ -1905,22 +2097,19 @@ public class CommandExecutor {
             var ino uint32 = 0U
             var k uint32 = 0U
             var bl uint64 = 0UL
-            var n0 uint64 = 0UL
-            var n1 uint64 = 0UL
-            if !ResolvePath(
-                line,
-                st.TokOffs[st.TargetTok],
-                st.TokLens[st.TargetTok],
-                out pIno,
-                out ino,
-                out k,
-                out bl,
-                out n0,
-                out n1
-            ) ||
+            var lOff int32 = 0
+            var lLen int32 = 0
+            let tOff = st.TokOffs[st.TargetTok]
+            let tLen = st.TokLens[st.TargetTok]
+            if !ResolvePathUtf8(line, tOff, tLen, out pIno, out ino, out k, out bl, out lOff, out lLen) ||
                 ino == 0U ||
-                ino == 1U {
+                ino == 1U ||
+                lLen <= 0 {
                 result.SetError("Path not found or cannot remove root")
+                return
+            }
+            if !SipServiceProtocol.WriteRingPathSlice(Ctx.FsRingVaddr, line, tOff + lOff, lLen) {
+                result.SetError("Invalid filename")
                 return
             }
             let op = if k == 1U {
@@ -1936,19 +2125,23 @@ public class CommandExecutor {
                 Ctx.FsEp,
                 Ctx.FsRingVaddr,
                 op,
-                0U,
+                SipServiceProtocol.FsFlagRingPath,
                 Ctx.AllocReqId(),
                 uint64(pIno),
                 0UL,
                 0UL,
                 0UL,
-                n0,
-                n1,
+                SipServiceProtocol.RingPathOffset,
+                uint64(lLen),
                 out r0,
                 out r1,
                 out r2,
                 out r3
             )
+            if rpcSt == SipServiceProtocol.RpcErrDenied {
+                result.SetError("Protected system directory cannot be removed")
+                return
+            }
             if rpcSt != SipServiceProtocol.RpcOk {
                 result.SetError("Remove failed (directories must be empty)")
                 return
@@ -1973,19 +2166,11 @@ public class CommandExecutor {
             var si uint32 = 0U
             var sk uint32 = 0U
             var sbl uint64 = 0UL
-            var sn0 uint64 = 0UL
-            var sn1 uint64 = 0UL
-            if !ResolvePath(
-                line,
-                st.TokOffs[st.TargetTok],
-                st.TokLens[st.TargetTok],
-                out sp,
-                out si,
-                out sk,
-                out sbl,
-                out sn0,
-                out sn1
-            ) ||
+            var sLeafOff int32 = 0
+            var sLeafLen int32 = 0
+            let srcOff = st.TokOffs[st.TargetTok]
+            let srcLen = st.TokLens[st.TargetTok]
+            if !ResolvePathUtf8(line, srcOff, srcLen, out sp, out si, out sk, out sbl, out sLeafOff, out sLeafLen) ||
                 si == 0U {
                 result.SetError("Source path not found")
                 return
@@ -1994,23 +2179,30 @@ public class CommandExecutor {
             var di uint32 = 0U
             var dk uint32 = 0U
             var dbl uint64 = 0UL
-            var dn0 uint64 = 0UL
-            var dn1 uint64 = 0UL
-            if !ResolvePath(line, dstOff, dstLen, out dp, out di, out dk, out dbl, out dn0, out dn1) || dp == 0U {
+            var dLeafOff int32 = 0
+            var dLeafLen int32 = 0
+            if !ResolvePathUtf8(line, dstOff, dstLen, out dp, out di, out dk, out dbl, out dLeafOff, out dLeafLen) ||
+                dp == 0U {
                 result.SetError("Destination parent directory not found")
                 return
             }
+            var finalNameOff = dstOff + dLeafOff
+            var finalNameLen = dLeafLen
             if di != 0U && dk == 1U {
                 dp = di
-                dn0 = sn0
-                dn1 = sn1
+                finalNameOff = srcOff + sLeafOff
+                finalNameLen = sLeafLen
             }
-            if dn0 == 0UL {
+            if finalNameLen <= 0 || finalNameLen > 255 {
                 result.SetError("Invalid destination filename")
                 return
             }
 
             if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "move") {
+                if !SipServiceProtocol.WriteRingPathSlice(Ctx.FsRingVaddr, line, finalNameOff, finalNameLen) {
+                    result.SetError("Invalid destination filename")
+                    return
+                }
                 var r0 uint64 = 0UL
                 var r1 uint64 = 0UL
                 var r2 uint64 = 0UL
@@ -2019,14 +2211,14 @@ public class CommandExecutor {
                     Ctx.FsEp,
                     Ctx.FsRingVaddr,
                     SipServiceProtocol.FsOpRename,
-                    0U,
+                    SipServiceProtocol.FsFlagRingPath,
                     Ctx.AllocReqId(),
                     uint64(si),
                     uint64(dp),
                     0UL,
                     0UL,
-                    dn0,
-                    dn1,
+                    SipServiceProtocol.RingPathOffset,
+                    uint64(finalNameLen),
                     out r0,
                     out r1,
                     out r2,
@@ -2050,8 +2242,7 @@ public class CommandExecutor {
                 result.SetError("Failed to read source file")
                 return
             }
-            var dstIno uint32 = 0U
-            let copyOk = PicoProcessLauncher.FsWriteFromExistingVmo(Ctx, dp, dn0, dn1, roVmo, bLen, out dstIno)
+            let copyOk = WriteExistingVmoUtf8(dp, line, finalNameOff, finalNameLen, roVmo, bLen)
             let _ = SipAbi.CapRevoke(roVmo, 1UL)
             if !copyOk {
                 result.SetError("Copy write failed")
@@ -2062,7 +2253,7 @@ public class CommandExecutor {
             return
         }
 
-        result.SetError("Unknown file verb. Try: list, cd, read, write, mkdir, copy, move, remove, hash")
+        result.SetError("Unknown file verb. Try: list, cd, read, write, mkdir, copy, move, remove, hash, info, open")
     }
 
     /// Executes the `window` noun (`list`, `focus`, `move`, `resize`, `close`, `open`).
@@ -3063,7 +3254,240 @@ public class CommandExecutor {
         return found
     }
 
-    /// Resolves an absolute or relative BasaltFS path into its parent directory inode, final inode (0 if creating), kind, length, and inline leaf name.
+    /// Writes an ASCII or UTF-8 slice into a BasaltFS v2 file with up to 255-byte UTF-8 leaf filename.
+    /// @param dirInode Parent directory inode identifier.
+    /// @param nameBuf Source buffer containing the leaf filename bytes.
+    /// @param nameOff Starting offset of the leaf filename inside <paramref name="nameBuf"/>.
+    /// @param nameLen Byte length of the leaf filename (1..255).
+    /// @param data Source payload byte array.
+    /// @param off Starting payload offset.
+    /// @param len Payload byte length.
+    /// @returns True on success.
+    private func WriteBytesFileUtf8(
+        dirInode uint32,
+        nameBuf[]uint8,
+        nameOff int32,
+        nameLen int32,
+        data[]uint8,
+        off int32,
+        len int32
+    ) bool {
+        let mapBytes = ((uint64(len) + 4095UL) & 0xFFFFFFFFFFFFF000UL)
+        let allocBytes = if mapBytes == 0UL {
+            4096UL
+        } else {
+            mapBytes
+        }
+        var vmo uint64 = 0UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoCreate(allocBytes, out vmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            vmo,
+            ScratchBase,
+            0UL,
+            allocBytes,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            if vmo != 0UL {
+                let _ = SipAbi.CapRevoke(vmo, 1UL)
+            }
+            return false
+        }
+        var i int32 = 0
+        while i < len {
+            SipAbi.WriteU8(ScratchBase + uint64(i), data[off + i])
+            i = i + 1
+        }
+        SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, vmo, ScratchBase, 0UL, allocBytes)
+        let ok = WriteExistingVmoUtf8(dirInode, nameBuf, nameOff, nameLen, vmo, uint64(len))
+        let _ = SipAbi.CapRevoke(vmo, 1UL)
+        return ok
+    }
+
+    /// Writes an existing readable VMO into BasaltFS v2 under <paramref name="dirInode"/> with a 1..255 byte UTF-8 leaf filename.
+    /// @param dirInode Parent directory inode identifier.
+    /// @param nameBuf Source buffer containing the leaf filename bytes.
+    /// @param nameOff Starting offset of the leaf filename inside <paramref name="nameBuf"/>.
+    /// @param nameLen Byte length of the leaf filename (1..255).
+    /// @param srcVmo Readable VMO handle with RightsGrant.
+    /// @param byteLen Exact file byte length.
+    /// @returns True on success.
+    private func WriteExistingVmoUtf8(
+        dirInode uint32,
+        nameBuf[]uint8,
+        nameOff int32,
+        nameLen int32,
+        srcVmo uint64,
+        byteLen uint64
+    ) bool {
+        if !SipServiceProtocol.WriteRingPathSlice(Ctx.FsRingVaddr, nameBuf, nameOff, nameLen) {
+            return false
+        }
+        var grant uint64 = 0UL
+        let roRights = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoGrant(srcVmo, roRights, out grant) != 0L {
+            return false
+        }
+        if !SipServiceProtocol.SendHandleBlocking(Ctx.FsEp, grant) {
+            let _ = SipAbi.CapRevoke(grant, 1UL)
+            return false
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            Ctx.FsEp,
+            Ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpWriteFile,
+            SipServiceProtocol.FsFlagRingPath,
+            Ctx.AllocReqId(),
+            uint64(dirInode),
+            byteLen,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(nameLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        return st == SipServiceProtocol.RpcOk && r0 != 0UL
+    }
+
+    /// Reads up to <paramref name="maxBytes"/> from offset 0 of file <paramref name="fileInode"/> via FsOpReadRange into a newly allocated VMO handle.
+    /// @param fileInode Target regular file inode identifier.
+    /// @param maxBytes Maximum leading bytes to read (up to 4096).
+    /// @param outVmo Receives caller-owned VMO handle containing the read bytes.
+    /// @param outBytesRead Receives actual byte count copied into <paramref name="outVmo"/>.
+    /// @param outTotalBytes Receives total file byte length.
+    /// @param outHash Receives the file's 64-bit FNV-1a digest.
+    /// @returns True when FsOpReadRange succeeded cleanly.
+    private func ReadLeadingRangeVmo(
+        fileInode uint32,
+        maxBytes uint64,
+        out outVmo uint64,
+        out outBytesRead uint64,
+        out outTotalBytes uint64,
+        out outHash uint64
+    ) bool {
+        outVmo = 0UL
+        outBytesRead = 0UL
+        outTotalBytes = 0UL
+        outHash = 0UL
+        let allocBytes = if maxBytes <= 4096UL {
+            4096UL
+        } else {
+            (maxBytes + 4095UL) & 0xFFFFFFFFFFFFF000UL
+        }
+        var grant uint64 = 0UL
+        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoCreate(allocBytes, out outVmo) != 0L || SipAbi.VmoGrant(outVmo, rwGrant, out grant) != 0L {
+            if outVmo != 0UL {
+                let _ = SipAbi.CapRevoke(outVmo, 1UL)
+                outVmo = 0UL
+            }
+            return false
+        }
+        if !SipServiceProtocol.SendHandleBlocking(Ctx.FsEp, grant) {
+            let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            outVmo = 0UL
+            return false
+        }
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            Ctx.FsEp,
+            Ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpReadRange,
+            0U,
+            Ctx.AllocReqId(),
+            uint64(fileInode),
+            0UL,
+            maxBytes,
+            0UL,
+            0UL,
+            0UL,
+            out outBytesRead,
+            out outTotalBytes,
+            out outHash,
+            out r3
+        )
+        if st != SipServiceProtocol.RpcOk {
+            let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            outVmo = 0UL
+            return false
+        }
+        return true
+    }
+
+    /// Resolves an arbitrary 1..1024 byte UTF-8 path via server-side FsOpLookupPath in O(depth).
+    /// @param buf Source UTF-8 path buffer.
+    /// @param off Path starting offset.
+    /// @param len Path byte length.
+    /// @param outParent Receives parent directory inode identifier.
+    /// @param outInode Receives resolved entry inode identifier (0 if leaf does not yet exist).
+    /// @param outKind Receives entry kind (1=dir, 2=file, 0=missing).
+    /// @param outByteLen Receives entry byte length or child count.
+    /// @param outLeafOff Receives byte offset of the leaf segment relative to <paramref name="off"/>.
+    /// @param outLeafLen Receives byte length of the leaf segment (1..255, or 0 for root/dot).
+    /// @returns True when all intermediate directories existed and leaf syntax is valid.
+    public func ResolvePathUtf8(
+        buf[]uint8,
+        off int32,
+        len int32,
+        out outParent uint32,
+        out outInode uint32,
+        out outKind uint32,
+        out outByteLen uint64,
+        out outLeafOff int32,
+        out outLeafLen int32
+    ) bool {
+        outParent = 1U
+        outInode = 0U
+        outKind = 0U
+        outByteLen = 0UL
+        outLeafOff = 0
+        outLeafLen = 0
+        if len <= 0 || !SipServiceProtocol.WriteRingPathSlice(Ctx.FsRingVaddr, buf, off, len) {
+            return false
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            Ctx.FsEp,
+            Ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpLookupPath,
+            SipServiceProtocol.FsFlagRingPath,
+            Ctx.AllocReqId(),
+            uint64(CwdInode),
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(len),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st != SipServiceProtocol.RpcOk {
+            return false
+        }
+        outInode = uint32(r0 & 0xFFFFFFFFUL)
+        outParent = uint32(r1 & 0xFFFFFFFFUL)
+        outKind = uint32(r2 & 0xFFFFUL)
+        outLeafLen = int32((r2 >> 16) & 0xFFFFUL)
+        outLeafOff = int32((r2 >> 32) & 0xFFFFFFFFUL)
+        outByteLen = r3
+        return true
+    }
+
+    /// Resolves an absolute or relative BasaltFS path into its parent directory inode, final inode (0 if creating), kind, length, and inline leaf name (max 16 bytes).
     /// @param buf Source ASCII buffer.
     /// @param off Path starting offset.
     /// @param len Path byte length.
@@ -3085,95 +3509,26 @@ public class CommandExecutor {
         out outName0 uint64,
         out outName1 uint64
     ) bool {
-        outParent = 1U
-        outInode = 0U
-        outKind = 0U
-        outByteLen = 0UL
         outName0 = 0UL
         outName1 = 0UL
-        if len <= 0 {
+        var leafOff int32 = 0
+        var leafLen int32 = 0
+        if !ResolvePathUtf8(
+            buf,
+            off,
+            len,
+            out outParent,
+            out outInode,
+            out outKind,
+            out outByteLen,
+            out leafOff,
+            out leafLen
+        ) {
             return false
         }
-
-        var curDir = CwdInode
-        var pos int32 = 0
-        if buf[off] == 47U {
-            curDir = 1U
-            pos = 1
-            if len == 1 {
-                outParent = 1U
-                outInode = 1U
-                outKind = 1U
-                return true
-            }
+        if leafLen > 0 && leafLen <= 16 {
+            let _ = TextBuf.EncodeName16(buf, off + leafOff, leafLen, out outName0, out outName1)
         }
-
-        while pos < len {
-            while pos < len && buf[off + pos] == 47U {
-                pos = pos + 1
-            }
-            if pos >= len {
-                break
-            }
-            let segStart = pos
-            while pos < len && buf[off + pos] != 47U {
-                pos = pos + 1
-            }
-            let segLen = pos - segStart
-            var nextPos = pos
-            while nextPos < len && buf[off + nextPos] == 47U {
-                nextPos = nextPos + 1
-            }
-            let isLast = nextPos >= len
-
-            if segLen == 1 && buf[off + segStart] == 46U {
-                if isLast {
-                    outParent = curDir
-                    outInode = curDir
-                    outKind = 1U
-                    return true
-                }
-                continue
-            }
-            if segLen == 2 && buf[off + segStart] == 46U && buf[off + segStart + 1] == 46U {
-                curDir = 1U
-                if isLast {
-                    outParent = 1U
-                    outInode = 1U
-                    outKind = 1U
-                    return true
-                }
-                continue
-            }
-
-            var n0 uint64 = 0UL
-            var n1 uint64 = 0UL
-            if !TextBuf.EncodeName16(buf, off + segStart, segLen, out n0, out n1) {
-                return false
-            }
-            var childIno uint32 = 0U
-            var childKind uint32 = 0U
-            var childLen uint64 = 0UL
-            let exists = LookupChildEntry(curDir, n0, n1, out childIno, out childKind, out childLen)
-            if isLast {
-                outParent = curDir
-                outName0 = n0
-                outName1 = n1
-                if exists {
-                    outInode = childIno
-                    outKind = childKind
-                    outByteLen = childLen
-                }
-                return true
-            }
-            if !exists || childKind != 1U {
-                return false
-            }
-            curDir = childIno
-        }
-        outParent = curDir
-        outInode = curDir
-        outKind = 1U
         return true
     }
 

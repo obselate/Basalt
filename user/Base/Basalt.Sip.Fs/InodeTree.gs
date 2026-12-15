@@ -1,0 +1,299 @@
+package Basalt.Sip.Fs
+
+import Basalt.Sip.Common
+import Basalt.Sip.Heap
+
+/// Uniform 3-level Copy-on-Write Inode Radix Tree supporting up to 8,388,608 dynamic 128-byte inodes with O(1) lookup and subtree containment checks.
+public class InodeTree {
+    /// Inode kind value indicating an unused slot.
+    public const KindFree uint32 = 0U
+
+    /// Inode kind value indicating a directory.
+    public const KindDirectory uint32 = 1U
+
+    /// Inode kind value indicating a regular file.
+    public const KindFile uint32 = 2U
+
+    /// Inode flag marking one of the pinned top-level directories that cannot be unlinked, removed, or renamed.
+    public const FlagSystemProtected uint32 = 1U
+
+    /// Byte size of one on-disk inode record (32 inodes per 4 KiB leaf page).
+    public const RecordSize uint64 = 128UL
+
+    /// Maximum supported dynamic inode identifier (512 L1 x 512 leaves x 32 inodes - 1).
+    public const MaxInodeId uint32 = 8388607U
+
+    /// Capacity of the O(1) recently freed inode recycling stack.
+    private const FreeStackCap int32 = 2048
+
+    /// Shared zero-copy Copy-on-Write metadata block cache.
+    private let _cache MetadataBlockCache
+
+    /// Shared Copy-on-Write allocation group block allocator.
+    private let _alloc AllocationGroupAllocator
+
+    /// On-disk 4 KiB block index of the Level-2 inode radix root page.
+    public var RootBlk uint64
+
+    /// Next monotonic inode identifier to issue when the free-inode recycle stack is empty.
+    public var NextInodeId uint64
+
+    /// Exact count of active directory and regular-file inodes on the volume.
+    public var LiveInodeCount uint64
+
+    /// Recycle stack of freed user inode identifiers (> 6) for fast O(1) reuse.
+    private let _freeStack[]uint32
+
+    /// Current entry count stored in <see cref="_freeStack"/>.
+    private var _freeTop int32
+
+    /// Initializes a new dynamic Copy-on-Write inode tree bound to <paramref name="cache"/> and <paramref name="alloc"/>.
+    /// @param cache Metadata block cache.
+    /// @param alloc Allocation group block allocator.
+    public init(cache MetadataBlockCache, alloc AllocationGroupAllocator) {
+        _cache = cache
+        _alloc = alloc
+        RootBlk = 0UL
+        NextInodeId = 1UL
+        LiveInodeCount = 0UL
+        _freeStack = [2048]uint32{}
+        _freeTop = 0
+    }
+
+    /// Allocates an empty Level-2 inode radix root block for a freshly formatted volume.
+    /// @returns True when the root page was allocated cleanly.
+    public func FormatRoot() bool {
+        var newRoot uint64 = 0UL
+        var slot int32 = -1
+        if !_alloc.EnsureBlockCow(0UL, out newRoot, out slot) {
+            return false
+        }
+        RootBlk = newRoot
+        NextInodeId = 1UL
+        LiveInodeCount = 0UL
+        _freeTop = 0
+        return true
+    }
+
+    /// Loads existing inode tree state from a validated mounted BasaltFS v2 superblock.
+    /// @param rootBlk Level-2 inode radix root block index.
+    /// @param nextInodeId Next monotonic inode identifier recorded in the superblock.
+    /// @param liveInodeCount Live inode count recorded in the superblock.
+    public func MountExisting(rootBlk uint64, nextInodeId uint64, liveInodeCount uint64) void {
+        RootBlk = rootBlk
+        NextInodeId = nextInodeId
+        LiveInodeCount = liveInodeCount
+        _freeTop = 0
+    }
+
+    /// Allocates the next available inode identifier, reusing recently unlinked IDs before advancing <see cref="NextInodeId"/>.
+    /// @returns Allocated one-based inode identifier, or 0 if exhausted.
+    public func AllocateInodeId() uint32 {
+        while _freeTop > 0 {
+            _freeTop = _freeTop - 1
+            let cand = _freeStack[_freeTop]
+            if cand > 6U && cand <= MaxInodeId && ReadInodeKind(cand) == KindFree {
+                return cand
+            }
+        }
+        if NextInodeId <= uint64(MaxInodeId) {
+            let id = uint32(NextInodeId)
+            NextInodeId = NextInodeId + 1UL
+            return id
+        }
+        return 0U
+    }
+
+    /// Returns a freed inode identifier (> 6) to the fast recycle stack.
+    /// @param inodeId Freed inode identifier.
+    public func RecycleInodeId(inodeId uint32) void {
+        if inodeId > 6U && _freeTop < FreeStackCap {
+            _freeStack[_freeTop] = inodeId
+            _freeTop = _freeTop + 1
+        }
+    }
+
+    /// Resolves <paramref name="inodeId"/> read-only through the 3-level inode radix tree without allocating blocks.
+    /// @param inodeId One-based inode identifier.
+    /// @param outSlot Receives the resident cache slot of the leaf page.
+    /// @param outRecVaddr Receives the mapped virtual address of the 128-byte inode record.
+    /// @returns True when the leaf page exists and was loaded into cache.
+    public func ReadInode(inodeId uint32, out outSlot int32, out outRecVaddr uint64) bool {
+        outSlot = -1
+        outRecVaddr = 0UL
+        if inodeId == 0U || inodeId > MaxInodeId || RootBlk == 0UL {
+            return false
+        }
+        let idx2 = uint64(inodeId >> 14)
+        let idx1 = uint64((inodeId >> 5) & 511U)
+        let idx0 = uint64(inodeId & 31U)
+
+        var l2Slot int32 = -1
+        if !_cache.ReadBlock(RootBlk, out l2Slot) {
+            return false
+        }
+        let l1Blk = SipAbi.ReadU64(_cache.SlotVaddr(l2Slot) + (idx2 * 8UL))
+        if l1Blk == 0UL {
+            return false
+        }
+        var l1Slot int32 = -1
+        if !_cache.ReadBlock(l1Blk, out l1Slot) {
+            return false
+        }
+        let leafBlk = SipAbi.ReadU64(_cache.SlotVaddr(l1Slot) + (idx1 * 8UL))
+        if leafBlk == 0UL {
+            return false
+        }
+        if !_cache.ReadBlock(leafBlk, out outSlot) {
+            return false
+        }
+        outRecVaddr = _cache.SlotVaddr(outSlot) + (idx0 * RecordSize)
+        return true
+    }
+
+    /// Reads the kind field of <paramref name="inodeId"/> without modifying any blocks.
+    /// @param inodeId One-based inode identifier.
+    /// @returns Inode kind (KindFree, KindDirectory, or KindFile).
+    public func ReadInodeKind(inodeId uint32) uint32 {
+        var slot int32 = -1
+        var recVaddr uint64 = 0UL
+        if !ReadInode(inodeId, out slot, out recVaddr) {
+            return KindFree
+        }
+        return SipAbi.ReadU32(recVaddr + 0x08UL)
+    }
+
+    /// Checks whether <paramref name="inodeId"/> refers to an active directory inode.
+    /// @param inodeId One-based inode identifier.
+    /// @returns True when the inode is an active directory.
+    public func IsLiveDirectory(inodeId uint32) bool -> ReadInodeKind(inodeId) == KindDirectory
+
+    /// Checks whether <paramref name="targetInode"/> lies within the directory subtree rooted at <paramref name="scopedRootInode"/> (cycle-guarded at 64 hops).
+    /// @param targetInode Target file or directory inode identifier.
+    /// @param scopedRootInode Allowed subtree root directory inode identifier.
+    /// @returns True when <paramref name="targetInode"/> equals or descends from <paramref name="scopedRootInode"/>.
+    public func IsWithinSubtree(targetInode uint32, scopedRootInode uint32) bool {
+        if targetInode == 0U || scopedRootInode == 0U {
+            return false
+        }
+        if scopedRootInode == 1U {
+            return true
+        }
+        var cur = targetInode
+        var hops int32 = 0
+        while hops < 64 {
+            if cur == scopedRootInode {
+                return true
+            }
+            var slot int32 = -1
+            var recVaddr uint64 = 0UL
+            if !ReadInode(cur, out slot, out recVaddr) {
+                return false
+            }
+            if SipAbi.ReadU32(recVaddr + 0x08UL) == KindFree {
+                return false
+            }
+            let parent = uint32(SipAbi.ReadU64(recVaddr + 0x10UL))
+            if parent == 0U || parent == cur {
+                return false
+            }
+            cur = parent
+            hops = hops + 1
+        }
+        return false
+    }
+
+    /// Copies the 128-byte inode record of <paramref name="inodeId"/> into a 16-qword local array so callers never hold cache pointers across nested allocations.
+    /// @param inodeId One-based inode identifier.
+    /// @param dst16 Destination 16-qword array receiving the 128-byte record.
+    /// @returns True when the inode record was found and copied.
+    public func CopyInodeOut(inodeId uint32, dst16[]uint64) bool {
+        var slot int32 = -1
+        var recVaddr uint64 = 0UL
+        if !ReadInode(inodeId, out slot, out recVaddr) {
+            return false
+        }
+        var i int32 = 0
+        while i < 16 {
+            dst16[i] = SipAbi.ReadU64(recVaddr + (uint64(i) * 8UL))
+            i = i + 1
+        }
+        return true
+    }
+
+    /// Writes a 16-qword (128-byte) inode record into the 3-level Copy-on-Write inode radix tree, updating <see cref="LiveInodeCount"/> automatically.
+    /// @param inodeId One-based inode identifier.
+    /// @param src16 Source 16-qword array holding the complete 128-byte inode record.
+    /// @returns True when the CoW path update succeeded cleanly.
+    public func WriteInodeCow(inodeId uint32, src16[]uint64) bool {
+        if inodeId == 0U || inodeId > MaxInodeId || RootBlk == 0UL {
+            return false
+        }
+        let idx2 = uint64(inodeId >> 14)
+        let idx1 = uint64((inodeId >> 5) & 511U)
+        let idx0 = uint64(inodeId & 31U)
+
+        var newRoot uint64 = 0UL
+        var l2Slot int32 = -1
+        if !_alloc.EnsureBlockCow(RootBlk, out newRoot, out l2Slot) {
+            return false
+        }
+        RootBlk = newRoot
+        let oldL1 = SipAbi.ReadU64(_cache.SlotVaddr(l2Slot) + (idx2 * 8UL))
+
+        var newL1 uint64 = 0UL
+        var l1Slot int32 = -1
+        if !_alloc.EnsureBlockCow(oldL1, out newL1, out l1Slot) {
+            return false
+        }
+        if newL1 != oldL1 {
+            if !_cache.ReadBlock(RootBlk, out l2Slot) {
+                return false
+            }
+            SipAbi.WriteU64(_cache.SlotVaddr(l2Slot) + (idx2 * 8UL), newL1)
+            _cache.MarkDirty(l2Slot)
+        }
+        if !_cache.ReadBlock(newL1, out l1Slot) {
+            return false
+        }
+        let oldLeaf = SipAbi.ReadU64(_cache.SlotVaddr(l1Slot) + (idx1 * 8UL))
+
+        var newLeaf uint64 = 0UL
+        var leafSlot int32 = -1
+        if !_alloc.EnsureBlockCow(oldLeaf, out newLeaf, out leafSlot) {
+            return false
+        }
+        if newLeaf != oldLeaf {
+            if !_cache.ReadBlock(newL1, out l1Slot) {
+                return false
+            }
+            SipAbi.WriteU64(_cache.SlotVaddr(l1Slot) + (idx1 * 8UL), newLeaf)
+            _cache.MarkDirty(l1Slot)
+        }
+        if !_cache.ReadBlock(newLeaf, out leafSlot) {
+            return false
+        }
+
+        let recVaddr = _cache.SlotVaddr(leafSlot) + (idx0 * RecordSize)
+        let oldKind = SipAbi.ReadU32(recVaddr + 0x08UL)
+        let newKind = uint32(src16[1] & 0xFFFFFFFFUL)
+        if oldKind == KindFree && newKind != KindFree {
+            LiveInodeCount = LiveInodeCount + 1UL
+        } else if oldKind != KindFree && newKind == KindFree && LiveInodeCount > 0UL {
+            LiveInodeCount = LiveInodeCount - 1UL
+        }
+
+        var i int32 = 0
+        while i < 16 {
+            SipAbi.WriteU64(recVaddr + (uint64(i) * 8UL), src16[i])
+            i = i + 1
+        }
+        _cache.MarkDirty(leafSlot)
+        return true
+    }
+
+    /// Releases heap arrays owned by this inode tree.
+    public func Release() void {
+        SipHeap.Release(_freeStack)
+    }
+}

@@ -388,7 +388,7 @@ namespace Basalt.Verify
                 SendQmpCommandLines(
                     qmpSock,
                     [
-                        "file write /work/arm64.txt text:\"arm64_nvme_ok\"",
+                        "file write /users/default/work/arm64.txt text:\"arm64_nvme_ok\"",
                         "volume sync",
                         "system halt"
                     ]);
@@ -418,9 +418,9 @@ namespace Basalt.Verify
                 byte[] diskBytes = File.ReadAllBytes(nvmeImg);
                 ulong sb0 = BitConverter.ToUInt64(diskBytes, 0);
                 ulong sb1 = BitConverter.ToUInt64(diskBytes, 4096);
-                if (sb0 != 0xBA5A174653563031UL && sb1 != 0xBA5A174653563031UL)
+                if (sb0 != 0xBA5A174653563032UL && sb1 != 0xBA5A174653563032UL)
                 {
-                    throw new InvalidOperationException($"ARM64 Base OS NVMe disk missing BasaltFS v1 superblock magic (sb0=0x{sb0:X16}, sb1=0x{sb1:X16})");
+                    throw new InvalidOperationException($"ARM64 Base OS NVMe disk missing BasaltFS v2 superblock magic (sb0=0x{sb0:X16}, sb1=0x{sb1:X16})");
                 }
                 if (diskBytes.AsSpan().IndexOf("arm64_nvme_ok"u8) < 0)
                 {
@@ -482,9 +482,9 @@ namespace Basalt.Verify
                 SendQmpCommandLines(
                     qmpSock,
                     [
-                        "file write /work/sata.txt text:\"arm64_ahci_ok\"",
+                        "file write /users/default/work/sata.txt text:\"arm64_ahci_ok\"",
                         "service restart BLK.AHCI",
-                        "file write /work/sata2.txt text:\"arm64_respawn_ok\"",
+                        "file write /users/default/work/sata2.txt text:\"arm64_respawn_ok\"",
                         "volume sync",
                         "system halt"
                     ]);
@@ -514,9 +514,9 @@ namespace Basalt.Verify
                 byte[] diskBytes = File.ReadAllBytes(sataImg);
                 ulong sb0 = BitConverter.ToUInt64(diskBytes, 0);
                 ulong sb1 = BitConverter.ToUInt64(diskBytes, 4096);
-                if (sb0 != 0xBA5A174653563031UL && sb1 != 0xBA5A174653563031UL)
+                if (sb0 != 0xBA5A174653563032UL && sb1 != 0xBA5A174653563032UL)
                 {
-                    throw new InvalidOperationException($"ARM64 Base OS SATA disk missing BasaltFS v1 superblock magic (sb0=0x{sb0:X16}, sb1=0x{sb1:X16})");
+                    throw new InvalidOperationException($"ARM64 Base OS SATA disk missing BasaltFS v2 superblock magic (sb0=0x{sb0:X16}, sb1=0x{sb1:X16})");
                 }
                 ReadOnlySpan<byte> diskSpan = diskBytes.AsSpan();
                 if (diskSpan.IndexOf("arm64_ahci_ok"u8) < 0 || diskSpan.IndexOf("arm64_respawn_ok"u8) < 0)

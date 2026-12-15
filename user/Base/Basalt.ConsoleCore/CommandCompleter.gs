@@ -284,7 +284,15 @@ public shared class CommandCompleter {
             if n > 0 {
                 return n
             }
-            return MatchLiteralPrefix("hash", buf, vOff, vLen, dst, cap)
+            n = MatchLiteralPrefix("hash", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
+            n = MatchLiteralPrefix("info", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
+            return MatchLiteralPrefix("open", buf, vOff, vLen, dst, cap)
         }
         if TextBuf.EqualsIgnoreCase(buf, nOff, nLen, "window") {
             var n = MatchLiteralPrefix("list", buf, vOff, vLen, dst, cap)
@@ -429,7 +437,7 @@ public shared class CommandCompleter {
         }
         if TextBuf.EqualsIgnoreCase(buf, nOff, nLen, "pkg") {
             if TextBuf.EqualsIgnoreCase(buf, vOff, vLen, "install") {
-                return MatchLiteralPrefix("/work/", buf, pOff, pLen, dst, cap)
+                return MatchLiteralPrefix("/users/default/work/", buf, pOff, pLen, dst, cap)
             }
             return MatchLiteralPrefix("/pkgs/", buf, pOff, pLen, dst, cap)
         }

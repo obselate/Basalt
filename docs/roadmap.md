@@ -13,9 +13,9 @@ Ring 0 (`Basalt.Kernel`) already delivers dual-architecture `x86_64` and `ARM64`
 | Component | Current State | Public v1.0 Requirement | Verification Gate |
 |---|---|---|---|
 | Kernel (`src/Basalt.Kernel/`) | Dual-arch UEFI, Zircon/NT scaling, `VT-d`/`AMD-Vi`/`SMMUv3`, frozen 15-call ABI, continuous `halo-strix` fuzzing | Broad bare-metal hardware qualification and firmware quirk hardening | Multi-vendor physical `x86_64` and `ARM64` boot and `KernelAudit` `delta == 0` |
-| Filesystem (`user/Base/Basalt.Sip.Fs/`) | Crash-safe `BasaltFS v1` fixed table (`512` max inodes, `16`-byte ASCII names, `64 MiB` max file, `32 GiB` max partition) | `BasaltFS v2` with dynamic inodes, extent trees, `255`-byte UTF-8 names, and multi-TiB partitions | Power-loss crash-consistency fuzzing plus multi-GiB file and 10,000+ inode tests |
+| Filesystem (`user/Base/Basalt.Sip.Fs/`) | `BasaltFS v2` with CoW allocation groups (`128 MiB`), 3-level CoW inode tree (`8.3M` inodes), inline+tree extents, `255`-byte UTF-8 directories, 5 protected root dirs, scoped sessions, and chunked multi-GiB streaming I/O | Multi-TiB field qualification and optional Ring-3 foreign filesystem `.bpkg` drivers (`basalt.ntfs`, `basalt.ext4`) | Power-loss crash-consistency tearing, `10,000+` inode, fragmented extent, scoped session, and `> 64 MiB` streaming gates |
 | Networking (`user/Base/Basalt.Sip.Network/`) | `virtio-net` driver with ARP, IPv4, ICMP, UDP, and DHCP | Physical NIC drivers behind IOMMU DMA plus TCP, DNS, and zero-C TLS 1.3 | Live HTTPS package download on bare-metal Ethernet and USB NICs |
-| Package Manager (`user/Base/Basalt.Sip.Supervisor/`, `user/Base/Basalt.ConsoleCore/`) | Services load only from boot-time ESP RAM inventory, and `pkg` copies local flat files into `/pkgs` without signatures | Ed25519-signed `.NET` and `G#` package bundles, capability manifests, HTTPS fetch, and dynamic `SUPERVISOR` activation from `BasaltFS` | Signed install, signature tamper rejection, live service upgrade, and clean revocation |
+| Package Manager (`user/Base/Basalt.Sip.Supervisor/`, `user/Base/Basalt.ConsoleCore/`) | Services load only from boot-time ESP RAM inventory, and `pkg` copies local flat files into `/pkgs` without signatures | Hybrid `Ed25519 + ML-DSA-65` (NIST FIPS 204) signed `.NET` and `G#` `.bpkg` bundles, capability manifests, HTTPS fetch, and dynamic `SUPERVISOR` activation from `BasaltFS` | Signed install, signature tamper rejection, live service upgrade, and clean revocation |
 | Installer and Secure Boot (`tools/Basalt.ImageBuilder/`) | Host-packed ESP image staged externally, Secure Boot disabled on bare metal | Bootable USB installer (GPT ESP + `BasaltFS` provisioning, UEFI NVRAM boot entry) and Authenticode/shim signing | Clean bare-metal install from USB with UEFI Secure Boot enabled |
 | Bare-Metal Platform | Verified on 12-core Intel Surface Pro (`VT-d`, GOP, xHCI) and QEMU `x86_64`/`ARM64` matrices | Physical Intel (`VT-d`), AMD (`AMD-Vi`), and ARM64 (`SMMUv3`) qualification, ACPI S5 poweroff, and optional vendor input packages | Repeat bare-metal auto-qualification across Intel, AMD, and ARM64 hosts |
 
@@ -33,15 +33,17 @@ Traditional operating systems scatter mutable state across dozens of overlapping
 | Path | Mutability | Owner and Capability Boundary | Purpose |
 |---|---|---|---|
 | `/system/` | Restricted | Owned by `SUPERVISOR.EXE` and `FS.EXE` (`boot/`, `keys/`, `services/`, bounded `logs/`) | Persistent Base OS boot config, trusted root signing keys, enabled service list, and ring logs. Zero third-party app files ever write here. |
-| `/pkgs/<publisher>.<name>@<version>/` | Immutable read-only | Mounted read-only by `SUPERVISOR.EXE` (`manifest.json`, `signature.ed25519`, `bin/`, `assets/`) | Self-contained extracted package folders. No global `/usr/lib` or `System32` dumping ground. Uninstalling a package deletes one folder once no active service references it. |
+| `/pkgs/<publisher>.<name>/` | Immutable read-only | Mounted read-only by `SUPERVISOR.EXE` (`manifest.json`, `signature.sig`, `bin/`, `assets/`) | One self-contained active package folder per app (dropping `@<version>` side-by-side folders so stale versioned directories never accumulate or require garbage collection). Uninstalling deletes one folder once no active service references it. |
 | `/apps/<publisher>.<name>/` | Per-app mutable | Scoped directory capability handle granted exclusively to that app (`config/`, `data/`, `cache/`) | Holds 100% of an application's settings, databases, and caches. Deleting `/apps/<publisher>.<name>/` wipes all app state with zero orphan files left behind. |
 | `/users/<account>/` | User-owned | Zero ambient access for apps (`work/`, `downloads/`, `media/`) | Personal documents and project trees. Apps receive attenuated file or subfolder capability handles only when the user explicitly opens or passes a target. |
 | `/volumes/<label>/` | Removable or secondary | Explicit capability mount points | Attached USB mass storage drives and secondary NVMe or SATA data partitions. |
 
-### `BasaltFS v2` On-Disk Scaling
+### `BasaltFS v2` On-Disk Scaling and Format Policy
 
-- Replace the fixed 128 KiB inode table (`512` inodes), 16-byte inline ASCII filenames, `64 MiB` scratch cap, and `32 GiB` allocation bitmap in `user/Base/Basalt.Sip.Fs/BasaltFsVolume.gs`.
-- Implement copy-on-write B-tree inode tables, extent-tree block maps, `255`-byte UTF-8 directory entries, streaming chunked VMO I/O beyond `64 MiB`, and multi-TiB partition scaling while retaining A/B dual atomic superblocks and clean recovery across `BLK.NVME` or `BLK.AHCI` driver restarts.
+- **A/B Copy-on-Write Superblocks (`0xBA5A174653563032`):** Dual 4 KiB superblocks at blocks `0` and `1` with 64-bit 4 KiB block indices, deferred-free CoW commit ordering (`Write CoW blocks -> Flush -> Write inactive Superblock -> Flush`), and zero journal replay or `fsck`.
+- **Dynamic Scaling Structures:** `128 MiB` Copy-on-Write allocation groups (`32,768` blocks per group with lazy uninitialized bitmaps and a uniform 2-level group descriptor tree up to `16 TiB`), a uniform 3-level CoW inode radix tree (`up to 8,388,608` dynamic 128-byte inodes), `4` inline extents spilling to a 2-level CoW extent tree (`131,072` extents per file), and 1-or-2-level 510-bucket hashed directories supporting `1..255` byte validated case-sensitive UTF-8 names.
+- **Scoped Capabilities and Streaming I/O:** The five top-level directories (`/system`, `/pkgs`, `/apps`, `/users`, `/volumes`) are pinned with `SystemProtected` flags. `FsOpOpenScopedSession` mints subtree-locked `ReadOnly` or `ReadWrite` channels, unused upper bytes (`+0x840..+0xFFF`) of each 4 KiB session ring carry UTF-8 paths with zero extra VMOs, zero-copy `FsOpReadFileRoVmo` serves cached files up to `64 MiB`, and chunked streaming RPCs (`FsOpOpenWriteStream`, `FsOpWriteStreamChunk`, `FsOpCommitWriteStream`, `FsOpReadRange`) support multi-GiB files.
+- **Header-Magic Format Validation and Pluggable Ring-3 Filesystems:** Storage is format-agnostic raw bytes, while actions (`file read`, `file info`, `file open`, `task run`, `pkg install`) inspect actual file magic headers rather than trusting filename extensions or a global registry. Foreign disk formats (NTFS, ext4, APFS) are refused by `FS.EXE` and supported via optional unprivileged Ring-3 `.bpkg` filesystem drivers (`kind: "fs"`) bound to scoped partition block rings.
 
 ## Package Architecture and Scalable Signing
 
@@ -51,17 +53,18 @@ Basalt explicitly avoids three failure modes common in existing package ecosyste
 2. **The Linux `/usr/lib` lockstep trap:** One global shared library version (`glibc`, `openssl`, `libpng`) that forces every installed application and the base OS to upgrade in lockstep or break ABI.
 3. **The `NixOS` store-closure trap:** Requiring users and maintainers to adopt a custom functional DSL and manage multi-gigabyte hash-addressed closure graphs where changing one flag rebuilds or redownloads gigabytes of cryptic store paths.
 
-### Self-Contained NativeAOT `.bpkg` Bundles
+### Self-Contained NativeAOT `.bpkg` Bundles and Optional `.NET` JIT
 
-- **Compile-time resolution, zero install-time SAT solver:** Package authors resolve `.NET` NuGet or `G#` libraries at build time and compile ahead of time into one self-contained `.bpkg` bundle containing `manifest.json`, `signature.ed25519`, `bin/x64/` and/or `bin/arm64/` executables, and static assets.
-- **Zero install scripts:** Installing a `.bpkg` verifies the signature, checks the static capability manifest, and extracts read-only files into `/pkgs/<publisher>.<name>@<version>/`. Nothing executes during `pkg install`.
-- **Composition via IPC service contracts, not shared DLL versions:** Packages cooperate across process boundaries strictly through versioned Ring-3 IPC protocols (`BLK.*`, `FS.ROOT`, `NET.TCP`, `UI.COMP`, `HID.INPUT`). Two applications compiled against different library versions run side-by-side forever without conflict, and `BasaltFS` can transparently deduplicate identical read-only VMO pages by content hash without exposing a mutable global library directory.
+- **Compile-time resolution, zero install-time SAT solver:** Package authors resolve `.NET` NuGet or `G#` libraries at build time and compile ahead of time via `dotnet publish` NativeAOT (`ilc` dead-code tree-shaking keeps core services to `35..160 KiB`) into one self-contained `.bpkg` bundle containing `manifest.json`, `signature.sig`, `bin/x64/` and/or `bin/arm64/` executables, and static assets.
+- **Zero install scripts and single-folder installs:** Installing a `.bpkg` verifies the signature and `SHA-256` file hashes in memory, checks the static capability manifest, and extracts read-only files into one active folder `/pkgs/<publisher>.<name>/`. Upgrades swap the folder atomically in place without leaving `@<version>` store clutter or requiring garbage collection.
+- **Composition via IPC service contracts and extent deduplication:** Heavy subsystems (`BLK.*`, `FS.ROOT`, `NET.TCP`, `GPU.VK`, `UI.COMP`, `HID.IN`) are shared over versioned Ring-3 IPC rings rather than duplicated per app. Identical read-only assets or foreign `.dll`/`.so` libraries can be deduplicated by `SHA-256` content hash inside `BasaltFS v2` without exposing a mutable global library directory.
+- **Declarative file handlers and optional `.NET` JIT:** `manifest.json` statically declares handled media types so `file open` grants the viewer a single-file read-only capability handle rather than ambient `/users` access. Base OS services stay 100% NativeAOT, while JIT `.NET` workloads run via an optional `basalt.dotnet.jit` package using strict `RW` to `RX` (`W^X` `MapProt.Replace`) page transitions gated by an explicit `codegen.wx` capability.
 
-### Two-Tier Decentralized Ed25519 Signing
+### Two-Tier Hybrid Post-Quantum Signing (`Ed25519 + ML-DSA-65`)
 
-- **Tier 1 (Offline Root + Short-Lived Release Keys for Base OS):** Base OS kernels, Base SIPs, and official core packages are signed by short-lived Ed25519 release keys certified by an offline root key stored in `/system/keys/`. Timestamped snapshot metadata (TUF-style) defeats rollback and freeze attacks without forcing a giant central database.
-- **Tier 2 (Decentralized Publisher Keys + Namespace Pinning):** Third-party developers sign `.bpkg` bundles directly with their own Ed25519 key without needing central store approval. On personal machines, trusting a publisher pins `<publisher>.*` to that publisher's Ed25519 key (with signed key-rotation certificates for planned rollover) so no third party can hijack future updates. On managed enterprise machines, the Ring-3 Policy Broker enforces an organization allowlist of trusted publisher keys.
-- **Static Capability-Diff Gate on Upgrade:** Every `manifest.json` statically declares requested capabilities (for example `net.client`, `pci:0x030000`, `usb.hid`, `storage.app`). On `pkg upgrade`, `SUPERVISOR.EXE` compares the new manifest against the installed grant set and blocks any silent privilege escalation until explicitly approved.
+- **Tier 1 (Offline Root + Short-Lived Release Keys for Base OS):** Base OS kernels, Base SIPs, and official core packages are signed with hybrid `Ed25519 + ML-DSA-65` (NIST FIPS 204 post-quantum) signatures over `SHA-256` file manifests, certified by an offline root key stored in `/system/keys/` with TUF-style timestamped snapshots to defeat rollback and freeze attacks.
+- **Tier 2 (Decentralized Publisher Keys, Namespace Pinning, and Local Dev Mode):** Third-party developers sign `.bpkg` bundles with their own `Ed25519 + ML-DSA-65` key pair without central store approval. Package IDs are normalized lowercase ASCII (`<publisher>.<name>`) and pinned to the publisher's public key on first install (with signed rotation certificates) so colliding names cannot hijack existing packages. Local developer builds auto-sign with a local machine key for zero-friction compile-and-run iteration.
+- **Static Capability-Diff Gate on Upgrade:** Every `manifest.json` statically declares requested capabilities (for example `net.client`, `pci:0x030000`, `usb.hid`, `storage.app`, `codegen.wx`). On `pkg upgrade`, `SUPERVISOR.EXE` compares the new manifest against the installed grant set and blocks any silent privilege escalation until explicitly approved.
 
 ## Supporting Untested Bare-Metal Platforms Without Per-User Troubleshooting
 
@@ -75,10 +78,10 @@ Supporting arbitrary 64-bit hardware without 1-on-1 user debugging requires desi
 
 ## Implementation Milestones
 
-### Milestone 1: `BasaltFS v2` Scalable Volume Format
+### Milestone 1: `BasaltFS v2` Scalable Volume Format (Implemented)
 
-- Implement dynamic B-tree inodes, extent trees, `255`-byte UTF-8 filenames, streaming chunked VMO I/O, and the five-directory root layout (`/system`, `/pkgs`, `/apps`, `/users`, `/volumes`) in `user/Base/Basalt.Sip.Fs/`.
-- Preserve dual-superblock copy-on-write atomic commits, strict BasaltFS GPT partition-type scoping, and crash-recovery fuzz testing.
+- Implemented `128 MiB` CoW allocation groups, uniform 3-level CoW inode radix tree (`up to 8,388,608` inodes), inline+tree extents, `255`-byte UTF-8 hashed directory trees, chunked streaming multi-GiB VMO I/O, capability-scoped directory sessions, `FileFormatInspector`, and the five protected root directories (`/system`, `/pkgs`, `/apps`, `/users`, `/volumes`) in `user/Base/Basalt.Sip.Fs/` and `user/Base/Basalt.ConsoleCore/`.
+- Preserved dual-superblock deferred-free CoW atomic commits, strict BasaltFS GPT partition-type scoping, `BLK.*` driver-restart recovery, and deterministic power-loss tearing plus `10,000+` inode qualification gates.
 
 ### Milestone 2: Physical Networking, TCP, DNS, and TLS 1.3
 
@@ -87,8 +90,8 @@ Supporting arbitrary 64-bit hardware without 1-on-1 user debugging requires desi
 
 ### Milestone 3: Signed `.bpkg` Bundles and Dynamic Supervisor Activation
 
-- Implement the `.bpkg` archive reader, Ed25519 two-tier verification, publisher key pinning, and static capability-diff checks in `user/Base/Basalt.Sip.Supervisor/` and `user/Base/Basalt.ConsoleCore/`.
-- Upgrade `SUPERVISOR.EXE` to discover, verify, launch, upgrade, and revoke services from `/pkgs/` and `/system/services/` on `BasaltFS` without repacking the ESP.
+- Implement the `.bpkg` archive reader, hybrid `Ed25519 + ML-DSA-65` (NIST FIPS 204) two-tier verification, publisher key pinning, local dev key signing, and static capability-diff checks in `user/Base/Basalt.Sip.Supervisor/` and `user/Base/Basalt.ConsoleCore/`.
+- Upgrade `SUPERVISOR.EXE` to discover, verify, launch, upgrade, and revoke services from `/pkgs/` and `/system/services/` on `BasaltFS v2` without repacking the ESP.
 
 ### Milestone 4: Self-Hosting Bare-Metal Installer and UEFI Secure Boot
 

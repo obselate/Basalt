@@ -55,13 +55,13 @@ public shared class PicoProcessLauncher {
     /// Entry instruction pointer of PICOHOST.EXE.
     private var _picoEntryRip uint64 = 0UL
 
-    /// Creates one BasaltFS v1 directory under <paramref name="parentInode"/> and returns its allocated inode ID.
+    /// Ensures one BasaltFS directory exists under <paramref name="parentInode"/> and returns its inode ID.
     /// @param ctx Active shell execution context.
     /// @param parentInode Parent directory inode identifier.
     /// @param name0 First 8-byte ASCII name chunk.
     /// @param name1 Second 8-byte ASCII name chunk.
-    /// @param outInode Receives the created directory inode identifier.
-    /// @returns True when FsOpMkdir succeeded.
+    /// @param outInode Receives the created or existing directory inode identifier.
+    /// @returns True when the directory exists or was created via FsOpMkdir.
     public func FsMkdir(ctx ShellContext, parentInode uint32, name0 uint64, name1 uint64, out outInode uint32) bool {
         outInode = 0U
         var r0 uint64 = 0UL
@@ -85,11 +85,34 @@ public shared class PicoProcessLauncher {
             out r2,
             out r3
         )
-        if st != SipServiceProtocol.RpcOk || r0 == 0UL {
-            return false
+        if st == SipServiceProtocol.RpcOk && r0 != 0UL {
+            outInode = uint32(r0 & 0xFFFFFFFFUL)
+            return true
         }
-        outInode = uint32(r0 & 0xFFFFFFFFUL)
-        return true
+        if st == SipServiceProtocol.RpcErrExists {
+            let lookSt = SipServiceProtocol.CallSessionBlocking(
+                ctx.FsEp,
+                ctx.FsRingVaddr,
+                SipServiceProtocol.FsOpLookupPath,
+                0U,
+                ctx.AllocReqId(),
+                uint64(parentInode),
+                0UL,
+                0UL,
+                0UL,
+                name0,
+                name1,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            )
+            if lookSt == SipServiceProtocol.RpcOk && r0 != 0UL && (r2 & 0xFFFFUL) == 1UL {
+                outInode = uint32(r0 & 0xFFFFFFFFUL)
+                return true
+            }
+        }
+        return false
     }
 
     /// Persists an existing read-only VMO image into BasaltFS v1 under <paramref name="dirInode"/> via FsOpWriteFile.
