@@ -2,6 +2,7 @@ using System;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading;
+using Basalt.Kernel.Arch;
 
 namespace Basalt.Kernel.Platform
 {
@@ -148,10 +149,10 @@ namespace Basalt.Kernel.Platform
         }
 
         /// <summary>Records a targeted or full TLB shootdown event atomically.</summary>
-        /// <param name="activeCpuMask">Bitmask of CPUs holding the target CR3.</param>
+        /// <param name="activeCpuMask">Multi-word bitmask of CPUs holding the target CR3.</param>
         /// <param name="vaddr">Virtual address invalidated when <paramref name="fullFlush"/> is false.</param>
         /// <param name="fullFlush">True for a full non-global TLB flush.</param>
-        internal static void ShootdownTlb(ulong activeCpuMask, ulong vaddr, bool fullFlush)
+        internal static void ShootdownTlb(CpuMask* activeCpuMask, ulong vaddr, bool fullFlush)
         {
             Interlocked.Increment(ref _tlbShootdownCount);
             if (fullFlush)
@@ -162,6 +163,13 @@ namespace Basalt.Kernel.Platform
             {
                 Interlocked.Increment(ref _invlpgCount);
             }
+        }
+
+        /// <summary>Returns the simulated online logical processor count for host tests.</summary>
+        /// <returns>Simulated online logical processor count (64).</returns>
+        internal static uint GetOnlineCpuCount()
+        {
+            return 64u;
         }
 
         /// <summary>Simulates saving RFLAGS and disabling local interrupts on the host test thread.</summary>

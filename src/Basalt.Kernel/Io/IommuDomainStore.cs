@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using Basalt.Kernel.Arch;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Capabilities;
 using Basalt.Kernel.Memory;
@@ -11,14 +12,11 @@ namespace Basalt.Kernel.Io
     /// <summary>Implements dual-target IOMMU device registry, capability leases, Calls 12..13 DMA and BAR mapping, and HW-01 synchronous teardown.</summary>
     internal static unsafe partial class IommuDomainStore
     {
-        /// <summary>Maximum PCIe endpoint devices tracked in static kernel storage.</summary>
-        internal const int MaxDevices = 64;
+        /// <summary>Dynamic boot-proportional capacity of PCIe endpoint devices tracked in kernel storage.</summary>
+        internal static int MaxDevices;
 
-        /// <summary>Maximum concurrent VMO-to-IOVA DMA bindings across all devices.</summary>
-        internal const int MaxDmaBindings = 128;
-
-        /// <summary>Maximum Ring-3 BAR aperture window mapped per Call 13 invocation (256 MiB).</summary>
-        internal const ulong MaxMappedBarBytes = 256UL * 1024UL * 1024UL;
+        /// <summary>Dynamic boot-proportional capacity of concurrent VMO-to-IOVA DMA bindings across all devices.</summary>
+        internal static int MaxDmaBindings;
 
         /// <summary>Active hardware IOMMU backend kind (<see cref="IommuBackendKind.None"/> when absent).</summary>
         internal static IommuBackendKind BackendKind;
@@ -38,47 +36,90 @@ namespace Basalt.Kernel.Io
         /// <summary>Exclusive maximum IOVA supported by the active IOMMU domain width.</summary>
         internal static ulong MaxIovaAddress;
 
-        /// <summary>Count of discovered PCIe endpoints stored in <see cref="_devices"/>.</summary>
+        /// <summary>Count of discovered PCIe endpoints stored in the dynamic device table.</summary>
         internal static uint DeviceCount;
 
-        /// <summary>Static table of PCIe device descriptors.</summary>
-        private static DeviceTableStorage _devices;
+        /// <summary>Physical base address of the permanently carved <see cref="DeviceDescriptor"/> table.</summary>
+        private static ulong _devicesPhys;
 
-        /// <summary>Static table of active VMO-to-IOVA DMA bindings.</summary>
-        private static DmaBindingStorage _bindings;
+        /// <summary>Physical base address of the permanently carved <see cref="DmaBindingEntry"/> table.</summary>
+        private static ulong _bindingsPhys;
+
+        /// <summary>PhysicalAllocator initialization epoch for which IOMMU tables were carved.</summary>
+        private static ulong _allocatedEpoch;
 
         /// <summary>Roving start index accelerating sequential selective DMA unbind scans.</summary>
         private static int _nextUnbindHint;
 
+        /// <summary>Ensures boot-proportional device, DMA binding, IRQ event, and permanent frame tables are carved for the active <see cref="PhysicalAllocator.InitEpoch"/>.</summary>
+        private static void EnsureInitialized()
+        {
+            ulong epoch = PhysicalAllocator.InitEpoch;
+            if (_allocatedEpoch == epoch && _devicesPhys != 0UL && _bindingsPhys != 0UL && _irqEventsPhys != 0UL && _permanentFramesPhys != 0UL)
+            {
+                return;
+            }
+            ulong ramMiB = (PhysicalAllocator.TotalFrameCount + 255UL) >> 8;
+            int devices = 64;
+            if (ramMiB >= 128UL)
+            {
+                devices = 256;
+                while (devices < 4096 && (ulong)(devices * 4) <= ramMiB)
+                {
+                    devices *= 2;
+                }
+            }
+            int bindings = devices * 4;
+            int irqEvents = ramMiB >= 8192UL ? 1024 : (ramMiB >= 2048UL ? 512 : 256);
+            int permFrames = ramMiB >= 16384UL ? 65536 : (ramMiB >= 4096UL ? 32768 : 8192);
+
+            ulong devPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)(uint)devices * (ulong)sizeof(DeviceDescriptor));
+            ulong bindPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)(uint)bindings * (ulong)sizeof(DmaBindingEntry));
+            ulong irqPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)(uint)irqEvents * (ulong)sizeof(IrqEventEntry));
+            ulong permPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)(uint)permFrames * sizeof(ulong));
+            if (devPhys == 0UL || bindPhys == 0UL || irqPhys == 0UL || permPhys == 0UL)
+            {
+                KernelPlatform.Panic("IommuDomainStore arena carve failed");
+                return;
+            }
+
+            _devicesPhys = devPhys;
+            _bindingsPhys = bindPhys;
+            _irqEventsPhys = irqPhys;
+            _permanentFramesPhys = permPhys;
+            MaxDevices = devices;
+            MaxDmaBindings = bindings;
+            MaxIrqEvents = irqEvents;
+            MaxPermanentHwFrames = permFrames;
+            _allocatedEpoch = epoch;
+        }
+
         /// <summary>Returns a pointer to the <see cref="DeviceDescriptor"/> for one-based <paramref name="deviceId"/>.</summary>
-        /// <param name="deviceId">One-based device identifier (1..64).</param>
+        /// <param name="deviceId">One-based device identifier (1..MaxDevices).</param>
         /// <returns>Pointer to the descriptor, or null if out of range.</returns>
         internal static DeviceDescriptor* GetDevicePtr(uint deviceId)
         {
-            if (deviceId == 0 || deviceId > MaxDevices)
+            if (deviceId == 0 || deviceId > (uint)MaxDevices || _devicesPhys == 0UL)
             {
                 return null;
             }
-            fixed (DeviceTableStorage* s = &_devices)
-            {
-                return ((DeviceDescriptor*)s->Bytes) + (deviceId - 1u);
-            }
+            return ((DeviceDescriptor*)PhysicalAllocator.PhysToVirt(_devicesPhys)) + (deviceId - 1u);
         }
 
         /// <summary>Returns a pointer to the <see cref="DmaBindingEntry"/> at zero-based <paramref name="index"/>.</summary>
-        /// <param name="index">Zero-based binding index (0..127).</param>
+        /// <param name="index">Zero-based binding index (0..MaxDmaBindings-1).</param>
         /// <returns>Pointer to the binding slot.</returns>
         internal static DmaBindingEntry* GetBindingPtr(int index)
         {
-            fixed (DmaBindingStorage* s = &_bindings)
-            {
-                return ((DmaBindingEntry*)s->Bytes) + index;
-            }
+            return ((DmaBindingEntry*)PhysicalAllocator.PhysToVirt(_bindingsPhys)) + index;
         }
 
         /// <summary>Resets all devices, bindings, IRQ events, and IOMMU hardware state for boot or host test initialization.</summary>
         internal static void ResetAllForTests()
         {
+            bool sameEpoch = _allocatedEpoch == PhysicalAllocator.InitEpoch && _devicesPhys != 0UL;
+            EnsureInitialized();
+
             BackendKind = IommuBackendKind.None;
             IsHardwareActive = false;
             IsPageWalkCoherent = true;
@@ -87,29 +128,27 @@ namespace Basalt.Kernel.Io
             MaxIovaAddress = 1UL << 48;
             DeviceCount = 0;
 
-            fixed (DeviceTableStorage* d = &_devices)
+            byte* devBytes = (byte*)PhysicalAllocator.PhysToVirt(_devicesPhys);
+            ulong devTotalBytes = (ulong)(uint)MaxDevices * (ulong)sizeof(DeviceDescriptor);
+            for (ulong i = 0; i < devTotalBytes; i++)
             {
-                for (int i = 0; i < sizeof(DeviceTableStorage); i++)
-                {
-                    d->Bytes[i] = 0;
-                }
+                devBytes[i] = 0;
             }
-            for (uint id = 1u; id <= MaxDevices; id++)
+            for (uint id = 1u; id <= (uint)MaxDevices; id++)
             {
                 DeviceDescriptor* dev = GetDevicePtr(id);
                 dev->ObjectGeneration = 1u;
                 dev->AuthorityGeneration = 1u;
                 dev->DomainId = (ushort)id;
             }
-            fixed (DmaBindingStorage* b = &_bindings)
+            byte* bindBytes = (byte*)PhysicalAllocator.PhysToVirt(_bindingsPhys);
+            ulong bindTotalBytes = (ulong)(uint)MaxDmaBindings * (ulong)sizeof(DmaBindingEntry);
+            for (ulong i = 0; i < bindTotalBytes; i++)
             {
-                for (int i = 0; i < sizeof(DmaBindingStorage); i++)
-                {
-                    b->Bytes[i] = 0;
-                }
+                bindBytes[i] = 0;
             }
             ResetIrqEventTable();
-            ResetPageTableLedgers();
+            ResetPageTableLedgers(freePermanentFrames: sameEpoch);
             _nextUnbindHint = 0;
         }
 
@@ -1025,7 +1064,7 @@ namespace Basalt.Kernel.Io
             {
                 return KernelStatus.InvalidArgument;
             }
-            ulong mapBytes = barSize > MaxMappedBarBytes ? MaxMappedBarBytes : barSize;
+            ulong mapBytes = barSize;
             if (targetVaddr + mapBytes > VmoStore.UserMapMax || targetVaddr + mapBytes < targetVaddr)
             {
                 return KernelStatus.InvalidArgument;
@@ -1035,53 +1074,67 @@ namespace Basalt.Kernel.Io
                 return KernelStatus.Busy;
             }
 
-            uint pageCount = (uint)(mapBytes >> 12);
-            uint mappablePages = 0;
-            for (uint p = 0; p < pageCount; p++)
+            bool hasMsixOnBar = dev->MsixCapOffset != 0 &&
+                dev->MsixTableCount > 0 &&
+                (dev->MsixTableBir == barIndex || dev->MsixPbaBir == barIndex);
+            bool useWriteCombining = !hasMsixOnBar && (dev->BarPrefetchableMask & (byte)(1u << (int)barIndex)) != 0;
+
+            ulong mappableBytes = 0UL;
+            for (ulong off = 0UL; off < mapBytes; off += PageTables.Page4K)
             {
-                ulong off = (ulong)p * PageTables.Page4K;
                 if (PageTables.TryLookupUserPte(caller->Pml4Physical, targetVaddr + off, out _))
                 {
                     return KernelStatus.Busy;
                 }
                 if (!PciConfig.DoesPageOverlapMsix(in *dev, barIndex, off))
                 {
-                    mappablePages++;
+                    mappableBytes += PageTables.Page4K;
                 }
             }
-            if (mappablePages == 0)
+            if (mappableBytes == 0UL)
             {
                 return KernelStatus.AccessDenied;
             }
 
-            bool hasMsixOnBar = dev->MsixCapOffset != 0 &&
-                dev->MsixTableCount > 0 &&
-                (dev->MsixTableBir == barIndex || dev->MsixPbaBir == barIndex);
-            bool useWriteCombining = !hasMsixOnBar && (dev->BarPrefetchableMask & (byte)(1u << (int)barIndex)) != 0;
-
             caller->TrampolineOnlyPt = 0;
-            for (uint p = 0; p < pageCount; p++)
+            ulong curOff = 0UL;
+            while (curOff < mapBytes)
             {
-                ulong off = (ulong)p * PageTables.Page4K;
-                if (PciConfig.DoesPageOverlapMsix(in *dev, barIndex, off))
+                if (useWriteCombining &&
+                    ((targetVaddr + curOff) & (PageTables.Page2M - 1UL)) == 0UL &&
+                    ((barPhys + curOff) & (PageTables.Page2M - 1UL)) == 0UL &&
+                    (mapBytes - curOff) >= PageTables.Page2M)
                 {
+                    if (!PageTables.MapUserWc2M(
+                        caller->Pml4Physical,
+                        targetVaddr + curOff,
+                        barPhys + curOff,
+                        writable: true,
+                        flushLocalTlb: false,
+                        mutationEpoch: &caller->Pml4MutationEpoch,
+                        userTableFrameCount: &caller->UserTableFrameCount))
+                    {
+                        UnmapBarRangeLocked(caller, dev, barIndex, targetVaddr, curOff);
+                        return KernelStatus.OutOfMemory;
+                    }
+                    curOff += PageTables.Page2M;
+                    continue;
+                }
+
+                if (PciConfig.DoesPageOverlapMsix(in *dev, barIndex, curOff))
+                {
+                    curOff += PageTables.Page4K;
                     continue;
                 }
                 bool mappedPage = useWriteCombining
-                    ? PageTables.MapUserWc4K(caller->Pml4Physical, targetVaddr + off, barPhys + off, writable: true, flushLocalTlb: false, mutationEpoch: &caller->Pml4MutationEpoch, userTableFrameCount: &caller->UserTableFrameCount)
-                    : PageTables.MapUserMmio4K(caller->Pml4Physical, targetVaddr + off, barPhys + off, writable: true, flushLocalTlb: false, mutationEpoch: &caller->Pml4MutationEpoch, userTableFrameCount: &caller->UserTableFrameCount);
+                    ? PageTables.MapUserWc4K(caller->Pml4Physical, targetVaddr + curOff, barPhys + curOff, writable: true, flushLocalTlb: false, mutationEpoch: &caller->Pml4MutationEpoch, userTableFrameCount: &caller->UserTableFrameCount)
+                    : PageTables.MapUserMmio4K(caller->Pml4Physical, targetVaddr + curOff, barPhys + curOff, writable: true, flushLocalTlb: false, mutationEpoch: &caller->Pml4MutationEpoch, userTableFrameCount: &caller->UserTableFrameCount);
                 if (!mappedPage)
                 {
-                    for (uint k = 0; k < p; k++)
-                    {
-                        ulong kOff = (ulong)k * PageTables.Page4K;
-                        if (!PciConfig.DoesPageOverlapMsix(in *dev, barIndex, kOff))
-                        {
-                            PageTables.UnmapUser4K(caller->Pml4Physical, targetVaddr + kOff, flushLocalTlb: true, mutationEpoch: &caller->Pml4MutationEpoch);
-                        }
-                    }
+                    UnmapBarRangeLocked(caller, dev, barIndex, targetVaddr, curOff);
                     return KernelStatus.OutOfMemory;
                 }
+                curOff += PageTables.Page4K;
             }
 
             SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: dev->BoundVmoCount > 0, disableIntx: true);
@@ -1089,6 +1142,37 @@ namespace Basalt.Kernel.Io
             dev->BarMappedBytes[barIndex] = mapBytes;
             outMappedVaddr = targetVaddr;
             return KernelStatus.Ok;
+        }
+
+        /// <summary>Unmaps 2 MiB huge and 4 KiB BAR pages covering [<paramref name="mappedVirt"/>, <paramref name="mappedVirt"/> + <paramref name="mappedLen"/>).</summary>
+        /// <param name="owner">Task owning the virtual address space.</param>
+        /// <param name="dev">Device descriptor owning the BAR.</param>
+        /// <param name="barIndex">PCI BAR index (0..5).</param>
+        /// <param name="mappedVirt">Base Ring-3 virtual address of the BAR mapping.</param>
+        /// <param name="mappedLen">Byte length to unmap.</param>
+        /// <returns>True when at least one mapping entry was cleared.</returns>
+        private static bool UnmapBarRangeLocked(TaskControlBlock* owner, DeviceDescriptor* dev, uint barIndex, ulong mappedVirt, ulong mappedLen)
+        {
+            bool unmappedAny = false;
+            ulong off = 0UL;
+            while (off < mappedLen)
+            {
+                if (((mappedVirt + off) & (PageTables.Page2M - 1UL)) == 0UL &&
+                    (mappedLen - off) >= PageTables.Page2M &&
+                    PageTables.UnmapUser2M(owner->Pml4Physical, mappedVirt + off, flushLocalTlb: true, mutationEpoch: &owner->Pml4MutationEpoch))
+                {
+                    unmappedAny = true;
+                    off += PageTables.Page2M;
+                    continue;
+                }
+                if (!PciConfig.DoesPageOverlapMsix(in *dev, barIndex, off))
+                {
+                    PageTables.UnmapUser4K(owner->Pml4Physical, mappedVirt + off, flushLocalTlb: true, mutationEpoch: &owner->Pml4MutationEpoch);
+                    unmappedAny = true;
+                }
+                off += PageTables.Page4K;
+            }
+            return unmappedAny;
         }
 
         /// <summary>Checks whether a root or derived DeviceCap can be linearly transferred via HandleTransfer (must have zero active BAR/DMA/IRQ bindings).</summary>
@@ -1567,15 +1651,9 @@ namespace Basalt.Kernel.Io
                     ulong mappedLen = dev->BarMappedBytes[b];
                     if (mappedVirt != 0 && mappedLen != 0)
                     {
-                        uint pageCount = (uint)(mappedLen >> 12);
-                        for (uint p = 0; p < pageCount; p++)
+                        if (UnmapBarRangeLocked(owner, dev, (uint)b, mappedVirt, mappedLen))
                         {
-                            ulong off = (ulong)p * PageTables.Page4K;
-                            if (!PciConfig.DoesPageOverlapMsix(in *dev, (uint)b, off))
-                            {
-                                PageTables.UnmapUser4K(owner->Pml4Physical, mappedVirt + off, flushLocalTlb: true, mutationEpoch: &owner->Pml4MutationEpoch);
-                                unmappedAnyBar = true;
-                            }
+                            unmappedAnyBar = true;
                         }
                     }
                     dev->BarMappedVirt[b] = 0;
@@ -1583,10 +1661,13 @@ namespace Basalt.Kernel.Io
                 }
                 if (unmappedAnyBar)
                 {
-                    ulong mask = KernelPlatform.AtomicReadFencedU64(&owner->ActiveCpuMask);
-                    if (mask != 0)
+                    int cpuWords = CpuMask.ActiveWordCount(KernelPlatform.GetOnlineCpuCount());
+                    CpuMask mask;
+                    CpuMask.Clear(&mask, cpuWords);
+                    CpuMask.OrFencedInto(&mask, &owner->ActiveCpuMask, cpuWords);
+                    if (CpuMask.IsAnySet(&mask, cpuWords))
                     {
-                        KernelPlatform.ShootdownTlb(mask, 0, fullFlush: true);
+                        KernelPlatform.ShootdownTlb(&mask, 0, fullFlush: true);
                     }
                 }
             }
@@ -1611,10 +1692,10 @@ namespace Basalt.Kernel.Io
             }
             else
             {
-                if (owner != null && dev->OwnerTaskId == owner->TaskId && dev->HolderSlotIndex < TaskManager.MaxHandlesPerTask)
+                if (owner != null && dev->OwnerTaskId == owner->TaskId && dev->HolderSlotIndex < (uint)TaskManager.MaxHandlesPerTask)
                 {
-                    CapabilitySlot* leaseSlot = ((CapabilitySlot*)owner->HandleSlots) + dev->HolderSlotIndex;
-                    if (leaseSlot->Kind == ObjectKind.DeviceCap && leaseSlot->ObjectId == devId && leaseSlot->IsDerivedGrant != 0)
+                    CapabilitySlot* leaseSlot = TaskManager.TryGetHandleSlotLocked(owner, dev->HolderSlotIndex);
+                    if (leaseSlot != null && leaseSlot->Kind == ObjectKind.DeviceCap && leaseSlot->ObjectId == devId && leaseSlot->IsDerivedGrant != 0)
                     {
                         TaskManager.ClearSlotForLinearMoveLocked(owner, dev->HolderSlotIndex);
                     }
@@ -1680,8 +1761,9 @@ namespace Basalt.Kernel.Io
                     }
                     else
                     {
-                        CapabilitySlot* authSlot = ((CapabilitySlot*)auth->HandleSlots) + dev->AuthoritySlotIndex;
-                        if (authSlot->Kind != ObjectKind.DeviceCap ||
+                        CapabilitySlot* authSlot = TaskManager.TryGetHandleSlotLocked(auth, dev->AuthoritySlotIndex);
+                        if (authSlot == null ||
+                            authSlot->Kind != ObjectKind.DeviceCap ||
                             authSlot->ObjectId != id ||
                             authSlot->IsDerivedGrant != 0 ||
                             authSlot->TargetGeneration != dev->AuthorityGeneration)
@@ -1696,14 +1778,15 @@ namespace Basalt.Kernel.Io
                     if (!ownerIsRoot)
                     {
                         TaskControlBlock* owner = TaskManager.GetTaskById(dev->OwnerTaskId);
-                        if (owner == null || owner->State == TaskState.Free || dev->HolderSlotIndex >= TaskManager.MaxHandlesPerTask)
+                        if (owner == null || owner->State == TaskState.Free || dev->HolderSlotIndex >= (uint)TaskManager.MaxHandlesPerTask)
                         {
                             violations++;
                         }
                         else
                         {
-                            CapabilitySlot* slot = ((CapabilitySlot*)owner->HandleSlots) + dev->HolderSlotIndex;
-                            if (slot->Kind != ObjectKind.DeviceCap ||
+                            CapabilitySlot* slot = TaskManager.TryGetHandleSlotLocked(owner, dev->HolderSlotIndex);
+                            if (slot == null ||
+                                slot->Kind != ObjectKind.DeviceCap ||
                                 slot->ObjectId != id ||
                                 slot->IsDerivedGrant == 0 ||
                                 slot->TargetGeneration != dev->ObjectGeneration)
@@ -1757,8 +1840,8 @@ namespace Basalt.Kernel.Io
                     violations++;
                     continue;
                 }
-                CapabilitySlot* slot = ((CapabilitySlot*)holder->HandleSlots) + ev->HolderSlotIndex;
-                if (slot->Kind != ObjectKind.IrqEvent || slot->ObjectId != q || slot->TargetGeneration != ev->ObjectGeneration)
+                CapabilitySlot* slot = TaskManager.TryGetHandleSlotLocked(holder, ev->HolderSlotIndex);
+                if (slot == null || slot->Kind != ObjectKind.IrqEvent || slot->ObjectId != q || slot->TargetGeneration != ev->ObjectGeneration)
                 {
                     violations++;
                 }

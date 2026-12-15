@@ -225,7 +225,9 @@ AsmSpinPause:
 
 .global AsmTzcnt64
 AsmTzcnt64:
-    tzcnt rax, rcx
+    mov eax, 64
+    bsf rcx, rcx
+    cmovnz rax, rcx
     ret
 
 .global AsmXsetbv
@@ -306,6 +308,30 @@ AsmXrstor:
     mov eax, 0xFFFFFFFF
     mov edx, 0xFFFFFFFF
     xrstor64 [rcx]
+    ret
+
+.global AsmFxsaveWithXmm
+AsmFxsaveWithXmm:
+    test rdx, rdx
+    jz .Lfxsave_with_xmm_go
+    movups xmm0, xmmword ptr [rdx + 0x00]
+    movups xmm1, xmmword ptr [rdx + 0x10]
+    movups xmm2, xmmword ptr [rdx + 0x20]
+    movups xmm3, xmmword ptr [rdx + 0x30]
+    movups xmm4, xmmword ptr [rdx + 0x40]
+    movups xmm5, xmmword ptr [rdx + 0x50]
+.Lfxsave_with_xmm_go:
+    fxsave64 [rcx]
+    ret
+
+.global AsmFxsave
+AsmFxsave:
+    fxsave64 [rcx]
+    ret
+
+.global AsmFxrstor
+AsmFxrstor:
+    fxrstor64 [rcx]
     ret
 
 .global AsmGetCurrentCpuLocal
@@ -750,11 +776,13 @@ isr_common_stub:
     cmp rax, 18
     jne .Lisr_from_ring0
 .Lisr_check_ist_gs:
-    mov rdx, qword ptr [rsp + 176]
-    test rdx, rdx
-    jz .Lisr_from_ring0
-    rdgsbase rax
-    cmp rax, rdx
+    cmp qword ptr [rsp + 176], 0
+    je .Lisr_from_ring0
+    mov ecx, 0xC0000101
+    rdmsr
+    shl rdx, 32
+    or rax, rdx
+    cmp rax, qword ptr [rsp + 176]
     je .Lisr_from_ring0
 .Lisr_do_swapgs:
     swapgs

@@ -106,6 +106,10 @@ namespace Basalt.Kernel.Uefi
         [FieldOffset(40)]
         internal delegate* unmanaged<uint, uint, nuint, ulong*, ulong> AllocatePages;
 
+        /// <summary>Function pointer for EFI_BOOT_SERVICES.FreePages.</summary>
+        [FieldOffset(48)]
+        internal delegate* unmanaged<ulong, nuint, ulong> FreePages;
+
         /// <summary>Function pointer for EFI_BOOT_SERVICES.GetMemoryMap.</summary>
         [FieldOffset(56)]
         internal delegate* unmanaged<nuint*, void*, nuint*, nuint*, uint*, ulong> GetMemoryMap;
@@ -308,6 +312,16 @@ namespace Basalt.Kernel.Uefi
     /// <summary>Defines constant UEFI GUID values required during early kernel boot.</summary>
     internal static class EfiGuids
     {
+        /// <summary>Gets the ACPI 1.0 legacy configuration table GUID for firmware lacking an ACPI 2.0+ table entry.</summary>
+        internal static EfiGuid Acpi10Table => new EfiGuid
+        {
+            Data1 = 0xEB9D2D30,
+            Data2 = 0x2D88,
+            Data3 = 0x11D3,
+            D0 = 0x9A, D1 = 0x16, D2 = 0x00, D3 = 0x90,
+            D4 = 0x27, D5 = 0x3F, D6 = 0xC1, D7 = 0x4D
+        };
+
         /// <summary>Gets the ACPI 2.0+ configuration table GUID.</summary>
         internal static EfiGuid Acpi20Table => new EfiGuid
         {

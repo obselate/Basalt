@@ -77,43 +77,27 @@ namespace Basalt.Kernel.Arch.X86_64
         internal ulong Ist2Top;
     }
 
-    /// <summary>Static storage buffer holding up to 64 cache-line-aligned per-CPU <see cref="CpuLocalData"/> control blocks.</summary>
+    /// <summary>Fixed 192-byte storage providing a 64-byte cache-line-aligned 128-byte BSP <see cref="CpuLocalData"/> slot.</summary>
     [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct CpuLocalTableStorage
+    internal unsafe struct BspCpuAlignedStorage
     {
-        /// <summary>Raw byte backing store over-allocated by 64 bytes so slot 0 aligns on a 64-byte cache line.</summary>
-        internal fixed byte Bytes[(64 * 128) + 64];
+        /// <summary>Raw byte backing store guaranteeing a 64-byte-aligned 128-byte window.</summary>
+        internal fixed byte Bytes[192];
     }
 
-    /// <summary>Static storage buffer recording physical addresses of all 4 KiB per-CPU kernel stack frames.</summary>
+    /// <summary>Fixed 24-slot early boot ledger holding BSP boot and kernel stack frame physical addresses prior to SMP discovery.</summary>
     [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct CpuStackFramesStorage
+    internal unsafe struct BspStackFramesStorage
     {
-        /// <summary>Physical addresses of up to 64 CPUs times 20 stack frames plus 4 BSP boot stack frames.</summary>
-        internal fixed ulong Frames[(64 * 20) + 4];
+        /// <summary>Physical addresses of the 4 BSP boot stack frames plus 16 BSP kernel/IST/SYSCALL stack frames.</summary>
+        internal fixed ulong Frames[24];
     }
 
-    /// <summary>Static storage buffer holding 64 per-CPU 7-slot GDT tables.</summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct CpuGdtTableStorage
-    {
-        /// <summary>Raw byte backing store sized for 64 <see cref="GdtStorage"/> tables.</summary>
-        internal fixed byte Bytes[64 * 56];
-    }
-
-    /// <summary>Static storage buffer holding 64 per-CPU 64-bit TSS instances.</summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct CpuTssTableStorage
-    {
-        /// <summary>Raw byte backing store sized for 64 <see cref="Tss64"/> structures.</summary>
-        internal fixed byte Bytes[64 * 104];
-    }
-
-    /// <summary>Manages per-processor GS-based local state, per-core GDT/TSS instances, SYSCALL MSRs, and kernel stacks for BSP and APs.</summary>
+    /// <summary>Manages per-processor GS-based local state, per-core GDT/TSS instances, SYSCALL MSRs, and kernel stacks dynamically scaled up to 1,024 CPUs.</summary>
     internal static unsafe class CpuLocal
     {
-        /// <summary>Maximum number of logical processors supported in the static per-CPU tables.</summary>
-        internal const int MaxCpus = 64;
+        /// <summary>Maximum number of logical processors supported across dynamic per-CPU allocations.</summary>
+        internal const int MaxCpus = CpuMask.MaxCpus;
 
         /// <summary>Number of contiguous 4 KiB frames allocated for each 16 KiB per-CPU kernel stack.</summary>
         private const uint StackFrames16KiB = 4u;
@@ -130,6 +114,9 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>MSR address for IA32_FMASK (SFMASK).</summary>
         private const uint MsrSfmask = 0xC0000084u;
 
+        /// <summary>MSR address for IA32_FS_BASE.</summary>
+        internal const uint MsrFsBase = 0xC0000100u;
+
         /// <summary>MSR address for IA32_GS_BASE.</summary>
         private const uint MsrGsBase = 0xC0000101u;
 
@@ -142,23 +129,95 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Count of logical processors initialized and online.</summary>
         internal static uint OnlineCpuCount;
 
+        /// <summary>Allocated logical processor capacity across BSP slot 0 and dynamic AP slots.</summary>
+        internal static uint CapacityCpuCount = 1u;
+
         /// <summary>Exact total count of 4 KiB physical frames allocated for boot and per-CPU kernel stacks.</summary>
         internal static ulong AllocatedFrameCount;
 
-        /// <summary>Number of recorded physical stack frame addresses stored in <see cref="_stackFrames"/>.</summary>
+        /// <summary>Number of recorded physical stack frame addresses tracked for <see cref="Audit.KernelAudit"/>.</summary>
         internal static uint AllocatedStackFrameCount;
 
-        /// <summary>Static array of per-CPU local data blocks.</summary>
-        private static CpuLocalTableStorage _cpus;
+        /// <summary>Dedicated cache-line-aligned BSP <see cref="CpuLocalData"/> storage remaining at a stable address across SMP bring-up.</summary>
+        private static BspCpuAlignedStorage _bspCpu;
 
-        /// <summary>Static array of per-CPU Global Descriptor Tables.</summary>
-        private static CpuGdtTableStorage _gdts;
+        /// <summary>Dedicated BSP Global Descriptor Table.</summary>
+        private static GdtStorage _bspGdt;
 
-        /// <summary>Static array of per-CPU 64-bit Task State Segments.</summary>
-        private static CpuTssTableStorage _tsses;
+        /// <summary>Dedicated BSP 64-bit Task State Segment.</summary>
+        private static Tss64 _bspTss;
 
-        /// <summary>Static ledger of every 4 KiB physical frame allocated for boot and per-CPU kernel stacks.</summary>
-        private static CpuStackFramesStorage _stackFrames;
+        /// <summary>Early BSP stack-frame ledger holding up to 24 physical 4 KiB frame addresses.</summary>
+        private static BspStackFramesStorage _bspStackFrames;
+
+        /// <summary>Physical base address of the permanently carved AP <see cref="CpuLocalData"/> array (slots 1..N-1).</summary>
+        private static ulong _apCpusPhys;
+
+        /// <summary>Physical base address of the permanently carved AP <see cref="GdtStorage"/> array (slots 1..N-1).</summary>
+        private static ulong _apGdtsPhys;
+
+        /// <summary>Physical base address of the permanently carved AP <see cref="Tss64"/> array (slots 1..N-1).</summary>
+        private static ulong _apTssesPhys;
+
+        /// <summary>Physical base address of the permanently carved full stack-frame ledger once SMP expands past 1 CPU.</summary>
+        private static ulong _stackLedgerPhys;
+
+        /// <summary>Maximum number of physical stack-frame entries stored in <see cref="_stackLedgerPhys"/>.</summary>
+        private static uint _stackLedgerCapacity;
+
+        /// <summary>Permanently carves dynamic AP per-CPU tables sized exactly to <paramref name="totalCpuCount"/> discovered processors.</summary>
+        /// <param name="totalCpuCount">Total discovered logical processor count (1 to <see cref="MaxCpus"/>).</param>
+        /// <returns>True when storage for all processors is ready.</returns>
+        internal static bool EnsureCapacityForCpus(uint totalCpuCount)
+        {
+            if (totalCpuCount <= 1u)
+            {
+                CapacityCpuCount = 1u;
+                return true;
+            }
+            if (totalCpuCount > (uint)MaxCpus)
+            {
+                totalCpuCount = (uint)MaxCpus;
+            }
+            if (CapacityCpuCount >= totalCpuCount && _apCpusPhys != 0UL)
+            {
+                return true;
+            }
+
+            uint apCount = totalCpuCount - 1u;
+            ulong apCpusBytes = (ulong)apCount * (ulong)sizeof(CpuLocalData);
+            ulong apGdtsBytes = (ulong)apCount * (ulong)sizeof(GdtStorage);
+            ulong apTssesBytes = (ulong)apCount * (ulong)sizeof(Tss64);
+            uint ledgerEntries = (totalCpuCount * 20u) + 8u;
+            ulong ledgerBytes = (ulong)ledgerEntries * 8UL;
+
+            ulong cpusPhys = PhysicalAllocator.CarvePermanentArenaBytes(apCpusBytes);
+            ulong gdtsPhys = PhysicalAllocator.CarvePermanentArenaBytes(apGdtsBytes);
+            ulong tssesPhys = PhysicalAllocator.CarvePermanentArenaBytes(apTssesBytes);
+            ulong ledgerPhys = PhysicalAllocator.CarvePermanentArenaBytes(ledgerBytes);
+            if (cpusPhys == 0UL || gdtsPhys == 0UL || tssesPhys == 0UL || ledgerPhys == 0UL)
+            {
+                return false;
+            }
+
+            ulong* dstLedger = (ulong*)PhysicalAllocator.PhysToVirt(ledgerPhys);
+            fixed (BspStackFramesStorage* early = &_bspStackFrames)
+            {
+                uint copyCount = AllocatedStackFrameCount <= 24u ? AllocatedStackFrameCount : 24u;
+                for (uint i = 0; i < copyCount; i++)
+                {
+                    dstLedger[i] = early->Frames[i];
+                }
+            }
+
+            _apCpusPhys = cpusPhys;
+            _apGdtsPhys = gdtsPhys;
+            _apTssesPhys = tssesPhys;
+            _stackLedgerPhys = ledgerPhys;
+            _stackLedgerCapacity = ledgerEntries;
+            CapacityCpuCount = totalCpuCount;
+            return true;
+        }
 
         /// <summary>Returns the physical address of recorded per-CPU kernel stack frame <paramref name="index"/>.</summary>
         /// <param name="index">Zero-based index below <see cref="AllocatedStackFrameCount"/>.</param>
@@ -169,24 +228,45 @@ namespace Basalt.Kernel.Arch.X86_64
             {
                 return 0;
             }
-            fixed (CpuStackFramesStorage* ledger = &_stackFrames)
+            if (_stackLedgerPhys != 0UL)
+            {
+                return ((ulong*)PhysicalAllocator.PhysToVirt(_stackLedgerPhys))[index];
+            }
+            if (index >= 24u)
+            {
+                return 0;
+            }
+            fixed (BspStackFramesStorage* ledger = &_bspStackFrames)
             {
                 return ledger->Frames[index];
             }
         }
 
-        /// <summary>Records contiguous 4 KiB stack frame physical addresses into the static audit ledger.</summary>
+        /// <summary>Records contiguous 4 KiB stack frame physical addresses into the active audit ledger.</summary>
         /// <param name="physBase">Base physical address of the allocated stack.</param>
         /// <param name="frameCount">Number of contiguous 4 KiB frames allocated.</param>
         private static void RecordStackFrames(ulong physBase, uint frameCount)
         {
-            fixed (CpuStackFramesStorage* ledger = &_stackFrames)
+            if (_stackLedgerPhys != 0UL)
+            {
+                ulong* ledger = (ulong*)PhysicalAllocator.PhysToVirt(_stackLedgerPhys);
+                for (uint i = 0; i < frameCount; i++)
+                {
+                    if (AllocatedStackFrameCount < _stackLedgerCapacity)
+                    {
+                        ledger[AllocatedStackFrameCount] = physBase + ((ulong)i * PhysicalAllocator.Page4K);
+                        AllocatedStackFrameCount++;
+                    }
+                }
+                return;
+            }
+            fixed (BspStackFramesStorage* early = &_bspStackFrames)
             {
                 for (uint i = 0; i < frameCount; i++)
                 {
-                    if (AllocatedStackFrameCount < (uint)((MaxCpus * 20) + 4))
+                    if (AllocatedStackFrameCount < 24u)
                     {
-                        ledger->Frames[AllocatedStackFrameCount] = physBase + ((ulong)i * PhysicalAllocator.Page4K);
+                        early->Frames[AllocatedStackFrameCount] = physBase + ((ulong)i * PhysicalAllocator.Page4K);
                         AllocatedStackFrameCount++;
                     }
                 }
@@ -195,36 +275,60 @@ namespace Basalt.Kernel.Arch.X86_64
 
         /// <summary>Returns a pointer to the 64-byte-aligned <see cref="CpuLocalData"/> slot for <paramref name="cpuId"/>.</summary>
         /// <param name="cpuId">Zero-based logical processor identifier.</param>
-        /// <returns>Pointer to the requested per-CPU data block.</returns>
+        /// <returns>Pointer to the requested per-CPU data block, or null if out of range.</returns>
         internal static CpuLocalData* GetCpuSlot(uint cpuId)
         {
-            fixed (CpuLocalTableStorage* storage = &_cpus)
+            if (cpuId == 0u)
             {
-                ulong alignedBase = ((ulong)storage->Bytes + 63UL) & ~63UL;
-                return ((CpuLocalData*)alignedBase) + cpuId;
+                fixed (BspCpuAlignedStorage* bsp = &_bspCpu)
+                {
+                    ulong aligned = ((ulong)bsp->Bytes + 63UL) & ~63UL;
+                    return (CpuLocalData*)aligned;
+                }
             }
+            if (_apCpusPhys == 0UL || cpuId >= CapacityCpuCount)
+            {
+                return null;
+            }
+            return ((CpuLocalData*)PhysicalAllocator.PhysToVirt(_apCpusPhys)) + (cpuId - 1u);
         }
 
         /// <summary>Returns a pointer to the <see cref="GdtStorage"/> slot for <paramref name="cpuId"/>.</summary>
         /// <param name="cpuId">Zero-based logical processor identifier.</param>
-        /// <returns>Pointer to the requested per-CPU GDT storage.</returns>
+        /// <returns>Pointer to the requested per-CPU GDT storage, or null if out of range.</returns>
         private static GdtStorage* GetGdtSlot(uint cpuId)
         {
-            fixed (CpuGdtTableStorage* storage = &_gdts)
+            if (cpuId == 0u)
             {
-                return ((GdtStorage*)storage->Bytes) + cpuId;
+                fixed (GdtStorage* bsp = &_bspGdt)
+                {
+                    return bsp;
+                }
             }
+            if (_apGdtsPhys == 0UL || cpuId >= CapacityCpuCount)
+            {
+                return null;
+            }
+            return ((GdtStorage*)PhysicalAllocator.PhysToVirt(_apGdtsPhys)) + (cpuId - 1u);
         }
 
         /// <summary>Returns a pointer to the <see cref="Tss64"/> slot for <paramref name="cpuId"/>.</summary>
         /// <param name="cpuId">Zero-based logical processor identifier.</param>
-        /// <returns>Pointer to the requested per-CPU TSS storage.</returns>
+        /// <returns>Pointer to the requested per-CPU TSS storage, or null if out of range.</returns>
         private static Tss64* GetTssSlot(uint cpuId)
         {
-            fixed (CpuTssTableStorage* storage = &_tsses)
+            if (cpuId == 0u)
             {
-                return ((Tss64*)storage->Bytes) + cpuId;
+                fixed (Tss64* bsp = &_bspTss)
+                {
+                    return bsp;
+                }
             }
+            if (_apTssesPhys == 0UL || cpuId >= CapacityCpuCount)
+            {
+                return null;
+            }
+            return ((Tss64*)PhysicalAllocator.PhysToVirt(_apTssesPhys)) + (cpuId - 1u);
         }
 
         /// <summary>Returns the current processor's <see cref="CpuLocalData"/> directly from gs:[0].</summary>

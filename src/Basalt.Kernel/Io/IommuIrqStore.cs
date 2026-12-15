@@ -7,47 +7,63 @@ using Basalt.Kernel.Tasks;
 
 namespace Basalt.Kernel.Io
 {
+    /// <summary>Static 640-byte storage holding per-vector head indices for device IDT vectors [0x40..0xDF].</summary>
+    internal unsafe struct DeviceVectorHeadStorage
+    {
+        /// <summary>One-based head <see cref="IrqEventEntry.IrqEventId"/> per multiplexed vector slot (0..159).</summary>
+        internal fixed uint Heads[160];
+    }
+
     /// <summary>Implements kernel-mediated PCIe MSI-X and legacy MSI IRQ event bindings (Call 14), ISR signaling, and teardown.</summary>
     internal static unsafe partial class IommuDomainStore
     {
-        /// <summary>Maximum concurrent kernel-mediated MSI-X IRQ event bindings.</summary>
-        internal const int MaxIrqEvents = 64;
+        /// <summary>Dynamic boot-proportional capacity of concurrent kernel-mediated MSI-X IRQ event bindings.</summary>
+        internal static int MaxIrqEvents;
 
-        /// <summary>First CPU IDT interrupt vector reserved for remapped PCIe MSI-X device events (0x40..0x7F).</summary>
+        /// <summary>First CPU IDT interrupt vector reserved for remapped PCIe MSI-X device events (0x40..0xDF).</summary>
         internal const byte VectorDeviceIrqBase = 0x40;
 
-        /// <summary>Static table of active MSI-X IRQ event bindings.</summary>
-        private static IrqEventStorage _irqEvents;
+        /// <summary>Total number of CPU IDT vectors (0x40..0xDF) multiplexed across active PCIe device IRQ events.</summary>
+        internal const int DeviceIrqVectorCount = 160;
+
+        /// <summary>Physical base address of the permanently carved <see cref="IrqEventEntry"/> table.</summary>
+        private static ulong _irqEventsPhys;
+
+        /// <summary>Per-vector singly-linked list head one-based IRQ event identifiers for vectors [0x40..0xDF].</summary>
+        private static DeviceVectorHeadStorage _vectorIrqHeads;
 
         /// <summary>Returns a pointer to the <see cref="IrqEventEntry"/> for one-based <paramref name="irqEventId"/>.</summary>
-        /// <param name="irqEventId">One-based IRQ event identifier (1..64).</param>
+        /// <param name="irqEventId">One-based IRQ event identifier (1..MaxIrqEvents).</param>
         /// <returns>Pointer to the IRQ event entry, or null if out of range.</returns>
         internal static IrqEventEntry* GetIrqEventPtr(uint irqEventId)
         {
-            if (irqEventId == 0 || irqEventId > MaxIrqEvents)
+            if (irqEventId == 0 || irqEventId > (uint)MaxIrqEvents || _irqEventsPhys == 0UL)
             {
                 return null;
             }
-            fixed (IrqEventStorage* s = &_irqEvents)
-            {
-                return ((IrqEventEntry*)s->Bytes) + (irqEventId - 1u);
-            }
+            return ((IrqEventEntry*)PhysicalAllocator.PhysToVirt(_irqEventsPhys)) + (irqEventId - 1u);
         }
 
-        /// <summary>Resets all IRQ event slots and initializes object generations during boot or host test reset.</summary>
+        /// <summary>Resets all IRQ event slots, vector lists, and object generations during boot or host test reset.</summary>
         private static void ResetIrqEventTable()
         {
-            fixed (IrqEventStorage* q = &_irqEvents)
+            byte* irqBytes = (byte*)PhysicalAllocator.PhysToVirt(_irqEventsPhys);
+            ulong totalBytes = (ulong)(uint)MaxIrqEvents * (ulong)sizeof(IrqEventEntry);
+            for (ulong i = 0; i < totalBytes; i++)
             {
-                for (int i = 0; i < sizeof(IrqEventStorage); i++)
-                {
-                    q->Bytes[i] = 0;
-                }
+                irqBytes[i] = 0;
             }
-            for (uint id = 1u; id <= MaxIrqEvents; id++)
+            for (uint id = 1u; id <= (uint)MaxIrqEvents; id++)
             {
                 IrqEventEntry* ev = GetIrqEventPtr(id);
                 ev->ObjectGeneration = 1u;
+            }
+            fixed (DeviceVectorHeadStorage* vh = &_vectorIrqHeads)
+            {
+                for (int v = 0; v < DeviceIrqVectorCount; v++)
+                {
+                    vh->Heads[v] = 0u;
+                }
             }
         }
 
@@ -134,9 +150,20 @@ namespace Basalt.Kernel.Io
                 msixEntryPhys = tableBarPhys + entryOffset;
             }
 
+            if (BackendKind == IommuBackendKind.AmdVi && dev->AmdIntTabPhys == 0UL)
+            {
+                ulong newIntTab = PhysicalAllocator.AllocZeroFrame4K();
+                if (newIntTab == 0UL)
+                {
+                    return KernelStatus.OutOfMemory;
+                }
+                RegisterPermanentHardwareFrame(newIntTab);
+                dev->AmdIntTabPhys = newIntTab;
+            }
+
             uint freeIrqId = 0;
             uint remainingDevIrqs = dev->ActiveIrqCount;
-            for (uint id = 1u; id <= MaxIrqEvents; id++)
+            for (uint id = 1u; id <= (uint)MaxIrqEvents; id++)
             {
                 if (freeIrqId != 0u && remainingDevIrqs == 0u)
                 {
@@ -188,7 +215,8 @@ namespace Basalt.Kernel.Io
             }
 
             uint irteIdx = freeIrqId - 1u;
-            byte cpuVec = (byte)(VectorDeviceIrqBase + irteIdx);
+            uint vecIdx = irteIdx % (uint)DeviceIrqVectorCount;
+            byte cpuVec = (byte)(VectorDeviceIrqBase + vecIdx);
             ev->Active = 1u;
             ev->IrqEventId = freeIrqId;
             ev->DeviceId = devSlot->ObjectId;
@@ -200,6 +228,11 @@ namespace Basalt.Kernel.Io
             ev->SignalPending = 0;
             ev->InterruptCount = 0;
             ev->CpuVector = cpuVec;
+            fixed (DeviceVectorHeadStorage* vh = &_vectorIrqHeads)
+            {
+                ev->NextVectorIrqId = vh->Heads[vecIdx];
+                vh->Heads[vecIdx] = freeIrqId;
+            }
 
             if (!useLegacyMsi && (dev->CachedCommandState & 0x30) != 0x30)
             {
@@ -209,6 +242,7 @@ namespace Basalt.Kernel.Io
 
             if (!KernelPlatform.IommuProgramIrteAndMsix(dev->UnitIndex, irteIdx, dev->Bdf, cpuVec, msixEntryPhys, enable: true))
             {
+                UnlinkIrqFromVectorLocked(ev);
                 SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: false, disableIntx: true);
                 if (!useLegacyMsi)
                 {
@@ -232,12 +266,100 @@ namespace Basalt.Kernel.Io
             return KernelStatus.Ok;
         }
 
-        /// <summary>Signals an active <see cref="IrqEventEntry"/> from a hardware MSI-X interrupt vector and wakes blocked waiters.</summary>
-        /// <param name="irqEventId">One-based IRQ event identifier decoded from IDT vector.</param>
+        /// <summary>Removes <paramref name="ev"/> from its multiplexed IDT vector singly-linked chain while holding TaskLock.</summary>
+        /// <param name="ev">IRQ event entry to unlink.</param>
+        private static void UnlinkIrqFromVectorLocked(IrqEventEntry* ev)
+        {
+            if (ev->CpuVector < VectorDeviceIrqBase)
+            {
+                return;
+            }
+            uint vecIdx = (uint)(ev->CpuVector - VectorDeviceIrqBase);
+            if (vecIdx >= (uint)DeviceIrqVectorCount)
+            {
+                return;
+            }
+            uint targetId = ev->IrqEventId;
+            fixed (DeviceVectorHeadStorage* vh = &_vectorIrqHeads)
+            {
+                uint cur = vh->Heads[vecIdx];
+                IrqEventEntry* prev = null;
+                while (cur != 0u)
+                {
+                    IrqEventEntry* node = GetIrqEventPtr(cur);
+                    if (node == null)
+                    {
+                        break;
+                    }
+                    if (cur == targetId)
+                    {
+                        if (prev != null)
+                        {
+                            prev->NextVectorIrqId = node->NextVectorIrqId;
+                        }
+                        else
+                        {
+                            vh->Heads[vecIdx] = node->NextVectorIrqId;
+                        }
+                        node->NextVectorIrqId = 0u;
+                        return;
+                    }
+                    prev = node;
+                    cur = node->NextVectorIrqId;
+                }
+            }
+            ev->NextVectorIrqId = 0u;
+        }
+
+        /// <summary>Signals all active <see cref="IrqEventEntry"/> instances multiplexed onto hardware IDT <paramref name="cpuVector"/> and wakes blocked waiters.</summary>
+        /// <param name="cpuVector">Hardware CPU IDT interrupt vector in [0x40..0xDF].</param>
+        /// <param name="nowTsc">Current monotonic TSC value.</param>
+        internal static void SignalDeviceVectorFromIsr(byte cpuVector, ulong nowTsc)
+        {
+            if (cpuVector < VectorDeviceIrqBase)
+            {
+                return;
+            }
+            uint vecIdx = (uint)(cpuVector - VectorDeviceIrqBase);
+            if (vecIdx >= (uint)DeviceIrqVectorCount)
+            {
+                return;
+            }
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            fixed (DeviceVectorHeadStorage* vh = &_vectorIrqHeads)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                uint cur = vh->Heads[vecIdx];
+                bool any = false;
+                while (cur != 0u)
+                {
+                    IrqEventEntry* ev = GetIrqEventPtr(cur);
+                    if (ev == null)
+                    {
+                        break;
+                    }
+                    if (ev->Active != 0)
+                    {
+                        ev->SignalPending = 1u;
+                        ev->InterruptCount++;
+                        any = true;
+                    }
+                    cur = ev->NextVectorIrqId;
+                }
+                if (any)
+                {
+                    ChannelStore.WakeSatisfiedWaitersLocked(nowTsc);
+                }
+                IrqSpinLock.Release(tlk, tTok);
+            }
+        }
+
+        /// <summary>Signals an active <see cref="IrqEventEntry"/> from a hardware MSI-X interrupt vector or host unit test and wakes blocked waiters.</summary>
+        /// <param name="irqEventId">One-based IRQ event identifier.</param>
         /// <param name="nowTsc">Current monotonic TSC value.</param>
         internal static void SignalIrqEventFromIsr(uint irqEventId, ulong nowTsc)
         {
-            if (irqEventId == 0 || irqEventId > MaxIrqEvents)
+            if (irqEventId == 0 || irqEventId > (uint)MaxIrqEvents)
             {
                 return;
             }
@@ -346,6 +468,7 @@ namespace Basalt.Kernel.Io
                 dev->ActiveIrqCount--;
             }
 
+            UnlinkIrqFromVectorLocked(ev);
             uint nextGen = ev->ObjectGeneration + 1u;
             if (nextGen == 0u)
             {

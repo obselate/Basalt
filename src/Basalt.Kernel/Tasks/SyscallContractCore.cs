@@ -259,6 +259,13 @@ namespace Basalt.Kernel.Tasks
                     }
                 }
 
+                if (caller->IsRootTask == 0u && !PhysicalAllocator.HasUnprivilegedHeadroom(8UL))
+                {
+                    IrqSpinLock.Release(vlk, vTok);
+                    IrqSpinLock.Release(tlk, tTok);
+                    return KernelStatus.OutOfMemory;
+                }
+
                 TaskControlBlock* newTask = TaskManager.CreateTaskInternalLocked(flags & (TaskFlags.FreezeOnFault | TaskFlags.PicoProcess));
                 if (newTask == null)
                 {

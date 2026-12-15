@@ -494,7 +494,7 @@ public shared class VirtualMemoryCapabilityCheck {
                 if phase == 1UL && fKind == 14UL && fAddr == 0UL {
                     nullPf = 1UL
                 }
-                if phase == 2UL && fKind == 14UL && fAddr >= 0x00007FFFFC000000UL {
+                if phase == 2UL && fKind == 14UL && fAddr >= 0x00007FFF00000000UL {
                     guardPf = 1UL
                 }
             }

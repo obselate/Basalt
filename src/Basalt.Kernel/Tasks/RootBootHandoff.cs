@@ -13,20 +13,17 @@ namespace Basalt.Kernel.Tasks
     /// <summary>Constructs the Basalt Boot Info v1 handoff VMO, launches the root Ring-3 PE32+ task, and runs the persistent BSP service loop.</summary>
     internal static unsafe class RootBootHandoff
     {
-        /// <summary>Fixed Ring-3 virtual base address where the 16 KiB read-only BasaltBootInfo VMO is mapped into the root task.</summary>
+        /// <summary>Fixed Ring-3 virtual base address where the read-only BasaltBootInfo VMO is mapped into the root task.</summary>
         internal const ulong BootInfoVirtAddr = 0x0000_0080_0000_0000UL;
 
-        /// <summary>Fixed Ring-3 virtual base address where the 4 KiB system control and telemetry VMO is mapped into the root task.</summary>
-        internal const ulong ResultVirtAddr = 0x0000_0080_0001_0000UL;
-
-        /// <summary>Byte length of the read-only BasaltBootInfo VMO (four 4 KiB pages).</summary>
-        internal const ulong BootInfoVmoBytes = 4UL * PageTables.Page4K;
+        /// <summary>Minimum byte length of the read-only BasaltBootInfo VMO (four 4 KiB pages for V1 client compatibility).</summary>
+        internal const ulong MinBootInfoVmoBytes = 4UL * PageTables.Page4K;
 
         /// <summary>8-byte ASCII image tag for SUPERVISOR.EXE.</summary>
         internal const ulong ImageTagSupervisor = 0x5349_5652_4550_5553UL;
 
-        /// <summary>Maximum number of staged boot image descriptors that fit inside the 16 KiB BasaltBootInfo VMO.</summary>
-        internal const uint MaxBootImageEntries = 240u;
+        /// <summary>Maximum number of staged boot image descriptors supported in a dynamic BasaltBootInfo VMO.</summary>
+        internal const uint MaxBootImageEntries = 4096u;
 
         /// <summary>Maximum ASCII byte count accepted per root serial console log request.</summary>
         private const ulong MaxSerialLogBytes = 1024UL;
@@ -70,10 +67,28 @@ namespace Basalt.Kernel.Tasks
                 return false;
             }
 
-            if (VmoStore.Create(rootTask, BootInfoVmoBytes, 0, out ulong bootInfoRootVmo) != KernelStatus.Ok ||
-                VmoStore.Map(rootTask, 0, bootInfoRootVmo, BootInfoVirtAddr, 0, BootInfoVmoBytes, MapProt.Read, out _) != KernelStatus.Ok ||
+            uint activeDevCount = 0u;
+            for (uint id = 1u; id <= (uint)IommuDomainStore.MaxDevices; id++)
+            {
+                DeviceDescriptor* dev = IommuDomainStore.GetDevicePtr(id);
+                if (dev != null && dev->Active != 0)
+                {
+                    activeDevCount++;
+                }
+            }
+            uint stagedImgCount = UefiSipImageReader.StagedCount;
+            uint deviceTableOffset = (uint)sizeof(BasaltBootInfoHeader);
+            uint imageTableOffset = deviceTableOffset + (activeDevCount * (uint)sizeof(BasaltBootDeviceEntry));
+            ulong rawBootInfoBytes = (ulong)imageTableOffset + ((ulong)stagedImgCount * (ulong)sizeof(BasaltBootImageEntry));
+            ulong bootInfoVmoBytes = rawBootInfoBytes <= MinBootInfoVmoBytes
+                ? MinBootInfoVmoBytes
+                : ((rawBootInfoBytes + PageTables.Page4K - 1UL) & ~(PageTables.Page4K - 1UL));
+            ulong resultVirtAddr = BootInfoVirtAddr + bootInfoVmoBytes + 0x10000UL;
+
+            if (VmoStore.Create(rootTask, bootInfoVmoBytes, 0, out ulong bootInfoRootVmo) != KernelStatus.Ok ||
+                VmoStore.Map(rootTask, 0, bootInfoRootVmo, BootInfoVirtAddr, 0, bootInfoVmoBytes, MapProt.Read, out _) != KernelStatus.Ok ||
                 VmoStore.Create(rootTask, PageTables.Page4K, 0, out ulong resultVmo) != KernelStatus.Ok ||
-                VmoStore.Map(rootTask, 0, resultVmo, ResultVirtAddr, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) != KernelStatus.Ok)
+                VmoStore.Map(rootTask, 0, resultVmo, resultVirtAddr, 0, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) != KernelStatus.Ok)
             {
                 TaskManager.DestroyTask(rootTask);
                 return false;
@@ -90,8 +105,8 @@ namespace Basalt.Kernel.Tasks
             hdr.IommuBackendKind = (byte)IommuDomainStore.BackendKind;
             hdr.InterruptRemapActive = IommuDomainStore.IsHardwareActive ? (byte)1 : (byte)0;
             hdr.BootFlags = config.AutoHalt;
-            hdr.DeviceTableOffset = (uint)sizeof(BasaltBootInfoHeader);
-            hdr.ImageTableOffset = (uint)sizeof(BasaltBootInfoHeader) + ((uint)IommuDomainStore.MaxDevices * (uint)sizeof(BasaltBootDeviceEntry));
+            hdr.DeviceTableOffset = deviceTableOffset;
+            hdr.ImageTableOffset = imageTableOffset;
             hdr.SupervisorRole = config.Profile != 0u ? config.Profile : 10u;
             hdr.TargetRounds = 1UL;
             hdr.Seed = config.Seed;
@@ -99,7 +114,7 @@ namespace Basalt.Kernel.Tasks
             if (GopConsole.PhysicalBase != 0UL && GopConsole.FrameBufferSize != 0UL)
             {
                 ulong gopBytes = (GopConsole.FrameBufferSize + PageTables.Page4K - 1UL) & ~(PageTables.Page4K - 1UL);
-                ulong maxVmoBytes = (ulong)VmoStore.MaxPagesPerVmo * PageTables.Page4K;
+                ulong maxVmoBytes = (ulong)VmoStore.MaxMmioPagesPerVmo * PageTables.Page4K;
                 if (gopBytes > maxVmoBytes)
                 {
                     gopBytes = maxVmoBytes;
@@ -117,7 +132,7 @@ namespace Basalt.Kernel.Tasks
             }
 
             uint devCount = 0;
-            for (uint id = 1u; id <= IommuDomainStore.MaxDevices; id++)
+            for (uint id = 1u; id <= (uint)IommuDomainStore.MaxDevices; id++)
             {
                 DeviceDescriptor* dev = IommuDomainStore.GetDevicePtr(id);
                 if (dev == null || dev->Active == 0)
@@ -221,7 +236,7 @@ namespace Basalt.Kernel.Tasks
             CpuNative.VolatileWriteU64(resultPtr + 10, rootServiceEp);
             CpuNative.VolatileWriteU64(resultPtr + 11, 2UL);
 
-            ThreadControlBlock* rootThread = ThreadManager.CreateThread(rootTask, rootEntry, BootInfoVirtAddr, ResultVirtAddr);
+            ThreadControlBlock* rootThread = ThreadManager.CreateThread(rootTask, rootEntry, BootInfoVirtAddr, resultVirtAddr);
             if (rootThread == null)
             {
                 TaskManager.DestroyTask(rootTask);

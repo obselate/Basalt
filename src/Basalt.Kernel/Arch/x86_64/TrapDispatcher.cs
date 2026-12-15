@@ -84,10 +84,9 @@ namespace Basalt.Kernel.Arch.X86_64
             }
 
             if (frame->Vector >= IommuDomainStore.VectorDeviceIrqBase &&
-                frame->Vector < (ulong)(IommuDomainStore.VectorDeviceIrqBase + IommuDomainStore.MaxIrqEvents))
+                frame->Vector < (ulong)(IommuDomainStore.VectorDeviceIrqBase + IommuDomainStore.DeviceIrqVectorCount))
             {
-                uint irqEventId = (uint)(frame->Vector - IommuDomainStore.VectorDeviceIrqBase) + 1u;
-                IommuDomainStore.SignalIrqEventFromIsr(irqEventId, CpuNative.Rdtsc());
+                IommuDomainStore.SignalDeviceVectorFromIsr((byte)frame->Vector, CpuNative.Rdtsc());
                 LocalApic.SendEoi();
                 if ((frame->Cs & 3UL) == 3UL && Scheduler.OnRescheduleInterruptInRing3())
                 {

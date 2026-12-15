@@ -9,6 +9,9 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Base virtual address of the kernel higher-half direct physical map.</summary>
         internal const ulong HigherHalfBase = 0xFFFF_8000_0000_0000UL;
 
+        /// <summary>Expected PE32+ COFF machine identifier for x86_64 executables (IMAGE_FILE_MACHINE_AMD64).</summary>
+        internal const ushort ExpectedPeMachine = 0x8664;
+
         /// <summary>Exclusive end of the permanently unmapped Ring-3 null-dereference guard region (64 KiB).</summary>
         internal const ulong NullGuardEnd = 0x0000_0000_0001_0000UL;
 
@@ -831,6 +834,118 @@ namespace Basalt.Kernel.Arch.X86_64
             return true;
         }
 
+        /// <summary>Maps a 2 MiB-aligned physical framebuffer or prefetchable MMIO huge page into Ring 3 with PAT PA4 Write-Combining and NX.</summary>
+        /// <param name="taskPml4Phys">Physical address of the target task PML4.</param>
+        /// <param name="userVirt">2 MiB-aligned Ring-3 virtual address inside PML4[0..255] above the 64 KiB null guard.</param>
+        /// <param name="mmioPhys">2 MiB-aligned physical address of the prefetchable MMIO BAR region.</param>
+        /// <param name="writable">True to grant write permission, or false for read-only write-combining access.</param>
+        /// <param name="flushLocalTlb">True to invalidate the local CPU TLB entry when replacing an existing present mapping.</param>
+        /// <param name="mutationEpoch">Optional per-task epoch pointer bumped when an existing present PDE changes.</param>
+        /// <param name="userTableFrameCount">Optional per-task counter tracking allocated intermediate user page-table frames.</param>
+        /// <returns>True if the 2 MiB write-combining huge page was mapped successfully.</returns>
+        internal static bool MapUserWc2M(
+            ulong taskPml4Phys,
+            ulong userVirt,
+            ulong mmioPhys,
+            bool writable,
+            bool flushLocalTlb = true,
+            ulong* mutationEpoch = null,
+            uint* userTableFrameCount = null)
+        {
+            if ((userVirt & (Page2M - 1UL)) != 0UL || (mmioPhys & (Page2M - 1UL)) != 0UL)
+            {
+                return false;
+            }
+            if (userVirt < Page2M || userVirt >= UserVirtMax || userVirt + Page2M > UserVirtMax)
+            {
+                return false;
+            }
+
+            int pml4Idx = (int)((userVirt >> 39) & 0x1FFUL);
+            int pdptIdx = (int)((userVirt >> 30) & 0x1FFUL);
+            int pdIdx = (int)((userVirt >> 21) & 0x1FFUL);
+
+            ulong pdptPhys = GetOrCreateTablePhys(taskPml4Phys, pml4Idx, PteUser, isKernelTable: false, userTableFrameCount);
+            if (pdptPhys == 0)
+            {
+                return false;
+            }
+            ulong pdPhys = GetOrCreateTablePhys(pdptPhys, pdptIdx, PteUser, isKernelTable: false, userTableFrameCount);
+            if (pdPhys == 0)
+            {
+                return false;
+            }
+
+            ulong* pd = TableVirt(pdPhys);
+            ulong oldPde = pd[pdIdx];
+            if ((oldPde & PtePresent) != 0UL && (oldPde & PtePs) == 0UL)
+            {
+                return false;
+            }
+
+            ulong flags = PtePresent | PteUser | (writable ? PteWrite : 0UL) | PtePs | PtePat2M | PteNx;
+            ulong newPde = (mmioPhys & ~0x1F_FFFFUL) | flags;
+            pd[pdIdx] = newPde;
+            if ((oldPde & PtePresent) != 0UL)
+            {
+                if (oldPde != newPde)
+                {
+                    BumpMutationEpoch(mutationEpoch);
+                }
+                if (flushLocalTlb && KernelPlatform.IsActiveCr3(taskPml4Phys))
+                {
+                    KernelPlatform.InvalidatePage(userVirt);
+                }
+            }
+            return true;
+        }
+
+        /// <summary>Unmaps a 2 MiB huge Ring-3 virtual mapping from a task address space when present.</summary>
+        /// <param name="taskPml4Phys">Physical address of the target task PML4.</param>
+        /// <param name="userVirt">2 MiB-aligned Ring-3 virtual address to clear.</param>
+        /// <param name="flushLocalTlb">True to invoke local INVLPG when active in CR3.</param>
+        /// <param name="mutationEpoch">Optional per-task epoch pointer bumped when a present 2 MiB PDE is cleared.</param>
+        /// <returns>True if a present 2 MiB user PDE was cleared.</returns>
+        internal static bool UnmapUser2M(
+            ulong taskPml4Phys,
+            ulong userVirt,
+            bool flushLocalTlb = true,
+            ulong* mutationEpoch = null)
+        {
+            if ((userVirt & (Page2M - 1UL)) != 0UL || userVirt < Page2M || userVirt >= UserVirtMax)
+            {
+                return false;
+            }
+
+            int pml4Idx = (int)((userVirt >> 39) & 0x1FFUL);
+            int pdptIdx = (int)((userVirt >> 30) & 0x1FFUL);
+            int pdIdx = (int)((userVirt >> 21) & 0x1FFUL);
+
+            ulong* pml4 = TableVirt(taskPml4Phys);
+            if ((pml4[pml4Idx] & PtePresent) == 0UL)
+            {
+                return false;
+            }
+            ulong* pdpt = TableVirt(pml4[pml4Idx] & AddrMask);
+            if ((pdpt[pdptIdx] & PtePresent) == 0UL || (pdpt[pdptIdx] & PtePs) != 0UL)
+            {
+                return false;
+            }
+            ulong* pd = TableVirt(pdpt[pdptIdx] & AddrMask);
+            if ((pd[pdIdx] & (PtePresent | PtePs)) != (PtePresent | PtePs))
+            {
+                return false;
+            }
+
+            pd[pdIdx] = 0UL;
+            BumpMutationEpoch(mutationEpoch);
+            if (flushLocalTlb && KernelPlatform.IsActiveCr3(taskPml4Phys))
+            {
+                KernelPlatform.InvalidatePage(userVirt);
+            }
+            return true;
+        }
+
         /// <summary>Unmaps a 4 KiB Ring-3 virtual page from a task address space, prunes empty tables above the frame threshold, and optionally invalidates its local TLB entry.</summary>
         /// <param name="taskPml4Phys">Physical address of the target task PML4.</param>
         /// <param name="userVirt">4 KiB-aligned Ring-3 virtual address to clear.</param>
@@ -1004,11 +1119,18 @@ namespace Basalt.Kernel.Arch.X86_64
                 return false;
             }
             ulong* pd = TableVirt(pdpt[pdptIdx] & AddrMask);
-            if ((pd[pdIdx] & (PtePresent | PteUser)) != (PtePresent | PteUser) || (pd[pdIdx] & PtePs) != 0)
+            ulong pde = pd[pdIdx];
+            if ((pde & (PtePresent | PteUser)) != (PtePresent | PteUser))
             {
                 return false;
             }
-            ulong* pt = TableVirt(pd[pdIdx] & AddrMask);
+            if ((pde & PtePs) != 0UL)
+            {
+                ulong physPage = (pde & ~0x1F_FFFFUL) + (userVirt & 0x1F_F000UL);
+                pteValue = (physPage & AddrMask) | (pde & (PtePresent | PteWrite | PteUser | PtePwt | PtePcd | PteNx));
+                return true;
+            }
+            ulong* pt = TableVirt(pde & AddrMask);
             ulong leaf = pt[ptIdx];
             if ((leaf & (PtePresent | PteUser)) != (PtePresent | PteUser))
             {

@@ -19,15 +19,7 @@ namespace Basalt.Kernel.Uefi
         internal nuint ByteLength;
     }
 
-    /// <summary>Static descriptor table holding up to 48 dynamically discovered <see cref="StagedBootImage"/> entries.</summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct StagedBootImageTable
-    {
-        /// <summary>Raw byte backing store sized for 48 staged boot image descriptors.</summary>
-        internal fixed byte Bytes[48 * 24];
-    }
-
-    /// <summary>Dynamically enumerates and stages Ring-3 G# SIPs and foreign guests from \EFI\BASALT\ prior to ExitBootServices.</summary>
+    /// <summary>Dynamically enumerates and stages Ring-3 G# SIPs and foreign guests from \EFI\BASALT\ into EfiLoaderData pages prior to ExitBootServices.</summary>
     internal static unsafe class UefiSipImageReader
     {
         /// <summary>UEFI file open mode flag for read-only access.</summary>
@@ -45,27 +37,68 @@ namespace Basalt.Kernel.Uefi
         /// <summary>UEFI status code indicating the caller-supplied directory entry buffer was too small.</summary>
         private const ulong EfiBufferTooSmall = 0x8000000000000005UL;
 
-        /// <summary>Maximum number of binaries dynamically staged from \EFI\BASALT\.</summary>
-        internal const uint MaxStagedImages = 48u;
-
         /// <summary>Maximum byte size supported per staged binary (32 MiB).</summary>
         internal const nuint MaxSipBytes = 32u * 1024u * 1024u;
 
-        /// <summary>Static descriptor array for all dynamically staged boot binaries.</summary>
-        private static StagedBootImageTable _images;
+        /// <summary>Physical address of the dynamically allocated <see cref="StagedBootImage"/> descriptor array.</summary>
+        private static ulong _tablePhys;
 
-        /// <summary>Count of binaries currently staged in <see cref="_images"/>.</summary>
+        /// <summary>Number of 4 KiB pages backing <see cref="_tablePhys"/>.</summary>
+        private static ulong _tablePages;
+
+        /// <summary>Current descriptor capacity of <see cref="_tablePhys"/>.</summary>
+        private static uint _tableCapacity;
+
+        /// <summary>Count of binaries currently staged in the dynamic descriptor table.</summary>
         internal static uint StagedCount;
 
         /// <summary>Returns a pointer to the descriptor slot at zero-based <paramref name="index"/>.</summary>
         /// <param name="index">Zero-based staged image index.</param>
-        /// <returns>Pointer to the <see cref="StagedBootImage"/> record.</returns>
+        /// <returns>Pointer to the <see cref="StagedBootImage"/> record, or null if unallocated.</returns>
         private static StagedBootImage* GetSlot(uint index)
         {
-            fixed (StagedBootImageTable* tbl = &_images)
+            if (_tablePhys == 0UL || index >= _tableCapacity)
             {
-                return ((StagedBootImage*)tbl->Bytes) + index;
+                return null;
             }
+            return ((StagedBootImage*)ResolveDataPtr(_tablePhys)) + index;
+        }
+
+        /// <summary>Ensures the dynamic descriptor table has space for at least one additional <see cref="StagedBootImage"/> entry.</summary>
+        /// <param name="bootServices">Active UEFI Boot Services dispatch table.</param>
+        /// <returns>True when capacity is available.</returns>
+        private static bool EnsureTableCapacity(EfiBootServices* bootServices)
+        {
+            if (StagedCount < _tableCapacity && _tablePhys != 0UL)
+            {
+                return true;
+            }
+            ulong newPages = _tablePages == 0UL ? 1UL : (_tablePages * 2UL);
+            ulong newPhys = 0x0000_0000_FFFF_F000UL;
+            if (bootServices->AllocatePages(AllocateMaxAddress, EfiLoaderData, (nuint)newPages, &newPhys) != 0 || newPhys == 0UL)
+            {
+                return false;
+            }
+            ulong totalBytes = newPages * PhysicalAllocator.Page4K;
+            byte* dstBytes = (byte*)newPhys;
+            for (ulong i = 0; i < totalBytes; i++)
+            {
+                dstBytes[i] = 0;
+            }
+            if (_tablePhys != 0UL)
+            {
+                StagedBootImage* oldSlots = (StagedBootImage*)_tablePhys;
+                StagedBootImage* newSlots = (StagedBootImage*)newPhys;
+                for (uint i = 0; i < StagedCount; i++)
+                {
+                    newSlots[i] = oldSlots[i];
+                }
+                bootServices->FreePages(_tablePhys, (nuint)_tablePages);
+            }
+            _tablePhys = newPhys;
+            _tablePages = newPages;
+            _tableCapacity = (uint)(totalBytes / (ulong)sizeof(StagedBootImage));
+            return StagedCount < _tableCapacity;
         }
 
         /// <summary>Converts a staged physical base address into an accessible pointer before or after higher-half activation.</summary>
@@ -140,6 +173,9 @@ namespace Basalt.Kernel.Uefi
         internal static void StageFromBootVolume(void* imageHandle, EfiSystemTable* systemTable)
         {
             StagedCount = 0;
+            _tablePhys = 0UL;
+            _tablePages = 0UL;
+            _tableCapacity = 0u;
             if (imageHandle == null || systemTable == null || systemTable->BootServices == null)
             {
                 return;
@@ -186,7 +222,7 @@ namespace Basalt.Kernel.Uefi
 
             basaltDir->SetPosition(basaltDir, 0);
             byte* infoBuf = stackalloc byte[1024];
-            while (StagedCount < MaxStagedImages)
+            while (EnsureTableCapacity(systemTable->BootServices))
             {
                 nuint infoSize = 1024;
                 ulong readSt = basaltDir->Read(basaltDir, &infoSize, infoBuf);
@@ -232,6 +268,7 @@ namespace Basalt.Kernel.Uefi
                 nuint bytesRead = ReadFileIntoBuffer(basaltDir, fileName, (byte*)allocPhys, (nuint)fileSize);
                 if (bytesRead != (nuint)fileSize)
                 {
+                    systemTable->BootServices->FreePages(allocPhys, (nuint)pages);
                     continue;
                 }
 
@@ -253,19 +290,31 @@ namespace Basalt.Kernel.Uefi
             for (uint i = 0; i < StagedCount; i++)
             {
                 StagedBootImage* slot = GetSlot(i);
-                if (slot->PhysicalAddress != 0UL && slot->ByteLength > 0)
+                if (slot != null && slot->PhysicalAddress != 0UL && slot->ByteLength > 0)
                 {
                     ulong startPhys = slot->PhysicalAddress & ~(PhysicalAllocator.Page4K - 1UL);
                     ulong pageCount = ((ulong)slot->ByteLength + PhysicalAllocator.Page4K - 1UL) >> 12;
                     ulong endPhys = startPhys + (pageCount * PhysicalAllocator.Page4K);
                     PhysicalAllocator.MarkRangeFree(startPhys, endPhys);
                 }
-                *slot = default;
+                if (slot != null)
+                {
+                    *slot = default;
+                }
             }
             StagedCount = 0;
+            if (_tablePhys != 0UL && _tablePages > 0UL)
+            {
+                ulong tblStart = _tablePhys & ~(PhysicalAllocator.Page4K - 1UL);
+                ulong tblEnd = tblStart + (_tablePages * PhysicalAllocator.Page4K);
+                PhysicalAllocator.MarkRangeFree(tblStart, tblEnd);
+            }
+            _tablePhys = 0UL;
+            _tablePages = 0UL;
+            _tableCapacity = 0u;
         }
 
-        /// <summary>Sorts <see cref="_images"/> in ascending order of <see cref="StagedBootImage.NameTag"/> for deterministic boot handoff ordering.</summary>
+        /// <summary>Sorts the dynamic staged-image descriptor table in ascending order of <see cref="StagedBootImage.NameTag"/> for deterministic boot handoff ordering.</summary>
         private static void SortStagedImagesByTag()
         {
             for (uint i = 1; i < StagedCount; i++)

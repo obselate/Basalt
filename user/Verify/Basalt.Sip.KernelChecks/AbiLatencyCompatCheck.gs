@@ -682,6 +682,22 @@ public shared class AbiLatencyCompatCheck {
         SipAbi.WriteU64(AbiV1ResBase + 0x70UL, msixVectors)
         SipAbi.MemoryFence()
 
+        var targetImgVmo = abiV1ImgVmo
+        var targetImgBytes = abiV1ImgBytes
+        if CheckPayloadBindings.CpuSupportsX86V3() == 0UL {
+            var curClientVmo uint64 = 0UL
+            var curClientBytes uint64 = 0UL
+            if ChildPeLauncher.FindBootImage(
+                bootInfoVaddr,
+                ChildPeLauncher.ImageTagAbiClient,
+                out curClientVmo,
+                out curClientBytes
+            ) {
+                targetImgVmo = curClientVmo
+                targetImgBytes = curClientBytes
+            }
+        }
+
         var tCount uint64 = 0UL
         var childTask uint64 = 0UL
         var childTh uint64 = 0UL
@@ -690,8 +706,8 @@ public shared class AbiLatencyCompatCheck {
         var tok uint64 = 0UL
         var wIdx uint64 = 0UL
         if !ChildPeLauncher.LaunchPeChild(
-            abiV1ImgVmo,
-            abiV1ImgBytes,
+            targetImgVmo,
+            targetImgBytes,
             SipAbi.TaskFlagPicoProcess,
             0UL,
             0xAB100001UL,
@@ -760,14 +776,18 @@ public shared class AbiLatencyCompatCheck {
         return true
     }
 
-    /// Verifies live Ring-3 faulted tombstone retention across 63 tasks, -5 OutOfMemory exhaustion, and slot reuse after CapRevoke.
+    /// Verifies live Ring-3 faulted tombstone retention across dynamic task table exhaustion, -5 OutOfMemory, and slot reuse after CapRevoke.
     /// @param faultEp Supervisor fault endpoint handle.
     /// @param faultRingBase Mapped fault ring VMO virtual base address.
-    /// @param scratchVaddr Mapped 4 KiB read-write scratch buffer storing retained task handles.
+    /// @param scratchVaddr Unused legacy scratch address parameter retained for signature compatibility.
     /// @returns True when retention, exhaustion, and slot reuse all matched the V1 contract.
     private func VerifyTombstoneRetentionAndSlotReuse(faultEp uint64, faultRingBase uint64, scratchVaddr uint64) bool {
+        let _ = scratchVaddr
         var codeVmo uint64 = 0UL
+        var listVmo uint64 = 0UL
         var mapped uint64 = 0UL
+        let listBase = TombstoneScratchBase + 0x10000UL
+        let listBytes = 65536UL
         if SipAbi.VmoCreate(4096UL, out codeVmo) != 0L || SipAbi.VmoMap(
             0UL,
             codeVmo,
@@ -776,8 +796,22 @@ public shared class AbiLatencyCompatCheck {
             4096UL,
             SipAbi.ProtReadWrite,
             out mapped
+        ) != 0L ||
+            SipAbi.VmoCreate(listBytes, out listVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            listVmo,
+            listBase,
+            0UL,
+            listBytes,
+            SipAbi.ProtReadWrite,
+            out mapped
         ) != 0L {
+            if listVmo != 0UL {
+                let _ = SipAbi.VmoUnmap(0UL, listVmo, listBase, 0UL, listBytes)
+                let _ = SipAbi.CapRevoke(listVmo, 1UL)
+            }
             if codeVmo != 0UL {
+                let _ = SipAbi.VmoUnmap(0UL, codeVmo, TombstoneScratchBase, 0UL, 4096UL)
                 let _ = SipAbi.CapRevoke(codeVmo, 1UL)
             }
             return false
@@ -789,26 +823,34 @@ public shared class AbiLatencyCompatCheck {
 
         var rxGrant uint64 = 0UL
         if SipAbi.VmoGrant(codeVmo, SipAbi.RightsRead | SipAbi.RightsExecute | SipAbi.RightsMap, out rxGrant) != 0L {
+            let _ = SipAbi.VmoUnmap(0UL, listVmo, listBase, 0UL, listBytes)
+            let _ = SipAbi.CapRevoke(listVmo, 1UL)
             let _ = SipAbi.CapRevoke(codeVmo, 1UL)
             return false
         }
 
         var ok = true
+        var hitOom = false
         var heldCount uint64 = 0UL
-        while heldCount < 63UL {
+        while heldCount < 8192UL {
             let tag = 0x5200UL + heldCount
             var childTask uint64 = 0UL
             var ign uint64 = 0UL
             var childTh uint64 = 0UL
             var wIdx uint64 = 0UL
-            if SipAbi.TaskCreateWithBootstrap(
+            let createSt = SipAbi.TaskCreateWithBootstrap(
                 SipAbi.TaskFlagFaultTag,
                 faultEp,
                 0UL,
                 tag,
                 out childTask,
                 out ign
-            ) != 0L {
+            )
+            if createSt == -5L {
+                hitOom = true
+                break
+            }
+            if createSt != 0L {
                 ok = false
                 break
             }
@@ -851,7 +893,7 @@ public shared class AbiLatencyCompatCheck {
                 SipAbi.ProtRead,
                 out mapped
             )
-            SipAbi.WriteU64(scratchVaddr + (heldCount * 8UL), childTask)
+            SipAbi.WriteU64(listBase + (heldCount * 8UL), childTask)
             heldCount = heldCount + 1UL
             if thCloseSt != 0L || !drained || fTask != tag || fKind != 6UL || fTok != 0UL || deadMapSt != -2L {
                 ok = false
@@ -859,27 +901,13 @@ public shared class AbiLatencyCompatCheck {
             }
         }
 
-        if ok {
-            var overTask uint64 = 0UL
-            var overIgn uint64 = 0UL
-            if SipAbi.TaskCreateWithBootstrap(
-                SipAbi.TaskFlagFaultTag,
-                faultEp,
-                0UL,
-                0x5299UL,
-                out overTask,
-                out overIgn
-            ) != -5L {
-                if overTask != 0UL {
-                    let _ = SipAbi.CapRevoke(overTask, 0UL)
-                }
-                ok = false
-            }
+        if ok && (!hitOom || heldCount < 63UL) {
+            ok = false
         }
 
         var idx uint64 = 0UL
         while idx < heldCount {
-            let held = SipAbi.ReadU64(scratchVaddr + (idx * 8UL))
+            let held = SipAbi.ReadU64(listBase + (idx * 8UL))
             if SipAbi.CapRevoke(held, 0UL) != 0L || SipAbi.CapRevoke(held, 0UL) != -2L {
                 ok = false
             }
@@ -941,6 +969,8 @@ public shared class AbiLatencyCompatCheck {
             }
         }
 
+        let _ = SipAbi.VmoUnmap(0UL, listVmo, listBase, 0UL, listBytes)
+        let _ = SipAbi.CapRevoke(listVmo, 1UL)
         let _ = SipAbi.CapRevoke(rxGrant, 0UL)
         let _ = SipAbi.CapRevoke(codeVmo, 1UL)
         return ok

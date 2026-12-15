@@ -9,31 +9,28 @@ namespace Basalt.Kernel.Io
     /// <summary>Implements IOMMU Second-Level Page Table allocation, mapping, RMRR seeding, permanent hardware frame tracking, and frame quarantine.</summary>
     internal static unsafe partial class IommuDomainStore
     {
-        /// <summary>Maximum permanent boot IOMMU hardware table 4 KiB frames tracked for KernelAudit.</summary>
-        internal const int MaxPermanentHwFrames = 8192;
+        /// <summary>Dynamic boot-proportional capacity of permanent boot IOMMU hardware table 4 KiB frames tracked for KernelAudit.</summary>
+        internal static int MaxPermanentHwFrames;
 
         /// <summary>Maximum 4 KiB pages permitted per DMAR RMRR region when constructing 1-to-1 SLPT mappings (256 MiB).</summary>
         private const ulong MaxRmrrPagesPerRegion = 65536UL;
 
-        /// <summary>Count of permanent boot IOMMU 4 KiB hardware frames recorded in <see cref="_permanentFrames"/>.</summary>
+        /// <summary>Count of permanent boot IOMMU 4 KiB hardware frames recorded in the dynamic permanent frame list.</summary>
         internal static uint PermanentHwFrameCount;
 
-        /// <summary>Count of unconfirmed 4 KiB frames quarantined in <see cref="_quarantinedBitmap"/> after invalidation timeouts.</summary>
+        /// <summary>Count of unconfirmed 4 KiB frames quarantined in <see cref="PhysicalAllocator.QuarantinedBitmapPhys"/> after invalidation timeouts.</summary>
         internal static ulong QuarantinedHwFrameCount;
 
         /// <summary>Exact total count of 4 KiB frames currently allocated to permanent IOMMU tables, quarantined frames, and active SLPTs.</summary>
         internal static ulong AllocatedFrameCount;
 
-        /// <summary>Static list of permanent boot IOMMU hardware table frames for 1-to-1 KernelAudit uniqueness verification.</summary>
-        private static PermanentIommuFrameStorage _permanentFrames;
+        /// <summary>Physical base address of the permanently carved permanent IOMMU hardware frame address array.</summary>
+        private static ulong _permanentFramesPhys;
 
-        /// <summary>Full-RAM 2 MiB bitmap tracking every unconfirmed 4 KiB physical frame quarantined after hardware IOMMU timeout.</summary>
-        private static FrameBitmap2MiB _quarantinedBitmap;
-
-        /// <summary>Lowest dirty word index set in <see cref="_quarantinedBitmap"/> when <see cref="QuarantinedHwFrameCount"/> is non-zero.</summary>
+        /// <summary>Lowest dirty word index set in the quarantine bitmap when <see cref="QuarantinedHwFrameCount"/> is non-zero.</summary>
         private static int _quarantinedMinWord;
 
-        /// <summary>Highest dirty word index set in <see cref="_quarantinedBitmap"/> when <see cref="QuarantinedHwFrameCount"/> is non-zero.</summary>
+        /// <summary>Highest dirty word index set in the quarantine bitmap when <see cref="QuarantinedHwFrameCount"/> is non-zero.</summary>
         private static int _quarantinedMaxWord;
 
         /// <summary>Returns the physical address of permanent boot IOMMU hardware frame <paramref name="index"/>.</summary>
@@ -41,22 +38,24 @@ namespace Basalt.Kernel.Io
         /// <returns>4 KiB physical frame address, or 0 if out of range.</returns>
         internal static ulong GetPermanentHwFramePhys(uint index)
         {
-            if (index >= PermanentHwFrameCount)
+            if (index >= PermanentHwFrameCount || _permanentFramesPhys == 0UL)
             {
                 return 0;
             }
-            fixed (PermanentIommuFrameStorage* s = &_permanentFrames)
-            {
-                return s->Frames[index];
-            }
+            return ((ulong*)PhysicalAllocator.PhysToVirt(_permanentFramesPhys))[index];
         }
 
         /// <summary>Reports whether <paramref name="framePhys"/> is currently quarantined against allocator reuse.</summary>
         /// <param name="framePhys">4 KiB-aligned physical frame address.</param>
-        /// <returns>True when the frame bit is set in <see cref="_quarantinedBitmap"/>.</returns>
+        /// <returns>True when the frame bit is set in the dynamic quarantine bitmap.</returns>
         internal static bool IsFrameQuarantined(ulong framePhys)
         {
             if (framePhys == 0 || (framePhys & (PhysicalAllocator.Page4K - 1UL)) != 0 || QuarantinedHwFrameCount == 0)
+            {
+                return false;
+            }
+            ulong* qWords = PhysicalAllocator.GetQuarantinedBitmapWords();
+            if (qWords == null)
             {
                 return false;
             }
@@ -67,13 +66,10 @@ namespace Basalt.Kernel.Io
             }
             int wordIdx = (int)(frame >> 6);
             ulong bit = 1UL << (int)(frame & 63UL);
-            fixed (FrameBitmap2MiB* q = &_quarantinedBitmap)
-            {
-                return (q->Words[wordIdx] & bit) != 0UL;
-            }
+            return (qWords[wordIdx] & bit) != 0UL;
         }
 
-        /// <summary>Walks every quarantined 4 KiB physical frame in <see cref="_quarantinedBitmap"/> and marks it unique in <see cref="Audit.KernelAudit"/>.</summary>
+        /// <summary>Walks every quarantined 4 KiB physical frame in the dynamic quarantine bitmap and marks it unique in <see cref="Audit.KernelAudit"/>.</summary>
         /// <param name="seenWords">Audit uniqueness bitmap words.</param>
         /// <param name="freeWords">Physical allocator free bitmap words.</param>
         /// <param name="usedWords">Active word count in the bitmaps.</param>
@@ -85,24 +81,23 @@ namespace Basalt.Kernel.Io
             int usedWords,
             ref ulong violations)
         {
-            if (QuarantinedHwFrameCount == 0 || _quarantinedMinWord > _quarantinedMaxWord)
+            ulong* qWords = PhysicalAllocator.GetQuarantinedBitmapWords();
+            if (qWords == null || QuarantinedHwFrameCount == 0 || _quarantinedMinWord > _quarantinedMaxWord)
             {
                 return 0UL;
             }
+            int maxW = _quarantinedMaxWord < PhysicalAllocator.BitmapWordCount ? _quarantinedMaxWord : (PhysicalAllocator.BitmapWordCount - 1);
             ulong count = 0UL;
-            fixed (FrameBitmap2MiB* q = &_quarantinedBitmap)
+            for (int w = _quarantinedMinWord; w <= maxW; w++)
             {
-                for (int w = _quarantinedMinWord; w <= _quarantinedMaxWord; w++)
+                ulong word = qWords[w];
+                while (word != 0UL)
                 {
-                    ulong word = q->Words[w];
-                    while (word != 0UL)
-                    {
-                        int bit = KernelPlatform.TrailingZeroCount64(word);
-                        ulong phys = (((ulong)w << 6) + (ulong)bit) << 12;
-                        MarkSlptFrameUnique(phys, seenWords, freeWords, usedWords, ref violations);
-                        count++;
-                        word &= word - 1UL;
-                    }
+                    int bit = KernelPlatform.TrailingZeroCount64(word);
+                    ulong phys = (((ulong)w << 6) + (ulong)bit) << 12;
+                    MarkSlptFrameUnique(phys, seenWords, freeWords, usedWords, ref violations);
+                    count++;
+                    word &= word - 1UL;
                 }
             }
             return count;
@@ -115,12 +110,17 @@ namespace Basalt.Kernel.Io
             QuarantineFrameInternal(framePhys, alreadyCountedInAllocated: false);
         }
 
-        /// <summary>Records an unconfirmed 4 KiB physical frame in <see cref="_quarantinedBitmap"/> without returning it to <see cref="PhysicalAllocator"/>.</summary>
+        /// <summary>Records an unconfirmed 4 KiB physical frame in the dynamic quarantine bitmap without returning it to <see cref="PhysicalAllocator"/>.</summary>
         /// <param name="framePhys">4 KiB-aligned physical frame address.</param>
         /// <param name="alreadyCountedInAllocated">True when the frame is already accounted in <see cref="AllocatedFrameCount"/> (such as an SLPT frame).</param>
         private static void QuarantineFrameInternal(ulong framePhys, bool alreadyCountedInAllocated)
         {
             if (framePhys == 0 || (framePhys & (PhysicalAllocator.Page4K - 1UL)) != 0)
+            {
+                return;
+            }
+            ulong* qWords = PhysicalAllocator.GetQuarantinedBitmapWords();
+            if (qWords == null)
             {
                 return;
             }
@@ -131,14 +131,11 @@ namespace Basalt.Kernel.Io
             }
             int wordIdx = (int)(frame >> 6);
             ulong bit = 1UL << (int)(frame & 63UL);
-            fixed (FrameBitmap2MiB* q = &_quarantinedBitmap)
+            if ((qWords[wordIdx] & bit) != 0UL)
             {
-                if ((q->Words[wordIdx] & bit) != 0UL)
-                {
-                    return;
-                }
-                q->Words[wordIdx] |= bit;
+                return;
             }
+            qWords[wordIdx] |= bit;
             if (QuarantinedHwFrameCount == 0)
             {
                 _quarantinedMinWord = wordIdx;
@@ -163,25 +160,37 @@ namespace Basalt.Kernel.Io
         }
 
         /// <summary>Resets permanent hardware frame and quarantine ledgers during boot or host test initialization.</summary>
-        private static void ResetPageTableLedgers()
+        /// <param name="freePermanentFrames">True when resetting within the same <see cref="PhysicalAllocator.InitEpoch"/> so previously allocated permanent hardware frames are returned to the allocator.</param>
+        private static void ResetPageTableLedgers(bool freePermanentFrames)
         {
+            ulong* frames = _permanentFramesPhys != 0UL ? (ulong*)PhysicalAllocator.PhysToVirt(_permanentFramesPhys) : null;
+            if (freePermanentFrames && frames != null)
+            {
+                uint count = PermanentHwFrameCount <= (uint)MaxPermanentHwFrames ? PermanentHwFrameCount : (uint)MaxPermanentHwFrames;
+                for (uint i = 0; i < count; i++)
+                {
+                    if (frames[i] != 0UL)
+                    {
+                        PhysicalAllocator.FreeFrame4K(frames[i]);
+                    }
+                }
+            }
             PermanentHwFrameCount = 0;
             AllocatedFrameCount = 0;
-            fixed (PermanentIommuFrameStorage* p = &_permanentFrames)
+            if (frames != null)
             {
                 for (int i = 0; i < MaxPermanentHwFrames; i++)
                 {
-                    p->Frames[i] = 0;
+                    frames[i] = 0;
                 }
             }
-            if (QuarantinedHwFrameCount > 0)
+            ulong* qWords = PhysicalAllocator.GetQuarantinedBitmapWords();
+            if (qWords != null && QuarantinedHwFrameCount > 0 && PhysicalAllocator.BitmapWordCount > 0)
             {
-                fixed (FrameBitmap2MiB* q = &_quarantinedBitmap)
+                int maxW = _quarantinedMaxWord < PhysicalAllocator.BitmapWordCount ? _quarantinedMaxWord : (PhysicalAllocator.BitmapWordCount - 1);
+                for (int w = _quarantinedMinWord; w <= maxW; w++)
                 {
-                    for (int w = _quarantinedMinWord; w <= _quarantinedMaxWord; w++)
-                    {
-                        q->Words[w] = 0;
-                    }
+                    qWords[w] = 0;
                 }
             }
             QuarantinedHwFrameCount = 0;
@@ -193,14 +202,12 @@ namespace Basalt.Kernel.Io
         /// <param name="framePhys">4 KiB-aligned physical frame address allocated from <see cref="PhysicalAllocator"/>.</param>
         internal static void RegisterPermanentHardwareFrame(ulong framePhys)
         {
-            if (framePhys == 0 || PermanentHwFrameCount >= MaxPermanentHwFrames)
+            if (framePhys == 0 || _permanentFramesPhys == 0UL || PermanentHwFrameCount >= (uint)MaxPermanentHwFrames)
             {
                 return;
             }
-            fixed (PermanentIommuFrameStorage* p = &_permanentFrames)
-            {
-                p->Frames[PermanentHwFrameCount++] = framePhys;
-            }
+            ulong* frames = (ulong*)PhysicalAllocator.PhysToVirt(_permanentFramesPhys);
+            frames[PermanentHwFrameCount++] = framePhys;
             AllocatedFrameCount++;
         }
 
@@ -269,7 +276,7 @@ namespace Basalt.Kernel.Io
             return true;
         }
 
-        /// <summary>Maps one 4 KiB 1-to-1 VT-d RMRR or AMD-Vi IVMD leaf inside a permanent SLPT tree tracked in <see cref="_permanentFrames"/>.</summary>
+        /// <summary>Maps one 4 KiB 1-to-1 VT-d RMRR or AMD-Vi IVMD leaf inside a permanent SLPT tree tracked in the permanent frame list.</summary>
         /// <param name="rootPhys">Permanent SLPT root physical address.</param>
         /// <param name="backendKind">Hardware IOMMU backend kind determining page-table entry bit layout.</param>
         /// <param name="slptLevels">Number of SLPT levels (3, 4, or 5).</param>

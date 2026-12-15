@@ -1369,7 +1369,7 @@ namespace Basalt.ImageBuilder
             ilcArgs[idx++] = "--systemmodule:Basalt.ZeroCore";
             ilcArgs[idx++] = "--targetos:windows";
             ilcArgs[idx++] = "--targetarch:x64";
-            ilcArgs[idx++] = "--instruction-set:x86-64-v3";
+            ilcArgs[idx++] = "--instruction-set:base,-optimistic";
             ilcArgs[idx++] = "--directpinvoke:sip_abi";
             ilcArgs[idx++] = "--export-unmanaged-entrypoints";
             ilcArgs[idx++] = "--reflectiondata:none";

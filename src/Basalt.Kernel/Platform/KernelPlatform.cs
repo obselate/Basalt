@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using Basalt.Kernel.Arch;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Io;
 
@@ -63,13 +64,21 @@ namespace Basalt.Kernel.Platform
         }
 
         /// <summary>Issues a synchronous TLB invalidation across the local core and all remote cores in <paramref name="activeCpuMask"/>.</summary>
-        /// <param name="activeCpuMask">Bitmask of logical CPUs currently holding this task's CR3.</param>
+        /// <param name="activeCpuMask">Multi-word bitmask of logical CPUs currently holding this task's CR3.</param>
         /// <param name="vaddr">Virtual address invalidated when <paramref name="fullFlush"/> is false.</param>
         /// <param name="fullFlush">True to flush all non-global TLB entries for the target address space.</param>
-        internal static void ShootdownTlb(ulong activeCpuMask, ulong vaddr, bool fullFlush)
+        internal static void ShootdownTlb(CpuMask* activeCpuMask, ulong vaddr, bool fullFlush)
         {
             TlbShootdownCount++;
             TlbShootdown.Shootdown(activeCpuMask, vaddr, fullFlush);
+        }
+
+        /// <summary>Returns the number of online logical processors initialized by SMP bring-up (at least 1).</summary>
+        /// <returns>Online logical processor count.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static uint GetOnlineCpuCount()
+        {
+            return CpuLocal.OnlineCpuCount > 0u ? CpuLocal.OnlineCpuCount : 1u;
         }
 
         /// <summary>Saves current RFLAGS and disables maskable interrupts on this processor.</summary>

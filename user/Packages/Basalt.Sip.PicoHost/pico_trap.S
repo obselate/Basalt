@@ -125,6 +125,12 @@
 .extern PicoD3d12Fence_GetCompletedValue
 .extern PicoD3d12Fence_SetEventOnCompletion
 
+.section .data,"dw"
+.balign 4
+.Lpico_avx_state:
+    .byte 0
+
+.text
 .global PicoTrapEntryStub
 PicoTrapEntryStub:
     cmp qword ptr [rax], 0xB00C
@@ -132,6 +138,32 @@ PicoTrapEntryStub:
     mov r10, rsp
     and rsp, -32
     sub rsp, 576
+    mov qword ptr [rsp + 0x220], rax
+    mov qword ptr [rsp + 0x228], r10
+    cmp byte ptr [rip + .Lpico_avx_state], 0
+    jne .Lpico_avx_probed
+    push rbx
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    and ecx, 0x18000000
+    cmp ecx, 0x18000000
+    jne .Lpico_set_no_avx
+    xor ecx, ecx
+    xgetbv
+    and eax, 6
+    cmp eax, 6
+    jne .Lpico_set_no_avx
+    mov byte ptr [rip + .Lpico_avx_state], 2
+    jmp .Lpico_probe_done
+.Lpico_set_no_avx:
+    mov byte ptr [rip + .Lpico_avx_state], 1
+.Lpico_probe_done:
+    pop rbx
+    mov rax, qword ptr [rsp + 0x220]
+.Lpico_avx_probed:
+    cmp byte ptr [rip + .Lpico_avx_state], 2
+    jne .Lpico_save_xmm
     vmovdqa ymmword ptr [rsp + 0x20],  ymm0
     vmovdqa ymmword ptr [rsp + 0x40],  ymm1
     vmovdqa ymmword ptr [rsp + 0x60],  ymm2
@@ -148,8 +180,25 @@ PicoTrapEntryStub:
     vmovdqa ymmword ptr [rsp + 0x1C0], ymm13
     vmovdqa ymmword ptr [rsp + 0x1E0], ymm14
     vmovdqa ymmword ptr [rsp + 0x200], ymm15
-    mov qword ptr [rsp + 0x220], rax
-    mov qword ptr [rsp + 0x228], r10
+    jmp .Lpico_vec_saved
+.Lpico_save_xmm:
+    movdqa xmmword ptr [rsp + 0x20],  xmm0
+    movdqa xmmword ptr [rsp + 0x40],  xmm1
+    movdqa xmmword ptr [rsp + 0x60],  xmm2
+    movdqa xmmword ptr [rsp + 0x80],  xmm3
+    movdqa xmmword ptr [rsp + 0xA0],  xmm4
+    movdqa xmmword ptr [rsp + 0xC0],  xmm5
+    movdqa xmmword ptr [rsp + 0xE0],  xmm6
+    movdqa xmmword ptr [rsp + 0x100], xmm7
+    movdqa xmmword ptr [rsp + 0x120], xmm8
+    movdqa xmmword ptr [rsp + 0x140], xmm9
+    movdqa xmmword ptr [rsp + 0x160], xmm10
+    movdqa xmmword ptr [rsp + 0x180], xmm11
+    movdqa xmmword ptr [rsp + 0x1A0], xmm12
+    movdqa xmmword ptr [rsp + 0x1C0], xmm13
+    movdqa xmmword ptr [rsp + 0x1E0], xmm14
+    movdqa xmmword ptr [rsp + 0x200], xmm15
+.Lpico_vec_saved:
     xor edx, edx
     cmp qword ptr [rax], 0x1337
     jne .Lpico_skip_pushfq
@@ -158,12 +207,17 @@ PicoTrapEntryStub:
 .Lpico_skip_pushfq:
     mov qword ptr [rax + 0xD0], rdx
     mov rcx, rax
+    cmp byte ptr [rip + .Lpico_avx_state], 2
+    jne .Lpico_skip_vzero_call
     vzeroupper
+.Lpico_skip_vzero_call:
     call PicoTrapHandle
     mov rcx, qword ptr [rsp + 0x220]
     mov dword ptr [rcx + 0x98], 0
     test rax, rax
     jnz .Lpico_guest_terminated
+    cmp byte ptr [rip + .Lpico_avx_state], 2
+    jne .Lpico_restore_xmm
     vmovdqa ymm0,  ymmword ptr [rsp + 0x20]
     vmovdqa ymm1,  ymmword ptr [rsp + 0x40]
     vmovdqa ymm2,  ymmword ptr [rsp + 0x60]
@@ -180,6 +234,25 @@ PicoTrapEntryStub:
     vmovdqa ymm13, ymmword ptr [rsp + 0x1C0]
     vmovdqa ymm14, ymmword ptr [rsp + 0x1E0]
     vmovdqa ymm15, ymmword ptr [rsp + 0x200]
+    jmp .Lpico_vec_restored
+.Lpico_restore_xmm:
+    movdqa xmm0,  xmmword ptr [rsp + 0x20]
+    movdqa xmm1,  xmmword ptr [rsp + 0x40]
+    movdqa xmm2,  xmmword ptr [rsp + 0x60]
+    movdqa xmm3,  xmmword ptr [rsp + 0x80]
+    movdqa xmm4,  xmmword ptr [rsp + 0xA0]
+    movdqa xmm5,  xmmword ptr [rsp + 0xC0]
+    movdqa xmm6,  xmmword ptr [rsp + 0xE0]
+    movdqa xmm7,  xmmword ptr [rsp + 0x100]
+    movdqa xmm8,  xmmword ptr [rsp + 0x120]
+    movdqa xmm9,  xmmword ptr [rsp + 0x140]
+    movdqa xmm10, xmmword ptr [rsp + 0x160]
+    movdqa xmm11, xmmword ptr [rsp + 0x180]
+    movdqa xmm12, xmmword ptr [rsp + 0x1A0]
+    movdqa xmm13, xmmword ptr [rsp + 0x1C0]
+    movdqa xmm14, xmmword ptr [rsp + 0x1E0]
+    movdqa xmm15, xmmword ptr [rsp + 0x200]
+.Lpico_vec_restored:
     test dword ptr [rcx + 0x88], 0x400
     jz .Lpico_df_clear
     std
@@ -215,7 +288,10 @@ PicoTrapEntryStub:
     jmp qword ptr [rcx + 0x78]
 
 .Lpico_guest_terminated:
+    cmp byte ptr [rip + .Lpico_avx_state], 2
+    jne .Lpico_skip_vzero_term
     vzeroupper
+.Lpico_skip_vzero_term:
     mov rax, qword ptr [rcx + 0xA8]
     wrfsbase rax
     mov rax, qword ptr [rcx + 0xB0]

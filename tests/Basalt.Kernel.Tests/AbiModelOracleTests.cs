@@ -921,9 +921,10 @@ namespace Basalt.Kernel.Tests
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 4UL, ringVmo, 16UL, 0UL, 0UL, 0UL, 0UL, 20UL, out ulong in1A, out ulong in1B) == KernelStatus.Ok, "Create in1 channel failed");
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 4UL, ringVmo, 16UL, 0UL, 0UL, 0UL, 0UL, 20UL, out ulong in2A, out ulong in2B) == KernelStatus.Ok, "Create in2 channel failed");
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 6UL, outA, midB, 0UL, 0UL, 0UL, 0UL, 21UL, out ulong midSlotTok, out _) == KernelStatus.Ok, "Move midB into outB failed");
+            CapabilitySlot* midSlotPtr = TaskManager.TryGetHandleSlotLocked(sup, (uint)midSlotTok);
             ulong guessedInFlight = HandleCodec.Pack(
-                (((CapabilitySlot*)sup->HandleSlots) + (uint)midSlotTok)->Generation,
-                (((CapabilitySlot*)sup->HandleSlots) + (uint)midSlotTok)->Rights,
+                midSlotPtr->Generation,
+                midSlotPtr->Rights,
                 ObjectKind.Channel,
                 (uint)midSlotTok);
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 5UL, guessedInFlight, 0UL, 0UL, 0UL, 0UL, 0UL, 21UL, out _, out _) == KernelStatus.InvalidHandle, "R5 undelivered InFlightInbox handle must reject premature RingSignal");
@@ -1107,9 +1108,6 @@ namespace Basalt.Kernel.Tests
             uint devId = RegisterSyntheticNvmeDevice(0x0030, 0x000B_0000UL);
             Assert(devId != 0u, "Model checker RegisterSyntheticNvmeDevice failed");
 
-            fixed (TaskTableStorage* pinnedTasks = &TaskManager.Tasks)
-            {
-            Assert(pinnedTasks != null, "Task table pin failed");
             TaskControlBlock* rootA = TaskManager.CreateHostTask(TaskFlags.None);
             TaskControlBlock* rootB = TaskManager.CreateHostTask(TaskFlags.None);
             Assert(rootA != null && rootB != null, "Model checker CreateHostTask failed");
@@ -1528,7 +1526,6 @@ namespace Basalt.Kernel.Tests
             }
             TaskManager.DestroyHostTask(rootB);
             TaskManager.DestroyHostTask(rootA);
-            }
 
             AuditReport finalAudit = KernelAudit.VerifyAll();
             Assert(finalAudit.Passed && finalAudit.IommuFrames == 0UL, $"Model checker final audit failed: delta={finalAudit.FrameAccountingDelta} handles={finalAudit.HandleIntegrityViolations} iommu={finalAudit.IommuFrames}");

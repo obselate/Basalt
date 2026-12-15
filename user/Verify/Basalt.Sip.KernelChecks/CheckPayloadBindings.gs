@@ -98,4 +98,9 @@ public shared class CheckPayloadBindings {
     /// @returns Exclusive ending address of the IOMMU check payload.
     @DllImport("sip_abi", EntryPoint = "ChkGetIommuAccessCodeEnd")
     public func GetIommuAccessCodeEnd() uint64;
+
+    /// Reports whether the active x86_64 processor advertises the x86-64-v3 feature set required by historical ABIV1.EXE.
+    /// @returns 1 when x86-64-v3 instructions are supported, or 0 on baseline x86-64-v1/v2 processors.
+    @DllImport("sip_abi", EntryPoint = "ChkCpuSupportsX86V3")
+    public func CpuSupportsX86V3() uint64;
 }

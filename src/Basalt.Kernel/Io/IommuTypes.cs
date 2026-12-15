@@ -62,10 +62,19 @@ namespace Basalt.Kernel.Io
         /// <summary>Non-zero when ACPI DMAR defines one or more RMRR regions for this endpoint.</summary>
         internal byte HasRmrr;
 
+        /// <summary>Non-zero when this endpoint's AMD-Vi DTE currently links <see cref="AmdIntTabPhys"/>.</summary>
+        internal byte AmdIntTabLinked;
+
+        /// <summary>Explicit alignment padding.</summary>
+        internal byte PadAmd0;
+
+        /// <summary>Explicit alignment padding.</summary>
+        internal ushort PadAmd1;
+
         /// <summary>Number of MSI-X table entries supported by this endpoint (1..2048).</summary>
         internal ushort MsixTableCount;
 
-        /// <summary>Non-zero IOMMU hardware domain identifier (1..64, avoiding reserved domain 0 under VT-d CM=1).</summary>
+        /// <summary>Non-zero IOMMU hardware domain identifier (1..MaxDevices, avoiding reserved domain 0 under VT-d CM=1).</summary>
         internal ushort DomainId;
 
         /// <summary>Cached 16-bit PCI Command register value avoiding redundant ECAM reads.</summary>
@@ -116,6 +125,9 @@ namespace Basalt.Kernel.Io
         /// <summary>Permanent 4 KiB-aligned SLPT root preserving 1-to-1 RMRR translations when zero user VMOs are bound, or 0.</summary>
         internal ulong RmrrSlptRootPhys;
 
+        /// <summary>Lazily allocated permanent 4 KiB physical frame hosting this endpoint's AMD-Vi per-device Interrupt Remapping Table, or 0.</summary>
+        internal ulong AmdIntTabPhys;
+
         /// <summary>Physical base addresses of PCI Memory BARs 0..5.</summary>
         internal fixed ulong BarBasePhys[6];
 
@@ -125,7 +137,7 @@ namespace Basalt.Kernel.Io
         /// <summary>Ring-3 virtual base addresses currently mapped for BARs 0..5 inside <see cref="OwnerTaskId"/>, or 0 if unmapped.</summary>
         internal fixed ulong BarMappedVirt[6];
 
-        /// <summary>Actual Ring-3 mapped aperture byte lengths for BARs 0..5 (clamped to 256 MiB for large ReBAR VRAM windows).</summary>
+        /// <summary>Actual Ring-3 mapped aperture byte lengths for BARs 0..5.</summary>
         internal fixed ulong BarMappedBytes[6];
     }
 
@@ -136,7 +148,7 @@ namespace Basalt.Kernel.Io
         /// <summary>Non-zero while this DMA binding is live in the device SLPT.</summary>
         internal uint Active;
 
-        /// <summary>One-based device descriptor identifier (1..64).</summary>
+        /// <summary>One-based device descriptor identifier (1..MaxDevices).</summary>
         internal uint DeviceId;
 
         /// <summary>Zero-based VMO descriptor identifier bound for DMA.</summary>
@@ -174,7 +186,7 @@ namespace Basalt.Kernel.Io
         /// <summary>Non-zero while this IRQ event binding is active.</summary>
         internal uint Active;
 
-        /// <summary>One-based IRQ event object identifier (1..64).</summary>
+        /// <summary>One-based IRQ event object identifier (1..MaxIrqEvents).</summary>
         internal uint IrqEventId;
 
         /// <summary>One-based owning device descriptor identifier.</summary>
@@ -198,54 +210,25 @@ namespace Basalt.Kernel.Io
         /// <summary>Auto-reset pending interrupt flag consumed by WaitSetWait.</summary>
         internal uint SignalPending;
 
-        /// <summary>Explicit alignment padding.</summary>
-        internal uint Pad0;
+        /// <summary>One-based identifier of the next active <see cref="IrqEventEntry"/> multiplexed onto the same <see cref="CpuVector"/>, or 0 at tail.</summary>
+        internal uint NextVectorIrqId;
 
         /// <summary>Cumulative hardware interrupts delivered on this IRQ event.</summary>
         internal ulong InterruptCount;
 
-        /// <summary>Assigned CPU IDT interrupt vector in [0x40..0x7F].</summary>
+        /// <summary>Last MSI-X entry physical address programmed for this IRTE slot whose upper words (+4, +8) are known zero.</summary>
+        internal ulong LastMsixEntryPhys;
+
+        /// <summary>Assigned CPU IDT interrupt vector in [0x40..0xDF].</summary>
         internal byte CpuVector;
 
-        /// <summary>Explicit alignment padding.</summary>
-        internal byte Pad1;
+        /// <summary>Non-zero when the corresponding MSI-X table entry is currently unmasked in hardware.</summary>
+        internal byte MsixUnmasked;
 
         /// <summary>Explicit alignment padding.</summary>
         internal ushort Pad2;
 
         /// <summary>Explicit alignment padding.</summary>
         internal uint Pad3;
-    }
-
-    /// <summary>Static storage buffer holding up to 64 <see cref="DeviceDescriptor"/> records.</summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct DeviceTableStorage
-    {
-        /// <summary>Raw byte backing store sized for 64 device descriptors.</summary>
-        internal fixed byte Bytes[64 * 384];
-    }
-
-    /// <summary>Static storage buffer holding up to 128 <see cref="DmaBindingEntry"/> records.</summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct DmaBindingStorage
-    {
-        /// <summary>Raw byte backing store sized for 128 DMA binding entries.</summary>
-        internal fixed byte Bytes[128 * 64];
-    }
-
-    /// <summary>Static storage buffer holding up to 64 <see cref="IrqEventEntry"/> records.</summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct IrqEventStorage
-    {
-        /// <summary>Raw byte backing store sized for 64 IRQ event entries.</summary>
-        internal fixed byte Bytes[64 * 64];
-    }
-
-    /// <summary>Static storage tracking up to 8192 permanent boot IOMMU hardware table physical frame addresses.</summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct PermanentIommuFrameStorage
-    {
-        /// <summary>4 KiB-aligned physical frame addresses owned permanently by boot IOMMU hardware tables.</summary>
-        internal fixed ulong Frames[8192];
     }
 }

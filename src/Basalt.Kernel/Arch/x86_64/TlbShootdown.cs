@@ -1,13 +1,13 @@
 namespace Basalt.Kernel.Arch.X86_64
 {
-    /// <summary>Implements deadlock-free synchronous cross-core IPI TLB shootdowns satisfying MEM-05.</summary>
+    /// <summary>Implements deadlock-free synchronous cross-core IPI TLB shootdowns satisfying MEM-05 across up to 1,024 CPUs.</summary>
     internal static unsafe class TlbShootdown
     {
         /// <summary>Atomic serialization guard ensuring one active cross-core shootdown round at a time.</summary>
         private static uint _busy;
 
-        /// <summary>Bitmask of logical CPUs that must still flush their local TLB before the current shootdown completes.</summary>
-        private static ulong _pendingCpuMask;
+        /// <summary>Multi-word bitmask of logical CPUs that must still flush their local TLB before the current shootdown completes.</summary>
+        private static CpuMask _pendingCpuMask;
 
         /// <summary>Target virtual page address for single-page INVLPG shootdowns.</summary>
         private static ulong _targetVaddr;
@@ -30,21 +30,27 @@ namespace Basalt.Kernel.Arch.X86_64
             }
             ulong savedFlags = CpuNative.SaveAndDisableIrqs();
             CpuLocalData* cpu = CpuLocal.Current();
-            ulong bit = 1UL << (int)cpu->CpuId;
-            fixed (ulong* maskPtr = &_pendingCpuMask)
+            uint cpuId = cpu->CpuId;
+            if (cpuId < (uint)CpuMask.MaxCpus)
             {
-                if ((CpuNative.VolatileReadU64(maskPtr) & bit) != 0)
+                int wordIdx = (int)(cpuId >> 6);
+                ulong bit = 1UL << (int)(cpuId & 63u);
+                fixed (CpuMask* pendingPtr = &_pendingCpuMask)
                 {
-                    if (_fullFlush != 0)
+                    ulong* wordPtr = &pendingPtr->Words[wordIdx];
+                    if ((CpuNative.VolatileReadU64(wordPtr) & bit) != 0UL)
                     {
-                        CpuNative.WriteCr3(CpuNative.ReadCr3());
+                        if (_fullFlush != 0u)
+                        {
+                            CpuNative.WriteCr3(CpuNative.ReadCr3());
+                        }
+                        else
+                        {
+                            CpuNative.Invlpg(_targetVaddr);
+                        }
+                        CpuNative.AtomicAndU64(wordPtr, ~bit);
+                        cpu->TlbShootdownAckCount++;
                     }
-                    else
-                    {
-                        CpuNative.Invlpg(_targetVaddr);
-                    }
-                    CpuNative.AtomicAndU64(maskPtr, ~bit);
-                    cpu->TlbShootdownAckCount++;
                 }
             }
             CpuNative.RestoreIrqs(savedFlags);
@@ -57,12 +63,13 @@ namespace Basalt.Kernel.Arch.X86_64
         }
 
         /// <summary>Flushes the local TLB and synchronously invalidates every remote online core present in <paramref name="activeCpuMask"/>.</summary>
-        /// <param name="activeCpuMask">Bitmask of logical CPUs holding the affected address space.</param>
+        /// <param name="activeCpuMask">Multi-word bitmask of logical CPUs holding the affected address space, or null to target all online cores.</param>
         /// <param name="vaddr">Virtual address invalidated when <paramref name="fullFlush"/> is false.</param>
         /// <param name="fullFlush">True to reload CR3 across all targeted cores.</param>
-        internal static void Shootdown(ulong activeCpuMask, ulong vaddr, bool fullFlush)
+        internal static void Shootdown(CpuMask* activeCpuMask, ulong vaddr, bool fullFlush)
         {
-            bool flushLocal = !CpuLocal.IsInitialized || (activeCpuMask & (1UL << (int)CpuLocal.Current()->CpuId)) != 0UL;
+            uint localCpu = CpuLocal.IsInitialized ? CpuLocal.Current()->CpuId : 0u;
+            bool flushLocal = !CpuLocal.IsInitialized || activeCpuMask == null || CpuMask.Test(activeCpuMask, localCpu);
             if (flushLocal)
             {
                 if (fullFlush)
@@ -80,18 +87,42 @@ namespace Basalt.Kernel.Arch.X86_64
                 return;
             }
 
-            uint localCpu = CpuLocal.Current()->CpuId;
             uint onlineCount = CpuLocal.OnlineCpuCount;
-            ulong onlineMask = onlineCount >= 64u ? 0xFFFF_FFFF_FFFF_FFFFUL : ((1UL << (int)onlineCount) - 1UL);
-            ulong remoteMask = activeCpuMask & onlineMask & ~(1UL << (int)localCpu);
-            if (remoteMask == 0)
+            if (onlineCount > (uint)CpuMask.MaxCpus)
+            {
+                onlineCount = (uint)CpuMask.MaxCpus;
+            }
+            int activeWords = CpuMask.ActiveWordCount(onlineCount);
+            CpuMask remoteMask;
+            CpuMask.Clear(&remoteMask, activeWords);
+            bool anyRemote = false;
+
+            for (int w = 0; w < activeWords; w++)
+            {
+                uint baseCpu = (uint)(w << 6);
+                uint rem = onlineCount > baseCpu ? onlineCount - baseCpu : 0u;
+                ulong onlineWord = rem >= 64u ? 0xFFFF_FFFF_FFFF_FFFFUL : (rem == 0u ? 0UL : ((1UL << (int)rem) - 1UL));
+                ulong srcWord = activeCpuMask != null ? activeCpuMask->Words[w] : onlineWord;
+                ulong word = srcWord & onlineWord;
+                if (localCpu >= baseCpu && localCpu < baseCpu + 64u)
+                {
+                    word &= ~(1UL << (int)(localCpu - baseCpu));
+                }
+                remoteMask.Words[w] = word;
+                if (word != 0UL)
+                {
+                    anyRemote = true;
+                }
+            }
+
+            if (!anyRemote)
             {
                 return;
             }
 
             ulong savedFlags = CpuNative.SaveAndDisableIrqs();
             fixed (uint* busyPtr = &_busy)
-            fixed (ulong* maskPtr = &_pendingCpuMask)
+            fixed (CpuMask* pendingPtr = &_pendingCpuMask)
             {
                 while (CpuNative.AtomicCompareExchangeU32(busyPtr, 1u, 0u) != 0u)
                 {
@@ -101,21 +132,46 @@ namespace Basalt.Kernel.Arch.X86_64
 
                 _targetVaddr = vaddr;
                 _fullFlush = fullFlush ? 1u : 0u;
-                CpuNative.VolatileWriteU64(maskPtr, remoteMask);
+                for (int w = 0; w < activeWords; w++)
+                {
+                    CpuNative.VolatileWriteU64(&pendingPtr->Words[w], remoteMask.Words[w]);
+                }
                 ShootdownRounds++;
 
                 ulong remoteCount = 0;
-                for (uint c = 0; c < onlineCount; c++)
+                for (int w = 0; w < activeWords; w++)
                 {
-                    if ((remoteMask & (1UL << (int)c)) != 0)
+                    ulong bits = remoteMask.Words[w];
+                    uint baseCpu = (uint)(w << 6);
+                    while (bits != 0UL)
                     {
-                        remoteCount++;
-                        LocalApic.SendIpi(CpuLocal.GetCpuSlot(c)->ApicId, LocalApic.VectorTlbShootdown);
+                        int tz = CpuNative.Tzcnt64(bits);
+                        bits &= bits - 1UL;
+                        uint c = baseCpu + (uint)tz;
+                        CpuLocalData* target = CpuLocal.GetCpuSlot(c);
+                        if (target != null)
+                        {
+                            remoteCount++;
+                            LocalApic.SendIpi(target->ApicId, LocalApic.VectorTlbShootdown);
+                        }
                     }
                 }
 
-                while (CpuNative.VolatileReadU64(maskPtr) != 0)
+                while (true)
                 {
+                    bool done = true;
+                    for (int w = 0; w < activeWords; w++)
+                    {
+                        if (CpuNative.VolatileReadU64(&pendingPtr->Words[w]) != 0UL)
+                        {
+                            done = false;
+                            break;
+                        }
+                    }
+                    if (done)
+                    {
+                        break;
+                    }
                     ServicePendingIfTargeted();
                     CpuNative.SpinPause();
                 }

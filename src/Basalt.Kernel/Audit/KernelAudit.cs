@@ -61,9 +61,6 @@ namespace Basalt.Kernel.Audit
     /// <summary>Verifies global kernel invariants across physical RAM, PML4 hierarchies, CPUs, threads, VMOs, and task capability tables.</summary>
     internal static unsafe class KernelAudit
     {
-        /// <summary>Static 2 MiB bitmap in .bss verifying 1-to-1 physical frame uniqueness across all live kernel structures.</summary>
-        private static FrameBitmap2MiB _seenFrames;
-
         /// <summary>Verifies that every static .bss backing store is large enough for its struct layout and element count.</summary>
         /// <returns>True when every storage struct fits its element array with zero overflow.</returns>
         internal static bool VerifyStorageLayouts()
@@ -78,47 +75,19 @@ namespace Basalt.Kernel.Audit
             {
                 return false;
             }
-            if (sizeof(TaskControlBlock) * TaskManager.MaxTasks > sizeof(TaskTableStorage))
+            if (sizeof(TaskHandleTable) == 0 || sizeof(HandleDirEntry) != 16 || sizeof(ChannelEndpoint) != 128)
             {
                 return false;
             }
-            if (sizeof(CloseRegistration) * TaskManager.MaxCloseRegistrations > sizeof(CloseRegistrationStorage))
+            if (sizeof(VmoMappingBlock) > 4096 || sizeof(VmoDerivedBlock) > 4096 || sizeof(VmoObject) == 0)
             {
                 return false;
             }
-            if (sizeof(VmoObject) * VmoStore.MaxVmos > sizeof(VmoTableStorage))
+            if (sizeof(CoreRunQueue) != 64 || sizeof(RunQueueNode) != 16)
             {
                 return false;
             }
-            if (sizeof(VmoMappingEntry) * VmoStore.MaxVmos * VmoStore.MaxMappingsPerVmo > sizeof(VmoMappingStorage))
-            {
-                return false;
-            }
-            if (sizeof(VmoDerivedHandleEntry) * VmoStore.MaxVmos * VmoStore.MaxDerivedPerVmo > sizeof(VmoDerivedStorage))
-            {
-                return false;
-            }
-            if (sizeof(ChannelEndpoint) * ChannelStore.MaxEndpoints > sizeof(ChannelEndpointStorage))
-            {
-                return false;
-            }
-            if (sizeof(WaitSlot) * ChannelStore.MaxWaiters > sizeof(WaitSlotStorage))
-            {
-                return false;
-            }
-            if (sizeof(CoreRunQueue) * TicklessPolicy.MaxCpus > sizeof(AllCoreRunQueuesStorage))
-            {
-                return false;
-            }
-            if (sizeof(DeviceDescriptor) * IommuDomainStore.MaxDevices > sizeof(DeviceTableStorage))
-            {
-                return false;
-            }
-            if (sizeof(DmaBindingEntry) * IommuDomainStore.MaxDmaBindings > sizeof(DmaBindingStorage))
-            {
-                return false;
-            }
-            if (sizeof(IrqEventEntry) * IommuDomainStore.MaxIrqEvents > sizeof(IrqEventStorage))
+            if (sizeof(DeviceDescriptor) == 0 || sizeof(DmaBindingEntry) == 0 || sizeof(IrqEventEntry) == 0)
             {
                 return false;
             }
@@ -146,8 +115,8 @@ namespace Basalt.Kernel.Audit
 
         /// <summary>Records <paramref name="phys"/> as an owned 4 KiB physical frame and flags any overlap with the free bitmap or prior owners.</summary>
         /// <param name="phys">4 KiB-aligned physical address to claim.</param>
-        /// <param name="seenWords">Pointer to <see cref="_seenFrames"/> words.</param>
-        /// <param name="freeWords">Pointer to <see cref="PhysicalAllocator.FreeBitmap"/> words.</param>
+        /// <param name="seenWords">Pointer to <see cref="PhysicalAllocator.SeenBitmapPhys"/> words.</param>
+        /// <param name="freeWords">Pointer to <see cref="PhysicalAllocator.FreeBitmapPhys"/> words.</param>
         /// <param name="usedWords">Number of bitmap words cleared for this audit pass.</param>
         /// <param name="violations">Violation counter incremented if alignment, range, free-bit, or uniqueness fails.</param>
         private static void MarkUniqueOwnedFrame(
@@ -187,8 +156,8 @@ namespace Basalt.Kernel.Audit
         /// <param name="tablePhys">Physical address of the current table.</param>
         /// <param name="level">Hierarchy level (4 for PML4, 3 for PDPT, 2 for PD, 1 for PT).</param>
         /// <param name="userHalfOnly">True when walking a task PML4 to visit only PML4[0..255].</param>
-        /// <param name="seenWords">Pointer to <see cref="_seenFrames"/> words.</param>
-        /// <param name="freeWords">Pointer to <see cref="PhysicalAllocator.FreeBitmap"/> words.</param>
+        /// <param name="seenWords">Pointer to <see cref="PhysicalAllocator.SeenBitmapPhys"/> words.</param>
+        /// <param name="freeWords">Pointer to <see cref="PhysicalAllocator.FreeBitmapPhys"/> words.</param>
         /// <param name="usedWords">Number of bitmap words active in this pass.</param>
         /// <param name="violations">Violation counter incremented on duplicate or free-bit collision.</param>
         /// <returns>Exact number of 4 KiB page-table frames visited.</returns>
@@ -252,17 +221,14 @@ namespace Basalt.Kernel.Audit
             }
 
             int usedWords = PhysicalAllocator.BitmapWordCount;
-            if (PhysicalAllocator.MaxPhysicalAddress > 0 && PhysicalAllocator.MaxPhysicalAddress < (PhysicalAllocator.MaxManagedFrames << 12))
+            ulong* seenWords = PhysicalAllocator.GetSeenBitmapWords();
+            ulong* freeWords = PhysicalAllocator.GetFreeBitmapWords();
+            if (seenWords == null || freeWords == null || usedWords <= 0)
             {
-                ulong needed = ((PhysicalAllocator.MaxPhysicalAddress + 0x3FFFFUL) >> 18) + 1UL;
-                usedWords = needed < (ulong)PhysicalAllocator.BitmapWordCount ? (int)needed : PhysicalAllocator.BitmapWordCount;
+                report.HandleIntegrityViolations++;
+                return report;
             }
-
-            fixed (FrameBitmap2MiB* seenBmp = &_seenFrames)
-            fixed (FrameBitmap2MiB* freeBmp = &PhysicalAllocator.FreeBitmap)
             {
-                ulong* seenWords = seenBmp->Words;
-                ulong* freeWords = freeBmp->Words;
                 for (int i = 0; i < usedWords; i++)
                 {
                     seenWords[i] = 0;
@@ -329,60 +295,44 @@ namespace Basalt.Kernel.Audit
                         MarkUniqueOwnedFrame(task->TrampolinePhys, seenWords, freeWords, usedWords, ref report.HandleIntegrityViolations);
                     }
 
-                    CapabilitySlot* slots = (CapabilitySlot*)task->HandleSlots;
-                    for (int s = 0; s < TaskManager.MaxHandlesPerTask; s++)
+                    ulong walkedHandlePages = 0UL;
+                    if (task->Handles.Leaf0Phys != 0UL)
                     {
-                        if (slots[s].Generation == 0)
+                        walkedHandlePages++;
+                        MarkUniqueOwnedFrame(task->Handles.Leaf0Phys, seenWords, freeWords, usedWords, ref report.HandleIntegrityViolations);
+                        CapabilitySlot* leaf0 = (CapabilitySlot*)PhysicalAllocator.PhysToVirt(task->Handles.Leaf0Phys);
+                        AuditHandleLeafSlots(task, leaf0, 0u, ref report.HandleIntegrityViolations);
+                    }
+                    for (int d = 0; d < CapabilityTableOps.MaxDirs; d++)
+                    {
+                        ulong dirPhys = task->Handles.DirPhys[d];
+                        if (dirPhys == 0UL)
                         {
-                            report.HandleIntegrityViolations++;
+                            continue;
                         }
-                        if (slots[s].Kind == ObjectKind.Vmo)
+                        walkedHandlePages++;
+                        MarkUniqueOwnedFrame(dirPhys, seenWords, freeWords, usedWords, ref report.HandleIntegrityViolations);
+                        HandleDirEntry* dir = (HandleDirEntry*)PhysicalAllocator.PhysToVirt(dirPhys);
+                        int startL = d == 0 ? 1 : 0;
+                        for (int l = startL; l < CapabilityTableOps.LeavesPerDir; l++)
                         {
-                            if (!VmoStore.IsVmoActive(slots[s].ObjectId))
+                            ulong leafPhys = dir[l].LeafPhys;
+                            if (leafPhys == 0UL)
                             {
-                                report.HandleIntegrityViolations++;
+                                continue;
                             }
-                        }
-                        else if (slots[s].Kind == ObjectKind.Task)
-                        {
-                            if (slots[s].ObjectId == 0 || slots[s].ObjectId > TaskManager.MaxTasks || slots[s].TargetGeneration == 0)
-                            {
-                                report.HandleIntegrityViolations++;
-                            }
-                        }
-                        else if (slots[s].Kind == ObjectKind.Channel)
-                        {
-                            if (!ChannelStore.IsEndpointHeldByLocked(slots[s].ObjectId, task->TaskId, (uint)s))
-                            {
-                                report.HandleIntegrityViolations++;
-                            }
-                        }
-                        else if (slots[s].Kind == ObjectKind.Thread)
-                        {
-                            if (slots[s].ObjectId == 0 || slots[s].ObjectId > ChannelStore.MaxWaiters || slots[s].TargetGeneration == 0)
-                            {
-                                report.HandleIntegrityViolations++;
-                            }
-                        }
-                        else if (slots[s].Kind == ObjectKind.DeviceCap)
-                        {
-                            if (!IommuDomainStore.IsDeviceHeldByLocked(slots[s].ObjectId, task->TaskId, (uint)s, slots[s].TargetGeneration, slots[s].IsDerivedGrant))
-                            {
-                                report.HandleIntegrityViolations++;
-                            }
-                        }
-                        else if (slots[s].Kind == ObjectKind.IrqEvent)
-                        {
-                            if (!IommuDomainStore.IsIrqEventHeldByLocked(slots[s].ObjectId, task->TaskId, (uint)s, slots[s].TargetGeneration))
-                            {
-                                report.HandleIntegrityViolations++;
-                            }
-                        }
-                        else if (slots[s].Kind != ObjectKind.None)
-                        {
-                            report.HandleIntegrityViolations++;
+                            walkedHandlePages++;
+                            MarkUniqueOwnedFrame(leafPhys, seenWords, freeWords, usedWords, ref report.HandleIntegrityViolations);
+                            CapabilitySlot* leafSlots = (CapabilitySlot*)PhysicalAllocator.PhysToVirt(leafPhys);
+                            uint baseSlot = ((uint)d << 16) | ((uint)l << 8);
+                            AuditHandleLeafSlots(task, leafSlots, baseSlot, ref report.HandleIntegrityViolations);
                         }
                     }
+                    if (walkedHandlePages != task->Handles.OwnedPageCount)
+                    {
+                        report.HandleIntegrityViolations++;
+                    }
+                    report.TaskFrames += walkedHandlePages;
                 }
 
                 for (int i = 0; i < TaskManager.MaxTasks; i++)
@@ -398,17 +348,20 @@ namespace Basalt.Kernel.Audit
                     for (int p = 0; p < TaskManager.MaxTasks && !hasOwnerHandle; p++)
                     {
                         TaskControlBlock* holder = TaskManager.GetTaskSlot(p);
-                        if (holder->State == TaskState.Free)
+                        if (holder->State == TaskState.Free || holder->LiveHandleCount == 0u)
                         {
                             continue;
                         }
-                        CapabilitySlot* hSlots = (CapabilitySlot*)holder->HandleSlots;
-                        for (int s = 0; s < TaskManager.MaxHandlesPerTask; s++)
+                        uint scanSlot = 0u;
+                        while (CapabilityTableOps.TryFindNextOccupiedSlot(&holder->Handles, scanSlot, out uint s))
                         {
-                            if (hSlots[s].Kind == ObjectKind.Task &&
-                                (hSlots[s].Rights & RightsMask.Manage) != 0 &&
-                                hSlots[s].ObjectId == child->TaskId &&
-                                hSlots[s].TargetGeneration == child->ObjectGeneration)
+                            scanSlot = s + 1u;
+                            CapabilitySlot* hSlot = CapabilityTableOps.TryGetSlotPtr(&holder->Handles, s);
+                            if (hSlot != null &&
+                                hSlot->Kind == ObjectKind.Task &&
+                                (hSlot->Rights & RightsMask.Manage) != 0 &&
+                                hSlot->ObjectId == child->TaskId &&
+                                hSlot->TargetGeneration == child->ObjectGeneration)
                             {
                                 hasOwnerHandle = true;
                                 break;
@@ -480,7 +433,7 @@ namespace Basalt.Kernel.Audit
                 }
                 report.HandleIntegrityViolations += IommuDomainStore.AuditLocked();
 
-                for (uint v = 0; v < VmoStore.MaxVmos; v++)
+                for (uint v = 0; v < (uint)VmoStore.MaxVmos; v++)
                 {
                     VmoObject* vmo = VmoStore.GetVmoPtr(v);
                     if (vmo->Active == 0)
@@ -488,11 +441,13 @@ namespace Basalt.Kernel.Audit
                         continue;
                     }
 
+                    ulong walkedVmoMeta = 0UL;
                     if (vmo->MmioPhysBase != 0UL)
                     {
                         if (vmo->PageCount == 0 ||
-                            vmo->PageCount > VmoStore.MaxPagesPerVmo ||
-                            vmo->FrameListPageCount != 0u ||
+                            vmo->PageCount > VmoStore.MaxMmioPagesPerVmo ||
+                            vmo->TopRadixSlots != 0u ||
+                            vmo->RadixDepth != 0 ||
                             (vmo->MmioPhysBase & (PageTables.Page4K - 1UL)) != 0UL)
                         {
                             report.HandleIntegrityViolations++;
@@ -500,22 +455,42 @@ namespace Basalt.Kernel.Audit
                     }
                     else
                     {
-                        uint expectedListPages = vmo->PageCount <= VmoStore.MaxFrameListPagesPerVmo
-                            ? 0u
-                            : ((vmo->PageCount + 511u) >> 9);
-                        if (vmo->PageCount == 0 ||
-                            vmo->PageCount > VmoStore.MaxPagesPerVmo ||
-                            vmo->FrameListPageCount != expectedListPages)
+                        if (vmo->PageCount == 0 || vmo->PageCount > VmoStore.MaxPagesPerVmo)
                         {
                             report.HandleIntegrityViolations++;
                         }
                         else
                         {
-                            report.VmoFrames += (ulong)vmo->FrameListPageCount + vmo->PageCount;
-                            for (uint l = 0; l < vmo->FrameListPageCount; l++)
+                            if (vmo->RadixDepth == 1)
                             {
-                                MarkUniqueOwnedFrame(vmo->FrameListPages[l], seenWords, freeWords, usedWords, ref report.HandleIntegrityViolations);
+                                for (uint l = 0; l < vmo->TopRadixSlots; l++)
+                                {
+                                    walkedVmoMeta++;
+                                    MarkUniqueOwnedFrame(vmo->FrameListPages[l], seenWords, freeWords, usedWords, ref report.HandleIntegrityViolations);
+                                }
                             }
+                            else if (vmo->RadixDepth == 2)
+                            {
+                                uint remainingL0 = (vmo->PageCount + 511u) >> 9;
+                                for (uint d = 0; d < vmo->TopRadixSlots; d++)
+                                {
+                                    ulong l1Phys = vmo->FrameListPages[d];
+                                    walkedVmoMeta++;
+                                    MarkUniqueOwnedFrame(l1Phys, seenWords, freeWords, usedWords, ref report.HandleIntegrityViolations);
+                                    if (l1Phys != 0UL)
+                                    {
+                                        ulong* l1Virt = (ulong*)PhysicalAllocator.PhysToVirt(l1Phys);
+                                        uint batch = remainingL0 > 512u ? 512u : remainingL0;
+                                        for (uint l = 0; l < batch; l++)
+                                        {
+                                            walkedVmoMeta++;
+                                            MarkUniqueOwnedFrame(l1Virt[l], seenWords, freeWords, usedWords, ref report.HandleIntegrityViolations);
+                                        }
+                                        remainingL0 -= batch;
+                                    }
+                                }
+                            }
+                            report.VmoFrames += vmo->PageCount;
                             for (uint p = 0; p < vmo->PageCount; p++)
                             {
                                 ulong frame = VmoStore.GetBackingFramePhys(vmo, p);
@@ -529,50 +504,49 @@ namespace Basalt.Kernel.Audit
                         report.HandleIntegrityViolations++;
                     }
 
-                    VmoMappingEntry* mappings = VmoStore.GetMappingsPtr(v);
-                    for (int m = 0; m < VmoStore.MaxMappingsPerVmo; m++)
+                    VmoMappingEntry* inlineMaps = (VmoMappingEntry*)vmo->InlineMappings;
+                    for (int m = 0; m < VmoStore.InlineMappingCount; m++)
                     {
-                        if (mappings[m].Active == 0)
+                        AuditSingleVmoMapping(vmo, inlineMaps + m, ref report.HandleIntegrityViolations);
+                    }
+                    ulong mapBlkPhys = vmo->MappingOverflowHeadPhys;
+                    while (mapBlkPhys != 0UL)
+                    {
+                        walkedVmoMeta++;
+                        MarkUniqueOwnedFrame(mapBlkPhys, seenWords, freeWords, usedWords, ref report.HandleIntegrityViolations);
+                        VmoMappingBlock* blk = (VmoMappingBlock*)PhysicalAllocator.PhysToVirt(mapBlkPhys);
+                        VmoMappingEntry* entries = (VmoMappingEntry*)blk->Entries;
+                        for (int m = 0; m < VmoStore.MappingsPerOverflowBlock; m++)
                         {
-                            continue;
+                            AuditSingleVmoMapping(vmo, entries + m, ref report.HandleIntegrityViolations);
                         }
-                        TaskControlBlock* mappedTask = TaskManager.GetTaskById(mappings[m].TaskId);
-                        if (mappedTask == null || mappedTask->State == TaskState.Free || mappedTask->Pml4Physical == 0)
-                        {
-                            report.HandleIntegrityViolations++;
-                            continue;
-                        }
-                        for (uint p = 0; p < mappings[m].PageCount; p++)
-                        {
-                            ulong vaddr = mappings[m].UserVirt + ((ulong)p * PageTables.Page4K);
-                            ulong expectedPhys = VmoStore.GetBackingFramePhys(vmo, mappings[m].StartPage + p);
-                            if (!PageTables.TryLookupUserPte(mappedTask->Pml4Physical, vaddr, out ulong pte) ||
-                                (pte & PageTables.AddrMask) != expectedPhys)
-                            {
-                                report.HandleIntegrityViolations++;
-                            }
-                        }
+                        mapBlkPhys = blk->NextBlockPhys;
                     }
 
-                    VmoDerivedHandleEntry* derived = VmoStore.GetDerivedPtr(v);
-                    for (int d = 0; d < VmoStore.MaxDerivedPerVmo; d++)
+                    VmoDerivedHandleEntry* inlineDer = (VmoDerivedHandleEntry*)vmo->InlineDerived;
+                    for (int d = 0; d < VmoStore.InlineDerivedCount; d++)
                     {
-                        if (derived[d].Active == 0)
-                        {
-                            continue;
-                        }
-                        TaskControlBlock* holder = TaskManager.GetTaskById(derived[d].TaskId);
-                        if (holder == null || holder->State == TaskState.Free || derived[d].SlotIndex >= TaskManager.MaxHandlesPerTask)
-                        {
-                            report.HandleIntegrityViolations++;
-                            continue;
-                        }
-                        CapabilitySlot* slot = ((CapabilitySlot*)holder->HandleSlots) + derived[d].SlotIndex;
-                        if (slot->Kind != ObjectKind.Vmo || slot->ObjectId != v || slot->IsDerivedGrant == 0)
-                        {
-                            report.HandleIntegrityViolations++;
-                        }
+                        AuditSingleVmoDerived(v, inlineDer + d, ref report.HandleIntegrityViolations);
                     }
+                    ulong derBlkPhys = vmo->DerivedOverflowHeadPhys;
+                    while (derBlkPhys != 0UL)
+                    {
+                        walkedVmoMeta++;
+                        MarkUniqueOwnedFrame(derBlkPhys, seenWords, freeWords, usedWords, ref report.HandleIntegrityViolations);
+                        VmoDerivedBlock* blk = (VmoDerivedBlock*)PhysicalAllocator.PhysToVirt(derBlkPhys);
+                        VmoDerivedHandleEntry* entries = (VmoDerivedHandleEntry*)blk->Entries;
+                        for (int d = 0; d < VmoStore.DerivedPerOverflowBlock; d++)
+                        {
+                            AuditSingleVmoDerived(v, entries + d, ref report.HandleIntegrityViolations);
+                        }
+                        derBlkPhys = blk->NextBlockPhys;
+                    }
+
+                    if (walkedVmoMeta != vmo->MetadataPageCount)
+                    {
+                        report.HandleIntegrityViolations++;
+                    }
+                    report.VmoFrames += walkedVmoMeta;
                 }
             }
 
@@ -595,6 +569,120 @@ namespace Basalt.Kernel.Audit
                 report.HandleIntegrityViolations == 0;
 
             return report;
+        }
+
+        /// <summary>Validates one active VMO virtual mapping record against the owning task's PML4 page tables.</summary>
+        /// <param name="vmo">Active VMO descriptor.</param>
+        /// <param name="mapping">Mapping record to inspect.</param>
+        /// <param name="violations">Running integrity violation counter incremented on mismatch.</param>
+        private static void AuditSingleVmoMapping(VmoObject* vmo, VmoMappingEntry* mapping, ref ulong violations)
+        {
+            if (mapping->Active == 0)
+            {
+                return;
+            }
+            TaskControlBlock* mappedTask = TaskManager.GetTaskById(mapping->TaskId);
+            if (mappedTask == null || mappedTask->State == TaskState.Free || mappedTask->Pml4Physical == 0)
+            {
+                violations++;
+                return;
+            }
+            for (uint p = 0; p < mapping->PageCount; p++)
+            {
+                ulong vaddr = mapping->UserVirt + ((ulong)p * PageTables.Page4K);
+                ulong expectedPhys = VmoStore.GetBackingFramePhys(vmo, mapping->StartPage + p);
+                if (!PageTables.TryLookupUserPte(mappedTask->Pml4Physical, vaddr, out ulong pte) ||
+                    (pte & PageTables.AddrMask) != expectedPhys)
+                {
+                    violations++;
+                }
+            }
+        }
+
+        /// <summary>Validates one active derived VMO capability handle record against the holding task's handle table.</summary>
+        /// <param name="vmoId">Zero-based VMO descriptor identifier.</param>
+        /// <param name="derived">Derived handle record to inspect.</param>
+        /// <param name="violations">Running integrity violation counter incremented on mismatch.</param>
+        private static void AuditSingleVmoDerived(uint vmoId, VmoDerivedHandleEntry* derived, ref ulong violations)
+        {
+            if (derived->Active == 0)
+            {
+                return;
+            }
+            TaskControlBlock* holder = TaskManager.GetTaskById(derived->TaskId);
+            if (holder == null || holder->State == TaskState.Free || derived->SlotIndex >= (uint)TaskManager.MaxHandlesPerTask)
+            {
+                violations++;
+                return;
+            }
+            CapabilitySlot* slot = TaskManager.TryGetHandleSlotLocked(holder, derived->SlotIndex);
+            if (slot == null || slot->Kind != ObjectKind.Vmo || slot->ObjectId != vmoId || slot->IsDerivedGrant == 0)
+            {
+                violations++;
+            }
+        }
+
+        /// <summary>Validates all 256 capability slots inside one allocated leaf page for <paramref name="task"/>.</summary>
+        /// <param name="task">Task owning the handle leaf.</param>
+        /// <param name="slots">Pointer to the 256 <see cref="CapabilitySlot"/> entries in the leaf.</param>
+        /// <param name="baseSlotIndex">Global zero-based slot index of <paramref name="slots"/>[0].</param>
+        /// <param name="violations">Running integrity violation counter incremented on any inconsistency.</param>
+        private static void AuditHandleLeafSlots(TaskControlBlock* task, CapabilitySlot* slots, uint baseSlotIndex, ref ulong violations)
+        {
+            for (uint i = 0; i < (uint)CapabilityTableOps.SlotsPerLeaf; i++)
+            {
+                uint globalSlot = baseSlotIndex + i;
+                if (slots[i].Generation == 0u)
+                {
+                    violations++;
+                }
+                if (slots[i].Kind == ObjectKind.Vmo)
+                {
+                    if (!VmoStore.IsVmoActive(slots[i].ObjectId))
+                    {
+                        violations++;
+                    }
+                }
+                else if (slots[i].Kind == ObjectKind.Task)
+                {
+                    if (slots[i].ObjectId == 0 || slots[i].ObjectId > (uint)TaskManager.MaxTasks || slots[i].TargetGeneration == 0)
+                    {
+                        violations++;
+                    }
+                }
+                else if (slots[i].Kind == ObjectKind.Channel)
+                {
+                    if (!ChannelStore.IsEndpointHeldByLocked(slots[i].ObjectId, task->TaskId, globalSlot))
+                    {
+                        violations++;
+                    }
+                }
+                else if (slots[i].Kind == ObjectKind.Thread)
+                {
+                    if (slots[i].ObjectId == 0 || slots[i].ObjectId > (uint)ChannelStore.MaxWaiters || slots[i].TargetGeneration == 0)
+                    {
+                        violations++;
+                    }
+                }
+                else if (slots[i].Kind == ObjectKind.DeviceCap)
+                {
+                    if (!IommuDomainStore.IsDeviceHeldByLocked(slots[i].ObjectId, task->TaskId, globalSlot, slots[i].TargetGeneration, slots[i].IsDerivedGrant))
+                    {
+                        violations++;
+                    }
+                }
+                else if (slots[i].Kind == ObjectKind.IrqEvent)
+                {
+                    if (!IommuDomainStore.IsIrqEventHeldByLocked(slots[i].ObjectId, task->TaskId, globalSlot, slots[i].TargetGeneration))
+                    {
+                        violations++;
+                    }
+                }
+                else if (slots[i].Kind != ObjectKind.None)
+                {
+                    violations++;
+                }
+            }
         }
     }
 }

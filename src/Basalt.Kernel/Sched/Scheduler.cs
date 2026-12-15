@@ -1,3 +1,4 @@
+using Basalt.Kernel.Arch;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Ipc;
 using Basalt.Kernel.Platform;
@@ -5,16 +6,16 @@ using Basalt.Kernel.Tasks;
 
 namespace Basalt.Kernel.Sched
 {
-    /// <summary>Coordinates multicore preemptive scheduling, tickless one-shot Local APIC timers, and AP worker loops.</summary>
+    /// <summary>Coordinates multicore preemptive scheduling, tickless one-shot timers, and AP worker loops.</summary>
     internal static unsafe class Scheduler
     {
-        /// <summary>Bitmask of logical CPUs currently executing a Ring-3 thread dispatched by the scheduler.</summary>
-        internal static ulong ActiveRunningCpuMask;
+        /// <summary>Multi-word bitmask of logical CPUs currently executing a Ring-3 thread dispatched by the scheduler.</summary>
+        internal static CpuMask ActiveRunningCpuMask;
 
-        /// <summary>Contended quantum slice length in TSC ticks (4 ms).</summary>
+        /// <summary>Contended quantum slice length in cycle ticks (4 ms).</summary>
         internal static ulong QuantumTscTicks;
 
-        /// <summary>Cumulative count of Local APIC timer interrupts observed across all online cores.</summary>
+        /// <summary>Cumulative count of timer interrupts observed across all online cores.</summary>
         internal static uint TotalTimerIrqs;
 
         /// <summary>Cumulative count of Ring-3 hardware timer preemptions observed across all online cores.</summary>
@@ -24,17 +25,17 @@ namespace Basalt.Kernel.Sched
         internal static void Initialize()
         {
             TicklessPolicy.Reset();
-            TicklessPolicy.SetActiveCpuCount(CpuLocal.OnlineCpuCount > 0u ? CpuLocal.OnlineCpuCount : 1u);
+            TicklessPolicy.SetActiveCpuCount(ArchHal.OnlineCpuCount);
             fixed (uint* t = &TotalTimerIrqs)
             fixed (uint* p = &TotalTimerPreemptions)
-            fixed (ulong* m = &ActiveRunningCpuMask)
+            fixed (CpuMask* m = &ActiveRunningCpuMask)
             {
                 CpuNative.VolatileWriteU32(t, 0u);
                 CpuNative.VolatileWriteU32(p, 0u);
-                CpuNative.VolatileWriteU64(m, 0UL);
+                CpuMask.Clear(m, CpuMask.WordCount);
             }
 
-            ulong hz = LocalApic.TscHz != 0 ? LocalApic.TscHz : 2_000_000_000UL;
+            ulong hz = ArchHal.CycleFrequencyHz;
             QuantumTscTicks = hz / 250UL;
             if (QuantumTscTicks < 10_000UL)
             {
@@ -42,7 +43,7 @@ namespace Basalt.Kernel.Sched
             }
         }
 
-        /// <summary>Records one Local APIC timer interrupt on the executing processor.</summary>
+        /// <summary>Records one timer interrupt on the executing processor.</summary>
         /// <param name="fromRing3">True when the timer interrupt preempted a Ring-3 thread.</param>
         internal static void OnTimerInterrupt(bool fromRing3)
         {
@@ -84,7 +85,7 @@ namespace Basalt.Kernel.Sched
             }
             if (TicklessPolicy.GetRunnableCount(cpu->CpuId) >= 1u)
             {
-                LocalApic.ArmOneShotTscDeadline(CpuNative.Rdtsc() + QuantumTscTicks);
+                ArchHal.ArmOneShotDeadline(ArchHal.ReadCycleCounter() + QuantumTscTicks);
             }
             return false;
         }
@@ -93,7 +94,7 @@ namespace Basalt.Kernel.Sched
         /// <returns>True when any online core runqueue is non-empty.</returns>
         internal static bool HasAnyQueuedRunnableThreads()
         {
-            uint online = CpuLocal.OnlineCpuCount > 0 ? CpuLocal.OnlineCpuCount : 1u;
+            uint online = ArchHal.OnlineCpuCount;
             for (uint c = 0; c < online; c++)
             {
                 if (TicklessPolicy.PeekRunnableCount(c) != 0u)
@@ -113,37 +114,37 @@ namespace Basalt.Kernel.Sched
             {
                 return;
             }
-            uint online = CpuLocal.OnlineCpuCount > 0 ? CpuLocal.OnlineCpuCount : 1u;
+            uint online = ArchHal.OnlineCpuCount;
             uint cpu = targetCpuId % online;
             uint currentCpu = CpuLocal.IsInitialized ? CpuLocal.Current()->CpuId : 0u;
-            ulong activeMask;
-            fixed (ulong* activePtr = &ActiveRunningCpuMask)
+            bool preferredBusy;
+            fixed (CpuMask* activePtr = &ActiveRunningCpuMask)
             {
-                activeMask = CpuNative.VolatileReadU64(activePtr);
-            }
-            if (online > 1u && ((activeMask & (1UL << (int)cpu)) != 0UL || TicklessPolicy.PeekRunnableCount(cpu) > 0u))
-            {
-                uint fallbackIdle = online;
-                for (uint step = 1u; step < online; step++)
+                preferredBusy = CpuMask.AtomicTest(activePtr, cpu);
+                if (online > 1u && (preferredBusy || TicklessPolicy.PeekRunnableCount(cpu) > 0u))
                 {
-                    uint cand = (cpu + step) % online;
-                    if ((activeMask & (1UL << (int)cand)) == 0UL)
+                    uint fallbackIdle = online;
+                    for (uint step = 1u; step < online; step++)
                     {
-                        if (TicklessPolicy.PeekRunnableCount(cand) == 0u)
+                        uint cand = (cpu + step) % online;
+                        if (!CpuMask.AtomicTest(activePtr, cand))
                         {
-                            cpu = cand;
-                            fallbackIdle = online;
-                            break;
-                        }
-                        if (fallbackIdle == online)
-                        {
-                            fallbackIdle = cand;
+                            if (TicklessPolicy.PeekRunnableCount(cand) == 0u)
+                            {
+                                cpu = cand;
+                                fallbackIdle = online;
+                                break;
+                            }
+                            if (fallbackIdle == online)
+                            {
+                                fallbackIdle = cand;
+                            }
                         }
                     }
-                }
-                if (fallbackIdle < online)
-                {
-                    cpu = fallbackIdle;
+                    if (fallbackIdle < online)
+                    {
+                        cpu = fallbackIdle;
+                    }
                 }
             }
             TicklessPolicy.Enqueue(cpu, thread->ThreadId);
@@ -152,35 +153,34 @@ namespace Basalt.Kernel.Sched
             {
                 if (cpu != currentCpu)
                 {
-                    LocalApic.SendIpi(CpuLocal.GetCpuSlot(cpu)->ApicId, LocalApic.VectorReschedule);
+                    ArchHal.SendRescheduleIpi(cpu);
                 }
-                else if ((activeMask & (1UL << (int)cpu)) != 0UL)
+                else if (preferredBusy)
                 {
-                    LocalApic.ArmOneShotTscDeadline(CpuNative.Rdtsc() + QuantumTscTicks);
+                    ArchHal.ArmOneShotDeadline(ArchHal.ReadCycleCounter() + QuantumTscTicks);
                 }
             }
         }
 
-        /// <summary>Attempts to pop or steal one runnable thread, arm or disarm the one-shot APIC timer, and dispatch it on this core.</summary>
+        /// <summary>Attempts to pop or steal one runnable thread, arm or disarm the one-shot timer, and dispatch it on this core.</summary>
         /// <returns>True if a thread was popped and dispatched (or skipped), or false when no runnable work is available.</returns>
         internal static bool TryRunNextOnCurrentCore()
         {
             ulong savedIrqs = CpuNative.SaveAndDisableIrqs();
-            IommuHardware.DrainPendingFaults();
-            ulong nextWaitDeadline = ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(CpuNative.Rdtsc());
+            ArchHal.DrainPendingIommuFaults();
+            ulong nextWaitDeadline = ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(ArchHal.ReadCycleCounter());
 
             uint cpuId = CpuLocal.Current()->CpuId;
-            ulong cpuBit = 1UL << (int)cpuId;
-            fixed (ulong* activePtr = &ActiveRunningCpuMask)
+            fixed (CpuMask* activePtr = &ActiveRunningCpuMask)
             {
-                CpuNative.AtomicOrU64(activePtr, cpuBit);
+                CpuMask.AtomicSet(activePtr, cpuId);
             }
 
-            if (!TicklessPolicy.TryPopOrSteal(cpuId, CpuLocal.OnlineCpuCount, out uint threadId, out uint remainingLocal))
+            if (!TicklessPolicy.TryPopOrSteal(cpuId, ArchHal.OnlineCpuCount, out uint threadId, out uint remainingLocal))
             {
-                fixed (ulong* activePtr = &ActiveRunningCpuMask)
+                fixed (CpuMask* activePtr = &ActiveRunningCpuMask)
                 {
-                    CpuNative.AtomicAndU64(activePtr, ~cpuBit);
+                    CpuMask.AtomicClear(activePtr, cpuId);
                 }
                 CpuNative.RestoreIrqs(savedIrqs);
                 return false;
@@ -189,9 +189,9 @@ namespace Basalt.Kernel.Sched
             ThreadControlBlock* thread = ThreadManager.GetThreadById(threadId);
             if (thread == null || thread->State != ThreadState.Ready)
             {
-                fixed (ulong* activePtr = &ActiveRunningCpuMask)
+                fixed (CpuMask* activePtr = &ActiveRunningCpuMask)
                 {
-                    CpuNative.AtomicAndU64(activePtr, ~cpuBit);
+                    CpuMask.AtomicClear(activePtr, cpuId);
                 }
                 CpuNative.RestoreIrqs(savedIrqs);
                 return true;
@@ -202,7 +202,7 @@ namespace Basalt.Kernel.Sched
                 remainingLocal = TicklessPolicy.GetRunnableCount(cpuId);
             }
 
-            ulong now = CpuNative.Rdtsc();
+            ulong now = ArchHal.ReadCycleCounter();
             if (nextWaitDeadline != TicklessPolicy.NoDeadline && now >= nextWaitDeadline)
             {
                 nextWaitDeadline = ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(now);
@@ -214,15 +214,15 @@ namespace Basalt.Kernel.Sched
                 nextWaitDeadline,
                 out ulong deadlineTsc))
             {
-                LocalApic.ArmOneShotTscDeadline(deadlineTsc);
+                ArchHal.ArmOneShotDeadline(deadlineTsc);
             }
             else
             {
-                LocalApic.DisarmTimer();
+                ArchHal.DisarmTimer();
             }
 
             ThreadRunOutcome outcome = ThreadManager.RunThread(thread, out uint executedGen);
-            LocalApic.DisarmTimer();
+            ArchHal.DisarmTimer();
 
             if (outcome == ThreadRunOutcome.Exited)
             {
@@ -234,9 +234,9 @@ namespace Basalt.Kernel.Sched
                 TicklessPolicy.Enqueue(cpuId, thread->ThreadId);
             }
 
-            fixed (ulong* activePtr = &ActiveRunningCpuMask)
+            fixed (CpuMask* activePtr = &ActiveRunningCpuMask)
             {
-                CpuNative.AtomicAndU64(activePtr, ~cpuBit);
+                CpuMask.AtomicClear(activePtr, cpuId);
             }
 
             CpuNative.RestoreIrqs(savedIrqs);
@@ -249,25 +249,25 @@ namespace Basalt.Kernel.Sched
             while (true)
             {
                 CpuNative.SaveAndDisableIrqs();
-                IommuHardware.DrainPendingFaults();
-                ulong nextWaitDeadline = ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(CpuNative.Rdtsc());
+                ArchHal.DrainPendingIommuFaults();
+                ulong nextWaitDeadline = ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(ArchHal.ReadCycleCounter());
                 if (TryRunNextOnCurrentCore())
                 {
                     continue;
                 }
                 if (nextWaitDeadline != TicklessPolicy.NoDeadline)
                 {
-                    LocalApic.ArmOneShotTscDeadline(nextWaitDeadline);
+                    ArchHal.ArmOneShotDeadline(nextWaitDeadline);
                 }
                 else
                 {
-                    LocalApic.DisarmTimer();
+                    ArchHal.DisarmTimer();
                 }
-                CpuNative.EnableIrqsAndHaltOnce();
+                ArchHal.EnableIrqsAndHaltOnce();
             }
         }
 
-        /// <summary>Reads the total Local APIC timer interrupt count atomically across all cores.</summary>
+        /// <summary>Reads the total timer interrupt count atomically across all cores.</summary>
         /// <returns>Current global timer interrupt count.</returns>
         internal static uint ReadTotalTimerIrqs()
         {

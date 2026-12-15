@@ -398,7 +398,7 @@ public shared class AbiFuzzerProgram {
                 } else if modeSel == 1UL {
                     0xFFFFFFFFFFFFFFFFUL
                 } else if modeSel == 2UL {
-                    0x0000000008000000UL
+                    0x0000000800001000UL
                 } else {
                     4096UL
                 }

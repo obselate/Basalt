@@ -134,25 +134,50 @@ SipTortureSyscall6:
     push r15
     sub rsp, 280
 
-    vmovdqu xmmword ptr [rsp + 0], xmm6
-    vmovdqu xmmword ptr [rsp + 16], xmm7
-    vmovdqu xmmword ptr [rsp + 32], xmm8
-    vmovdqu xmmword ptr [rsp + 48], xmm9
-    vmovdqu xmmword ptr [rsp + 64], xmm10
-    vmovdqu xmmword ptr [rsp + 80], xmm11
-    vmovdqu xmmword ptr [rsp + 96], xmm12
-    vmovdqu xmmword ptr [rsp + 112], xmm13
-    vmovdqu xmmword ptr [rsp + 128], xmm14
-    vmovdqu xmmword ptr [rsp + 144], xmm15
+    movdqu xmmword ptr [rsp + 0], xmm6
+    movdqu xmmword ptr [rsp + 16], xmm7
+    movdqu xmmword ptr [rsp + 32], xmm8
+    movdqu xmmword ptr [rsp + 48], xmm9
+    movdqu xmmword ptr [rsp + 64], xmm10
+    movdqu xmmword ptr [rsp + 80], xmm11
+    movdqu xmmword ptr [rsp + 96], xmm12
+    movdqu xmmword ptr [rsp + 112], xmm13
+    movdqu xmmword ptr [rsp + 128], xmm14
+    movdqu xmmword ptr [rsp + 144], xmm15
 
+    mov qword ptr [rsp + 272], rcx
     mov qword ptr [rsp + 160], rdx
     mov qword ptr [rsp + 168], r8
+    mov qword ptr [rsp + 224], r9
     mov rax, qword ptr [rsp + 408]
     mov qword ptr [rsp + 176], rax
     mov rax, qword ptr [rsp + 416]
     mov qword ptr [rsp + 184], rax
     mov rax, qword ptr [rsp + 424]
     mov qword ptr [rsp + 192], rax
+
+    mov qword ptr [rsp + 264], 0
+    xor eax, eax
+    cpuid
+    cmp eax, 7
+    jb .Lt_load_sse2
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    and ecx, 0x18000000
+    cmp ecx, 0x18000000
+    jne .Lt_load_sse2
+    xor ecx, ecx
+    xgetbv
+    and eax, 6
+    cmp eax, 6
+    jne .Lt_load_sse2
+    mov eax, 7
+    xor ecx, ecx
+    cpuid
+    test ebx, 0x20
+    jz .Lt_load_sse2
+    mov qword ptr [rsp + 264], 1
 
     lea r11, [rip + .Ltorture_ymm_consts]
     vpbroadcastq ymm0, qword ptr [r11 + 0]
@@ -171,11 +196,48 @@ SipTortureSyscall6:
     vpbroadcastq ymm13, qword ptr [r11 + 104]
     vpbroadcastq ymm14, qword ptr [r11 + 112]
     vpbroadcastq ymm15, qword ptr [r11 + 120]
+    jmp .Lt_vec_loaded
 
-    mov rax, rcx
-    mov rdi, rdx
-    mov rsi, r8
-    mov rdx, r9
+.Lt_load_sse2:
+    lea r11, [rip + .Ltorture_ymm_consts]
+    movq xmm0, qword ptr [r11 + 0]
+    punpcklqdq xmm0, xmm0
+    movq xmm1, qword ptr [r11 + 8]
+    punpcklqdq xmm1, xmm1
+    movq xmm2, qword ptr [r11 + 16]
+    punpcklqdq xmm2, xmm2
+    movq xmm3, qword ptr [r11 + 24]
+    punpcklqdq xmm3, xmm3
+    movq xmm4, qword ptr [r11 + 32]
+    punpcklqdq xmm4, xmm4
+    movq xmm5, qword ptr [r11 + 40]
+    punpcklqdq xmm5, xmm5
+    movq xmm6, qword ptr [r11 + 48]
+    punpcklqdq xmm6, xmm6
+    movq xmm7, qword ptr [r11 + 56]
+    punpcklqdq xmm7, xmm7
+    movq xmm8, qword ptr [r11 + 64]
+    punpcklqdq xmm8, xmm8
+    movq xmm9, qword ptr [r11 + 72]
+    punpcklqdq xmm9, xmm9
+    movq xmm10, qword ptr [r11 + 80]
+    punpcklqdq xmm10, xmm10
+    movq xmm11, qword ptr [r11 + 88]
+    punpcklqdq xmm11, xmm11
+    movq xmm12, qword ptr [r11 + 96]
+    punpcklqdq xmm12, xmm12
+    movq xmm13, qword ptr [r11 + 104]
+    punpcklqdq xmm13, xmm13
+    movq xmm14, qword ptr [r11 + 112]
+    punpcklqdq xmm14, xmm14
+    movq xmm15, qword ptr [r11 + 120]
+    punpcklqdq xmm15, xmm15
+
+.Lt_vec_loaded:
+    mov rax, qword ptr [rsp + 272]
+    mov rdi, qword ptr [rsp + 160]
+    mov rsi, qword ptr [rsp + 168]
+    mov rdx, qword ptr [rsp + 224]
     mov r10, qword ptr [rsp + 384]
     mov r8,  qword ptr [rsp + 392]
     mov r9,  qword ptr [rsp + 400]
@@ -243,6 +305,8 @@ SipTortureSyscall6:
 .Lt_r15_ok:
 
     lea r11, [rip + .Ltorture_ymm_consts]
+    cmp qword ptr [rsp + 264], 0
+    je .Lt_verify_sse2
     vmovdqu ymmword ptr [rsp + 232], ymm0
     mov rax, qword ptr [r11 + 0]
     cmp qword ptr [rsp + 232], rax
@@ -362,7 +426,141 @@ SipTortureSyscall6:
     je .Lt_ymm15_ok
     bts rcx, 31
 .Lt_ymm15_ok:
+    vzeroupper
+    jmp .Lt_vec_verify_done
 
+.Lt_verify_sse2:
+    movdqu xmmword ptr [rsp + 232], xmm0
+    mov rax, qword ptr [r11 + 0]
+    cmp qword ptr [rsp + 232], rax
+    jne .Lt_xmm0_bad
+    cmp qword ptr [rsp + 240], rax
+    je .Lt_xmm0_ok
+.Lt_xmm0_bad:
+    or rcx, 0x10000
+.Lt_xmm0_ok:
+    movq xmm0, qword ptr [r11 + 8]
+    punpcklqdq xmm0, xmm0
+    pcmpeqb xmm0, xmm1
+    pmovmskb eax, xmm0
+    cmp eax, 0xFFFF
+    je .Lt_xmm1_ok
+    or rcx, 0x20000
+.Lt_xmm1_ok:
+    movq xmm0, qword ptr [r11 + 16]
+    punpcklqdq xmm0, xmm0
+    pcmpeqb xmm0, xmm2
+    pmovmskb eax, xmm0
+    cmp eax, 0xFFFF
+    je .Lt_xmm2_ok
+    or rcx, 0x40000
+.Lt_xmm2_ok:
+    movq xmm0, qword ptr [r11 + 24]
+    punpcklqdq xmm0, xmm0
+    pcmpeqb xmm0, xmm3
+    pmovmskb eax, xmm0
+    cmp eax, 0xFFFF
+    je .Lt_xmm3_ok
+    or rcx, 0x80000
+.Lt_xmm3_ok:
+    movq xmm0, qword ptr [r11 + 32]
+    punpcklqdq xmm0, xmm0
+    pcmpeqb xmm0, xmm4
+    pmovmskb eax, xmm0
+    cmp eax, 0xFFFF
+    je .Lt_xmm4_ok
+    or rcx, 0x100000
+.Lt_xmm4_ok:
+    movq xmm0, qword ptr [r11 + 40]
+    punpcklqdq xmm0, xmm0
+    pcmpeqb xmm0, xmm5
+    pmovmskb eax, xmm0
+    cmp eax, 0xFFFF
+    je .Lt_xmm5_ok
+    or rcx, 0x200000
+.Lt_xmm5_ok:
+    movq xmm0, qword ptr [r11 + 48]
+    punpcklqdq xmm0, xmm0
+    pcmpeqb xmm0, xmm6
+    pmovmskb eax, xmm0
+    cmp eax, 0xFFFF
+    je .Lt_xmm6_ok
+    or rcx, 0x400000
+.Lt_xmm6_ok:
+    movq xmm0, qword ptr [r11 + 56]
+    punpcklqdq xmm0, xmm0
+    pcmpeqb xmm0, xmm7
+    pmovmskb eax, xmm0
+    cmp eax, 0xFFFF
+    je .Lt_xmm7_ok
+    or rcx, 0x800000
+.Lt_xmm7_ok:
+    movq xmm0, qword ptr [r11 + 64]
+    punpcklqdq xmm0, xmm0
+    pcmpeqb xmm0, xmm8
+    pmovmskb eax, xmm0
+    cmp eax, 0xFFFF
+    je .Lt_xmm8_ok
+    or rcx, 0x1000000
+.Lt_xmm8_ok:
+    movq xmm0, qword ptr [r11 + 72]
+    punpcklqdq xmm0, xmm0
+    pcmpeqb xmm0, xmm9
+    pmovmskb eax, xmm0
+    cmp eax, 0xFFFF
+    je .Lt_xmm9_ok
+    or rcx, 0x2000000
+.Lt_xmm9_ok:
+    movq xmm0, qword ptr [r11 + 80]
+    punpcklqdq xmm0, xmm0
+    pcmpeqb xmm0, xmm10
+    pmovmskb eax, xmm0
+    cmp eax, 0xFFFF
+    je .Lt_xmm10_ok
+    or rcx, 0x4000000
+.Lt_xmm10_ok:
+    movq xmm0, qword ptr [r11 + 88]
+    punpcklqdq xmm0, xmm0
+    pcmpeqb xmm0, xmm11
+    pmovmskb eax, xmm0
+    cmp eax, 0xFFFF
+    je .Lt_xmm11_ok
+    or rcx, 0x8000000
+.Lt_xmm11_ok:
+    movq xmm0, qword ptr [r11 + 96]
+    punpcklqdq xmm0, xmm0
+    pcmpeqb xmm0, xmm12
+    pmovmskb eax, xmm0
+    cmp eax, 0xFFFF
+    je .Lt_xmm12_ok
+    or rcx, 0x10000000
+.Lt_xmm12_ok:
+    movq xmm0, qword ptr [r11 + 104]
+    punpcklqdq xmm0, xmm0
+    pcmpeqb xmm0, xmm13
+    pmovmskb eax, xmm0
+    cmp eax, 0xFFFF
+    je .Lt_xmm13_ok
+    or rcx, 0x20000000
+.Lt_xmm13_ok:
+    movq xmm0, qword ptr [r11 + 112]
+    punpcklqdq xmm0, xmm0
+    pcmpeqb xmm0, xmm14
+    pmovmskb eax, xmm0
+    cmp eax, 0xFFFF
+    je .Lt_xmm14_ok
+    or rcx, 0x40000000
+.Lt_xmm14_ok:
+    movq xmm0, qword ptr [r11 + 120]
+    punpcklqdq xmm0, xmm0
+    pcmpeqb xmm0, xmm15
+    pmovmskb eax, xmm0
+    cmp eax, 0xFFFF
+    je .Lt_xmm15_ok
+    bts rcx, 31
+.Lt_xmm15_ok:
+
+.Lt_vec_verify_done:
     mov rbx, qword ptr [rsp + 176]
     test rbx, rbx
     jz .Lt_skip_out0
@@ -381,17 +579,16 @@ SipTortureSyscall6:
     mov qword ptr [rbx], rcx
 .Lt_skip_leak:
 
-    vzeroupper
-    vmovdqu xmm6, xmmword ptr [rsp + 0]
-    vmovdqu xmm7, xmmword ptr [rsp + 16]
-    vmovdqu xmm8, xmmword ptr [rsp + 32]
-    vmovdqu xmm9, xmmword ptr [rsp + 48]
-    vmovdqu xmm10, xmmword ptr [rsp + 64]
-    vmovdqu xmm11, xmmword ptr [rsp + 80]
-    vmovdqu xmm12, xmmword ptr [rsp + 96]
-    vmovdqu xmm13, xmmword ptr [rsp + 112]
-    vmovdqu xmm14, xmmword ptr [rsp + 128]
-    vmovdqu xmm15, xmmword ptr [rsp + 144]
+    movdqu xmm6, xmmword ptr [rsp + 0]
+    movdqu xmm7, xmmword ptr [rsp + 16]
+    movdqu xmm8, xmmword ptr [rsp + 32]
+    movdqu xmm9, xmmword ptr [rsp + 48]
+    movdqu xmm10, xmmword ptr [rsp + 64]
+    movdqu xmm11, xmmword ptr [rsp + 80]
+    movdqu xmm12, xmmword ptr [rsp + 96]
+    movdqu xmm13, xmmword ptr [rsp + 112]
+    movdqu xmm14, xmmword ptr [rsp + 128]
+    movdqu xmm15, xmmword ptr [rsp + 144]
 
     mov rax, qword ptr [rsp + 200]
     add rsp, 280

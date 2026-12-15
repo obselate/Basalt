@@ -12,14 +12,8 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>CR0 Write Protect bit enforced on every AP (bit 16).</summary>
         private const ulong Cr0Wp = 1UL << 16;
 
-        /// <summary>CR4 protection and extended state feature mask enforced on every AP (without opportunistic UMIP).</summary>
-        private const ulong ApCr4BaseMask = (1UL << 9) | (1UL << 10) | (1UL << 16) | (1UL << 18) | (1UL << 20) | (1UL << 21);
-
-        /// <summary>CR4 UMIP bit enabled on APs when supported by the processor.</summary>
-        private const ulong Cr4Umip = 1UL << 11;
-
-        /// <summary>CR4 PCIDE bit enabled on APs when supported by the processor.</summary>
-        private const ulong Cr4Pcide = 1UL << 17;
+        /// <summary>CR4 Physical Address Extension bit enforced on every AP (bit 5).</summary>
+        private const ulong Cr4Pae = 1UL << 5;
 
         /// <summary>Synchronization flag set to 1 by each Application Processor once fully online in higher half.</summary>
         private static uint _apOnlineFlag;
@@ -84,6 +78,15 @@ namespace Basalt.Kernel.Arch.X86_64
 
             if (AcpiMadt.DiscoveredCpuCount > 1u)
             {
+                if (!CpuLocal.EnsureCapacityForCpus(AcpiMadt.DiscoveredCpuCount))
+                {
+                    Telemetry.Begin("smp", "smp_online", "fail");
+                    Telemetry.FieldDec("online", CpuLocal.OnlineCpuCount);
+                    Telemetry.FieldDec("discovered", AcpiMadt.DiscoveredCpuCount);
+                    Telemetry.End();
+                    SerialCom1.WriteLine("[FAIL] Dynamic per-CPU table allocation failed");
+                    return false;
+                }
                 if (!BringUpAllAps(memMapBuffer, memMapSize, descriptorSize))
                 {
                     Telemetry.Begin("smp", "smp_online", "fail");
@@ -214,7 +217,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 apEntryVirt += PageTables.HigherHalfBase;
             }
             *(ulong*)(mbox + 0x50) = apEntryVirt;
-            ulong sanitizedApCr4 = (1UL << 5) | ApCr4BaseMask | (CpuIdFloor.HasUmip ? Cr4Umip : 0UL) | (CpuIdFloor.HasPcid ? Cr4Pcide : 0UL);
+            ulong sanitizedApCr4 = Cr4Pae | CpuIdFloor.BuildEnabledCr4FeatureMask();
             *(ulong*)(mbox + 0x60) = sanitizedApCr4;
             *(ulong*)(mbox + 0x68) = CpuIdFloor.Xcr0Mask;
 
@@ -266,7 +269,7 @@ namespace Basalt.Kernel.Arch.X86_64
             }
             PhysicalAllocator.FreeFrame4K(backupPhys);
             PageTables.ReleaseLowerHalfIdentityMap();
-            TlbShootdown.Shootdown(0xFFFF_FFFF_FFFF_FFFFUL, 0, fullFlush: true);
+            TlbShootdown.Shootdown(null, 0, fullFlush: true);
 
             return allStarted && CpuLocal.OnlineCpuCount == AcpiMadt.DiscoveredCpuCount;
         }
@@ -302,15 +305,7 @@ namespace Basalt.Kernel.Arch.X86_64
             CpuNative.WriteCr0(cr0 | Cr0Wp);
             CpuNative.WriteMsr(PageTables.MsrPat, PageTables.PatMsrValue);
 
-            ulong cr4 = (1UL << 5) | ApCr4BaseMask;
-            if (CpuIdFloor.HasUmip)
-            {
-                cr4 |= Cr4Umip;
-            }
-            if (CpuIdFloor.HasPcid)
-            {
-                cr4 |= Cr4Pcide;
-            }
+            ulong cr4 = Cr4Pae | CpuIdFloor.BuildEnabledCr4FeatureMask();
             CpuNative.WriteCr4(cr4);
             CpuIdFloor.EnableCurrentCoreXsave();
 
