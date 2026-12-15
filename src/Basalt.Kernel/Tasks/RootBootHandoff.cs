@@ -332,21 +332,7 @@ namespace Basalt.Kernel.Tasks
             {
                 CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);
                 LocalApic.HaltOtherCpus();
-                if (AcpiMadt.ResetRegSupported && AcpiMadt.ResetRegAddr != 0UL)
-                {
-                    if (AcpiMadt.ResetRegSpace == 1 && AcpiMadt.ResetRegAddr <= 0xFFFFUL)
-                    {
-                        CpuNative.OutByte((ushort)AcpiMadt.ResetRegAddr, AcpiMadt.ResetValue);
-                    }
-                    else if (AcpiMadt.ResetRegSpace == 0 && AcpiMadt.ResetRegAddr < PciConfig.MaxDirectMapMmioPhys)
-                    {
-                        PageTables.MapKernelMmio4K(AcpiMadt.ResetRegAddr);
-                        Platform.KernelPlatform.FlushTlbGlobal();
-                        Platform.KernelPlatform.WriteMmioU8(AcpiMadt.ResetRegAddr, AcpiMadt.ResetValue);
-                    }
-                }
-                CpuNative.OutByte(0x0CF9, 0x06);
-                CpuNative.HaltLoop();
+                Platform.KernelPlatform.HardwareReset();
             }
             if (cmd == 3UL)
             {

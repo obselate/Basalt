@@ -29,6 +29,7 @@ public shared class AbiLatencyCompatCheck {
     private const PicoDefaultCoord uint64 = 0x0000007002000000UL
 
     /// Runs Gate 4 cross-SIP IPC ping-pong, Pico bounce timing, and 15-call ABI p50/p99/p100 benchmarks.
+    /// @param bootInfoVaddr Mapped BasaltBootInfo virtual base address.
     /// @param fuzzImgVmo Staged ABIFUZZ.EXE image VMO handle.
     /// @param fuzzImgBytes Exact byte length of ABIFUZZ.EXE.
     /// @param picoImgVmo Staged PICOHOST.EXE image VMO handle.
@@ -37,6 +38,7 @@ public shared class AbiLatencyCompatCheck {
     /// @param tscHz Calibrated TSC frequency in Hz.
     /// @returns True when all latency benchmarks passed with zero frame leaks.
     public func RunLatencyAndProfileGates(
+        bootInfoVaddr uint64,
         fuzzImgVmo uint64,
         fuzzImgBytes uint64,
         picoImgVmo uint64,
@@ -44,6 +46,7 @@ public shared class AbiLatencyCompatCheck {
         ref rootDevCap uint64,
         tscHz uint64
     ) bool {
+        let cpuCount = uint64(SipAbi.ReadU32(bootInfoVaddr + 0x18UL))
         let _ = KernelTelemetryClient.RequestAudit()
         let beforeFree = KernelTelemetryClient.ReadSlot(50UL)
 
@@ -85,9 +88,11 @@ public shared class AbiLatencyCompatCheck {
 
         SipAbi.MemZero(PingCoordBase, 512UL)
         SipAbi.WriteU64(PingCoordBase + 0x08UL, 10000UL)
+        SipAbi.WriteU64(PingCoordBase + 0x38UL, cpuCount)
         SipAbi.WriteU64(PingCoordBase + 0x1F0UL, 12UL)
         SipAbi.WriteU64(PingCoordBase + 0x1F8UL, 3UL)
         SipAbi.MemZero(PongCoordBase, 512UL)
+        SipAbi.WriteU64(PongCoordBase + 0x38UL, cpuCount)
         SipAbi.WriteU64(PongCoordBase + 0x1F0UL, 12UL)
         SipAbi.WriteU64(PongCoordBase + 0x1F8UL, 4UL)
         SipAbi.MemoryFence()

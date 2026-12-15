@@ -106,6 +106,7 @@ namespace Basalt.Kernel
             }
 
             _bootConfig = UefiBootOptionsReader.Read(imageHandle, systemTable);
+            KernelPlatform.RebootOnHalt = _bootConfig.AutoHalt == 2;
             UefiSipImageReader.StageFromBootVolume(imageHandle, systemTable);
             Telemetry.Begin("boot", "config", "pass");
             Telemetry.FieldHex("root_tag", _bootConfig.RootImageTag);

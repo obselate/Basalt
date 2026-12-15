@@ -22,6 +22,7 @@ namespace Basalt.Kernel.Tests
             TestPerTaskPml4MutationEpochIsolation(resetKernelWorld);
             TestChannelStoreTaskManageCycleRejection(resetKernelWorld);
             TestMadtOfflineCoreSentinelAndFadtReset(resetKernelWorld);
+            TestAmdViFaultSourceBdfAndAutoRebootBootOption(resetKernelWorld);
         }
 
         /// <summary>Asserts a Boolean invariant and throws with <paramref name="message"/> on failure.</summary>
@@ -311,6 +312,52 @@ namespace Basalt.Kernel.Tests
             Assert(AcpiMadt.DiscoveredCpuCount == 2u, $"Expected 2 valid CPUs (APIC 0 and x2APIC 4, filtering offline bit1-only APIC 6 and sentinels), got {AcpiMadt.DiscoveredCpuCount}");
             Assert(AcpiMadt.GetApicId(0) == 0u && AcpiMadt.GetApicId(1) == 4u, "Expected APIC IDs 0 and 4");
             Assert(AcpiMadt.ResetRegSupported && AcpiMadt.ResetRegSpace == 1 && AcpiMadt.ResetRegAddr == 0x0CF9UL && AcpiMadt.ResetValue == 0x06, "FADT RESET_REG fields mismatch");
+        }
+
+        /// <summary>Verifies AMD-Vi non-zero PCIe bus Event Log DomainId fallback resolution and BootOptions auto_halt=2 parsing.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestAmdViFaultSourceBdfAndAutoRebootBootOption(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            IommuDomainStore.ResetAllForTests();
+            IommuDomainStore.ActivateHardware(IommuBackendKind.AmdVi, 4, 2, coherent: true);
+
+            DeviceDescriptor desc = default;
+            desc.Segment = 0;
+            desc.Bdf = 0x0100;
+            desc.VendorDeviceId = 0x5845_1B36u;
+            desc.ClassRev = 0x0108_0200u;
+            desc.UnitIndex = 0;
+            uint devId = IommuDomainStore.RegisterDiscoveredDevice(in desc);
+            Assert(devId == 1u, "RegisterDiscoveredDevice for bus 1 NVMe failed");
+
+            DeviceDescriptor* dev = IommuDomainStore.GetDevicePtr(devId);
+            ushort domId = dev->DomainId;
+            Assert(domId != 0, "Expected non-zero AMD-Vi DomainId");
+
+            ulong evExact = ((ulong)2 << 60) | ((ulong)domId << 32) | 0x0100UL;
+            Assert(IommuDomainStore.ResolveAmdViFaultSourceBdf(0, 2, evExact) == 0x0100, "Exact BDF match failed");
+
+            ulong evBusOmitted = ((ulong)2 << 60) | ((ulong)domId << 32) | 0x0000UL;
+            Assert(IommuDomainStore.ResolveAmdViFaultSourceBdf(0, 2, evBusOmitted) == 0x0100, "DomainId + devfn fallback must resolve 01:00.0");
+
+            ulong evWrongDevFn = ((ulong)2 << 60) | ((ulong)domId << 32) | 0x0008UL;
+            Assert(IommuDomainStore.ResolveAmdViFaultSourceBdf(0, 2, evWrongDevFn) == 0x0008, "Mismatched devfn must not remap to 01:00.0");
+
+            ulong evNonPageFault = ((ulong)1 << 60) | ((ulong)domId << 32) | 0x0000UL;
+            Assert(IommuDomainStore.ResolveAmdViFaultSourceBdf(0, 1, evNonPageFault) == 0x0000, "Non-IO_PAGE_FAULT event must not use DomainId fallback");
+
+            IommuDomainStore.ResetAllForTests();
+
+            BootConfig cfg = BootOptions.CreateDefault();
+            byte* ascii = stackalloc byte[64];
+            string text = "root=KERNCHK profile=memory-caps auto_halt=2\n";
+            for (int i = 0; i < text.Length; i++)
+            {
+                ascii[i] = (byte)text[i];
+            }
+            Assert(BootOptions.ParseAscii(ascii, text.Length, BootConfigSource.BootCfgFile, ref cfg), "ParseAscii auto_halt=2 failed");
+            Assert(cfg.AutoHalt == 2, $"Expected AutoHalt == 2, got {cfg.AutoHalt}");
         }
 
         /// <summary>Computes the byte checksum adjustment making <paramref name="length"/> bytes at <paramref name="table"/> sum to zero modulo 256.</summary>

@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch.X86_64;
+using Basalt.Kernel.Io;
 
 namespace Basalt.Kernel.Platform
 {
@@ -20,6 +21,9 @@ namespace Basalt.Kernel.Platform
 
         /// <summary>Cumulative count of TLB shootdown operations issued across tasks.</summary>
         internal static ulong TlbShootdownCount;
+
+        /// <summary>True when bare-metal halt or panic paths should issue a hardware reset after displaying status.</summary>
+        internal static bool RebootOnHalt;
 
         /// <summary>Translates a physical address to its active kernel virtual address.</summary>
         /// <param name="phys">The physical byte address.</param>
@@ -379,7 +383,27 @@ namespace Basalt.Kernel.Platform
             return IommuHardware.ProgramIrteAndMsix(unitIndex, irteIndex, bdf, cpuVector, msixEntryPhys, enable);
         }
 
-        /// <summary>Halts all other online processors and either exits QEMU (when running under a hypervisor) or halts the current processor forever.</summary>
+        /// <summary>Issues a hardware platform reset via ACPI FADT RESET_REG and PCI port 0x0CF9, then halts.</summary>
+        internal static void HardwareReset()
+        {
+            if (AcpiMadt.ResetRegSupported && AcpiMadt.ResetRegAddr != 0UL)
+            {
+                if (AcpiMadt.ResetRegSpace == 1 && AcpiMadt.ResetRegAddr <= 0xFFFFUL)
+                {
+                    CpuNative.OutByte((ushort)AcpiMadt.ResetRegAddr, AcpiMadt.ResetValue);
+                }
+                else if (AcpiMadt.ResetRegSpace == 0 && AcpiMadt.ResetRegAddr < PciConfig.MaxDirectMapMmioPhys)
+                {
+                    PageTables.MapKernelMmio4K(AcpiMadt.ResetRegAddr);
+                    FlushTlbGlobal();
+                    WriteMmioU8(AcpiMadt.ResetRegAddr, AcpiMadt.ResetValue);
+                }
+            }
+            CpuNative.OutByte(0x0CF9, 0x06);
+            CpuNative.HaltLoop();
+        }
+
+        /// <summary>Halts all other online processors and either exits QEMU (when running under a hypervisor), reboots on bare metal when configured, or halts forever.</summary>
         /// <param name="exitCode">Exit code written to QEMU isa-debug-exit port 0xF4 when a hypervisor is present.</param>
         internal static void HaltOrQemuExit(byte exitCode)
         {
@@ -387,6 +411,14 @@ namespace Basalt.Kernel.Platform
             if (CpuIdFloor.IsHypervisorPresent)
             {
                 CpuNative.QemuExit(exitCode);
+            }
+            if (RebootOnHalt)
+            {
+                if (LocalApic.TscHz != 0UL)
+                {
+                    LocalApic.DelayMicroseconds(2_000_000UL);
+                }
+                HardwareReset();
             }
             CpuNative.HaltLoop();
         }
