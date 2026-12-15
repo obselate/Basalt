@@ -1,5 +1,7 @@
 artifacts/
 bin/
+!third_party/**/src/bin/
+!third_party/**/src/bin/**
 obj/
 *.user
 Review/
