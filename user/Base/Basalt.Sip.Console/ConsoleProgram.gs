@@ -1,0 +1,726 @@
+package Basalt.Sip.Console
+
+import Basalt.Sip.Common
+import Basalt.Sip.Shell
+import System.Runtime.InteropServices
+
+/// Ring-3 G# Shippable Base text console rendering directly to UEFI GOP (when present) or running headlessly without a window compositor.
+public shared class ConsoleProgram {
+    /// Virtual base address for the 4 KiB Supervisor directory ring.
+    private const DirRingBase uint64 = 0x0000008004000000UL
+
+    /// Virtual base address for the 4 KiB console handoff result VMO.
+    private const ResultBase uint64 = 0x0000008004010000UL
+
+    /// Virtual base address for the client-owned 4 KiB FS.ROOT session ring.
+    private const FsRingBase uint64 = 0x0000008004020000UL
+
+    /// Virtual base address for the optional client-owned 4 KiB HID.IN session ring.
+    private const HidRingBase uint64 = 0x0000008004030000UL
+
+    /// Virtual base address for temporary VMO scratch mappings.
+    private const ScratchBase uint64 = 0x0000008004100000UL
+
+    /// Virtual base address for the read-only 8 KiB BasaltBootInfo handoff VMO.
+    private const BootInfoMapBase uint64 = 0x0000008010000000UL
+
+    /// Virtual base address for the mapped UEFI GOP framebuffer VMO when present.
+    private const GopFbBase uint64 = 0x0000008020000000UL
+
+    /// Virtual base address for the cacheable RAM shadow framebuffer VMO when GOP is active.
+    private const ShadowFbBase uint64 = 0x0000008030000000UL
+
+    /// Maximum ASCII characters editable on one console input line.
+    private const MaxInputLen int32 = 160
+
+    /// Maximum stored previous command lines in history.
+    private const MaxHistory int32 = 32
+
+    /// True when a valid UEFI GOP framebuffer is mapped for direct text output.
+    private var _hasGop bool = false
+
+    /// Active GOP width in pixels.
+    private var _fbW uint32 = 0U
+
+    /// Active GOP height in pixels.
+    private var _fbH uint32 = 0U
+
+    /// Active GOP pixels per scanline.
+    private var _fbStride uint32 = 0U
+
+    /// Active GOP pixel format (0 = RGBX, 1 = BGRX).
+    private var _fbFormat uint32 = 1U
+
+    /// Active integer HiDPI scale factor (1 or 2).
+    private var _scale uint32 = 1U
+
+    /// Current console input line ASCII bytes.
+    private var _inputBuf[]uint8 = [160]uint8{}
+
+    /// Current valid byte length of <see cref="_inputBuf"/>.
+    private var _inputLen int32 = 0
+
+    /// Current insertion caret index inside <see cref="_inputBuf"/>.
+    private var _caret int32 = 0
+
+    /// Stored command history ring (MaxHistory * MaxInputLen bytes).
+    private var _histBuf[]uint8 = [5120]uint8{}
+
+    /// Valid lengths per command history slot.
+    private var _histLens[]int32 = [32]int32{}
+
+    /// Total commands pushed into history.
+    private var _histCount int32 = 0
+
+    /// Active history navigation cursor (-1 = live edit line).
+    private var _histCursor int32 = -1
+
+    /// Scrollback offset in lines upward from the bottom of the console log.
+    private var _scrollUp int32 = 0
+
+    /// Reusable scratch buffer for echoed console prompt lines.
+    private var _promptTmp[]uint8 = [192]uint8{}
+
+    /// Reusable scratch buffer for command duration footer badges.
+    private var _footTmp[]uint8 = [64]uint8{}
+
+    /// Reusable scratch buffer for inline Tab completion suffixes.
+    private var _sugTmp[]uint8 = [32]uint8{}
+
+    /// Reusable scratch buffer for header status formatting.
+    private var _hdrTmp[]uint8 = [160]uint8{}
+
+    /// Primary SIP entry point invoked by SipStart with the Supervisor bootstrap channel handle in slot 0.
+    /// @param childBootEp Packed bootstrap channel endpoint handle connected to Supervisor.
+    /// @param reserved Unused secondary entry argument.
+    @UnmanagedCallersOnly(EntryPoint: "SipMain")
+    public func Main(childBootEp uint64, reserved uint64) void {
+        let _ = reserved
+        var dirEp uint64 = 0UL
+        var dirRingVmo uint64 = 0UL
+        var resVmo uint64 = 0UL
+        if !SipServiceProtocol.RecvHandleBlocking(childBootEp, out dirEp) || !SipServiceProtocol.RecvHandleBlocking(
+            childBootEp,
+            out dirRingVmo
+        ) ||
+            !SipServiceProtocol.RecvHandleBlocking(childBootEp, out resVmo) {
+            return
+        }
+
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, dirRingVmo, DirRingBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L ||
+            SipAbi.VmoMap(0UL, resVmo, ResultBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L {
+            CleanupEarly(dirEp, dirRingVmo, resVmo)
+            return
+        }
+
+        let gopByteLen = SipAbi.ReadU64(ResultBase + 0x60UL)
+        let gopDims = SipAbi.ReadU64(ResultBase + 0x68UL)
+        let gopFmtStride = SipAbi.ReadU64(ResultBase + 0x70UL)
+        let tscHz = SipAbi.ReadU64(ResultBase + 0x78UL)
+        let bootInfoBytes = SipAbi.ReadU64(ResultBase + 0x1A8UL)
+        let gopWidth = uint32(gopDims & 0xFFFFFFFFUL)
+        let gopHeight = uint32(gopDims >> 32)
+        let gopStride = uint32(gopFmtStride & 0xFFFFFFFFUL)
+        let gopFormat = uint32(gopFmtStride >> 32)
+
+        var gopRwVmo uint64 = 0UL
+        if gopByteLen > 0UL {
+            let _ = SipServiceProtocol.RecvHandleBlocking(childBootEp, out gopRwVmo)
+        }
+        var bootInfoRoVmo uint64 = 0UL
+        if bootInfoBytes > 0UL {
+            let _ = SipServiceProtocol.RecvHandleBlocking(childBootEp, out bootInfoRoVmo)
+        }
+
+        var bootInfoBase uint64 = 0UL
+        if bootInfoRoVmo != 0UL && bootInfoBytes > 0UL {
+            if SipAbi.VmoMap(
+                0UL,
+                bootInfoRoVmo,
+                BootInfoMapBase,
+                0UL,
+                bootInfoBytes,
+                SipAbi.ProtRead,
+                out mapped
+            ) == 0L {
+                bootInfoBase = BootInfoMapBase
+            }
+        }
+
+        var fsEp uint64 = 0UL
+        var fsRingVmo uint64 = 0UL
+        if !ShellServiceConnector.ConnectService(
+            dirEp,
+            DirRingBase,
+            SipServiceProtocol.ServiceTagFsRoot,
+            FsRingBase,
+            1UL,
+            out fsEp,
+            out fsRingVmo
+        ) {
+            SipAbi.WriteU64(ResultBase + 0x00UL, 0xDEAD4101UL)
+            SipAbi.MemoryFence()
+            let _ = SipAbi.RingSignal(childBootEp)
+            CleanupEarly(dirEp, dirRingVmo, resVmo)
+            return
+        }
+
+        let ctx = ShellContext(dirEp, DirRingBase, fsEp, FsRingBase, ScratchBase)
+        ctx.NextReqId = 2UL
+
+        var hidEp uint64 = 0UL
+        var hidRingVmo uint64 = 0UL
+        let _ = ShellServiceConnector.ConnectService(
+            dirEp,
+            DirRingBase,
+            InputNetworkProtocol.ServiceTagHidIn,
+            HidRingBase,
+            ctx.AllocReqId(),
+            out hidEp,
+            out hidRingVmo
+        )
+
+        var shadowVmo uint64 = 0UL
+        if gopRwVmo != 0UL &&
+            gopWidth >= 320U &&
+            gopHeight >= 200U &&
+            gopStride >= gopWidth &&
+            gopByteLen >= uint64(gopHeight) * uint64(gopStride) * 4UL {
+            let gopMapBytes = (gopByteLen + 4095UL) & 0xFFFFFFFFFFFFF000UL
+            let shadowBytes = ((uint64(gopWidth) * uint64(gopHeight) * 4UL) + 4095UL) & 0xFFFFFFFFFFFFF000UL
+            if SipAbi.VmoMap(0UL, gopRwVmo, GopFbBase, 0UL, gopMapBytes, SipAbi.ProtReadWrite, out mapped) == 0L &&
+                SipAbi.VmoCreate(shadowBytes, out shadowVmo) == 0L && SipAbi.VmoMap(
+                0UL,
+                shadowVmo,
+                ShadowFbBase,
+                0UL,
+                shadowBytes,
+                SipAbi.ProtReadWrite,
+                out mapped
+            ) == 0L {
+                _hasGop = true
+                _fbW = gopWidth
+                _fbH = gopHeight
+                _fbStride = gopStride
+                _fbFormat = gopFormat
+                _scale = if gopWidth >= 1920U {
+                    2U
+                } else {
+                    1U
+                }
+            }
+        }
+
+        let exec = CommandExecutor(ctx, bootInfoBase, 0UL, 0UL, tscHz, 0UL, 0UL)
+        exec.SeedDefaultVolumeIfEmpty()
+
+        let log = ConsoleLineLog()
+        let parsed = ParsedCommandLine()
+        let cmdResult = ConsoleTable()
+
+        log.PushLiteral("Basalt OS  |  Shippable Base Console (No Compositor)", 0xFF38BDF8U)
+        log.PushLiteral("Grammar: <noun> <verb> [target] [key:value ...] | where | sort | select | take", 0xFF94A3B8U)
+        log.PushLiteral("Nouns: system  service  task  device  volume  file  cap  pkg  (Tab completes)", 0xFF94A3B8U)
+        log.PushLiteral(
+            "Install optional desktop or foreign runtime packages into /pkgs using: pkg install",
+            0xFF94A3B8U
+        )
+        log.PushLiteral("", 0xFFE2E8F0U)
+
+        if _hasGop {
+            RenderAndBlit(exec, log, bootInfoBase)
+        }
+
+        SipAbi.WriteU64(ResultBase + 0x00UL, 1UL)
+        SipAbi.MemoryFence()
+        let _ = SipAbi.RingSignal(childBootEp)
+
+        while true {
+            if hidEp == 0UL {
+                var wIdx uint64 = 0UL
+                let _ = SipAbi.WaitSetWait(0UL, dirEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
+                continue
+            }
+
+            var e0 uint64 = 0UL
+            var e1 uint64 = 0UL
+            var e2 uint64 = 0UL
+            var e3 uint64 = 0UL
+            let hSt = SipServiceProtocol.CallSessionBlocking(
+                hidEp,
+                HidRingBase,
+                InputNetworkProtocol.HidOpAwaitEvents,
+                0U,
+                ctx.AllocReqId(),
+                1UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                out e0,
+                out e1,
+                out e2,
+                out e3
+            )
+            if hSt != SipServiceProtocol.RpcOk {
+                let _ = SipAbi.ThreadYield()
+                continue
+            }
+
+            var dirty = false
+            let ev0 = uint32(e0 & 0xFFFFFFFFUL)
+            let ev1 = uint32(e0 >> 32)
+            if ev0 != 0U {
+                HandleKeyEvent(ev0, tscHz, exec, log, parsed, cmdResult, ref dirty)
+            }
+            if ev1 != 0U {
+                HandleKeyEvent(ev1, tscHz, exec, log, parsed, cmdResult, ref dirty)
+            }
+            if dirty && _hasGop {
+                RenderAndBlit(exec, log, bootInfoBase)
+            }
+        }
+    }
+
+    /// Processes one packed USB HID key event (low 16 bits key code, high 16 bits modifier bitmask).
+    /// @param packedEvent Packed key event from HidOpAwaitEvents.
+    /// @param tscHz Platform calibrated TSC frequency in Hz.
+    /// @param exec Active command executor.
+    /// @param log Console output line log.
+    /// @param parsed Reusable parsed command line buffer.
+    /// @param cmdResult Reusable command output table.
+    /// @param dirty Set true when the console screen needs repaint.
+    private func HandleKeyEvent(
+        packedEvent uint32,
+        tscHz uint64,
+        exec CommandExecutor,
+        log ConsoleLineLog,
+        parsed ParsedCommandLine,
+        cmdResult ConsoleTable,
+        ref dirty bool
+    ) void {
+        let code = packedEvent & 0xFFFFU
+        let mods = packedEvent >> 16
+        let ctrlHeld = (mods & InputNetworkProtocol.ModCtrl) != 0U
+
+        if ctrlHeld && (code == 108U || code == 76U) {
+            log.Clear()
+            _scrollUp = 0
+            dirty = true
+            return
+        }
+        if ctrlHeld && (code == 99U || code == 67U) {
+            _inputLen = 0
+            _caret = 0
+            _histCursor = -1
+            dirty = true
+            return
+        }
+
+        if code == 10U || code == 13U {
+            var pLen int32 = 0
+            TextBuf.AppendSlice(_promptTmp, ref pLen, 192, exec.CwdPath, 0, exec.CwdPathLen)
+            TextBuf.AppendLiteral(_promptTmp, ref pLen, 192, " > ")
+            TextBuf.AppendSlice(_promptTmp, ref pLen, 192, _inputBuf, 0, _inputLen)
+            log.PushSlice(_promptTmp, 0, pLen, 0xFF7DD3FCU)
+
+            if _inputLen > 0 {
+                PushHistory(_inputBuf, _inputLen)
+                let t0 = SipAbi.ReadTsc()
+                exec.ExecuteLine(_inputBuf, _inputLen, parsed, cmdResult)
+                let elapsedCycles = SipAbi.ReadTsc() - t0
+                let elapsedUs = if tscHz >= 1000000UL {
+                    elapsedCycles / (tscHz / 1000000UL)
+                } else {
+                    0UL
+                }
+                if exec.ClearRequested {
+                    log.Clear()
+                } else if cmdResult.Kind != ConsoleTable.KindEmpty {
+                    log.AppendResult(cmdResult)
+                    var fLen int32 = 0
+                    TextBuf.AppendLiteral(
+                        _footTmp,
+                        ref fLen,
+                        64,
+                        if cmdResult.Kind == ConsoleTable.KindError {
+                            "[err "
+                        } else {
+                            "[ok "
+                        }
+                    )
+                    TextBuf.AppendU64(_footTmp, ref fLen, 64, elapsedUs)
+                    TextBuf.AppendLiteral(_footTmp, ref fLen, 64, " us]")
+                    log.PushSlice(
+                        _footTmp,
+                        0,
+                        fLen,
+                        if cmdResult.Kind == ConsoleTable.KindError {
+                            0xFFF87171U
+                        } else {
+                            0xFF64748BU
+                        }
+                    )
+                }
+            }
+            _inputLen = 0
+            _caret = 0
+            _histCursor = -1
+            _scrollUp = 0
+            dirty = true
+            return
+        }
+
+        if code == 9U {
+            let sLen = CommandCompleter.SuggestSuffix(_inputBuf, _inputLen, _sugTmp, 32)
+            if sLen > 0 {
+                var i int32 = 0
+                while i < sLen && _inputLen < MaxInputLen {
+                    _inputBuf[_inputLen] = _sugTmp[i]
+                    _inputLen = _inputLen + 1
+                    i = i + 1
+                }
+                _caret = _inputLen
+                dirty = true
+            }
+            return
+        }
+
+        if code == 8U {
+            if _caret > 0 {
+                var i = _caret - 1
+                while i + 1 < _inputLen {
+                    _inputBuf[i] = _inputBuf[i + 1]
+                    i = i + 1
+                }
+                _inputLen = _inputLen - 1
+                _caret = _caret - 1
+                dirty = true
+            }
+            return
+        }
+
+        if code == InputNetworkProtocol.KeyDelete {
+            if _caret < _inputLen {
+                var i = _caret
+                while i + 1 < _inputLen {
+                    _inputBuf[i] = _inputBuf[i + 1]
+                    i = i + 1
+                }
+                _inputLen = _inputLen - 1
+                dirty = true
+            }
+            return
+        }
+
+        if code == InputNetworkProtocol.KeyLeft {
+            if _caret > 0 {
+                _caret = _caret - 1
+                dirty = true
+            }
+            return
+        }
+        if code == InputNetworkProtocol.KeyRight {
+            if _caret < _inputLen {
+                _caret = _caret + 1
+                dirty = true
+            }
+            return
+        }
+        if code == InputNetworkProtocol.KeyHome {
+            _caret = 0
+            dirty = true
+            return
+        }
+        if code == InputNetworkProtocol.KeyEnd {
+            _caret = _inputLen
+            dirty = true
+            return
+        }
+        if code == InputNetworkProtocol.KeyPageUp {
+            let maxScroll = log.Count()
+            _scrollUp = _scrollUp + 8
+            if _scrollUp > maxScroll {
+                _scrollUp = maxScroll
+            }
+            dirty = true
+            return
+        }
+        if code == InputNetworkProtocol.KeyPageDown {
+            _scrollUp = if _scrollUp > 8 {
+                _scrollUp - 8
+            } else {
+                0
+            }
+            dirty = true
+            return
+        }
+        if code == InputNetworkProtocol.KeyUp {
+            if _histCount > 0 {
+                let avail = if _histCount < MaxHistory {
+                    _histCount
+                } else {
+                    MaxHistory
+                }
+                if _histCursor + 1 < avail {
+                    _histCursor = _histCursor + 1
+                    LoadHistoryOffset(_histCursor)
+                    dirty = true
+                }
+            }
+            return
+        }
+        if code == InputNetworkProtocol.KeyDown {
+            if _histCursor > 0 {
+                _histCursor = _histCursor - 1
+                LoadHistoryOffset(_histCursor)
+                dirty = true
+            } else if _histCursor == 0 {
+                _histCursor = -1
+                _inputLen = 0
+                _caret = 0
+                dirty = true
+            }
+            return
+        }
+
+        if code >= 32U && code <= 126U && _inputLen < MaxInputLen {
+            var i = _inputLen
+            while i > _caret {
+                _inputBuf[i] = _inputBuf[i - 1]
+                i = i - 1
+            }
+            _inputBuf[_caret] = uint8(code)
+            _inputLen = _inputLen + 1
+            _caret = _caret + 1
+            _histCursor = -1
+            dirty = true
+        }
+    }
+
+    /// Pushes one executed command line into the ring history buffer.
+    /// @param line Source ASCII line buffer.
+    /// @param len Valid byte length.
+    private func PushHistory(line[]uint8, len int32) void {
+        let slot = _histCount % MaxHistory
+        let baseOff = slot * MaxInputLen
+        let cLen = if len > MaxInputLen {
+            MaxInputLen
+        } else {
+            len
+        }
+        var i int32 = 0
+        while i < cLen {
+            _histBuf[baseOff + i] = line[i]
+            i = i + 1
+        }
+        _histLens[slot] = cLen
+        _histCount = _histCount + 1
+    }
+
+    /// Loads command history at offset <paramref name="backOffset"/> (0 = most recent) into the active edit line.
+    /// @param backOffset Zero-based reverse history offset.
+    private func LoadHistoryOffset(backOffset int32) void {
+        let absIdx = _histCount - 1 - backOffset
+        if absIdx < 0 {
+            return
+        }
+        let slot = absIdx % MaxHistory
+        let baseOff = slot * MaxInputLen
+        let cLen = _histLens[slot]
+        var i int32 = 0
+        while i < cLen {
+            _inputBuf[i] = _histBuf[baseOff + i]
+            i = i + 1
+        }
+        _inputLen = cLen
+        _caret = cLen
+    }
+
+    /// Renders the header bar, scrollable log, and prompt into the shadow VMO and blits to the UEFI GOP framebuffer.
+    /// @param exec Active command executor supplying cwd and telemetry.
+    /// @param log Console output line log.
+    /// @param bootInfoBase Mapped read-only BasaltBootInfo v1 address, or 0.
+    private func RenderAndBlit(exec CommandExecutor, log ConsoleLineLog, bootInfoBase uint64) void {
+        let headerH = 34U * _scale
+        let promptH = 36U * _scale
+        let padX = 12U * _scale
+        let lineH = 20U * _scale
+
+        DesktopFont.FillRect(ShadowFbBase, _fbW, _fbH, 0U, 0U, _fbW, _fbH, 0xFF090F1AU)
+        DesktopFont.FillRect(ShadowFbBase, _fbW, _fbH, 0U, 0U, _fbW, headerH, 0xFF111827U)
+        DesktopFont.FillRect(ShadowFbBase, _fbW, _fbH, 0U, headerH - _scale, _fbW, _scale, 0xFF334155U)
+
+        var hLen int32 = 0
+        TextBuf.AppendLiteral(_hdrTmp, ref hLen, 160, "BASALT OS BASE")
+        if bootInfoBase != 0UL {
+            let cpus = SipAbi.ReadU32(bootInfoBase + 0x38UL)
+            TextBuf.AppendLiteral(_hdrTmp, ref hLen, 160, "  |  CPUs: ")
+            TextBuf.AppendU64(_hdrTmp, ref hLen, 160, uint64(cpus))
+        }
+        if exec.CachedTotalFrames > 0UL {
+            let usedFrames = if exec.CachedTotalFrames >= exec.CachedFreeFrames {
+                exec.CachedTotalFrames - exec.CachedFreeFrames
+            } else {
+                0UL
+            }
+            TextBuf.AppendLiteral(_hdrTmp, ref hLen, 160, "  |  Mem: ")
+            TextBuf.AppendHumanBytes(_hdrTmp, ref hLen, 160, usedFrames * 4096UL)
+            TextBuf.AppendLiteral(_hdrTmp, ref hLen, 160, " / ")
+            TextBuf.AppendHumanBytes(_hdrTmp, ref hLen, 160, exec.CachedTotalFrames * 4096UL)
+        }
+        let maxCols = int32((_fbW - (padX * 2U)) / (DesktopFont.GlyphWidth * _scale))
+        let _ = DesktopFont.DrawBuf(
+            ShadowFbBase,
+            _fbW,
+            _fbH,
+            padX,
+            9U * _scale,
+            _hdrTmp,
+            0,
+            hLen,
+            _scale,
+            0xFF38BDF8U,
+            maxCols
+        )
+
+        let promptY = if _fbH > promptH {
+            _fbH - promptH
+        } else {
+            headerH
+        }
+        let logTop = headerH + (8U * _scale)
+        let logAreaH = if promptY > logTop + (4U * _scale) {
+            promptY - logTop - (4U * _scale)
+        } else {
+            lineH
+        }
+        let visLines = int32(logAreaH / lineH)
+
+        let total = log.Count()
+        var endLine = total - _scrollUp
+        if endLine < 0 {
+            endLine = 0
+        }
+        var startLine = endLine - visLines
+        if startLine < 0 {
+            startLine = 0
+        }
+
+        let oldestAbs = if log.TotalLines > ConsoleLineLog.MaxLines {
+            log.TotalLines - ConsoleLineLog.MaxLines
+        } else {
+            0
+        }
+        var row int32 = 0
+        var idx = startLine
+        while idx < endLine && row < visLines {
+            let slot = (oldestAbs + idx) % ConsoleLineLog.MaxLines
+            let py = logTop + (uint32(row) * lineH)
+            let _ = DesktopFont.DrawBuf(
+                ShadowFbBase,
+                _fbW,
+                _fbH,
+                padX,
+                py,
+                log.Chars,
+                slot * ConsoleLineLog.LineCols,
+                log.Lens[slot],
+                _scale,
+                log.Colors[slot],
+                maxCols
+            )
+            idx = idx + 1
+            row = row + 1
+        }
+
+        DesktopFont.FillRect(ShadowFbBase, _fbW, _fbH, 0U, promptY, _fbW, promptH, 0xFF111827U)
+        DesktopFont.FillRect(ShadowFbBase, _fbW, _fbH, 0U, promptY, _fbW, _scale, 0xFF334155U)
+
+        let py = promptY + (9U * _scale)
+        let glyphW = DesktopFont.GlyphWidth * _scale
+        let pDrawn = DesktopFont.DrawBuf(
+            ShadowFbBase,
+            _fbW,
+            _fbH,
+            padX,
+            py,
+            exec.CwdPath,
+            0,
+            exec.CwdPathLen,
+            _scale,
+            0xFF38BDF8U,
+            24
+        )
+        var x = padX + (uint32(pDrawn) * glyphW)
+        x = DesktopFont.DrawLiteral(ShadowFbBase, _fbW, _fbH, x, py, " > ", _scale, 0xFF64748BU)
+
+        let inDrawn = DesktopFont.DrawBuf(
+            ShadowFbBase,
+            _fbW,
+            _fbH,
+            x,
+            py,
+            _inputBuf,
+            0,
+            _inputLen,
+            _scale,
+            0xFFF8FAFCU,
+            maxCols
+        )
+        let caretX = x + (uint32(_caret) * glyphW)
+        DesktopFont.FillRect(ShadowFbBase, _fbW, _fbH, caretX, py, 2U * _scale, 16U * _scale, 0xFF38BDF8U)
+
+        let sLen = CommandCompleter.SuggestSuffix(_inputBuf, _inputLen, _sugTmp, 32)
+        if sLen > 0 {
+            let sugX = x + (uint32(inDrawn) * glyphW)
+            let _ = DesktopFont.DrawBuf(ShadowFbBase, _fbW, _fbH, sugX, py, _sugTmp, 0, sLen, _scale, 0xFF475569U, 32)
+        }
+
+        BlitShadowToGop()
+    }
+
+    /// Blits the cacheable BGRA8888 shadow buffer into the UEFI GOP scanout framebuffer honoring stride and pixel format.
+    private func BlitShadowToGop() void {
+        let srcStride = uint64(_fbW) * 4UL
+        let dstStride = uint64(_fbStride) * 4UL
+        var y uint32 = 0U
+        while y < _fbH {
+            let srcRow = ShadowFbBase + (uint64(y) * srcStride)
+            let dstRow = GopFbBase + (uint64(y) * dstStride)
+            if _fbFormat == 1U {
+                SipAbi.MemCopy(dstRow, srcRow, srcStride)
+            } else {
+                var x uint32 = 0U
+                while x < _fbW {
+                    let bgra = SipAbi.ReadU32(srcRow + (uint64(x) * 4UL))
+                    let rgba = (bgra & 0xFF00FF00U) | ((bgra & 0x000000FFU) << 16) | ((bgra >> 16) & 0x000000FFU)
+                    SipAbi.WriteU32(dstRow + (uint64(x) * 4UL), rgba)
+                    x = x + 1U
+                }
+            }
+            y = y + 1U
+        }
+        SipAbi.MemoryFence()
+    }
+
+    /// Unmaps and closes bootstrap handles on early CONSOLE.EXE startup failure.
+    /// @param dirEp Supervisor directory endpoint handle.
+    /// @param dirRingVmo Derived directory ring VMO handle.
+    /// @param resVmo Derived console result VMO handle.
+    private func CleanupEarly(dirEp uint64, dirRingVmo uint64, resVmo uint64) void {
+        if dirRingVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, dirRingVmo, DirRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(dirRingVmo, 1UL)
+        }
+        if dirEp != 0UL {
+            let _ = SipAbi.CapRevoke(dirEp, 0UL)
+        }
+        if resVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, resVmo, ResultBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(resVmo, 1UL)
+        }
+    }
+}
