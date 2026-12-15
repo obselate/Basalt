@@ -621,8 +621,14 @@ public shared class AhciController {
             if now >= totalDeadline {
                 return false
             }
+            let remTicks = totalDeadline - now
+            let waitDelta = if remTicks < stepTicks {
+                remTicks
+            } else {
+                stepTicks
+            }
             var waitIdx uint64 = 0UL
-            let _ = SipAbi.WaitSetWait(0UL, hbaIrq, 1UL, SipAbi.WaitAny, now + stepTicks, out waitIdx)
+            let _ = SipAbi.WaitSetWait(0UL, hbaIrq, 1UL, SipAbi.WaitAny, waitDelta, out waitIdx)
         }
         return false
     }

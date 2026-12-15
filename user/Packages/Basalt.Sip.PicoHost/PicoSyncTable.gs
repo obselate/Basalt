@@ -723,7 +723,8 @@ public shared class PicoSyncTable {
         ReleaseSpinLock(0x04UL)
 
         var waitIdx uint64 = 0UL
-        let wSt = SipAbi.WaitSetWait(0UL, _waitRecvEp[slot], 1UL, SipAbi.WaitAny, deadlineTsc, out waitIdx)
+        let waitDelta = ComputeRelativeTimeout(deadlineTsc)
+        let wSt = SipAbi.WaitSetWait(0UL, _waitRecvEp[slot], 1UL, SipAbi.WaitAny, waitDelta, out waitIdx)
 
         AcquireSpinLock(0x04UL)
         _waitAddr[slot] = 0UL
@@ -775,7 +776,22 @@ public shared class PicoSyncTable {
         }
         var pollIdx uint64 = 0UL
         let _ = SipAbi.WaitSetWait(0UL, _waitRecvEp[slot], 1UL, SipAbi.WaitAny, 0UL, out pollIdx)
-        let _ = SipAbi.WaitSetWait(0UL, _waitRecvEp[slot], 1UL, SipAbi.WaitAny, deadlineTsc, out pollIdx)
+        let waitDelta = ComputeRelativeTimeout(deadlineTsc)
+        let _ = SipAbi.WaitSetWait(0UL, _waitRecvEp[slot], 1UL, SipAbi.WaitAny, waitDelta, out pollIdx)
+    }
+
+    /// Converts an absolute hardware TSC deadline into a relative Call 9 WaitSetWait timeout delta.
+    /// @param deadlineTsc Absolute TSC deadline, or SipAbi.NoDeadline for infinite wait.
+    /// @returns Remaining relative TSC tick delta, 0 when already expired, or SipAbi.NoDeadline.
+    private func ComputeRelativeTimeout(deadlineTsc uint64) uint64 {
+        if deadlineTsc == SipAbi.NoDeadline {
+            return SipAbi.NoDeadline
+        }
+        let now = PicoHostProgram.ReadTsc()
+        if deadlineTsc <= now {
+            return 0UL
+        }
+        return deadlineTsc - now
     }
 
     /// Sums reflected SYSCALL trap counts recorded across all active and completed Pico thread slots.
