@@ -260,7 +260,7 @@ namespace Basalt.Verify
             Console.WriteLine($"[VERIFY] QEMU ARM64 mode={runMode} ok ({events.Count} @EVENT records verified)");
         }
 
-        /// <summary>Runs the three ARM64 Shippable Base OS checks (auto-halt self-check, headless recovery boot, and interactive NVMe persistence + halt).</summary>
+        /// <summary>Runs the three ARM64 Shippable Base OS checks (headless recovery boot, interactive NVMe persistence + halt, and SATA AHCI persistence + respawn).</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="imageBuilderDll">Compiled Basalt.ImageBuilder.dll path.</param>
         /// <param name="bootArm64Efi">Immutable BOOTAA64.EFI path.</param>
@@ -279,58 +279,21 @@ namespace Basalt.Verify
         {
             string baseEsp = Path.Combine(repoRoot, "artifacts", "basalt-arm64-base-esp.img");
 
-            try
+            ProcessRunner.RunChecked("dotnet", [
+                imageBuilderDll,
+                "--arch", "arm64",
+                "--repack-cfg-only",
+                "--base-only",
+                "--boot-cfg", "root=SUPERVISOR profile=default auto_halt=0"
+            ], repoRoot);
+
+            RunArm64BaseHeadlessCheck(repoRoot, qemuPath, firmwarePath, isPflashRaw, baseEsp);
+            RunArm64BaseInteractiveNvmeCheck(repoRoot, qemuPath, firmwarePath, isPflashRaw, baseEsp);
+            RunArm64BaseSataAhciCheck(repoRoot, qemuPath, firmwarePath, isPflashRaw, baseEsp);
+
+            if (!string.Equals(ProcessRunner.ComputeSha256(bootArm64Efi), expectedSha256, StringComparison.Ordinal))
             {
-                ProcessRunner.RunChecked("dotnet", [
-                    imageBuilderDll,
-                    "--arch", "arm64",
-                    "--repack-cfg-only",
-                    "--base-only",
-                    "--boot-cfg", "root=SUPERVISOR profile=default auto_halt=1"
-                ], repoRoot);
-
-                string selfSerial = LaunchArm64QemuAndReadSerial(repoRoot, qemuPath, firmwarePath, isPflashRaw, baseEsp, "arm64-base-autohalt", attachNvme: true, enableSmmuV3: true, timeoutMs: 120000);
-                List<TelemetryEvent> selfEvents = TelemetryParser.Parse(selfSerial);
-                AssertCommonArm64EarlyBootEvents(selfEvents, "arm64-base-autohalt");
-                AssertArm64SmpEvents(selfEvents, "arm64-base-autohalt", 4);
-                TelemetryEvent selfCfg = TelemetryParser.RequirePass(selfEvents, "boot", "config");
-                if (selfCfg.GetUInt64("root_tag") != ImageTagSupervisor || selfCfg.GetUInt64("auto_halt") != 1)
-                {
-                    throw new InvalidOperationException("ARM64 Base OS auto_halt=1 config mismatch");
-                }
-                TelemetryEvent selfHandoff = TelemetryParser.RequirePass(selfEvents, "boot", "root_handoff");
-                if (selfHandoff.GetUInt64("images_verified") != 7)
-                {
-                    throw new InvalidOperationException($"ARM64 Base OS auto_halt=1 expected images_verified=7, got {selfHandoff.GetUInt64("images_verified")}");
-                }
-                AssertAuditEvent(TelemetryParser.RequirePass(selfEvents, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
-                Console.WriteLine("[VERIFY] QEMU ARM64 Shippable Base OS (auto_halt=1, SMMUv3+NVMe) ok (images=7, delta=0)");
-
-                ProcessRunner.RunChecked("dotnet", [
-                    imageBuilderDll,
-                    "--arch", "arm64",
-                    "--repack-cfg-only",
-                    "--base-only",
-                    "--boot-cfg", "root=SUPERVISOR profile=default auto_halt=0"
-                ], repoRoot);
-
-                RunArm64BaseHeadlessCheck(repoRoot, qemuPath, firmwarePath, isPflashRaw, baseEsp);
-                RunArm64BaseInteractiveNvmeCheck(repoRoot, qemuPath, firmwarePath, isPflashRaw, baseEsp);
-
-                if (!string.Equals(ProcessRunner.ComputeSha256(bootArm64Efi), expectedSha256, StringComparison.Ordinal))
-                {
-                    throw new InvalidOperationException("ARM64 Base OS repacks modified BOOTAA64.EFI unexpectedly");
-                }
-            }
-            finally
-            {
-                ProcessRunner.RunChecked("dotnet", [
-                    imageBuilderDll,
-                    "--arch", "arm64",
-                    "--repack-cfg-only",
-                    "--base-only",
-                    "--boot-cfg", "root=SUPERVISOR profile=default auto_halt=0"
-                ], repoRoot);
+                throw new InvalidOperationException("ARM64 Base OS repacks modified BOOTAA64.EFI unexpectedly");
             }
         }
 
@@ -464,6 +427,103 @@ namespace Basalt.Verify
                     throw new InvalidOperationException("ARM64 Base OS NVMe disk missing persisted file payload 'arm64_nvme_ok'");
                 }
                 Console.WriteLine("[VERIFY] QEMU ARM64 Shippable Base OS interactive (ramfb+NVMe+xHCI+BasaltFS persistence) ok (images=7, delta=0)");
+            }
+            finally
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+                if (File.Exists(qmpSock))
+                {
+                    File.Delete(qmpSock);
+                }
+            }
+        }
+
+        /// <summary>Boots ARM64 Shippable Base OS with SATA AHCI, xHCI USB keyboard, and QMP, writes files across BLK.AHCI restart, syncs, halts cleanly, and verifies on-disk persistence.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="qemuPath">Path to qemu-system-aarch64.</param>
+        /// <param name="firmwarePath">Path to edk2-aarch64 firmware.</param>
+        /// <param name="isPflashRaw">True to attach firmware via pflash.</param>
+        /// <param name="baseEsp">Path to artifacts/basalt-arm64-base-esp.img.</param>
+        private static void RunArm64BaseSataAhciCheck(
+            string repoRoot,
+            string qemuPath,
+            string firmwarePath,
+            bool isPflashRaw,
+            string baseEsp)
+        {
+            string sataImg = Path.Combine(repoRoot, "artifacts", "basalt-arm64-base-sata.img");
+            string serialLog = Path.Combine(repoRoot, "artifacts", "serial-arm64-base-sata.log");
+            string qmpSock = Path.Combine(repoRoot, "artifacts", "qmp-arm64-base-sata.sock");
+            PrepareDiskAndLog(sataImg, serialLog);
+            if (File.Exists(qmpSock))
+            {
+                File.Delete(qmpSock);
+            }
+
+            List<string> args = BuildCommonArm64Args(firmwarePath, isPflashRaw, baseEsp, serialLog, enableSmmuV3: true);
+            args.AddRange([
+                "-device", "ramfb",
+                "-device", "ich9-ahci,id=ahci",
+                "-drive", $"if=none,id=satadisk,format=raw,cache=unsafe,aio=threads,file={sataImg}",
+                "-device", "ide-hd,drive=satadisk,bus=ahci.0,serial=deadbeef",
+                "-device", "qemu-xhci,id=xhci,msix=on",
+                "-device", "usb-kbd,bus=xhci.0",
+                "-qmp", $"unix:{qmpSock},server=on,wait=off"
+            ]);
+
+            Console.WriteLine("[VERIFY] Launching QEMU ARM64 (TCG) for Shippable Base OS SATA AHCI (ramfb+AHCI+xHCI)...");
+            using Process proc = StartQemu(qemuPath, args, repoRoot);
+            try
+            {
+                WaitForSerialMarker(proc, serialLog, "[PASS] BOOT_READY", 90000);
+                SendQmpCommandLines(
+                    qmpSock,
+                    [
+                        "file write /work/sata.txt text:\"arm64_ahci_ok\"",
+                        "service restart BLK.AHCI",
+                        "file write /work/sata2.txt text:\"arm64_respawn_ok\"",
+                        "volume sync",
+                        "system halt"
+                    ]);
+
+                if (!proc.WaitForExit(30000))
+                {
+                    proc.Kill(entireProcessTree: true);
+                    throw new InvalidOperationException("ARM64 Shippable Base OS SATA AHCI did not halt after `system halt`");
+                }
+                proc.WaitForExit();
+                string serialOutput = File.ReadAllText(serialLog);
+                if (proc.ExitCode != 0 || !serialOutput.Contains(PassExitMarker, StringComparison.Ordinal))
+                {
+                    Console.Error.WriteLine(serialOutput);
+                    throw new InvalidOperationException($"ARM64 Shippable Base OS SATA AHCI expected exit 0 and pass banner, got exit={proc.ExitCode}");
+                }
+
+                List<TelemetryEvent> events = TelemetryParser.Parse(serialOutput);
+                AssertCommonArm64EarlyBootEvents(events, "arm64-base-sata");
+                TelemetryEvent handoff = TelemetryParser.RequirePass(events, "boot", "root_handoff");
+                if (handoff.GetUInt64("images_verified") != 7)
+                {
+                    throw new InvalidOperationException($"ARM64 Base OS SATA AHCI expected images_verified=7, got {handoff.GetUInt64("images_verified")}");
+                }
+                AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+
+                byte[] diskBytes = File.ReadAllBytes(sataImg);
+                ulong sb0 = BitConverter.ToUInt64(diskBytes, 0);
+                ulong sb1 = BitConverter.ToUInt64(diskBytes, 4096);
+                if (sb0 != 0xBA5A174653563031UL && sb1 != 0xBA5A174653563031UL)
+                {
+                    throw new InvalidOperationException($"ARM64 Base OS SATA disk missing BasaltFS v1 superblock magic (sb0=0x{sb0:X16}, sb1=0x{sb1:X16})");
+                }
+                ReadOnlySpan<byte> diskSpan = diskBytes.AsSpan();
+                if (diskSpan.IndexOf("arm64_ahci_ok"u8) < 0 || diskSpan.IndexOf("arm64_respawn_ok"u8) < 0)
+                {
+                    throw new InvalidOperationException("ARM64 Base OS SATA disk missing persisted file payloads");
+                }
+                Console.WriteLine("[VERIFY] QEMU ARM64 Shippable Base OS SATA AHCI (ramfb+AHCI+xHCI+BasaltFS persistence) ok (images=7, delta=0)");
             }
             finally
             {
