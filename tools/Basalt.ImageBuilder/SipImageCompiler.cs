@@ -14,6 +14,7 @@ namespace Basalt.ImageBuilder
         /// <param name="ringBenchOutExe">Destination PE32+ path for RINGBENCH.EXE.</param>
         /// <param name="picoHostOutExe">Destination PE32+ path for PICOHOST.EXE.</param>
         /// <param name="nvmeOutExe">Destination PE32+ path for NVME.EXE.</param>
+        /// <param name="ahciOutExe">Destination PE32+ path for AHCI.EXE.</param>
         /// <param name="fsOutExe">Destination PE32+ path for FS.EXE.</param>
         /// <param name="consoleOutExe">Destination PE32+ path for CONSOLE.EXE.</param>
         /// <param name="shellOutExe">Destination PE32+ path for SHELL.EXE.</param>
@@ -53,6 +54,7 @@ namespace Basalt.ImageBuilder
             string ringBenchOutExe,
             string picoHostOutExe,
             string nvmeOutExe,
+            string ahciOutExe,
             string fsOutExe,
             string consoleOutExe,
             string shellOutExe,
@@ -93,6 +95,7 @@ namespace Basalt.ImageBuilder
             string consoleCoreProj = Path.Combine(repoRoot, "user", "Base", "Basalt.ConsoleCore", "Basalt.ConsoleCore.gsproj");
             string supProj = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Supervisor", "Basalt.Sip.Supervisor.gsproj");
             string nvmeProj = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.NvmeDriver", "Basalt.Sip.NvmeDriver.gsproj");
+            string ahciProj = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.AhciDriver", "Basalt.Sip.AhciDriver.gsproj");
             string fsProj = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Fs", "Basalt.Sip.Fs.gsproj");
             string xhciProj = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.UsbInput", "Basalt.Sip.UsbInput.gsproj");
             string netProj = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Network", "Basalt.Sip.Network.gsproj");
@@ -116,6 +119,7 @@ namespace Basalt.ImageBuilder
             BuildDotnetProject(consoleCoreProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(supProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(nvmeProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(ahciProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(fsProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(xhciProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(netProj, repoRoot, noIncremental, runProcess);
@@ -282,6 +286,24 @@ namespace Basalt.ImageBuilder
                 [nvmeObj, sipAbiObj],
                 "0x140000000",
                 nvmeOutExe,
+                runProcess);
+
+            string ahciDll = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.AhciDriver", "bin", "Release", "net11.0", "Basalt.Sip.AhciDriver.dll");
+            string ahciObj = Path.Combine(objDir, "Basalt.Sip.AhciDriver.obj");
+            CompileAndLinkSip(
+                repoRoot,
+                ilcPath,
+                ahciDll,
+                sdkInputs,
+                sipHeapDll,
+                sipRuntimeDll,
+                zeroCoreDll,
+                sysRuntimeDll,
+                sysInteropDll,
+                ahciObj,
+                [ahciObj, sipAbiObj],
+                "0x140000000",
+                ahciOutExe,
                 runProcess);
 
             string fsDll = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Fs", "bin", "Release", "net11.0", "Basalt.Sip.Fs.dll");

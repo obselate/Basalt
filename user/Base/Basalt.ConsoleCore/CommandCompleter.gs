@@ -438,6 +438,10 @@ public shared class CommandCompleter {
             if n > 0 {
                 return n
             }
+            n = MatchLiteralPrefix("BLK.AHCI", buf, pOff, pLen, dst, cap)
+            if n > 0 {
+                return n
+            }
             n = MatchLiteralPrefix("FS.ROOT", buf, pOff, pLen, dst, cap)
             if n > 0 {
                 return n

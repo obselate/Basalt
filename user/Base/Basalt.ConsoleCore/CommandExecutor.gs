@@ -121,7 +121,7 @@ public class CommandExecutor {
     /// Last cached Ring-0 total memory page count (4 KiB frames) for top-bar telemetry.
     public var CachedTotalFrames uint64 = 0UL
 
-    /// Last cached volume backend identifier (1=NVMe, 2=USB-GPT, 3=RAMDisk).
+    /// Last cached volume backend identifier (1=NVMe, 2=USB-GPT, 3=RAMDisk, 4=SATA-AHCI).
     public var CachedVolumeKind uint32 = 0U
 
     /// Last cached volume total 4 KiB blocks.
@@ -312,7 +312,9 @@ public class CommandExecutor {
             out b3
         ) == SipServiceProtocol
             .RpcOk {
-            if b0 == SipServiceProtocol.ServiceTagBlockUsb {
+            if b0 == SipServiceProtocol.ServiceTagBlockAhci {
+                CachedVolumeKind = 4U
+            } else if b0 == SipServiceProtocol.ServiceTagBlockUsb {
                 CachedVolumeKind = 2U
             } else if b3 == SipServiceProtocol.RamDiskSerialMagic {
                 CachedVolumeKind = 3U
@@ -818,7 +820,9 @@ public class CommandExecutor {
             AddKvLiteral(
                 result,
                 "volume_backend",
-                if CachedVolumeKind == 2U {
+                if CachedVolumeKind == 4U {
+                    "SATA-AHCI"
+                } else if CachedVolumeKind == 2U {
                     "USB-GPT"
                 } else if CachedVolumeKind == 1U {
                     "NVMe"
@@ -1506,7 +1510,9 @@ public class CommandExecutor {
             AddKvLiteral(
                 result,
                 "backend",
-                if CachedVolumeKind == 2U {
+                if CachedVolumeKind == 4U {
+                    "BLK.AHCI (PCIe SATA AHCI)"
+                } else if CachedVolumeKind == 2U {
                     "BLK.USB (GPT BasaltFS)"
                 } else if CachedVolumeKind == 1U {
                     "BLK.NVME (GPT BasaltFS)"
@@ -3217,6 +3223,9 @@ public class CommandExecutor {
         let subCls = (cls24 >> 8) & 0xFFU
         if cls24 == 0x010802U {
             return "NVMe Storage"
+        }
+        if cls24 == 0x010601U {
+            return "SATA AHCI"
         }
         if cls24 == 0x0C0330U {
             return "USB xHCI"

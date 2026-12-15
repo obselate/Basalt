@@ -5,6 +5,9 @@ public shared class SipServiceProtocol {
     /// 8-byte little-endian ASCII image tag for NVME.EXE.
     public const ImageTagNvme uint64 = 0x00000000454D564EUL
 
+    /// 8-byte little-endian ASCII image tag for AHCI.EXE.
+    public const ImageTagAhci uint64 = 0x0000000049434841UL
+
     /// 8-byte little-endian ASCII image tag for FS.EXE.
     public const ImageTagFs uint64 = 0x0000000000005346UL
 
@@ -22,6 +25,9 @@ public shared class SipServiceProtocol {
 
     /// 8-byte little-endian ASCII service tag for the Ring-3 NVMe block driver (BLK.NVME).
     public const ServiceTagBlockNvme uint64 = 0x454D564E2E4B4C42UL
+
+    /// 8-byte little-endian ASCII service tag for the Ring-3 PCIe AHCI SATA block driver (BLK.AHCI).
+    public const ServiceTagBlockAhci uint64 = 0x494348412E4B4C42UL
 
     /// 8-byte little-endian ASCII service tag for the Ring-3 USB Mass Storage block driver (BLK.USB).
     public const ServiceTagBlockUsb uint64 = 0x004253552E4B4C42UL

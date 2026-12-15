@@ -37,6 +37,9 @@ namespace Basalt.ImageBuilder
             string nvmeExe = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "NVME.repro.EXE")
                 : Path.Combine(efiBasaltDir, "NVME.EXE");
+            string ahciExe = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "AHCI.repro.EXE")
+                : Path.Combine(efiBasaltDir, "AHCI.EXE");
             string fsExe = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "FS.repro.EXE")
                 : Path.Combine(efiBasaltDir, "FS.EXE");
@@ -135,7 +138,7 @@ namespace Basalt.ImageBuilder
 
             if (!options.RepackCfgOnly)
             {
-                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, fsExe, consoleExe, shellExe, sysQualExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiClientCurrentExe, diagnosticsExe, xhciExe, netExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, options.NoIncremental))
+                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, ahciExe, fsExe, consoleExe, shellExe, sysQualExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiClientCurrentExe, diagnosticsExe, xhciExe, netExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, options.NoIncremental))
                 {
                     return 1;
                 }
@@ -158,6 +161,7 @@ namespace Basalt.ImageBuilder
                 !File.Exists(ringBenchExe) ||
                 !File.Exists(picoHostExe) ||
                 !File.Exists(nvmeExe) ||
+                !File.Exists(ahciExe) ||
                 !File.Exists(fsExe) ||
                 !File.Exists(consoleExe) ||
                 !File.Exists(shellExe) ||
@@ -192,10 +196,10 @@ namespace Basalt.ImageBuilder
                 return 1;
             }
 
-            PackEspImage(bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, fsExe, consoleExe, shellExe, sysQualExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiV1StagedExe, diagnosticsExe, xhciExe, netExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
+            PackEspImage(bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, ahciExe, fsExe, consoleExe, shellExe, sysQualExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiV1StagedExe, diagnosticsExe, xhciExe, netExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
             if (!options.RepackCfgOnly)
             {
-                StageAndPackBaseOs(artifactsDir, bootEfi, supervisorExe, nvmeExe, fsExe, xhciExe, netExe, consoleExe);
+                StageAndPackBaseOs(artifactsDir, bootEfi, supervisorExe, nvmeExe, ahciExe, fsExe, xhciExe, netExe, consoleExe);
                 StageOptionalPackages(artifactsDir, gpuDrvExe, compExe, shellExe, picoHostExe);
             }
             return 0;
@@ -209,6 +213,7 @@ namespace Basalt.ImageBuilder
         /// <param name="ringBenchExe">Destination PE32+ path for RINGBENCH.EXE.</param>
         /// <param name="picoHostExe">Destination PE32+ path for PICOHOST.EXE.</param>
         /// <param name="nvmeExe">Destination PE32+ path for NVME.EXE.</param>
+        /// <param name="ahciExe">Destination PE32+ path for AHCI.EXE.</param>
         /// <param name="fsExe">Destination PE32+ path for FS.EXE.</param>
         /// <param name="consoleExe">Destination PE32+ path for CONSOLE.EXE.</param>
         /// <param name="shellExe">Destination PE32+ path for SHELL.EXE.</param>
@@ -248,6 +253,7 @@ namespace Basalt.ImageBuilder
             string ringBenchExe,
             string picoHostExe,
             string nvmeExe,
+            string ahciExe,
             string fsExe,
             string consoleExe,
             string shellExe,
@@ -358,6 +364,7 @@ namespace Basalt.ImageBuilder
                 ringBenchExe,
                 picoHostExe,
                 nvmeExe,
+                ahciExe,
                 fsExe,
                 consoleExe,
                 shellExe,
@@ -399,6 +406,7 @@ namespace Basalt.ImageBuilder
         /// <param name="ringBenchExe">Compiled RINGBENCH.EXE Ring-3 G# SIP path.</param>
         /// <param name="picoHostExe">Compiled PICOHOST.EXE Ring-3 G# SIP path.</param>
         /// <param name="nvmeExe">Compiled NVME.EXE Ring-3 G# NVMe driver SIP path.</param>
+        /// <param name="ahciExe">Compiled AHCI.EXE Ring-3 G# SATA AHCI driver SIP path.</param>
         /// <param name="fsExe">Compiled FS.EXE Ring-3 G# BasaltFS v1 filesystem SIP path.</param>
         /// <param name="consoleExe">Compiled CONSOLE.EXE Ring-3 G# Shippable Base text console SIP path.</param>
         /// <param name="shellExe">Compiled SHELL.EXE Ring-3 G# desktop shell SIP path.</param>
@@ -438,6 +446,7 @@ namespace Basalt.ImageBuilder
             string ringBenchExe,
             string picoHostExe,
             string nvmeExe,
+            string ahciExe,
             string fsExe,
             string consoleExe,
             string shellExe,
@@ -484,6 +493,7 @@ namespace Basalt.ImageBuilder
                     new Fat32PartitionWriter.StagedFile("RINGBENCH.EXE", ringBenchExe),
                     new Fat32PartitionWriter.StagedFile("PICOHOST.EXE", picoHostExe),
                     new Fat32PartitionWriter.StagedFile("NVME.EXE", nvmeExe),
+                    new Fat32PartitionWriter.StagedFile("AHCI.EXE", ahciExe),
                     new Fat32PartitionWriter.StagedFile("FS.EXE", fsExe),
                     new Fat32PartitionWriter.StagedFile("CONSOLE.EXE", consoleExe),
                     new Fat32PartitionWriter.StagedFile("SHELL.EXE", shellExe),
@@ -525,6 +535,7 @@ namespace Basalt.ImageBuilder
         /// <param name="bootEfi">Compiled BOOTX64.EFI path.</param>
         /// <param name="supervisorExe">Compiled SUPERVISOR.EXE path.</param>
         /// <param name="nvmeExe">Compiled NVME.EXE path.</param>
+        /// <param name="ahciExe">Compiled AHCI.EXE path.</param>
         /// <param name="fsExe">Compiled FS.EXE path.</param>
         /// <param name="xhciExe">Compiled XHCI.EXE path.</param>
         /// <param name="netExe">Compiled NET.EXE path.</param>
@@ -534,6 +545,7 @@ namespace Basalt.ImageBuilder
             string bootEfi,
             string supervisorExe,
             string nvmeExe,
+            string ahciExe,
             string fsExe,
             string xhciExe,
             string netExe,
@@ -552,6 +564,7 @@ namespace Basalt.ImageBuilder
             string stagedBootEfi = Path.Combine(baseBootDir, "BOOTX64.EFI");
             string stagedSup = Path.Combine(baseBasaltDir, "SUPERVISOR.EXE");
             string stagedNvme = Path.Combine(baseBasaltDir, "NVME.EXE");
+            string stagedAhci = Path.Combine(baseBasaltDir, "AHCI.EXE");
             string stagedFs = Path.Combine(baseBasaltDir, "FS.EXE");
             string stagedXhci = Path.Combine(baseBasaltDir, "XHCI.EXE");
             string stagedNet = Path.Combine(baseBasaltDir, "NET.EXE");
@@ -561,6 +574,7 @@ namespace Basalt.ImageBuilder
             File.Copy(bootEfi, stagedBootEfi, overwrite: true);
             File.Copy(supervisorExe, stagedSup, overwrite: true);
             File.Copy(nvmeExe, stagedNvme, overwrite: true);
+            File.Copy(ahciExe, stagedAhci, overwrite: true);
             File.Copy(fsExe, stagedFs, overwrite: true);
             File.Copy(xhciExe, stagedXhci, overwrite: true);
             File.Copy(netExe, stagedNet, overwrite: true);
@@ -576,6 +590,7 @@ namespace Basalt.ImageBuilder
                     new Fat32PartitionWriter.StagedFile("BOOT.CFG", stagedBootCfg),
                     new Fat32PartitionWriter.StagedFile("SUPERVISOR.EXE", stagedSup),
                     new Fat32PartitionWriter.StagedFile("NVME.EXE", stagedNvme),
+                    new Fat32PartitionWriter.StagedFile("AHCI.EXE", stagedAhci),
                     new Fat32PartitionWriter.StagedFile("FS.EXE", stagedFs),
                     new Fat32PartitionWriter.StagedFile("XHCI.EXE", stagedXhci),
                     new Fat32PartitionWriter.StagedFile("NET.EXE", stagedNet),
@@ -586,6 +601,7 @@ namespace Basalt.ImageBuilder
                 new FileInfo(stagedBootEfi).Length +
                 new FileInfo(stagedSup).Length +
                 new FileInfo(stagedNvme).Length +
+                new FileInfo(stagedAhci).Length +
                 new FileInfo(stagedFs).Length +
                 new FileInfo(stagedXhci).Length +
                 new FileInfo(stagedNet).Length +
