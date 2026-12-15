@@ -62,12 +62,12 @@ namespace Basalt.Kernel.Arch.Arm64
             for (nuint i = 0; i < systemTable->NumberOfTableEntries; i++)
             {
                 EfiConfigurationTable* entry = systemTable->ConfigurationTable + i;
-                if (entry->VendorGuid.Equals(acpi20))
+                if (entry->VendorGuid.EqualsGuid(in acpi20))
                 {
                     AcpiRsdpPhys = (ulong)entry->VendorTable;
                     break;
                 }
-                if (fallback10 == 0UL && entry->VendorGuid.Equals(acpi10))
+                if (fallback10 == 0UL && entry->VendorGuid.EqualsGuid(in acpi10))
                 {
                     fallback10 = (ulong)entry->VendorTable;
                 }

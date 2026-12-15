@@ -66,7 +66,6 @@
 .globl AsmVolatileWriteU64
 .globl RhpFallbackFailFast
 .globl RhpGcPoll
-.globl RhpNewFast
 .globl RhpPInvoke
 .globl RhpPInvokeReturn
 .globl RhpReversePInvoke
@@ -955,7 +954,6 @@ RhpReversePInvoke:
 RhpReversePInvokeReturn:
     ret
 
-RhpNewFast:
 RhpFallbackFailFast:
     msr daifset, #0xF
 1:

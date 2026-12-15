@@ -56,6 +56,33 @@ namespace Basalt.Kernel.Platform
         /// <summary>ACPI SPCR 4-byte signature ("SPCR").</summary>
         internal const uint SpcrSignature = 0x52435053u;
 
+        /// <summary>Reads an unaligned 16-bit little-endian integer from a packed ACPI byte buffer.</summary>
+        /// <param name="ptr">Pointer to the first byte of the 16-bit value.</param>
+        /// <returns>Decoded 16-bit unsigned integer.</returns>
+        internal static ushort ReadU16Le(byte* ptr)
+        {
+            return (ushort)(ptr[0] | ((uint)ptr[1] << 8));
+        }
+
+        /// <summary>Reads an unaligned 32-bit little-endian integer from a packed ACPI byte buffer.</summary>
+        /// <param name="ptr">Pointer to the first byte of the 32-bit value.</param>
+        /// <returns>Decoded 32-bit unsigned integer.</returns>
+        internal static uint ReadU32Le(byte* ptr)
+        {
+            return (uint)ptr[0]
+                | ((uint)ptr[1] << 8)
+                | ((uint)ptr[2] << 16)
+                | ((uint)ptr[3] << 24);
+        }
+
+        /// <summary>Reads an unaligned 64-bit little-endian integer from a packed ACPI byte buffer.</summary>
+        /// <param name="ptr">Pointer to the first byte of the 64-bit value.</param>
+        /// <returns>Decoded 64-bit unsigned integer.</returns>
+        internal static ulong ReadU64Le(byte* ptr)
+        {
+            return (ulong)ReadU32Le(ptr) | ((ulong)ReadU32Le(ptr + 4) << 32);
+        }
+
         /// <summary>Verifies that the sum of <paramref name="length"/> bytes at <paramref name="ptr"/> equals 0 modulo 256.</summary>
         /// <param name="ptr">Pointer to the first byte of the ACPI structure.</param>
         /// <param name="length">Byte length to sum.</param>
@@ -90,31 +117,40 @@ namespace Basalt.Kernel.Platform
                 return false;
             }
 
-            AcpiRsdp20* rsdp = (AcpiRsdp20*)KernelPlatform.PhysToVirt(rsdpPhys);
-            if (rsdp->Signature != RsdpSignature || !VerifyChecksum((byte*)rsdp, 20u))
+            byte* rsdpBytes = (byte*)KernelPlatform.PhysToVirt(rsdpPhys);
+            if (ReadU64Le(rsdpBytes) != RsdpSignature || !VerifyChecksum(rsdpBytes, 20u))
             {
                 return false;
             }
 
-            if (rsdp->Revision >= 2 && rsdp->Length >= 36u && rsdp->XsdtAddress != 0UL && VerifyChecksum((byte*)rsdp, rsdp->Length))
+            byte revision = rsdpBytes[15];
+            uint rsdtAddr = ReadU32Le(rsdpBytes + 16);
+            uint rsdpLen = ReadU32Le(rsdpBytes + 20);
+            ulong xsdtAddr = ReadU64Le(rsdpBytes + 24);
+
+            if (revision >= 2 && rsdpLen >= 36u && xsdtAddr != 0UL && VerifyChecksum(rsdpBytes, rsdpLen))
             {
-                AcpiSdtHeader* xsdt = (AcpiSdtHeader*)KernelPlatform.PhysToVirt(rsdp->XsdtAddress);
-                if (xsdt->Signature == XsdtSignature && xsdt->Length >= 36u && VerifyChecksum((byte*)xsdt, xsdt->Length))
+                byte* xsdt = (byte*)KernelPlatform.PhysToVirt(xsdtAddr);
+                uint xsdtSig = ReadU32Le(xsdt);
+                uint xsdtLen = ReadU32Le(xsdt + 4);
+                if (xsdtSig == XsdtSignature && xsdtLen >= 36u && VerifyChecksum(xsdt, xsdtLen))
                 {
-                    entriesPtr = (byte*)xsdt + 36;
-                    entryCount = (xsdt->Length - 36u) >> 3;
+                    entriesPtr = xsdt + 36;
+                    entryCount = (xsdtLen - 36u) >> 3;
                     is64Bit = true;
                     return true;
                 }
             }
 
-            if (rsdp->RsdtAddress != 0u)
+            if (rsdtAddr != 0u)
             {
-                AcpiSdtHeader* rsdt = (AcpiSdtHeader*)KernelPlatform.PhysToVirt(rsdp->RsdtAddress);
-                if (rsdt->Signature == RsdtSignature && rsdt->Length >= 36u && VerifyChecksum((byte*)rsdt, rsdt->Length))
+                byte* rsdt = (byte*)KernelPlatform.PhysToVirt(rsdtAddr);
+                uint rsdtSig = ReadU32Le(rsdt);
+                uint rsdtLen = ReadU32Le(rsdt + 4);
+                if (rsdtSig == RsdtSignature && rsdtLen >= 36u && VerifyChecksum(rsdt, rsdtLen))
                 {
-                    entriesPtr = (byte*)rsdt + 36;
-                    entryCount = (rsdt->Length - 36u) >> 2;
+                    entriesPtr = rsdt + 36;
+                    entryCount = (rsdtLen - 36u) >> 2;
                     is64Bit = false;
                     return true;
                 }

@@ -105,17 +105,19 @@ namespace Basalt.Kernel.Arch.Arm64
             }
             for (uint i = 0; i < entryCount; i++)
             {
-                ulong tablePhys = is64Bit ? ((ulong*)entriesPtr)[i] : (ulong)((uint*)entriesPtr)[i];
+                ulong tablePhys = is64Bit ? AcpiSdt.ReadU64Le(entriesPtr + (i * 8u)) : (ulong)AcpiSdt.ReadU32Le(entriesPtr + (i * 4u));
                 if (tablePhys == 0UL)
                 {
                     continue;
                 }
-                AcpiSdtHeader* header = (AcpiSdtHeader*)KernelPlatform.PhysToVirt(tablePhys);
-                if (header->Length >= 56u && header->Signature == SpcrSignature && AcpiSdt.VerifyChecksum((byte*)header, header->Length))
+                byte* header = (byte*)KernelPlatform.PhysToVirt(tablePhys);
+                uint sig = AcpiSdt.ReadU32Le(header);
+                uint len = AcpiSdt.ReadU32Le(header + 4);
+                if (len >= 56u && sig == SpcrSignature && AcpiSdt.VerifyChecksum(header, len))
                 {
-                    byte ifaceType = ((byte*)header)[36];
-                    byte addrSpace = ((byte*)header)[40];
-                    ulong baseAddr = *(ulong*)(((byte*)header) + 44);
+                    byte ifaceType = header[36];
+                    byte addrSpace = header[40];
+                    ulong baseAddr = AcpiSdt.ReadU64Le(header + 44);
                     if ((ifaceType == 3u || ifaceType == 0x0Eu) && addrSpace == 0u && baseAddr != 0UL && (baseAddr & 0xFFFUL) == 0UL)
                     {
                         SpcrUartBasePhys = baseAddr;
@@ -161,41 +163,43 @@ namespace Basalt.Kernel.Arch.Arm64
             bool foundMadt = false;
             for (uint i = 0; i < entryCount; i++)
             {
-                ulong tablePhys = is64Bit ? ((ulong*)entriesPtr)[i] : (ulong)((uint*)entriesPtr)[i];
+                ulong tablePhys = is64Bit ? AcpiSdt.ReadU64Le(entriesPtr + (i * 8u)) : (ulong)AcpiSdt.ReadU32Le(entriesPtr + (i * 4u));
                 if (tablePhys == 0UL)
                 {
                     continue;
                 }
-                AcpiSdtHeader* header = (AcpiSdtHeader*)KernelPlatform.PhysToVirt(tablePhys);
-                if (header->Length < 36u || !AcpiSdt.VerifyChecksum((byte*)header, header->Length))
+                byte* header = (byte*)KernelPlatform.PhysToVirt(tablePhys);
+                uint sig = AcpiSdt.ReadU32Le(header);
+                uint len = AcpiSdt.ReadU32Le(header + 4);
+                if (len < 36u || !AcpiSdt.VerifyChecksum(header, len))
                 {
                     continue;
                 }
 
-                if (header->Signature == MadtSignature)
+                if (sig == MadtSignature)
                 {
-                    ParseMadt((byte*)header, header->Length);
+                    ParseMadt(header, len);
                     foundMadt = true;
                 }
-                else if (header->Signature == FadtSignature && header->Length >= 131u)
+                else if (sig == FadtSignature && len >= 131u)
                 {
-                    ushort armBootArch = *(ushort*)(((byte*)header) + 129);
+                    ushort armBootArch = AcpiSdt.ReadU16Le(header + 129);
                     PsciCompliant = (armBootArch & 1u) != 0u;
                     PsciUseHvc = (armBootArch & 2u) != 0u;
                 }
-                else if (header->Signature == GtdtSignature && header->Length >= 64u)
+                else if (sig == GtdtSignature && len >= 64u)
                 {
-                    uint el1Gsiv = *(uint*)(((byte*)header) + 56);
+                    uint el1Gsiv = AcpiSdt.ReadU32Le(header + 56);
                     if (el1Gsiv >= 16u && el1Gsiv < 32u)
                     {
                         El1PhysTimerGsiv = el1Gsiv;
                     }
                 }
-                else if (header->Signature == SpcrSignature && header->Length >= 56u)
+                else if (sig == SpcrSignature && len >= 56u)
                 {
-                    byte ifaceType = ((byte*)header)[36];
-                    byte addrSpace = ((byte*)header)[40];
-                    ulong baseAddr = *(ulong*)(((byte*)header) + 44);
+                    byte ifaceType = header[36];
+                    byte addrSpace = header[40];
+                    ulong baseAddr = AcpiSdt.ReadU64Le(header + 44);
                     if ((ifaceType == 3u || ifaceType == 0x0Eu) && addrSpace == 0u && baseAddr != 0UL && (baseAddr & 0xFFFUL) == 0UL)
                     {
                         SpcrUartBasePhys = baseAddr;
@@ -231,11 +235,11 @@ namespace Basalt.Kernel.Arch.Arm64
 
                 if (entryType == 0x0Bu && entryLen >= 76u)
                 {
-                    uint flags = *(uint*)(table + offset + 12u);
+                    uint flags = AcpiSdt.ReadU32Le(table + offset + 12u);
                     bool enabled = (flags & 0x1u) != 0u || (flags & 0x8u) != 0u;
                     if (enabled)
                     {
-                        ulong mpidr = MaskMpidrAffinity(*(ulong*)(table + offset + 68u));
+                        ulong mpidr = MaskMpidrAffinity(AcpiSdt.ReadU64Le(table + offset + 68u));
                         totalFound++;
                         if (mpidr == BspMpidr)
                         {
@@ -263,7 +267,7 @@ namespace Basalt.Kernel.Arch.Arm64
                     }
                     if (entryLen >= 68u && GicrBasePhys == 0UL)
                     {
-                        ulong perCpuGicr = *(ulong*)(table + offset + 60u);
+                        ulong perCpuGicr = AcpiSdt.ReadU64Le(table + offset + 60u);
                         if (perCpuGicr != 0UL && (perCpuGicr & 0xFFFUL) == 0UL)
                         {
                             GicrBasePhys = perCpuGicr;
@@ -272,7 +276,7 @@ namespace Basalt.Kernel.Arch.Arm64
                 }
                 else if (entryType == 0x0Cu && entryLen >= 24u)
                 {
-                    ulong gicdPhys = *(ulong*)(table + offset + 8u);
+                    ulong gicdPhys = AcpiSdt.ReadU64Le(table + offset + 8u);
                     if (gicdPhys != 0UL && (gicdPhys & 0xFFFUL) == 0UL)
                     {
                         GicdBasePhys = gicdPhys;
@@ -280,8 +284,8 @@ namespace Basalt.Kernel.Arch.Arm64
                 }
                 else if (entryType == 0x0Eu && entryLen >= 16u)
                 {
-                    ulong gicrPhys = *(ulong*)(table + offset + 4u);
-                    uint gicrLen = *(uint*)(table + offset + 12u);
+                    ulong gicrPhys = AcpiSdt.ReadU64Le(table + offset + 4u);
+                    uint gicrLen = AcpiSdt.ReadU32Le(table + offset + 12u);
                     if (gicrPhys != 0UL && (gicrPhys & 0xFFFUL) == 0UL && gicrLen >= 0x20000u && GicrBasePhys == 0UL)
                     {
                         GicrBasePhys = gicrPhys;
@@ -290,8 +294,8 @@ namespace Basalt.Kernel.Arch.Arm64
                 }
                 else if (entryType == 0x0Fu && entryLen >= 20u)
                 {
-                    uint itsId = *(uint*)(table + offset + 4u);
-                    ulong gitsPhys = *(ulong*)(table + offset + 8u);
+                    uint itsId = AcpiSdt.ReadU32Le(table + offset + 4u);
+                    ulong gitsPhys = AcpiSdt.ReadU64Le(table + offset + 8u);
                     if (gitsPhys != 0UL && (gitsPhys & 0xFFFUL) == 0UL && GitsBasePhys == 0UL)
                     {
                         GitsId = itsId;
