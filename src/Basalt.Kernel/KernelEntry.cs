@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Basalt.Kernel.Arch;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Audit;
 using Basalt.Kernel.Memory;
@@ -9,22 +10,29 @@ using Basalt.Kernel.Uefi;
 
 namespace Basalt.Kernel
 {
-    /// <summary>Static 64 KiB buffer capturing the UEFI physical memory map prior to ExitBootServices.</summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct MemoryMapBuffer64KiB
-    {
-        /// <summary>Raw 64 KiB memory map byte array.</summary>
-        internal fixed byte Bytes[65536];
-    }
-
     /// <summary>Implements the UEFI EfiMain entry point, higher-half pivot, SMP and IOMMU bring-up, and Ring-3 root task handoff.</summary>
     internal static unsafe class KernelEntry
     {
-        /// <summary>Static memory map capture buffer.</summary>
-        internal static MemoryMapBuffer64KiB MemoryMap;
+        /// <summary>UEFI AllocatePages mode allocating any available physical address.</summary>
+        private const uint AllocateAnyPages = 0u;
+
+        /// <summary>UEFI AllocatePages mode requesting pages at or below the supplied physical address ceiling.</summary>
+        private const uint AllocateMaxAddress = 1u;
+
+        /// <summary>UEFI memory type preserved across ExitBootServices as non-conventional loader data.</summary>
+        private const uint EfiLoaderData = 2u;
+
+        /// <summary>UEFI status code indicating the supplied memory-map buffer was too small.</summary>
+        private const ulong EfiBufferTooSmall = 0x8000000000000005UL;
 
         /// <summary>Parsed boot configuration preserved across the permanent higher-half stack pivot.</summary>
         private static BootConfig _bootConfig;
+
+        /// <summary>Physical address of the dynamically allocated UEFI memory-map EfiLoaderData buffer.</summary>
+        private static ulong _savedMapPhys;
+
+        /// <summary>Number of 4 KiB pages backing <see cref="_savedMapPhys"/>.</summary>
+        private static ulong _savedMapPages;
 
         /// <summary>Captured UEFI memory map valid byte length preserved for SMP low-memory trampoline selection.</summary>
         private static nuint _savedMapSize;
@@ -32,48 +40,116 @@ namespace Basalt.Kernel
         /// <summary>Captured UEFI memory descriptor stride preserved for SMP low-memory trampoline selection.</summary>
         private static nuint _savedDescSize;
 
-        /// <summary>Retries GetMemoryMap and ExitBootServices until firmware relinquishes platform ownership.</summary>
+        /// <summary>Dynamically sizes an EfiLoaderData buffer and retries GetMemoryMap and ExitBootServices until firmware relinquishes platform ownership.</summary>
         /// <param name="imageHandle">UEFI image handle passed to EfiMain.</param>
         /// <param name="systemTable">UEFI system table passed to EfiMain.</param>
+        /// <param name="mapPhys">Receives the 4 KiB-aligned physical address of the memory-map buffer.</param>
+        /// <param name="mapPages">Receives the count of 4 KiB pages allocated for the memory-map buffer.</param>
         /// <param name="mapSize">Receives the valid byte length of the captured memory map.</param>
         /// <param name="descriptorSize">Receives the stride in bytes of each descriptor entry.</param>
         /// <returns>True once ExitBootServices succeeds.</returns>
         private static bool ExitUefiBootServices(
             void* imageHandle,
             EfiSystemTable* systemTable,
+            out ulong mapPhys,
+            out ulong mapPages,
             out nuint mapSize,
             out nuint descriptorSize)
         {
+            mapPhys = 0UL;
+            mapPages = 0UL;
             mapSize = 0;
             descriptorSize = 0;
 
-            fixed (MemoryMapBuffer64KiB* mapStorage = &MemoryMap)
+            EfiBootServices* bs = systemTable->BootServices;
+            ulong bufPhys = 0UL;
+            ulong bufPages = 0UL;
+            nuint probeSize = 0;
+            nuint probeKey = 0;
+            nuint probeDesc = 0;
+            uint probeVer = 0;
+            bs->GetMemoryMap(&probeSize, null, &probeKey, &probeDesc, &probeVer);
+            if (probeDesc == 0)
             {
-                byte* mapPtr = mapStorage->Bytes;
-                for (int attempt = 0; attempt < 8; attempt++)
+                probeDesc = 48;
+            }
+            if (probeSize < 4096)
+            {
+                probeSize = 4096;
+            }
+
+            for (int attempt = 0; attempt < 12; attempt++)
+            {
+                nuint neededBytes = probeSize + (probeDesc * 16);
+                ulong neededPages = ((ulong)neededBytes + PhysicalAllocator.Page4K - 1UL) >> 12;
+                if (neededPages < 2UL)
                 {
-                    nuint size = 65536;
-                    nuint mapKey = 0;
-                    nuint descSize = 0;
-                    uint descVersion = 0;
+                    neededPages = 2UL;
+                }
 
-                    ulong getStatus = systemTable->BootServices->GetMemoryMap(
-                        &size, mapPtr, &mapKey, &descSize, &descVersion);
-                    if (getStatus != 0)
+                if (bufPhys == 0UL || neededPages > bufPages)
+                {
+                    if (bufPhys != 0UL)
                     {
-                        continue;
+                        bs->FreePages(bufPhys, (nuint)bufPages);
+                        bufPhys = 0UL;
+                        bufPages = 0UL;
                     }
+                    ulong allocPhys = 0x0000_0000_FFFF_F000UL;
+                    ulong allocStatus = bs->AllocatePages(AllocateMaxAddress, EfiLoaderData, (nuint)neededPages, &allocPhys);
+                    if (allocStatus != 0 || allocPhys == 0UL)
+                    {
+                        allocPhys = 0UL;
+                        allocStatus = bs->AllocatePages(AllocateAnyPages, EfiLoaderData, (nuint)neededPages, &allocPhys);
+                        if (allocStatus != 0 || allocPhys == 0UL)
+                        {
+                            return false;
+                        }
+                    }
+                    bufPhys = allocPhys;
+                    bufPages = neededPages;
+                }
 
-                    ulong exitStatus = systemTable->BootServices->ExitBootServices(imageHandle, mapKey);
-                    if (exitStatus == 0)
+                nuint size = (nuint)(bufPages * PhysicalAllocator.Page4K);
+                nuint mapKey = 0;
+                nuint descSize = 0;
+                uint descVersion = 0;
+
+                ulong getStatus = bs->GetMemoryMap(&size, (void*)bufPhys, &mapKey, &descSize, &descVersion);
+                if (getStatus == EfiBufferTooSmall)
+                {
+                    probeSize = size;
+                    if (descSize != 0)
                     {
-                        mapSize = size;
-                        descriptorSize = descSize;
-                        return true;
+                        probeDesc = descSize;
                     }
+                    continue;
+                }
+                if (getStatus != 0)
+                {
+                    continue;
+                }
+
+                ulong exitStatus = bs->ExitBootServices(imageHandle, mapKey);
+                if (exitStatus == 0)
+                {
+                    mapPhys = bufPhys;
+                    mapPages = bufPages;
+                    mapSize = size;
+                    descriptorSize = descSize;
+                    return true;
+                }
+                probeSize = size;
+                if (descSize != 0)
+                {
+                    probeDesc = descSize;
                 }
             }
 
+            if (bufPhys != 0UL)
+            {
+                bs->FreePages(bufPhys, (nuint)bufPages);
+            }
             return false;
         }
 
@@ -84,16 +160,16 @@ namespace Basalt.Kernel
         [UnmanagedCallersOnly(EntryPoint = "EfiMain")]
         internal static ulong EfiMain(void* imageHandle, EfiSystemTable* systemTable)
         {
-            SerialCom1.Initialize();
-            SerialCom1.WriteLine("[BASALT] Early boot start");
+            ArchHal.InitializeEarlySerial();
+            ArchHal.SerialWriteLine("[BASALT] Early boot start");
 
             if (systemTable == null || systemTable->BootServices == null)
             {
-                SerialCom1.WriteLine("[FAIL] Invalid EFI_SYSTEM_TABLE");
+                ArchHal.SerialWriteLine("[FAIL] Invalid EFI_SYSTEM_TABLE");
                 KernelPlatform.HaltOrQemuExit(0x21);
             }
 
-            const uint MinUefiRevision = (2u << 16) | 70u;
+            const uint MinUefiRevision = 2u << 16;
             uint uefiRevision = systemTable->Revision;
             if (uefiRevision < MinUefiRevision)
             {
@@ -101,7 +177,7 @@ namespace Basalt.Kernel
                 Telemetry.FieldHex("rev", uefiRevision);
                 Telemetry.FieldDec("gop", 0UL);
                 Telemetry.End();
-                SerialCom1.WriteLine("[FAIL] UEFI firmware revision below 2.7");
+                ArchHal.SerialWriteLine("[FAIL] UEFI firmware revision below 2.0");
                 KernelPlatform.HaltOrQemuExit(0x21);
             }
 
@@ -127,22 +203,24 @@ namespace Basalt.Kernel
             Telemetry.FieldDec("gop", gopActive ? 1UL : 0UL);
             Telemetry.End();
 
-            if (!CpuIdFloor.VerifyCpuIdFloor() || !CpuIdFloor.VerifyAcpiRsdp(systemTable))
+            if (!ArchHal.VerifyCpuAndFirmwareFloor(systemTable))
             {
                 GopConsole.FillBanner(0x00CC2222u, 32);
                 KernelPlatform.HaltOrQemuExit(0x21);
             }
 
-            if (!ExitUefiBootServices(imageHandle, systemTable, out nuint mapSize, out nuint descSize))
+            if (!ExitUefiBootServices(imageHandle, systemTable, out ulong mapPhys, out ulong mapPages, out nuint mapSize, out nuint descSize))
             {
                 Telemetry.Begin("early_boot", "exit_boot_services", "fail");
                 Telemetry.End();
-                SerialCom1.WriteLine("[FAIL] ExitBootServices failed");
+                ArchHal.SerialWriteLine("[FAIL] ExitBootServices failed");
                 GopConsole.FillBanner(0x00CC2222u, 32);
                 KernelPlatform.HaltOrQemuExit(0x21);
             }
 
             CpuNative.SaveAndDisableIrqs();
+            _savedMapPhys = mapPhys;
+            _savedMapPages = mapPages;
             _savedMapSize = mapSize;
             _savedDescSize = descSize;
 
@@ -150,18 +228,15 @@ namespace Basalt.Kernel
             Telemetry.FieldDec("map_bytes", mapSize);
             Telemetry.FieldDec("desc_bytes", descSize);
             Telemetry.End();
-            SerialCom1.WriteLine("[BASALT] ExitBootServices complete");
+            ArchHal.SerialWriteLine("[BASALT] ExitBootServices complete");
 
-            fixed (MemoryMapBuffer64KiB* mapStorage = &MemoryMap)
+            if (!PhysicalAllocatorUefiInit.Initialize((byte*)mapPhys, mapSize, descSize))
             {
-                if (!PhysicalAllocatorUefiInit.Initialize(mapStorage->Bytes, mapSize, descSize))
-                {
-                    GopConsole.FillBanner(0x00CC2222u, 32);
-                    KernelPlatform.HaltOrQemuExit(0x21);
-                }
+                GopConsole.FillBanner(0x00CC2222u, 32);
+                KernelPlatform.HaltOrQemuExit(0x21);
             }
 
-            if (!PageTablesBootInit.PrepareHigherHalfAndActivate(out _))
+            if (!ArchHal.PrepareHigherHalfAndActivate((byte*)mapPhys, mapSize, descSize, out _))
             {
                 GopConsole.FillBanner(0x00CC2222u, 32);
                 KernelPlatform.HaltOrQemuExit(0x21);
@@ -193,7 +268,7 @@ namespace Basalt.Kernel
             {
                 Telemetry.Begin("early_boot", "higher_half", "fail");
                 Telemetry.End();
-                SerialCom1.WriteLine("[FAIL] Higher-half RIP/RSP/relocation check failed");
+                ArchHal.SerialWriteLine("[FAIL] Higher-half RIP/RSP/relocation check failed");
                 GopConsole.FillBanner(0x00CC2222u, 32);
                 GopConsole.RenderBootFailureSummary("HIGHER_HALF_FAIL", currentRip, PageTablesBootInit.AppliedRelocationCount);
                 KernelPlatform.HaltOrQemuExit(0x21);
@@ -206,20 +281,19 @@ namespace Basalt.Kernel
             Telemetry.FieldDec("reclaimed", reclaimed);
             Telemetry.End();
 
-            SerialCom1.Write("[BASALT] Higher-half Ring-0 active (rip=");
-            SerialCom1.WriteHex(currentRip);
-            SerialCom1.Write(" relocs=");
-            SerialCom1.WriteDec(PageTablesBootInit.AppliedRelocationCount);
-            SerialCom1.WriteLine(")");
+            ArchHal.SerialWrite("[BASALT] Higher-half Ring-0 active (rip=");
+            ArchHal.SerialWriteHex(currentRip);
+            ArchHal.SerialWrite(" relocs=");
+            ArchHal.SerialWriteDec(PageTablesBootInit.AppliedRelocationCount);
+            ArchHal.SerialWriteLine(")");
 
-            DescriptorTables.InitializeIdt();
-            CpuLocal.InitializeBsp();
+            ArchHal.InitializeInterruptsAndBsp();
 
             AuditReport earlyAudit = KernelAudit.VerifyAll();
             Telemetry.EmitAudit("early_boot", "audit", in earlyAudit);
             if (!earlyAudit.Passed)
             {
-                SerialCom1.WriteLine("[FAIL] Early boot double-entry kernel audit failed");
+                ArchHal.SerialWriteLine("[FAIL] Early boot double-entry kernel audit failed");
                 GopConsole.FillBanner(0x00CC2222u, 32);
                 GopConsole.RenderBootFailureSummary(
                     "EARLY_AUDIT_FAIL",
@@ -230,25 +304,31 @@ namespace Basalt.Kernel
 
             Telemetry.Begin("early_boot", "complete", "pass");
             Telemetry.End();
-            SerialCom1.WriteLine("[BASALT] Early boot audit ok");
+            ArchHal.SerialWriteLine("[BASALT] Early boot audit ok");
 
-            fixed (MemoryMapBuffer64KiB* mapStorage = &MemoryMap)
+            byte* mapVirt = (byte*)PhysicalAllocator.PhysToVirt(_savedMapPhys);
+            if (!ArchHal.InitializeSmp(mapVirt, _savedMapSize, _savedDescSize))
             {
-                if (!SmpBoot.InitializeSmp(mapStorage->Bytes, _savedMapSize, _savedDescSize))
-                {
-                    GopConsole.FillBanner(0x00CC2222u, 32);
-                    GopConsole.RenderBootFailureSummary("SMP_INIT_FAIL", CpuLocal.OnlineCpuCount, AcpiMadt.DiscoveredCpuCount);
-                    KernelPlatform.HaltOrQemuExit(0x21);
-                }
+                GopConsole.FillBanner(0x00CC2222u, 32);
+                GopConsole.RenderBootFailureSummary("SMP_INIT_FAIL", ArchHal.OnlineCpuCount, AcpiMadt.DiscoveredCpuCount);
+                KernelPlatform.HaltOrQemuExit(0x21);
+            }
+
+            if (_savedMapPhys != 0UL && _savedMapPages > 0UL)
+            {
+                PhysicalAllocator.MarkRangeFree(_savedMapPhys, _savedMapPhys + (_savedMapPages * PhysicalAllocator.Page4K));
+                _savedMapPhys = 0UL;
+                _savedMapPages = 0UL;
+                _savedMapSize = 0;
             }
 
             Scheduler.Initialize();
-            IommuHardware.InitializeAfterSmp();
+            ArchHal.InitializeIommuAfterSmp();
             TaskManager.Initialize();
 
             if (!RootBootHandoff.LaunchRootTask(in _bootConfig))
             {
-                SerialCom1.WriteLine("[FAIL] Root Ring-3 image launch failed");
+                ArchHal.SerialWriteLine("[FAIL] Root Ring-3 image launch failed");
                 GopConsole.FillBanner(0x00CC2222u, 32);
                 GopConsole.RenderBootFailureSummary("ROOT_LAUNCH_FAIL", _bootConfig.RootImageTag, UefiSipImageReader.StagedCount);
                 KernelPlatform.HaltOrQemuExit(0x21);

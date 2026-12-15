@@ -13,9 +13,6 @@ namespace Basalt.Kernel.Tasks
         /// <summary>PE32+ NT header signature (PE\0\0).</summary>
         private const uint PeSignature = 0x00004550u;
 
-        /// <summary>COFF machine identifier for x86_64 (IMAGE_FILE_MACHINE_AMD64).</summary>
-        private const ushort MachineAmd64 = 0x8664;
-
         /// <summary>PE32+ optional header magic value.</summary>
         private const ushort OptionalMagicPe32Plus = 0x020B;
 
@@ -73,7 +70,7 @@ namespace Basalt.Kernel.Tasks
             {
                 return KernelStatus.InvalidArgument;
             }
-            if (*(ushort*)(peHeader + 4) != MachineAmd64)
+            if (*(ushort*)(peHeader + 4) != PageTables.ExpectedPeMachine)
             {
                 return KernelStatus.InvalidArgument;
             }

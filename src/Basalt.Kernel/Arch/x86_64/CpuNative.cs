@@ -240,7 +240,7 @@ namespace Basalt.Kernel.Arch.X86_64
         [DllImport("boot_trap", EntryPoint = "AsmSpinPause")]
         internal static extern void SpinPause();
 
-        /// <summary>Counts trailing zero bits in a 64-bit unsigned integer using BMI1 TZCNT.</summary>
+        /// <summary>Counts trailing zero bits in a 64-bit unsigned integer using baseline x86-64-v1 BSF.</summary>
         /// <param name="value">64-bit bitmask.</param>
         /// <returns>Number of trailing zero bits (0..64).</returns>
         [SuppressGCTransition]
@@ -303,6 +303,25 @@ namespace Basalt.Kernel.Arch.X86_64
         [SuppressGCTransition]
         [DllImport("boot_trap", EntryPoint = "AsmXrstor")]
         internal static extern void Xrstor(void* area);
+
+        /// <summary>Restores XMM0..XMM5 when non-null and saves legacy x87/SSE state using FXSAVE64 on CPUs without XSAVE.</summary>
+        /// <param name="area">Pointer to the 16-byte-aligned 512-byte FXSAVE state buffer.</param>
+        /// <param name="savedXmm0To5">Optional pointer to 96 bytes holding Ring-3 XMM0..XMM5 lanes.</param>
+        [SuppressGCTransition]
+        [DllImport("boot_trap", EntryPoint = "AsmFxsaveWithXmm")]
+        internal static extern void FxsaveWithXmm(void* area, byte* savedXmm0To5);
+
+        /// <summary>Saves legacy x87/SSE state into a 16-byte-aligned 512-byte buffer using FXSAVE64.</summary>
+        /// <param name="area">Pointer to the 512-byte FXSAVE state buffer.</param>
+        [SuppressGCTransition]
+        [DllImport("boot_trap", EntryPoint = "AsmFxsave")]
+        internal static extern void Fxsave(void* area);
+
+        /// <summary>Restores legacy x87/SSE state from a 16-byte-aligned 512-byte buffer using FXRSTOR64.</summary>
+        /// <param name="area">Pointer to the 512-byte FXSAVE state buffer.</param>
+        [SuppressGCTransition]
+        [DllImport("boot_trap", EntryPoint = "AsmFxrstor")]
+        internal static extern void Fxrstor(void* area);
 
         /// <summary>Reads the active core's CpuLocalData pointer directly from gs:[0].</summary>
         /// <returns>Higher-half pointer to the current core's <see cref="CpuLocalData"/>.</returns>

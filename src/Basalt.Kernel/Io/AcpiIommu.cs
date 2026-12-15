@@ -458,51 +458,19 @@ namespace Basalt.Kernel.Io
             return true;
         }
 
-        /// <summary>Validates RSDP and XSDT and returns the XSDT table entries pointer and count.</summary>
-        /// <param name="rsdpPhys">Physical address of the ACPI 2.0+ RSDP.</param>
-        /// <param name="entries">Receives pointer to the 64-bit XSDT entry array.</param>
-        /// <param name="entryCount">Receives number of XSDT entries.</param>
-        /// <returns>True when RSDP and XSDT signatures and checksums are valid.</returns>
-        private static bool TryResolveXsdtEntries(ulong rsdpPhys, out ulong* entries, out uint entryCount)
-        {
-            entries = null;
-            entryCount = 0;
-            if (rsdpPhys == 0)
-            {
-                return false;
-            }
-            AcpiRsdp20* rsdp = (AcpiRsdp20*)KernelPlatform.PhysToVirt(rsdpPhys);
-            if (rsdp->Signature != AcpiMadt.RsdpSignature || rsdp->Revision < 2 || rsdp->Length < 36u || rsdp->XsdtAddress == 0)
-            {
-                return false;
-            }
-            if (!AcpiMadt.VerifyChecksum((byte*)rsdp, 20u) || !AcpiMadt.VerifyChecksum((byte*)rsdp, rsdp->Length))
-            {
-                return false;
-            }
-            AcpiSdtHeader* xsdt = (AcpiSdtHeader*)KernelPlatform.PhysToVirt(rsdp->XsdtAddress);
-            if (xsdt->Signature != AcpiMadt.XsdtSignature || xsdt->Length < 36u || !AcpiMadt.VerifyChecksum((byte*)xsdt, xsdt->Length))
-            {
-                return false;
-            }
-            entryCount = (xsdt->Length - 36u) >> 3;
-            entries = (ulong*)((byte*)xsdt + 36);
-            return true;
-        }
-
         /// <summary>Resets parsed state and scans only ACPI MCFG from <paramref name="rsdpPhys"/> so callers can map ECAM uncacheable before parsing DMAR or IVRS.</summary>
-        /// <param name="rsdpPhys">Physical address of the verified ACPI 2.0+ RSDP.</param>
-        /// <returns>True when RSDP and XSDT checksums were valid and scanned successfully.</returns>
+        /// <param name="rsdpPhys">Physical address of the verified ACPI RSDP.</param>
+        /// <returns>True when RSDP and root SDT checksums were valid and scanned successfully.</returns>
         internal static bool ParseMcfgFromRsdp(ulong rsdpPhys)
         {
             Reset();
-            if (!TryResolveXsdtEntries(rsdpPhys, out ulong* entries, out uint entryCount))
+            if (!AcpiMadt.TryResolveRootSdt(rsdpPhys, out byte* entriesPtr, out uint entryCount, out bool is64Bit))
             {
                 return false;
             }
             for (uint i = 0; i < entryCount; i++)
             {
-                ulong tablePhys = entries[i];
+                ulong tablePhys = is64Bit ? ((ulong*)entriesPtr)[i] : (ulong)((uint*)entriesPtr)[i];
                 if (tablePhys == 0)
                 {
                     continue;
@@ -517,17 +485,17 @@ namespace Basalt.Kernel.Io
         }
 
         /// <summary>Scans ACPI DMAR and IVRS tables from <paramref name="rsdpPhys"/> after ECAM windows have been mapped uncacheable.</summary>
-        /// <param name="rsdpPhys">Physical address of the verified ACPI 2.0+ RSDP.</param>
-        /// <returns>True when RSDP and XSDT checksums were valid and scanned successfully.</returns>
+        /// <param name="rsdpPhys">Physical address of the verified ACPI RSDP.</param>
+        /// <returns>True when RSDP and root SDT checksums were valid and scanned successfully.</returns>
         internal static bool ParseIommuTablesFromRsdp(ulong rsdpPhys)
         {
-            if (!TryResolveXsdtEntries(rsdpPhys, out ulong* entries, out uint entryCount))
+            if (!AcpiMadt.TryResolveRootSdt(rsdpPhys, out byte* entriesPtr, out uint entryCount, out bool is64Bit))
             {
                 return false;
             }
             for (uint i = 0; i < entryCount; i++)
             {
-                ulong tablePhys = entries[i];
+                ulong tablePhys = is64Bit ? ((ulong*)entriesPtr)[i] : (ulong)((uint*)entriesPtr)[i];
                 if (tablePhys == 0)
                 {
                     continue;

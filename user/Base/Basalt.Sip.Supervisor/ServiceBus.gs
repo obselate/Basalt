@@ -1329,6 +1329,14 @@ public shared class ServiceBus {
         SipAbi.WriteU64(ShellResultBase + 0x08UL, _seed)
 
         let bootInfoVmoHandle = SipAbi.ReadU64(bootInfoVaddr + 0x20UL)
+        let imgTableOff = uint64(SipAbi.ReadU32(bootInfoVaddr + 0x34UL))
+        let imgTableCnt = uint64(SipAbi.ReadU32(bootInfoVaddr + 0x30UL))
+        let bootInfoRawBytes = imgTableOff + (imgTableCnt * 32UL)
+        let bootInfoAlignedBytes = if bootInfoRawBytes > 16384UL {
+            (bootInfoRawBytes + 4095UL) & ~4095UL
+        } else {
+            16384UL
+        }
         let imgRoGrantRights = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsGrant | SipAbi.RightsTransfer
         let roLeafRights = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
 
@@ -1348,7 +1356,7 @@ public shared class ServiceBus {
             SipAbi.WriteU64(ShellResultBase + 0x70UL, (uint64(baseGopFmt) << 32) | uint64(baseGopStride))
             SipAbi.WriteU64(ShellResultBase + 0x78UL, SipAbi.ReadU64(bootInfoVaddr + 0x10UL))
             SipAbi.WriteU64(ShellResultBase + 0x1A0UL, 1UL)
-            SipAbi.WriteU64(ShellResultBase + 0x1A8UL, 16384UL)
+            SipAbi.WriteU64(ShellResultBase + 0x1A8UL, bootInfoAlignedBytes)
             SipAbi.MemoryFence()
 
             if !Ring3PeChildLauncher.LaunchPeChildAtBase(
@@ -1424,7 +1432,7 @@ public shared class ServiceBus {
             SipAbi.WriteU64(ShellResultBase + 0x148UL, addonCpImgBytes)
             SipAbi.WriteU64(ShellResultBase + 0x150UL, appDx12ImgBytes)
             SipAbi.WriteU64(ShellResultBase + 0x1A0UL, 1UL)
-            SipAbi.WriteU64(ShellResultBase + 0x1A8UL, 16384UL)
+            SipAbi.WriteU64(ShellResultBase + 0x1A8UL, bootInfoAlignedBytes)
             SipAbi.MemoryFence()
 
             if !Ring3PeChildLauncher.LaunchPeChildAtBase(

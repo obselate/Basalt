@@ -43,6 +43,9 @@ public shared class ChildPeLauncher {
     /// 8-byte ASCII image tag for ABIV1.EXE.
     public const ImageTagAbiV1 uint64 = 0x0000003156494241UL
 
+    /// 8-byte ASCII image tag for ABICLNT.EXE.
+    public const ImageTagAbiClient uint64 = 0x00544E4C43494241UL
+
     /// 8-byte ASCII image tag for KERNCHK.EXE.
     public const ImageTagKernChk uint64 = 0x004B48434E52454BUL
 

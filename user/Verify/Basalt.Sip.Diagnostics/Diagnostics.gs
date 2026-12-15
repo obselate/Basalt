@@ -147,7 +147,8 @@ public shared class DiagnosticsProgram {
             return
         }
 
-        if SipAbi.VmoMap(0UL, bootInfoVmo, BootInfoVaddr, 0UL, 16384UL, SipAbi.ProtRead, out mapped) != 0L {
+        var bootInfoMappedBytes uint64 = 16384UL
+        if SipAbi.VmoMap(0UL, bootInfoVmo, BootInfoVaddr, 0UL, bootInfoMappedBytes, SipAbi.ProtRead, out mapped) != 0L {
             SipAbi.WriteU64(ResultVaddr + 0x00UL, 0xDEAD3A01UL)
             SipAbi.MemoryFence()
             let _ = SipAbi.VmoUnmap(0UL, resVmo, ResultVaddr, 0UL, 4096UL)
@@ -155,6 +156,27 @@ public shared class DiagnosticsProgram {
             let _ = SipAbi.CapRevoke(bootInfoVmo, 1UL)
             let _ = SipAbi.RingSignal(bootstrapEp)
             return
+        }
+        let imgOff = uint64(SipAbi.ReadU32(BootInfoVaddr + 0x34UL))
+        let imgCnt = uint64(SipAbi.ReadU32(BootInfoVaddr + 0x30UL))
+        let rawBootBytes = imgOff + (imgCnt * 32UL)
+        let fullBootBytes = if rawBootBytes > 16384UL {
+            (rawBootBytes + 4095UL) & ~4095UL
+        } else {
+            16384UL
+        }
+        if fullBootBytes > bootInfoMappedBytes {
+            let _ = SipAbi.VmoUnmap(0UL, bootInfoVmo, BootInfoVaddr, 0UL, bootInfoMappedBytes)
+            if SipAbi.VmoMap(0UL, bootInfoVmo, BootInfoVaddr, 0UL, fullBootBytes, SipAbi.ProtRead, out mapped) != 0L {
+                SipAbi.WriteU64(ResultVaddr + 0x00UL, 0xDEAD3A01UL)
+                SipAbi.MemoryFence()
+                let _ = SipAbi.VmoUnmap(0UL, resVmo, ResultVaddr, 0UL, 4096UL)
+                let _ = SipAbi.CapRevoke(resVmo, 1UL)
+                let _ = SipAbi.CapRevoke(bootInfoVmo, 1UL)
+                let _ = SipAbi.RingSignal(bootstrapEp)
+                return
+            }
+            bootInfoMappedBytes = fullBootBytes
         }
 
         let gopByteLen = SipAbi.ReadU64(BootInfoVaddr + 0x60UL)
@@ -216,7 +238,7 @@ public shared class DiagnosticsProgram {
         if gopVmo != 0UL {
             let _ = SipAbi.CapRevoke(gopVmo, 1UL)
         }
-        let _ = SipAbi.VmoUnmap(0UL, bootInfoVmo, BootInfoVaddr, 0UL, 16384UL)
+        let _ = SipAbi.VmoUnmap(0UL, bootInfoVmo, BootInfoVaddr, 0UL, bootInfoMappedBytes)
         let _ = SipAbi.CapRevoke(bootInfoVmo, 1UL)
         let _ = SipAbi.VmoUnmap(0UL, resVmo, ResultVaddr, 0UL, 4096UL)
         let _ = SipAbi.CapRevoke(resVmo, 1UL)

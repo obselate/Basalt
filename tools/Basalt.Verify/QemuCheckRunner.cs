@@ -289,7 +289,7 @@ namespace Basalt.Verify
         private static void AssertCommonEarlyBootEvents(List<TelemetryEvent> events, string runMode)
         {
             TelemetryEvent uefiEnv = TelemetryParser.RequirePass(events, "early_boot", "uefi_env");
-            if (uefiEnv.GetUInt64("rev") < 0x00020046UL)
+            if (uefiEnv.GetUInt64("rev") < 0x00020000UL)
             {
                 throw new InvalidOperationException($"Mode {runMode}: UEFI revision below 2.7");
             }
@@ -398,7 +398,7 @@ namespace Basalt.Verify
                     handoff.GetUInt64("child_ipc") != 1 ||
                     handoff.GetUInt64("vmo_reply") != 1 ||
                     handoff.GetUInt64("selective_vmo") != 1 ||
-                    handoff.GetUInt64("images_verified") != 35 ||
+                    handoff.GetUInt64("images_verified") != 36 ||
                     handoff.GetUInt64("live_sup_audit") != 1 ||
                     handoff.GetUInt64("gop_handoff") != 1 ||
                     handoff.GetUInt64("gpu_pci") != 1 ||

@@ -1,43 +1,174 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using Basalt.Kernel.Memory;
 
 namespace Basalt.Kernel.Capabilities
 {
-    /// <summary>Provides shared dual-target capability slot initialization, insertion, resolution, and generational invalidation.</summary>
+    /// <summary>Represents one 16-byte directory entry inside a demand-paged 4 KiB L1 handle directory (256 entries per directory page).</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct HandleDirEntry
+    {
+        /// <summary>4 KiB-aligned physical address of the backing 256-slot <see cref="CapabilitySlot"/> leaf page, or 0 when unallocated.</summary>
+        internal ulong LeafPhys;
+
+        /// <summary>Number of currently occupied capability slots inside this leaf page (0 to 256).</summary>
+        internal uint LiveCount;
+
+        /// <summary>Monotonic minimum generation counter preserved across leaf reclamation to prevent ABA handle aliasing.</summary>
+        internal uint FloorGeneration;
+    }
+
+    /// <summary>Represents a demand-paged 2-level capability handle table scaling from 256 direct slots up to 1,048,576 (2^20) handles per task.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct TaskHandleTable
+    {
+        /// <summary>Direct fast-path 4 KiB physical page holding capability slots 0 through 255 for the entire task lifetime.</summary>
+        internal ulong Leaf0Phys;
+
+        /// <summary>Physical addresses of up to 16 lazily allocated 4 KiB L1 directory pages covering 65,536 slots each.</summary>
+        internal fixed ulong DirPhys[16];
+
+        /// <summary>Monotonic floor generation preserved per L1 directory whenever an empty directory page is reclaimed.</summary>
+        internal fixed uint DirFloorGen[16];
+
+        /// <summary>Count of currently allocated non-zero leaf pages inside each L1 directory.</summary>
+        internal fixed ushort DirLiveLeaves[16];
+
+        /// <summary>Number of occupied capability slots in <see cref="Leaf0Phys"/> (0 to 256).</summary>
+        internal uint Leaf0LiveCount;
+
+        /// <summary>Exact count of 4 KiB physical frames currently owned by this table (<see cref="Leaf0Phys"/> plus all active L1 dirs and leaves).</summary>
+        internal uint OwnedPageCount;
+
+        /// <summary>Exclusive upper bound of allocated slot indices enabling O(allocated) iteration.</summary>
+        internal uint HighestAllocatedSlotExclusive;
+
+        /// <summary>Explicit 8-byte alignment padding.</summary>
+        internal uint TablePad;
+    }
+
+    /// <summary>Provides shared dual-target 2-level demand-paged capability table allocation, O(1) resolution, immediate reclamation, and ABA-safe generation tracking.</summary>
     internal static unsafe class CapabilityTableOps
     {
-        /// <summary>Zeroes every slot in a task capability table and initializes all slot generation counters to 1.</summary>
-        /// <param name="slots">Pointer to the first <see cref="CapabilitySlot"/> in the table.</param>
-        /// <param name="maxHandles">Number of slots in the table.</param>
-        internal static void ResetSlots(CapabilitySlot* slots, int maxHandles)
+        /// <summary>Number of 16-byte <see cref="CapabilitySlot"/> entries packed into one 4 KiB leaf page.</summary>
+        internal const int SlotsPerLeaf = 256;
+
+        /// <summary>Number of 16-byte <see cref="HandleDirEntry"/> entries packed into one 4 KiB L1 directory page.</summary>
+        internal const int LeavesPerDir = 256;
+
+        /// <summary>Maximum number of L1 directories per task handle table.</summary>
+        internal const int MaxDirs = 16;
+
+        /// <summary>Maximum number of capability handle slots addressable per task (2^20 = 1,048,576).</summary>
+        internal const int MaxHandlesPerTask = MaxDirs * LeavesPerDir * SlotsPerLeaf;
+
+        /// <summary>Initializes <paramref name="table"/> for a newly created task by allocating its direct 256-slot Leaf0 page.</summary>
+        /// <param name="table">Target task handle table header.</param>
+        /// <param name="allowEmergencyReserve">True for root tasks permitted to consume the emergency frame reserve.</param>
+        /// <returns>True when Leaf0 was allocated and initialized.</returns>
+        internal static bool InitializeTable(TaskHandleTable* table, bool allowEmergencyReserve)
         {
-            for (int i = 0; i < maxHandles; i++)
+            *table = default;
+            if (!allowEmergencyReserve && !PhysicalAllocator.HasUnprivilegedHeadroom(1UL))
             {
-                slots[i] = default;
+                return false;
+            }
+            ulong leaf0 = PhysicalAllocator.AllocZeroFrame4K();
+            if (leaf0 == 0UL)
+            {
+                return false;
+            }
+            CapabilitySlot* slots = (CapabilitySlot*)PhysicalAllocator.PhysToVirt(leaf0);
+            for (int i = 0; i < SlotsPerLeaf; i++)
+            {
                 slots[i].Generation = 1u;
             }
-        }
-
-        /// <summary>Clears slot bindings for a freshly allocated task while preserving monotonic slot generation counters.</summary>
-        /// <param name="slots">Pointer to the first <see cref="CapabilitySlot"/> in the table.</param>
-        /// <param name="maxHandles">Number of slots in the table.</param>
-        internal static void PrepareTaskSlots(CapabilitySlot* slots, int maxHandles)
-        {
-            for (int i = 0; i < maxHandles; i++)
+            for (int d = 0; d < MaxDirs; d++)
             {
-                uint gen = slots[i].Generation;
-                if (gen == 0u)
-                {
-                    gen = 1u;
-                }
-                slots[i] = default;
-                slots[i].Generation = gen;
+                table->DirFloorGen[d] = 1u;
             }
+            table->Leaf0Phys = leaf0;
+            table->Leaf0LiveCount = 0u;
+            table->OwnedPageCount = 1u;
+            table->HighestAllocatedSlotExclusive = SlotsPerLeaf;
+            return true;
         }
 
-        /// <summary>Allocates the lowest unused capability slot starting from <paramref name="firstFreeSlot"/> and packs a 64-bit generational capability handle.</summary>
-        /// <param name="slots">Pointer to the task capability table.</param>
-        /// <param name="maxHandles">Total number of slots in the table.</param>
+        /// <summary>Frees every 4 KiB physical page owned by <paramref name="table"/> and zeroes the header.</summary>
+        /// <param name="table">Task handle table to destroy.</param>
+        internal static void DestroyTable(TaskHandleTable* table)
+        {
+            if (table == null)
+            {
+                return;
+            }
+            for (int d = 0; d < MaxDirs; d++)
+            {
+                ulong dirPhys = table->DirPhys[d];
+                if (dirPhys == 0UL)
+                {
+                    continue;
+                }
+                HandleDirEntry* dir = (HandleDirEntry*)PhysicalAllocator.PhysToVirt(dirPhys);
+                int startLeaf = d == 0 ? 1 : 0;
+                for (int l = startLeaf; l < LeavesPerDir; l++)
+                {
+                    if (dir[l].LeafPhys != 0UL)
+                    {
+                        PhysicalAllocator.FreeFrame4K(dir[l].LeafPhys);
+                        dir[l].LeafPhys = 0UL;
+                    }
+                }
+                PhysicalAllocator.FreeFrame4K(dirPhys);
+                table->DirPhys[d] = 0UL;
+            }
+            if (table->Leaf0Phys != 0UL)
+            {
+                PhysicalAllocator.FreeFrame4K(table->Leaf0Phys);
+                table->Leaf0Phys = 0UL;
+            }
+            *table = default;
+        }
+
+        /// <summary>Returns a pointer to the allocated <see cref="CapabilitySlot"/> at <paramref name="slotIndex"/>, or null if the leaf is not allocated.</summary>
+        /// <param name="table">Task handle table header.</param>
+        /// <param name="slotIndex">Zero-based slot index (0 to <see cref="MaxHandlesPerTask"/> - 1).</param>
+        /// <returns>Pointer to the slot when backed by an active leaf page, or null otherwise.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static CapabilitySlot* TryGetSlotPtr(TaskHandleTable* table, uint slotIndex)
+        {
+            if (table == null || slotIndex >= (uint)MaxHandlesPerTask)
+            {
+                return null;
+            }
+            if (slotIndex < (uint)SlotsPerLeaf)
+            {
+                ulong leaf0 = table->Leaf0Phys;
+                if (leaf0 == 0UL)
+                {
+                    return null;
+                }
+                return ((CapabilitySlot*)PhysicalAllocator.PhysToVirt(leaf0)) + slotIndex;
+            }
+            uint dirIdx = slotIndex >> 16;
+            ulong dirPhys = table->DirPhys[dirIdx];
+            if (dirPhys == 0UL)
+            {
+                return null;
+            }
+            uint leafIdx = (slotIndex >> 8) & 0xFFu;
+            HandleDirEntry* entry = ((HandleDirEntry*)PhysicalAllocator.PhysToVirt(dirPhys)) + leafIdx;
+            if (entry->LeafPhys == 0UL)
+            {
+                return null;
+            }
+            return ((CapabilitySlot*)PhysicalAllocator.PhysToVirt(entry->LeafPhys)) + (slotIndex & 0xFFu);
+        }
+
+        /// <summary>Allocates the lowest unused capability slot starting from <paramref name="firstFreeSlot"/>, lazily paging L1 directories and leaves as needed.</summary>
+        /// <param name="table">Task handle table header.</param>
         /// <param name="firstFreeSlot">Maintained lower-bound hint of the first unoccupied capability slot.</param>
+        /// <param name="allowEmergencyReserve">True for root tasks permitted to consume the emergency frame reserve.</param>
         /// <param name="kind">Kernel object kind bound to the slot.</param>
         /// <param name="rights">Effective rights bitmask for the handle.</param>
         /// <param name="objectId">Kernel object identifier.</param>
@@ -46,11 +177,10 @@ namespace Basalt.Kernel.Capabilities
         /// <param name="handle">Receives the packed 64-bit capability handle.</param>
         /// <param name="slotIndex">Receives the allocated zero-based slot index.</param>
         /// <returns>True when a free slot was found and populated.</returns>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static bool TryInsertSlot(
-            CapabilitySlot* slots,
-            int maxHandles,
+            TaskHandleTable* table,
             ref uint firstFreeSlot,
+            bool allowEmergencyReserve,
             ObjectKind kind,
             RightsMask rights,
             uint objectId,
@@ -61,87 +191,174 @@ namespace Basalt.Kernel.Capabilities
         {
             handle = 0;
             slotIndex = 0;
-            uint start = firstFreeSlot < (uint)maxHandles ? firstFreeSlot : (uint)maxHandles;
-            for (uint i = start; i < (uint)maxHandles; i++)
+            if (table == null || table->Leaf0Phys == 0UL)
             {
-                if (slots[i].Kind == ObjectKind.None)
-                {
-                    if (slots[i].Generation == 0u)
-                    {
-                        slots[i].Generation = 1u;
-                    }
-                    slots[i].ObjectId = objectId;
-                    slots[i].Kind = kind;
-                    slots[i].Rights = rights;
-                    slots[i].IsDerivedGrant = isDerivedGrant;
-                    slots[i].InFlightInbox = 0;
-                    slots[i].TargetGeneration = targetGeneration;
-                    slotIndex = i;
-                    firstFreeSlot = i + 1u;
-                    handle = HandleCodec.Pack(slots[i].Generation, rights, kind, i);
-                    return true;
-                }
+                return false;
             }
-            firstFreeSlot = (uint)maxHandles;
+
+            uint cursor = firstFreeSlot < (uint)MaxHandlesPerTask ? firstFreeSlot : (uint)MaxHandlesPerTask;
+            while (cursor < (uint)MaxHandlesPerTask)
+            {
+                if (cursor < (uint)SlotsPerLeaf)
+                {
+                    if (table->Leaf0LiveCount >= (uint)SlotsPerLeaf)
+                    {
+                        cursor = (uint)SlotsPerLeaf;
+                        continue;
+                    }
+                    CapabilitySlot* leaf0 = (CapabilitySlot*)PhysicalAllocator.PhysToVirt(table->Leaf0Phys);
+                    for (uint i = cursor; i < (uint)SlotsPerLeaf; i++)
+                    {
+                        if (leaf0[i].Kind == ObjectKind.None)
+                        {
+                            if (leaf0[i].Generation == 0u)
+                            {
+                                leaf0[i].Generation = 1u;
+                            }
+                            leaf0[i].ObjectId = objectId;
+                            leaf0[i].Kind = kind;
+                            leaf0[i].Rights = rights;
+                            leaf0[i].IsDerivedGrant = isDerivedGrant;
+                            leaf0[i].InFlightInbox = 0;
+                            leaf0[i].TargetGeneration = targetGeneration;
+                            table->Leaf0LiveCount++;
+                            slotIndex = i;
+                            firstFreeSlot = i + 1u;
+                            handle = HandleCodec.Pack(leaf0[i].Generation, rights, kind, i);
+                            return true;
+                        }
+                    }
+                    cursor = (uint)SlotsPerLeaf;
+                    continue;
+                }
+
+                uint dirIdx = cursor >> 16;
+                uint leafIdx = (cursor >> 8) & 0xFFu;
+                uint inLeaf = cursor & 0xFFu;
+
+                ulong dirPhys = table->DirPhys[dirIdx];
+                if (dirPhys == 0UL)
+                {
+                    if (!allowEmergencyReserve && !PhysicalAllocator.HasUnprivilegedHeadroom(2UL))
+                    {
+                        return false;
+                    }
+                    dirPhys = PhysicalAllocator.AllocZeroFrame4K();
+                    if (dirPhys == 0UL)
+                    {
+                        return false;
+                    }
+                    uint dirFloor = table->DirFloorGen[dirIdx] == 0u ? 1u : table->DirFloorGen[dirIdx];
+                    HandleDirEntry* newDir = (HandleDirEntry*)PhysicalAllocator.PhysToVirt(dirPhys);
+                    for (int l = 0; l < LeavesPerDir; l++)
+                    {
+                        newDir[l].FloorGeneration = dirFloor;
+                    }
+                    table->DirPhys[dirIdx] = dirPhys;
+                    table->DirLiveLeaves[dirIdx] = 0;
+                    table->OwnedPageCount++;
+                }
+
+                HandleDirEntry* entry = ((HandleDirEntry*)PhysicalAllocator.PhysToVirt(dirPhys)) + leafIdx;
+                if (entry->LiveCount >= (uint)SlotsPerLeaf)
+                {
+                    cursor = ((cursor >> 8) + 1u) << 8;
+                    continue;
+                }
+
+                if (entry->LeafPhys == 0UL)
+                {
+                    if (!allowEmergencyReserve && !PhysicalAllocator.HasUnprivilegedHeadroom(1UL))
+                    {
+                        return false;
+                    }
+                    ulong newLeafPhys = PhysicalAllocator.AllocZeroFrame4K();
+                    if (newLeafPhys == 0UL)
+                    {
+                        if (table->DirLiveLeaves[dirIdx] == 0)
+                        {
+                            PhysicalAllocator.FreeFrame4K(dirPhys);
+                            table->DirPhys[dirIdx] = 0UL;
+                            if (table->OwnedPageCount > 0u)
+                            {
+                                table->OwnedPageCount--;
+                            }
+                        }
+                        return false;
+                    }
+                    uint leafFloor = entry->FloorGeneration == 0u ? 1u : entry->FloorGeneration;
+                    CapabilitySlot* newSlots = (CapabilitySlot*)PhysicalAllocator.PhysToVirt(newLeafPhys);
+                    for (int s = 0; s < SlotsPerLeaf; s++)
+                    {
+                        newSlots[s].Generation = leafFloor;
+                    }
+                    entry->LeafPhys = newLeafPhys;
+                    entry->LiveCount = 0u;
+                    table->DirLiveLeaves[dirIdx]++;
+                    table->OwnedPageCount++;
+                    uint leafEnd = ((cursor >> 8) + 1u) << 8;
+                    if (leafEnd > table->HighestAllocatedSlotExclusive)
+                    {
+                        table->HighestAllocatedSlotExclusive = leafEnd;
+                    }
+                }
+
+                CapabilitySlot* slots = (CapabilitySlot*)PhysicalAllocator.PhysToVirt(entry->LeafPhys);
+                uint baseSlot = cursor & ~0xFFu;
+                for (uint i = inLeaf; i < (uint)SlotsPerLeaf; i++)
+                {
+                    if (slots[i].Kind == ObjectKind.None)
+                    {
+                        if (slots[i].Generation == 0u)
+                        {
+                            slots[i].Generation = 1u;
+                        }
+                        slots[i].ObjectId = objectId;
+                        slots[i].Kind = kind;
+                        slots[i].Rights = rights;
+                        slots[i].IsDerivedGrant = isDerivedGrant;
+                        slots[i].InFlightInbox = 0;
+                        slots[i].TargetGeneration = targetGeneration;
+                        entry->LiveCount++;
+                        slotIndex = baseSlot + i;
+                        firstFreeSlot = slotIndex + 1u;
+                        handle = HandleCodec.Pack(slots[i].Generation, rights, kind, slotIndex);
+                        return true;
+                    }
+                }
+
+                cursor = baseSlot + (uint)SlotsPerLeaf;
+            }
+
+            firstFreeSlot = (uint)MaxHandlesPerTask;
             return false;
         }
 
-        /// <summary>Allocates the first unused capability slot and packs a 64-bit generational capability handle.</summary>
-        /// <param name="slots">Pointer to the task capability table.</param>
-        /// <param name="maxHandles">Total number of slots in the table.</param>
-        /// <param name="kind">Kernel object kind bound to the slot.</param>
-        /// <param name="rights">Effective rights bitmask for the handle.</param>
-        /// <param name="objectId">Kernel object identifier.</param>
-        /// <param name="targetGeneration">Expected object generation counter for task or thread targets, or 0 otherwise.</param>
-        /// <param name="isDerivedGrant">Non-zero when the handle was derived via attenuation.</param>
-        /// <param name="handle">Receives the packed 64-bit capability handle.</param>
-        /// <param name="slotIndex">Receives the allocated zero-based slot index.</param>
-        /// <returns>True when a free slot was found and populated.</returns>
-        internal static bool TryInsertSlot(
-            CapabilitySlot* slots,
-            int maxHandles,
-            ObjectKind kind,
-            RightsMask rights,
-            uint objectId,
-            uint targetGeneration,
-            byte isDerivedGrant,
-            out ulong handle,
-            out uint slotIndex)
-        {
-            uint start = 0u;
-            return TryInsertSlot(slots, maxHandles, ref start, kind, rights, objectId, targetGeneration, isDerivedGrant, out handle, out slotIndex);
-        }
-
-        /// <summary>Validates a packed 64-bit capability handle of any non-None object kind against a task slot table.</summary>
-        /// <param name="slots">Pointer to the task capability table.</param>
-        /// <param name="maxHandles">Total number of slots in the table.</param>
+        /// <summary>Validates a packed 64-bit capability handle of any non-None object kind against <paramref name="table"/>.</summary>
+        /// <param name="table">Task handle table header.</param>
         /// <param name="handle">Packed 64-bit handle presented by Ring 3.</param>
         /// <param name="outSlot">Receives the matching <see cref="CapabilitySlot"/> pointer.</param>
         /// <returns>True when slot index, kind, generation, and rights match an occupied slot.</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static bool TryResolveAnySlot(
-            CapabilitySlot* slots,
-            int maxHandles,
+            TaskHandleTable* table,
             ulong handle,
             out CapabilitySlot* outSlot)
         {
             outSlot = null;
-            if (handle == 0)
+            if (handle == 0UL || table == null)
             {
                 return false;
             }
             uint slotIdx = HandleCodec.GetSlotIndex(handle);
-            if (slotIdx >= (uint)maxHandles)
-            {
-                return false;
-            }
             ObjectKind handleKind = HandleCodec.GetKind(handle);
             if (handleKind == ObjectKind.None)
             {
                 return false;
             }
-            CapabilitySlot* slot = slots + slotIdx;
-            if (slot->Kind != handleKind ||
+            CapabilitySlot* slot = TryGetSlotPtr(table, slotIdx);
+            if (slot == null ||
+                slot->Kind != handleKind ||
                 slot->InFlightInbox != 0 ||
                 slot->Generation != HandleCodec.GetGeneration(handle) ||
                 slot->Rights != HandleCodec.GetRights(handle))
@@ -153,34 +370,29 @@ namespace Basalt.Kernel.Capabilities
         }
 
         /// <summary>Validates a packed 64-bit capability handle queued in a transfer inbox regardless of its in-flight seal flag.</summary>
-        /// <param name="slots">Pointer to the task capability table.</param>
-        /// <param name="maxHandles">Total number of slots in the table.</param>
+        /// <param name="table">Task handle table header.</param>
         /// <param name="handle">Packed 64-bit handle stored in an endpoint transfer ring.</param>
         /// <param name="outSlot">Receives the matching <see cref="CapabilitySlot"/> pointer.</param>
         /// <returns>True when slot index, kind, generation, and rights match an occupied slot.</returns>
         internal static bool TryResolveInFlightSlot(
-            CapabilitySlot* slots,
-            int maxHandles,
+            TaskHandleTable* table,
             ulong handle,
             out CapabilitySlot* outSlot)
         {
             outSlot = null;
-            if (handle == 0)
+            if (handle == 0UL || table == null)
             {
                 return false;
             }
             uint slotIdx = HandleCodec.GetSlotIndex(handle);
-            if (slotIdx >= (uint)maxHandles)
-            {
-                return false;
-            }
             ObjectKind handleKind = HandleCodec.GetKind(handle);
             if (handleKind == ObjectKind.None)
             {
                 return false;
             }
-            CapabilitySlot* slot = slots + slotIdx;
-            if (slot->Kind != handleKind ||
+            CapabilitySlot* slot = TryGetSlotPtr(table, slotIdx);
+            if (slot == null ||
+                slot->Kind != handleKind ||
                 slot->Generation != HandleCodec.GetGeneration(handle) ||
                 slot->Rights != HandleCodec.GetRights(handle))
             {
@@ -191,21 +403,19 @@ namespace Basalt.Kernel.Capabilities
         }
 
         /// <summary>Validates a packed 64-bit capability handle expecting a specific <see cref="ObjectKind"/>.</summary>
-        /// <param name="slots">Pointer to the task capability table.</param>
-        /// <param name="maxHandles">Total number of slots in the table.</param>
+        /// <param name="table">Task handle table header.</param>
         /// <param name="handle">Packed 64-bit handle presented by Ring 3.</param>
         /// <param name="expectedKind">Required object kind.</param>
         /// <param name="outSlot">Receives the matching <see cref="CapabilitySlot"/> pointer.</param>
         /// <returns>True when slot index, expected kind, generation, and rights match.</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static bool TryResolveSlot(
-            CapabilitySlot* slots,
-            int maxHandles,
+            TaskHandleTable* table,
             ulong handle,
             ObjectKind expectedKind,
             out CapabilitySlot* outSlot)
         {
-            if (!TryResolveAnySlot(slots, maxHandles, handle, out outSlot))
+            if (!TryResolveAnySlot(table, handle, out outSlot))
             {
                 return false;
             }
@@ -217,27 +427,189 @@ namespace Basalt.Kernel.Capabilities
             return true;
         }
 
-        /// <summary>Clears a capability slot and monotonically increments its generation counter (skipping 0).</summary>
-        /// <param name="slots">Pointer to the task capability table.</param>
-        /// <param name="maxHandles">Total number of slots in the table.</param>
+        /// <summary>Clears a capability slot, bumps its generation monotonically, and immediately reclaims empty non-zero leaves and L1 directories while preserving ABA floor generations.</summary>
+        /// <param name="table">Task handle table header.</param>
         /// <param name="slotIndex">Zero-based slot index to clear.</param>
-        internal static void ClearSlotAndBumpGeneration(CapabilitySlot* slots, int maxHandles, uint slotIndex)
+        internal static void ClearSlotAndBumpGeneration(TaskHandleTable* table, uint slotIndex)
         {
-            if (slotIndex >= (uint)maxHandles)
+            if (table == null || slotIndex >= (uint)MaxHandlesPerTask)
             {
                 return;
             }
-            slots[slotIndex].Kind = ObjectKind.None;
-            slots[slotIndex].Rights = RightsMask.None;
-            slots[slotIndex].ObjectId = 0;
-            slots[slotIndex].IsDerivedGrant = 0;
-            slots[slotIndex].InFlightInbox = 0;
-            slots[slotIndex].TargetGeneration = 0;
-            slots[slotIndex].Generation++;
-            if (slots[slotIndex].Generation == 0u)
+
+            if (slotIndex < (uint)SlotsPerLeaf)
             {
-                slots[slotIndex].Generation = 1u;
+                if (table->Leaf0Phys == 0UL)
+                {
+                    return;
+                }
+                CapabilitySlot* slot = ((CapabilitySlot*)PhysicalAllocator.PhysToVirt(table->Leaf0Phys)) + slotIndex;
+                bool wasOccupied = slot->Kind != ObjectKind.None;
+                slot->Kind = ObjectKind.None;
+                slot->Rights = RightsMask.None;
+                slot->ObjectId = 0;
+                slot->IsDerivedGrant = 0;
+                slot->InFlightInbox = 0;
+                slot->TargetGeneration = 0;
+                slot->Generation++;
+                if (slot->Generation == 0u)
+                {
+                    slot->Generation = 1u;
+                }
+                if (wasOccupied && table->Leaf0LiveCount > 0u)
+                {
+                    table->Leaf0LiveCount--;
+                }
+                return;
             }
+
+            uint dirIdx = slotIndex >> 16;
+            ulong dirPhys = table->DirPhys[dirIdx];
+            if (dirPhys == 0UL)
+            {
+                return;
+            }
+            uint leafIdx = (slotIndex >> 8) & 0xFFu;
+            HandleDirEntry* dir = (HandleDirEntry*)PhysicalAllocator.PhysToVirt(dirPhys);
+            HandleDirEntry* entry = dir + leafIdx;
+            if (entry->LeafPhys == 0UL)
+            {
+                return;
+            }
+            CapabilitySlot* leafSlots = (CapabilitySlot*)PhysicalAllocator.PhysToVirt(entry->LeafPhys);
+            CapabilitySlot* target = leafSlots + (slotIndex & 0xFFu);
+            bool occupied = target->Kind != ObjectKind.None;
+            target->Kind = ObjectKind.None;
+            target->Rights = RightsMask.None;
+            target->ObjectId = 0;
+            target->IsDerivedGrant = 0;
+            target->InFlightInbox = 0;
+            target->TargetGeneration = 0;
+            target->Generation++;
+            if (target->Generation == 0u)
+            {
+                target->Generation = 1u;
+            }
+
+            if (occupied && entry->LiveCount > 0u)
+            {
+                entry->LiveCount--;
+                if (entry->LiveCount == 0u)
+                {
+                    uint maxGen = entry->FloorGeneration;
+                    for (int s = 0; s < SlotsPerLeaf; s++)
+                    {
+                        if (leafSlots[s].Generation > maxGen)
+                        {
+                            maxGen = leafSlots[s].Generation;
+                        }
+                    }
+                    uint nextFloor = maxGen + 1u;
+                    if (nextFloor == 0u)
+                    {
+                        nextFloor = 1u;
+                    }
+                    entry->FloorGeneration = nextFloor;
+                    PhysicalAllocator.FreeFrame4K(entry->LeafPhys);
+                    entry->LeafPhys = 0UL;
+                    if (table->OwnedPageCount > 0u)
+                    {
+                        table->OwnedPageCount--;
+                    }
+                    if (table->DirLiveLeaves[dirIdx] > 0)
+                    {
+                        table->DirLiveLeaves[dirIdx]--;
+                        if (table->DirLiveLeaves[dirIdx] == 0)
+                        {
+                            uint maxDirGen = table->DirFloorGen[dirIdx];
+                            int startL = dirIdx == 0u ? 1 : 0;
+                            for (int l = startL; l < LeavesPerDir; l++)
+                            {
+                                if (dir[l].FloorGeneration > maxDirGen)
+                                {
+                                    maxDirGen = dir[l].FloorGeneration;
+                                }
+                            }
+                            table->DirFloorGen[dirIdx] = maxDirGen == 0u ? 1u : maxDirGen;
+                            PhysicalAllocator.FreeFrame4K(dirPhys);
+                            table->DirPhys[dirIdx] = 0UL;
+                            if (table->OwnedPageCount > 0u)
+                            {
+                                table->OwnedPageCount--;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /// <summary>Finds the lowest occupied slot index at or above <paramref name="startSlot"/> skipping unallocated directories and leaves in O(1).</summary>
+        /// <param name="table">Task handle table header.</param>
+        /// <param name="startSlot">Inclusive starting slot index.</param>
+        /// <param name="foundSlot">Receives the located occupied slot index.</param>
+        /// <returns>True when an occupied slot was found.</returns>
+        internal static bool TryFindNextOccupiedSlot(TaskHandleTable* table, uint startSlot, out uint foundSlot)
+        {
+            foundSlot = 0;
+            if (table == null || table->Leaf0Phys == 0UL)
+            {
+                return false;
+            }
+            uint limit = table->HighestAllocatedSlotExclusive;
+            if (limit > (uint)MaxHandlesPerTask)
+            {
+                limit = (uint)MaxHandlesPerTask;
+            }
+            uint cursor = startSlot;
+            while (cursor < limit)
+            {
+                if (cursor < (uint)SlotsPerLeaf)
+                {
+                    if (table->Leaf0LiveCount == 0u)
+                    {
+                        cursor = (uint)SlotsPerLeaf;
+                        continue;
+                    }
+                    CapabilitySlot* leaf0 = (CapabilitySlot*)PhysicalAllocator.PhysToVirt(table->Leaf0Phys);
+                    for (uint i = cursor; i < (uint)SlotsPerLeaf; i++)
+                    {
+                        if (leaf0[i].Kind != ObjectKind.None)
+                        {
+                            foundSlot = i;
+                            return true;
+                        }
+                    }
+                    cursor = (uint)SlotsPerLeaf;
+                    continue;
+                }
+
+                uint dirIdx = cursor >> 16;
+                ulong dirPhys = table->DirPhys[dirIdx];
+                if (dirPhys == 0UL)
+                {
+                    cursor = (dirIdx + 1u) << 16;
+                    continue;
+                }
+                uint leafIdx = (cursor >> 8) & 0xFFu;
+                HandleDirEntry* entry = ((HandleDirEntry*)PhysicalAllocator.PhysToVirt(dirPhys)) + leafIdx;
+                if (entry->LeafPhys == 0UL || entry->LiveCount == 0u)
+                {
+                    cursor = ((cursor >> 8) + 1u) << 8;
+                    continue;
+                }
+                CapabilitySlot* slots = (CapabilitySlot*)PhysicalAllocator.PhysToVirt(entry->LeafPhys);
+                uint baseSlot = cursor & ~0xFFu;
+                for (uint i = cursor & 0xFFu; i < (uint)SlotsPerLeaf; i++)
+                {
+                    if (slots[i].Kind != ObjectKind.None)
+                    {
+                        foundSlot = baseSlot + i;
+                        return true;
+                    }
+                }
+                cursor = baseSlot + (uint)SlotsPerLeaf;
+            }
+            return false;
         }
     }
 }

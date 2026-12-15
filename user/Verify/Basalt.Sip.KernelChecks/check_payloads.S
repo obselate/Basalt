@@ -193,8 +193,31 @@ ChkPeTestCodeEnd:
 
 .p2align 4
 ChkSmpAvx2CodeStart:
-    sub rsp, 136
+    sub rsp, 152
     mov rbp, rdi
+    mov qword ptr [rsp + 128], 0
+    xor eax, eax
+    cpuid
+    cmp eax, 7
+    jb .Lchk_avx_probe_done
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    and ecx, 0x18000000
+    cmp ecx, 0x18000000
+    jne .Lchk_avx_probe_done
+    xor ecx, ecx
+    xgetbv
+    and eax, 6
+    cmp eax, 6
+    jne .Lchk_avx_probe_done
+    mov eax, 7
+    xor ecx, ecx
+    cpuid
+    test ebx, 0x20
+    jz .Lchk_avx_probe_done
+    mov qword ptr [rsp + 128], 1
+.Lchk_avx_probe_done:
     mov rbx, 0x0000008002000000
     mov r15, 0x00007FFFFFFF0000
     mov rax, rbp
@@ -217,12 +240,10 @@ ChkSmpAvx2CodeStart:
     mov qword ptr [rsp + 8], r9
     mov qword ptr [rsp + 16], r10
     mov qword ptr [rsp + 24], r11
-    vmovdqu ymm0, ymmword ptr [rsp + 0]
     mov qword ptr [rsp + 32], 0x101
     mov qword ptr [rsp + 40], 0x203
     mov qword ptr [rsp + 48], 0x405
     mov qword ptr [rsp + 56], 0x807
-    vmovdqu ymm4, ymmword ptr [rsp + 32]
     mov rdx, 0xA5A5A5A5A5A5A5A5
     mov rcx, rax
     xor rcx, rdx
@@ -239,7 +260,20 @@ ChkSmpAvx2CodeStart:
     mov rcx, rax
     xor rcx, rdx
     mov qword ptr [rsp + 88], rcx
+    cmp qword ptr [rsp + 128], 0
+    je .Lchk_avx_load_sse2
+    vmovdqu ymm0, ymmword ptr [rsp + 0]
+    vmovdqu ymm4, ymmword ptr [rsp + 32]
     vmovdqu ymm7, ymmword ptr [rsp + 64]
+    jmp .Lchk_avx_loaded
+.Lchk_avx_load_sse2:
+    movdqu xmm0, xmmword ptr [rsp + 0]
+    movdqu xmm1, xmmword ptr [rsp + 16]
+    movdqu xmm4, xmmword ptr [rsp + 32]
+    movdqu xmm5, xmmword ptr [rsp + 48]
+    movdqu xmm7, xmmword ptr [rsp + 64]
+    movdqu xmm6, xmmword ptr [rsp + 80]
+.Lchk_avx_loaded:
     mov rdx, 0xDEADBEEFCAFEBABE
     mov r13, rax
     xor r13, rdx
@@ -249,6 +283,8 @@ ChkSmpAvx2CodeStart:
     xor r12d, r12d
 .Lchk_avx_chunk:
     mov ecx, 4096
+    cmp qword ptr [rsp + 128], 0
+    je .Lchk_sse2_inner
 .Lchk_avx_inner:
     vpaddq ymm0, ymm0, ymm4
     add r8, 0x101
@@ -258,6 +294,22 @@ ChkSmpAvx2CodeStart:
     dec ecx
     jnz .Lchk_avx_inner
     vmovdqu ymmword ptr [rsp + 0], ymm0
+    vmovdqu ymmword ptr [rsp + 96], ymm7
+    jmp .Lchk_vec_verify
+.Lchk_sse2_inner:
+    paddq xmm0, xmm4
+    paddq xmm1, xmm5
+    add r8, 0x101
+    add r9, 0x203
+    add r10, 0x405
+    add r11, 0x807
+    dec ecx
+    jnz .Lchk_sse2_inner
+    movdqu xmmword ptr [rsp + 0], xmm0
+    movdqu xmmword ptr [rsp + 16], xmm1
+    movdqu xmmword ptr [rsp + 96], xmm7
+    movdqu xmmword ptr [rsp + 112], xmm6
+.Lchk_vec_verify:
     cmp qword ptr [rsp + 0], r8
     jne .Lchk_avx_fail
     cmp qword ptr [rsp + 8], r9
@@ -266,7 +318,6 @@ ChkSmpAvx2CodeStart:
     jne .Lchk_avx_fail
     cmp qword ptr [rsp + 24], r11
     jne .Lchk_avx_fail
-    vmovdqu ymmword ptr [rsp + 96], ymm7
     mov rax, qword ptr [rsp + 64]
     cmp rax, qword ptr [rsp + 96]
     jne .Lchk_avx_fail
@@ -306,7 +357,7 @@ ChkSmpAvx2CodeStart:
     and eax, 0x1F
     mov byte ptr [rbx + 64 + rax], 1
     lock inc dword ptr [rbx + 4]
-    add rsp, 136
+    add rsp, 152
     mov rax, 8
     mov rdi, 0xBA5A1708E8170001
     call r15
@@ -314,7 +365,7 @@ ChkSmpAvx2CodeStart:
     cmp r12, 64
     jb .Lchk_avx_chunk
     mov dword ptr [rbx + 8], 1
-    add rsp, 136
+    add rsp, 152
     mov rax, 8
     mov rdi, 0xBA5A1708E8170001
     call r15
@@ -368,10 +419,34 @@ ChkSmpTlbCodeEnd:
     jne .Lchk_vtl_fail
 .endm
 
+.macro CHK_XMM_LANE reg, off
+    movdqu xmmword ptr [rsp + 512], \reg
+    mov rax, qword ptr [rsp + 512]
+    cmp rax, qword ptr [rsp + \off + 0]
+    jne .Lchk_vtl_fail
+    mov rax, qword ptr [rsp + 520]
+    cmp rax, qword ptr [rsp + \off + 8]
+    jne .Lchk_vtl_fail
+.endm
+
 .p2align 4
 ChkVectorTlsCodeStart:
-    sub rsp, 552
+    sub rsp, 568
     mov r12, rdi
+    mov qword ptr [rsp + 544], 0
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    and ecx, 0x18000000
+    cmp ecx, 0x18000000
+    jne .Lchk_vtl_probe_done
+    xor ecx, ecx
+    xgetbv
+    and eax, 6
+    cmp eax, 6
+    jne .Lchk_vtl_probe_done
+    mov qword ptr [rsp + 544], 1
+.Lchk_vtl_probe_done:
     mov r13, 0x0000008002000000
     mov r15, 0x00007FFFFFFF0000
     mov rax, r12
@@ -392,6 +467,8 @@ ChkVectorTlsCodeStart:
     inc ecx
     cmp ecx, 64
     jb .Lchk_vtl_fill
+    cmp qword ptr [rsp + 544], 0
+    je .Lchk_vtl_load_xmm
     vmovdqu ymm0,  ymmword ptr [rsp + 0]
     vmovdqu ymm1,  ymmword ptr [rsp + 32]
     vmovdqu ymm2,  ymmword ptr [rsp + 64]
@@ -408,6 +485,25 @@ ChkVectorTlsCodeStart:
     vmovdqu ymm13, ymmword ptr [rsp + 416]
     vmovdqu ymm14, ymmword ptr [rsp + 448]
     vmovdqu ymm15, ymmword ptr [rsp + 480]
+    jmp .Lchk_vtl_loaded
+.Lchk_vtl_load_xmm:
+    movdqu xmm0,  xmmword ptr [rsp + 0]
+    movdqu xmm1,  xmmword ptr [rsp + 32]
+    movdqu xmm2,  xmmword ptr [rsp + 64]
+    movdqu xmm3,  xmmword ptr [rsp + 96]
+    movdqu xmm4,  xmmword ptr [rsp + 128]
+    movdqu xmm5,  xmmword ptr [rsp + 160]
+    movdqu xmm6,  xmmword ptr [rsp + 192]
+    movdqu xmm7,  xmmword ptr [rsp + 224]
+    movdqu xmm8,  xmmword ptr [rsp + 256]
+    movdqu xmm9,  xmmword ptr [rsp + 288]
+    movdqu xmm10, xmmword ptr [rsp + 320]
+    movdqu xmm11, xmmword ptr [rsp + 352]
+    movdqu xmm12, xmmword ptr [rsp + 384]
+    movdqu xmm13, xmmword ptr [rsp + 416]
+    movdqu xmm14, xmmword ptr [rsp + 448]
+    movdqu xmm15, xmmword ptr [rsp + 480]
+.Lchk_vtl_loaded:
     wrfsbase r14
     wrgsbase rbp
     mov ebx, 24
@@ -428,6 +524,8 @@ ChkVectorTlsCodeStart:
     rdgsbase rax
     cmp rax, rbp
     jne .Lchk_vtl_fail
+    cmp qword ptr [rsp + 544], 0
+    je .Lchk_vtl_check_xmm
     CHK_YMM_LANE ymm0,  0
     CHK_YMM_LANE ymm1,  32
     CHK_YMM_LANE ymm2,  64
@@ -444,10 +542,29 @@ ChkVectorTlsCodeStart:
     CHK_YMM_LANE ymm13, 416
     CHK_YMM_LANE ymm14, 448
     CHK_YMM_LANE ymm15, 480
+    jmp .Lchk_vtl_iter_done
+.Lchk_vtl_check_xmm:
+    CHK_XMM_LANE xmm0,  0
+    CHK_XMM_LANE xmm1,  32
+    CHK_XMM_LANE xmm2,  64
+    CHK_XMM_LANE xmm3,  96
+    CHK_XMM_LANE xmm4,  128
+    CHK_XMM_LANE xmm5,  160
+    CHK_XMM_LANE xmm6,  192
+    CHK_XMM_LANE xmm7,  224
+    CHK_XMM_LANE xmm8,  256
+    CHK_XMM_LANE xmm9,  288
+    CHK_XMM_LANE xmm10, 320
+    CHK_XMM_LANE xmm11, 352
+    CHK_XMM_LANE xmm12, 384
+    CHK_XMM_LANE xmm13, 416
+    CHK_XMM_LANE xmm14, 448
+    CHK_XMM_LANE xmm15, 480
+.Lchk_vtl_iter_done:
     dec ebx
     jnz .Lchk_vtl_loop
     lock inc dword ptr [r13 + 0]
-    add rsp, 552
+    add rsp, 568
     mov rax, 8
     mov rdi, 0xBA5A1708E8170001
     call r15
@@ -686,4 +803,42 @@ ChkGetIommuAccessCodeStart:
 .global ChkGetIommuAccessCodeEnd
 ChkGetIommuAccessCodeEnd:
     lea rax, [rip + ChkIommuAccessCodeEnd]
+    ret
+
+.global ChkCpuSupportsX86V3
+ChkCpuSupportsX86V3:
+    push rbx
+    xor eax, eax
+    cpuid
+    cmp eax, 7
+    jb .Lchk_v3_no
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    mov r8d, ecx
+    and ecx, 0x18C01000
+    cmp ecx, 0x18C01000
+    jne .Lchk_v3_no
+    xor ecx, ecx
+    xgetbv
+    and eax, 6
+    cmp eax, 6
+    jne .Lchk_v3_no
+    mov eax, 7
+    xor ecx, ecx
+    cpuid
+    and ebx, 0x00000128
+    cmp ebx, 0x00000128
+    jne .Lchk_v3_no
+    mov eax, 0x80000001
+    xor ecx, ecx
+    cpuid
+    test ecx, 0x20
+    jz .Lchk_v3_no
+    mov eax, 1
+    pop rbx
+    ret
+.Lchk_v3_no:
+    xor eax, eax
+    pop rbx
     ret

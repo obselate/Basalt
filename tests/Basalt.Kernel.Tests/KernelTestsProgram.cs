@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Text;
 using System.Threading;
 using Basalt.Kernel;
+using Basalt.Kernel.Arch;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Audit;
 using Basalt.Kernel.Capabilities;
@@ -76,9 +77,10 @@ namespace Basalt.Kernel.Tests
                 TestKernelScalingAndZeroHitchWaiterFastPath();
                 TestBareMetalHardwareAcpiAndUnityMappingContinuity();
                 KernelHardeningRegressionTests.Run(ResetKernelWorld);
+                TestZirconNtDynamicScaling();
 
                 sw.Stop();
-                Console.WriteLine($"[HOST-TEST] All 20 suites passed (fuzz_ops={fuzzOps}, model_steps={AbiModelOracleTests.ModelCheckerSteps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, iommu_syncs={KernelPlatform.IommuContextSyncCount}, elapsed={sw.ElapsedMilliseconds}ms)");
+                Console.WriteLine($"[HOST-TEST] All 21 suites passed (fuzz_ops={fuzzOps}, model_steps={AbiModelOracleTests.ModelCheckerSteps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, iommu_syncs={KernelPlatform.IommuContextSyncCount}, elapsed={sw.ElapsedMilliseconds}ms)");
                 return 0;
             }
             catch (Exception ex)
@@ -1653,9 +1655,7 @@ namespace Basalt.Kernel.Tests
             ResetKernelWorld();
             ulong baseline = PhysicalAllocator.FreeFrameCount;
 
-            fixed (TaskTableStorage* pinnedTasks = &TaskManager.Tasks)
             {
-                Assert(pinnedTasks != null, "Pin tasks failed");
                 TaskControlBlock* taskA = TaskManager.CreateHostTask(TaskFlags.None);
                 TaskControlBlock* taskB = TaskManager.CreateHostTask(TaskFlags.None);
                 TaskControlBlock* victim = TaskManager.CreateHostTask(TaskFlags.None);
@@ -1879,7 +1879,7 @@ namespace Basalt.Kernel.Tests
             Assert(VmoStore.Create(task, Size64MiB, 0, out ulong bigVmo) == KernelStatus.Ok, "64 MiB VmoCreate failed");
             Assert(VmoStore.Map(task, 0, bigVmo, 0x0000_0090_0000_0000UL, 0, Size64MiB, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "64 MiB VmoMap failed");
             Assert(KernelAudit.VerifyAll().Passed, "Audit failed with live 64 MiB VMO");
-            Assert(VmoStore.Create(task, Size64MiB + PageTables.Page4K, 0, out _) == KernelStatus.InvalidArgument, "VMO above 64 MiB must fail");
+            Assert(VmoStore.Create(task, ((ulong)VmoStore.MaxPagesPerVmo * PageTables.Page4K) + PageTables.Page4K, 0, out _) == KernelStatus.InvalidArgument, "VMO above 32 GiB must fail");
 
             const ulong FakeGopPhys = 0x0000_0000_FD00_0000UL;
             const ulong FakeGopSize = 4UL * 1024UL * 1024UL;
@@ -1971,17 +1971,19 @@ namespace Basalt.Kernel.Tests
         /// <summary>Verifies scaled Ring-0 capacities, per-endpoint waiter refcount fast RingSignal isolation, lock-free earliest-deadline tracking, and bitmap run-queue deduplication.</summary>
         private static void TestKernelScalingAndZeroHitchWaiterFastPath()
         {
-            Assert(AcpiMadt.MaxCpus == 64, "AcpiMadt.MaxCpus must be 64");
-            Assert(TicklessPolicy.MaxCpus == 64, "TicklessPolicy.MaxCpus must be 64");
-            Assert(TicklessPolicy.QueueCapacity == 512, "TicklessPolicy.QueueCapacity must be 512");
-            Assert(TaskManager.MaxTasks == 64, "TaskManager.MaxTasks must be 64");
-            Assert(TaskManager.MaxCloseRegistrations == 512, "TaskManager.MaxCloseRegistrations must be 512");
-            Assert(VmoStore.MaxVmos == 2048, "VmoStore.MaxVmos must be 2048");
-            Assert(ChannelStore.MaxChannels == 256, "ChannelStore.MaxChannels must be 256");
-            Assert(ChannelStore.MaxEndpoints == 512, "ChannelStore.MaxEndpoints must be 512");
-            Assert(ChannelStore.MaxWaiters == 512, "ChannelStore.MaxWaiters must be 512");
-
             ResetKernelWorld();
+            TicklessPolicy.Reset();
+            Assert(AcpiMadt.MaxCpus == 1024, "AcpiMadt.MaxCpus must be 1024");
+            Assert(TicklessPolicy.MaxCpus == 1024, "TicklessPolicy.MaxCpus must be 1024");
+            Assert(TicklessPolicy.QueueCapacity >= 512, "TicklessPolicy.QueueCapacity must be >= 512");
+            Assert(TaskManager.MaxTasks >= 64, "TaskManager.MaxTasks must be >= 64");
+            Assert(TaskManager.MaxCloseRegistrations >= 512, "TaskManager.MaxCloseRegistrations must be >= 512");
+            Assert(TaskManager.MaxHandlesPerTask == 1048576, "TaskManager.MaxHandlesPerTask must be 1,048,576");
+            Assert(VmoStore.MaxVmos >= 2048, "VmoStore.MaxVmos must be >= 2048");
+            Assert(ChannelStore.MaxChannels >= 256, "ChannelStore.MaxChannels must be >= 256");
+            Assert(ChannelStore.MaxEndpoints == ChannelStore.MaxChannels * 2, "ChannelStore.MaxEndpoints must equal 2 * MaxChannels");
+            Assert(ChannelStore.MaxWaiters == TicklessPolicy.QueueCapacity && ChannelStore.MaxWaiters >= 512, "ChannelStore.MaxWaiters must match TicklessPolicy.QueueCapacity");
+
             ulong baseline = PhysicalAllocator.FreeFrameCount;
 
             TaskControlBlock* task = TaskManager.CreateHostTask(TaskFlags.None);
@@ -2307,6 +2309,222 @@ namespace Basalt.Kernel.Tests
 
             IommuDomainStore.ResetAllForTests();
             AcpiIommu.Reset();
+        }
+
+        /// <summary>Suite 21: verifies Zircon/NT universal dynamic scaling across 2-level TaskHandleTable, 3-depth radix VMOs, overflow chains, 128-CPU ACPI 1.0 RSDT/MADT, multi-word CpuMask, O(1) TicklessPolicy, and RootEmergencyReserveFrames.</summary>
+        private static void TestZirconNtDynamicScaling()
+        {
+            ResetKernelWorld();
+            TicklessPolicy.Reset();
+            ulong baseline = PhysicalAllocator.FreeFrameCount;
+
+            TaskControlBlock* task = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(task != null, "Suite 21 CreateHostTask failed");
+            Assert(VmoStore.Create(task, PageTables.Page4K, 0, out ulong rootVmo) == KernelStatus.Ok, "Suite 21 root VMO failed");
+
+            const int HandleBurst = 1200;
+            ulong[] derivedHandles = new ulong[HandleBurst];
+            for (int i = 0; i < HandleBurst; i++)
+            {
+                Assert(
+                    VmoStore.Grant(task, rootVmo, RightsMask.Read | RightsMask.Map, out derivedHandles[i]) == KernelStatus.Ok,
+                    $"Suite 21 VmoGrant failed at {i}");
+            }
+            Assert(task->Handles.OwnedPageCount > 2u, $"Expected multi-leaf TaskHandleTable OwnedPageCount > 2, got {task->Handles.OwnedPageCount}");
+            AuditReport burstAudit = KernelAudit.VerifyAll();
+            Assert(burstAudit.Passed && burstAudit.FrameAccountingDelta == 0UL, $"Suite 21 1200-handle audit failed: delta={burstAudit.FrameAccountingDelta}");
+
+            ulong staleOverflowHandle = derivedHandles[300];
+            for (int i = 0; i < HandleBurst; i++)
+            {
+                Assert(
+                    SyscallContractCore.DispatchCapRevoke(task, derivedHandles[i], 1UL, 0UL) == KernelStatus.Ok,
+                    $"Suite 21 derived CapRevoke failed at {i}");
+            }
+            Assert(task->Handles.OwnedPageCount == 1u, $"Empty handle overflow leaves/dirs must reclaim immediately, got OwnedPageCount={task->Handles.OwnedPageCount}");
+            Assert(task->Handles.DirFloorGen[0] > 1u, "Empty leaf reclamation must bump DirFloorGen[0] for ABA protection");
+            AuditReport reclaimAudit = KernelAudit.VerifyAll();
+            Assert(reclaimAudit.Passed && reclaimAudit.FrameAccountingDelta == 0UL, $"Suite 21 handle reclaim audit failed: delta={reclaimAudit.FrameAccountingDelta}");
+
+            ulong[] reExpanded = new ulong[350];
+            for (int i = 0; i < reExpanded.Length; i++)
+            {
+                Assert(
+                    VmoStore.Grant(task, rootVmo, RightsMask.Read | RightsMask.Map, out reExpanded[i]) == KernelStatus.Ok,
+                    $"Suite 21 re-expand Grant failed at {i}");
+            }
+            Assert(!TaskManager.TryResolveHandle(task, staleOverflowHandle, ObjectKind.Vmo, out _), "Stale handle from reclaimed overflow leaf must fail ABA FloorGeneration check");
+            TaskManager.DestroyHostTask(task);
+            Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Suite 21 handle scaling leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
+
+            TaskControlBlock* vmoTask = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(vmoTask != null, "Suite 21 VMO task failed");
+            const ulong Size68MiB = 68UL * 1024UL * 1024UL;
+            Assert(VmoStore.Create(vmoTask, Size68MiB, 0, out ulong depth2Vmo) == KernelStatus.Ok, "68 MiB Depth-2 VmoCreate failed");
+            ulong p0Val = 0x1122_3344_5566_7788UL;
+            ulong pMidVal = 0xAABB_CCDD_EEFF_0011UL;
+            ulong pEndVal = 0xCAFE_BABE_DEAD_BEEFUL;
+            ulong rdVal = 0UL;
+            Assert(VmoStore.WriteBytes(vmoTask, depth2Vmo, 0UL, (byte*)&p0Val, 8UL) == KernelStatus.Ok, "Depth-2 write page 0 failed");
+            Assert(VmoStore.WriteBytes(vmoTask, depth2Vmo, 16383UL * PageTables.Page4K, (byte*)&pMidVal, 8UL) == KernelStatus.Ok, "Depth-2 write page 16383 failed");
+            Assert(VmoStore.WriteBytes(vmoTask, depth2Vmo, 17407UL * PageTables.Page4K, (byte*)&pEndVal, 8UL) == KernelStatus.Ok, "Depth-2 write page 17407 failed");
+            Assert(VmoStore.ReadBytes(vmoTask, depth2Vmo, 0UL, (byte*)&rdVal, 8UL) == KernelStatus.Ok && rdVal == p0Val, "Depth-2 readback page 0 mismatch");
+            Assert(VmoStore.ReadBytes(vmoTask, depth2Vmo, 16383UL * PageTables.Page4K, (byte*)&rdVal, 8UL) == KernelStatus.Ok && rdVal == pMidVal, "Depth-2 readback page 16383 mismatch");
+            Assert(VmoStore.ReadBytes(vmoTask, depth2Vmo, 17407UL * PageTables.Page4K, (byte*)&rdVal, 8UL) == KernelStatus.Ok && rdVal == pEndVal, "Depth-2 readback page 17407 mismatch");
+
+            const int MapBurst = 40;
+            for (int i = 0; i < MapBurst; i++)
+            {
+                ulong va = TestVirtBase + ((ulong)i * (2UL * PageTables.Page4K));
+                Assert(
+                    VmoStore.Map(vmoTask, 0, depth2Vmo, va, (ulong)i * PageTables.Page4K, PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok,
+                    $"Suite 21 overflow mapping {i} failed");
+            }
+            AuditReport vmoAudit = KernelAudit.VerifyAll();
+            Assert(vmoAudit.Passed && vmoAudit.FrameAccountingDelta == 0UL, $"Suite 21 Depth-2 VMO audit failed: delta={vmoAudit.FrameAccountingDelta}");
+            for (int i = 0; i < MapBurst; i++)
+            {
+                ulong va = TestVirtBase + ((ulong)i * (2UL * PageTables.Page4K));
+                Assert(
+                    VmoStore.Map(vmoTask, 0, depth2Vmo, va, (ulong)i * PageTables.Page4K, PageTables.Page4K, MapProt.None, out _) == KernelStatus.Ok,
+                    $"Suite 21 overflow unmap {i} failed");
+            }
+            TaskManager.DestroyHostTask(vmoTask);
+            Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Suite 21 Depth-2 VMO leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
+
+            ulong acpiPhys = PhysicalAllocator.AllocZeroContiguous4K(2u);
+            Assert(acpiPhys != 0UL, "Suite 21 ACPI scratch alloc failed");
+            byte* acpiVirt = (byte*)PhysicalAllocator.PhysToVirt(acpiPhys);
+            ulong rsdpPhys = acpiPhys;
+            ulong rsdtPhys = acpiPhys + 64UL;
+            ulong madtPhys = acpiPhys + 256UL;
+
+            *(ulong*)(acpiVirt + 0) = AcpiMadt.RsdpSignature;
+            acpiVirt[15] = 0;
+            *(uint*)(acpiVirt + 16) = (uint)rsdtPhys;
+            byte rsdpSum = 0;
+            for (int i = 0; i < 20; i++)
+            {
+                if (i != 8)
+                {
+                    rsdpSum = (byte)(rsdpSum + acpiVirt[i]);
+                }
+            }
+            acpiVirt[8] = (byte)(0 - rsdpSum);
+
+            byte* rsdtVirt = acpiVirt + 64;
+            *(uint*)(rsdtVirt + 0) = 0x54445352u;
+            *(uint*)(rsdtVirt + 4) = 40u;
+            rsdtVirt[8] = 1;
+            *(uint*)(rsdtVirt + 36) = (uint)madtPhys;
+            byte rsdtSum = 0;
+            for (int i = 0; i < 40; i++)
+            {
+                rsdtSum = (byte)(rsdtSum + rsdtVirt[i]);
+            }
+            rsdtVirt[9] = (byte)(0 - rsdtSum);
+
+            const uint CpuCount128 = 128u;
+            uint madtLen = 44u + (CpuCount128 * 16u);
+            byte* madtVirt = acpiVirt + 256;
+            *(uint*)(madtVirt + 0) = 0x43495041u;
+            *(uint*)(madtVirt + 4) = madtLen;
+            madtVirt[8] = 3;
+            *(uint*)(madtVirt + 36) = 0xFEE0_0000u;
+            for (uint c = 0; c < CpuCount128; c++)
+            {
+                byte* rec = madtVirt + 44 + (c * 16u);
+                rec[0] = 9;
+                rec[1] = 16;
+                *(uint*)(rec + 4) = c * 2u;
+                *(uint*)(rec + 8) = 1u;
+                *(uint*)(rec + 12) = c;
+            }
+            byte madtSum = 0;
+            for (uint i = 0; i < madtLen; i++)
+            {
+                madtSum = (byte)(madtSum + madtVirt[i]);
+            }
+            madtVirt[9] = (byte)(0 - madtSum);
+
+            Assert(AcpiMadt.ParseFromRsdp(rsdpPhys, 0u), "ACPI 1.0 RSDT + 128-CPU MADT parse failed");
+            Assert(AcpiMadt.DiscoveredCpuCount == CpuCount128 && AcpiMadt.GetApicId(127u) == 254u, $"Expected 128 CPUs from RSDT/MADT, got {AcpiMadt.DiscoveredCpuCount}");
+
+            CpuMask mask;
+            CpuMask.Clear(&mask, CpuMask.WordCount);
+            CpuMask.AtomicSet(&mask, 0u);
+            CpuMask.AtomicSet(&mask, 63u);
+            CpuMask.AtomicSet(&mask, 64u);
+            CpuMask.AtomicSet(&mask, 127u);
+            CpuMask.AtomicSet(&mask, 1023u);
+            Assert(CpuMask.IsAnySet(&mask, CpuMask.WordCount) && CpuMask.Test(&mask, 64u) && CpuMask.Test(&mask, 1023u), "Multi-word CpuMask bit set failed");
+            CpuMask.AtomicClear(&mask, 1023u);
+            Assert(!CpuMask.Test(&mask, 1023u) && CpuMask.Test(&mask, 127u), "Multi-word CpuMask bit clear failed");
+
+            TicklessPolicy.Reset();
+            Assert(TicklessPolicy.Enqueue(95u, 7u), "TicklessPolicy enqueue on core 95 failed");
+            Assert(TicklessPolicy.TryPopOrSteal(0u, 128u, out uint stolenTid, out uint remainingOnLocal) && stolenTid == 7u && remainingOnLocal == 0u,
+                "TicklessPolicy work-stealing from core 95 to core 0 failed");
+            TicklessPolicy.Reset();
+
+            PhysicalAllocator.FreeFrame4K(acpiPhys);
+            PhysicalAllocator.FreeFrame4K(acpiPhys + PageTables.Page4K);
+
+            ulong reserve = PhysicalAllocator.RootEmergencyReserveFrames;
+            Assert(reserve > 0UL, "RootEmergencyReserveFrames must be non-zero");
+            TaskControlBlock* unprivTask = TaskManager.CreateHostTask(TaskFlags.None);
+            TaskControlBlock* rootTask = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(unprivTask != null && rootTask != null, "Suite 21 reserve test tasks failed");
+            unprivTask->IsRootTask = 0u;
+            rootTask->IsRootTask = 1u;
+
+            ulong[] drained2M = new ulong[64];
+            int drained2MCount = 0;
+            while (PhysicalAllocator.FreeFrameCount > reserve + 520UL && drained2MCount < drained2M.Length)
+            {
+                ulong f2m = PhysicalAllocator.AllocZeroFrame2M();
+                if (f2m == 0UL)
+                {
+                    break;
+                }
+                drained2M[drained2MCount++] = f2m;
+            }
+            ulong[] drained4K = new ulong[4096];
+            int drained4KCount = 0;
+            while (PhysicalAllocator.FreeFrameCount > reserve + 1UL && drained4KCount < drained4K.Length)
+            {
+                ulong f4k = PhysicalAllocator.AllocZeroFrame4K();
+                if (f4k == 0UL)
+                {
+                    break;
+                }
+                drained4K[drained4KCount++] = f4k;
+            }
+            Assert(PhysicalAllocator.FreeFrameCount <= reserve + 1UL, $"Failed to drain free frames to reserve+1 (free={PhysicalAllocator.FreeFrameCount}, reserve={reserve})");
+            Assert(VmoStore.Create(unprivTask, 2UL * PageTables.Page4K, 0, out _) == KernelStatus.OutOfMemory,
+                "Unprivileged VmoCreate must fail with OutOfMemory inside RootEmergencyReserveFrames");
+            Assert(VmoStore.Create(rootTask, 2UL * PageTables.Page4K, 0, out ulong rootResVmo) == KernelStatus.Ok && rootResVmo != 0UL,
+                "Root task VmoCreate must succeed inside RootEmergencyReserveFrames");
+
+            TaskManager.DestroyHostTask(rootTask);
+            TaskManager.DestroyHostTask(unprivTask);
+            for (int i = 0; i < drained4KCount; i++)
+            {
+                PhysicalAllocator.FreeFrame4K(drained4K[i]);
+            }
+            for (int i = 0; i < drained2MCount; i++)
+            {
+                for (uint p = 0; p < 512u; p++)
+                {
+                    PhysicalAllocator.FreeFrame4K(drained2M[i] + ((ulong)p * PageTables.Page4K));
+                }
+            }
+
+            AuditReport finalAudit = KernelAudit.VerifyAll();
+            Assert(finalAudit.Passed && finalAudit.FrameAccountingDelta == 0UL,
+                $"Suite 21 final audit failed: delta={finalAudit.FrameAccountingDelta}");
+            Assert(PhysicalAllocator.FreeFrameCount == baseline,
+                $"Suite 21 frame conservation mismatch: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
         }
 
         /// <summary>Computes and writes the ACPI 8-bit checksum byte at offset 9 so total table bytes sum to zero mod 256.</summary>

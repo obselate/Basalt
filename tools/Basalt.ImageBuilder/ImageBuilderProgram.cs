@@ -67,6 +67,7 @@ namespace Basalt.ImageBuilder
             string abiClientCurrentExe = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "ABICLIENT.repro.EXE")
                 : Path.Combine(objDir, "ABICLIENT.current.EXE");
+            string abiClientStagedExe = Path.Combine(efiBasaltDir, "ABICLNT.EXE");
             string abiV1SnapshotExe = Path.Combine(repoRoot, "tests", "AbiSnapshots", "ABICLIENT_V1.EXE");
             string abiV1StagedExe = Path.Combine(efiBasaltDir, "ABIV1.EXE");
             string diagnosticsExe = options.CustomOutEfi != null
@@ -158,6 +159,10 @@ namespace Basalt.ImageBuilder
             {
                 File.Copy(abiV1SnapshotExe, abiV1StagedExe, overwrite: true);
             }
+            if (File.Exists(abiClientCurrentExe))
+            {
+                File.Copy(abiClientCurrentExe, abiClientStagedExe, overwrite: true);
+            }
 
             if (!File.Exists(bootEfi) ||
                 !File.Exists(supervisorExe) ||
@@ -174,6 +179,7 @@ namespace Basalt.ImageBuilder
                 !File.Exists(abiFuzzExe) ||
                 !File.Exists(chaosExe) ||
                 !File.Exists(abiV1StagedExe) ||
+                !File.Exists(abiClientStagedExe) ||
                 !File.Exists(diagnosticsExe) ||
                 !File.Exists(kernChkExe) ||
                 !File.Exists(xhciExe) ||
@@ -200,7 +206,7 @@ namespace Basalt.ImageBuilder
                 return 1;
             }
 
-            PackEspImage(bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, ahciExe, fsExe, consoleExe, shellExe, sysQualExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiV1StagedExe, diagnosticsExe, kernChkExe, xhciExe, netExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
+            PackEspImage(bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, ahciExe, fsExe, consoleExe, shellExe, sysQualExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiV1StagedExe, abiClientStagedExe, diagnosticsExe, kernChkExe, xhciExe, netExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
             if (!options.RepackCfgOnly)
             {
                 StageAndPackBaseOs(artifactsDir, bootEfi, supervisorExe, nvmeExe, ahciExe, fsExe, xhciExe, netExe, consoleExe);
@@ -423,6 +429,7 @@ namespace Basalt.ImageBuilder
         /// <param name="abiFuzzExe">Compiled ABIFUZZ.EXE Ring-3 G# Stage 6 ABI fuzzer SIP path.</param>
         /// <param name="chaosExe">Compiled CHAOS.EXE Ring-3 G# Stage 6 chaos inspector SIP path.</param>
         /// <param name="abiV1Exe">Immutable frozen-ABI V1 snapshot binary staged as ABIV1.EXE.</param>
+        /// <param name="abiClientExe">Baseline x86-64-v1 compiled ABICLIENT binary staged as ABICLNT.EXE.</param>
         /// <param name="diagnosticsExe">Compiled DIAG.EXE Ring-3 G# boot diagnostics SIP path.</param>
         /// <param name="kernChkExe">Compiled KERNCHK.EXE Ring-3 G# kernel check suite SIP path.</param>
         /// <param name="xhciExe">Compiled XHCI.EXE Ring-3 G# USB xHCI HID input driver SIP path.</param>
@@ -464,6 +471,7 @@ namespace Basalt.ImageBuilder
             string abiFuzzExe,
             string chaosExe,
             string abiV1Exe,
+            string abiClientExe,
             string diagnosticsExe,
             string kernChkExe,
             string xhciExe,
@@ -512,6 +520,7 @@ namespace Basalt.ImageBuilder
                     new Fat32PartitionWriter.StagedFile("ABIFUZZ.EXE", abiFuzzExe),
                     new Fat32PartitionWriter.StagedFile("CHAOS.EXE", chaosExe),
                     new Fat32PartitionWriter.StagedFile("ABIV1.EXE", abiV1Exe),
+                    new Fat32PartitionWriter.StagedFile("ABICLNT.EXE", abiClientExe),
                     new Fat32PartitionWriter.StagedFile("DIAG.EXE", diagnosticsExe),
                     new Fat32PartitionWriter.StagedFile("KERNCHK.EXE", kernChkExe),
                     new Fat32PartitionWriter.StagedFile("XHCI.EXE", xhciExe),

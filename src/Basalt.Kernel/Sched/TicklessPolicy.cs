@@ -1,66 +1,103 @@
 using System.Runtime.InteropServices;
+using Basalt.Kernel.Arch;
+using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
 using Basalt.Kernel.Sync;
 
 namespace Basalt.Kernel.Sched
 {
-    /// <summary>Cache-line-padded 512-entry circular thread-ID queue with an O(1) membership bitmap and dedicated per-core ticket spinlock.</summary>
-    [StructLayout(LayoutKind.Sequential)]
+    /// <summary>Cache-line-aligned 64-byte intrusive per-CPU runqueue header protected by a dedicated per-core ticket spinlock.</summary>
+    [StructLayout(LayoutKind.Sequential, Size = 64)]
     internal unsafe struct CoreRunQueue
     {
-        /// <summary>Circular array of queued one-based thread identifiers.</summary>
-        internal fixed uint ThreadIds[512];
+        /// <summary>Rank-2 IRQ-safe ticket spinlock protecting this logical processor's intrusive runqueue.</summary>
+        internal TicketSpinLock Lock;
 
-        /// <summary>Index of the next thread ID to pop from the head.</summary>
-        internal uint Head;
+        /// <summary>One-based thread identifier at the FIFO head, or 0 when empty.</summary>
+        internal uint HeadThreadId;
 
-        /// <summary>Index of the next slot to push at the tail.</summary>
-        internal uint Tail;
+        /// <summary>One-based thread identifier at the FIFO tail, or 0 when empty.</summary>
+        internal uint TailThreadId;
 
-        /// <summary>Current count of queued runnable thread identifiers.</summary>
+        /// <summary>Current count of queued runnable threads on this processor.</summary>
         internal uint Count;
+
+        /// <summary>Cache-line padding ensuring adjacent per-core queues never share a 64-byte line.</summary>
+        internal fixed uint CacheLinePad[11];
+    }
+
+    /// <summary>16-byte per-thread intrusive doubly-linked runqueue node enabling O(1) enqueue, pop, and cross-core removal.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct RunQueueNode
+    {
+        /// <summary>One-based thread identifier of the next queued thread, or 0 at tail.</summary>
+        internal uint NextThreadId;
+
+        /// <summary>One-based thread identifier of the previous queued thread, or 0 at head.</summary>
+        internal uint PrevThreadId;
+
+        /// <summary>Zero when not queued, or (cpuId + 1) identifying the owning per-CPU runqueue.</summary>
+        internal uint QueuedCpuPlusOne;
 
         /// <summary>Explicit alignment padding.</summary>
         internal uint Pad;
-
-        /// <summary>512-bit membership bitmap indexed by (threadId - 1) enabling O(1) duplicate checks and queue purge skips.</summary>
-        internal fixed ulong QueuedBitmap[8];
-
-        /// <summary>Rank-2 IRQ-safe ticket spinlock protecting this logical processor's runqueue exclusively.</summary>
-        internal TicketSpinLock Lock;
-
-        /// <summary>Cache-line padding ensuring adjacent per-core queues do not share a 64-byte line (2176 bytes total).</summary>
-        internal fixed byte CacheLinePad[40];
     }
 
-    /// <summary>Static storage buffer holding 64 cache-line-aligned per-CPU <see cref="CoreRunQueue"/> rings in .bss.</summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct AllCoreRunQueuesStorage
-    {
-        /// <summary>Raw byte backing store over-allocated by 64 bytes so slot 0 aligns on a 64-byte boundary.</summary>
-        internal fixed byte Bytes[(64 * 2176) + 64];
-    }
-
-    /// <summary>Implements dual-target per-CPU FIFO runqueues with per-core locks, O(1) membership bitmaps, work stealing, and SCHED-01 tickless deadline math.</summary>
+    /// <summary>Implements dual-target O(1) intrusive per-CPU FIFO runqueues across up to 1,024 CPUs, work stealing, and SCHED-01 tickless deadline math.</summary>
     internal static unsafe class TicklessPolicy
     {
         /// <summary>Maximum number of per-CPU runqueues supported.</summary>
-        internal const int MaxCpus = 64;
+        internal const int MaxCpus = CpuMask.MaxCpus;
 
         /// <summary>Sentinel TSC deadline value indicating no pending wait or slice timer.</summary>
         internal const ulong NoDeadline = 0xFFFF_FFFF_FFFF_FFFFUL;
 
-        /// <summary>Capacity of each per-CPU circular runqueue (power of two).</summary>
-        internal const int QueueCapacity = 512;
+        /// <summary>Dynamic per-epoch thread node capacity supported by the intrusive runqueues.</summary>
+        internal static int QueueCapacity;
 
-        /// <summary>Bitmask wrapping circular indices inside <see cref="QueueCapacity"/>.</summary>
-        private const uint QueueMask = 511u;
+        /// <summary>Physical base address of the permanently carved <see cref="CoreRunQueue"/> array.</summary>
+        private static ulong _queuesPhys;
 
-        /// <summary>Zero-initialized static storage for all 64 per-CPU runqueues.</summary>
-        private static AllCoreRunQueuesStorage _queues;
+        /// <summary>Physical base address of the permanently carved <see cref="RunQueueNode"/> array (indexed 1..QueueCapacity).</summary>
+        private static ulong _nodesPhys;
 
-        /// <summary>Upper bound of active logical CPU queues scanned by <see cref="RemoveThreadEverywhere"/>.</summary>
-        private static uint _activeCpuCount = MaxCpus;
+        /// <summary>PhysicalAllocator initialization epoch for which <see cref="_queuesPhys"/> and <see cref="_nodesPhys"/> were carved.</summary>
+        private static ulong _allocatedEpoch;
+
+        /// <summary>Upper bound of active logical CPU queues configured by the scheduler.</summary>
+        internal static uint ActiveCpuCount = 64u;
+
+        /// <summary>Ensures the boot-proportional runqueue headers and intrusive thread nodes are carved for the current <see cref="PhysicalAllocator.InitEpoch"/>.</summary>
+        internal static void EnsureInitialized()
+        {
+            ulong epoch = PhysicalAllocator.InitEpoch;
+            if (_allocatedEpoch == epoch && _queuesPhys != 0UL && _nodesPhys != 0UL)
+            {
+                return;
+            }
+            if (epoch == 0UL || PhysicalAllocator.FreeBitmapPhys == 0UL)
+            {
+                return;
+            }
+
+            ulong desiredThreads = (ulong)(uint)PhysicalAllocator.ComputeScaledThreadCapacity();
+
+            ulong queuesBytes = (ulong)MaxCpus * (ulong)sizeof(CoreRunQueue);
+            ulong nodesBytes = (desiredThreads + 1UL) * (ulong)sizeof(RunQueueNode);
+
+            ulong qPhys = PhysicalAllocator.CarvePermanentArenaBytes(queuesBytes);
+            ulong nPhys = PhysicalAllocator.CarvePermanentArenaBytes(nodesBytes);
+            if (qPhys == 0UL || nPhys == 0UL)
+            {
+                KernelPlatform.Panic("TicklessPolicy arena carve failed");
+                return;
+            }
+
+            _queuesPhys = qPhys;
+            _nodesPhys = nPhys;
+            QueueCapacity = (int)desiredThreads;
+            _allocatedEpoch = epoch;
+        }
 
         /// <summary>Configures the active logical processor count bounding queue scans.</summary>
         /// <param name="onlineCpuCount">Number of online logical processors (clamped to 1..MaxCpus).</param>
@@ -68,15 +105,15 @@ namespace Basalt.Kernel.Sched
         {
             if (onlineCpuCount == 0u)
             {
-                _activeCpuCount = 1u;
+                ActiveCpuCount = 1u;
             }
-            else if (onlineCpuCount > MaxCpus)
+            else if (onlineCpuCount > (uint)MaxCpus)
             {
-                _activeCpuCount = MaxCpus;
+                ActiveCpuCount = (uint)MaxCpus;
             }
             else
             {
-                _activeCpuCount = onlineCpuCount;
+                ActiveCpuCount = onlineCpuCount;
             }
         }
 
@@ -85,67 +122,117 @@ namespace Basalt.Kernel.Sched
         /// <returns>Pointer to the per-CPU queue.</returns>
         private static CoreRunQueue* GetQueuePtr(uint cpuId)
         {
-            fixed (AllCoreRunQueuesStorage* storage = &_queues)
-            {
-                ulong alignedBase = ((ulong)storage->Bytes + 63UL) & ~63UL;
-                return ((CoreRunQueue*)alignedBase) + cpuId;
-            }
+            return ((CoreRunQueue*)PhysicalAllocator.PhysToVirt(_queuesPhys)) + cpuId;
         }
 
-        /// <summary>Clears every per-CPU runqueue to empty acquiring one per-core lock at a time.</summary>
+        /// <summary>Returns a pointer to the intrusive <see cref="RunQueueNode"/> for one-based <paramref name="threadId"/>.</summary>
+        /// <param name="threadId">One-based thread identifier.</param>
+        /// <returns>Pointer to the thread's runqueue node.</returns>
+        private static RunQueueNode* GetNodePtr(uint threadId)
+        {
+            return ((RunQueueNode*)PhysicalAllocator.PhysToVirt(_nodesPhys)) + threadId;
+        }
+
+        /// <summary>Clears every per-CPU runqueue and intrusive node to empty.</summary>
         internal static void Reset()
         {
+            EnsureInitialized();
             ClearAllQueues();
         }
 
-        /// <summary>Clears every per-CPU runqueue to empty acquiring one per-core lock at a time.</summary>
+        /// <summary>Clears every per-CPU runqueue and intrusive node to empty acquiring one per-core lock at a time.</summary>
         internal static void ClearAllQueues()
         {
-            uint scanLimit = _activeCpuCount > MaxCpus ? (uint)MaxCpus : _activeCpuCount;
-            for (uint c = 0; c < scanLimit; c++)
+            EnsureInitialized();
+            if (_queuesPhys == 0UL || _nodesPhys == 0UL)
+            {
+                return;
+            }
+            for (uint c = 0; c < (uint)MaxCpus; c++)
             {
                 CoreRunQueue* q = GetQueuePtr(c);
                 SpinLockToken tok = IrqSpinLock.Acquire(&q->Lock, LockRank.Scheduler);
-                q->Head = 0;
-                q->Tail = 0;
-                q->Count = 0;
-                for (int i = 0; i < QueueCapacity; i++)
+                uint cur = q->HeadThreadId;
+                while (cur != 0u && cur <= (uint)QueueCapacity)
                 {
-                    q->ThreadIds[i] = 0;
+                    RunQueueNode* node = GetNodePtr(cur);
+                    uint next = node->NextThreadId;
+                    node->NextThreadId = 0u;
+                    node->PrevThreadId = 0u;
+                    KernelPlatform.AtomicStoreReleaseU32(&node->QueuedCpuPlusOne, 0u);
+                    cur = next;
                 }
-                for (int w = 0; w < 8; w++)
-                {
-                    q->QueuedBitmap[w] = 0UL;
-                }
+                q->HeadThreadId = 0u;
+                q->TailThreadId = 0u;
+                q->Count = 0u;
                 IrqSpinLock.Release(&q->Lock, tok);
             }
         }
 
-        /// <summary>Enqueues <paramref name="threadId"/> at the tail of <paramref name="cpuId"/>'s runqueue if not already queued.</summary>
+        /// <summary>Enqueues <paramref name="threadId"/> at the tail of <paramref name="cpuId"/>'s runqueue in O(1) if not already queued on any core.</summary>
         /// <param name="cpuId">Destination logical processor index.</param>
         /// <param name="threadId">One-based runnable thread identifier.</param>
         /// <returns>True if the thread was enqueued.</returns>
         internal static bool Enqueue(uint cpuId, uint threadId)
         {
-            if (cpuId >= MaxCpus || threadId == 0 || threadId > (uint)QueueCapacity)
+            EnsureInitialized();
+            if (_queuesPhys == 0UL || cpuId >= (uint)MaxCpus || threadId == 0u || threadId > (uint)QueueCapacity)
             {
                 return false;
             }
-            int wordIdx = (int)((threadId - 1u) >> 6);
-            ulong bit = 1UL << ((int)(threadId - 1u) & 63);
+            RunQueueNode* node = GetNodePtr(threadId);
             CoreRunQueue* q = GetQueuePtr(cpuId);
             SpinLockToken tok = IrqSpinLock.Acquire(&q->Lock, LockRank.Scheduler);
-            if (q->Count >= QueueCapacity || (q->QueuedBitmap[wordIdx] & bit) != 0UL)
+            if (KernelPlatform.AtomicCompareExchangeU32(&node->QueuedCpuPlusOne, cpuId + 1u, 0u) != 0u)
             {
                 IrqSpinLock.Release(&q->Lock, tok);
                 return false;
             }
-            q->QueuedBitmap[wordIdx] |= bit;
-            q->ThreadIds[q->Tail] = threadId;
-            q->Tail = (q->Tail + 1u) & QueueMask;
+            node->NextThreadId = 0u;
+            node->PrevThreadId = q->TailThreadId;
+            if (q->TailThreadId != 0u)
+            {
+                GetNodePtr(q->TailThreadId)->NextThreadId = threadId;
+            }
+            else
+            {
+                q->HeadThreadId = threadId;
+            }
+            q->TailThreadId = threadId;
             q->Count++;
             IrqSpinLock.Release(&q->Lock, tok);
             return true;
+        }
+
+        /// <summary>Pops the head thread from a locked non-empty runqueue in O(1).</summary>
+        /// <param name="q">Locked per-CPU runqueue header.</param>
+        /// <returns>Popped one-based thread identifier, or 0 if empty.</returns>
+        private static uint PopHeadLocked(CoreRunQueue* q)
+        {
+            uint threadId = q->HeadThreadId;
+            if (threadId == 0u)
+            {
+                return 0u;
+            }
+            RunQueueNode* node = GetNodePtr(threadId);
+            uint next = node->NextThreadId;
+            q->HeadThreadId = next;
+            if (next != 0u)
+            {
+                GetNodePtr(next)->PrevThreadId = 0u;
+            }
+            else
+            {
+                q->TailThreadId = 0u;
+            }
+            if (q->Count > 0u)
+            {
+                q->Count--;
+            }
+            node->NextThreadId = 0u;
+            node->PrevThreadId = 0u;
+            KernelPlatform.AtomicStoreReleaseU32(&node->QueuedCpuPlusOne, 0u);
+            return threadId;
         }
 
         /// <summary>Pops the next runnable thread from <paramref name="localCpuId"/>, or steals one from the busiest remote CPU holding at most one core lock.</summary>
@@ -158,32 +245,26 @@ namespace Basalt.Kernel.Sched
         {
             threadId = 0;
             remainingOnLocalCore = 0;
-            if (localCpuId >= MaxCpus)
+            EnsureInitialized();
+            if (_queuesPhys == 0UL || localCpuId >= (uint)MaxCpus)
             {
                 return false;
             }
 
-            uint cpuLimit = onlineCpuCount > MaxCpus ? (uint)MaxCpus : onlineCpuCount;
-            if (cpuLimit == 0)
+            uint cpuLimit = onlineCpuCount > (uint)MaxCpus ? (uint)MaxCpus : onlineCpuCount;
+            if (cpuLimit == 0u)
             {
                 cpuLimit = 1u;
             }
 
             CoreRunQueue* localQ = GetQueuePtr(localCpuId);
             SpinLockToken localTok = IrqSpinLock.Acquire(&localQ->Lock, LockRank.Scheduler);
-            if (localQ->Count > 0)
+            if (localQ->Count > 0u)
             {
-                threadId = localQ->ThreadIds[localQ->Head];
-                localQ->ThreadIds[localQ->Head] = 0;
-                localQ->Head = (localQ->Head + 1u) & QueueMask;
-                localQ->Count--;
-                if (threadId >= 1u && threadId <= (uint)QueueCapacity)
-                {
-                    localQ->QueuedBitmap[(int)((threadId - 1u) >> 6)] &= ~(1UL << ((int)(threadId - 1u) & 63));
-                }
+                threadId = PopHeadLocked(localQ);
                 remainingOnLocalCore = localQ->Count;
                 IrqSpinLock.Release(&localQ->Lock, localTok);
-                return true;
+                return threadId != 0u;
             }
             IrqSpinLock.Release(&localQ->Lock, localTok);
 
@@ -206,23 +287,16 @@ namespace Basalt.Kernel.Sched
                 }
             }
 
-            if (bestCount > 0 && victimCpu != localCpuId)
+            if (bestCount > 0u && victimCpu != localCpuId)
             {
                 CoreRunQueue* victimQ = GetQueuePtr(victimCpu);
                 SpinLockToken vTok = IrqSpinLock.Acquire(&victimQ->Lock, LockRank.Scheduler);
-                if (victimQ->Count > 0)
+                if (victimQ->Count > 0u)
                 {
-                    threadId = victimQ->ThreadIds[victimQ->Head];
-                    victimQ->ThreadIds[victimQ->Head] = 0;
-                    victimQ->Head = (victimQ->Head + 1u) & QueueMask;
-                    victimQ->Count--;
-                    if (threadId >= 1u && threadId <= (uint)QueueCapacity)
-                    {
-                        victimQ->QueuedBitmap[(int)((threadId - 1u) >> 6)] &= ~(1UL << ((int)(threadId - 1u) & 63));
-                    }
-                    remainingOnLocalCore = 0;
+                    threadId = PopHeadLocked(victimQ);
+                    remainingOnLocalCore = 0u;
                     IrqSpinLock.Release(&victimQ->Lock, vTok);
-                    return true;
+                    return threadId != 0u;
                 }
                 IrqSpinLock.Release(&victimQ->Lock, vTok);
             }
@@ -235,24 +309,17 @@ namespace Basalt.Kernel.Sched
                     continue;
                 }
                 CoreRunQueue* candQ = GetQueuePtr(c);
-                if (KernelPlatform.AtomicLoadAcquireU32(&candQ->Count) == 0)
+                if (KernelPlatform.AtomicLoadAcquireU32(&candQ->Count) == 0u)
                 {
                     continue;
                 }
                 SpinLockToken cTok = IrqSpinLock.Acquire(&candQ->Lock, LockRank.Scheduler);
-                if (candQ->Count > 0)
+                if (candQ->Count > 0u)
                 {
-                    threadId = candQ->ThreadIds[candQ->Head];
-                    candQ->ThreadIds[candQ->Head] = 0;
-                    candQ->Head = (candQ->Head + 1u) & QueueMask;
-                    candQ->Count--;
-                    if (threadId >= 1u && threadId <= (uint)QueueCapacity)
-                    {
-                        candQ->QueuedBitmap[(int)((threadId - 1u) >> 6)] &= ~(1UL << ((int)(threadId - 1u) & 63));
-                    }
-                    remainingOnLocalCore = 0;
+                    threadId = PopHeadLocked(candQ);
+                    remainingOnLocalCore = 0u;
                     IrqSpinLock.Release(&candQ->Lock, cTok);
-                    return true;
+                    return threadId != 0u;
                 }
                 IrqSpinLock.Release(&candQ->Lock, cTok);
             }
@@ -265,9 +332,10 @@ namespace Basalt.Kernel.Sched
         /// <returns>Approximate queued thread count on <paramref name="cpuId"/>.</returns>
         internal static uint PeekRunnableCount(uint cpuId)
         {
-            if (cpuId >= MaxCpus)
+            EnsureInitialized();
+            if (_queuesPhys == 0UL || cpuId >= (uint)MaxCpus)
             {
-                return 0;
+                return 0u;
             }
             CoreRunQueue* q = GetQueuePtr(cpuId);
             return KernelPlatform.AtomicLoadAcquireU32(&q->Count);
@@ -278,9 +346,10 @@ namespace Basalt.Kernel.Sched
         /// <returns>Number of queued threads on <paramref name="cpuId"/>.</returns>
         internal static uint GetRunnableCount(uint cpuId)
         {
-            if (cpuId >= MaxCpus)
+            EnsureInitialized();
+            if (_queuesPhys == 0UL || cpuId >= (uint)MaxCpus)
             {
-                return 0;
+                return 0u;
             }
             CoreRunQueue* q = GetQueuePtr(cpuId);
             SpinLockToken tok = IrqSpinLock.Acquire(&q->Lock, LockRank.Scheduler);
@@ -289,40 +358,55 @@ namespace Basalt.Kernel.Sched
             return count;
         }
 
-        /// <summary>Removes <paramref name="threadId"/> from every per-CPU runqueue in-place while preserving FIFO ordering and skipping non-member queues in O(1).</summary>
+        /// <summary>Removes <paramref name="threadId"/> from its owning per-CPU runqueue in O(1) while preserving FIFO ordering.</summary>
         /// <param name="threadId">One-based thread identifier to purge.</param>
         internal static void RemoveThreadEverywhere(uint threadId)
         {
-            if (threadId == 0 || threadId > (uint)QueueCapacity)
+            EnsureInitialized();
+            if (_queuesPhys == 0UL || threadId == 0u || threadId > (uint)QueueCapacity)
             {
                 return;
             }
-            int wordIdx = (int)((threadId - 1u) >> 6);
-            ulong bit = 1UL << ((int)(threadId - 1u) & 63);
-            uint scanLimit = _activeCpuCount > MaxCpus ? (uint)MaxCpus : _activeCpuCount;
-            for (uint c = 0; c < scanLimit; c++)
+            RunQueueNode* node = GetNodePtr(threadId);
+            while (true)
             {
-                CoreRunQueue* q = GetQueuePtr(c);
-                SpinLockToken tok = IrqSpinLock.Acquire(&q->Lock, LockRank.Scheduler);
-                if (q->Count > 0 && (q->QueuedBitmap[wordIdx] & bit) != 0UL)
+                uint ownerPlusOne = KernelPlatform.AtomicLoadAcquireU32(&node->QueuedCpuPlusOne);
+                if (ownerPlusOne == 0u || ownerPlusOne > (uint)MaxCpus)
                 {
-                    uint kept = 0;
-                    uint head = q->Head;
-                    uint count = q->Count;
-                    for (uint i = 0; i < count; i++)
+                    return;
+                }
+                uint cpuId = ownerPlusOne - 1u;
+                CoreRunQueue* q = GetQueuePtr(cpuId);
+                SpinLockToken tok = IrqSpinLock.Acquire(&q->Lock, LockRank.Scheduler);
+                if (KernelPlatform.AtomicLoadAcquireU32(&node->QueuedCpuPlusOne) == ownerPlusOne)
+                {
+                    uint prev = node->PrevThreadId;
+                    uint next = node->NextThreadId;
+                    if (prev != 0u)
                     {
-                        uint readIdx = (head + i) & QueueMask;
-                        uint id = q->ThreadIds[readIdx];
-                        q->ThreadIds[readIdx] = 0;
-                        if (id != threadId && id != 0)
-                        {
-                            q->ThreadIds[(head + kept) & QueueMask] = id;
-                            kept++;
-                        }
+                        GetNodePtr(prev)->NextThreadId = next;
                     }
-                    q->Tail = (head + kept) & QueueMask;
-                    q->Count = kept;
-                    q->QueuedBitmap[wordIdx] &= ~bit;
+                    else
+                    {
+                        q->HeadThreadId = next;
+                    }
+                    if (next != 0u)
+                    {
+                        GetNodePtr(next)->PrevThreadId = prev;
+                    }
+                    else
+                    {
+                        q->TailThreadId = prev;
+                    }
+                    if (q->Count > 0u)
+                    {
+                        q->Count--;
+                    }
+                    node->PrevThreadId = 0u;
+                    node->NextThreadId = 0u;
+                    KernelPlatform.AtomicStoreReleaseU32(&node->QueuedCpuPlusOne, 0u);
+                    IrqSpinLock.Release(&q->Lock, tok);
+                    return;
                 }
                 IrqSpinLock.Release(&q->Lock, tok);
             }

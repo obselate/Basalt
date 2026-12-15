@@ -2,7 +2,7 @@ using Basalt.Kernel.Uefi;
 
 namespace Basalt.Kernel.Arch.X86_64
 {
-    /// <summary>Verifies the mandatory 2020+ x86_64 CPUID hardware baseline, XSAVE geometry, and ACPI 2.0+ RSDP presence.</summary>
+    /// <summary>Verifies the universal x86-64-v1 hardware baseline, detects optional security and vector extensions, and locates the ACPI RSDP.</summary>
     internal static unsafe class CpuIdFloor
     {
         /// <summary>Indicates whether the processor advertises Process Context Identifiers (PCID).</summary>
@@ -17,8 +17,23 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Indicates whether the processor advertises APIC TSC-deadline timer support.</summary>
         internal static bool HasTscDeadline;
 
+        /// <summary>Indicates whether the processor advertises XSAVE/XRSTOR support in CPUID leaf 0x01 ECX[26].</summary>
+        internal static bool HasXsave;
+
         /// <summary>Indicates whether the processor advertises XSAVEOPT support in CPUID leaf 0x0D subleaf 1.</summary>
         internal static bool HasXsaveOpt;
+
+        /// <summary>Indicates whether the processor advertises AVX support in CPUID leaf 0x01 ECX[28].</summary>
+        internal static bool HasAvx;
+
+        /// <summary>Indicates whether the processor advertises FSGSBASE instructions in CPUID leaf 0x07 subleaf 0 EBX[0].</summary>
+        internal static bool HasFsgsbase;
+
+        /// <summary>Indicates whether the processor advertises Supervisor Mode Execution Prevention (SMEP).</summary>
+        internal static bool HasSmep;
+
+        /// <summary>Indicates whether the processor advertises Supervisor Mode Access Prevention (SMAP).</summary>
+        internal static bool HasSmap;
 
         /// <summary>Indicates whether the processor advertises User-Mode Instruction Prevention (UMIP).</summary>
         internal static bool HasUmip;
@@ -29,28 +44,28 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Indicates whether CPUID leaf 0x01 ECX[31] reports execution inside a hypervisor (for example QEMU/KVM).</summary>
         internal static bool IsHypervisorPresent;
 
-        /// <summary>Enabled XSAVE state buffer size in bytes reported by CPUID leaf 0x0D subleaf 0 EBX.</summary>
+        /// <summary>Enabled extended thread state buffer size in bytes (512 for baseline FXSAVE64 or CPUID leaf 0x0D EBX for XSAVE).</summary>
         internal static uint XsaveAreaSize;
 
-        /// <summary>Active XCR0 feature bitmask programmed via XSETBV.</summary>
+        /// <summary>Active XCR0 feature bitmask programmed via XSETBV, or 0 when running on baseline FXSAVE64.</summary>
         internal static ulong Xcr0Mask;
 
-        /// <summary>Physical address of the verified ACPI 2.0+ RSDP structure.</summary>
+        /// <summary>Physical address of the verified ACPI RSDP structure.</summary>
         internal static ulong RsdpPhysicalAddress;
 
-        /// <summary>Probes CPUID leaves 0x1, 0x7, and 0x80000001 to enforce the mandatory x86-64-v3 security and ISA floor.</summary>
-        /// <returns>True if all mandatory ISA and hardening features are present.</returns>
+        /// <summary>Probes CPUID leaves to enforce the universal x86-64-v1 floor and record optional hardware extensions.</summary>
+        /// <returns>True when all mandatory x86-64-v1 baseline features are present.</returns>
         internal static bool VerifyCpuIdFloor()
         {
             uint* regs = stackalloc uint[4];
 
             CpuNative.CpuId(0x00000000, 0, regs);
             uint maxBasicLeaf = regs[0];
-            if (maxBasicLeaf < 0x0D)
+            if (maxBasicLeaf < 0x01)
             {
                 Telemetry.Begin("early_boot", "cpuid_floor", "fail");
                 Telemetry.End();
-                SerialCom1.WriteLine("[FAIL] CPUID max leaf < 0x0D");
+                SerialCom1.WriteLine("[FAIL] CPUID max leaf < 0x01");
                 return false;
             }
 
@@ -68,45 +83,52 @@ namespace Basalt.Kernel.Arch.X86_64
             uint leaf1Ecx = regs[2];
             uint leaf1Edx = regs[3];
 
+            bool hasTsc = (leaf1Edx & (1u << 4)) != 0;
+            bool hasMsr = (leaf1Edx & (1u << 5)) != 0;
+            bool hasPae = (leaf1Edx & (1u << 6)) != 0;
             bool hasApic = (leaf1Edx & (1u << 9)) != 0;
-            bool hasFma = (leaf1Ecx & (1u << 12)) != 0;
-            bool hasMovbe = (leaf1Ecx & (1u << 22)) != 0;
-            bool hasPopcnt = (leaf1Ecx & (1u << 23)) != 0;
-            bool hasXsave = (leaf1Ecx & (1u << 26)) != 0;
-            bool hasAvx = (leaf1Ecx & (1u << 28)) != 0;
+            bool hasFxsr = (leaf1Edx & (1u << 24)) != 0;
+            bool hasSse = (leaf1Edx & (1u << 25)) != 0;
+            bool hasSse2 = (leaf1Edx & (1u << 26)) != 0;
+
             HasPcid = (leaf1Ecx & (1u << 17)) != 0;
             HasX2Apic = (leaf1Ecx & (1u << 21)) != 0;
             HasTscDeadline = (leaf1Ecx & (1u << 24)) != 0;
+            HasXsave = maxBasicLeaf >= 0x0Du && (leaf1Ecx & (1u << 26)) != 0;
+            HasAvx = HasXsave && (leaf1Ecx & (1u << 28)) != 0;
             IsHypervisorPresent = (leaf1Ecx & (1u << 31)) != 0;
 
-            CpuNative.CpuId(0x00000007, 0, regs);
-            uint leaf7Ebx = regs[1];
-            uint leaf7Ecx = regs[2];
+            HasFsgsbase = false;
+            HasSmep = false;
+            HasSmap = false;
+            HasInvpcid = false;
+            HasClflushOpt = false;
+            HasUmip = false;
+            if (maxBasicLeaf >= 0x07u)
+            {
+                CpuNative.CpuId(0x00000007, 0, regs);
+                uint leaf7Ebx = regs[1];
+                uint leaf7Ecx = regs[2];
 
-            bool hasFsGsBase = (leaf7Ebx & (1u << 0)) != 0;
-            bool hasBmi1 = (leaf7Ebx & (1u << 3)) != 0;
-            bool hasAvx2 = (leaf7Ebx & (1u << 5)) != 0;
-            bool hasSmep = (leaf7Ebx & (1u << 7)) != 0;
-            bool hasBmi2 = (leaf7Ebx & (1u << 8)) != 0;
-            HasInvpcid = (leaf7Ebx & (1u << 10)) != 0;
-            bool hasSmap = (leaf7Ebx & (1u << 20)) != 0;
-            HasClflushOpt = (leaf7Ebx & (1u << 23)) != 0;
-            HasUmip = (leaf7Ecx & (1u << 2)) != 0;
+                HasFsgsbase = (leaf7Ebx & (1u << 0)) != 0;
+                HasSmep = (leaf7Ebx & (1u << 7)) != 0;
+                HasInvpcid = (leaf7Ebx & (1u << 10)) != 0;
+                HasSmap = (leaf7Ebx & (1u << 20)) != 0;
+                HasClflushOpt = (leaf7Ebx & (1u << 23)) != 0;
+                HasUmip = (leaf7Ecx & (1u << 2)) != 0;
+            }
 
             CpuNative.CpuId(0x80000001, 0, regs);
-            uint ext1Ecx = regs[2];
             uint ext1Edx = regs[3];
 
-            bool hasLzcnt = (ext1Ecx & (1u << 5)) != 0;
             bool hasNx = (ext1Edx & (1u << 20)) != 0;
+            bool hasLm = (ext1Edx & (1u << 29)) != 0;
 
-            if (!hasApic || !hasFma || !hasMovbe || !hasPopcnt || !hasXsave || !hasAvx ||
-                !hasFsGsBase || !hasBmi1 || !hasAvx2 || !hasSmep || !hasBmi2 || !hasSmap ||
-                !hasLzcnt || !hasNx)
+            if (!hasTsc || !hasMsr || !hasPae || !hasApic || !hasFxsr || !hasSse || !hasSse2 || !hasNx || !hasLm)
             {
                 Telemetry.Begin("early_boot", "cpuid_floor", "fail");
                 Telemetry.End();
-                SerialCom1.WriteLine("[FAIL] Mandatory 2020+ x86_64 CPUID floor unmet");
+                SerialCom1.WriteLine("[FAIL] Mandatory x86-64-v1 CPUID floor unmet");
                 return false;
             }
 
@@ -115,9 +137,17 @@ namespace Basalt.Kernel.Arch.X86_64
             Telemetry.FieldDec("invpcid", HasInvpcid ? 1UL : 0UL);
             Telemetry.FieldDec("x2apic", HasX2Apic ? 1UL : 0UL);
             Telemetry.FieldDec("tscdl", HasTscDeadline ? 1UL : 0UL);
+            Telemetry.FieldDec("xsave", HasXsave ? 1UL : 0UL);
+            Telemetry.FieldDec("fsgsbase", HasFsgsbase ? 1UL : 0UL);
+            Telemetry.FieldDec("smep", HasSmep ? 1UL : 0UL);
+            Telemetry.FieldDec("smap", HasSmap ? 1UL : 0UL);
             Telemetry.End();
 
-            SerialCom1.Write("[BASALT] CPUID floor verified (pcid=");
+            SerialCom1.Write("[BASALT] CPUID floor verified (x86-64-v1 xsave=");
+            SerialCom1.WriteDec(HasXsave ? 1UL : 0UL);
+            SerialCom1.Write(" fsgsbase=");
+            SerialCom1.WriteDec(HasFsgsbase ? 1UL : 0UL);
+            SerialCom1.Write(" pcid=");
             SerialCom1.WriteDec(HasPcid ? 1UL : 0UL);
             SerialCom1.Write(" x2apic=");
             SerialCom1.WriteDec(HasX2Apic ? 1UL : 0UL);
@@ -127,17 +157,61 @@ namespace Basalt.Kernel.Arch.X86_64
             return true;
         }
 
-        /// <summary>Probes CPUID leaf 0x0D and programs XCR0 via XSETBV for x87, SSE, and AVX extended thread state.</summary>
-        /// <returns>True when XCR0 is programmed and the enabled XSAVE area fits inside a 4 KiB frame.</returns>
+        /// <summary>Builds the architecture-safe CR4 feature mask combining baseline SSE/FXSR with detected optional extensions.</summary>
+        /// <returns>CR4 bitmask safe to apply identically on the BSP and every Application Processor.</returns>
+        internal static ulong BuildEnabledCr4FeatureMask()
+        {
+            ulong mask = (1UL << 9) | (1UL << 10);
+            if (HasUmip)
+            {
+                mask |= 1UL << 11;
+            }
+            if (HasFsgsbase)
+            {
+                mask |= 1UL << 16;
+            }
+            if (HasPcid)
+            {
+                mask |= 1UL << 17;
+            }
+            if (HasXsave)
+            {
+                mask |= 1UL << 18;
+            }
+            if (HasSmep)
+            {
+                mask |= 1UL << 20;
+            }
+            if (HasSmap)
+            {
+                mask |= 1UL << 21;
+            }
+            return mask;
+        }
+
+        /// <summary>Probes CPUID leaf 0x0D and programs XCR0 via XSETBV when XSAVE is supported, or configures 512-byte FXSAVE64 fallback.</summary>
+        /// <returns>True when extended state saving is ready on the BSP.</returns>
         internal static bool InitializeXsave()
         {
+            if (!HasXsave)
+            {
+                Xcr0Mask = 0UL;
+                XsaveAreaSize = 512u;
+                HasXsaveOpt = false;
+                return true;
+            }
+
             uint* regs = stackalloc uint[4];
             CpuNative.CpuId(0x0D, 0, regs);
             ulong supported = ((ulong)regs[3] << 32) | regs[0];
-            ulong desired = supported & 0x07UL;
+            ulong desired = supported & (HasAvx ? 0x07UL : 0x03UL);
             if ((desired & 0x03UL) != 0x03UL)
             {
-                return false;
+                HasXsave = false;
+                Xcr0Mask = 0UL;
+                XsaveAreaSize = 512u;
+                HasXsaveOpt = false;
+                return true;
             }
 
             CpuNative.Xsetbv(0u, desired);
@@ -167,19 +241,20 @@ namespace Basalt.Kernel.Arch.X86_64
 
         /// <summary>Locates and validates the ACPI 2.0+ RSDP pointer inside the UEFI configuration table array.</summary>
         /// <param name="systemTable">Pointer to the UEFI system table.</param>
-        /// <returns>True when a valid Revision 2+ RSDP is found.</returns>
+        /// <returns>True when a valid ACPI 2.0+ or ACPI 1.0 RSDP is found.</returns>
         internal static bool VerifyAcpiRsdp(EfiSystemTable* systemTable)
         {
-            EfiGuid target = EfiGuids.Acpi20Table;
+            EfiGuid acpi20 = EfiGuids.Acpi20Table;
+            EfiGuid acpi10 = EfiGuids.Acpi10Table;
             nuint count = systemTable->NumberOfTableEntries;
             EfiConfigurationTable* tables = systemTable->ConfigurationTable;
 
             for (nuint i = 0; i < count; i++)
             {
-                if (tables[i].VendorGuid.EqualsGuid(in target))
+                if (tables[i].VendorGuid.EqualsGuid(in acpi20))
                 {
                     AcpiRsdp20* rsdp = (AcpiRsdp20*)tables[i].VendorTable;
-                    if (rsdp != null && rsdp->Signature == 0x2052545020445352UL && rsdp->Revision >= 2)
+                    if (rsdp != null && rsdp->Signature == AcpiMadt.RsdpSignature && rsdp->Revision >= 2 && rsdp->XsdtAddress != 0UL)
                     {
                         RsdpPhysicalAddress = (ulong)rsdp;
                         Telemetry.Begin("early_boot", "acpi_rsdp", "pass");
@@ -194,9 +269,32 @@ namespace Basalt.Kernel.Arch.X86_64
                 }
             }
 
+            for (nuint i = 0; i < count; i++)
+            {
+                if (tables[i].VendorGuid.EqualsGuid(in acpi10))
+                {
+                    AcpiRsdp20* rsdp = (AcpiRsdp20*)tables[i].VendorTable;
+                    if (rsdp != null &&
+                        rsdp->Signature == AcpiMadt.RsdpSignature &&
+                        rsdp->RsdtAddress != 0u &&
+                        AcpiMadt.VerifyChecksum((byte*)rsdp, 20u))
+                    {
+                        RsdpPhysicalAddress = (ulong)rsdp;
+                        Telemetry.Begin("early_boot", "acpi_rsdp", "pass");
+                        Telemetry.FieldHex("rsdp", RsdpPhysicalAddress);
+                        Telemetry.End();
+
+                        SerialCom1.Write("[BASALT] ACPI 1.0 RSDP verified at ");
+                        SerialCom1.WriteHex(RsdpPhysicalAddress);
+                        SerialCom1.WriteLine("");
+                        return true;
+                    }
+                }
+            }
+
             Telemetry.Begin("early_boot", "acpi_rsdp", "fail");
             Telemetry.End();
-            SerialCom1.WriteLine("[FAIL] ACPI 2.0+ RSDP missing");
+            SerialCom1.WriteLine("[FAIL] ACPI RSDP missing");
             return false;
         }
     }

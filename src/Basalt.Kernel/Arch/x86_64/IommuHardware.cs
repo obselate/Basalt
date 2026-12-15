@@ -62,8 +62,11 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>PCI Bus/Device/Function of the AMD-Vi IOMMU capability function itself.</summary>
         internal ushort IommuPciBdf;
 
-        /// <summary>Bitmask of devices 1..64 whose AMD-Vi DTE already links a dedicated per-device Interrupt Table.</summary>
-        internal ulong AmdDeviceIntLinkedMask;
+        /// <summary>Explicit alignment padding.</summary>
+        internal ushort PadUnit0;
+
+        /// <summary>Explicit alignment padding.</summary>
+        internal uint PadUnit1;
 
         /// <summary>MMIO physical base address of the IOMMU register aperture.</summary>
         internal ulong MmioBasePhys;
@@ -71,7 +74,7 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>4 KiB physical address of the VT-d Root Table (or 2 MiB AMD-Vi Device Table).</summary>
         internal ulong RootTablePhys;
 
-        /// <summary>4 KiB physical address of the 256-entry Interrupt Remapping Table.</summary>
+        /// <summary>16 KiB-contiguous physical base address of the 1,024-entry Interrupt Remapping Table.</summary>
         internal ulong IrtaTablePhys;
 
         /// <summary>4 KiB physical address of the 256-entry Queued Invalidation ring (or AMD-Vi Command Buffer).</summary>
@@ -85,15 +88,6 @@ namespace Basalt.Kernel.Arch.X86_64
 
         /// <summary>4 KiB physical address of the 256-entry AMD-Vi Event Log ring buffer.</summary>
         internal ulong EventLogPhys;
-
-        /// <summary>Sixteen permanent 4 KiB pages sliced into 64 dedicated 1 KiB AMD-Vi per-device Interrupt Remapping Tables.</summary>
-        internal fixed ulong AmdIntTabPages[16];
-
-        /// <summary>Last MSI-X entry physical address programmed for each IRTE slot whose upper words (+4, +8) are known zero.</summary>
-        internal fixed ulong IrteLastMsixPhys[256];
-
-        /// <summary>Non-zero when the corresponding IRTE MSI-X vector is currently unmasked.</summary>
-        internal fixed byte IrteMsixUnmasked[256];
     }
 
     /// <summary>Represents one hardware IOMMU DMA or interrupt-remapping fault captured asynchronously inside the fault ISR.</summary>
@@ -127,7 +121,7 @@ namespace Basalt.Kernel.Arch.X86_64
     internal unsafe struct HardwareIommuUnitStorage
     {
         /// <summary>Raw byte backing store sized for 16 hardware IOMMU units.</summary>
-        internal fixed byte Bytes[16 * 2688];
+        internal fixed byte Bytes[16 * 128];
     }
 
     /// <summary>Static 16-slot FIFO buffer staging asynchronous hardware IOMMU faults between ISR and scheduler teardown.</summary>
@@ -306,9 +300,7 @@ namespace Basalt.Kernel.Arch.X86_64
                         PageTables.MapKernelMmio2M(p);
                     }
                 }
-                ulong onlineCount = CpuLocal.IsInitialized ? CpuLocal.OnlineCpuCount : 1UL;
-                ulong allMask = onlineCount >= 64UL ? 0xFFFF_FFFF_FFFF_FFFFUL : ((1UL << (int)onlineCount) - 1UL);
-                KernelPlatform.ShootdownTlb(allMask, 0UL, fullFlush: true);
+                KernelPlatform.ShootdownTlb(null, 0UL, fullFlush: true);
             }
 
             AcpiIommu.ParseIommuTablesFromRsdp(CpuIdFloor.RsdpPhysicalAddress);
@@ -317,7 +309,7 @@ namespace Basalt.Kernel.Arch.X86_64
             {
                 PciConfig.DiscoverEndpoints(maxBusToScan: 255);
 
-                for (uint id = 1u; id <= IommuDomainStore.MaxDevices; id++)
+                for (uint id = 1u; id <= (uint)IommuDomainStore.MaxDevices; id++)
                 {
                     DeviceDescriptor* dev = IommuDomainStore.GetDevicePtr(id);
                     if (dev->Active == 0 || dev->MsixCapOffset == 0 || dev->MsixTableBir >= 6)
@@ -459,7 +451,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 byte unitAgaw = (sagaw & 0x04u) != 0u ? (byte)2 : ((sagaw & 0x02u) != 0u ? (byte)1 : (byte)3);
 
                 ulong rootPhys = PhysicalAllocator.AllocZeroFrame4K();
-                ulong irtaPhys = hasIr ? PhysicalAllocator.AllocZeroFrame4K() : 0UL;
+                ulong irtaPhys = hasIr ? PhysicalAllocator.AllocZeroContiguous4K(4u) : 0UL;
                 ulong qiRingPhys = PhysicalAllocator.AllocZeroFrame4K();
                 ulong qiStatPhys = PhysicalAllocator.AllocZeroFrame4K();
                 if (rootPhys == 0 || (hasIr && irtaPhys == 0) || qiRingPhys == 0 || qiStatPhys == 0)
@@ -469,7 +461,10 @@ namespace Basalt.Kernel.Arch.X86_64
                 IommuDomainStore.RegisterPermanentHardwareFrame(rootPhys);
                 if (hasIr)
                 {
-                    IommuDomainStore.RegisterPermanentHardwareFrame(irtaPhys);
+                    for (uint p = 0; p < 4u; p++)
+                    {
+                        IommuDomainStore.RegisterPermanentHardwareFrame(irtaPhys + ((ulong)p * PageTables.Page4K));
+                    }
                 }
                 IommuDomainStore.RegisterPermanentHardwareFrame(qiRingPhys);
                 IommuDomainStore.RegisterPermanentHardwareFrame(qiStatPhys);
@@ -481,7 +476,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 {
                     return false;
                 }
-                for (uint d = 1u; d <= IommuDomainStore.MaxDevices; d++)
+                for (uint d = 1u; d <= (uint)IommuDomainStore.MaxDevices; d++)
                 {
                     DeviceDescriptor* dev = IommuDomainStore.GetDevicePtr(d);
                     if (dev->Active != 0 && dev->UnitIndex == u)
@@ -590,7 +585,7 @@ namespace Basalt.Kernel.Arch.X86_64
 
                 if (st->HasIr != 0)
                 {
-                    ulong irtaVal = (irtaPhys & PageTables.AddrMask) | (st->UseEim != 0 ? (1UL << 11) : 0UL) | 7UL;
+                    ulong irtaVal = (irtaPhys & PageTables.AddrMask) | (st->UseEim != 0 ? (1UL << 11) : 0UL) | 9UL;
                     KernelPlatform.WriteMmioU64(mmio + VtdRegIrta, irtaVal);
                     if (!PulseVtdOneShotGcmd(mmio, VtdGcmdSirtp))
                     {
@@ -781,7 +776,7 @@ namespace Basalt.Kernel.Arch.X86_64
 
         /// <summary>Programs a hardware VT-d IRTE locked to <paramref name="bdf"/>, flushes IEC synchronously, and updates the MSI-X table entry.</summary>
         /// <param name="unitIndex">Owning IOMMU unit index.</param>
-        /// <param name="irteIndex">Zero-based IRTE slot index (0..255).</param>
+        /// <param name="irteIndex">Zero-based IRTE slot index (0..1023).</param>
         /// <param name="bdf">16-bit PCI Bus/Device/Function requester identifier locked in IRTE SID.</param>
         /// <param name="cpuVector">Target CPU IDT interrupt vector.</param>
         /// <param name="msixEntryPhys">Physical address of the 16-byte PCIe MSI-X table entry.</param>
@@ -795,7 +790,7 @@ namespace Basalt.Kernel.Arch.X86_64
             ulong msixEntryPhys,
             bool enable)
         {
-            if (unitIndex >= ActiveUnitCount || irteIndex >= 256u)
+            if (unitIndex >= ActiveUnitCount || irteIndex >= 1024u)
             {
                 return false;
             }
@@ -818,6 +813,7 @@ namespace Basalt.Kernel.Arch.X86_64
                     }
                     if (irUnit != null && irUnit->IrtaTablePhys != 0UL)
                     {
+                        IrqEventEntry* ev = IommuDomainStore.GetIrqEventPtr(irteIndex + 1u);
                         bool isLegacyMsi = (msixEntryPhys & 1UL) != 0UL;
                         ulong ecamPhys = isLegacyMsi ? (msixEntryPhys & 0x0000_FFFF_FFFF_FFFEUL) : 0UL;
                         byte msiCapOff = isLegacyMsi ? (byte)((msixEntryPhys >> 48) & 0xFFUL) : (byte)0;
@@ -828,14 +824,17 @@ namespace Basalt.Kernel.Arch.X86_64
                             {
                                 PciConfig.ProgramMsiCapability(ecamPhys, msiCapOff, 0u, 0u, 0, enable: false);
                             }
-                            else if (msixEntryPhys != 0 && (irUnit->IrteLastMsixPhys[irteIndex] != msixEntryPhys || irUnit->IrteMsixUnmasked[irteIndex] != 0))
+                            else if (msixEntryPhys != 0 && (ev == null || ev->LastMsixEntryPhys != msixEntryPhys || ev->MsixUnmasked != 0))
                             {
                                 KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 1u);
                             }
-                            irUnit->IrteMsixUnmasked[irteIndex] = 0;
-                            if (isLegacyMsi)
+                            if (ev != null)
                             {
-                                irUnit->IrteLastMsixPhys[irteIndex] = 0UL;
+                                ev->MsixUnmasked = 0;
+                                if (isLegacyMsi)
+                                {
+                                    ev->LastMsixEntryPhys = 0UL;
+                                }
                             }
                             irte[0] = 0UL;
                             irte[1] = 0UL;
@@ -851,11 +850,14 @@ namespace Basalt.Kernel.Arch.X86_64
                             ulong irteLow = 1UL | ((ulong)cpuVector << 16) | dstField;
                             ulong irteHigh = (ulong)bdf | (1UL << 18);
 
-                            bool sameMsix = !isLegacyMsi && msixEntryPhys != 0 && irUnit->IrteLastMsixPhys[irteIndex] == msixEntryPhys;
-                            if (!isLegacyMsi && msixEntryPhys != 0 && (!sameMsix || irUnit->IrteMsixUnmasked[irteIndex] != 0))
+                            bool sameMsix = !isLegacyMsi && msixEntryPhys != 0 && ev != null && ev->LastMsixEntryPhys == msixEntryPhys;
+                            if (!isLegacyMsi && msixEntryPhys != 0 && (!sameMsix || (ev != null && ev->MsixUnmasked != 0)))
                             {
                                 KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 1u);
-                                irUnit->IrteMsixUnmasked[irteIndex] = 0;
+                                if (ev != null)
+                                {
+                                    ev->MsixUnmasked = 0;
+                                }
                             }
                             irte[1] = irteHigh;
                             irte[0] = irteLow;
@@ -877,21 +879,31 @@ namespace Basalt.Kernel.Arch.X86_64
                             {
                                 if (!sameMsix)
                                 {
-                                    for (uint j = 0; j < 256u; j++)
+                                    for (uint j = 1u; j <= (uint)IommuDomainStore.MaxIrqEvents; j++)
                                     {
-                                        if (j != irteIndex && irUnit->IrteLastMsixPhys[j] == msixEntryPhys)
+                                        if (j != irteIndex + 1u)
                                         {
-                                            irUnit->IrteLastMsixPhys[j] = 0UL;
+                                            IrqEventEntry* other = IommuDomainStore.GetIrqEventPtr(j);
+                                            if (other != null && other->LastMsixEntryPhys == msixEntryPhys)
+                                            {
+                                                other->LastMsixEntryPhys = 0UL;
+                                            }
                                         }
                                     }
                                     uint msgAddrLow = 0xFEE0_0010u | ((irteIndex & 0x7FFFu) << 5);
                                     KernelPlatform.WriteMmioU32(msixEntryPhys + 0UL, msgAddrLow);
                                     KernelPlatform.WriteMmioU32(msixEntryPhys + 4UL, 0u);
                                     KernelPlatform.WriteMmioU32(msixEntryPhys + 8UL, 0u);
-                                    irUnit->IrteLastMsixPhys[irteIndex] = msixEntryPhys;
+                                    if (ev != null)
+                                    {
+                                        ev->LastMsixEntryPhys = msixEntryPhys;
+                                    }
                                 }
                                 KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 0u);
-                                irUnit->IrteMsixUnmasked[irteIndex] = 1;
+                                if (ev != null)
+                                {
+                                    ev->MsixUnmasked = 1;
+                                }
                             }
                         }
                     }

@@ -53,9 +53,37 @@ WinGuestEntry:
     cmp rdx, r8
     jne .Lpe_fail
 
+    xor r15d, r15d
+    xor eax, eax
+    cpuid
+    cmp eax, 7
+    jb .Lpe_load_sse2
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    and ecx, 0x18000000
+    cmp ecx, 0x18000000
+    jne .Lpe_load_sse2
+    xor ecx, ecx
+    xgetbv
+    and eax, 6
+    cmp eax, 6
+    jne .Lpe_load_sse2
+    mov eax, 7
+    xor ecx, ecx
+    cpuid
+    test ebx, 0x20
+    jz .Lpe_load_sse2
+    mov r15d, 1
     vmovdqu ymm1, ymmword ptr [rip + pe_ymm1_expected]
     vmovdqu ymm8, ymmword ptr [rip + pe_ymm8_expected]
     vmovdqu ymm14, ymmword ptr [rip + pe_ymm14_expected]
+    jmp .Lpe_vec_loaded
+.Lpe_load_sse2:
+    movdqu xmm1, xmmword ptr [rip + pe_ymm1_expected]
+    movdqu xmm8, xmmword ptr [rip + pe_ymm8_expected]
+    movdqu xmm14, xmmword ptr [rip + pe_ymm14_expected]
+.Lpe_vec_loaded:
 
     mov rcx, -1
     lea rdx, [rip + pe_alloc_base]
@@ -85,6 +113,8 @@ WinGuestEntry:
     cmp qword ptr [rip + pe_perf_counter], 0
     je .Lpe_fail
 
+    test r15d, r15d
+    jz .Lpe_chk1_sse2
     vpcmpeqb ymm0, ymm1, ymmword ptr [rip + pe_ymm1_expected]
     vpmovmskb eax, ymm0
     cmp eax, 0xFFFFFFFF
@@ -99,6 +129,26 @@ WinGuestEntry:
     vpmovmskb eax, ymm0
     cmp eax, 0xFFFFFFFF
     jne .Lpe_fail
+    jmp .Lpe_chk1_done
+.Lpe_chk1_sse2:
+    movdqu xmm0, xmmword ptr [rip + pe_ymm1_expected]
+    pcmpeqb xmm0, xmm1
+    pmovmskb eax, xmm0
+    cmp eax, 0xFFFF
+    jne .Lpe_fail
+
+    movdqu xmm0, xmmword ptr [rip + pe_ymm8_expected]
+    pcmpeqb xmm0, xmm8
+    pmovmskb eax, xmm0
+    cmp eax, 0xFFFF
+    jne .Lpe_fail
+
+    movdqu xmm0, xmmword ptr [rip + pe_ymm14_expected]
+    pcmpeqb xmm0, xmm14
+    pmovmskb eax, xmm0
+    cmp eax, 0xFFFF
+    jne .Lpe_fail
+.Lpe_chk1_done:
 
     mov rax, qword ptr [rip + pe_ro_magic]
     mov rdx, qword ptr [rip + pe_ro_magic + 8]
@@ -115,10 +165,20 @@ WinGuestEntry:
     test eax, eax
     jnz .Lpe_fail
 
+    test r15d, r15d
+    jz .Lpe_chk2_sse2
     vpcmpeqb ymm0, ymm1, ymmword ptr [rip + pe_ymm1_expected]
     vpmovmskb eax, ymm0
     cmp eax, 0xFFFFFFFF
     jne .Lpe_fail
+    jmp .Lpe_chk2_done
+.Lpe_chk2_sse2:
+    movdqu xmm0, xmmword ptr [rip + pe_ymm1_expected]
+    pcmpeqb xmm0, xmm1
+    pmovmskb eax, xmm0
+    cmp eax, 0xFFFF
+    jne .Lpe_fail
+.Lpe_chk2_done:
 
     mov rcx, -1
     xor edx, edx

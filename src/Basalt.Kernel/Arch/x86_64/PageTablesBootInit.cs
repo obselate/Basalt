@@ -1,4 +1,5 @@
 using Basalt.Kernel.Memory;
+using Basalt.Kernel.Uefi;
 
 namespace Basalt.Kernel.Arch.X86_64
 {
@@ -29,37 +30,20 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>CR4 Page Global Enable bit cleared consistently across BSP and APs (bit 7).</summary>
         private const ulong Cr4Pge = 1UL << 7;
 
-        /// <summary>CR4 OSFXSR bit enabling SSE state save/restore (bit 9).</summary>
-        private const ulong Cr4Osfxsr = 1UL << 9;
-
-        /// <summary>CR4 OSXMMEXCPT bit enabling unmasked SIMD floating-point exceptions (bit 10).</summary>
-        private const ulong Cr4Osxmmexcpt = 1UL << 10;
-
-        /// <summary>CR4 UMIP bit restricting SGDT/SIDT/SLDT/SMSW/STR to Ring 0 (bit 11).</summary>
-        private const ulong Cr4Umip = 1UL << 11;
-
-        /// <summary>CR4 FSGSBASE bit enabling RDFSBASE/WRFSBASE instructions (bit 16).</summary>
-        private const ulong Cr4Fsgsbase = 1UL << 16;
-
-        /// <summary>CR4 PCIDE bit enabling Process Context Identifiers when supported (bit 17).</summary>
-        private const ulong Cr4Pcide = 1UL << 17;
-
-        /// <summary>CR4 OSXSAVE bit enabling XSAVE extended state instructions (bit 18).</summary>
-        private const ulong Cr4Osxsave = 1UL << 18;
-
-        /// <summary>CR4 SMEP bit preventing supervisor execution of user pages (bit 20).</summary>
-        private const ulong Cr4Smep = 1UL << 20;
-
-        /// <summary>CR4 SMAP bit preventing inadvertent supervisor access to user pages (bit 21).</summary>
-        private const ulong Cr4Smap = 1UL << 21;
-
         /// <summary>Total count of PE32+ DIR64 pointers rebased to <see cref="PageTables.HigherHalfBase"/>.</summary>
         internal static ulong AppliedRelocationCount;
 
-        /// <summary>Builds temporary lower-half plus permanent higher-half W^X tables, loads CR3, rebases PE32+ DIR64 fixups, and enables CR0/CR4/XSAVE.</summary>
+        /// <summary>Builds temporary lower-half plus permanent higher-half W^X tables across all discovered RAM up to 64 TiB, loads CR3, rebases PE32+ DIR64 fixups, and enables supported CR0/CR4/XSAVE controls.</summary>
+        /// <param name="memMapBuffer">Captured UEFI memory map bytes.</param>
+        /// <param name="memMapSize">Valid byte length of <paramref name="memMapBuffer"/>.</param>
+        /// <param name="descriptorSize">Stride in bytes between consecutive <see cref="EfiMemoryDescriptor"/> records.</param>
         /// <param name="appliedRelocs">Receives the exact count of rebased DIR64 image pointers.</param>
-        /// <returns>True if all W^X, relocation, higher-half direct-map, and XSAVE checks succeed.</returns>
-        internal static bool PrepareHigherHalfAndActivate(out ulong appliedRelocs)
+        /// <returns>True if all W^X, relocation, higher-half direct-map, and extended state checks succeed.</returns>
+        internal static bool PrepareHigherHalfAndActivate(
+            byte* memMapBuffer,
+            nuint memMapSize,
+            nuint descriptorSize,
+            out ulong appliedRelocs)
         {
             appliedRelocs = 0;
             AppliedRelocationCount = 0;
@@ -81,12 +65,6 @@ namespace Basalt.Kernel.Arch.X86_64
             uint relocRva = numDataDirs > 5u ? *(uint*)(peHeader + 176) : 0u;
             uint relocSize = numDataDirs > 5u ? *(uint*)(peHeader + 180) : 0u;
 
-            ulong mapLimit = (PhysicalAllocator.MaxPhysicalAddress + 0x3FFF_FFFFUL) & ~0x3FFF_FFFFUL;
-            if (mapLimit > 0x10_0000_0000UL)
-            {
-                mapLimit = 0x10_0000_0000UL;
-            }
-
             PageTables.Pml4Physical = PageTables.AllocZeroTablePhys(isKernelTable: true);
             if (PageTables.Pml4Physical == 0)
             {
@@ -95,19 +73,64 @@ namespace Basalt.Kernel.Arch.X86_64
             }
 
             ulong rwNx2M = PageTables.PtePresent | PageTables.PteWrite | PageTables.PteNx;
-            for (ulong phys = 0; phys < mapLimit; phys += PageTables.Page2M)
+            ulong lowIdentityLimit = (PhysicalAllocator.MaxPhysicalAddress + 0x3FFF_FFFFUL) & ~0x3FFF_FFFFUL;
+            if (lowIdentityLimit < 0x1_0000_0000UL)
+            {
+                lowIdentityLimit = 0x1_0000_0000UL;
+            }
+            if (lowIdentityLimit > 0x1_0000_0000UL)
+            {
+                lowIdentityLimit = 0x1_0000_0000UL;
+            }
+
+            for (ulong phys = 0; phys < lowIdentityLimit; phys += PageTables.Page2M)
             {
                 PageTables.Map2M(PageTables.Pml4Physical, phys, phys, rwNx2M);
                 PageTables.Map2M(PageTables.Pml4Physical, PageTables.HigherHalfBase + phys, phys, rwNx2M);
             }
 
+            if (memMapBuffer != null && descriptorSize != 0 && memMapSize >= descriptorSize)
+            {
+                nuint descCount = memMapSize / descriptorSize;
+                for (nuint i = 0; i < descCount; i++)
+                {
+                    EfiMemoryDescriptor* desc = (EfiMemoryDescriptor*)(memMapBuffer + (i * descriptorSize));
+                    if (desc->Type == 11u || desc->Type == 12u || desc->NumberOfPages == 0UL)
+                    {
+                        continue;
+                    }
+                    ulong regionStart = desc->PhysicalStart;
+                    ulong byteLen = desc->NumberOfPages * PhysicalAllocator.Page4K;
+                    if (byteLen / PhysicalAllocator.Page4K != desc->NumberOfPages || regionStart >= PhysicalAllocator.MaxSupportedPhysBytes)
+                    {
+                        continue;
+                    }
+                    ulong regionEnd = regionStart + byteLen;
+                    if (regionEnd < regionStart || regionEnd > PhysicalAllocator.MaxSupportedPhysBytes)
+                    {
+                        regionEnd = PhysicalAllocator.MaxSupportedPhysBytes;
+                    }
+                    MapHigherHalfRange2M(regionStart, regionEnd, lowIdentityLimit, rwNx2M);
+                }
+            }
+
             ulong bootRsp = CpuNative.ReadRsp();
-            EnsureDualMapped2M(imageBase, imageBase + sizeOfImage, mapLimit, rwNx2M);
+            EnsureDualMapped2M(imageBase, imageBase + sizeOfImage, lowIdentityLimit, rwNx2M);
             ulong rspLow = bootRsp > PageTables.Page2M ? (bootRsp - PageTables.Page2M) : 0UL;
-            EnsureDualMapped2M(rspLow, bootRsp + PageTables.Page2M, mapLimit, rwNx2M);
+            EnsureDualMapped2M(rspLow, bootRsp + PageTables.Page2M, lowIdentityLimit, rwNx2M);
             if (CpuIdFloor.RsdpPhysicalAddress != 0UL)
             {
-                EnsureDualMapped2M(CpuIdFloor.RsdpPhysicalAddress, CpuIdFloor.RsdpPhysicalAddress + PageTables.Page2M, mapLimit, rwNx2M);
+                EnsureDualMapped2M(CpuIdFloor.RsdpPhysicalAddress, CpuIdFloor.RsdpPhysicalAddress + PageTables.Page2M, lowIdentityLimit, rwNx2M);
+            }
+            if (memMapBuffer != null && memMapSize > 0)
+            {
+                ulong mapPhys = (ulong)memMapBuffer;
+                EnsureDualMapped2M(mapPhys, mapPhys + memMapSize, lowIdentityLimit, rwNx2M);
+            }
+            if (PhysicalAllocator.FreeBitmapPhys != 0UL)
+            {
+                ulong bmpBytes = (((ulong)(uint)PhysicalAllocator.BitmapWordCount * 8UL) + PhysicalAllocator.Page4K - 1UL) & ~(PhysicalAllocator.Page4K - 1UL);
+                EnsureDualMapped2M(PhysicalAllocator.FreeBitmapPhys, PhysicalAllocator.FreeBitmapPhys + (bmpBytes * 3UL), lowIdentityLimit, rwNx2M);
             }
 
             if (GopConsole.FrameBufferBase != 0 && GopConsole.FrameBufferSize != 0)
@@ -285,15 +308,7 @@ namespace Basalt.Kernel.Arch.X86_64
             }
 
             ulong cr4 = CpuNative.ReadCr4() & ~Cr4Pge;
-            ulong desiredCr4 = Cr4Osfxsr | Cr4Osxmmexcpt | Cr4Fsgsbase | Cr4Osxsave | Cr4Smep | Cr4Smap;
-            if (CpuIdFloor.HasUmip)
-            {
-                desiredCr4 |= Cr4Umip;
-            }
-            if (CpuIdFloor.HasPcid)
-            {
-                desiredCr4 |= Cr4Pcide;
-            }
+            ulong desiredCr4 = CpuIdFloor.BuildEnabledCr4FeatureMask();
             CpuNative.WriteCr4(cr4 | desiredCr4);
 
             if (!CpuIdFloor.InitializeXsave())
@@ -319,6 +334,33 @@ namespace Basalt.Kernel.Arch.X86_64
             SerialCom1.WriteDec(leafCount);
             SerialCom1.WriteLine(" leaf mappings)");
             return true;
+        }
+
+        /// <summary>Maps all 2 MiB physical pages in [<paramref name="startPhys"/>, <paramref name="endPhys"/>) above <paramref name="alreadyMappedLimit"/> into the higher-half direct map.</summary>
+        /// <param name="startPhys">Inclusive physical start address.</param>
+        /// <param name="endPhys">Exclusive physical end address.</param>
+        /// <param name="alreadyMappedLimit">Lower physical address already mapped in the higher half.</param>
+        /// <param name="flags">2 MiB leaf page flags.</param>
+        private static void MapHigherHalfRange2M(ulong startPhys, ulong endPhys, ulong alreadyMappedLimit, ulong flags)
+        {
+            if (endPhys <= alreadyMappedLimit || endPhys <= startPhys)
+            {
+                return;
+            }
+            ulong start2M = startPhys & ~(PageTables.Page2M - 1UL);
+            ulong end2M = (endPhys + PageTables.Page2M - 1UL) & ~(PageTables.Page2M - 1UL);
+            if (start2M < alreadyMappedLimit)
+            {
+                start2M = alreadyMappedLimit;
+            }
+            if (end2M > PhysicalAllocator.MaxSupportedPhysBytes)
+            {
+                end2M = PhysicalAllocator.MaxSupportedPhysBytes;
+            }
+            for (ulong phys = start2M; phys < end2M; phys += PageTables.Page2M)
+            {
+                PageTables.Map2M(PageTables.Pml4Physical, PageTables.HigherHalfBase + phys, phys, flags);
+            }
         }
 
         /// <summary>Ensures any 2 MiB physical pages in [<paramref name="startPhys"/>, <paramref name="endPhys"/>) above <paramref name="mapLimit"/> are mapped in both lower and higher halves.</summary>

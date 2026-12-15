@@ -38,9 +38,37 @@ _start:
     cmp rax, 1
     jne .Lelf_fail
 
+    xor r15d, r15d
+    xor eax, eax
+    cpuid
+    cmp eax, 7
+    jb .Lelf_load_sse2
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    and ecx, 0x18000000
+    cmp ecx, 0x18000000
+    jne .Lelf_load_sse2
+    xor ecx, ecx
+    xgetbv
+    and eax, 6
+    cmp eax, 6
+    jne .Lelf_load_sse2
+    mov eax, 7
+    xor ecx, ecx
+    cpuid
+    test ebx, 0x20
+    jz .Lelf_load_sse2
+    mov r15d, 1
     vmovdqu ymm0, ymmword ptr [rip + elf_ymm0_expected]
     vmovdqu ymm7, ymmword ptr [rip + elf_ymm7_expected]
     vmovdqu ymm15, ymmword ptr [rip + elf_ymm15_expected]
+    jmp .Lelf_vec_loaded
+.Lelf_load_sse2:
+    movdqu xmm0, xmmword ptr [rip + elf_ymm0_expected]
+    movdqu xmm7, xmmword ptr [rip + elf_ymm7_expected]
+    movdqu xmm15, xmmword ptr [rip + elf_ymm15_expected]
+.Lelf_vec_loaded:
 
     mov eax, 39
     syscall
@@ -90,6 +118,8 @@ _start:
     cmp qword ptr [r14], rcx
     jne .Lelf_fail
 
+    test r15d, r15d
+    jz .Lelf_chk1_sse2
     vpcmpeqb ymm1, ymm0, ymmword ptr [rip + elf_ymm0_expected]
     vpmovmskb eax, ymm1
     cmp eax, 0xFFFFFFFF
@@ -104,6 +134,26 @@ _start:
     vpmovmskb eax, ymm1
     cmp eax, 0xFFFFFFFF
     jne .Lelf_fail
+    jmp .Lelf_chk1_done
+.Lelf_chk1_sse2:
+    movdqu xmm1, xmmword ptr [rip + elf_ymm0_expected]
+    pcmpeqb xmm1, xmm0
+    pmovmskb eax, xmm1
+    cmp eax, 0xFFFF
+    jne .Lelf_fail
+
+    movdqu xmm1, xmmword ptr [rip + elf_ymm7_expected]
+    pcmpeqb xmm1, xmm7
+    pmovmskb eax, xmm1
+    cmp eax, 0xFFFF
+    jne .Lelf_fail
+
+    movdqu xmm1, xmmword ptr [rip + elf_ymm15_expected]
+    pcmpeqb xmm1, xmm15
+    pmovmskb eax, xmm1
+    cmp eax, 0xFFFF
+    jne .Lelf_fail
+.Lelf_chk1_done:
 
     mov rax, qword ptr [rip + elf_ro_magic]
     mov rdx, qword ptr [rip + elf_ro_magic + 8]
@@ -119,10 +169,20 @@ _start:
     cmp rax, 16
     jne .Lelf_fail
 
+    test r15d, r15d
+    jz .Lelf_chk2_sse2
     vpcmpeqb ymm1, ymm0, ymmword ptr [rip + elf_ymm0_expected]
     vpmovmskb eax, ymm1
     cmp eax, 0xFFFFFFFF
     jne .Lelf_fail
+    jmp .Lelf_chk2_done
+.Lelf_chk2_sse2:
+    movdqu xmm1, xmmword ptr [rip + elf_ymm0_expected]
+    pcmpeqb xmm1, xmm0
+    pmovmskb eax, xmm1
+    cmp eax, 0xFFFF
+    jne .Lelf_fail
+.Lelf_chk2_done:
 
     mov eax, 231
     xor edi, edi

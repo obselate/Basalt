@@ -54,8 +54,11 @@ namespace Basalt.Kernel.Ipc
         /// <summary>Bounded 8-slot FIFO inbox storing packed 64-bit receiver capability handles already placed in the receiver table.</summary>
         internal fixed ulong TransferHandles[8];
 
-        /// <summary>Cache-line padding word 1 aligning each endpoint to 128 bytes.</summary>
-        internal ulong EndpointPad1;
+        /// <summary>Intrusive next one-based endpoint identifier in an iterative close worklist, or 0 at tail.</summary>
+        internal uint CloseWorklistNext;
+
+        /// <summary>Non-zero while this endpoint is queued on the active iterative close worklist.</summary>
+        internal uint CloseWorklistQueued;
 
         /// <summary>Cache-line padding word 2 aligning each endpoint to 128 bytes.</summary>
         internal ulong EndpointPad2;
@@ -76,14 +79,6 @@ namespace Basalt.Kernel.Ipc
 
         /// <summary>Total count of task threads synchronously halted across cores.</summary>
         internal uint FrozenThreadCount;
-    }
-
-    /// <summary>Static backing store for up to 512 <see cref="ChannelEndpoint"/> descriptors (256 bidirectional channels).</summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct ChannelEndpointStorage
-    {
-        /// <summary>Raw byte storage sized for 512 channel endpoints.</summary>
-        internal fixed byte Bytes[512 * 128];
     }
 
     /// <summary>Tracks one blocked thread registered in WaitSetWait across up to 16 channel or thread handles plus an optional deadline.</summary>
@@ -121,30 +116,14 @@ namespace Basalt.Kernel.Ipc
         internal fixed uint TargetGenerations[16];
     }
 
-    /// <summary>Static backing store for up to 512 blocked thread <see cref="WaitSlot"/> records.</summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct WaitSlotStorage
-    {
-        /// <summary>Raw byte storage sized for 512 thread wait slots.</summary>
-        internal fixed byte Bytes[512 * 256];
-    }
-
-    /// <summary>512-bit active waiter bitmask storage indexed by one-based thread ID minus one.</summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct ActiveWaiterMaskStorage
-    {
-        /// <summary>Eight 64-bit bitmask words covering blocked threads 1 through 512.</summary>
-        internal fixed ulong Words[8];
-    }
-
     /// <summary>Implements dual-target IPC channels, RingSignal doorbells, atomic linear HandleTransfer, WaitSetWait, and FaultRecord delivery.</summary>
     internal static unsafe class ChannelStore
     {
-        /// <summary>Maximum number of concurrent bidirectional IPC channels.</summary>
-        internal const int MaxChannels = 256;
+        /// <summary>Dynamic boot-proportional power-of-two capacity of concurrent bidirectional IPC channels.</summary>
+        internal static int MaxChannels;
 
         /// <summary>Total number of channel endpoints (two per channel).</summary>
-        internal const int MaxEndpoints = MaxChannels * 2;
+        internal static int MaxEndpoints;
 
         /// <summary>Maximum number of transferred capability handles queued per endpoint inbox.</summary>
         internal const int MaxTransferInbox = 8;
@@ -152,8 +131,11 @@ namespace Basalt.Kernel.Ipc
         /// <summary>Maximum number of handles accepted by one WaitSetWait invocation.</summary>
         internal const int MaxWaitHandles = 16;
 
-        /// <summary>Maximum number of concurrent blocked threads matching ThreadManager.MaxThreads.</summary>
-        internal const int MaxWaiters = 512;
+        /// <summary>Dynamic boot-proportional capacity of concurrent blocked threads matching ThreadManager.MaxThreads.</summary>
+        internal static int MaxWaiters;
+
+        /// <summary>Number of 64-bit words in the dynamic active waiter bitmask (<see cref="MaxWaiters"/> / 64).</summary>
+        private static int _activeWaiterMaskWords;
 
         /// <summary>Minimum allowed power-of-two ring slot capacity for ChannelCreate.</summary>
         internal const uint MinRingCapacity = 4u;
@@ -182,14 +164,59 @@ namespace Basalt.Kernel.Ipc
         /// <summary>Roving cursor locating the next free bidirectional channel pair slot under TaskLock.</summary>
         private static uint _nextFreeChannelPair;
 
-        /// <summary>Static 512-bit bitmask tracking active blocked wait slots for O(active) wakeup scans.</summary>
-        private static ActiveWaiterMaskStorage _activeWaiterMask;
+        /// <summary>Physical base address of the permanently carved active waiter bitmask words.</summary>
+        private static ulong _activeWaiterMaskPhys;
 
-        /// <summary>Static storage for all channel endpoints.</summary>
-        private static ChannelEndpointStorage _endpoints;
+        /// <summary>Physical base address of the permanently carved <see cref="ChannelEndpoint"/> array.</summary>
+        private static ulong _endpointsPhys;
 
-        /// <summary>Static storage for all blocked thread wait registrations.</summary>
-        private static WaitSlotStorage _waiters;
+        /// <summary>Physical base address of the permanently carved <see cref="WaitSlot"/> array.</summary>
+        private static ulong _waitersPhys;
+
+        /// <summary>PhysicalAllocator initialization epoch for which dynamic IPC tables were carved.</summary>
+        private static ulong _allocatedEpoch;
+
+        /// <summary>Ensures boot-proportional channel endpoint, wait-slot, and waiter-mask tables are carved for the current <see cref="PhysicalAllocator.InitEpoch"/>.</summary>
+        private static void EnsureInitialized()
+        {
+            ulong epoch = PhysicalAllocator.InitEpoch;
+            if (_allocatedEpoch == epoch && _endpointsPhys != 0UL && _waitersPhys != 0UL && _activeWaiterMaskPhys != 0UL)
+            {
+                return;
+            }
+
+            ulong ramMiB = (PhysicalAllocator.TotalFrameCount + 255UL) >> 8;
+            int channels = 256;
+            while (channels < 8192 && (ulong)(channels * 2) <= ramMiB * 2UL)
+            {
+                channels *= 2;
+            }
+            int endpoints = channels * 2;
+            int waiters = PhysicalAllocator.ComputeScaledThreadCapacity();
+            int maskWords = waiters >> 6;
+            if (maskWords < 8)
+            {
+                maskWords = 8;
+            }
+
+            ulong epPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)(uint)endpoints * (ulong)sizeof(ChannelEndpoint));
+            ulong wPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)(uint)waiters * (ulong)sizeof(WaitSlot));
+            ulong mPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)(uint)maskWords * 8UL);
+            if (epPhys == 0UL || wPhys == 0UL || mPhys == 0UL)
+            {
+                KernelPlatform.Panic("ChannelStore arena carve failed");
+                return;
+            }
+
+            _endpointsPhys = epPhys;
+            _waitersPhys = wPhys;
+            _activeWaiterMaskPhys = mPhys;
+            MaxChannels = channels;
+            MaxEndpoints = endpoints;
+            MaxWaiters = waiters;
+            _activeWaiterMaskWords = maskWords;
+            _allocatedEpoch = epoch;
+        }
 
         /// <summary>Returns a pointer to the endpoint descriptor for one-based <paramref name="endpointId"/>.</summary>
         /// <param name="endpointId">One-based endpoint identifier (1 to <see cref="MaxEndpoints"/>).</param>
@@ -197,8 +224,7 @@ namespace Basalt.Kernel.Ipc
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static ChannelEndpoint* GetEndpointPtr(uint endpointId)
         {
-            ChannelEndpointStorage* storage = (ChannelEndpointStorage*)Unsafe.AsPointer(ref _endpoints);
-            return ((ChannelEndpoint*)storage->Bytes) + (endpointId - 1u);
+            return ((ChannelEndpoint*)PhysicalAllocator.PhysToVirt(_endpointsPhys)) + (endpointId - 1u);
         }
 
         /// <summary>Returns the one-based peer endpoint identifier opposite <paramref name="endpointId"/>.</summary>
@@ -215,8 +241,15 @@ namespace Basalt.Kernel.Ipc
         /// <returns>Pointer to the <see cref="WaitSlot"/> entry.</returns>
         private static WaitSlot* GetWaitSlotPtr(uint threadId)
         {
-            WaitSlotStorage* storage = (WaitSlotStorage*)Unsafe.AsPointer(ref _waiters);
-            return ((WaitSlot*)storage->Bytes) + (threadId - 1u);
+            return ((WaitSlot*)PhysicalAllocator.PhysToVirt(_waitersPhys)) + (threadId - 1u);
+        }
+
+        /// <summary>Returns a pointer to the dynamic active waiter bitmask words.</summary>
+        /// <returns>Pointer to <see cref="_activeWaiterMaskWords"/> 64-bit words.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static ulong* GetWaiterMaskWords()
+        {
+            return (ulong*)PhysicalAllocator.PhysToVirt(_activeWaiterMaskPhys);
         }
 
         /// <summary>Deactivates <paramref name="ws"/> if currently active, decrements watched endpoint waiter counts, and updates active bitmask and count.</summary>
@@ -242,10 +275,10 @@ namespace Basalt.Kernel.Ipc
                     }
                 }
                 uint tid = ws->ThreadId;
-                if (tid >= 1u && tid <= MaxWaiters)
+                if (tid >= 1u && tid <= (uint)MaxWaiters)
                 {
-                    ActiveWaiterMaskStorage* mask = (ActiveWaiterMaskStorage*)Unsafe.AsPointer(ref _activeWaiterMask);
-                    mask->Words[(int)((tid - 1u) >> 6)] &= ~(1UL << ((int)(tid - 1u) & 63));
+                    ulong* mask = GetWaiterMaskWords();
+                    mask[(int)((tid - 1u) >> 6)] &= ~(1UL << ((int)(tid - 1u) & 63));
                 }
                 ws->Active = 0;
                 if (_activeWaiterCount > 0u)
@@ -264,6 +297,7 @@ namespace Basalt.Kernel.Ipc
         /// <summary>Zeroes all channel endpoint and thread wait-slot tables.</summary>
         internal static void Reset()
         {
+            EnsureInitialized();
             _nextFreeChannelPair = 0u;
             fixed (uint* cnt = &_activeWaiterCount)
             {
@@ -273,34 +307,26 @@ namespace Basalt.Kernel.Ipc
             {
                 KernelPlatform.AtomicStoreReleaseU64(earliestPtr, TicklessPolicy.NoDeadline);
             }
-            fixed (ActiveWaiterMaskStorage* mask = &_activeWaiterMask)
+            ulong* mask = GetWaiterMaskWords();
+            for (int w = 0; w < _activeWaiterMaskWords; w++)
             {
-                for (int w = 0; w < 8; w++)
-                {
-                    mask->Words[w] = 0UL;
-                }
+                mask[w] = 0UL;
             }
-            fixed (ChannelEndpointStorage* epStorage = &_endpoints)
+            ulong* epWordsPtr = (ulong*)PhysicalAllocator.PhysToVirt(_endpointsPhys);
+            int epWords = (MaxEndpoints * sizeof(ChannelEndpoint)) / 8;
+            for (int i = 0; i < epWords; i++)
             {
-                ulong* words = (ulong*)epStorage->Bytes;
-                int epWords = (MaxEndpoints * sizeof(ChannelEndpoint)) / 8;
-                for (int i = 0; i < epWords; i++)
-                {
-                    words[i] = 0UL;
-                }
-                for (uint id = 1u; id <= MaxEndpoints; id++)
-                {
-                    GetEndpointPtr(id)->EndpointGeneration = 1u;
-                }
+                epWordsPtr[i] = 0UL;
             }
-            fixed (WaitSlotStorage* waitStorage = &_waiters)
+            for (uint id = 1u; id <= (uint)MaxEndpoints; id++)
             {
-                ulong* words = (ulong*)waitStorage->Bytes;
-                int wWords = (MaxWaiters * sizeof(WaitSlot)) / 8;
-                for (int i = 0; i < wWords; i++)
-                {
-                    words[i] = 0UL;
-                }
+                GetEndpointPtr(id)->EndpointGeneration = 1u;
+            }
+            ulong* wWordsPtr = (ulong*)PhysicalAllocator.PhysToVirt(_waitersPhys);
+            int wWords = (MaxWaiters * sizeof(WaitSlot)) / 8;
+            for (int i = 0; i < wWords; i++)
+            {
+                wWordsPtr[i] = 0UL;
             }
         }
 
@@ -747,8 +773,7 @@ namespace Basalt.Kernel.Ipc
             ep->TransferHead = (ep->TransferHead + 1u) & (MaxTransferInbox - 1u);
             ep->TransferCount--;
             if (!CapabilityTableOps.TryResolveInFlightSlot(
-                (CapabilitySlot*)caller->HandleSlots,
-                TaskManager.MaxHandlesPerTask,
+                &caller->Handles,
                 candidate,
                 out CapabilitySlot* recvSlot))
             {
@@ -976,12 +1001,13 @@ namespace Basalt.Kernel.Ipc
             }
 
             uint moveSlotIdx = HandleCodec.GetSlotIndex(handleToMove);
-            if (moveSlotIdx >= TaskManager.MaxHandlesPerTask || moveSlotIdx == HandleCodec.GetSlotIndex(endpointHandle))
+            if (moveSlotIdx >= (uint)TaskManager.MaxHandlesPerTask || moveSlotIdx == HandleCodec.GetSlotIndex(endpointHandle))
             {
                 return KernelStatus.InvalidHandle;
             }
-            CapabilitySlot* moveSlot = ((CapabilitySlot*)caller->HandleSlots) + moveSlotIdx;
-            if (moveSlot->Kind == ObjectKind.None ||
+            CapabilitySlot* moveSlot = TaskManager.TryGetHandleSlotLocked(caller, moveSlotIdx);
+            if (moveSlot == null ||
+                moveSlot->Kind == ObjectKind.None ||
                 moveSlot->InFlightInbox != 0 ||
                 moveSlot->Kind != HandleCodec.GetKind(handleToMove) ||
                 moveSlot->Generation != HandleCodec.GetGeneration(handleToMove) ||
@@ -1058,7 +1084,11 @@ namespace Basalt.Kernel.Ipc
                 return KernelStatus.OutOfMemory;
             }
 
-            (((CapabilitySlot*)receiverTask->HandleSlots) + receiverSlotIndex)->InFlightInbox = 1;
+            CapabilitySlot* recvSlotPtr = TaskManager.TryGetHandleSlotLocked(receiverTask, receiverSlotIndex);
+            if (recvSlotPtr != null)
+            {
+                recvSlotPtr->InFlightInbox = 1;
+            }
             TaskManager.ClearSlotForLinearMoveLocked(caller, moveSlotIdx);
 
             if (movedKind == ObjectKind.Vmo)
@@ -1447,8 +1477,8 @@ namespace Basalt.Kernel.Ipc
                         GetEndpointPtr(objIds[i])->WaiterRefCount++;
                     }
                 }
-                ActiveWaiterMaskStorage* mask = (ActiveWaiterMaskStorage*)Unsafe.AsPointer(ref _activeWaiterMask);
-                mask->Words[(int)((callerThreadId - 1u) >> 6)] |= 1UL << ((int)(callerThreadId - 1u) & 63);
+                ulong* mask = GetWaiterMaskWords();
+                mask[(int)((callerThreadId - 1u) >> 6)] |= 1UL << ((int)(callerThreadId - 1u) & 63);
                 uint* cnt = (uint*)Unsafe.AsPointer(ref _activeWaiterCount);
                 KernelPlatform.AtomicFetchAddU32(cnt, 1u);
                 if (ws->DeadlineTsc != TicklessPolicy.NoDeadline)
@@ -1657,10 +1687,10 @@ namespace Basalt.Kernel.Ipc
             }
 
             ulong earliest = TicklessPolicy.NoDeadline;
-            ActiveWaiterMaskStorage* maskStorage = (ActiveWaiterMaskStorage*)Unsafe.AsPointer(ref _activeWaiterMask);
-            for (int w = 0; w < 8; w++)
+            ulong* maskWords = GetWaiterMaskWords();
+            for (int w = 0; w < _activeWaiterMaskWords; w++)
             {
-                ulong bits = maskStorage->Words[w];
+                ulong bits = maskWords[w];
                 while (bits != 0UL)
                 {
                     int bit = KernelPlatform.TrailingZeroCount64(bits);
@@ -1881,8 +1911,8 @@ namespace Basalt.Kernel.Ipc
             TaskControlBlock* child,
             out ulong outChildHandle)
         {
-            CapabilitySlot* parentSlot = ((CapabilitySlot*)parent->HandleSlots) + parentSlotIndex;
-            RightsMask rights = parentSlot->Rights;
+            CapabilitySlot* parentSlot = TaskManager.TryGetHandleSlotLocked(parent, parentSlotIndex);
+            RightsMask rights = parentSlot != null ? parentSlot->Rights : RightsMask.None;
             TaskManager.TryInsertHandleWithTargetGenLocked(
                 child,
                 ObjectKind.Channel,
@@ -2082,26 +2112,30 @@ namespace Basalt.Kernel.Ipc
             ref int orphanRegCount,
             int maxOrphans)
         {
-            if (endpointId == 0 || endpointId > MaxEndpoints)
+            if (endpointId == 0 || endpointId > (uint)MaxEndpoints)
             {
                 return true;
             }
 
-            uint* epWorklist = stackalloc uint[MaxEndpoints];
             ulong* queuedHandles = stackalloc ulong[MaxTransferInbox];
-            int epHead = 0;
-            int epTail = 0;
-            epWorklist[epTail++] = endpointId;
+            ChannelEndpoint* firstEp = GetEndpointPtr(endpointId);
+            firstEp->CloseWorklistNext = 0u;
+            firstEp->CloseWorklistQueued = 1u;
+            uint epHead = endpointId;
+            uint epTail = endpointId;
             bool allHardwareSynced = true;
 
-            while (epHead < epTail)
+            while (epHead != 0u)
             {
-                uint curEpId = epWorklist[epHead++];
-                if (curEpId == 0 || curEpId > MaxEndpoints)
-                {
-                    continue;
-                }
+                uint curEpId = epHead;
                 ChannelEndpoint* ep = GetEndpointPtr(curEpId);
+                epHead = ep->CloseWorklistNext;
+                if (epHead == 0u)
+                {
+                    epTail = 0u;
+                }
+                ep->CloseWorklistNext = 0u;
+                ep->CloseWorklistQueued = 0u;
                 if (ep->Active == 0)
                 {
                     continue;
@@ -2144,8 +2178,7 @@ namespace Basalt.Kernel.Ipc
                 {
                     ulong qh = queuedHandles[i];
                     if (qh == 0UL || !CapabilityTableOps.TryResolveInFlightSlot(
-                        (CapabilitySlot*)holder->HandleSlots,
-                        TaskManager.MaxHandlesPerTask,
+                        &holder->Handles,
                         qh,
                         out CapabilitySlot* qSlot))
                     {
@@ -2171,9 +2204,23 @@ namespace Basalt.Kernel.Ipc
                     {
                         uint nestedEpId = qSlot->ObjectId;
                         TaskManager.ClearSlotForLinearMoveLocked(holder, qSlotIdx);
-                        if (nestedEpId != 0 && nestedEpId <= MaxEndpoints && GetEndpointPtr(nestedEpId)->Active != 0 && epTail < MaxEndpoints)
+                        if (nestedEpId != 0 && nestedEpId <= (uint)MaxEndpoints)
                         {
-                            epWorklist[epTail++] = nestedEpId;
+                            ChannelEndpoint* nestedEp = GetEndpointPtr(nestedEpId);
+                            if (nestedEp->Active != 0 && nestedEp->CloseWorklistQueued == 0u)
+                            {
+                                nestedEp->CloseWorklistNext = 0u;
+                                nestedEp->CloseWorklistQueued = 1u;
+                                if (epTail != 0u)
+                                {
+                                    GetEndpointPtr(epTail)->CloseWorklistNext = nestedEpId;
+                                }
+                                else
+                                {
+                                    epHead = nestedEpId;
+                                }
+                                epTail = nestedEpId;
+                            }
                         }
                     }
                     else if (qSlot->Kind == ObjectKind.Thread)
@@ -2250,8 +2297,8 @@ namespace Basalt.Kernel.Ipc
                     violations++;
                     continue;
                 }
-                CapabilitySlot* slot = ((CapabilitySlot*)holder->HandleSlots) + ep->HolderSlotIndex;
-                if (slot->Kind != ObjectKind.Channel || slot->ObjectId != id)
+                CapabilitySlot* slot = TaskManager.TryGetHandleSlotLocked(holder, ep->HolderSlotIndex);
+                if (slot == null || slot->Kind != ObjectKind.Channel || slot->ObjectId != id)
                 {
                     violations++;
                 }

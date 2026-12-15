@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Basalt.Kernel.Arch;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Capabilities;
 using Basalt.Kernel.Ipc;
@@ -118,19 +119,11 @@ namespace Basalt.Kernel.Tasks
         internal TrapFrame Context;
     }
 
-    /// <summary>Static storage buffer holding up to 512 <see cref="ThreadControlBlock"/> instances.</summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct ThreadTableStorage
-    {
-        /// <summary>Raw byte backing store sized for 512 thread control blocks.</summary>
-        internal fixed byte Bytes[512 * 352];
-    }
-
-    /// <summary>Manages preemptive Ring-3 threads with IF=1, XSAVEOPT/FSGSBASE preservation, guard-paged internal stacks, and thread reaping.</summary>
+    /// <summary>Manages preemptive Ring-3 threads with IF=1, XSAVE/FXSAVE preservation, guard-paged internal stacks, and thread reaping.</summary>
     internal static unsafe class ThreadManager
     {
-        /// <summary>Maximum number of concurrent threads supported in the static kernel table.</summary>
-        internal const int MaxThreads = 512;
+        /// <summary>Dynamic boot-proportional power-of-two capacity of concurrent threads.</summary>
+        internal static int MaxThreads;
 
         /// <summary>Sentinel <see cref="ThreadControlBlock.StackVmoId"/> value when no kernel-allocated stack VMO is owned.</summary>
         internal const uint NoStackVmo = 0xFFFF_FFFFu;
@@ -141,8 +134,8 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Byte size of each thread's mapped user stack VMO (16 KiB, 4 pages).</summary>
         internal const ulong ThreadStackBytes = 16384UL;
 
-        /// <summary>Virtual window base where per-thread guard-paged stacks are placed (64 MiB below the sealed trampoline).</summary>
-        internal const ulong StackWindowBase = 0x0000_7FFF_FC00_0000UL;
+        /// <summary>Virtual window base where per-thread guard-paged stacks are placed (4 GiB - 64 KiB window below the sealed trampoline).</summary>
+        internal const ulong StackWindowBase = VmoStore.UserMapMax;
 
         /// <summary>Virtual address stride per thread stack slot (64 KiB, including lower and upper unmapped guard pages).</summary>
         internal const ulong StackSlotStride = 0x1_0000UL;
@@ -159,30 +152,48 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Roving cursor locating the next free thread control block slot under TaskLock.</summary>
         private static int _nextFreeThreadSlot;
 
-        /// <summary>Static storage backing all thread control blocks.</summary>
-        private static ThreadTableStorage _threads;
+        /// <summary>Physical base address of the permanently carved <see cref="ThreadControlBlock"/> array.</summary>
+        private static ulong _threadsPhys;
+
+        /// <summary>PhysicalAllocator initialization epoch for which <see cref="_threadsPhys"/> was carved.</summary>
+        private static ulong _allocatedEpoch;
+
+        /// <summary>Ensures the boot-proportional thread control block table is carved for the active <see cref="PhysicalAllocator.InitEpoch"/>.</summary>
+        private static void EnsureInitialized()
+        {
+            ulong epoch = PhysicalAllocator.InitEpoch;
+            if (_allocatedEpoch == epoch && _threadsPhys != 0UL)
+            {
+                return;
+            }
+            int cap = PhysicalAllocator.ComputeScaledThreadCapacity();
+            ulong bytes = (ulong)(uint)cap * (ulong)sizeof(ThreadControlBlock);
+            ulong phys = PhysicalAllocator.CarvePermanentArenaBytes(bytes);
+            if (phys == 0UL)
+            {
+                KernelPlatform.Panic("ThreadControlBlock arena carve failed");
+                return;
+            }
+            _threadsPhys = phys;
+            MaxThreads = cap;
+            _allocatedEpoch = epoch;
+        }
 
         /// <summary>Clears all thread control blocks to the free state and initializes object generations to 1.</summary>
         internal static void Reset()
         {
-            if (sizeof(ThreadControlBlock) * MaxThreads > sizeof(ThreadTableStorage))
+            EnsureInitialized();
+            ulong* words = (ulong*)PhysicalAllocator.PhysToVirt(_threadsPhys);
+            int totalWords = (MaxThreads * sizeof(ThreadControlBlock)) / 8;
+            for (int i = 0; i < totalWords; i++)
             {
-                KernelPlatform.Panic("ThreadControlBlock storage overflow");
+                words[i] = 0UL;
             }
-            fixed (ThreadTableStorage* storage = &_threads)
+            for (int i = 0; i < MaxThreads; i++)
             {
-                ulong* words = (ulong*)storage->Bytes;
-                int totalWords = (MaxThreads * sizeof(ThreadControlBlock)) / 8;
-                for (int i = 0; i < totalWords; i++)
-                {
-                    words[i] = 0UL;
-                }
-                for (int i = 0; i < MaxThreads; i++)
-                {
-                    ThreadControlBlock* th = GetThreadSlot(i);
-                    th->ObjectGeneration = 1u;
-                    th->StackVmoId = NoStackVmo;
-                }
+                ThreadControlBlock* th = GetThreadSlot(i);
+                th->ObjectGeneration = 1u;
+                th->StackVmoId = NoStackVmo;
             }
             _nextSpawnCpuCursor = 0;
             _nextFreeThreadSlot = 0;
@@ -193,10 +204,7 @@ namespace Basalt.Kernel.Tasks
         /// <returns>Pointer to the <see cref="ThreadControlBlock"/> slot.</returns>
         internal static ThreadControlBlock* GetThreadSlot(int index)
         {
-            fixed (ThreadTableStorage* storage = &_threads)
-            {
-                return ((ThreadControlBlock*)storage->Bytes) + index;
-            }
+            return ((ThreadControlBlock*)PhysicalAllocator.PhysToVirt(_threadsPhys)) + index;
         }
 
         /// <summary>Looks up an active thread control block by its one-based thread identifier.</summary>
@@ -329,6 +337,11 @@ namespace Basalt.Kernel.Tasks
                 return null;
             }
 
+            if (task->IsRootTask == 0u && !PhysicalAllocator.HasUnprivilegedHeadroom(callerStackRsp == 0UL ? 8UL : 2UL))
+            {
+                return null;
+            }
+
             ulong xsavePhys = PhysicalAllocator.AllocZeroFrame4K();
             if (xsavePhys == 0)
             {
@@ -338,7 +351,10 @@ namespace Basalt.Kernel.Tasks
             byte* xsaveVirt = (byte*)PhysicalAllocator.PhysToVirt(xsavePhys);
             *(ushort*)(xsaveVirt + 0x00) = 0x037F;
             *(uint*)(xsaveVirt + 0x18) = 0x1F80u;
-            *(ulong*)(xsaveVirt + 0x200) = 0x03UL;
+            if (CpuIdFloor.HasXsave)
+            {
+                *(ulong*)(xsaveVirt + 0x200) = 0x03UL;
+            }
 
             uint stackVmoId = NoStackVmo;
             ulong guardBottom = 0;
@@ -680,31 +696,54 @@ namespace Basalt.Kernel.Tasks
         }
 
         /// <summary>Saves extended x87, SSE, AVX, FS_BASE, and GS_BASE state into <paramref name="thread"/> after restoring Ring-3 XMM0..XMM5 lanes.</summary>
-        /// <param name="thread">Target thread whose XSAVE area and TLS bases receive hardware state.</param>
+        /// <param name="thread">Target thread whose XSAVE/FXSAVE area and TLS bases receive hardware state.</param>
         /// <param name="savedXmm0To5">Optional pointer to 96 bytes holding Ring-3 XMM0..XMM5 lanes saved on kernel entry.</param>
         internal static void SaveThreadExtendedState(ThreadControlBlock* thread, byte* savedXmm0To5)
         {
             void* area = (void*)PhysicalAllocator.PhysToVirt(thread->XsaveAreaPhys);
-            if (CpuIdFloor.HasXsaveOpt)
+            if (CpuIdFloor.HasXsave)
             {
-                CpuNative.XsaveOptWithXmm(area, savedXmm0To5);
+                if (CpuIdFloor.HasXsaveOpt)
+                {
+                    CpuNative.XsaveOptWithXmm(area, savedXmm0To5);
+                }
+                else
+                {
+                    CpuNative.XsaveWithXmm(area, savedXmm0To5);
+                }
             }
             else
             {
-                CpuNative.XsaveWithXmm(area, savedXmm0To5);
+                CpuNative.FxsaveWithXmm(area, savedXmm0To5);
             }
-            thread->UserFsBase = CpuNative.ReadFsBase();
+            thread->UserFsBase = CpuIdFloor.HasFsgsbase
+                ? CpuNative.ReadFsBase()
+                : CpuNative.ReadMsr(CpuLocal.MsrFsBase);
             thread->UserGsBase = CpuNative.ReadMsr(CpuLocal.MsrKernelGsBase);
         }
 
         /// <summary>Restores extended x87, SSE, AVX, FS_BASE, and GS_BASE state from <paramref name="thread"/> prior to Ring-3 dispatch.</summary>
-        /// <param name="thread">Target thread whose XSAVE area and TLS bases are loaded into the processor.</param>
+        /// <param name="thread">Target thread whose XSAVE/FXSAVE area and TLS bases are loaded into the processor.</param>
         private static void RestoreThreadExtendedState(ThreadControlBlock* thread)
         {
-            CpuNative.WriteFsBase(thread->UserFsBase);
+            if (CpuIdFloor.HasFsgsbase)
+            {
+                CpuNative.WriteFsBase(thread->UserFsBase);
+            }
+            else
+            {
+                CpuNative.WriteMsr(CpuLocal.MsrFsBase, thread->UserFsBase);
+            }
             CpuNative.WriteMsr(CpuLocal.MsrKernelGsBase, thread->UserGsBase);
             void* area = (void*)PhysicalAllocator.PhysToVirt(thread->XsaveAreaPhys);
-            CpuNative.Xrstor(area);
+            if (CpuIdFloor.HasXsave)
+            {
+                CpuNative.Xrstor(area);
+            }
+            else
+            {
+                CpuNative.Fxrstor(area);
+            }
         }
 
         /// <summary>Dispatches <paramref name="thread"/> into Ring 3 on the current processor with atomic ActiveCpuMask admission and post-CR3 teardown.</summary>
@@ -723,7 +762,8 @@ namespace Basalt.Kernel.Tasks
         {
             executedGeneration = 0u;
             CpuLocalData* cpu = CpuLocal.Current();
-            ulong cpuBit = 1UL << (int)cpu->CpuId;
+            uint cpuId = cpu->CpuId;
+            int activeCpuWords = CpuMask.ActiveWordCount(KernelPlatform.GetOnlineCpuCount());
             TaskControlBlock* task;
             ulong taskCr3;
 
@@ -746,7 +786,7 @@ namespace Basalt.Kernel.Tasks
                 }
 
                 executedGeneration = thread->ObjectGeneration;
-                KernelPlatform.AtomicOrU64(&task->ActiveCpuMask, cpuBit);
+                CpuMask.AtomicSet(&task->ActiveCpuMask, cpuId);
                 task->State = TaskState.Running;
                 thread->State = ThreadState.Running;
                 taskCr3 = task->Pml4Physical;
@@ -763,14 +803,14 @@ namespace Basalt.Kernel.Tasks
             cpu->CurrentThread = 0;
             cpu->CurrentTask = 0;
             cpu->ActiveCr3 = PageTables.Pml4Physical;
-            KernelPlatform.AtomicAndU64(&task->ActiveCpuMask, ~cpuBit);
+            CpuMask.AtomicClear(&task->ActiveCpuMask, cpuId);
 
-            if (task->State == TaskState.Running && KernelPlatform.AtomicReadFencedU64(&task->ActiveCpuMask) == 0UL)
+            if (task->State == TaskState.Running && CpuMask.IsEmptyFenced(&task->ActiveCpuMask, activeCpuWords))
             {
                 fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
                 {
                     SpinLockToken tok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
-                    if (task->State == TaskState.Running && KernelPlatform.AtomicReadFencedU64(&task->ActiveCpuMask) == 0UL)
+                    if (task->State == TaskState.Running && CpuMask.IsEmptyFenced(&task->ActiveCpuMask, activeCpuWords))
                     {
                         task->State = TaskState.Ready;
                     }
@@ -829,6 +869,11 @@ namespace Basalt.Kernel.Tasks
                 return;
             }
 
+            if (frame->Vector == 6UL && !CpuIdFloor.HasFsgsbase && TryEmulateRing3FsGsBase(task, thread, frame))
+            {
+                return;
+            }
+
             SaveThreadExtendedState(thread, savedXmm0To5);
             TrapFrame localFrame = *frame;
             thread->Context = localFrame;
@@ -851,13 +896,171 @@ namespace Basalt.Kernel.Tasks
             cpu->ActiveCr3 = PageTables.Pml4Physical;
             cpu->CurrentThread = 0;
             cpu->CurrentTask = 0;
-            ulong cpuBit = 1UL << (int)cpu->CpuId;
-            KernelPlatform.AtomicAndU64(&task->ActiveCpuMask, ~cpuBit);
+            CpuMask.AtomicClear(&task->ActiveCpuMask, cpu->CpuId);
 
             TaskManager.StopOrFreezeTask(task, expectedTaskGen, freeze, &localFrame, faultingThreadId, in localFault);
 
             ThreadRunOutcome outcome = freeze ? ThreadRunOutcome.FrozenOnFault : ThreadRunOutcome.KilledOnFault;
             CpuNative.ReturnToCpuScheduler((int)outcome, PageTables.Pml4Physical);
+        }
+
+        /// <summary>Emulates unprivileged Ring-3 RDFSBASE, RDGSBASE, WRFSBASE, and WRGSBASE on x86-64-v1 processors lacking CR4.FSGSBASE.</summary>
+        /// <param name="task">Active user task owning the faulting instruction page.</param>
+        /// <param name="thread">Active user thread whose TLS base cache is updated on write.</param>
+        /// <param name="frame">Mutable Ring-3 <see cref="TrapFrame"/> updated in place on successful emulation.</param>
+        /// <returns>True when the faulting instruction was a valid FSGSBASE operation and <see cref="TrapFrame.Rip"/> was advanced.</returns>
+        private static bool TryEmulateRing3FsGsBase(TaskControlBlock* task, ThreadControlBlock* thread, TrapFrame* frame)
+        {
+            ulong rip = frame->Rip;
+            if (rip < PageTables.UserVirtMin || rip >= VmoStore.UserMapMax - 5UL)
+            {
+                return false;
+            }
+
+            byte* code = stackalloc byte[5];
+            bool fetched = false;
+            fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+            {
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                if (task->Pml4Physical != 0UL)
+                {
+                    fetched = true;
+                    for (uint i = 0; i < 5u; i++)
+                    {
+                        ulong addr = rip + i;
+                        if (!PageTables.TryLookupUserPte(task->Pml4Physical, addr, out ulong pte) ||
+                            (pte & PageTables.PteNx) != 0UL)
+                        {
+                            fetched = false;
+                            break;
+                        }
+                        ulong phys = (pte & PageTables.AddrMask) + (addr & (PageTables.Page4K - 1UL));
+                        code[i] = *(byte*)PhysicalAllocator.PhysToVirt(phys);
+                    }
+                }
+                IrqSpinLock.Release(vlk, vTok);
+            }
+            if (!fetched || code[0] != 0xF3)
+            {
+                return false;
+            }
+
+            int idx = 1;
+            bool rexW = false;
+            bool rexB = false;
+            if ((code[idx] & 0xF0) == 0x40)
+            {
+                rexW = (code[idx] & 0x08) != 0;
+                rexB = (code[idx] & 0x01) != 0;
+                idx++;
+            }
+            if (code[idx] != 0x0F || code[idx + 1] != 0xAE)
+            {
+                return false;
+            }
+            byte modrm = code[idx + 2];
+            if ((modrm & 0xC0) != 0xC0)
+            {
+                return false;
+            }
+            uint regOp = (uint)((modrm >> 3) & 7);
+            if (regOp > 3u)
+            {
+                return false;
+            }
+            int rm = (modrm & 7) | (rexB ? 8 : 0);
+            ulong instrLen = (ulong)(idx + 3);
+
+            if (regOp == 0u)
+            {
+                ulong val = CpuNative.ReadMsr(CpuLocal.MsrFsBase);
+                SetTrapFrameGpr(frame, rm, rexW ? val : (uint)val);
+                frame->Rip = rip + instrLen;
+                return true;
+            }
+            if (regOp == 1u)
+            {
+                ulong val = CpuNative.ReadMsr(CpuLocal.MsrKernelGsBase);
+                SetTrapFrameGpr(frame, rm, rexW ? val : (uint)val);
+                frame->Rip = rip + instrLen;
+                return true;
+            }
+
+            ulong writeVal = GetTrapFrameGpr(frame, rm);
+            if (!rexW)
+            {
+                writeVal = (uint)writeVal;
+            }
+            if (((long)(writeVal << 16) >> 16) != (long)writeVal)
+            {
+                return false;
+            }
+            if (regOp == 2u)
+            {
+                CpuNative.WriteMsr(CpuLocal.MsrFsBase, writeVal);
+                thread->UserFsBase = writeVal;
+            }
+            else
+            {
+                CpuNative.WriteMsr(CpuLocal.MsrKernelGsBase, writeVal);
+                thread->UserGsBase = writeVal;
+            }
+            frame->Rip = rip + instrLen;
+            return true;
+        }
+
+        /// <summary>Reads one architectural 64-bit general-purpose register slot (0..15) from <paramref name="frame"/>.</summary>
+        /// <param name="frame">Target Ring-3 interrupt frame.</param>
+        /// <param name="regIndex">Architectural x86_64 register encoding (0=RAX .. 15=R15).</param>
+        /// <returns>64-bit register value.</returns>
+        private static ulong GetTrapFrameGpr(TrapFrame* frame, int regIndex)
+        {
+            return regIndex switch
+            {
+                0 => frame->Rax,
+                1 => frame->Rcx,
+                2 => frame->Rdx,
+                3 => frame->Rbx,
+                4 => frame->Rsp,
+                5 => frame->Rbp,
+                6 => frame->Rsi,
+                7 => frame->Rdi,
+                8 => frame->R8,
+                9 => frame->R9,
+                10 => frame->R10,
+                11 => frame->R11,
+                12 => frame->R12,
+                13 => frame->R13,
+                14 => frame->R14,
+                _ => frame->R15
+            };
+        }
+
+        /// <summary>Writes one architectural 64-bit general-purpose register slot (0..15) in <paramref name="frame"/>.</summary>
+        /// <param name="frame">Target Ring-3 interrupt frame.</param>
+        /// <param name="regIndex">Architectural x86_64 register encoding (0=RAX .. 15=R15).</param>
+        /// <param name="value">64-bit value to store.</param>
+        private static void SetTrapFrameGpr(TrapFrame* frame, int regIndex, ulong value)
+        {
+            switch (regIndex)
+            {
+                case 0: frame->Rax = value; break;
+                case 1: frame->Rcx = value; break;
+                case 2: frame->Rdx = value; break;
+                case 3: frame->Rbx = value; break;
+                case 4: frame->Rsp = value; break;
+                case 5: frame->Rbp = value; break;
+                case 6: frame->Rsi = value; break;
+                case 7: frame->Rdi = value; break;
+                case 8: frame->R8 = value; break;
+                case 9: frame->R9 = value; break;
+                case 10: frame->R10 = value; break;
+                case 11: frame->R11 = value; break;
+                case 12: frame->R12 = value; break;
+                case 13: frame->R13 = value; break;
+                case 14: frame->R14 = value; break;
+                default: frame->R15 = value; break;
+            }
         }
 
         /// <summary>Validates and binds a per-thread Pico-process trap handler and VMO trap-frame address (Call 11).</summary>

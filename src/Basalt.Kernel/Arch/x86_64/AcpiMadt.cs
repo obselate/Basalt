@@ -36,25 +36,28 @@ namespace Basalt.Kernel.Arch.X86_64
         internal uint CreatorRevision;
     }
 
-    /// <summary>Fixed storage holding up to 64 discovered hardware Local APIC identifiers.</summary>
+    /// <summary>Fixed storage holding up to 1,024 discovered hardware Local APIC identifiers.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct CpuApicIdStorage
     {
         /// <summary>Hardware APIC IDs indexed by logical Basalt CPU ID (slot 0 is always the BSP).</summary>
-        internal fixed uint Ids[64];
+        internal fixed uint Ids[CpuMask.MaxCpus];
     }
 
-    /// <summary>Parses static ACPI 2.0+ XSDT, MADT (APIC), and FADT (FACP) tables without dynamic allocations or legacy fallbacks.</summary>
+    /// <summary>Parses static ACPI XSDT or 32-bit RSDT, MADT (APIC), and FADT (FACP) tables without dynamic allocations.</summary>
     internal static unsafe class AcpiMadt
     {
         /// <summary>Maximum number of logical processors captured from MADT.</summary>
-        internal const int MaxCpus = 64;
+        internal const int MaxCpus = CpuMask.MaxCpus;
 
-        /// <summary>ACPI 2.0+ RSDP 8-byte signature ("RSD PTR ").</summary>
+        /// <summary>ACPI RSDP 8-byte signature ("RSD PTR ").</summary>
         internal const ulong RsdpSignature = 0x2052545020445352UL;
 
         /// <summary>ACPI XSDT 4-byte signature ("XSDT").</summary>
         internal const uint XsdtSignature = 0x54445358u;
+
+        /// <summary>ACPI 1.0 RSDT 4-byte signature ("RSDT").</summary>
+        internal const uint RsdtSignature = 0x54445352u;
 
         /// <summary>ACPI MADT 4-byte signature ("APIC").</summary>
         internal const uint MadtSignature = 0x43495041u;
@@ -171,8 +174,57 @@ namespace Basalt.Kernel.Arch.X86_64
             }
         }
 
-        /// <summary>Parses ACPI 2.0+ RSDP, XSDT, MADT, and FADT tables from physical RAM via <see cref="KernelPlatform.PhysToVirt"/>.</summary>
-        /// <param name="rsdpPhys">Physical address of the verified ACPI 2.0+ RSDP.</param>
+        /// <summary>Resolves the ACPI root table (64-bit XSDT preferred, 32-bit RSDT fallback) from <paramref name="rsdpPhys"/>.</summary>
+        /// <param name="rsdpPhys">Physical address of the ACPI RSDP.</param>
+        /// <param name="entriesPtr">Receives pointer to the entry pointer array following the 36-byte SDT header.</param>
+        /// <param name="entryCount">Receives number of table pointers in the root SDT.</param>
+        /// <param name="is64Bit">True when <paramref name="entriesPtr"/> contains 64-bit XSDT pointers, or false for 32-bit RSDT pointers.</param>
+        /// <returns>True when RSDP and root SDT signatures and checksums are valid.</returns>
+        internal static bool TryResolveRootSdt(ulong rsdpPhys, out byte* entriesPtr, out uint entryCount, out bool is64Bit)
+        {
+            entriesPtr = null;
+            entryCount = 0u;
+            is64Bit = false;
+            if (rsdpPhys == 0UL)
+            {
+                return false;
+            }
+
+            AcpiRsdp20* rsdp = (AcpiRsdp20*)KernelPlatform.PhysToVirt(rsdpPhys);
+            if (rsdp->Signature != RsdpSignature || !VerifyChecksum((byte*)rsdp, 20u))
+            {
+                return false;
+            }
+
+            if (rsdp->Revision >= 2 && rsdp->Length >= 36u && rsdp->XsdtAddress != 0UL && VerifyChecksum((byte*)rsdp, rsdp->Length))
+            {
+                AcpiSdtHeader* xsdt = (AcpiSdtHeader*)KernelPlatform.PhysToVirt(rsdp->XsdtAddress);
+                if (xsdt->Signature == XsdtSignature && xsdt->Length >= 36u && VerifyChecksum((byte*)xsdt, xsdt->Length))
+                {
+                    entriesPtr = (byte*)xsdt + 36;
+                    entryCount = (xsdt->Length - 36u) >> 3;
+                    is64Bit = true;
+                    return true;
+                }
+            }
+
+            if (rsdp->RsdtAddress != 0u)
+            {
+                AcpiSdtHeader* rsdt = (AcpiSdtHeader*)KernelPlatform.PhysToVirt(rsdp->RsdtAddress);
+                if (rsdt->Signature == RsdtSignature && rsdt->Length >= 36u && VerifyChecksum((byte*)rsdt, rsdt->Length))
+                {
+                    entriesPtr = (byte*)rsdt + 36;
+                    entryCount = (rsdt->Length - 36u) >> 2;
+                    is64Bit = false;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>Parses ACPI RSDP, XSDT or RSDT, MADT, and FADT tables from physical RAM via <see cref="KernelPlatform.PhysToVirt"/>.</summary>
+        /// <param name="rsdpPhys">Physical address of the verified ACPI RSDP.</param>
         /// <param name="bspApicId">Bootstrap Processor hardware Local APIC ID.</param>
         /// <returns>True when a valid MADT with at least one enabled processor was parsed.</returns>
         internal static bool ParseFromRsdp(ulong rsdpPhys, uint bspApicId)
@@ -198,38 +250,15 @@ namespace Basalt.Kernel.Arch.X86_64
                 }
             }
 
-            if (rsdpPhys == 0)
+            if (!TryResolveRootSdt(rsdpPhys, out byte* entriesPtr, out uint entryCount, out bool is64Bit))
             {
                 return false;
             }
-
-            AcpiRsdp20* rsdp = (AcpiRsdp20*)KernelPlatform.PhysToVirt(rsdpPhys);
-            if (rsdp->Signature != RsdpSignature || rsdp->Revision < 2 || rsdp->Length < 36u || rsdp->XsdtAddress == 0)
-            {
-                return false;
-            }
-            if (!VerifyChecksum((byte*)rsdp, 20u) || !VerifyChecksum((byte*)rsdp, rsdp->Length))
-            {
-                return false;
-            }
-
-            AcpiSdtHeader* xsdt = (AcpiSdtHeader*)KernelPlatform.PhysToVirt(rsdp->XsdtAddress);
-            if (xsdt->Signature != XsdtSignature || xsdt->Length < 36u)
-            {
-                return false;
-            }
-            if (!VerifyChecksum((byte*)xsdt, xsdt->Length))
-            {
-                return false;
-            }
-
-            uint entryCount = (xsdt->Length - 36u) >> 3;
-            ulong* entries = (ulong*)((byte*)xsdt + 36);
 
             bool foundMadt = false;
             for (uint i = 0; i < entryCount; i++)
             {
-                ulong tablePhys = entries[i];
+                ulong tablePhys = is64Bit ? ((ulong*)entriesPtr)[i] : (ulong)((uint*)entriesPtr)[i];
                 if (tablePhys == 0)
                 {
                     continue;

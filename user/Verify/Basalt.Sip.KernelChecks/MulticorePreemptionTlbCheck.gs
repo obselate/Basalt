@@ -147,10 +147,10 @@ public shared class MulticorePreemptionTlbCheck {
         SipAbi.MemoryFence()
 
         let workerCount = if cpuCount >= 16UL {
-            if cpuCount + 4UL <= 64UL {
+            if cpuCount + 4UL <= 384UL {
                 cpuCount + 4UL
             } else {
-                64UL
+                384UL
             }
         } else {
             16UL
