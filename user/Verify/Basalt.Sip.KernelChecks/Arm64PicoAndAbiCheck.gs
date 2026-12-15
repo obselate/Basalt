@@ -123,7 +123,22 @@ public shared class Arm64PicoAndAbiCheck {
             out tableExclOff
         )
 
-        if !AbiLatencyCompatCheck.RunAbiBinaryCompatV1Gate(
+        var trackedVmo uint64 = 0UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoCreate(4096UL, out trackedVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            trackedVmo,
+            AbiFuzzChaosCheck.TrackedVmoBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            KernelTelemetryClient.FailAndHalt("abi_chaos", "arm64_abi_client", 0xDEAD6002UL)
+            return false
+        }
+
+        let compatOk = AbiLatencyCompatCheck.RunAbiBinaryCompatV1Gate(
             bootInfoVaddr,
             clientImgVmo,
             clientImgBytes,
@@ -131,7 +146,10 @@ public shared class Arm64PicoAndAbiCheck {
             bar0Size,
             msixVectors,
             seed
-        ) {
+        )
+        let _ = SipAbi.VmoUnmap(0UL, trackedVmo, AbiFuzzChaosCheck.TrackedVmoBase, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(trackedVmo, 1UL)
+        if !compatOk {
             return false
         }
 
