@@ -114,6 +114,9 @@ namespace Basalt.Kernel.Io
         /// <summary>Non-zero after a hardware IOMMU completion timeout permanently quarantined this device for the remainder of uptime.</summary>
         internal uint PermanentlyQuarantined;
 
+        /// <summary>Count of non-root SLPT intermediate and leaf table frames currently allocated for this device.</summary>
+        internal uint SlptFrameCount;
+
         /// <summary>4 KiB-aligned physical address of the device SLPT root table, or 0 when zero VMOs are bound.</summary>
         internal ulong SlptRootPhys;
 
@@ -1369,11 +1372,23 @@ namespace Basalt.Kernel.Io
             }
 
             uint unbindPages = match->PageCount;
+            ulong* unlinkedSlpt = stackalloc ulong[16];
+            uint unlinkedSlptCount = 0u;
             if (dev->SlptRootPhys != 0)
             {
                 for (uint p = 0; p < unbindPages; p++)
                 {
                     UnmapSlpt4K(dev->SlptRootPhys, iova + ((ulong)p * PageTables.Page4K));
+                }
+                if (dev->SlptFrameCount > 64u)
+                {
+                    unlinkedSlptCount = UnlinkEmptySlptLeafTablesInRange(
+                        dev->SlptRootPhys,
+                        iova,
+                        unbindPages,
+                        &dev->SlptFrameCount,
+                        unlinkedSlpt,
+                        16u);
                 }
             }
             match->Active = 0;
@@ -1387,6 +1402,10 @@ namespace Basalt.Kernel.Io
 
             if (!synced)
             {
+                for (uint f = 0; f < unlinkedSlptCount; f++)
+                {
+                    QuarantineFrameInternal(unlinkedSlpt[f], alreadyCountedInAllocated: true);
+                }
                 VmoStore.MarkUnconfirmedDmaLocked(vmoId);
                 SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: false, disableIntx: true);
                 SyncDeviceMsixStateLocked(dev, enable: false);
@@ -1394,10 +1413,15 @@ namespace Basalt.Kernel.Io
                 {
                     QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
                     dev->SlptRootPhys = 0;
+                    dev->SlptFrameCount = 0;
                 }
                 dev->Quarantined = 1u;
                 dev->PermanentlyQuarantined = 1u;
                 return KernelStatus.HardwareError;
+            }
+            for (uint f = 0; f < unlinkedSlptCount; f++)
+            {
+                FreeSlptFrame(unlinkedSlpt[f]);
             }
             return KernelStatus.Ok;
         }
@@ -1459,6 +1483,15 @@ namespace Basalt.Kernel.Io
             }
 
             ulong reqEnd = iova + vmo->ByteSize;
+            const ulong X86MsiWindowStart = 0xFEE0_0000UL;
+            const ulong X86MsiWindowEnd = 0xFEF0_0000UL;
+            const ulong AmdHtMsiWindowStart = 0x00FD_0000_0000UL;
+            const ulong AmdHtMsiWindowEnd = 0x0100_0000_0000UL;
+            if ((iova < X86MsiWindowEnd && reqEnd > X86MsiWindowStart) ||
+                (iova < AmdHtMsiWindowEnd && reqEnd > AmdHtMsiWindowStart))
+            {
+                return KernelStatus.InvalidArgument;
+            }
             if (dev->HasRmrr != 0 && AcpiIommu.DoesIovaOverlapRmrr(dev->Segment, dev->Bdf, iova, reqEnd))
             {
                 return KernelStatus.Busy;
@@ -1513,6 +1546,7 @@ namespace Basalt.Kernel.Io
                     return KernelStatus.OutOfMemory;
                 }
                 dev->SlptRootPhys = rootPhys;
+                dev->SlptFrameCount = 0u;
                 createdRoot = true;
             }
 
@@ -1520,7 +1554,7 @@ namespace Basalt.Kernel.Io
             {
                 ulong framePhys = VmoStore.GetBackingFramePhys(vmo, p);
                 ulong pageIova = iova + ((ulong)p * PageTables.Page4K);
-                if (!MapSlpt4K(dev->SlptRootPhys, pageIova, framePhys, rights))
+                if (!MapSlpt4K(dev->SlptRootPhys, pageIova, framePhys, rights, &dev->SlptFrameCount))
                 {
                     for (uint k = 0; k < p; k++)
                     {
@@ -1530,6 +1564,7 @@ namespace Basalt.Kernel.Io
                     {
                         DestroySlptTree(dev->SlptRootPhys, SlptLevels);
                         dev->SlptRootPhys = 0;
+                        dev->SlptFrameCount = 0u;
                     }
                     return KernelStatus.OutOfMemory;
                 }
@@ -1685,8 +1720,8 @@ namespace Basalt.Kernel.Io
                     continue;
                 }
                 bool mappedPage = useWriteCombining
-                    ? PageTables.MapUserWc4K(caller->Pml4Physical, targetVaddr + off, barPhys + off, writable: true, flushLocalTlb: false)
-                    : PageTables.MapUserMmio4K(caller->Pml4Physical, targetVaddr + off, barPhys + off, flushLocalTlb: false);
+                    ? PageTables.MapUserWc4K(caller->Pml4Physical, targetVaddr + off, barPhys + off, writable: true, flushLocalTlb: false, mutationEpoch: &caller->Pml4MutationEpoch, userTableFrameCount: &caller->UserTableFrameCount)
+                    : PageTables.MapUserMmio4K(caller->Pml4Physical, targetVaddr + off, barPhys + off, writable: true, flushLocalTlb: false, mutationEpoch: &caller->Pml4MutationEpoch, userTableFrameCount: &caller->UserTableFrameCount);
                 if (!mappedPage)
                 {
                     for (uint k = 0; k < p; k++)
@@ -1694,7 +1729,7 @@ namespace Basalt.Kernel.Io
                         ulong kOff = (ulong)k * PageTables.Page4K;
                         if (!PciConfig.DoesPageOverlapMsix(in *dev, barIndex, kOff))
                         {
-                            PageTables.UnmapUser4K(caller->Pml4Physical, targetVaddr + kOff);
+                            PageTables.UnmapUser4K(caller->Pml4Physical, targetVaddr + kOff, flushLocalTlb: true, mutationEpoch: &caller->Pml4MutationEpoch);
                         }
                     }
                     return KernelStatus.OutOfMemory;
@@ -2418,6 +2453,7 @@ namespace Basalt.Kernel.Io
                     QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
                 }
                 dev->SlptRootPhys = 0;
+                dev->SlptFrameCount = 0;
             }
 
             bool unmappedAnyBar = false;
@@ -2435,7 +2471,7 @@ namespace Basalt.Kernel.Io
                             ulong off = (ulong)p * PageTables.Page4K;
                             if (!PciConfig.DoesPageOverlapMsix(in *dev, (uint)b, off))
                             {
-                                PageTables.UnmapUser4K(owner->Pml4Physical, mappedVirt + off);
+                                PageTables.UnmapUser4K(owner->Pml4Physical, mappedVirt + off, flushLocalTlb: true, mutationEpoch: &owner->Pml4MutationEpoch);
                                 unmappedAnyBar = true;
                             }
                         }
@@ -2588,8 +2624,9 @@ namespace Basalt.Kernel.Io
         /// <param name="iova">4 KiB-aligned I/O virtual address.</param>
         /// <param name="framePhys">4 KiB-aligned physical backing frame address.</param>
         /// <param name="rights">Requested DMA read/write permissions.</param>
+        /// <param name="slptFrameCount">Optional per-device counter incremented when allocating intermediate SLPT frames.</param>
         /// <returns>True when the leaf entry was written successfully.</returns>
-        internal static bool MapSlpt4K(ulong rootPhys, ulong iova, ulong framePhys, DmaRights rights)
+        internal static bool MapSlpt4K(ulong rootPhys, ulong iova, ulong framePhys, DmaRights rights, uint* slptFrameCount = null)
         {
             ulong curTablePhys = rootPhys;
             for (int level = SlptLevels; level > 1; level--)
@@ -2604,6 +2641,10 @@ namespace Basalt.Kernel.Io
                     if (childPhys == 0)
                     {
                         return false;
+                    }
+                    if (slptFrameCount != null)
+                    {
+                        (*slptFrameCount)++;
                     }
                     table[idx] = FormatSlptDirEntry(childPhys, level - 1);
                     KernelPlatform.FlushCacheLineIfNeeded((ulong)(table + idx), IsPageWalkCoherent);
@@ -2620,6 +2661,81 @@ namespace Basalt.Kernel.Io
             leafTable[leafIdx] = FormatSlptLeafEntry(framePhys, rights);
             KernelPlatform.FlushCacheLineIfNeeded((ulong)(leafTable + leafIdx), IsPageWalkCoherent);
             return true;
+        }
+
+        /// <summary>Unlinks empty SLPT leaf page tables covering [<paramref name="startIova"/>, <paramref name="startIova"/> + <paramref name="pageCount"/> * 4 KiB) so the caller can flush IOTLB before freeing or quarantining them.</summary>
+        /// <param name="rootPhys">Physical address of the SLPT root table.</param>
+        /// <param name="startIova">4 KiB-aligned starting IOVA.</param>
+        /// <param name="pageCount">Number of 4 KiB pages unbound.</param>
+        /// <param name="slptFrameCount">Per-device counter of non-root SLPT frames.</param>
+        /// <param name="outFrames">Output buffer receiving unlinked 4 KiB leaf table physical addresses.</param>
+        /// <param name="maxFrames">Maximum number of frame addresses that fit in <paramref name="outFrames"/>.</param>
+        /// <returns>Count of unlinked SLPT leaf table frames written to <paramref name="outFrames"/>.</returns>
+        private static uint UnlinkEmptySlptLeafTablesInRange(
+            ulong rootPhys,
+            ulong startIova,
+            uint pageCount,
+            uint* slptFrameCount,
+            ulong* outFrames,
+            uint maxFrames)
+        {
+            if (rootPhys == 0 || pageCount == 0 || slptFrameCount == null || *slptFrameCount <= 64u || outFrames == null || maxFrames == 0u)
+            {
+                return 0u;
+            }
+            ulong endIova = startIova + ((ulong)pageCount * PageTables.Page4K);
+            ulong cur = startIova & ~(PageTables.Page2M - 1UL);
+            uint unlinked = 0u;
+            while (cur < endIova && unlinked < maxFrames && *slptFrameCount > 64u)
+            {
+                ulong curTablePhys = rootPhys;
+                bool foundParent = true;
+                for (int level = SlptLevels; level > 2; level--)
+                {
+                    int shift = 12 + ((level - 1) * 9);
+                    int idx = (int)((cur >> shift) & 0x1FFUL);
+                    ulong* table = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
+                    ulong entry = table[idx];
+                    if (!IsSlptEntryPresent(entry))
+                    {
+                        foundParent = false;
+                        break;
+                    }
+                    curTablePhys = entry & PageTables.AddrMask;
+                }
+                if (foundParent)
+                {
+                    int pdIdx = (int)((cur >> 21) & 0x1FFUL);
+                    ulong* pdTable = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
+                    ulong pdEntry = pdTable[pdIdx];
+                    if (IsSlptEntryPresent(pdEntry))
+                    {
+                        ulong leafPhys = pdEntry & PageTables.AddrMask;
+                        ulong* leafTable = (ulong*)KernelPlatform.PhysToVirt(leafPhys);
+                        bool empty = true;
+                        for (int e = 0; e < 512; e++)
+                        {
+                            if (IsSlptEntryPresent(leafTable[e]))
+                            {
+                                empty = false;
+                                break;
+                            }
+                        }
+                        if (empty)
+                        {
+                            pdTable[pdIdx] = 0UL;
+                            KernelPlatform.FlushCacheLineIfNeeded((ulong)(pdTable + pdIdx), IsPageWalkCoherent);
+                            outFrames[unlinked++] = leafPhys;
+                            if (*slptFrameCount > 0u)
+                            {
+                                (*slptFrameCount)--;
+                            }
+                        }
+                    }
+                }
+                cur += PageTables.Page2M;
+            }
+            return unlinked;
         }
 
         /// <summary>Clears one 4 KiB leaf entry at <paramref name="iova"/> inside a device Second-Level Page Table.</summary>

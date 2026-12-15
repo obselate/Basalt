@@ -79,6 +79,15 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Physical address of the task private PML4 table.</summary>
         internal ulong Pml4Physical;
 
+        /// <summary>Per-task monotonically incremented epoch bumped strictly under VmoLock whenever this task's PML4 changes.</summary>
+        internal ulong Pml4MutationEpoch;
+
+        /// <summary>Count of allocated intermediate user page-table frames (PDPT, PD, PT) in this task's PML4.</summary>
+        internal uint UserTableFrameCount;
+
+        /// <summary>One-based identifier of the parent task holding the linear Manage capability for this task, or 0 for root tasks.</summary>
+        internal uint ParentTaskId;
+
         /// <summary>Physical address of the sealed Ring-3 syscall trampoline page.</summary>
         internal ulong TrampolinePhys;
 
@@ -124,7 +133,7 @@ namespace Basalt.Kernel.Tasks
     internal unsafe struct TaskTableStorage
     {
         /// <summary>Raw byte backing store sized for 64 task control blocks.</summary>
-        internal fixed byte Bytes[64 * 4480];
+        internal fixed byte Bytes[64 * 4608];
     }
 
     /// <summary>Tracks ownership, completion, and hardware teardown status for one consumed task management close across task generations.</summary>
@@ -156,12 +165,12 @@ namespace Basalt.Kernel.Tasks
         internal byte Reserved;
     }
 
-    /// <summary>Static storage buffer holding up to 256 active <see cref="CloseRegistration"/> records.</summary>
+    /// <summary>Static storage buffer holding up to 512 active <see cref="CloseRegistration"/> records.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct CloseRegistrationStorage
     {
-        /// <summary>Raw byte backing store sized for 256 close registration entries.</summary>
-        internal fixed byte Bytes[256 * 20];
+        /// <summary>Raw byte backing store sized for 512 close registration entries.</summary>
+        internal fixed byte Bytes[512 * 20];
     }
 
     /// <summary>Manages isolated Ring-3 task address spaces, capability handle tables, and two-phase deadlock-free teardown.</summary>
@@ -171,7 +180,10 @@ namespace Basalt.Kernel.Tasks
         internal const int MaxTasks = 64;
 
         /// <summary>Maximum number of concurrent task close registrations supported in the static kernel table.</summary>
-        internal const int MaxCloseRegistrations = 256;
+        internal const int MaxCloseRegistrations = 512;
+
+        /// <summary>Maximum number of child task close registrations queued in a single stack worklist.</summary>
+        internal const int MaxWorklistRegs = 128;
 
         /// <summary>Maximum number of capability handle slots per task.</summary>
         internal const int MaxHandlesPerTask = 256;
@@ -253,6 +265,7 @@ namespace Basalt.Kernel.Tasks
                     {
                         TaskControlBlock* t = GetTaskSlot(i);
                         t->ObjectGeneration = 1u;
+                        t->Pml4MutationEpoch = 1UL;
                         CapabilityTableOps.ResetSlots((CapabilitySlot*)t->HandleSlots, MaxHandlesPerTask);
                     }
                 }
@@ -419,7 +432,8 @@ namespace Basalt.Kernel.Tasks
                 trampDst[i] = trampSrcPtr[i];
             }
 
-            bool mapped = PageTables.MapUser4K(pml4, TrampolineVirtAddr, trampPhys, writable: false, executable: true);
+            uint userTableFrames = 0u;
+            bool mapped = PageTables.MapUser4K(pml4, TrampolineVirtAddr, trampPhys, writable: false, executable: true, flushLocalTlb: true, mutationEpoch: null, userTableFrameCount: &userTableFrames);
             if (mapped && payloadLength > 0)
             {
                 byte* codeDst = (byte*)PhysicalAllocator.PhysToVirt(codePhys);
@@ -428,7 +442,7 @@ namespace Basalt.Kernel.Tasks
                 {
                     codeDst[i] = codeSrc[i];
                 }
-                mapped = PageTables.MapUser4K(pml4, UserCodeVirtAddr, codePhys, writable: false, executable: true);
+                mapped = PageTables.MapUser4K(pml4, UserCodeVirtAddr, codePhys, writable: false, executable: true, flushLocalTlb: true, mutationEpoch: null, userTableFrameCount: &userTableFrames);
             }
 
             if (!mapped)
@@ -445,6 +459,11 @@ namespace Basalt.Kernel.Tasks
             {
                 nextGen = 1u;
             }
+            ulong nextEpoch = task->Pml4MutationEpoch + 1UL;
+            if (nextEpoch == 0UL)
+            {
+                nextEpoch = 1UL;
+            }
             task->TaskId = (uint)(slot + 1);
             task->State = TaskState.Ready;
             task->Flags = flags;
@@ -459,6 +478,9 @@ namespace Basalt.Kernel.Tasks
             task->FaultCorrelationId = task->TaskId;
             task->ActiveCpuMask = 0;
             task->Pml4Physical = pml4;
+            task->Pml4MutationEpoch = nextEpoch;
+            task->UserTableFrameCount = userTableFrames;
+            task->ParentTaskId = 0u;
             task->TrampolinePhys = trampPhys;
             task->CodePhys = codePhys;
             task->FrozenInspectorToken = 0;
@@ -755,11 +777,38 @@ namespace Basalt.Kernel.Tasks
             return false;
         }
 
+        /// <summary>Reports whether <paramref name="candidateAncestorId"/> equals <paramref name="taskId"/> or lies on its parent-ownership ancestor chain while holding <see cref="TaskLock"/>.</summary>
+        /// <param name="candidateAncestorId">One-based task identifier being checked as a potential cycle ancestor.</param>
+        /// <param name="taskId">One-based receiving task identifier.</param>
+        /// <returns>True when transferring management of <paramref name="candidateAncestorId"/> to <paramref name="taskId"/> would create an ownership cycle.</returns>
+        internal static bool IsAncestorOrSelfLocked(uint candidateAncestorId, uint taskId)
+        {
+            if (candidateAncestorId == 0u || taskId == 0u)
+            {
+                return false;
+            }
+            uint cursor = taskId;
+            for (int depth = 0; depth < MaxTasks && cursor != 0u; depth++)
+            {
+                if (cursor == candidateAncestorId)
+                {
+                    return true;
+                }
+                TaskControlBlock* cur = GetTaskById(cursor);
+                if (cur == null || cur->State == TaskState.Free)
+                {
+                    return false;
+                }
+                cursor = cur->ParentTaskId;
+            }
+            return false;
+        }
+
         /// <summary>Allocates a close registration entry pinned to <paramref name="targetTaskId"/> and <paramref name="targetGeneration"/> while holding <see cref="TaskLock"/>.</summary>
         /// <param name="targetTaskId">One-based target task identifier.</param>
         /// <param name="targetGeneration">Expected target task object generation.</param>
         /// <param name="ownerTask">Optional closing supervisor task owning this registration until completion.</param>
-        /// <returns>Zero-based registration index.</returns>
+        /// <returns>Zero-based registration index, or -1 if the registration table is full.</returns>
         [MethodImpl(MethodImplOptions.NoInlining)]
         private static int AllocateCloseRegistrationLocked(uint targetTaskId, uint targetGeneration, TaskControlBlock* ownerTask)
         {
@@ -780,7 +829,6 @@ namespace Basalt.Kernel.Tasks
                     return r;
                 }
             }
-            KernelPlatform.Panic("CloseRegistration table exhausted");
             return -1;
         }
 
@@ -1205,7 +1253,7 @@ namespace Basalt.Kernel.Tasks
             bool allSynced = true;
             bool publishFault = false;
 
-            uint* childRegIndices = stackalloc uint[MaxCloseRegistrations];
+            uint* childRegIndices = stackalloc uint[MaxWorklistRegs];
             int childRegCount = 0;
 
             fixed (TicketSpinLock* tlk = &TaskLock)
@@ -1822,7 +1870,7 @@ namespace Basalt.Kernel.Tasks
                                     break;
                                 }
                             }
-                            if (!alreadyQueued && childRegCount < MaxCloseRegistrations)
+                            if (!alreadyQueued && childRegCount < MaxWorklistRegs)
                             {
                                 childRegIndices[childRegCount++] = (uint)r;
                             }
@@ -1857,7 +1905,7 @@ namespace Basalt.Kernel.Tasks
                     {
                         if (slots[s].Kind != ObjectKind.None)
                         {
-                            if (!InvalidateHandleSlotLocked(task, s, closerTask, childRegIndices, ref childRegCount, MaxCloseRegistrations))
+                            if (!InvalidateHandleSlotLocked(task, s, closerTask, childRegIndices, ref childRegCount, MaxWorklistRegs))
                             {
                                 allSynced = false;
                             }
@@ -1865,6 +1913,8 @@ namespace Basalt.Kernel.Tasks
                     }
                 }
 
+                ulong nextEpoch = task->Pml4MutationEpoch + 1UL;
+                task->Pml4MutationEpoch = nextEpoch == 0UL ? 1UL : nextEpoch;
                 IrqSpinLock.Release(vlk, vTok);
             }
 
@@ -1906,6 +1956,8 @@ namespace Basalt.Kernel.Tasks
             task->LiveHandleCount = 0;
             task->OwnedVmoCount = 0;
             task->VmoRefCount = 0;
+            task->UserTableFrameCount = 0;
+            task->ParentTaskId = 0;
             task->TrampolineOnlyPt = 0;
             return allSynced;
         }

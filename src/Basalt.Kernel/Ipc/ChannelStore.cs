@@ -979,6 +979,13 @@ namespace Basalt.Kernel.Ipc
                     return KernelStatus.InvalidHandle;
                 }
             }
+            else if (movedKind == ObjectKind.Task && (movedRights & RightsMask.Manage) != 0)
+            {
+                if (TaskManager.IsAncestorOrSelfLocked(movedObjId, receiverTask->TaskId))
+                {
+                    return KernelStatus.InvalidArgument;
+                }
+            }
 
             if (!TaskManager.TryInsertHandleWithTargetGenLocked(
                 receiverTask,
@@ -1028,6 +1035,14 @@ namespace Basalt.Kernel.Ipc
                 IommuDomainStore.OnHandleTransferredLocked(ObjectKind.IrqEvent, movedObjId, receiverTask->TaskId, receiverSlotIndex, 0);
                 CancelTaskObjectWaitsLocked(caller->TaskId, ObjectKind.IrqEvent, movedObjId);
             }
+            else if (movedKind == ObjectKind.Task && (movedRights & RightsMask.Manage) != 0)
+            {
+                TaskControlBlock* movedTask = TaskManager.GetTaskById(movedObjId);
+                if (movedTask != null && movedTask->ObjectGeneration == movedTargetGen)
+                {
+                    movedTask->ParentTaskId = receiverTask->TaskId;
+                }
+            }
 
             peer->TransferHandles[peer->TransferTail] = receiverHandle;
             peer->TransferTail = (peer->TransferTail + 1u) & (MaxTransferInbox - 1u);
@@ -1037,6 +1052,84 @@ namespace Basalt.Kernel.Ipc
 
             WakeSatisfiedWaitersLocked(nowTsc);
             return KernelStatus.Ok;
+        }
+
+        /// <summary>Checks whether a single-channel blocking wait is already satisfied under TaskLock so the caller can skip saving extended register state.</summary>
+        /// <param name="caller">Calling Ring-3 task.</param>
+        /// <param name="waitVmoHandle">Wait array VMO handle (must be 0 for inline single-channel fast check).</param>
+        /// <param name="inlineHandle">Inline channel endpoint handle.</param>
+        /// <param name="count">Handle count (must be 1 for fast check).</param>
+        /// <param name="mode">Wait mode (must be <see cref="WaitMode.WaitAny"/>).</param>
+        /// <param name="immediateStatus">Receives the immediate <see cref="KernelStatus"/> when returning true.</param>
+        /// <returns>True when the wait completed immediately without blocking, or false when the caller must save state and call <see cref="BeginWait"/>.</returns>
+        internal static bool TrySatisfySingleWaitImmediate(
+            TaskControlBlock* caller,
+            ulong waitVmoHandle,
+            ulong inlineHandle,
+            uint count,
+            WaitMode mode,
+            out KernelStatus immediateStatus)
+        {
+            immediateStatus = KernelStatus.Ok;
+            if (caller == null ||
+                waitVmoHandle != 0UL ||
+                count != 1u ||
+                mode != WaitMode.WaitAny ||
+                HandleCodec.GetKind(inlineHandle) != ObjectKind.Channel)
+            {
+                return false;
+            }
+            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            {
+                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                if (!TaskManager.IsTaskAliveLocked(caller))
+                {
+                    immediateStatus = KernelStatus.InvalidHandle;
+                    IrqSpinLock.Release(tlk, tTok);
+                    return true;
+                }
+                if (!TaskManager.TryResolveHandleLocked(caller, inlineHandle, ObjectKind.Channel, out CapabilitySlot* fastSlot))
+                {
+                    immediateStatus = KernelStatus.InvalidHandle;
+                    IrqSpinLock.Release(tlk, tTok);
+                    return true;
+                }
+                if ((fastSlot->Rights & RightsMask.Read) == 0)
+                {
+                    immediateStatus = KernelStatus.AccessDenied;
+                    IrqSpinLock.Release(tlk, tTok);
+                    return true;
+                }
+                uint fastEpId = fastSlot->ObjectId;
+                if (fastEpId == 0 || fastEpId > MaxEndpoints)
+                {
+                    immediateStatus = KernelStatus.InvalidHandle;
+                    IrqSpinLock.Release(tlk, tTok);
+                    return true;
+                }
+                ChannelEndpoint* fastEp = GetEndpointPtr(fastEpId);
+                if (fastEp->Active == 0)
+                {
+                    immediateStatus = KernelStatus.InvalidHandle;
+                    IrqSpinLock.Release(tlk, tTok);
+                    return true;
+                }
+                if (fastEp->SignalPending != 0 || fastEp->TransferCount > 0)
+                {
+                    fastEp->SignalPending = 0;
+                    immediateStatus = KernelStatus.Ok;
+                    IrqSpinLock.Release(tlk, tTok);
+                    return true;
+                }
+                if (GetEndpointPtr(GetPeerEndpointId(fastEpId))->Active == 0)
+                {
+                    immediateStatus = KernelStatus.PeerClosed;
+                    IrqSpinLock.Release(tlk, tTok);
+                    return true;
+                }
+                IrqSpinLock.Release(tlk, tTok);
+                return false;
+            }
         }
 
         /// <summary>Evaluates WaitSetWait immediately or registers <paramref name="callerThreadId"/> as blocked (Call 9).</summary>
@@ -2048,8 +2141,7 @@ namespace Basalt.Kernel.Ipc
                         TaskManager.ClearSlotForLinearMoveLocked(holder, qSlotIdx);
                         if (orphanRegIndices != null &&
                             (childRights & RightsMask.Manage) != 0 &&
-                            childId != 0 &&
-                            childId != holder->TaskId)
+                            childId != 0)
                         {
                             TaskManager.QueueManagedTaskCloseLocked(
                                 childId,

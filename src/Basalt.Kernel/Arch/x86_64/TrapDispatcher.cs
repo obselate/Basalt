@@ -29,6 +29,9 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Total count of spurious or unclassified external interrupt vectors (&gt;= 32) safely ignored.</summary>
         internal static ulong ExternalInterruptCount;
 
+        /// <summary>Total count of hardware Non-Maskable Interrupts (vector 2) safely acknowledged via IRETQ.</summary>
+        internal static ulong NmiCount;
+
         /// <summary>Arms a one-shot Ring-0 self-test fault trap that redirects execution to <paramref name="resumeRip"/>.</summary>
         /// <param name="expectedVector">Expected x86_64 exception vector number.</param>
         /// <param name="resumeRip">Instruction pointer to resume at after capturing fault telemetry.</param>
@@ -114,6 +117,12 @@ namespace Basalt.Kernel.Arch.X86_64
                 {
                     ThreadManager.PreemptFromInterrupt(frame, savedXmm0To5);
                 }
+                return;
+            }
+
+            if (frame->Vector == 2UL)
+            {
+                NmiCount++;
                 return;
             }
 

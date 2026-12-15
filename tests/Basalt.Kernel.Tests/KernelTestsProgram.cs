@@ -1576,13 +1576,13 @@ namespace Basalt.Kernel.Tests
             ulong cachedEpoch = 0;
             ulong cachedFramePhys = 0;
             ulong cachedStackPage = 0;
-            Assert(PicoTrap.TryReflectSyscallCached(TaskFlags.PicoProcess, pico->Pml4Physical, PicoHandlerVirt, PicoFrameVirt, &sf, ref cachedEpoch, ref cachedFramePhys, ref cachedStackPage) == KernelStatus.Ok, "Initial cached Pico reflection failed");
+            Assert(PicoTrap.TryReflectSyscallCached(TaskFlags.PicoProcess, pico->Pml4Physical, pico->Pml4MutationEpoch, PicoHandlerVirt, PicoFrameVirt, &sf, ref cachedEpoch, ref cachedFramePhys, ref cachedStackPage) == KernelStatus.Ok, "Initial cached Pico reflection failed");
             Assert(cachedEpoch != 0UL && cachedFramePhys != 0UL && cachedStackPage == (PicoStackVirt >> 12), "Pico reflection did not populate cache fields");
 
             Assert(VmoStore.Revoke(pico, picoRootFrame) == KernelStatus.Ok, "Revoking picoRootFrame failed");
             sf.UserRip = PicoHandlerVirt + 0x100UL;
             sf.UserRsp = PicoStackVirt + 0xF00UL;
-            Assert(PicoTrap.TryReflectSyscallCached(TaskFlags.PicoProcess, pico->Pml4Physical, PicoHandlerVirt, PicoFrameVirt, &sf, ref cachedEpoch, ref cachedFramePhys, ref cachedStackPage) == KernelStatus.Revoked, "Revoked trap frame must invalidate Pico PTE cache");
+            Assert(PicoTrap.TryReflectSyscallCached(TaskFlags.PicoProcess, pico->Pml4Physical, pico->Pml4MutationEpoch, PicoHandlerVirt, PicoFrameVirt, &sf, ref cachedEpoch, ref cachedFramePhys, ref cachedStackPage) == KernelStatus.Revoked, "Revoked trap frame must invalidate Pico PTE cache");
             Assert(sf.ReturnStatus == (long)KernelStatus.Revoked, "Revoked cached Pico reflection must return KernelStatus.Revoked");
 
             TaskManager.DestroyHostTask(pico);
@@ -1976,7 +1976,7 @@ namespace Basalt.Kernel.Tests
             Assert(TicklessPolicy.MaxCpus == 64, "TicklessPolicy.MaxCpus must be 64");
             Assert(TicklessPolicy.QueueCapacity == 512, "TicklessPolicy.QueueCapacity must be 512");
             Assert(TaskManager.MaxTasks == 64, "TaskManager.MaxTasks must be 64");
-            Assert(TaskManager.MaxCloseRegistrations == 256, "TaskManager.MaxCloseRegistrations must be 256");
+            Assert(TaskManager.MaxCloseRegistrations == 512, "TaskManager.MaxCloseRegistrations must be 512");
             Assert(VmoStore.MaxVmos == 2048, "VmoStore.MaxVmos must be 2048");
             Assert(ChannelStore.MaxChannels == 256, "ChannelStore.MaxChannels must be 256");
             Assert(ChannelStore.MaxEndpoints == 512, "ChannelStore.MaxEndpoints must be 512");

@@ -36,6 +36,7 @@ namespace Basalt.Kernel.Sched
         internal static void Initialize()
         {
             TicklessPolicy.Reset();
+            TicklessPolicy.SetActiveCpuCount(CpuLocal.OnlineCpuCount > 0u ? CpuLocal.OnlineCpuCount : 1u);
             VerifyPreemption1kHz = false;
             BspParticipatesInScheduling = true;
             fixed (uint* d = &DrainStop)
@@ -99,6 +100,10 @@ namespace Basalt.Kernel.Sched
                 return false;
             }
             CpuLocalData* cpu = CpuLocal.Current();
+            if (cpu->CpuId == 0u && RootBootHandoff.HasPendingSystemCommand())
+            {
+                return true;
+            }
             TaskControlBlock* task = (TaskControlBlock*)cpu->CurrentTask;
             if (task != null &&
                 (task->State == TaskState.Killed || task->State == TaskState.Stopping || task->State == TaskState.Frozen))

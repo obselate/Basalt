@@ -380,6 +380,15 @@ namespace Basalt.Kernel.Tasks
             return outResults[0] == 1UL && serviceResidencyOk;
         }
 
+        /// <summary>Reports whether the persistent root supervisor has posted a pending Ring-0 system command awaiting BSP processing.</summary>
+        /// <returns>True when a non-zero system command opcode is queued for the BSP.</returns>
+        internal static bool HasPendingSystemCommand()
+        {
+            return _persistentSupTask != null &&
+                   _persistentResultPtr != null &&
+                   CpuNative.VolatileReadU64(_persistentResultPtr + 48) != 0UL;
+        }
+
         /// <summary>Wakes the BSP when the persistent root supervisor has queued a Ring-0 system audit, reboot, or halt command.</summary>
         /// <param name="caller">Task entering a blocking WaitSetWait call.</param>
         internal static void NotifyBspIfSystemCommandPending(TaskControlBlock* caller)

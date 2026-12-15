@@ -813,6 +813,19 @@ namespace Basalt.Kernel.Memory
             {
                 return KernelStatus.InvalidHandle;
             }
+            if ((vmoSlot->Rights & RightsMask.Write) == 0)
+            {
+                return KernelStatus.AccessDenied;
+            }
+            VmoObject* vmo = GetVmoPtr(vmoSlot->ObjectId);
+            if (vmo->Active == 0)
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            if (vmo->Revoked != 0 && vmoSlot->IsDerivedGrant != 0)
+            {
+                return KernelStatus.Revoked;
+            }
             return CopyBytesByIdLocked(vmoSlot->ObjectId, vmoOffset, src, length, writeToVmo: true);
         }
 
@@ -853,6 +866,19 @@ namespace Basalt.Kernel.Memory
             if (!TaskManager.TryResolveHandleLocked(caller, vmoHandle, ObjectKind.Vmo, out CapabilitySlot* vmoSlot))
             {
                 return KernelStatus.InvalidHandle;
+            }
+            if ((vmoSlot->Rights & RightsMask.Read) == 0)
+            {
+                return KernelStatus.AccessDenied;
+            }
+            VmoObject* vmo = GetVmoPtr(vmoSlot->ObjectId);
+            if (vmo->Active == 0)
+            {
+                return KernelStatus.InvalidHandle;
+            }
+            if (vmo->Revoked != 0 && vmoSlot->IsDerivedGrant != 0)
+            {
+                return KernelStatus.Revoked;
             }
             return CopyBytesByIdLocked(vmoSlot->ObjectId, vmoOffset, dst, length, writeToVmo: false);
         }
@@ -1160,7 +1186,7 @@ namespace Basalt.Kernel.Memory
             }
             if (prot != MapProt.None)
             {
-                if (wantRead && (vmoSlot->Rights & RightsMask.Read) == 0)
+                if ((vmoSlot->Rights & RightsMask.Read) == 0)
                 {
                     return KernelStatus.AccessDenied;
                 }
@@ -1283,7 +1309,11 @@ namespace Basalt.Kernel.Memory
 
             for (uint p = 0; p < pageCount; p++)
             {
-                PageTables.UnmapUser4K(targetTask->Pml4Physical, vaddrHint + ((ulong)p * Page4K), flushLocalTlb: false);
+                PageTables.UnmapUser4K(
+                    targetTask->Pml4Physical,
+                    vaddrHint + ((ulong)p * Page4K),
+                    flushLocalTlb: false,
+                    mutationEpoch: &targetTask->Pml4MutationEpoch);
             }
 
             ushort remainingMaps = totalMaps;
@@ -1346,10 +1376,25 @@ namespace Basalt.Kernel.Memory
                 }
             }
 
+            ulong* unlinkedTables = stackalloc ulong[32];
+            uint unlinkedCount = targetTask->UserTableFrameCount > PageTables.UserTablePruneThreshold
+                ? PageTables.UnlinkEmptyUserTablesInRange(
+                    targetTask->Pml4Physical,
+                    vaddrHint,
+                    pageCount,
+                    &targetTask->UserTableFrameCount,
+                    unlinkedTables,
+                    32u)
+                : 0u;
+
             ulong shootdownMask = KernelPlatform.AtomicReadFencedU64(&targetTask->ActiveCpuMask);
             if (shootdownMask != 0)
             {
-                KernelPlatform.ShootdownTlb(shootdownMask, vaddrHint, fullFlush: pageCount > 1u);
+                KernelPlatform.ShootdownTlb(shootdownMask, vaddrHint, fullFlush: pageCount > 1u || unlinkedCount > 0u);
+            }
+            for (uint f = 0; f < unlinkedCount; f++)
+            {
+                PhysicalAllocator.FreeFrame4K(unlinkedTables[f]);
             }
 
             outUnmappedVaddr = vaddrHint;
@@ -1503,9 +1548,9 @@ namespace Basalt.Kernel.Memory
                 ulong phys = GetBackingFramePhys(vmo, startPage + p);
                 bool mapped = vmo->MmioPhysBase != 0UL
                     ? (vmo->IsWriteCombining != 0
-                        ? PageTables.MapUserWc4K(targetTask->Pml4Physical, vaddr, phys, wantWrite, flushLocalTlb: false)
-                        : PageTables.MapUserMmio4K(targetTask->Pml4Physical, vaddr, phys, flushLocalTlb: false))
-                    : PageTables.MapUser4K(targetTask->Pml4Physical, vaddr, phys, wantWrite, wantExec, flushLocalTlb: false);
+                        ? PageTables.MapUserWc4K(targetTask->Pml4Physical, vaddr, phys, wantWrite, flushLocalTlb: false, mutationEpoch: &targetTask->Pml4MutationEpoch, userTableFrameCount: &targetTask->UserTableFrameCount)
+                        : PageTables.MapUserMmio4K(targetTask->Pml4Physical, vaddr, phys, wantWrite, flushLocalTlb: false, mutationEpoch: &targetTask->Pml4MutationEpoch, userTableFrameCount: &targetTask->UserTableFrameCount))
+                    : PageTables.MapUser4K(targetTask->Pml4Physical, vaddr, phys, wantWrite, wantExec, flushLocalTlb: false, mutationEpoch: &targetTask->Pml4MutationEpoch, userTableFrameCount: &targetTask->UserTableFrameCount);
                 if (!mapped)
                 {
                     return KernelStatus.OutOfMemory;
@@ -1649,14 +1694,18 @@ namespace Basalt.Kernel.Memory
                 ulong phys = GetBackingFramePhys(vmo, startPage + p);
                 bool mapped = vmo->MmioPhysBase != 0UL
                     ? (vmo->IsWriteCombining != 0
-                        ? PageTables.MapUserWc4K(targetTask->Pml4Physical, vaddr, phys, wantWrite, flushLocalTlb: false)
-                        : PageTables.MapUserMmio4K(targetTask->Pml4Physical, vaddr, phys, flushLocalTlb: false))
-                    : PageTables.MapUser4K(targetTask->Pml4Physical, vaddr, phys, wantWrite, wantExec, flushLocalTlb: false);
+                        ? PageTables.MapUserWc4K(targetTask->Pml4Physical, vaddr, phys, wantWrite, flushLocalTlb: false, mutationEpoch: &targetTask->Pml4MutationEpoch, userTableFrameCount: &targetTask->UserTableFrameCount)
+                        : PageTables.MapUserMmio4K(targetTask->Pml4Physical, vaddr, phys, wantWrite, flushLocalTlb: false, mutationEpoch: &targetTask->Pml4MutationEpoch, userTableFrameCount: &targetTask->UserTableFrameCount))
+                    : PageTables.MapUser4K(targetTask->Pml4Physical, vaddr, phys, wantWrite, wantExec, flushLocalTlb: false, mutationEpoch: &targetTask->Pml4MutationEpoch, userTableFrameCount: &targetTask->UserTableFrameCount);
                 if (!mapped)
                 {
                     for (uint k = 0; k < p; k++)
                     {
-                        PageTables.UnmapUser4K(targetTask->Pml4Physical, vaddrHint + ((ulong)k * Page4K), flushLocalTlb: false);
+                        PageTables.UnmapUser4K(
+                            targetTask->Pml4Physical,
+                            vaddrHint + ((ulong)k * Page4K),
+                            flushLocalTlb: false,
+                            mutationEpoch: &targetTask->Pml4MutationEpoch);
                     }
                     return KernelStatus.OutOfMemory;
                 }
@@ -1847,7 +1896,7 @@ namespace Basalt.Kernel.Memory
                         continue;
                     }
                     seenMaps++;
-                    if (mappings[i].IsDerivedGrant == 0)
+                    if (mappings[i].IsDerivedGrant == 0 && mappings[i].TaskId == caller->TaskId)
                     {
                         continue;
                     }
@@ -1856,7 +1905,11 @@ namespace Basalt.Kernel.Memory
                     {
                         for (uint p = 0; p < mappings[i].PageCount; p++)
                         {
-                            PageTables.UnmapUser4K(targetTask->Pml4Physical, mappings[i].UserVirt + ((ulong)p * Page4K), flushLocalTlb: false);
+                            PageTables.UnmapUser4K(
+                                targetTask->Pml4Physical,
+                                mappings[i].UserVirt + ((ulong)p * Page4K),
+                                flushLocalTlb: false,
+                                mutationEpoch: &targetTask->Pml4MutationEpoch);
                         }
                         shootdownMask |= KernelPlatform.AtomicReadFencedU64(&targetTask->ActiveCpuMask);
                         if (targetTask->VmoRefCount > 0)
@@ -2009,7 +2062,11 @@ namespace Basalt.Kernel.Memory
                     {
                         for (uint p = 0; p < mappings[i].PageCount; p++)
                         {
-                            PageTables.UnmapUser4K(targetTask->Pml4Physical, mappings[i].UserVirt + ((ulong)p * Page4K), flushLocalTlb: false);
+                            PageTables.UnmapUser4K(
+                                targetTask->Pml4Physical,
+                                mappings[i].UserVirt + ((ulong)p * Page4K),
+                                flushLocalTlb: false,
+                                mutationEpoch: &targetTask->Pml4MutationEpoch);
                         }
                         shootdownMask |= KernelPlatform.AtomicReadFencedU64(&targetTask->ActiveCpuMask);
                         if (targetTask->VmoRefCount > 0)
@@ -2194,10 +2251,8 @@ namespace Basalt.Kernel.Memory
             }
             bool allSynced = true;
             ulong shootdownMask = 0;
-            bool* unconfirmedDma = stackalloc bool[MaxVmos];
             for (uint v = 0; v < MaxVmos; v++)
             {
-                unconfirmedDma[v] = false;
                 VmoObject* vmo = GetVmoPtr(v);
                 if (vmo->Active == 0 || vmo->OwnerTaskId != ownerTaskId)
                 {
@@ -2206,7 +2261,7 @@ namespace Basalt.Kernel.Memory
                 bool dmaOk = vmo->DmaBindCount == 0 || IommuDomainStore.UnbindVmoDmaLocked(v, derivedOnly: false);
                 if (!dmaOk || vmo->UnconfirmedDma != 0u)
                 {
-                    unconfirmedDma[v] = true;
+                    vmo->UnconfirmedDma = 1u;
                     allSynced = false;
                 }
                 shootdownMask |= UnmapAndInvalidateVmoLocked(v);
@@ -2224,7 +2279,7 @@ namespace Basalt.Kernel.Memory
                 {
                     continue;
                 }
-                FreeVmoFramesLocked(v, vmo, quarantineBackingFrames: unconfirmedDma[v]);
+                FreeVmoFramesLocked(v, vmo, quarantineBackingFrames: vmo->UnconfirmedDma != 0u);
             }
             return allSynced;
         }

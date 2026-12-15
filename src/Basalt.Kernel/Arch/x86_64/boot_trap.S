@@ -1425,9 +1425,26 @@ isr_common_stub:
     push rdx
     push rcx
     push rax
+    xor r12d, r12d
     test byte ptr [rsp + 144], 3
+    jnz .Lisr_do_swapgs
+    mov rax, qword ptr [rsp + 120]
+    cmp rax, 2
+    je .Lisr_check_ist_gs
+    cmp rax, 8
+    je .Lisr_check_ist_gs
+    cmp rax, 18
+    jne .Lisr_from_ring0
+.Lisr_check_ist_gs:
+    mov rdx, qword ptr [rsp + 176]
+    test rdx, rdx
     jz .Lisr_from_ring0
+    rdgsbase rax
+    cmp rax, rdx
+    je .Lisr_from_ring0
+.Lisr_do_swapgs:
     swapgs
+    mov r12d, 1
 .Lisr_from_ring0:
     sub rsp, 96
     movups xmmword ptr [rsp + 0x00], xmm0
@@ -1449,7 +1466,7 @@ isr_common_stub:
     movups xmm4, xmmword ptr [rsp + 0x40]
     movups xmm5, xmmword ptr [rsp + 0x50]
     add rsp, 96
-    test byte ptr [rsp + 144], 3
+    test r12d, r12d
     jz .Lisr_to_ring0
     swapgs
 .Lisr_to_ring0:

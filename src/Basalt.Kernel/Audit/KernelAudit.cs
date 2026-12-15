@@ -383,6 +383,10 @@ namespace Basalt.Kernel.Audit
                                 report.HandleIntegrityViolations++;
                             }
                         }
+                        else if (slots[s].Kind != ObjectKind.None)
+                        {
+                            report.HandleIntegrityViolations++;
+                        }
                     }
                 }
 

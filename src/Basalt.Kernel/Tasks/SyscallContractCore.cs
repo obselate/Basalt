@@ -55,7 +55,7 @@ namespace Basalt.Kernel.Tasks
                 return KernelStatus.InvalidHandle;
             }
 
-            uint* closeRegIndices = stackalloc uint[TaskManager.MaxCloseRegistrations];
+            uint* closeRegIndices = stackalloc uint[TaskManager.MaxWorklistRegs];
             int closeRegCount = 0;
             bool needWake = false;
             KernelStatus status;
@@ -88,7 +88,7 @@ namespace Basalt.Kernel.Tasks
                                 caller,
                                 closeRegIndices,
                                 ref closeRegCount,
-                                TaskManager.MaxCloseRegistrations);
+                                TaskManager.MaxWorklistRegs);
                             needWake = true;
                             status = chSynced ? KernelStatus.Ok : KernelStatus.HardwareError;
                             break;
@@ -143,7 +143,7 @@ namespace Basalt.Kernel.Tasks
                                 caller,
                                 closeRegIndices,
                                 ref closeRegCount,
-                                TaskManager.MaxCloseRegistrations);
+                                TaskManager.MaxWorklistRegs);
                             status = KernelStatus.Ok;
                             break;
 
@@ -267,6 +267,7 @@ namespace Basalt.Kernel.Tasks
                     return KernelStatus.OutOfMemory;
                 }
                 newTask->IsRootTask = 0u;
+                newTask->ParentTaskId = caller->TaskId;
                 newTask->SupervisorFaultEndpointId = faultEpId;
                 newTask->SupervisorFaultEndpointGen = faultEpGen;
                 newTask->FaultCorrelationId = wantFaultTag ? faultTag : newTask->TaskId;

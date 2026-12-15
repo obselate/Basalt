@@ -208,7 +208,7 @@ namespace Basalt.Kernel.Arch.X86_64
                         KernelPlatform.Panic("IDT ISR stub address is not in higher half");
                         return;
                     }
-                    byte ist = vec == 8 ? (byte)1 : (vec == 2 ? (byte)2 : (byte)0);
+                    byte ist = vec == 8 ? (byte)1 : ((vec == 2 || vec == 18) ? (byte)2 : (byte)0);
                     gates[vec].OffsetLow = (ushort)(addr & 0xFFFFUL);
                     gates[vec].Selector = KernelCodeSelector;
                     gates[vec].Ist = ist;

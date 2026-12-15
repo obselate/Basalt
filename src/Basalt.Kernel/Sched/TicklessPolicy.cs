@@ -56,8 +56,29 @@ namespace Basalt.Kernel.Sched
         /// <summary>Bitmask wrapping circular indices inside <see cref="QueueCapacity"/>.</summary>
         private const uint QueueMask = 511u;
 
-        /// <summary>Zero-initialized static storage for all 32 per-CPU runqueues.</summary>
+        /// <summary>Zero-initialized static storage for all 64 per-CPU runqueues.</summary>
         private static AllCoreRunQueuesStorage _queues;
+
+        /// <summary>Upper bound of active logical CPU queues scanned by <see cref="RemoveThreadEverywhere"/>.</summary>
+        private static uint _activeCpuCount = MaxCpus;
+
+        /// <summary>Configures the active logical processor count bounding queue scans.</summary>
+        /// <param name="onlineCpuCount">Number of online logical processors (clamped to 1..MaxCpus).</param>
+        internal static void SetActiveCpuCount(uint onlineCpuCount)
+        {
+            if (onlineCpuCount == 0u)
+            {
+                _activeCpuCount = 1u;
+            }
+            else if (onlineCpuCount > MaxCpus)
+            {
+                _activeCpuCount = MaxCpus;
+            }
+            else
+            {
+                _activeCpuCount = onlineCpuCount;
+            }
+        }
 
         /// <summary>Returns a 64-byte-aligned pointer to the <see cref="CoreRunQueue"/> belonging to <paramref name="cpuId"/>.</summary>
         /// <param name="cpuId">Zero-based logical processor identifier.</param>
@@ -80,7 +101,8 @@ namespace Basalt.Kernel.Sched
         /// <summary>Clears every per-CPU runqueue to empty acquiring one per-core lock at a time.</summary>
         internal static void ClearAllQueues()
         {
-            for (uint c = 0; c < MaxCpus; c++)
+            uint scanLimit = _activeCpuCount > MaxCpus ? (uint)MaxCpus : _activeCpuCount;
+            for (uint c = 0; c < scanLimit; c++)
             {
                 CoreRunQueue* q = GetQueuePtr(c);
                 SpinLockToken tok = IrqSpinLock.Acquire(&q->Lock, LockRank.Scheduler);
@@ -167,8 +189,10 @@ namespace Basalt.Kernel.Sched
 
             uint victimCpu = localCpuId;
             uint bestCount = 0;
-            for (uint c = 0; c < cpuLimit; c++)
+            uint startCpu = (localCpuId + 1u) % cpuLimit;
+            for (uint step = 0; step < cpuLimit; step++)
             {
+                uint c = (startCpu + step) % cpuLimit;
                 if (c == localCpuId)
                 {
                     continue;
@@ -203,8 +227,9 @@ namespace Basalt.Kernel.Sched
                 IrqSpinLock.Release(&victimQ->Lock, vTok);
             }
 
-            for (uint c = 0; c < cpuLimit; c++)
+            for (uint step = 0; step < cpuLimit; step++)
             {
+                uint c = (startCpu + step) % cpuLimit;
                 if (c == localCpuId || c == victimCpu)
                 {
                     continue;
@@ -274,7 +299,8 @@ namespace Basalt.Kernel.Sched
             }
             int wordIdx = (int)((threadId - 1u) >> 6);
             ulong bit = 1UL << ((int)(threadId - 1u) & 63);
-            for (uint c = 0; c < MaxCpus; c++)
+            uint scanLimit = _activeCpuCount > MaxCpus ? (uint)MaxCpus : _activeCpuCount;
+            for (uint c = 0; c < scanLimit; c++)
             {
                 CoreRunQueue* q = GetQueuePtr(c);
                 SpinLockToken tok = IrqSpinLock.Acquire(&q->Lock, LockRank.Scheduler);

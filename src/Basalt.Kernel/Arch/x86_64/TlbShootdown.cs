@@ -28,25 +28,26 @@ namespace Basalt.Kernel.Arch.X86_64
             {
                 return;
             }
+            ulong savedFlags = CpuNative.SaveAndDisableIrqs();
             CpuLocalData* cpu = CpuLocal.Current();
             ulong bit = 1UL << (int)cpu->CpuId;
             fixed (ulong* maskPtr = &_pendingCpuMask)
             {
-                if ((CpuNative.VolatileReadU64(maskPtr) & bit) == 0)
+                if ((CpuNative.VolatileReadU64(maskPtr) & bit) != 0)
                 {
-                    return;
+                    if (_fullFlush != 0)
+                    {
+                        CpuNative.WriteCr3(CpuNative.ReadCr3());
+                    }
+                    else
+                    {
+                        CpuNative.Invlpg(_targetVaddr);
+                    }
+                    CpuNative.AtomicAndU64(maskPtr, ~bit);
+                    cpu->TlbShootdownAckCount++;
                 }
-                if (_fullFlush != 0)
-                {
-                    CpuNative.WriteCr3(CpuNative.ReadCr3());
-                }
-                else
-                {
-                    CpuNative.Invlpg(_targetVaddr);
-                }
-                CpuNative.AtomicAndU64(maskPtr, ~bit);
-                cpu->TlbShootdownAckCount++;
             }
+            CpuNative.RestoreIrqs(savedFlags);
         }
 
         /// <summary>Handles an incoming <see cref="LocalApic.VectorTlbShootdown"/> IPI on the target core.</summary>

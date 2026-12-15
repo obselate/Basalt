@@ -296,15 +296,33 @@ namespace Basalt.Kernel.Arch.X86_64
             CpuNative.WriteMsr(MsrSfmask, 0x0004_4700UL);
         }
 
+        /// <summary>Allocates a 16 KiB physically contiguous IST stack reserving the top 16 bytes for the owning <see cref="CpuLocalData"/> pointer.</summary>
+        /// <param name="cpu">Owning processor's higher-half <see cref="CpuLocalData"/> pointer stored at the IST stack top.</param>
+        /// <returns>16-byte-aligned higher-half IST stack top address where <c>*(ulong*)istTop == (ulong)cpu</c>.</returns>
+        private static ulong AllocateIstStack16KiB(CpuLocalData* cpu)
+        {
+            ulong phys = PhysicalAllocator.AllocZeroContiguous4K(StackFrames16KiB);
+            if (phys == 0)
+            {
+                KernelPlatform.Panic("Per-CPU 16 KiB IST stack allocation failed");
+                return 0;
+            }
+            AllocatedFrameCount += StackFrames16KiB;
+            RecordStackFrames(phys, StackFrames16KiB);
+            ulong istTop = (PhysicalAllocator.PhysToVirt(phys) + StackBytes16KiB - 16UL) & ~0xFUL;
+            *(ulong*)istTop = (ulong)cpu;
+            return istTop;
+        }
+
         /// <summary>Initializes the Bootstrap Processor per-CPU GDT, TSS, IST/RSP0/SYSCALL stacks, GS base, and SYSCALL MSRs.</summary>
         internal static void InitializeBsp()
         {
+            CpuLocalData* cpu = GetCpuSlot(0u);
             ulong rsp0Top = AllocateCoreStack16KiB();
-            ulong ist1Top = AllocateCoreStack16KiB();
-            ulong ist2Top = AllocateCoreStack16KiB();
+            ulong ist1Top = AllocateIstStack16KiB(cpu);
+            ulong ist2Top = AllocateIstStack16KiB(cpu);
             ulong syscallTop = AllocateCoreStack16KiB();
 
-            CpuLocalData* cpu = GetCpuSlot(0u);
             *cpu = default;
             cpu->SelfPtr = (ulong)cpu;
             cpu->KernelRsp0 = rsp0Top;
@@ -346,13 +364,13 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <param name="apBootSchedStackTop">Receives the higher-half 16 KiB scheduler/boot stack top for the AP.</param>
         internal static void PrepareApStacksAndSlot(uint cpuId, uint apicId, out ulong apBootSchedStackTop)
         {
+            CpuLocalData* cpu = GetCpuSlot(cpuId);
             apBootSchedStackTop = AllocateCoreStack16KiB();
             ulong rsp0Top = AllocateCoreStack16KiB();
-            ulong ist1Top = AllocateCoreStack16KiB();
-            ulong ist2Top = AllocateCoreStack16KiB();
+            ulong ist1Top = AllocateIstStack16KiB(cpu);
+            ulong ist2Top = AllocateIstStack16KiB(cpu);
             ulong syscallTop = AllocateCoreStack16KiB();
 
-            CpuLocalData* cpu = GetCpuSlot(cpuId);
             *cpu = default;
             cpu->SelfPtr = (ulong)cpu;
             cpu->KernelRsp0 = rsp0Top;

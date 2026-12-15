@@ -105,7 +105,7 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Registered Ring-3 <see cref="PicoTrapFrame"/> virtual address configured via Call 11, or 0 when unregistered.</summary>
         internal ulong PicoTrapFrameVaddr;
 
-        /// <summary>Cached <see cref="PageTables.MutationEpoch"/> validating <see cref="CachedPicoFramePhys"/> and <see cref="CachedPicoStackPage"/>.</summary>
+        /// <summary>Cached <see cref="TaskControlBlock.Pml4MutationEpoch"/> validating <see cref="CachedPicoFramePhys"/> and <see cref="CachedPicoStackPage"/>.</summary>
         internal ulong CachedPicoEpoch;
 
         /// <summary>Cached physical address of <see cref="PicoTrapFrame"/> validated under <see cref="CachedPicoEpoch"/>.</summary>
@@ -912,7 +912,7 @@ namespace Basalt.Kernel.Tasks
                     {
                         thread->PicoTrapHandlerRip = trapHandlerRip;
                         thread->PicoTrapFrameVaddr = trapFrameVaddr;
-                        thread->CachedPicoEpoch = PageTables.MutationEpoch;
+                        thread->CachedPicoEpoch = caller->Pml4MutationEpoch;
                         thread->CachedPicoFramePhys = framePhys;
                         thread->CachedPicoStackPage = 0UL;
                     }

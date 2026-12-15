@@ -74,6 +74,7 @@ namespace Basalt.Kernel.Tasks
                                  PicoTrap.TryReflectSyscallFast(
                                      caller->Flags,
                                      caller->Pml4Physical,
+                                     caller->Pml4MutationEpoch,
                                      thread->PicoTrapHandlerRip,
                                      thread->PicoTrapFrameVaddr,
                                      frame,
@@ -81,7 +82,7 @@ namespace Basalt.Kernel.Tasks
                                      thread->CachedPicoFramePhys,
                                      thread->CachedPicoStackPage);
                 IrqSpinLock.ReleaseWithIrqsDisabled(vlk, prevRank, ref cpu->HeldLockRankMask);
-                return reflected && caller->State < TaskState.Frozen ? 1 : 0;
+                return reflected ? 1 : 0;
             }
 
             if (frame->UserRip >= PageTables.UserVirtMax ||
@@ -103,13 +104,19 @@ namespace Basalt.Kernel.Tasks
                     TicketSpinLock* vlk = (TicketSpinLock*)Unsafe.AsPointer(ref VmoStore.VmoLock);
                     byte prevTaskRank = IrqSpinLock.AcquireWithIrqsDisabled(tlk, LockRank.TaskTable, ref cpu->HeldLockRankMask);
                     byte prevVmoRank = IrqSpinLock.AcquireWithIrqsDisabled(vlk, LockRank.VmoTable, ref cpu->HeldLockRankMask);
+                    if (caller->State >= TaskState.Frozen)
+                    {
+                        IrqSpinLock.ReleaseWithIrqsDisabled(vlk, prevVmoRank, ref cpu->HeldLockRankMask);
+                        IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevTaskRank, ref cpu->HeldLockRankMask);
+                        return 0;
+                    }
                     KernelStatus st = VmoStore.GrantLocked(caller, frame->Arg0, (RightsMask)(byte)frame->Arg1, out ulong derivedHandle);
                     IrqSpinLock.ReleaseWithIrqsDisabled(vlk, prevVmoRank, ref cpu->HeldLockRankMask);
                     IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevTaskRank, ref cpu->HeldLockRankMask);
                     frame->ReturnStatus = (long)st;
                     frame->OutValue0 = st == KernelStatus.Ok ? derivedHandle : 0UL;
                     frame->OutValue1 = 0;
-                    return caller->State < TaskState.Frozen ? 1 : 0;
+                    return 1;
                 }
 
                 case 4UL:
@@ -122,13 +129,19 @@ namespace Basalt.Kernel.Tasks
                     TicketSpinLock* vlk = (TicketSpinLock*)Unsafe.AsPointer(ref VmoStore.VmoLock);
                     byte prevTaskRank = IrqSpinLock.AcquireWithIrqsDisabled(tlk, LockRank.TaskTable, ref cpu->HeldLockRankMask);
                     byte prevVmoRank = IrqSpinLock.AcquireWithIrqsDisabled(vlk, LockRank.VmoTable, ref cpu->HeldLockRankMask);
+                    if (caller->State >= TaskState.Frozen)
+                    {
+                        IrqSpinLock.ReleaseWithIrqsDisabled(vlk, prevVmoRank, ref cpu->HeldLockRankMask);
+                        IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevTaskRank, ref cpu->HeldLockRankMask);
+                        return 0;
+                    }
                     KernelStatus st = ChannelStore.CreateChannelLocked(caller, frame->Arg0, (uint)frame->Arg1, out ulong epA, out ulong epB);
                     IrqSpinLock.ReleaseWithIrqsDisabled(vlk, prevVmoRank, ref cpu->HeldLockRankMask);
                     IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevTaskRank, ref cpu->HeldLockRankMask);
                     frame->ReturnStatus = (long)st;
                     frame->OutValue0 = st == KernelStatus.Ok ? epA : 0UL;
                     frame->OutValue1 = st == KernelStatus.Ok ? epB : 0UL;
-                    return caller->State < TaskState.Frozen ? 1 : 0;
+                    return 1;
                 }
 
                 case 5UL:
@@ -139,6 +152,11 @@ namespace Basalt.Kernel.Tasks
                     }
                     TicketSpinLock* tlk = (TicketSpinLock*)Unsafe.AsPointer(ref TaskManager.TaskLock);
                     byte prevRank = IrqSpinLock.AcquireWithIrqsDisabled(tlk, LockRank.TaskTable, ref cpu->HeldLockRankMask);
+                    if (caller->State >= TaskState.Frozen)
+                    {
+                        IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevRank, ref cpu->HeldLockRankMask);
+                        return 0;
+                    }
                     bool handled = ChannelStore.TryFastRingSignalLocked(caller, frame->Arg0, out KernelStatus st);
                     IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevRank, ref cpu->HeldLockRankMask);
                     if (!handled)
@@ -148,7 +166,7 @@ namespace Basalt.Kernel.Tasks
                     frame->ReturnStatus = (long)st;
                     frame->OutValue0 = 0;
                     frame->OutValue1 = 0;
-                    return caller->State < TaskState.Frozen ? 1 : 0;
+                    return 1;
                 }
 
                 case 6UL:
@@ -159,6 +177,11 @@ namespace Basalt.Kernel.Tasks
                     }
                     TicketSpinLock* tlk = (TicketSpinLock*)Unsafe.AsPointer(ref TaskManager.TaskLock);
                     byte prevRank = IrqSpinLock.AcquireWithIrqsDisabled(tlk, LockRank.TaskTable, ref cpu->HeldLockRankMask);
+                    if (caller->State >= TaskState.Frozen)
+                    {
+                        IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevRank, ref cpu->HeldLockRankMask);
+                        return 0;
+                    }
                     KernelStatus st = frame->Arg1 == 0UL
                         ? ChannelStore.ReceiveTransferredHandleLocked(caller, frame->Arg0, out ulong outVal)
                         : ChannelStore.SendLinearHandleMoveLocked(caller, frame->Arg0, frame->Arg1, 0UL, out outVal);
@@ -166,7 +189,7 @@ namespace Basalt.Kernel.Tasks
                     frame->ReturnStatus = (long)st;
                     frame->OutValue0 = st == KernelStatus.Ok ? outVal : 0UL;
                     frame->OutValue1 = 0;
-                    return caller->State < TaskState.Frozen ? 1 : 0;
+                    return 1;
                 }
 
                 case 8UL:
@@ -206,12 +229,17 @@ namespace Basalt.Kernel.Tasks
                     }
                     TicketSpinLock* tlk = (TicketSpinLock*)Unsafe.AsPointer(ref TaskManager.TaskLock);
                     byte prevRank = IrqSpinLock.AcquireWithIrqsDisabled(tlk, LockRank.TaskTable, ref cpu->HeldLockRankMask);
+                    if (caller->State >= TaskState.Frozen)
+                    {
+                        IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevRank, ref cpu->HeldLockRankMask);
+                        return 0;
+                    }
                     KernelStatus st = ChannelStore.PollSingleChannelLocked(caller, frame->Arg1);
                     IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevRank, ref cpu->HeldLockRankMask);
                     frame->ReturnStatus = (long)st;
                     frame->OutValue0 = 0;
                     frame->OutValue1 = 0;
-                    return caller->State < TaskState.Frozen ? 1 : 0;
+                    return 1;
                 }
 
                 case 11UL:
@@ -231,7 +259,7 @@ namespace Basalt.Kernel.Tasks
                     byte prevRank = IrqSpinLock.AcquireWithIrqsDisabled(vlk, LockRank.VmoTable, ref cpu->HeldLockRankMask);
                     bool epochMatched = TaskManager.IsTaskAliveLocked(caller) &&
                                         thread->OwnerTaskId == caller->TaskId &&
-                                        thread->CachedPicoEpoch == PageTables.MutationEpoch;
+                                        thread->CachedPicoEpoch == caller->Pml4MutationEpoch;
                     IrqSpinLock.ReleaseWithIrqsDisabled(vlk, prevRank, ref cpu->HeldLockRankMask);
                     if (!epochMatched)
                     {
@@ -240,13 +268,14 @@ namespace Basalt.Kernel.Tasks
                     frame->ReturnStatus = 0L;
                     frame->OutValue0 = 0;
                     frame->OutValue1 = 0;
-                    return caller->State < TaskState.Frozen ? 1 : 0;
+                    return 1;
                 }
 
                 case 12UL:
                 {
                     if (frame->Arg3 != 0UL ||
                         !IommuDomainStore.IsHardwareActive ||
+                        frame->Arg2 < PageTables.Page4K ||
                         (frame->Arg2 & (PageTables.Page4K - 1UL)) != 0UL ||
                         frame->Arg2 >= IommuDomainStore.MaxIovaAddress)
                     {
@@ -256,13 +285,19 @@ namespace Basalt.Kernel.Tasks
                     TicketSpinLock* vlk = (TicketSpinLock*)Unsafe.AsPointer(ref VmoStore.VmoLock);
                     byte prevTaskRank = IrqSpinLock.AcquireWithIrqsDisabled(tlk, LockRank.TaskTable, ref cpu->HeldLockRankMask);
                     byte prevVmoRank = IrqSpinLock.AcquireWithIrqsDisabled(vlk, LockRank.VmoTable, ref cpu->HeldLockRankMask);
+                    if (caller->State >= TaskState.Frozen)
+                    {
+                        IrqSpinLock.ReleaseWithIrqsDisabled(vlk, prevVmoRank, ref cpu->HeldLockRankMask);
+                        IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevTaskRank, ref cpu->HeldLockRankMask);
+                        return 0;
+                    }
                     KernelStatus st = IommuDomainStore.UnbindSingleVmoIovaLocked(caller, frame->Arg0, frame->Arg1, frame->Arg2);
                     IrqSpinLock.ReleaseWithIrqsDisabled(vlk, prevVmoRank, ref cpu->HeldLockRankMask);
                     IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevTaskRank, ref cpu->HeldLockRankMask);
                     frame->ReturnStatus = (long)st;
                     frame->OutValue0 = 0;
                     frame->OutValue1 = 0;
-                    return caller->State < TaskState.Frozen ? 1 : 0;
+                    return 1;
                 }
 
                 default:
@@ -303,6 +338,7 @@ namespace Basalt.Kernel.Tasks
                         PicoTrap.TryReflectSyscallCached(
                             caller->Flags,
                             caller->Pml4Physical,
+                            caller->Pml4MutationEpoch,
                             thread->PicoTrapHandlerRip,
                             thread->PicoTrapFrameVaddr,
                             frame,
@@ -350,6 +386,20 @@ namespace Basalt.Kernel.Tasks
                 if (frame->Arg2 > ChannelStore.MaxWaitHandles || frame->Arg3 > (ulong)WaitMode.WaitAll)
                 {
                     frame->ReturnStatus = (long)KernelStatus.InvalidArgument;
+                    UnwindIfTaskStoppedOrFrozen(caller, thread, frame);
+                    return;
+                }
+                if (frame->Arg4 != 0UL &&
+                    ChannelStore.TrySatisfySingleWaitImmediate(
+                        caller,
+                        frame->Arg0,
+                        frame->Arg1,
+                        (uint)frame->Arg2,
+                        (WaitMode)(uint)frame->Arg3,
+                        out KernelStatus fastWaitStatus))
+                {
+                    frame->ReturnStatus = (long)fastWaitStatus;
+                    frame->OutValue0 = 0UL;
                     UnwindIfTaskStoppedOrFrozen(caller, thread, frame);
                     return;
                 }
