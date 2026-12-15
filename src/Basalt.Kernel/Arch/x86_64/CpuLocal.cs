@@ -1,8 +1,9 @@
 using System.Runtime.InteropServices;
+using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
 
-namespace Basalt.Kernel.Arch.X86_64
+namespace Basalt.Kernel.Arch
 {
     /// <summary>Holds per-processor kernel state addressed directly through GS base (gs:[0x00..0x6F]) with SWAPGS isolation.</summary>
     [StructLayout(LayoutKind.Explicit, Size = 128)]

@@ -1,6 +1,5 @@
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch;
-using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Capabilities;
 using Basalt.Kernel.Ipc;
 using Basalt.Kernel.Memory;
@@ -349,12 +348,7 @@ namespace Basalt.Kernel.Tasks
             }
 
             byte* xsaveVirt = (byte*)PhysicalAllocator.PhysToVirt(xsavePhys);
-            *(ushort*)(xsaveVirt + 0x00) = 0x037F;
-            *(uint*)(xsaveVirt + 0x18) = 0x1F80u;
-            if (CpuIdFloor.HasXsave)
-            {
-                *(ulong*)(xsaveVirt + 0x200) = 0x03UL;
-            }
+            ArchHal.InitializeThreadExtendedState(xsaveVirt);
 
             uint stackVmoId = NoStackVmo;
             ulong guardBottom = 0;
@@ -390,7 +384,7 @@ namespace Basalt.Kernel.Tasks
                     PhysicalAllocator.FreeFrame4K(xsavePhys);
                     return null;
                 }
-                initialRsp = stackTop - 8UL;
+                initialRsp = ArchHal.ComputeInitialUserStackPointer(stackTop);
             }
 
             ThreadControlBlock* thread = GetThreadSlot(slot);
@@ -412,14 +406,7 @@ namespace Basalt.Kernel.Tasks
             thread->StackTopVirt = stackTop;
             thread->UserFsBase = 0;
             thread->UserGsBase = 0;
-            thread->Context.Rip = entryRip;
-            thread->Context.Cs = (ulong)(DescriptorTables.UserCodeSelector | 3);
-            thread->Context.Rflags = InitialUserRflags;
-            thread->Context.Rsp = initialRsp;
-            thread->Context.Ss = (ulong)(DescriptorTables.UserDataSelector | 3);
-            thread->Context.Rdi = arg0;
-            thread->Context.Rsi = arg1;
-            thread->Context.R14 = argR14;
+            ArchHal.InitializeThreadUserContext(&thread->Context, entryRip, initialRsp, arg0, arg1, argR14);
 
             task->ThreadCount++;
             return thread;
@@ -695,55 +682,19 @@ namespace Basalt.Kernel.Tasks
             return KernelStatus.Ok;
         }
 
-        /// <summary>Saves extended x87, SSE, AVX, FS_BASE, and GS_BASE state into <paramref name="thread"/> after restoring Ring-3 XMM0..XMM5 lanes.</summary>
-        /// <param name="thread">Target thread whose XSAVE/FXSAVE area and TLS bases receive hardware state.</param>
-        /// <param name="savedXmm0To5">Optional pointer to 96 bytes holding Ring-3 XMM0..XMM5 lanes saved on kernel entry.</param>
+        /// <summary>Saves extended SIMD and TLS state into <paramref name="thread"/>.</summary>
+        /// <param name="thread">Target thread receiving saved hardware state.</param>
+        /// <param name="savedXmm0To5">Optional pointer to volatile SIMD lanes saved on kernel entry.</param>
         internal static void SaveThreadExtendedState(ThreadControlBlock* thread, byte* savedXmm0To5)
         {
-            void* area = (void*)PhysicalAllocator.PhysToVirt(thread->XsaveAreaPhys);
-            if (CpuIdFloor.HasXsave)
-            {
-                if (CpuIdFloor.HasXsaveOpt)
-                {
-                    CpuNative.XsaveOptWithXmm(area, savedXmm0To5);
-                }
-                else
-                {
-                    CpuNative.XsaveWithXmm(area, savedXmm0To5);
-                }
-            }
-            else
-            {
-                CpuNative.FxsaveWithXmm(area, savedXmm0To5);
-            }
-            thread->UserFsBase = CpuIdFloor.HasFsgsbase
-                ? CpuNative.ReadFsBase()
-                : CpuNative.ReadMsr(CpuLocal.MsrFsBase);
-            thread->UserGsBase = CpuNative.ReadMsr(CpuLocal.MsrKernelGsBase);
+            ArchHal.SaveThreadExtendedState(thread, savedXmm0To5);
         }
 
-        /// <summary>Restores extended x87, SSE, AVX, FS_BASE, and GS_BASE state from <paramref name="thread"/> prior to Ring-3 dispatch.</summary>
-        /// <param name="thread">Target thread whose XSAVE/FXSAVE area and TLS bases are loaded into the processor.</param>
+        /// <summary>Restores extended SIMD and TLS state from <paramref name="thread"/> prior to Ring-3 dispatch.</summary>
+        /// <param name="thread">Target thread whose saved SIMD and TLS state is loaded into the processor.</param>
         private static void RestoreThreadExtendedState(ThreadControlBlock* thread)
         {
-            if (CpuIdFloor.HasFsgsbase)
-            {
-                CpuNative.WriteFsBase(thread->UserFsBase);
-            }
-            else
-            {
-                CpuNative.WriteMsr(CpuLocal.MsrFsBase, thread->UserFsBase);
-            }
-            CpuNative.WriteMsr(CpuLocal.MsrKernelGsBase, thread->UserGsBase);
-            void* area = (void*)PhysicalAllocator.PhysToVirt(thread->XsaveAreaPhys);
-            if (CpuIdFloor.HasXsave)
-            {
-                CpuNative.Xrstor(area);
-            }
-            else
-            {
-                CpuNative.Fxrstor(area);
-            }
+            ArchHal.RestoreThreadExtendedState(thread);
         }
 
         /// <summary>Dispatches <paramref name="thread"/> into Ring 3 on the current processor with atomic ActiveCpuMask admission and post-CR3 teardown.</summary>
@@ -869,7 +820,7 @@ namespace Basalt.Kernel.Tasks
                 return;
             }
 
-            if (frame->Vector == 6UL && !CpuIdFloor.HasFsgsbase && TryEmulateRing3FsGsBase(task, thread, frame))
+            if (ArchHal.TryHandleArchUserException(task, thread, frame))
             {
                 return;
             }
@@ -878,16 +829,16 @@ namespace Basalt.Kernel.Tasks
             TrapFrame localFrame = *frame;
             thread->Context = localFrame;
 
-            ulong faultAddr = localFrame.Vector == 14UL ? CpuNative.ReadCr2() : 0UL;
+            ArchHal.ExtractUserFaultInfo(&localFrame, out uint faultKind, out uint extraCode, out ulong faultRip, out ulong faultAddr);
             uint faultingThreadId = thread->ThreadId;
             bool freeze = (task->Flags & TaskFlags.FreezeOnFault) != 0;
             uint expectedTaskGen = task->ObjectGeneration;
             FaultRecord localFault = new FaultRecord
             {
                 FaultingTask = task->FaultCorrelationId != 0 ? task->FaultCorrelationId : task->TaskId,
-                FaultKind = (uint)localFrame.Vector,
-                ExtraCode = (uint)localFrame.ErrorCode,
-                FaultRip = localFrame.Rip,
+                FaultKind = faultKind,
+                ExtraCode = extraCode,
+                FaultRip = faultRip,
                 FaultAddress = faultAddr,
                 FrozenStateHandle = 0
             };
@@ -902,165 +853,6 @@ namespace Basalt.Kernel.Tasks
 
             ThreadRunOutcome outcome = freeze ? ThreadRunOutcome.FrozenOnFault : ThreadRunOutcome.KilledOnFault;
             CpuNative.ReturnToCpuScheduler((int)outcome, PageTables.Pml4Physical);
-        }
-
-        /// <summary>Emulates unprivileged Ring-3 RDFSBASE, RDGSBASE, WRFSBASE, and WRGSBASE on x86-64-v1 processors lacking CR4.FSGSBASE.</summary>
-        /// <param name="task">Active user task owning the faulting instruction page.</param>
-        /// <param name="thread">Active user thread whose TLS base cache is updated on write.</param>
-        /// <param name="frame">Mutable Ring-3 <see cref="TrapFrame"/> updated in place on successful emulation.</param>
-        /// <returns>True when the faulting instruction was a valid FSGSBASE operation and <see cref="TrapFrame.Rip"/> was advanced.</returns>
-        private static bool TryEmulateRing3FsGsBase(TaskControlBlock* task, ThreadControlBlock* thread, TrapFrame* frame)
-        {
-            ulong rip = frame->Rip;
-            if (rip < PageTables.UserVirtMin || rip >= VmoStore.UserMapMax - 5UL)
-            {
-                return false;
-            }
-
-            byte* code = stackalloc byte[5];
-            bool fetched = false;
-            fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
-            {
-                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
-                if (task->Pml4Physical != 0UL)
-                {
-                    fetched = true;
-                    for (uint i = 0; i < 5u; i++)
-                    {
-                        ulong addr = rip + i;
-                        if (!PageTables.TryLookupUserPte(task->Pml4Physical, addr, out ulong pte) ||
-                            (pte & PageTables.PteNx) != 0UL)
-                        {
-                            fetched = false;
-                            break;
-                        }
-                        ulong phys = (pte & PageTables.AddrMask) + (addr & (PageTables.Page4K - 1UL));
-                        code[i] = *(byte*)PhysicalAllocator.PhysToVirt(phys);
-                    }
-                }
-                IrqSpinLock.Release(vlk, vTok);
-            }
-            if (!fetched || code[0] != 0xF3)
-            {
-                return false;
-            }
-
-            int idx = 1;
-            bool rexW = false;
-            bool rexB = false;
-            if ((code[idx] & 0xF0) == 0x40)
-            {
-                rexW = (code[idx] & 0x08) != 0;
-                rexB = (code[idx] & 0x01) != 0;
-                idx++;
-            }
-            if (code[idx] != 0x0F || code[idx + 1] != 0xAE)
-            {
-                return false;
-            }
-            byte modrm = code[idx + 2];
-            if ((modrm & 0xC0) != 0xC0)
-            {
-                return false;
-            }
-            uint regOp = (uint)((modrm >> 3) & 7);
-            if (regOp > 3u)
-            {
-                return false;
-            }
-            int rm = (modrm & 7) | (rexB ? 8 : 0);
-            ulong instrLen = (ulong)(idx + 3);
-
-            if (regOp == 0u)
-            {
-                ulong val = CpuNative.ReadMsr(CpuLocal.MsrFsBase);
-                SetTrapFrameGpr(frame, rm, rexW ? val : (uint)val);
-                frame->Rip = rip + instrLen;
-                return true;
-            }
-            if (regOp == 1u)
-            {
-                ulong val = CpuNative.ReadMsr(CpuLocal.MsrKernelGsBase);
-                SetTrapFrameGpr(frame, rm, rexW ? val : (uint)val);
-                frame->Rip = rip + instrLen;
-                return true;
-            }
-
-            ulong writeVal = GetTrapFrameGpr(frame, rm);
-            if (!rexW)
-            {
-                writeVal = (uint)writeVal;
-            }
-            if (((long)(writeVal << 16) >> 16) != (long)writeVal)
-            {
-                return false;
-            }
-            if (regOp == 2u)
-            {
-                CpuNative.WriteMsr(CpuLocal.MsrFsBase, writeVal);
-                thread->UserFsBase = writeVal;
-            }
-            else
-            {
-                CpuNative.WriteMsr(CpuLocal.MsrKernelGsBase, writeVal);
-                thread->UserGsBase = writeVal;
-            }
-            frame->Rip = rip + instrLen;
-            return true;
-        }
-
-        /// <summary>Reads one architectural 64-bit general-purpose register slot (0..15) from <paramref name="frame"/>.</summary>
-        /// <param name="frame">Target Ring-3 interrupt frame.</param>
-        /// <param name="regIndex">Architectural x86_64 register encoding (0=RAX .. 15=R15).</param>
-        /// <returns>64-bit register value.</returns>
-        private static ulong GetTrapFrameGpr(TrapFrame* frame, int regIndex)
-        {
-            return regIndex switch
-            {
-                0 => frame->Rax,
-                1 => frame->Rcx,
-                2 => frame->Rdx,
-                3 => frame->Rbx,
-                4 => frame->Rsp,
-                5 => frame->Rbp,
-                6 => frame->Rsi,
-                7 => frame->Rdi,
-                8 => frame->R8,
-                9 => frame->R9,
-                10 => frame->R10,
-                11 => frame->R11,
-                12 => frame->R12,
-                13 => frame->R13,
-                14 => frame->R14,
-                _ => frame->R15
-            };
-        }
-
-        /// <summary>Writes one architectural 64-bit general-purpose register slot (0..15) in <paramref name="frame"/>.</summary>
-        /// <param name="frame">Target Ring-3 interrupt frame.</param>
-        /// <param name="regIndex">Architectural x86_64 register encoding (0=RAX .. 15=R15).</param>
-        /// <param name="value">64-bit value to store.</param>
-        private static void SetTrapFrameGpr(TrapFrame* frame, int regIndex, ulong value)
-        {
-            switch (regIndex)
-            {
-                case 0: frame->Rax = value; break;
-                case 1: frame->Rcx = value; break;
-                case 2: frame->Rdx = value; break;
-                case 3: frame->Rbx = value; break;
-                case 4: frame->Rsp = value; break;
-                case 5: frame->Rbp = value; break;
-                case 6: frame->Rsi = value; break;
-                case 7: frame->Rdi = value; break;
-                case 8: frame->R8 = value; break;
-                case 9: frame->R9 = value; break;
-                case 10: frame->R10 = value; break;
-                case 11: frame->R11 = value; break;
-                case 12: frame->R12 = value; break;
-                case 13: frame->R13 = value; break;
-                case 14: frame->R14 = value; break;
-                default: frame->R15 = value; break;
-            }
         }
 
         /// <summary>Validates and binds a per-thread Pico-process trap handler and VMO trap-frame address (Call 11).</summary>
@@ -1123,30 +915,10 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Populates a thread's resume <see cref="TrapFrame"/> from a Ring-3 <see cref="SyscallFrame"/> prior to yielding or blocking.</summary>
         /// <param name="thread">Thread control block receiving the saved register snapshot.</param>
         /// <param name="frame">Active syscall register frame.</param>
-        /// <param name="returnStatus">Default status stored in RAX when resumed.</param>
+        /// <param name="returnStatus">Default status stored in the primary return register when resumed.</param>
         internal static void PopulateSyscallResumeContext(ThreadControlBlock* thread, SyscallFrame* frame, KernelStatus returnStatus)
         {
-            ulong restoredRflags = (frame->UserRflags & PicoTrap.SanitizedRflagsMask) | InitialUserRflags;
-            thread->Context.Rax = (ulong)(long)returnStatus;
-            thread->Context.Rcx = frame->UserRip;
-            thread->Context.Rdx = 0;
-            thread->Context.Rbx = frame->Rbx;
-            thread->Context.Rbp = frame->Rbp;
-            thread->Context.Rsi = frame->Arg1;
-            thread->Context.Rdi = frame->Arg0;
-            thread->Context.R8 = 0;
-            thread->Context.R9 = 0;
-            thread->Context.R10 = 0;
-            thread->Context.R11 = restoredRflags;
-            thread->Context.R12 = frame->R12;
-            thread->Context.R13 = frame->R13;
-            thread->Context.R14 = frame->R14;
-            thread->Context.R15 = frame->R15;
-            thread->Context.Rip = frame->UserRip;
-            thread->Context.Cs = (ulong)(DescriptorTables.UserCodeSelector | 3);
-            thread->Context.Rflags = restoredRflags;
-            thread->Context.Rsp = frame->UserRsp;
-            thread->Context.Ss = (ulong)(DescriptorTables.UserDataSelector | 3);
+            ArchHal.PopulateSyscallResumeContext(&thread->Context, frame, returnStatus);
         }
     }
 }

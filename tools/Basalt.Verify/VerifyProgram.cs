@@ -3,7 +3,7 @@ using System.IO;
 
 namespace Basalt.Verify
 {
-    /// <summary>Entry point orchestrating host tests, /Brepro checks, 27-assembly XML doc audits, invariant checks, and QEMU runs.</summary>
+    /// <summary>Entry point orchestrating host tests, /Brepro checks, 28-assembly XML doc audits, invariant checks, and dual-architecture QEMU runs.</summary>
     internal static class VerifyProgram
     {
         /// <summary>Runs the full Basalt verification pipeline for the requested mode and deterministic seed.</summary>
@@ -121,6 +121,27 @@ namespace Basalt.Verify
                 PeImageAudit.VerifyPe32PlusWxAndSize(appDx12Bin, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyRing0ObjectVectorClean(repoRoot, Path.Combine(repoRoot, "artifacts", "obj", "Basalt.Kernel.obj"));
 
+                string arm64BootEfi = Path.Combine(repoRoot, "artifacts", "efi-arm64", "EFI", "BOOT", "BOOTAA64.EFI");
+                string arm64BasaltDir = Path.Combine(repoRoot, "artifacts", "efi-arm64", "EFI", "BASALT");
+                PeImageAudit.VerifyPe32PlusWxAndSize(arm64BootEfi, PeImageAudit.MaxEfiBytes, expectedMachine: 0xAA64);
+                string[] arm64Sips =
+                [
+                    "SUPERVISOR.EXE", "NVME.EXE", "AHCI.EXE", "FS.EXE", "XHCI.EXE",
+                    "NET.EXE", "CONSOLE.EXE", "KERNCHK.EXE", "RINGBENCH.EXE", "ABICLNT.EXE"
+                ];
+                foreach (string sipFile in arm64Sips)
+                {
+                    PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(arm64BasaltDir, sipFile), PeImageAudit.MaxSipBytes, expectedMachine: 0xAA64);
+                }
+                PeImageAudit.VerifyArm64Ring0FastPathVectorClean(repoRoot, Path.Combine(repoRoot, "artifacts", "obj", "arm64", "Basalt.Kernel.obj"));
+
+                if (options.Mode == "arm64-checks")
+                {
+                    QemuArm64CheckRunner.RunAll(repoRoot, imageBuilderDll, arm64BootEfi, options.Seed, options.SeedHex, explicitArm64Mode: true);
+                    Console.WriteLine($"[VERIFY] {options.Mode} passed all gates (seed={options.SeedHex})");
+                    return 0;
+                }
+
                 string[] modesToRun = options.Mode == "all"
                     ? ["early-boot", "memory-caps", "smp-preempt", "ipc-supervisor", "pico-isolation", "iommu-dma", "abi-chaos", "boot"]
                     : [options.Mode];
@@ -128,6 +149,11 @@ namespace Basalt.Verify
                 foreach (string runMode in modesToRun)
                 {
                     QemuCheckRunner.RunMode(repoRoot, imageBuilderDll, bootEfi, runMode, options.Seed, options.SeedHex, expectedSha256);
+                }
+
+                if (options.Mode == "all")
+                {
+                    QemuArm64CheckRunner.RunAll(repoRoot, imageBuilderDll, arm64BootEfi, options.Seed, options.SeedHex, explicitArm64Mode: false);
                 }
 
                 if (!string.Equals(ProcessRunner.ComputeSha256(bootEfi), expectedSha256, StringComparison.Ordinal))

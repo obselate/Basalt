@@ -1,7 +1,7 @@
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
 
-namespace Basalt.Kernel.Arch.X86_64
+namespace Basalt.Kernel.Arch
 {
     /// <summary>Manages 4-level x86_64 PML4 page tables, higher-half supervisor isolation, full PML4[0..255] user spaces, and W^X auditing.</summary>
     internal static unsafe class PageTables
@@ -1229,6 +1229,47 @@ namespace Basalt.Kernel.Arch.X86_64
                 PhysicalAllocator.FreeFrame4K(pdptPhys);
             }
             PhysicalAllocator.FreeFrame4K(taskPml4Phys);
+        }
+
+        /// <summary>Reports whether a resolved user leaf PTE permits Ring-3 writes and forbids execution (W^X writable data).</summary>
+        /// <param name="leafPte">Resolved user leaf page-table entry.</param>
+        /// <returns>True when the leaf entry is user-writable and non-executable.</returns>
+        internal static bool IsLeafUserWritableData(ulong leafPte)
+        {
+            return (leafPte & (PteWrite | PteNx)) == (PteWrite | PteNx);
+        }
+
+        /// <summary>Reports whether a resolved user leaf PTE permits Ring-3 instruction execution.</summary>
+        /// <param name="leafPte">Resolved user leaf page-table entry.</param>
+        /// <returns>True when the leaf entry has execution enabled.</returns>
+        internal static bool IsLeafUserExecutable(ulong leafPte)
+        {
+            return (leafPte & PteNx) == 0UL;
+        }
+
+        /// <summary>Reports whether a page-table entry at <paramref name="level"/> points to a child page-table frame rather than being absent or a huge leaf mapping.</summary>
+        /// <param name="entry">Raw 64-bit page-table entry.</param>
+        /// <param name="level">Hierarchy level (4 = root, 3 = PDPT, 2 = PD, 1 = PT).</param>
+        /// <returns>True when <paramref name="entry"/> references a child page-table frame.</returns>
+        internal static bool IsIntermediateTableEntry(ulong entry, int level)
+        {
+            if ((entry & PtePresent) == 0UL)
+            {
+                return false;
+            }
+            if ((level == 3 || level == 2) && (entry & PtePs) != 0UL)
+            {
+                return false;
+            }
+            return level > 1;
+        }
+
+        /// <summary>Returns the required stack alignment mask for a Pico-process syscall reflection stack pointer on x86_64.</summary>
+        /// <param name="configuredRsp">Optional dedicated handler stack pointer from <c>PicoTrapFrame.HandlerRsp</c>.</param>
+        /// <returns>0xF for a dedicated handler stack, or 7 for an in-place guest stack.</returns>
+        internal static ulong PicoStackAlignMask(ulong configuredRsp)
+        {
+            return configuredRsp != 0UL ? 0xFUL : 7UL;
         }
     }
 }

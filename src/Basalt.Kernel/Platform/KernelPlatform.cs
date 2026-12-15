@@ -1,7 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch;
-using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Io;
 
 namespace Basalt.Kernel.Platform
@@ -319,17 +318,7 @@ namespace Basalt.Kernel.Platform
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static void FlushCacheLineIfNeeded(ulong virtAddr, bool coherent)
         {
-            if (!coherent)
-            {
-                if (CpuIdFloor.HasClflushOpt)
-                {
-                    CpuNative.Clflush(virtAddr);
-                }
-                else
-                {
-                    CpuNative.ClflushLegacy(virtAddr);
-                }
-            }
+            ArchHal.FlushIommuTableCacheLine(virtAddr, coherent);
         }
 
         /// <summary>Updates hardware IOMMU context or device-table entry for <paramref name="bdf"/> and completes synchronous context and IOTLB invalidation.</summary>
@@ -348,7 +337,7 @@ namespace Basalt.Kernel.Platform
             byte agawCode,
             bool present)
         {
-            return IommuHardware.SyncDeviceContextAndFlush(unitIndex, bdf, domainId, slptRootPhys, agawCode, present);
+            return ArchHal.IommuSyncDomain(unitIndex, bdf, domainId, slptRootPhys, agawCode, present);
         }
 
         /// <summary>Executes a synchronous hardware IOTLB invalidation for <paramref name="domainId"/> on <paramref name="unitIndex"/>.</summary>
@@ -357,7 +346,7 @@ namespace Basalt.Kernel.Platform
         /// <returns>True once hardware confirmed IOTLB invalidation completion.</returns>
         internal static bool IommuSyncIotlb(byte unitIndex, ushort domainId)
         {
-            return IommuHardware.FlushIotlbSynchronous(unitIndex, domainId);
+            return ArchHal.IommuSyncIotlb(unitIndex, domainId);
         }
 
         /// <summary>Executes a page-selective or domain-selective synchronous IOTLB invalidation for a DMA mapping update.</summary>
@@ -370,7 +359,7 @@ namespace Basalt.Kernel.Platform
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static bool IommuSyncIotlbRange(byte unitIndex, ushort domainId, ulong iova, uint pageCount, bool wasPresent)
         {
-            return IommuHardware.FlushIotlbRangeSynchronous(unitIndex, domainId, iova, pageCount, wasPresent);
+            return ArchHal.IommuSyncIotlbRange(unitIndex, domainId, iova, pageCount, wasPresent);
         }
 
         /// <summary>Programs an IOMMU interrupt-remapping entry, flushes IEC synchronously, and updates the hardware MSI-X table entry.</summary>
@@ -389,56 +378,29 @@ namespace Basalt.Kernel.Platform
             ulong msixEntryPhys,
             bool enable)
         {
-            return IommuHardware.ProgramIrteAndMsix(unitIndex, irteIndex, bdf, cpuVector, msixEntryPhys, enable);
+            return ArchHal.IommuProgramIrteAndMsix(unitIndex, irteIndex, bdf, cpuVector, msixEntryPhys, enable);
         }
 
-        /// <summary>Issues a hardware platform reset via ACPI FADT RESET_REG and PCI port 0x0CF9, then halts.</summary>
+        /// <summary>Issues a hardware platform reset and halts.</summary>
         internal static void HardwareReset()
         {
-            if (AcpiMadt.ResetRegSupported && AcpiMadt.ResetRegAddr != 0UL)
-            {
-                if (AcpiMadt.ResetRegSpace == 1 && AcpiMadt.ResetRegAddr <= 0xFFFFUL)
-                {
-                    CpuNative.OutByte((ushort)AcpiMadt.ResetRegAddr, AcpiMadt.ResetValue);
-                }
-                else if (AcpiMadt.ResetRegSpace == 0 && AcpiMadt.ResetRegAddr < PciConfig.MaxDirectMapMmioPhys)
-                {
-                    PageTables.MapKernelMmio4K(AcpiMadt.ResetRegAddr);
-                    FlushTlbGlobal();
-                    WriteMmioU8(AcpiMadt.ResetRegAddr, AcpiMadt.ResetValue);
-                }
-            }
-            CpuNative.OutByte(0x0CF9, 0x06);
-            CpuNative.HaltLoop();
+            ArchHal.HardwareReset();
         }
 
-        /// <summary>Halts all other online processors and either exits QEMU (when running under a hypervisor), reboots on bare metal when configured, or halts forever.</summary>
-        /// <param name="exitCode">Exit code written to QEMU isa-debug-exit port 0xF4 when a hypervisor is present.</param>
+        /// <summary>Halts all other online processors and either exits QEMU/VM, reboots on bare metal when configured, or halts forever.</summary>
+        /// <param name="exitCode">Diagnostic exit code.</param>
         internal static void HaltOrQemuExit(byte exitCode)
         {
-            LocalApic.HaltOtherCpus();
-            if (CpuIdFloor.IsHypervisorPresent)
-            {
-                CpuNative.QemuExit(exitCode);
-            }
-            if (RebootOnHalt)
-            {
-                if (LocalApic.TscHz != 0UL)
-                {
-                    LocalApic.DelayMicroseconds(2_000_000UL);
-                }
-                HardwareReset();
-            }
-            CpuNative.HaltLoop();
+            ArchHal.HaltOrPlatformExit(exitCode, RebootOnHalt);
         }
 
         /// <summary>Logs a fatal kernel panic message, renders a diagnostic banner on GOP, halts all other cores, and exits QEMU or halts.</summary>
         /// <param name="message">The diagnostic panic message.</param>
         internal static void Panic(string message)
         {
-            LocalApic.HaltOtherCpus();
-            SerialCom1.WriteUnlocked("[PANIC] ");
-            SerialCom1.WriteLineUnlocked(message);
+            ArchHal.HaltOtherCpus();
+            ArchHal.SerialWriteUnlocked("[PANIC] ");
+            ArchHal.SerialWriteLineUnlocked(message);
             GopConsole.FillBanner(0x00CC2222u, 32);
             GopConsole.RenderBootFailureSummary("KERNEL_PANIC", 0xDEADUL, 0UL);
             HaltOrQemuExit(0x21);

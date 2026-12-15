@@ -1,0 +1,868 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+
+namespace Basalt.Verify
+{
+    /// <summary>Runs live headless qemu-system-aarch64 verification against BOOTAA64.EFI across kernel check modes, SMMUv3 DMA isolation, and ARM64 Shippable Base OS.</summary>
+    internal static class QemuArm64CheckRunner
+    {
+        /// <summary>Higher-half Ring-0 direct map base verified on PC, SP, and TPIDR_EL1.</summary>
+        private const ulong HigherHalfBase = 0xFFFF_8000_0000_0000UL;
+
+        /// <summary>Packed 8-byte ASCII image tag for KERNCHK.EXE.</summary>
+        private const ulong ImageTagKernChk = 0x004B_4843_4E52_454BUL;
+
+        /// <summary>Packed 8-byte ASCII image tag for SUPERVISOR.EXE.</summary>
+        private const ulong ImageTagSupervisor = 0x5349_5652_4550_5553UL;
+
+        /// <summary>Expected serial exit banner emitted by ArchHalArm64 before PSCI SYSTEM_OFF on clean pass.</summary>
+        private const string PassExitMarker = "[BASALT-EXIT] code=0x0000000000000010";
+
+        /// <summary>Executes the full live ARM64 QEMU verification suite when qemu-system-aarch64 and edk2-aarch64 are available on the host.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="imageBuilderDll">Compiled Basalt.ImageBuilder.dll path.</param>
+        /// <param name="bootArm64Efi">Immutable BOOTAA64.EFI path.</param>
+        /// <param name="expectedSeed">Expected 64-bit deterministic seed reported by boot/config.</param>
+        /// <param name="seedHex">Hexadecimal 64-bit seed string.</param>
+        /// <param name="explicitArm64Mode">True when arm64-checks was explicitly requested and missing QEMU must fail.</param>
+        internal static void RunAll(
+            string repoRoot,
+            string imageBuilderDll,
+            string bootArm64Efi,
+            ulong expectedSeed,
+            string seedHex,
+            bool explicitArm64Mode)
+        {
+            if (!TryLocateArm64QemuAndFirmware(out string qemuPath, out string firmwarePath, out bool isPflashRaw))
+            {
+                if (explicitArm64Mode)
+                {
+                    throw new InvalidOperationException("ARM64 verification requested, but qemu-system-aarch64 or edk2-aarch64 firmware was not found on host");
+                }
+                Console.WriteLine("[VERIFY] Skipping live ARM64 QEMU checks (qemu-system-aarch64 or edk2-aarch64 not installed on host)");
+                return;
+            }
+
+            string expectedSha256 = ProcessRunner.ComputeSha256(bootArm64Efi);
+
+            string[] checkModes =
+            [
+                "early-boot",
+                "memory-caps",
+                "smp-preempt",
+                "ipc-supervisor",
+                "pico-isolation",
+                "iommu-dma",
+                "abi-chaos"
+            ];
+
+            foreach (string mode in checkModes)
+            {
+                RunKernelCheckMode(repoRoot, imageBuilderDll, bootArm64Efi, expectedSha256, qemuPath, firmwarePath, isPflashRaw, mode, expectedSeed, seedHex);
+            }
+
+            RunArm64ShippableBaseChecks(repoRoot, imageBuilderDll, bootArm64Efi, expectedSha256, qemuPath, firmwarePath, isPflashRaw);
+
+            if (!string.Equals(ProcessRunner.ComputeSha256(bootArm64Efi), expectedSha256, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("BOOTAA64.EFI digest changed across multi-mode ARM64 QEMU runs");
+            }
+            Console.WriteLine($"[VERIFY] ARM64 live QEMU suite passed all modes (boot={expectedSha256.Substring(0, 12)})");
+        }
+
+        /// <summary>Locates qemu-system-aarch64 on PATH and an edk2-aarch64 UEFI firmware image on the host.</summary>
+        /// <param name="qemuPath">Resolved path to qemu-system-aarch64.</param>
+        /// <param name="firmwarePath">Resolved path to QEMU_EFI.fd or QEMU_EFI-pflash.raw.</param>
+        /// <param name="isPflashRaw">True when the firmware must be attached as a 64 MiB read-only pflash drive instead of -bios.</param>
+        /// <returns>True when both qemu-system-aarch64 and edk2-aarch64 firmware exist.</returns>
+        private static bool TryLocateArm64QemuAndFirmware(out string qemuPath, out string firmwarePath, out bool isPflashRaw)
+        {
+            qemuPath = string.Empty;
+            firmwarePath = string.Empty;
+            isPflashRaw = false;
+
+            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+            foreach (string dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string candidate = Path.Combine(dir, "qemu-system-aarch64");
+                if (File.Exists(candidate))
+                {
+                    qemuPath = candidate;
+                    break;
+                }
+            }
+            if (qemuPath.Length == 0)
+            {
+                return false;
+            }
+
+            string[] fdCandidates =
+            [
+                "/usr/share/edk2/aarch64/QEMU_EFI.fd",
+                "/usr/share/edk2-armvirt/aarch64/QEMU_EFI.fd",
+                "/usr/share/AAVMF/AAVMF_CODE.fd",
+                "/usr/share/qemu-efi-aarch64/QEMU_EFI.fd",
+                "/usr/share/edk2/aarch64/QEMU_CODE.fd"
+            ];
+            foreach (string fw in fdCandidates)
+            {
+                if (File.Exists(fw))
+                {
+                    firmwarePath = fw;
+                    isPflashRaw = false;
+                    return true;
+                }
+            }
+
+            string[] rawCandidates =
+            [
+                "/usr/share/edk2/aarch64/QEMU_EFI-pflash.raw",
+                "/usr/share/edk2-armvirt/aarch64/QEMU_EFI-pflash.raw"
+            ];
+            foreach (string fw in rawCandidates)
+            {
+                if (File.Exists(fw))
+                {
+                    firmwarePath = fw;
+                    isPflashRaw = true;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>Repacks BOOT.CFG for one ARM64 kernel check profile, executes QEMU, and validates @EVENT telemetry and double-entry audits.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="imageBuilderDll">Compiled Basalt.ImageBuilder.dll path.</param>
+        /// <param name="bootArm64Efi">Immutable BOOTAA64.EFI path.</param>
+        /// <param name="expectedSha256">Expected immutable SHA-256 digest of BOOTAA64.EFI.</param>
+        /// <param name="qemuPath">Path to qemu-system-aarch64.</param>
+        /// <param name="firmwarePath">Path to edk2-aarch64 firmware.</param>
+        /// <param name="isPflashRaw">True to attach firmware via pflash.</param>
+        /// <param name="runMode">Kernel check mode name.</param>
+        /// <param name="expectedSeed">Expected 64-bit deterministic seed.</param>
+        /// <param name="seedHex">Hexadecimal seed string.</param>
+        private static void RunKernelCheckMode(
+            string repoRoot,
+            string imageBuilderDll,
+            string bootArm64Efi,
+            string expectedSha256,
+            string qemuPath,
+            string firmwarePath,
+            bool isPflashRaw,
+            string runMode,
+            ulong expectedSeed,
+            string seedHex)
+        {
+            string bootCfg = $"root=KERNCHK profile={runMode} seed={seedHex}";
+            ProcessRunner.RunChecked("dotnet", [
+                imageBuilderDll,
+                "--arch", "arm64",
+                "--repack-cfg-only",
+                "--boot-cfg", bootCfg
+            ], repoRoot);
+
+            if (!string.Equals(ProcessRunner.ComputeSha256(bootArm64Efi), expectedSha256, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("ARM64 repack modified BOOTAA64.EFI unexpectedly");
+            }
+
+            string espImg = Path.Combine(repoRoot, "artifacts", "basalt-arm64-esp.img");
+
+            if (runMode == "iommu-dma")
+            {
+                string noSmmuSerial = LaunchArm64QemuAndReadSerial(repoRoot, qemuPath, firmwarePath, isPflashRaw, espImg, "arm64-iommu-dma-noiommu", attachNvme: true, enableSmmuV3: false, timeoutMs: 120000);
+                List<TelemetryEvent> noSmmuEvents = TelemetryParser.Parse(noSmmuSerial);
+                AssertCommonArm64EarlyBootEvents(noSmmuEvents, "arm64-iommu-dma-noiommu");
+                AssertArm64SmpEvents(noSmmuEvents, "arm64-iommu-dma-noiommu", 4);
+                TelemetryEvent noInit = TelemetryParser.RequirePass(noSmmuEvents, "iommu", "init");
+                if (noInit.GetUInt64("active") != 0 || noInit.GetString("kind") != "none")
+                {
+                    throw new InvalidOperationException("ARM64 iommu-dma-noiommu expected active=0 kind=none");
+                }
+                AssertBaselineMatchedAudit(noSmmuEvents, "iommu_dma");
+                TelemetryParser.RequirePass(noSmmuEvents, "iommu_dma", "complete");
+                Console.WriteLine($"[VERIFY] QEMU ARM64 mode=iommu-dma-noiommu ok ({noSmmuEvents.Count} @EVENT records verified)");
+
+                string smmuSerial = LaunchArm64QemuAndReadSerial(repoRoot, qemuPath, firmwarePath, isPflashRaw, espImg, "arm64-iommu-dma-smmuv3", attachNvme: true, enableSmmuV3: true, timeoutMs: 120000);
+                List<TelemetryEvent> smmuEvents = TelemetryParser.Parse(smmuSerial);
+                AssertCommonArm64EarlyBootEvents(smmuEvents, "arm64-iommu-dma-smmuv3");
+                AssertArm64SmpEvents(smmuEvents, "arm64-iommu-dma-smmuv3", 4);
+                TelemetryEvent smmuInit = TelemetryParser.RequirePass(smmuEvents, "iommu", "init");
+                if (smmuInit.GetUInt64("active") != 1 || smmuInit.GetString("kind") != "smmuv3" || smmuInit.GetUInt64("iort") != 1 || smmuInit.GetUInt64("intremap") != 1)
+                {
+                    throw new InvalidOperationException($"ARM64 iommu-dma-smmuv3 telemetry mismatch: active={smmuInit.GetUInt64("active")} kind={smmuInit.GetString("kind")} iort={smmuInit.GetUInt64("iort")} intremap={smmuInit.GetUInt64("intremap")}");
+                }
+                AssertBaselineMatchedAudit(smmuEvents, "iommu_dma");
+                TelemetryParser.RequirePass(smmuEvents, "iommu_dma", "complete");
+                Console.WriteLine($"[VERIFY] QEMU ARM64 mode=iommu-dma-smmuv3 ok ({smmuEvents.Count} @EVENT records verified)");
+                return;
+            }
+
+            bool withSmmuNvme = runMode == "abi-chaos";
+            string serial = LaunchArm64QemuAndReadSerial(repoRoot, qemuPath, firmwarePath, isPflashRaw, espImg, "arm64-" + runMode, attachNvme: withSmmuNvme, enableSmmuV3: withSmmuNvme, timeoutMs: 120000);
+            List<TelemetryEvent> events = TelemetryParser.Parse(serial);
+            AssertCommonArm64EarlyBootEvents(events, "arm64-" + runMode);
+            AssertArm64SmpEvents(events, "arm64-" + runMode, 4);
+
+            TelemetryEvent cfg = TelemetryParser.RequirePass(events, "boot", "config");
+            if (cfg.GetUInt64("root_tag") != ImageTagKernChk || cfg.GetUInt64("seed") != expectedSeed)
+            {
+                throw new InvalidOperationException($"ARM64 mode={runMode} boot/config tag or seed mismatch");
+            }
+
+            if (runMode == "early-boot")
+            {
+                AssertAuditEvent(TelemetryParser.RequirePass(events, "early_boot", "audit_baseline"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+            }
+            else if (runMode == "memory-caps")
+            {
+                AssertBaselineMatchedAudit(events, "memory_caps");
+                TelemetryParser.RequirePass(events, "memory_caps", "complete");
+            }
+            else if (runMode == "smp-preempt")
+            {
+                AssertBaselineMatchedAudit(events, "smp_preempt");
+                TelemetryParser.RequirePass(events, "smp_preempt", "complete");
+            }
+            else if (runMode == "ipc-supervisor")
+            {
+                AssertBaselineMatchedAudit(events, "ipc_supervisor");
+                TelemetryParser.RequirePass(events, "ipc_supervisor", "complete");
+            }
+            else if (runMode == "pico-isolation")
+            {
+                TelemetryEvent adv = TelemetryParser.RequirePass(events, "pico_isolation", "arm64_pico_adversarial");
+                if (adv.GetUInt64("bad_rsp") != 1 ||
+                    adv.GetUInt64("bad_rip") != 1 ||
+                    adv.GetUInt64("non_pico") != 1 ||
+                    adv.GetUInt64("revoked_tf") != 1 ||
+                    adv.GetUInt64("leaked") != 0)
+                {
+                    throw new InvalidOperationException("ARM64 pico_isolation arm64_pico_adversarial telemetry mismatch");
+                }
+                AssertBaselineMatchedAudit(events, "pico_isolation");
+                TelemetryParser.RequirePass(events, "pico_isolation", "complete");
+            }
+            else if (runMode == "abi-chaos")
+            {
+                TelemetryParser.RequirePass(events, "abi_chaos", "abi_binary_compat_v1");
+                AssertBaselineMatchedAudit(events, "abi_chaos");
+                TelemetryParser.RequirePass(events, "abi_chaos", "complete");
+            }
+
+            Console.WriteLine($"[VERIFY] QEMU ARM64 mode={runMode} ok ({events.Count} @EVENT records verified)");
+        }
+
+        /// <summary>Runs the three ARM64 Shippable Base OS checks (auto-halt self-check, headless recovery boot, and interactive NVMe persistence + halt).</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="imageBuilderDll">Compiled Basalt.ImageBuilder.dll path.</param>
+        /// <param name="bootArm64Efi">Immutable BOOTAA64.EFI path.</param>
+        /// <param name="expectedSha256">Expected immutable SHA-256 digest of BOOTAA64.EFI.</param>
+        /// <param name="qemuPath">Path to qemu-system-aarch64.</param>
+        /// <param name="firmwarePath">Path to edk2-aarch64 firmware.</param>
+        /// <param name="isPflashRaw">True to attach firmware via pflash.</param>
+        private static void RunArm64ShippableBaseChecks(
+            string repoRoot,
+            string imageBuilderDll,
+            string bootArm64Efi,
+            string expectedSha256,
+            string qemuPath,
+            string firmwarePath,
+            bool isPflashRaw)
+        {
+            string baseEsp = Path.Combine(repoRoot, "artifacts", "basalt-arm64-base-esp.img");
+
+            try
+            {
+                ProcessRunner.RunChecked("dotnet", [
+                    imageBuilderDll,
+                    "--arch", "arm64",
+                    "--repack-cfg-only",
+                    "--base-only",
+                    "--boot-cfg", "root=SUPERVISOR profile=default auto_halt=1"
+                ], repoRoot);
+
+                string selfSerial = LaunchArm64QemuAndReadSerial(repoRoot, qemuPath, firmwarePath, isPflashRaw, baseEsp, "arm64-base-autohalt", attachNvme: true, enableSmmuV3: true, timeoutMs: 120000);
+                List<TelemetryEvent> selfEvents = TelemetryParser.Parse(selfSerial);
+                AssertCommonArm64EarlyBootEvents(selfEvents, "arm64-base-autohalt");
+                AssertArm64SmpEvents(selfEvents, "arm64-base-autohalt", 4);
+                TelemetryEvent selfCfg = TelemetryParser.RequirePass(selfEvents, "boot", "config");
+                if (selfCfg.GetUInt64("root_tag") != ImageTagSupervisor || selfCfg.GetUInt64("auto_halt") != 1)
+                {
+                    throw new InvalidOperationException("ARM64 Base OS auto_halt=1 config mismatch");
+                }
+                TelemetryEvent selfHandoff = TelemetryParser.RequirePass(selfEvents, "boot", "root_handoff");
+                if (selfHandoff.GetUInt64("images_verified") != 7)
+                {
+                    throw new InvalidOperationException($"ARM64 Base OS auto_halt=1 expected images_verified=7, got {selfHandoff.GetUInt64("images_verified")}");
+                }
+                AssertAuditEvent(TelemetryParser.RequirePass(selfEvents, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+                Console.WriteLine("[VERIFY] QEMU ARM64 Shippable Base OS (auto_halt=1, SMMUv3+NVMe) ok (images=7, delta=0)");
+
+                ProcessRunner.RunChecked("dotnet", [
+                    imageBuilderDll,
+                    "--arch", "arm64",
+                    "--repack-cfg-only",
+                    "--base-only",
+                    "--boot-cfg", "root=SUPERVISOR profile=default auto_halt=0"
+                ], repoRoot);
+
+                RunArm64BaseHeadlessCheck(repoRoot, qemuPath, firmwarePath, isPflashRaw, baseEsp);
+                RunArm64BaseInteractiveNvmeCheck(repoRoot, qemuPath, firmwarePath, isPflashRaw, baseEsp);
+
+                if (!string.Equals(ProcessRunner.ComputeSha256(bootArm64Efi), expectedSha256, StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException("ARM64 Base OS repacks modified BOOTAA64.EFI unexpectedly");
+                }
+            }
+            finally
+            {
+                ProcessRunner.RunChecked("dotnet", [
+                    imageBuilderDll,
+                    "--arch", "arm64",
+                    "--repack-cfg-only",
+                    "--base-only",
+                    "--boot-cfg", "root=SUPERVISOR profile=default auto_halt=0"
+                ], repoRoot);
+            }
+        }
+
+        /// <summary>Boots ARM64 Shippable Base OS completely headless (no display, no USB, no NIC) and verifies clean [PASS] BOOT_READY.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="qemuPath">Path to qemu-system-aarch64.</param>
+        /// <param name="firmwarePath">Path to edk2-aarch64 firmware.</param>
+        /// <param name="isPflashRaw">True to attach firmware via pflash.</param>
+        /// <param name="baseEsp">Path to artifacts/basalt-arm64-base-esp.img.</param>
+        private static void RunArm64BaseHeadlessCheck(
+            string repoRoot,
+            string qemuPath,
+            string firmwarePath,
+            bool isPflashRaw,
+            string baseEsp)
+        {
+            string nvmeImg = Path.Combine(repoRoot, "artifacts", "basalt-arm64-base-headless-nvme.img");
+            string serialLog = Path.Combine(repoRoot, "artifacts", "serial-arm64-base-headless.log");
+            PrepareDiskAndLog(nvmeImg, serialLog);
+
+            List<string> args = BuildCommonArm64Args(firmwarePath, isPflashRaw, baseEsp, serialLog, enableSmmuV3: true);
+            args.AddRange([
+                "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
+                "-device", "nvme,drive=nvmedisk,serial=deadbeef"
+            ]);
+
+            Console.WriteLine("[VERIFY] Launching QEMU ARM64 (TCG) for Shippable Base OS headless (gop=0)...");
+            using Process proc = StartQemu(qemuPath, args, repoRoot);
+            try
+            {
+                WaitForSerialMarker(proc, serialLog, "[PASS] BOOT_READY", 90000);
+                proc.Kill(entireProcessTree: true);
+                proc.WaitForExit(5000);
+
+                string serialOutput = File.ReadAllText(serialLog);
+                List<TelemetryEvent> events = TelemetryParser.Parse(serialOutput);
+                AssertCommonArm64EarlyBootEvents(events, "arm64-base-headless");
+                TelemetryEvent handoff = TelemetryParser.RequirePass(events, "boot", "root_handoff");
+                if (handoff.GetUInt64("images_verified") != 7)
+                {
+                    throw new InvalidOperationException($"ARM64 Base OS headless expected images_verified=7, got {handoff.GetUInt64("images_verified")}");
+                }
+                AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+                Console.WriteLine("[VERIFY] QEMU ARM64 Shippable Base OS headless (gop=0) ok (images=7, delta=0)");
+            }
+            finally
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+            }
+        }
+
+        /// <summary>Boots ARM64 Shippable Base OS with NVMe, xHCI USB keyboard, and QMP, writes a file to BasaltFS, syncs, halts cleanly, and verifies on-disk persistence.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="qemuPath">Path to qemu-system-aarch64.</param>
+        /// <param name="firmwarePath">Path to edk2-aarch64 firmware.</param>
+        /// <param name="isPflashRaw">True to attach firmware via pflash.</param>
+        /// <param name="baseEsp">Path to artifacts/basalt-arm64-base-esp.img.</param>
+        private static void RunArm64BaseInteractiveNvmeCheck(
+            string repoRoot,
+            string qemuPath,
+            string firmwarePath,
+            bool isPflashRaw,
+            string baseEsp)
+        {
+            string nvmeImg = Path.Combine(repoRoot, "artifacts", "basalt-arm64-base-nvme.img");
+            string serialLog = Path.Combine(repoRoot, "artifacts", "serial-arm64-base-boot.log");
+            string qmpSock = Path.Combine(repoRoot, "artifacts", "qmp-arm64-base-boot.sock");
+            PrepareDiskAndLog(nvmeImg, serialLog);
+            if (File.Exists(qmpSock))
+            {
+                File.Delete(qmpSock);
+            }
+
+            List<string> args = BuildCommonArm64Args(firmwarePath, isPflashRaw, baseEsp, serialLog, enableSmmuV3: true);
+            args.AddRange([
+                "-device", "ramfb",
+                "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
+                "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                "-device", "qemu-xhci,id=xhci,msix=on",
+                "-device", "usb-kbd,bus=xhci.0",
+                "-qmp", $"unix:{qmpSock},server=on,wait=off"
+            ]);
+
+            Console.WriteLine("[VERIFY] Launching QEMU ARM64 (TCG) for Shippable Base OS interactive (ramfb+NVMe+xHCI)...");
+            using Process proc = StartQemu(qemuPath, args, repoRoot);
+            try
+            {
+                WaitForSerialMarker(proc, serialLog, "[PASS] BOOT_READY", 90000);
+                SendQmpCommandLines(
+                    qmpSock,
+                    [
+                        "file write /work/arm64.txt text:\"arm64_nvme_ok\"",
+                        "volume sync",
+                        "system halt"
+                    ]);
+
+                if (!proc.WaitForExit(30000))
+                {
+                    proc.Kill(entireProcessTree: true);
+                    throw new InvalidOperationException("ARM64 Shippable Base OS did not halt after `system halt`");
+                }
+                proc.WaitForExit();
+                string serialOutput = File.ReadAllText(serialLog);
+                if (proc.ExitCode != 0 || !serialOutput.Contains(PassExitMarker, StringComparison.Ordinal))
+                {
+                    Console.Error.WriteLine(serialOutput);
+                    throw new InvalidOperationException($"ARM64 Shippable Base OS expected exit 0 and pass banner, got exit={proc.ExitCode}");
+                }
+
+                List<TelemetryEvent> events = TelemetryParser.Parse(serialOutput);
+                AssertCommonArm64EarlyBootEvents(events, "arm64-base-boot");
+                TelemetryEvent handoff = TelemetryParser.RequirePass(events, "boot", "root_handoff");
+                if (handoff.GetUInt64("images_verified") != 7)
+                {
+                    throw new InvalidOperationException($"ARM64 Base OS interactive expected images_verified=7, got {handoff.GetUInt64("images_verified")}");
+                }
+                AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+
+                byte[] diskBytes = File.ReadAllBytes(nvmeImg);
+                ulong sb0 = BitConverter.ToUInt64(diskBytes, 0);
+                ulong sb1 = BitConverter.ToUInt64(diskBytes, 4096);
+                if (sb0 != 0xBA5A174653563031UL && sb1 != 0xBA5A174653563031UL)
+                {
+                    throw new InvalidOperationException($"ARM64 Base OS NVMe disk missing BasaltFS v1 superblock magic (sb0=0x{sb0:X16}, sb1=0x{sb1:X16})");
+                }
+                if (diskBytes.AsSpan().IndexOf("arm64_nvme_ok"u8) < 0)
+                {
+                    throw new InvalidOperationException("ARM64 Base OS NVMe disk missing persisted file payload 'arm64_nvme_ok'");
+                }
+                Console.WriteLine("[VERIFY] QEMU ARM64 Shippable Base OS interactive (ramfb+NVMe+xHCI+BasaltFS persistence) ok (images=7, delta=0)");
+            }
+            finally
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+                if (File.Exists(qmpSock))
+                {
+                    File.Delete(qmpSock);
+                }
+            }
+        }
+
+        /// <summary>Launches one headless qemu-system-aarch64 run, enforces exit code 0 and clean pass exit banner, and returns full PL011 serial output.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="qemuPath">Path to qemu-system-aarch64.</param>
+        /// <param name="firmwarePath">Path to edk2-aarch64 firmware.</param>
+        /// <param name="isPflashRaw">True to attach firmware via pflash.</param>
+        /// <param name="espImg">Raw FAT32 ESP image path.</param>
+        /// <param name="runLabel">Diagnostic label for log file naming.</param>
+        /// <param name="attachNvme">True to attach an emulated 64 MiB NVMe PCIe drive.</param>
+        /// <param name="enableSmmuV3">True to enable QEMU ARM SMMUv3 in the virt machine.</param>
+        /// <param name="timeoutMs">Maximum run duration in milliseconds.</param>
+        /// <returns>Complete captured PL011 serial output.</returns>
+        private static string LaunchArm64QemuAndReadSerial(
+            string repoRoot,
+            string qemuPath,
+            string firmwarePath,
+            bool isPflashRaw,
+            string espImg,
+            string runLabel,
+            bool attachNvme,
+            bool enableSmmuV3,
+            int timeoutMs)
+        {
+            string serialLog = Path.Combine(repoRoot, "artifacts", $"serial-{runLabel}.log");
+            if (File.Exists(serialLog))
+            {
+                File.Delete(serialLog);
+            }
+
+            List<string> args = BuildCommonArm64Args(firmwarePath, isPflashRaw, espImg, serialLog, enableSmmuV3);
+            if (attachNvme)
+            {
+                string nvmeImg = Path.Combine(repoRoot, "artifacts", $"nvme-{runLabel}.img");
+                using (var fs = new FileStream(nvmeImg, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    fs.SetLength(64L * 1024L * 1024L);
+                }
+                args.AddRange([
+                    "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
+                    "-device", "nvme,drive=nvmedisk,serial=deadbeef"
+                ]);
+            }
+
+            Console.WriteLine($"[VERIFY] Launching QEMU ARM64 (TCG) for mode={runLabel}...");
+            using Process proc = StartQemu(qemuPath, args, repoRoot);
+            if (!proc.WaitForExit(timeoutMs))
+            {
+                proc.Kill(entireProcessTree: true);
+                if (File.Exists(serialLog))
+                {
+                    Console.Error.WriteLine(File.ReadAllText(serialLog));
+                }
+                throw new InvalidOperationException($"QEMU ARM64 {runLabel} timed out after {timeoutMs / 1000}s");
+            }
+            proc.WaitForExit();
+            string serialOutput = File.Exists(serialLog) ? File.ReadAllText(serialLog) : string.Empty;
+            if (proc.ExitCode != 0)
+            {
+                Console.Error.WriteLine(serialOutput);
+                throw new InvalidOperationException($"QEMU ARM64 {runLabel} expected exit code 0, got {proc.ExitCode}");
+            }
+            if (!serialOutput.Contains(PassExitMarker, StringComparison.Ordinal) ||
+                serialOutput.Contains("[PANIC]", StringComparison.Ordinal) ||
+                serialOutput.Contains("[FAIL]", StringComparison.Ordinal))
+            {
+                Console.Error.WriteLine(serialOutput);
+                throw new InvalidOperationException($"QEMU ARM64 {runLabel} failed or missed pass exit banner");
+            }
+            return serialOutput;
+        }
+
+        /// <summary>Builds the baseline qemu-system-aarch64 argument vector for QEMU virt with GICv3, ITS, optional SMMUv3, UEFI firmware, and ESP disk.</summary>
+        /// <param name="firmwarePath">Path to edk2-aarch64 firmware.</param>
+        /// <param name="isPflashRaw">True to attach firmware via pflash.</param>
+        /// <param name="espImg">Raw FAT32 ESP image path.</param>
+        /// <param name="serialLog">Serial log destination path.</param>
+        /// <param name="enableSmmuV3">True to enable QEMU SMMUv3.</param>
+        /// <returns>Mutable list of QEMU CLI arguments.</returns>
+        private static List<string> BuildCommonArm64Args(
+            string firmwarePath,
+            bool isPflashRaw,
+            string espImg,
+            string serialLog,
+            bool enableSmmuV3)
+        {
+            string machine = enableSmmuV3
+                ? "virt,gic-version=3,its=on,iommu=smmuv3"
+                : "virt,gic-version=3,its=on";
+            var args = new List<string>
+            {
+                "-nodefaults",
+                "-display", "none",
+                "-monitor", "none",
+                "-no-reboot",
+                "-machine", machine,
+                "-cpu", "max",
+                "-smp", "4",
+                "-m", "512M"
+            };
+            if (isPflashRaw)
+            {
+                args.AddRange(["-drive", $"if=pflash,format=raw,readonly=on,file={firmwarePath}"]);
+            }
+            else
+            {
+                args.AddRange(["-bios", firmwarePath]);
+            }
+            args.AddRange([
+                "-drive", $"if=none,id=esp,format=raw,file={espImg}",
+                "-device", "virtio-blk-pci,drive=esp,bootindex=1",
+                "-serial", $"file:{serialLog}"
+            ]);
+            return args;
+        }
+
+        /// <summary>Creates a fresh 64 MiB sparse disk image and deletes any stale serial log file.</summary>
+        /// <param name="diskPath">Target 64 MiB disk image path.</param>
+        /// <param name="serialLog">Serial log path to clear.</param>
+        private static void PrepareDiskAndLog(string diskPath, string serialLog)
+        {
+            if (File.Exists(serialLog))
+            {
+                File.Delete(serialLog);
+            }
+            using var fs = new FileStream(diskPath, FileMode.Create, FileAccess.Write, FileShare.None);
+            fs.SetLength(64L * 1024L * 1024L);
+        }
+
+        /// <summary>Starts a headless qemu-system-aarch64 child process with redirected stdio drained asynchronously.</summary>
+        /// <param name="qemuPath">Path to qemu-system-aarch64.</param>
+        /// <param name="args">QEMU CLI argument list.</param>
+        /// <param name="repoRoot">Working directory.</param>
+        /// <returns>Started <see cref="Process"/> handle.</returns>
+        private static Process StartQemu(string qemuPath, List<string> args, string repoRoot)
+        {
+            var psi = new ProcessStartInfo(qemuPath)
+            {
+                WorkingDirectory = repoRoot,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            foreach (string a in args)
+            {
+                psi.ArgumentList.Add(a);
+            }
+            Process proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to start {qemuPath}");
+            proc.StandardInput.Close();
+            proc.OutputDataReceived += (_, _) => { };
+            proc.ErrorDataReceived += (_, _) => { };
+            proc.BeginOutputReadLine();
+            proc.BeginErrorReadLine();
+            return proc;
+        }
+
+        /// <summary>Asserts mandatory ARM64 early-boot telemetry events, VMSAv8-64 W^X audit, higher-half transition, TPIDR_EL1, and double-entry frame conservation.</summary>
+        /// <param name="events">Parsed telemetry events.</param>
+        /// <param name="runLabel">Diagnostic mode label.</param>
+        private static void AssertCommonArm64EarlyBootEvents(List<TelemetryEvent> events, string runLabel)
+        {
+            TelemetryEvent uefiEnv = TelemetryParser.RequirePass(events, "early_boot", "uefi_env");
+            if (uefiEnv.GetUInt64("rev") < 0x00020000UL)
+            {
+                throw new InvalidOperationException($"Mode {runLabel}: UEFI revision below 2.0");
+            }
+            TelemetryEvent floor = TelemetryParser.RequirePass(events, "early_boot", "cpu_floor");
+            if (floor.GetString("arch") != "arm64")
+            {
+                throw new InvalidOperationException($"Mode {runLabel}: expected cpu_floor arch=arm64");
+            }
+            TelemetryParser.RequirePass(events, "early_boot", "acpi_rsdp");
+            TelemetryParser.RequirePass(events, "early_boot", "exit_boot_services");
+            if (TelemetryParser.RequirePass(events, "early_boot", "phys_alloc").GetUInt64("free") < 1024)
+            {
+                throw new InvalidOperationException($"Mode {runLabel}: physical allocator free frames < 1024");
+            }
+            TelemetryEvent wx = TelemetryParser.RequirePass(events, "early_boot", "pml4_wx");
+            if (wx.GetUInt64("rwx") != 0 || wx.GetUInt64("sup") != 0 || wx.GetUInt64("leaves") == 0)
+            {
+                throw new InvalidOperationException($"Mode {runLabel}: ARM64 VMSAv8-64 W^X telemetry invalid");
+            }
+            TelemetryEvent hh = TelemetryParser.RequirePass(events, "early_boot", "higher_half");
+            if (hh.GetUInt64("rip") < HigherHalfBase || hh.GetUInt64("rsp") < HigherHalfBase || hh.GetUInt64("relocs") == 0)
+            {
+                throw new InvalidOperationException($"Mode {runLabel}: ARM64 higher_half telemetry invalid");
+            }
+            TelemetryEvent cpu = TelemetryParser.RequirePass(events, "early_boot", "cpu_local");
+            if (cpu.GetUInt64("tpidr_el1") < HigherHalfBase || cpu.GetUInt64("frames") == 0)
+            {
+                throw new InvalidOperationException($"Mode {runLabel}: ARM64 cpu_local TPIDR_EL1 invalid");
+            }
+            AssertAuditEvent(TelemetryParser.RequirePass(events, "early_boot", "audit"), expectTasksZero: true, expectVmosZero: true, expectLiveNonZero: false);
+            TelemetryParser.RequirePass(events, "early_boot", "complete");
+        }
+
+        /// <summary>Asserts ARM64 ACPI MADT, ARM Generic Timer, and PSCI SMP online bring-up telemetry.</summary>
+        /// <param name="events">Parsed telemetry events.</param>
+        /// <param name="runLabel">Diagnostic mode label.</param>
+        /// <param name="expectedCpus">Expected online processor count.</param>
+        private static void AssertArm64SmpEvents(List<TelemetryEvent> events, string runLabel, ulong expectedCpus)
+        {
+            TelemetryEvent madt = TelemetryParser.RequirePass(events, "smp", "acpi_madt");
+            if (madt.GetUInt64("cpus") != expectedCpus)
+            {
+                throw new InvalidOperationException($"Mode {runLabel}: expected {expectedCpus} MADT GICC CPUs, got {madt.GetUInt64("cpus")}");
+            }
+            TelemetryEvent timer = TelemetryParser.RequirePass(events, "smp", "lapic_timer");
+            if (timer.GetUInt64("tsc_hz") == 0)
+            {
+                throw new InvalidOperationException($"Mode {runLabel}: ARM Generic Timer CNTFRQ_EL0 is zero");
+            }
+            TelemetryEvent online = TelemetryParser.RequirePass(events, "smp", "smp_online");
+            if (online.GetUInt64("online") != expectedCpus)
+            {
+                throw new InvalidOperationException($"Mode {runLabel}: expected {expectedCpus} online ARM64 CPUs, got {online.GetUInt64("online")}");
+            }
+        }
+
+        /// <summary>Asserts a double-entry kernel audit record reports zero delta, zero RWX/supervisor/handle violations, and expected task/VMO state.</summary>
+        /// <param name="ev">Parsed audit telemetry event.</param>
+        /// <param name="expectTasksZero">True when live tasks must be zero.</param>
+        /// <param name="expectVmosZero">True when live VMOs must be zero.</param>
+        /// <param name="expectLiveNonZero">True when live tasks and VMOs must be non-zero.</param>
+        private static void AssertAuditEvent(TelemetryEvent ev, bool expectTasksZero, bool expectVmosZero, bool expectLiveNonZero)
+        {
+            if (ev.GetUInt64("delta") != 0 ||
+                ev.GetUInt64("rwx") != 0 ||
+                ev.GetUInt64("sup") != 0 ||
+                ev.GetUInt64("handles") != 0)
+            {
+                throw new InvalidOperationException($"ARM64 audit failure: delta={ev.GetUInt64("delta")} rwx={ev.GetUInt64("rwx")} sup={ev.GetUInt64("sup")} handles={ev.GetUInt64("handles")}");
+            }
+            if (expectTasksZero && ev.GetUInt64("tasks") != 0)
+            {
+                throw new InvalidOperationException($"ARM64 audit expected 0 tasks, got {ev.GetUInt64("tasks")}");
+            }
+            if (expectVmosZero && ev.GetUInt64("vmos") != 0)
+            {
+                throw new InvalidOperationException($"ARM64 audit expected 0 VMOs, got {ev.GetUInt64("vmos")}");
+            }
+            if (expectLiveNonZero && (ev.GetUInt64("tasks") == 0 || ev.GetUInt64("vmos") == 0))
+            {
+                throw new InvalidOperationException($"ARM64 audit expected live tasks and VMOs, got tasks={ev.GetUInt64("tasks")} vmos={ev.GetUInt64("vmos")}");
+            }
+        }
+
+        /// <summary>Asserts final Ring-3 root audit matches pre-check baseline with zero frame or object leaks.</summary>
+        /// <param name="events">Parsed telemetry events.</param>
+        /// <param name="stage">Logical check stage name.</param>
+        private static void AssertBaselineMatchedAudit(List<TelemetryEvent> events, string stage)
+        {
+            TelemetryEvent baseEv = TelemetryParser.RequirePass(events, stage, "audit_baseline");
+            TelemetryEvent endEv = TelemetryParser.RequirePass(events, stage, "audit");
+            AssertAuditEvent(baseEv, expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+            AssertAuditEvent(endEv, expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+            if (endEv.GetUInt64("free") != baseEv.GetUInt64("free") ||
+                endEv.GetUInt64("tasks") != baseEv.GetUInt64("tasks") ||
+                endEv.GetUInt64("threads") != baseEv.GetUInt64("threads") ||
+                endEv.GetUInt64("vmos") != baseEv.GetUInt64("vmos") ||
+                endEv.GetUInt64("iommu") != baseEv.GetUInt64("iommu"))
+            {
+                throw new InvalidOperationException($"ARM64 audit leak on {stage}: baseline free={baseEv.GetUInt64("free")} != end free={endEv.GetUInt64("free")}");
+            }
+        }
+
+        /// <summary>Polls <paramref name="serialLog"/> until <paramref name="marker"/> appears or <paramref name="timeoutMs"/> elapses.</summary>
+        /// <param name="proc">Running QEMU process.</param>
+        /// <param name="serialLog">Path to serial output log file.</param>
+        /// <param name="marker">Substring marker to wait for.</param>
+        /// <param name="timeoutMs">Maximum wait milliseconds.</param>
+        private static void WaitForSerialMarker(Process proc, string serialLog, string marker, int timeoutMs)
+        {
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < timeoutMs)
+            {
+                if (File.Exists(serialLog))
+                {
+                    string text = File.ReadAllText(serialLog);
+                    if (text.Contains(marker, StringComparison.Ordinal))
+                    {
+                        return;
+                    }
+                }
+                if (proc.HasExited)
+                {
+                    string log = File.Exists(serialLog) ? File.ReadAllText(serialLog) : string.Empty;
+                    Console.Error.WriteLine(log);
+                    throw new InvalidOperationException($"QEMU ARM64 exited early with code {proc.ExitCode} before reaching '{marker}'");
+                }
+                Thread.Sleep(50);
+            }
+            string finalLog = File.Exists(serialLog) ? File.ReadAllText(serialLog) : string.Empty;
+            Console.Error.WriteLine(finalLog);
+            throw new InvalidOperationException($"QEMU ARM64 timed out after {timeoutMs / 1000}s waiting for '{marker}'");
+        }
+
+        /// <summary>Types one or more ASCII command lines followed by Enter into a live QEMU guest via one QMP session.</summary>
+        /// <param name="qmpSock">Path to the QEMU QMP UNIX domain socket.</param>
+        /// <param name="commands">Ordered printable ASCII command lines.</param>
+        private static void SendQmpCommandLines(string qmpSock, string[] commands)
+        {
+            using var sock = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            sock.Connect(new UnixDomainSocketEndPoint(qmpSock));
+            using var stream = new NetworkStream(sock, ownsSocket: false);
+            using var reader = new StreamReader(stream, Encoding.ASCII);
+            using var writer = new StreamWriter(stream, Encoding.ASCII) { AutoFlush = true, NewLine = "\n" };
+
+            if (reader.ReadLine() == null)
+            {
+                throw new InvalidOperationException("QMP socket closed before greeting");
+            }
+            writer.WriteLine("{\"execute\":\"qmp_capabilities\"}");
+            if (reader.ReadLine() == null)
+            {
+                throw new InvalidOperationException("QMP socket closed during capability handshake");
+            }
+
+            for (int c = 0; c < commands.Length; c++)
+            {
+                string command = commands[c];
+                bool isLast = c == commands.Length - 1;
+                foreach (char ch in command)
+                {
+                    SendQmpAsciiChar(writer, reader, ch);
+                }
+                SendQmpKeyTap(writer, reader, "ret", allowCloseOnRelease: isLast);
+                if (!isLast)
+                {
+                    Thread.Sleep(500);
+                }
+            }
+        }
+
+        /// <summary>Translates one printable ASCII character to a QEMU QKeyCode sequence and sends it via QMP.</summary>
+        /// <param name="writer">QMP command stream writer.</param>
+        /// <param name="reader">QMP response stream reader.</param>
+        /// <param name="ch">Printable ASCII character to type.</param>
+        private static void SendQmpAsciiChar(StreamWriter writer, StreamReader reader, char ch)
+        {
+            (string qcode, bool shifted) = ch switch
+            {
+                ' ' => ("spc", false),
+                '/' => ("slash", false),
+                '.' => ("dot", false),
+                '-' => ("minus", false),
+                '_' => ("minus", true),
+                ':' => ("semicolon", true),
+                '"' => ("apostrophe", true),
+                >= 'A' and <= 'Z' => (char.ToLowerInvariant(ch).ToString(), true),
+                _ => (ch.ToString(), false)
+            };
+            if (!shifted)
+            {
+                SendQmpKeyTap(writer, reader, qcode, allowCloseOnRelease: false);
+                return;
+            }
+            writer.WriteLine("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"key\",\"data\":{\"down\":true,\"key\":{\"type\":\"qcode\",\"data\":\"shift\"}}}]}}");
+            _ = reader.ReadLine();
+            Thread.Sleep(25);
+            SendQmpKeyTap(writer, reader, qcode, allowCloseOnRelease: false);
+            writer.WriteLine("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"key\",\"data\":{\"down\":false,\"key\":{\"type\":\"qcode\",\"data\":\"shift\"}}}]}}");
+            _ = reader.ReadLine();
+            Thread.Sleep(25);
+        }
+
+        /// <summary>Sends a key-down and key-up QMP input-send-event pair for one QKeyCode.</summary>
+        /// <param name="writer">QMP command stream writer.</param>
+        /// <param name="reader">QMP response stream reader.</param>
+        /// <param name="qcode">QEMU QKeyCode token.</param>
+        /// <param name="allowCloseOnRelease">True when the guest may power off immediately on key-down.</param>
+        private static void SendQmpKeyTap(StreamWriter writer, StreamReader reader, string qcode, bool allowCloseOnRelease)
+        {
+            writer.WriteLine($"{{\"execute\":\"input-send-event\",\"arguments\":{{\"events\":[{{\"type\":\"key\",\"data\":{{\"down\":true,\"key\":{{\"type\":\"qcode\",\"data\":\"{qcode}\"}}}}}}]}}}}");
+            _ = reader.ReadLine();
+            Thread.Sleep(30);
+            try
+            {
+                writer.WriteLine($"{{\"execute\":\"input-send-event\",\"arguments\":{{\"events\":[{{\"type\":\"key\",\"data\":{{\"down\":false,\"key\":{{\"type\":\"qcode\",\"data\":\"{qcode}\"}}}}}}]}}}}");
+                _ = reader.ReadLine();
+            }
+            catch (IOException) when (allowCloseOnRelease)
+            {
+                return;
+            }
+            Thread.Sleep(30);
+        }
+    }
+}

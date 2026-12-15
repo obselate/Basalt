@@ -1,4 +1,5 @@
-using Basalt.Kernel.Arch.X86_64;
+using Basalt.Kernel.Arch;
+using Basalt.Kernel.Platform;
 using Basalt.Kernel.Uefi;
 
 namespace Basalt.Kernel.Memory
@@ -101,7 +102,7 @@ namespace Basalt.Kernel.Memory
                 Telemetry.Begin("early_boot", "phys_alloc", "fail");
                 Telemetry.FieldDec("free", 0UL);
                 Telemetry.End();
-                SerialCom1.WriteLine("[FAIL] Could not place dynamic physical frame bitmaps");
+                ArchHal.SerialWriteLine("[FAIL] Could not place dynamic physical frame bitmaps");
                 return false;
             }
 
@@ -150,7 +151,7 @@ namespace Basalt.Kernel.Memory
                 Telemetry.Begin("early_boot", "phys_alloc", "fail");
                 Telemetry.FieldDec("free", PhysicalAllocator.FreeFrameCount);
                 Telemetry.End();
-                SerialCom1.WriteLine("[FAIL] Insufficient physical frames");
+                ArchHal.SerialWriteLine("[FAIL] Insufficient physical frames");
                 return false;
             }
 
@@ -162,11 +163,11 @@ namespace Basalt.Kernel.Memory
             Telemetry.FieldDec("reserve", PhysicalAllocator.RootEmergencyReserveFrames);
             Telemetry.End();
 
-            SerialCom1.Write("[BASALT] Physical allocator active (free=");
-            SerialCom1.WriteDec(PhysicalAllocator.FreeFrameCount);
-            SerialCom1.Write(" frames, bmp_words=");
-            SerialCom1.WriteDec((ulong)(uint)PhysicalAllocator.BitmapWordCount);
-            SerialCom1.WriteLine(")");
+            ArchHal.SerialWrite("[BASALT] Physical allocator active (free=");
+            ArchHal.SerialWriteDec(PhysicalAllocator.FreeFrameCount);
+            ArchHal.SerialWrite(" frames, bmp_words=");
+            ArchHal.SerialWriteDec((ulong)(uint)PhysicalAllocator.BitmapWordCount);
+            ArchHal.SerialWriteLine(")");
             return true;
         }
 

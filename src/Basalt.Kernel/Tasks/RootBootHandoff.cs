@@ -1,9 +1,10 @@
-using Basalt.Kernel.Arch.X86_64;
+using Basalt.Kernel.Arch;
 using Basalt.Kernel.Audit;
 using Basalt.Kernel.Capabilities;
 using Basalt.Kernel.Io;
 using Basalt.Kernel.Ipc;
 using Basalt.Kernel.Memory;
+using Basalt.Kernel.Platform;
 using Basalt.Kernel.Sched;
 using Basalt.Kernel.Sync;
 using Basalt.Kernel.Uefi;
@@ -99,8 +100,8 @@ namespace Basalt.Kernel.Tasks
             hdr.Magic = BasaltBootInfoHeader.ExpectedMagic;
             hdr.AbiVersion = 1u;
             hdr.HeaderBytes = (uint)sizeof(BasaltBootInfoHeader);
-            hdr.TscHz = LocalApic.TscHz != 0 ? LocalApic.TscHz : 2_000_000_000UL;
-            hdr.OnlineCpuCount = CpuLocal.OnlineCpuCount > 0 ? CpuLocal.OnlineCpuCount : 1u;
+            hdr.TscHz = ArchHal.CycleFrequencyHz;
+            hdr.OnlineCpuCount = ArchHal.OnlineCpuCount;
             hdr.IommuActive = IommuDomainStore.IsHardwareActive ? (byte)1 : (byte)0;
             hdr.IommuBackendKind = (byte)IommuDomainStore.BackendKind;
             hdr.InterruptRemapActive = IommuDomainStore.IsHardwareActive ? (byte)1 : (byte)0;
@@ -272,10 +273,9 @@ namespace Basalt.Kernel.Tasks
                 _persistentResultPtr != null &&
                 CpuNative.VolatileReadU64(_persistentResultPtr + 48) != 0UL)
             {
-                CpuLocalData* bsp = CpuLocal.GetCpuSlot(0u);
-                if (bsp != null && CpuLocal.Current()->CpuId != 0u)
+                if (CpuLocal.Current()->CpuId != 0u)
                 {
-                    LocalApic.SendIpi(bsp->ApicId, LocalApic.VectorReschedule);
+                    ArchHal.SendRescheduleIpi(0u);
                 }
             }
         }
@@ -293,33 +293,33 @@ namespace Basalt.Kernel.Tasks
                     _persistentSupThread->State == ThreadState.Exited ||
                     _persistentSupThread->State == ThreadState.Free)
                 {
-                    SerialCom1.WriteLine("[FAIL] Persistent root task exited unexpectedly");
+                    ArchHal.SerialWriteLine("[FAIL] Persistent root task exited unexpectedly");
                     GopConsole.FillBanner(0x00CC2222u, 32);
                     GopConsole.RenderBootFailureSummary("ROOT_EXIT_FAIL", 0UL, 0UL);
                     Platform.KernelPlatform.HaltOrQemuExit(0x21);
                 }
 
                 CpuNative.SaveAndDisableIrqs();
-                IommuHardware.DrainPendingFaults();
-                ulong nextWaitDeadline = ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(CpuNative.Rdtsc());
+                ArchHal.DrainPendingIommuFaults();
+                ulong nextWaitDeadline = ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(ArchHal.ReadCycleCounter());
                 if (Scheduler.TryRunNextOnCurrentCore())
                 {
                     continue;
                 }
                 if (HasPendingSystemCommand())
                 {
-                    CpuNative.RestoreIrqs(0x202UL);
+                    ArchHal.EnableIrqs();
                     continue;
                 }
                 if (nextWaitDeadline != TicklessPolicy.NoDeadline)
                 {
-                    LocalApic.ArmOneShotTscDeadline(nextWaitDeadline);
+                    ArchHal.ArmOneShotDeadline(nextWaitDeadline);
                 }
                 else
                 {
-                    LocalApic.DisarmTimer();
+                    ArchHal.DisarmTimer();
                 }
-                CpuNative.EnableIrqsAndHaltOnce();
+                ArchHal.EnableIrqsAndHaltOnce();
             }
         }
 
@@ -346,7 +346,7 @@ namespace Basalt.Kernel.Tasks
             if (cmd == 2UL)
             {
                 CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);
-                LocalApic.HaltOtherCpus();
+                ArchHal.HaltOtherCpus();
                 Platform.KernelPlatform.HardwareReset();
             }
             if (cmd == 3UL)
@@ -373,7 +373,7 @@ namespace Basalt.Kernel.Tasks
                 }
                 if (len > 0UL)
                 {
-                    SerialCom1.WriteAsciiBuffer(((byte*)_persistentResultPtr) + 0x400, (int)len);
+                    ArchHal.SerialWriteAsciiBuffer(((byte*)_persistentResultPtr) + 0x400, (int)len);
                 }
                 CpuNative.VolatileWriteU64(_persistentResultPtr + 47, 0UL);
                 CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);
@@ -405,7 +405,7 @@ namespace Basalt.Kernel.Tasks
             CpuNative.VolatileWriteU64(resultPtr + 63, rep.SupervisorBoundaryViolations);
             CpuNative.VolatileWriteU64(resultPtr + 64, rep.HandleIntegrityViolations);
             ulong timerCounters = ((ulong)Scheduler.ReadTotalTimerPreemptions() << 32) | Scheduler.ReadTotalTimerIrqs();
-            ulong hwCounters = (TlbShootdown.CompletedIpiAcks << 32) | (IommuHardware.TotalHardwareFaults & 0xFFFF_FFFFUL);
+            ulong hwCounters = (ArchHal.CompletedTlbIpiAcks << 32) | (ArchHal.TotalIommuHardwareFaults & 0xFFFF_FFFFUL);
             CpuNative.VolatileWriteU64(resultPtr + 65, timerCounters);
             CpuNative.VolatileWriteU64(resultPtr + 66, hwCounters);
         }

@@ -1,0 +1,657 @@
+using System;
+using System.IO;
+using System.Text;
+
+namespace Basalt.ImageBuilder
+{
+    /// <summary>Compiles the ARM64 Basalt Ring-0 kernel, Shippable Base OS SIPs, and verification SIPs into deterministic FAT32 UEFI ESP images.</summary>
+    internal static class Arm64ImageCompiler
+    {
+        /// <summary>Builds, repro-compiles, or repacks ARM64 UEFI images according to the parsed options.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="artifactsDir">Root artifacts output directory.</param>
+        /// <param name="ilcPath">Resolved path to the ilc 11.0.0 compiler executable.</param>
+        /// <param name="options">Parsed image-builder options.</param>
+        /// <param name="buildManagedSips">True to invoke dotnet build for shared managed SIP assemblies before ilc compilation.</param>
+        /// <param name="runProcess">Process runner callback.</param>
+        /// <returns>True on success.</returns>
+        internal static bool Execute(
+            string repoRoot,
+            string artifactsDir,
+            string ilcPath,
+            ImageBuilderOptions options,
+            bool buildManagedSips,
+            Action<string, string[], string> runProcess)
+        {
+            string arm64ObjDir = Path.Combine(artifactsDir, "obj", "arm64");
+            string efiBootDir = Path.Combine(artifactsDir, "efi-arm64", "EFI", "BOOT");
+            string efiBasaltDir = Path.Combine(artifactsDir, "efi-arm64", "EFI", "BASALT");
+
+            bool isRepro = options.CustomOutArm64Efi != null;
+            string bootEfi = options.CustomOutArm64Efi ?? Path.Combine(efiBootDir, "BOOTAA64.EFI");
+            string supervisorExe = isRepro ? Path.Combine(arm64ObjDir, "SUPERVISOR.repro.EXE") : Path.Combine(efiBasaltDir, "SUPERVISOR.EXE");
+            string nvmeExe = isRepro ? Path.Combine(arm64ObjDir, "NVME.repro.EXE") : Path.Combine(efiBasaltDir, "NVME.EXE");
+            string ahciExe = isRepro ? Path.Combine(arm64ObjDir, "AHCI.repro.EXE") : Path.Combine(efiBasaltDir, "AHCI.EXE");
+            string fsExe = isRepro ? Path.Combine(arm64ObjDir, "FS.repro.EXE") : Path.Combine(efiBasaltDir, "FS.EXE");
+            string xhciExe = isRepro ? Path.Combine(arm64ObjDir, "XHCI.repro.EXE") : Path.Combine(efiBasaltDir, "XHCI.EXE");
+            string netExe = isRepro ? Path.Combine(arm64ObjDir, "NET.repro.EXE") : Path.Combine(efiBasaltDir, "NET.EXE");
+            string consoleExe = isRepro ? Path.Combine(arm64ObjDir, "CONSOLE.repro.EXE") : Path.Combine(efiBasaltDir, "CONSOLE.EXE");
+            string kernChkExe = isRepro ? Path.Combine(arm64ObjDir, "KERNCHK.repro.EXE") : Path.Combine(efiBasaltDir, "KERNCHK.EXE");
+            string ringBenchExe = isRepro ? Path.Combine(arm64ObjDir, "RINGBENCH.repro.EXE") : Path.Combine(efiBasaltDir, "RINGBENCH.EXE");
+            string abiClientExe = isRepro ? Path.Combine(arm64ObjDir, "ABICLNT.repro.EXE") : Path.Combine(efiBasaltDir, "ABICLNT.EXE");
+
+            Directory.CreateDirectory(arm64ObjDir);
+            Directory.CreateDirectory(efiBootDir);
+            Directory.CreateDirectory(efiBasaltDir);
+
+            if (!options.RepackCfgOnly)
+            {
+                BuildKernel(repoRoot, ilcPath, arm64ObjDir, bootEfi, options.NoIncremental, runProcess);
+                BuildSips(
+                    repoRoot,
+                    ilcPath,
+                    arm64ObjDir,
+                    supervisorExe,
+                    nvmeExe,
+                    ahciExe,
+                    fsExe,
+                    xhciExe,
+                    netExe,
+                    consoleExe,
+                    kernChkExe,
+                    ringBenchExe,
+                    abiClientExe,
+                    buildManagedSips,
+                    options.NoIncremental,
+                    runProcess);
+            }
+
+            if (isRepro)
+            {
+                long reproSize = new FileInfo(bootEfi).Length;
+                Console.WriteLine($"[MKIMAGE] Built ARM64 repro {bootEfi} ({reproSize} bytes)");
+                return true;
+            }
+
+            if (options.RepackCfgOnly && options.BaseOnly)
+            {
+                return RepackBaseOsBootCfg(artifactsDir, options.BootCfgText);
+            }
+
+            if (!File.Exists(bootEfi) ||
+                !File.Exists(supervisorExe) ||
+                !File.Exists(nvmeExe) ||
+                !File.Exists(ahciExe) ||
+                !File.Exists(fsExe) ||
+                !File.Exists(xhciExe) ||
+                !File.Exists(netExe) ||
+                !File.Exists(consoleExe) ||
+                !File.Exists(kernChkExe) ||
+                !File.Exists(ringBenchExe) ||
+                !File.Exists(abiClientExe))
+            {
+                Console.Error.WriteLine("Missing required ARM64 EFI or SIP binaries for ESP packing");
+                return false;
+            }
+
+            string bootCfgPath = Path.Combine(efiBasaltDir, "BOOT.CFG");
+            string espImg = Path.Combine(artifactsDir, "basalt-arm64-esp.img");
+            PackVerifyEsp(
+                bootEfi,
+                supervisorExe,
+                nvmeExe,
+                ahciExe,
+                fsExe,
+                xhciExe,
+                netExe,
+                consoleExe,
+                kernChkExe,
+                ringBenchExe,
+                abiClientExe,
+                bootCfgPath,
+                espImg,
+                options.BootCfgText,
+                options.RepackCfgOnly);
+
+            if (!options.RepackCfgOnly)
+            {
+                StageAndPackBaseOs(
+                    artifactsDir,
+                    bootEfi,
+                    supervisorExe,
+                    nvmeExe,
+                    ahciExe,
+                    fsExe,
+                    xhciExe,
+                    netExe,
+                    consoleExe,
+                    ImageBuilderOptions.DefaultBootCfg);
+            }
+
+            return true;
+        }
+
+        /// <summary>Builds the ARM64 Ring-0 kernel assembly, runs ilc 11.0.0, assembles boot_trap_arm64.S, and links BOOTAA64.EFI with /Brepro /WX.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="ilcPath">Resolved ilc executable path.</param>
+        /// <param name="arm64ObjDir">ARM64 intermediate object directory.</param>
+        /// <param name="bootEfi">Destination PE32+ path for BOOTAA64.EFI.</param>
+        /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
+        /// <param name="runProcess">Process runner callback.</param>
+        private static void BuildKernel(
+            string repoRoot,
+            string ilcPath,
+            string arm64ObjDir,
+            string bootEfi,
+            bool noIncremental,
+            Action<string, string[], string> runProcess)
+        {
+            string kernelProj = Path.Combine(repoRoot, "src", "Basalt.Kernel", "Basalt.Kernel.csproj");
+            string[] buildArgs = noIncremental
+                ? ["build", kernelProj, "-c", "Release", "-p:BasaltTargetArch=arm64", "--no-incremental", "-warnaserror", "-nologo"]
+                : ["build", kernelProj, "-c", "Release", "-p:BasaltTargetArch=arm64", "-warnaserror", "-nologo"];
+            runProcess("dotnet", buildArgs, repoRoot);
+
+            string kernelBinDir = Path.Combine(repoRoot, "src", "Basalt.Kernel", "bin", "arm64", "Release", "net11.0");
+            string kernelDll = Path.Combine(kernelBinDir, "Basalt.Kernel.dll");
+            string zeroCoreDll = Path.Combine(kernelBinDir, "Basalt.ZeroCore.dll");
+            string kernelObj = Path.Combine(arm64ObjDir, "Basalt.Kernel.obj");
+            string trapAsm = Path.Combine(repoRoot, "src", "Basalt.Kernel", "Arch", "Arm64", "boot_trap_arm64.S");
+            string trapObj = Path.Combine(arm64ObjDir, "boot_trap_arm64.obj");
+
+            runProcess(ilcPath, [
+                kernelDll,
+                "-r", zeroCoreDll,
+                "--systemmodule:Basalt.ZeroCore",
+                "--targetos:windows",
+                "--targetarch:arm64",
+                "--instruction-set:base,-neon,-optimistic",
+                "--directpinvoke:boot_trap_arm64",
+                "--export-unmanaged-entrypoints",
+                "--reflectiondata:none",
+                "--stacktracedata:none",
+                "--noinlinetls",
+                "--noscan",
+                "--nativelib",
+                "-O",
+                "-o", kernelObj
+            ], repoRoot);
+
+            AssembleArm64(repoRoot, trapAsm, trapObj, runProcess);
+
+            string? outDir = Path.GetDirectoryName(bootEfi);
+            if (!string.IsNullOrEmpty(outDir))
+            {
+                Directory.CreateDirectory(outDir);
+            }
+
+            runProcess("lld-link", [
+                kernelObj,
+                trapObj,
+                $"/out:{bootEfi}",
+                "/machine:arm64",
+                "/subsystem:efi_application",
+                "/entry:EfiMain",
+                "/nodefaultlib",
+                "/base:0x100000",
+                "/Brepro",
+                "/WX"
+            ], repoRoot);
+        }
+
+        /// <summary>Compiles and links all 7 ARM64 Shippable Base OS SIPs and 3 ARM64 verification SIPs deterministically.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="ilcPath">Resolved ilc executable path.</param>
+        /// <param name="arm64ObjDir">ARM64 intermediate object directory.</param>
+        /// <param name="supervisorExe">Destination PE32+ path for SUPERVISOR.EXE.</param>
+        /// <param name="nvmeExe">Destination PE32+ path for NVME.EXE.</param>
+        /// <param name="ahciExe">Destination PE32+ path for AHCI.EXE.</param>
+        /// <param name="fsExe">Destination PE32+ path for FS.EXE.</param>
+        /// <param name="xhciExe">Destination PE32+ path for XHCI.EXE.</param>
+        /// <param name="netExe">Destination PE32+ path for NET.EXE.</param>
+        /// <param name="consoleExe">Destination PE32+ path for CONSOLE.EXE.</param>
+        /// <param name="kernChkExe">Destination PE32+ path for KERNCHK.EXE.</param>
+        /// <param name="ringBenchExe">Destination PE32+ path for RINGBENCH.EXE.</param>
+        /// <param name="abiClientExe">Destination PE32+ path for ABICLNT.EXE.</param>
+        /// <param name="buildManagedSips">True to run dotnet build on shared managed SIP assemblies first.</param>
+        /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
+        /// <param name="runProcess">Process runner callback.</param>
+        private static void BuildSips(
+            string repoRoot,
+            string ilcPath,
+            string arm64ObjDir,
+            string supervisorExe,
+            string nvmeExe,
+            string ahciExe,
+            string fsExe,
+            string xhciExe,
+            string netExe,
+            string consoleExe,
+            string kernChkExe,
+            string ringBenchExe,
+            string abiClientExe,
+            bool buildManagedSips,
+            bool noIncremental,
+            Action<string, string[], string> runProcess)
+        {
+            if (buildManagedSips)
+            {
+                string[] managedProjects = [
+                    Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.ZeroCore.SystemRuntime", "Basalt.ZeroCore.SystemRuntime.csproj"),
+                    Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.ZeroCore.InteropServices", "Basalt.ZeroCore.InteropServices.csproj"),
+                    Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.Sip.Heap", "Basalt.Sip.Heap.csproj"),
+                    Path.Combine(repoRoot, "user", "Sdk", "Runtime", "Basalt.Sip.Runtime", "Basalt.Sip.Runtime.csproj"),
+                    Path.Combine(repoRoot, "user", "Sdk", "Basalt.Sdk", "Basalt.Sdk.gsproj"),
+                    Path.Combine(repoRoot, "user", "Base", "Basalt.ConsoleCore", "Basalt.ConsoleCore.gsproj"),
+                    Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Supervisor", "Basalt.Sip.Supervisor.gsproj"),
+                    Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.NvmeDriver", "Basalt.Sip.NvmeDriver.gsproj"),
+                    Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.AhciDriver", "Basalt.Sip.AhciDriver.gsproj"),
+                    Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Fs", "Basalt.Sip.Fs.gsproj"),
+                    Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.UsbInput", "Basalt.Sip.UsbInput.gsproj"),
+                    Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Network", "Basalt.Sip.Network.gsproj"),
+                    Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Console", "Basalt.Sip.Console.gsproj"),
+                    Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.KernelChecks", "Basalt.Sip.KernelChecks.gsproj"),
+                    Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.RingBench", "Basalt.Sip.RingBench.gsproj"),
+                    Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.AbiClient", "Basalt.Sip.AbiClient.gsproj")
+                ];
+                foreach (string proj in managedProjects)
+                {
+                    string[] args = noIncremental
+                        ? ["build", proj, "-c", "Release", "--no-incremental", "-warnaserror", "-nologo"]
+                        : ["build", proj, "-c", "Release", "-warnaserror", "-nologo"];
+                    runProcess("dotnet", args, repoRoot);
+                }
+            }
+
+            string zeroCoreDll = Path.Combine(repoRoot, "src", "Basalt.ZeroCore", "bin", "Release", "net11.0", "Basalt.ZeroCore.dll");
+            string sysRuntimeDll = Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.ZeroCore.SystemRuntime", "bin", "Release", "net11.0", "System.Runtime.dll");
+            string sysInteropDll = Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.ZeroCore.InteropServices", "bin", "Release", "net11.0", "System.Runtime.InteropServices.dll");
+            string sipHeapDll = Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.Sip.Heap", "bin", "Release", "net11.0", "Basalt.Sip.Heap.dll");
+            string sipRuntimeDll = Path.Combine(repoRoot, "user", "Sdk", "Runtime", "Basalt.Sip.Runtime", "bin", "Release", "net11.0", "Basalt.Sip.Runtime.dll");
+            string basaltSdkDll = Path.Combine(repoRoot, "user", "Sdk", "Basalt.Sdk", "bin", "Release", "net11.0", "Basalt.Sdk.dll");
+            string consoleCoreDll = Path.Combine(repoRoot, "user", "Base", "Basalt.ConsoleCore", "bin", "Release", "net11.0", "Basalt.ConsoleCore.dll");
+
+            string sipAbiObj = Path.Combine(arm64ObjDir, "sip_abi_arm64.obj");
+            string supHelperObj = Path.Combine(arm64ObjDir, "supervisor_helper_arm64.obj");
+            string benchWorkerObj = Path.Combine(arm64ObjDir, "ringbench_worker_arm64.obj");
+            string abiClientHelperObj = Path.Combine(arm64ObjDir, "abiclient_helper_arm64.obj");
+            string kernChkPayloadsObj = Path.Combine(arm64ObjDir, "check_payloads_arm64.obj");
+
+            AssembleArm64(repoRoot, Path.Combine(repoRoot, "user", "Sdk", "Arch", "arm64", "sip_abi.S"), sipAbiObj, runProcess);
+            AssembleArm64(repoRoot, Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Supervisor", "supervisor_helper_arm64.S"), supHelperObj, runProcess);
+            AssembleArm64(repoRoot, Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.RingBench", "ringbench_worker_arm64.S"), benchWorkerObj, runProcess);
+            AssembleArm64(repoRoot, Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.AbiClient", "abiclient_helper_arm64.S"), abiClientHelperObj, runProcess);
+            AssembleArm64(repoRoot, Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.KernelChecks", "check_payloads_arm64.S"), kernChkPayloadsObj, runProcess);
+
+            string[] sdkInputs = [basaltSdkDll];
+            string[] consoleInputs = [basaltSdkDll, consoleCoreDll];
+
+            string supObj = Path.Combine(arm64ObjDir, "Basalt.Sip.Supervisor.obj");
+            CompileAndLinkArm64Sip(
+                repoRoot, ilcPath,
+                Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Supervisor", "bin", "Release", "net11.0", "Basalt.Sip.Supervisor.dll"),
+                sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                supObj, [supObj, sipAbiObj, supHelperObj], supervisorExe, runProcess);
+
+            string nvmeObj = Path.Combine(arm64ObjDir, "Basalt.Sip.NvmeDriver.obj");
+            CompileAndLinkArm64Sip(
+                repoRoot, ilcPath,
+                Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.NvmeDriver", "bin", "Release", "net11.0", "Basalt.Sip.NvmeDriver.dll"),
+                sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                nvmeObj, [nvmeObj, sipAbiObj], nvmeExe, runProcess);
+
+            string ahciObj = Path.Combine(arm64ObjDir, "Basalt.Sip.AhciDriver.obj");
+            CompileAndLinkArm64Sip(
+                repoRoot, ilcPath,
+                Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.AhciDriver", "bin", "Release", "net11.0", "Basalt.Sip.AhciDriver.dll"),
+                sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                ahciObj, [ahciObj, sipAbiObj], ahciExe, runProcess);
+
+            string fsObj = Path.Combine(arm64ObjDir, "Basalt.Sip.Fs.obj");
+            CompileAndLinkArm64Sip(
+                repoRoot, ilcPath,
+                Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Fs", "bin", "Release", "net11.0", "Basalt.Sip.Fs.dll"),
+                sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                fsObj, [fsObj, sipAbiObj], fsExe, runProcess);
+
+            string xhciObj = Path.Combine(arm64ObjDir, "Basalt.Sip.UsbInput.obj");
+            CompileAndLinkArm64Sip(
+                repoRoot, ilcPath,
+                Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.UsbInput", "bin", "Release", "net11.0", "Basalt.Sip.UsbInput.dll"),
+                sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                xhciObj, [xhciObj, sipAbiObj], xhciExe, runProcess);
+
+            string netObj = Path.Combine(arm64ObjDir, "Basalt.Sip.Network.obj");
+            CompileAndLinkArm64Sip(
+                repoRoot, ilcPath,
+                Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Network", "bin", "Release", "net11.0", "Basalt.Sip.Network.dll"),
+                sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                netObj, [netObj, sipAbiObj], netExe, runProcess);
+
+            string consoleObj = Path.Combine(arm64ObjDir, "Basalt.Sip.Console.obj");
+            CompileAndLinkArm64Sip(
+                repoRoot, ilcPath,
+                Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Console", "bin", "Release", "net11.0", "Basalt.Sip.Console.dll"),
+                consoleInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                consoleObj, [consoleObj, sipAbiObj], consoleExe, runProcess);
+
+            string kernChkObj = Path.Combine(arm64ObjDir, "Basalt.Sip.KernelChecks.obj");
+            CompileAndLinkArm64Sip(
+                repoRoot, ilcPath,
+                Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.KernelChecks", "bin", "Release", "net11.0", "Basalt.Sip.KernelChecks.dll"),
+                sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                kernChkObj, [kernChkObj, sipAbiObj, kernChkPayloadsObj], kernChkExe, runProcess);
+
+            string benchObj = Path.Combine(arm64ObjDir, "Basalt.Sip.RingBench.obj");
+            CompileAndLinkArm64Sip(
+                repoRoot, ilcPath,
+                Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.RingBench", "bin", "Release", "net11.0", "Basalt.Sip.RingBench.dll"),
+                sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                benchObj, [benchObj, sipAbiObj, benchWorkerObj], ringBenchExe, runProcess);
+
+            string abiClientObj = Path.Combine(arm64ObjDir, "Basalt.Sip.AbiClient.obj");
+            CompileAndLinkArm64Sip(
+                repoRoot, ilcPath,
+                Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.AbiClient", "bin", "Release", "net11.0", "Basalt.Sip.AbiClient.dll"),
+                sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                abiClientObj, [abiClientObj, sipAbiObj, abiClientHelperObj], abiClientExe, runProcess);
+        }
+
+        /// <summary>Assembles one ARM64 Windows COFF assembly file with clang -Werror.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="asmPath">Source .S file path.</param>
+        /// <param name="outObjPath">Destination COFF .obj path.</param>
+        /// <param name="runProcess">Process runner callback.</param>
+        private static void AssembleArm64(
+            string repoRoot,
+            string asmPath,
+            string outObjPath,
+            Action<string, string[], string> runProcess)
+        {
+            runProcess("clang", [
+                "--target=aarch64-pc-windows-msvc",
+                "-Werror",
+                "-x", "assembler",
+                "-c", asmPath,
+                "-o", outObjPath
+            ], repoRoot);
+        }
+
+        /// <summary>Compiles one G# SIP assembly via ilc 11.0.0 for ARM64 and links it into a deterministic W^X PE32+ executable.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="ilcPath">Resolved ilc executable path.</param>
+        /// <param name="sipDll">Compiled G# SIP assembly path.</param>
+        /// <param name="extraInputDlls">Additional shared managed assemblies compiled into the native object.</param>
+        /// <param name="sipHeapDll">Path to Basalt.Sip.Heap.dll.</param>
+        /// <param name="sipRuntimeDll">Path to Basalt.Sip.Runtime.dll.</param>
+        /// <param name="zeroCoreDll">Path to Basalt.ZeroCore.dll.</param>
+        /// <param name="sysRuntimeDll">Path to System.Runtime type-forwarder facade.</param>
+        /// <param name="sysInteropDll">Path to System.Runtime.InteropServices type-forwarder facade.</param>
+        /// <param name="outObj">Destination COFF object file path.</param>
+        /// <param name="linkObjects">Ordered COFF object files passed to lld-link.</param>
+        /// <param name="outExe">Destination PE32+ executable path.</param>
+        /// <param name="runProcess">Process runner callback.</param>
+        private static void CompileAndLinkArm64Sip(
+            string repoRoot,
+            string ilcPath,
+            string sipDll,
+            string[] extraInputDlls,
+            string sipHeapDll,
+            string sipRuntimeDll,
+            string zeroCoreDll,
+            string sysRuntimeDll,
+            string sysInteropDll,
+            string outObj,
+            string[] linkObjects,
+            string outExe,
+            Action<string, string[], string> runProcess)
+        {
+            string[] ilcArgs = new string[extraInputDlls.Length + 23];
+            int idx = 0;
+            ilcArgs[idx++] = sipDll;
+            for (int i = 0; i < extraInputDlls.Length; i++)
+            {
+                ilcArgs[idx++] = extraInputDlls[i];
+            }
+            ilcArgs[idx++] = sipHeapDll;
+            ilcArgs[idx++] = sipRuntimeDll;
+            ilcArgs[idx++] = "-r";
+            ilcArgs[idx++] = zeroCoreDll;
+            ilcArgs[idx++] = "-r";
+            ilcArgs[idx++] = sysRuntimeDll;
+            ilcArgs[idx++] = "-r";
+            ilcArgs[idx++] = sysInteropDll;
+            ilcArgs[idx++] = "--systemmodule:Basalt.ZeroCore";
+            ilcArgs[idx++] = "--targetos:windows";
+            ilcArgs[idx++] = "--targetarch:arm64";
+            ilcArgs[idx++] = "--instruction-set:base,-optimistic";
+            ilcArgs[idx++] = "--directpinvoke:sip_abi";
+            ilcArgs[idx++] = "--export-unmanaged-entrypoints";
+            ilcArgs[idx++] = "--reflectiondata:none";
+            ilcArgs[idx++] = "--stacktracedata:none";
+            ilcArgs[idx++] = "--noinlinetls";
+            ilcArgs[idx++] = "--noscan";
+            ilcArgs[idx++] = "--nativelib";
+            ilcArgs[idx++] = "-O";
+            ilcArgs[idx++] = "-o";
+            ilcArgs[idx++] = outObj;
+
+            runProcess(ilcPath, ilcArgs, repoRoot);
+
+            string? outDir = Path.GetDirectoryName(outExe);
+            if (!string.IsNullOrEmpty(outDir))
+            {
+                Directory.CreateDirectory(outDir);
+            }
+
+            string[] linkArgs = new string[linkObjects.Length + 8];
+            for (int i = 0; i < linkObjects.Length; i++)
+            {
+                linkArgs[i] = linkObjects[i];
+            }
+            linkArgs[linkObjects.Length + 0] = $"/out:{outExe}";
+            linkArgs[linkObjects.Length + 1] = "/machine:arm64";
+            linkArgs[linkObjects.Length + 2] = "/subsystem:efi_application";
+            linkArgs[linkObjects.Length + 3] = "/entry:SipStart";
+            linkArgs[linkObjects.Length + 4] = "/nodefaultlib";
+            linkArgs[linkObjects.Length + 5] = "/base:0x140000000";
+            linkArgs[linkObjects.Length + 6] = "/Brepro";
+            linkArgs[linkObjects.Length + 7] = "/WX";
+
+            runProcess("lld-link", linkArgs, repoRoot);
+        }
+
+        /// <summary>Packs the ARM64 verification ESP image containing BOOTAA64.EFI, BOOT.CFG, Base OS SIPs, and verification SIPs.</summary>
+        /// <param name="bootEfi">Compiled BOOTAA64.EFI path.</param>
+        /// <param name="supervisorExe">Compiled ARM64 SUPERVISOR.EXE path.</param>
+        /// <param name="nvmeExe">Compiled ARM64 NVME.EXE path.</param>
+        /// <param name="ahciExe">Compiled ARM64 AHCI.EXE path.</param>
+        /// <param name="fsExe">Compiled ARM64 FS.EXE path.</param>
+        /// <param name="xhciExe">Compiled ARM64 XHCI.EXE path.</param>
+        /// <param name="netExe">Compiled ARM64 NET.EXE path.</param>
+        /// <param name="consoleExe">Compiled ARM64 CONSOLE.EXE path.</param>
+        /// <param name="kernChkExe">Compiled ARM64 KERNCHK.EXE path.</param>
+        /// <param name="ringBenchExe">Compiled ARM64 RINGBENCH.EXE path.</param>
+        /// <param name="abiClientExe">Compiled ARM64 ABICLNT.EXE path.</param>
+        /// <param name="bootCfgPath">Staged BOOT.CFG path.</param>
+        /// <param name="espImg">Destination raw FAT32 ESP image path.</param>
+        /// <param name="bootCfgText">ASCII configuration text written into BOOT.CFG.</param>
+        /// <param name="repackCfgOnly">True when logging a config-only repack.</param>
+        private static void PackVerifyEsp(
+            string bootEfi,
+            string supervisorExe,
+            string nvmeExe,
+            string ahciExe,
+            string fsExe,
+            string xhciExe,
+            string netExe,
+            string consoleExe,
+            string kernChkExe,
+            string ringBenchExe,
+            string abiClientExe,
+            string bootCfgPath,
+            string espImg,
+            string bootCfgText,
+            bool repackCfgOnly)
+        {
+            File.WriteAllText(bootCfgPath, bootCfgText.EndsWith('\n') ? bootCfgText : bootCfgText + "\n", Encoding.ASCII);
+
+            GptDiskFormatter.InitializeEspDisk(espImg);
+            Fat32PartitionWriter.WriteEspPartition(
+                espImg,
+                [new Fat32PartitionWriter.StagedFile("BOOTAA64.EFI", bootEfi)],
+                [
+                    new Fat32PartitionWriter.StagedFile("BOOT.CFG", bootCfgPath),
+                    new Fat32PartitionWriter.StagedFile("SUPERVISOR.EXE", supervisorExe),
+                    new Fat32PartitionWriter.StagedFile("NVME.EXE", nvmeExe),
+                    new Fat32PartitionWriter.StagedFile("AHCI.EXE", ahciExe),
+                    new Fat32PartitionWriter.StagedFile("FS.EXE", fsExe),
+                    new Fat32PartitionWriter.StagedFile("XHCI.EXE", xhciExe),
+                    new Fat32PartitionWriter.StagedFile("NET.EXE", netExe),
+                    new Fat32PartitionWriter.StagedFile("CONSOLE.EXE", consoleExe),
+                    new Fat32PartitionWriter.StagedFile("KERNCHK.EXE", kernChkExe),
+                    new Fat32PartitionWriter.StagedFile("RINGBENCH.EXE", ringBenchExe),
+                    new Fat32PartitionWriter.StagedFile("ABICLNT.EXE", abiClientExe)
+                ]);
+
+            long efiSize = new FileInfo(bootEfi).Length;
+            string verb = repackCfgOnly ? "Repacked" : "Built";
+            Console.WriteLine($"[MKIMAGE] {verb} ARM64 {espImg} (efi={efiSize} bytes, cfg=\"{bootCfgText.Trim()}\")");
+        }
+
+        /// <summary>Stages the clean ARM64 Shippable Base OS tree under artifacts/efi-arm64-base/ and packs artifacts/basalt-arm64-base-esp.img.</summary>
+        /// <param name="artifactsDir">Root artifacts output directory.</param>
+        /// <param name="bootEfi">Compiled BOOTAA64.EFI path.</param>
+        /// <param name="supervisorExe">Compiled ARM64 SUPERVISOR.EXE path.</param>
+        /// <param name="nvmeExe">Compiled ARM64 NVME.EXE path.</param>
+        /// <param name="ahciExe">Compiled ARM64 AHCI.EXE path.</param>
+        /// <param name="fsExe">Compiled ARM64 FS.EXE path.</param>
+        /// <param name="xhciExe">Compiled ARM64 XHCI.EXE path.</param>
+        /// <param name="netExe">Compiled ARM64 NET.EXE path.</param>
+        /// <param name="consoleExe">Compiled ARM64 CONSOLE.EXE path.</param>
+        /// <param name="bootCfgText">ASCII configuration text written into BOOT.CFG.</param>
+        private static void StageAndPackBaseOs(
+            string artifactsDir,
+            string bootEfi,
+            string supervisorExe,
+            string nvmeExe,
+            string ahciExe,
+            string fsExe,
+            string xhciExe,
+            string netExe,
+            string consoleExe,
+            string bootCfgText)
+        {
+            string baseRoot = Path.Combine(artifactsDir, "efi-arm64-base");
+            string baseBootDir = Path.Combine(baseRoot, "EFI", "BOOT");
+            string baseBasaltDir = Path.Combine(baseRoot, "EFI", "BASALT");
+            if (Directory.Exists(baseRoot))
+            {
+                Directory.Delete(baseRoot, recursive: true);
+            }
+            Directory.CreateDirectory(baseBootDir);
+            Directory.CreateDirectory(baseBasaltDir);
+
+            string stagedBootEfi = Path.Combine(baseBootDir, "BOOTAA64.EFI");
+            string stagedSup = Path.Combine(baseBasaltDir, "SUPERVISOR.EXE");
+            string stagedNvme = Path.Combine(baseBasaltDir, "NVME.EXE");
+            string stagedAhci = Path.Combine(baseBasaltDir, "AHCI.EXE");
+            string stagedFs = Path.Combine(baseBasaltDir, "FS.EXE");
+            string stagedXhci = Path.Combine(baseBasaltDir, "XHCI.EXE");
+            string stagedNet = Path.Combine(baseBasaltDir, "NET.EXE");
+            string stagedConsole = Path.Combine(baseBasaltDir, "CONSOLE.EXE");
+            string stagedBootCfg = Path.Combine(baseBasaltDir, "BOOT.CFG");
+
+            File.Copy(bootEfi, stagedBootEfi, overwrite: true);
+            File.Copy(supervisorExe, stagedSup, overwrite: true);
+            File.Copy(nvmeExe, stagedNvme, overwrite: true);
+            File.Copy(ahciExe, stagedAhci, overwrite: true);
+            File.Copy(fsExe, stagedFs, overwrite: true);
+            File.Copy(xhciExe, stagedXhci, overwrite: true);
+            File.Copy(netExe, stagedNet, overwrite: true);
+            File.Copy(consoleExe, stagedConsole, overwrite: true);
+            File.WriteAllText(stagedBootCfg, bootCfgText.EndsWith('\n') ? bootCfgText : bootCfgText + "\n", Encoding.ASCII);
+
+            string baseEspImg = Path.Combine(artifactsDir, "basalt-arm64-base-esp.img");
+            GptDiskFormatter.InitializeEspDisk(baseEspImg);
+            Fat32PartitionWriter.WriteEspPartition(
+                baseEspImg,
+                [new Fat32PartitionWriter.StagedFile("BOOTAA64.EFI", stagedBootEfi)],
+                [
+                    new Fat32PartitionWriter.StagedFile("BOOT.CFG", stagedBootCfg),
+                    new Fat32PartitionWriter.StagedFile("SUPERVISOR.EXE", stagedSup),
+                    new Fat32PartitionWriter.StagedFile("NVME.EXE", stagedNvme),
+                    new Fat32PartitionWriter.StagedFile("AHCI.EXE", stagedAhci),
+                    new Fat32PartitionWriter.StagedFile("FS.EXE", stagedFs),
+                    new Fat32PartitionWriter.StagedFile("XHCI.EXE", stagedXhci),
+                    new Fat32PartitionWriter.StagedFile("NET.EXE", stagedNet),
+                    new Fat32PartitionWriter.StagedFile("CONSOLE.EXE", stagedConsole)
+                ]);
+
+            long totalBaseBytes =
+                new FileInfo(stagedBootEfi).Length +
+                new FileInfo(stagedSup).Length +
+                new FileInfo(stagedNvme).Length +
+                new FileInfo(stagedAhci).Length +
+                new FileInfo(stagedFs).Length +
+                new FileInfo(stagedXhci).Length +
+                new FileInfo(stagedNet).Length +
+                new FileInfo(stagedConsole).Length +
+                new FileInfo(stagedBootCfg).Length;
+            Console.WriteLine($"[MKIMAGE] Built ARM64 Shippable Base OS {baseEspImg} (payload={totalBaseBytes} bytes)");
+        }
+
+        /// <summary>Repacks BOOT.CFG inside artifacts/basalt-arm64-base-esp.img using already-staged ARM64 Shippable Base OS binaries.</summary>
+        /// <param name="artifactsDir">Root artifacts output directory.</param>
+        /// <param name="bootCfgText">ASCII configuration text written into BOOT.CFG.</param>
+        /// <returns>True when repacking succeeded.</returns>
+        private static bool RepackBaseOsBootCfg(string artifactsDir, string bootCfgText)
+        {
+            string baseRoot = Path.Combine(artifactsDir, "efi-arm64-base");
+            string stagedBootEfi = Path.Combine(baseRoot, "EFI", "BOOT", "BOOTAA64.EFI");
+            string baseBasaltDir = Path.Combine(baseRoot, "EFI", "BASALT");
+            string stagedSup = Path.Combine(baseBasaltDir, "SUPERVISOR.EXE");
+            string stagedNvme = Path.Combine(baseBasaltDir, "NVME.EXE");
+            string stagedAhci = Path.Combine(baseBasaltDir, "AHCI.EXE");
+            string stagedFs = Path.Combine(baseBasaltDir, "FS.EXE");
+            string stagedXhci = Path.Combine(baseBasaltDir, "XHCI.EXE");
+            string stagedNet = Path.Combine(baseBasaltDir, "NET.EXE");
+            string stagedConsole = Path.Combine(baseBasaltDir, "CONSOLE.EXE");
+            string stagedBootCfg = Path.Combine(baseBasaltDir, "BOOT.CFG");
+
+            if (!File.Exists(stagedBootEfi) ||
+                !File.Exists(stagedSup) ||
+                !File.Exists(stagedNvme) ||
+                !File.Exists(stagedAhci) ||
+                !File.Exists(stagedFs) ||
+                !File.Exists(stagedXhci) ||
+                !File.Exists(stagedNet) ||
+                !File.Exists(stagedConsole))
+            {
+                Console.Error.WriteLine("Missing staged ARM64 Shippable Base OS binaries for BOOT.CFG repack");
+                return false;
+            }
+
+            File.WriteAllText(stagedBootCfg, bootCfgText.EndsWith('\n') ? bootCfgText : bootCfgText + "\n", Encoding.ASCII);
+
+            string baseEspImg = Path.Combine(artifactsDir, "basalt-arm64-base-esp.img");
+            GptDiskFormatter.InitializeEspDisk(baseEspImg);
+            Fat32PartitionWriter.WriteEspPartition(
+                baseEspImg,
+                [new Fat32PartitionWriter.StagedFile("BOOTAA64.EFI", stagedBootEfi)],
+                [
+                    new Fat32PartitionWriter.StagedFile("BOOT.CFG", stagedBootCfg),
+                    new Fat32PartitionWriter.StagedFile("SUPERVISOR.EXE", stagedSup),
+                    new Fat32PartitionWriter.StagedFile("NVME.EXE", stagedNvme),
+                    new Fat32PartitionWriter.StagedFile("AHCI.EXE", stagedAhci),
+                    new Fat32PartitionWriter.StagedFile("FS.EXE", stagedFs),
+                    new Fat32PartitionWriter.StagedFile("XHCI.EXE", stagedXhci),
+                    new Fat32PartitionWriter.StagedFile("NET.EXE", stagedNet),
+                    new Fat32PartitionWriter.StagedFile("CONSOLE.EXE", stagedConsole)
+                ]);
+
+            Console.WriteLine($"[MKIMAGE] Repacked ARM64 Shippable Base OS {baseEspImg} (cfg=\"{bootCfgText.Trim()}\")");
+            return true;
+        }
+    }
+}

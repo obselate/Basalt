@@ -1,6 +1,6 @@
 using System.Runtime.InteropServices;
 
-namespace Basalt.Kernel.Arch.X86_64
+namespace Basalt.Kernel.Arch
 {
     /// <summary>Declares direct native imports resolved against the x86_64 boot_trap.S assembly object.</summary>
     internal static unsafe class CpuNative

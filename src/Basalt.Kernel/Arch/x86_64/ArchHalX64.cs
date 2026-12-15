@@ -1,5 +1,12 @@
 using System.Runtime.CompilerServices;
 using Basalt.Kernel.Arch.X86_64;
+using Basalt.Kernel.Capabilities;
+using Basalt.Kernel.Io;
+using Basalt.Kernel.Ipc;
+using Basalt.Kernel.Memory;
+using Basalt.Kernel.Platform;
+using Basalt.Kernel.Sync;
+using Basalt.Kernel.Tasks;
 using Basalt.Kernel.Uefi;
 
 namespace Basalt.Kernel.Arch
@@ -9,6 +16,15 @@ namespace Basalt.Kernel.Arch
     {
         /// <summary>Gets the COFF machine code for x86_64 PE32+ executables (0x8664).</summary>
         internal static ushort ExpectedPeMachine => PageTables.ExpectedPeMachine;
+
+        /// <summary>Gets the byte length of the x86_64 SYSCALL instruction inside the Ring-3 trampoline (2 bytes).</summary>
+        internal static ulong TrampolineSyscallInstructionBytes => 2UL;
+
+        /// <summary>Gets the count of applied DIR64 boot relocations.</summary>
+        internal static ulong AppliedBootRelocationCount => PageTablesBootInit.AppliedRelocationCount;
+
+        /// <summary>Gets the count of logical processors discovered in ACPI MADT.</summary>
+        internal static uint DiscoveredCpuCount => AcpiMadt.DiscoveredCpuCount;
 
         /// <summary>Gets the count of online logical x86_64 processors.</summary>
         internal static uint OnlineCpuCount => CpuLocal.OnlineCpuCount > 0u ? CpuLocal.OnlineCpuCount : 1u;
@@ -22,8 +38,15 @@ namespace Basalt.Kernel.Arch
         /// <summary>Gets the cumulative count of VT-d or AMD-Vi hardware faults observed.</summary>
         internal static ulong TotalIommuHardwareFaults => IommuHardware.TotalHardwareFaults;
 
+        /// <summary>Gets whether COM1 serial output is present.</summary>
+        internal static bool SerialIsPresent => SerialCom1.IsPresent;
+
         /// <summary>Initializes COM1 serial telemetry output.</summary>
         internal static void InitializeEarlySerial() => SerialCom1.Initialize();
+
+        /// <summary>Returns a pointer to <see cref="SerialCom1.SerialLock"/>.</summary>
+        /// <returns>Pointer to the COM1 serial ticket spinlock.</returns>
+        internal static TicketSpinLock* GetSerialLock() => (TicketSpinLock*)Unsafe.AsPointer(ref SerialCom1.SerialLock);
 
         /// <summary>Reads the serialized 64-bit x86_64 Time Stamp Counter.</summary>
         /// <returns>Current 64-bit TSC tick count.</returns>
@@ -50,6 +73,9 @@ namespace Basalt.Kernel.Arch
 
         /// <summary>Halts all secondary x86_64 logical processors.</summary>
         internal static void HaltOtherCpus() => LocalApic.HaltOtherCpus();
+
+        /// <summary>Enables maskable x86_64 interrupts by setting RFLAGS.IF.</summary>
+        internal static void EnableIrqs() => CpuNative.RestoreIrqs(0x202UL);
 
         /// <summary>Enables interrupts, halts for one interrupt, and disables interrupts.</summary>
         internal static void EnableIrqsAndHaltOnce() => CpuNative.EnableIrqsAndHaltOnce();
@@ -100,6 +126,457 @@ namespace Basalt.Kernel.Arch
         /// <summary>Drains pending VT-d or AMD-Vi fault records queued from interrupt context.</summary>
         internal static void DrainPendingIommuFaults() => IommuHardware.DrainPendingFaults();
 
+        /// <summary>Flushes a modified IOMMU translation table cache line using CLFLUSHOPT or CLFLUSH when page walks are non-coherent.</summary>
+        /// <param name="virtAddr">Virtual address inside the modified table entry.</param>
+        /// <param name="coherent">True when hardware IOMMU page walks snoop CPU caches.</param>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void FlushIommuTableCacheLine(ulong virtAddr, bool coherent)
+        {
+            if (!coherent)
+            {
+                if (CpuIdFloor.HasClflushOpt)
+                {
+                    CpuNative.Clflush(virtAddr);
+                }
+                else
+                {
+                    CpuNative.ClflushLegacy(virtAddr);
+                }
+            }
+        }
+
+        /// <summary>Synchronizes a VT-d context or AMD-Vi device-table entry and flushes IOTLB synchronously.</summary>
+        /// <param name="unitIndex">Owning IOMMU hardware unit index.</param>
+        /// <param name="bdf">16-bit PCI Bus/Device/Function requester identifier.</param>
+        /// <param name="domainId">Non-zero hardware domain identifier.</param>
+        /// <param name="slptRootPhys">4 KiB physical root address of the SLPT, or 0 when clearing.</param>
+        /// <param name="agawCode">VT-d address-width code.</param>
+        /// <param name="present">True to install the active domain translation, or false to clear to default-deny.</param>
+        /// <returns>True once hardware confirmed completion.</returns>
+        internal static bool IommuSyncDomain(byte unitIndex, ushort bdf, ushort domainId, ulong slptRootPhys, byte agawCode, bool present)
+        {
+            return IommuHardware.SyncDeviceContextAndFlush(unitIndex, bdf, domainId, slptRootPhys, agawCode, present);
+        }
+
+        /// <summary>Flushes hardware IOTLB for <paramref name="domainId"/> on <paramref name="unitIndex"/>.</summary>
+        /// <param name="unitIndex">Owning IOMMU hardware unit index.</param>
+        /// <param name="domainId">Non-zero hardware domain identifier.</param>
+        /// <returns>True once hardware confirmed completion.</returns>
+        internal static bool IommuSyncIotlb(byte unitIndex, ushort domainId)
+        {
+            return IommuHardware.FlushIotlbSynchronous(unitIndex, domainId);
+        }
+
+        /// <summary>Flushes a page-selective or domain-selective IOTLB range on <paramref name="unitIndex"/>.</summary>
+        /// <param name="unitIndex">Owning IOMMU hardware unit index.</param>
+        /// <param name="domainId">Non-zero hardware domain identifier.</param>
+        /// <param name="iova">4 KiB-aligned starting IOVA.</param>
+        /// <param name="pageCount">Number of contiguous 4 KiB pages affected.</param>
+        /// <param name="wasPresent">True when replacing or unmapping an existing entry.</param>
+        /// <returns>True once hardware confirmed completion.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool IommuSyncIotlbRange(byte unitIndex, ushort domainId, ulong iova, uint pageCount, bool wasPresent)
+        {
+            return IommuHardware.FlushIotlbRangeSynchronous(unitIndex, domainId, iova, pageCount, wasPresent);
+        }
+
+        /// <summary>Programs a VT-d or AMD-Vi interrupt-remapping entry and updates the hardware PCIe MSI-X table entry.</summary>
+        /// <param name="unitIndex">Owning IOMMU hardware unit index.</param>
+        /// <param name="irteIndex">Zero-based IRTE slot index.</param>
+        /// <param name="bdf">16-bit PCI Bus/Device/Function requester identifier.</param>
+        /// <param name="cpuVector">Target CPU IDT interrupt vector.</param>
+        /// <param name="msixEntryPhys">Physical address of the 16-byte PCIe MSI-X table entry.</param>
+        /// <param name="enable">True to enable remapped delivery, or false to mask and clear the IRTE.</param>
+        /// <returns>True once hardware confirmed completion.</returns>
+        internal static bool IommuProgramIrteAndMsix(byte unitIndex, uint irteIndex, ushort bdf, byte cpuVector, ulong msixEntryPhys, bool enable)
+        {
+            return IommuHardware.ProgramIrteAndMsix(unitIndex, irteIndex, bdf, cpuVector, msixEntryPhys, enable);
+        }
+
+        /// <summary>Issues a hardware platform reset via ACPI FADT RESET_REG and PCI port 0x0CF9, then halts.</summary>
+        internal static void HardwareReset()
+        {
+            if (AcpiMadt.ResetRegSupported && AcpiMadt.ResetRegAddr != 0UL)
+            {
+                if (AcpiMadt.ResetRegSpace == 1 && AcpiMadt.ResetRegAddr <= 0xFFFFUL)
+                {
+                    CpuNative.OutByte((ushort)AcpiMadt.ResetRegAddr, AcpiMadt.ResetValue);
+                }
+                else if (AcpiMadt.ResetRegSpace == 0 && AcpiMadt.ResetRegAddr < PciConfig.MaxDirectMapMmioPhys)
+                {
+                    PageTables.MapKernelMmio4K(AcpiMadt.ResetRegAddr);
+                    KernelPlatform.FlushTlbGlobal();
+                    KernelPlatform.WriteMmioU8(AcpiMadt.ResetRegAddr, AcpiMadt.ResetValue);
+                }
+            }
+            CpuNative.OutByte(0x0CF9, 0x06);
+            CpuNative.HaltLoop();
+        }
+
+        /// <summary>Halts all other online x86_64 processors and exits QEMU, reboots on bare metal when requested, or halts forever.</summary>
+        /// <param name="exitCode">Exit code written to QEMU isa-debug-exit port 0xF4 when under a hypervisor.</param>
+        /// <param name="rebootOnHalt">True to trigger a hardware reset on bare metal.</param>
+        internal static void HaltOrPlatformExit(byte exitCode, bool rebootOnHalt)
+        {
+            LocalApic.HaltOtherCpus();
+            if (CpuIdFloor.IsHypervisorPresent)
+            {
+                CpuNative.QemuExit(exitCode);
+            }
+            if (rebootOnHalt)
+            {
+                if (LocalApic.TscHz != 0UL)
+                {
+                    LocalApic.DelayMicroseconds(2_000_000UL);
+                }
+                HardwareReset();
+            }
+            CpuNative.HaltLoop();
+        }
+
+        /// <summary>Initializes an x86_64 FXSAVE/XSAVE state buffer with default FCW and MXCSR masks.</summary>
+        /// <param name="stateVirt">Higher-half virtual address of the zeroed 4 KiB state page.</param>
+        internal static void InitializeThreadExtendedState(byte* stateVirt)
+        {
+            *(ushort*)(stateVirt + 0x00) = 0x037F;
+            *(uint*)(stateVirt + 0x18) = 0x1F80u;
+            if (CpuIdFloor.HasXsave)
+            {
+                *(ulong*)(stateVirt + 0x200) = 0x03UL;
+            }
+        }
+
+        /// <summary>Computes the SysV/Windows x86_64 initial Ring-3 RSP (16-byte aligned minus 8-byte return slot).</summary>
+        /// <param name="stackTop">Page-aligned upper boundary of the thread stack.</param>
+        /// <returns>Initial RSP for entry into Ring 3.</returns>
+        internal static ulong ComputeInitialUserStackPointer(ulong stackTop) => stackTop - 8UL;
+
+        /// <summary>Initializes an x86_64 user thread's <see cref="TrapFrame"/> context.</summary>
+        /// <param name="context">Target thread context.</param>
+        /// <param name="entryRip">Initial Ring-3 RIP.</param>
+        /// <param name="initialRsp">Initial Ring-3 RSP.</param>
+        /// <param name="arg0">Initial RDI value.</param>
+        /// <param name="arg1">Initial RSI value.</param>
+        /// <param name="argR14">Initial R14 value.</param>
+        internal static void InitializeThreadUserContext(
+            TrapFrame* context,
+            ulong entryRip,
+            ulong initialRsp,
+            ulong arg0,
+            ulong arg1,
+            ulong argR14)
+        {
+            context->Rip = entryRip;
+            context->Cs = (ulong)(DescriptorTables.UserCodeSelector | 3);
+            context->Rflags = ThreadManager.InitialUserRflags;
+            context->Rsp = initialRsp;
+            context->Ss = (ulong)(DescriptorTables.UserDataSelector | 3);
+            context->Rdi = arg0;
+            context->Rsi = arg1;
+            context->R14 = argR14;
+        }
+
+        /// <summary>Stores WaitSetWait wakeup status and signaled index in RAX and RDX.</summary>
+        /// <param name="context">Target waking thread context.</param>
+        /// <param name="status">Wait completion status.</param>
+        /// <param name="signaledIndex">Signaled handle index on success.</param>
+        internal static void SetThreadWakeupResult(TrapFrame* context, KernelStatus status, ulong signaledIndex)
+        {
+            context->Rax = (ulong)(long)status;
+            context->Rdx = (long)status < 0L ? 0UL : signaledIndex;
+        }
+
+        /// <summary>Populates an x86_64 thread's resume <see cref="TrapFrame"/> from a <see cref="SyscallFrame"/>.</summary>
+        /// <param name="context">Target thread context.</param>
+        /// <param name="frame">Active syscall register frame.</param>
+        /// <param name="returnStatus">Default status stored in RAX when resumed.</param>
+        internal static void PopulateSyscallResumeContext(TrapFrame* context, SyscallFrame* frame, KernelStatus returnStatus)
+        {
+            ulong restoredRflags = (frame->UserRflags & PicoTrap.SanitizedRflagsMask) | ThreadManager.InitialUserRflags;
+            context->Rax = (ulong)(long)returnStatus;
+            context->Rcx = frame->UserRip;
+            context->Rdx = 0;
+            context->Rbx = frame->Rbx;
+            context->Rbp = frame->Rbp;
+            context->Rsi = frame->Arg1;
+            context->Rdi = frame->Arg0;
+            context->R8 = 0;
+            context->R9 = 0;
+            context->R10 = 0;
+            context->R11 = restoredRflags;
+            context->R12 = frame->R12;
+            context->R13 = frame->R13;
+            context->R14 = frame->R14;
+            context->R15 = frame->R15;
+            context->Rip = frame->UserRip;
+            context->Cs = (ulong)(DescriptorTables.UserCodeSelector | 3);
+            context->Rflags = restoredRflags;
+            context->Rsp = frame->UserRsp;
+            context->Ss = (ulong)(DescriptorTables.UserDataSelector | 3);
+        }
+
+        /// <summary>Saves x87/SSE/AVX and FS/GS bases into <paramref name="thread"/>.</summary>
+        /// <param name="thread">Target thread control block.</param>
+        /// <param name="savedVolatileSimd">Optional pointer to 96 bytes holding saved caller XMM0..XMM5 lanes.</param>
+        internal static void SaveThreadExtendedState(ThreadControlBlock* thread, byte* savedVolatileSimd)
+        {
+            void* area = (void*)PhysicalAllocator.PhysToVirt(thread->XsaveAreaPhys);
+            if (CpuIdFloor.HasXsave)
+            {
+                if (CpuIdFloor.HasXsaveOpt)
+                {
+                    CpuNative.XsaveOptWithXmm(area, savedVolatileSimd);
+                }
+                else
+                {
+                    CpuNative.XsaveWithXmm(area, savedVolatileSimd);
+                }
+            }
+            else
+            {
+                CpuNative.FxsaveWithXmm(area, savedVolatileSimd);
+            }
+            thread->UserFsBase = CpuIdFloor.HasFsgsbase
+                ? CpuNative.ReadFsBase()
+                : CpuNative.ReadMsr(CpuLocal.MsrFsBase);
+            thread->UserGsBase = CpuNative.ReadMsr(CpuLocal.MsrKernelGsBase);
+        }
+
+        /// <summary>Restores x87/SSE/AVX and FS/GS bases from <paramref name="thread"/>.</summary>
+        /// <param name="thread">Target thread control block.</param>
+        internal static void RestoreThreadExtendedState(ThreadControlBlock* thread)
+        {
+            if (CpuIdFloor.HasFsgsbase)
+            {
+                CpuNative.WriteFsBase(thread->UserFsBase);
+            }
+            else
+            {
+                CpuNative.WriteMsr(CpuLocal.MsrFsBase, thread->UserFsBase);
+            }
+            CpuNative.WriteMsr(CpuLocal.MsrKernelGsBase, thread->UserGsBase);
+            void* area = (void*)PhysicalAllocator.PhysToVirt(thread->XsaveAreaPhys);
+            if (CpuIdFloor.HasXsave)
+            {
+                CpuNative.Xrstor(area);
+            }
+            else
+            {
+                CpuNative.Fxrstor(area);
+            }
+        }
+
+        /// <summary>Emulates unprivileged Ring-3 RDFSBASE/RDGSBASE/WRFSBASE/WRGSBASE on baseline x86-64-v1 CPUs without CR4.FSGSBASE.</summary>
+        /// <param name="task">Active user task.</param>
+        /// <param name="thread">Active user thread.</param>
+        /// <param name="frame">Mutable Ring-3 trap frame.</param>
+        /// <returns>True when a valid FSGSBASE instruction was emulated and RIP was advanced.</returns>
+        internal static bool TryHandleArchUserException(TaskControlBlock* task, ThreadControlBlock* thread, TrapFrame* frame)
+        {
+            if (frame->Vector != 6UL || CpuIdFloor.HasFsgsbase)
+            {
+                return false;
+            }
+            ulong rip = frame->Rip;
+            if (rip < PageTables.UserVirtMin || rip >= VmoStore.UserMapMax - 5UL)
+            {
+                return false;
+            }
+
+            byte* code = stackalloc byte[5];
+            bool fetched = false;
+            fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
+            {
+                SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
+                if (task->Pml4Physical != 0UL)
+                {
+                    fetched = true;
+                    for (uint i = 0; i < 5u; i++)
+                    {
+                        ulong addr = rip + i;
+                        if (!PageTables.TryLookupUserPte(task->Pml4Physical, addr, out ulong pte) ||
+                            !PageTables.IsLeafUserExecutable(pte))
+                        {
+                            fetched = false;
+                            break;
+                        }
+                        ulong phys = (pte & PageTables.AddrMask) + (addr & (PageTables.Page4K - 1UL));
+                        code[i] = *(byte*)PhysicalAllocator.PhysToVirt(phys);
+                    }
+                }
+                IrqSpinLock.Release(vlk, vTok);
+            }
+            if (!fetched || code[0] != 0xF3)
+            {
+                return false;
+            }
+
+            int idx = 1;
+            bool rexW = false;
+            bool rexB = false;
+            if ((code[idx] & 0xF0) == 0x40)
+            {
+                rexW = (code[idx] & 0x08) != 0;
+                rexB = (code[idx] & 0x01) != 0;
+                idx++;
+            }
+            if (code[idx] != 0x0F || code[idx + 1] != 0xAE)
+            {
+                return false;
+            }
+            byte modrm = code[idx + 2];
+            if ((modrm & 0xC0) != 0xC0)
+            {
+                return false;
+            }
+            uint regOp = (uint)((modrm >> 3) & 7);
+            if (regOp > 3u)
+            {
+                return false;
+            }
+            int rm = (modrm & 7) | (rexB ? 8 : 0);
+            ulong instrLen = (ulong)(idx + 3);
+
+            if (regOp == 0u)
+            {
+                ulong val = CpuNative.ReadMsr(CpuLocal.MsrFsBase);
+                SetTrapFrameGpr(frame, rm, rexW ? val : (uint)val);
+                frame->Rip = rip + instrLen;
+                return true;
+            }
+            if (regOp == 1u)
+            {
+                ulong val = CpuNative.ReadMsr(CpuLocal.MsrKernelGsBase);
+                SetTrapFrameGpr(frame, rm, rexW ? val : (uint)val);
+                frame->Rip = rip + instrLen;
+                return true;
+            }
+
+            ulong writeVal = GetTrapFrameGpr(frame, rm);
+            if (!rexW)
+            {
+                writeVal = (uint)writeVal;
+            }
+            if (((long)(writeVal << 16) >> 16) != (long)writeVal)
+            {
+                return false;
+            }
+            if (regOp == 2u)
+            {
+                CpuNative.WriteMsr(CpuLocal.MsrFsBase, writeVal);
+                thread->UserFsBase = writeVal;
+            }
+            else
+            {
+                CpuNative.WriteMsr(CpuLocal.MsrKernelGsBase, writeVal);
+                thread->UserGsBase = writeVal;
+            }
+            frame->Rip = rip + instrLen;
+            return true;
+        }
+
+        /// <summary>Extracts normalized fault vector, error code, RIP, and CR2 address from an x86_64 <see cref="TrapFrame"/>.</summary>
+        /// <param name="frame">Captured Ring-3 exception frame.</param>
+        /// <param name="faultKind">Receives the x86_64 exception vector.</param>
+        /// <param name="extraCode">Receives the x86_64 hardware error code.</param>
+        /// <param name="faultRip">Receives the faulting RIP.</param>
+        /// <param name="faultAddress">Receives CR2 when vector is 14 (#PF), or 0.</param>
+        internal static void ExtractUserFaultInfo(
+            TrapFrame* frame,
+            out uint faultKind,
+            out uint extraCode,
+            out ulong faultRip,
+            out ulong faultAddress)
+        {
+            faultKind = (uint)frame->Vector;
+            extraCode = (uint)frame->ErrorCode;
+            faultRip = frame->Rip;
+            faultAddress = frame->Vector == 14UL ? CpuNative.ReadCr2() : 0UL;
+        }
+
+        /// <summary>Copies the 22-qword x86_64 <see cref="TrapFrame"/> directly into <see cref="FrozenRegisterState"/>.</summary>
+        /// <param name="frame">Source x86_64 trap frame.</param>
+        /// <param name="dst">Destination 176-byte portable snapshot register block.</param>
+        internal static void PopulateFrozenSnapshotRegisters(TrapFrame* frame, FrozenRegisterState* dst)
+        {
+            dst->Rax = frame->Rax;
+            dst->Rcx = frame->Rcx;
+            dst->Rdx = frame->Rdx;
+            dst->Rbx = frame->Rbx;
+            dst->Rbp = frame->Rbp;
+            dst->Rsi = frame->Rsi;
+            dst->Rdi = frame->Rdi;
+            dst->R8 = frame->R8;
+            dst->R9 = frame->R9;
+            dst->R10 = frame->R10;
+            dst->R11 = frame->R11;
+            dst->R12 = frame->R12;
+            dst->R13 = frame->R13;
+            dst->R14 = frame->R14;
+            dst->R15 = frame->R15;
+            dst->Vector = frame->Vector;
+            dst->ErrorCode = frame->ErrorCode;
+            dst->Rip = frame->Rip;
+            dst->Cs = frame->Cs;
+            dst->Rflags = frame->Rflags;
+            dst->Rsp = frame->Rsp;
+            dst->Ss = frame->Ss;
+        }
+
+        /// <summary>Reads one x86_64 GPR slot (0..15) from <paramref name="frame"/>.</summary>
+        /// <param name="frame">Target Ring-3 interrupt frame.</param>
+        /// <param name="regIndex">Architectural x86_64 register encoding (0=RAX .. 15=R15).</param>
+        /// <returns>64-bit register value.</returns>
+        private static ulong GetTrapFrameGpr(TrapFrame* frame, int regIndex)
+        {
+            return regIndex switch
+            {
+                0 => frame->Rax,
+                1 => frame->Rcx,
+                2 => frame->Rdx,
+                3 => frame->Rbx,
+                4 => frame->Rsp,
+                5 => frame->Rbp,
+                6 => frame->Rsi,
+                7 => frame->Rdi,
+                8 => frame->R8,
+                9 => frame->R9,
+                10 => frame->R10,
+                11 => frame->R11,
+                12 => frame->R12,
+                13 => frame->R13,
+                14 => frame->R14,
+                _ => frame->R15
+            };
+        }
+
+        /// <summary>Writes one x86_64 GPR slot (0..15) in <paramref name="frame"/>.</summary>
+        /// <param name="frame">Target Ring-3 interrupt frame.</param>
+        /// <param name="regIndex">Architectural x86_64 register encoding (0=RAX .. 15=R15).</param>
+        /// <param name="value">64-bit value to store.</param>
+        private static void SetTrapFrameGpr(TrapFrame* frame, int regIndex, ulong value)
+        {
+            switch (regIndex)
+            {
+                case 0: frame->Rax = value; break;
+                case 1: frame->Rcx = value; break;
+                case 2: frame->Rdx = value; break;
+                case 3: frame->Rbx = value; break;
+                case 4: frame->Rsp = value; break;
+                case 5: frame->Rbp = value; break;
+                case 6: frame->Rsi = value; break;
+                case 7: frame->Rdi = value; break;
+                case 8: frame->R8 = value; break;
+                case 9: frame->R9 = value; break;
+                case 10: frame->R10 = value; break;
+                case 11: frame->R11 = value; break;
+                case 12: frame->R12 = value; break;
+                case 13: frame->R13 = value; break;
+                case 14: frame->R14 = value; break;
+                default: frame->R15 = value; break;
+            }
+        }
+
         /// <summary>Writes an ASCII string to COM1 serial output.</summary>
         /// <param name="text">ASCII string to emit.</param>
         internal static void SerialWrite(string text) => SerialCom1.Write(text);
@@ -120,5 +597,25 @@ namespace Basalt.Kernel.Arch
         /// <param name="buffer">Pointer to ASCII bytes.</param>
         /// <param name="length">Number of bytes to emit.</param>
         internal static void SerialWriteAsciiBuffer(byte* buffer, int length) => SerialCom1.WriteAsciiBuffer(buffer, length);
+
+        /// <summary>Writes a single byte directly to COM1 while the caller holds the serial lock.</summary>
+        /// <param name="value">Byte to emit.</param>
+        internal static void SerialWriteByteUnlocked(byte value) => SerialCom1.WriteByteUnlocked(value);
+
+        /// <summary>Writes an ASCII string directly to COM1 while the caller holds the serial lock.</summary>
+        /// <param name="text">ASCII string to emit.</param>
+        internal static void SerialWriteUnlocked(string text) => SerialCom1.WriteUnlocked(text);
+
+        /// <summary>Writes an ASCII line terminated by CRLF directly to COM1 while the caller holds the serial lock.</summary>
+        /// <param name="text">ASCII string line to emit.</param>
+        internal static void SerialWriteLineUnlocked(string text) => SerialCom1.WriteLineUnlocked(text);
+
+        /// <summary>Writes a 64-bit unsigned integer in base 10 directly to COM1 while the caller holds the serial lock.</summary>
+        /// <param name="value">64-bit value to format.</param>
+        internal static void SerialWriteDecUnlocked(ulong value) => SerialCom1.WriteDecUnlocked(value);
+
+        /// <summary>Writes a 64-bit unsigned integer in uppercase hexadecimal directly to COM1 while the caller holds the serial lock.</summary>
+        /// <param name="value">64-bit value to format.</param>
+        internal static void SerialWriteHexUnlocked(ulong value) => SerialCom1.WriteHexUnlocked(value);
     }
 }

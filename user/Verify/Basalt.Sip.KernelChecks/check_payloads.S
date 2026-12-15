@@ -842,3 +842,8 @@ ChkCpuSupportsX86V3:
     xor eax, eax
     pop rbx
     ret
+
+.global ChkGetTargetArchId
+ChkGetTargetArchId:
+    mov eax, 0x8664
+    ret

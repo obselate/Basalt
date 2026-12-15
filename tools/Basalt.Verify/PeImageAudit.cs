@@ -27,6 +27,15 @@ namespace Basalt.Verify
         /// <summary>Matches direct call or jump targets resolved within the same section by llvm-objdump.</summary>
         private static readonly Regex DirectCallTargetRx = new Regex(@"\b(?:callq|jmp|jmpq)\s+0x[0-9a-fA-F]+\s+<([^>+]+)>", RegexOptions.Compiled);
 
+        /// <summary>Matches ARM64 FP/SIMD register operands or FP status registers in llvm-objdump disassembly output.</summary>
+        private static readonly Regex Arm64VectorRegRx = new Regex(@"(?:[\s,\[\{]([qvds])(?:[0-9]|[12][0-9]|3[01])\b|\b(?:fpcr|fpsr)\b)", RegexOptions.Compiled);
+
+        /// <summary>Matches ARM64 COFF branch relocation targets emitted by llvm-objdump -r.</summary>
+        private static readonly Regex Arm64RelocTargetRx = new Regex(@"IMAGE_REL_ARM64_BRANCH26\s+(\S+)", RegexOptions.Compiled);
+
+        /// <summary>Matches ARM64 direct branch or branch-with-link targets resolved within the same section by llvm-objdump.</summary>
+        private static readonly Regex Arm64DirectCallTargetRx = new Regex(@"\b(?:bl|b)\s+0x[0-9a-fA-F]+\s+<([^>+]+)>", RegexOptions.Compiled);
+
         /// <summary>Builds BOOTX64.EFI and Ring-3 G# SIP binaries twice (including a clean non-incremental rebuild) and requires matching SHA-256 digests.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="imageBuilderDll">Compiled Basalt.ImageBuilder.dll path.</param>
@@ -344,7 +353,49 @@ namespace Basalt.Verify
                 throw new InvalidOperationException("Shippable Base OS BOOTX64.EFI does not match deterministic verification kernel digest");
             }
 
-            Console.WriteLine($"[VERIFY] Reproducible /Brepro builds ok (boot={hash1.Substring(0, 12)} sup={supHash1.Substring(0, 12)} console={consoleHash1.Substring(0, 12)} sysqual={sysQualHash1.Substring(0, 12)} shell={shellHash1.Substring(0, 12)} pico={picoHash1.Substring(0, 12)} nvme={nvmeHash1.Substring(0, 12)} ahci={ahciHash1.Substring(0, 12)} fs={fsHash1.Substring(0, 12)} gpu={gpuHash1.Substring(0, 12)} comp={compHash1.Substring(0, 12)} xhci={xhciHash1.Substring(0, 12)} net={netHash1.Substring(0, 12)})");
+            string arm64BootEfi = Path.Combine(repoRoot, "artifacts", "efi-arm64", "EFI", "BOOT", "BOOTAA64.EFI");
+            string arm64ReproEfi = Path.Combine(repoRoot, "artifacts", "obj", "arm64", "BOOTAA64.repro.EFI");
+            string arm64EfiDir = Path.Combine(repoRoot, "artifacts", "efi-arm64", "EFI", "BASALT");
+            string arm64ObjDir = Path.Combine(repoRoot, "artifacts", "obj", "arm64");
+            string[] arm64SipNames =
+            [
+                "SUPERVISOR", "NVME", "AHCI", "FS", "XHCI",
+                "NET", "CONSOLE", "KERNCHK", "RINGBENCH", "ABICLNT"
+            ];
+            string arm64BootHash1 = ProcessRunner.ComputeSha256(arm64BootEfi);
+            string[] arm64SipHashes1 = new string[arm64SipNames.Length];
+            for (int i = 0; i < arm64SipNames.Length; i++)
+            {
+                arm64SipHashes1[i] = ProcessRunner.ComputeSha256(Path.Combine(arm64EfiDir, arm64SipNames[i] + ".EXE"));
+            }
+
+            ProcessRunner.RunChecked("dotnet", [
+                imageBuilderDll,
+                "--no-incremental",
+                "--out-arm64-efi", arm64ReproEfi
+            ], repoRoot);
+
+            string arm64BootHash2 = ProcessRunner.ComputeSha256(arm64ReproEfi);
+            if (!string.Equals(arm64BootHash1, arm64BootHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro BOOTAA64.EFI mismatch: {arm64BootHash1} != {arm64BootHash2}");
+            }
+            for (int i = 0; i < arm64SipNames.Length; i++)
+            {
+                string reproSipPath = Path.Combine(arm64ObjDir, arm64SipNames[i] + ".repro.EXE");
+                string reproHash = ProcessRunner.ComputeSha256(reproSipPath);
+                if (!string.Equals(arm64SipHashes1[i], reproHash, StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException($"Reproducible /Brepro ARM64 {arm64SipNames[i]}.EXE mismatch: {arm64SipHashes1[i]} != {reproHash}");
+                }
+            }
+            string arm64BaseBootEfi = Path.Combine(repoRoot, "artifacts", "efi-arm64-base", "EFI", "BOOT", "BOOTAA64.EFI");
+            if (!File.Exists(arm64BaseBootEfi) || !string.Equals(ProcessRunner.ComputeSha256(arm64BaseBootEfi), arm64BootHash1, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("ARM64 Shippable Base OS BOOTAA64.EFI does not match deterministic verification kernel digest");
+            }
+
+            Console.WriteLine($"[VERIFY] Reproducible /Brepro builds ok (x64={hash1.Substring(0, 12)} arm64={arm64BootHash1.Substring(0, 12)} sup={supHash1.Substring(0, 12)} console={consoleHash1.Substring(0, 12)} sysqual={sysQualHash1.Substring(0, 12)} shell={shellHash1.Substring(0, 12)} pico={picoHash1.Substring(0, 12)} nvme={nvmeHash1.Substring(0, 12)} ahci={ahciHash1.Substring(0, 12)} fs={fsHash1.Substring(0, 12)} gpu={gpuHash1.Substring(0, 12)} comp={compHash1.Substring(0, 12)} xhci={xhciHash1.Substring(0, 12)} net={netHash1.Substring(0, 12)})");
             return hash1;
         }
 
@@ -371,10 +422,11 @@ namespace Basalt.Verify
             Console.WriteLine($"[VERIFY] Immutable ABI V1 snapshot ok (sha256={actual.Substring(0, 16)})");
         }
 
-        /// <summary>Statically verifies PE32+ headers, 4 KiB section alignment, strict W^X, and binary size budget.</summary>
+        /// <summary>Statically verifies PE32+ headers, 4 KiB section alignment, strict W^X, COFF machine type, and binary size budget.</summary>
         /// <param name="efiPath">Path to a PE32+ binary.</param>
         /// <param name="maxBytes">Maximum permitted binary size in bytes.</param>
-        internal static void VerifyPe32PlusWxAndSize(string efiPath, int maxBytes)
+        /// <param name="expectedMachine">Expected PE32+ COFF machine identifier (0x8664 for x86_64 or 0xAA64 for ARM64).</param>
+        internal static void VerifyPe32PlusWxAndSize(string efiPath, int maxBytes, ushort expectedMachine = 0x8664)
         {
             string fileName = Path.GetFileName(efiPath);
             byte[] bytes = File.ReadAllBytes(efiPath);
@@ -392,9 +444,9 @@ namespace Basalt.Verify
                 throw new InvalidOperationException($"{fileName} missing PE signature");
             }
             ushort machine = BitConverter.ToUInt16(bytes, peOffset + 4);
-            if (machine != 0x8664)
+            if (machine != expectedMachine)
             {
-                throw new InvalidOperationException($"{fileName} unexpected COFF Machine 0x{machine:X4} (expected 0x8664)");
+                throw new InvalidOperationException($"{fileName} unexpected COFF Machine 0x{machine:X4} (expected 0x{expectedMachine:X4})");
             }
             ushort optMagic = BitConverter.ToUInt16(bytes, peOffset + 24);
             if (optMagic != 0x020B)
@@ -404,9 +456,14 @@ namespace Basalt.Verify
             ushort sectionCount = BitConverter.ToUInt16(bytes, peOffset + 6);
             ushort optHeaderSize = BitConverter.ToUInt16(bytes, peOffset + 20);
             uint sectionAlign = BitConverter.ToUInt32(bytes, peOffset + 24 + 32);
+            uint sizeOfImage = BitConverter.ToUInt32(bytes, peOffset + 24 + 56);
             if (sectionAlign < 4096)
             {
                 throw new InvalidOperationException($"{fileName} SectionAlignment {sectionAlign} < 4096");
+            }
+            if (expectedMachine == 0xAA64 && string.Equals(fileName, "BOOTAA64.EFI", StringComparison.OrdinalIgnoreCase) && sizeOfImage > 1024u * 1024u)
+            {
+                throw new InvalidOperationException($"{fileName} SizeOfImage {sizeOfImage} exceeds 1 MiB kernel image budget");
             }
             int secTable = peOffset + 24 + optHeaderSize;
             for (int i = 0; i < sectionCount; i++)
@@ -421,7 +478,7 @@ namespace Basalt.Verify
                     throw new InvalidOperationException($"{fileName} PE section {name} violates W^X (RWX)");
                 }
             }
-            Console.WriteLine($"[VERIFY] PE32+ W^X ok ({fileName}: {sectionCount} sections, align={sectionAlign}, size={bytes.Length} bytes)");
+            Console.WriteLine($"[VERIFY] PE32+ W^X ok ({fileName}: machine=0x{machine:X4}, {sectionCount} sections, align={sectionAlign}, size={bytes.Length} bytes, img={sizeOfImage} bytes)");
         }
 
         /// <summary>Statically verifies static x86_64 ELF64 headers, 4 KiB PT_LOAD alignment, strict W^X, and size budget.</summary>
@@ -594,6 +651,113 @@ namespace Basalt.Verify
             }
 
             Console.WriteLine($"[VERIFY] Ring-0 object vector audit ok (Basalt.Kernel.obj: 0 ymm, 0 zmm, 0 xmm6..15, {xmm0To5Count} preserved xmm0..5 refs, {auditedFastSymbols} zero-xmm fast-path symbols)");
+        }
+
+        /// <summary>Disassembles the ARM64 Ring-0 NativeAOT object and requires zero FP/SIMD registers in BasaltSyscallFastDispatch and its reachable callees.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="arm64KernelObjPath">Path to artifacts/obj/arm64/Basalt.Kernel.obj.</param>
+        internal static void VerifyArm64Ring0FastPathVectorClean(string repoRoot, string arm64KernelObjPath)
+        {
+            if (!File.Exists(arm64KernelObjPath))
+            {
+                throw new InvalidOperationException($"Missing ARM64 Ring-0 object file for vector audit: {arm64KernelObjPath}");
+            }
+
+            string disasm = ProcessRunner.RunCaptureOutput("llvm-objdump", [
+                "-d",
+                "-r",
+                "--no-show-raw-insn",
+                arm64KernelObjPath
+            ], repoRoot);
+
+            var funcBodies = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            List<string>? currentLines = null;
+            using (var reader = new StringReader(disasm))
+            {
+                string? line;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    Match hdr = SymbolHeaderRx.Match(line);
+                    if (hdr.Success)
+                    {
+                        string currentSym = hdr.Groups[1].Value;
+                        if (!funcBodies.TryGetValue(currentSym, out currentLines))
+                        {
+                            currentLines = new List<string>();
+                            funcBodies[currentSym] = currentLines;
+                        }
+                        continue;
+                    }
+                    if (currentLines != null)
+                    {
+                        currentLines.Add(line);
+                    }
+                }
+            }
+
+            string? fastRoot = null;
+            foreach (string sym in funcBodies.Keys)
+            {
+                if (string.Equals(sym, "BasaltSyscallFastDispatch", StringComparison.Ordinal) ||
+                    sym.EndsWith("__SyscallFastDispatch", StringComparison.Ordinal))
+                {
+                    fastRoot = sym;
+                    break;
+                }
+            }
+            if (fastRoot == null)
+            {
+                throw new InvalidOperationException("[SCHED-03] Missing BasaltSyscallFastDispatch symbol in ARM64 Basalt.Kernel.obj");
+            }
+
+            var visited = new HashSet<string>(StringComparer.Ordinal);
+            var queue = new Queue<string>();
+            visited.Add(fastRoot);
+            queue.Enqueue(fastRoot);
+            int auditedFastSymbols = 0;
+
+            while (queue.Count > 0)
+            {
+                string sym = queue.Dequeue();
+                if (!funcBodies.TryGetValue(sym, out List<string>? lines))
+                {
+                    continue;
+                }
+                auditedFastSymbols++;
+                foreach (string l in lines)
+                {
+                    int colonIdx = l.IndexOf(':');
+                    string insnPart = colonIdx >= 0 ? l.Substring(colonIdx + 1) : l;
+                    if (!insnPart.Contains("IMAGE_REL_", StringComparison.Ordinal))
+                    {
+                        Match vm = Arm64VectorRegRx.Match(insnPart);
+                        if (vm.Success)
+                        {
+                            throw new InvalidOperationException($"[SCHED-03] Forbidden ARM64 FP/SIMD operand '{vm.Value.Trim()}' emitted in fast-path symbol {sym}: {l.Trim()}");
+                        }
+                    }
+                    Match rm = Arm64RelocTargetRx.Match(l);
+                    if (rm.Success)
+                    {
+                        string callee = rm.Groups[1].Value;
+                        if (!callee.Contains("Panic", StringComparison.Ordinal) && visited.Add(callee))
+                        {
+                            queue.Enqueue(callee);
+                        }
+                    }
+                    Match dm = Arm64DirectCallTargetRx.Match(l);
+                    if (dm.Success)
+                    {
+                        string callee = dm.Groups[1].Value;
+                        if (!callee.Contains("Panic", StringComparison.Ordinal) && visited.Add(callee))
+                        {
+                            queue.Enqueue(callee);
+                        }
+                    }
+                }
+            }
+
+            Console.WriteLine($"[VERIFY] ARM64 Ring-0 fast-path vector audit ok (arm64/Basalt.Kernel.obj: 0 FP/SIMD refs across {auditedFastSymbols} fast-path symbols)");
         }
     }
 }

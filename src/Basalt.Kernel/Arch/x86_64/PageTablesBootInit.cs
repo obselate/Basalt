@@ -1,4 +1,5 @@
 using Basalt.Kernel.Memory;
+using Basalt.Kernel.Platform;
 using Basalt.Kernel.Uefi;
 
 namespace Basalt.Kernel.Arch.X86_64

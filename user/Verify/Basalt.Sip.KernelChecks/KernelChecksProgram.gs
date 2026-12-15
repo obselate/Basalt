@@ -61,6 +61,7 @@ public shared class KernelChecksProgram {
         }
 
         var passed = false
+        let isArm64 = CheckPayloadBindings.GetTargetArchId() == 0xAA64UL
         if profile == ProfileEarlyBoot {
             passed = true
         } else if profile == ProfileMemoryCaps {
@@ -70,15 +71,36 @@ public shared class KernelChecksProgram {
         } else if profile == ProfileIpcSupervisor {
             passed = IpcWaitSetSupervisorCheck.Run(bootInfoVaddr)
         } else if profile == ProfilePicoIsolation {
-            passed = PicoProcessContainmentCheck.Run(bootInfoVaddr)
+            passed = if isArm64 {
+                Arm64PicoAndAbiCheck.RunPicoIsolation(bootInfoVaddr)
+            } else {
+                PicoProcessContainmentCheck.Run(bootInfoVaddr)
+            }
         } else if profile == ProfileIommuDma {
             passed = IommuDmaIsolationCheck.Run(bootInfoVaddr, seed)
         } else if profile == ProfileAbiChaos {
-            passed = AbiFuzzChaosCheck.RunAll(bootInfoVaddr, seed)
+            passed = if isArm64 {
+                Arm64PicoAndAbiCheck.RunAbiChaos(bootInfoVaddr, seed)
+            } else {
+                AbiFuzzChaosCheck.RunAll(bootInfoVaddr, seed)
+            }
         } else if profile == ProfileAllChecks {
+            let picoOk = if isArm64 {
+                Arm64PicoAndAbiCheck.RunPicoIsolation(bootInfoVaddr)
+            } else {
+                PicoProcessContainmentCheck.Run(bootInfoVaddr)
+            }
+            let abiOk = if isArm64 {
+                Arm64PicoAndAbiCheck.RunAbiChaos(bootInfoVaddr, seed)
+            } else {
+                AbiFuzzChaosCheck.RunAll(bootInfoVaddr, seed)
+            }
             passed = VirtualMemoryCapabilityCheck.Run(seed) && MulticorePreemptionTlbCheck.Run(bootInfoVaddr) &&
-                IpcWaitSetSupervisorCheck.Run(bootInfoVaddr) && PicoProcessContainmentCheck.Run(bootInfoVaddr) &&
-                IommuDmaIsolationCheck.Run(bootInfoVaddr, seed) && AbiFuzzChaosCheck.RunAll(bootInfoVaddr, seed)
+                IpcWaitSetSupervisorCheck.Run(bootInfoVaddr) && picoOk && IommuDmaIsolationCheck.Run(
+                bootInfoVaddr,
+                seed
+            ) &&
+                abiOk
         } else {
             KernelTelemetryClient.FailAndHalt("kernel_checks", "dispatch", uint64(profile))
             return

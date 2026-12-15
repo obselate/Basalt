@@ -1,0 +1,221 @@
+using Basalt.Kernel.Platform;
+using Basalt.Kernel.Sync;
+
+namespace Basalt.Kernel.Arch.Arm64
+{
+    /// <summary>Provides lock-ordered PL011 and SBSA UART serial telemetry output for ARM64 systems.</summary>
+    internal static unsafe class SerialPl011
+    {
+        /// <summary>Default PL011 physical base address on QEMU virt when ACPI SPCR is not yet parsed.</summary>
+        internal const ulong DefaultPl011BasePhys = 0x0900_0000UL;
+
+        /// <summary>PL011 Data Register offset.</summary>
+        private const ulong RegDr = 0x00UL;
+
+        /// <summary>PL011 Flag Register offset.</summary>
+        private const ulong RegFr = 0x18UL;
+
+        /// <summary>PL011 Control Register offset.</summary>
+        private const ulong RegCr = 0x30UL;
+
+        /// <summary>PL011 Flag Register bit 5 indicating TX FIFO full.</summary>
+        private const uint FlagTxFull = 1u << 5;
+
+        /// <summary>SMP-safe ticket spinlock serializing telemetry lines across ARM64 cores.</summary>
+        internal static TicketSpinLock SerialLock;
+
+        /// <summary>True when a valid PL011/SBSA UART base address is active.</summary>
+        internal static bool IsPresent;
+
+        /// <summary>4 KiB-aligned physical base address of the active PL011 UART.</summary>
+        internal static ulong UartBasePhys = DefaultPl011BasePhys;
+
+        /// <summary>Initializes the default PL011 UART for early boot telemetry.</summary>
+        internal static void Initialize()
+        {
+            UartBasePhys = DefaultPl011BasePhys;
+            IsPresent = true;
+            uint cr = KernelPlatform.ReadMmioU32(UartBasePhys + RegCr);
+            if ((cr & 0x0101u) != 0x0101u)
+            {
+                KernelPlatform.WriteMmioU32(UartBasePhys + RegCr, cr | 0x0301u);
+            }
+        }
+
+        /// <summary>Switches the active PL011 UART base address after ACPI SPCR discovery.</summary>
+        /// <param name="basePhys">4 KiB-aligned physical base address reported by ACPI SPCR.</param>
+        internal static void AdoptSpcrBase(ulong basePhys)
+        {
+            if (basePhys != 0UL && (basePhys & 0xFFFUL) == 0UL)
+            {
+                UartBasePhys = basePhys;
+                IsPresent = true;
+            }
+        }
+
+        /// <summary>Writes one byte directly to the PL011 TX FIFO while holding <see cref="SerialLock"/>.</summary>
+        /// <param name="value">Byte to transmit.</param>
+        internal static void WriteByteUnlocked(byte value)
+        {
+            if (!IsPresent || UartBasePhys == 0UL)
+            {
+                return;
+            }
+            for (int spin = 0; spin < 100_000; spin++)
+            {
+                if ((KernelPlatform.ReadMmioU32(UartBasePhys + RegFr) & FlagTxFull) == 0u)
+                {
+                    break;
+                }
+            }
+            KernelPlatform.WriteMmioU32(UartBasePhys + RegDr, value);
+        }
+
+        /// <summary>Writes an ASCII string without acquiring <see cref="SerialLock"/>.</summary>
+        /// <param name="text">ASCII string to transmit.</param>
+        internal static void WriteUnlocked(string text)
+        {
+            if (!IsPresent || text == null)
+            {
+                return;
+            }
+            fixed (char* ptr = text)
+            {
+                int len = text.Length;
+                for (int i = 0; i < len; i++)
+                {
+                    WriteByteUnlocked((byte)ptr[i]);
+                }
+            }
+        }
+
+        /// <summary>Writes an ASCII line terminated by CRLF without acquiring <see cref="SerialLock"/>.</summary>
+        /// <param name="text">ASCII line to transmit.</param>
+        internal static void WriteLineUnlocked(string text)
+        {
+            WriteUnlocked(text);
+            WriteByteUnlocked((byte)'\r');
+            WriteByteUnlocked((byte)'\n');
+        }
+
+        /// <summary>Writes a 64-bit unsigned integer in uppercase hexadecimal with 0x prefix without acquiring <see cref="SerialLock"/>.</summary>
+        /// <param name="value">64-bit unsigned integer.</param>
+        internal static void WriteHexUnlocked(ulong value)
+        {
+            WriteByteUnlocked((byte)'0');
+            WriteByteUnlocked((byte)'x');
+            for (int shift = 60; shift >= 0; shift -= 4)
+            {
+                uint nibble = (uint)((value >> shift) & 0xFUL);
+                byte ch = nibble < 10u ? (byte)('0' + nibble) : (byte)('A' + (nibble - 10u));
+                WriteByteUnlocked(ch);
+            }
+        }
+
+        /// <summary>Writes a 64-bit unsigned integer in base 10 without acquiring <see cref="SerialLock"/>.</summary>
+        /// <param name="value">64-bit unsigned integer.</param>
+        internal static void WriteDecUnlocked(ulong value)
+        {
+            if (value == 0UL)
+            {
+                WriteByteUnlocked((byte)'0');
+                return;
+            }
+            byte* digits = stackalloc byte[20];
+            int count = 0;
+            while (value > 0UL)
+            {
+                digits[count++] = (byte)('0' + (value % 10UL));
+                value /= 10UL;
+            }
+            for (int i = count - 1; i >= 0; i--)
+            {
+                WriteByteUnlocked(digits[i]);
+            }
+        }
+
+        /// <summary>Acquires <see cref="SerialLock"/> and writes an ASCII string.</summary>
+        /// <param name="text">ASCII string to transmit.</param>
+        internal static void Write(string text)
+        {
+            if (!IsPresent)
+            {
+                return;
+            }
+            fixed (TicketSpinLock* lk = &SerialLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.SerialTelemetry);
+                WriteUnlocked(text);
+                IrqSpinLock.Release(lk, tok);
+            }
+        }
+
+        /// <summary>Acquires <see cref="SerialLock"/> and writes an ASCII line terminated by CRLF.</summary>
+        /// <param name="text">ASCII string line.</param>
+        internal static void WriteLine(string text)
+        {
+            if (!IsPresent)
+            {
+                return;
+            }
+            fixed (TicketSpinLock* lk = &SerialLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.SerialTelemetry);
+                WriteLineUnlocked(text);
+                IrqSpinLock.Release(lk, tok);
+            }
+        }
+
+        /// <summary>Acquires <see cref="SerialLock"/> and writes a 64-bit unsigned hexadecimal integer.</summary>
+        /// <param name="value">64-bit unsigned integer.</param>
+        internal static void WriteHex(ulong value)
+        {
+            if (!IsPresent)
+            {
+                return;
+            }
+            fixed (TicketSpinLock* lk = &SerialLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.SerialTelemetry);
+                WriteHexUnlocked(value);
+                IrqSpinLock.Release(lk, tok);
+            }
+        }
+
+        /// <summary>Acquires <see cref="SerialLock"/> and writes a 64-bit unsigned decimal integer.</summary>
+        /// <param name="value">64-bit unsigned integer.</param>
+        internal static void WriteDec(ulong value)
+        {
+            if (!IsPresent)
+            {
+                return;
+            }
+            fixed (TicketSpinLock* lk = &SerialLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.SerialTelemetry);
+                WriteDecUnlocked(value);
+                IrqSpinLock.Release(lk, tok);
+            }
+        }
+
+        /// <summary>Acquires <see cref="SerialLock"/> and writes a raw ASCII byte buffer.</summary>
+        /// <param name="buffer">Pointer to ASCII bytes.</param>
+        /// <param name="length">Number of bytes to transmit.</param>
+        internal static void WriteAsciiBuffer(byte* buffer, int length)
+        {
+            if (!IsPresent || buffer == null || length <= 0)
+            {
+                return;
+            }
+            fixed (TicketSpinLock* lk = &SerialLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.SerialTelemetry);
+                for (int i = 0; i < length; i++)
+                {
+                    WriteByteUnlocked(buffer[i]);
+                }
+                IrqSpinLock.Release(lk, tok);
+            }
+        }
+    }
+}

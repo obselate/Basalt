@@ -1,6 +1,5 @@
 using System.Runtime.CompilerServices;
 using Basalt.Kernel.Arch;
-using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Capabilities;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
@@ -245,7 +244,7 @@ namespace Basalt.Kernel.Io
         /// <param name="maxIovaOverride">Optional exclusive maximum IOVA ceiling when heterogeneous units mix widths, or 0 for default.</param>
         internal static void ActivateHardware(IommuBackendKind kind, int slptLevels, byte agawCode, bool coherent, ulong maxIovaOverride = 0UL)
         {
-            BackendKind = (kind == IommuBackendKind.IntelVtd || kind == IommuBackendKind.AmdVi)
+            BackendKind = (kind == IommuBackendKind.IntelVtd || kind == IommuBackendKind.AmdVi || kind == IommuBackendKind.ArmSmmuV3)
                 ? kind
                 : IommuBackendKind.None;
             IsHardwareActive = BackendKind != IommuBackendKind.None;

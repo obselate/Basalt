@@ -1,5 +1,4 @@
 using Basalt.Kernel.Arch;
-using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Ipc;
 using Basalt.Kernel.Platform;
 using Basalt.Kernel.Tasks;

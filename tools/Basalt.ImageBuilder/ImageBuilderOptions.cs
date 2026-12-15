@@ -10,15 +10,28 @@ namespace Basalt.ImageBuilder
 
         /// <summary>Initializes a new instance of <see cref="ImageBuilderOptions"/>.</summary>
         /// <param name="bootCfgText">ASCII text written into \EFI\BASALT\BOOT.CFG.</param>
-        /// <param name="repackCfgOnly">True to repack only BOOT.CFG without rebuilding BOOTX64.EFI.</param>
+        /// <param name="repackCfgOnly">True to repack only BOOT.CFG without rebuilding binaries.</param>
         /// <param name="noIncremental">True to force a clean non-incremental Roslyn build.</param>
         /// <param name="customOutEfi">Optional alternate output path for BOOTX64.EFI.</param>
-        internal ImageBuilderOptions(string bootCfgText, bool repackCfgOnly, bool noIncremental, string? customOutEfi)
+        /// <param name="customOutArm64Efi">Optional alternate output path for BOOTAA64.EFI.</param>
+        /// <param name="targetArch">Target architecture selector: x64, arm64, or all.</param>
+        /// <param name="baseOnly">True to repack only the Shippable Base OS ESP image.</param>
+        internal ImageBuilderOptions(
+            string bootCfgText,
+            bool repackCfgOnly,
+            bool noIncremental,
+            string? customOutEfi,
+            string? customOutArm64Efi,
+            string targetArch,
+            bool baseOnly)
         {
             BootCfgText = bootCfgText;
             RepackCfgOnly = repackCfgOnly;
             NoIncremental = noIncremental;
             CustomOutEfi = customOutEfi;
+            CustomOutArm64Efi = customOutArm64Efi;
+            TargetArch = targetArch;
+            BaseOnly = baseOnly;
         }
 
         /// <summary>Gets the ASCII configuration text placed in \EFI\BASALT\BOOT.CFG.</summary>
@@ -33,6 +46,15 @@ namespace Basalt.ImageBuilder
         /// <summary>Gets an optional alternate output path for BOOTX64.EFI.</summary>
         internal string? CustomOutEfi { get; }
 
+        /// <summary>Gets an optional alternate output path for BOOTAA64.EFI.</summary>
+        internal string? CustomOutArm64Efi { get; }
+
+        /// <summary>Gets the requested target architecture: x64, arm64, or all.</summary>
+        internal string TargetArch { get; }
+
+        /// <summary>Gets a value indicating whether config-only repacking targets the Shippable Base OS ESP.</summary>
+        internal bool BaseOnly { get; }
+
         /// <summary>Parses command-line arguments into an <see cref="ImageBuilderOptions"/> instance.</summary>
         /// <param name="args">Command-line argument vector.</param>
         /// <param name="options">Receives the parsed options when parsing succeeds.</param>
@@ -44,6 +66,9 @@ namespace Basalt.ImageBuilder
             bool repackCfgOnly = false;
             bool noIncremental = false;
             string? customOutEfi = null;
+            string? customOutArm64Efi = null;
+            string? explicitArch = null;
+            bool baseOnly = false;
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -63,6 +88,25 @@ namespace Basalt.ImageBuilder
                 {
                     customOutEfi = args[++i];
                 }
+                else if (args[i] == "--out-arm64-efi" && i + 1 < args.Length)
+                {
+                    customOutArm64Efi = args[++i];
+                }
+                else if (args[i] == "--arch" && i + 1 < args.Length)
+                {
+                    string val = args[++i];
+                    if (val != "x64" && val != "arm64" && val != "all")
+                    {
+                        options = null;
+                        error = $"Unknown target architecture: {val}";
+                        return false;
+                    }
+                    explicitArch = val;
+                }
+                else if (args[i] == "--base-only")
+                {
+                    baseOnly = true;
+                }
                 else
                 {
                     options = null;
@@ -71,7 +115,17 @@ namespace Basalt.ImageBuilder
                 }
             }
 
-            options = new ImageBuilderOptions(bootCfgText, repackCfgOnly, noIncremental, customOutEfi);
+            string targetArch = explicitArch ?? (customOutArm64Efi != null
+                ? "arm64"
+                : (repackCfgOnly || customOutEfi != null ? "x64" : "all"));
+            options = new ImageBuilderOptions(
+                bootCfgText,
+                repackCfgOnly,
+                noIncremental,
+                customOutEfi,
+                customOutArm64Efi,
+                targetArch,
+                baseOnly);
             error = null;
             return true;
         }

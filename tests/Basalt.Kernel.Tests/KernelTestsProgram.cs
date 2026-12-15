@@ -78,9 +78,10 @@ namespace Basalt.Kernel.Tests
                 TestBareMetalHardwareAcpiAndUnityMappingContinuity();
                 KernelHardeningRegressionTests.Run(ResetKernelWorld);
                 TestZirconNtDynamicScaling();
+                TestArm64AcpiIortAndSmmuV3();
 
                 sw.Stop();
-                Console.WriteLine($"[HOST-TEST] All 21 suites passed (fuzz_ops={fuzzOps}, model_steps={AbiModelOracleTests.ModelCheckerSteps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, iommu_syncs={KernelPlatform.IommuContextSyncCount}, elapsed={sw.ElapsedMilliseconds}ms)");
+                Console.WriteLine($"[HOST-TEST] All 22 suites passed (fuzz_ops={fuzzOps}, model_steps={AbiModelOracleTests.ModelCheckerSteps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, iommu_syncs={KernelPlatform.IommuContextSyncCount}, elapsed={sw.ElapsedMilliseconds}ms)");
                 return 0;
             }
             catch (Exception ex)
@@ -1516,7 +1517,7 @@ namespace Basalt.Kernel.Tests
                 IrqSpinLock.Release(tlk, tTok);
             }
 
-            TrapFrame snapFrame = default;
+            FrozenRegisterState snapFrame = default;
             snapFrame.Rbx = 0xBA5A1706B0000001UL;
             snapFrame.R12 = 0xBA5A170612000002UL;
             snapFrame.R15 = 0xBA5A170615000005UL;
@@ -2525,6 +2526,220 @@ namespace Basalt.Kernel.Tests
                 $"Suite 21 final audit failed: delta={finalAudit.FrameAccountingDelta}");
             Assert(PhysicalAllocator.FreeFrameCount == baseline,
                 $"Suite 21 frame conservation mismatch: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
+        }
+
+        /// <summary>Suite 22: Verifies ARM64 ACPI IORT parsing (ITS Group, SMMUv3, PCI Root Complex StreamID and ITS DeviceID mapping) and VMSAv8-64 SMMUv3 page-table attributes.</summary>
+        private static void TestArm64AcpiIortAndSmmuV3()
+        {
+            ResetKernelWorld();
+            ulong baseline = PhysicalAllocator.FreeFrameCount;
+
+            ulong acpiPhys = PhysicalAllocator.AllocZeroFrame4K();
+            Assert(acpiPhys != 0UL, "Suite 22 failed to allocate synthetic ACPI frame");
+            byte* acpiVirt = (byte*)KernelPlatform.PhysToVirt(acpiPhys);
+
+            ulong rsdpPhys = acpiPhys;
+            ulong xsdtPhys = acpiPhys + 64UL;
+            ulong mcfgPhys = acpiPhys + 192UL;
+            ulong iortPhys = acpiPhys + 320UL;
+
+            *(ulong*)(acpiVirt + 0) = AcpiMadt.RsdpSignature;
+            acpiVirt[15] = 2;
+            *(uint*)(acpiVirt + 20) = 36u;
+            *(ulong*)(acpiVirt + 24) = xsdtPhys;
+            byte sum20 = 0;
+            for (int i = 0; i < 20; i++)
+            {
+                if (i != 8)
+                {
+                    sum20 = (byte)(sum20 + acpiVirt[i]);
+                }
+            }
+            acpiVirt[8] = (byte)(0 - sum20);
+            byte sum36 = 0;
+            for (int i = 0; i < 36; i++)
+            {
+                if (i != 32)
+                {
+                    sum36 = (byte)(sum36 + acpiVirt[i]);
+                }
+            }
+            acpiVirt[32] = (byte)(0 - sum36);
+
+            byte* xsdt = acpiVirt + 64;
+            *(uint*)(xsdt + 0) = 0x54445358u;
+            *(uint*)(xsdt + 4) = 52u;
+            xsdt[8] = 1;
+            *(ulong*)(xsdt + 36) = mcfgPhys;
+            *(ulong*)(xsdt + 44) = iortPhys;
+            byte xsdtSum = 0;
+            for (int i = 0; i < 52; i++)
+            {
+                xsdtSum = (byte)(xsdtSum + xsdt[i]);
+            }
+            xsdt[9] = (byte)(0 - xsdtSum);
+
+            byte* mcfg = acpiVirt + 192;
+            *(uint*)(mcfg + 0) = 0x4746434Du;
+            *(uint*)(mcfg + 4) = 60u;
+            mcfg[8] = 1;
+            *(ulong*)(mcfg + 44) = 0x40_1000_0000UL;
+            *(ushort*)(mcfg + 52) = 0;
+            mcfg[54] = 0;
+            mcfg[55] = 255;
+            byte mcfgSum = 0;
+            for (int i = 0; i < 60; i++)
+            {
+                mcfgSum = (byte)(mcfgSum + mcfg[i]);
+            }
+            mcfg[9] = (byte)(0 - mcfgSum);
+
+            const uint ItsNodeOff = 48u;
+            const uint ItsNodeLen = 24u;
+            const uint SmmuNodeOff = ItsNodeOff + ItsNodeLen;
+            const uint SmmuNodeLen = 88u;
+            const uint RcNodeOff = SmmuNodeOff + SmmuNodeLen;
+            const uint RcNodeLen = 56u;
+            const uint IortTotalLen = RcNodeOff + RcNodeLen;
+
+            byte* iort = acpiVirt + 320;
+            *(uint*)(iort + 0) = 0x54524F49u;
+            *(uint*)(iort + 4) = IortTotalLen;
+            iort[8] = 5;
+            *(uint*)(iort + 36) = 3u;
+            *(uint*)(iort + 40) = ItsNodeOff;
+
+            byte* itsNode = iort + ItsNodeOff;
+            itsNode[0] = 0;
+            *(ushort*)(itsNode + 1) = (ushort)ItsNodeLen;
+            *(uint*)(itsNode + 16) = 1u;
+            *(uint*)(itsNode + 20) = 0x11u;
+
+            byte* smmuNode = iort + SmmuNodeOff;
+            smmuNode[0] = 4;
+            *(ushort*)(smmuNode + 1) = (ushort)SmmuNodeLen;
+            *(uint*)(smmuNode + 8) = 1u;
+            *(uint*)(smmuNode + 12) = 68u;
+            *(ulong*)(smmuNode + 16) = 0x0905_0000UL;
+            *(uint*)(smmuNode + 24) = 0u;
+            *(uint*)(smmuNode + 44) = 74u;
+            *(uint*)(smmuNode + 48) = 75u;
+            *(uint*)(smmuNode + 52) = 77u;
+            *(uint*)(smmuNode + 56) = 76u;
+            byte* smmuMap = smmuNode + 68;
+            *(uint*)(smmuMap + 0) = 0u;
+            *(uint*)(smmuMap + 4) = 0xFFFFu;
+            *(uint*)(smmuMap + 8) = 0x1000u;
+            *(uint*)(smmuMap + 12) = ItsNodeOff;
+            *(uint*)(smmuMap + 16) = 0u;
+
+            byte* rcNode = iort + RcNodeOff;
+            rcNode[0] = 2;
+            *(ushort*)(rcNode + 1) = (ushort)RcNodeLen;
+            *(uint*)(rcNode + 8) = 1u;
+            *(uint*)(rcNode + 12) = 36u;
+            *(uint*)(rcNode + 28) = 0u;
+            byte* rcMap = rcNode + 36;
+            *(uint*)(rcMap + 0) = 0u;
+            *(uint*)(rcMap + 4) = 0xFFFFu;
+            *(uint*)(rcMap + 8) = 0u;
+            *(uint*)(rcMap + 12) = SmmuNodeOff;
+            *(uint*)(rcMap + 16) = 0u;
+
+            byte iortSum = 0;
+            for (uint i = 0; i < IortTotalLen; i++)
+            {
+                iortSum = (byte)(iortSum + iort[i]);
+            }
+            iort[9] = (byte)(0 - iortSum);
+
+            Assert(AcpiIommu.ParseFromRsdp(rsdpPhys), "Suite 22 AcpiIommu.ParseFromRsdp failed");
+            Assert(AcpiIommu.McfgFound && AcpiIommu.IortFound, "Suite 22 expected MCFG and IORT found");
+            Assert(AcpiIommu.SmmuV3Count == 1u && AcpiIommu.IortPciMappingCount == 1u,
+                $"Suite 22 unexpected SMMUv3/mapping counts ({AcpiIommu.SmmuV3Count}/{AcpiIommu.IortPciMappingCount})");
+            IortSmmuV3Unit* unit = AcpiIommu.GetSmmuV3Unit(0u);
+            Assert(unit != null && unit->BasePhys == 0x0905_0000UL && unit->EventGsiv == 74u && unit->GerrGsiv == 77u,
+                "Suite 22 SMMUv3 unit fields mismatch");
+            Assert(AcpiIommu.TryMatchSmmuV3Unit(0, 0x0018, out byte matchedUnit, out uint streamId, out uint itsDevId),
+                "Suite 22 TryMatchSmmuV3Unit failed for BDF 00:03.0");
+            Assert(matchedUnit == 0 && streamId == 0x0018u && itsDevId == 0x1018u,
+                $"Suite 22 unexpected StreamID/ITS ID ({matchedUnit}, 0x{streamId:X}, 0x{itsDevId:X})");
+            Assert(AcpiIommu.TryResolvePciToItsDeviceId(0, 0x0018, out uint directItsId) && directItsId == 0x1018u,
+                $"Suite 22 TryResolvePciToItsDeviceId mismatch (0x{directItsId:X})");
+
+            IommuDomainStore.ActivateHardware(IommuBackendKind.ArmSmmuV3, 4, 2, coherent: true);
+            Assert(IommuDomainStore.IsHardwareActive && IommuDomainStore.BackendKind == IommuBackendKind.ArmSmmuV3,
+                "Suite 22 failed to activate ArmSmmuV3 backend");
+
+            ulong rootPhys = PhysicalAllocator.AllocZeroFrame4K();
+            ulong dataPhys = PhysicalAllocator.AllocZeroFrame4K();
+            Assert(rootPhys != 0UL && dataPhys != 0UL, "Suite 22 failed to allocate SMMUv3 test frames");
+
+            uint ptFrames = 0u;
+            Assert(IommuDomainStore.MapSlpt4K(rootPhys, 0x0000_0001_0000_0000UL, dataPhys, DmaRights.Read, &ptFrames),
+                "Suite 22 MapSlpt4K read-only failed");
+            Assert(IommuDomainStore.TryLookupSlptLeaf(rootPhys, 0x0000_0001_0000_0000UL, out ulong roLeaf),
+                "Suite 22 TryLookupSlptLeaf read-only failed");
+            Assert((roLeaf & 0x3UL) == 0x3UL && ((roLeaf >> 2) & 0x7UL) == 0UL && ((roLeaf >> 7) & 1UL) == 1UL && ((roLeaf >> 8) & 0x3UL) == 3UL && ((roLeaf >> 10) & 1UL) == 1UL && ((roLeaf >> 53) & 0x3UL) == 3UL,
+                $"Suite 22 read-only VMSAv8-64 leaf flags wrong: 0x{roLeaf:X16}");
+
+            Assert(IommuDomainStore.MapSlpt4K(rootPhys, 0x0000_0001_0000_1000UL, dataPhys, DmaRights.Read | DmaRights.Write, &ptFrames),
+                "Suite 22 MapSlpt4K read-write failed");
+            Assert(IommuDomainStore.TryLookupSlptLeaf(rootPhys, 0x0000_0001_0000_1000UL, out ulong rwLeaf),
+                "Suite 22 TryLookupSlptLeaf read-write failed");
+            Assert((rwLeaf & 0x3UL) == 0x3UL && ((rwLeaf >> 2) & 0x7UL) == 0UL && ((rwLeaf >> 7) & 1UL) == 0UL && ((rwLeaf >> 8) & 0x3UL) == 3UL && ((rwLeaf >> 53) & 0x3UL) == 3UL,
+                $"Suite 22 read-write VMSAv8-64 leaf flags wrong: 0x{rwLeaf:X16}");
+
+            Assert(IommuDomainStore.MapSlpt4K(rootPhys, 0x0808_0000UL, 0x0808_0000UL, DmaRights.Read | DmaRights.Write, &ptFrames, isDeviceMmio: true),
+                "Suite 22 MapSlpt4K Device-nGnRnE RMRR failed");
+            Assert(IommuDomainStore.TryLookupSlptLeaf(rootPhys, 0x0808_0000UL, out ulong devLeaf),
+                "Suite 22 TryLookupSlptLeaf Device-nGnRnE failed");
+            Assert((devLeaf & 0x3UL) == 0x3UL && ((devLeaf >> 2) & 0x7UL) == 1UL && ((devLeaf >> 7) & 1UL) == 0UL && ((devLeaf >> 8) & 0x3UL) == 0UL && ((devLeaf >> 10) & 1UL) == 1UL && ((devLeaf >> 53) & 0x3UL) == 3UL,
+                $"Suite 22 Device-nGnRnE VMSAv8-64 leaf flags wrong: 0x{devLeaf:X16}");
+
+            Assert(IommuDomainStore.UnmapSlpt4K(rootPhys, 0x0000_0001_0000_0000UL), "Suite 22 UnmapSlpt4K failed");
+            Assert(!IommuDomainStore.TryLookupSlptLeaf(rootPhys, 0x0000_0001_0000_0000UL, out _), "Suite 22 unmapped leaf still present");
+
+            ulong* rootTable = (ulong*)KernelPlatform.PhysToVirt(rootPhys);
+            for (int i0 = 0; i0 < 512; i0++)
+            {
+                if ((rootTable[i0] & 0x3UL) != 0x3UL)
+                {
+                    continue;
+                }
+                ulong l1Phys = rootTable[i0] & 0x0000_FFFF_FFFF_F000UL;
+                ulong* l1Table = (ulong*)KernelPlatform.PhysToVirt(l1Phys);
+                for (int i1 = 0; i1 < 512; i1++)
+                {
+                    if ((l1Table[i1] & 0x3UL) != 0x3UL)
+                    {
+                        continue;
+                    }
+                    ulong l2Phys = l1Table[i1] & 0x0000_FFFF_FFFF_F000UL;
+                    ulong* l2Table = (ulong*)KernelPlatform.PhysToVirt(l2Phys);
+                    for (int i2 = 0; i2 < 512; i2++)
+                    {
+                        if ((l2Table[i2] & 0x3UL) != 0x3UL)
+                        {
+                            continue;
+                        }
+                        PhysicalAllocator.FreeFrame4K(l2Table[i2] & 0x0000_FFFF_FFFF_F000UL);
+                    }
+                    PhysicalAllocator.FreeFrame4K(l2Phys);
+                }
+                PhysicalAllocator.FreeFrame4K(l1Phys);
+            }
+            PhysicalAllocator.FreeFrame4K(rootPhys);
+            PhysicalAllocator.FreeFrame4K(dataPhys);
+            PhysicalAllocator.FreeFrame4K(acpiPhys);
+            IommuDomainStore.ResetAllForTests();
+            AcpiIommu.Reset();
+
+            AuditReport finalAudit = KernelAudit.VerifyAll();
+            Assert(finalAudit.Passed && finalAudit.FrameAccountingDelta == 0UL,
+                $"Suite 22 final audit failed: delta={finalAudit.FrameAccountingDelta}");
+            Assert(PhysicalAllocator.FreeFrameCount == baseline,
+                $"Suite 22 frame conservation mismatch: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
         }
 
         /// <summary>Computes and writes the ACPI 8-bit checksum byte at offset 9 so total table bytes sum to zero mod 256.</summary>

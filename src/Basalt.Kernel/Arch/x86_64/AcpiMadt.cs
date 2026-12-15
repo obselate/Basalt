@@ -4,38 +4,6 @@ using Basalt.Kernel.Uefi;
 
 namespace Basalt.Kernel.Arch.X86_64
 {
-    /// <summary>Represents the standard 36-byte ACPI System Description Table header.</summary>
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    internal unsafe struct AcpiSdtHeader
-    {
-        /// <summary>4-byte ASCII table signature (such as XSDT, APIC, or FACP).</summary>
-        internal uint Signature;
-
-        /// <summary>Total byte length of the table including header and body.</summary>
-        internal uint Length;
-
-        /// <summary>Table format revision byte.</summary>
-        internal byte Revision;
-
-        /// <summary>Byte checksum making the sum of all table bytes equal 0 modulo 256.</summary>
-        internal byte Checksum;
-
-        /// <summary>6-byte OEM identifier.</summary>
-        internal fixed byte OemId[6];
-
-        /// <summary>8-byte OEM table identifier.</summary>
-        internal ulong OemTableId;
-
-        /// <summary>OEM revision number.</summary>
-        internal uint OemRevision;
-
-        /// <summary>Creator vendor identifier.</summary>
-        internal uint CreatorId;
-
-        /// <summary>Creator tool revision.</summary>
-        internal uint CreatorRevision;
-    }
-
     /// <summary>Fixed storage holding up to 1,024 discovered hardware Local APIC identifiers.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct CpuApicIdStorage
@@ -110,16 +78,7 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <returns>True when the checksum byte sum equals zero.</returns>
         internal static bool VerifyChecksum(byte* ptr, uint length)
         {
-            if (ptr == null || length == 0)
-            {
-                return false;
-            }
-            byte sum = 0;
-            for (uint i = 0; i < length; i++)
-            {
-                sum = (byte)(sum + ptr[i]);
-            }
-            return sum == 0;
+            return AcpiSdt.VerifyChecksum(ptr, length);
         }
 
         /// <summary>Returns the discovered hardware APIC ID for logical processor <paramref name="cpuId"/>.</summary>
@@ -182,45 +141,7 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <returns>True when RSDP and root SDT signatures and checksums are valid.</returns>
         internal static bool TryResolveRootSdt(ulong rsdpPhys, out byte* entriesPtr, out uint entryCount, out bool is64Bit)
         {
-            entriesPtr = null;
-            entryCount = 0u;
-            is64Bit = false;
-            if (rsdpPhys == 0UL)
-            {
-                return false;
-            }
-
-            AcpiRsdp20* rsdp = (AcpiRsdp20*)KernelPlatform.PhysToVirt(rsdpPhys);
-            if (rsdp->Signature != RsdpSignature || !VerifyChecksum((byte*)rsdp, 20u))
-            {
-                return false;
-            }
-
-            if (rsdp->Revision >= 2 && rsdp->Length >= 36u && rsdp->XsdtAddress != 0UL && VerifyChecksum((byte*)rsdp, rsdp->Length))
-            {
-                AcpiSdtHeader* xsdt = (AcpiSdtHeader*)KernelPlatform.PhysToVirt(rsdp->XsdtAddress);
-                if (xsdt->Signature == XsdtSignature && xsdt->Length >= 36u && VerifyChecksum((byte*)xsdt, xsdt->Length))
-                {
-                    entriesPtr = (byte*)xsdt + 36;
-                    entryCount = (xsdt->Length - 36u) >> 3;
-                    is64Bit = true;
-                    return true;
-                }
-            }
-
-            if (rsdp->RsdtAddress != 0u)
-            {
-                AcpiSdtHeader* rsdt = (AcpiSdtHeader*)KernelPlatform.PhysToVirt(rsdp->RsdtAddress);
-                if (rsdt->Signature == RsdtSignature && rsdt->Length >= 36u && VerifyChecksum((byte*)rsdt, rsdt->Length))
-                {
-                    entriesPtr = (byte*)rsdt + 36;
-                    entryCount = (rsdt->Length - 36u) >> 2;
-                    is64Bit = false;
-                    return true;
-                }
-            }
-
-            return false;
+            return AcpiSdt.TryResolveRootSdt(rsdpPhys, out entriesPtr, out entryCount, out is64Bit);
         }
 
         /// <summary>Parses ACPI RSDP, XSDT or RSDT, MADT, and FADT tables from physical RAM via <see cref="KernelPlatform.PhysToVirt"/>.</summary>

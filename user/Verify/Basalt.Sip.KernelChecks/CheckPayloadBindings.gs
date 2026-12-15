@@ -100,7 +100,12 @@ public shared class CheckPayloadBindings {
     public func GetIommuAccessCodeEnd() uint64;
 
     /// Reports whether the active x86_64 processor advertises the x86-64-v3 feature set required by historical ABIV1.EXE.
-    /// @returns 1 when x86-64-v3 instructions are supported, or 0 on baseline x86-64-v1/v2 processors.
+    /// @returns 1 when x86-64-v3 instructions are supported, or 0 on baseline x86-64-v1/v2 or non-x86 processors.
     @DllImport("sip_abi", EntryPoint = "ChkCpuSupportsX86V3")
     public func CpuSupportsX86V3() uint64;
+
+    /// Returns the COFF PE32+ machine identifier for the active target architecture (0x8664 on x86_64, 0xAA64 on ARM64).
+    /// @returns Architectural COFF machine constant.
+    @DllImport("sip_abi", EntryPoint = "ChkGetTargetArchId")
+    public func GetTargetArchId() uint64;
 }

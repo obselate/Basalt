@@ -1,6 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using Basalt.Kernel.Arch.X86_64;
+using Basalt.Kernel.Arch;
 using Basalt.Kernel.Capabilities;
 using Basalt.Kernel.Io;
 using Basalt.Kernel.Memory;
@@ -64,12 +64,83 @@ namespace Basalt.Kernel.Ipc
         internal ulong EndpointPad2;
     }
 
+    /// <summary>Stores the architecture-neutral 176-byte register payload embedded inside <see cref="FrozenTaskSnapshot"/>.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct FrozenRegisterState
+    {
+        /// <summary>Primary return register (x86_64 RAX, ARM64 X0).</summary>
+        internal ulong Rax;
+
+        /// <summary>Counter or link register (x86_64 RCX, ARM64 X30).</summary>
+        internal ulong Rcx;
+
+        /// <summary>Secondary return register (x86_64 RDX, ARM64 X1).</summary>
+        internal ulong Rdx;
+
+        /// <summary>Callee-saved register 0 (x86_64 RBX, ARM64 X19).</summary>
+        internal ulong Rbx;
+
+        /// <summary>Frame pointer register (x86_64 RBP, ARM64 X29).</summary>
+        internal ulong Rbp;
+
+        /// <summary>Argument register 1 (x86_64 RSI, ARM64 X2).</summary>
+        internal ulong Rsi;
+
+        /// <summary>Argument register 0 (x86_64 RDI, ARM64 X3).</summary>
+        internal ulong Rdi;
+
+        /// <summary>General register 8 (x86_64 R8, ARM64 X4).</summary>
+        internal ulong R8;
+
+        /// <summary>General register 9 (x86_64 R9, ARM64 X5).</summary>
+        internal ulong R9;
+
+        /// <summary>General register 10 (x86_64 R10, ARM64 X6).</summary>
+        internal ulong R10;
+
+        /// <summary>General register 11 (x86_64 R11, ARM64 X7).</summary>
+        internal ulong R11;
+
+        /// <summary>Callee-saved register 1 (x86_64 R12, ARM64 X20).</summary>
+        internal ulong R12;
+
+        /// <summary>Callee-saved register 2 (x86_64 R13, ARM64 X21).</summary>
+        internal ulong R13;
+
+        /// <summary>Callee-saved register 3 (x86_64 R14, ARM64 X22).</summary>
+        internal ulong R14;
+
+        /// <summary>Callee-saved register 4 (x86_64 R15, ARM64 X23).</summary>
+        internal ulong R15;
+
+        /// <summary>Normalized hardware exception vector or fault class.</summary>
+        internal ulong Vector;
+
+        /// <summary>Hardware error code or exception syndrome value.</summary>
+        internal ulong ErrorCode;
+
+        /// <summary>Faulting or interrupted instruction pointer (x86_64 RIP, ARM64 ELR_EL1).</summary>
+        internal ulong Rip;
+
+        /// <summary>Code segment selector (x86_64 CS) or 0 on ARM64.</summary>
+        internal ulong Cs;
+
+        /// <summary>Processor status flags (x86_64 RFLAGS, ARM64 SPSR_EL1).</summary>
+        internal ulong Rflags;
+
+        /// <summary>User stack pointer (x86_64 RSP, ARM64 SP_EL0).</summary>
+        internal ulong Rsp;
+
+        /// <summary>Stack segment selector (x86_64 SS) or 0 on ARM64.</summary>
+        internal ulong Ss;
+    }
+
     /// <summary>Stores the 192-byte frozen register snapshot written into a 4 KiB fault channel ring VMO on FreezeOnFault.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal struct FrozenTaskSnapshot
     {
-        /// <summary>Captured 176-byte architectural TrapFrame of the faulting thread.</summary>
-        internal TrapFrame Registers;
+        /// <summary>Captured 176-byte portable register snapshot of the faulting thread.</summary>
+        internal FrozenRegisterState Registers;
 
         /// <summary>Non-zero inspector token matching <see cref="FaultRecord.FrozenStateHandle"/>.</summary>
         internal ulong FrozenStateHandle;
@@ -1943,7 +2014,7 @@ namespace Basalt.Kernel.Ipc
         /// <summary>Writes a <see cref="FaultRecord"/> and optional <see cref="FrozenTaskSnapshot"/> into a supervisor fault ring VMO and wakes waiters.</summary>
         /// <param name="faultEndpointId">One-based channel endpoint identifier held by the supervisor task.</param>
         /// <param name="fault">Captured Ring-3 fault metadata.</param>
-        /// <param name="frozenFrame">Optional faulting <see cref="TrapFrame"/> written when <see cref="FaultRecord.FrozenStateHandle"/> is non-zero.</param>
+        /// <param name="frozenFrame">Optional faulting <see cref="FrozenRegisterState"/> written when <see cref="FaultRecord.FrozenStateHandle"/> is non-zero.</param>
         /// <param name="faultingThreadId">One-based faulting thread identifier when frozen, or 0.</param>
         /// <param name="frozenThreadCount">Total synchronously halted thread count when frozen, or 0.</param>
         /// <param name="nowTsc">Current monotonic TSC value.</param>
@@ -1951,7 +2022,7 @@ namespace Basalt.Kernel.Ipc
         internal static bool PostFaultRecord(
             uint faultEndpointId,
             in FaultRecord fault,
-            TrapFrame* frozenFrame,
+            FrozenRegisterState* frozenFrame,
             uint faultingThreadId,
             uint frozenThreadCount,
             ulong nowTsc)
@@ -1963,7 +2034,7 @@ namespace Basalt.Kernel.Ipc
         /// <param name="faultEndpointId">One-based channel endpoint identifier held by the supervisor task.</param>
         /// <param name="expectedEndpointGen">Expected endpoint generation captured at TaskCreate, or 0 to match any live generation.</param>
         /// <param name="fault">Captured Ring-3 fault metadata.</param>
-        /// <param name="frozenFrame">Optional faulting <see cref="TrapFrame"/>, or null for asynchronous IOMMU DMA freezes.</param>
+        /// <param name="frozenFrame">Optional faulting <see cref="FrozenRegisterState"/>, or null for asynchronous IOMMU DMA freezes.</param>
         /// <param name="faultingThreadId">One-based faulting thread identifier when CPU-frozen, or 0 for DMA freezes.</param>
         /// <param name="frozenThreadCount">Total synchronously halted thread count when frozen, or 0.</param>
         /// <param name="nowTsc">Current monotonic TSC value.</param>
@@ -1972,7 +2043,7 @@ namespace Basalt.Kernel.Ipc
             uint faultEndpointId,
             uint expectedEndpointGen,
             in FaultRecord fault,
-            TrapFrame* frozenFrame,
+            FrozenRegisterState* frozenFrame,
             uint faultingThreadId,
             uint frozenThreadCount,
             ulong nowTsc)

@@ -11,10 +11,10 @@ using System.Xml.Linq;
 
 namespace Basalt.Verify
 {
-    /// <summary>Audits 100% XML documentation coverage across all twenty-seven compiled Basalt assemblies via System.Reflection.Metadata.</summary>
+    /// <summary>Audits 100% XML documentation coverage across all twenty-eight compiled Basalt assemblies via System.Reflection.Metadata.</summary>
     internal static class XmlDocCoverageAudit
     {
-        /// <summary>Verifies every non-compiler-generated symbol across ZeroCore, Kernel, SDK, Base, Packages, Verify SIPs, Tests, ImageBuilder, and Verify assemblies.</summary>
+        /// <summary>Verifies every non-compiler-generated symbol across ZeroCore, x86_64 and ARM64 Kernel, SDK, Base, Packages, Verify SIPs, Tests, ImageBuilder, and Verify assemblies.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         internal static void VerifyAllAssemblies(string repoRoot)
         {
@@ -22,6 +22,7 @@ namespace Basalt.Verify
             [
                 AssemblyPair(repoRoot, "src", "Basalt.ZeroCore"),
                 AssemblyPair(repoRoot, "src", "Basalt.Kernel"),
+                Arm64KernelPair(repoRoot),
                 AssemblyPair(repoRoot, Path.Combine("user", "Sdk", "Runtime"), "Basalt.Sip.Runtime"),
                 AssemblyPair(repoRoot, Path.Combine("user", "Sdk", "Interop"), "Basalt.Sip.Heap"),
                 AssemblyPair(repoRoot, Path.Combine("user", "Sdk"), "Basalt.Sdk"),
@@ -84,6 +85,21 @@ namespace Basalt.Verify
             }
             string objXml = Path.Combine(repoRoot, category, projectName, "obj", "Release", "net11.0", projectName + ".xml");
             return (Path.Combine(binDir, projectName + ".dll"), objXml);
+        }
+
+        /// <summary>Builds the Release net11.0 DLL and XML path pair for the ARM64 Ring-0 Basalt.Kernel assembly.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <returns>Tuple of compiled ARM64 Basalt.Kernel.dll path and XML documentation file path.</returns>
+        private static (string dll, string xml) Arm64KernelPair(string repoRoot)
+        {
+            string binDir = Path.Combine(repoRoot, "src", "Basalt.Kernel", "bin", "arm64", "Release", "net11.0");
+            string binXml = Path.Combine(binDir, "Basalt.Kernel.xml");
+            if (File.Exists(binXml))
+            {
+                return (Path.Combine(binDir, "Basalt.Kernel.dll"), binXml);
+            }
+            string objXml = Path.Combine(repoRoot, "src", "Basalt.Kernel", "obj", "arm64", "Release", "net11.0", "net11.0", "Basalt.Kernel.xml");
+            return (Path.Combine(binDir, "Basalt.Kernel.dll"), objXml);
         }
 
         /// <summary>Audits every non-compiler-generated type, field, property, constructor, and method in one assembly.</summary>

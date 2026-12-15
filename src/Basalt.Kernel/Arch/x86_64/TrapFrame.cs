@@ -1,6 +1,6 @@
 using System.Runtime.InteropServices;
 
-namespace Basalt.Kernel.Arch.X86_64
+namespace Basalt.Kernel.Arch
 {
     /// <summary>Represents the saved general-purpose register and CPU interrupt frame layout pushed by boot_trap.S.</summary>
     [StructLayout(LayoutKind.Sequential)]
