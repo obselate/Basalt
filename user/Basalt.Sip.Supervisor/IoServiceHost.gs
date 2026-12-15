@@ -13,6 +13,12 @@ public shared class IoServiceHost {
     /// Virtual base address for the 4 KiB XHCI.EXE control session ring.
     private const UsbCtrlRingBase uint64 = 0x00000080200C0000UL
 
+    /// Byte offset inside the XHCI.EXE control ring storing per-controller BAR 0 byte lengths (4 x 8 bytes).
+    private const UsbCtrlBarSizesOffset uint64 = 0x900UL
+
+    /// Maximum PCIe xHCI controllers concurrently leased to XHCI.EXE.
+    private const MaxXhciControllers int32 = 4
+
     /// Virtual base address for the 4 KiB NET.EXE control session ring.
     private const NetCtrlRingBase uint64 = 0x00000080200D0000UL
 
@@ -61,11 +67,14 @@ public shared class IoServiceHost {
     /// Virtual base address of the ServiceBus tracked section-VMO table.
     private var _trackedHandlesBase uint64 = 0UL
 
-    /// Root DeviceCap handle for the PCIe xHCI USB 3.0 controller.
-    private var _xhciRootDevCap uint64 = 0UL
+    /// Root DeviceCap handles for up to four discovered PCIe xHCI USB 3.x controllers.
+    private var _xhciRootDevCaps[]uint64 = [4]uint64{}
 
-    /// Page-rounded BAR 0 byte length for the selected PCIe xHCI controller.
-    private var _xhciBar0Size uint64 = 0UL
+    /// Page-rounded BAR 0 byte lengths for each discovered PCIe xHCI controller.
+    private var _xhciBar0Sizes[]uint64 = [4]uint64{}
+
+    /// Number of discovered PCIe xHCI controllers stored in <see cref="_xhciRootDevCaps"/>.
+    private var _xhciCount int32 = 0
 
     /// Root DeviceCap handle for PCIe virtio-net-pci.
     private var _netRootDevCap uint64 = 0UL
@@ -135,8 +144,13 @@ public shared class IoServiceHost {
         UsbMassStorageReady = 0U
         NetHealthy = 0U
         NetPresent = 0U
-        _xhciRootDevCap = 0UL
-        _xhciBar0Size = 0UL
+        _xhciCount = 0
+        var xIdx int32 = 0
+        while xIdx < MaxXhciControllers {
+            _xhciRootDevCaps[xIdx] = 0UL
+            _xhciBar0Sizes[xIdx] = 0UL
+            xIdx = xIdx + 1
+        }
         _netRootDevCap = 0UL
         LastStartError = 0UL
         let rawTsc = SipAbi.ReadU64(bootInfoVaddr + 0x10UL)
@@ -333,7 +347,7 @@ public shared class IoServiceHost {
     /// @param action Lifecycle verb selector (1=start, 2=stop, 3=restart).
     /// @returns RpcOk on success, or an explicit negative RPC error code.
     public func ControlUsbService(action uint64) int32 {
-        if _xhciRootDevCap == 0UL {
+        if _xhciCount == 0 {
             return SipServiceProtocol.RpcErrNotFound
         }
         if action == 1UL {
@@ -516,12 +530,16 @@ public shared class IoServiceHost {
         }
     }
 
-    /// Launches XHCI.EXE, transfers its control ring and derived xHCI DeviceCap lease, and awaits its ready signal.
-    /// @returns True when XHCI.EXE initialized hardware and enumerated HID devices.
+    /// Launches XHCI.EXE, transfers its control ring and derived xHCI DeviceCap leases for all discovered controllers, and awaits its ready signal.
+    /// @returns True when XHCI.EXE initialized at least one controller cleanly.
     private func StartUsbService() bool {
+        if _xhciCount <= 0 {
+            LastStartError = 0xDEAD6201UL
+            return false
+        }
         var mapped uint64 = 0UL
         var ctrlGrant uint64 = 0UL
-        var devLease uint64 = 0UL
+        var devLeases[]uint64 = [4]uint64{}
         let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
         let devRights = rwGrant | SipAbi.RightsManage
         if SipAbi.VmoCreate(4096UL, out _usbCtrlRingVmo) != 0L || SipAbi.VmoMap(
@@ -533,11 +551,7 @@ public shared class IoServiceHost {
             SipAbi.ProtReadWrite,
             out mapped
         ) != 0L ||
-            SipAbi.VmoGrant(_usbCtrlRingVmo, rwGrant, out ctrlGrant) != 0L || SipAbi.CapGrant(
-            _xhciRootDevCap,
-            devRights,
-            out devLease
-        ) != 0L {
+            SipAbi.VmoGrant(_usbCtrlRingVmo, rwGrant, out ctrlGrant) != 0L {
             if ctrlGrant != 0UL {
                 let _ = SipAbi.CapRevoke(ctrlGrant, 1UL)
             }
@@ -546,11 +560,36 @@ public shared class IoServiceHost {
             return false
         }
 
+        var gIdx int32 = 0
+        while gIdx < _xhciCount {
+            var lease uint64 = 0UL
+            if SipAbi.CapGrant(_xhciRootDevCaps[gIdx], devRights, out lease) != 0L {
+                let _ = SipAbi.CapRevoke(ctrlGrant, 1UL)
+                var k int32 = 0
+                while k < gIdx {
+                    if devLeases[k] != 0UL {
+                        let _ = SipAbi.CapRevoke(devLeases[k], 0UL)
+                    }
+                    k = k + 1
+                }
+                LastStartError = 0xDEAD6210UL
+                TeardownUsbResources()
+                return false
+            }
+            devLeases[gIdx] = lease
+            gIdx = gIdx + 1
+        }
+
         SipServiceProtocol.InitSessionRing(UsbCtrlRingBase, 1U)
         SipAbi.WriteU64(UsbCtrlRingBase + 0x20UL, 0UL)
         SipAbi.WriteU64(UsbCtrlRingBase + 0x28UL, _tscHz)
-        SipAbi.WriteU64(UsbCtrlRingBase + 0x30UL, _xhciBar0Size)
+        SipAbi.WriteU64(UsbCtrlRingBase + 0x30UL, uint64(_xhciCount))
         SipAbi.WriteU64(UsbCtrlRingBase + 0x38UL, 0UL)
+        gIdx = 0
+        while gIdx < _xhciCount {
+            SipAbi.WriteU64(UsbCtrlRingBase + UsbCtrlBarSizesOffset + (uint64(gIdx) * 8UL), _xhciBar0Sizes[gIdx])
+            gIdx = gIdx + 1
+        }
         SipAbi.MemoryFence()
 
         UsbLaunchTag = 0x3E010001UL + uint64(UsbRestartCount)
@@ -569,19 +608,31 @@ public shared class IoServiceHost {
             out _usbBootRingVmo
         ) {
             let _ = SipAbi.CapRevoke(ctrlGrant, 1UL)
-            let _ = SipAbi.CapRevoke(devLease, 0UL)
+            gIdx = 0
+            while gIdx < _xhciCount {
+                if devLeases[gIdx] != 0UL {
+                    let _ = SipAbi.CapRevoke(devLeases[gIdx], 0UL)
+                }
+                gIdx = gIdx + 1
+            }
             LastStartError = 0xDEAD6211UL
             TeardownUsbResources()
             return false
         }
 
-        if !SipServiceProtocol.SendHandleBlocking(_usbCtrlEp, ctrlGrant) || !SipServiceProtocol.SendHandleBlocking(
-            _usbCtrlEp,
-            devLease
-        ) {
+        if !SipServiceProtocol.SendHandleBlocking(_usbCtrlEp, ctrlGrant) {
             LastStartError = 0xDEAD6212UL
             TeardownUsbResources()
             return false
+        }
+        gIdx = 0
+        while gIdx < _xhciCount {
+            if !SipServiceProtocol.SendHandleBlocking(_usbCtrlEp, devLeases[gIdx]) {
+                LastStartError = 0xDEAD6212UL
+                TeardownUsbResources()
+                return false
+            }
+            gIdx = gIdx + 1
         }
 
         var wIdx uint64 = 0UL
@@ -690,18 +741,18 @@ public shared class IoServiceHost {
         return true
     }
 
-    /// Attempts to start XHCI.EXE across all discovered PCIe xHCI controllers, trying MSI-X endpoints before legacy MSI endpoints.
+    /// Discovers all PCIe xHCI controllers in BasaltBootInfo (MSI-X first, up to four) and launches XHCI.EXE to drive them concurrently.
     /// @param bootInfoVaddr Mapped BasaltBootInfo virtual base address.
-    /// @returns True when an xHCI controller initialized cleanly.
+    /// @returns True when XHCI.EXE initialized cleanly across the discovered controllers.
     private func TryStartAnyXhciController(bootInfoVaddr uint64) bool {
         let devCount = uint64(SipAbi.ReadU32(bootInfoVaddr + 0x28UL))
         let devTableOff = uint64(SipAbi.ReadU32(bootInfoVaddr + 0x2CUL))
-        var foundAny = false
+        _xhciCount = 0
         var pass uint32 = 0U
-        while pass < 2U {
+        while pass < 2U && _xhciCount < MaxXhciControllers {
             let wantMsix = pass == 0U
             var i uint64 = 0UL
-            while i < devCount {
+            while i < devCount && _xhciCount < MaxXhciControllers {
                 let entry = bootInfoVaddr + devTableOff + (i * 128UL)
                 let devCap = SipAbi.ReadU64(entry + 0x00UL)
                 let classRev = SipAbi.ReadU32(entry + 0x10UL)
@@ -709,23 +760,21 @@ public shared class IoServiceHost {
                 let bar0Size = SipAbi.ReadU64(entry + 0x28UL)
                 let hasMsix = msixCount > 0UL
                 if devCap != 0UL && (classRev >> 8) == 0x0C0330U && bar0Size >= 0x2000UL && hasMsix == wantMsix {
-                    foundAny = true
-                    _xhciRootDevCap = devCap
-                    _xhciBar0Size = bar0Size
-                    if StartUsbService() {
-                        return true
-                    }
-                    _xhciRootDevCap = 0UL
-                    _xhciBar0Size = 0UL
+                    _xhciRootDevCaps[_xhciCount] = devCap
+                    _xhciBar0Sizes[_xhciCount] = bar0Size
+                    _xhciCount = _xhciCount + 1
                 }
                 i = i + 1UL
             }
             pass = pass + 1U
         }
-        if !foundAny && LastStartError == 0UL {
-            LastStartError = 0xDEAD6201UL
+        if _xhciCount == 0 {
+            if LastStartError == 0UL {
+                LastStartError = 0xDEAD6201UL
+            }
+            return false
         }
-        return false
+        return StartUsbService()
     }
 
     /// Scans the BasaltBootInfo PCIe device directory for an endpoint matching class/subclass/prog-if and optional vendor ID.
@@ -763,12 +812,16 @@ public shared class IoServiceHost {
         return false
     }
 
-    /// Revokes the active xHCI DeviceCap lease and reclaims all XHCI.EXE handles and tracked section VMOs.
+    /// Revokes all active xHCI DeviceCap leases and reclaims all XHCI.EXE handles and tracked section VMOs.
     private func TeardownUsbResources() void {
         UsbHealthy = 0U
         UsbMassStorageReady = 0U
-        if _xhciRootDevCap != 0UL {
-            let _ = SipAbi.CapRevoke(_xhciRootDevCap, 0UL)
+        var xIdx int32 = 0
+        while xIdx < _xhciCount {
+            if _xhciRootDevCaps[xIdx] != 0UL {
+                let _ = SipAbi.CapRevoke(_xhciRootDevCaps[xIdx], 0UL)
+            }
+            xIdx = xIdx + 1
         }
         if _usbThread != 0UL {
             let _ = SipAbi.CapRevoke(_usbThread, 0UL)

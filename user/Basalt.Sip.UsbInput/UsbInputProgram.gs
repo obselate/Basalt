@@ -5,11 +5,17 @@ import System.Runtime.InteropServices
 
 /// Ring-3 G# USB xHCI HID input service SIP serving "HID.IN" over zero-copy session rings and tickless WaitSetWait MSI-X dispatch.
 public shared class UsbInputProgram {
+    /// Maximum concurrent PCIe xHCI host controllers driven by this service.
+    private const MaxControllers int32 = 4
+
     /// Maximum concurrent client sessions connected to HID.IN.
     private const MaxClients int32 = 4
 
     /// Virtual mapping base for the 4 KiB Supervisor control session ring.
     private const CtrlRingVaddr uint64 = 0x0000008001000000UL
+
+    /// Byte offset inside the 4 KiB control session ring storing per-controller BAR 0 sizes (4 x 8 bytes).
+    private const CtrlRingBarSizesOffset uint64 = 0x900UL
 
     /// Virtual mapping base for the 4 KiB WaitSetWait handle array VMO.
     private const WaitArrayVaddr uint64 = 0x0000008001010000UL
@@ -19,6 +25,12 @@ public shared class UsbInputProgram {
 
     /// Base virtual address for mapped per-client 4 KiB BLK.USB session rings (4 KiB stride).
     private const BlockRingBase uint64 = 0x0000008001180000UL
+
+    /// Active xHCI host controller instances (up to four concurrent controllers).
+    private var _ctrls[]XhciController = [4]XhciController{}
+
+    /// Number of active xHCI host controller instances initialized in <see cref="_ctrls"/>.
+    private var _ctrlCount int32 = 0
 
     /// Active flag per HID.IN client session slot.
     private var _clientActive[]uint32 = [4]uint32{}
@@ -57,21 +69,53 @@ public shared class UsbInputProgram {
     public func Main(ctrlEp uint64, reserved uint64) void {
         let _ = reserved
         var ctrlRingVmo uint64 = 0UL
-        var devCap uint64 = 0UL
-        if !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out ctrlRingVmo) || !SipServiceProtocol.RecvHandleBlocking(
-            ctrlEp,
-            out devCap
-        ) {
-            if ctrlRingVmo != 0UL {
-                let _ = SipAbi.CapRevoke(ctrlRingVmo, 1UL)
-            }
+        if !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out ctrlRingVmo) {
             return
         }
 
         var mapped uint64 = 0UL
         if SipAbi.VmoMap(0UL, ctrlRingVmo, CtrlRingVaddr, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L {
-            let _ = SipAbi.CapRevoke(devCap, 0UL)
             let _ = SipAbi.CapRevoke(ctrlRingVmo, 1UL)
+            return
+        }
+
+        SipAbi.MemoryFence()
+        let tscHz = SipAbi.ReadU64(CtrlRingVaddr + 0x28UL)
+        let rawCtrlCount = SipAbi.ReadU64(CtrlRingVaddr + 0x30UL)
+        let reqCtrlCount int32 = if rawCtrlCount == 0UL || rawCtrlCount > uint64(MaxControllers) {
+            1
+        } else {
+            int32(rawCtrlCount)
+        }
+
+        var devCaps[]uint64 = [4]uint64{}
+        var barSizes[]uint64 = [4]uint64{}
+        var recvOk = true
+        var dIdx int32 = 0
+        while dIdx < reqCtrlCount {
+            var cap uint64 = 0UL
+            if !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out cap) {
+                recvOk = false
+                break
+            }
+            devCaps[dIdx] = cap
+            let sz = SipAbi.ReadU64(CtrlRingVaddr + CtrlRingBarSizesOffset + (uint64(dIdx) * 8UL))
+            barSizes[dIdx] = if sz >= 0x2000UL {
+                sz
+            } else {
+                0x10000UL
+            }
+            dIdx = dIdx + 1
+        }
+        if !recvOk {
+            var k int32 = 0
+            while k < dIdx {
+                if devCaps[k] != 0UL {
+                    let _ = SipAbi.CapRevoke(devCaps[k], 0UL)
+                }
+                k = k + 1
+            }
+            SignalFailureAndCleanup(ctrlEp, ctrlRingVmo, 0UL, 0xDEAD6100UL)
             return
         }
 
@@ -85,7 +129,13 @@ public shared class UsbInputProgram {
             SipAbi.ProtReadWrite,
             out mapped
         ) != 0L {
-            let _ = SipAbi.CapRevoke(devCap, 0UL)
+            var k int32 = 0
+            while k < reqCtrlCount {
+                if devCaps[k] != 0UL {
+                    let _ = SipAbi.CapRevoke(devCaps[k], 0UL)
+                }
+                k = k + 1
+            }
             SignalFailureAndCleanup(ctrlEp, ctrlRingVmo, waitVmo, 0xDEAD6101UL)
             return
         }
@@ -105,16 +155,30 @@ public shared class UsbInputProgram {
             i = i + 1
         }
 
-        SipAbi.MemoryFence()
-        let tscHz = SipAbi.ReadU64(CtrlRingVaddr + 0x28UL)
-        let bar0Bytes = SipAbi.ReadU64(CtrlRingVaddr + 0x30UL)
-        if !XhciController.Initialize(devCap, tscHz, bar0Bytes) {
-            let err = if XhciController.LastInitError != 0UL {
-                XhciController.LastInitError
+        HidInputState.Reset()
+        UsbMassStorage.ResetState()
+        _ctrlCount = 0
+        var lastErr uint64 = 0UL
+        var cIdx int32 = 0
+        while cIdx < reqCtrlCount {
+            let ctrl = XhciController(_ctrlCount)
+            if ctrl.Initialize(devCaps[cIdx], tscHz, barSizes[cIdx]) {
+                _ctrls[_ctrlCount] = ctrl
+                _ctrlCount = _ctrlCount + 1
+            } else {
+                if ctrl.LastInitError != 0UL {
+                    lastErr = ctrl.LastInitError
+                }
+                ctrl.Shutdown()
+            }
+            cIdx = cIdx + 1
+        }
+        if _ctrlCount == 0 {
+            let err = if lastErr != 0UL {
+                lastErr
             } else {
                 0xDEAD6102UL
             }
-            XhciController.Shutdown()
             SignalFailureAndCleanup(ctrlEp, ctrlRingVmo, waitVmo, err)
             return
         }
@@ -145,10 +209,15 @@ public shared class UsbInputProgram {
         while running {
             var didWork = false
 
-            if SipAbi.FastChannelPoll(XhciController.IrqHandle) == 0L {
-                let _ = XhciController.ProcessInterruptEvents()
-                CompleteSatisfiedWaiters()
-                didWork = true
+            var hIdx int32 = 0
+            while hIdx < _ctrlCount {
+                let hc = _ctrls[hIdx]
+                if hc.IsActive && SipAbi.FastChannelPoll(hc.IrqHandle) == 0L {
+                    let _ = hc.ProcessInterruptEvents()
+                    CompleteSatisfiedWaiters()
+                    didWork = true
+                }
+                hIdx = hIdx + 1
             }
 
             while SipServiceProtocol.TryPopRequest(
@@ -247,8 +316,17 @@ public shared class UsbInputProgram {
             var waitCount uint64 = 0UL
             SipAbi.WriteU64(WaitArrayVaddr + (waitCount * 8UL), ctrlEp)
             waitCount = waitCount + 1UL
-            SipAbi.WriteU64(WaitArrayVaddr + (waitCount * 8UL), XhciController.IrqHandle)
-            waitCount = waitCount + 1UL
+            let firstIrqWaitIdx = waitCount
+            hIdx = 0
+            while hIdx < _ctrlCount {
+                let hc = _ctrls[hIdx]
+                if hc.IsActive && hc.IrqHandle != 0UL {
+                    SipAbi.WriteU64(WaitArrayVaddr + (waitCount * 8UL), hc.IrqHandle)
+                    waitCount = waitCount + 1UL
+                }
+                hIdx = hIdx + 1
+            }
+            let irqWaitEnd = waitCount
             c = 0
             while c < MaxClients {
                 if _clientActive[c] != 0U {
@@ -265,9 +343,12 @@ public shared class UsbInputProgram {
 
             var sigIdx uint64 = 0UL
             let wSt = SipAbi.WaitSetWait(waitVmo, 0UL, waitCount, SipAbi.WaitAny, SipAbi.NoDeadline, out sigIdx)
-            if wSt == 0L && sigIdx == 1UL {
-                let _ = XhciController.ProcessInterruptEvents()
-                CompleteSatisfiedWaiters()
+            if wSt == 0L && sigIdx >= firstIrqWaitIdx && sigIdx < irqWaitEnd {
+                let targetCtrl = int32(sigIdx - firstIrqWaitIdx)
+                if targetCtrl >= 0 && targetCtrl < _ctrlCount {
+                    let _ = _ctrls[targetCtrl].ProcessInterruptEvents()
+                    CompleteSatisfiedWaiters()
+                }
             } else if wSt == -10L {
                 if SipAbi.FastChannelPoll(ctrlEp) == -10L {
                     break
@@ -288,11 +369,39 @@ public shared class UsbInputProgram {
         }
 
         CloseAllClients()
-        XhciController.Shutdown()
+        UsbMassStorage.Shutdown()
+        var sIdx int32 = 0
+        while sIdx < _ctrlCount {
+            _ctrls[sIdx].Shutdown()
+            sIdx = sIdx + 1
+        }
+        _ctrlCount = 0
         let _ = SipAbi.VmoUnmap(0UL, waitVmo, WaitArrayVaddr, 0UL, 4096UL)
         let _ = SipAbi.CapRevoke(waitVmo, 1UL)
         let _ = SipAbi.VmoUnmap(0UL, ctrlRingVmo, CtrlRingVaddr, 0UL, 4096UL)
         let _ = SipAbi.CapRevoke(ctrlRingVmo, 1UL)
+    }
+
+    /// Submits a synchronous Bulk-OUT or Bulk-IN transfer on the specified active xHCI controller.
+    /// @param ctrlIndex Zero-based index of the owning xHCI controller.
+    /// @param slotId xHCI device Slot ID.
+    /// @param dci Device Context Index (Bulk-OUT or Bulk-IN).
+    /// @param isIn True for Bulk-IN, false for Bulk-OUT.
+    /// @param bufIova IOMMU-mapped DMA IOVA of the transfer buffer.
+    /// @param byteLen Transfer byte length.
+    /// @returns True when the bulk transfer completed cleanly.
+    public func SubmitBulkOnController(
+        ctrlIndex int32,
+        slotId uint32,
+        dci uint32,
+        isIn bool,
+        bufIova uint64,
+        byteLen uint32
+    ) bool {
+        if ctrlIndex < 0 || ctrlIndex >= _ctrlCount {
+            return false
+        }
+        return _ctrls[ctrlIndex].SubmitBulkTransfer(slotId, dci, isIn, bufIova, byteLen)
     }
 
     /// Writes a diagnostic startup failure code to the control ring, signals Supervisor, and releases bootstrap VMOs.
@@ -387,12 +496,13 @@ public shared class UsbInputProgram {
         ) {
             handled = true
             if op == InputNetworkProtocol.HidOpQueryStatus {
-                let r0 = uint64(XhciController.EnumeratedMask) |
-                (uint64(XhciController.KbdSlot) << 8) |
-                (uint64(XhciController.MouseSlot) << 16)
-                let r1 = uint64(XhciController.CursorX) | (uint64(XhciController.CursorY) << 32)
-                let r2 = XhciController.TotalKeys | (XhciController.TotalPointerMoves << 32)
-                let r3 = XhciController.TotalButtonDowns | (XhciController.IrqCount << 32)
+                let r0 = uint64(HidInputState.EnumeratedMask) |
+                (uint64(HidInputState.KbdSlot) << 8) |
+                (uint64(HidInputState.MouseSlot) << 16) |
+                (uint64(_ctrlCount) << 24)
+                let r1 = uint64(HidInputState.CursorX) | (uint64(HidInputState.CursorY) << 32)
+                let r2 = HidInputState.TotalKeys | (HidInputState.TotalPointerMoves << 32)
+                let r3 = HidInputState.TotalButtonDowns | (HidInputState.IrqCount << 32)
                 let _ = SipServiceProtocol.PushResponseAndSignal(
                     ep,
                     ring,
@@ -404,7 +514,7 @@ public shared class UsbInputProgram {
                     r3
                 )
             } else if op == InputNetworkProtocol.HidOpAwaitInput {
-                if XhciController.TotalKeys >= a0 && XhciController.TotalButtonDowns >= a1 {
+                if HidInputState.TotalKeys >= a0 && HidInputState.TotalButtonDowns >= a1 {
                     SendAwaitResponse(slot, reqId)
                 } else {
                     _waitPending[slot] = 1U
@@ -413,24 +523,38 @@ public shared class UsbInputProgram {
                     _waitMinButtons[slot] = a1
                 }
             } else if op == InputNetworkProtocol.HidOpSetBounds {
-                XhciController.SetCursorBounds(uint32(a0 & 0xFFFFFFFFUL), uint32(a1 & 0xFFFFFFFFUL))
+                HidInputState.SetCursorBounds(uint32(a0 & 0xFFFFFFFFUL), uint32(a1 & 0xFFFFFFFFUL))
                 let _ = SipServiceProtocol.PushResponseAndSignal(
                     ep,
                     ring,
                     SipServiceProtocol.RpcOk,
                     reqId,
-                    uint64(XhciController.CursorX) | (uint64(XhciController.CursorY) << 32),
+                    uint64(HidInputState.CursorX) | (uint64(HidInputState.CursorY) << 32),
                     0UL,
                     0UL,
                     0UL
                 )
             } else if op == InputNetworkProtocol.HidOpAwaitEvents {
-                if a0 == 0UL || XhciController.PendingKeyEventCount() > 0U || XhciController.PointerDirty != 0U {
+                if a0 == 0UL || HidInputState.PendingKeyEventCount() > 0U || HidInputState.PointerDirty != 0U {
                     SendEventsResponse(slot, reqId)
                 } else {
                     _waitPending[slot] = 2U
                     _waitReqId[slot] = reqId
                 }
+            } else if op == InputNetworkProtocol.HidOpInjectEvent {
+                if HidInputState.InjectExternalEvent(fl, a0, a1, a2) {
+                    CompleteSatisfiedWaiters()
+                }
+                let _ = SipServiceProtocol.PushResponseAndSignal(
+                    ep,
+                    ring,
+                    SipServiceProtocol.RpcOk,
+                    reqId,
+                    HidInputState.TotalKeys,
+                    uint64(HidInputState.CursorX) | (uint64(HidInputState.CursorY) << 32),
+                    0UL,
+                    0UL
+                )
             } else {
                 let _ = SipServiceProtocol.PushResponseAndSignal(
                     ep,
@@ -452,13 +576,12 @@ public shared class UsbInputProgram {
         var c int32 = 0
         while c < MaxClients {
             if _clientActive[c] != 0U && _waitPending[c] == 1U {
-                if XhciController.TotalKeys >= _waitMinKeys[c] &&
-                    XhciController.TotalButtonDowns >= _waitMinButtons[c] {
+                if HidInputState.TotalKeys >= _waitMinKeys[c] && HidInputState.TotalButtonDowns >= _waitMinButtons[c] {
                     _waitPending[c] = 0U
                     SendAwaitResponse(c, _waitReqId[c])
                 }
             } else if _clientActive[c] != 0U && _waitPending[c] == 2U {
-                if XhciController.PendingKeyEventCount() > 0U || XhciController.PointerDirty != 0U {
+                if HidInputState.PendingKeyEventCount() > 0U || HidInputState.PointerDirty != 0U {
                     _waitPending[c] = 0U
                     SendEventsResponse(c, _waitReqId[c])
                 }
@@ -473,14 +596,14 @@ public shared class UsbInputProgram {
     private func SendEventsResponse(slot int32, reqId uint64) void {
         let ep = _clientEp[slot]
         let ring = ClientRingBase + (uint64(slot) * 4096UL)
-        let ev0 = uint64(XhciController.PopKeyEvent())
-        let ev1 = uint64(XhciController.PopKeyEvent())
-        let rem = uint64(XhciController.PendingKeyEventCount())
-        XhciController.PointerDirty = 0U
+        let ev0 = uint64(HidInputState.PopKeyEvent())
+        let ev1 = uint64(HidInputState.PopKeyEvent())
+        let rem = uint64(HidInputState.PendingKeyEventCount())
+        HidInputState.PointerDirty = 0U
         let r0 = ev0 | (ev1 << 32)
-        let r1 = uint64(XhciController.CursorX) | (uint64(XhciController.CursorY) << 32)
-        let r2 = uint64(XhciController.CurrentButtons) | (rem << 32)
-        let r3 = uint64(XhciController.EnumeratedMask) | (XhciController.TotalKeys << 32)
+        let r1 = uint64(HidInputState.CursorX) | (uint64(HidInputState.CursorY) << 32)
+        let r2 = uint64(HidInputState.CurrentButtons) | (rem << 32)
+        let r3 = uint64(HidInputState.EnumeratedMask) | (HidInputState.TotalKeys << 32)
         let _ = SipServiceProtocol.PushResponseAndSignal(ep, ring, SipServiceProtocol.RpcOk, reqId, r0, r1, r2, r3)
     }
 
@@ -591,10 +714,10 @@ public shared class UsbInputProgram {
     private func SendAwaitResponse(slot int32, reqId uint64) void {
         let ep = _clientEp[slot]
         let ring = ClientRingBase + (uint64(slot) * 4096UL)
-        let r0 = XhciController.PackedAscii
-        let r1 = uint64(XhciController.CursorX) | (uint64(XhciController.CursorY) << 32)
-        let r2 = XhciController.TotalKeys | (XhciController.TotalPointerMoves << 32)
-        let r3 = XhciController.TotalButtonDowns | (XhciController.IrqCount << 32)
+        let r0 = HidInputState.PackedAscii
+        let r1 = uint64(HidInputState.CursorX) | (uint64(HidInputState.CursorY) << 32)
+        let r2 = HidInputState.TotalKeys | (HidInputState.TotalPointerMoves << 32)
+        let r3 = HidInputState.TotalButtonDowns | (HidInputState.IrqCount << 32)
         let _ = SipServiceProtocol.PushResponseAndSignal(ep, ring, SipServiceProtocol.RpcOk, reqId, r0, r1, r2, r3)
     }
 
