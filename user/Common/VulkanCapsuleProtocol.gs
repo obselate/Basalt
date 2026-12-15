@@ -110,8 +110,32 @@ public shared class VulkanCapsuleProtocol {
     /// UI.COMP RPC opcode delivering pointer coordinates and button state for window hit-testing, focus, and Z-order raise.
     public const CompOpPointerInput uint32 = 6U
 
+    /// Window creation flag marking a chromeless pinned surface such as the desktop top telemetry bar.
+    public const WindowFlagChromeless uint32 = 1U
+
     /// UI.COMP RPC opcode querying composited frame count, partial-damage frame count, and recent/max frame cycle pacing counters.
     public const CompOpQueryPacingStats uint32 = 7U
+
+    /// UI.COMP RPC opcode writing 64-byte active window records into a caller-transferred 4 KiB output VMO grant.
+    public const CompOpListWindows uint32 = 8U
+
+    /// UI.COMP RPC opcode focusing and raising a window by its one-based identifier.
+    public const CompOpFocusWindow uint32 = 9U
+
+    /// UI.COMP RPC opcode moving a window to new screen coordinates ((y << 32) | x).
+    public const CompOpMoveWindow uint32 = 10U
+
+    /// UI.COMP RPC opcode updating a window visible extent ((h << 32) | w).
+    public const CompOpResizeWindow uint32 = 11U
+
+    /// UI.COMP RPC opcode closing any active window by its one-based identifier.
+    public const CompOpCloseWindow uint32 = 12U
+
+    /// UI.COMP RPC opcode compositing and presenting any pending desktop, cursor, or window-chrome damage.
+    public const CompOpPresentDesktop uint32 = 13U
+
+    /// UI.COMP RPC opcode querying active desktop width, height, HiDPI UI scale, cursor coordinates, and focused window identifier.
+    public const CompOpQueryDesktopGeometry uint32 = 14U
 
     /// Vulkan command packet opcode beginning a rendering pass on a registered target image (24 bytes).
     public const VkCmdBeginRendering uint32 = 1U

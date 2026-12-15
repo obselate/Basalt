@@ -7,11 +7,11 @@ public shared class VulkanCommandProcessor {
     /// Maximum number of concurrently registered image VMOs tracked by GPUDRV.EXE.
     public const MaxImages int32 = 64
 
-    /// Virtual base address for mapped registered image VMOs (16 MiB stride per slot).
+    /// Virtual base address for mapped registered image VMOs (64 MiB stride per slot).
     public const ImageMapBase uint64 = 0x0000008100000000UL
 
-    /// Per-slot virtual address stride (16 MiB) for mapped registered image VMOs.
-    public const ImageMapStride uint64 = 0x01000000UL
+    /// Per-slot virtual address stride (64 MiB) for mapped registered image VMOs supporting up to 4K scanout surfaces.
+    public const ImageMapStride uint64 = 0x04000000UL
 
     /// Per-slot active flags (non-zero when image slot is registered).
     public var Active[]uint32 = [64]uint32{}

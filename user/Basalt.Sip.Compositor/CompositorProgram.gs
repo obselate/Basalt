@@ -75,7 +75,12 @@ public shared class CompositorProgram {
             return
         }
 
-        if !CompositorScene.Initialize(dirEp, DirRingVaddr) {
+        SipAbi.MemoryFence()
+        let startupDims = SipAbi.ReadU64(CtrlRingVaddr + 0x28UL)
+        let startupInteractive = SipAbi.ReadU64(CtrlRingVaddr + 0x30UL)
+        let reqW = uint32(startupDims & 0xFFFFFFFFUL)
+        let reqH = uint32(startupDims >> 32)
+        if !CompositorScene.Initialize(dirEp, DirRingVaddr, reqW, reqH, startupInteractive != 0UL) {
             SipAbi.WriteU64(CtrlRingVaddr + 0x20UL, 0xDEAD3C10UL)
             SipAbi.MemoryFence()
             let _ = SipAbi.RingSignal(ctrlEp)
@@ -292,7 +297,7 @@ public shared class CompositorProgram {
                 let h = uint32(a1 >> 32)
                 let zOrder = uint32(a2 & 0xFFFFFFFFUL)
                 var winId uint32 = 0U
-                status = CompositorScene.CreateWindow(slot, x, y, w, h, zOrder, n0, n1, out winId)
+                status = CompositorScene.CreateWindow(slot, x, y, w, h, zOrder, fl, n0, n1, out winId)
                 r0 = uint64(winId)
             } else if op == VulkanCapsuleProtocol.CompOpAttachSwapchainVmo {
                 var surfVmo uint64 = 0UL
@@ -339,16 +344,56 @@ public shared class CompositorProgram {
             } else if op == VulkanCapsuleProtocol.CompOpPointerInput {
                 var focusedId uint32 = 0U
                 var topZ uint32 = 0U
+                var hitWinId uint32 = 0U
+                var closedWinId uint32 = 0U
                 status = CompositorScene.HandlePointerInput(
                     uint32(a0 & 0xFFFFFFFFUL),
                     uint32(a0 >> 32),
                     uint32(a1 & 0xFFFFFFFFUL),
                     out focusedId,
-                    out topZ
+                    out topZ,
+                    out hitWinId,
+                    out closedWinId
                 )
                 r0 = uint64(focusedId)
                 r1 = uint64(topZ)
                 r2 = (uint64(CompositorScene.CursorY) << 32) | uint64(CompositorScene.CursorX)
+                r3 = (uint64(closedWinId) << 32) | uint64(hitWinId)
+            } else if op == VulkanCapsuleProtocol.CompOpListWindows {
+                var listVmo uint64 = 0UL
+                if !SipServiceProtocol.RecvHandleBlocking(ep, out listVmo) {
+                    status = SipServiceProtocol.RpcErrInvalid
+                } else {
+                    status = CompositorScene.ListWindows(listVmo, out r0)
+                }
+            } else if op == VulkanCapsuleProtocol.CompOpFocusWindow {
+                status = CompositorScene.FocusWindow(uint32(a0 & 0xFFFFFFFFUL), out r0)
+            } else if op == VulkanCapsuleProtocol.CompOpMoveWindow {
+                status = CompositorScene.MoveWindow(
+                    uint32(a0 & 0xFFFFFFFFUL),
+                    uint32(a1 & 0xFFFFFFFFUL),
+                    uint32(a1 >> 32)
+                )
+            } else if op == VulkanCapsuleProtocol.CompOpResizeWindow {
+                status = CompositorScene.ResizeWindow(
+                    uint32(a0 & 0xFFFFFFFFUL),
+                    uint32(a1 & 0xFFFFFFFFUL),
+                    uint32(a1 >> 32)
+                )
+            } else if op == VulkanCapsuleProtocol.CompOpCloseWindow {
+                status = CompositorScene.DestroyWindow(-1, uint32(a0 & 0xFFFFFFFFUL))
+            } else if op == VulkanCapsuleProtocol.CompOpPresentDesktop {
+                let presentFlags = if fl == 0U {
+                    VulkanCapsuleProtocol.PresentFlagMirrorGop | VulkanCapsuleProtocol.PresentFlagSkipHash
+                } else {
+                    fl
+                }
+                status = CompositorScene.PresentCurrentDesktop(presentFlags, out r0, out r1, out r2, out r3)
+            } else if op == VulkanCapsuleProtocol.CompOpQueryDesktopGeometry {
+                r0 = (uint64(CompositorScene.ActiveHeight) << 32) | uint64(CompositorScene.ActiveWidth)
+                r1 = uint64(CompositorScene.UiScale)
+                r2 = (uint64(CompositorScene.CursorY) << 32) | uint64(CompositorScene.CursorX)
+                r3 = uint64(CompositorScene.FocusedWindowId)
             } else {
                 status = SipServiceProtocol.RpcErrInvalid
             }

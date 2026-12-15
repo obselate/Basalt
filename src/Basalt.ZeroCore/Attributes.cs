@@ -377,6 +377,18 @@ namespace System.Runtime.CompilerServices
         public CompilerGeneratedAttribute() { }
     }
 
+    /// <summary>Specifies the CLR metadata property name emitted for an indexer property.</summary>
+    [AttributeUsage(AttributeTargets.Property, Inherited = true)]
+    public sealed class IndexerNameAttribute : Attribute
+    {
+        /// <summary>Initializes a new instance of <see cref="IndexerNameAttribute"/>.</summary>
+        /// <param name="indexerName">Metadata name emitted for the indexer property.</param>
+        public IndexerNameAttribute(string indexerName)
+        {
+            _ = indexerName;
+        }
+    }
+
     /// <summary>Marks a generic type parameter or type as satisfying the unmanaged constraint.</summary>
     [AttributeUsage(AttributeTargets.All)]
     public sealed class IsUnmanagedAttribute : Attribute

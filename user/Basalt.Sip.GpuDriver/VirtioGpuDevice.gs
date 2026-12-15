@@ -16,11 +16,11 @@ public shared class VirtioGpuDevice {
     /// Non-identity 4 GiB IOVA base for the 64 KiB VirtIO queue and command/response DMA VMO.
     public const QueueIova uint64 = 0x0000000100000000UL
 
-    /// Non-identity 8 GiB IOVA base for registered client image VMOs (16 MiB stride per slot).
+    /// Non-identity 8 GiB IOVA base for registered client image VMOs (64 MiB stride per slot).
     public const ImageIovaBase uint64 = 0x0000000200000000UL
 
-    /// Per-slot IOVA stride (16 MiB) separating VT-d DMA image backing apertures.
-    public const ImageIovaStride uint64 = 0x01000000UL
+    /// Per-slot IOVA stride (64 MiB) separating VT-d DMA image backing apertures for HiDPI scanout surfaces.
+    public const ImageIovaStride uint64 = 0x04000000UL
 
     /// Byte length of the VirtIO queue and command/response DMA VMO (64 KiB).
     public const DmaVmoBytes uint64 = 65536UL

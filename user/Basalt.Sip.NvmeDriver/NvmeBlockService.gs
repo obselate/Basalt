@@ -13,7 +13,7 @@ public shared class NvmeBlockService {
     /// Virtual base address where the supervisor-backed persistent 64 MiB RAM-disk VMO is mapped.
     private const RamDiskVaddr uint64 = 0x0000008010000000UL
 
-    /// Virtual base aperture for client-registered buffer VMOs in RAM-disk mode (1 MiB per flat slot).
+    /// Virtual base aperture for client-registered buffer VMOs in RAM-disk mode (2 MiB per flat slot).
     private const RamClientBufBase uint64 = 0x0000008020000000UL
 
     /// Non-identity 12 GiB IOVA base aperture for client-registered DMA buffer VMOs.
@@ -31,8 +31,8 @@ public shared class NvmeBlockService {
     /// Maximum registered DMA buffer VMOs per client session.
     private const MaxBufsPerClient int32 = 8
 
-    /// Maximum 4 KiB pages allowed per registered client DMA buffer (1 MiB).
-    private const MaxPagesPerBuffer uint64 = 256UL
+    /// Maximum 4 KiB pages allowed per registered client DMA buffer (2 MiB).
+    private const MaxPagesPerBuffer uint64 = 512UL
 
     /// Maximum 4 KiB pages submitted in a single multi-page NVMe PRP-list command (512 KiB).
     private const MaxPagesPerNvmeCommand uint64 = 128UL
@@ -1569,7 +1569,7 @@ public shared class NvmeBlockService {
             }
 
             let flat = baseSlot + freeIdx
-            let vaddr = RamClientBufBase + (uint64(flat) * 0x100000UL)
+            let vaddr = RamClientBufBase + (uint64(flat) * 0x200000UL)
             let mapProt = if (dmaRights & SipAbi.DmaWrite) != 0UL {
                 SipAbi.ProtReadWrite
             } else {
@@ -1597,7 +1597,7 @@ public shared class NvmeBlockService {
             if bufVmo[flat] == 0UL {
                 return SipServiceProtocol.RpcErrNotFound
             }
-            let vaddr = RamClientBufBase + (uint64(flat) * 0x100000UL)
+            let vaddr = RamClientBufBase + (uint64(flat) * 0x200000UL)
             let _ = SipAbi.VmoUnmap(0UL, bufVmo[flat], vaddr, 0UL, bufPages[flat] * 4096UL)
             let _ = SipAbi.CapRevoke(bufVmo[flat], 1UL)
             bufVmo[flat] = 0UL
@@ -1621,7 +1621,7 @@ public shared class NvmeBlockService {
             }
             let byteCount = arg3 * 512UL
             let diskAddr = RamDiskVaddr + (arg2 * 512UL)
-            let bufAddr = RamClientBufBase + (uint64(flat) * 0x100000UL) + (arg1 * 4096UL)
+            let bufAddr = RamClientBufBase + (uint64(flat) * 0x200000UL) + (arg1 * 4096UL)
             if opCode == SipServiceProtocol.BlkOpReadBlocks {
                 if (bufRights[flat] & SipAbi.DmaWrite) == 0UL {
                     return SipServiceProtocol.RpcErrDenied
@@ -1669,7 +1669,7 @@ public shared class NvmeBlockService {
         while b < MaxBufsPerClient {
             let flat = baseSlot + b
             if bufVmo[flat] != 0UL {
-                let vaddr = RamClientBufBase + (uint64(flat) * 0x100000UL)
+                let vaddr = RamClientBufBase + (uint64(flat) * 0x200000UL)
                 let _ = SipAbi.VmoUnmap(0UL, bufVmo[flat], vaddr, 0UL, bufPages[flat] * 4096UL)
                 let _ = SipAbi.CapRevoke(bufVmo[flat], 1UL)
                 bufVmo[flat] = 0UL

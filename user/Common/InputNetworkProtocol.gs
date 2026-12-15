@@ -20,6 +20,48 @@ public shared class InputNetworkProtocol {
     /// HID.IN RPC waiting asynchronously until at least arg0 keyboard events and arg1 pointer button presses arrive.
     public const HidOpAwaitInput uint32 = 0x602U
 
+    /// HID.IN RPC configuring the active desktop cursor clamp bounds (arg0 = width, arg1 = height) and centering the cursor.
+    public const HidOpSetBounds uint32 = 0x603U
+
+    /// HID.IN RPC popping up to two keyboard events plus latest cursor and button state, optionally blocking ticklessly when arg0 != 0.
+    public const HidOpAwaitEvents uint32 = 0x604U
+
+    /// Special non-ASCII key code for forward Delete.
+    public const KeyDelete uint32 = 0x101U
+
+    /// Special non-ASCII key code for Home.
+    public const KeyHome uint32 = 0x102U
+
+    /// Special non-ASCII key code for End.
+    public const KeyEnd uint32 = 0x103U
+
+    /// Special non-ASCII key code for Page Up.
+    public const KeyPageUp uint32 = 0x104U
+
+    /// Special non-ASCII key code for Page Down.
+    public const KeyPageDown uint32 = 0x105U
+
+    /// Special non-ASCII key code for Right Arrow.
+    public const KeyRight uint32 = 0x106U
+
+    /// Special non-ASCII key code for Left Arrow.
+    public const KeyLeft uint32 = 0x107U
+
+    /// Special non-ASCII key code for Down Arrow.
+    public const KeyDown uint32 = 0x108U
+
+    /// Special non-ASCII key code for Up Arrow.
+    public const KeyUp uint32 = 0x109U
+
+    /// Keyboard modifier bit indicating Left or Right Shift is held.
+    public const ModShift uint32 = 1U
+
+    /// Keyboard modifier bit indicating Left or Right Control is held.
+    public const ModCtrl uint32 = 2U
+
+    /// Keyboard modifier bit indicating Left or Right Alt is held.
+    public const ModAlt uint32 = 4U
+
     /// NET.IP RPC querying PCI vendor/device ID, 48-bit MAC address, local/gateway IPv4, and RX/TX packet counts.
     public const NetOpQueryNic uint32 = 0x701U
 

@@ -125,11 +125,20 @@ public shared class PicoLauncherProtocol {
     /// Control VMO byte offset storing the System V CLI argument count (0 defaults to argc=1, argv=["/bin/app"]).
     public const OffArgc uint64 = 0xA0UL
 
+    /// Control VMO byte offset storing captured plain-text guest stdout and stderr byte count.
+    public const OffStdoutLen uint64 = 0xA8UL
+
     /// Control VMO byte offset storing consecutive null-terminated ASCII CLI argument strings.
     public const OffArgvBlob uint64 = 0x100UL
 
     /// Maximum byte size of the null-terminated CLI argument blob in the control VMO.
     public const MaxArgvBlobBytes uint64 = 512UL
+
+    /// Control VMO byte offset storing captured plain-text guest stdout and stderr output bytes.
+    public const OffStdoutBlob uint64 = 0x400UL
+
+    /// Maximum byte capacity of the captured guest stdout and stderr buffer inside the 4 KiB control VMO.
+    public const MaxStdoutBlobBytes uint64 = 2048UL
 
     /// Expected 8-byte ASCII completion tag emitted by APPELF.ELF ("LINUX_VK").
     public const TagLinuxVk uint64 = 0x4B565F58554E494CUL

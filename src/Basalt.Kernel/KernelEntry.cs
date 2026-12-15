@@ -440,7 +440,6 @@ namespace Basalt.Kernel
                     CpuNative.QemuExit(0x21);
                 }
 
-                GopConsole.FillBanner(0x0022AA44u, 32);
                 Telemetry.Begin("boot", "ready", "pass");
                 Telemetry.FieldDec("smoke", config.BootSmoke);
                 Telemetry.End();
@@ -448,17 +447,11 @@ namespace Basalt.Kernel
 
                 if (config.BootSmoke != 0)
                 {
+                    GopConsole.FillBanner(0x0022AA44u, 32);
                     CpuNative.QemuExit(0x10);
                 }
                 else
                 {
-                    GopConsole.RenderBootQualificationSummary(
-                        CpuLocal.OnlineCpuCount,
-                        LocalApic.TscHz,
-                        (byte)IommuDomainStore.BackendKind,
-                        IommuDomainStore.DeviceCount,
-                        bootAudit.FreeReported,
-                        handoffRes);
                     RootBootHandoff.RunPersistentServiceLoop();
                 }
                 return;

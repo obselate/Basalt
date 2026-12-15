@@ -52,6 +52,12 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Resident root supervisor primary thread tracked during production boot_smoke=0 execution.</summary>
         private static ThreadControlBlock* _persistentSupThread;
 
+        /// <summary>Higher-half pointer to the root supervisor result VMO page used for persistent system control requests.</summary>
+        private static ulong* _persistentResultPtr;
+
+        /// <summary>Host-side service channel endpoint paired with the root supervisor service endpoint during persistent boot.</summary>
+        private static ulong _persistentHostServiceEp;
+
         /// <summary>8-byte ASCII image tag for GUESTELF.ELF.</summary>
         internal const ulong ImageTagGuestElf = 0x464C_4554_5345_5547UL;
 
@@ -345,8 +351,13 @@ namespace Basalt.Kernel.Tasks
 
                 if (bootSmoke == 0)
                 {
+                    WriteAuditSnapshot(resultPtr, in liveSupAudit);
                     _persistentSupTask = supTask;
                     _persistentSupThread = supThread;
+                    _persistentResultPtr = resultPtr;
+                    _persistentHostServiceEp = hostServiceEp;
+                    CpuNative.VolatileWriteU64(resultPtr + 11, 2UL);
+                    ChannelStore.Signal(supTask, hostServiceEp, CpuNative.Rdtsc());
                     return true;
                 }
 
@@ -369,6 +380,23 @@ namespace Basalt.Kernel.Tasks
             return outResults[0] == 1UL && serviceResidencyOk;
         }
 
+        /// <summary>Wakes the BSP when the persistent root supervisor has queued a Ring-0 system audit, reboot, or halt command.</summary>
+        /// <param name="caller">Task entering a blocking WaitSetWait call.</param>
+        internal static void NotifyBspIfSystemCommandPending(TaskControlBlock* caller)
+        {
+            if (caller != null &&
+                caller == _persistentSupTask &&
+                _persistentResultPtr != null &&
+                CpuNative.VolatileReadU64(_persistentResultPtr + 48) != 0UL)
+            {
+                CpuLocalData* bsp = CpuLocal.GetCpuSlot(0u);
+                if (bsp != null && CpuLocal.Current()->CpuId != 0u)
+                {
+                    LocalApic.SendIpi(bsp->ApicId, LocalApic.VectorReschedule);
+                }
+            }
+        }
+
         /// <summary>Executes the persistent tickless BSP scheduler loop for non-smoke production boot while verifying the root supervisor remains resident.</summary>
         internal static void RunPersistentServiceLoop()
         {
@@ -383,6 +411,8 @@ namespace Basalt.Kernel.Tasks
                     SerialCom1.WriteLine("[FAIL] Persistent root supervisor exited unexpectedly");
                     CpuNative.QemuExit(0x21);
                 }
+
+                ProcessPendingSystemCommand();
 
                 CpuNative.SaveAndDisableIrqs();
                 IommuHardware.DrainPendingFaults();
@@ -401,6 +431,56 @@ namespace Basalt.Kernel.Tasks
                 }
                 CpuNative.EnableIrqsAndHaltOnce();
             }
+        }
+
+        /// <summary>Processes an authenticated system audit, reboot, or halt request posted by the persistent root supervisor into its shared result VMO.</summary>
+        private static void ProcessPendingSystemCommand()
+        {
+            if (_persistentResultPtr == null || _persistentSupTask == null)
+            {
+                return;
+            }
+            ulong cmd = CpuNative.VolatileReadU64(_persistentResultPtr + 48);
+            if (cmd == 0UL)
+            {
+                return;
+            }
+            if (cmd == 1UL)
+            {
+                AuditReport rep = KernelAudit.VerifyAll();
+                WriteAuditSnapshot(_persistentResultPtr, in rep);
+                CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);
+                ChannelStore.Signal(_persistentSupTask, _persistentHostServiceEp, CpuNative.Rdtsc());
+                return;
+            }
+            if (cmd == 2UL)
+            {
+                CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);
+                CpuNative.OutByte(0x0CF9, 0x06);
+                CpuNative.HaltLoop();
+            }
+            if (cmd == 3UL)
+            {
+                CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);
+                CpuNative.QemuExit(0x10);
+                CpuNative.HaltLoop();
+            }
+            CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);
+        }
+
+        /// <summary>Writes a structured Ring-0 double-entry audit snapshot into result VMO slots 49 through 56.</summary>
+        /// <param name="resultPtr">Higher-half pointer to the root supervisor result VMO page.</param>
+        /// <param name="rep">Completed kernel audit report.</param>
+        private static void WriteAuditSnapshot(ulong* resultPtr, in AuditReport rep)
+        {
+            CpuNative.VolatileWriteU64(resultPtr + 49, rep.TotalFrames);
+            CpuNative.VolatileWriteU64(resultPtr + 50, rep.FreeReported);
+            CpuNative.VolatileWriteU64(resultPtr + 51, rep.KernelTableFrames + rep.CpuFrames);
+            CpuNative.VolatileWriteU64(resultPtr + 52, rep.TaskFrames + rep.ThreadFrames);
+            CpuNative.VolatileWriteU64(resultPtr + 53, rep.VmoFrames);
+            CpuNative.VolatileWriteU64(resultPtr + 54, rep.IommuFrames);
+            CpuNative.VolatileWriteU64(resultPtr + 55, rep.FrameAccountingDelta);
+            CpuNative.VolatileWriteU64(resultPtr + 56, rep.Passed ? 1UL : 0UL);
         }
 
         /// <summary>Drains pending IOMMU faults, services one local runnable thread, or briefly yields with IF=1 for APIC interrupts.</summary>
