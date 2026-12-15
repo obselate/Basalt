@@ -27,6 +27,9 @@ namespace Basalt.Sip.Runtime
         /// <summary>ReadyToRun section identifier for the 4-byte relative pointer GCStaticRegion fixup table.</summary>
         private const uint SectionGcStaticRegion = 0x0000_00C9u;
 
+        /// <summary>ReadyToRun section identifier for the 4-byte relative pointer EagerCctor table.</summary>
+        private const uint SectionEagerCctor = 0x0000_00CDu;
+
         /// <summary>ReadyToRun section identifier for the compact NativeArray of interface dispatch cell descriptors.</summary>
         private const uint SectionInterfaceDispatchCellInfo = 0x0000_00D1u;
 
@@ -107,6 +110,52 @@ namespace Basalt.Sip.Runtime
                         InitializeGcStaticRegion(ptr, len);
                     }
                 }
+            }
+
+            for (byte** p = (byte**)modulesStart; p < (byte**)modulesEnd; p++)
+            {
+                byte* rtr = *p;
+                if (rtr == null || *(uint*)rtr != ReadyToRunMagic || rtr[14] != 16)
+                {
+                    continue;
+                }
+                ushort sectionCount = *(ushort*)(rtr + 12);
+                for (ushort i = 0; i < sectionCount; i++)
+                {
+                    byte* row = rtr + 16 + ((nuint)i * 16);
+                    uint id = *(uint*)row;
+                    uint len = *(uint*)(row + 4);
+                    byte* ptr = *(byte**)(row + 8);
+                    if (id == SectionEagerCctor)
+                    {
+                        RunEagerCctors(ptr, len);
+                    }
+                }
+            }
+        }
+
+        /// <summary>Executes all ReadyToRun EagerCctor static constructors recorded in the 4-byte relative pointer table.</summary>
+        /// <param name="tableStart">Start pointer of the 4-byte relative pointer EagerCctor table.</param>
+        /// <param name="tableBytes">Byte length of the EagerCctor table.</param>
+        private static void RunEagerCctors(byte* tableStart, uint tableBytes)
+        {
+            if (tableStart == null || tableBytes < 4u)
+            {
+                return;
+            }
+
+            uint count = tableBytes >> 2;
+            for (uint i = 0; i < count; i++)
+            {
+                byte* entryAddr = tableStart + ((nuint)i * 4u);
+                int rel = *(int*)entryAddr;
+                if (rel == 0)
+                {
+                    continue;
+                }
+
+                byte* fn = entryAddr + rel;
+                ((delegate*<void>)fn)();
             }
         }
 

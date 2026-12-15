@@ -26,6 +26,9 @@ public shared class InputNetworkProtocol {
     /// HID.IN RPC popping up to two keyboard events plus latest cursor and button state, optionally blocking ticklessly when arg0 != 0.
     public const HidOpAwaitEvents uint32 = 0x604U
 
+    /// HID.IN RPC injecting keyboard, relative motion, or button events from an external Ring-3 input package (flags: 1=key, 2=motion, 4=buttons).
+    public const HidOpInjectEvent uint32 = 0x605U
+
     /// Special non-ASCII key code for forward Delete.
     public const KeyDelete uint32 = 0x101U
 

@@ -52,6 +52,15 @@ public shared class UsbMassStorage {
     /// 8-byte ASCII serial or product identifier reported by BlkOpQueryGeometry.
     public var SerialWord uint64 = 0x30535542544C5342UL
 
+    /// Zero-based xHCI controller index owning the active USB Mass Storage device, or -1 if absent.
+    private var _ownerCtrlIndex int32 = -1
+
+    /// Mapped DMA virtual base address of the owning xHCI controller.
+    private var _ownerDmaVirt uint64 = 0UL
+
+    /// IOMMU DMA IOVA base address of the owning xHCI controller.
+    private var _ownerDmaIova uint64 = 0UL
+
     /// Bulk-OUT Device Context Index (epNum * 2).
     private var _outDci uint32 = 0U
 
@@ -74,6 +83,9 @@ public shared class UsbMassStorage {
     public func ResetState() void {
         IsReady = false
         SlotId = 0U
+        _ownerCtrlIndex = -1
+        _ownerDmaVirt = 0UL
+        _ownerDmaIova = 0UL
         PartitionBaseLba512 = 0UL
         VisibleBlocks512 = 0UL
         LogicalBlockBytes = 512U
@@ -91,14 +103,27 @@ public shared class UsbMassStorage {
     }
 
     /// Probes a configured USB Mass Storage Bulk-Only Transport device and authorizes read-write access strictly when a dedicated GPT BasaltFS partition is found.
+    /// @param ctrlIndex Zero-based index of the owning xHCI controller.
+    /// @param dmaVirt Mapped DMA virtual base address of the owning xHCI controller.
+    /// @param dmaIova IOMMU DMA IOVA base address of the owning xHCI controller.
     /// @param slotId xHCI device Slot ID.
     /// @param outDci Bulk-OUT Device Context Index.
     /// @param inDci Bulk-IN Device Context Index.
     /// @returns True when a dedicated GPT BasaltFS partition was verified and mounted for BLK.USB.
-    public func InitializeDevice(slotId uint32, outDci uint32, inDci uint32) bool {
-        if IsReady || slotId == 0U || outDci == 0U || inDci == 0U {
+    public func InitializeDevice(
+        ctrlIndex int32,
+        dmaVirt uint64,
+        dmaIova uint64,
+        slotId uint32,
+        outDci uint32,
+        inDci uint32
+    ) bool {
+        if IsReady || ctrlIndex < 0 || dmaVirt == 0UL || slotId == 0U || outDci == 0U || inDci == 0U {
             return false
         }
+        _ownerCtrlIndex = ctrlIndex
+        _ownerDmaVirt = dmaVirt
+        _ownerDmaIova = dmaIova
         SlotId = slotId
         _outDci = outDci
         _inDci = inDci
@@ -115,7 +140,7 @@ public shared class UsbMassStorage {
             attempt = attempt + 1
         }
         if !ready {
-            SlotId = 0U
+            DetachIfSlot(ctrlIndex, slotId)
             return false
         }
 
@@ -124,22 +149,37 @@ public shared class UsbMassStorage {
         var totalDeviceBlocks uint64 = 0UL
         var blockLen uint32 = 512U
         if !RunScsiReadCapacity(out totalDeviceBlocks, out blockLen) {
-            SlotId = 0U
+            DetachIfSlot(ctrlIndex, slotId)
             return false
         }
         if (blockLen != 512U && blockLen != 4096U) || totalDeviceBlocks < 64UL {
-            SlotId = 0U
+            DetachIfSlot(ctrlIndex, slotId)
             return false
         }
         LogicalBlockBytes = blockLen
 
         if !InspectGptForBasaltPartition(totalDeviceBlocks) {
-            SlotId = 0U
+            DetachIfSlot(ctrlIndex, slotId)
             return false
         }
 
         IsReady = true
         return true
+    }
+
+    /// Detaches USB Mass Storage state when the owning device slot is unplugged or torn down.
+    /// @param ctrlIndex Zero-based index of the reporting xHCI controller.
+    /// @param slotId Detached xHCI device Slot ID.
+    public func DetachIfSlot(ctrlIndex int32, slotId uint32) void {
+        if _ownerCtrlIndex == ctrlIndex && SlotId == slotId && slotId != 0U {
+            IsReady = false
+            SlotId = 0U
+            _ownerCtrlIndex = -1
+            _ownerDmaVirt = 0UL
+            _ownerDmaIova = 0UL
+            _outDci = 0U
+            _inDci = 0U
+        }
     }
 
     /// Releases all registered client buffer VMO mappings on shutdown.
@@ -151,6 +191,9 @@ public shared class UsbMassStorage {
         }
         IsReady = false
         SlotId = 0U
+        _ownerCtrlIndex = -1
+        _ownerDmaVirt = 0UL
+        _ownerDmaIova = 0UL
     }
 
     /// Unmaps and closes all registered client buffers for one disconnected BLK.USB session slot.
@@ -308,7 +351,7 @@ public shared class UsbMassStorage {
             }
 
             let clientBase = ClientBufBase + (uint64(flat) * 0x200000UL) + (arg1 * 4096UL)
-            let bounceVirt = XhciController.DmaVirtBase + OffBounce
+            let bounceVirt = _ownerDmaVirt + OffBounce
             let sectorsPerChunk = MaxBounceBytes / 512UL
             var remSectors = arg3
             var curLba512 = PartitionBaseLba512 + arg2
@@ -357,7 +400,7 @@ public shared class UsbMassStorage {
     private func InspectGptForBasaltPartition(totalDeviceBlocks uint64) bool {
         let scale512 = uint64(LogicalBlockBytes / 512U)
         let totalSectors512 = totalDeviceBlocks * scale512
-        let bounceVirt = XhciController.DmaVirtBase + OffBounce
+        let bounceVirt = _ownerDmaVirt + OffBounce
         if !TransferSectors512(0UL, 8U, false) {
             return false
         }
@@ -424,7 +467,7 @@ public shared class UsbMassStorage {
         let devLba = lba512 / scale
         let devCount = uint32(uint64(count512) / scale)
         let dataBytes = count512 * 512U
-        let cbw = XhciController.DmaVirtBase + OffCbw
+        let cbw = _ownerDmaVirt + OffCbw
         SipAbi.MemZero(cbw, 32UL)
 
         if devLba <= 0xFFFFFFFFUL && devCount <= 0xFFFFU {
@@ -453,14 +496,14 @@ public shared class UsbMassStorage {
     /// Executes SCSI TEST UNIT READY (0x00).
     /// @returns True when the unit reports Ready.
     private func RunScsiTestUnitReady() bool {
-        SipAbi.MemZero(XhciController.DmaVirtBase + OffCbw, 32UL)
+        SipAbi.MemZero(_ownerDmaVirt + OffCbw, 32UL)
         return ExecuteBotTransaction(0U, false, 6U)
     }
 
     /// Executes SCSI REQUEST SENSE (0x03) to clear unit-attention conditions after reset.
     /// @returns True when the 18-byte sense response completed.
     private func RunScsiRequestSense() bool {
-        let cbw = XhciController.DmaVirtBase + OffCbw
+        let cbw = _ownerDmaVirt + OffCbw
         SipAbi.MemZero(cbw, 32UL)
         SipAbi.WriteU8(cbw + 15UL, 0x03U)
         SipAbi.WriteU8(cbw + 19UL, 18U)
@@ -470,14 +513,14 @@ public shared class UsbMassStorage {
     /// Executes SCSI INQUIRY (0x12) and extracts an 8-byte ASCII product identifier into <see cref="SerialWord"/>.
     /// @returns True when the 36-byte inquiry response completed.
     private func RunScsiInquiry() bool {
-        let cbw = XhciController.DmaVirtBase + OffCbw
+        let cbw = _ownerDmaVirt + OffCbw
         SipAbi.MemZero(cbw, 32UL)
         SipAbi.WriteU8(cbw + 15UL, 0x12U)
         SipAbi.WriteU8(cbw + 19UL, 36U)
         if !ExecuteBotTransaction(36U, false, 6U) {
             return false
         }
-        let word = SipAbi.ReadU64(XhciController.DmaVirtBase + OffBounce + 16UL)
+        let word = SipAbi.ReadU64(_ownerDmaVirt + OffBounce + 16UL)
         if word != 0UL {
             SerialWord = word
         }
@@ -491,8 +534,8 @@ public shared class UsbMassStorage {
     private func RunScsiReadCapacity(out outTotalBlocks uint64, out outBlockBytes uint32) bool {
         outTotalBlocks = 0UL
         outBlockBytes = 512U
-        let cbw = XhciController.DmaVirtBase + OffCbw
-        let bounce = XhciController.DmaVirtBase + OffBounce
+        let cbw = _ownerDmaVirt + OffCbw
+        let bounce = _ownerDmaVirt + OffBounce
         SipAbi.MemZero(cbw, 32UL)
         SipAbi.WriteU8(cbw + 15UL, 0x25U)
         if !ExecuteBotTransaction(8U, false, 10U) {
@@ -521,7 +564,7 @@ public shared class UsbMassStorage {
     /// Executes SCSI SYNCHRONIZE CACHE(10) (0x35) to flush device write caches to non-volatile media.
     /// @returns True when the cache flush command completed.
     private func RunScsiSyncCache() bool {
-        let cbw = XhciController.DmaVirtBase + OffCbw
+        let cbw = _ownerDmaVirt + OffCbw
         SipAbi.MemZero(cbw, 32UL)
         SipAbi.WriteU8(cbw + 15UL, 0x35U)
         return ExecuteBotTransaction(0U, false, 10U)
@@ -535,8 +578,8 @@ public shared class UsbMassStorage {
     private func ExecuteBotTransaction(dataLen uint32, isWrite bool, cdbLen uint8) bool {
         let tag = _nextTag
         _nextTag = _nextTag + 1U
-        let cbw = XhciController.DmaVirtBase + OffCbw
-        let csw = XhciController.DmaVirtBase + OffCsw
+        let cbw = _ownerDmaVirt + OffCbw
+        let csw = _ownerDmaVirt + OffCsw
         SipAbi.WriteU32(cbw + 0UL, 0x43425355U)
         SipAbi.WriteU32(cbw + 4UL, tag)
         SipAbi.WriteU32(cbw + 8UL, dataLen)
@@ -551,7 +594,14 @@ public shared class UsbMassStorage {
         SipAbi.MemZero(csw, 16UL)
         SipAbi.MemoryFence()
 
-        if !XhciController.SubmitBulkTransfer(SlotId, _outDci, false, XhciController.DmaIovaBase + OffCbw, 31U) {
+        if !UsbInputProgram.SubmitBulkOnController(
+            _ownerCtrlIndex,
+            SlotId,
+            _outDci,
+            false,
+            _ownerDmaIova + OffCbw,
+            31U
+        ) {
             return false
         }
         if dataLen > 0U {
@@ -560,17 +610,18 @@ public shared class UsbMassStorage {
             } else {
                 _inDci
             }
-            if !XhciController.SubmitBulkTransfer(
+            if !UsbInputProgram.SubmitBulkOnController(
+                _ownerCtrlIndex,
                 SlotId,
                 dataDci,
                 !isWrite,
-                XhciController.DmaIovaBase + OffBounce,
+                _ownerDmaIova + OffBounce,
                 dataLen
             ) {
                 return false
             }
         }
-        if !XhciController.SubmitBulkTransfer(SlotId, _inDci, true, XhciController.DmaIovaBase + OffCsw, 13U) {
+        if !UsbInputProgram.SubmitBulkOnController(_ownerCtrlIndex, SlotId, _inDci, true, _ownerDmaIova + OffCsw, 13U) {
             return false
         }
         SipAbi.MemoryFence()
