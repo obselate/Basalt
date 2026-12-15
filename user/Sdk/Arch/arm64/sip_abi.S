@@ -100,42 +100,54 @@ SipFastChannelPoll:
 
 .global SipVolatileReadU64
 SipVolatileReadU64:
-    ldar x0, [x0]
+    ldr x0, [x0]
+    dmb sy
     ret
 
 .global SipVolatileWriteU64
 SipVolatileWriteU64:
-    stlr x1, [x0]
+    dmb sy
+    str x1, [x0]
+    dmb sy
     ret
 
 .global SipVolatileReadU32
 SipVolatileReadU32:
-    ldar w0, [x0]
+    ldr w0, [x0]
+    dmb sy
     ret
 
 .global SipVolatileWriteU32
 SipVolatileWriteU32:
-    stlr w1, [x0]
+    dmb sy
+    str w1, [x0]
+    dmb sy
     ret
 
 .global SipVolatileReadU16
 SipVolatileReadU16:
-    ldarh w0, [x0]
+    ldrh w0, [x0]
+    dmb sy
     ret
 
 .global SipVolatileWriteU16
 SipVolatileWriteU16:
-    stlrh w1, [x0]
+    dmb sy
+    strh w1, [x0]
+    dmb sy
     ret
 
 .global SipVolatileReadU8
 SipVolatileReadU8:
-    ldarb w0, [x0]
+    ldrb w0, [x0]
+    dmb sy
     ret
 
 .global SipVolatileWriteU8
 SipVolatileWriteU8:
-    stlrb w1, [x0]
+    dmb sy
+    strb w1, [x0]
+    dmb sy
     ret
 
 .global SipAtomicAddU64

@@ -924,35 +924,47 @@ AsmAtomicAndU64:
     ret
 
 AsmVolatileReadU8:
-    ldarb w0, [x0]
+    ldrb w0, [x0]
+    dmb sy
     ret
 
 AsmVolatileReadU16:
-    ldarh w0, [x0]
+    ldrh w0, [x0]
+    dmb sy
     ret
 
 AsmVolatileReadU32:
-    ldar w0, [x0]
+    ldr w0, [x0]
+    dmb sy
     ret
 
 AsmVolatileReadU64:
-    ldar x0, [x0]
+    ldr x0, [x0]
+    dmb sy
     ret
 
 AsmVolatileWriteU8:
-    stlrb w1, [x0]
+    dmb sy
+    strb w1, [x0]
+    dmb sy
     ret
 
 AsmVolatileWriteU16:
-    stlrh w1, [x0]
+    dmb sy
+    strh w1, [x0]
+    dmb sy
     ret
 
 AsmVolatileWriteU32:
-    stlr w1, [x0]
+    dmb sy
+    str w1, [x0]
+    dmb sy
     ret
 
 AsmVolatileWriteU64:
-    stlr x1, [x0]
+    dmb sy
+    str x1, [x0]
+    dmb sy
     ret
 
 RhpGcPoll:
