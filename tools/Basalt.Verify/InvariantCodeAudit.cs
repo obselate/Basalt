@@ -41,13 +41,14 @@ namespace Basalt.Verify
             CheckIommuHardwareInvariants(repoRoot, errors);
             CheckAbi03FifteenCallFreeze(repoRoot, errors);
             CheckSourceNamingConventions(repoRoot, errors);
+            CheckTierBoundarySeparation(repoRoot, errors);
 
             if (errors.Count > 0)
             {
                 throw new InvalidOperationException($"Engineering invariant audit failed ({errors.Count} issues):\n" + string.Join("\n", errors.Take(25)));
             }
 
-            Console.WriteLine("[VERIFY] Engineering invariant code audit ok (MEM-01, MEM-03, SMP-01, SMP-02, SCHED-01, SCHED-02, SCHED-03, SIP-02, HW-01, HW-02, ABI-03, VER-01, VER-02, VER-03)");
+            Console.WriteLine("[VERIFY] Engineering invariant code audit ok (MEM-01, MEM-03, SMP-01, SMP-02, SCHED-01, SCHED-02, SCHED-03, SIP-02, HW-01, HW-02, ABI-03, VER-01, VER-02, VER-03, TIER-01)");
         }
 
         /// <summary>Enforces VER-02 requiring host tools to live in structured modular project folders rather than loose tools/*.cs scripts.</summary>
@@ -534,6 +535,100 @@ namespace Basalt.Verify
                     {
                         string rel = Path.GetRelativePath(repoRoot, file);
                         errors.Add($"[VER-03] {rel}: prohibited milestone or jargon naming in staged binary");
+                    }
+                }
+            }
+        }
+
+        /// <summary>Enforces TIER-01 hard physical and dependency separation between Sdk, Base, Packages, and Verify tiers plus Shippable Base OS staging purity.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="errors">Error accumulator list.</param>
+        private static void CheckTierBoundarySeparation(string repoRoot, List<string> errors)
+        {
+            string userDir = Path.Combine(repoRoot, "user");
+            if (!Directory.Exists(userDir))
+            {
+                errors.Add("[TIER-01] Missing user/ directory");
+                return;
+            }
+
+            string[] expectedDirs = ["Base", "Packages", "Sdk", "Verify"];
+            string[] actualDirs = Directory.EnumerateDirectories(userDir, "*", SearchOption.TopDirectoryOnly)
+                .Select(Path.GetFileName)
+                .Where(n => !string.IsNullOrEmpty(n))
+                .Select(n => n!)
+                .OrderBy(n => n, StringComparer.Ordinal)
+                .ToArray();
+
+            if (!actualDirs.SequenceEqual(expectedDirs, StringComparer.Ordinal))
+            {
+                errors.Add($"[TIER-01] user/ top-level directories must be strictly [{string.Join(", ", expectedDirs)}], found [{string.Join(", ", actualDirs)}]");
+            }
+
+            CheckNoForbiddenProjectRefs(repoRoot, Path.Combine(userDir, "Sdk"), ["Base", "Packages", "Verify"], errors);
+            CheckNoForbiddenProjectRefs(repoRoot, Path.Combine(userDir, "Base"), ["Packages", "Verify"], errors);
+            CheckNoForbiddenProjectRefs(repoRoot, Path.Combine(userDir, "Packages"), ["Verify"], errors);
+
+            string baseStagedDir = Path.Combine(repoRoot, "artifacts", "efi-base", "EFI", "BASALT");
+            if (!Directory.Exists(baseStagedDir))
+            {
+                errors.Add("[TIER-01] Missing Shippable Base OS directory artifacts/efi-base/EFI/BASALT");
+                return;
+            }
+
+            string[] expectedBaseFiles =
+            [
+                "BOOT.CFG",
+                "CONSOLE.EXE",
+                "FS.EXE",
+                "NET.EXE",
+                "NVME.EXE",
+                "SUPERVISOR.EXE",
+                "XHCI.EXE"
+            ];
+            string[] actualBaseFiles = Directory.EnumerateFiles(baseStagedDir, "*", SearchOption.TopDirectoryOnly)
+                .Select(Path.GetFileName)
+                .Where(n => !string.IsNullOrEmpty(n))
+                .Select(n => n!)
+                .OrderBy(n => n, StringComparer.Ordinal)
+                .ToArray();
+
+            if (!actualBaseFiles.SequenceEqual(expectedBaseFiles, StringComparer.Ordinal))
+            {
+                errors.Add($"[TIER-01] artifacts/efi-base/EFI/BASALT must contain strictly [{string.Join(", ", expectedBaseFiles)}], found [{string.Join(", ", actualBaseFiles)}]");
+            }
+        }
+
+        /// <summary>Verifies no .csproj or .gsproj inside <paramref name="tierDir"/> references any forbidden higher tier.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="tierDir">Directory of the tier being checked.</param>
+        /// <param name="forbiddenTiers">Higher tier directory names that must not be referenced.</param>
+        /// <param name="errors">Error accumulator list.</param>
+        private static void CheckNoForbiddenProjectRefs(string repoRoot, string tierDir, string[] forbiddenTiers, List<string> errors)
+        {
+            if (!Directory.Exists(tierDir))
+            {
+                return;
+            }
+            foreach (string proj in Directory.EnumerateFiles(tierDir, "*.*proj", SearchOption.AllDirectories))
+            {
+                string norm = proj.Replace('\\', '/');
+                if (norm.Contains("/obj/", StringComparison.Ordinal) || norm.Contains("/bin/", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                if (!proj.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) &&
+                    !proj.EndsWith(".gsproj", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                string text = File.ReadAllText(proj).Replace('\\', '/');
+                string rel = Path.GetRelativePath(repoRoot, proj);
+                foreach (string forbidden in forbiddenTiers)
+                {
+                    if (text.Contains($"/{forbidden}/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        errors.Add($"[TIER-01] {rel}: prohibited dependency into tier '{forbidden}'");
                     }
                 }
             }

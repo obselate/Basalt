@@ -27,7 +27,9 @@ namespace Basalt.Verify
             string picoExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "PICOHOST.EXE");
             string nvmeExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "NVME.EXE");
             string fsExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "FS.EXE");
+            string consoleExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "CONSOLE.EXE");
             string shellExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "SHELL.EXE");
+            string sysQualExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "SYSQUAL.EXE");
             string gpuDrvExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GPUDRV.EXE");
             string compExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "COMP.EXE");
             string abiFuzzExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "ABIFUZZ.EXE");
@@ -85,7 +87,9 @@ namespace Basalt.Verify
                 PeImageAudit.VerifyPe32PlusWxAndSize(picoExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(nvmeExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(fsExe, PeImageAudit.MaxSipBytes);
+                PeImageAudit.VerifyPe32PlusWxAndSize(consoleExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(shellExe, PeImageAudit.MaxSipBytes);
+                PeImageAudit.VerifyPe32PlusWxAndSize(sysQualExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(gpuDrvExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(compExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(abiFuzzExe, PeImageAudit.MaxSipBytes);

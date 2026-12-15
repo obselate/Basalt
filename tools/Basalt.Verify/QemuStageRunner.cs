@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 
@@ -112,6 +113,11 @@ namespace Basalt.Verify
             AssertModeSpecificEvents(events, runMode, expectedSeed);
 
             Console.WriteLine($"[VERIFY] QEMU mode={runMode} ok ({events.Count} @EVENT records verified, exit=33)");
+
+            if (runMode == "boot")
+            {
+                RunShippableBaseBootChecks(repoRoot);
+            }
         }
 
         /// <summary>Launches headless QEMU with OVMF, optional NVMe disk, and optional Intel VT-d or AMD-Vi IOMMU, enforcing exit code 33.</summary>
@@ -373,7 +379,7 @@ namespace Basalt.Verify
                     handoff.GetUInt64("child_ipc") != 1 ||
                     handoff.GetUInt64("vmo_reply") != 1 ||
                     handoff.GetUInt64("selective_vmo") != 1 ||
-                    handoff.GetUInt64("images_verified") != 31 ||
+                    handoff.GetUInt64("images_verified") != 33 ||
                     handoff.GetUInt64("live_sup_audit") != 1 ||
                     handoff.GetUInt64("gop_handoff") != 1 ||
                     handoff.GetUInt64("gpu_pci") != 1 ||
@@ -1168,6 +1174,317 @@ namespace Basalt.Verify
                 result[cpuId] = (busy, total);
             }
             return result;
+        }
+
+        /// <summary>Verifies the clean Shippable Base OS image (artifacts/basalt-base-esp.img) in both UEFI GOP interactive console mode and headless no-display mode.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        private static void RunShippableBaseBootChecks(string repoRoot)
+        {
+            RunBaseInteractiveGopCheck(repoRoot);
+            RunBaseHeadlessCheck(repoRoot);
+        }
+
+        /// <summary>Boots artifacts/basalt-base-esp.img with UEFI GOP and USB keyboard, runs `pkg list` and `system halt` over QMP, and verifies exit 33 and zero leaks.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        private static void RunBaseInteractiveGopCheck(string repoRoot)
+        {
+            string baseEsp = Path.Combine(repoRoot, "artifacts", "basalt-base-esp.img");
+            string nvmeImg = Path.Combine(repoRoot, "artifacts", "basalt-base-nvme.img");
+            string ovmfCode = "/usr/share/edk2/x64/OVMF_CODE.4m.fd";
+            string ovmfVarsSrc = "/usr/share/edk2/x64/OVMF_VARS.4m.fd";
+            string ovmfVarsDst = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.base-gop.fd");
+            string serialLog = Path.Combine(repoRoot, "artifacts", "serial-base-gop.log");
+            string qmpSock = Path.Combine(repoRoot, "artifacts", "qmp-base-gop.sock");
+
+            File.Copy(ovmfVarsSrc, ovmfVarsDst, overwrite: true);
+            if (File.Exists(serialLog))
+            {
+                File.Delete(serialLog);
+            }
+            if (File.Exists(qmpSock))
+            {
+                File.Delete(qmpSock);
+            }
+            using (var fs = new FileStream(nvmeImg, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                fs.SetLength(64L * 1024L * 1024L);
+            }
+
+            bool useKvm = ProcessRunner.CanAccessKvm();
+            var psi = new ProcessStartInfo("qemu-system-x86_64")
+            {
+                WorkingDirectory = repoRoot,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            string[] args =
+            [
+                "-nodefaults",
+                "-display", "none",
+                "-vga", "std",
+                "-monitor", "none",
+                "-no-reboot",
+                "-machine", "q35,kernel-irqchip=split,i8042=off",
+                "-smp", "4",
+                "-m", "512M",
+                "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
+                "-drive", $"if=pflash,format=raw,file={ovmfVarsDst}",
+                "-drive", $"if=none,id=esp,format=raw,file={baseEsp}",
+                "-device", "virtio-blk-pci,drive=esp,bootindex=1",
+                "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
+                "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
+                "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                "-device", "qemu-xhci,id=xhci,msix=on",
+                "-device", "usb-kbd,bus=xhci.0",
+                "-qmp", $"unix:{qmpSock},server=on,wait=off",
+                "-serial", $"file:{serialLog}",
+                "-boot", "strict=on",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-accel", useKvm ? "kvm" : "tcg",
+                "-cpu", useKvm ? "host,+x2apic,+tsc-deadline" : "max"
+            ];
+            foreach (string a in args)
+            {
+                psi.ArgumentList.Add(a);
+            }
+
+            Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) for Shippable Base OS (gop=1)...");
+            using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start QEMU for base-gop");
+            proc.StandardInput.Close();
+            proc.BeginOutputReadLine();
+            proc.BeginErrorReadLine();
+
+            try
+            {
+                WaitForSerialMarker(proc, serialLog, "[PASS] BOOT_READY", 20000);
+                SendQmpCommandLines(qmpSock, ["pkg list", "system halt"]);
+
+                if (!proc.WaitForExit(15000))
+                {
+                    proc.Kill(entireProcessTree: true);
+                    throw new InvalidOperationException("Shippable Base OS (gop=1) did not halt after `system halt`");
+                }
+                proc.WaitForExit();
+                if (proc.ExitCode != 33)
+                {
+                    string log = File.Exists(serialLog) ? File.ReadAllText(serialLog) : string.Empty;
+                    Console.Error.WriteLine(log);
+                    throw new InvalidOperationException($"Shippable Base OS (gop=1) expected exit 33, got {proc.ExitCode}");
+                }
+
+                string serialOutput = File.ReadAllText(serialLog);
+                List<TelemetryEvent> events = TelemetryParser.Parse(serialOutput);
+                AssertCommonStage1Events(events, "base-gop");
+                TelemetryEvent handoff = TelemetryParser.RequirePass(events, "boot", "root_handoff");
+                if (handoff.GetUInt64("images_verified") != 6)
+                {
+                    throw new InvalidOperationException($"Shippable Base OS (gop=1) expected images_verified=6, got {handoff.GetUInt64("images_verified")}");
+                }
+                AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+                if (TelemetryParser.RequirePass(events, "boot", "ready").GetUInt64("smoke") != 0)
+                {
+                    throw new InvalidOperationException("Shippable Base OS (gop=1) ready event expected smoke=0");
+                }
+                Console.WriteLine($"[VERIFY] QEMU Shippable Base OS (gop=1, pkg list + system halt) ok (images=6, exit=33, delta=0)");
+            }
+            finally
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+                if (File.Exists(qmpSock))
+                {
+                    File.Delete(qmpSock);
+                }
+            }
+        }
+
+        /// <summary>Boots artifacts/basalt-base-esp.img with -vga none (gop=0, zero display, zero USB, zero NIC) and verifies clean headless [PASS] BOOT_READY.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        private static void RunBaseHeadlessCheck(string repoRoot)
+        {
+            string baseEsp = Path.Combine(repoRoot, "artifacts", "basalt-base-esp.img");
+            string nvmeImg = Path.Combine(repoRoot, "artifacts", "basalt-base-headless-nvme.img");
+            string ovmfCode = "/usr/share/edk2/x64/OVMF_CODE.4m.fd";
+            string ovmfVarsSrc = "/usr/share/edk2/x64/OVMF_VARS.4m.fd";
+            string ovmfVarsDst = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.base-headless.fd");
+            string serialLog = Path.Combine(repoRoot, "artifacts", "serial-base-headless.log");
+
+            File.Copy(ovmfVarsSrc, ovmfVarsDst, overwrite: true);
+            if (File.Exists(serialLog))
+            {
+                File.Delete(serialLog);
+            }
+            using (var fs = new FileStream(nvmeImg, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                fs.SetLength(64L * 1024L * 1024L);
+            }
+
+            bool useKvm = ProcessRunner.CanAccessKvm();
+            var psi = new ProcessStartInfo("qemu-system-x86_64")
+            {
+                WorkingDirectory = repoRoot,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            string[] args =
+            [
+                "-nodefaults",
+                "-display", "none",
+                "-vga", "none",
+                "-monitor", "none",
+                "-no-reboot",
+                "-machine", "q35,kernel-irqchip=split,i8042=off",
+                "-smp", "4",
+                "-m", "512M",
+                "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
+                "-drive", $"if=pflash,format=raw,file={ovmfVarsDst}",
+                "-drive", $"if=none,id=esp,format=raw,file={baseEsp}",
+                "-device", "virtio-blk-pci,drive=esp,bootindex=1",
+                "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
+                "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
+                "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                "-serial", $"file:{serialLog}",
+                "-boot", "strict=on",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-accel", useKvm ? "kvm" : "tcg",
+                "-cpu", useKvm ? "host,+x2apic,+tsc-deadline" : "max"
+            ];
+            foreach (string a in args)
+            {
+                psi.ArgumentList.Add(a);
+            }
+
+            Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) for Shippable Base OS headless (gop=0)...");
+            using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start QEMU for base-headless");
+            proc.StandardInput.Close();
+            proc.BeginOutputReadLine();
+            proc.BeginErrorReadLine();
+
+            try
+            {
+                WaitForSerialMarker(proc, serialLog, "[PASS] BOOT_READY", 20000);
+                proc.Kill(entireProcessTree: true);
+                proc.WaitForExit(5000);
+
+                string serialOutput = File.ReadAllText(serialLog);
+                List<TelemetryEvent> events = TelemetryParser.Parse(serialOutput);
+                AssertCommonStage1Events(events, "base-headless");
+                TelemetryEvent handoff = TelemetryParser.RequirePass(events, "boot", "root_handoff");
+                if (handoff.GetUInt64("images_verified") != 6)
+                {
+                    throw new InvalidOperationException($"Shippable Base OS headless expected images_verified=6, got {handoff.GetUInt64("images_verified")}");
+                }
+                AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+                if (TelemetryParser.RequirePass(events, "boot", "ready").GetUInt64("smoke") != 0)
+                {
+                    throw new InvalidOperationException("Shippable Base OS headless ready event expected smoke=0");
+                }
+                Console.WriteLine("[VERIFY] QEMU Shippable Base OS headless (gop=0, no USB/NIC) ok (images=6, delta=0)");
+            }
+            finally
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+            }
+        }
+
+        /// <summary>Polls <paramref name="serialLog"/> until <paramref name="marker"/> appears or <paramref name="timeoutMs"/> elapses.</summary>
+        /// <param name="proc">Running QEMU process.</param>
+        /// <param name="serialLog">Path to serial output log file.</param>
+        /// <param name="marker">Substring marker to wait for.</param>
+        /// <param name="timeoutMs">Maximum wait milliseconds.</param>
+        private static void WaitForSerialMarker(Process proc, string serialLog, string marker, int timeoutMs)
+        {
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < timeoutMs)
+            {
+                if (File.Exists(serialLog))
+                {
+                    string text = File.ReadAllText(serialLog);
+                    if (text.Contains(marker, StringComparison.Ordinal))
+                    {
+                        return;
+                    }
+                }
+                if (proc.HasExited)
+                {
+                    string log = File.Exists(serialLog) ? File.ReadAllText(serialLog) : string.Empty;
+                    Console.Error.WriteLine(log);
+                    throw new InvalidOperationException($"QEMU exited early with code {proc.ExitCode} before reaching '{marker}'");
+                }
+                Thread.Sleep(50);
+            }
+            string finalLog = File.Exists(serialLog) ? File.ReadAllText(serialLog) : string.Empty;
+            Console.Error.WriteLine(finalLog);
+            throw new InvalidOperationException($"QEMU timed out after {timeoutMs / 1000}s waiting for '{marker}'");
+        }
+
+        /// <summary>Types one or more ASCII command lines followed by Enter into a live QEMU guest via one QMP session.</summary>
+        /// <param name="qmpSock">Path to the QEMU QMP UNIX domain socket.</param>
+        /// <param name="commands">Ordered lowercase ASCII command lines with spaces.</param>
+        private static void SendQmpCommandLines(string qmpSock, string[] commands)
+        {
+            using var sock = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            sock.Connect(new UnixDomainSocketEndPoint(qmpSock));
+            using var stream = new NetworkStream(sock, ownsSocket: false);
+            using var reader = new StreamReader(stream, Encoding.ASCII);
+            using var writer = new StreamWriter(stream, Encoding.ASCII) { AutoFlush = true, NewLine = "\n" };
+
+            if (reader.ReadLine() == null)
+            {
+                throw new InvalidOperationException("QMP socket closed before greeting");
+            }
+            writer.WriteLine("{\"execute\":\"qmp_capabilities\"}");
+            if (reader.ReadLine() == null)
+            {
+                throw new InvalidOperationException("QMP socket closed during capability handshake");
+            }
+
+            for (int c = 0; c < commands.Length; c++)
+            {
+                string command = commands[c];
+                bool isLastCommand = c == commands.Length - 1;
+                foreach (char ch in command)
+                {
+                    string qcode = ch == ' ' ? "spc" : ch.ToString();
+                    SendQmpKeyTap(writer, reader, qcode, allowCloseOnRelease: false);
+                }
+                SendQmpKeyTap(writer, reader, "ret", allowCloseOnRelease: isLastCommand);
+                if (!isLastCommand)
+                {
+                    Thread.Sleep(250);
+                }
+            }
+        }
+
+        /// <summary>Sends a key-down and key-up QMP input-send-event pair for one QKeyCode.</summary>
+        /// <param name="writer">QMP command stream writer.</param>
+        /// <param name="reader">QMP response stream reader.</param>
+        /// <param name="qcode">QEMU QKeyCode token.</param>
+        /// <param name="allowCloseOnRelease">True when the guest may halt immediately on key-down before key-up is written.</param>
+        private static void SendQmpKeyTap(StreamWriter writer, StreamReader reader, string qcode, bool allowCloseOnRelease)
+        {
+            writer.WriteLine($"{{\"execute\":\"input-send-event\",\"arguments\":{{\"events\":[{{\"type\":\"key\",\"data\":{{\"down\":true,\"key\":{{\"type\":\"qcode\",\"data\":\"{qcode}\"}}}}}}]}}}}");
+            _ = reader.ReadLine();
+            Thread.Sleep(25);
+            try
+            {
+                writer.WriteLine($"{{\"execute\":\"input-send-event\",\"arguments\":{{\"events\":[{{\"type\":\"key\",\"data\":{{\"down\":false,\"key\":{{\"type\":\"qcode\",\"data\":\"{qcode}\"}}}}}}]}}}}");
+                _ = reader.ReadLine();
+            }
+            catch (IOException) when (allowCloseOnRelease)
+            {
+                return;
+            }
+            Thread.Sleep(25);
         }
     }
 }

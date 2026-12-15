@@ -51,7 +51,9 @@ namespace Basalt.Verify
             string picoExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "PICOHOST.EXE");
             string nvmeExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "NVME.EXE");
             string fsExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "FS.EXE");
+            string consoleExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "CONSOLE.EXE");
             string shellExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "SHELL.EXE");
+            string sysQualExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "SYSQUAL.EXE");
             string gpuDrvExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GPUDRV.EXE");
             string compExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "COMP.EXE");
             string abiFuzzExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "ABIFUZZ.EXE");
@@ -82,7 +84,9 @@ namespace Basalt.Verify
             string picoHash1 = ProcessRunner.ComputeSha256(picoExe);
             string nvmeHash1 = ProcessRunner.ComputeSha256(nvmeExe);
             string fsHash1 = ProcessRunner.ComputeSha256(fsExe);
+            string consoleHash1 = ProcessRunner.ComputeSha256(consoleExe);
             string shellHash1 = ProcessRunner.ComputeSha256(shellExe);
+            string sysQualHash1 = ProcessRunner.ComputeSha256(sysQualExe);
             string gpuHash1 = ProcessRunner.ComputeSha256(gpuDrvExe);
             string compHash1 = ProcessRunner.ComputeSha256(compExe);
             string fuzzHash1 = ProcessRunner.ComputeSha256(abiFuzzExe);
@@ -120,7 +124,9 @@ namespace Basalt.Verify
             string picoRepro = Path.Combine(repoRoot, "artifacts", "obj", "PICOHOST.repro.EXE");
             string nvmeRepro = Path.Combine(repoRoot, "artifacts", "obj", "NVME.repro.EXE");
             string fsRepro = Path.Combine(repoRoot, "artifacts", "obj", "FS.repro.EXE");
+            string consoleRepro = Path.Combine(repoRoot, "artifacts", "obj", "CONSOLE.repro.EXE");
             string shellRepro = Path.Combine(repoRoot, "artifacts", "obj", "SHELL.repro.EXE");
+            string sysQualRepro = Path.Combine(repoRoot, "artifacts", "obj", "SYSQUAL.repro.EXE");
             string gpuRepro = Path.Combine(repoRoot, "artifacts", "obj", "GPUDRV.repro.EXE");
             string compRepro = Path.Combine(repoRoot, "artifacts", "obj", "COMP.repro.EXE");
             string fuzzRepro = Path.Combine(repoRoot, "artifacts", "obj", "ABIFUZZ.repro.EXE");
@@ -151,7 +157,9 @@ namespace Basalt.Verify
             string picoHash2 = ProcessRunner.ComputeSha256(picoRepro);
             string nvmeHash2 = ProcessRunner.ComputeSha256(nvmeRepro);
             string fsHash2 = ProcessRunner.ComputeSha256(fsRepro);
+            string consoleHash2 = ProcessRunner.ComputeSha256(consoleRepro);
             string shellHash2 = ProcessRunner.ComputeSha256(shellRepro);
+            string sysQualHash2 = ProcessRunner.ComputeSha256(sysQualRepro);
             string gpuHash2 = ProcessRunner.ComputeSha256(gpuRepro);
             string compHash2 = ProcessRunner.ComputeSha256(compRepro);
             string fuzzHash2 = ProcessRunner.ComputeSha256(fuzzRepro);
@@ -306,8 +314,21 @@ namespace Basalt.Verify
             {
                 throw new InvalidOperationException($"Reproducible /Brepro APPDX12.EXE mismatch: {appDx12Hash1} != {appDx12Hash2}");
             }
+            if (!string.Equals(consoleHash1, consoleHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro CONSOLE.EXE mismatch: {consoleHash1} != {consoleHash2}");
+            }
+            if (!string.Equals(sysQualHash1, sysQualHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro SYSQUAL.EXE mismatch: {sysQualHash1} != {sysQualHash2}");
+            }
+            string baseBootEfi = Path.Combine(repoRoot, "artifacts", "efi-base", "EFI", "BOOT", "BOOTX64.EFI");
+            if (!File.Exists(baseBootEfi) || !string.Equals(ProcessRunner.ComputeSha256(baseBootEfi), hash1, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("Shippable Base OS BOOTX64.EFI does not match deterministic verification kernel digest");
+            }
 
-            Console.WriteLine($"[VERIFY] Reproducible /Brepro builds ok (boot={hash1.Substring(0, 12)} sup={supHash1.Substring(0, 12)} bench={benchHash1.Substring(0, 12)} pico={picoHash1.Substring(0, 12)} nvme={nvmeHash1.Substring(0, 12)} fs={fsHash1.Substring(0, 12)} shell={shellHash1.Substring(0, 12)} gpu={gpuHash1.Substring(0, 12)} comp={compHash1.Substring(0, 12)} fuzz={fuzzHash1.Substring(0, 12)} chaos={chaosHash1.Substring(0, 12)} abiclient={abiClientHash1.Substring(0, 12)} diag={diagHash1.Substring(0, 12)} xhci={xhciHash1.Substring(0, 12)} net={netHash1.Substring(0, 12)} elf={elfHash1.Substring(0, 12)} pe={peHash1.Substring(0, 12)} appelf={appElfHash1.Substring(0, 12)} apppe={appPeHash1.Substring(0, 12)} apprust={appRustHash1.Substring(0, 12)} appcelf={appCElfHash1.Substring(0, 12)} appcwin={appCWinHash1.Substring(0, 12)} scenedll={sceneDllHash1.Substring(0, 12)} qoiconv={qoiconvHash1.Substring(0, 12)} brotli={brotliHash1.Substring(0, 12)} ld={ldBasaltHash1.Substring(0, 12)} libcpp={libCppHash1.Substring(0, 12)} appcpp={appCppHash1.Substring(0, 12)} mathcp={mathCpHash1.Substring(0, 12)} enginecp={engineCpHash1.Substring(0, 12)} addoncp={addonCpHash1.Substring(0, 12)} appdx12={appDx12Hash1.Substring(0, 12)})");
+            Console.WriteLine($"[VERIFY] Reproducible /Brepro builds ok (boot={hash1.Substring(0, 12)} sup={supHash1.Substring(0, 12)} console={consoleHash1.Substring(0, 12)} sysqual={sysQualHash1.Substring(0, 12)} shell={shellHash1.Substring(0, 12)} pico={picoHash1.Substring(0, 12)} nvme={nvmeHash1.Substring(0, 12)} fs={fsHash1.Substring(0, 12)} gpu={gpuHash1.Substring(0, 12)} comp={compHash1.Substring(0, 12)} xhci={xhciHash1.Substring(0, 12)} net={netHash1.Substring(0, 12)})");
             return hash1;
         }
 

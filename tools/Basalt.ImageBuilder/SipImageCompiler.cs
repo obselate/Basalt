@@ -15,7 +15,9 @@ namespace Basalt.ImageBuilder
         /// <param name="picoHostOutExe">Destination PE32+ path for PICOHOST.EXE.</param>
         /// <param name="nvmeOutExe">Destination PE32+ path for NVME.EXE.</param>
         /// <param name="fsOutExe">Destination PE32+ path for FS.EXE.</param>
+        /// <param name="consoleOutExe">Destination PE32+ path for CONSOLE.EXE.</param>
         /// <param name="shellOutExe">Destination PE32+ path for SHELL.EXE.</param>
+        /// <param name="sysQualOutExe">Destination PE32+ path for SYSQUAL.EXE.</param>
         /// <param name="gpuDrvOutExe">Destination PE32+ path for GPUDRV.EXE.</param>
         /// <param name="compOutExe">Destination PE32+ path for COMP.EXE.</param>
         /// <param name="abiFuzzOutExe">Destination PE32+ path for ABIFUZZ.EXE.</param>
@@ -52,7 +54,9 @@ namespace Basalt.ImageBuilder
             string picoHostOutExe,
             string nvmeOutExe,
             string fsOutExe,
+            string consoleOutExe,
             string shellOutExe,
+            string sysQualOutExe,
             string gpuDrvOutExe,
             string compOutExe,
             string abiFuzzOutExe,
@@ -81,51 +85,61 @@ namespace Basalt.ImageBuilder
             bool noIncremental,
             Action<string, string[], string> runProcess)
         {
-            string sysRuntimeProj = Path.Combine(repoRoot, "user", "Interop", "Basalt.ZeroCore.SystemRuntime", "Basalt.ZeroCore.SystemRuntime.csproj");
-            string sysInteropProj = Path.Combine(repoRoot, "user", "Interop", "Basalt.ZeroCore.InteropServices", "Basalt.ZeroCore.InteropServices.csproj");
-            string sipHeapProj = Path.Combine(repoRoot, "user", "Interop", "Basalt.Sip.Heap", "Basalt.Sip.Heap.csproj");
-            string sipRuntimeProj = Path.Combine(repoRoot, "user", "Runtime", "Basalt.Sip.Runtime", "Basalt.Sip.Runtime.csproj");
-            string supProj = Path.Combine(repoRoot, "user", "Basalt.Sip.Supervisor", "Basalt.Sip.Supervisor.gsproj");
-            string benchProj = Path.Combine(repoRoot, "user", "Basalt.Sip.RingBench", "Basalt.Sip.RingBench.gsproj");
-            string picoProj = Path.Combine(repoRoot, "user", "Basalt.Sip.PicoHost", "Basalt.Sip.PicoHost.gsproj");
-            string nvmeProj = Path.Combine(repoRoot, "user", "Basalt.Sip.NvmeDriver", "Basalt.Sip.NvmeDriver.gsproj");
-            string fsProj = Path.Combine(repoRoot, "user", "Basalt.Sip.Fs", "Basalt.Sip.Fs.gsproj");
-            string shellProj = Path.Combine(repoRoot, "user", "Basalt.Sip.Shell", "Basalt.Sip.Shell.gsproj");
-            string gpuDrvProj = Path.Combine(repoRoot, "user", "Basalt.Sip.GpuDriver", "Basalt.Sip.GpuDriver.gsproj");
-            string compProj = Path.Combine(repoRoot, "user", "Basalt.Sip.Compositor", "Basalt.Sip.Compositor.gsproj");
-            string abiFuzzProj = Path.Combine(repoRoot, "user", "Basalt.Sip.AbiFuzzer", "Basalt.Sip.AbiFuzzer.gsproj");
-            string chaosProj = Path.Combine(repoRoot, "user", "Basalt.Sip.ChaosInspector", "Basalt.Sip.ChaosInspector.gsproj");
-            string abiClientProj = Path.Combine(repoRoot, "user", "Basalt.Sip.AbiClient", "Basalt.Sip.AbiClient.gsproj");
-            string diagnosticsProj = Path.Combine(repoRoot, "user", "Basalt.Sip.Diagnostics", "Basalt.Sip.Diagnostics.gsproj");
-            string xhciProj = Path.Combine(repoRoot, "user", "Basalt.Sip.UsbInput", "Basalt.Sip.UsbInput.gsproj");
-            string netProj = Path.Combine(repoRoot, "user", "Basalt.Sip.Network", "Basalt.Sip.Network.gsproj");
+            string sysRuntimeProj = Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.ZeroCore.SystemRuntime", "Basalt.ZeroCore.SystemRuntime.csproj");
+            string sysInteropProj = Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.ZeroCore.InteropServices", "Basalt.ZeroCore.InteropServices.csproj");
+            string sipHeapProj = Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.Sip.Heap", "Basalt.Sip.Heap.csproj");
+            string sipRuntimeProj = Path.Combine(repoRoot, "user", "Sdk", "Runtime", "Basalt.Sip.Runtime", "Basalt.Sip.Runtime.csproj");
+            string sdkProj = Path.Combine(repoRoot, "user", "Sdk", "Basalt.Sdk", "Basalt.Sdk.gsproj");
+            string consoleCoreProj = Path.Combine(repoRoot, "user", "Base", "Basalt.ConsoleCore", "Basalt.ConsoleCore.gsproj");
+            string supProj = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Supervisor", "Basalt.Sip.Supervisor.gsproj");
+            string nvmeProj = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.NvmeDriver", "Basalt.Sip.NvmeDriver.gsproj");
+            string fsProj = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Fs", "Basalt.Sip.Fs.gsproj");
+            string xhciProj = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.UsbInput", "Basalt.Sip.UsbInput.gsproj");
+            string netProj = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Network", "Basalt.Sip.Network.gsproj");
+            string consoleProj = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Console", "Basalt.Sip.Console.gsproj");
+            string gpuDrvProj = Path.Combine(repoRoot, "user", "Packages", "Basalt.Sip.GpuDriver", "Basalt.Sip.GpuDriver.gsproj");
+            string compProj = Path.Combine(repoRoot, "user", "Packages", "Basalt.Sip.Compositor", "Basalt.Sip.Compositor.gsproj");
+            string picoProj = Path.Combine(repoRoot, "user", "Packages", "Basalt.Sip.PicoHost", "Basalt.Sip.PicoHost.gsproj");
+            string shellProj = Path.Combine(repoRoot, "user", "Packages", "Basalt.Sip.Shell", "Basalt.Sip.Shell.gsproj");
+            string benchProj = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.RingBench", "Basalt.Sip.RingBench.gsproj");
+            string abiFuzzProj = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.AbiFuzzer", "Basalt.Sip.AbiFuzzer.gsproj");
+            string chaosProj = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.ChaosInspector", "Basalt.Sip.ChaosInspector.gsproj");
+            string abiClientProj = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.AbiClient", "Basalt.Sip.AbiClient.gsproj");
+            string diagnosticsProj = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.Diagnostics", "Basalt.Sip.Diagnostics.gsproj");
+            string sysQualProj = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.SystemQualification", "Basalt.Sip.SystemQualification.gsproj");
 
             BuildDotnetProject(sysRuntimeProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(sysInteropProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(sipHeapProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(sipRuntimeProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(sdkProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(consoleCoreProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(supProj, repoRoot, noIncremental, runProcess);
-            BuildDotnetProject(benchProj, repoRoot, noIncremental, runProcess);
-            BuildDotnetProject(picoProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(nvmeProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(fsProj, repoRoot, noIncremental, runProcess);
-            BuildDotnetProject(shellProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(xhciProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(netProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(consoleProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(gpuDrvProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(compProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(picoProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(shellProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(benchProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(abiFuzzProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(chaosProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(abiClientProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(diagnosticsProj, repoRoot, noIncremental, runProcess);
-            BuildDotnetProject(xhciProj, repoRoot, noIncremental, runProcess);
-            BuildDotnetProject(netProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(sysQualProj, repoRoot, noIncremental, runProcess);
 
             string zeroCoreDll = Path.Combine(repoRoot, "src", "Basalt.ZeroCore", "bin", "Release", "net11.0", "Basalt.ZeroCore.dll");
-            string sysRuntimeDll = Path.Combine(repoRoot, "user", "Interop", "Basalt.ZeroCore.SystemRuntime", "bin", "Release", "net11.0", "System.Runtime.dll");
-            string sysInteropDll = Path.Combine(repoRoot, "user", "Interop", "Basalt.ZeroCore.InteropServices", "bin", "Release", "net11.0", "System.Runtime.InteropServices.dll");
-            string sipHeapDll = Path.Combine(repoRoot, "user", "Interop", "Basalt.Sip.Heap", "bin", "Release", "net11.0", "Basalt.Sip.Heap.dll");
-            string sipRuntimeDll = Path.Combine(repoRoot, "user", "Runtime", "Basalt.Sip.Runtime", "bin", "Release", "net11.0", "Basalt.Sip.Runtime.dll");
+            string sysRuntimeDll = Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.ZeroCore.SystemRuntime", "bin", "Release", "net11.0", "System.Runtime.dll");
+            string sysInteropDll = Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.ZeroCore.InteropServices", "bin", "Release", "net11.0", "System.Runtime.InteropServices.dll");
+            string sipHeapDll = Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.Sip.Heap", "bin", "Release", "net11.0", "Basalt.Sip.Heap.dll");
+            string sipRuntimeDll = Path.Combine(repoRoot, "user", "Sdk", "Runtime", "Basalt.Sip.Runtime", "bin", "Release", "net11.0", "Basalt.Sip.Runtime.dll");
+            string basaltSdkDll = Path.Combine(repoRoot, "user", "Sdk", "Basalt.Sdk", "bin", "Release", "net11.0", "Basalt.Sdk.dll");
+            string consoleCoreDll = Path.Combine(repoRoot, "user", "Base", "Basalt.ConsoleCore", "bin", "Release", "net11.0", "Basalt.ConsoleCore.dll");
 
-            string sipAbiAsm = Path.Combine(repoRoot, "user", "Common", "sip_abi.S");
+            string sipAbiAsm = Path.Combine(repoRoot, "user", "Sdk", "Arch", "x64", "sip_abi.S");
             string sipAbiObj = Path.Combine(objDir, "sip_abi.obj");
             runProcess("clang", [
                 "--target=x86_64-pc-windows-msvc",
@@ -135,7 +149,7 @@ namespace Basalt.ImageBuilder
                 "-o", sipAbiObj
             ], repoRoot);
 
-            string benchWorkerAsm = Path.Combine(repoRoot, "user", "Basalt.Sip.RingBench", "ringbench_worker.S");
+            string benchWorkerAsm = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.RingBench", "ringbench_worker.S");
             string benchWorkerObj = Path.Combine(objDir, "ringbench_worker.obj");
             runProcess("clang", [
                 "--target=x86_64-pc-windows-msvc",
@@ -145,7 +159,7 @@ namespace Basalt.ImageBuilder
                 "-o", benchWorkerObj
             ], repoRoot);
 
-            string picoTrapAsm = Path.Combine(repoRoot, "user", "Basalt.Sip.PicoHost", "pico_trap.S");
+            string picoTrapAsm = Path.Combine(repoRoot, "user", "Packages", "Basalt.Sip.PicoHost", "pico_trap.S");
             string picoTrapObj = Path.Combine(objDir, "pico_trap.obj");
             runProcess("clang", [
                 "--target=x86_64-pc-windows-msvc",
@@ -155,7 +169,7 @@ namespace Basalt.ImageBuilder
                 "-o", picoTrapObj
             ], repoRoot);
 
-            string abiFuzzAsm = Path.Combine(repoRoot, "user", "Basalt.Sip.AbiFuzzer", "abifuzz_helper.S");
+            string abiFuzzAsm = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.AbiFuzzer", "abifuzz_helper.S");
             string abiFuzzHelperObj = Path.Combine(objDir, "abifuzz_helper.obj");
             runProcess("clang", [
                 "--target=x86_64-pc-windows-msvc",
@@ -165,7 +179,7 @@ namespace Basalt.ImageBuilder
                 "-o", abiFuzzHelperObj
             ], repoRoot);
 
-            string supHelperAsm = Path.Combine(repoRoot, "user", "Basalt.Sip.Supervisor", "supervisor_helper.S");
+            string supHelperAsm = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Supervisor", "supervisor_helper.S");
             string supHelperObj = Path.Combine(objDir, "supervisor_helper.obj");
             runProcess("clang", [
                 "--target=x86_64-pc-windows-msvc",
@@ -175,7 +189,7 @@ namespace Basalt.ImageBuilder
                 "-o", supHelperObj
             ], repoRoot);
 
-            string abiClientAsm = Path.Combine(repoRoot, "user", "Basalt.Sip.AbiClient", "abiclient_helper.S");
+            string abiClientAsm = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.AbiClient", "abiclient_helper.S");
             string abiClientHelperObj = Path.Combine(objDir, "abiclient_helper.obj");
             runProcess("clang", [
                 "--target=x86_64-pc-windows-msvc",
@@ -185,7 +199,7 @@ namespace Basalt.ImageBuilder
                 "-o", abiClientHelperObj
             ], repoRoot);
 
-            string diagnosticsAsm = Path.Combine(repoRoot, "user", "Basalt.Sip.Diagnostics", "diagnostics_helper.S");
+            string diagnosticsAsm = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.Diagnostics", "diagnostics_helper.S");
             string diagnosticsHelperObj = Path.Combine(objDir, "diagnostics_helper.obj");
             runProcess("clang", [
                 "--target=x86_64-pc-windows-msvc",
@@ -195,12 +209,16 @@ namespace Basalt.ImageBuilder
                 "-o", diagnosticsHelperObj
             ], repoRoot);
 
-            string supDll = Path.Combine(repoRoot, "user", "Basalt.Sip.Supervisor", "bin", "Release", "net11.0", "Basalt.Sip.Supervisor.dll");
+            string[] sdkInputs = [basaltSdkDll];
+            string[] consoleInputs = [basaltSdkDll, consoleCoreDll];
+
+            string supDll = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Supervisor", "bin", "Release", "net11.0", "Basalt.Sip.Supervisor.dll");
             string supObj = Path.Combine(objDir, "Basalt.Sip.Supervisor.obj");
             CompileAndLinkSip(
                 repoRoot,
                 ilcPath,
                 supDll,
+                sdkInputs,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,
@@ -212,12 +230,13 @@ namespace Basalt.ImageBuilder
                 supervisorOutExe,
                 runProcess);
 
-            string benchDll = Path.Combine(repoRoot, "user", "Basalt.Sip.RingBench", "bin", "Release", "net11.0", "Basalt.Sip.RingBench.dll");
+            string benchDll = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.RingBench", "bin", "Release", "net11.0", "Basalt.Sip.RingBench.dll");
             string benchObj = Path.Combine(objDir, "Basalt.Sip.RingBench.obj");
             CompileAndLinkSip(
                 repoRoot,
                 ilcPath,
                 benchDll,
+                sdkInputs,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,
@@ -229,12 +248,13 @@ namespace Basalt.ImageBuilder
                 ringBenchOutExe,
                 runProcess);
 
-            string picoDll = Path.Combine(repoRoot, "user", "Basalt.Sip.PicoHost", "bin", "Release", "net11.0", "Basalt.Sip.PicoHost.dll");
+            string picoDll = Path.Combine(repoRoot, "user", "Packages", "Basalt.Sip.PicoHost", "bin", "Release", "net11.0", "Basalt.Sip.PicoHost.dll");
             string picoObj = Path.Combine(objDir, "Basalt.Sip.PicoHost.obj");
             CompileAndLinkSip(
                 repoRoot,
                 ilcPath,
                 picoDll,
+                sdkInputs,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,
@@ -246,12 +266,13 @@ namespace Basalt.ImageBuilder
                 picoHostOutExe,
                 runProcess);
 
-            string nvmeDll = Path.Combine(repoRoot, "user", "Basalt.Sip.NvmeDriver", "bin", "Release", "net11.0", "Basalt.Sip.NvmeDriver.dll");
+            string nvmeDll = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.NvmeDriver", "bin", "Release", "net11.0", "Basalt.Sip.NvmeDriver.dll");
             string nvmeObj = Path.Combine(objDir, "Basalt.Sip.NvmeDriver.obj");
             CompileAndLinkSip(
                 repoRoot,
                 ilcPath,
                 nvmeDll,
+                sdkInputs,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,
@@ -263,12 +284,13 @@ namespace Basalt.ImageBuilder
                 nvmeOutExe,
                 runProcess);
 
-            string fsDll = Path.Combine(repoRoot, "user", "Basalt.Sip.Fs", "bin", "Release", "net11.0", "Basalt.Sip.Fs.dll");
+            string fsDll = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Fs", "bin", "Release", "net11.0", "Basalt.Sip.Fs.dll");
             string fsObj = Path.Combine(objDir, "Basalt.Sip.Fs.obj");
             CompileAndLinkSip(
                 repoRoot,
                 ilcPath,
                 fsDll,
+                sdkInputs,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,
@@ -280,12 +302,31 @@ namespace Basalt.ImageBuilder
                 fsOutExe,
                 runProcess);
 
-            string shellDll = Path.Combine(repoRoot, "user", "Basalt.Sip.Shell", "bin", "Release", "net11.0", "Basalt.Sip.Shell.dll");
+            string consoleDll = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Console", "bin", "Release", "net11.0", "Basalt.Sip.Console.dll");
+            string consoleObj = Path.Combine(objDir, "Basalt.Sip.Console.obj");
+            CompileAndLinkSip(
+                repoRoot,
+                ilcPath,
+                consoleDll,
+                consoleInputs,
+                sipHeapDll,
+                sipRuntimeDll,
+                zeroCoreDll,
+                sysRuntimeDll,
+                sysInteropDll,
+                consoleObj,
+                [consoleObj, sipAbiObj],
+                "0x140000000",
+                consoleOutExe,
+                runProcess);
+
+            string shellDll = Path.Combine(repoRoot, "user", "Packages", "Basalt.Sip.Shell", "bin", "Release", "net11.0", "Basalt.Sip.Shell.dll");
             string shellObj = Path.Combine(objDir, "Basalt.Sip.Shell.obj");
             CompileAndLinkSip(
                 repoRoot,
                 ilcPath,
                 shellDll,
+                consoleInputs,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,
@@ -297,12 +338,31 @@ namespace Basalt.ImageBuilder
                 shellOutExe,
                 runProcess);
 
-            string gpuDrvDll = Path.Combine(repoRoot, "user", "Basalt.Sip.GpuDriver", "bin", "Release", "net11.0", "Basalt.Sip.GpuDriver.dll");
+            string sysQualDll = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.SystemQualification", "bin", "Release", "net11.0", "Basalt.Sip.SystemQualification.dll");
+            string sysQualObj = Path.Combine(objDir, "Basalt.Sip.SystemQualification.obj");
+            CompileAndLinkSip(
+                repoRoot,
+                ilcPath,
+                sysQualDll,
+                consoleInputs,
+                sipHeapDll,
+                sipRuntimeDll,
+                zeroCoreDll,
+                sysRuntimeDll,
+                sysInteropDll,
+                sysQualObj,
+                [sysQualObj, sipAbiObj],
+                "0x140000000",
+                sysQualOutExe,
+                runProcess);
+
+            string gpuDrvDll = Path.Combine(repoRoot, "user", "Packages", "Basalt.Sip.GpuDriver", "bin", "Release", "net11.0", "Basalt.Sip.GpuDriver.dll");
             string gpuDrvObj = Path.Combine(objDir, "Basalt.Sip.GpuDriver.obj");
             CompileAndLinkSip(
                 repoRoot,
                 ilcPath,
                 gpuDrvDll,
+                sdkInputs,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,
@@ -314,12 +374,13 @@ namespace Basalt.ImageBuilder
                 gpuDrvOutExe,
                 runProcess);
 
-            string compDll = Path.Combine(repoRoot, "user", "Basalt.Sip.Compositor", "bin", "Release", "net11.0", "Basalt.Sip.Compositor.dll");
+            string compDll = Path.Combine(repoRoot, "user", "Packages", "Basalt.Sip.Compositor", "bin", "Release", "net11.0", "Basalt.Sip.Compositor.dll");
             string compObj = Path.Combine(objDir, "Basalt.Sip.Compositor.obj");
             CompileAndLinkSip(
                 repoRoot,
                 ilcPath,
                 compDll,
+                sdkInputs,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,
@@ -331,12 +392,13 @@ namespace Basalt.ImageBuilder
                 compOutExe,
                 runProcess);
 
-            string abiFuzzDll = Path.Combine(repoRoot, "user", "Basalt.Sip.AbiFuzzer", "bin", "Release", "net11.0", "Basalt.Sip.AbiFuzzer.dll");
+            string abiFuzzDll = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.AbiFuzzer", "bin", "Release", "net11.0", "Basalt.Sip.AbiFuzzer.dll");
             string abiFuzzObj = Path.Combine(objDir, "Basalt.Sip.AbiFuzzer.obj");
             CompileAndLinkSip(
                 repoRoot,
                 ilcPath,
                 abiFuzzDll,
+                sdkInputs,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,
@@ -348,12 +410,13 @@ namespace Basalt.ImageBuilder
                 abiFuzzOutExe,
                 runProcess);
 
-            string chaosDll = Path.Combine(repoRoot, "user", "Basalt.Sip.ChaosInspector", "bin", "Release", "net11.0", "Basalt.Sip.ChaosInspector.dll");
+            string chaosDll = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.ChaosInspector", "bin", "Release", "net11.0", "Basalt.Sip.ChaosInspector.dll");
             string chaosObj = Path.Combine(objDir, "Basalt.Sip.ChaosInspector.obj");
             CompileAndLinkSip(
                 repoRoot,
                 ilcPath,
                 chaosDll,
+                sdkInputs,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,
@@ -365,12 +428,13 @@ namespace Basalt.ImageBuilder
                 chaosOutExe,
                 runProcess);
 
-            string abiClientDll = Path.Combine(repoRoot, "user", "Basalt.Sip.AbiClient", "bin", "Release", "net11.0", "Basalt.Sip.AbiClient.dll");
+            string abiClientDll = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.AbiClient", "bin", "Release", "net11.0", "Basalt.Sip.AbiClient.dll");
             string abiClientObj = Path.Combine(objDir, "Basalt.Sip.AbiClient.obj");
             CompileAndLinkSip(
                 repoRoot,
                 ilcPath,
                 abiClientDll,
+                sdkInputs,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,
@@ -382,12 +446,13 @@ namespace Basalt.ImageBuilder
                 abiClientOutExe,
                 runProcess);
 
-            string diagnosticsDll = Path.Combine(repoRoot, "user", "Basalt.Sip.Diagnostics", "bin", "Release", "net11.0", "Basalt.Sip.Diagnostics.dll");
+            string diagnosticsDll = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.Diagnostics", "bin", "Release", "net11.0", "Basalt.Sip.Diagnostics.dll");
             string diagnosticsObj = Path.Combine(objDir, "Basalt.Sip.Diagnostics.obj");
             CompileAndLinkSip(
                 repoRoot,
                 ilcPath,
                 diagnosticsDll,
+                sdkInputs,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,
@@ -399,12 +464,13 @@ namespace Basalt.ImageBuilder
                 diagnosticsOutExe,
                 runProcess);
 
-            string xhciDll = Path.Combine(repoRoot, "user", "Basalt.Sip.UsbInput", "bin", "Release", "net11.0", "Basalt.Sip.UsbInput.dll");
+            string xhciDll = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.UsbInput", "bin", "Release", "net11.0", "Basalt.Sip.UsbInput.dll");
             string xhciObj = Path.Combine(objDir, "Basalt.Sip.UsbInput.obj");
             CompileAndLinkSip(
                 repoRoot,
                 ilcPath,
                 xhciDll,
+                sdkInputs,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,
@@ -416,12 +482,13 @@ namespace Basalt.ImageBuilder
                 xhciOutExe,
                 runProcess);
 
-            string netDll = Path.Combine(repoRoot, "user", "Basalt.Sip.Network", "bin", "Release", "net11.0", "Basalt.Sip.Network.dll");
+            string netDll = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Network", "bin", "Release", "net11.0", "Basalt.Sip.Network.dll");
             string netObj = Path.Combine(objDir, "Basalt.Sip.Network.obj");
             CompileAndLinkSip(
                 repoRoot,
                 ilcPath,
                 netDll,
+                sdkInputs,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,
@@ -474,7 +541,7 @@ namespace Basalt.ImageBuilder
                 Directory.CreateDirectory(peDir);
             }
 
-            string elfAsm = Path.Combine(repoRoot, "user", "Guests", "guest_elf.S");
+            string elfAsm = Path.Combine(repoRoot, "user", "Verify", "Guests", "guest_elf.S");
             string elfObj = Path.Combine(objDir, "guest_elf.o");
             runProcess("clang", [
                 "--target=x86_64-unknown-linux-gnu",
@@ -494,7 +561,7 @@ namespace Basalt.ImageBuilder
                 "-o", guestElfOut
             ], repoRoot);
 
-            string peAsm = Path.Combine(repoRoot, "user", "Guests", "guest_pe.S");
+            string peAsm = Path.Combine(repoRoot, "user", "Verify", "Guests", "guest_pe.S");
             string peObj = Path.Combine(objDir, "guest_pe.obj");
             runProcess("clang", [
                 "--target=x86_64-pc-windows-msvc",
@@ -539,7 +606,7 @@ namespace Basalt.ImageBuilder
                 Directory.CreateDirectory(appPeDir);
             }
 
-            string guestsDir = Path.Combine(repoRoot, "user", "Guests");
+            string guestsDir = Path.Combine(repoRoot, "user", "Verify", "Guests");
             string appElfAsm = Path.Combine(guestsDir, "app_linux_vulkan.S");
             string appElfObj = Path.Combine(objDir, "app_linux_vulkan.o");
             runProcess("clang", [
@@ -622,7 +689,7 @@ namespace Basalt.ImageBuilder
                 }
             }
 
-            string guestsDir = Path.Combine(repoRoot, "user", "Guests");
+            string guestsDir = Path.Combine(repoRoot, "user", "Verify", "Guests");
 
             string vkIcdObj = Path.Combine(objDir, "basalt_vk_icd.o");
             string wlIcdObj = Path.Combine(objDir, "basalt_wl_icd.o");
@@ -944,7 +1011,7 @@ namespace Basalt.ImageBuilder
                 }
             }
 
-            string guestsDir = Path.Combine(repoRoot, "user", "Guests");
+            string guestsDir = Path.Combine(repoRoot, "user", "Verify", "Guests");
 
             runProcess("clang", [
                 "--target=x86_64-unknown-linux-gnu",
@@ -1201,6 +1268,7 @@ namespace Basalt.ImageBuilder
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="ilcPath">Resolved ilc executable path.</param>
         /// <param name="sipDll">Compiled G# SIP assembly path.</param>
+        /// <param name="extraInputDlls">Additional shared managed library assemblies compiled directly into the native object.</param>
         /// <param name="sipHeapDll">Path to Basalt.Sip.Heap.dll managed release bridge.</param>
         /// <param name="sipRuntimeDll">Path to Basalt.Sip.Runtime.dll Ring-3 allocator and dispatch runtime.</param>
         /// <param name="zeroCoreDll">Path to Basalt.ZeroCore.dll.</param>
@@ -1215,6 +1283,7 @@ namespace Basalt.ImageBuilder
             string repoRoot,
             string ilcPath,
             string sipDll,
+            string[] extraInputDlls,
             string sipHeapDll,
             string sipRuntimeDll,
             string zeroCoreDll,
@@ -1226,27 +1295,37 @@ namespace Basalt.ImageBuilder
             string outExe,
             Action<string, string[], string> runProcess)
         {
-            runProcess(ilcPath, [
-                sipDll,
-                sipHeapDll,
-                sipRuntimeDll,
-                "-r", zeroCoreDll,
-                "-r", sysRuntimeDll,
-                "-r", sysInteropDll,
-                "--systemmodule:Basalt.ZeroCore",
-                "--targetos:windows",
-                "--targetarch:x64",
-                "--instruction-set:x86-64-v3",
-                "--directpinvoke:sip_abi",
-                "--export-unmanaged-entrypoints",
-                "--reflectiondata:none",
-                "--stacktracedata:none",
-                "--noinlinetls",
-                "--noscan",
-                "--nativelib",
-                "-O",
-                "-o", outObj
-            ], repoRoot);
+            string[] ilcArgs = new string[extraInputDlls.Length + 23];
+            int idx = 0;
+            ilcArgs[idx++] = sipDll;
+            for (int i = 0; i < extraInputDlls.Length; i++)
+            {
+                ilcArgs[idx++] = extraInputDlls[i];
+            }
+            ilcArgs[idx++] = sipHeapDll;
+            ilcArgs[idx++] = sipRuntimeDll;
+            ilcArgs[idx++] = "-r";
+            ilcArgs[idx++] = zeroCoreDll;
+            ilcArgs[idx++] = "-r";
+            ilcArgs[idx++] = sysRuntimeDll;
+            ilcArgs[idx++] = "-r";
+            ilcArgs[idx++] = sysInteropDll;
+            ilcArgs[idx++] = "--systemmodule:Basalt.ZeroCore";
+            ilcArgs[idx++] = "--targetos:windows";
+            ilcArgs[idx++] = "--targetarch:x64";
+            ilcArgs[idx++] = "--instruction-set:x86-64-v3";
+            ilcArgs[idx++] = "--directpinvoke:sip_abi";
+            ilcArgs[idx++] = "--export-unmanaged-entrypoints";
+            ilcArgs[idx++] = "--reflectiondata:none";
+            ilcArgs[idx++] = "--stacktracedata:none";
+            ilcArgs[idx++] = "--noinlinetls";
+            ilcArgs[idx++] = "--noscan";
+            ilcArgs[idx++] = "--nativelib";
+            ilcArgs[idx++] = "-O";
+            ilcArgs[idx++] = "-o";
+            ilcArgs[idx++] = outObj;
+
+            runProcess(ilcPath, ilcArgs, repoRoot);
 
             string? outDir = Path.GetDirectoryName(outExe);
             if (!string.IsNullOrEmpty(outDir))

@@ -74,7 +74,7 @@ namespace Basalt.Kernel.Tasks
         internal const ulong ImageTagAbiV1 = 0x0000_0031_5649_4241UL;
 
         /// <summary>Minimum number of required \EFI\BASALT\ binaries staged into BasaltBootInfo v1.</summary>
-        internal const uint MinimumBootImageCount = 9u;
+        internal const uint MinimumBootImageCount = 5u;
 
         /// <summary>Maximum number of staged boot image descriptors that fit inside the 8 KiB BasaltBootInfo VMO.</summary>
         internal const uint MaxBootImageEntries = 64u;

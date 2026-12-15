@@ -11,10 +11,10 @@ using System.Xml.Linq;
 
 namespace Basalt.Verify
 {
-    /// <summary>Audits 100% XML documentation coverage across all twenty-one compiled Basalt assemblies via System.Reflection.Metadata.</summary>
+    /// <summary>Audits 100% XML documentation coverage across all twenty-five compiled Basalt assemblies via System.Reflection.Metadata.</summary>
     internal static class XmlDocCoverageAudit
     {
-        /// <summary>Verifies every non-compiler-generated symbol across ZeroCore, Kernel, SIP runtime/heap bridges, all fourteen G# SIPs, Tests, ImageBuilder, and Verify assemblies.</summary>
+        /// <summary>Verifies every non-compiler-generated symbol across ZeroCore, Kernel, SDK, Base, Packages, Verify SIPs, Tests, ImageBuilder, and Verify assemblies.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         internal static void VerifyAllAssemblies(string repoRoot)
         {
@@ -22,22 +22,26 @@ namespace Basalt.Verify
             [
                 AssemblyPair(repoRoot, "src", "Basalt.ZeroCore"),
                 AssemblyPair(repoRoot, "src", "Basalt.Kernel"),
-                AssemblyPair(repoRoot, Path.Combine("user", "Runtime"), "Basalt.Sip.Runtime"),
-                AssemblyPair(repoRoot, Path.Combine("user", "Interop"), "Basalt.Sip.Heap"),
-                AssemblyPair(repoRoot, "user", "Basalt.Sip.Supervisor"),
-                AssemblyPair(repoRoot, "user", "Basalt.Sip.RingBench"),
-                AssemblyPair(repoRoot, "user", "Basalt.Sip.PicoHost"),
-                AssemblyPair(repoRoot, "user", "Basalt.Sip.NvmeDriver"),
-                AssemblyPair(repoRoot, "user", "Basalt.Sip.Fs"),
-                AssemblyPair(repoRoot, "user", "Basalt.Sip.Shell"),
-                AssemblyPair(repoRoot, "user", "Basalt.Sip.GpuDriver"),
-                AssemblyPair(repoRoot, "user", "Basalt.Sip.Compositor"),
-                AssemblyPair(repoRoot, "user", "Basalt.Sip.AbiFuzzer"),
-                AssemblyPair(repoRoot, "user", "Basalt.Sip.ChaosInspector"),
-                AssemblyPair(repoRoot, "user", "Basalt.Sip.AbiClient"),
-                AssemblyPair(repoRoot, "user", "Basalt.Sip.Diagnostics"),
-                AssemblyPair(repoRoot, "user", "Basalt.Sip.UsbInput"),
-                AssemblyPair(repoRoot, "user", "Basalt.Sip.Network"),
+                AssemblyPair(repoRoot, Path.Combine("user", "Sdk", "Runtime"), "Basalt.Sip.Runtime"),
+                AssemblyPair(repoRoot, Path.Combine("user", "Sdk", "Interop"), "Basalt.Sip.Heap"),
+                AssemblyPair(repoRoot, Path.Combine("user", "Sdk"), "Basalt.Sdk"),
+                AssemblyPair(repoRoot, Path.Combine("user", "Base"), "Basalt.ConsoleCore"),
+                AssemblyPair(repoRoot, Path.Combine("user", "Base"), "Basalt.Sip.Supervisor"),
+                AssemblyPair(repoRoot, Path.Combine("user", "Base"), "Basalt.Sip.NvmeDriver"),
+                AssemblyPair(repoRoot, Path.Combine("user", "Base"), "Basalt.Sip.Fs"),
+                AssemblyPair(repoRoot, Path.Combine("user", "Base"), "Basalt.Sip.UsbInput"),
+                AssemblyPair(repoRoot, Path.Combine("user", "Base"), "Basalt.Sip.Network"),
+                AssemblyPair(repoRoot, Path.Combine("user", "Base"), "Basalt.Sip.Console"),
+                AssemblyPair(repoRoot, Path.Combine("user", "Packages"), "Basalt.Sip.GpuDriver"),
+                AssemblyPair(repoRoot, Path.Combine("user", "Packages"), "Basalt.Sip.Compositor"),
+                AssemblyPair(repoRoot, Path.Combine("user", "Packages"), "Basalt.Sip.PicoHost"),
+                AssemblyPair(repoRoot, Path.Combine("user", "Packages"), "Basalt.Sip.Shell"),
+                AssemblyPair(repoRoot, Path.Combine("user", "Verify"), "Basalt.Sip.RingBench"),
+                AssemblyPair(repoRoot, Path.Combine("user", "Verify"), "Basalt.Sip.AbiFuzzer"),
+                AssemblyPair(repoRoot, Path.Combine("user", "Verify"), "Basalt.Sip.ChaosInspector"),
+                AssemblyPair(repoRoot, Path.Combine("user", "Verify"), "Basalt.Sip.AbiClient"),
+                AssemblyPair(repoRoot, Path.Combine("user", "Verify"), "Basalt.Sip.Diagnostics"),
+                AssemblyPair(repoRoot, Path.Combine("user", "Verify"), "Basalt.Sip.SystemQualification"),
                 AssemblyPair(repoRoot, "tests", "Basalt.Kernel.Tests"),
                 AssemblyPair(repoRoot, "tools", "Basalt.ImageBuilder"),
                 AssemblyPair(repoRoot, "tools", "Basalt.Verify")

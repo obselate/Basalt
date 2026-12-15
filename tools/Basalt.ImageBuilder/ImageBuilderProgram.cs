@@ -40,9 +40,15 @@ namespace Basalt.ImageBuilder
             string fsExe = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "FS.repro.EXE")
                 : Path.Combine(efiBasaltDir, "FS.EXE");
+            string consoleExe = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "CONSOLE.repro.EXE")
+                : Path.Combine(efiBasaltDir, "CONSOLE.EXE");
             string shellExe = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "SHELL.repro.EXE")
                 : Path.Combine(efiBasaltDir, "SHELL.EXE");
+            string sysQualExe = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "SYSQUAL.repro.EXE")
+                : Path.Combine(efiBasaltDir, "SYSQUAL.EXE");
             string gpuDrvExe = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "GPUDRV.repro.EXE")
                 : Path.Combine(efiBasaltDir, "GPUDRV.EXE");
@@ -129,7 +135,7 @@ namespace Basalt.ImageBuilder
 
             if (!options.RepackCfgOnly)
             {
-                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, fsExe, shellExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiClientCurrentExe, diagnosticsExe, xhciExe, netExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, options.NoIncremental))
+                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, fsExe, consoleExe, shellExe, sysQualExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiClientCurrentExe, diagnosticsExe, xhciExe, netExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, options.NoIncremental))
                 {
                     return 1;
                 }
@@ -153,7 +159,9 @@ namespace Basalt.ImageBuilder
                 !File.Exists(picoHostExe) ||
                 !File.Exists(nvmeExe) ||
                 !File.Exists(fsExe) ||
+                !File.Exists(consoleExe) ||
                 !File.Exists(shellExe) ||
+                !File.Exists(sysQualExe) ||
                 !File.Exists(gpuDrvExe) ||
                 !File.Exists(compExe) ||
                 !File.Exists(abiFuzzExe) ||
@@ -184,7 +192,12 @@ namespace Basalt.ImageBuilder
                 return 1;
             }
 
-            PackEspImage(bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, fsExe, shellExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiV1StagedExe, diagnosticsExe, xhciExe, netExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
+            PackEspImage(bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, fsExe, consoleExe, shellExe, sysQualExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiV1StagedExe, diagnosticsExe, xhciExe, netExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
+            if (!options.RepackCfgOnly)
+            {
+                StageAndPackBaseOs(artifactsDir, bootEfi, supervisorExe, nvmeExe, fsExe, xhciExe, netExe, consoleExe);
+                StageOptionalPackages(artifactsDir, gpuDrvExe, compExe, shellExe, picoHostExe);
+            }
             return 0;
         }
 
@@ -197,7 +210,9 @@ namespace Basalt.ImageBuilder
         /// <param name="picoHostExe">Destination PE32+ path for PICOHOST.EXE.</param>
         /// <param name="nvmeExe">Destination PE32+ path for NVME.EXE.</param>
         /// <param name="fsExe">Destination PE32+ path for FS.EXE.</param>
+        /// <param name="consoleExe">Destination PE32+ path for CONSOLE.EXE.</param>
         /// <param name="shellExe">Destination PE32+ path for SHELL.EXE.</param>
+        /// <param name="sysQualExe">Destination PE32+ path for SYSQUAL.EXE.</param>
         /// <param name="gpuDrvExe">Destination PE32+ path for GPUDRV.EXE.</param>
         /// <param name="compExe">Destination PE32+ path for COMP.EXE.</param>
         /// <param name="abiFuzzExe">Destination PE32+ path for ABIFUZZ.EXE.</param>
@@ -234,7 +249,9 @@ namespace Basalt.ImageBuilder
             string picoHostExe,
             string nvmeExe,
             string fsExe,
+            string consoleExe,
             string shellExe,
+            string sysQualExe,
             string gpuDrvExe,
             string compExe,
             string abiFuzzExe,
@@ -342,7 +359,9 @@ namespace Basalt.ImageBuilder
                 picoHostExe,
                 nvmeExe,
                 fsExe,
+                consoleExe,
                 shellExe,
+                sysQualExe,
                 gpuDrvExe,
                 compExe,
                 abiFuzzExe,
@@ -381,7 +400,9 @@ namespace Basalt.ImageBuilder
         /// <param name="picoHostExe">Compiled PICOHOST.EXE Ring-3 G# SIP path.</param>
         /// <param name="nvmeExe">Compiled NVME.EXE Ring-3 G# NVMe driver SIP path.</param>
         /// <param name="fsExe">Compiled FS.EXE Ring-3 G# BasaltFS v1 filesystem SIP path.</param>
-        /// <param name="shellExe">Compiled SHELL.EXE Ring-3 G# object shell SIP path.</param>
+        /// <param name="consoleExe">Compiled CONSOLE.EXE Ring-3 G# Shippable Base text console SIP path.</param>
+        /// <param name="shellExe">Compiled SHELL.EXE Ring-3 G# desktop shell SIP path.</param>
+        /// <param name="sysQualExe">Compiled SYSQUAL.EXE Ring-3 G# system qualification driver SIP path.</param>
         /// <param name="gpuDrvExe">Compiled GPUDRV.EXE Ring-3 G# Vulkan GPU driver SIP path.</param>
         /// <param name="compExe">Compiled COMP.EXE Ring-3 G# Vulkan desktop compositor SIP path.</param>
         /// <param name="abiFuzzExe">Compiled ABIFUZZ.EXE Ring-3 G# Stage 6 ABI fuzzer SIP path.</param>
@@ -418,7 +439,9 @@ namespace Basalt.ImageBuilder
             string picoHostExe,
             string nvmeExe,
             string fsExe,
+            string consoleExe,
             string shellExe,
+            string sysQualExe,
             string gpuDrvExe,
             string compExe,
             string abiFuzzExe,
@@ -462,7 +485,9 @@ namespace Basalt.ImageBuilder
                     new Fat32PartitionWriter.StagedFile("PICOHOST.EXE", picoHostExe),
                     new Fat32PartitionWriter.StagedFile("NVME.EXE", nvmeExe),
                     new Fat32PartitionWriter.StagedFile("FS.EXE", fsExe),
+                    new Fat32PartitionWriter.StagedFile("CONSOLE.EXE", consoleExe),
                     new Fat32PartitionWriter.StagedFile("SHELL.EXE", shellExe),
+                    new Fat32PartitionWriter.StagedFile("SYSQUAL.EXE", sysQualExe),
                     new Fat32PartitionWriter.StagedFile("GPUDRV.EXE", gpuDrvExe),
                     new Fat32PartitionWriter.StagedFile("COMP.EXE", compExe),
                     new Fat32PartitionWriter.StagedFile("ABIFUZZ.EXE", abiFuzzExe),
@@ -493,6 +518,104 @@ namespace Basalt.ImageBuilder
             long efiSize = new FileInfo(bootEfi).Length;
             string verb = repackCfgOnly ? "Repacked" : "Built";
             Console.WriteLine($"[MKIMAGE] {verb} {espImg} (efi={efiSize} bytes, cfg=\"{bootCfgText.Trim()}\")");
+        }
+
+        /// <summary>Stages the clean Shippable Base OS tree under artifacts/efi-base/ and packs artifacts/basalt-base-esp.img.</summary>
+        /// <param name="artifactsDir">Root artifacts output directory.</param>
+        /// <param name="bootEfi">Compiled BOOTX64.EFI path.</param>
+        /// <param name="supervisorExe">Compiled SUPERVISOR.EXE path.</param>
+        /// <param name="nvmeExe">Compiled NVME.EXE path.</param>
+        /// <param name="fsExe">Compiled FS.EXE path.</param>
+        /// <param name="xhciExe">Compiled XHCI.EXE path.</param>
+        /// <param name="netExe">Compiled NET.EXE path.</param>
+        /// <param name="consoleExe">Compiled CONSOLE.EXE path.</param>
+        private static void StageAndPackBaseOs(
+            string artifactsDir,
+            string bootEfi,
+            string supervisorExe,
+            string nvmeExe,
+            string fsExe,
+            string xhciExe,
+            string netExe,
+            string consoleExe)
+        {
+            string baseRoot = Path.Combine(artifactsDir, "efi-base");
+            string baseBootDir = Path.Combine(baseRoot, "EFI", "BOOT");
+            string baseBasaltDir = Path.Combine(baseRoot, "EFI", "BASALT");
+            if (Directory.Exists(baseRoot))
+            {
+                Directory.Delete(baseRoot, recursive: true);
+            }
+            Directory.CreateDirectory(baseBootDir);
+            Directory.CreateDirectory(baseBasaltDir);
+
+            string stagedBootEfi = Path.Combine(baseBootDir, "BOOTX64.EFI");
+            string stagedSup = Path.Combine(baseBasaltDir, "SUPERVISOR.EXE");
+            string stagedNvme = Path.Combine(baseBasaltDir, "NVME.EXE");
+            string stagedFs = Path.Combine(baseBasaltDir, "FS.EXE");
+            string stagedXhci = Path.Combine(baseBasaltDir, "XHCI.EXE");
+            string stagedNet = Path.Combine(baseBasaltDir, "NET.EXE");
+            string stagedConsole = Path.Combine(baseBasaltDir, "CONSOLE.EXE");
+            string stagedBootCfg = Path.Combine(baseBasaltDir, "BOOT.CFG");
+
+            File.Copy(bootEfi, stagedBootEfi, overwrite: true);
+            File.Copy(supervisorExe, stagedSup, overwrite: true);
+            File.Copy(nvmeExe, stagedNvme, overwrite: true);
+            File.Copy(fsExe, stagedFs, overwrite: true);
+            File.Copy(xhciExe, stagedXhci, overwrite: true);
+            File.Copy(netExe, stagedNet, overwrite: true);
+            File.Copy(consoleExe, stagedConsole, overwrite: true);
+            File.WriteAllText(stagedBootCfg, "mode=boot boot_smoke=0\n", Encoding.ASCII);
+
+            string baseEspImg = Path.Combine(artifactsDir, "basalt-base-esp.img");
+            GptDiskFormatter.InitializeEspDisk(baseEspImg);
+            Fat32PartitionWriter.WriteEspPartition(
+                baseEspImg,
+                [new Fat32PartitionWriter.StagedFile("BOOTX64.EFI", stagedBootEfi)],
+                [
+                    new Fat32PartitionWriter.StagedFile("BOOT.CFG", stagedBootCfg),
+                    new Fat32PartitionWriter.StagedFile("SUPERVISOR.EXE", stagedSup),
+                    new Fat32PartitionWriter.StagedFile("NVME.EXE", stagedNvme),
+                    new Fat32PartitionWriter.StagedFile("FS.EXE", stagedFs),
+                    new Fat32PartitionWriter.StagedFile("XHCI.EXE", stagedXhci),
+                    new Fat32PartitionWriter.StagedFile("NET.EXE", stagedNet),
+                    new Fat32PartitionWriter.StagedFile("CONSOLE.EXE", stagedConsole)
+                ]);
+
+            long totalBaseBytes =
+                new FileInfo(stagedBootEfi).Length +
+                new FileInfo(stagedSup).Length +
+                new FileInfo(stagedNvme).Length +
+                new FileInfo(stagedFs).Length +
+                new FileInfo(stagedXhci).Length +
+                new FileInfo(stagedNet).Length +
+                new FileInfo(stagedConsole).Length +
+                new FileInfo(stagedBootCfg).Length;
+            Console.WriteLine($"[MKIMAGE] Built Shippable Base OS {baseEspImg} (payload={totalBaseBytes} bytes)");
+        }
+
+        /// <summary>Stages optional desktop and foreign-compatibility packages under artifacts/packages/.</summary>
+        /// <param name="artifactsDir">Root artifacts output directory.</param>
+        /// <param name="gpuDrvExe">Compiled GPUDRV.EXE path.</param>
+        /// <param name="compExe">Compiled COMP.EXE path.</param>
+        /// <param name="shellExe">Compiled SHELL.EXE path.</param>
+        /// <param name="picoHostExe">Compiled PICOHOST.EXE path.</param>
+        private static void StageOptionalPackages(
+            string artifactsDir,
+            string gpuDrvExe,
+            string compExe,
+            string shellExe,
+            string picoHostExe)
+        {
+            string desktopDir = Path.Combine(artifactsDir, "packages", "desktop");
+            string picoDir = Path.Combine(artifactsDir, "packages", "picohost");
+            Directory.CreateDirectory(desktopDir);
+            Directory.CreateDirectory(picoDir);
+
+            File.Copy(gpuDrvExe, Path.Combine(desktopDir, "GPUDRV.EXE"), overwrite: true);
+            File.Copy(compExe, Path.Combine(desktopDir, "COMP.EXE"), overwrite: true);
+            File.Copy(shellExe, Path.Combine(desktopDir, "SHELL.EXE"), overwrite: true);
+            File.Copy(picoHostExe, Path.Combine(picoDir, "PICOHOST.EXE"), overwrite: true);
         }
 
         /// <summary>Executes an external toolchain command and throws on non-zero exit status.</summary>
