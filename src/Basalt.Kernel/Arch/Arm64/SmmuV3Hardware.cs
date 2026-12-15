@@ -235,6 +235,22 @@ namespace Basalt.Kernel.Arch.Arm64
             }
 
             PciConfig.DiscoverEndpoints(255);
+            for (uint d = 1u; d <= IommuDomainStore.DeviceCount; d++)
+            {
+                DeviceDescriptor* dev = IommuDomainStore.GetDevicePtr(d);
+                if (dev == null || dev->MsixCapOffset == 0 || dev->MsixTableCount == 0 || dev->MsixTableBir >= 6)
+                {
+                    continue;
+                }
+                ulong barBase = dev->BarBasePhys[dev->MsixTableBir];
+                if (barBase != 0UL)
+                {
+                    ulong tablePhys = barBase + dev->MsixTableOffset;
+                    ulong tableBytes = (ulong)dev->MsixTableCount * 16UL;
+                    MapMmioRange(tablePhys, tableBytes);
+                }
+            }
+            KernelPlatform.FlushTlbGlobal();
 
             if (GicV3.GitsBasePhys != 0UL)
             {
