@@ -311,7 +311,8 @@ namespace Basalt.Verify
             string[] builderFiles =
             [
                 Path.Combine(repoRoot, "tools", "Basalt.ImageBuilder", "ImageBuilderProgram.cs"),
-                Path.Combine(repoRoot, "tools", "Basalt.ImageBuilder", "SipImageCompiler.cs")
+                Path.Combine(repoRoot, "tools", "Basalt.ImageBuilder", "SipImageCompiler.cs"),
+                Path.Combine(repoRoot, "tools", "Basalt.ImageBuilder", "Arm64ImageCompiler.cs")
             ];
             foreach (string bf in builderFiles)
             {
@@ -529,16 +530,23 @@ namespace Basalt.Verify
                 }
             }
 
-            string stagedDir = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT");
-            if (Directory.Exists(stagedDir))
+            string[] stagedDirs =
+            [
+                Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT"),
+                Path.Combine(repoRoot, "artifacts", "efi-arm64", "EFI", "BASALT")
+            ];
+            foreach (string stagedDir in stagedDirs)
             {
-                foreach (string file in Directory.EnumerateFiles(stagedDir, "*", SearchOption.TopDirectoryOnly))
+                if (Directory.Exists(stagedDir))
                 {
-                    string leaf = Path.GetFileName(file);
-                    if (BannedNamingTokensRx.IsMatch(leaf))
+                    foreach (string file in Directory.EnumerateFiles(stagedDir, "*", SearchOption.TopDirectoryOnly))
                     {
-                        string rel = Path.GetRelativePath(repoRoot, file);
-                        errors.Add($"[VER-03] {rel}: prohibited milestone or jargon naming in staged binary");
+                        string leaf = Path.GetFileName(file);
+                        if (BannedNamingTokensRx.IsMatch(leaf))
+                        {
+                            string rel = Path.GetRelativePath(repoRoot, file);
+                            errors.Add($"[VER-03] {rel}: prohibited milestone or jargon naming in staged binary");
+                        }
                     }
                 }
             }
@@ -627,13 +635,11 @@ namespace Basalt.Verify
             CheckNoForbiddenProjectRefs(repoRoot, Path.Combine(userDir, "Base"), ["Packages", "Verify"], errors);
             CheckNoForbiddenProjectRefs(repoRoot, Path.Combine(userDir, "Packages"), ["Verify"], errors);
 
-            string baseStagedDir = Path.Combine(repoRoot, "artifacts", "efi-base", "EFI", "BASALT");
-            if (!Directory.Exists(baseStagedDir))
-            {
-                errors.Add("[TIER-01] Missing Shippable Base OS directory artifacts/efi-base/EFI/BASALT");
-                return;
-            }
-
+            string[] baseStagedDirs =
+            [
+                Path.Combine(repoRoot, "artifacts", "efi-base", "EFI", "BASALT"),
+                Path.Combine(repoRoot, "artifacts", "efi-arm64-base", "EFI", "BASALT")
+            ];
             string[] expectedBaseFiles =
             [
                 "AHCI.EXE",
@@ -645,16 +651,26 @@ namespace Basalt.Verify
                 "SUPERVISOR.EXE",
                 "XHCI.EXE"
             ];
-            string[] actualBaseFiles = Directory.EnumerateFiles(baseStagedDir, "*", SearchOption.TopDirectoryOnly)
-                .Select(Path.GetFileName)
-                .Where(n => !string.IsNullOrEmpty(n))
-                .Select(n => n!)
-                .OrderBy(n => n, StringComparer.Ordinal)
-                .ToArray();
-
-            if (!actualBaseFiles.SequenceEqual(expectedBaseFiles, StringComparer.Ordinal))
+            foreach (string baseStagedDir in baseStagedDirs)
             {
-                errors.Add($"[TIER-01] artifacts/efi-base/EFI/BASALT must contain strictly [{string.Join(", ", expectedBaseFiles)}], found [{string.Join(", ", actualBaseFiles)}]");
+                string relDir = Path.GetRelativePath(repoRoot, baseStagedDir);
+                if (!Directory.Exists(baseStagedDir))
+                {
+                    errors.Add($"[TIER-01] Missing Shippable Base OS directory {relDir}");
+                    continue;
+                }
+
+                string[] actualBaseFiles = Directory.EnumerateFiles(baseStagedDir, "*", SearchOption.TopDirectoryOnly)
+                    .Select(Path.GetFileName)
+                    .Where(n => !string.IsNullOrEmpty(n))
+                    .Select(n => n!)
+                    .OrderBy(n => n, StringComparer.Ordinal)
+                    .ToArray();
+
+                if (!actualBaseFiles.SequenceEqual(expectedBaseFiles, StringComparer.Ordinal))
+                {
+                    errors.Add($"[TIER-01] {relDir} must contain strictly [{string.Join(", ", expectedBaseFiles)}], found [{string.Join(", ", actualBaseFiles)}]");
+                }
             }
         }
 

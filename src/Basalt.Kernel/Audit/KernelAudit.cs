@@ -1,5 +1,5 @@
 using System.Runtime.InteropServices;
-using Basalt.Kernel.Arch.X86_64;
+using Basalt.Kernel.Arch;
 using Basalt.Kernel.Capabilities;
 using Basalt.Kernel.Io;
 using Basalt.Kernel.Ipc;
@@ -182,11 +182,7 @@ namespace Basalt.Kernel.Audit
             for (int i = 0; i < limit; i++)
             {
                 ulong entry = table[i];
-                if ((entry & PageTables.PtePresent) == 0)
-                {
-                    continue;
-                }
-                if ((level == 3 || level == 2) && (entry & PageTables.PtePs) != 0)
+                if (!PageTables.IsIntermediateTableEntry(entry, level))
                 {
                     continue;
                 }

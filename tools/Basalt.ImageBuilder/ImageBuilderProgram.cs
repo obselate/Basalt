@@ -9,7 +9,7 @@ namespace Basalt.ImageBuilder
     internal static class ImageBuilderProgram
     {
         /// <summary>Entry point parsing image-builder arguments and executing build or ESP repacking.</summary>
-        /// <param name="args">Command-line arguments supporting --boot-cfg, --repack-cfg-only, --no-incremental, and --out-efi.</param>
+        /// <param name="args">Command-line arguments supporting --boot-cfg, --repack-cfg-only, --no-incremental, --out-efi, --out-arm64-efi, --arch, and --base-only.</param>
         /// <returns>Zero on success, or 1 on failure.</returns>
         internal static int Main(string[] args)
         {
@@ -21,6 +21,17 @@ namespace Basalt.ImageBuilder
 
             string repoRoot = Directory.GetCurrentDirectory();
             string artifactsDir = Path.Combine(repoRoot, "artifacts");
+
+            if (options.TargetArch == "arm64")
+            {
+                string ilcPath = options.RepackCfgOnly ? string.Empty : ResolveIlcPath(repoRoot);
+                if (!options.RepackCfgOnly && string.IsNullOrEmpty(ilcPath))
+                {
+                    return 1;
+                }
+                return Arm64ImageCompiler.Execute(repoRoot, artifactsDir, ilcPath, options, buildManagedSips: true, RunProcess) ? 0 : 1;
+            }
+
             string objDir = Path.Combine(artifactsDir, "obj");
             string efiBootDir = Path.Combine(artifactsDir, "efi", "EFI", "BOOT");
             string efiBasaltDir = Path.Combine(artifactsDir, "efi", "EFI", "BASALT");
@@ -211,8 +222,42 @@ namespace Basalt.ImageBuilder
             {
                 StageAndPackBaseOs(artifactsDir, bootEfi, supervisorExe, nvmeExe, ahciExe, fsExe, xhciExe, netExe, consoleExe);
                 StageOptionalPackages(artifactsDir, gpuDrvExe, compExe, shellExe, picoHostExe);
+                if (options.TargetArch == "all")
+                {
+                    string arm64IlcPath = ResolveIlcPath(repoRoot);
+                    if (string.IsNullOrEmpty(arm64IlcPath))
+                    {
+                        return 1;
+                    }
+                    if (!Arm64ImageCompiler.Execute(repoRoot, artifactsDir, arm64IlcPath, options, buildManagedSips: false, RunProcess))
+                    {
+                        return 1;
+                    }
+                }
             }
             return 0;
+        }
+
+        /// <summary>Resolves the pinned ilc 11.0.0 tool path, restoring build/Basalt.Toolchain.csproj if needed.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <returns>Full path to ilc, or empty string when missing after restore.</returns>
+        private static string ResolveIlcPath(string repoRoot)
+        {
+            string nugetRoot = Environment.GetEnvironmentVariable("NUGET_PACKAGES")
+                ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages");
+            string ilcPath = Path.Combine(nugetRoot, "runtime.linux-x64.microsoft.dotnet.ilcompiler", "11.0.0", "tools", "ilc");
+
+            if (!File.Exists(ilcPath))
+            {
+                RunProcess("dotnet", ["restore", Path.Combine(repoRoot, "build", "Basalt.Toolchain.csproj"), "-nologo"], repoRoot);
+            }
+
+            if (!File.Exists(ilcPath))
+            {
+                Console.Error.WriteLine($"Missing ILCompiler at {ilcPath}");
+                return string.Empty;
+            }
+            return ilcPath;
         }
 
         /// <summary>Builds Basalt.Kernel, Ring-3 G# SIPs, and unmodified ELF64/PE32+ guest binaries deterministically.</summary>
@@ -297,18 +342,9 @@ namespace Basalt.ImageBuilder
             string appDx12Exe,
             bool noIncremental)
         {
-            string nugetRoot = Environment.GetEnvironmentVariable("NUGET_PACKAGES")
-                ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages");
-            string ilcPath = Path.Combine(nugetRoot, "runtime.linux-x64.microsoft.dotnet.ilcompiler", "11.0.0", "tools", "ilc");
-
-            if (!File.Exists(ilcPath))
+            string ilcPath = ResolveIlcPath(repoRoot);
+            if (string.IsNullOrEmpty(ilcPath))
             {
-                RunProcess("dotnet", ["restore", Path.Combine(repoRoot, "build", "Basalt.Toolchain.csproj"), "-nologo"], repoRoot);
-            }
-
-            if (!File.Exists(ilcPath))
-            {
-                Console.Error.WriteLine($"Missing ILCompiler at {ilcPath}");
                 return false;
             }
 

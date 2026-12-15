@@ -13,7 +13,10 @@ namespace Basalt.Kernel.Io
         IntelVtd = 1,
 
         /// <summary>AMD-Vi I/O Virtualization hardware.</summary>
-        AmdVi = 2
+        AmdVi = 2,
+
+        /// <summary>ARM System Memory Management Unit v3 hardware.</summary>
+        ArmSmmuV3 = 3
     }
 
     /// <summary>Stores hardware PCIe BAR geometry, MSI-X capability metadata, ownership, and SLPT root for one device capability.</summary>

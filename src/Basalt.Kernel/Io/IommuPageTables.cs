@@ -1,5 +1,5 @@
 using System.Runtime.CompilerServices;
-using Basalt.Kernel.Arch.X86_64;
+using Basalt.Kernel.Arch;
 using Basalt.Kernel.Capabilities;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
@@ -292,7 +292,9 @@ namespace Basalt.Kernel.Io
                 int idx = (int)((phys >> shift) & 0x1FFUL);
                 ulong* table = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
                 ulong entry = table[idx];
-                bool present = backendKind == IommuBackendKind.AmdVi ? ((entry & 1UL) != 0UL) : ((entry & 3UL) != 0UL);
+                bool present = backendKind == IommuBackendKind.AmdVi
+                    ? ((entry & 1UL) != 0UL)
+                    : (backendKind == IommuBackendKind.ArmSmmuV3 ? ((entry & 3UL) == 3UL) : ((entry & 3UL) != 0UL));
                 if (!present)
                 {
                     if (PermanentHwFrameCount >= MaxPermanentHwFrames)
@@ -323,7 +325,9 @@ namespace Basalt.Kernel.Io
             ulong* leafTable = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
             ulong leafBits = backendKind == IommuBackendKind.AmdVi
                 ? (1UL | (1UL << 61) | (1UL << 62))
-                : 0x3UL;
+                : (backendKind == IommuBackendKind.ArmSmmuV3
+                    ? (0x3UL | (1UL << 2) | (1UL << 6) | (1UL << 10) | (1UL << 11) | (3UL << 53))
+                    : 0x3UL);
             leafTable[leafIdx] = (phys & PageTables.AddrMask) | leafBits;
             KernelPlatform.FlushCacheLineIfNeeded((ulong)(leafTable + leafIdx), coherent);
             return true;
@@ -386,7 +390,7 @@ namespace Basalt.Kernel.Io
                 for (ulong p = 0; p < pageCount; p++)
                 {
                     ulong phys = startPage + (p << 12);
-                    if (!MapSlpt4K(slptRootPhys, phys, phys, DmaRights.ReadWrite))
+                    if (!MapSlpt4K(slptRootPhys, phys, phys, DmaRights.ReadWrite, slptFrameCount: null, isDeviceMmio: BackendKind == IommuBackendKind.ArmSmmuV3))
                     {
                         return false;
                     }
@@ -451,14 +455,15 @@ namespace Basalt.Kernel.Io
             }
         }
 
-        /// <summary>Maps one 4 KiB physical page at <paramref name="iova"/> inside a VT-d or AMD-Vi Second-Level Page Table.</summary>
+        /// <summary>Maps one 4 KiB physical page at <paramref name="iova"/> inside a VT-d, AMD-Vi, or ARM SMMUv3 translation table.</summary>
         /// <param name="rootPhys">Physical address of the SLPT root table.</param>
         /// <param name="iova">4 KiB-aligned I/O virtual address.</param>
         /// <param name="framePhys">4 KiB-aligned physical backing frame address.</param>
         /// <param name="rights">Requested DMA read/write permissions.</param>
         /// <param name="slptFrameCount">Optional per-device counter incremented when allocating intermediate SLPT frames.</param>
+        /// <param name="isDeviceMmio">True when mapping a device doorbell page such as GITS_TRANSLATER with Device-nGnRnE attributes.</param>
         /// <returns>True when the leaf entry was written successfully.</returns>
-        internal static bool MapSlpt4K(ulong rootPhys, ulong iova, ulong framePhys, DmaRights rights, uint* slptFrameCount = null)
+        internal static bool MapSlpt4K(ulong rootPhys, ulong iova, ulong framePhys, DmaRights rights, uint* slptFrameCount = null, bool isDeviceMmio = false)
         {
             ulong curTablePhys = rootPhys;
             for (int level = SlptLevels; level > 1; level--)
@@ -490,7 +495,7 @@ namespace Basalt.Kernel.Io
 
             int leafIdx = (int)((iova >> 12) & 0x1FFUL);
             ulong* leafTable = (ulong*)KernelPlatform.PhysToVirt(curTablePhys);
-            leafTable[leafIdx] = FormatSlptLeafEntry(framePhys, rights);
+            leafTable[leafIdx] = FormatSlptLeafEntry(framePhys, rights, isDeviceMmio);
             KernelPlatform.FlushCacheLineIfNeeded((ulong)(leafTable + leafIdx), IsPageWalkCoherent);
             return true;
         }
@@ -720,15 +725,23 @@ namespace Basalt.Kernel.Io
             return count;
         }
 
-        /// <summary>Checks whether a 64-bit VT-d or AMD-Vi SLPT entry is present.</summary>
+        /// <summary>Checks whether a 64-bit VT-d, AMD-Vi, or ARM SMMUv3 SLPT entry is present.</summary>
         /// <param name="entry">Raw 64-bit SLPT entry.</param>
         /// <returns>True when present according to the active <see cref="BackendKind"/>.</returns>
         private static bool IsSlptEntryPresent(ulong entry)
         {
-            return BackendKind == IommuBackendKind.AmdVi ? ((entry & 1UL) != 0) : ((entry & 3UL) != 0);
+            if (BackendKind == IommuBackendKind.AmdVi)
+            {
+                return (entry & 1UL) != 0UL;
+            }
+            if (BackendKind == IommuBackendKind.ArmSmmuV3)
+            {
+                return (entry & 3UL) == 3UL;
+            }
+            return (entry & 3UL) != 0UL;
         }
 
-        /// <summary>Formats a non-leaf SLPT directory entry for Intel VT-d or AMD-Vi with zero illegal reserved bits.</summary>
+        /// <summary>Formats a non-leaf SLPT directory entry for Intel VT-d, AMD-Vi, or ARM SMMUv3 with zero illegal reserved bits.</summary>
         /// <param name="childPhys">4 KiB-aligned physical address of the child SLPT table.</param>
         /// <param name="nextLevel">Child level number (4, 3, 2, or 1) used by AMD-Vi NextLevel bits [11:9].</param>
         /// <returns>Encoded 64-bit SLPT directory entry.</returns>
@@ -742,11 +755,12 @@ namespace Basalt.Kernel.Io
             return addr | 0x3UL;
         }
 
-        /// <summary>Formats a 4 KiB leaf SLPT entry for Intel VT-d (R=bit0, W=bit1) or AMD-Vi (PR=bit0, IR=bit61, IW=bit62).</summary>
+        /// <summary>Formats a 4 KiB leaf SLPT entry for Intel VT-d, AMD-Vi, or ARM SMMUv3 VMSAv8-64 translation.</summary>
         /// <param name="framePhys">4 KiB-aligned physical backing frame address.</param>
         /// <param name="rights">Requested hardware DMA read/write permissions.</param>
+        /// <param name="isDeviceMmio">True when encoding Device-nGnRnE attributes for an ARM SMMUv3 MSI-X doorbell page.</param>
         /// <returns>Encoded 64-bit SLPT leaf entry.</returns>
-        private static ulong FormatSlptLeafEntry(ulong framePhys, DmaRights rights)
+        private static ulong FormatSlptLeafEntry(ulong framePhys, DmaRights rights, bool isDeviceMmio)
         {
             ulong addr = framePhys & PageTables.AddrMask;
             if (BackendKind == IommuBackendKind.AmdVi)
@@ -755,6 +769,12 @@ namespace Basalt.Kernel.Io
                 if ((rights & DmaRights.Read) != 0) bits |= 1UL << 61;
                 if ((rights & DmaRights.Write) != 0) bits |= 1UL << 62;
                 return addr | bits;
+            }
+            if (BackendKind == IommuBackendKind.ArmSmmuV3)
+            {
+                ulong attr = isDeviceMmio ? (1UL << 2) : (3UL << 8);
+                ulong ap = (rights & DmaRights.Write) != 0 ? (1UL << 6) : (3UL << 6);
+                return addr | 0x3UL | attr | ap | (1UL << 10) | (1UL << 11) | (3UL << 53);
             }
 
             ulong vtdBits = 0UL;

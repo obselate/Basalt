@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Io;
+using Basalt.Kernel.Platform;
 using Basalt.Kernel.Sched;
 using Basalt.Kernel.Tasks;
 

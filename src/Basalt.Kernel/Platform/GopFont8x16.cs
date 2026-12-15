@@ -1,4 +1,4 @@
-namespace Basalt.Kernel.Arch.X86_64
+namespace Basalt.Kernel.Platform
 {
     /// <summary>Provides stateless 8x16 monochrome ASCII glyph bitmaps for bare-metal UEFI GOP status overlays with zero heap or static constructor overhead.</summary>
     internal static class GopFont8x16

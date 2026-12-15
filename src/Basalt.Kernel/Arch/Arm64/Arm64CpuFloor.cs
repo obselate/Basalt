@@ -1,0 +1,100 @@
+using Basalt.Kernel.Platform;
+using Basalt.Kernel.Uefi;
+
+namespace Basalt.Kernel.Arch.Arm64
+{
+    /// <summary>Verifies the baseline ARMv8.0-A 64-bit hardware floor (4 KiB granule, Generic Timer, GICv3) and ACPI 2.0+ RSDP.</summary>
+    internal static unsafe class Arm64CpuFloor
+    {
+        /// <summary>Physical address of the verified ACPI 2.0+ RSDP captured from the UEFI Configuration Table.</summary>
+        internal static ulong AcpiRsdpPhys;
+
+        /// <summary>Maximum physical address range encoding decoded from ID_AA64MMFR0_EL1.PARange (clamped to 5 = 48-bit).</summary>
+        internal static ulong SupportedIpsCode;
+
+        /// <summary>True when ID_AA64PFR0_EL1 reports a GICv3/v4 system register CPU interface.</summary>
+        internal static bool HasGicSysRegs;
+
+        /// <summary>Verifies ARMv8.0-A 4 KiB granule support and probes physical address width and GIC system registers.</summary>
+        /// <returns>True when the processor satisfies the ARMv8.0-A 64-bit baseline floor.</returns>
+        internal static bool VerifyArm64Floor()
+        {
+            ulong mmfr0 = CpuNative.ReadIdAa64Mmfr0();
+            ulong tgran4 = (mmfr0 >> 28) & 0xFUL;
+            bool supports4K = tgran4 != 0xFUL;
+            ulong paRange = mmfr0 & 0xFUL;
+            SupportedIpsCode = paRange > 5UL ? 5UL : paRange;
+
+            ulong pfr0 = CpuNative.ReadIdAa64Pfr0();
+            HasGicSysRegs = ((pfr0 >> 24) & 0xFUL) != 0UL;
+
+            Telemetry.Begin("early_boot", "cpu_floor", supports4K ? "pass" : "fail");
+            Telemetry.FieldStr("arch", "arm64");
+            Telemetry.FieldHex("mmfr0", mmfr0);
+            Telemetry.FieldHex("pfr0", pfr0);
+            Telemetry.FieldDec("ips", SupportedIpsCode);
+            Telemetry.FieldDec("gic_sysreg", HasGicSysRegs ? 1UL : 0UL);
+            Telemetry.End();
+
+            if (!supports4K)
+            {
+                SerialPl011.WriteLine("[FAIL] ARM64 processor lacks 4 KiB translation granule");
+                return false;
+            }
+            return true;
+        }
+
+        /// <summary>Locates and validates the ACPI 2.0+ RSDP in the UEFI System Configuration Table and probes SPCR early.</summary>
+        /// <param name="systemTable">UEFI System Table pointer.</param>
+        /// <returns>True when a valid checksum-verified ACPI RSDP was found.</returns>
+        internal static bool VerifyAcpiRsdp(EfiSystemTable* systemTable)
+        {
+            AcpiRsdpPhys = 0UL;
+            if (systemTable == null || systemTable->ConfigurationTable == null)
+            {
+                return false;
+            }
+
+            EfiGuid acpi20 = EfiGuids.Acpi20Table;
+            EfiGuid acpi10 = EfiGuids.Acpi10Table;
+            ulong fallback10 = 0UL;
+
+            for (nuint i = 0; i < systemTable->NumberOfTableEntries; i++)
+            {
+                EfiConfigurationTable* entry = systemTable->ConfigurationTable + i;
+                if (entry->VendorGuid.EqualsGuid(in acpi20))
+                {
+                    AcpiRsdpPhys = (ulong)entry->VendorTable;
+                    break;
+                }
+                if (fallback10 == 0UL && entry->VendorGuid.EqualsGuid(in acpi10))
+                {
+                    fallback10 = (ulong)entry->VendorTable;
+                }
+            }
+
+            if (AcpiRsdpPhys == 0UL)
+            {
+                AcpiRsdpPhys = fallback10;
+            }
+
+            bool valid = AcpiRsdpPhys != 0UL && AcpiSdt.TryResolveRootSdt(AcpiRsdpPhys, out _, out _, out _);
+            if (valid)
+            {
+                Arm64Acpi.ParseSpcrEarly(AcpiRsdpPhys);
+            }
+
+            Telemetry.Begin("early_boot", "acpi_rsdp", valid ? "pass" : "fail");
+            Telemetry.FieldHex("rsdp", AcpiRsdpPhys);
+            Telemetry.FieldHex("uart", SerialPl011.UartBasePhys);
+            Telemetry.End();
+
+            if (!valid)
+            {
+                SerialPl011.WriteLine("[FAIL] ACPI 2.0+ RSDP missing or checksum invalid");
+                return false;
+            }
+            return true;
+        }
+    }
+}

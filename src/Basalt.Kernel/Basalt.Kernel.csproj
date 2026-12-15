@@ -16,7 +16,18 @@
     <Optimize>true</Optimize>
     <DebugType>none</DebugType>
     <RuntimeMetadataVersion>v4.0.30319</RuntimeMetadataVersion>
+    <BasaltTargetArch Condition="'$(BasaltTargetArch)' == ''">x64</BasaltTargetArch>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(BasaltTargetArch)' == 'arm64'">
+    <IntermediateOutputPath>obj\arm64\$(Configuration)\$(TargetFramework)\</IntermediateOutputPath>
+    <OutputPath>bin\arm64\$(Configuration)\</OutputPath>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(BasaltTargetArch)' == 'x64'">
+    <Compile Remove="Arch\Arm64\**\*.cs" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(BasaltTargetArch)' == 'arm64'">
+    <Compile Remove="Arch\x86_64\**\*.cs" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Basalt.ZeroCore\Basalt.ZeroCore.csproj" />
   </ItemGroup>

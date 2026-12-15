@@ -1,6 +1,7 @@
 using System;
 using System.Threading;
 using System.Threading.Tasks;
+using Basalt.Kernel.Arch;
 using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Audit;
 using Basalt.Kernel.Capabilities;

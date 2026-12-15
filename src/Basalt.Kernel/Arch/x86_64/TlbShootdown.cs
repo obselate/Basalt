@@ -1,4 +1,6 @@
-namespace Basalt.Kernel.Arch.X86_64
+using Basalt.Kernel.Arch.X86_64;
+
+namespace Basalt.Kernel.Arch
 {
     /// <summary>Implements deadlock-free synchronous cross-core IPI TLB shootdowns satisfying MEM-05 across up to 1,024 CPUs.</summary>
     internal static unsafe class TlbShootdown

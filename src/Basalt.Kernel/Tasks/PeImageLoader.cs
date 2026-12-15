@@ -1,4 +1,4 @@
-using Basalt.Kernel.Arch.X86_64;
+using Basalt.Kernel.Arch;
 using Basalt.Kernel.Capabilities;
 using Basalt.Kernel.Memory;
 

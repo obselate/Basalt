@@ -1,40 +1,37 @@
-using Basalt.Kernel.Arch.X86_64;
+using Basalt.Kernel.Arch;
 using Basalt.Kernel.Audit;
 using Basalt.Kernel.Sync;
 
 namespace Basalt.Kernel
 {
-    /// <summary>Emits atomic machine-parseable key-value telemetry records over COM1 serial output.</summary>
+    /// <summary>Emits atomic machine-parseable key-value telemetry records over the active architecture serial UART.</summary>
     internal static unsafe class Telemetry
     {
         /// <summary>Lock token held between <see cref="Begin"/> and <see cref="End"/> for atomic line output.</summary>
         private static SpinLockToken _activeToken;
 
-        /// <summary>True while <see cref="SerialCom1.SerialLock"/> is held for the current telemetry line.</summary>
+        /// <summary>True while the serial telemetry spinlock is held for the current telemetry line.</summary>
         private static bool _activeLocked;
 
-        /// <summary>Acquires <see cref="SerialCom1.SerialLock"/> and starts a structured telemetry line.</summary>
-        /// <param name="stage">Logical stage identifier such as boot, stage1, or stage2.</param>
+        /// <summary>Acquires the serial telemetry spinlock and starts a structured telemetry line.</summary>
+        /// <param name="stage">Logical stage identifier such as boot, early_boot, or memory_caps.</param>
         /// <param name="gate">Specific verification gate or checkpoint name.</param>
         /// <param name="status">Outcome tag, normally pass or fail.</param>
         internal static void Begin(string stage, string gate, string status)
         {
-            if (!SerialCom1.IsPresent)
+            if (!ArchHal.SerialIsPresent)
             {
                 _activeLocked = false;
                 return;
             }
-            fixed (TicketSpinLock* lk = &SerialCom1.SerialLock)
-            {
-                _activeToken = IrqSpinLock.Acquire(lk, LockRank.SerialTelemetry);
-            }
+            _activeToken = IrqSpinLock.Acquire(ArchHal.GetSerialLock(), LockRank.SerialTelemetry);
             _activeLocked = true;
-            SerialCom1.WriteUnlocked("@EVENT stage=");
-            SerialCom1.WriteUnlocked(stage);
-            SerialCom1.WriteUnlocked(" gate=");
-            SerialCom1.WriteUnlocked(gate);
-            SerialCom1.WriteUnlocked(" status=");
-            SerialCom1.WriteUnlocked(status);
+            ArchHal.SerialWriteUnlocked("@EVENT stage=");
+            ArchHal.SerialWriteUnlocked(stage);
+            ArchHal.SerialWriteUnlocked(" gate=");
+            ArchHal.SerialWriteUnlocked(gate);
+            ArchHal.SerialWriteUnlocked(" status=");
+            ArchHal.SerialWriteUnlocked(status);
         }
 
         /// <summary>Appends a decimal key-value field to the currently locked telemetry line.</summary>
@@ -46,10 +43,10 @@ namespace Basalt.Kernel
             {
                 return;
             }
-            SerialCom1.WriteUnlocked(" ");
-            SerialCom1.WriteUnlocked(key);
-            SerialCom1.WriteUnlocked("=");
-            SerialCom1.WriteDecUnlocked(value);
+            ArchHal.SerialWriteUnlocked(" ");
+            ArchHal.SerialWriteUnlocked(key);
+            ArchHal.SerialWriteUnlocked("=");
+            ArchHal.SerialWriteDecUnlocked(value);
         }
 
         /// <summary>Appends a hexadecimal key-value field to the currently locked telemetry line.</summary>
@@ -61,10 +58,10 @@ namespace Basalt.Kernel
             {
                 return;
             }
-            SerialCom1.WriteUnlocked(" ");
-            SerialCom1.WriteUnlocked(key);
-            SerialCom1.WriteUnlocked("=");
-            SerialCom1.WriteHexUnlocked(value);
+            ArchHal.SerialWriteUnlocked(" ");
+            ArchHal.SerialWriteUnlocked(key);
+            ArchHal.SerialWriteUnlocked("=");
+            ArchHal.SerialWriteHexUnlocked(value);
         }
 
         /// <summary>Appends a string key-value field to the currently locked telemetry line.</summary>
@@ -76,26 +73,23 @@ namespace Basalt.Kernel
             {
                 return;
             }
-            SerialCom1.WriteUnlocked(" ");
-            SerialCom1.WriteUnlocked(key);
-            SerialCom1.WriteUnlocked("=");
-            SerialCom1.WriteUnlocked(value);
+            ArchHal.SerialWriteUnlocked(" ");
+            ArchHal.SerialWriteUnlocked(key);
+            ArchHal.SerialWriteUnlocked("=");
+            ArchHal.SerialWriteUnlocked(value);
         }
 
-        /// <summary>Terminates the telemetry line with CRLF and releases <see cref="SerialCom1.SerialLock"/>.</summary>
+        /// <summary>Terminates the telemetry line with CRLF and releases the serial telemetry spinlock.</summary>
         internal static void End()
         {
             if (!_activeLocked)
             {
                 return;
             }
-            SerialCom1.WriteByteUnlocked((byte)'\r');
-            SerialCom1.WriteByteUnlocked((byte)'\n');
+            ArchHal.SerialWriteByteUnlocked((byte)'\r');
+            ArchHal.SerialWriteByteUnlocked((byte)'\n');
             _activeLocked = false;
-            fixed (TicketSpinLock* lk = &SerialCom1.SerialLock)
-            {
-                IrqSpinLock.Release(lk, _activeToken);
-            }
+            IrqSpinLock.Release(ArchHal.GetSerialLock(), _activeToken);
         }
 
         /// <summary>Emits a complete structured event for a double-entry kernel audit report.</summary>

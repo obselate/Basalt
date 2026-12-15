@@ -1,6 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using Basalt.Kernel.Arch.X86_64;
+using Basalt.Kernel.Arch;
 using Basalt.Kernel.Capabilities;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
@@ -211,7 +211,7 @@ namespace Basalt.Kernel.Tasks
                 return KernelStatus.InvalidArgument;
             }
             if (!PageTables.TryLookupUserPte(taskPml4Phys, trapFrameVaddr, out ulong leafPte) ||
-                (leafPte & (PageTables.PteWrite | PageTables.PteNx)) != (PageTables.PteWrite | PageTables.PteNx))
+                !PageTables.IsLeafUserWritableData(leafPte))
             {
                 return KernelStatus.InvalidArgument;
             }
@@ -264,7 +264,7 @@ namespace Basalt.Kernel.Tasks
 
             ulong configuredRsp = tf->HandlerRsp;
             ulong candidateRsp = configuredRsp != 0UL ? configuredRsp : frame->UserRsp;
-            ulong alignMask = configuredRsp != 0UL ? 0xFUL : 7UL;
+            ulong alignMask = PageTables.PicoStackAlignMask(configuredRsp);
             if ((candidateRsp & alignMask) != 0UL ||
                 candidateRsp < PageTables.UserVirtMin + 64UL ||
                 candidateRsp >= VmoStore.SystemUserMapMax)
@@ -398,7 +398,7 @@ namespace Basalt.Kernel.Tasks
                     trapFrameVaddr > VmoStore.UserMapMax - frameSize ||
                     ((trapFrameVaddr & (PageTables.Page4K - 1UL)) + frameSize) > PageTables.Page4K ||
                     !PageTables.TryLookupUserPte(taskPml4Phys, trapFrameVaddr, out ulong leafPte) ||
-                    (leafPte & (PageTables.PteWrite | PageTables.PteNx)) != (PageTables.PteWrite | PageTables.PteNx))
+                    !PageTables.IsLeafUserWritableData(leafPte))
                 {
                     cachedEpoch = 0UL;
                     frame->ReturnStatus = (long)KernelStatus.Revoked;
@@ -417,7 +417,7 @@ namespace Basalt.Kernel.Tasks
 
             ulong configuredRsp = tf->HandlerRsp;
             ulong candidateRsp = configuredRsp != 0UL ? configuredRsp : frame->UserRsp;
-            ulong alignMask = configuredRsp != 0UL ? 0xFUL : 7UL;
+            ulong alignMask = PageTables.PicoStackAlignMask(configuredRsp);
             if ((candidateRsp & alignMask) != 0UL ||
                 candidateRsp < PageTables.UserVirtMin + 64UL ||
                 candidateRsp >= VmoStore.SystemUserMapMax)

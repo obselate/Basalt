@@ -1,7 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch;
-using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Capabilities;
 using Basalt.Kernel.Io;
 using Basalt.Kernel.Ipc;
@@ -176,8 +175,8 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Fixed Ring-3 virtual address of the sealed capability syscall trampoline page.</summary>
         internal const ulong TrampolineVirtAddr = 0x0000_7FFF_FFFF_0000UL;
 
-        /// <summary>Exact return RIP immediately after the 2-byte SYSCALL opcode in the sealed trampoline.</summary>
-        internal const ulong TrampolineReturnRip = 0x0000_7FFF_FFFF_0002UL;
+        /// <summary>Exact return instruction pointer immediately after the sealed trampoline system-call instruction.</summary>
+        internal static ulong TrampolineReturnRip => TrampolineVirtAddr + ArchHal.TrampolineSyscallInstructionBytes;
 
         /// <summary>Teardown flag bit indicating two-phase teardown is currently executing for <see cref="TaskControlBlock.TeardownGeneration"/>.</summary>
         internal const uint FlagTeardownInProgress = 1u;
@@ -1210,8 +1209,7 @@ namespace Basalt.Kernel.Tasks
             {
                 return;
             }
-            th->Context.Rax = (ulong)(long)status;
-            th->Context.Rdx = (long)status < 0L ? 0UL : signaledIndex;
+            ArchHal.SetThreadWakeupResult(&th->Context, status, signaledIndex);
             th->State = ThreadState.Ready;
             Scheduler.SubmitThread(th, targetCpuId);
         }
@@ -1644,11 +1642,18 @@ namespace Basalt.Kernel.Tasks
             {
                 if (faultEpId != 0 && localFault.FaultingTask != 0)
                 {
+                    FrozenRegisterState snapRegs = default;
+                    FrozenRegisterState* snapPtr = null;
+                    if (freeze && faultFrame != null)
+                    {
+                        ArchHal.PopulateFrozenSnapshotRegisters(faultFrame, &snapRegs);
+                        snapPtr = &snapRegs;
+                    }
                     if (!ChannelStore.PostFaultRecord(
                         faultEpId,
                         faultEpGen,
                         in localFault,
-                        freeze ? faultFrame : null,
+                        snapPtr,
                         faultingThreadId,
                         frozenThreadCount,
                         CpuNative.Rdtsc()))

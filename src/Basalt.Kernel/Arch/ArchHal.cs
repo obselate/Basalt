@@ -1,13 +1,26 @@
 using System.Runtime.CompilerServices;
+using Basalt.Kernel.Capabilities;
+using Basalt.Kernel.Ipc;
+using Basalt.Kernel.Sync;
+using Basalt.Kernel.Tasks;
 using Basalt.Kernel.Uefi;
 
 namespace Basalt.Kernel.Arch
 {
-    /// <summary>Provides the architecture-neutral Ring-0 Hardware Abstraction Layer contract isolating machine-specific boot, clock, console, and SMP operations.</summary>
+    /// <summary>Provides the architecture-neutral Ring-0 Hardware Abstraction Layer contract isolating machine-specific boot, clock, console, SMP, IOMMU, and context operations.</summary>
     internal static unsafe class ArchHal
     {
         /// <summary>Gets the expected PE32+ COFF machine identifier for Ring-3 executables on this architecture.</summary>
         internal static ushort ExpectedPeMachine => ArchHalBackend.ExpectedPeMachine;
+
+        /// <summary>Gets the byte length of the Ring-3 trampoline system-call instruction (2 for x86_64 SYSCALL, 4 for ARM64 SVC).</summary>
+        internal static ulong TrampolineSyscallInstructionBytes => ArchHalBackend.TrampolineSyscallInstructionBytes;
+
+        /// <summary>Gets the count of DIR64 PE32+ relocations applied during higher-half boot initialization.</summary>
+        internal static ulong AppliedBootRelocationCount => ArchHalBackend.AppliedBootRelocationCount;
+
+        /// <summary>Gets the count of logical processors discovered in firmware ACPI tables.</summary>
+        internal static uint DiscoveredCpuCount => ArchHalBackend.DiscoveredCpuCount;
 
         /// <summary>Gets the count of online logical processors initialized by SMP bring-up.</summary>
         internal static uint OnlineCpuCount => ArchHalBackend.OnlineCpuCount;
@@ -21,8 +34,15 @@ namespace Basalt.Kernel.Arch
         /// <summary>Gets the cumulative count of hardware IOMMU translation or interrupt-remapping faults observed.</summary>
         internal static ulong TotalIommuHardwareFaults => ArchHalBackend.TotalIommuHardwareFaults;
 
+        /// <summary>Gets whether the early serial telemetry UART is present and initialized.</summary>
+        internal static bool SerialIsPresent => ArchHalBackend.SerialIsPresent;
+
         /// <summary>Initializes the early boot serial output port.</summary>
         internal static void InitializeEarlySerial() => ArchHalBackend.InitializeEarlySerial();
+
+        /// <summary>Returns a pointer to the shared serial telemetry ticket spinlock.</summary>
+        /// <returns>Pointer to the serial output <see cref="TicketSpinLock"/>.</returns>
+        internal static TicketSpinLock* GetSerialLock() => ArchHalBackend.GetSerialLock();
 
         /// <summary>Reads the monotonic hardware cycle counter.</summary>
         /// <returns>Current 64-bit monotonic cycle count.</returns>
@@ -42,6 +62,9 @@ namespace Basalt.Kernel.Arch
 
         /// <summary>Halts all other online logical processors prior to system reset or fatal halt.</summary>
         internal static void HaltOtherCpus() => ArchHalBackend.HaltOtherCpus();
+
+        /// <summary>Enables maskable interrupts on the current processor.</summary>
+        internal static void EnableIrqs() => ArchHalBackend.EnableIrqs();
 
         /// <summary>Enables maskable interrupts, halts until the next interrupt arrives, and clears interrupts on return.</summary>
         internal static void EnableIrqsAndHaltOnce() => ArchHalBackend.EnableIrqsAndHaltOnce();
@@ -82,6 +105,171 @@ namespace Basalt.Kernel.Arch
         /// <summary>Drains any asynchronous hardware IOMMU fault records queued from interrupt context.</summary>
         internal static void DrainPendingIommuFaults() => ArchHalBackend.DrainPendingIommuFaults();
 
+        /// <summary>Flushes a modified IOMMU translation table cache line when hardware page-walk coherency is absent.</summary>
+        /// <param name="virtAddr">Virtual address inside the modified table entry.</param>
+        /// <param name="coherent">True when hardware IOMMU page walks snoop CPU caches.</param>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void FlushIommuTableCacheLine(ulong virtAddr, bool coherent) => ArchHalBackend.FlushIommuTableCacheLine(virtAddr, coherent);
+
+        /// <summary>Updates hardware IOMMU context or stream entry for <paramref name="bdf"/> and completes synchronous invalidation.</summary>
+        /// <param name="unitIndex">Owning IOMMU hardware unit index.</param>
+        /// <param name="bdf">16-bit PCI Bus/Device/Function requester identifier.</param>
+        /// <param name="domainId">Non-zero hardware domain identifier.</param>
+        /// <param name="slptRootPhys">4 KiB physical root address of the device translation table, or 0 when clearing.</param>
+        /// <param name="agawCode">Address-width code (1 for 39-bit 3-level, 2 for 48-bit 4-level).</param>
+        /// <param name="present">True to install the active domain translation, or false to clear to default-deny.</param>
+        /// <returns>True once hardware confirmed completion of context and IOTLB invalidation.</returns>
+        internal static bool IommuSyncDomain(
+            byte unitIndex,
+            ushort bdf,
+            ushort domainId,
+            ulong slptRootPhys,
+            byte agawCode,
+            bool present)
+        {
+            return ArchHalBackend.IommuSyncDomain(unitIndex, bdf, domainId, slptRootPhys, agawCode, present);
+        }
+
+        /// <summary>Executes a synchronous hardware IOTLB invalidation for <paramref name="domainId"/> on <paramref name="unitIndex"/>.</summary>
+        /// <param name="unitIndex">Owning IOMMU hardware unit index.</param>
+        /// <param name="domainId">Non-zero hardware domain identifier.</param>
+        /// <returns>True once hardware confirmed IOTLB invalidation completion.</returns>
+        internal static bool IommuSyncIotlb(byte unitIndex, ushort domainId) => ArchHalBackend.IommuSyncIotlb(unitIndex, domainId);
+
+        /// <summary>Executes a page-selective or domain-selective synchronous IOTLB invalidation for a DMA mapping update.</summary>
+        /// <param name="unitIndex">Owning IOMMU hardware unit index.</param>
+        /// <param name="domainId">Non-zero hardware domain identifier.</param>
+        /// <param name="iova">4 KiB-aligned starting I/O virtual address.</param>
+        /// <param name="pageCount">Number of contiguous 4 KiB pages affected.</param>
+        /// <param name="wasPresent">True when removing or replacing an existing mapping, or false for a newly mapped range.</param>
+        /// <returns>True once hardware confirmed completion or no flush was required.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool IommuSyncIotlbRange(byte unitIndex, ushort domainId, ulong iova, uint pageCount, bool wasPresent)
+        {
+            return ArchHalBackend.IommuSyncIotlbRange(unitIndex, domainId, iova, pageCount, wasPresent);
+        }
+
+        /// <summary>Programs an interrupt-remapping or ITS LPI entry and updates the hardware PCIe MSI-X table entry.</summary>
+        /// <param name="unitIndex">Owning IOMMU hardware unit index.</param>
+        /// <param name="irteIndex">Zero-based interrupt slot index.</param>
+        /// <param name="bdf">16-bit PCI Bus/Device/Function requester identifier.</param>
+        /// <param name="cpuVector">Target CPU interrupt vector or slot identifier.</param>
+        /// <param name="msixEntryPhys">Physical address of the 16-byte PCIe MSI-X table entry.</param>
+        /// <param name="enable">True to enable remapped delivery, or false to mask and clear the entry.</param>
+        /// <returns>True once hardware confirmed completion.</returns>
+        internal static bool IommuProgramIrteAndMsix(
+            byte unitIndex,
+            uint irteIndex,
+            ushort bdf,
+            byte cpuVector,
+            ulong msixEntryPhys,
+            bool enable)
+        {
+            return ArchHalBackend.IommuProgramIrteAndMsix(unitIndex, irteIndex, bdf, cpuVector, msixEntryPhys, enable);
+        }
+
+        /// <summary>Issues a hardware platform reset and halts.</summary>
+        internal static void HardwareReset() => ArchHalBackend.HardwareReset();
+
+        /// <summary>Halts all other online processors and exits the hypervisor/VM, reboots on bare metal when configured, or halts forever.</summary>
+        /// <param name="exitCode">Diagnostic exit code.</param>
+        /// <param name="rebootOnHalt">True to trigger a hardware reset on bare metal.</param>
+        internal static void HaltOrPlatformExit(byte exitCode, bool rebootOnHalt) => ArchHalBackend.HaltOrPlatformExit(exitCode, rebootOnHalt);
+
+        /// <summary>Initializes a newly allocated 4 KiB per-thread extended floating-point/SIMD state buffer.</summary>
+        /// <param name="stateVirt">Higher-half virtual address of the zeroed 4 KiB state page.</param>
+        internal static void InitializeThreadExtendedState(byte* stateVirt) => ArchHalBackend.InitializeThreadExtendedState(stateVirt);
+
+        /// <summary>Computes the ABI-aligned initial Ring-3 stack pointer from a page-aligned stack top.</summary>
+        /// <param name="stackTop">Exclusive upper virtual address of the allocated thread stack.</param>
+        /// <returns>Initial Ring-3 stack pointer satisfying the target calling convention.</returns>
+        internal static ulong ComputeInitialUserStackPointer(ulong stackTop) => ArchHalBackend.ComputeInitialUserStackPointer(stackTop);
+
+        /// <summary>Initializes a new user thread's entry <see cref="TrapFrame"/> context.</summary>
+        /// <param name="context">Target thread context structure.</param>
+        /// <param name="entryRip">Initial Ring-3 instruction pointer.</param>
+        /// <param name="initialRsp">Initial Ring-3 stack pointer.</param>
+        /// <param name="arg0">First entry argument.</param>
+        /// <param name="arg1">Second entry argument.</param>
+        /// <param name="argR14">Auxiliary bootstrap argument.</param>
+        internal static void InitializeThreadUserContext(
+            TrapFrame* context,
+            ulong entryRip,
+            ulong initialRsp,
+            ulong arg0,
+            ulong arg1,
+            ulong argR14)
+        {
+            ArchHalBackend.InitializeThreadUserContext(context, entryRip, initialRsp, arg0, arg1, argR14);
+        }
+
+        /// <summary>Writes the return status and signaled index into a waking blocked thread's resume context.</summary>
+        /// <param name="context">Target blocked thread context structure.</param>
+        /// <param name="status">Wait completion status.</param>
+        /// <param name="signaledIndex">Signaled handle index on success.</param>
+        internal static void SetThreadWakeupResult(TrapFrame* context, KernelStatus status, ulong signaledIndex)
+        {
+            ArchHalBackend.SetThreadWakeupResult(context, status, signaledIndex);
+        }
+
+        /// <summary>Populates a thread's resume <see cref="TrapFrame"/> from a Ring-3 <see cref="SyscallFrame"/> prior to yielding or blocking.</summary>
+        /// <param name="context">Target thread context structure.</param>
+        /// <param name="frame">Active syscall register frame.</param>
+        /// <param name="returnStatus">Default status stored in the primary return register when resumed.</param>
+        internal static void PopulateSyscallResumeContext(TrapFrame* context, SyscallFrame* frame, KernelStatus returnStatus)
+        {
+            ArchHalBackend.PopulateSyscallResumeContext(context, frame, returnStatus);
+        }
+
+        /// <summary>Saves extended floating-point/SIMD and TLS register state into <paramref name="thread"/>.</summary>
+        /// <param name="thread">Target thread control block.</param>
+        /// <param name="savedVolatileSimd">Optional pointer to volatile SIMD registers saved on kernel entry.</param>
+        internal static void SaveThreadExtendedState(ThreadControlBlock* thread, byte* savedVolatileSimd)
+        {
+            ArchHalBackend.SaveThreadExtendedState(thread, savedVolatileSimd);
+        }
+
+        /// <summary>Restores extended floating-point/SIMD and TLS register state from <paramref name="thread"/> prior to Ring-3 dispatch.</summary>
+        /// <param name="thread">Target thread control block.</param>
+        internal static void RestoreThreadExtendedState(ThreadControlBlock* thread)
+        {
+            ArchHalBackend.RestoreThreadExtendedState(thread);
+        }
+
+        /// <summary>Attempts architecture-specific Ring-3 exception emulation (such as FSGSBASE on baseline x86-64-v1).</summary>
+        /// <param name="task">Active user task.</param>
+        /// <param name="thread">Active user thread.</param>
+        /// <param name="frame">Mutable Ring-3 trap frame.</param>
+        /// <returns>True when the exception was emulated in place and execution may resume.</returns>
+        internal static bool TryHandleArchUserException(TaskControlBlock* task, ThreadControlBlock* thread, TrapFrame* frame)
+        {
+            return ArchHalBackend.TryHandleArchUserException(task, thread, frame);
+        }
+
+        /// <summary>Extracts normalized Ring-3 fault metadata from an architectural <see cref="TrapFrame"/>.</summary>
+        /// <param name="frame">Captured Ring-3 exception frame.</param>
+        /// <param name="faultKind">Receives the normalized fault kind (14 for page/translation aborts).</param>
+        /// <param name="extraCode">Receives the hardware error code or exception syndrome.</param>
+        /// <param name="faultRip">Receives the faulting instruction pointer.</param>
+        /// <param name="faultAddress">Receives the faulting virtual address for memory aborts, or 0.</param>
+        internal static void ExtractUserFaultInfo(
+            TrapFrame* frame,
+            out uint faultKind,
+            out uint extraCode,
+            out ulong faultRip,
+            out ulong faultAddress)
+        {
+            ArchHalBackend.ExtractUserFaultInfo(frame, out faultKind, out extraCode, out faultRip, out faultAddress);
+        }
+
+        /// <summary>Converts an architectural <see cref="TrapFrame"/> into the portable 176-byte <see cref="FrozenRegisterState"/>.</summary>
+        /// <param name="frame">Captured architectural trap frame.</param>
+        /// <param name="dst">Destination portable register snapshot.</param>
+        internal static void PopulateFrozenSnapshotRegisters(TrapFrame* frame, FrozenRegisterState* dst)
+        {
+            ArchHalBackend.PopulateFrozenSnapshotRegisters(frame, dst);
+        }
+
         /// <summary>Writes an ASCII string to the early serial telemetry stream.</summary>
         /// <param name="text">ASCII string to write.</param>
         internal static void SerialWrite(string text) => ArchHalBackend.SerialWrite(text);
@@ -102,5 +290,25 @@ namespace Basalt.Kernel.Arch
         /// <param name="buffer">Pointer to ASCII bytes.</param>
         /// <param name="length">Number of bytes to emit.</param>
         internal static void SerialWriteAsciiBuffer(byte* buffer, int length) => ArchHalBackend.SerialWriteAsciiBuffer(buffer, length);
+
+        /// <summary>Writes a single byte directly to serial output while the caller holds the serial lock.</summary>
+        /// <param name="value">Byte to emit.</param>
+        internal static void SerialWriteByteUnlocked(byte value) => ArchHalBackend.SerialWriteByteUnlocked(value);
+
+        /// <summary>Writes an ASCII string directly to serial output while the caller holds the serial lock.</summary>
+        /// <param name="text">ASCII string to emit.</param>
+        internal static void SerialWriteUnlocked(string text) => ArchHalBackend.SerialWriteUnlocked(text);
+
+        /// <summary>Writes an ASCII line terminated by CRLF directly to serial output while the caller holds the serial lock.</summary>
+        /// <param name="text">ASCII string line to emit.</param>
+        internal static void SerialWriteLineUnlocked(string text) => ArchHalBackend.SerialWriteLineUnlocked(text);
+
+        /// <summary>Writes a 64-bit unsigned integer in base 10 directly to serial output while the caller holds the serial lock.</summary>
+        /// <param name="value">64-bit value to format.</param>
+        internal static void SerialWriteDecUnlocked(ulong value) => ArchHalBackend.SerialWriteDecUnlocked(value);
+
+        /// <summary>Writes a 64-bit unsigned integer in uppercase hexadecimal directly to serial output while the caller holds the serial lock.</summary>
+        /// <param name="value">64-bit value to format.</param>
+        internal static void SerialWriteHexUnlocked(ulong value) => ArchHalBackend.SerialWriteHexUnlocked(value);
     }
 }

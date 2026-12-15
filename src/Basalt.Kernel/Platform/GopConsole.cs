@@ -1,6 +1,6 @@
 using Basalt.Kernel.Uefi;
 
-namespace Basalt.Kernel.Arch.X86_64
+namespace Basalt.Kernel.Platform
 {
     /// <summary>Captures the UEFI Graphics Output Protocol linear framebuffer for early boot status banners.</summary>
     internal static unsafe class GopConsole

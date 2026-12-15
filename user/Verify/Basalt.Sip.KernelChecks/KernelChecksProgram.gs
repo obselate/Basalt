@@ -61,6 +61,7 @@ public shared class KernelChecksProgram {
         }
 
         var passed = false
+        let isArm64 = CheckPayloadBindings.GetTargetArchId() == 0xAA64UL
         if profile == ProfileEarlyBoot {
             passed = true
         } else if profile == ProfileMemoryCaps {
@@ -70,15 +71,16 @@ public shared class KernelChecksProgram {
         } else if profile == ProfileIpcSupervisor {
             passed = IpcWaitSetSupervisorCheck.Run(bootInfoVaddr)
         } else if profile == ProfilePicoIsolation {
-            passed = PicoProcessContainmentCheck.Run(bootInfoVaddr)
+            passed = RunPicoSuite(bootInfoVaddr, isArm64)
         } else if profile == ProfileIommuDma {
             passed = IommuDmaIsolationCheck.Run(bootInfoVaddr, seed)
         } else if profile == ProfileAbiChaos {
-            passed = AbiFuzzChaosCheck.RunAll(bootInfoVaddr, seed)
+            passed = RunAbiChaosSuite(bootInfoVaddr, seed, isArm64)
         } else if profile == ProfileAllChecks {
             passed = VirtualMemoryCapabilityCheck.Run(seed) && MulticorePreemptionTlbCheck.Run(bootInfoVaddr) &&
-                IpcWaitSetSupervisorCheck.Run(bootInfoVaddr) && PicoProcessContainmentCheck.Run(bootInfoVaddr) &&
-                IommuDmaIsolationCheck.Run(bootInfoVaddr, seed) && AbiFuzzChaosCheck.RunAll(bootInfoVaddr, seed)
+                IpcWaitSetSupervisorCheck.Run(bootInfoVaddr) &&
+                RunPicoSuite(bootInfoVaddr, isArm64) &&
+                IommuDmaIsolationCheck.Run(bootInfoVaddr, seed) && RunAbiChaosSuite(bootInfoVaddr, seed, isArm64)
         } else {
             KernelTelemetryClient.FailAndHalt("kernel_checks", "dispatch", uint64(profile))
             return
@@ -89,6 +91,27 @@ public shared class KernelChecksProgram {
         } else {
             KernelTelemetryClient.RequestHalt(1UL)
         }
+    }
+
+    /// Executes the target architecture Pico-process isolation check suite.
+    /// @param bootInfoVaddr Mapped BasaltBootInfo virtual base address.
+    /// @param isArm64 True when executing on ARM64 hardware.
+    /// @returns True when the Pico-process isolation suite passed with zero leaks.
+    private func RunPicoSuite(bootInfoVaddr uint64, isArm64 bool) bool -> if isArm64 {
+        Arm64PicoAndAbiCheck.RunPicoIsolation(bootInfoVaddr)
+    } else {
+        PicoProcessContainmentCheck.Run(bootInfoVaddr)
+    }
+
+    /// Executes the target architecture ABI chaos and compatibility check suite.
+    /// @param bootInfoVaddr Mapped BasaltBootInfo virtual base address.
+    /// @param seed Deterministic 64-bit run seed.
+    /// @param isArm64 True when executing on ARM64 hardware.
+    /// @returns True when the ABI chaos suite passed with zero leaks.
+    private func RunAbiChaosSuite(bootInfoVaddr uint64, seed uint64, isArm64 bool) bool -> if isArm64 {
+        Arm64PicoAndAbiCheck.RunAbiChaos(bootInfoVaddr, seed)
+    } else {
+        AbiFuzzChaosCheck.RunAll(bootInfoVaddr, seed)
     }
 
     /// Resolves the structured telemetry stage identifier corresponding to <paramref name="profile"/>.

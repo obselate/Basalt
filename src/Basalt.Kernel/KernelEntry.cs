@@ -1,6 +1,5 @@
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch;
-using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Audit;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
@@ -264,27 +263,27 @@ namespace Basalt.Kernel
 
             if (currentRip < PageTables.HigherHalfBase ||
                 currentRsp < PageTables.HigherHalfBase ||
-                PageTablesBootInit.AppliedRelocationCount == 0)
+                ArchHal.AppliedBootRelocationCount == 0)
             {
                 Telemetry.Begin("early_boot", "higher_half", "fail");
                 Telemetry.End();
                 ArchHal.SerialWriteLine("[FAIL] Higher-half RIP/RSP/relocation check failed");
                 GopConsole.FillBanner(0x00CC2222u, 32);
-                GopConsole.RenderBootFailureSummary("HIGHER_HALF_FAIL", currentRip, PageTablesBootInit.AppliedRelocationCount);
+                GopConsole.RenderBootFailureSummary("HIGHER_HALF_FAIL", currentRip, ArchHal.AppliedBootRelocationCount);
                 KernelPlatform.HaltOrQemuExit(0x21);
             }
 
             Telemetry.Begin("early_boot", "higher_half", "pass");
             Telemetry.FieldHex("rip", currentRip);
             Telemetry.FieldHex("rsp", currentRsp);
-            Telemetry.FieldDec("relocs", PageTablesBootInit.AppliedRelocationCount);
+            Telemetry.FieldDec("relocs", ArchHal.AppliedBootRelocationCount);
             Telemetry.FieldDec("reclaimed", reclaimed);
             Telemetry.End();
 
             ArchHal.SerialWrite("[BASALT] Higher-half Ring-0 active (rip=");
             ArchHal.SerialWriteHex(currentRip);
             ArchHal.SerialWrite(" relocs=");
-            ArchHal.SerialWriteDec(PageTablesBootInit.AppliedRelocationCount);
+            ArchHal.SerialWriteDec(ArchHal.AppliedBootRelocationCount);
             ArchHal.SerialWriteLine(")");
 
             ArchHal.InitializeInterruptsAndBsp();
@@ -310,7 +309,7 @@ namespace Basalt.Kernel
             if (!ArchHal.InitializeSmp(mapVirt, _savedMapSize, _savedDescSize))
             {
                 GopConsole.FillBanner(0x00CC2222u, 32);
-                GopConsole.RenderBootFailureSummary("SMP_INIT_FAIL", ArchHal.OnlineCpuCount, AcpiMadt.DiscoveredCpuCount);
+                GopConsole.RenderBootFailureSummary("SMP_INIT_FAIL", ArchHal.OnlineCpuCount, ArchHal.DiscoveredCpuCount);
                 KernelPlatform.HaltOrQemuExit(0x21);
             }
 

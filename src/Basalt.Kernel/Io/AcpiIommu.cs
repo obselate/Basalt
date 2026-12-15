@@ -1,5 +1,4 @@
 using System.Runtime.InteropServices;
-using Basalt.Kernel.Arch.X86_64;
 using Basalt.Kernel.Platform;
 using Basalt.Kernel.Uefi;
 
@@ -186,7 +185,99 @@ namespace Basalt.Kernel.Io
         internal fixed byte Bytes[8 * 128];
     }
 
-    /// <summary>Dual-target parser for static ACPI MCFG (PCIe ECAM), DMAR (Intel VT-d), and IVRS (AMD-Vi) hardware tables.</summary>
+    /// <summary>Stores one validated ARM SMMUv3 hardware node decoded from ACPI IORT.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct IortSmmuV3Unit
+    {
+        /// <summary>4 KiB-aligned MMIO register base physical address of this SMMUv3 unit.</summary>
+        internal ulong BasePhys;
+
+        /// <summary>Byte offset of this SMMUv3 node inside the ACPI IORT table used to match PCI Root Complex ID mappings.</summary>
+        internal uint NodeOffset;
+
+        /// <summary>Raw IORT SMMUv3 flags word (bit 0 indicates hardware page-table walk coherency).</summary>
+        internal uint Flags;
+
+        /// <summary>GIC SPI interrupt identifier for the SMMUv3 event queue, or 0 if MSI-only.</summary>
+        internal uint EventGsiv;
+
+        /// <summary>GIC SPI interrupt identifier for the SMMUv3 PRI queue, or 0 if unsupported.</summary>
+        internal uint PriGsiv;
+
+        /// <summary>GIC SPI interrupt identifier for SMMUv3 global errors, or 0 if unsupported.</summary>
+        internal uint GerrGsiv;
+
+        /// <summary>GIC SPI interrupt identifier for SMMUv3 CMDQ sync completion, or 0 if polling.</summary>
+        internal uint SyncGsiv;
+
+        /// <summary>Resolved target GICv3 ITS identifier mapped downstream of this SMMUv3, or 0xFFFFFFFF when absent.</summary>
+        internal uint TargetItsId;
+
+        /// <summary>Input StreamID base for the SMMUv3-to-ITS translation mapping.</summary>
+        internal uint ItsInputBase;
+
+        /// <summary>Inclusive count-minus-one of IDs covered by the SMMUv3-to-ITS mapping.</summary>
+        internal uint ItsIdCount;
+
+        /// <summary>Output ITS DeviceID base for the SMMUv3-to-ITS translation mapping.</summary>
+        internal uint ItsOutputBase;
+
+        /// <summary>Raw flags word of the SMMUv3-to-ITS ID mapping (bit 0 indicates single-ID mapping).</summary>
+        internal uint ItsMappingFlags;
+    }
+
+    /// <summary>Stores one validated PCI Root Complex ID mapping entry from ACPI IORT.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct IortPciMapping
+    {
+        /// <summary>Starting PCI requester identifier (BDF) covered by this mapping.</summary>
+        internal uint InputBase;
+
+        /// <summary>Number of requester identifiers in this mapping minus one (IORT specification encoding).</summary>
+        internal uint IdCount;
+
+        /// <summary>Starting output StreamID or ITS DeviceID produced by this mapping.</summary>
+        internal uint OutputBase;
+
+        /// <summary>Byte offset of the target IORT node referenced by this mapping.</summary>
+        internal uint OutputReference;
+
+        /// <summary>Raw IORT ID mapping flags (bit 0 indicates single output ID mapping).</summary>
+        internal uint Flags;
+
+        /// <summary>PCI segment group number from the owning PCI Root Complex node.</summary>
+        internal ushort Segment;
+
+        /// <summary>Resolved target node kind (1 = SMMUv3 unit, 2 = direct ITS Group).</summary>
+        internal byte TargetKind;
+
+        /// <summary>Zero-based index into parsed SMMUv3 units when <see cref="TargetKind"/> is 1.</summary>
+        internal byte TargetIndex;
+
+        /// <summary>Direct GICv3 ITS identifier when <see cref="TargetKind"/> is 2, or 0xFFFFFFFF otherwise.</summary>
+        internal uint DirectItsId;
+
+        /// <summary>Explicit alignment padding.</summary>
+        internal uint Pad0;
+    }
+
+    /// <summary>Fixed static backing store for up to 8 <see cref="IortSmmuV3Unit"/> records.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct IortSmmuV3Storage
+    {
+        /// <summary>Raw byte storage for IORT SMMUv3 units.</summary>
+        internal fixed byte Bytes[8 * 64];
+    }
+
+    /// <summary>Fixed static backing store for up to 32 <see cref="IortPciMapping"/> records.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct IortPciMappingStorage
+    {
+        /// <summary>Raw byte storage for IORT PCI Root Complex ID mappings.</summary>
+        internal fixed byte Bytes[32 * 32];
+    }
+
+    /// <summary>Dual-target parser for static ACPI MCFG (PCIe ECAM), DMAR (Intel VT-d), IVRS (AMD-Vi), and IORT (ARM SMMUv3) hardware tables.</summary>
     internal static unsafe class AcpiIommu
     {
         /// <summary>Maximum PCIe ECAM segment windows retained from ACPI MCFG.</summary>
@@ -201,6 +292,12 @@ namespace Basalt.Kernel.Io
         /// <summary>Maximum AMD-Vi IVHD units retained from ACPI IVRS.</summary>
         internal const int MaxIvhdUnits = 8;
 
+        /// <summary>Maximum ARM SMMUv3 hardware units retained from ACPI IORT.</summary>
+        internal const int MaxSmmuV3Units = 8;
+
+        /// <summary>Maximum PCI Root Complex ID mappings retained from ACPI IORT.</summary>
+        internal const int MaxIortPciMappings = 32;
+
         /// <summary>ACPI MCFG 4-byte signature ("MCFG").</summary>
         internal const uint McfgSignature = 0x4746434Du;
 
@@ -209,6 +306,15 @@ namespace Basalt.Kernel.Io
 
         /// <summary>ACPI IVRS 4-byte signature ("IVRS").</summary>
         internal const uint IvrsSignature = 0x53525649u;
+
+        /// <summary>ACPI IORT 4-byte signature ("IORT").</summary>
+        internal const uint IortSignature = 0x54524F49u;
+
+        /// <summary>IORT SMMUv3 flags bit 0 indicating hardware cache-coherent page-table walks (COHACC).</summary>
+        internal const uint IortSmmuFlagCoherent = 1u << 0;
+
+        /// <summary>IORT ID mapping flags bit 0 indicating a single-ID output mapping.</summary>
+        internal const uint IortMapFlagSingle = 1u << 0;
 
         /// <summary>DMAR Flags bit 0 indicating platform interrupt remapping support.</summary>
         internal const byte DmarFlagIntrRemap = 1 << 0;
@@ -255,6 +361,15 @@ namespace Basalt.Kernel.Io
         /// <summary>Number of validated AMD-Vi IVHD units in <see cref="_ivhdUnits"/>.</summary>
         internal static uint IvhdCount;
 
+        /// <summary>True when a valid checksum-verified ACPI IORT table was parsed.</summary>
+        internal static bool IortFound;
+
+        /// <summary>Number of validated ARM SMMUv3 units in <see cref="_smmuV3Units"/>.</summary>
+        internal static uint SmmuV3Count;
+
+        /// <summary>Number of validated IORT PCI Root Complex ID mappings in <see cref="_iortPciMappings"/>.</summary>
+        internal static uint IortPciMappingCount;
+
         /// <summary>Static storage for parsed MCFG segments.</summary>
         private static McfgStorage _mcfgSegments;
 
@@ -267,7 +382,13 @@ namespace Basalt.Kernel.Io
         /// <summary>Static storage for parsed IVRS IVHD units.</summary>
         private static IvrsIvhdStorage _ivhdUnits;
 
-        /// <summary>Resets all parsed ACPI MCFG, DMAR, and IVRS state to empty defaults.</summary>
+        /// <summary>Static storage for parsed IORT SMMUv3 units.</summary>
+        private static IortSmmuV3Storage _smmuV3Units;
+
+        /// <summary>Static storage for parsed IORT PCI Root Complex ID mappings.</summary>
+        private static IortPciMappingStorage _iortPciMappings;
+
+        /// <summary>Resets all parsed ACPI MCFG, DMAR, IVRS, and IORT state to empty defaults.</summary>
         internal static void Reset()
         {
             McfgFound = false;
@@ -282,6 +403,9 @@ namespace Basalt.Kernel.Io
             IvrsFound = false;
             IvrsIvInfo = 0;
             IvhdCount = 0;
+            IortFound = false;
+            SmmuV3Count = 0;
+            IortPciMappingCount = 0;
 
             fixed (McfgStorage* m = &_mcfgSegments)
             {
@@ -309,6 +433,20 @@ namespace Basalt.Kernel.Io
                 for (int i = 0; i < sizeof(IvrsIvhdStorage); i++)
                 {
                     v->Bytes[i] = 0;
+                }
+            }
+            fixed (IortSmmuV3Storage* s = &_smmuV3Units)
+            {
+                for (int i = 0; i < sizeof(IortSmmuV3Storage); i++)
+                {
+                    s->Bytes[i] = 0;
+                }
+            }
+            fixed (IortPciMappingStorage* p = &_iortPciMappings)
+            {
+                for (int i = 0; i < sizeof(IortPciMappingStorage); i++)
+                {
+                    p->Bytes[i] = 0;
                 }
             }
         }
@@ -436,6 +574,124 @@ namespace Basalt.Kernel.Io
             }
         }
 
+        /// <summary>Returns a pointer to the parsed IORT SMMUv3 unit at zero-based <paramref name="index"/>.</summary>
+        /// <param name="index">Zero-based unit index below <see cref="SmmuV3Count"/>.</param>
+        /// <returns>Pointer to the <see cref="IortSmmuV3Unit"/> record.</returns>
+        internal static IortSmmuV3Unit* GetSmmuV3Unit(uint index)
+        {
+            fixed (IortSmmuV3Storage* s = &_smmuV3Units)
+            {
+                return ((IortSmmuV3Unit*)s->Bytes) + index;
+            }
+        }
+
+        /// <summary>Returns a pointer to the parsed IORT PCI Root Complex mapping at zero-based <paramref name="index"/>.</summary>
+        /// <param name="index">Zero-based mapping index below <see cref="IortPciMappingCount"/>.</param>
+        /// <returns>Pointer to the <see cref="IortPciMapping"/> record.</returns>
+        internal static IortPciMapping* GetIortPciMapping(uint index)
+        {
+            fixed (IortPciMappingStorage* p = &_iortPciMappings)
+            {
+                return ((IortPciMapping*)p->Bytes) + index;
+            }
+        }
+
+        /// <summary>Matches a PCI segment and BDF through ACPI IORT to its owning ARM SMMUv3 unit, StreamID, and downstream ITS DeviceID.</summary>
+        /// <param name="segment">PCI segment group number.</param>
+        /// <param name="bdf">16-bit PCI Bus/Device/Function requester identifier.</param>
+        /// <param name="unitIndex">Receives the zero-based SMMUv3 unit index.</param>
+        /// <param name="streamId">Receives the translated SMMUv3 StreamID.</param>
+        /// <param name="itsDeviceId">Receives the translated downstream GICv3 ITS DeviceID (or <paramref name="streamId"/> if unmapped).</param>
+        /// <returns>True when an ACPI IORT PCI Root Complex mapping routes <paramref name="bdf"/> to a valid SMMUv3 unit.</returns>
+        internal static bool TryMatchSmmuV3Unit(ushort segment, ushort bdf, out byte unitIndex, out uint streamId, out uint itsDeviceId)
+        {
+            unitIndex = 0;
+            streamId = 0;
+            itsDeviceId = 0;
+            uint rid = bdf;
+            for (uint i = 0; i < IortPciMappingCount; i++)
+            {
+                IortPciMapping* map = GetIortPciMapping(i);
+                if (map->Segment != segment || map->TargetKind != 1 || map->TargetIndex >= SmmuV3Count)
+                {
+                    continue;
+                }
+                bool matches;
+                uint outId;
+                if ((map->Flags & IortMapFlagSingle) != 0u)
+                {
+                    matches = true;
+                    outId = map->OutputBase;
+                }
+                else
+                {
+                    ulong endId = (ulong)map->InputBase + (ulong)map->IdCount;
+                    matches = rid >= map->InputBase && rid <= endId;
+                    outId = map->OutputBase + (rid - map->InputBase);
+                }
+                if (!matches)
+                {
+                    continue;
+                }
+                unitIndex = map->TargetIndex;
+                streamId = outId;
+                itsDeviceId = outId;
+                IortSmmuV3Unit* unit = GetSmmuV3Unit(unitIndex);
+                if (unit->TargetItsId != 0xFFFF_FFFFu)
+                {
+                    if ((unit->ItsMappingFlags & IortMapFlagSingle) != 0u)
+                    {
+                        itsDeviceId = unit->ItsOutputBase;
+                    }
+                    else
+                    {
+                        ulong itsEnd = (ulong)unit->ItsInputBase + (ulong)unit->ItsIdCount;
+                        if (streamId >= unit->ItsInputBase && streamId <= itsEnd)
+                        {
+                            itsDeviceId = unit->ItsOutputBase + (streamId - unit->ItsInputBase);
+                        }
+                    }
+                }
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>Resolves the downstream GICv3 ITS DeviceID for PCI endpoint <paramref name="bdf"/> on <paramref name="segment"/> via IORT (through SMMUv3 or direct ITS).</summary>
+        /// <param name="segment">PCI segment group number.</param>
+        /// <param name="bdf">16-bit PCI Bus/Device/Function requester identifier.</param>
+        /// <param name="itsDeviceId">Receives the resolved ITS DeviceID.</param>
+        /// <returns>True when an ACPI IORT path to a GICv3 ITS exists.</returns>
+        internal static bool TryResolvePciToItsDeviceId(ushort segment, ushort bdf, out uint itsDeviceId)
+        {
+            if (TryMatchSmmuV3Unit(segment, bdf, out _, out _, out itsDeviceId))
+            {
+                return true;
+            }
+            uint rid = bdf;
+            for (uint i = 0; i < IortPciMappingCount; i++)
+            {
+                IortPciMapping* map = GetIortPciMapping(i);
+                if (map->Segment != segment || map->TargetKind != 2)
+                {
+                    continue;
+                }
+                if ((map->Flags & IortMapFlagSingle) != 0u)
+                {
+                    itsDeviceId = map->OutputBase;
+                    return true;
+                }
+                ulong endId = (ulong)map->InputBase + (ulong)map->IdCount;
+                if (rid >= map->InputBase && rid <= endId)
+                {
+                    itsDeviceId = map->OutputBase + (rid - map->InputBase);
+                    return true;
+                }
+            }
+            itsDeviceId = bdf;
+            return false;
+        }
+
         /// <summary>Registers a synthetic RMRR unity-mapped region (for example Intel IGD stolen memory when BIOS omits a DMAR RMRR).</summary>
         /// <param name="segment">PCI segment group number.</param>
         /// <param name="bdf">16-bit PCI Bus/Device/Function identifier governed by the region.</param>
@@ -458,13 +714,13 @@ namespace Basalt.Kernel.Io
             return true;
         }
 
-        /// <summary>Resets parsed state and scans only ACPI MCFG from <paramref name="rsdpPhys"/> so callers can map ECAM uncacheable before parsing DMAR or IVRS.</summary>
+        /// <summary>Resets parsed state and scans only ACPI MCFG from <paramref name="rsdpPhys"/> so callers can map ECAM uncacheable before parsing DMAR, IVRS, or IORT.</summary>
         /// <param name="rsdpPhys">Physical address of the verified ACPI RSDP.</param>
         /// <returns>True when RSDP and root SDT checksums were valid and scanned successfully.</returns>
         internal static bool ParseMcfgFromRsdp(ulong rsdpPhys)
         {
             Reset();
-            if (!AcpiMadt.TryResolveRootSdt(rsdpPhys, out byte* entriesPtr, out uint entryCount, out bool is64Bit))
+            if (!AcpiSdt.TryResolveRootSdt(rsdpPhys, out byte* entriesPtr, out uint entryCount, out bool is64Bit))
             {
                 return false;
             }
@@ -484,12 +740,12 @@ namespace Basalt.Kernel.Io
             return true;
         }
 
-        /// <summary>Scans ACPI DMAR and IVRS tables from <paramref name="rsdpPhys"/> after ECAM windows have been mapped uncacheable.</summary>
+        /// <summary>Scans ACPI DMAR, IVRS, and IORT tables from <paramref name="rsdpPhys"/> after ECAM windows have been mapped uncacheable.</summary>
         /// <param name="rsdpPhys">Physical address of the verified ACPI RSDP.</param>
         /// <returns>True when RSDP and root SDT checksums were valid and scanned successfully.</returns>
         internal static bool ParseIommuTablesFromRsdp(ulong rsdpPhys)
         {
-            if (!AcpiMadt.TryResolveRootSdt(rsdpPhys, out byte* entriesPtr, out uint entryCount, out bool is64Bit))
+            if (!AcpiSdt.TryResolveRootSdt(rsdpPhys, out byte* entriesPtr, out uint entryCount, out bool is64Bit))
             {
                 return false;
             }
@@ -512,6 +768,10 @@ namespace Basalt.Kernel.Io
                 else if (header->Signature == IvrsSignature && !IvrsFound)
                 {
                     ParseIvrsTable((byte*)header, header->Length);
+                }
+                else if (header->Signature == IortSignature && !IortFound)
+                {
+                    ParseIortTable((byte*)header, header->Length);
                 }
             }
             return true;
@@ -681,7 +941,7 @@ namespace Basalt.Kernel.Io
         /// <param name="length">Total MCFG table byte length.</param>
         internal static void ParseMcfgTable(byte* table, uint length)
         {
-            if (length < 44u || !AcpiMadt.VerifyChecksum(table, length))
+            if (length < 44u || !AcpiSdt.VerifyChecksum(table, length))
             {
                 return;
             }
@@ -714,7 +974,7 @@ namespace Basalt.Kernel.Io
         /// <param name="length">Total DMAR table byte length.</param>
         internal static void ParseDmarTable(byte* table, uint length)
         {
-            if (length < 48u || !AcpiMadt.VerifyChecksum(table, length))
+            if (length < 48u || !AcpiSdt.VerifyChecksum(table, length))
             {
                 return;
             }
@@ -920,7 +1180,7 @@ namespace Basalt.Kernel.Io
         /// <param name="length">Total IVRS table byte length.</param>
         internal static void ParseIvrsTable(byte* table, uint length)
         {
-            if (length < 48u || !AcpiMadt.VerifyChecksum(table, length))
+            if (length < 48u || !AcpiSdt.VerifyChecksum(table, length))
             {
                 return;
             }
@@ -1109,6 +1369,183 @@ namespace Basalt.Kernel.Io
             }
 
             IvrsFound = IvhdCount > 0;
+        }
+
+        /// <summary>Parses a validated ACPI IORT table body into SMMUv3 units and PCI Root Complex ID mappings.</summary>
+        /// <param name="table">Pointer to the IORT header.</param>
+        /// <param name="length">Total IORT table byte length.</param>
+        internal static void ParseIortTable(byte* table, uint length)
+        {
+            if (length < 48u || !AcpiSdt.VerifyChecksum(table, length))
+            {
+                return;
+            }
+
+            uint nodeCount = *(uint*)(table + 36u);
+            uint firstNodeOff = *(uint*)(table + 40u);
+            if (nodeCount == 0u || firstNodeOff < 48u || firstNodeOff >= length)
+            {
+                return;
+            }
+
+            uint* itsNodeOffsets = stackalloc uint[16];
+            uint* itsPrimaryIds = stackalloc uint[16];
+            uint itsGroupCount = 0u;
+
+            uint cursor = firstNodeOff;
+            for (uint n = 0; n < nodeCount && cursor + 16u <= length; n++)
+            {
+                byte nodeType = table[cursor + 0u];
+                ushort nodeLen = *(ushort*)(table + cursor + 1u);
+                if (nodeLen < 16u || cursor + nodeLen > length)
+                {
+                    break;
+                }
+
+                if (nodeType == 0u && nodeLen >= 24u && itsGroupCount < 16u)
+                {
+                    uint itsCount = *(uint*)(table + cursor + 16u);
+                    if (itsCount > 0u && cursor + 24u <= cursor + nodeLen)
+                    {
+                        itsNodeOffsets[itsGroupCount] = cursor;
+                        itsPrimaryIds[itsGroupCount] = *(uint*)(table + cursor + 20u);
+                        itsGroupCount++;
+                    }
+                }
+                else if (nodeType == 4u && nodeLen >= 60u && SmmuV3Count < MaxSmmuV3Units)
+                {
+                    ulong basePhys = *(ulong*)(table + cursor + 16u);
+                    if (basePhys != 0UL && (basePhys & 0xFFFUL) == 0UL)
+                    {
+                        IortSmmuV3Unit* unit = GetSmmuV3Unit(SmmuV3Count++);
+                        *unit = default;
+                        unit->BasePhys = basePhys;
+                        unit->NodeOffset = cursor;
+                        unit->Flags = *(uint*)(table + cursor + 24u);
+                        unit->EventGsiv = *(uint*)(table + cursor + 44u);
+                        unit->PriGsiv = *(uint*)(table + cursor + 48u);
+                        unit->GerrGsiv = *(uint*)(table + cursor + 52u);
+                        unit->SyncGsiv = *(uint*)(table + cursor + 56u);
+                        unit->TargetItsId = 0xFFFF_FFFFu;
+                    }
+                }
+
+                cursor += nodeLen;
+            }
+
+            for (uint s = 0; s < SmmuV3Count; s++)
+            {
+                IortSmmuV3Unit* unit = GetSmmuV3Unit(s);
+                uint nodeOff = unit->NodeOffset;
+                ushort nodeLen = *(ushort*)(table + nodeOff + 1u);
+                uint mapCount = *(uint*)(table + nodeOff + 8u);
+                uint mapOff = *(uint*)(table + nodeOff + 12u);
+                for (uint m = 0; m < mapCount; m++)
+                {
+                    uint entryOff = nodeOff + mapOff + (m * 20u);
+                    if (entryOff + 20u > nodeOff + nodeLen || entryOff + 20u > length)
+                    {
+                        break;
+                    }
+                    uint outRef = *(uint*)(table + entryOff + 12u);
+                    uint mapFlags = *(uint*)(table + entryOff + 16u);
+                    for (uint g = 0; g < itsGroupCount; g++)
+                    {
+                        if (itsNodeOffsets[g] == outRef)
+                        {
+                            bool isRange = (mapFlags & IortMapFlagSingle) == 0u;
+                            if (unit->TargetItsId == 0xFFFF_FFFFu || (isRange && (unit->ItsMappingFlags & IortMapFlagSingle) != 0u))
+                            {
+                                unit->TargetItsId = itsPrimaryIds[g];
+                                unit->ItsInputBase = *(uint*)(table + entryOff + 0u);
+                                unit->ItsIdCount = *(uint*)(table + entryOff + 4u);
+                                unit->ItsOutputBase = *(uint*)(table + entryOff + 8u);
+                                unit->ItsMappingFlags = mapFlags;
+                            }
+                            break;
+                        }
+                    }
+                    if (unit->TargetItsId != 0xFFFF_FFFFu && (unit->ItsMappingFlags & IortMapFlagSingle) == 0u)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            cursor = firstNodeOff;
+            for (uint n = 0; n < nodeCount && cursor + 16u <= length; n++)
+            {
+                byte nodeType = table[cursor + 0u];
+                ushort nodeLen = *(ushort*)(table + cursor + 1u);
+                if (nodeLen < 16u || cursor + nodeLen > length)
+                {
+                    break;
+                }
+
+                if (nodeType == 2u && nodeLen >= 32u)
+                {
+                    uint mapCount = *(uint*)(table + cursor + 8u);
+                    uint mapOff = *(uint*)(table + cursor + 12u);
+                    ushort pciSegment = (ushort)*(uint*)(table + cursor + 28u);
+                    for (uint m = 0; m < mapCount && IortPciMappingCount < MaxIortPciMappings; m++)
+                    {
+                        uint entryOff = cursor + mapOff + (m * 20u);
+                        if (entryOff + 20u > cursor + nodeLen || entryOff + 20u > length)
+                        {
+                            break;
+                        }
+                        uint inputBase = *(uint*)(table + entryOff + 0u);
+                        uint idCount = *(uint*)(table + entryOff + 4u);
+                        uint outputBase = *(uint*)(table + entryOff + 8u);
+                        uint outRef = *(uint*)(table + entryOff + 12u);
+                        uint mapFlags = *(uint*)(table + entryOff + 16u);
+
+                        byte targetKind = 0;
+                        byte targetIndex = 0;
+                        uint directIts = 0xFFFF_FFFFu;
+                        for (uint s = 0; s < SmmuV3Count; s++)
+                        {
+                            if (GetSmmuV3Unit(s)->NodeOffset == outRef)
+                            {
+                                targetKind = 1;
+                                targetIndex = (byte)s;
+                                break;
+                            }
+                        }
+                        if (targetKind == 0)
+                        {
+                            for (uint g = 0; g < itsGroupCount; g++)
+                            {
+                                if (itsNodeOffsets[g] == outRef)
+                                {
+                                    targetKind = 2;
+                                    directIts = itsPrimaryIds[g];
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (targetKind != 0)
+                        {
+                            IortPciMapping* dst = GetIortPciMapping(IortPciMappingCount++);
+                            dst->InputBase = inputBase;
+                            dst->IdCount = idCount;
+                            dst->OutputBase = outputBase;
+                            dst->OutputReference = outRef;
+                            dst->Flags = mapFlags;
+                            dst->Segment = pciSegment;
+                            dst->TargetKind = targetKind;
+                            dst->TargetIndex = targetIndex;
+                            dst->DirectItsId = directIts;
+                            dst->Pad0 = 0;
+                        }
+                    }
+                }
+
+                cursor += nodeLen;
+            }
+
+            IortFound = SmmuV3Count > 0u || IortPciMappingCount > 0u;
         }
     }
 }
