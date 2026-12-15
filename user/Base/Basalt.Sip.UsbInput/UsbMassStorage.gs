@@ -394,9 +394,9 @@ public shared class UsbMassStorage {
         return SipServiceProtocol.RpcErrInvalid
     }
 
-    /// Reads the GPT header and partition entry array strictly read-only to locate a dedicated BasaltFS GPT partition.
+    /// Reads LBA 0 and GPT headers strictly read-only to authorize a whole-disk BasaltFS v2 volume or dedicated BasaltFS GPT partition.
     /// @param totalDeviceBlocks Total logical blocks reported by SCSI READ CAPACITY.
-    /// @returns True when a dedicated GPT BasaltFS partition of at least 16 MiB was located.
+    /// @returns True when a whole-disk BasaltFS v2 superblock or a dedicated GPT BasaltFS partition of at least 16 MiB was located.
     private func InspectGptForBasaltPartition(totalDeviceBlocks uint64) bool {
         let scale512 = uint64(LogicalBlockBytes / 512U)
         let totalSectors512 = totalDeviceBlocks * scale512
@@ -404,8 +404,20 @@ public shared class UsbMassStorage {
         if !TransferSectors512(0UL, 8U, false) {
             return false
         }
+        if totalSectors512 >= 32768UL && SipAbi.ReadU64(bounceVirt) == SipServiceProtocol.BasaltFsSuperblockMagic {
+            PartitionBaseLba512 = 0UL
+            VisibleBlocks512 = totalSectors512
+            return true
+        }
         let gptHdrOff = uint64(LogicalBlockBytes)
         if SipAbi.ReadU64(bounceVirt + gptHdrOff) != SipServiceProtocol.GptHeaderMagic {
+            if totalSectors512 >= 32768UL && TransferSectors512(8UL, 8U, false) && SipAbi.ReadU64(
+                bounceVirt
+            ) == SipServiceProtocol.BasaltFsSuperblockMagic {
+                PartitionBaseLba512 = 0UL
+                VisibleBlocks512 = totalSectors512
+                return true
+            }
             return false
         }
         let partEntryLba = SipAbi.ReadU64(bounceVirt + gptHdrOff + 72UL)

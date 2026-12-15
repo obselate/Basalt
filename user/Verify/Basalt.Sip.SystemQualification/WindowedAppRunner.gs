@@ -145,7 +145,7 @@ public shared class WindowedAppRunner {
     /// Per-sandbox private writable section VMOs for APPCWIN.EXE.
     private var _cWinPrivVmos[]uint64 = [16]uint64{}
 
-    /// Persists C and Rust binaries and DLL into BasaltFS v1, runs all three sandboxes concurrently on one shared PICOHOST.EXE template, verifies 3-window composition and cold NVMe remount persistence.
+    /// Persists C and Rust binaries and DLL into BasaltFS v2, runs all three sandboxes concurrently on one shared PICOHOST.EXE template, verifies 3-window composition and cold NVMe remount persistence.
     /// @param ctx Active shell execution context.
     /// @param tscHz Calibrated platform TSC frequency in Hz.
     /// @param picoHostImgVmo Read-only derived VMO grant of PICOHOST.EXE.
@@ -589,7 +589,7 @@ public shared class WindowedAppRunner {
             written >= 2UL
     }
 
-    /// Forces a cold BasaltFS v1 remount from NVMe and verifies persisted outputs and deleted temp files for all three apps.
+    /// Forces a cold BasaltFS v2 remount from NVMe and verifies persisted outputs and deleted temp files for all three apps.
     /// @param ctx Active shell execution context.
     /// @param rustDir Capability-scoped directory inode for APPRUST.ELF.
     /// @param linuxCDir Capability-scoped directory inode for APPCELF.ELF.

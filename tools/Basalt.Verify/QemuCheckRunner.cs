@@ -159,7 +159,10 @@ namespace Basalt.Verify
             if (attachNvme)
             {
                 using var fs = new FileStream(nvmeImg, FileMode.Create, FileAccess.Write, FileShare.None);
-                fs.SetLength(256L * 1024L * 1024L);
+                long nvmeBytes = string.Equals(runMode, "boot", StringComparison.Ordinal)
+                    ? (16L * 1024L * 1024L * 1024L * 1024L)
+                    : (256L * 1024L * 1024L);
+                fs.SetLength(nvmeBytes);
             }
 
             bool useKvm = ProcessRunner.CanAccessKvm();
@@ -1227,7 +1230,7 @@ namespace Basalt.Verify
             }
             using (var fs = new FileStream(nvmeImg, FileMode.Create, FileAccess.Write, FileShare.None))
             {
-                fs.SetLength(64L * 1024L * 1024L);
+                fs.SetLength(512L * 1024L * 1024L);
             }
 
             bool useKvm = ProcessRunner.CanAccessKvm();
@@ -1279,7 +1282,18 @@ namespace Basalt.Verify
             try
             {
                 WaitForSerialMarker(proc, serialLog, "[PASS] BOOT_READY", 20000);
-                SendQmpCommandLines(qmpSock, ["pkg list", "system halt"]);
+                SendQmpCommandLines(
+                    qmpSock,
+                    [
+                        "file mkdir /users/default/work/project_alpha_long_directory",
+                        "file write /users/default/work/project_alpha_long_directory/configuration_manifest_v2.txt text:\"basaltfs_v2_gop_persist_ok\"",
+                        "file info /users/default/work/project_alpha_long_directory/configuration_manifest_v2.txt",
+                        "file open /users/default/work/project_alpha_long_directory/configuration_manifest_v2.txt",
+                        "volume status",
+                        "volume sync",
+                        "pkg list",
+                        "system halt"
+                    ]);
 
                 if (!proc.WaitForExit(15000))
                 {
@@ -1307,7 +1321,18 @@ namespace Basalt.Verify
                 {
                     throw new InvalidOperationException("Shippable Base OS (gop=1) ready event expected auto_halt=0");
                 }
-                Console.WriteLine($"[VERIFY] QEMU Shippable Base OS (gop=1, pkg list + system halt) ok (images=7, exit=33, delta=0)");
+
+                byte[] diskPrefix = ReadDiskPrefixBytes(nvmeImg, 16 * 1024 * 1024);
+                ulong sb0 = BitConverter.ToUInt64(diskPrefix, 0);
+                ulong sb1 = BitConverter.ToUInt64(diskPrefix, 4096);
+                if (sb0 != 0xBA5A174653563032UL && sb1 != 0xBA5A174653563032UL)
+                {
+                    throw new InvalidOperationException($"Shippable Base OS (gop=1) NVMe disk missing BasaltFS v2 superblock magic (sb0=0x{sb0:X16}, sb1=0x{sb1:X16})");
+                }
+                if (diskPrefix.AsSpan().IndexOf("basaltfs_v2_gop_persist_ok"u8) < 0)
+                {
+                    throw new InvalidOperationException("Shippable Base OS (gop=1) NVMe disk missing persisted long-path file payload");
+                }
             }
             finally
             {
@@ -1320,6 +1345,76 @@ namespace Basalt.Verify
                     File.Delete(qmpSock);
                 }
             }
+
+            File.Copy(ovmfVarsSrc, ovmfVarsDst, overwrite: true);
+            if (File.Exists(serialLog))
+            {
+                File.Delete(serialLog);
+            }
+            using Process coldProc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start QEMU for base-gop cold reboot");
+            coldProc.StandardInput.Close();
+            coldProc.BeginOutputReadLine();
+            coldProc.BeginErrorReadLine();
+            try
+            {
+                WaitForSerialMarker(coldProc, serialLog, "[PASS] BOOT_READY", 20000);
+                SendQmpCommandLines(
+                    qmpSock,
+                    [
+                        "file open /users/default/work/project_alpha_long_directory/configuration_manifest_v2.txt",
+                        "system halt"
+                    ]);
+                if (!coldProc.WaitForExit(15000))
+                {
+                    coldProc.Kill(entireProcessTree: true);
+                    throw new InvalidOperationException("Shippable Base OS (gop=1) cold reboot did not halt after `system halt`");
+                }
+                coldProc.WaitForExit();
+                if (coldProc.ExitCode != 33)
+                {
+                    string log = File.Exists(serialLog) ? File.ReadAllText(serialLog) : string.Empty;
+                    Console.Error.WriteLine(log);
+                    throw new InvalidOperationException($"Shippable Base OS (gop=1) cold reboot expected exit 33, got {coldProc.ExitCode}");
+                }
+                string coldSerial = File.ReadAllText(serialLog);
+                List<TelemetryEvent> coldEvents = TelemetryParser.Parse(coldSerial);
+                AssertCommonEarlyBootEvents(coldEvents, "base-gop-cold-reboot");
+                AssertAuditEvent(TelemetryParser.RequirePass(coldEvents, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+                Console.WriteLine("[VERIFY] QEMU Shippable Base OS (gop=1, BasaltFS v2 CLI + cold reboot mount + system halt) ok (images=7, exit=33, delta=0)");
+            }
+            finally
+            {
+                if (!coldProc.HasExited)
+                {
+                    coldProc.Kill(entireProcessTree: true);
+                }
+                if (File.Exists(qmpSock))
+                {
+                    File.Delete(qmpSock);
+                }
+            }
+        }
+
+        /// <summary>Reads at most <paramref name="maxBytes"/> bytes from the start of a raw sparse disk image without materializing multi-GiB sparse regions.</summary>
+        /// <param name="diskPath">Raw disk image file path.</param>
+        /// <param name="maxBytes">Maximum leading bytes to read.</param>
+        /// <returns>Byte array holding the leading slice of the disk image.</returns>
+        private static byte[] ReadDiskPrefixBytes(string diskPath, int maxBytes)
+        {
+            using var fs = new FileStream(diskPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            int toRead = (int)Math.Min(fs.Length, maxBytes);
+            byte[] buf = new byte[toRead];
+            int total = 0;
+            while (total < toRead)
+            {
+                int n = fs.Read(buf, total, toRead - total);
+                if (n <= 0)
+                {
+                    break;
+                }
+                total += n;
+            }
+            return buf;
         }
 
         /// <summary>Boots artifacts/basalt-base-esp.img with -vga none (gop=0, zero display, zero USB, zero NIC) and verifies clean headless [PASS] BOOT_READY.</summary>
@@ -1340,7 +1435,7 @@ namespace Basalt.Verify
             }
             using (var fs = new FileStream(nvmeImg, FileMode.Create, FileAccess.Write, FileShare.None))
             {
-                fs.SetLength(64L * 1024L * 1024L);
+                fs.SetLength(512L * 1024L * 1024L);
             }
 
             bool useKvm = ProcessRunner.CanAccessKvm();
@@ -1528,7 +1623,7 @@ namespace Basalt.Verify
                     throw new InvalidOperationException("Shippable Base OS SATA AHCI ready event expected auto_halt=0");
                 }
 
-                byte[] diskBytes = File.ReadAllBytes(sataImg);
+                byte[] diskBytes = ReadDiskPrefixBytes(sataImg, 16 * 1024 * 1024);
                 ulong sb0 = BitConverter.ToUInt64(diskBytes, 0);
                 ulong sb1 = BitConverter.ToUInt64(diskBytes, 4096);
                 if (sb0 != 0xBA5A174653563032UL && sb1 != 0xBA5A174653563032UL)

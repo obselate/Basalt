@@ -257,6 +257,14 @@ public class BasaltFsVolume {
         outGeneration = _generation
     }
 
+    /// Updates the allocation group rover hint for subsequent allocations and returns the mounted allocation group count.
+    /// @param groupIdx Target zero-based allocation group index (out-of-range values reset the rover to 0).
+    /// @param outGroupCount Receives the mounted volume allocation group count.
+    public func SetAllocGroupHint(groupIdx uint64, out outGroupCount uint64) void {
+        _alloc.SetNextGroupHint(groupIdx)
+        outGroupCount = _alloc.GroupCount
+    }
+
     /// Returns active block backend tag, total blocks, used blocks, and 8-byte ASCII serial identifier.
     /// @param outBackendTag Receives BLK.NVME, BLK.AHCI, or BLK.USB.
     /// @param outTotalBlocks Receives total 4 KiB volume blocks.
@@ -1306,6 +1314,12 @@ public class BasaltFsVolume {
         var existId uint32 = 0U
         var existKind uint32 = 0U
         if _dirs.FindChild(dstRec[5], PathScratchBase, nameLen, out existId, out existKind) {
+            if existId == targetInodeId {
+                SipHeap.Release(dstRec)
+                SipHeap.Release(targetRec)
+                outGeneration = _generation
+                return SipServiceProtocol.RpcOk
+            }
             if (flags & SipServiceProtocol.FsFlagReplaceExisting) == 0U ||
                 existKind != InodeTree.KindFile ||
                 kind != InodeTree.KindFile {

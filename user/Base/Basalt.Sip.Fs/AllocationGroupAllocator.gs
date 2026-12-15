@@ -186,6 +186,16 @@ public class AllocationGroupAllocator {
         _deferLen = 0
     }
 
+    /// Updates the roving allocation group hint to <paramref name="groupIdx"/> when in bounds, or resets to group 0.
+    /// @param groupIdx Target zero-based allocation group index.
+    public func SetNextGroupHint(groupIdx uint64) void {
+        _nextGroup = if groupIdx < GroupCount {
+            groupIdx
+        } else {
+            0UL
+        }
+    }
+
     /// Ensures <paramref name="oldBlk"/> is mutable in the current CoW transaction: reuses in place if born in current tx, or allocates a CoW copy and defers <paramref name="oldBlk"/>.
     /// @param oldBlk Existing committed 4 KiB block index, or 0 to allocate a new zeroed CoW block.
     /// @param outNewBlk Receives the mutable 4 KiB block index in the current transaction.

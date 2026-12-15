@@ -74,7 +74,7 @@ public shared class PicoLauncherProtocol {
     /// Control VMO byte offset storing exact byte length of the raw guest executable VMO.
     public const OffGuestImageBytes uint64 = 0x18UL
 
-    /// Control VMO byte offset storing the capability-scoped BasaltFS v1 directory inode identifier.
+    /// Control VMO byte offset storing the capability-scoped BasaltFS v2 directory inode identifier.
     public const OffScopedFsRootInode uint64 = 0x20UL
 
     /// Control VMO byte offset storing packed default window origin ((y << 32) | x).
@@ -119,7 +119,7 @@ public shared class PicoLauncherProtocol {
     /// Control VMO byte offset storing magic signature for bootstrap verification.
     public const OffMagic uint64 = 0x90UL
 
-    /// Control VMO byte offset storing count of writable files persisted to BasaltFS v1 by the sandbox.
+    /// Control VMO byte offset storing count of writable files persisted to BasaltFS v2 by the sandbox.
     public const OffWrittenFiles uint64 = 0x98UL
 
     /// Control VMO byte offset storing the System V CLI argument count (0 defaults to argc=1, argv=["/bin/app"]).
