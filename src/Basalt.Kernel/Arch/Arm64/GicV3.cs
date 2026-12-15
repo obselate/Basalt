@@ -191,14 +191,28 @@ namespace Basalt.Kernel.Arch.Arm64
             DisarmTimer();
         }
 
-        /// <summary>Routes and enables a shared peripheral interrupt (SPI 32..1019) to CPU 0.</summary>
+        /// <summary>Routes and enables a shared peripheral interrupt (SPI 32..1019) to CPU 0 with edge-triggered or level-sensitive configuration.</summary>
         /// <param name="spiId">GIC SPI interrupt identifier (>= 32).</param>
-        internal static void EnableSpi(uint spiId)
+        /// <param name="edgeTriggered">True to configure GICD_ICFGR for rising-edge triggering (required by ARM SMMUv3 wired interrupts).</param>
+        internal static void EnableSpi(uint spiId, bool edgeTriggered = true)
         {
             if (GicdBasePhys == 0UL || spiId < 32u || spiId >= 1020u)
             {
                 return;
             }
+            uint icfgrRegOff = (spiId >> 4) * 4u;
+            uint icfgrShift = ((spiId & 15u) * 2u) + 1u;
+            uint icfgr = KernelPlatform.ReadMmioU32(GicdBasePhys + 0x0C00UL + icfgrRegOff);
+            if (edgeTriggered)
+            {
+                icfgr |= 1u << (int)icfgrShift;
+            }
+            else
+            {
+                icfgr &= ~(1u << (int)icfgrShift);
+            }
+            KernelPlatform.WriteMmioU32(GicdBasePhys + 0x0C00UL + icfgrRegOff, icfgr);
+
             ulong bspAff = Arm64Acpi.BspMpidr;
             ulong bspRoute = (bspAff & 0x00FF_0000_0000UL) | (bspAff & 0x00FF_FFFFUL);
             KernelPlatform.WriteMmioU64(GicdBasePhys + 0x6000UL + ((ulong)spiId * 8UL), bspRoute);
