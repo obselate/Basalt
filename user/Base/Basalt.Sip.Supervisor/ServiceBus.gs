@@ -151,7 +151,7 @@ public shared class ServiceBus {
     /// Cumulative supervisor restart count for FS.EXE.
     private var _fsRestartCount uint32 = 0U
 
-    /// Preferred block backend tag forwarded to FS.EXE (ServiceTagBlockUsb or 0 for BLK.NVME).
+    /// Preferred block backend tag forwarded to FS.EXE (ServiceTagBlockAhci, ServiceTagBlockUsb, or 0 for BLK.NVME).
     private var _fsPreferredBackend uint64 = 0UL
 
     /// Cumulative brokered session count accepted by FS.EXE.
@@ -580,6 +580,7 @@ public shared class ServiceBus {
             outSvcBusOk = 0xDEAD6200UL
             return false
         }
+        let _ = AhciServiceHost.StartAhciStack(bootInfoVaddr, _faultEp, TrackedHandlesBase)
 
         WriteProgressBreadcrumb(resultVaddr, 0xB0070305UL)
 
@@ -1265,6 +1266,7 @@ public shared class ServiceBus {
 
         WriteProgressBreadcrumb(resultVaddr, 0xB0070501UL)
         let _ = IoServiceHost.StartIoStack(bootInfoVaddr, _faultEp, TrackedHandlesBase)
+        let _ = AhciServiceHost.StartAhciStack(bootInfoVaddr, _faultEp, TrackedHandlesBase)
 
         WriteProgressBreadcrumb(resultVaddr, 0xB0070502UL)
         if !StartNvmeService() {
@@ -1272,7 +1274,9 @@ public shared class ServiceBus {
             return false
         }
 
-        _fsPreferredBackend = if _nvmeRamDiskActive != 0U && IoServiceHost.UsbMassStorageReady != 0U {
+        _fsPreferredBackend = if _nvmeRamDiskActive != 0U && AhciServiceHost.AhciDiskReady != 0U {
+            SipServiceProtocol.ServiceTagBlockAhci
+        } else if _nvmeRamDiskActive != 0U && IoServiceHost.UsbMassStorageReady != 0U {
             SipServiceProtocol.ServiceTagBlockUsb
         } else {
             0UL
@@ -1755,6 +1759,8 @@ public shared class ServiceBus {
             TeardownFsResources()
         }
 
+        AhciServiceHost.ShutdownAhciStack()
+
         if _nvmeTask != 0UL {
             if _nvmeHealthy != 0U && _nvmeCtrlEp != 0UL {
                 var r0 uint64 = 0UL
@@ -2089,6 +2095,8 @@ public shared class ServiceBus {
                 let _ = IoServiceHost.RespawnUsbDriver()
             } else if faultingTag == IoServiceHost.NetLaunchTag {
                 let _ = IoServiceHost.RespawnNetDriver()
+            } else if faultingTag == AhciServiceHost.AhciLaunchTag && AhciServiceHost.AhciDiskReady != 0U {
+                let _ = AhciServiceHost.RespawnAhciDriver()
             }
         }
         return processed
@@ -2276,6 +2284,10 @@ public shared class ServiceBus {
             return IoServiceHost.AcceptUsbBlockClient(serverEp, serverRingGrant, AllocCtrlReqId())
         }
 
+        if targetServiceTag == SipServiceProtocol.ServiceTagBlockAhci {
+            return AhciServiceHost.AcceptAhciClient(serverEp, serverRingGrant, AllocCtrlReqId())
+        }
+
         let _ = SipAbi.CapRevoke(serverEp, 0UL)
         let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
         return SipServiceProtocol.RpcErrNotFound
@@ -2352,6 +2364,15 @@ public shared class ServiceBus {
             SipAbi.WriteU32(DirListScratchBase + off + 0x10UL, IoServiceHost.UsbRestartCount)
             SipAbi.WriteU32(DirListScratchBase + off + 0x14UL, IoServiceHost.UsbBlockSessions)
             SipAbi.WriteU32(DirListScratchBase + off + 0x18UL, IoServiceHost.UsbHealthy)
+            svcCount = svcCount + 1UL
+        }
+        if AhciServiceHost.AhciDiskReady != 0U {
+            let off = svcCount * 0x20UL
+            SipAbi.WriteU64(DirListScratchBase + off + 0x00UL, SipServiceProtocol.ServiceTagBlockAhci)
+            SipAbi.WriteU64(DirListScratchBase + off + 0x08UL, AhciServiceHost.AhciLaunchTag)
+            SipAbi.WriteU32(DirListScratchBase + off + 0x10UL, AhciServiceHost.AhciRestartCount)
+            SipAbi.WriteU32(DirListScratchBase + off + 0x14UL, AhciServiceHost.AhciSessions)
+            SipAbi.WriteU32(DirListScratchBase + off + 0x18UL, AhciServiceHost.AhciHealthy)
             svcCount = svcCount + 1UL
         }
         SipAbi.MemoryFence()
@@ -2505,6 +2526,9 @@ public shared class ServiceBus {
         }
         if serviceTag == InputNetworkProtocol.ServiceTagNetIp {
             return IoServiceHost.ControlNetService(action)
+        }
+        if serviceTag == SipServiceProtocol.ServiceTagBlockAhci {
+            return AhciServiceHost.ControlAhciService(action)
         }
         return SipServiceProtocol.RpcErrNotFound
     }

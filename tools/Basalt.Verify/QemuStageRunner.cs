@@ -379,7 +379,7 @@ namespace Basalt.Verify
                     handoff.GetUInt64("child_ipc") != 1 ||
                     handoff.GetUInt64("vmo_reply") != 1 ||
                     handoff.GetUInt64("selective_vmo") != 1 ||
-                    handoff.GetUInt64("images_verified") != 33 ||
+                    handoff.GetUInt64("images_verified") != 34 ||
                     handoff.GetUInt64("live_sup_audit") != 1 ||
                     handoff.GetUInt64("gop_handoff") != 1 ||
                     handoff.GetUInt64("gpu_pci") != 1 ||
@@ -1176,12 +1176,13 @@ namespace Basalt.Verify
             return result;
         }
 
-        /// <summary>Verifies the clean Shippable Base OS image (artifacts/basalt-base-esp.img) in both UEFI GOP interactive console mode and headless no-display mode.</summary>
+        /// <summary>Verifies the clean Shippable Base OS image (artifacts/basalt-base-esp.img) in UEFI GOP, headless no-display, and SATA AHCI storage modes.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         private static void RunShippableBaseBootChecks(string repoRoot)
         {
             RunBaseInteractiveGopCheck(repoRoot);
             RunBaseHeadlessCheck(repoRoot);
+            RunBaseSataBootCheck(repoRoot);
         }
 
         /// <summary>Boots artifacts/basalt-base-esp.img with UEFI GOP and USB keyboard, runs `pkg list` and `system halt` over QMP, and verifies exit 33 and zero leaks.</summary>
@@ -1278,16 +1279,16 @@ namespace Basalt.Verify
                 List<TelemetryEvent> events = TelemetryParser.Parse(serialOutput);
                 AssertCommonStage1Events(events, "base-gop");
                 TelemetryEvent handoff = TelemetryParser.RequirePass(events, "boot", "root_handoff");
-                if (handoff.GetUInt64("images_verified") != 6)
+                if (handoff.GetUInt64("images_verified") != 7)
                 {
-                    throw new InvalidOperationException($"Shippable Base OS (gop=1) expected images_verified=6, got {handoff.GetUInt64("images_verified")}");
+                    throw new InvalidOperationException($"Shippable Base OS (gop=1) expected images_verified=7, got {handoff.GetUInt64("images_verified")}");
                 }
                 AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
                 if (TelemetryParser.RequirePass(events, "boot", "ready").GetUInt64("smoke") != 0)
                 {
                     throw new InvalidOperationException("Shippable Base OS (gop=1) ready event expected smoke=0");
                 }
-                Console.WriteLine($"[VERIFY] QEMU Shippable Base OS (gop=1, pkg list + system halt) ok (images=6, exit=33, delta=0)");
+                Console.WriteLine($"[VERIFY] QEMU Shippable Base OS (gop=1, pkg list + system halt) ok (images=7, exit=33, delta=0)");
             }
             finally
             {
@@ -1376,22 +1377,161 @@ namespace Basalt.Verify
                 List<TelemetryEvent> events = TelemetryParser.Parse(serialOutput);
                 AssertCommonStage1Events(events, "base-headless");
                 TelemetryEvent handoff = TelemetryParser.RequirePass(events, "boot", "root_handoff");
-                if (handoff.GetUInt64("images_verified") != 6)
+                if (handoff.GetUInt64("images_verified") != 7)
                 {
-                    throw new InvalidOperationException($"Shippable Base OS headless expected images_verified=6, got {handoff.GetUInt64("images_verified")}");
+                    throw new InvalidOperationException($"Shippable Base OS headless expected images_verified=7, got {handoff.GetUInt64("images_verified")}");
                 }
                 AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
                 if (TelemetryParser.RequirePass(events, "boot", "ready").GetUInt64("smoke") != 0)
                 {
                     throw new InvalidOperationException("Shippable Base OS headless ready event expected smoke=0");
                 }
-                Console.WriteLine("[VERIFY] QEMU Shippable Base OS headless (gop=0, no USB/NIC) ok (images=6, delta=0)");
+                Console.WriteLine("[VERIFY] QEMU Shippable Base OS headless (gop=0, no USB/NIC) ok (images=7, delta=0)");
             }
             finally
             {
                 if (!proc.HasExited)
                 {
                     proc.Kill(entireProcessTree: true);
+                }
+            }
+        }
+
+        /// <summary>Boots artifacts/basalt-base-esp.img with zero NVMe drives and one 64 MiB SATA AHCI drive, writes files before and after `service restart BLK.AHCI`, and verifies on-disk BasaltFS persistence.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        private static void RunBaseSataBootCheck(string repoRoot)
+        {
+            string baseEsp = Path.Combine(repoRoot, "artifacts", "basalt-base-esp.img");
+            string sataImg = Path.Combine(repoRoot, "artifacts", "basalt-base-sata.img");
+            string ovmfCode = "/usr/share/edk2/x64/OVMF_CODE.4m.fd";
+            string ovmfVarsSrc = "/usr/share/edk2/x64/OVMF_VARS.4m.fd";
+            string ovmfVarsDst = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.base-sata.fd");
+            string serialLog = Path.Combine(repoRoot, "artifacts", "serial-base-sata.log");
+            string qmpSock = Path.Combine(repoRoot, "artifacts", "qmp-base-sata.sock");
+
+            File.Copy(ovmfVarsSrc, ovmfVarsDst, overwrite: true);
+            if (File.Exists(serialLog))
+            {
+                File.Delete(serialLog);
+            }
+            if (File.Exists(qmpSock))
+            {
+                File.Delete(qmpSock);
+            }
+            using (var fs = new FileStream(sataImg, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                fs.SetLength(64L * 1024L * 1024L);
+            }
+
+            bool useKvm = ProcessRunner.CanAccessKvm();
+            var psi = new ProcessStartInfo("qemu-system-x86_64")
+            {
+                WorkingDirectory = repoRoot,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            string[] args =
+            [
+                "-nodefaults",
+                "-display", "none",
+                "-vga", "std",
+                "-monitor", "none",
+                "-no-reboot",
+                "-machine", "q35,kernel-irqchip=split,i8042=off",
+                "-smp", "4",
+                "-m", "512M",
+                "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
+                "-drive", $"if=pflash,format=raw,file={ovmfVarsDst}",
+                "-drive", $"if=none,id=esp,format=raw,file={baseEsp}",
+                "-device", "virtio-blk-pci,drive=esp,bootindex=1",
+                "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
+                "-drive", $"if=none,id=satadisk,format=raw,cache=unsafe,aio=threads,file={sataImg}",
+                "-device", "ide-hd,drive=satadisk,bus=ide.0,serial=deadbeef",
+                "-device", "qemu-xhci,id=xhci,msix=on",
+                "-device", "usb-kbd,bus=xhci.0",
+                "-qmp", $"unix:{qmpSock},server=on,wait=off",
+                "-serial", $"file:{serialLog}",
+                "-boot", "strict=on",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-accel", useKvm ? "kvm" : "tcg",
+                "-cpu", useKvm ? "host,+x2apic,+tsc-deadline" : "max"
+            ];
+            foreach (string a in args)
+            {
+                psi.ArgumentList.Add(a);
+            }
+
+            Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) for Shippable Base OS SATA AHCI (nvme=0, ahci=1)...");
+            using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start QEMU for base-sata");
+            proc.StandardInput.Close();
+            proc.BeginOutputReadLine();
+            proc.BeginErrorReadLine();
+
+            try
+            {
+                WaitForSerialMarker(proc, serialLog, "[PASS] BOOT_READY", 20000);
+                SendQmpCommandLines(
+                    qmpSock,
+                    [
+                        "file write /work/sata.txt text:\"ahci_sata_dma_ok\"",
+                        "service restart BLK.AHCI",
+                        "file write /work/sata2.txt text:\"ahci_respawn_ok\"",
+                        "volume sync",
+                        "system halt"
+                    ]);
+
+                if (!proc.WaitForExit(15000))
+                {
+                    proc.Kill(entireProcessTree: true);
+                    throw new InvalidOperationException("Shippable Base OS SATA AHCI did not halt after `system halt`");
+                }
+                proc.WaitForExit();
+                if (proc.ExitCode != 33)
+                {
+                    string log = File.Exists(serialLog) ? File.ReadAllText(serialLog) : string.Empty;
+                    Console.Error.WriteLine(log);
+                    throw new InvalidOperationException($"Shippable Base OS SATA AHCI expected exit 33, got {proc.ExitCode}");
+                }
+
+                string serialOutput = File.ReadAllText(serialLog);
+                List<TelemetryEvent> events = TelemetryParser.Parse(serialOutput);
+                AssertCommonStage1Events(events, "base-sata");
+                TelemetryEvent handoff = TelemetryParser.RequirePass(events, "boot", "root_handoff");
+                if (handoff.GetUInt64("images_verified") != 7)
+                {
+                    throw new InvalidOperationException($"Shippable Base OS SATA AHCI expected images_verified=7, got {handoff.GetUInt64("images_verified")}");
+                }
+                AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+                if (TelemetryParser.RequirePass(events, "boot", "ready").GetUInt64("smoke") != 0)
+                {
+                    throw new InvalidOperationException("Shippable Base OS SATA AHCI ready event expected smoke=0");
+                }
+
+                byte[] diskBytes = File.ReadAllBytes(sataImg);
+                ulong sb0 = BitConverter.ToUInt64(diskBytes, 0);
+                ulong sb1 = BitConverter.ToUInt64(diskBytes, 4096);
+                if (sb0 != 0xBA5A174653563031UL && sb1 != 0xBA5A174653563031UL)
+                {
+                    throw new InvalidOperationException($"Shippable Base OS SATA AHCI disk missing BasaltFS v1 superblock magic (sb0=0x{sb0:X16}, sb1=0x{sb1:X16})");
+                }
+                ReadOnlySpan<byte> diskSpan = diskBytes.AsSpan();
+                if (diskSpan.IndexOf("ahci_sata_dma_ok"u8) < 0 || diskSpan.IndexOf("ahci_respawn_ok"u8) < 0)
+                {
+                    throw new InvalidOperationException("Shippable Base OS SATA AHCI disk missing persisted file payloads across BLK.AHCI restart");
+                }
+                Console.WriteLine("[VERIFY] QEMU Shippable Base OS SATA AHCI (nvme=0, ahci=1, BLK.AHCI restart + persistence) ok (images=7, exit=33, delta=0)");
+            }
+            finally
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+                if (File.Exists(qmpSock))
+                {
+                    File.Delete(qmpSock);
                 }
             }
         }
@@ -1429,7 +1569,7 @@ namespace Basalt.Verify
 
         /// <summary>Types one or more ASCII command lines followed by Enter into a live QEMU guest via one QMP session.</summary>
         /// <param name="qmpSock">Path to the QEMU QMP UNIX domain socket.</param>
-        /// <param name="commands">Ordered lowercase ASCII command lines with spaces.</param>
+        /// <param name="commands">Ordered printable ASCII command lines.</param>
         private static void SendQmpCommandLines(string qmpSock, string[] commands)
         {
             using var sock = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
@@ -1454,15 +1594,46 @@ namespace Basalt.Verify
                 bool isLastCommand = c == commands.Length - 1;
                 foreach (char ch in command)
                 {
-                    string qcode = ch == ' ' ? "spc" : ch.ToString();
-                    SendQmpKeyTap(writer, reader, qcode, allowCloseOnRelease: false);
+                    SendQmpAsciiChar(writer, reader, ch);
                 }
                 SendQmpKeyTap(writer, reader, "ret", allowCloseOnRelease: isLastCommand);
                 if (!isLastCommand)
                 {
-                    Thread.Sleep(250);
+                    Thread.Sleep(350);
                 }
             }
+        }
+
+        /// <summary>Translates one printable ASCII character to a QEMU QKeyCode sequence (with shift when needed) and sends it via QMP.</summary>
+        /// <param name="writer">QMP command stream writer.</param>
+        /// <param name="reader">QMP response stream reader.</param>
+        /// <param name="ch">Printable ASCII character to type.</param>
+        private static void SendQmpAsciiChar(StreamWriter writer, StreamReader reader, char ch)
+        {
+            (string qcode, bool shifted) = ch switch
+            {
+                ' ' => ("spc", false),
+                '/' => ("slash", false),
+                '.' => ("dot", false),
+                '-' => ("minus", false),
+                '_' => ("minus", true),
+                ':' => ("semicolon", true),
+                '"' => ("apostrophe", true),
+                >= 'A' and <= 'Z' => (char.ToLowerInvariant(ch).ToString(), true),
+                _ => (ch.ToString(), false)
+            };
+            if (!shifted)
+            {
+                SendQmpKeyTap(writer, reader, qcode, allowCloseOnRelease: false);
+                return;
+            }
+            writer.WriteLine("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"key\",\"data\":{\"down\":true,\"key\":{\"type\":\"qcode\",\"data\":\"shift\"}}}]}}");
+            _ = reader.ReadLine();
+            Thread.Sleep(20);
+            SendQmpKeyTap(writer, reader, qcode, allowCloseOnRelease: false);
+            writer.WriteLine("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"key\",\"data\":{\"down\":false,\"key\":{\"type\":\"qcode\",\"data\":\"shift\"}}}]}}");
+            _ = reader.ReadLine();
+            Thread.Sleep(20);
         }
 
         /// <summary>Sends a key-down and key-up QMP input-send-event pair for one QKeyCode.</summary>

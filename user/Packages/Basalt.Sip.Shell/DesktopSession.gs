@@ -857,7 +857,9 @@ public shared class DesktopSession {
             info,
             ref iLen,
             160,
-            if exec.CachedVolumeKind == 2U {
+            if exec.CachedVolumeKind == 4U {
+                "SATA"
+            } else if exec.CachedVolumeKind == 2U {
                 "USB"
             } else if exec.CachedVolumeKind == 1U {
                 "NVMe"

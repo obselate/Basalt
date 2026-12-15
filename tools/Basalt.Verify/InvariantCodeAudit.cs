@@ -578,6 +578,7 @@ namespace Basalt.Verify
 
             string[] expectedBaseFiles =
             [
+                "AHCI.EXE",
                 "BOOT.CFG",
                 "CONSOLE.EXE",
                 "FS.EXE",

@@ -50,6 +50,7 @@ namespace Basalt.Verify
             string benchExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "RINGBENCH.EXE");
             string picoExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "PICOHOST.EXE");
             string nvmeExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "NVME.EXE");
+            string ahciExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "AHCI.EXE");
             string fsExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "FS.EXE");
             string consoleExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "CONSOLE.EXE");
             string shellExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "SHELL.EXE");
@@ -83,6 +84,7 @@ namespace Basalt.Verify
             string benchHash1 = ProcessRunner.ComputeSha256(benchExe);
             string picoHash1 = ProcessRunner.ComputeSha256(picoExe);
             string nvmeHash1 = ProcessRunner.ComputeSha256(nvmeExe);
+            string ahciHash1 = ProcessRunner.ComputeSha256(ahciExe);
             string fsHash1 = ProcessRunner.ComputeSha256(fsExe);
             string consoleHash1 = ProcessRunner.ComputeSha256(consoleExe);
             string shellHash1 = ProcessRunner.ComputeSha256(shellExe);
@@ -123,6 +125,7 @@ namespace Basalt.Verify
             string benchRepro = Path.Combine(repoRoot, "artifacts", "obj", "RINGBENCH.repro.EXE");
             string picoRepro = Path.Combine(repoRoot, "artifacts", "obj", "PICOHOST.repro.EXE");
             string nvmeRepro = Path.Combine(repoRoot, "artifacts", "obj", "NVME.repro.EXE");
+            string ahciRepro = Path.Combine(repoRoot, "artifacts", "obj", "AHCI.repro.EXE");
             string fsRepro = Path.Combine(repoRoot, "artifacts", "obj", "FS.repro.EXE");
             string consoleRepro = Path.Combine(repoRoot, "artifacts", "obj", "CONSOLE.repro.EXE");
             string shellRepro = Path.Combine(repoRoot, "artifacts", "obj", "SHELL.repro.EXE");
@@ -156,6 +159,7 @@ namespace Basalt.Verify
             string benchHash2 = ProcessRunner.ComputeSha256(benchRepro);
             string picoHash2 = ProcessRunner.ComputeSha256(picoRepro);
             string nvmeHash2 = ProcessRunner.ComputeSha256(nvmeRepro);
+            string ahciHash2 = ProcessRunner.ComputeSha256(ahciRepro);
             string fsHash2 = ProcessRunner.ComputeSha256(fsRepro);
             string consoleHash2 = ProcessRunner.ComputeSha256(consoleRepro);
             string shellHash2 = ProcessRunner.ComputeSha256(shellRepro);
@@ -205,6 +209,10 @@ namespace Basalt.Verify
             if (!string.Equals(nvmeHash1, nvmeHash2, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException($"Reproducible /Brepro NVME.EXE mismatch: {nvmeHash1} != {nvmeHash2}");
+            }
+            if (!string.Equals(ahciHash1, ahciHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro AHCI.EXE mismatch: {ahciHash1} != {ahciHash2}");
             }
             if (!string.Equals(fsHash1, fsHash2, StringComparison.Ordinal))
             {
@@ -328,7 +336,7 @@ namespace Basalt.Verify
                 throw new InvalidOperationException("Shippable Base OS BOOTX64.EFI does not match deterministic verification kernel digest");
             }
 
-            Console.WriteLine($"[VERIFY] Reproducible /Brepro builds ok (boot={hash1.Substring(0, 12)} sup={supHash1.Substring(0, 12)} console={consoleHash1.Substring(0, 12)} sysqual={sysQualHash1.Substring(0, 12)} shell={shellHash1.Substring(0, 12)} pico={picoHash1.Substring(0, 12)} nvme={nvmeHash1.Substring(0, 12)} fs={fsHash1.Substring(0, 12)} gpu={gpuHash1.Substring(0, 12)} comp={compHash1.Substring(0, 12)} xhci={xhciHash1.Substring(0, 12)} net={netHash1.Substring(0, 12)})");
+            Console.WriteLine($"[VERIFY] Reproducible /Brepro builds ok (boot={hash1.Substring(0, 12)} sup={supHash1.Substring(0, 12)} console={consoleHash1.Substring(0, 12)} sysqual={sysQualHash1.Substring(0, 12)} shell={shellHash1.Substring(0, 12)} pico={picoHash1.Substring(0, 12)} nvme={nvmeHash1.Substring(0, 12)} ahci={ahciHash1.Substring(0, 12)} fs={fsHash1.Substring(0, 12)} gpu={gpuHash1.Substring(0, 12)} comp={compHash1.Substring(0, 12)} xhci={xhciHash1.Substring(0, 12)} net={netHash1.Substring(0, 12)})");
             return hash1;
         }
 
