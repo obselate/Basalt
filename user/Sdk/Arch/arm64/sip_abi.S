@@ -237,23 +237,30 @@ SipRdtsc:
     mrs x0, cntpct_el0
     ret
 
-.global RhpAssignRef
 .global RhpAssignRefArm64
-.global RhpCheckedAssignRef
 .global RhpCheckedAssignRefArm64
-RhpAssignRef:
 RhpAssignRefArm64:
-RhpCheckedAssignRef:
 RhpCheckedAssignRefArm64:
-    str x1, [x0]
+    stlr x15, [x14]
+    ret
+
+.global RhpAssignRef
+.global RhpCheckedAssignRef
+RhpAssignRef:
+RhpCheckedAssignRef:
+    stlr x1, [x0]
+    ret
+
+.global RhpByRefAssignRefArm64
+RhpByRefAssignRefArm64:
+    ldr x15, [x13], #8
+    stlr x15, [x14], #8
     ret
 
 .global RhpByRefAssignRef
-.global RhpByRefAssignRefArm64
 RhpByRefAssignRef:
-RhpByRefAssignRefArm64:
     ldr x2, [x1], #8
-    str x2, [x0], #8
+    stlr x2, [x0], #8
     ret
 
 .global RhpCheckedLockCmpXchg

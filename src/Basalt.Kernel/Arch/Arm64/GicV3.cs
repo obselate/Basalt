@@ -412,7 +412,7 @@ namespace Basalt.Kernel.Arch.Arm64
         /// <param name="itsDeviceId">Resolved ACPI IORT ITS DeviceID for this PCIe endpoint.</param>
         /// <param name="irteIndex">Zero-based Basalt interrupt slot index (0..1023).</param>
         /// <param name="cpuVector">Basalt device vector slot byte (0x40..0xDF) delivered on LPI arrival.</param>
-        /// <param name="msixEntryPhys">Physical address of the 16-byte PCIe MSI-X table entry.</param>
+        /// <param name="msixEntryPhys">Physical address of the 16-byte PCIe MSI-X table entry, or encoded legacy PCI MSI capability descriptor.</param>
         /// <param name="enable">True to bind and unmask, or false to mask and discard.</param>
         /// <returns>True once ITS command synchronization completed.</returns>
         internal static bool ProgramDeviceLpiAndMsix(
@@ -429,10 +429,20 @@ namespace Basalt.Kernel.Arch.Arm64
 
             uint eventId = irteIndex & 31u;
             uint lpiIntId = LpiBaseIntId + irteIndex;
+            bool isLegacyMsi = (msixEntryPhys & 1UL) != 0UL;
+            ulong ecamFuncPhys = msixEntryPhys & 0x0000_FFFF_FFFF_FFFEUL;
+            byte msiCapOffset = (byte)((msixEntryPhys >> 48) & 0xFFUL);
 
             if (!enable)
             {
-                KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 1u);
+                if (isLegacyMsi)
+                {
+                    PciConfig.ProgramMsiCapability(ecamFuncPhys, msiCapOffset, 0u, 0u, 0, enable: false);
+                }
+                else
+                {
+                    KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 1u);
+                }
                 SubmitItsCommand(0x0FUL | ((ulong)itsDeviceId << 32), eventId, 0UL, 0UL);
                 SubmitItsSync();
                 fixed (LpiVectorMapStorage* map = &_lpiToCpuVector)
@@ -468,11 +478,24 @@ namespace Basalt.Kernel.Arch.Arm64
             }
 
             ulong translaterPhys = GitsBasePhys + 0x10040UL;
-            KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 1u);
-            KernelPlatform.WriteMmioU32(msixEntryPhys + 0UL, (uint)(translaterPhys & 0xFFFF_FFFFUL));
-            KernelPlatform.WriteMmioU32(msixEntryPhys + 4UL, (uint)(translaterPhys >> 32));
-            KernelPlatform.WriteMmioU32(msixEntryPhys + 8UL, eventId);
-            KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 0u);
+            if (isLegacyMsi)
+            {
+                PciConfig.ProgramMsiCapability(
+                    ecamFuncPhys,
+                    msiCapOffset,
+                    (uint)(translaterPhys & 0xFFFF_FFFFUL),
+                    (uint)(translaterPhys >> 32),
+                    (ushort)eventId,
+                    enable: true);
+            }
+            else
+            {
+                KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 1u);
+                KernelPlatform.WriteMmioU32(msixEntryPhys + 0UL, (uint)(translaterPhys & 0xFFFF_FFFFUL));
+                KernelPlatform.WriteMmioU32(msixEntryPhys + 4UL, (uint)(translaterPhys >> 32));
+                KernelPlatform.WriteMmioU32(msixEntryPhys + 8UL, eventId);
+                KernelPlatform.WriteMmioU32(msixEntryPhys + 12UL, 0u);
+            }
             return true;
         }
 
