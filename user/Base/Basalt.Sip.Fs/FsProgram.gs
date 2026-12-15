@@ -4,7 +4,7 @@ import Basalt.Sip.Common
 import Basalt.Sip.Heap
 import System.Runtime.InteropServices
 
-/// Ring-3 G# BasaltFS v1 filesystem service multiplexing up to 15 client sessions over zero-copy VMO rings and BLK.NVME.
+/// Ring-3 G# BasaltFS v2 filesystem service multiplexing up to 32 capability-scoped client sessions over zero-copy VMO rings and BLK.*.
 public shared class FsProgram {
     /// Virtual base address for the 4 KiB Supervisor control session ring.
     private const CtrlRingBase uint64 = 0x0000008003000000UL
@@ -15,11 +15,11 @@ public shared class FsProgram {
     /// Virtual base address for the 4 KiB WaitSetWait handle-array VMO.
     private const WaitArrayVaddr uint64 = 0x0000008003020000UL
 
-    /// Virtual base address for mapped client 4 KiB filesystem session rings.
+    /// Virtual base address for mapped client 4 KiB filesystem session rings (32 slots = 128 KiB).
     private const ClientRingBase uint64 = 0x0000008003200000UL
 
-    /// Maximum concurrent filesystem client sessions supported.
-    private const MaxClients int32 = 15
+    /// Maximum concurrent filesystem client sessions supported (including capability-scoped subtree sessions).
+    private const MaxClients int32 = 32
 
     /// Primary SIP entry point invoked by SipStart with the Supervisor bootstrap control channel in slot 0.
     /// @param childBootEp Packed Supervisor control channel endpoint handle.
@@ -79,8 +79,10 @@ public shared class FsProgram {
         SipAbi.MemoryFence()
         let _ = SipAbi.RingSignal(childBootEp)
 
-        let clientEp = [15]uint64{}
-        let clientRingVmo = [15]uint64{}
+        let clientEp = [32]uint64{}
+        let clientRingVmo = [32]uint64{}
+        let clientRootInode = [32]uint32{}
+        let clientRights = [32]uint32{}
 
         var running = true
         while running {
@@ -109,7 +111,15 @@ public shared class FsProgram {
             ) {
                 didWork = true
                 if opCode == SipServiceProtocol.CtrlOpAcceptClient {
-                    let st = AcceptClient(childBootEp, clientEp, clientRingVmo)
+                    let st = AcceptClient(
+                        childBootEp,
+                        BasaltFsVolume.InodeRoot,
+                        SipServiceProtocol.FsSessionRightsAll,
+                        clientEp,
+                        clientRingVmo,
+                        clientRootInode,
+                        clientRights
+                    )
                     let _ = SipServiceProtocol.PushResponseAndSignal(
                         childBootEp,
                         CtrlRingBase,
@@ -155,7 +165,8 @@ public shared class FsProgram {
             while s < MaxClients {
                 if clientEp[s] != 0UL {
                     if SipAbi.FastChannelPoll(clientEp[s]) == -10L {
-                        CloseClient(s, clientEp, clientRingVmo)
+                        volume.OnClientDisconnected(s)
+                        CloseClient(s, clientEp, clientRingVmo, clientRootInode, clientRights)
                         didWork = true
                     } else {
                         let ringAddr = ClientRingBase + (uint64(s) * 4096UL)
@@ -178,10 +189,17 @@ public shared class FsProgram {
                             var r3 uint64 = 0UL
                             let st = DispatchFsOp(
                                 volume,
-                                clientEp[s],
+                                s,
+                                clientEp,
+                                clientRingVmo,
+                                clientRootInode,
+                                clientRights,
+                                ringAddr,
                                 opCode,
+                                flags,
                                 arg0,
                                 arg1,
+                                arg2,
                                 name0,
                                 name1,
                                 out r0,
@@ -230,7 +248,8 @@ public shared class FsProgram {
                     s = 0
                     while s < MaxClients {
                         if clientEp[s] != 0UL && SipAbi.FastChannelPoll(clientEp[s]) == -10L {
-                            CloseClient(s, clientEp, clientRingVmo)
+                            volume.OnClientDisconnected(s)
+                            CloseClient(s, clientEp, clientRingVmo, clientRootInode, clientRights)
                         }
                         s = s + 1
                     }
@@ -243,23 +262,34 @@ public shared class FsProgram {
         var c int32 = 0
         while c < MaxClients {
             if clientEp[c] != 0UL {
-                CloseClient(c, clientEp, clientRingVmo)
+                CloseClient(c, clientEp, clientRingVmo, clientRootInode, clientRights)
             }
             c = c + 1
         }
+        SipHeap.Release(clientEp)
+        SipHeap.Release(clientRingVmo)
+        SipHeap.Release(clientRootInode)
+        SipHeap.Release(clientRights)
         volume.Shutdown()
         SipHeap.Release(volume)
         CleanupBootstrap(0UL, ctrlRingVmo, dirEp, dirRingVmo, waitVmo, 0UL)
     }
 
-    /// Dispatches one BasaltFS v1 client RPC against <paramref name="volume"/>.
-    /// @param volume Mounted BasaltFS v1 volume manager instance.
-    /// @param ep Client session channel endpoint handle for handle transfers.
+    /// Dispatches one BasaltFS v2 client RPC while strictly enforcing the caller session's subtree root inode and capability rights mask.
+    /// @param volume Mounted BasaltFS v2 volume manager.
+    /// @param slot Caller client session slot index (0..31).
+    /// @param clientEp Active client endpoint handle table.
+    /// @param clientRingVmo Active client ring VMO table.
+    /// @param clientRootInode Per-session locked subtree root directory inode table.
+    /// @param clientRights Per-session capability rights bitmask table.
+    /// @param ringAddr Mapped 4 KiB virtual base address of the caller's session ring.
     /// @param opCode Filesystem operation code.
+    /// @param flags Request flags bitmask.
     /// @param arg0 First request argument word.
     /// @param arg1 Second request argument word.
-    /// @param name0 First 8-byte inline ASCII name chunk.
-    /// @param name1 Second 8-byte inline ASCII name chunk.
+    /// @param arg2 Third request argument word.
+    /// @param name0 Inline chunk 0 or ring path byte offset.
+    /// @param name1 Inline chunk 1 or ring path byte length.
     /// @param outR0 Receives response Res0.
     /// @param outR1 Receives response Res1.
     /// @param outR2 Receives response Res2.
@@ -267,10 +297,17 @@ public shared class FsProgram {
     /// @returns Signed RPC status code.
     private func DispatchFsOp(
         volume BasaltFsVolume,
-        ep uint64,
+        slot int32,
+        clientEp[]uint64,
+        clientRingVmo[]uint64,
+        clientRootInode[]uint32,
+        clientRights[]uint32,
+        ringAddr uint64,
         opCode uint32,
+        flags uint32,
         arg0 uint64,
         arg1 uint64,
+        arg2 uint64,
         name0 uint64,
         name1 uint64,
         out outR0 uint64,
@@ -283,24 +320,124 @@ public shared class FsProgram {
         outR2 = 0UL
         outR3 = 0UL
 
+        let ep = clientEp[slot]
+        let rootIno = clientRootInode[slot]
+        let rights = clientRights[slot]
+        let canRead = (rights & SipServiceProtocol.FsSessionRightRead) != 0U
+        let canWrite = (rights & SipServiceProtocol.FsSessionRightWrite) != 0U
+        let isAdmin = (rights & SipServiceProtocol.FsSessionRightAdmin) != 0U
+
         if opCode == SipServiceProtocol.FsOpStatVolume {
+            if !canRead {
+                return SipServiceProtocol.RpcErrDenied
+            }
             volume.StatVolume(out outR0, out outR1, out outR2, out outR3)
             return SipServiceProtocol.RpcOk
         }
+        if opCode == SipServiceProtocol.FsOpQueryBackend {
+            if !canRead {
+                return SipServiceProtocol.RpcErrDenied
+            }
+            volume.QueryBackend(out outR0, out outR1, out outR2, out outR3)
+            return SipServiceProtocol.RpcOk
+        }
+        if opCode == SipServiceProtocol.FsOpOpenScopedSession {
+            let targetDir = uint32(arg0)
+            let reqRights = uint32(arg1)
+            var newEp uint64 = 0UL
+            var newRing uint64 = 0UL
+            if !SipServiceProtocol.RecvHandleBlocking(ep, out newEp) || !SipServiceProtocol.RecvHandleBlocking(
+                ep,
+                out newRing
+            ) {
+                if newEp != 0UL {
+                    let _ = SipAbi.CapRevoke(newEp, 0UL)
+                }
+                if newRing != 0UL {
+                    let _ = SipAbi.CapRevoke(newRing, 1UL)
+                }
+                return SipServiceProtocol.RpcErrInvalid
+            }
+            if reqRights == 0U || (reqRights & (rights ^ 0xFFFFFFFFU)) != 0U || !volume.IsLiveDirectoryInSubtree(
+                targetDir,
+                rootIno
+            ) {
+                let _ = SipAbi.CapRevoke(newEp, 0UL)
+                let _ = SipAbi.CapRevoke(newRing, 1UL)
+                return SipServiceProtocol.RpcErrDenied
+            }
+            return InstallAcceptedClient(
+                newEp,
+                newRing,
+                targetDir,
+                reqRights,
+                clientEp,
+                clientRingVmo,
+                clientRootInode,
+                clientRights
+            )
+        }
+        if opCode == SipServiceProtocol.FsOpLookupPath {
+            if !canRead {
+                return SipServiceProtocol.RpcErrDenied
+            }
+            return volume.LookupPath(
+                rootIno,
+                uint32(arg0),
+                flags,
+                ringAddr,
+                name0,
+                name1,
+                out outR0,
+                out outR1,
+                out outR2,
+                out outR3
+            )
+        }
+        if opCode == SipServiceProtocol.FsOpStatEntry {
+            if !canRead {
+                return SipServiceProtocol.RpcErrDenied
+            }
+            return volume.StatEntry(rootIno, uint32(arg0), out outR0, out outR1, out outR2, out outR3)
+        }
         if opCode == SipServiceProtocol.FsOpMkdir {
-            return volume.MakeDirectory(uint32(arg0), name0, name1, out outR0, out outR1)
+            if !canWrite || !volume.IsInSubtree(uint32(arg0), rootIno) {
+                return SipServiceProtocol.RpcErrDenied
+            }
+            return volume.MakeDirectory(uint32(arg0), flags, ringAddr, name0, name1, out outR0, out outR1)
         }
         if opCode == SipServiceProtocol.FsOpWriteFile {
             var srcGrant uint64 = 0UL
             if !SipServiceProtocol.RecvHandleBlocking(ep, out srcGrant) {
                 return SipServiceProtocol.RpcErrInvalid
             }
-            return volume.WriteFileFromVmo(uint32(arg0), arg1, name0, name1, srcGrant, out outR0, out outR1, out outR2)
+            if !canWrite || !volume.IsInSubtree(uint32(arg0), rootIno) {
+                let _ = SipAbi.CapRevoke(srcGrant, 1UL)
+                return SipServiceProtocol.RpcErrDenied
+            }
+            return volume.WriteFileFromVmo(
+                uint32(arg0),
+                arg1,
+                flags,
+                ringAddr,
+                name0,
+                name1,
+                srcGrant,
+                out outR0,
+                out outR1,
+                out outR2
+            )
         }
         if opCode == SipServiceProtocol.FsOpReadFileRoVmo {
+            if !canRead {
+                return SipServiceProtocol.RpcErrDenied
+            }
             var roGrant uint64 = 0UL
             let st = volume.OpenFileReadOnlyVmo(
+                rootIno,
                 uint32(arg0),
+                flags,
+                ringAddr,
                 name0,
                 name1,
                 out roGrant,
@@ -322,9 +459,71 @@ public shared class FsProgram {
             if !SipServiceProtocol.RecvHandleBlocking(ep, out outGrant) {
                 return SipServiceProtocol.RpcErrInvalid
             }
-            return volume.ListDirectory(uint32(arg0), outGrant, out outR0)
+            if !canRead {
+                let _ = SipAbi.CapRevoke(outGrant, 1UL)
+                return SipServiceProtocol.RpcErrDenied
+            }
+            return volume.ListDirectoryLegacy(rootIno, uint32(arg0), outGrant, out outR0)
+        }
+        if opCode == SipServiceProtocol.FsOpListDirUtf8 {
+            var outGrant uint64 = 0UL
+            if !SipServiceProtocol.RecvHandleBlocking(ep, out outGrant) {
+                return SipServiceProtocol.RpcErrInvalid
+            }
+            if !canRead {
+                let _ = SipAbi.CapRevoke(outGrant, 1UL)
+                return SipServiceProtocol.RpcErrDenied
+            }
+            return volume.ListDirectoryUtf8(rootIno, uint32(arg0), arg1, arg2, outGrant, out outR0, out outR1)
+        }
+        if opCode == SipServiceProtocol.FsOpOpenWriteStream {
+            if !canWrite || !volume.IsInSubtree(uint32(arg0), rootIno) {
+                return SipServiceProtocol.RpcErrDenied
+            }
+            return volume.OpenWriteStream(slot, uint32(arg0), flags, ringAddr, name0, name1, out outR0)
+        }
+        if opCode == SipServiceProtocol.FsOpWriteStreamChunk {
+            var chunkGrant uint64 = 0UL
+            if !SipServiceProtocol.RecvHandleBlocking(ep, out chunkGrant) {
+                return SipServiceProtocol.RpcErrInvalid
+            }
+            if !canWrite {
+                let _ = SipAbi.CapRevoke(chunkGrant, 1UL)
+                return SipServiceProtocol.RpcErrDenied
+            }
+            return volume.WriteStreamChunk(slot, arg0, arg1, chunkGrant, out outR0)
+        }
+        if opCode == SipServiceProtocol.FsOpCommitWriteStream {
+            if !canWrite {
+                return SipServiceProtocol.RpcErrDenied
+            }
+            return volume.CommitWriteStream(slot, arg0, out outR0, out outR1, out outR2)
+        }
+        if opCode == SipServiceProtocol.FsOpReadRange {
+            var outGrant uint64 = 0UL
+            if !SipServiceProtocol.RecvHandleBlocking(ep, out outGrant) {
+                return SipServiceProtocol.RpcErrInvalid
+            }
+            if !canRead {
+                let _ = SipAbi.CapRevoke(outGrant, 1UL)
+                return SipServiceProtocol.RpcErrDenied
+            }
+            return volume.ReadFileRange(rootIno, uint32(arg0), arg1, arg2, outGrant, out outR0, out outR1, out outR2)
+        }
+        if opCode == SipServiceProtocol.FsOpSyncVolume {
+            if !canWrite && !isAdmin {
+                return SipServiceProtocol.RpcErrDenied
+            }
+            let st = volume.SyncVolume()
+            if st == SipServiceProtocol.RpcOk {
+                volume.StatVolume(out outR0, out outR1, out outR2, out outR3)
+            }
+            return st
         }
         if opCode == SipServiceProtocol.FsOpRemountFromDisk {
+            if !isAdmin {
+                return SipServiceProtocol.RpcErrDenied
+            }
             let st = volume.RemountFromDisk()
             if st == SipServiceProtocol.RpcOk {
                 volume.StatVolume(out outR0, out outR1, out outR2, out outR3)
@@ -332,34 +531,60 @@ public shared class FsProgram {
             return st
         }
         if opCode == SipServiceProtocol.FsOpUnlink {
-            return volume.UnlinkFile(uint32(arg0), name0, name1, out outR0, out outR1)
+            if !canWrite || !volume.IsInSubtree(uint32(arg0), rootIno) {
+                return SipServiceProtocol.RpcErrDenied
+            }
+            return volume.UnlinkFile(uint32(arg0), flags, ringAddr, name0, name1, out outR0, out outR1)
         }
         if opCode == SipServiceProtocol.FsOpRmdir {
-            return volume.RemoveDirectory(uint32(arg0), name0, name1, out outR0, out outR1)
+            if !canWrite || !volume.IsInSubtree(uint32(arg0), rootIno) {
+                return SipServiceProtocol.RpcErrDenied
+            }
+            return volume.RemoveDirectory(uint32(arg0), flags, ringAddr, name0, name1, out outR0, out outR1)
         }
         if opCode == SipServiceProtocol.FsOpRename {
-            return volume.RenameEntry(uint32(arg0), uint32(arg1), name0, name1, out outR0)
+            if !canWrite || !volume.IsInSubtree(uint32(arg0), rootIno) || !volume.IsInSubtree(uint32(arg1), rootIno) {
+                return SipServiceProtocol.RpcErrDenied
+            }
+            return volume.RenameEntry(uint32(arg0), uint32(arg1), flags, ringAddr, name0, name1, out outR0)
         }
         if opCode == SipServiceProtocol.FsOpFormatVolume {
+            if !isAdmin {
+                return SipServiceProtocol.RpcErrDenied
+            }
             let st = volume.FormatVolume(arg0)
             if st == SipServiceProtocol.RpcOk {
                 volume.StatVolume(out outR0, out outR1, out outR2, out outR3)
             }
             return st
         }
-        if opCode == SipServiceProtocol.FsOpQueryBackend {
-            volume.QueryBackend(out outR0, out outR1, out outR2, out outR3)
-            return SipServiceProtocol.RpcOk
+        if opCode == SipServiceProtocol.FsOpSimulatePowerLoss {
+            if !isAdmin {
+                return SipServiceProtocol.RpcErrDenied
+            }
+            return volume.SimulatePowerLossAndRecover(arg0, arg1, uint32(arg2), out outR0, out outR1, out outR2)
         }
         return SipServiceProtocol.RpcErrInvalid
     }
 
-    /// Receives a linearly transferred client FS session endpoint and ring VMO grant into a free slot.
+    /// Receives a linearly transferred client FS session endpoint and ring VMO grant from Supervisor and installs it into a free slot.
     /// @param ctrlEp Supervisor control channel endpoint handle.
+    /// @param scopedRoot Locked subtree root directory inode for the new session.
+    /// @param sessionRights Capability rights bitmask for the new session.
     /// @param clientEp Active client endpoint table.
     /// @param clientRingVmo Active client ring VMO grant table.
-    /// @returns RpcOk on success, or an explicit negative RPC error code.
-    private func AcceptClient(ctrlEp uint64, clientEp[]uint64, clientRingVmo[]uint64) int32 {
+    /// @param clientRootInode Per-session locked subtree root inode table.
+    /// @param clientRights Per-session capability rights table.
+    /// @returns RpcOk on success, or negative RPC status.
+    private func AcceptClient(
+        ctrlEp uint64,
+        scopedRoot uint32,
+        sessionRights uint32,
+        clientEp[]uint64,
+        clientRingVmo[]uint64,
+        clientRootInode[]uint32,
+        clientRights[]uint32
+    ) int32 {
         var ep uint64 = 0UL
         var ringVmo uint64 = 0UL
         if !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out ep) || !SipServiceProtocol.RecvHandleBlocking(
@@ -374,7 +599,38 @@ public shared class FsProgram {
             }
             return SipServiceProtocol.RpcErrInvalid
         }
+        return InstallAcceptedClient(
+            ep,
+            ringVmo,
+            scopedRoot,
+            sessionRights,
+            clientEp,
+            clientRingVmo,
+            clientRootInode,
+            clientRights
+        )
+    }
 
+    /// Maps an accepted client session ring VMO into an unused session slot and records its subtree root and rights.
+    /// @param ep Client channel endpoint handle.
+    /// @param ringVmo Client session ring VMO grant handle.
+    /// @param scopedRoot Locked subtree root directory inode.
+    /// @param sessionRights Capability rights bitmask.
+    /// @param clientEp Active client endpoint table.
+    /// @param clientRingVmo Active client ring VMO table.
+    /// @param clientRootInode Per-session locked subtree root table.
+    /// @param clientRights Per-session rights bitmask table.
+    /// @returns RpcOk on success, or negative RPC status.
+    private func InstallAcceptedClient(
+        ep uint64,
+        ringVmo uint64,
+        scopedRoot uint32,
+        sessionRights uint32,
+        clientEp[]uint64,
+        clientRingVmo[]uint64,
+        clientRootInode[]uint32,
+        clientRights[]uint32
+    ) int32 {
         var slot int32 = -1
         var i int32 = 0
         while i < MaxClients {
@@ -400,6 +656,8 @@ public shared class FsProgram {
 
         clientEp[slot] = ep
         clientRingVmo[slot] = ringVmo
+        clientRootInode[slot] = scopedRoot
+        clientRights[slot] = sessionRights
         return SipServiceProtocol.RpcOk
     }
 
@@ -407,7 +665,15 @@ public shared class FsProgram {
     /// @param slot Zero-based client session slot index.
     /// @param clientEp Active client endpoint table.
     /// @param clientRingVmo Active client ring VMO grant table.
-    private func CloseClient(slot int32, clientEp[]uint64, clientRingVmo[]uint64) void {
+    /// @param clientRootInode Per-session locked subtree root table.
+    /// @param clientRights Per-session rights bitmask table.
+    private func CloseClient(
+        slot int32,
+        clientEp[]uint64,
+        clientRingVmo[]uint64,
+        clientRootInode[]uint32,
+        clientRights[]uint32
+    ) void {
         let ringAddr = ClientRingBase + (uint64(slot) * 4096UL)
         if clientRingVmo[slot] != 0UL {
             let _ = SipAbi.VmoUnmap(0UL, clientRingVmo[slot], ringAddr, 0UL, 4096UL)
@@ -418,6 +684,8 @@ public shared class FsProgram {
             let _ = SipAbi.CapRevoke(clientEp[slot], 0UL)
             clientEp[slot] = 0UL
         }
+        clientRootInode[slot] = 0U
+        clientRights[slot] = 0U
     }
 
     /// Releases bootstrap mappings and handles cleanly, optionally reporting a startup error code.

@@ -102,6 +102,12 @@ public shared class SystemPacingRunner {
             return false
         }
 
+        let fsV2Diag = FsScalabilityRunner.ExecuteAndVerify(ctx, seed)
+        if fsV2Diag != 1UL {
+            outScalePacingOk = fsV2Diag
+            return false
+        }
+
         outScalePacingOk = 1UL
         return true
     }

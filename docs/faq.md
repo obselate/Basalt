@@ -41,3 +41,19 @@ Standard classes (NVMe, USB 2.0/3.x xHCI controllers, hubs, keyboards, mice, USB
 ## Why doesn't the console copy Linux shell syntax?
 
 Unix shells mix decades of inconsistent flags and fragile text scraping. Basalt uses one `<noun> <verb> [target] [key:value]` grammar with structured tables and four universal pipe stages (`where`, `sort`, `select`, `take`), while still letting you run unmodified Linux or Windows CLI tools when needed.
+
+## How do `.bpkg` packages avoid `npm`, Linux `/usr/lib`, and `NixOS` store bloat?
+
+Authors compile standard `.csproj` or `.gsproj` projects with `dotnet publish` NativeAOT, where whole-program dead-code trimming strips unused library code down to roughly 35 to 160 KB per core service. Each package installs into one clean `/pkgs/<publisher>.<name>/` folder with zero runtime dependency solver, zero `/nix/store` hash paths, and zero garbage collection. Heavy subsystems (`GPU.VK`, `UI.COMP`, `NET.EXE`, `FS.EXE`) are shared over Ring-3 IPC rather than bundled per app, and identical read-only assets can deduplicate by `SHA-256` hash in `BasaltFS v2`.
+
+## Why pair `Ed25519` with post-quantum `ML-DSA-65` for package signing?
+
+Classically, `Ed25519` remains strong, but any elliptic-curve signature alone is vulnerable to future quantum computers running Shor's algorithm. Pairing `Ed25519` with NIST FIPS 204 `ML-DSA-65` adds only ~3.4 KB per bundle and forces an attacker to break both classical curves and post-quantum lattices. Publisher keys pin `<publisher>.*` namespaces on first install, while local developer builds auto-sign with a local machine key for zero ceremony.
+
+## Can Basalt run JIT `.NET` applications or only NativeAOT?
+
+Base OS services stay 100% NativeAOT for fast startup and zero JIT attack surface. Standard JIT `.NET` workloads can still run through an optional `basalt.dotnet.jit` package because Ring 0 already supports strict `W^X` `RW` to `RX` page transitions (`MapProt.Replace`, never simultaneous `RWX`), gated by an explicit `codegen.wx` capability in `manifest.json`.
+
+## How do file formats, duplicate filenames, and foreign disk formats work?
+
+`BasaltFS v2` stores any raw byte stream, while user actions (`file read`, `file info`, `file open`, `task run`, `pkg install`) validate actual header magic bytes instead of trusting filename extensions or a registry, passing only a single-file handle to declared viewer apps. Same-directory duplicate names fail with `RpcErrExists` on create/mkdir/rename or swap atomically via Copy-on-Write on overwrite. Foreign filesystems like NTFS or ext4 are left untouched by `FS.EXE` and can be added as unprivileged Ring-3 `.bpkg` drivers bound only to one partition block ring.

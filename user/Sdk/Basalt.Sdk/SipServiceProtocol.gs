@@ -74,6 +74,12 @@ public shared class SipServiceProtocol {
     /// RPC status code indicating an underlying hardware or DMA I/O error.
     public const RpcErrIo int32 = -12
 
+    /// RPC status code indicating a payload exceeds the single-VMO whole-file limit and requires streaming range I/O.
+    public const RpcErrTooLarge int32 = -13
+
+    /// RPC status code indicating an unrecognized or unsupported volume or file format.
+    public const RpcErrUnsupportedFormat int32 = -14
+
     /// Directory opcode requesting brokered peer-to-peer connection to a registered service tag.
     public const DirOpConnect uint32 = 1U
 
@@ -131,8 +137,8 @@ public shared class SipServiceProtocol {
     /// Deterministic QEMU verification NVMe serial prefix ("deadbeef") authorizing whole-disk qualification I/O.
     public const QemuNvmeSerialMagic uint64 = 0x6665656264616564UL
 
-    /// BasaltFS v1 committed superblock magic identifying a dedicated Basalt volume on LBA 0 or LBA 8.
-    public const BasaltFsSuperblockMagic uint64 = 0xBA5A174653563031UL
+    /// BasaltFS v2 committed superblock magic identifying a dedicated Basalt volume on LBA 0 or LBA 8.
+    public const BasaltFsSuperblockMagic uint64 = 0xBA5A174653563032UL
 
     /// Byte size of the persistent supervisor-owned RAM-disk fallback VMO (64 MiB = 131,072 512-byte sectors).
     public const RamDiskBytes uint64 = 67108864UL
@@ -175,6 +181,69 @@ public shared class SipServiceProtocol {
 
     /// Confirmation guard magic required in Arg0 of FsOpFormatVolume ("FORMATOK").
     public const FormatConfirmMagic uint64 = 0x4B4F54414D524F46UL
+
+    /// BasaltFS v2 opcode minting a subtree-locked attenuated client session over transferred (serverEp, serverRingGrant).
+    public const FsOpOpenScopedSession uint32 = 12U
+
+    /// BasaltFS v2 opcode resolving a relative or absolute UTF-8 path against a base directory inode inside FS.EXE.
+    public const FsOpLookupPath uint32 = 13U
+
+    /// BasaltFS v2 opcode querying inode kind, byte length, content hash, and parent inode identifier.
+    public const FsOpStatEntry uint32 = 14U
+
+    /// BasaltFS v2 opcode listing variable-length 8-byte-aligned UTF-8 directory entries with pagination cursor into an output VMO.
+    public const FsOpListDirUtf8 uint32 = 15U
+
+    /// BasaltFS v2 opcode opening a chunked multi-GiB write stream under a parent directory for a leaf UTF-8 filename.
+    public const FsOpOpenWriteStream uint32 = 16U
+
+    /// BasaltFS v2 opcode appending up to 4 MiB of chunk bytes from a caller VMO grant to an active write stream.
+    public const FsOpWriteStreamChunk uint32 = 17U
+
+    /// BasaltFS v2 opcode atomically committing a write stream to its directory entry and persisting A/B CoW metadata.
+    public const FsOpCommitWriteStream uint32 = 18U
+
+    /// BasaltFS v2 opcode reading up to 4 MiB from an arbitrary byte offset of a regular file into a caller writable VMO grant.
+    public const FsOpReadRange uint32 = 19U
+
+    /// BasaltFS v2 opcode flushing any pending deferred-sync Copy-on-Write transaction atomically to disk.
+    public const FsOpSyncVolume uint32 = 20U
+
+    /// Controlled admin-only fault-injection opcode simulating mid-commit power loss tearing and disk remount recovery.
+    public const FsOpSimulatePowerLoss uint32 = 250U
+
+    /// Request flag indicating Name0 holds the session-ring byte offset (>= 0x840) and Name1 holds the UTF-8 path byte length.
+    public const FsFlagRingPath uint32 = 1U
+
+    /// Request flag deferring immediate superblock flush so batched Copy-on-Write updates commit on FsOpSyncVolume or checkpoint.
+    public const FsFlagNoSync uint32 = 2U
+
+    /// Request flag rejecting file creation when an entry with the same name already exists in the parent directory.
+    public const FsFlagCreateExclusive uint32 = 4U
+
+    /// Request flag permitting atomic regular-file replacement during FsOpRename when destination is an existing regular file.
+    public const FsFlagReplaceExisting uint32 = 8U
+
+    /// Byte offset inside each 4 KiB SPSC session ring VMO reserved for zero-extra-VMO UTF-8 path arguments (+0x840..+0xFFF).
+    public const RingPathOffset uint64 = 0x840UL
+
+    /// Maximum byte length of a UTF-8 path stored inside the upper region of a 4 KiB session ring VMO.
+    public const RingPathMaxBytes uint32 = 1024U
+
+    /// Maximum byte length of one validated UTF-8 filename component in BasaltFS v2.
+    public const MaxUtf8NameBytes uint32 = 255U
+
+    /// Scoped FS session right permitting read, lookup, stat, and directory listing inside the session subtree.
+    public const FsSessionRightRead uint32 = 1U
+
+    /// Scoped FS session right permitting file creation, mutation, rename, unlink, and mkdir inside the session subtree.
+    public const FsSessionRightWrite uint32 = 2U
+
+    /// Scoped FS session right permitting volume format, remount, protected system writes, and admin fault-injection gates.
+    public const FsSessionRightAdmin uint32 = 4U
+
+    /// Full root FS session rights bitmask (Read | Write | Admin).
+    public const FsSessionRightsAll uint32 = 7U
 
     /// Initializes a 4 KiB SPSC session ring VMO header and clears its sequence cursors.
     /// @param ringVaddr Mapped 4 KiB virtual base address of the session ring VMO.
@@ -454,8 +523,16 @@ public shared class SipServiceProtocol {
     /// @param vaddr Mapped readable Ring-3 virtual base address.
     /// @param byteLen Exact number of bytes to hash.
     /// @returns 64-bit FNV-1a content hash.
-    public func ComputeFnv1a64(vaddr uint64, byteLen uint64) uint64 {
-        var hash uint64 = 0xCBF29CE484222325UL
+    public func ComputeFnv1a64(vaddr uint64, byteLen uint64) uint64 ->
+    ComputeFnv1a64Continue(0xCBF29CE484222325UL, vaddr, byteLen)
+
+    /// Continues a streaming 64-bit FNV-1a digest from <paramref name="seed"/> over <paramref name="byteLen"/> bytes at <paramref name="vaddr"/>.
+    /// @param seed Running 64-bit FNV-1a state (use 0xCBF29CE484222325UL initially).
+    /// @param vaddr Mapped readable Ring-3 virtual base address.
+    /// @param byteLen Exact number of bytes to fold into the digest.
+    /// @returns Updated 64-bit FNV-1a content hash.
+    public func ComputeFnv1a64Continue(seed uint64, vaddr uint64, byteLen uint64) uint64 {
+        var hash = seed
         var i uint64 = 0UL
         while i < byteLen {
             let b = uint64(SipAbi.ReadU8(vaddr + i))
@@ -463,6 +540,117 @@ public shared class SipServiceProtocol {
             i = i + 1UL
         }
         return hash
+    }
+
+    /// Copies a UTF-8 path slice into the upper path area of a 4 KiB SPSC session ring VMO.
+    /// @param ringVaddr Mapped 4 KiB client session ring virtual base address.
+    /// @param src Source byte array containing UTF-8 path bytes.
+    /// @param off Starting offset inside <paramref name="src"/>.
+    /// @param len Byte length to copy (1..1024).
+    /// @returns True when the slice fit inside the ring path buffer and was written cleanly.
+    public func WriteRingPathSlice(ringVaddr uint64, src[]uint8, off int32, len int32) bool {
+        if len <= 0 || uint32(len) > RingPathMaxBytes {
+            return false
+        }
+        var i int32 = 0
+        while i < len {
+            SipAbi.WriteU8(ringVaddr + RingPathOffset + uint64(i), src[off + i])
+            i = i + 1
+        }
+        SipAbi.MemoryFence()
+        return true
+    }
+
+    /// Copies a UTF-8 path from mapped Ring-3 memory into the upper path area of a 4 KiB SPSC session ring VMO.
+    /// @param ringVaddr Mapped 4 KiB client session ring virtual base address.
+    /// @param srcVaddr Readable Ring-3 source address.
+    /// @param byteLen Byte length to copy (1..1024).
+    /// @returns True when the bytes fit inside the ring path buffer and were copied cleanly.
+    public func WriteRingPathMemory(ringVaddr uint64, srcVaddr uint64, byteLen uint32) bool {
+        if byteLen == 0U || byteLen > RingPathMaxBytes {
+            return false
+        }
+        SipAbi.MemCopy(ringVaddr + RingPathOffset, srcVaddr, uint64(byteLen))
+        SipAbi.MemoryFence()
+        return true
+    }
+
+    /// Validates one BasaltFS v2 UTF-8 filename component (1..255 bytes, no NUL, no '/', not '.' or '..', and strictly well-formed UTF-8).
+    /// @param vaddr Mapped readable virtual base address of the filename bytes.
+    /// @param byteLen Exact byte length of the filename component.
+    /// @returns True when the byte sequence is a legal BasaltFS v2 component name.
+    public func IsValidUtf8Name(vaddr uint64, byteLen uint32) bool {
+        if byteLen == 0U || byteLen > MaxUtf8NameBytes {
+            return false
+        }
+        if byteLen == 1U && SipAbi.ReadU8(vaddr) == 0x2EU {
+            return false
+        }
+        if byteLen == 2U && SipAbi.ReadU8(vaddr) == 0x2EU && SipAbi.ReadU8(vaddr + 1UL) == 0x2EU {
+            return false
+        }
+
+        var i uint32 = 0U
+        while i < byteLen {
+            let b0 = uint32(SipAbi.ReadU8(vaddr + uint64(i)))
+            if b0 == 0U || b0 == 0x2FU {
+                return false
+            }
+            if b0 < 0x80U {
+                i = i + 1U
+                continue
+            }
+            if b0 >= 0xC2U && b0 <= 0xDFU {
+                if (i + 1U) >= byteLen {
+                    return false
+                }
+                let b1 = uint32(SipAbi.ReadU8(vaddr + uint64(i + 1U)))
+                if (b1 & 0xC0U) != 0x80U {
+                    return false
+                }
+                i = i + 2U
+                continue
+            }
+            if b0 >= 0xE0U && b0 <= 0xEFU {
+                if (i + 2U) >= byteLen {
+                    return false
+                }
+                let b1 = uint32(SipAbi.ReadU8(vaddr + uint64(i + 1U)))
+                let b2 = uint32(SipAbi.ReadU8(vaddr + uint64(i + 2U)))
+                if (b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U {
+                    return false
+                }
+                if b0 == 0xE0U && b1 < 0xA0U {
+                    return false
+                }
+                if b0 == 0xEDU && b1 >= 0xA0U {
+                    return false
+                }
+                i = i + 3U
+                continue
+            }
+            if b0 >= 0xF0U && b0 <= 0xF4U {
+                if (i + 3U) >= byteLen {
+                    return false
+                }
+                let b1 = uint32(SipAbi.ReadU8(vaddr + uint64(i + 1U)))
+                let b2 = uint32(SipAbi.ReadU8(vaddr + uint64(i + 2U)))
+                let b3 = uint32(SipAbi.ReadU8(vaddr + uint64(i + 3U)))
+                if (b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U || (b3 & 0xC0U) != 0x80U {
+                    return false
+                }
+                if b0 == 0xF0U && b1 < 0x90U {
+                    return false
+                }
+                if b0 == 0xF4U && b1 >= 0x90U {
+                    return false
+                }
+                i = i + 4U
+                continue
+            }
+            return false
+        }
+        return true
     }
 
     /// Encodes two 8-byte ASCII name chunks into a 16-byte buffer at <paramref name="dstVaddr"/>.
