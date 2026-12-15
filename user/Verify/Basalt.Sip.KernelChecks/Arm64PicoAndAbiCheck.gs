@@ -10,8 +10,11 @@ public shared class Arm64PicoAndAbiCheck {
     /// Fixed Ring-3 virtual base for Pico revoked trap-frame check.
     private const RevokeTfBase uint64 = 0x0000008000300000UL
 
-    /// Fixed Ring-3 virtual base for Pico adversarial child code VMO.
+    /// Fixed Ring-3 virtual base for Pico adversarial child code VMO inside child tasks.
     private const ChildCodeBase uint64 = 0x0000002000000000UL
+
+    /// Pre-warmed Ring-3 scratch window inside the root task for copying child code pages.
+    private const CodeStageBase uint64 = 0x0000008004000000UL
 
     /// Fixed Ring-3 virtual base for fault channel ring VMO.
     private const FaultRingBase uint64 = 0x0000008003000000UL
@@ -188,11 +191,11 @@ public shared class Arm64PicoAndAbiCheck {
         var codeMap uint64 = 0UL
         let srcStart = CheckPayloadBindings.GetPicoAdvCodeStart()
         let srcLen = CheckPayloadBindings.GetPicoAdvCodeEnd() - srcStart
-        if SipAbi.VmoMap(0UL, codeVmo, ChildCodeBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out codeMap) != 0L {
+        if SipAbi.VmoMap(0UL, codeVmo, CodeStageBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out codeMap) != 0L {
             return false
         }
-        SipAbi.MemCopy(ChildCodeBase, srcStart, srcLen)
-        let _ = SipAbi.VmoUnmap(0UL, codeVmo, ChildCodeBase, 0UL, 4096UL)
+        SipAbi.MemCopy(CodeStageBase, srcStart, srcLen)
+        let _ = SipAbi.VmoUnmap(0UL, codeVmo, CodeStageBase, 0UL, 4096UL)
 
         var childTask uint64 = 0UL
         var childTh uint64 = 0UL
@@ -276,11 +279,11 @@ public shared class Arm64PicoAndAbiCheck {
 
         let srcStart = CheckPayloadBindings.GetPicoAdvCodeStart()
         let srcLen = CheckPayloadBindings.GetPicoAdvCodeEnd() - srcStart
-        if SipAbi.VmoMap(0UL, codeVmo, ChildCodeBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L {
+        if SipAbi.VmoMap(0UL, codeVmo, CodeStageBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L {
             return false
         }
-        SipAbi.MemCopy(ChildCodeBase, srcStart, srcLen)
-        let _ = SipAbi.VmoUnmap(0UL, codeVmo, ChildCodeBase, 0UL, 4096UL)
+        SipAbi.MemCopy(CodeStageBase, srcStart, srcLen)
+        let _ = SipAbi.VmoUnmap(0UL, codeVmo, CodeStageBase, 0UL, 4096UL)
 
         var childTask uint64 = 0UL
         var childTh uint64 = 0UL
