@@ -418,7 +418,7 @@ public shared class AhciController {
         )
     }
 
-    /// Scans the SATA drive GPT header for a dedicated BasaltFS v1 partition or authorizes whole-disk qualification on QEMU test serial.
+    /// Scans the SATA drive for a whole-disk BasaltFS v2 superblock, a dedicated BasaltFS GPT partition, or QEMU test-serial authorization.
     /// @param abarVirt Mapped ABAR virtual base address.
     /// @param portBase Mapped active port register base address.
     /// @param portBit Single-bit port mask for HBA.IS acknowledgement.
@@ -450,7 +450,24 @@ public shared class AhciController {
             return false
         }
 
+        if totalSectors >= 64UL && SipAbi.ReadU64(scratchVaddr) == SipServiceProtocol.BasaltFsSuperblockMagic {
+            outPartBaseLba = 0UL
+            outVisibleBlocks = totalSectors
+            return true
+        }
+
         let gptSig = SipAbi.ReadU64(scratchVaddr + 512UL)
+        if gptSig != SipServiceProtocol.GptHeaderMagic && totalSectors >= 64UL {
+            SipAbi.MemZero(scratchVaddr, 4096UL)
+            if SubmitDmaExt(abarVirt, portBase, portBit, hbaIrq, tscHz, false, 8UL, 8UL, scratchIova) && SipAbi.ReadU64(
+                scratchVaddr
+            ) == SipServiceProtocol.BasaltFsSuperblockMagic {
+                outPartBaseLba = 0UL
+                outVisibleBlocks = totalSectors
+                return true
+            }
+        }
+
         if gptSig == SipServiceProtocol.GptHeaderMagic {
             let partEntryLba = SipAbi.ReadU64(scratchVaddr + 512UL + 72UL)
             let rawNumEntries = SipAbi.ReadU32(scratchVaddr + 512UL + 80UL)

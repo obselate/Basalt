@@ -564,6 +564,13 @@ public shared class FsProgram {
             }
             return volume.SimulatePowerLossAndRecover(arg0, arg1, uint32(arg2), out outR0, out outR1, out outR2)
         }
+        if opCode == SipServiceProtocol.FsOpSetAllocGroupHint {
+            if !isAdmin {
+                return SipServiceProtocol.RpcErrDenied
+            }
+            volume.SetAllocGroupHint(arg0, out outR0)
+            return SipServiceProtocol.RpcOk
+        }
         return SipServiceProtocol.RpcErrInvalid
     }
 

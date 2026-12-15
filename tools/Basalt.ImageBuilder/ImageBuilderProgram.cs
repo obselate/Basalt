@@ -456,7 +456,7 @@ namespace Basalt.ImageBuilder
         /// <param name="picoHostExe">Compiled PICOHOST.EXE Ring-3 G# SIP path.</param>
         /// <param name="nvmeExe">Compiled NVME.EXE Ring-3 G# NVMe driver SIP path.</param>
         /// <param name="ahciExe">Compiled AHCI.EXE Ring-3 G# SATA AHCI driver SIP path.</param>
-        /// <param name="fsExe">Compiled FS.EXE Ring-3 G# BasaltFS v1 filesystem SIP path.</param>
+        /// <param name="fsExe">Compiled FS.EXE Ring-3 G# BasaltFS v2 filesystem SIP path.</param>
         /// <param name="consoleExe">Compiled CONSOLE.EXE Ring-3 G# Shippable Base text console SIP path.</param>
         /// <param name="shellExe">Compiled SHELL.EXE Ring-3 G# desktop shell SIP path.</param>
         /// <param name="sysQualExe">Compiled SYSQUAL.EXE Ring-3 G# system qualification driver SIP path.</param>

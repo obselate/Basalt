@@ -103,7 +103,7 @@ public shared class DynamicAppRunner {
     /// Per-sandbox private writable section VMOs for APPDX12.EXE.
     private var _dx12PrivVmos[]uint64 = [16]uint64{}
 
-    /// Stages all 7 dynamic shared-library and DirectX 12 binaries into BasaltFS v1, runs APPCPP.ELF and APPDX12.EXE concurrently, verifies compositor and vendor GPU VRAM scanout parity, and verifies persisted outputs after cold NVMe remount.
+    /// Stages all 7 dynamic shared-library and DirectX 12 binaries into BasaltFS v2, runs APPCPP.ELF and APPDX12.EXE concurrently, verifies compositor and vendor GPU VRAM scanout parity, and verifies persisted outputs after cold NVMe remount.
     /// @param ctx Active shell execution context.
     /// @param tscHz Calibrated platform TSC frequency in Hz.
     /// @param picoHostImgVmo Read-only derived VMO grant of PICOHOST.EXE.
@@ -550,7 +550,7 @@ public shared class DynamicAppRunner {
         return true
     }
 
-    /// Forces a cold BasaltFS v1 remount from NVMe and verifies persisted 16-byte outputs from APPCPP.ELF and APPDX12.EXE.
+    /// Forces a cold BasaltFS v2 remount from NVMe and verifies persisted 16-byte outputs from APPCPP.ELF and APPDX12.EXE.
     /// @param ctx Active shell execution context.
     /// @param cppDir Capability-scoped directory inode for APPCPP.ELF.
     /// @param dx12Dir Capability-scoped directory inode for APPDX12.EXE.

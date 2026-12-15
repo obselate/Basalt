@@ -3,7 +3,7 @@ package Basalt.Sip.PicoHost
 import Basalt.Sip.Common
 import System.Runtime.InteropServices
 
-/// Projects 7 read-only PE32+ boundary DLLs (ntdll, kernelbase, user32, vulkan-1, ucrtbase, dxgi, d3d12), loads relocated user-mode PE32+ DLL dependency graphs from BasaltFS v1 into PEB->Ldr, and exports Win64 APIs.
+/// Projects 7 read-only PE32+ boundary DLLs (ntdll, kernelbase, user32, vulkan-1, ucrtbase, dxgi, d3d12), loads relocated user-mode PE32+ DLL dependency graphs from BasaltFS v2 into PEB->Ldr, and exports Win64 APIs.
 public shared class Win64ModuleProjector {
     /// Virtual base address of the projected read-only ntdll.dll PE32+ image.
     public const NtdllBase uint64 = 0x0000006FFF000000UL
@@ -319,7 +319,7 @@ public shared class Win64ModuleProjector {
         return 0UL
     }
 
-    /// Resolves a module base or dynamically loads and relocates a user-mode PE32+ DLL graph from BasaltFS v1 in topological order.
+    /// Resolves a module base or dynamically loads and relocates a user-mode PE32+ DLL graph from BasaltFS v2 in topological order.
     /// @param dllNamePtr Null-terminated ASCII DLL name pointer.
     /// @param runDllMainDirect True when called from runtime LoadLibrary* to run pending DllMain(DLL_PROCESS_ATTACH) callbacks immediately in topological order.
     /// @returns Mapped PE32+ base address, or 0 on failure.
@@ -546,7 +546,7 @@ public shared class Win64ModuleProjector {
         return ResolveExportByDllAndName(dllBuf, symBuf)
     }
 
-    /// Resolves a Win64 import by DLL name and function name, dynamically loading user-mode PE32+ DLLs from BasaltFS v1 when needed.
+    /// Resolves a Win64 import by DLL name and function name, dynamically loading user-mode PE32+ DLLs from BasaltFS v2 when needed.
     /// @param dllNamePtr Null-terminated ASCII DLL name pointer.
     /// @param fnNamePtr Null-terminated ASCII function name pointer.
     /// @returns Resolved Win64 callable function address, or 0 if unresolved.
@@ -616,7 +616,7 @@ public shared class Win64ModuleProjector {
         return 0U
     }
 
-    /// Implements kernelbase.dll CreateFileA opening read-only or writable files strictly inside the capability-scoped BasaltFS v1 directory.
+    /// Implements kernelbase.dll CreateFileA opening read-only or writable files strictly inside the capability-scoped BasaltFS v2 directory.
     /// @param lpFileName Null-terminated ASCII file path pointer.
     /// @param dwDesiredAccess Requested Win32 access mask (GENERIC_WRITE=0x40000000).
     /// @param dwShareMode Requested share mode.
@@ -667,7 +667,7 @@ public shared class Win64ModuleProjector {
         return WinFileHandleBase + uint64(slot)
     }
 
-    /// Implements kernelbase.dll DeleteFileA removing a regular file inside the capability-scoped BasaltFS v1 directory.
+    /// Implements kernelbase.dll DeleteFileA removing a regular file inside the capability-scoped BasaltFS v2 directory.
     /// @param lpFileName Null-terminated ASCII file path pointer.
     /// @returns 1 (TRUE) on success, or 0 (FALSE) on error or denial.
     @UnmanagedCallersOnly(EntryPoint: "PicoWin_DeleteFileA")
@@ -753,7 +753,7 @@ public shared class Win64ModuleProjector {
     @UnmanagedCallersOnly(EntryPoint: "PicoWin_GetCurrentThreadId")
     public func WinGetCurrentThreadId() uint32 -> PicoSyncTable.GetSlotTid(PicoSyncTable.SlotFromCurrentWinTeb())
 
-    /// Implements kernelbase.dll GetFileSizeEx querying exact byte length of an open BasaltFS v1 file handle.
+    /// Implements kernelbase.dll GetFileSizeEx querying exact byte length of an open BasaltFS v2 file handle.
     /// @param hFile Open Win32 file handle returned by CreateFileA.
     /// @param lpFileSize Output pointer to 64-bit LARGE_INTEGER receiving exact file size.
     /// @returns 1 (TRUE) on success, or 0 (FALSE) on invalid handle.
@@ -793,7 +793,7 @@ public shared class Win64ModuleProjector {
         return ResolveModuleBase(asciiBuf)
     }
 
-    /// Implements kernelbase.dll LoadLibraryA loading a projected or user-mode PE32+ DLL from BasaltFS v1 and invoking DllMain.
+    /// Implements kernelbase.dll LoadLibraryA loading a projected or user-mode PE32+ DLL from BasaltFS v2 and invoking DllMain.
     /// @param lpLibFileName Null-terminated ASCII DLL filename pointer.
     /// @returns Loaded HMODULE base address, or 0 on failure.
     @UnmanagedCallersOnly(EntryPoint: "PicoWin_LoadLibraryA")
@@ -942,7 +942,7 @@ public shared class Win64ModuleProjector {
         return 1U
     }
 
-    /// Implements kernelbase.dll ReadFile reading from an open BasaltFS v1 file handle or blocking ticklessly on stdin QuitGate.
+    /// Implements kernelbase.dll ReadFile reading from an open BasaltFS v2 file handle or blocking ticklessly on stdin QuitGate.
     /// @param hFile Win32 file handle or STD_INPUT_HANDLE.
     /// @param lpBuffer Writable guest destination buffer.
     /// @param nNumberOfBytesToRead Maximum bytes to read.
@@ -1069,7 +1069,7 @@ public shared class Win64ModuleProjector {
         let _ = PicoSyncTable.FutexWake(address, 2147483647U)
     }
 
-    /// Implements kernelbase.dll WriteFile writing to an open BasaltFS v1 file handle or capturing stdout completion digests.
+    /// Implements kernelbase.dll WriteFile writing to an open BasaltFS v2 file handle or capturing stdout completion digests.
     /// @param hFile Target handle (STD_OUTPUT_HANDLE, STD_ERROR_HANDLE, 1, or VFS file handle).
     /// @param lpBuffer Readable guest source buffer.
     /// @param nNumberOfBytesToWrite Byte count to write.

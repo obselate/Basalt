@@ -14,8 +14,8 @@ public shared class FsScalabilityRunner {
     /// Virtual mapping base for 4 MiB streaming chunk and directory listing scratch buffers.
     private const StreamScratchBase uint64 = 0x0000008021000000UL
 
-    /// Number of subdirectories created under the scalability test root (16 x 640 = 10,240 dynamic inodes).
-    private const SubDirCount int32 = 16
+    /// Number of subdirectories created under the scalability test root (26 x 640 = 16,640 dynamic inodes crossing Level-2 InodeTree idx2 == 1 at 16,384).
+    private const SubDirCount int32 = 26
 
     /// Number of entries created inside each subdirectory (exceeds single leaf capacity to force 510-bucket DIR2 promotion).
     private const EntriesPerSubDir int32 = 640
@@ -68,6 +68,16 @@ public shared class FsScalabilityRunner {
         let streamSt = VerifyMultiGroupStreamingFile(ctx, qualDir, seed)
         if streamSt != 1UL {
             return streamSt
+        }
+
+        let highAgSt = VerifyHighGroupAnd64BitLba(ctx, qualDir, seed)
+        if highAgSt != 1UL {
+            return highAgSt
+        }
+
+        let flagsSt = VerifyFlagsRenameAndStreamAbort(ctx, qualDir, seed)
+        if flagsSt != 1UL {
+            return flagsSt
         }
 
         let scopeSt = VerifyScopedSessions(ctx)
@@ -366,17 +376,45 @@ public shared class FsScalabilityRunner {
         return 1UL
     }
 
-    /// Creates 10,240 dynamic inodes across 16 subdirectories (forcing DIR2 510-bucket promotion), remounts from disk, verifies paginated FsOpListDirUtf8 and O(1) lookups, and removes all 10,256 directories cleanly.
+    /// Creates 16,640 dynamic inodes across 26 subdirectories (crossing Level-2 InodeTree idx2 == 1 at 16,384 and forcing DIR2 510-bucket promotion), remounts from disk, verifies paginated FsOpListDirUtf8 and O(1) lookups, removes all directories, and verifies _freeStack inode recycling.
     /// @param ctx Active shell execution context.
     /// @param qualDir Parent test directory inode.
     /// @returns 1UL on pass, or 0xDEAD952x on failure.
     private func VerifyTenThousandDynamicInodes(ctx ShellContext, qualDir uint32) uint64 {
-        let subDirs = [16]uint32{}
+        let subDirs = [26]uint32{}
         let nameBuf = [32]uint8{}
         var r0 uint64 = 0UL
         var r1 uint64 = 0UL
         var r2 uint64 = 0UL
         var r3 uint64 = 0UL
+
+        var baseTotal uint64 = 0UL
+        var baseUsed uint64 = 0UL
+        var baseLive uint64 = 0UL
+        var baseGen uint64 = 0UL
+        let stBase = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpStatVolume,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out baseTotal,
+            out baseUsed,
+            out baseLive,
+            out baseGen
+        )
+        if stBase != SipServiceProtocol.RpcOk {
+            SipHeap.Release(subDirs)
+            SipHeap.Release(nameBuf)
+            return 0xDEAD951FUL
+        }
+        var maxInodeSeen uint32 = 0U
 
         var d int32 = 0
         while d < SubDirCount {
@@ -407,6 +445,9 @@ public shared class FsScalabilityRunner {
                 return 0xDEAD9520UL
             }
             subDirs[d] = uint32(r0)
+            if uint32(r0) > maxInodeSeen {
+                maxInodeSeen = uint32(r0)
+            }
 
             var e int32 = 0
             while e < EntriesPerSubDir {
@@ -436,9 +477,17 @@ public shared class FsScalabilityRunner {
                     SipHeap.Release(nameBuf)
                     return 0xDEAD9521UL
                 }
+                if uint32(r0) > maxInodeSeen {
+                    maxInodeSeen = uint32(r0)
+                }
                 e = e + 1
             }
             d = d + 1
+        }
+        if maxInodeSeen < 16384U {
+            SipHeap.Release(subDirs)
+            SipHeap.Release(nameBuf)
+            return 0xDEAD952CUL
         }
 
         let syncSt = SipServiceProtocol.CallSessionBlocking(
@@ -638,19 +687,49 @@ public shared class FsScalabilityRunner {
         )
         SipHeap.Release(subDirs)
         SipHeap.Release(nameBuf)
-        return if finalSync == SipServiceProtocol.RpcOk {
-            1UL
-        } else {
-            0xDEAD952BUL
+        if finalSync != SipServiceProtocol.RpcOk {
+            return 0xDEAD952BUL
         }
+
+        var recycledDir uint32 = 0U
+        if !MkdirLiteral(ctx, qualDir, "recycled_slot_check", 0U, out recycledDir) ||
+            recycledDir <= 6U ||
+            recycledDir > maxInodeSeen {
+            return 0xDEAD952DUL
+        }
+        if !RmdirLiteral(ctx, qualDir, "recycled_slot_check", 0U) {
+            return 0xDEAD952EUL
+        }
+        let stAfter = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpStatVolume,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if stAfter != SipServiceProtocol.RpcOk || r2 != baseLive {
+            return 0xDEAD952FUL
+        }
+        return 1UL
     }
 
-    /// Creates fragmented non-contiguous free holes and verifies a multi-extent file (> 4 inline extents spilling into ExtentTreeRootBlk) persists accurately across cold remount.
+    /// Creates 532 4 KiB files, unlinks 266 odd holes, writes a 267-block fragmented file spanning 4 inline extents + 256 ExtentLeaf[0] + 7 ExtentLeaf[1] extents, verifies cold remount full read and cross-leaf FsOpReadRange, and reclaims all blocks.
     /// @param ctx Active shell execution context.
     /// @param qualDir Parent test directory inode.
     /// @param seed Deterministic 64-bit boot seed.
     /// @returns 1UL on pass, or 0xDEAD953x on failure.
     private func VerifyFragmentedExtentFile(ctx ShellContext, qualDir uint32, seed uint64) uint64 {
+        let holeTotal int32 = 532
         var pageVmo uint64 = 0UL
         var mapped uint64 = 0UL
         if SipAbi.VmoCreate(4096UL, out pageVmo) != 0L || SipAbi.VmoMap(
@@ -670,13 +749,14 @@ public shared class FsScalabilityRunner {
 
         let nameBuf = [32]uint8{}
         let roRights = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
+        let rwRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
         var r0 uint64 = 0UL
         var r1 uint64 = 0UL
         var r2 uint64 = 0UL
         var r3 uint64 = 0UL
 
         var i int32 = 0
-        while i < 12 {
+        while i < holeTotal {
             SipAbi.WriteU64(StreamScratchBase, seed ^ uint64(i))
             var grant uint64 = 0UL
             if SipAbi.VmoGrant(pageVmo, roRights, out grant) != 0L || !SipServiceProtocol.SendHandleBlocking(
@@ -724,7 +804,7 @@ public shared class FsScalabilityRunner {
         let _ = SipAbi.CapRevoke(pageVmo, 1UL)
 
         i = 1
-        while i < 12 {
+        while i < holeTotal {
             var nLen int32 = 0
             TextBuf.AppendLiteral(nameBuf, ref nLen, 32, "hole_")
             TextBuf.AppendU64(nameBuf, ref nLen, 32, uint64(i))
@@ -765,9 +845,29 @@ public shared class FsScalabilityRunner {
             out r2,
             out r3
         )
+        var usedBeforeFrag uint64 = 0UL
+        let _ = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpStatVolume,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out usedBeforeFrag,
+            out r2,
+            out r3
+        )
 
         var bigVmo uint64 = 0UL
-        let fragBytes uint64 = 49152UL
+        let fragBytes uint64 = 267UL * 4096UL
+        let sliceOff uint64 = (259UL * 4096UL) + 137UL
+        let sliceLen uint64 = 8192UL
         if SipAbi.VmoCreate(fragBytes, out bigVmo) != 0L || SipAbi.VmoMap(
             0UL,
             bigVmo,
@@ -789,6 +889,7 @@ public shared class FsScalabilityRunner {
             w = w + 1UL
         }
         let expectedHash = SipServiceProtocol.ComputeFnv1a64(StreamScratchBase, fragBytes)
+        let expectedSliceHash = SipServiceProtocol.ComputeFnv1a64(StreamScratchBase + sliceOff, sliceLen)
         let _ = SipAbi.VmoUnmap(0UL, bigVmo, StreamScratchBase, 0UL, fragBytes)
 
         var bigGrant uint64 = 0UL
@@ -880,12 +981,66 @@ public shared class FsScalabilityRunner {
         }
         let _ = SipAbi.CapRevoke(roVmo, 1UL)
 
+        var rangeVmo uint64 = 0UL
+        var rangeGrant uint64 = 0UL
+        if SipAbi.VmoCreate(sliceLen, out rangeVmo) != 0L || SipAbi.VmoGrant(
+            rangeVmo,
+            rwRights,
+            out rangeGrant
+        ) != 0L ||
+            !SipServiceProtocol
+            .SendHandleBlocking(ctx.FsEp, rangeGrant) {
+            if rangeGrant != 0UL {
+                let _ = SipAbi.CapRevoke(rangeGrant, 1UL)
+            }
+            if rangeVmo != 0UL {
+                let _ = SipAbi.CapRevoke(rangeVmo, 1UL)
+            }
+            SipHeap.Release(nameBuf)
+            return 0xDEAD9539UL
+        }
+        let rrSt = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpReadRange,
+            0U,
+            ctx.AllocReqId(),
+            uint64(fragInode),
+            sliceOff,
+            sliceLen,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        var sliceOk = false
+        if rrSt == SipServiceProtocol.RpcOk && r0 == sliceLen && SipAbi.VmoMap(
+            0UL,
+            rangeVmo,
+            StreamScratchBase,
+            0UL,
+            sliceLen,
+            SipAbi.ProtRead,
+            out mapped
+        ) == 0L {
+            sliceOk = SipServiceProtocol.ComputeFnv1a64(StreamScratchBase, sliceLen) == expectedSliceHash
+            let _ = SipAbi.VmoUnmap(0UL, rangeVmo, StreamScratchBase, 0UL, sliceLen)
+        }
+        let _ = SipAbi.CapRevoke(rangeVmo, 1UL)
+        if !sliceOk {
+            SipHeap.Release(nameBuf)
+            return 0xDEAD953AUL
+        }
+
         let _ = SipServiceProtocol.WriteRingPathSlice(ctx.FsRingVaddr, nameBuf, 0, fLen)
         let _ = SipServiceProtocol.CallSessionBlocking(
             ctx.FsEp,
             ctx.FsRingVaddr,
             SipServiceProtocol.FsOpUnlink,
-            SipServiceProtocol.FsFlagRingPath | SipServiceProtocol.FsFlagNoSync,
+            SipServiceProtocol.FsFlagRingPath,
             ctx.AllocReqId(),
             uint64(qualDir),
             0UL,
@@ -898,8 +1053,30 @@ public shared class FsScalabilityRunner {
             out r2,
             out r3
         )
+        var usedAfterFrag uint64 = 0UL
+        let _ = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpStatVolume,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out usedAfterFrag,
+            out r2,
+            out r3
+        )
+        if usedAfterFrag > usedBeforeFrag {
+            SipHeap.Release(nameBuf)
+            return 0xDEAD953BUL
+        }
         i = 0
-        while i < 12 {
+        while i < holeTotal {
             var nLen int32 = 0
             TextBuf.AppendLiteral(nameBuf, ref nLen, 32, "hole_")
             TextBuf.AppendU64(nameBuf, ref nLen, 32, uint64(i))
@@ -1451,10 +1628,1147 @@ public shared class FsScalabilityRunner {
             return 0xDEAD9557UL
         }
 
+        let travBuf = [32]uint8{}
+        var travLen int32 = 0
+        TextBuf.AppendLiteral(travBuf, ref travLen, 32, "../../../../system")
+        let _ = SipServiceProtocol.WriteRingPathSlice(ScopedRingBaseB, travBuf, 0, travLen)
+        SipHeap.Release(travBuf)
+        let clampSt = SipServiceProtocol.CallSessionBlocking(
+            roEp,
+            ScopedRingBaseB,
+            SipServiceProtocol.FsOpLookupPath,
+            SipServiceProtocol.FsFlagRingPath,
+            ctx.AllocReqId(),
+            uint64(appDir),
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(travLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if clampSt == SipServiceProtocol.RpcOk && r0 == 2UL {
+            CloseScopedSession(roEp, roRingVmo, ScopedRingBaseB)
+            CloseScopedSession(rwEp, rwRingVmo, ScopedRingBaseA)
+            let _ = RmdirLiteral(ctx, appsId, "scoped_app", 0U)
+            return 0xDEAD9559UL
+        }
+
+        let fmtDeny = SipServiceProtocol.CallSessionBlocking(
+            rwEp,
+            ScopedRingBaseA,
+            SipServiceProtocol.FsOpFormatVolume,
+            0U,
+            ctx.AllocReqId(),
+            SipServiceProtocol.FormatConfirmMagic,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let remDeny = SipServiceProtocol.CallSessionBlocking(
+            rwEp,
+            ScopedRingBaseA,
+            SipServiceProtocol.FsOpRemountFromDisk,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let tearDeny = SipServiceProtocol.CallSessionBlocking(
+            rwEp,
+            ScopedRingBaseA,
+            SipServiceProtocol.FsOpSimulatePowerLoss,
+            0U,
+            ctx.AllocReqId(),
+            SipServiceProtocol.CrashInjectMagic,
+            1UL,
+            uint64(appDir),
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let hintDeny = SipServiceProtocol.CallSessionBlocking(
+            rwEp,
+            ScopedRingBaseA,
+            SipServiceProtocol.FsOpSetAllocGroupHint,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if fmtDeny != SipServiceProtocol.RpcErrDenied ||
+            remDeny != SipServiceProtocol.RpcErrDenied ||
+            tearDeny != SipServiceProtocol.RpcErrDenied ||
+            hintDeny != SipServiceProtocol
+            .RpcErrDenied {
+            CloseScopedSession(roEp, roRingVmo, ScopedRingBaseB)
+            CloseScopedSession(rwEp, rwRingVmo, ScopedRingBaseA)
+            let _ = RmdirLiteral(ctx, appsId, "scoped_app", 0U)
+            return 0xDEAD955AUL
+        }
+
         CloseScopedSession(roEp, roRingVmo, ScopedRingBaseB)
         CloseScopedSession(rwEp, rwRingVmo, ScopedRingBaseA)
         if !RmdirLiteral(ctx, appsId, "scoped_app", 0U) {
             return 0xDEAD9558UL
+        }
+        return 1UL
+    }
+
+    /// Exercises 2-level GroupDescLeaf materialization (leafIdx >= 1) and 64-bit NVMe LBA DMA (lbaHigh != 0 above 2 TiB on 16 TiB sparse volumes) with cold remount readback and block reclamation.
+    /// @param ctx Active shell execution context.
+    /// @param qualDir Parent test directory inode.
+    /// @param seed Deterministic 64-bit boot seed.
+    /// @returns 1UL on pass, or 0xDEAD957x on failure.
+    private func VerifyHighGroupAnd64BitLba(ctx ShellContext, qualDir uint32, seed uint64) uint64 {
+        var groupCount uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let qSt = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpSetAllocGroupHint,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out groupCount,
+            out r1,
+            out r2,
+            out r3
+        )
+        if qSt != SipServiceProtocol.RpcOk || groupCount == 0UL {
+            return 0xDEAD9570UL
+        }
+        if groupCount <= 256UL {
+            return 1UL
+        }
+
+        var live0 uint64 = 0UL
+        var used0 uint64 = 0UL
+        var r0 uint64 = 0UL
+        let st0 = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpStatVolume,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out used0,
+            out live0,
+            out r3
+        )
+        if st0 != SipServiceProtocol.RpcOk {
+            return 0xDEAD9571UL
+        }
+
+        let targetGroup = groupCount - 1UL
+        let setSt = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpSetAllocGroupHint,
+            0U,
+            ctx.AllocReqId(),
+            targetGroup,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if setSt != SipServiceProtocol.RpcOk {
+            return 0xDEAD9572UL
+        }
+
+        var highDir uint32 = 0U
+        if !MkdirLiteral(ctx, qualDir, "high_ag_dir", 0U, out highDir) || highDir == 0U {
+            let _ = SipServiceProtocol.CallSessionBlocking(
+                ctx.FsEp,
+                ctx.FsRingVaddr,
+                SipServiceProtocol.FsOpSetAllocGroupHint,
+                0U,
+                ctx.AllocReqId(),
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            )
+            return 0xDEAD9573UL
+        }
+
+        let fileBytes uint64 = 65536UL
+        let sliceOff uint64 = 4096UL + 77UL
+        let sliceLen uint64 = 8192UL
+        var fileVmo uint64 = 0UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoCreate(fileBytes, out fileVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            fileVmo,
+            StreamScratchBase,
+            0UL,
+            fileBytes,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            if fileVmo != 0UL {
+                let _ = SipAbi.CapRevoke(fileVmo, 1UL)
+            }
+            let _ = RmdirLiteral(ctx, qualDir, "high_ag_dir", 0U)
+            return 0xDEAD9574UL
+        }
+        var w uint64 = 0UL
+        while w < (fileBytes >> 3) {
+            SipAbi.WriteU64(StreamScratchBase + (w * 8UL), (seed ^ 0x1671B00000000000UL) + (w * 0xBF58476D1CE4E5B9UL))
+            w = w + 1UL
+        }
+        let expectedHash = SipServiceProtocol.ComputeFnv1a64(StreamScratchBase, fileBytes)
+        let expectedSliceHash = SipServiceProtocol.ComputeFnv1a64(StreamScratchBase + sliceOff, sliceLen)
+        let _ = SipAbi.VmoUnmap(0UL, fileVmo, StreamScratchBase, 0UL, fileBytes)
+
+        let roRights = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
+        let rwRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        var grant uint64 = 0UL
+        if SipAbi.VmoGrant(fileVmo, roRights, out grant) != 0L || !SipServiceProtocol.SendHandleBlocking(
+            ctx.FsEp,
+            grant
+        ) {
+            if grant != 0UL {
+                let _ = SipAbi.CapRevoke(grant, 1UL)
+            }
+            let _ = SipAbi.CapRevoke(fileVmo, 1UL)
+            let _ = RmdirLiteral(ctx, qualDir, "high_ag_dir", 0U)
+            return 0xDEAD9575UL
+        }
+        let nameBuf = [32]uint8{}
+        var nLen int32 = 0
+        TextBuf.AppendLiteral(nameBuf, ref nLen, 32, "high_lba64.bin")
+        let _ = SipServiceProtocol.WriteRingPathSlice(ctx.FsRingVaddr, nameBuf, 0, nLen)
+        let wSt = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpWriteFile,
+            SipServiceProtocol.FsFlagRingPath,
+            ctx.AllocReqId(),
+            uint64(highDir),
+            fileBytes,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(nLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let _ = SipAbi.CapRevoke(fileVmo, 1UL)
+        if wSt != SipServiceProtocol.RpcOk || r2 != expectedHash {
+            SipHeap.Release(nameBuf)
+            let _ = RmdirLiteral(ctx, qualDir, "high_ag_dir", 0U)
+            return 0xDEAD9576UL
+        }
+        let highFileInode = uint32(r0)
+
+        var usedWithFile uint64 = 0UL
+        let _ = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpStatVolume,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out usedWithFile,
+            out r2,
+            out r3
+        )
+
+        let remSt = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpRemountFromDisk,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if remSt != SipServiceProtocol.RpcOk {
+            SipHeap.Release(nameBuf)
+            return 0xDEAD9577UL
+        }
+
+        let statSt = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpStatEntry,
+            0U,
+            ctx.AllocReqId(),
+            uint64(highFileInode),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if statSt != SipServiceProtocol.RpcOk ||
+            r0 != 2UL ||
+            r1 != fileBytes ||
+            r2 != expectedHash ||
+            r3 != uint64(highDir) {
+            SipHeap.Release(nameBuf)
+            return 0xDEAD9578UL
+        }
+
+        let roSt = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpReadFileRoVmo,
+            0U,
+            ctx.AllocReqId(),
+            uint64(highFileInode),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        var roVmo uint64 = 0UL
+        if roSt != SipServiceProtocol.RpcOk ||
+            r1 != fileBytes ||
+            r2 != expectedHash ||
+            !SipServiceProtocol
+            .RecvHandleBlocking(ctx.FsEp, out roVmo) {
+            if roVmo != 0UL {
+                let _ = SipAbi.CapRevoke(roVmo, 1UL)
+            }
+            SipHeap.Release(nameBuf)
+            return 0xDEAD9579UL
+        }
+        var roOk = false
+        if SipAbi.VmoMap(0UL, roVmo, StreamScratchBase, 0UL, fileBytes, SipAbi.ProtRead, out mapped) == 0L {
+            roOk = SipServiceProtocol.ComputeFnv1a64(StreamScratchBase, fileBytes) == expectedHash
+            let _ = SipAbi.VmoUnmap(0UL, roVmo, StreamScratchBase, 0UL, fileBytes)
+        }
+        let _ = SipAbi.CapRevoke(roVmo, 1UL)
+        if !roOk {
+            SipHeap.Release(nameBuf)
+            return 0xDEAD957AUL
+        }
+
+        var rangeVmo uint64 = 0UL
+        var rangeGrant uint64 = 0UL
+        if SipAbi.VmoCreate(sliceLen, out rangeVmo) != 0L || SipAbi.VmoGrant(
+            rangeVmo,
+            rwRights,
+            out rangeGrant
+        ) != 0L ||
+            !SipServiceProtocol
+            .SendHandleBlocking(ctx.FsEp, rangeGrant) {
+            if rangeGrant != 0UL {
+                let _ = SipAbi.CapRevoke(rangeGrant, 1UL)
+            }
+            if rangeVmo != 0UL {
+                let _ = SipAbi.CapRevoke(rangeVmo, 1UL)
+            }
+            SipHeap.Release(nameBuf)
+            return 0xDEAD957BUL
+        }
+        let rrSt = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpReadRange,
+            0U,
+            ctx.AllocReqId(),
+            uint64(highFileInode),
+            sliceOff,
+            sliceLen,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        var sliceOk = false
+        if rrSt == SipServiceProtocol.RpcOk && r0 == sliceLen && SipAbi.VmoMap(
+            0UL,
+            rangeVmo,
+            StreamScratchBase,
+            0UL,
+            sliceLen,
+            SipAbi.ProtRead,
+            out mapped
+        ) == 0L {
+            sliceOk = SipServiceProtocol.ComputeFnv1a64(StreamScratchBase, sliceLen) == expectedSliceHash
+            let _ = SipAbi.VmoUnmap(0UL, rangeVmo, StreamScratchBase, 0UL, sliceLen)
+        }
+        let _ = SipAbi.CapRevoke(rangeVmo, 1UL)
+        if !sliceOk {
+            SipHeap.Release(nameBuf)
+            return 0xDEAD957CUL
+        }
+
+        let _ = SipServiceProtocol.WriteRingPathSlice(ctx.FsRingVaddr, nameBuf, 0, nLen)
+        let unSt = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpUnlink,
+            SipServiceProtocol.FsFlagRingPath,
+            ctx.AllocReqId(),
+            uint64(highDir),
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(nLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        SipHeap.Release(nameBuf)
+        if unSt != SipServiceProtocol.RpcOk || !RmdirLiteral(ctx, qualDir, "high_ag_dir", 0U) {
+            return 0xDEAD957DUL
+        }
+        let _ = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpSetAllocGroupHint,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        var usedAfter uint64 = 0UL
+        var liveAfter uint64 = 0UL
+        let stAfter = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpStatVolume,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out usedAfter,
+            out liveAfter,
+            out r3
+        )
+        if stAfter != SipServiceProtocol.RpcOk || liveAfter != live0 || (usedAfter + 17UL) > usedWithFile {
+            return 0xDEAD957EUL
+        }
+        return 1UL
+    }
+
+    /// Verifies FsFlagCreateExclusive, cross-directory and self FsOpRename (with and without FsFlagReplaceExisting), cycle and protected-root rename rejections, and abandoned write-stream disconnect rollback.
+    /// @param ctx Active shell execution context.
+    /// @param qualDir Parent test directory inode.
+    /// @param seed Deterministic 64-bit boot seed.
+    /// @returns 1UL on pass, or 0xDEAD958x on failure.
+    private func VerifyFlagsRenameAndStreamAbort(ctx ShellContext, qualDir uint32, seed uint64) uint64 {
+        var renA uint32 = 0U
+        var renASub uint32 = 0U
+        var renB uint32 = 0U
+        if !MkdirLiteral(ctx, qualDir, "ren_a", 0U, out renA) ||
+            !MkdirLiteral(ctx, renA, "sub", 0U, out renASub) ||
+            !MkdirLiteral(ctx, qualDir, "ren_b", 0U, out renB) {
+            return 0xDEAD9580UL
+        }
+
+        let roRights = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
+        var vmoA uint64 = 0UL
+        var vmoB uint64 = 0UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoCreate(4096UL, out vmoA) != 0L || SipAbi.VmoMap(
+            0UL,
+            vmoA,
+            StreamScratchBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            if vmoA != 0UL {
+                let _ = SipAbi.CapRevoke(vmoA, 1UL)
+            }
+            return 0xDEAD9581UL
+        }
+        SipAbi.WriteU64(StreamScratchBase, seed ^ 0xAAAA111122223333UL)
+        let hashA = SipServiceProtocol.ComputeFnv1a64(StreamScratchBase, 4096UL)
+        let _ = SipAbi.VmoUnmap(0UL, vmoA, StreamScratchBase, 0UL, 4096UL)
+
+        if SipAbi.VmoCreate(8192UL, out vmoB) != 0L || SipAbi.VmoMap(
+            0UL,
+            vmoB,
+            StreamScratchBase,
+            0UL,
+            8192UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            if vmoB != 0UL {
+                let _ = SipAbi.CapRevoke(vmoB, 1UL)
+            }
+            let _ = SipAbi.CapRevoke(vmoA, 1UL)
+            return 0xDEAD9581UL
+        }
+        SipAbi.WriteU64(StreamScratchBase, seed ^ 0xBBBB444455556666UL)
+        SipAbi.WriteU64(StreamScratchBase + 4096UL, seed ^ 0xCCCC777788889999UL)
+        let hashB = SipServiceProtocol.ComputeFnv1a64(StreamScratchBase, 8192UL)
+        let _ = SipAbi.VmoUnmap(0UL, vmoB, StreamScratchBase, 0UL, 8192UL)
+
+        let nameBuf = [64]uint8{}
+        var nLen int32 = 0
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        var grant uint64 = 0UL
+
+        TextBuf.AppendLiteral(nameBuf, ref nLen, 64, "src.bin")
+        let _ = SipServiceProtocol.WriteRingPathSlice(ctx.FsRingVaddr, nameBuf, 0, nLen)
+        if SipAbi.VmoGrant(vmoA, roRights, out grant) != 0L || !SipServiceProtocol.SendHandleBlocking(ctx.FsEp, grant) {
+            if grant != 0UL {
+                let _ = SipAbi.CapRevoke(grant, 1UL)
+            }
+            let _ = SipAbi.CapRevoke(vmoA, 1UL)
+            let _ = SipAbi.CapRevoke(vmoB, 1UL)
+            SipHeap.Release(nameBuf)
+            return 0xDEAD9582UL
+        }
+        let exOk = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpWriteFile,
+            SipServiceProtocol.FsFlagRingPath | SipServiceProtocol.FsFlagCreateExclusive,
+            ctx.AllocReqId(),
+            uint64(renA),
+            4096UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(nLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if exOk != SipServiceProtocol.RpcOk || r2 != hashA {
+            let _ = SipAbi.CapRevoke(vmoA, 1UL)
+            let _ = SipAbi.CapRevoke(vmoB, 1UL)
+            SipHeap.Release(nameBuf)
+            return 0xDEAD9583UL
+        }
+        let srcInode = uint32(r0)
+
+        let _ = SipServiceProtocol.WriteRingPathSlice(ctx.FsRingVaddr, nameBuf, 0, nLen)
+        if SipAbi.VmoGrant(vmoB, roRights, out grant) != 0L || !SipServiceProtocol.SendHandleBlocking(ctx.FsEp, grant) {
+            if grant != 0UL {
+                let _ = SipAbi.CapRevoke(grant, 1UL)
+            }
+            let _ = SipAbi.CapRevoke(vmoA, 1UL)
+            let _ = SipAbi.CapRevoke(vmoB, 1UL)
+            SipHeap.Release(nameBuf)
+            return 0xDEAD9584UL
+        }
+        let exDup = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpWriteFile,
+            SipServiceProtocol.FsFlagRingPath | SipServiceProtocol.FsFlagCreateExclusive,
+            ctx.AllocReqId(),
+            uint64(renA),
+            8192UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(nLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let _ = SipServiceProtocol.WriteRingPathSlice(ctx.FsRingVaddr, nameBuf, 0, nLen)
+        let exStreamDup = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpOpenWriteStream,
+            SipServiceProtocol.FsFlagRingPath | SipServiceProtocol.FsFlagCreateExclusive,
+            ctx.AllocReqId(),
+            uint64(renA),
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(nLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let _ = SipAbi.CapRevoke(vmoA, 1UL)
+        if exDup != SipServiceProtocol.RpcErrExists || exStreamDup != SipServiceProtocol.RpcErrExists {
+            let _ = SipAbi.CapRevoke(vmoB, 1UL)
+            SipHeap.Release(nameBuf)
+            return 0xDEAD9585UL
+        }
+
+        let dstBuf = [32]uint8{}
+        var dstLen int32 = 0
+        TextBuf.AppendLiteral(dstBuf, ref dstLen, 32, "dst_utf8_")
+        dstBuf[dstLen] = 0xC3U
+        dstBuf[dstLen + 1] = 0xA9U
+        dstLen = dstLen + 2
+        TextBuf.AppendLiteral(dstBuf, ref dstLen, 32, ".bin")
+
+        let _ = SipServiceProtocol.WriteRingPathSlice(ctx.FsRingVaddr, dstBuf, 0, dstLen)
+        let mvSt = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpRename,
+            SipServiceProtocol.FsFlagRingPath,
+            ctx.AllocReqId(),
+            uint64(srcInode),
+            uint64(renB),
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(dstLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let stMoved = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpStatEntry,
+            0U,
+            ctx.AllocReqId(),
+            uint64(srcInode),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if mvSt != SipServiceProtocol.RpcOk ||
+            stMoved != SipServiceProtocol.RpcOk ||
+            r2 != hashA ||
+            r3 != uint64(renB) {
+            let _ = SipAbi.CapRevoke(vmoB, 1UL)
+            SipHeap.Release(dstBuf)
+            SipHeap.Release(nameBuf)
+            return 0xDEAD9586UL
+        }
+
+        let _ = SipServiceProtocol.WriteRingPathSlice(ctx.FsRingVaddr, dstBuf, 0, dstLen)
+        let selfNoRep = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpRename,
+            SipServiceProtocol.FsFlagRingPath,
+            ctx.AllocReqId(),
+            uint64(srcInode),
+            uint64(renB),
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(dstLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let _ = SipServiceProtocol.WriteRingPathSlice(ctx.FsRingVaddr, dstBuf, 0, dstLen)
+        let selfRep = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpRename,
+            SipServiceProtocol.FsFlagRingPath | SipServiceProtocol.FsFlagReplaceExisting,
+            ctx.AllocReqId(),
+            uint64(srcInode),
+            uint64(renB),
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(dstLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let stSelf = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpStatEntry,
+            0U,
+            ctx.AllocReqId(),
+            uint64(srcInode),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if selfNoRep != SipServiceProtocol.RpcOk ||
+            selfRep != SipServiceProtocol.RpcOk ||
+            stSelf != SipServiceProtocol.RpcOk ||
+            r2 != hashA {
+            let _ = SipAbi.CapRevoke(vmoB, 1UL)
+            SipHeap.Release(dstBuf)
+            SipHeap.Release(nameBuf)
+            return 0xDEAD9587UL
+        }
+
+        nLen = 0
+        TextBuf.AppendLiteral(nameBuf, ref nLen, 64, "new.bin")
+        let _ = SipServiceProtocol.WriteRingPathSlice(ctx.FsRingVaddr, nameBuf, 0, nLen)
+        if SipAbi.VmoGrant(vmoB, roRights, out grant) != 0L || !SipServiceProtocol.SendHandleBlocking(ctx.FsEp, grant) {
+            if grant != 0UL {
+                let _ = SipAbi.CapRevoke(grant, 1UL)
+            }
+            let _ = SipAbi.CapRevoke(vmoB, 1UL)
+            SipHeap.Release(dstBuf)
+            SipHeap.Release(nameBuf)
+            return 0xDEAD9588UL
+        }
+        let wNew = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpWriteFile,
+            SipServiceProtocol.FsFlagRingPath,
+            ctx.AllocReqId(),
+            uint64(renA),
+            8192UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(nLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let _ = SipAbi.CapRevoke(vmoB, 1UL)
+        if wNew != SipServiceProtocol.RpcOk || r2 != hashB {
+            SipHeap.Release(dstBuf)
+            SipHeap.Release(nameBuf)
+            return 0xDEAD9588UL
+        }
+        let newInode = uint32(r0)
+
+        let _ = SipServiceProtocol.WriteRingPathSlice(ctx.FsRingVaddr, dstBuf, 0, dstLen)
+        let repDenied = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpRename,
+            SipServiceProtocol.FsFlagRingPath,
+            ctx.AllocReqId(),
+            uint64(newInode),
+            uint64(renB),
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(dstLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let _ = SipServiceProtocol.WriteRingPathSlice(ctx.FsRingVaddr, dstBuf, 0, dstLen)
+        let repOk = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpRename,
+            SipServiceProtocol.FsFlagRingPath | SipServiceProtocol.FsFlagReplaceExisting,
+            ctx.AllocReqId(),
+            uint64(newInode),
+            uint64(renB),
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(dstLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let stOldGone = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpStatEntry,
+            0U,
+            ctx.AllocReqId(),
+            uint64(srcInode),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let stNewAtDst = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpStatEntry,
+            0U,
+            ctx.AllocReqId(),
+            uint64(newInode),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if repDenied != SipServiceProtocol.RpcErrExists ||
+            repOk != SipServiceProtocol.RpcOk ||
+            stOldGone != SipServiceProtocol.RpcErrNotFound ||
+            stNewAtDst != SipServiceProtocol.RpcOk ||
+            r1 != 8192UL ||
+            r2 != hashB ||
+            r3 != uint64(renB) {
+            SipHeap.Release(dstBuf)
+            SipHeap.Release(nameBuf)
+            return 0xDEAD9589UL
+        }
+
+        nLen = 0
+        TextBuf.AppendLiteral(nameBuf, ref nLen, 64, "loop")
+        let _ = SipServiceProtocol.WriteRingPathSlice(ctx.FsRingVaddr, nameBuf, 0, nLen)
+        let cycSt = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpRename,
+            SipServiceProtocol.FsFlagRingPath,
+            ctx.AllocReqId(),
+            uint64(renA),
+            uint64(renASub),
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(nLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        nLen = 0
+        TextBuf.AppendLiteral(nameBuf, ref nLen, 64, "stolen_sys")
+        let _ = SipServiceProtocol.WriteRingPathSlice(ctx.FsRingVaddr, nameBuf, 0, nLen)
+        let protSt = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpRename,
+            SipServiceProtocol.FsFlagRingPath,
+            ctx.AllocReqId(),
+            2UL,
+            uint64(renB),
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(nLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if cycSt != SipServiceProtocol.RpcErrInvalid || protSt != SipServiceProtocol.RpcErrDenied {
+            SipHeap.Release(dstBuf)
+            SipHeap.Release(nameBuf)
+            return 0xDEAD958AUL
+        }
+
+        let _ = SipServiceProtocol.WriteRingPathSlice(ctx.FsRingVaddr, dstBuf, 0, dstLen)
+        let unDst = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpUnlink,
+            SipServiceProtocol.FsFlagRingPath,
+            ctx.AllocReqId(),
+            uint64(renB),
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(dstLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        SipHeap.Release(dstBuf)
+        if unDst != SipServiceProtocol.RpcOk ||
+            !RmdirLiteral(ctx, renA, "sub", 0U) ||
+            !RmdirLiteral(ctx, qualDir, "ren_a", 0U) ||
+            !RmdirLiteral(ctx, qualDir, "ren_b", 0U) {
+            SipHeap.Release(nameBuf)
+            return 0xDEAD958BUL
+        }
+
+        var usedBeforeAbort uint64 = 0UL
+        var liveBeforeAbort uint64 = 0UL
+        let _ = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpStatVolume,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out usedBeforeAbort,
+            out liveBeforeAbort,
+            out r3
+        )
+
+        var abortEp uint64 = 0UL
+        var abortRing uint64 = 0UL
+        if !OpenScopedSession(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            ctx,
+            qualDir,
+            SipServiceProtocol.FsSessionRightRead | SipServiceProtocol.FsSessionRightWrite,
+            ScopedRingBaseA,
+            out abortEp,
+            out abortRing
+        ) {
+            SipHeap.Release(nameBuf)
+            return 0xDEAD958CUL
+        }
+
+        nLen = 0
+        TextBuf.AppendLiteral(nameBuf, ref nLen, 64, "abandoned_stream.bin")
+        let _ = SipServiceProtocol.WriteRingPathSlice(ScopedRingBaseA, nameBuf, 0, nLen)
+        let openAb = SipServiceProtocol.CallSessionBlocking(
+            abortEp,
+            ScopedRingBaseA,
+            SipServiceProtocol.FsOpOpenWriteStream,
+            SipServiceProtocol.FsFlagRingPath,
+            ctx.AllocReqId(),
+            uint64(qualDir),
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(nLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        SipHeap.Release(nameBuf)
+        if openAb != SipServiceProtocol.RpcOk || r0 == 0UL {
+            CloseScopedSession(abortEp, abortRing, ScopedRingBaseA)
+            return 0xDEAD958DUL
+        }
+        let abStreamId = r0
+
+        var chunkVmo uint64 = 0UL
+        var chunkGrant uint64 = 0UL
+        if SipAbi.VmoCreate(StreamChunkBytes, out chunkVmo) != 0L || SipAbi.VmoGrant(
+            chunkVmo,
+            roRights,
+            out chunkGrant
+        ) != 0L ||
+            !SipServiceProtocol
+            .SendHandleBlocking(abortEp, chunkGrant) {
+            if chunkGrant != 0UL {
+                let _ = SipAbi.CapRevoke(chunkGrant, 1UL)
+            }
+            if chunkVmo != 0UL {
+                let _ = SipAbi.CapRevoke(chunkVmo, 1UL)
+            }
+            CloseScopedSession(abortEp, abortRing, ScopedRingBaseA)
+            return 0xDEAD958EUL
+        }
+        let wrAb = SipServiceProtocol.CallSessionBlocking(
+            abortEp,
+            ScopedRingBaseA,
+            SipServiceProtocol.FsOpWriteStreamChunk,
+            0U,
+            ctx.AllocReqId(),
+            abStreamId,
+            StreamChunkBytes,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let _ = SipAbi.CapRevoke(chunkVmo, 1UL)
+        CloseScopedSession(abortEp, abortRing, ScopedRingBaseA)
+        if wrAb != SipServiceProtocol.RpcOk {
+            return 0xDEAD958EUL
+        }
+
+        let _ = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpSyncVolume,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let _ = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpSyncVolume,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+
+        var usedAfterAbort uint64 = 0UL
+        var liveAfterAbort uint64 = 0UL
+        let stAb = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpStatVolume,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out usedAfterAbort,
+            out liveAfterAbort,
+            out r3
+        )
+        var ghostId uint32 = 0U
+        var ghostKind uint32 = 0U
+        if stAb != SipServiceProtocol.RpcOk ||
+            usedAfterAbort > usedBeforeAbort ||
+            liveAfterAbort != liveBeforeAbort ||
+            (LookupLiteral(ctx, qualDir, "abandoned_stream.bin", out ghostId, out ghostKind) && ghostId != 0U) {
+            return 0xDEAD958FUL
         }
         return 1UL
     }

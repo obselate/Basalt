@@ -32,7 +32,7 @@ public shared class SipServiceProtocol {
     /// 8-byte little-endian ASCII service tag for the Ring-3 USB Mass Storage block driver (BLK.USB).
     public const ServiceTagBlockUsb uint64 = 0x004253552E4B4C42UL
 
-    /// 8-byte little-endian ASCII service tag for the root BasaltFS v1 service (FS.ROOT).
+    /// 8-byte little-endian ASCII service tag for the root BasaltFS v2 service (FS.ROOT).
     public const ServiceTagFsRoot uint64 = 0x00544F4F522E5346UL
 
     /// Magic signature validating an initialized 4 KiB SPSC session ring VMO.
@@ -125,10 +125,10 @@ public shared class SipServiceProtocol {
     /// Guard magic required in Arg0 of BlkOpInjectCrashForTest to authorize controlled crash injection.
     public const CrashInjectMagic uint64 = 0xFA173B00DEADBEEFUL
 
-    /// Low 64 bits of the dedicated BasaltFS v1 GPT partition type GUID.
+    /// Low 64 bits of the dedicated BasaltFS v2 GPT partition type GUID.
     public const BasaltFsPartitionGuidLow uint64 = 0x4F534653BA5A1701UL
 
-    /// High 64 bits of the dedicated BasaltFS v1 GPT partition type GUID.
+    /// High 64 bits of the dedicated BasaltFS v2 GPT partition type GUID.
     public const BasaltFsPartitionGuidHigh uint64 = 0x544C415341420080UL
 
     /// Standard 8-byte UEFI GPT header signature ("EFI PART").
@@ -146,37 +146,37 @@ public shared class SipServiceProtocol {
     /// Default 8-byte ASCII serial identifier reported when NVME.EXE runs on the RAM-disk fallback ("BRAMDISK").
     public const RamDiskSerialMagic uint64 = 0x4B5349444D415242UL
 
-    /// BasaltFS v1 opcode querying volume block counts, live inode count, and committed superblock generation.
+    /// BasaltFS v2 opcode querying volume block counts, live inode count, and committed superblock generation.
     public const FsOpStatVolume uint32 = 1U
 
-    /// BasaltFS v1 opcode creating a subdirectory under a parent directory inode.
+    /// BasaltFS v2 opcode creating a subdirectory under a parent directory inode.
     public const FsOpMkdir uint32 = 2U
 
-    /// BasaltFS v1 opcode creating or overwriting a file from a caller-transferred read-only VMO grant.
+    /// BasaltFS v2 opcode creating or overwriting a file from a caller-transferred read-only VMO grant.
     public const FsOpWriteFile uint32 = 3U
 
-    /// BasaltFS v1 opcode opening a file and returning a zero-copy attenuated read-only page-cache VMO grant.
+    /// BasaltFS v2 opcode opening a file and returning a zero-copy attenuated read-only page-cache VMO grant.
     public const FsOpReadFileRoVmo uint32 = 4U
 
-    /// BasaltFS v1 opcode listing typed 96-byte directory entry records into a caller-transferred output VMO grant.
+    /// BasaltFS v2 opcode listing typed 96-byte directory entry records into a caller-transferred output VMO grant.
     public const FsOpListDir uint32 = 5U
 
-    /// BasaltFS v1 opcode dropping cached page VMOs and remounting volume metadata from NVMe disk.
+    /// BasaltFS v2 opcode dropping cached page VMOs and remounting volume metadata from block storage.
     public const FsOpRemountFromDisk uint32 = 6U
 
-    /// BasaltFS v1 opcode deleting a regular file under a parent directory inode and freeing its disk blocks.
+    /// BasaltFS v2 opcode deleting a regular file under a parent directory inode and freeing its disk blocks.
     public const FsOpUnlink uint32 = 7U
 
-    /// BasaltFS v1 opcode deleting an empty directory under a parent directory inode.
+    /// BasaltFS v2 opcode deleting an empty directory under a parent directory inode.
     public const FsOpRmdir uint32 = 8U
 
-    /// BasaltFS v1 opcode atomically renaming or moving a file or directory inode to a new parent and inline name.
+    /// BasaltFS v2 opcode atomically renaming or moving a file or directory inode to a new parent and name.
     public const FsOpRename uint32 = 9U
 
-    /// BasaltFS v1 opcode formatting a fresh BasaltFS v1 volume on the active block backend when authorized with FormatConfirmMagic.
+    /// BasaltFS v2 opcode formatting a fresh BasaltFS v2 volume on the active block backend when authorized with FormatConfirmMagic.
     public const FsOpFormatVolume uint32 = 10U
 
-    /// BasaltFS v1 opcode querying the active block backend service tag, capacity, used blocks, and hardware serial word.
+    /// BasaltFS v2 opcode querying the active block backend service tag, capacity, used blocks, and hardware serial word.
     public const FsOpQueryBackend uint32 = 11U
 
     /// Confirmation guard magic required in Arg0 of FsOpFormatVolume ("FORMATOK").
@@ -208,6 +208,9 @@ public shared class SipServiceProtocol {
 
     /// BasaltFS v2 opcode flushing any pending deferred-sync Copy-on-Write transaction atomically to disk.
     public const FsOpSyncVolume uint32 = 20U
+
+    /// Admin-only BasaltFS v2 opcode setting the allocation group rover hint and returning the mounted allocation group count.
+    public const FsOpSetAllocGroupHint uint32 = 21U
 
     /// Controlled admin-only fault-injection opcode simulating mid-commit power loss tearing and disk remount recovery.
     public const FsOpSimulatePowerLoss uint32 = 250U

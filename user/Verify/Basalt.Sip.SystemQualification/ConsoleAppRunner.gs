@@ -2,7 +2,7 @@ package Basalt.Sip.Shell
 
 import Basalt.Sip.Common
 
-/// Runs unmodified C (qoiconv) and multi-threaded Rust (Dropbox brotli 9.1.1) console tools over BasaltFS v1 and verifies outputs across cold NVMe remount.
+/// Runs unmodified C (qoiconv) and multi-threaded Rust (Dropbox brotli 9.1.1) console tools over BasaltFS v2 and verifies outputs across cold NVMe remount.
 public shared class ConsoleAppRunner {
     /// Virtual mapping base for the 4 KiB third-party sandbox launcher control VMO.
     private const CliCtrlBase uint64 = 0x0000008008200000UL
@@ -79,8 +79,8 @@ public shared class ConsoleAppRunner {
     /// Inline 8-byte ASCII chunk 1 for "sample.br".
     private const FileSampleBr1 uint64 = 0x0000000000000072UL
 
-    /// Inline 8-byte ASCII chunk 0 for "back.qoi".
-    private const FileBackQoi0 uint64 = 0x696F712E6B636162UL
+    /// Long (> 16-byte) intermediate QOI filename verifying PicoVfsClient ring-path handling across unmodified Rust brotli and C qoiconv.
+    private const LongBackQoiName string = "decompressed_roundtrip_asset.qoi"
 
     /// Inline 8-byte ASCII chunk 0 for "round.png".
     private const FileRoundPng0 uint64 = 0x6E702E646E756F72UL
@@ -293,11 +293,10 @@ public shared class ConsoleAppRunner {
             outConsoleRustOk = 0xDEAD7A62UL
             return false
         }
-        if !VerifyPersistedCodecFile(
+        if !VerifyPersistedCodecFileLiteral(
             ctx,
             codecDir,
-            FileBackQoi0,
-            0UL,
+            LongBackQoiName,
             ExpectedQoiLen,
             ExpectedQoiFnv,
             false,
@@ -337,7 +336,7 @@ public shared class ConsoleAppRunner {
     /// @param ctx Active shell execution context.
     /// @param tscHz Platform calibrated TSC frequency in Hz.
     /// @param ctrlVmo Launcher-owned 4 KiB control VMO handle mapped at CliCtrlBase.
-    /// @param binInode BasaltFS v1 inode identifier of the executable binary.
+    /// @param binInode BasaltFS v2 inode identifier of the executable binary.
     /// @param binBytes Exact valid byte length of the executable binary.
     /// @param codecDir Capability-scoped working directory inode identifier.
     /// @param launchTag Correlation tag bound to the child Pico-process task.
@@ -446,14 +445,35 @@ public shared class ConsoleAppRunner {
         } else if stepId == 3UL {
             pos = AppendArg2(blob, pos, 0x0000696C746F7262UL, 0UL)
             pos = AppendArg2(blob, pos, FileSampleBr0, FileSampleBr1)
-            pos = AppendArg2(blob, pos, FileBackQoi0, 0UL)
+            pos = AppendArgLiteral(blob, pos, LongBackQoiName)
             SipAbi.WriteU64(ctrlBase + PicoLauncherProtocol.OffArgc, 3UL)
         } else {
             pos = AppendArg2(blob, pos, 0x00766E6F63696F71UL, 0UL)
-            pos = AppendArg2(blob, pos, FileBackQoi0, 0UL)
+            pos = AppendArgLiteral(blob, pos, LongBackQoiName)
             pos = AppendArg2(blob, pos, FileRoundPng0, FileRoundPng1)
             SipAbi.WriteU64(ctrlBase + PicoLauncherProtocol.OffArgc, 3UL)
         }
+    }
+
+    /// Appends one null-terminated ASCII argument literal into <paramref name="blob"/>.
+    /// @param blob Destination virtual base of the argument blob.
+    /// @param pos Current byte offset in <paramref name="blob"/>.
+    /// @param lit ASCII argument literal string.
+    /// @returns Updated byte offset past the written null terminator.
+    private func AppendArgLiteral(blob uint64, pos uint64, lit string) uint64 {
+        var cur = pos
+        let buf = [64]uint8{}
+        var nLen int32 = 0
+        TextBuf.AppendLiteral(buf, ref nLen, 64, lit)
+        var i int32 = 0
+        while i < nLen {
+            SipAbi.WriteU8(blob + cur, buf[i])
+            cur = cur + 1UL
+            i = i + 1
+        }
+        SipHeap.Release(buf)
+        SipAbi.WriteU8(blob + cur, 0U)
+        return cur + 1UL
     }
 
     /// Appends one null-terminated ASCII argument encoded across up to two 8-byte little-endian words into <paramref name="blob"/>.
@@ -651,6 +671,79 @@ public shared class ConsoleAppRunner {
             0UL,
             name0,
             name1,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st != SipServiceProtocol.RpcOk {
+            return false
+        }
+        var roVmo uint64 = 0UL
+        if !SipServiceProtocol.RecvHandleBlocking(ctx.FsEp, out roVmo) {
+            return false
+        }
+        let mapBytes = (r1 + 4095UL) & 0xFFFFFFFFFFFFF000UL
+        if r1 != expectedLen || mapBytes == 0UL || mapBytes > CliDataBytes {
+            let _ = SipAbi.CapRevoke(roVmo, 1UL)
+            return false
+        }
+        var mapped uint64 = 0UL
+        var ok = false
+        if SipAbi.VmoMap(0UL, roVmo, CliDataBase, 0UL, mapBytes, SipAbi.ProtRead, out mapped) == 0L {
+            let sigOk = !requirePngSig || SipAbi.ReadU64(CliDataBase + 0UL) == 0x0A1A0A0D474E5089UL
+            let h = ComputeFnv1a64(CliDataBase, r1)
+            outHash = h
+            ok = sigOk && h == expectedFnv
+            let _ = SipAbi.VmoUnmap(0UL, roVmo, CliDataBase, 0UL, mapBytes)
+        }
+        let _ = SipAbi.CapRevoke(roVmo, 1UL)
+        return ok
+    }
+
+    /// Opens a persisted file by UTF-8 ring path from <paramref name="codecDir"/> via FsOpReadFileRoVmo with FsFlagRingPath and verifies length and FNV-1a digest.
+    /// @param ctx Active shell execution context.
+    /// @param codecDir Parent directory inode identifier.
+    /// @param nameLit UTF-8 filename literal (1..255 bytes).
+    /// @param expectedLen Expected exact byte length.
+    /// @param expectedFnv Expected 64-bit FNV-1a digest.
+    /// @param requirePngSig True to assert the 8-byte PNG signature at offset 0.
+    /// @param outHash Receives the computed 64-bit FNV-1a digest.
+    /// @returns True when the persisted file exists and matches every assertion.
+    private func VerifyPersistedCodecFileLiteral(
+        ctx ShellContext,
+        codecDir uint32,
+        nameLit string,
+        expectedLen uint64,
+        expectedFnv uint64,
+        requirePngSig bool,
+        out outHash uint64
+    ) bool {
+        outHash = 0UL
+        let nameBuf = [64]uint8{}
+        var nLen int32 = 0
+        TextBuf.AppendLiteral(nameBuf, ref nLen, 64, nameLit)
+        let okWrite = SipServiceProtocol.WriteRingPathSlice(ctx.FsRingVaddr, nameBuf, 0, nLen)
+        SipHeap.Release(nameBuf)
+        if !okWrite {
+            return false
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpReadFileRoVmo,
+            SipServiceProtocol.FsFlagRingPath,
+            ctx.AllocReqId(),
+            uint64(codecDir),
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(nLen),
             out r0,
             out r1,
             out r2,

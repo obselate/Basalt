@@ -51,7 +51,7 @@ public class ServiceRecordObject : ShellObject {
 
 /// Typed filesystem directory or regular file record emitted by FsMkdirStage, FsWriteVmoStage, and FsLsStage.
 public class FileEntryObject : ShellObject {
-    /// One-based inode identifier in BasaltFS v1.
+    /// One-based inode identifier in BasaltFS v2.
     public var InodeId uint32
 
     /// Inode kind (1 directory, 2 regular file).
@@ -110,7 +110,7 @@ public class VmoCapabilityObject : ShellObject {
     /// Expected 64-bit FNV-1a content hash of the payload.
     public var ContentHash64 uint64
 
-    /// Source inode identifier when opened from BasaltFS v1, or 0 for newly emitted VMOs.
+    /// Source inode identifier when opened from BasaltFS v2, or 0 for newly emitted VMOs.
     public var SourceInodeId uint32
 
     /// True when the carried VMO handle is strictly read-only attenuated.

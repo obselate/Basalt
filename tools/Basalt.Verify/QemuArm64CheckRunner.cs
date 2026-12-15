@@ -388,7 +388,8 @@ namespace Basalt.Verify
                 SendQmpCommandLines(
                     qmpSock,
                     [
-                        "file write /users/default/work/arm64.txt text:\"arm64_nvme_ok\"",
+                        "file write /users/default/work/arm64_long_persistence_check.txt text:\"arm64_nvme_ok\"",
+                        "file info /users/default/work/arm64_long_persistence_check.txt",
                         "volume sync",
                         "system halt"
                     ]);
@@ -415,7 +416,7 @@ namespace Basalt.Verify
                 }
                 AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
 
-                byte[] diskBytes = File.ReadAllBytes(nvmeImg);
+                byte[] diskBytes = ReadDiskPrefixBytes(nvmeImg, 16 * 1024 * 1024);
                 ulong sb0 = BitConverter.ToUInt64(diskBytes, 0);
                 ulong sb1 = BitConverter.ToUInt64(diskBytes, 4096);
                 if (sb0 != 0xBA5A174653563032UL && sb1 != 0xBA5A174653563032UL)
@@ -511,7 +512,7 @@ namespace Basalt.Verify
                 }
                 AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
 
-                byte[] diskBytes = File.ReadAllBytes(sataImg);
+                byte[] diskBytes = ReadDiskPrefixBytes(sataImg, 16 * 1024 * 1024);
                 ulong sb0 = BitConverter.ToUInt64(diskBytes, 0);
                 ulong sb1 = BitConverter.ToUInt64(diskBytes, 4096);
                 if (sb0 != 0xBA5A174653563032UL && sb1 != 0xBA5A174653563032UL)
@@ -652,8 +653,8 @@ namespace Basalt.Verify
             return args;
         }
 
-        /// <summary>Creates a fresh 64 MiB sparse disk image and deletes any stale serial log file.</summary>
-        /// <param name="diskPath">Target 64 MiB disk image path.</param>
+        /// <summary>Creates a fresh 256 MiB sparse disk image and deletes any stale serial log file.</summary>
+        /// <param name="diskPath">Target 256 MiB disk image path.</param>
         /// <param name="serialLog">Serial log path to clear.</param>
         private static void PrepareDiskAndLog(string diskPath, string serialLog)
         {
@@ -662,7 +663,29 @@ namespace Basalt.Verify
                 File.Delete(serialLog);
             }
             using var fs = new FileStream(diskPath, FileMode.Create, FileAccess.Write, FileShare.None);
-            fs.SetLength(64L * 1024L * 1024L);
+            fs.SetLength(256L * 1024L * 1024L);
+        }
+
+        /// <summary>Reads at most <paramref name="maxBytes"/> bytes from the start of a raw sparse disk image without materializing multi-GiB sparse regions.</summary>
+        /// <param name="diskPath">Raw disk image file path.</param>
+        /// <param name="maxBytes">Maximum leading bytes to read.</param>
+        /// <returns>Byte array holding the leading slice of the disk image.</returns>
+        private static byte[] ReadDiskPrefixBytes(string diskPath, int maxBytes)
+        {
+            using var fs = new FileStream(diskPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            int toRead = (int)Math.Min(fs.Length, maxBytes);
+            byte[] buf = new byte[toRead];
+            int total = 0;
+            while (total < toRead)
+            {
+                int n = fs.Read(buf, total, toRead - total);
+                if (n <= 0)
+                {
+                    break;
+                }
+                total += n;
+            }
+            return buf;
         }
 
         /// <summary>Starts a headless qemu-system-aarch64 child process with redirected stdio drained asynchronously.</summary>
