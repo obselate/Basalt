@@ -4,25 +4,25 @@ import Basalt.Sip.Common
 
 /// Production Ring-3 NVMe zero-copy block-I/O service multiplexing up to 15 concurrent client sessions over multi-page PRP-list VT-d DMA and MSI-X.
 public shared class NvmeBlockService {
-    /// Virtual base address for the 4 KiB WaitSetWait handle-array VMO.
+    /// Virtual base address for the 4 KB WaitSetWait handle-array VMO.
     private const WaitArrayVaddr uint64 = 0x0000008002700000UL
 
-    /// Virtual base address for mapped client 4 KiB SPSC block session rings.
+    /// Virtual base address for mapped client 4 KB SPSC block session rings.
     private const ClientRingBase uint64 = 0x0000008002800000UL
 
-    /// Virtual base address where the supervisor-backed persistent 64 MiB RAM-disk VMO is mapped.
+    /// Virtual base address where the supervisor-backed persistent 64 MB RAM-disk VMO is mapped.
     private const RamDiskVaddr uint64 = 0x0000008010000000UL
 
-    /// Virtual base aperture for client-registered buffer VMOs in RAM-disk mode (2 MiB per flat slot).
+    /// Virtual base aperture for client-registered buffer VMOs in RAM-disk mode (2 MB per flat slot).
     private const RamClientBufBase uint64 = 0x0000008020000000UL
 
-    /// Non-identity 12 GiB IOVA base aperture for client-registered DMA buffer VMOs.
+    /// Non-identity 12 GB IOVA base aperture for client-registered DMA buffer VMOs.
     private const ClientDmaIovaBase uint64 = 0x0000000300000000UL
 
-    /// Byte size of the persistent service queue VMO (5 pages: ASQ, ACQ, IOSQ, IOCQ, and 4 KiB PRP list page).
+    /// Byte size of the persistent service queue VMO (5 pages: ASQ, ACQ, IOSQ, IOCQ, and 4 KB PRP list page).
     private const ServiceQueueVmoBytes uint64 = 20480UL
 
-    /// Byte offset inside the service queue VMO holding the 4 KiB NVMe PRP list page.
+    /// Byte offset inside the service queue VMO holding the 4 KB NVMe PRP list page.
     private const PrpListPageOffset uint64 = 0x4000UL
 
     /// Maximum concurrent client sessions supported by the block service.
@@ -31,10 +31,10 @@ public shared class NvmeBlockService {
     /// Maximum registered DMA buffer VMOs per client session.
     private const MaxBufsPerClient int32 = 8
 
-    /// Maximum 4 KiB pages allowed per registered client DMA buffer (2 MiB).
+    /// Maximum 4 KB pages allowed per registered client DMA buffer (2 MB).
     private const MaxPagesPerBuffer uint64 = 512UL
 
-    /// Maximum 4 KiB pages submitted in a single multi-page NVMe PRP-list command (512 KiB).
+    /// Maximum 4 KB pages submitted in a single multi-page NVMe PRP-list command (512 KB).
     private const MaxPagesPerNvmeCommand uint64 = 128UL
 
     /// Executes the persistent multi-client NVMe zero-copy block-I/O service loop until CtrlOpShutdown or control-channel closure.
@@ -42,7 +42,7 @@ public shared class NvmeBlockService {
     /// @param msixVectors Available hardware interrupt vector count (1 for legacy MSI or >= 2 for MSI-X).
     /// @param ctrlEp Supervisor control channel endpoint handle (slot 0).
     /// @param ctrlRingVmo Derived VMO handle backing <paramref name="ctrlRingVaddr"/>.
-    /// @param ctrlRingVaddr Mapped 4 KiB virtual address of the supervisor control ring.
+    /// @param ctrlRingVaddr Mapped 4 KB virtual address of the supervisor control ring.
     public func Run(devCap uint64, msixVectors uint64, ctrlEp uint64, ctrlRingVmo uint64, ctrlRingVaddr uint64) void {
         var barVirt uint64 = 0UL
         var queueVmo uint64 = 0UL
@@ -818,7 +818,7 @@ public shared class NvmeBlockService {
     /// @param partitionBaseLba First physical 512-byte sector of the authorized BasaltFS extent.
     /// @param visibleBlocks Total authorized BasaltFS 512-byte sectors exposed to normal clients.
     /// @param serialWord First 8 bytes of the NVMe controller serial number.
-    /// @param maxPagesPerCmd Maximum 4 KiB pages allowed in a single NVMe PRP-list command per controller MDTS.
+    /// @param maxPagesPerCmd Maximum 4 KB pages allowed in a single NVMe PRP-list command per controller MDTS.
     /// @param hasVwc True when NVMe Identify Controller advertises a volatile write cache.
     /// @param sessionSlot Zero-based client session slot (0..14).
     /// @param isAdmin True when Supervisor authorized admin disk provisioning RPCs for this session.
@@ -1216,12 +1216,12 @@ public shared class NvmeBlockService {
         }
     }
 
-    /// Releases hardware NVMe DMA, IRQ, and DeviceCap resources and hands control to the supervisor-backed persistent 64 MiB RAM-disk block service.
+    /// Releases hardware NVMe DMA, IRQ, and DeviceCap resources and hands control to the supervisor-backed persistent 64 MB RAM-disk block service.
     /// @param devCap Leased NVMe DeviceCap capability handle.
     /// @param barVirt Mapped BAR0 virtual base address to disable CC.EN on, or 0 to skip MMIO disable.
-    /// @param queueVmo 20 KiB Admin and I/O queue VMO handle.
-    /// @param idVmo 4 KiB Identify scratch VMO handle.
-    /// @param waitVmo 4 KiB WaitSetWait handle-array VMO handle.
+    /// @param queueVmo 20 KB Admin and I/O queue VMO handle.
+    /// @param idVmo 4 KB Identify scratch VMO handle.
+    /// @param waitVmo 4 KB WaitSetWait handle-array VMO handle.
     /// @param adminIrq Admin IrqEvent capability handle.
     /// @param ioIrq I/O IrqEvent capability handle.
     /// @param serialWord First 8 bytes of the NVMe serial number, or 0 if unavailable.
@@ -1280,9 +1280,9 @@ public shared class NvmeBlockService {
 
     /// Unbinds driver DMA queues, closes IRQ and VMO handles, and optionally writes a startup failure code before exiting.
     /// @param devCap Leased NVMe DeviceCap capability handle.
-    /// @param queueVmo 16 KiB Admin and I/O queue VMO handle, or 0.
-    /// @param idVmo 4 KiB Identify scratch VMO handle, or 0.
-    /// @param waitVmo 4 KiB WaitSetWait handle-array VMO handle, or 0.
+    /// @param queueVmo 16 KB Admin and I/O queue VMO handle, or 0.
+    /// @param idVmo 4 KB Identify scratch VMO handle, or 0.
+    /// @param waitVmo 4 KB WaitSetWait handle-array VMO handle, or 0.
     /// @param adminIrq Admin MSI-X IrqEvent handle, or 0.
     /// @param ioIrq I/O MSI-X IrqEvent handle, or 0.
     /// @param ctrlRingVmo Derived control ring VMO grant handle, or 0.
@@ -1479,7 +1479,7 @@ public shared class NvmeBlockService {
     /// @param ioCqHead Running I/O CQ1 head index.
     /// @param ioPhase Expected I/O CQ1 phase bit.
     /// @param ioIrqs Cumulative I/O interrupt count.
-    /// @returns True when the 4 KiB read completed without error.
+    /// @returns True when the 4 KB read completed without error.
     private func ReadInspect8Sectors(
         barVirt uint64,
         dstrdBytes uint64,
@@ -1519,11 +1519,11 @@ public shared class NvmeBlockService {
 
     /// Runs the persistent multi-client BLK.NVME block service backed by a supervisor-owned RAM-disk VMO when no writable Basalt NVMe partition is present.
     /// @param ramDiskVmo Derived read-write VMO handle backing the persistent RAM-disk volume.
-    /// @param ramDiskBytes Exact byte length of <paramref name="ramDiskVmo"/> (must be >= 16 MiB and page-aligned).
+    /// @param ramDiskBytes Exact byte length of <paramref name="ramDiskVmo"/> (must be >= 16 MB and page-aligned).
     /// @param serialWord 8-byte ASCII serial identifier reported by BlkOpQueryGeometry.
     /// @param ctrlEp Supervisor control channel endpoint handle (slot 0).
     /// @param ctrlRingVmo Derived VMO handle backing <paramref name="ctrlRingVaddr"/>.
-    /// @param ctrlRingVaddr Mapped 4 KiB virtual address of the supervisor control ring.
+    /// @param ctrlRingVaddr Mapped 4 KB virtual address of the supervisor control ring.
     public func RunRamDisk(
         ramDiskVmo uint64,
         ramDiskBytes uint64,

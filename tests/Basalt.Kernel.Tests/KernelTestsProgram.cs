@@ -109,7 +109,7 @@ namespace Basalt.Kernel.Tests
             }
         }
 
-        /// <summary>Resets the 32 MiB host arena, physical allocator, kernel root PML4, and task tables to a clean baseline.</summary>
+        /// <summary>Resets the 32 MB host arena, physical allocator, kernel root PML4, and task tables to a clean baseline.</summary>
         private static void ResetKernelWorld()
         {
             KernelPlatform.ResetArena();
@@ -212,53 +212,53 @@ namespace Basalt.Kernel.Tests
             Assert(KernelAudit.VerifyAll().Passed, "Audit failed after TestHandleCodecAndGenerations");
         }
 
-        /// <summary>Verifies 4 KiB, contiguous 16 KiB, and 2 MiB zero-on-allocate, double-free safety, and bitmap popcount conservation.</summary>
+        /// <summary>Verifies 4 KB, contiguous 16 KB, and 2 MB zero-on-allocate, double-free safety, and bitmap popcount conservation.</summary>
         private static void TestPhysicalAllocatorAnd2M()
         {
             ResetKernelWorld();
             ulong baseline = PhysicalAllocator.FreeFrameCount;
 
             ulong f1 = PhysicalAllocator.AllocZeroFrame4K();
-            Assert(f1 != 0 && (f1 & 0xFFFUL) == 0, "4 KiB alloc failed");
+            Assert(f1 != 0 && (f1 & 0xFFFUL) == 0, "4 KB alloc failed");
             ulong* v1 = (ulong*)PhysicalAllocator.PhysToVirt(f1);
             for (int i = 0; i < 512; i++)
             {
-                Assert(v1[i] == 0, "4 KiB frame not zeroed");
+                Assert(v1[i] == 0, "4 KB frame not zeroed");
                 v1[i] = 0xDEADBEEF_CAFEBABEUL;
             }
             PhysicalAllocator.FreeFrame4K(f1);
             PhysicalAllocator.FreeFrame4K(f1);
-            Assert(PhysicalAllocator.FreeFrameCount == baseline, "4 KiB double-free corrupted counter");
+            Assert(PhysicalAllocator.FreeFrameCount == baseline, "4 KB double-free corrupted counter");
 
             ulong f2 = PhysicalAllocator.AllocZeroFrame4K();
-            Assert(f2 == f1, "Expected freed 4 KiB frame reuse");
+            Assert(f2 == f1, "Expected freed 4 KB frame reuse");
             ulong* v2 = (ulong*)PhysicalAllocator.PhysToVirt(f2);
-            Assert(v2[0] == 0 && v2[511] == 0, "Reallocated 4 KiB frame was not zeroed");
+            Assert(v2[0] == 0 && v2[511] == 0, "Reallocated 4 KB frame was not zeroed");
             PhysicalAllocator.FreeFrame4K(f2);
 
             ulong contig = PhysicalAllocator.AllocZeroContiguous4K(4u);
-            Assert(contig != 0 && (contig & 0xFFFUL) == 0, "16 KiB contiguous alloc failed");
+            Assert(contig != 0 && (contig & 0xFFFUL) == 0, "16 KB contiguous alloc failed");
             ulong* cv = (ulong*)PhysicalAllocator.PhysToVirt(contig);
-            Assert(cv[0] == 0 && cv[(4 * 512) - 1] == 0, "16 KiB contiguous block not zeroed");
+            Assert(cv[0] == 0 && cv[(4 * 512) - 1] == 0, "16 KB contiguous block not zeroed");
             for (ulong i = 0; i < 4; i++)
             {
                 PhysicalAllocator.FreeFrame4K(contig + (i * PhysicalAllocator.Page4K));
             }
-            Assert(PhysicalAllocator.FreeFrameCount == baseline, "16 KiB contiguous free accounting mismatch");
+            Assert(PhysicalAllocator.FreeFrameCount == baseline, "16 KB contiguous free accounting mismatch");
 
             ulong m1 = PhysicalAllocator.AllocZeroFrame2M();
-            Assert(m1 != 0 && (m1 & 0x1F_FFFFUL) == 0, "2 MiB alloc failed");
+            Assert(m1 != 0 && (m1 & 0x1F_FFFFUL) == 0, "2 MB alloc failed");
             ulong* mv = (ulong*)PhysicalAllocator.PhysToVirt(m1);
-            Assert(mv[0] == 0 && mv[(PhysicalAllocator.Page2M / 8UL) - 1] == 0, "2 MiB block not zeroed");
+            Assert(mv[0] == 0 && mv[(PhysicalAllocator.Page2M / 8UL) - 1] == 0, "2 MB block not zeroed");
             PhysicalAllocator.FreeFrame2M(m1);
             PhysicalAllocator.FreeFrame2M(m1);
-            Assert(PhysicalAllocator.FreeFrameCount == baseline, "2 MiB double-free corrupted counter");
+            Assert(PhysicalAllocator.FreeFrameCount == baseline, "2 MB double-free corrupted counter");
 
             AuditReport report = KernelAudit.VerifyAll();
             Assert(report.Passed && report.FreeBitmapPopcount == baseline, "Allocator popcount audit failed");
         }
 
-        /// <summary>Verifies PML4[0..255] user range, 64 KiB null guard, W^X enforcement, supervisor boundary auditing, and exact page-table reclamation.</summary>
+        /// <summary>Verifies PML4[0..255] user range, 64 KB null guard, W^X enforcement, supervisor boundary auditing, and exact page-table reclamation.</summary>
         private static void TestPageTablesWxAndSupervisorBoundary()
         {
             ResetKernelWorld();
@@ -271,7 +271,7 @@ namespace Basalt.Kernel.Tests
 
             Assert(!PageTables.MapUser4K(taskPml4, TestVirtBase, frame, writable: true, executable: true), "MapUser4K must reject RWX");
             Assert(!PageTables.MapUser4K(taskPml4, 0x0UL, frame, writable: true, executable: false), "MapUser4K must reject address 0");
-            Assert(!PageTables.MapUser4K(taskPml4, 0xF000UL, frame, writable: true, executable: false), "MapUser4K must reject 64 KiB null guard");
+            Assert(!PageTables.MapUser4K(taskPml4, 0xF000UL, frame, writable: true, executable: false), "MapUser4K must reject 64 KB null guard");
             Assert(!PageTables.MapUser4K(taskPml4, PageTables.HigherHalfBase, frame, writable: true, executable: false), "MapUser4K must reject higher half");
             Assert(!PageTables.MapUser4K(taskPml4, TestVirtBase + 1UL, frame, writable: true, executable: false), "MapUser4K must reject unaligned vaddr");
 
@@ -1063,10 +1063,10 @@ namespace Basalt.Kernel.Tests
 
             ulong b2m1 = PhysicalAllocator.AllocZeroFrame2M();
             ulong b2m2 = PhysicalAllocator.AllocZeroFrame2M();
-            Assert(b2m1 != 0 && b2m2 != 0 && b2m2 > b2m1, "Roving AllocZeroFrame2M did not advance across 2 MiB slots");
+            Assert(b2m1 != 0 && b2m2 != 0 && b2m2 > b2m1, "Roving AllocZeroFrame2M did not advance across 2 MB slots");
             PhysicalAllocator.FreeFrame2M(b2m1);
             PhysicalAllocator.FreeFrame2M(b2m2);
-            Assert(PhysicalAllocator.FreeFrameCount == baseline, "2 MiB free leaked frames");
+            Assert(PhysicalAllocator.FreeFrameCount == baseline, "2 MB free leaked frames");
 
             ulong* held = stackalloc ulong[62];
             for (int i = 0; i < 62; i++)
@@ -1101,7 +1101,7 @@ namespace Basalt.Kernel.Tests
             Assert(VmoStore.Grant(taskA, vmo1, RightsMask.Read, out _) == KernelStatus.Revoked, "Post-revoke VmoGrant must return Revoked (K15)");
 
             const ulong LargeVmoBytes = 2176UL * PageTables.Page4K;
-            Assert(VmoStore.Create(taskA, LargeVmoBytes, 0, out ulong largeVmo) == KernelStatus.Ok, "8.5 MiB multi-frame-list VMO create failed (S04)");
+            Assert(VmoStore.Create(taskA, LargeVmoBytes, 0, out ulong largeVmo) == KernelStatus.Ok, "8.5 MB multi-frame-list VMO create failed (S04)");
             ulong sentinelA = 0x1122_3344_5566_7788UL;
             ulong sentinelB = 0x8877_6655_4433_2211UL;
             ulong readBackA = 0;
@@ -1111,7 +1111,7 @@ namespace Basalt.Kernel.Tests
             Assert(VmoStore.ReadBytes(taskA, largeVmo, 513UL * PageTables.Page4K, (byte*)&readBackA, 8UL) == KernelStatus.Ok && readBackA == sentinelA, "Large VMO cross-list read A mismatch");
             Assert(VmoStore.ReadBytes(taskA, largeVmo, 2175UL * PageTables.Page4K, (byte*)&readBackB, 8UL) == KernelStatus.Ok && readBackB == sentinelB, "Large VMO cross-list read B mismatch");
             Assert(VmoStore.Map(taskA, 0, largeVmo, TestVirtBase + 0x20_0000UL, 512UL * PageTables.Page4K, 4UL * PageTables.Page4K, MapProt.Read, out _) == KernelStatus.Ok, "Large VMO offset map failed");
-            Assert(KernelAudit.VerifyAll().Passed, "KernelAudit failed on 8.5 MiB VMO with offset PTE mapping (V02)");
+            Assert(KernelAudit.VerifyAll().Passed, "KernelAudit failed on 8.5 MB VMO with offset PTE mapping (V02)");
 
             Assert(ChannelStore.CreateCrossTaskChannel(taskA, taskB, vmo2, 16u, out ulong ch0A, out ulong ch0B) == KernelStatus.Ok, "Channel 0 create failed");
             Assert(ChannelStore.CreateCrossTaskChannel(taskA, taskB, vmo2, 16u, out ulong ch1A, out ulong ch1B) == KernelStatus.Ok, "Channel 1 create failed");
@@ -1870,7 +1870,7 @@ namespace Basalt.Kernel.Tests
             IommuDomainStore.ResetAllForTests();
         }
 
-        /// <summary>Suite 17: verifies Wave 3A 64 MiB VMO scaling, 256 handles per task, physical MMIO WC GOP VMO auditing and DMA rejection, and PCIe Class 0x03 4 GiB ReBAR + DMAR bridge discovery.</summary>
+        /// <summary>Suite 17: verifies Wave 3A 64 MB VMO scaling, 256 handles per task, physical MMIO WC GOP VMO auditing and DMA rejection, and PCIe Class 0x03 4 GB ReBAR + DMAR bridge discovery.</summary>
         private static void TestWave3APlatformScalingAndGopVmo()
         {
             ResetKernelWorld();
@@ -1879,11 +1879,11 @@ namespace Basalt.Kernel.Tests
             TaskControlBlock* task = TaskManager.CreateHostTask(TaskFlags.None);
             Assert(task != null, "Wave 3A CreateHostTask failed");
 
-            const ulong Size64MiB = 64UL * 1024UL * 1024UL;
-            Assert(VmoStore.Create(task, Size64MiB, 0, out ulong bigVmo) == KernelStatus.Ok, "64 MiB VmoCreate failed");
-            Assert(VmoStore.Map(task, 0, bigVmo, 0x0000_0090_0000_0000UL, 0, Size64MiB, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "64 MiB VmoMap failed");
-            Assert(KernelAudit.VerifyAll().Passed, "Audit failed with live 64 MiB VMO");
-            Assert(VmoStore.Create(task, ((ulong)VmoStore.MaxPagesPerVmo * PageTables.Page4K) + PageTables.Page4K, 0, out _) == KernelStatus.InvalidArgument, "VMO above 32 GiB must fail");
+            const ulong Size64MB = 64UL * 1024UL * 1024UL;
+            Assert(VmoStore.Create(task, Size64MB, 0, out ulong bigVmo) == KernelStatus.Ok, "64 MB VmoCreate failed");
+            Assert(VmoStore.Map(task, 0, bigVmo, 0x0000_0090_0000_0000UL, 0, Size64MB, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "64 MB VmoMap failed");
+            Assert(KernelAudit.VerifyAll().Passed, "Audit failed with live 64 MB VMO");
+            Assert(VmoStore.Create(task, ((ulong)VmoStore.MaxPagesPerVmo * PageTables.Page4K) + PageTables.Page4K, 0, out _) == KernelStatus.InvalidArgument, "VMO above 32 GB must fail");
 
             const ulong FakeGopPhys = 0x0000_0000_FD00_0000UL;
             const ulong FakeGopSize = 4UL * 1024UL * 1024UL;
@@ -2363,8 +2363,8 @@ namespace Basalt.Kernel.Tests
 
             TaskControlBlock* vmoTask = TaskManager.CreateHostTask(TaskFlags.None);
             Assert(vmoTask != null, "Suite 21 VMO task failed");
-            const ulong Size68MiB = 68UL * 1024UL * 1024UL;
-            Assert(VmoStore.Create(vmoTask, Size68MiB, 0, out ulong depth2Vmo) == KernelStatus.Ok, "68 MiB Depth-2 VmoCreate failed");
+            const ulong Size68MB = 68UL * 1024UL * 1024UL;
+            Assert(VmoStore.Create(vmoTask, Size68MB, 0, out ulong depth2Vmo) == KernelStatus.Ok, "68 MB Depth-2 VmoCreate failed");
             ulong p0Val = 0x1122_3344_5566_7788UL;
             ulong pMidVal = 0xAABB_CCDD_EEFF_0011UL;
             ulong pEndVal = 0xCAFE_BABE_DEAD_BEEFUL;

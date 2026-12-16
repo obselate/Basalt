@@ -9,19 +9,19 @@ namespace Basalt.Kernel.Io
     /// <summary>Implements IOMMU Second-Level Page Table allocation, mapping, RMRR seeding, permanent hardware frame tracking, and frame quarantine.</summary>
     internal static unsafe partial class IommuDomainStore
     {
-        /// <summary>Dynamic boot-proportional capacity of permanent boot IOMMU hardware table 4 KiB frames tracked for KernelAudit.</summary>
+        /// <summary>Dynamic boot-proportional capacity of permanent boot IOMMU hardware table 4 KB frames tracked for KernelAudit.</summary>
         internal static int MaxPermanentHwFrames;
 
-        /// <summary>Maximum 4 KiB pages permitted per DMAR RMRR region when constructing 1-to-1 SLPT mappings (256 MiB).</summary>
+        /// <summary>Maximum 4 KB pages permitted per DMAR RMRR region when constructing 1-to-1 SLPT mappings (256 MB).</summary>
         private const ulong MaxRmrrPagesPerRegion = 65536UL;
 
-        /// <summary>Count of permanent boot IOMMU 4 KiB hardware frames recorded in the dynamic permanent frame list.</summary>
+        /// <summary>Count of permanent boot IOMMU 4 KB hardware frames recorded in the dynamic permanent frame list.</summary>
         internal static uint PermanentHwFrameCount;
 
-        /// <summary>Count of unconfirmed 4 KiB frames quarantined in <see cref="PhysicalAllocator.QuarantinedBitmapPhys"/> after invalidation timeouts.</summary>
+        /// <summary>Count of unconfirmed 4 KB frames quarantined in <see cref="PhysicalAllocator.QuarantinedBitmapPhys"/> after invalidation timeouts.</summary>
         internal static ulong QuarantinedHwFrameCount;
 
-        /// <summary>Exact total count of 4 KiB frames currently allocated to permanent IOMMU tables, quarantined frames, and active SLPTs.</summary>
+        /// <summary>Exact total count of 4 KB frames currently allocated to permanent IOMMU tables, quarantined frames, and active SLPTs.</summary>
         internal static ulong AllocatedFrameCount;
 
         /// <summary>Physical base address of the permanently carved permanent IOMMU hardware frame address array.</summary>
@@ -35,7 +35,7 @@ namespace Basalt.Kernel.Io
 
         /// <summary>Returns the physical address of permanent boot IOMMU hardware frame <paramref name="index"/>.</summary>
         /// <param name="index">Zero-based index below <see cref="PermanentHwFrameCount"/>.</param>
-        /// <returns>4 KiB physical frame address, or 0 if out of range.</returns>
+        /// <returns>4 KB physical frame address, or 0 if out of range.</returns>
         internal static ulong GetPermanentHwFramePhys(uint index)
         {
             if (index >= PermanentHwFrameCount || _permanentFramesPhys == 0UL)
@@ -46,7 +46,7 @@ namespace Basalt.Kernel.Io
         }
 
         /// <summary>Reports whether <paramref name="framePhys"/> is currently quarantined against allocator reuse.</summary>
-        /// <param name="framePhys">4 KiB-aligned physical frame address.</param>
+        /// <param name="framePhys">4 KB-aligned physical frame address.</param>
         /// <returns>True when the frame bit is set in the dynamic quarantine bitmap.</returns>
         internal static bool IsFrameQuarantined(ulong framePhys)
         {
@@ -69,12 +69,12 @@ namespace Basalt.Kernel.Io
             return (qWords[wordIdx] & bit) != 0UL;
         }
 
-        /// <summary>Walks every quarantined 4 KiB physical frame in the dynamic quarantine bitmap and marks it unique in <see cref="Audit.KernelAudit"/>.</summary>
+        /// <summary>Walks every quarantined 4 KB physical frame in the dynamic quarantine bitmap and marks it unique in <see cref="Audit.KernelAudit"/>.</summary>
         /// <param name="seenWords">Audit uniqueness bitmap words.</param>
         /// <param name="freeWords">Physical allocator free bitmap words.</param>
         /// <param name="usedWords">Active word count in the bitmaps.</param>
         /// <param name="violations">Violation counter incremented on duplicate, free-bit, or invalid frame collisions.</param>
-        /// <returns>Exact count of quarantined 4 KiB frames visited.</returns>
+        /// <returns>Exact count of quarantined 4 KB frames visited.</returns>
         internal static ulong WalkQuarantinedUniqueFrames(
             ulong* seenWords,
             ulong* freeWords,
@@ -103,15 +103,15 @@ namespace Basalt.Kernel.Io
             return count;
         }
 
-        /// <summary>Records an unconfirmed 4 KiB physical frame withheld from physical allocator reuse after an IOMMU timeout.</summary>
-        /// <param name="framePhys">4 KiB-aligned physical frame address.</param>
+        /// <summary>Records an unconfirmed 4 KB physical frame withheld from physical allocator reuse after an IOMMU timeout.</summary>
+        /// <param name="framePhys">4 KB-aligned physical frame address.</param>
         internal static void QuarantineUnconfirmedFrame(ulong framePhys)
         {
             QuarantineFrameInternal(framePhys, alreadyCountedInAllocated: false);
         }
 
-        /// <summary>Records an unconfirmed 4 KiB physical frame in the dynamic quarantine bitmap without returning it to <see cref="PhysicalAllocator"/>.</summary>
-        /// <param name="framePhys">4 KiB-aligned physical frame address.</param>
+        /// <summary>Records an unconfirmed 4 KB physical frame in the dynamic quarantine bitmap without returning it to <see cref="PhysicalAllocator"/>.</summary>
+        /// <param name="framePhys">4 KB-aligned physical frame address.</param>
         /// <param name="alreadyCountedInAllocated">True when the frame is already accounted in <see cref="AllocatedFrameCount"/> (such as an SLPT frame).</param>
         private static void QuarantineFrameInternal(ulong framePhys, bool alreadyCountedInAllocated)
         {
@@ -198,8 +198,8 @@ namespace Basalt.Kernel.Io
             _quarantinedMaxWord = 0;
         }
 
-        /// <summary>Records one permanent 4 KiB physical frame owned by boot IOMMU Root, Context, IRTA, or QI hardware tables.</summary>
-        /// <param name="framePhys">4 KiB-aligned physical frame address allocated from <see cref="PhysicalAllocator"/>.</param>
+        /// <summary>Records one permanent 4 KB physical frame owned by boot IOMMU Root, Context, IRTA, or QI hardware tables.</summary>
+        /// <param name="framePhys">4 KB-aligned physical frame address allocated from <see cref="PhysicalAllocator"/>.</param>
         internal static void RegisterPermanentHardwareFrame(ulong framePhys)
         {
             if (framePhys == 0 || _permanentFramesPhys == 0UL || PermanentHwFrameCount >= (uint)MaxPermanentHwFrames)
@@ -216,7 +216,7 @@ namespace Basalt.Kernel.Io
         /// <param name="backendKind">Hardware IOMMU backend kind determining page-table entry bit layout.</param>
         /// <param name="slptLevels">Number of SLPT page-table levels (3, 4, or 5).</param>
         /// <param name="coherent">True when hardware IOMMU page walks snoop CPU caches.</param>
-        /// <param name="outRootPhys">Receives the permanent 4 KiB SLPT root physical address on success.</param>
+        /// <param name="outRootPhys">Receives the permanent 4 KB SLPT root physical address on success.</param>
         /// <returns>True when every unity region for <paramref name="dev"/> was mapped 1-to-1 cleanly.</returns>
         internal static bool TryBuildPermanentRmrrSlpt(DeviceDescriptor* dev, IommuBackendKind backendKind, int slptLevels, bool coherent, out ulong outRootPhys)
         {
@@ -276,12 +276,12 @@ namespace Basalt.Kernel.Io
             return true;
         }
 
-        /// <summary>Maps one 4 KiB 1-to-1 VT-d RMRR or AMD-Vi IVMD leaf inside a permanent SLPT tree tracked in the permanent frame list.</summary>
+        /// <summary>Maps one 4 KB 1-to-1 VT-d RMRR or AMD-Vi IVMD leaf inside a permanent SLPT tree tracked in the permanent frame list.</summary>
         /// <param name="rootPhys">Permanent SLPT root physical address.</param>
         /// <param name="backendKind">Hardware IOMMU backend kind determining page-table entry bit layout.</param>
         /// <param name="slptLevels">Number of SLPT levels (3, 4, or 5).</param>
         /// <param name="coherent">True when IOMMU page walks snoop CPU caches.</param>
-        /// <param name="phys">4 KiB-aligned physical address mapped at identical IOVA.</param>
+        /// <param name="phys">4 KB-aligned physical address mapped at identical IOVA.</param>
         /// <returns>True when the 1-to-1 leaf entry was installed.</returns>
         private static bool MapPermanentRmrrPage4K(ulong rootPhys, IommuBackendKind backendKind, int slptLevels, bool coherent, ulong phys)
         {
@@ -337,7 +337,7 @@ namespace Basalt.Kernel.Io
         /// <param name="segment">PCI segment group number.</param>
         /// <param name="bdf">16-bit PCI Bus/Device/Function requester identifier.</param>
         /// <param name="domainId">Receives the device's hardware IOMMU domain identifier.</param>
-        /// <param name="rmrrRootPhys">Receives the permanent 4 KiB RMRR SLPT root physical address.</param>
+        /// <param name="rmrrRootPhys">Receives the permanent 4 KB RMRR SLPT root physical address.</param>
         /// <returns>True when the endpoint should revert to its permanent RMRR SLPT rather than not-present.</returns>
         internal static bool TryGetDeviceRmrrFallback(ushort segment, ushort bdf, out ushort domainId, out ulong rmrrRootPhys)
         {
@@ -400,10 +400,10 @@ namespace Basalt.Kernel.Io
         }
 
         /// <summary>Resolves the hardware SLPT root physical address for a VT-d unit from a 4-level or 5-level software SLPT root.</summary>
-        /// <param name="softwareRootPhys">4 KiB physical address of the software SLPT root table.</param>
+        /// <param name="softwareRootPhys">4 KB physical address of the software SLPT root table.</param>
         /// <param name="unitAgaw">Target unit AW encoding (1 for 3-level 39-bit, 2 for 4-level 48-bit, 3 for 5-level 57-bit).</param>
         /// <param name="softwareLevels">Software SLPT depth (defaults to active <see cref="SlptLevels"/> when 0).</param>
-        /// <returns>4 KiB physical root address matching <paramref name="unitAgaw"/>, or 0 if unmapped.</returns>
+        /// <returns>4 KB physical root address matching <paramref name="unitAgaw"/>, or 0 if unmapped.</returns>
         internal static ulong ResolveVtdUnitSlptRoot(ulong softwareRootPhys, byte unitAgaw, int softwareLevels = 0)
         {
             if (softwareRootPhys == 0UL)
@@ -429,8 +429,8 @@ namespace Basalt.Kernel.Io
             return curPhys;
         }
 
-        /// <summary>Allocates one zeroed 4 KiB SLPT frame and increments <see cref="AllocatedFrameCount"/>.</summary>
-        /// <returns>4 KiB physical frame address, or 0 on allocation failure.</returns>
+        /// <summary>Allocates one zeroed 4 KB SLPT frame and increments <see cref="AllocatedFrameCount"/>.</summary>
+        /// <returns>4 KB physical frame address, or 0 on allocation failure.</returns>
         private static ulong AllocSlptFrame()
         {
             ulong phys = PhysicalAllocator.AllocZeroFrame4K();
@@ -441,8 +441,8 @@ namespace Basalt.Kernel.Io
             return phys;
         }
 
-        /// <summary>Frees one 4 KiB SLPT frame and decrements <see cref="AllocatedFrameCount"/>.</summary>
-        /// <param name="phys">4 KiB physical frame address.</param>
+        /// <summary>Frees one 4 KB SLPT frame and decrements <see cref="AllocatedFrameCount"/>.</summary>
+        /// <param name="phys">4 KB physical frame address.</param>
         private static void FreeSlptFrame(ulong phys)
         {
             if (phys != 0)
@@ -455,10 +455,10 @@ namespace Basalt.Kernel.Io
             }
         }
 
-        /// <summary>Maps one 4 KiB physical page at <paramref name="iova"/> inside a VT-d, AMD-Vi, or ARM SMMUv3 translation table.</summary>
+        /// <summary>Maps one 4 KB physical page at <paramref name="iova"/> inside a VT-d, AMD-Vi, or ARM SMMUv3 translation table.</summary>
         /// <param name="rootPhys">Physical address of the SLPT root table.</param>
-        /// <param name="iova">4 KiB-aligned I/O virtual address.</param>
-        /// <param name="framePhys">4 KiB-aligned physical backing frame address.</param>
+        /// <param name="iova">4 KB-aligned I/O virtual address.</param>
+        /// <param name="framePhys">4 KB-aligned physical backing frame address.</param>
         /// <param name="rights">Requested DMA read/write permissions.</param>
         /// <param name="slptFrameCount">Optional per-device counter incremented when allocating intermediate SLPT frames.</param>
         /// <param name="isDeviceMmio">True when mapping a device doorbell page such as GITS_TRANSLATER with Device-nGnRnE attributes.</param>
@@ -500,12 +500,12 @@ namespace Basalt.Kernel.Io
             return true;
         }
 
-        /// <summary>Unlinks empty SLPT leaf page tables covering [<paramref name="startIova"/>, <paramref name="startIova"/> + <paramref name="pageCount"/> * 4 KiB) so the caller can flush IOTLB before freeing or quarantining them.</summary>
+        /// <summary>Unlinks empty SLPT leaf page tables covering [<paramref name="startIova"/>, <paramref name="startIova"/> + <paramref name="pageCount"/> * 4 KB) so the caller can flush IOTLB before freeing or quarantining them.</summary>
         /// <param name="rootPhys">Physical address of the SLPT root table.</param>
-        /// <param name="startIova">4 KiB-aligned starting IOVA.</param>
-        /// <param name="pageCount">Number of 4 KiB pages unbound.</param>
+        /// <param name="startIova">4 KB-aligned starting IOVA.</param>
+        /// <param name="pageCount">Number of 4 KB pages unbound.</param>
         /// <param name="slptFrameCount">Per-device counter of non-root SLPT frames.</param>
-        /// <param name="outFrames">Output buffer receiving unlinked 4 KiB leaf table physical addresses.</param>
+        /// <param name="outFrames">Output buffer receiving unlinked 4 KB leaf table physical addresses.</param>
         /// <param name="maxFrames">Maximum number of frame addresses that fit in <paramref name="outFrames"/>.</param>
         /// <returns>Count of unlinked SLPT leaf table frames written to <paramref name="outFrames"/>.</returns>
         private static uint UnlinkEmptySlptLeafTablesInRange(
@@ -575,9 +575,9 @@ namespace Basalt.Kernel.Io
             return unlinked;
         }
 
-        /// <summary>Clears one 4 KiB leaf entry at <paramref name="iova"/> inside a device Second-Level Page Table.</summary>
+        /// <summary>Clears one 4 KB leaf entry at <paramref name="iova"/> inside a device Second-Level Page Table.</summary>
         /// <param name="rootPhys">Physical address of the SLPT root table.</param>
-        /// <param name="iova">4 KiB-aligned I/O virtual address to unmap.</param>
+        /// <param name="iova">4 KB-aligned I/O virtual address to unmap.</param>
         /// <returns>True if a present leaf entry was cleared.</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static bool UnmapSlpt4K(ulong rootPhys, ulong iova)
@@ -609,7 +609,7 @@ namespace Basalt.Kernel.Io
 
         /// <summary>Looks up a raw 64-bit SLPT leaf entry for <paramref name="iova"/> inside <paramref name="rootPhys"/>.</summary>
         /// <param name="rootPhys">Physical address of the SLPT root table.</param>
-        /// <param name="iova">4 KiB-aligned I/O virtual address.</param>
+        /// <param name="iova">4 KB-aligned I/O virtual address.</param>
         /// <param name="leafEntry">Receives the raw 64-bit leaf entry when present.</param>
         /// <returns>True when a present leaf entry exists at <paramref name="iova"/>.</returns>
         internal static bool TryLookupSlptLeaf(ulong rootPhys, ulong iova, out ulong leafEntry)
@@ -643,7 +643,7 @@ namespace Basalt.Kernel.Io
             return true;
         }
 
-        /// <summary>Recursively frees every 4 KiB table frame in a device SLPT hierarchy after synchronous IOTLB flush.</summary>
+        /// <summary>Recursively frees every 4 KB table frame in a device SLPT hierarchy after synchronous IOTLB flush.</summary>
         /// <param name="tablePhys">Physical address of the current SLPT table.</param>
         /// <param name="level">Current table level (3, 4, or 5 at root, 1 at leaf PT).</param>
         private static void DestroySlptTree(ulong tablePhys, int level)
@@ -667,7 +667,7 @@ namespace Basalt.Kernel.Io
             FreeSlptFrame(tablePhys);
         }
 
-        /// <summary>Recursively quarantines every 4 KiB table frame in an SLPT hierarchy whose hardware invalidation timed out.</summary>
+        /// <summary>Recursively quarantines every 4 KB table frame in an SLPT hierarchy whose hardware invalidation timed out.</summary>
         /// <param name="tablePhys">Physical address of the current SLPT table.</param>
         /// <param name="level">Current table level (3, 4, or 5 at root, 1 at leaf PT).</param>
         private static void QuarantineSlptTree(ulong tablePhys, int level)
@@ -698,7 +698,7 @@ namespace Basalt.Kernel.Io
         /// <param name="freeWords">Physical allocator free bitmap words.</param>
         /// <param name="usedWords">Active word count in the bitmaps.</param>
         /// <param name="violations">Violation counter incremented on duplicate or invalid frames.</param>
-        /// <returns>Exact count of 4 KiB SLPT frames visited.</returns>
+        /// <returns>Exact count of 4 KB SLPT frames visited.</returns>
         internal static ulong WalkSlptUniqueFrames(
             ulong tablePhys,
             int level,
@@ -742,7 +742,7 @@ namespace Basalt.Kernel.Io
         }
 
         /// <summary>Formats a non-leaf SLPT directory entry for Intel VT-d, AMD-Vi, or ARM SMMUv3 with zero illegal reserved bits.</summary>
-        /// <param name="childPhys">4 KiB-aligned physical address of the child SLPT table.</param>
+        /// <param name="childPhys">4 KB-aligned physical address of the child SLPT table.</param>
         /// <param name="nextLevel">Child level number (4, 3, 2, or 1) used by AMD-Vi NextLevel bits [11:9].</param>
         /// <returns>Encoded 64-bit SLPT directory entry.</returns>
         private static ulong FormatSlptDirEntry(ulong childPhys, int nextLevel)
@@ -755,8 +755,8 @@ namespace Basalt.Kernel.Io
             return addr | 0x3UL;
         }
 
-        /// <summary>Formats a 4 KiB leaf SLPT entry for Intel VT-d, AMD-Vi, or ARM SMMUv3 VMSAv8-64 translation.</summary>
-        /// <param name="framePhys">4 KiB-aligned physical backing frame address.</param>
+        /// <summary>Formats a 4 KB leaf SLPT entry for Intel VT-d, AMD-Vi, or ARM SMMUv3 VMSAv8-64 translation.</summary>
+        /// <param name="framePhys">4 KB-aligned physical backing frame address.</param>
         /// <param name="rights">Requested hardware DMA read/write permissions.</param>
         /// <param name="isDeviceMmio">True when encoding Device-nGnRnE attributes for an ARM SMMUv3 MSI-X doorbell page.</param>
         /// <returns>Encoded 64-bit SLPT leaf entry.</returns>
@@ -783,8 +783,8 @@ namespace Basalt.Kernel.Io
             return addr | vtdBits;
         }
 
-        /// <summary>Marks one 4 KiB SLPT physical frame in the audit uniqueness bitmap.</summary>
-        /// <param name="phys">4 KiB physical frame address.</param>
+        /// <summary>Marks one 4 KB SLPT physical frame in the audit uniqueness bitmap.</summary>
+        /// <param name="phys">4 KB physical frame address.</param>
         /// <param name="seenWords">Audit seen bitmap words.</param>
         /// <param name="freeWords">Free bitmap words.</param>
         /// <param name="usedWords">Active word count.</param>

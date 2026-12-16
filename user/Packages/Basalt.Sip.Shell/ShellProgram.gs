@@ -5,16 +5,16 @@ import System.Runtime.InteropServices
 
 /// Ring-3 G# optional desktop shell package hosting the full-resolution HiDPI interactive desktop session.
 public shared class ShellProgram {
-    /// Virtual base address for the 4 KiB Supervisor directory ring.
+    /// Virtual base address for the 4 KB Supervisor directory ring.
     private const DirRingBase uint64 = 0x0000008004000000UL
 
-    /// Virtual base address for the 4 KiB shell handoff result VMO.
+    /// Virtual base address for the 4 KB shell handoff result VMO.
     private const ResultBase uint64 = 0x0000008004010000UL
 
-    /// Virtual base address for the client-owned 4 KiB FS.ROOT session ring.
+    /// Virtual base address for the client-owned 4 KB FS.ROOT session ring.
     private const FsRingBase uint64 = 0x0000008004020000UL
 
-    /// Virtual base address for temporary VMO scratch mappings up to 64 KiB.
+    /// Virtual base address for temporary VMO scratch mappings up to 64 KB.
     private const ScratchBase uint64 = 0x0000008004100000UL
 
     /// Primary SIP entry point invoked by SipStart with the Supervisor bootstrap channel handle in slot 0.

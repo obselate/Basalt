@@ -12,10 +12,10 @@ namespace Basalt.Kernel.Arch
         /// <summary>Expected PE32+ COFF machine identifier for x86_64 executables (IMAGE_FILE_MACHINE_AMD64).</summary>
         internal const ushort ExpectedPeMachine = 0x8664;
 
-        /// <summary>Exclusive end of the permanently unmapped Ring-3 null-dereference guard region (64 KiB).</summary>
+        /// <summary>Exclusive end of the permanently unmapped Ring-3 null-dereference guard region (64 KB).</summary>
         internal const ulong NullGuardEnd = 0x0000_0000_0001_0000UL;
 
-        /// <summary>Lowest valid Ring-3 virtual address immediately above the 64 KiB null guard.</summary>
+        /// <summary>Lowest valid Ring-3 virtual address immediately above the 64 KB null guard.</summary>
         internal const ulong UserVirtMin = 0x0000_0000_0001_0000UL;
 
         /// <summary>Exclusive upper bound of canonical Ring-3 virtual space.</summary>
@@ -39,10 +39,10 @@ namespace Basalt.Kernel.Arch
         /// <summary>PDE/PDPTE Page Size bit indicating a huge leaf mapping (bit 7).</summary>
         internal const ulong PtePs = 1UL << 7;
 
-        /// <summary>4 KiB leaf PTE Page Attribute Table selector bit selecting PA4 Write-Combining when PCD=0 and PWT=0 (bit 7).</summary>
+        /// <summary>4 KB leaf PTE Page Attribute Table selector bit selecting PA4 Write-Combining when PCD=0 and PWT=0 (bit 7).</summary>
         internal const ulong PtePat4K = 1UL << 7;
 
-        /// <summary>2 MiB huge PDE Page Attribute Table selector bit selecting PA4 Write-Combining when PCD=0 and PWT=0 (bit 12).</summary>
+        /// <summary>2 MB huge PDE Page Attribute Table selector bit selecting PA4 Write-Combining when PCD=0 and PWT=0 (bit 12).</summary>
         internal const ulong PtePat2M = 1UL << 12;
 
         /// <summary>IA32_PAT MSR address configuring x86_64 memory cache types.</summary>
@@ -54,13 +54,13 @@ namespace Basalt.Kernel.Arch
         /// <summary>PTE No-Execute bit (bit 63).</summary>
         internal const ulong PteNx = 1UL << 63;
 
-        /// <summary>Physical 4 KiB frame address mask inside a 64-bit page-table entry.</summary>
+        /// <summary>Physical 4 KB frame address mask inside a 64-bit page-table entry.</summary>
         internal const ulong AddrMask = 0x000F_FFFF_FFFF_F000UL;
 
-        /// <summary>Standard 4 KiB page size in bytes.</summary>
+        /// <summary>Standard 4 KB page size in bytes.</summary>
         internal const ulong Page4K = 0x1000UL;
 
-        /// <summary>Huge 2 MiB page size in bytes.</summary>
+        /// <summary>Huge 2 MB page size in bytes.</summary>
         internal const ulong Page2M = 0x20_0000UL;
 
         /// <summary>Indicates whether the kernel PML4 and higher-half direct map are loaded in CR3.</summary>
@@ -69,7 +69,7 @@ namespace Basalt.Kernel.Arch
         /// <summary>Physical address of the root kernel PML4 table.</summary>
         internal static ulong Pml4Physical;
 
-        /// <summary>Exact count of 4 KiB frames allocated for the root kernel page-table hierarchy.</summary>
+        /// <summary>Exact count of 4 KB frames allocated for the root kernel page-table hierarchy.</summary>
         internal static ulong KernelTableFrameCount;
 
         /// <summary>Threshold of per-task user page-table frames above which empty tables are reclaimed on unmap.</summary>
@@ -88,7 +88,7 @@ namespace Basalt.Kernel.Arch
         private static ulong _kernelPml4Mask3;
 
         /// <summary>Translates a page-table physical frame address to a writable entry array pointer.</summary>
-        /// <param name="phys">Physical address of the 4 KiB page-table frame.</param>
+        /// <param name="phys">Physical address of the 4 KB page-table frame.</param>
         /// <returns>Pointer to the 512 64-bit entries of the table.</returns>
         private static ulong* TableVirt(ulong phys)
         {
@@ -140,7 +140,7 @@ namespace Basalt.Kernel.Arch
             }
         }
 
-        /// <summary>Allocates a zeroed 4 KiB page-table frame and updates <see cref="KernelTableFrameCount"/> for kernel tables.</summary>
+        /// <summary>Allocates a zeroed 4 KB page-table frame and updates <see cref="KernelTableFrameCount"/> for kernel tables.</summary>
         /// <param name="isKernelTable">True if the frame belongs to the permanent kernel root hierarchy.</param>
         /// <returns>The allocated physical frame address, or 0 on out-of-memory.</returns>
         internal static ulong AllocZeroTablePhys(bool isKernelTable)
@@ -179,7 +179,7 @@ namespace Basalt.Kernel.Arch
             *mutationEpoch = next == 0UL ? 1UL : next;
         }
 
-        /// <summary>Checks whether all 512 entries of a 4 KiB page-table frame are non-present.</summary>
+        /// <summary>Checks whether all 512 entries of a 4 KB page-table frame are non-present.</summary>
         /// <param name="table">Pointer to the 512-entry page table.</param>
         /// <returns>True when every entry in the table has its Present bit clear.</returns>
         private static bool IsTableEmpty(ulong* table)
@@ -230,10 +230,10 @@ namespace Basalt.Kernel.Arch
             return childPhys;
         }
 
-        /// <summary>Installs a supervisor 2 MiB huge-page mapping in the root kernel PML4.</summary>
+        /// <summary>Installs a supervisor 2 MB huge-page mapping in the root kernel PML4.</summary>
         /// <param name="pml4Phys">Physical address of the root PML4.</param>
-        /// <param name="virt">2 MiB-aligned virtual address.</param>
-        /// <param name="phys">2 MiB-aligned physical address.</param>
+        /// <param name="virt">2 MB-aligned virtual address.</param>
+        /// <param name="phys">2 MB-aligned physical address.</param>
         /// <param name="flags">PTE protection flags.</param>
         internal static void Map2M(ulong pml4Phys, ulong virt, ulong phys, ulong flags)
         {
@@ -252,10 +252,10 @@ namespace Basalt.Kernel.Arch
             pd[pdIdx] = (phys & ~0x1F_FFFFUL) | PtePs | flags;
         }
 
-        /// <summary>Splits an enclosing 2 MiB supervisor mapping if needed and assigns a 4 KiB PTE in the kernel PML4.</summary>
+        /// <summary>Splits an enclosing 2 MB supervisor mapping if needed and assigns a 4 KB PTE in the kernel PML4.</summary>
         /// <param name="pml4Phys">Physical address of the root PML4.</param>
-        /// <param name="virt">4 KiB-aligned virtual address.</param>
-        /// <param name="phys">4 KiB-aligned physical address.</param>
+        /// <param name="virt">4 KB-aligned virtual address.</param>
+        /// <param name="phys">4 KB-aligned physical address.</param>
         /// <param name="flags">PTE protection flags.</param>
         internal static void Split2MAndSet4K(ulong pml4Phys, ulong virt, ulong phys, ulong flags)
         {
@@ -312,7 +312,7 @@ namespace Basalt.Kernel.Arch
             pt[ptIdx] = (phys & AddrMask) | flags;
         }
 
-        /// <summary>Maps a 4 KiB hardware MMIO page strongly uncacheable (RW+NX+PCD+PWT) in the higher-half kernel PML4.</summary>
+        /// <summary>Maps a 4 KB hardware MMIO page strongly uncacheable (RW+NX+PCD+PWT) in the higher-half kernel PML4.</summary>
         /// <param name="physAddr">Physical address of the MMIO register page.</param>
         internal static void MapKernelMmio4K(ulong physAddr)
         {
@@ -323,8 +323,8 @@ namespace Basalt.Kernel.Arch
             KernelPlatform.InvalidatePage(virt);
         }
 
-        /// <summary>Maps a 2 MiB hardware MMIO window (such as PCIe ECAM) strongly uncacheable (RW+NX+PCD+PWT) in the higher-half kernel PML4.</summary>
-        /// <param name="physAddr2M">2 MiB-aligned physical base address of the MMIO window.</param>
+        /// <summary>Maps a 2 MB hardware MMIO window (such as PCIe ECAM) strongly uncacheable (RW+NX+PCD+PWT) in the higher-half kernel PML4.</summary>
+        /// <param name="physAddr2M">2 MB-aligned physical base address of the MMIO window.</param>
         internal static void MapKernelMmio2M(ulong physAddr2M)
         {
             ulong aligned2M = physAddr2M & ~0x1F_FFFFUL;
@@ -334,7 +334,7 @@ namespace Basalt.Kernel.Arch
         }
 
         /// <summary>Reclaims all temporary lower-half PML4[0..255] identity tables after the kernel completes higher-half entry.</summary>
-        /// <returns>The number of temporary 4 KiB page-table frames returned to <see cref="PhysicalAllocator"/>.</returns>
+        /// <returns>The number of temporary 4 KB page-table frames returned to <see cref="PhysicalAllocator"/>.</returns>
         internal static ulong ReleaseLowerHalfIdentityMap()
         {
             if (Pml4Physical == 0)
@@ -471,7 +471,7 @@ namespace Basalt.Kernel.Arch
             return violations;
         }
 
-        /// <summary>Checks that the 64 KiB Ring-3 null-guard window [0x0..0xFFFF] has zero present mappings in a task PML4.</summary>
+        /// <summary>Checks that the 64 KB Ring-3 null-guard window [0x0..0xFFFF] has zero present mappings in a task PML4.</summary>
         /// <param name="pml4">Pointer to the task PML4 entry array.</param>
         /// <returns>Count of present entries violating the null-guard window.</returns>
         private static ulong AuditNullGuardUnmapped(ulong* pml4)
@@ -558,9 +558,9 @@ namespace Basalt.Kernel.Arch
             return violations;
         }
 
-        /// <summary>Counts all 4 KiB page-table frames owned by a task PML4 (the PML4 itself plus PML4[0..255] sub-tables).</summary>
+        /// <summary>Counts all 4 KB page-table frames owned by a task PML4 (the PML4 itself plus PML4[0..255] sub-tables).</summary>
         /// <param name="taskPml4Phys">Physical address of the task PML4.</param>
-        /// <returns>Exact number of 4 KiB page-table frames owned by the task.</returns>
+        /// <returns>Exact number of 4 KB page-table frames owned by the task.</returns>
         internal static ulong CountUserTableFrames(ulong taskPml4Phys)
         {
             if (taskPml4Phys == 0 || taskPml4Phys == Pml4Physical)
@@ -618,10 +618,10 @@ namespace Basalt.Kernel.Arch
             return taskPml4Phys;
         }
 
-        /// <summary>Maps a 4 KiB physical frame into a Ring-3 task virtual address inside [0x10000..0x7FFF_FFFF_FFFF] with strict W^X enforcement.</summary>
+        /// <summary>Maps a 4 KB physical frame into a Ring-3 task virtual address inside [0x10000..0x7FFF_FFFF_FFFF] with strict W^X enforcement.</summary>
         /// <param name="taskPml4Phys">Physical address of the target task PML4.</param>
-        /// <param name="userVirt">4 KiB-aligned Ring-3 virtual address inside PML4[0..255] above the 64 KiB null guard.</param>
-        /// <param name="physFrame">4 KiB-aligned physical backing frame address.</param>
+        /// <param name="userVirt">4 KB-aligned Ring-3 virtual address inside PML4[0..255] above the 64 KB null guard.</param>
+        /// <param name="physFrame">4 KB-aligned physical backing frame address.</param>
         /// <param name="writable">True to grant write permission.</param>
         /// <param name="executable">True to grant instruction execute permission (disallowed when <paramref name="writable"/> is true).</param>
         /// <param name="flushLocalTlb">True to invalidate the local CPU TLB entry when replacing an existing present mapping.</param>
@@ -700,10 +700,10 @@ namespace Basalt.Kernel.Arch
             return true;
         }
 
-        /// <summary>Maps a 4 KiB hardware MMIO BAR page into a Ring-3 task virtual address as strongly uncacheable NX with caller-controlled write permission.</summary>
+        /// <summary>Maps a 4 KB hardware MMIO BAR page into a Ring-3 task virtual address as strongly uncacheable NX with caller-controlled write permission.</summary>
         /// <param name="taskPml4Phys">Physical address of the target task PML4.</param>
-        /// <param name="userVirt">4 KiB-aligned Ring-3 virtual address inside PML4[0..255] above the 64 KiB null guard.</param>
-        /// <param name="mmioPhys">4 KiB-aligned physical address of the PCIe MMIO BAR page.</param>
+        /// <param name="userVirt">4 KB-aligned Ring-3 virtual address inside PML4[0..255] above the 64 KB null guard.</param>
+        /// <param name="mmioPhys">4 KB-aligned physical address of the PCIe MMIO BAR page.</param>
         /// <param name="writable">True to grant write permission, or false for read-only uncacheable MMIO access.</param>
         /// <param name="flushLocalTlb">True to invalidate the local CPU TLB entry when replacing an existing present mapping.</param>
         /// <param name="mutationEpoch">Optional per-task epoch pointer bumped when an existing present PTE changes.</param>
@@ -767,10 +767,10 @@ namespace Basalt.Kernel.Arch
             return true;
         }
 
-        /// <summary>Maps a 4 KiB physical framebuffer or prefetchable MMIO page into Ring 3 with PAT PA4 Write-Combining and NX.</summary>
+        /// <summary>Maps a 4 KB physical framebuffer or prefetchable MMIO page into Ring 3 with PAT PA4 Write-Combining and NX.</summary>
         /// <param name="taskPml4Phys">Physical address of the target task PML4.</param>
-        /// <param name="userVirt">4 KiB-aligned Ring-3 virtual address inside PML4[0..255] above the 64 KiB null guard.</param>
-        /// <param name="mmioPhys">4 KiB-aligned physical address of the framebuffer or MMIO page.</param>
+        /// <param name="userVirt">4 KB-aligned Ring-3 virtual address inside PML4[0..255] above the 64 KB null guard.</param>
+        /// <param name="mmioPhys">4 KB-aligned physical address of the framebuffer or MMIO page.</param>
         /// <param name="writable">True to grant write permission, or false for read-only write-combining access.</param>
         /// <param name="flushLocalTlb">True to invalidate the local CPU TLB entry when replacing an existing present mapping.</param>
         /// <param name="mutationEpoch">Optional per-task epoch pointer bumped when an existing present PTE changes.</param>
@@ -834,15 +834,15 @@ namespace Basalt.Kernel.Arch
             return true;
         }
 
-        /// <summary>Maps a 2 MiB-aligned physical framebuffer or prefetchable MMIO huge page into Ring 3 with PAT PA4 Write-Combining and NX.</summary>
+        /// <summary>Maps a 2 MB-aligned physical framebuffer or prefetchable MMIO huge page into Ring 3 with PAT PA4 Write-Combining and NX.</summary>
         /// <param name="taskPml4Phys">Physical address of the target task PML4.</param>
-        /// <param name="userVirt">2 MiB-aligned Ring-3 virtual address inside PML4[0..255] above the 64 KiB null guard.</param>
-        /// <param name="mmioPhys">2 MiB-aligned physical address of the prefetchable MMIO BAR region.</param>
+        /// <param name="userVirt">2 MB-aligned Ring-3 virtual address inside PML4[0..255] above the 64 KB null guard.</param>
+        /// <param name="mmioPhys">2 MB-aligned physical address of the prefetchable MMIO BAR region.</param>
         /// <param name="writable">True to grant write permission, or false for read-only write-combining access.</param>
         /// <param name="flushLocalTlb">True to invalidate the local CPU TLB entry when replacing an existing present mapping.</param>
         /// <param name="mutationEpoch">Optional per-task epoch pointer bumped when an existing present PDE changes.</param>
         /// <param name="userTableFrameCount">Optional per-task counter tracking allocated intermediate user page-table frames.</param>
-        /// <returns>True if the 2 MiB write-combining huge page was mapped successfully.</returns>
+        /// <returns>True if the 2 MB write-combining huge page was mapped successfully.</returns>
         internal static bool MapUserWc2M(
             ulong taskPml4Phys,
             ulong userVirt,
@@ -900,12 +900,12 @@ namespace Basalt.Kernel.Arch
             return true;
         }
 
-        /// <summary>Unmaps a 2 MiB huge Ring-3 virtual mapping from a task address space when present.</summary>
+        /// <summary>Unmaps a 2 MB huge Ring-3 virtual mapping from a task address space when present.</summary>
         /// <param name="taskPml4Phys">Physical address of the target task PML4.</param>
-        /// <param name="userVirt">2 MiB-aligned Ring-3 virtual address to clear.</param>
+        /// <param name="userVirt">2 MB-aligned Ring-3 virtual address to clear.</param>
         /// <param name="flushLocalTlb">True to invoke local INVLPG when active in CR3.</param>
-        /// <param name="mutationEpoch">Optional per-task epoch pointer bumped when a present 2 MiB PDE is cleared.</param>
-        /// <returns>True if a present 2 MiB user PDE was cleared.</returns>
+        /// <param name="mutationEpoch">Optional per-task epoch pointer bumped when a present 2 MB PDE is cleared.</param>
+        /// <returns>True if a present 2 MB user PDE was cleared.</returns>
         internal static bool UnmapUser2M(
             ulong taskPml4Phys,
             ulong userVirt,
@@ -946,9 +946,9 @@ namespace Basalt.Kernel.Arch
             return true;
         }
 
-        /// <summary>Unmaps a 4 KiB Ring-3 virtual page from a task address space, prunes empty tables above the frame threshold, and optionally invalidates its local TLB entry.</summary>
+        /// <summary>Unmaps a 4 KB Ring-3 virtual page from a task address space, prunes empty tables above the frame threshold, and optionally invalidates its local TLB entry.</summary>
         /// <param name="taskPml4Phys">Physical address of the target task PML4.</param>
-        /// <param name="userVirt">4 KiB-aligned Ring-3 virtual address to clear.</param>
+        /// <param name="userVirt">4 KB-aligned Ring-3 virtual address to clear.</param>
         /// <param name="flushLocalTlb">True to invoke local INVLPG when active in CR3.</param>
         /// <param name="mutationEpoch">Optional per-task epoch pointer bumped when a present PTE is cleared.</param>
         /// <param name="userTableFrameCount">Optional per-task counter guiding bounded empty page-table reclamation.</param>
@@ -1003,12 +1003,12 @@ namespace Basalt.Kernel.Arch
             return true;
         }
 
-        /// <summary>Unlinks empty user PT, PD, and PDPT frames covering [<paramref name="startVirt"/>, <paramref name="startVirt"/> + <paramref name="pageCount"/> * 4 KiB) without freeing them so the caller can perform a TLB shootdown before physical frame release.</summary>
+        /// <summary>Unlinks empty user PT, PD, and PDPT frames covering [<paramref name="startVirt"/>, <paramref name="startVirt"/> + <paramref name="pageCount"/> * 4 KB) without freeing them so the caller can perform a TLB shootdown before physical frame release.</summary>
         /// <param name="taskPml4Phys">Physical address of the target task PML4.</param>
-        /// <param name="startVirt">4 KiB-aligned starting Ring-3 virtual address.</param>
-        /// <param name="pageCount">Number of 4 KiB pages unmapped in this operation.</param>
+        /// <param name="startVirt">4 KB-aligned starting Ring-3 virtual address.</param>
+        /// <param name="pageCount">Number of 4 KB pages unmapped in this operation.</param>
         /// <param name="userTableFrameCount">Per-task counter of allocated intermediate user page-table frames.</param>
-        /// <param name="outFreedFrames">Output buffer receiving unlinked 4 KiB table frame physical addresses to free after shootdown.</param>
+        /// <param name="outFreedFrames">Output buffer receiving unlinked 4 KB table frame physical addresses to free after shootdown.</param>
         /// <param name="maxFreedFrames">Maximum number of frame addresses that fit in <paramref name="outFreedFrames"/>.</param>
         /// <returns>Number of unlinked table frame addresses written to <paramref name="outFreedFrames"/>.</returns>
         internal static uint UnlinkEmptyUserTablesInRange(
@@ -1090,11 +1090,11 @@ namespace Basalt.Kernel.Arch
             return unlinked;
         }
 
-        /// <summary>Looks up the leaf 4 KiB page-table entry for a user-space virtual address in <paramref name="taskPml4Phys"/>.</summary>
+        /// <summary>Looks up the leaf 4 KB page-table entry for a user-space virtual address in <paramref name="taskPml4Phys"/>.</summary>
         /// <param name="taskPml4Phys">Physical address of the task PML4.</param>
         /// <param name="userVirt">Target Ring-3 virtual address.</param>
         /// <param name="pteValue">Receives the raw 64-bit leaf PTE value when present.</param>
-        /// <returns>True if <paramref name="userVirt"/> resolves to a present user-accessible 4 KiB page.</returns>
+        /// <returns>True if <paramref name="userVirt"/> resolves to a present user-accessible 4 KB page.</returns>
         internal static bool TryLookupUserPte(ulong taskPml4Phys, ulong userVirt, out ulong pteValue)
         {
             pteValue = 0;
@@ -1201,7 +1201,7 @@ namespace Basalt.Kernel.Arch
 
         /// <summary>Frees a trampoline-only task PML4 hierarchy in O(1) without scanning all lower-half entries.</summary>
         /// <param name="taskPml4Phys">Physical address of the task PML4 to reclaim.</param>
-        /// <param name="trampVirt">4 KiB-aligned virtual address of the sole trampoline mapping.</param>
+        /// <param name="trampVirt">4 KB-aligned virtual address of the sole trampoline mapping.</param>
         internal static void DestroyTrampolineOnlyPml4(ulong taskPml4Phys, ulong trampVirt)
         {
             if (taskPml4Phys == 0 || taskPml4Phys == Pml4Physical)

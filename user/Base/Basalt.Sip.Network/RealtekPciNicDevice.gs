@@ -7,13 +7,13 @@ public shared class RealtekPciNicDevice {
     /// Virtual mapping base for the Realtek MMIO BAR (BAR 2 standard, BAR 0 fallback).
     private const MmioVirtBase uint64 = 0x0000008002000000UL
 
-    /// Virtual mapping base for the 128 KiB descriptor and packet DMA VMO.
+    /// Virtual mapping base for the 128 KB descriptor and packet DMA VMO.
     private const DmaVirtBase uint64 = 0x0000008003000000UL
 
-    /// Non-identity IOMMU IOVA base for the 128 KiB DMA VMO.
+    /// Non-identity IOMMU IOVA base for the 128 KB DMA VMO.
     private const DmaIovaBase uint64 = 0x0000000180000000UL
 
-    /// Total byte length of the DMA VMO (128 KiB).
+    /// Total byte length of the DMA VMO (128 KB).
     private const DmaVmoBytes uint64 = 131072UL
 
     /// Number of descriptors in both RX and TX rings.
@@ -22,7 +22,7 @@ public shared class RealtekPciNicDevice {
     /// Ring index wrap bitmask.
     private const RingMask uint32 = 15U
 
-    /// Byte stride of each RX and TX packet buffer (2 KiB).
+    /// Byte stride of each RX and TX packet buffer (2 KB).
     private const PacketSlotStride uint64 = 2048UL
 
     /// Offset of the 16-entry RX descriptor ring inside the DMA VMO.
@@ -31,10 +31,10 @@ public shared class RealtekPciNicDevice {
     /// Offset of the 16-entry TX descriptor ring inside the DMA VMO.
     private const OffTxDesc uint64 = 0x1000UL
 
-    /// Base offset of the 16 x 2 KiB RX packet buffers inside the DMA VMO.
+    /// Base offset of the 16 x 2 KB RX packet buffers inside the DMA VMO.
     private const OffRxBufBase uint64 = 0x8000UL
 
-    /// Base offset of the 16 x 2 KiB TX packet buffers inside the DMA VMO.
+    /// Base offset of the 16 x 2 KB TX packet buffers inside the DMA VMO.
     private const OffTxBufBase uint64 = 0x10000UL
 
     /// Descriptor ownership bit transferred to NIC DMA hardware (OWN).
@@ -70,7 +70,7 @@ public shared class RealtekPciNicDevice {
     /// Derived DeviceCap lease handle.
     private var _devCap uint64 = 0UL
 
-    /// 128 KiB DMA VMO handle bound into the NIC IOMMU domain.
+    /// 128 KB DMA VMO handle bound into the NIC IOMMU domain.
     private var _dmaVmo uint64 = 0UL
 
     /// True when the active controller uses RTL8125/8126 2.5G/5G register offsets.
@@ -312,7 +312,7 @@ public shared class RealtekPciNicDevice {
     }
 
     /// Verifies Realtek RX/TX descriptor ring OWN/EOR/FS/LS bit layouts and 64-bit IOVA encoding in an isolated scratch buffer.
-    /// @param scratchAddr Mapped writable 4 KiB scratch buffer.
+    /// @param scratchAddr Mapped writable 4 KB scratch buffer.
     /// @returns True when all descriptor encoding invariants match hardware expectations.
     public func VerifyDescriptorRingSelfTest(scratchAddr uint64) bool {
         let rxRing = scratchAddr
@@ -346,9 +346,9 @@ public shared class RealtekPciNicDevice {
         SipAbi.MemoryFence()
     }
 
-    /// Populates a 16-entry Realtek RX descriptor ring at <paramref name="ringAddr"/> pointing to contiguous 2 KiB buffers at <paramref name="bufIovaBase"/>.
+    /// Populates a 16-entry Realtek RX descriptor ring at <paramref name="ringAddr"/> pointing to contiguous 2 KB buffers at <paramref name="bufIovaBase"/>.
     /// @param ringAddr Virtual address of the 256-byte RX descriptor array.
-    /// @param bufIovaBase Starting 64-bit IOVA of the 16 x 2 KiB RX buffers.
+    /// @param bufIovaBase Starting 64-bit IOVA of the 16 x 2 KB RX buffers.
     private func InitRxRingInMemory(ringAddr uint64, bufIovaBase uint64) void {
         var i uint32 = 0U
         while i < RingSlots {

@@ -4,40 +4,40 @@ import Basalt.Sip.Common
 
 /// Drives modern VirtIO 1.0+ PCIe virtio-gpu-pci under Intel VT-d DMA and MSI-X with UEFI GOP write-combining scanout mirror and fallback.
 public shared class VirtioGpuDevice {
-    /// Virtual mapping base for PCIe BAR 4 (16 KiB VirtIO modern capability aperture).
+    /// Virtual mapping base for PCIe BAR 4 (16 KB VirtIO modern capability aperture).
     public const Bar4VirtBase uint64 = 0x0000008002000000UL
 
-    /// Virtual mapping base for the 64 KiB VirtIO split virtqueue and command/response DMA VMO.
+    /// Virtual mapping base for the 64 KB VirtIO split virtqueue and command/response DMA VMO.
     public const DmaVirtBase uint64 = 0x0000008003000000UL
 
     /// Virtual mapping base for the UEFI GOP write-combining physical MMIO framebuffer VMO.
     public const GopVirtBase uint64 = 0x0000008010000000UL
 
-    /// Non-identity 4 GiB IOVA base for the 64 KiB VirtIO queue and command/response DMA VMO.
+    /// Non-identity 4 GB IOVA base for the 64 KB VirtIO queue and command/response DMA VMO.
     public const QueueIova uint64 = 0x0000000100000000UL
 
-    /// Non-identity 8 GiB IOVA base for registered client image VMOs (64 MiB stride per slot).
+    /// Non-identity 8 GB IOVA base for registered client image VMOs (64 MB stride per slot).
     public const ImageIovaBase uint64 = 0x0000000200000000UL
 
-    /// Per-slot IOVA stride (64 MiB) separating VT-d DMA image backing apertures for HiDPI scanout surfaces.
+    /// Per-slot IOVA stride (64 MB) separating VT-d DMA image backing apertures for HiDPI scanout surfaces.
     public const ImageIovaStride uint64 = 0x04000000UL
 
-    /// Byte length of the VirtIO queue and command/response DMA VMO (64 KiB).
+    /// Byte length of the VirtIO queue and command/response DMA VMO (64 KB).
     public const DmaVmoBytes uint64 = 65536UL
 
-    /// Maximum UEFI GOP bytes mapped locally (64 MiB for HiDPI scanout apertures).
+    /// Maximum UEFI GOP bytes mapped locally (64 MB for HiDPI scanout apertures).
     public const MaxGopMapBytes uint64 = 67108864UL
 
-    /// Byte offset to the VirtIO Available Ring inside the 64 KiB DMA VMO.
+    /// Byte offset to the VirtIO Available Ring inside the 64 KB DMA VMO.
     private const AvailOff uint64 = 0x1000UL
 
-    /// Byte offset to the VirtIO Used Ring inside the 64 KiB DMA VMO.
+    /// Byte offset to the VirtIO Used Ring inside the 64 KB DMA VMO.
     private const UsedOff uint64 = 0x2000UL
 
-    /// Byte offset to the VirtIO GPU command request staging page inside the 64 KiB DMA VMO.
+    /// Byte offset to the VirtIO GPU command request staging page inside the 64 KB DMA VMO.
     private const ReqOff uint64 = 0x4000UL
 
-    /// Byte offset to the VirtIO GPU command response staging page inside the 64 KiB DMA VMO.
+    /// Byte offset to the VirtIO GPU command response staging page inside the 64 KB DMA VMO.
     private const RespOff uint64 = 0x5000UL
 
     /// VirtIO GPU command identifier for GET_DISPLAY_INFO.
@@ -100,7 +100,7 @@ public shared class VirtioGpuDevice {
     /// Derived DeviceCap lease handle for virtio-gpu-pci, or 0 in GOP fallback mode.
     private var _devCap uint64 = 0UL
 
-    /// 64 KiB DMA VMO backing VirtIO descriptors, rings, and command/response staging pages.
+    /// 64 KB DMA VMO backing VirtIO descriptors, rings, and command/response staging pages.
     private var _dmaVmo uint64 = 0UL
 
     /// Kernel-mediated MSI-X IRQ event handle for VirtIO config vector 0.
@@ -231,7 +231,7 @@ public shared class VirtioGpuDevice {
         return true
     }
 
-    /// Maps BAR 4, binds the 64 KiB DMA VMO and MSI-X vectors, negotiates VirtIO 1.0+ ACCESS_PLATFORM, and proves controlq DMA via GET_DISPLAY_INFO.
+    /// Maps BAR 4, binds the 64 KB DMA VMO and MSI-X vectors, negotiates VirtIO 1.0+ ACCESS_PLATFORM, and proves controlq DMA via GET_DISPLAY_INFO.
     /// @returns True when virtio-gpu-pci completed bring-up and responded to GET_DISPLAY_INFO over VT-d DMA + MSI-X.
     private func InitVirtioPciHardware() bool {
         var barVirt uint64 = 0UL

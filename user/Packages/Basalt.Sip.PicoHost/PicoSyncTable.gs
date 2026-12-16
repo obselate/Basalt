@@ -8,28 +8,28 @@ public shared class PicoSyncTable {
     /// Maximum concurrent guest threads supported inside one Pico-process.
     public const MaxThreads int32 = 8
 
-    /// Virtual base address for per-thread 4 KiB PicoTrapFrame VMOs (slot 0 matches PicoHostProgram.TrapFrameVaddr).
+    /// Virtual base address for per-thread 4 KB PicoTrapFrame VMOs (slot 0 matches PicoHostProgram.TrapFrameVaddr).
     public const TrapFrameArrayBase uint64 = 0x0000007001100000UL
 
-    /// Virtual base address for per-thread 64 KiB guard-paged handler stack regions (16 KiB mapped at +0x1000).
+    /// Virtual base address for per-thread 64 KB guard-paged handler stack regions (16 KB mapped at +0x1000).
     public const HandlerStackArrayBase uint64 = 0x0000007001200000UL
 
-    /// Virtual base address for per-thread 4 KiB Windows TEB VMOs (slot 0 matches ElfPeGuestLoader.GuestTebBase).
+    /// Virtual base address for per-thread 4 KB Windows TEB VMOs (slot 0 matches ElfPeGuestLoader.GuestTebBase).
     public const GuestTebArrayBase uint64 = 0x0000006000100000UL
 
-    /// Virtual base address for per-thread 128 KiB guard-paged Windows worker stack regions (64 KiB mapped at +0x1000).
+    /// Virtual base address for per-thread 128 KB guard-paged Windows worker stack regions (64 KB mapped at +0x1000).
     public const WinWorkerStackArrayBase uint64 = 0x0000006000200000UL
 
-    /// Byte stride between adjacent guard-paged handler stack regions (64 KiB).
+    /// Byte stride between adjacent guard-paged handler stack regions (64 KB).
     private const StackSlotStride uint64 = 0x10000UL
 
-    /// Byte stride between adjacent guard-paged Windows worker stack regions (128 KiB).
+    /// Byte stride between adjacent guard-paged Windows worker stack regions (128 KB).
     private const WinStackSlotStride uint64 = 0x20000UL
 
-    /// Byte size of each mapped handler stack VMO (16 KiB).
+    /// Byte size of each mapped handler stack VMO (16 KB).
     private const StackBytes uint64 = 16384UL
 
-    /// Byte size of each mapped Windows worker stack VMO (64 KiB).
+    /// Byte size of each mapped Windows worker stack VMO (64 KB).
     private const WinWorkerStackBytes uint64 = 65536UL
 
     /// Cumulative count of worker threads spawned via Linux clone or Windows CreateThread.
@@ -59,19 +59,19 @@ public shared class PicoSyncTable {
     /// Per-slot kernel Thread capability handles returned by Call 7 ThreadSpawn.
     private var _slotKernelThread[]uint64 = [8]uint64{}
 
-    /// Per-slot PicoTrapFrame 4 KiB VMO handles.
+    /// Per-slot PicoTrapFrame 4 KB VMO handles.
     private var _slotTfVmo[]uint64 = [8]uint64{}
 
-    /// Per-slot 16 KiB handler stack VMO handles.
+    /// Per-slot 16 KB handler stack VMO handles.
     private var _slotHandlerStackVmo[]uint64 = [8]uint64{}
 
-    /// Per-slot 4 KiB Windows TEB VMO handles.
+    /// Per-slot 4 KB Windows TEB VMO handles.
     private var _slotTebVmo[]uint64 = [8]uint64{}
 
-    /// Per-slot 16 KiB Windows guest worker stack VMO handles.
+    /// Per-slot 16 KB Windows guest worker stack VMO handles.
     private var _slotWinStackVmo[]uint64 = [8]uint64{}
 
-    /// Per-slot 4 KiB tickless wait channel ring VMOs.
+    /// Per-slot 4 KB tickless wait channel ring VMOs.
     private var _waitRingVmo[]uint64 = [8]uint64{}
 
     /// Per-slot tickless wait channel receive endpoints.
@@ -150,7 +150,7 @@ public shared class PicoSyncTable {
     @DllImport("sip_abi", EntryPoint: "PicoEnterWinThread")
     public func EnterWinThread(entryRip uint64, guestRsp uint64, tfVaddr uint64, paramRcx uint64) uint64;
 
-    /// Acquires one of the 4 KiB-backed 32-bit atomic CAS spinlocks by byte offset (0x00, 0x04, 0x08, 0x0C, 0x10).
+    /// Acquires one of the 4 KB-backed 32-bit atomic CAS spinlocks by byte offset (0x00, 0x04, 0x08, 0x0C, 0x10).
     /// @param lockByteOffset 4-byte-aligned offset inside LockVmoBase.
     public func AcquireSpinLock(lockByteOffset uint64) void {
         let addr = _lockWordBase + lockByteOffset

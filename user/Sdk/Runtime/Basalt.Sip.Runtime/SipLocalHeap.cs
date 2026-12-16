@@ -48,40 +48,40 @@ namespace Basalt.Sip.Runtime
         /// <summary>Magic tag marking a recycled or freed heap block.</summary>
         private const uint FreeMagic = 0x4652_4545u;
 
-        /// <summary>Size class code for medium (4 KiB..64 KiB) bump-allocated blocks.</summary>
+        /// <summary>Size class code for medium (4 KB..64 KB) bump-allocated blocks.</summary>
         private const uint ClassMedium = 0xFEu;
 
-        /// <summary>Size class code for large (&gt; 64 KiB) dedicated-VMO blocks.</summary>
+        /// <summary>Size class code for large (&gt; 64 KB) dedicated-VMO blocks.</summary>
         private const uint ClassLargeVmo = 0xFFu;
 
-        /// <summary>Virtual base address reserved for 256 KiB per-SIP heap VMO segments.</summary>
+        /// <summary>Virtual base address reserved for 256 KB per-SIP heap VMO segments.</summary>
         private const ulong SegmentArenaBase = 0x0000_0040_0000_0000UL;
 
-        /// <summary>Byte size of each lazily mapped heap VMO segment (256 KiB = 64 pages).</summary>
+        /// <summary>Byte size of each lazily mapped heap VMO segment (256 KB = 64 pages).</summary>
         private const ulong SegmentBytes = 256UL * 1024UL;
 
-        /// <summary>Maximum number of 256 KiB segments per SIP (64 MiB total).</summary>
+        /// <summary>Maximum number of 256 KB segments per SIP (64 MB total).</summary>
         private const ulong MaxSegments = 256UL;
 
-        /// <summary>Virtual base address reserved for large (&gt; 64 KiB) dedicated-VMO heap blocks.</summary>
+        /// <summary>Virtual base address reserved for large (&gt; 64 KB) dedicated-VMO heap blocks.</summary>
         private const ulong LargeArenaBase = 0x0000_0044_0000_0000UL;
 
-        /// <summary>Standard 4 KiB page size.</summary>
+        /// <summary>Standard 4 KB page size.</summary>
         private const ulong Page4K = 4096UL;
 
         /// <summary>CAS spinlock word serializing multi-thread SIP heap allocations and releases.</summary>
         private static uint _heapLock;
 
-        /// <summary>Number of 256 KiB heap VMO segments mapped so far.</summary>
+        /// <summary>Number of 256 KB heap VMO segments mapped so far.</summary>
         private static ulong _segmentCount;
 
-        /// <summary>Current bump cursor inside the active 256 KiB segment.</summary>
+        /// <summary>Current bump cursor inside the active 256 KB segment.</summary>
         private static ulong _bumpCursor;
 
-        /// <summary>Exclusive end address of the active 256 KiB segment.</summary>
+        /// <summary>Exclusive end address of the active 256 KB segment.</summary>
         private static ulong _bumpLimit;
 
-        /// <summary>Next virtual address for large (&gt; 64 KiB) dedicated VMO mappings.</summary>
+        /// <summary>Next virtual address for large (&gt; 64 KB) dedicated VMO mappings.</summary>
         private static ulong _largeCursor;
 
         /// <summary>Current live allocated bytes tracked across active heap blocks.</summary>
@@ -285,7 +285,7 @@ namespace Basalt.Sip.Runtime
             return _liveBytes;
         }
 
-        /// <summary>Returns the number of 256 KiB VMO segments currently mapped by the per-SIP heap.</summary>
+        /// <summary>Returns the number of 256 KB VMO segments currently mapped by the per-SIP heap.</summary>
         /// <returns>Mapped segment count.</returns>
         [RuntimeExport("SipHeapGetSegmentCount")]
         internal static ulong GetSegmentCount()
@@ -345,7 +345,7 @@ namespace Basalt.Sip.Runtime
             return (byte*)(blockBase + (ulong)sizeof(HeapBlockHeader));
         }
 
-        /// <summary>Allocates a medium (4 KiB..64 KiB) zeroed block from the active 256 KiB segment while holding <see cref="_heapLock"/>.</summary>
+        /// <summary>Allocates a medium (4 KB..64 KB) zeroed block from the active 256 KB segment while holding <see cref="_heapLock"/>.</summary>
         /// <param name="totalBytes">Total 8-byte-aligned size including 16-byte header.</param>
         /// <returns>Zeroed payload pointer, or null on OOM.</returns>
         private static byte* AllocMediumLocked(ulong totalBytes)
@@ -363,7 +363,7 @@ namespace Basalt.Sip.Runtime
             return (byte*)(blockBase + (ulong)sizeof(HeapBlockHeader));
         }
 
-        /// <summary>Allocates a large (&gt; 64 KiB) zeroed block backed by a dedicated VMO while holding <see cref="_heapLock"/>.</summary>
+        /// <summary>Allocates a large (&gt; 64 KB) zeroed block backed by a dedicated VMO while holding <see cref="_heapLock"/>.</summary>
         /// <param name="alignedPayload">8-byte-aligned payload length.</param>
         /// <returns>Zeroed payload pointer, or null on OOM.</returns>
         private static byte* AllocLargeVmoLocked(ulong alignedPayload)
@@ -398,7 +398,7 @@ namespace Basalt.Sip.Runtime
             return (byte*)(mappedVaddr + (ulong)sizeof(LargeBlockHeader));
         }
 
-        /// <summary>Bump-allocates <paramref name="bytes"/> from the active 256 KiB VMO segment, mapping a fresh segment if needed.</summary>
+        /// <summary>Bump-allocates <paramref name="bytes"/> from the active 256 KB VMO segment, mapping a fresh segment if needed.</summary>
         /// <param name="bytes">8-byte-aligned byte count to carve.</param>
         /// <returns>Base virtual address of the carved zero-initialized block, or 0 on OOM.</returns>
         private static ulong BumpAllocLocked(ulong bytes)
@@ -415,7 +415,7 @@ namespace Basalt.Sip.Runtime
             return addr;
         }
 
-        /// <summary>Allocates and maps one fresh zero-filled 256 KiB VMO segment via Calls 0 and 1.</summary>
+        /// <summary>Allocates and maps one fresh zero-filled 256 KB VMO segment via Calls 0 and 1.</summary>
         /// <returns>True when the new segment was mapped and activated.</returns>
         private static bool MapNextSegmentLocked()
         {

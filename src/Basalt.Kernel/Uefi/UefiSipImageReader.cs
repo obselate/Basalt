@@ -12,7 +12,7 @@ namespace Basalt.Kernel.Uefi
         /// <summary>Little-endian 8-byte ASCII image identifier tag derived from the filename stem.</summary>
         internal ulong NameTag;
 
-        /// <summary>4 KiB-aligned physical address below 4 GiB holding the staged file bytes.</summary>
+        /// <summary>4 KB-aligned physical address below 4 GB holding the staged file bytes.</summary>
         internal ulong PhysicalAddress;
 
         /// <summary>Exact valid file byte length.</summary>
@@ -37,13 +37,13 @@ namespace Basalt.Kernel.Uefi
         /// <summary>UEFI status code indicating the caller-supplied directory entry buffer was too small.</summary>
         private const ulong EfiBufferTooSmall = 0x8000000000000005UL;
 
-        /// <summary>Maximum byte size supported per staged binary (32 MiB).</summary>
+        /// <summary>Maximum byte size supported per staged binary (32 MB).</summary>
         internal const nuint MaxSipBytes = 32u * 1024u * 1024u;
 
         /// <summary>Physical address of the dynamically allocated <see cref="StagedBootImage"/> descriptor array.</summary>
         private static ulong _tablePhys;
 
-        /// <summary>Number of 4 KiB pages backing <see cref="_tablePhys"/>.</summary>
+        /// <summary>Number of 4 KB pages backing <see cref="_tablePhys"/>.</summary>
         private static ulong _tablePages;
 
         /// <summary>Current descriptor capacity of <see cref="_tablePhys"/>.</summary>
@@ -55,7 +55,7 @@ namespace Basalt.Kernel.Uefi
         /// <summary>Active boot directory slot (0 for primary \EFI\BASALT, 1 for fallback \EFI\BASALT.PREV).</summary>
         internal static byte ActiveBootSlot;
 
-        /// <summary>4 KiB-aligned physical address below 4 GiB holding the staged kernel EFI binary for Ring-3 installer handoff.</summary>
+        /// <summary>4 KB-aligned physical address below 4 GB holding the staged kernel EFI binary for Ring-3 installer handoff.</summary>
         internal static ulong StagedKernelPhys;
 
         /// <summary>Exact file byte length of the staged kernel EFI binary.</summary>
@@ -118,7 +118,7 @@ namespace Basalt.Kernel.Uefi
         }
 
         /// <summary>Converts a staged physical base address into an accessible pointer before or after higher-half activation.</summary>
-        /// <param name="physAddr">Physical address below 4 GiB returned by UEFI AllocatePages.</param>
+        /// <param name="physAddr">Physical address below 4 GB returned by UEFI AllocatePages.</param>
         /// <returns>Readable byte pointer in the active address space.</returns>
         private static byte* ResolveDataPtr(ulong physAddr)
         {

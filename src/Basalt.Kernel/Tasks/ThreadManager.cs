@@ -72,7 +72,7 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Monotonically incremented generation counter preventing stale Thread handle aliasing across slot reuse.</summary>
         internal uint ObjectGeneration;
 
-        /// <summary>Zero-based internal VMO identifier backing the kernel-allocated 16 KiB stack, or <see cref="ThreadManager.NoStackVmo"/>.</summary>
+        /// <summary>Zero-based internal VMO identifier backing the kernel-allocated 16 KB stack, or <see cref="ThreadManager.NoStackVmo"/>.</summary>
         internal uint StackVmoId;
 
         /// <summary>Count of open <see cref="ObjectKind.Thread"/> capability handles currently referencing this thread.</summary>
@@ -81,16 +81,16 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Explicit 8-byte alignment padding.</summary>
         internal uint Pad;
 
-        /// <summary>Physical address of this thread's 4 KiB 64-byte-aligned XSAVE/XSAVEOPT state buffer.</summary>
+        /// <summary>Physical address of this thread's 4 KB 64-byte-aligned XSAVE/XSAVEOPT state buffer.</summary>
         internal ulong XsaveAreaPhys;
 
-        /// <summary>Virtual address of the permanently unmapped 4 KiB lower stack-overflow guard page.</summary>
+        /// <summary>Virtual address of the permanently unmapped 4 KB lower stack-overflow guard page.</summary>
         internal ulong StackGuardBottomVirt;
 
-        /// <summary>Virtual base address of the mapped 16 KiB RW+NX user stack.</summary>
+        /// <summary>Virtual base address of the mapped 16 KB RW+NX user stack.</summary>
         internal ulong StackBaseVirt;
 
-        /// <summary>Exclusive virtual top address of the mapped 16 KiB RW+NX user stack.</summary>
+        /// <summary>Exclusive virtual top address of the mapped 16 KB RW+NX user stack.</summary>
         internal ulong StackTopVirt;
 
         /// <summary>Saved Ring-3 FS segment base register preserved via RDFSBASE and WRFSBASE.</summary>
@@ -111,7 +111,7 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Cached physical address of <see cref="PicoTrapFrame"/> validated under <see cref="CachedPicoEpoch"/>.</summary>
         internal ulong CachedPicoFramePhys;
 
-        /// <summary>Cached user-writable 4 KiB page index of the Pico handler stack validated under <see cref="CachedPicoEpoch"/>.</summary>
+        /// <summary>Cached user-writable 4 KB page index of the Pico handler stack validated under <see cref="CachedPicoEpoch"/>.</summary>
         internal ulong CachedPicoStackPage;
 
         /// <summary>Full 22-qword saved architectural TrapFrame restored by <c>AsmDispatchThread</c>.</summary>
@@ -130,19 +130,19 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Initial Ring-3 RFLAGS value enabling maskable hardware interrupts (IF=1, reserved bit 1 set).</summary>
         internal const ulong InitialUserRflags = 0x202UL;
 
-        /// <summary>Byte size of each thread's mapped user stack VMO (16 KiB, 4 pages).</summary>
+        /// <summary>Byte size of each thread's mapped user stack VMO (16 KB, 4 pages).</summary>
         internal const ulong ThreadStackBytes = 16384UL;
 
-        /// <summary>Virtual window base where per-thread guard-paged stacks are placed (4 GiB - 64 KiB window below the sealed trampoline).</summary>
+        /// <summary>Virtual window base where per-thread guard-paged stacks are placed (4 GB - 64 KB window below the sealed trampoline).</summary>
         internal const ulong StackWindowBase = VmoStore.UserMapMax;
 
-        /// <summary>Virtual address stride per thread stack slot (64 KiB, including lower and upper unmapped guard pages).</summary>
+        /// <summary>Virtual address stride per thread stack slot (64 KB, including lower and upper unmapped guard pages).</summary>
         internal const ulong StackSlotStride = 0x1_0000UL;
 
         /// <summary>Explicit Call 8 sentinel passed in RDI by Ring-3 thread stubs to terminate the current thread cleanly.</summary>
         internal const ulong ThreadExitMagic = 0xBA5A_1708_E817_0001UL;
 
-        /// <summary>Maximum downward scan depth (64 pages = 256 KiB) to verify an unmapped guard page below caller-supplied stacks.</summary>
+        /// <summary>Maximum downward scan depth (64 pages = 256 KB) to verify an unmapped guard page below caller-supplied stacks.</summary>
         private const uint CallerStackGuardScanPages = 64u;
 
         /// <summary>Round-robin cursor distributing spawned Ring-3 threads across all online SMP cores.</summary>
@@ -252,7 +252,7 @@ namespace Basalt.Kernel.Tasks
             return count;
         }
 
-        /// <summary>Counts all 4 KiB XSAVE physical frames currently owned by live threads while holding TaskLock.</summary>
+        /// <summary>Counts all 4 KB XSAVE physical frames currently owned by live threads while holding TaskLock.</summary>
         /// <returns>Exact number of active thread XSAVE frames.</returns>
         internal static ulong CountActiveXsaveFramesLocked()
         {
@@ -268,7 +268,7 @@ namespace Basalt.Kernel.Tasks
             return count;
         }
 
-        /// <summary>Creates a preemptive Ring-3 thread with IF=1, an initialized 4 KiB XSAVE buffer, and a guard-paged internal 16 KiB stack VMO.</summary>
+        /// <summary>Creates a preemptive Ring-3 thread with IF=1, an initialized 4 KB XSAVE buffer, and a guard-paged internal 16 KB stack VMO.</summary>
         /// <param name="task">Owning Ring-3 task.</param>
         /// <param name="entryRip">Initial Ring-3 instruction pointer.</param>
         /// <param name="arg0">Initial RDI register value.</param>
@@ -303,10 +303,10 @@ namespace Basalt.Kernel.Tasks
             }
         }
 
-        /// <summary>Allocates a thread slot, XSAVE frame, and optional internal 16 KiB stack VMO while holding TaskLock and VmoLock.</summary>
+        /// <summary>Allocates a thread slot, XSAVE frame, and optional internal 16 KB stack VMO while holding TaskLock and VmoLock.</summary>
         /// <param name="task">Owning Ring-3 task.</param>
         /// <param name="entryRip">Initial Ring-3 instruction pointer.</param>
-        /// <param name="callerStackRsp">Caller-supplied stack pointer, or 0 to allocate a kernel-managed 16 KiB guard-paged stack VMO.</param>
+        /// <param name="callerStackRsp">Caller-supplied stack pointer, or 0 to allocate a kernel-managed 16 KB guard-paged stack VMO.</param>
         /// <param name="arg0">Initial RDI register value.</param>
         /// <param name="arg1">Initial RSI register value.</param>
         /// <param name="argR14">Initial R14 register value.</param>
@@ -527,7 +527,7 @@ namespace Basalt.Kernel.Tasks
             }
         }
 
-        /// <summary>Verifies that a caller-supplied Ring-3 stack has a writable top page and an unmapped lower guard page within 256 KiB.</summary>
+        /// <summary>Verifies that a caller-supplied Ring-3 stack has a writable top page and an unmapped lower guard page within 256 KB.</summary>
         /// <param name="taskPml4Phys">Physical address of the target task PML4.</param>
         /// <param name="stackRsp">Caller-supplied initial Ring-3 RSP.</param>
         /// <returns>True when the stack is writable and bounded below by an unmapped guard page.</returns>
@@ -558,7 +558,7 @@ namespace Basalt.Kernel.Tasks
         /// <param name="caller">Task invoking ThreadSpawn.</param>
         /// <param name="taskHandle">Target task handle with Manage rights, or 0 for <paramref name="caller"/> itself.</param>
         /// <param name="entryRip">Ring-3 entry instruction pointer mapped executable in the target address space.</param>
-        /// <param name="stackRsp">Optional explicit Ring-3 stack pointer, or 0 to use the kernel-allocated guard-paged 16 KiB stack VMO.</param>
+        /// <param name="stackRsp">Optional explicit Ring-3 stack pointer, or 0 to use the kernel-allocated guard-paged 16 KB stack VMO.</param>
         /// <param name="arg0">Initial RDI argument delivered to the spawned thread.</param>
         /// <param name="outThreadHandle">Receives the packed capability handle to the newly spawned thread.</param>
         /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>

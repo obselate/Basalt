@@ -11,19 +11,19 @@ public shared class UsbInputProgram {
     /// Maximum concurrent client sessions connected to HID.IN.
     private const MaxClients int32 = 4
 
-    /// Virtual mapping base for the 4 KiB Supervisor control session ring.
+    /// Virtual mapping base for the 4 KB Supervisor control session ring.
     private const CtrlRingVaddr uint64 = 0x0000008001000000UL
 
-    /// Byte offset inside the 4 KiB control session ring storing per-controller BAR 0 sizes (4 x 8 bytes).
+    /// Byte offset inside the 4 KB control session ring storing per-controller BAR 0 sizes (4 x 8 bytes).
     private const CtrlRingBarSizesOffset uint64 = 0x900UL
 
-    /// Virtual mapping base for the 4 KiB WaitSetWait handle array VMO.
+    /// Virtual mapping base for the 4 KB WaitSetWait handle array VMO.
     private const WaitArrayVaddr uint64 = 0x0000008001010000UL
 
-    /// Base virtual address for mapped per-client 4 KiB HID.IN session rings (4 KiB stride).
+    /// Base virtual address for mapped per-client 4 KB HID.IN session rings (4 KB stride).
     private const ClientRingBase uint64 = 0x0000008001100000UL
 
-    /// Base virtual address for mapped per-client 4 KiB BLK.USB session rings (4 KiB stride).
+    /// Base virtual address for mapped per-client 4 KB BLK.USB session rings (4 KB stride).
     private const BlockRingBase uint64 = 0x0000008001180000UL
 
     /// Active xHCI host controller instances (up to four concurrent controllers).
@@ -38,7 +38,7 @@ public shared class UsbInputProgram {
     /// Client channel endpoint handles per HID.IN slot.
     private var _clientEp[]uint64 = [4]uint64{}
 
-    /// Client 4 KiB session ring VMO grants per HID.IN slot.
+    /// Client 4 KB session ring VMO grants per HID.IN slot.
     private var _clientRingVmo[]uint64 = [4]uint64{}
 
     /// Non-zero when a client slot has a parked HidOpAwaitInput (1) or HidOpAwaitEvents (2) request waiting for hardware HID interrupts.
@@ -59,7 +59,7 @@ public shared class UsbInputProgram {
     /// Client channel endpoint handles per BLK.USB slot.
     private var _blkEp[]uint64 = [4]uint64{}
 
-    /// Client 4 KiB session ring VMO grants per BLK.USB slot.
+    /// Client 4 KB session ring VMO grants per BLK.USB slot.
     private var _blkRingVmo[]uint64 = [4]uint64{}
 
     /// Admin inspection authorization flag per BLK.USB slot.
@@ -511,7 +511,7 @@ public shared class UsbInputProgram {
         let _ = SipAbi.CapRevoke(ctrlRingVmo, 1UL)
     }
 
-    /// Accepts a linearly transferred client session endpoint and 4 KiB ring VMO grant from Supervisor.
+    /// Accepts a linearly transferred client session endpoint and 4 KB ring VMO grant from Supervisor.
     /// @param ctrlEp Supervisor control channel endpoint.
     /// @returns RpcOk on success, or an explicit error code.
     private func AcceptClientSession(ctrlEp uint64) int32 {
@@ -697,7 +697,7 @@ public shared class UsbInputProgram {
         let _ = SipServiceProtocol.PushResponseAndSignal(ep, ring, SipServiceProtocol.RpcOk, reqId, r0, r1, r2, r3)
     }
 
-    /// Accepts a linearly transferred BLK.USB client session endpoint and 4 KiB ring VMO grant from Supervisor.
+    /// Accepts a linearly transferred BLK.USB client session endpoint and 4 KB ring VMO grant from Supervisor.
     /// @param ctrlEp Supervisor control channel endpoint.
     /// @param isAdmin True when Supervisor authorized read-only admin disk layout inspection on this session.
     /// @returns RpcOk on success, or an explicit error code.

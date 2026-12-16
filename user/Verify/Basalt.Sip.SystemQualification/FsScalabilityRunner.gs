@@ -3,15 +3,15 @@ package Basalt.Sip.Shell
 import Basalt.Sip.Common
 import Basalt.Sip.Heap
 
-/// Live qualification runner exercising BasaltFS v2 protected root directories, 255-byte UTF-8 names, 10,240+ dynamic inodes, fragmented >4-extent files, >64 MiB chunked streaming I/O, scoped directory capability sessions, mid-commit power-loss tear recovery, and FileFormatInspector self-tests.
+/// Live qualification runner exercising BasaltFS v2 protected root directories, 255-byte UTF-8 names, 10,240+ dynamic inodes, fragmented >4-extent files, >64 MB chunked streaming I/O, scoped directory capability sessions, mid-commit power-loss tear recovery, and FileFormatInspector self-tests.
 public shared class FsScalabilityRunner {
-    /// Virtual mapping base for the ReadWrite scoped FS session ring (4 KiB).
+    /// Virtual mapping base for the ReadWrite scoped FS session ring (4 KB).
     private const ScopedRingBaseA uint64 = 0x0000008020800000UL
 
-    /// Virtual mapping base for the ReadOnly scoped FS session ring (4 KiB).
+    /// Virtual mapping base for the ReadOnly scoped FS session ring (4 KB).
     private const ScopedRingBaseB uint64 = 0x0000008020810000UL
 
-    /// Virtual mapping base for 4 MiB streaming chunk and directory listing scratch buffers.
+    /// Virtual mapping base for 4 MB streaming chunk and directory listing scratch buffers.
     private const StreamScratchBase uint64 = 0x0000008021000000UL
 
     /// Number of subdirectories created under the scalability test root (26 x 640 = 16,640 dynamic inodes crossing Level-2 InodeTree idx2 == 1 at 16,384).
@@ -20,7 +20,7 @@ public shared class FsScalabilityRunner {
     /// Number of entries created inside each subdirectory (exceeds single leaf capacity to force 510-bucket DIR2 promotion).
     private const EntriesPerSubDir int32 = 640
 
-    /// Byte size of one chunked streaming transfer window (4 MiB).
+    /// Byte size of one chunked streaming transfer window (4 MB).
     private const StreamChunkBytes uint64 = 4194304UL
 
     /// Executes all BasaltFS v2 scalability, security, format inspection, and power-loss crash-consistency checks.
@@ -96,7 +96,7 @@ public shared class FsScalabilityRunner {
         return 1UL
     }
 
-    /// Runs the deterministic FileFormatInspector self-test over a temporary 4 KiB scratch page.
+    /// Runs the deterministic FileFormatInspector self-test over a temporary 4 KB scratch page.
     /// @returns 1UL on pass, or 0xDEAD9503UL on failure.
     private func VerifyFormatInspector() uint64 {
         var vmo uint64 = 0UL
@@ -723,7 +723,7 @@ public shared class FsScalabilityRunner {
         return 1UL
     }
 
-    /// Creates 532 4 KiB files, unlinks 266 odd holes, writes a 267-block fragmented file spanning 4 inline extents + 256 ExtentLeaf[0] + 7 ExtentLeaf[1] extents, verifies cold remount full read and cross-leaf FsOpReadRange, and reclaims all blocks.
+    /// Creates 532 4 KB files, unlinks 266 odd holes, writes a 267-block fragmented file spanning 4 inline extents + 256 ExtentLeaf[0] + 7 ExtentLeaf[1] extents, verifies cold remount full read and cross-leaf FsOpReadRange, and reclaims all blocks.
     /// @param ctx Active shell execution context.
     /// @param qualDir Parent test directory inode.
     /// @param seed Deterministic 64-bit boot seed.
@@ -1121,7 +1121,7 @@ public shared class FsScalabilityRunner {
         return 1UL
     }
 
-    /// Streams a 68 MiB (> 64 MiB) multi-chunk file across 128 MiB allocation groups via FsOpOpenWriteStream/WriteStreamChunk/CommitWriteStream, verifies RpcErrTooLarge on FsOpReadFileRoVmo, validates FsOpReadRange across cold remount, and reclaims all blocks on unlink.
+    /// Streams a 68 MB (> 64 MB) multi-chunk file across 128 MB allocation groups via FsOpOpenWriteStream/WriteStreamChunk/CommitWriteStream, verifies RpcErrTooLarge on FsOpReadFileRoVmo, validates FsOpReadRange across cold remount, and reclaims all blocks on unlink.
     /// @param ctx Active shell execution context.
     /// @param qualDir Parent test directory inode.
     /// @param seed Deterministic 64-bit boot seed.
@@ -1744,7 +1744,7 @@ public shared class FsScalabilityRunner {
         return 1UL
     }
 
-    /// Exercises 2-level GroupDescLeaf materialization (leafIdx >= 1) and 64-bit NVMe LBA DMA (lbaHigh != 0 above 2 TiB on 16 TiB sparse volumes) with cold remount readback and block reclamation.
+    /// Exercises 2-level GroupDescLeaf materialization (leafIdx >= 1) and 64-bit NVMe LBA DMA (lbaHigh != 0 above 2 TB on 16 TB sparse volumes) with cold remount readback and block reclamation.
     /// @param ctx Active shell execution context.
     /// @param qualDir Parent test directory inode.
     /// @param seed Deterministic 64-bit boot seed.
@@ -3001,7 +3001,7 @@ public shared class FsScalabilityRunner {
 
     /// Mints a new capability-scoped FS session over <paramref name="parentEp"/> locked to (<paramref name="targetDir"/>, <paramref name="rights"/>).
     /// @param parentEp Existing parent FS session endpoint.
-    /// @param parentRingVaddr Mapped 4 KiB parent FS session ring.
+    /// @param parentRingVaddr Mapped 4 KB parent FS session ring.
     /// @param ctx Shell execution context for correlation IDs.
     /// @param targetDir Subtree root directory inode for the new session.
     /// @param rights Attenuated FsSessionRight* bitmask.
@@ -3095,7 +3095,7 @@ public shared class FsScalabilityRunner {
         return true
     }
 
-    /// Closes a scoped FS client endpoint and unmaps/destroys its 4 KiB session ring VMO.
+    /// Closes a scoped FS client endpoint and unmaps/destroys its 4 KB session ring VMO.
     /// @param ep Client endpoint handle.
     /// @param ringVmo Client ring VMO handle.
     /// @param ringVaddr Virtual address where <paramref name="ringVmo"/> is mapped.

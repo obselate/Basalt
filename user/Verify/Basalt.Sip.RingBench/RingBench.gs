@@ -8,13 +8,13 @@ public shared class RingBenchProgram {
     /// Fixed virtual address where the coordination VMO is mapped.
     public const CoordBase uint64 = 0x0000008001000000UL
 
-    /// Starting virtual address for the eight 16 KiB shared ring VMOs.
+    /// Starting virtual address for the eight 16 KB shared ring VMOs.
     public const RingRegionBase uint64 = 0x0000008002000000UL
 
-    /// Virtual address stride between consecutive ring VMO mappings (64 KiB).
+    /// Virtual address stride between consecutive ring VMO mappings (64 KB).
     public const RingRegionStride uint64 = 0x10000UL
 
-    /// Byte size of each shared ring VMO (16 KiB).
+    /// Byte size of each shared ring VMO (16 KB).
     public const RingVmoBytes uint64 = 16384UL
 
     /// Power-of-two slot capacity of each shared ring VMO.

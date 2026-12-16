@@ -11,25 +11,25 @@ public shared class NvmeDriverProgram {
     /// Fixed Ring-3 virtual address where PCIe NVMe BAR0 is mapped uncacheable RW+NX.
     public const Bar0Base uint64 = 0x0000008002200000UL
 
-    /// Fixed Ring-3 virtual address where the 16 KiB Admin and I/O queue VMO is mapped.
+    /// Fixed Ring-3 virtual address where the 16 KB Admin and I/O queue VMO is mapped.
     public const QueueVaddr uint64 = 0x0000008002400000UL
 
-    /// Fixed Ring-3 virtual address where the 16 KiB Identify and sector data VMO is mapped.
+    /// Fixed Ring-3 virtual address where the 16 KB Identify and sector data VMO is mapped.
     public const DataVaddr uint64 = 0x0000008002500000UL
 
-    /// Non-identity 4 GiB I/O virtual base address bound for the 16 KiB NVMe queue VMO.
+    /// Non-identity 4 GB I/O virtual base address bound for the 16 KB NVMe queue VMO.
     public const QueueIova uint64 = 0x0000000100000000UL
 
-    /// Non-identity 8 GiB I/O virtual base address bound for the 16 KiB NVMe data VMO.
+    /// Non-identity 8 GB I/O virtual base address bound for the 16 KB NVMe data VMO.
     public const DataIova uint64 = 0x0000000200000000UL
 
-    /// Non-identity 12 GiB I/O virtual base address used to verify derived-VMO DMA revocation.
+    /// Non-identity 12 GB I/O virtual base address used to verify derived-VMO DMA revocation.
     public const DerivedIova uint64 = 0x0000000300000000UL
 
-    /// Byte size of the NVMe queue and data VMOs (four 4 KiB pages each).
+    /// Byte size of the NVMe queue and data VMOs (four 4 KB pages each).
     public const BufferVmoBytes uint64 = 16384UL
 
-    /// Byte size of the multi-queue NVMe queue and data VMOs used in Stage 6 Mode 4 (six 4 KiB pages each).
+    /// Byte size of the multi-queue NVMe queue and data VMOs used in Stage 6 Mode 4 (six 4 KB pages each).
     public const MultiQueueVmoBytes uint64 = 24576UL
 
     /// Execution mode running Identify, 8-sector Write and Read DMA, and derived-VMO revocation.
@@ -47,7 +47,7 @@ public shared class NvmeDriverProgram {
     /// Autonomous bootstrap sub-mode running the production multi-client zero-copy block-I/O service.
     public const ModeBlockService uint64 = 10UL
 
-    /// Autonomous bootstrap sub-mode running the supervisor-backed persistent 64 MiB RAM-disk block service.
+    /// Autonomous bootstrap sub-mode running the supervisor-backed persistent 64 MB RAM-disk block service.
     public const ModeRamDiskBlockService uint64 = 11UL
 
     /// Number of entries in each NVMe Submission and Completion Queue.
@@ -955,7 +955,7 @@ public shared class NvmeDriverProgram {
     /// @param opcode NVMe command opcode byte.
     /// @param cid Command identifier written into DW0 upper 16 bits.
     /// @param nsid Target NVMe namespace identifier (0 for Admin).
-    /// @param prp1 4 KiB-aligned IOVA for PRP1.
+    /// @param prp1 4 KB-aligned IOVA for PRP1.
     /// @param dw10 Command-specific dword 10.
     /// @param dw11 Command-specific dword 11.
     /// @param dw12 Command-specific dword 12.
@@ -990,8 +990,8 @@ public shared class NvmeDriverProgram {
     /// @param opcode NVMe command opcode byte.
     /// @param cid Command identifier written into DW0 upper 16 bits.
     /// @param nsid Target NVMe namespace identifier.
-    /// @param prp1 4 KiB-aligned IOVA for PRP1.
-    /// @param prp2 4 KiB-aligned IOVA for second page or PRP list page, or 0 for single-page transfers.
+    /// @param prp1 4 KB-aligned IOVA for PRP1.
+    /// @param prp2 4 KB-aligned IOVA for second page or PRP list page, or 0 for single-page transfers.
     /// @param dw10 Command-specific dword 10.
     /// @param dw11 Command-specific dword 11.
     /// @param dw12 Command-specific dword 12.
@@ -1028,8 +1028,8 @@ public shared class NvmeDriverProgram {
     /// @param opcode NVMe command opcode byte.
     /// @param cid Unique 16-bit command identifier.
     /// @param nsid Target NVMe namespace identifier.
-    /// @param prp1 4 KiB-aligned IOVA for PRP1.
-    /// @param prp2 4 KiB-aligned IOVA for second page or PRP list page, or 0.
+    /// @param prp1 4 KB-aligned IOVA for PRP1.
+    /// @param prp2 4 KB-aligned IOVA for second page or PRP list page, or 0.
     /// @param dw10 Command-specific dword 10.
     /// @param dw11 Command-specific dword 11.
     /// @param dw12 Command-specific dword 12.
@@ -1109,7 +1109,7 @@ public shared class NvmeDriverProgram {
     /// @param opcode NVMe command opcode byte.
     /// @param cid Unique 16-bit command identifier.
     /// @param nsid Target NVMe namespace identifier.
-    /// @param prp1 4 KiB-aligned IOVA for PRP1.
+    /// @param prp1 4 KB-aligned IOVA for PRP1.
     /// @param dw10 Command-specific dword 10.
     /// @param dw11 Command-specific dword 11.
     /// @param dw12 Command-specific dword 12.
@@ -1251,8 +1251,8 @@ public shared class NvmeDriverProgram {
         return ok && closeSt == 0L
     }
 
-    /// Fills one 4 KiB page (8 sectors) with a deterministic seed-derived 64-bit pattern.
-    /// @param pageVaddr Ring-3 virtual base address of the 4 KiB page.
+    /// Fills one 4 KB page (8 sectors) with a deterministic seed-derived 64-bit pattern.
+    /// @param pageVaddr Ring-3 virtual base address of the 4 KB page.
     /// @param seed Deterministic run seed.
     private func FillPattern(pageVaddr uint64, seed uint64) void {
         var i uint64 = 0UL
@@ -1264,8 +1264,8 @@ public shared class NvmeDriverProgram {
         SipAbi.MemoryFence()
     }
 
-    /// Zeroes one 4 KiB page before an NVMe DMA readback operation.
-    /// @param pageVaddr Ring-3 virtual base address of the 4 KiB page.
+    /// Zeroes one 4 KB page before an NVMe DMA readback operation.
+    /// @param pageVaddr Ring-3 virtual base address of the 4 KB page.
     private func ZeroPage(pageVaddr uint64) void {
         var i uint64 = 0UL
         while i < 512UL {
@@ -1275,8 +1275,8 @@ public shared class NvmeDriverProgram {
         SipAbi.MemoryFence()
     }
 
-    /// Verifies that every 64-bit word in a 4 KiB page matches the deterministic pattern for <paramref name="seed"/>.
-    /// @param pageVaddr Ring-3 virtual base address of the readback 4 KiB page.
+    /// Verifies that every 64-bit word in a 4 KB page matches the deterministic pattern for <paramref name="seed"/>.
+    /// @param pageVaddr Ring-3 virtual base address of the readback 4 KB page.
     /// @param seed Deterministic run seed.
     /// @returns True when all 512 words match without mismatch.
     private func VerifyPattern(pageVaddr uint64, seed uint64) bool {

@@ -4,25 +4,25 @@ import Basalt.Sip.Common
 
 /// Pure-G# non-destructive GPT partition provisioner and FAT32 EFI System Partition reader/writer operating over an admin BLK.* session.
 public class Fat32EspProvisioner {
-    /// Virtual base address of the 512 KiB DMA staging VMO registered with the target block driver.
+    /// Virtual base address of the 512 KB DMA staging VMO registered with the target block driver.
     public const DmaStagingBase uint64 = 0x0000008012100000UL
 
-    /// Total byte size of the DMA staging VMO (512 KiB = 128 pages = 1,024 sectors).
+    /// Total byte size of the DMA staging VMO (512 KB = 128 pages = 1,024 sectors).
     public const DmaStagingBytes uint64 = 524288UL
 
-    /// Byte offset inside DmaStagingBase reserved for raw sector and GPT transfers (0..128 KiB).
+    /// Byte offset inside DmaStagingBase reserved for raw sector and GPT transfers (0..128 KB).
     private const WorkBufOff uint64 = 0x00000UL
 
-    /// Byte offset inside DmaStagingBase reserved for FAT sector read/modify/write cache (128 KiB..132 KiB).
+    /// Byte offset inside DmaStagingBase reserved for FAT sector read/modify/write cache (128 KB..132 KB).
     private const FatCacheOff uint64 = 0x20000UL
 
-    /// Byte offset inside DmaStagingBase reserved for directory cluster manipulation (132 KiB..164 KiB).
+    /// Byte offset inside DmaStagingBase reserved for directory cluster manipulation (132 KB..164 KB).
     private const DirBufOff uint64 = 0x21000UL
 
-    /// Byte offset inside DmaStagingBase reserved for bulk file payload transfers (192 KiB..448 KiB = 256 KiB).
+    /// Byte offset inside DmaStagingBase reserved for bulk file payload transfers (192 KB..448 KB = 256 KB).
     private const FileChunkOff uint64 = 0x30000UL
 
-    /// Maximum bytes transferred per bulk file cluster batch (256 KiB = 512 sectors).
+    /// Maximum bytes transferred per bulk file cluster batch (256 KB = 512 sectors).
     private const FileChunkMaxBytes uint64 = 262144UL
 
     /// FAT32 end-of-cluster-chain marker.
@@ -34,7 +34,7 @@ public class Fat32EspProvisioner {
     /// Active admin block channel endpoint handle.
     private let _blkEp uint64
 
-    /// Mapped 4 KiB block session ring virtual base address.
+    /// Mapped 4 KB block session ring virtual base address.
     private let _blkRing uint64
 
     /// Registered DMA buffer slot index on the target block service.
@@ -67,7 +67,7 @@ public class Fat32EspProvisioner {
     /// Sector count of the BasaltFS v2 partition, or 0 if not yet provisioned.
     public var BasaltSectorCount uint64
 
-    /// Largest contiguous 1 MiB-aligned unallocated LBA gap size in sectors.
+    /// Largest contiguous 1 MB-aligned unallocated LBA gap size in sectors.
     public var FreeGapSectors uint64
 
     /// True when the disk already contains a valid GPT header.
@@ -111,8 +111,8 @@ public class Fat32EspProvisioner {
 
     /// Initializes a non-destructive GPT and FAT32 ESP provisioner over an already connected admin block session.
     /// @param blkEp Admin block channel endpoint handle.
-    /// @param blkRing Mapped 4 KiB block session ring virtual base address.
-    /// @param bufSlot Registered 512 KiB DMA buffer slot index mapped at <see cref="DmaStagingBase"/>.
+    /// @param blkRing Mapped 4 KB block session ring virtual base address.
+    /// @param bufSlot Registered 512 KB DMA buffer slot index mapped at <see cref="DmaStagingBase"/>.
     /// @param totalSectors Total physical 512-byte sectors reported by BlkOpQueryDiskLayout.
     /// @param startReqId Initial RPC correlation identifier.
     public init(blkEp uint64, blkRing uint64, bufSlot uint64, totalSectors uint64, startReqId uint64) {
@@ -392,7 +392,7 @@ public class Fat32EspProvisioner {
         return MountExistingFat32Esp()
     }
 
-    /// Zeroes the initial 64 KiB of the provisioned BasaltFS v2 partition so first cold boot formats fresh A/B superblocks cleanly.
+    /// Zeroes the initial 64 KB of the provisioned BasaltFS v2 partition so first cold boot formats fresh A/B superblocks cleanly.
     /// @returns True when the BasaltFS superblock area was cleared cleanly.
     public func InitializeFreshBasaltPartition() bool {
         if BasaltFirstLba < 34UL || BasaltSectorCount < 32768UL {
@@ -622,7 +622,7 @@ public class Fat32EspProvisioner {
         return st == SipServiceProtocol.RpcOk
     }
 
-    /// Formats a freshly carved 64 MiB FAT32 EFI System Partition using 1 sector per cluster (>= 65,525 clusters).
+    /// Formats a freshly carved 64 MB FAT32 EFI System Partition using 1 sector per cluster (>= 65,525 clusters).
     /// @returns True when boot sector, FSInfo, backups, FAT1, FAT2, and root cluster were written cleanly.
     private func FormatFreshFat32Esp() bool {
         if EspFirstLba < 34UL || EspSectorCount < 73728UL || EspSectorCount > 0xFFFFFFFFUL {
@@ -1188,7 +1188,7 @@ public class Fat32EspProvisioner {
 
     /// Reads one full FAT32 cluster into <paramref name="dmaOff"/> inside <see cref="DmaStagingBase"/>.
     /// @param cluster Cluster index (>= 2).
-    /// @param dmaOff 4 KiB-aligned byte offset inside <see cref="DmaStagingBase"/>.
+    /// @param dmaOff 4 KB-aligned byte offset inside <see cref="DmaStagingBase"/>.
     /// @returns True when the cluster read succeeded.
     private func ReadCluster(cluster uint32, dmaOff uint64) bool {
         if cluster < 2U || cluster >= (_totalClusters + 2U) {
@@ -1200,7 +1200,7 @@ public class Fat32EspProvisioner {
 
     /// Writes one full FAT32 cluster from <paramref name="dmaOff"/> inside <see cref="DmaStagingBase"/>.
     /// @param cluster Cluster index (>= 2).
-    /// @param dmaOff 4 KiB-aligned byte offset inside <see cref="DmaStagingBase"/>.
+    /// @param dmaOff 4 KB-aligned byte offset inside <see cref="DmaStagingBase"/>.
     /// @returns True when the cluster write succeeded.
     private func WriteCluster(cluster uint32, dmaOff uint64) bool {
         if cluster < 2U || cluster >= (_totalClusters + 2U) {
@@ -1213,7 +1213,7 @@ public class Fat32EspProvisioner {
     /// Issues BlkOpReadDiskRaw for <paramref name="count"/> sectors starting at <paramref name="rawLba"/> into <paramref name="dmaOff"/>.
     /// @param rawLba Starting physical 512-byte sector LBA.
     /// @param count Number of 512-byte sectors to read.
-    /// @param dmaOff 4 KiB-aligned byte offset inside <see cref="DmaStagingBase"/>.
+    /// @param dmaOff 4 KB-aligned byte offset inside <see cref="DmaStagingBase"/>.
     /// @returns True when the raw read RPC returned RpcOk.
     private func ReadRawSectors(rawLba uint64, count uint64, dmaOff uint64) bool {
         var r0 uint64 = 0UL
@@ -1243,7 +1243,7 @@ public class Fat32EspProvisioner {
     /// Issues BlkOpWriteDiskProvision for <paramref name="count"/> sectors starting at <paramref name="rawLba"/> from <paramref name="dmaOff"/>.
     /// @param rawLba Starting physical 512-byte sector LBA.
     /// @param count Number of 512-byte sectors to write.
-    /// @param dmaOff 4 KiB-aligned byte offset inside <see cref="DmaStagingBase"/>.
+    /// @param dmaOff 4 KB-aligned byte offset inside <see cref="DmaStagingBase"/>.
     /// @returns True when the non-destructive provisioning write RPC returned RpcOk.
     private func WriteProvisionSectors(rawLba uint64, count uint64, dmaOff uint64) bool {
         SipAbi.MemoryFence()
@@ -1271,12 +1271,12 @@ public class Fat32EspProvisioner {
         return st == SipServiceProtocol.RpcOk
     }
 
-    /// Finds the largest contiguous 1 MiB-aligned unallocated LBA interval between existing GPT partitions.
+    /// Finds the largest contiguous 1 MB-aligned unallocated LBA interval between existing GPT partitions.
     /// @param usedFirst Array of occupied partition starting LBAs.
     /// @param usedLast Array of occupied partition inclusive ending LBAs.
     /// @param usedCount Number of occupied partitions.
     /// @param lastUsable Inclusive last usable disk LBA.
-    /// @param outBestStart Receives 1 MiB-aligned starting LBA of the largest free gap, or 0 if none.
+    /// @param outBestStart Receives 1 MB-aligned starting LBA of the largest free gap, or 0 if none.
     /// @param outBestEnd Receives inclusive ending LBA of the largest free gap, or 0 if none.
     private func FindLargestFreeGap(
         usedFirst[]uint64,
@@ -1342,7 +1342,7 @@ public class Fat32EspProvisioner {
     }
 
     /// Finds the first unused 128-byte GPT partition entry slot in the 128-entry array.
-    /// @param entriesBase Mapped base address of the 16 KiB partition entry array.
+    /// @param entriesBase Mapped base address of the 16 KB partition entry array.
     /// @returns Zero-based empty slot index (0..127), or -1 if full.
     private func FindEmptyGptSlot(entriesBase uint64) int32 {
         var i int32 = 0
@@ -1420,7 +1420,7 @@ public class Fat32EspProvisioner {
     /// @param lastUsable Inclusive last usable disk LBA.
     /// @param diskGuidLo Low 64 bits of disk GUID.
     /// @param diskGuidHi High 64 bits of disk GUID.
-    /// @param entriesCrc IEEE CRC-32 of the 16 KiB partition entry array.
+    /// @param entriesCrc IEEE CRC-32 of the 16 KB partition entry array.
     private func BuildGptHeader(
         dstAddr uint64,
         myLba uint64,

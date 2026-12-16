@@ -23,7 +23,7 @@ public shared class AbiFuzzerProgram {
     /// Ring-3 virtual address used for per-worker helper thread coordination during V1 contract qualification.
     public const HelperStateBase uint64 = 0x0000008007000000UL
 
-    /// Non-identity 16 GiB IOVA used for live IOMMU DMA binding during adversarial fuzzing and FreezeOnFault DMA revocation proof.
+    /// Non-identity 16 GB IOVA used for live IOMMU DMA binding during adversarial fuzzing and FreezeOnFault DMA revocation proof.
     public const FuzzDmaIova uint64 = 0x0000000400000000UL
 
     /// Execution mode running randomized adversarial and stateful invocations across Calls 0..14.
@@ -264,7 +264,7 @@ public shared class AbiFuzzerProgram {
     }
 
     /// Helper worker entry point supporting Ring-0-correlated blocking WaitAll, second-peer closure, and Call 10 wait cancellation checks.
-    /// @param stateVaddr Mapped Ring-3 virtual address of the 4 KiB helper coordination VMO.
+    /// @param stateVaddr Mapped Ring-3 virtual address of the 4 KB helper coordination VMO.
     @UnmanagedCallersOnly(EntryPoint = "AbiFuzzWaitHelperEntry")
     public func WaitHelperEntry(stateVaddr uint64) void {
         let mode = SipAbi.ReadU64(stateVaddr + 0x00UL)
@@ -1510,7 +1510,7 @@ public shared class AbiFuzzerProgram {
     }
 
     /// Runs Mode 5 100-window p50/p99/p100 hardware cycle benchmarks across all 15 frozen Ring-0 ABI calls (Calls 0..14) using per-family loops.
-    /// @param coordVaddr Coordination VMO virtual base address (32 KiB) holding rootDevCap at +0x00 and receiving p50/p99/p100 arrays in Page 0.
+    /// @param coordVaddr Coordination VMO virtual base address (32 KB) holding rootDevCap at +0x00 and receiving p50/p99/p100 arrays in Page 0.
     private func RunFullAbiCallBenchmarks(coordVaddr uint64) void {
         let rootDevCap = SipAbi.ReadU64(coordVaddr + 0x00UL)
         if rootDevCap == 0UL {

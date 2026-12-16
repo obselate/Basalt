@@ -101,7 +101,7 @@ public shared class StaticChecksumState {
     private func ComputeSeedChecksum() uint64 -> (0xBA5A17UL * 17UL) + 33UL
 }
 
-/// Ring-3 G# boot diagnostics SIP validating relocated execution, managed heap recycling, OOP dispatch, 24 MiB VMOs, PCI GPU discovery, and GOP framebuffer WC mapping.
+/// Ring-3 G# boot diagnostics SIP validating relocated execution, managed heap recycling, OOP dispatch, 24 MB VMOs, PCI GPU discovery, and GOP framebuffer WC mapping.
 public shared class DiagnosticsProgram {
     /// Minimum relocated RIP expected when launched at 0x0000_0002_4000_0000.
     public const RelocatedBaseMin uint64 = 0x0000000240000000UL
@@ -115,10 +115,10 @@ public shared class DiagnosticsProgram {
     /// Virtual mapping base for the UEFI GOP write-combining framebuffer VMO.
     public const GopMapVaddr uint64 = 0x0000008021000000UL
 
-    /// Virtual mapping base for the 24 MiB large-VMO allocation proof.
+    /// Virtual mapping base for the 24 MB large-VMO allocation proof.
     public const LargeVmoVaddr uint64 = 0x0000008400000000UL
 
-    /// Byte length of the large-VMO proof (24 MiB).
+    /// Byte length of the large-VMO proof (24 MB).
     public const LargeVmoBytes uint64 = 25165824UL
 
     /// Returns the current instruction pointer inside DIAG.EXE.
@@ -190,7 +190,7 @@ public shared class DiagnosticsProgram {
         let oopOk = VerifyOopAndInterfaceDispatch()
         let arraysFloatOk = VerifyArraysAndFloats()
         let heapOk = VerifyHeapRecycling()
-        let largeVmoOk = VerifyLargeVmo24MiB()
+        let largeVmoOk = VerifyLargeVmo24MB()
         let gpuOk = VerifyPciGpuDiscovery(BootInfoVaddr)
         let gopOk = VerifyGopFramebufferVmo(BootInfoVaddr, gopVmo)
 
@@ -365,7 +365,7 @@ public shared class DiagnosticsProgram {
     }
 
     /// Allocates and recycles 4,096 class and array pairs via SipHeap.Release while requiring zero segment growth beyond segment 1.
-    /// @returns True when 4,096 allocation-and-release cycles complete inside a single 256 KiB VMO segment.
+    /// @returns True when 4,096 allocation-and-release cycles complete inside a single 256 KB VMO segment.
     private func VerifyHeapRecycling() bool {
         var i uint64 = 0UL
         while i < 4096UL {
@@ -384,9 +384,9 @@ public shared class DiagnosticsProgram {
         return SipAbi.HeapGetSegmentCount() == 1UL
     }
 
-    /// Creates, maps, verifies at 0, 16 MiB, and 24 MiB - 8, unmaps, and closes a 24 MiB VMO via Calls 0, 1, and 3.
-    /// @returns True when the 24 MiB VMO round-trip succeeds cleanly.
-    private func VerifyLargeVmo24MiB() bool {
+    /// Creates, maps, verifies at 0, 16 MB, and 24 MB - 8, unmaps, and closes a 24 MB VMO via Calls 0, 1, and 3.
+    /// @returns True when the 24 MB VMO round-trip succeeds cleanly.
+    private func VerifyLargeVmo24MB() bool {
         var largeVmo uint64 = 0UL
         var mapped uint64 = 0UL
         if SipAbi.VmoCreate(LargeVmoBytes, out largeVmo) != 0L || largeVmo == 0UL {

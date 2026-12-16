@@ -2,24 +2,24 @@ package Basalt.Sip.UsbInput
 
 import Basalt.Sip.Common
 
-/// Ring-3 USB CDC-ECM and CDC-NCM (including RTL8153) Ethernet bridge hosted inside XHCI.EXE, exposing raw L2 Ethernet frames over the shared 128 KiB NET.USB packet ring.
+/// Ring-3 USB CDC-ECM and CDC-NCM (including RTL8153) Ethernet bridge hosted inside XHCI.EXE, exposing raw L2 Ethernet frames over the shared 128 KB NET.USB packet ring.
 public shared class UsbEthernetAdapter {
-    /// Byte offset of the 64-TRB Bulk-OUT Transfer Ring inside the owning controller's 512 KiB DMA VMO.
+    /// Byte offset of the 64-TRB Bulk-OUT Transfer Ring inside the owning controller's 512 KB DMA VMO.
     public const OffNetOutRing uint64 = 0x32000UL
 
-    /// Byte offset of the 64-TRB Bulk-IN Transfer Ring inside the owning controller's 512 KiB DMA VMO.
+    /// Byte offset of the 64-TRB Bulk-IN Transfer Ring inside the owning controller's 512 KB DMA VMO.
     public const OffNetInRing uint64 = 0x32800UL
 
-    /// Byte offset of the 4 KiB Bulk-OUT Ethernet TX staging buffer inside the owning controller's DMA VMO.
+    /// Byte offset of the 4 KB Bulk-OUT Ethernet TX staging buffer inside the owning controller's DMA VMO.
     public const OffNetTxBuf uint64 = 0x33000UL
 
-    /// Byte offset of the 4 KiB Bulk-IN Ethernet RX staging buffer inside the owning controller's DMA VMO.
+    /// Byte offset of the 4 KB Bulk-IN Ethernet RX staging buffer inside the owning controller's DMA VMO.
     public const OffNetRxBuf uint64 = 0x34000UL
 
     /// Maximum single Bulk-IN transfer size in bytes posted on the USB Ethernet RX ring.
     public const MaxRxTransferBytes uint32 = 2048U
 
-    /// Virtual mapping base for the 128 KiB shared NET.USB packet ring VMO inside XHCI.EXE.
+    /// Virtual mapping base for the 128 KB shared NET.USB packet ring VMO inside XHCI.EXE.
     private const BridgeRingVaddr uint64 = 0x00000080011C0000UL
 
     /// CDC-NCM 16-bit Transfer Header signature ("NCMH" little-endian).
@@ -46,10 +46,10 @@ public shared class UsbEthernetAdapter {
     /// Owning xHCI controller index (-1 when detached).
     private var _ctrlIndex int32 = -1
 
-    /// Mapped virtual base of the owning controller's 512 KiB DMA VMO.
+    /// Mapped virtual base of the owning controller's 512 KB DMA VMO.
     private var _dmaVirtBase uint64 = 0UL
 
-    /// Non-identity IOMMU IOVA base of the owning controller's 512 KiB DMA VMO.
+    /// Non-identity IOMMU IOVA base of the owning controller's 512 KB DMA VMO.
     private var _dmaIovaBase uint64 = 0UL
 
     /// Owning xHCI device Slot ID.
@@ -64,7 +64,7 @@ public shared class UsbEthernetAdapter {
     /// Maximum USB packet size of the Bulk-OUT endpoint (used for ZLP termination).
     private var _bulkOutMaxPkt uint32 = 512U
 
-    /// Mapped 128 KiB NET.USB shared packet ring VMO handle, or 0 when unbound.
+    /// Mapped 128 KB NET.USB shared packet ring VMO handle, or 0 when unbound.
     private var _bridgeRingVmo uint64 = 0UL
 
     /// Monotonic 16-bit sequence counter for outbound CDC-NCM NTH16 headers.
@@ -178,7 +178,7 @@ public shared class UsbEthernetAdapter {
         }
     }
 
-    /// Accepts a linearly transferred NET.USB bridge endpoint and 128 KiB shared packet ring VMO from Supervisor.
+    /// Accepts a linearly transferred NET.USB bridge endpoint and 128 KB shared packet ring VMO from Supervisor.
     /// @param ctrlEp Supervisor control channel endpoint.
     /// @returns RpcOk on success, or an explicit negative RPC error code.
     public func AcceptBridgeSession(ctrlEp uint64) int32 {
@@ -305,7 +305,7 @@ public shared class UsbEthernetAdapter {
     /// Encodes one raw Ethernet frame into a single-datagram CDC-NCM 16-bit NTB (NTH16 + NDP16 + payload).
     /// @param frameSrc Source mapped virtual address of the raw L2 Ethernet frame.
     /// @param frameLen Byte length of the Ethernet frame (14..1522).
-    /// @param dstBuf Destination mapped virtual address in OffNetTxBuf (at least 4 KiB).
+    /// @param dstBuf Destination mapped virtual address in OffNetTxBuf (at least 4 KB).
     /// @returns Total byte length of the encoded CDC-NCM NTB transfer block.
     private func EncodeNcmTxBlock(frameSrc uint64, frameLen uint32, dstBuf uint64) uint32 {
         let ndpOff uint32 = 16U

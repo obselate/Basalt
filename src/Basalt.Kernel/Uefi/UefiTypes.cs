@@ -217,13 +217,13 @@ namespace Basalt.Kernel.Uefi
         /// <summary>Structure alignment padding.</summary>
         internal uint Pad;
 
-        /// <summary>Starting 4 KiB-aligned physical address of the region.</summary>
+        /// <summary>Starting 4 KB-aligned physical address of the region.</summary>
         internal ulong PhysicalStart;
 
         /// <summary>Virtual address assigned by firmware, if any.</summary>
         internal ulong VirtualStart;
 
-        /// <summary>Length of the memory region in 4 KiB pages.</summary>
+        /// <summary>Length of the memory region in 4 KB pages.</summary>
         internal ulong NumberOfPages;
 
         /// <summary>UEFI cacheability and protection attribute bitmask.</summary>

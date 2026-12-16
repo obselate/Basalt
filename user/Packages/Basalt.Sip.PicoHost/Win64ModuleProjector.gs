@@ -26,16 +26,16 @@ public shared class Win64ModuleProjector {
     /// Virtual base address of the projected read-only d3d12.dll PE32+ image.
     public const D3d12Base uint64 = 0x0000006FFF060000UL
 
-    /// Virtual base address of the 8 KiB page pair storing PEB_LDR_DATA, up to 20 LDR_DATA_TABLE_ENTRY nodes, scratch strings, and ASCII command line.
+    /// Virtual base address of the 8 KB page pair storing PEB_LDR_DATA, up to 20 LDR_DATA_TABLE_ENTRY nodes, scratch strings, and ASCII command line.
     public const LdrDataBase uint64 = 0x00000060000FE000UL
 
-    /// Total byte size of the mapped PEB_LDR_DATA region (8 KiB).
+    /// Total byte size of the mapped PEB_LDR_DATA region (8 KB).
     private const LdrDataBytes uint64 = 8192UL
 
-    /// Base virtual address aperture for dynamically loaded and relocated user-mode PE32+ DLLs (16 MiB stride per DLL).
+    /// Base virtual address aperture for dynamically loaded and relocated user-mode PE32+ DLLs (16 MB stride per DLL).
     private const UserDllLoadBase uint64 = 0x0000000200000000UL
 
-    /// Virtual stride in bytes reserved per dynamically loaded user-mode PE32+ DLL (16 MiB).
+    /// Virtual stride in bytes reserved per dynamically loaded user-mode PE32+ DLL (16 MB).
     private const UserDllStride uint64 = 0x01000000UL
 
     /// Maximum number of dynamically loaded user-mode PE32+ DLLs per Pico-process.
@@ -65,7 +65,7 @@ public shared class Win64ModuleProjector {
     /// Root VMO handles for the 7 projected read-only PE32+ boundary DLLs.
     private var _dllVmos[]uint64 = [7]uint64{}
 
-    /// Root VMO handle for the PEB_LDR_DATA 8 KiB region.
+    /// Root VMO handle for the PEB_LDR_DATA 8 KB region.
     private var _ldrVmo uint64 = 0UL
 
     /// Current total number of LDR_DATA_TABLE_ENTRY nodes linked in PEB_LDR_DATA.
@@ -715,7 +715,7 @@ public shared class Win64ModuleProjector {
 
     /// Implements kernelbase.dll CreateThread spawning a real concurrent SMP thread via Call 7 ThreadSpawn.
     /// @param lpThreadAttributes Optional security attributes pointer.
-    /// @param dwStackSize Requested stack size (64 KiB guard-paged worker stack allocated).
+    /// @param dwStackSize Requested stack size (64 KB guard-paged worker stack allocated).
     /// @param lpStartAddress Guest LPTHREAD_START_ROUTINE entry point.
     /// @param lpParameter Argument passed to the thread routine in RCX.
     /// @param dwCreationFlags Creation flags.
@@ -1131,7 +1131,7 @@ public shared class Win64ModuleProjector {
         return false
     }
 
-    /// Constructs one 4 KiB synthetic read-only PE32+ DLL image at <paramref name="dllBase"/> with genuine IMAGE_EXPORT_DIRECTORY RVAs (up to 128 exports).
+    /// Constructs one 4 KB synthetic read-only PE32+ DLL image at <paramref name="dllBase"/> with genuine IMAGE_EXPORT_DIRECTORY RVAs (up to 128 exports).
     /// @param slotIdx Index (0..4) in _dllVmos.
     /// @param dllBase Target mapped virtual address for the projected PE32+ DLL.
     /// @param dllNamePtr Null-terminated ASCII DLL name pointer written into IMAGE_EXPORT_DIRECTORY.Name.

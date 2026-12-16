@@ -7,22 +7,22 @@ public shared class CompositorScene {
     /// Maximum concurrently tracked compositor client windows.
     public const MaxWindows int32 = 64
 
-    /// Virtual mapping base for the client-owned 4 KiB GPU.VK session ring.
+    /// Virtual mapping base for the client-owned 4 KB GPU.VK session ring.
     private const GpuRingBase uint64 = 0x0000008002000000UL
 
-    /// Virtual mapping base for the 32 KiB compositor Vulkan command buffer VMO.
+    /// Virtual mapping base for the 32 KB compositor Vulkan command buffer VMO.
     private const CmdBufBase uint64 = 0x0000008002100000UL
 
-    /// Virtual mapping base for the 4 KiB compositor timeline semaphore VMO.
+    /// Virtual mapping base for the 4 KB compositor timeline semaphore VMO.
     private const TimelineBase uint64 = 0x0000008002110000UL
 
-    /// Virtual scratch mapping base for populating the 4 KiB 32x32 cursor sprite VMO.
+    /// Virtual scratch mapping base for populating the 4 KB 32x32 cursor sprite VMO.
     private const CursorScratchBase uint64 = 0x0000008002120000UL
 
     /// Virtual scratch mapping base for writing CompOpListWindows output records.
     private const ListScratchBase uint64 = 0x0000008002130000UL
 
-    /// Byte length of the compositor Vulkan command buffer VMO (32 KiB).
+    /// Byte length of the compositor Vulkan command buffer VMO (32 KB).
     private const CmdBufBytes uint64 = 32768UL
 
     /// Active desktop scanout width in pixels (640 in CI mode or native GOP width in interactive mode).
@@ -82,7 +82,7 @@ public shared class CompositorScene {
     /// Active GPU.VK client session endpoint handle.
     private var _gpuEp uint64 = 0UL
 
-    /// Client-owned 4 KiB GPU.VK session ring VMO handle.
+    /// Client-owned 4 KB GPU.VK session ring VMO handle.
     private var _gpuRingVmo uint64 = 0UL
 
     /// Root 640x480 desktop scanout swapchain buffer 0 VMO handle.
@@ -97,7 +97,7 @@ public shared class CompositorScene {
     /// Registered GPU.VK image identifier for scanout buffer 1.
     private var _scanoutImg1 uint32 = 0U
 
-    /// Root 4 KiB 32x32 B8G8R8A8 alpha-blended cursor sprite VMO handle used in interactive desktop mode.
+    /// Root 4 KB 32x32 B8G8R8A8 alpha-blended cursor sprite VMO handle used in interactive desktop mode.
     private var _cursorVmo uint64 = 0UL
 
     /// Registered GPU.VK image identifier for the 32x32 cursor sprite.
@@ -115,10 +115,10 @@ public shared class CompositorScene {
     /// Vertical offset from window top edge to pointer Y captured at drag start.
     private var _dragOffY int32 = 0
 
-    /// Root 16 KiB compositor Vulkan command buffer VMO handle.
+    /// Root 16 KB compositor Vulkan command buffer VMO handle.
     private var _cmdVmo uint64 = 0UL
 
-    /// Root 4 KiB compositor Vulkan timeline semaphore VMO handle.
+    /// Root 4 KB compositor Vulkan timeline semaphore VMO handle.
     private var _timelineVmo uint64 = 0UL
 
     /// Registered GPU.VK timeline semaphore identifier.
@@ -668,8 +668,8 @@ public shared class CompositorScene {
         return st
     }
 
-    /// Writes 64-byte active window descriptor records into a caller-transferred 4 KiB output VMO grant.
-    /// @param outVmoGrant Caller-transferred writable 4 KiB VMO grant.
+    /// Writes 64-byte active window descriptor records into a caller-transferred 4 KB output VMO grant.
+    /// @param outVmoGrant Caller-transferred writable 4 KB VMO grant.
     /// @param outCount Receives the number of 64-byte active window records written.
     /// @returns RpcOk on success, or a negative RPC error code.
     public func ListWindows(outVmoGrant uint64, out outCount uint64) int32 {
@@ -1618,7 +1618,7 @@ public shared class CompositorScene {
     }
 
     /// Allocates and renders a crisp 32x32 alpha-blended arrow cursor sprite into <see cref="_cursorVmo"/>.
-    /// @returns True when the 4 KiB cursor sprite VMO was created and populated cleanly.
+    /// @returns True when the 4 KB cursor sprite VMO was created and populated cleanly.
     private func CreateCursorSpriteVmo() bool {
         var mapped uint64 = 0UL
         if SipAbi.VmoCreate(4096UL, out _cursorVmo) != 0L || SipAbi.VmoMap(
@@ -1798,7 +1798,7 @@ public shared class CompositorScene {
         )
     }
 
-    /// Closes the active GPU.VK session endpoint and unmaps/closes its client-owned 4 KiB session ring VMO.
+    /// Closes the active GPU.VK session endpoint and unmaps/closes its client-owned 4 KB session ring VMO.
     private func CloseGpuSession() void {
         if _gpuEp != 0UL {
             let _ = SipAbi.CapRevoke(_gpuEp, 0UL)

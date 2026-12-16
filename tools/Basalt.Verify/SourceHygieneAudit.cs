@@ -2,12 +2,15 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 
 namespace Basalt.Verify
 {
-    /// <summary>Reports Ring-0 source footprint metrics and enforces zero non-XML comments and XML doc punctuation hygiene.</summary>
+    /// <summary>Reports Ring-0 source footprint metrics and enforces zero non-XML comments, XML doc punctuation hygiene, and standard human data-size units.</summary>
     internal static class SourceHygieneAudit
     {
+        /// <summary>Matches prohibited IEC binary data-size suffixes across source and XML documentation.</summary>
+        private static readonly Regex IecBinaryUnitRx = new Regex(@"[KMGTPE][i][Bb]\b", RegexOptions.Compiled);
         /// <summary>Logs Ring-0 line metrics and verifies comment and XML punctuation rules across src/, user/, tests/, and tools/.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         internal static void VerifyAll(string repoRoot)
@@ -75,6 +78,10 @@ namespace Basalt.Verify
                                 errors.Add($"{file}:{i + 1}: assembly comment found");
                             }
                             continue;
+                        }
+                        if (IecBinaryUnitRx.IsMatch(lines[i]))
+                        {
+                            errors.Add($"{file}:{i + 1}: prohibited IEC binary size suffix found (use KB, MB, GB, or TB)");
                         }
                         if (trimmed.StartsWith("///", StringComparison.Ordinal))
                         {

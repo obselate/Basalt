@@ -5,16 +5,16 @@ import System.Runtime.InteropServices
 
 /// Ring-3 DirectX 12 (d3d12.dll and dxgi.dll) Microsoft x64 COM bridge projecting IDXGIFactory4, IDXGIAdapter1, IDXGISwapChain3, ID3D12Device, ID3D12CommandQueue, ID3D12GraphicsCommandList, ID3D12Resource, and ID3D12Fence onto GPU.VK and UI.COMP.
 public shared class Win64Dx12Bridge {
-    /// Virtual mapping base for the 64 KiB guest-accessible COM object instance and upload-buffer VMO.
+    /// Virtual mapping base for the 64 KB guest-accessible COM object instance and upload-buffer VMO.
     public const StateVmoBase uint64 = 0x0000006FFF080000UL
 
-    /// Total byte length of the guest-accessible COM state and upload-buffer VMO (64 KiB).
+    /// Total byte length of the guest-accessible COM state and upload-buffer VMO (64 KB).
     private const StateVmoBytes uint64 = 65536UL
 
-    /// Byte offset inside StateVmoBase where COM object instances are allocated (up to 32 objects x 64 bytes = 2 KiB).
+    /// Byte offset inside StateVmoBase where COM object instances are allocated (up to 32 objects x 64 bytes = 2 KB).
     private const ObjArenaOffset uint64 = 0x0000UL
 
-    /// Byte offset inside StateVmoBase where committed upload-heap vertex/resource buffers are allocated (60 KiB).
+    /// Byte offset inside StateVmoBase where committed upload-heap vertex/resource buffers are allocated (60 KB).
     private const UploadArenaOffset uint64 = 0x1000UL
 
     /// Vtable table index for IDXGIFactory4 inside PicoDx12VtableTable.
@@ -855,7 +855,7 @@ public shared class Win64Dx12Bridge {
         return 0U
     }
 
-    /// Lazily creates and maps the 64 KiB guest-accessible COM state and upload-buffer VMO at StateVmoBase.
+    /// Lazily creates and maps the 64 KB guest-accessible COM state and upload-buffer VMO at StateVmoBase.
     /// @returns True when StateVmoBase is mapped read-write.
     private func EnsureStateVmo() bool {
         if _stateVmo != 0UL {

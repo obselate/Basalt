@@ -11,7 +11,7 @@ namespace Basalt.Kernel.Memory
         /// <param name="memMapBuffer">Pointer to the captured UEFI memory map byte buffer.</param>
         /// <param name="memMapSize">Valid byte length of <paramref name="memMapBuffer"/>.</param>
         /// <param name="descriptorSize">Stride in bytes between consecutive <see cref="EfiMemoryDescriptor"/> entries.</param>
-        /// <returns>True when at least 1,024 usable physical 4 KiB frames are available.</returns>
+        /// <returns>True when at least 1,024 usable physical 4 KB frames are available.</returns>
         internal static bool Initialize(byte* memMapBuffer, nuint memMapSize, nuint descriptorSize)
         {
             if (memMapBuffer == null || descriptorSize == 0 || memMapSize < descriptorSize)
@@ -81,7 +81,7 @@ namespace Basalt.Kernel.Memory
                 stackHigh,
                 fbBase,
                 fbEnd,
-                preferBelow4GiB: true);
+                preferBelow4GB: true);
             if (bmpBase == 0UL)
             {
                 bmpBase = FindBitmapPlacement(
@@ -95,7 +95,7 @@ namespace Basalt.Kernel.Memory
                     stackHigh,
                     fbBase,
                     fbEnd,
-                    preferBelow4GiB: false);
+                    preferBelow4GB: false);
             }
             if (bmpBase == 0UL)
             {
@@ -171,7 +171,7 @@ namespace Basalt.Kernel.Memory
             return true;
         }
 
-        /// <summary>Finds a 4 KiB-aligned contiguous conventional RAM span of <paramref name="requiredBytes"/> disjoint from the kernel image, boot stack, and framebuffer.</summary>
+        /// <summary>Finds a 4 KB-aligned contiguous conventional RAM span of <paramref name="requiredBytes"/> disjoint from the kernel image, boot stack, and framebuffer.</summary>
         /// <param name="memMapBuffer">Captured UEFI memory map bytes.</param>
         /// <param name="descCount">Number of memory descriptors.</param>
         /// <param name="descriptorSize">Stride in bytes between descriptors.</param>
@@ -182,8 +182,8 @@ namespace Basalt.Kernel.Memory
         /// <param name="stackHigh">Boot stack exclusive end physical address.</param>
         /// <param name="fbBase">GOP framebuffer inclusive start physical address, or 0.</param>
         /// <param name="fbEnd">GOP framebuffer exclusive end physical address, or 0.</param>
-        /// <param name="preferBelow4GiB">True to restrict placement below 4 GiB on the first pass.</param>
-        /// <returns>4 KiB-aligned physical base address, or 0 if no span fits.</returns>
+        /// <param name="preferBelow4GB">True to restrict placement below 4 GB on the first pass.</param>
+        /// <returns>4 KB-aligned physical base address, or 0 if no span fits.</returns>
         private static ulong FindBitmapPlacement(
             byte* memMapBuffer,
             nuint descCount,
@@ -195,9 +195,9 @@ namespace Basalt.Kernel.Memory
             ulong stackHigh,
             ulong fbBase,
             ulong fbEnd,
-            bool preferBelow4GiB)
+            bool preferBelow4GB)
         {
-            ulong ceiling = preferBelow4GiB ? 0x1_0000_0000UL : PhysicalAllocator.MaxSupportedPhysBytes;
+            ulong ceiling = preferBelow4GB ? 0x1_0000_0000UL : PhysicalAllocator.MaxSupportedPhysBytes;
             for (nuint i = 0; i < descCount; i++)
             {
                 EfiMemoryDescriptor* desc = (EfiMemoryDescriptor*)(memMapBuffer + (i * descriptorSize));

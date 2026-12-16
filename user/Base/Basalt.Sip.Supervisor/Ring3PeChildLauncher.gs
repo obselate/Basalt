@@ -10,7 +10,7 @@ public shared class Ring3PeChildLauncher {
     /// Fixed scratch virtual base in the supervisor address space for staging writable child PE32+ sections.
     public const SectionScratchBase uint64 = 0x0000008012000000UL
 
-    /// Maximum raw PE32+ image byte length supported by the Ring-3 loader (16 MiB).
+    /// Maximum raw PE32+ image byte length supported by the Ring-3 loader (16 MB).
     public const MaxImageBytes uint64 = 16777216UL
 
     /// Maximum number of PE32+ sections supported per Ring-3 launched child SIP.
@@ -62,7 +62,7 @@ public shared class Ring3PeChildLauncher {
     /// @param childFlags Additional TaskFlags combined with BootstrapChannel and FaultTag.
     /// @param faultEp Validated supervisor fault channel endpoint handle, or 0.
     /// @param launchTag Non-zero 64-bit launch correlation tag recorded in FaultRecord.FaultingTask.
-    /// @param preferredBaseOverride Explicit 4 KiB-aligned target virtual base address, or 0 to use PE OptionalHeader.ImageBase.
+    /// @param preferredBaseOverride Explicit 4 KB-aligned target virtual base address, or 0 to use PE OptionalHeader.ImageBase.
     /// @param trackedVmosBase Virtual address of a 24-qword caller buffer receiving created section VMO handles for later cleanup.
     /// @param outTrackedCount Receives the number of section VMO handles written to <paramref name="trackedVmosBase"/>.
     /// @param outChildTask Receives the parent's packed Task capability handle.

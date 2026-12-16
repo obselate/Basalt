@@ -5,22 +5,22 @@ import Basalt.Sip.Heap
 
 /// End-to-end Ring-3 qualification runner verifying FIPS 204 ML-DSA-65 KAT, hybrid `.bpkg` tamper/hijack/rollback/traversal rejections, Tier-3 local-dev packing, live `SVC.KV` activation and crash respawn from BasaltFS v2, capability-diff upgrade gating, publisher key rotation, declarative `file open` QOI resolution, and clean revocation.
 public shared class PackageSecurityRunner {
-    /// Disjoint 4 KiB NET.IP client session ring base.
+    /// Disjoint 4 KB NET.IP client session ring base.
     private const PkgNetRingBase uint64 = 0x0000008020830000UL
 
-    /// Disjoint 4 KiB SVC.KV client session ring base.
+    /// Disjoint 4 KB SVC.KV client session ring base.
     private const PkgKvRingBase uint64 = 0x0000008020840000UL
 
-    /// Disjoint 4 KiB scratch window for directory/service listing and QOI file staging.
+    /// Disjoint 4 KB scratch window for directory/service listing and QOI file staging.
     private const PkgScratchBase uint64 = 0x0000008020850000UL
 
-    /// Disjoint 2 MiB HTTPS download and tamper-mutation VMO mapping base.
+    /// Disjoint 2 MB HTTPS download and tamper-mutation VMO mapping base.
     private const PkgDlBufBase uint64 = 0x0000008022000000UL
 
-    /// Disjoint 2 MiB local-dev pack output VMO mapping base.
+    /// Disjoint 2 MB local-dev pack output VMO mapping base.
     private const PkgPackOutBase uint64 = 0x0000008022400000UL
 
-    /// Byte size of the reusable HTTPS download and local-pack VMOs (2 MiB).
+    /// Byte size of the reusable HTTPS download and local-pack VMOs (2 MB).
     private const BpkgBufBytes uint64 = 2097152UL
 
     /// Runs offline cryptographic self-tests and Tier-3 local developer `.bpkg` pack/install/tamper/remove checks without requiring a network NIC.
@@ -88,7 +88,7 @@ public shared class PackageSecurityRunner {
     /// Executes all online HTTPS `.bpkg` verification, dynamic `SVC.KV` execution, respawn, upgrade, rotation, Tier-1, and revocation checks.
     /// @param ctx Active shell IPC context.
     /// @param netEp Connected NET.IP client endpoint.
-    /// @param dlVmo Reusable 2 MiB download VMO mapped RW at <see cref="PkgDlBufBase"/>.
+    /// @param dlVmo Reusable 2 MB download VMO mapped RW at <see cref="PkgDlBufBase"/>.
     /// @returns 0 on full pass, or a `0xDEAD92xx` diagnostic error code.
     private func ExecuteOnlineChecks(ctx ShellContext, netEp uint64, dlVmo uint64) uint64 {
         var bpkgBytes uint64 = 0UL
@@ -808,7 +808,7 @@ public shared class PackageSecurityRunner {
     /// Fetches one `.bpkg` bundle over TLS 1.3 HTTPS from `pkg.basalt.os:443` into <paramref name="dlVmo"/>.
     /// @param ctx Active shell IPC context.
     /// @param netEp Connected NET.IP client endpoint.
-    /// @param dlVmo Destination 2 MiB VMO handle.
+    /// @param dlVmo Destination 2 MB VMO handle.
     /// @param pathLit HTTP request path literal (e.g. `"/pkgs/acme.kvstore-1.0.0.bpkg"`).
     /// @param outBytes Receives exact downloaded `.bpkg` byte length.
     /// @returns True on HTTP 200 verified TLS 1.3 transfer.
@@ -1045,7 +1045,7 @@ public shared class PackageSecurityRunner {
     }
 
     /// Writes an ASCII literal into a SUP.DIR session ring's upper path slot (`+0x840`).
-    /// @param ringVaddr Mapped 4 KiB directory session ring base address.
+    /// @param ringVaddr Mapped 4 KB directory session ring base address.
     /// @param lit ASCII literal string.
     /// @returns True when written cleanly.
     private func WriteDirRingLiteral(ringVaddr uint64, lit string) bool {
@@ -1058,7 +1058,7 @@ public shared class PackageSecurityRunner {
         return true
     }
 
-    /// Closes an ephemeral NET.IP session endpoint and unmaps its 4 KiB ring VMO.
+    /// Closes an ephemeral NET.IP session endpoint and unmaps its 4 KB ring VMO.
     /// @param netEp NET.IP client endpoint handle.
     /// @param netRingVmo NET.IP client ring VMO handle.
     private func CloseNet(netEp uint64, netRingVmo uint64) void {
@@ -1067,7 +1067,7 @@ public shared class PackageSecurityRunner {
         let _ = SipAbi.CapRevoke(netRingVmo, 1UL)
     }
 
-    /// Closes an ephemeral SVC.KV session endpoint and unmaps its 4 KiB ring VMO.
+    /// Closes an ephemeral SVC.KV session endpoint and unmaps its 4 KB ring VMO.
     /// @param kvEp SVC.KV client endpoint handle.
     /// @param kvRingVmo SVC.KV client ring VMO handle.
     private func CloseKv(kvEp uint64, kvRingVmo uint64) void {

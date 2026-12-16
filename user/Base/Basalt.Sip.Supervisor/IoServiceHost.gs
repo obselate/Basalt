@@ -10,7 +10,7 @@ public shared class IoServiceHost {
     /// Relocated virtual base address for supervised NET.EXE.
     private const NetRelocatedBase uint64 = 0x0000000480000000UL
 
-    /// Virtual base address for the 4 KiB XHCI.EXE control session ring.
+    /// Virtual base address for the 4 KB XHCI.EXE control session ring.
     private const UsbCtrlRingBase uint64 = 0x00000080200C0000UL
 
     /// Byte offset inside the XHCI.EXE control ring storing per-controller BAR 0 byte lengths (4 x 8 bytes).
@@ -19,10 +19,10 @@ public shared class IoServiceHost {
     /// Maximum PCIe xHCI controllers concurrently leased to XHCI.EXE.
     private const MaxXhciControllers int32 = 4
 
-    /// Virtual base address for the 4 KiB NET.EXE control session ring.
+    /// Virtual base address for the 4 KB NET.EXE control session ring.
     private const NetCtrlRingBase uint64 = 0x00000080200D0000UL
 
-    /// Temporary virtual base address used to initialize the 128 KiB NET.USB packet ring header before transfer.
+    /// Temporary virtual base address used to initialize the 128 KB NET.USB packet ring header before transfer.
     private const UsbNetRingInitBase uint64 = 0x0000008020100000UL
 
     /// Launch correlation tag for the active XHCI.EXE instance.
@@ -118,10 +118,10 @@ public shared class IoServiceHost {
     /// Non-zero when NET.EXE is bridged to a USB Ethernet adapter hosted by XHCI.EXE.
     private var _netUseUsbBridge uint32 = 0U
 
-    /// Supervisor-owned 128 KiB shared packet ring VMO connecting XHCI.EXE and NET.EXE when using USB Ethernet.
+    /// Supervisor-owned 128 KB shared packet ring VMO connecting XHCI.EXE and NET.EXE when using USB Ethernet.
     private var _usbNetRingVmo uint64 = 0UL
 
-    /// Supervisor-owned 4 KiB channel ring VMO backing the NET.USB notification channel pair.
+    /// Supervisor-owned 4 KB channel ring VMO backing the NET.USB notification channel pair.
     private var _usbNetChanVmo uint64 = 0UL
 
     /// Staged read-only image VMO handle for XHCI.EXE.
@@ -148,7 +148,7 @@ public shared class IoServiceHost {
     /// Bootstrap channel backing ring VMO for XHCI.EXE.
     private var _usbBootRingVmo uint64 = 0UL
 
-    /// Supervisor-owned 4 KiB control session ring VMO for XHCI.EXE.
+    /// Supervisor-owned 4 KB control session ring VMO for XHCI.EXE.
     private var _usbCtrlRingVmo uint64 = 0UL
 
     /// Tracked PE section VMO count for XHCI.EXE at +0x500.
@@ -166,7 +166,7 @@ public shared class IoServiceHost {
     /// Bootstrap channel backing ring VMO for NET.EXE.
     private var _netBootRingVmo uint64 = 0UL
 
-    /// Supervisor-owned 4 KiB control session ring VMO for NET.EXE.
+    /// Supervisor-owned 4 KB control session ring VMO for NET.EXE.
     private var _netCtrlRingVmo uint64 = 0UL
 
     /// Tracked PE section VMO count for NET.EXE at +0x600.
@@ -745,9 +745,9 @@ public shared class IoServiceHost {
         return true
     }
 
-    /// Forwards a NET.USB packet bridge channel endpoint and 128 KiB ring VMO grant to XHCI.EXE.
+    /// Forwards a NET.USB packet bridge channel endpoint and 128 KB ring VMO grant to XHCI.EXE.
     /// @param xhciEp Channel endpoint handle owned by XHCI.EXE for NET.USB notifications.
-    /// @param xhciRingGrant Derived RW grant for the 128 KiB NET.USB packet ring VMO.
+    /// @param xhciRingGrant Derived RW grant for the 128 KB NET.USB packet ring VMO.
     /// @param reqId Monotonic control-RPC correlation identifier.
     /// @returns RpcOk when XHCI.EXE accepted and mapped the NET.USB bridge.
     private func AcceptUsbNetBridge(xhciEp uint64, xhciRingGrant uint64, reqId uint64) int32 {

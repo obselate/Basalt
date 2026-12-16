@@ -4,10 +4,10 @@ import Basalt.Sip.Common
 
 /// Executes all nine Basalt interactive console nouns (`system`, `service`, `task`, `device`, `volume`, `file`, `window`, `cap`, `pkg`) against live Ring-3 services and Ring-0 telemetry.
 public class CommandExecutor {
-    /// Temporary 256 KiB scratch mapping base for FS reads, RPC list VMOs, and binary header checks.
+    /// Temporary 256 KB scratch mapping base for FS reads, RPC list VMOs, and binary header checks.
     private const ScratchBase uint64 = 0x0000008010100000UL
 
-    /// Base virtual address for per-task 4 KiB PicoHost control VMOs (stride 4 KiB, up to 8 concurrent tasks).
+    /// Base virtual address for per-task 4 KB PicoHost control VMOs (stride 4 KB, up to 8 concurrent tasks).
     private const PicoCtrlBase uint64 = 0x0000008016000000UL
 
     /// Maximum concurrent user-launched Pico-process tasks tracked by the interactive console.
@@ -25,7 +25,7 @@ public class CommandExecutor {
     /// Connected UI.COMP compositor channel endpoint handle.
     public var CompEp uint64
 
-    /// Mapped virtual base address of the 4 KiB UI.COMP session ring.
+    /// Mapped virtual base address of the 4 KB UI.COMP session ring.
     public var CompRingBase uint64
 
     /// Calibrated TSC frequency in Hertz.
@@ -79,7 +79,7 @@ public class CommandExecutor {
     /// Tracked user task bootstrap channel ring VMOs.
     private var _taskBootRings[]uint64 = [8]uint64{}
 
-    /// Tracked user task 4 KiB control VMOs.
+    /// Tracked user task 4 KB control VMOs.
     private var _taskCtrlVmos[]uint64 = [8]uint64{}
 
     /// Tracked user task binary name chunks (first 8 bytes).
@@ -115,19 +115,19 @@ public class CommandExecutor {
     /// Next monotonic user capability identifier.
     private var _nextCapId uint32 = 1U
 
-    /// Last cached Ring-0 free memory page count (4 KiB frames) for top-bar telemetry.
+    /// Last cached Ring-0 free memory page count (4 KB frames) for top-bar telemetry.
     public var CachedFreeFrames uint64 = 0UL
 
-    /// Last cached Ring-0 total memory page count (4 KiB frames) for top-bar telemetry.
+    /// Last cached Ring-0 total memory page count (4 KB frames) for top-bar telemetry.
     public var CachedTotalFrames uint64 = 0UL
 
     /// Last cached volume backend identifier (1=NVMe, 2=USB-GPT, 3=RAMDisk, 4=SATA-AHCI).
     public var CachedVolumeKind uint32 = 0U
 
-    /// Last cached volume total 4 KiB blocks.
+    /// Last cached volume total 4 KB blocks.
     public var CachedVolumeTotalBlocks uint64 = 0UL
 
-    /// Last cached volume used 4 KiB blocks.
+    /// Last cached volume used 4 KB blocks.
     public var CachedVolumeUsedBlocks uint64 = 0UL
 
     /// Reusable temporary table for pipe execution.

@@ -5,19 +5,19 @@ import System.Runtime.InteropServices
 
 /// Ring-3 Vulkan 1.3 and Wayland / Win32 surface bridge mapping foreign graphics calls onto pre-brokered GPU.VK and UI.COMP channels.
 public shared class PicoVulkanBridge {
-    /// Virtual mapping base for the pre-brokered 4 KiB GPU.VK session ring.
+    /// Virtual mapping base for the pre-brokered 4 KB GPU.VK session ring.
     private const GpuRingBase uint64 = 0x0000007002020000UL
 
-    /// Virtual mapping base for the pre-brokered 4 KiB UI.COMP session ring.
+    /// Virtual mapping base for the pre-brokered 4 KB UI.COMP session ring.
     private const CompRingBase uint64 = 0x0000007002030000UL
 
-    /// Virtual mapping base for the 16 KiB Vulkan command buffer VMO shared with GPU.VK.
+    /// Virtual mapping base for the 16 KB Vulkan command buffer VMO shared with GPU.VK.
     private const CmdBufBase uint64 = 0x0000007002100000UL
 
-    /// Virtual mapping base for the 4 KiB Vulkan timeline semaphore VMO shared with GPU.VK.
+    /// Virtual mapping base for the 4 KB Vulkan timeline semaphore VMO shared with GPU.VK.
     private const TimelineBase uint64 = 0x0000007002110000UL
 
-    /// Byte length of the Vulkan command buffer VMO (16 KiB).
+    /// Byte length of the Vulkan command buffer VMO (16 KB).
     private const CmdBufBytes uint64 = 16384UL
 
     /// Synthetic Vulkan instance handle returned to foreign guests.
@@ -56,19 +56,19 @@ public shared class PicoVulkanBridge {
     /// Pre-brokered GPU.VK session endpoint handle.
     private var _gpuEp uint64 = 0UL
 
-    /// Pre-brokered GPU.VK 4 KiB session ring VMO handle.
+    /// Pre-brokered GPU.VK 4 KB session ring VMO handle.
     private var _gpuRingVmo uint64 = 0UL
 
     /// Pre-brokered UI.COMP session endpoint handle.
     private var _compEp uint64 = 0UL
 
-    /// Pre-brokered UI.COMP 4 KiB session ring VMO handle.
+    /// Pre-brokered UI.COMP 4 KB session ring VMO handle.
     private var _compRingVmo uint64 = 0UL
 
-    /// Root 16 KiB command buffer VMO handle registered with GPU.VK.
+    /// Root 16 KB command buffer VMO handle registered with GPU.VK.
     private var _cmdVmo uint64 = 0UL
 
-    /// Root 4 KiB timeline semaphore VMO handle registered with GPU.VK.
+    /// Root 4 KB timeline semaphore VMO handle registered with GPU.VK.
     private var _tlVmo uint64 = 0UL
 
     /// Active GPU.VK timeline semaphore identifier.
@@ -140,9 +140,9 @@ public shared class PicoVulkanBridge {
     /// Initializes the Vulkan and compositor bridge from pre-brokered endpoints and launcher window geometry.
     /// @param guestKind Active personality (1=Linux ELF64, 2=Win64 PE32+).
     /// @param gpuEp Pre-brokered GPU.VK session endpoint handle.
-    /// @param gpuRingVmo Pre-brokered GPU.VK 4 KiB ring VMO handle.
+    /// @param gpuRingVmo Pre-brokered GPU.VK 4 KB ring VMO handle.
     /// @param compEp Pre-brokered UI.COMP session endpoint handle.
-    /// @param compRingVmo Pre-brokered UI.COMP 4 KiB ring VMO handle.
+    /// @param compRingVmo Pre-brokered UI.COMP 4 KB ring VMO handle.
     /// @param winXY Packed default window origin ((y << 32) | x).
     /// @param winWH Packed default window dimensions ((h << 32) | w).
     /// @param winZOrder Compositor window Z-order priority.

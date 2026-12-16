@@ -4,22 +4,22 @@ import Basalt.Sip.Common
 
 /// Instance-based Ring-3 PCIe xHCI 1.2 host controller driver supporting multi-controller concurrent operation, USB 2.0/3.0 hubs, multi-device HID keyboards/mice, USB BOT mass storage, and interrupt-driven live hotplug/unplug.
 public class XhciController {
-    /// Base virtual address window for PCIe BAR 0 MMIO mappings (16 MiB stride per controller).
+    /// Base virtual address window for PCIe BAR 0 MMIO mappings (16 MB stride per controller).
     private const Bar0WindowBase uint64 = 0x0000008002000000UL
 
-    /// Virtual stride separating controller BAR 0 MMIO mappings (16 MiB).
+    /// Virtual stride separating controller BAR 0 MMIO mappings (16 MB).
     private const Bar0WindowStride uint64 = 0x01000000UL
 
-    /// Base virtual address window for per-controller 512 KiB DMA VMOs (1 MiB stride per controller).
+    /// Base virtual address window for per-controller 512 KB DMA VMOs (1 MB stride per controller).
     private const DmaWindowBase uint64 = 0x0000008006000000UL
 
-    /// Virtual stride separating per-controller DMA VMOs (1 MiB).
+    /// Virtual stride separating per-controller DMA VMOs (1 MB).
     private const DmaWindowStride uint64 = 0x00100000UL
 
     /// Non-identity VT-d/AMD-Vi IOVA base for each controller's isolated DMA VMO.
     public const DmaIovaBase uint64 = 0x0000000006000000UL
 
-    /// Total byte length of each controller's DMA VMO (512 KiB = 128 pages).
+    /// Total byte length of each controller's DMA VMO (512 KB = 128 pages).
     private const DmaVmoBytes uint64 = 524288UL
 
     /// Offset of the 64-entry Device Context Base Address Array inside DmaVirtBase.
@@ -34,19 +34,19 @@ public class XhciController {
     /// Offset of the Event Ring Segment Table inside DmaVirtBase.
     private const OffErst uint64 = 0x03000UL
 
-    /// Offset of the reusable 2 KiB Input Context staging buffer inside DmaVirtBase.
+    /// Offset of the reusable 2 KB Input Context staging buffer inside DmaVirtBase.
     private const OffInputCtx uint64 = 0x03400UL
 
-    /// Offset of the reusable 1 KiB EP0 Control Data buffer inside DmaVirtBase.
+    /// Offset of the reusable 1 KB EP0 Control Data buffer inside DmaVirtBase.
     private const OffCtrlData uint64 = 0x03C00UL
 
-    /// Offset of the 16 x 2 KiB Device Output Contexts (Slots 1..16).
+    /// Offset of the 16 x 2 KB Device Output Contexts (Slots 1..16).
     private const OffOutCtxBase uint64 = 0x04000UL
 
-    /// Offset of the 16 x 1 KiB EP0 Transfer Rings (Slots 1..16).
+    /// Offset of the 16 x 1 KB EP0 Transfer Rings (Slots 1..16).
     private const OffEp0RingBase uint64 = 0x0C000UL
 
-    /// Offset of the 16 x 1 KiB Interrupt IN Transfer Rings (Pipes 0..15).
+    /// Offset of the 16 x 1 KB Interrupt IN Transfer Rings (Pipes 0..15).
     private const OffPipeRingBase uint64 = 0x10000UL
 
     /// Offset of the 16 x 64-byte Interrupt IN Data Buffers (Pipes 0..15).
@@ -55,7 +55,7 @@ public class XhciController {
     /// Offset of the 64-entry Scratchpad Buffer Pointer Array inside DmaVirtBase.
     private const OffScratchpadArr uint64 = 0x15000UL
 
-    /// Offset of 64 x 4 KiB Scratchpad Pages (256 KiB) inside DmaVirtBase.
+    /// Offset of 64 x 4 KB Scratchpad Pages (256 KB) inside DmaVirtBase.
     private const OffScratchpadPages uint64 = 0x40000UL
 
     /// Number of TRBs in the Command Ring.
@@ -88,7 +88,7 @@ public class XhciController {
     /// Mapped virtual base address of this controller's BAR 0 MMIO registers.
     public var Bar0VirtBase uint64 = 0UL
 
-    /// Mapped virtual base address of this controller's 512 KiB DMA VMO.
+    /// Mapped virtual base address of this controller's 512 KB DMA VMO.
     public var DmaVirtBase uint64 = 0UL
 
     /// True once this controller initialized cleanly and is running.
@@ -103,7 +103,7 @@ public class XhciController {
     /// Derived PCIe DeviceCap lease handle.
     private var _devCap uint64 = 0UL
 
-    /// 512 KiB DMA VMO handle bound into the controller's IOMMU domain.
+    /// 512 KB DMA VMO handle bound into the controller's IOMMU domain.
     private var _dmaVmo uint64 = 0UL
 
     /// Virtual base address of xHCI Operational Registers.

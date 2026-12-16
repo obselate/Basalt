@@ -74,7 +74,7 @@ public shared class VulkanCapsuleProtocol {
     /// GPU.VK RPC opcode registering a per-session read-only Vulkan command buffer VMO grant.
     public const VkOpRegisterCommandVmo uint32 = 4U
 
-    /// GPU.VK RPC opcode registering a 4 KiB shared Vulkan timeline semaphore VMO grant.
+    /// GPU.VK RPC opcode registering a 4 KB shared Vulkan timeline semaphore VMO grant.
     public const VkOpCreateTimelineSemaphore uint32 = 5U
 
     /// GPU.VK RPC opcode unmapping and closing a registered Vulkan timeline semaphore VMO slot.
@@ -116,7 +116,7 @@ public shared class VulkanCapsuleProtocol {
     /// UI.COMP RPC opcode querying composited frame count, partial-damage frame count, and recent/max frame cycle pacing counters.
     public const CompOpQueryPacingStats uint32 = 7U
 
-    /// UI.COMP RPC opcode writing 64-byte active window records into a caller-transferred 4 KiB output VMO grant.
+    /// UI.COMP RPC opcode writing 64-byte active window records into a caller-transferred 4 KB output VMO grant.
     public const CompOpListWindows uint32 = 8U
 
     /// UI.COMP RPC opcode focusing and raising a window by its one-based identifier.

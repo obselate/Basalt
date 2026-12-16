@@ -6,16 +6,16 @@ import System.Runtime.InteropServices
 
 /// Ring-3 G# BasaltFS v2 filesystem service multiplexing up to 32 capability-scoped client sessions over zero-copy VMO rings and BLK.*.
 public shared class FsProgram {
-    /// Virtual base address for the 4 KiB Supervisor control session ring.
+    /// Virtual base address for the 4 KB Supervisor control session ring.
     private const CtrlRingBase uint64 = 0x0000008003000000UL
 
-    /// Virtual base address for the 4 KiB Supervisor capability directory ring.
+    /// Virtual base address for the 4 KB Supervisor capability directory ring.
     private const DirRingBase uint64 = 0x0000008003010000UL
 
-    /// Virtual base address for the 4 KiB WaitSetWait handle-array VMO.
+    /// Virtual base address for the 4 KB WaitSetWait handle-array VMO.
     private const WaitArrayVaddr uint64 = 0x0000008003020000UL
 
-    /// Virtual base address for mapped client 4 KiB filesystem session rings (32 slots = 128 KiB).
+    /// Virtual base address for mapped client 4 KB filesystem session rings (32 slots = 128 KB).
     private const ClientRingBase uint64 = 0x0000008003200000UL
 
     /// Maximum concurrent filesystem client sessions supported (including capability-scoped subtree sessions).
@@ -282,7 +282,7 @@ public shared class FsProgram {
     /// @param clientRingVmo Active client ring VMO table.
     /// @param clientRootInode Per-session locked subtree root directory inode table.
     /// @param clientRights Per-session capability rights bitmask table.
-    /// @param ringAddr Mapped 4 KiB virtual base address of the caller's session ring.
+    /// @param ringAddr Mapped 4 KB virtual base address of the caller's session ring.
     /// @param opCode Filesystem operation code.
     /// @param flags Request flags bitmask.
     /// @param arg0 First request argument word.
@@ -700,7 +700,7 @@ public shared class FsProgram {
     /// @param ctrlRingVmo Derived control ring VMO handle.
     /// @param dirEp Supervisor directory channel endpoint handle.
     /// @param dirRingVmo Derived directory ring VMO handle.
-    /// @param waitVmo 4 KiB WaitSetWait handle-array VMO handle.
+    /// @param waitVmo 4 KB WaitSetWait handle-array VMO handle.
     /// @param failCode Failure code written to CtrlRingBase + 0x20 when <paramref name="failEp"/> is non-zero.
     private func CleanupBootstrap(
         failEp uint64,

@@ -15,7 +15,7 @@ namespace Basalt.Kernel.Tests
     internal static unsafe class KernelHardeningRegressionTests
     {
         /// <summary>Runs all Suite 20 Ring-0 security and bare-metal hardware hardening regression checks.</summary>
-        /// <param name="resetKernelWorld">Callback resetting the 32 MiB host arena, allocator, PML4, and task tables.</param>
+        /// <param name="resetKernelWorld">Callback resetting the 32 MB host arena, allocator, PML4, and task tables.</param>
         internal static void Run(Action resetKernelWorld)
         {
             TestMultiDrhdRmrrAndMsiIovaWindows(resetKernelWorld);

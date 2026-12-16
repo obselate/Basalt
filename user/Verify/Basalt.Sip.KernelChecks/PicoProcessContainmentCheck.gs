@@ -43,7 +43,7 @@ public shared class PicoProcessContainmentCheck {
     /// Fixed Ring-3 virtual base for tracked PE section handles and per-worker coordination views.
     private const TrackedVmoBase uint64 = 0x0000008004000000UL
 
-    /// Fixed Ring-3 virtual base for viewing 4 concurrent worker coordination VMOs (4 KiB stride).
+    /// Fixed Ring-3 virtual base for viewing 4 concurrent worker coordination VMOs (4 KB stride).
     private const WorkerCoordViewBase uint64 = 0x0000008005000000UL
 
     /// Fixed Ring-3 virtual base for child raw adversarial code VMOs.
@@ -566,7 +566,7 @@ public shared class PicoProcessContainmentCheck {
 
     /// Runs one ChkPicoAdvCode micro-payload sub-check (mode 1, 2, or 3) inside a fresh child task.
     /// @param advCode Code VMO handle containing ChkPicoAdvCode.
-    /// @param sharedVmo Shared 4 KiB coordination VMO mapped at SharedBase.
+    /// @param sharedVmo Shared 4 KB coordination VMO mapped at SharedBase.
     /// @param faultEp Supervisor fault endpoint handle.
     /// @param extraFlags Extra TaskFlags passed to TaskCreateWithBootstrap.
     /// @param subMode Sub-check selector passed in RDI (1..3).
@@ -635,7 +635,7 @@ public shared class PicoProcessContainmentCheck {
 
     /// Runs ChkPicoAdvCode mode 4 revoking a Pico thread's registered TrapFrame VMO before SYSCALL reflection and verifying -7 Fault containment.
     /// @param advCode Code VMO handle containing ChkPicoAdvCode.
-    /// @param sharedVmo Shared 4 KiB coordination VMO mapped at SharedBase.
+    /// @param sharedVmo Shared 4 KB coordination VMO mapped at SharedBase.
     /// @returns 1 on pass, or 0 on failure.
     private func RunAdvRevokedTrapFrameCheck(advCode uint64, sharedVmo uint64) uint64 {
         SipAbi.MemZero(SharedBase, 64UL)

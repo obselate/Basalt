@@ -135,7 +135,7 @@ namespace Basalt.Kernel.Tests
             Assert(AcpiIommu.IvrsFound && AcpiIommu.IvhdCount >= 2u, $"Expected >= 2 IVHD units from mixed IVRS corpus, got {AcpiIommu.IvhdCount}");
         }
 
-        /// <summary>Verifies 4 KiB BFLT0001 flight recorder ring wrap-around, IEEE CRC-32 validation, tamper detection, and QR payload length.</summary>
+        /// <summary>Verifies 4 KB BFLT0001 flight recorder ring wrap-around, IEEE CRC-32 validation, tamper detection, and QR payload length.</summary>
         private static void VerifyFlightRecorderRingAndCrc32()
         {
             FlightRecorder.Reset(0x8664);
@@ -220,7 +220,7 @@ namespace Basalt.Kernel.Tests
         }
 
         /// <summary>Copies a managed byte array into the host physical arena at <paramref name="physAddr"/>.</summary>
-        /// <param name="physAddr">Target physical address inside the 32 MiB host arena.</param>
+        /// <param name="physAddr">Target physical address inside the 32 MB host arena.</param>
         /// <param name="data">Source bytes.</param>
         private static void CopyToArena(ulong physAddr, byte[] data)
         {

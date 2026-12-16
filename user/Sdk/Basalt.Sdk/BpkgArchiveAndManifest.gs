@@ -486,7 +486,7 @@ public shared class BpkgArchiveAndManifest {
     /// @param mlSeed32 32-byte local-dev ML-DSA-65 private seed.
     /// @param localPub1984 Precomputed 1,984-byte local-dev hybrid public key.
     /// @param timestampSec Build UNIX timestamp recorded in `signature.sig`.
-    /// @param outBaseAddr Mapped writable destination buffer for the output `.bpkg` archive (at least 4 MiB).
+    /// @param outBaseAddr Mapped writable destination buffer for the output `.bpkg` archive (at least 4 MB).
     /// @param outMaxBytes Maximum writable bytes at <paramref name="outBaseAddr"/>.
     /// @param outTotalBytes Receives the exact byte length of the generated `.bpkg` archive.
     /// @returns RpcOk on success, or an explicit negative `RpcErrPkg*` error code.
@@ -1417,7 +1417,7 @@ public shared class BpkgArchiveAndManifest {
         return SliceEqualsLiteral(buf, 0, lit.Length, lit)
     }
 
-    /// Appends an ASCII literal into a 4 KiB JSON staging buffer.
+    /// Appends an ASCII literal into a 4 KB JSON staging buffer.
     /// @param dst Destination buffer.
     /// @param pos Current byte length updated in place.
     /// @param lit ASCII literal to append.
@@ -1430,7 +1430,7 @@ public shared class BpkgArchiveAndManifest {
         }
     }
 
-    /// Appends a byte slice into a 4 KiB JSON staging buffer.
+    /// Appends a byte slice into a 4 KB JSON staging buffer.
     /// @param dst Destination buffer.
     /// @param pos Current byte length updated in place.
     /// @param src Source byte array.

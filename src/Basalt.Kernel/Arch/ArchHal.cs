@@ -115,7 +115,7 @@ namespace Basalt.Kernel.Arch
         /// <param name="unitIndex">Owning IOMMU hardware unit index.</param>
         /// <param name="bdf">16-bit PCI Bus/Device/Function requester identifier.</param>
         /// <param name="domainId">Non-zero hardware domain identifier.</param>
-        /// <param name="slptRootPhys">4 KiB physical root address of the device translation table, or 0 when clearing.</param>
+        /// <param name="slptRootPhys">4 KB physical root address of the device translation table, or 0 when clearing.</param>
         /// <param name="agawCode">Address-width code (1 for 39-bit 3-level, 2 for 48-bit 4-level).</param>
         /// <param name="present">True to install the active domain translation, or false to clear to default-deny.</param>
         /// <returns>True once hardware confirmed completion of context and IOTLB invalidation.</returns>
@@ -139,8 +139,8 @@ namespace Basalt.Kernel.Arch
         /// <summary>Executes a page-selective or domain-selective synchronous IOTLB invalidation for a DMA mapping update.</summary>
         /// <param name="unitIndex">Owning IOMMU hardware unit index.</param>
         /// <param name="domainId">Non-zero hardware domain identifier.</param>
-        /// <param name="iova">4 KiB-aligned starting I/O virtual address.</param>
-        /// <param name="pageCount">Number of contiguous 4 KiB pages affected.</param>
+        /// <param name="iova">4 KB-aligned starting I/O virtual address.</param>
+        /// <param name="pageCount">Number of contiguous 4 KB pages affected.</param>
         /// <param name="wasPresent">True when removing or replacing an existing mapping, or false for a newly mapped range.</param>
         /// <returns>True once hardware confirmed completion or no flush was required.</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -176,8 +176,8 @@ namespace Basalt.Kernel.Arch
         /// <param name="rebootOnHalt">True to trigger a hardware reset on bare metal.</param>
         internal static void HaltOrPlatformExit(byte exitCode, bool rebootOnHalt) => ArchHalBackend.HaltOrPlatformExit(exitCode, rebootOnHalt);
 
-        /// <summary>Initializes a newly allocated 4 KiB per-thread extended floating-point/SIMD state buffer.</summary>
-        /// <param name="stateVirt">Higher-half virtual address of the zeroed 4 KiB state page.</param>
+        /// <summary>Initializes a newly allocated 4 KB per-thread extended floating-point/SIMD state buffer.</summary>
+        /// <param name="stateVirt">Higher-half virtual address of the zeroed 4 KB state page.</param>
         internal static void InitializeThreadExtendedState(byte* stateVirt) => ArchHalBackend.InitializeThreadExtendedState(stateVirt);
 
         /// <summary>Computes the ABI-aligned initial Ring-3 stack pointer from a page-aligned stack top.</summary>

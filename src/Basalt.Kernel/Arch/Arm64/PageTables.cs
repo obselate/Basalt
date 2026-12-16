@@ -3,7 +3,7 @@ using Basalt.Kernel.Platform;
 
 namespace Basalt.Kernel.Arch
 {
-    /// <summary>Manages 4-level ARM64 VMSAv8-64 4 KiB granule translation tables with dual TTBR0/TTBR1 isolation and W^X auditing.</summary>
+    /// <summary>Manages 4-level ARM64 VMSAv8-64 4 KB granule translation tables with dual TTBR0/TTBR1 isolation and W^X auditing.</summary>
     internal static unsafe class PageTables
     {
         /// <summary>Base virtual address of the kernel higher-half direct physical map (TTBR1_EL1 L0[256]).</summary>
@@ -12,10 +12,10 @@ namespace Basalt.Kernel.Arch
         /// <summary>Expected PE32+ COFF machine identifier for ARM64 executables (IMAGE_FILE_MACHINE_ARM64).</summary>
         internal const ushort ExpectedPeMachine = 0xAA64;
 
-        /// <summary>Exclusive end of the permanently unmapped Ring-3 null-dereference guard region (64 KiB).</summary>
+        /// <summary>Exclusive end of the permanently unmapped Ring-3 null-dereference guard region (64 KB).</summary>
         internal const ulong NullGuardEnd = 0x0000_0000_0001_0000UL;
 
-        /// <summary>Lowest valid Ring-3 virtual address immediately above the 64 KiB null guard.</summary>
+        /// <summary>Lowest valid Ring-3 virtual address immediately above the 64 KB null guard.</summary>
         internal const ulong UserVirtMin = 0x0000_0000_0001_0000UL;
 
         /// <summary>Exclusive upper bound of Ring-3 virtual space in TTBR0_EL1 L0[0..255].</summary>
@@ -60,13 +60,13 @@ namespace Basalt.Kernel.Arch
         /// <summary>MAIR_EL1 attribute table: Idx0=0xFF (Normal WB), Idx1=0x00 (Device-nGnRnE), Idx2=0x44 (Normal NC/WC).</summary>
         internal const ulong MairEl1Value = 0x0000_0000_0044_00FFUL;
 
-        /// <summary>Physical 4 KiB frame address mask inside a 64-bit VMSAv8-64 descriptor (bits [47:12]).</summary>
+        /// <summary>Physical 4 KB frame address mask inside a 64-bit VMSAv8-64 descriptor (bits [47:12]).</summary>
         internal const ulong AddrMask = 0x0000_FFFF_FFFF_F000UL;
 
-        /// <summary>Standard 4 KiB page size in bytes.</summary>
+        /// <summary>Standard 4 KB page size in bytes.</summary>
         internal const ulong Page4K = 0x1000UL;
 
-        /// <summary>Huge 2 MiB block size in bytes.</summary>
+        /// <summary>Huge 2 MB block size in bytes.</summary>
         internal const ulong Page2M = 0x20_0000UL;
 
         /// <summary>Indicates whether the higher-half VMSAv8-64 kernel tables are active.</summary>
@@ -75,14 +75,14 @@ namespace Basalt.Kernel.Arch
         /// <summary>Physical address of the root kernel L0 translation table loaded in TTBR1_EL1.</summary>
         internal static ulong Pml4Physical;
 
-        /// <summary>Exact count of 4 KiB frames allocated for the root kernel page-table hierarchy.</summary>
+        /// <summary>Exact count of 4 KB frames allocated for the root kernel page-table hierarchy.</summary>
         internal static ulong KernelTableFrameCount;
 
         /// <summary>Threshold of per-task user page-table frames above which empty tables are reclaimed on unmap.</summary>
         internal const uint UserTablePruneThreshold = 512u;
 
         /// <summary>Translates a page-table physical frame address to a writable entry array pointer.</summary>
-        /// <param name="phys">Physical address of the 4 KiB page-table frame.</param>
+        /// <param name="phys">Physical address of the 4 KB page-table frame.</param>
         /// <returns>Pointer to the 512 64-bit entries of the table.</returns>
         private static ulong* TableVirt(ulong phys)
         {
@@ -97,9 +97,9 @@ namespace Basalt.Kernel.Arch
             KernelTableFrameCount = 0;
         }
 
-        /// <summary>Allocates a zeroed 4 KiB page-table frame and tracks it when owned by the kernel hierarchy.</summary>
+        /// <summary>Allocates a zeroed 4 KB page-table frame and tracks it when owned by the kernel hierarchy.</summary>
         /// <param name="isKernelTable">True if the frame belongs to the root kernel translation hierarchy.</param>
-        /// <returns>Physical address of the newly zeroed 4 KiB frame.</returns>
+        /// <returns>Physical address of the newly zeroed 4 KB frame.</returns>
         internal static ulong AllocZeroTablePhys(bool isKernelTable)
         {
             ulong phys = PhysicalAllocator.AllocZeroFrame4K();
@@ -132,10 +132,10 @@ namespace Basalt.Kernel.Arch
             return childPhys;
         }
 
-        /// <summary>Maps a 2 MiB block descriptor at <paramref name="virt"/> to <paramref name="phys"/> with <paramref name="attrs"/>.</summary>
+        /// <summary>Maps a 2 MB block descriptor at <paramref name="virt"/> to <paramref name="phys"/> with <paramref name="attrs"/>.</summary>
         /// <param name="rootPhys">Physical address of the L0 root table.</param>
-        /// <param name="virt">2 MiB-aligned virtual address.</param>
-        /// <param name="phys">2 MiB-aligned physical address.</param>
+        /// <param name="virt">2 MB-aligned virtual address.</param>
+        /// <param name="phys">2 MB-aligned physical address.</param>
         /// <param name="attrs">VMSAv8-64 block attribute bits (without low type bits [1:0]).</param>
         internal static void Map2M(ulong rootPhys, ulong virt, ulong phys, ulong attrs)
         {
@@ -149,10 +149,10 @@ namespace Basalt.Kernel.Arch
             l2[l2Idx] = (phys & ~0x1F_FFFFUL) | (attrs & ~0x3UL) | DescValid;
         }
 
-        /// <summary>Splits an existing 2 MiB block mapping if present and installs a 4 KiB page descriptor at <paramref name="virt"/>.</summary>
+        /// <summary>Splits an existing 2 MB block mapping if present and installs a 4 KB page descriptor at <paramref name="virt"/>.</summary>
         /// <param name="rootPhys">Physical address of the L0 root table.</param>
-        /// <param name="virt">4 KiB-aligned virtual address.</param>
-        /// <param name="phys">4 KiB-aligned physical address.</param>
+        /// <param name="virt">4 KB-aligned virtual address.</param>
+        /// <param name="phys">4 KB-aligned physical address.</param>
         /// <param name="attrs">VMSAv8-64 page attribute bits (without low type bits [1:0]).</param>
         internal static void Split2MAndSet4K(ulong rootPhys, ulong virt, ulong phys, ulong attrs)
         {
@@ -193,8 +193,8 @@ namespace Basalt.Kernel.Arch
             targetL3[l3Idx] = (phys & AddrMask) | (attrs & ~0x3UL) | DescValid | DescTableOrPage;
         }
 
-        /// <summary>Maps a 4 KiB hardware MMIO page as Device-nGnRnE kernel RW+PXN+UXN inside the higher-half direct map.</summary>
-        /// <param name="physAddr">Physical address within the 4 KiB MMIO page.</param>
+        /// <summary>Maps a 4 KB hardware MMIO page as Device-nGnRnE kernel RW+PXN+UXN inside the higher-half direct map.</summary>
+        /// <param name="physAddr">Physical address within the 4 KB MMIO page.</param>
         internal static void MapKernelMmio4K(ulong physAddr)
         {
             ulong pagePhys = physAddr & ~0xFFFUL;
@@ -202,8 +202,8 @@ namespace Basalt.Kernel.Arch
             Split2MAndSet4K(Pml4Physical, HigherHalfBase + pagePhys, pagePhys, attrs);
         }
 
-        /// <summary>Maps a 2 MiB hardware MMIO region as Device-nGnRnE kernel RW+PXN+UXN inside the higher-half direct map.</summary>
-        /// <param name="physAddr2M">2 MiB-aligned physical base address.</param>
+        /// <summary>Maps a 2 MB hardware MMIO region as Device-nGnRnE kernel RW+PXN+UXN inside the higher-half direct map.</summary>
+        /// <param name="physAddr2M">2 MB-aligned physical base address.</param>
         internal static void MapKernelMmio2M(ulong physAddr2M)
         {
             ulong alignedPhys = physAddr2M & ~0x1F_FFFFUL;
@@ -211,8 +211,8 @@ namespace Basalt.Kernel.Arch
             Map2M(Pml4Physical, HigherHalfBase + alignedPhys, alignedPhys, attrs);
         }
 
-        /// <summary>Maps a 4 KiB hardware MMIO page into both identity (early boot) and higher-half maps as Device-nGnRnE.</summary>
-        /// <param name="physAddr">Physical address within the 4 KiB MMIO page.</param>
+        /// <summary>Maps a 4 KB hardware MMIO page into both identity (early boot) and higher-half maps as Device-nGnRnE.</summary>
+        /// <param name="physAddr">Physical address within the 4 KB MMIO page.</param>
         internal static void MapEarlyBootMmio4K(ulong physAddr)
         {
             ulong pagePhys = physAddr & ~0xFFFUL;
@@ -222,7 +222,7 @@ namespace Basalt.Kernel.Arch
         }
 
         /// <summary>Clears and reclaims all lower-half boot identity-map L0[0..255] entries after pivoting into higher half.</summary>
-        /// <returns>Number of 4 KiB page-table frames returned to <see cref="PhysicalAllocator"/>.</returns>
+        /// <returns>Number of 4 KB page-table frames returned to <see cref="PhysicalAllocator"/>.</returns>
         internal static ulong ReleaseLowerHalfIdentityMap()
         {
             ulong reclaimed = 0;
@@ -248,7 +248,7 @@ namespace Basalt.Kernel.Arch
         /// <param name="tablePhys">Physical address of the current table.</param>
         /// <param name="level">Hierarchy level (3 = L1, 2 = L2, 1 = L3).</param>
         /// <param name="isKernelTable">True to decrement <see cref="KernelTableFrameCount"/> for each freed frame.</param>
-        /// <returns>Total number of 4 KiB frames freed.</returns>
+        /// <returns>Total number of 4 KB frames freed.</returns>
         private static ulong FreeSubtreeRecursive(ulong tablePhys, int level, bool isKernelTable)
         {
             ulong freed = 0;
@@ -431,9 +431,9 @@ namespace Basalt.Kernel.Arch
             return violations;
         }
 
-        /// <summary>Counts all 4 KiB translation table frames owned by a task's L0[0..255] hierarchy including the root L0 frame.</summary>
+        /// <summary>Counts all 4 KB translation table frames owned by a task's L0[0..255] hierarchy including the root L0 frame.</summary>
         /// <param name="taskRootPhys">Physical address of the task L0 root table.</param>
-        /// <returns>Total count of 4 KiB frames in the task's user hierarchy.</returns>
+        /// <returns>Total count of 4 KB frames in the task's user hierarchy.</returns>
         internal static ulong CountUserTableFrames(ulong taskRootPhys)
         {
             if (taskRootPhys == 0)
@@ -453,7 +453,7 @@ namespace Basalt.Kernel.Arch
             return count;
         }
 
-        /// <summary>Recursively counts 4 KiB table frames in a subtree.</summary>
+        /// <summary>Recursively counts 4 KB table frames in a subtree.</summary>
         /// <param name="tablePhys">Physical address of the current table.</param>
         /// <param name="level">Hierarchy level (3 = L1, 2 = L2, 1 = L3).</param>
         /// <returns>Frame count.</returns>
@@ -482,10 +482,10 @@ namespace Basalt.Kernel.Arch
             return PhysicalAllocator.AllocZeroFrame4K();
         }
 
-        /// <summary>Maps one 4 KiB normal-memory user page into <paramref name="taskRootPhys"/> enforcing strict W^X and I-cache coherency.</summary>
+        /// <summary>Maps one 4 KB normal-memory user page into <paramref name="taskRootPhys"/> enforcing strict W^X and I-cache coherency.</summary>
         /// <param name="taskRootPhys">Physical address of the task L0 root table.</param>
-        /// <param name="userVirt">4 KiB-aligned Ring-3 virtual address.</param>
-        /// <param name="phys">4 KiB-aligned backing physical frame address.</param>
+        /// <param name="userVirt">4 KB-aligned Ring-3 virtual address.</param>
+        /// <param name="phys">4 KB-aligned backing physical frame address.</param>
         /// <param name="writable">True for RW+UXN+PXN mapping.</param>
         /// <param name="executable">True for RO+ExecEL0+PXN mapping (mutually exclusive with <paramref name="writable"/>).</param>
         /// <param name="flushLocalTlb">True to broadcast TLB invalidation for <paramref name="userVirt"/>.</param>
@@ -523,10 +523,10 @@ namespace Basalt.Kernel.Arch
             return ok;
         }
 
-        /// <summary>Maps one 4 KiB Device-nGnRnE MMIO page into <paramref name="taskRootPhys"/> (always PXN=1, UXN=1).</summary>
+        /// <summary>Maps one 4 KB Device-nGnRnE MMIO page into <paramref name="taskRootPhys"/> (always PXN=1, UXN=1).</summary>
         /// <param name="taskRootPhys">Physical address of the task L0 root table.</param>
-        /// <param name="userVirt">4 KiB-aligned Ring-3 virtual address.</param>
-        /// <param name="phys">4 KiB-aligned physical MMIO address.</param>
+        /// <param name="userVirt">4 KB-aligned Ring-3 virtual address.</param>
+        /// <param name="phys">4 KB-aligned physical MMIO address.</param>
         /// <param name="writable">True for user-writable MMIO, or false for read-only MMIO.</param>
         /// <param name="flushLocalTlb">True to invalidate TLB for <paramref name="userVirt"/>.</param>
         /// <param name="mutationEpoch">Optional per-task epoch counter incremented on mutation.</param>
@@ -549,10 +549,10 @@ namespace Basalt.Kernel.Arch
             return MapUserLeaf4K(taskRootPhys, userVirt, phys, attrs, flushLocalTlb, mutationEpoch, userTableFrameCount);
         }
 
-        /// <summary>Maps one 4 KiB Normal Non-Cacheable (Write-Combining) page into <paramref name="taskRootPhys"/> (always PXN=1, UXN=1).</summary>
+        /// <summary>Maps one 4 KB Normal Non-Cacheable (Write-Combining) page into <paramref name="taskRootPhys"/> (always PXN=1, UXN=1).</summary>
         /// <param name="taskRootPhys">Physical address of the task L0 root table.</param>
-        /// <param name="userVirt">4 KiB-aligned Ring-3 virtual address.</param>
-        /// <param name="phys">4 KiB-aligned physical framebuffer/BAR address.</param>
+        /// <param name="userVirt">4 KB-aligned Ring-3 virtual address.</param>
+        /// <param name="phys">4 KB-aligned physical framebuffer/BAR address.</param>
         /// <param name="writable">True for user-writable access, or false for read-only.</param>
         /// <param name="flushLocalTlb">True to invalidate TLB for <paramref name="userVirt"/>.</param>
         /// <param name="mutationEpoch">Optional per-task epoch counter incremented on mutation.</param>
@@ -575,10 +575,10 @@ namespace Basalt.Kernel.Arch
             return MapUserLeaf4K(taskRootPhys, userVirt, phys, attrs, flushLocalTlb, mutationEpoch, userTableFrameCount);
         }
 
-        /// <summary>Maps one 2 MiB Normal Non-Cacheable (Write-Combining) block into <paramref name="taskRootPhys"/> (always PXN=1, UXN=1).</summary>
+        /// <summary>Maps one 2 MB Normal Non-Cacheable (Write-Combining) block into <paramref name="taskRootPhys"/> (always PXN=1, UXN=1).</summary>
         /// <param name="taskRootPhys">Physical address of the task L0 root table.</param>
-        /// <param name="userVirt">2 MiB-aligned Ring-3 virtual address.</param>
-        /// <param name="phys">2 MiB-aligned physical BAR/framebuffer address.</param>
+        /// <param name="userVirt">2 MB-aligned Ring-3 virtual address.</param>
+        /// <param name="phys">2 MB-aligned physical BAR/framebuffer address.</param>
         /// <param name="writable">True for user-writable access, or false for read-only.</param>
         /// <param name="flushLocalTlb">True to invalidate TLB for <paramref name="userVirt"/>.</param>
         /// <param name="mutationEpoch">Optional per-task epoch counter incremented on mutation.</param>
@@ -635,10 +635,10 @@ namespace Basalt.Kernel.Arch
             return true;
         }
 
-        /// <summary>Core helper installing a 4 KiB L3 user leaf descriptor with exact VMSAv8-64 attributes.</summary>
+        /// <summary>Core helper installing a 4 KB L3 user leaf descriptor with exact VMSAv8-64 attributes.</summary>
         /// <param name="taskRootPhys">Physical address of the task L0 root table.</param>
-        /// <param name="userVirt">4 KiB-aligned Ring-3 virtual address.</param>
-        /// <param name="phys">4 KiB-aligned physical address.</param>
+        /// <param name="userVirt">4 KB-aligned Ring-3 virtual address.</param>
+        /// <param name="phys">4 KB-aligned physical address.</param>
         /// <param name="attrs">VMSAv8-64 L3 page attribute bits.</param>
         /// <param name="flushLocalTlb">True to invalidate TLB for <paramref name="userVirt"/>.</param>
         /// <param name="mutationEpoch">Optional per-task epoch counter incremented on mutation.</param>
@@ -688,7 +688,7 @@ namespace Basalt.Kernel.Arch
             return true;
         }
 
-        /// <summary>Ensures a user-half intermediate table entry exists, allocating a fresh 4 KiB frame on demand.</summary>
+        /// <summary>Ensures a user-half intermediate table entry exists, allocating a fresh 4 KB frame on demand.</summary>
         /// <param name="parentPhys">Physical address of the parent table.</param>
         /// <param name="idx">Zero-based slot index.</param>
         /// <param name="userTableFrameCount">Optional counter incremented when a new table frame is allocated.</param>
@@ -721,12 +721,12 @@ namespace Basalt.Kernel.Arch
             return true;
         }
 
-        /// <summary>Unmaps a 2 MiB user block entry at <paramref name="userVirt"/>.</summary>
+        /// <summary>Unmaps a 2 MB user block entry at <paramref name="userVirt"/>.</summary>
         /// <param name="taskRootPhys">Physical address of the task L0 root table.</param>
-        /// <param name="userVirt">2 MiB-aligned Ring-3 virtual address.</param>
+        /// <param name="userVirt">2 MB-aligned Ring-3 virtual address.</param>
         /// <param name="flushLocalTlb">True to invalidate TLB.</param>
         /// <param name="mutationEpoch">Optional per-task epoch counter incremented on mutation.</param>
-        /// <returns>True when a 2 MiB block entry was present and cleared.</returns>
+        /// <returns>True when a 2 MB block entry was present and cleared.</returns>
         internal static bool UnmapUser2M(ulong taskRootPhys, ulong userVirt, bool flushLocalTlb = true, ulong* mutationEpoch = null)
         {
             if (taskRootPhys == 0 || userVirt < UserVirtMin || userVirt >= UserVirtMax || (userVirt & (Page2M - 1UL)) != 0UL)
@@ -767,12 +767,12 @@ namespace Basalt.Kernel.Arch
             return true;
         }
 
-        /// <summary>Unmaps a 4 KiB user leaf entry at <paramref name="userVirt"/>.</summary>
+        /// <summary>Unmaps a 4 KB user leaf entry at <paramref name="userVirt"/>.</summary>
         /// <param name="taskRootPhys">Physical address of the task L0 root table.</param>
-        /// <param name="userVirt">4 KiB-aligned Ring-3 virtual address.</param>
+        /// <param name="userVirt">4 KB-aligned Ring-3 virtual address.</param>
         /// <param name="flushLocalTlb">True to invalidate TLB.</param>
         /// <param name="mutationEpoch">Optional per-task epoch counter incremented on mutation.</param>
-        /// <returns>True when a 4 KiB entry was present and cleared.</returns>
+        /// <returns>True when a 4 KB entry was present and cleared.</returns>
         internal static bool UnmapUser4K(ulong taskRootPhys, ulong userVirt, bool flushLocalTlb = true, ulong* mutationEpoch = null)
         {
             if (taskRootPhys == 0 || userVirt < UserVirtMin || userVirt >= UserVirtMax)
@@ -819,7 +819,7 @@ namespace Basalt.Kernel.Arch
             return true;
         }
 
-        /// <summary>Checks whether all 512 entries of a 4 KiB translation table are zero.</summary>
+        /// <summary>Checks whether all 512 entries of a 4 KB translation table are zero.</summary>
         /// <param name="tablePhys">Physical address of the table.</param>
         /// <returns>True when every entry is zero.</returns>
         private static bool IsTableEmpty(ulong tablePhys)
@@ -835,10 +835,10 @@ namespace Basalt.Kernel.Arch
             return true;
         }
 
-        /// <summary>Unlinks empty L3/L2/L1 tables across [<paramref name="startVirt"/>, <paramref name="startVirt"/> + <paramref name="pageCount"/> * 4 KiB) into <paramref name="outFreedFrames"/>.</summary>
+        /// <summary>Unlinks empty L3/L2/L1 tables across [<paramref name="startVirt"/>, <paramref name="startVirt"/> + <paramref name="pageCount"/> * 4 KB) into <paramref name="outFreedFrames"/>.</summary>
         /// <param name="taskRootPhys">Physical address of the task L0 root table.</param>
         /// <param name="startVirt">Starting Ring-3 virtual address.</param>
-        /// <param name="pageCount">Number of 4 KiB pages unmapped.</param>
+        /// <param name="pageCount">Number of 4 KB pages unmapped.</param>
         /// <param name="userTableFrameCount">Optional per-task table frame counter decremented per unlinked frame.</param>
         /// <param name="outFreedFrames">Caller buffer receiving unlinked table physical addresses.</param>
         /// <param name="maxFreedFrames">Maximum capacity of <paramref name="outFreedFrames"/>.</param>
@@ -917,10 +917,10 @@ namespace Basalt.Kernel.Arch
             return count;
         }
 
-        /// <summary>Looks up a mapped Ring-3 leaf descriptor (4 KiB page or 2 MiB block) for <paramref name="userVirt"/>.</summary>
+        /// <summary>Looks up a mapped Ring-3 leaf descriptor (4 KB page or 2 MB block) for <paramref name="userVirt"/>.</summary>
         /// <param name="taskRootPhys">Physical address of the task L0 root table.</param>
         /// <param name="userVirt">Ring-3 virtual address to translate.</param>
-        /// <param name="pteValue">Receives the resolved leaf descriptor (synthesized to page-aligned physical frame for 2 MiB blocks).</param>
+        /// <param name="pteValue">Receives the resolved leaf descriptor (synthesized to page-aligned physical frame for 2 MB blocks).</param>
         /// <returns>True when a valid EL0 leaf mapping exists.</returns>
         internal static bool TryLookupUserPte(ulong taskRootPhys, ulong userVirt, out ulong pteValue)
         {
@@ -1013,7 +1013,7 @@ namespace Basalt.Kernel.Arch
 
         /// <summary>Frees a trampoline-only task L0 hierarchy in O(1).</summary>
         /// <param name="taskRootPhys">Physical address of the task L0 root table.</param>
-        /// <param name="trampVirt">4 KiB-aligned virtual address of the sole trampoline mapping.</param>
+        /// <param name="trampVirt">4 KB-aligned virtual address of the sole trampoline mapping.</param>
         internal static void DestroyTrampolineOnlyPml4(ulong taskRootPhys, ulong trampVirt)
         {
             if (taskRootPhys == 0 || taskRootPhys == Pml4Physical)

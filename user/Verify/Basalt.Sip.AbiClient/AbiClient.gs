@@ -20,7 +20,7 @@ public shared class AbiClientProgram {
     /// Virtual base address for Call 13 BAR0 MMIO mapping verification.
     public const Bar0Base uint64 = 0x0000008002200000UL
 
-    /// Non-identity 20 GiB IOVA used for Call 12 DMA bind and selective DmaNone unbind verification.
+    /// Non-identity 20 GB IOVA used for Call 12 DMA bind and selective DmaNone unbind verification.
     public const TestIova uint64 = 0x0000000500000000UL
 
     /// Returns the Ring-3 executable address of AbiClientPicoTrapStub for Call 11 registration.

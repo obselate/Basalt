@@ -242,9 +242,9 @@ namespace Basalt.Kernel.Tasks
             {
                 return;
             }
-            ulong ramMiB = (PhysicalAllocator.TotalFrameCount + 255UL) >> 8;
+            ulong ramMB = (PhysicalAllocator.TotalFrameCount + 255UL) >> 8;
             int tasks = 64;
-            while (tasks < 4096 && (ulong)(tasks * 2) <= ramMiB)
+            while (tasks < 4096 && (ulong)(tasks * 2) <= ramMB)
             {
                 tasks *= 2;
             }

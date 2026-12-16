@@ -4,16 +4,16 @@ import Basalt.Sip.Common
 
 /// Executes the Basalt Console `install` noun (`status`, `inspect`, `run`, `update`, `rollback`) with Ring-3 Authenticode verification and non-destructive GPT/FAT32 provisioning.
 public shared class InstallCommandHandler {
-    /// Virtual base address for the transient 4 KiB admin block session ring VMO.
+    /// Virtual base address for the transient 4 KB admin block session ring VMO.
     private const AdminBlkRingBase uint64 = 0x0000008012000000UL
 
-    /// Virtual base address for mapping one staged boot PE32+ image during Authenticode verification and ESP installation (up to 4 MiB).
+    /// Virtual base address for mapping one staged boot PE32+ image during Authenticode verification and ESP installation (up to 4 MB).
     private const BootImageMapBase uint64 = 0x0000008012400000UL
 
-    /// Virtual base address for the transient 2 MiB file copy buffer used by `install update` and `install rollback`.
+    /// Virtual base address for the transient 2 MB file copy buffer used by `install update` and `install rollback`.
     private const CopyStagingBase uint64 = 0x0000008012900000UL
 
-    /// Maximum supported single PE32+ boot image byte size for Ring-3 verification and A/B copy (2 MiB).
+    /// Maximum supported single PE32+ boot image byte size for Ring-3 verification and A/B copy (2 MB).
     private const MaxBootImageBytes uint64 = 2097152UL
 
     /// Magic word identifying an 80-byte pre-ExitBootServices NVRAM.REQ payload ("BASALTNV").
@@ -811,12 +811,12 @@ public shared class InstallCommandHandler {
         return outVmo != 0UL && outBytes > 0UL
     }
 
-    /// Opens an admin provisioning block session over DirOpConnectAdminBlock, registers a 512 KiB DMA staging VMO, and queries disk layout.
+    /// Opens an admin provisioning block session over DirOpConnectAdminBlock, registers a 512 KB DMA staging VMO, and queries disk layout.
     /// @param exec Owning CommandExecutor.
     /// @param serviceTag Target block service tag (BLK.NVME, BLK.AHCI, or BLK.USB).
     /// @param outBlkEp Receives client block channel endpoint handle.
-    /// @param outBlkRingVmo Receives client-owned 4 KiB block session ring VMO handle.
-    /// @param outDmaVmo Receives client-owned 512 KiB DMA staging VMO handle mapped at <see cref="Fat32EspProvisioner.DmaStagingBase"/>.
+    /// @param outBlkRingVmo Receives client-owned 4 KB block session ring VMO handle.
+    /// @param outDmaVmo Receives client-owned 512 KB DMA staging VMO handle mapped at <see cref="Fat32EspProvisioner.DmaStagingBase"/>.
     /// @param outBufSlot Receives registered DMA buffer slot index.
     /// @param outTotalSectors Receives total physical 512-byte disk sectors.
     /// @param outForeignCount Receives driver-reported pre-existing foreign partition count.
@@ -1010,10 +1010,10 @@ public shared class InstallCommandHandler {
         return true
     }
 
-    /// Unregisters the 512 KiB DMA staging buffer and closes all handles associated with an admin block session.
+    /// Unregisters the 512 KB DMA staging buffer and closes all handles associated with an admin block session.
     /// @param blkEp Admin block channel endpoint handle.
-    /// @param blkRingVmo Client-owned 4 KiB block session ring VMO handle.
-    /// @param dmaVmo Client-owned 512 KiB DMA staging VMO handle.
+    /// @param blkRingVmo Client-owned 4 KB block session ring VMO handle.
+    /// @param dmaVmo Client-owned 512 KB DMA staging VMO handle.
     /// @param bufSlot Registered DMA buffer slot index.
     private func CloseAdminBlockSession(blkEp uint64, blkRingVmo uint64, dmaVmo uint64, bufSlot uint64) void {
         if blkEp != 0UL {

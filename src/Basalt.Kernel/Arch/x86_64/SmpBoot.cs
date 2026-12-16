@@ -34,7 +34,7 @@ namespace Basalt.Kernel.Arch.X86_64
             }
             if ((PageTables.Pml4Physical >> 32) != 0)
             {
-                SerialCom1.WriteLine("[FAIL] Kernel PML4 physical address exceeds 4 GiB AP bootstrap range");
+                SerialCom1.WriteLine("[FAIL] Kernel PML4 physical address exceeds 4 GB AP bootstrap range");
                 return false;
             }
 
@@ -116,11 +116,11 @@ namespace Basalt.Kernel.Arch.X86_64
             return true;
         }
 
-        /// <summary>Selects a 4 KiB-aligned low-memory page in [0x8000, 0x9F000) for the real-mode AP startup trampoline (preferring Conventional Memory, falling back to reclaimable UEFI Loader/BootServices types).</summary>
+        /// <summary>Selects a 4 KB-aligned low-memory page in [0x8000, 0x9F000) for the real-mode AP startup trampoline (preferring Conventional Memory, falling back to reclaimable UEFI Loader/BootServices types).</summary>
         /// <param name="memMapBuffer">Captured UEFI memory map bytes.</param>
         /// <param name="memMapSize">Valid byte length of the memory map.</param>
         /// <param name="descriptorSize">Stride of each descriptor in bytes.</param>
-        /// <returns>4 KiB-aligned low physical address below 1 MiB, or 0 if no usable page is available.</returns>
+        /// <returns>4 KB-aligned low physical address below 1 MB, or 0 if no usable page is available.</returns>
         internal static ulong SelectTrampolinePage(byte* memMapBuffer, nuint memMapSize, nuint descriptorSize)
         {
             if (memMapBuffer != null && descriptorSize >= (nuint)sizeof(EfiMemoryDescriptor))

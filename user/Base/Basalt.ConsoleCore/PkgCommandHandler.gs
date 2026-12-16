@@ -4,16 +4,16 @@ import Basalt.Sip.Common
 
 /// Executes the Basalt Console `pkg` noun (`list`, `info`, `install`, `upgrade`, `remove`, `verify`, `pack`, `keys`) against Supervisor's signed `.bpkg` service host.
 public shared class PkgCommandHandler {
-    /// Ephemeral 4 KiB NET.IP session ring virtual base for `pkg install|upgrade https://...`.
+    /// Ephemeral 4 KB NET.IP session ring virtual base for `pkg install|upgrade https://...`.
     private const PkgNetRingVaddr uint64 = 0x0000008010700000UL
 
-    /// Temporary 4 KiB scratch window for reading `DirOpPkgList` and `DirOpPkgInfo` output VMOs.
+    /// Temporary 4 KB scratch window for reading `DirOpPkgList` and `DirOpPkgInfo` output VMOs.
     private const PkgScratchVaddr uint64 = 0x0000008010800000UL
 
-    /// Temporary 2 MiB window for mapping `.bpkg` archives during `pkg verify`.
+    /// Temporary 2 MB window for mapping `.bpkg` archives during `pkg verify`.
     private const PkgVerifyMapBase uint64 = 0x0000008011000000UL
 
-    /// Maximum HTTPS `.bpkg` download buffer size in the interactive console (2 MiB).
+    /// Maximum HTTPS `.bpkg` download buffer size in the interactive console (2 MB).
     private const MaxHttpsBpkgBytes uint64 = 2097152UL
 
     /// Reusable parsed manifest container for `pkg verify`.
@@ -863,7 +863,7 @@ public shared class PkgCommandHandler {
         return true
     }
 
-    /// Closes an ephemeral NET.IP session endpoint and unmaps its 4 KiB ring VMO.
+    /// Closes an ephemeral NET.IP session endpoint and unmaps its 4 KB ring VMO.
     /// @param netEp NET.IP client endpoint handle.
     /// @param netRingVmo NET.IP client ring VMO handle.
     private func CloseNetSession(netEp uint64, netRingVmo uint64) void {

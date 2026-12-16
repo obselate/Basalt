@@ -463,7 +463,7 @@ namespace Basalt.ImageBuilder
             return true;
         }
 
-        /// <summary>Creates a fresh 256 MiB FAT32 ESP image containing BOOTX64.EFI, BOOT.CFG, all G# SIPs, and guest test binaries.</summary>
+        /// <summary>Creates a fresh 256 MB FAT32 ESP image containing BOOTX64.EFI, BOOT.CFG, all G# SIPs, and guest test binaries.</summary>
         /// <param name="bootEfi">Compiled BOOTX64.EFI file path.</param>
         /// <param name="supervisorExe">Compiled SUPERVISOR.EXE Ring-3 G# SIP path.</param>
         /// <param name="ringBenchExe">Compiled RINGBENCH.EXE Ring-3 G# SIP path.</param>

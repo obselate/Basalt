@@ -38,7 +38,7 @@ namespace Basalt.Kernel.Io
         /// <summary>Packed 32-bit PCI Class/Subclass/ProgIf/Revision register.</summary>
         internal uint ClassRev;
 
-        /// <summary>4 KiB physical ECAM base address of this PCIe function, or 0 for synthetic devices.</summary>
+        /// <summary>4 KB physical ECAM base address of this PCIe function, or 0 for synthetic devices.</summary>
         internal ulong EcamPhys;
 
         /// <summary>Zero-based owning IOMMU DRHD or IVHD hardware unit index.</summary>
@@ -122,13 +122,13 @@ namespace Basalt.Kernel.Io
         /// <summary>Count of non-root SLPT intermediate and leaf table frames currently allocated for this device.</summary>
         internal uint SlptFrameCount;
 
-        /// <summary>4 KiB-aligned physical address of the device SLPT root table, or 0 when zero VMOs are bound.</summary>
+        /// <summary>4 KB-aligned physical address of the device SLPT root table, or 0 when zero VMOs are bound.</summary>
         internal ulong SlptRootPhys;
 
-        /// <summary>Permanent 4 KiB-aligned SLPT root preserving 1-to-1 RMRR translations when zero user VMOs are bound, or 0.</summary>
+        /// <summary>Permanent 4 KB-aligned SLPT root preserving 1-to-1 RMRR translations when zero user VMOs are bound, or 0.</summary>
         internal ulong RmrrSlptRootPhys;
 
-        /// <summary>Lazily allocated permanent 4 KiB physical frame hosting this endpoint's AMD-Vi per-device Interrupt Remapping Table, or 0.</summary>
+        /// <summary>Lazily allocated permanent 4 KB physical frame hosting this endpoint's AMD-Vi per-device Interrupt Remapping Table, or 0.</summary>
         internal ulong AmdIntTabPhys;
 
         /// <summary>Physical base addresses of PCI Memory BARs 0..5.</summary>
@@ -160,7 +160,7 @@ namespace Basalt.Kernel.Io
         /// <summary>One-based task identifier that created this binding.</summary>
         internal uint TaskId;
 
-        /// <summary>Number of contiguous 4 KiB VMO backing pages mapped at <see cref="IovaBase"/>.</summary>
+        /// <summary>Number of contiguous 4 KB VMO backing pages mapped at <see cref="IovaBase"/>.</summary>
         internal uint PageCount;
 
         /// <summary>Hardware DMA read/write permission mask.</summary>
@@ -178,7 +178,7 @@ namespace Basalt.Kernel.Io
         /// <summary>Explicit alignment padding.</summary>
         internal uint Pad2;
 
-        /// <summary>4 KiB-aligned I/O virtual base address mapped in the device SLPT.</summary>
+        /// <summary>4 KB-aligned I/O virtual base address mapped in the device SLPT.</summary>
         internal ulong IovaBase;
     }
 

@@ -10,13 +10,13 @@ public shared class PicoProcessLauncher {
     /// Virtual mapping base for temporarily populating shared and private PICOHOST.EXE section VMOs.
     private const SecScratchBase uint64 = 0x0000008007800000UL
 
-    /// Virtual mapping base for the temporary 4 KiB scratch VMO used when initializing pre-brokered client session rings.
+    /// Virtual mapping base for the temporary 4 KB scratch VMO used when initializing pre-brokered client session rings.
     private const BrokerRingScratch uint64 = 0x0000008008020000UL
 
-    /// Virtual mapping base for the 4 KiB shell-side UI.COMP query session ring.
+    /// Virtual mapping base for the 4 KB shell-side UI.COMP query session ring.
     private const CompQueryRingBase uint64 = 0x0000008008030000UL
 
-    /// Virtual mapping base for the 4 KiB scratch VMO used to stage small guest config files.
+    /// Virtual mapping base for the 4 KB scratch VMO used to stage small guest config files.
     private const SmallScratchBase uint64 = 0x0000008008050000UL
 
     /// Maximum PE32+ sections tracked for PICOHOST.EXE shared immutable and per-sandbox writable mappings.
@@ -398,7 +398,7 @@ public shared class PicoProcessLauncher {
         }
     }
 
-    /// Populates a 4 KiB launcher control VMO with guest personality, window geometry, and magic signature.
+    /// Populates a 4 KB launcher control VMO with guest personality, window geometry, and magic signature.
     /// @param ctrlBase Mapped writable virtual base address of the control VMO.
     /// @param guestKind Guest personality selector (1=Linux ELF64, 2=Win64 PE32+).
     /// @param tscHz Platform calibrated TSC frequency in Hz.
@@ -438,7 +438,7 @@ public shared class PicoProcessLauncher {
     /// Creates one Pico-process sandbox mapping the shared RX/RO PICOHOST.EXE VMOs plus private RW .data VMOs and pre-brokers FS.ROOT, GPU.VK, and UI.COMP sessions with zero SUP.DIR access.
     /// @param ctx Active shell execution context.
     /// @param launchTag Correlation tag bound to the child task.
-    /// @param ctrlVmo Launcher-owned 4 KiB control VMO handle.
+    /// @param ctrlVmo Launcher-owned 4 KB control VMO handle.
     /// @param guestFsRoVmo Zero-copy read-only guest binary VMO from BasaltFS v2 (consumed on success).
     /// @param privVmos Output array receiving created private writable section VMOs.
     /// @param outTask Receives the child Task capability handle.
@@ -623,7 +623,7 @@ public shared class PicoProcessLauncher {
         return true
     }
 
-    /// Brokers a service connection via SUP.DIR and unmaps the initialized 4 KiB client ring from SHELL before transfer into a Pico-process.
+    /// Brokers a service connection via SUP.DIR and unmaps the initialized 4 KB client ring from SHELL before transfer into a Pico-process.
     /// @param ctx Active shell execution context.
     /// @param serviceTag Target service tag (FS.ROOT, GPU.VK, or UI.COMP).
     /// @param outClientEp Receives the client channel endpoint handle ready for linear transfer.

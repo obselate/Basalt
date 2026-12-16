@@ -4,10 +4,10 @@ import Basalt.Sip.Common
 
 /// Zero-allocation Ring-3 telemetry formatter, kernel audit snapshot client, and halt controller for kernel verification checks.
 public shared class KernelTelemetryClient {
-    /// Byte offset of the 1024-byte ASCII serial staging buffer inside the 4 KiB root control VMO.
+    /// Byte offset of the 1024-byte ASCII serial staging buffer inside the 4 KB root control VMO.
     private const SerialBufOffset uint64 = 0x400UL
 
-    /// Byte offset of the 32-byte base-10 digit scratch buffer inside the 4 KiB root control VMO.
+    /// Byte offset of the 32-byte base-10 digit scratch buffer inside the 4 KB root control VMO.
     private const ScratchDigitsOffset uint64 = 0x800UL
 
     /// Maximum ASCII bytes written per Ring-0 serial command flush.
@@ -16,7 +16,7 @@ public shared class KernelTelemetryClient {
     /// Root task kernel service endpoint handle paired with the Ring-0 BSP service loop.
     private var _serviceEp uint64 = 0UL
 
-    /// Virtual base address of the 4 KiB root control and telemetry VMO.
+    /// Virtual base address of the 4 KB root control and telemetry VMO.
     private var _resultVaddr uint64 = 0UL
 
     /// Current byte cursor inside the serial staging buffer.
@@ -39,7 +39,7 @@ public shared class KernelTelemetryClient {
 
     /// Initializes the telemetry client with the root kernel service endpoint and control VMO virtual base.
     /// @param serviceEp Root task kernel service channel endpoint handle.
-    /// @param resultVaddr Mapped 4 KiB root control VMO virtual base address.
+    /// @param resultVaddr Mapped 4 KB root control VMO virtual base address.
     public func Init(serviceEp uint64, resultVaddr uint64) void {
         _serviceEp = serviceEp
         _resultVaddr = resultVaddr

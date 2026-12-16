@@ -4,10 +4,10 @@ import Basalt.Sip.Common
 
 /// Ring-3 qualification suite verifying live PE32+ Authenticode verification, 1-bit tamper rejection, unprivileged block-provisioning denial, and foreign-partition write lockout.
 public shared class InstallerSecurityRunner {
-    /// Virtual mapping base for verifying staged kernel and supervisor PE32+ images (up to 4 MiB).
+    /// Virtual mapping base for verifying staged kernel and supervisor PE32+ images (up to 4 MB).
     private const ImgVerifyBase uint64 = 0x0000008013000000UL
 
-    /// Virtual mapping base for the temporary writable tamper-test copy of SUPERVISOR.EXE (up to 4 MiB).
+    /// Virtual mapping base for the temporary writable tamper-test copy of SUPERVISOR.EXE (up to 4 MB).
     private const TamperCopyBase uint64 = 0x0000008013800000UL
 
     /// Virtual mapping base for the temporary unprivileged BLK.NVME session ring.

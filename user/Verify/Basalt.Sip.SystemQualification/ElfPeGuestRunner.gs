@@ -4,22 +4,22 @@ import Basalt.Sip.Common
 
 /// Runs concurrent multi-threaded Linux ELF64 and Windows PE32+ Vulkan guest apps in shared PICOHOST.EXE sandboxes and checks rogue Pico-process fault containment.
 public shared class ElfPeGuestRunner {
-    /// Virtual mapping base for the Linux ELF64 sandbox 4 KiB launcher control VMO.
+    /// Virtual mapping base for the Linux ELF64 sandbox 4 KB launcher control VMO.
     private const ElfCtrlBase uint64 = 0x0000008008000000UL
 
-    /// Virtual mapping base for the Windows PE32+ sandbox 4 KiB launcher control VMO.
+    /// Virtual mapping base for the Windows PE32+ sandbox 4 KB launcher control VMO.
     private const PeCtrlBase uint64 = 0x0000008008010000UL
 
-    /// Virtual mapping base for the sacrificial rogue Pico-process 4 KiB fault ring.
+    /// Virtual mapping base for the sacrificial rogue Pico-process 4 KB fault ring.
     private const RogueFaultRingBase uint64 = 0x0000008008040000UL
 
-    /// Virtual mapping base for the 4 KiB scratch VMO used to stage rogue ud2 code.
+    /// Virtual mapping base for the 4 KB scratch VMO used to stage rogue ud2 code.
     private const RogueCodeScratchBase uint64 = 0x0000008008050000UL
 
     /// Virtual mapping base for read-only UEFI GOP write-combining verification mapping.
     private const GopVerifyBase uint64 = 0x0000008008400000UL
 
-    /// Maximum UEFI GOP bytes mapped read-only for scanline verification (16 MiB for HiDPI pitches).
+    /// Maximum UEFI GOP bytes mapped read-only for scanline verification (16 MB for HiDPI pitches).
     private const MaxGopVerifyBytes uint64 = 16777216UL
 
     /// Inline 8-byte ASCII name for directory "bin".

@@ -246,8 +246,8 @@ public shared class SipAbi {
     @SuppressGCTransition
     public func HeapGetLiveBytes() uint64;
 
-    /// Returns the number of 256 KiB VMO segments mapped by the per-SIP local heap.
-    /// @returns Mapped 256 KiB heap segment count.
+    /// Returns the number of 256 KB VMO segments mapped by the per-SIP local heap.
+    /// @returns Mapped 256 KB heap segment count.
     @DllImport("sip_abi", EntryPoint: "SipHeapGetSegmentCount")
     @SuppressGCTransition
     public func HeapGetSegmentCount() uint64;
@@ -269,7 +269,7 @@ public shared class SipAbi {
     public func ReadTsc() uint64;
 
     /// Allocates a zero-filled Virtual Memory Object (Call 0).
-    /// @param byteLength Requested size in bytes rounded up to 4 KiB pages.
+    /// @param byteLength Requested size in bytes rounded up to 4 KB pages.
     /// @param vmoHandle Receives the created 64-bit capability handle.
     /// @returns Signed KernelStatus code.
     public func VmoCreate(byteLength uint64, out vmoHandle uint64) int64 {
@@ -280,7 +280,7 @@ public shared class SipAbi {
     /// Maps a Virtual Memory Object slice into a task address space (Call 1).
     /// @param taskHandle Target task handle, or 0 for the calling task.
     /// @param vmoHandle Capability handle to the VMO.
-    /// @param vaddrHint Target 4 KiB-aligned Ring-3 virtual address.
+    /// @param vaddrHint Target 4 KB-aligned Ring-3 virtual address.
     /// @param offset Page-aligned byte offset into the VMO.
     /// @param length Page-aligned byte length to map.
     /// @param prot Page protection mask enforcing W^X.
@@ -320,9 +320,9 @@ public shared class SipAbi {
     /// Selectively unmaps an exact or subrange virtual mapping of a VMO (Call 1 with MapProt.None).
     /// @param taskHandle Target task handle, or 0 for the calling task.
     /// @param vmoHandle Capability handle to the VMO.
-    /// @param vaddr 4 KiB-aligned Ring-3 virtual start address.
-    /// @param offset 4 KiB-aligned VMO byte offset.
-    /// @param length 4 KiB-aligned byte length to unmap.
+    /// @param vaddr 4 KB-aligned Ring-3 virtual start address.
+    /// @param offset 4 KB-aligned VMO byte offset.
+    /// @param length 4 KB-aligned byte length to unmap.
     /// @returns Signed KernelStatus code.
     public func VmoUnmap(taskHandle uint64, vmoHandle uint64, vaddr uint64, offset uint64, length uint64) int64 {
         var ignored uint64 = 0UL
@@ -332,9 +332,9 @@ public shared class SipAbi {
     /// Updates W^X page protections in-place on an existing matching VMO mapping (Call 1 with MapProt.Replace).
     /// @param taskHandle Target task handle, or 0 for the calling task.
     /// @param vmoHandle Capability handle to the VMO.
-    /// @param vaddr 4 KiB-aligned Ring-3 virtual start address.
-    /// @param offset 4 KiB-aligned VMO byte offset.
-    /// @param length 4 KiB-aligned byte length to reprotect.
+    /// @param vaddr 4 KB-aligned Ring-3 virtual start address.
+    /// @param offset 4 KB-aligned VMO byte offset.
+    /// @param length 4 KB-aligned byte length to reprotect.
     /// @param prot Target W^X protection mask (ProtRead, ProtReadWrite, or ProtReadExec).
     /// @returns Signed KernelStatus code.
     public func VmoProtect(
@@ -446,7 +446,7 @@ public shared class SipAbi {
     /// Spawns a preemptive Ring-3 thread in a target task (Call 7).
     /// @param taskHandle Target task capability handle, or 0 for the calling task.
     /// @param entryRip User-executable entry instruction pointer.
-    /// @param stackRsp Optional explicit stack pointer, or 0 for a kernel guard-paged 16 KiB stack.
+    /// @param stackRsp Optional explicit stack pointer, or 0 for a kernel guard-paged 16 KB stack.
     /// @param arg0 Initial RDI argument delivered to the spawned thread.
     /// @param threadHandle Receives the created thread capability handle.
     /// @returns Signed KernelStatus code.
@@ -506,7 +506,7 @@ public shared class SipAbi {
     /// Maps a VMO into a PCIe device's hardware IOMMU Second-Level Page Table at <paramref name="iova"/> (Call 12).
     /// @param deviceCapHandle Exclusive DeviceCap capability handle with Map rights.
     /// @param vmoHandle VMO capability handle with Map and matching Read/Write rights.
-    /// @param iova 4 KiB-aligned non-zero target I/O virtual address.
+    /// @param iova 4 KB-aligned non-zero target I/O virtual address.
     /// @param dmaRights Hardware DMA read/write permission mask.
     /// @returns Signed KernelStatus code.
     public func IommuBindVmo(deviceCapHandle uint64, vmoHandle uint64, iova uint64, dmaRights uint64) int64 {
@@ -518,7 +518,7 @@ public shared class SipAbi {
     /// Selectively unbinds one active VMO-to-IOVA DMA mapping while preserving other device bindings (Call 12 with DmaNone).
     /// @param deviceCapHandle Exclusive DeviceCap capability handle with Map rights.
     /// @param vmoHandle VMO capability handle bound at <paramref name="iova"/>.
-    /// @param iova 4 KiB-aligned I/O virtual base address to unbind.
+    /// @param iova 4 KB-aligned I/O virtual base address to unbind.
     /// @returns Signed KernelStatus code.
     public func IommuUnbindVmo(deviceCapHandle uint64, vmoHandle uint64, iova uint64) int64 ->
     IommuBindVmo(deviceCapHandle, vmoHandle, iova, DmaNone)
@@ -526,7 +526,7 @@ public shared class SipAbi {
     /// Maps non-MSI-X pages of PCIe <paramref name="barIndex"/> into the calling task as uncacheable RW+NX (Call 13).
     /// @param deviceCapHandle Exclusive DeviceCap capability handle with Map rights.
     /// @param barIndex PCI BAR index (0 to 5).
-    /// @param targetVaddr 4 KiB-aligned Ring-3 virtual destination base address.
+    /// @param targetVaddr 4 KB-aligned Ring-3 virtual destination base address.
     /// @param mappedVaddr Receives the mapped Ring-3 virtual base address.
     /// @returns Signed KernelStatus code.
     public func MmioMapBar(deviceCapHandle uint64, barIndex uint64, targetVaddr uint64, out mappedVaddr uint64) int64 {

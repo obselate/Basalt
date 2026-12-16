@@ -18,31 +18,31 @@ namespace Basalt.Kernel.Audit
         /// <summary>True only when every conservation, uniqueness, W^X, supervisor boundary, and handle integrity invariant passed.</summary>
         internal bool Passed;
 
-        /// <summary>Total usable 4 KiB frames registered in <see cref="PhysicalAllocator"/>.</summary>
+        /// <summary>Total usable 4 KB frames registered in <see cref="PhysicalAllocator"/>.</summary>
         internal ulong TotalFrames;
 
         /// <summary>Free frame count reported by <see cref="PhysicalAllocator.FreeFrameCount"/>.</summary>
         internal ulong FreeReported;
 
-        /// <summary>Exact free frame count recomputed by popcounting the 512 KiB bitmap.</summary>
+        /// <summary>Exact free frame count recomputed by popcounting the 512 KB bitmap.</summary>
         internal ulong FreeBitmapPopcount;
 
-        /// <summary>4 KiB frames allocated to the root kernel page-table hierarchy.</summary>
+        /// <summary>4 KB frames allocated to the root kernel page-table hierarchy.</summary>
         internal ulong KernelTableFrames;
 
-        /// <summary>4 KiB frames allocated to boot and per-CPU kernel stacks.</summary>
+        /// <summary>4 KB frames allocated to boot and per-CPU kernel stacks.</summary>
         internal ulong CpuFrames;
 
-        /// <summary>4 KiB frames owned by active tasks (user page tables, trampoline, and optional raw payload frame).</summary>
+        /// <summary>4 KB frames owned by active tasks (user page tables, trampoline, and optional raw payload frame).</summary>
         internal ulong TaskFrames;
 
-        /// <summary>4 KiB frames owned by active threads (4 KiB XSAVE state buffers).</summary>
+        /// <summary>4 KB frames owned by active threads (4 KB XSAVE state buffers).</summary>
         internal ulong ThreadFrames;
 
-        /// <summary>4 KiB frames owned by active VMOs (frame lists plus backing data and thread stack pages).</summary>
+        /// <summary>4 KB frames owned by active VMOs (frame lists plus backing data and thread stack pages).</summary>
         internal ulong VmoFrames;
 
-        /// <summary>4 KiB frames owned by IOMMU hardware tables (Root, Context, IRTA, QI) and active device SLPT hierarchies.</summary>
+        /// <summary>4 KB frames owned by IOMMU hardware tables (Root, Context, IRTA, QI) and active device SLPT hierarchies.</summary>
         internal ulong IommuFrames;
 
         /// <summary>Count of writable-and-executable leaf mappings detected across kernel and task PML4 trees.</summary>
@@ -113,8 +113,8 @@ namespace Basalt.Kernel.Audit
             }
         }
 
-        /// <summary>Records <paramref name="phys"/> as an owned 4 KiB physical frame and flags any overlap with the free bitmap or prior owners.</summary>
-        /// <param name="phys">4 KiB-aligned physical address to claim.</param>
+        /// <summary>Records <paramref name="phys"/> as an owned 4 KB physical frame and flags any overlap with the free bitmap or prior owners.</summary>
+        /// <param name="phys">4 KB-aligned physical address to claim.</param>
         /// <param name="seenWords">Pointer to <see cref="PhysicalAllocator.SeenBitmapPhys"/> words.</param>
         /// <param name="freeWords">Pointer to <see cref="PhysicalAllocator.FreeBitmapPhys"/> words.</param>
         /// <param name="usedWords">Number of bitmap words cleared for this audit pass.</param>
@@ -152,7 +152,7 @@ namespace Basalt.Kernel.Audit
             seenWords[wordIdx] |= bit;
         }
 
-        /// <summary>Recursively walks a page-table tree, marking every owned 4 KiB page-table frame unique and returning the table frame count.</summary>
+        /// <summary>Recursively walks a page-table tree, marking every owned 4 KB page-table frame unique and returning the table frame count.</summary>
         /// <param name="tablePhys">Physical address of the current table.</param>
         /// <param name="level">Hierarchy level (4 for PML4, 3 for PDPT, 2 for PD, 1 for PT).</param>
         /// <param name="userHalfOnly">True when walking a task PML4 to visit only PML4[0..255].</param>
@@ -160,7 +160,7 @@ namespace Basalt.Kernel.Audit
         /// <param name="freeWords">Pointer to <see cref="PhysicalAllocator.FreeBitmapPhys"/> words.</param>
         /// <param name="usedWords">Number of bitmap words active in this pass.</param>
         /// <param name="violations">Violation counter incremented on duplicate or free-bit collision.</param>
-        /// <returns>Exact number of 4 KiB page-table frames visited.</returns>
+        /// <returns>Exact number of 4 KB page-table frames visited.</returns>
         private static ulong WalkTableUniqueFrames(
             ulong tablePhys,
             int level,

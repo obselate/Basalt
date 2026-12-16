@@ -4,13 +4,13 @@ import Basalt.Sip.Common
 
 /// Runs concurrent C and Rust windowed desktop applications across shared PICOHOST.EXE sandboxes and verifies cold NVMe persistence.
 public shared class WindowedAppRunner {
-    /// Virtual mapping base for the Rust std sandbox 4 KiB launcher control VMO.
+    /// Virtual mapping base for the Rust std sandbox 4 KB launcher control VMO.
     private const RustCtrlBase uint64 = 0x0000008008100000UL
 
-    /// Virtual mapping base for the Linux C sandbox 4 KiB launcher control VMO.
+    /// Virtual mapping base for the Linux C sandbox 4 KB launcher control VMO.
     private const CElfCtrlBase uint64 = 0x0000008008110000UL
 
-    /// Virtual mapping base for the Win64 C + DLL sandbox 4 KiB launcher control VMO.
+    /// Virtual mapping base for the Win64 C + DLL sandbox 4 KB launcher control VMO.
     private const CWinCtrlBase uint64 = 0x0000008008120000UL
 
     /// Virtual mapping base for verifying persisted output files read back after cold NVMe remount.
@@ -19,7 +19,7 @@ public shared class WindowedAppRunner {
     /// Virtual mapping base for read-only UEFI GOP WC scanout pixel verification.
     private const GopVerifyBase uint64 = 0x0000008008400000UL
 
-    /// Maximum UEFI GOP bytes mapped read-only for scanline verification (16 MiB for HiDPI pitches).
+    /// Maximum UEFI GOP bytes mapped read-only for scanline verification (16 MB for HiDPI pitches).
     private const MaxGopVerifyBytes uint64 = 16777216UL
 
     /// Expected deterministic 64-bit digest produced by APPRUST.ELF across 2 std::thread workers.
@@ -841,7 +841,7 @@ public shared class WindowedAppRunner {
         return fallbackCode | 0xFFUL
     }
 
-    /// Allocates and maps one 4 KiB launcher control VMO at <paramref name="vaddr"/>.
+    /// Allocates and maps one 4 KB launcher control VMO at <paramref name="vaddr"/>.
     /// @param vaddr Target writable Ring-3 mapping address.
     /// @param outVmo Receives the created root VMO handle.
     /// @returns True on success.

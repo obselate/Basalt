@@ -17,7 +17,7 @@ public shared class BpkgProtocol {
     /// Maximum number of file entries permitted inside a single `.bpkg` archive.
     public const MaxArchiveFiles uint32 = 64U
 
-    /// Maximum total `.bpkg` archive byte length mapped in memory during verification (4 MiB).
+    /// Maximum total `.bpkg` archive byte length mapped in memory during verification (4 MB).
     public const MaxArchiveBytes uint64 = 4194304UL
 
     /// Maximum normalized relative UTF-8 path byte length inside a `.bpkg` directory entry.
@@ -98,7 +98,7 @@ public shared class BpkgProtocol {
     /// SUP.DIR opcode stopping, revoking, and removing an installed package by ID in the ring path buffer.
     public const DirOpPkgRemove uint32 = 6U
 
-    /// SUP.DIR opcode listing installed packages into a caller-transferred 4 KiB output VMO grant.
+    /// SUP.DIR opcode listing installed packages into a caller-transferred 4 KB output VMO grant.
     public const DirOpPkgList uint32 = 7U
 
     /// SUP.DIR opcode retrieving detailed grant and runtime telemetry for one package ID into a caller output VMO grant.

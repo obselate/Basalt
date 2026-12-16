@@ -6,19 +6,19 @@ import System.Runtime.InteropServices
 
 /// Ring-3 G# system qualification driver verifying service discovery, BasaltFS v2 VMO pipelines, RO attenuation, live NVMe respawn, Vulkan compositing, foreign Pico-processes, USB/Net I/O, C++/DX12, and 240-frame pacing.
 public shared class QualificationProgram {
-    /// Virtual base address for the 4 KiB Supervisor directory ring.
+    /// Virtual base address for the 4 KB Supervisor directory ring.
     private const DirRingBase uint64 = 0x0000008004000000UL
 
-    /// Virtual base address for the 4 KiB qualification result VMO.
+    /// Virtual base address for the 4 KB qualification result VMO.
     private const ResultBase uint64 = 0x0000008004010000UL
 
-    /// Virtual base address for the client-owned 4 KiB FS.ROOT session ring.
+    /// Virtual base address for the client-owned 4 KB FS.ROOT session ring.
     private const FsRingBase uint64 = 0x0000008004020000UL
 
-    /// Virtual base address for the temporary client-owned 4 KiB BLK.NVME session ring.
+    /// Virtual base address for the temporary client-owned 4 KB BLK.NVME session ring.
     private const BlkRingBase uint64 = 0x0000008004030000UL
 
-    /// Virtual base address for temporary VMO scratch mappings up to 64 KiB.
+    /// Virtual base address for temporary VMO scratch mappings up to 64 KB.
     private const ScratchBase uint64 = 0x0000008004100000UL
 
     /// Inline 8-byte ASCII name for directory "cfg".

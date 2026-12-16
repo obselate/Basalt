@@ -12,13 +12,13 @@ namespace Basalt.Kernel.Arch
         internal static extern ulong ReadCr3();
 
         /// <summary>Loads <paramref name="ttbr0Phys"/> into TTBR0_EL1 with full synchronization and local TLB invalidation.</summary>
-        /// <param name="ttbr0Phys">4 KiB-aligned physical address of the translation table root.</param>
+        /// <param name="ttbr0Phys">4 KB-aligned physical address of the translation table root.</param>
         [SuppressGCTransition]
         [DllImport("boot_trap_arm64", EntryPoint = "AsmWriteTtbr0")]
         internal static extern void WriteCr3(ulong ttbr0Phys);
 
         /// <summary>Invalidates a single virtual page translation across the Inner Shareable domain via TLBI VALE1IS.</summary>
-        /// <param name="virtAddr">4 KiB-aligned virtual address to invalidate.</param>
+        /// <param name="virtAddr">4 KB-aligned virtual address to invalidate.</param>
         [SuppressGCTransition]
         [DllImport("boot_trap_arm64", EntryPoint = "AsmTlbiPage")]
         internal static extern void Invlpg(ulong virtAddr);
@@ -28,8 +28,8 @@ namespace Basalt.Kernel.Arch
         [DllImport("boot_trap_arm64", EntryPoint = "AsmTlbiAllIs")]
         internal static extern void TlbiAllIs();
 
-        /// <summary>Cleans a 4 KiB page to the Point of Unification and invalidates the instruction cache across all cores.</summary>
-        /// <param name="virtAddr">4 KiB-aligned virtual address of the executable page.</param>
+        /// <summary>Cleans a 4 KB page to the Point of Unification and invalidates the instruction cache across all cores.</summary>
+        /// <param name="virtAddr">4 KB-aligned virtual address of the executable page.</param>
         [SuppressGCTransition]
         [DllImport("boot_trap_arm64", EntryPoint = "AsmSyncInstructionCachePage")]
         internal static extern void SyncInstructionCachePage(ulong virtAddr);
@@ -43,7 +43,7 @@ namespace Basalt.Kernel.Arch
         /// <summary>Drops from EL2 to EL1h if needed, configures MAIR_EL1, TCR_EL1, TTBR0_EL1, TTBR1_EL1, and activates SCTLR_EL1.</summary>
         /// <param name="mair">MAIR_EL1 attribute table value.</param>
         /// <param name="tcr">TCR_EL1 translation control value.</param>
-        /// <param name="rootPhys">4 KiB physical address of the kernel root translation table.</param>
+        /// <param name="rootPhys">4 KB physical address of the kernel root translation table.</param>
         /// <param name="sctlr">Target SCTLR_EL1 value with MMU and caches enabled.</param>
         [SuppressGCTransition]
         [DllImport("boot_trap_arm64", EntryPoint = "AsmDropToEl1AndActivatePaging")]
@@ -174,13 +174,13 @@ namespace Basalt.Kernel.Arch
         internal static extern ulong* GetApHandoffBlock();
 
         /// <summary>Saves all 32 128-bit FP/SIMD registers Q0..Q31, FPCR, and FPSR into <paramref name="area"/>.</summary>
-        /// <param name="area">Pointer to a 16-byte-aligned 4 KiB per-thread state page.</param>
+        /// <param name="area">Pointer to a 16-byte-aligned 4 KB per-thread state page.</param>
         [SuppressGCTransition]
         [DllImport("boot_trap_arm64", EntryPoint = "AsmSaveFpSimd")]
         internal static extern void SaveFpSimd(void* area);
 
         /// <summary>Restores all 32 128-bit FP/SIMD registers Q0..Q31, FPCR, and FPSR from <paramref name="area"/>.</summary>
-        /// <param name="area">Pointer to a 16-byte-aligned 4 KiB per-thread state page.</param>
+        /// <param name="area">Pointer to a 16-byte-aligned 4 KB per-thread state page.</param>
         [SuppressGCTransition]
         [DllImport("boot_trap_arm64", EntryPoint = "AsmRestoreFpSimd")]
         internal static extern void RestoreFpSimd(void* area);
@@ -276,8 +276,8 @@ namespace Basalt.Kernel.Arch
         [DllImport("boot_trap_arm64", EntryPoint = "AsmTzcnt64")]
         internal static extern int Tzcnt64(ulong value);
 
-        /// <summary>Zeroes a 4 KiB page at <paramref name="virtAddr"/> using paired 16-byte STP stores.</summary>
-        /// <param name="virtAddr">4 KiB-aligned writable virtual address.</param>
+        /// <summary>Zeroes a 4 KB page at <paramref name="virtAddr"/> using paired 16-byte STP stores.</summary>
+        /// <param name="virtAddr">4 KB-aligned writable virtual address.</param>
         [SuppressGCTransition]
         [DllImport("boot_trap_arm64", EntryPoint = "AsmZeroPage4K")]
         internal static extern void ZeroPage4K(ulong virtAddr);

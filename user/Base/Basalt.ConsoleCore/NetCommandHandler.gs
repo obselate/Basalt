@@ -4,13 +4,13 @@ import Basalt.Sip.Common
 
 /// Executes the Basalt Console `net` noun (`status`, `dhcp`, `dns`, `ping`, `fetch`) against the Ring-3 NET.IP service and BasaltFS v2.
 public shared class NetCommandHandler {
-    /// Temporary 4 KiB session ring mapping base for ephemeral NET.IP RPC sessions.
+    /// Temporary 4 KB session ring mapping base for ephemeral NET.IP RPC sessions.
     private const NetRingVaddr uint64 = 0x0000008010500000UL
 
-    /// Temporary 256 KiB output buffer mapping base for `net fetch` HTTPS downloads.
+    /// Temporary 256 KB output buffer mapping base for `net fetch` HTTPS downloads.
     private const FetchOutVaddr uint64 = 0x0000008010600000UL
 
-    /// Maximum single `net fetch` response body size in the interactive console (256 KiB).
+    /// Maximum single `net fetch` response body size in the interactive console (256 KB).
     private const FetchMaxBytes uint64 = 262144UL
 
     /// Executes the `net` noun (`status`, `dhcp`, `dns`, `ping`, `fetch`).

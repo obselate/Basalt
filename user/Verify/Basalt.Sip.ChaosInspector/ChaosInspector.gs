@@ -20,7 +20,7 @@ public shared class ChaosInspectorProgram {
     /// Fixed Ring-3 virtual address where the frozen task shared VMO is mapped in Mode 2.
     public const TargetSharedView uint64 = 0x0000008003000000UL
 
-    /// Byte size of the freshly allocated post-kill recycled-frame canary VMO (16 KiB = 2,048 qwords).
+    /// Byte size of the freshly allocated post-kill recycled-frame canary VMO (16 KB = 2,048 qwords).
     public const CanaryVmoBytes uint64 = 16384UL
 
     /// Execution mode performing 1,000 mid-DMA CapRevoke force-kills and recycled-frame canary checks.

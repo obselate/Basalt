@@ -3,19 +3,19 @@ using Basalt.Kernel.Sync;
 
 namespace Basalt.Kernel.Memory
 {
-    /// <summary>Manages physical 4 KiB, contiguous multi-page, and 2 MiB frames with boot-proportional dynamic bitmaps and IRQ-safe locking.</summary>
+    /// <summary>Manages physical 4 KB, contiguous multi-page, and 2 MB frames with boot-proportional dynamic bitmaps and IRQ-safe locking.</summary>
     internal static unsafe class PhysicalAllocator
     {
-        /// <summary>Standard 4 KiB page size in bytes.</summary>
+        /// <summary>Standard 4 KB page size in bytes.</summary>
         internal const ulong Page4K = 0x1000UL;
 
-        /// <summary>Huge 2 MiB page size in bytes.</summary>
+        /// <summary>Huge 2 MB page size in bytes.</summary>
         internal const ulong Page2M = 0x20_0000UL;
 
-        /// <summary>Maximum direct-mapped physical memory ceiling supported by 48-bit canonical higher-half addressing (64 TiB).</summary>
+        /// <summary>Maximum direct-mapped physical memory ceiling supported by 48-bit canonical higher-half addressing (64 TB).</summary>
         internal const ulong MaxSupportedPhysBytes = 0x4000_0000_0000UL;
 
-        /// <summary>Lowest physical address eligible for dynamic allocation (2 MiB).</summary>
+        /// <summary>Lowest physical address eligible for dynamic allocation (2 MB).</summary>
         internal const ulong MinUsablePhys = 0x20_0000UL;
 
         /// <summary>First 64-bit bitmap word covering addresses at or above <see cref="MinUsablePhys"/>.</summary>
@@ -36,28 +36,28 @@ namespace Basalt.Kernel.Memory
         /// <summary>Number of 64-bit words in each dynamic bitmap (always an 8-word multiple covering discovered RAM).</summary>
         internal static int BitmapWordCount;
 
-        /// <summary>Maximum number of 4 KiB physical frames tracked by the active dynamic bitmaps.</summary>
+        /// <summary>Maximum number of 4 KB physical frames tracked by the active dynamic bitmaps.</summary>
         internal static ulong MaxManagedFrames;
 
         /// <summary>Monotonic initialization epoch bumped on every <see cref="BindDynamicBitmaps"/> so subsystems carve permanent arenas once per boot or test arena reset.</summary>
         internal static ulong InitEpoch;
 
-        /// <summary>Count of free 4 KiB frames reserved exclusively for root tasks and kernel infrastructure.</summary>
+        /// <summary>Count of free 4 KB frames reserved exclusively for root tasks and kernel infrastructure.</summary>
         internal static ulong RootEmergencyReserveFrames;
 
-        /// <summary>Current count of free 4 KiB frames.</summary>
+        /// <summary>Current count of free 4 KB frames.</summary>
         internal static ulong FreeFrameCount;
 
-        /// <summary>Total count of usable 4 KiB frames registered at initialization excluding permanently carved boot arenas.</summary>
+        /// <summary>Total count of usable 4 KB frames registered at initialization excluding permanently carved boot arenas.</summary>
         internal static ulong TotalFrameCount;
 
         /// <summary>Highest observed physical byte address across firmware regions.</summary>
         internal static ulong MaxPhysicalAddress;
 
-        /// <summary>Roving bitmap word cursor avoiding repeated scans from word 0 on every 4 KiB allocation.</summary>
+        /// <summary>Roving bitmap word cursor avoiding repeated scans from word 0 on every 4 KB allocation.</summary>
         private static int _nextSearchWord;
 
-        /// <summary>Roving 8-word-aligned bitmap cursor avoiding repeated scans from word 0 on every 2 MiB allocation.</summary>
+        /// <summary>Roving 8-word-aligned bitmap cursor avoiding repeated scans from word 0 on every 2 MB allocation.</summary>
         private static int _nextSearchWord2M;
 
         /// <summary>Translates a physical address to its active virtual address through <see cref="KernelPlatform"/>.</summary>
@@ -118,8 +118,8 @@ namespace Basalt.Kernel.Memory
         /// <returns>Power-of-two thread capacity in the inclusive range 512 to 32,768.</returns>
         internal static int ComputeScaledThreadCapacity()
         {
-            ulong ramMiB = (TotalFrameCount + 255UL) >> 8;
-            ulong target = ramMiB * 4UL;
+            ulong ramMB = (TotalFrameCount + 255UL) >> 8;
+            ulong target = ramMB * 4UL;
             int cap = 512;
             while (cap < 32768 && (ulong)(cap * 2) <= target)
             {
@@ -129,7 +129,7 @@ namespace Basalt.Kernel.Memory
         }
 
         /// <summary>Reports whether an unprivileged non-root allocation of <paramref name="requiredFrames"/> preserves <see cref="RootEmergencyReserveFrames"/>.</summary>
-        /// <param name="requiredFrames">Number of 4 KiB frames requested by a non-root task.</param>
+        /// <param name="requiredFrames">Number of 4 KB frames requested by a non-root task.</param>
         /// <returns>True when sufficient free frames remain above the root emergency reserve.</returns>
         internal static bool HasUnprivilegedHeadroom(ulong requiredFrames)
         {
@@ -143,9 +143,9 @@ namespace Basalt.Kernel.Memory
         }
 
         /// <summary>Binds boot-proportional physical backing pages for the free, seen, and quarantined bitmaps and clears all entries.</summary>
-        /// <param name="freePhys">4 KiB-aligned physical address of the free-frame bitmap.</param>
-        /// <param name="seenPhys">4 KiB-aligned physical address of the audit seen-frame bitmap.</param>
-        /// <param name="quarantinedPhys">4 KiB-aligned physical address of the IOMMU quarantine bitmap.</param>
+        /// <param name="freePhys">4 KB-aligned physical address of the free-frame bitmap.</param>
+        /// <param name="seenPhys">4 KB-aligned physical address of the audit seen-frame bitmap.</param>
+        /// <param name="quarantinedPhys">4 KB-aligned physical address of the IOMMU quarantine bitmap.</param>
         /// <param name="wordCount">Number of 64-bit words per bitmap (multiple of 8).</param>
         /// <param name="initialMaxPhysicalAddress">Initial upper bound for <see cref="MaxPhysicalAddress"/>.</param>
         internal static void BindDynamicBitmaps(
@@ -329,7 +329,7 @@ namespace Basalt.Kernel.Memory
 
         /// <summary>Permanently carves a contiguous zeroed kernel arena of at least <paramref name="byteSize"/> bytes, removing its frames from both free and total counts.</summary>
         /// <param name="byteSize">Minimum byte size required for the permanent kernel table arena.</param>
-        /// <returns>4 KiB-aligned physical base address of the carved arena, or 0 if unavailable.</returns>
+        /// <returns>4 KB-aligned physical base address of the carved arena, or 0 if unavailable.</returns>
         internal static ulong CarvePermanentArenaBytes(ulong byteSize)
         {
             ulong frameCount = (byteSize + Page4K - 1UL) >> 12;
@@ -415,7 +415,7 @@ namespace Basalt.Kernel.Memory
         }
 
         /// <summary>Computes the exact population count of all free bits while the caller holds <see cref="AllocLock"/>.</summary>
-        /// <returns>The total number of free 4 KiB frames represented in the bitmap.</returns>
+        /// <returns>The total number of free 4 KB frames represented in the bitmap.</returns>
         internal static ulong CountBitmapFreeFramesLocked()
         {
             ulong total = 0;
@@ -441,7 +441,7 @@ namespace Basalt.Kernel.Memory
         }
 
         /// <summary>Acquires <see cref="AllocLock"/> and returns the exact population count of all free bits.</summary>
-        /// <returns>The total number of free 4 KiB frames represented in the bitmap.</returns>
+        /// <returns>The total number of free 4 KB frames represented in the bitmap.</returns>
         internal static ulong CountBitmapFreeFrames()
         {
             fixed (TicketSpinLock* lk = &AllocLock)
@@ -453,8 +453,8 @@ namespace Basalt.Kernel.Memory
             }
         }
 
-        /// <summary>Allocates and zero-fills a single 4 KiB physical frame using a roving cursor.</summary>
-        /// <returns>The 4 KiB-aligned physical address, or 0 if out of memory.</returns>
+        /// <summary>Allocates and zero-fills a single 4 KB physical frame using a roving cursor.</summary>
+        /// <returns>The 4 KB-aligned physical address, or 0 if out of memory.</returns>
         internal static ulong AllocZeroFrame4K()
         {
             ulong phys = 0;
@@ -501,8 +501,8 @@ namespace Basalt.Kernel.Memory
             return phys;
         }
 
-        /// <summary>Allocates and zero-fills a physically contiguous run of 1 to 64 4 KiB frames across any bitmap word boundary.</summary>
-        /// <param name="frameCount">Number of contiguous 4 KiB frames requested (1 to 64).</param>
+        /// <summary>Allocates and zero-fills a physically contiguous run of 1 to 64 4 KB frames across any bitmap word boundary.</summary>
+        /// <param name="frameCount">Number of contiguous 4 KB frames requested (1 to 64).</param>
         /// <returns>Base physical address of the contiguous run, or 0 if unavailable.</returns>
         internal static ulong AllocZeroContiguous4K(uint frameCount)
         {
@@ -617,8 +617,8 @@ namespace Basalt.Kernel.Memory
             return phys;
         }
 
-        /// <summary>Returns a previously allocated 4 KiB physical frame to the free bitmap.</summary>
-        /// <param name="phys">The 4 KiB-aligned physical address to release.</param>
+        /// <summary>Returns a previously allocated 4 KB physical frame to the free bitmap.</summary>
+        /// <param name="phys">The 4 KB-aligned physical address to release.</param>
         internal static void FreeFrame4K(ulong phys)
         {
             if ((phys & (Page4K - 1)) != 0)
@@ -652,8 +652,8 @@ namespace Basalt.Kernel.Memory
             }
         }
 
-        /// <summary>Allocates and zero-fills a 2 MiB-aligned contiguous physical block (512 frames).</summary>
-        /// <returns>The 2 MiB-aligned physical address, or 0 if no contiguous 2 MiB block is available.</returns>
+        /// <summary>Allocates and zero-fills a 2 MB-aligned contiguous physical block (512 frames).</summary>
+        /// <returns>The 2 MB-aligned physical address, or 0 if no contiguous 2 MB block is available.</returns>
         internal static ulong AllocZeroFrame2M()
         {
             ulong phys = 0;
@@ -714,8 +714,8 @@ namespace Basalt.Kernel.Memory
             return phys;
         }
 
-        /// <summary>Returns a 2 MiB-aligned contiguous block to the free bitmap safely without double-counting.</summary>
-        /// <param name="phys">The 2 MiB-aligned physical address to release.</param>
+        /// <summary>Returns a 2 MB-aligned contiguous block to the free bitmap safely without double-counting.</summary>
+        /// <param name="phys">The 2 MB-aligned physical address to release.</param>
         internal static void FreeFrame2M(ulong phys)
         {
             if ((phys & (Page2M - 1)) != 0)

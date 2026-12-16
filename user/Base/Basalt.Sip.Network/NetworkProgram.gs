@@ -8,19 +8,19 @@ public shared class NetworkProgram {
     /// Maximum concurrent client sessions connected to NET.IP.
     private const MaxClients int32 = 8
 
-    /// Virtual mapping base for the 4 KiB Supervisor control session ring.
+    /// Virtual mapping base for the 4 KB Supervisor control session ring.
     private const CtrlRingVaddr uint64 = 0x0000008001000000UL
 
-    /// Virtual mapping base for the 4 KiB WaitSetWait handle array VMO.
+    /// Virtual mapping base for the 4 KB WaitSetWait handle array VMO.
     private const WaitArrayVaddr uint64 = 0x0000008001010000UL
 
-    /// Base virtual address for mapped per-client 4 KiB session rings (4 KiB stride).
+    /// Base virtual address for mapped per-client 4 KB session rings (4 KB stride).
     private const ClientRingBase uint64 = 0x0000008001100000UL
 
-    /// Temporary mapping window (up to 4 MiB) for zero-copy TCP and HTTPS payload VMOs transferred by clients.
+    /// Temporary mapping window (up to 4 MB) for zero-copy TCP and HTTPS payload VMOs transferred by clients.
     private const ClientPayloadBase uint64 = 0x0000008001200000UL
 
-    /// Maximum single client payload VMO mapping size (4 MiB).
+    /// Maximum single client payload VMO mapping size (4 MB).
     private const MaxPayloadMapBytes uint64 = 4194304UL
 
     /// Active flag per client session slot.
@@ -29,7 +29,7 @@ public shared class NetworkProgram {
     /// Client channel endpoint handles per slot.
     private var _clientEp[]uint64 = [8]uint64{}
 
-    /// Client 4 KiB session ring VMO grants per slot.
+    /// Client 4 KB session ring VMO grants per slot.
     private var _clientRingVmo[]uint64 = [8]uint64{}
 
     /// Reusable 32-byte Root CA public key staging array for HTTPS requests.
@@ -302,7 +302,7 @@ public shared class NetworkProgram {
         let _ = SipAbi.CapRevoke(ctrlRingVmo, 1UL)
     }
 
-    /// Accepts a linearly transferred client session endpoint and 4 KiB ring VMO grant from Supervisor.
+    /// Accepts a linearly transferred client session endpoint and 4 KB ring VMO grant from Supervisor.
     /// @param ctrlEp Supervisor control channel endpoint.
     /// @returns RpcOk on success, or an explicit error code.
     private func AcceptClientSession(ctrlEp uint64) int32 {
@@ -483,7 +483,7 @@ public shared class NetworkProgram {
         return handled
     }
 
-    /// Maps the caller payload VMO (4 KiB..4 MiB) and runs <see cref="Ipv4Stack.TcpExchange"/>.
+    /// Maps the caller payload VMO (4 KB..4 MB) and runs <see cref="Ipv4Stack.TcpExchange"/>.
     /// @param ep Client channel endpoint handle.
     /// @param a0 Destination IPv4 address.
     /// @param a1 Packed dstPort (low 16) and localPort (bits 32..47).
@@ -549,9 +549,9 @@ public shared class NetworkProgram {
         return status
     }
 
-    /// Maps the caller output VMO (up to 4 MiB), loads the trusted Ed25519 Root CA key, and runs <see cref="HttpsClient.Get"/>.
+    /// Maps the caller output VMO (up to 4 MB), loads the trusted Ed25519 Root CA key, and runs <see cref="HttpsClient.Get"/>.
     /// @param ep Client channel endpoint handle.
-    /// @param ring Mapped 4 KiB client session ring base address.
+    /// @param ring Mapped 4 KB client session ring base address.
     /// @param fl Request flags bitmask.
     /// @param a0 Target IPv4 address (or 0 to resolve hostname via DNS).
     /// @param a1 Packed dstPort (low 16) and hostname length (bits 32..47).
@@ -656,7 +656,7 @@ public shared class NetworkProgram {
         }
     }
 
-    /// Rounds and clamps a requested client payload VMO mapping size to a page multiple in [4 KiB, 4 MiB].
+    /// Rounds and clamps a requested client payload VMO mapping size to a page multiple in [4 KB, 4 MB].
     /// @param reqBytes Caller-specified byte size (0 uses <paramref name="defaultBytes"/>).
     /// @param defaultBytes Fallback size when <paramref name="reqBytes"/> is 0.
     /// @returns Clamped page-aligned byte length.

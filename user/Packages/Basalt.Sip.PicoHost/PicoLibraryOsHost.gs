@@ -4,13 +4,13 @@ import Basalt.Sip.Common
 
 /// Ring-3 Drawbridge Library-OS host orchestrating multi-threaded Linux ELF64 (static-PIE C and Rust std) and Windows PE32+ (EXE and user DLL) workloads.
 public shared class PicoLibraryOsHost {
-    /// Virtual base address for the 4 KiB launcher control VMO.
+    /// Virtual base address for the 4 KB launcher control VMO.
     private const CtrlRingBase uint64 = 0x0000007001000000UL
 
-    /// Virtual base address for the read-only raw foreign guest image VMO mapped from BasaltFS v2 (disjoint from 64 MiB OpenFileMapBase and PrivateStageBase).
+    /// Virtual base address for the read-only raw foreign guest image VMO mapped from BasaltFS v2 (disjoint from 64 MB OpenFileMapBase and PrivateStageBase).
     private const RawGuestImageBase uint64 = 0x0000007009000000UL
 
-    /// Maximum supported foreign executable size in bytes (4 MiB).
+    /// Maximum supported foreign executable size in bytes (4 MB).
     private const MaxGuestImageBytes uint64 = 4194304UL
 
     /// True while a Wave 3D/4A bootstrap Pico-process session is active.
@@ -22,7 +22,7 @@ public shared class PicoLibraryOsHost {
     /// Active bootstrap/control channel endpoint handle shared with the launcher.
     private var _bootEp uint64 = 0UL
 
-    /// Mapped 4 KiB launcher control VMO handle.
+    /// Mapped 4 KB launcher control VMO handle.
     private var _ctrlVmo uint64 = 0UL
 
     /// Read-only raw guest executable VMO handle received during bootstrap.
@@ -845,7 +845,7 @@ public shared class PicoLibraryOsHost {
         return 0xFFFFFFFFFFFFFFF3UL
     }
 
-    /// Handles Linux sys_brk (syscall 12) growing the guest heap in 4 KiB-aligned chunks registered with PicoVmSpace.
+    /// Handles Linux sys_brk (syscall 12) growing the guest heap in 4 KB-aligned chunks registered with PicoVmSpace.
     /// @param reqEnd Requested new program break address, or 0 to query current break.
     /// @returns Active program break virtual address.
     private func HandleLinuxBrk(reqEnd uint64) uint64 {

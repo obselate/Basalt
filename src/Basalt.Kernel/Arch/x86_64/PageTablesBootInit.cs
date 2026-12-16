@@ -34,7 +34,7 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Total count of PE32+ DIR64 pointers rebased to <see cref="PageTables.HigherHalfBase"/>.</summary>
         internal static ulong AppliedRelocationCount;
 
-        /// <summary>Builds temporary lower-half plus permanent higher-half W^X tables across all discovered RAM up to 64 TiB, loads CR3, rebases PE32+ DIR64 fixups, and enables supported CR0/CR4/XSAVE controls.</summary>
+        /// <summary>Builds temporary lower-half plus permanent higher-half W^X tables across all discovered RAM up to 64 TB, loads CR3, rebases PE32+ DIR64 fixups, and enables supported CR0/CR4/XSAVE controls.</summary>
         /// <param name="memMapBuffer">Captured UEFI memory map bytes.</param>
         /// <param name="memMapSize">Valid byte length of <paramref name="memMapBuffer"/>.</param>
         /// <param name="descriptorSize">Stride in bytes between consecutive <see cref="EfiMemoryDescriptor"/> records.</param>
@@ -337,11 +337,11 @@ namespace Basalt.Kernel.Arch.X86_64
             return true;
         }
 
-        /// <summary>Maps all 2 MiB physical pages in [<paramref name="startPhys"/>, <paramref name="endPhys"/>) above <paramref name="alreadyMappedLimit"/> into the higher-half direct map.</summary>
+        /// <summary>Maps all 2 MB physical pages in [<paramref name="startPhys"/>, <paramref name="endPhys"/>) above <paramref name="alreadyMappedLimit"/> into the higher-half direct map.</summary>
         /// <param name="startPhys">Inclusive physical start address.</param>
         /// <param name="endPhys">Exclusive physical end address.</param>
         /// <param name="alreadyMappedLimit">Lower physical address already mapped in the higher half.</param>
-        /// <param name="flags">2 MiB leaf page flags.</param>
+        /// <param name="flags">2 MB leaf page flags.</param>
         private static void MapHigherHalfRange2M(ulong startPhys, ulong endPhys, ulong alreadyMappedLimit, ulong flags)
         {
             if (endPhys <= alreadyMappedLimit || endPhys <= startPhys)
@@ -364,11 +364,11 @@ namespace Basalt.Kernel.Arch.X86_64
             }
         }
 
-        /// <summary>Ensures any 2 MiB physical pages in [<paramref name="startPhys"/>, <paramref name="endPhys"/>) above <paramref name="mapLimit"/> are mapped in both lower and higher halves.</summary>
+        /// <summary>Ensures any 2 MB physical pages in [<paramref name="startPhys"/>, <paramref name="endPhys"/>) above <paramref name="mapLimit"/> are mapped in both lower and higher halves.</summary>
         /// <param name="startPhys">Inclusive physical start address.</param>
         /// <param name="endPhys">Exclusive physical end address.</param>
         /// <param name="mapLimit">Upper physical address already identity and direct mapped.</param>
-        /// <param name="flags">2 MiB leaf page flags.</param>
+        /// <param name="flags">2 MB leaf page flags.</param>
         private static void EnsureDualMapped2M(ulong startPhys, ulong endPhys, ulong mapLimit, ulong flags)
         {
             if (endPhys <= mapLimit || endPhys <= startPhys)

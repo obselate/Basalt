@@ -10,7 +10,7 @@ public shared class ChildPeLauncher {
     /// Fixed scratch virtual base for copying and relocating PE sections before mapping into child tasks.
     public const SectionScratchBase uint64 = 0x0000008012000000UL
 
-    /// Maximum supported PE32+ image byte length (16 MiB).
+    /// Maximum supported PE32+ image byte length (16 MB).
     public const MaxImageBytes uint64 = 16777216UL
 
     /// Maximum supported COFF section count per loaded PE32+ image.
@@ -406,10 +406,10 @@ public shared class ChildPeLauncher {
         return true
     }
 
-    /// Creates a 4 KiB read-execute code VMO populated with raw machine code bytes from <paramref name="codeStart"/> to <paramref name="codeEnd"/>.
+    /// Creates a 4 KB read-execute code VMO populated with raw machine code bytes from <paramref name="codeStart"/> to <paramref name="codeEnd"/>.
     /// @param codeStart Starting virtual address of the payload bytes inside KERNCHK.EXE.
     /// @param codeEnd Exclusive ending virtual address of the payload bytes.
-    /// @param outCodeVmo Receives the newly created 4 KiB VMO handle.
+    /// @param outCodeVmo Receives the newly created 4 KB VMO handle.
     /// @returns True when the code VMO was created and populated cleanly.
     public func CreateCodeVmo(codeStart uint64, codeEnd uint64, out outCodeVmo uint64) bool {
         outCodeVmo = 0UL

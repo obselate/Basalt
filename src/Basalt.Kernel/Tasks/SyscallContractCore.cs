@@ -318,9 +318,9 @@ namespace Basalt.Kernel.Tasks
         /// <param name="caller">Task invoking VmoMap.</param>
         /// <param name="taskHandle">Target task handle or 0 for caller.</param>
         /// <param name="vmoHandle">VMO capability handle.</param>
-        /// <param name="vaddrHint">4 KiB-aligned Ring-3 virtual base address.</param>
-        /// <param name="offset">4 KiB-aligned VMO byte offset.</param>
-        /// <param name="length">4 KiB-aligned byte length.</param>
+        /// <param name="vaddrHint">4 KB-aligned Ring-3 virtual base address.</param>
+        /// <param name="offset">4 KB-aligned VMO byte offset.</param>
+        /// <param name="length">4 KB-aligned byte length.</param>
         /// <param name="protRaw">Requested 64-bit MapProt bitmask.</param>
         /// <param name="outMappedVaddr">Receives mapped, unmapped, or reprotected virtual base address on success, or 0 on error.</param>
         /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
@@ -350,7 +350,7 @@ namespace Basalt.Kernel.Tasks
         /// <param name="caller">Task invoking IommuBindVmo.</param>
         /// <param name="deviceCapHandle">DeviceCap capability handle.</param>
         /// <param name="vmoHandle">VMO capability handle.</param>
-        /// <param name="iova">4 KiB-aligned I/O virtual address.</param>
+        /// <param name="iova">4 KB-aligned I/O virtual address.</param>
         /// <param name="rightsRaw">Requested 64-bit DmaRights bitmask (0 to unbind this IOVA).</param>
         /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
         internal static KernelStatus DispatchIommuBindVmo(
@@ -375,7 +375,7 @@ namespace Basalt.Kernel.Tasks
         /// <param name="caller">Task invoking MmioMapBar.</param>
         /// <param name="deviceCapHandle">DeviceCap capability handle.</param>
         /// <param name="barIndexRaw">PCI BAR index (0..5).</param>
-        /// <param name="targetVaddr">4 KiB-aligned Ring-3 virtual destination address.</param>
+        /// <param name="targetVaddr">4 KB-aligned Ring-3 virtual destination address.</param>
         /// <param name="outMappedVaddr">Receives mapped BAR virtual base address on success, or 0 on error.</param>
         /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
         internal static KernelStatus DispatchMmioMapBar(

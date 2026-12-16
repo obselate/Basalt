@@ -164,7 +164,7 @@ namespace Basalt.Verify
             string pageTables = Path.Combine(repoRoot, "src", "Basalt.Kernel", "Arch", "x86_64", "PageTables.cs");
             if (!File.Exists(pageTables) || !File.ReadAllText(pageTables).Contains("UserVirtMin = 0x0000_0000_0001_0000UL", StringComparison.Ordinal))
             {
-                errors.Add("[MEM-01] PageTables.cs must set UserVirtMin = 0x0000_0000_0001_0000UL (64 KiB null guard, PML4[0] open to Ring 3)");
+                errors.Add("[MEM-01] PageTables.cs must set UserVirtMin = 0x0000_0000_0001_0000UL (64 KB null guard, PML4[0] open to Ring 3)");
             }
 
             string tasksDir = Path.Combine(repoRoot, "src", "Basalt.Kernel", "Tasks");

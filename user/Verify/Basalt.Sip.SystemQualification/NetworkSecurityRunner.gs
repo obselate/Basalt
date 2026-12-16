@@ -4,13 +4,13 @@ import Basalt.Sip.Common
 
 /// End-to-end Ring-3 qualification runner verifying NET.IP cryptographic self-tests, DHCPv4, DNS A/AAAA/TCP-53/NXDOMAIN, IPv6 ND+ICMPv6, TCP RTO+out-of-order reassembly, TLS 1.3 ChaCha20+AES-128-GCM HTTPS, and all adversarial TLS rejections.
 public shared class NetworkSecurityRunner {
-    /// Dedicated 4 KiB NET.IP client session ring virtual base disjoint from all other qualification runners.
+    /// Dedicated 4 KB NET.IP client session ring virtual base disjoint from all other qualification runners.
     private const NetSecRingBase uint64 = 0x0000008020820000UL
 
-    /// Dedicated 256 KiB payload VMO mapping base for TCP stress and HTTPS response verification.
+    /// Dedicated 256 KB payload VMO mapping base for TCP stress and HTTPS response verification.
     private const NetSecPayloadBase uint64 = 0x0000008021800000UL
 
-    /// Payload VMO byte length (256 KiB).
+    /// Payload VMO byte length (256 KB).
     private const PayloadVmoBytes uint64 = 262144UL
 
     /// Expected deterministic 64-bit FNV-1a digest of the 12,288-byte HTTPS JSON index body.
@@ -66,7 +66,7 @@ public shared class NetworkSecurityRunner {
     /// Executes the full ordered sequence of crypto, DHCPv4, DNS, IPv6, TCP stress, HTTPS TLS 1.3, and adversarial TLS checks.
     /// @param ctx Active shell IPC context.
     /// @param netEp Connected NET.IP client endpoint.
-    /// @param payVmo Root 256 KiB payload VMO mapped at NetSecPayloadBase.
+    /// @param payVmo Root 256 KB payload VMO mapped at NetSecPayloadBase.
     /// @returns 0 on full pass or a 0xDEAD91xx failure code.
     private func ExecuteChecks(ctx ShellContext, netEp uint64, payVmo uint64) uint64 {
         var r0 uint64 = 0UL
@@ -312,7 +312,7 @@ public shared class NetworkSecurityRunner {
     /// Executes a TCP exchange to port 9102 where the peer drops the first PSH data segment and sends 4,096 response bytes out of order.
     /// @param ctx Active shell IPC context.
     /// @param netEp Connected NET.IP client endpoint.
-    /// @param payVmo Root 256 KiB payload VMO mapped at NetSecPayloadBase.
+    /// @param payVmo Root 256 KB payload VMO mapped at NetSecPayloadBase.
     /// @returns True when retransmission and 3-segment out-of-order reassembly returned the exact 4,096-byte FNV-1a digest.
     private func RunTcpLossAndOooStress(ctx ShellContext, netEp uint64, payVmo uint64) bool {
         SipAbi.MemZero(NetSecPayloadBase, 16384UL)
@@ -416,7 +416,7 @@ public shared class NetworkSecurityRunner {
     /// Executes one NetOpHttpsGet RPC against <paramref name="host"/>:<paramref name="port"/><paramref name="path"/>.
     /// @param ctx Active shell IPC context.
     /// @param netEp Connected NET.IP client endpoint.
-    /// @param payVmo Root 256 KiB output VMO.
+    /// @param payVmo Root 256 KB output VMO.
     /// @param dstIp Target IPv4 address (or 0 to auto-resolve via DNS).
     /// @param port Target HTTPS port.
     /// @param host ASCII hostname/SNI literal.
@@ -494,10 +494,10 @@ public shared class NetworkSecurityRunner {
         }
     }
 
-    /// Releases all NET.IP session handles and unmaps plus destroys the 256 KiB payload VMO.
+    /// Releases all NET.IP session handles and unmaps plus destroys the 256 KB payload VMO.
     /// @param netEp NET.IP client channel endpoint, or 0.
-    /// @param netRingVmo NET.IP 4 KiB session ring VMO, or 0.
-    /// @param payVmo 256 KiB payload VMO, or 0.
+    /// @param netRingVmo NET.IP 4 KB session ring VMO, or 0.
+    /// @param payVmo 256 KB payload VMO, or 0.
     private func Cleanup(netEp uint64, netRingVmo uint64, payVmo uint64) void {
         if payVmo != 0UL {
             let _ = SipAbi.VmoUnmap(0UL, payVmo, NetSecPayloadBase, 0UL, PayloadVmoBytes)

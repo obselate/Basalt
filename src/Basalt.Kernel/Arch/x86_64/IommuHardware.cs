@@ -29,7 +29,7 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Byte offset of the VT-d IOTLB Register (IRO * 16 + 8).</summary>
         internal uint IotlbRegOffset;
 
-        /// <summary>Current tail entry index (0..255) into the 4 KiB Queued Invalidation ring.</summary>
+        /// <summary>Current tail entry index (0..255) into the 4 KB Queued Invalidation ring.</summary>
         internal uint QiTail;
 
         /// <summary>Monotonic sequence number written by hardware on each Invalidation Wait completion.</summary>
@@ -71,22 +71,22 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>MMIO physical base address of the IOMMU register aperture.</summary>
         internal ulong MmioBasePhys;
 
-        /// <summary>4 KiB physical address of the VT-d Root Table (or 2 MiB AMD-Vi Device Table).</summary>
+        /// <summary>4 KB physical address of the VT-d Root Table (or 2 MB AMD-Vi Device Table).</summary>
         internal ulong RootTablePhys;
 
-        /// <summary>16 KiB-contiguous physical base address of the 1,024-entry Interrupt Remapping Table.</summary>
+        /// <summary>16 KB-contiguous physical base address of the 1,024-entry Interrupt Remapping Table.</summary>
         internal ulong IrtaTablePhys;
 
-        /// <summary>4 KiB physical address of the 256-entry Queued Invalidation ring (or AMD-Vi Command Buffer).</summary>
+        /// <summary>4 KB physical address of the 256-entry Queued Invalidation ring (or AMD-Vi Command Buffer).</summary>
         internal ulong QiRingPhys;
 
-        /// <summary>4 KiB physical address of the hardware Invalidation Wait completion status page.</summary>
+        /// <summary>4 KB physical address of the hardware Invalidation Wait completion status page.</summary>
         internal ulong QiStatusPhys;
 
-        /// <summary>4 KiB physical address of the zeroed default-deny AMD-Vi dummy SLPT root page.</summary>
+        /// <summary>4 KB physical address of the zeroed default-deny AMD-Vi dummy SLPT root page.</summary>
         internal ulong DummyRootPhys;
 
-        /// <summary>4 KiB physical address of the 256-entry AMD-Vi Event Log ring buffer.</summary>
+        /// <summary>4 KB physical address of the 256-entry AMD-Vi Event Log ring buffer.</summary>
         internal ulong EventLogPhys;
     }
 
@@ -629,7 +629,7 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <param name="unitIndex">Owning IOMMU unit index.</param>
         /// <param name="bdf">16-bit PCI Bus/Device/Function requester identifier.</param>
         /// <param name="domainId">Non-zero hardware domain identifier.</param>
-        /// <param name="slptRootPhys">4 KiB physical root address of the SLPT, or 0 when clearing.</param>
+        /// <param name="slptRootPhys">4 KB physical root address of the SLPT, or 0 when clearing.</param>
         /// <param name="agawCode">VT-d AW encoding (1 for 39-bit, 2 for 48-bit).</param>
         /// <param name="present">True to install active translation, false to revert to default-deny.</param>
         /// <returns>True once hardware confirmed completion of context and IOTLB invalidation.</returns>
@@ -710,8 +710,8 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Executes a page-selective or domain-selective synchronous hardware IOTLB flush under <see cref="IommuHwLock"/>.</summary>
         /// <param name="unitIndex">Owning IOMMU unit index.</param>
         /// <param name="domainId">Non-zero hardware domain identifier.</param>
-        /// <param name="iova">4 KiB-aligned starting I/O virtual address.</param>
-        /// <param name="pageCount">Number of contiguous 4 KiB pages affected.</param>
+        /// <param name="iova">4 KB-aligned starting I/O virtual address.</param>
+        /// <param name="pageCount">Number of contiguous 4 KB pages affected.</param>
         /// <param name="wasPresent">True when unmapping or replacing an existing translation, false for a new mapping.</param>
         /// <returns>True once hardware confirmed completion or no invalidation was required.</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1068,7 +1068,7 @@ namespace Basalt.Kernel.Arch.X86_64
             }
         }
 
-        /// <summary>Allocates and links a zeroed default-deny 4 KiB VT-d Context Table for <paramref name="bus"/> if not already present.</summary>
+        /// <summary>Allocates and links a zeroed default-deny 4 KB VT-d Context Table for <paramref name="bus"/> if not already present.</summary>
         /// <param name="rootVirt">Higher-half pointer to the 256-entry Root Table.</param>
         /// <param name="bus">PCI bus number (0..255).</param>
         /// <param name="coherent">True when VT-d page walks snoop CPU caches.</param>
@@ -1120,7 +1120,7 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <param name="unit">Target VT-d hardware unit state.</param>
         /// <param name="bdf">16-bit PCI Bus/Device/Function identifier.</param>
         /// <param name="domainId">Non-zero hardware domain identifier when installing, or 0 for global flush.</param>
-        /// <param name="slptRootPhys">4 KiB physical root address of the device SLPT.</param>
+        /// <param name="slptRootPhys">4 KB physical root address of the device SLPT.</param>
         /// <param name="agawCode">VT-d AW encoding.</param>
         /// <param name="present">True to install active translation, or false to clear or restore RMRR continuity.</param>
         /// <param name="allowRmrrFallback">True to restore a non-quarantined device's permanent RMRR SLPT when <paramref name="present"/> is false.</param>

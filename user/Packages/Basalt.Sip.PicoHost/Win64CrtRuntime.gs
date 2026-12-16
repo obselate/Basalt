@@ -11,13 +11,13 @@ public shared class Win64CrtRuntime {
     /// Header magic guarding Win64 heap allocation metadata blocks.
     private const HeapBlockMagic uint64 = 0xBA5A48454150424CUL
 
-    /// Default arena VMO chunk size for the Win64 process heap (256 KiB).
+    /// Default arena VMO chunk size for the Win64 process heap (256 KB).
     private const HeapArenaBytes uint64 = 262144UL
 
     /// Maximum Win32 TLS slot indices supported per TEB (64 slots at TEB + 0x800).
     private const MaxTlsSlots uint32 = 64U
 
-    /// Byte offset inside each 4 KiB Windows TEB page storing the 64-entry TLS pointer array.
+    /// Byte offset inside each 4 KB Windows TEB page storing the 64-entry TLS pointer array.
     private const TebTlsSlotsOffset uint64 = 0x800UL
 
     /// Current arena bump allocation cursor.
@@ -440,7 +440,7 @@ public shared class Win64CrtRuntime {
         PicoSyncTable.SleepUntilTsc(slot, now + delta)
     }
 
-    /// Allocates a 16-byte-aligned heap block with a 16-byte [magic, size] prefix from tracked 256 KiB arenas.
+    /// Allocates a 16-byte-aligned heap block with a 16-byte [magic, size] prefix from tracked 256 KB arenas.
     /// @param reqBytes Requested payload byte count.
     /// @param zeroFill True to zero-fill the allocated payload.
     /// @returns Payload pointer, or 0 on allocation failure.

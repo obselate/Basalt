@@ -9,10 +9,10 @@ namespace Basalt.Verify
     /// <summary>Verifies PE32+ header integrity, W^X section flags, size budgets, Ring-0 vector hygiene, and /Brepro determinism.</summary>
     internal static class PeImageAudit
     {
-        /// <summary>Maximum allowed size of BOOTX64.EFI in bytes (512 KiB).</summary>
+        /// <summary>Maximum allowed size of BOOTX64.EFI in bytes (512 KB).</summary>
         internal const int MaxEfiBytes = 512 * 1024;
 
-        /// <summary>Maximum allowed size of each staged Ring-3 G# SIP binary in bytes (4 MiB).</summary>
+        /// <summary>Maximum allowed size of each staged Ring-3 G# SIP binary in bytes (4 MB).</summary>
         internal const int MaxSipBytes = 4 * 1024 * 1024;
 
         /// <summary>Matches x86_64 XMM, YMM, or ZMM register operands in llvm-objdump disassembly output.</summary>
@@ -436,7 +436,7 @@ namespace Basalt.Verify
             Console.WriteLine($"[VERIFY] Immutable ABI V1 snapshot ok (sha256={actual.Substring(0, 16)})");
         }
 
-        /// <summary>Statically verifies PE32+ headers, 4 KiB section alignment, strict W^X, COFF machine type, and binary size budget.</summary>
+        /// <summary>Statically verifies PE32+ headers, 4 KB section alignment, strict W^X, COFF machine type, and binary size budget.</summary>
         /// <param name="efiPath">Path to a PE32+ binary.</param>
         /// <param name="maxBytes">Maximum permitted binary size in bytes.</param>
         /// <param name="expectedMachine">Expected PE32+ COFF machine identifier (0x8664 for x86_64 or 0xAA64 for ARM64).</param>
@@ -477,7 +477,7 @@ namespace Basalt.Verify
             }
             if (expectedMachine == 0xAA64 && string.Equals(fileName, "BOOTAA64.EFI", StringComparison.OrdinalIgnoreCase) && sizeOfImage > 1024u * 1024u)
             {
-                throw new InvalidOperationException($"{fileName} SizeOfImage {sizeOfImage} exceeds 1 MiB kernel image budget");
+                throw new InvalidOperationException($"{fileName} SizeOfImage {sizeOfImage} exceeds 1 MB kernel image budget");
             }
             int secTable = peOffset + 24 + optHeaderSize;
             for (int i = 0; i < sectionCount; i++)
@@ -495,7 +495,7 @@ namespace Basalt.Verify
             Console.WriteLine($"[VERIFY] PE32+ W^X ok ({fileName}: machine=0x{machine:X4}, {sectionCount} sections, align={sectionAlign}, size={bytes.Length} bytes, img={sizeOfImage} bytes)");
         }
 
-        /// <summary>Statically verifies static x86_64 ELF64 headers, 4 KiB PT_LOAD alignment, strict W^X, and size budget.</summary>
+        /// <summary>Statically verifies static x86_64 ELF64 headers, 4 KB PT_LOAD alignment, strict W^X, and size budget.</summary>
         /// <param name="elfPath">Path to an ELF64 guest binary.</param>
         /// <param name="maxBytes">Maximum permitted binary size in bytes.</param>
         internal static void VerifyElf64WxAndSize(string elfPath, int maxBytes)

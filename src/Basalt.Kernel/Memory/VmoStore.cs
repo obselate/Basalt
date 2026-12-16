@@ -18,10 +18,10 @@ namespace Basalt.Kernel.Memory
         /// <summary>Task identifier owning the virtual address space.</summary>
         internal uint TaskId;
 
-        /// <summary>Starting 4 KiB-aligned Ring-3 virtual address of the mapping.</summary>
+        /// <summary>Starting 4 KB-aligned Ring-3 virtual address of the mapping.</summary>
         internal ulong UserVirt;
 
-        /// <summary>Number of contiguous 4 KiB pages mapped.</summary>
+        /// <summary>Number of contiguous 4 KB pages mapped.</summary>
         internal uint PageCount;
 
         /// <summary>Zero-based starting page index inside the backing VMO.</summary>
@@ -57,11 +57,11 @@ namespace Basalt.Kernel.Memory
         internal uint Pad;
     }
 
-    /// <summary>Represents one demand-paged 4 KiB overflow block storing up to 127 <see cref="VmoMappingEntry"/> records for a VMO.</summary>
+    /// <summary>Represents one demand-paged 4 KB overflow block storing up to 127 <see cref="VmoMappingEntry"/> records for a VMO.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct VmoMappingBlock
     {
-        /// <summary>4 KiB physical address of the next overflow block in the chain, or 0 at tail.</summary>
+        /// <summary>4 KB physical address of the next overflow block in the chain, or 0 at tail.</summary>
         internal ulong NextBlockPhys;
 
         /// <summary>Number of currently active <see cref="VmoMappingEntry"/> records in this block (0 to 127).</summary>
@@ -74,11 +74,11 @@ namespace Basalt.Kernel.Memory
         internal fixed byte Entries[127 * 32];
     }
 
-    /// <summary>Represents one demand-paged 4 KiB overflow block storing up to 255 <see cref="VmoDerivedHandleEntry"/> records for a VMO.</summary>
+    /// <summary>Represents one demand-paged 4 KB overflow block storing up to 255 <see cref="VmoDerivedHandleEntry"/> records for a VMO.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct VmoDerivedBlock
     {
-        /// <summary>4 KiB physical address of the next overflow block in the chain, or 0 at tail.</summary>
+        /// <summary>4 KB physical address of the next overflow block in the chain, or 0 at tail.</summary>
         internal ulong NextBlockPhys;
 
         /// <summary>Number of currently active <see cref="VmoDerivedHandleEntry"/> records in this block (0 to 255).</summary>
@@ -91,7 +91,7 @@ namespace Basalt.Kernel.Memory
         internal fixed byte Entries[255 * 16];
     }
 
-    /// <summary>Represents the kernel state of one Virtual Memory Object up to 32 GiB RAM (3-depth radix) or 64 GiB physical MMIO with inline plus demand-paged mapping and derived chains.</summary>
+    /// <summary>Represents the kernel state of one Virtual Memory Object up to 32 GB RAM (3-depth radix) or 64 GB physical MMIO with inline plus demand-paged mapping and derived chains.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct VmoObject
     {
@@ -104,7 +104,7 @@ namespace Basalt.Kernel.Memory
         /// <summary>Total page-rounded byte length of the VMO.</summary>
         internal ulong ByteSize;
 
-        /// <summary>Number of backing 4 KiB pages (up to 8,388,608 RAM or 16,777,216 MMIO).</summary>
+        /// <summary>Number of backing 4 KB pages (up to 8,388,608 RAM or 16,777,216 MMIO).</summary>
         internal uint PageCount;
 
         /// <summary>Non-zero once authoritative revocation has been invoked on this VMO.</summary>
@@ -128,19 +128,19 @@ namespace Basalt.Kernel.Memory
         /// <summary>Count of active derived capability handles referencing this VMO across inline and overflow blocks.</summary>
         internal uint ActiveDerivedCount;
 
-        /// <summary>Exact count of 4 KiB metadata pages owned by this VMO (radix L0/L1 pages plus mapping and derived overflow blocks).</summary>
+        /// <summary>Exact count of 4 KB metadata pages owned by this VMO (radix L0/L1 pages plus mapping and derived overflow blocks).</summary>
         internal uint MetadataPageCount;
 
         /// <summary>Count of active hardware IOMMU DMA bindings referencing this VMO.</summary>
         internal ushort DmaBindCount;
 
-        /// <summary>Radix tree depth for RAM VMOs (0 for inline up to 32 pages, 1 for up to 64 MiB, 2 for up to 32 GiB).</summary>
+        /// <summary>Radix tree depth for RAM VMOs (0 for inline up to 32 pages, 1 for up to 64 MB, 2 for up to 32 GB).</summary>
         internal byte RadixDepth;
 
         /// <summary>Non-zero when this physical MMIO VMO maps using PAT PA4 Write-Combining rather than UC.</summary>
         internal byte IsWriteCombining;
 
-        /// <summary>Non-zero 4 KiB-aligned physical base address for non-RAM physical MMIO VMOs (such as UEFI GOP), or 0 for RAM VMOs.</summary>
+        /// <summary>Non-zero 4 KB-aligned physical base address for non-RAM physical MMIO VMOs (such as UEFI GOP), or 0 for RAM VMOs.</summary>
         internal ulong MmioPhysBase;
 
         /// <summary>Physical head pointer of the demand-paged <see cref="VmoMappingBlock"/> overflow chain, or 0 when empty.</summary>
@@ -171,22 +171,22 @@ namespace Basalt.Kernel.Memory
         /// <summary>Number of inline derived handle entries embedded directly inside <see cref="VmoObject"/>.</summary>
         internal const int InlineDerivedCount = 4;
 
-        /// <summary>Number of <see cref="VmoMappingEntry"/> records stored per 4 KiB <see cref="VmoMappingBlock"/>.</summary>
+        /// <summary>Number of <see cref="VmoMappingEntry"/> records stored per 4 KB <see cref="VmoMappingBlock"/>.</summary>
         internal const int MappingsPerOverflowBlock = 127;
 
-        /// <summary>Number of <see cref="VmoDerivedHandleEntry"/> records stored per 4 KiB <see cref="VmoDerivedBlock"/>.</summary>
+        /// <summary>Number of <see cref="VmoDerivedHandleEntry"/> records stored per 4 KB <see cref="VmoDerivedBlock"/>.</summary>
         internal const int DerivedPerOverflowBlock = 255;
 
         /// <summary>Maximum number of top-level radix slots inside <see cref="VmoObject.FrameListPages"/>.</summary>
         internal const uint MaxTopRadixSlots = 32u;
 
-        /// <summary>Maximum number of 4 KiB pages stored at radix depth 1 (32 * 512 = 16,384 pages = 64 MiB).</summary>
+        /// <summary>Maximum number of 4 KB pages stored at radix depth 1 (32 * 512 = 16,384 pages = 64 MB).</summary>
         internal const uint MaxDepth1Pages = MaxTopRadixSlots * 512u;
 
-        /// <summary>Maximum number of 4 KiB backing pages supported per RAM VMO (32 * 512 * 512 = 8,388,608 pages = 32 GiB).</summary>
+        /// <summary>Maximum number of 4 KB backing pages supported per RAM VMO (32 * 512 * 512 = 8,388,608 pages = 32 GB).</summary>
         internal const uint MaxPagesPerVmo = MaxTopRadixSlots * 512u * 512u;
 
-        /// <summary>Maximum number of 4 KiB pages supported per contiguous physical MMIO VMO (16,777,216 pages = 64 GiB).</summary>
+        /// <summary>Maximum number of 4 KB pages supported per contiguous physical MMIO VMO (16,777,216 pages = 64 GB).</summary>
         internal const uint MaxMmioPagesPerVmo = 16u * 1024u * 1024u;
 
         /// <summary>Exclusive upper virtual address allowed for Ring-3 VmoMap calls, protecting kernel-managed thread stacks and trampoline.</summary>
@@ -195,7 +195,7 @@ namespace Basalt.Kernel.Memory
         /// <summary>Exclusive upper virtual address allowed for kernel-internal thread stack VMO mappings.</summary>
         internal const ulong SystemUserMapMax = 0x0000_7FFF_FFFF_0000UL;
 
-        /// <summary>Standard 4 KiB page size in bytes.</summary>
+        /// <summary>Standard 4 KB page size in bytes.</summary>
         private const ulong Page4K = 0x1000UL;
 
         /// <summary>Rank-3 IRQ-safe ticket spinlock protecting VMO descriptors, mappings, derived handles, and user page tables.</summary>
@@ -218,9 +218,9 @@ namespace Basalt.Kernel.Memory
             {
                 return;
             }
-            ulong ramMiB = (PhysicalAllocator.TotalFrameCount + 255UL) >> 8;
+            ulong ramMB = (PhysicalAllocator.TotalFrameCount + 255UL) >> 8;
             int cap = 2048;
-            while (cap < 65536 && (ulong)(cap * 2) <= ramMiB * 16UL)
+            while (cap < 65536 && (ulong)(cap * 2) <= ramMB * 16UL)
             {
                 cap *= 2;
             }
@@ -657,10 +657,10 @@ namespace Basalt.Kernel.Memory
             return vmo->Active != 0 ? vmo->ByteSize : 0UL;
         }
 
-        /// <summary>Reads the backing 4 KiB physical frame address for <paramref name="pageIndex"/> inside <paramref name="vmo"/>.</summary>
+        /// <summary>Reads the backing 4 KB physical frame address for <paramref name="pageIndex"/> inside <paramref name="vmo"/>.</summary>
         /// <param name="vmo">Active VMO descriptor.</param>
         /// <param name="pageIndex">Zero-based backing page index below <see cref="VmoObject.PageCount"/>.</param>
-        /// <returns>4 KiB-aligned physical backing frame address, or 0 if out of range.</returns>
+        /// <returns>4 KB-aligned physical backing frame address, or 0 if out of range.</returns>
         internal static ulong GetBackingFramePhys(VmoObject* vmo, uint pageIndex)
         {
             if (vmo == null || pageIndex >= vmo->PageCount)
@@ -708,10 +708,10 @@ namespace Basalt.Kernel.Memory
             return ((ulong*)PhysicalAllocator.PhysToVirt(l0Phys))[pageIndex & 511u];
         }
 
-        /// <summary>Writes the backing 4 KiB physical frame address for <paramref name="pageIndex"/> inside <paramref name="vmo"/>.</summary>
+        /// <summary>Writes the backing 4 KB physical frame address for <paramref name="pageIndex"/> inside <paramref name="vmo"/>.</summary>
         /// <param name="vmo">Active VMO descriptor.</param>
         /// <param name="pageIndex">Zero-based backing page index.</param>
-        /// <param name="framePhys">4 KiB-aligned physical backing frame address.</param>
+        /// <param name="framePhys">4 KB-aligned physical backing frame address.</param>
         private static void SetBackingFramePhys(VmoObject* vmo, uint pageIndex, ulong framePhys)
         {
             if (vmo->RadixDepth == 0)
@@ -757,7 +757,7 @@ namespace Basalt.Kernel.Memory
 
         /// <summary>Allocates backing frames and 3-depth radix metadata pages for a new RAM VMO descriptor while holding <see cref="VmoLock"/>.</summary>
         /// <param name="ownerTaskId">One-based owning task identifier.</param>
-        /// <param name="byteLength">Requested byte length, rounded up to 4 KiB pages (up to 32 GiB).</param>
+        /// <param name="byteLength">Requested byte length, rounded up to 4 KB pages (up to 32 GB).</param>
         /// <param name="internalOwned">Non-zero for kernel-internal VMOs with no Ring-3 root handle.</param>
         /// <param name="outVmoId">Receives the zero-based VMO slot identifier on success.</param>
         /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
@@ -924,7 +924,7 @@ namespace Basalt.Kernel.Memory
 
         /// <summary>Allocates a kernel-internal VMO owned by <paramref name="ownerTaskId"/> without consuming a Ring-3 handle slot.</summary>
         /// <param name="ownerTaskId">One-based owning task identifier.</param>
-        /// <param name="byteLength">Requested byte length, rounded up to 4 KiB pages.</param>
+        /// <param name="byteLength">Requested byte length, rounded up to 4 KB pages.</param>
         /// <param name="outVmoId">Receives the zero-based VMO slot identifier on success.</param>
         /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
         internal static KernelStatus CreateInternal(uint ownerTaskId, ulong byteLength, out uint outVmoId)
@@ -943,7 +943,7 @@ namespace Basalt.Kernel.Memory
 
         /// <summary>Allocates a kernel-internal VMO while holding <see cref="TaskManager.TaskLock"/> and <see cref="VmoLock"/>.</summary>
         /// <param name="ownerTaskId">One-based owning task identifier.</param>
-        /// <param name="byteLength">Requested byte length, rounded up to 4 KiB pages.</param>
+        /// <param name="byteLength">Requested byte length, rounded up to 4 KB pages.</param>
         /// <param name="outVmoId">Receives the zero-based VMO slot identifier on success.</param>
         /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
         internal static KernelStatus CreateInternalLocked(uint ownerTaskId, ulong byteLength, out uint outVmoId)
@@ -953,7 +953,7 @@ namespace Basalt.Kernel.Memory
 
         /// <summary>Allocates a zero-filled VMO and inserts a handle into <paramref name="caller"/> under TaskLock and VmoLock.</summary>
         /// <param name="caller">Task invoking VmoCreate.</param>
-        /// <param name="byteLength">Requested byte length, rounded up to 4 KiB pages.</param>
+        /// <param name="byteLength">Requested byte length, rounded up to 4 KB pages.</param>
         /// <param name="flags">Reserved creation flags (must be zero).</param>
         /// <param name="outHandle">Receives the newly created 64-bit capability handle on success.</param>
         /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
@@ -973,7 +973,7 @@ namespace Basalt.Kernel.Memory
 
         /// <summary>Creates a VMO while the caller holds both <see cref="TaskManager.TaskLock"/> and <see cref="VmoLock"/>.</summary>
         /// <param name="caller">Task owning the new VMO.</param>
-        /// <param name="byteLength">Requested byte length, rounded up to 4 KiB pages.</param>
+        /// <param name="byteLength">Requested byte length, rounded up to 4 KB pages.</param>
         /// <param name="flags">Reserved creation flags (must be zero).</param>
         /// <param name="outHandle">Receives the newly created 64-bit capability handle on success.</param>
         /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
@@ -1007,8 +1007,8 @@ namespace Basalt.Kernel.Memory
 
         /// <summary>Creates a capability VMO backed by a contiguous physical MMIO region (such as UEFI GOP) without allocating or freeing RAM frames.</summary>
         /// <param name="owner">Task receiving the root physical MMIO VMO handle (Read, Write, Map, Grant, Transfer, Manage without Execute).</param>
-        /// <param name="physBase">4 KiB-aligned non-zero physical base address of the MMIO window.</param>
-        /// <param name="byteLength">Requested byte length rounded up to 4 KiB pages (up to 64 MiB).</param>
+        /// <param name="physBase">4 KB-aligned non-zero physical base address of the MMIO window.</param>
+        /// <param name="byteLength">Requested byte length rounded up to 4 KB pages (up to 64 MB).</param>
         /// <param name="writeCombining">True to map Ring-3 views with PAT PA4 Write-Combining, or false for strongly uncacheable UC.</param>
         /// <param name="outHandle">Receives the packed 64-bit capability handle on success.</param>
         /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
@@ -1033,8 +1033,8 @@ namespace Basalt.Kernel.Memory
 
         /// <summary>Creates a physical MMIO VMO while holding <see cref="TaskManager.TaskLock"/> and <see cref="VmoLock"/>.</summary>
         /// <param name="owner">Task owning the new physical MMIO VMO.</param>
-        /// <param name="physBase">4 KiB-aligned non-zero physical base address.</param>
-        /// <param name="byteLength">Requested byte length rounded up to 4 KiB pages.</param>
+        /// <param name="physBase">4 KB-aligned non-zero physical base address.</param>
+        /// <param name="byteLength">Requested byte length rounded up to 4 KB pages.</param>
         /// <param name="writeCombining">True for PAT PA4 Write-Combining, false for UC.</param>
         /// <param name="outHandle">Receives the packed 64-bit capability handle on success.</param>
         /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
@@ -1442,9 +1442,9 @@ namespace Basalt.Kernel.Memory
         /// <param name="caller">Task invoking VmoMap.</param>
         /// <param name="taskHandle">Target task capability handle, or 0 for <paramref name="caller"/> itself.</param>
         /// <param name="vmoHandle">Capability handle referencing the VMO to map.</param>
-        /// <param name="vaddrHint">4 KiB-aligned Ring-3 virtual address inside the user VMO window.</param>
-        /// <param name="offset">4 KiB-aligned byte offset into the VMO.</param>
-        /// <param name="length">4 KiB-aligned mapping length in bytes.</param>
+        /// <param name="vaddrHint">4 KB-aligned Ring-3 virtual address inside the user VMO window.</param>
+        /// <param name="offset">4 KB-aligned byte offset into the VMO.</param>
+        /// <param name="length">4 KB-aligned mapping length in bytes.</param>
         /// <param name="prot">Requested page protection flags.</param>
         /// <param name="outMappedVaddr">Receives the mapped Ring-3 virtual base address on success.</param>
         /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
@@ -1473,9 +1473,9 @@ namespace Basalt.Kernel.Memory
         /// <summary>Maps a kernel-internal VMO by identifier into <paramref name="targetTask"/> under TaskLock and VmoLock.</summary>
         /// <param name="targetTask">Destination task address space.</param>
         /// <param name="vmoId">Zero-based VMO descriptor identifier.</param>
-        /// <param name="vaddrHint">4 KiB-aligned Ring-3 virtual address.</param>
-        /// <param name="offset">4 KiB-aligned byte offset into the VMO.</param>
-        /// <param name="length">4 KiB-aligned mapping length in bytes.</param>
+        /// <param name="vaddrHint">4 KB-aligned Ring-3 virtual address.</param>
+        /// <param name="offset">4 KB-aligned byte offset into the VMO.</param>
+        /// <param name="length">4 KB-aligned mapping length in bytes.</param>
         /// <param name="prot">Requested page protection flags.</param>
         /// <param name="allowSystemUserRange">True only for kernel-managed thread stacks above <see cref="UserMapMax"/>.</param>
         /// <param name="outMappedVaddr">Receives the mapped virtual base address on success.</param>
@@ -1505,9 +1505,9 @@ namespace Basalt.Kernel.Memory
         /// <summary>Maps a kernel-internal VMO by identifier while holding TaskLock and VmoLock.</summary>
         /// <param name="targetTask">Destination task address space.</param>
         /// <param name="vmoId">Zero-based VMO descriptor identifier.</param>
-        /// <param name="vaddrHint">4 KiB-aligned Ring-3 virtual address.</param>
-        /// <param name="offset">4 KiB-aligned byte offset into the VMO.</param>
-        /// <param name="length">4 KiB-aligned mapping length in bytes.</param>
+        /// <param name="vaddrHint">4 KB-aligned Ring-3 virtual address.</param>
+        /// <param name="offset">4 KB-aligned byte offset into the VMO.</param>
+        /// <param name="length">4 KB-aligned mapping length in bytes.</param>
         /// <param name="prot">Requested page protection flags.</param>
         /// <param name="allowSystemUserRange">True only for kernel-managed thread stacks above <see cref="UserMapMax"/>.</param>
         /// <param name="outMappedVaddr">Receives the mapped virtual base address on success.</param>
@@ -1534,9 +1534,9 @@ namespace Basalt.Kernel.Memory
         /// <param name="caller">Task invoking VmoMap.</param>
         /// <param name="taskHandle">Target task capability handle, or 0 for <paramref name="caller"/> itself.</param>
         /// <param name="vmoHandle">Capability handle referencing the VMO to map.</param>
-        /// <param name="vaddrHint">4 KiB-aligned Ring-3 virtual address.</param>
-        /// <param name="offset">4 KiB-aligned byte offset into the VMO.</param>
-        /// <param name="length">4 KiB-aligned mapping length in bytes.</param>
+        /// <param name="vaddrHint">4 KB-aligned Ring-3 virtual address.</param>
+        /// <param name="offset">4 KB-aligned byte offset into the VMO.</param>
+        /// <param name="length">4 KB-aligned mapping length in bytes.</param>
         /// <param name="prot">Requested page protection flags.</param>
         /// <param name="allowSystemUserRange">True only for kernel-internal thread stack mappings above <see cref="UserMapMax"/>.</param>
         /// <param name="outMappedVaddr">Receives the mapped Ring-3 virtual base address on success.</param>
@@ -1655,9 +1655,9 @@ namespace Basalt.Kernel.Memory
         /// <param name="targetTask">Destination task control block.</param>
         /// <param name="vmoId">Zero-based VMO descriptor identifier.</param>
         /// <param name="callerIsDerived">Non-zero when invoked through a derived grant handle.</param>
-        /// <param name="vaddrHint">4 KiB-aligned Ring-3 virtual start address.</param>
-        /// <param name="offset">4 KiB-aligned byte offset into the VMO.</param>
-        /// <param name="length">4 KiB-aligned byte length to unmap.</param>
+        /// <param name="vaddrHint">4 KB-aligned Ring-3 virtual start address.</param>
+        /// <param name="offset">4 KB-aligned byte offset into the VMO.</param>
+        /// <param name="length">4 KB-aligned byte length to unmap.</param>
         /// <param name="allowSystemUserRange">True only for kernel-managed stack mappings.</param>
         /// <param name="outUnmappedVaddr">Receives <paramref name="vaddrHint"/> on success.</param>
         /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
@@ -1826,7 +1826,7 @@ namespace Basalt.Kernel.Memory
         /// <param name="vaddrHint">Inclusive unmap start virtual address.</param>
         /// <param name="reqEnd">Exclusive unmap end virtual address.</param>
         /// <param name="startPage">Starting VMO page index at <paramref name="vaddrHint"/>.</param>
-        /// <param name="pageCount">Number of 4 KiB pages unmapped.</param>
+        /// <param name="pageCount">Number of 4 KB pages unmapped.</param>
         /// <param name="splitSlot">Preallocated right-half mapping slot used if an enclosing record is split.</param>
         /// <param name="splitBlock">Overflow block owning <paramref name="splitSlot"/>, or null when inline.</param>
         /// <returns>True when an enclosing mapping was split and the unmap scan can terminate immediately.</returns>
@@ -2025,9 +2025,9 @@ namespace Basalt.Kernel.Memory
         /// <param name="targetTask">Destination task control block.</param>
         /// <param name="vmoId">Zero-based VMO descriptor identifier.</param>
         /// <param name="callerIsDerived">Non-zero when invoked through a derived grant handle.</param>
-        /// <param name="vaddrHint">4 KiB-aligned Ring-3 virtual start address.</param>
-        /// <param name="offset">4 KiB-aligned byte offset into the VMO.</param>
-        /// <param name="length">4 KiB-aligned byte length to reprotect.</param>
+        /// <param name="vaddrHint">4 KB-aligned Ring-3 virtual start address.</param>
+        /// <param name="offset">4 KB-aligned byte offset into the VMO.</param>
+        /// <param name="length">4 KB-aligned byte length to reprotect.</param>
         /// <param name="baseProt">Validated target W^X protection mask without Replace.</param>
         /// <param name="allowSystemUserRange">True only for kernel-managed stack mappings.</param>
         /// <param name="outMappedVaddr">Receives <paramref name="vaddrHint"/> on success.</param>
@@ -2121,9 +2121,9 @@ namespace Basalt.Kernel.Memory
         /// <param name="targetTask">Destination task control block.</param>
         /// <param name="vmoId">Zero-based VMO descriptor identifier.</param>
         /// <param name="isDerivedGrant">Non-zero when mapped through an attenuated grant handle.</param>
-        /// <param name="vaddrHint">4 KiB-aligned Ring-3 virtual address.</param>
-        /// <param name="offset">4 KiB-aligned byte offset into the VMO.</param>
-        /// <param name="length">4 KiB-aligned mapping length in bytes.</param>
+        /// <param name="vaddrHint">4 KB-aligned Ring-3 virtual address.</param>
+        /// <param name="offset">4 KB-aligned byte offset into the VMO.</param>
+        /// <param name="length">4 KB-aligned mapping length in bytes.</param>
         /// <param name="prot">Requested page protection flags.</param>
         /// <param name="allowSystemUserRange">True only for kernel-managed thread stacks above <see cref="UserMapMax"/>.</param>
         /// <param name="outMappedVaddr">Receives the mapped virtual address on success.</param>

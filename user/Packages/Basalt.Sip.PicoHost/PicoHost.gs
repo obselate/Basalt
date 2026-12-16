@@ -5,13 +5,13 @@ import System.Runtime.InteropServices
 
 /// In-process Ring-3 G# Library-OS SIP hosting unmodified Linux ELF64 and Windows PE32+ guests via Call 11 trap reflection.
 public shared class PicoHostProgram {
-    /// Virtual address of the 4 KiB VMO holding the thread PicoTrapFrame and host unwind slots.
+    /// Virtual address of the 4 KB VMO holding the thread PicoTrapFrame and host unwind slots.
     public const TrapFrameVaddr uint64 = 0x0000007001100000UL
 
-    /// Virtual base address of the guard-paged 16 KiB trap-handler stack VMO.
+    /// Virtual base address of the guard-paged 16 KB trap-handler stack VMO.
     public const HandlerStackBase uint64 = 0x0000007001201000UL
 
-    /// Byte size of the dedicated Ring-3 trap-handler stack VMO (16 KiB).
+    /// Byte size of the dedicated Ring-3 trap-handler stack VMO (16 KB).
     public const HandlerStackBytes uint64 = 16384UL
 
     /// Starting virtual base address for dynamic guest mmap and NtAllocateVirtualMemory allocations.
@@ -35,7 +35,7 @@ public shared class PicoHostProgram {
     /// One-based Pico worker identifier used for Linux PID and TID responses.
     public var WorkerId uint64 = 1UL
 
-    /// Next 4 KiB-aligned virtual address for anonymous guest VMO allocations.
+    /// Next 4 KB-aligned virtual address for anonymous guest VMO allocations.
     public var AllocCursor uint64 = 0UL
 
     /// Current Linux brk program break virtual address.

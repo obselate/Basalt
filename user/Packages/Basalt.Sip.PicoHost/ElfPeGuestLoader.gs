@@ -13,16 +13,16 @@ public shared class ElfPeGuestLoader {
     /// Guard-paged guest main stack mapped base address (lower guard at 0x60_0000_0000).
     public const GuestStackBase uint64 = 0x0000006000001000UL
 
-    /// Byte size of the Stage 4 guest initial stack VMO (16 KiB).
+    /// Byte size of the Stage 4 guest initial stack VMO (16 KB).
     public const GuestStackBytes uint64 = 16384UL
 
-    /// Byte size of the Wave 3D/4A Linux ELF64 initial main stack VMO (512 KiB).
+    /// Byte size of the Wave 3D/4A Linux ELF64 initial main stack VMO (512 KB).
     public const LinuxMainStackBytes uint64 = 524288UL
 
-    /// Byte size of the Wave 3D/4A Windows PE32+ initial main stack VMO (64 KiB).
+    /// Byte size of the Wave 3D/4A Windows PE32+ initial main stack VMO (64 KB).
     public const Win64MainStackBytes uint64 = 65536UL
 
-    /// Default virtual load bias applied to position-independent ET_DYN ELF64 executables (256 MiB).
+    /// Default virtual load bias applied to position-independent ET_DYN ELF64 executables (256 MB).
     public const ElfPieLoadBias uint64 = 0x0000000010000000UL
 
     /// Fixed virtual load bias applied to the Ring-3 ELF64 PT_INTERP dynamic linker (LDBASALT.SO).
@@ -34,10 +34,10 @@ public shared class ElfPeGuestLoader {
     /// Mapped virtual address of the synthetic Windows x64 TEB and PEB page.
     public const GuestTebBase uint64 = 0x0000006000100000UL
 
-    /// Standard 4 KiB page mask clearing low 12 offset bits.
+    /// Standard 4 KB page mask clearing low 12 offset bits.
     public const PageMask uint64 = 0xFFFFFFFFFFFFF000UL
 
-    /// Standard 4 KiB page size in bytes.
+    /// Standard 4 KB page size in bytes.
     public const Page4K uint64 = 4096UL
 
     /// Parses and W^X-loads an unmodified static x86_64 ELF64 executable from rawImageAddr into the current Pico-process.
@@ -517,7 +517,7 @@ public shared class ElfPeGuestLoader {
     /// Maps a PE32+ executable or user-mode DLL at its preferred base or <paramref name="targetBaseOverride"/> with W^X, DIR64 relocations, and IAT resolution.
     /// @param rawImageAddr Virtual address of the raw PE32+ file bytes.
     /// @param rawLength Exact raw PE32+ file byte length.
-    /// @param targetBaseOverride Explicit 4 KiB-aligned target base address for relocation, or 0 to use ImageBase.
+    /// @param targetBaseOverride Explicit 4 KB-aligned target base address for relocation, or 0 to use ImageBase.
     /// @param resolveImports True to patch DataDirectory[1] IAT imports during staging.
     /// @param entryRip Receives the relocated entry point address (or 0 if AddressOfEntryPoint is 0).
     /// @param actualBase Receives the mapped virtual base address of the PE32+ image.
@@ -718,7 +718,7 @@ public shared class ElfPeGuestLoader {
     /// @param relocDelta Signed relocation delta (targetBase - preferredBase).
     /// @param rawSrc Source pointer to section raw bytes.
     /// @param fileBytes Number of section bytes to copy.
-    /// @param pageBase Target 4 KiB-aligned guest virtual base address.
+    /// @param pageBase Target 4 KB-aligned guest virtual base address.
     /// @param sectionRva Section virtual RVA relative to ImageBase.
     /// @param mapBytes Page-rounded total virtual mapping size.
     /// @param isWrite True for writable non-executable sections.
@@ -1058,7 +1058,7 @@ public shared class ElfPeGuestLoader {
     /// Maps one guest segment with strict W^X enforcement, revoking any temporary RW staging mapping before RX/RO mapping.
     /// @param rawSrc Source address of raw segment bytes in the raw guest image VMO.
     /// @param fileBytes Number of initialized file bytes to copy.
-    /// @param pageBase Target 4 KiB-aligned guest virtual base address.
+    /// @param pageBase Target 4 KB-aligned guest virtual base address.
     /// @param leadPad Byte offset within the first mapped page where rawSrc begins.
     /// @param mapBytes Page-rounded total virtual mapping size in bytes.
     /// @param isWrite True for writable non-executable data segments.
@@ -1086,7 +1086,7 @@ public shared class ElfPeGuestLoader {
     /// Maps one guest segment with strict W^X enforcement using an explicit temporary RW staging virtual base address.
     /// @param rawSrc Source address of raw segment bytes in the raw guest image VMO.
     /// @param fileBytes Number of initialized file bytes to copy.
-    /// @param pageBase Target 4 KiB-aligned guest virtual base address.
+    /// @param pageBase Target 4 KB-aligned guest virtual base address.
     /// @param leadPad Byte offset within the first mapped page where rawSrc begins.
     /// @param mapBytes Page-rounded total virtual mapping size in bytes.
     /// @param isWrite True for writable non-executable data segments.

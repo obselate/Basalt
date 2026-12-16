@@ -23,7 +23,7 @@ public shared class SupervisorProgram {
 
     /// Entry point invoked by SipStart with BasaltBootInfo and root system control VMO virtual addresses.
     /// @param bootInfoVaddr Virtual base address of the read-only BasaltBootInfo VMO.
-    /// @param resultVaddr Virtual base address of the 4 KiB root control and telemetry VMO.
+    /// @param resultVaddr Virtual base address of the 4 KB root control and telemetry VMO.
     @UnmanagedCallersOnly(EntryPoint = "SipMain")
     public func Main(bootInfoVaddr uint64, resultVaddr uint64) void {
         if SipAbi.ReadU64(bootInfoVaddr + 0x00UL) != SipAbi.BootInfoMagic {
@@ -34,7 +34,7 @@ public shared class SupervisorProgram {
 
     /// Validates BasaltBootInfo v1 and runs either live interactive Base OS boot or automated system qualification.
     /// @param bootInfoVaddr Virtual base address of the read-only BasaltBootInfo VMO.
-    /// @param resultVaddr Virtual base address of the 4 KiB root control VMO.
+    /// @param resultVaddr Virtual base address of the 4 KB root control VMO.
     private func RunRootBootSupervisor(bootInfoVaddr uint64, resultVaddr uint64) void {
         let serviceEp = SipAbi.ReadU64(resultVaddr + 0x50UL)
         RootSystemConsole.Init(serviceEp, resultVaddr)
@@ -805,9 +805,9 @@ public shared class SupervisorProgram {
         PackageServiceHost.Prewarm()
     }
 
-    /// Maps and unmaps one 4 KiB page at <paramref name="vaddr"/> to materialize its intermediate page-table frame.
-    /// @param vmo Temporary 4 KiB VMO handle.
-    /// @param vaddr 4 KiB-aligned Ring-3 scratch virtual address.
+    /// Maps and unmaps one 4 KB page at <paramref name="vaddr"/> to materialize its intermediate page-table frame.
+    /// @param vmo Temporary 4 KB VMO handle.
+    /// @param vaddr 4 KB-aligned Ring-3 scratch virtual address.
     private func TouchSysqualWindow(vmo uint64, vaddr uint64) void {
         var mapped uint64 = 0UL
         if SipAbi.VmoMap(0UL, vmo, vaddr, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) == 0L {

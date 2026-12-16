@@ -74,7 +74,7 @@ public shared class InputNetworkProtocol {
     /// NET.IP RPC sending an inline up-to-16-byte UDP datagram and awaiting one UDP reply datagram on localPort.
     public const NetOpUdpExchange uint32 = 0x703U
 
-    /// NET.IP RPC performing a full 3-way TCP handshake, sending reqLen bytes from a transferred 4 KiB VMO, receiving response bytes at +2048, and closing via FIN-ACK.
+    /// NET.IP RPC performing a full 3-way TCP handshake, sending reqLen bytes from a transferred 4 KB VMO, receiving response bytes at +2048, and closing via FIN-ACK.
     public const NetOpTcpExchange uint32 = 0x704U
 
     /// NET.IP RPC resolving a UTF-8 hostname stored at RingPathOffset into an IPv4 A record or IPv6 AAAA record (when NetFlagResolveAaaa is set).
@@ -125,10 +125,10 @@ public shared class InputNetworkProtocol {
     /// NET.IP request flag instructing NetOpResolveDns to request an IPv6 AAAA record instead of IPv4 A.
     public const NetFlagResolveAaaa uint32 = 16U
 
-    /// Byte offset inside a 4 KiB client session ring storing an optional 32-byte pinned Ed25519 root CA public key.
+    /// Byte offset inside a 4 KB client session ring storing an optional 32-byte pinned Ed25519 root CA public key.
     public const PinnedKeyRingOffset uint64 = 0xC40UL
 
-    /// Byte offset inside a 4 KiB client session ring storing up to 512 bytes of UTF-8 HTTPS request path.
+    /// Byte offset inside a 4 KB client session ring storing up to 512 bytes of UTF-8 HTTPS request path.
     public const UrlPathRingOffset uint64 = 0xC80UL
 
     /// Maximum byte length of a UTF-8 HTTPS request path stored at UrlPathRingOffset.
@@ -146,10 +146,10 @@ public shared class InputNetworkProtocol {
     /// Deterministic Ed25519 Root CA public key word 3 derived from SHA-512("Basalt-Root-CA-Ed25519-v1").
     public const DefaultRootCaPub3 uint64 = 0x6E2868096A352246UL
 
-    /// Byte size of the shared NET.USB SPSC Ethernet packet ring VMO (128 KiB).
+    /// Byte size of the shared NET.USB SPSC Ethernet packet ring VMO (128 KB).
     public const UsbNetRingVmoBytes uint64 = 131072UL
 
-    /// Magic signature validating an initialized NET.USB 128 KiB packet ring VMO header.
+    /// Magic signature validating an initialized NET.USB 128 KB packet ring VMO header.
     public const UsbNetRingMagic uint64 = 0xBA5A174E45545553UL
 
     /// Slot count for both RX and TX Ethernet frame rings inside the NET.USB shared VMO.

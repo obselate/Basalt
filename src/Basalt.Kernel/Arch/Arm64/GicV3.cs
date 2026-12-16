@@ -13,11 +13,11 @@ namespace Basalt.Kernel.Arch.Arm64
         internal fixed byte Vectors[1024];
     }
 
-    /// <summary>Fixed 64-slot table recording pre-allocated 4 KiB Interrupt Translation Tables per PCIe ITS DeviceID.</summary>
+    /// <summary>Fixed 64-slot table recording pre-allocated 4 KB Interrupt Translation Tables per PCIe ITS DeviceID.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct ItsDeviceIttStorage
     {
-        /// <summary>Physical addresses of pre-allocated 4 KiB ITT frames (indexed by device slot 0..63).</summary>
+        /// <summary>Physical addresses of pre-allocated 4 KB ITT frames (indexed by device slot 0..63).</summary>
         internal fixed ulong IttPhys[64];
 
         /// <summary>Registered ITS DeviceIDs mapped via MAPD, or 0xFFFFFFFF when unmapped.</summary>
@@ -54,10 +54,10 @@ namespace Basalt.Kernel.Arch.Arm64
         /// <summary>True once the GICv3 ITS command queue, tables, and CPU 0 LPI redistributor are active.</summary>
         internal static bool ItsActive;
 
-        /// <summary>Physical base address of the 64 KiB-aligned ITS command queue.</summary>
+        /// <summary>Physical base address of the 64 KB-aligned ITS command queue.</summary>
         private static ulong _itsCmdQueuePhys;
 
-        /// <summary>Current write byte offset into the 4 KiB ITS command queue (0..4095).</summary>
+        /// <summary>Current write byte offset into the 4 KB ITS command queue (0..4095).</summary>
         private static uint _itsCmdWriteOffset;
 
         /// <summary>Physical target address (or processor number) of CPU 0 Redistributor for ITS Collection 0.</summary>
@@ -223,7 +223,7 @@ namespace Basalt.Kernel.Arch.Arm64
         }
 
         /// <summary>Initializes CPU 0 LPI tables and GICv3 ITS so PCIe MSI-X interrupts deliver as LPIs 8192..9215.</summary>
-        /// <param name="maxDeviceSlots">Number of PCIe devices requiring pre-allocated 4 KiB ITT frames (capped at 64).</param>
+        /// <param name="maxDeviceSlots">Number of PCIe devices requiring pre-allocated 4 KB ITT frames (capped at 64).</param>
         /// <returns>True when GICv3 ITS and LPI delivery are active.</returns>
         internal static bool InitializeItsAndLpis(uint maxDeviceSlots)
         {
@@ -615,7 +615,7 @@ namespace Basalt.Kernel.Arch.Arm64
             return false;
         }
 
-        /// <summary>Appends a 32-byte ITS command to the 64 KiB command queue and updates GITS_CWRITER.</summary>
+        /// <summary>Appends a 32-byte ITS command to the 64 KB command queue and updates GITS_CWRITER.</summary>
         /// <param name="dw0">Command word 0.</param>
         /// <param name="dw1">Command word 1.</param>
         /// <param name="dw2">Command word 2.</param>
@@ -658,7 +658,7 @@ namespace Basalt.Kernel.Arch.Arm64
             return false;
         }
 
-        /// <summary>Walks the GICv3 Redistributor discovery range to find the 128 KiB frame matching <paramref name="mpidrAffinity"/>.</summary>
+        /// <summary>Walks the GICv3 Redistributor discovery range to find the 128 KB frame matching <paramref name="mpidrAffinity"/>.</summary>
         /// <param name="mpidrAffinity">Canonical Aff3:Aff2:Aff1:Aff0 processor affinity.</param>
         /// <returns>Physical base address of the matching GICR frame, or 0 if not found.</returns>
         private static ulong FindRedistributorForMpidr(ulong mpidrAffinity)
@@ -694,7 +694,7 @@ namespace Basalt.Kernel.Arch.Arm64
         }
 
         /// <summary>Maps an MMIO physical range of <paramref name="byteLength"/> bytes as Device-nGnRnE in the higher-half direct map.</summary>
-        /// <param name="basePhys">4 KiB-aligned physical base address.</param>
+        /// <param name="basePhys">4 KB-aligned physical base address.</param>
         /// <param name="byteLength">Byte length to map.</param>
         private static void MapMmioRange(ulong basePhys, ulong byteLength)
         {
@@ -739,9 +739,9 @@ namespace Basalt.Kernel.Arch.Arm64
             }
         }
 
-        /// <summary>Allocates a naturally aligned zeroed contiguous run of <paramref name="frameCount"/> 4 KiB frames and frees any alignment trim frames.</summary>
-        /// <param name="frameCount">Number of contiguous 4 KiB frames required.</param>
-        /// <param name="alignFrames">Power-of-two alignment in 4 KiB frames.</param>
+        /// <summary>Allocates a naturally aligned zeroed contiguous run of <paramref name="frameCount"/> 4 KB frames and frees any alignment trim frames.</summary>
+        /// <param name="frameCount">Number of contiguous 4 KB frames required.</param>
+        /// <param name="alignFrames">Power-of-two alignment in 4 KB frames.</param>
         /// <returns>Aligned base physical address, or 0 if unavailable.</returns>
         internal static ulong AllocAlignedZeroContiguous4K(uint frameCount, uint alignFrames)
         {

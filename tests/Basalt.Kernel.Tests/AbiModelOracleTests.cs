@@ -279,16 +279,16 @@ namespace Basalt.Kernel.Tests
             ulong[] maxVmoFrames = CaptureVmoBackingFrames(sup, maxDmaVmo, QuarantinePages);
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 0UL, PageTables.Page4K, 0UL, 0UL, 0UL, 0UL, 0UL, 33UL, out ulong dmaVmo2, out _) == KernelStatus.Ok, "Create dmaVmo2 failed");
             ulong[] dmaVmo2Frames = CaptureVmoBackingFrames(sup, dmaVmo2, 1u);
-            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 12UL, dev2Cap, maxDmaVmo, 0x6_0000_0000UL, (ulong)DmaRights.ReadWrite, 0UL, 0UL, 34UL, out _, out _) == KernelStatus.Ok, "dev2 initial 16 MiB DMA bind failed");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 12UL, dev2Cap, maxDmaVmo, 0x6_0000_0000UL, (ulong)DmaRights.ReadWrite, 0UL, 0UL, 34UL, out _, out _) == KernelStatus.Ok, "dev2 initial 16 MB DMA bind failed");
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 12UL, dev2Cap, dmaVmo2, 0x7_0000_0000UL, (ulong)DmaRights.ReadWrite, 0UL, 0UL, 34UL, out _, out _) == KernelStatus.Ok, "dev2 initial DMA bind 2 failed");
             KernelPlatform.FailNextIommuIotlbFlush = true;
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 12UL, dev2Cap, maxDmaVmo, 0x6_0000_0000UL, (ulong)DmaRights.None, 0UL, 0UL, 35UL, out _, out _) == KernelStatus.HardwareError, "Failed VT-d IOTLB flush during DmaNone unbind must return HardwareError");
             Assert(IommuDomainStore.GetDevicePtr(dev2Id)->PermanentlyQuarantined != 0u, "Failed VT-d IOTLB flush must permanently quarantine dev2");
-            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, maxDmaVmo, 1UL, 0UL, 0UL, 0UL, 0UL, 35UL, out _, out _) == KernelStatus.HardwareError, "Closing 16 MiB VMO tainted by selective unbind timeout must return HardwareError");
+            Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, maxDmaVmo, 1UL, 0UL, 0UL, 0UL, 0UL, 35UL, out _, out _) == KernelStatus.HardwareError, "Closing 16 MB VMO tainted by selective unbind timeout must return HardwareError");
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, maxDmaVmo, 1UL, 0UL, 0UL, 0UL, 0UL, 35UL, out _, out _) == KernelStatus.InvalidHandle, "Failing VMO close must consume handle slot");
             for (int p = 0; p < maxVmoFrames.Length; p++)
             {
-                Assert(IommuDomainStore.IsFrameQuarantined(maxVmoFrames[p]), $"16 MiB VMO backing frame {p} was not quarantined after selective unbind timeout");
+                Assert(IommuDomainStore.IsFrameQuarantined(maxVmoFrames[p]), $"16 MB VMO backing frame {p} was not quarantined after selective unbind timeout");
             }
             KernelPlatform.FailNextIommuDomainSync = true;
             Assert(SyscallContractCore.DispatchDualTargetCall(sup, 3UL, dmaVmo2, 1UL, 0UL, 0UL, 0UL, 0UL, 35UL, out _, out _) == KernelStatus.HardwareError, "Closing dmaVmo2 while VT-d domain sync fails must return HardwareError");
@@ -837,11 +837,11 @@ namespace Basalt.Kernel.Tests
             }
         }
 
-        /// <summary>Captures exact 4 KiB physical backing frame addresses for <paramref name="vmoHandle"/> under TaskLock and VmoLock.</summary>
+        /// <summary>Captures exact 4 KB physical backing frame addresses for <paramref name="vmoHandle"/> under TaskLock and VmoLock.</summary>
         /// <param name="owner">Task holding <paramref name="vmoHandle"/>.</param>
         /// <param name="vmoHandle">Packed VMO capability handle.</param>
         /// <param name="expectedPages">Expected page count.</param>
-        /// <returns>Array of 4 KiB physical frame addresses.</returns>
+        /// <returns>Array of 4 KB physical frame addresses.</returns>
         private static ulong[] CaptureVmoBackingFrames(TaskControlBlock* owner, ulong vmoHandle, uint expectedPages)
         {
             ulong[] frames = new ulong[expectedPages];
@@ -1536,7 +1536,7 @@ namespace Basalt.Kernel.Tests
 
         /// <summary>Registers a synthetic PCIe NVMe device descriptor in <see cref="IommuDomainStore"/>.</summary>
         /// <param name="bdf">16-bit PCI Bus/Device/Function requester identifier.</param>
-        /// <param name="bar0Phys">4 KiB-aligned simulated BAR0 physical base address.</param>
+        /// <param name="bar0Phys">4 KB-aligned simulated BAR0 physical base address.</param>
         /// <returns>One-based registered device identifier.</returns>
         private static uint RegisterSyntheticNvmeDevice(ushort bdf, ulong bar0Phys)
         {
