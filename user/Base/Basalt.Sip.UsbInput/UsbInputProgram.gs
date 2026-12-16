@@ -83,6 +83,7 @@ public shared class UsbInputProgram {
         }
 
         SipAbi.MemoryFence()
+        let readOnlyCompat = SipAbi.ReadU64(CtrlRingVaddr + 0x20UL) == 2UL
         let tscHz = SipAbi.ReadU64(CtrlRingVaddr + 0x28UL)
         let rawCtrlCount = SipAbi.ReadU64(CtrlRingVaddr + 0x30UL)
         let reqCtrlCount int32 = if rawCtrlCount == 0UL || rawCtrlCount > uint64(MaxControllers) {
@@ -160,6 +161,7 @@ public shared class UsbInputProgram {
 
         HidInputState.Reset()
         UsbMassStorage.ResetState()
+        UsbMassStorage.ReadOnlyLockout = readOnlyCompat
         UsbEthernetAdapter.ResetState()
         _ctrlCount = 0
         var lastErr uint64 = 0UL
@@ -190,7 +192,7 @@ public shared class UsbInputProgram {
         SipAbi.WriteU64(CtrlRingVaddr + 0x20UL, 1UL)
         SipAbi.WriteU64(
             CtrlRingVaddr + 0x38UL,
-            if UsbMassStorage.IsReady {
+            if UsbMassStorage.IsReady && !readOnlyCompat {
                 1UL
             } else {
                 0UL

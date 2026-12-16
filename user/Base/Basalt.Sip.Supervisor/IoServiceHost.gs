@@ -73,6 +73,9 @@ public shared class IoServiceHost {
     /// Calibrated TSC frequency in Hz from BasaltBootInfo passed to XHCI.EXE for bounded timeouts.
     private var _tscHz uint64 = 2000000000UL
 
+    /// Non-zero when profile=hwcheck read-only lockout is active for XHCI.EXE.
+    private var _readOnlyCompat uint32 = 0U
+
     /// Supervisor fault channel endpoint shared with ServiceBus.
     private var _faultEp uint64 = 0UL
 
@@ -208,6 +211,7 @@ public shared class IoServiceHost {
         _netImgVmo = 0UL
         _netImgBytes = 0UL
         LastStartError = 0UL
+        _readOnlyCompat = uint32((SipAbi.ReadU8(bootInfoVaddr + 0x1FUL) >> 5) & 1U)
         let rawTsc = SipAbi.ReadU64(bootInfoVaddr + 0x10UL)
         _tscHz = if rawTsc >= 1000000UL {
             rawTsc
@@ -654,7 +658,14 @@ public shared class IoServiceHost {
         }
 
         SipServiceProtocol.InitSessionRing(UsbCtrlRingBase, 1U)
-        SipAbi.WriteU64(UsbCtrlRingBase + 0x20UL, 0UL)
+        SipAbi.WriteU64(
+            UsbCtrlRingBase + 0x20UL,
+            if _readOnlyCompat != 0U {
+                2UL
+            } else {
+                0UL
+            }
+        )
         SipAbi.WriteU64(UsbCtrlRingBase + 0x28UL, _tscHz)
         SipAbi.WriteU64(UsbCtrlRingBase + 0x30UL, uint64(_xhciCount))
         SipAbi.WriteU64(UsbCtrlRingBase + 0x38UL, 0UL)

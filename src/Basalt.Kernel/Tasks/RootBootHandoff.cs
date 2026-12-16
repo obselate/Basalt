@@ -109,7 +109,8 @@ namespace Basalt.Kernel.Tasks
                 ((uint)(UefiBootVariables.SecureBootActive & 1u) << 1) |
                 ((uint)(UefiBootVariables.SetupModeActive & 1u) << 2) |
                 ((uint)(UefiSipImageReader.ActiveBootSlot & 1u) << 3) |
-                ((uint)(UefiBootVariables.NvramBootRegistered & 1u) << 4));
+                ((uint)(UefiBootVariables.NvramBootRegistered & 1u) << 4) |
+                ((uint)(config.HardwareCompat & 1u) << 5));
             hdr.DeviceTableOffset = deviceTableOffset;
             hdr.ImageTableOffset = imageTableOffset;
             hdr.SupervisorRole = config.Profile != 0u ? config.Profile : 10u;
@@ -372,6 +373,12 @@ namespace Basalt.Kernel.Tasks
             {
                 ulong arg = CpuNative.VolatileReadU64(_persistentResultPtr + 47);
                 CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);
+                FlightRecorder.Record(
+                    ArchHal.ReadCycleCounter(),
+                    FlightRecorder.PackTag4('H', 'A', 'L', 'T'),
+                    FlightRecorder.PackTag4('E', 'X', 'I', 'T'),
+                    arg,
+                    0UL);
                 byte exitCode = arg == 0UL ? (byte)0x10 : (byte)0x21;
                 if (arg == 0UL)
                 {
@@ -380,6 +387,7 @@ namespace Basalt.Kernel.Tasks
                 else
                 {
                     GopConsole.FillBanner(0x00CC2222u, 32);
+                    GopConsole.RenderBootFailureSummary("ROOT_HALT_FAIL", arg, 0UL);
                 }
                 Platform.KernelPlatform.HaltOrQemuExit(exitCode);
             }
@@ -394,6 +402,48 @@ namespace Basalt.Kernel.Tasks
                 {
                     ArchHal.SerialWriteAsciiBuffer(((byte*)_persistentResultPtr) + 0x400, (int)len);
                 }
+                CpuNative.VolatileWriteU64(_persistentResultPtr + 47, 0UL);
+                CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);
+                ChannelStore.Signal(_persistentSupTask, _persistentHostServiceEp, CpuNative.Rdtsc());
+                return;
+            }
+            if (cmd == 5UL)
+            {
+                ulong targetVmoHandle = CpuNative.VolatileReadU64(_persistentResultPtr + 47);
+                byte* snap = FlightRecorder.FinalizeSnapshot("LIVE", 0UL);
+                ulong written = 0UL;
+                if (targetVmoHandle != 0UL)
+                {
+                    if (VmoStore.WriteBytes(_persistentSupTask, targetVmoHandle, 0UL, snap, 4096UL) == KernelStatus.Ok)
+                    {
+                        written = 4096UL;
+                    }
+                }
+                else
+                {
+                    byte* dst = ((byte*)_persistentResultPtr) + 0x400;
+                    for (int i = 0; i < 1024; i++)
+                    {
+                        dst[i] = snap[FlightRecorderPage.SummaryByteOffset + i];
+                    }
+                    written = 1024UL;
+                }
+                CpuNative.VolatileWriteU64(_persistentResultPtr + 47, written);
+                CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);
+                ChannelStore.Signal(_persistentSupTask, _persistentHostServiceEp, CpuNative.Rdtsc());
+                return;
+            }
+            if (cmd == 6UL)
+            {
+                uint compatFlags = (uint)CpuNative.VolatileReadU64(_persistentResultPtr + 47);
+                ulong verifiedImgs = CpuNative.VolatileReadU64(_persistentResultPtr + 46);
+                FlightRecorder.Record(
+                    ArchHal.ReadCycleCounter(),
+                    FlightRecorder.PackTag4('C', 'O', 'M', 'P'),
+                    FlightRecorder.PackTag4('P', 'A', 'S', 'S'),
+                    compatFlags,
+                    verifiedImgs);
+                DiagnosticQrCard.RenderHardwareCompatCard(compatFlags, verifiedImgs);
                 CpuNative.VolatileWriteU64(_persistentResultPtr + 47, 0UL);
                 CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);
                 ChannelStore.Signal(_persistentSupTask, _persistentHostServiceEp, CpuNative.Rdtsc());

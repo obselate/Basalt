@@ -37,6 +37,9 @@ public shared class UsbMassStorage {
     /// True when a USB Mass Storage device with a verified dedicated GPT BasaltFS partition is active.
     public var IsReady bool = false
 
+    /// True when read-only hardware compatibility mode forbids all SCSI write and sync commands.
+    public var ReadOnlyLockout bool = false
+
     /// Active xHCI device Slot ID of the USB Mass Storage device, or 0 if absent.
     public var SlotId uint32 = 0U
 
@@ -85,6 +88,7 @@ public shared class UsbMassStorage {
     /// Resets all USB Mass Storage device and client buffer state prior to hardware initialization.
     public func ResetState() void {
         IsReady = false
+        ReadOnlyLockout = false
         SlotId = 0U
         _ownerCtrlIndex = -1
         _ownerDmaVirt = 0UL
@@ -376,6 +380,9 @@ public shared class UsbMassStorage {
                 return SipServiceProtocol.RpcErrInvalid
             }
             let isWrite = opCode == SipServiceProtocol.BlkOpWriteBlocks
+            if isWrite && ReadOnlyLockout {
+                return SipServiceProtocol.RpcErrDenied
+            }
             if isWrite && (_bufRights[flat] & SipAbi.DmaRead) == 0UL {
                 return SipServiceProtocol.RpcErrDenied
             }
@@ -422,6 +429,9 @@ public shared class UsbMassStorage {
         }
 
         if opCode == SipServiceProtocol.BlkOpFlush {
+            if ReadOnlyLockout {
+                return SipServiceProtocol.RpcErrDenied
+            }
             if !RunScsiSyncCache() {
                 return SipServiceProtocol.RpcErrIo
             }

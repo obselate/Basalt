@@ -28,6 +28,9 @@ public shared class AhciServiceHost {
     /// Last startup diagnostic status word recorded by StartAhciStack.
     public var LastStartError uint64 = 0UL
 
+    /// Non-zero when profile=hwcheck read-only lockout is active for AHCI.EXE.
+    private var _readOnlyCompat uint32 = 0U
+
     /// Calibrated TSC frequency in Hz from BasaltBootInfo passed to AHCI.EXE for bounded hardware timeouts.
     private var _tscHz uint64 = 2000000000UL
 
@@ -91,6 +94,7 @@ public shared class AhciServiceHost {
         _ahciImgBytes = 0UL
 
         let rawTsc = SipAbi.ReadU64(bootInfoVaddr + 0x10UL)
+        _readOnlyCompat = uint32((SipAbi.ReadU8(bootInfoVaddr + 0x1FUL) >> 5) & 1U)
         _tscHz = if rawTsc >= 1000000UL {
             rawTsc
         } else {
@@ -344,7 +348,14 @@ public shared class AhciServiceHost {
         SipAbi.WriteU64(AhciCtrlRingBase + 0x08UL, _activeAbarIdx)
         SipAbi.WriteU64(AhciCtrlRingBase + 0x10UL, _activeAbarSize)
         SipAbi.WriteU64(AhciCtrlRingBase + 0x18UL, _tscHz)
-        SipAbi.WriteU64(AhciCtrlRingBase + 0x20UL, 0UL)
+        SipAbi.WriteU64(
+            AhciCtrlRingBase + 0x20UL,
+            if _readOnlyCompat != 0U {
+                2UL
+            } else {
+                0UL
+            }
+        )
         SipAbi.MemoryFence()
 
         AhciLaunchTag = 0x3B070001UL + uint64(AhciRestartCount)

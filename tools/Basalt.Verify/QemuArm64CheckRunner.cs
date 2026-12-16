@@ -291,6 +291,7 @@ namespace Basalt.Verify
             RunArm64BaseInteractiveNvmeCheck(repoRoot, qemuPath, firmwarePath, isPflashRaw, baseEsp);
             RunArm64BaseSataAhciCheck(repoRoot, qemuPath, firmwarePath, isPflashRaw, baseEsp);
             RunArm64UsbInstallerCheck(repoRoot, qemuPath, firmwarePath, isPflashRaw, baseEsp);
+            RunArm64BaseHwCheckReadOnlyCheck(repoRoot, qemuPath, firmwarePath, isPflashRaw, baseEsp);
 
             if (!string.Equals(ProcessRunner.ComputeSha256(bootArm64Efi), expectedSha256, StringComparison.Ordinal))
             {
@@ -738,6 +739,94 @@ namespace Basalt.Verify
                 ]);
             }
             return args;
+        }
+
+        /// <summary>Boots ARM64 Shippable Base OS in read-only Hardware Compatibility Check mode (profile=hwcheck auto_halt=1) behind SMMUv3 against a 64 MiB SHA-256 canary NVMe disk and verifies zero bytes are modified on NVMe and ESP.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="qemuPath">Path to qemu-system-aarch64.</param>
+        /// <param name="firmwarePath">Path to edk2-aarch64 firmware.</param>
+        /// <param name="isPflashRaw">True to attach firmware via pflash.</param>
+        /// <param name="baseEsp">Path to artifacts/basalt-arm64-base-esp.img.</param>
+        private static void RunArm64BaseHwCheckReadOnlyCheck(
+            string repoRoot,
+            string qemuPath,
+            string firmwarePath,
+            bool isPflashRaw,
+            string baseEsp)
+        {
+            string hwEsp = Path.Combine(repoRoot, "artifacts", "basalt-arm64-hwcheck-esp.img");
+            string nvmeImg = Path.Combine(repoRoot, "artifacts", "basalt-arm64-hwcheck-nvme.img");
+            string serialLog = Path.Combine(repoRoot, "artifacts", "serial-arm64-hwcheck.log");
+            DualBootInstallerDiskHelper.BuildCustomBootCfgEsp(
+                baseEsp,
+                hwEsp,
+                "root=SUPERVISOR profile=hwcheck auto_halt=1\n",
+                out byte[] espShaBefore);
+            DualBootInstallerDiskHelper.BuildCanaryRawDisk(nvmeImg, 64, out byte[] nvmeShaBefore);
+            if (File.Exists(serialLog))
+            {
+                File.Delete(serialLog);
+            }
+
+            List<string> args = BuildCommonArm64Args(firmwarePath, isPflashRaw, hwEsp, serialLog, enableSmmuV3: true);
+            args.AddRange([
+                "-device", "ramfb",
+                "-device", "qemu-xhci,id=xhci,msix=on",
+                "-device", "usb-kbd,bus=xhci.0",
+                "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
+                "-device", "nvme,drive=nvmedisk,serial=hwcanary"
+            ]);
+
+            Console.WriteLine("[VERIFY] Launching QEMU ARM64 (TCG+SMMUv3) Shippable Base OS profile=hwcheck read-only canary check...");
+            using Process proc = StartQemu(qemuPath, args, repoRoot);
+            try
+            {
+                if (!proc.WaitForExit(150000))
+                {
+                    proc.Kill(entireProcessTree: true);
+                    throw new InvalidOperationException("ARM64 Shippable Base OS profile=hwcheck timed out waiting for PSCI auto_halt");
+                }
+                proc.WaitForExit();
+                string serialOut = File.Exists(serialLog) ? File.ReadAllText(serialLog) : string.Empty;
+                if (proc.ExitCode != 0 || !serialOut.Contains(PassExitMarker, StringComparison.Ordinal))
+                {
+                    Console.Error.WriteLine(serialOut);
+                    throw new InvalidOperationException($"ARM64 profile=hwcheck expected exit 0 and pass banner, got exit={proc.ExitCode}");
+                }
+                List<TelemetryEvent> events = TelemetryParser.Parse(serialOut);
+                AssertCommonArm64EarlyBootEvents(events, "arm64-hwcheck");
+                TelemetryEvent hwEv = TelemetryParser.RequirePass(events, "boot", "hwcompat");
+                if (hwEv.GetUInt64("readonly") != 1 ||
+                    hwEv.GetUInt64("nvme") != 1 ||
+                    hwEv.GetUInt64("xhci") != 1 ||
+                    hwEv.GetUInt64("iommu") != 1 ||
+                    hwEv.GetUInt64("images") != 7)
+                {
+                    Console.Error.WriteLine(serialOut);
+                    throw new InvalidOperationException($"ARM64 profile=hwcheck hwcompat fields mismatch (ro={hwEv.GetUInt64("readonly")} nvme={hwEv.GetUInt64("nvme")} xhci={hwEv.GetUInt64("xhci")} iommu={hwEv.GetUInt64("iommu")} imgs={hwEv.GetUInt64("images")})");
+                }
+                TelemetryParser.RequirePass(events, "boot", "hwcompat_shutdown");
+                AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit_hwcompat_final"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+
+                byte[] nvmeShaAfter = DualBootInstallerDiskHelper.ComputeFileSha256(nvmeImg);
+                byte[] espShaAfter = DualBootInstallerDiskHelper.ComputeFileSha256(hwEsp);
+                if (!nvmeShaAfter.AsSpan().SequenceEqual(nvmeShaBefore))
+                {
+                    throw new InvalidOperationException("READ-ONLY VIOLATION: ARM64 profile=hwcheck modified bytes on the 64 MiB canary NVMe disk");
+                }
+                if (!espShaAfter.AsSpan().SequenceEqual(espShaBefore))
+                {
+                    throw new InvalidOperationException("READ-ONLY VIOLATION: ARM64 profile=hwcheck modified bytes on the boot ESP image");
+                }
+                Console.WriteLine("[VERIFY] QEMU ARM64 Shippable Base OS profile=hwcheck read-only ok (readonly=1, nvme=1, SMMUv3=1, 0 bytes modified on NVMe and ESP, delta=0)");
+            }
+            finally
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+            }
         }
 
         /// <summary>Launches one headless qemu-system-aarch64 run, enforces exit code 0 and clean pass exit banner, and returns full PL011 serial output.</summary>

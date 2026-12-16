@@ -20,6 +20,20 @@ AsmInByte:
     in al, dx
     ret
 
+.global AsmOutWord
+AsmOutWord:
+    mov ax, dx
+    mov dx, cx
+    out dx, ax
+    ret
+
+.global AsmInWord
+AsmInWord:
+    mov dx, cx
+    xor eax, eax
+    in ax, dx
+    ret
+
 .global AsmInDword
 AsmInDword:
     mov dx, cx

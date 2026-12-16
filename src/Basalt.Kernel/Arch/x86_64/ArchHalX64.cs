@@ -213,23 +213,62 @@ namespace Basalt.Kernel.Arch
             CpuNative.HaltLoop();
         }
 
-        /// <summary>Halts all other online x86_64 processors and exits QEMU, reboots on bare metal when requested, or halts forever.</summary>
-        /// <param name="exitCode">Exit code written to QEMU isa-debug-exit port 0xF4 when under a hypervisor.</param>
+        /// <summary>Attempts a hardware ACPI S5 soft power-off using parsed FADT PM1a/PM1b or HW-Reduced SLEEP_CONTROL_REG registers.</summary>
+        private static void TryExecuteAcpiS5SoftOff()
+        {
+            AcpiS5Config cfg = AcpiFadtS5.Current;
+            if (!cfg.Valid)
+            {
+                return;
+            }
+            if (cfg.HwReduced)
+            {
+                byte slpCtl = (byte)(((cfg.SlpTypA & 0x07u) << 2) | (1u << 5));
+                if (cfg.SleepControlSpace == 1 && cfg.SleepControlAddr <= 0xFFFFUL)
+                {
+                    CpuNative.OutByte((ushort)cfg.SleepControlAddr, slpCtl);
+                }
+                else if (cfg.SleepControlSpace == 0 && cfg.SleepControlAddr != 0UL && cfg.SleepControlAddr < PciConfig.MaxDirectMapMmioPhys)
+                {
+                    PageTables.MapKernelMmio4K(cfg.SleepControlAddr);
+                    KernelPlatform.FlushTlbGlobal();
+                    KernelPlatform.WriteMmioU8(cfg.SleepControlAddr, slpCtl);
+                }
+                return;
+            }
+            if (cfg.Pm1aCntPort != 0)
+            {
+                ushort valA = (ushort)(((uint)(cfg.SlpTypA & 0x07u) << 10) | (1u << 13));
+                CpuNative.OutWord(cfg.Pm1aCntPort, valA);
+            }
+            if (cfg.Pm1bCntPort != 0)
+            {
+                ushort valB = (ushort)(((uint)(cfg.SlpTypB & 0x07u) << 10) | (1u << 13));
+                CpuNative.OutWord(cfg.Pm1bCntPort, valB);
+            }
+        }
+
+        /// <summary>Halts all other online x86_64 processors and exits QEMU via isa-debug-exit, reboots when requested, powers off via ACPI S5 on clean halt, or halts forever.</summary>
+        /// <param name="exitCode">Exit code written to QEMU isa-debug-exit port 0xF4 when under a hypervisor (0x10 for clean pass halt).</param>
         /// <param name="rebootOnHalt">True to trigger a hardware reset on bare metal.</param>
         internal static void HaltOrPlatformExit(byte exitCode, bool rebootOnHalt)
         {
             LocalApic.HaltOtherCpus();
             if (CpuIdFloor.IsHypervisorPresent)
             {
-                CpuNative.QemuExit(exitCode);
+                CpuNative.OutByte(0xF4, exitCode);
             }
             if (rebootOnHalt)
             {
-                if (LocalApic.TscHz != 0UL)
+                if (!CpuIdFloor.IsHypervisorPresent && LocalApic.TscHz != 0UL)
                 {
                     LocalApic.DelayMicroseconds(2_000_000UL);
                 }
                 HardwareReset();
+            }
+            if (exitCode == 0x10)
+            {
+                TryExecuteAcpiS5SoftOff();
             }
             CpuNative.HaltLoop();
         }

@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Arch;
 using Basalt.Kernel.Audit;
+using Basalt.Kernel.Io;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
 using Basalt.Kernel.Sched;
@@ -160,6 +161,7 @@ namespace Basalt.Kernel
         internal static ulong EfiMain(void* imageHandle, EfiSystemTable* systemTable)
         {
             ArchHal.InitializeEarlySerial();
+            FlightRecorder.Reset(ArchHal.ExpectedPeMachine);
             ArchHal.SerialWriteLine("[BASALT] Early boot start");
 
             if (systemTable == null || systemTable->BootServices == null)
@@ -183,7 +185,23 @@ namespace Basalt.Kernel
             _bootConfig = UefiBootOptionsReader.Read(imageHandle, systemTable);
             KernelPlatform.RebootOnHalt = _bootConfig.AutoHalt == 2;
             UefiSipImageReader.StageFromBootVolume(imageHandle, systemTable);
-            UefiBootVariables.ProcessPreExitBootServices(imageHandle, systemTable);
+            UefiBootVariables.ProcessPreExitBootServices(imageHandle, systemTable, _bootConfig.HardwareCompat != 0);
+            FlightRecorder.UpdatePlatformState(
+                UefiSipImageReader.ActiveBootSlot,
+                UefiBootVariables.SecureBootActive,
+                UefiBootVariables.SetupModeActive,
+                _bootConfig.HardwareCompat,
+                1u,
+                0UL,
+                0,
+                0,
+                0);
+            FlightRecorder.Record(
+                0UL,
+                FlightRecorder.PackTag4('U', 'E', 'F', 'I'),
+                FlightRecorder.PackTag4('C', 'F', 'G', ' '),
+                _bootConfig.RootImageTag,
+                _bootConfig.Profile);
             Telemetry.Begin("boot", "config", "pass");
             Telemetry.FieldHex("root_tag", _bootConfig.RootImageTag);
             Telemetry.FieldDec("profile", _bootConfig.Profile);
@@ -212,7 +230,10 @@ namespace Basalt.Kernel
 
             if (!ArchHal.VerifyCpuAndFirmwareFloor(systemTable))
             {
+                FlightRecorder.RecordFault(0UL, FlightRecorder.PackTag4('F', 'L', 'O', 'R'), uefiRevision, 0UL, 0UL);
+                UefiBootVariables.WritePreExitBootFlightLog(imageHandle, systemTable, _bootConfig.HardwareCompat != 0, "CPU_FLOOR_FAIL", uefiRevision);
                 GopConsole.FillBanner(0x00CC2222u, 32);
+                GopConsole.RenderBootFailureSummary("CPU_FLOOR_FAIL", uefiRevision, 0UL);
                 KernelPlatform.HaltOrQemuExit(0x21);
             }
 
@@ -220,8 +241,11 @@ namespace Basalt.Kernel
             {
                 Telemetry.Begin("early_boot", "exit_boot_services", "fail");
                 Telemetry.End();
+                FlightRecorder.RecordFault(0UL, FlightRecorder.PackTag4('E', 'X', 'B', 'S'), 1UL, 0UL, 0UL);
+                UefiBootVariables.WritePreExitBootFlightLog(imageHandle, systemTable, _bootConfig.HardwareCompat != 0, "EXIT_BS_FAIL", 1UL);
                 ArchHal.SerialWriteLine("[FAIL] ExitBootServices failed");
                 GopConsole.FillBanner(0x00CC2222u, 32);
+                GopConsole.RenderBootFailureSummary("EXIT_BS_FAIL", 1UL, 0UL);
                 KernelPlatform.HaltOrQemuExit(0x21);
             }
 
@@ -331,15 +355,43 @@ namespace Basalt.Kernel
 
             Scheduler.Initialize();
             ArchHal.InitializeIommuAfterSmp();
+            uint iommuUnits = AcpiIommu.DrhdCount + AcpiIommu.IvhdCount;
+            if (iommuUnits == 0u && IommuDomainStore.IsHardwareActive)
+            {
+                iommuUnits = 1u;
+            }
+            FlightRecorder.UpdatePlatformState(
+                UefiSipImageReader.ActiveBootSlot,
+                UefiBootVariables.SecureBootActive,
+                UefiBootVariables.SetupModeActive,
+                _bootConfig.HardwareCompat,
+                ArchHal.OnlineCpuCount,
+                ArchHal.CycleFrequencyHz,
+                (byte)IommuDomainStore.BackendKind,
+                (byte)iommuUnits,
+                (ushort)IommuDomainStore.DeviceCount);
+            FlightRecorder.Record(
+                ArchHal.ReadCycleCounter(),
+                FlightRecorder.PackTag4('I', 'O', 'M', 'U'),
+                FlightRecorder.PackTag4('R', 'D', 'Y', ' '),
+                (ulong)IommuDomainStore.BackendKind,
+                IommuDomainStore.DeviceCount);
             TaskManager.Initialize();
 
             if (!RootBootHandoff.LaunchRootTask(in _bootConfig))
             {
+                FlightRecorder.RecordFault(ArchHal.ReadCycleCounter(), FlightRecorder.PackTag4('R', 'O', 'O', 'T'), _bootConfig.RootImageTag, UefiSipImageReader.StagedCount, 0UL);
                 ArchHal.SerialWriteLine("[FAIL] Root Ring-3 image launch failed");
                 GopConsole.FillBanner(0x00CC2222u, 32);
                 GopConsole.RenderBootFailureSummary("ROOT_LAUNCH_FAIL", _bootConfig.RootImageTag, UefiSipImageReader.StagedCount);
                 KernelPlatform.HaltOrQemuExit(0x21);
             }
+            FlightRecorder.Record(
+                ArchHal.ReadCycleCounter(),
+                FlightRecorder.PackTag4('R', 'O', 'O', 'T'),
+                FlightRecorder.PackTag4('U', 'P', ' ', ' '),
+                _bootConfig.RootImageTag,
+                UefiSipImageReader.StagedCount);
 
             RootBootHandoff.RunPersistentServiceLoop();
         }

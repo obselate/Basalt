@@ -115,6 +115,9 @@ public shared class ServiceBus {
     /// Non-zero when physical NVMe hardware has an authorized BasaltFS partition or QEMU whole-disk extent.
     private var _nvmeHasBasaltExtent uint32 = 0U
 
+    /// Non-zero when profile=hwcheck read-only hardware compatibility mode forbids all physical storage writes.
+    private var _hwCompatReadOnly uint32 = 0U
+
     /// Mapped virtual base address of BasaltBootInfo v1 retained for privileged boot-image handoff.
     private var _bootInfoVaddr uint64 = 0UL
 
@@ -300,6 +303,7 @@ public shared class ServiceBus {
         _nvmeHealthy = 0U
         _nvmeRamDiskActive = 0U
         _nvmeHasBasaltExtent = 0U
+        _hwCompatReadOnly = 0U
         _bootInfoVaddr = bootInfoVaddr
         _privilegedShellDirEp = 0UL
         _nvmeRamDiskSerial = SipServiceProtocol.RamDiskSerialMagic
@@ -1024,6 +1028,7 @@ public shared class ServiceBus {
         _nvmeHealthy = 0U
         _nvmeRamDiskActive = 0U
         _nvmeHasBasaltExtent = 0U
+        _hwCompatReadOnly = uint32((SipAbi.ReadU8(bootInfoVaddr + 0x1FUL) >> 5) & 1U)
         _bootInfoVaddr = bootInfoVaddr
         _privilegedShellDirEp = 0UL
         _nvmeRamDiskSerial = SipServiceProtocol.RamDiskSerialMagic
@@ -1295,8 +1300,9 @@ public shared class ServiceBus {
             return false
         }
 
-        _fsPreferredBackend = if (_nvmeRamDiskActive != 0U || _nvmeHasBasaltExtent == 0U) &&
-            AhciServiceHost.AhciDiskReady != 0U {
+        _fsPreferredBackend = if _hwCompatReadOnly != 0U {
+            0UL
+        } else if (_nvmeRamDiskActive != 0U || _nvmeHasBasaltExtent == 0U) && AhciServiceHost.AhciDiskReady != 0U {
             SipServiceProtocol.ServiceTagBlockAhci
         } else if (_nvmeRamDiskActive != 0U || _nvmeHasBasaltExtent == 0U) && IoServiceHost.UsbMassStorageReady != 0U {
             SipServiceProtocol.ServiceTagBlockUsb
@@ -1912,6 +1918,9 @@ public shared class ServiceBus {
             SipAbi.WriteU64(NvmeCtrlRingBase + 0x08UL, _seed)
             SipAbi.WriteU64(NvmeCtrlRingBase + 0x10UL, _nvmeBar0Size)
             SipAbi.WriteU64(NvmeCtrlRingBase + 0x18UL, _nvmeMsixVectors)
+            if _hwCompatReadOnly != 0U {
+                SipAbi.WriteU64(NvmeCtrlRingBase + 0x20UL, 2UL)
+            }
         }
         SipAbi.MemoryFence()
 
@@ -1987,7 +1996,8 @@ public shared class ServiceBus {
             SipAbi.MemoryFence()
             stWord = SipAbi.ReadU64(NvmeCtrlRingBase + 0x20UL)
         } else if !useRamDisk && stWord == 3UL {
-            let needRamOverlay = AhciServiceHost.AhciDiskReady == 0U && IoServiceHost.UsbMassStorageReady == 0U
+            let needRamOverlay = _hwCompatReadOnly != 0U ||
+                (AhciServiceHost.AhciDiskReady == 0U && IoServiceHost.UsbMassStorageReady == 0U)
             if needRamOverlay {
                 var ramGrant uint64 = 0UL
                 if !EnsureRamDiskVmo() || SipAbi.VmoGrant(_nvmeRamDiskVmo, ringRights, out ramGrant) != 0L ||
@@ -2569,7 +2579,7 @@ public shared class ServiceBus {
             return SipServiceProtocol.RpcErrDenied
         }
         outBootFlags = uint64(SipAbi.ReadU8(_bootInfoVaddr + 0x1FUL))
-        outArchKind = uint64(SipAbi.ReadU8(_bootInfoVaddr + 0x18UL))
+        outArchKind = 1UL
 
         var srcVmo uint64 = 0UL
         var imgBytes uint64 = 0UL
@@ -2581,6 +2591,18 @@ public shared class ServiceBus {
         }
         if srcVmo == 0UL || imgBytes == 0UL {
             return SipServiceProtocol.RpcErrNotFound
+        }
+
+        var hdrMapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, srcVmo, DirListScratchBase, 0UL, 4096UL, SipAbi.ProtRead, out hdrMapped) == 0L {
+            let peOff = uint64(SipAbi.ReadU32(DirListScratchBase + 0x3CUL))
+            if peOff >= 0x40UL && peOff + 6UL <= 4096UL {
+                let machine = SipAbi.ReadU16(DirListScratchBase + peOff + 4UL)
+                if machine == 0xAA64U {
+                    outArchKind = 2UL
+                }
+            }
+            let _ = SipAbi.VmoUnmap(0UL, srcVmo, DirListScratchBase, 0UL, 4096UL)
         }
 
         var roGrant uint64 = 0UL
@@ -2946,7 +2968,72 @@ public shared class ServiceBus {
             return SipServiceProtocol.RpcOk
         }
 
+        if cmd == 5UL {
+            var outVmoGrant uint64 = 0UL
+            if writeVmoFlag != 0UL && !SipServiceProtocol.RecvHandleBlocking(callerDirEp, out outVmoGrant) {
+                return SipServiceProtocol.RpcErrInvalid
+            }
+            var written uint64 = 0UL
+            if _sysServiceEp != 0UL {
+                SipAbi.WriteU64(_sysResultVaddr + 0x178UL, outVmoGrant)
+                SipAbi.MemoryFence()
+                SipAbi.WriteU64(_sysResultVaddr + 0x180UL, 5UL)
+                SipAbi.MemoryFence()
+                while SipAbi.ReadU64(_sysResultVaddr + 0x180UL) != 0UL {
+                    var wIdx uint64 = 0UL
+                    let _ = SipAbi.WaitSetWait(0UL, _sysServiceEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
+                    SipAbi.MemoryFence()
+                }
+                SipAbi.MemoryFence()
+                written = SipAbi.ReadU64(_sysResultVaddr + 0x178UL)
+            }
+            if outVmoGrant != 0UL {
+                let _ = SipAbi.CapRevoke(outVmoGrant, 1UL)
+            }
+            outR0 = written
+            outR1 = GetHardwareCompatMask()
+            outR2 = if _bootInfoVaddr != 0UL {
+                uint64(SipAbi.ReadU32(_bootInfoVaddr + 0x28UL))
+            } else {
+                0UL
+            }
+            outR3 = if _bootInfoVaddr != 0UL {
+                uint64(SipAbi.ReadU8(_bootInfoVaddr + 0x1FUL))
+            } else {
+                0UL
+            }
+            return SipServiceProtocol.RpcOk
+        }
+
         return SipServiceProtocol.RpcErrInvalid
+    }
+
+    /// Returns a bitmask of live hardware subsystem probes (bit 0=NVMe, 1=AHCI, 2=xHCI, 3=NET, 4=GOP, 5=SecBoot, 6=ReadOnlyCompat).
+    /// @returns Packed hardware compatibility status bitmask.
+    public func GetHardwareCompatMask() uint64 {
+        var mask uint64 = 0UL
+        if _nvmeHealthy != 0U && _nvmeRamDiskActive == 0U {
+            mask = mask | 1UL
+        }
+        if AhciServiceHost.AhciHealthy != 0U {
+            mask = mask | 2UL
+        }
+        if IoServiceHost.UsbHealthy != 0U {
+            mask = mask | 4UL
+        }
+        if IoServiceHost.NetHealthy != 0U {
+            mask = mask | 8UL
+        }
+        if _bootInfoVaddr != 0UL && SipAbi.ReadU64(_bootInfoVaddr + 0x50UL) != 0UL {
+            mask = mask | 16UL
+        }
+        if _bootInfoVaddr != 0UL && ((SipAbi.ReadU8(_bootInfoVaddr + 0x1FUL) >> 1) & 1U) != 0U {
+            mask = mask | 32UL
+        }
+        if _hwCompatReadOnly != 0U {
+            mask = mask | 64UL
+        }
+        return mask
     }
 
     /// Revokes the active NVMe DeviceCap lease and closes all NVME.EXE task, thread, channel, and tracked section VMO handles.

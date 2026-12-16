@@ -54,6 +54,26 @@ public shared class RootSystemConsole {
     /// @returns Value stored at the requested control VMO word index.
     public func ReadSnapshotSlot(slotIndex uint64) uint64 -> SipAbi.ReadU64(_resultVaddr + (slotIndex * 8UL))
 
+    /// Requests Ring-0 to render the HiDPI Hardware Compatibility Summary card and scannable Version-4 QR code on GOP.
+    /// @param compatFlags Bitmask of verified hardware probes.
+    /// @param verifiedImages Count of verified staged Base OS PE32+ images.
+    public func RenderHardwareCompatQrCard(compatFlags uint64, verifiedImages uint64) void {
+        Flush()
+        if _serviceEp == 0UL || _resultVaddr == 0UL {
+            return
+        }
+        SipAbi.WriteU64(_resultVaddr + 0x170UL, verifiedImages)
+        SipAbi.WriteU64(_resultVaddr + 0x178UL, compatFlags)
+        SipAbi.MemoryFence()
+        SipAbi.WriteU64(_resultVaddr + 0x180UL, 6UL)
+        SipAbi.MemoryFence()
+        while SipAbi.ReadU64(_resultVaddr + 0x180UL) != 0UL {
+            var wIdx uint64 = 0UL
+            let _ = SipAbi.WaitSetWait(0UL, _serviceEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
+            SipAbi.MemoryFence()
+        }
+    }
+
     /// Requests a clean or failure Ring-0 system halt (QEMU exit 33 on 0, exit 67 on non-zero) and never returns.
     /// @param failCode Zero for clean pass exit, or non-zero for failure exit.
     public func RequestHalt(failCode uint64) void {
