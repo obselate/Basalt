@@ -223,6 +223,8 @@ namespace Basalt.ImageBuilder
             PackEspImage(bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, ahciExe, fsExe, consoleExe, shellExe, sysQualExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiV1StagedExe, abiClientStagedExe, diagnosticsExe, kernChkExe, xhciExe, netExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, bootCfgPath, espImg, options.BootCfgText, options.RepackCfgOnly);
             if (!options.RepackCfgOnly)
             {
+                AuthenticodePeSigner.EmitSecureBootArtifacts(Path.Combine(artifactsDir, "secboot"));
+                SecBootEnrollerBuilder.Build(repoRoot, objDir, RunProcess);
                 StageAndPackBaseOs(artifactsDir, bootEfi, supervisorExe, nvmeExe, ahciExe, fsExe, xhciExe, netExe, consoleExe);
                 StageOptionalPackages(artifactsDir, gpuDrvExe, compExe, shellExe, picoHostExe);
                 if (options.TargetArch == "all")
@@ -413,6 +415,7 @@ namespace Basalt.ImageBuilder
                 "/Brepro",
                 "/WX"
             ], repoRoot);
+            AuthenticodePeSigner.SignPeFileInPlace(bootEfi);
 
             SipImageCompiler.BuildAllSips(
                 repoRoot,

@@ -410,9 +410,11 @@ public class CommandExecutor {
             PkgCommandHandler.Execute(this, line, st, result)
         } else if TextBuf.EqualsIgnoreCase(line, nOff, nLen, "net") {
             NetCommandHandler.Execute(this, line, st, result)
+        } else if TextBuf.EqualsIgnoreCase(line, nOff, nLen, "install") {
+            InstallCommandHandler.Execute(this, line, st, result)
         } else {
             result.SetError(
-                "Unknown noun. Nouns: system, service, task, device, volume, file, window, cap, pkg, net (or help)"
+                "Unknown noun. Nouns: system, service, task, device, volume, file, window, cap, pkg, net, install (or help)"
             )
             return
         }
@@ -790,6 +792,12 @@ public class CommandExecutor {
                 result.SetText("pkg [list] | info <name> | install <src> | remove <name> | run <name>")
                 return
             }
+            if TextBuf.EqualsIgnoreCase(line, tOff, tLen, "install") {
+                result.SetText(
+                    "install [status] | inspect | run [target:nvme|ahci] | update [target:nvme|ahci] | rollback [target:nvme|ahci]"
+                )
+                return
+            }
         }
         result.Reset(ConsoleTable.KindTable)
         let _ = result.AddColumn("noun", false)
@@ -805,6 +813,7 @@ public class CommandExecutor {
         AddHelpRow(result, "cap", "list", "create attenuate revoke")
         AddHelpRow(result, "pkg", "list", "info install remove run")
         AddHelpRow(result, "net", "status", "dhcp dns ping fetch")
+        AddHelpRow(result, "install", "status", "inspect run update rollback")
         AddHelpRow(result, "pipes", "table", "where sort select take")
     }
 

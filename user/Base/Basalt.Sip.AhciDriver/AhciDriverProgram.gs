@@ -69,20 +69,24 @@ public shared class AhciDriverProgram {
         var hbaIrq uint64 = 0UL
         var portBase uint64 = 0UL
         var portBit uint32 = 0U
+        var totalSectors uint64 = 0UL
         var partBaseLba uint64 = 0UL
         var visibleBlocks uint64 = 0UL
         var serialWord uint64 = 0UL
         var hasWriteCache = false
+        let provGuard = DiskProvisionGuard()
 
         let initSt = AhciController.Initialize(
             devCap,
             abarIndex,
             tscHz,
+            provGuard,
             out abarVirt,
             out workVmo,
             out hbaIrq,
             out portBase,
             out portBit,
+            out totalSectors,
             out partBaseLba,
             out visibleBlocks,
             out serialWord,
@@ -139,6 +143,7 @@ public shared class AhciDriverProgram {
 
         let clientEp = [15]uint64{}
         let clientRingVmo = [15]uint64{}
+        let clientIsAdmin = [15]uint8{}
         let bufVmo = [120]uint64{}
         let bufPages = [120]uint64{}
         let bufIova = [120]uint64{}
@@ -170,7 +175,8 @@ public shared class AhciDriverProgram {
             ) {
                 didWork = true
                 if opCode == SipServiceProtocol.CtrlOpAcceptClient {
-                    let st = AcceptClientSession(childBootEp, clientEp, clientRingVmo)
+                    let isAdmin = (flags & SipServiceProtocol.CtrlFlagAdminProvision) != 0U
+                    let st = AcceptClientSession(childBootEp, isAdmin, clientEp, clientRingVmo, clientIsAdmin)
                     let _ = SipServiceProtocol.PushResponseAndSignal(
                         childBootEp,
                         CtrlRingBase,
@@ -216,6 +222,7 @@ public shared class AhciDriverProgram {
             while s < MaxClients {
                 if clientEp[s] != 0UL {
                     if SipAbi.FastChannelPoll(clientEp[s]) == -10L {
+                        clientIsAdmin[s] = 0U
                         CloseClientSession(devCap, s, clientEp, clientRingVmo, bufVmo, bufPages, bufIova)
                         didWork = true
                     } else {
@@ -244,11 +251,14 @@ public shared class AhciDriverProgram {
                                 portBit,
                                 hbaIrq,
                                 tscHz,
-                                partBaseLba,
-                                visibleBlocks,
+                                totalSectors,
+                                provGuard,
+                                ref partBaseLba,
+                                ref visibleBlocks,
                                 serialWord,
                                 hasWriteCache,
                                 s,
+                                clientIsAdmin[s] != 0U,
                                 clientEp[s],
                                 opCode,
                                 arg0,
@@ -304,6 +314,7 @@ public shared class AhciDriverProgram {
                     s = 0
                     while s < MaxClients {
                         if clientEp[s] != 0UL && SipAbi.FastChannelPoll(clientEp[s]) == -10L {
+                            clientIsAdmin[s] = 0U
                             CloseClientSession(devCap, s, clientEp, clientRingVmo, bufVmo, bufPages, bufIova)
                         }
                         s = s + 1
@@ -332,10 +343,18 @@ public shared class AhciDriverProgram {
 
     /// Receives a linearly transferred client session endpoint and ring VMO grant from Supervisor into a free client slot.
     /// @param ctrlEp Supervisor control channel endpoint.
+    /// @param isAdmin True when Supervisor authorized admin disk provisioning RPCs on this session.
     /// @param clientEp Active client endpoint table.
     /// @param clientRingVmo Active client session ring VMO grant table.
+    /// @param clientIsAdmin Active per-client admin authorization flag table.
     /// @returns RpcOk on success, or a negative RPC error code.
-    private func AcceptClientSession(ctrlEp uint64, clientEp[]uint64, clientRingVmo[]uint64) int32 {
+    private func AcceptClientSession(
+        ctrlEp uint64,
+        isAdmin bool,
+        clientEp[]uint64,
+        clientRingVmo[]uint64,
+        clientIsAdmin[]uint8
+    ) int32 {
         var ep uint64 = 0UL
         var ringVmo uint64 = 0UL
         if !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out ep) || !SipServiceProtocol.RecvHandleBlocking(
@@ -376,21 +395,29 @@ public shared class AhciDriverProgram {
 
         clientEp[slot] = ep
         clientRingVmo[slot] = ringVmo
+        clientIsAdmin[slot] = if isAdmin {
+            1U
+        } else {
+            0U
+        }
         return SipServiceProtocol.RpcOk
     }
 
-    /// Dispatches one block-I/O request for client session <paramref name="sessionSlot"/>.
+    /// Dispatches one block-I/O or admin provisioning request for client session <paramref name="sessionSlot"/>.
     /// @param devCap Leased AHCI DeviceCap capability handle.
     /// @param abarVirt Mapped ABAR virtual base address.
     /// @param portBase Mapped active SATA port register base address.
     /// @param portBit Single-bit port mask for HBA.IS clearing.
     /// @param hbaIrq Bound MSI or MSI-X IrqEvent handle.
     /// @param tscHz Calibrated platform TSC frequency in Hz.
+    /// @param totalSectors Total physical 512-byte sectors reported by ATA IDENTIFY.
+    /// @param provGuard Non-destructive GPT provisioning guard protecting pre-existing foreign partitions.
     /// @param partBaseLba Starting 512-byte sector LBA of the authorized BasaltFS extent.
-    /// @param visibleBlocks Total authorized 512-byte sectors exposed to clients.
+    /// @param visibleBlocks Total authorized BasaltFS 512-byte sectors exposed to normal clients.
     /// @param serialWord Unswapped 8-byte ASCII serial prefix.
     /// @param hasWriteCache True when the SATA drive advertises an enabled volatile write cache.
     /// @param sessionSlot Zero-based client session slot (0..14).
+    /// @param isAdmin True when Supervisor authorized admin disk provisioning RPCs for this session.
     /// @param ep Client session channel endpoint handle.
     /// @param opCode Block-I/O operation code.
     /// @param arg0 First request argument word.
@@ -412,11 +439,14 @@ public shared class AhciDriverProgram {
         portBit uint32,
         hbaIrq uint64,
         tscHz uint64,
-        partBaseLba uint64,
-        visibleBlocks uint64,
+        totalSectors uint64,
+        provGuard DiskProvisionGuard,
+        ref partBaseLba uint64,
+        ref visibleBlocks uint64,
         serialWord uint64,
         hasWriteCache bool,
         sessionSlot int32,
+        isAdmin bool,
         ep uint64,
         opCode uint32,
         arg0 uint64,
@@ -441,6 +471,52 @@ public shared class AhciDriverProgram {
             outR1 = 512UL
             outR2 = MaxPagesPerBuffer
             outR3 = serialWord
+            return SipServiceProtocol.RpcOk
+        }
+
+        if opCode == SipServiceProtocol.BlkOpQueryDiskLayout {
+            if !isAdmin {
+                return SipServiceProtocol.RpcErrDenied
+            }
+            outR0 = totalSectors
+            outR1 = 512UL | (uint64(provGuard.ForeignCount) << 32)
+            outR2 = visibleBlocks
+            outR3 = serialWord
+            return SipServiceProtocol.RpcOk
+        }
+
+        if opCode == SipServiceProtocol.BlkOpRebindBasaltPartition {
+            if !isAdmin {
+                return SipServiceProtocol.RpcErrDenied
+            }
+            var newBase uint64 = 0UL
+            var newVis uint64 = 0UL
+            if AhciController.InspectPartitionSafety(
+                abarVirt,
+                portBase,
+                portBit,
+                hbaIrq,
+                tscHz,
+                totalSectors,
+                serialWord,
+                provGuard,
+                out newBase,
+                out newVis
+            ) {
+                partBaseLba = newBase
+                visibleBlocks = newVis
+            } else {
+                partBaseLba = 0UL
+                visibleBlocks = 0UL
+            }
+            outR0 = partBaseLba
+            outR1 = visibleBlocks
+            outR2 = provGuard.EspFirst
+            outR3 = if provGuard.EspFirst >= 34UL && provGuard.EspLast >= provGuard.EspFirst {
+                provGuard.EspLast - provGuard.EspFirst + 1UL
+            } else {
+                0UL
+            }
             return SipServiceProtocol.RpcOk
         }
 
@@ -505,14 +581,30 @@ public shared class AhciDriverProgram {
             return SipServiceProtocol.RpcOk
         }
 
-        if opCode == SipServiceProtocol.BlkOpReadBlocks || opCode == SipServiceProtocol.BlkOpWriteBlocks {
+        let isRawRead = opCode == SipServiceProtocol.BlkOpReadDiskRaw
+        let isRawWrite = opCode == SipServiceProtocol.BlkOpWriteDiskProvision
+        if opCode == SipServiceProtocol.BlkOpReadBlocks ||
+            opCode == SipServiceProtocol.BlkOpWriteBlocks ||
+            isRawRead ||
+            isRawWrite {
+            if (isRawRead || isRawWrite) && !isAdmin {
+                return SipServiceProtocol.RpcErrDenied
+            }
             let maxSectorsPerRpc = MaxPagesPerBuffer * 8UL
+            let limitBlocks = if isRawRead || isRawWrite {
+                totalSectors
+            } else {
+                visibleBlocks
+            }
             if arg0 >= uint64(MaxBufsPerClient) ||
                 arg3 == 0UL ||
                 arg3 > maxSectorsPerRpc ||
-                arg2 +
-                arg3 > visibleBlocks {
+                arg2 >= limitBlocks ||
+                arg3 > (limitBlocks - arg2) {
                 return SipServiceProtocol.RpcErrInvalid
+            }
+            if isRawWrite && !provGuard.IsWriteRangeAllowed(arg2, arg3, totalSectors) {
+                return SipServiceProtocol.RpcErrDenied
             }
             let flat = (sessionSlot * MaxBufsPerClient) + int32(arg0)
             if bufVmo[flat] == 0UL {
@@ -523,10 +615,14 @@ public shared class AhciDriverProgram {
                 return SipServiceProtocol.RpcErrInvalid
             }
 
-            let isWrite = opCode == SipServiceProtocol.BlkOpWriteBlocks
+            let isWrite = opCode == SipServiceProtocol.BlkOpWriteBlocks || isRawWrite
             let maxSectorsPerCmd = AhciController.MaxPrdtPages * 8UL
             var remBlocks = arg3
-            var curLba = partBaseLba + arg2
+            var curLba = if isRawRead || isRawWrite {
+                arg2
+            } else {
+                partBaseLba + arg2
+            }
             var curPage = arg1
             while remBlocks > 0UL {
                 let chunkSectors = if remBlocks > maxSectorsPerCmd {
@@ -557,7 +653,10 @@ public shared class AhciDriverProgram {
             return SipServiceProtocol.RpcOk
         }
 
-        if opCode == SipServiceProtocol.BlkOpFlush {
+        if opCode == SipServiceProtocol.BlkOpFlush || opCode == SipServiceProtocol.BlkOpFlushDiskRaw {
+            if opCode == SipServiceProtocol.BlkOpFlushDiskRaw && !isAdmin {
+                return SipServiceProtocol.RpcErrDenied
+            }
             if !hasWriteCache {
                 return SipServiceProtocol.RpcOk
             }

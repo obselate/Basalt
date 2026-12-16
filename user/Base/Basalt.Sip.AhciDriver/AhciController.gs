@@ -40,29 +40,33 @@ public shared class AhciController {
     /// ATA command opcode for 48-bit FLUSH CACHE EXT.
     private const AtaCmdFlushCacheExt uint8 = 0xEAU
 
-    /// Initializes the AHCI HBA behind the IOMMU, probes all implemented ports, and locates the first authorized BasaltFS SATA disk.
+    /// Initializes the AHCI HBA behind the IOMMU, probes all implemented ports, and locates the first attached SATA disk while populating <paramref name="provGuard"/>.
     /// @param devCap Leased DeviceCap capability handle for the PCIe AHCI controller.
     /// @param abarIndex PCI BAR index hosting ABAR (5 per AHCI spec, or 0 fallback).
     /// @param tscHz Platform calibrated TSC frequency in Hz.
+    /// @param provGuard Non-destructive GPT provisioning guard populated with foreign, ESP, and BasaltFS extents.
     /// @param outAbarVirt Receives the Ring-3 mapped ABAR virtual base address.
     /// @param outWorkVmo Receives the 16 KiB DMA workspace VMO handle.
     /// @param outIrq Receives the bound MSI or MSI-X IrqEvent handle.
     /// @param outPortBase Receives the mapped register base address of the active SATA port.
     /// @param outPortBit Receives the single-bit mask (1 << port) for global HBA.IS acknowledgement.
-    /// @param outPartBaseLba Receives the starting 512-byte sector LBA of the authorized BasaltFS extent.
-    /// @param outVisibleBlocks Receives the count of authorized 512-byte sectors exposed to clients.
+    /// @param outTotalSectors Receives total physical 512-byte sectors reported by ATA IDENTIFY.
+    /// @param outPartBaseLba Receives the starting 512-byte sector LBA of the authorized BasaltFS extent, or 0 if unprovisioned.
+    /// @param outVisibleBlocks Receives the count of authorized BasaltFS 512-byte sectors exposed to normal clients, or 0 if unprovisioned.
     /// @param outSerialWord Receives the unswapped 8-byte little-endian ASCII serial prefix.
     /// @param outHasWriteCache Receives true when the drive advertises an enabled volatile write cache.
-    /// @returns 1 when an authorized SATA disk is ready, 2 when no authorized SATA disk is present, or a negative error code.
+    /// @returns 1 when an attached SATA disk is ready, 2 when no SATA disk is present, or a negative error code.
     public func Initialize(
         devCap uint64,
         abarIndex uint64,
         tscHz uint64,
+        provGuard DiskProvisionGuard,
         out outAbarVirt uint64,
         out outWorkVmo uint64,
         out outIrq uint64,
         out outPortBase uint64,
         out outPortBit uint32,
+        out outTotalSectors uint64,
         out outPartBaseLba uint64,
         out outVisibleBlocks uint64,
         out outSerialWord uint64,
@@ -73,6 +77,7 @@ public shared class AhciController {
         outIrq = 0UL
         outPortBase = 0UL
         outPortBit = 0U
+        outTotalSectors = 0UL
         outPartBaseLba = 0UL
         outVisibleBlocks = 0UL
         outSerialWord = 0UL
@@ -154,6 +159,8 @@ public shared class AhciController {
                         portBit,
                         hbaIrq,
                         safeTscHz,
+                        provGuard,
+                        out outTotalSectors,
                         out outPartBaseLba,
                         out outVisibleBlocks,
                         out outSerialWord,
@@ -300,28 +307,33 @@ public shared class AhciController {
         }
     }
 
-    /// Configures one active SATA port, issues IDENTIFY DEVICE, and verifies BasaltFS GPT partition or QEMU test-serial authorization.
+    /// Configures one active SATA port, issues IDENTIFY DEVICE, and inspects GPT partitions into <paramref name="provGuard"/>.
     /// @param abarVirt Mapped ABAR virtual base address.
     /// @param portBase Mapped port register base address.
     /// @param portBit Single-bit port mask for HBA.IS acknowledgement.
     /// @param hbaIrq Bound IrqEvent handle.
     /// @param tscHz Calibrated platform TSC frequency in Hz.
-    /// @param outPartBaseLba Receives authorized starting 512-byte sector LBA.
-    /// @param outVisibleBlocks Receives authorized sector count.
+    /// @param provGuard Non-destructive GPT provisioning guard populated with foreign, ESP, and BasaltFS extents.
+    /// @param outTotalSectors Receives total physical 512-byte sectors reported by ATA IDENTIFY.
+    /// @param outPartBaseLba Receives authorized starting 512-byte sector LBA, or 0 if unprovisioned.
+    /// @param outVisibleBlocks Receives authorized sector count, or 0 if unprovisioned.
     /// @param outSerialWord Receives unswapped 8-byte ASCII serial prefix.
     /// @param outHasWriteCache Receives true when volatile write cache is enabled.
-    /// @returns True when the port hosts an authorized BasaltFS SATA disk.
+    /// @returns True when the port hosts a reachable SATA disk with at least 128 sectors.
     private func ProbeAndConfigurePort(
         abarVirt uint64,
         portBase uint64,
         portBit uint32,
         hbaIrq uint64,
         tscHz uint64,
+        provGuard DiskProvisionGuard,
+        out outTotalSectors uint64,
         out outPartBaseLba uint64,
         out outVisibleBlocks uint64,
         out outSerialWord uint64,
         out outHasWriteCache bool
     ) bool {
+        outTotalSectors = 0UL
         outPartBaseLba = 0UL
         outVisibleBlocks = 0UL
         outSerialWord = 0UL
@@ -403,9 +415,10 @@ public shared class AhciController {
         let cmdEn85 = SipAbi.ReadU16(scratchVaddr + 170UL)
         let hasWc = (cmdSet82 & 0x0020U) != 0U && (cmdEn85 & 0x0020U) != 0U
 
+        outTotalSectors = totalSectors
         outSerialWord = serialWord
         outHasWriteCache = hasWc
-        return InspectPartitionSafety(
+        let _ = InspectPartitionSafety(
             abarVirt,
             portBase,
             portBit,
@@ -413,12 +426,14 @@ public shared class AhciController {
             tscHz,
             totalSectors,
             serialWord,
+            provGuard,
             out outPartBaseLba,
             out outVisibleBlocks
         )
+        return true
     }
 
-    /// Scans the SATA drive for a whole-disk BasaltFS v2 superblock, a dedicated BasaltFS GPT partition, or QEMU test-serial authorization.
+    /// Scans the SATA drive read-only to populate <paramref name="provGuard"/> and locate a whole-disk BasaltFS v2 volume, dedicated BasaltFS GPT partition, or QEMU test-serial authorization.
     /// @param abarVirt Mapped ABAR virtual base address.
     /// @param portBase Mapped active port register base address.
     /// @param portBit Single-bit port mask for HBA.IS acknowledgement.
@@ -426,10 +441,11 @@ public shared class AhciController {
     /// @param tscHz Calibrated platform TSC frequency in Hz.
     /// @param totalSectors Total 512-byte sectors reported by ATA IDENTIFY.
     /// @param serialWord Unswapped 8-byte ASCII serial prefix.
+    /// @param provGuard Non-destructive GPT provisioning guard populated with foreign, ESP, and BasaltFS extents.
     /// @param outPartBaseLba Receives authorized starting 512-byte sector LBA.
     /// @param outVisibleBlocks Receives authorized 512-byte sector count.
-    /// @returns True when writes are authorized to the scoped extent.
-    private func InspectPartitionSafety(
+    /// @returns True when normal client writes are authorized to the returned BasaltFS extent.
+    public func InspectPartitionSafety(
         abarVirt uint64,
         portBase uint64,
         portBit uint32,
@@ -437,9 +453,11 @@ public shared class AhciController {
         tscHz uint64,
         totalSectors uint64,
         serialWord uint64,
+        provGuard DiskProvisionGuard,
         out outPartBaseLba uint64,
         out outVisibleBlocks uint64
     ) bool {
+        provGuard.BeginScan()
         outPartBaseLba = 0UL
         outVisibleBlocks = 0UL
 
@@ -447,12 +465,14 @@ public shared class AhciController {
         let scratchVaddr = WorkVaddr + ScratchOffset
         SipAbi.MemZero(scratchVaddr, 4096UL)
         if !SubmitDmaExt(abarVirt, portBase, portBit, hbaIrq, tscHz, false, 0UL, 8UL, scratchIova) {
+            provGuard.LockForeignIntervals()
             return false
         }
 
         if totalSectors >= 64UL && SipAbi.ReadU64(scratchVaddr) == SipServiceProtocol.BasaltFsSuperblockMagic {
             outPartBaseLba = 0UL
             outVisibleBlocks = totalSectors
+            provGuard.LockForeignIntervals()
             return true
         }
 
@@ -461,9 +481,11 @@ public shared class AhciController {
             SipAbi.MemZero(scratchVaddr, 4096UL)
             if SubmitDmaExt(abarVirt, portBase, portBit, hbaIrq, tscHz, false, 8UL, 8UL, scratchIova) && SipAbi.ReadU64(
                 scratchVaddr
-            ) == SipServiceProtocol.BasaltFsSuperblockMagic {
+            ) == SipServiceProtocol
+                .BasaltFsSuperblockMagic {
                 outPartBaseLba = 0UL
                 outVisibleBlocks = totalSectors
+                provGuard.LockForeignIntervals()
                 return true
             }
         }
@@ -496,23 +518,25 @@ public shared class AhciController {
                         let rec = scratchVaddr + (idx * entrySize)
                         let guidLo = SipAbi.ReadU64(rec + 0UL)
                         let guidHi = SipAbi.ReadU64(rec + 8UL)
-                        if guidLo == SipServiceProtocol.BasaltFsPartitionGuidLow &&
-                            guidHi == SipServiceProtocol
-                            .BasaltFsPartitionGuidHigh {
-                            let firstLba = SipAbi.ReadU64(rec + 32UL)
-                            let lastLba = SipAbi.ReadU64(rec + 40UL)
-                            if firstLba >= 34UL && lastLba >= firstLba && lastLba < totalSectors {
-                                outPartBaseLba = firstLba
-                                outVisibleBlocks = (lastLba - firstLba) + 1UL
-                                return true
-                            }
-                        }
+                        let firstLba = SipAbi.ReadU64(rec + 32UL)
+                        let lastLba = SipAbi.ReadU64(rec + 40UL)
+                        provGuard.RecordPartitionEntry(guidLo, guidHi, firstLba, lastLba, totalSectors)
                         idx = idx + 1UL
                         checked = checked + 1UL
                     }
                     chunkLba = chunkLba + 8UL
                 }
             }
+        }
+
+        provGuard.LockForeignIntervals()
+        if provGuard.BasaltFirst >= 34UL &&
+            provGuard.BasaltLast >= provGuard.BasaltFirst &&
+            provGuard.BasaltLast < totalSectors &&
+            (provGuard.BasaltLast - provGuard.BasaltFirst + 1UL) >= 32768UL {
+            outPartBaseLba = provGuard.BasaltFirst
+            outVisibleBlocks = (provGuard.BasaltLast - provGuard.BasaltFirst) + 1UL
+            return true
         }
 
         if serialWord == SipServiceProtocol.QemuNvmeSerialMagic {

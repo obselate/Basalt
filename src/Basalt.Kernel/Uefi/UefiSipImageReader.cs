@@ -52,6 +52,22 @@ namespace Basalt.Kernel.Uefi
         /// <summary>Count of binaries currently staged in the dynamic descriptor table.</summary>
         internal static uint StagedCount;
 
+        /// <summary>Active boot directory slot (0 for primary \EFI\BASALT, 1 for fallback \EFI\BASALT.PREV).</summary>
+        internal static byte ActiveBootSlot;
+
+        /// <summary>4 KiB-aligned physical address below 4 GiB holding the staged kernel EFI binary for Ring-3 installer handoff.</summary>
+        internal static ulong StagedKernelPhys;
+
+        /// <summary>Exact file byte length of the staged kernel EFI binary.</summary>
+        internal static nuint StagedKernelBytes;
+
+        /// <summary>Returns a readable pointer to the staged kernel EFI binary in the active address space, or null if absent.</summary>
+        /// <returns>Pointer to staged kernel EFI bytes, or null.</returns>
+        internal static byte* GetKernelImagePtr()
+        {
+            return StagedKernelBytes > 0 ? ResolveDataPtr(StagedKernelPhys) : null;
+        }
+
         /// <summary>Returns a pointer to the descriptor slot at zero-based <paramref name="index"/>.</summary>
         /// <param name="index">Zero-based staged image index.</param>
         /// <returns>Pointer to the <see cref="StagedBootImage"/> record, or null if unallocated.</returns>
@@ -173,6 +189,9 @@ namespace Basalt.Kernel.Uefi
         internal static void StageFromBootVolume(void* imageHandle, EfiSystemTable* systemTable)
         {
             StagedCount = 0;
+            ActiveBootSlot = 0;
+            StagedKernelPhys = 0UL;
+            StagedKernelBytes = 0;
             _tablePhys = 0UL;
             _tablePages = 0UL;
             _tableCapacity = 0u;
@@ -208,21 +227,48 @@ namespace Basalt.Kernel.Uefi
                 return;
             }
 
+            bool loadedPrimary = StageDirectoryIntoTable(rootDir, "\\EFI\\BASALT", systemTable->BootServices);
+            if (!loadedPrimary || GetLengthByTag(RootBootHandoff.ImageTagSupervisor) == 0)
+            {
+                ReleaseStagedBeforeExitBootServices(systemTable->BootServices);
+                if (StageDirectoryIntoTable(rootDir, "\\EFI\\BASALT.PREV", systemTable->BootServices) &&
+                    GetLengthByTag(RootBootHandoff.ImageTagSupervisor) != 0)
+                {
+                    ActiveBootSlot = 1;
+                }
+                else
+                {
+                    ReleaseStagedBeforeExitBootServices(systemTable->BootServices);
+                    ActiveBootSlot = 0;
+                    StageDirectoryIntoTable(rootDir, "\\EFI\\BASALT", systemTable->BootServices);
+                }
+            }
+
+            StageRunningKernelBinary(rootDir, systemTable->BootServices);
+            rootDir->Close(rootDir);
+        }
+
+        /// <summary>Stages all regular executable files from <paramref name="dirPathLiteral"/> into the dynamic descriptor table.</summary>
+        /// <param name="rootDir">Open UEFI ESP root directory handle.</param>
+        /// <param name="dirPathLiteral">Backslash-delimited directory path relative to the ESP root.</param>
+        /// <param name="bootServices">Active UEFI Boot Services dispatch table.</param>
+        /// <returns>True when the directory opened cleanly and at least one binary was staged.</returns>
+        private static bool StageDirectoryIntoTable(EfiFileProtocol* rootDir, string dirPathLiteral, EfiBootServices* bootServices)
+        {
             EfiFileProtocol* basaltDir = null;
             ulong openDirStatus;
-            fixed (char* dirPath = "\\EFI\\BASALT")
+            fixed (char* dirPath = dirPathLiteral)
             {
                 openDirStatus = rootDir->Open(rootDir, &basaltDir, dirPath, EfiFileModeRead, 0);
             }
             if (openDirStatus != 0 || basaltDir == null)
             {
-                rootDir->Close(rootDir);
-                return;
+                return false;
             }
 
             basaltDir->SetPosition(basaltDir, 0);
             byte* infoBuf = stackalloc byte[1024];
-            while (EnsureTableCapacity(systemTable->BootServices))
+            while (EnsureTableCapacity(bootServices))
             {
                 nuint infoSize = 1024;
                 ulong readSt = basaltDir->Read(basaltDir, &infoSize, infoBuf);
@@ -260,7 +306,7 @@ namespace Basalt.Kernel.Uefi
 
                 ulong pages = (fileSize + 4095UL) >> 12;
                 ulong allocPhys = 0x0000_0000_FFFF_F000UL;
-                if (systemTable->BootServices->AllocatePages(AllocateMaxAddress, EfiLoaderData, (nuint)pages, &allocPhys) != 0 || allocPhys == 0)
+                if (bootServices->AllocatePages(AllocateMaxAddress, EfiLoaderData, (nuint)pages, &allocPhys) != 0 || allocPhys == 0)
                 {
                     continue;
                 }
@@ -268,7 +314,7 @@ namespace Basalt.Kernel.Uefi
                 nuint bytesRead = ReadFileIntoBuffer(basaltDir, fileName, (byte*)allocPhys, (nuint)fileSize);
                 if (bytesRead != (nuint)fileSize)
                 {
-                    systemTable->BootServices->FreePages(allocPhys, (nuint)pages);
+                    bootServices->FreePages(allocPhys, (nuint)pages);
                     continue;
                 }
 
@@ -279,9 +325,115 @@ namespace Basalt.Kernel.Uefi
             }
 
             SortStagedImagesByTag();
-
             basaltDir->Close(basaltDir);
-            rootDir->Close(rootDir);
+            return StagedCount > 0;
+        }
+
+        /// <summary>Frees all UEFI-allocated staging buffers prior to ExitBootServices when switching A/B boot slots.</summary>
+        /// <param name="bootServices">Active UEFI Boot Services dispatch table.</param>
+        private static void ReleaseStagedBeforeExitBootServices(EfiBootServices* bootServices)
+        {
+            for (uint i = 0; i < StagedCount; i++)
+            {
+                StagedBootImage* slot = GetSlot(i);
+                if (slot != null && slot->PhysicalAddress != 0UL && slot->ByteLength > 0)
+                {
+                    ulong pages = ((ulong)slot->ByteLength + 4095UL) >> 12;
+                    bootServices->FreePages(slot->PhysicalAddress, (nuint)pages);
+                    *slot = default;
+                }
+            }
+            StagedCount = 0;
+        }
+
+        /// <summary>Stages the running architecture's signed UEFI kernel image separately for read-only Ring-3 installer handoff.</summary>
+        /// <param name="rootDir">Open UEFI ESP root directory handle.</param>
+        /// <param name="bootServices">Active UEFI Boot Services dispatch table.</param>
+        private static void StageRunningKernelBinary(EfiFileProtocol* rootDir, EfiBootServices* bootServices)
+        {
+            bool isArm64 = ArchHal.ExpectedPeMachine == 0xAA64u;
+            string p0 = isArm64 ? "\\EFI\\BASALT\\BOOTAA64.EFI" : "\\EFI\\BASALT\\BOOTX64.EFI";
+            string p1 = isArm64 ? "\\EFI\\BOOT\\BOOTAA64.EFI" : "\\EFI\\BOOT\\BOOTX64.EFI";
+            string p2 = isArm64 ? "\\EFI\\BASALT.PREV\\BOOTAA64.EFI" : "\\EFI\\BASALT.PREV\\BOOTX64.EFI";
+            if (ActiveBootSlot != 0)
+            {
+                if (TryStageSingleKernelPath(rootDir, p2, bootServices) ||
+                    TryStageSingleKernelPath(rootDir, p1, bootServices) ||
+                    TryStageSingleKernelPath(rootDir, p0, bootServices))
+                {
+                    return;
+                }
+            }
+            else
+            {
+                if (TryStageSingleKernelPath(rootDir, p0, bootServices) ||
+                    TryStageSingleKernelPath(rootDir, p1, bootServices) ||
+                    TryStageSingleKernelPath(rootDir, p2, bootServices))
+                {
+                    return;
+                }
+            }
+        }
+
+        /// <summary>Attempts to read one candidate UEFI kernel binary path into dedicated EfiLoaderData pages.</summary>
+        /// <param name="rootDir">Open UEFI ESP root directory handle.</param>
+        /// <param name="pathLiteral">Candidate ESP file path.</param>
+        /// <param name="bootServices">Active UEFI Boot Services dispatch table.</param>
+        /// <returns>True when the kernel binary was staged cleanly.</returns>
+        private static bool TryStageSingleKernelPath(EfiFileProtocol* rootDir, string pathLiteral, EfiBootServices* bootServices)
+        {
+            EfiFileProtocol* file = null;
+            ulong st;
+            fixed (char* pathPtr = pathLiteral)
+            {
+                st = rootDir->Open(rootDir, &file, pathPtr, EfiFileModeRead, 0);
+            }
+            if (st != 0 || file == null)
+            {
+                return false;
+            }
+
+            const ulong MaxKernelBytes = 2UL * 1024UL * 1024UL;
+            ulong pages = MaxKernelBytes >> 12;
+            ulong allocPhys = 0x0000_0000_FFFF_F000UL;
+            if (bootServices->AllocatePages(AllocateMaxAddress, EfiLoaderData, (nuint)pages, &allocPhys) != 0 || allocPhys == 0)
+            {
+                file->Close(file);
+                return false;
+            }
+
+            nuint totalRead = 0;
+            byte* dst = (byte*)allocPhys;
+            while (totalRead < (nuint)MaxKernelBytes)
+            {
+                nuint chunk = (nuint)MaxKernelBytes - totalRead;
+                if (file->Read(file, &chunk, dst + totalRead) != 0)
+                {
+                    totalRead = 0;
+                    break;
+                }
+                if (chunk == 0)
+                {
+                    break;
+                }
+                totalRead += chunk;
+            }
+            file->Close(file);
+
+            if (totalRead < 512)
+            {
+                bootServices->FreePages(allocPhys, (nuint)pages);
+                return false;
+            }
+
+            ulong usedPages = ((ulong)totalRead + 4095UL) >> 12;
+            if (usedPages < pages)
+            {
+                bootServices->FreePages(allocPhys + (usedPages << 12), (nuint)(pages - usedPages));
+            }
+            StagedKernelPhys = allocPhys;
+            StagedKernelBytes = totalRead;
+            return true;
         }
 
         /// <summary>Returns all EfiLoaderData physical pages used for boot binary staging back to <see cref="PhysicalAllocator"/> after VMO copy completes.</summary>
@@ -312,6 +464,14 @@ namespace Basalt.Kernel.Uefi
             _tablePhys = 0UL;
             _tablePages = 0UL;
             _tableCapacity = 0u;
+            if (StagedKernelPhys != 0UL && StagedKernelBytes > 0)
+            {
+                ulong kStart = StagedKernelPhys & ~(PhysicalAllocator.Page4K - 1UL);
+                ulong kPages = ((ulong)StagedKernelBytes + PhysicalAllocator.Page4K - 1UL) >> 12;
+                PhysicalAllocator.MarkRangeFree(kStart, kStart + (kPages * PhysicalAllocator.Page4K));
+            }
+            StagedKernelPhys = 0UL;
+            StagedKernelBytes = 0;
         }
 
         /// <summary>Sorts the dynamic staged-image descriptor table in ascending order of <see cref="StagedBootImage.NameTag"/> for deterministic boot handoff ordering.</summary>
@@ -343,7 +503,11 @@ namespace Basalt.Kernel.Uefi
             {
                 return true;
             }
-            return EqualsIgnoreCaseAscii(name, "BOOT.CFG");
+            return EqualsIgnoreCaseAscii(name, "BOOT.CFG") ||
+                   EqualsIgnoreCaseAscii(name, "NVRAM.REQ") ||
+                   EqualsIgnoreCaseAscii(name, "LASTBOOT.LOG") ||
+                   EqualsIgnoreCaseAscii(name, "BOOTX64.EFI") ||
+                   EqualsIgnoreCaseAscii(name, "BOOTAA64.EFI");
         }
 
         /// <summary>Packs the uppercase filename stem before the last dot into an 8-byte little-endian ASCII tag.</summary>

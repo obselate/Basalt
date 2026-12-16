@@ -304,8 +304,9 @@ public shared class IoServiceHost {
     /// @param serverEp Server-side client channel endpoint handle.
     /// @param serverRingGrant Derived RW client session ring VMO grant.
     /// @param reqId Monotonic control-RPC correlation identifier.
+    /// @param isAdmin True to authorize read-only admin disk layout inspection on the accepted session.
     /// @returns RpcOk when XHCI.EXE accepted the USB mass-storage client session.
-    public func AcceptUsbBlockClient(serverEp uint64, serverRingGrant uint64, reqId uint64) int32 {
+    public func AcceptUsbBlockClient(serverEp uint64, serverRingGrant uint64, reqId uint64, isAdmin bool) int32 {
         if UsbHealthy == 0U || UsbMassStorageReady == 0U || _usbCtrlEp == 0UL {
             let _ = SipAbi.CapRevoke(serverEp, 0UL)
             let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
@@ -321,11 +322,16 @@ public shared class IoServiceHost {
         var r1 uint64 = 0UL
         var r2 uint64 = 0UL
         var r3 uint64 = 0UL
+        let ctrlFlags = if isAdmin {
+            SipServiceProtocol.CtrlFlagAdminProvision
+        } else {
+            0U
+        }
         let st = SipServiceProtocol.CallSessionBlocking(
             _usbCtrlEp,
             UsbCtrlRingBase,
             SipServiceProtocol.CtrlOpAcceptBlockClient,
-            0U,
+            ctrlFlags,
             reqId,
             0UL,
             0UL,

@@ -290,6 +290,7 @@ namespace Basalt.Verify
             RunArm64BaseHeadlessCheck(repoRoot, qemuPath, firmwarePath, isPflashRaw, baseEsp);
             RunArm64BaseInteractiveNvmeCheck(repoRoot, qemuPath, firmwarePath, isPflashRaw, baseEsp);
             RunArm64BaseSataAhciCheck(repoRoot, qemuPath, firmwarePath, isPflashRaw, baseEsp);
+            RunArm64UsbInstallerCheck(repoRoot, qemuPath, firmwarePath, isPflashRaw, baseEsp);
 
             if (!string.Equals(ProcessRunner.ComputeSha256(bootArm64Efi), expectedSha256, StringComparison.Ordinal))
             {
@@ -555,6 +556,188 @@ namespace Basalt.Verify
                     File.Delete(qmpSock);
                 }
             }
+        }
+
+        /// <summary>Boots ARM64 Shippable Base OS from usb-storage behind SMMUv3, installs non-destructively onto a dual-boot GPT NVMe disk preserving Windows partitions and bootmgfw.efi, detaches USB, and cold-boots BOOTAA64.EFI directly from NVMe.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="qemuPath">Path to qemu-system-aarch64.</param>
+        /// <param name="firmwarePath">Path to edk2-aarch64 firmware.</param>
+        /// <param name="isPflashRaw">True to attach firmware via pflash.</param>
+        /// <param name="baseEsp">Path to artifacts/basalt-arm64-base-esp.img.</param>
+        private static void RunArm64UsbInstallerCheck(
+            string repoRoot,
+            string qemuPath,
+            string firmwarePath,
+            bool isPflashRaw,
+            string baseEsp)
+        {
+            string usbImg = Path.Combine(repoRoot, "artifacts", "basalt-arm64-usb-installer.img");
+            string targetNvme = Path.Combine(repoRoot, "artifacts", "basalt-arm64-dualboot-nvme.img");
+            string serialInstall = Path.Combine(repoRoot, "artifacts", "serial-arm64-usb-install.log");
+            string serialCold = Path.Combine(repoRoot, "artifacts", "serial-arm64-nvme-cold.log");
+            string qmpSock = Path.Combine(repoRoot, "artifacts", "qmp-arm64-usb-install.sock");
+
+            DualBootInstallerDiskHelper.BuildUsbInstallerDisk(baseEsp, usbImg);
+            DualBootInstallerDiskHelper.BuildDualBootTargetDisk(targetNvme, out byte[] foreignCanarySha256);
+
+            if (File.Exists(serialInstall))
+            {
+                File.Delete(serialInstall);
+            }
+            if (File.Exists(qmpSock))
+            {
+                File.Delete(qmpSock);
+            }
+
+            List<string> installArgs = BuildArm64UsbOrNvmeArgs(firmwarePath, isPflashRaw, serialInstall, qmpSock, usbImg, targetNvme, bootFromNvme: false);
+            Console.WriteLine("[VERIFY] Launching QEMU ARM64 (TCG+SMMUv3) USB live installer -> dual-boot NVMe...");
+            using (Process proc = StartQemu(qemuPath, installArgs, repoRoot))
+            {
+                try
+                {
+                    WaitForSerialMarker(proc, serialInstall, "[PASS] BOOT_READY", 150000);
+                    SendQmpCommandLines(
+                        qmpSock,
+                        [
+                            "install inspect",
+                            "install run target:nvme",
+                            "install update target:nvme",
+                            "system halt"
+                        ],
+                        interCommandDelayMs: 12000);
+                    if (!proc.WaitForExit(120000))
+                    {
+                        proc.Kill(entireProcessTree: true);
+                        throw new InvalidOperationException("ARM64 USB installer did not power off after `install run` + `install update` + `system halt`");
+                    }
+                    proc.WaitForExit();
+                    string serialOut = File.ReadAllText(serialInstall);
+                    if (proc.ExitCode != 0 || !serialOut.Contains(PassExitMarker, StringComparison.Ordinal))
+                    {
+                        Console.Error.WriteLine(serialOut);
+                        throw new InvalidOperationException($"ARM64 USB installer expected exit 0 and pass banner, got exit={proc.ExitCode}");
+                    }
+                    List<TelemetryEvent> events = TelemetryParser.Parse(serialOut);
+                    AssertCommonArm64EarlyBootEvents(events, "arm64-usb-install");
+                    AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+                }
+                finally
+                {
+                    if (!proc.HasExited)
+                    {
+                        proc.Kill(entireProcessTree: true);
+                    }
+                    if (File.Exists(qmpSock))
+                    {
+                        File.Delete(qmpSock);
+                    }
+                }
+            }
+
+            DualBootInstallerDiskHelper.VerifyDualBootPreservationAndInstall(targetNvme, foreignCanarySha256, isArm64: true);
+            Console.WriteLine("[VERIFY] ARM64 dual-boot NVMe preservation verified (Windows partition SHA-256 + bootmgfw.efi intact)");
+
+            if (File.Exists(serialCold))
+            {
+                File.Delete(serialCold);
+            }
+            List<string> coldArgs = BuildArm64UsbOrNvmeArgs(firmwarePath, isPflashRaw, serialCold, qmpSock, null, targetNvme, bootFromNvme: true);
+            Console.WriteLine("[VERIFY] Launching QEMU ARM64 (TCG+SMMUv3) cold boot from installed NVMe alone...");
+            using (Process coldProc = StartQemu(qemuPath, coldArgs, repoRoot))
+            {
+                try
+                {
+                    WaitForSerialMarker(coldProc, serialCold, "[PASS] BOOT_READY", 150000);
+                    SendQmpCommandLines(qmpSock, ["install status", "system halt"], interCommandDelayMs: 3000);
+                    if (!coldProc.WaitForExit(90000))
+                    {
+                        coldProc.Kill(entireProcessTree: true);
+                        throw new InvalidOperationException("ARM64 installed NVMe cold boot did not power off after `system halt`");
+                    }
+                    coldProc.WaitForExit();
+                    string coldOut = File.ReadAllText(serialCold);
+                    if (coldProc.ExitCode != 0 || !coldOut.Contains(PassExitMarker, StringComparison.Ordinal))
+                    {
+                        Console.Error.WriteLine(coldOut);
+                        throw new InvalidOperationException($"ARM64 installed NVMe cold boot expected exit 0 and pass banner, got exit={coldProc.ExitCode}");
+                    }
+                    List<TelemetryEvent> coldEvents = TelemetryParser.Parse(coldOut);
+                    AssertCommonArm64EarlyBootEvents(coldEvents, "arm64-nvme-cold");
+                    if (TelemetryParser.RequirePass(coldEvents, "boot", "root_handoff").GetUInt64("images_verified") != 7)
+                    {
+                        throw new InvalidOperationException("ARM64 installed NVMe cold boot expected images_verified=7");
+                    }
+                    AssertAuditEvent(TelemetryParser.RequirePass(coldEvents, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+                    Console.WriteLine("[VERIFY] QEMU ARM64 USB-to-NVMe dual-boot install + cold NVMe boot behind SMMUv3 ok (images=7, delta=0)");
+                }
+                finally
+                {
+                    if (!coldProc.HasExited)
+                    {
+                        coldProc.Kill(entireProcessTree: true);
+                    }
+                    if (File.Exists(qmpSock))
+                    {
+                        File.Delete(qmpSock);
+                    }
+                }
+            }
+        }
+
+        /// <summary>Builds a qemu-system-aarch64 argument vector with SMMUv3, xHCI, usb-kbd, optional usb-storage live media, and dual-boot target NVMe disk.</summary>
+        /// <param name="firmwarePath">Path to edk2-aarch64 firmware.</param>
+        /// <param name="isPflashRaw">True to attach firmware via pflash.</param>
+        /// <param name="serialLog">Serial log destination path.</param>
+        /// <param name="qmpSock">QMP socket path.</param>
+        /// <param name="usbInstallerImg">Optional 320 MiB USB installer disk path.</param>
+        /// <param name="nvmeTargetImg">256 MiB target NVMe disk path.</param>
+        /// <param name="bootFromNvme">True to boot directly from NVMe, false to boot from USB installer.</param>
+        /// <returns>Configured QEMU argument list.</returns>
+        private static List<string> BuildArm64UsbOrNvmeArgs(
+            string firmwarePath,
+            bool isPflashRaw,
+            string serialLog,
+            string qmpSock,
+            string? usbInstallerImg,
+            string nvmeTargetImg,
+            bool bootFromNvme)
+        {
+            var args = new List<string>
+            {
+                "-nodefaults",
+                "-display", "none",
+                "-monitor", "none",
+                "-no-reboot",
+                "-machine", "virt,gic-version=3,its=on,iommu=smmuv3",
+                "-cpu", "max",
+                "-smp", "4",
+                "-m", "512M"
+            };
+            if (isPflashRaw)
+            {
+                args.AddRange(["-drive", $"if=pflash,format=raw,readonly=on,file={firmwarePath}"]);
+            }
+            else
+            {
+                args.AddRange(["-bios", firmwarePath]);
+            }
+            args.AddRange([
+                "-device", "ramfb",
+                "-device", "qemu-xhci,id=xhci,msix=on",
+                "-device", "usb-kbd,bus=xhci.0",
+                "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeTargetImg}",
+                "-device", bootFromNvme ? "nvme,drive=nvmedisk,serial=instdisk,bootindex=1" : "nvme,drive=nvmedisk,serial=instdisk",
+                "-qmp", $"unix:{qmpSock},server=on,wait=off",
+                "-serial", $"file:{serialLog}"
+            ]);
+            if (!string.IsNullOrEmpty(usbInstallerImg))
+            {
+                args.AddRange([
+                    "-drive", $"if=none,id=usbstick,format=raw,cache=unsafe,aio=threads,file={usbInstallerImg}",
+                    "-device", "usb-storage,bus=xhci.0,drive=usbstick,bootindex=1"
+                ]);
+            }
+            return args;
         }
 
         /// <summary>Launches one headless qemu-system-aarch64 run, enforces exit code 0 and clean pass exit banner, and returns full PL011 serial output.</summary>
@@ -878,7 +1061,8 @@ namespace Basalt.Verify
         /// <summary>Types one or more ASCII command lines followed by Enter into a live QEMU guest via one QMP session.</summary>
         /// <param name="qmpSock">Path to the QEMU QMP UNIX domain socket.</param>
         /// <param name="commands">Ordered printable ASCII command lines.</param>
-        private static void SendQmpCommandLines(string qmpSock, string[] commands)
+        /// <param name="interCommandDelayMs">Milliseconds to pause between consecutive command lines.</param>
+        private static void SendQmpCommandLines(string qmpSock, string[] commands, int interCommandDelayMs = 500)
         {
             using var sock = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
             sock.Connect(new UnixDomainSocketEndPoint(qmpSock));
@@ -907,7 +1091,7 @@ namespace Basalt.Verify
                 SendQmpKeyTap(writer, reader, "ret", allowCloseOnRelease: isLast);
                 if (!isLast)
                 {
-                    Thread.Sleep(500);
+                    Thread.Sleep(interCommandDelayMs);
                 }
             }
         }

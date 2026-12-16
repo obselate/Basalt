@@ -273,7 +273,7 @@ namespace Basalt.Kernel.Capabilities
         /// <summary>Non-zero when hardware IOMMU interrupt remapping is active.</summary>
         internal byte InterruptRemapActive;
 
-        /// <summary>Bit 0 is non-zero when booted for a bounded auto-halt profile.</summary>
+        /// <summary>Bit 0 is AutoHalt, bit 1 is SecureBootActive, bit 2 is SetupModeActive, bit 3 is ActiveBootSlot, bit 4 is NvramBootRegistered.</summary>
         internal byte BootFlags;
 
         /// <summary>Packed read-only VMO handle to this boot handoff VMO installed in the root supervisor.</summary>
@@ -294,8 +294,8 @@ namespace Basalt.Kernel.Capabilities
         /// <summary>Requested root supervisor execution role selector.</summary>
         internal uint SupervisorRole;
 
-        /// <summary>Reserved alignment word.</summary>
-        internal uint Reserved0;
+        /// <summary>Exact file byte length of the staged kernel EFI binary backed by <see cref="KernelImageVmoHandle"/>, or 0 if unavailable.</summary>
+        internal uint KernelImageBytes;
 
         /// <summary>Requested round count for bounded verification runs, or 0 for continuous service mode.</summary>
         internal ulong TargetRounds;
@@ -324,8 +324,8 @@ namespace Basalt.Kernel.Capabilities
         /// <summary>UEFI GOP pixel format enumeration value (0=RGBX, 1=BGRX).</summary>
         internal uint GopPixelFormat;
 
-        /// <summary>Reserved tail word keeping the header exactly 128 bytes.</summary>
-        internal ulong ReservedTail0;
+        /// <summary>Packed read-only VMO handle to the staged kernel EFI binary installed in the root supervisor, or 0 if unavailable.</summary>
+        internal ulong KernelImageVmoHandle;
     }
 
     /// <summary>Fixed 128-byte PCIe device descriptor published in the root supervisor boot handoff VMO.</summary>

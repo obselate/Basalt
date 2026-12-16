@@ -1,0 +1,969 @@
+using System;
+using System.Collections.Generic;
+using System.Formats.Asn1;
+using System.IO;
+using System.Numerics;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace Basalt.ImageBuilder
+{
+    /// <summary>Deterministic pure-C# PE32+ Authenticode signer and UEFI Secure Boot EFI_VARIABLE_AUTHENTICATION_2 payload generator.</summary>
+    public static class AuthenticodePeSigner
+    {
+        /// <summary>OID for RSA encryption public key algorithm.</summary>
+        private const string OidRsaEncryption = "1.2.840.113549.1.1.1";
+
+        /// <summary>OID for RSASSA-PKCS1-v1_5 with SHA-256 signature algorithm.</summary>
+        private const string OidSha256WithRsa = "1.2.840.113549.1.1.11";
+
+        /// <summary>OID for SHA-256 digest algorithm.</summary>
+        private const string OidSha256 = "2.16.840.1.101.3.4.2.1";
+
+        /// <summary>OID for PKCS#7 raw data content type.</summary>
+        private const string OidPkcs7Data = "1.2.840.113549.1.7.1";
+
+        /// <summary>OID for PKCS#7 SignedData content type.</summary>
+        private const string OidPkcs7SignedData = "1.2.840.113549.1.7.2";
+
+        /// <summary>OID for PKCS#9 contentType signed attribute.</summary>
+        private const string OidAttrContentType = "1.2.840.113549.1.9.3";
+
+        /// <summary>OID for PKCS#9 messageDigest signed attribute.</summary>
+        private const string OidAttrMessageDigest = "1.2.840.113549.1.9.4";
+
+        /// <summary>OID for Microsoft Authenticode SPC_INDIRECT_DATA_CONTENT.</summary>
+        private const string OidSpcIndirectData = "1.3.6.1.4.1.311.2.1.4";
+
+        /// <summary>OID for Microsoft Authenticode SPC_PE_IMAGE_DATA.</summary>
+        private const string OidSpcPeImageData = "1.3.6.1.4.1.311.2.1.15";
+
+        /// <summary>OID for X.500 Common Name attribute.</summary>
+        private const string OidCommonName = "2.5.4.3";
+
+        /// <summary>OID for X.509 basicConstraints extension.</summary>
+        private const string OidExtBasicConstraints = "2.5.29.19";
+
+        /// <summary>OID for X.509 keyUsage extension.</summary>
+        private const string OidExtKeyUsage = "2.5.29.15";
+
+        /// <summary>OID for X.509 extendedKeyUsage extension.</summary>
+        private const string OidExtExtendedKeyUsage = "2.5.29.37";
+
+        /// <summary>OID for codeSigning extended key usage.</summary>
+        private const string OidEkuCodeSigning = "1.3.6.1.5.5.7.3.3";
+
+        /// <summary>UEFI Global Variable GUID (8BE4DF61-93CA-11D2-AA0D-00E098032B8C).</summary>
+        public static readonly Guid EfiGlobalVariableGuid = new Guid("8be4df61-93ca-11d2-aa0d-00e098032b8c");
+
+        /// <summary>UEFI Image Security Database GUID (D719B2CB-3D3A-4596-A3BC-DAD00E67656F).</summary>
+        public static readonly Guid EfiImageSecurityDatabaseGuid = new Guid("d719b2cb-3d3a-4596-a3bc-dad00e67656f");
+
+        /// <summary>UEFI X.509 certificate signature list type GUID.</summary>
+        public static readonly Guid EfiCertX509Guid = new Guid("a5c059a1-94e4-4aa7-87b5-ab155c2bf072");
+
+        /// <summary>UEFI PKCS#7 WIN_CERTIFICATE_UEFI_GUID type GUID.</summary>
+        public static readonly Guid EfiCertTypePkcs7Guid = new Guid("4aafd29d-68df-49ee-8aa9-347d375665a7");
+
+        /// <summary>Basalt OS deterministic Secure Boot signature owner GUID.</summary>
+        public static readonly Guid BasaltOwnerGuid = new Guid("42415341-4c54-5342-4f57-4e4552303031");
+
+        /// <summary>Fixed UEFI EFI_VARIABLE_NON_VOLATILE | BS | RT | TIME_BASED_AUTHENTICATED_WRITE_ACCESS attribute mask.</summary>
+        public const uint EfiAuthVariableAttributes = 0x00000027u;
+
+        /// <summary>Cached deterministic Platform Key (PK) RSA-2048 parameters.</summary>
+        private static readonly RSAParameters PkKey = DeriveDeterministicRsa2048("Basalt-SecureBoot-PK-2026-v1");
+
+        /// <summary>Cached deterministic Key Exchange Key (KEK) RSA-2048 parameters.</summary>
+        private static readonly RSAParameters KekKey = DeriveDeterministicRsa2048("Basalt-SecureBoot-KEK-2026-v1");
+
+        /// <summary>Cached deterministic Release Signature Database (DB) RSA-2048 parameters.</summary>
+        private static readonly RSAParameters DbKey = DeriveDeterministicRsa2048("Basalt-SecureBoot-DB-2026-v1");
+
+        /// <summary>Cached deterministic self-signed X.509v3 DER certificate for PK.</summary>
+        public static readonly byte[] PkCertDer = BuildX509CertDer(
+            "Basalt OS Platform Key 2026",
+            "Basalt OS Platform Key 2026",
+            0x20260001UL,
+            PkKey,
+            PkKey,
+            isCa: true,
+            codeSigning: false);
+
+        /// <summary>Cached deterministic PK-signed X.509v3 DER certificate for KEK.</summary>
+        public static readonly byte[] KekCertDer = BuildX509CertDer(
+            "Basalt OS Platform Key 2026",
+            "Basalt OS KEK 2026",
+            0x20260002UL,
+            KekKey,
+            PkKey,
+            isCa: true,
+            codeSigning: false);
+
+        /// <summary>Cached deterministic self-signed X.509v3 DER certificate for DB release signing.</summary>
+        public static readonly byte[] DbCertDer = BuildX509CertDer(
+            "Basalt OS Release DB 2026",
+            "Basalt OS Release DB 2026",
+            0x20260003UL,
+            DbKey,
+            DbKey,
+            isCa: false,
+            codeSigning: true);
+
+        /// <summary>Returns a copy of the 256-byte big-endian RSA-2048 public modulus N for the Basalt OS Release DB key.</summary>
+        /// <returns>256-byte big-endian modulus array.</returns>
+        public static byte[] GetDbPublicModulus256()
+        {
+            byte[] copy = new byte[256];
+            byte[] src = DbKey.Modulus ?? throw new InvalidOperationException("Missing DB RSA modulus");
+            Buffer.BlockCopy(src, 0, copy, 256 - src.Length, src.Length);
+            return copy;
+        }
+
+        /// <summary>Signs a PE32+ executable file on disk in place with a deterministic Authenticode SHA-256 signature.</summary>
+        /// <param name="pePath">Absolute path to the PE32+ image to sign.</param>
+        public static void SignPeFileInPlace(string pePath)
+        {
+            byte[] raw = File.ReadAllBytes(pePath);
+            byte[] signed = SignPeBytes(raw);
+            File.WriteAllBytes(pePath, signed);
+        }
+
+        /// <summary>Appends a deterministic Authenticode PKCS#7 WIN_CERTIFICATE signature and updates PE CheckSum on a PE32+ image.</summary>
+        /// <param name="peBytes">Unsigned PE32+ image bytes.</param>
+        /// <returns>Signed PE32+ image bytes with 8-byte-aligned WIN_CERTIFICATE and updated PE CheckSum.</returns>
+        public static byte[] SignPeBytes(byte[] peBytes)
+        {
+            byte[] digest = ComputePeAuthenticodeSha256(peBytes, out int peOff, out int optOff, out int unsignedLen);
+            byte[] pkcs7 = BuildAuthenticodePkcs7(digest);
+
+            int padUnsigned = (8 - (unsignedLen & 7)) & 7;
+            int certFileOff = unsignedLen + padUnsigned;
+            int rawWinCertLen = 8 + pkcs7.Length;
+            int paddedWinCertLen = (rawWinCertLen + 7) & ~7;
+
+            byte[] output = new byte[certFileOff + paddedWinCertLen];
+            Buffer.BlockCopy(peBytes, 0, output, 0, unsignedLen);
+
+            int secDirOff = optOff + 112 + (4 * 8);
+            WriteU32Le(output, secDirOff, (uint)certFileOff);
+            WriteU32Le(output, secDirOff + 4, (uint)paddedWinCertLen);
+
+            WriteU32Le(output, certFileOff, (uint)paddedWinCertLen);
+            WriteU16Le(output, certFileOff + 4, 0x0200);
+            WriteU16Le(output, certFileOff + 6, 0x0002);
+            Buffer.BlockCopy(pkcs7, 0, output, certFileOff + 8, pkcs7.Length);
+
+            uint checksum = ComputePeChecksum(output, optOff + 64);
+            WriteU32Le(output, optOff + 64, checksum);
+            _ = peOff;
+            return output;
+        }
+
+        /// <summary>Verifies an Authenticode-signed PE32+ byte image against the deterministic Basalt OS Release DB key.</summary>
+        /// <param name="signedPeBytes">Signed PE32+ image bytes.</param>
+        /// <returns>True when Authenticode PE SHA-256 digest and PKCS#7 RSA-2048 signature are valid.</returns>
+        public static bool VerifyPeBytes(byte[] signedPeBytes)
+        {
+            if (signedPeBytes.Length < 256 || BitConverter.ToUInt16(signedPeBytes, 0) != 0x5A4D)
+            {
+                return false;
+            }
+            int peOff = BitConverter.ToInt32(signedPeBytes, 0x3C);
+            if (peOff < 0 || peOff + 264 > signedPeBytes.Length || BitConverter.ToUInt32(signedPeBytes, peOff) != 0x00004550u)
+            {
+                return false;
+            }
+            int optOff = peOff + 24;
+            if (BitConverter.ToUInt16(signedPeBytes, optOff) != 0x020B)
+            {
+                return false;
+            }
+            uint numDirs = BitConverter.ToUInt32(signedPeBytes, optOff + 108);
+            if (numDirs <= 4)
+            {
+                return false;
+            }
+            int certOff = (int)BitConverter.ToUInt32(signedPeBytes, optOff + 144);
+            int certSize = (int)BitConverter.ToUInt32(signedPeBytes, optOff + 148);
+            if (certOff < optOff + 152 || certSize < 16 || certOff + certSize > signedPeBytes.Length)
+            {
+                return false;
+            }
+            uint winLen = BitConverter.ToUInt32(signedPeBytes, certOff);
+            ushort rev = BitConverter.ToUInt16(signedPeBytes, certOff + 4);
+            ushort typ = BitConverter.ToUInt16(signedPeBytes, certOff + 6);
+            if (rev != 0x0200 || typ != 0x0002 || winLen > (uint)certSize || winLen < 16)
+            {
+                return false;
+            }
+
+            byte[] expectedDigest = ComputePeAuthenticodeSha256(signedPeBytes, out _, out _, out _);
+            ReadOnlyMemory<byte> pkcs7Mem = signedPeBytes.AsMemory(certOff + 8, (int)winLen - 8);
+
+            try
+            {
+                AsnReader outer = new AsnReader(pkcs7Mem, AsnEncodingRules.DER);
+                AsnReader ci = outer.ReadSequence();
+                if (ci.ReadObjectIdentifier() != OidPkcs7SignedData)
+                {
+                    return false;
+                }
+                AsnReader sdWrap = ci.ReadSequence(new Asn1Tag(TagClass.ContextSpecific, 0, true));
+                AsnReader sd = sdWrap.ReadSequence();
+                sd.ReadInteger();
+                sd.ReadSetOf();
+                AsnReader encap = sd.ReadSequence();
+                if (encap.ReadObjectIdentifier() != OidSpcIndirectData)
+                {
+                    return false;
+                }
+                AsnReader spcWrap = encap.ReadSequence(new Asn1Tag(TagClass.ContextSpecific, 0, true));
+                ReadOnlyMemory<byte> spcContentValue = spcWrap.PeekContentBytes();
+                AsnReader spc = spcWrap.ReadSequence();
+                spc.ReadSequence();
+                AsnReader digestInfo = spc.ReadSequence();
+                digestInfo.ReadSequence();
+                byte[] embeddedDigest = digestInfo.ReadOctetString();
+                if (!CryptographicOperations.FixedTimeEquals(expectedDigest, embeddedDigest))
+                {
+                    return false;
+                }
+
+                if (sd.HasData && sd.PeekTag().HasSameClassAndValue(new Asn1Tag(TagClass.ContextSpecific, 0)))
+                {
+                    sd.ReadEncodedValue();
+                }
+                AsnReader signerInfos = sd.ReadSetOf();
+                AsnReader si = signerInfos.ReadSequence();
+                si.ReadInteger();
+                si.ReadSequence();
+                si.ReadSequence();
+                ReadOnlyMemory<byte> authAttrEncoded = si.PeekEncodedValue();
+                AsnReader authAttrSet = si.ReadSetOf(new Asn1Tag(TagClass.ContextSpecific, 0));
+                byte[] expectedContentHash = SHA256.HashData(spcContentValue.Span);
+                bool foundDigestAttr = false;
+                while (authAttrSet.HasData)
+                {
+                    AsnReader attr = authAttrSet.ReadSequence();
+                    string oid = attr.ReadObjectIdentifier();
+                    AsnReader vals = attr.ReadSetOf();
+                    if (oid == OidAttrMessageDigest)
+                    {
+                        byte[] md = vals.ReadOctetString();
+                        foundDigestAttr = CryptographicOperations.FixedTimeEquals(expectedContentHash, md);
+                    }
+                }
+                if (!foundDigestAttr)
+                {
+                    return false;
+                }
+
+                si.ReadSequence();
+                byte[] sigBytes = si.ReadOctetString();
+                byte[] setToVerify = authAttrEncoded.ToArray();
+                setToVerify[0] = 0x31;
+
+                using RSA rsa = RSA.Create(DbKey);
+                return rsa.VerifyData(setToVerify, sigBytes, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            }
+            catch (AsnContentException)
+            {
+                return false;
+            }
+        }
+
+        /// <summary>Computes the Microsoft PE32+ Authenticode SHA-256 digest over <paramref name="peBytes"/>.</summary>
+        /// <param name="peBytes">Unsigned or already-signed PE32+ image bytes.</param>
+        /// <param name="peOffset">Receives the PE header offset.</param>
+        /// <param name="optOffset">Receives the OptionalHeader offset.</param>
+        /// <param name="unsignedLen">Receives the unsigned byte length excluding any trailing Certificate Table.</param>
+        /// <returns>32-byte Authenticode SHA-256 digest.</returns>
+        public static byte[] ComputePeAuthenticodeSha256(
+            byte[] peBytes,
+            out int peOffset,
+            out int optOffset,
+            out int unsignedLen)
+        {
+            if (peBytes.Length < 256 || BitConverter.ToUInt16(peBytes, 0) != 0x5A4D)
+            {
+                throw new InvalidOperationException("Not a valid MZ/PE32+ image");
+            }
+            peOffset = BitConverter.ToInt32(peBytes, 0x3C);
+            if (peOffset < 0 || peOffset + 264 > peBytes.Length || BitConverter.ToUInt32(peBytes, peOffset) != 0x00004550u)
+            {
+                throw new InvalidOperationException("Invalid PE signature");
+            }
+            ushort sectionCount = BitConverter.ToUInt16(peBytes, peOffset + 6);
+            ushort optSize = BitConverter.ToUInt16(peBytes, peOffset + 20);
+            optOffset = peOffset + 24;
+            if (BitConverter.ToUInt16(peBytes, optOffset) != 0x020B || optSize < 152)
+            {
+                throw new InvalidOperationException("Unsupported PE32+ OptionalHeader");
+            }
+
+            int checksumOff = optOffset + 64;
+            int sizeOfHeaders = (int)BitConverter.ToUInt32(peBytes, optOffset + 60);
+            int secDirOff = optOffset + 144;
+            int existingCertOff = (int)BitConverter.ToUInt32(peBytes, secDirOff);
+            int existingCertSize = (int)BitConverter.ToUInt32(peBytes, secDirOff + 4);
+            unsignedLen = (existingCertOff > 0 && existingCertSize > 0 && existingCertOff + existingCertSize <= peBytes.Length)
+                ? existingCertOff
+                : peBytes.Length;
+
+            using IncrementalHash sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            sha.AppendData(peBytes, 0, checksumOff);
+            sha.AppendData(peBytes, checksumOff + 4, secDirOff - (checksumOff + 4));
+            sha.AppendData(peBytes, secDirOff + 8, sizeOfHeaders - (secDirOff + 8));
+
+            int secTableOff = optOffset + optSize;
+            var sections = new List<(int RawPtr, int RawSize)>(sectionCount);
+            for (int i = 0; i < sectionCount; i++)
+            {
+                int sh = secTableOff + (i * 40);
+                int rawSize = (int)BitConverter.ToUInt32(peBytes, sh + 16);
+                int rawPtr = (int)BitConverter.ToUInt32(peBytes, sh + 20);
+                if (rawSize > 0)
+                {
+                    sections.Add((rawPtr, rawSize));
+                }
+            }
+            sections.Sort((a, b) => a.RawPtr.CompareTo(b.RawPtr));
+
+            int sumOfBytesHashed = sizeOfHeaders;
+            foreach ((int rawPtr, int rawSize) in sections)
+            {
+                if (rawPtr + rawSize > unsignedLen)
+                {
+                    throw new InvalidOperationException("PE section extends past image end");
+                }
+                sha.AppendData(peBytes, rawPtr, rawSize);
+                sumOfBytesHashed += rawSize;
+            }
+
+            if (unsignedLen > sumOfBytesHashed)
+            {
+                sha.AppendData(peBytes, sumOfBytesHashed, unsignedLen - sumOfBytesHashed);
+            }
+            return sha.GetHashAndReset();
+        }
+
+        /// <summary>Builds a UEFI EFI_SIGNATURE_LIST wrapping one X.509v3 DER certificate.</summary>
+        /// <param name="certDer">DER-encoded X.509v3 certificate bytes.</param>
+        /// <returns>Complete EFI_SIGNATURE_LIST byte payload.</returns>
+        public static byte[] BuildEfiX509SignatureList(byte[] certDer)
+        {
+            int sigSize = 16 + certDer.Length;
+            int listSize = 28 + sigSize;
+            byte[] esl = new byte[listSize];
+            Buffer.BlockCopy(EfiCertX509Guid.ToByteArray(), 0, esl, 0, 16);
+            WriteU32Le(esl, 16, (uint)listSize);
+            WriteU32Le(esl, 20, 0u);
+            WriteU32Le(esl, 24, (uint)sigSize);
+            Buffer.BlockCopy(BasaltOwnerGuid.ToByteArray(), 0, esl, 28, 16);
+            Buffer.BlockCopy(certDer, 0, esl, 44, certDer.Length);
+            return esl;
+        }
+
+        /// <summary>Builds a UEFI EFI_VARIABLE_AUTHENTICATION_2 payload authorizing SetVariable for PK, KEK, or db.</summary>
+        /// <param name="variableName">UEFI variable name ("PK", "KEK", or "db").</param>
+        /// <param name="vendorGuid">UEFI variable vendor GUID.</param>
+        /// <param name="eslPayload">EFI_SIGNATURE_LIST payload bytes.</param>
+        /// <param name="signerKey">RSA-2048 private key authorizing the update (PK for PK/KEK, KEK for db).</param>
+        /// <param name="signerCertDer">DER X.509v3 certificate corresponding to <paramref name="signerKey"/>.</param>
+        /// <param name="signerIssuerCn">Issuer Common Name of <paramref name="signerCertDer"/>.</param>
+        /// <param name="signerSerial">Serial number of <paramref name="signerCertDer"/>.</param>
+        /// <returns>Complete EFI_VARIABLE_AUTHENTICATION_2 + ESL payload ready for RuntimeServices->SetVariable.</returns>
+        public static byte[] BuildAuthenticatedVariablePayload(
+            string variableName,
+            Guid vendorGuid,
+            byte[] eslPayload,
+            RSAParameters signerKey,
+            byte[] signerCertDer,
+            string signerIssuerCn,
+            ulong signerSerial)
+        {
+            byte[] efiTime = new byte[16];
+            WriteU16Le(efiTime, 0, 2026);
+            efiTime[2] = 1;
+            efiTime[3] = 1;
+
+            byte[] varNameUtf16 = Encoding.Unicode.GetBytes(variableName);
+            byte[] vendorBytes = vendorGuid.ToByteArray();
+            byte[] attrBytes = BitConverter.GetBytes(EfiAuthVariableAttributes);
+
+            byte[] toSign = new byte[varNameUtf16.Length + 16 + 4 + 16 + eslPayload.Length];
+            int pos = 0;
+            Buffer.BlockCopy(varNameUtf16, 0, toSign, pos, varNameUtf16.Length);
+            pos += varNameUtf16.Length;
+            Buffer.BlockCopy(vendorBytes, 0, toSign, pos, 16);
+            pos += 16;
+            Buffer.BlockCopy(attrBytes, 0, toSign, pos, 4);
+            pos += 4;
+            Buffer.BlockCopy(efiTime, 0, toSign, pos, 16);
+            pos += 16;
+            Buffer.BlockCopy(eslPayload, 0, toSign, pos, eslPayload.Length);
+
+            byte[] pkcs7 = BuildDetachedAuthVarPkcs7(toSign, signerKey, signerCertDer, signerIssuerCn, signerSerial);
+            int winCertLen = 24 + pkcs7.Length;
+            byte[] result = new byte[16 + winCertLen + eslPayload.Length];
+            Buffer.BlockCopy(efiTime, 0, result, 0, 16);
+            WriteU32Le(result, 16, (uint)winCertLen);
+            WriteU16Le(result, 20, 0x0200);
+            WriteU16Le(result, 22, 0x0EF1);
+            Buffer.BlockCopy(EfiCertTypePkcs7Guid.ToByteArray(), 0, result, 24, 16);
+            Buffer.BlockCopy(pkcs7, 0, result, 40, pkcs7.Length);
+            Buffer.BlockCopy(eslPayload, 0, result, 16 + winCertLen, eslPayload.Length);
+            return result;
+        }
+
+        /// <summary>Writes deterministic PK, KEK, and db certificates, ESL files, and .auth EFI_VARIABLE_AUTHENTICATION_2 files into <paramref name="secBootDir"/>.</summary>
+        /// <param name="secBootDir">Output directory (e.g. artifacts/secboot).</param>
+        public static void EmitSecureBootArtifacts(string secBootDir)
+        {
+            Directory.CreateDirectory(secBootDir);
+            byte[] pkEsl = BuildEfiX509SignatureList(PkCertDer);
+            byte[] kekEsl = BuildEfiX509SignatureList(KekCertDer);
+            byte[] dbEsl = BuildEfiX509SignatureList(DbCertDer);
+
+            byte[] pkAuth = BuildAuthenticatedVariablePayload("PK", EfiGlobalVariableGuid, pkEsl, PkKey, PkCertDer, "Basalt OS Platform Key 2026", 0x20260001UL);
+            byte[] kekAuth = BuildAuthenticatedVariablePayload("KEK", EfiGlobalVariableGuid, kekEsl, PkKey, PkCertDer, "Basalt OS Platform Key 2026", 0x20260001UL);
+            byte[] dbAuth = BuildAuthenticatedVariablePayload("db", EfiImageSecurityDatabaseGuid, dbEsl, KekKey, KekCertDer, "Basalt OS Platform Key 2026", 0x20260002UL);
+
+            File.WriteAllBytes(Path.Combine(secBootDir, "PK.cer"), PkCertDer);
+            File.WriteAllBytes(Path.Combine(secBootDir, "KEK.cer"), KekCertDer);
+            File.WriteAllBytes(Path.Combine(secBootDir, "db.cer"), DbCertDer);
+            File.WriteAllBytes(Path.Combine(secBootDir, "PK.esl"), pkEsl);
+            File.WriteAllBytes(Path.Combine(secBootDir, "KEK.esl"), kekEsl);
+            File.WriteAllBytes(Path.Combine(secBootDir, "db.esl"), dbEsl);
+            File.WriteAllBytes(Path.Combine(secBootDir, "PK.auth"), pkAuth);
+            File.WriteAllBytes(Path.Combine(secBootDir, "KEK.auth"), kekAuth);
+            File.WriteAllBytes(Path.Combine(secBootDir, "db.auth"), dbAuth);
+        }
+
+        /// <summary>Builds a detached PKCS#7 SignedData structure without authenticatedAttributes for UEFI EFI_VARIABLE_AUTHENTICATION_2.</summary>
+        /// <param name="signedBytes">Concatenated variable authentication input bytes.</param>
+        /// <param name="signerKey">Authorizing RSA-2048 key parameters.</param>
+        /// <param name="signerCertDer">DER X.509v3 certificate of the authorizing signer.</param>
+        /// <param name="issuerCn">Issuer Common Name of <paramref name="signerCertDer"/>.</param>
+        /// <param name="serial">Certificate serial number of <paramref name="signerCertDer"/>.</param>
+        /// <returns>DER-encoded PKCS#7 ContentInfo wrapping SignedData.</returns>
+        private static byte[] BuildDetachedAuthVarPkcs7(
+            byte[] signedBytes,
+            RSAParameters signerKey,
+            byte[] signerCertDer,
+            string issuerCn,
+            ulong serial)
+        {
+            byte[] signature;
+            using (RSA rsa = RSA.Create(signerKey))
+            {
+                signature = rsa.SignData(signedBytes, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            }
+
+            AsnWriter w = new AsnWriter(AsnEncodingRules.DER);
+            using (w.PushSequence())
+            {
+                w.WriteObjectIdentifier(OidPkcs7SignedData);
+                using (w.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 0, true)))
+                using (w.PushSequence())
+                {
+                    w.WriteInteger(1);
+                    using (w.PushSetOf())
+                    {
+                        WriteAlgId(w, OidSha256);
+                    }
+                    using (w.PushSequence())
+                    {
+                        w.WriteObjectIdentifier(OidPkcs7Data);
+                    }
+                    using (w.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 0, true)))
+                    {
+                        w.WriteEncodedValue(signerCertDer);
+                    }
+                    using (w.PushSetOf())
+                    using (w.PushSequence())
+                    {
+                        w.WriteInteger(1);
+                        using (w.PushSequence())
+                        {
+                            WriteCommonNameDistinguishedName(w, issuerCn);
+                            w.WriteInteger(serial);
+                        }
+                        WriteAlgId(w, OidSha256);
+                        WriteAlgId(w, OidRsaEncryption);
+                        w.WriteOctetString(signature);
+                    }
+                }
+            }
+            return w.Encode();
+        }
+
+        /// <summary>Builds a DER-encoded Authenticode PKCS#7 SignedData structure signing <paramref name="peSha256"/> with the Basalt OS Release DB key.</summary>
+        /// <param name="peSha256">32-byte Microsoft PE32+ Authenticode SHA-256 digest.</param>
+        /// <returns>DER-encoded PKCS#7 ContentInfo wrapping SignedData.</returns>
+        private static byte[] BuildAuthenticodePkcs7(byte[] peSha256)
+        {
+            AsnWriter spcWriter = new AsnWriter(AsnEncodingRules.DER);
+            using (spcWriter.PushSequence())
+            {
+                using (spcWriter.PushSequence())
+                {
+                    spcWriter.WriteObjectIdentifier(OidSpcPeImageData);
+                    using (spcWriter.PushSequence())
+                    {
+                        spcWriter.WriteBitString(ReadOnlySpan<byte>.Empty, 0);
+                        using (spcWriter.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 0, true)))
+                        using (spcWriter.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 2, true)))
+                        {
+                            spcWriter.WriteOctetString(ReadOnlySpan<byte>.Empty, new Asn1Tag(TagClass.ContextSpecific, 0));
+                        }
+                    }
+                }
+                using (spcWriter.PushSequence())
+                {
+                    WriteAlgId(spcWriter, OidSha256);
+                    spcWriter.WriteOctetString(peSha256);
+                }
+            }
+            byte[] spcContentDer = spcWriter.Encode();
+            AsnReader spcExtract = new AsnReader(spcContentDer, AsnEncodingRules.DER);
+            byte[] spcContentHash = SHA256.HashData(spcExtract.PeekContentBytes().Span);
+
+            byte[] attr1 = EncodeAttribute(OidAttrContentType, writer => writer.WriteObjectIdentifier(OidSpcIndirectData));
+            byte[] attr2 = EncodeAttribute(OidAttrMessageDigest, writer => writer.WriteOctetString(spcContentHash));
+
+            AsnWriter authAttrSetWriter = new AsnWriter(AsnEncodingRules.DER);
+            using (authAttrSetWriter.PushSetOf())
+            {
+                if (CompareDerBytes(attr1, attr2) <= 0)
+                {
+                    authAttrSetWriter.WriteEncodedValue(attr1);
+                    authAttrSetWriter.WriteEncodedValue(attr2);
+                }
+                else
+                {
+                    authAttrSetWriter.WriteEncodedValue(attr2);
+                    authAttrSetWriter.WriteEncodedValue(attr1);
+                }
+            }
+            byte[] authAttrSetDer = authAttrSetWriter.Encode();
+
+            byte[] sigBytes;
+            using (RSA rsa = RSA.Create(DbKey))
+            {
+                sigBytes = rsa.SignData(authAttrSetDer, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            }
+
+            byte[] authAttrImplicit = (byte[])authAttrSetDer.Clone();
+            authAttrImplicit[0] = 0xA0;
+
+            AsnWriter w = new AsnWriter(AsnEncodingRules.DER);
+            using (w.PushSequence())
+            {
+                w.WriteObjectIdentifier(OidPkcs7SignedData);
+                using (w.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 0, true)))
+                using (w.PushSequence())
+                {
+                    w.WriteInteger(1);
+                    using (w.PushSetOf())
+                    {
+                        WriteAlgId(w, OidSha256);
+                    }
+                    using (w.PushSequence())
+                    {
+                        w.WriteObjectIdentifier(OidSpcIndirectData);
+                        using (w.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 0, true)))
+                        {
+                            w.WriteEncodedValue(spcContentDer);
+                        }
+                    }
+                    using (w.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 0, true)))
+                    {
+                        w.WriteEncodedValue(DbCertDer);
+                    }
+                    using (w.PushSetOf())
+                    using (w.PushSequence())
+                    {
+                        w.WriteInteger(1);
+                        using (w.PushSequence())
+                        {
+                            WriteCommonNameDistinguishedName(w, "Basalt OS Release DB 2026");
+                            w.WriteInteger(0x20260003UL);
+                        }
+                        WriteAlgId(w, OidSha256);
+                        w.WriteEncodedValue(authAttrImplicit);
+                        WriteAlgId(w, OidRsaEncryption);
+                        w.WriteOctetString(sigBytes);
+                    }
+                }
+            }
+            return w.Encode();
+        }
+
+        /// <summary>Builds a deterministic DER X.509v3 certificate signed with sha256WithRSAEncryption.</summary>
+        /// <param name="issuerCn">Issuer Common Name string.</param>
+        /// <param name="subjectCn">Subject Common Name string.</param>
+        /// <param name="serial">Positive 64-bit certificate serial number.</param>
+        /// <param name="subjectKey">Subject RSA-2048 public key parameters.</param>
+        /// <param name="issuerKey">Issuer RSA-2048 private key parameters.</param>
+        /// <param name="isCa">True to set basicConstraints CA=true and keyCertSign.</param>
+        /// <param name="codeSigning">True to include extendedKeyUsage codeSigning.</param>
+        /// <returns>DER-encoded X.509v3 certificate bytes.</returns>
+        private static byte[] BuildX509CertDer(
+            string issuerCn,
+            string subjectCn,
+            ulong serial,
+            RSAParameters subjectKey,
+            RSAParameters issuerKey,
+            bool isCa,
+            bool codeSigning)
+        {
+            AsnWriter pubKeyWriter = new AsnWriter(AsnEncodingRules.DER);
+            using (pubKeyWriter.PushSequence())
+            {
+                pubKeyWriter.WriteInteger(new BigInteger(subjectKey.Modulus!, isUnsigned: true, isBigEndian: true));
+                pubKeyWriter.WriteInteger(new BigInteger(subjectKey.Exponent!, isUnsigned: true, isBigEndian: true));
+            }
+            byte[] rsaPubKeyDer = pubKeyWriter.Encode();
+
+            AsnWriter tbs = new AsnWriter(AsnEncodingRules.DER);
+            using (tbs.PushSequence())
+            {
+                using (tbs.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 0, true)))
+                {
+                    tbs.WriteInteger(2);
+                }
+                tbs.WriteInteger(serial);
+                WriteAlgId(tbs, OidSha256WithRsa);
+                WriteCommonNameDistinguishedName(tbs, issuerCn);
+                using (tbs.PushSequence())
+                {
+                    tbs.WriteUtcTime(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+                    tbs.WriteUtcTime(new DateTimeOffset(2036, 1, 1, 0, 0, 0, TimeSpan.Zero));
+                }
+                WriteCommonNameDistinguishedName(tbs, subjectCn);
+                using (tbs.PushSequence())
+                {
+                    WriteAlgId(tbs, OidRsaEncryption);
+                    tbs.WriteBitString(rsaPubKeyDer, 0);
+                }
+                using (tbs.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 3, true)))
+                using (tbs.PushSequence())
+                {
+                    AsnWriter bcVal = new AsnWriter(AsnEncodingRules.DER);
+                    using (bcVal.PushSequence())
+                    {
+                        if (isCa)
+                        {
+                            bcVal.WriteBoolean(true);
+                        }
+                    }
+                    WriteExtension(tbs, OidExtBasicConstraints, true, bcVal.Encode());
+
+                    AsnWriter kuVal = new AsnWriter(AsnEncodingRules.DER);
+                    if (isCa)
+                    {
+                        kuVal.WriteBitString([0x84], 2);
+                    }
+                    else
+                    {
+                        kuVal.WriteBitString([0x80], 7);
+                    }
+                    WriteExtension(tbs, OidExtKeyUsage, true, kuVal.Encode());
+
+                    if (codeSigning)
+                    {
+                        AsnWriter ekuVal = new AsnWriter(AsnEncodingRules.DER);
+                        using (ekuVal.PushSequence())
+                        {
+                            ekuVal.WriteObjectIdentifier(OidEkuCodeSigning);
+                        }
+                        WriteExtension(tbs, OidExtExtendedKeyUsage, false, ekuVal.Encode());
+                    }
+                }
+            }
+            byte[] tbsDer = tbs.Encode();
+
+            byte[] certSig;
+            using (RSA rsa = RSA.Create(issuerKey))
+            {
+                certSig = rsa.SignData(tbsDer, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            }
+
+            AsnWriter cert = new AsnWriter(AsnEncodingRules.DER);
+            using (cert.PushSequence())
+            {
+                cert.WriteEncodedValue(tbsDer);
+                WriteAlgId(cert, OidSha256WithRsa);
+                cert.WriteBitString(certSig, 0);
+            }
+            return cert.Encode();
+        }
+
+        /// <summary>Derives a deterministic RSA-2048 key pair from <paramref name="label"/> using SHA-512 prime generation and Miller-Rabin primality tests.</summary>
+        /// <param name="label">Unique ASCII key derivation label.</param>
+        /// <returns>Complete valid 2048-bit <see cref="RSAParameters"/> with e=65537.</returns>
+        private static RSAParameters DeriveDeterministicRsa2048(string label)
+        {
+            BigInteger e = 65537;
+            BigInteger p = FindDeterministicPrime1024(label + ":p", e);
+            BigInteger q = FindDeterministicPrime1024(label + ":q", e);
+            if (p < q)
+            {
+                (p, q) = (q, p);
+            }
+
+            BigInteger n = p * q;
+            BigInteger p1 = p - 1;
+            BigInteger q1 = q - 1;
+            BigInteger phi = p1 * q1;
+            BigInteger d = ModInverse(e, phi);
+            BigInteger dp = d % p1;
+            BigInteger dq = d % q1;
+            BigInteger iq = ModInverse(q, p);
+
+            return new RSAParameters
+            {
+                Modulus = ToFixedBigEndian(n, 256),
+                Exponent = [0x01, 0x00, 0x01],
+                D = ToFixedBigEndian(d, 256),
+                P = ToFixedBigEndian(p, 128),
+                Q = ToFixedBigEndian(q, 128),
+                DP = ToFixedBigEndian(dp, 128),
+                DQ = ToFixedBigEndian(dq, 128),
+                InverseQ = ToFixedBigEndian(iq, 128)
+            };
+        }
+
+        /// <summary>Searches deterministically from a SHA-512-seeded 1024-bit odd candidate for a probable prime coprime to <paramref name="e"/>.</summary>
+        /// <param name="seedLabel">ASCII derivation seed label.</param>
+        /// <param name="e">RSA public exponent.</param>
+        /// <returns>Deterministic 1024-bit prime integer.</returns>
+        private static BigInteger FindDeterministicPrime1024(string seedLabel, BigInteger e)
+        {
+            byte[] buf = new byte[128];
+            byte[] h0 = SHA512.HashData(Encoding.ASCII.GetBytes(seedLabel + ":0"));
+            byte[] h1 = SHA512.HashData(Encoding.ASCII.GetBytes(seedLabel + ":1"));
+            Buffer.BlockCopy(h0, 0, buf, 0, 64);
+            Buffer.BlockCopy(h1, 0, buf, 64, 64);
+            buf[0] |= 0xC0;
+            buf[127] |= 0x01;
+
+            BigInteger cand = new BigInteger(buf, isUnsigned: true, isBigEndian: true);
+            while (true)
+            {
+                if ((cand - 1) % e != 0 && IsProbablePrime(cand))
+                {
+                    return cand;
+                }
+                cand += 2;
+            }
+        }
+
+        /// <summary>Performs deterministic small-prime trial division followed by 16 Miller-Rabin rounds.</summary>
+        /// <param name="n">Odd positive integer to test.</param>
+        /// <returns>True when <paramref name="n"/> passes all primality tests.</returns>
+        private static bool IsProbablePrime(BigInteger n)
+        {
+            int[] smallPrimes = [3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97];
+            for (int i = 0; i < smallPrimes.Length; i++)
+            {
+                if (n % smallPrimes[i] == 0)
+                {
+                    return n == smallPrimes[i];
+                }
+            }
+
+            BigInteger d = n - 1;
+            int s = 0;
+            while ((d & 1) == 0)
+            {
+                d >>= 1;
+                s++;
+            }
+
+            int[] witnesses = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53];
+            for (int w = 0; w < witnesses.Length; w++)
+            {
+                BigInteger x = BigInteger.ModPow(witnesses[w], d, n);
+                if (x == 1 || x == n - 1)
+                {
+                    continue;
+                }
+                bool composite = true;
+                for (int r = 1; r < s; r++)
+                {
+                    x = (x * x) % n;
+                    if (x == n - 1)
+                    {
+                        composite = false;
+                        break;
+                    }
+                }
+                if (composite)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /// <summary>Computes the modular multiplicative inverse of <paramref name="a"/> modulo <paramref name="m"/> via extended Euclidean algorithm.</summary>
+        /// <param name="a">Value to invert.</param>
+        /// <param name="m">Modulus.</param>
+        /// <returns>Positive inverse x satisfying (a * x) mod m = 1.</returns>
+        private static BigInteger ModInverse(BigInteger a, BigInteger m)
+        {
+            BigInteger t = 0;
+            BigInteger newT = 1;
+            BigInteger r = m;
+            BigInteger newR = a % m;
+            while (newR != 0)
+            {
+                BigInteger q = r / newR;
+                (t, newT) = (newT, t - (q * newT));
+                (r, newR) = (newR, r - (q * newR));
+            }
+            return t < 0 ? t + m : t;
+        }
+
+        /// <summary>Serializes a non-negative <see cref="BigInteger"/> into an exact fixed-length big-endian unsigned byte array.</summary>
+        /// <param name="val">Non-negative integer.</param>
+        /// <param name="byteLen">Target output byte length.</param>
+        /// <returns>Zero-left-padded big-endian array of length <paramref name="byteLen"/>.</returns>
+        private static byte[] ToFixedBigEndian(BigInteger val, int byteLen)
+        {
+            byte[] raw = val.ToByteArray(isUnsigned: true, isBigEndian: true);
+            byte[] dst = new byte[byteLen];
+            Buffer.BlockCopy(raw, 0, dst, byteLen - raw.Length, raw.Length);
+            return dst;
+        }
+
+        /// <summary>Writes a DER AlgorithmIdentifier sequence with explicit NULL parameters.</summary>
+        /// <param name="w">Destination ASN.1 DER writer.</param>
+        /// <param name="oid">Algorithm object identifier string.</param>
+        private static void WriteAlgId(AsnWriter w, string oid)
+        {
+            using (w.PushSequence())
+            {
+                w.WriteObjectIdentifier(oid);
+                w.WriteNull();
+            }
+        }
+
+        /// <summary>Writes a single-RDN Common Name X.500 Name sequence.</summary>
+        /// <param name="w">Destination ASN.1 DER writer.</param>
+        /// <param name="commonName">UTF-8 Common Name value.</param>
+        private static void WriteCommonNameDistinguishedName(AsnWriter w, string commonName)
+        {
+            using (w.PushSequence())
+            using (w.PushSetOf())
+            using (w.PushSequence())
+            {
+                w.WriteObjectIdentifier(OidCommonName);
+                w.WriteCharacterString(UniversalTagNumber.UTF8String, commonName);
+            }
+        }
+
+        /// <summary>Writes one X.509v3 Extension sequence into <paramref name="w"/>.</summary>
+        /// <param name="w">Destination ASN.1 DER writer.</param>
+        /// <param name="oid">Extension OID.</param>
+        /// <param name="critical">True when critical flag should be emitted.</param>
+        /// <param name="valueDer">DER-encoded extension value bytes.</param>
+        private static void WriteExtension(AsnWriter w, string oid, bool critical, byte[] valueDer)
+        {
+            using (w.PushSequence())
+            {
+                w.WriteObjectIdentifier(oid);
+                if (critical)
+                {
+                    w.WriteBoolean(true);
+                }
+                w.WriteOctetString(valueDer);
+            }
+        }
+
+        /// <summary>Encodes one PKCS#9 Attribute sequence for DER SET sorting.</summary>
+        /// <param name="oid">Attribute OID.</param>
+        /// <param name="writeValue">Callback emitting the attribute value inside the SET.</param>
+        /// <returns>DER-encoded Attribute bytes.</returns>
+        private static byte[] EncodeAttribute(string oid, Action<AsnWriter> writeValue)
+        {
+            AsnWriter w = new AsnWriter(AsnEncodingRules.DER);
+            using (w.PushSequence())
+            {
+                w.WriteObjectIdentifier(oid);
+                using (w.PushSetOf())
+                {
+                    writeValue(w);
+                }
+            }
+            return w.Encode();
+        }
+
+        /// <summary>Compares two DER byte arrays lexicographically as unsigned octets for canonical SET OF ordering.</summary>
+        /// <param name="a">First DER byte array.</param>
+        /// <param name="b">Second DER byte array.</param>
+        /// <returns>Negative if a precedes b, zero if equal, positive otherwise.</returns>
+        private static int CompareDerBytes(byte[] a, byte[] b)
+        {
+            int min = Math.Min(a.Length, b.Length);
+            for (int i = 0; i < min; i++)
+            {
+                if (a[i] != b[i])
+                {
+                    return a[i].CompareTo(b[i]);
+                }
+            }
+            return a.Length.CompareTo(b.Length);
+        }
+
+        /// <summary>Computes the standard Microsoft PE32+ CheckSum (16-bit carry-folded sum skipping the checksum field, plus file byte length).</summary>
+        /// <param name="peBytes">Complete signed PE32+ file bytes.</param>
+        /// <param name="checksumOff">Byte offset of OptionalHeader.CheckSum.</param>
+        /// <returns>32-bit PE CheckSum value.</returns>
+        private static uint ComputePeChecksum(byte[] peBytes, int checksumOff)
+        {
+            ulong sum = 0;
+            for (int i = 0; i < peBytes.Length; i += 2)
+            {
+                if (i == checksumOff || i == checksumOff + 2)
+                {
+                    continue;
+                }
+                uint word = peBytes[i];
+                if (i + 1 < peBytes.Length)
+                {
+                    word |= (uint)peBytes[i + 1] << 8;
+                }
+                sum += word;
+                sum = (sum & 0xFFFFUL) + (sum >> 16);
+            }
+            sum = (sum & 0xFFFFUL) + (sum >> 16);
+            return (uint)(sum + (ulong)peBytes.Length);
+        }
+
+        /// <summary>Writes a 16-bit unsigned little-endian integer into <paramref name="dst"/>.</summary>
+        /// <param name="dst">Destination byte buffer.</param>
+        /// <param name="off">Starting byte offset.</param>
+        /// <param name="val">16-bit unsigned value.</param>
+        private static void WriteU16Le(byte[] dst, int off, ushort val)
+        {
+            dst[off] = (byte)(val & 0xFF);
+            dst[off + 1] = (byte)((val >> 8) & 0xFF);
+        }
+
+        /// <summary>Writes a 32-bit unsigned little-endian integer into <paramref name="dst"/>.</summary>
+        /// <param name="dst">Destination byte buffer.</param>
+        /// <param name="off">Starting byte offset.</param>
+        /// <param name="val">32-bit unsigned value.</param>
+        private static void WriteU32Le(byte[] dst, int off, uint val)
+        {
+            dst[off] = (byte)(val & 0xFF);
+            dst[off + 1] = (byte)((val >> 8) & 0xFF);
+            dst[off + 2] = (byte)((val >> 16) & 0xFF);
+            dst[off + 3] = (byte)((val >> 24) & 0xFF);
+        }
+    }
+}

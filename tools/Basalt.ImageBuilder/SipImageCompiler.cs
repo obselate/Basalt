@@ -1427,6 +1427,7 @@ namespace Basalt.ImageBuilder
             linkArgs[linkObjects.Length + 6] = "/WX";
 
             runProcess("lld-link", linkArgs, repoRoot);
+            AuthenticodePeSigner.SignPeFileInPlace(outExe);
         }
     }
 }

@@ -112,6 +112,15 @@ public shared class ServiceBus {
     /// Non-zero when NVME.EXE is serving the persistent RAM-disk fallback rather than raw NVMe hardware.
     private var _nvmeRamDiskActive uint32 = 0U
 
+    /// Non-zero when physical NVMe hardware has an authorized BasaltFS partition or QEMU whole-disk extent.
+    private var _nvmeHasBasaltExtent uint32 = 0U
+
+    /// Mapped virtual base address of BasaltBootInfo v1 retained for privileged boot-image handoff.
+    private var _bootInfoVaddr uint64 = 0UL
+
+    /// Active privileged console/shell directory endpoint authorized for admin block provisioning and boot-image handoff.
+    private var _privilegedShellDirEp uint64 = 0UL
+
     /// 8-byte serial identifier retained for RAM-disk fallback restarts.
     private var _nvmeRamDiskSerial uint64 = 0UL
 
@@ -290,6 +299,9 @@ public shared class ServiceBus {
         _nvmeSessions = 0U
         _nvmeHealthy = 0U
         _nvmeRamDiskActive = 0U
+        _nvmeHasBasaltExtent = 0U
+        _bootInfoVaddr = bootInfoVaddr
+        _privilegedShellDirEp = 0UL
         _nvmeRamDiskSerial = SipServiceProtocol.RamDiskSerialMagic
         _fsRestartCount = 0U
         _fsPreferredBackend = 0UL
@@ -614,6 +626,7 @@ public shared class ServiceBus {
         }
 
         SipServiceProtocol.InitSessionRing(ShellDirRingBase, 1U)
+        _privilegedShellDirEp = supShellDirEp
         SipAbi.MemZero(ShellResultBase, 1024UL)
         SipAbi.WriteU64(ShellResultBase + 0x08UL, _seed)
         let shellGopLen = if GraphicsServiceHost.GopVmoHandle != 0UL {
@@ -1010,6 +1023,9 @@ public shared class ServiceBus {
         _nvmeSessions = 0U
         _nvmeHealthy = 0U
         _nvmeRamDiskActive = 0U
+        _nvmeHasBasaltExtent = 0U
+        _bootInfoVaddr = bootInfoVaddr
+        _privilegedShellDirEp = 0UL
         _nvmeRamDiskSerial = SipServiceProtocol.RamDiskSerialMagic
         _fsRestartCount = 0U
         _fsPreferredBackend = 0UL
@@ -1279,9 +1295,10 @@ public shared class ServiceBus {
             return false
         }
 
-        _fsPreferredBackend = if _nvmeRamDiskActive != 0U && AhciServiceHost.AhciDiskReady != 0U {
+        _fsPreferredBackend = if (_nvmeRamDiskActive != 0U || _nvmeHasBasaltExtent == 0U) &&
+            AhciServiceHost.AhciDiskReady != 0U {
             SipServiceProtocol.ServiceTagBlockAhci
-        } else if _nvmeRamDiskActive != 0U && IoServiceHost.UsbMassStorageReady != 0U {
+        } else if (_nvmeRamDiskActive != 0U || _nvmeHasBasaltExtent == 0U) && IoServiceHost.UsbMassStorageReady != 0U {
             SipServiceProtocol.ServiceTagBlockUsb
         } else {
             0UL
@@ -1330,6 +1347,7 @@ public shared class ServiceBus {
         }
 
         SipServiceProtocol.InitSessionRing(ShellDirRingBase, 1U)
+        _privilegedShellDirEp = _supShellDirEp
         SipAbi.MemZero(ShellResultBase, 1024UL)
         SipAbi.WriteU64(ShellResultBase + 0x08UL, _seed)
 
@@ -1943,6 +1961,7 @@ public shared class ServiceBus {
         SipAbi.MemoryFence()
 
         var stWord = SipAbi.ReadU64(NvmeCtrlRingBase + 0x20UL)
+        _nvmeHasBasaltExtent = 0U
         if !useRamDisk && stWord == 2UL {
             let hwSerial = SipAbi.ReadU64(NvmeCtrlRingBase + 0x38UL)
             if hwSerial != 0UL {
@@ -1967,6 +1986,33 @@ public shared class ServiceBus {
             }
             SipAbi.MemoryFence()
             stWord = SipAbi.ReadU64(NvmeCtrlRingBase + 0x20UL)
+        } else if !useRamDisk && stWord == 3UL {
+            let needRamOverlay = AhciServiceHost.AhciDiskReady == 0U && IoServiceHost.UsbMassStorageReady == 0U
+            if needRamOverlay {
+                var ramGrant uint64 = 0UL
+                if !EnsureRamDiskVmo() || SipAbi.VmoGrant(_nvmeRamDiskVmo, ringRights, out ramGrant) != 0L ||
+                    !SipServiceProtocol.SendHandleBlocking(_nvmeCtrlEp, ramGrant) {
+                    TeardownNvmeResources()
+                    return false
+                }
+                SipAbi.WriteU64(NvmeCtrlRingBase + 0x20UL, 5UL)
+                SipAbi.MemoryFence()
+            } else {
+                SipAbi.WriteU64(NvmeCtrlRingBase + 0x20UL, 4UL)
+                SipAbi.MemoryFence()
+            }
+            let _ = SipAbi.RingSignal(_nvmeCtrlEp)
+            stWord = SipAbi.ReadU64(NvmeCtrlRingBase + 0x20UL)
+            while stWord == 4UL || stWord == 5UL {
+                if SipAbi.WaitSetWait(0UL, _nvmeCtrlEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx) != 0L {
+                    TeardownNvmeResources()
+                    return false
+                }
+                SipAbi.MemoryFence()
+                stWord = SipAbi.ReadU64(NvmeCtrlRingBase + 0x20UL)
+            }
+        } else if !useRamDisk && stWord == 1UL {
+            _nvmeHasBasaltExtent = 1U
         }
 
         if SipAbi.ReadU64(NvmeCtrlRingBase + 0x00UL) != SipServiceProtocol.SessionRingMagic || stWord != 1UL {
@@ -2261,6 +2307,17 @@ public shared class ServiceBus {
                     out r3
                 )
                 let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, dirRingVaddr, st, reqId, r0, r1, r2, r3)
+            } else if opCode == SipServiceProtocol.DirOpConnectAdminBlock {
+                let isPriv = dirEp != 0UL && dirEp == _privilegedShellDirEp
+                let st = BrokerAdminBlockConnection(dirEp, arg0, isPriv)
+                let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, dirRingVaddr, st, reqId, 0UL, 0UL, 0UL, 0UL)
+            } else if opCode == SipServiceProtocol.DirOpGetBootImageVmo {
+                let isPriv = dirEp != 0UL && dirEp == _privilegedShellDirEp
+                var r0 uint64 = 0UL
+                var r1 uint64 = 0UL
+                var r2 uint64 = 0UL
+                let st = HandleGetBootImageVmo(dirEp, arg0, isPriv, out r0, out r1, out r2)
+                let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, dirRingVaddr, st, reqId, r0, r1, r2, 0UL)
             } else {
                 let _ = SipServiceProtocol.PushResponseAndSignal(
                     dirEp,
@@ -2401,14 +2458,142 @@ public shared class ServiceBus {
         }
 
         if targetServiceTag == SipServiceProtocol.ServiceTagBlockUsb {
-            return IoServiceHost.AcceptUsbBlockClient(serverEp, serverRingGrant, AllocCtrlReqId())
+            return IoServiceHost.AcceptUsbBlockClient(serverEp, serverRingGrant, AllocCtrlReqId(), false)
         }
 
         if targetServiceTag == SipServiceProtocol.ServiceTagBlockAhci {
-            return AhciServiceHost.AcceptAhciClient(serverEp, serverRingGrant, AllocCtrlReqId())
+            return AhciServiceHost.AcceptAhciClient(serverEp, serverRingGrant, AllocCtrlReqId(), false)
         }
 
         return PackageServiceHost.TryAcceptDynamicClient(targetServiceTag, serverEp, serverRingGrant)
+    }
+
+    /// Receives a client block session endpoint and ring VMO and forwards it with admin provisioning rights only when requested on the privileged console directory channel.
+    /// @param callerDirEp Calling client's directory endpoint handle.
+    /// @param targetServiceTag Target block service tag (BLK.NVME, BLK.AHCI, or BLK.USB).
+    /// @param isPrivileged True only when the request arrived on the trusted Supervisor console/shell directory channel.
+    /// @returns RpcOk when accepted, RpcErrDenied for unprivileged callers, or an explicit negative RPC error code.
+    private func BrokerAdminBlockConnection(callerDirEp uint64, targetServiceTag uint64, isPrivileged bool) int32 {
+        var serverEp uint64 = 0UL
+        var serverRingGrant uint64 = 0UL
+        if !SipServiceProtocol.RecvHandleBlocking(callerDirEp, out serverEp) || !SipServiceProtocol.RecvHandleBlocking(
+            callerDirEp,
+            out serverRingGrant
+        ) {
+            if serverEp != 0UL {
+                let _ = SipAbi.CapRevoke(serverEp, 0UL)
+            }
+            if serverRingGrant != 0UL {
+                let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+            }
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        if !isPrivileged {
+            let _ = SipAbi.CapRevoke(serverEp, 0UL)
+            let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+            return SipServiceProtocol.RpcErrDenied
+        }
+
+        if targetServiceTag == SipServiceProtocol.ServiceTagBlockNvme {
+            if _nvmeHealthy == 0U || _nvmeCtrlEp == 0UL {
+                let _ = SipAbi.CapRevoke(serverEp, 0UL)
+                let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+                return SipServiceProtocol.RpcErrPeerClosed
+            }
+            if !SipServiceProtocol.SendHandleBlocking(_nvmeCtrlEp, serverEp) || !SipServiceProtocol.SendHandleBlocking(
+                _nvmeCtrlEp,
+                serverRingGrant
+            ) {
+                return SipServiceProtocol.RpcErrPeerClosed
+            }
+            var r0 uint64 = 0UL
+            var r1 uint64 = 0UL
+            var r2 uint64 = 0UL
+            var r3 uint64 = 0UL
+            let st = SipServiceProtocol.CallSessionBlocking(
+                _nvmeCtrlEp,
+                NvmeCtrlRingBase,
+                SipServiceProtocol.CtrlOpAcceptClient,
+                SipServiceProtocol.CtrlFlagAdminProvision,
+                AllocCtrlReqId(),
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            )
+            if st == SipServiceProtocol.RpcOk {
+                _nvmeSessions = _nvmeSessions + 1U
+            }
+            return st
+        }
+
+        if targetServiceTag == SipServiceProtocol.ServiceTagBlockAhci {
+            return AhciServiceHost.AcceptAhciClient(serverEp, serverRingGrant, AllocCtrlReqId(), true)
+        }
+
+        if targetServiceTag == SipServiceProtocol.ServiceTagBlockUsb {
+            return IoServiceHost.AcceptUsbBlockClient(serverEp, serverRingGrant, AllocCtrlReqId(), true)
+        }
+
+        let _ = SipAbi.CapRevoke(serverEp, 0UL)
+        let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+        return SipServiceProtocol.RpcErrNotFound
+    }
+
+    /// Grants an attenuated read-only VMO for the staged kernel EFI binary (imageTag=0) or one staged boot SIP image to the privileged console/shell.
+    /// @param callerDirEp Calling client's directory endpoint handle.
+    /// @param imageTag 0 for the running kernel EFI binary, or an 8-byte ASCII BasaltBootImageEntry tag.
+    /// @param isPrivileged True only when requested on the trusted Supervisor console/shell directory channel.
+    /// @param outByteLen Receives the exact byte length of the staged PE32+ image.
+    /// @param outBootFlags Receives the BasaltBootInfo BootFlags byte (SecureBoot, SetupMode, ActiveSlot, NvramBoot).
+    /// @param outArchKind Receives the BasaltBootInfo ArchKind byte (1=x64, 2=arm64).
+    /// @returns RpcOk when the attenuated RO VMO grant was sent over <paramref name="callerDirEp"/>.
+    private func HandleGetBootImageVmo(
+        callerDirEp uint64,
+        imageTag uint64,
+        isPrivileged bool,
+        out outByteLen uint64,
+        out outBootFlags uint64,
+        out outArchKind uint64
+    ) int32 {
+        outByteLen = 0UL
+        outBootFlags = 0UL
+        outArchKind = 0UL
+        if !isPrivileged || _bootInfoVaddr == 0UL {
+            return SipServiceProtocol.RpcErrDenied
+        }
+        outBootFlags = uint64(SipAbi.ReadU8(_bootInfoVaddr + 0x1FUL))
+        outArchKind = uint64(SipAbi.ReadU8(_bootInfoVaddr + 0x18UL))
+
+        var srcVmo uint64 = 0UL
+        var imgBytes uint64 = 0UL
+        if imageTag == 0UL {
+            srcVmo = SipAbi.ReadU64(_bootInfoVaddr + 0x78UL)
+            imgBytes = uint64(SipAbi.ReadU32(_bootInfoVaddr + 0x3CUL))
+        } else {
+            let _ = SupervisorProgram.FindBootImage(_bootInfoVaddr, imageTag, out srcVmo, out imgBytes)
+        }
+        if srcVmo == 0UL || imgBytes == 0UL {
+            return SipServiceProtocol.RpcErrNotFound
+        }
+
+        var roGrant uint64 = 0UL
+        let roRights = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoGrant(srcVmo, roRights, out roGrant) != 0L {
+            return SipServiceProtocol.RpcErrDenied
+        }
+        if !SipServiceProtocol.SendHandleBlocking(callerDirEp, roGrant) {
+            let _ = SipAbi.CapRevoke(roGrant, 1UL)
+            return SipServiceProtocol.RpcErrIo
+        }
+        outByteLen = imgBytes
+        return SipServiceProtocol.RpcOk
     }
 
     /// Writes 32-byte registered service descriptors for BLK.NVME, FS.ROOT, GPU.VK, UI.COMP, SUP.DIR, HID.IN, and NET.IP into a caller-transferred output VMO grant.
@@ -2484,7 +2669,7 @@ public shared class ServiceBus {
             SipAbi.WriteU32(DirListScratchBase + off + 0x18UL, IoServiceHost.UsbHealthy)
             svcCount = svcCount + 1UL
         }
-        if AhciServiceHost.AhciDiskReady != 0U {
+        if AhciServiceHost.AhciHealthy != 0U || AhciServiceHost.AhciDiskReady != 0U {
             let off = svcCount * 0x20UL
             SipAbi.WriteU64(DirListScratchBase + off + 0x00UL, SipServiceProtocol.ServiceTagBlockAhci)
             SipAbi.WriteU64(DirListScratchBase + off + 0x08UL, AhciServiceHost.AhciLaunchTag)

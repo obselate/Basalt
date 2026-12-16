@@ -1227,6 +1227,448 @@ namespace Basalt.Verify
                 "https://pkg.basalt.os/v1/index.json",
                 "/users/default/work/usbnet_pkg.json");
             RunBaseBpkgPersistenceCheck(repoRoot);
+            RunBaseUsbInstallerAndSecureBootCheck(repoRoot);
+        }
+
+        /// <summary>Verifies real OVMF SMM UEFI Secure Boot enrollment, 1-byte tamper blocking, non-destructive USB-to-NVMe dual-boot install preserving Windows partitions and bootmgfw.efi, signed cold NVMe boot with Boot005A NVRAM registration, and automatic A/B Slot B fallback.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        private static void RunBaseUsbInstallerAndSecureBootCheck(string repoRoot)
+        {
+            string secCode = "/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd";
+            string varsSrc = "/usr/share/edk2/x64/OVMF_VARS.4m.fd";
+            if (!File.Exists(secCode) || !File.Exists(varsSrc))
+            {
+                throw new InvalidOperationException("Missing OVMF_CODE.secboot.4m.fd or OVMF_VARS.4m.fd under /usr/share/edk2/x64");
+            }
+
+            string baseEsp = Path.Combine(repoRoot, "artifacts", "basalt-base-esp.img");
+            string enrolEsp = Path.Combine(repoRoot, "artifacts", "basalt-secboot-enrol.img");
+            string tamperEsp = Path.Combine(repoRoot, "artifacts", "basalt-secboot-tampered.img");
+            string usbImg = Path.Combine(repoRoot, "artifacts", "basalt-usb-installer.img");
+            string targetNvme = Path.Combine(repoRoot, "artifacts", "basalt-dualboot-nvme.img");
+            string varsEnrolled = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.secboot.enrolled.fd");
+            string serialEnrol = Path.Combine(repoRoot, "artifacts", "serial-secboot-enrol.log");
+            string serialTamper = Path.Combine(repoRoot, "artifacts", "serial-secboot-tamper.log");
+            string serialInstall = Path.Combine(repoRoot, "artifacts", "serial-usb-install.log");
+            string serialCold = Path.Combine(repoRoot, "artifacts", "serial-nvme-cold.log");
+            string serialFallback = Path.Combine(repoRoot, "artifacts", "serial-nvme-slotb.log");
+            string qmpSock = Path.Combine(repoRoot, "artifacts", "qmp-usb-install.sock");
+
+            File.Copy(varsSrc, varsEnrolled, overwrite: true);
+            DualBootInstallerDiskHelper.BuildSecBootEnrollmentEsp(repoRoot, enrolEsp);
+            DualBootInstallerDiskHelper.BuildTamperedBootEfiEsp(baseEsp, tamperEsp);
+            DualBootInstallerDiskHelper.BuildUsbInstallerDisk(baseEsp, usbImg);
+            DualBootInstallerDiskHelper.BuildDualBootTargetDisk(targetNvme, out byte[] foreignCanarySha256);
+
+            bool useKvm = ProcessRunner.CanAccessKvm();
+
+            RunOneSecBootSingleShot(
+                repoRoot,
+                secCode,
+                varsEnrolled,
+                enrolEsp,
+                serialEnrol,
+                useKvm,
+                expectExit33: true,
+                timeoutMs: 20000);
+            string enrolLog = File.Exists(serialEnrol) ? File.ReadAllText(serialEnrol) : string.Empty;
+            if (!enrolLog.Contains("[SECENROL] ok=0x0000000000000001 sb=0x0000000000000001 sm=0x0000000000000000", StringComparison.Ordinal) ||
+                !enrolLog.Contains("[SECENROL] PASS", StringComparison.Ordinal))
+            {
+                Console.Error.WriteLine(enrolLog);
+                throw new InvalidOperationException("OVMF SMM Secure Boot PK/KEK/db enrollment did not report sb=1 sm=0 PASS");
+            }
+            Console.WriteLine("[VERIFY] QEMU OVMF SMM Secure Boot enrollment (DB/KEK/PK -> sb=1, sm=0) ok");
+
+            string varsTamper = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.secboot.tamper.fd");
+            File.Copy(varsEnrolled, varsTamper, overwrite: true);
+            RunOneSecBootSingleShot(
+                repoRoot,
+                secCode,
+                varsTamper,
+                tamperEsp,
+                serialTamper,
+                useKvm,
+                expectExit33: false,
+                timeoutMs: 6000);
+            string tamperLog = File.Exists(serialTamper) ? File.ReadAllText(serialTamper) : string.Empty;
+            if (tamperLog.Contains("@EVENT stage=early_boot", StringComparison.Ordinal))
+            {
+                Console.Error.WriteLine(tamperLog);
+                throw new InvalidOperationException("OVMF SMM Secure Boot failed to block 1-byte-tampered BOOTX64.EFI before EfiMain");
+            }
+            Console.WriteLine("[VERIFY] QEMU OVMF SMM Secure Boot 1-byte tamper rejection ok (blocked before EfiMain)");
+
+            if (File.Exists(serialInstall))
+            {
+                File.Delete(serialInstall);
+            }
+            if (File.Exists(qmpSock))
+            {
+                File.Delete(qmpSock);
+            }
+            var installPsi = BuildSecBootQemuPsi(
+                repoRoot,
+                secCode,
+                varsEnrolled,
+                serialInstall,
+                qmpSock,
+                useKvm,
+                usbInstallerImg: usbImg,
+                nvmeTargetImg: targetNvme,
+                bootFromNvme: false);
+
+            Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) OVMF SMM Secure Boot USB live installer -> dual-boot NVMe...");
+            using (Process proc = Process.Start(installPsi) ?? throw new InvalidOperationException("Failed to start QEMU for USB installer"))
+            {
+                proc.StandardInput.Close();
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+                try
+                {
+                    WaitForSerialMarker(proc, serialInstall, "[PASS] BOOT_READY", 25000);
+                    SendQmpCommandLines(
+                        qmpSock,
+                        [
+                            "install status",
+                            "install inspect",
+                            "install run target:nvme",
+                            "install update target:nvme",
+                            "system halt"
+                        ],
+                        interCommandDelayMs: 4000);
+                    if (!proc.WaitForExit(25000))
+                    {
+                        proc.Kill(entireProcessTree: true);
+                        throw new InvalidOperationException("USB installer did not halt after `install run` + `install update` + `system halt`");
+                    }
+                    proc.WaitForExit();
+                    if (proc.ExitCode != 33)
+                    {
+                        string log = File.Exists(serialInstall) ? File.ReadAllText(serialInstall) : string.Empty;
+                        Console.Error.WriteLine(log);
+                        throw new InvalidOperationException($"USB installer expected exit 33, got {proc.ExitCode}");
+                    }
+                    string installLog = File.ReadAllText(serialInstall);
+                    List<TelemetryEvent> instEvents = TelemetryParser.Parse(installLog);
+                    AssertCommonEarlyBootEvents(instEvents, "usb-installer-secboot");
+                    TelemetryEvent sbEv = TelemetryParser.RequirePass(instEvents, "early_boot", "uefi_secboot");
+                    if (sbEv.GetUInt64("secure_boot") != 1 || sbEv.GetUInt64("setup_mode") != 0)
+                    {
+                        throw new InvalidOperationException($"USB installer expected secure_boot=1 setup_mode=0, got sb={sbEv.GetUInt64("secure_boot")} sm={sbEv.GetUInt64("setup_mode")}");
+                    }
+                    AssertAuditEvent(TelemetryParser.RequirePass(instEvents, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+                }
+                finally
+                {
+                    if (!proc.HasExited)
+                    {
+                        proc.Kill(entireProcessTree: true);
+                    }
+                    if (File.Exists(qmpSock))
+                    {
+                        File.Delete(qmpSock);
+                    }
+                }
+            }
+
+            DualBootInstallerDiskHelper.VerifyDualBootPreservationAndInstall(targetNvme, foreignCanarySha256, isArm64: false);
+            Console.WriteLine("[VERIFY] Dual-boot target NVMe preservation verified (Windows partition SHA-256 + bootmgfw.efi intact, BasaltFS + A/B ESP installed)");
+
+            if (File.Exists(serialCold))
+            {
+                File.Delete(serialCold);
+            }
+            var coldPsi = BuildSecBootQemuPsi(
+                repoRoot,
+                secCode,
+                varsEnrolled,
+                serialCold,
+                qmpSock,
+                useKvm,
+                usbInstallerImg: null,
+                nvmeTargetImg: targetNvme,
+                bootFromNvme: true);
+
+            Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) cold boot from installed NVMe alone under OVMF SMM Secure Boot...");
+            using (Process coldProc = Process.Start(coldPsi) ?? throw new InvalidOperationException("Failed to start QEMU for installed NVMe cold boot"))
+            {
+                coldProc.StandardInput.Close();
+                coldProc.BeginOutputReadLine();
+                coldProc.BeginErrorReadLine();
+                try
+                {
+                    WaitForSerialMarker(coldProc, serialCold, "[PASS] BOOT_READY", 25000);
+                    SendQmpCommandLines(
+                        qmpSock,
+                        [
+                            "install status",
+                            "file write /users/default/work/installed_ok.txt text:\"nvme_secboot_installed_ok\"",
+                            "volume sync",
+                            "system halt"
+                        ],
+                        interCommandDelayMs: 600);
+                    if (!coldProc.WaitForExit(20000))
+                    {
+                        coldProc.Kill(entireProcessTree: true);
+                        throw new InvalidOperationException("Installed NVMe cold boot did not halt after `system halt`");
+                    }
+                    coldProc.WaitForExit();
+                    if (coldProc.ExitCode != 33)
+                    {
+                        string log = File.Exists(serialCold) ? File.ReadAllText(serialCold) : string.Empty;
+                        Console.Error.WriteLine(log);
+                        throw new InvalidOperationException($"Installed NVMe cold boot expected exit 33, got {coldProc.ExitCode}");
+                    }
+                    string coldLog = File.ReadAllText(serialCold);
+                    List<TelemetryEvent> coldEvents = TelemetryParser.Parse(coldLog);
+                    AssertCommonEarlyBootEvents(coldEvents, "nvme-cold-secboot");
+                    TelemetryEvent coldSb = TelemetryParser.RequirePass(coldEvents, "early_boot", "uefi_secboot");
+                    if (coldSb.GetUInt64("secure_boot") != 1 ||
+                        coldSb.GetUInt64("setup_mode") != 0 ||
+                        coldSb.GetUInt64("slot") != 0 ||
+                        coldSb.GetUInt64("nvram_boot") != 1)
+                    {
+                        throw new InvalidOperationException($"Installed NVMe cold boot expected secure_boot=1 setup_mode=0 slot=0 nvram_boot=1, got sb={coldSb.GetUInt64("secure_boot")} sm={coldSb.GetUInt64("setup_mode")} slot={coldSb.GetUInt64("slot")} nvram={coldSb.GetUInt64("nvram_boot")}");
+                    }
+                    if (TelemetryParser.RequirePass(coldEvents, "boot", "root_handoff").GetUInt64("images_verified") != 7)
+                    {
+                        throw new InvalidOperationException("Installed NVMe cold boot expected images_verified=7");
+                    }
+                    AssertAuditEvent(TelemetryParser.RequirePass(coldEvents, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+                }
+                finally
+                {
+                    if (!coldProc.HasExited)
+                    {
+                        coldProc.Kill(entireProcessTree: true);
+                    }
+                    if (File.Exists(qmpSock))
+                    {
+                        File.Delete(qmpSock);
+                    }
+                }
+            }
+            Console.WriteLine("[VERIFY] QEMU Installed NVMe cold boot under Secure Boot + Boot005A NVRAM registration ok (sb=1, slot=0, nvram_boot=1, images=7, delta=0)");
+
+            DualBootInstallerDiskHelper.DeleteSlotASupervisorOnEsp(targetNvme);
+            if (File.Exists(serialFallback))
+            {
+                File.Delete(serialFallback);
+            }
+            var fallbackPsi = BuildSecBootQemuPsi(
+                repoRoot,
+                secCode,
+                varsEnrolled,
+                serialFallback,
+                qmpSock,
+                useKvm,
+                usbInstallerImg: null,
+                nvmeTargetImg: targetNvme,
+                bootFromNvme: true);
+
+            Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) A/B Slot B automatic fallback under OVMF SMM Secure Boot...");
+            using (Process fbProc = Process.Start(fallbackPsi) ?? throw new InvalidOperationException("Failed to start QEMU for A/B Slot B fallback"))
+            {
+                fbProc.StandardInput.Close();
+                fbProc.BeginOutputReadLine();
+                fbProc.BeginErrorReadLine();
+                try
+                {
+                    WaitForSerialMarker(fbProc, serialFallback, "[PASS] BOOT_READY", 25000);
+                    SendQmpCommandLines(qmpSock, ["install status", "system halt"], interCommandDelayMs: 600);
+                    if (!fbProc.WaitForExit(20000))
+                    {
+                        fbProc.Kill(entireProcessTree: true);
+                        throw new InvalidOperationException("A/B Slot B fallback boot did not halt after `system halt`");
+                    }
+                    fbProc.WaitForExit();
+                    if (fbProc.ExitCode != 33)
+                    {
+                        string log = File.Exists(serialFallback) ? File.ReadAllText(serialFallback) : string.Empty;
+                        Console.Error.WriteLine(log);
+                        throw new InvalidOperationException($"A/B Slot B fallback expected exit 33, got {fbProc.ExitCode}");
+                    }
+                    string fbLog = File.ReadAllText(serialFallback);
+                    List<TelemetryEvent> fbEvents = TelemetryParser.Parse(fbLog);
+                    AssertCommonEarlyBootEvents(fbEvents, "nvme-slotb-secboot");
+                    TelemetryEvent fbSb = TelemetryParser.RequirePass(fbEvents, "early_boot", "uefi_secboot");
+                    if (fbSb.GetUInt64("secure_boot") != 1 || fbSb.GetUInt64("slot") != 1)
+                    {
+                        throw new InvalidOperationException($"A/B Slot B fallback expected secure_boot=1 slot=1, got sb={fbSb.GetUInt64("secure_boot")} slot={fbSb.GetUInt64("slot")}");
+                    }
+                    if (TelemetryParser.RequirePass(fbEvents, "boot", "root_handoff").GetUInt64("images_verified") != 7)
+                    {
+                        throw new InvalidOperationException("A/B Slot B fallback expected images_verified=7");
+                    }
+                    AssertAuditEvent(TelemetryParser.RequirePass(fbEvents, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+                }
+                finally
+                {
+                    if (!fbProc.HasExited)
+                    {
+                        fbProc.Kill(entireProcessTree: true);
+                    }
+                    if (File.Exists(qmpSock))
+                    {
+                        File.Delete(qmpSock);
+                    }
+                }
+            }
+            Console.WriteLine("[VERIFY] QEMU A/B Slot B automatic fallback under Secure Boot ok (sb=1, slot=1, images=7, exit=33, delta=0)");
+        }
+
+        /// <summary>Executes one short OVMF SMM Secure Boot run for enrollment or tampered-image rejection checks.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="secCode">Path to OVMF_CODE.secboot.4m.fd.</param>
+        /// <param name="varsPath">Path to writable OVMF_VARS copy.</param>
+        /// <param name="espPath">Raw GPT ESP image path.</param>
+        /// <param name="serialLog">Serial log destination path.</param>
+        /// <param name="useKvm">True when KVM is available.</param>
+        /// <param name="expectExit33">True when the guest is expected to exit cleanly with code 33.</param>
+        /// <param name="timeoutMs">Maximum run duration in milliseconds.</param>
+        private static void RunOneSecBootSingleShot(
+            string repoRoot,
+            string secCode,
+            string varsPath,
+            string espPath,
+            string serialLog,
+            bool useKvm,
+            bool expectExit33,
+            int timeoutMs)
+        {
+            if (File.Exists(serialLog))
+            {
+                File.Delete(serialLog);
+            }
+            var psi = new ProcessStartInfo("qemu-system-x86_64")
+            {
+                WorkingDirectory = repoRoot,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            string[] args =
+            [
+                "-nodefaults",
+                "-display", "none",
+                "-vga", "std",
+                "-monitor", "none",
+                "-no-reboot",
+                "-machine", "q35,smm=on,kernel-irqchip=split,i8042=off",
+                "-global", "driver=cfi.pflash01,property=secure,value=on",
+                "-smp", "4",
+                "-m", "512M",
+                "-drive", $"if=pflash,format=raw,readonly=on,file={secCode}",
+                "-drive", $"if=pflash,format=raw,file={varsPath}",
+                "-drive", $"if=none,id=esp,format=raw,file={espPath}",
+                "-device", "virtio-blk-pci,drive=esp,bootindex=1",
+                "-serial", $"file:{serialLog}",
+                "-boot", "strict=on",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-accel", useKvm ? "kvm" : "tcg",
+                "-cpu", useKvm ? "host,+x2apic,+tsc-deadline" : "max"
+            ];
+            foreach (string a in args)
+            {
+                psi.ArgumentList.Add(a);
+            }
+            using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start QEMU for OVMF SMM Secure Boot");
+            proc.StandardInput.Close();
+            proc.BeginOutputReadLine();
+            proc.BeginErrorReadLine();
+            try
+            {
+                bool exited = proc.WaitForExit(timeoutMs);
+                if (!exited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                    proc.WaitForExit(5000);
+                }
+                if (expectExit33 && (!exited || proc.ExitCode != 33))
+                {
+                    string log = File.Exists(serialLog) ? File.ReadAllText(serialLog) : string.Empty;
+                    Console.Error.WriteLine(log);
+                    throw new InvalidOperationException($"OVMF SMM Secure Boot single-shot expected exit 33, got exited={exited} code={(exited ? proc.ExitCode : -1)}");
+                }
+            }
+            finally
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+            }
+        }
+
+        /// <summary>Builds a QEMU ProcessStartInfo for OVMF SMM Secure Boot + Intel VT-d + xHCI + optional USB installer and dual-boot NVMe target.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="secCode">Path to OVMF_CODE.secboot.4m.fd.</param>
+        /// <param name="varsPath">Path to enrolled OVMF_VARS file.</param>
+        /// <param name="serialLog">Serial log destination path.</param>
+        /// <param name="qmpSock">QMP UNIX socket path.</param>
+        /// <param name="useKvm">True when KVM is available.</param>
+        /// <param name="usbInstallerImg">Optional 320 MiB USB installer disk image path.</param>
+        /// <param name="nvmeTargetImg">256 MiB dual-boot target NVMe disk image path.</param>
+        /// <param name="bootFromNvme">True to boot directly from NVMe (bootindex=1), false to boot from USB installer.</param>
+        /// <returns>Configured <see cref="ProcessStartInfo"/>.</returns>
+        private static ProcessStartInfo BuildSecBootQemuPsi(
+            string repoRoot,
+            string secCode,
+            string varsPath,
+            string serialLog,
+            string qmpSock,
+            bool useKvm,
+            string? usbInstallerImg,
+            string nvmeTargetImg,
+            bool bootFromNvme)
+        {
+            var psi = new ProcessStartInfo("qemu-system-x86_64")
+            {
+                WorkingDirectory = repoRoot,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            var args = new List<string>
+            {
+                "-nodefaults",
+                "-display", "none",
+                "-vga", "std",
+                "-monitor", "none",
+                "-no-reboot",
+                "-machine", "q35,smm=on,kernel-irqchip=split,i8042=off",
+                "-global", "driver=cfi.pflash01,property=secure,value=on",
+                "-smp", "4",
+                "-m", "512M",
+                "-drive", $"if=pflash,format=raw,readonly=on,file={secCode}",
+                "-drive", $"if=pflash,format=raw,file={varsPath}",
+                "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
+                "-device", "qemu-xhci,id=xhci,msix=on",
+                "-device", "usb-kbd,bus=xhci.0",
+                "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeTargetImg}",
+                "-device", bootFromNvme ? "nvme,drive=nvmedisk,serial=instdisk,bootindex=1" : "nvme,drive=nvmedisk,serial=instdisk",
+                "-qmp", $"unix:{qmpSock},server=on,wait=off",
+                "-serial", $"file:{serialLog}",
+                "-boot", "strict=on",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-accel", useKvm ? "kvm" : "tcg",
+                "-cpu", useKvm ? "host,+x2apic,+tsc-deadline" : "max"
+            };
+            if (!string.IsNullOrEmpty(usbInstallerImg))
+            {
+                args.AddRange([
+                    "-drive", $"if=none,id=usbstick,format=raw,cache=unsafe,aio=threads,file={usbInstallerImg}",
+                    "-device", "usb-storage,bus=xhci.0,drive=usbstick,bootindex=1"
+                ]);
+            }
+            foreach (string a in args)
+            {
+                psi.ArgumentList.Add(a);
+            }
+            return psi;
         }
 
         /// <summary>Boots immutable artifacts/basalt-base-esp.img twice against one NVMe disk where Boot 1 installs signed acme.kvstore over TLS 1.3 HTTPS and launches SVC.KV and Boot 2 cold-reboots without ESP changes to verify SVC.KV auto-start, service restart, and clean pkg remove.</summary>
@@ -2069,7 +2511,8 @@ namespace Basalt.Verify
         /// <summary>Types one or more ASCII command lines followed by Enter into a live QEMU guest via one QMP session.</summary>
         /// <param name="qmpSock">Path to the QEMU QMP UNIX domain socket.</param>
         /// <param name="commands">Ordered printable ASCII command lines.</param>
-        private static void SendQmpCommandLines(string qmpSock, string[] commands)
+        /// <param name="interCommandDelayMs">Milliseconds to pause between consecutive command lines.</param>
+        private static void SendQmpCommandLines(string qmpSock, string[] commands, int interCommandDelayMs = 350)
         {
             using var sock = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
             sock.Connect(new UnixDomainSocketEndPoint(qmpSock));
@@ -2098,7 +2541,7 @@ namespace Basalt.Verify
                 SendQmpKeyTap(writer, reader, "ret", allowCloseOnRelease: isLastCommand);
                 if (!isLastCommand)
                 {
-                    Thread.Sleep(350);
+                    Thread.Sleep(interCommandDelayMs);
                 }
             }
         }

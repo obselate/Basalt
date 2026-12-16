@@ -221,7 +221,7 @@ public shared class ConsoleProgram {
 
         log.PushLiteral("Basalt OS  |  Shippable Base Console (No Compositor)", 0xFF38BDF8U)
         log.PushLiteral("Grammar: <noun> <verb> [target] [key:value ...] | where | sort | select | take", 0xFF94A3B8U)
-        log.PushLiteral("Nouns: system  service  task  device  volume  file  cap  pkg  (Tab completes)", 0xFF94A3B8U)
+        log.PushLiteral("Nouns: system  service  task  device  volume  file  cap  pkg  net  install", 0xFF94A3B8U)
         log.PushLiteral(
             "Install optional desktop or foreign runtime packages into /pkgs using: pkg install",
             0xFF94A3B8U

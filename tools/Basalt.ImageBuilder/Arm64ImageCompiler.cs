@@ -202,6 +202,7 @@ namespace Basalt.ImageBuilder
                 "/Brepro",
                 "/WX"
             ], repoRoot);
+            AuthenticodePeSigner.SignPeFileInPlace(bootEfi);
         }
 
         /// <summary>Compiles and links all 7 ARM64 Shippable Base OS SIPs and 3 ARM64 verification SIPs deterministically.</summary>
@@ -474,6 +475,7 @@ namespace Basalt.ImageBuilder
             linkArgs[linkObjects.Length + 7] = "/WX";
 
             runProcess("lld-link", linkArgs, repoRoot);
+            AuthenticodePeSigner.SignPeFileInPlace(outExe);
         }
 
         /// <summary>Packs the ARM64 verification ESP image containing BOOTAA64.EFI, BOOT.CFG, Base OS SIPs, and verification SIPs.</summary>

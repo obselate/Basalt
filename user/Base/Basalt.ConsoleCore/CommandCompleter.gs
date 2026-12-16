@@ -155,6 +155,10 @@ public shared class CommandCompleter {
         if n > 0 {
             return n
         }
+        n = MatchLiteralPrefix("install", buf, off, len, dst, cap)
+        if n > 0 {
+            return n
+        }
         n = MatchLiteralPrefix("help", buf, off, len, dst, cap)
         if n > 0 {
             return n
@@ -374,6 +378,25 @@ public shared class CommandCompleter {
             }
             return MatchLiteralPrefix("fetch", buf, vOff, vLen, dst, cap)
         }
+        if TextBuf.EqualsIgnoreCase(buf, nOff, nLen, "install") {
+            var n = MatchLiteralPrefix("status", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
+            n = MatchLiteralPrefix("inspect", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
+            n = MatchLiteralPrefix("run", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
+            n = MatchLiteralPrefix("update", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
+            return MatchLiteralPrefix("rollback", buf, vOff, vLen, dst, cap)
+        }
         if TextBuf.EqualsIgnoreCase(buf, nOff, nLen, "help") {
             return MatchPrimaryNoun(buf, vOff, vLen, dst, cap)
         }
@@ -472,6 +495,13 @@ public shared class CommandCompleter {
                 }
                 return MatchLiteralPrefix("out:", buf, pOff, pLen, dst, cap)
             }
+        }
+        if TextBuf.EqualsIgnoreCase(buf, nOff, nLen, "install") {
+            let n = MatchLiteralPrefix("target:nvme", buf, pOff, pLen, dst, cap)
+            if n > 0 {
+                return n
+            }
+            return MatchLiteralPrefix("target:ahci", buf, pOff, pLen, dst, cap)
         }
         if TextBuf.EqualsIgnoreCase(buf, nOff, nLen, "service") {
             var n = MatchLiteralPrefix("NET.IP", buf, pOff, pLen, dst, cap)

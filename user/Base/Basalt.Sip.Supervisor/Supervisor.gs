@@ -69,7 +69,7 @@ public shared class SupervisorProgram {
         resultVaddr uint64
     ) void {
         let verifiedImages = VerifyBootImageInventory(bootInfoVaddr)
-        let autoHalt = SipAbi.ReadU8(bootInfoVaddr + 0x1FUL)
+        let autoHalt = SipAbi.ReadU8(bootInfoVaddr + 0x1FUL) & 1U
         let minImages = if autoHalt == 0U {
             5UL
         } else {
