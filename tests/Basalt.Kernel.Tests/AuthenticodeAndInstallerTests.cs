@@ -80,8 +80,9 @@ namespace Basalt.Kernel.Tests
             AssertEslLayout(kekEsl, AuthenticodePeSigner.KekCertDer.Length);
             AssertEslLayout(dbEsl, AuthenticodePeSigner.DbCertDer.Length);
 
-            string tmp1 = Path.Combine(Path.GetTempPath(), "basalt-suite24-sb1");
-            string tmp2 = Path.Combine(Path.GetTempPath(), "basalt-suite24-sb2");
+            string runTag = $"{Environment.ProcessId}-{Guid.NewGuid():N}";
+            string tmp1 = Path.Combine(Path.GetTempPath(), $"basalt-suite24-sb1-{runTag}");
+            string tmp2 = Path.Combine(Path.GetTempPath(), $"basalt-suite24-sb2-{runTag}");
             try
             {
                 AuthenticodePeSigner.EmitSecureBootArtifacts(tmp1);
