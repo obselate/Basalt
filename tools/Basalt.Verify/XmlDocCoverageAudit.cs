@@ -14,6 +14,9 @@ namespace Basalt.Verify
     /// <summary>Audits 100% XML documentation coverage across all twenty-nine compiled Basalt assemblies via System.Reflection.Metadata.</summary>
     internal static class XmlDocCoverageAudit
     {
+        /// <summary>Exact count of compiled assemblies audited for 100% XML documentation coverage.</summary>
+        internal const int AuditedAssemblyCount = 29;
+
         /// <summary>Verifies every non-compiler-generated symbol across ZeroCore, x86_64 and ARM64 Kernel, SDK, Base, Packages, Verify SIPs, Tests, ImageBuilder, and Verify assemblies.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         internal static void VerifyAllAssemblies(string repoRoot)
@@ -50,6 +53,11 @@ namespace Basalt.Verify
                 AssemblyPair(repoRoot, "tools", "Basalt.ImageBuilder"),
                 AssemblyPair(repoRoot, "tools", "Basalt.Verify")
             ];
+
+            if (targets.Length != AuditedAssemblyCount)
+            {
+                throw new InvalidOperationException($"XmlDocCoverageAudit.AuditedAssemblyCount ({AuditedAssemblyCount}) does not match targets length ({targets.Length})");
+            }
 
             int totalVerifiedMembers = 0;
             var errors = new List<string>();

@@ -19,6 +19,26 @@ Ring 0 (`Basalt.Kernel`) already delivers dual-architecture `x86_64` and `ARM64`
 | Installer and Secure Boot (`tools/Basalt.ImageBuilder/`, `user/Base/Basalt.ConsoleCore/`) | Deterministic pure-C# PE32+ Authenticode + UEFI Secure Boot (`PK`/`KEK`/`db`) signing, Ring-3 `PeAuthenticodeVerifier` + `DiskProvisionGuard`, non-destructive GPT/FAT32 A/B USB installer (`install` noun), and pre-`ExitBootServices` `NVRAM.REQ` -> `Boot005A` registration | Public release UEFI CA/shim enrollment and physical bare-metal dual-boot field qualification | OVMF SMM Secure Boot enrollment, 1-byte tamper blocking, non-destructive dual-boot USB-to-NVMe install (`x86_64` and `ARM64`), cold NVMe `Boot005A` boot, and A/B Slot B fallback |
 | Bare-Metal Platform | Verified on 12-core Intel Surface Pro (`VT-d`, GOP, xHCI), QEMU `x86_64`/`ARM64` matrices, hardware ACPI S5 soft-off, 4 KiB `BFLT0001` flight recorder + Version-4 QR GOP cards, read-only `profile=hwcheck` mode, and Suite 25 adversarial ACPI corpus | Repeat multi-vendor physical Intel (`VT-d`), AMD (`AMD-Vi`), and ARM64 (`SMMUv3`) field qualification and optional vendor input/GPU `.bpkg` packages | Repeat bare-metal auto-qualification across physical Intel, AMD, and ARM64 hosts |
 
+## Remaining Base OS Gaps (Tracked in `docs/base-os-catalog.json`)
+
+All Base OS gaps, current hard limits, and package-tier exclusions are tracked in [docs/base-os-catalog.json](base-os-catalog.json) and audited on every build via `dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- catalog`.
+
+| ID | Status | Owner | Remaining Base OS Requirement |
+|---|---|---|---|
+| `sec-csprng` | Missing | `BOOT*.EFI`, `NET.EXE`, `SUPERVISOR.EXE` | Seed `BasaltBootInfo` via `EFI_RNG_PROTOCOL` and mix `RDRAND`/`RDSEED`/`RNDR` into a reseeded CSPRNG (replacing `TSC + MAC + counter` hashing in `Tls13Client`) |
+| `sec-utc-clock` | Missing | `BOOT*.EFI`, `NET.EXE`, `FS.EXE` | Capture UEFI `GetTime` at boot, add SNTP sync in `NET.EXE`, stamp `BasaltFS v2` inodes, and check X.509 expiry against UTC |
+| `pkg-kindapp-cli` | Missing | `CONSOLE.EXE`, `SUPERVISOR.EXE` | Implement foreground native `KindApp` execution (`pkg run`) with scoped capabilities and console stdin/stdout ring piping |
+| `fs-multi-volume` | Missing | `FS.EXE`, `CONSOLE.EXE` | Add `/volumes/<label>` mount table (`volume list`, `mount`, `unmount`) for secondary disks, removable FAT32 USB drives, and `KindFsDriver` packages |
+| `pkg-remote-catalog` | Missing | `CONSOLE.EXE`, `SUPERVISOR.EXE` | Add signed remote catalog index lookup (`pkg sync`, `pkg search`, `pkg install <publisher>.<name>`) |
+| `con-headless-input` | Missing | `CONSOLE.EXE` | Add serial UART console input for headless hosts and a fallback path when no USB xHCI keyboard is present |
+| `con-editor-ux` | Missing | `CONSOLE.EXE` | Add built-in text editor and pager, non-US keymaps, multi-user workspaces, and gate `window` commands on `UI.COMP` |
+| `net-webpki-tls` | Bounded | `NET.EXE` | Add ECDSA `P-256`/`P-384` and `RSA-PSS` X.509 verification, `/system/keys/` root CA store, and bounded HTTP `301`/`302`/`307`/`308` redirects |
+| `net-tcp-multistream` | Bounded | `NET.EXE` | Replace single global TCP/TLS state with multi-socket client and listener tables, stream `> 4 MiB` HTTPS downloads to `BasaltFS v2`, and renew DHCPv4 leases |
+| `net-ipv6-global` | Bounded | `NET.EXE` | Add ICMPv6 Router Advertisement SLAAC global prefix configuration and dual-stack TCP/TLS |
+| `pkg-host-scaling` | Bounded | `SUPERVISOR.EXE` | Scale `PackageServiceHost` dynamically past `16` packages, `8` services, and `4 MiB` archive VMOs |
+| `inst-ota-bundle` | Bounded | `CONSOLE.EXE` | Support atomic HTTPS download and staging of Tier-1 signed multi-binary Base OS release bundles into the inactive A/B ESP slot |
+| `hw-baremetal-field` | Bounded | `BOOTX64.EFI`, `BOOTAA64.EFI` | Run physical AMD (`AMD-Vi`) and ARM64 (`SMMUv3`) `profile=hwcheck` and dual-boot qualification |
+
 ## Filesystem and Disk Layout Design (`BasaltFS v2`)
 
 Traditional operating systems scatter mutable state across dozens of overlapping global directories (`/usr/bin`, `/usr/lib`, `/etc`, `/var/lib`, `/opt`, or `System32`, `Program Files`, `AppData`, `ProgramData`) and grant ambient filesystem visibility unless layered ACLs block it. Basalt replaces that model with a strict two-partition disk layout and five top-level directories aligned directly with Ring-0 capabilities.

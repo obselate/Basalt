@@ -60,6 +60,14 @@ namespace Basalt.Verify
 
             try
             {
+                if (options.Mode == "catalog")
+                {
+                    SourceHygieneAudit.VerifyAll(repoRoot);
+                    BaseOsCatalogAudit.VerifyAll(repoRoot, printSummaryTable: true, requireStagedArtifacts: false);
+                    Console.WriteLine("[VERIFY] catalog passed all gates");
+                    return 0;
+                }
+
                 ProcessRunner.RunChecked("dotnet", [
                     "build", imageBuilderProj, "-c", "Release", "-warnaserror", "-nologo"
                 ], repoRoot);
@@ -83,6 +91,7 @@ namespace Basalt.Verify
                 SourceHygieneAudit.VerifyAll(repoRoot);
                 VendoredSourceAudit.VerifyAll(repoRoot);
                 InvariantCodeAudit.VerifyAll(repoRoot);
+                BaseOsCatalogAudit.VerifyAll(repoRoot, printSummaryTable: false, requireStagedArtifacts: true);
                 PeImageAudit.VerifyPe32PlusWxAndSize(bootEfi, PeImageAudit.MaxEfiBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(supExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(benchExe, PeImageAudit.MaxSipBytes);
