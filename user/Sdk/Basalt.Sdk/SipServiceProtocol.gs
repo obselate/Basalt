@@ -2,6 +2,9 @@ package Basalt.Sip.Common
 
 /// Shared zero-copy IPC session ring layouts, service tags, RPC opcodes, and capability-transfer helpers for Wave 3B Ring-3 G# SIPs.
 public shared class SipServiceProtocol {
+    /// 8-byte little-endian ASCII image tag for SUPERVISOR.EXE.
+    public const ImageTagSupervisor uint64 = 0x5349565245505553UL
+
     /// 8-byte little-endian ASCII image tag for NVME.EXE.
     public const ImageTagNvme uint64 = 0x00000000454D564EUL
 
@@ -107,6 +110,15 @@ public shared class SipServiceProtocol {
     /// Directory opcode requesting Supervisor to execute a Ring-0 system audit (1), reboot (2), or halt (3).
     public const DirOpSystemControl uint32 = 4U
 
+    /// Privileged console directory opcode requesting an admin provisioning block session on BLK.NVME, BLK.AHCI, or BLK.USB.
+    public const DirOpConnectAdminBlock uint32 = 25U
+
+    /// Privileged console directory opcode granting a read-only leaf VMO for the staged kernel EFI binary (arg0=0) or a Base SIP image tag.
+    public const DirOpGetBootImageVmo uint32 = 26U
+
+    /// Control request flag authorizing non-destructive raw disk inspection and ESP/BasaltFS provisioning on an accepted block session.
+    public const CtrlFlagAdminProvision uint32 = 1U
+
     /// Supervisor control opcode forwarding a linearly transferred client session endpoint and ring VMO to a service.
     public const CtrlOpAcceptClient uint32 = 10U
 
@@ -137,11 +149,32 @@ public shared class SipServiceProtocol {
     /// NVMe block ring opcode issuing NVMe Flush when volatile write cache is enabled.
     public const BlkOpFlush uint32 = 6U
 
+    /// Admin provisioning block opcode returning total physical disk sectors, foreign partition count, visible BasaltFS sectors, and serial word.
+    public const BlkOpQueryDiskLayout uint32 = 10U
+
+    /// Admin provisioning block opcode reading raw physical disk sectors into a registered client DMA buffer.
+    public const BlkOpReadDiskRaw uint32 = 11U
+
+    /// Admin provisioning block opcode writing raw physical sectors strictly outside pre-existing foreign GPT partitions.
+    public const BlkOpWriteDiskProvision uint32 = 12U
+
+    /// Admin provisioning block opcode flushing raw physical disk caches after provisioning writes.
+    public const BlkOpFlushDiskRaw uint32 = 13U
+
+    /// Admin provisioning block opcode rescanning the disk GPT to bind a newly created BasaltFS v2 partition extent.
+    public const BlkOpRebindBasaltPartition uint32 = 14U
+
     /// Controlled fault-injection opcode triggering deterministic NVMe driver crash for supervised respawn verification.
     public const BlkOpInjectCrashForTest uint32 = 255U
 
     /// Guard magic required in Arg0 of BlkOpInjectCrashForTest to authorize controlled crash injection.
     public const CrashInjectMagic uint64 = 0xFA173B00DEADBEEFUL
+
+    /// Low 64 bits of the standard UEFI EFI System Partition GPT type GUID (C12A7328-F81F-11D2-BA4B-00A0C93EC93B).
+    public const EspPartitionGuidLow uint64 = 0x11D2F81FC12A7328UL
+
+    /// High 64 bits of the standard UEFI EFI System Partition GPT type GUID (C12A7328-F81F-11D2-BA4B-00A0C93EC93B).
+    public const EspPartitionGuidHigh uint64 = 0x3BC93EC9A0004BBAUL
 
     /// Low 64 bits of the dedicated BasaltFS v2 GPT partition type GUID.
     public const BasaltFsPartitionGuidLow uint64 = 0x4F534653BA5A1701UL

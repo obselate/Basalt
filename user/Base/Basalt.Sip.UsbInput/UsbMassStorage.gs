@@ -46,6 +46,9 @@ public shared class UsbMassStorage {
     /// Authorized visible 512-byte sector count inside the GPT BasaltFS partition.
     public var VisibleBlocks512 uint64 = 0UL
 
+    /// Total physical 512-byte sector count reported by SCSI READ CAPACITY.
+    public var TotalBlocks512 uint64 = 0UL
+
     /// Logical sector size reported by SCSI READ CAPACITY (512 or 4096 bytes).
     public var LogicalBlockBytes uint32 = 512U
 
@@ -88,6 +91,7 @@ public shared class UsbMassStorage {
         _ownerDmaIova = 0UL
         PartitionBaseLba512 = 0UL
         VisibleBlocks512 = 0UL
+        TotalBlocks512 = 0UL
         LogicalBlockBytes = 512U
         SerialWord = 0x30535542544C5342UL
         _outDci = 0U
@@ -218,8 +222,9 @@ public shared class UsbMassStorage {
         }
     }
 
-    /// Dispatches one standard BLK.* RPC request against the authorized GPT BasaltFS partition on the USB Mass Storage device.
+    /// Dispatches one standard BLK.* or read-only admin inspection RPC request against the USB Mass Storage device.
     /// @param sessionSlot Zero-based BLK.USB client session slot (0..3).
+    /// @param isAdmin True when Supervisor authorized admin disk layout inspection on this session.
     /// @param ep Client channel endpoint handle for handle transfers.
     /// @param opCode Block-I/O operation code.
     /// @param arg0 First 64-bit request argument.
@@ -233,6 +238,7 @@ public shared class UsbMassStorage {
     /// @returns Signed RPC status code.
     public func HandleBlockRequest(
         sessionSlot int32,
+        isAdmin bool,
         ep uint64,
         opCode uint32,
         arg0 uint64,
@@ -258,6 +264,23 @@ public shared class UsbMassStorage {
             outR2 = MaxPagesPerBuffer
             outR3 = SerialWord
             return SipServiceProtocol.RpcOk
+        }
+
+        if opCode == SipServiceProtocol.BlkOpQueryDiskLayout {
+            if !isAdmin {
+                return SipServiceProtocol.RpcErrDenied
+            }
+            outR0 = TotalBlocks512
+            outR1 = 512UL
+            outR2 = VisibleBlocks512
+            outR3 = SerialWord
+            return SipServiceProtocol.RpcOk
+        }
+
+        if opCode == SipServiceProtocol.BlkOpWriteDiskProvision ||
+            opCode == SipServiceProtocol.BlkOpFlushDiskRaw ||
+            opCode == SipServiceProtocol.BlkOpRebindBasaltPartition {
+            return SipServiceProtocol.RpcErrDenied
         }
 
         if opCode == SipServiceProtocol.BlkOpRegisterBuffer {
@@ -326,12 +349,22 @@ public shared class UsbMassStorage {
             return SipServiceProtocol.RpcOk
         }
 
-        if opCode == SipServiceProtocol.BlkOpReadBlocks || opCode == SipServiceProtocol.BlkOpWriteBlocks {
+        let isRawRead = opCode == SipServiceProtocol.BlkOpReadDiskRaw
+        if opCode == SipServiceProtocol.BlkOpReadBlocks || opCode == SipServiceProtocol.BlkOpWriteBlocks || isRawRead {
+            if isRawRead && !isAdmin {
+                return SipServiceProtocol.RpcErrDenied
+            }
             let maxSectors = MaxPagesPerBuffer * 8UL
+            let limitBlocks = if isRawRead {
+                TotalBlocks512
+            } else {
+                VisibleBlocks512
+            }
             if arg0 >= uint64(MaxBufsPerClient) ||
                 arg3 == 0UL ||
                 arg3 > maxSectors ||
-                (arg2 + arg3) > VisibleBlocks512 {
+                arg2 >= limitBlocks ||
+                arg3 > (limitBlocks - arg2) {
                 return SipServiceProtocol.RpcErrInvalid
             }
             let flat = (sessionSlot * MaxBufsPerClient) + int32(arg0)
@@ -354,7 +387,11 @@ public shared class UsbMassStorage {
             let bounceVirt = _ownerDmaVirt + OffBounce
             let sectorsPerChunk = MaxBounceBytes / 512UL
             var remSectors = arg3
-            var curLba512 = PartitionBaseLba512 + arg2
+            var curLba512 = if isRawRead {
+                arg2
+            } else {
+                PartitionBaseLba512 + arg2
+            }
             var byteOff uint64 = 0UL
             while remSectors > 0UL {
                 let chunk512 = if remSectors > sectorsPerChunk {
@@ -400,6 +437,7 @@ public shared class UsbMassStorage {
     private func InspectGptForBasaltPartition(totalDeviceBlocks uint64) bool {
         let scale512 = uint64(LogicalBlockBytes / 512U)
         let totalSectors512 = totalDeviceBlocks * scale512
+        TotalBlocks512 = totalSectors512
         let bounceVirt = _ownerDmaVirt + OffBounce
         if !TransferSectors512(0UL, 8U, false) {
             return false

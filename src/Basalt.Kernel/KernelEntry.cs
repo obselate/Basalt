@@ -183,6 +183,7 @@ namespace Basalt.Kernel
             _bootConfig = UefiBootOptionsReader.Read(imageHandle, systemTable);
             KernelPlatform.RebootOnHalt = _bootConfig.AutoHalt == 2;
             UefiSipImageReader.StageFromBootVolume(imageHandle, systemTable);
+            UefiBootVariables.ProcessPreExitBootServices(imageHandle, systemTable);
             Telemetry.Begin("boot", "config", "pass");
             Telemetry.FieldHex("root_tag", _bootConfig.RootImageTag);
             Telemetry.FieldDec("profile", _bootConfig.Profile);
@@ -200,6 +201,13 @@ namespace Basalt.Kernel
             Telemetry.Begin("early_boot", "uefi_env", "pass");
             Telemetry.FieldHex("rev", uefiRevision);
             Telemetry.FieldDec("gop", gopActive ? 1UL : 0UL);
+            Telemetry.End();
+
+            Telemetry.Begin("early_boot", "uefi_secboot", "pass");
+            Telemetry.FieldDec("secure_boot", UefiBootVariables.SecureBootActive);
+            Telemetry.FieldDec("setup_mode", UefiBootVariables.SetupModeActive);
+            Telemetry.FieldDec("slot", UefiSipImageReader.ActiveBootSlot);
+            Telemetry.FieldDec("nvram_boot", UefiBootVariables.NvramBootRegistered);
             Telemetry.End();
 
             if (!ArchHal.VerifyCpuAndFirmwareFloor(systemTable))

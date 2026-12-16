@@ -514,6 +514,14 @@ public shared class InteractiveIoRunner {
             return false
         }
 
+        let instSecErr = InstallerSecurityRunner.ExecuteAndVerify(ctx)
+        if instSecErr != 0UL {
+            outUsbXhciOk = 1UL
+            outNetIpv4Ok = instSecErr
+            outIoDigest = ioDigest
+            return false
+        }
+
         outUsbXhciOk = 1UL
         outNetIpv4Ok = 1UL
         outIoDigest = ioDigest

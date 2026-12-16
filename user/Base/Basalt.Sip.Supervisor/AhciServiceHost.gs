@@ -130,7 +130,6 @@ public shared class AhciServiceHost {
                     _activeAbarIdx = abarIdx
                     _activeAbarSize = abarSize
                     if StartAhciService() {
-                        AhciDiskReady = 1U
                         return true
                     }
                     _activeRootDevCap = 0UL
@@ -147,9 +146,10 @@ public shared class AhciServiceHost {
     /// @param serverEp Server-side client channel endpoint handle.
     /// @param serverRingGrant Derived RW client session ring VMO grant.
     /// @param reqId Monotonic control-RPC correlation identifier.
+    /// @param isAdmin True to authorize admin disk provisioning RPCs on the accepted session.
     /// @returns RpcOk when AHCI.EXE accepted the client session.
-    public func AcceptAhciClient(serverEp uint64, serverRingGrant uint64, reqId uint64) int32 {
-        if AhciHealthy == 0U || AhciDiskReady == 0U || _ahciCtrlEp == 0UL {
+    public func AcceptAhciClient(serverEp uint64, serverRingGrant uint64, reqId uint64, isAdmin bool) int32 {
+        if AhciHealthy == 0U || (!isAdmin && AhciDiskReady == 0U) || _ahciCtrlEp == 0UL {
             let _ = SipAbi.CapRevoke(serverEp, 0UL)
             let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
             return SipServiceProtocol.RpcErrPeerClosed
@@ -164,11 +164,16 @@ public shared class AhciServiceHost {
         var r1 uint64 = 0UL
         var r2 uint64 = 0UL
         var r3 uint64 = 0UL
+        let ctrlFlags = if isAdmin {
+            SipServiceProtocol.CtrlFlagAdminProvision
+        } else {
+            0U
+        }
         let st = SipServiceProtocol.CallSessionBlocking(
             _ahciCtrlEp,
             AhciCtrlRingBase,
             SipServiceProtocol.CtrlOpAcceptClient,
-            0U,
+            ctrlFlags,
             reqId,
             0UL,
             0UL,
@@ -384,6 +389,12 @@ public shared class AhciServiceHost {
         let magic = SipAbi.ReadU64(AhciCtrlRingBase + 0x00UL)
         let stWord = SipAbi.ReadU64(AhciCtrlRingBase + 0x20UL)
         if magic == SipServiceProtocol.SessionRingMagic && stWord == 1UL {
+            let visBlocks = SipAbi.ReadU64(AhciCtrlRingBase + 0x28UL)
+            AhciDiskReady = if visBlocks > 0UL {
+                1U
+            } else {
+                0U
+            }
             AhciHealthy = 1U
             return true
         }

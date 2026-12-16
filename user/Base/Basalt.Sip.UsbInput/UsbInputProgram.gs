@@ -62,6 +62,9 @@ public shared class UsbInputProgram {
     /// Client 4 KiB session ring VMO grants per BLK.USB slot.
     private var _blkRingVmo[]uint64 = [4]uint64{}
 
+    /// Admin inspection authorization flag per BLK.USB slot.
+    private var _blkIsAdmin[]uint8 = [4]uint8{}
+
     /// Primary SIP entry point receiving the Supervisor control endpoint in slot 0.
     /// @param ctrlEp Bootstrap control channel endpoint connected to Supervisor IoServiceHost.
     /// @param reserved Unused secondary entry argument.
@@ -250,7 +253,8 @@ public shared class UsbInputProgram {
                         0UL
                     )
                 } else if op == SipServiceProtocol.CtrlOpAcceptBlockClient {
-                    let st = AcceptBlockClientSession(ctrlEp)
+                    let isAdmin = (fl & SipServiceProtocol.CtrlFlagAdminProvision) != 0U
+                    let st = AcceptBlockClientSession(ctrlEp, isAdmin)
                     let _ = SipServiceProtocol.PushResponseAndSignal(
                         ctrlEp,
                         CtrlRingVaddr,
@@ -693,8 +697,9 @@ public shared class UsbInputProgram {
 
     /// Accepts a linearly transferred BLK.USB client session endpoint and 4 KiB ring VMO grant from Supervisor.
     /// @param ctrlEp Supervisor control channel endpoint.
+    /// @param isAdmin True when Supervisor authorized read-only admin disk layout inspection on this session.
     /// @returns RpcOk on success, or an explicit error code.
-    private func AcceptBlockClientSession(ctrlEp uint64) int32 {
+    private func AcceptBlockClientSession(ctrlEp uint64, isAdmin bool) int32 {
         var cliEp uint64 = 0UL
         var ringVmo uint64 = 0UL
         if !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out cliEp) {
@@ -733,6 +738,11 @@ public shared class UsbInputProgram {
         _blkActive[slot] = 1U
         _blkEp[slot] = cliEp
         _blkRingVmo[slot] = ringVmo
+        _blkIsAdmin[slot] = if isAdmin {
+            1U
+        } else {
+            0U
+        }
         return SipServiceProtocol.RpcOk
     }
 
@@ -769,7 +779,20 @@ public shared class UsbInputProgram {
             var r1 uint64 = 0UL
             var r2 uint64 = 0UL
             var r3 uint64 = 0UL
-            let st = UsbMassStorage.HandleBlockRequest(slot, ep, op, a0, a1, a2, a3, out r0, out r1, out r2, out r3)
+            let st = UsbMassStorage.HandleBlockRequest(
+                slot,
+                _blkIsAdmin[slot] != 0U,
+                ep,
+                op,
+                a0,
+                a1,
+                a2,
+                a3,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            )
             let _ = SipServiceProtocol.PushResponseAndSignal(ep, ring, st, reqId, r0, r1, r2, r3)
         }
         return handled
@@ -790,6 +813,7 @@ public shared class UsbInputProgram {
             _blkRingVmo[slot] = 0UL
         }
         _blkActive[slot] = 0U
+        _blkIsAdmin[slot] = 0U
     }
 
     /// Pushes the packed ASCII keystrokes, cursor coordinates, and event counters for a completed HidOpAwaitInput request.

@@ -105,7 +105,11 @@ namespace Basalt.Kernel.Tasks
             hdr.IommuActive = IommuDomainStore.IsHardwareActive ? (byte)1 : (byte)0;
             hdr.IommuBackendKind = (byte)IommuDomainStore.BackendKind;
             hdr.InterruptRemapActive = IommuDomainStore.IsHardwareActive ? (byte)1 : (byte)0;
-            hdr.BootFlags = config.AutoHalt;
+            hdr.BootFlags = (byte)((config.AutoHalt & 1u) |
+                ((uint)(UefiBootVariables.SecureBootActive & 1u) << 1) |
+                ((uint)(UefiBootVariables.SetupModeActive & 1u) << 2) |
+                ((uint)(UefiSipImageReader.ActiveBootSlot & 1u) << 3) |
+                ((uint)(UefiBootVariables.NvramBootRegistered & 1u) << 4));
             hdr.DeviceTableOffset = deviceTableOffset;
             hdr.ImageTableOffset = imageTableOffset;
             hdr.SupervisorRole = config.Profile != 0u ? config.Profile : 10u;
@@ -206,6 +210,21 @@ namespace Basalt.Kernel.Tasks
                 return false;
             }
             hdr.ImageCount = imgCount;
+
+            byte* kernelImgPtr = UefiSipImageReader.GetKernelImagePtr();
+            nuint kernelImgLen = UefiSipImageReader.StagedKernelBytes;
+            if (kernelImgPtr != null && kernelImgLen >= 512 && kernelImgLen <= 0xFFFFFFFFu)
+            {
+                ulong kAligned = ((ulong)kernelImgLen + PageTables.Page4K - 1UL) & ~(PageTables.Page4K - 1UL);
+                if (VmoStore.Create(rootTask, kAligned, 0, out ulong kVmo) == KernelStatus.Ok &&
+                    VmoStore.WriteBytes(rootTask, kVmo, 0UL, kernelImgPtr, (ulong)kernelImgLen) == KernelStatus.Ok &&
+                    TaskManager.TryAttenuateHandleRights(rootTask, kVmo, ObjectKind.Vmo, BootRoRights, out ulong kRoHandle))
+                {
+                    hdr.KernelImageBytes = (uint)kernelImgLen;
+                    hdr.KernelImageVmoHandle = kRoHandle;
+                }
+            }
+
             uint bootInfoSlot = HandleCodec.GetSlotIndex(bootInfoRootVmo);
             uint bootInfoGen = HandleCodec.GetGeneration(bootInfoRootVmo);
             hdr.BootInfoVmoHandle = HandleCodec.Pack(bootInfoGen, BootRoRights, ObjectKind.Vmo, bootInfoSlot);

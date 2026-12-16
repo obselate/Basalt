@@ -85,6 +85,10 @@ namespace Basalt.Kernel.Uefi
         [FieldOffset(56)]
         internal void* ConsoleOutHandle;
 
+        /// <summary>Pointer to the UEFI Runtime Services dispatch table.</summary>
+        [FieldOffset(88)]
+        internal EfiRuntimeServices* RuntimeServices;
+
         /// <summary>Pointer to the UEFI Boot Services dispatch table.</summary>
         [FieldOffset(96)]
         internal EfiBootServices* BootServices;
@@ -96,6 +100,19 @@ namespace Basalt.Kernel.Uefi
         /// <summary>Pointer to the array of firmware configuration tables.</summary>
         [FieldOffset(112)]
         internal EfiConfigurationTable* ConfigurationTable;
+    }
+
+    /// <summary>Minimal projection of the UEFI 2.x EFI_RUNTIME_SERVICES dispatch table used strictly prior to ExitBootServices.</summary>
+    [StructLayout(LayoutKind.Explicit)]
+    internal unsafe struct EfiRuntimeServices
+    {
+        /// <summary>Function pointer for EFI_RUNTIME_SERVICES.GetVariable.</summary>
+        [FieldOffset(72)]
+        internal delegate* unmanaged<char*, EfiGuid*, uint*, nuint*, void*, ulong> GetVariable;
+
+        /// <summary>Function pointer for EFI_RUNTIME_SERVICES.SetVariable.</summary>
+        [FieldOffset(88)]
+        internal delegate* unmanaged<char*, EfiGuid*, uint, nuint, void*, ulong> SetVariable;
     }
 
     /// <summary>Minimal projection of the UEFI 2.x EFI_BOOT_SERVICES dispatch table.</summary>
@@ -173,9 +190,17 @@ namespace Basalt.Kernel.Uefi
         [FieldOffset(16)]
         internal delegate* unmanaged<EfiFileProtocol*, ulong> Close;
 
+        /// <summary>Function pointer that deletes and closes this open file handle.</summary>
+        [FieldOffset(24)]
+        internal delegate* unmanaged<EfiFileProtocol*, ulong> Delete;
+
         /// <summary>Function pointer that reads bytes from this file handle into a caller buffer.</summary>
         [FieldOffset(32)]
         internal delegate* unmanaged<EfiFileProtocol*, nuint*, void*, ulong> Read;
+
+        /// <summary>Function pointer that writes bytes from a caller buffer into this open file handle.</summary>
+        [FieldOffset(40)]
+        internal delegate* unmanaged<EfiFileProtocol*, nuint*, void*, ulong> Write;
 
         /// <summary>Function pointer that sets the current byte position of a file or resets a directory iterator to 0.</summary>
         [FieldOffset(56)]
@@ -350,6 +375,16 @@ namespace Basalt.Kernel.Uefi
             Data3 = 0x11D2,
             D0 = 0x8E, D1 = 0x3F, D2 = 0x00, D3 = 0xA0,
             D4 = 0xC9, D5 = 0x69, D6 = 0x72, D7 = 0x3B
+        };
+
+        /// <summary>Gets the UEFI Global Variable namespace GUID (8BE4DF61-93CA-11D2-AA0D-00E098032B8C).</summary>
+        internal static EfiGuid GlobalVariable => new EfiGuid
+        {
+            Data1 = 0x8BE4DF61,
+            Data2 = 0x93CA,
+            Data3 = 0x11D2,
+            D0 = 0xAA, D1 = 0x0D, D2 = 0x00, D3 = 0xE0,
+            D4 = 0x98, D5 = 0x03, D6 = 0x2B, D7 = 0x8C
         };
 
         /// <summary>Gets the UEFI Simple File System Protocol GUID.</summary>

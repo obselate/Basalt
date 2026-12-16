@@ -367,12 +367,14 @@ public shared class NvmeBlockService {
 
         var partitionBaseLba uint64 = 0UL
         var visibleBlocks uint64 = nsBlocks
+        let provGuard = DiskProvisionGuard()
         let allowHwWrite = InspectNamespaceWriteSafety(
             barVirt,
             dstrdBytes,
             ioIrq,
             nsBlocks,
             serialWord,
+            provGuard,
             ref nextCid,
             ref ioSqTail,
             ref ioCqHead,
@@ -381,36 +383,117 @@ public shared class NvmeBlockService {
             out partitionBaseLba,
             out visibleBlocks
         )
+        var ramOverlayVmo uint64 = 0UL
+        var ramOverlayBlocks uint64 = 0UL
         if !allowHwWrite {
-            FallbackToRamDisk(
-                devCap,
-                barVirt,
-                queueVmo,
-                idVmo,
-                waitVmo,
-                adminIrq,
-                ioIrq,
-                serialWord,
-                ctrlEp,
-                ctrlRingVmo,
-                ctrlRingVaddr
-            )
-            return
+            if nsBlocks < 64UL {
+                FallbackToRamDisk(
+                    devCap,
+                    barVirt,
+                    queueVmo,
+                    idVmo,
+                    waitVmo,
+                    adminIrq,
+                    ioIrq,
+                    serialWord,
+                    ctrlEp,
+                    ctrlRingVmo,
+                    ctrlRingVaddr
+                )
+                return
+            }
+            partitionBaseLba = 0UL
+            visibleBlocks = 0UL
+            SipServiceProtocol.InitSessionRing(ctrlRingVaddr, 1U)
+            SipAbi.WriteU64(ctrlRingVaddr + 0x20UL, 3UL)
+            SipAbi.WriteU64(ctrlRingVaddr + 0x28UL, nsBlocks)
+            SipAbi.WriteU64(ctrlRingVaddr + 0x30UL, 512UL)
+            SipAbi.WriteU64(ctrlRingVaddr + 0x38UL, serialWord)
+            SipAbi.MemoryFence()
+            let _ = SipAbi.RingSignal(ctrlEp)
+
+            var supReply = SipAbi.ReadU64(ctrlRingVaddr + 0x20UL)
+            while supReply == 3UL {
+                var supWaitIdx uint64 = 0UL
+                if SipAbi.WaitSetWait(0UL, ctrlEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out supWaitIdx) != 0L {
+                    CleanupHardware(
+                        devCap,
+                        queueVmo,
+                        idVmo,
+                        waitVmo,
+                        adminIrq,
+                        ioIrq,
+                        ctrlRingVmo,
+                        ctrlRingVaddr,
+                        0UL,
+                        0UL
+                    )
+                    return
+                }
+                SipAbi.MemoryFence()
+                supReply = SipAbi.ReadU64(ctrlRingVaddr + 0x20UL)
+            }
+            if supReply == 5UL {
+                var ramMapped uint64 = 0UL
+                if !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out ramOverlayVmo) || SipAbi.VmoMap(
+                    0UL,
+                    ramOverlayVmo,
+                    RamDiskVaddr,
+                    0UL,
+                    SipServiceProtocol.RamDiskBytes,
+                    SipAbi.ProtReadWrite,
+                    out ramMapped
+                ) != 0L {
+                    if ramOverlayVmo != 0UL {
+                        let _ = SipAbi.CapRevoke(ramOverlayVmo, 1UL)
+                    }
+                    CleanupHardware(
+                        devCap,
+                        queueVmo,
+                        idVmo,
+                        waitVmo,
+                        adminIrq,
+                        ioIrq,
+                        ctrlRingVmo,
+                        ctrlRingVaddr,
+                        ctrlEp,
+                        0xDEAD3B82UL
+                    )
+                    return
+                }
+                ramOverlayBlocks = SipServiceProtocol.RamDiskBytes >> 9
+            }
         }
 
         SipServiceProtocol.InitSessionRing(ctrlRingVaddr, 1U)
         SipAbi.WriteU64(ctrlRingVaddr + 0x20UL, 1UL)
-        SipAbi.WriteU64(ctrlRingVaddr + 0x28UL, visibleBlocks)
+        SipAbi.WriteU64(
+            ctrlRingVaddr + 0x28UL,
+            if ramOverlayBlocks > 0UL {
+                ramOverlayBlocks
+            } else {
+                visibleBlocks
+            }
+        )
         SipAbi.WriteU64(ctrlRingVaddr + 0x30UL, 512UL)
-        SipAbi.WriteU64(ctrlRingVaddr + 0x38UL, serialWord)
+        SipAbi.WriteU64(
+            ctrlRingVaddr + 0x38UL,
+            if ramOverlayBlocks > 0UL {
+                SipServiceProtocol.RamDiskSerialMagic
+            } else {
+                serialWord
+            }
+        )
         SipAbi.MemoryFence()
         let _ = SipAbi.RingSignal(ctrlEp)
 
         let clientEp = [15]uint64{}
         let clientRingVmo = [15]uint64{}
+        let clientIsAdmin = [15]uint8{}
         let bufVmo = [120]uint64{}
         let bufPages = [120]uint64{}
         let bufIova = [120]uint64{}
+        let bufRights = [120]uint64{}
 
         var running = true
         while running {
@@ -439,7 +522,8 @@ public shared class NvmeBlockService {
             ) {
                 didWork = true
                 if opCode == SipServiceProtocol.CtrlOpAcceptClient {
-                    let st = AcceptClientSession(ctrlEp, clientEp, clientRingVmo)
+                    let isAdmin = (flags & SipServiceProtocol.CtrlFlagAdminProvision) != 0U
+                    let st = AcceptClientSession(ctrlEp, isAdmin, clientEp, clientRingVmo, clientIsAdmin)
                     let _ = SipServiceProtocol.PushResponseAndSignal(
                         ctrlEp,
                         ctrlRingVaddr,
@@ -485,7 +569,18 @@ public shared class NvmeBlockService {
             while s < MaxClients {
                 if clientEp[s] != 0UL {
                     if SipAbi.FastChannelPoll(clientEp[s]) == -10L {
-                        CloseClientSession(devCap, s, clientEp, clientRingVmo, bufVmo, bufPages, bufIova)
+                        CloseHardwareOrOverlayClientSession(
+                            devCap,
+                            s,
+                            ramOverlayVmo != 0UL && clientIsAdmin[s] == 0U,
+                            clientEp,
+                            clientRingVmo,
+                            clientIsAdmin,
+                            bufVmo,
+                            bufPages,
+                            bufIova,
+                            bufRights
+                        )
                         didWork = true
                     } else {
                         let ringAddr = ClientRingBase + (uint64(s) * 4096UL)
@@ -506,36 +601,61 @@ public shared class NvmeBlockService {
                             var r1 uint64 = 0UL
                             var r2 uint64 = 0UL
                             var r3 uint64 = 0UL
-                            let st = HandleClientRequest(
-                                devCap,
-                                barVirt,
-                                dstrdBytes,
-                                ioIrq,
-                                partitionBaseLba,
-                                visibleBlocks,
-                                serialWord,
-                                maxPagesPerCmd,
-                                hasVwc,
-                                s,
-                                clientEp[s],
-                                opCode,
-                                arg0,
-                                arg1,
-                                arg2,
-                                arg3,
-                                bufVmo,
-                                bufPages,
-                                bufIova,
-                                ref nextCid,
-                                ref ioSqTail,
-                                ref ioCqHead,
-                                ref ioPhase,
-                                ref ioIrqs,
-                                out r0,
-                                out r1,
-                                out r2,
-                                out r3
-                            )
+                            let useOverlay = ramOverlayVmo != 0UL && clientIsAdmin[s] == 0U
+                            let st = if useOverlay {
+                                HandleRamDiskClientRequest(
+                                    ramOverlayBlocks,
+                                    SipServiceProtocol.RamDiskSerialMagic,
+                                    s,
+                                    clientEp[s],
+                                    opCode,
+                                    arg0,
+                                    arg1,
+                                    arg2,
+                                    arg3,
+                                    bufVmo,
+                                    bufPages,
+                                    bufRights,
+                                    out r0,
+                                    out r1,
+                                    out r2,
+                                    out r3
+                                )
+                            } else {
+                                HandleClientRequest(
+                                    devCap,
+                                    barVirt,
+                                    dstrdBytes,
+                                    ioIrq,
+                                    nsBlocks,
+                                    provGuard,
+                                    ref partitionBaseLba,
+                                    ref visibleBlocks,
+                                    serialWord,
+                                    maxPagesPerCmd,
+                                    hasVwc,
+                                    s,
+                                    clientIsAdmin[s] != 0U,
+                                    clientEp[s],
+                                    opCode,
+                                    arg0,
+                                    arg1,
+                                    arg2,
+                                    arg3,
+                                    bufVmo,
+                                    bufPages,
+                                    bufIova,
+                                    ref nextCid,
+                                    ref ioSqTail,
+                                    ref ioCqHead,
+                                    ref ioPhase,
+                                    ref ioIrqs,
+                                    out r0,
+                                    out r1,
+                                    out r2,
+                                    out r3
+                                )
+                            }
                             let _ = SipServiceProtocol.PushResponseAndSignal(
                                 clientEp[s],
                                 ringAddr,
@@ -577,7 +697,18 @@ public shared class NvmeBlockService {
                     s = 0
                     while s < MaxClients {
                         if clientEp[s] != 0UL && SipAbi.FastChannelPoll(clientEp[s]) == -10L {
-                            CloseClientSession(devCap, s, clientEp, clientRingVmo, bufVmo, bufPages, bufIova)
+                            CloseHardwareOrOverlayClientSession(
+                                devCap,
+                                s,
+                                ramOverlayVmo != 0UL && clientIsAdmin[s] == 0U,
+                                clientEp,
+                                clientRingVmo,
+                                clientIsAdmin,
+                                bufVmo,
+                                bufPages,
+                                bufIova,
+                                bufRights
+                            )
                         }
                         s = s + 1
                     }
@@ -590,19 +721,42 @@ public shared class NvmeBlockService {
         var c int32 = 0
         while c < MaxClients {
             if clientEp[c] != 0UL {
-                CloseClientSession(devCap, c, clientEp, clientRingVmo, bufVmo, bufPages, bufIova)
+                CloseHardwareOrOverlayClientSession(
+                    devCap,
+                    c,
+                    ramOverlayVmo != 0UL && clientIsAdmin[c] == 0U,
+                    clientEp,
+                    clientRingVmo,
+                    clientIsAdmin,
+                    bufVmo,
+                    bufPages,
+                    bufIova,
+                    bufRights
+                )
             }
             c = c + 1
+        }
+        if ramOverlayVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, ramOverlayVmo, RamDiskVaddr, 0UL, SipServiceProtocol.RamDiskBytes)
+            let _ = SipAbi.CapRevoke(ramOverlayVmo, 1UL)
         }
         CleanupHardware(devCap, queueVmo, idVmo, waitVmo, adminIrq, ioIrq, ctrlRingVmo, ctrlRingVaddr, 0UL, 0UL)
     }
 
     /// Receives a linearly transferred client session endpoint and ring VMO grant from Supervisor into a free client slot.
     /// @param ctrlEp Supervisor control channel endpoint.
+    /// @param isAdmin True when Supervisor authorized admin disk provisioning RPCs on this session.
     /// @param clientEp Active client endpoint table.
     /// @param clientRingVmo Active client session ring VMO grant table.
+    /// @param clientIsAdmin Active per-client admin authorization flag table.
     /// @returns RpcOk on success, or an explicit negative RPC error code.
-    private func AcceptClientSession(ctrlEp uint64, clientEp[]uint64, clientRingVmo[]uint64) int32 {
+    private func AcceptClientSession(
+        ctrlEp uint64,
+        isAdmin bool,
+        clientEp[]uint64,
+        clientRingVmo[]uint64,
+        clientIsAdmin[]uint8
+    ) int32 {
         var ep uint64 = 0UL
         var ringVmo uint64 = 0UL
         if !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out ep) || !SipServiceProtocol.RecvHandleBlocking(
@@ -643,20 +797,28 @@ public shared class NvmeBlockService {
 
         clientEp[slot] = ep
         clientRingVmo[slot] = ringVmo
+        clientIsAdmin[slot] = if isAdmin {
+            1U
+        } else {
+            0U
+        }
         return SipServiceProtocol.RpcOk
     }
 
-    /// Dispatches one block-I/O request for client session <paramref name="sessionSlot"/>.
+    /// Dispatches one block-I/O or admin provisioning request for client session <paramref name="sessionSlot"/>.
     /// @param devCap Leased NVMe DeviceCap capability handle.
     /// @param barVirt Mapped BAR0 Ring-3 virtual base address.
     /// @param dstrdBytes NVMe doorbell stride in bytes.
     /// @param ioIrq Bound I/O MSI-X IrqEvent capability handle.
-    /// @param partitionBaseLba First physical 512-byte sector of the authorized disk extent.
-    /// @param visibleBlocks Total authorized 512-byte sectors exposed to clients.
+    /// @param nsBlocks Total physical 512-byte sectors reported by NVMe Namespace 1.
+    /// @param provGuard Non-destructive GPT provisioning guard protecting pre-existing foreign partitions.
+    /// @param partitionBaseLba First physical 512-byte sector of the authorized BasaltFS extent.
+    /// @param visibleBlocks Total authorized BasaltFS 512-byte sectors exposed to normal clients.
     /// @param serialWord First 8 bytes of the NVMe controller serial number.
     /// @param maxPagesPerCmd Maximum 4 KiB pages allowed in a single NVMe PRP-list command per controller MDTS.
     /// @param hasVwc True when NVMe Identify Controller advertises a volatile write cache.
     /// @param sessionSlot Zero-based client session slot (0..14).
+    /// @param isAdmin True when Supervisor authorized admin disk provisioning RPCs for this session.
     /// @param ep Client session channel endpoint handle.
     /// @param opCode Block-I/O operation code.
     /// @param arg0 First request argument word.
@@ -681,12 +843,15 @@ public shared class NvmeBlockService {
         barVirt uint64,
         dstrdBytes uint64,
         ioIrq uint64,
-        partitionBaseLba uint64,
-        visibleBlocks uint64,
+        nsBlocks uint64,
+        provGuard DiskProvisionGuard,
+        ref partitionBaseLba uint64,
+        ref visibleBlocks uint64,
         serialWord uint64,
         maxPagesPerCmd uint64,
         hasVwc bool,
         sessionSlot int32,
+        isAdmin bool,
         ep uint64,
         opCode uint32,
         arg0 uint64,
@@ -716,6 +881,55 @@ public shared class NvmeBlockService {
             outR1 = 512UL
             outR2 = MaxPagesPerBuffer
             outR3 = serialWord
+            return SipServiceProtocol.RpcOk
+        }
+
+        if opCode == SipServiceProtocol.BlkOpQueryDiskLayout {
+            if !isAdmin {
+                return SipServiceProtocol.RpcErrDenied
+            }
+            outR0 = nsBlocks
+            outR1 = 512UL | (uint64(provGuard.ForeignCount) << 32)
+            outR2 = visibleBlocks
+            outR3 = serialWord
+            return SipServiceProtocol.RpcOk
+        }
+
+        if opCode == SipServiceProtocol.BlkOpRebindBasaltPartition {
+            if !isAdmin {
+                return SipServiceProtocol.RpcErrDenied
+            }
+            var newBase uint64 = 0UL
+            var newVis uint64 = 0UL
+            if InspectNamespaceWriteSafety(
+                barVirt,
+                dstrdBytes,
+                ioIrq,
+                nsBlocks,
+                serialWord,
+                provGuard,
+                ref nextCid,
+                ref ioSqTail,
+                ref ioCqHead,
+                ref ioPhase,
+                ref ioIrqs,
+                out newBase,
+                out newVis
+            ) {
+                partitionBaseLba = newBase
+                visibleBlocks = newVis
+            } else {
+                partitionBaseLba = 0UL
+                visibleBlocks = 0UL
+            }
+            outR0 = partitionBaseLba
+            outR1 = visibleBlocks
+            outR2 = provGuard.EspFirst
+            outR3 = if provGuard.EspFirst >= 34UL && provGuard.EspLast >= provGuard.EspFirst {
+                provGuard.EspLast - provGuard.EspFirst + 1UL
+            } else {
+                0UL
+            }
             return SipServiceProtocol.RpcOk
         }
 
@@ -780,14 +994,30 @@ public shared class NvmeBlockService {
             return SipServiceProtocol.RpcOk
         }
 
-        if opCode == SipServiceProtocol.BlkOpReadBlocks || opCode == SipServiceProtocol.BlkOpWriteBlocks {
+        let isRawRead = opCode == SipServiceProtocol.BlkOpReadDiskRaw
+        let isRawWrite = opCode == SipServiceProtocol.BlkOpWriteDiskProvision
+        if opCode == SipServiceProtocol.BlkOpReadBlocks ||
+            opCode == SipServiceProtocol.BlkOpWriteBlocks ||
+            isRawRead ||
+            isRawWrite {
+            if (isRawRead || isRawWrite) && !isAdmin {
+                return SipServiceProtocol.RpcErrDenied
+            }
             let maxSectorsPerRpc = MaxPagesPerBuffer * 8UL
+            let limitBlocks = if isRawRead || isRawWrite {
+                nsBlocks
+            } else {
+                visibleBlocks
+            }
             if arg0 >= uint64(MaxBufsPerClient) ||
                 arg3 == 0UL ||
                 arg3 > maxSectorsPerRpc ||
-                arg2 +
-                arg3 > visibleBlocks {
+                arg2 >= limitBlocks ||
+                arg3 > (limitBlocks - arg2) {
                 return SipServiceProtocol.RpcErrInvalid
+            }
+            if isRawWrite && !provGuard.IsWriteRangeAllowed(arg2, arg3, nsBlocks) {
+                return SipServiceProtocol.RpcErrDenied
             }
             let flat = (sessionSlot * MaxBufsPerClient) + int32(arg0)
             if bufVmo[flat] == 0UL {
@@ -798,7 +1028,7 @@ public shared class NvmeBlockService {
                 return SipServiceProtocol.RpcErrInvalid
             }
 
-            let nvmeOp = if opCode == SipServiceProtocol.BlkOpWriteBlocks {
+            let nvmeOp = if opCode == SipServiceProtocol.BlkOpWriteBlocks || isRawWrite {
                 0x01U
             } else {
                 0x02U
@@ -807,7 +1037,11 @@ public shared class NvmeBlockService {
             let prpListVaddr = NvmeDriverProgram.QueueVaddr + PrpListPageOffset
             let prpListIova = NvmeDriverProgram.QueueIova + PrpListPageOffset
             var remBlocks = arg3
-            var curLba = partitionBaseLba + arg2
+            var curLba = if isRawRead || isRawWrite {
+                arg2
+            } else {
+                partitionBaseLba + arg2
+            }
             var curPage = arg1
             while remBlocks > 0UL {
                 let chunkSectors = if remBlocks > maxSectorsPerCmd {
@@ -862,7 +1096,10 @@ public shared class NvmeBlockService {
             return SipServiceProtocol.RpcOk
         }
 
-        if opCode == SipServiceProtocol.BlkOpFlush {
+        if opCode == SipServiceProtocol.BlkOpFlush || opCode == SipServiceProtocol.BlkOpFlushDiskRaw {
+            if opCode == SipServiceProtocol.BlkOpFlushDiskRaw && !isAdmin {
+                return SipServiceProtocol.RpcErrDenied
+            }
             if hasVwc {
                 if !NvmeDriverProgram.SubmitAndAwait(
                     barVirt,
@@ -897,14 +1134,45 @@ public shared class NvmeBlockService {
         return SipServiceProtocol.RpcErrInvalid
     }
 
-    /// Unbinds all registered DMA buffers and releases ring and endpoint handles for one closed client session.
+    /// Unbinds all registered DMA or overlay buffers and releases ring and endpoint handles for one closed client session.
     /// @param devCap Leased NVMe DeviceCap capability handle.
-    /// @param sessionSlot Zero-based client session slot (0..3).
+    /// @param sessionSlot Zero-based client session slot (0..14).
+    /// @param usedRamOverlay True when this session mapped client buffers for RAM-disk overlay access instead of IOMMU DMA.
     /// @param clientEp Active client endpoint table.
     /// @param clientRingVmo Active client session ring VMO grant table.
-    /// @param bufVmo Flat 32-entry registered DMA buffer VMO handle table.
-    /// @param bufPages Flat 32-entry registered DMA buffer page count table.
-    /// @param bufIova Flat 32-entry registered DMA buffer IOVA table.
+    /// @param clientIsAdmin Active per-client admin flag table.
+    /// @param bufVmo Flat 120-entry registered DMA buffer VMO handle table.
+    /// @param bufPages Flat 120-entry registered DMA buffer page count table.
+    /// @param bufIova Flat 120-entry registered DMA buffer IOVA table.
+    /// @param bufRights Flat 120-entry registered buffer rights table for RAM-disk overlay clients.
+    private func CloseHardwareOrOverlayClientSession(
+        devCap uint64,
+        sessionSlot int32,
+        usedRamOverlay bool,
+        clientEp[]uint64,
+        clientRingVmo[]uint64,
+        clientIsAdmin[]uint8,
+        bufVmo[]uint64,
+        bufPages[]uint64,
+        bufIova[]uint64,
+        bufRights[]uint64
+    ) void {
+        clientIsAdmin[sessionSlot] = 0U
+        if usedRamOverlay {
+            CloseRamDiskClientSession(sessionSlot, clientEp, clientRingVmo, bufVmo, bufPages, bufRights)
+            return
+        }
+        CloseClientSession(devCap, sessionSlot, clientEp, clientRingVmo, bufVmo, bufPages, bufIova)
+    }
+
+    /// Unbinds all registered DMA buffers and releases ring and endpoint handles for one closed client session.
+    /// @param devCap Leased NVMe DeviceCap capability handle.
+    /// @param sessionSlot Zero-based client session slot (0..14).
+    /// @param clientEp Active client endpoint table.
+    /// @param clientRingVmo Active client session ring VMO grant table.
+    /// @param bufVmo Flat 120-entry registered DMA buffer VMO handle table.
+    /// @param bufPages Flat 120-entry registered DMA buffer page count table.
+    /// @param bufIova Flat 120-entry registered DMA buffer IOVA table.
     private func CloseClientSession(
         devCap uint64,
         sessionSlot int32,
@@ -1056,12 +1324,13 @@ public shared class NvmeBlockService {
         }
     }
 
-    /// Reads NVMe Namespace 1 metadata strictly read-only to authorize whole-disk QEMU/BasaltFS volumes or a dedicated GPT BasaltFS partition while protecting foreign OS drives.
+    /// Reads NVMe Namespace 1 metadata strictly read-only to populate <paramref name="provGuard"/> and locate an authorized whole-disk or GPT BasaltFS extent while protecting foreign OS partitions.
     /// @param barVirt Mapped BAR0 Ring-3 virtual base address.
     /// @param dstrdBytes NVMe doorbell stride in bytes.
     /// @param ioIrq Bound I/O interrupt event handle.
     /// @param nsBlocks Total 512-byte sectors reported by Namespace 1.
     /// @param serialWord First 8 bytes of the NVMe controller serial number.
+    /// @param provGuard Non-destructive GPT provisioning guard populated with foreign, ESP, and BasaltFS extents.
     /// @param nextCid Running NVMe command identifier.
     /// @param ioSqTail Running I/O SQ1 tail index.
     /// @param ioCqHead Running I/O CQ1 head index.
@@ -1069,13 +1338,14 @@ public shared class NvmeBlockService {
     /// @param ioIrqs Cumulative I/O interrupt count.
     /// @param outBaseLba Receives the authorized starting physical LBA (0 for whole disk or GPT FirstLba).
     /// @param outVisibleBlocks Receives the authorized visible 512-byte sector count.
-    /// @returns True when hardware read/write access is authorized on the returned extent, or false for foreign OS disks.
+    /// @returns True when hardware read/write access is authorized on the returned BasaltFS extent, or false for foreign OS disks without a BasaltFS partition.
     private func InspectNamespaceWriteSafety(
         barVirt uint64,
         dstrdBytes uint64,
         ioIrq uint64,
         nsBlocks uint64,
         serialWord uint64,
+        provGuard DiskProvisionGuard,
         ref nextCid uint32,
         ref ioSqTail uint32,
         ref ioCqHead uint32,
@@ -1084,12 +1354,15 @@ public shared class NvmeBlockService {
         out outBaseLba uint64,
         out outVisibleBlocks uint64
     ) bool {
+        provGuard.BeginScan()
         outBaseLba = 0UL
         outVisibleBlocks = nsBlocks
         if serialWord == SipServiceProtocol.QemuNvmeSerialMagic {
+            provGuard.LockForeignIntervals()
             return true
         }
         if nsBlocks < 64UL {
+            provGuard.LockForeignIntervals()
             return false
         }
 
@@ -1104,9 +1377,11 @@ public shared class NvmeBlockService {
             ref ioPhase,
             ref ioIrqs
         ) {
+            provGuard.LockForeignIntervals()
             return false
         }
         if SipAbi.ReadU64(NvmeDriverProgram.DataVaddr) == SipServiceProtocol.BasaltFsSuperblockMagic {
+            provGuard.LockForeignIntervals()
             return true
         }
 
@@ -1127,11 +1402,13 @@ public shared class NvmeBlockService {
             ref ioIrqs
         ) {
             if SipAbi.ReadU64(NvmeDriverProgram.DataVaddr) == SipServiceProtocol.BasaltFsSuperblockMagic {
+                provGuard.LockForeignIntervals()
                 return true
             }
         }
 
         if !isGpt || partEntryLba < 2UL || partEntrySize != 128UL || numPartEntries == 0UL || numPartEntries > 128UL {
+            provGuard.LockForeignIntervals()
             return false
         }
 
@@ -1153,6 +1430,7 @@ public shared class NvmeBlockService {
                 ref ioPhase,
                 ref ioIrqs
             ) {
+                provGuard.LockForeignIntervals()
                 return false
             }
             var slot uint64 = 0UL
@@ -1162,22 +1440,24 @@ public shared class NvmeBlockService {
                 let typeHigh = SipAbi.ReadU64(ent + 8UL)
                 let firstLba = SipAbi.ReadU64(ent + 32UL)
                 let lastLba = SipAbi.ReadU64(ent + 40UL)
-                if typeLow == SipServiceProtocol.BasaltFsPartitionGuidLow &&
-                    typeHigh == SipServiceProtocol.BasaltFsPartitionGuidHigh &&
-                    firstLba >= 34UL &&
-                    lastLba >= firstLba &&
-                    lastLba < nsBlocks &&
-                    (lastLba - firstLba + 1UL) >= 32768UL {
-                    outBaseLba = firstLba
-                    outVisibleBlocks = lastLba - firstLba + 1UL
-                    return true
-                }
+                provGuard.RecordPartitionEntry(typeLow, typeHigh, firstLba, lastLba, nsBlocks)
                 slot = slot + 1UL
                 checked = checked + 1UL
             }
             chunk = chunk + 1UL
         }
 
+        provGuard.LockForeignIntervals()
+        if provGuard.BasaltFirst >= 34UL &&
+            provGuard.BasaltLast >= provGuard.BasaltFirst &&
+            provGuard.BasaltLast < nsBlocks &&
+            (provGuard.BasaltLast - provGuard.BasaltFirst + 1UL) >= 32768UL {
+            outBaseLba = provGuard.BasaltFirst
+            outVisibleBlocks = provGuard.BasaltLast - provGuard.BasaltFirst + 1UL
+            return true
+        }
+        outBaseLba = 0UL
+        outVisibleBlocks = 0UL
         return false
     }
 
@@ -1306,6 +1586,7 @@ public shared class NvmeBlockService {
 
         let clientEp = [15]uint64{}
         let clientRingVmo = [15]uint64{}
+        let clientIsAdmin = [15]uint8{}
         let bufVmo = [120]uint64{}
         let bufPages = [120]uint64{}
         let bufRights = [120]uint64{}
@@ -1337,7 +1618,7 @@ public shared class NvmeBlockService {
             ) {
                 didWork = true
                 if opCode == SipServiceProtocol.CtrlOpAcceptClient {
-                    let st = AcceptClientSession(ctrlEp, clientEp, clientRingVmo)
+                    let st = AcceptClientSession(ctrlEp, false, clientEp, clientRingVmo, clientIsAdmin)
                     let _ = SipServiceProtocol.PushResponseAndSignal(
                         ctrlEp,
                         ctrlRingVaddr,
@@ -1635,6 +1916,14 @@ public shared class NvmeBlockService {
             }
             outR0 = arg3
             return SipServiceProtocol.RpcOk
+        }
+
+        if opCode == SipServiceProtocol.BlkOpQueryDiskLayout ||
+            opCode == SipServiceProtocol.BlkOpReadDiskRaw ||
+            opCode == SipServiceProtocol.BlkOpWriteDiskProvision ||
+            opCode == SipServiceProtocol.BlkOpFlushDiskRaw ||
+            opCode == SipServiceProtocol.BlkOpRebindBasaltPartition {
+            return SipServiceProtocol.RpcErrDenied
         }
 
         if opCode == SipServiceProtocol.BlkOpFlush {
