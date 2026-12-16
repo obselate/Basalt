@@ -39,6 +39,21 @@ All Base OS gaps, current hard limits, and package-tier exclusions are tracked i
 | `inst-ota-bundle` | Bounded | `CONSOLE.EXE` | Support atomic HTTPS download and staging of Tier-1 signed multi-binary Base OS release bundles into the inactive A/B ESP slot |
 | `hw-baremetal-field` | Bounded | `BOOTX64.EFI`, `BOOTAA64.EFI` | Run physical AMD (`AMD-Vi`) and ARM64 (`SMMUv3`) `profile=hwcheck` and dual-boot qualification |
 
+## Platform and Hypervisor Boot Matrix
+
+Current boot status across virtual machines and physical hardware (audited in [docs/base-os-catalog.json](base-os-catalog.json)):
+
+| Target | Status | IOMMU and I/O Path | Current Behavior and Requirements |
+|---|---|---|---|
+| QEMU `x86_64` (`q35` + `OVMF`) | Verified | Emulated `VT-d` (`intremap=on`) and `AMD-Vi`, `MCFG`, NVMe/AHCI, xHCI, NICs | Full Base OS, Secure Boot, A/B installer, `hwcheck`, and ACPI S5 pass continuously on `halo-strix` |
+| QEMU `ARM64` (`virt` + `QEMU_EFI`) | Verified | Emulated `SMMUv3` + `GICv3 ITS` (`IORT`), `MCFG`, NVMe/AHCI, xHCI, `e1000e` | Full ARM64 Base OS, `SMMUv3` DMA isolation, dual-boot installer, and `hwcheck` pass |
+| VMware Workstation and ESXi | Conditional | Optional virtual `VT-d` (off by default, needs Interrupt Remapping), NVMe/SATA, USB 3.1 xHCI, `e1000e` | Fails closed on defaults. Requires UEFI, `"Virtualize IOMMU"` with Interrupt Remapping, NVMe/SATA, xHCI, and `e1000e` |
+| Oracle VirtualBox | Blocked | No guest `vIOMMU`, default `PIIX3` lacks `MCFG`, default NIC is older `82540EM` | Boots kernel and GOP console onto 64 MB RAMDisk, then blocks PCIe disk, USB input, and NIC (`IommuRequired`) |
+| Microsoft Hyper-V Generation 2 | Blocked | No guest `vIOMMU`, proprietary `VMBus` (`StorVSC`, `NetVSC`, `SynthHID`) | Boots kernel and GOP console onto 64 MB RAMDisk with zero storage, keyboard, or network drivers |
+| Intel `x86_64` Bare Metal | Conditional | Physical `VT-d` + Interrupt Remapping + `RMRR`, NVMe/AHCI, xHCI, Intel/Realtek/USB NICs | Verified on 12-core Intel Surface Pro. Needs BIOS `VT-d` on, Secure Boot off or key enrolled, USB keyboard on non-USB laptops, and wired/USB NIC |
+| AMD `x86_64` Bare Metal | Unverified | Physical `AMD-Vi` (`IVRS`) + `IVMD`, NVMe/AHCI, xHCI, Intel/Realtek/USB NICs | Passes QEMU and Suite 25 IVRS corpora, awaiting first physical Ryzen or EPYC boot (BIOS IOMMU on) |
+| `ARM64` Bare Metal (ACPI vs DeviceTree) | Unverified | Physical `SMMUv3` + `GICv3 ITS` via ACPI `IORT` | Targets ServerReady ACPI boards (unverified on silicon). Consumer DeviceTree ARM64 laptops halt at early boot |
+
 ## Filesystem and Disk Layout Design (`BasaltFS v2`)
 
 Traditional operating systems scatter mutable state across dozens of overlapping global directories (`/usr/bin`, `/usr/lib`, `/etc`, `/var/lib`, `/opt`, or `System32`, `Program Files`, `AppData`, `ProgramData`) and grant ambient filesystem visibility unless layered ACLs block it. Basalt replaces that model with a strict two-partition disk layout and five top-level directories aligned directly with Ring-0 capabilities.
