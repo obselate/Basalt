@@ -69,8 +69,10 @@ public shared class SupervisorProgram {
         resultVaddr uint64
     ) void {
         let verifiedImages = VerifyBootImageInventory(bootInfoVaddr)
-        let autoHalt = SipAbi.ReadU8(bootInfoVaddr + 0x1FUL) & 1U
-        let minImages = if autoHalt == 0U {
+        let bootFlags = SipAbi.ReadU8(bootInfoVaddr + 0x1FUL)
+        let autoHalt = bootFlags & 1U
+        let hwCompat = (bootFlags >> 5) & 1U
+        let minImages = if autoHalt == 0U || hwCompat != 0U {
             5UL
         } else {
             16UL
@@ -81,7 +83,7 @@ public shared class SupervisorProgram {
             return
         }
 
-        if autoHalt == 0U {
+        if autoHalt == 0U || hwCompat != 0U {
             if !ServiceBus.StartInteractiveDesktopServices(bootInfoVaddr, seed, resultVaddr) {
                 RootSystemConsole.WriteLine("[FAIL] Interactive Base OS service startup failed")
                 RootSystemConsole.RequestHalt(1UL)
@@ -100,6 +102,57 @@ public shared class SupervisorProgram {
                 RootSystemConsole.RequestHalt(1UL)
                 return
             }
+
+            if hwCompat != 0U {
+                let compatMask = ServiceBus.GetHardwareCompatMask()
+                let pcieDevs = uint64(SipAbi.ReadU32(bootInfoVaddr + 0x28UL))
+                let iommuActive = uint64(SipAbi.ReadU8(bootInfoVaddr + 0x1CUL))
+                let iommuKind = uint64(SipAbi.ReadU8(bootInfoVaddr + 0x1DUL))
+                RootSystemConsole.BeginEvent("boot", "hwcompat", "pass")
+                RootSystemConsole.FieldDec("cpus", cpuCount)
+                RootSystemConsole.FieldDec("iommu", iommuActive)
+                RootSystemConsole.FieldDec("iommu_kind", iommuKind)
+                RootSystemConsole.FieldDec("pcie_devs", pcieDevs)
+                RootSystemConsole.FieldDec("nvme", compatMask & 1UL)
+                RootSystemConsole.FieldDec("ahci", (compatMask >> 1) & 1UL)
+                RootSystemConsole.FieldDec("xhci", (compatMask >> 2) & 1UL)
+                RootSystemConsole.FieldDec("net", (compatMask >> 3) & 1UL)
+                RootSystemConsole.FieldDec("gop", (compatMask >> 4) & 1UL)
+                RootSystemConsole.FieldDec("secboot", (compatMask >> 5) & 1UL)
+                RootSystemConsole.FieldDec("readonly", 1UL)
+                RootSystemConsole.FieldDec("images", verifiedImages)
+                RootSystemConsole.EndEvent()
+
+                if (compatMask & 16UL) != 0UL {
+                    RootSystemConsole.RenderHardwareCompatQrCard(compatMask, verifiedImages)
+                }
+
+                if autoHalt != 0U {
+                    ServiceBus.ShutdownAllServices()
+                    let finalAuditOk = RootSystemConsole.RequestAudit()
+                    RootSystemConsole.EmitCurrentAuditEvent("boot", "audit_hwcompat_final")
+                    RootSystemConsole.BeginEvent(
+                        "boot",
+                        "hwcompat_shutdown",
+                        if finalAuditOk {
+                            "pass"
+                        } else {
+                            "fail"
+                        }
+                    )
+                    RootSystemConsole.FieldDec("readonly", 1UL)
+                    RootSystemConsole.EndEvent()
+                    if !finalAuditOk {
+                        RootSystemConsole.WriteLine("[FAIL] Hardware compatibility final audit failed")
+                        RootSystemConsole.RequestHalt(1UL)
+                        return
+                    }
+                    RootSystemConsole.WriteLine("[PASS] Basalt OS hardware qualification complete")
+                    RootSystemConsole.RequestHalt(0UL)
+                    return
+                }
+            }
+
             RootSystemConsole.BeginEvent("boot", "ready", "pass")
             RootSystemConsole.FieldDec("auto_halt", 0UL)
             RootSystemConsole.EndEvent()

@@ -273,7 +273,7 @@ namespace Basalt.Kernel.Capabilities
         /// <summary>Non-zero when hardware IOMMU interrupt remapping is active.</summary>
         internal byte InterruptRemapActive;
 
-        /// <summary>Bit 0 is AutoHalt, bit 1 is SecureBootActive, bit 2 is SetupModeActive, bit 3 is ActiveBootSlot, bit 4 is NvramBootRegistered.</summary>
+        /// <summary>Bit 0 is AutoHalt, bit 1 is SecureBootActive, bit 2 is SetupModeActive, bit 3 is ActiveBootSlot, bit 4 is NvramBootRegistered, bit 5 is HardwareCompat.</summary>
         internal byte BootFlags;
 
         /// <summary>Packed read-only VMO handle to this boot handoff VMO installed in the root supervisor.</summary>

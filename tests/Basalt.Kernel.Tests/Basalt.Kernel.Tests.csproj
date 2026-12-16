@@ -18,7 +18,10 @@
     <Compile Include="..\..\src\Basalt.Kernel\BootOptions.cs" Link="Kernel\BootOptions.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Sync\IrqSpinLock.cs" Link="Kernel\IrqSpinLock.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Arch\CpuMask.cs" Link="Kernel\CpuMask.cs" />
+    <Compile Include="..\..\src\Basalt.ZeroCore\QrCodeV4.cs" Link="ZeroCore\QrCodeV4.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Platform\AcpiSdt.cs" Link="Kernel\AcpiSdt.cs" />
+    <Compile Include="..\..\src\Basalt.Kernel\Platform\AcpiFadtS5.cs" Link="Kernel\AcpiFadtS5.cs" />
+    <Compile Include="..\..\src\Basalt.Kernel\Audit\FlightRecorder.cs" Link="Kernel\FlightRecorder.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Arch\x86_64\AcpiMadt.cs" Link="Kernel\AcpiMadt.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Arch\x86_64\TrapFrame.cs" Link="Kernel\TrapFrame.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Sched\TicklessPolicy.cs" Link="Kernel\TicklessPolicy.cs" />

@@ -46,6 +46,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 SerialCom1.WriteLine("[FAIL] ACPI XSDT/MADT parsing failed");
                 return false;
             }
+            AcpiFadtS5.ParseFromRsdp(CpuIdFloor.RsdpPhysicalAddress);
 
             LocalApic.InitializeBsp(AcpiMadt.LocalApicPhysAddr, AcpiMadt.PmTimerPort, AcpiMadt.PmTimerIs32Bit);
             uint bspApicId = LocalApic.ReadId();

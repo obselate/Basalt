@@ -119,6 +119,12 @@ public shared class SipServiceProtocol {
     /// Control request flag authorizing non-destructive raw disk inspection and ESP/BasaltFS provisioning on an accepted block session.
     public const CtrlFlagAdminProvision uint32 = 1U
 
+    /// Control request flag enforcing read-only physical disk lockout during hardware compatibility mode.
+    public const CtrlFlagReadOnlyCompat uint32 = 2U
+
+    /// BootFlags bit 5 indicating read-only hardware compatibility mode (profile=hwcheck).
+    public const BootFlagHardwareCompat uint8 = 0x20U
+
     /// Supervisor control opcode forwarding a linearly transferred client session endpoint and ring VMO to a service.
     public const CtrlOpAcceptClient uint32 = 10U
 

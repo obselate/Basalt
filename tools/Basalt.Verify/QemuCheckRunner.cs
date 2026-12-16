@@ -1228,6 +1228,8 @@ namespace Basalt.Verify
                 "/users/default/work/usbnet_pkg.json");
             RunBaseBpkgPersistenceCheck(repoRoot);
             RunBaseUsbInstallerAndSecureBootCheck(repoRoot);
+            RunBaseHwCheckReadOnlyCheck(repoRoot);
+            RunBaseAcpiS5PowerOffCheck(repoRoot);
         }
 
         /// <summary>Verifies real OVMF SMM UEFI Secure Boot enrollment, 1-byte tamper blocking, non-destructive USB-to-NVMe dual-boot install preserving Windows partitions and bootmgfw.efi, signed cold NVMe boot with Boot005A NVRAM registration, and automatic A/B Slot B fallback.</summary>
@@ -1669,6 +1671,260 @@ namespace Basalt.Verify
                 psi.ArgumentList.Add(a);
             }
             return psi;
+        }
+
+        /// <summary>Boots Shippable Base OS in read-only Hardware Compatibility Check mode (profile=hwcheck auto_halt=1) against a SHA-256 canary NVMe disk and verifies zero bytes are modified on both NVMe and ESP.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        private static void RunBaseHwCheckReadOnlyCheck(string repoRoot)
+        {
+            string baseEsp = Path.Combine(repoRoot, "artifacts", "basalt-base-esp.img");
+            string hwEsp = Path.Combine(repoRoot, "artifacts", "basalt-hwcheck-esp.img");
+            string nvmeImg = Path.Combine(repoRoot, "artifacts", "basalt-hwcheck-nvme.img");
+            string ovmfCode = "/usr/share/edk2/x64/OVMF_CODE.4m.fd";
+            string ovmfVarsSrc = "/usr/share/edk2/x64/OVMF_VARS.4m.fd";
+            string ovmfVarsDst = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.hwcheck.fd");
+            string serialLog = Path.Combine(repoRoot, "artifacts", "serial-base-hwcheck.log");
+
+            File.Copy(ovmfVarsSrc, ovmfVarsDst, overwrite: true);
+            DualBootInstallerDiskHelper.BuildCustomBootCfgEsp(
+                baseEsp,
+                hwEsp,
+                "root=SUPERVISOR profile=hwcheck auto_halt=1\n",
+                out byte[] espShaBefore);
+            DualBootInstallerDiskHelper.BuildCanaryRawDisk(nvmeImg, 64, out byte[] nvmeShaBefore);
+            if (File.Exists(serialLog))
+            {
+                File.Delete(serialLog);
+            }
+
+            bool useKvm = ProcessRunner.CanAccessKvm();
+            var psi = new ProcessStartInfo("qemu-system-x86_64")
+            {
+                WorkingDirectory = repoRoot,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            string[] args =
+            [
+                "-nodefaults",
+                "-display", "none",
+                "-vga", "std",
+                "-monitor", "none",
+                "-no-reboot",
+                "-machine", "q35,kernel-irqchip=split,i8042=off",
+                "-smp", "4",
+                "-m", "512M",
+                "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
+                "-drive", $"if=pflash,format=raw,file={ovmfVarsDst}",
+                "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
+                "-device", "qemu-xhci,id=xhci,msix=on",
+                "-device", "usb-kbd,bus=xhci.0",
+                "-drive", $"if=none,id=esp,format=raw,file={hwEsp}",
+                "-device", "virtio-blk-pci,drive=esp,bootindex=1",
+                "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
+                "-device", "nvme,drive=nvmedisk,serial=hwcanary",
+                "-serial", $"file:{serialLog}",
+                "-boot", "strict=on",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-accel", useKvm ? "kvm" : "tcg",
+                "-cpu", useKvm ? "host,+x2apic,+tsc-deadline" : "max"
+            ];
+            foreach (string a in args)
+            {
+                psi.ArgumentList.Add(a);
+            }
+
+            Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) Shippable Base OS profile=hwcheck read-only canary check...");
+            using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start QEMU for profile=hwcheck");
+            proc.StandardInput.Close();
+            proc.BeginOutputReadLine();
+            proc.BeginErrorReadLine();
+            try
+            {
+                if (!proc.WaitForExit(30000))
+                {
+                    proc.Kill(entireProcessTree: true);
+                    throw new InvalidOperationException("Shippable Base OS profile=hwcheck timed out waiting for auto_halt");
+                }
+                proc.WaitForExit();
+                string log = File.Exists(serialLog) ? File.ReadAllText(serialLog) : string.Empty;
+                if (proc.ExitCode != 33)
+                {
+                    Console.Error.WriteLine(log);
+                    throw new InvalidOperationException($"Shippable Base OS profile=hwcheck expected exit 33, got {proc.ExitCode}");
+                }
+                List<TelemetryEvent> events = TelemetryParser.Parse(log);
+                AssertCommonEarlyBootEvents(events, "base-hwcheck");
+                TelemetryEvent hwEv = TelemetryParser.RequirePass(events, "boot", "hwcompat");
+                if (hwEv.GetUInt64("readonly") != 1 ||
+                    hwEv.GetUInt64("nvme") != 1 ||
+                    hwEv.GetUInt64("xhci") != 1 ||
+                    hwEv.GetUInt64("gop") != 1 ||
+                    hwEv.GetUInt64("iommu") != 1 ||
+                    hwEv.GetUInt64("images") != 7)
+                {
+                    Console.Error.WriteLine(log);
+                    throw new InvalidOperationException($"profile=hwcheck hwcompat fields mismatch (ro={hwEv.GetUInt64("readonly")} nvme={hwEv.GetUInt64("nvme")} xhci={hwEv.GetUInt64("xhci")} gop={hwEv.GetUInt64("gop")} iommu={hwEv.GetUInt64("iommu")} imgs={hwEv.GetUInt64("images")})");
+                }
+                TelemetryParser.RequirePass(events, "boot", "hwcompat_shutdown");
+                AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit_hwcompat_final"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+
+                byte[] nvmeShaAfter = DualBootInstallerDiskHelper.ComputeFileSha256(nvmeImg);
+                byte[] espShaAfter = DualBootInstallerDiskHelper.ComputeFileSha256(hwEsp);
+                if (!nvmeShaAfter.AsSpan().SequenceEqual(nvmeShaBefore))
+                {
+                    throw new InvalidOperationException("READ-ONLY VIOLATION: profile=hwcheck modified bytes on the attached 64 MiB canary NVMe disk");
+                }
+                if (!espShaAfter.AsSpan().SequenceEqual(espShaBefore))
+                {
+                    throw new InvalidOperationException("READ-ONLY VIOLATION: profile=hwcheck modified bytes on the boot ESP image");
+                }
+                Console.WriteLine("[VERIFY] QEMU Shippable Base OS profile=hwcheck read-only ok (readonly=1, nvme=1, gop=1, 0 bytes modified on NVMe and ESP, delta=0)");
+            }
+            finally
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+            }
+        }
+
+        /// <summary>Boots Shippable Base OS WITHOUT isa-debug-exit, runs system compat, system log, and system halt over QMP, and verifies hardware ACPI S5 soft-off exits QEMU with code 0 and persists BFLT0001 to /system/lastboot.log.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        private static void RunBaseAcpiS5PowerOffCheck(string repoRoot)
+        {
+            string baseEsp = Path.Combine(repoRoot, "artifacts", "basalt-base-esp.img");
+            string nvmeImg = Path.Combine(repoRoot, "artifacts", "basalt-s5-nvme.img");
+            string ovmfCode = "/usr/share/edk2/x64/OVMF_CODE.4m.fd";
+            string ovmfVarsSrc = "/usr/share/edk2/x64/OVMF_VARS.4m.fd";
+            string ovmfVarsDst = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.acpi-s5.fd");
+            string serialLog = Path.Combine(repoRoot, "artifacts", "serial-base-acpi-s5.log");
+            string qmpSock = Path.Combine(repoRoot, "artifacts", "qmp-base-acpi-s5.sock");
+
+            File.Copy(ovmfVarsSrc, ovmfVarsDst, overwrite: true);
+            using (FileStream fs = File.Create(nvmeImg))
+            {
+                fs.SetLength(64L * 1024L * 1024L);
+            }
+            foreach (string p in new[] { serialLog, qmpSock })
+            {
+                if (File.Exists(p))
+                {
+                    File.Delete(p);
+                }
+            }
+
+            bool useKvm = ProcessRunner.CanAccessKvm();
+            var psi = new ProcessStartInfo("qemu-system-x86_64")
+            {
+                WorkingDirectory = repoRoot,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            string[] args =
+            [
+                "-nodefaults",
+                "-display", "none",
+                "-vga", "std",
+                "-monitor", "none",
+                "-no-reboot",
+                "-machine", "q35,kernel-irqchip=split,i8042=off",
+                "-smp", "4",
+                "-m", "512M",
+                "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
+                "-drive", $"if=pflash,format=raw,file={ovmfVarsDst}",
+                "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
+                "-device", "qemu-xhci,id=xhci,msix=on",
+                "-device", "usb-kbd,bus=xhci.0",
+                "-drive", $"if=none,id=esp,format=raw,readonly=on,file={baseEsp}",
+                "-device", "virtio-blk-pci,drive=esp,bootindex=1",
+                "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
+                "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                "-qmp", $"unix:{qmpSock},server=on,wait=off",
+                "-serial", $"file:{serialLog}",
+                "-boot", "strict=on",
+                "-accel", useKvm ? "kvm" : "tcg",
+                "-cpu", useKvm ? "host,+x2apic,+tsc-deadline" : "max"
+            ];
+            foreach (string a in args)
+            {
+                psi.ArgumentList.Add(a);
+            }
+
+            Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) Shippable Base OS hardware ACPI S5 soft-off (no isa-debug-exit)...");
+            using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start QEMU for ACPI S5 soft-off check");
+            proc.StandardInput.Close();
+            proc.BeginOutputReadLine();
+            proc.BeginErrorReadLine();
+            try
+            {
+                WaitForSerialMarker(proc, serialLog, "[PASS] BOOT_READY", 25000);
+                SendQmpCommandLines(
+                    qmpSock,
+                    [
+                        "system compat",
+                        "system log",
+                        "file info /system/lastboot.log",
+                        "volume sync",
+                        "system halt"
+                    ],
+                    interCommandDelayMs: 600);
+                if (!proc.WaitForExit(20000))
+                {
+                    proc.Kill(entireProcessTree: true);
+                    throw new InvalidOperationException("Shippable Base OS did not power off via hardware ACPI S5 after `system halt` (no isa-debug-exit)");
+                }
+                proc.WaitForExit();
+                string log = File.Exists(serialLog) ? File.ReadAllText(serialLog) : string.Empty;
+                if (proc.ExitCode != 0)
+                {
+                    Console.Error.WriteLine(log);
+                    throw new InvalidOperationException($"Hardware ACPI S5 soft-off expected QEMU exit code 0, got {proc.ExitCode}");
+                }
+                List<TelemetryEvent> events = TelemetryParser.Parse(log);
+                AssertCommonEarlyBootEvents(events, "base-acpi-s5");
+                if (TelemetryParser.RequirePass(events, "boot", "root_handoff").GetUInt64("images_verified") != 7)
+                {
+                    throw new InvalidOperationException("ACPI S5 check expected images_verified=7");
+                }
+                AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+
+                byte[] diskPrefix = new byte[16 * 1024 * 1024];
+                using (var dfs = File.OpenRead(nvmeImg))
+                {
+                    int read = 0;
+                    while (read < diskPrefix.Length)
+                    {
+                        int n = dfs.Read(diskPrefix, read, diskPrefix.Length - read);
+                        if (n <= 0)
+                        {
+                            break;
+                        }
+                        read += n;
+                    }
+                }
+                if (diskPrefix.AsSpan().IndexOf("BFLT0001"u8) < 0)
+                {
+                    throw new InvalidOperationException("NVMe disk missing persisted BFLT0001 flight recorder written to /system/lastboot.log");
+                }
+                Console.WriteLine("[VERIFY] QEMU Shippable Base OS hardware ACPI S5 soft-off ok (no isa-debug-exit, exit=0, BFLT0001 persisted, delta=0)");
+            }
+            finally
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+                if (File.Exists(qmpSock))
+                {
+                    File.Delete(qmpSock);
+                }
+            }
         }
 
         /// <summary>Boots immutable artifacts/basalt-base-esp.img twice against one NVMe disk where Boot 1 installs signed acme.kvstore over TLS 1.3 HTTPS and launches SVC.KV and Boot 2 cold-reboots without ESP changes to verify SVC.KV auto-start, service restart, and clean pkg remove.</summary>

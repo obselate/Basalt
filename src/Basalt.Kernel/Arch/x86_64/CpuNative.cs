@@ -19,6 +19,20 @@ namespace Basalt.Kernel.Arch
         [DllImport("boot_trap", EntryPoint = "AsmInByte")]
         internal static extern byte InByte(ushort port);
 
+        /// <summary>Writes a 16-bit unsigned integer to an x86 I/O port such as ACPI PM1a_CNT_BLK.</summary>
+        /// <param name="port">16-bit I/O port address.</param>
+        /// <param name="value">16-bit value to emit.</param>
+        [SuppressGCTransition]
+        [DllImport("boot_trap", EntryPoint = "AsmOutWord")]
+        internal static extern void OutWord(ushort port, ushort value);
+
+        /// <summary>Reads a 16-bit unsigned integer from an x86 I/O port.</summary>
+        /// <param name="port">16-bit I/O port address.</param>
+        /// <returns>The 16-bit value read from <paramref name="port"/>.</returns>
+        [SuppressGCTransition]
+        [DllImport("boot_trap", EntryPoint = "AsmInWord")]
+        internal static extern ushort InWord(ushort port);
+
         /// <summary>Reads a 32-bit unsigned integer from an x86 I/O port such as the ACPI FADT PM timer.</summary>
         /// <param name="port">16-bit I/O port address.</param>
         /// <returns>The 32-bit value read from <paramref name="port"/>.</returns>

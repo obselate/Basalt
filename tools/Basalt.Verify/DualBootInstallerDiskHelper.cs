@@ -365,6 +365,77 @@ namespace Basalt.Verify
             fs.Flush(flushToDisk: false);
         }
 
+        /// <summary>Copies <paramref name="baseEspPath"/>, overwrites \EFI\BASALT\BOOT.CFG with <paramref name="bootCfgText"/>, and computes the resulting ESP SHA-256 digest.</summary>
+        /// <param name="baseEspPath">Source Base OS ESP disk image path.</param>
+        /// <param name="dstEspPath">Destination ESP disk image path.</param>
+        /// <param name="bootCfgText">ASCII boot configuration text (at most 512 bytes).</param>
+        /// <param name="espSha256">Receives the full-file SHA-256 digest of the generated ESP disk image.</param>
+        internal static void BuildCustomBootCfgEsp(string baseEspPath, string dstEspPath, string bootCfgText, out byte[] espSha256)
+        {
+            byte[] cfgBytes = Encoding.ASCII.GetBytes(bootCfgText);
+            if (cfgBytes.Length == 0 || cfgBytes.Length > 512)
+            {
+                throw new InvalidOperationException("Custom BOOT.CFG text must be 1..512 ASCII bytes");
+            }
+            File.Copy(baseEspPath, dstEspPath, overwrite: true);
+            using (var fs = new FileStream(dstEspPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Fat32Context fat = OpenFat32Partition(fs, 2048UL);
+                if (!TryFindPath(fs, fat, "EFI/BASALT/BOOT.CFG", out uint firstCl, out _, out long entryBytePos, out _) || firstCl < 2u)
+                {
+                    throw new InvalidOperationException("Failed to locate EFI/BASALT/BOOT.CFG inside Base OS ESP");
+                }
+                byte[] padded = new byte[512];
+                Buffer.BlockCopy(cfgBytes, 0, padded, 0, cfgBytes.Length);
+                long dataPos = (long)((fat.PartStartLba + fat.DataStartSec + ((ulong)(firstCl - 2u) * fat.SecPerClus)) * 512UL);
+                WriteAt(fs, dataPos, padded);
+                byte[] szBuf = new byte[4];
+                BinaryPrimitives.WriteUInt32LittleEndian(szBuf, (uint)cfgBytes.Length);
+                WriteAt(fs, entryBytePos + 28L, szBuf);
+                fs.Flush(flushToDisk: false);
+            }
+            espSha256 = ComputeFileSha256(dstEspPath);
+        }
+
+        /// <summary>Creates a deterministic PRNG-filled raw canary disk image of <paramref name="sizeMiB"/> MiB and returns its SHA-256 digest.</summary>
+        /// <param name="diskPath">Destination raw disk path.</param>
+        /// <param name="sizeMiB">Disk size in MiB.</param>
+        /// <param name="diskSha256">Receives the full-file SHA-256 digest of the canary disk.</param>
+        internal static void BuildCanaryRawDisk(string diskPath, int sizeMiB, out byte[] diskSha256)
+        {
+            if (File.Exists(diskPath))
+            {
+                File.Delete(diskPath);
+            }
+            byte[] chunk = new byte[1024 * 1024];
+            ulong rng = 0x48574348_45434B31UL;
+            using (var fs = new FileStream(diskPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                for (int m = 0; m < sizeMiB; m++)
+                {
+                    for (int i = 0; i < chunk.Length; i += 8)
+                    {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 7;
+                        rng ^= rng << 17;
+                        BinaryPrimitives.WriteUInt64LittleEndian(chunk.AsSpan(i, 8), rng);
+                    }
+                    fs.Write(chunk, 0, chunk.Length);
+                }
+                fs.Flush(flushToDisk: false);
+            }
+            diskSha256 = ComputeFileSha256(diskPath);
+        }
+
+        /// <summary>Computes the streaming SHA-256 digest of a file on disk.</summary>
+        /// <param name="filePath">Path to file.</param>
+        /// <returns>32-byte SHA-256 digest.</returns>
+        internal static byte[] ComputeFileSha256(string filePath)
+        {
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            return SHA256.HashData(fs);
+        }
+
         /// <summary>Holds parsed BPB geometry for reading or mutating a FAT32 partition inside a raw disk image.</summary>
         private readonly struct Fat32Context
         {

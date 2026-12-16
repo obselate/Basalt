@@ -1,3 +1,4 @@
+using Basalt.Kernel.Audit;
 using Basalt.Kernel.Uefi;
 
 namespace Basalt.Kernel.Platform
@@ -241,7 +242,7 @@ namespace Basalt.Kernel.Platform
             return x;
         }
 
-        /// <summary>Renders a high-contrast boot failure diagnostic strip near the top of the GOP framebuffer.</summary>
+        /// <summary>Renders a high-contrast boot failure diagnostic card with an embedded Version-4 QR code near the top of the GOP framebuffer.</summary>
         /// <param name="stageLabel">Short uppercase stage failure label.</param>
         /// <param name="statusWord">Primary status or diagnostic code.</param>
         /// <param name="detailWord">Secondary subsystem diagnostic code.</param>
@@ -249,6 +250,11 @@ namespace Basalt.Kernel.Platform
         {
             if (FrameBufferBase == 0 || Width < 320u || Height < 120u || Stride < Width)
             {
+                return;
+            }
+            if (Height >= 220u)
+            {
+                DiagnosticQrCard.RenderFatalCard(stageLabel, statusWord, detailWord);
                 return;
             }
             uint scale = Width >= 1920u ? 2u : 1u;

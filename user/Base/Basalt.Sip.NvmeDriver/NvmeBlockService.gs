@@ -54,6 +54,7 @@ public shared class NvmeBlockService {
         var adminIrq uint64 = 0UL
         var ioIrq uint64 = 0UL
         let sharedIrq = msixVectors < 2UL
+        let readOnlyCompat = SipAbi.ReadU64(ctrlRingVaddr + 0x20UL) == 2UL
 
         var initOk bool = SipAbi.MmioMapBar(devCap, 0UL, NvmeDriverProgram.Bar0Base, out barVirt) == 0L
         if initOk {
@@ -368,7 +369,7 @@ public shared class NvmeBlockService {
         var partitionBaseLba uint64 = 0UL
         var visibleBlocks uint64 = nsBlocks
         let provGuard = DiskProvisionGuard()
-        let allowHwWrite = InspectNamespaceWriteSafety(
+        let inspectedSafe = InspectNamespaceWriteSafety(
             barVirt,
             dstrdBytes,
             ioIrq,
@@ -383,6 +384,7 @@ public shared class NvmeBlockService {
             out partitionBaseLba,
             out visibleBlocks
         )
+        let allowHwWrite = inspectedSafe && !readOnlyCompat
         var ramOverlayVmo uint64 = 0UL
         var ramOverlayBlocks uint64 = 0UL
         if !allowHwWrite {
@@ -636,6 +638,7 @@ public shared class NvmeBlockService {
                                     hasVwc,
                                     s,
                                     clientIsAdmin[s] != 0U,
+                                    readOnlyCompat,
                                     clientEp[s],
                                     opCode,
                                     arg0,
@@ -819,6 +822,7 @@ public shared class NvmeBlockService {
     /// @param hasVwc True when NVMe Identify Controller advertises a volatile write cache.
     /// @param sessionSlot Zero-based client session slot (0..14).
     /// @param isAdmin True when Supervisor authorized admin disk provisioning RPCs for this session.
+    /// @param readOnlyCompat True when profile=hwcheck read-only lockout forbids all physical disk writes.
     /// @param ep Client session channel endpoint handle.
     /// @param opCode Block-I/O operation code.
     /// @param arg0 First request argument word.
@@ -852,6 +856,7 @@ public shared class NvmeBlockService {
         hasVwc bool,
         sessionSlot int32,
         isAdmin bool,
+        readOnlyCompat bool,
         ep uint64,
         opCode uint32,
         arg0 uint64,
@@ -896,7 +901,7 @@ public shared class NvmeBlockService {
         }
 
         if opCode == SipServiceProtocol.BlkOpRebindBasaltPartition {
-            if !isAdmin {
+            if !isAdmin || readOnlyCompat {
                 return SipServiceProtocol.RpcErrDenied
             }
             var newBase uint64 = 0UL
@@ -1003,6 +1008,9 @@ public shared class NvmeBlockService {
             if (isRawRead || isRawWrite) && !isAdmin {
                 return SipServiceProtocol.RpcErrDenied
             }
+            if readOnlyCompat && (opCode == SipServiceProtocol.BlkOpWriteBlocks || isRawWrite) {
+                return SipServiceProtocol.RpcErrDenied
+            }
             let maxSectorsPerRpc = MaxPagesPerBuffer * 8UL
             let limitBlocks = if isRawRead || isRawWrite {
                 nsBlocks
@@ -1097,7 +1105,7 @@ public shared class NvmeBlockService {
         }
 
         if opCode == SipServiceProtocol.BlkOpFlush || opCode == SipServiceProtocol.BlkOpFlushDiskRaw {
-            if opCode == SipServiceProtocol.BlkOpFlushDiskRaw && !isAdmin {
+            if readOnlyCompat || (opCode == SipServiceProtocol.BlkOpFlushDiskRaw && !isAdmin) {
                 return SipServiceProtocol.RpcErrDenied
             }
             if hasVwc {

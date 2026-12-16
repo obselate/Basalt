@@ -58,6 +58,7 @@ public shared class AhciDriverProgram {
 
         let abarIndex = SipAbi.ReadU64(CtrlRingBase + 0x08UL)
         let rawTscHz = SipAbi.ReadU64(CtrlRingBase + 0x18UL)
+        let readOnlyCompat = SipAbi.ReadU64(CtrlRingBase + 0x20UL) == 2UL
         let tscHz = if rawTscHz >= 1000000UL {
             rawTscHz
         } else {
@@ -131,6 +132,11 @@ public shared class AhciDriverProgram {
             let _ = SipAbi.VmoUnmap(0UL, ctrlRingVmo, CtrlRingBase, 0UL, 4096UL)
             let _ = SipAbi.CapRevoke(ctrlRingVmo, 1UL)
             return
+        }
+
+        if readOnlyCompat {
+            partBaseLba = 0UL
+            visibleBlocks = 0UL
         }
 
         SipServiceProtocol.InitSessionRing(CtrlRingBase, 1U)
@@ -259,6 +265,7 @@ public shared class AhciDriverProgram {
                                 hasWriteCache,
                                 s,
                                 clientIsAdmin[s] != 0U,
+                                readOnlyCompat,
                                 clientEp[s],
                                 opCode,
                                 arg0,
@@ -418,6 +425,7 @@ public shared class AhciDriverProgram {
     /// @param hasWriteCache True when the SATA drive advertises an enabled volatile write cache.
     /// @param sessionSlot Zero-based client session slot (0..14).
     /// @param isAdmin True when Supervisor authorized admin disk provisioning RPCs for this session.
+    /// @param readOnlyCompat True when profile=hwcheck read-only lockout forbids all physical disk writes.
     /// @param ep Client session channel endpoint handle.
     /// @param opCode Block-I/O operation code.
     /// @param arg0 First request argument word.
@@ -447,6 +455,7 @@ public shared class AhciDriverProgram {
         hasWriteCache bool,
         sessionSlot int32,
         isAdmin bool,
+        readOnlyCompat bool,
         ep uint64,
         opCode uint32,
         arg0 uint64,
@@ -486,7 +495,7 @@ public shared class AhciDriverProgram {
         }
 
         if opCode == SipServiceProtocol.BlkOpRebindBasaltPartition {
-            if !isAdmin {
+            if !isAdmin || readOnlyCompat {
                 return SipServiceProtocol.RpcErrDenied
             }
             var newBase uint64 = 0UL
@@ -590,6 +599,9 @@ public shared class AhciDriverProgram {
             if (isRawRead || isRawWrite) && !isAdmin {
                 return SipServiceProtocol.RpcErrDenied
             }
+            if readOnlyCompat && (opCode == SipServiceProtocol.BlkOpWriteBlocks || isRawWrite) {
+                return SipServiceProtocol.RpcErrDenied
+            }
             let maxSectorsPerRpc = MaxPagesPerBuffer * 8UL
             let limitBlocks = if isRawRead || isRawWrite {
                 totalSectors
@@ -654,7 +666,7 @@ public shared class AhciDriverProgram {
         }
 
         if opCode == SipServiceProtocol.BlkOpFlush || opCode == SipServiceProtocol.BlkOpFlushDiskRaw {
-            if opCode == SipServiceProtocol.BlkOpFlushDiskRaw && !isAdmin {
+            if readOnlyCompat || (opCode == SipServiceProtocol.BlkOpFlushDiskRaw && !isAdmin) {
                 return SipServiceProtocol.RpcErrDenied
             }
             if !hasWriteCache {

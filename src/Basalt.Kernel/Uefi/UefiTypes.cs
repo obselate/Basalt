@@ -396,5 +396,15 @@ namespace Basalt.Kernel.Uefi
             D0 = 0x8E, D1 = 0x39, D2 = 0x00, D3 = 0xA0,
             D4 = 0xC9, D5 = 0x69, D6 = 0x72, D7 = 0x3B
         };
+
+        /// <summary>Gets the Basalt OS UEFI vendor variable namespace GUID (BA5A1701-F116-4F53-8000-424153414C54).</summary>
+        internal static EfiGuid BasaltVendor => new EfiGuid
+        {
+            Data1 = 0xBA5A1701,
+            Data2 = 0xF116,
+            Data3 = 0x4F53,
+            D0 = 0x80, D1 = 0x00, D2 = 0x42, D3 = 0x41,
+            D4 = 0x53, D5 = 0x41, D6 = 0x4C, D7 = 0x54
+        };
     }
 }

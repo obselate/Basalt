@@ -1015,6 +1015,255 @@ public class CommandExecutor {
             return
         }
 
+        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "compat") || TextBuf.EqualsIgnoreCase(line, vOff, vLen, "log") {
+            let wantLog = TextBuf.EqualsIgnoreCase(line, vOff, vLen, "log")
+            var outVmo uint64 = 0UL
+            var outGrant uint64 = 0UL
+            let rwRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+            if SipAbi.VmoCreate(4096UL, out outVmo) != 0L || SipAbi.VmoGrant(outVmo, rwRights, out outGrant) != 0L ||
+                !SipServiceProtocol
+                .SendHandleBlocking(Ctx.DirEp, outGrant) {
+                if outVmo != 0UL {
+                    let _ = SipAbi.CapRevoke(outVmo, 1UL)
+                }
+                result.SetError("Failed to allocate flight recorder query buffer")
+                return
+            }
+            var r0 uint64 = 0UL
+            var r1 uint64 = 0UL
+            var r2 uint64 = 0UL
+            var r3 uint64 = 0UL
+            let stRpc = SipServiceProtocol.CallSessionBlocking(
+                Ctx.DirEp,
+                Ctx.DirRingVaddr,
+                SipServiceProtocol.DirOpSystemControl,
+                0U,
+                Ctx.AllocReqId(),
+                5UL,
+                1UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            )
+            var mapped uint64 = 0UL
+            if stRpc != SipServiceProtocol.RpcOk || r0 < 4096UL || SipAbi.VmoMap(
+                0UL,
+                outVmo,
+                ScratchBase,
+                0UL,
+                4096UL,
+                SipAbi.ProtReadWrite,
+                out mapped
+            ) != 0L {
+                let _ = SipAbi.CapRevoke(outVmo, 1UL)
+                result.SetError("Ring-0 flight recorder query failed")
+                return
+            }
+
+            let magic = SipAbi.ReadU64(ScratchBase + 0x00UL)
+            let archMachine = uint64(SipAbi.ReadU16(ScratchBase + 0x08UL))
+            let bootSlot = uint64(SipAbi.ReadU8(ScratchBase + 0x0AUL))
+            let onlineCpus = uint64(SipAbi.ReadU32(ScratchBase + 0x0CUL))
+            let cycleHz = SipAbi.ReadU64(ScratchBase + 0x10UL)
+            let iommuBackend = uint64(SipAbi.ReadU8(ScratchBase + 0x18UL))
+            let pcieDevs = uint64(SipAbi.ReadU16(ScratchBase + 0x1AUL))
+            let writeSeq = uint64(SipAbi.ReadU32(ScratchBase + 0x30UL))
+            let payloadCrc = uint64(SipAbi.ReadU32(ScratchBase + 0x34UL))
+
+            var qrLen int32 = 0
+            let qrBuf = [96]uint8{}
+            while qrLen < 80 {
+                let ch = SipAbi.ReadU8(ScratchBase + 2112UL + uint64(qrLen))
+                if ch == 0U || ch == 13U || ch == 10U {
+                    break
+                }
+                qrBuf[qrLen] = ch
+                qrLen = qrLen + 1
+            }
+
+            if !wantLog {
+                let _ = SipAbi.VmoUnmap(0UL, outVmo, ScratchBase, 0UL, 4096UL)
+                let _ = SipAbi.CapRevoke(outVmo, 1UL)
+                if magic != 0x31303030544C4642UL {
+                    result.SetError("Invalid BFLT0001 flight recorder signature")
+                    return
+                }
+                result.Reset(ConsoleTable.KindKeyValue)
+                let _ = result.AddColumn("property", false)
+                let _ = result.AddColumn("value", false)
+                AddKvLiteral(
+                    result,
+                    "arch",
+                    if archMachine == 0xAA64UL {
+                        "arm64"
+                    } else {
+                        "x86_64"
+                    }
+                )
+                AddKvU64(result, "cpus", onlineCpus)
+                AddKvU64(result, "cycle_mhz", cycleHz / 1000000UL)
+                AddKvLiteral(
+                    result,
+                    "iommu",
+                    if iommuBackend == 1UL {
+                        "intel-vtd"
+                    } else if iommuBackend == 2UL {
+                        "amd-vi"
+                    } else if iommuBackend == 3UL {
+                        "arm-smmuv3"
+                    } else {
+                        "none"
+                    }
+                )
+                AddKvU64(result, "pcie_devices", pcieDevs)
+                AddKvLiteral(
+                    result,
+                    "secure_boot",
+                    if (r1 & 32UL) != 0UL {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                )
+                AddKvLiteral(
+                    result,
+                    "boot_slot",
+                    if bootSlot != 0UL {
+                        "B"
+                    } else {
+                        "A"
+                    }
+                )
+                AddKvLiteral(
+                    result,
+                    "nvme",
+                    if (r1 & 1UL) != 0UL {
+                        "online"
+                    } else {
+                        "absent"
+                    }
+                )
+                AddKvLiteral(
+                    result,
+                    "sata_ahci",
+                    if (r1 & 2UL) != 0UL {
+                        "online"
+                    } else {
+                        "absent"
+                    }
+                )
+                AddKvLiteral(
+                    result,
+                    "usb_xhci",
+                    if (r1 & 4UL) != 0UL {
+                        "online"
+                    } else {
+                        "absent"
+                    }
+                )
+                AddKvLiteral(
+                    result,
+                    "network",
+                    if (r1 & 8UL) != 0UL {
+                        "online"
+                    } else {
+                        "absent"
+                    }
+                )
+                AddKvLiteral(
+                    result,
+                    "gop_display",
+                    if (r1 & 16UL) != 0UL {
+                        "active"
+                    } else {
+                        "headless"
+                    }
+                )
+                AddKvLiteral(
+                    result,
+                    "readonly_mode",
+                    if (r1 & 64UL) != 0UL {
+                        "true"
+                    } else {
+                        "false"
+                    }
+                )
+                let qrRow = result.AddRow()
+                if qrRow >= 0 {
+                    result.SetCellLiteral(qrRow, 0, "qr_token", 0UL)
+                    result.SetCellSlice(qrRow, 1, qrBuf, 0, qrLen, 0UL)
+                }
+                return
+            }
+
+            result.Reset(ConsoleTable.KindTable)
+            let _ = result.AddColumn("seq", true)
+            let _ = result.AddColumn("stage", false)
+            let _ = result.AddColumn("gate", false)
+            let _ = result.AddColumn("val0", true)
+            let _ = result.AddColumn("val1", true)
+            let count = if writeSeq < 16UL {
+                writeSeq
+            } else {
+                16UL
+            }
+            let startSeq = writeSeq - count
+            var idx uint64 = 0UL
+            let tagBuf = [8]uint8{}
+            while idx < count {
+                let sNum = startSeq + idx
+                let slot = sNum & 63UL
+                let entAddr = ScratchBase + 64UL + (slot * 32UL)
+                let stTag = SipAbi.ReadU32(entAddr + 8UL)
+                let gtTag = SipAbi.ReadU32(entAddr + 12UL)
+                let v0 = SipAbi.ReadU64(entAddr + 16UL)
+                let v1 = SipAbi.ReadU64(entAddr + 24UL)
+                let row = result.AddRow()
+                if row >= 0 {
+                    result.SetCellU64(row, 0, sNum)
+                    tagBuf[0] = uint8(stTag & 0xFFU)
+                    tagBuf[1] = uint8((stTag >> 8) & 0xFFU)
+                    tagBuf[2] = uint8((stTag >> 16) & 0xFFU)
+                    tagBuf[3] = uint8((stTag >> 24) & 0xFFU)
+                    result.SetCellSlice(row, 1, tagBuf, 0, 4, uint64(stTag))
+                    tagBuf[4] = uint8(gtTag & 0xFFU)
+                    tagBuf[5] = uint8((gtTag >> 8) & 0xFFU)
+                    tagBuf[6] = uint8((gtTag >> 16) & 0xFFU)
+                    tagBuf[7] = uint8((gtTag >> 24) & 0xFFU)
+                    result.SetCellSlice(row, 2, tagBuf, 4, 4, uint64(gtTag))
+                    result.SetCellU64(row, 3, v0)
+                    result.SetCellU64(row, 4, v1)
+                }
+                idx = idx + 1UL
+            }
+            let sumRow = result.AddRow()
+            if sumRow >= 0 {
+                result.SetCellU64(sumRow, 0, writeSeq)
+                result.SetCellLiteral(sumRow, 1, "BFLT", 0UL)
+                result.SetCellSlice(sumRow, 2, qrBuf, 0, qrLen, 0UL)
+                result.SetCellU64(sumRow, 3, payloadCrc)
+                result.SetCellU64(sumRow, 4, magic)
+            }
+            let _ = SipAbi.VmoUnmap(0UL, outVmo, ScratchBase, 0UL, 4096UL)
+            if (r1 & 64UL) == 0UL && Ctx.FsEp != 0UL {
+                var sysInode uint32 = 0U
+                var sysKind uint32 = 0U
+                var sysLen uint64 = 0UL
+                if LookupChildEntry(1U, 0x00006D6574737973UL, 0UL, out sysInode, out sysKind, out sysLen) &&
+                    sysInode != 0U {
+                    let logName = [12]uint8{108U, 97U, 115U, 116U, 98U, 111U, 111U, 116U, 46U, 108U, 111U, 103U}
+                    let _ = WriteExistingVmoUtf8(sysInode, logName, 0, 12, outVmo, 4096UL)
+                }
+            }
+            let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            return
+        }
+
         if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "reboot") || TextBuf.EqualsIgnoreCase(line, vOff, vLen, "halt") {
             let cmd = if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "reboot") {
                 2UL

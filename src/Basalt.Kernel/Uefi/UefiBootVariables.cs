@@ -1,12 +1,16 @@
 using Basalt.Kernel.Arch;
+using Basalt.Kernel.Audit;
 
 namespace Basalt.Kernel.Uefi
 {
-    /// <summary>Queries UEFI Secure Boot NVRAM state and applies pending installer Boot#### registration requests strictly before ExitBootServices.</summary>
+    /// <summary>Queries UEFI Secure Boot NVRAM state, applies pending installer Boot#### requests, and flushes prior flight-recorder logs strictly before ExitBootServices.</summary>
     internal static unsafe class UefiBootVariables
     {
         /// <summary>UEFI file open mode permitting read and write access for request consumption.</summary>
         private const ulong EfiFileModeReadWrite = 0x0000000000000003UL;
+
+        /// <summary>UEFI file open mode creating or overwriting a file for flight-recorder log persistence.</summary>
+        private const ulong EfiFileModeReadWriteCreate = 0x8000000000000003UL;
 
         /// <summary>UEFI non-volatile boot-service and runtime variable attributes.</summary>
         private const uint EfiVarAttrNvBsRt = 0x00000007u;
@@ -23,10 +27,11 @@ namespace Basalt.Kernel.Uefi
         /// <summary>Non-zero when a pending installer NVRAM.REQ entry was committed to Boot#### and BootOrder.</summary>
         internal static byte NvramBootRegistered;
 
-        /// <summary>Reads UEFI SecureBoot and SetupMode state and consumes any pending \EFI\BASALT\NVRAM.REQ before ExitBootServices.</summary>
+        /// <summary>Reads UEFI SecureBoot and SetupMode state, flushes any prior BasaltFlightRec variable to \EFI\BASALT\LASTBOOT.LOG, and consumes \EFI\BASALT\NVRAM.REQ before ExitBootServices unless read-only mode is active.</summary>
         /// <param name="imageHandle">UEFI image handle passed to EfiMain.</param>
         /// <param name="systemTable">UEFI system table passed to EfiMain.</param>
-        internal static void ProcessPreExitBootServices(void* imageHandle, EfiSystemTable* systemTable)
+        /// <param name="readOnlyMode">True when profile=hwcheck read-only hardware compatibility mode forbids any ESP or NVRAM writes.</param>
+        internal static void ProcessPreExitBootServices(void* imageHandle, EfiSystemTable* systemTable, bool readOnlyMode)
         {
             SecureBootActive = 0;
             SetupModeActive = 0;
@@ -64,10 +69,113 @@ namespace Basalt.Kernel.Uefi
                 }
             }
 
-            if (imageHandle != null && systemTable->BootServices != null && rt->SetVariable != null)
+            if (!readOnlyMode && imageHandle != null && systemTable->BootServices != null && rt->SetVariable != null)
             {
+                TryFlushPriorFlightRecorderVariable(imageHandle, systemTable, rt);
                 TryApplyPendingNvramRequest(imageHandle, systemTable, rt);
             }
+        }
+
+        /// <summary>Writes the finalized 4 KiB BFLT0001 flight recorder directly to \EFI\BASALT\LASTBOOT.LOG on a pre-ExitBootServices failure unless read-only mode is active.</summary>
+        /// <param name="imageHandle">UEFI image handle passed to EfiMain.</param>
+        /// <param name="systemTable">UEFI system table passed to EfiMain.</param>
+        /// <param name="readOnlyMode">True to suppress ESP writes in read-only compatibility mode.</param>
+        /// <param name="stageLabel">Short uppercase failure stage label.</param>
+        /// <param name="statusWord">Primary diagnostic status word.</param>
+        internal static void WritePreExitBootFlightLog(
+            void* imageHandle,
+            EfiSystemTable* systemTable,
+            bool readOnlyMode,
+            string stageLabel,
+            ulong statusWord)
+        {
+            if (readOnlyMode || imageHandle == null || systemTable == null || systemTable->BootServices == null)
+            {
+                return;
+            }
+            byte* snapshot = FlightRecorder.FinalizeSnapshot(stageLabel, statusWord);
+            TryWriteEspFile(imageHandle, systemTable, "\\EFI\\BASALT\\LASTBOOT.LOG", snapshot, 4096);
+        }
+
+        /// <summary>Flushes a saved BasaltFlightRec UEFI NV variable into \EFI\BASALT\LASTBOOT.LOG and clears the variable.</summary>
+        /// <param name="imageHandle">UEFI image handle passed to EfiMain.</param>
+        /// <param name="systemTable">UEFI system table passed to EfiMain.</param>
+        /// <param name="rt">Active UEFI Runtime Services table.</param>
+        private static void TryFlushPriorFlightRecorderVariable(void* imageHandle, EfiSystemTable* systemTable, EfiRuntimeServices* rt)
+        {
+            EfiGuid vendorGuid = EfiGuids.BasaltVendor;
+            byte* buf = stackalloc byte[4096];
+            uint attr = 0;
+            nuint sz = 4096;
+            fixed (char* varName = "BasaltFlightRec")
+            {
+                if (rt->GetVariable(varName, &vendorGuid, &attr, &sz, buf) != 0 || sz == 0 || sz > 4096)
+                {
+                    return;
+                }
+                if (TryWriteEspFile(imageHandle, systemTable, "\\EFI\\BASALT\\LASTBOOT.LOG", buf, sz))
+                {
+                    rt->SetVariable(varName, &vendorGuid, 0u, 0, null);
+                }
+            }
+        }
+
+        /// <summary>Writes raw bytes to a file path on the boot ESP using UEFI SimpleFileSystemProtocol prior to ExitBootServices.</summary>
+        /// <param name="imageHandle">UEFI image handle passed to EfiMain.</param>
+        /// <param name="systemTable">UEFI system table passed to EfiMain.</param>
+        /// <param name="espPath">Backslash-delimited ESP file path.</param>
+        /// <param name="data">Pointer to bytes to write.</param>
+        /// <param name="byteLen">Exact byte length to write.</param>
+        /// <returns>True when the file was created and written cleanly.</returns>
+        private static bool TryWriteEspFile(void* imageHandle, EfiSystemTable* systemTable, string espPath, byte* data, nuint byteLen)
+        {
+            if (data == null || byteLen == 0)
+            {
+                return false;
+            }
+            EfiGuid loadedGuid = EfiGuids.LoadedImageProtocol;
+            void* loadedPtr = null;
+            if (systemTable->BootServices->HandleProtocol(imageHandle, &loadedGuid, &loadedPtr) != 0 || loadedPtr == null)
+            {
+                return false;
+            }
+            EfiLoadedImageProtocol* li = (EfiLoadedImageProtocol*)loadedPtr;
+            if (li->DeviceHandle == null)
+            {
+                return false;
+            }
+            EfiGuid sfsGuid = EfiGuids.SimpleFileSystemProtocol;
+            void* sfsPtr = null;
+            if (systemTable->BootServices->HandleProtocol(li->DeviceHandle, &sfsGuid, &sfsPtr) != 0 || sfsPtr == null)
+            {
+                return false;
+            }
+            EfiSimpleFileSystemProtocol* sfs = (EfiSimpleFileSystemProtocol*)sfsPtr;
+            EfiFileProtocol* rootDir = null;
+            if (sfs->OpenVolume(sfs, &rootDir) != 0 || rootDir == null)
+            {
+                return false;
+            }
+            EfiFileProtocol* outFile = null;
+            ulong openSt;
+            fixed (char* p = espPath)
+            {
+                openSt = rootDir->Open(rootDir, &outFile, p, EfiFileModeReadWriteCreate, 0);
+            }
+            if (openSt != 0 || outFile == null || outFile->Write == null)
+            {
+                if (outFile != null)
+                {
+                    outFile->Close(outFile);
+                }
+                rootDir->Close(rootDir);
+                return false;
+            }
+            nuint toWrite = byteLen;
+            ulong writeSt = outFile->Write(outFile, &toWrite, data);
+            outFile->Close(outFile);
+            rootDir->Close(rootDir);
+            return writeSt == 0 && toWrite == byteLen;
         }
 
         /// <summary>Reads and consumes \EFI\BASALT\NVRAM.REQ on the boot ESP to register Basalt OS in UEFI Boot#### and BootOrder.</summary>
