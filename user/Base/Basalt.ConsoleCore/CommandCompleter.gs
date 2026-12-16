@@ -151,6 +151,10 @@ public shared class CommandCompleter {
         if n > 0 {
             return n
         }
+        n = MatchLiteralPrefix("net", buf, off, len, dst, cap)
+        if n > 0 {
+            return n
+        }
         n = MatchLiteralPrefix("help", buf, off, len, dst, cap)
         if n > 0 {
             return n
@@ -351,6 +355,25 @@ public shared class CommandCompleter {
             }
             return MatchLiteralPrefix("run", buf, vOff, vLen, dst, cap)
         }
+        if TextBuf.EqualsIgnoreCase(buf, nOff, nLen, "net") {
+            var n = MatchLiteralPrefix("status", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
+            n = MatchLiteralPrefix("dhcp", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
+            n = MatchLiteralPrefix("dns", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
+            n = MatchLiteralPrefix("ping", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
+            return MatchLiteralPrefix("fetch", buf, vOff, vLen, dst, cap)
+        }
         if TextBuf.EqualsIgnoreCase(buf, nOff, nLen, "help") {
             return MatchPrimaryNoun(buf, vOff, vLen, dst, cap)
         }
@@ -441,8 +464,21 @@ public shared class CommandCompleter {
             }
             return MatchLiteralPrefix("/pkgs/", buf, pOff, pLen, dst, cap)
         }
+        if TextBuf.EqualsIgnoreCase(buf, nOff, nLen, "net") {
+            if TextBuf.EqualsIgnoreCase(buf, vOff, vLen, "fetch") {
+                let n = MatchLiteralPrefix("https://", buf, pOff, pLen, dst, cap)
+                if n > 0 {
+                    return n
+                }
+                return MatchLiteralPrefix("out:", buf, pOff, pLen, dst, cap)
+            }
+        }
         if TextBuf.EqualsIgnoreCase(buf, nOff, nLen, "service") {
-            var n = MatchLiteralPrefix("BLK.NVME", buf, pOff, pLen, dst, cap)
+            var n = MatchLiteralPrefix("NET.IP", buf, pOff, pLen, dst, cap)
+            if n > 0 {
+                return n
+            }
+            n = MatchLiteralPrefix("BLK.NVME", buf, pOff, pLen, dst, cap)
             if n > 0 {
                 return n
             }

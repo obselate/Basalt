@@ -223,8 +223,36 @@ public shared class InteractiveIoRunner {
             out r2,
             out r3
         ) != SipServiceProtocol.RpcOk ||
-            r0 != 0x10411AF4UL ||
+            r0 == 0UL ||
             r1 == 0UL {
+            CleanupAll(hidEp, hidRing, netEp, netRing, compEp, compRing, 0UL)
+            outNetIpv4Ok = 0xDEAD9002UL
+            return false
+        }
+
+        var ext0 uint64 = 0UL
+        var ext1 uint64 = 0UL
+        var ext2 uint64 = 0UL
+        var ext3 uint64 = 0UL
+        if SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetRingBase,
+            InputNetworkProtocol.NetOpQueryNic,
+            0U,
+            ctx.AllocReqId(),
+            1UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out ext0,
+            out ext1,
+            out ext2,
+            out ext3
+        ) != SipServiceProtocol.RpcOk ||
+            (ext0 & 0xFFFFFFFFUL) == 0UL ||
+            (ext0 & 0xFFFFFFFFUL) > 6UL {
             CleanupAll(hidEp, hidRing, netEp, netRing, compEp, compRing, 0UL)
             outNetIpv4Ok = 0xDEAD9002UL
             return false
@@ -461,6 +489,14 @@ public shared class InteractiveIoRunner {
 
         let ioDigest = r1 ^ keyAscii ^ (raisedZ << 48) ^ (icmpSeq << 40)
         CleanupAll(hidEp, hidRing, netEp, netRing, compEp, compRing, tcpVmo)
+
+        let netSecErr = NetworkSecurityRunner.RunAll(ctx)
+        if netSecErr != 0UL {
+            outUsbXhciOk = 1UL
+            outNetIpv4Ok = netSecErr
+            outIoDigest = ioDigest
+            return false
+        }
 
         outUsbXhciOk = 1UL
         outNetIpv4Ok = 1UL

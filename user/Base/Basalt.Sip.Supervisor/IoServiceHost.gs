@@ -2,7 +2,7 @@ package Basalt.Sip.Supervisor
 
 import Basalt.Sip.Common
 
-/// Supervises the Ring-3 USB xHCI HID input driver (XHCI.EXE) and VirtIO-Net IPv4/TCP service (NET.EXE), handling discovery, brokering, fault respawns, and shutdown.
+/// Supervises the Ring-3 USB xHCI HID/block/Ethernet driver (XHCI.EXE) and multi-NIC IPv4/IPv6/TLS 1.3 network service (NET.EXE), handling discovery, brokering, fault respawns, and shutdown.
 public shared class IoServiceHost {
     /// Relocated virtual base address for supervised XHCI.EXE.
     private const UsbRelocatedBase uint64 = 0x0000000440000000UL
@@ -21,6 +21,9 @@ public shared class IoServiceHost {
 
     /// Virtual base address for the 4 KiB NET.EXE control session ring.
     private const NetCtrlRingBase uint64 = 0x00000080200D0000UL
+
+    /// Temporary virtual base address used to initialize the 128 KiB NET.USB packet ring header before transfer.
+    private const UsbNetRingInitBase uint64 = 0x0000008020100000UL
 
     /// Launch correlation tag for the active XHCI.EXE instance.
     public var UsbLaunchTag uint64 = 0UL
@@ -49,10 +52,19 @@ public shared class IoServiceHost {
     /// Non-zero when XHCI.EXE detected a dedicated BasaltFS GPT partition on a USB mass-storage device.
     public var UsbMassStorageReady uint32 = 0U
 
+    /// USB Ethernet adapter kind reported by XHCI.EXE (NicKindUsbCdcEcm, NicKindUsbCdcNcm, or 0 if absent).
+    public var UsbNetKind uint32 = 0U
+
+    /// 48-bit MAC address reported by XHCI.EXE for the attached USB Ethernet adapter.
+    public var UsbNetMac48 uint64 = 0UL
+
+    /// Packed USB vendor and product identifier ((pid << 16) | vid) reported by XHCI.EXE.
+    public var UsbNetVendorDeviceId uint64 = 0UL
+
     /// Non-zero when NET.EXE is online and healthy.
     public var NetHealthy uint32 = 0U
 
-    /// Non-zero when a supported virtio-net-pci NIC was discovered in BasaltBootInfo.
+    /// Non-zero when a supported PCIe or USB Ethernet NIC was discovered.
     public var NetPresent uint32 = 0U
 
     /// Last startup diagnostic failure code recorded by StartIoStack.
@@ -76,8 +88,38 @@ public shared class IoServiceHost {
     /// Number of discovered PCIe xHCI controllers stored in <see cref="_xhciRootDevCaps"/>.
     private var _xhciCount int32 = 0
 
-    /// Root DeviceCap handle for PCIe virtio-net-pci.
+    /// Root DeviceCap handle for the discovered PCIe Ethernet NIC.
     private var _netRootDevCap uint64 = 0UL
+
+    /// Driver kind constant for the discovered PCIe Ethernet NIC, or NicKindNone if absent.
+    private var _netPciKind uint32 = 0U
+
+    /// PCI Vendor ID of the discovered PCIe Ethernet NIC.
+    private var _netVendorId uint16 = 0U
+
+    /// PCI Device ID of the discovered PCIe Ethernet NIC.
+    private var _netDeviceId uint16 = 0U
+
+    /// Page-rounded BAR 0 byte length of the discovered PCIe Ethernet NIC.
+    private var _netBar0Size uint64 = 0UL
+
+    /// Page-rounded BAR 2 byte length of the discovered PCIe Ethernet NIC.
+    private var _netBar2Size uint64 = 0UL
+
+    /// Page-rounded BAR 4 byte length of the discovered PCIe Ethernet NIC.
+    private var _netBar4Size uint64 = 0UL
+
+    /// MSI-X vector count of the discovered PCIe Ethernet NIC.
+    private var _netMsixVectors uint64 = 0UL
+
+    /// Non-zero when NET.EXE is bridged to a USB Ethernet adapter hosted by XHCI.EXE.
+    private var _netUseUsbBridge uint32 = 0U
+
+    /// Supervisor-owned 128 KiB shared packet ring VMO connecting XHCI.EXE and NET.EXE when using USB Ethernet.
+    private var _usbNetRingVmo uint64 = 0UL
+
+    /// Supervisor-owned 4 KiB channel ring VMO backing the NET.USB notification channel pair.
+    private var _usbNetChanVmo uint64 = 0UL
 
     /// Staged read-only image VMO handle for XHCI.EXE.
     private var _usbImgVmo uint64 = 0UL
@@ -127,11 +169,11 @@ public shared class IoServiceHost {
     /// Tracked PE section VMO count for NET.EXE at +0x600.
     private var _netTrackedCount uint64 = 0UL
 
-    /// Discovers PCIe xHCI and virtio-net-pci devices from BasaltBootInfo and boots XHCI.EXE and NET.EXE.
+    /// Discovers PCIe xHCI and supported PCIe or USB Ethernet NICs from BasaltBootInfo and boots XHCI.EXE and NET.EXE.
     /// @param bootInfoVaddr Mapped virtual base address of BasaltBootInfo v1.
     /// @param faultEp Supervisor fault channel endpoint handle.
     /// @param trackedHandlesBase Virtual base address of ServiceBus TrackedHandlesBase VMO.
-    /// @returns True when both XHCI.EXE and NET.EXE initialized and signaled ready.
+    /// @returns True when XHCI.EXE and any discovered network service initialized and signaled ready.
     public func StartIoStack(bootInfoVaddr uint64, faultEp uint64, trackedHandlesBase uint64) bool {
         _faultEp = faultEp
         _trackedHandlesBase = trackedHandlesBase
@@ -142,6 +184,9 @@ public shared class IoServiceHost {
         UsbBlockSessions = 0U
         UsbHealthy = 0U
         UsbMassStorageReady = 0U
+        UsbNetKind = 0U
+        UsbNetMac48 = 0UL
+        UsbNetVendorDeviceId = 0UL
         NetHealthy = 0U
         NetPresent = 0U
         _xhciCount = 0
@@ -152,6 +197,16 @@ public shared class IoServiceHost {
             xIdx = xIdx + 1
         }
         _netRootDevCap = 0UL
+        _netPciKind = InputNetworkProtocol.NicKindNone
+        _netVendorId = 0U
+        _netDeviceId = 0U
+        _netBar0Size = 0UL
+        _netBar2Size = 0UL
+        _netBar4Size = 0UL
+        _netMsixVectors = 0UL
+        _netUseUsbBridge = 0U
+        _netImgVmo = 0UL
+        _netImgBytes = 0UL
         LastStartError = 0UL
         let rawTsc = SipAbi.ReadU64(bootInfoVaddr + 0x10UL)
         _tscHz = if rawTsc >= 1000000UL {
@@ -160,7 +215,7 @@ public shared class IoServiceHost {
             2000000000UL
         }
 
-        if FindBootDeviceByClass(bootInfoVaddr, 0x020000U, 0xFFFF00U, 0x1AF4U, out _netRootDevCap) {
+        if FindSupportedPciNic(bootInfoVaddr) {
             NetPresent = 1U
         }
         if !SupervisorProgram.FindBootImage(
@@ -172,23 +227,31 @@ public shared class IoServiceHost {
             LastStartError = 0xDEAD6203UL
             return false
         }
-        if NetPresent != 0U && !SupervisorProgram.FindBootImage(
+        let _ = SupervisorProgram.FindBootImage(
             bootInfoVaddr,
             InputNetworkProtocol.ImageTagNet,
             out _netImgVmo,
             out _netImgBytes
-        ) {
-            LastStartError = 0xDEAD6203UL
-            return false
-        }
+        )
 
         if !TryStartAnyXhciController(bootInfoVaddr) {
             ShutdownIoStack()
             return false
         }
-        if NetPresent != 0U && !StartNetService() {
-            ShutdownIoStack()
-            return false
+        if NetPresent == 0U && UsbNetKind != InputNetworkProtocol.NicKindNone {
+            NetPresent = 1U
+            _netUseUsbBridge = 1U
+        }
+        if NetPresent != 0U {
+            if _netImgVmo == 0UL || _netImgBytes == 0UL {
+                LastStartError = 0xDEAD6203UL
+                ShutdownIoStack()
+                return false
+            }
+            if !StartNetService() {
+                ShutdownIoStack()
+                return false
+            }
         }
         return true
     }
@@ -325,13 +388,17 @@ public shared class IoServiceHost {
         return st
     }
 
-    /// Respawns XHCI.EXE after a supervised fault notification.
+    /// Respawns XHCI.EXE after a supervised fault notification and reattaches NET.EXE if bridged over USB Ethernet.
     /// @returns True when the replacement XHCI.EXE initialized cleanly.
     public func RespawnUsbDriver() bool {
         UsbHealthy = 0U
         TeardownUsbResources()
         UsbRestartCount = UsbRestartCount + 1U
-        return StartUsbService()
+        let ok = StartUsbService()
+        if ok && _netUseUsbBridge != 0U && UsbNetKind != InputNetworkProtocol.NicKindNone && _netTask != 0UL {
+            let _ = RespawnNetDriver()
+        }
+        return ok
     }
 
     /// Respawns NET.EXE after a supervised fault notification.
@@ -408,7 +475,7 @@ public shared class IoServiceHost {
     /// @param action Lifecycle verb selector (1=start, 2=stop, 3=restart).
     /// @returns RpcOk on success, or an explicit negative RPC error code.
     public func ControlNetService(action uint64) int32 {
-        if NetPresent == 0U || _netRootDevCap == 0UL {
+        if NetPresent == 0U || (_netRootDevCap == 0UL && _netUseUsbBridge == 0U) {
             return SipServiceProtocol.RpcErrNotFound
         }
         if action == 1UL {
@@ -654,16 +721,63 @@ public shared class IoServiceHost {
         } else {
             0U
         }
+        UsbNetKind = uint32(SipAbi.ReadU64(UsbCtrlRingBase + 0x40UL))
+        UsbNetMac48 = SipAbi.ReadU64(UsbCtrlRingBase + 0x48UL)
+        UsbNetVendorDeviceId = SipAbi.ReadU64(UsbCtrlRingBase + 0x50UL)
         UsbHealthy = 1U
         return true
     }
 
-    /// Launches NET.EXE, transfers its control ring and derived virtio-net-pci DeviceCap lease, and awaits its ready signal.
-    /// @returns True when NET.EXE initialized virtio-net-pci behind VT-d cleanly.
+    /// Forwards a NET.USB packet bridge channel endpoint and 128 KiB ring VMO grant to XHCI.EXE.
+    /// @param xhciEp Channel endpoint handle owned by XHCI.EXE for NET.USB notifications.
+    /// @param xhciRingGrant Derived RW grant for the 128 KiB NET.USB packet ring VMO.
+    /// @param reqId Monotonic control-RPC correlation identifier.
+    /// @returns RpcOk when XHCI.EXE accepted and mapped the NET.USB bridge.
+    private func AcceptUsbNetBridge(xhciEp uint64, xhciRingGrant uint64, reqId uint64) int32 {
+        if UsbHealthy == 0U || UsbNetKind == InputNetworkProtocol.NicKindNone || _usbCtrlEp == 0UL {
+            let _ = SipAbi.CapRevoke(xhciEp, 0UL)
+            let _ = SipAbi.CapRevoke(xhciRingGrant, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_usbCtrlEp, xhciEp) || !SipServiceProtocol.SendHandleBlocking(
+            _usbCtrlEp,
+            xhciRingGrant
+        ) {
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        return SipServiceProtocol.CallSessionBlocking(
+            _usbCtrlEp,
+            UsbCtrlRingBase,
+            SipServiceProtocol.CtrlOpAcceptNetClient,
+            0U,
+            reqId,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+    }
+
+    /// Launches NET.EXE, transfers its control ring and either a PCIe NIC DeviceCap lease or a NET.USB packet bridge, and awaits its ready signal.
+    /// @returns True when NET.EXE initialized its active network backend cleanly.
     private func StartNetService() bool {
         var mapped uint64 = 0UL
         var ctrlGrant uint64 = 0UL
         var devLease uint64 = 0UL
+        var usbNetXhciEp uint64 = 0UL
+        var usbNetNetEp uint64 = 0UL
+        var usbNetXhciGrant uint64 = 0UL
+        var usbNetNetGrant uint64 = 0UL
         let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
         let devRights = rwGrant | SipAbi.RightsManage
         if SipAbi.VmoCreate(4096UL, out _netCtrlRingVmo) != 0L || SipAbi.VmoMap(
@@ -675,11 +789,7 @@ public shared class IoServiceHost {
             SipAbi.ProtReadWrite,
             out mapped
         ) != 0L ||
-            SipAbi.VmoGrant(_netCtrlRingVmo, rwGrant, out ctrlGrant) != 0L || SipAbi.CapGrant(
-            _netRootDevCap,
-            devRights,
-            out devLease
-        ) != 0L {
+            SipAbi.VmoGrant(_netCtrlRingVmo, rwGrant, out ctrlGrant) != 0L {
             if ctrlGrant != 0UL {
                 let _ = SipAbi.CapRevoke(ctrlGrant, 1UL)
             }
@@ -688,8 +798,105 @@ public shared class IoServiceHost {
             return false
         }
 
+        if _netUseUsbBridge == 0U {
+            if SipAbi.CapGrant(_netRootDevCap, devRights, out devLease) != 0L {
+                let _ = SipAbi.CapRevoke(ctrlGrant, 1UL)
+                LastStartError = 0xDEAD6220UL
+                TeardownNetResources()
+                return false
+            }
+        } else {
+            var initMapped uint64 = 0UL
+            if UsbHealthy == 0U || UsbNetKind == InputNetworkProtocol.NicKindNone || SipAbi.VmoCreate(
+                InputNetworkProtocol.UsbNetRingVmoBytes,
+                out _usbNetRingVmo
+            ) != 0L ||
+                SipAbi.VmoMap(
+                0UL,
+                _usbNetRingVmo,
+                UsbNetRingInitBase,
+                0UL,
+                4096UL,
+                SipAbi.ProtReadWrite,
+                out initMapped
+            ) != 0L {
+                let _ = SipAbi.CapRevoke(ctrlGrant, 1UL)
+                LastStartError = 0xDEAD6224UL
+                TeardownNetResources()
+                return false
+            }
+            SipAbi.MemZero(UsbNetRingInitBase, 4096UL)
+            SipAbi.WriteU64(UsbNetRingInitBase + 0x00UL, InputNetworkProtocol.UsbNetRingMagic)
+            SipAbi.WriteU64(UsbNetRingInitBase + 0x20UL, UsbNetMac48)
+            SipAbi.MemoryFence()
+            let _ = SipAbi.VmoUnmap(0UL, _usbNetRingVmo, UsbNetRingInitBase, 0UL, 4096UL)
+
+            if SipAbi.VmoCreate(4096UL, out _usbNetChanVmo) != 0L || SipAbi.ChannelCreate(
+                _usbNetChanVmo,
+                16UL,
+                out usbNetXhciEp,
+                out usbNetNetEp
+            ) != 0L ||
+                SipAbi.VmoGrant(_usbNetRingVmo, rwGrant, out usbNetXhciGrant) != 0L || SipAbi.VmoGrant(
+                _usbNetRingVmo,
+                rwGrant,
+                out usbNetNetGrant
+            ) != 0L {
+                let _ = SipAbi.CapRevoke(ctrlGrant, 1UL)
+                if usbNetXhciEp != 0UL {
+                    let _ = SipAbi.CapRevoke(usbNetXhciEp, 0UL)
+                }
+                if usbNetNetEp != 0UL {
+                    let _ = SipAbi.CapRevoke(usbNetNetEp, 0UL)
+                }
+                if usbNetXhciGrant != 0UL {
+                    let _ = SipAbi.CapRevoke(usbNetXhciGrant, 1UL)
+                }
+                if usbNetNetGrant != 0UL {
+                    let _ = SipAbi.CapRevoke(usbNetNetGrant, 1UL)
+                }
+                LastStartError = 0xDEAD6225UL
+                TeardownNetResources()
+                return false
+            }
+
+            let bridgeSt = AcceptUsbNetBridge(usbNetXhciEp, usbNetXhciGrant, ServiceBus.AllocCtrlReqId())
+            if bridgeSt != SipServiceProtocol.RpcOk {
+                let _ = SipAbi.CapRevoke(ctrlGrant, 1UL)
+                let _ = SipAbi.CapRevoke(usbNetNetEp, 0UL)
+                let _ = SipAbi.CapRevoke(usbNetNetGrant, 1UL)
+                LastStartError = 0xDEAD6226UL
+                TeardownNetResources()
+                return false
+            }
+        }
+
+        let activeKind = if _netUseUsbBridge != 0U {
+            uint64(UsbNetKind)
+        } else {
+            uint64(_netPciKind)
+        }
+        let activeVidDid = if _netUseUsbBridge != 0U {
+            UsbNetVendorDeviceId
+        } else {
+            (uint64(_netDeviceId) << 16) | uint64(_netVendorId)
+        }
         SipServiceProtocol.InitSessionRing(NetCtrlRingBase, 1U)
         SipAbi.WriteU64(NetCtrlRingBase + 0x20UL, 0UL)
+        SipAbi.WriteU64(NetCtrlRingBase + 0x28UL, _tscHz)
+        SipAbi.WriteU64(NetCtrlRingBase + 0x30UL, activeKind)
+        SipAbi.WriteU64(NetCtrlRingBase + 0x38UL, activeVidDid)
+        if _netUseUsbBridge != 0U {
+            SipAbi.WriteU64(NetCtrlRingBase + 0x40UL, UsbNetMac48)
+            SipAbi.WriteU64(NetCtrlRingBase + 0x48UL, 0UL)
+            SipAbi.WriteU64(NetCtrlRingBase + 0x50UL, 0UL)
+            SipAbi.WriteU64(NetCtrlRingBase + 0x58UL, 0UL)
+        } else {
+            SipAbi.WriteU64(NetCtrlRingBase + 0x40UL, _netBar0Size)
+            SipAbi.WriteU64(NetCtrlRingBase + 0x48UL, _netBar2Size)
+            SipAbi.WriteU64(NetCtrlRingBase + 0x50UL, _netBar4Size)
+            SipAbi.WriteU64(NetCtrlRingBase + 0x58UL, _netMsixVectors)
+        }
         SipAbi.MemoryFence()
 
         NetLaunchTag = 0x3E020001UL + uint64(NetRestartCount)
@@ -708,16 +915,30 @@ public shared class IoServiceHost {
             out _netBootRingVmo
         ) {
             let _ = SipAbi.CapRevoke(ctrlGrant, 1UL)
-            let _ = SipAbi.CapRevoke(devLease, 0UL)
+            if devLease != 0UL {
+                let _ = SipAbi.CapRevoke(devLease, 0UL)
+            }
+            if usbNetNetEp != 0UL {
+                let _ = SipAbi.CapRevoke(usbNetNetEp, 0UL)
+            }
+            if usbNetNetGrant != 0UL {
+                let _ = SipAbi.CapRevoke(usbNetNetGrant, 1UL)
+            }
             LastStartError = 0xDEAD6221UL
             TeardownNetResources()
             return false
         }
 
-        if !SipServiceProtocol.SendHandleBlocking(_netCtrlEp, ctrlGrant) || !SipServiceProtocol.SendHandleBlocking(
-            _netCtrlEp,
-            devLease
-        ) {
+        var sentOk = SipServiceProtocol.SendHandleBlocking(_netCtrlEp, ctrlGrant)
+        if sentOk {
+            if _netUseUsbBridge == 0U {
+                sentOk = SipServiceProtocol.SendHandleBlocking(_netCtrlEp, devLease)
+            } else {
+                sentOk = SipServiceProtocol.SendHandleBlocking(_netCtrlEp, usbNetNetEp) &&
+                    SipServiceProtocol.SendHandleBlocking(_netCtrlEp, usbNetNetGrant)
+            }
+        }
+        if !sentOk {
             LastStartError = 0xDEAD6222UL
             TeardownNetResources()
             return false
@@ -777,21 +998,10 @@ public shared class IoServiceHost {
         return StartUsbService()
     }
 
-    /// Scans the BasaltBootInfo PCIe device directory for an endpoint matching class/subclass/prog-if and optional vendor ID.
+    /// Scans the BasaltBootInfo PCIe device directory for a supported Ethernet NIC (Intel e1000e, Intel igb/igc, Realtek PCIe, or VirtIO-Net).
     /// @param bootInfoVaddr Mapped BasaltBootInfo virtual base address.
-    /// @param classCode24 Expected 24-bit (class << 16 | subclass << 8 | progIf) value.
-    /// @param classMask24 Bitmask applied to the 24-bit class code before comparison.
-    /// @param requiredVendor Required PCI Vendor ID, or 0 to accept any vendor.
-    /// @param outRootDevCap Receives the root DeviceCap handle from BasaltBootInfo.
-    /// @returns True when a matching PCIe device was found.
-    private func FindBootDeviceByClass(
-        bootInfoVaddr uint64,
-        classCode24 uint32,
-        classMask24 uint32,
-        requiredVendor uint16,
-        out outRootDevCap uint64
-    ) bool {
-        outRootDevCap = 0UL
+    /// @returns True when a supported PCIe Ethernet NIC was found and its metadata cached.
+    private func FindSupportedPciNic(bootInfoVaddr uint64) bool {
         let devCount = uint64(SipAbi.ReadU32(bootInfoVaddr + 0x28UL))
         let devTableOff = uint64(SipAbi.ReadU32(bootInfoVaddr + 0x2CUL))
         var i uint64 = 0UL
@@ -799,23 +1009,94 @@ public shared class IoServiceHost {
             let entry = bootInfoVaddr + devTableOff + (i * 128UL)
             let devCap = SipAbi.ReadU64(entry + 0x00UL)
             let vendorId = SipAbi.ReadU16(entry + 0x0CUL)
+            let deviceId = SipAbi.ReadU16(entry + 0x0EUL)
             let classRev = SipAbi.ReadU32(entry + 0x10UL)
+            let msixCount = uint64(SipAbi.ReadU16(entry + 0x14UL))
+            let bar0Size = SipAbi.ReadU64(entry + 0x28UL)
+            let bar2Size = SipAbi.ReadU64(entry + 0x38UL)
+            let bar4Size = SipAbi.ReadU64(entry + 0x48UL)
             let cls24 = classRev >> 8
-            if devCap != 0UL &&
-                (cls24 & classMask24) == classCode24 &&
-                (requiredVendor == 0U || vendorId == requiredVendor) {
-                outRootDevCap = devCap
-                return true
+            if devCap != 0UL && (cls24 & 0xFFFF00U) == 0x020000U {
+                let kind = ClassifyPciNic(vendorId, deviceId, bar0Size, bar2Size, bar4Size)
+                if kind != InputNetworkProtocol.NicKindNone {
+                    _netRootDevCap = devCap
+                    _netPciKind = kind
+                    _netVendorId = vendorId
+                    _netDeviceId = deviceId
+                    _netBar0Size = bar0Size
+                    _netBar2Size = bar2Size
+                    _netBar4Size = bar4Size
+                    _netMsixVectors = msixCount
+                    return true
+                }
             }
             i = i + 1UL
         }
         return false
     }
 
+    /// Classifies a PCIe Ethernet controller into its Basalt Ring-3 driver kind using PCI vendor, device, and BAR layout.
+    /// @param vendorId PCI Vendor ID.
+    /// @param deviceId PCI Device ID.
+    /// @param bar0Size Page-rounded BAR 0 byte length.
+    /// @param bar2Size Page-rounded BAR 2 byte length.
+    /// @param bar4Size Page-rounded BAR 4 byte length.
+    /// @returns Matching InputNetworkProtocol.NicKind* constant, or NicKindNone if unsupported.
+    private func ClassifyPciNic(
+        vendorId uint16,
+        deviceId uint16,
+        bar0Size uint64,
+        bar2Size uint64,
+        bar4Size uint64
+    ) uint32 {
+        if vendorId == 0x1AF4U {
+            return if bar4Size >= 0x1000UL || bar0Size >= 0x1000UL {
+                InputNetworkProtocol.NicKindVirtio
+            } else {
+                InputNetworkProtocol.NicKindNone
+            }
+        }
+        if vendorId == 0x8086U {
+            if bar0Size < 0x10000UL {
+                return InputNetworkProtocol.NicKindNone
+            }
+            if deviceId == 0x10C9U ||
+                deviceId == 0x1521U ||
+                (deviceId >= 0x1533U && deviceId <= 0x1539U) ||
+                deviceId == 0x15F2U ||
+                deviceId == 0x15F3U ||
+                (deviceId >= 0x125BU && deviceId <= 0x125DU) ||
+                deviceId == 0x5502U ||
+                deviceId == 0x5503U {
+                return InputNetworkProtocol.NicKindIntelIgbIgc
+            }
+            return InputNetworkProtocol.NicKindIntelE1000e
+        }
+        if vendorId == 0x10ECU {
+            if bar2Size < 0x1000UL && bar0Size < 0x1000UL {
+                return InputNetworkProtocol.NicKindNone
+            }
+            if deviceId == 0x8168U ||
+                deviceId == 0x8161U ||
+                deviceId == 0x8169U ||
+                deviceId == 0x8136U ||
+                deviceId == 0x8125U ||
+                deviceId == 0x8126U ||
+                deviceId == 0x3000U ||
+                deviceId == 0x2600U {
+                return InputNetworkProtocol.NicKindRealtekPci
+            }
+        }
+        return InputNetworkProtocol.NicKindNone
+    }
+
     /// Revokes all active xHCI DeviceCap leases and reclaims all XHCI.EXE handles and tracked section VMOs.
     private func TeardownUsbResources() void {
         UsbHealthy = 0U
         UsbMassStorageReady = 0U
+        UsbNetKind = 0U
+        UsbNetMac48 = 0UL
+        UsbNetVendorDeviceId = 0UL
         var xIdx int32 = 0
         while xIdx < _xhciCount {
             if _xhciRootDevCaps[xIdx] != 0UL {
@@ -850,11 +1131,19 @@ public shared class IoServiceHost {
         }
     }
 
-    /// Revokes the active virtio-net-pci DeviceCap lease and reclaims all NET.EXE handles and tracked section VMOs.
+    /// Revokes the active NIC DeviceCap lease or NET.USB bridge resources and reclaims all NET.EXE handles and tracked section VMOs.
     private func TeardownNetResources() void {
         NetHealthy = 0U
-        if _netRootDevCap != 0UL {
+        if _netRootDevCap != 0UL && _netUseUsbBridge == 0U {
             let _ = SipAbi.CapRevoke(_netRootDevCap, 0UL)
+        }
+        if _usbNetChanVmo != 0UL {
+            let _ = SipAbi.CapRevoke(_usbNetChanVmo, 1UL)
+            _usbNetChanVmo = 0UL
+        }
+        if _usbNetRingVmo != 0UL {
+            let _ = SipAbi.CapRevoke(_usbNetRingVmo, 1UL)
+            _usbNetRingVmo = 0UL
         }
         if _netThread != 0UL {
             let _ = SipAbi.CapRevoke(_netThread, 0UL)

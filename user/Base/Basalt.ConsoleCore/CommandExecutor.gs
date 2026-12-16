@@ -408,9 +408,11 @@ public class CommandExecutor {
             ExecuteCap(line, st, result)
         } else if TextBuf.EqualsIgnoreCase(line, nOff, nLen, "pkg") {
             ExecutePkg(line, st, result)
+        } else if TextBuf.EqualsIgnoreCase(line, nOff, nLen, "net") {
+            NetCommandHandler.Execute(this, line, st, result)
         } else {
             result.SetError(
-                "Unknown noun. Nouns: system, service, task, device, volume, file, window, cap, pkg (or help)"
+                "Unknown noun. Nouns: system, service, task, device, volume, file, window, cap, pkg, net (or help)"
             )
             return
         }
@@ -802,6 +804,7 @@ public class CommandExecutor {
         AddHelpRow(result, "window", "list", "focus move resize close open")
         AddHelpRow(result, "cap", "list", "create attenuate revoke")
         AddHelpRow(result, "pkg", "list", "info install remove run")
+        AddHelpRow(result, "net", "status", "dhcp dns ping fetch")
         AddHelpRow(result, "pipes", "table", "where sort select take")
     }
 

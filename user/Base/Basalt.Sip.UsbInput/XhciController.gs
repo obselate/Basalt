@@ -238,6 +238,18 @@ public class XhciController {
     /// Bulk-IN transfer ring producer cycle bit.
     private var _bulkInCycle uint32 = 1U
 
+    /// Bulk-OUT transfer ring enqueue index for USB Ethernet (NET.USB).
+    private var _netOutEnq uint32 = 0U
+
+    /// Bulk-OUT transfer ring producer cycle bit for USB Ethernet (NET.USB).
+    private var _netOutCycle uint32 = 1U
+
+    /// Bulk-IN transfer ring enqueue index for USB Ethernet (NET.USB).
+    private var _netInEnq uint32 = 0U
+
+    /// Bulk-IN transfer ring producer cycle bit for USB Ethernet (NET.USB).
+    private var _netInCycle uint32 = 1U
+
     /// Initializes a new xHCI controller instance bound to slot index <paramref name="ctrlIndex"/>.
     /// @param ctrlIndex Zero-based controller index (0..3).
     public init(ctrlIndex int32) {
@@ -585,6 +597,90 @@ public class XhciController {
         return WaitForEventType(32U, slotId, dci, out evtSlot, out cc) && (cc == 1U || cc == 13U)
     }
 
+    /// Submits one synchronous Bulk-OUT Ethernet frame transfer on the USB Ethernet TX ring, appending a zero-length packet when <paramref name="byteLen"/> is an exact multiple of <paramref name="maxPkt"/>.
+    /// @param slotId Target xHCI Slot ID.
+    /// @param dci Target Bulk-OUT endpoint DCI.
+    /// @param bufIova Non-identity IOMMU IOVA of the TX staging buffer.
+    /// @param byteLen Transfer length in bytes.
+    /// @param maxPkt Bulk-OUT endpoint maximum packet size in bytes.
+    /// @returns True when the Bulk-OUT transfer completed cleanly.
+    public func SubmitNetTxTransfer(slotId uint32, dci uint32, bufIova uint64, byteLen uint32, maxPkt uint32) bool {
+        if !SubmitNetOutTrbAndWait(slotId, dci, bufIova, byteLen) {
+            return false
+        }
+        if byteLen > 0U && maxPkt > 0U && (byteLen % maxPkt) == 0U {
+            return SubmitNetOutTrbAndWait(slotId, dci, bufIova, 0U)
+        }
+        return true
+    }
+
+    /// Enqueues one Normal TRB onto the USB Ethernet Bulk-OUT ring, rings the doorbell, and awaits its Transfer Event.
+    /// @param slotId Target xHCI Slot ID.
+    /// @param dci Target Bulk-OUT endpoint DCI.
+    /// @param bufIova Non-identity IOMMU IOVA of the buffer.
+    /// @param byteLen Transfer byte length (0 for ZLP).
+    /// @returns True when the TRB completed with Success or Short Packet.
+    private func SubmitNetOutTrbAndWait(slotId uint32, dci uint32, bufIova uint64, byteLen uint32) bool {
+        let ringOff = UsbEthernetAdapter.OffNetOutRing
+        let enq = _netOutEnq
+        let cyc = _netOutCycle
+        let addr = DmaVirtBase + ringOff + (uint64(enq) * 16UL)
+        SipAbi.WriteU64(addr + 0x00UL, bufIova)
+        SipAbi.WriteU32(addr + 0x08UL, byteLen)
+        SipAbi.MemoryFence()
+        SipAbi.WriteU32(addr + 0x0CUL, (1U << 10) | (1U << 5) | cyc)
+
+        var nextEnq = enq + 1U
+        var nextCyc = cyc
+        if nextEnq >= 63U {
+            let linkAddr = DmaVirtBase + ringOff + (63UL * 16UL)
+            SipAbi.WriteU32(linkAddr + 0x0CUL, (6U << 10) | 2U | cyc)
+            nextEnq = 0U
+            nextCyc = cyc ^ 1U
+        }
+        _netOutEnq = nextEnq
+        _netOutCycle = nextCyc
+
+        SipAbi.MemoryFence()
+        SipAbi.WriteU32(_dbBase + (uint64(slotId) * 4UL), dci)
+        SipAbi.MemoryFence()
+
+        var evtSlot uint32 = 0U
+        var cc uint32 = 0U
+        return WaitForEventType(32U, slotId, dci, out evtSlot, out cc) && (cc == 1U || cc == 13U)
+    }
+
+    /// Posts one asynchronous Bulk-IN receive Normal TRB on the USB Ethernet RX ring and rings the endpoint doorbell.
+    /// @param slotId Target xHCI Slot ID.
+    /// @param dci Target Bulk-IN endpoint DCI.
+    private func PostNetRxTrb(slotId uint32, dci uint32) void {
+        if slotId == 0U || dci == 0U {
+            return
+        }
+        let ringOff = UsbEthernetAdapter.OffNetInRing
+        let enq = _netInEnq
+        let cyc = _netInCycle
+        let addr = DmaVirtBase + ringOff + (uint64(enq) * 16UL)
+        SipAbi.WriteU64(addr + 0x00UL, DmaIovaBase + UsbEthernetAdapter.OffNetRxBuf)
+        SipAbi.WriteU32(addr + 0x08UL, UsbEthernetAdapter.MaxRxTransferBytes)
+        SipAbi.MemoryFence()
+        SipAbi.WriteU32(addr + 0x0CUL, (1U << 10) | (1U << 5) | (1U << 2) | cyc)
+
+        let nextEnq = enq + 1U
+        if nextEnq >= 63U {
+            let linkAddr = DmaVirtBase + ringOff + (63UL * 16UL)
+            SipAbi.WriteU32(linkAddr + 0x0CUL, (6U << 10) | 2U | cyc)
+            _netInEnq = 0U
+            _netInCycle = cyc ^ 1U
+        } else {
+            _netInEnq = nextEnq
+        }
+
+        SipAbi.MemoryFence()
+        SipAbi.WriteU32(_dbBase + (uint64(slotId) * 4UL), dci)
+        SipAbi.MemoryFence()
+    }
+
     /// Halts the xHCI controller and cleanly unbinds and revokes all DMA VMOs, IRQ events, and BAR mappings.
     public func Shutdown() void {
         IsActive = false
@@ -863,41 +959,29 @@ public class XhciController {
         _slotParentPort[sIdx] = parentPort
 
         var devClass uint32 = 0U
+        var devVid uint16 = 0U
+        var devPid uint16 = 0U
+        var numConfigs uint32 = 1U
         SipAbi.MemZero(DmaVirtBase + OffCtrlData, 64UL)
         if RunEp0Control(slotId, 0x0012000001000680UL, 18U, true) {
             devClass = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + 4UL))
             let bMaxPkt0 = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + 7UL))
+            devVid = SipAbi.ReadU16(DmaVirtBase + OffCtrlData + 8UL)
+            devPid = SipAbi.ReadU16(DmaVirtBase + OffCtrlData + 10UL)
+            let rawNumCfg = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + 17UL))
+            numConfigs = if rawNumCfg == 0U {
+                1U
+            } else if rawNumCfg > 4U {
+                4U
+            } else {
+                rawNumCfg
+            }
             if speed == 1U && (bMaxPkt0 == 16U || bMaxPkt0 == 32U || bMaxPkt0 == 64U) {
                 UpdateEp0MaxPacketSize(slotId, outCtxOff, bMaxPkt0)
             }
         }
 
-        SipAbi.MemZero(DmaVirtBase + OffCtrlData, 64UL)
-        if !RunEp0Control(slotId, 0x0009000002000680UL, 9U, true) {
-            TeardownSlotRecursive(slotId)
-            return 0U
-        }
-        let cfgVal = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + 5UL))
-        let totalLen = uint32(SipAbi.ReadU16(DmaVirtBase + OffCtrlData + 2UL))
-        let fetchLen = if totalLen > 512U {
-            512U
-        } else if totalLen < 9U {
-            9U
-        } else {
-            totalLen
-        }
-        if cfgVal == 0U {
-            TeardownSlotRecursive(slotId)
-            return 0U
-        }
-
-        SipAbi.MemZero(DmaVirtBase + OffCtrlData, 512UL)
-        let getCfgFull = 0x0000000002000680UL | (uint64(fetchLen) << 48)
-        if !RunEp0Control(slotId, getCfgFull, fetchLen, true) {
-            TeardownSlotRecursive(slotId)
-            return 0U
-        }
-
+        var cfgVal uint32 = 0U
         var hubIntEp uint32 = 0U
         var hubIntMaxPkt uint32 = 2U
         var isHub = devClass == 9U
@@ -916,98 +1000,207 @@ public class XhciController {
         var mscInEp uint32 = 0U
         var mscInMaxPkt uint32 = 512U
 
-        var curMode uint32 = 0U
-        var curIface uint32 = 0U
-        var curSub uint32 = 0U
-        var curProto uint32 = 0U
-        var curRepDescLen uint32 = 0U
-        var curCandIdx int32 = -1
+        var netKind uint32 = InputNetworkProtocol.NicKindNone
+        var netCommIface uint32 = 0U
+        var netDataIface uint32 = 0U
+        var netDataAlt uint32 = 0U
+        var netMacIdx uint32 = 0U
+        var netOutEp uint32 = 0U
+        var netOutMaxPkt uint32 = 512U
+        var netInEp uint32 = 0U
+        var netInMaxPkt uint32 = 512U
 
-        var off uint32 = 0U
-        while off + 2U <= fetchLen {
-            let dLen = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off)))
-            let dType = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 1UL))
-            if dLen < 2U || off + dLen > fetchLen {
+        var cfgIdx uint32 = 0U
+        while cfgIdx < numConfigs {
+            SipAbi.MemZero(DmaVirtBase + OffCtrlData, 64UL)
+            let getCfgHdr = 0x0009000002000680UL | (uint64(cfgIdx) << 16)
+            if !RunEp0Control(slotId, getCfgHdr, 9U, true) {
+                cfgIdx = cfgIdx + 1U
+                continue
+            }
+            let candCfgVal = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + 5UL))
+            let totalLen = uint32(SipAbi.ReadU16(DmaVirtBase + OffCtrlData + 2UL))
+            let fetchLen = if totalLen > 512U {
+                512U
+            } else if totalLen < 9U {
+                9U
+            } else {
+                totalLen
+            }
+            if candCfgVal == 0U {
+                cfgIdx = cfgIdx + 1U
+                continue
+            }
+
+            SipAbi.MemZero(DmaVirtBase + OffCtrlData, 512UL)
+            let getCfgFull = 0x0000000002000680UL | (uint64(cfgIdx) << 16) | (uint64(fetchLen) << 48)
+            if !RunEp0Control(slotId, getCfgFull, fetchLen, true) {
+                cfgIdx = cfgIdx + 1U
+                continue
+            }
+
+            hubIntEp = 0U
+            hubIntMaxPkt = 2U
+            isHub = devClass == 9U
+            candCount = 0
+            mscOutEp = 0U
+            mscInEp = 0U
+            netKind = InputNetworkProtocol.NicKindNone
+            netCommIface = 0U
+            netDataIface = 0U
+            netDataAlt = 0U
+            netMacIdx = 0U
+            netOutEp = 0U
+            netInEp = 0U
+
+            var curMode uint32 = 0U
+            var curIface uint32 = 0U
+            var curAlt uint32 = 0U
+            var curSub uint32 = 0U
+            var curProto uint32 = 0U
+            var curRepDescLen uint32 = 0U
+            var curCandIdx int32 = -1
+
+            var off uint32 = 0U
+            while off + 2U <= fetchLen {
+                let dLen = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off)))
+                let dType = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 1UL))
+                if dLen < 2U || off + dLen > fetchLen {
+                    break
+                }
+                if dType == 4U && dLen >= 9U {
+                    let altSet = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 3UL))
+                    let cls = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 5UL))
+                    let sub = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 6UL))
+                    let proto = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 7UL))
+                    curIface = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 2UL))
+                    curAlt = altSet
+                    curSub = sub
+                    curProto = proto
+                    curRepDescLen = 0U
+                    curCandIdx = -1
+                    if altSet == 0U && cls == 9U {
+                        isHub = true
+                        curMode = 4U
+                    } else if altSet == 0U && cls == 3U {
+                        curMode = 1U
+                    } else if altSet == 0U && cls == 8U && sub == 6U && proto == 0x50U && !UsbMassStorage.IsReady {
+                        curMode = 3U
+                    } else if altSet == 0U && cls == 2U && (sub == 6U || sub == 0x0DU) && !UsbEthernetAdapter.IsReady {
+                        curMode = 5U
+                        netCommIface = curIface
+                        netKind = if sub == 0x0DU {
+                            InputNetworkProtocol.NicKindUsbCdcNcm
+                        } else {
+                            InputNetworkProtocol.NicKindUsbCdcEcm
+                        }
+                    } else if cls == 0x0AU && netKind != InputNetworkProtocol.NicKindNone {
+                        curMode = 6U
+                    } else {
+                        curMode = 0U
+                    }
+                } else if dType == 0x24U && dLen >= 13U && curMode == 5U {
+                    let csSub = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 2UL))
+                    if csSub == 0x0FU {
+                        netMacIdx = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 3UL))
+                    }
+                } else if dType == 0x21U && dLen >= 9U && curMode == 1U {
+                    if uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 6UL)) == 0x22U {
+                        curRepDescLen = uint32(SipAbi.ReadU16(DmaVirtBase + OffCtrlData + uint64(off) + 7UL))
+                        if curCandIdx >= 0 {
+                            candRepLens[curCandIdx] = curRepDescLen
+                        }
+                    }
+                } else if dType == 5U && dLen >= 7U {
+                    let epAddr = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 2UL))
+                    let bmAttr = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 3UL))
+                    let rawMaxPkt = uint32(SipAbi.ReadU16(DmaVirtBase + OffCtrlData + uint64(off) + 4UL)) & 0x7FFU
+                    let rawIntv = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 6UL))
+                    let epNum = epAddr & 0x0FU
+                    let isIn = (epAddr & 0x80U) != 0U
+                    let xferType = bmAttr & 3U
+                    if curMode == 4U && isIn && xferType == 3U && hubIntEp == 0U {
+                        hubIntEp = epNum
+                        hubIntMaxPkt = if rawMaxPkt == 0U || rawMaxPkt > 8U {
+                            2U
+                        } else {
+                            rawMaxPkt
+                        }
+                    } else if curMode == 1U && isIn && xferType == 3U && curCandIdx < 0 && candCount < 6 {
+                        curCandIdx = candCount
+                        candIfaces[candCount] = curIface
+                        candSubs[candCount] = curSub
+                        candProtos[candCount] = curProto
+                        candEps[candCount] = epNum
+                        candMaxPkts[candCount] = if rawMaxPkt == 0U || rawMaxPkt > 64U {
+                            64U
+                        } else {
+                            rawMaxPkt
+                        }
+                        candIntervals[candCount] = rawIntv
+                        candRepLens[candCount] = curRepDescLen
+                        candCount = candCount + 1
+                    } else if curMode == 3U && xferType == 2U {
+                        let bulkPkt = if rawMaxPkt >= 64U {
+                            rawMaxPkt
+                        } else if speed >= 4U {
+                            1024U
+                        } else {
+                            512U
+                        }
+                        if isIn && mscInEp == 0U {
+                            mscInEp = epNum
+                            mscInMaxPkt = bulkPkt
+                        } else if !isIn && mscOutEp == 0U {
+                            mscOutEp = epNum
+                            mscOutMaxPkt = bulkPkt
+                        }
+                    } else if curMode == 6U && xferType == 2U {
+                        let bulkPkt = if rawMaxPkt >= 64U {
+                            rawMaxPkt
+                        } else if speed >= 4U {
+                            1024U
+                        } else {
+                            512U
+                        }
+                        if isIn && netInEp == 0U {
+                            netInEp = epNum
+                            netInMaxPkt = bulkPkt
+                            netDataIface = curIface
+                            netDataAlt = curAlt
+                        } else if !isIn && netOutEp == 0U {
+                            netOutEp = epNum
+                            netOutMaxPkt = bulkPkt
+                            netDataIface = curIface
+                            netDataAlt = curAlt
+                        }
+                    }
+                }
+                off = off + dLen
+            }
+
+            let matchedCfg = isHub ||
+                candCount > 0 ||
+                (mscOutEp != 0U && mscInEp != 0U && !UsbMassStorage.IsReady) ||
+                (
+                netKind != InputNetworkProtocol.NicKindNone &&
+                    netOutEp != 0U &&
+                    netInEp != 0U &&
+                    !UsbEthernetAdapter.IsReady
+            )
+            if matchedCfg {
+                cfgVal = candCfgVal
                 break
             }
-            if dType == 4U && dLen >= 9U {
-                let altSet = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 3UL))
-                let cls = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 5UL))
-                let sub = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 6UL))
-                let proto = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 7UL))
-                curIface = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 2UL))
-                curSub = sub
-                curProto = proto
-                curRepDescLen = 0U
-                curCandIdx = -1
-                if altSet == 0U && cls == 9U {
-                    isHub = true
-                    curMode = 4U
-                } else if altSet == 0U && cls == 3U {
-                    curMode = 1U
-                } else if altSet == 0U && cls == 8U && sub == 6U && proto == 0x50U && !UsbMassStorage.IsReady {
-                    curMode = 3U
-                } else {
-                    curMode = 0U
-                }
-            } else if dType == 0x21U && dLen >= 9U && curMode == 1U {
-                if uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 6UL)) == 0x22U {
-                    curRepDescLen = uint32(SipAbi.ReadU16(DmaVirtBase + OffCtrlData + uint64(off) + 7UL))
-                    if curCandIdx >= 0 {
-                        candRepLens[curCandIdx] = curRepDescLen
-                    }
-                }
-            } else if dType == 5U && dLen >= 7U {
-                let epAddr = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 2UL))
-                let bmAttr = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 3UL))
-                let rawMaxPkt = uint32(SipAbi.ReadU16(DmaVirtBase + OffCtrlData + uint64(off) + 4UL)) & 0x7FFU
-                let rawIntv = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 6UL))
-                let epNum = epAddr & 0x0FU
-                let isIn = (epAddr & 0x80U) != 0U
-                let xferType = bmAttr & 3U
-                if curMode == 4U && isIn && xferType == 3U && hubIntEp == 0U {
-                    hubIntEp = epNum
-                    hubIntMaxPkt = if rawMaxPkt == 0U || rawMaxPkt > 8U {
-                        2U
-                    } else {
-                        rawMaxPkt
-                    }
-                } else if curMode == 1U && isIn && xferType == 3U && curCandIdx < 0 && candCount < 6 {
-                    curCandIdx = candCount
-                    candIfaces[candCount] = curIface
-                    candSubs[candCount] = curSub
-                    candProtos[candCount] = curProto
-                    candEps[candCount] = epNum
-                    candMaxPkts[candCount] = if rawMaxPkt == 0U || rawMaxPkt > 64U {
-                        64U
-                    } else {
-                        rawMaxPkt
-                    }
-                    candIntervals[candCount] = rawIntv
-                    candRepLens[candCount] = curRepDescLen
-                    candCount = candCount + 1
-                } else if curMode == 3U && xferType == 2U {
-                    let bulkPkt = if rawMaxPkt >= 64U {
-                        rawMaxPkt
-                    } else if speed >= 4U {
-                        1024U
-                    } else {
-                        512U
-                    }
-                    if isIn && mscInEp == 0U {
-                        mscInEp = epNum
-                        mscInMaxPkt = bulkPkt
-                    } else if !isIn && mscOutEp == 0U {
-                        mscOutEp = epNum
-                        mscOutMaxPkt = bulkPkt
-                    }
-                }
-            }
-            off = off + dLen
+            cfgIdx = cfgIdx + 1U
         }
 
         let wantMsc = mscOutEp != 0U && mscInEp != 0U && !UsbMassStorage.IsReady
-        if !isHub && candCount == 0 && !wantMsc {
+        let wantUsbNet = netKind != InputNetworkProtocol.NicKindNone &&
+            netOutEp != 0U &&
+            netInEp != 0U &&
+            !UsbEthernetAdapter.IsReady
+        if cfgVal == 0U || (!isHub && candCount == 0 && !wantMsc && !wantUsbNet) {
             TeardownSlotRecursive(slotId)
             return 0U
         }
@@ -1148,7 +1341,33 @@ public class XhciController {
             }
         }
 
-        if pCount == 0 && !wantMsc {
+        var netOutDci uint32 = 0U
+        var netInDci uint32 = 0U
+        var netMac48 uint64 = 0x025254001234UL
+        if wantUsbNet {
+            if netDataAlt != 0U {
+                let setAltSetup uint64 = 0x0B01UL | (uint64(netDataAlt) << 16) | (uint64(netDataIface) << 32)
+                let _ = RunEp0Control(slotId, setAltSetup, 0U, false)
+            }
+            let setFilterSetup uint64 = 0x4321UL | (0x000EUL << 16) | (uint64(netCommIface) << 32)
+            let _ = RunEp0Control(slotId, setFilterSetup, 0U, false)
+            netMac48 = ReadUsbMacAddress(slotId, netMacIdx)
+            netOutDci = netOutEp * 2U
+            netInDci = (netInEp * 2U) + 1U
+            InitPipeRing(UsbEthernetAdapter.OffNetOutRing)
+            InitPipeRing(UsbEthernetAdapter.OffNetInRing)
+            WriteBulkEpCtx(netOutDci, false, netOutMaxPkt, UsbEthernetAdapter.OffNetOutRing)
+            WriteBulkEpCtx(netInDci, true, netInMaxPkt, UsbEthernetAdapter.OffNetInRing)
+            addFlags = addFlags | (1U << int32(netOutDci)) | (1U << int32(netInDci))
+            if netOutDci > maxDci {
+                maxDci = netOutDci
+            }
+            if netInDci > maxDci {
+                maxDci = netInDci
+            }
+        }
+
+        if pCount == 0 && !wantMsc && !wantUsbNet {
             TeardownSlotRecursive(slotId)
             return 0U
         }
@@ -1195,6 +1414,29 @@ public class XhciController {
                 bulkInDci
             ) {
                 HidInputState.EnumeratedMask = HidInputState.EnumeratedMask | 4U
+            }
+        }
+
+        if wantUsbNet {
+            _netOutEnq = 0U
+            _netOutCycle = 1U
+            _netInEnq = 0U
+            _netInCycle = 1U
+            let vidDid = (uint64(devPid) << 16) | uint64(devVid)
+            if UsbEthernetAdapter.InitializeDevice(
+                ControllerIndex,
+                DmaVirtBase,
+                DmaIovaBase,
+                slotId,
+                netOutDci,
+                netInDci,
+                netOutMaxPkt,
+                netKind,
+                netMac48,
+                vidDid
+            ) {
+                HidInputState.EnumeratedMask = HidInputState.EnumeratedMask | 8U
+                PostNetRxTrb(slotId, netInDci)
             }
         }
 
@@ -1486,6 +1728,7 @@ public class XhciController {
         }
 
         UsbMassStorage.DetachIfSlot(ControllerIndex, slotId)
+        UsbEthernetAdapter.DetachIfSlot(ControllerIndex, slotId)
         DisableSlot(slotId)
     }
 
@@ -1506,6 +1749,29 @@ public class XhciController {
     /// @param status Raw 32-bit Transfer Event status word carrying residual length in bits 23:0.
     /// @returns True when a keyboard or mouse report produced a new user event.
     private func HandleInterruptTransferEvent(slotId uint32, epId uint32, compCode uint32, status uint32) bool {
+        if UsbEthernetAdapter.MatchesRxEvent(ControllerIndex, slotId, epId) {
+            if compCode == 1U || compCode == 13U {
+                let residual = status & 0x00FFFFFFU
+                let actualLen = if UsbEthernetAdapter.MaxRxTransferBytes > residual {
+                    UsbEthernetAdapter.MaxRxTransferBytes - residual
+                } else {
+                    0U
+                }
+                UsbEthernetAdapter.OnRxCompleted(actualLen)
+                PostNetRxTrb(slotId, epId)
+            } else if compCode != 5U &&
+                compCode != 19U &&
+                compCode != 26U &&
+                compCode != 27U &&
+                slotId > 0U &&
+                slotId <= uint32(MaxSlots) &&
+                _slotActive[int32(slotId)] != 0U {
+                RecoverHaltedBulkIn(slotId, epId, UsbEthernetAdapter.OffNetInRing, _netInEnq, _netInCycle)
+                PostNetRxTrb(slotId, epId)
+            }
+            return true
+        }
+
         var p int32 = 0
         while p < MaxPipes {
             let kind = _pipeKind[p]
@@ -1576,6 +1842,76 @@ public class XhciController {
                 let _ = RunEp0Control(slotId, 0x00000102UL | epAddr, 0U, false)
             }
         }
+    }
+
+    /// Resets a halted Bulk-IN endpoint and synchronizes its TR Dequeue Pointer.
+    /// @param slotId Target xHCI Slot ID.
+    /// @param epId Target Bulk-IN endpoint DCI.
+    /// @param ringOff Byte offset of the Bulk-IN transfer ring inside DmaVirtBase.
+    /// @param enq Current software enqueue cursor.
+    /// @param cyc Current software producer cycle bit.
+    private func RecoverHaltedBulkIn(slotId uint32, epId uint32, ringOff uint64, enq uint32, cyc uint32) void {
+        var outSlot uint32 = 0U
+        var cc uint32 = 0U
+        let _ = RunCommand(0UL, 0U, (slotId << 24) | (epId << 16) | (14U << 10), out outSlot, out cc)
+        let deqPtr = (DmaIovaBase + ringOff + (uint64(enq) * 16UL)) | uint64(cyc)
+        let _ = RunCommand(deqPtr, 0U, (slotId << 24) | (epId << 16) | (16U << 10), out outSlot, out cc)
+    }
+
+    /// Reads and parses a 12-hex-digit UTF-16LE USB String Descriptor into a packed 48-bit Ethernet MAC address.
+    /// @param slotId Target xHCI Slot ID.
+    /// @param strIndex USB string descriptor index from CDC Ethernet Functional Descriptor.
+    /// @returns 48-bit Ethernet MAC packed in low 48 bits, or a deterministic locally administered fallback MAC.
+    private func ReadUsbMacAddress(slotId uint32, strIndex uint32) uint64 {
+        let fallbackMac uint64 = 0x025254001234UL
+        if strIndex == 0U {
+            return fallbackMac
+        }
+        SipAbi.MemZero(DmaVirtBase + OffCtrlData, 64UL)
+        let getStrSetup uint64 = 0x0040040903000680UL | (uint64(strIndex) << 16)
+        if !RunEp0Control(slotId, getStrSetup, 64U, true) {
+            return fallbackMac
+        }
+        let bLen = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + 0UL))
+        let bType = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + 1UL))
+        if bType != 3U || bLen < 26U {
+            return fallbackMac
+        }
+        var mac uint64 = 0UL
+        var byteIdx int32 = 0
+        while byteIdx < 6 {
+            let hiChar = SipAbi.ReadU8(DmaVirtBase + OffCtrlData + 2UL + uint64(byteIdx * 4))
+            let loChar = SipAbi.ReadU8(DmaVirtBase + OffCtrlData + 4UL + uint64(byteIdx * 4))
+            let hiNib = DecodeHexNibble(hiChar)
+            let loNib = DecodeHexNibble(loChar)
+            if hiNib > 15U || loNib > 15U {
+                return fallbackMac
+            }
+            let b = uint64((hiNib << 4) | loNib)
+            mac = mac | (b << (byteIdx * 8))
+            byteIdx = byteIdx + 1
+        }
+        return if mac == 0UL {
+            fallbackMac
+        } else {
+            mac
+        }
+    }
+
+    /// Decodes one ASCII hexadecimal character into its 4-bit value (0..15), or 255 on invalid input.
+    /// @param ch ASCII character byte.
+    /// @returns Nibble value 0..15, or 255 if not hexadecimal.
+    private func DecodeHexNibble(ch uint8) uint32 {
+        if ch >= 0x30U && ch <= 0x39U {
+            return uint32(ch - 0x30U)
+        }
+        if ch >= 0x41U && ch <= 0x46U {
+            return uint32(ch - 0x41U) + 10U
+        }
+        if ch >= 0x61U && ch <= 0x66U {
+            return uint32(ch - 0x61U) + 10U
+        }
+        return 255U
     }
 
     /// Updates EP0 Maximum Packet Size for Full-Speed devices that report 16, 32, or 64 bytes in their Device Descriptor using a clean xHCI 1.2 Input EP0 Context.

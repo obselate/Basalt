@@ -1198,13 +1198,193 @@ namespace Basalt.Verify
             return result;
         }
 
-        /// <summary>Verifies the clean Shippable Base OS image (artifacts/basalt-base-esp.img) in UEFI GOP, headless no-display, and SATA AHCI storage modes.</summary>
+        /// <summary>Verifies the clean Shippable Base OS image (artifacts/basalt-base-esp.img) in UEFI GOP, headless no-display, SATA AHCI, and physical/USB Ethernet HTTPS modes.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         private static void RunShippableBaseBootChecks(string repoRoot)
         {
             RunBaseInteractiveGopCheck(repoRoot);
             RunBaseHeadlessCheck(repoRoot);
             RunBaseSataBootCheck(repoRoot);
+            RunBaseNicHttpsCheck(
+                repoRoot,
+                "base-e1000e",
+                "e1000e,netdev=net0,rombar=0",
+                restartNetBeforeFetch: false,
+                "https://pkg.basalt.os/v1/index.json",
+                "/users/default/work/e1000e_pkg.json");
+            RunBaseNicHttpsCheck(
+                repoRoot,
+                "base-igb",
+                "igb,netdev=net0,rombar=0",
+                restartNetBeforeFetch: true,
+                "https://api.basalt.os/v1/chunked.json",
+                "/users/default/work/igb_pkg.json");
+            RunBaseNicHttpsCheck(
+                repoRoot,
+                "base-usbnet",
+                "usb-net,bus=xhci.0,netdev=net0",
+                restartNetBeforeFetch: false,
+                "https://pkg.basalt.os/v1/index.json",
+                "/users/default/work/usbnet_pkg.json");
+        }
+
+        /// <summary>Boots artifacts/basalt-base-esp.img with a physical or USB NIC behind Intel VT-d, configures DHCPv4, fetches an HTTPS TLS 1.3 payload into BasaltFS v2, syncs, halts, and verifies on-disk persistence.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="label">Unique diagnostic label for disk, log, and socket artifact files.</param>
+        /// <param name="nicDeviceArg">QEMU -device argument selecting the emulated PCIe or USB Ethernet controller.</param>
+        /// <param name="restartNetBeforeFetch">True to execute service restart NET.IP before DHCP and HTTPS fetch.</param>
+        /// <param name="url">HTTPS URL to fetch via the Basalt console net command.</param>
+        /// <param name="outPath">Target BasaltFS v2 file path for the fetched HTTPS response body.</param>
+        private static void RunBaseNicHttpsCheck(
+            string repoRoot,
+            string label,
+            string nicDeviceArg,
+            bool restartNetBeforeFetch,
+            string url,
+            string outPath)
+        {
+            string baseEsp = Path.Combine(repoRoot, "artifacts", "basalt-base-esp.img");
+            string nvmeImg = Path.Combine(repoRoot, "artifacts", $"basalt-{label}-nvme.img");
+            string ovmfCode = "/usr/share/edk2/x64/OVMF_CODE.4m.fd";
+            string ovmfVarsSrc = "/usr/share/edk2/x64/OVMF_VARS.4m.fd";
+            string ovmfVarsDst = Path.Combine(repoRoot, "artifacts", $"OVMF_VARS.{label}.fd");
+            string serialLog = Path.Combine(repoRoot, "artifacts", $"serial-{label}.log");
+            string qmpSock = Path.Combine(repoRoot, "artifacts", $"qmp-{label}.sock");
+
+            File.Copy(ovmfVarsSrc, ovmfVarsDst, overwrite: true);
+            if (File.Exists(serialLog))
+            {
+                File.Delete(serialLog);
+            }
+            if (File.Exists(qmpSock))
+            {
+                File.Delete(qmpSock);
+            }
+            using (var fs = new FileStream(nvmeImg, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                fs.SetLength(64L * 1024L * 1024L);
+            }
+
+            using var ioHarness = new QemuIoPeerHarness(repoRoot, enableHidQmp: false);
+            bool useKvm = ProcessRunner.CanAccessKvm();
+            var psi = new ProcessStartInfo("qemu-system-x86_64")
+            {
+                WorkingDirectory = repoRoot,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            string[] args =
+            [
+                "-nodefaults",
+                "-display", "none",
+                "-vga", "std",
+                "-monitor", "none",
+                "-no-reboot",
+                "-machine", "q35,kernel-irqchip=split,i8042=off",
+                "-smp", "4",
+                "-m", "512M",
+                "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
+                "-drive", $"if=pflash,format=raw,file={ovmfVarsDst}",
+                "-drive", $"if=none,id=esp,format=raw,file={baseEsp}",
+                "-device", "virtio-blk-pci,drive=esp,bootindex=1",
+                "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
+                "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
+                "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                "-device", "qemu-xhci,id=xhci,msix=on",
+                "-device", "usb-kbd,bus=xhci.0",
+                "-netdev", $"socket,id=net0,udp=127.0.0.1:{ioHarness.HostPort},localaddr=127.0.0.1:{ioHarness.QemuPort}",
+                "-device", nicDeviceArg,
+                "-qmp", $"unix:{qmpSock},server=on,wait=off",
+                "-serial", $"file:{serialLog}",
+                "-boot", "strict=on",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-accel", useKvm ? "kvm" : "tcg",
+                "-cpu", useKvm ? "host,+x2apic,+tsc-deadline" : "max"
+            ];
+            foreach (string a in args)
+            {
+                psi.ArgumentList.Add(a);
+            }
+
+            Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) for Shippable Base OS HTTPS ({label}, {nicDeviceArg})...");
+            using Process proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to start QEMU for {label}");
+            proc.StandardInput.Close();
+            proc.BeginOutputReadLine();
+            proc.BeginErrorReadLine();
+
+            try
+            {
+                WaitForSerialMarker(proc, serialLog, "[PASS] BOOT_READY", 20000);
+                if (restartNetBeforeFetch)
+                {
+                    SendQmpCommandLines(qmpSock, ["service restart NET.IP"]);
+                    Thread.Sleep(1400);
+                }
+                SendQmpCommandLines(
+                    qmpSock,
+                    [
+                        "net status",
+                        "net dhcp",
+                        $"net fetch {url} out:{outPath}"
+                    ]);
+
+                ioHarness.WaitForHttpsResponses(1, 20000);
+                Thread.Sleep(250);
+                SendQmpCommandLines(qmpSock, ["volume sync", "system halt"]);
+
+                if (!proc.WaitForExit(15000))
+                {
+                    proc.Kill(entireProcessTree: true);
+                    throw new InvalidOperationException($"Shippable Base OS ({label}) did not halt after `system halt`");
+                }
+                proc.WaitForExit();
+                if (proc.ExitCode != 33)
+                {
+                    string log = File.Exists(serialLog) ? File.ReadAllText(serialLog) : string.Empty;
+                    Console.Error.WriteLine(log);
+                    throw new InvalidOperationException($"Shippable Base OS ({label}) expected exit 33, got {proc.ExitCode}");
+                }
+
+                string serialOutput = File.ReadAllText(serialLog);
+                List<TelemetryEvent> events = TelemetryParser.Parse(serialOutput);
+                AssertCommonEarlyBootEvents(events, label);
+                TelemetryEvent handoff = TelemetryParser.RequirePass(events, "boot", "root_handoff");
+                if (handoff.GetUInt64("images_verified") != 7)
+                {
+                    throw new InvalidOperationException($"Shippable Base OS ({label}) expected images_verified=7, got {handoff.GetUInt64("images_verified")}");
+                }
+                AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+                if (TelemetryParser.RequirePass(events, "boot", "ready").GetUInt64("auto_halt") != 0)
+                {
+                    throw new InvalidOperationException($"Shippable Base OS ({label}) ready event expected auto_halt=0");
+                }
+
+                byte[] diskBytes = ReadDiskPrefixBytes(nvmeImg, 16 * 1024 * 1024);
+                ulong sb0 = BitConverter.ToUInt64(diskBytes, 0);
+                ulong sb1 = BitConverter.ToUInt64(diskBytes, 4096);
+                if (sb0 != 0xBA5A174653563032UL && sb1 != 0xBA5A174653563032UL)
+                {
+                    throw new InvalidOperationException($"Shippable Base OS ({label}) NVMe disk missing BasaltFS v2 superblock magic (sb0=0x{sb0:X16}, sb1=0x{sb1:X16})");
+                }
+                if (diskBytes.AsSpan().IndexOf("basalt_pkg_index_v1"u8) < 0)
+                {
+                    throw new InvalidOperationException($"Shippable Base OS ({label}) NVMe disk missing persisted TLS 1.3 HTTPS payload 'basalt_pkg_index_v1'");
+                }
+                Console.WriteLine($"[VERIFY] QEMU Shippable Base OS HTTPS ({label}, restart={restartNetBeforeFetch}) ok (images=7, exit=33, delta=0)");
+            }
+            finally
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+                if (File.Exists(qmpSock))
+                {
+                    File.Delete(qmpSock);
+                }
+            }
         }
 
         /// <summary>Boots artifacts/basalt-base-esp.img with UEFI GOP and USB keyboard, runs `pkg list` and `system halt` over QMP, and verifies exit 33 and zero leaks.</summary>

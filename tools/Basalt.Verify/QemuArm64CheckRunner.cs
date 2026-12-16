@@ -348,7 +348,7 @@ namespace Basalt.Verify
             }
         }
 
-        /// <summary>Boots ARM64 Shippable Base OS with NVMe, xHCI USB keyboard, and QMP, writes a file to BasaltFS, syncs, halts cleanly, and verifies on-disk persistence.</summary>
+        /// <summary>Boots ARM64 Shippable Base OS with NVMe, Intel e1000e behind SMMUv3, xHCI USB keyboard, and QMP, fetches an HTTPS TLS 1.3 payload and writes a file to BasaltFS, syncs, halts cleanly, and verifies on-disk persistence.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="qemuPath">Path to qemu-system-aarch64.</param>
         /// <param name="firmwarePath">Path to edk2-aarch64 firmware.</param>
@@ -370,21 +370,32 @@ namespace Basalt.Verify
                 File.Delete(qmpSock);
             }
 
+            using var ioHarness = new QemuIoPeerHarness(repoRoot, enableHidQmp: false);
             List<string> args = BuildCommonArm64Args(firmwarePath, isPflashRaw, baseEsp, serialLog, enableSmmuV3: true);
             args.AddRange([
                 "-device", "ramfb",
                 "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
                 "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                "-netdev", $"socket,id=net0,udp=127.0.0.1:{ioHarness.HostPort},localaddr=127.0.0.1:{ioHarness.QemuPort}",
+                "-device", "e1000e,netdev=net0,rombar=0",
                 "-device", "qemu-xhci,id=xhci,msix=on",
                 "-device", "usb-kbd,bus=xhci.0",
                 "-qmp", $"unix:{qmpSock},server=on,wait=off"
             ]);
 
-            Console.WriteLine("[VERIFY] Launching QEMU ARM64 (TCG) for Shippable Base OS interactive (ramfb+NVMe+xHCI)...");
+            Console.WriteLine("[VERIFY] Launching QEMU ARM64 (TCG) for Shippable Base OS interactive (ramfb+NVMe+e1000e+xHCI)...");
             using Process proc = StartQemu(qemuPath, args, repoRoot);
             try
             {
                 WaitForSerialMarker(proc, serialLog, "[PASS] BOOT_READY", 90000);
+                SendQmpCommandLines(
+                    qmpSock,
+                    [
+                        "net dhcp",
+                        "net fetch https://pkg.basalt.os/v1/index.json out:/users/default/work/arm64_https.json"
+                    ]);
+                ioHarness.WaitForHttpsResponses(1, 45000);
+                Thread.Sleep(400);
                 SendQmpCommandLines(
                     qmpSock,
                     [
@@ -423,11 +434,12 @@ namespace Basalt.Verify
                 {
                     throw new InvalidOperationException($"ARM64 Base OS NVMe disk missing BasaltFS v2 superblock magic (sb0=0x{sb0:X16}, sb1=0x{sb1:X16})");
                 }
-                if (diskBytes.AsSpan().IndexOf("arm64_nvme_ok"u8) < 0)
+                ReadOnlySpan<byte> diskSpan = diskBytes.AsSpan();
+                if (diskSpan.IndexOf("arm64_nvme_ok"u8) < 0 || diskSpan.IndexOf("basalt_pkg_index_v1"u8) < 0)
                 {
-                    throw new InvalidOperationException("ARM64 Base OS NVMe disk missing persisted file payload 'arm64_nvme_ok'");
+                    throw new InvalidOperationException("ARM64 Base OS NVMe disk missing persisted file or HTTPS payload");
                 }
-                Console.WriteLine("[VERIFY] QEMU ARM64 Shippable Base OS interactive (ramfb+NVMe+xHCI+BasaltFS persistence) ok (images=7, delta=0)");
+                Console.WriteLine("[VERIFY] QEMU ARM64 Shippable Base OS interactive (ramfb+NVMe+e1000e HTTPS+xHCI+BasaltFS persistence) ok (images=7, delta=0)");
             }
             finally
             {
