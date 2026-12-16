@@ -24,7 +24,7 @@ No. Only Ring 0 (~26k lines) and root Supervisor (~2.5k lines) hold machine-wide
 
 ## Can `C#` and `.NET` NativeAOT power a full OS?
 
-Yes. Unlike interpreted or JIT-based managed OS attempts with global GC pauses, Basalt compiles Ring-0 `C#` and Ring-3 `G#` ahead of time into native `x86_64` machine code. Ring 0 has zero garbage collection, and each Ring-3 service uses a private local heap reclaimed instantly on exit or restart.
+Yes. Unlike interpreted or JIT-based managed OS attempts with global GC pauses, Basalt compiles Ring-0 `C#` and Ring-3 `G#` ahead of time into native `x86_64` and `ARM64` machine code. Ring 0 has zero garbage collection, and each Ring-3 service uses a private local heap reclaimed instantly on exit or restart.
 
 ## Why are `clang`, `lld-link`, and `ld.lld` needed if Basalt avoids C dependencies?
 

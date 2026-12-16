@@ -1,0 +1,684 @@
+{
+  "schemaVersion": 1,
+  "metrics": {
+    "frozenSyscallCount": 15,
+    "baseSipCount": 7,
+    "compiledAssemblyCount": 29,
+    "hostTestSuiteCount": 25,
+    "trackedProjectCount": 30
+  },
+  "baseEspFiles": [
+    "AHCI.EXE",
+    "BOOT.CFG",
+    "CONSOLE.EXE",
+    "FS.EXE",
+    "NET.EXE",
+    "NVME.EXE",
+    "SUPERVISOR.EXE",
+    "XHCI.EXE"
+  ],
+  "consoleNouns": [
+    "system",
+    "service",
+    "task",
+    "device",
+    "volume",
+    "file",
+    "window",
+    "cap",
+    "pkg",
+    "net",
+    "install"
+  ],
+  "projects": [
+    {
+      "path": "src/Basalt.Kernel/Basalt.Kernel.csproj",
+      "tier": "ring0",
+      "baseEspBinary": "",
+      "role": "Dual-architecture x86_64 and ARM64 Ring-0 capability microkernel (BOOTX64.EFI and BOOTAA64.EFI)"
+    },
+    {
+      "path": "src/Basalt.ZeroCore/Basalt.ZeroCore.csproj",
+      "tier": "ring0",
+      "baseEspBinary": "",
+      "role": "NoStdLib primitive and metadata core for Ring-0 C# and Ring-3 G#"
+    },
+    {
+      "path": "tests/Basalt.Kernel.Tests/Basalt.Kernel.Tests.csproj",
+      "tier": "test",
+      "baseEspBinary": "",
+      "role": "25-suite dual-target Linux host unit, 100k ABI model-checker, and 50k fuzzer runner"
+    },
+    {
+      "path": "tools/Basalt.ImageBuilder/Basalt.ImageBuilder.csproj",
+      "tier": "tool",
+      "baseEspBinary": "",
+      "role": "Deterministic NativeAOT kernel and SIP builder, Authenticode and ML-DSA-65 signer, and GPT/FAT32 packer"
+    },
+    {
+      "path": "tools/Basalt.Verify/Basalt.Verify.csproj",
+      "tier": "tool",
+      "baseEspBinary": "",
+      "role": "Reproducibility, XML-doc, source-hygiene, invariant, Base OS catalog, and QEMU verification runner"
+    },
+    {
+      "path": "user/Base/Basalt.ConsoleCore/Basalt.ConsoleCore.gsproj",
+      "tier": "base",
+      "baseEspBinary": "",
+      "role": "Structured noun-verb command parser, table pipe evaluator, package CLI, and A/B ESP installer core"
+    },
+    {
+      "path": "user/Base/Basalt.Sip.AhciDriver/Basalt.Sip.AhciDriver.gsproj",
+      "tier": "base",
+      "baseEspBinary": "AHCI.EXE",
+      "role": "IOMMU-isolated PCIe SATA AHCI block driver serving BLK.AHCI"
+    },
+    {
+      "path": "user/Base/Basalt.Sip.Console/Basalt.Sip.Console.gsproj",
+      "tier": "base",
+      "baseEspBinary": "CONSOLE.EXE",
+      "role": "UEFI GOP HiDPI administrative console for the Shippable Base OS"
+    },
+    {
+      "path": "user/Base/Basalt.Sip.Fs/Basalt.Sip.Fs.gsproj",
+      "tier": "base",
+      "baseEspBinary": "FS.EXE",
+      "role": "Crash-consistent BasaltFS v2 Copy-on-Write root filesystem service serving FS.ROOT"
+    },
+    {
+      "path": "user/Base/Basalt.Sip.Network/Basalt.Sip.Network.gsproj",
+      "tier": "base",
+      "baseEspBinary": "NET.EXE",
+      "role": "IOMMU-isolated PCIe and USB NIC, IPv4/IPv6, DHCPv4, DNS, TCP, TLS 1.3, and HTTPS service serving NET.IP"
+    },
+    {
+      "path": "user/Base/Basalt.Sip.NvmeDriver/Basalt.Sip.NvmeDriver.gsproj",
+      "tier": "base",
+      "baseEspBinary": "NVME.EXE",
+      "role": "IOMMU-isolated PCIe NVMe and RAMDisk block service serving BLK.NVME"
+    },
+    {
+      "path": "user/Base/Basalt.Sip.Supervisor/Basalt.Sip.Supervisor.gsproj",
+      "tier": "base",
+      "baseEspBinary": "SUPERVISOR.EXE",
+      "role": "Root capability service broker, crash-respawn supervisor, and signed .bpkg service host serving SUP.DIR"
+    },
+    {
+      "path": "user/Base/Basalt.Sip.UsbInput/Basalt.Sip.UsbInput.gsproj",
+      "tier": "base",
+      "baseEspBinary": "XHCI.EXE",
+      "role": "PCIe USB xHCI 1.2 host controller, hub, HID.IN input, BLK.USB storage, and NET.USB Ethernet driver"
+    },
+    {
+      "path": "user/Packages/Basalt.Pkg.KeyValueService/Basalt.Pkg.KeyValueService.gsproj",
+      "tier": "package",
+      "baseEspBinary": "",
+      "role": "Reference dual-architecture signed .bpkg dynamic Ring-3 service (SVC.KV)"
+    },
+    {
+      "path": "user/Packages/Basalt.Sip.Compositor/Basalt.Sip.Compositor.gsproj",
+      "tier": "package",
+      "baseEspBinary": "",
+      "role": "Optional multi-window Vulkan desktop compositor package serving UI.COMP"
+    },
+    {
+      "path": "user/Packages/Basalt.Sip.GpuDriver/Basalt.Sip.GpuDriver.gsproj",
+      "tier": "package",
+      "baseEspBinary": "",
+      "role": "Optional hardware-jailed Ring-3 Vulkan GPU driver capsule package serving GPU.VK"
+    },
+    {
+      "path": "user/Packages/Basalt.Sip.PicoHost/Basalt.Sip.PicoHost.gsproj",
+      "tier": "package",
+      "baseEspBinary": "",
+      "role": "Optional Drawbridge foreign Library-OS host package for Linux ELF64 and Win64 PE32+ Pico-processes"
+    },
+    {
+      "path": "user/Packages/Basalt.Sip.Shell/Basalt.Sip.Shell.gsproj",
+      "tier": "package",
+      "baseEspBinary": "",
+      "role": "Optional graphical desktop session and inspector window package"
+    },
+    {
+      "path": "user/Sdk/Basalt.Sdk/Basalt.Sdk.gsproj",
+      "tier": "sdk",
+      "baseEspBinary": "",
+      "role": "Ring-3 syscall bindings, zero-copy session-ring protocols, Authenticode, and ML-DSA-65 .bpkg primitives"
+    },
+    {
+      "path": "user/Sdk/Interop/Basalt.Sip.Heap/Basalt.Sip.Heap.csproj",
+      "tier": "sdk",
+      "baseEspBinary": "",
+      "role": "Explicit per-SIP VMO arena object release bridge"
+    },
+    {
+      "path": "user/Sdk/Interop/Basalt.ZeroCore.InteropServices/Basalt.ZeroCore.InteropServices.csproj",
+      "tier": "sdk",
+      "baseEspBinary": "",
+      "role": "System.Runtime.InteropServices type-forwarding facade to Basalt.ZeroCore"
+    },
+    {
+      "path": "user/Sdk/Interop/Basalt.ZeroCore.SystemRuntime/Basalt.ZeroCore.SystemRuntime.csproj",
+      "tier": "sdk",
+      "baseEspBinary": "",
+      "role": "System.Runtime type-forwarding facade to Basalt.ZeroCore"
+    },
+    {
+      "path": "user/Sdk/Runtime/Basalt.Sip.Runtime/Basalt.Sip.Runtime.csproj",
+      "tier": "sdk",
+      "baseEspBinary": "",
+      "role": "Per-SIP VMO-backed local heap and .NET 11 ReadyToRun dispatch runtime"
+    },
+    {
+      "path": "user/Verify/Basalt.Sip.AbiClient/Basalt.Sip.AbiClient.gsproj",
+      "tier": "verify",
+      "baseEspBinary": "",
+      "role": "Frozen 15-call Ring-0 ABI V1 compatibility verification client"
+    },
+    {
+      "path": "user/Verify/Basalt.Sip.AbiFuzzer/Basalt.Sip.AbiFuzzer.gsproj",
+      "tier": "verify",
+      "baseEspBinary": "",
+      "role": "10M-call Ring-3 adversarial syscall and SMAP fuzzer"
+    },
+    {
+      "path": "user/Verify/Basalt.Sip.ChaosInspector/Basalt.Sip.ChaosInspector.gsproj",
+      "tier": "verify",
+      "baseEspBinary": "",
+      "role": "Mid-DMA kill chaos loop and FreezeOnFault snapshot inspector"
+    },
+    {
+      "path": "user/Verify/Basalt.Sip.Diagnostics/Basalt.Sip.Diagnostics.gsproj",
+      "tier": "verify",
+      "baseEspBinary": "",
+      "role": "Relocated PE32+ GOP handoff, PCIe ReBAR, and SipRuntime verification binary"
+    },
+    {
+      "path": "user/Verify/Basalt.Sip.KernelChecks/Basalt.Sip.KernelChecks.gsproj",
+      "tier": "verify",
+      "baseEspBinary": "",
+      "role": "Ring-3 live kernel verification suite (KERNCHK.EXE)"
+    },
+    {
+      "path": "user/Verify/Basalt.Sip.RingBench/Basalt.Sip.RingBench.gsproj",
+      "tier": "verify",
+      "baseEspBinary": "",
+      "role": "16-thread SMP zero-copy IPC ring throughput and vector/TLS preservation benchmark"
+    },
+    {
+      "path": "user/Verify/Basalt.Sip.SystemQualification/Basalt.Sip.SystemQualification.gsproj",
+      "tier": "verify",
+      "baseEspBinary": "",
+      "role": "End-to-end Ring-3 system qualification harness (SYSQUAL.EXE)"
+    }
+  ],
+  "capabilities": [
+    {
+      "id": "sec-csprng",
+      "title": "Hardware CSPRNG and Entropy Pool",
+      "area": "Security & Time",
+      "tier": "base",
+      "status": "missing",
+      "owner": "BOOT*.EFI + NET.EXE + SUPERVISOR.EXE",
+      "currentState": "Tls13Client.GenerateEntropy32 hashes TSC, MAC, IP, and a counter with zero hardware entropy.",
+      "requirement": "Seed BasaltBootInfo via EFI_RNG_PROTOCOL and mix RDRAND/RDSEED (x64) or RNDR (ARM64) into a reseeded CSPRNG.",
+      "files": [
+        "user/Base/Basalt.Sip.Network/Tls13Client.gs",
+        "src/Basalt.Kernel/Uefi"
+      ],
+      "codeAnchors": [
+        {
+          "file": "user/Base/Basalt.Sip.Network/Tls13Client.gs",
+          "text": "private func GenerateEntropy32(domainTag uint64, out32[]uint8) void"
+        },
+        {
+          "file": "user/Base/Basalt.Sip.Network/Tls13Client.gs",
+          "text": "private var _rngCounter uint64 = 1UL"
+        }
+      ]
+    },
+    {
+      "id": "sec-utc-clock",
+      "title": "Wall-Clock UTC Time, RTC, and SNTP",
+      "area": "Security & Time",
+      "tier": "base",
+      "status": "missing",
+      "owner": "BOOT*.EFI + NET.EXE + FS.EXE",
+      "currentState": "Only monotonic TSC and CNTPCT ticks exist with zero UTC calendar clock.",
+      "requirement": "Read UEFI GetTime into BasaltBootInfo at boot, add SNTP sync in NET.EXE, and stamp BasaltFS v2 inodes and X.509 expiry checks.",
+      "files": [
+        "src/Basalt.Kernel/Uefi",
+        "user/Base/Basalt.Sip.Network",
+        "user/Base/Basalt.Sip.Fs/InodeTree.gs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "user/Base/Basalt.Sip.Fs/InodeTree.gs",
+          "text": "public const RecordSize uint64 = 128UL"
+        }
+      ]
+    },
+    {
+      "id": "pkg-kindapp-cli",
+      "title": "Foreground Native KindApp CLI Execution",
+      "area": "Packages & Updates",
+      "tier": "base",
+      "status": "missing",
+      "owner": "CONSOLE.EXE + SUPERVISOR.EXE",
+      "currentState": "CommandCompleter suggests pkg run while PkgCommandHandler rejects it, leaving only background KindService .bpkg execution.",
+      "requirement": "Support foreground native G# KindApp PE32+ launch with scoped capabilities and console stdin/stdout ring piping via pkg run.",
+      "files": [
+        "user/Base/Basalt.ConsoleCore/PkgCommandHandler.gs",
+        "user/Base/Basalt.ConsoleCore/CommandCompleter.gs",
+        "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "user/Base/Basalt.ConsoleCore/PkgCommandHandler.gs",
+          "text": "Unknown pkg verb. Try: list, info, install, upgrade, remove, verify, pack, keys"
+        },
+        {
+          "file": "user/Base/Basalt.ConsoleCore/CommandCompleter.gs",
+          "text": "MatchLiteralPrefix(\"run\", buf, vOff, vLen, dst, cap)"
+        }
+      ]
+    },
+    {
+      "id": "fs-multi-volume",
+      "title": "Multi-Volume Mount Table and /volumes/<label>",
+      "area": "Storage & Volumes",
+      "tier": "base",
+      "status": "missing",
+      "owner": "FS.EXE + CONSOLE.EXE",
+      "currentState": "FS.EXE mounts one singleton root BasaltFS v2 volume while /volumes has no mount router.",
+      "requirement": "Add volume list, mount, and unmount routing under /volumes/<label> for secondary disks, removable USB FAT32 drives, and KindFsDriver packages.",
+      "files": [
+        "user/Base/Basalt.Sip.Fs/FsProgram.gs",
+        "user/Base/Basalt.Sip.Fs/BasaltFsVolume.gs",
+        "user/Base/Basalt.ConsoleCore/CommandExecutor.gs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "user/Base/Basalt.Sip.Fs/FsProgram.gs",
+          "text": "let volume = BasaltFsVolume(dirEp, DirRingBase, preferredBackendTag)"
+        }
+      ]
+    },
+    {
+      "id": "pkg-remote-catalog",
+      "title": "Remote Package Catalog and Index Sync",
+      "area": "Packages & Updates",
+      "tier": "base",
+      "status": "missing",
+      "owner": "CONSOLE.EXE + SUPERVISOR.EXE",
+      "currentState": "pkg install accepts local archive paths or explicit https:// URLs with manual keys and has no repository index.",
+      "requirement": "Add signed Tier-1 and Tier-2 catalog index sync and lookup (pkg sync, pkg search, pkg install <publisher>.<name>).",
+      "files": [
+        "user/Base/Basalt.ConsoleCore/PkgCommandHandler.gs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "user/Base/Basalt.ConsoleCore/PkgCommandHandler.gs",
+          "text": "private const MaxHttpsBpkgBytes uint64 = 2097152UL"
+        }
+      ]
+    },
+    {
+      "id": "con-headless-input",
+      "title": "Headless UART and Non-xHCI Laptop Input",
+      "area": "Input & Console",
+      "tier": "base",
+      "status": "missing",
+      "owner": "CONSOLE.EXE",
+      "currentState": "CONSOLE.EXE parks indefinitely when hidEp == 0, leaving headless servers and non-USB laptop keyboards without console input.",
+      "requirement": "Provide serial UART console input for headless hosts and a clean input fallback when no USB xHCI keyboard is attached.",
+      "files": [
+        "user/Base/Basalt.Sip.Console/ConsoleProgram.gs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "user/Base/Basalt.Sip.Console/ConsoleProgram.gs",
+          "text": "if hidEp == 0UL {"
+        }
+      ]
+    },
+    {
+      "id": "con-editor-ux",
+      "title": "Console Editor, Pager, Keymaps, and Accounts",
+      "area": "Input & Console",
+      "tier": "base",
+      "status": "missing",
+      "owner": "CONSOLE.EXE",
+      "currentState": "Base console uses a 160-character single-line prompt, US-QWERTY layout, hardcoded /users/default, and exposes window verbs without UI.COMP.",
+      "requirement": "Add a built-in file pager and text editor, keyboard layout tables, multi-user workspaces, and gate window verbs on UI.COMP availability.",
+      "files": [
+        "user/Base/Basalt.Sip.Console/ConsoleProgram.gs",
+        "user/Base/Basalt.ConsoleCore/CommandExecutor.gs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "user/Base/Basalt.Sip.Console/ConsoleProgram.gs",
+          "text": "private const MaxInputLen int32 = 160"
+        }
+      ]
+    },
+    {
+      "id": "net-webpki-tls",
+      "title": "Public WebPKI TLS 1.3 and HTTP Redirects",
+      "area": "Networking",
+      "tier": "base",
+      "status": "bounded",
+      "owner": "NET.EXE",
+      "currentState": "TLS 1.3 verifies Ed25519 X.509 chains with a manual 32-byte CA key and does not follow HTTP 301/302/307/308 redirects.",
+      "requirement": "Add ECDSA P-256/P-384 and RSA-PSS X.509 verifiers, a /system/keys/ root CA bundle, and bounded HTTPS redirect handling.",
+      "files": [
+        "user/Base/Basalt.Sip.Network/Tls13Client.gs",
+        "user/Base/Basalt.Sip.Network/X509Ed25519Verifier.gs",
+        "user/Base/Basalt.Sip.Network/HttpsClient.gs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "user/Base/Basalt.Sip.Network/X509Ed25519Verifier.gs",
+          "text": "public shared class X509Ed25519Verifier"
+        },
+        {
+          "file": "user/Base/Basalt.Sip.Network/HttpsClient.gs",
+          "text": "public shared class HttpsClient"
+        }
+      ]
+    },
+    {
+      "id": "net-tcp-multistream",
+      "title": "Multi-Socket TCP and Streaming Downloads",
+      "area": "Networking",
+      "tier": "base",
+      "status": "bounded",
+      "owner": "NET.EXE",
+      "currentState": "TcpConnection and Tls13Client are single-stream static singletons capped at 4 MiB in NET.IP (2 MiB in pkg) without inbound sockets or DHCP renewal.",
+      "requirement": "Support concurrent client and listener TCP/TLS sockets, stream large HTTPS downloads directly to BasaltFS v2 write streams, and renew DHCPv4 leases.",
+      "files": [
+        "user/Base/Basalt.Sip.Network/TcpConnection.gs",
+        "user/Base/Basalt.Sip.Network/NetworkProgram.gs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "user/Base/Basalt.Sip.Network/TcpConnection.gs",
+          "text": "public shared class TcpConnection"
+        },
+        {
+          "file": "user/Base/Basalt.Sip.Network/NetworkProgram.gs",
+          "text": "private const MaxPayloadMapBytes uint64 = 4194304UL"
+        }
+      ]
+    },
+    {
+      "id": "net-ipv6-global",
+      "title": "IPv6 Global Routing and Transport",
+      "area": "Networking",
+      "tier": "base",
+      "status": "bounded",
+      "owner": "NET.EXE",
+      "currentState": "IPv6 supports link-local fe80:: ICMPv6 echo, Neighbor Discovery, and DNS AAAA records without global routing or TCP over IPv6.",
+      "requirement": "Add ICMPv6 Router Advertisement SLAAC global prefix configuration and dual-stack TCP/TLS connections.",
+      "files": [
+        "user/Base/Basalt.Sip.Network/IpStackState.gs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "user/Base/Basalt.Sip.Network/IpStackState.gs",
+          "text": "public var LocalIpv6Hi uint64 = 0xFE80000000000000UL"
+        }
+      ]
+    },
+    {
+      "id": "pkg-host-scaling",
+      "title": "Dynamic Package Host Table Scaling",
+      "area": "Packages & Updates",
+      "tier": "base",
+      "status": "bounded",
+      "owner": "SUPERVISOR.EXE",
+      "currentState": "PackageServiceHost enforces hybrid Ed25519 + ML-DSA-65 verification within fixed 16-package, 8-service, and 4 MiB archive caps.",
+      "requirement": "Scale installed package and dynamic service tables dynamically on SipHeap and support streamed .bpkg extraction above 4 MiB.",
+      "files": [
+        "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs",
+          "text": "private const MaxPackages int32 = 16"
+        },
+        {
+          "file": "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs",
+          "text": "private const MaxDynServices int32 = 8"
+        }
+      ]
+    },
+    {
+      "id": "inst-ota-bundle",
+      "title": "Atomic Signed Base OS OTA Bundle Update",
+      "area": "Packages & Updates",
+      "tier": "base",
+      "status": "bounded",
+      "owner": "CONSOLE.EXE",
+      "currentState": "install update verifies Authenticode and updates individual local ESP binaries up to 2 MiB each.",
+      "requirement": "Support fetching and atomically staging a Tier-1 signed multi-binary Base OS release bundle into the inactive A/B ESP slot over HTTPS.",
+      "files": [
+        "user/Base/Basalt.ConsoleCore/SystemInstaller.gs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "user/Base/Basalt.ConsoleCore/SystemInstaller.gs",
+          "text": "private const MaxBootImageBytes uint64 = 2097152UL"
+        }
+      ]
+    },
+    {
+      "id": "hw-baremetal-field",
+      "title": "Multi-Vendor Bare-Metal Field Qualification",
+      "area": "Kernel & Boot",
+      "tier": "base",
+      "status": "bounded",
+      "owner": "BOOTX64.EFI + BOOTAA64.EFI",
+      "currentState": "Physical Intel VT-d boot and continuous halo-strix x64/ARM64 QEMU fuzzing pass while physical AMD-Vi and ARM64 SMMUv3 field runs remain pending.",
+      "requirement": "Qualify profile=hwcheck and non-destructive dual-boot install across physical Intel (VT-d), AMD (AMD-Vi), and ARM64 (SMMUv3) boards.",
+      "files": [
+        "src/Basalt.Kernel/Arch/x86_64/AmdViHardware.cs",
+        "src/Basalt.Kernel/Arch/Arm64/SmmuV3Hardware.cs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "src/Basalt.Kernel/Arch/x86_64/AmdViHardware.cs",
+          "text": "internal static unsafe class AmdViHardware"
+        },
+        {
+          "file": "src/Basalt.Kernel/Arch/Arm64/SmmuV3Hardware.cs",
+          "text": "internal static unsafe class SmmuV3Hardware"
+        }
+      ]
+    },
+    {
+      "id": "kern-microkernel",
+      "title": "Dual-Arch Capability Microkernel and Dynamic Scaling",
+      "area": "Kernel & Boot",
+      "tier": "base",
+      "status": "verified",
+      "owner": "BOOTX64.EFI + BOOTAA64.EFI",
+      "currentState": "Frozen 15-call zero-GC Ring-0 microkernel on x86-64-v1 and ARMv8.0-A scaling 1..1,024 CPUs, 64 TiB RAM, and 2^20 handles/task.",
+      "requirement": "Preserve the frozen 15-call Ring-0 ABI, zero-GC execution, tickless scheduling, and double-entry KernelAudit conservation.",
+      "files": [
+        "src/Basalt.Kernel/Tasks/SyscallDispatcher.cs",
+        "src/Basalt.Kernel/Memory/PhysicalAllocator.cs"
+      ],
+      "codeAnchors": []
+    },
+    {
+      "id": "kern-iommu",
+      "title": "Default-Deny IOMMU Jail and MSI/MSI-X Mediation",
+      "area": "Kernel & Boot",
+      "tier": "base",
+      "status": "verified",
+      "owner": "BOOTX64.EFI + BOOTAA64.EFI",
+      "currentState": "Active Intel VT-d, AMD-Vi, and ARM64 SMMUv3 isolation with RMRR/IVMD unity maps, MSI/MSI-X mediation, and IOTLB timeout quarantine.",
+      "requirement": "Fail closed without hardware IOMMU and block all Ring-3 direct access to MSI-X Table and PBA pages.",
+      "files": [
+        "src/Basalt.Kernel/Io/IommuDomainStore.cs",
+        "src/Basalt.Kernel/Io/IommuIrqStore.cs"
+      ],
+      "codeAnchors": []
+    },
+    {
+      "id": "kern-flight-recorder",
+      "title": "Black-Box Flight Recorder, QR Cards, S5, and hwcheck",
+      "area": "Kernel & Boot",
+      "tier": "base",
+      "status": "verified",
+      "owner": "BOOT*.EFI + Base SIPs",
+      "currentState": "4 KiB BFLT0001 flight recorder, LASTBOOT.LOG persistence, Version-4 GOP QR cards, read-only profile=hwcheck, and ACPI S5/PSCI power-off.",
+      "requirement": "Produce self-contained zero-serial diagnostics and safe non-destructive hardware checks on arbitrary 64-bit UEFI machines.",
+      "files": [
+        "src/Basalt.Kernel/Audit/FlightRecorder.cs",
+        "src/Basalt.Kernel/Platform/AcpiFadtS5.cs"
+      ],
+      "codeAnchors": []
+    },
+    {
+      "id": "inst-secureboot-ab",
+      "title": "A/B Dual-Boot USB Installer and UEFI Secure Boot",
+      "area": "Packages & Updates",
+      "tier": "base",
+      "status": "verified",
+      "owner": "CONSOLE.EXE + BOOT*.EFI",
+      "currentState": "Pure-C#/G# PE32+ RSA-2048 Authenticode, PK/KEK/db enrollment, DiskProvisionGuard foreign lockout, Boot005A NVRAM, and BASALT.PREV fallback.",
+      "requirement": "Install and update Base OS non-destructively alongside foreign OS partitions under active UEFI Secure Boot.",
+      "files": [
+        "user/Base/Basalt.ConsoleCore/SystemInstaller.gs",
+        "src/Basalt.Kernel/Uefi/UefiBootVariables.cs"
+      ],
+      "codeAnchors": []
+    },
+    {
+      "id": "fs-basaltfs-v2",
+      "title": "BasaltFS v2 Copy-on-Write Root Filesystem",
+      "area": "Storage & Volumes",
+      "tier": "base",
+      "status": "verified",
+      "owner": "FS.EXE",
+      "currentState": "Dual-superblock CoW volume up to 16 TiB, 8.38M inodes, hashed 255B UTF-8 dirs, 5 pinned root dirs, 32 scoped sessions, and multi-GiB streaming.",
+      "requirement": "Provide crash-consistent Copy-on-Write root storage with capability-scoped subtree sessions and zero fsck replay.",
+      "files": [
+        "user/Base/Basalt.Sip.Fs/BasaltFsVolume.gs",
+        "user/Base/Basalt.Sip.Fs/InodeTree.gs"
+      ],
+      "codeAnchors": []
+    },
+    {
+      "id": "blk-nvme-ahci-usb",
+      "title": "IOMMU-Isolated NVMe, SATA AHCI, and USB Block Services",
+      "area": "Storage & Volumes",
+      "tier": "base",
+      "status": "verified",
+      "owner": "NVME.EXE + AHCI.EXE + XHCI.EXE",
+      "currentState": "Multi-client zero-copy NVMe, SATA AHCI, USB BOT mass storage, and 64 MiB RAMDisk block services with live crash respawn.",
+      "requirement": "Expose standard PCIe and USB block storage strictly in Ring 3 behind hardware IOMMU DMA isolation.",
+      "files": [
+        "user/Base/Basalt.Sip.NvmeDriver/NvmeBlockService.gs",
+        "user/Base/Basalt.Sip.AhciDriver/AhciController.gs"
+      ],
+      "codeAnchors": []
+    },
+    {
+      "id": "usb-xhci-hid",
+      "title": "Multi-Controller xHCI USB Hubs and HID Input",
+      "area": "Input & Console",
+      "tier": "base",
+      "status": "verified",
+      "owner": "XHCI.EXE",
+      "currentState": "Up to 4 PCIe xHCI 1.2 controllers, USB 2.0/3.0 hubs, live hotplug/unplug, multi-device HID keyboard/mouse, and USB Ethernet bridge.",
+      "requirement": "Provide universal Ring-3 USB 2.0/3.x controller, hub, HID input, mass storage, and USB Ethernet support.",
+      "files": [
+        "user/Base/Basalt.Sip.UsbInput/XhciController.gs",
+        "user/Base/Basalt.Sip.UsbInput/UsbInputProgram.gs"
+      ],
+      "codeAnchors": []
+    },
+    {
+      "id": "net-nic-ipv4-dns",
+      "title": "Physical PCI/USB NIC Drivers, DHCPv4, and DNS",
+      "area": "Networking",
+      "tier": "base",
+      "status": "verified",
+      "owner": "NET.EXE",
+      "currentState": "IOMMU-jailed virtio-net, Intel e1000e/igb/igc, Realtek RTL8111/8168/8125, and USB Ethernet with ARP, ICMPv4, DHCPv4, and DNS caching.",
+      "requirement": "Deliver reliable Ring-3 wired Ethernet connectivity across common PCIe and USB adapters.",
+      "files": [
+        "user/Base/Basalt.Sip.Network/NetLinkManager.gs",
+        "user/Base/Basalt.Sip.Network/DnsResolver.gs"
+      ],
+      "codeAnchors": []
+    },
+    {
+      "id": "ver-catalog-audit",
+      "title": "Automated Base OS Catalog and Doc Drift Gate",
+      "area": "Kernel & Boot",
+      "tier": "base",
+      "status": "verified",
+      "owner": "tools/Basalt.Verify",
+      "currentState": "BaseOsCatalogAudit validates docs/base-os-catalog.json against all 30 projects, 7 Base SIP ESP binaries, console nouns, code anchors, and docs.",
+      "requirement": "Reject undocumented Base OS tier additions, stale doc counts, and untracked capability state changes on every verify.sh run.",
+      "files": [
+        "docs/base-os-catalog.json",
+        "tools/Basalt.Verify/BaseOsCatalogAudit.cs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "tools/Basalt.Verify/BaseOsCatalogAudit.cs",
+          "text": "internal static class BaseOsCatalogAudit"
+        }
+      ]
+    },
+    {
+      "id": "pkg-tier-desktop",
+      "title": "Desktop Compositor, Window Shell, and GUI Apps",
+      "area": "Package Tier Boundary",
+      "tier": "package",
+      "status": "verified",
+      "owner": "COMP.EXE + SHELL.EXE (.bpkg)",
+      "currentState": "Multi-window Vulkan compositor (UI.COMP) and graphical desktop shell live strictly under user/Packages/ outside the Base ESP.",
+      "requirement": "Exclude windowing, compositors, and GUI apps from the Base OS ESP and install them into /pkgs/ as signed .bpkg bundles.",
+      "files": [
+        "user/Packages/Basalt.Sip.Compositor",
+        "user/Packages/Basalt.Sip.Shell"
+      ],
+      "codeAnchors": []
+    },
+    {
+      "id": "pkg-tier-vulkan-gpu",
+      "title": "3D Vulkan GPU Driver Capsules",
+      "area": "Package Tier Boundary",
+      "tier": "package",
+      "status": "verified",
+      "owner": "GPUDRV.EXE (.bpkg)",
+      "currentState": "Hardware-jailed Ring-3 Vulkan GPU capsule (GPU.VK) lives strictly under user/Packages/ while Base OS uses UEFI GOP only.",
+      "requirement": "Keep vendor 3D GPU drivers and Vulkan ICD capsules strictly out of Ring 0 and the Base OS ESP.",
+      "files": [
+        "user/Packages/Basalt.Sip.GpuDriver"
+      ],
+      "codeAnchors": []
+    },
+    {
+      "id": "pkg-tier-personalities-drivers",
+      "title": "Foreign OS Personalities, Foreign FS, Wi-Fi, Audio, and JIT",
+      "area": "Package Tier Boundary",
+      "tier": "package",
+      "status": "verified",
+      "owner": "PICOHOST.EXE + .bpkg drivers",
+      "currentState": "Linux ELF64 and Win64 PE32+/DX12 Drawbridge host lives under user/Packages/, with foreign FS, Wi-Fi, audio, and JIT scoped to /pkgs/.",
+      "requirement": "Keep foreign OS layers, foreign filesystems, wireless/audio stacks, and dynamic .NET JIT strictly out of the Base OS.",
+      "files": [
+        "user/Packages/Basalt.Sip.PicoHost",
+        "user/Packages/Basalt.Pkg.KeyValueService"
+      ],
+      "codeAnchors": []
+    }
+  ]
+}
