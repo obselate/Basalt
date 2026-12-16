@@ -32,6 +32,9 @@ public shared class SipServiceProtocol {
     /// 8-byte little-endian ASCII service tag for the Ring-3 USB Mass Storage block driver (BLK.USB).
     public const ServiceTagBlockUsb uint64 = 0x004253552E4B4C42UL
 
+    /// 8-byte little-endian ASCII service tag for the Ring-3 USB Ethernet packet bridge (NET.USB).
+    public const ServiceTagNetUsb uint64 = 0x004253552E54454EUL
+
     /// 8-byte little-endian ASCII service tag for the root BasaltFS v2 service (FS.ROOT).
     public const ServiceTagFsRoot uint64 = 0x00544F4F522E5346UL
 
@@ -80,6 +83,18 @@ public shared class SipServiceProtocol {
     /// RPC status code indicating an unrecognized or unsupported volume or file format.
     public const RpcErrUnsupportedFormat int32 = -14
 
+    /// RPC status code indicating a DNS query returned NXDOMAIN or no matching address records.
+    public const RpcErrDnsNotFound int32 = -15
+
+    /// RPC status code indicating TLS certificate signature or trust anchor verification failed.
+    public const RpcErrTlsUntrustedCert int32 = -16
+
+    /// RPC status code indicating TLS certificate SAN hostname verification failed.
+    public const RpcErrTlsHostnameMismatch int32 = -17
+
+    /// RPC status code indicating a TLS 1.3 protocol handshake or AEAD record verification failure.
+    public const RpcErrTlsHandshakeFailed int32 = -18
+
     /// Directory opcode requesting brokered peer-to-peer connection to a registered service tag.
     public const DirOpConnect uint32 = 1U
 
@@ -97,6 +112,9 @@ public shared class SipServiceProtocol {
 
     /// Supervisor control opcode forwarding a linearly transferred BLK.USB client session endpoint and ring VMO to XHCI.EXE.
     public const CtrlOpAcceptBlockClient uint32 = 11U
+
+    /// Supervisor control opcode forwarding a linearly transferred NET.USB packet bridge endpoint and 128 KiB ring VMO to XHCI.EXE.
+    public const CtrlOpAcceptNetClient uint32 = 12U
 
     /// Supervisor control opcode instructing a service to unbind hardware resources and exit cleanly.
     public const CtrlOpShutdown uint32 = 254U

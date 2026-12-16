@@ -157,6 +157,7 @@ public shared class UsbInputProgram {
 
         HidInputState.Reset()
         UsbMassStorage.ResetState()
+        UsbEthernetAdapter.ResetState()
         _ctrlCount = 0
         var lastErr uint64 = 0UL
         var cIdx int32 = 0
@@ -192,6 +193,9 @@ public shared class UsbInputProgram {
                 0UL
             }
         )
+        SipAbi.WriteU64(CtrlRingVaddr + 0x40UL, uint64(UsbEthernetAdapter.NicKind))
+        SipAbi.WriteU64(CtrlRingVaddr + 0x48UL, UsbEthernetAdapter.Mac48)
+        SipAbi.WriteU64(CtrlRingVaddr + 0x50UL, UsbEthernetAdapter.VendorDeviceId)
         SipAbi.MemoryFence()
         let _ = SipAbi.RingSignal(ctrlEp)
 
@@ -257,6 +261,18 @@ public shared class UsbInputProgram {
                         0UL,
                         0UL
                     )
+                } else if op == SipServiceProtocol.CtrlOpAcceptNetClient {
+                    let st = UsbEthernetAdapter.AcceptBridgeSession(ctrlEp)
+                    let _ = SipServiceProtocol.PushResponseAndSignal(
+                        ctrlEp,
+                        CtrlRingVaddr,
+                        st,
+                        reqId,
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL
+                    )
                 } else if op == SipServiceProtocol.CtrlOpShutdown {
                     let _ = SipServiceProtocol.PushResponseAndSignal(
                         ctrlEp,
@@ -309,6 +325,15 @@ public shared class UsbInputProgram {
                 c = c + 1
             }
 
+            if UsbEthernetAdapter.BridgeEp != 0UL {
+                if SipAbi.FastChannelPoll(UsbEthernetAdapter.BridgeEp) == -10L {
+                    UsbEthernetAdapter.CloseBridge()
+                    didWork = true
+                } else if UsbEthernetAdapter.FlushPendingTx() {
+                    didWork = true
+                }
+            }
+
             if didWork {
                 continue
             }
@@ -338,6 +363,10 @@ public shared class UsbInputProgram {
                     waitCount = waitCount + 1UL
                 }
                 c = c + 1
+            }
+            if UsbEthernetAdapter.BridgeEp != 0UL {
+                SipAbi.WriteU64(WaitArrayVaddr + (waitCount * 8UL), UsbEthernetAdapter.BridgeEp)
+                waitCount = waitCount + 1UL
             }
             SipAbi.MemoryFence()
 
@@ -392,12 +421,16 @@ public shared class UsbInputProgram {
                     }
                     c = c + 1
                 }
+                if UsbEthernetAdapter.BridgeEp != 0UL && SipAbi.FastChannelPoll(UsbEthernetAdapter.BridgeEp) == -10L {
+                    UsbEthernetAdapter.CloseBridge()
+                }
             } else if wSt != 0L {
                 break
             }
         }
 
         CloseAllClients()
+        UsbEthernetAdapter.Shutdown()
         UsbMassStorage.Shutdown()
         var sIdx int32 = 0
         while sIdx < _ctrlCount {
@@ -431,6 +464,28 @@ public shared class UsbInputProgram {
             return false
         }
         return _ctrls[ctrlIndex].SubmitBulkTransfer(slotId, dci, isIn, bufIova, byteLen)
+    }
+
+    /// Submits a synchronous USB Ethernet Bulk-OUT frame transfer on the specified active xHCI controller.
+    /// @param ctrlIndex Zero-based index of the owning xHCI controller.
+    /// @param slotId xHCI device Slot ID.
+    /// @param dci Bulk-OUT Device Context Index.
+    /// @param bufIova IOMMU-mapped DMA IOVA of the TX frame buffer.
+    /// @param byteLen Transfer byte length.
+    /// @param maxPkt Bulk-OUT endpoint maximum packet size in bytes.
+    /// @returns True when the Bulk-OUT transfer completed cleanly.
+    public func SubmitNetTxOnController(
+        ctrlIndex int32,
+        slotId uint32,
+        dci uint32,
+        bufIova uint64,
+        byteLen uint32,
+        maxPkt uint32
+    ) bool {
+        if ctrlIndex < 0 || ctrlIndex >= _ctrlCount {
+            return false
+        }
+        return _ctrls[ctrlIndex].SubmitNetTxTransfer(slotId, dci, bufIova, byteLen, maxPkt)
     }
 
     /// Writes a diagnostic startup failure code to the control ring, signals Supervisor, and releases bootstrap VMOs.

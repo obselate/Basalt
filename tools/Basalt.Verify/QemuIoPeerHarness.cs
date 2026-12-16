@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -7,14 +8,27 @@ using System.Threading;
 
 namespace Basalt.Verify
 {
-    /// <summary>Host-side L2 Ethernet peer over UDP and QMP HID injector verifying Ring-3 VirtIO-Net IPv4/ARP/ICMP/UDP/TCP and xHCI USB HID input.</summary>
+    /// <summary>Host-side L2 Ethernet peer over UDP and QMP HID injector verifying Ring-3 multi-NIC IPv4/IPv6/DHCP/DNS/ICMP/UDP/TCP/TLS 1.3 and xHCI USB HID input.</summary>
     internal sealed class QemuIoPeerHarness : IDisposable
     {
         /// <summary>Host gateway IPv4 address (10.0.2.2) answered by the virtual L2 peer.</summary>
         private const uint GatewayIp = 0x0A000202u;
 
+        /// <summary>Host DNS resolver IPv4 address (10.0.2.3) answered by the virtual L2 peer.</summary>
+        private const uint DnsIp = 0x0A000203u;
+
+        /// <summary>DHCPv4 lease address assigned to the guest (10.0.2.42) to verify dynamic IP reconfiguration.</summary>
+        internal const uint DhcpAssignedGuestIp = 0x0A00022Au;
+
         /// <summary>Fixed 6-byte gateway Ethernet MAC address (52:55:0A:00:02:02).</summary>
         private static readonly byte[] GatewayMac = [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02];
+
+        /// <summary>Fixed 16-byte host link-local IPv6 address (fe80::5055:0aff:fe00:0202).</summary>
+        private static readonly byte[] PeerIpv6 =
+        [
+            0xFE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x50, 0x55, 0x0A, 0xFF, 0xFE, 0x00, 0x02, 0x02
+        ];
 
         /// <summary>Expected ASCII trigger payload sent by the guest over UDP port 9100 to start QMP USB HID injection.</summary>
         private static readonly byte[] HidTriggerPayload = Encoding.ASCII.GetBytes("BASALT_HID_GO");
@@ -28,11 +42,17 @@ namespace Basalt.Verify
         /// <summary>Deterministic 34-byte HTTP response returned over TCP port 9101.</summary>
         private static readonly byte[] HttpResponsePayload = Encoding.ASCII.GetBytes("HTTP/1.0 200 OK\r\n\r\nBASALT_TCP_OK\r\n");
 
+        /// <summary>Deterministic 4,096-byte payload returned out-of-order after one dropped client segment on TCP port 9102.</summary>
+        private static readonly byte[] TcpStressPayload = BuildTcpStressPayload();
+
         /// <summary>Initial TCP sequence number chosen by the host peer for SYN-ACK replies.</summary>
         private const uint PeerTcpIss = 0x50607080u;
 
         /// <summary>Bound host UDP socket exchanging raw L2 Ethernet II frames with QEMU -netdev socket,udp.</summary>
         private readonly UdpClient _hostUdp;
+
+        /// <summary>True when UDP port 9100 should drive QMP USB HID injection on <see cref="QmpSocketPath"/>.</summary>
+        private readonly bool _enableHidQmp;
 
         /// <summary>Cancellation source signaling the background L2 receive thread to exit.</summary>
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
@@ -40,11 +60,17 @@ namespace Basalt.Verify
         /// <summary>Background worker thread processing incoming Ethernet II frames from QEMU.</summary>
         private readonly Thread _workerThread;
 
+        /// <summary>Active per-(clientPort, serverPort) TCP session state table.</summary>
+        private readonly Dictionary<uint, TcpSessionState> _tcpSessions = new Dictionary<uint, TcpSessionState>();
+
         /// <summary>Monotonic IPv4 identification counter for host-generated packets.</summary>
         private ushort _ipIdent = 1;
 
         /// <summary>Flag tracking whether QMP HID injection has already been executed for this QEMU run.</summary>
         private int _hidInjected;
+
+        /// <summary>Cumulative count of completed valid port-443 HTTPS responses emitted by this harness.</summary>
+        private int _completedHttpsResponses;
 
         /// <summary>Local UDP port bound by this harness (passed to QEMU udp=127.0.0.1:HostPort).</summary>
         internal int HostPort { get; }
@@ -55,20 +81,25 @@ namespace Basalt.Verify
         /// <summary>Unix domain socket path bound by QEMU QMP (-qmp unix:QmpSocketPath,server=on,wait=off).</summary>
         internal string QmpSocketPath { get; }
 
-        /// <summary>Allocates loopback UDP ports and QMP socket path, and starts the background L2 peer loop.</summary>
+        /// <summary>Number of completed valid HTTPS responses served on port 443.</summary>
+        internal int CompletedHttpsResponses => Volatile.Read(ref _completedHttpsResponses);
+
+        /// <summary>Allocates loopback UDP ports and optional QMP socket path, and starts the background L2 peer loop.</summary>
         /// <param name="repoRoot">Repository root directory hosting the artifacts folder.</param>
-        internal QemuIoPeerHarness(string repoRoot)
+        /// <param name="enableHidQmp">True to enable UDP 9100 QMP USB HID injection (set false for standalone console QMP checks).</param>
+        internal QemuIoPeerHarness(string repoRoot, bool enableHidQmp = true)
         {
+            _enableHidQmp = enableHidQmp;
             _hostUdp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
             HostPort = ((IPEndPoint)_hostUdp.Client.LocalEndPoint!).Port;
 
-            using (var probe = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0)))
+            using (var udpProbe = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0)))
             {
-                QemuPort = ((IPEndPoint)probe.Client.LocalEndPoint!).Port;
+                QemuPort = ((IPEndPoint)udpProbe.Client.LocalEndPoint!).Port;
             }
 
             QmpSocketPath = Path.Combine(repoRoot, "artifacts", $"qmp-boot-{HostPort}.sock");
-            if (File.Exists(QmpSocketPath))
+            if (_enableHidQmp && File.Exists(QmpSocketPath))
             {
                 File.Delete(QmpSocketPath);
             }
@@ -79,6 +110,24 @@ namespace Basalt.Verify
                 Name = "Basalt.QemuIoPeerHarness"
             };
             _workerThread.Start();
+        }
+
+        /// <summary>Waits until at least <paramref name="minCount"/> valid HTTPS responses have been sent on port 443, or throws on timeout.</summary>
+        /// <param name="minCount">Required minimum completed HTTPS response count.</param>
+        /// <param name="timeoutMs">Maximum wait time in milliseconds.</param>
+        internal void WaitForHttpsResponses(int minCount, int timeoutMs)
+        {
+            long deadline = Environment.TickCount64 + timeoutMs;
+            while (Environment.TickCount64 < deadline)
+            {
+                if (CompletedHttpsResponses >= minCount)
+                {
+                    Thread.Sleep(250);
+                    return;
+                }
+                Thread.Sleep(25);
+            }
+            throw new TimeoutException($"Timed out waiting for {minCount} HTTPS response(s) from guest (observed {CompletedHttpsResponses})");
         }
 
         /// <summary>Stops the background receive thread, closes sockets, and removes the temporary QMP socket file.</summary>
@@ -98,15 +147,18 @@ namespace Basalt.Verify
                 _workerThread.Join(1000);
             }
             _cts.Dispose();
-            try
+            if (_enableHidQmp)
             {
-                if (File.Exists(QmpSocketPath))
+                try
                 {
-                    File.Delete(QmpSocketPath);
+                    if (File.Exists(QmpSocketPath))
+                    {
+                        File.Delete(QmpSocketPath);
+                    }
                 }
-            }
-            catch
-            {
+                catch
+                {
+                }
             }
         }
 
@@ -145,7 +197,7 @@ namespace Basalt.Verify
             }
         }
 
-        /// <summary>Dispatches one raw Ethernet II frame to ARP, ICMP, UDP, or TCP responders.</summary>
+        /// <summary>Dispatches one raw Ethernet II frame to ARP, IPv6, ICMP, DHCP, DNS, UDP, or TCP responders.</summary>
         /// <param name="frame">Raw Ethernet II frame bytes received from QEMU.</param>
         /// <param name="remoteEp">Loopback UDP endpoint of QEMU's socket netdev.</param>
         private void HandleEthernetFrame(byte[] frame, IPEndPoint remoteEp)
@@ -156,7 +208,11 @@ namespace Basalt.Verify
                 HandleArp(frame, remoteEp);
                 return;
             }
-
+            if (etherType == 0x86DD && frame.Length >= 62)
+            {
+                HandleIpv6(frame, remoteEp);
+                return;
+            }
             if (etherType != 0x0800 || frame.Length < 34)
             {
                 return;
@@ -176,13 +232,14 @@ namespace Basalt.Verify
 
             uint srcIp = ReadBe32(frame, 26);
             uint dstIp = ReadBe32(frame, 30);
-            if (dstIp != GatewayIp)
+            if (dstIp != GatewayIp && dstIp != DnsIp && dstIp != 0xFFFFFFFFu)
             {
                 return;
             }
 
             byte[] guestMac = new byte[6];
             Buffer.BlockCopy(frame, 6, guestMac, 0, 6);
+            uint localResponderIp = dstIp == DnsIp ? DnsIp : GatewayIp;
 
             byte proto = frame[23];
             int l4Off = 14 + ihl;
@@ -190,26 +247,26 @@ namespace Basalt.Verify
 
             if (proto == 1 && l4Len >= 8)
             {
-                HandleIcmp(frame, l4Off, l4Len, guestMac, srcIp, remoteEp);
+                HandleIcmp(frame, l4Off, l4Len, guestMac, srcIp, localResponderIp, remoteEp);
             }
             else if (proto == 17 && l4Len >= 8)
             {
-                HandleUdp(frame, l4Off, l4Len, guestMac, srcIp, remoteEp);
+                HandleUdp(frame, l4Off, l4Len, guestMac, srcIp, localResponderIp, remoteEp);
             }
             else if (proto == 6 && l4Len >= 20)
             {
-                HandleTcp(frame, l4Off, l4Len, guestMac, srcIp, remoteEp);
+                HandleTcp(frame, l4Off, l4Len, guestMac, srcIp, localResponderIp, remoteEp);
             }
         }
 
-        /// <summary>Replies to an ARP Request targeting <see cref="GatewayIp"/> with <see cref="GatewayMac"/>.</summary>
+        /// <summary>Replies to an ARP Request targeting <see cref="GatewayIp"/> or <see cref="DnsIp"/> with <see cref="GatewayMac"/>.</summary>
         /// <param name="frame">Incoming 42+ byte Ethernet+ARP frame.</param>
         /// <param name="remoteEp">QEMU UDP endpoint.</param>
         private void HandleArp(byte[] frame, IPEndPoint remoteEp)
         {
             ushort op = ReadBe16(frame, 20);
             uint targetIp = ReadBe32(frame, 38);
-            if (op != 1 || targetIp != GatewayIp)
+            if (op != 1 || (targetIp != GatewayIp && targetIp != DnsIp))
             {
                 return;
             }
@@ -228,21 +285,75 @@ namespace Basalt.Verify
             reply[19] = 4;
             WriteBe16(reply, 20, 2);
             Buffer.BlockCopy(GatewayMac, 0, reply, 22, 6);
-            WriteBe32(reply, 28, GatewayIp);
+            WriteBe32(reply, 28, targetIp);
             Buffer.BlockCopy(senderMac, 0, reply, 32, 6);
             WriteBe32(reply, 38, senderIp);
 
             _hostUdp.Send(reply, reply.Length, remoteEp);
         }
 
-        /// <summary>Replies to an ICMP Echo Request with a checksummed ICMP Echo Reply.</summary>
+        /// <summary>Handles IPv6 ICMPv6 Neighbor Solicitations (Type 135) and Echo Requests (Type 128) addressed to <see cref="PeerIpv6"/>.</summary>
+        /// <param name="frame">Incoming Ethernet+IPv6 frame.</param>
+        /// <param name="remoteEp">QEMU UDP endpoint.</param>
+        private void HandleIpv6(byte[] frame, IPEndPoint remoteEp)
+        {
+            byte nextHdr = frame[20];
+            if (nextHdr != 58 || frame.Length < 62)
+            {
+                return;
+            }
+            int payLen = ReadBe16(frame, 18);
+            if (payLen < 8 || 54 + payLen > frame.Length)
+            {
+                return;
+            }
+            byte[] guestMac = frame[6..12];
+            byte[] guestIpv6 = frame[22..38];
+            byte icmpType = frame[54];
+
+            if (icmpType == 135 && payLen >= 24)
+            {
+                if (!frame.AsSpan(54 + 8, 16).SequenceEqual(PeerIpv6))
+                {
+                    return;
+                }
+                const int naLen = 32;
+                byte[] reply = new byte[54 + naLen];
+                WriteEthIpv6Header(reply, guestMac, guestIpv6, 58, naLen, 255);
+                reply[54] = 136;
+                reply[55] = 0;
+                WriteBe32(reply, 58, 0x60000000u);
+                PeerIpv6.CopyTo(reply, 62);
+                reply[78] = 2;
+                reply[79] = 1;
+                GatewayMac.CopyTo(reply, 80);
+                WriteBe16(reply, 56, ComputeIpv6Checksum(PeerIpv6, guestIpv6, 58, reply, 54, naLen));
+                _hostUdp.Send(reply, reply.Length, remoteEp);
+                return;
+            }
+
+            if (icmpType == 128 && frame.AsSpan(38, 16).SequenceEqual(PeerIpv6))
+            {
+                byte[] reply = new byte[54 + payLen];
+                WriteEthIpv6Header(reply, guestMac, guestIpv6, 58, payLen, 64);
+                Buffer.BlockCopy(frame, 54, reply, 54, payLen);
+                reply[54] = 129;
+                reply[55] = 0;
+                WriteBe16(reply, 56, 0);
+                WriteBe16(reply, 56, ComputeIpv6Checksum(PeerIpv6, guestIpv6, 58, reply, 54, payLen));
+                _hostUdp.Send(reply, reply.Length, remoteEp);
+            }
+        }
+
+        /// <summary>Replies to an ICMPv4 Echo Request with a checksummed ICMPv4 Echo Reply.</summary>
         /// <param name="frame">Incoming Ethernet frame.</param>
         /// <param name="icmpOff">Byte offset of the ICMP header within <paramref name="frame"/>.</param>
         /// <param name="icmpLen">Byte length of the ICMP message.</param>
         /// <param name="guestMac">6-byte guest MAC address.</param>
         /// <param name="guestIp">Guest IPv4 address.</param>
+        /// <param name="localIp">Host source IPv4 address.</param>
         /// <param name="remoteEp">QEMU UDP endpoint.</param>
-        private void HandleIcmp(byte[] frame, int icmpOff, int icmpLen, byte[] guestMac, uint guestIp, IPEndPoint remoteEp)
+        private void HandleIcmp(byte[] frame, int icmpOff, int icmpLen, byte[] guestMac, uint guestIp, uint localIp, IPEndPoint remoteEp)
         {
             if (frame[icmpOff] != 8 || frame[icmpOff + 1] != 0)
             {
@@ -250,7 +361,7 @@ namespace Basalt.Verify
             }
 
             byte[] reply = new byte[34 + icmpLen];
-            WriteEthIpv4Header(reply, guestMac, guestIp, 1, icmpLen);
+            WriteEthIpv4Header(reply, guestMac, localIp, guestIp, 1, icmpLen);
             Buffer.BlockCopy(frame, icmpOff, reply, 34, icmpLen);
             reply[34] = 0;
             reply[35] = 0;
@@ -260,67 +371,241 @@ namespace Basalt.Verify
             _hostUdp.Send(reply, reply.Length, remoteEp);
         }
 
-        /// <summary>Handles UDP port 9100 trigger datagrams by injecting USB keyboard and mouse events over QMP and returning UDP_ACK_OK.</summary>
+        /// <summary>Dispatches UDP port 67 (DHCPv4), port 53 (DNS), and port 9100 (QMP HID trigger) datagrams.</summary>
         /// <param name="frame">Incoming Ethernet frame.</param>
         /// <param name="udpOff">Byte offset of the UDP header within <paramref name="frame"/>.</param>
         /// <param name="udpAvail">Available L4 bytes.</param>
         /// <param name="guestMac">6-byte guest MAC address.</param>
         /// <param name="guestIp">Guest IPv4 address.</param>
+        /// <param name="localIp">Host source IPv4 address.</param>
         /// <param name="remoteEp">QEMU UDP endpoint.</param>
-        private void HandleUdp(byte[] frame, int udpOff, int udpAvail, byte[] guestMac, uint guestIp, IPEndPoint remoteEp)
+        private void HandleUdp(byte[] frame, int udpOff, int udpAvail, byte[] guestMac, uint guestIp, uint localIp, IPEndPoint remoteEp)
         {
             ushort srcPort = ReadBe16(frame, udpOff);
             ushort dstPort = ReadBe16(frame, udpOff + 2);
             ushort udpLen = ReadBe16(frame, udpOff + 4);
-            if (dstPort != 9100 || udpLen < 8 || udpLen > udpAvail)
+            if (udpLen < 8 || udpLen > udpAvail)
             {
                 return;
             }
-
+            int payOff = udpOff + 8;
             int payLen = udpLen - 8;
-            if (payLen != HidTriggerPayload.Length)
+
+            if (dstPort == 67 && payLen >= 244)
+            {
+                HandleDhcp(frame, payOff, payLen, guestMac, remoteEp);
+                return;
+            }
+
+            if (dstPort == 53 && payLen >= 12)
+            {
+                byte[] dnsResp = BuildDnsReply(frame.AsSpan(payOff, payLen), isTcp: false);
+                if (dnsResp.Length > 0)
+                {
+                    SendUdpPacket(guestMac, localIp, guestIp, 53, srcPort, dnsResp, remoteEp);
+                }
+                return;
+            }
+
+            if (dstPort != 9100 || payLen != HidTriggerPayload.Length)
             {
                 return;
             }
             for (int i = 0; i < payLen; i++)
             {
-                if (frame[udpOff + 8 + i] != HidTriggerPayload[i])
+                if (frame[payOff + i] != HidTriggerPayload[i])
                 {
                     return;
                 }
             }
 
-            if (Interlocked.Exchange(ref _hidInjected, 1) == 0)
+            if (_enableHidQmp && Interlocked.Exchange(ref _hidInjected, 1) == 0)
             {
                 InjectHidSequenceOverQmp();
             }
 
-            int respUdpLen = 8 + HidAckPayload.Length;
-            byte[] reply = new byte[34 + respUdpLen];
-            WriteEthIpv4Header(reply, guestMac, guestIp, 17, respUdpLen);
-            WriteBe16(reply, 34, dstPort);
-            WriteBe16(reply, 36, srcPort);
-            WriteBe16(reply, 38, (ushort)respUdpLen);
-            WriteBe16(reply, 40, 0);
-            Buffer.BlockCopy(HidAckPayload, 0, reply, 42, HidAckPayload.Length);
-            ushort csum = ComputeTransportChecksum(GatewayIp, guestIp, 17, reply, 34, respUdpLen);
-            WriteBe16(reply, 40, csum == 0 ? (ushort)0xFFFF : csum);
-
-            _hostUdp.Send(reply, reply.Length, remoteEp);
+            SendUdpPacket(guestMac, localIp, guestIp, dstPort, srcPort, HidAckPayload, remoteEp);
         }
 
-        /// <summary>Serves the deterministic HTTP/1.0 TCP transaction on port 9101 (SYN-ACK, PSH-ACK response + FIN-ACK, and final ACK).</summary>
+        /// <summary>Replies to DHCPv4 DISCOVER with OFFER and to REQUEST with ACK assigning <see cref="DhcpAssignedGuestIp"/>.</summary>
+        /// <param name="frame">Incoming Ethernet frame.</param>
+        /// <param name="dhcpOff">Offset of BOOTP/DHCP payload.</param>
+        /// <param name="dhcpLen">Byte length of BOOTP/DHCP payload.</param>
+        /// <param name="guestMac">6-byte guest MAC address.</param>
+        /// <param name="remoteEp">QEMU UDP endpoint.</param>
+        private void HandleDhcp(byte[] frame, int dhcpOff, int dhcpLen, byte[] guestMac, IPEndPoint remoteEp)
+        {
+            if (frame[dhcpOff] != 1 || ReadBe32(frame, dhcpOff + 236) != 0x63825363u)
+            {
+                return;
+            }
+            uint xid = ReadBe32(frame, dhcpOff + 4);
+            byte reqMsgType = 0;
+            int off = 240;
+            while (off < dhcpLen)
+            {
+                byte opt = frame[dhcpOff + off++];
+                if (opt == 0)
+                {
+                    continue;
+                }
+                if (opt == 255 || off >= dhcpLen)
+                {
+                    break;
+                }
+                int len = frame[dhcpOff + off++];
+                if (off + len > dhcpLen)
+                {
+                    break;
+                }
+                if (opt == 53 && len >= 1)
+                {
+                    reqMsgType = frame[dhcpOff + off];
+                }
+                off += len;
+            }
+            if (reqMsgType != 1 && reqMsgType != 3)
+            {
+                return;
+            }
+
+            byte replyType = reqMsgType == 1 ? (byte)2 : (byte)5;
+            byte[] dhcp = new byte[300];
+            dhcp[0] = 2;
+            dhcp[1] = 1;
+            dhcp[2] = 6;
+            WriteBe32(dhcp, 4, xid);
+            WriteBe16(dhcp, 10, 0x8000);
+            WriteBe32(dhcp, 16, DhcpAssignedGuestIp);
+            WriteBe32(dhcp, 20, GatewayIp);
+            Buffer.BlockCopy(guestMac, 0, dhcp, 28, 6);
+            WriteBe32(dhcp, 236, 0x63825363u);
+
+            int p = 240;
+            dhcp[p++] = 53;
+            dhcp[p++] = 1;
+            dhcp[p++] = replyType;
+            dhcp[p++] = 54;
+            dhcp[p++] = 4;
+            WriteBe32(dhcp, p, GatewayIp);
+            p += 4;
+            dhcp[p++] = 1;
+            dhcp[p++] = 4;
+            WriteBe32(dhcp, p, 0xFFFFFF00u);
+            p += 4;
+            dhcp[p++] = 3;
+            dhcp[p++] = 4;
+            WriteBe32(dhcp, p, GatewayIp);
+            p += 4;
+            dhcp[p++] = 6;
+            dhcp[p++] = 4;
+            WriteBe32(dhcp, p, DnsIp);
+            p += 4;
+            dhcp[p++] = 51;
+            dhcp[p++] = 4;
+            WriteBe32(dhcp, p, 3600u);
+            p += 4;
+            dhcp[p] = 255;
+
+            SendUdpPacket(guestMac, GatewayIp, 0xFFFFFFFFu, 67, 68, dhcp, remoteEp);
+        }
+
+        /// <summary>Builds an RFC 1035 DNS answer for pkg.basalt.os, api.basalt.os, tcpdns.basalt.os (TC=1 on UDP), or NXDOMAIN.</summary>
+        /// <param name="query">Raw DNS query bytes.</param>
+        /// <param name="isTcp">True when answering over TCP port 53 (suppresses TC truncation).</param>
+        /// <returns>Encoded DNS response bytes, or empty array if malformed.</returns>
+        private static byte[] BuildDnsReply(ReadOnlySpan<byte> query, bool isTcp)
+        {
+            if (query.Length < 12)
+            {
+                return Array.Empty<byte>();
+            }
+            ushort qid = (ushort)((query[0] << 8) | query[1]);
+            int pos = 12;
+            var nameSb = new StringBuilder();
+            while (pos < query.Length)
+            {
+                int lbl = query[pos++];
+                if (lbl == 0)
+                {
+                    break;
+                }
+                if (lbl > 63 || pos + lbl > query.Length)
+                {
+                    return Array.Empty<byte>();
+                }
+                if (nameSb.Length > 0)
+                {
+                    nameSb.Append('.');
+                }
+                nameSb.Append(Encoding.ASCII.GetString(query.Slice(pos, lbl)));
+                pos += lbl;
+            }
+            if (pos + 4 > query.Length)
+            {
+                return Array.Empty<byte>();
+            }
+            ushort qtype = (ushort)((query[pos] << 8) | query[pos + 1]);
+            int qEnd = pos + 4;
+            string qname = nameSb.ToString().ToLowerInvariant();
+
+            using var ms = new MemoryStream();
+            if (qname == "tcpdns.basalt.os" && !isTcp)
+            {
+                byte[] trunc = new byte[qEnd];
+                query[..qEnd].CopyTo(trunc);
+                trunc[2] = 0x83;
+                trunc[3] = 0x80;
+                trunc[6] = 0;
+                trunc[7] = 0;
+                return trunc;
+            }
+
+            bool knownHost = qname is "pkg.basalt.os" or "api.basalt.os" or "tcpdns.basalt.os" or "basalt.os";
+            if (!knownHost)
+            {
+                byte[] nx = new byte[qEnd];
+                query[..qEnd].CopyTo(nx);
+                nx[2] = 0x81;
+                nx[3] = 0x83;
+                nx[6] = 0;
+                nx[7] = 0;
+                return nx;
+            }
+
+            ms.WriteByte((byte)(qid >> 8));
+            ms.WriteByte((byte)(qid & 0xFF));
+            ms.Write([0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
+            ms.Write(query[12..qEnd]);
+
+            ms.Write([0xC0, 0x0C]);
+            if (qtype == 28)
+            {
+                ms.Write([0x00, 0x1C, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x10]);
+                ms.Write(PeerIpv6);
+            }
+            else
+            {
+                ms.Write([0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04]);
+                ms.Write([0x0A, 0x00, 0x02, 0x02]);
+            }
+            return ms.ToArray();
+        }
+
+        /// <summary>Serves stateful TCP connections across port 9101 (HTTP/1.0), port 53 (TCP DNS), port 9102 (loss + out-of-order stress), and TLS 1.3 ports 443 and 8443..8446.</summary>
         /// <param name="frame">Incoming Ethernet frame.</param>
         /// <param name="tcpOff">Byte offset of the TCP header within <paramref name="frame"/>.</param>
         /// <param name="tcpLen">Total TCP segment byte length.</param>
         /// <param name="guestMac">6-byte guest MAC address.</param>
         /// <param name="guestIp">Guest IPv4 address.</param>
+        /// <param name="localIp">Host source IPv4 address.</param>
         /// <param name="remoteEp">QEMU UDP endpoint.</param>
-        private void HandleTcp(byte[] frame, int tcpOff, int tcpLen, byte[] guestMac, uint guestIp, IPEndPoint remoteEp)
+        private void HandleTcp(byte[] frame, int tcpOff, int tcpLen, byte[] guestMac, uint guestIp, uint localIp, IPEndPoint remoteEp)
         {
             ushort srcPort = ReadBe16(frame, tcpOff);
             ushort dstPort = ReadBe16(frame, tcpOff + 2);
-            if (dstPort != 9101)
+            bool supported = dstPort is 9101 or 9102 or 53 or 443 or 8443 or 8444 or 8445 or 8446;
+            if (!supported)
             {
                 return;
             }
@@ -333,38 +618,174 @@ namespace Basalt.Verify
             }
             byte flags = frame[tcpOff + 13];
             int dataLen = tcpLen - dataOff;
+            uint key = ((uint)srcPort << 16) | dstPort;
 
             if ((flags & 0x02) != 0)
             {
-                SendTcpSegment(guestMac, guestIp, dstPort, srcPort, PeerTcpIss, seq + 1u, 0x12, Array.Empty<byte>(), remoteEp);
+                var sess = new TcpSessionState
+                {
+                    ServerSeq = PeerTcpIss + 1u,
+                    ClientExpectedSeq = seq + 1u,
+                    TlsServer = dstPort is 443 or 8443 or 8444 or 8445 or 8446
+                        ? new Tls13TestServer(dstPort, () => Interlocked.Increment(ref _completedHttpsResponses))
+                        : null
+                };
+                _tcpSessions[key] = sess;
+                SendTcpSegment(guestMac, localIp, guestIp, dstPort, srcPort, PeerTcpIss, seq + 1u, 0x12, Array.Empty<byte>(), remoteEp);
+                return;
+            }
+
+            if (!_tcpSessions.TryGetValue(key, out TcpSessionState? state))
+            {
                 return;
             }
 
             if (dataLen > 0)
             {
-                if (dataLen == ExpectedHttpRequest.Length)
+                if (dstPort == 9102 && !state.DroppedFirstData)
                 {
-                    bool matched = true;
-                    for (int i = 0; i < dataLen; i++)
+                    state.DroppedFirstData = true;
+                    return;
+                }
+
+                if (seq != state.ClientExpectedSeq)
+                {
+                    SendTcpSegment(guestMac, localIp, guestIp, dstPort, srcPort, state.ServerSeq, state.ClientExpectedSeq, 0x10, Array.Empty<byte>(), remoteEp);
+                    return;
+                }
+                state.ClientExpectedSeq += (uint)dataLen;
+                ReadOnlySpan<byte> payload = frame.AsSpan(tcpOff + dataOff, dataLen);
+
+                if (dstPort == 9101)
+                {
+                    if (payload.SequenceEqual(ExpectedHttpRequest))
                     {
-                        if (frame[tcpOff + dataOff + i] != ExpectedHttpRequest[i])
+                        SendTcpSegment(guestMac, localIp, guestIp, dstPort, srcPort, state.ServerSeq, state.ClientExpectedSeq, 0x19, HttpResponsePayload, remoteEp);
+                        state.ServerSeq += (uint)HttpResponsePayload.Length + 1u;
+                    }
+                    return;
+                }
+
+                if (dstPort == 9102)
+                {
+                    uint baseSeq = state.ServerSeq;
+                    byte[] seg0 = TcpStressPayload[0..1400];
+                    byte[] seg1 = TcpStressPayload[1400..2800];
+                    byte[] seg2 = TcpStressPayload[2800..4096];
+                    SendTcpSegment(guestMac, localIp, guestIp, dstPort, srcPort, baseSeq + 1400u, state.ClientExpectedSeq, 0x18, seg1, remoteEp);
+                    SendTcpSegment(guestMac, localIp, guestIp, dstPort, srcPort, baseSeq + 2800u, state.ClientExpectedSeq, 0x19, seg2, remoteEp);
+                    SendTcpSegment(guestMac, localIp, guestIp, dstPort, srcPort, baseSeq, state.ClientExpectedSeq, 0x18, seg0, remoteEp);
+                    state.ServerSeq = baseSeq + (uint)TcpStressPayload.Length + 1u;
+                    return;
+                }
+
+                if (dstPort == 53)
+                {
+                    state.DnsTcpRx.Write(payload);
+                    byte[] buf = state.DnsTcpRx.ToArray();
+                    if (buf.Length >= 2)
+                    {
+                        int reqLen = (buf[0] << 8) | buf[1];
+                        if (buf.Length >= 2 + reqLen)
                         {
-                            matched = false;
-                            break;
+                            byte[] dnsAns = BuildDnsReply(buf.AsSpan(2, reqLen), isTcp: true);
+                            byte[] framed = new byte[2 + dnsAns.Length];
+                            framed[0] = (byte)(dnsAns.Length >> 8);
+                            framed[1] = (byte)(dnsAns.Length & 0xFF);
+                            dnsAns.CopyTo(framed, 2);
+                            SendTcpSegment(guestMac, localIp, guestIp, dstPort, srcPort, state.ServerSeq, state.ClientExpectedSeq, 0x19, framed, remoteEp);
+                            state.ServerSeq += (uint)framed.Length + 1u;
                         }
                     }
-                    if (matched)
+                    return;
+                }
+
+                if (state.TlsServer != null)
+                {
+                    byte[] outBytes = state.TlsServer.OnTcpData(payload, out bool sendFin);
+                    if (outBytes.Length == 0 && !sendFin)
                     {
-                        SendTcpSegment(guestMac, guestIp, dstPort, srcPort, PeerTcpIss + 1u, seq + (uint)dataLen, 0x19, HttpResponsePayload, remoteEp);
-                        return;
+                        SendTcpSegment(guestMac, localIp, guestIp, dstPort, srcPort, state.ServerSeq, state.ClientExpectedSeq, 0x10, Array.Empty<byte>(), remoteEp);
                     }
+                    else
+                    {
+                        SendTcpStreamChunked(guestMac, localIp, guestIp, dstPort, srcPort, state, outBytes, sendFin, remoteEp);
+                    }
+                    return;
                 }
             }
 
             if ((flags & 0x01) != 0)
             {
-                SendTcpSegment(guestMac, guestIp, dstPort, srcPort, PeerTcpIss + 1u + (uint)HttpResponsePayload.Length + 1u, seq + 1u, 0x10, Array.Empty<byte>(), remoteEp);
+                state.ClientExpectedSeq += 1u;
+                SendTcpSegment(guestMac, localIp, guestIp, dstPort, srcPort, state.ServerSeq, state.ClientExpectedSeq, 0x10, Array.Empty<byte>(), remoteEp);
+                _tcpSessions.Remove(key);
             }
+        }
+
+        /// <summary>Splits an outbound byte stream into &lt;= 1400-byte TCP segments and appends FIN on the final segment when requested.</summary>
+        /// <param name="guestMac">Destination 6-byte guest MAC.</param>
+        /// <param name="localIp">Host source IPv4.</param>
+        /// <param name="guestIp">Guest destination IPv4.</param>
+        /// <param name="srcPort">Host TCP port.</param>
+        /// <param name="dstPort">Guest TCP port.</param>
+        /// <param name="state">Active TCP session tracking ServerSeq and ClientExpectedSeq.</param>
+        /// <param name="data">Outbound byte payload.</param>
+        /// <param name="appendFin">True to set FIN on the final segment.</param>
+        /// <param name="remoteEp">QEMU UDP endpoint.</param>
+        private void SendTcpStreamChunked(
+            byte[] guestMac,
+            uint localIp,
+            uint guestIp,
+            ushort srcPort,
+            ushort dstPort,
+            TcpSessionState state,
+            byte[] data,
+            bool appendFin,
+            IPEndPoint remoteEp)
+        {
+            if (data.Length == 0)
+            {
+                if (appendFin)
+                {
+                    SendTcpSegment(guestMac, localIp, guestIp, srcPort, dstPort, state.ServerSeq, state.ClientExpectedSeq, 0x11, Array.Empty<byte>(), remoteEp);
+                    state.ServerSeq += 1u;
+                }
+                return;
+            }
+            int off = 0;
+            while (off < data.Length)
+            {
+                int chunk = Math.Min(1400, data.Length - off);
+                bool isLast = off + chunk == data.Length;
+                byte fl = (byte)(0x18 | (isLast && appendFin ? 0x01 : 0x00));
+                SendTcpSegment(guestMac, localIp, guestIp, srcPort, dstPort, state.ServerSeq, state.ClientExpectedSeq, fl, data[off..(off + chunk)], remoteEp);
+                state.ServerSeq += (uint)chunk + (isLast && appendFin ? 1u : 0u);
+                off += chunk;
+            }
+        }
+
+        /// <summary>Constructs and sends one checksummed Ethernet+IPv4+UDP datagram to QEMU.</summary>
+        /// <param name="guestMac">Destination 6-byte guest MAC.</param>
+        /// <param name="srcIp">Host source IPv4 address.</param>
+        /// <param name="dstIp">Destination IPv4 address.</param>
+        /// <param name="srcPort">Source UDP port.</param>
+        /// <param name="dstPort">Destination UDP port.</param>
+        /// <param name="payload">UDP payload bytes.</param>
+        /// <param name="remoteEp">QEMU UDP endpoint.</param>
+        private void SendUdpPacket(byte[] guestMac, uint srcIp, uint dstIp, ushort srcPort, ushort dstPort, byte[] payload, IPEndPoint remoteEp)
+        {
+            int udpLen = 8 + payload.Length;
+            byte[] reply = new byte[34 + udpLen];
+            WriteEthIpv4Header(reply, guestMac, srcIp, dstIp, 17, udpLen);
+            WriteBe16(reply, 34, srcPort);
+            WriteBe16(reply, 36, dstPort);
+            WriteBe16(reply, 38, (ushort)udpLen);
+            WriteBe16(reply, 40, 0);
+            Buffer.BlockCopy(payload, 0, reply, 42, payload.Length);
+            ushort csum = ComputeTransportChecksum(srcIp, dstIp, 17, reply, 34, udpLen);
+            WriteBe16(reply, 40, csum == 0 ? (ushort)0xFFFF : csum);
+            _hostUdp.Send(reply, reply.Length, remoteEp);
         }
 
         /// <summary>Connects to QEMU's QMP Unix domain socket and injects real USB HID keystrokes (l, s, ret) and mouse move + left click.</summary>
@@ -421,6 +842,7 @@ namespace Basalt.Verify
 
         /// <summary>Constructs and transmits a checksummed Ethernet+IPv4+TCP segment to QEMU.</summary>
         /// <param name="guestMac">Destination 6-byte guest MAC address.</param>
+        /// <param name="srcIp">Host source IPv4 address.</param>
         /// <param name="guestIp">Destination guest IPv4 address.</param>
         /// <param name="srcPort">Source TCP port.</param>
         /// <param name="dstPort">Destination TCP port.</param>
@@ -431,6 +853,7 @@ namespace Basalt.Verify
         /// <param name="remoteEp">QEMU UDP endpoint.</param>
         private void SendTcpSegment(
             byte[] guestMac,
+            uint srcIp,
             uint guestIp,
             ushort srcPort,
             ushort dstPort,
@@ -442,31 +865,32 @@ namespace Basalt.Verify
         {
             int tcpLen = 20 + payload.Length;
             byte[] frame = new byte[34 + tcpLen];
-            WriteEthIpv4Header(frame, guestMac, guestIp, 6, tcpLen);
+            WriteEthIpv4Header(frame, guestMac, srcIp, guestIp, 6, tcpLen);
             WriteBe16(frame, 34, srcPort);
             WriteBe16(frame, 36, dstPort);
             WriteBe32(frame, 38, seq);
             WriteBe32(frame, 42, ack);
             frame[46] = 0x50;
             frame[47] = flags;
-            WriteBe16(frame, 48, 16384);
+            WriteBe16(frame, 48, 32768);
             WriteBe16(frame, 50, 0);
             WriteBe16(frame, 52, 0);
             if (payload.Length > 0)
             {
                 Buffer.BlockCopy(payload, 0, frame, 54, payload.Length);
             }
-            WriteBe16(frame, 50, ComputeTransportChecksum(GatewayIp, guestIp, 6, frame, 34, tcpLen));
+            WriteBe16(frame, 50, ComputeTransportChecksum(srcIp, guestIp, 6, frame, 34, tcpLen));
             _hostUdp.Send(frame, frame.Length, remoteEp);
         }
 
         /// <summary>Populates a 14-byte Ethernet II header and 20-byte IPv4 header with valid checksum.</summary>
         /// <param name="frame">Target frame buffer (at least 34 bytes).</param>
         /// <param name="dstMac">Destination 6-byte Ethernet MAC address.</param>
+        /// <param name="srcIp">Source IPv4 address.</param>
         /// <param name="dstIp">Destination IPv4 address.</param>
         /// <param name="proto">IPv4 protocol identifier (1=ICMP, 6=TCP, 17=UDP).</param>
         /// <param name="l4Len">Length of the L4 payload following the 20-byte IPv4 header.</param>
-        private void WriteEthIpv4Header(byte[] frame, byte[] dstMac, uint dstIp, byte proto, int l4Len)
+        private void WriteEthIpv4Header(byte[] frame, byte[] dstMac, uint srcIp, uint dstIp, byte proto, int l4Len)
         {
             Buffer.BlockCopy(dstMac, 0, frame, 0, 6);
             Buffer.BlockCopy(GatewayMac, 0, frame, 6, 6);
@@ -480,9 +904,29 @@ namespace Basalt.Verify
             frame[22] = 64;
             frame[23] = proto;
             WriteBe16(frame, 24, 0);
-            WriteBe32(frame, 26, GatewayIp);
+            WriteBe32(frame, 26, srcIp);
             WriteBe32(frame, 30, dstIp);
             WriteBe16(frame, 24, ComputeChecksum16(frame, 14, 20));
+        }
+
+        /// <summary>Populates a 14-byte Ethernet II header and 40-byte IPv6 header from <see cref="PeerIpv6"/>.</summary>
+        /// <param name="frame">Target frame buffer (at least 54 bytes).</param>
+        /// <param name="dstMac">Destination 6-byte Ethernet MAC address.</param>
+        /// <param name="dstIpv6">Destination 16-byte IPv6 address.</param>
+        /// <param name="nextHdr">Upper-layer Next Header protocol number (58=ICMPv6).</param>
+        /// <param name="payLen">Payload byte length following the 40-byte IPv6 header.</param>
+        /// <param name="hopLimit">IPv6 Hop Limit.</param>
+        private static void WriteEthIpv6Header(byte[] frame, byte[] dstMac, byte[] dstIpv6, byte nextHdr, int payLen, byte hopLimit)
+        {
+            Buffer.BlockCopy(dstMac, 0, frame, 0, 6);
+            Buffer.BlockCopy(GatewayMac, 0, frame, 6, 6);
+            WriteBe16(frame, 12, 0x86DD);
+            WriteBe32(frame, 14, 0x60000000u);
+            WriteBe16(frame, 18, (ushort)payLen);
+            frame[20] = nextHdr;
+            frame[21] = hopLimit;
+            PeerIpv6.CopyTo(frame, 22);
+            dstIpv6.CopyTo(frame, 38);
         }
 
         /// <summary>Computes an RFC 1071 16-bit ones-complement checksum over a slice of <paramref name="buf"/>.</summary>
@@ -540,6 +984,51 @@ namespace Basalt.Verify
             return (ushort)(~sum & 0xFFFFu);
         }
 
+        /// <summary>Computes an IPv6 pseudo-header plus upper-layer 16-bit checksum.</summary>
+        /// <param name="srcIpv6">16-byte source IPv6 address.</param>
+        /// <param name="dstIpv6">16-byte destination IPv6 address.</param>
+        /// <param name="nextHdr">Upper-layer Next Header protocol number.</param>
+        /// <param name="buf">Frame buffer.</param>
+        /// <param name="segOff">Upper-layer payload starting offset.</param>
+        /// <param name="segLen">Upper-layer payload byte length.</param>
+        /// <returns>16-bit checksum in host byte order.</returns>
+        private static ushort ComputeIpv6Checksum(byte[] srcIpv6, byte[] dstIpv6, uint nextHdr, byte[] buf, int segOff, int segLen)
+        {
+            uint sum = nextHdr + (uint)segLen;
+            for (int i = 0; i < 16; i += 2)
+            {
+                sum += ((uint)srcIpv6[i] << 8) | srcIpv6[i + 1];
+                sum += ((uint)dstIpv6[i] << 8) | dstIpv6[i + 1];
+            }
+            int p = 0;
+            while (p + 1 < segLen)
+            {
+                sum += ((uint)buf[segOff + p] << 8) | buf[segOff + p + 1];
+                p += 2;
+            }
+            if (p < segLen)
+            {
+                sum += (uint)buf[segOff + p] << 8;
+            }
+            while ((sum >> 16) != 0)
+            {
+                sum = (sum & 0xFFFFu) + (sum >> 16);
+            }
+            return (ushort)(~sum & 0xFFFFu);
+        }
+
+        /// <summary>Builds the deterministic 4,096-byte TCP port 9102 out-of-order stress test payload.</summary>
+        /// <returns>4,096-byte deterministic pattern array.</returns>
+        private static byte[] BuildTcpStressPayload()
+        {
+            byte[] buf = new byte[4096];
+            for (int i = 0; i < buf.Length; i++)
+            {
+                buf[i] = (byte)((i * 37 + 19) & 0xFF);
+            }
+            return buf;
+        }
+
         /// <summary>Reads a 16-bit big-endian integer from <paramref name="buf"/>.</summary>
         /// <param name="buf">Source byte array.</param>
         /// <param name="off">Byte offset.</param>
@@ -573,6 +1062,30 @@ namespace Basalt.Verify
             buf[off + 1] = (byte)((val >> 16) & 0xFF);
             buf[off + 2] = (byte)((val >> 8) & 0xFF);
             buf[off + 3] = (byte)(val & 0xFF);
+        }
+
+        /// <summary>Tracks per-connection TCP sequence numbers, loss-injection state, and optional TLS 1.3 session state.</summary>
+        private sealed class TcpSessionState
+        {
+            /// <summary>Initializes an empty per-connection TCP and optional TLS session state.</summary>
+            internal TcpSessionState()
+            {
+            }
+
+            /// <summary>Next outbound TCP sequence number sent by the host peer.</summary>
+            internal uint ServerSeq;
+
+            /// <summary>Next expected inbound TCP sequence number from the guest.</summary>
+            internal uint ClientExpectedSeq;
+
+            /// <summary>True once port 9102 has dropped the client's first PSH data segment to test guest RTO retransmission.</summary>
+            internal bool DroppedFirstData;
+
+            /// <summary>Accumulated TCP DNS bytes received on port 53.</summary>
+            internal MemoryStream DnsTcpRx { get; } = new MemoryStream();
+
+            /// <summary>Active TLS 1.3 server session for ports 443 and 8443..8446, or null for plaintext ports.</summary>
+            internal Tls13TestServer? TlsServer;
         }
     }
 }

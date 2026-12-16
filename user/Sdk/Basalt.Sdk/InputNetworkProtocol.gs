@@ -1,6 +1,6 @@
 package Basalt.Sip.Common
 
-/// Shared session-ring RPC opcodes, image tags, service tags, and IPv4 constants for Ring-3 USB HID input and VirtIO-Net networking services.
+/// Shared session-ring RPC opcodes, image tags, service tags, and networking constants for Ring-3 USB HID input and multi-NIC TLS 1.3 networking services.
 public shared class InputNetworkProtocol {
     /// 8-byte little-endian uppercase ASCII image tag identifying XHCI.EXE in BasaltBootInfo.
     public const ImageTagXhci uint64 = 0x0000000049434858UL
@@ -76,6 +76,96 @@ public shared class InputNetworkProtocol {
 
     /// NET.IP RPC performing a full 3-way TCP handshake, sending reqLen bytes from a transferred 4 KiB VMO, receiving response bytes at +2048, and closing via FIN-ACK.
     public const NetOpTcpExchange uint32 = 0x704U
+
+    /// NET.IP RPC resolving a UTF-8 hostname stored at RingPathOffset into an IPv4 A record or IPv6 AAAA record (when NetFlagResolveAaaa is set).
+    public const NetOpResolveDns uint32 = 0x705U
+
+    /// NET.IP RPC resolving IPv6 Neighbor Discovery if needed and executing an ICMPv6 Echo Request/Reply ping.
+    public const NetOpPingIpv6 uint32 = 0x706U
+
+    /// NET.IP RPC executing a verified TLS 1.3 HTTPS GET request using SNI hostname at RingPathOffset and HTTP path at UrlPathRingOffset, writing the response body into a transferred VMO.
+    public const NetOpHttpsGet uint32 = 0x707U
+
+    /// NET.IP RPC running deterministic cryptographic, X.509, NCM framing, and Realtek descriptor-ring self-tests inside NET.EXE.
+    public const NetOpCryptoSelfTest uint32 = 0x708U
+
+    /// NET.IP RPC executing a full DHCPv4 DISCOVER/OFFER/REQUEST/ACK exchange and updating local IPv4, subnet mask, gateway, and DNS server state.
+    public const NetOpDhcpConfigure uint32 = 0x709U
+
+    /// NIC driver kind constant indicating no active network interface.
+    public const NicKindNone uint32 = 0U
+
+    /// NIC driver kind constant identifying a PCIe VirtIO-Net 1.0 interface.
+    public const NicKindVirtio uint32 = 1U
+
+    /// NIC driver kind constant identifying an Intel e1000e (82574L / I217 / I218 / I219) PCIe NIC.
+    public const NicKindIntelE1000e uint32 = 2U
+
+    /// NIC driver kind constant identifying an Intel igb/igc (82576 / I210 / I211 / I225 / I226) PCIe NIC.
+    public const NicKindIntelIgbIgc uint32 = 3U
+
+    /// NIC driver kind constant identifying a Realtek PCIe (RTL8111 / RTL8168 / RTL8125) NIC.
+    public const NicKindRealtekPci uint32 = 4U
+
+    /// NIC driver kind constant identifying a USB CDC-ECM Ethernet adapter bridged from XHCI.EXE.
+    public const NicKindUsbCdcEcm uint32 = 5U
+
+    /// NIC driver kind constant identifying a USB CDC-NCM / RTL8153 Ethernet adapter bridged from XHCI.EXE.
+    public const NicKindUsbCdcNcm uint32 = 6U
+
+    /// NET.IP request flag forcing TLS 1.3 ClientHello to offer only TLS_AES_128_GCM_SHA256 (0x1301).
+    public const NetFlagForceAes128Gcm uint32 = 2U
+
+    /// NET.IP request flag forcing TLS 1.3 ClientHello to offer only TLS_CHACHA20_POLY1305_SHA256 (0x1303).
+    public const NetFlagForceChaCha20 uint32 = 4U
+
+    /// NET.IP request flag supplying an explicit 32-byte Ed25519 trust anchor public key at PinnedKeyRingOffset.
+    public const NetFlagPinnedRootKey uint32 = 8U
+
+    /// NET.IP request flag instructing NetOpResolveDns to request an IPv6 AAAA record instead of IPv4 A.
+    public const NetFlagResolveAaaa uint32 = 16U
+
+    /// Byte offset inside a 4 KiB client session ring storing an optional 32-byte pinned Ed25519 root CA public key.
+    public const PinnedKeyRingOffset uint64 = 0xC40UL
+
+    /// Byte offset inside a 4 KiB client session ring storing up to 512 bytes of UTF-8 HTTPS request path.
+    public const UrlPathRingOffset uint64 = 0xC80UL
+
+    /// Maximum byte length of a UTF-8 HTTPS request path stored at UrlPathRingOffset.
+    public const UrlPathMaxBytes uint32 = 512U
+
+    /// Deterministic Ed25519 Root CA public key word 0 derived from SHA-512("Basalt-Root-CA-Ed25519-v1").
+    public const DefaultRootCaPub0 uint64 = 0xA33E30DE9827724AUL
+
+    /// Deterministic Ed25519 Root CA public key word 1 derived from SHA-512("Basalt-Root-CA-Ed25519-v1").
+    public const DefaultRootCaPub1 uint64 = 0xF5BFD718F5771E13UL
+
+    /// Deterministic Ed25519 Root CA public key word 2 derived from SHA-512("Basalt-Root-CA-Ed25519-v1").
+    public const DefaultRootCaPub2 uint64 = 0xE5426F8CDD6E2325UL
+
+    /// Deterministic Ed25519 Root CA public key word 3 derived from SHA-512("Basalt-Root-CA-Ed25519-v1").
+    public const DefaultRootCaPub3 uint64 = 0x6E2868096A352246UL
+
+    /// Byte size of the shared NET.USB SPSC Ethernet packet ring VMO (128 KiB).
+    public const UsbNetRingVmoBytes uint64 = 131072UL
+
+    /// Magic signature validating an initialized NET.USB 128 KiB packet ring VMO header.
+    public const UsbNetRingMagic uint64 = 0xBA5A174E45545553UL
+
+    /// Slot count for both RX and TX Ethernet frame rings inside the NET.USB shared VMO.
+    public const UsbNetSlotCount uint32 = 16U
+
+    /// Slot index bitmask for 16-entry power-of-two NET.USB RX and TX rings.
+    public const UsbNetSlotMask uint32 = 15U
+
+    /// Byte stride of each NET.USB packet slot (16-byte header + up to 2032-byte Ethernet frame).
+    public const UsbNetSlotStride uint64 = 2048UL
+
+    /// Byte offset to the 16-slot RX Ethernet ring (XHCI.EXE producer, NET.EXE consumer) inside NET.USB VMO.
+    public const UsbNetRxRingOffset uint64 = 0x1000UL
+
+    /// Byte offset to the 16-slot TX Ethernet ring (NET.EXE producer, XHCI.EXE consumer) inside NET.USB VMO.
+    public const UsbNetTxRingOffset uint64 = 0x9000UL
 
     /// Default static guest IPv4 address (10.0.2.15) packed in big-endian host order.
     public const GuestIpv4 uint32 = 0x0A00020FU
