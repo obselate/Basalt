@@ -111,7 +111,7 @@ namespace Basalt.Verify
                 runMode,
                 attachNvme: bootWithStorage,
                 enableVtd: bootWithStorage,
-                timeoutMs: bootWithStorage ? 30000 : 20000,
+                timeoutMs: bootWithStorage ? 60000 : 20000,
                 attachVirtioGpu: bootWithStorage,
                 attachIoPeripherals: bootWithStorage);
             List<TelemetryEvent> events = TelemetryParser.Parse(serialOutput);
@@ -1226,6 +1226,211 @@ namespace Basalt.Verify
                 restartNetBeforeFetch: false,
                 "https://pkg.basalt.os/v1/index.json",
                 "/users/default/work/usbnet_pkg.json");
+            RunBaseBpkgPersistenceCheck(repoRoot);
+        }
+
+        /// <summary>Boots immutable artifacts/basalt-base-esp.img twice against one NVMe disk where Boot 1 installs signed acme.kvstore over TLS 1.3 HTTPS and launches SVC.KV and Boot 2 cold-reboots without ESP changes to verify SVC.KV auto-start, service restart, and clean pkg remove.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        private static void RunBaseBpkgPersistenceCheck(string repoRoot)
+        {
+            string baseEsp = Path.Combine(repoRoot, "artifacts", "basalt-base-esp.img");
+            string nvmeImg = Path.Combine(repoRoot, "artifacts", "basalt-base-bpkg-nvme.img");
+            string ovmfCode = "/usr/share/edk2/x64/OVMF_CODE.4m.fd";
+            string ovmfVarsSrc = "/usr/share/edk2/x64/OVMF_VARS.4m.fd";
+            string ovmfVarsDst = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.base-bpkg.fd");
+            string serialLog1 = Path.Combine(repoRoot, "artifacts", "serial-base-bpkg-boot1.log");
+            string serialLog2 = Path.Combine(repoRoot, "artifacts", "serial-base-bpkg-boot2.log");
+            string qmpSock1 = Path.Combine(repoRoot, "artifacts", "qmp-base-bpkg1.sock");
+            string qmpSock2 = Path.Combine(repoRoot, "artifacts", "qmp-base-bpkg2.sock");
+            File.Copy(ovmfVarsSrc, ovmfVarsDst, overwrite: true);
+            using (FileStream fs = File.Create(nvmeImg))
+            {
+                fs.SetLength(64L * 1024L * 1024L);
+            }
+            foreach (string p in new[] { serialLog1, serialLog2, qmpSock1, qmpSock2 })
+            {
+                if (File.Exists(p))
+                {
+                    File.Delete(p);
+                }
+            }
+
+            bool useKvm = File.Exists("/dev/kvm");
+            using (var ioHarness = new QemuIoPeerHarness(repoRoot, enableHidQmp: false))
+            {
+                var psi1 = new ProcessStartInfo("qemu-system-x86_64")
+                {
+                    WorkingDirectory = repoRoot,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false
+                };
+                string[] args1 =
+                [
+                    "-nodefaults", "-display", "none", "-vga", "std", "-monitor", "none", "-no-reboot",
+                    "-machine", "q35,kernel-irqchip=split,i8042=off", "-smp", "4", "-m", "512M",
+                    "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
+                    "-drive", $"if=pflash,format=raw,file={ovmfVarsDst}",
+                    "-drive", $"if=none,id=esp,format=raw,readonly=on,file={baseEsp}",
+                    "-device", "virtio-blk-pci,drive=esp,bootindex=1",
+                    "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
+                    "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
+                    "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                    "-device", "qemu-xhci,id=xhci,msix=on",
+                    "-device", "usb-kbd,bus=xhci.0",
+                    "-netdev", $"socket,id=net0,udp=127.0.0.1:{ioHarness.HostPort},localaddr=127.0.0.1:{ioHarness.QemuPort}",
+                    "-device", "e1000e,netdev=net0,rombar=0",
+                    "-qmp", $"unix:{qmpSock1},server=on,wait=off",
+                    "-serial", $"file:{serialLog1}", "-boot", "strict=on",
+                    "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                    "-accel", useKvm ? "kvm" : "tcg",
+                    "-cpu", useKvm ? "host,+x2apic,+tsc-deadline" : "max"
+                ];
+                foreach (string a in args1)
+                {
+                    psi1.ArgumentList.Add(a);
+                }
+
+                Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) for Shippable Base OS .bpkg install (Boot 1)...");
+                using Process proc1 = Process.Start(psi1) ?? throw new InvalidOperationException("Failed to start QEMU for Base .bpkg Boot 1");
+                proc1.StandardInput.Close();
+                proc1.BeginOutputReadLine();
+                proc1.BeginErrorReadLine();
+                try
+                {
+                    WaitForSerialMarker(proc1, serialLog1, "[PASS] BOOT_READY", 20000);
+                    SendQmpCommandLines(qmpSock1, [
+                        "net dhcp",
+                        "pkg install https://pkg.basalt.os/pkgs/acme.kvstore-1.0.0.bpkg"
+                    ]);
+                    ioHarness.WaitForHttpsResponses(1, 25000);
+                    Thread.Sleep(1500);
+                    SendQmpCommandLines(qmpSock1, [
+                        "pkg list",
+                        "service list",
+                        "volume sync",
+                        "system halt"
+                    ]);
+                    if (!proc1.WaitForExit(15000))
+                    {
+                        proc1.Kill(entireProcessTree: true);
+                        throw new InvalidOperationException("Base .bpkg Boot 1 did not halt cleanly");
+                    }
+                    proc1.WaitForExit();
+                    if (proc1.ExitCode != 33)
+                    {
+                        Console.Error.WriteLine(File.ReadAllText(serialLog1));
+                        throw new InvalidOperationException($"Base .bpkg Boot 1 expected exit 33, got {proc1.ExitCode}");
+                    }
+                }
+                finally
+                {
+                    if (!proc1.HasExited)
+                    {
+                        proc1.Kill(entireProcessTree: true);
+                    }
+                    if (File.Exists(qmpSock1))
+                    {
+                        File.Delete(qmpSock1);
+                    }
+                }
+
+                List<TelemetryEvent> ev1 = TelemetryParser.Parse(File.ReadAllText(serialLog1));
+                AssertCommonEarlyBootEvents(ev1, "base-bpkg-boot1");
+                if (TelemetryParser.RequirePass(ev1, "boot", "root_handoff").GetUInt64("images_verified") != 7)
+                {
+                    throw new InvalidOperationException("Base .bpkg Boot 1 expected images_verified=7");
+                }
+                AssertAuditEvent(TelemetryParser.RequirePass(ev1, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+
+                byte[] disk1 = ReadDiskPrefixBytes(nvmeImg, 16 * 1024 * 1024);
+                ReadOnlySpan<byte> d1Span = disk1.AsSpan();
+                if (d1Span.IndexOf("PKGGRNT1"u8) < 0 || d1Span.IndexOf("acme.kvstore"u8) < 0)
+                {
+                    throw new InvalidOperationException("Base .bpkg Boot 1 NVMe disk missing persisted PKGGRNT1 grant or acme.kvstore package");
+                }
+            }
+
+            var psi2 = new ProcessStartInfo("qemu-system-x86_64")
+            {
+                WorkingDirectory = repoRoot,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            string[] args2 =
+            [
+                "-nodefaults", "-display", "none", "-vga", "std", "-monitor", "none", "-no-reboot",
+                "-machine", "q35,kernel-irqchip=split,i8042=off", "-smp", "4", "-m", "512M",
+                "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
+                "-drive", $"if=pflash,format=raw,file={ovmfVarsDst}",
+                "-drive", $"if=none,id=esp,format=raw,readonly=on,file={baseEsp}",
+                "-device", "virtio-blk-pci,drive=esp,bootindex=1",
+                "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
+                "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
+                "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                "-device", "qemu-xhci,id=xhci,msix=on",
+                "-device", "usb-kbd,bus=xhci.0",
+                "-qmp", $"unix:{qmpSock2},server=on,wait=off",
+                "-serial", $"file:{serialLog2}", "-boot", "strict=on",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-accel", useKvm ? "kvm" : "tcg",
+                "-cpu", useKvm ? "host,+x2apic,+tsc-deadline" : "max"
+            ];
+            foreach (string a in args2)
+            {
+                psi2.ArgumentList.Add(a);
+            }
+
+            Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) for Shippable Base OS .bpkg cold-reboot autostart (Boot 2)...");
+            using Process proc2 = Process.Start(psi2) ?? throw new InvalidOperationException("Failed to start QEMU for Base .bpkg Boot 2");
+            proc2.StandardInput.Close();
+            proc2.BeginOutputReadLine();
+            proc2.BeginErrorReadLine();
+            try
+            {
+                WaitForSerialMarker(proc2, serialLog2, "[PASS] BOOT_READY", 20000);
+                SendQmpCommandLines(qmpSock2, [
+                    "pkg info acme.kvstore",
+                    "service restart SVC.KV",
+                    "pkg remove acme.kvstore purge:data",
+                    "volume sync",
+                    "system halt"
+                ]);
+                if (!proc2.WaitForExit(15000))
+                {
+                    proc2.Kill(entireProcessTree: true);
+                    throw new InvalidOperationException("Base .bpkg Boot 2 did not halt cleanly");
+                }
+                proc2.WaitForExit();
+                if (proc2.ExitCode != 33)
+                {
+                    Console.Error.WriteLine(File.ReadAllText(serialLog2));
+                    throw new InvalidOperationException($"Base .bpkg Boot 2 expected exit 33, got {proc2.ExitCode}");
+                }
+            }
+            finally
+            {
+                if (!proc2.HasExited)
+                {
+                    proc2.Kill(entireProcessTree: true);
+                }
+                if (File.Exists(qmpSock2))
+                {
+                    File.Delete(qmpSock2);
+                }
+            }
+
+            List<TelemetryEvent> ev2 = TelemetryParser.Parse(File.ReadAllText(serialLog2));
+            AssertCommonEarlyBootEvents(ev2, "base-bpkg-boot2");
+            if (TelemetryParser.RequirePass(ev2, "boot", "root_handoff").GetUInt64("images_verified") != 7)
+            {
+                throw new InvalidOperationException("Base .bpkg Boot 2 expected images_verified=7");
+            }
+            AssertAuditEvent(TelemetryParser.RequirePass(ev2, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+            Console.WriteLine("[VERIFY] QEMU Shippable Base OS .bpkg HTTPS install + cold-reboot SVC.KV autostart + remove ok (images=7, exit=33, delta=0)");
         }
 
         /// <summary>Boots artifacts/basalt-base-esp.img with a physical or USB NIC behind Intel VT-d, configures DHCPv4, fetches an HTTPS TLS 1.3 payload into BasaltFS v2, syncs, halts, and verifies on-disk persistence.</summary>

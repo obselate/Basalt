@@ -177,6 +177,14 @@ public shared class InteractiveIoRunner {
 
             DestroyTwoWindows(ctx, compEp, bmWin1Id, bmWin2Id)
             CleanupAll(hidEp, hidRing, netEp, netRing, compEp, compRing, 0UL)
+            let pkgOfflineErr = PackageSecurityRunner.RunOfflineChecks(ctx)
+            if pkgOfflineErr != 0UL {
+                outUsbXhciOk = 1UL
+                outNetIpv4Ok = pkgOfflineErr
+                outIoDigest = 0xBA5A170000000001UL ^ (bmRaisedZ << 48) ^ hidMask
+                return false
+            }
+
             outUsbXhciOk = 1UL
             outNetIpv4Ok = 1UL
             outIoDigest = 0xBA5A170000000001UL ^ (bmRaisedZ << 48) ^ hidMask
@@ -494,6 +502,14 @@ public shared class InteractiveIoRunner {
         if netSecErr != 0UL {
             outUsbXhciOk = 1UL
             outNetIpv4Ok = netSecErr
+            outIoDigest = ioDigest
+            return false
+        }
+
+        let pkgSecErr = PackageSecurityRunner.RunAll(ctx)
+        if pkgSecErr != 0UL {
+            outUsbXhciOk = 1UL
+            outNetIpv4Ok = pkgSecErr
             outIoDigest = ioDigest
             return false
         }

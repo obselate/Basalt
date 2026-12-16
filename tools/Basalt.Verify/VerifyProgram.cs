@@ -3,7 +3,7 @@ using System.IO;
 
 namespace Basalt.Verify
 {
-    /// <summary>Entry point orchestrating host tests, /Brepro checks, 28-assembly XML doc audits, invariant checks, and dual-architecture QEMU runs.</summary>
+    /// <summary>Entry point orchestrating host tests, /Brepro checks, 29-assembly XML doc audits, invariant checks, and dual-architecture QEMU runs.</summary>
     internal static class VerifyProgram
     {
         /// <summary>Runs the full Basalt verification pipeline for the requested mode and deterministic seed.</summary>
@@ -101,6 +101,7 @@ namespace Basalt.Verify
                 PeImageAudit.VerifyPe32PlusWxAndSize(kernChkExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(xhciExe, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyPe32PlusWxAndSize(netExe, PeImageAudit.MaxSipBytes);
+                PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(repoRoot, "artifacts", "pkgs", "x64", "KVSTORE.EXE"), PeImageAudit.MaxSipBytes, expectedMachine: 0x8664);
                 PeImageAudit.VerifyImmutableAbiSnapshot(repoRoot);
                 PeImageAudit.VerifyPe32PlusWxAndSize(peBin, PeImageAudit.MaxSipBytes);
                 PeImageAudit.VerifyElf64WxAndSize(elfBin, PeImageAudit.MaxSipBytes);
@@ -133,6 +134,7 @@ namespace Basalt.Verify
                 {
                     PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(arm64BasaltDir, sipFile), PeImageAudit.MaxSipBytes, expectedMachine: 0xAA64);
                 }
+                PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(repoRoot, "artifacts", "pkgs", "arm64", "KVSTORE.EXE"), PeImageAudit.MaxSipBytes, expectedMachine: 0xAA64);
                 PeImageAudit.VerifyArm64Ring0FastPathVectorClean(repoRoot, Path.Combine(repoRoot, "artifacts", "obj", "arm64", "Basalt.Kernel.obj"));
 
                 if (options.Mode == "arm64-checks")

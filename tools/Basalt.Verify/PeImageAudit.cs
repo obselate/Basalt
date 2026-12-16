@@ -73,6 +73,7 @@ namespace Basalt.Verify
             string kernChkExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "KERNCHK.EXE");
             string xhciExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "XHCI.EXE");
             string netExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "NET.EXE");
+            string kvStoreX64Exe = Path.Combine(repoRoot, "artifacts", "pkgs", "x64", "KVSTORE.EXE");
             string elfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTELF.ELF");
             string peBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTPE.EXE");
             string appElfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPELF.ELF");
@@ -108,6 +109,7 @@ namespace Basalt.Verify
             string kernChkHash1 = ProcessRunner.ComputeSha256(kernChkExe);
             string xhciHash1 = ProcessRunner.ComputeSha256(xhciExe);
             string netHash1 = ProcessRunner.ComputeSha256(netExe);
+            string kvX64Hash1 = ProcessRunner.ComputeSha256(kvStoreX64Exe);
             string elfHash1 = ProcessRunner.ComputeSha256(elfBin);
             string peHash1 = ProcessRunner.ComputeSha256(peBin);
             string appElfHash1 = ProcessRunner.ComputeSha256(appElfBin);
@@ -150,6 +152,7 @@ namespace Basalt.Verify
             string kernChkRepro = Path.Combine(repoRoot, "artifacts", "obj", "KERNCHK.repro.EXE");
             string xhciRepro = Path.Combine(repoRoot, "artifacts", "obj", "XHCI.repro.EXE");
             string netRepro = Path.Combine(repoRoot, "artifacts", "obj", "NET.repro.EXE");
+            string kvX64Repro = Path.Combine(repoRoot, "artifacts", "obj", "KVSTORE.repro.EXE");
             string elfRepro = Path.Combine(repoRoot, "artifacts", "obj", "GUESTELF.repro.ELF");
             string peRepro = Path.Combine(repoRoot, "artifacts", "obj", "GUESTPE.repro.EXE");
             string appElfRepro = Path.Combine(repoRoot, "artifacts", "obj", "APPELF.repro.ELF");
@@ -185,6 +188,7 @@ namespace Basalt.Verify
             string kernChkHash2 = ProcessRunner.ComputeSha256(kernChkRepro);
             string xhciHash2 = ProcessRunner.ComputeSha256(xhciRepro);
             string netHash2 = ProcessRunner.ComputeSha256(netRepro);
+            string kvX64Hash2 = ProcessRunner.ComputeSha256(kvX64Repro);
             string elfHash2 = ProcessRunner.ComputeSha256(elfRepro);
             string peHash2 = ProcessRunner.ComputeSha256(peRepro);
             string appElfHash2 = ProcessRunner.ComputeSha256(appElfRepro);
@@ -270,6 +274,10 @@ namespace Basalt.Verify
             if (!string.Equals(netHash1, netHash2, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException($"Reproducible /Brepro NET.EXE mismatch: {netHash1} != {netHash2}");
+            }
+            if (!string.Equals(kvX64Hash1, kvX64Hash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro x64 KVSTORE.EXE mismatch: {kvX64Hash1} != {kvX64Hash2}");
             }
             if (!string.Equals(elfHash1, elfHash2, StringComparison.Ordinal))
             {
@@ -369,6 +377,7 @@ namespace Basalt.Verify
                 arm64SipHashes1[i] = ProcessRunner.ComputeSha256(Path.Combine(arm64EfiDir, arm64SipNames[i] + ".EXE"));
             }
 
+            string arm64KvHash1 = ProcessRunner.ComputeSha256(Path.Combine(repoRoot, "artifacts", "pkgs", "arm64", "KVSTORE.EXE"));
             ProcessRunner.RunChecked("dotnet", [
                 imageBuilderDll,
                 "--no-incremental",
@@ -376,6 +385,11 @@ namespace Basalt.Verify
             ], repoRoot);
 
             string arm64BootHash2 = ProcessRunner.ComputeSha256(arm64ReproEfi);
+            string arm64KvHash2 = ProcessRunner.ComputeSha256(Path.Combine(arm64ObjDir, "KVSTORE.repro.EXE"));
+            if (!string.Equals(arm64KvHash1, arm64KvHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro ARM64 KVSTORE.EXE mismatch: {arm64KvHash1} != {arm64KvHash2}");
+            }
             if (!string.Equals(arm64BootHash1, arm64BootHash2, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException($"Reproducible /Brepro BOOTAA64.EFI mismatch: {arm64BootHash1} != {arm64BootHash2}");

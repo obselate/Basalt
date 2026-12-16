@@ -407,7 +407,7 @@ public class CommandExecutor {
         } else if TextBuf.EqualsIgnoreCase(line, nOff, nLen, "cap") {
             ExecuteCap(line, st, result)
         } else if TextBuf.EqualsIgnoreCase(line, nOff, nLen, "pkg") {
-            ExecutePkg(line, st, result)
+            PkgCommandHandler.Execute(this, line, st, result)
         } else if TextBuf.EqualsIgnoreCase(line, nOff, nLen, "net") {
             NetCommandHandler.Execute(this, line, st, result)
         } else {
@@ -1930,6 +1930,9 @@ public class CommandExecutor {
                     result.SetText("Basalt Package (.bpkg) detected. Run 'pkg install <path>' to verify and install")
                     return
                 }
+                if TryOpenWithDeclarativeHandler(ino, fmtCode, totalBytes, result) {
+                    return
+                }
                 result.Reset(ConsoleTable.KindError)
                 TextBuf.AppendLiteral(result.TextPool, ref result.TextLen, 4096, "No installed app handles ")
                 TextBuf.AppendLiteral(
@@ -2742,214 +2745,96 @@ public class CommandExecutor {
         result.SetError("Unknown cap verb. Try: list, create, attenuate, revoke")
     }
 
-    /// Executes the `pkg` noun (`list`, `info`, `install`, `remove`, `run`) backed by `/pkgs` on BasaltFS.
-    /// @param line Input ASCII buffer.
-    /// @param st Parsed stage.
-    /// @param result Output table.
-    private func ExecutePkg(line[]uint8, st ParsedCommandStage, result ConsoleTable) void {
-        let pkgsIno = EnsurePkgsDirectory()
-        if pkgsIno == 0U {
-            result.SetError("Failed to access /pkgs directory on BasaltFS")
-            return
-        }
-        let hasVerb = st.VerbTok >= 0
-        let vOff = if hasVerb {
-            st.TokOffs[st.VerbTok]
-        } else {
-            0
-        }
-        let vLen = if hasVerb {
-            st.TokLens[st.VerbTok]
-        } else {
-            0
-        }
-
-        if !hasVerb || TextBuf.EqualsIgnoreCase(line, vOff, vLen, "list") {
-            PopulateFileList(pkgsIno, result)
-            return
-        }
-
-        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "info") {
-            if st.TargetTok < 0 {
-                result.SetError("Usage: pkg info <name>")
-                return
-            }
-            var n0 uint64 = 0UL
-            var n1 uint64 = 0UL
-            var ino uint32 = 0U
-            var kind uint32 = 0U
-            var bLen uint64 = 0UL
-            if !ResolvePackageEntry(
-                pkgsIno,
-                line,
-                st.TokOffs[st.TargetTok],
-                st.TokLens[st.TargetTok],
-                out ino,
-                out kind,
-                out bLen,
-                out n0,
-                out n1
-            ) ||
-                ino == 0U ||
-                kind != 2U {
-                result.SetError("Package not found in /pkgs")
-                return
-            }
-            var fmtLit = "binary"
-            var roVmo uint64 = 0UL
-            var readBytes uint64 = 0UL
-            if PicoProcessLauncher.FsReadRoVmo(Ctx, ino, out roVmo, out readBytes) && roVmo != 0UL {
-                var mapped uint64 = 0UL
-                if SipAbi.VmoMap(0UL, roVmo, ScratchBase, 0UL, 4096UL, SipAbi.ProtRead, out mapped) == 0L {
-                    let m32 = SipAbi.ReadU32(ScratchBase)
-                    let m16 = SipAbi.ReadU16(ScratchBase)
-                    if m32 == 0x464C457FU {
-                        fmtLit = "ELF64"
-                    } else if m16 == 0x5A4DU {
-                        fmtLit = "PE32+"
-                    }
-                    let _ = SipAbi.VmoUnmap(0UL, roVmo, ScratchBase, 0UL, 4096UL)
-                }
-                let _ = SipAbi.CapRevoke(roVmo, 1UL)
-            }
-            result.Reset(ConsoleTable.KindKeyValue)
-            let _ = result.AddColumn("field", false)
-            let _ = result.AddColumn("value", false)
-            let tmp = [32]uint8{}
-            var tLen int32 = 0
-            TextBuf.AppendName16(tmp, ref tLen, 32, n0, n1)
-            let r0 = result.AddRow()
-            if r0 >= 0 {
-                result.SetCellLiteral(r0, 0, "package", 0UL)
-                result.SetCellSlice(r0, 1, tmp, 0, tLen, 0UL)
-            }
-            AddKvU64(result, "inode", uint64(ino))
-            AddKvBytes(result, "size", bLen)
-            AddKvLiteral(result, "format", fmtLit)
-            return
+    /// Resolves an installed declarative media-type handler via `DirOpPkgResolveHandler` and inspects the target file via an attenuated single-file read-only VMO (stripping write, grant, and transfer rights).
+    /// @param fileInode Target BasaltFS regular file inode.
+    /// @param fmtCode Detected `FileFormatInspector` format code.
+    /// @param totalBytes Total file byte length.
+    /// @param result Output key-value table populated when a handler package is installed.
+    /// @returns True when an installed declarative handler processed the file.
+    private func TryOpenWithDeclarativeHandler(
+        fileInode uint32,
+        fmtCode uint32,
+        totalBytes uint64,
+        result ConsoleTable
+    ) bool {
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            Ctx.DirEp,
+            Ctx.DirRingVaddr,
+            BpkgProtocol.DirOpPkgResolveHandler,
+            0U,
+            Ctx.AllocReqId(),
+            uint64(fmtCode),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st != SipServiceProtocol.RpcOk || r3 == 0UL || r3 > 48UL {
+            return false
         }
 
-        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "install") {
-            if st.TargetTok < 0 {
-                result.SetError("Usage: pkg install <src>")
-                return
-            }
-            var sp uint32 = 0U
-            var si uint32 = 0U
-            var sk uint32 = 0U
-            var sbl uint64 = 0UL
-            var sn0 uint64 = 0UL
-            var sn1 uint64 = 0UL
-            if !ResolvePath(
-                line,
-                st.TokOffs[st.TargetTok],
-                st.TokLens[st.TargetTok],
-                out sp,
-                out si,
-                out sk,
-                out sbl,
-                out sn0,
-                out sn1
-            ) ||
-                si == 0U ||
-                sk != 2U {
-                result.SetError("Source package file not found in BasaltFS")
-                return
-            }
-            var roVmo uint64 = 0UL
-            var bLen uint64 = 0UL
-            if !PicoProcessLauncher.FsReadRoVmo(Ctx, si, out roVmo, out bLen) {
-                result.SetError("Failed to read source package file")
-                return
-            }
-            var dstIno uint32 = 0U
-            let copyOk = PicoProcessLauncher.FsWriteFromExistingVmo(Ctx, pkgsIno, sn0, sn1, roVmo, bLen, out dstIno)
-            let _ = SipAbi.CapRevoke(roVmo, 1UL)
-            if !copyOk {
-                result.SetError("Package install write failed")
-                return
-            }
-            RefreshStatusTelemetry()
-            result.SetText("Package installed to /pkgs")
-            return
+        let handlerId = [48]uint8{}
+        let idLen = int32(r3)
+        var i int32 = 0
+        while i < idLen {
+            handlerId[i] = SipAbi.ReadU8(Ctx.DirRingVaddr + SipServiceProtocol.RingPathOffset + uint64(i))
+            i = i + 1
         }
 
-        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "remove") {
-            if st.TargetTok < 0 {
-                result.SetError("Usage: pkg remove <name>")
-                return
-            }
-            var n0 uint64 = 0UL
-            var n1 uint64 = 0UL
-            var ino uint32 = 0U
-            var kind uint32 = 0U
-            var bLen uint64 = 0UL
-            if !ResolvePackageEntry(
-                pkgsIno,
-                line,
-                st.TokOffs[st.TargetTok],
-                st.TokLens[st.TargetTok],
-                out ino,
-                out kind,
-                out bLen,
-                out n0,
-                out n1
-            ) ||
-                ino == 0U ||
-                kind != 2U {
-                result.SetError("Package not found in /pkgs")
-                return
-            }
-            var r0 uint64 = 0UL
-            var r1 uint64 = 0UL
-            var r2 uint64 = 0UL
-            var r3 uint64 = 0UL
-            let rpcSt = SipServiceProtocol.CallSessionBlocking(
-                Ctx.FsEp,
-                Ctx.FsRingVaddr,
-                SipServiceProtocol.FsOpUnlink,
-                0U,
-                Ctx.AllocReqId(),
-                uint64(pkgsIno),
-                0UL,
-                0UL,
-                0UL,
-                n0,
-                n1,
-                out r0,
-                out r1,
-                out r2,
-                out r3
-            )
-            if rpcSt != SipServiceProtocol.RpcOk {
-                result.SetError("Package remove failed")
-                return
-            }
-            RefreshStatusTelemetry()
-            result.SetText("Package removed from /pkgs")
-            return
+        var srcRoVmo uint64 = 0UL
+        var vmoBytes uint64 = 0UL
+        if !PicoProcessLauncher.FsReadRoVmo(Ctx, fileInode, out srcRoVmo, out vmoBytes) || srcRoVmo == 0UL {
+            return false
         }
-
-        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "run") {
-            if st.TargetTok < 0 {
-                result.SetError("Usage: pkg run <name>")
-                return
-            }
-            let pkgPath = [64]uint8{}
-            var pLen int32 = 0
-            let tOff = st.TokOffs[st.TargetTok]
-            let tLen = st.TokLens[st.TargetTok]
-            if tLen > 0 && line[tOff] == 47U {
-                TextBuf.AppendSlice(pkgPath, ref pLen, 64, line, tOff, tLen)
-            } else {
-                TextBuf.AppendLiteral(pkgPath, ref pLen, 64, "/pkgs/")
-                TextBuf.AppendSlice(pkgPath, ref pLen, 64, line, tOff, tLen)
-            }
-            RunGuestBinary(pkgPath, 0, pLen, true, result)
-            return
+        var attenuatedVmo uint64 = 0UL
+        let leafRoRights = SipAbi.RightsRead | SipAbi.RightsMap
+        if SipAbi.VmoGrant(srcRoVmo, leafRoRights, out attenuatedVmo) != 0L || attenuatedVmo == 0UL {
+            let _ = SipAbi.CapRevoke(srcRoVmo, 1UL)
+            return false
         }
+        let _ = SipAbi.CapRevoke(srcRoVmo, 1UL)
 
-        result.SetError("Unknown pkg verb. Try: list, info, install, remove, run")
+        var qoiW uint64 = 0UL
+        var qoiH uint64 = 0UL
+        var qoiCh uint64 = 0UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, attenuatedVmo, ScratchBase, 0UL, 4096UL, SipAbi.ProtRead, out mapped) == 0L {
+            if fmtCode == FileFormatInspector.FormatQoi && vmoBytes >= 14UL {
+                qoiW = (uint64(SipAbi.ReadU8(ScratchBase + 4UL)) << 24) |
+                (uint64(SipAbi.ReadU8(ScratchBase + 5UL)) << 16) |
+                (uint64(SipAbi.ReadU8(ScratchBase + 6UL)) << 8) | uint64(SipAbi.ReadU8(ScratchBase + 7UL))
+                qoiH = (uint64(SipAbi.ReadU8(ScratchBase + 8UL)) << 24) |
+                (uint64(SipAbi.ReadU8(ScratchBase + 9UL)) << 16) |
+                (uint64(SipAbi.ReadU8(ScratchBase + 10UL)) << 8) | uint64(SipAbi.ReadU8(ScratchBase + 11UL))
+                qoiCh = uint64(SipAbi.ReadU8(ScratchBase + 12UL))
+            }
+            let _ = SipAbi.VmoUnmap(0UL, attenuatedVmo, ScratchBase, 0UL, 4096UL)
+        }
+        let _ = SipAbi.CapRevoke(attenuatedVmo, 1UL)
+
+        result.Reset(ConsoleTable.KindKeyValue)
+        let _ = result.AddColumn("field", false)
+        let _ = result.AddColumn("value", false)
+        AddKvSlice(result, "handler", handlerId, 0, idLen)
+        AddKvLiteral(result, "format", FileFormatInspector.FormatLabel(fmtCode))
+        AddKvU64(result, "inode", uint64(fileInode))
+        AddKvBytes(result, "size", totalBytes)
+        AddKvLiteral(result, "granted_rights", "ro-single-file")
+        if fmtCode == FileFormatInspector.FormatQoi && qoiW > 0UL && qoiH > 0UL {
+            AddKvU64(result, "width", qoiW)
+            AddKvU64(result, "height", qoiH)
+            AddKvU64(result, "channels", qoiCh)
+        }
+        return true
     }
 
     /// Ensures `/pkgs` exists in the BasaltFS root directory and returns its inode ID.
@@ -2972,56 +2857,6 @@ public class CommandExecutor {
             return created
         }
         return 0U
-    }
-
-    /// Resolves a package name either directly inside `/pkgs` or via an explicit BasaltFS path.
-    /// @param pkgsIno Inode ID of `/pkgs`.
-    /// @param line Input command line buffer.
-    /// @param tokOff Package token offset.
-    /// @param tokLen Package token length.
-    /// @param outInode Receives resolved inode ID.
-    /// @param outKind Receives inode kind.
-    /// @param outLen Receives byte length.
-    /// @param outN0 Receives first 8-byte name chunk.
-    /// @param outN1 Receives second 8-byte name chunk.
-    /// @returns True when the package entry was found.
-    private func ResolvePackageEntry(
-        pkgsIno uint32,
-        line[]uint8,
-        tokOff int32,
-        tokLen int32,
-        out outInode uint32,
-        out outKind uint32,
-        out outLen uint64,
-        out outN0 uint64,
-        out outN1 uint64
-    ) bool {
-        outInode = 0U
-        outKind = 0U
-        outLen = 0UL
-        outN0 = 0UL
-        outN1 = 0UL
-        if tokLen <= 0 {
-            return false
-        }
-        if line[tokOff] == 47U {
-            var pIno uint32 = 0U
-            return ResolvePath(
-                line,
-                tokOff,
-                tokLen,
-                out pIno,
-                out outInode,
-                out outKind,
-                out outLen,
-                out outN0,
-                out outN1
-            )
-        }
-        if !TextBuf.EncodeName16(line, tokOff, tokLen, out outN0, out outN1) {
-            return false
-        }
-        return LookupChildEntry(pkgsIno, outN0, outN1, out outInode, out outKind, out outLen)
     }
 
     /// Reaps any background user Pico-tasks whose main thread has already exited.
@@ -3317,7 +3152,7 @@ public class CommandExecutor {
     /// @param srcVmo Readable VMO handle with RightsGrant.
     /// @param byteLen Exact file byte length.
     /// @returns True on success.
-    private func WriteExistingVmoUtf8(
+    public func WriteExistingVmoUtf8(
         dirInode uint32,
         nameBuf[]uint8,
         nameOff int32,

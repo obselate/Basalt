@@ -28,6 +28,7 @@ namespace Basalt.ImageBuilder
         /// <param name="kernChkOutExe">Destination PE32+ path for KERNCHK.EXE.</param>
         /// <param name="xhciOutExe">Destination PE32+ path for XHCI.EXE.</param>
         /// <param name="netOutExe">Destination PE32+ path for NET.EXE.</param>
+        /// <param name="kvStoreOutExe">Destination PE32+ path for packaged x64 KVSTORE.EXE.</param>
         /// <param name="guestElfOut">Destination static ELF64 path for GUESTELF.ELF.</param>
         /// <param name="guestPeOut">Destination PE32+ path for GUESTPE.EXE.</param>
         /// <param name="appElfOut">Destination static ELF64 path for Wave 3D APPELF.ELF.</param>
@@ -69,6 +70,7 @@ namespace Basalt.ImageBuilder
             string kernChkOutExe,
             string xhciOutExe,
             string netOutExe,
+            string kvStoreOutExe,
             string guestElfOut,
             string guestPeOut,
             string appElfOut,
@@ -106,6 +108,7 @@ namespace Basalt.ImageBuilder
             string compProj = Path.Combine(repoRoot, "user", "Packages", "Basalt.Sip.Compositor", "Basalt.Sip.Compositor.gsproj");
             string picoProj = Path.Combine(repoRoot, "user", "Packages", "Basalt.Sip.PicoHost", "Basalt.Sip.PicoHost.gsproj");
             string shellProj = Path.Combine(repoRoot, "user", "Packages", "Basalt.Sip.Shell", "Basalt.Sip.Shell.gsproj");
+            string kvStoreProj = Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.KeyValueService", "Basalt.Pkg.KeyValueService.gsproj");
             string benchProj = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.RingBench", "Basalt.Sip.RingBench.gsproj");
             string abiFuzzProj = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.AbiFuzzer", "Basalt.Sip.AbiFuzzer.gsproj");
             string chaosProj = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.ChaosInspector", "Basalt.Sip.ChaosInspector.gsproj");
@@ -131,6 +134,7 @@ namespace Basalt.ImageBuilder
             BuildDotnetProject(compProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(picoProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(shellProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(kvStoreProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(benchProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(abiFuzzProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(chaosProj, repoRoot, noIncremental, runProcess);
@@ -552,6 +556,26 @@ namespace Basalt.ImageBuilder
                 [netObj, sipAbiObj],
                 "0x140000000",
                 netOutExe,
+                runProcess);
+
+            string kvStoreDir = Path.GetDirectoryName(kvStoreOutExe) ?? objDir;
+            Directory.CreateDirectory(kvStoreDir);
+            string kvStoreDll = Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.KeyValueService", "bin", "Release", "net11.0", "Basalt.Pkg.KeyValueService.dll");
+            string kvStoreObj = Path.Combine(objDir, "Basalt.Pkg.KeyValueService.obj");
+            CompileAndLinkSip(
+                repoRoot,
+                ilcPath,
+                kvStoreDll,
+                sdkInputs,
+                sipHeapDll,
+                sipRuntimeDll,
+                zeroCoreDll,
+                sysRuntimeDll,
+                sysInteropDll,
+                kvStoreObj,
+                [kvStoreObj, sipAbiObj],
+                "0x140000000",
+                kvStoreOutExe,
                 runProcess);
 
             BuildGuestBinaries(repoRoot, objDir, guestElfOut, guestPeOut, runProcess);
