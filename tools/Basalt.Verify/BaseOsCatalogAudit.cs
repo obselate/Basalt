@@ -77,6 +77,8 @@ namespace Basalt.Verify
 
             var capabilityRows = new List<(string id, string tier, string status, string owner, string title, string state)>();
             VerifyCapabilities(repoRoot, root, capabilityRows, errors);
+            var platformRows = new List<(string id, string status, string target)>();
+            VerifyPlatforms(repoRoot, root, platformRows, errors);
             VerifyDocumentationSync(repoRoot, compiledAssemblyCount, hostTestSuiteCount, baseEspFiles, errors);
 
             if (errors.Count > 0)
@@ -90,11 +92,12 @@ namespace Basalt.Verify
             int pkgTier = capabilityRows.Count(r => r.tier == "package");
 
             Console.WriteLine(
-                $"[VERIFY] Base OS catalog audit ok (projects={trackedProjectCount}, base_sips={baseSipCount}, base_verified={baseVerified}, base_bounded={baseBounded}, base_missing={baseMissing}, package_tier={pkgTier})");
+                $"[VERIFY] Base OS catalog audit ok (projects={trackedProjectCount}, base_sips={baseSipCount}, base_verified={baseVerified}, base_bounded={baseBounded}, base_missing={baseMissing}, package_tier={pkgTier}, platforms={platformRows.Count})");
 
             if (printSummaryTable)
             {
                 PrintCapabilitySummary(capabilityRows);
+                PrintPlatformSummary(platformRows);
             }
         }
 
@@ -476,6 +479,112 @@ namespace Basalt.Verify
             }
         }
 
+        /// <summary>Validates every cataloged VM and bare-metal platform boot compatibility record, file path, and code anchor.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="root">Catalog JSON root element.</param>
+        /// <param name="rows">Destination list populated with validated platform summaries.</param>
+        /// <param name="errors">Error accumulator list.</param>
+        private static void VerifyPlatforms(
+            string repoRoot,
+            JsonElement root,
+            List<(string id, string status, string target)> rows,
+            List<string> errors)
+        {
+            if (!root.TryGetProperty("platforms", out JsonElement platsEl) || platsEl.ValueKind != JsonValueKind.Array)
+            {
+                errors.Add("[CATALOG] Missing platforms array");
+                return;
+            }
+
+            var seenIds = new HashSet<string>(StringComparer.Ordinal);
+            foreach (JsonElement plat in platsEl.EnumerateArray())
+            {
+                string id = ReadRequiredString(plat, "id", errors);
+                string target = ReadRequiredString(plat, "target", errors);
+                string status = ReadRequiredString(plat, "status", errors);
+                string iommu = ReadRequiredString(plat, "iommu", errors);
+                string ioPath = ReadRequiredString(plat, "ioPath", errors);
+                string behavior = ReadRequiredString(plat, "behavior", errors);
+                string requirement = ReadRequiredString(plat, "requirement", errors);
+
+                if (string.IsNullOrEmpty(id))
+                {
+                    continue;
+                }
+                if (!CapabilityIdRx.IsMatch(id))
+                {
+                    errors.Add($"[CATALOG] Invalid platform id '{id}' (must match ^[a-z0-9-]+$)");
+                }
+                if (!seenIds.Add(id))
+                {
+                    errors.Add($"[CATALOG] Duplicate platform id '{id}'");
+                }
+                if (status != "verified" && status != "conditional" && status != "blocked" && status != "unverified")
+                {
+                    errors.Add($"[CATALOG] Platform '{id}' has invalid status '{status}' (expected verified, conditional, blocked, or unverified)");
+                }
+                if (string.IsNullOrEmpty(iommu) || string.IsNullOrEmpty(ioPath) || string.IsNullOrEmpty(behavior) || string.IsNullOrEmpty(requirement))
+                {
+                    errors.Add($"[CATALOG] Platform '{id}' is missing required descriptive fields");
+                }
+
+                List<string> files = ReadRequiredStringArray(plat, "files", errors);
+                if (files.Count == 0)
+                {
+                    errors.Add($"[CATALOG] Platform '{id}' must list at least one repository file or directory");
+                }
+                foreach (string relPath in files)
+                {
+                    string fullPath = Path.Combine(repoRoot, relPath);
+                    if (!File.Exists(fullPath) && !Directory.Exists(fullPath))
+                    {
+                        errors.Add($"[CATALOG] Platform '{id}' references missing path '{relPath}'");
+                    }
+                }
+
+                int anchorCount = 0;
+                if (plat.TryGetProperty("codeAnchors", out JsonElement anchorsEl) && anchorsEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (JsonElement anchor in anchorsEl.EnumerateArray())
+                    {
+                        anchorCount++;
+                        string anchorFile = ReadRequiredString(anchor, "file", errors);
+                        string anchorText = ReadRequiredString(anchor, "text", errors);
+                        if (string.IsNullOrEmpty(anchorFile) || string.IsNullOrEmpty(anchorText))
+                        {
+                            continue;
+                        }
+                        string fullAnchorPath = Path.Combine(repoRoot, anchorFile);
+                        if (!File.Exists(fullAnchorPath))
+                        {
+                            errors.Add($"[CATALOG] Platform '{id}' anchor references missing file '{anchorFile}'");
+                            continue;
+                        }
+                        if (!File.ReadAllText(fullAnchorPath).Contains(anchorText, StringComparison.Ordinal))
+                        {
+                            errors.Add($"[CATALOG] Platform '{id}' anchor no longer matches '{anchorFile}': \"{anchorText}\" (update docs/base-os-catalog.json)");
+                        }
+                    }
+                }
+                else
+                {
+                    errors.Add($"[CATALOG] Platform '{id}' is missing codeAnchors array");
+                }
+
+                if (status != "verified" && anchorCount == 0)
+                {
+                    errors.Add($"[CATALOG] Platform '{id}' ({status}) must declare at least one codeAnchor to detect code drift");
+                }
+
+                rows.Add((id, status, target));
+            }
+
+            if (rows.Count == 0)
+            {
+                errors.Add("[CATALOG] platforms array must contain at least one platform entry");
+            }
+        }
+
         /// <summary>Verifies top-level repository Markdown docs stay synchronized with live assembly counts, test suites, Base SIP binaries, and the catalog reference.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="compiledAssemblyCount">Audited assembly count.</param>
@@ -628,6 +737,18 @@ namespace Basalt.Verify
             PrintGroup("Base OS Bounded (Exists With Limits)", rows.Where(r => r.tier == "base" && r.status == "bounded"));
             PrintGroup("Base OS Verified", rows.Where(r => r.tier == "base" && r.status == "verified"));
             PrintGroup("Package Tier (Excluded from Base OS ESP)", rows.Where(r => r.tier == "package"));
+        }
+
+        /// <summary>Prints the VM and bare-metal platform boot compatibility matrix to standard output.</summary>
+        /// <param name="rows">Validated platform boot rows.</param>
+        private static void PrintPlatformSummary(List<(string id, string status, string target)> rows)
+        {
+            Console.WriteLine();
+            Console.WriteLine($"=== Platform and Hypervisor Boot Matrix ({rows.Count}) ===");
+            foreach (var r in rows)
+            {
+                Console.WriteLine($"  {r.id,-28} {r.status,-14} {r.target}");
+            }
         }
 
         /// <summary>Prints one section of the Base OS capability summary table to standard output.</summary>

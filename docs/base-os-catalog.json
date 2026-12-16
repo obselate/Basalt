@@ -680,5 +680,157 @@
       ],
       "codeAnchors": []
     }
+  ],
+  "platforms": [
+    {
+      "id": "plat-qemu-x64",
+      "target": "QEMU x86_64 (q35 + OVMF)",
+      "status": "verified",
+      "iommu": "Emulated Intel VT-d (intremap=on) and AMD-Vi",
+      "ioPath": "MCFG ECAM, NVMe, SATA AHCI, qemu-xhci, virtio-net, e1000e, igb, usb-net",
+      "behavior": "Boots Base OS, Secure Boot, A/B dual-boot installer, hwcheck, and ACPI S5 end-to-end across continuous halo-strix fuzzing.",
+      "requirement": "Maintain as the baseline reference x86_64 virtual platform.",
+      "files": [
+        "tools/Basalt.Verify/QemuCheckRunner.cs"
+      ],
+      "codeAnchors": []
+    },
+    {
+      "id": "plat-qemu-arm64",
+      "target": "QEMU ARM64 (virt + QEMU_EFI)",
+      "status": "verified",
+      "iommu": "Emulated ARM SMMUv3 and GICv3 ITS (ACPI IORT)",
+      "ioPath": "MCFG ECAM, NVMe, SATA AHCI, qemu-xhci, e1000e",
+      "behavior": "Boots ARM64 Base OS, SMMUv3 DMA isolation, dual-boot USB installer, and hwcheck end-to-end.",
+      "requirement": "Maintain as the baseline reference ARM64 virtual platform.",
+      "files": [
+        "tools/Basalt.Verify/QemuArm64CheckRunner.cs"
+      ],
+      "codeAnchors": []
+    },
+    {
+      "id": "plat-vmware",
+      "target": "VMware Workstation and ESXi",
+      "status": "conditional",
+      "iommu": "Optional virtual VT-d (off by default, requires Interrupt Remapping)",
+      "ioPath": "UEFI GOP, MCFG ECAM, virtual NVMe or SATA, USB 3.1 xHCI, e1000e NIC (LSI SCSI and vmxnet3 unsupported)",
+      "behavior": "Default VM settings fail closed at the GOP console. Runs only when UEFI, Virtualize IOMMU (with VT-d Interrupt Remapping), NVMe or SATA, USB 3.1 xHCI, and e1000e are enabled.",
+      "requirement": "Document the required VMware VM profile and evaluate VT-d compatibility when Interrupt Remapping is absent.",
+      "files": [
+        "src/Basalt.Kernel/Arch/x86_64/IommuHardware.cs",
+        "user/Base/Basalt.Sip.Supervisor/IoServiceHost.gs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "src/Basalt.Kernel/Arch/x86_64/IommuHardware.cs",
+          "text": "if (AcpiIommu.DmarFound && AcpiIommu.DmarIntrRemapSupported && AcpiIommu.DrhdCount > 0)"
+        },
+        {
+          "file": "user/Base/Basalt.Sip.Supervisor/IoServiceHost.gs",
+          "text": "return InputNetworkProtocol.NicKindIntelE1000e"
+        }
+      ]
+    },
+    {
+      "id": "plat-virtualbox",
+      "target": "Oracle VirtualBox",
+      "status": "blocked",
+      "iommu": "No guest vIOMMU emulated (DMAR and IVRS absent)",
+      "ioPath": "Default PIIX3 lacks MCFG ECAM (needs ICH9), default NIC is older 82540EM e1000",
+      "behavior": "Boots Ring 0 and CONSOLE.EXE onto 64 MB RAMDisk, then blocks all PCIe disk, USB keyboard, and NIC drivers with KernelStatus.IommuRequired.",
+      "requirement": "Blocked by mandatory HW-01 hardware IOMMU isolation unless VirtualBox adds guest vIOMMU support.",
+      "files": [
+        "src/Basalt.Kernel/Io/IommuDomainStore.cs",
+        "src/Basalt.Kernel/Io/AcpiIommu.cs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "src/Basalt.Kernel/Io/IommuDomainStore.cs",
+          "text": "KernelStatus.IommuRequired"
+        },
+        {
+          "file": "src/Basalt.Kernel/Io/AcpiIommu.cs",
+          "text": "internal const uint McfgSignature = 0x4746434Du"
+        }
+      ]
+    },
+    {
+      "id": "plat-hyperv-gen2",
+      "target": "Microsoft Hyper-V Generation 2",
+      "status": "blocked",
+      "iommu": "No guest vIOMMU exposed by default",
+      "ioPath": "Proprietary VMBus paravirtual devices (StorVSC, NetVSC, SynthHID) instead of PCIe NVMe, xHCI, and e1000e",
+      "behavior": "Boots Ring 0 and CONSOLE.EXE onto 64 MB RAMDisk with zero storage, keyboard, or network drivers.",
+      "requirement": "Outside the Base OS PCIe class-driver floor (VMBus drivers belong in optional .bpkg packages only when vIOMMU is present).",
+      "files": [
+        "src/Basalt.Kernel/Io/IommuDomainStore.cs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "src/Basalt.Kernel/Io/IommuDomainStore.cs",
+          "text": "KernelStatus.IommuRequired"
+        }
+      ]
+    },
+    {
+      "id": "plat-baremetal-intel",
+      "target": "Intel x86_64 Bare Metal",
+      "status": "conditional",
+      "iommu": "Physical Intel VT-d, Interrupt Remapping, and RMRR unity maps",
+      "ioPath": "UEFI GOP, MCFG ECAM, NVMe/AHCI, USB xHCI, Intel e1000e/igb/igc, Realtek PCIe, USB Ethernet",
+      "behavior": "Verified on 12-core Intel Surface Pro. Requires BIOS VT-d on, Secure Boot off or custom key enrolled, external USB keyboard if laptop uses PS/2 or I2C-HID, and wired/USB NIC (no Wi-Fi or public WebPKI certs yet).",
+      "requirement": "Close Base OS WebPKI TLS, CSPRNG, UTC clock, and non-xHCI laptop input gaps and expand multi-board Intel field runs.",
+      "files": [
+        "src/Basalt.Kernel/Arch/x86_64/IommuHardware.cs",
+        "user/Base/Basalt.Sip.Console/ConsoleProgram.gs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "user/Base/Basalt.Sip.Console/ConsoleProgram.gs",
+          "text": "if hidEp == 0UL {"
+        }
+      ]
+    },
+    {
+      "id": "plat-baremetal-amd",
+      "target": "AMD x86_64 Bare Metal",
+      "status": "unverified",
+      "iommu": "Physical AMD-Vi (ACPI IVRS) and IVMD unity maps",
+      "ioPath": "UEFI GOP, MCFG ECAM, NVMe/AHCI, USB xHCI, Intel/Realtek PCIe and USB NICs",
+      "behavior": "AmdViHardware passes QEMU and Suite 25 adversarial IVRS corpora, awaiting first physical Ryzen or EPYC boot (BIOS IOMMU must be enabled).",
+      "requirement": "Run profile=hwcheck and dual-boot install qualification on physical AMD Ryzen and EPYC hardware.",
+      "files": [
+        "src/Basalt.Kernel/Arch/x86_64/AmdViHardware.cs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "src/Basalt.Kernel/Arch/x86_64/AmdViHardware.cs",
+          "text": "internal static unsafe class AmdViHardware"
+        }
+      ]
+    },
+    {
+      "id": "plat-baremetal-arm64",
+      "target": "ARM64 Bare Metal (Server ACPI vs Consumer DeviceTree)",
+      "status": "unverified",
+      "iommu": "Physical ARM SMMUv3 and GICv3 ITS via ACPI IORT",
+      "ioPath": "UEFI GOP, ACPI MADT/GTDT/MCFG/IORT, PCIe NVMe/AHCI/xHCI/NIC",
+      "behavior": "Targets ServerReady ARM64 boards with full ACPI IORT and SMMUv3 (unverified on physical silicon). Consumer ARM64 laptops and SBCs booting via DeviceTree instead of ACPI halt during early boot.",
+      "requirement": "Qualify physical ACPI and SMMUv3 ARM64 server hardware while keeping DeviceTree out of Base OS unless explicitly scoped.",
+      "files": [
+        "src/Basalt.Kernel/Arch/Arm64/SmmuV3Hardware.cs",
+        "src/Basalt.Kernel/Io/AcpiIommu.cs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "src/Basalt.Kernel/Arch/Arm64/SmmuV3Hardware.cs",
+          "text": "internal static unsafe class SmmuV3Hardware"
+        },
+        {
+          "file": "src/Basalt.Kernel/Io/AcpiIommu.cs",
+          "text": "internal const uint IortSignature = 0x54524F49u"
+        }
+      ]
+    }
   ]
 }
