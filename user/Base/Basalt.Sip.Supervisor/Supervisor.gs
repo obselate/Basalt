@@ -745,8 +745,11 @@ public shared class SupervisorProgram {
         TouchSysqualWindow(vmo, 0x0000008008800000UL)
         TouchSysqualWindow(vmo, 0x0000008010000000UL)
         TouchSysqualWindow(vmo, 0x0000008012000000UL)
+        TouchSysqualWindow(vmo, 0x0000008014000000UL)
+        TouchSysqualWindow(vmo, 0x0000008014200000UL)
         TouchSysqualWindow(vmo, 0x0000008020000000UL)
         let _ = SipAbi.CapRevoke(vmo, 1UL)
+        PackageServiceHost.Prewarm()
     }
 
     /// Maps and unmaps one 4 KiB page at <paramref name="vaddr"/> to materialize its intermediate page-table frame.

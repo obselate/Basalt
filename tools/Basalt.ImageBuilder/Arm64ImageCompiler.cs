@@ -39,6 +39,10 @@ namespace Basalt.ImageBuilder
             string kernChkExe = isRepro ? Path.Combine(arm64ObjDir, "KERNCHK.repro.EXE") : Path.Combine(efiBasaltDir, "KERNCHK.EXE");
             string ringBenchExe = isRepro ? Path.Combine(arm64ObjDir, "RINGBENCH.repro.EXE") : Path.Combine(efiBasaltDir, "RINGBENCH.EXE");
             string abiClientExe = isRepro ? Path.Combine(arm64ObjDir, "ABICLNT.repro.EXE") : Path.Combine(efiBasaltDir, "ABICLNT.EXE");
+            string kvStoreExe = isRepro
+                ? Path.Combine(arm64ObjDir, "KVSTORE.repro.EXE")
+                : Path.Combine(artifactsDir, "pkgs", "arm64", "KVSTORE.EXE");
+            Directory.CreateDirectory(Path.GetDirectoryName(kvStoreExe) ?? arm64ObjDir);
 
             Directory.CreateDirectory(arm64ObjDir);
             Directory.CreateDirectory(efiBootDir);
@@ -61,6 +65,7 @@ namespace Basalt.ImageBuilder
                     kernChkExe,
                     ringBenchExe,
                     abiClientExe,
+                    kvStoreExe,
                     buildManagedSips,
                     options.NoIncremental,
                     runProcess);
@@ -213,6 +218,7 @@ namespace Basalt.ImageBuilder
         /// <param name="kernChkExe">Destination PE32+ path for KERNCHK.EXE.</param>
         /// <param name="ringBenchExe">Destination PE32+ path for RINGBENCH.EXE.</param>
         /// <param name="abiClientExe">Destination PE32+ path for ABICLNT.EXE.</param>
+        /// <param name="kvStoreExe">Destination PE32+ path for packaged ARM64 KVSTORE.EXE.</param>
         /// <param name="buildManagedSips">True to run dotnet build on shared managed SIP assemblies first.</param>
         /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
         /// <param name="runProcess">Process runner callback.</param>
@@ -230,6 +236,7 @@ namespace Basalt.ImageBuilder
             string kernChkExe,
             string ringBenchExe,
             string abiClientExe,
+            string kvStoreExe,
             bool buildManagedSips,
             bool noIncremental,
             Action<string, string[], string> runProcess)
@@ -252,7 +259,8 @@ namespace Basalt.ImageBuilder
                     Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Console", "Basalt.Sip.Console.gsproj"),
                     Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.KernelChecks", "Basalt.Sip.KernelChecks.gsproj"),
                     Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.RingBench", "Basalt.Sip.RingBench.gsproj"),
-                    Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.AbiClient", "Basalt.Sip.AbiClient.gsproj")
+                    Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.AbiClient", "Basalt.Sip.AbiClient.gsproj"),
+                    Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.KeyValueService", "Basalt.Pkg.KeyValueService.gsproj")
                 ];
                 foreach (string proj in managedProjects)
                 {
@@ -355,6 +363,13 @@ namespace Basalt.ImageBuilder
                 Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.AbiClient", "bin", "Release", "net11.0", "Basalt.Sip.AbiClient.dll"),
                 sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
                 abiClientObj, [abiClientObj, sipAbiObj, abiClientHelperObj], abiClientExe, runProcess);
+
+            string kvStoreObj = Path.Combine(arm64ObjDir, "Basalt.Pkg.KeyValueService.obj");
+            CompileAndLinkArm64Sip(
+                repoRoot, ilcPath,
+                Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.KeyValueService", "bin", "Release", "net11.0", "Basalt.Pkg.KeyValueService.dll"),
+                sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                kvStoreObj, [kvStoreObj, sipAbiObj], kvStoreExe, runProcess);
         }
 
         /// <summary>Assembles one ARM64 Windows COFF assembly file with clang -Werror.</summary>

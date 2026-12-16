@@ -1,0 +1,3175 @@
+package Basalt.Sip.Supervisor
+
+import Basalt.Sip.Common
+import Basalt.Sip.Heap
+
+/// Dynamic `.bpkg` package installer, hybrid Ed25519 + ML-DSA-65 trust-store manager, and Ring-3 service host for Supervisor.
+public shared class PackageServiceHost {
+    /// Virtual base address for Supervisor's dedicated 4 KiB FS.ROOT client session ring.
+    private const SupFsClientRingBase uint64 = 0x00000080200F0000UL
+
+    /// Virtual base address for dynamic service 4 KiB control session rings (8 slots, 0x8020120000..0x8020127FFF).
+    private const DynCtrlRingBase uint64 = 0x0000008020120000UL
+
+    /// Virtual base address for dynamic service 4 KiB filtered SUP.DIR rings (8 slots, 0x8020130000..0x8020137FFF).
+    private const DynDirRingBase uint64 = 0x0000008020130000UL
+
+    /// Virtual base address for the 4 KiB tracked PE section-VMO handle table across 8 dynamic services (512 B/slot).
+    private const DynTrackedHandlesBase uint64 = 0x0000008020140000UL
+
+    /// Virtual base address for temporary small file and directory-list scratch mappings (up to 64 KiB).
+    private const PkgScratchSmallBase uint64 = 0x0000008020150000UL
+
+    /// Virtual base address for mapping `.bpkg` archives and dynamic PE32+ executables up to 4 MiB.
+    public const PkgArchiveMapBase uint64 = 0x0000008014000000UL
+
+    /// Maximum installed packages cached in Supervisor memory.
+    private const MaxPackages int32 = 16
+
+    /// Maximum concurrently running dynamic Ring-3 services.
+    private const MaxDynServices int32 = 8
+
+    /// Maximum consecutive startup faults before halting auto-respawn on a broken dynamic service.
+    private const MaxConsecFaults uint32 = 8U
+
+    /// Active host PE32+ machine identifier detected from FS.EXE (`0x8664` x64 or `0xAA64` ARM64).
+    private var _hostMachine uint16 = 0x8664U
+
+    /// Supervisor fault channel endpoint shared with ServiceBus.
+    private var _faultEp uint64 = 0UL
+
+    /// Boot seed retained for deterministic first-boot local-dev key derivation.
+    private var _seed uint64 = 0UL
+
+    /// Supervisor-owned root FS.ROOT client channel endpoint handle.
+    private var _fsClientEp uint64 = 0UL
+
+    /// Supervisor-owned 4 KiB FS.ROOT client session ring VMO handle.
+    private var _fsClientRingVmo uint64 = 0UL
+
+    /// Supervisor-owned 4 KiB VMO backing <see cref="DynTrackedHandlesBase"/>.
+    private var _dynTrackedVmo uint64 = 0UL
+
+    /// Monotonic RPC request correlation counter for Supervisor's FS.ROOT client session.
+    private var _fsReqId uint64 = 1UL
+
+    /// Monotonic launch sequence counter ensuring globally unique FaultRecord correlation tags across dynamic service slots.
+    private var _nextDynLaunchSeq uint64 = 1UL
+
+    /// Reusable parsed manifest container avoiding per-install allocations.
+    private var _parsed BpkgParsedManifest = BpkgParsedManifest()
+
+    /// Reusable 1,984-byte pinned publisher hybrid public key staging buffer.
+    private var _pinnedPub[]uint8 = [1984]uint8{}
+
+    /// Reusable 1,984-byte local machine developer hybrid public key staging buffer.
+    private var _localDevPub[]uint8 = [1984]uint8{}
+
+    /// Reusable 64-byte local machine developer private seed staging buffer (`edSeed32 || mldsaSeed32`).
+    private var _localDevSeed[]uint8 = [64]uint8{}
+
+    /// Reusable 32-byte local-dev Ed25519 seed slice.
+    private var _edSeedTmp[]uint8 = [32]uint8{}
+
+    /// Reusable 32-byte local-dev ML-DSA-65 seed slice.
+    private var _mlSeedTmp[]uint8 = [32]uint8{}
+
+    /// Reusable 1,984-byte freshly verified signer hybrid public key staging buffer.
+    private var _newSignerPub[]uint8 = [1984]uint8{}
+
+    /// Reusable 256-byte grant record serialization buffer.
+    private var _grantBuf[]uint8 = [256]uint8{}
+
+    /// Reusable 128-byte UTF-8 path assembly buffer.
+    private var _pathBuf[]uint8 = [128]uint8{}
+
+    /// Reusable 128-byte secondary UTF-8 path assembly buffer.
+    private var _pathBuf2[]uint8 = [128]uint8{}
+
+    /// Reusable 64-byte package ID staging buffer.
+    private var _idTmp[]uint8 = [64]uint8{}
+
+    /// Reusable 64-byte SHA-512 / SHA-256 scratch buffer.
+    private var _hashTmp[]uint8 = [64]uint8{}
+
+    /// Reusable 32-byte Tier-1 Offline Root anchor buffer.
+    private var _rootAnchor[]uint8 = [32]uint8{}
+
+    /// True when <see cref="_localDevPub"/> and <see cref="_localDevSeed"/> are loaded from `/system/keys/`.
+    private var _localDevReady bool = false
+
+    /// Per-package active flag (0 or 1).
+    private var _pkgActive[]uint32 = [16]uint32{}
+
+    /// Per-package ID byte pool (16 * 48 bytes).
+    private var _pkgIds[]uint8 = [768]uint8{}
+
+    /// Per-package ID byte lengths.
+    private var _pkgIdLens[]int32 = [16]int32{}
+
+    /// Per-package publisher byte pool (16 * 24 bytes).
+    private var _pkgPubs[]uint8 = [384]uint8{}
+
+    /// Per-package publisher byte lengths.
+    private var _pkgPubLens[]int32 = [16]int32{}
+
+    /// Per-package version byte pool (16 * 24 bytes).
+    private var _pkgVers[]uint8 = [384]uint8{}
+
+    /// Per-package version byte lengths.
+    private var _pkgVerLens[]int32 = [16]int32{}
+
+    /// Per-package kind (`KindService`, `KindApp`, `KindFsDriver`).
+    private var _pkgKinds[]uint32 = [16]uint32{}
+
+    /// Per-package signing tier (`1`, `2`, `3`).
+    private var _pkgTiers[]uint32 = [16]uint32{}
+
+    /// Per-package 8-byte ASCII service tag (0 for non-services).
+    private var _pkgSvcTags[]uint64 = [16]uint64{}
+
+    /// Per-package auto-start flag (0 or 1).
+    private var _pkgAutoStart[]uint32 = [16]uint32{}
+
+    /// Per-package granted capability bitmask.
+    private var _pkgCaps[]uint32 = [16]uint32{}
+
+    /// Per-package x64 relative entry path pool (16 * 48 bytes).
+    private var _pkgEntryX64[]uint8 = [768]uint8{}
+
+    /// Per-package x64 entry path byte lengths.
+    private var _pkgEntryX64Lens[]int32 = [16]int32{}
+
+    /// Per-package ARM64 relative entry path pool (16 * 48 bytes).
+    private var _pkgEntryArm64[]uint8 = [768]uint8{}
+
+    /// Per-package ARM64 entry path byte lengths.
+    private var _pkgEntryArm64Lens[]int32 = [16]int32{}
+
+    /// Per-package declarative media format codes (16 * 4 slots).
+    private var _pkgMediaFmts[]uint32 = [64]uint32{}
+
+    /// Per-package declarative media format counts.
+    private var _pkgMediaCounts[]int32 = [16]int32{}
+
+    /// Per-package 64-bit signer key fingerprint.
+    private var _pkgSignerFps[]uint64 = [16]uint64{}
+
+    /// Per-dynamic-service active slot flag (0 or 1).
+    private var _svcActive[]uint32 = [8]uint32{}
+
+    /// Per-dynamic-service index into the installed package table.
+    private var _svcPkgIdx[]int32 = [8]int32{}
+
+    /// Per-dynamic-service 8-byte ASCII service tag.
+    private var _svcTag[]uint64 = [8]uint64{}
+
+    /// Per-dynamic-service launch correlation tag delivered in FaultRecord.FaultingTask.
+    private var _svcLaunchTag[]uint64 = [8]uint64{}
+
+    /// Per-dynamic-service granted capability bitmask enforced on its SUP.DIR endpoint.
+    private var _svcCaps[]uint32 = [8]uint32{}
+
+    /// Per-dynamic-service healthy status flag (0 or 1).
+    private var _svcHealthy[]uint32 = [8]uint32{}
+
+    /// Per-dynamic-service cumulative restart counter.
+    private var _svcRestarts[]uint32 = [8]uint32{}
+
+    /// Per-dynamic-service cumulative brokered client session count.
+    private var _svcSessions[]uint32 = [8]uint32{}
+
+    /// Per-dynamic-service consecutive fault count before healthy ready.
+    private var _svcConsecFaults[]uint32 = [8]uint32{}
+
+    /// Per-dynamic-service task capability handle.
+    private var _svcTask[]uint64 = [8]uint64{}
+
+    /// Per-dynamic-service primary thread capability handle.
+    private var _svcThread[]uint64 = [8]uint64{}
+
+    /// Per-dynamic-service control channel endpoint handle.
+    private var _svcCtrlEp[]uint64 = [8]uint64{}
+
+    /// Per-dynamic-service bootstrap channel backing ring VMO handle.
+    private var _svcBootRingVmo[]uint64 = [8]uint64{}
+
+    /// Per-dynamic-service 4 KiB control session ring VMO handle.
+    private var _svcCtrlRingVmo[]uint64 = [8]uint64{}
+
+    /// Per-dynamic-service supervisor-side filtered SUP.DIR endpoint handle.
+    private var _svcDirSupEp[]uint64 = [8]uint64{}
+
+    /// Per-dynamic-service 4 KiB filtered SUP.DIR ring VMO handle.
+    private var _svcDirRingVmo[]uint64 = [8]uint64{}
+
+    /// Per-dynamic-service 4 KiB scoped `/apps/<id>` FS.ROOT ring VMO root handle (0 when `storage.app` not granted).
+    private var _svcAppFsRingVmo[]uint64 = [8]uint64{}
+
+    /// Per-dynamic-service count of tracked PE32+ section VMO handles.
+    private var _svcTrackedCount[]uint64 = [8]uint64{}
+
+    /// True once static buffers and cryptographic tables have been prewarmed.
+    private var _prewarmed bool = false
+
+    /// Touches all static buffers and cryptographic tables before qualification baseline audit capture.
+    public func Prewarm() void {
+        if _prewarmed {
+            return
+        }
+        BpkgArchiveAndManifest.Prewarm()
+        BpkgProtocol.WriteTier1RootAnchor(_rootAnchor)
+        _parsed.Reset()
+        _prewarmed = true
+    }
+
+    /// Detects the active host PE machine architecture, connects Supervisor's FS.ROOT session, seeds `/system/keys/`, and auto-starts verified installed services.
+    /// @param fsImgVmo Staged read-only VMO handle for FS.EXE used to read host PE machine architecture.
+    /// @param fsCtrlEp Supervisor control endpoint connected to FS.EXE.
+    /// @param fsCtrlRingBase Mapped virtual base address of FS.EXE's control ring.
+    /// @param faultEp Supervisor fault channel endpoint handle.
+    /// @param seed Deterministic boot seed.
+    public func OnFsServiceReady(
+        fsImgVmo uint64,
+        fsCtrlEp uint64,
+        fsCtrlRingBase uint64,
+        faultEp uint64,
+        seed uint64
+    ) void {
+        Prewarm()
+        _faultEp = faultEp
+        _seed = seed
+        DetectHostMachine(fsImgVmo)
+        CloseFsClientSession()
+        _localDevReady = false
+
+        if !EnsureTrackedVmo() {
+            return
+        }
+        if !OpenSupervisorFsClientSession(fsCtrlEp, fsCtrlRingBase) {
+            return
+        }
+        EnsureSystemKeysOnFs()
+        DiscoverInstalledPackagesOnFs()
+    }
+
+    /// Shuts down all running dynamic packaged services, releases tracked VMOs, and closes Supervisor's FS.ROOT client session before FS.EXE stops.
+    public func ShutdownAll() void {
+        var s int32 = 0
+        while s < MaxDynServices {
+            if _svcActive[s] != 0U {
+                StopDynamicServiceSlot(s, true)
+            }
+            s = s + 1
+        }
+        var p int32 = 0
+        while p < MaxPackages {
+            _pkgActive[p] = 0U
+            p = p + 1
+        }
+        CloseFsClientSession()
+        if _dynTrackedVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, _dynTrackedVmo, DynTrackedHandlesBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(_dynTrackedVmo, 1UL)
+            _dynTrackedVmo = 0UL
+        }
+        _localDevReady = false
+    }
+
+    /// Handles `DirOpPkgInstall`, verifying `.bpkg` integrity, hybrid Ed25519 + ML-DSA-65 trust chain, capability-diff gate, single-folder extraction, and service activation.
+    /// @param callerDirEp Calling privileged client's SUP.DIR channel endpoint handle.
+    /// @param flags Request flags (`PkgFlagApproveCapDiff` bit 0).
+    /// @param archiveBytes Exact `.bpkg` archive byte length passed in `arg0`.
+    /// @param outR0 Receives signing tier on success, or newly added unapproved capability bits on `RpcErrPkgCapEscalation`.
+    /// @param outR1 Receives package kind on success.
+    /// @param outR2 Receives 8-byte service tag on success (0 for non-services).
+    /// @param outR3 Receives granted capability bitmask on success.
+    /// @returns RpcOk on verified install/upgrade, or an explicit negative `RpcErrPkg*` error code.
+    public func HandlePkgInstall(
+        callerDirEp uint64,
+        flags uint32,
+        archiveBytes uint64,
+        out outR0 uint64,
+        out outR1 uint64,
+        out outR2 uint64,
+        out outR3 uint64
+    ) int32 {
+        outR0 = 0UL
+        outR1 = 0UL
+        outR2 = 0UL
+        outR3 = 0UL
+        var bpkgVmo uint64 = 0UL
+        if !SipServiceProtocol.RecvHandleBlocking(callerDirEp, out bpkgVmo) {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        if _fsClientEp == 0UL {
+            let _ = SipAbi.CapRevoke(bpkgVmo, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        if archiveBytes < BpkgProtocol.HeaderBytes || archiveBytes > BpkgProtocol.MaxArchiveBytes {
+            let _ = SipAbi.CapRevoke(bpkgVmo, 1UL)
+            return BpkgProtocol.RpcErrPkgBadArchive
+        }
+
+        let mapBytes = (archiveBytes + 4095UL) & 0xFFFFFFFFFFFFF000UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, bpkgVmo, PkgArchiveMapBase, 0UL, mapBytes, SipAbi.ProtRead, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(bpkgVmo, 1UL)
+            return SipServiceProtocol.RpcErrDenied
+        }
+
+        EnsureSystemKeysOnFs()
+        let st = VerifyAndInstallMappedArchive(
+            PkgArchiveMapBase,
+            archiveBytes,
+            flags,
+            out outR0,
+            out outR1,
+            out outR2,
+            out outR3
+        )
+        let _ = SipAbi.VmoUnmap(0UL, bpkgVmo, PkgArchiveMapBase, 0UL, mapBytes)
+        let _ = SipAbi.CapRevoke(bpkgVmo, 1UL)
+        return st
+    }
+
+    /// Handles `DirOpPkgRemove`, stopping any active dynamic service, revoking capabilities, removing `/pkgs/<id>/` and grant, and optionally purging `/apps/<id>/`.
+    /// @param dirRingVaddr Calling privileged client's SUP.DIR session ring virtual base address.
+    /// @param name0 Byte offset of package ID inside <paramref name="dirRingVaddr"/>.
+    /// @param name1 Byte length of package ID.
+    /// @param flags Request flags (`PkgFlagPurgeAppData` bit 1).
+    /// @returns RpcOk on clean removal, or an explicit negative RPC error code.
+    public func HandlePkgRemove(dirRingVaddr uint64, name0 uint64, name1 uint64, flags uint32) int32 {
+        if _fsClientEp == 0UL {
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        let idLen = ReadRingSlice(dirRingVaddr, name0, name1, _idTmp, 48)
+        if idLen <= 0 {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let pkgSlot = FindInstalledPackageSlot(_idTmp, idLen)
+        if pkgSlot < 0 {
+            return SipServiceProtocol.RpcErrNotFound
+        }
+
+        let svcSlot = FindDynamicServiceByPkgIdx(pkgSlot)
+        if svcSlot >= 0 {
+            StopDynamicServiceSlot(svcSlot, true)
+        }
+
+        RemovePackageFilesOnFs(_idTmp, idLen, (flags & BpkgProtocol.PkgFlagPurgeAppData) != 0U)
+        _pkgActive[pkgSlot] = 0U
+        SyncFsVolume()
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Handles `DirOpPkgList`, writing 128-byte installed package summaries into a caller-transferred 4 KiB output VMO grant.
+    /// @param callerDirEp Calling client's SUP.DIR endpoint handle.
+    /// @param outCount Receives the number of installed package records written.
+    /// @returns RpcOk on success, or an explicit negative RPC error code.
+    public func HandlePkgList(callerDirEp uint64, out outCount uint64) int32 {
+        outCount = 0UL
+        var outVmo uint64 = 0UL
+        if !SipServiceProtocol.RecvHandleBlocking(callerDirEp, out outVmo) {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, outVmo, PkgScratchSmallBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            return SipServiceProtocol.RpcErrDenied
+        }
+        SipAbi.MemZero(PkgScratchSmallBase, 4096UL)
+
+        var count uint64 = 0UL
+        var p int32 = 0
+        while p < MaxPackages && count < 32UL {
+            if _pkgActive[p] != 0U {
+                let rec = PkgScratchSmallBase + (count * BpkgProtocol.PkgListRecordBytes)
+                SipAbi.WriteU32(rec + 0x00UL, _pkgTiers[p])
+                SipAbi.WriteU32(rec + 0x04UL, _pkgKinds[p])
+                SipAbi.WriteU64(rec + 0x08UL, _pkgSvcTags[p])
+                SipAbi.WriteU32(rec + 0x10UL, _pkgCaps[p])
+                SipAbi.WriteU32(rec + 0x14UL, _pkgAutoStart[p])
+                SipAbi.WriteU64(rec + 0x18UL, _pkgSignerFps[p])
+                SipAbi.WriteU16(rec + 0x20UL, uint16(_pkgIdLens[p]))
+                SipAbi.WriteU16(rec + 0x22UL, uint16(_pkgVerLens[p]))
+                let svcSlot = FindDynamicServiceByPkgIdx(p)
+                let svcOnline = if svcSlot >= 0 {
+                    _svcHealthy[svcSlot]
+                } else {
+                    0U
+                }
+                SipAbi.WriteU32(rec + 0x24UL, svcOnline)
+                WriteMemFromPool(rec + 0x28UL, _pkgIds, p * 48, _pkgIdLens[p])
+                WriteMemFromPool(rec + 0x58UL, _pkgVers, p * 24, _pkgVerLens[p])
+                count = count + 1UL
+            }
+            p = p + 1
+        }
+        SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, outVmo, PkgScratchSmallBase, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(outVmo, 1UL)
+        outCount = count
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Handles `DirOpPkgInfo`, writing the full 256-byte grant metadata and active service telemetry for one package into a caller output VMO grant.
+    /// @param callerDirEp Calling client's SUP.DIR endpoint handle.
+    /// @param dirRingVaddr Calling client's SUP.DIR session ring virtual base address.
+    /// @param name0 Byte offset of package ID inside <paramref name="dirRingVaddr"/>.
+    /// @param name1 Byte length of package ID.
+    /// @param outR0 Receives packed active service state (low 32) and restart count (high 32).
+    /// @param outR1 Receives active service session count.
+    /// @returns RpcOk on success, or `RpcErrNotFound` if the package is not installed.
+    public func HandlePkgInfo(
+        callerDirEp uint64,
+        dirRingVaddr uint64,
+        name0 uint64,
+        name1 uint64,
+        out outR0 uint64,
+        out outR1 uint64
+    ) int32 {
+        outR0 = 0UL
+        outR1 = 0UL
+        var outVmo uint64 = 0UL
+        if !SipServiceProtocol.RecvHandleBlocking(callerDirEp, out outVmo) {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let idLen = ReadRingSlice(dirRingVaddr, name0, name1, _idTmp, 48)
+        let pkgSlot = if idLen > 0 {
+            FindInstalledPackageSlot(_idTmp, idLen)
+        } else {
+            -1
+        }
+        if pkgSlot < 0 {
+            let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, outVmo, PkgScratchSmallBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            return SipServiceProtocol.RpcErrDenied
+        }
+        SipAbi.MemZero(PkgScratchSmallBase, 4096UL)
+        SerializeGrantFromSlot(pkgSlot, _grantBuf)
+        var i int32 = 0
+        while i < 256 {
+            SipAbi.WriteU8(PkgScratchSmallBase + uint64(i), _grantBuf[i])
+            i = i + 1
+        }
+        SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, outVmo, PkgScratchSmallBase, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(outVmo, 1UL)
+
+        let svcSlot = FindDynamicServiceByPkgIdx(pkgSlot)
+        if svcSlot >= 0 {
+            outR0 = uint64(_svcHealthy[svcSlot]) | (uint64(_svcRestarts[svcSlot]) << 32)
+            outR1 = uint64(_svcSessions[svcSlot])
+        }
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Handles `DirOpPkgPackLocal`, signing a caller-transferred PE32+ executable into a Tier-3 `.bpkg` archive using `/system/keys/local-dev.seed`.
+    /// @param callerDirEp Calling privileged client's SUP.DIR endpoint handle.
+    /// @param dirRingVaddr Calling privileged client's SUP.DIR session ring virtual base address.
+    /// @param exeBytes Exact byte length of the source PE32+ executable (`arg0`).
+    /// @param kindAndCaps Packed package kind (low 32) and capability bitmask (high 32) (`arg1`).
+    /// @param serviceTag Optional 8-byte ASCII service tag (`arg2`).
+    /// @param name0 Byte offset of `local.<name>` package ID inside <paramref name="dirRingVaddr"/>.
+    /// @param name1 Byte length of `local.<name>` package ID.
+    /// @param outArchiveLen Receives the exact generated `.bpkg` archive byte length.
+    /// @returns RpcOk on success, or an explicit negative `RpcErrPkg*` error code.
+    public func HandlePkgPackLocal(
+        callerDirEp uint64,
+        dirRingVaddr uint64,
+        exeBytes uint64,
+        kindAndCaps uint64,
+        serviceTag uint64,
+        name0 uint64,
+        name1 uint64,
+        out outArchiveLen uint64
+    ) int32 {
+        outArchiveLen = 0UL
+        var exeVmo uint64 = 0UL
+        var outVmo uint64 = 0UL
+        if !SipServiceProtocol.RecvHandleBlocking(callerDirEp, out exeVmo) || !SipServiceProtocol.RecvHandleBlocking(
+            callerDirEp,
+            out outVmo
+        ) {
+            if exeVmo != 0UL {
+                let _ = SipAbi.CapRevoke(exeVmo, 1UL)
+            }
+            if outVmo != 0UL {
+                let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            }
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        if _fsClientEp == 0UL {
+            let _ = SipAbi.CapRevoke(exeVmo, 1UL)
+            let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        EnsureSystemKeysOnFs()
+        let idLen = ReadRingSlice(dirRingVaddr, name0, name1, _idTmp, 48)
+        if !_localDevReady || idLen < 7 || exeBytes < 128UL || exeBytes > 2097152UL {
+            let _ = SipAbi.CapRevoke(exeVmo, 1UL)
+            let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            return BpkgProtocol.RpcErrPkgInvalidManifest
+        }
+
+        let exeMapBytes = (exeBytes + 4095UL) & 0xFFFFFFFFFFFFF000UL
+        let outMapBytes uint64 = 2097152UL
+        let exeBase = PkgArchiveMapBase
+        let outBase = PkgArchiveMapBase + 0x200000UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, exeVmo, exeBase, 0UL, exeMapBytes, SipAbi.ProtRead, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(exeVmo, 1UL)
+            let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            return SipServiceProtocol.RpcErrDenied
+        }
+        if SipAbi.VmoMap(0UL, outVmo, outBase, 0UL, outMapBytes, SipAbi.ProtReadWrite, out mapped) != 0L {
+            let _ = SipAbi.VmoUnmap(0UL, exeVmo, exeBase, 0UL, exeMapBytes)
+            let _ = SipAbi.CapRevoke(exeVmo, 1UL)
+            let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            return SipServiceProtocol.RpcErrDenied
+        }
+
+        var i int32 = 0
+        while i < 32 {
+            _edSeedTmp[i] = _localDevSeed[i]
+            _mlSeedTmp[i] = _localDevSeed[32 + i]
+            i = i + 1
+        }
+        let kind = uint32(kindAndCaps & 0xFFFFFFFFUL)
+        let caps = uint32(kindAndCaps >> 32)
+        let st = BpkgArchiveAndManifest.BuildLocalDevArchive(
+            exeBase,
+            exeBytes,
+            _hostMachine,
+            _idTmp,
+            idLen,
+            kind,
+            serviceTag,
+            caps,
+            _edSeedTmp,
+            _mlSeedTmp,
+            _localDevPub,
+            1800000200UL,
+            outBase,
+            outMapBytes,
+            out outArchiveLen
+        )
+        SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, outVmo, outBase, 0UL, outMapBytes)
+        let _ = SipAbi.VmoUnmap(0UL, exeVmo, exeBase, 0UL, exeMapBytes)
+        let _ = SipAbi.CapRevoke(exeVmo, 1UL)
+        let _ = SipAbi.CapRevoke(outVmo, 1UL)
+        return st
+    }
+
+    /// Handles `DirOpPkgResolveHandler`, finding an installed package that declares <paramref name="fmtCode"/> in `media_types`.
+    /// @param dirRingVaddr Calling client's SUP.DIR session ring virtual base address (handler package ID is written to `+0x840`).
+    /// @param fmtCode `FileFormatInspector` format code (e.g. `11` for `image/qoi`).
+    /// @param outR0 Receives handler package kind.
+    /// @param outR1 Receives handler service tag (or 0).
+    /// @param outR2 Receives handler signer fingerprint.
+    /// @param outR3 Receives byte length of the handler package ID written into `dirRingVaddr + 0x840`.
+    /// @returns RpcOk when a declarative handler package is installed, or `RpcErrNotFound`.
+    public func HandlePkgResolveHandler(
+        dirRingVaddr uint64,
+        fmtCode uint32,
+        out outR0 uint64,
+        out outR1 uint64,
+        out outR2 uint64,
+        out outR3 uint64
+    ) int32 {
+        outR0 = 0UL
+        outR1 = 0UL
+        outR2 = 0UL
+        outR3 = 0UL
+        if fmtCode == 0U {
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        var p int32 = 0
+        while p < MaxPackages {
+            if _pkgActive[p] != 0U {
+                let mCount = _pkgMediaCounts[p]
+                var m int32 = 0
+                while m < mCount {
+                    if _pkgMediaFmts[(p * 4) + m] == fmtCode {
+                        let idLen = _pkgIdLens[p]
+                        WriteMemFromPool(dirRingVaddr + SipServiceProtocol.RingPathOffset, _pkgIds, p * 48, idLen)
+                        SipAbi.MemoryFence()
+                        outR0 = uint64(_pkgKinds[p])
+                        outR1 = _pkgSvcTags[p]
+                        outR2 = _pkgSignerFps[p]
+                        outR3 = uint64(idLen)
+                        return SipServiceProtocol.RpcOk
+                    }
+                    m = m + 1
+                }
+            }
+            p = p + 1
+        }
+        return SipServiceProtocol.RpcErrNotFound
+    }
+
+    /// Linearly forwards a brokered client session to a running dynamic packaged service matching <paramref name="targetServiceTag"/>.
+    /// @param targetServiceTag 8-byte ASCII service tag.
+    /// @param serverEp Server-side client channel endpoint handle.
+    /// @param serverRingGrant Server-side 4 KiB client session ring VMO grant.
+    /// @returns RpcOk when accepted, `RpcErrPeerClosed` when registered but offline, or `RpcErrNotFound`.
+    public func TryAcceptDynamicClient(targetServiceTag uint64, serverEp uint64, serverRingGrant uint64) int32 {
+        let slot = FindDynamicServiceByTag(targetServiceTag)
+        if slot < 0 {
+            let _ = SipAbi.CapRevoke(serverEp, 0UL)
+            let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        if _svcHealthy[slot] == 0U || _svcCtrlEp[slot] == 0UL {
+            let _ = SipAbi.CapRevoke(serverEp, 0UL)
+            let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_svcCtrlEp[slot], serverEp) || !SipServiceProtocol.SendHandleBlocking(
+            _svcCtrlEp[slot],
+            serverRingGrant
+        ) {
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _svcCtrlEp[slot],
+            DynCtrlRingVaddr(slot),
+            SipServiceProtocol.CtrlOpAcceptClient,
+            0U,
+            ServiceBus.AllocCtrlReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st == SipServiceProtocol.RpcOk {
+            _svcSessions[slot] = _svcSessions[slot] + 1U
+        }
+        return st
+    }
+
+    /// Appends 32-byte service descriptors for all installed dynamic service packages into the `DirOpListServices` scratch buffer.
+    /// @param scratchBase Mapped virtual base address of the 4 KiB `DirOpListServices` output VMO.
+    /// @param startCount Current service descriptor count before dynamic services.
+    /// @returns Updated total service descriptor count.
+    public func AppendServiceDescriptors(scratchBase uint64, startCount uint64) uint64 {
+        var count = startCount
+        var p int32 = 0
+        while p < MaxPackages && count < 32UL {
+            if _pkgActive[p] != 0U && _pkgKinds[p] == BpkgProtocol.KindService && _pkgSvcTags[p] != 0UL {
+                let off = count * 0x20UL
+                let slot = FindDynamicServiceByPkgIdx(p)
+                SipAbi.WriteU64(scratchBase + off + 0x00UL, _pkgSvcTags[p])
+                if slot >= 0 {
+                    SipAbi.WriteU64(scratchBase + off + 0x08UL, _svcLaunchTag[slot])
+                    SipAbi.WriteU32(scratchBase + off + 0x10UL, _svcRestarts[slot])
+                    SipAbi.WriteU32(scratchBase + off + 0x14UL, _svcSessions[slot])
+                    SipAbi.WriteU32(scratchBase + off + 0x18UL, _svcHealthy[slot])
+                } else {
+                    SipAbi.WriteU64(scratchBase + off + 0x08UL, 0UL)
+                    SipAbi.WriteU32(scratchBase + off + 0x10UL, 0U)
+                    SipAbi.WriteU32(scratchBase + off + 0x14UL, 0U)
+                    SipAbi.WriteU32(scratchBase + off + 0x18UL, 0U)
+                }
+                count = count + 1UL
+            }
+            p = p + 1
+        }
+        return count
+    }
+
+    /// Handles `service start|stop|restart <tag>` lifecycle commands for installed dynamic service packages.
+    /// @param serviceTag 8-byte ASCII service tag.
+    /// @param action Lifecycle verb (`1`=start, `2`=stop, `3`=restart).
+    /// @returns RpcOk on success, or an explicit negative RPC error code.
+    public func ControlDynamicService(serviceTag uint64, action uint64) int32 {
+        let pkgSlot = FindPackageByServiceTag(serviceTag)
+        if pkgSlot < 0 {
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        let svcSlot = FindDynamicServiceByPkgIdx(pkgSlot)
+        if action == 1UL {
+            if svcSlot >= 0 && _svcHealthy[svcSlot] != 0U {
+                return SipServiceProtocol.RpcOk
+            }
+            return if StartDynamicServiceForPkg(pkgSlot, 0U) {
+                SipServiceProtocol.RpcOk
+            } else {
+                SipServiceProtocol.RpcErrIo
+            }
+        }
+        if action == 2UL || action == 3UL {
+            let prevRestarts = if svcSlot >= 0 {
+                _svcRestarts[svcSlot]
+            } else {
+                0U
+            }
+            if svcSlot >= 0 {
+                StopDynamicServiceSlot(svcSlot, true)
+            }
+            if action == 2UL {
+                return SipServiceProtocol.RpcOk
+            }
+            return if StartDynamicServiceForPkg(pkgSlot, prevRestarts + 1U) {
+                SipServiceProtocol.RpcOk
+            } else {
+                SipServiceProtocol.RpcErrIo
+            }
+        }
+        return SipServiceProtocol.RpcErrInvalid
+    }
+
+    /// Handles a Ring-0 fault notification for a dynamic packaged service by tearing it down and respawning from `/pkgs/<id>/` on BasaltFS v2.
+    /// @param faultingTag 64-bit launch correlation tag read from FaultRecord.FaultingTask.
+    /// @returns True when <paramref name="faultingTag"/> matched an active dynamic service.
+    public func TryHandleServiceFault(faultingTag uint64) bool {
+        var s int32 = 0
+        while s < MaxDynServices {
+            if _svcActive[s] != 0U && _svcLaunchTag[s] == faultingTag {
+                let pkgSlot = _svcPkgIdx[s]
+                let prevRestarts = _svcRestarts[s]
+                let consec = _svcConsecFaults[s] + 1U
+                StopDynamicServiceSlot(s, false)
+                if pkgSlot >= 0 && _pkgActive[pkgSlot] != 0U && consec <= MaxConsecFaults {
+                    let ok = StartDynamicServiceForPkg(pkgSlot, prevRestarts + 1U)
+                    let newSlot = FindDynamicServiceByPkgIdx(pkgSlot)
+                    if newSlot >= 0 {
+                        _svcConsecFaults[newSlot] = if ok {
+                            0U
+                        } else {
+                            consec
+                        }
+                    }
+                }
+                return true
+            }
+            s = s + 1
+        }
+        return false
+    }
+
+    /// Drains all pending filtered SUP.DIR requests from active dynamic services, enforcing each service's static capability bitmask.
+    /// @returns True when at least one dynamic service request was processed.
+    public func DrainDynamicServiceDirectoryEndpoints() bool {
+        var processed = false
+        var s int32 = 0
+        while s < MaxDynServices {
+            if _svcActive[s] != 0U && _svcDirSupEp[s] != 0UL {
+                if DrainFilteredDirectorySlot(s) {
+                    processed = true
+                }
+            }
+            s = s + 1
+        }
+        return processed
+    }
+
+    /// Appends active dynamic service SUP.DIR endpoints into <paramref name="waitSetBase"/> for tickless WaitSetWait polling.
+    /// @param waitSetBase Mapped virtual base address of ServiceBus's WaitSet handle array.
+    /// @param startCount Current count of wait handles in <paramref name="waitSetBase"/>.
+    /// @returns Updated handle count.
+    public func AppendWaitHandles(waitSetBase uint64, startCount uint64) uint64 {
+        var count = startCount
+        var s int32 = 0
+        while s < MaxDynServices {
+            if _svcActive[s] != 0U && _svcDirSupEp[s] != 0UL && count < 60UL {
+                SipAbi.WriteU64(waitSetBase + (count * 8UL), _svcDirSupEp[s])
+                count = count + 1UL
+            }
+            s = s + 1
+        }
+        return count
+    }
+
+    /// Reaps any dynamic service SUP.DIR endpoint whose peer closed so WaitSetWait never spins on a closed peer (-10).
+    public func ReapClosedEndpoints() void {
+        var s int32 = 0
+        while s < MaxDynServices {
+            if _svcActive[s] != 0U && _svcDirSupEp[s] != 0UL {
+                if SipAbi.FastChannelPoll(_svcDirSupEp[s]) == -10L {
+                    let _ = SipAbi.CapRevoke(_svcDirSupEp[s], 0UL)
+                    _svcDirSupEp[s] = 0UL
+                }
+            }
+            s = s + 1
+        }
+    }
+
+    /// Drains all requests on one dynamic service's filtered SUP.DIR endpoint, denying any service connection outside `_svcCaps[slot]`.
+    /// @param slot Active dynamic service slot index (0..7).
+    /// @returns True when at least one request was processed.
+    private func DrainFilteredDirectorySlot(slot int32) bool {
+        let dirEp = _svcDirSupEp[slot]
+        let ringAddr = DynDirRingVaddr(slot)
+        let caps = _svcCaps[slot]
+        var processed = false
+        var opCode uint32 = 0U
+        var flags uint32 = 0U
+        var reqId uint64 = 0UL
+        var arg0 uint64 = 0UL
+        var arg1 uint64 = 0UL
+        var arg2 uint64 = 0UL
+        var arg3 uint64 = 0UL
+        var name0 uint64 = 0UL
+        var name1 uint64 = 0UL
+
+        while SipServiceProtocol.TryPopRequest(
+            ringAddr,
+            out opCode,
+            out flags,
+            out reqId,
+            out arg0,
+            out arg1,
+            out arg2,
+            out arg3,
+            out name0,
+            out name1
+        ) {
+            processed = true
+            if opCode == SipServiceProtocol.DirOpConnect {
+                var srvEp uint64 = 0UL
+                var srvRing uint64 = 0UL
+                if !SipServiceProtocol.RecvHandleBlocking(dirEp, out srvEp) || !SipServiceProtocol.RecvHandleBlocking(
+                    dirEp,
+                    out srvRing
+                ) {
+                    if srvEp != 0UL {
+                        let _ = SipAbi.CapRevoke(srvEp, 0UL)
+                    }
+                    if srvRing != 0UL {
+                        let _ = SipAbi.CapRevoke(srvRing, 1UL)
+                    }
+                    let _ = SipServiceProtocol.PushResponseAndSignal(
+                        dirEp,
+                        ringAddr,
+                        SipServiceProtocol.RpcErrInvalid,
+                        reqId,
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL
+                    )
+                } else if !IsServiceConnectAllowedByCaps(arg0, caps) {
+                    let _ = SipAbi.CapRevoke(srvEp, 0UL)
+                    let _ = SipAbi.CapRevoke(srvRing, 1UL)
+                    let _ = SipServiceProtocol.PushResponseAndSignal(
+                        dirEp,
+                        ringAddr,
+                        SipServiceProtocol.RpcErrDenied,
+                        reqId,
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL
+                    )
+                } else {
+                    let st = ServiceBus.ForwardBrokeredClient(arg0, srvEp, srvRing)
+                    let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, ringAddr, st, reqId, 0UL, 0UL, 0UL, 0UL)
+                }
+            } else {
+                let _ = SipServiceProtocol.PushResponseAndSignal(
+                    dirEp,
+                    ringAddr,
+                    SipServiceProtocol.RpcErrDenied,
+                    reqId,
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL
+                )
+            }
+        }
+        return processed
+    }
+
+    /// Returns true when <paramref name="grantedCaps"/> authorizes a dynamic packaged service to connect to <paramref name="targetTag"/>.
+    /// @param targetTag Target 8-byte ASCII service tag.
+    /// @param grantedCaps Static capability bitmask granted to the calling packaged service.
+    /// @returns True when the capability bit authorizes the connection.
+    private func IsServiceConnectAllowedByCaps(targetTag uint64, grantedCaps uint32) bool {
+        if targetTag == InputNetworkProtocol.ServiceTagNetIp {
+            return (grantedCaps & BpkgProtocol.CapNetClient) != 0U
+        }
+        if targetTag == VulkanCapsuleProtocol.ServiceTagUiComp {
+            return (grantedCaps & BpkgProtocol.CapUiWindow) != 0U
+        }
+        if targetTag == VulkanCapsuleProtocol.ServiceTagGpuVk {
+            return (grantedCaps & BpkgProtocol.CapPciDisplay) != 0U
+        }
+        if targetTag == InputNetworkProtocol.ServiceTagHidIn {
+            return (grantedCaps & BpkgProtocol.CapUsbHid) != 0U
+        }
+        if targetTag == SipServiceProtocol.ServiceTagBlockUsb {
+            return (grantedCaps & BpkgProtocol.CapUsbBlock) != 0U
+        }
+        return false
+    }
+
+    /// Runs full archive validation, hybrid signature verification, capability-diff check, single-folder extraction, grant persistence, and auto-start.
+    /// @param baseAddr Mapped readable virtual base address of the `.bpkg` archive.
+    /// @param archiveBytes Exact archive byte length.
+    /// @param flags Install flags (`PkgFlagApproveCapDiff`).
+    /// @param outR0 Receives signing tier on success, or newly requested capability bits on `RpcErrPkgCapEscalation`.
+    /// @param outR1 Receives package kind on success.
+    /// @param outR2 Receives service tag on success.
+    /// @param outR3 Receives granted capability bitmask on success.
+    /// @returns RpcOk on success, or an explicit negative `RpcErrPkg*` error code.
+    private func VerifyAndInstallMappedArchive(
+        baseAddr uint64,
+        archiveBytes uint64,
+        flags uint32,
+        out outR0 uint64,
+        out outR1 uint64,
+        out outR2 uint64,
+        out outR3 uint64
+    ) int32 {
+        outR0 = 0UL
+        outR1 = 0UL
+        outR2 = 0UL
+        outR3 = 0UL
+
+        let archSt = BpkgArchiveAndManifest.ValidateArchiveAndManifest(baseAddr, archiveBytes, _parsed)
+        if archSt != SipServiceProtocol.RpcOk {
+            return archSt
+        }
+
+        let hostEntryIdx = ResolveHostEntryIndex(baseAddr, _parsed)
+        if hostEntryIdx < 0 {
+            return BpkgProtocol.RpcErrPkgInvalidManifest
+        }
+        if !ValidateEntryPeHeader(baseAddr, hostEntryIdx) {
+            return BpkgProtocol.RpcErrPkgInvalidManifest
+        }
+
+        let minTier1Stamp = ReadTier1StampOnFs()
+        var hasPinnedPub = false
+        if _parsed.Tier == BpkgProtocol.TierPublisher {
+            hasPinnedPub = ReadPublisherKeyOnFs(_parsed.Publisher, _parsed.PublisherLen, _pinnedPub)
+        }
+
+        var rotatedPub = false
+        let sigSt = BpkgArchiveAndManifest.VerifyHybridSignature(
+            baseAddr,
+            _parsed,
+            minTier1Stamp,
+            hasPinnedPub,
+            _pinnedPub,
+            _localDevReady,
+            _localDevPub,
+            out rotatedPub
+        )
+        if sigSt != SipServiceProtocol.RpcOk {
+            return sigSt
+        }
+
+        var existingSlot = FindInstalledPackageSlot(_parsed.Id, _parsed.IdLen)
+        if existingSlot >= 0 {
+            let oldCaps = _pkgCaps[existingSlot]
+            let addedCaps = _parsed.Capabilities & (~oldCaps)
+            if addedCaps != 0U && (flags & BpkgProtocol.PkgFlagApproveCapDiff) == 0U {
+                outR0 = uint64(addedCaps)
+                return BpkgProtocol.RpcErrPkgCapEscalation
+            }
+        } else {
+            existingSlot = FindFreePackageSlot()
+            if existingSlot < 0 {
+                return SipServiceProtocol.RpcErrNoSpace
+            }
+        }
+
+        if _parsed.Kind == BpkgProtocol.KindService {
+            let conflict = FindPackageByServiceTag(_parsed.ServiceTag)
+            if conflict >= 0 && conflict != existingSlot {
+                return SipServiceProtocol.RpcErrExists
+            }
+        }
+
+        let runningSlot = FindDynamicServiceByPkgIdx(existingSlot)
+        if runningSlot >= 0 {
+            StopDynamicServiceSlot(runningSlot, true)
+        }
+
+        if _parsed.Tier == BpkgProtocol.TierPublisher && (!hasPinnedPub || rotatedPub) {
+            BpkgArchiveAndManifest.CopySignerHybridPub(baseAddr, _parsed.SigFileOffset, _newSignerPub)
+            if !WritePublisherKeyOnFs(_parsed.Publisher, _parsed.PublisherLen, _newSignerPub) {
+                outR0 = 1UL
+                return SipServiceProtocol.RpcErrIo
+            }
+        }
+        if _parsed.Tier == BpkgProtocol.TierOfficialRelease && _parsed.TimestampUnixSec > minTier1Stamp {
+            let _ = WriteTier1StampOnFs(_parsed.TimestampUnixSec)
+        }
+
+        if !ExtractArchiveToBasaltFs(baseAddr, _parsed) {
+            outR0 = 2UL
+            return SipServiceProtocol.RpcErrIo
+        }
+
+        StoreParsedManifestInSlot(existingSlot, _parsed)
+        SerializeGrantFromSlot(existingSlot, _grantBuf)
+        if !WriteGrantRecordOnFs(_parsed.Id, _parsed.IdLen, _grantBuf) {
+            outR0 = 3UL
+            return SipServiceProtocol.RpcErrIo
+        }
+        SyncFsVolume()
+
+        if _parsed.Kind == BpkgProtocol.KindService && _parsed.AutoStart != 0U {
+            if !StartDynamicServiceForPkg(existingSlot, 0U) {
+                return SipServiceProtocol.RpcErrIo
+            }
+        }
+
+        outR0 = uint64(_parsed.Tier)
+        outR1 = uint64(_parsed.Kind)
+        outR2 = _parsed.ServiceTag
+        outR3 = uint64(_parsed.Capabilities)
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Launches a dynamic Ring-3 PE32+ service directly from `/pkgs/<id>/<host_entry>` on BasaltFS v2 with filtered SUP.DIR and optional scoped `/apps/<id>` storage session.
+    /// @param pkgSlot Installed package table index (0..15).
+    /// @param initialRestarts Cumulative restart count recorded for this service instance.
+    /// @returns True when the dynamic service initialized and signaled ready on its control ring.
+    private func StartDynamicServiceForPkg(pkgSlot int32, initialRestarts uint32) bool {
+        if pkgSlot < 0 || pkgSlot >= MaxPackages || _pkgActive[pkgSlot] == 0U {
+            return false
+        }
+        let slot = FindFreeDynamicServiceSlot()
+        if slot < 0 {
+            return false
+        }
+
+        var exeInode uint32 = 0U
+        var exeBytes uint64 = 0UL
+        if !LookupInstalledEntryInode(pkgSlot, out exeInode, out exeBytes) || exeInode == 0U || exeBytes < 128UL {
+            return false
+        }
+
+        var exeRoVmo uint64 = 0UL
+        var readBytes uint64 = 0UL
+        if !FsReadFileRoVmoByInode(exeInode, out exeRoVmo, out readBytes) || exeRoVmo == 0UL || readBytes < 128UL {
+            if exeRoVmo != 0UL {
+                let _ = SipAbi.CapRevoke(exeRoVmo, 1UL)
+            }
+            return false
+        }
+
+        var ctrlRingVmo uint64 = 0UL
+        var dirRingVmo uint64 = 0UL
+        var supDirEp uint64 = 0UL
+        var childDirEp uint64 = 0UL
+        var ctrlRingGrant uint64 = 0UL
+        var dirRingGrant uint64 = 0UL
+        var mapped uint64 = 0UL
+        let ringRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        let ctrlRingVaddr = DynCtrlRingVaddr(slot)
+        let dirRingVaddr = DynDirRingVaddr(slot)
+        if SipAbi.VmoCreate(4096UL, out ctrlRingVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            ctrlRingVmo,
+            ctrlRingVaddr,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L ||
+            SipAbi.VmoGrant(ctrlRingVmo, ringRights, out ctrlRingGrant) != 0L || SipAbi.VmoCreate(
+            4096UL,
+            out dirRingVmo
+        ) != 0L ||
+            SipAbi.VmoMap(0UL, dirRingVmo, dirRingVaddr, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L ||
+            SipAbi.ChannelCreate(dirRingVmo, 16UL, out supDirEp, out childDirEp) != 0L || SipAbi.VmoGrant(
+            dirRingVmo,
+            ringRights,
+            out dirRingGrant
+        ) != 0L {
+            let _ = SipAbi.CapRevoke(exeRoVmo, 1UL)
+            CleanupPartialDynamicResources(
+                ctrlRingVmo,
+                ctrlRingVaddr,
+                dirRingVmo,
+                dirRingVaddr,
+                supDirEp,
+                childDirEp,
+                ctrlRingGrant,
+                dirRingGrant
+            )
+            return false
+        }
+
+        SipAbi.MemZero(ctrlRingVaddr, 4096UL)
+        SipAbi.WriteU64(ctrlRingVaddr + 0x10UL, uint64(_pkgCaps[pkgSlot]))
+        SipAbi.WriteU64(ctrlRingVaddr + 0x18UL, _pkgSvcTags[pkgSlot])
+        SipServiceProtocol.InitSessionRing(dirRingVaddr, 1U)
+
+        var scopedAppEp uint64 = 0UL
+        var scopedAppRingVmo uint64 = 0UL
+        var scopedAppRingGrant uint64 = 0UL
+        let grantStorage = (_pkgCaps[pkgSlot] & BpkgProtocol.CapStorageApp) != 0U
+        if grantStorage {
+            if !MintScopedAppFsSession(pkgSlot, out scopedAppEp, out scopedAppRingVmo, out scopedAppRingGrant) {
+                let _ = SipAbi.CapRevoke(exeRoVmo, 1UL)
+                CleanupPartialDynamicResources(
+                    ctrlRingVmo,
+                    ctrlRingVaddr,
+                    dirRingVmo,
+                    dirRingVaddr,
+                    supDirEp,
+                    childDirEp,
+                    ctrlRingGrant,
+                    dirRingGrant
+                )
+                return false
+            }
+        }
+
+        let launchTag = 0x3B500000UL + _nextDynLaunchSeq
+        _nextDynLaunchSeq = _nextDynLaunchSeq + 1UL
+        let trackedBase = DynTrackedHandlesBase + (uint64(slot) * 512UL)
+        var trackedCount uint64 = 0UL
+        var taskCap uint64 = 0UL
+        var threadCap uint64 = 0UL
+        var ctrlEp uint64 = 0UL
+        var bootRingVmo uint64 = 0UL
+        let launched = Ring3PeChildLauncher.LaunchPeChild(
+            exeRoVmo,
+            readBytes,
+            0UL,
+            _faultEp,
+            launchTag,
+            trackedBase,
+            out trackedCount,
+            out taskCap,
+            out threadCap,
+            out ctrlEp,
+            out bootRingVmo
+        )
+        let _ = SipAbi.CapRevoke(exeRoVmo, 1UL)
+        if !launched {
+            if scopedAppEp != 0UL {
+                let _ = SipAbi.CapRevoke(scopedAppEp, 0UL)
+            }
+            if scopedAppRingGrant != 0UL {
+                let _ = SipAbi.CapRevoke(scopedAppRingGrant, 1UL)
+            }
+            if scopedAppRingVmo != 0UL {
+                let _ = SipAbi.CapRevoke(scopedAppRingVmo, 1UL)
+            }
+            CleanupPartialDynamicResources(
+                ctrlRingVmo,
+                ctrlRingVaddr,
+                dirRingVmo,
+                dirRingVaddr,
+                supDirEp,
+                childDirEp,
+                ctrlRingGrant,
+                dirRingGrant
+            )
+            return false
+        }
+
+        _svcActive[slot] = 1U
+        _svcPkgIdx[slot] = pkgSlot
+        _svcTag[slot] = _pkgSvcTags[pkgSlot]
+        _svcLaunchTag[slot] = launchTag
+        _svcCaps[slot] = _pkgCaps[pkgSlot]
+        _svcHealthy[slot] = 0U
+        _svcRestarts[slot] = initialRestarts
+        _svcSessions[slot] = 0U
+        _svcTask[slot] = taskCap
+        _svcThread[slot] = threadCap
+        _svcCtrlEp[slot] = ctrlEp
+        _svcBootRingVmo[slot] = bootRingVmo
+        _svcCtrlRingVmo[slot] = ctrlRingVmo
+        _svcDirSupEp[slot] = supDirEp
+        _svcDirRingVmo[slot] = dirRingVmo
+        _svcAppFsRingVmo[slot] = scopedAppRingVmo
+        _svcTrackedCount[slot] = trackedCount
+
+        var sentOk = SipServiceProtocol.SendHandleBlocking(ctrlEp, ctrlRingGrant) &&
+            SipServiceProtocol.SendHandleBlocking(ctrlEp, childDirEp) && SipServiceProtocol.SendHandleBlocking(
+            ctrlEp,
+            dirRingGrant
+        )
+        if sentOk && grantStorage {
+            sentOk = SipServiceProtocol.SendHandleBlocking(ctrlEp, scopedAppEp) &&
+                SipServiceProtocol.SendHandleBlocking(ctrlEp, scopedAppRingGrant)
+        }
+        if !sentOk {
+            StopDynamicServiceSlot(slot, false)
+            return false
+        }
+
+        var polls int32 = 0
+        while polls < 200 {
+            let _ = DrainFilteredDirectorySlot(slot)
+            SipAbi.MemoryFence()
+            if SipAbi.ReadU64(ctrlRingVaddr + 0x00UL) == SipServiceProtocol.SessionRingMagic && SipAbi.ReadU64(
+                ctrlRingVaddr + 0x20UL
+            ) == 1UL {
+                _svcHealthy[slot] = 1U
+                _svcConsecFaults[slot] = 0U
+                return true
+            }
+            var thIdx uint64 = 0UL
+            if ServiceBus.HasPendingFaultForTag(launchTag) || SipAbi.WaitSetWait(
+                0UL,
+                threadCap,
+                1UL,
+                SipAbi.WaitAny,
+                0UL,
+                out thIdx
+            ) == 0L {
+                StopDynamicServiceSlot(slot, false)
+                return false
+            }
+            var waitIdx uint64 = 0UL
+            let wSt = SipAbi.WaitSetWait(0UL, ctrlEp, 1UL, SipAbi.WaitAny, 50000000UL, out waitIdx)
+            if wSt != 0L && wSt != -9L {
+                StopDynamicServiceSlot(slot, false)
+                return false
+            }
+            polls = polls + 1
+        }
+        StopDynamicServiceSlot(slot, false)
+        return false
+    }
+
+    /// Cleanly shuts down (when <paramref name="graceful"/> is true) and revokes all resources of dynamic service <paramref name="slot"/>.
+    /// @param slot Active dynamic service slot index (0..7).
+    /// @param graceful True to send `CtrlOpShutdown` and await thread exit before revoking handles.
+    private func StopDynamicServiceSlot(slot int32, graceful bool) void {
+        if slot < 0 || slot >= MaxDynServices {
+            return
+        }
+        let ctrlRingVaddr = DynCtrlRingVaddr(slot)
+        let dirRingVaddr = DynDirRingVaddr(slot)
+        if graceful && _svcHealthy[slot] != 0U && _svcCtrlEp[slot] != 0UL {
+            var r0 uint64 = 0UL
+            var r1 uint64 = 0UL
+            var r2 uint64 = 0UL
+            var r3 uint64 = 0UL
+            let _ = SipServiceProtocol.CallSessionBlocking(
+                _svcCtrlEp[slot],
+                ctrlRingVaddr,
+                SipServiceProtocol.CtrlOpShutdown,
+                0U,
+                ServiceBus.AllocCtrlReqId(),
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            )
+            if _svcThread[slot] != 0UL {
+                var wIdx uint64 = 0UL
+                let _ = SipAbi.WaitSetWait(0UL, _svcThread[slot], 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
+            }
+        }
+        _svcHealthy[slot] = 0U
+        _svcActive[slot] = 0U
+        if _svcThread[slot] != 0UL {
+            let _ = SipAbi.CapRevoke(_svcThread[slot], 0UL)
+            _svcThread[slot] = 0UL
+        }
+        if _svcTask[slot] != 0UL {
+            let _ = SipAbi.CapRevoke(_svcTask[slot], 0UL)
+            _svcTask[slot] = 0UL
+        }
+        if _svcCtrlEp[slot] != 0UL {
+            let _ = SipAbi.CapRevoke(_svcCtrlEp[slot], 0UL)
+            _svcCtrlEp[slot] = 0UL
+        }
+        if _svcBootRingVmo[slot] != 0UL {
+            let _ = SipAbi.CapRevoke(_svcBootRingVmo[slot], 1UL)
+            _svcBootRingVmo[slot] = 0UL
+        }
+        if _svcCtrlRingVmo[slot] != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, _svcCtrlRingVmo[slot], ctrlRingVaddr, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(_svcCtrlRingVmo[slot], 1UL)
+            _svcCtrlRingVmo[slot] = 0UL
+        }
+        if _svcDirSupEp[slot] != 0UL {
+            let _ = SipAbi.CapRevoke(_svcDirSupEp[slot], 0UL)
+            _svcDirSupEp[slot] = 0UL
+        }
+        if _svcDirRingVmo[slot] != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, _svcDirRingVmo[slot], dirRingVaddr, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(_svcDirRingVmo[slot], 1UL)
+            _svcDirRingVmo[slot] = 0UL
+        }
+        if _svcAppFsRingVmo[slot] != 0UL {
+            let _ = SipAbi.CapRevoke(_svcAppFsRingVmo[slot], 1UL)
+            _svcAppFsRingVmo[slot] = 0UL
+        }
+        if _svcTrackedCount[slot] > 0UL {
+            Ring3PeChildLauncher.CleanupTrackedVmos(
+                DynTrackedHandlesBase + (uint64(slot) * 512UL),
+                _svcTrackedCount[slot]
+            )
+            _svcTrackedCount[slot] = 0UL
+        }
+        _svcPkgIdx[slot] = -1
+        _svcTag[slot] = 0UL
+        _svcLaunchTag[slot] = 0UL
+        _svcCaps[slot] = 0U
+    }
+
+    /// Mints a subtree-locked ReadWrite FS.ROOT session rooted exclusively at `/apps/<id>` for a dynamic packaged service.
+    /// @param pkgSlot Installed package slot index.
+    /// @param outClientEp Receives the child-side scoped FS channel endpoint handle.
+    /// @param outRootRingVmo Receives the temporary root ring VMO handle to close after sending <paramref name="outClientRingGrant"/>.
+    /// @param outClientRingGrant Receives the 4 KiB RW ring VMO grant to transfer to the child service.
+    /// @returns True when FS.EXE accepted the scoped subtree session.
+    private func MintScopedAppFsSession(
+        pkgSlot int32,
+        out outClientEp uint64,
+        out outRootRingVmo uint64,
+        out outClientRingGrant uint64
+    ) bool {
+        outClientEp = 0UL
+        outRootRingVmo = 0UL
+        outClientRingGrant = 0UL
+        let appDirIno = EnsureAppDirTree(_pkgIds, pkgSlot * 48, _pkgIdLens[pkgSlot])
+        if appDirIno == 0U {
+            return false
+        }
+        var ringVmo uint64 = 0UL
+        var serverEp uint64 = 0UL
+        var clientEp uint64 = 0UL
+        var serverGrant uint64 = 0UL
+        var clientGrant uint64 = 0UL
+        var mapped uint64 = 0UL
+        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoCreate(4096UL, out ringVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            ringVmo,
+            PkgScratchSmallBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            if ringVmo != 0UL {
+                let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            }
+            return false
+        }
+        SipServiceProtocol.InitSessionRing(PkgScratchSmallBase, 1U)
+        let _ = SipAbi.VmoUnmap(0UL, ringVmo, PkgScratchSmallBase, 0UL, 4096UL)
+
+        if SipAbi.ChannelCreate(ringVmo, 16UL, out serverEp, out clientEp) != 0L || SipAbi.VmoGrant(
+            ringVmo,
+            rwGrant,
+            out serverGrant
+        ) != 0L ||
+            SipAbi.VmoGrant(ringVmo, rwGrant, out clientGrant) != 0L {
+            if serverEp != 0UL {
+                let _ = SipAbi.CapRevoke(serverEp, 0UL)
+            }
+            if clientEp != 0UL {
+                let _ = SipAbi.CapRevoke(clientEp, 0UL)
+            }
+            if serverGrant != 0UL {
+                let _ = SipAbi.CapRevoke(serverGrant, 1UL)
+            }
+            if clientGrant != 0UL {
+                let _ = SipAbi.CapRevoke(clientGrant, 1UL)
+            }
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return false
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_fsClientEp, serverEp) || !SipServiceProtocol.SendHandleBlocking(
+            _fsClientEp,
+            serverGrant
+        ) {
+            let _ = SipAbi.CapRevoke(clientEp, 0UL)
+            let _ = SipAbi.CapRevoke(clientGrant, 1UL)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return false
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _fsClientEp,
+            SupFsClientRingBase,
+            SipServiceProtocol.FsOpOpenScopedSession,
+            0U,
+            NextFsReqId(),
+            uint64(appDirIno),
+            uint64(SipServiceProtocol.FsSessionRightRead | SipServiceProtocol.FsSessionRightWrite),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st != SipServiceProtocol.RpcOk {
+            let _ = SipAbi.CapRevoke(clientEp, 0UL)
+            let _ = SipAbi.CapRevoke(clientGrant, 1UL)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return false
+        }
+        outClientEp = clientEp
+        outRootRingVmo = ringVmo
+        outClientRingGrant = clientGrant
+        return true
+    }
+
+    /// Scans `/system/services/*.grant` on cold boot, verifies `/pkgs/<id>/signature.sig` against `/system/keys/`, and auto-starts verified services.
+    private func DiscoverInstalledPackagesOnFs() void {
+        var p int32 = 0
+        while p < MaxPackages {
+            _pkgActive[p] = 0U
+            p = p + 1
+        }
+        let svcDirIno = LookupPathLiteral("/system/services")
+        if svcDirIno == 0U {
+            return
+        }
+
+        let listBytes uint64 = 16384UL
+        var outVmo uint64 = 0UL
+        var outGrant uint64 = 0UL
+        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoCreate(listBytes, out outVmo) != 0L || SipAbi.VmoGrant(outVmo, rwGrant, out outGrant) != 0L {
+            if outVmo != 0UL {
+                let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            }
+            return
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_fsClientEp, outGrant) {
+            let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            return
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _fsClientEp,
+            SupFsClientRingBase,
+            SipServiceProtocol.FsOpListDirUtf8,
+            0U,
+            NextFsReqId(),
+            uint64(svcDirIno),
+            0UL,
+            listBytes,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st != SipServiceProtocol.RpcOk || r0 == 0UL {
+            let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            return
+        }
+
+        let grantInodes = [16]uint32{}
+        var grantCount int32 = 0
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, outVmo, PkgScratchSmallBase, 0UL, listBytes, SipAbi.ProtRead, out mapped) == 0L {
+            var off uint64 = 0UL
+            var i uint64 = 0UL
+            while i < r0 && off < listBytes && grantCount < MaxPackages {
+                let rec = PkgScratchSmallBase + off
+                let recLen = uint64(SipAbi.ReadU16(rec + 0x18UL))
+                if recLen < 32UL || (off + recLen) > listBytes {
+                    break
+                }
+                let ino = SipAbi.ReadU32(rec + 0x00UL)
+                let kind = SipAbi.ReadU32(rec + 0x04UL)
+                let bLen = SipAbi.ReadU64(rec + 0x08UL)
+                let nLen = int32(SipAbi.ReadU16(rec + 0x1AUL))
+                if kind == 2U &&
+                    bLen == BpkgProtocol.GrantRecordBytes &&
+                    nLen > 6 &&
+                    EndsWithGrantExt(rec + 0x20UL, nLen) {
+                    grantInodes[grantCount] = ino
+                    grantCount = grantCount + 1
+                }
+                off = off + recLen
+                i = i + 1UL
+            }
+            let _ = SipAbi.VmoUnmap(0UL, outVmo, PkgScratchSmallBase, 0UL, listBytes)
+        }
+        let _ = SipAbi.CapRevoke(outVmo, 1UL)
+
+        var g int32 = 0
+        while g < grantCount {
+            TryLoadVerifiedGrantAtBoot(grantInodes[g])
+            g = g + 1
+        }
+        SipHeap.Release(grantInodes)
+    }
+
+    /// Reads one persisted `/system/services/<id>.grant`, verifies `/pkgs/<id>/signature.sig` against `/system/keys/`, registers the package, and launches if `auto_start` is set.
+    /// @param grantInode BasaltFS file inode of the 256-byte `.grant` record.
+    private func TryLoadVerifiedGrantAtBoot(grantInode uint32) void {
+        var readLen int32 = 0
+        if !FsReadSmallFileByInode(grantInode, _grantBuf, 256, out readLen) || readLen != 256 {
+            return
+        }
+        let slot = FindFreePackageSlot()
+        if slot < 0 || !DeserializeGrantIntoSlot(slot, _grantBuf) {
+            return
+        }
+
+        if !VerifyInstalledPackageSignatureOnFs(slot) {
+            _pkgActive[slot] = 0U
+            return
+        }
+
+        if _pkgKinds[slot] == BpkgProtocol.KindService && _pkgAutoStart[slot] != 0U {
+            let _ = StartDynamicServiceForPkg(slot, 0U)
+        }
+    }
+
+    /// Verifies `/pkgs/<id>/signature.sig` on disk matches the pinned key in `/system/keys/` and grant signer fingerprint at cold boot.
+    /// @param slot Package table slot index.
+    /// @returns True when `/pkgs/<id>/signature.sig` and host binary are intact and trusted.
+    private func VerifyInstalledPackageSignatureOnFs(slot int32) bool {
+        var pLen int32 = 0
+        AppendLiteral(_pathBuf, ref pLen, 128, "/pkgs/")
+        AppendPool(_pathBuf, ref pLen, 128, _pkgIds, slot * 48, _pkgIdLens[slot])
+        AppendLiteral(_pathBuf, ref pLen, 128, "/signature.sig")
+        let sigIno = LookupPathSlice(_pathBuf, 0, pLen)
+        if sigIno == 0U {
+            return false
+        }
+
+        var sigVmo uint64 = 0UL
+        var sigLen uint64 = 0UL
+        if !FsReadFileRoVmoByInode(sigIno, out sigVmo, out sigLen) ||
+            sigVmo == 0UL ||
+            sigLen != BpkgProtocol.SignatureFileBytes {
+            if sigVmo != 0UL {
+                let _ = SipAbi.CapRevoke(sigVmo, 1UL)
+            }
+            return false
+        }
+
+        let mapBytes uint64 = 12288UL
+        var mapped uint64 = 0UL
+        var ok = false
+        if SipAbi.VmoMap(0UL, sigVmo, PkgScratchSmallBase, 0UL, mapBytes, SipAbi.ProtRead, out mapped) == 0L {
+            if SipAbi.ReadU64(PkgScratchSmallBase + 0x00UL) == BpkgProtocol.SignatureMagic && SipAbi.ReadU32(
+                PkgScratchSmallBase + 0x08UL
+            ) == _pkgTiers[slot] {
+                var i int32 = 0
+                while i < BpkgProtocol.HybridPubKeyBytes {
+                    _newSignerPub[i] = SipAbi.ReadU8(PkgScratchSmallBase + BpkgProtocol.SigOffSignerEdPub + uint64(i))
+                    i = i + 1
+                }
+                BpkgShaAndEd25519.Sha256Array(_newSignerPub, 0, BpkgProtocol.HybridPubKeyBytes, _hashTmp, 0)
+                let fp = BpkgProtocol.ReadU64Le(_hashTmp, 0)
+                if fp == _pkgSignerFps[slot] {
+                    if _pkgTiers[slot] == BpkgProtocol.TierPublisher {
+                        var pubTmp = [32]uint8{}
+                        var j int32 = 0
+                        while j < _pkgPubLens[slot] {
+                            pubTmp[j] = _pkgPubs[(slot * 24) + j]
+                            j = j + 1
+                        }
+                        ok = ReadPublisherKeyOnFs(pubTmp, _pkgPubLens[slot], _pinnedPub) &&
+                            BpkgShaAndEd25519.ConstantTimeEquals(
+                            _newSignerPub,
+                            0,
+                            _pinnedPub,
+                            0,
+                            BpkgProtocol.HybridPubKeyBytes
+                        )
+                        SipHeap.Release(pubTmp)
+                    } else if _pkgTiers[slot] == BpkgProtocol.TierLocalDev {
+                        ok = _localDevReady && BpkgShaAndEd25519.ConstantTimeEquals(
+                            _newSignerPub,
+                            0,
+                            _localDevPub,
+                            0,
+                            BpkgProtocol.HybridPubKeyBytes
+                        )
+                    } else if _pkgTiers[slot] == BpkgProtocol.TierOfficialRelease {
+                        var certPub = [1984]uint8{}
+                        var j int32 = 0
+                        while j < BpkgProtocol.HybridPubKeyBytes {
+                            certPub[j] = SipAbi.ReadU8(PkgScratchSmallBase + BpkgProtocol.SigOffCertEdPub + uint64(j))
+                            j = j + 1
+                        }
+                        BpkgShaAndEd25519.Sha256Array(certPub, 0, BpkgProtocol.HybridPubKeyBytes, _hashTmp, 0)
+                        ok = BpkgShaAndEd25519.ConstantTimeEquals(_hashTmp, 0, _rootAnchor, 0, 32)
+                        SipHeap.Release(certPub)
+                    }
+                }
+            }
+            let _ = SipAbi.VmoUnmap(0UL, sigVmo, PkgScratchSmallBase, 0UL, mapBytes)
+        }
+        let _ = SipAbi.CapRevoke(sigVmo, 1UL)
+        return ok
+    }
+
+    /// Ensures `/system/keys/root.pub`, `/system/keys/tier1.stamp`, and `/system/keys/local-dev.{seed,pub}` exist on BasaltFS v2.
+    private func EnsureSystemKeysOnFs() void {
+        if _fsClientEp == 0UL {
+            return
+        }
+        let keysIno = LookupPathLiteral("/system/keys")
+        if keysIno == 0U {
+            return
+        }
+
+        if LookupChildLiteral(keysIno, "root.pub") == 0U {
+            let _ = FsWriteBytesFile(keysIno, "root.pub", _rootAnchor, 32)
+        }
+        if LookupChildLiteral(keysIno, "tier1.stamp") == 0U {
+            let stamp = [8]uint8{}
+            BpkgProtocol.WriteU64Le(stamp, 0, 1800000000UL)
+            let _ = FsWriteBytesFile(keysIno, "tier1.stamp", stamp, 8)
+            SipHeap.Release(stamp)
+        }
+
+        let seedIno = LookupChildLiteral(keysIno, "local-dev.seed")
+        let pubIno = LookupChildLiteral(keysIno, "local-dev.pub")
+        if seedIno != 0U && pubIno != 0U {
+            var sLen int32 = 0
+            var pLen int32 = 0
+            if FsReadSmallFileByInode(seedIno, _localDevSeed, 64, out sLen) &&
+                sLen == 64 &&
+                FsReadSmallFileByInode(pubIno, _localDevPub, BpkgProtocol.HybridPubKeyBytes, out pLen) &&
+                pLen == BpkgProtocol.HybridPubKeyBytes {
+                _localDevReady = true
+                return
+            }
+        }
+
+        let seedInput = [32]uint8{}
+        BpkgProtocol.WriteU64Le(seedInput, 0, _seed ^ 0x424153414C544445UL)
+        BpkgProtocol.WriteU64Le(seedInput, 8, 0x564B455930303031UL)
+        BpkgProtocol.WriteU64Le(seedInput, 16, _seed + 0x9E3779B97F4A7C15UL)
+        BpkgProtocol.WriteU64Le(seedInput, 24, 0x50514D4C44534136UL)
+        BpkgShaAndEd25519.Sha512Array(seedInput, 0, 32, _localDevSeed, 0)
+        SipHeap.Release(seedInput)
+
+        var i int32 = 0
+        while i < 32 {
+            _edSeedTmp[i] = _localDevSeed[i]
+            _mlSeedTmp[i] = _localDevSeed[32 + i]
+            i = i + 1
+        }
+        BpkgShaAndEd25519.Ed25519PublicFromSeed(_edSeedTmp, 0, _localDevPub, 0)
+        MlDsa65.KeyGenFromSeed(_mlSeedTmp, 0, _localDevPub, 32)
+        let _ = FsWriteBytesFile(keysIno, "local-dev.seed", _localDevSeed, 64)
+        let _ = FsWriteBytesFile(keysIno, "local-dev.pub", _localDevPub, BpkgProtocol.HybridPubKeyBytes)
+        _localDevReady = true
+    }
+
+    /// Extracts all files from a validated `.bpkg` archive into a single clean `/pkgs/<id>/` folder and ensures `/apps/<id>/{config,data,cache}` exists.
+    /// @param baseAddr Mapped readable virtual base address of the `.bpkg` archive.
+    /// @param parsed Validated manifest metadata.
+    /// @returns True when all files were written to BasaltFS v2.
+    private func ExtractArchiveToBasaltFs(baseAddr uint64, parsed BpkgParsedManifest) bool {
+        let pkgsRoot = LookupPathLiteral("/pkgs")
+        if pkgsRoot == 0U {
+            return false
+        }
+        let existingPkgDir = LookupChildSlice(pkgsRoot, parsed.Id, 0, parsed.IdLen)
+        if existingPkgDir != 0U {
+            ClearDirectoryRecursive(existingPkgDir, 4)
+        }
+        let pkgDir = EnsureChildDir(pkgsRoot, parsed.Id, 0, parsed.IdLen)
+        if pkgDir == 0U {
+            return false
+        }
+
+        var i uint32 = 0U
+        while i < parsed.FileCount {
+            let ent = baseAddr + BpkgProtocol.HeaderBytes + (uint64(i) * BpkgProtocol.DirEntryBytes)
+            let dOff = SipAbi.ReadU64(ent + 0x00UL)
+            let dLen = SipAbi.ReadU64(ent + 0x08UL)
+            let pLen = int32(SipAbi.ReadU16(ent + 0x30UL))
+            var j int32 = 0
+            while j < pLen {
+                _pathBuf[j] = SipAbi.ReadU8(ent + 0x40UL + uint64(j))
+                j = j + 1
+            }
+
+            var curDir = pkgDir
+            var segStart int32 = 0
+            var k int32 = 0
+            while k < pLen {
+                if _pathBuf[k] == 47U {
+                    curDir = EnsureChildDir(curDir, _pathBuf, segStart, k - segStart)
+                    if curDir == 0U {
+                        return false
+                    }
+                    segStart = k + 1
+                }
+                k = k + 1
+            }
+            let leafLen = pLen - segStart
+            if !FsWriteFromMappedMem(curDir, _pathBuf, segStart, leafLen, baseAddr + dOff, dLen) {
+                return false
+            }
+            i = i + 1U
+        }
+
+        return EnsureAppDirTree(parsed.Id, 0, parsed.IdLen) != 0U
+    }
+
+    /// Removes `/pkgs/<id>/`, `/system/services/<id>.grant`, and optionally `/apps/<id>/` from BasaltFS v2.
+    /// @param id Package ID byte buffer.
+    /// @param idLen Byte length of <paramref name="id"/>.
+    /// @param purgeAppData True to also delete `/apps/<id>/` mutable state.
+    private func RemovePackageFilesOnFs(id[]uint8, idLen int32, purgeAppData bool) void {
+        let pkgsRoot = LookupPathLiteral("/pkgs")
+        if pkgsRoot != 0U {
+            let pkgDir = LookupChildSlice(pkgsRoot, id, 0, idLen)
+            if pkgDir != 0U {
+                ClearDirectoryRecursive(pkgDir, 4)
+                let _ = FsRmdirSlice(pkgsRoot, id, 0, idLen)
+            }
+        }
+        let svcRoot = LookupPathLiteral("/system/services")
+        if svcRoot != 0U {
+            var gLen int32 = 0
+            AppendSlice(_pathBuf, ref gLen, 128, id, 0, idLen)
+            AppendLiteral(_pathBuf, ref gLen, 128, ".grant")
+            let _ = FsUnlinkSlice(svcRoot, _pathBuf, 0, gLen)
+        }
+        if purgeAppData {
+            let appsRoot = LookupPathLiteral("/apps")
+            if appsRoot != 0U {
+                let appDir = LookupChildSlice(appsRoot, id, 0, idLen)
+                if appDir != 0U {
+                    ClearDirectoryRecursive(appDir, 4)
+                    let _ = FsRmdirSlice(appsRoot, id, 0, idLen)
+                }
+            }
+        }
+    }
+
+    /// Recursively deletes all files and subdirectories inside <paramref name="dirInode"/> up to <paramref name="maxDepth"/>.
+    /// @param dirInode Target BasaltFS directory inode.
+    /// @param maxDepth Remaining recursion depth guard.
+    private func ClearDirectoryRecursive(dirInode uint32, maxDepth int32) void {
+        if dirInode <= 1U || maxDepth <= 0 {
+            return
+        }
+        let listBytes uint64 = 16384UL
+        var outVmo uint64 = 0UL
+        var outGrant uint64 = 0UL
+        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoCreate(listBytes, out outVmo) != 0L || SipAbi.VmoGrant(outVmo, rwGrant, out outGrant) != 0L {
+            if outVmo != 0UL {
+                let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            }
+            return
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_fsClientEp, outGrant) {
+            let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            return
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _fsClientEp,
+            SupFsClientRingBase,
+            SipServiceProtocol.FsOpListDirUtf8,
+            0U,
+            NextFsReqId(),
+            uint64(dirInode),
+            0UL,
+            listBytes,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st != SipServiceProtocol.RpcOk || r0 == 0UL {
+            let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            return
+        }
+
+        let childInos = [32]uint32{}
+        let childKinds = [32]uint32{}
+        let childNames = [2048]uint8{}
+        let childLens = [32]int32{}
+        var count int32 = 0
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, outVmo, PkgScratchSmallBase, 0UL, listBytes, SipAbi.ProtRead, out mapped) == 0L {
+            var off uint64 = 0UL
+            var i uint64 = 0UL
+            while i < r0 && off < listBytes && count < 32 {
+                let rec = PkgScratchSmallBase + off
+                let recLen = uint64(SipAbi.ReadU16(rec + 0x18UL))
+                if recLen < 32UL || (off + recLen) > listBytes {
+                    break
+                }
+                let nLen = int32(SipAbi.ReadU16(rec + 0x1AUL))
+                if nLen > 0 && nLen <= 64 {
+                    childInos[count] = SipAbi.ReadU32(rec + 0x00UL)
+                    childKinds[count] = SipAbi.ReadU32(rec + 0x04UL)
+                    childLens[count] = nLen
+                    var b int32 = 0
+                    while b < nLen {
+                        childNames[(count * 64) + b] = SipAbi.ReadU8(rec + 0x20UL + uint64(b))
+                        b = b + 1
+                    }
+                    count = count + 1
+                }
+                off = off + recLen
+                i = i + 1UL
+            }
+            let _ = SipAbi.VmoUnmap(0UL, outVmo, PkgScratchSmallBase, 0UL, listBytes)
+        }
+        let _ = SipAbi.CapRevoke(outVmo, 1UL)
+
+        var c int32 = 0
+        while c < count {
+            if childKinds[c] == 1U {
+                ClearDirectoryRecursive(childInos[c], maxDepth - 1)
+                let _ = FsRmdirSlice(dirInode, childNames, c * 64, childLens[c])
+            } else {
+                let _ = FsUnlinkSlice(dirInode, childNames, c * 64, childLens[c])
+            }
+            c = c + 1
+        }
+        SipHeap.Release(childInos)
+        SipHeap.Release(childKinds)
+        SipHeap.Release(childNames)
+        SipHeap.Release(childLens)
+    }
+
+    /// Ensures `/apps/<id>`, `/apps/<id>/config`, `/apps/<id>/data`, and `/apps/<id>/cache` exist and returns `/apps/<id>`'s inode.
+    /// @param idBuf Package ID byte buffer.
+    /// @param idOff Starting offset in <paramref name="idBuf"/>.
+    /// @param idLen Byte length of package ID.
+    /// @returns Inode of `/apps/<id>`, or 0 on error.
+    private func EnsureAppDirTree(idBuf[]uint8, idOff int32, idLen int32) uint32 {
+        let appsRoot = LookupPathLiteral("/apps")
+        if appsRoot == 0U {
+            return 0U
+        }
+        let appDir = EnsureChildDir(appsRoot, idBuf, idOff, idLen)
+        if appDir == 0U {
+            return 0U
+        }
+        let _ = EnsureChildDirLiteral(appDir, "config")
+        let _ = EnsureChildDirLiteral(appDir, "data")
+        let _ = EnsureChildDirLiteral(appDir, "cache")
+        return appDir
+    }
+
+    /// Opens Supervisor's own root FS.ROOT client session directly via FS.EXE's control ring.
+    /// @param fsCtrlEp Supervisor control endpoint connected to FS.EXE.
+    /// @param fsCtrlRingBase Mapped virtual base address of FS.EXE's control ring.
+    /// @returns True when FS.EXE accepted Supervisor's root client session.
+    private func OpenSupervisorFsClientSession(fsCtrlEp uint64, fsCtrlRingBase uint64) bool {
+        var ringVmo uint64 = 0UL
+        var serverEp uint64 = 0UL
+        var clientEp uint64 = 0UL
+        var serverGrant uint64 = 0UL
+        var mapped uint64 = 0UL
+        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoCreate(4096UL, out ringVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            ringVmo,
+            SupFsClientRingBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L ||
+            SipAbi.ChannelCreate(ringVmo, 16UL, out serverEp, out clientEp) != 0L || SipAbi.VmoGrant(
+            ringVmo,
+            rwGrant,
+            out serverGrant
+        ) != 0L {
+            if serverEp != 0UL {
+                let _ = SipAbi.CapRevoke(serverEp, 0UL)
+            }
+            if clientEp != 0UL {
+                let _ = SipAbi.CapRevoke(clientEp, 0UL)
+            }
+            if serverGrant != 0UL {
+                let _ = SipAbi.CapRevoke(serverGrant, 1UL)
+            }
+            if ringVmo != 0UL {
+                let _ = SipAbi.VmoUnmap(0UL, ringVmo, SupFsClientRingBase, 0UL, 4096UL)
+                let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            }
+            return false
+        }
+        SipServiceProtocol.InitSessionRing(SupFsClientRingBase, 1U)
+        if !SipServiceProtocol.SendHandleBlocking(fsCtrlEp, serverEp) || !SipServiceProtocol.SendHandleBlocking(
+            fsCtrlEp,
+            serverGrant
+        ) {
+            let _ = SipAbi.CapRevoke(clientEp, 0UL)
+            let _ = SipAbi.VmoUnmap(0UL, ringVmo, SupFsClientRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return false
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            fsCtrlEp,
+            fsCtrlRingBase,
+            SipServiceProtocol.CtrlOpAcceptClient,
+            0U,
+            ServiceBus.AllocCtrlReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st != SipServiceProtocol.RpcOk {
+            let _ = SipAbi.CapRevoke(clientEp, 0UL)
+            let _ = SipAbi.VmoUnmap(0UL, ringVmo, SupFsClientRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return false
+        }
+        _fsClientEp = clientEp
+        _fsClientRingVmo = ringVmo
+        return true
+    }
+
+    /// Closes Supervisor's root FS.ROOT client session endpoint and unmaps its ring VMO.
+    private func CloseFsClientSession() void {
+        if _fsClientEp != 0UL {
+            let _ = SipAbi.CapRevoke(_fsClientEp, 0UL)
+            _fsClientEp = 0UL
+        }
+        if _fsClientRingVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, _fsClientRingVmo, SupFsClientRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(_fsClientRingVmo, 1UL)
+            _fsClientRingVmo = 0UL
+        }
+    }
+
+    /// Ensures the 4 KiB VMO backing <see cref="DynTrackedHandlesBase"/> is allocated and mapped.
+    /// @returns True when <see cref="_dynTrackedVmo"/> is ready.
+    private func EnsureTrackedVmo() bool {
+        if _dynTrackedVmo != 0UL {
+            return true
+        }
+        var mapped uint64 = 0UL
+        if SipAbi.VmoCreate(4096UL, out _dynTrackedVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            _dynTrackedVmo,
+            DynTrackedHandlesBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) !=
+        0L {
+            if _dynTrackedVmo != 0UL {
+                let _ = SipAbi.CapRevoke(_dynTrackedVmo, 1UL)
+                _dynTrackedVmo = 0UL
+            }
+            return false
+        }
+        SipAbi.MemZero(DynTrackedHandlesBase, 4096UL)
+        return true
+    }
+
+    /// Detects the active host PE32+ machine field (`0x8664` or `0xAA64`) by inspecting the staged FS.EXE PE header.
+    /// @param fsImgVmo Staged read-only VMO handle for FS.EXE.
+    private func DetectHostMachine(fsImgVmo uint64) void {
+        if fsImgVmo == 0UL {
+            return
+        }
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, fsImgVmo, PkgScratchSmallBase, 0UL, 4096UL, SipAbi.ProtRead, out mapped) == 0L {
+            if SipAbi.ReadU16(PkgScratchSmallBase) == 0x5A4DU {
+                let peOff = uint64(SipAbi.ReadU32(PkgScratchSmallBase + 0x3CUL))
+                if peOff <= 3900UL && SipAbi.ReadU32(PkgScratchSmallBase + peOff) == 0x00004550U {
+                    _hostMachine = SipAbi.ReadU16(PkgScratchSmallBase + peOff + 4UL)
+                }
+            }
+            let _ = SipAbi.VmoUnmap(0UL, fsImgVmo, PkgScratchSmallBase, 0UL, 4096UL)
+        }
+    }
+
+    /// Resolves the directory entry index matching the active host architecture executable (`entry_x64` or `entry_arm64`).
+    /// @param baseAddr Mapped `.bpkg` archive virtual base address.
+    /// @param parsed Validated manifest metadata.
+    /// @returns Directory entry index, or -1 if the host architecture binary is absent.
+    private func ResolveHostEntryIndex(baseAddr uint64, parsed BpkgParsedManifest) int32 {
+        if _hostMachine == 0xAA64U {
+            if parsed.EntryArm64Len <= 0 {
+                return -1
+            }
+            return BpkgArchiveAndManifest.FindEntryByPath(
+                baseAddr,
+                parsed.FileCount,
+                parsed.EntryArm64,
+                parsed.EntryArm64Len
+            )
+        }
+        if parsed.EntryX64Len <= 0 {
+            return -1
+        }
+        return BpkgArchiveAndManifest.FindEntryByPath(baseAddr, parsed.FileCount, parsed.EntryX64, parsed.EntryX64Len)
+    }
+
+    /// Verifies that the host entry binary inside a `.bpkg` archive is a valid PE32+ image targeting <see cref="_hostMachine"/>.
+    /// @param baseAddr Mapped `.bpkg` archive virtual base address.
+    /// @param entryIdx Directory entry index of the host executable.
+    /// @returns True when MZ/PE headers and COFF Machine match the active host architecture.
+    private func ValidateEntryPeHeader(baseAddr uint64, entryIdx int32) bool {
+        let ent = baseAddr + BpkgProtocol.HeaderBytes + (uint64(entryIdx) * BpkgProtocol.DirEntryBytes)
+        let dOff = SipAbi.ReadU64(ent + 0x00UL)
+        let dLen = SipAbi.ReadU64(ent + 0x08UL)
+        if dLen < 128UL {
+            return false
+        }
+        let img = baseAddr + dOff
+        if SipAbi.ReadU16(img) != 0x5A4DU {
+            return false
+        }
+        let peOff = uint64(SipAbi.ReadU32(img + 0x3CUL))
+        if peOff + 24UL > dLen || SipAbi.ReadU32(img + peOff) != 0x00004550U {
+            return false
+        }
+        return SipAbi.ReadU16(img + peOff + 4UL) == _hostMachine
+    }
+
+    /// Looks up the installed host executable inode and byte length under `/pkgs/<id>/<host_entry>`.
+    /// @param pkgSlot Package table slot index.
+    /// @param outInode Receives regular file inode on success.
+    /// @param outBytes Receives exact file byte length on success.
+    /// @returns True when the installed executable file exists.
+    private func LookupInstalledEntryInode(pkgSlot int32, out outInode uint32, out outBytes uint64) bool {
+        outInode = 0U
+        outBytes = 0UL
+        var pLen int32 = 0
+        AppendLiteral(_pathBuf, ref pLen, 128, "/pkgs/")
+        AppendPool(_pathBuf, ref pLen, 128, _pkgIds, pkgSlot * 48, _pkgIdLens[pkgSlot])
+        AppendLiteral(_pathBuf, ref pLen, 128, "/")
+        if _hostMachine == 0xAA64U {
+            if _pkgEntryArm64Lens[pkgSlot] <= 0 {
+                return false
+            }
+            AppendPool(_pathBuf, ref pLen, 128, _pkgEntryArm64, pkgSlot * 48, _pkgEntryArm64Lens[pkgSlot])
+        } else {
+            if _pkgEntryX64Lens[pkgSlot] <= 0 {
+                return false
+            }
+            AppendPool(_pathBuf, ref pLen, 128, _pkgEntryX64, pkgSlot * 48, _pkgEntryX64Lens[pkgSlot])
+        }
+        var kind uint32 = 0U
+        let ino = LookupPathSliceDetailed(_pathBuf, 0, pLen, out kind, out outBytes)
+        if ino == 0U || kind != 2U {
+            return false
+        }
+        outInode = ino
+        return true
+    }
+
+    /// Copies parsed manifest fields into installed package table <paramref name="slot"/>.
+    /// @param slot Target package table slot index (0..15).
+    /// @param parsed Validated manifest metadata.
+    private func StoreParsedManifestInSlot(slot int32, parsed BpkgParsedManifest) void {
+        _pkgActive[slot] = 1U
+        _pkgIdLens[slot] = parsed.IdLen
+        CopyToPool(_pkgIds, slot * 48, parsed.Id, parsed.IdLen, 48)
+        let pubCopy = if parsed.PublisherLen > 24 {
+            24
+        } else {
+            parsed.PublisherLen
+        }
+        _pkgPubLens[slot] = pubCopy
+        CopyToPool(_pkgPubs, slot * 24, parsed.Publisher, pubCopy, 24)
+        _pkgVerLens[slot] = parsed.VersionLen
+        CopyToPool(_pkgVers, slot * 24, parsed.Version, parsed.VersionLen, 24)
+        _pkgKinds[slot] = parsed.Kind
+        _pkgTiers[slot] = parsed.Tier
+        _pkgSvcTags[slot] = parsed.ServiceTag
+        _pkgAutoStart[slot] = parsed.AutoStart
+        _pkgCaps[slot] = parsed.Capabilities
+        let x64Copy = if parsed.EntryX64Len > 48 {
+            48
+        } else {
+            parsed.EntryX64Len
+        }
+        _pkgEntryX64Lens[slot] = x64Copy
+        CopyToPool(_pkgEntryX64, slot * 48, parsed.EntryX64, x64Copy, 48)
+        let armCopy = if parsed.EntryArm64Len > 48 {
+            48
+        } else {
+            parsed.EntryArm64Len
+        }
+        _pkgEntryArm64Lens[slot] = armCopy
+        CopyToPool(_pkgEntryArm64, slot * 48, parsed.EntryArm64, armCopy, 48)
+        _pkgMediaCounts[slot] = parsed.MediaFormatCount
+        var m int32 = 0
+        while m < 4 {
+            _pkgMediaFmts[(slot * 4) + m] = if m < parsed.MediaFormatCount {
+                parsed.MediaFormats[m]
+            } else {
+                0U
+            }
+            m = m + 1
+        }
+        _pkgSignerFps[slot] = parsed.SignerFingerprint64
+    }
+
+    /// Serializes installed package table <paramref name="slot"/> into a 256-byte `PKGGRNT1` grant buffer.
+    /// @param slot Source package table slot index.
+    /// @param dst256 Destination 256-byte array.
+    private func SerializeGrantFromSlot(slot int32, dst256[]uint8) void {
+        var i int32 = 0
+        while i < 256 {
+            dst256[i] = 0U
+            i = i + 1
+        }
+        BpkgProtocol.WriteU64Le(dst256, 0x00, BpkgProtocol.GrantRecordMagic)
+        WriteU32LeArr(dst256, 0x08, _pkgTiers[slot])
+        WriteU32LeArr(dst256, 0x0C, _pkgKinds[slot])
+        BpkgProtocol.WriteU64Le(dst256, 0x10, _pkgSvcTags[slot])
+        WriteU32LeArr(dst256, 0x18, _pkgAutoStart[slot])
+        WriteU32LeArr(dst256, 0x1C, _pkgCaps[slot])
+        BpkgProtocol.WriteU64Le(dst256, 0x20, _pkgSignerFps[slot])
+        WriteU16LeArr(dst256, 0x28, uint16(_pkgIdLens[slot]))
+        WriteU16LeArr(dst256, 0x2A, uint16(_pkgPubLens[slot]))
+        WriteU16LeArr(dst256, 0x2C, uint16(_pkgVerLens[slot]))
+        WriteU16LeArr(dst256, 0x2E, uint16(_pkgMediaCounts[slot]))
+        WriteU16LeArr(dst256, 0x30, uint16(_pkgEntryX64Lens[slot]))
+        WriteU16LeArr(dst256, 0x32, uint16(_pkgEntryArm64Lens[slot]))
+        var m int32 = 0
+        while m < 4 {
+            WriteU16LeArr(dst256, 0x34 + (m * 2), uint16(_pkgMediaFmts[(slot * 4) + m]))
+            m = m + 1
+        }
+        CopyFromPool(dst256, 0x40, _pkgIds, slot * 48, _pkgIdLens[slot])
+        CopyFromPool(dst256, 0x70, _pkgPubs, slot * 24, _pkgPubLens[slot])
+        CopyFromPool(dst256, 0x88, _pkgVers, slot * 24, _pkgVerLens[slot])
+        CopyFromPool(dst256, 0xA0, _pkgEntryX64, slot * 48, _pkgEntryX64Lens[slot])
+        CopyFromPool(dst256, 0xD0, _pkgEntryArm64, slot * 48, _pkgEntryArm64Lens[slot])
+    }
+
+    /// Deserializes a 256-byte `PKGGRNT1` grant buffer into package table <paramref name="slot"/>.
+    /// @param slot Destination package table slot index.
+    /// @param src256 Source 256-byte grant buffer.
+    /// @returns True when the grant magic and field bounds are valid.
+    private func DeserializeGrantIntoSlot(slot int32, src256[]uint8) bool {
+        if BpkgProtocol.ReadU64Le(src256, 0x00) != BpkgProtocol.GrantRecordMagic {
+            return false
+        }
+        let idLen = int32(ReadU16LeArr(src256, 0x28))
+        let pubLen = int32(ReadU16LeArr(src256, 0x2A))
+        let verLen = int32(ReadU16LeArr(src256, 0x2C))
+        let medCnt = int32(ReadU16LeArr(src256, 0x2E))
+        let x64Len = int32(ReadU16LeArr(src256, 0x30))
+        let armLen = int32(ReadU16LeArr(src256, 0x32))
+        if idLen < 3 ||
+            idLen > 47 ||
+            pubLen < 1 ||
+            pubLen > 24 ||
+            verLen < 1 ||
+            verLen > 23 ||
+            medCnt < 0 ||
+            medCnt > 4 ||
+            x64Len < 0 ||
+            x64Len > 48 ||
+            armLen < 0 ||
+            armLen > 48 {
+            return false
+        }
+        _pkgActive[slot] = 1U
+        _pkgTiers[slot] = ReadU32LeArr(src256, 0x08)
+        _pkgKinds[slot] = ReadU32LeArr(src256, 0x0C)
+        _pkgSvcTags[slot] = BpkgProtocol.ReadU64Le(src256, 0x10)
+        _pkgAutoStart[slot] = ReadU32LeArr(src256, 0x18)
+        _pkgCaps[slot] = ReadU32LeArr(src256, 0x1C)
+        _pkgSignerFps[slot] = BpkgProtocol.ReadU64Le(src256, 0x20)
+        _pkgIdLens[slot] = idLen
+        _pkgPubLens[slot] = pubLen
+        _pkgVerLens[slot] = verLen
+        _pkgMediaCounts[slot] = medCnt
+        _pkgEntryX64Lens[slot] = x64Len
+        _pkgEntryArm64Lens[slot] = armLen
+        var m int32 = 0
+        while m < 4 {
+            _pkgMediaFmts[(slot * 4) + m] = uint32(ReadU16LeArr(src256, 0x34 + (m * 2)))
+            m = m + 1
+        }
+        CopySliceToPool(_pkgIds, slot * 48, src256, 0x40, idLen)
+        CopySliceToPool(_pkgPubs, slot * 24, src256, 0x70, pubLen)
+        CopySliceToPool(_pkgVers, slot * 24, src256, 0x88, verLen)
+        CopySliceToPool(_pkgEntryX64, slot * 48, src256, 0xA0, x64Len)
+        CopySliceToPool(_pkgEntryArm64, slot * 48, src256, 0xD0, armLen)
+        return true
+    }
+
+    /// Reads `/system/keys/tier1.stamp`, returning 0 when absent.
+    /// @returns Stored 64-bit minimum Tier-1 UNIX timestamp.
+    private func ReadTier1StampOnFs() uint64 {
+        let ino = LookupPathLiteral("/system/keys/tier1.stamp")
+        if ino == 0U {
+            return 0UL
+        }
+        let buf = [8]uint8{}
+        var rLen int32 = 0
+        var val uint64 = 0UL
+        if FsReadSmallFileByInode(ino, buf, 8, out rLen) && rLen >= 8 {
+            val = BpkgProtocol.ReadU64Le(buf, 0)
+        }
+        SipHeap.Release(buf)
+        return val
+    }
+
+    /// Persists the updated Tier-1 anti-rollback snapshot timestamp into `/system/keys/tier1.stamp`.
+    /// @param stamp New monotonic UNIX timestamp.
+    /// @returns True when written to BasaltFS v2.
+    private func WriteTier1StampOnFs(stamp uint64) bool {
+        let keysIno = LookupPathLiteral("/system/keys")
+        if keysIno == 0U {
+            return false
+        }
+        let buf = [8]uint8{}
+        BpkgProtocol.WriteU64Le(buf, 0, stamp)
+        let ok = FsWriteBytesFile(keysIno, "tier1.stamp", buf, 8)
+        SipHeap.Release(buf)
+        return ok
+    }
+
+    /// Reads a pinned 1,984-byte publisher hybrid public key from `/system/keys/pub-<publisher>.key`.
+    /// @param pub Publisher prefix bytes.
+    /// @param pubLen Publisher byte length.
+    /// @param dst1984 Destination 1,984-byte buffer.
+    /// @returns True when the pinned key exists and was read cleanly.
+    private func ReadPublisherKeyOnFs(pub[]uint8, pubLen int32, dst1984[]uint8) bool {
+        var pLen int32 = 0
+        AppendLiteral(_pathBuf2, ref pLen, 128, "/system/keys/pub-")
+        AppendSlice(_pathBuf2, ref pLen, 128, pub, 0, pubLen)
+        AppendLiteral(_pathBuf2, ref pLen, 128, ".key")
+        let ino = LookupPathSlice(_pathBuf2, 0, pLen)
+        if ino == 0U {
+            return false
+        }
+        var rLen int32 = 0
+        return FsReadSmallFileByInode(ino, dst1984, BpkgProtocol.HybridPubKeyBytes, out rLen) &&
+            rLen == BpkgProtocol.HybridPubKeyBytes
+    }
+
+    /// Persists a pinned or rotated 1,984-byte publisher hybrid public key into `/system/keys/pub-<publisher>.key`.
+    /// @param pub Publisher prefix bytes.
+    /// @param pubLen Publisher byte length.
+    /// @param key1984 1,984-byte hybrid public key bytes.
+    /// @returns True when written to BasaltFS v2.
+    private func WritePublisherKeyOnFs(pub[]uint8, pubLen int32, key1984[]uint8) bool {
+        let keysIno = LookupPathLiteral("/system/keys")
+        if keysIno == 0U {
+            return false
+        }
+        var nLen int32 = 0
+        AppendLiteral(_pathBuf2, ref nLen, 128, "pub-")
+        AppendSlice(_pathBuf2, ref nLen, 128, pub, 0, pubLen)
+        AppendLiteral(_pathBuf2, ref nLen, 128, ".key")
+        return FsWriteBytesFileSlice(keysIno, _pathBuf2, 0, nLen, key1984, BpkgProtocol.HybridPubKeyBytes)
+    }
+
+    /// Persists a 256-byte grant record to `/system/services/<id>.grant`.
+    /// @param id Package ID bytes.
+    /// @param idLen Package ID byte length.
+    /// @param grant256 256-byte serialized grant record.
+    /// @returns True when written to BasaltFS v2.
+    private func WriteGrantRecordOnFs(id[]uint8, idLen int32, grant256[]uint8) bool {
+        let svcRoot = LookupPathLiteral("/system/services")
+        if svcRoot == 0U {
+            return false
+        }
+        var nLen int32 = 0
+        AppendSlice(_pathBuf2, ref nLen, 128, id, 0, idLen)
+        AppendLiteral(_pathBuf2, ref nLen, 128, ".grant")
+        return FsWriteBytesFileSlice(svcRoot, _pathBuf2, 0, nLen, grant256, 256)
+    }
+
+    /// Looks up a path literal from BasaltFS root inode 1.
+    /// @param lit Absolute or relative UTF-8 path literal.
+    /// @returns Resolved inode ID, or 0 if not found.
+    private func LookupPathLiteral(lit string) uint32 {
+        var len int32 = 0
+        AppendLiteral(_pathBuf2, ref len, 128, lit)
+        return LookupPathSlice(_pathBuf2, 0, len)
+    }
+
+    /// Looks up a UTF-8 path slice from BasaltFS root inode 1.
+    /// @param buf Path byte buffer.
+    /// @param off Starting offset.
+    /// @param len Path byte length.
+    /// @returns Resolved inode ID, or 0 if not found.
+    private func LookupPathSlice(buf[]uint8, off int32, len int32) uint32 {
+        var k uint32 = 0U
+        var b uint64 = 0UL
+        return LookupPathSliceDetailed(buf, off, len, out k, out b)
+    }
+
+    /// Looks up a UTF-8 path slice from BasaltFS root inode 1 and returns kind and byte length.
+    /// @param buf Path byte buffer.
+    /// @param off Starting offset.
+    /// @param len Path byte length.
+    /// @param outKind Receives inode kind (1=dir, 2=file).
+    /// @param outBytes Receives regular file byte length.
+    /// @returns Resolved inode ID, or 0 if not found.
+    private func LookupPathSliceDetailed(
+        buf[]uint8,
+        off int32,
+        len int32,
+        out outKind uint32,
+        out outBytes uint64
+    ) uint32 {
+        outKind = 0U
+        outBytes = 0UL
+        if !SipServiceProtocol.WriteRingPathSlice(SupFsClientRingBase, buf, off, len) {
+            return 0U
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _fsClientEp,
+            SupFsClientRingBase,
+            SipServiceProtocol.FsOpLookupPath,
+            SipServiceProtocol.FsFlagRingPath,
+            NextFsReqId(),
+            1UL,
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(len),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st != SipServiceProtocol.RpcOk || r0 == 0UL {
+            return 0U
+        }
+        outKind = uint32(r2 & 0xFFFFUL)
+        outBytes = r3
+        return uint32(r0)
+    }
+
+    /// Looks up a child entry by literal name inside <paramref name="parentInode"/>.
+    /// @param parentInode Parent directory inode.
+    /// @param nameLit Child filename literal.
+    /// @returns Child inode ID, or 0 if absent.
+    private func LookupChildLiteral(parentInode uint32, nameLit string) uint32 {
+        var len int32 = 0
+        AppendLiteral(_pathBuf2, ref len, 128, nameLit)
+        return LookupChildSlice(parentInode, _pathBuf2, 0, len)
+    }
+
+    /// Looks up a child entry by byte slice inside <paramref name="parentInode"/>.
+    /// @param parentInode Parent directory inode.
+    /// @param buf Child filename byte buffer.
+    /// @param off Starting offset.
+    /// @param len Filename byte length.
+    /// @returns Child inode ID, or 0 if absent.
+    private func LookupChildSlice(parentInode uint32, buf[]uint8, off int32, len int32) uint32 {
+        if !SipServiceProtocol.WriteRingPathSlice(SupFsClientRingBase, buf, off, len) {
+            return 0U
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _fsClientEp,
+            SupFsClientRingBase,
+            SipServiceProtocol.FsOpLookupPath,
+            SipServiceProtocol.FsFlagRingPath,
+            NextFsReqId(),
+            uint64(parentInode),
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(len),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st != SipServiceProtocol.RpcOk {
+            return 0U
+        }
+        return uint32(r0)
+    }
+
+    /// Ensures a child subdirectory by literal name exists under <paramref name="parentInode"/>.
+    /// @param parentInode Parent directory inode.
+    /// @param nameLit Subdirectory name literal.
+    /// @returns Existing or newly created subdirectory inode, or 0 on error.
+    private func EnsureChildDirLiteral(parentInode uint32, nameLit string) uint32 {
+        var len int32 = 0
+        AppendLiteral(_pathBuf2, ref len, 128, nameLit)
+        return EnsureChildDir(parentInode, _pathBuf2, 0, len)
+    }
+
+    /// Ensures a child subdirectory by byte slice exists under <paramref name="parentInode"/>.
+    /// @param parentInode Parent directory inode.
+    /// @param buf Subdirectory name buffer.
+    /// @param off Starting offset.
+    /// @param len Name byte length.
+    /// @returns Existing or newly created subdirectory inode, or 0 on error.
+    private func EnsureChildDir(parentInode uint32, buf[]uint8, off int32, len int32) uint32 {
+        let existing = LookupChildSlice(parentInode, buf, off, len)
+        if existing != 0U {
+            return existing
+        }
+        if !SipServiceProtocol.WriteRingPathSlice(SupFsClientRingBase, buf, off, len) {
+            return 0U
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _fsClientEp,
+            SupFsClientRingBase,
+            SipServiceProtocol.FsOpMkdir,
+            SipServiceProtocol.FsFlagRingPath,
+            NextFsReqId(),
+            uint64(parentInode),
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(len),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st != SipServiceProtocol.RpcOk {
+            return 0U
+        }
+        return uint32(r0)
+    }
+
+    /// Writes a small byte array to a named child file under <paramref name="parentInode"/>.
+    /// @param parentInode Parent directory inode.
+    /// @param nameLit Filename literal.
+    /// @param data Source data bytes.
+    /// @param len Exact byte length to write.
+    /// @returns True when written cleanly.
+    private func FsWriteBytesFile(parentInode uint32, nameLit string, data[]uint8, len int32) bool {
+        var nLen int32 = 0
+        AppendLiteral(_pathBuf2, ref nLen, 128, nameLit)
+        return FsWriteBytesFileSlice(parentInode, _pathBuf2, 0, nLen, data, len)
+    }
+
+    /// Writes a byte array (up to 64 KiB) to a child filename slice under <paramref name="parentInode"/>.
+    /// @param parentInode Parent directory inode.
+    /// @param nameBuf Filename byte buffer.
+    /// @param nameOff Starting offset of filename.
+    /// @param nameLen Filename byte length.
+    /// @param data Source data bytes.
+    /// @param dataLen Exact byte length to write.
+    /// @returns True when written cleanly.
+    private func FsWriteBytesFileSlice(
+        parentInode uint32,
+        nameBuf[]uint8,
+        nameOff int32,
+        nameLen int32,
+        data[]uint8,
+        dataLen int32
+    ) bool {
+        if dataLen < 0 || dataLen > 65536 {
+            return false
+        }
+        let vmoBytes = if dataLen == 0 {
+            4096UL
+        } else {
+            (uint64(dataLen) + 4095UL) & 0xFFFFFFFFFFFFF000UL
+        }
+        var vmo uint64 = 0UL
+        var roGrant uint64 = 0UL
+        var mapped uint64 = 0UL
+        let roRights = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoCreate(vmoBytes, out vmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            vmo,
+            PkgScratchSmallBase,
+            0UL,
+            vmoBytes,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            if vmo != 0UL {
+                let _ = SipAbi.CapRevoke(vmo, 1UL)
+            }
+            return false
+        }
+        var i int32 = 0
+        while i < dataLen {
+            SipAbi.WriteU8(PkgScratchSmallBase + uint64(i), data[i])
+            i = i + 1
+        }
+        SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, vmo, PkgScratchSmallBase, 0UL, vmoBytes)
+        if SipAbi.VmoGrant(vmo, roRights, out roGrant) != 0L || !SipServiceProtocol.WriteRingPathSlice(
+            SupFsClientRingBase,
+            nameBuf,
+            nameOff,
+            nameLen
+        ) ||
+            !SipServiceProtocol.SendHandleBlocking(_fsClientEp, roGrant) {
+            let _ = SipAbi.CapRevoke(vmo, 1UL)
+            return false
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _fsClientEp,
+            SupFsClientRingBase,
+            SipServiceProtocol.FsOpWriteFile,
+            SipServiceProtocol.FsFlagRingPath | SipServiceProtocol.FsFlagNoSync,
+            NextFsReqId(),
+            uint64(parentInode),
+            uint64(dataLen),
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(nameLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let _ = SipAbi.CapRevoke(vmo, 1UL)
+        return st == SipServiceProtocol.RpcOk
+    }
+
+    /// Writes a file directly from mapped virtual memory (up to 4 MiB) into <paramref name="parentInode"/> on BasaltFS v2.
+    /// @param parentInode Parent directory inode.
+    /// @param nameBuf Filename byte buffer.
+    /// @param nameOff Starting offset of filename.
+    /// @param nameLen Filename byte length.
+    /// @param srcAddr Mapped readable source address inside `.bpkg` archive.
+    /// @param dataLen Exact byte length to write.
+    /// @returns True when written cleanly.
+    private func FsWriteFromMappedMem(
+        parentInode uint32,
+        nameBuf[]uint8,
+        nameOff int32,
+        nameLen int32,
+        srcAddr uint64,
+        dataLen uint64
+    ) bool {
+        let vmoBytes = if dataLen == 0UL {
+            4096UL
+        } else {
+            (dataLen + 4095UL) & 0xFFFFFFFFFFFFF000UL
+        }
+        var vmo uint64 = 0UL
+        var roGrant uint64 = 0UL
+        var mapped uint64 = 0UL
+        let roRights = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoCreate(vmoBytes, out vmo) != 0L {
+            return false
+        }
+        var copied uint64 = 0UL
+        while copied < dataLen {
+            let chunk = if (dataLen - copied) > 65536UL {
+                65536UL
+            } else {
+                dataLen - copied
+            }
+            let chunkMap = (chunk + 4095UL) & 0xFFFFFFFFFFFFF000UL
+            if SipAbi.VmoMap(0UL, vmo, PkgScratchSmallBase, copied, chunkMap, SipAbi.ProtReadWrite, out mapped) != 0L {
+                let _ = SipAbi.CapRevoke(vmo, 1UL)
+                return false
+            }
+            SipAbi.MemCopy(PkgScratchSmallBase, srcAddr + copied, chunk)
+            SipAbi.MemoryFence()
+            let _ = SipAbi.VmoUnmap(0UL, vmo, PkgScratchSmallBase, copied, chunkMap)
+            copied = copied + chunk
+        }
+        if SipAbi.VmoGrant(vmo, roRights, out roGrant) != 0L || !SipServiceProtocol.WriteRingPathSlice(
+            SupFsClientRingBase,
+            nameBuf,
+            nameOff,
+            nameLen
+        ) ||
+            !SipServiceProtocol.SendHandleBlocking(_fsClientEp, roGrant) {
+            let _ = SipAbi.CapRevoke(vmo, 1UL)
+            return false
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _fsClientEp,
+            SupFsClientRingBase,
+            SipServiceProtocol.FsOpWriteFile,
+            SipServiceProtocol.FsFlagRingPath | SipServiceProtocol.FsFlagNoSync,
+            NextFsReqId(),
+            uint64(parentInode),
+            dataLen,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(nameLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let _ = SipAbi.CapRevoke(vmo, 1UL)
+        return st == SipServiceProtocol.RpcOk
+    }
+
+    /// Opens a file by inode from FS.ROOT and receives its read-only page-cache VMO grant.
+    /// @param fileInode Regular file inode ID.
+    /// @param outRoVmo Receives the read-only VMO handle (caller must revoke).
+    /// @param outBytes Receives exact file byte length.
+    /// @returns True on success.
+    private func FsReadFileRoVmoByInode(fileInode uint32, out outRoVmo uint64, out outBytes uint64) bool {
+        outRoVmo = 0UL
+        outBytes = 0UL
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _fsClientEp,
+            SupFsClientRingBase,
+            SipServiceProtocol.FsOpReadFileRoVmo,
+            0U,
+            NextFsReqId(),
+            uint64(fileInode),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st != SipServiceProtocol.RpcOk {
+            return false
+        }
+        if !SipServiceProtocol.RecvHandleBlocking(_fsClientEp, out outRoVmo) || outRoVmo == 0UL {
+            return false
+        }
+        outBytes = r1
+        return true
+    }
+
+    /// Reads a small file (up to <paramref name="maxLen"/> <= 64 KiB) by inode into <paramref name="dst"/>.
+    /// @param fileInode Regular file inode ID.
+    /// @param dst Destination byte array.
+    /// @param maxLen Maximum bytes writable to <paramref name="dst"/>.
+    /// @param outReadLen Receives exact byte count read.
+    /// @returns True on success.
+    private func FsReadSmallFileByInode(fileInode uint32, dst[]uint8, maxLen int32, out outReadLen int32) bool {
+        outReadLen = 0
+        var roVmo uint64 = 0UL
+        var bLen uint64 = 0UL
+        if !FsReadFileRoVmoByInode(fileInode, out roVmo, out bLen) || bLen > uint64(maxLen) {
+            if roVmo != 0UL {
+                let _ = SipAbi.CapRevoke(roVmo, 1UL)
+            }
+            return false
+        }
+        let mapBytes = if bLen == 0UL {
+            4096UL
+        } else {
+            (bLen + 4095UL) & 0xFFFFFFFFFFFFF000UL
+        }
+        var mapped uint64 = 0UL
+        var ok = false
+        if SipAbi.VmoMap(0UL, roVmo, PkgScratchSmallBase, 0UL, mapBytes, SipAbi.ProtRead, out mapped) == 0L {
+            var i int32 = 0
+            while i < int32(bLen) {
+                dst[i] = SipAbi.ReadU8(PkgScratchSmallBase + uint64(i))
+                i = i + 1
+            }
+            let _ = SipAbi.VmoUnmap(0UL, roVmo, PkgScratchSmallBase, 0UL, mapBytes)
+            outReadLen = int32(bLen)
+            ok = true
+        }
+        let _ = SipAbi.CapRevoke(roVmo, 1UL)
+        return ok
+    }
+
+    /// Unlinks a child file by slice name under <paramref name="parentInode"/>.
+    /// @param parentInode Parent directory inode.
+    /// @param buf Filename byte buffer.
+    /// @param off Starting offset.
+    /// @param len Filename byte length.
+    /// @returns True on success.
+    private func FsUnlinkSlice(parentInode uint32, buf[]uint8, off int32, len int32) bool {
+        if !SipServiceProtocol.WriteRingPathSlice(SupFsClientRingBase, buf, off, len) {
+            return false
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        return SipServiceProtocol.CallSessionBlocking(
+            _fsClientEp,
+            SupFsClientRingBase,
+            SipServiceProtocol.FsOpUnlink,
+            SipServiceProtocol.FsFlagRingPath | SipServiceProtocol.FsFlagNoSync,
+            NextFsReqId(),
+            uint64(parentInode),
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(len),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) == SipServiceProtocol.RpcOk
+    }
+
+    /// Removes an empty child directory by slice name under <paramref name="parentInode"/>.
+    /// @param parentInode Parent directory inode.
+    /// @param buf Directory name byte buffer.
+    /// @param off Starting offset.
+    /// @param len Name byte length.
+    /// @returns True on success.
+    private func FsRmdirSlice(parentInode uint32, buf[]uint8, off int32, len int32) bool {
+        if !SipServiceProtocol.WriteRingPathSlice(SupFsClientRingBase, buf, off, len) {
+            return false
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        return SipServiceProtocol.CallSessionBlocking(
+            _fsClientEp,
+            SupFsClientRingBase,
+            SipServiceProtocol.FsOpRmdir,
+            SipServiceProtocol.FsFlagRingPath | SipServiceProtocol.FsFlagNoSync,
+            NextFsReqId(),
+            uint64(parentInode),
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(len),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) == SipServiceProtocol.RpcOk
+    }
+
+    /// Flushes any pending BasaltFS v2 Copy-on-Write package transaction cleanly to disk.
+    private func SyncFsVolume() void {
+        if _fsClientEp == 0UL {
+            return
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let _ = SipServiceProtocol.CallSessionBlocking(
+            _fsClientEp,
+            SupFsClientRingBase,
+            SipServiceProtocol.FsOpSyncVolume,
+            0U,
+            NextFsReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+    }
+
+    /// Releases partially created control/directory VMOs and endpoints if dynamic service launch aborts early.
+    /// @param ctrlRingVmo Control ring VMO handle, or 0.
+    /// @param ctrlRingVaddr Mapped control ring address.
+    /// @param dirRingVmo Directory ring VMO handle, or 0.
+    /// @param dirRingVaddr Mapped directory ring address.
+    /// @param supDirEp Supervisor directory endpoint, or 0.
+    /// @param childDirEp Child directory endpoint, or 0.
+    /// @param ctrlGrant Control ring VMO grant, or 0.
+    /// @param dirGrant Directory ring VMO grant, or 0.
+    private func CleanupPartialDynamicResources(
+        ctrlRingVmo uint64,
+        ctrlRingVaddr uint64,
+        dirRingVmo uint64,
+        dirRingVaddr uint64,
+        supDirEp uint64,
+        childDirEp uint64,
+        ctrlGrant uint64,
+        dirGrant uint64
+    ) void {
+        if ctrlGrant != 0UL {
+            let _ = SipAbi.CapRevoke(ctrlGrant, 1UL)
+        }
+        if dirGrant != 0UL {
+            let _ = SipAbi.CapRevoke(dirGrant, 1UL)
+        }
+        if childDirEp != 0UL {
+            let _ = SipAbi.CapRevoke(childDirEp, 0UL)
+        }
+        if supDirEp != 0UL {
+            let _ = SipAbi.CapRevoke(supDirEp, 0UL)
+        }
+        if dirRingVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, dirRingVmo, dirRingVaddr, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(dirRingVmo, 1UL)
+        }
+        if ctrlRingVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, ctrlRingVmo, ctrlRingVaddr, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(ctrlRingVmo, 1UL)
+        }
+    }
+
+    /// Returns the mapped control ring virtual base address for dynamic service <paramref name="slot"/>.
+    /// @param slot Dynamic service slot index (0..7).
+    /// @returns 4 KiB-aligned virtual base address.
+    private func DynCtrlRingVaddr(slot int32) uint64 -> DynCtrlRingBase + (uint64(slot) * 4096UL)
+
+    /// Returns the mapped filtered SUP.DIR ring virtual base address for dynamic service <paramref name="slot"/>.
+    /// @param slot Dynamic service slot index (0..7).
+    /// @returns 4 KiB-aligned virtual base address.
+    private func DynDirRingVaddr(slot int32) uint64 -> DynDirRingBase + (uint64(slot) * 4096UL)
+
+    /// Allocates the next monotonic FS.ROOT request correlation identifier.
+    /// @returns Non-zero 64-bit request ID.
+    private func NextFsReqId() uint64 {
+        let id = _fsReqId
+        _fsReqId = _fsReqId + 1UL
+        return id
+    }
+
+    /// Finds an installed package slot matching <paramref name="id"/>, or returns -1.
+    /// @param id Package ID byte buffer.
+    /// @param idLen Package ID byte length.
+    /// @returns Slot index (0..15), or -1 if not found.
+    private func FindInstalledPackageSlot(id[]uint8, idLen int32) int32 {
+        var p int32 = 0
+        while p < MaxPackages {
+            if _pkgActive[p] != 0U && _pkgIdLens[p] == idLen {
+                var ok = true
+                var i int32 = 0
+                while i < idLen {
+                    if _pkgIds[(p * 48) + i] != id[i] {
+                        ok = false
+                        break
+                    }
+                    i = i + 1
+                }
+                if ok {
+                    return p
+                }
+            }
+            p = p + 1
+        }
+        return -1
+    }
+
+    /// Finds an installed package declaring <paramref name="serviceTag"/>, or returns -1.
+    /// @param serviceTag 8-byte ASCII service tag.
+    /// @returns Slot index (0..15), or -1 if absent.
+    private func FindPackageByServiceTag(serviceTag uint64) int32 {
+        var p int32 = 0
+        while p < MaxPackages {
+            if _pkgActive[p] != 0U && _pkgKinds[p] == BpkgProtocol.KindService && _pkgSvcTags[p] == serviceTag {
+                return p
+            }
+            p = p + 1
+        }
+        return -1
+    }
+
+    /// Returns the first unused installed package slot index, or -1 if full.
+    /// @returns Free slot index (0..15), or -1.
+    private func FindFreePackageSlot() int32 {
+        var p int32 = 0
+        while p < MaxPackages {
+            if _pkgActive[p] == 0U {
+                return p
+            }
+            p = p + 1
+        }
+        return -1
+    }
+
+    /// Finds an active dynamic service slot matching <paramref name="pkgIdx"/>, or returns -1.
+    /// @param pkgIdx Installed package table index.
+    /// @returns Dynamic service slot index (0..7), or -1.
+    private func FindDynamicServiceByPkgIdx(pkgIdx int32) int32 {
+        var s int32 = 0
+        while s < MaxDynServices {
+            if _svcActive[s] != 0U && _svcPkgIdx[s] == pkgIdx {
+                return s
+            }
+            s = s + 1
+        }
+        return -1
+    }
+
+    /// Finds an active dynamic service slot matching <paramref name="serviceTag"/>, or returns -1.
+    /// @param serviceTag 8-byte ASCII service tag.
+    /// @returns Dynamic service slot index (0..7), or -1.
+    private func FindDynamicServiceByTag(serviceTag uint64) int32 {
+        var s int32 = 0
+        while s < MaxDynServices {
+            if _svcActive[s] != 0U && _svcTag[s] == serviceTag {
+                return s
+            }
+            s = s + 1
+        }
+        return -1
+    }
+
+    /// Returns the first unused dynamic service slot index, or -1 if all 8 slots are occupied.
+    /// @returns Free slot index (0..7), or -1.
+    private func FindFreeDynamicServiceSlot() int32 {
+        var s int32 = 0
+        while s < MaxDynServices {
+            if _svcActive[s] == 0U {
+                return s
+            }
+            s = s + 1
+        }
+        return -1
+    }
+
+    /// Reads a validated path/ID string from the caller's session ring upper path slot (`+0x840..+0xFFF`).
+    /// @param ringVaddr Mapped 4 KiB session ring virtual base address.
+    /// @param name0 Byte offset inside <paramref name="ringVaddr"/>.
+    /// @param name1 Byte length to read.
+    /// @param dst Destination byte array.
+    /// @param maxLen Maximum byte capacity of <paramref name="dst"/>.
+    /// @returns Exact bytes copied, or 0 on invalid range.
+    private func ReadRingSlice(ringVaddr uint64, name0 uint64, name1 uint64, dst[]uint8, maxLen int32) int32 {
+        if name0 < SipServiceProtocol.RingPathOffset ||
+            name1 == 0UL ||
+            name1 > uint64(maxLen) ||
+            (name0 + name1) > 4096UL {
+            return 0
+        }
+        var i int32 = 0
+        while i < int32(name1) {
+            dst[i] = SipAbi.ReadU8(ringVaddr + name0 + uint64(i))
+            i = i + 1
+        }
+        return int32(name1)
+    }
+
+    /// Returns true when a mapped UTF-8 filename ends with ASCII `.grant`.
+    /// @param addr Mapped virtual address of filename bytes.
+    /// @param len Byte length of filename.
+    /// @returns True when the suffix equals `.grant`.
+    private func EndsWithGrantExt(addr uint64, len int32) bool {
+        let ext = ".grant"
+        if len <= ext.Length {
+            return false
+        }
+        var i int32 = 0
+        while i < ext.Length {
+            if SipAbi.ReadU8(addr + uint64(len - ext.Length + i)) != uint8(ext[i]) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+
+    /// Copies bytes from a flat pool into mapped virtual memory.
+    /// @param dstAddr Mapped writable virtual address.
+    /// @param pool Source byte pool array.
+    /// @param poolOff Starting offset in <paramref name="pool"/>.
+    /// @param len Byte count to write.
+    private func WriteMemFromPool(dstAddr uint64, pool[]uint8, poolOff int32, len int32) void {
+        var i int32 = 0
+        while i < len {
+            SipAbi.WriteU8(dstAddr + uint64(i), pool[poolOff + i])
+            i = i + 1
+        }
+    }
+
+    /// Copies bytes from a slice into a fixed-stride pool slot, zero-padding remainder.
+    /// @param pool Destination pool array.
+    /// @param poolOff Starting slot offset in <paramref name="pool"/>.
+    /// @param src Source byte array.
+    /// @param len Valid byte length to copy.
+    /// @param stride Total slot width in bytes.
+    private func CopyToPool(pool[]uint8, poolOff int32, src[]uint8, len int32, stride int32) void {
+        var i int32 = 0
+        while i < stride {
+            pool[poolOff + i] = if i < len {
+                src[i]
+            } else {
+                0U
+            }
+            i = i + 1
+        }
+    }
+
+    /// Copies bytes from a slice offset into a pool slot.
+    /// @param pool Destination pool array.
+    /// @param poolOff Starting slot offset.
+    /// @param src Source byte array.
+    /// @param srcOff Starting offset in <paramref name="src"/>.
+    /// @param len Byte length to copy.
+    private func CopySliceToPool(pool[]uint8, poolOff int32, src[]uint8, srcOff int32, len int32) void {
+        var i int32 = 0
+        while i < len {
+            pool[poolOff + i] = src[srcOff + i]
+            i = i + 1
+        }
+    }
+
+    /// Copies bytes from a pool slot into a destination byte array at <paramref name="dstOff"/>.
+    /// @param dst Destination byte array.
+    /// @param dstOff Starting offset in <paramref name="dst"/>.
+    /// @param pool Source byte pool array.
+    /// @param poolOff Starting offset in <paramref name="pool"/>.
+    /// @param len Byte length to copy.
+    private func CopyFromPool(dst[]uint8, dstOff int32, pool[]uint8, poolOff int32, len int32) void {
+        var i int32 = 0
+        while i < len {
+            dst[dstOff + i] = pool[poolOff + i]
+            i = i + 1
+        }
+    }
+
+    /// Appends an ASCII literal into a bounded path buffer.
+    /// @param dst Destination byte buffer.
+    /// @param len Current length updated in place.
+    /// @param maxLen Maximum byte capacity.
+    /// @param lit ASCII literal string.
+    private func AppendLiteral(dst[]uint8, ref len int32, maxLen int32, lit string) void {
+        var i int32 = 0
+        while i < lit.Length && len < maxLen {
+            dst[len] = uint8(lit[i])
+            len = len + 1
+            i = i + 1
+        }
+    }
+
+    /// Appends a byte slice into a bounded path buffer.
+    /// @param dst Destination byte buffer.
+    /// @param len Current length updated in place.
+    /// @param maxLen Maximum byte capacity.
+    /// @param src Source byte buffer.
+    /// @param off Starting offset in <paramref name="src"/>.
+    /// @param count Byte count to append.
+    private func AppendSlice(dst[]uint8, ref len int32, maxLen int32, src[]uint8, off int32, count int32) void {
+        var i int32 = 0
+        while i < count && len < maxLen {
+            dst[len] = src[off + i]
+            len = len + 1
+            i = i + 1
+        }
+    }
+
+    /// Appends bytes from a flat pool into a bounded path buffer.
+    /// @param dst Destination byte buffer.
+    /// @param len Current length updated in place.
+    /// @param maxLen Maximum byte capacity.
+    /// @param pool Source byte pool.
+    /// @param poolOff Starting offset in <paramref name="pool"/>.
+    /// @param count Byte count to append.
+    private func AppendPool(dst[]uint8, ref len int32, maxLen int32, pool[]uint8, poolOff int32, count int32) void {
+        var i int32 = 0
+        while i < count && len < maxLen {
+            dst[len] = pool[poolOff + i]
+            len = len + 1
+            i = i + 1
+        }
+    }
+
+    /// Writes a 16-bit unsigned integer in little-endian byte order into an array.
+    /// @param dst Destination byte array.
+    /// @param off Starting byte offset.
+    /// @param v 16-bit unsigned value.
+    private func WriteU16LeArr(dst[]uint8, off int32, v uint16) void {
+        dst[off + 0] = uint8(v & 0xFFU)
+        dst[off + 1] = uint8((v >> 8) & 0xFFU)
+    }
+
+    /// Reads a 16-bit unsigned integer in little-endian byte order from an array.
+    /// @param src Source byte array.
+    /// @param off Starting byte offset.
+    /// @returns Decoded 16-bit unsigned value.
+    private func ReadU16LeArr(src[]uint8, off int32) uint16 -> uint16(src[off + 0]) | (uint16(src[off + 1]) << 8)
+
+    /// Writes a 32-bit unsigned integer in little-endian byte order into an array.
+    /// @param dst Destination byte array.
+    /// @param off Starting byte offset.
+    /// @param v 32-bit unsigned value.
+    private func WriteU32LeArr(dst[]uint8, off int32, v uint32) void {
+        dst[off + 0] = uint8(v & 0xFFU)
+        dst[off + 1] = uint8((v >> 8) & 0xFFU)
+        dst[off + 2] = uint8((v >> 16) & 0xFFU)
+        dst[off + 3] = uint8((v >> 24) & 0xFFU)
+    }
+
+    /// Reads a 32-bit unsigned integer in little-endian byte order from an array.
+    /// @param src Source byte array.
+    /// @param off Starting byte offset.
+    /// @returns Decoded 32-bit unsigned value.
+    private func ReadU32LeArr(src[]uint8, off int32) uint32 -> uint32(src[off + 0]) | (uint32(src[off + 1]) << 8) |
+    (uint32(src[off + 2]) << 16) | (uint32(src[off + 3]) << 24)
+}

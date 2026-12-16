@@ -392,13 +392,16 @@ namespace Basalt.Verify
                     qmpSock,
                     [
                         "net dhcp",
-                        "net fetch https://pkg.basalt.os/v1/index.json out:/users/default/work/arm64_https.json"
+                        "net fetch https://pkg.basalt.os/v1/index.json out:/users/default/work/arm64_https.json",
+                        "pkg install https://pkg.basalt.os/pkgs/acme.kvstore-1.0.0.bpkg"
                     ]);
-                ioHarness.WaitForHttpsResponses(1, 45000);
-                Thread.Sleep(400);
+                ioHarness.WaitForHttpsResponses(2, 60000);
+                Thread.Sleep(2500);
                 SendQmpCommandLines(
                     qmpSock,
                     [
+                        "pkg info acme.kvstore",
+                        "service list",
                         "file write /users/default/work/arm64_long_persistence_check.txt text:\"arm64_nvme_ok\"",
                         "file info /users/default/work/arm64_long_persistence_check.txt",
                         "volume sync",
@@ -435,9 +438,12 @@ namespace Basalt.Verify
                     throw new InvalidOperationException($"ARM64 Base OS NVMe disk missing BasaltFS v2 superblock magic (sb0=0x{sb0:X16}, sb1=0x{sb1:X16})");
                 }
                 ReadOnlySpan<byte> diskSpan = diskBytes.AsSpan();
-                if (diskSpan.IndexOf("arm64_nvme_ok"u8) < 0 || diskSpan.IndexOf("basalt_pkg_index_v1"u8) < 0)
+                if (diskSpan.IndexOf("arm64_nvme_ok"u8) < 0 ||
+                    diskSpan.IndexOf("basalt_pkg_index_v1"u8) < 0 ||
+                    diskSpan.IndexOf("PKGGRNT1"u8) < 0 ||
+                    diskSpan.IndexOf("acme.kvstore"u8) < 0)
                 {
-                    throw new InvalidOperationException("ARM64 Base OS NVMe disk missing persisted file or HTTPS payload");
+                    throw new InvalidOperationException("ARM64 Base OS NVMe disk missing persisted file, HTTPS payload, or signed acme.kvstore package");
                 }
                 Console.WriteLine("[VERIFY] QEMU ARM64 Shippable Base OS interactive (ramfb+NVMe+e1000e HTTPS+xHCI+BasaltFS persistence) ok (images=7, delta=0)");
             }

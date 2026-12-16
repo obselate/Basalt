@@ -79,9 +79,10 @@ namespace Basalt.Kernel.Tests
                 KernelHardeningRegressionTests.Run(ResetKernelWorld);
                 TestZirconNtDynamicScaling();
                 TestArm64AcpiIortAndSmmuV3();
+                BpkgCryptoAndManifestTests.RunAll();
 
                 sw.Stop();
-                Console.WriteLine($"[HOST-TEST] All 22 suites passed (fuzz_ops={fuzzOps}, model_steps={AbiModelOracleTests.ModelCheckerSteps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, iommu_syncs={KernelPlatform.IommuContextSyncCount}, elapsed={sw.ElapsedMilliseconds}ms)");
+                Console.WriteLine($"[HOST-TEST] All 23 suites passed (fuzz_ops={fuzzOps}, model_steps={AbiModelOracleTests.ModelCheckerSteps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, iommu_syncs={KernelPlatform.IommuContextSyncCount}, elapsed={sw.ElapsedMilliseconds}ms)");
                 return 0;
             }
             catch (Exception ex)

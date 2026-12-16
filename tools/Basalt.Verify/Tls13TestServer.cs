@@ -408,9 +408,34 @@ namespace Basalt.Verify
         /// <param name="outStream">Destination stream for encrypted TLS application-data records.</param>
         private void EmitHttpResponse(string reqText, MemoryStream outStream)
         {
-            bool useChunked = reqText.Contains("GET /v1/chunked.json ", StringComparison.Ordinal);
             byte[] fullResp;
-            if (useChunked)
+            string reqPath = ParseHttpRequestPath(reqText);
+            if (reqPath.StartsWith("/pkgs/", StringComparison.Ordinal) &&
+                reqPath.EndsWith(".bpkg", StringComparison.Ordinal))
+            {
+                string leaf = reqPath.Substring("/pkgs/".Length);
+                if (IsSafeBundleLeafName(leaf))
+                {
+                    string bundlePath = Path.Combine(Directory.GetCurrentDirectory(), "artifacts", "pkgs", "bundles", leaf);
+                    if (File.Exists(bundlePath))
+                    {
+                        byte[] body = File.ReadAllBytes(bundlePath);
+                        byte[] hdr = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
+                        fullResp = new byte[hdr.Length + body.Length];
+                        hdr.CopyTo(fullResp, 0);
+                        body.CopyTo(fullResp, hdr.Length);
+                    }
+                    else
+                    {
+                        fullResp = Encoding.ASCII.GetBytes("HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found");
+                    }
+                }
+                else
+                {
+                    fullResp = Encoding.ASCII.GetBytes("HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request");
+                }
+            }
+            else if (reqPath == "/v1/chunked.json")
             {
                 using var ms = new MemoryStream();
                 byte[] hdr = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
@@ -444,6 +469,39 @@ namespace Basalt.Verify
                 off += slice;
             }
             WriteEncryptedRecord(outStream, _sAppKey, _sAppIv, ref _writeSeq, 21, [1, 0], tamperCiphertext: false);
+        }
+
+        /// <summary>Extracts the HTTP request path from an ASCII HTTP/1.1 GET request line.</summary>
+        /// <param name="reqText">Raw ASCII HTTP request text.</param>
+        /// <returns>Request target path, or empty string when malformed.</returns>
+        private static string ParseHttpRequestPath(string reqText)
+        {
+            if (!reqText.StartsWith("GET ", StringComparison.Ordinal))
+            {
+                return string.Empty;
+            }
+            int sp = reqText.IndexOf(' ', 4);
+            return sp > 4 ? reqText.Substring(4, sp - 4) : string.Empty;
+        }
+
+        /// <summary>Validates that a requested `.bpkg` filename contains only safe lowercase ASCII characters with no directory separators.</summary>
+        /// <param name="leaf">Candidate `.bpkg` filename.</param>
+        /// <returns>True when safe to resolve under `artifacts/pkgs/bundles/`.</returns>
+        private static bool IsSafeBundleLeafName(string leaf)
+        {
+            if (leaf.Length < 6 || leaf.Length > 64 || leaf.Contains("..", StringComparison.Ordinal))
+            {
+                return false;
+            }
+            foreach (char c in leaf)
+            {
+                bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-';
+                if (!ok)
+                {
+                    return false;
+                }
+            }
+            return true;
         }
 
         /// <summary>Builds a TLS 1.3 ServerHello handshake message with supported_versions (0x0304) and X25519 key_share.</summary>

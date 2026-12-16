@@ -834,6 +834,9 @@ public shared class ServiceBus {
             if DrainDirectoryEndpoint(supShellDirEp, ShellDirRingBase) {
                 didWork = true
             }
+            if PackageServiceHost.DrainDynamicServiceDirectoryEndpoints() {
+                didWork = true
+            }
 
             var thIdx uint64 = 0UL
             if SipAbi.WaitSetWait(0UL, shellThread, 1UL, SipAbi.WaitAny, 0UL, out thIdx) == 0L {
@@ -847,10 +850,12 @@ public shared class ServiceBus {
                 SipAbi.WriteU64(WaitSetBase + 0x10UL, GraphicsServiceHost.CompDirSupEp)
                 SipAbi.WriteU64(WaitSetBase + 0x18UL, supShellDirEp)
                 SipAbi.WriteU64(WaitSetBase + 0x20UL, shellThread)
+                let wCount = PackageServiceHost.AppendWaitHandles(WaitSetBase, 5UL)
                 SipAbi.MemoryFence()
                 var waitIdx uint64 = 0UL
-                let wSt = SipAbi.WaitSetWait(_waitSetVmo, 0UL, 5UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+                let wSt = SipAbi.WaitSetWait(_waitSetVmo, 0UL, wCount, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
                 if wSt == -10L {
+                    PackageServiceHost.ReapClosedEndpoints()
                     let _ = DrainFaultsAndRespawn()
                     if SipAbi.WaitSetWait(0UL, shellThread, 1UL, SipAbi.WaitAny, 0UL, out thIdx) == 0L {
                         shellDone = true
@@ -1598,6 +1603,9 @@ public shared class ServiceBus {
             if _supShellDirEp != 0UL && DrainDirectoryEndpoint(_supShellDirEp, ShellDirRingBase) {
                 didWork = true
             }
+            if PackageServiceHost.DrainDynamicServiceDirectoryEndpoints() {
+                didWork = true
+            }
 
             SipAbi.MemoryFence()
             let shellStatus = SipAbi.ReadU64(ShellResultBase + 0x00UL)
@@ -1633,10 +1641,13 @@ public shared class ServiceBus {
                 wCount = wCount + 1UL
                 SipAbi.WriteU64(WaitSetBase + (wCount * 8UL), _shellThread)
                 wCount = wCount + 1UL
+                wCount = PackageServiceHost.AppendWaitHandles(WaitSetBase, wCount)
                 SipAbi.MemoryFence()
                 var waitIdx uint64 = 0UL
                 let wSt = SipAbi.WaitSetWait(_waitSetVmo, 0UL, wCount, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
-                if wSt != 0L && wSt != -10L {
+                if wSt == -10L {
+                    PackageServiceHost.ReapClosedEndpoints()
+                } else if wSt != 0L {
                     ShutdownAllServices()
                     return false
                 }
@@ -1666,6 +1677,9 @@ public shared class ServiceBus {
             if _supShellDirEp != 0UL && DrainDirectoryEndpoint(_supShellDirEp, ShellDirRingBase) {
                 didWork = true
             }
+            if PackageServiceHost.DrainDynamicServiceDirectoryEndpoints() {
+                didWork = true
+            }
             if !didWork {
                 var wCount uint64 = 0UL
                 if _faultEp != 0UL {
@@ -1688,9 +1702,13 @@ public shared class ServiceBus {
                     SipAbi.WriteU64(WaitSetBase + (wCount * 8UL), _sysServiceEp)
                     wCount = wCount + 1UL
                 }
+                wCount = PackageServiceHost.AppendWaitHandles(WaitSetBase, wCount)
                 SipAbi.MemoryFence()
                 var waitIdx uint64 = 0UL
-                let _ = SipAbi.WaitSetWait(_waitSetVmo, 0UL, wCount, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+                let wSt = SipAbi.WaitSetWait(_waitSetVmo, 0UL, wCount, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+                if wSt == -10L {
+                    PackageServiceHost.ReapClosedEndpoints()
+                }
             }
         }
     }
@@ -1733,6 +1751,7 @@ public shared class ServiceBus {
             _shellResVmo = 0UL
         }
 
+        PackageServiceHost.ShutdownAll()
         IoServiceHost.ShutdownIoStack()
         GraphicsServiceHost.ShutdownGraphicsStack()
 
@@ -2037,6 +2056,7 @@ public shared class ServiceBus {
                 FsCtrlRingBase + 0x20UL
             ) == 1UL {
                 _fsHealthy = 1U
+                PackageServiceHost.OnFsServiceReady(_fsImgVmo, _fsCtrlEp, FsCtrlRingBase, _faultEp, _seed)
                 return true
             }
             if SipAbi.ReadU64(FsCtrlRingBase + 0x20UL) > 1UL {
@@ -2105,9 +2125,46 @@ public shared class ServiceBus {
                 let _ = IoServiceHost.RespawnNetDriver()
             } else if faultingTag == AhciServiceHost.AhciLaunchTag && AhciServiceHost.AhciDiskReady != 0U {
                 let _ = AhciServiceHost.RespawnAhciDriver()
+            } else {
+                let _ = PackageServiceHost.TryHandleServiceFault(faultingTag)
             }
         }
         return processed
+    }
+
+    /// Checks whether an unread FaultRecord matching <paramref name="targetTag"/> is queued in FaultRingBase and consumes it if at the head.
+    /// @param targetTag 64-bit launch correlation tag of the child task being monitored.
+    /// @returns True when a pending fault record matches <paramref name="targetTag"/>.
+    public func HasPendingFaultForTag(targetTag uint64) bool {
+        if targetTag == 0UL {
+            return false
+        }
+        let readSeq = SipAbi.ReadU32(FaultRingBase + 0x04UL)
+        let writeSeq = SipAbi.ReadU32(FaultRingBase + 0x00UL)
+        if readSeq == writeSeq {
+            return false
+        }
+        SipAbi.MemoryFence()
+        let rawMask = SipAbi.ReadU32(FaultRingBase + 0x08UL)
+        let capMask = if rawMask != 0U {
+            uint64(rawMask)
+        } else {
+            15UL
+        }
+        var seq = readSeq
+        while seq != writeSeq {
+            let faultSlot = FaultRingBase + 0x40UL + ((uint64(seq) & capMask) * 48UL)
+            let faultingTag = SipAbi.ReadU64(faultSlot + 0x00UL)
+            if faultingTag == targetTag {
+                if seq == readSeq {
+                    SipAbi.MemoryFence()
+                    SipAbi.WriteU32(FaultRingBase + 0x04UL, readSeq + 1U)
+                }
+                return true
+            }
+            seq = seq + 1U
+        }
+        return false
     }
 
     /// Drains all pending SUP.DIR requests from one client directory endpoint and brokers connections or lists services.
@@ -2158,6 +2215,52 @@ public shared class ServiceBus {
                 if arg0 != 2UL && arg0 != 3UL {
                     let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, dirRingVaddr, st, reqId, r0, r1, r2, r3)
                 }
+            } else if opCode == BpkgProtocol.DirOpPkgInstall {
+                var r0 uint64 = 0UL
+                var r1 uint64 = 0UL
+                var r2 uint64 = 0UL
+                var r3 uint64 = 0UL
+                let st = PackageServiceHost.HandlePkgInstall(dirEp, flags, arg0, out r0, out r1, out r2, out r3)
+                let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, dirRingVaddr, st, reqId, r0, r1, r2, r3)
+            } else if opCode == BpkgProtocol.DirOpPkgRemove {
+                let st = PackageServiceHost.HandlePkgRemove(dirRingVaddr, name0, name1, flags)
+                let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, dirRingVaddr, st, reqId, 0UL, 0UL, 0UL, 0UL)
+            } else if opCode == BpkgProtocol.DirOpPkgList {
+                var count uint64 = 0UL
+                let st = PackageServiceHost.HandlePkgList(dirEp, out count)
+                let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, dirRingVaddr, st, reqId, count, 0UL, 0UL, 0UL)
+            } else if opCode == BpkgProtocol.DirOpPkgInfo {
+                var r0 uint64 = 0UL
+                var r1 uint64 = 0UL
+                let st = PackageServiceHost.HandlePkgInfo(dirEp, dirRingVaddr, name0, name1, out r0, out r1)
+                let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, dirRingVaddr, st, reqId, r0, r1, 0UL, 0UL)
+            } else if opCode == BpkgProtocol.DirOpPkgPackLocal {
+                var outLen uint64 = 0UL
+                let st = PackageServiceHost.HandlePkgPackLocal(
+                    dirEp,
+                    dirRingVaddr,
+                    arg0,
+                    arg1,
+                    arg2,
+                    name0,
+                    name1,
+                    out outLen
+                )
+                let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, dirRingVaddr, st, reqId, outLen, 0UL, 0UL, 0UL)
+            } else if opCode == BpkgProtocol.DirOpPkgResolveHandler {
+                var r0 uint64 = 0UL
+                var r1 uint64 = 0UL
+                var r2 uint64 = 0UL
+                var r3 uint64 = 0UL
+                let st = PackageServiceHost.HandlePkgResolveHandler(
+                    dirRingVaddr,
+                    uint32(arg0),
+                    out r0,
+                    out r1,
+                    out r2,
+                    out r3
+                )
+                let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, dirRingVaddr, st, reqId, r0, r1, r2, r3)
             } else {
                 let _ = SipServiceProtocol.PushResponseAndSignal(
                     dirEp,
@@ -2194,6 +2297,15 @@ public shared class ServiceBus {
             return SipServiceProtocol.RpcErrInvalid
         }
 
+        return ForwardBrokeredClient(targetServiceTag, serverEp, serverRingGrant)
+    }
+
+    /// Forwards an already-received client session endpoint and ring VMO grant to a static or dynamically loaded service.
+    /// @param targetServiceTag 8-byte ASCII service tag.
+    /// @param serverEp Server-side client channel endpoint handle.
+    /// @param serverRingGrant Server-side 4 KiB client session ring VMO grant.
+    /// @returns RpcOk when accepted, or an explicit negative RPC error code.
+    public func ForwardBrokeredClient(targetServiceTag uint64, serverEp uint64, serverRingGrant uint64) int32 {
         if targetServiceTag == SipServiceProtocol.ServiceTagBlockNvme {
             if _nvmeHealthy == 0U || _nvmeCtrlEp == 0UL {
                 let _ = SipAbi.CapRevoke(serverEp, 0UL)
@@ -2296,9 +2408,7 @@ public shared class ServiceBus {
             return AhciServiceHost.AcceptAhciClient(serverEp, serverRingGrant, AllocCtrlReqId())
         }
 
-        let _ = SipAbi.CapRevoke(serverEp, 0UL)
-        let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
-        return SipServiceProtocol.RpcErrNotFound
+        return PackageServiceHost.TryAcceptDynamicClient(targetServiceTag, serverEp, serverRingGrant)
     }
 
     /// Writes 32-byte registered service descriptors for BLK.NVME, FS.ROOT, GPU.VK, UI.COMP, SUP.DIR, HID.IN, and NET.IP into a caller-transferred output VMO grant.
@@ -2383,6 +2493,7 @@ public shared class ServiceBus {
             SipAbi.WriteU32(DirListScratchBase + off + 0x18UL, AhciServiceHost.AhciHealthy)
             svcCount = svcCount + 1UL
         }
+        svcCount = PackageServiceHost.AppendServiceDescriptors(DirListScratchBase, svcCount)
         SipAbi.MemoryFence()
 
         let _ = SipAbi.VmoUnmap(0UL, outVmoGrant, DirListScratchBase, 0UL, 4096UL)
@@ -2538,7 +2649,7 @@ public shared class ServiceBus {
         if serviceTag == SipServiceProtocol.ServiceTagBlockAhci {
             return AhciServiceHost.ControlAhciService(action)
         }
-        return SipServiceProtocol.RpcErrNotFound
+        return PackageServiceHost.ControlDynamicService(serviceTag, action)
     }
 
     /// Executes an authenticated Ring-0 system control command (1=live audit, 2=reboot, 3=halt) through the persistent root supervisor result VMO.

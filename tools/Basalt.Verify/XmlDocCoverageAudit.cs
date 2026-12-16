@@ -11,7 +11,7 @@ using System.Xml.Linq;
 
 namespace Basalt.Verify
 {
-    /// <summary>Audits 100% XML documentation coverage across all twenty-eight compiled Basalt assemblies via System.Reflection.Metadata.</summary>
+    /// <summary>Audits 100% XML documentation coverage across all twenty-nine compiled Basalt assemblies via System.Reflection.Metadata.</summary>
     internal static class XmlDocCoverageAudit
     {
         /// <summary>Verifies every non-compiler-generated symbol across ZeroCore, x86_64 and ARM64 Kernel, SDK, Base, Packages, Verify SIPs, Tests, ImageBuilder, and Verify assemblies.</summary>
@@ -38,6 +38,7 @@ namespace Basalt.Verify
                 AssemblyPair(repoRoot, Path.Combine("user", "Packages"), "Basalt.Sip.Compositor"),
                 AssemblyPair(repoRoot, Path.Combine("user", "Packages"), "Basalt.Sip.PicoHost"),
                 AssemblyPair(repoRoot, Path.Combine("user", "Packages"), "Basalt.Sip.Shell"),
+                AssemblyPair(repoRoot, Path.Combine("user", "Packages"), "Basalt.Pkg.KeyValueService"),
                 AssemblyPair(repoRoot, Path.Combine("user", "Verify"), "Basalt.Sip.RingBench"),
                 AssemblyPair(repoRoot, Path.Combine("user", "Verify"), "Basalt.Sip.AbiFuzzer"),
                 AssemblyPair(repoRoot, Path.Combine("user", "Verify"), "Basalt.Sip.ChaosInspector"),

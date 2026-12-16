@@ -93,6 +93,9 @@ namespace Basalt.ImageBuilder
             string netExe = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "NET.repro.EXE")
                 : Path.Combine(efiBasaltDir, "NET.EXE");
+            string kvStoreExe = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "KVSTORE.repro.EXE")
+                : Path.Combine(artifactsDir, "pkgs", "x64", "KVSTORE.EXE");
             string guestElf = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "GUESTELF.repro.ELF")
                 : Path.Combine(efiBasaltDir, "GUESTELF.ELF");
@@ -153,7 +156,7 @@ namespace Basalt.ImageBuilder
 
             if (!options.RepackCfgOnly)
             {
-                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, ahciExe, fsExe, consoleExe, shellExe, sysQualExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiClientCurrentExe, diagnosticsExe, kernChkExe, xhciExe, netExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, options.NoIncremental))
+                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, ahciExe, fsExe, consoleExe, shellExe, sysQualExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiClientCurrentExe, diagnosticsExe, kernChkExe, xhciExe, netExe, kvStoreExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, options.NoIncremental))
                 {
                     return 1;
                 }
@@ -233,6 +236,11 @@ namespace Basalt.ImageBuilder
                     {
                         return 1;
                     }
+                    string arm64KvStoreExe = Path.Combine(artifactsDir, "pkgs", "arm64", "KVSTORE.EXE");
+                    if (File.Exists(kvStoreExe) && File.Exists(arm64KvStoreExe))
+                    {
+                        BpkgBundleBuilder.BuildStandardBundles(kvStoreExe, arm64KvStoreExe, Path.Combine(artifactsDir, "pkgs", "bundles"));
+                    }
                 }
             }
             return 0;
@@ -282,6 +290,7 @@ namespace Basalt.ImageBuilder
         /// <param name="kernChkExe">Destination PE32+ path for KERNCHK.EXE.</param>
         /// <param name="xhciExe">Destination PE32+ path for XHCI.EXE.</param>
         /// <param name="netExe">Destination PE32+ path for NET.EXE.</param>
+        /// <param name="kvStoreExe">Destination PE32+ path for packaged x64 KVSTORE.EXE.</param>
         /// <param name="guestElf">Destination static ELF64 path for GUESTELF.ELF.</param>
         /// <param name="guestPe">Destination PE32+ path for GUESTPE.EXE.</param>
         /// <param name="appElf">Destination static ELF64 path for APPELF.ELF.</param>
@@ -323,6 +332,7 @@ namespace Basalt.ImageBuilder
             string kernChkExe,
             string xhciExe,
             string netExe,
+            string kvStoreExe,
             string guestElf,
             string guestPe,
             string appElf,
@@ -426,6 +436,7 @@ namespace Basalt.ImageBuilder
                 kernChkExe,
                 xhciExe,
                 netExe,
+                kvStoreExe,
                 guestElf,
                 guestPe,
                 appElf,
