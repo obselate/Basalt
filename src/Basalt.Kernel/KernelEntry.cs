@@ -31,7 +31,7 @@ namespace Basalt.Kernel
         /// <summary>Physical address of the dynamically allocated UEFI memory-map EfiLoaderData buffer.</summary>
         private static ulong _savedMapPhys;
 
-        /// <summary>Number of 4 KiB pages backing <see cref="_savedMapPhys"/>.</summary>
+        /// <summary>Number of 4 KB pages backing <see cref="_savedMapPhys"/>.</summary>
         private static ulong _savedMapPages;
 
         /// <summary>Captured UEFI memory map valid byte length preserved for SMP low-memory trampoline selection.</summary>
@@ -43,8 +43,8 @@ namespace Basalt.Kernel
         /// <summary>Dynamically sizes an EfiLoaderData buffer and retries GetMemoryMap and ExitBootServices until firmware relinquishes platform ownership.</summary>
         /// <param name="imageHandle">UEFI image handle passed to EfiMain.</param>
         /// <param name="systemTable">UEFI system table passed to EfiMain.</param>
-        /// <param name="mapPhys">Receives the 4 KiB-aligned physical address of the memory-map buffer.</param>
-        /// <param name="mapPages">Receives the count of 4 KiB pages allocated for the memory-map buffer.</param>
+        /// <param name="mapPhys">Receives the 4 KB-aligned physical address of the memory-map buffer.</param>
+        /// <param name="mapPages">Receives the count of 4 KB pages allocated for the memory-map buffer.</param>
         /// <param name="mapSize">Receives the valid byte length of the captured memory map.</param>
         /// <param name="descriptorSize">Receives the stride in bytes of each descriptor entry.</param>
         /// <returns>True once ExitBootServices succeeds.</returns>

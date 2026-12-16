@@ -3,7 +3,7 @@ using Basalt.Kernel.Uefi;
 
 namespace Basalt.Kernel.Arch.Arm64
 {
-    /// <summary>Verifies the baseline ARMv8.0-A 64-bit hardware floor (4 KiB granule, Generic Timer, GICv3) and ACPI 2.0+ RSDP.</summary>
+    /// <summary>Verifies the baseline ARMv8.0-A 64-bit hardware floor (4 KB granule, Generic Timer, GICv3) and ACPI 2.0+ RSDP.</summary>
     internal static unsafe class Arm64CpuFloor
     {
         /// <summary>Physical address of the verified ACPI 2.0+ RSDP captured from the UEFI Configuration Table.</summary>
@@ -15,7 +15,7 @@ namespace Basalt.Kernel.Arch.Arm64
         /// <summary>True when ID_AA64PFR0_EL1 reports a GICv3/v4 system register CPU interface.</summary>
         internal static bool HasGicSysRegs;
 
-        /// <summary>Verifies ARMv8.0-A 4 KiB granule support and probes physical address width and GIC system registers.</summary>
+        /// <summary>Verifies ARMv8.0-A 4 KB granule support and probes physical address width and GIC system registers.</summary>
         /// <returns>True when the processor satisfies the ARMv8.0-A 64-bit baseline floor.</returns>
         internal static bool VerifyArm64Floor()
         {
@@ -38,7 +38,7 @@ namespace Basalt.Kernel.Arch.Arm64
 
             if (!supports4K)
             {
-                SerialPl011.WriteLine("[FAIL] ARM64 processor lacks 4 KiB translation granule");
+                SerialPl011.WriteLine("[FAIL] ARM64 processor lacks 4 KB translation granule");
                 return false;
             }
             return true;

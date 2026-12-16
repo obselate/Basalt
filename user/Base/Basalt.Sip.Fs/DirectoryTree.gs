@@ -5,16 +5,16 @@ import Basalt.Sip.Heap
 
 /// Copy-on-Write 1-or-2-level 510-bucket hashed UTF-8 directory tree supporting 1..255 byte validated names, O(1) lookup, legacy 64-byte listings, and paginated UTF-8 listings.
 public class DirectoryTree {
-    /// Magic header identifying a 4 KiB packed directory leaf block ("DLF2").
+    /// Magic header identifying a 4 KB packed directory leaf block ("DLF2").
     public const LeafMagic uint32 = 0x444C4632U
 
-    /// Magic header identifying a 4 KiB 510-bucket hashed directory root block ("DIR2").
+    /// Magic header identifying a 4 KB 510-bucket hashed directory root block ("DIR2").
     public const RootMagic uint32 = 0x44495232U
 
     /// Byte size of the 16-byte leaf header ([Magic:4, EntryCount:2, UsedBytes:2, NextOverflowBlk:8]).
     private const LeafHeaderBytes uint32 = 16U
 
-    /// Number of hash bucket pointers stored inside a 4 KiB "DIR2" root block ((4096 - 16) / 8 = 510).
+    /// Number of hash bucket pointers stored inside a 4 KB "DIR2" root block ((4096 - 16) / 8 = 510).
     private const BucketCount uint64 = 510UL
 
     /// Fixed byte header size of one variable-length directory entry before UTF-8 name bytes.
@@ -44,7 +44,7 @@ public class DirectoryTree {
     }
 
     /// Searches directory tree <paramref name="dirRootBlk"/> for an exact UTF-8 match of (<paramref name="nameVaddr"/>, <paramref name="nameLen"/>).
-    /// @param dirRootBlk On-disk 4 KiB root block of the directory (0 means empty).
+    /// @param dirRootBlk On-disk 4 KB root block of the directory (0 means empty).
     /// @param nameVaddr Readable virtual base address of the validated UTF-8 filename.
     /// @param nameLen Byte length of the filename (1..255).
     /// @param outChildInode Receives the matching child inode identifier, or 0 if absent.
@@ -374,7 +374,7 @@ public class DirectoryTree {
     /// @param dirRootBlk Directory tree root block index.
     /// @param parentInode Parent directory inode identifier stored in each record.
     /// @param inodeTree Inode tree used to populate file sizes, block counts, and hashes.
-    /// @param dstVaddr Writable 4 KiB destination buffer address.
+    /// @param dstVaddr Writable 4 KB destination buffer address.
     /// @param outCount Receives the number of 64-byte records written (0..64).
     public func ListLegacy64(
         dirRootBlk uint64,
@@ -492,8 +492,8 @@ public class DirectoryTree {
     /// @returns Record byte size aligned to 8 bytes.
     private func ComputeRecLen(nameLen uint32) uint32 -> (EntryHeaderBytes + nameLen + 7U) & 0xFFFFFFF8U
 
-    /// Initializes a 4 KiB block as an empty "DLF2" directory leaf.
-    /// @param vaddr Mapped 4 KiB destination address.
+    /// Initializes a 4 KB block as an empty "DLF2" directory leaf.
+    /// @param vaddr Mapped 4 KB destination address.
     /// @param nextOverflow Next overflow leaf block index, or 0.
     private func InitEmptyLeaf(vaddr uint64, nextOverflow uint64) void {
         SipAbi.MemZero(vaddr, 4096UL)
@@ -504,7 +504,7 @@ public class DirectoryTree {
     }
 
     /// Appends one directory entry record to a "DLF2" leaf with verified remaining space.
-    /// @param leafVaddr Mapped writable 4 KiB leaf virtual base address.
+    /// @param leafVaddr Mapped writable 4 KB leaf virtual base address.
     /// @param childInode Child inode identifier.
     /// @param nameHash 64-bit FNV-1a hash of the UTF-8 filename.
     /// @param childKind Child inode kind.
@@ -848,7 +848,7 @@ public class DirectoryTree {
     /// @param headBlk Chain head disk block index.
     /// @param parentInode Parent directory inode identifier.
     /// @param inodeTree Inode tree for reading child metadata.
-    /// @param dstVaddr Writable 4 KiB destination buffer.
+    /// @param dstVaddr Writable 4 KB destination buffer.
     /// @param count Running count of records written.
     private func CollectLegacyLeafChain(
         headBlk uint64,

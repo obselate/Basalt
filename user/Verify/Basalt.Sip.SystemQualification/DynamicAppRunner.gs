@@ -4,13 +4,13 @@ import Basalt.Sip.Common
 
 /// Runs concurrent dynamically linked C++20 ELF64 and Win64 DirectX 12 apps across shared PICOHOST.EXE sandboxes, checks bare-metal vendor GPU VRAM scanout parity, and verifies cold NVMe persistence.
 public shared class DynamicAppRunner {
-    /// Virtual mapping base for the C++20 dynamic ELF64 sandbox 4 KiB launcher control VMO.
+    /// Virtual mapping base for the C++20 dynamic ELF64 sandbox 4 KB launcher control VMO.
     private const CppCtrlBase uint64 = 0x0000008008500000UL
 
-    /// Virtual mapping base for the Win64 DirectX 12 sandbox 4 KiB launcher control VMO.
+    /// Virtual mapping base for the Win64 DirectX 12 sandbox 4 KB launcher control VMO.
     private const Dx12CtrlBase uint64 = 0x0000008008510000UL
 
-    /// Virtual mapping base for the temporary client-owned 4 KiB GPU.VK query session ring.
+    /// Virtual mapping base for the temporary client-owned 4 KB GPU.VK query session ring.
     private const GpuQueryRingBase uint64 = 0x0000008008520000UL
 
     /// Virtual mapping base for verifying persisted output files read back after cold NVMe remount.
@@ -679,7 +679,7 @@ public shared class DynamicAppRunner {
         return fallbackCode | 0xFFUL
     }
 
-    /// Allocates and maps one 4 KiB launcher control VMO at <paramref name="vaddr"/>.
+    /// Allocates and maps one 4 KB launcher control VMO at <paramref name="vaddr"/>.
     /// @param vaddr Target writable Ring-3 mapping address.
     /// @param outVmo Receives the created root VMO handle.
     /// @returns True on success.

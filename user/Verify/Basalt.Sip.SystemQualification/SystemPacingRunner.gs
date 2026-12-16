@@ -3,21 +3,21 @@ package Basalt.Sip.Shell
 import Basalt.Sip.Common
 import Basalt.Sip.Heap
 
-/// Exercises scaled BasaltFS (>64 inodes, 256 KiB multi-page NVMe PRP-list DMA cold remount), 16 concurrent compositor windows, and 240 consecutive damage-tracked frames with p50, p99, and p100 microsecond pacing telemetry.
+/// Exercises scaled BasaltFS (>64 inodes, 256 KB multi-page NVMe PRP-list DMA cold remount), 16 concurrent compositor windows, and 240 consecutive damage-tracked frames with p50, p99, and p100 microsecond pacing telemetry.
 public shared class SystemPacingRunner {
-    /// Virtual mapping base for the pacing client's 4 KiB UI.COMP session ring.
+    /// Virtual mapping base for the pacing client's 4 KB UI.COMP session ring.
     private const CompRingBase uint64 = 0x0000008020000000UL
 
-    /// Virtual mapping base for the pacing client's 4 KiB GPU.VK query session ring.
+    /// Virtual mapping base for the pacing client's 4 KB GPU.VK query session ring.
     private const GpuRingBase uint64 = 0x0000008020010000UL
 
-    /// Virtual mapping base for temporary filesystem payload staging (up to 256 KiB).
+    /// Virtual mapping base for temporary filesystem payload staging (up to 256 KB).
     private const FsScratchBase uint64 = 0x0000008020100000UL
 
-    /// Virtual mapping base for 16 concurrent 120x80 compositor window swapchain surfaces (64 KiB stride each).
+    /// Virtual mapping base for 16 concurrent 120x80 compositor window swapchain surfaces (64 KB stride each).
     private const SurfaceMapBase uint64 = 0x0000008020200000UL
 
-    /// Per-window virtual mapping stride for swapchain surfaces (64 KiB).
+    /// Per-window virtual mapping stride for swapchain surfaces (64 KB).
     private const SurfaceMapStride uint64 = 0x00010000UL
 
     /// Page-aligned byte length for one 120x80 B8G8R8A8 window surface (10 pages = 40,960 bytes).
@@ -41,7 +41,7 @@ public shared class SystemPacingRunner {
     /// Number of temporary scaling files created under /scale to exceed the old 64-inode filesystem ceiling.
     private const ScaleFileCount int32 = 80
 
-    /// Exact byte length of the multi-page NVMe PRP-list streaming file (256 KiB = 64 pages).
+    /// Exact byte length of the multi-page NVMe PRP-list streaming file (256 KB = 64 pages).
     private const StreamFileBytes uint64 = 262144UL
 
     /// Inline 8-byte ASCII name for directory "scale".
@@ -112,7 +112,7 @@ public shared class SystemPacingRunner {
         return true
     }
 
-    /// Creates 80 files plus one 256 KiB multi-page PRP-list asset in BasaltFS, forces a cold NVMe remount, and verifies byte-exact digests.
+    /// Creates 80 files plus one 256 KB multi-page PRP-list asset in BasaltFS, forces a cold NVMe remount, and verifies byte-exact digests.
     /// @param ctx Active shell execution context.
     /// @param seed Deterministic 64-bit boot seed.
     /// @param outScaleDir Receives the created /scale directory inode identifier.
@@ -917,9 +917,9 @@ public shared class SystemPacingRunner {
         }
     }
 
-    /// Closes a connected Ring-3 service endpoint and unmaps/destroys its 4 KiB client session ring VMO.
+    /// Closes a connected Ring-3 service endpoint and unmaps/destroys its 4 KB client session ring VMO.
     /// @param ep Client channel endpoint handle.
-    /// @param ringVmo Client-owned 4 KiB session ring VMO handle.
+    /// @param ringVmo Client-owned 4 KB session ring VMO handle.
     /// @param ringVaddr Virtual address where <paramref name="ringVmo"/> was mapped.
     private func CloseService(ep uint64, ringVmo uint64, ringVaddr uint64) void {
         if ep != 0UL {

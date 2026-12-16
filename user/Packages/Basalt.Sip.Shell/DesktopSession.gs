@@ -4,13 +4,13 @@ import Basalt.Sip.Common
 
 /// Orchestrates the live full-resolution HiDPI Basalt desktop (TopBar, focused Console window, and tabbed System/Files Inspector) over UI.COMP and HID.IN.
 public shared class DesktopSession {
-    /// Virtual mapping base for the read-only 8 KiB BasaltBootInfo handoff VMO.
+    /// Virtual mapping base for the read-only 8 KB BasaltBootInfo handoff VMO.
     private const BootInfoMapBase uint64 = 0x0000008010000000UL
 
-    /// Virtual mapping base for the 4 KiB UI.COMP client session ring.
+    /// Virtual mapping base for the 4 KB UI.COMP client session ring.
     private const CompRingBase uint64 = 0x0000008010010000UL
 
-    /// Virtual mapping base for the 4 KiB HID.IN client session ring.
+    /// Virtual mapping base for the 4 KB HID.IN client session ring.
     private const HidRingBase uint64 = 0x0000008010020000UL
 
     /// Virtual mapping base for the chromeless TopBar swapchain VMO.

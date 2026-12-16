@@ -3,7 +3,7 @@ package Basalt.Sip.Fs
 import Basalt.Sip.Common
 import Basalt.Sip.Heap
 
-/// Crash-consistent BasaltFS v2 volume manager with A/B Copy-on-Write superblocks, 128 MiB allocation groups up to 16 TiB, 3-level CoW inode radix trees, inline+tree extents, 255-byte UTF-8 directories, scoped directory containment, bounded VMO page cache, and multi-GiB chunked streaming I/O.
+/// Crash-consistent BasaltFS v2 volume manager with A/B Copy-on-Write superblocks, 128 MB allocation groups up to 16 TB, 3-level CoW inode radix trees, inline+tree extents, 255-byte UTF-8 directories, scoped directory containment, bounded VMO page cache, and multi-GB chunked streaming I/O.
 public class BasaltFsVolume {
     /// Magic signature identifying a formatted BasaltFS v2 superblock.
     public const SuperblockMagic uint64 = SipServiceProtocol.BasaltFsSuperblockMagic
@@ -26,34 +26,34 @@ public class BasaltFsVolume {
     /// Pinned protected "/volumes" directory inode identifier.
     public const InodeVolumes uint32 = 6U
 
-    /// Virtual base address for the client-owned 4 KiB block-service session ring.
+    /// Virtual base address for the client-owned 4 KB block-service session ring.
     private const BlkRingBase uint64 = 0x0000008003030000UL
 
-    /// Virtual base address for the 4 KiB internal UTF-8 path and name scratch VMO.
+    /// Virtual base address for the 4 KB internal UTF-8 path and name scratch VMO.
     private const PathScratchBase uint64 = 0x0000008003040000UL
 
-    /// Virtual base address for the 2 MiB DMA staging and metadata cache VMO (512 pages).
+    /// Virtual base address for the 2 MB DMA staging and metadata cache VMO (512 pages).
     private const DmaStagingBase uint64 = 0x0000008003400000UL
 
-    /// Total byte length of the DMA staging and metadata cache VMO (2 MiB = 512 pages).
+    /// Total byte length of the DMA staging and metadata cache VMO (2 MB = 512 pages).
     private const DmaStagingBytes uint64 = 2097152UL
 
-    /// Starting 4 KiB page index inside <see cref="DmaStagingBase"/> reserved for bulk file data DMA transfers (pages 2..129).
+    /// Starting 4 KB page index inside <see cref="DmaStagingBase"/> reserved for bulk file data DMA transfers (pages 2..129).
     private const DataTransferStagingPage uint64 = 2UL
 
-    /// Byte offset inside <see cref="DmaStagingBase"/> reserved for bulk file data DMA transfers (+8 KiB).
+    /// Byte offset inside <see cref="DmaStagingBase"/> reserved for bulk file data DMA transfers (+8 KB).
     private const DataTransferByteOffset uint64 = 0x2000UL
 
-    /// Maximum 4 KiB blocks transferred in a single NVMe/AHCI/USB block RPC chunk (128 blocks = 512 KiB).
+    /// Maximum 4 KB blocks transferred in a single NVMe/AHCI/USB block RPC chunk (128 blocks = 512 KB).
     private const MaxTransferChunkBlocks4K uint32 = 128U
 
-    /// Virtual scratch window for mapping caller file/list/stream VMOs (64 MiB window).
+    /// Virtual scratch window for mapping caller file/list/stream VMOs (64 MB window).
     private const ClientScratchBase uint64 = 0x0000008004000000UL
 
-    /// Maximum single-VMO whole-file byte size supported by FsOpWriteFile and FsOpReadFileRoVmo (64 MiB).
+    /// Maximum single-VMO whole-file byte size supported by FsOpWriteFile and FsOpReadFileRoVmo (64 MB).
     private const MaxWholeFileBytes uint64 = 67108864UL
 
-    /// Maximum single streaming read or write chunk VMO byte size (4 MiB).
+    /// Maximum single streaming read or write chunk VMO byte size (4 MB).
     private const MaxStreamChunkBytes uint64 = 4194304UL
 
     /// Maximum simultaneously cached root file VMOs retained by FS.EXE to stay well below the task handle ceiling.
@@ -68,7 +68,7 @@ public class BasaltFsVolume {
     /// Supervisor directory channel endpoint handle for connecting to BLK.*.
     private let _dirEp uint64
 
-    /// Mapped virtual base address of the 4 KiB Supervisor directory session ring.
+    /// Mapped virtual base address of the 4 KB Supervisor directory session ring.
     private let _dirRingVaddr uint64
 
     /// Running client RPC correlation counter.
@@ -80,16 +80,16 @@ public class BasaltFsVolume {
     /// Client-owned root VMO backing the block service session ring.
     private var _blkRingVmo uint64
 
-    /// Root 2 MiB DMA staging and metadata cache VMO handle.
+    /// Root 2 MB DMA staging and metadata cache VMO handle.
     private var _dmaVmo uint64
 
-    /// Internal 4 KiB UTF-8 path staging scratch VMO handle.
+    /// Internal 4 KB UTF-8 path staging scratch VMO handle.
     private var _pathScratchVmo uint64
 
     /// Registered buffer slot index on the block service for <see cref="_dmaVmo"/>.
     private var _dmaBufSlot uint64
 
-    /// Total 4 KiB blocks reported by the connected block backend.
+    /// Total 4 KB blocks reported by the connected block backend.
     private var _backendBlocks4K uint64
 
     /// Committed A/B superblock generation counter.
@@ -104,7 +104,7 @@ public class BasaltFsVolume {
     /// Zero-copy DMA-resident Copy-on-Write metadata block cache.
     private let _metaCache MetadataBlockCache
 
-    /// Demand-paged 128 MiB Copy-on-Write allocation group block allocator.
+    /// Demand-paged 128 MB Copy-on-Write allocation group block allocator.
     private let _alloc AllocationGroupAllocator
 
     /// Uniform 3-level Copy-on-Write inode radix tree.
@@ -240,9 +240,9 @@ public class BasaltFsVolume {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Returns total 4 KiB blocks, allocated 4 KiB blocks, live inode count, and committed superblock generation.
-    /// @param outTotalBlocks Receives total 4 KiB blocks.
-    /// @param outUsedBlocks Receives allocated 4 KiB blocks.
+    /// Returns total 4 KB blocks, allocated 4 KB blocks, live inode count, and committed superblock generation.
+    /// @param outTotalBlocks Receives total 4 KB blocks.
+    /// @param outUsedBlocks Receives allocated 4 KB blocks.
     /// @param outLiveInodes Receives live directory and regular-file inode count.
     /// @param outGeneration Receives current committed superblock generation.
     public func StatVolume(
@@ -267,8 +267,8 @@ public class BasaltFsVolume {
 
     /// Returns active block backend tag, total blocks, used blocks, and 8-byte ASCII serial identifier.
     /// @param outBackendTag Receives BLK.NVME, BLK.AHCI, or BLK.USB.
-    /// @param outTotalBlocks Receives total 4 KiB volume blocks.
-    /// @param outUsedBlocks Receives allocated 4 KiB volume blocks.
+    /// @param outTotalBlocks Receives total 4 KB volume blocks.
+    /// @param outUsedBlocks Receives allocated 4 KB volume blocks.
     /// @param outSerial Receives the 8-byte ASCII serial word.
     public func QueryBackend(
         out outBackendTag uint64,
@@ -303,7 +303,7 @@ public class BasaltFsVolume {
     /// @param scopedRoot Caller's allowed subtree root directory inode.
     /// @param baseDirInode Starting directory inode for relative paths.
     /// @param flags Request flags (FsFlagRingPath when reading path from client ring).
-    /// @param ringVaddr Mapped 4 KiB client session ring virtual base address.
+    /// @param ringVaddr Mapped 4 KB client session ring virtual base address.
     /// @param name0 Inline chunk 0 or ring byte offset.
     /// @param name1 Inline chunk 1 or ring byte length.
     /// @param outInode Receives resolved target inode (0 if leaf does not yet exist).
@@ -491,7 +491,7 @@ public class BasaltFsVolume {
     /// Creates a new subdirectory under <paramref name="parentInodeId"/> and commits via Copy-on-Write.
     /// @param parentInodeId Parent directory inode identifier.
     /// @param flags Request flags (FsFlagRingPath, FsFlagNoSync).
-    /// @param ringVaddr Mapped 4 KiB client session ring virtual base address.
+    /// @param ringVaddr Mapped 4 KB client session ring virtual base address.
     /// @param name0 Inline chunk 0 or ring byte offset.
     /// @param name1 Inline chunk 1 or ring byte length.
     /// @param outInodeId Receives the newly allocated directory inode identifier.
@@ -526,11 +526,11 @@ public class BasaltFsVolume {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Creates or atomically replaces a regular file (0..64 MiB) from a caller-transferred VMO grant via Copy-on-Write.
+    /// Creates or atomically replaces a regular file (0..64 MB) from a caller-transferred VMO grant via Copy-on-Write.
     /// @param parentInodeId Parent directory inode identifier.
-    /// @param byteLen Exact file payload byte length (0..64 MiB).
+    /// @param byteLen Exact file payload byte length (0..64 MB).
     /// @param flags Request flags (FsFlagRingPath, FsFlagNoSync, FsFlagCreateExclusive).
-    /// @param ringVaddr Mapped 4 KiB client session ring virtual base address.
+    /// @param ringVaddr Mapped 4 KB client session ring virtual base address.
     /// @param name0 Inline chunk 0 or ring byte offset.
     /// @param name1 Inline chunk 1 or ring byte length.
     /// @param srcVmoGrant Caller-transferred VMO grant carrying file payload bytes.
@@ -701,11 +701,11 @@ public class BasaltFsVolume {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Opens a chunked write stream for a multi-GiB file under <paramref name="parentInodeId"/>.
+    /// Opens a chunked write stream for a multi-GB file under <paramref name="parentInodeId"/>.
     /// @param clientSlot Owning client session slot index.
     /// @param parentInodeId Parent directory inode identifier.
     /// @param flags Request flags (FsFlagRingPath, FsFlagCreateExclusive, FsFlagNoSync).
-    /// @param ringVaddr Mapped 4 KiB client session ring virtual base address.
+    /// @param ringVaddr Mapped 4 KB client session ring virtual base address.
     /// @param name0 Inline chunk 0 or ring byte offset.
     /// @param name1 Inline chunk 1 or ring byte length.
     /// @param outStreamId Receives the one-based stream handle (1..8).
@@ -744,10 +744,10 @@ public class BasaltFsVolume {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Appends up to 4 MiB of chunk data from <paramref name="chunkVmoGrant"/> onto open write stream <paramref name="streamId"/>.
+    /// Appends up to 4 MB of chunk data from <paramref name="chunkVmoGrant"/> onto open write stream <paramref name="streamId"/>.
     /// @param clientSlot Caller client session slot index.
     /// @param streamId One-based stream identifier returned by OpenWriteStream.
-    /// @param chunkBytes Exact valid byte length inside <paramref name="chunkVmoGrant"/> (1..4 MiB).
+    /// @param chunkBytes Exact valid byte length inside <paramref name="chunkVmoGrant"/> (1..4 MB).
     /// @param chunkVmoGrant Caller-transferred readable chunk VMO grant.
     /// @param outCumulativeBytes Receives total bytes written to the stream so far.
     /// @returns RpcOk on success, or negative RPC status.
@@ -948,11 +948,11 @@ public class BasaltFsVolume {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Reads up to 4 MiB starting at arbitrary byte offset <paramref name="byteOffset"/> from regular file <paramref name="fileInodeId"/> into a caller writable VMO grant.
+    /// Reads up to 4 MB starting at arbitrary byte offset <paramref name="byteOffset"/> from regular file <paramref name="fileInodeId"/> into a caller writable VMO grant.
     /// @param scopedRoot Caller's allowed subtree root directory inode.
     /// @param fileInodeId Target regular file inode identifier.
     /// @param byteOffset Starting byte offset inside the file.
-    /// @param byteCount Desired byte length to read (1..4 MiB).
+    /// @param byteCount Desired byte length to read (1..4 MB).
     /// @param outVmoGrant Caller-transferred writable output VMO grant.
     /// @param outBytesRead Receives actual bytes copied into <paramref name="outVmoGrant"/>.
     /// @param outTotalBytes Receives exact total file byte length.
@@ -1059,7 +1059,7 @@ public class BasaltFsVolume {
     /// Deletes a regular file under <paramref name="parentInodeId"/>, defers its extents and extent tree, invalidates its cache VMO, and commits via Copy-on-Write.
     /// @param parentInodeId Parent directory inode identifier.
     /// @param flags Request flags (FsFlagRingPath, FsFlagNoSync).
-    /// @param ringVaddr Mapped 4 KiB client session ring virtual base address.
+    /// @param ringVaddr Mapped 4 KB client session ring virtual base address.
     /// @param name0 Inline chunk 0 or ring byte offset.
     /// @param name1 Inline chunk 1 or ring byte length.
     /// @param outInodeId Receives the unlinked file inode identifier.
@@ -1156,7 +1156,7 @@ public class BasaltFsVolume {
     /// Removes an empty non-protected subdirectory under <paramref name="parentInodeId"/> in O(1) using ChildCount and commits via Copy-on-Write.
     /// @param parentInodeId Parent directory inode identifier.
     /// @param flags Request flags (FsFlagRingPath, FsFlagNoSync).
-    /// @param ringVaddr Mapped 4 KiB client session ring virtual base address.
+    /// @param ringVaddr Mapped 4 KB client session ring virtual base address.
     /// @param name0 Inline chunk 0 or ring byte offset.
     /// @param name1 Inline chunk 1 or ring byte length.
     /// @param outInodeId Receives the removed directory inode identifier.
@@ -1261,7 +1261,7 @@ public class BasaltFsVolume {
     /// @param targetInodeId Existing file or directory inode identifier.
     /// @param dstParentId Destination parent directory inode identifier.
     /// @param flags Request flags (FsFlagRingPath, FsFlagNoSync, FsFlagReplaceExisting).
-    /// @param ringVaddr Mapped 4 KiB client session ring virtual base address.
+    /// @param ringVaddr Mapped 4 KB client session ring virtual base address.
     /// @param name0 Inline chunk 0 or ring byte offset.
     /// @param name1 Inline chunk 1 or ring byte length.
     /// @param outGeneration Receives committed superblock generation.
@@ -1417,18 +1417,18 @@ public class BasaltFsVolume {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Opens a file (<= 64 MiB) by inode or (parent, name) and derives a zero-copy attenuated read-only VMO capability from the associative FIFO page cache.
+    /// Opens a file (<= 64 MB) by inode or (parent, name) and derives a zero-copy attenuated read-only VMO capability from the associative FIFO page cache.
     /// @param scopedRoot Caller's allowed subtree root directory inode.
     /// @param parentOrInode Parent directory inode when a name is supplied, or direct file inode when name0 == 0 and FsFlagRingPath is clear.
     /// @param flags Request flags (FsFlagRingPath for 1..255 byte UTF-8 leaf lookup).
-    /// @param ringVaddr Mapped 4 KiB client session ring virtual base address.
+    /// @param ringVaddr Mapped 4 KB client session ring virtual base address.
     /// @param name0 Inline chunk 0 or ring byte offset (0 for direct inode open).
     /// @param name1 Inline chunk 1 or ring byte length.
     /// @param outRoGrant Receives the attenuated read-only VMO handle.
     /// @param outInodeId Receives the opened file inode identifier.
     /// @param outByteLen Receives exact file byte length.
     /// @param outHash Receives verified 64-bit FNV-1a digest.
-    /// @returns RpcOk on success, RpcErrTooLarge if file > 64 MiB, or negative RPC status.
+    /// @returns RpcOk on success, RpcErrTooLarge if file > 64 MB, or negative RPC status.
     public func OpenFileReadOnlyVmo(
         scopedRoot uint32,
         parentOrInode uint32,
@@ -1567,10 +1567,10 @@ public class BasaltFsVolume {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Writes up to 64 legacy 64-byte directory entry records for <paramref name="dirInodeId"/> into a caller-transferred 4 KiB output VMO.
+    /// Writes up to 64 legacy 64-byte directory entry records for <paramref name="dirInodeId"/> into a caller-transferred 4 KB output VMO.
     /// @param scopedRoot Caller's allowed subtree root directory inode.
     /// @param dirInodeId Target directory inode identifier.
-    /// @param outVmoGrant Caller-transferred writable 4 KiB output VMO grant.
+    /// @param outVmoGrant Caller-transferred writable 4 KB output VMO grant.
     /// @param outCount Receives number of 64-byte records written.
     /// @returns RpcOk on success, or negative RPC status.
     public func ListDirectoryLegacy(
@@ -1605,7 +1605,7 @@ public class BasaltFsVolume {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Writes paginated variable-length 8-byte-aligned UTF-8 directory records for <paramref name="dirInodeId"/> into a caller-transferred output VMO (4..64 KiB).
+    /// Writes paginated variable-length 8-byte-aligned UTF-8 directory records for <paramref name="dirInodeId"/> into a caller-transferred output VMO (4..64 KB).
     /// @param scopedRoot Caller's allowed subtree root directory inode.
     /// @param dirInodeId Target directory inode identifier.
     /// @param startCursor Zero-based linear entry cursor to resume from.
@@ -1761,18 +1761,18 @@ public class BasaltFsVolume {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Reads <paramref name="blockCount"/> 4 KiB blocks from disk into <see cref="DmaStagingBase"/> page <paramref name="stagingPage"/> with automatic reconnect on block driver respawn.
-    /// @param stagingPage Starting 4 KiB page index inside the 2 MiB DMA staging VMO.
-    /// @param startBlock4K Starting 64-bit 4 KiB filesystem block index on disk.
-    /// @param blockCount Number of contiguous 4 KiB blocks to read.
+    /// Reads <paramref name="blockCount"/> 4 KB blocks from disk into <see cref="DmaStagingBase"/> page <paramref name="stagingPage"/> with automatic reconnect on block driver respawn.
+    /// @param stagingPage Starting 4 KB page index inside the 2 MB DMA staging VMO.
+    /// @param startBlock4K Starting 64-bit 4 KB filesystem block index on disk.
+    /// @param blockCount Number of contiguous 4 KB blocks to read.
     /// @returns True when the zero-copy block read succeeded.
     public func ReadBlocks4K(stagingPage uint64, startBlock4K uint64, blockCount uint32) bool ->
     ExecuteBlockIoWithRetry(SipServiceProtocol.BlkOpReadBlocks, stagingPage, startBlock4K, blockCount)
 
-    /// Writes <paramref name="blockCount"/> 4 KiB blocks from <see cref="DmaStagingBase"/> page <paramref name="stagingPage"/> to disk with automatic reconnect on block driver respawn.
-    /// @param stagingPage Starting 4 KiB page index inside the 2 MiB DMA staging VMO.
-    /// @param startBlock4K Starting 64-bit 4 KiB filesystem block index on disk.
-    /// @param blockCount Number of contiguous 4 KiB blocks to write.
+    /// Writes <paramref name="blockCount"/> 4 KB blocks from <see cref="DmaStagingBase"/> page <paramref name="stagingPage"/> to disk with automatic reconnect on block driver respawn.
+    /// @param stagingPage Starting 4 KB page index inside the 2 MB DMA staging VMO.
+    /// @param startBlock4K Starting 64-bit 4 KB filesystem block index on disk.
+    /// @param blockCount Number of contiguous 4 KB blocks to write.
     /// @returns True when the zero-copy block write succeeded.
     public func WriteBlocks4K(stagingPage uint64, startBlock4K uint64, blockCount uint32) bool ->
     ExecuteBlockIoWithRetry(SipServiceProtocol.BlkOpWriteBlocks, stagingPage, startBlock4K, blockCount)
@@ -2113,8 +2113,8 @@ public class BasaltFsVolume {
         return true
     }
 
-    /// Validates magic, generation, geometry, root pointers, and 64-bit FNV-1a checksum of a 4 KiB BasaltFS v2 superblock page.
-    /// @param sbVaddr Mapped virtual base address of the 4 KiB superblock page.
+    /// Validates magic, generation, geometry, root pointers, and 64-bit FNV-1a checksum of a 4 KB BasaltFS v2 superblock page.
+    /// @param sbVaddr Mapped virtual base address of the 4 KB superblock page.
     /// @returns True when the superblock is intact and valid.
     private func IsValidSuperblock(sbVaddr uint64) bool {
         if SipAbi.ReadU64(sbVaddr + 0x00UL) != SuperblockMagic {
@@ -2139,7 +2139,7 @@ public class BasaltFsVolume {
 
     /// Copies a full relative or absolute UTF-8 path (1..1024 bytes) from inline chunks or client ring into <see cref="PathScratchBase"/>.
     /// @param flags Request flags bitmask.
-    /// @param ringVaddr Client 4 KiB session ring virtual base address.
+    /// @param ringVaddr Client 4 KB session ring virtual base address.
     /// @param name0 Inline chunk 0 or ring byte offset.
     /// @param name1 Inline chunk 1 or ring byte length.
     /// @param outLen Receives copied byte length.
@@ -2174,7 +2174,7 @@ public class BasaltFsVolume {
 
     /// Copies and validates a single UTF-8 leaf filename (1..255 bytes) into <see cref="PathScratchBase"/>.
     /// @param flags Request flags bitmask.
-    /// @param ringVaddr Client 4 KiB session ring virtual base address.
+    /// @param ringVaddr Client 4 KB session ring virtual base address.
     /// @param name0 Inline chunk 0 or ring byte offset.
     /// @param name1 Inline chunk 1 or ring byte length.
     /// @param outLen Receives validated byte length (1..255).
@@ -2223,7 +2223,7 @@ public class BasaltFsVolume {
         return uint32(lit.Length)
     }
 
-    /// Connects to the authorized block driver via Supervisor and registers the 2 MiB DMA staging VMO.
+    /// Connects to the authorized block driver via Supervisor and registers the 2 MB DMA staging VMO.
     /// @returns True when connected, geometry queried, and DMA VMO registered.
     private func ConnectBlockService() bool {
         var attempt int32 = 0
@@ -2370,7 +2370,7 @@ public class BasaltFsVolume {
         return false
     }
 
-    /// Closes the active block backend session endpoint and unmaps its 4 KiB session ring VMO.
+    /// Closes the active block backend session endpoint and unmaps its 4 KB session ring VMO.
     private func DisconnectBlockSession() void {
         if _blkEp != 0UL {
             let _ = SipAbi.CapRevoke(_blkEp, 0UL)
@@ -2385,9 +2385,9 @@ public class BasaltFsVolume {
 
     /// Executes one zero-copy 64-bit LBA block read or write over the connected block driver with transparent crash/respawn reconnect.
     /// @param opCode BlkOpReadBlocks or BlkOpWriteBlocks.
-    /// @param stagingPage Starting 4 KiB page index inside the 2 MiB DMA staging VMO.
-    /// @param startBlock4K Starting 64-bit 4 KiB block index on disk.
-    /// @param blockCount Number of contiguous 4 KiB blocks to transfer.
+    /// @param stagingPage Starting 4 KB page index inside the 2 MB DMA staging VMO.
+    /// @param startBlock4K Starting 64-bit 4 KB block index on disk.
+    /// @param blockCount Number of contiguous 4 KB blocks to transfer.
     /// @returns True when the block operation completed cleanly.
     private func ExecuteBlockIoWithRetry(
         opCode uint32,

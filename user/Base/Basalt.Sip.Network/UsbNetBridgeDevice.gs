@@ -2,9 +2,9 @@ package Basalt.Sip.Network
 
 import Basalt.Sip.Common
 
-/// Bridges raw L2 Ethernet II frames between NET.EXE and a USB CDC-ECM or CDC-NCM adapter hosted in XHCI.EXE over the shared 128 KiB NET.USB packet ring.
+/// Bridges raw L2 Ethernet II frames between NET.EXE and a USB CDC-ECM or CDC-NCM adapter hosted in XHCI.EXE over the shared 128 KB NET.USB packet ring.
 public shared class UsbNetBridgeDevice {
-    /// Virtual mapping base for the 128 KiB shared NET.USB packet ring VMO inside NET.EXE.
+    /// Virtual mapping base for the 128 KB shared NET.USB packet ring VMO inside NET.EXE.
     private const SharedRingVirtBase uint64 = 0x0000008001080000UL
 
     /// CDC-NCM 16-bit Transfer Header signature ("NCMH" little-endian).
@@ -31,12 +31,12 @@ public shared class UsbNetBridgeDevice {
     /// Diagnostic initialization error code (0 on success).
     public var LastInitError uint64 = 0UL
 
-    /// Mapped 128 KiB shared NET.USB packet ring VMO handle.
+    /// Mapped 128 KB shared NET.USB packet ring VMO handle.
     private var _ringVmo uint64 = 0UL
 
-    /// Maps the 128 KiB NET.USB packet ring VMO and binds the notification channel endpoint connected to XHCI.EXE.
+    /// Maps the 128 KB NET.USB packet ring VMO and binds the notification channel endpoint connected to XHCI.EXE.
     /// @param bridgeEp Channel endpoint handle connected to XHCI.EXE.
-    /// @param ringVmo Derived RW grant for the 128 KiB NET.USB packet ring VMO.
+    /// @param ringVmo Derived RW grant for the 128 KB NET.USB packet ring VMO.
     /// @param mac48 48-bit Ethernet MAC address.
     /// @param vendorDeviceId Packed USB vendor/product ID.
     /// @returns True when the bridge mapped and verified cleanly.
@@ -152,7 +152,7 @@ public shared class UsbNetBridgeDevice {
         SipAbi.MemoryFence()
     }
 
-    /// Unmaps the 128 KiB NET.USB ring VMO and revokes the notification channel endpoint.
+    /// Unmaps the 128 KB NET.USB ring VMO and revokes the notification channel endpoint.
     public func Shutdown() void {
         if RxIrqHandle != 0UL {
             let _ = SipAbi.CapRevoke(RxIrqHandle, 0UL)
@@ -165,8 +165,8 @@ public shared class UsbNetBridgeDevice {
         }
     }
 
-    /// Verifies CDC-NCM NTH16/NDP16 multi-datagram framing and parsing inside a 4 KiB scratch buffer.
-    /// @param scratchAddr Mapped writable 4 KiB scratch buffer.
+    /// Verifies CDC-NCM NTH16/NDP16 multi-datagram framing and parsing inside a 4 KB scratch buffer.
+    /// @param scratchAddr Mapped writable 4 KB scratch buffer.
     /// @returns True when round-trip NTH16/NDP16 framing matches exact datagram boundaries and bytes.
     public func VerifyNcmFramingSelfTest(scratchAddr uint64) bool {
         let ntb = scratchAddr

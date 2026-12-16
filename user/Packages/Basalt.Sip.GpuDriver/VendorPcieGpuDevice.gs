@@ -7,22 +7,22 @@ public shared class VendorPcieGpuDevice {
     /// Virtual mapping base for the vendor GPU non-prefetchable MMIO control register BAR (UC+NX).
     public const MmioVirtBase uint64 = 0x0000008030000000UL
 
-    /// Virtual mapping base for the vendor GPU 64 KiB IOMMU command ring DMA VMO.
+    /// Virtual mapping base for the vendor GPU 64 KB IOMMU command ring DMA VMO.
     public const DmaVirtBase uint64 = 0x0000008005000000UL
 
-    /// Virtual mapping base for the vendor GPU prefetchable linear VRAM aperture (WC+NX, up to 256 MiB).
+    /// Virtual mapping base for the vendor GPU prefetchable linear VRAM aperture (WC+NX, up to 256 MB).
     public const VramVirtBase uint64 = 0x0000008020000000UL
 
-    /// Non-identity 4 GiB IOVA base for the vendor GPU 64 KiB DMA command ring VMO.
+    /// Non-identity 4 GB IOVA base for the vendor GPU 64 KB DMA command ring VMO.
     public const QueueIova uint64 = 0x0000000100000000UL
 
-    /// Byte length of the vendor GPU command ring DMA VMO (64 KiB).
+    /// Byte length of the vendor GPU command ring DMA VMO (64 KB).
     public const DmaVmoBytes uint64 = 65536UL
 
-    /// Maximum linear VRAM BAR aperture mapped by Call 13 (256 MiB).
+    /// Maximum linear VRAM BAR aperture mapped by Call 13 (256 MB).
     private const MaxMappedVramBytes uint64 = 268435456UL
 
-    /// Offscreen VRAM byte offset used as the source surface for AMD Radeon hardware 2D GUI engine blits (2 MiB).
+    /// Offscreen VRAM byte offset used as the source surface for AMD Radeon hardware 2D GUI engine blits (2 MB).
     private const StagingVramOffset uint64 = 0x00200000UL
 
     /// Radeon MMIO register offset for CRTC_GEN_CNTL.
@@ -97,7 +97,7 @@ public shared class VendorPcieGpuDevice {
     /// Derived DeviceCap lease handle for the vendor PCIe GPU.
     private var _devCap uint64 = 0UL
 
-    /// 64 KiB DMA command ring VMO bound into the vendor GPU IOMMU domain.
+    /// 64 KB DMA command ring VMO bound into the vendor GPU IOMMU domain.
     private var _dmaVmo uint64 = 0UL
 
     /// Optional kernel-mediated MSI-X or MSI IRQ event handle.

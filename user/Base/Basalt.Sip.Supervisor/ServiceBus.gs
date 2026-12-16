@@ -13,31 +13,31 @@ public shared class ServiceBus {
     /// Relocated virtual base address for SHELL.EXE.
     private const ShellRelocatedBase uint64 = 0x0000000380000000UL
 
-    /// Virtual base address for the 4 KiB supervisor fault ring VMO.
+    /// Virtual base address for the 4 KB supervisor fault ring VMO.
     private const FaultRingBase uint64 = 0x0000008020000000UL
 
-    /// Virtual base address for the 4 KiB WaitSetWait handle-array VMO.
+    /// Virtual base address for the 4 KB WaitSetWait handle-array VMO.
     private const WaitSetBase uint64 = 0x0000008020010000UL
 
-    /// Virtual base address for the 4 KiB NVMe control session ring VMO.
+    /// Virtual base address for the 4 KB NVMe control session ring VMO.
     private const NvmeCtrlRingBase uint64 = 0x0000008020020000UL
 
-    /// Virtual base address for the 4 KiB FS control session ring VMO.
+    /// Virtual base address for the 4 KB FS control session ring VMO.
     private const FsCtrlRingBase uint64 = 0x0000008020030000UL
 
-    /// Virtual base address for the 4 KiB FS directory channel ring VMO.
+    /// Virtual base address for the 4 KB FS directory channel ring VMO.
     private const FsDirRingBase uint64 = 0x0000008020040000UL
 
-    /// Virtual base address for the 4 KiB Shell directory channel ring VMO.
+    /// Virtual base address for the 4 KB Shell directory channel ring VMO.
     private const ShellDirRingBase uint64 = 0x0000008020050000UL
 
-    /// Virtual base address for the 4 KiB Shell result VMO.
+    /// Virtual base address for the 4 KB Shell result VMO.
     private const ShellResultBase uint64 = 0x0000008020060000UL
 
     /// Virtual scratch window for writing DirOpListServices output records.
     private const DirListScratchBase uint64 = 0x0000008020070000UL
 
-    /// Virtual base address for the 4 KiB tracked section-VMO handle table (NVMe +0x000, FS +0x100, Shell +0x200).
+    /// Virtual base address for the 4 KB tracked section-VMO handle table (NVMe +0x000, FS +0x100, Shell +0x200).
     private const TrackedHandlesBase uint64 = 0x0000008020080000UL
 
     /// Non-zero once ServiceBus infrastructure VMOs are initialized.
@@ -70,10 +70,10 @@ public shared class ServiceBus {
     /// Supervisor fault channel peer endpoint handle.
     private var _faultPeerEp uint64 = 0UL
 
-    /// 4 KiB WaitSetWait handle-array VMO handle.
+    /// 4 KB WaitSetWait handle-array VMO handle.
     private var _waitSetVmo uint64 = 0UL
 
-    /// 4 KiB tracked child section-VMO table VMO handle.
+    /// 4 KB tracked child section-VMO table VMO handle.
     private var _trackedVmo uint64 = 0UL
 
     /// Live task handle for NVME.EXE.
@@ -88,7 +88,7 @@ public shared class ServiceBus {
     /// Bootstrap channel backing ring VMO for NVME.EXE.
     private var _nvmeBootRingVmo uint64 = 0UL
 
-    /// Supervisor-owned 4 KiB control session ring VMO for NVME.EXE.
+    /// Supervisor-owned 4 KB control session ring VMO for NVME.EXE.
     private var _nvmeCtrlRingVmo uint64 = 0UL
 
     /// Number of tracked PE section VMOs for NVME.EXE.
@@ -106,7 +106,7 @@ public shared class ServiceBus {
     /// Non-zero when NVME.EXE is online and healthy.
     private var _nvmeHealthy uint32 = 0U
 
-    /// Supervisor-owned persistent 64 MiB RAM-disk fallback VMO retained across NVME.EXE respawns when no dedicated Basalt NVMe partition exists.
+    /// Supervisor-owned persistent 64 MB RAM-disk fallback VMO retained across NVME.EXE respawns when no dedicated Basalt NVMe partition exists.
     private var _nvmeRamDiskVmo uint64 = 0UL
 
     /// Non-zero when NVME.EXE is serving the persistent RAM-disk fallback rather than raw NVMe hardware.
@@ -139,13 +139,13 @@ public shared class ServiceBus {
     /// Bootstrap channel backing ring VMO for FS.EXE.
     private var _fsBootRingVmo uint64 = 0UL
 
-    /// Supervisor-owned 4 KiB control session ring VMO for FS.EXE.
+    /// Supervisor-owned 4 KB control session ring VMO for FS.EXE.
     private var _fsCtrlRingVmo uint64 = 0UL
 
     /// Supervisor directory endpoint serving FS.EXE.
     private var _fsDirSupEp uint64 = 0UL
 
-    /// Supervisor-owned 4 KiB directory ring VMO serving FS.EXE.
+    /// Supervisor-owned 4 KB directory ring VMO serving FS.EXE.
     private var _fsDirRingVmo uint64 = 0UL
 
     /// Number of tracked PE section VMOs for FS.EXE.
@@ -190,10 +190,10 @@ public shared class ServiceBus {
     /// Supervisor-side directory endpoint serving resident SHELL.EXE.
     private var _supShellDirEp uint64 = 0UL
 
-    /// Supervisor-owned 4 KiB directory ring VMO serving resident SHELL.EXE.
+    /// Supervisor-owned 4 KB directory ring VMO serving resident SHELL.EXE.
     private var _shellDirRingVmo uint64 = 0UL
 
-    /// Supervisor-owned 4 KiB result VMO shared with resident SHELL.EXE.
+    /// Supervisor-owned 4 KB result VMO shared with resident SHELL.EXE.
     private var _shellResVmo uint64 = 0UL
 
     /// Kernel host service endpoint used for live Ring-0 audit, reboot, and halt commands.
@@ -1875,7 +1875,7 @@ public shared class ServiceBus {
         _initialized = 0UL
     }
 
-    /// Ensures the persistent 64 MiB supervisor-owned RAM-disk fallback VMO is allocated.
+    /// Ensures the persistent 64 MB supervisor-owned RAM-disk fallback VMO is allocated.
     /// @returns True when <see cref="_nvmeRamDiskVmo"/> holds a valid VMO capability handle.
     private func EnsureRamDiskVmo() bool {
         if _nvmeRamDiskVmo != 0UL {
@@ -2225,7 +2225,7 @@ public shared class ServiceBus {
 
     /// Drains all pending SUP.DIR requests from one client directory endpoint and brokers connections or lists services.
     /// @param dirEp Supervisor-side directory channel endpoint handle.
-    /// @param dirRingVaddr Mapped 4 KiB directory session ring virtual base address.
+    /// @param dirRingVaddr Mapped 4 KB directory session ring virtual base address.
     /// @returns True when at least one request was processed.
     public func DrainDirectoryEndpoint(dirEp uint64, dirRingVaddr uint64) bool {
         var processed = false
@@ -2370,7 +2370,7 @@ public shared class ServiceBus {
     /// Forwards an already-received client session endpoint and ring VMO grant to a static or dynamically loaded service.
     /// @param targetServiceTag 8-byte ASCII service tag.
     /// @param serverEp Server-side client channel endpoint handle.
-    /// @param serverRingGrant Server-side 4 KiB client session ring VMO grant.
+    /// @param serverRingGrant Server-side 4 KB client session ring VMO grant.
     /// @returns RpcOk when accepted, or an explicit negative RPC error code.
     public func ForwardBrokeredClient(targetServiceTag uint64, serverEp uint64, serverRingGrant uint64) int32 {
         if targetServiceTag == SipServiceProtocol.ServiceTagBlockNvme {

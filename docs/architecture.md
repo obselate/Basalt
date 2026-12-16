@@ -94,12 +94,12 @@ flowchart TD
 | ID | Requirement | Specification |
 |---|---|---|
 | `ARCH-K01` | Frozen 15-call zero-GC TCB | Ring 0 compiles `<NoStdLib>true</NoStdLib>` against `Basalt.ZeroCore` with zero GC heap, zero drivers, zero filesystems, zero networking, zero graphics state, and zero syscalls beyond Calls `0..14`. |
-| `ARCH-K02` | Universal 64-bit UEFI floor | Boot directly from 64-bit UEFI `2.0+` + ACPI `2.0+` on baseline `x86-64-v1` (`BOOTX64.EFI`, `x2APIC`/`xAPIC`, `TSC-Deadline`/one-shot LAPIC) and `ARMv8.0-A` (`BOOTAA64.EFI`, 4 KiB granule, `PSCI`, `GICv3` + `ITS`, Generic Timer) behind `ArchHal`. |
+| `ARCH-K02` | Universal 64-bit UEFI floor | Boot directly from 64-bit UEFI `2.0+` + ACPI `2.0+` on baseline `x86-64-v1` (`BOOTX64.EFI`, `x2APIC`/`xAPIC`, `TSC-Deadline`/one-shot LAPIC) and `ARMv8.0-A` (`BOOTAA64.EFI`, 4 KB granule, `PSCI`, `GICv3` + `ITS`, Generic Timer) behind `ArchHal`. |
 | `ARCH-K03` | Address split and `W^X` | Rebase Ring 0 permanently into `0xFFFF_8000_0000_0000+` (`U=0`), keep `0x0..0xFFFF` unmapped, open `0x10000..0x0000_7FFF_FFFF_FFFF` (`U=1`) to Ring 3, fix the sealed syscall trampoline at `0x0000_7FFF_FFFF_0000`, and enforce strict `W^X` everywhere. |
-| `ARCH-K04` | Boot-proportional scaling | Zero fixed `.bss` machine ceilings. Dynamically size bitmaps and `InitEpoch` arenas for `1..1,024` CPUs, `128 MiB..64 TiB` RAM, demand-paged `2^20`-slot generational handle tables (`[Gen:32 | Rights:8 | Kind:4 | Slot:20]`), and `32 GiB` radix RAM VMOs. |
+| `ARCH-K04` | Boot-proportional scaling | Zero fixed `.bss` machine ceilings. Dynamically size bitmaps and `InitEpoch` arenas for `1..1,024` CPUs, `128 MB..64 TB` RAM, demand-paged `2^20`-slot generational handle tables (`[Gen:32 | Rights:8 | Kind:4 | Slot:20]`), and `32 GB` radix RAM VMOs. |
 | `ARCH-K05` | Tickless preemptive scheduling | Use per-CPU `CpuLocal` (`SWAPGS` / `TPIDR_EL1`), `O(1)` per-core runqueues, `IF=1` Ring-3 execution, extended vector/TLS state preservation, and one-shot deadline timers disarmed whenever `<= 1` thread is runnable. |
 | `ARCH-K06` | Mandatory default-deny IOMMU | Boot `VT-d` (`DMAR`), `AMD-Vi` (`IVRS`), and `SMMUv3` (`IORT`) in default-deny with `RMRR`/`IVMD` unity maps. Fail closed (`IommuRequired`) when inactive, exclude MSI-X Table/PBA pages from `MmioMapBar`, mediate MSI/MSI-X via `IrqBindEvent`, and quarantine frames on `IOTLB` timeout. |
-| `ARCH-K07` | Conservation and diagnostics | Maintain exact double-entry physical frame conservation (`KernelAudit.VerifyAll` `delta == 0`), a 4 KiB `BFLT0001` flight recorder (`LASTBOOT.LOG` + Version-4 GOP QR card), and ACPI S5 / `PSCI` power-off and reset. |
+| `ARCH-K07` | Conservation and diagnostics | Maintain exact double-entry physical frame conservation (`KernelAudit.VerifyAll` `delta == 0`), a 4 KB `BFLT0001` flight recorder (`LASTBOOT.LOG` + Version-4 GOP QR card), and ACPI S5 / `PSCI` power-off and reset. |
 
 ### Frozen 15-Call Ring-0 ABI
 
@@ -118,14 +118,14 @@ Each Base OS service links `Basalt.Sip.Runtime` for a private VMO-backed local h
 |---|---|---|
 | `ARCH-B01` | `SUPERVISOR.EXE` (`SUP.DIR`) | Start core Base SIPs, broker session channels by linear transfer, respawn crashed services via fault rings, verify hybrid `Ed25519 + ML-DSA-65` `.bpkg` v1 bundles into `/pkgs/<id>/`, provision scoped `/apps/<id>/`, enforce static capability-diff upgrades, and launch native `KindService` and foreground `KindApp` packages. |
 | `ARCH-B02` | `NVME.EXE`, `AHCI.EXE`, `XHCI.EXE` (`BLK.*`) | Serve zero-copy IOMMU-isolated block read, write, and flush rings, enforce non-destructive foreign-partition write lockout (`DiskProvisionGuard`), and honor zero-write `profile=hwcheck` mode. |
-| `ARCH-B03` | `FS.EXE` (`FS.ROOT`) | Format and mount crash-consistent `BasaltFS v2` A/B CoW volumes (up to `16 TiB`, `8.38M` inodes, hashed `255`-byte UTF-8 dirs), pin the five root directories (`/system`, `/pkgs`, `/apps`, `/users`, `/volumes`), enforce subtree-scoped sessions, stream multi-GiB I/O, and route secondary or removable mounts under `/volumes/<label>`. |
+| `ARCH-B03` | `FS.EXE` (`FS.ROOT`) | Format and mount crash-consistent `BasaltFS v2` A/B CoW volumes (up to `16 TB`, `8.38M` inodes, hashed `255`-byte UTF-8 dirs), pin the five root directories (`/system`, `/pkgs`, `/apps`, `/users`, `/volumes`), enforce subtree-scoped sessions, stream multi-GB I/O, and route secondary or removable mounts under `/volumes/<label>`. |
 | `ARCH-B04` | `XHCI.EXE` (`HID.IN`, `NET.USB`) | Drive PCIe xHCI 1.2 controllers, USB 2.0/3.0 hubs, live hotplug/unplug, HID keyboards and mice, USB BOT mass storage, and USB CDC-ECM/NCM/RTL8153 Ethernet. |
 | `ARCH-B05` | `NET.EXE` (`NET.IP`) | Drive IOMMU-isolated PCIe and USB NICs (`virtio-net`, `e1000e`, `igb`/`igc`, `RTL8111`/`8168`/`8125`, USB Ethernet), configure IPv4/IPv6 and DHCP, resolve DNS, multiplex TCP/TLS 1.3 streams using a hardware-seeded CSPRNG and SNTP UTC clock, verify X.509 chains against `/system/keys/`, and stream HTTPS downloads directly to `BasaltFS v2`. |
 | `ARCH-B06` | `CONSOLE.EXE` + `Basalt.ConsoleCore` | Render a HiDPI UEFI GOP administrative console with headless UART input fallback, execute structured `<noun> <verb> [target] [key:value]` tables with `where`, `sort`, `select`, and `take` pipes, manage signed `.bpkg` packages, and run the non-destructive A/B UEFI Secure Boot installer (`\EFI\BASALT\` and `\EFI\BASALT.PREV\`, `Boot005A`). |
 
 ### Two-Partition Disk Layout and Five Root Directories
 
-1. **UEFI System Partition (FAT32, 256 to 512 MiB):** Holds `\EFI\BOOT\BOOTX64.EFI` (or `BOOTAA64.EFI`), active `\EFI\BASALT\` (7 Base SIPs + `BOOT.CFG`), and fallback `\EFI\BASALT.PREV\`.
+1. **UEFI System Partition (FAT32, 256 to 512 MB):** Holds `\EFI\BOOT\BOOTX64.EFI` (or `BOOTAA64.EFI`), active `\EFI\BASALT\` (7 Base SIPs + `BOOT.CFG`), and fallback `\EFI\BASALT.PREV\`.
 2. **`BasaltFS v2` Partition (GPT Type `BA5A1701-4653-4F53-8000-424153414C54`):** Holds strictly five pinned top-level directories: `/system` (config, trust keys, service list, ring logs), `/pkgs` (immutable active package folders), `/apps` (per-app scoped mutable state), `/users` (user workspaces with zero ambient app access), and `/volumes` (secondary and removable mount points).
 
 ## 5. Package Extension Contracts (`ARCH-P01..P04`)

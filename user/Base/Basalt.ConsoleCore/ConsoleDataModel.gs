@@ -201,7 +201,7 @@ public shared class TextBuf {
         return tag
     }
 
-    /// Appends a human-readable byte quantity using B, KiB, MiB, or GiB units.
+    /// Appends a human-readable byte quantity using B, KB, MB, or GB units.
     /// @param dst Target byte array.
     /// @param len Current valid length updated in place.
     /// @param cap Maximum byte capacity of <paramref name="dst"/>.
@@ -211,13 +211,13 @@ public shared class TextBuf {
             AppendU64(dst, ref len, cap, bytes / 1073741824UL)
             AppendByte(dst, ref len, cap, 46U)
             AppendU64(dst, ref len, cap, ((bytes % 1073741824UL) * 10UL) / 1073741824UL)
-            AppendLiteral(dst, ref len, cap, " GiB")
+            AppendLiteral(dst, ref len, cap, " GB")
         } else if bytes >= 1048576UL {
             AppendU64(dst, ref len, cap, bytes / 1048576UL)
-            AppendLiteral(dst, ref len, cap, " MiB")
+            AppendLiteral(dst, ref len, cap, " MB")
         } else if bytes >= 1024UL {
             AppendU64(dst, ref len, cap, bytes / 1024UL)
-            AppendLiteral(dst, ref len, cap, " KiB")
+            AppendLiteral(dst, ref len, cap, " KB")
         } else {
             AppendU64(dst, ref len, cap, bytes)
             AppendLiteral(dst, ref len, cap, " B")

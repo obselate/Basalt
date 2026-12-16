@@ -6,22 +6,22 @@ import System.Runtime.InteropServices
 
 /// Ring-3 G# Shippable Base text console rendering directly to UEFI GOP (when present) or running headlessly without a window compositor.
 public shared class ConsoleProgram {
-    /// Virtual base address for the 4 KiB Supervisor directory ring.
+    /// Virtual base address for the 4 KB Supervisor directory ring.
     private const DirRingBase uint64 = 0x0000008004000000UL
 
-    /// Virtual base address for the 4 KiB console handoff result VMO.
+    /// Virtual base address for the 4 KB console handoff result VMO.
     private const ResultBase uint64 = 0x0000008004010000UL
 
-    /// Virtual base address for the client-owned 4 KiB FS.ROOT session ring.
+    /// Virtual base address for the client-owned 4 KB FS.ROOT session ring.
     private const FsRingBase uint64 = 0x0000008004020000UL
 
-    /// Virtual base address for the optional client-owned 4 KiB HID.IN session ring.
+    /// Virtual base address for the optional client-owned 4 KB HID.IN session ring.
     private const HidRingBase uint64 = 0x0000008004030000UL
 
     /// Virtual base address for temporary VMO scratch mappings.
     private const ScratchBase uint64 = 0x0000008004100000UL
 
-    /// Virtual base address for the read-only 8 KiB BasaltBootInfo handoff VMO.
+    /// Virtual base address for the read-only 8 KB BasaltBootInfo handoff VMO.
     private const BootInfoMapBase uint64 = 0x0000008010000000UL
 
     /// Virtual base address for the mapped UEFI GOP framebuffer VMO when present.

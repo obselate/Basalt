@@ -149,7 +149,7 @@ namespace Basalt.Kernel.Arch
         /// <param name="unitIndex">Owning IOMMU hardware unit index.</param>
         /// <param name="bdf">16-bit PCI Bus/Device/Function requester identifier.</param>
         /// <param name="domainId">Non-zero hardware domain identifier.</param>
-        /// <param name="slptRootPhys">4 KiB physical root address of the SLPT, or 0 when clearing.</param>
+        /// <param name="slptRootPhys">4 KB physical root address of the SLPT, or 0 when clearing.</param>
         /// <param name="agawCode">VT-d address-width code.</param>
         /// <param name="present">True to install the active domain translation, or false to clear to default-deny.</param>
         /// <returns>True once hardware confirmed completion.</returns>
@@ -170,8 +170,8 @@ namespace Basalt.Kernel.Arch
         /// <summary>Flushes a page-selective or domain-selective IOTLB range on <paramref name="unitIndex"/>.</summary>
         /// <param name="unitIndex">Owning IOMMU hardware unit index.</param>
         /// <param name="domainId">Non-zero hardware domain identifier.</param>
-        /// <param name="iova">4 KiB-aligned starting IOVA.</param>
-        /// <param name="pageCount">Number of contiguous 4 KiB pages affected.</param>
+        /// <param name="iova">4 KB-aligned starting IOVA.</param>
+        /// <param name="pageCount">Number of contiguous 4 KB pages affected.</param>
         /// <param name="wasPresent">True when replacing or unmapping an existing entry.</param>
         /// <returns>True once hardware confirmed completion.</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -274,7 +274,7 @@ namespace Basalt.Kernel.Arch
         }
 
         /// <summary>Initializes an x86_64 FXSAVE/XSAVE state buffer with default FCW and MXCSR masks.</summary>
-        /// <param name="stateVirt">Higher-half virtual address of the zeroed 4 KiB state page.</param>
+        /// <param name="stateVirt">Higher-half virtual address of the zeroed 4 KB state page.</param>
         internal static void InitializeThreadExtendedState(byte* stateVirt)
         {
             *(ushort*)(stateVirt + 0x00) = 0x037F;

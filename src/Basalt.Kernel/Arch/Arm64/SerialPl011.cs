@@ -27,7 +27,7 @@ namespace Basalt.Kernel.Arch.Arm64
         /// <summary>True when a valid PL011/SBSA UART base address is active.</summary>
         internal static bool IsPresent;
 
-        /// <summary>4 KiB-aligned physical base address of the active PL011 UART.</summary>
+        /// <summary>4 KB-aligned physical base address of the active PL011 UART.</summary>
         internal static ulong UartBasePhys = DefaultPl011BasePhys;
 
         /// <summary>Initializes the default PL011 UART for early boot telemetry.</summary>
@@ -43,7 +43,7 @@ namespace Basalt.Kernel.Arch.Arm64
         }
 
         /// <summary>Switches the active PL011 UART base address after ACPI SPCR discovery.</summary>
-        /// <param name="basePhys">4 KiB-aligned physical base address reported by ACPI SPCR.</param>
+        /// <param name="basePhys">4 KB-aligned physical base address reported by ACPI SPCR.</param>
         internal static void AdoptSpcrBase(ulong basePhys)
         {
             if (basePhys != 0UL && (basePhys & 0xFFFUL) == 0UL)

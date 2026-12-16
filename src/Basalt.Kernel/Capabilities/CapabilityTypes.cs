@@ -377,13 +377,13 @@ namespace Basalt.Kernel.Capabilities
         /// <summary>Page-aligned byte offset of the first MSI-X Table page excluded by Call 13 inside <see cref="MsixTableBir"/>.</summary>
         internal uint MsixTableExcludedPageOffset;
 
-        /// <summary>Count of 4 KiB pages excluded for the MSI-X Table inside <see cref="MsixTableBir"/>.</summary>
+        /// <summary>Count of 4 KB pages excluded for the MSI-X Table inside <see cref="MsixTableBir"/>.</summary>
         internal uint MsixTableExcludedPageCount;
 
         /// <summary>Page-aligned byte offset of the first MSI-X PBA page excluded by Call 13 inside <see cref="MsixPbaBir"/>.</summary>
         internal uint MsixPbaExcludedPageOffset;
 
-        /// <summary>Count of 4 KiB pages excluded for the MSI-X PBA inside <see cref="MsixPbaBir"/>.</summary>
+        /// <summary>Count of 4 KB pages excluded for the MSI-X PBA inside <see cref="MsixPbaBir"/>.</summary>
         internal uint MsixPbaExcludedPageCount;
 
         /// <summary>Bitmask of PCI BARs 0..5 marked prefetchable in their PCI BAR header.</summary>

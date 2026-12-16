@@ -12,7 +12,7 @@ namespace Basalt.ImageBuilder
         /// <summary>Standard sector size in bytes.</summary>
         private const uint BytesPerSector = 512u;
 
-        /// <summary>Sectors per cluster yielding 2 KiB clusters and more than 129,000 data clusters on a 254 MiB ESP.</summary>
+        /// <summary>Sectors per cluster yielding 2 KB clusters and more than 129,000 data clusters on a 254 MB ESP.</summary>
         private const uint SectorsPerCluster = 4u;
 
         /// <summary>Cluster size in bytes.</summary>

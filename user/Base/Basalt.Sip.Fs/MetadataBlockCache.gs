@@ -5,10 +5,10 @@ import Basalt.Sip.Heap
 
 /// Zero-copy 382-slot DMA-resident Copy-on-Write metadata block cache mapped inside pages 130..511 of DmaStagingBase.
 public class MetadataBlockCache {
-    /// Starting 4 KiB page index inside DmaStagingBase reserved for cached metadata blocks.
+    /// Starting 4 KB page index inside DmaStagingBase reserved for cached metadata blocks.
     public const StartStagingPage uint64 = 130UL
 
-    /// Number of 4 KiB metadata block slots hosted inside the 2 MiB DMA staging VMO (512 - 130 = 382).
+    /// Number of 4 KB metadata block slots hosted inside the 2 MB DMA staging VMO (512 - 130 = 382).
     public const SlotCapacity int32 = 382
 
     /// Dirty metadata block count threshold that triggers an automatic Copy-on-Write transaction checkpoint at an RPC boundary.
@@ -26,10 +26,10 @@ public class MetadataBlockCache {
     /// Backing volume instance providing zero-copy block reads and writes.
     private let _volume BasaltFsVolume
 
-    /// Virtual base address of the 2 MiB DMA staging VMO.
+    /// Virtual base address of the 2 MB DMA staging VMO.
     private let _dmaBase uint64
 
-    /// Disk 4 KiB block index currently resident in each cache slot (0 means unused).
+    /// Disk 4 KB block index currently resident in each cache slot (0 means unused).
     private let _slotDiskBlk[]uint64
 
     /// Non-zero when the cache slot holds modified metadata pending flush.
@@ -55,7 +55,7 @@ public class MetadataBlockCache {
 
     /// Initializes a new zero-copy metadata block cache backed by <paramref name="volume"/>.
     /// @param volume Volume transport providing ReadBlocks4K and WriteBlocks4K.
-    /// @param dmaBase Mapped virtual base address of the 2 MiB DMA staging VMO.
+    /// @param dmaBase Mapped virtual base address of the 2 MB DMA staging VMO.
     public init(volume BasaltFsVolume, dmaBase uint64) {
         _volume = volume
         _dmaBase = dmaBase
@@ -89,14 +89,14 @@ public class MetadataBlockCache {
         DirtyCount = 0
     }
 
-    /// Returns the mapped virtual base address of 4 KiB metadata cache slot <paramref name="slot"/>.
+    /// Returns the mapped virtual base address of 4 KB metadata cache slot <paramref name="slot"/>.
     /// @param slot Zero-based cache slot index (0..381).
-    /// @returns Mapped 4 KiB virtual address inside DmaStagingBase.
+    /// @returns Mapped 4 KB virtual address inside DmaStagingBase.
     public func SlotVaddr(slot int32) uint64 -> _dmaBase + ((StartStagingPage + uint64(slot)) * 4096UL)
 
     /// Returns the DMA staging page index corresponding to cache slot <paramref name="slot"/>.
     /// @param slot Zero-based cache slot index (0..381).
-    /// @returns 4 KiB page index inside DmaStagingBase (130..511).
+    /// @returns 4 KB page index inside DmaStagingBase (130..511).
     public func SlotStagingPage(slot int32) uint64 -> StartStagingPage + uint64(slot)
 
     /// Increments the pin count on cache slot <paramref name="slot"/> to prevent eviction during nested block loads.
@@ -116,7 +116,7 @@ public class MetadataBlockCache {
     }
 
     /// Returns true when <paramref name="diskBlk"/> was allocated during the current uncommitted CoW transaction.
-    /// @param diskBlk On-disk 4 KiB block index.
+    /// @param diskBlk On-disk 4 KB block index.
     /// @returns True when <paramref name="diskBlk"/> is resident and safe for in-place CoW mutation within the active transaction.
     public func IsBornInCurrentTx(diskBlk uint64) bool {
         let slot = FindSlot(diskBlk)
@@ -132,8 +132,8 @@ public class MetadataBlockCache {
         }
     }
 
-    /// Loads on-disk 4 KiB metadata block <paramref name="diskBlk"/> into cache on a miss and returns its slot index.
-    /// @param diskBlk On-disk 4 KiB block index (must be >= 2).
+    /// Loads on-disk 4 KB metadata block <paramref name="diskBlk"/> into cache on a miss and returns its slot index.
+    /// @param diskBlk On-disk 4 KB block index (must be >= 2).
     /// @param outSlot Receives the zero-based resident cache slot index.
     /// @returns True when the block is resident and valid in cache.
     public func ReadBlock(diskBlk uint64, out outSlot int32) bool {
@@ -170,7 +170,7 @@ public class MetadataBlockCache {
     }
 
     /// Initializes a brand-new zeroed Copy-on-Write metadata block at <paramref name="newDiskBlk"/> in cache and marks it dirty and born in the current transaction.
-    /// @param newDiskBlk Newly allocated free 4 KiB disk block index (must be >= 2).
+    /// @param newDiskBlk Newly allocated free 4 KB disk block index (must be >= 2).
     /// @param outSlot Receives the resident cache slot index.
     /// @returns True when a cache slot was allocated and zeroed.
     public func AllocZeroCowBlock(newDiskBlk uint64, out outSlot int32) bool {
@@ -204,8 +204,8 @@ public class MetadataBlockCache {
     }
 
     /// Initializes a brand-new Copy-on-Write metadata block at <paramref name="newDiskBlk"/> copied from <paramref name="srcVaddr"/> and marks it dirty and born in the current transaction.
-    /// @param newDiskBlk Newly allocated free 4 KiB disk block index (must be >= 2).
-    /// @param srcVaddr Mapped 4 KiB source virtual address to copy.
+    /// @param newDiskBlk Newly allocated free 4 KB disk block index (must be >= 2).
+    /// @param srcVaddr Mapped 4 KB source virtual address to copy.
     /// @param outSlot Receives the resident cache slot index.
     /// @returns True when a cache slot was allocated and copied.
     public func AllocCopyCowBlock(newDiskBlk uint64, srcVaddr uint64, out outSlot int32) bool {
@@ -290,7 +290,7 @@ public class MetadataBlockCache {
     }
 
     /// Looks up the resident slot index for <paramref name="diskBlk"/> in O(1) expected time.
-    /// @param diskBlk On-disk 4 KiB block index.
+    /// @param diskBlk On-disk 4 KB block index.
     /// @returns Zero-based slot index, or -1 if absent.
     private func FindSlot(diskBlk uint64) int32 {
         var idx = HashBlock(diskBlk)
@@ -332,7 +332,7 @@ public class MetadataBlockCache {
     }
 
     /// Inserts (<paramref name="diskBlk"/>, <paramref name="slot"/>) into the open-addressed lookup table.
-    /// @param diskBlk On-disk 4 KiB block index.
+    /// @param diskBlk On-disk 4 KB block index.
     /// @param slot Zero-based cache slot index.
     private func HashInsert(diskBlk uint64, slot int32) void {
         var idx = HashBlock(diskBlk)
@@ -349,7 +349,7 @@ public class MetadataBlockCache {
     }
 
     /// Removes (<paramref name="diskBlk"/>, <paramref name="slot"/>) from the open-addressed lookup table using a tombstone.
-    /// @param diskBlk On-disk 4 KiB block index.
+    /// @param diskBlk On-disk 4 KB block index.
     /// @param slot Zero-based cache slot index.
     private func HashRemove(diskBlk uint64, slot int32) void {
         var idx = HashBlock(diskBlk)
@@ -369,7 +369,7 @@ public class MetadataBlockCache {
     }
 
     /// Computes a well-mixed hash bucket index for <paramref name="diskBlk"/>.
-    /// @param diskBlk On-disk 4 KiB block index.
+    /// @param diskBlk On-disk 4 KB block index.
     /// @returns Bucket index in 0..1023.
     private func HashBlock(diskBlk uint64) int32 {
         let x = (diskBlk ^ (diskBlk >> 30)) * 0xBF58476D1CE4E5B9UL

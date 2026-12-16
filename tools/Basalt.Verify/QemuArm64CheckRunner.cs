@@ -78,7 +78,7 @@ namespace Basalt.Verify
         /// <summary>Locates qemu-system-aarch64 on PATH and an edk2-aarch64 UEFI firmware image on the host.</summary>
         /// <param name="qemuPath">Resolved path to qemu-system-aarch64.</param>
         /// <param name="firmwarePath">Resolved path to QEMU_EFI.fd or QEMU_EFI-pflash.raw.</param>
-        /// <param name="isPflashRaw">True when the firmware must be attached as a 64 MiB read-only pflash drive instead of -bios.</param>
+        /// <param name="isPflashRaw">True when the firmware must be attached as a 64 MB read-only pflash drive instead of -bios.</param>
         /// <returns>True when both qemu-system-aarch64 and edk2-aarch64 firmware exist.</returns>
         private static bool TryLocateArm64QemuAndFirmware(out string qemuPath, out string firmwarePath, out bool isPflashRaw)
         {
@@ -690,8 +690,8 @@ namespace Basalt.Verify
         /// <param name="isPflashRaw">True to attach firmware via pflash.</param>
         /// <param name="serialLog">Serial log destination path.</param>
         /// <param name="qmpSock">QMP socket path.</param>
-        /// <param name="usbInstallerImg">Optional 320 MiB USB installer disk path.</param>
-        /// <param name="nvmeTargetImg">256 MiB target NVMe disk path.</param>
+        /// <param name="usbInstallerImg">Optional 320 MB USB installer disk path.</param>
+        /// <param name="nvmeTargetImg">256 MB target NVMe disk path.</param>
         /// <param name="bootFromNvme">True to boot directly from NVMe, false to boot from USB installer.</param>
         /// <returns>Configured QEMU argument list.</returns>
         private static List<string> BuildArm64UsbOrNvmeArgs(
@@ -741,7 +741,7 @@ namespace Basalt.Verify
             return args;
         }
 
-        /// <summary>Boots ARM64 Shippable Base OS in read-only Hardware Compatibility Check mode (profile=hwcheck auto_halt=1) behind SMMUv3 against a 64 MiB SHA-256 canary NVMe disk and verifies zero bytes are modified on NVMe and ESP.</summary>
+        /// <summary>Boots ARM64 Shippable Base OS in read-only Hardware Compatibility Check mode (profile=hwcheck auto_halt=1) behind SMMUv3 against a 64 MB SHA-256 canary NVMe disk and verifies zero bytes are modified on NVMe and ESP.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="qemuPath">Path to qemu-system-aarch64.</param>
         /// <param name="firmwarePath">Path to edk2-aarch64 firmware.</param>
@@ -812,7 +812,7 @@ namespace Basalt.Verify
                 byte[] espShaAfter = DualBootInstallerDiskHelper.ComputeFileSha256(hwEsp);
                 if (!nvmeShaAfter.AsSpan().SequenceEqual(nvmeShaBefore))
                 {
-                    throw new InvalidOperationException("READ-ONLY VIOLATION: ARM64 profile=hwcheck modified bytes on the 64 MiB canary NVMe disk");
+                    throw new InvalidOperationException("READ-ONLY VIOLATION: ARM64 profile=hwcheck modified bytes on the 64 MB canary NVMe disk");
                 }
                 if (!espShaAfter.AsSpan().SequenceEqual(espShaBefore))
                 {
@@ -836,7 +836,7 @@ namespace Basalt.Verify
         /// <param name="isPflashRaw">True to attach firmware via pflash.</param>
         /// <param name="espImg">Raw FAT32 ESP image path.</param>
         /// <param name="runLabel">Diagnostic label for log file naming.</param>
-        /// <param name="attachNvme">True to attach an emulated 64 MiB NVMe PCIe drive.</param>
+        /// <param name="attachNvme">True to attach an emulated 64 MB NVMe PCIe drive.</param>
         /// <param name="enableSmmuV3">True to enable QEMU ARM SMMUv3 in the virt machine.</param>
         /// <param name="timeoutMs">Maximum run duration in milliseconds.</param>
         /// <returns>Complete captured PL011 serial output.</returns>
@@ -943,8 +943,8 @@ namespace Basalt.Verify
             return args;
         }
 
-        /// <summary>Creates a fresh 256 MiB sparse disk image and deletes any stale serial log file.</summary>
-        /// <param name="diskPath">Target 256 MiB disk image path.</param>
+        /// <summary>Creates a fresh 256 MB sparse disk image and deletes any stale serial log file.</summary>
+        /// <param name="diskPath">Target 256 MB disk image path.</param>
         /// <param name="serialLog">Serial log path to clear.</param>
         private static void PrepareDiskAndLog(string diskPath, string serialLog)
         {
@@ -956,7 +956,7 @@ namespace Basalt.Verify
             fs.SetLength(256L * 1024L * 1024L);
         }
 
-        /// <summary>Reads at most <paramref name="maxBytes"/> bytes from the start of a raw sparse disk image without materializing multi-GiB sparse regions.</summary>
+        /// <summary>Reads at most <paramref name="maxBytes"/> bytes from the start of a raw sparse disk image without materializing multi-GB sparse regions.</summary>
         /// <param name="diskPath">Raw disk image file path.</param>
         /// <param name="maxBytes">Maximum leading bytes to read.</param>
         /// <returns>Byte array holding the leading slice of the disk image.</returns>

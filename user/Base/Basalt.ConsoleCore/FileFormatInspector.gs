@@ -59,7 +59,7 @@ public shared class FileFormatInspector {
     public const FormatBinary uint32 = 17U
 
     /// Classifies a file from its leading mapped bytes (<paramref name="bufAddr"/>, <paramref name="sampleLen"/>) and total size.
-    /// @param bufAddr Mapped readable virtual base address of the leading file sample (up to 4 KiB).
+    /// @param bufAddr Mapped readable virtual base address of the leading file sample (up to 4 KB).
     /// @param sampleLen Valid leading sample byte count mapped at <paramref name="bufAddr"/>.
     /// @param totalBytes Total file size in bytes.
     /// @returns One of the Format* constants.
@@ -296,7 +296,7 @@ public shared class FileFormatInspector {
     }
 
     /// Runs deterministic self-verification across BPKG, ELF64, PE32+, PNG, UTF-8 text, and raw binary headers using <paramref name="scratchVaddr"/>.
-    /// @param scratchVaddr Mapped writable 4 KiB Ring-3 scratch page.
+    /// @param scratchVaddr Mapped writable 4 KB Ring-3 scratch page.
     /// @returns True when every format header classification matches expected outputs.
     public func VerifySelfTest(scratchVaddr uint64) bool {
         SipAbi.MemZero(scratchVaddr, 256UL)

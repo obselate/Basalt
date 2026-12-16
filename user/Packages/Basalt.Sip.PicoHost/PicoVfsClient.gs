@@ -7,19 +7,19 @@ public shared class PicoVfsClient {
     /// Maximum concurrently open foreign file descriptors or Win32 file handles.
     public const MaxOpenFiles int32 = 16
 
-    /// Virtual base address for the pre-brokered 4 KiB FS.ROOT session ring.
+    /// Virtual base address for the pre-brokered 4 KB FS.ROOT session ring.
     private const FsRingBase uint64 = 0x0000007002000000UL
 
-    /// Virtual base address for the 4 KiB directory-listing scratch VMO.
+    /// Virtual base address for the 4 KB directory-listing scratch VMO.
     private const DirScratchBase uint64 = 0x0000007002010000UL
 
-    /// Virtual base address for mapped open file VMOs (4 MiB stride per slot across 0x70_0400_0000..0x70_0800_0000).
+    /// Virtual base address for mapped open file VMOs (4 MB stride per slot across 0x70_0400_0000..0x70_0800_0000).
     private const OpenFileMapBase uint64 = 0x0000007004000000UL
 
-    /// Stride in bytes reserved per open file mapping slot (4 MiB).
+    /// Stride in bytes reserved per open file mapping slot (4 MB).
     private const OpenFileSlotStride uint64 = 0x00400000UL
 
-    /// Default writable file backing buffer capacity per open writable handle (512 KiB).
+    /// Default writable file backing buffer capacity per open writable handle (512 KB).
     private const WritableBufBytes uint64 = 524288UL
 
     /// Descriptor kind for an unused slot.
@@ -49,10 +49,10 @@ public shared class PicoVfsClient {
     /// Active FS.ROOT session channel endpoint handle.
     private var _fsEp uint64 = 0UL
 
-    /// Active FS.ROOT 4 KiB session ring VMO grant.
+    /// Active FS.ROOT 4 KB session ring VMO grant.
     private var _fsRingVmo uint64 = 0UL
 
-    /// Root 4 KiB scratch VMO used for FsOpListDir directory enumeration and case-insensitive lookup.
+    /// Root 4 KB scratch VMO used for FsOpListDir directory enumeration and case-insensitive lookup.
     private var _dirScratchVmo uint64 = 0UL
 
     /// Capability-scoped directory inode ID restricting all foreign file lookups.
@@ -99,7 +99,7 @@ public shared class PicoVfsClient {
 
     /// Initializes the capability-scoped VFS client with pre-brokered FS.ROOT handles and root inode.
     /// @param fsEp Pre-brokered FS.ROOT session endpoint handle.
-    /// @param fsRingVmo Pre-brokered 4 KiB FS.ROOT session ring VMO grant.
+    /// @param fsRingVmo Pre-brokered 4 KB FS.ROOT session ring VMO grant.
     /// @param scopedRootInode Authorized directory inode identifier confining all opens.
     /// @returns True when the FS.ROOT ring and directory scratch VMO mapped cleanly.
     public func Initialize(fsEp uint64, fsRingVmo uint64, scopedRootInode uint32) bool {
@@ -865,7 +865,7 @@ public shared class PicoVfsClient {
 
     /// Zero-copy maps a page-aligned read-only view of open file <paramref name="slot"/> at <paramref name="targetVirt"/>.
     /// @param slot Zero-based VFS file slot index (0..7).
-    /// @param targetVirt Target 4 KiB-aligned guest virtual base address.
+    /// @param targetVirt Target 4 KB-aligned guest virtual base address.
     /// @param fileOffset Page-aligned byte offset inside the file VMO.
     /// @param mapBytes Page-aligned byte length to map read-only.
     /// @param outVmoHandle Receives the VMO handle mapped at <paramref name="targetVirt"/>.

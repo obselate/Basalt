@@ -222,9 +222,9 @@ namespace Basalt.Kernel.Tasks
             {
                 return;
             }
-            ulong ramMiB = (PhysicalAllocator.TotalFrameCount + 255UL) >> 8;
+            ulong ramMB = (PhysicalAllocator.TotalFrameCount + 255UL) >> 8;
             int tasks = 64;
-            while (tasks < 4096 && (ulong)(tasks * 2) <= ramMiB)
+            while (tasks < 4096 && (ulong)(tasks * 2) <= ramMB)
             {
                 tasks *= 2;
             }
@@ -297,7 +297,7 @@ namespace Basalt.Kernel.Tasks
         }
 
         /// <summary>Returns the count of active thread XSAVE physical frames while holding <see cref="TaskLock"/>.</summary>
-        /// <returns>Count of 4 KiB frames currently allocated to live thread XSAVE areas.</returns>
+        /// <returns>Count of 4 KB frames currently allocated to live thread XSAVE areas.</returns>
         internal static ulong CountActiveThreadFramesLocked()
         {
             return ThreadManager.CountActiveXsaveFramesLocked();
@@ -305,7 +305,7 @@ namespace Basalt.Kernel.Tasks
 
         /// <summary>Returns the XSAVE frame physical address for thread slot <paramref name="slotIndex"/> if active while holding <see cref="TaskLock"/>.</summary>
         /// <param name="slotIndex">Zero-based thread slot index.</param>
-        /// <returns>4 KiB physical address or 0 when inactive.</returns>
+        /// <returns>4 KB physical address or 0 when inactive.</returns>
         internal static ulong GetActiveThreadXsaveFramePhysLocked(int slotIndex)
         {
             if (slotIndex < 0 || slotIndex >= ThreadManager.MaxThreads)

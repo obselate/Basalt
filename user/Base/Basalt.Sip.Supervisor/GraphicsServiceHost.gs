@@ -10,13 +10,13 @@ public shared class GraphicsServiceHost {
     /// Relocated virtual base address for supervised COMP.EXE.
     private const CompRelocatedBase uint64 = 0x0000000400000000UL
 
-    /// Virtual base address for the 4 KiB GPUDRV.EXE control session ring.
+    /// Virtual base address for the 4 KB GPUDRV.EXE control session ring.
     private const GpuCtrlRingBase uint64 = 0x0000008020090000UL
 
-    /// Virtual base address for the 4 KiB COMP.EXE control session ring.
+    /// Virtual base address for the 4 KB COMP.EXE control session ring.
     private const CompCtrlRingBase uint64 = 0x00000080200A0000UL
 
-    /// Virtual base address for the 4 KiB COMP.EXE SUP.DIR directory ring.
+    /// Virtual base address for the 4 KB COMP.EXE SUP.DIR directory ring.
     public const CompDirRingBase uint64 = 0x00000080200B0000UL
 
     /// Supervisor-side directory endpoint serving COMP.EXE.
@@ -127,7 +127,7 @@ public shared class GraphicsServiceHost {
     /// Bootstrap channel backing ring VMO for GPUDRV.EXE.
     private var _gpuBootRingVmo uint64 = 0UL
 
-    /// Supervisor-owned 4 KiB control session ring VMO for GPUDRV.EXE.
+    /// Supervisor-owned 4 KB control session ring VMO for GPUDRV.EXE.
     private var _gpuCtrlRingVmo uint64 = 0UL
 
     /// Count of tracked PE section VMOs for GPUDRV.EXE at +0x300.
@@ -145,10 +145,10 @@ public shared class GraphicsServiceHost {
     /// Bootstrap channel backing ring VMO for COMP.EXE.
     private var _compBootRingVmo uint64 = 0UL
 
-    /// Supervisor-owned 4 KiB control session ring VMO for COMP.EXE.
+    /// Supervisor-owned 4 KB control session ring VMO for COMP.EXE.
     private var _compCtrlRingVmo uint64 = 0UL
 
-    /// Supervisor-owned 4 KiB directory ring VMO serving COMP.EXE.
+    /// Supervisor-owned 4 KB directory ring VMO serving COMP.EXE.
     private var _compDirRingVmo uint64 = 0UL
 
     /// Count of tracked PE section VMOs for COMP.EXE at +0x400.
@@ -375,7 +375,7 @@ public shared class GraphicsServiceHost {
 
     /// Forwards a linearly transferred client endpoint and ring grant to GPUDRV.EXE (GPU.VK).
     /// @param serverEp Server-side client channel endpoint handle.
-    /// @param serverRingGrant Derived 4 KiB client session ring VMO grant.
+    /// @param serverRingGrant Derived 4 KB client session ring VMO grant.
     /// @param ctrlReqId Unique control RPC request identifier.
     /// @returns RpcOk on success, or a negative RPC error code.
     public func AcceptGpuClient(serverEp uint64, serverRingGrant uint64, ctrlReqId uint64) int32 {
@@ -423,7 +423,7 @@ public shared class GraphicsServiceHost {
 
     /// Forwards a linearly transferred client endpoint and ring grant to COMP.EXE (UI.COMP).
     /// @param serverEp Server-side client channel endpoint handle.
-    /// @param serverRingGrant Derived 4 KiB client session ring VMO grant.
+    /// @param serverRingGrant Derived 4 KB client session ring VMO grant.
     /// @param ctrlReqId Unique control RPC request identifier.
     /// @returns RpcOk on success, or a negative RPC error code.
     public func AcceptCompClient(serverEp uint64, serverRingGrant uint64, ctrlReqId uint64) int32 {

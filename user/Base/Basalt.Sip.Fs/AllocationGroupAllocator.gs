@@ -3,18 +3,18 @@ package Basalt.Sip.Fs
 import Basalt.Sip.Common
 import Basalt.Sip.Heap
 
-/// Demand-paged 128 MiB Copy-on-Write allocation group block allocator scaling uniformly up to 16 TiB with deferred-free commit safety.
+/// Demand-paged 128 MB Copy-on-Write allocation group block allocator scaling uniformly up to 16 TB with deferred-free commit safety.
 public class AllocationGroupAllocator {
-    /// Number of 4 KiB data blocks managed by one 4 KiB allocation group bitmap block (32,768 blocks = 128 MiB).
+    /// Number of 4 KB data blocks managed by one 4 KB allocation group bitmap block (32,768 blocks = 128 MB).
     public const BlocksPerGroup uint64 = 32768UL
 
-    /// Number of 16-byte group descriptors stored inside one 4 KiB group descriptor leaf page.
+    /// Number of 16-byte group descriptors stored inside one 4 KB group descriptor leaf page.
     public const DescsPerLeaf uint64 = 256UL
 
-    /// Maximum group descriptor leaves indexed by the 4 KiB GroupDescRootBlk (512 leaves x 256 groups = 131,072 groups = 16 TiB).
+    /// Maximum group descriptor leaves indexed by the 4 KB GroupDescRootBlk (512 leaves x 256 groups = 131,072 groups = 16 TB).
     public const MaxDescLeaves uint64 = 512UL
 
-    /// Maximum addressable allocation groups (131,072 groups = 16 TiB).
+    /// Maximum addressable allocation groups (131,072 groups = 16 TB).
     public const MaxGroups uint64 = 131072UL
 
     /// Maximum deferred-free extents tracked inside a single uncommitted CoW transaction.
@@ -23,22 +23,22 @@ public class AllocationGroupAllocator {
     /// Shared Copy-on-Write metadata block cache.
     private let _cache MetadataBlockCache
 
-    /// Total 4 KiB blocks available on the mounted volume.
+    /// Total 4 KB blocks available on the mounted volume.
     public var TotalBlocks4K uint64
 
-    /// Number of 128 MiB allocation groups covering <see cref="TotalBlocks4K"/>.
+    /// Number of 128 MB allocation groups covering <see cref="TotalBlocks4K"/>.
     public var GroupCount uint64
 
-    /// On-disk 4 KiB block index of the 2-level CoW Group Descriptor Tree root.
+    /// On-disk 4 KB block index of the 2-level CoW Group Descriptor Tree root.
     public var GroupDescRootBlk uint64
 
-    /// Exact count of allocated 4 KiB blocks on the volume (including superblocks 0..1 and all live metadata and file data).
+    /// Exact count of allocated 4 KB blocks on the volume (including superblocks 0..1 and all live metadata and file data).
     public var AllocatedBlocks4K uint64
 
     /// Roving group index hint for amortized O(1) extent allocation.
     private var _nextGroup uint64
 
-    /// Starting 4 KiB disk block indices of extents deferred for freeing at commit time.
+    /// Starting 4 KB disk block indices of extents deferred for freeing at commit time.
     private let _deferStart[]uint64
 
     /// Block lengths of extents deferred for freeing at commit time.
@@ -66,7 +66,7 @@ public class AllocationGroupAllocator {
     }
 
     /// Initializes a fresh volume's 2-level group descriptor tree and Group 0 bitmap in 5 blocks (blocks 0..4), leaving groups 1..N-1 lazy.
-    /// @param totalBlocks4K Total 4 KiB blocks on the target volume (must be >= 32).
+    /// @param totalBlocks4K Total 4 KB blocks on the target volume (must be >= 32).
     /// @returns True when initial bootstrap metadata blocks were initialized in cache.
     public func FormatInitial(totalBlocks4K uint64) bool {
         if totalBlocks4K < 32UL {
@@ -138,10 +138,10 @@ public class AllocationGroupAllocator {
     }
 
     /// Loads existing allocator geometry from a validated mounted BasaltFS v2 superblock.
-    /// @param totalBlocks4K Total 4 KiB blocks recorded in the superblock.
+    /// @param totalBlocks4K Total 4 KB blocks recorded in the superblock.
     /// @param groupCount Number of allocation groups recorded in the superblock.
-    /// @param groupDescRootBlk Root 4 KiB block index of the 2-level group descriptor tree.
-    /// @param allocatedBlocks4K Live allocated 4 KiB block count recorded in the superblock.
+    /// @param groupDescRootBlk Root 4 KB block index of the 2-level group descriptor tree.
+    /// @param allocatedBlocks4K Live allocated 4 KB block count recorded in the superblock.
     public func MountExisting(
         totalBlocks4K uint64,
         groupCount uint64,
@@ -157,8 +157,8 @@ public class AllocationGroupAllocator {
     }
 
     /// Records a freed disk extent so its bits are cleared only inside new CoW bitmaps at transaction commit time.
-    /// @param startBlk Starting 4 KiB disk block index (must be >= 2).
-    /// @param count Number of contiguous 4 KiB blocks to free on commit.
+    /// @param startBlk Starting 4 KB disk block index (must be >= 2).
+    /// @param count Number of contiguous 4 KB blocks to free on commit.
     public func DeferFreeExtent(startBlk uint64, count uint64) void {
         if startBlk < 2UL || count == 0UL {
             return
@@ -197,8 +197,8 @@ public class AllocationGroupAllocator {
     }
 
     /// Ensures <paramref name="oldBlk"/> is mutable in the current CoW transaction: reuses in place if born in current tx, or allocates a CoW copy and defers <paramref name="oldBlk"/>.
-    /// @param oldBlk Existing committed 4 KiB block index, or 0 to allocate a new zeroed CoW block.
-    /// @param outNewBlk Receives the mutable 4 KiB block index in the current transaction.
+    /// @param oldBlk Existing committed 4 KB block index, or 0 to allocate a new zeroed CoW block.
+    /// @param outNewBlk Receives the mutable 4 KB block index in the current transaction.
     /// @param outSlot Receives the resident dirty cache slot index for <paramref name="outNewBlk"/>.
     /// @returns True when the CoW block is allocated and resident in cache.
     public func EnsureBlockCow(oldBlk uint64, out outNewBlk uint64, out outSlot int32) bool {
@@ -241,18 +241,18 @@ public class AllocationGroupAllocator {
         return true
     }
 
-    /// Allocates one free 4 KiB block for Copy-on-Write metadata structures.
-    /// @param outBlk Receives the allocated 4 KiB disk block index.
+    /// Allocates one free 4 KB block for Copy-on-Write metadata structures.
+    /// @param outBlk Receives the allocated 4 KB disk block index.
     /// @returns True when a free block was allocated.
     public func AllocateSingleMetaBlock(out outBlk uint64) bool {
         var got uint64 = 0UL
         return AllocateDataRun(1UL, 1UL, out outBlk, out got)
     }
 
-    /// Allocates up to <paramref name="wantBlocks"/> contiguous free 4 KiB blocks (capped by <paramref name="maxRun"/>), falling back to the largest available run in any group with free space.
+    /// Allocates up to <paramref name="wantBlocks"/> contiguous free 4 KB blocks (capped by <paramref name="maxRun"/>), falling back to the largest available run in any group with free space.
     /// @param wantBlocks Desired contiguous block count.
     /// @param maxRun Upper bound on a single returned run.
-    /// @param outStartBlk Receives the starting 4 KiB disk block index.
+    /// @param outStartBlk Receives the starting 4 KB disk block index.
     /// @param outRunLen Receives the exact allocated block count (1..min(wantBlocks, maxRun)).
     /// @returns True when at least one free block was allocated.
     public func AllocateDataRun(wantBlocks uint64, maxRun uint64, out outStartBlk uint64, out outRunLen uint64) bool {
@@ -362,7 +362,7 @@ public class AllocationGroupAllocator {
         SipHeap.Release(_tmpPickedBits)
     }
 
-    /// Returns the number of valid 4 KiB blocks belonging to allocation group <paramref name="groupIdx"/>.
+    /// Returns the number of valid 4 KB blocks belonging to allocation group <paramref name="groupIdx"/>.
     /// @param groupIdx Zero-based allocation group index.
     /// @returns Block capacity in the range 1..32768.
     private func ComputeGroupCapacity(groupIdx uint64) uint64 {
@@ -380,7 +380,7 @@ public class AllocationGroupAllocator {
 
     /// Reads the cached free-block count of allocation group <paramref name="groupIdx"/> without performing any CoW writes.
     /// @param groupIdx Zero-based allocation group index.
-    /// @returns Number of currently free 4 KiB blocks in the group.
+    /// @returns Number of currently free 4 KB blocks in the group.
     private func PeekGroupFreeCount(groupIdx uint64) uint64 {
         if groupIdx >= GroupCount {
             return 0UL
@@ -560,9 +560,9 @@ public class AllocationGroupAllocator {
         return okFinal
     }
 
-    /// Allocates one single free 4 KiB block from any available group for internal bitmap or group-descriptor CoW transitions without recursing into EnsureGroupBitmapCow.
+    /// Allocates one single free 4 KB block from any available group for internal bitmap or group-descriptor CoW transitions without recursing into EnsureGroupBitmapCow.
     /// @param preferGroup Preferred allocation group index to inspect first.
-    /// @param outBlk Receives the allocated 4 KiB disk block index.
+    /// @param outBlk Receives the allocated 4 KB disk block index.
     /// @returns True when a free block was claimed.
     private func AllocateBootstrapBlockRaw(preferGroup uint64, out outBlk uint64) bool {
         outBlk = 0UL
@@ -903,7 +903,7 @@ public class AllocationGroupAllocator {
     /// Allocates 1..target contiguous free blocks inside allocation group <paramref name="groupIdx"/>.
     /// @param groupIdx Target allocation group index.
     /// @param target Maximum desired contiguous blocks.
-    /// @param outStartBlk Receives the starting global 4 KiB block index.
+    /// @param outStartBlk Receives the starting global 4 KB block index.
     /// @param outRunLen Receives the exact allocated block count.
     /// @returns True when at least 1 block was allocated from the group.
     private func TryAllocateFromGroup(
@@ -975,8 +975,8 @@ public class AllocationGroupAllocator {
         return false
     }
 
-    /// Scans a 4 KiB bitmap read-only for the first zero bit below <paramref name="cap"/>.
-    /// @param bmpVaddr Mapped 4 KiB bitmap virtual base address.
+    /// Scans a 4 KB bitmap read-only for the first zero bit below <paramref name="cap"/>.
+    /// @param bmpVaddr Mapped 4 KB bitmap virtual base address.
     /// @param cap Valid block count in this group.
     /// @returns First zero bit index, or BlocksPerGroup if full.
     private func FindFirstFreeBitReadOnly(bmpVaddr uint64, cap uint64) uint64 {
@@ -996,8 +996,8 @@ public class AllocationGroupAllocator {
         return BlocksPerGroup
     }
 
-    /// Finds the first zero bit in a writable 4 KiB bitmap below <paramref name="cap"/> and marks it allocated.
-    /// @param bmpVaddr Mapped writable 4 KiB bitmap virtual base address.
+    /// Finds the first zero bit in a writable 4 KB bitmap below <paramref name="cap"/> and marks it allocated.
+    /// @param bmpVaddr Mapped writable 4 KB bitmap virtual base address.
     /// @param cap Valid block count in this group.
     /// @returns Claimed bit index, or BlocksPerGroup if full.
     private func FindAndClaimSingleFreeBit(bmpVaddr uint64, cap uint64) uint64 {

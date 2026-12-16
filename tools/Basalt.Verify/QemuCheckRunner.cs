@@ -129,7 +129,7 @@ namespace Basalt.Verify
         /// <summary>Launches headless QEMU with OVMF, optional NVMe disk, and optional Intel VT-d or AMD-Vi IOMMU, enforcing exit code 33.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="runMode">Mode label for log file naming.</param>
-        /// <param name="attachNvme">True to attach a dedicated 64 MiB raw NVMe namespace with serial=deadbeef.</param>
+        /// <param name="attachNvme">True to attach a dedicated 64 MB raw NVMe namespace with serial=deadbeef.</param>
         /// <param name="enableVtd">True to enable q35 split irqchip and intel-iommu with intremap, caching-mode, and EIM.</param>
         /// <param name="timeoutMs">Maximum wall-clock milliseconds allowed before killing QEMU.</param>
         /// <param name="attachVirtioGpu">True to attach a modern virtio-gpu-pci endpoint behind Intel VT-d (iommu_platform=on).</param>
@@ -624,7 +624,7 @@ namespace Basalt.Verify
             AssertSmpBringUpEvents(events, runMode);
             if (TelemetryParser.RequirePass(events, "memory_caps", "alloc_2m").GetUInt64("leaked") != 0)
             {
-                throw new InvalidOperationException("memory-caps 2MiB alloc leaked frames");
+                throw new InvalidOperationException("memory-caps 2MB alloc leaked frames");
             }
             TelemetryParser.RequirePass(events, "memory_caps", "task_a_phase1");
             if (TelemetryParser.RequirePass(events, "memory_caps", "task_b1_ro_pf").GetUInt64("vec") != 14)
@@ -1611,8 +1611,8 @@ namespace Basalt.Verify
         /// <param name="serialLog">Serial log destination path.</param>
         /// <param name="qmpSock">QMP UNIX socket path.</param>
         /// <param name="useKvm">True when KVM is available.</param>
-        /// <param name="usbInstallerImg">Optional 320 MiB USB installer disk image path.</param>
-        /// <param name="nvmeTargetImg">256 MiB dual-boot target NVMe disk image path.</param>
+        /// <param name="usbInstallerImg">Optional 320 MB USB installer disk image path.</param>
+        /// <param name="nvmeTargetImg">256 MB dual-boot target NVMe disk image path.</param>
         /// <param name="bootFromNvme">True to boot directly from NVMe (bootindex=1), false to boot from USB installer.</param>
         /// <returns>Configured <see cref="ProcessStartInfo"/>.</returns>
         private static ProcessStartInfo BuildSecBootQemuPsi(
@@ -1775,7 +1775,7 @@ namespace Basalt.Verify
                 byte[] espShaAfter = DualBootInstallerDiskHelper.ComputeFileSha256(hwEsp);
                 if (!nvmeShaAfter.AsSpan().SequenceEqual(nvmeShaBefore))
                 {
-                    throw new InvalidOperationException("READ-ONLY VIOLATION: profile=hwcheck modified bytes on the attached 64 MiB canary NVMe disk");
+                    throw new InvalidOperationException("READ-ONLY VIOLATION: profile=hwcheck modified bytes on the attached 64 MB canary NVMe disk");
                 }
                 if (!espShaAfter.AsSpan().SequenceEqual(espShaBefore))
                 {
@@ -2478,7 +2478,7 @@ namespace Basalt.Verify
             }
         }
 
-        /// <summary>Reads at most <paramref name="maxBytes"/> bytes from the start of a raw sparse disk image without materializing multi-GiB sparse regions.</summary>
+        /// <summary>Reads at most <paramref name="maxBytes"/> bytes from the start of a raw sparse disk image without materializing multi-GB sparse regions.</summary>
         /// <param name="diskPath">Raw disk image file path.</param>
         /// <param name="maxBytes">Maximum leading bytes to read.</param>
         /// <returns>Byte array holding the leading slice of the disk image.</returns>
@@ -2594,7 +2594,7 @@ namespace Basalt.Verify
             }
         }
 
-        /// <summary>Boots artifacts/basalt-base-esp.img with zero NVMe drives and one 64 MiB SATA AHCI drive, writes files before and after `service restart BLK.AHCI`, and verifies on-disk BasaltFS persistence.</summary>
+        /// <summary>Boots artifacts/basalt-base-esp.img with zero NVMe drives and one 64 MB SATA AHCI drive, writes files before and after `service restart BLK.AHCI`, and verifies on-disk BasaltFS persistence.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         private static void RunBaseSataBootCheck(string repoRoot)
         {

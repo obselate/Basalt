@@ -28,7 +28,7 @@ namespace Basalt.Kernel.Io
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct DmarDrhdUnit
     {
-        /// <summary>4 KiB-aligned MMIO register base physical address of this VT-d unit.</summary>
+        /// <summary>4 KB-aligned MMIO register base physical address of this VT-d unit.</summary>
         internal ulong RegisterBasePhys;
 
         /// <summary>PCI segment group served by this DRHD unit.</summary>
@@ -40,7 +40,7 @@ namespace Basalt.Kernel.Io
         /// <summary>Number of explicit PCI endpoint BDF device scopes recorded in <see cref="ExplicitScopeBdfs"/>.</summary>
         internal byte ScopeCount;
 
-        /// <summary>Size encoding from VT-d 4.0+ DRHD header (0 indicates at least 4 KiB).</summary>
+        /// <summary>Size encoding from VT-d 4.0+ DRHD header (0 indicates at least 4 KB).</summary>
         internal byte SizeEncoding;
 
         /// <summary>Number of explicit PCI sub-hierarchy bridge bus ranges recorded in <see cref="BridgeBusRanges"/>.</summary>
@@ -113,7 +113,7 @@ namespace Basalt.Kernel.Io
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct DmarRmrrRegion
     {
-        /// <summary>4 KiB-aligned inclusive base physical address of this reserved DMA region.</summary>
+        /// <summary>4 KB-aligned inclusive base physical address of this reserved DMA region.</summary>
         internal ulong BasePhys;
 
         /// <summary>Page-rounded inclusive limit physical address of this reserved DMA region.</summary>
@@ -189,7 +189,7 @@ namespace Basalt.Kernel.Io
     [StructLayout(LayoutKind.Sequential)]
     internal struct IortSmmuV3Unit
     {
-        /// <summary>4 KiB-aligned MMIO register base physical address of this SMMUv3 unit.</summary>
+        /// <summary>4 KB-aligned MMIO register base physical address of this SMMUv3 unit.</summary>
         internal ulong BasePhys;
 
         /// <summary>Byte offset of this SMMUv3 node inside the ACPI IORT table used to match PCI Root Complex ID mappings.</summary>
@@ -543,8 +543,8 @@ namespace Basalt.Kernel.Io
         /// <summary>Reports whether the half-open IOVA range [<paramref name="iovaStart"/>, <paramref name="iovaEndExclusive"/>) overlaps any RMRR region for <paramref name="bdf"/>.</summary>
         /// <param name="segment">PCI segment group number.</param>
         /// <param name="bdf">16-bit PCI Bus/Device/Function identifier.</param>
-        /// <param name="iovaStart">4 KiB-aligned inclusive start IOVA.</param>
-        /// <param name="iovaEndExclusive">4 KiB-aligned exclusive end IOVA.</param>
+        /// <param name="iovaStart">4 KB-aligned inclusive start IOVA.</param>
+        /// <param name="iovaEndExclusive">4 KB-aligned exclusive end IOVA.</param>
         /// <returns>True when any matching RMRR region overlaps the requested IOVA range.</returns>
         internal static bool DoesIovaOverlapRmrr(ushort segment, ushort bdf, ulong iovaStart, ulong iovaEndExclusive)
         {
@@ -794,7 +794,7 @@ namespace Basalt.Kernel.Io
         /// <param name="bus">PCI bus number (0..255).</param>
         /// <param name="dev">PCI device number (0..31).</param>
         /// <param name="func">PCI function number (0..7).</param>
-        /// <param name="regOffset">Byte offset inside the 4 KiB extended configuration space.</param>
+        /// <param name="regOffset">Byte offset inside the 4 KB extended configuration space.</param>
         /// <param name="ecamPhys">Receives the resolved physical MMIO address on success.</param>
         /// <returns>True when a matching MCFG segment covers the requested PCIe address.</returns>
         internal static bool TryResolveEcamAddress(

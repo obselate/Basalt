@@ -4,16 +4,16 @@ import Basalt.Sip.Common
 
 /// Drives Intel igb and igc PCIe Ethernet controllers (82576, I350, I210, I211, I225, I226) behind hardware IOMMU DMA and MSI-X/MSI interrupts.
 public shared class IntelIgbIgcDevice {
-    /// Virtual mapping base for PCIe BAR 0 MMIO registers (128 KiB).
+    /// Virtual mapping base for PCIe BAR 0 MMIO registers (128 KB).
     private const Bar0VirtBase uint64 = 0x0000008002000000UL
 
-    /// Virtual mapping base for the 128 KiB descriptor and packet DMA VMO.
+    /// Virtual mapping base for the 128 KB descriptor and packet DMA VMO.
     private const DmaVirtBase uint64 = 0x0000008003000000UL
 
-    /// Non-identity IOMMU IOVA base for the 128 KiB DMA VMO.
+    /// Non-identity IOMMU IOVA base for the 128 KB DMA VMO.
     private const DmaIovaBase uint64 = 0x0000000180000000UL
 
-    /// Total byte length of the DMA VMO (128 KiB).
+    /// Total byte length of the DMA VMO (128 KB).
     private const DmaVmoBytes uint64 = 131072UL
 
     /// Number of descriptors in both RX and TX queue 0 rings.
@@ -22,7 +22,7 @@ public shared class IntelIgbIgcDevice {
     /// Ring index wrap bitmask.
     private const RingMask uint32 = 15U
 
-    /// Byte stride of each RX and TX packet buffer (2 KiB).
+    /// Byte stride of each RX and TX packet buffer (2 KB).
     private const PacketSlotStride uint64 = 2048UL
 
     /// Offset of the 16-entry RXQ0 descriptor ring inside the DMA VMO.
@@ -31,10 +31,10 @@ public shared class IntelIgbIgcDevice {
     /// Offset of the 16-entry TXQ0 descriptor ring inside the DMA VMO.
     private const OffTxDesc uint64 = 0x1000UL
 
-    /// Base offset of the 16 x 2 KiB RX packet buffers inside the DMA VMO.
+    /// Base offset of the 16 x 2 KB RX packet buffers inside the DMA VMO.
     private const OffRxBufBase uint64 = 0x8000UL
 
-    /// Base offset of the 16 x 2 KiB TX packet buffers inside the DMA VMO.
+    /// Base offset of the 16 x 2 KB TX packet buffers inside the DMA VMO.
     private const OffTxBufBase uint64 = 0x10000UL
 
     /// Kernel-mediated MSI-X or MSI IRQ event handle bound to vector 0.
@@ -58,7 +58,7 @@ public shared class IntelIgbIgcDevice {
     /// Derived DeviceCap lease handle for the Intel igb/igc endpoint.
     private var _devCap uint64 = 0UL
 
-    /// 128 KiB DMA VMO handle bound into the NIC IOMMU domain.
+    /// 128 KB DMA VMO handle bound into the NIC IOMMU domain.
     private var _dmaVmo uint64 = 0UL
 
     /// Next software RX descriptor index to inspect for DD=1.

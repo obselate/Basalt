@@ -5,22 +5,22 @@ import Basalt.Sip.Heap
 
 /// Connects to GPU.VK and UI.COMP, renders two native Vulkan windows, exercises GPU driver crash recovery, and verifies GOP scanout parity.
 public shared class CompositorWindowClient {
-    /// Virtual mapping base for the client-owned 4 KiB GPU.VK session ring.
+    /// Virtual mapping base for the client-owned 4 KB GPU.VK session ring.
     private const GpuRingBase uint64 = 0x0000008005000000UL
 
-    /// Virtual mapping base for the client-owned 4 KiB UI.COMP session ring.
+    /// Virtual mapping base for the client-owned 4 KB UI.COMP session ring.
     private const CompRingBase uint64 = 0x0000008005010000UL
 
-    /// Virtual mapping base for the 16 KiB client Vulkan command buffer VMO.
+    /// Virtual mapping base for the 16 KB client Vulkan command buffer VMO.
     private const CmdBufBase uint64 = 0x0000008005100000UL
 
-    /// Virtual mapping base for the 4 KiB client Vulkan timeline semaphore VMO.
+    /// Virtual mapping base for the 4 KB client Vulkan timeline semaphore VMO.
     private const TimelineBase uint64 = 0x0000008005110000UL
 
     /// Virtual mapping base for read-only UEFI GOP write-combining verification mapping.
     private const GopVerifyBase uint64 = 0x0000008006000000UL
 
-    /// Byte length of the client Vulkan command buffer VMO (16 KiB).
+    /// Byte length of the client Vulkan command buffer VMO (16 KB).
     private const CmdBufBytes uint64 = 16384UL
 
     /// Page-aligned byte length for Window A (320 x 200 x 4 = 256,000 B -> 63 pages = 258,048 B).
@@ -29,7 +29,7 @@ public shared class CompositorWindowClient {
     /// Page-aligned byte length for Window B (280 x 180 x 4 = 201,600 B -> 50 pages = 204,800 B).
     private const WinBBytes uint64 = 204800UL
 
-    /// Maximum UEFI GOP bytes mapped read-only for scanline verification (16 MiB for HiDPI pitches).
+    /// Maximum UEFI GOP bytes mapped read-only for scanline verification (16 MB for HiDPI pitches).
     private const MaxGopVerifyBytes uint64 = 16777216UL
 
     /// Inline 8-byte ASCII chunk 0 for Window A title "BASALT.HUD".
@@ -842,8 +842,8 @@ public shared class CompositorWindowClient {
     /// @param gpuRingVmo GPU.VK client session ring VMO, or 0.
     /// @param compEp UI.COMP client session endpoint, or 0.
     /// @param compRingVmo UI.COMP client session ring VMO, or 0.
-    /// @param cmdVmo Client 16 KiB command buffer VMO, or 0.
-    /// @param tlVmo Client 4 KiB timeline semaphore VMO, or 0.
+    /// @param cmdVmo Client 16 KB command buffer VMO, or 0.
+    /// @param tlVmo Client 4 KB timeline semaphore VMO, or 0.
     /// @param winAVmo Window A root swapchain VMO, or 0.
     /// @param winBVmo Window B root swapchain VMO, or 0.
     private func CleanupAll(

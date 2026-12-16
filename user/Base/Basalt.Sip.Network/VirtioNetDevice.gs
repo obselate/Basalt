@@ -4,25 +4,25 @@ import Basalt.Sip.Common
 
 /// Drives modern VirtIO 1.0 PCIe virtio-net-pci behind Intel VT-d DMA and remapped MSI-X RX/TX split virtqueues.
 public shared class VirtioNetDevice {
-    /// Virtual mapping base for PCIe BAR 4 (16 KiB VirtIO modern capability aperture).
+    /// Virtual mapping base for PCIe BAR 4 (16 KB VirtIO modern capability aperture).
     public const Bar4VirtBase uint64 = 0x0000008002000000UL
 
-    /// Virtual mapping base for the 128 KiB VirtIO-Net queue and packet DMA VMO.
+    /// Virtual mapping base for the 128 KB VirtIO-Net queue and packet DMA VMO.
     public const DmaVirtBase uint64 = 0x0000008003000000UL
 
-    /// Non-identity VT-d IOVA base for the 128 KiB VirtIO-Net DMA VMO.
+    /// Non-identity VT-d IOVA base for the 128 KB VirtIO-Net DMA VMO.
     public const DmaIovaBase uint64 = 0x0000000180000000UL
 
-    /// Byte length of the VirtIO-Net DMA VMO (128 KiB).
+    /// Byte length of the VirtIO-Net DMA VMO (128 KB).
     public const DmaVmoBytes uint64 = 131072UL
 
-    /// Virtual scratch buffer inside the DMA VMO used by Ipv4Stack for Ethernet frame assembly (2 KiB).
+    /// Virtual scratch buffer inside the DMA VMO used by Ipv4Stack for Ethernet frame assembly (2 KB).
     public const TxBuildScratchVirt uint64 = DmaVirtBase + 0x18000UL
 
     /// Number of pre-posted RX and TX packet slots.
     private const PacketSlotCount uint16 = 16U
 
-    /// Byte stride of each RX and TX packet buffer (2 KiB).
+    /// Byte stride of each RX and TX packet buffer (2 KB).
     private const PacketSlotStride uint64 = 2048UL
 
     /// VirtIO 1.0 virtio_net_hdr_v1 byte length when VIRTIO_F_VERSION_1 is negotiated.
@@ -73,7 +73,7 @@ public shared class VirtioNetDevice {
     /// Derived DeviceCap lease handle for virtio-net-pci.
     private var _devCap uint64 = 0UL
 
-    /// 128 KiB DMA VMO handle bound into the NIC's IOMMU domain.
+    /// 128 KB DMA VMO handle bound into the NIC's IOMMU domain.
     private var _dmaVmo uint64 = 0UL
 
     /// Kernel-mediated MSI-X IRQ event handle for VirtIO config vector 0.

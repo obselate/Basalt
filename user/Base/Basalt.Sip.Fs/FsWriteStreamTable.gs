@@ -3,7 +3,7 @@ package Basalt.Sip.Fs
 import Basalt.Sip.Common
 import Basalt.Sip.Heap
 
-/// Tracks up to 8 concurrent uncommitted chunked multi-GiB write streams with automatic rollback and extent cleanup on client disconnect.
+/// Tracks up to 8 concurrent uncommitted chunked multi-GB write streams with automatic rollback and extent cleanup on client disconnect.
 public class FsWriteStreamTable {
     /// Maximum concurrent open write streams supported across all connected sessions.
     public const MaxStreams int32 = 8

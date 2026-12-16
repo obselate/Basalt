@@ -10,22 +10,22 @@ namespace Basalt.Verify
     /// <summary>Constructs deterministic GPT/FAT32 USB installer, dual-boot target, and Secure Boot enrollment disk images and validates non-destructive preservation.</summary>
     internal static class DualBootInstallerDiskHelper
     {
-        /// <summary>Starting LBA of the 48 MiB pre-existing dual-boot FAT32 EFI System Partition.</summary>
+        /// <summary>Starting LBA of the 48 MB pre-existing dual-boot FAT32 EFI System Partition.</summary>
         internal const ulong TargetEspFirstLba = 2048UL;
 
-        /// <summary>Sector count of the 48 MiB pre-existing dual-boot FAT32 EFI System Partition (98,304 sectors).</summary>
+        /// <summary>Sector count of the 48 MB pre-existing dual-boot FAT32 EFI System Partition (98,304 sectors).</summary>
         internal const ulong TargetEspSectorCount = 98304UL;
 
-        /// <summary>Starting LBA of the 32 MiB foreign Windows Basic Data canary partition.</summary>
+        /// <summary>Starting LBA of the 32 MB foreign Windows Basic Data canary partition.</summary>
         internal const ulong TargetForeignFirstLba = TargetEspFirstLba + TargetEspSectorCount;
 
-        /// <summary>Sector count of the 32 MiB foreign Windows Basic Data canary partition (65,536 sectors).</summary>
+        /// <summary>Sector count of the 32 MB foreign Windows Basic Data canary partition (65,536 sectors).</summary>
         internal const ulong TargetForeignSectorCount = 65536UL;
 
-        /// <summary>Total 512-byte sectors in the 256 MiB dual-boot target disk image.</summary>
+        /// <summary>Total 512-byte sectors in the 256 MB dual-boot target disk image.</summary>
         internal const ulong TargetDiskTotalSectors = 524288UL;
 
-        /// <summary>Total 512-byte sectors in the 320 MiB live USB installer image (254 MiB ESP + 64 MiB BasaltFS partition).</summary>
+        /// <summary>Total 512-byte sectors in the 320 MB live USB installer image (254 MB ESP + 64 MB BasaltFS partition).</summary>
         internal const ulong UsbInstallerTotalSectors = 655360UL;
 
         /// <summary>UEFI EFI System Partition type GUID (C12A7328-F81F-11D2-BA4B-00A0C93EC93B) in mixed-endian GPT layout.</summary>
@@ -52,9 +52,9 @@ namespace Basalt.Verify
         /// <summary>Deterministic 4,096-byte canary stored in \EFI\Microsoft\Boot\bootmgfw.efi on the dual-boot target ESP.</summary>
         private static readonly byte[] BootMgfwCanary = BuildBootMgfwCanary();
 
-        /// <summary>Builds a 320 MiB GPT live USB installer disk wrapping the signed 254 MiB Base OS ESP plus a 64 MiB BasaltFS v2 partition.</summary>
-        /// <param name="baseEspPath">Existing signed 256 MiB Base OS ESP raw disk image path.</param>
-        /// <param name="usbDiskPath">Destination 320 MiB live USB disk image path.</param>
+        /// <summary>Builds a 320 MB GPT live USB installer disk wrapping the signed 254 MB Base OS ESP plus a 64 MB BasaltFS v2 partition.</summary>
+        /// <param name="baseEspPath">Existing signed 256 MB Base OS ESP raw disk image path.</param>
+        /// <param name="usbDiskPath">Destination 320 MB live USB disk image path.</param>
         internal static void BuildUsbInstallerDisk(string baseEspPath, string usbDiskPath)
         {
             if (File.Exists(usbDiskPath))
@@ -102,9 +102,9 @@ namespace Basalt.Verify
             fs.Flush(flushToDisk: false);
         }
 
-        /// <summary>Builds a 256 MiB dual-boot GPT target disk containing a 48 MiB FAT32 ESP with \EFI\Microsoft\Boot\bootmgfw.efi, a 32 MiB foreign Basic Data partition canary, and ~174 MiB unallocated space.</summary>
-        /// <param name="diskPath">Destination 256 MiB target raw disk image path.</param>
-        /// <param name="foreignCanarySha256">Receives the SHA-256 digest of the entire 32 MiB foreign Basic Data partition.</param>
+        /// <summary>Builds a 256 MB dual-boot GPT target disk containing a 48 MB FAT32 ESP with \EFI\Microsoft\Boot\bootmgfw.efi, a 32 MB foreign Basic Data partition canary, and ~174 MB unallocated space.</summary>
+        /// <param name="diskPath">Destination 256 MB target raw disk image path.</param>
+        /// <param name="foreignCanarySha256">Receives the SHA-256 digest of the entire 32 MB foreign Basic Data partition.</param>
         internal static void BuildDualBootTargetDisk(string diskPath, out byte[] foreignCanarySha256)
         {
             if (File.Exists(diskPath))
@@ -175,9 +175,9 @@ namespace Basalt.Verify
             fs.Flush(flushToDisk: false);
         }
 
-        /// <summary>Creates a 64 MiB FAT32 ESP containing SECENROL.EFI as \EFI\BOOT\BOOTX64.EFI alongside DB.AUTH, KEK.AUTH, and PK.AUTH.</summary>
+        /// <summary>Creates a 64 MB FAT32 ESP containing SECENROL.EFI as \EFI\BOOT\BOOTX64.EFI alongside DB.AUTH, KEK.AUTH, and PK.AUTH.</summary>
         /// <param name="repoRoot">Repository root containing artifacts/obj/SECENROL.EFI and artifacts/secboot/*.auth.</param>
-        /// <param name="enrolEspPath">Destination 64 MiB raw GPT disk path.</param>
+        /// <param name="enrolEspPath">Destination 64 MB raw GPT disk path.</param>
         internal static void BuildSecBootEnrollmentEsp(string repoRoot, string enrolEspPath)
         {
             if (File.Exists(enrolEspPath))
@@ -254,8 +254,8 @@ namespace Basalt.Verify
         }
 
         /// <summary>Verifies dual-boot non-destructive preservation (foreign Basic Data SHA-256, bootmgfw.efi canary, carved BasaltFS GPT partition, and installed A/B ESP binaries).</summary>
-        /// <param name="diskPath">Installed 256 MiB target disk image path.</param>
-        /// <param name="expectedForeignSha256">SHA-256 of the 32 MiB foreign Basic Data partition recorded prior to install.</param>
+        /// <param name="diskPath">Installed 256 MB target disk image path.</param>
+        /// <param name="expectedForeignSha256">SHA-256 of the 32 MB foreign Basic Data partition recorded prior to install.</param>
         /// <param name="isArm64">True for BOOTAA64.EFI, false for BOOTX64.EFI.</param>
         internal static void VerifyDualBootPreservationAndInstall(string diskPath, byte[] expectedForeignSha256, bool isArm64)
         {
@@ -347,7 +347,7 @@ namespace Basalt.Verify
         }
 
         /// <summary>Deletes \EFI\BASALT\SUPERVISOR.EXE from Partition 1 of <paramref name="diskPath"/> while preserving \EFI\BASALT.PREV\ to exercise A/B Slot B fallback.</summary>
-        /// <param name="diskPath">Installed 256 MiB target disk image path.</param>
+        /// <param name="diskPath">Installed 256 MB target disk image path.</param>
         internal static void DeleteSlotASupervisorOnEsp(string diskPath)
         {
             using var fs = new FileStream(diskPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
@@ -397,11 +397,11 @@ namespace Basalt.Verify
             espSha256 = ComputeFileSha256(dstEspPath);
         }
 
-        /// <summary>Creates a deterministic PRNG-filled raw canary disk image of <paramref name="sizeMiB"/> MiB and returns its SHA-256 digest.</summary>
+        /// <summary>Creates a deterministic PRNG-filled raw canary disk image of <paramref name="sizeMB"/> MB and returns its SHA-256 digest.</summary>
         /// <param name="diskPath">Destination raw disk path.</param>
-        /// <param name="sizeMiB">Disk size in MiB.</param>
+        /// <param name="sizeMB">Disk size in MB.</param>
         /// <param name="diskSha256">Receives the full-file SHA-256 digest of the canary disk.</param>
-        internal static void BuildCanaryRawDisk(string diskPath, int sizeMiB, out byte[] diskSha256)
+        internal static void BuildCanaryRawDisk(string diskPath, int sizeMB, out byte[] diskSha256)
         {
             if (File.Exists(diskPath))
             {
@@ -411,7 +411,7 @@ namespace Basalt.Verify
             ulong rng = 0x48574348_45434B31UL;
             using (var fs = new FileStream(diskPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                for (int m = 0; m < sizeMiB; m++)
+                for (int m = 0; m < sizeMB; m++)
                 {
                     for (int i = 0; i < chunk.Length; i += 8)
                     {
@@ -1021,7 +1021,7 @@ namespace Basalt.Verify
         /// <param name="entriesLba">Starting LBA of the 128-entry partition array.</param>
         /// <param name="lastUsable">Last usable LBA on the disk.</param>
         /// <param name="diskGuid">16-byte disk GUID.</param>
-        /// <param name="entriesCrc">IEEE CRC-32 of the 16 KiB partition entry array.</param>
+        /// <param name="entriesCrc">IEEE CRC-32 of the 16 KB partition entry array.</param>
         /// <returns>Checksummed 512-byte GPT header sector.</returns>
         private static byte[] BuildGptHeader(ulong myLba, ulong altLba, ulong entriesLba, ulong lastUsable, byte[] diskGuid, uint entriesCrc)
         {

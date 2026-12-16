@@ -4,10 +4,10 @@ import Basalt.Sip.Common
 
 /// Zero-allocation Ring-3 root serial telemetry and kernel audit command client backed by the root control VMO.
 public shared class RootSystemConsole {
-    /// Byte offset of the 1024-byte ASCII serial log staging buffer inside the 4 KiB root control VMO.
+    /// Byte offset of the 1024-byte ASCII serial log staging buffer inside the 4 KB root control VMO.
     private const SerialBufOffset uint64 = 0x400UL
 
-    /// Byte offset of the 32-byte temporary decimal digit scratch buffer inside the 4 KiB root control VMO.
+    /// Byte offset of the 32-byte temporary decimal digit scratch buffer inside the 4 KB root control VMO.
     private const ScratchDigitsOffset uint64 = 0x800UL
 
     /// Maximum ASCII bytes written per Ring-0 serial command flush.
@@ -16,7 +16,7 @@ public shared class RootSystemConsole {
     /// Root task service channel endpoint paired with the Ring-0 BSP service loop.
     private var _serviceEp uint64 = 0UL
 
-    /// Virtual base address of the 4 KiB root control and telemetry VMO.
+    /// Virtual base address of the 4 KB root control and telemetry VMO.
     private var _resultVaddr uint64 = 0UL
 
     /// Current byte cursor inside the serial staging buffer.
@@ -24,7 +24,7 @@ public shared class RootSystemConsole {
 
     /// Initializes the root system console with the kernel service endpoint and control VMO base address.
     /// @param serviceEp Root task service channel endpoint handle.
-    /// @param resultVaddr Virtual base address of the 4 KiB root control VMO.
+    /// @param resultVaddr Virtual base address of the 4 KB root control VMO.
     public func Init(serviceEp uint64, resultVaddr uint64) void {
         _serviceEp = serviceEp
         _resultVaddr = resultVaddr

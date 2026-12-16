@@ -5,25 +5,25 @@ import System.Runtime.InteropServices
 
 /// Sample dual-architecture Ring-3 G# NativeAOT `.bpkg` service (`SVC.KV`) demonstrating scoped `/apps/<id>` storage, Supervisor capability filtering, and live crash respawn from BasaltFS v2.
 public shared class KeyValueServiceProgram {
-    /// Virtual base address for the 4 KiB Supervisor control session ring.
+    /// Virtual base address for the 4 KB Supervisor control session ring.
     private const CtrlRingBase uint64 = 0x0000008003000000UL
 
-    /// Virtual base address for the 4 KiB filtered SUP.DIR session ring.
+    /// Virtual base address for the 4 KB filtered SUP.DIR session ring.
     private const DirRingBase uint64 = 0x0000008003010000UL
 
-    /// Virtual base address for the 4 KiB scoped `/apps/<id>` FS.ROOT session ring.
+    /// Virtual base address for the 4 KB scoped `/apps/<id>` FS.ROOT session ring.
     private const AppFsRingBase uint64 = 0x0000008003020000UL
 
-    /// Virtual base address for the 4 KiB WaitSetWait handle-array VMO.
+    /// Virtual base address for the 4 KB WaitSetWait handle-array VMO.
     private const WaitArrayBase uint64 = 0x0000008003030000UL
 
-    /// Virtual base address for temporary 4 KiB file read/write scratch VMO mappings.
+    /// Virtual base address for temporary 4 KB file read/write scratch VMO mappings.
     private const ScratchVaddr uint64 = 0x0000008003040000UL
 
     /// Virtual base address for temporary ephemeral NET.IP connection check ring.
     private const NetCheckRingBase uint64 = 0x0000008003050000UL
 
-    /// Virtual base address for up to 4 concurrent client session rings (4 KiB each).
+    /// Virtual base address for up to 4 concurrent client session rings (4 KB each).
     private const ClientRingsBase uint64 = 0x0000008003100000UL
 
     /// Maximum concurrent `SVC.KV` client sessions.
@@ -222,7 +222,7 @@ public shared class KeyValueServiceProgram {
         CleanupAndExit(ctrlRingVmo, dirRingVmo, appFsRingVmo, waitVmo)
     }
 
-    /// Accepts one brokered client session endpoint and 4 KiB ring VMO grant from Supervisor.
+    /// Accepts one brokered client session endpoint and 4 KB ring VMO grant from Supervisor.
     /// @param ctrlEp Supervisor control channel endpoint handle.
     /// @returns RpcOk on success, or an explicit negative RPC error code.
     private func AcceptClient(ctrlEp uint64) int32 {
@@ -560,7 +560,7 @@ public shared class KeyValueServiceProgram {
     }
 
     /// Writes an ASCII literal into a session ring's upper path slot (`+0x840`).
-    /// @param ringAddr Mapped 4 KiB session ring base address.
+    /// @param ringAddr Mapped 4 KB session ring base address.
     /// @param lit ASCII string literal.
     /// @returns True when written cleanly.
     private func WriteRingLiteral(ringAddr uint64, lit string) bool {
@@ -573,7 +573,7 @@ public shared class KeyValueServiceProgram {
         return true
     }
 
-    /// Closes one client slot's channel endpoint and unmaps its 4 KiB session ring VMO.
+    /// Closes one client slot's channel endpoint and unmaps its 4 KB session ring VMO.
     /// @param slot Client slot index (0..3).
     private func CloseClientSlot(slot int32) void {
         if _clientEp[slot] != 0UL {
@@ -626,7 +626,7 @@ public shared class KeyValueServiceProgram {
 
     /// Returns the mapped virtual base address for client session ring <paramref name="slot"/>.
     /// @param slot Client slot index (0..3).
-    /// @returns 4 KiB-aligned virtual base address.
+    /// @returns 4 KB-aligned virtual base address.
     private func ClientRingVaddr(slot int32) uint64 -> ClientRingsBase + (uint64(slot) * 4096UL)
 
     /// Allocates the next monotonic outbound RPC request identifier.

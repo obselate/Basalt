@@ -2,12 +2,12 @@ package Basalt.Sip.KernelChecks
 
 import Basalt.Sip.Common
 
-/// Ring-3 verification suite for 2 MiB VMO allocation, capability attenuation, revocation, FreezeOnFault, PML4[0] isolation, and seeded fuzzing.
+/// Ring-3 verification suite for 2 MB VMO allocation, capability attenuation, revocation, FreezeOnFault, PML4[0] isolation, and seeded fuzzing.
 public shared class VirtualMemoryCapabilityCheck {
     /// Logical telemetry stage identifier emitted by this check suite.
     private const StageName string = "memory_caps"
 
-    /// Fixed Ring-3 virtual base used to map the 2 MiB VMO allocation test.
+    /// Fixed Ring-3 virtual base used to map the 2 MB VMO allocation test.
     private const LargeVmoBase uint64 = 0x0000008002000000UL
 
     /// Fixed Ring-3 virtual base of the shared sync VMO coordinating Task A and Task B workers.
@@ -51,8 +51,8 @@ public shared class VirtualMemoryCapabilityCheck {
         return true
     }
 
-    /// Allocates, touches, unmaps, and destroys a 2 MiB VMO verifying zero frame leaks.
-    /// @returns True when 2 MiB allocation and full frame reclamation succeeded.
+    /// Allocates, touches, unmaps, and destroys a 2 MB VMO verifying zero frame leaks.
+    /// @returns True when 2 MB allocation and full frame reclamation succeeded.
     private func RunAlloc2MCheck() bool {
         let _ = KernelTelemetryClient.RequestAudit()
         let beforeFree = KernelTelemetryClient.ReadSlot(50UL)

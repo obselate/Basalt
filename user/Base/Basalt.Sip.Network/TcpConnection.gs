@@ -4,19 +4,19 @@ import Basalt.Sip.Common
 
 /// Reliable single-stream RFC 9293 TCP client supporting multi-segment transfers, 250 ms tickless RTO retransmission, 4-slot out-of-order segment reassembly, and clean FIN/RST teardown.
 public shared class TcpConnection {
-    /// Virtual base address of the 128 KiB TCP RX ring and out-of-order reorder VMO.
+    /// Virtual base address of the 128 KB TCP RX ring and out-of-order reorder VMO.
     private const WorkVaddr uint64 = 0x0000008001040000UL
 
-    /// Total byte size of the TCP work VMO (128 KiB).
+    /// Total byte size of the TCP work VMO (128 KB).
     private const WorkVmoBytes uint64 = 131072UL
 
-    /// Size of the in-order circular RX stream buffer inside WorkVaddr (64 KiB, power of two).
+    /// Size of the in-order circular RX stream buffer inside WorkVaddr (64 KB, power of two).
     private const RxRingSize uint32 = 65536U
 
-    /// Index mask for the 64 KiB circular RX stream buffer.
+    /// Index mask for the 64 KB circular RX stream buffer.
     private const RxRingMask uint32 = 65535U
 
-    /// Base offset inside WorkVaddr for the 4-slot out-of-order reorder buffer (4 x 2 KiB).
+    /// Base offset inside WorkVaddr for the 4-slot out-of-order reorder buffer (4 x 2 KB).
     private const OffOooBase uint64 = 0x10000UL
 
     /// Maximum payload bytes stored in one out-of-order reorder slot.
@@ -40,7 +40,7 @@ public shared class TcpConnection {
     /// True if the remote peer aborted the connection with RST.
     public var PeerReset bool = false
 
-    /// Backing 128 KiB VMO handle for the RX stream ring and out-of-order reorder slots.
+    /// Backing 128 KB VMO handle for the RX stream ring and out-of-order reorder slots.
     private var _workVmo uint64 = 0UL
 
     /// Resolved 48-bit next-hop Ethernet MAC address.
@@ -85,7 +85,7 @@ public shared class TcpConnection {
     /// Non-zero when the buffered out-of-order segment also carried FIN.
     private var _oooFin[]uint32 = [4]uint32{}
 
-    /// Ensures the 128 KiB TCP RX stream and reorder VMO is created and mapped.
+    /// Ensures the 128 KB TCP RX stream and reorder VMO is created and mapped.
     /// @returns True when the working VMO is mapped and ready.
     public func EnsureInitialized() bool {
         if _workVmo != 0UL {
@@ -110,7 +110,7 @@ public shared class TcpConnection {
         return true
     }
 
-    /// Unmaps and revokes the 128 KiB TCP working VMO during NET.EXE shutdown.
+    /// Unmaps and revokes the 128 KB TCP working VMO during NET.EXE shutdown.
     public func Shutdown() void {
         IsConnected = false
         PeerClosed = false
@@ -546,7 +546,7 @@ public shared class TcpConnection {
         }
     }
 
-    /// Appends <paramref name="len"/> bytes into the 64 KiB circular RX stream buffer.
+    /// Appends <paramref name="len"/> bytes into the 64 KB circular RX stream buffer.
     /// @param srcAddr Source mapped virtual address.
     /// @param len Byte count to append.
     private func PushRxRing(srcAddr uint64, len uint32) void {
@@ -565,7 +565,7 @@ public shared class TcpConnection {
         }
     }
 
-    /// Removes <paramref name="len"/> bytes from the 64 KiB circular RX stream buffer into <paramref name="dstAddr"/>.
+    /// Removes <paramref name="len"/> bytes from the 64 KB circular RX stream buffer into <paramref name="dstAddr"/>.
     /// @param dstAddr Writable destination virtual address.
     /// @param len Byte count to pop.
     private func PopRxRing(dstAddr uint64, len uint32) void {

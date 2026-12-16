@@ -72,10 +72,10 @@ namespace Basalt.Kernel.Io
         /// <summary>Maximum physical PCIe address accepted for higher-half kernel direct mapping.</summary>
         internal const ulong MaxDirectMapMmioPhys = 0x0000_7FFF_0000_0000UL;
 
-        /// <summary>Maximum physical PCIe BAR address accepted for 64-bit Ring-3 MMIO mapping (64 TiB).</summary>
+        /// <summary>Maximum physical PCIe BAR address accepted for 64-bit Ring-3 MMIO mapping (64 TB).</summary>
         internal const ulong MaxRing3BarPhys = 1UL << 46;
 
-        /// <summary>Maximum PCIe BAR aperture size accepted during discovery (64 GiB resizable BAR floor).</summary>
+        /// <summary>Maximum PCIe BAR aperture size accepted during discovery (64 GB resizable BAR floor).</summary>
         internal const ulong MaxBarByteSize = 64UL * 1024UL * 1024UL * 1024UL;
 
         /// <summary>Builds a 16-bit PCI Bus/Device/Function requester identifier.</summary>
@@ -175,7 +175,7 @@ namespace Basalt.Kernel.Io
         }
 
         /// <summary>Sizes 32-bit and 64-bit Memory BARs, parses MSI and MSI-X capabilities, and disables bus-master DMA on an endpoint.</summary>
-        /// <param name="ecamFuncPhys">Physical base address of the endpoint's 4 KiB ECAM function space.</param>
+        /// <param name="ecamFuncPhys">Physical base address of the endpoint's 4 KB ECAM function space.</param>
         /// <param name="desc">Device descriptor populated with BAR geometry and MSI-X metadata.</param>
         internal static void ProbeBarsAndCapabilities(ulong ecamFuncPhys, ref DeviceDescriptor desc)
         {
@@ -535,10 +535,10 @@ namespace Basalt.Kernel.Io
             KernelPlatform.WriteMmioU16(ecamFuncPhys + msiCapOffset + 2u, (ushort)(disabledCtrl | 0x0001u));
         }
 
-        /// <summary>Determines whether a 4 KiB page at <paramref name="pageOffsetInBar"/> overlaps the device MSI-X Table or PBA.</summary>
+        /// <summary>Determines whether a 4 KB page at <paramref name="pageOffsetInBar"/> overlaps the device MSI-X Table or PBA.</summary>
         /// <param name="dev">Device descriptor containing parsed MSI-X BAR indices and offsets.</param>
         /// <param name="barIndex">PCI BAR index (0..5) being mapped.</param>
-        /// <param name="pageOffsetInBar">4 KiB-aligned byte offset inside <paramref name="barIndex"/>.</param>
+        /// <param name="pageOffsetInBar">4 KB-aligned byte offset inside <paramref name="barIndex"/>.</param>
         /// <returns>True when the page overlaps kernel-mediated MSI-X Table or PBA storage and must stay unmapped in Ring 3.</returns>
         internal static bool DoesPageOverlapMsix(in DeviceDescriptor dev, uint barIndex, ulong pageOffsetInBar)
         {

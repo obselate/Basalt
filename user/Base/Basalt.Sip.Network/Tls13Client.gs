@@ -4,19 +4,19 @@ import Basalt.Sip.Common
 
 /// Pure-G# RFC 8446 TLS 1.3 client supporting X25519 key exchange, Ed25519 X.509v3 certificate verification, TLS_CHACHA20_POLY1305_SHA256 (0x1303), and TLS_AES_128_GCM_SHA256 (0x1301).
 public shared class Tls13Client {
-    /// Virtual mapping base for the 64 KiB TLS record and handshake staging VMO.
+    /// Virtual mapping base for the 64 KB TLS record and handshake staging VMO.
     private const WorkVaddr uint64 = 0x0000008001060000UL
 
-    /// Total byte length of the TLS working VMO (64 KiB).
+    /// Total byte length of the TLS working VMO (64 KB).
     private const WorkVmoBytes uint64 = 65536UL
 
-    /// Offset inside WorkVaddr for inbound encrypted/plaintext TLS record staging (20 KiB).
+    /// Offset inside WorkVaddr for inbound encrypted/plaintext TLS record staging (20 KB).
     private const OffRecBuf uint64 = 0x0000UL
 
-    /// Offset inside WorkVaddr for outbound TLS record assembly (20 KiB).
+    /// Offset inside WorkVaddr for outbound TLS record assembly (20 KB).
     private const OffTxBuf uint64 = 0x5000UL
 
-    /// Offset inside WorkVaddr for reassembled server handshake messages (24 KiB).
+    /// Offset inside WorkVaddr for reassembled server handshake messages (24 KB).
     private const OffHsBuf uint64 = 0xA000UL
 
     /// Maximum reassembled server handshake buffer capacity in bytes.
@@ -25,7 +25,7 @@ public shared class Tls13Client {
     /// Negotiated TLS 1.3 cipher suite (0x1303 = ChaCha20-Poly1305, 0x1301 = AES-128-GCM).
     public var NegotiatedCipher uint16 = 0U
 
-    /// Backing 64 KiB TLS working VMO handle.
+    /// Backing 64 KB TLS working VMO handle.
     private var _workVmo uint64 = 0UL
 
     /// Monotonic entropy counter mixed into ClientHello random and X25519 ephemeral key generation.
@@ -67,7 +67,7 @@ public shared class Tls13Client {
     /// Remaining unread decrypted application data bytes in OffRecBuf.
     private var _appUnreadLen uint32 = 0U
 
-    /// Ensures the 64 KiB TLS working VMO is created and mapped.
+    /// Ensures the 64 KB TLS working VMO is created and mapped.
     /// @returns True when mapped cleanly.
     public func EnsureInitialized() bool {
         if _workVmo != 0UL {
@@ -92,7 +92,7 @@ public shared class Tls13Client {
         return true
     }
 
-    /// Releases the 64 KiB TLS working VMO during NET.EXE shutdown.
+    /// Releases the 64 KB TLS working VMO during NET.EXE shutdown.
     public func Shutdown() void {
         if _workVmo != 0UL {
             let _ = SipAbi.VmoUnmap(0UL, _workVmo, WorkVaddr, 0UL, WorkVmoBytes)

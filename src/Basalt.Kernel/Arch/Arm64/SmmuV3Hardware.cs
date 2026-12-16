@@ -31,22 +31,22 @@ namespace Basalt.Kernel.Arch.Arm64
         /// <summary>Current 32-bit producer index written to SMMU_CMDQ_PROD.</summary>
         internal uint CmdqProd;
 
-        /// <summary>4 KiB-aligned physical MMIO base address of the 128 KiB SMMUv3 register aperture.</summary>
+        /// <summary>4 KB-aligned physical MMIO base address of the 128 KB SMMUv3 register aperture.</summary>
         internal ulong MmioBasePhys;
 
-        /// <summary>Physical address of the 4 KiB L1 Stream Table (256 8-byte L1 descriptors covering 65,536 StreamIDs with SPLIT=8).</summary>
+        /// <summary>Physical address of the 4 KB L1 Stream Table (256 8-byte L1 descriptors covering 65,536 StreamIDs with SPLIT=8).</summary>
         internal ulong StrtabL1Phys;
 
-        /// <summary>Physical address of the 4 KiB Command Queue (256 16-byte commands, LOG2SIZE=8).</summary>
+        /// <summary>Physical address of the 4 KB Command Queue (256 16-byte commands, LOG2SIZE=8).</summary>
         internal ulong CmdqPhys;
 
-        /// <summary>Physical address of the 4 KiB Event Queue (128 32-byte events, LOG2SIZE=7).</summary>
+        /// <summary>Physical address of the 4 KB Event Queue (128 32-byte events, LOG2SIZE=7).</summary>
         internal ulong EvtqPhys;
 
-        /// <summary>Physical address of the pre-allocated 4 KiB Context Descriptor pool holding 64 64-byte CDs.</summary>
+        /// <summary>Physical address of the pre-allocated 4 KB Context Descriptor pool holding 64 64-byte CDs.</summary>
         internal ulong CdPoolPhys;
 
-        /// <summary>Physical address of a permanently zeroed 4 KiB default-deny translation root so unbound endpoints record F_TRANSLATION faults.</summary>
+        /// <summary>Physical address of a permanently zeroed 4 KB default-deny translation root so unbound endpoints record F_TRANSLATION faults.</summary>
         internal ulong DummyRootPhys;
     }
 
@@ -481,7 +481,7 @@ namespace Basalt.Kernel.Arch.Arm64
         /// <param name="unitIndex">Owning SMMUv3 unit index.</param>
         /// <param name="bdf">16-bit PCI Bus/Device/Function requester identifier.</param>
         /// <param name="domainId">Non-zero hardware ASID/domain identifier.</param>
-        /// <param name="slptRootPhys">4 KiB physical root address of the first-level VMSAv8-64 table, or 0 when clearing.</param>
+        /// <param name="slptRootPhys">4 KB physical root address of the first-level VMSAv8-64 table, or 0 when clearing.</param>
         /// <param name="agawCode">Unused on ARM64 (4-level 48-bit table always active).</param>
         /// <param name="present">True to install the active domain translation, or false to revert to RMRR or default-deny.</param>
         /// <returns>True once SMMUv3 CMD_SYNC completed.</returns>
@@ -577,8 +577,8 @@ namespace Basalt.Kernel.Arch.Arm64
         /// <summary>Executes a page-selective or ASID-selective SMMUv3 TLB invalidation.</summary>
         /// <param name="unitIndex">Owning SMMUv3 unit index.</param>
         /// <param name="domainId">Non-zero ASID/domain identifier.</param>
-        /// <param name="iova">4 KiB-aligned starting IOVA.</param>
-        /// <param name="pageCount">Number of contiguous 4 KiB pages affected.</param>
+        /// <param name="iova">4 KB-aligned starting IOVA.</param>
+        /// <param name="pageCount">Number of contiguous 4 KB pages affected.</param>
         /// <param name="wasPresent">True when unmapping or replacing existing pages.</param>
         /// <returns>True once CMD_SYNC completed or no flush was required.</returns>
         internal static bool FlushIotlbRangeSynchronous(byte unitIndex, ushort domainId, ulong iova, uint pageCount, bool wasPresent)
@@ -794,7 +794,7 @@ namespace Basalt.Kernel.Arch.Arm64
             }
         }
 
-        /// <summary>Allocates a permanent 16 KiB (256-STE) L2 Stream Table for the bus containing <paramref name="streamId"/> if absent.</summary>
+        /// <summary>Allocates a permanent 16 KB (256-STE) L2 Stream Table for the bus containing <paramref name="streamId"/> if absent.</summary>
         /// <param name="state">Target SMMUv3 unit state.</param>
         /// <param name="streamId">16-bit StreamID.</param>
         /// <returns>True when the L2 Stream Table exists.</returns>
@@ -855,7 +855,7 @@ namespace Basalt.Kernel.Arch.Arm64
         /// <param name="streamId">16-bit StreamID.</param>
         /// <param name="cdSlot">Zero-based slot index (0..63) inside <see cref="SmmuV3UnitState.CdPoolPhys"/>.</param>
         /// <param name="domainId">Non-zero ASID/domain identifier.</param>
-        /// <param name="slptRootPhys">4 KiB physical root address of the VMSAv8-64 first-level table.</param>
+        /// <param name="slptRootPhys">4 KB physical root address of the VMSAv8-64 first-level table.</param>
         /// <param name="present">True to enable translation via CD, or false to install default-deny Abort STE.</param>
         private static void InstallSteUnlocked(
             SmmuV3UnitState* state,
@@ -1006,7 +1006,7 @@ namespace Basalt.Kernel.Arch.Arm64
         }
 
         /// <summary>Maps an MMIO physical range of <paramref name="byteLength"/> bytes as Device-nGnRnE.</summary>
-        /// <param name="basePhys">4 KiB-aligned physical base address.</param>
+        /// <param name="basePhys">4 KB-aligned physical base address.</param>
         /// <param name="byteLength">Byte span to map.</param>
         private static void MapMmioRange(ulong basePhys, ulong byteLength)
         {

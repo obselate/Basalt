@@ -394,7 +394,7 @@
       "tier": "base",
       "status": "bounded",
       "owner": "NET.EXE",
-      "currentState": "TcpConnection and Tls13Client are single-stream static singletons capped at 4 MiB in NET.IP (2 MiB in pkg) without inbound sockets or DHCP renewal.",
+      "currentState": "TcpConnection and Tls13Client are single-stream static singletons capped at 4 MB in NET.IP (2 MB in pkg) without inbound sockets or DHCP renewal.",
       "requirement": "Support concurrent client and listener TCP/TLS sockets, stream large HTTPS downloads directly to BasaltFS v2 write streams, and renew DHCPv4 leases.",
       "files": [
         "user/Base/Basalt.Sip.Network/TcpConnection.gs",
@@ -437,8 +437,8 @@
       "tier": "base",
       "status": "bounded",
       "owner": "SUPERVISOR.EXE",
-      "currentState": "PackageServiceHost enforces hybrid Ed25519 + ML-DSA-65 verification within fixed 16-package, 8-service, and 4 MiB archive caps.",
-      "requirement": "Scale installed package and dynamic service tables dynamically on SipHeap and support streamed .bpkg extraction above 4 MiB.",
+      "currentState": "PackageServiceHost enforces hybrid Ed25519 + ML-DSA-65 verification within fixed 16-package, 8-service, and 4 MB archive caps.",
+      "requirement": "Scale installed package and dynamic service tables dynamically on SipHeap and support streamed .bpkg extraction above 4 MB.",
       "files": [
         "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs"
       ],
@@ -460,7 +460,7 @@
       "tier": "base",
       "status": "bounded",
       "owner": "CONSOLE.EXE",
-      "currentState": "install update verifies Authenticode and updates individual local ESP binaries up to 2 MiB each.",
+      "currentState": "install update verifies Authenticode and updates individual local ESP binaries up to 2 MB each.",
       "requirement": "Support fetching and atomically staging a Tier-1 signed multi-binary Base OS release bundle into the inactive A/B ESP slot over HTTPS.",
       "files": [
         "user/Base/Basalt.ConsoleCore/SystemInstaller.gs"
@@ -503,7 +503,7 @@
       "tier": "base",
       "status": "verified",
       "owner": "BOOTX64.EFI + BOOTAA64.EFI",
-      "currentState": "Frozen 15-call zero-GC Ring-0 microkernel on x86-64-v1 and ARMv8.0-A scaling 1..1,024 CPUs, 64 TiB RAM, and 2^20 handles/task.",
+      "currentState": "Frozen 15-call zero-GC Ring-0 microkernel on x86-64-v1 and ARMv8.0-A scaling 1..1,024 CPUs, 64 TB RAM, and 2^20 handles/task.",
       "requirement": "Preserve the frozen 15-call Ring-0 ABI, zero-GC execution, tickless scheduling, and double-entry KernelAudit conservation.",
       "files": [
         "src/Basalt.Kernel/Tasks/SyscallDispatcher.cs",
@@ -533,7 +533,7 @@
       "tier": "base",
       "status": "verified",
       "owner": "BOOT*.EFI + Base SIPs",
-      "currentState": "4 KiB BFLT0001 flight recorder, LASTBOOT.LOG persistence, Version-4 GOP QR cards, read-only profile=hwcheck, and ACPI S5/PSCI power-off.",
+      "currentState": "4 KB BFLT0001 flight recorder, LASTBOOT.LOG persistence, Version-4 GOP QR cards, read-only profile=hwcheck, and ACPI S5/PSCI power-off.",
       "requirement": "Produce self-contained zero-serial diagnostics and safe non-destructive hardware checks on arbitrary 64-bit UEFI machines.",
       "files": [
         "src/Basalt.Kernel/Audit/FlightRecorder.cs",
@@ -563,7 +563,7 @@
       "tier": "base",
       "status": "verified",
       "owner": "FS.EXE",
-      "currentState": "Dual-superblock CoW volume up to 16 TiB, 8.38M inodes, hashed 255B UTF-8 dirs, 5 pinned root dirs, 32 scoped sessions, and multi-GiB streaming.",
+      "currentState": "Dual-superblock CoW volume up to 16 TB, 8.38M inodes, hashed 255B UTF-8 dirs, 5 pinned root dirs, 32 scoped sessions, and multi-GB streaming.",
       "requirement": "Provide crash-consistent Copy-on-Write root storage with capability-scoped subtree sessions and zero fsck replay.",
       "files": [
         "user/Base/Basalt.Sip.Fs/BasaltFsVolume.gs",
@@ -578,7 +578,7 @@
       "tier": "base",
       "status": "verified",
       "owner": "NVME.EXE + AHCI.EXE + XHCI.EXE",
-      "currentState": "Multi-client zero-copy NVMe, SATA AHCI, USB BOT mass storage, and 64 MiB RAMDisk block services with live crash respawn.",
+      "currentState": "Multi-client zero-copy NVMe, SATA AHCI, USB BOT mass storage, and 64 MB RAMDisk block services with live crash respawn.",
       "requirement": "Expose standard PCIe and USB block storage strictly in Ring 3 behind hardware IOMMU DMA isolation.",
       "files": [
         "user/Base/Basalt.Sip.NvmeDriver/NvmeBlockService.gs",

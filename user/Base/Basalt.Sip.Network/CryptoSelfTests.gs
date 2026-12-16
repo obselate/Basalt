@@ -5,7 +5,7 @@ import Basalt.Sip.Common
 /// Deterministic RFC and NIST known-answer cryptographic, framing, and descriptor-ring self-tests executed by NET.EXE on NetOpCryptoSelfTest.
 public shared class CryptoSelfTests {
     /// Runs all nine cryptographic and driver framing self-tests and returns a 9-bit pass mask (0x1FF when every vector and tamper check passes).
-    /// @param scratchAddr Mapped writable 4 KiB scratch buffer.
+    /// @param scratchAddr Mapped writable 4 KB scratch buffer.
     /// @returns 9-bit bitmask of passed suites (expected 0x1FF).
     public func RunAll(scratchAddr uint64) uint64 {
         var mask uint64 = 0UL
@@ -120,7 +120,7 @@ public shared class CryptoSelfTests {
     }
 
     /// Verifies RFC 8439 ChaCha20-Poly1305 round-trip encryption, decryption, known tag prefix, and 1-bit tamper rejection.
-    /// @param scratchAddr Mapped writable 4 KiB scratch buffer.
+    /// @param scratchAddr Mapped writable 4 KB scratch buffer.
     /// @returns True when round-trip and tamper rejection pass.
     private func TestChaCha20Poly1305(scratchAddr uint64) bool {
         let key = [32]uint8{}
@@ -180,7 +180,7 @@ public shared class CryptoSelfTests {
     }
 
     /// Verifies NIST SP 800-38D AES-128-GCM Test Case 2 (all-zero key/IV/16-byte plaintext) plus 1-bit tag tamper rejection.
-    /// @param scratchAddr Mapped writable 4 KiB scratch buffer.
+    /// @param scratchAddr Mapped writable 4 KB scratch buffer.
     /// @returns True when ciphertext, GMAC tag, decrypt, and tamper rejection match NIST exact bytes.
     private func TestAes128Gcm(scratchAddr uint64) bool {
         let key = [16]uint8{}

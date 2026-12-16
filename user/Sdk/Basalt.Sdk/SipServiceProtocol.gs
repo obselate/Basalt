@@ -41,16 +41,16 @@ public shared class SipServiceProtocol {
     /// 8-byte little-endian ASCII service tag for the root BasaltFS v2 service (FS.ROOT).
     public const ServiceTagFsRoot uint64 = 0x00544F4F522E5346UL
 
-    /// Magic signature validating an initialized 4 KiB SPSC session ring VMO.
+    /// Magic signature validating an initialized 4 KB SPSC session ring VMO.
     public const SessionRingMagic uint64 = 0xBA5A173B52494E47UL
 
     /// Ring slot mask for 16-entry power-of-two request and response rings.
     public const RingSlotMask uint32 = 15U
 
-    /// Byte offset to the 16-slot 64-byte request ring inside a 4 KiB session ring VMO.
+    /// Byte offset to the 16-slot 64-byte request ring inside a 4 KB session ring VMO.
     public const ReqSlotsOffset uint64 = 0x040UL
 
-    /// Byte offset to the 16-slot 64-byte response ring inside a 4 KiB session ring VMO.
+    /// Byte offset to the 16-slot 64-byte response ring inside a 4 KB session ring VMO.
     public const RespSlotsOffset uint64 = 0x440UL
 
     /// Byte size of one request or response ring slot.
@@ -131,7 +131,7 @@ public shared class SipServiceProtocol {
     /// Supervisor control opcode forwarding a linearly transferred BLK.USB client session endpoint and ring VMO to XHCI.EXE.
     public const CtrlOpAcceptBlockClient uint32 = 11U
 
-    /// Supervisor control opcode forwarding a linearly transferred NET.USB packet bridge endpoint and 128 KiB ring VMO to XHCI.EXE.
+    /// Supervisor control opcode forwarding a linearly transferred NET.USB packet bridge endpoint and 128 KB ring VMO to XHCI.EXE.
     public const CtrlOpAcceptNetClient uint32 = 12U
 
     /// Supervisor control opcode instructing a service to unbind hardware resources and exit cleanly.
@@ -197,7 +197,7 @@ public shared class SipServiceProtocol {
     /// BasaltFS v2 committed superblock magic identifying a dedicated Basalt volume on LBA 0 or LBA 8.
     public const BasaltFsSuperblockMagic uint64 = 0xBA5A174653563032UL
 
-    /// Byte size of the persistent supervisor-owned RAM-disk fallback VMO (64 MiB = 131,072 512-byte sectors).
+    /// Byte size of the persistent supervisor-owned RAM-disk fallback VMO (64 MB = 131,072 512-byte sectors).
     public const RamDiskBytes uint64 = 67108864UL
 
     /// Default 8-byte ASCII serial identifier reported when NVME.EXE runs on the RAM-disk fallback ("BRAMDISK").
@@ -251,16 +251,16 @@ public shared class SipServiceProtocol {
     /// BasaltFS v2 opcode listing variable-length 8-byte-aligned UTF-8 directory entries with pagination cursor into an output VMO.
     public const FsOpListDirUtf8 uint32 = 15U
 
-    /// BasaltFS v2 opcode opening a chunked multi-GiB write stream under a parent directory for a leaf UTF-8 filename.
+    /// BasaltFS v2 opcode opening a chunked multi-GB write stream under a parent directory for a leaf UTF-8 filename.
     public const FsOpOpenWriteStream uint32 = 16U
 
-    /// BasaltFS v2 opcode appending up to 4 MiB of chunk bytes from a caller VMO grant to an active write stream.
+    /// BasaltFS v2 opcode appending up to 4 MB of chunk bytes from a caller VMO grant to an active write stream.
     public const FsOpWriteStreamChunk uint32 = 17U
 
     /// BasaltFS v2 opcode atomically committing a write stream to its directory entry and persisting A/B CoW metadata.
     public const FsOpCommitWriteStream uint32 = 18U
 
-    /// BasaltFS v2 opcode reading up to 4 MiB from an arbitrary byte offset of a regular file into a caller writable VMO grant.
+    /// BasaltFS v2 opcode reading up to 4 MB from an arbitrary byte offset of a regular file into a caller writable VMO grant.
     public const FsOpReadRange uint32 = 19U
 
     /// BasaltFS v2 opcode flushing any pending deferred-sync Copy-on-Write transaction atomically to disk.
@@ -284,10 +284,10 @@ public shared class SipServiceProtocol {
     /// Request flag permitting atomic regular-file replacement during FsOpRename when destination is an existing regular file.
     public const FsFlagReplaceExisting uint32 = 8U
 
-    /// Byte offset inside each 4 KiB SPSC session ring VMO reserved for zero-extra-VMO UTF-8 path arguments (+0x840..+0xFFF).
+    /// Byte offset inside each 4 KB SPSC session ring VMO reserved for zero-extra-VMO UTF-8 path arguments (+0x840..+0xFFF).
     public const RingPathOffset uint64 = 0x840UL
 
-    /// Maximum byte length of a UTF-8 path stored inside the upper region of a 4 KiB session ring VMO.
+    /// Maximum byte length of a UTF-8 path stored inside the upper region of a 4 KB session ring VMO.
     public const RingPathMaxBytes uint32 = 1024U
 
     /// Maximum byte length of one validated UTF-8 filename component in BasaltFS v2.
@@ -305,8 +305,8 @@ public shared class SipServiceProtocol {
     /// Full root FS session rights bitmask (Read | Write | Admin).
     public const FsSessionRightsAll uint32 = 7U
 
-    /// Initializes a 4 KiB SPSC session ring VMO header and clears its sequence cursors.
-    /// @param ringVaddr Mapped 4 KiB virtual base address of the session ring VMO.
+    /// Initializes a 4 KB SPSC session ring VMO header and clears its sequence cursors.
+    /// @param ringVaddr Mapped 4 KB virtual base address of the session ring VMO.
     /// @param serverEpoch Initial server epoch counter stored in the ring header.
     public func InitSessionRing(ringVaddr uint64, serverEpoch uint32) void {
         SipAbi.MemZero(ringVaddr, 4096UL)
@@ -318,7 +318,7 @@ public shared class SipServiceProtocol {
 
     /// Enqueues one request slot into <paramref name="ringVaddr"/>, signals <paramref name="ep"/>, and awaits the matching response.
     /// @param ep Client channel endpoint handle.
-    /// @param ringVaddr Mapped 4 KiB session ring virtual base address.
+    /// @param ringVaddr Mapped 4 KB session ring virtual base address.
     /// @param opCode Request operation identifier.
     /// @param flags Request flags bitmask.
     /// @param reqId Caller-assigned correlation identifier.
@@ -386,7 +386,7 @@ public shared class SipServiceProtocol {
 
     /// Blocks on <paramref name="ep"/> until the next response slot is published in <paramref name="ringVaddr"/>.
     /// @param ep Client channel endpoint handle.
-    /// @param ringVaddr Mapped 4 KiB session ring virtual base address.
+    /// @param ringVaddr Mapped 4 KB session ring virtual base address.
     /// @param expectedReqId Expected response correlation identifier.
     /// @param outRes0 Receives response Res0 word.
     /// @param outRes1 Receives response Res1 word.
@@ -440,7 +440,7 @@ public shared class SipServiceProtocol {
     }
 
     /// Attempts to dequeue one unread request slot from <paramref name="ringVaddr"/>.
-    /// @param ringVaddr Mapped 4 KiB session ring virtual base address.
+    /// @param ringVaddr Mapped 4 KB session ring virtual base address.
     /// @param outOpCode Receives the request opcode.
     /// @param outFlags Receives the request flags.
     /// @param outReqId Receives the request correlation identifier.
@@ -495,7 +495,7 @@ public shared class SipServiceProtocol {
 
     /// Enqueues one response slot into <paramref name="ringVaddr"/> and signals <paramref name="ep"/>.
     /// @param ep Server channel endpoint handle.
-    /// @param ringVaddr Mapped 4 KiB session ring virtual base address.
+    /// @param ringVaddr Mapped 4 KB session ring virtual base address.
     /// @param status Signed RPC status code.
     /// @param reqId Correlation identifier copied from the request.
     /// @param res0 Primary result word.
@@ -602,8 +602,8 @@ public shared class SipServiceProtocol {
         return hash
     }
 
-    /// Copies a UTF-8 path slice into the upper path area of a 4 KiB SPSC session ring VMO.
-    /// @param ringVaddr Mapped 4 KiB client session ring virtual base address.
+    /// Copies a UTF-8 path slice into the upper path area of a 4 KB SPSC session ring VMO.
+    /// @param ringVaddr Mapped 4 KB client session ring virtual base address.
     /// @param src Source byte array containing UTF-8 path bytes.
     /// @param off Starting offset inside <paramref name="src"/>.
     /// @param len Byte length to copy (1..1024).
@@ -621,8 +621,8 @@ public shared class SipServiceProtocol {
         return true
     }
 
-    /// Copies a UTF-8 path from mapped Ring-3 memory into the upper path area of a 4 KiB SPSC session ring VMO.
-    /// @param ringVaddr Mapped 4 KiB client session ring virtual base address.
+    /// Copies a UTF-8 path from mapped Ring-3 memory into the upper path area of a 4 KB SPSC session ring VMO.
+    /// @param ringVaddr Mapped 4 KB client session ring virtual base address.
     /// @param srcVaddr Readable Ring-3 source address.
     /// @param byteLen Byte length to copy (1..1024).
     /// @returns True when the bytes fit inside the ring path buffer and were copied cleanly.

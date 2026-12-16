@@ -16,13 +16,13 @@ public shared class UsbMassStorage {
     /// Offset of the 13-byte Command Status Wrapper (CSW) staging buffer inside DmaVirtBase.
     private const OffCsw uint64 = 0x21800UL
 
-    /// Offset of the 64 KiB DMA sector bounce buffer inside DmaVirtBase.
+    /// Offset of the 64 KB DMA sector bounce buffer inside DmaVirtBase.
     private const OffBounce uint64 = 0x22000UL
 
-    /// Maximum bytes transferred per single SCSI BOT data phase (64 KiB = 128 512-byte sectors).
+    /// Maximum bytes transferred per single SCSI BOT data phase (64 KB = 128 512-byte sectors).
     private const MaxBounceBytes uint64 = 65536UL
 
-    /// Virtual mapping base for BLK.USB client-registered buffer VMOs (2 MiB per slot).
+    /// Virtual mapping base for BLK.USB client-registered buffer VMOs (2 MB per slot).
     private const ClientBufBase uint64 = 0x0000008010000000UL
 
     /// Maximum concurrent BLK.USB client sessions.
@@ -31,7 +31,7 @@ public shared class UsbMassStorage {
     /// Maximum registered VMO buffers per BLK.USB client session.
     private const MaxBufsPerClient int32 = 4
 
-    /// Maximum 4 KiB pages allowed per registered BLK.USB client buffer (2 MiB).
+    /// Maximum 4 KB pages allowed per registered BLK.USB client buffer (2 MB).
     private const MaxPagesPerBuffer uint64 = 512UL
 
     /// True when a USB Mass Storage device with a verified dedicated GPT BasaltFS partition is active.
@@ -443,7 +443,7 @@ public shared class UsbMassStorage {
 
     /// Reads LBA 0 and GPT headers strictly read-only to authorize a whole-disk BasaltFS v2 volume or dedicated BasaltFS GPT partition.
     /// @param totalDeviceBlocks Total logical blocks reported by SCSI READ CAPACITY.
-    /// @returns True when a whole-disk BasaltFS v2 superblock or a dedicated GPT BasaltFS partition of at least 16 MiB was located.
+    /// @returns True when a whole-disk BasaltFS v2 superblock or a dedicated GPT BasaltFS partition of at least 16 MB was located.
     private func InspectGptForBasaltPartition(totalDeviceBlocks uint64) bool {
         let scale512 = uint64(LogicalBlockBytes / 512U)
         let totalSectors512 = totalDeviceBlocks * scale512
@@ -587,7 +587,7 @@ public shared class UsbMassStorage {
         return true
     }
 
-    /// Executes SCSI READ CAPACITY(10) and falls back to READ CAPACITY(16) for drives larger than 2 TiB.
+    /// Executes SCSI READ CAPACITY(10) and falls back to READ CAPACITY(16) for drives larger than 2 TB.
     /// @param outTotalBlocks Receives total logical blocks on the device.
     /// @param outBlockBytes Receives logical block length in bytes.
     /// @returns True when capacity geometry was read cleanly.

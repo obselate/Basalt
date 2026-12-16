@@ -7,13 +7,13 @@ public shared class AhciController {
     /// Fixed Ring-3 virtual address where PCIe AHCI ABAR (BAR 5 or fallback BAR 0) is mapped uncacheable RW+NX.
     public const AbarBase uint64 = 0x0000008002200000UL
 
-    /// Fixed Ring-3 virtual address where the 16 KiB AHCI command-list, FIS, command-table, and scratch VMO is mapped.
+    /// Fixed Ring-3 virtual address where the 16 KB AHCI command-list, FIS, command-table, and scratch VMO is mapped.
     public const WorkVaddr uint64 = 0x0000008002400000UL
 
-    /// Non-identity 4 GiB I/O virtual base address bound for the 16 KiB AHCI workspace VMO.
+    /// Non-identity 4 GB I/O virtual base address bound for the 16 KB AHCI workspace VMO.
     public const WorkIova uint64 = 0x0000000100000000UL
 
-    /// Total byte size of the AHCI DMA workspace VMO (four 4 KiB pages).
+    /// Total byte size of the AHCI DMA workspace VMO (four 4 KB pages).
     public const WorkVmoBytes uint64 = 16384UL
 
     /// Byte offset inside the workspace VMO for the 256-byte Received FIS area.
@@ -22,10 +22,10 @@ public shared class AhciController {
     /// Byte offset inside the workspace VMO for Slot 0 Command Table (CFIS + 128-entry PRDT).
     private const CmdTableOffset uint64 = 0x1000UL
 
-    /// Byte offset inside the workspace VMO for the 4 KiB IDENTIFY and GPT sector scratch buffer.
+    /// Byte offset inside the workspace VMO for the 4 KB IDENTIFY and GPT sector scratch buffer.
     private const ScratchOffset uint64 = 0x2000UL
 
-    /// Maximum 4 KiB PRDT scatter-gather pages submitted in one AHCI DMA EXT command (512 KiB).
+    /// Maximum 4 KB PRDT scatter-gather pages submitted in one AHCI DMA EXT command (512 KB).
     public const MaxPrdtPages uint64 = 128UL
 
     /// ATA command opcode for IDENTIFY DEVICE.
@@ -46,7 +46,7 @@ public shared class AhciController {
     /// @param tscHz Platform calibrated TSC frequency in Hz.
     /// @param provGuard Non-destructive GPT provisioning guard populated with foreign, ESP, and BasaltFS extents.
     /// @param outAbarVirt Receives the Ring-3 mapped ABAR virtual base address.
-    /// @param outWorkVmo Receives the 16 KiB DMA workspace VMO handle.
+    /// @param outWorkVmo Receives the 16 KB DMA workspace VMO handle.
     /// @param outIrq Receives the bound MSI or MSI-X IrqEvent handle.
     /// @param outPortBase Receives the mapped register base address of the active SATA port.
     /// @param outPortBit Receives the single-bit mask (1 << port) for global HBA.IS acknowledgement.
@@ -182,7 +182,7 @@ public shared class AhciController {
         return 2
     }
 
-    /// Submits a 48-bit LBA READ DMA EXT or WRITE DMA EXT command across up to 128 4 KiB PRDT scatter-gather pages.
+    /// Submits a 48-bit LBA READ DMA EXT or WRITE DMA EXT command across up to 128 4 KB PRDT scatter-gather pages.
     /// @param abarVirt Mapped ABAR virtual base address.
     /// @param portBase Mapped active port register base address.
     /// @param portBit Single-bit port mask for global HBA.IS clearing.
@@ -191,7 +191,7 @@ public shared class AhciController {
     /// @param isWrite True for WRITE DMA EXT, false for READ DMA EXT.
     /// @param lba Starting 512-byte sector LBA.
     /// @param sectorCount Number of 512-byte sectors (1..1024).
-    /// @param basePageIova 4 KiB-aligned starting IOVA inside a registered client DMA buffer.
+    /// @param basePageIova 4 KB-aligned starting IOVA inside a registered client DMA buffer.
     /// @returns True when the hardware DMA transfer completed without task-file error.
     public func SubmitDmaExt(
         abarVirt uint64,
@@ -558,9 +558,9 @@ public shared class AhciController {
     /// @param deviceReg ATA Device register byte (0x40 for LBA mode, 0x00 for IDENTIFY).
     /// @param lba 48-bit starting sector LBA.
     /// @param sectorCount Sector count (0..1024).
-    /// @param basePageIova Starting 4 KiB-aligned IOVA for PRDT entries, or 0 when prdtCount is 0.
+    /// @param basePageIova Starting 4 KB-aligned IOVA for PRDT entries, or 0 when prdtCount is 0.
     /// @param totalBytes Exact transfer byte length, or 0 when prdtCount is 0.
-    /// @param prdtCount Number of 4 KiB PRDT entries (0..128).
+    /// @param prdtCount Number of 4 KB PRDT entries (0..128).
     /// @returns True when Slot 0 completed with zero task-file errors.
     private func IssueSlot0Command(
         abarVirt uint64,

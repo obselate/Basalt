@@ -17,7 +17,7 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Fixed Ring-3 virtual base address where the read-only BasaltBootInfo VMO is mapped into the root task.</summary>
         internal const ulong BootInfoVirtAddr = 0x0000_0080_0000_0000UL;
 
-        /// <summary>Minimum byte length of the read-only BasaltBootInfo VMO (four 4 KiB pages for V1 client compatibility).</summary>
+        /// <summary>Minimum byte length of the read-only BasaltBootInfo VMO (four 4 KB pages for V1 client compatibility).</summary>
         internal const ulong MinBootInfoVmoBytes = 4UL * PageTables.Page4K;
 
         /// <summary>8-byte ASCII image tag for SUPERVISOR.EXE.</summary>

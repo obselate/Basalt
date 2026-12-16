@@ -263,7 +263,7 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <param name="unit">Target AMD-Vi unit state.</param>
         /// <param name="bdf">16-bit PCI Bus/Device/Function requester identifier.</param>
         /// <param name="domainId">Non-zero hardware domain identifier (1..32), or 0 when clearing.</param>
-        /// <param name="slptRootPhys">4 KiB physical address of the AMD-Vi 4-level host page table root, or 0 when clearing.</param>
+        /// <param name="slptRootPhys">4 KB physical address of the AMD-Vi 4-level host page table root, or 0 when clearing.</param>
         /// <param name="present">True to enable DMA translation for <paramref name="slptRootPhys"/>, false to revert to default-deny or IVMD unity fallback.</param>
         /// <param name="allowRmrrFallback">True to restore a non-quarantined device's permanent IVMD unity SLPT when <paramref name="present"/> is false.</param>
         /// <returns>True once COMPLETION_WAIT confirmed hardware completion.</returns>
@@ -340,8 +340,8 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Executes a synchronous AMD-Vi page-selective or domain-selective IOTLB flush under IommuHwLock.</summary>
         /// <param name="unit">Target AMD-Vi unit state.</param>
         /// <param name="domainId">Non-zero domain identifier.</param>
-        /// <param name="iova">4 KiB-aligned starting IOVA when invalidating a single page.</param>
-        /// <param name="pageCount">Contiguous 4 KiB page count (1 uses single-page flush, otherwise full-domain flush).</param>
+        /// <param name="iova">4 KB-aligned starting IOVA when invalidating a single page.</param>
+        /// <param name="pageCount">Contiguous 4 KB page count (1 uses single-page flush, otherwise full-domain flush).</param>
         /// <returns>True once COMPLETION_WAIT confirmed hardware completion.</returns>
         internal static bool FlushIotlbRangeLocked(HardwareIommuUnitState* unit, ushort domainId, ulong iova, uint pageCount)
         {

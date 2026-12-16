@@ -5,22 +5,22 @@ import Basalt.Sip.Heap
 
 /// Dynamic `.bpkg` package installer, hybrid Ed25519 + ML-DSA-65 trust-store manager, and Ring-3 service host for Supervisor.
 public shared class PackageServiceHost {
-    /// Virtual base address for Supervisor's dedicated 4 KiB FS.ROOT client session ring.
+    /// Virtual base address for Supervisor's dedicated 4 KB FS.ROOT client session ring.
     private const SupFsClientRingBase uint64 = 0x00000080200F0000UL
 
-    /// Virtual base address for dynamic service 4 KiB control session rings (8 slots, 0x8020120000..0x8020127FFF).
+    /// Virtual base address for dynamic service 4 KB control session rings (8 slots, 0x8020120000..0x8020127FFF).
     private const DynCtrlRingBase uint64 = 0x0000008020120000UL
 
-    /// Virtual base address for dynamic service 4 KiB filtered SUP.DIR rings (8 slots, 0x8020130000..0x8020137FFF).
+    /// Virtual base address for dynamic service 4 KB filtered SUP.DIR rings (8 slots, 0x8020130000..0x8020137FFF).
     private const DynDirRingBase uint64 = 0x0000008020130000UL
 
-    /// Virtual base address for the 4 KiB tracked PE section-VMO handle table across 8 dynamic services (512 B/slot).
+    /// Virtual base address for the 4 KB tracked PE section-VMO handle table across 8 dynamic services (512 B/slot).
     private const DynTrackedHandlesBase uint64 = 0x0000008020140000UL
 
-    /// Virtual base address for temporary small file and directory-list scratch mappings (up to 64 KiB).
+    /// Virtual base address for temporary small file and directory-list scratch mappings (up to 64 KB).
     private const PkgScratchSmallBase uint64 = 0x0000008020150000UL
 
-    /// Virtual base address for mapping `.bpkg` archives and dynamic PE32+ executables up to 4 MiB.
+    /// Virtual base address for mapping `.bpkg` archives and dynamic PE32+ executables up to 4 MB.
     public const PkgArchiveMapBase uint64 = 0x0000008014000000UL
 
     /// Maximum installed packages cached in Supervisor memory.
@@ -44,10 +44,10 @@ public shared class PackageServiceHost {
     /// Supervisor-owned root FS.ROOT client channel endpoint handle.
     private var _fsClientEp uint64 = 0UL
 
-    /// Supervisor-owned 4 KiB FS.ROOT client session ring VMO handle.
+    /// Supervisor-owned 4 KB FS.ROOT client session ring VMO handle.
     private var _fsClientRingVmo uint64 = 0UL
 
-    /// Supervisor-owned 4 KiB VMO backing <see cref="DynTrackedHandlesBase"/>.
+    /// Supervisor-owned 4 KB VMO backing <see cref="DynTrackedHandlesBase"/>.
     private var _dynTrackedVmo uint64 = 0UL
 
     /// Monotonic RPC request correlation counter for Supervisor's FS.ROOT client session.
@@ -194,16 +194,16 @@ public shared class PackageServiceHost {
     /// Per-dynamic-service bootstrap channel backing ring VMO handle.
     private var _svcBootRingVmo[]uint64 = [8]uint64{}
 
-    /// Per-dynamic-service 4 KiB control session ring VMO handle.
+    /// Per-dynamic-service 4 KB control session ring VMO handle.
     private var _svcCtrlRingVmo[]uint64 = [8]uint64{}
 
     /// Per-dynamic-service supervisor-side filtered SUP.DIR endpoint handle.
     private var _svcDirSupEp[]uint64 = [8]uint64{}
 
-    /// Per-dynamic-service 4 KiB filtered SUP.DIR ring VMO handle.
+    /// Per-dynamic-service 4 KB filtered SUP.DIR ring VMO handle.
     private var _svcDirRingVmo[]uint64 = [8]uint64{}
 
-    /// Per-dynamic-service 4 KiB scoped `/apps/<id>` FS.ROOT ring VMO root handle (0 when `storage.app` not granted).
+    /// Per-dynamic-service 4 KB scoped `/apps/<id>` FS.ROOT ring VMO root handle (0 when `storage.app` not granted).
     private var _svcAppFsRingVmo[]uint64 = [8]uint64{}
 
     /// Per-dynamic-service count of tracked PE32+ section VMO handles.
@@ -363,7 +363,7 @@ public shared class PackageServiceHost {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Handles `DirOpPkgList`, writing 128-byte installed package summaries into a caller-transferred 4 KiB output VMO grant.
+    /// Handles `DirOpPkgList`, writing 128-byte installed package summaries into a caller-transferred 4 KB output VMO grant.
     /// @param callerDirEp Calling client's SUP.DIR endpoint handle.
     /// @param outCount Receives the number of installed package records written.
     /// @returns RpcOk on success, or an explicit negative RPC error code.
@@ -617,7 +617,7 @@ public shared class PackageServiceHost {
     /// Linearly forwards a brokered client session to a running dynamic packaged service matching <paramref name="targetServiceTag"/>.
     /// @param targetServiceTag 8-byte ASCII service tag.
     /// @param serverEp Server-side client channel endpoint handle.
-    /// @param serverRingGrant Server-side 4 KiB client session ring VMO grant.
+    /// @param serverRingGrant Server-side 4 KB client session ring VMO grant.
     /// @returns RpcOk when accepted, `RpcErrPeerClosed` when registered but offline, or `RpcErrNotFound`.
     public func TryAcceptDynamicClient(targetServiceTag uint64, serverEp uint64, serverRingGrant uint64) int32 {
         let slot = FindDynamicServiceByTag(targetServiceTag)
@@ -665,7 +665,7 @@ public shared class PackageServiceHost {
     }
 
     /// Appends 32-byte service descriptors for all installed dynamic service packages into the `DirOpListServices` scratch buffer.
-    /// @param scratchBase Mapped virtual base address of the 4 KiB `DirOpListServices` output VMO.
+    /// @param scratchBase Mapped virtual base address of the 4 KB `DirOpListServices` output VMO.
     /// @param startCount Current service descriptor count before dynamic services.
     /// @returns Updated total service descriptor count.
     public func AppendServiceDescriptors(scratchBase uint64, startCount uint64) uint64 {
@@ -1340,7 +1340,7 @@ public shared class PackageServiceHost {
     /// @param pkgSlot Installed package slot index.
     /// @param outClientEp Receives the child-side scoped FS channel endpoint handle.
     /// @param outRootRingVmo Receives the temporary root ring VMO handle to close after sending <paramref name="outClientRingGrant"/>.
-    /// @param outClientRingGrant Receives the 4 KiB RW ring VMO grant to transfer to the child service.
+    /// @param outClientRingGrant Receives the 4 KB RW ring VMO grant to transfer to the child service.
     /// @returns True when FS.EXE accepted the scoped subtree session.
     private func MintScopedAppFsSession(
         pkgSlot int32,
@@ -1988,7 +1988,7 @@ public shared class PackageServiceHost {
         }
     }
 
-    /// Ensures the 4 KiB VMO backing <see cref="DynTrackedHandlesBase"/> is allocated and mapped.
+    /// Ensures the 4 KB VMO backing <see cref="DynTrackedHandlesBase"/> is allocated and mapped.
     /// @returns True when <see cref="_dynTrackedVmo"/> is ready.
     private func EnsureTrackedVmo() bool {
         if _dynTrackedVmo != 0UL {
@@ -2507,7 +2507,7 @@ public shared class PackageServiceHost {
         return FsWriteBytesFileSlice(parentInode, _pathBuf2, 0, nLen, data, len)
     }
 
-    /// Writes a byte array (up to 64 KiB) to a child filename slice under <paramref name="parentInode"/>.
+    /// Writes a byte array (up to 64 KB) to a child filename slice under <paramref name="parentInode"/>.
     /// @param parentInode Parent directory inode.
     /// @param nameBuf Filename byte buffer.
     /// @param nameOff Starting offset of filename.
@@ -2591,7 +2591,7 @@ public shared class PackageServiceHost {
         return st == SipServiceProtocol.RpcOk
     }
 
-    /// Writes a file directly from mapped virtual memory (up to 4 MiB) into <paramref name="parentInode"/> on BasaltFS v2.
+    /// Writes a file directly from mapped virtual memory (up to 4 MB) into <paramref name="parentInode"/> on BasaltFS v2.
     /// @param parentInode Parent directory inode.
     /// @param nameBuf Filename byte buffer.
     /// @param nameOff Starting offset of filename.
@@ -2710,7 +2710,7 @@ public shared class PackageServiceHost {
         return true
     }
 
-    /// Reads a small file (up to <paramref name="maxLen"/> <= 64 KiB) by inode into <paramref name="dst"/>.
+    /// Reads a small file (up to <paramref name="maxLen"/> <= 64 KB) by inode into <paramref name="dst"/>.
     /// @param fileInode Regular file inode ID.
     /// @param dst Destination byte array.
     /// @param maxLen Maximum bytes writable to <paramref name="dst"/>.
@@ -2884,12 +2884,12 @@ public shared class PackageServiceHost {
 
     /// Returns the mapped control ring virtual base address for dynamic service <paramref name="slot"/>.
     /// @param slot Dynamic service slot index (0..7).
-    /// @returns 4 KiB-aligned virtual base address.
+    /// @returns 4 KB-aligned virtual base address.
     private func DynCtrlRingVaddr(slot int32) uint64 -> DynCtrlRingBase + (uint64(slot) * 4096UL)
 
     /// Returns the mapped filtered SUP.DIR ring virtual base address for dynamic service <paramref name="slot"/>.
     /// @param slot Dynamic service slot index (0..7).
-    /// @returns 4 KiB-aligned virtual base address.
+    /// @returns 4 KB-aligned virtual base address.
     private func DynDirRingVaddr(slot int32) uint64 -> DynDirRingBase + (uint64(slot) * 4096UL)
 
     /// Allocates the next monotonic FS.ROOT request correlation identifier.
@@ -2995,7 +2995,7 @@ public shared class PackageServiceHost {
     }
 
     /// Reads a validated path/ID string from the caller's session ring upper path slot (`+0x840..+0xFFF`).
-    /// @param ringVaddr Mapped 4 KiB session ring virtual base address.
+    /// @param ringVaddr Mapped 4 KB session ring virtual base address.
     /// @param name0 Byte offset inside <paramref name="ringVaddr"/>.
     /// @param name1 Byte length to read.
     /// @param dst Destination byte array.

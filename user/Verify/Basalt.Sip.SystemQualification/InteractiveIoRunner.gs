@@ -4,16 +4,16 @@ import Basalt.Sip.Common
 
 /// Exercises live Ring-3 USB 3.0 xHCI HID input (HID.IN), VirtIO-Net IPv4/ARP/ICMP/UDP/TCP networking (NET.IP), and compositor click-to-focus Z-order raising (UI.COMP).
 public shared class InteractiveIoRunner {
-    /// Virtual mapping base for the client-owned 4 KiB HID.IN session ring.
+    /// Virtual mapping base for the client-owned 4 KB HID.IN session ring.
     private const HidRingBase uint64 = 0x0000008008300000UL
 
-    /// Virtual mapping base for the client-owned 4 KiB NET.IP session ring.
+    /// Virtual mapping base for the client-owned 4 KB NET.IP session ring.
     private const NetRingBase uint64 = 0x0000008008310000UL
 
-    /// Virtual mapping base for the client-owned 4 KiB UI.COMP focus test session ring.
+    /// Virtual mapping base for the client-owned 4 KB UI.COMP focus test session ring.
     private const CompRingBase uint64 = 0x0000008008320000UL
 
-    /// Virtual mapping base for the 4 KiB zero-copy TCP HTTP request/response payload VMO.
+    /// Virtual mapping base for the 4 KB zero-copy TCP HTTP request/response payload VMO.
     private const TcpBufBase uint64 = 0x0000008008330000UL
 
     /// Runs ARP, ICMP ping, UDP HID trigger, live xHCI USB keyboard/mouse interrupts, compositor click-to-focus Z-raise, and TCP HTTP round-trip verification.
@@ -585,7 +585,7 @@ public shared class InteractiveIoRunner {
     /// @param netRing NET.IP client ring VMO handle, or 0.
     /// @param compEp UI.COMP client endpoint handle, or 0.
     /// @param compRing UI.COMP client ring VMO handle, or 0.
-    /// @param tcpVmo Client-owned 4 KiB TCP payload VMO handle, or 0.
+    /// @param tcpVmo Client-owned 4 KB TCP payload VMO handle, or 0.
     private func CleanupAll(
         hidEp uint64,
         hidRing uint64,

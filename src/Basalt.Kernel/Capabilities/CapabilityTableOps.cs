@@ -4,11 +4,11 @@ using Basalt.Kernel.Memory;
 
 namespace Basalt.Kernel.Capabilities
 {
-    /// <summary>Represents one 16-byte directory entry inside a demand-paged 4 KiB L1 handle directory (256 entries per directory page).</summary>
+    /// <summary>Represents one 16-byte directory entry inside a demand-paged 4 KB L1 handle directory (256 entries per directory page).</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal struct HandleDirEntry
     {
-        /// <summary>4 KiB-aligned physical address of the backing 256-slot <see cref="CapabilitySlot"/> leaf page, or 0 when unallocated.</summary>
+        /// <summary>4 KB-aligned physical address of the backing 256-slot <see cref="CapabilitySlot"/> leaf page, or 0 when unallocated.</summary>
         internal ulong LeafPhys;
 
         /// <summary>Number of currently occupied capability slots inside this leaf page (0 to 256).</summary>
@@ -22,10 +22,10 @@ namespace Basalt.Kernel.Capabilities
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct TaskHandleTable
     {
-        /// <summary>Direct fast-path 4 KiB physical page holding capability slots 0 through 255 for the entire task lifetime.</summary>
+        /// <summary>Direct fast-path 4 KB physical page holding capability slots 0 through 255 for the entire task lifetime.</summary>
         internal ulong Leaf0Phys;
 
-        /// <summary>Physical addresses of up to 16 lazily allocated 4 KiB L1 directory pages covering 65,536 slots each.</summary>
+        /// <summary>Physical addresses of up to 16 lazily allocated 4 KB L1 directory pages covering 65,536 slots each.</summary>
         internal fixed ulong DirPhys[16];
 
         /// <summary>Monotonic floor generation preserved per L1 directory whenever an empty directory page is reclaimed.</summary>
@@ -37,7 +37,7 @@ namespace Basalt.Kernel.Capabilities
         /// <summary>Number of occupied capability slots in <see cref="Leaf0Phys"/> (0 to 256).</summary>
         internal uint Leaf0LiveCount;
 
-        /// <summary>Exact count of 4 KiB physical frames currently owned by this table (<see cref="Leaf0Phys"/> plus all active L1 dirs and leaves).</summary>
+        /// <summary>Exact count of 4 KB physical frames currently owned by this table (<see cref="Leaf0Phys"/> plus all active L1 dirs and leaves).</summary>
         internal uint OwnedPageCount;
 
         /// <summary>Exclusive upper bound of allocated slot indices enabling O(allocated) iteration.</summary>
@@ -50,10 +50,10 @@ namespace Basalt.Kernel.Capabilities
     /// <summary>Provides shared dual-target 2-level demand-paged capability table allocation, O(1) resolution, immediate reclamation, and ABA-safe generation tracking.</summary>
     internal static unsafe class CapabilityTableOps
     {
-        /// <summary>Number of 16-byte <see cref="CapabilitySlot"/> entries packed into one 4 KiB leaf page.</summary>
+        /// <summary>Number of 16-byte <see cref="CapabilitySlot"/> entries packed into one 4 KB leaf page.</summary>
         internal const int SlotsPerLeaf = 256;
 
-        /// <summary>Number of 16-byte <see cref="HandleDirEntry"/> entries packed into one 4 KiB L1 directory page.</summary>
+        /// <summary>Number of 16-byte <see cref="HandleDirEntry"/> entries packed into one 4 KB L1 directory page.</summary>
         internal const int LeavesPerDir = 256;
 
         /// <summary>Maximum number of L1 directories per task handle table.</summary>
@@ -94,7 +94,7 @@ namespace Basalt.Kernel.Capabilities
             return true;
         }
 
-        /// <summary>Frees every 4 KiB physical page owned by <paramref name="table"/> and zeroes the header.</summary>
+        /// <summary>Frees every 4 KB physical page owned by <paramref name="table"/> and zeroes the header.</summary>
         /// <param name="table">Task handle table to destroy.</param>
         internal static void DestroyTable(TaskHandleTable* table)
         {

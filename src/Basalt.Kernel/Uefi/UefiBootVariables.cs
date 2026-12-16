@@ -76,7 +76,7 @@ namespace Basalt.Kernel.Uefi
             }
         }
 
-        /// <summary>Writes the finalized 4 KiB BFLT0001 flight recorder directly to \EFI\BASALT\LASTBOOT.LOG on a pre-ExitBootServices failure unless read-only mode is active.</summary>
+        /// <summary>Writes the finalized 4 KB BFLT0001 flight recorder directly to \EFI\BASALT\LASTBOOT.LOG on a pre-ExitBootServices failure unless read-only mode is active.</summary>
         /// <param name="imageHandle">UEFI image handle passed to EfiMain.</param>
         /// <param name="systemTable">UEFI system table passed to EfiMain.</param>
         /// <param name="readOnlyMode">True to suppress ESP writes in read-only compatibility mode.</param>

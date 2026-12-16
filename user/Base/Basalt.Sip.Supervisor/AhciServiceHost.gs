@@ -7,7 +7,7 @@ public shared class AhciServiceHost {
     /// Relocated virtual base address for supervised AHCI.EXE.
     private const AhciRelocatedBase uint64 = 0x00000004C0000000UL
 
-    /// Virtual base address for the 4 KiB AHCI.EXE control session ring.
+    /// Virtual base address for the 4 KB AHCI.EXE control session ring.
     private const AhciCtrlRingBase uint64 = 0x00000080200E0000UL
 
     /// Launch correlation tag for the active AHCI.EXE instance.
@@ -67,7 +67,7 @@ public shared class AhciServiceHost {
     /// Bootstrap channel backing ring VMO for AHCI.EXE.
     private var _ahciBootRingVmo uint64 = 0UL
 
-    /// Supervisor-owned 4 KiB control session ring VMO for AHCI.EXE.
+    /// Supervisor-owned 4 KB control session ring VMO for AHCI.EXE.
     private var _ahciCtrlRingVmo uint64 = 0UL
 
     /// Tracked PE section VMO count for AHCI.EXE at +0x700.

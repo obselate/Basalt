@@ -135,7 +135,7 @@ namespace Basalt.Kernel.Ipc
         internal ulong Ss;
     }
 
-    /// <summary>Stores the 192-byte frozen register snapshot written into a 4 KiB fault channel ring VMO on FreezeOnFault.</summary>
+    /// <summary>Stores the 192-byte frozen register snapshot written into a 4 KB fault channel ring VMO on FreezeOnFault.</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal struct FrozenTaskSnapshot
     {
@@ -220,10 +220,10 @@ namespace Basalt.Kernel.Ipc
         /// <summary>Stride in bytes of each FaultRecord slot inside a fault channel ring VMO.</summary>
         internal const ulong FaultRingSlotStride = 48UL;
 
-        /// <summary>Byte offset inside a 4 KiB fault channel ring VMO where 16 frozen register snapshots begin.</summary>
+        /// <summary>Byte offset inside a 4 KB fault channel ring VMO where 16 frozen register snapshots begin.</summary>
         internal const ulong FrozenSnapshotSlotsOffset = 0x400UL;
 
-        /// <summary>Stride in bytes of each <see cref="FrozenTaskSnapshot"/> slot inside a 4 KiB fault channel ring VMO.</summary>
+        /// <summary>Stride in bytes of each <see cref="FrozenTaskSnapshot"/> slot inside a 4 KB fault channel ring VMO.</summary>
         internal const ulong FrozenSnapshotSlotStride = 192UL;
 
         /// <summary>Count of currently active blocked wait slots enabling lock-free idle fast-path skipping.</summary>
@@ -256,9 +256,9 @@ namespace Basalt.Kernel.Ipc
                 return;
             }
 
-            ulong ramMiB = (PhysicalAllocator.TotalFrameCount + 255UL) >> 8;
+            ulong ramMB = (PhysicalAllocator.TotalFrameCount + 255UL) >> 8;
             int channels = 256;
-            while (channels < 8192 && (ulong)(channels * 2) <= ramMiB * 2UL)
+            while (channels < 8192 && (ulong)(channels * 2) <= ramMB * 2UL)
             {
                 channels *= 2;
             }

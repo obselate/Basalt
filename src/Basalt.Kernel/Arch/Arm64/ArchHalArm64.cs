@@ -84,7 +84,7 @@ namespace Basalt.Kernel.Arch
         /// <summary>Unmasks IRQ, waits for one interrupt via WFI, and re-masks IRQ before returning.</summary>
         internal static void EnableIrqsAndHaltOnce() => CpuNative.EnableIrqsAndHaltOnce();
 
-        /// <summary>Verifies the baseline ARMv8.0-A 4 KiB granule floor and ACPI RSDP.</summary>
+        /// <summary>Verifies the baseline ARMv8.0-A 4 KB granule floor and ACPI RSDP.</summary>
         /// <param name="systemTable">UEFI System Table pointer.</param>
         /// <returns>True when mandatory ARM64 features and ACPI RSDP are valid.</returns>
         internal static bool VerifyCpuAndFirmwareFloor(EfiSystemTable* systemTable)
@@ -150,7 +150,7 @@ namespace Basalt.Kernel.Arch
         /// <param name="unitIndex">Owning SMMUv3 unit index.</param>
         /// <param name="bdf">16-bit PCI Bus/Device/Function requester identifier.</param>
         /// <param name="domainId">Non-zero ASID/domain identifier.</param>
-        /// <param name="slptRootPhys">4 KiB physical root address of the VMSAv8-64 table, or 0 when clearing.</param>
+        /// <param name="slptRootPhys">4 KB physical root address of the VMSAv8-64 table, or 0 when clearing.</param>
         /// <param name="agawCode">Address-width code.</param>
         /// <param name="present">True to install the active domain translation, or false to revert to RMRR or default-deny.</param>
         /// <returns>True once hardware confirmed completion.</returns>
@@ -171,8 +171,8 @@ namespace Basalt.Kernel.Arch
         /// <summary>Flushes a page-selective or ASID-selective SMMUv3 TLB range on <paramref name="unitIndex"/>.</summary>
         /// <param name="unitIndex">Owning SMMUv3 unit index.</param>
         /// <param name="domainId">Non-zero ASID/domain identifier.</param>
-        /// <param name="iova">4 KiB-aligned starting IOVA.</param>
-        /// <param name="pageCount">Number of contiguous 4 KiB pages affected.</param>
+        /// <param name="iova">4 KB-aligned starting IOVA.</param>
+        /// <param name="pageCount">Number of contiguous 4 KB pages affected.</param>
         /// <param name="wasPresent">True when replacing or unmapping existing pages.</param>
         /// <returns>True once hardware confirmed completion.</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -223,7 +223,7 @@ namespace Basalt.Kernel.Arch
         }
 
         /// <summary>Initializes an ARM64 FP/SIMD state page (zeroed Q0..Q31, default FPCR=0 and FPSR=0).</summary>
-        /// <param name="stateVirt">Higher-half virtual address of the zeroed 4 KiB state page.</param>
+        /// <param name="stateVirt">Higher-half virtual address of the zeroed 4 KB state page.</param>
         internal static void InitializeThreadExtendedState(byte* stateVirt)
         {
             _ = stateVirt;

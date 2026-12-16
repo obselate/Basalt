@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 
 namespace Basalt.Kernel.Audit
 {
-    /// <summary>Fixed 32-byte structured boot and fault timeline record stored inside the 4 KiB Ring-0 flight recorder ring.</summary>
+    /// <summary>Fixed 32-byte structured boot and fault timeline record stored inside the 4 KB Ring-0 flight recorder ring.</summary>
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     internal struct FlightRecorderEntry
     {
@@ -29,7 +29,7 @@ namespace Basalt.Kernel.Audit
         /// <summary>Little-endian 8-byte ASCII magic header ("BFLT0001").</summary>
         internal const ulong ExpectedMagic = 0x31303030_544C4642UL;
 
-        /// <summary>Fixed byte offset of the 64-entry structured ring inside the 4 KiB page.</summary>
+        /// <summary>Fixed byte offset of the 64-entry structured ring inside the 4 KB page.</summary>
         internal const int RingByteOffset = 64;
 
         /// <summary>Maximum number of 32-byte entries held in the circular ring buffer.</summary>
@@ -93,13 +93,13 @@ namespace Basalt.Kernel.Audit
         internal fixed byte SummaryAscii[1984];
     }
 
-    /// <summary>Maintains a zero-allocation, static 4 KiB Ring-0 flight recorder with IEEE CRC-32 integrity and compact QR diagnostic token generation.</summary>
+    /// <summary>Maintains a zero-allocation, static 4 KB Ring-0 flight recorder with IEEE CRC-32 integrity and compact QR diagnostic token generation.</summary>
     internal static unsafe class FlightRecorder
     {
-        /// <summary>Fixed 4 KiB flight recorder storage in static kernel BSS (zero frame allocations).</summary>
+        /// <summary>Fixed 4 KB flight recorder storage in static kernel BSS (zero frame allocations).</summary>
         private static FlightRecorderPage _page;
 
-        /// <summary>Resets the 4 KiB flight recorder page for a fresh boot and initializes its BFLT0001 header.</summary>
+        /// <summary>Resets the 4 KB flight recorder page for a fresh boot and initializes its BFLT0001 header.</summary>
         /// <param name="archMachine">COFF PE machine code (0x8664 or 0xAA64).</param>
         internal static void Reset(ushort archMachine)
         {
@@ -217,7 +217,7 @@ namespace Basalt.Kernel.Audit
                 | ((uint)(byte)c3 << 24);
         }
 
-        /// <summary>Formats the ASCII summary tail, computes the IEEE CRC-32 over bytes 0x040..0xFFF, and returns a pointer to the 4 KiB page.</summary>
+        /// <summary>Formats the ASCII summary tail, computes the IEEE CRC-32 over bytes 0x040..0xFFF, and returns a pointer to the 4 KB page.</summary>
         /// <param name="stageLabel">Short uppercase ASCII stage label for the QR diagnostic token.</param>
         /// <param name="codeWord">Primary status word encoded into the QR diagnostic token.</param>
         /// <returns>Pointer to the finalized 4,096-byte <see cref="FlightRecorderPage"/>.</returns>

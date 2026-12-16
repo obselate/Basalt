@@ -7,7 +7,7 @@ public shared class ExtentMap {
     /// Number of (PhysStartBlk4K, BlockCount4K) extents stored inline inside an inode record (+0x40..+0x7F).
     public const InlineCapacity uint32 = 4U
 
-    /// Number of 16-byte extents stored inside one 4 KiB extent-tree leaf page.
+    /// Number of 16-byte extents stored inside one 4 KB extent-tree leaf page.
     public const ExtentsPerLeaf uint32 = 256U
 
     /// Maximum total extents supported per file (4 inline + 512 leaves x 256 extents = 131,076).
@@ -17,8 +17,8 @@ public shared class ExtentMap {
     /// @param cache Shared metadata block cache.
     /// @param alloc Shared Copy-on-Write block allocator.
     /// @param rec16 In-memory 16-qword copy of the 128-byte inode record updated in place.
-    /// @param physStart Starting physical 4 KiB disk block index.
-    /// @param blockCount Contiguous 4 KiB block count (> 0).
+    /// @param physStart Starting physical 4 KB disk block index.
+    /// @param blockCount Contiguous 4 KB block count (> 0).
     /// @returns True when the extent was coalesced or appended cleanly.
     public func AppendExtent(
         cache MetadataBlockCache,
@@ -132,11 +132,11 @@ public shared class ExtentMap {
         return true
     }
 
-    /// Resolves logical 4 KiB file block <paramref name="logicalBlk"/> to its physical disk block and remaining contiguous run length.
+    /// Resolves logical 4 KB file block <paramref name="logicalBlk"/> to its physical disk block and remaining contiguous run length.
     /// @param cache Shared metadata block cache.
     /// @param rec16 In-memory 16-qword copy of the file's 128-byte inode record.
-    /// @param logicalBlk Zero-based logical 4 KiB block index inside the file.
-    /// @param outPhysBlk Receives the matching physical 4 KiB disk block index.
+    /// @param logicalBlk Zero-based logical 4 KB block index inside the file.
+    /// @param outPhysBlk Receives the matching physical 4 KB disk block index.
     /// @param outRunBlocks Receives the remaining contiguous blocks available from <paramref name="outPhysBlk"/>.
     /// @returns True when <paramref name="logicalBlk"/> fell within the file's extent list.
     public func ResolveLogicalBlock(

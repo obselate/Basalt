@@ -4,7 +4,7 @@ import Basalt.Sip.Common
 
 /// Unified L2 Ethernet link manager abstracting VirtIO-Net, Intel e1000e, Intel igb/igc, Realtek PCIe, and USB CDC-ECM/NCM adapters behind one zero-copy frame interface.
 public shared class NetLinkManager {
-    /// Virtual base address of the dedicated 4 KiB Ethernet TX assembly scratch buffer usable across all NIC backends.
+    /// Virtual base address of the dedicated 4 KB Ethernet TX assembly scratch buffer usable across all NIC backends.
     public const TxBuildScratchVirt uint64 = 0x0000008001020000UL
 
     /// Active NIC driver kind constant from InputNetworkProtocol.NicKind*.
@@ -25,7 +25,7 @@ public shared class NetLinkManager {
     /// Diagnostic initialization error code (0 on success).
     public var LastInitError uint64 = 0UL
 
-    /// Backing 4 KiB VMO handle for <see cref="TxBuildScratchVirt"/>.
+    /// Backing 4 KB VMO handle for <see cref="TxBuildScratchVirt"/>.
     private var _scratchVmo uint64 = 0UL
 
     /// Cumulative number of Ethernet frames received across the active backend.
@@ -74,10 +74,10 @@ public shared class NetLinkManager {
         }
     }
 
-    /// Initializes the selected PCIe or USB Ethernet NIC backend and allocates the shared 4 KiB TX assembly scratch VMO.
+    /// Initializes the selected PCIe or USB Ethernet NIC backend and allocates the shared 4 KB TX assembly scratch VMO.
     /// @param nicKind InputNetworkProtocol.NicKind* selector passed by Supervisor.
     /// @param primaryHandle PCIe DeviceCap lease (for PCIe NICs) or NET.USB bridge channel endpoint (for USB NICs).
-    /// @param secondaryHandle NET.USB 128 KiB ring VMO grant (for USB NICs), or 0 for PCIe NICs.
+    /// @param secondaryHandle NET.USB 128 KB ring VMO grant (for USB NICs), or 0 for PCIe NICs.
     /// @param vendorDeviceId Packed vendor/device ID.
     /// @param argBar0OrMac BAR 0 size for PCIe NICs or 48-bit MAC address for USB NICs.
     /// @param bar2Size BAR 2 size for PCIe NICs.

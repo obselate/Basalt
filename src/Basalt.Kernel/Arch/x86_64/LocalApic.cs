@@ -121,7 +121,7 @@ namespace Basalt.Kernel.Arch.X86_64
         internal static ClockCalibrationSource CalibrationSource;
 
         /// <summary>Reads a 32-bit MMIO xAPIC register.</summary>
-        /// <param name="offset">Byte offset inside the 4 KiB xAPIC register page.</param>
+        /// <param name="offset">Byte offset inside the 4 KB xAPIC register page.</param>
         /// <returns>The 32-bit register value.</returns>
         private static uint ReadMmio(uint offset)
         {
@@ -129,7 +129,7 @@ namespace Basalt.Kernel.Arch.X86_64
         }
 
         /// <summary>Writes a 32-bit MMIO xAPIC register.</summary>
-        /// <param name="offset">Byte offset inside the 4 KiB xAPIC register page.</param>
+        /// <param name="offset">Byte offset inside the 4 KB xAPIC register page.</param>
         /// <param name="value">32-bit value to write.</param>
         private static void WriteMmio(uint offset, uint value)
         {
@@ -504,7 +504,7 @@ namespace Basalt.Kernel.Arch.X86_64
 
         /// <summary>Sends a Startup IPI (SIPI) launching Application Processor <paramref name="destApicId"/> at real-mode page <paramref name="vectorPage"/>.</summary>
         /// <param name="destApicId">Target AP hardware Local APIC ID.</param>
-        /// <param name="vectorPage">4 KiB real-mode startup page number (physical address &gt;&gt; 12).</param>
+        /// <param name="vectorPage">4 KB real-mode startup page number (physical address &gt;&gt; 12).</param>
         internal static void SendStartupIpi(uint destApicId, byte vectorPage)
         {
             WriteIcr(destApicId, 0x0000_4600u | vectorPage);

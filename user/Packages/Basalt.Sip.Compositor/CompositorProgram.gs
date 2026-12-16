@@ -8,16 +8,16 @@ public shared class CompositorProgram {
     /// Maximum concurrent client sessions supported by COMP.EXE.
     private const MaxClients int32 = 15
 
-    /// Virtual mapping base for the 4 KiB Supervisor control session ring.
+    /// Virtual mapping base for the 4 KB Supervisor control session ring.
     private const CtrlRingVaddr uint64 = 0x0000008001000000UL
 
-    /// Virtual mapping base for the 4 KiB Supervisor SUP.DIR directory ring.
+    /// Virtual mapping base for the 4 KB Supervisor SUP.DIR directory ring.
     private const DirRingVaddr uint64 = 0x0000008001010000UL
 
-    /// Virtual mapping base for the 4 KiB WaitSetWait handle array VMO.
+    /// Virtual mapping base for the 4 KB WaitSetWait handle array VMO.
     private const WaitArrayVaddr uint64 = 0x0000008001020000UL
 
-    /// Virtual mapping base for client session ring VMOs (4 KiB per client).
+    /// Virtual mapping base for client session ring VMOs (4 KB per client).
     private const ClientRingBase uint64 = 0x0000008001100000UL
 
     /// Per-client session active flags.
@@ -26,7 +26,7 @@ public shared class CompositorProgram {
     /// Per-client channel endpoint handles.
     private var _clientEp[]uint64 = [15]uint64{}
 
-    /// Per-client 4 KiB session ring VMO grants.
+    /// Per-client 4 KB session ring VMO grants.
     private var _clientRingVmo[]uint64 = [15]uint64{}
 
     /// Primary SIP entry point invoked by SipStart with the Supervisor control channel endpoint in slot 0.
@@ -211,7 +211,7 @@ public shared class CompositorProgram {
         CleanupBootstrap(ctrlRingVmo, dirEp, dirRingVmo, waitVmo)
     }
 
-    /// Accepts a linearly transferred UI.COMP client session endpoint and 4 KiB ring grant from Supervisor.
+    /// Accepts a linearly transferred UI.COMP client session endpoint and 4 KB ring grant from Supervisor.
     /// @param ctrlEp Control channel endpoint receiving the two handles.
     /// @returns RpcOk on success, or a negative RPC error code.
     private func AcceptClientSession(ctrlEp uint64) int32 {
@@ -449,7 +449,7 @@ public shared class CompositorProgram {
     /// @param ctrlRingVmo Supervisor control ring VMO grant.
     /// @param dirEp Supervisor directory channel endpoint handle.
     /// @param dirRingVmo Supervisor directory ring VMO grant.
-    /// @param waitVmo Local 4 KiB WaitSetWait handle array VMO.
+    /// @param waitVmo Local 4 KB WaitSetWait handle array VMO.
     private func CleanupBootstrap(ctrlRingVmo uint64, dirEp uint64, dirRingVmo uint64, waitVmo uint64) void {
         if waitVmo != 0UL {
             let _ = SipAbi.VmoUnmap(0UL, waitVmo, WaitArrayVaddr, 0UL, 4096UL)

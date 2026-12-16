@@ -137,7 +137,7 @@ public shared class PicoLauncherProtocol {
     /// Control VMO byte offset storing captured plain-text guest stdout and stderr output bytes.
     public const OffStdoutBlob uint64 = 0x400UL
 
-    /// Maximum byte capacity of the captured guest stdout and stderr buffer inside the 4 KiB control VMO.
+    /// Maximum byte capacity of the captured guest stdout and stderr buffer inside the 4 KB control VMO.
     public const MaxStdoutBlobBytes uint64 = 2048UL
 
     /// Expected 8-byte ASCII completion tag emitted by APPELF.ELF ("LINUX_VK").

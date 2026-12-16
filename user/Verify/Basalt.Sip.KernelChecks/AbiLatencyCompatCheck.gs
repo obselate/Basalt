@@ -4,7 +4,7 @@ import Basalt.Sip.Common
 
 /// Ring-3 verification suite for frozen ABI 15-call latency profiling, autonomous NVMe lifecycle + tombstone reuse, and ABIV1.EXE binary compatibility.
 public shared class AbiLatencyCompatCheck {
-    /// Virtual base address for the 32 KiB ABI benchmark coordination VMO view.
+    /// Virtual base address for the 32 KB ABI benchmark coordination VMO view.
     private const BenchCoord32KBase uint64 = 0x0000008007000000UL
 
     /// Virtual base address for the cross-SIP ping coordination VMO view.

@@ -5,16 +5,16 @@ import System.Runtime.InteropServices
 
 /// Ring-3 G# PCIe AHCI 1.3.1 SATA zero-copy block-I/O service multiplexing up to 15 concurrent client sessions over IOMMU PRDT DMA.
 public shared class AhciDriverProgram {
-    /// Virtual base address for the 4 KiB Supervisor control session ring.
+    /// Virtual base address for the 4 KB Supervisor control session ring.
     private const CtrlRingBase uint64 = 0x0000008002000000UL
 
-    /// Virtual base address for the 4 KiB WaitSetWait handle-array VMO.
+    /// Virtual base address for the 4 KB WaitSetWait handle-array VMO.
     private const WaitArrayVaddr uint64 = 0x0000008002700000UL
 
-    /// Virtual base address for mapped client 4 KiB SPSC block session rings.
+    /// Virtual base address for mapped client 4 KB SPSC block session rings.
     private const ClientRingBase uint64 = 0x0000008002800000UL
 
-    /// Non-identity 12 GiB IOVA base aperture for client-registered DMA buffer VMOs.
+    /// Non-identity 12 GB IOVA base aperture for client-registered DMA buffer VMOs.
     private const ClientDmaIovaBase uint64 = 0x0000000300000000UL
 
     /// Maximum concurrent client sessions supported by the AHCI block service.
@@ -23,7 +23,7 @@ public shared class AhciDriverProgram {
     /// Maximum registered DMA buffer VMOs per client session.
     private const MaxBufsPerClient int32 = 8
 
-    /// Maximum 4 KiB pages allowed per registered client DMA buffer (2 MiB).
+    /// Maximum 4 KB pages allowed per registered client DMA buffer (2 MB).
     private const MaxPagesPerBuffer uint64 = 512UL
 
     /// Entry point invoked by SipStart with the Supervisor bootstrap control channel handle in slot 0.

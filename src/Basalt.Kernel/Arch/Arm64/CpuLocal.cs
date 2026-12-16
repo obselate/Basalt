@@ -13,11 +13,11 @@ namespace Basalt.Kernel.Arch
         [FieldOffset(0x00)]
         internal ulong SelfPtr;
 
-        /// <summary>Top of this core's 16 KiB EL1 exception and IRQ stack.</summary>
+        /// <summary>Top of this core's 16 KB EL1 exception and IRQ stack.</summary>
         [FieldOffset(0x08)]
         internal ulong KernelRsp0;
 
-        /// <summary>Top of this core's 16 KiB EL1 SVC syscall stack.</summary>
+        /// <summary>Top of this core's 16 KB EL1 SVC syscall stack.</summary>
         [FieldOffset(0x10)]
         internal ulong SyscallStackTop;
 
@@ -94,17 +94,17 @@ namespace Basalt.Kernel.Arch
         internal fixed ulong Frames[24];
     }
 
-    /// <summary>Manages per-processor TPIDR_EL1 local state and 16 KiB kernel stacks dynamically scaled up to 1,024 ARM64 CPUs.</summary>
+    /// <summary>Manages per-processor TPIDR_EL1 local state and 16 KB kernel stacks dynamically scaled up to 1,024 ARM64 CPUs.</summary>
     internal static unsafe class CpuLocal
     {
         /// <summary>Maximum number of logical processors supported across dynamic per-CPU allocations.</summary>
         internal const int MaxCpus = CpuMask.MaxCpus;
 
-        /// <summary>Number of contiguous 4 KiB frames allocated for each 16 KiB per-CPU kernel stack.</summary>
-        private const uint StackFrames16KiB = 4u;
+        /// <summary>Number of contiguous 4 KB frames allocated for each 16 KB per-CPU kernel stack.</summary>
+        private const uint StackFrames16KB = 4u;
 
-        /// <summary>Byte size of each 16 KiB per-CPU kernel stack.</summary>
-        private const ulong StackBytes16KiB = 16384UL;
+        /// <summary>Byte size of each 16 KB per-CPU kernel stack.</summary>
+        private const ulong StackBytes16KB = 16384UL;
 
         /// <summary>True once BSP TPIDR_EL1 local state has been initialized.</summary>
         internal static bool IsInitialized;
@@ -115,10 +115,10 @@ namespace Basalt.Kernel.Arch
         /// <summary>Allocated per-CPU slot capacity (1 during early BSP boot, expanded to discovered CPU count for SMP).</summary>
         internal static uint CapacityCpuCount = 1u;
 
-        /// <summary>Total count of 4 KiB physical frames allocated for per-CPU metadata and kernel stacks.</summary>
+        /// <summary>Total count of 4 KB physical frames allocated for per-CPU metadata and kernel stacks.</summary>
         internal static ulong AllocatedFrameCount;
 
-        /// <summary>Total count of tracked 4 KiB per-CPU physical frames recorded for double-entry auditing.</summary>
+        /// <summary>Total count of tracked 4 KB per-CPU physical frames recorded for double-entry auditing.</summary>
         internal static uint AllocatedStackFrameCount;
 
         /// <summary>Static 64-byte-aligned BSP <see cref="CpuLocalData"/> storage.</summary>
@@ -130,7 +130,7 @@ namespace Basalt.Kernel.Arch
         /// <summary>Dynamic array of <see cref="CpuLocalData"/> slots for secondary CPUs (indices 1..CapacityCpuCount-1).</summary>
         private static CpuLocalData* _dynamicCpuSlots;
 
-        /// <summary>Dynamic array of tracked 4 KiB frame physical addresses for all per-CPU allocations.</summary>
+        /// <summary>Dynamic array of tracked 4 KB frame physical addresses for all per-CPU allocations.</summary>
         private static ulong* _dynamicFrameLedger;
 
         /// <summary>Maximum number of entries in <see cref="_dynamicFrameLedger"/>.</summary>
@@ -147,8 +147,8 @@ namespace Basalt.Kernel.Arch
             }
         }
 
-        /// <summary>Records one owned 4 KiB per-CPU physical frame in the audit ledger.</summary>
-        /// <param name="phys">4 KiB-aligned physical address of the allocated frame.</param>
+        /// <summary>Records one owned 4 KB per-CPU physical frame in the audit ledger.</summary>
+        /// <param name="phys">4 KB-aligned physical address of the allocated frame.</param>
         private static void RecordOwnedFrame(ulong phys)
         {
             if (_dynamicFrameLedger != null && AllocatedStackFrameCount < _dynamicFrameLedgerCapacity)
@@ -231,7 +231,7 @@ namespace Basalt.Kernel.Arch
 
         /// <summary>Returns the physical address of tracked per-CPU frame <paramref name="index"/> for <c>KernelAudit</c>.</summary>
         /// <param name="index">Zero-based index below <see cref="AllocatedStackFrameCount"/>.</param>
-        /// <returns>4 KiB-aligned physical address, or 0 if out of range.</returns>
+        /// <returns>4 KB-aligned physical address, or 0 if out of range.</returns>
         internal static ulong GetAllocatedStackFramePhys(uint index)
         {
             if (index >= AllocatedStackFrameCount)
@@ -275,27 +275,27 @@ namespace Basalt.Kernel.Arch
             return (CpuLocalData*)CpuNative.ReadTpidrEl1();
         }
 
-        /// <summary>Allocates a 16 KiB higher-half kernel stack and records its 4 physical frames.</summary>
+        /// <summary>Allocates a 16 KB higher-half kernel stack and records its 4 physical frames.</summary>
         /// <returns>16-byte-aligned higher-half stack top address.</returns>
-        private static ulong AllocateKernelStack16KiB()
+        private static ulong AllocateKernelStack16KB()
         {
-            ulong phys = PhysicalAllocator.AllocZeroContiguous4K(StackFrames16KiB);
+            ulong phys = PhysicalAllocator.AllocZeroContiguous4K(StackFrames16KB);
             if (phys == 0UL)
             {
-                KernelPlatform.Panic("Out of physical frames allocating ARM64 16 KiB kernel stack");
+                KernelPlatform.Panic("Out of physical frames allocating ARM64 16 KB kernel stack");
             }
-            for (uint i = 0; i < StackFrames16KiB; i++)
+            for (uint i = 0; i < StackFrames16KB; i++)
             {
                 RecordOwnedFrame(phys + ((ulong)i * PageTables.Page4K));
             }
-            return PhysicalAllocator.PhysToVirt(phys) + StackBytes16KiB;
+            return PhysicalAllocator.PhysToVirt(phys) + StackBytes16KB;
         }
 
-        /// <summary>Allocates the permanent 16 KiB higher-half boot stack for BSP transition.</summary>
+        /// <summary>Allocates the permanent 16 KB higher-half boot stack for BSP transition.</summary>
         /// <returns>16-byte-aligned higher-half stack top address.</returns>
         internal static ulong AllocateHigherHalfBootStack()
         {
-            return AllocateKernelStack16KiB();
+            return AllocateKernelStack16KB();
         }
 
         /// <summary>Initializes BSP <see cref="CpuLocalData"/>, installs TPIDR_EL1, and records CPU 0 online.</summary>
@@ -304,8 +304,8 @@ namespace Basalt.Kernel.Arch
             CpuLocalData* bsp = GetBspSlotPtr();
             *bsp = default;
             bsp->SelfPtr = (ulong)bsp;
-            bsp->KernelRsp0 = AllocateKernelStack16KiB();
-            bsp->SyscallStackTop = AllocateKernelStack16KiB();
+            bsp->KernelRsp0 = AllocateKernelStack16KB();
+            bsp->SyscallStackTop = AllocateKernelStack16KB();
             bsp->CpuId = 0u;
             bsp->ApicId = 0u;
             bsp->ActiveCr3 = PageTables.Pml4Physical;
@@ -325,13 +325,13 @@ namespace Basalt.Kernel.Arch
             CpuLocalData* slot = GetCpuSlot(cpuId);
             *slot = default;
             slot->SelfPtr = (ulong)slot;
-            slot->KernelRsp0 = AllocateKernelStack16KiB();
-            slot->SyscallStackTop = AllocateKernelStack16KiB();
+            slot->KernelRsp0 = AllocateKernelStack16KB();
+            slot->SyscallStackTop = AllocateKernelStack16KB();
             slot->CpuId = cpuId;
             slot->ApicId = cpuId;
             slot->ActiveCr3 = PageTables.Pml4Physical;
             slot->MpidrAffinity = mpidrAffinity;
-            apBootSchedStackTop = AllocateKernelStack16KiB();
+            apBootSchedStackTop = AllocateKernelStack16KB();
         }
 
         /// <summary>Activates TPIDR_EL1 on secondary processor <paramref name="cpuId"/> after higher-half entry.</summary>

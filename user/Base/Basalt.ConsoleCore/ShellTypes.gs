@@ -139,10 +139,10 @@ public class VmoCapabilityObject : ShellObject {
 
 /// Typed volume statistics object emitted by FsStatStage.
 public class VolumeStatObject : ShellObject {
-    /// Total 4 KiB blocks in the mounted volume.
+    /// Total 4 KB blocks in the mounted volume.
     public var TotalBlocks4K uint64
 
-    /// Allocated 4 KiB blocks in the mounted volume.
+    /// Allocated 4 KB blocks in the mounted volume.
     public var UsedBlocks4K uint64
 
     /// Count of active directory and file inodes.
@@ -152,8 +152,8 @@ public class VolumeStatObject : ShellObject {
     public var CommitGeneration uint64
 
     /// Initializes a new volume statistics object.
-    /// @param totalBlocks Total 4 KiB blocks.
-    /// @param usedBlocks Allocated 4 KiB blocks.
+    /// @param totalBlocks Total 4 KB blocks.
+    /// @param usedBlocks Allocated 4 KB blocks.
     /// @param liveInodes Active inode count.
     /// @param commitGeneration Committed superblock generation.
     public init(totalBlocks uint64, usedBlocks uint64, liveInodes uint64, commitGeneration uint64) : base(4U) {
@@ -195,9 +195,9 @@ public class ShellContext {
 
     /// Initializes a new shell execution context.
     /// @param dirEp Supervisor directory channel endpoint handle.
-    /// @param dirRingVaddr Mapped 4 KiB directory ring virtual address.
+    /// @param dirRingVaddr Mapped 4 KB directory ring virtual address.
     /// @param fsEp FS.ROOT client session channel endpoint handle.
-    /// @param fsRingVaddr Mapped 4 KiB FS.ROOT ring virtual address.
+    /// @param fsRingVaddr Mapped 4 KB FS.ROOT ring virtual address.
     /// @param scratchVaddr Temporary scratch virtual address for mapping VMOs.
     public init(dirEp uint64, dirRingVaddr uint64, fsEp uint64, fsRingVaddr uint64, scratchVaddr uint64) {
         DirEp = dirEp
@@ -310,14 +310,14 @@ public shared class ShellPipeline {
 
 /// Shared brokered service-connection helper for ConsoleCore, Base Console, Desktop Shell, and System Qualification SIPs.
 public shared class ShellServiceConnector {
-    /// Allocates a client-owned 4 KiB session ring VMO and requests a brokered peer-to-peer service channel from SUP.DIR.
+    /// Allocates a client-owned 4 KB session ring VMO and requests a brokered peer-to-peer service channel from SUP.DIR.
     /// @param dirEp Supervisor directory channel endpoint handle.
     /// @param dirRingVaddr Mapped virtual base address of the directory ring.
     /// @param serviceTag Target 8-byte ASCII service tag.
     /// @param ringMapVaddr Virtual address in the caller SIP where the new session ring is mapped.
     /// @param reqId Correlation identifier for DirOpConnect.
     /// @param outClientEp Receives the connected client session endpoint handle.
-    /// @param outRingVmo Receives the client-owned root 4 KiB ring VMO handle.
+    /// @param outRingVmo Receives the client-owned root 4 KB ring VMO handle.
     /// @returns True when the brokered connection succeeded.
     public func ConnectService(
         dirEp uint64,

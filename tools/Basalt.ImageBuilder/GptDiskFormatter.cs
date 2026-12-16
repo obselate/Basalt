@@ -5,19 +5,19 @@ using System.Text;
 
 namespace Basalt.ImageBuilder
 {
-    /// <summary>Creates a UEFI-compliant 256 MiB GPT raw disk image containing one 1 MiB-aligned EFI System Partition.</summary>
+    /// <summary>Creates a UEFI-compliant 256 MB GPT raw disk image containing one 1 MB-aligned EFI System Partition.</summary>
     internal static class GptDiskFormatter
     {
-        /// <summary>Total size of the 256 MiB disk image in 512-byte sectors.</summary>
+        /// <summary>Total size of the 256 MB disk image in 512-byte sectors.</summary>
         internal const ulong TotalSectors = 524288UL;
 
-        /// <summary>Starting LBA of the EFI System Partition (1 MiB offset).</summary>
+        /// <summary>Starting LBA of the EFI System Partition (1 MB offset).</summary>
         internal const ulong EspStartLba = 2048UL;
 
         /// <summary>Inclusive ending LBA of the EFI System Partition.</summary>
         internal const ulong EspEndLba = TotalSectors - 2048UL - 1UL;
 
-        /// <summary>Exact sector count of the EFI System Partition (520,192 sectors = 254 MiB).</summary>
+        /// <summary>Exact sector count of the EFI System Partition (520,192 sectors = 254 MB).</summary>
         internal const ulong EspSectorCount = EspEndLba - EspStartLba + 1UL;
 
         /// <summary>UEFI EFI System Partition type GUID (C12A7328-F81F-11D2-BA4B-00A0C93EC93B) in mixed-endian GPT layout.</summary>
@@ -41,7 +41,7 @@ namespace Basalt.ImageBuilder
             0x80, 0x00, 0xBA, 0x5A, 0x17, 0x00, 0x00, 0x02
         ];
 
-        /// <summary>Creates and truncates <paramref name="imagePath"/> to 256 MiB and writes protective MBR plus primary and backup GPT structures.</summary>
+        /// <summary>Creates and truncates <paramref name="imagePath"/> to 256 MB and writes protective MBR plus primary and backup GPT structures.</summary>
         /// <param name="imagePath">Destination raw disk image path.</param>
         internal static void InitializeEspDisk(string imagePath)
         {
@@ -97,7 +97,7 @@ namespace Basalt.ImageBuilder
             return mbr;
         }
 
-        /// <summary>Builds the 16 KiB (128 x 128-byte) GPT partition entry array with entry 0 describing the EFI System Partition.</summary>
+        /// <summary>Builds the 16 KB (128 x 128-byte) GPT partition entry array with entry 0 describing the EFI System Partition.</summary>
         /// <returns>The 16,384-byte partition entry array.</returns>
         private static byte[] BuildPartitionEntryArray()
         {
@@ -116,7 +116,7 @@ namespace Basalt.ImageBuilder
         /// <param name="myLba">LBA of this header sector.</param>
         /// <param name="alternateLba">LBA of the mirror GPT header sector.</param>
         /// <param name="partitionEntriesLba">Starting LBA of the 128-entry partition array.</param>
-        /// <param name="entriesCrc32">IEEE CRC-32 digest of the 16 KiB partition entry array.</param>
+        /// <param name="entriesCrc32">IEEE CRC-32 digest of the 16 KB partition entry array.</param>
         /// <returns>The checksummed 512-byte GPT header sector.</returns>
         private static byte[] BuildGptHeader(ulong myLba, ulong alternateLba, ulong partitionEntriesLba, uint entriesCrc32)
         {

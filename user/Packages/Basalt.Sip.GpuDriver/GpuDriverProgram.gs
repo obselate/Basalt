@@ -11,19 +11,19 @@ public shared class GpuDriverProgram {
     /// Maximum concurrently registered Vulkan timeline semaphore VMOs.
     private const MaxTimelines int32 = 64
 
-    /// Virtual mapping base for the 4 KiB Supervisor control session ring.
+    /// Virtual mapping base for the 4 KB Supervisor control session ring.
     private const CtrlRingVaddr uint64 = 0x0000008001000000UL
 
-    /// Virtual mapping base for the 4 KiB WaitSetWait handle array VMO.
+    /// Virtual mapping base for the 4 KB WaitSetWait handle array VMO.
     private const WaitArrayVaddr uint64 = 0x0000008001010000UL
 
-    /// Virtual mapping base for client session ring VMOs (4 KiB per client).
+    /// Virtual mapping base for client session ring VMOs (4 KB per client).
     private const ClientRingBase uint64 = 0x0000008001100000UL
 
-    /// Virtual mapping base for per-session Vulkan command buffer VMOs (64 KiB per client).
+    /// Virtual mapping base for per-session Vulkan command buffer VMOs (64 KB per client).
     private const ClientCmdBase uint64 = 0x0000008001200000UL
 
-    /// Virtual mapping base for shared 4 KiB Vulkan timeline semaphore VMOs (4 KiB per semaphore).
+    /// Virtual mapping base for shared 4 KB Vulkan timeline semaphore VMOs (4 KB per semaphore).
     private const TimelineBase uint64 = 0x0000008001300000UL
 
     /// Per-client session active flags.
@@ -32,7 +32,7 @@ public shared class GpuDriverProgram {
     /// Per-client channel endpoint handles.
     private var _clientEp[]uint64 = [15]uint64{}
 
-    /// Per-client 4 KiB session ring VMO grants.
+    /// Per-client 4 KB session ring VMO grants.
     private var _clientRingVmo[]uint64 = [15]uint64{}
 
     /// Per-client registered command buffer VMO grants.
@@ -47,7 +47,7 @@ public shared class GpuDriverProgram {
     /// Per-timeline semaphore owning client session indices.
     private var _tlOwner[]int32 = [64]int32{}
 
-    /// Per-timeline semaphore 4 KiB shared VMO grants.
+    /// Per-timeline semaphore 4 KB shared VMO grants.
     private var _tlVmo[]uint64 = [64]uint64{}
 
     /// Cumulative presented frame count across all clients.
@@ -328,7 +328,7 @@ public shared class GpuDriverProgram {
         let _ = SipAbi.CapRevoke(ctrlRingVmo, 1UL)
     }
 
-    /// Accepts a linearly transferred client session endpoint and 4 KiB session ring grant from Supervisor.
+    /// Accepts a linearly transferred client session endpoint and 4 KB session ring grant from Supervisor.
     /// @param ctrlEp Control channel endpoint receiving the two handles.
     /// @returns RpcOk on success, or an explicit error code.
     private func AcceptClientSession(ctrlEp uint64) int32 {
@@ -492,7 +492,7 @@ public shared class GpuDriverProgram {
         return handled
     }
 
-    /// Maps a per-session read-only Vulkan command buffer VMO grant (4 KiB to 64 KiB).
+    /// Maps a per-session read-only Vulkan command buffer VMO grant (4 KB to 64 KB).
     /// @param slot Zero-based client session index.
     /// @param ep Client channel endpoint receiving the VMO grant.
     /// @param byteLen Page-aligned byte length of the command buffer VMO.
@@ -525,9 +525,9 @@ public shared class GpuDriverProgram {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Maps a client-transferred 4 KiB Vulkan timeline semaphore VMO grant and initializes its counter.
+    /// Maps a client-transferred 4 KB Vulkan timeline semaphore VMO grant and initializes its counter.
     /// @param slot Owning client session index.
-    /// @param ep Client channel endpoint receiving the 4 KiB VMO grant.
+    /// @param ep Client channel endpoint receiving the 4 KB VMO grant.
     /// @param initialValue Initial monotonic 64-bit timeline counter value.
     /// @param outTimelineId Receives the one-based timeline semaphore identifier (1..8).
     /// @returns RpcOk on success, or a negative RPC error code.

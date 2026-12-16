@@ -58,19 +58,19 @@ namespace Basalt.Kernel.Io
             {
                 return;
             }
-            ulong ramMiB = (PhysicalAllocator.TotalFrameCount + 255UL) >> 8;
+            ulong ramMB = (PhysicalAllocator.TotalFrameCount + 255UL) >> 8;
             int devices = 64;
-            if (ramMiB >= 128UL)
+            if (ramMB >= 128UL)
             {
                 devices = 256;
-                while (devices < 4096 && (ulong)(devices * 4) <= ramMiB)
+                while (devices < 4096 && (ulong)(devices * 4) <= ramMB)
                 {
                     devices *= 2;
                 }
             }
             int bindings = devices * 4;
-            int irqEvents = ramMiB >= 8192UL ? 1024 : (ramMiB >= 2048UL ? 512 : 256);
-            int permFrames = ramMiB >= 16384UL ? 65536 : (ramMiB >= 4096UL ? 32768 : 8192);
+            int irqEvents = ramMB >= 8192UL ? 1024 : (ramMB >= 2048UL ? 512 : 256);
+            int permFrames = ramMB >= 16384UL ? 65536 : (ramMB >= 4096UL ? 32768 : 8192);
 
             ulong devPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)(uint)devices * (ulong)sizeof(DeviceDescriptor));
             ulong bindPhys = PhysicalAllocator.CarvePermanentArenaBytes((ulong)(uint)bindings * (ulong)sizeof(DmaBindingEntry));
@@ -660,7 +660,7 @@ namespace Basalt.Kernel.Io
         /// <param name="caller">Task invoking IommuBindVmo.</param>
         /// <param name="deviceCapHandle">Exclusive DeviceCap handle with Map rights.</param>
         /// <param name="vmoHandle">VMO capability handle with Map and matching Read/Write rights.</param>
-        /// <param name="iova">4 KiB-aligned non-zero target I/O virtual address.</param>
+        /// <param name="iova">4 KB-aligned non-zero target I/O virtual address.</param>
         /// <param name="rights">Requested hardware DMA Read/Write permissions.</param>
         /// <returns><see cref="KernelStatus.Ok"/> on success, <see cref="KernelStatus.IommuRequired"/> when no IOMMU is active, or another error code.</returns>
         internal static KernelStatus BindVmo(
@@ -701,7 +701,7 @@ namespace Basalt.Kernel.Io
         /// <param name="caller">Calling task.</param>
         /// <param name="deviceCapHandle">Active DeviceCap handle with Map rights.</param>
         /// <param name="vmoHandle">VMO capability handle previously bound at <paramref name="iova"/>.</param>
-        /// <param name="iova">4 KiB-aligned IOVA base address of the binding to remove.</param>
+        /// <param name="iova">4 KB-aligned IOVA base address of the binding to remove.</param>
         /// <returns><see cref="KernelStatus.Ok"/>, <see cref="KernelStatus.HardwareError"/> on timeout, or another negative error code.</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static KernelStatus UnbindSingleVmoIovaLocked(
@@ -787,8 +787,8 @@ namespace Basalt.Kernel.Io
         /// <param name="dev">Active device descriptor owning the SLPT.</param>
         /// <param name="match">Matched active DMA binding entry to clear.</param>
         /// <param name="vmoId">Target VMO identifier.</param>
-        /// <param name="iova">4 KiB-aligned starting IOVA.</param>
-        /// <param name="unbindPages">Number of 4 KiB pages to unmap.</param>
+        /// <param name="iova">4 KB-aligned starting IOVA.</param>
+        /// <param name="unbindPages">Number of 4 KB pages to unmap.</param>
         /// <returns><see cref="KernelStatus.Ok"/> or <see cref="KernelStatus.HardwareError"/> on IOTLB timeout.</returns>
         [MethodImpl(MethodImplOptions.NoInlining)]
         private static KernelStatus FinishUnbindWithLeafReclaimLocked(
@@ -856,7 +856,7 @@ namespace Basalt.Kernel.Io
         /// <param name="caller">Calling task.</param>
         /// <param name="deviceCapHandle">Device capability handle.</param>
         /// <param name="vmoHandle">VMO capability handle.</param>
-        /// <param name="iova">Validated 4 KiB-aligned IOVA.</param>
+        /// <param name="iova">Validated 4 KB-aligned IOVA.</param>
         /// <param name="rights">Validated DMA rights.</param>
         /// <returns><see cref="KernelStatus.Ok"/> or an error code.</returns>
         private static KernelStatus BindVmoLocked(
@@ -1041,7 +1041,7 @@ namespace Basalt.Kernel.Io
         /// <param name="caller">Task invoking MmioMapBar.</param>
         /// <param name="deviceCapHandle">Exclusive DeviceCap handle with Map rights.</param>
         /// <param name="barIndex">PCI BAR index (0..5).</param>
-        /// <param name="targetVaddr">4 KiB-aligned Ring-3 virtual destination base address.</param>
+        /// <param name="targetVaddr">4 KB-aligned Ring-3 virtual destination base address.</param>
         /// <param name="outMappedVaddr">Receives the mapped Ring-3 virtual base address on success.</param>
         /// <returns><see cref="KernelStatus.Ok"/> on success, <see cref="KernelStatus.IommuRequired"/> when no IOMMU is active, or another error code.</returns>
         internal static KernelStatus MapMmioBar(
@@ -1184,7 +1184,7 @@ namespace Basalt.Kernel.Io
             return KernelStatus.Ok;
         }
 
-        /// <summary>Unmaps 2 MiB huge and 4 KiB BAR pages covering [<paramref name="mappedVirt"/>, <paramref name="mappedVirt"/> + <paramref name="mappedLen"/>).</summary>
+        /// <summary>Unmaps 2 MB huge and 4 KB BAR pages covering [<paramref name="mappedVirt"/>, <paramref name="mappedVirt"/> + <paramref name="mappedLen"/>).</summary>
         /// <param name="owner">Task owning the virtual address space.</param>
         /// <param name="dev">Device descriptor owning the BAR.</param>
         /// <param name="barIndex">PCI BAR index (0..5).</param>

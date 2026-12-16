@@ -79,7 +79,7 @@ namespace Basalt.Kernel.Arch
         internal static extern ulong ReadCr3();
 
         /// <summary>Loads a new PML4 physical base into CR3, flushing non-global TLB entries.</summary>
-        /// <param name="value">The 4 KiB-aligned PML4 physical address.</param>
+        /// <param name="value">The 4 KB-aligned PML4 physical address.</param>
         [SuppressGCTransition]
         [DllImport("boot_trap", EntryPoint = "AsmWriteCr3")]
         internal static extern void WriteCr3(ulong value);
@@ -128,8 +128,8 @@ namespace Basalt.Kernel.Arch
         [DllImport("boot_trap", EntryPoint = "AsmInvlpg")]
         internal static extern void Invlpg(ulong vaddr);
 
-        /// <summary>Zero-fills a 4 KiB-aligned page at <paramref name="virtAddr"/> using hardware REP STOSQ.</summary>
-        /// <param name="virtAddr">Virtual address of the 4 KiB page to zero.</param>
+        /// <summary>Zero-fills a 4 KB-aligned page at <paramref name="virtAddr"/> using hardware REP STOSQ.</summary>
+        /// <param name="virtAddr">Virtual address of the 4 KB page to zero.</param>
         [SuppressGCTransition]
         [DllImport("boot_trap", EntryPoint = "AsmZeroPage4K")]
         internal static extern void ZeroPage4K(ulong virtAddr);

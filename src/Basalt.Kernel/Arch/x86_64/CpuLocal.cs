@@ -13,11 +13,11 @@ namespace Basalt.Kernel.Arch
         [FieldOffset(0x00)]
         internal ulong SelfPtr;
 
-        /// <summary>Top of this core's 16 KiB Ring-0 privilege-transition stack (TSS RSP0).</summary>
+        /// <summary>Top of this core's 16 KB Ring-0 privilege-transition stack (TSS RSP0).</summary>
         [FieldOffset(0x08)]
         internal ulong KernelRsp0;
 
-        /// <summary>Top of this core's 16 KiB Ring-0 SYSCALL execution stack.</summary>
+        /// <summary>Top of this core's 16 KB Ring-0 SYSCALL execution stack.</summary>
         [FieldOffset(0x10)]
         internal ulong SyscallStackTop;
 
@@ -69,11 +69,11 @@ namespace Basalt.Kernel.Arch
         [FieldOffset(0x68)]
         internal ulong RescheduleIpiCount;
 
-        /// <summary>Top of this core's 16 KiB IST1 double-fault stack.</summary>
+        /// <summary>Top of this core's 16 KB IST1 double-fault stack.</summary>
         [FieldOffset(0x70)]
         internal ulong Ist1Top;
 
-        /// <summary>Top of this core's 16 KiB IST2 NMI stack.</summary>
+        /// <summary>Top of this core's 16 KB IST2 NMI stack.</summary>
         [FieldOffset(0x78)]
         internal ulong Ist2Top;
     }
@@ -100,11 +100,11 @@ namespace Basalt.Kernel.Arch
         /// <summary>Maximum number of logical processors supported across dynamic per-CPU allocations.</summary>
         internal const int MaxCpus = CpuMask.MaxCpus;
 
-        /// <summary>Number of contiguous 4 KiB frames allocated for each 16 KiB per-CPU kernel stack.</summary>
-        private const uint StackFrames16KiB = 4u;
+        /// <summary>Number of contiguous 4 KB frames allocated for each 16 KB per-CPU kernel stack.</summary>
+        private const uint StackFrames16KB = 4u;
 
-        /// <summary>Byte size of each 16 KiB per-CPU kernel stack.</summary>
-        private const ulong StackBytes16KiB = 16384UL;
+        /// <summary>Byte size of each 16 KB per-CPU kernel stack.</summary>
+        private const ulong StackBytes16KB = 16384UL;
 
         /// <summary>MSR address for IA32_STAR.</summary>
         private const uint MsrStar = 0xC0000081u;
@@ -133,7 +133,7 @@ namespace Basalt.Kernel.Arch
         /// <summary>Allocated logical processor capacity across BSP slot 0 and dynamic AP slots.</summary>
         internal static uint CapacityCpuCount = 1u;
 
-        /// <summary>Exact total count of 4 KiB physical frames allocated for boot and per-CPU kernel stacks.</summary>
+        /// <summary>Exact total count of 4 KB physical frames allocated for boot and per-CPU kernel stacks.</summary>
         internal static ulong AllocatedFrameCount;
 
         /// <summary>Number of recorded physical stack frame addresses tracked for <see cref="Audit.KernelAudit"/>.</summary>
@@ -148,7 +148,7 @@ namespace Basalt.Kernel.Arch
         /// <summary>Dedicated BSP 64-bit Task State Segment.</summary>
         private static Tss64 _bspTss;
 
-        /// <summary>Early BSP stack-frame ledger holding up to 24 physical 4 KiB frame addresses.</summary>
+        /// <summary>Early BSP stack-frame ledger holding up to 24 physical 4 KB frame addresses.</summary>
         private static BspStackFramesStorage _bspStackFrames;
 
         /// <summary>Physical base address of the permanently carved AP <see cref="CpuLocalData"/> array (slots 1..N-1).</summary>
@@ -222,7 +222,7 @@ namespace Basalt.Kernel.Arch
 
         /// <summary>Returns the physical address of recorded per-CPU kernel stack frame <paramref name="index"/>.</summary>
         /// <param name="index">Zero-based index below <see cref="AllocatedStackFrameCount"/>.</param>
-        /// <returns>4 KiB-aligned physical address, or 0 if out of range.</returns>
+        /// <returns>4 KB-aligned physical address, or 0 if out of range.</returns>
         internal static ulong GetAllocatedStackFramePhys(uint index)
         {
             if (index >= AllocatedStackFrameCount)
@@ -243,9 +243,9 @@ namespace Basalt.Kernel.Arch
             }
         }
 
-        /// <summary>Records contiguous 4 KiB stack frame physical addresses into the active audit ledger.</summary>
+        /// <summary>Records contiguous 4 KB stack frame physical addresses into the active audit ledger.</summary>
         /// <param name="physBase">Base physical address of the allocated stack.</param>
-        /// <param name="frameCount">Number of contiguous 4 KiB frames allocated.</param>
+        /// <param name="frameCount">Number of contiguous 4 KB frames allocated.</param>
         private static void RecordStackFrames(ulong physBase, uint frameCount)
         {
             if (_stackLedgerPhys != 0UL)
@@ -339,34 +339,34 @@ namespace Basalt.Kernel.Arch
             return CpuNative.GetCurrentCpuLocal();
         }
 
-        /// <summary>Allocates a 16 KiB physically contiguous stack in the higher half for the permanent BSP boot pivot.</summary>
+        /// <summary>Allocates a 16 KB physically contiguous stack in the higher half for the permanent BSP boot pivot.</summary>
         /// <returns>16-byte-aligned top virtual address of the new higher-half boot stack.</returns>
         internal static ulong AllocateHigherHalfBootStack()
         {
-            ulong phys = PhysicalAllocator.AllocZeroContiguous4K(StackFrames16KiB);
+            ulong phys = PhysicalAllocator.AllocZeroContiguous4K(StackFrames16KB);
             if (phys == 0)
             {
                 KernelPlatform.Panic("Higher-half BSP boot stack allocation failed");
                 return 0;
             }
-            AllocatedFrameCount += StackFrames16KiB;
-            RecordStackFrames(phys, StackFrames16KiB);
-            return (PhysicalAllocator.PhysToVirt(phys) + StackBytes16KiB) & ~0xFUL;
+            AllocatedFrameCount += StackFrames16KB;
+            RecordStackFrames(phys, StackFrames16KB);
+            return (PhysicalAllocator.PhysToVirt(phys) + StackBytes16KB) & ~0xFUL;
         }
 
-        /// <summary>Allocates a 16 KiB physically contiguous kernel stack and returns its aligned higher-half top address.</summary>
+        /// <summary>Allocates a 16 KB physically contiguous kernel stack and returns its aligned higher-half top address.</summary>
         /// <returns>16-byte-aligned higher-half stack top address.</returns>
-        private static ulong AllocateCoreStack16KiB()
+        private static ulong AllocateCoreStack16KB()
         {
-            ulong phys = PhysicalAllocator.AllocZeroContiguous4K(StackFrames16KiB);
+            ulong phys = PhysicalAllocator.AllocZeroContiguous4K(StackFrames16KB);
             if (phys == 0)
             {
-                KernelPlatform.Panic("Per-CPU 16 KiB kernel stack allocation failed");
+                KernelPlatform.Panic("Per-CPU 16 KB kernel stack allocation failed");
                 return 0;
             }
-            AllocatedFrameCount += StackFrames16KiB;
-            RecordStackFrames(phys, StackFrames16KiB);
-            return (PhysicalAllocator.PhysToVirt(phys) + StackBytes16KiB) & ~0xFUL;
+            AllocatedFrameCount += StackFrames16KB;
+            RecordStackFrames(phys, StackFrames16KB);
+            return (PhysicalAllocator.PhysToVirt(phys) + StackBytes16KB) & ~0xFUL;
         }
 
         /// <summary>Reads the initial hardware Local APIC ID using CPUID leaf 0x0B EDX when supported or leaf 1 EBX[31:24].</summary>
@@ -401,20 +401,20 @@ namespace Basalt.Kernel.Arch
             CpuNative.WriteMsr(MsrSfmask, 0x0004_4700UL);
         }
 
-        /// <summary>Allocates a 16 KiB physically contiguous IST stack reserving the top 16 bytes for the owning <see cref="CpuLocalData"/> pointer.</summary>
+        /// <summary>Allocates a 16 KB physically contiguous IST stack reserving the top 16 bytes for the owning <see cref="CpuLocalData"/> pointer.</summary>
         /// <param name="cpu">Owning processor's higher-half <see cref="CpuLocalData"/> pointer stored at the IST stack top.</param>
         /// <returns>16-byte-aligned higher-half IST stack top address where <c>*(ulong*)istTop == (ulong)cpu</c>.</returns>
-        private static ulong AllocateIstStack16KiB(CpuLocalData* cpu)
+        private static ulong AllocateIstStack16KB(CpuLocalData* cpu)
         {
-            ulong phys = PhysicalAllocator.AllocZeroContiguous4K(StackFrames16KiB);
+            ulong phys = PhysicalAllocator.AllocZeroContiguous4K(StackFrames16KB);
             if (phys == 0)
             {
-                KernelPlatform.Panic("Per-CPU 16 KiB IST stack allocation failed");
+                KernelPlatform.Panic("Per-CPU 16 KB IST stack allocation failed");
                 return 0;
             }
-            AllocatedFrameCount += StackFrames16KiB;
-            RecordStackFrames(phys, StackFrames16KiB);
-            ulong istTop = (PhysicalAllocator.PhysToVirt(phys) + StackBytes16KiB - 16UL) & ~0xFUL;
+            AllocatedFrameCount += StackFrames16KB;
+            RecordStackFrames(phys, StackFrames16KB);
+            ulong istTop = (PhysicalAllocator.PhysToVirt(phys) + StackBytes16KB - 16UL) & ~0xFUL;
             *(ulong*)istTop = (ulong)cpu;
             return istTop;
         }
@@ -423,10 +423,10 @@ namespace Basalt.Kernel.Arch
         internal static void InitializeBsp()
         {
             CpuLocalData* cpu = GetCpuSlot(0u);
-            ulong rsp0Top = AllocateCoreStack16KiB();
-            ulong ist1Top = AllocateIstStack16KiB(cpu);
-            ulong ist2Top = AllocateIstStack16KiB(cpu);
-            ulong syscallTop = AllocateCoreStack16KiB();
+            ulong rsp0Top = AllocateCoreStack16KB();
+            ulong ist1Top = AllocateIstStack16KB(cpu);
+            ulong ist2Top = AllocateIstStack16KB(cpu);
+            ulong syscallTop = AllocateCoreStack16KB();
 
             *cpu = default;
             cpu->SelfPtr = (ulong)cpu;
@@ -463,18 +463,18 @@ namespace Basalt.Kernel.Arch
             SerialCom1.WriteLine(")");
         }
 
-        /// <summary>Pre-allocates five 16 KiB kernel stacks on the BSP and initializes the <see cref="CpuLocalData"/> slot for an AP.</summary>
+        /// <summary>Pre-allocates five 16 KB kernel stacks on the BSP and initializes the <see cref="CpuLocalData"/> slot for an AP.</summary>
         /// <param name="cpuId">Logical processor index (1 to <see cref="MaxCpus"/> - 1).</param>
         /// <param name="apicId">Hardware Local APIC identifier discovered in MADT.</param>
-        /// <param name="apBootSchedStackTop">Receives the higher-half 16 KiB scheduler/boot stack top for the AP.</param>
+        /// <param name="apBootSchedStackTop">Receives the higher-half 16 KB scheduler/boot stack top for the AP.</param>
         internal static void PrepareApStacksAndSlot(uint cpuId, uint apicId, out ulong apBootSchedStackTop)
         {
             CpuLocalData* cpu = GetCpuSlot(cpuId);
-            apBootSchedStackTop = AllocateCoreStack16KiB();
-            ulong rsp0Top = AllocateCoreStack16KiB();
-            ulong ist1Top = AllocateIstStack16KiB(cpu);
-            ulong ist2Top = AllocateIstStack16KiB(cpu);
-            ulong syscallTop = AllocateCoreStack16KiB();
+            apBootSchedStackTop = AllocateCoreStack16KB();
+            ulong rsp0Top = AllocateCoreStack16KB();
+            ulong ist1Top = AllocateIstStack16KB(cpu);
+            ulong ist2Top = AllocateIstStack16KB(cpu);
+            ulong syscallTop = AllocateCoreStack16KB();
 
             *cpu = default;
             cpu->SelfPtr = (ulong)cpu;

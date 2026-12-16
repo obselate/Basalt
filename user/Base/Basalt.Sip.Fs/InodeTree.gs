@@ -17,7 +17,7 @@ public class InodeTree {
     /// Inode flag marking one of the pinned top-level directories that cannot be unlinked, removed, or renamed.
     public const FlagSystemProtected uint32 = 1U
 
-    /// Byte size of one on-disk inode record (32 inodes per 4 KiB leaf page).
+    /// Byte size of one on-disk inode record (32 inodes per 4 KB leaf page).
     public const RecordSize uint64 = 128UL
 
     /// Maximum supported dynamic inode identifier (512 L1 x 512 leaves x 32 inodes - 1).
@@ -32,7 +32,7 @@ public class InodeTree {
     /// Shared Copy-on-Write allocation group block allocator.
     private let _alloc AllocationGroupAllocator
 
-    /// On-disk 4 KiB block index of the Level-2 inode radix root page.
+    /// On-disk 4 KB block index of the Level-2 inode radix root page.
     public var RootBlk uint64
 
     /// Next monotonic inode identifier to issue when the free-inode recycle stack is empty.

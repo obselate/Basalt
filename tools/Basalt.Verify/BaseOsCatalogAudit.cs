@@ -20,6 +20,9 @@ namespace Basalt.Verify
         /// <summary>Matches valid lowercase kebab-case capability identifiers.</summary>
         private static readonly Regex CapabilityIdRx = new Regex(@"^[a-z0-9-]+$", RegexOptions.Compiled);
 
+        /// <summary>Matches prohibited IEC binary data-size suffixes inside the Base OS catalog JSON.</summary>
+        private static readonly Regex IecBinaryUnitRx = new Regex(@"[KMGTPE][i][Bb]\b", RegexOptions.Compiled);
+
         /// <summary>Runs the complete Base OS catalog integrity and drift audit and optionally prints a grouped terminal status table.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
         /// <param name="printSummaryTable">True to print grouped Base OS and package capability tables to standard output.</param>
@@ -109,6 +112,10 @@ namespace Basalt.Verify
             if (lower.Contains("byte-for-byte", StringComparison.Ordinal) || lower.Contains("byte-identical", StringComparison.Ordinal))
             {
                 errors.Add("docs/base-os-catalog.json: contains banned reproducibility phrase");
+            }
+            if (IecBinaryUnitRx.IsMatch(rawText))
+            {
+                errors.Add("docs/base-os-catalog.json: contains prohibited IEC binary size suffix (use KB, MB, GB, or TB)");
             }
         }
 

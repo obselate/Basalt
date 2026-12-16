@@ -7,10 +7,10 @@ public shared class AbiFuzzChaosCheck {
     /// Logical telemetry stage identifier emitted by this check suite.
     public const StageName string = "abi_chaos"
 
-    /// Fixed Ring-3 virtual base for tracked PE section handles (4 KiB).
+    /// Fixed Ring-3 virtual base for tracked PE section handles (4 KB).
     public const TrackedVmoBase uint64 = 0x0000008004000000UL
 
-    /// Fixed Ring-3 virtual base for viewing up to 4 worker coordination VMOs (4 KiB stride).
+    /// Fixed Ring-3 virtual base for viewing up to 4 worker coordination VMOs (4 KB stride).
     public const WorkerCoordBase uint64 = 0x0000008005000000UL
 
     /// Fixed Ring-3 virtual base for NVMe coordination VMO view.
