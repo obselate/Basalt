@@ -77,8 +77,8 @@ public shared class SurfaceSamProgram {
     /// Reusable 64-byte scratch buffer for startup HID Report Descriptor self-test.
     private var _selfTestDesc[]uint8 = [64]uint8{}
 
-    /// Reusable 384-byte zero-allocation buffer for formatting `data/status.txt` diagnostics.
-    private var _statusBuf[]uint8 = [384]uint8{}
+    /// Reusable 512-byte zero-allocation buffer for formatting `data/status.txt` diagnostics.
+    private var _statusBuf[]uint8 = [512]uint8{}
 
     /// Reusable 24-byte scratch buffer for unsigned decimal formatting inside <see cref="AppendDec64"/>.
     private var _decDigits[]uint8 = [24]uint8{}
@@ -753,6 +753,14 @@ public shared class SurfaceSamProgram {
         AppendDec64(SshProtocol.NaksSent, ref pos)
         AppendAscii(" keys=", ref pos)
         AppendDec64(SurfaceHidTranslator.InjectedKeys, ref pos)
+        AppendAscii("\nprobe_vid=0x", ref pos)
+        AppendHex32(LpssDesignWareUart.FirstMatchedVidDid, ref pos)
+        AppendAscii(" probe_st=", ref pos)
+        AppendSigned64(int64(LpssDesignWareUart.LastAcquireStatus), ref pos)
+        AppendAscii(" bar0_sz=", ref pos)
+        AppendDec64(LpssDesignWareUart.LastBar0Bytes, ref pos)
+        AppendAscii(" map_st=", ref pos)
+        AppendSigned64(LpssDesignWareUart.LastMapStatus, ref pos)
         AppendAscii("\n", ref pos)
 
         var vmo uint64 = 0UL
@@ -810,12 +818,12 @@ public shared class SurfaceSamProgram {
         let _ = SipAbi.CapRevoke(vmo, 1UL)
     }
 
-    /// Appends an ASCII literal into <see cref="_statusBuf"/> bounded to its 384-byte capacity.
+    /// Appends an ASCII literal into <see cref="_statusBuf"/> bounded to its 512-byte capacity.
     /// @param text ASCII literal to append.
     /// @param pos Current write offset updated in place.
     private func AppendAscii(text string, ref pos int32) void {
         var i int32 = 0
-        while i < text.Length && pos < 384 {
+        while i < text.Length && pos < 512 {
             _statusBuf[pos] = uint8(text[i])
             pos = pos + 1
             i = i + 1
@@ -826,7 +834,7 @@ public shared class SurfaceSamProgram {
     /// @param flag Boolean condition to format.
     /// @param pos Current write offset updated in place.
     private func AppendBoolDigit(flag bool, ref pos int32) void {
-        if pos < 384 {
+        if pos < 512 {
             _statusBuf[pos] = if flag {
                 49U
             } else {
@@ -841,7 +849,7 @@ public shared class SurfaceSamProgram {
     /// @param pos Current write offset updated in place.
     private func AppendHex32(val uint32, ref pos int32) void {
         var shift int32 = 28
-        while shift >= 0 && pos < 384 {
+        while shift >= 0 && pos < 512 {
             let nib = (val >> shift) & 0xFU
             _statusBuf[pos] = if nib < 10U {
                 uint8(48U + nib)
@@ -858,7 +866,7 @@ public shared class SurfaceSamProgram {
     /// @param pos Current write offset updated in place.
     private func AppendDec64(val uint64, ref pos int32) void {
         if val == 0UL {
-            if pos < 384 {
+            if pos < 512 {
                 _statusBuf[pos] = 48U
                 pos = pos + 1
             }
@@ -872,10 +880,25 @@ public shared class SurfaceSamProgram {
             count = count + 1
         }
         var k = count - 1
-        while k >= 0 && pos < 384 {
+        while k >= 0 && pos < 512 {
             _statusBuf[pos] = _decDigits[k]
             pos = pos + 1
             k = k - 1
+        }
+    }
+
+    /// Appends a signed base-10 integer into <see cref="_statusBuf"/>.
+    /// @param val Signed 64-bit integer value.
+    /// @param pos Current write offset updated in place.
+    private func AppendSigned64(val int64, ref pos int32) void {
+        if val < 0L {
+            if pos < 512 {
+                _statusBuf[pos] = 45U
+                pos = pos + 1
+            }
+            AppendDec64(uint64(0L - val), ref pos)
+        } else {
+            AppendDec64(uint64(val), ref pos)
         }
     }
 

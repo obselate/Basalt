@@ -145,6 +145,9 @@ public shared class SurfaceHidTranslator {
     /// SAM command ID for D0-entry notification waking the EC out of low-power mode.
     private const CidSamD0Entry uint8 = 0x34U
 
+    /// KIP command ID for enabling events via `SSAM_EVENT_REGISTRY_KIP`.
+    private const CidKipEventEnable uint8 = 0x27U
+
     /// KIP command ID for querying and receiving detachable cover connection state.
     private const CidKipConnection uint8 = 0x2CU
 
@@ -483,14 +486,14 @@ public shared class SurfaceHidTranslator {
         }
     }
 
-    /// Probes HID instances `1`, `2`, and `3` on <paramref name="tid"/>, loads descriptors, requests mouse mode if present, and registers HID input notifications.
+    /// Probes HID instances `1..6` on <paramref name="tid"/>, loads descriptors, requests mouse mode if present, and registers HID input notifications.
     /// @param tid SSH target identifier (`TidKip` or `TidSam`).
     /// @param tscHz Platform calibrated hardware timer frequency in Hz.
     /// @returns True when at least one HID instance responded and enabled events.
     private func EnumerateHidTarget(tid uint8, tscHz uint64) bool {
         var anyOk = false
         var iid uint8 = 1U
-        while iid <= 3U {
+        while iid <= 6U {
             if LoadInstanceDescriptors(tid, iid, tscHz) {
                 anyOk = true
             }
@@ -501,7 +504,7 @@ public shared class SurfaceHidTranslator {
 
     /// Fetches the 9-byte HID descriptor and full Report Descriptor slices for `(tid, iid)`, applies Input Mode if present, and enables HID notifications.
     /// @param tid SSH target identifier (`TidKip` or `TidSam`).
-    /// @param iid Surface HID instance identifier (`1..3`).
+    /// @param iid Surface HID instance identifier (`1..6`).
     /// @param tscHz Platform calibrated hardware timer frequency in Hz.
     /// @returns True when descriptors loaded and HID events were enabled.
     private func LoadInstanceDescriptors(tid uint8, iid uint8, tscHz uint64) bool {
@@ -562,7 +565,7 @@ public shared class SurfaceHidTranslator {
             tid,
             0U,
             CidRegEventEnable,
-            true,
+            false,
             _evEnableBuf,
             5,
             _shortRespBuf,
@@ -570,6 +573,23 @@ public shared class SurfaceHidTranslator {
             out evRespLen,
             tscHz
         )
+        SshProtocol.DrainForMs(3UL, tscHz)
+        if tid == SshProtocol.TidKip {
+            let _ = SshProtocol.SendRequestSync(
+                TcKip,
+                SshProtocol.TidKip,
+                0U,
+                CidKipEventEnable,
+                false,
+                _evEnableBuf,
+                5,
+                _shortRespBuf,
+                16,
+                out evRespLen,
+                tscHz
+            )
+            SshProtocol.DrainForMs(3UL, tscHz)
+        }
         return parsedOk || fmt.HasKeyboard || fmt.HasMouse || fmt.HasTouchpad
     }
 

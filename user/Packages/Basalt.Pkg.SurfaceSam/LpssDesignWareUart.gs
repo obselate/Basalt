@@ -61,6 +61,18 @@ public shared class LpssDesignWareUart {
     /// Raw Intel LPSS capabilities register value read at BAR0 offset `0x2FC`, or 0.
     public var LpssCaps uint32 = 0U
 
+    /// Packed `(deviceId << 16) | vendorId` of the first matched LPSS UART even if BAR0 sizing or mapping failed.
+    public var FirstMatchedVidDid uint32 = 0U
+
+    /// RPC status code returned by the primary `DirOpAcquirePciDevice` probe.
+    public var LastAcquireStatus int32 = 0
+
+    /// BAR0 byte length returned by `DirOpAcquirePciDevice` for the matched LPSS UART, or 0.
+    public var LastBar0Bytes uint64 = 0UL
+
+    /// Signed kernel status code returned by `SipAbi.MmioMapBar` for the matched LPSS UART, or 0.
+    public var LastMapStatus int64 = 0L
+
     /// Leased PCIe DeviceCap handle for the Intel LPSS UART controller, or 0.
     private var _devCap uint64 = 0UL
 
@@ -93,6 +105,10 @@ public shared class LpssDesignWareUart {
         HardwareActive = false
         LeasedVidDid = 0U
         LpssCaps = 0U
+        FirstMatchedVidDid = 0U
+        LastAcquireStatus = 0
+        LastBar0Bytes = 0UL
+        LastMapStatus = 0L
         _devCap = 0UL
         _mmioBase = 0UL
         _simRxHead = 0
@@ -165,6 +181,10 @@ public shared class LpssDesignWareUart {
         _mmioBase = 0UL
         LeasedVidDid = 0U
         LpssCaps = 0U
+        FirstMatchedVidDid = 0U
+        LastAcquireStatus = 0
+        LastBar0Bytes = 0UL
+        LastMapStatus = 0L
     }
 
     /// Enables or disables forced in-memory simulation mode for startup self-tests.
@@ -332,9 +352,16 @@ public shared class LpssDesignWareUart {
             out r2,
             out r3
         )
+        if deviceId == 0x51A8U || st == SipServiceProtocol.RpcOk {
+            LastAcquireStatus = st
+        }
         if st != SipServiceProtocol.RpcOk {
             return false
         }
+        if FirstMatchedVidDid == 0U {
+            FirstMatchedVidDid = uint32(r0 & 0xFFFFFFFFUL)
+        }
+        LastBar0Bytes = r2
         var devCap uint64 = 0UL
         if !SipServiceProtocol.RecvHandleBlocking(dirEp, out devCap) || devCap == 0UL {
             return false
@@ -344,7 +371,9 @@ public shared class LpssDesignWareUart {
             return false
         }
         var mapped uint64 = 0UL
-        if SipAbi.MmioMapBar(devCap, 0UL, UartMmioBase, out mapped) != 0L || mapped == 0UL {
+        let mapSt = SipAbi.MmioMapBar(devCap, 0UL, UartMmioBase, out mapped)
+        LastMapStatus = mapSt
+        if mapSt != 0L || mapped == 0UL {
             let _ = SipAbi.CapRevoke(devCap, 0UL)
             return false
         }

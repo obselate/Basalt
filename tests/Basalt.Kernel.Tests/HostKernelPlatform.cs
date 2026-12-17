@@ -52,6 +52,15 @@ namespace Basalt.Kernel.Platform
         /// <summary>When true, the next <see cref="IommuProgramIrteAndMsix"/> call simulates a hardware IEC flush timeout.</summary>
         internal static bool FailNextIommuIecFlush;
 
+        /// <summary>Optional simulated PCIe ECAM physical base address enabling hardware BAR-sizing mask semantics in <see cref="WriteMmioU32"/>.</summary>
+        internal static ulong SimulatedEcamBasePhys;
+
+        /// <summary>Optional simulated PCIe ECAM byte length (0 disables BAR-sizing emulation).</summary>
+        internal static ulong SimulatedEcamByteLen;
+
+        /// <summary>Low 32-bit BAR size mask returned when 0xFFFF_FFFF is written to an implemented BAR inside the simulated ECAM range.</summary>
+        internal static uint SimulatedBarSizeMaskLow;
+
         /// <summary>Gets the count of single-page TLB invalidations observed during the current test.</summary>
         internal static ulong InvlpgCount => Volatile.Read(ref _invlpgCount);
 
@@ -95,6 +104,9 @@ namespace Basalt.Kernel.Platform
             FailNextIommuDomainSync = false;
             FailNextIommuIotlbFlush = false;
             FailNextIommuIecFlush = false;
+            SimulatedEcamBasePhys = 0UL;
+            SimulatedEcamByteLen = 0UL;
+            SimulatedBarSizeMaskLow = 0u;
             _heldLockRankMask = 0;
         }
 
@@ -376,6 +388,29 @@ namespace Basalt.Kernel.Platform
         /// <param name="value">32-bit value to store.</param>
         internal static void WriteMmioU32(ulong physAddr, uint value)
         {
+            if (SimulatedEcamByteLen != 0UL &&
+                physAddr >= SimulatedEcamBasePhys &&
+                physAddr < SimulatedEcamBasePhys + SimulatedEcamByteLen)
+            {
+                uint regOff = (uint)(physAddr & 0xFFFu);
+                if (regOff >= 0x10u && regOff <= 0x24u && value == 0xFFFF_FFFFu)
+                {
+                    uint prev = Volatile.Read(ref *(uint*)PhysToVirt(physAddr));
+                    if ((regOff & 7u) == 4u && regOff >= 0x14u)
+                    {
+                        uint prevLow = Volatile.Read(ref *(uint*)PhysToVirt(physAddr - 4UL));
+                        value = (((prevLow >> 1) & 3u) == 2u) ? 0xFFFF_FFFFu : 0u;
+                    }
+                    else if (prev == 0u)
+                    {
+                        value = 0u;
+                    }
+                    else
+                    {
+                        value = (SimulatedBarSizeMaskLow & ~0xFu) | (prev & 0xFu);
+                    }
+                }
+            }
             Volatile.Write(ref *(uint*)PhysToVirt(physAddr), value);
         }
 
@@ -477,7 +512,18 @@ namespace Basalt.Kernel.Platform
                 }
                 return false;
             }
-            if (msixEntryPhys != 0 && msixEntryPhys + 16UL <= ArenaSize)
+            bool isLegacyMsi = (msixEntryPhys & 1UL) != 0UL;
+            if (isLegacyMsi)
+            {
+                ulong ecamPhys = msixEntryPhys & 0x0000_FFFF_FFFF_FFFEUL;
+                byte msiCapOff = (byte)((msixEntryPhys >> 48) & 0xFFUL);
+                if (ecamPhys != 0 && msiCapOff >= 0x40 && ecamPhys + 4096UL <= ArenaSize)
+                {
+                    uint addrLow = enable ? (0xFEE0_0010u | ((irteIndex & 0x7FFFu) << 5)) : 0u;
+                    Basalt.Kernel.Io.PciConfig.ProgramMsiCapability(ecamPhys, msiCapOff, addrLow, 0u, 0, enable);
+                }
+            }
+            else if (msixEntryPhys != 0 && msixEntryPhys + 16UL <= ArenaSize)
             {
                 uint addrLow = enable ? (0xFEE0_0010u | ((irteIndex & 0x7FFFu) << 5)) : 0u;
                 WriteMmioU32(msixEntryPhys + 0UL, addrLow);

@@ -26,6 +26,9 @@ namespace Basalt.Kernel.Io
         /// <summary>Total number of CPU IDT vectors (0x40..0xDF) multiplexed across active PCIe device IRQ events.</summary>
         internal const int DeviceIrqVectorCount = 160;
 
+        /// <summary>Explicit Call 14 vector selector requesting kernel-mediated remapped PCI MSI vector 0 on dual-capability endpoints whose MSI-X table shares a 4 KB BAR page with operational registers.</summary>
+        internal const uint LegacyMsiVectorSelect = 0x8000_0000u;
+
         /// <summary>Physical base address of the permanently carved <see cref="IrqEventEntry"/> table.</summary>
         private static ulong _irqEventsPhys;
 
@@ -128,7 +131,10 @@ namespace Basalt.Kernel.Io
             {
                 return devSt;
             }
-            bool useLegacyMsi = dev->MsixCapOffset == 0 && dev->MsiCapOffset >= 0x40 && vectorIndex == 0u && dev->EcamPhys != 0;
+            bool explicitLegacyMsi = vectorIndex == LegacyMsiVectorSelect;
+            bool useLegacyMsi = dev->MsiCapOffset >= 0x40 &&
+                dev->EcamPhys != 0 &&
+                (explicitLegacyMsi || (dev->MsixCapOffset == 0 && vectorIndex == 0u));
             ulong msixEntryPhys = 0;
             if (useLegacyMsi)
             {
@@ -174,7 +180,7 @@ namespace Basalt.Kernel.Io
                 {
                     if (existing->DeviceId == devSlot->ObjectId)
                     {
-                        if (existing->MsixVectorIndex == vectorIndex)
+                        if (useLegacyMsi || existing->MsixVectorIndex == LegacyMsiVectorSelect || existing->MsixVectorIndex == vectorIndex)
                         {
                             return KernelStatus.Busy;
                         }
@@ -234,7 +240,11 @@ namespace Basalt.Kernel.Io
                 vh->Heads[vecIdx] = freeIrqId;
             }
 
-            if (!useLegacyMsi && (dev->CachedCommandState & 0x30) != 0x30)
+            if (useLegacyMsi && dev->MsixCapOffset != 0)
+            {
+                SyncDeviceMsixStateLocked(dev, enable: false);
+            }
+            else if (!useLegacyMsi && (dev->CachedCommandState & 0x30) != 0x30)
             {
                 PciConfig.ArmMsixFunctionMasked(dev->EcamPhys, dev->MsixCapOffset, dev->MsiCapOffset);
                 dev->CachedCommandState = (byte)(dev->CachedCommandState & 0xCF);
@@ -441,7 +451,10 @@ namespace Basalt.Kernel.Io
             if (dev != null && dev->Active != 0 && IsHardwareActive)
             {
                 ulong msixEntryPhys = 0UL;
-                if (dev->MsixCapOffset == 0 && dev->MsiCapOffset >= 0x40 && ev->MsixVectorIndex == 0u && dev->EcamPhys != 0)
+                bool wasLegacyMsi = dev->MsiCapOffset >= 0x40 &&
+                    dev->EcamPhys != 0 &&
+                    (ev->MsixVectorIndex == LegacyMsiVectorSelect || (dev->MsixCapOffset == 0 && ev->MsixVectorIndex == 0u));
+                if (wasLegacyMsi)
                 {
                     msixEntryPhys = dev->EcamPhys | ((ulong)dev->MsiCapOffset << 48) | 1UL;
                 }

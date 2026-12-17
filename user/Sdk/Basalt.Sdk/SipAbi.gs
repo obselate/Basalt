@@ -82,6 +82,9 @@ public shared class SipAbi {
     /// Explicit Call 8 sentinel terminating the calling thread cleanly.
     public const ThreadExitMagic uint64 = 0xBA5A1708E8170001UL
 
+    /// Call 14 IrqBindEvent sentinel selecting kernel-mediated IOMMU-remapped PCI MSI instead of MSI-X on dual-capability devices.
+    public const IrqVectorLegacyMsi uint64 = 0x80000000UL
+
     /// Invokes a Ring-0 capability syscall through the sealed trampoline page.
     /// @param callId Capability syscall identifier (0 to 14).
     /// @param arg0 First syscall argument in RDI.

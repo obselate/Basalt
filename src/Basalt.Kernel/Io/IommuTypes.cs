@@ -68,8 +68,8 @@ namespace Basalt.Kernel.Io
         /// <summary>Non-zero when this endpoint's AMD-Vi DTE currently links <see cref="AmdIntTabPhys"/>.</summary>
         internal byte AmdIntTabLinked;
 
-        /// <summary>Explicit alignment padding.</summary>
-        internal byte PadAmd0;
+        /// <summary>Bitmask of PCI BARs 0..5 implemented as 64-bit Memory BAR decoders.</summary>
+        internal byte Bar64BitMask;
 
         /// <summary>Explicit alignment padding.</summary>
         internal ushort PadAmd1;

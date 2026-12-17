@@ -2,7 +2,7 @@ package Basalt.Pkg.Iwlwifi
 
 import Basalt.Sip.Common
 
-/// Drives Intel Wi-Fi 6/6E/7 Gen2 PCIe and CNVi controllers (including Surface Pro 9 AX211 `8086:51F0`) over hardware-jailed BAR0 MMIO, MSI-X vector 0, IOMMU DMA VMOs, Context Info v2, RFH RXQ 0, TFH TX/Command queues, and MVM station commands.
+/// Drives Intel Wi-Fi 6/6E/7 Gen2 PCIe and CNVi controllers (including Surface Pro 9 AX211 `8086:51F0`) over hardware-jailed BAR0 MMIO, kernel-mediated PCI MSI, IOMMU DMA VMOs, Context Info v2, RFH RXQ 0, TFH TX/Command queues, and MVM station commands.
 public shared class IwlAx211Hardware {
     /// PCI Vendor ID for Intel Corporation.
     private const IntelVendorId uint32 = 0x8086U
@@ -58,6 +58,18 @@ public shared class IwlAx211Hardware {
     /// CSR Context Info boot control register (`CSR_CTXT_INFO_BOOT_CTRL`).
     private const CsrBootCtrl uint64 = 0x000UL
 
+    /// CSR Page-0 legacy/MSI interrupt cause register (`CSR_INT`).
+    private const CsrInt uint64 = 0x008UL
+
+    /// CSR Page-0 legacy/MSI interrupt mask register (`CSR_INT_MASK`).
+    private const CsrIntMask uint64 = 0x00CUL
+
+    /// CSR Page-0 FH interrupt status register (`CSR_FH_INT_STATUS`).
+    private const CsrFhIntStatus uint64 = 0x010UL
+
+    /// CSR Page-0 interrupt enable bitmask (`CSR_INI_SET_MASK`) enabling ALIVE, RF_KILL, RX, TX, and error causes.
+    private const CsrIniSetMask uint32 = 0xFF4010F5U
+
     /// CSR General Purpose Control register (`CSR_GP_CNTRL`).
     private const CsrGpCntrl uint64 = 0x024UL
 
@@ -106,28 +118,10 @@ public shared class IwlAx211Hardware {
     /// RFH RX Queue 0 Free BD write-index doorbell (`RFH_Q0_FRBDCB_WIDX_TRG`).
     private const RfhQ0FrbdWidxTrg uint64 = 0x1C80UL
 
-    /// MSI-X FH interrupt mask register (`CSR_MSIX_FH_INT_MASK_AD`).
-    private const CsrMsixFhIntMask uint64 = 0x2004UL
-
-    /// MSI-X HW interrupt mask register (`CSR_MSIX_HW_INT_MASK_AD`).
-    private const CsrMsixHwIntMask uint64 = 0x200CUL
-
-    /// MSI-X FH interrupt causes register (`CSR_MSIX_FH_INT_CAUSES_AD`).
-    private const CsrMsixFhIntCauses uint64 = 0x2800UL
-
-    /// MSI-X HW interrupt causes register (`CSR_MSIX_HW_INT_CAUSES_AD`).
-    private const CsrMsixHwIntCauses uint64 = 0x2808UL
-
-    /// MSI-X RX IVAR base register (`CSR_MSIX_RX_IVAR(0)`).
-    private const CsrMsixRxIvarBase uint64 = 0x2880UL
-
-    /// MSI-X non-RX IVAR base register (`CSR_MSIX_IVAR(0)`).
-    private const CsrMsixIvarBase uint64 = 0x28A0UL
-
     /// AX210/AX211 UMAC peripheral address offset added to UREG offsets (`0x300000`).
     private const UmacPrphOffset uint32 = 0x00300000U
 
-    /// UREG CHICK register enabling MSI-X mode (bit 25 = `UREG_CHICK_MSIX_ENABLE`).
+    /// UREG CHICK register selecting MSI (`bit 24 = UREG_CHICK_MSI_ENABLE`) or MSI-X (`bit 25 = UREG_CHICK_MSIX_ENABLE`).
     private const UregChick uint32 = 0x00A05C00U
 
     /// UREG Doorbell-to-ISR6 register for PNVM notification (bit 20) and reset handshake (bit 24).
@@ -232,11 +226,23 @@ public shared class IwlAx211Hardware {
     /// 48-bit factory station MAC address read from OTP/STRAP registers (little-endian).
     public var Mac48 uint64 = 0UL
 
-    /// MSI-X vector 0 IrqEvent capability handle returned by Call 14, or 0.
+    /// Kernel-mediated PCI MSI IrqEvent capability handle returned by Call 14, or 0.
     public var IrqHandle uint64 = 0UL
 
     /// Diagnostic hardware revision read from `CSR_HW_REV`.
     public var HwRev uint32 = 0U
+
+    /// RPC status code returned by the primary `DirOpAcquirePciDevice` probe.
+    public var LastAcquireStatus int32 = 0
+
+    /// BAR0 byte length returned by `DirOpAcquirePciDevice` for the matched adapter, or 0.
+    public var LastBar0Bytes uint64 = 0UL
+
+    /// Signed kernel status code returned by `SipAbi.MmioMapBar`, or 0.
+    public var LastMapStatus int64 = 0L
+
+    /// Signed kernel status code returned by `SipAbi.IrqBindEvent`, or 0.
+    public var LastIrqStatus int64 = 0L
 
     /// Cumulative MVM RX MPDUs delivered from RFH RXQ 0 into <see cref="Ieee80211Station"/>.
     public var HwRxMpdus uint64 = 0UL
@@ -313,6 +319,10 @@ public shared class IwlAx211Hardware {
         Mac48 = 0UL
         IrqHandle = 0UL
         HwRev = 0U
+        LastAcquireStatus = 0
+        LastBar0Bytes = 0UL
+        LastMapStatus = 0L
+        LastIrqStatus = 0L
         HwRxMpdus = 0UL
         HwTxMpdus = 0UL
         _devCap = 0UL
@@ -334,13 +344,13 @@ public shared class IwlAx211Hardware {
         _configuredChannel = 0U
     }
 
-    /// Probes Supervisor for a supported Intel Gen2 PCIe Wi-Fi adapter, maps BAR0, reads factory MAC, binds MSI-X vector 0, and boots firmware if a full `.ucode` image is loaded.
+    /// Probes Supervisor for a supported Intel Gen2 PCIe Wi-Fi adapter, maps BAR0, and reads hardware revision and factory MAC without booting firmware yet.
     /// @param dirEp Filtered SUP.DIR channel endpoint handle.
     /// @param dirRingBase Mapped 4 KB filtered SUP.DIR session ring base address.
     /// @param reqId Monotonic RPC request ID counter incremented per probe.
     /// @param tscHz Calibrated platform hardware timer frequency in Hz.
     /// @returns True when a supported Intel PCIe Wi-Fi adapter was leased and mapped.
-    public func TryAcquireAndInitialize(dirEp uint64, dirRingBase uint64, ref reqId uint64, tscHz uint64) bool {
+    public func TryAcquireAndMap(dirEp uint64, dirRingBase uint64, ref reqId uint64, tscHz uint64) bool {
         if !TryLeaseKnownIntelWifi(dirEp, dirRingBase, ref reqId) {
             return false
         }
@@ -350,26 +360,39 @@ public shared class IwlAx211Hardware {
         if Mac48 == 0UL {
             Mac48 = 0x2732B58AE9D4UL
         }
-
         if !IwlAx211Firmware.FullUcodeLoaded {
             FirmwareMissing = true
-            return true
         }
+        return true
+    }
 
+    /// Allocates and IOMMU-binds DMA arenas, binds kernel-mediated PCI MSI via Call 14, and boots Context Info v2 firmware on an already-mapped Intel adapter.
+    /// @param tscHz Calibrated platform hardware timer frequency in Hz.
+    /// @returns True when firmware reported `UCODE_ALIVE_NTFY` and completed post-init setup.
+    public func BringUpFirmware(tscHz uint64) bool {
+        if !HardwareDetected || !IwlAx211Firmware.FullUcodeLoaded {
+            return false
+        }
         if !AllocateAndBindDmaArenas() {
-            return true
+            return false
         }
         var irq uint64 = 0UL
-        if SipAbi.IrqBindEvent(_devCap, 0UL, out irq) != 0L || irq == 0UL {
-            return true
+        var irqSt = SipAbi.IrqBindEvent(_devCap, SipAbi.IrqVectorLegacyMsi, out irq)
+        if irqSt != 0L || irq == 0UL {
+            irqSt = SipAbi.IrqBindEvent(_devCap, 0UL, out irq)
+        }
+        LastIrqStatus = irqSt
+        if irqSt != 0L || irq == 0UL {
+            return false
         }
         IrqHandle = irq
 
         if BootFirmwareContextV2(tscHz) {
             FirmwareReady = true
             SendPostInitCommands(tscHz)
+            return true
         }
-        return true
+        return false
     }
 
     /// Synchronizes firmware MVM PHY, MAC, Binding, Time Quota, and STA contexts with <see cref="Ieee80211Station"/> and drains pending hardware RX and TX MPDUs.
@@ -406,16 +429,17 @@ public shared class IwlAx211Hardware {
                 didWork = true
             }
         }
-        AckMsixCauses()
+        AckInterruptCauses()
         let _ = tscHz
         return didWork
     }
 
-    /// Halts DMA safely, unbinds all IOMMU IOVAs, unmaps and revokes all DMA VMOs, and releases the MSI-X IrqEvent and PCIe DeviceCap handles.
+    /// Halts DMA safely, unbinds all IOMMU IOVAs, unmaps and revokes all DMA VMOs, and releases the PCI MSI IrqEvent and PCIe DeviceCap handles.
     public func Shutdown() void {
         if _mmioBase != 0UL && HardwareDetected {
-            SipAbi.WriteU32(_mmioBase + CsrMsixFhIntMask, 0xFFFFFFFFU)
-            SipAbi.WriteU32(_mmioBase + CsrMsixHwIntMask, 0xFFFFFFFFU)
+            SipAbi.WriteU32(_mmioBase + CsrIntMask, 0U)
+            SipAbi.WriteU32(_mmioBase + CsrInt, 0xFFFFFFFFU)
+            SipAbi.WriteU32(_mmioBase + CsrFhIntStatus, 0xFFFFFFFFU)
             SipAbi.MemoryFence()
             if FirmwareReady && GrabNicAccess(2000000000UL) {
                 WriteUmacPrph(UregDoorbellToIsr6, 0x01000000U)
@@ -533,9 +557,13 @@ public shared class IwlAx211Hardware {
             out r2,
             out r3
         )
+        if deviceId == 0x51F0U || st == SipServiceProtocol.RpcOk {
+            LastAcquireStatus = st
+        }
         if st != SipServiceProtocol.RpcOk {
             return false
         }
+        LastBar0Bytes = r2
         var devCap uint64 = 0UL
         if !SipServiceProtocol.RecvHandleBlocking(dirEp, out devCap) || devCap == 0UL {
             return false
@@ -545,7 +573,9 @@ public shared class IwlAx211Hardware {
             return false
         }
         var mapped uint64 = 0UL
-        if SipAbi.MmioMapBar(devCap, 0UL, MmioVirtBase, out mapped) != 0L || mapped == 0UL {
+        let mapSt = SipAbi.MmioMapBar(devCap, 0UL, MmioVirtBase, out mapped)
+        LastMapStatus = mapSt
+        if mapSt != 0L || mapped == 0UL {
             let _ = SipAbi.CapRevoke(devCap, 0UL)
             return false
         }
@@ -726,7 +756,7 @@ public shared class IwlAx211Hardware {
         SipAbi.WriteU32(ctxtVirt + 0x38UL, 9U)
         SipAbi.MemoryFence()
 
-        ConfigureMsixVectorZero(tscHz)
+        ConfigureMsiInterrupts(tscHz)
 
         SipAbi.WriteU64(_mmioBase + CsrCtxtInfoAddr, CtrlDmaIovaBase + OffCtxtInfoV2)
         SipAbi.WriteU64(_mmioBase + CsrImlDataAddr, imlIova)
@@ -740,32 +770,40 @@ public shared class IwlAx211Hardware {
             ReleaseNicAccess()
         }
 
+        RestockRxFreeBuffers()
+
         let imlTimeout = (tscHz * 500UL) / 1000UL
         let startIml = SipAbi.ReadTsc()
         while (SipAbi.ReadTsc() - startIml) < imlTimeout {
             let _ = SipAbi.ReadU32(_mmioBase + CsrLtrLastMsg)
-            let hwCause = SipAbi.ReadU32(_mmioBase + CsrMsixHwIntCauses)
-            if (hwCause & 0x03U) != 0U {
-                SipAbi.WriteU32(_mmioBase + CsrMsixHwIntCauses, hwCause)
-                if (hwCause & 0x01U) != 0U {
-                    break
-                }
+            let _ = DrainRxQueue()
+            if _aliveReceived {
+                break
+            }
+            let intCause = SipAbi.ReadU32(_mmioBase + CsrInt)
+            if intCause != 0U {
+                SipAbi.WriteU32(_mmioBase + CsrInt, intCause)
+            }
+            let fhStatus = SipAbi.ReadU32(_mmioBase + CsrFhIntStatus)
+            if fhStatus != 0U {
+                SipAbi.WriteU32(_mmioBase + CsrFhIntStatus, fhStatus)
+            }
+            if (intCause & 0x00000001U) != 0U {
+                break
             }
             SipAbi.SpinPause()
         }
 
-        RestockRxFreeBuffers()
-
         let aliveTimeout = (tscHz * 1500UL) / 1000UL
         let startAlive = SipAbi.ReadTsc()
-        while (SipAbi.ReadTsc() - startAlive) < aliveTimeout {
+        while !_aliveReceived && (SipAbi.ReadTsc() - startAlive) < aliveTimeout {
             let _ = DrainRxQueue()
             if _aliveReceived {
                 break
             }
             var wIdx uint64 = 0UL
             let _ = SipAbi.WaitSetWait(0UL, IrqHandle, 1UL, SipAbi.WaitAny, (tscHz * 10UL) / 1000UL, out wIdx)
-            AckMsixCauses()
+            AckInterruptCauses()
         }
         if !_aliveReceived {
             return false
@@ -1111,34 +1149,31 @@ public shared class IwlAx211Hardware {
         SipAbi.MemoryFence()
     }
 
-    /// Configures MSI-X IVAR routing to vector 0 with non-auto-clear and sets `UREG_CHICK_MSIX_ENABLE`.
+    /// Configures Page-0 PCI MSI interrupt masking (`CSR_INT`/`CSR_INT_MASK`/`CSR_FH_INT_STATUS`) and enables `UREG_CHICK_MSI_ENABLE` while clearing `UREG_CHICK_MSIX_ENABLE`.
     /// @param tscHz Calibrated platform hardware timer frequency in Hz.
-    private func ConfigureMsixVectorZero(tscHz uint64) void {
-        SipAbi.WriteU8(_mmioBase + CsrMsixRxIvarBase, 0x80U)
-        var i uint64 = 0UL
-        while i < 16UL {
-            SipAbi.WriteU8(_mmioBase + CsrMsixIvarBase + i, 0x80U)
-            i = i + 1UL
-        }
-        SipAbi.WriteU32(_mmioBase + CsrMsixFhIntMask, 0U)
-        SipAbi.WriteU32(_mmioBase + CsrMsixHwIntMask, 0U)
+    private func ConfigureMsiInterrupts(tscHz uint64) void {
+        SipAbi.WriteU32(_mmioBase + CsrIntMask, 0U)
+        SipAbi.WriteU32(_mmioBase + CsrInt, 0xFFFFFFFFU)
+        SipAbi.WriteU32(_mmioBase + CsrFhIntStatus, 0xFFFFFFFFU)
         SipAbi.MemoryFence()
         if GrabNicAccess(tscHz) {
             let chick = ReadUmacPrph(UregChick)
-            WriteUmacPrph(UregChick, chick | 0x02000000U)
+            WriteUmacPrph(UregChick, (chick & 0xFDFFFFFFU) | 0x01000000U)
             ReleaseNicAccess()
         }
+        SipAbi.WriteU32(_mmioBase + CsrIntMask, CsrIniSetMask)
+        SipAbi.MemoryFence()
     }
 
-    /// Acknowledges any pending MSI-X FH and HW interrupt cause bits.
-    private func AckMsixCauses() void {
-        let fh = SipAbi.ReadU32(_mmioBase + CsrMsixFhIntCauses)
+    /// Acknowledges any pending Page-0 PCI MSI FH and CSR interrupt cause bits.
+    private func AckInterruptCauses() void {
+        let fh = SipAbi.ReadU32(_mmioBase + CsrFhIntStatus)
         if fh != 0U {
-            SipAbi.WriteU32(_mmioBase + CsrMsixFhIntCauses, fh)
+            SipAbi.WriteU32(_mmioBase + CsrFhIntStatus, fh)
         }
-        let hw = SipAbi.ReadU32(_mmioBase + CsrMsixHwIntCauses)
-        if hw != 0U {
-            SipAbi.WriteU32(_mmioBase + CsrMsixHwIntCauses, hw)
+        let cause = SipAbi.ReadU32(_mmioBase + CsrInt)
+        if cause != 0U {
+            SipAbi.WriteU32(_mmioBase + CsrInt, cause)
         }
         SipAbi.MemoryFence()
     }

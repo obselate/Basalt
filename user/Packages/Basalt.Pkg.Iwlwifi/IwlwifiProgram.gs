@@ -122,8 +122,8 @@ public shared class IwlwifiProgram {
     /// Reusable 64-byte `pmk.bin` cache record buffer (`credHash[32] || pmk[32]`).
     private var _pmkCacheRec[]uint8 = [64]uint8{}
 
-    /// Reusable 512-byte live status telemetry text buffer written to `/apps/basalt.iwlwifi/data/status.txt`.
-    private var _statusBuf[]uint8 = [512]uint8{}
+    /// Reusable 640-byte live status telemetry text buffer written to `/apps/basalt.iwlwifi/data/status.txt`.
+    private var _statusBuf[]uint8 = [640]uint8{}
 
     /// Last IEEE 802.11 station state persisted into `/apps/basalt.iwlwifi/data/status.txt`.
     private var _lastPersistedState uint32 = 0xFFFFFFFFU
@@ -206,7 +206,7 @@ public shared class IwlwifiProgram {
         }
 
         if (_grantedCaps & uint64(BpkgProtocol.CapPciNetwork)) != 0UL {
-            if IwlAx211Hardware.TryAcquireAndInitialize(_dirEp, DirRingBase, ref _reqId, _tscHz) {
+            if IwlAx211Hardware.TryAcquireAndMap(_dirEp, DirRingBase, ref _reqId, _tscHz) {
                 _activeMac48 = IwlAx211Hardware.Mac48
             }
         }
@@ -217,13 +217,9 @@ public shared class IwlwifiProgram {
         }
 
         if (_grantedCaps & uint64(BpkgProtocol.CapPciNetwork)) != 0UL &&
-            (IwlAx211Hardware.HardwareDetected || _cfgSimBridge) {
-            let vidDid = if IwlAx211Hardware.LeasedVidDid != 0U {
-                uint64(IwlAx211Hardware.LeasedVidDid)
-            } else {
-                0x51F08086UL
-            }
-            let _ = TryAttachNetBridge(_activeMac48, vidDid)
+            !IwlAx211Hardware.HardwareDetected &&
+            _cfgSimBridge {
+            let _ = TryAttachNetBridge(_activeMac48, 0x51F08086UL)
         }
 
         _lastPersistedState = 0xFFFFFFFFU
@@ -237,6 +233,21 @@ public shared class IwlwifiProgram {
         SipAbi.WriteU64(CtrlRingBase + 0x20UL, 1UL)
         SipAbi.MemoryFence()
         let _ = SipAbi.RingSignal(ctrlEp)
+
+        if IwlAx211Hardware.HardwareDetected {
+            let _ = IwlAx211Hardware.BringUpFirmware(_tscHz)
+            if (_grantedCaps & uint64(BpkgProtocol.CapPciNetwork)) != 0UL {
+                let vidDid = if IwlAx211Hardware.LeasedVidDid != 0U {
+                    uint64(IwlAx211Hardware.LeasedVidDid)
+                } else {
+                    0x51F08086UL
+                }
+                let _ = TryAttachNetBridge(_activeMac48, vidDid)
+            }
+            if _selfTestOk && _appFsEp != 0UL && _dataDirIno != 0U {
+                PersistStatusMarker()
+            }
+        }
 
         var running = true
         while running {
@@ -1283,6 +1294,14 @@ public shared class IwlwifiProgram {
         AppendStatusU64(ref p, IwlAx211Hardware.HwRxMpdus)
         AppendStatusLit(ref p, "\nhw_tx=")
         AppendStatusU64(ref p, IwlAx211Hardware.HwTxMpdus)
+        AppendStatusLit(ref p, "\nprobe_st=")
+        AppendStatusI64(ref p, int64(IwlAx211Hardware.LastAcquireStatus))
+        AppendStatusLit(ref p, "\nbar0_sz=")
+        AppendStatusU64(ref p, IwlAx211Hardware.LastBar0Bytes)
+        AppendStatusLit(ref p, "\nmap_st=")
+        AppendStatusI64(ref p, IwlAx211Hardware.LastMapStatus)
+        AppendStatusLit(ref p, "\nirq_st=")
+        AppendStatusI64(ref p, IwlAx211Hardware.LastIrqStatus)
         AppendStatusLit(ref p, "\n")
         _lastPersistedState = Ieee80211Station.State
         WriteDataFile("status.txt", _statusBuf, p)
@@ -1313,12 +1332,12 @@ public shared class IwlwifiProgram {
         return "idle"
     }
 
-    /// Appends an ASCII literal string into <see cref="_statusBuf"/> bounded by 512 bytes.
+    /// Appends an ASCII literal string into <see cref="_statusBuf"/> bounded by 640 bytes.
     /// @param pos In/out write cursor inside <see cref="_statusBuf"/>.
     /// @param lit ASCII literal string to append.
     private func AppendStatusLit(ref pos int32, lit string) void {
         var i int32 = 0
-        while i < lit.Length && pos < 512 {
+        while i < lit.Length && pos < 640 {
             _statusBuf[pos] = uint8(lit[i])
             pos = pos + 1
             i = i + 1
@@ -1330,7 +1349,7 @@ public shared class IwlwifiProgram {
     /// @param val Unsigned 64-bit integer value.
     private func AppendStatusU64(ref pos int32, val uint64) void {
         if val == 0UL {
-            if pos < 512 {
+            if pos < 640 {
                 _statusBuf[pos] = 0x30U
                 pos = pos + 1
             }
@@ -1340,11 +1359,26 @@ public shared class IwlwifiProgram {
         while (val / div) >= 10UL {
             div = div * 10UL
         }
-        while div > 0UL && pos < 512 {
+        while div > 0UL && pos < 640 {
             let d = (val / div) % 10UL
             _statusBuf[pos] = uint8(0x30UL + d)
             pos = pos + 1
             div = div / 10UL
+        }
+    }
+
+    /// Appends a base-10 signed integer into <see cref="_statusBuf"/> without heap allocations.
+    /// @param pos In/out write cursor inside <see cref="_statusBuf"/>.
+    /// @param val Signed 64-bit integer value.
+    private func AppendStatusI64(ref pos int32, val int64) void {
+        if val < 0L {
+            if pos < 640 {
+                _statusBuf[pos] = 0x2DU
+                pos = pos + 1
+            }
+            AppendStatusU64(ref pos, uint64(0L - val))
+        } else {
+            AppendStatusU64(ref pos, uint64(val))
         }
     }
 
@@ -1354,7 +1388,7 @@ public shared class IwlwifiProgram {
     /// @param digits Number of hex digits to emit.
     private func AppendStatusHex(ref pos int32, val uint64, digits int32) void {
         var d = digits - 1
-        while d >= 0 && pos < 512 {
+        while d >= 0 && pos < 640 {
             let nib = uint32((val >> (d * 4)) & 0xFUL)
             _statusBuf[pos] = if nib < 10U {
                 uint8(0x30U + nib)
@@ -1372,7 +1406,7 @@ public shared class IwlwifiProgram {
     private func AppendStatusMac(ref pos int32, mac48 uint64) void {
         var b int32 = 0
         while b < 6 {
-            if b > 0 && pos < 512 {
+            if b > 0 && pos < 640 {
                 _statusBuf[pos] = 0x3AU
                 pos = pos + 1
             }

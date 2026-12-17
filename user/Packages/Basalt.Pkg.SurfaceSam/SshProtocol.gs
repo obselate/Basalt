@@ -372,13 +372,28 @@ public shared class SshProtocol {
                 if (SipAbi.ReadTsc() - startTsc) >= attemptTimeoutTicks {
                     break
                 }
-                var dummyIdx uint64 = 0UL
-                let _ = SipAbi.WaitSetWait(0UL, 0UL, 0UL, SipAbi.WaitAny, oneMsTicks, out dummyIdx)
+                SipAbi.SpinPause()
             }
             attempt = attempt + 1
         }
         _awaitingResp = false
         return false
+    }
+
+    /// Actively drains and processes incoming SSH frames for <paramref name="ms"/> milliseconds using spin-polling to prevent 64-byte UART FIFO overrun.
+    /// @param ms Duration in milliseconds to poll the UART RX FIFO.
+    /// @param tscHz Platform calibrated hardware timer frequency in Hz.
+    public func DrainForMs(ms uint64, tscHz uint64) void {
+        let ticks = if tscHz >= 1000UL {
+            (tscHz * ms) / 1000UL
+        } else {
+            ms * 2000000UL
+        }
+        let start = SipAbi.ReadTsc()
+        while (SipAbi.ReadTsc() - start) < ticks {
+            let _ = PollAndProcess(tscHz)
+            SipAbi.SpinPause()
+        }
     }
 
     /// Allocates the next valid non-event SSH request identifier (39..65535).

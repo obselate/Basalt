@@ -1494,6 +1494,124 @@ namespace Basalt.Kernel.Tests
             AuditReport finalAudit = KernelAudit.VerifyAll();
             Assert(finalAudit.Passed && finalAudit.IommuFrames == 0, $"Suite 14 final audit failed: delta={finalAudit.FrameAccountingDelta} handles={finalAudit.HandleIntegrityViolations} iommu={finalAudit.IommuFrames}");
             Assert(PhysicalAllocator.FreeFrameCount == baseline, $"Suite 14 leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
+
+            TestPciPowerD0BarReassignAndLegacyMsiSelect();
+        }
+
+        /// <summary>Verifies PCI-PM D3hot-to-D0 wake, root-bus zero-BAR aperture assignment, and Call 14 LegacyMsiVectorSelect mutual exclusion.</summary>
+        private static void TestPciPowerD0BarReassignAndLegacyMsiSelect()
+        {
+            ResetKernelWorld();
+            AcpiIommu.Reset();
+            ulong baseline = PhysicalAllocator.FreeFrameCount;
+
+            const ulong ecamBasePhys = 0x0010_0000UL;
+            for (byte dev = 0; dev < 32; dev++)
+            {
+                ulong f0 = ecamBasePhys + ((ulong)dev << 15);
+                KernelPlatform.WriteMmioU32(f0, 0xFFFF_FFFFu);
+            }
+
+            KernelPlatform.SimulatedEcamBasePhys = ecamBasePhys;
+            KernelPlatform.SimulatedEcamByteLen = 0x10_0000UL;
+            KernelPlatform.SimulatedBarSizeMaskLow = 0xFFFF_F000u;
+
+            ulong anchorEcam = ecamBasePhys + (22UL << 15);
+            KernelPlatform.WriteMmioU32(anchorEcam + 0x00u, 0x51E0_8086u);
+            KernelPlatform.WriteMmioU16(anchorEcam + 0x04u, (ushort)0x0002);
+            KernelPlatform.WriteMmioU16(anchorEcam + 0x06u, (ushort)0x0000);
+            KernelPlatform.WriteMmioU32(anchorEcam + 0x08u, 0x0780_0001u);
+            KernelPlatform.WriteMmioU8(anchorEcam + 0x0Eu, 0x00);
+            KernelPlatform.WriteMmioU32(anchorEcam + 0x10u, 0xFEEC_A004u);
+            KernelPlatform.WriteMmioU32(anchorEcam + 0x14u, 0x0000_007Fu);
+
+            ulong uartEcam = ecamBasePhys + (30UL << 15);
+            KernelPlatform.WriteMmioU32(uartEcam + 0x00u, 0x51A8_8086u);
+            KernelPlatform.WriteMmioU16(uartEcam + 0x04u, (ushort)0x0000);
+            KernelPlatform.WriteMmioU16(uartEcam + 0x06u, (ushort)0x0010);
+            KernelPlatform.WriteMmioU32(uartEcam + 0x08u, 0x0780_0001u);
+            KernelPlatform.WriteMmioU8(uartEcam + 0x0Eu, 0x00);
+            KernelPlatform.WriteMmioU32(uartEcam + 0x10u, 0x0000_0004u);
+            KernelPlatform.WriteMmioU32(uartEcam + 0x14u, 0x0000_0000u);
+            KernelPlatform.WriteMmioU8(uartEcam + 0x34u, 0x80);
+            KernelPlatform.WriteMmioU16(uartEcam + 0x80u, (ushort)0x0001);
+            KernelPlatform.WriteMmioU16(uartEcam + 0x84u, (ushort)0x0003);
+
+            byte[] mcfg = new byte[60];
+            mcfg[0] = (byte)'M'; mcfg[1] = (byte)'C'; mcfg[2] = (byte)'F'; mcfg[3] = (byte)'G';
+            BitConverter.TryWriteBytes(mcfg.AsSpan(4, 4), (uint)mcfg.Length);
+            BitConverter.TryWriteBytes(mcfg.AsSpan(44, 8), ecamBasePhys);
+            BitConverter.TryWriteBytes(mcfg.AsSpan(52, 2), (ushort)0);
+            mcfg[54] = 0; mcfg[55] = 0;
+            FixAcpiChecksum(mcfg);
+            fixed (byte* mp = mcfg)
+            {
+                AcpiIommu.ParseMcfgTable(mp, (uint)mcfg.Length);
+            }
+
+            uint found = PciConfig.DiscoverEndpoints(maxBusToScan: 0);
+            Assert(found == 2u, $"Expected 2 discovered bus-0 endpoints, got {found}");
+            Assert((KernelPlatform.ReadMmioU16(uartEcam + 0x84u) & 3u) == 0u, "D3hot endpoint must transition to D0");
+
+            DeviceDescriptor* uartDesc = null;
+            for (uint id = 1u; id <= IommuDomainStore.DeviceCount; id++)
+            {
+                DeviceDescriptor* d = IommuDomainStore.GetDevicePtr(id);
+                if (d != null && d->VendorDeviceId == 0x51A8_8086u)
+                {
+                    uartDesc = d;
+                    break;
+                }
+            }
+            Assert(uartDesc != null, "LPSS UART endpoint missing from IommuDomainStore");
+            Assert(uartDesc->BarBasePhys[0] == 0x007F_FEEC_9000UL && uartDesc->BarByteSize[0] == PageTables.Page4K, $"Unexpected reassigned BAR0: 0x{uartDesc->BarBasePhys[0]:X16} sz={uartDesc->BarByteSize[0]}");
+            Assert(KernelPlatform.ReadMmioU32(uartEcam + 0x10u) == 0xFEEC_9004u && KernelPlatform.ReadMmioU32(uartEcam + 0x14u) == 0x0000_007Fu, "Reassigned 64-bit BAR0 not written to ECAM");
+
+            ulong dualEcam = ecamBasePhys + (20UL << 15);
+            KernelPlatform.WriteMmioU16(dualEcam + 0x82u, (ushort)0x8003);
+            KernelPlatform.WriteMmioU16(dualEcam + 0x92u, (ushort)0x0080);
+            DeviceDescriptor dualDesc = default;
+            dualDesc.Segment = 0;
+            dualDesc.Bdf = PciConfig.PackBdf(0, 20, 3);
+            dualDesc.VendorDeviceId = 0x51F0_8086u;
+            dualDesc.ClassRev = 0x0280_0001u;
+            dualDesc.EcamPhys = dualEcam;
+            dualDesc.UnitIndex = 0;
+            dualDesc.MsixCapOffset = 0x80;
+            dualDesc.MsixTableBir = 0;
+            dualDesc.MsixPbaBir = 0;
+            dualDesc.MsixTableCount = 4;
+            dualDesc.MsixTableOffset = 0x2000;
+            dualDesc.MsixPbaOffset = 0x3000;
+            dualDesc.MsiCapOffset = 0x90;
+            dualDesc.BarBasePhys[0] = 0x0008_0000UL;
+            dualDesc.BarByteSize[0] = 4UL * PageTables.Page4K;
+
+            uint dualDevId = IommuDomainStore.RegisterDiscoveredDevice(in dualDesc);
+            Assert(dualDevId != 0u, "Dual MSI/MSI-X device registration failed");
+
+            IommuDomainStore.ActivateHardware(IommuBackendKind.IntelVtd, slptLevels: 4, agawCode: 2, coherent: true);
+            TaskControlBlock* drv = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(drv != null, "CreateHostTask failed in PCI-PM/MSI regression test");
+            Assert(IommuDomainStore.GrantDeviceToTask(drv, dualDevId, out ulong dualCap) == KernelStatus.Ok, "GrantDeviceToTask failed for dual MSI/MSI-X device");
+
+            Assert(IommuDomainStore.BindIrqEvent(drv, dualCap, IommuDomainStore.LegacyMsiVectorSelect, out ulong msiIrq) == KernelStatus.Ok, "LegacyMsiVectorSelect BindIrqEvent failed");
+            Assert((KernelPlatform.ReadMmioU16(dualEcam + 0x82u) & 0x8000u) == 0u, "LegacyMsiVectorSelect must disable MSI-X Enable");
+            Assert((KernelPlatform.ReadMmioU16(dualEcam + 0x92u) & 0x0001u) == 1u, "LegacyMsiVectorSelect must enable PCI MSI");
+            Assert(IommuDomainStore.BindIrqEvent(drv, dualCap, 0u, out _) == KernelStatus.Busy, "Concurrent MSI-X bind while PCI MSI active must return Busy");
+            Assert(IommuDomainStore.BindIrqEvent(drv, dualCap, IommuDomainStore.LegacyMsiVectorSelect, out _) == KernelStatus.Busy, "Duplicate LegacyMsiVectorSelect bind must return Busy");
+
+            Assert(SyscallContractCore.DispatchDualTargetCall(drv, 3UL, msiIrq, 0UL, 0UL, 0UL, 0UL, 0UL, 100UL, out _, out _) == KernelStatus.Ok, "CapRevoke for LegacyMsiVectorSelect failed");
+            Assert((KernelPlatform.ReadMmioU16(dualEcam + 0x92u) & 0x0001u) == 0u, "CapRevoke must disable PCI MSI");
+            Assert(IommuDomainStore.BindIrqEvent(drv, dualCap, 0u, out ulong msixIrq) == KernelStatus.Ok, "MSI-X bind after PCI MSI revoke must succeed");
+            Assert(IommuDomainStore.BindIrqEvent(drv, dualCap, IommuDomainStore.LegacyMsiVectorSelect, out _) == KernelStatus.Busy, "LegacyMsiVectorSelect bind while MSI-X active must return Busy");
+            Assert(SyscallContractCore.DispatchDualTargetCall(drv, 3UL, msixIrq, 0UL, 0UL, 0UL, 0UL, 0UL, 101UL, out _, out _) == KernelStatus.Ok, "CapRevoke for MSI-X failed");
+
+            TaskManager.DestroyHostTask(drv);
+            KernelPlatform.SimulatedEcamByteLen = 0UL;
+            AuditReport audit = KernelAudit.VerifyAll();
+            Assert(audit.Passed && audit.IommuFrames == 0, $"PCI-PM/MSI regression audit failed: delta={audit.FrameAccountingDelta} iommu={audit.IommuFrames}");
+            Assert(PhysicalAllocator.FreeFrameCount == baseline, $"PCI-PM/MSI regression leaked frames: expected {baseline}, got {PhysicalAllocator.FreeFrameCount}");
         }
 
         /// <summary>Suite 15: verifies Stage 6 RingVmoGeneration ABA guard, undelivered inbox cleanup, FrozenTaskSnapshot layout, Pico epoch invalidation, and strict MapProt validation.</summary>
