@@ -161,7 +161,7 @@ public shared class SurfaceHidTranslator {
     private const MaxInstances int32 = 8
 
     /// Maximum HID Report Descriptor byte length fetched from the EC.
-    private const MaxReportDescBytes int32 = 1024
+    private const MaxReportDescBytes int32 = 4096
 
     /// True when the KIP detachable keyboard cover is reported connected.
     public var KipConnected bool = false
@@ -220,8 +220,8 @@ public shared class SurfaceHidTranslator {
     /// Per-instance previous Precision Touchpad absolute Y coordinate.
     private var _prevTouchY[]int32 = [8]int32{}
 
-    /// Reusable 1,024-byte HID Report Descriptor assembly buffer.
-    private var _repDescBuf[]uint8 = [1024]uint8{}
+    /// Reusable 4,096-byte HID Report Descriptor assembly buffer.
+    private var _repDescBuf[]uint8 = [4096]uint8{}
 
     /// Reusable 10-byte `surface_hid_buffer_slice` request buffer.
     private var _sliceReqBuf[]uint8 = [16]uint8{}
@@ -452,34 +452,35 @@ public shared class SurfaceHidTranslator {
 
     /// Populates sensible default Type Cover KIP formats for `IID 1`, `IID 2`, and `IID 3` prior to live EC descriptor queries.
     private func ConfigureDefaultKipFormats() void {
-        let k1 = _formats[1]
-        k1.Reset()
-        k1.HasKeyboard = true
-        k1.KbdReportId = 1U
-        k1.HasModBits = true
-        k1.ModBitOffset = 8U
-        k1.ArrayBitOffset = 24U
-        k1.ArrayCount = 6U
+        RestoreDefaultKipFormatForIid(1U)
+        RestoreDefaultKipFormatForIid(2U)
+        RestoreDefaultKipFormatForIid(3U)
+    }
 
-        let k2 = _formats[2]
-        k2.Reset()
-        k2.HasKeyboard = true
-        k2.KbdReportId = 1U
-        k2.HasModBits = true
-        k2.ModBitOffset = 8U
-        k2.ArrayBitOffset = 24U
-        k2.ArrayCount = 6U
-
-        let m3 = _formats[3]
-        m3.Reset()
-        m3.HasMouse = true
-        m3.MouseReportId = 2U
-        m3.ButtonBitOffset = 8U
-        m3.ButtonBitCount = 5U
-        m3.XBitOffset = 16U
-        m3.XBitSize = 8U
-        m3.YBitOffset = 24U
-        m3.YBitSize = 8U
+    /// Populates the default Surface Type Cover KIP HID layout for one specific instance identifier (`1..3`).
+    /// @param iid Surface HID instance identifier (`1..3`).
+    private func RestoreDefaultKipFormatForIid(iid uint8) void {
+        if iid == 1U || iid == 2U {
+            let k = _formats[int32(iid)]
+            k.Reset()
+            k.HasKeyboard = true
+            k.KbdReportId = 1U
+            k.HasModBits = true
+            k.ModBitOffset = 8U
+            k.ArrayBitOffset = 24U
+            k.ArrayCount = 6U
+        } else if iid == 3U {
+            let m = _formats[3]
+            m.Reset()
+            m.HasMouse = true
+            m.MouseReportId = 2U
+            m.ButtonBitOffset = 8U
+            m.ButtonBitCount = 5U
+            m.XBitOffset = 16U
+            m.XBitSize = 8U
+            m.YBitOffset = 24U
+            m.YBitSize = 8U
+        }
     }
 
     /// Probes HID instances `1`, `2`, and `3` on <paramref name="tid"/>, loads descriptors, requests mouse mode if present, and registers HID input notifications.
@@ -512,18 +513,25 @@ public shared class SurfaceHidTranslator {
             return false
         }
         let repDescLen = int32(_shortRespBuf[7]) | (int32(_shortRespBuf[8]) << 8)
-        if repDescLen < 6 || repDescLen > MaxReportDescBytes {
-            return false
+        var parsedOk = false
+        if repDescLen >= 6 && repDescLen <= MaxReportDescBytes {
+            var gotDescLen int32 = 0
+            if FetchDescriptorEntry(tid, iid, 1U, _repDescBuf, repDescLen, out gotDescLen, tscHz) &&
+                gotDescLen == repDescLen {
+                parsedOk = ParseReportDescriptorForInstance(iid, _repDescBuf, gotDescLen)
+            }
         }
 
-        var gotDescLen int32 = 0
-        if !FetchDescriptorEntry(tid, iid, 1U, _repDescBuf, repDescLen, out gotDescLen, tscHz) ||
-            gotDescLen != repDescLen {
-            return false
-        }
-
-        let parsedOk = ParseReportDescriptorForInstance(iid, _repDescBuf, gotDescLen)
         let fmt = _formats[int32(iid)]
+        if !parsedOk && tid == SshProtocol.TidKip {
+            RestoreDefaultKipFormatForIid(iid)
+            if fmt.HasKeyboard {
+                KeyboardReady = true
+            }
+            if fmt.HasMouse || fmt.HasTouchpad {
+                TouchpadReady = true
+            }
+        }
         if parsedOk && fmt.HasInputModeFeature && fmt.InputModeReportId != 0U {
             _featBuf[0] = fmt.InputModeReportId
             _featBuf[1] = 0x00U
@@ -562,7 +570,7 @@ public shared class SurfaceHidTranslator {
             out evRespLen,
             tscHz
         )
-        return parsedOk
+        return parsedOk || fmt.HasKeyboard || fmt.HasMouse || fmt.HasTouchpad
     }
 
     /// Fetches a Surface HID descriptor entry (`0` = HID descriptor, `1` = Report Descriptor) in 118-byte (`0x76`) slices.
@@ -587,7 +595,7 @@ public shared class SurfaceHidTranslator {
         let chunkMax int32 = 0x76
         var offset int32 = 0
         var sliceIter int32 = 0
-        while offset < expectedLen && sliceIter < 32 {
+        while offset < expectedLen && sliceIter < 48 {
             _sliceReqBuf[0] = entry
             _sliceReqBuf[1] = uint8(offset & 0xFF)
             _sliceReqBuf[2] = uint8((offset >> 8) & 0xFF)

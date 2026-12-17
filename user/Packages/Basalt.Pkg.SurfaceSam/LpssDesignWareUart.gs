@@ -43,6 +43,9 @@ public shared class LpssDesignWareUart {
     /// Intel LPSS private reset control register offset.
     private const RegLpssResets uint64 = 0x204UL
 
+    /// Intel LPSS private capabilities register offset.
+    private const RegLpssCaps uint64 = 0x2FCUL
+
     /// Capacity in bytes of the simulated RX ring buffer.
     private const SimRxCap int32 = 4096
 
@@ -54,6 +57,9 @@ public shared class LpssDesignWareUart {
 
     /// Packed `(deviceId << 16) | vendorId` of the leased Intel LPSS UART controller, or 0.
     public var LeasedVidDid uint32 = 0U
+
+    /// Raw Intel LPSS capabilities register value read at BAR0 offset `0x2FC`, or 0.
+    public var LpssCaps uint32 = 0U
 
     /// Leased PCIe DeviceCap handle for the Intel LPSS UART controller, or 0.
     private var _devCap uint64 = 0UL
@@ -86,6 +92,7 @@ public shared class LpssDesignWareUart {
     public func ResetState() void {
         HardwareActive = false
         LeasedVidDid = 0U
+        LpssCaps = 0U
         _devCap = 0UL
         _mmioBase = 0UL
         _simRxHead = 0
@@ -157,6 +164,7 @@ public shared class LpssDesignWareUart {
         HardwareActive = false
         _mmioBase = 0UL
         LeasedVidDid = 0U
+        LpssCaps = 0U
     }
 
     /// Enables or disables forced in-memory simulation mode for startup self-tests.
@@ -344,6 +352,7 @@ public shared class LpssDesignWareUart {
         _devCap = devCap
         _mmioBase = mapped
         LeasedVidDid = uint32(r0 & 0xFFFFFFFFUL)
+        LpssCaps = SipAbi.ReadU32(mapped + RegLpssCaps)
         ConfigureHardwareRegisters(is120Mhz)
         HardwareActive = true
         return true
@@ -372,10 +381,12 @@ public shared class LpssDesignWareUart {
         } else {
             25U
         }
-        let clkBase = (nVal << 16) | (mVal << 1) | 1U
-        SipAbi.WriteU32(_mmioBase + RegLpssPrvClock, clkBase)
+        let clkDiv = (nVal << 16) | (mVal << 1)
+        SipAbi.WriteU32(_mmioBase + RegLpssPrvClock, clkDiv)
         SipAbi.MemoryFence()
-        SipAbi.WriteU32(_mmioBase + RegLpssPrvClock, 0x80000000U | clkBase)
+        SipAbi.WriteU32(_mmioBase + RegLpssPrvClock, clkDiv | 1U)
+        SipAbi.MemoryFence()
+        SipAbi.WriteU32(_mmioBase + RegLpssPrvClock, 0x80000000U | clkDiv | 1U)
         SipAbi.MemoryFence()
 
         SipAbi.WriteU32(_mmioBase + RegIer, 0U)

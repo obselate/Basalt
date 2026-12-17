@@ -594,7 +594,49 @@ public class XhciController {
 
         var evtSlot uint32 = 0U
         var cc uint32 = 0U
-        return WaitForEventType(32U, slotId, dci, out evtSlot, out cc) && (cc == 1U || cc == 13U)
+        let ok = WaitForEventType(32U, slotId, dci, out evtSlot, out cc)
+        if ok && (cc == 1U || cc == 13U) {
+            return true
+        }
+        if ok && cc == 6U {
+            RecoverHaltedBulkIn(slotId, dci, ringOff, nextEnq, nextCyc)
+            let dirBit uint32 = if isIn {
+                0x80U
+            } else {
+                0U
+            }
+            let epAddr = (dci >> 1) | dirBit
+            let _ = RunEp0Control(slotId, 0x0102UL | (uint64(epAddr) << 32), 0U, false)
+        }
+        return false
+    }
+
+    /// Waits <paramref name="ms"/> milliseconds using tickless WaitSetWait on this controller's IRQ handle.
+    /// @param ms Duration in milliseconds.
+    public func SleepMs(ms uint64) void {
+        WaitTicklessMs(ms)
+    }
+
+    /// Reports whether any root-hub port is currently negotiating USB 3.x link training or awaiting slot enumeration.
+    /// @returns True when at least one port is in Polling or Recovery, or connected without an assigned slot.
+    public func HasPortInLinkTraining() bool {
+        if !IsActive {
+            return false
+        }
+        var port uint32 = 1U
+        while port <= _maxPorts {
+            let portAddr = _opBase + 0x400UL + (uint64(port - 1U) * 0x10UL)
+            let sc = SipAbi.ReadU32(portAddr)
+            let pls = (sc >> 5) & 0xFU
+            if pls == 7U || pls == 8U {
+                return true
+            }
+            if (sc & 1U) != 0U && _rootPortSlot[int32(port)] == 0U {
+                return true
+            }
+            port = port + 1U
+        }
+        return false
     }
 
     /// Submits one synchronous Bulk-OUT Ethernet frame transfer on the USB Ethernet TX ring, appending a zero-length packet when <paramref name="byteLen"/> is an exact multiple of <paramref name="maxPkt"/>.
@@ -862,15 +904,29 @@ public class XhciController {
                     TeardownSlotRecursive(curSlot)
                 }
                 if (sc0 & 2U) == 0U {
-                    SipAbi.WriteU32(portAddr, 0x0200U | (1U << 4))
-                    SipAbi.MemoryFence()
-                    let portDeadline = SipAbi.ReadTsc() + (_tscPerMs * 100UL)
-                    while SipAbi.ReadTsc() < portDeadline {
-                        let cur = SipAbi.ReadU32(portAddr)
-                        if (cur & (1U << 4)) == 0U && ((cur & (1U << 21)) != 0U || (cur & 2U) != 0U) {
-                            break
+                    let pls0 = (sc0 >> 5) & 0xFU
+                    if pls0 == 7U || pls0 == 8U {
+                        let trainDeadline = SipAbi.ReadTsc() + (_tscPerMs * 250UL)
+                        while SipAbi.ReadTsc() < trainDeadline {
+                            let cur = SipAbi.ReadU32(portAddr)
+                            if (cur & 1U) == 0U || (cur & 2U) != 0U || ((cur >> 5) & 0xFU) != pls0 {
+                                break
+                            }
+                            WaitTicklessMs(10UL)
                         }
-                        SipAbi.SpinPause()
+                    }
+                    let scCheck = SipAbi.ReadU32(portAddr)
+                    if (scCheck & 1U) != 0U && (scCheck & 2U) == 0U {
+                        SipAbi.WriteU32(portAddr, 0x0200U | (1U << 4))
+                        SipAbi.MemoryFence()
+                        let portDeadline = SipAbi.ReadTsc() + (_tscPerMs * 250UL)
+                        while SipAbi.ReadTsc() < portDeadline {
+                            let cur = SipAbi.ReadU32(portAddr)
+                            if (cur & (1U << 4)) == 0U && ((cur & (1U << 21)) != 0U || (cur & 2U) != 0U) {
+                                break
+                            }
+                            WaitTicklessMs(5UL)
+                        }
                     }
                 }
                 SipAbi.WriteU32(portAddr, 0x0200U | 0x00FE0000U)
@@ -997,8 +1053,10 @@ public class XhciController {
 
         var mscOutEp uint32 = 0U
         var mscOutMaxPkt uint32 = 512U
+        var mscOutBurst uint32 = 0U
         var mscInEp uint32 = 0U
         var mscInMaxPkt uint32 = 512U
+        var mscInBurst uint32 = 0U
 
         var netKind uint32 = InputNetworkProtocol.NicKindNone
         var netCommIface uint32 = 0U
@@ -1044,7 +1102,9 @@ public class XhciController {
             isHub = devClass == 9U
             candCount = 0
             mscOutEp = 0U
+            mscOutBurst = 0U
             mscInEp = 0U
+            mscInBurst = 0U
             netKind = InputNetworkProtocol.NicKindNone
             netCommIface = 0U
             netDataIface = 0U
@@ -1060,6 +1120,7 @@ public class XhciController {
             var curProto uint32 = 0U
             var curRepDescLen uint32 = 0U
             var curCandIdx int32 = -1
+            var lastMscDir uint32 = 0U
 
             var off uint32 = 0U
             while off + 2U <= fetchLen {
@@ -1079,6 +1140,7 @@ public class XhciController {
                     curProto = proto
                     curRepDescLen = 0U
                     curCandIdx = -1
+                    lastMscDir = 0U
                     if altSet == 0U && cls == 9U {
                         isHub = true
                         curMode = 4U
@@ -1151,11 +1213,16 @@ public class XhciController {
                         if isIn && mscInEp == 0U {
                             mscInEp = epNum
                             mscInMaxPkt = bulkPkt
+                            lastMscDir = 2U
                         } else if !isIn && mscOutEp == 0U {
                             mscOutEp = epNum
                             mscOutMaxPkt = bulkPkt
+                            lastMscDir = 1U
+                        } else {
+                            lastMscDir = 0U
                         }
                     } else if curMode == 6U && xferType == 2U {
+                        lastMscDir = 0U
                         let bulkPkt = if rawMaxPkt >= 64U {
                             rawMaxPkt
                         } else if speed >= 4U {
@@ -1174,7 +1241,17 @@ public class XhciController {
                             netDataIface = curIface
                             netDataAlt = curAlt
                         }
+                    } else {
+                        lastMscDir = 0U
                     }
+                } else if dType == 0x30U && dLen >= 3U && curMode == 3U {
+                    let burst = uint32(SipAbi.ReadU8(DmaVirtBase + OffCtrlData + uint64(off) + 2UL)) & 0xFU
+                    if lastMscDir == 1U {
+                        mscOutBurst = burst
+                    } else if lastMscDir == 2U {
+                        mscInBurst = burst
+                    }
+                    lastMscDir = 0U
                 }
                 off = off + dLen
             }
@@ -1330,8 +1407,8 @@ public class XhciController {
             bulkInDci = (mscInEp * 2U) + 1U
             InitPipeRing(UsbMassStorage.OffBulkOutRing)
             InitPipeRing(UsbMassStorage.OffBulkInRing)
-            WriteBulkEpCtx(bulkOutDci, false, mscOutMaxPkt, UsbMassStorage.OffBulkOutRing)
-            WriteBulkEpCtx(bulkInDci, true, mscInMaxPkt, UsbMassStorage.OffBulkInRing)
+            WriteBulkEpCtx(bulkOutDci, false, mscOutMaxPkt, mscOutBurst, UsbMassStorage.OffBulkOutRing)
+            WriteBulkEpCtx(bulkInDci, true, mscInMaxPkt, mscInBurst, UsbMassStorage.OffBulkInRing)
             addFlags = addFlags | (1U << int32(bulkOutDci)) | (1U << int32(bulkInDci))
             if bulkOutDci > maxDci {
                 maxDci = bulkOutDci
@@ -1356,8 +1433,8 @@ public class XhciController {
             netInDci = (netInEp * 2U) + 1U
             InitPipeRing(UsbEthernetAdapter.OffNetOutRing)
             InitPipeRing(UsbEthernetAdapter.OffNetInRing)
-            WriteBulkEpCtx(netOutDci, false, netOutMaxPkt, UsbEthernetAdapter.OffNetOutRing)
-            WriteBulkEpCtx(netInDci, true, netInMaxPkt, UsbEthernetAdapter.OffNetInRing)
+            WriteBulkEpCtx(netOutDci, false, netOutMaxPkt, 0U, UsbEthernetAdapter.OffNetOutRing)
+            WriteBulkEpCtx(netInDci, true, netInMaxPkt, 0U, UsbEthernetAdapter.OffNetInRing)
             addFlags = addFlags | (1U << int32(netOutDci)) | (1U << int32(netInDci))
             if netOutDci > maxDci {
                 maxDci = netOutDci
@@ -2039,8 +2116,9 @@ public class XhciController {
     /// @param dci Target endpoint Device Context Index.
     /// @param isIn True for Bulk-IN (EPType 6), false for Bulk-OUT (EPType 2).
     /// @param maxPkt Maximum packet size in bytes.
+    /// @param maxBurst SuperSpeed maximum burst size (0..15) from the Endpoint Companion Descriptor.
     /// @param ringOff Byte offset of the transfer ring inside DmaVirtBase.
-    private func WriteBulkEpCtx(dci uint32, isIn bool, maxPkt uint32, ringOff uint64) void {
+    private func WriteBulkEpCtx(dci uint32, isIn bool, maxPkt uint32, maxBurst uint32, ringOff uint64) void {
         let epCtx = DmaVirtBase + OffInputCtx + (_ctxSize * uint64(dci + 1U))
         let epType uint32 = if isIn {
             6U
@@ -2048,7 +2126,7 @@ public class XhciController {
             2U
         }
         SipAbi.WriteU32(epCtx + 0x00UL, 0U)
-        SipAbi.WriteU32(epCtx + 0x04UL, (maxPkt << 16) | (epType << 3) | (3U << 1))
+        SipAbi.WriteU32(epCtx + 0x04UL, (maxPkt << 16) | ((maxBurst & 0xFU) << 8) | (epType << 3) | (3U << 1))
         SipAbi.WriteU64(epCtx + 0x08UL, (DmaIovaBase + ringOff) | 1UL)
         SipAbi.WriteU32(epCtx + 0x10UL, 4096U)
     }

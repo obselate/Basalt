@@ -238,14 +238,21 @@ public shared class IntelIgbIgcDevice {
         }
         SipAbi.MemoryFence()
         let tscPerMs = NetLinkManager.TscHz / 1000UL
+        let stepTicks = 25UL * tscPerMs
         let linkDeadline = SipAbi.ReadTsc() + (800UL * tscPerMs)
         while (SipAbi.ReadU32(Bar0VirtBase + 0x0008UL) & 2U) == 0U {
             let now = SipAbi.ReadTsc()
             if now >= linkDeadline {
                 break
             }
+            let rem = linkDeadline - now
+            let waitTicks = if rem < stepTicks {
+                rem
+            } else {
+                stepTicks
+            }
             var wIdx uint64 = 0UL
-            let _ = SipAbi.WaitSetWait(0UL, RxIrqHandle, 1UL, SipAbi.WaitAny, now + (25UL * tscPerMs), out wIdx)
+            let _ = SipAbi.WaitSetWait(0UL, RxIrqHandle, 1UL, SipAbi.WaitAny, waitTicks, out wIdx)
             RearmInterrupt()
         }
         RearmInterrupt()

@@ -167,15 +167,16 @@ public shared class UsbInputProgram {
         var lastErr uint64 = 0UL
         var cIdx int32 = 0
         while cIdx < reqCtrlCount {
-            let ctrl = XhciController(_ctrlCount)
-            if ctrl.Initialize(devCaps[cIdx], tscHz, barSizes[cIdx]) {
-                _ctrls[_ctrlCount] = ctrl
-                _ctrlCount = _ctrlCount + 1
-            } else {
+            let slotIdx = _ctrlCount
+            let ctrl = XhciController(slotIdx)
+            _ctrls[slotIdx] = ctrl
+            _ctrlCount = slotIdx + 1
+            if !ctrl.Initialize(devCaps[cIdx], tscHz, barSizes[cIdx]) {
                 if ctrl.LastInitError != 0UL {
                     lastErr = ctrl.LastInitError
                 }
                 ctrl.Shutdown()
+                _ctrlCount = slotIdx
             }
             cIdx = cIdx + 1
         }
@@ -187,6 +188,63 @@ public shared class UsbInputProgram {
             }
             SignalFailureAndCleanup(ctrlEp, ctrlRingVmo, waitVmo, err)
             return
+        }
+
+        let settleSliceTicks = if tscHz >= 1000UL {
+            (tscHz / 1000UL) * 25UL
+        } else {
+            50000000UL
+        }
+        var settleSlice int32 = 0
+        while !UsbMassStorage.IsReady && settleSlice < 64 {
+            if settleSlice >= 32 {
+                var anyTraining = false
+                var tCtrl int32 = 0
+                while tCtrl < _ctrlCount {
+                    if _ctrls[tCtrl].HasPortInLinkTraining() {
+                        anyTraining = true
+                        break
+                    }
+                    tCtrl = tCtrl + 1
+                }
+                if !anyTraining {
+                    break
+                }
+            }
+            var settleWaitCount uint64 = 0UL
+            var sCtrl int32 = 0
+            while sCtrl < _ctrlCount {
+                let shc = _ctrls[sCtrl]
+                if shc.IsActive && shc.IrqHandle != 0UL {
+                    SipAbi.WriteU64(WaitArrayVaddr + (settleWaitCount * 8UL), shc.IrqHandle)
+                    settleWaitCount = settleWaitCount + 1UL
+                }
+                sCtrl = sCtrl + 1
+            }
+            if settleWaitCount > 0UL {
+                SipAbi.MemoryFence()
+                var settleSigIdx uint64 = 0UL
+                let _ = SipAbi.WaitSetWait(
+                    waitVmo,
+                    0UL,
+                    settleWaitCount,
+                    SipAbi.WaitAny,
+                    settleSliceTicks,
+                    out settleSigIdx
+                )
+            }
+            sCtrl = 0
+            while sCtrl < _ctrlCount {
+                let shc = _ctrls[sCtrl]
+                if shc.IsActive {
+                    let _ = shc.PollController()
+                }
+                if UsbMassStorage.IsReady {
+                    break
+                }
+                sCtrl = sCtrl + 1
+            }
+            settleSlice = settleSlice + 1
         }
 
         SipAbi.WriteU64(CtrlRingVaddr + 0x20UL, 1UL)
@@ -470,6 +528,16 @@ public shared class UsbInputProgram {
             return false
         }
         return _ctrls[ctrlIndex].SubmitBulkTransfer(slotId, dci, isIn, bufIova, byteLen)
+    }
+
+    /// Waits <paramref name="ms"/> milliseconds using tickless WaitSetWait on the specified active xHCI controller.
+    /// @param ctrlIndex Zero-based index of the owning xHCI controller.
+    /// @param ms Duration in milliseconds.
+    public func WaitOnControllerMs(ctrlIndex int32, ms uint64) void {
+        if ctrlIndex < 0 || ctrlIndex >= _ctrlCount {
+            return
+        }
+        _ctrls[ctrlIndex].SleepMs(ms)
     }
 
     /// Submits a synchronous USB Ethernet Bulk-OUT frame transfer on the specified active xHCI controller.

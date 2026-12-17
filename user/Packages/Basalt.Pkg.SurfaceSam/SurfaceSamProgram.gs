@@ -77,6 +77,12 @@ public shared class SurfaceSamProgram {
     /// Reusable 64-byte scratch buffer for startup HID Report Descriptor self-test.
     private var _selfTestDesc[]uint8 = [64]uint8{}
 
+    /// Reusable 384-byte zero-allocation buffer for formatting `data/status.txt` diagnostics.
+    private var _statusBuf[]uint8 = [384]uint8{}
+
+    /// Reusable 24-byte scratch buffer for unsigned decimal formatting inside <see cref="AppendDec64"/>.
+    private var _decDigits[]uint8 = [24]uint8{}
+
     /// Primary SIP entry point invoked by SipStart with the Supervisor bootstrap control channel in slot 0.
     /// @param ctrlEp Packed Supervisor control channel endpoint handle.
     /// @param reserved Unused secondary entry argument.
@@ -139,24 +145,31 @@ public shared class SurfaceSamProgram {
             ConnectHidInService()
         }
 
-        if RunStartupSelfTest() && _appFsEp != 0UL && _dataDirIno != 0U {
-            PersistStatusMarker()
-        }
+        let selfTestOk = RunStartupSelfTest()
 
         SshProtocol.Reset()
         SurfaceHidTranslator.Reset()
         SurfaceHidTranslator.BindHidSink(_hidEp, HidRingBase)
 
         if (_grantedCaps & uint64(BpkgProtocol.CapPciComms)) != 0UL {
-            if LpssDesignWareUart.TryAcquireAndInitialize(_dirEp, DirRingBase, ref _reqId, _tscHz) {
-                SurfaceHidTranslator.InitializeHardwareSession(_tscHz)
-            }
+            let _ = LpssDesignWareUart.TryAcquireAndInitialize(_dirEp, DirRingBase, ref _reqId, _tscHz)
         }
 
         SipServiceProtocol.InitSessionRing(CtrlRingBase, 1U)
         SipAbi.WriteU64(CtrlRingBase + 0x20UL, 1UL)
         SipAbi.MemoryFence()
         let _ = SipAbi.RingSignal(ctrlEp)
+
+        if LpssDesignWareUart.HardwareActive {
+            SurfaceHidTranslator.InitializeHardwareSession(_tscHz)
+        }
+
+        if selfTestOk && _appFsEp != 0UL && _dataDirIno != 0U {
+            PersistStatusMarker()
+        }
+
+        var lastPersistedKip = SurfaceHidTranslator.KipConnected
+        var persistedFirstKey = SurfaceHidTranslator.InjectedKeys > 0UL
 
         var running = true
         while running {
@@ -166,6 +179,17 @@ public shared class SurfaceSamProgram {
                     didWork = true
                 }
                 SurfaceHidTranslator.TickPendingHotplug(_tscHz)
+                if selfTestOk && _appFsEp != 0UL && _dataDirIno != 0U {
+                    let kipChanged = SurfaceHidTranslator.KipConnected != lastPersistedKip
+                    let firstKeyNow = !persistedFirstKey && SurfaceHidTranslator.InjectedKeys > 0UL
+                    if kipChanged || firstKeyNow {
+                        lastPersistedKip = SurfaceHidTranslator.KipConnected
+                        if firstKeyNow {
+                            persistedFirstKey = true
+                        }
+                        PersistStatusMarker()
+                    }
+                }
             }
 
             if DrainSupervisorControl(ctrlEp, ref running) {
@@ -701,9 +725,36 @@ public shared class SurfaceSamProgram {
         }
     }
 
-    /// Writes `"SURFSAM_OK_SSHV2_HID\n"` into `data/status.txt` inside the package's scoped `/apps/basalt.surface-sam/` directory.
+    /// Writes `"SURFSAM_OK_SSHV2_HID\n"` and hardware/protocol telemetry lines into `data/status.txt` inside the package's scoped `/apps/basalt.surface-sam/` directory.
     private func PersistStatusMarker() void {
-        let marker = "SURFSAM_OK_SSHV2_HID\n"
+        var pos int32 = 0
+        AppendAscii("SURFSAM_OK_SSHV2_HID\n", ref pos)
+        AppendAscii("vid_did=0x", ref pos)
+        AppendHex32(LpssDesignWareUart.LeasedVidDid, ref pos)
+        AppendAscii(" hw_active=", ref pos)
+        AppendBoolDigit(LpssDesignWareUart.HardwareActive, ref pos)
+        AppendAscii(" lpss_caps=0x", ref pos)
+        AppendHex32(LpssDesignWareUart.LpssCaps, ref pos)
+        AppendAscii("\nkip=", ref pos)
+        AppendBoolDigit(SurfaceHidTranslator.KipConnected, ref pos)
+        AppendAscii(" kbd_ready=", ref pos)
+        AppendBoolDigit(SurfaceHidTranslator.KeyboardReady, ref pos)
+        AppendAscii(" touch_ready=", ref pos)
+        AppendBoolDigit(SurfaceHidTranslator.TouchpadReady, ref pos)
+        AppendAscii(" hid_ep=", ref pos)
+        AppendBoolDigit(_hidEp != 0UL, ref pos)
+        AppendAscii("\nrx_ok=", ref pos)
+        AppendDec64(SshProtocol.RxFramesOk, ref pos)
+        AppendAscii(" crc_err=", ref pos)
+        AppendDec64(SshProtocol.RxCrcErrors, ref pos)
+        AppendAscii(" acks=", ref pos)
+        AppendDec64(SshProtocol.AcksSent, ref pos)
+        AppendAscii(" naks=", ref pos)
+        AppendDec64(SshProtocol.NaksSent, ref pos)
+        AppendAscii(" keys=", ref pos)
+        AppendDec64(SurfaceHidTranslator.InjectedKeys, ref pos)
+        AppendAscii("\n", ref pos)
+
         var vmo uint64 = 0UL
         var roGrant uint64 = 0UL
         var mapped uint64 = 0UL
@@ -723,8 +774,8 @@ public shared class SurfaceSamProgram {
             return
         }
         var i int32 = 0
-        while i < marker.Length {
-            SipAbi.WriteU8(ScratchVaddr + uint64(i), uint8(marker[i]))
+        while i < pos {
+            SipAbi.WriteU8(ScratchVaddr + uint64(i), _statusBuf[i])
             i = i + 1
         }
         SipAbi.MemoryFence()
@@ -746,7 +797,7 @@ public shared class SurfaceSamProgram {
             SipServiceProtocol.FsFlagRingPath,
             NextReqId(),
             uint64(_dataDirIno),
-            uint64(marker.Length),
+            uint64(pos),
             0UL,
             0UL,
             SipServiceProtocol.RingPathOffset,
@@ -757,6 +808,75 @@ public shared class SurfaceSamProgram {
             out r3
         )
         let _ = SipAbi.CapRevoke(vmo, 1UL)
+    }
+
+    /// Appends an ASCII literal into <see cref="_statusBuf"/> bounded to its 384-byte capacity.
+    /// @param text ASCII literal to append.
+    /// @param pos Current write offset updated in place.
+    private func AppendAscii(text string, ref pos int32) void {
+        var i int32 = 0
+        while i < text.Length && pos < 384 {
+            _statusBuf[pos] = uint8(text[i])
+            pos = pos + 1
+            i = i + 1
+        }
+    }
+
+    /// Appends `'1'` or `'0'` for <paramref name="flag"/> into <see cref="_statusBuf"/>.
+    /// @param flag Boolean condition to format.
+    /// @param pos Current write offset updated in place.
+    private func AppendBoolDigit(flag bool, ref pos int32) void {
+        if pos < 384 {
+            _statusBuf[pos] = if flag {
+                49U
+            } else {
+                48U
+            }
+            pos = pos + 1
+        }
+    }
+
+    /// Appends an 8-character uppercase hexadecimal representation of <paramref name="val"/> into <see cref="_statusBuf"/>.
+    /// @param val Unsigned 32-bit integer value.
+    /// @param pos Current write offset updated in place.
+    private func AppendHex32(val uint32, ref pos int32) void {
+        var shift int32 = 28
+        while shift >= 0 && pos < 384 {
+            let nib = (val >> shift) & 0xFU
+            _statusBuf[pos] = if nib < 10U {
+                uint8(48U + nib)
+            } else {
+                uint8(55U + nib)
+            }
+            pos = pos + 1
+            shift = shift - 4
+        }
+    }
+
+    /// Appends an unsigned decimal representation of <paramref name="val"/> into <see cref="_statusBuf"/>.
+    /// @param val Unsigned 64-bit integer value.
+    /// @param pos Current write offset updated in place.
+    private func AppendDec64(val uint64, ref pos int32) void {
+        if val == 0UL {
+            if pos < 384 {
+                _statusBuf[pos] = 48U
+                pos = pos + 1
+            }
+            return
+        }
+        var count int32 = 0
+        var rem = val
+        while rem > 0UL && count < 24 {
+            _decDigits[count] = uint8(48UL + (rem % 10UL))
+            rem = rem / 10UL
+            count = count + 1
+        }
+        var k = count - 1
+        while k >= 0 && pos < 384 {
+            _statusBuf[pos] = _decDigits[k]
+            pos = pos + 1
+            k = k - 1
+        }
     }
 
     /// Resolves the `/data` subdirectory inode inside the service's scoped `/apps/<id>` FS.ROOT session.
