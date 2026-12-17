@@ -17,6 +17,12 @@ public shared class PackageSecurityRunner {
     /// Disjoint 4 KB HID.IN client session ring base for Surface SAM input verification.
     private const PkgSamHidRingBase uint64 = 0x0000008020860000UL
 
+    /// Disjoint 8 KB scratch window for foreground `KindApp` shared stdio VMO verification.
+    private const PkgAppStdioBase uint64 = 0x0000008020870000UL
+
+    /// Disjoint 2 MB extracted PE32+ executable staging VMO base for `KindApp` CLI packing.
+    private const PkgAppExeBase uint64 = 0x0000008022800000UL
+
     /// 8-byte little-endian ASCII service tag for the optional Surface SAM driver package ("SVC.SAM").
     private const ServiceTagSvcSam uint64 = 0x004D41532E435653UL
 
@@ -226,6 +232,10 @@ public shared class PackageSecurityRunner {
         var dummyRestarts uint32 = 0U
         if FindServiceStatus(ctx, BpkgProtocol.ServiceTagSvcKv, out dummyHealthy, out dummyRestarts) {
             return 0xDEAD923FUL
+        }
+        let kindAppErr = VerifyKindAppCliExecution(ctx, netEp, dlVmo)
+        if kindAppErr != 0UL {
+            return kindAppErr
         }
         let samErr = VerifySurfaceSamDriverPackage(ctx, netEp, dlVmo)
         if samErr != 0UL {
@@ -1654,6 +1664,430 @@ public shared class PackageSecurityRunner {
         }
         let _ = SipAbi.CapRevoke(outVmo, 1UL)
         return found
+    }
+
+    /// Packs the dual-architecture `KVSTORE.EXE` binary as a `KindApp` (`local.kvcli`) and verifies foreground `pkg run` argv/stdout piping, scoped `/apps/<id>/data` persistence, capability filtering, hardware fault containment, console execution, and clean revocation.
+    /// @param ctx Active shell IPC context.
+    /// @param netEp Connected NET.IP client endpoint.
+    /// @param dlVmo Reusable 2 MB download VMO mapped RW at <see cref="PkgDlBufBase"/>.
+    /// @returns 0 on full pass, or a `0xDEAD927x` diagnostic error code.
+    private func VerifyKindAppCliExecution(ctx ShellContext, netEp uint64, dlVmo uint64) uint64 {
+        var bpkgBytes uint64 = 0UL
+        if !HttpsFetchBundle(ctx, netEp, dlVmo, "/pkgs/acme.kvstore-1.0.0.bpkg", out bpkgBytes) {
+            return 0xDEAD9270UL
+        }
+
+        let parsed = BpkgParsedManifest()
+        let valSt = BpkgArchiveAndManifest.ValidateArchiveAndManifest(PkgDlBufBase, bpkgBytes, parsed)
+        if valSt != SipServiceProtocol.RpcOk {
+            SipHeap.Release(parsed)
+            return 0xDEAD9271UL
+        }
+
+        var installed = false
+        let x64Idx = if parsed.EntryX64Len > 0 {
+            BpkgArchiveAndManifest.FindEntryByPath(PkgDlBufBase, parsed.FileCount, parsed.EntryX64, parsed.EntryX64Len)
+        } else {
+            -1
+        }
+        let armIdx = if parsed.EntryArm64Len > 0 {
+            BpkgArchiveAndManifest.FindEntryByPath(
+                PkgDlBufBase,
+                parsed.FileCount,
+                parsed.EntryArm64,
+                parsed.EntryArm64Len
+            )
+        } else {
+            -1
+        }
+        SipHeap.Release(parsed)
+
+        if x64Idx >= 0 {
+            installed = PackAndInstallKindAppEntry(ctx, x64Idx)
+        }
+        if !installed && armIdx >= 0 {
+            installed = PackAndInstallKindAppEntry(ctx, armIdx)
+        }
+        if !installed {
+            return 0xDEAD9272UL
+        }
+
+        var exitCode uint64 = 0UL
+        var outLen uint64 = 0UL
+        var faultKind uint64 = 0UL
+        var faultAddr uint64 = 0UL
+        let outBuf = [64]uint8{}
+
+        let echoSt = RunKindAppCheck(
+            ctx,
+            "local.kvcli",
+            "echo",
+            "hello",
+            "basalt",
+            outBuf,
+            64,
+            out exitCode,
+            out outLen,
+            out faultKind,
+            out faultAddr
+        )
+        let echoMatch = TextBuf.EqualsIgnoreCase(outBuf, 0, 12, "hello basalt")
+        if echoSt != SipServiceProtocol.RpcOk || exitCode != 0UL || faultKind != 0UL || outLen != 13UL || !echoMatch {
+            SipHeap.Release(outBuf)
+            let _ = CallPkgRemove(ctx, "local.kvcli", BpkgProtocol.PkgFlagPurgeAppData)
+            return 0xDEAD9273UL
+        }
+
+        let storeSt = RunKindAppCheck(
+            ctx,
+            "local.kvcli",
+            "store",
+            "greeting",
+            "persisted-ok",
+            outBuf,
+            64,
+            out exitCode,
+            out outLen,
+            out faultKind,
+            out faultAddr
+        )
+        let storeMatch = TextBuf.EqualsIgnoreCase(outBuf, 0, 6, "stored")
+        if storeSt != SipServiceProtocol.RpcOk || exitCode != 0UL || faultKind != 0UL || outLen != 7UL || !storeMatch {
+            SipHeap.Release(outBuf)
+            let _ = CallPkgRemove(ctx, "local.kvcli", BpkgProtocol.PkgFlagPurgeAppData)
+            return 0xDEAD9274UL
+        }
+
+        let loadSt = RunKindAppCheck(
+            ctx,
+            "local.kvcli",
+            "load",
+            "greeting",
+            "",
+            outBuf,
+            64,
+            out exitCode,
+            out outLen,
+            out faultKind,
+            out faultAddr
+        )
+        let loadMatch = TextBuf.EqualsIgnoreCase(outBuf, 0, 12, "persisted-ok")
+        if loadSt != SipServiceProtocol.RpcOk || exitCode != 0UL || faultKind != 0UL || outLen != 13UL || !loadMatch {
+            SipHeap.Release(outBuf)
+            let _ = CallPkgRemove(ctx, "local.kvcli", BpkgProtocol.PkgFlagPurgeAppData)
+            return 0xDEAD9275UL
+        }
+
+        let netSt = RunKindAppCheck(
+            ctx,
+            "local.kvcli",
+            "check-net",
+            "",
+            "",
+            outBuf,
+            64,
+            out exitCode,
+            out outLen,
+            out faultKind,
+            out faultAddr
+        )
+        let netMatch = TextBuf.EqualsIgnoreCase(outBuf, 0, 6, "denied")
+        if netSt != SipServiceProtocol.RpcOk || exitCode != 3UL || faultKind != 0UL || outLen != 7UL || !netMatch {
+            SipHeap.Release(outBuf)
+            let _ = CallPkgRemove(ctx, "local.kvcli", BpkgProtocol.PkgFlagPurgeAppData)
+            return 0xDEAD9276UL
+        }
+
+        let faultSt = RunKindAppCheck(
+            ctx,
+            "local.kvcli",
+            "fault",
+            "",
+            "",
+            outBuf,
+            64,
+            out exitCode,
+            out outLen,
+            out faultKind,
+            out faultAddr
+        )
+        if faultSt != SipServiceProtocol.RpcOk || faultKind == 0UL {
+            SipHeap.Release(outBuf)
+            let _ = CallPkgRemove(ctx, "local.kvcli", BpkgProtocol.PkgFlagPurgeAppData)
+            return 0xDEAD9277UL
+        }
+
+        let loadAfterSt = RunKindAppCheck(
+            ctx,
+            "local.kvcli",
+            "load",
+            "greeting",
+            "",
+            outBuf,
+            64,
+            out exitCode,
+            out outLen,
+            out faultKind,
+            out faultAddr
+        )
+        let afterMatch = TextBuf.EqualsIgnoreCase(outBuf, 0, 12, "persisted-ok")
+        if loadAfterSt != SipServiceProtocol.RpcOk ||
+            exitCode != 0UL ||
+            faultKind != 0UL ||
+            outLen != 13UL ||
+            !afterMatch {
+            SipHeap.Release(outBuf)
+            let _ = CallPkgRemove(ctx, "local.kvcli", BpkgProtocol.PkgFlagPurgeAppData)
+            return 0xDEAD9278UL
+        }
+
+        let exec = CommandExecutor(ctx, 0UL, 0UL, 0UL, 2000000000UL, 0UL, 0UL)
+        let parsedCmd = ParsedCommandLine()
+        let tbl = ConsoleTable()
+        let cmdStr = "pkg run local.kvcli echo console-ok"
+        let cmdBuf = [64]uint8{}
+        var ci int32 = 0
+        while ci < cmdStr.Length {
+            cmdBuf[ci] = uint8(cmdStr[ci])
+            ci = ci + 1
+        }
+        exec.ExecuteLine(cmdBuf, cmdStr.Length, parsedCmd, tbl)
+        let cliMatch = TextBuf.EqualsIgnoreCase(tbl.TextPool, 0, 10, "console-ok")
+        let cliOk = tbl.Kind == ConsoleTable.KindText && tbl.TextLen == 10 && cliMatch
+        SipHeap.Release(cmdBuf)
+        SipHeap.Release(tbl)
+        SipHeap.Release(parsedCmd)
+        SipHeap.Release(exec)
+        SipHeap.Release(outBuf)
+
+        let rmSt = CallPkgRemove(ctx, "local.kvcli", BpkgProtocol.PkgFlagPurgeAppData)
+        if !cliOk {
+            return 0xDEAD9279UL
+        }
+        if rmSt != SipServiceProtocol.RpcOk {
+            return 0xDEAD927AUL
+        }
+        return 0UL
+    }
+
+    /// Extracts archive directory entry <paramref name="entryIdx"/> from <see cref="PkgDlBufBase"/>, signs it via `DirOpPkgPackLocal` as `local.kvcli` (`KindApp` + `CapStorageApp`), and installs it.
+    /// @param ctx Active shell IPC context.
+    /// @param entryIdx Archive directory entry index of the PE32+ executable.
+    /// @returns True when Supervisor packed and installed `local.kvcli` for the active host architecture.
+    private func PackAndInstallKindAppEntry(ctx ShellContext, entryIdx int32) bool {
+        let ent = PkgDlBufBase + BpkgProtocol.HeaderBytes + (uint64(entryIdx) * BpkgProtocol.DirEntryBytes)
+        let dOff = SipAbi.ReadU64(ent + 0x00UL)
+        let dLen = SipAbi.ReadU64(ent + 0x08UL)
+        if dLen < 128UL || dLen > BpkgBufBytes {
+            return false
+        }
+        let exeMapBytes = (dLen + 4095UL) & 0xFFFFFFFFFFFFF000UL
+        var exeVmo uint64 = 0UL
+        var packVmo uint64 = 0UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoCreate(exeMapBytes, out exeVmo) != 0L {
+            return false
+        }
+        let mapExe = SipAbi.VmoMap(0UL, exeVmo, PkgAppExeBase, 0UL, exeMapBytes, SipAbi.ProtReadWrite, out mapped)
+        if mapExe != 0L {
+            let _ = SipAbi.CapRevoke(exeVmo, 1UL)
+            return false
+        }
+        SipAbi.MemCopy(PkgAppExeBase, PkgDlBufBase + dOff, dLen)
+        SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, exeVmo, PkgAppExeBase, 0UL, exeMapBytes)
+
+        if SipAbi.VmoCreate(BpkgBufBytes, out packVmo) != 0L {
+            let _ = SipAbi.CapRevoke(exeVmo, 1UL)
+            return false
+        }
+        let mapPack = SipAbi.VmoMap(0UL, packVmo, PkgPackOutBase, 0UL, BpkgBufBytes, SipAbi.ProtReadWrite, out mapped)
+        if mapPack != 0L {
+            let _ = SipAbi.CapRevoke(packVmo, 1UL)
+            let _ = SipAbi.CapRevoke(exeVmo, 1UL)
+            return false
+        }
+
+        var exeGrant uint64 = 0UL
+        var outGrant uint64 = 0UL
+        let roGrant = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
+        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        let g1 = SipAbi.VmoGrant(exeVmo, roGrant, out exeGrant)
+        let g2 = SipAbi.VmoGrant(packVmo, rwGrant, out outGrant)
+        var sent = g1 == 0L && g2 == 0L && WriteDirRingLiteral(ctx.DirRingVaddr, "local.kvcli")
+        if sent {
+            sent = SipServiceProtocol.SendHandleBlocking(ctx.DirEp, exeGrant)
+        }
+        if sent {
+            sent = SipServiceProtocol.SendHandleBlocking(ctx.DirEp, outGrant)
+        }
+        if !sent {
+            if exeGrant != 0UL {
+                let _ = SipAbi.CapRevoke(exeGrant, 1UL)
+            }
+            if outGrant != 0UL {
+                let _ = SipAbi.CapRevoke(outGrant, 1UL)
+            }
+            let _ = SipAbi.VmoUnmap(0UL, packVmo, PkgPackOutBase, 0UL, BpkgBufBytes)
+            let _ = SipAbi.CapRevoke(packVmo, 1UL)
+            let _ = SipAbi.CapRevoke(exeVmo, 1UL)
+            return false
+        }
+
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let kindCaps = uint64(BpkgProtocol.KindApp) | (uint64(BpkgProtocol.CapStorageApp) << 32)
+        let packSt = SipServiceProtocol.CallSessionBlocking(
+            ctx.DirEp,
+            ctx.DirRingVaddr,
+            BpkgProtocol.DirOpPkgPackLocal,
+            0U,
+            ctx.AllocReqId(),
+            dLen,
+            kindCaps,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            11UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let _ = SipAbi.CapRevoke(exeVmo, 1UL)
+        if packSt != SipServiceProtocol.RpcOk || r0 < BpkgProtocol.SignatureFileBytes {
+            let _ = SipAbi.VmoUnmap(0UL, packVmo, PkgPackOutBase, 0UL, BpkgBufBytes)
+            let _ = SipAbi.CapRevoke(packVmo, 1UL)
+            return false
+        }
+
+        let instSt = CallPkgInstall(ctx, packVmo, r0, 0U, out r0, out r1, out r2, out r3)
+        let _ = SipAbi.VmoUnmap(0UL, packVmo, PkgPackOutBase, 0UL, BpkgBufBytes)
+        let _ = SipAbi.CapRevoke(packVmo, 1UL)
+        return instSt == SipServiceProtocol.RpcOk && r1 == uint64(BpkgProtocol.KindApp)
+    }
+
+    /// Invokes `DirOpPkgRunApp` for <paramref name="pkgId"/> with up to 3 CLI arguments and captures stdout and exit/fault status.
+    /// @param ctx Active shell IPC context.
+    /// @param pkgId Installed `KindApp` package ID.
+    /// @param a0 First CLI argument (or empty string to omit).
+    /// @param a1 Second CLI argument (or empty string to omit).
+    /// @param a2 Third CLI argument (or empty string to omit).
+    /// @param outBuf Destination stdout preview buffer.
+    /// @param outCap Capacity of <paramref name="outBuf"/>.
+    /// @param outExitCode Receives child exit code.
+    /// @param outStdoutLen Receives child stdout byte length.
+    /// @param outFaultKind Receives fault kind, or 0 on clean exit.
+    /// @param outFaultAddr Receives faulting virtual address, or 0.
+    /// @returns Supervisor RPC status code.
+    private func RunKindAppCheck(
+        ctx ShellContext,
+        pkgId string,
+        a0 string,
+        a1 string,
+        a2 string,
+        outBuf[]uint8,
+        outCap int32,
+        out outExitCode uint64,
+        out outStdoutLen uint64,
+        out outFaultKind uint64,
+        out outFaultAddr uint64
+    ) int32 {
+        outExitCode = 0UL
+        outStdoutLen = 0UL
+        outFaultKind = 0UL
+        outFaultAddr = 0UL
+
+        var stdioVmo uint64 = 0UL
+        var stdioGrant uint64 = 0UL
+        var mapped uint64 = 0UL
+        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoCreate(KindAppStdio.StdioVmoBytes, out stdioVmo) != 0L {
+            return SipServiceProtocol.RpcErrNoSpace
+        }
+        let mapRw = SipAbi.VmoMap(
+            0UL,
+            stdioVmo,
+            PkgAppStdioBase,
+            0UL,
+            KindAppStdio.StdioVmoBytes,
+            SipAbi.ProtReadWrite,
+            out mapped
+        )
+        if mapRw != 0L {
+            let _ = SipAbi.CapRevoke(stdioVmo, 1UL)
+            return SipServiceProtocol.RpcErrDenied
+        }
+        KindAppStdio.InitBuffer(PkgAppStdioBase)
+        if a0.Length > 0 {
+            let _ = KindAppStdio.AppendArgLiteral(PkgAppStdioBase, a0)
+        }
+        if a1.Length > 0 {
+            let _ = KindAppStdio.AppendArgLiteral(PkgAppStdioBase, a1)
+        }
+        if a2.Length > 0 {
+            let _ = KindAppStdio.AppendArgLiteral(PkgAppStdioBase, a2)
+        }
+        SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, stdioVmo, PkgAppStdioBase, 0UL, KindAppStdio.StdioVmoBytes)
+
+        let gSt = SipAbi.VmoGrant(stdioVmo, rwGrant, out stdioGrant)
+        if gSt != 0L || !WriteDirRingLiteral(ctx.DirRingVaddr, pkgId) || !SipServiceProtocol.SendHandleBlocking(
+            ctx.DirEp,
+            stdioGrant
+        ) {
+            if stdioGrant != 0UL {
+                let _ = SipAbi.CapRevoke(stdioGrant, 1UL)
+            }
+            let _ = SipAbi.CapRevoke(stdioVmo, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+
+        let rpcSt = SipServiceProtocol.CallSessionBlocking(
+            ctx.DirEp,
+            ctx.DirRingVaddr,
+            BpkgProtocol.DirOpPkgRunApp,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(pkgId.Length),
+            out outExitCode,
+            out outStdoutLen,
+            out outFaultKind,
+            out outFaultAddr
+        )
+        if rpcSt == SipServiceProtocol.RpcOk {
+            let mapRo = SipAbi.VmoMap(
+                0UL,
+                stdioVmo,
+                PkgAppStdioBase,
+                0UL,
+                KindAppStdio.StdioVmoBytes,
+                SipAbi.ProtRead,
+                out mapped
+            )
+            if mapRo == 0L {
+                let n = if outStdoutLen > uint64(outCap) {
+                    outCap
+                } else {
+                    int32(outStdoutLen)
+                }
+                var i int32 = 0
+                while i < n {
+                    outBuf[i] = SipAbi.ReadU8(PkgAppStdioBase + KindAppStdio.StdoutOffset + uint64(i))
+                    i = i + 1
+                }
+                let _ = SipAbi.VmoUnmap(0UL, stdioVmo, PkgAppStdioBase, 0UL, KindAppStdio.StdioVmoBytes)
+            }
+        }
+        let _ = SipAbi.CapRevoke(stdioVmo, 1UL)
+        return rpcSt
     }
 
     /// Restores the saved 32-byte SHA-256 digest of `signature.sig` into directory entry <paramref name="sigEntryOff"/>.

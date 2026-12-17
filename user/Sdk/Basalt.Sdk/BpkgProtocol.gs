@@ -122,6 +122,9 @@ public shared class BpkgProtocol {
     /// Filtered SUP.DIR opcode attaching a 128 KB shared-memory L2 Ethernet packet-ring bridge on NET.EXE for an authorized `pci.network` package.
     public const DirOpAttachNetLink uint32 = 13U
 
+    /// SUP.DIR opcode launching an installed foreground native `KindApp` PE32+ package with an 8 KB stdio VMO, resource quota, and filtered capabilities.
+    public const DirOpPkgRunApp uint32 = 14U
+
     /// Flag on `DirOpPkgInstall` explicitly approving newly added capabilities during an upgrade.
     public const PkgFlagApproveCapDiff uint32 = 1U
 

@@ -26,6 +26,9 @@ public shared class KeyValueServiceProgram {
     /// Virtual base address for temporary 4 KB read-only `/pkgs/<id>/` FS.ROOT session ring.
     private const PkgFsRingBase uint64 = 0x0000008003060000UL
 
+    /// Virtual base address for mapping the 8 KB `KindApp` shared stdio VMO in foreground CLI mode.
+    private const AppStdioBase uint64 = 0x0000008003080000UL
+
     /// Virtual base address for the 128 KB external L2 packet-ring bridge VMO.
     private const ExtNetPacketRingBase uint64 = 0x0000008003200000UL
 
@@ -102,6 +105,11 @@ public shared class KeyValueServiceProgram {
             out mapped
         ) != 0L {
             CleanupAndExit(ctrlRingVmo, dirRingVmo, appFsRingVmo, waitVmo)
+            return
+        }
+
+        if SipAbi.ReadU64(CtrlRingBase + 0x00UL) == KindAppStdio.AppStdioMagic {
+            RunAsKindAppCli(ctrlEp, ctrlRingVmo, dirRingVmo, waitVmo)
             return
         }
 
@@ -1008,6 +1016,294 @@ public shared class KeyValueServiceProgram {
             let _ = SipAbi.CapRevoke(_extNetRingVmo, 1UL)
             _extNetRingVmo = 0UL
         }
+    }
+
+    /// Executes a single foreground `KindApp` CLI invocation over the 8 KB shared stdio VMO (`echo`, `store`, `load`, `check-net`, `fault`) and exits cleanly.
+    /// @param ctrlEp Bootstrap channel endpoint handle in child slot 0.
+    /// @param stdioVmo 8 KB shared stdio VMO handle received as the first bootstrap handle.
+    /// @param dirRingVmo 4 KB filtered SUP.DIR session ring VMO handle.
+    /// @param waitVmo 4 KB WaitSetWait scratch VMO handle allocated during startup.
+    private func RunAsKindAppCli(ctrlEp uint64, stdioVmo uint64, dirRingVmo uint64, waitVmo uint64) void {
+        let _ = SipAbi.VmoUnmap(0UL, stdioVmo, CtrlRingBase, 0UL, 4096UL)
+        var mapped uint64 = 0UL
+        var appFsRingVmo uint64 = 0UL
+        let mapSt = SipAbi.VmoMap(
+            0UL,
+            stdioVmo,
+            AppStdioBase,
+            0UL,
+            KindAppStdio.StdioVmoBytes,
+            SipAbi.ProtReadWrite,
+            out mapped
+        )
+        if mapSt != 0L {
+            let _ = SipAbi.CapRevoke(stdioVmo, 1UL)
+            CleanupAndExit(0UL, dirRingVmo, 0UL, waitVmo)
+            return
+        }
+
+        _grantedCaps = SipAbi.ReadU64(AppStdioBase + KindAppStdio.OffGrantedCaps)
+        if (_grantedCaps & uint64(BpkgProtocol.CapStorageApp)) != 0UL {
+            let gotEp = SipServiceProtocol.RecvHandleBlocking(ctrlEp, out _appFsEp)
+            let gotRing = gotEp && SipServiceProtocol.RecvHandleBlocking(ctrlEp, out appFsRingVmo)
+            if gotRing {
+                let mapFs = SipAbi.VmoMap(
+                    0UL,
+                    appFsRingVmo,
+                    AppFsRingBase,
+                    0UL,
+                    4096UL,
+                    SipAbi.ProtReadWrite,
+                    out mapped
+                )
+                if mapFs == 0L {
+                    _dataDirIno = ResolveDataDirInode()
+                }
+            }
+        }
+
+        let argc = SipAbi.ReadU32(AppStdioBase + KindAppStdio.OffArgc)
+        var cmdAddr uint64 = 0UL
+        var cmdLen uint32 = 0U
+        if argc == 0U || !KindAppStdio.TryGetArg(AppStdioBase, 0U, out cmdAddr, out cmdLen) {
+            KindAppStdio.AppendStdoutLiteral(AppStdioBase, "kvcli\n")
+            KindAppStdio.MarkExited(AppStdioBase, 0)
+        } else if KindAppStdio.ArgEqualsLiteral(cmdAddr, cmdLen, "echo") {
+            var idx uint32 = 1U
+            while idx < argc {
+                var aAddr uint64 = 0UL
+                var aLen uint32 = 0U
+                if KindAppStdio.TryGetArg(AppStdioBase, idx, out aAddr, out aLen) {
+                    if idx > 1U {
+                        KindAppStdio.AppendStdoutByte(AppStdioBase, 32U)
+                    }
+                    KindAppStdio.AppendStdoutMem(AppStdioBase, aAddr, aLen)
+                }
+                idx = idx + 1U
+            }
+            KindAppStdio.AppendStdoutByte(AppStdioBase, 10U)
+            KindAppStdio.MarkExited(AppStdioBase, 0)
+        } else if KindAppStdio.ArgEqualsLiteral(cmdAddr, cmdLen, "store") {
+            let exitCode = HandleCliStore()
+            KindAppStdio.MarkExited(AppStdioBase, exitCode)
+        } else if KindAppStdio.ArgEqualsLiteral(cmdAddr, cmdLen, "load") {
+            let exitCode = HandleCliLoad()
+            KindAppStdio.MarkExited(AppStdioBase, exitCode)
+        } else if KindAppStdio.ArgEqualsLiteral(cmdAddr, cmdLen, "check-net") {
+            var allowed uint64 = 0UL
+            let _ = CheckNetConnectCapability(out allowed)
+            if allowed != 0UL {
+                KindAppStdio.AppendStdoutLiteral(AppStdioBase, "allowed\n")
+                KindAppStdio.MarkExited(AppStdioBase, 0)
+            } else {
+                KindAppStdio.AppendStdoutLiteral(AppStdioBase, "denied\n")
+                KindAppStdio.MarkExited(AppStdioBase, 3)
+            }
+        } else if KindAppStdio.ArgEqualsLiteral(cmdAddr, cmdLen, "fault") {
+            SipAbi.WriteU64(0x0000000000001000UL, 0xBAD0FA17UL)
+            KindAppStdio.MarkExited(AppStdioBase, 99)
+        } else {
+            KindAppStdio.AppendStdoutLiteral(AppStdioBase, "unknown\n")
+            KindAppStdio.MarkExited(AppStdioBase, 64)
+        }
+
+        let _ = SipAbi.VmoUnmap(0UL, stdioVmo, AppStdioBase, 0UL, KindAppStdio.StdioVmoBytes)
+        let _ = SipAbi.CapRevoke(stdioVmo, 1UL)
+        CleanupAndExit(0UL, dirRingVmo, appFsRingVmo, waitVmo)
+    }
+
+    /// Handles `store <key> <value>` inside the scoped `/apps/<id>/data` directory and verifies `/system` escape lookup is denied.
+    /// @returns 0 on success, or a non-zero exit code on missing storage capability or I/O error.
+    private func HandleCliStore() int32 {
+        if _appFsEp == 0UL || _dataDirIno == 0U {
+            KindAppStdio.AppendStdoutLiteral(AppStdioBase, "no-storage\n")
+            return 2
+        }
+        var keyAddr uint64 = 0UL
+        var keyLen uint32 = 0U
+        var valAddr uint64 = 0UL
+        var valLen uint32 = 0U
+        let gotKey = KindAppStdio.TryGetArg(AppStdioBase, 1U, out keyAddr, out keyLen)
+        let gotVal = KindAppStdio.TryGetArg(AppStdioBase, 2U, out valAddr, out valLen)
+        if !gotKey || !gotVal || keyLen == 0U || keyLen > 32U || valLen > 1024U {
+            KindAppStdio.AppendStdoutLiteral(AppStdioBase, "bad-args\n")
+            return 2
+        }
+
+        let _ = WriteRingLiteral(AppFsRingBase, "/system")
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let escSt = SipServiceProtocol.CallSessionBlocking(
+            _appFsEp,
+            AppFsRingBase,
+            SipServiceProtocol.FsOpLookupPath,
+            SipServiceProtocol.FsFlagRingPath,
+            NextReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            7UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if escSt == SipServiceProtocol.RpcOk && r0 != 0UL {
+            KindAppStdio.AppendStdoutLiteral(AppStdioBase, "escape-error\n")
+            return 4
+        }
+
+        let statEscSt = SipServiceProtocol.CallSessionBlocking(
+            _appFsEp,
+            AppFsRingBase,
+            SipServiceProtocol.FsOpStatEntry,
+            0U,
+            NextReqId(),
+            2UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if statEscSt != SipServiceProtocol.RpcErrDenied {
+            KindAppStdio.AppendStdoutLiteral(AppStdioBase, "stat-escape-error\n")
+            return 4
+        }
+
+        var vmo uint64 = 0UL
+        var roGrant uint64 = 0UL
+        var mapped uint64 = 0UL
+        let roRights = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoCreate(4096UL, out vmo) != 0L {
+            return 2
+        }
+        let mapSt = SipAbi.VmoMap(0UL, vmo, ScratchVaddr, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped)
+        if mapSt != 0L {
+            let _ = SipAbi.CapRevoke(vmo, 1UL)
+            return 2
+        }
+        var i uint32 = 0U
+        while i < valLen {
+            SipAbi.WriteU8(ScratchVaddr + uint64(i), SipAbi.ReadU8(valAddr + uint64(i)))
+            i = i + 1U
+        }
+        SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, vmo, ScratchVaddr, 0UL, 4096UL)
+
+        var k uint32 = 0U
+        while k < keyLen {
+            let dst = AppFsRingBase + SipServiceProtocol.RingPathOffset + uint64(k)
+            SipAbi.WriteU8(dst, SipAbi.ReadU8(keyAddr + uint64(k)))
+            k = k + 1U
+        }
+        SipAbi.MemoryFence()
+
+        let gSt = SipAbi.VmoGrant(vmo, roRights, out roGrant)
+        if gSt != 0L || !SipServiceProtocol.SendHandleBlocking(_appFsEp, roGrant) {
+            if roGrant != 0UL {
+                let _ = SipAbi.CapRevoke(roGrant, 1UL)
+            }
+            let _ = SipAbi.CapRevoke(vmo, 1UL)
+            return 2
+        }
+        let wSt = SipServiceProtocol.CallSessionBlocking(
+            _appFsEp,
+            AppFsRingBase,
+            SipServiceProtocol.FsOpWriteFile,
+            SipServiceProtocol.FsFlagRingPath,
+            NextReqId(),
+            uint64(_dataDirIno),
+            uint64(valLen),
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(keyLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let _ = SipAbi.CapRevoke(vmo, 1UL)
+        if wSt != SipServiceProtocol.RpcOk {
+            KindAppStdio.AppendStdoutLiteral(AppStdioBase, "write-failed\n")
+            return 2
+        }
+        KindAppStdio.AppendStdoutLiteral(AppStdioBase, "stored\n")
+        return 0
+    }
+
+    /// Handles `load <key>` reading a file from the scoped `/apps/<id>/data` directory onto stdout.
+    /// @returns 0 on success, or 1 when the key is missing or unreadable.
+    private func HandleCliLoad() int32 {
+        if _appFsEp == 0UL || _dataDirIno == 0U {
+            return 1
+        }
+        var keyAddr uint64 = 0UL
+        var keyLen uint32 = 0U
+        if !KindAppStdio.TryGetArg(AppStdioBase, 1U, out keyAddr, out keyLen) || keyLen == 0U || keyLen > 32U {
+            return 1
+        }
+        var k uint32 = 0U
+        while k < keyLen {
+            let dst = AppFsRingBase + SipServiceProtocol.RingPathOffset + uint64(k)
+            SipAbi.WriteU8(dst, SipAbi.ReadU8(keyAddr + uint64(k)))
+            k = k + 1U
+        }
+        SipAbi.MemoryFence()
+
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _appFsEp,
+            AppFsRingBase,
+            SipServiceProtocol.FsOpReadFileRoVmo,
+            SipServiceProtocol.FsFlagRingPath,
+            NextReqId(),
+            uint64(_dataDirIno),
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(keyLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st != SipServiceProtocol.RpcOk {
+            return 1
+        }
+        var roVmo uint64 = 0UL
+        if !SipServiceProtocol.RecvHandleBlocking(_appFsEp, out roVmo) || roVmo == 0UL {
+            return 1
+        }
+        var mapped uint64 = 0UL
+        let mapSt = SipAbi.VmoMap(0UL, roVmo, ScratchVaddr, 0UL, 4096UL, SipAbi.ProtRead, out mapped)
+        if mapSt != 0L {
+            let _ = SipAbi.CapRevoke(roVmo, 1UL)
+            return 1
+        }
+        let readLen = if r1 > 1024UL {
+            1024U
+        } else {
+            uint32(r1)
+        }
+        KindAppStdio.AppendStdoutMem(AppStdioBase, ScratchVaddr, readLen)
+        KindAppStdio.AppendStdoutByte(AppStdioBase, 10U)
+        let _ = SipAbi.VmoUnmap(0UL, roVmo, ScratchVaddr, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(roVmo, 1UL)
+        return 0
     }
 
     /// Resolves `/data` inside the service's scoped `/apps/<id>` FS.ROOT session.

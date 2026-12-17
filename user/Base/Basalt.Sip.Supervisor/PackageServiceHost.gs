@@ -20,6 +20,30 @@ public shared class PackageServiceHost {
     /// Virtual base address for temporary small file and directory-list scratch mappings (up to 64 KB).
     private const PkgScratchSmallBase uint64 = 0x0000008020150000UL
 
+    /// Virtual base address for foreground `KindApp` filtered 4 KB SUP.DIR session ring.
+    private const AppDirRingBase uint64 = 0x0000008020160000UL
+
+    /// Virtual base address for mapping the caller's 8 KB `KindApp` stdio VMO.
+    private const AppStdioMapBase uint64 = 0x0000008020162000UL
+
+    /// Virtual base address for mapping Supervisor's 8 KB child `KindApp` stdio VMO.
+    private const AppStdioChildMapBase uint64 = 0x0000008020164000UL
+
+    /// Virtual base address for foreground `KindApp` 4 KB WaitSetWait handle-array VMO.
+    private const AppWaitSetBase uint64 = 0x0000008020166000UL
+
+    /// Virtual base address for foreground `KindApp` 4 KB tracked PE section-VMO handle table.
+    private const AppTrackedHandlesBase uint64 = 0x0000008020168000UL
+
+    /// Default hierarchical 4 KB physical frame quota enforced on foreground `KindApp` tasks (16 MB).
+    private const AppMaxFrames uint64 = 4096UL
+
+    /// Default hierarchical live capability handle quota enforced on foreground `KindApp` tasks.
+    private const AppMaxHandles uint64 = 128UL
+
+    /// Default hierarchical live thread quota enforced on foreground `KindApp` tasks.
+    private const AppMaxThreads uint64 = 16UL
+
     /// Virtual base address for mapping `.bpkg` archives and dynamic PE32+ executables up to 4 MB.
     public const PkgArchiveMapBase uint64 = 0x0000008014000000UL
 
@@ -620,6 +644,571 @@ public shared class PackageServiceHost {
         return SipServiceProtocol.RpcErrNotFound
     }
 
+    /// Launches an installed foreground native `KindApp` executable in an isolated quota-bound Ring-3 task with an 8 KB shared stdio VMO, awaits exit or fault, copies output back, and revokes all resources cleanly.
+    /// @param callerDirEp Caller's SUP.DIR channel endpoint handle transferring the caller's 8 KB stdio VMO grant.
+    /// @param callerDirRingVaddr Mapped 4 KB caller SUP.DIR session ring base address holding the package ID in its upper path slot.
+    /// @param name0 Byte offset of package ID inside <paramref name="callerDirRingVaddr"/>.
+    /// @param name1 Byte length of package ID.
+    /// @param outExitCode Receives signed 32-bit exit code written by the `KindApp` (zero-extended to 64 bits).
+    /// @param outStdoutLen Receives exact stdout byte length written by the `KindApp`.
+    /// @param outFaultKind Receives kernel FaultKind code (or `0xDEAD071E` on 5-second timeout) when the app terminated abnormally, or 0 on normal exit.
+    /// @param outFaultAddr Receives faulting virtual address on abnormal fault, or 0.
+    /// @returns RpcOk when execution completed (check <paramref name="outFaultKind"/> and <paramref name="outExitCode"/>), or an explicit negative RPC error code.
+    public func HandlePkgRunApp(
+        callerDirEp uint64,
+        callerDirRingVaddr uint64,
+        name0 uint64,
+        name1 uint64,
+        out outExitCode uint64,
+        out outStdoutLen uint64,
+        out outFaultKind uint64,
+        out outFaultAddr uint64
+    ) int32 {
+        outExitCode = 0UL
+        outStdoutLen = 0UL
+        outFaultKind = 0UL
+        outFaultAddr = 0UL
+
+        var callerStdioGrant uint64 = 0UL
+        if !SipServiceProtocol.RecvHandleBlocking(callerDirEp, out callerStdioGrant) || callerStdioGrant == 0UL {
+            if callerStdioGrant != 0UL {
+                let _ = SipAbi.CapRevoke(callerStdioGrant, 1UL)
+            }
+            return SipServiceProtocol.RpcErrInvalid
+        }
+
+        let idLen = ReadRingSlice(callerDirRingVaddr, name0, name1, _idTmp, 48)
+        if idLen < 3 {
+            let _ = SipAbi.CapRevoke(callerStdioGrant, 1UL)
+            return SipServiceProtocol.RpcErrInvalid
+        }
+
+        let pkgSlot = FindInstalledPackageSlot(_idTmp, idLen)
+        if pkgSlot < 0 {
+            let _ = SipAbi.CapRevoke(callerStdioGrant, 1UL)
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        if _pkgKinds[pkgSlot] != BpkgProtocol.KindApp {
+            let _ = SipAbi.CapRevoke(callerStdioGrant, 1UL)
+            return SipServiceProtocol.RpcErrDenied
+        }
+
+        var mapped uint64 = 0UL
+        let mapCallerSt = SipAbi.VmoMap(
+            0UL,
+            callerStdioGrant,
+            AppStdioMapBase,
+            0UL,
+            KindAppStdio.StdioVmoBytes,
+            SipAbi.ProtReadWrite,
+            out mapped
+        )
+        if mapCallerSt != 0L {
+            let _ = SipAbi.CapRevoke(callerStdioGrant, 1UL)
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        if SipAbi.ReadU64(AppStdioMapBase + 0x00UL) != KindAppStdio.AppStdioMagic {
+            let _ = SipAbi.VmoUnmap(0UL, callerStdioGrant, AppStdioMapBase, 0UL, KindAppStdio.StdioVmoBytes)
+            let _ = SipAbi.CapRevoke(callerStdioGrant, 1UL)
+            return SipServiceProtocol.RpcErrInvalid
+        }
+
+        var exeInode uint32 = 0U
+        var exeBytes uint64 = 0UL
+        if !LookupInstalledEntryInode(pkgSlot, out exeInode, out exeBytes) || exeInode == 0U || exeBytes < 128UL {
+            let _ = SipAbi.VmoUnmap(0UL, callerStdioGrant, AppStdioMapBase, 0UL, KindAppStdio.StdioVmoBytes)
+            let _ = SipAbi.CapRevoke(callerStdioGrant, 1UL)
+            return SipServiceProtocol.RpcErrNotFound
+        }
+
+        var exeRoVmo uint64 = 0UL
+        var readBytes uint64 = 0UL
+        if !FsReadFileRoVmoByInode(exeInode, out exeRoVmo, out readBytes) || exeRoVmo == 0UL || readBytes < 128UL {
+            if exeRoVmo != 0UL {
+                let _ = SipAbi.CapRevoke(exeRoVmo, 1UL)
+            }
+            let _ = SipAbi.VmoUnmap(0UL, callerStdioGrant, AppStdioMapBase, 0UL, KindAppStdio.StdioVmoBytes)
+            let _ = SipAbi.CapRevoke(callerStdioGrant, 1UL)
+            return SipServiceProtocol.RpcErrIo
+        }
+
+        var appStdioVmo uint64 = 0UL
+        var childStdioGrant uint64 = 0UL
+        var dirRingVmo uint64 = 0UL
+        var supDirEp uint64 = 0UL
+        var childDirEp uint64 = 0UL
+        var dirRingGrant uint64 = 0UL
+        var waitVmo uint64 = 0UL
+        var trackedVmo uint64 = 0UL
+        let ringRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+
+        var setupOk = SipAbi.VmoCreate(KindAppStdio.StdioVmoBytes, out appStdioVmo) == 0L
+        if setupOk {
+            let stMap = SipAbi.VmoMap(
+                0UL,
+                appStdioVmo,
+                AppStdioChildMapBase,
+                0UL,
+                KindAppStdio.StdioVmoBytes,
+                SipAbi.ProtReadWrite,
+                out mapped
+            )
+            setupOk = stMap == 0L
+        }
+        if setupOk {
+            setupOk = SipAbi.VmoGrant(appStdioVmo, ringRights, out childStdioGrant) == 0L
+        }
+        if setupOk {
+            setupOk = SipAbi.VmoCreate(4096UL, out dirRingVmo) == 0L
+        }
+        if setupOk {
+            let stDir = SipAbi.VmoMap(0UL, dirRingVmo, AppDirRingBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped)
+            setupOk = stDir == 0L
+        }
+        if setupOk {
+            setupOk = SipAbi.ChannelCreate(dirRingVmo, 16UL, out supDirEp, out childDirEp) == 0L
+        }
+        if setupOk {
+            setupOk = SipAbi.VmoGrant(dirRingVmo, ringRights, out dirRingGrant) == 0L
+        }
+        if setupOk {
+            setupOk = SipAbi.VmoCreate(4096UL, out waitVmo) == 0L
+        }
+        if setupOk {
+            let stW = SipAbi.VmoMap(0UL, waitVmo, AppWaitSetBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped)
+            setupOk = stW == 0L
+        }
+        if setupOk {
+            setupOk = SipAbi.VmoCreate(4096UL, out trackedVmo) == 0L
+        }
+        if setupOk {
+            let stT = SipAbi.VmoMap(
+                0UL,
+                trackedVmo,
+                AppTrackedHandlesBase,
+                0UL,
+                4096UL,
+                SipAbi.ProtReadWrite,
+                out mapped
+            )
+            setupOk = stT == 0L
+        }
+
+        if !setupOk {
+            let _ = SipAbi.CapRevoke(exeRoVmo, 1UL)
+            CleanupAppRunResources(
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                trackedVmo,
+                waitVmo,
+                dirRingVmo,
+                supDirEp,
+                childDirEp,
+                dirRingGrant,
+                appStdioVmo,
+                childStdioGrant,
+                0UL,
+                0UL,
+                0UL
+            )
+            let _ = SipAbi.VmoUnmap(0UL, callerStdioGrant, AppStdioMapBase, 0UL, KindAppStdio.StdioVmoBytes)
+            let _ = SipAbi.CapRevoke(callerStdioGrant, 1UL)
+            return SipServiceProtocol.RpcErrNoSpace
+        }
+
+        let pkgCaps = _pkgCaps[pkgSlot]
+        let bootInfoAddr = ServiceBus.GetBootInfoVaddr()
+        let rawTsc = if bootInfoAddr != 0UL {
+            SipAbi.ReadU64(bootInfoAddr + 0x10UL)
+        } else {
+            0UL
+        }
+        let tscHz = if rawTsc >= 1000000UL {
+            rawTsc
+        } else {
+            2000000000UL
+        }
+
+        SipAbi.MemCopy(AppStdioChildMapBase, AppStdioMapBase, KindAppStdio.StdioVmoBytes)
+        SipAbi.WriteU64(AppStdioChildMapBase + KindAppStdio.OffGrantedCaps, uint64(pkgCaps))
+        SipAbi.WriteU64(AppStdioChildMapBase + KindAppStdio.OffTscHz, tscHz)
+        SipAbi.MemoryFence()
+        SipServiceProtocol.InitSessionRing(AppDirRingBase, 1U)
+        SipAbi.MemZero(AppTrackedHandlesBase, 4096UL)
+
+        var scopedAppEp uint64 = 0UL
+        var scopedAppRingVmo uint64 = 0UL
+        var scopedAppRingGrant uint64 = 0UL
+        let grantStorage = (pkgCaps & BpkgProtocol.CapStorageApp) != 0U
+        if grantStorage {
+            if !MintScopedAppFsSession(pkgSlot, out scopedAppEp, out scopedAppRingVmo, out scopedAppRingGrant) {
+                let _ = SipAbi.CapRevoke(exeRoVmo, 1UL)
+                CleanupAppRunResources(
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    trackedVmo,
+                    waitVmo,
+                    dirRingVmo,
+                    supDirEp,
+                    childDirEp,
+                    dirRingGrant,
+                    appStdioVmo,
+                    childStdioGrant,
+                    0UL,
+                    0UL,
+                    0UL
+                )
+                let _ = SipAbi.VmoUnmap(0UL, callerStdioGrant, AppStdioMapBase, 0UL, KindAppStdio.StdioVmoBytes)
+                let _ = SipAbi.CapRevoke(callerStdioGrant, 1UL)
+                return SipServiceProtocol.RpcErrIo
+            }
+        }
+
+        let launchTag = 0x3B600000UL + _nextDynLaunchSeq
+        _nextDynLaunchSeq = _nextDynLaunchSeq + 1UL
+        var trackedCount uint64 = 0UL
+        var taskCap uint64 = 0UL
+        var threadCap uint64 = 0UL
+        var supBootEp uint64 = 0UL
+        var bootRingVmo uint64 = 0UL
+        let launched = Ring3PeChildLauncher.LaunchPeChildWithQuota(
+            exeRoVmo,
+            readBytes,
+            0UL,
+            _faultEp,
+            launchTag,
+            0UL,
+            AppMaxFrames,
+            AppMaxHandles,
+            AppMaxThreads,
+            AppTrackedHandlesBase,
+            out trackedCount,
+            out taskCap,
+            out threadCap,
+            out supBootEp,
+            out bootRingVmo
+        )
+        let _ = SipAbi.CapRevoke(exeRoVmo, 1UL)
+        if !launched {
+            CleanupAppRunResources(
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                trackedVmo,
+                waitVmo,
+                dirRingVmo,
+                supDirEp,
+                childDirEp,
+                dirRingGrant,
+                appStdioVmo,
+                childStdioGrant,
+                scopedAppEp,
+                scopedAppRingVmo,
+                scopedAppRingGrant
+            )
+            let _ = SipAbi.VmoUnmap(0UL, callerStdioGrant, AppStdioMapBase, 0UL, KindAppStdio.StdioVmoBytes)
+            let _ = SipAbi.CapRevoke(callerStdioGrant, 1UL)
+            return SipServiceProtocol.RpcErrIo
+        }
+
+        var sentOk = SipServiceProtocol.SendHandleBlocking(supBootEp, childStdioGrant)
+        if sentOk {
+            childStdioGrant = 0UL
+            sentOk = SipServiceProtocol.SendHandleBlocking(supBootEp, childDirEp)
+        }
+        if sentOk {
+            childDirEp = 0UL
+            sentOk = SipServiceProtocol.SendHandleBlocking(supBootEp, dirRingGrant)
+        }
+        if sentOk {
+            dirRingGrant = 0UL
+        }
+        if sentOk && grantStorage {
+            sentOk = SipServiceProtocol.SendHandleBlocking(supBootEp, scopedAppEp)
+            if sentOk {
+                scopedAppEp = 0UL
+                sentOk = SipServiceProtocol.SendHandleBlocking(supBootEp, scopedAppRingGrant)
+                if sentOk {
+                    scopedAppRingGrant = 0UL
+                }
+            }
+        }
+
+        if !sentOk {
+            CleanupAppRunResources(
+                taskCap,
+                threadCap,
+                supBootEp,
+                bootRingVmo,
+                trackedCount,
+                trackedVmo,
+                waitVmo,
+                dirRingVmo,
+                supDirEp,
+                childDirEp,
+                dirRingGrant,
+                appStdioVmo,
+                childStdioGrant,
+                scopedAppEp,
+                scopedAppRingVmo,
+                scopedAppRingGrant
+            )
+            let _ = SipAbi.VmoUnmap(0UL, callerStdioGrant, AppStdioMapBase, 0UL, KindAppStdio.StdioVmoBytes)
+            let _ = SipAbi.CapRevoke(callerStdioGrant, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+
+        SipAbi.WriteU64(AppWaitSetBase + 0x00UL, threadCap)
+        SipAbi.WriteU64(AppWaitSetBase + 0x08UL, supDirEp)
+        SipAbi.WriteU64(AppWaitSetBase + 0x10UL, _faultEp)
+        SipAbi.MemoryFence()
+
+        let startTsc = SipAbi.ReadTsc()
+        let maxWaitTicks = tscHz * 5UL
+        let sliceTicks = tscHz / 50UL
+        var done = false
+        while !done {
+            let _ = DrainAppDirectoryEndpoint(pkgSlot, supDirEp, AppDirRingBase, pkgCaps)
+            if ServiceBus.TryConsumeFaultForTag(launchTag, out outFaultKind, out outFaultAddr) {
+                done = true
+                break
+            }
+            var thIdx uint64 = 0UL
+            let pollSt = SipAbi.WaitSetWait(0UL, threadCap, 1UL, SipAbi.WaitAny, 0UL, out thIdx)
+            if pollSt == 0L {
+                let _ = ServiceBus.TryConsumeFaultForTag(launchTag, out outFaultKind, out outFaultAddr)
+                done = true
+                break
+            }
+            let elapsed = SipAbi.ReadTsc() - startTsc
+            if elapsed >= maxWaitTicks {
+                outFaultKind = 0xDEAD071EUL
+                done = true
+                break
+            }
+            var wIdx uint64 = 0UL
+            let _ = SipAbi.WaitSetWait(waitVmo, 0UL, 3UL, SipAbi.WaitAny, sliceTicks, out wIdx)
+        }
+
+        SipAbi.MemoryFence()
+        outExitCode = uint64(SipAbi.ReadU32(AppStdioChildMapBase + KindAppStdio.OffExitCode))
+        outStdoutLen = uint64(SipAbi.ReadU32(AppStdioChildMapBase + KindAppStdio.OffStdoutLen))
+        if outStdoutLen > uint64(KindAppStdio.StdoutMaxBytes) {
+            outStdoutLen = uint64(KindAppStdio.StdoutMaxBytes)
+        }
+        SipAbi.MemCopy(AppStdioMapBase, AppStdioChildMapBase, KindAppStdio.StdioVmoBytes)
+        SipAbi.MemoryFence()
+
+        CleanupAppRunResources(
+            taskCap,
+            threadCap,
+            supBootEp,
+            bootRingVmo,
+            trackedCount,
+            trackedVmo,
+            waitVmo,
+            dirRingVmo,
+            supDirEp,
+            childDirEp,
+            dirRingGrant,
+            appStdioVmo,
+            childStdioGrant,
+            scopedAppEp,
+            scopedAppRingVmo,
+            scopedAppRingGrant
+        )
+        let _ = SipAbi.VmoUnmap(0UL, callerStdioGrant, AppStdioMapBase, 0UL, KindAppStdio.StdioVmoBytes)
+        let _ = SipAbi.CapRevoke(callerStdioGrant, 1UL)
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Drains all requests on a foreground `KindApp`'s filtered SUP.DIR endpoint, enforcing its static capability mask.
+    /// @param pkgSlot Installed package table slot index.
+    /// @param dirEp Supervisor-side filtered SUP.DIR channel endpoint.
+    /// @param ringAddr Mapped 4 KB filtered SUP.DIR session ring base address.
+    /// @param caps Static capability bitmask granted to the `KindApp`.
+    /// @returns True when at least one request was processed.
+    private func DrainAppDirectoryEndpoint(pkgSlot int32, dirEp uint64, ringAddr uint64, caps uint32) bool {
+        var processed = false
+        var opCode uint32 = 0U
+        var flags uint32 = 0U
+        var reqId uint64 = 0UL
+        var arg0 uint64 = 0UL
+        var arg1 uint64 = 0UL
+        var arg2 uint64 = 0UL
+        var arg3 uint64 = 0UL
+        var name0 uint64 = 0UL
+        var name1 uint64 = 0UL
+
+        while SipServiceProtocol.TryPopRequest(
+            ringAddr,
+            out opCode,
+            out flags,
+            out reqId,
+            out arg0,
+            out arg1,
+            out arg2,
+            out arg3,
+            out name0,
+            out name1
+        ) {
+            processed = true
+            if opCode == SipServiceProtocol.DirOpConnect {
+                var srvEp uint64 = 0UL
+                var srvRing uint64 = 0UL
+                let gotEp = SipServiceProtocol.RecvHandleBlocking(dirEp, out srvEp)
+                let gotRing = gotEp && SipServiceProtocol.RecvHandleBlocking(dirEp, out srvRing)
+                if !gotRing {
+                    if srvEp != 0UL {
+                        let _ = SipAbi.CapRevoke(srvEp, 0UL)
+                    }
+                    if srvRing != 0UL {
+                        let _ = SipAbi.CapRevoke(srvRing, 1UL)
+                    }
+                    let _ = SipServiceProtocol.PushResponseAndSignal(
+                        dirEp,
+                        ringAddr,
+                        SipServiceProtocol.RpcErrInvalid,
+                        reqId,
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL
+                    )
+                } else if !IsServiceConnectAllowedByCaps(arg0, caps) {
+                    let _ = SipAbi.CapRevoke(srvEp, 0UL)
+                    let _ = SipAbi.CapRevoke(srvRing, 1UL)
+                    let _ = SipServiceProtocol.PushResponseAndSignal(
+                        dirEp,
+                        ringAddr,
+                        SipServiceProtocol.RpcErrDenied,
+                        reqId,
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL
+                    )
+                } else {
+                    let st = ServiceBus.ForwardBrokeredClient(arg0, srvEp, srvRing)
+                    let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, ringAddr, st, reqId, 0UL, 0UL, 0UL, 0UL)
+                }
+            } else if opCode == BpkgProtocol.DirOpOpenPkgRoot {
+                var r0 uint64 = 0UL
+                let st = HandleOpenPkgRootForPkgSlot(pkgSlot, dirEp, out r0)
+                let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, ringAddr, st, reqId, r0, 0UL, 0UL, 0UL)
+            } else {
+                let _ = SipServiceProtocol.PushResponseAndSignal(
+                    dirEp,
+                    ringAddr,
+                    SipServiceProtocol.RpcErrDenied,
+                    reqId,
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL
+                )
+            }
+        }
+        return processed
+    }
+
+    /// Revokes and unmaps every task, thread, channel, and VMO resource allocated for one foreground `KindApp` run.
+    /// @param taskCap Child task capability handle, or 0.
+    /// @param threadCap Child thread capability handle, or 0.
+    /// @param supBootEp Supervisor bootstrap channel endpoint handle, or 0.
+    /// @param bootRingVmo Bootstrap channel ring VMO handle, or 0.
+    /// @param trackedCount Number of tracked PE section VMOs recorded at <see cref="AppTrackedHandlesBase"/>.
+    /// @param trackedVmo 4 KB tracked-handles VMO handle, or 0.
+    /// @param waitVmo 4 KB WaitSetWait VMO handle, or 0.
+    /// @param dirRingVmo Filtered SUP.DIR ring VMO handle, or 0.
+    /// @param supDirEp Supervisor filtered SUP.DIR endpoint handle, or 0.
+    /// @param childDirEp Unsent child SUP.DIR endpoint handle, or 0.
+    /// @param dirRingGrant Unsent child SUP.DIR ring VMO grant, or 0.
+    /// @param appStdioVmo Supervisor-owned 8 KB child stdio VMO handle, or 0.
+    /// @param childStdioGrant Unsent child stdio VMO grant, or 0.
+    /// @param scopedAppEp Unsent scoped app FS endpoint handle, or 0.
+    /// @param scopedAppRingVmo Root scoped app FS ring VMO handle, or 0.
+    /// @param scopedAppRingGrant Unsent child scoped app FS ring grant, or 0.
+    private func CleanupAppRunResources(
+        taskCap uint64,
+        threadCap uint64,
+        supBootEp uint64,
+        bootRingVmo uint64,
+        trackedCount uint64,
+        trackedVmo uint64,
+        waitVmo uint64,
+        dirRingVmo uint64,
+        supDirEp uint64,
+        childDirEp uint64,
+        dirRingGrant uint64,
+        appStdioVmo uint64,
+        childStdioGrant uint64,
+        scopedAppEp uint64,
+        scopedAppRingVmo uint64,
+        scopedAppRingGrant uint64
+    ) void {
+        if threadCap != 0UL {
+            let _ = SipAbi.CapRevoke(threadCap, 0UL)
+        }
+        if taskCap != 0UL {
+            let _ = SipAbi.CapRevoke(taskCap, 0UL)
+        }
+        if supBootEp != 0UL {
+            let _ = SipAbi.CapRevoke(supBootEp, 0UL)
+        }
+        if bootRingVmo != 0UL {
+            let _ = SipAbi.CapRevoke(bootRingVmo, 1UL)
+        }
+        if trackedCount > 0UL && trackedVmo != 0UL {
+            Ring3PeChildLauncher.CleanupTrackedVmos(AppTrackedHandlesBase, trackedCount)
+        }
+        if trackedVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, trackedVmo, AppTrackedHandlesBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(trackedVmo, 1UL)
+        }
+        if waitVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, waitVmo, AppWaitSetBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(waitVmo, 1UL)
+        }
+        if childStdioGrant != 0UL {
+            let _ = SipAbi.CapRevoke(childStdioGrant, 1UL)
+        }
+        if appStdioVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, appStdioVmo, AppStdioChildMapBase, 0UL, KindAppStdio.StdioVmoBytes)
+            let _ = SipAbi.CapRevoke(appStdioVmo, 1UL)
+        }
+        if scopedAppEp != 0UL {
+            let _ = SipAbi.CapRevoke(scopedAppEp, 0UL)
+        }
+        if scopedAppRingGrant != 0UL {
+            let _ = SipAbi.CapRevoke(scopedAppRingGrant, 1UL)
+        }
+        if scopedAppRingVmo != 0UL {
+            let _ = SipAbi.CapRevoke(scopedAppRingVmo, 1UL)
+        }
+        if childDirEp != 0UL {
+            let _ = SipAbi.CapRevoke(childDirEp, 0UL)
+        }
+        if dirRingGrant != 0UL {
+            let _ = SipAbi.CapRevoke(dirRingGrant, 1UL)
+        }
+        if supDirEp != 0UL {
+            let _ = SipAbi.CapRevoke(supDirEp, 0UL)
+        }
+        if dirRingVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, dirRingVmo, AppDirRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(dirRingVmo, 1UL)
+        }
+    }
+
     /// Linearly forwards a brokered client session to a running dynamic packaged service matching <paramref name="targetServiceTag"/>.
     /// @param targetServiceTag 8-byte ASCII service tag.
     /// @param serverEp Server-side client channel endpoint handle.
@@ -957,7 +1546,15 @@ public shared class PackageServiceHost {
     /// @param dirEp Supervisor-side filtered SUP.DIR channel endpoint for <paramref name="slot"/>.
     /// @param outPkgInode Receives the resolved `/pkgs/<id>` directory inode on success.
     /// @returns RpcOk when FS.EXE accepted the read-only scoped session, or an explicit negative RPC error code.
-    private func HandleDynamicOpenPkgRoot(slot int32, dirEp uint64, out outPkgInode uint64) int32 {
+    private func HandleDynamicOpenPkgRoot(slot int32, dirEp uint64, out outPkgInode uint64) int32 ->
+    HandleOpenPkgRootForPkgSlot(_svcPkgIdx[slot], dirEp, out outPkgInode)
+
+    /// Opens a strictly read-only subtree-locked FS.ROOT session rooted at `/pkgs/<id>/` for package slot <paramref name="pkgSlot"/>.
+    /// @param pkgSlot Installed package table slot index (0..15).
+    /// @param dirEp Supervisor-side filtered SUP.DIR channel endpoint transferring client endpoint and ring grant.
+    /// @param outPkgInode Receives the resolved `/pkgs/<id>` directory inode on success.
+    /// @returns RpcOk when FS.EXE accepted the read-only scoped session, or an explicit negative RPC error code.
+    private func HandleOpenPkgRootForPkgSlot(pkgSlot int32, dirEp uint64, out outPkgInode uint64) int32 {
         outPkgInode = 0UL
         var srvEp uint64 = 0UL
         var srvRing uint64 = 0UL
@@ -973,7 +1570,6 @@ public shared class PackageServiceHost {
             }
             return SipServiceProtocol.RpcErrInvalid
         }
-        let pkgSlot = _svcPkgIdx[slot]
         if _fsClientEp == 0UL || pkgSlot < 0 || pkgSlot >= MaxPackages || _pkgActive[pkgSlot] == 0U {
             let _ = SipAbi.CapRevoke(srvEp, 0UL)
             let _ = SipAbi.CapRevoke(srvRing, 1UL)

@@ -290,23 +290,28 @@
       "title": "Foreground Native KindApp CLI Execution",
       "area": "Packages & Updates",
       "tier": "base",
-      "status": "missing",
+      "status": "verified",
       "owner": "CONSOLE.EXE + SUPERVISOR.EXE",
-      "currentState": "CommandCompleter suggests pkg run while PkgCommandHandler rejects it, leaving only background KindService .bpkg execution.",
+      "currentState": "SUPERVISOR.EXE launches installed foreground native G# KindApp PE32+ binaries via DirOpPkgRunApp inside quota-bound tasks with filtered SUP.DIR, scoped /apps/<id> storage, and an 8 KB KindAppStdio argv/stdin/stdout VMO exposed through pkg run.",
       "requirement": "Support foreground native G# KindApp PE32+ launch with scoped capabilities and console stdin/stdout ring piping via pkg run.",
       "files": [
+        "user/Sdk/Basalt.Sdk/KindAppStdio.gs",
         "user/Base/Basalt.ConsoleCore/PkgCommandHandler.gs",
         "user/Base/Basalt.ConsoleCore/CommandCompleter.gs",
         "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs"
       ],
       "codeAnchors": [
         {
-          "file": "user/Base/Basalt.ConsoleCore/PkgCommandHandler.gs",
-          "text": "Unknown pkg verb. Try: list, info, install, upgrade, remove, verify, pack, keys"
+          "file": "user/Sdk/Basalt.Sdk/KindAppStdio.gs",
+          "text": "public shared class KindAppStdio"
         },
         {
-          "file": "user/Base/Basalt.ConsoleCore/CommandCompleter.gs",
-          "text": "MatchLiteralPrefix(\"run\", buf, vOff, vLen, dst, cap)"
+          "file": "user/Base/Basalt.ConsoleCore/PkgCommandHandler.gs",
+          "text": "private func ExecuteRun("
+        },
+        {
+          "file": "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs",
+          "text": "public func HandlePkgRunApp("
         }
       ]
     },

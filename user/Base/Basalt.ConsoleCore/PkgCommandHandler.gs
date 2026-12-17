@@ -2,13 +2,16 @@ package Basalt.Sip.Shell
 
 import Basalt.Sip.Common
 
-/// Executes the Basalt Console `pkg` noun (`list`, `info`, `install`, `upgrade`, `remove`, `verify`, `pack`, `keys`) against Supervisor's signed `.bpkg` service host.
+/// Executes the Basalt Console `pkg` noun (`list`, `info`, `install`, `upgrade`, `remove`, `verify`, `pack`, `keys`, `run`) against Supervisor's signed `.bpkg` service host.
 public shared class PkgCommandHandler {
     /// Ephemeral 4 KB NET.IP session ring virtual base for `pkg install|upgrade https://...`.
     private const PkgNetRingVaddr uint64 = 0x0000008010700000UL
 
     /// Temporary 4 KB scratch window for reading `DirOpPkgList` and `DirOpPkgInfo` output VMOs.
     private const PkgScratchVaddr uint64 = 0x0000008010800000UL
+
+    /// Temporary 8 KB scratch window for mapping `KindApp` shared stdio VMOs during `pkg run`.
+    private const PkgStdioMapBase uint64 = 0x0000008010810000UL
 
     /// Temporary 2 MB window for mapping `.bpkg` archives during `pkg verify`.
     private const PkgVerifyMapBase uint64 = 0x0000008011000000UL
@@ -22,7 +25,7 @@ public shared class PkgCommandHandler {
     /// Reusable empty 1,984-byte key buffer for standalone archive signature inspection.
     private var _emptyPub[]uint8 = [1984]uint8{}
 
-    /// Executes the `pkg` noun (`list`, `info`, `install`, `upgrade`, `remove`, `verify`, `pack`, `keys`).
+    /// Executes the `pkg` noun (`list`, `info`, `install`, `upgrade`, `remove`, `verify`, `pack`, `keys`, `run`).
     /// @param exec Owning CommandExecutor providing SUP.DIR, FS.ROOT, and path resolution helpers.
     /// @param line Input ASCII command line buffer.
     /// @param st Parsed command stage.
@@ -73,8 +76,173 @@ public shared class PkgCommandHandler {
             ExecuteKeys(exec, result)
             return
         }
+        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "run") {
+            ExecuteRun(exec, line, st, result)
+            return
+        }
 
-        result.SetError("Unknown pkg verb. Try: list, info, install, upgrade, remove, verify, pack, keys")
+        result.SetError("Unknown pkg verb. Try: list, info, install, upgrade, remove, verify, pack, keys, run")
+    }
+
+    /// Executes `pkg run <publisher.name> [args...]` launching an installed foreground native `KindApp` with an 8 KB stdio VMO.
+    /// @param exec Owning CommandExecutor.
+    /// @param line Input command line buffer.
+    /// @param st Parsed command stage carrying the package ID and trailing CLI arguments.
+    /// @param result Output text or error result populated with captured stdout or fault diagnostics.
+    private func ExecuteRun(exec CommandExecutor, line[]uint8, st ParsedCommandStage, result ConsoleTable) void {
+        if st.TargetTok < 0 {
+            result.SetError("Usage: pkg run <publisher.name> [args...]")
+            return
+        }
+        let tOff = st.TokOffs[st.TargetTok]
+        let tLen = st.TokLens[st.TargetTok]
+        if tLen < 3 || tLen > 47 || !SipServiceProtocol.WriteRingPathSlice(exec.Ctx.DirRingVaddr, line, tOff, tLen) {
+            result.SetError("Invalid package identifier")
+            return
+        }
+
+        var stdioVmo uint64 = 0UL
+        var stdioGrant uint64 = 0UL
+        var mapped uint64 = 0UL
+        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        let createSt = SipAbi.VmoCreate(KindAppStdio.StdioVmoBytes, out stdioVmo)
+        if createSt != 0L {
+            result.SetError("Failed to allocate KindApp stdio VMO")
+            return
+        }
+        let mapRwSt = SipAbi.VmoMap(
+            0UL,
+            stdioVmo,
+            PkgStdioMapBase,
+            0UL,
+            KindAppStdio.StdioVmoBytes,
+            SipAbi.ProtReadWrite,
+            out mapped
+        )
+        if mapRwSt != 0L {
+            let _ = SipAbi.CapRevoke(stdioVmo, 1UL)
+            result.SetError("Failed to map KindApp stdio VMO")
+            return
+        }
+
+        KindAppStdio.InitBuffer(PkgStdioMapBase)
+        var tokIdx = st.TargetTok + 1
+        while tokIdx < st.TokenCount {
+            let _ = KindAppStdio.AppendArgSlice(PkgStdioMapBase, line, st.TokOffs[tokIdx], st.TokLens[tokIdx])
+            tokIdx = tokIdx + 1
+        }
+        SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, stdioVmo, PkgStdioMapBase, 0UL, KindAppStdio.StdioVmoBytes)
+
+        let grantSt = SipAbi.VmoGrant(stdioVmo, rwGrant, out stdioGrant)
+        if grantSt != 0L || !SipServiceProtocol.SendHandleBlocking(exec.Ctx.DirEp, stdioGrant) {
+            if stdioGrant != 0UL {
+                let _ = SipAbi.CapRevoke(stdioGrant, 1UL)
+            }
+            let _ = SipAbi.CapRevoke(stdioVmo, 1UL)
+            result.SetError("SUP.DIR KindApp stdio transfer failed")
+            return
+        }
+
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let rpcSt = SipServiceProtocol.CallSessionBlocking(
+            exec.Ctx.DirEp,
+            exec.Ctx.DirRingVaddr,
+            BpkgProtocol.DirOpPkgRunApp,
+            0U,
+            exec.Ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(tLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if rpcSt != SipServiceProtocol.RpcOk {
+            let _ = SipAbi.CapRevoke(stdioVmo, 1UL)
+            if rpcSt == SipServiceProtocol.RpcErrNotFound {
+                result.SetError("Package not installed")
+            } else if rpcSt == SipServiceProtocol.RpcErrDenied {
+                result.SetError("Package is not a runnable KindApp")
+            } else {
+                result.SetError("KindApp execution failed")
+            }
+            return
+        }
+
+        let mapRoSt = SipAbi.VmoMap(
+            0UL,
+            stdioVmo,
+            PkgStdioMapBase,
+            0UL,
+            KindAppStdio.StdioVmoBytes,
+            SipAbi.ProtRead,
+            out mapped
+        )
+        if mapRoSt != 0L {
+            let _ = SipAbi.CapRevoke(stdioVmo, 1UL)
+            result.SetError("Failed to read KindApp output VMO")
+            return
+        }
+
+        if r2 != 0UL {
+            result.Reset(ConsoleTable.KindError)
+            if r2 == 0xDEAD071EUL {
+                TextBuf.AppendLiteral(result.TextPool, ref result.TextLen, 4096, "KindApp timed out after 5s")
+            } else {
+                TextBuf.AppendLiteral(result.TextPool, ref result.TextLen, 4096, "KindApp faulted kind=0x")
+                TextBuf.AppendHexFixed(result.TextPool, ref result.TextLen, 4096, r2, 8)
+                TextBuf.AppendLiteral(result.TextPool, ref result.TextLen, 4096, " addr=0x")
+                TextBuf.AppendHexFixed(result.TextPool, ref result.TextLen, 4096, r3, 16)
+            }
+        } else if r0 != 0UL {
+            result.Reset(ConsoleTable.KindError)
+            TextBuf.AppendLiteral(result.TextPool, ref result.TextLen, 4096, "KindApp exited with code ")
+            TextBuf.AppendU64(result.TextPool, ref result.TextLen, 4096, r0)
+            if r1 > 0UL {
+                TextBuf.AppendLiteral(result.TextPool, ref result.TextLen, 4096, ": ")
+                let copyErr = if r1 > 2048UL {
+                    2048
+                } else {
+                    int32(r1)
+                }
+                var ei int32 = 0
+                while ei < copyErr && result.TextLen < 4096 {
+                    let b = SipAbi.ReadU8(PkgStdioMapBase + KindAppStdio.StdoutOffset + uint64(ei))
+                    if b != 10U && b != 13U {
+                        result.TextPool[result.TextLen] = b
+                        result.TextLen = result.TextLen + 1
+                    }
+                    ei = ei + 1
+                }
+            }
+        } else {
+            result.Reset(ConsoleTable.KindText)
+            var copyLen = if r1 > 4096UL {
+                4096
+            } else {
+                int32(r1)
+            }
+            if copyLen > 0 && SipAbi.ReadU8(PkgStdioMapBase + KindAppStdio.StdoutOffset + uint64(copyLen - 1)) == 10U {
+                copyLen = copyLen - 1
+            }
+            var i int32 = 0
+            while i < copyLen {
+                result.TextPool[i] = SipAbi.ReadU8(PkgStdioMapBase + KindAppStdio.StdoutOffset + uint64(i))
+                i = i + 1
+            }
+            result.TextLen = copyLen
+        }
+
+        let _ = SipAbi.VmoUnmap(0UL, stdioVmo, PkgStdioMapBase, 0UL, KindAppStdio.StdioVmoBytes)
+        let _ = SipAbi.CapRevoke(stdioVmo, 1UL)
     }
 
     /// Executes `pkg list` querying Supervisor's installed package registry via `DirOpPkgList`.

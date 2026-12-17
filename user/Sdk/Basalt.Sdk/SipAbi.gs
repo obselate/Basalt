@@ -441,6 +441,43 @@ public shared class SipAbi {
         out childBootstrapHandle
     )
 
+    /// Creates an isolated child task combining atomic bootstrap channel handoff, fault correlation tag, and hierarchical subtree resource quotas (Call 10).
+    /// @param taskFlags TaskFlags bitmask combined with BootstrapChannel, FaultTag, and ResourceQuota.
+    /// @param faultEndpointHandle Optional validated supervisor fault channel endpoint handle, or 0.
+    /// @param bootstrapEndpointHandle Channel endpoint moved atomically into child slot 0.
+    /// @param faultTag Non-zero 64-bit launch correlation tag.
+    /// @param maxFrames Maximum 4 KB physical frames permitted across the child subtree.
+    /// @param maxHandles Maximum simultaneous live capability handles across the child subtree.
+    /// @param maxThreads Maximum simultaneous live threads across the child subtree.
+    /// @param taskHandle Receives the parent's packed Task capability handle.
+    /// @param childBootstrapHandle Receives the child-local packed Channel handle at slot 0.
+    /// @returns Signed KernelStatus code.
+    public func TaskCreateWithBootstrapAndQuota(
+        taskFlags uint64,
+        faultEndpointHandle uint64,
+        bootstrapEndpointHandle uint64,
+        faultTag uint64,
+        maxFrames uint64,
+        maxHandles uint64,
+        maxThreads uint64,
+        out taskHandle uint64,
+        out childBootstrapHandle uint64
+    ) int64 {
+        let allFlags = taskFlags | TaskFlagBootstrapChannel | TaskFlagFaultTag | TaskFlagResourceQuota
+        let packed = (maxThreads << 32) | (maxHandles & 0xFFFFFFFFUL)
+        return Syscall6(
+            10UL,
+            allFlags,
+            faultEndpointHandle,
+            bootstrapEndpointHandle,
+            faultTag,
+            maxFrames,
+            packed,
+            out taskHandle,
+            out childBootstrapHandle
+        )
+    }
+
     /// Registers a per-thread Ring-3 Pico-process syscall trap handler and VMO trap-frame address (Call 11).
     /// @param trapHandlerRip User-executable Ring-3 trap handler instruction pointer.
     /// @param trapFrameVaddr Single-page user-writable PicoTrapFrame virtual address.

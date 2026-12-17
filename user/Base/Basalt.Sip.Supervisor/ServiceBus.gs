@@ -2198,10 +2198,14 @@ public shared class ServiceBus {
         return processed
     }
 
-    /// Checks whether an unread FaultRecord matching <paramref name="targetTag"/> is queued in FaultRingBase and consumes it if at the head.
+    /// Checks whether an unread FaultRecord matching <paramref name="targetTag"/> is queued in FaultRingBase, captures its kind and address, and consumes it when at the head.
     /// @param targetTag 64-bit launch correlation tag of the child task being monitored.
+    /// @param outFaultKind Receives the 32-bit kernel FaultKind code when a matching record is found.
+    /// @param outFaultAddr Receives the 64-bit faulting virtual address when a matching record is found.
     /// @returns True when a pending fault record matches <paramref name="targetTag"/>.
-    public func HasPendingFaultForTag(targetTag uint64) bool {
+    public func TryConsumeFaultForTag(targetTag uint64, out outFaultKind uint64, out outFaultAddr uint64) bool {
+        outFaultKind = 0UL
+        outFaultAddr = 0UL
         if targetTag == 0UL {
             return false
         }
@@ -2222,6 +2226,8 @@ public shared class ServiceBus {
             let faultSlot = FaultRingBase + 0x40UL + ((uint64(seq) & capMask) * 48UL)
             let faultingTag = SipAbi.ReadU64(faultSlot + 0x00UL)
             if faultingTag == targetTag {
+                outFaultKind = uint64(SipAbi.ReadU32(faultSlot + 0x08UL))
+                outFaultAddr = SipAbi.ReadU64(faultSlot + 0x18UL)
                 if seq == readSeq {
                     SipAbi.MemoryFence()
                     SipAbi.WriteU32(FaultRingBase + 0x04UL, readSeq + 1U)
@@ -2231,6 +2237,15 @@ public shared class ServiceBus {
             seq = seq + 1U
         }
         return false
+    }
+
+    /// Checks whether an unread FaultRecord matching <paramref name="targetTag"/> is queued in FaultRingBase and consumes it if at the head.
+    /// @param targetTag 64-bit launch correlation tag of the child task being monitored.
+    /// @returns True when a pending fault record matches <paramref name="targetTag"/>.
+    public func HasPendingFaultForTag(targetTag uint64) bool {
+        var ignoredKind uint64 = 0UL
+        var ignoredAddr uint64 = 0UL
+        return TryConsumeFaultForTag(targetTag, out ignoredKind, out ignoredAddr)
     }
 
     /// Drains all pending SUP.DIR requests from one client directory endpoint and brokers connections or lists services.
@@ -2321,6 +2336,22 @@ public shared class ServiceBus {
                 let st = PackageServiceHost.HandlePkgResolveHandler(
                     dirRingVaddr,
                     uint32(arg0),
+                    out r0,
+                    out r1,
+                    out r2,
+                    out r3
+                )
+                let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, dirRingVaddr, st, reqId, r0, r1, r2, r3)
+            } else if opCode == BpkgProtocol.DirOpPkgRunApp {
+                var r0 uint64 = 0UL
+                var r1 uint64 = 0UL
+                var r2 uint64 = 0UL
+                var r3 uint64 = 0UL
+                let st = PackageServiceHost.HandlePkgRunApp(
+                    dirEp,
+                    dirRingVaddr,
+                    name0,
+                    name1,
                     out r0,
                     out r1,
                     out r2,

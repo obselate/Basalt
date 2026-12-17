@@ -27,7 +27,7 @@ All Base OS gaps, current hard limits, and package-tier exclusions are tracked i
 |---|---|---|---|
 | `sec-csprng` | Verified | `BOOT*.EFI`, `NET.EXE`, `SUPERVISOR.EXE` | Implemented: `BasaltBootPlatformExt` seeds Ring-3 fast-key-erasure ChaCha20 `HardwareCsprng` from `EFI_RNG_PROTOCOL` and CPU `RDSEED`/`RDRAND`/`RNDR` |
 | `sec-utc-clock` | Verified | `BOOT*.EFI`, `NET.EXE`, `FS.EXE` | Implemented: UEFI `GetTime` boot anchor, RFC 4330 SNTPv4 (`net time`), X.509 `notBefore`/`notAfter` UTC enforcement, and 40-bit `BasaltFS v2` inode timestamps |
-| `pkg-kindapp-cli` | Missing | `CONSOLE.EXE`, `SUPERVISOR.EXE` | Implement foreground native `KindApp` execution (`pkg run`) with scoped capabilities and console stdin/stdout ring piping |
+| `pkg-kindapp-cli` | Verified | `CONSOLE.EXE`, `SUPERVISOR.EXE` | Implemented: `DirOpPkgRunApp` and `pkg run` launch foreground native `KindApp` binaries in quota-bound tasks with 8 KB `KindAppStdio` argv/stdin/stdout piping, scoped `/apps/<id>` storage, and hardware fault containment |
 | `fs-multi-volume` | Missing | `FS.EXE`, `CONSOLE.EXE` | Add `/volumes/<label>` mount table (`volume list`, `mount`, `unmount`) for secondary disks, removable FAT32 USB drives, and `KindFsDriver` packages |
 | `pkg-remote-catalog` | Missing | `CONSOLE.EXE`, `SUPERVISOR.EXE` | Add signed remote catalog index lookup (`pkg sync`, `pkg search`, `pkg install <publisher>.<name>`) |
 | `con-headless-input` | Missing | `CONSOLE.EXE` | Add serial UART console input for headless hosts and a fallback path when no USB xHCI keyboard is present |
