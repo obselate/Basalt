@@ -122,6 +122,18 @@ public shared class IwlwifiProgram {
     /// Reusable 64-byte `pmk.bin` cache record buffer (`credHash[32] || pmk[32]`).
     private var _pmkCacheRec[]uint8 = [64]uint8{}
 
+    /// Reusable 512-byte live status telemetry text buffer written to `/apps/basalt.iwlwifi/data/status.txt`.
+    private var _statusBuf[]uint8 = [512]uint8{}
+
+    /// Last IEEE 802.11 station state persisted into `/apps/basalt.iwlwifi/data/status.txt`.
+    private var _lastPersistedState uint32 = 0xFFFFFFFFU
+
+    /// Hardware TSC timestamp of the last periodic `wifi.cfg` hot-reload check while idle on physical hardware.
+    private var _lastCfgPollTsc uint64 = 0UL
+
+    /// Hardware TSC timestamp of the last active scan probe retry while scanning on physical hardware.
+    private var _lastScanRetryTsc uint64 = 0UL
+
     /// Primary SIP entry point invoked by SipStart with the Supervisor bootstrap control channel in slot 0.
     /// @param ctrlEp Packed Supervisor control channel endpoint handle.
     /// @param reserved Unused secondary entry argument.
@@ -186,10 +198,6 @@ public shared class IwlwifiProgram {
 
         let _ = IwlAx211Firmware.LoadFirmwareImages(_appFsEp, AppFsRingBase, _pkgFsEp, PkgFsRingBase, ref _reqId)
 
-        if _selfTestOk && _appFsEp != 0UL && _dataDirIno != 0U {
-            PersistStatusMarker()
-        }
-
         var cfgSsidLen int32 = 0
         var cfgPskLen int32 = 0
         var cfgChannel uint16 = 44U
@@ -218,6 +226,13 @@ public shared class IwlwifiProgram {
             let _ = TryAttachNetBridge(_activeMac48, vidDid)
         }
 
+        _lastPersistedState = 0xFFFFFFFFU
+        _lastCfgPollTsc = SipAbi.ReadTsc()
+        _lastScanRetryTsc = _lastCfgPollTsc
+        if _selfTestOk && _appFsEp != 0UL && _dataDirIno != 0U {
+            PersistStatusMarker()
+        }
+
         SipServiceProtocol.InitSessionRing(CtrlRingBase, 1U)
         SipAbi.WriteU64(CtrlRingBase + 0x20UL, 1UL)
         SipAbi.MemoryFence()
@@ -230,6 +245,49 @@ public shared class IwlwifiProgram {
                 if IwlAx211Hardware.PollAndSync(_tscHz) {
                     didWork = true
                 }
+                if Ieee80211Station.State == Ieee80211Station.StateScanning {
+                    let nowScan = SipAbi.ReadTsc()
+                    if (nowScan - _lastScanRetryTsc) >= _tscHz {
+                        _lastScanRetryTsc = nowScan
+                        Ieee80211Station.RequeueActiveProbe()
+                        didWork = true
+                    }
+                }
+            }
+            if IwlAx211Hardware.HardwareDetected && !Ieee80211Station.TargetConfigured && _appFsEp != 0UL {
+                let nowCfg = SipAbi.ReadTsc()
+                if (nowCfg - _lastCfgPollTsc) >= (_tscHz * 2UL) {
+                    _lastCfgPollTsc = nowCfg
+                    var hotSsidLen int32 = 0
+                    var hotPskLen int32 = 0
+                    var hotChannel uint16 = 44U
+                    LoadWifiConfig(out hotSsidLen, out hotPskLen, out hotChannel)
+                    if hotSsidLen > 0 && hotPskLen >= 8 {
+                        DeriveOrLoadCachedPmk(_cfgSsid, hotSsidLen, _cfgPsk, hotPskLen, _pmkTmp, true)
+                        if Ieee80211Station.ConfigureTarget(
+                            _cfgSsid,
+                            0,
+                            hotSsidLen,
+                            _pmkTmp,
+                            hotChannel,
+                            _activeMac48
+                        ) {
+                            _lastScanRetryTsc = nowCfg
+                            if !_netBridgeAttached && (_grantedCaps & uint64(BpkgProtocol.CapPciNetwork)) != 0UL {
+                                let hotVid = if IwlAx211Hardware.LeasedVidDid != 0U {
+                                    uint64(IwlAx211Hardware.LeasedVidDid)
+                                } else {
+                                    0x51F08086UL
+                                }
+                                let _ = TryAttachNetBridge(_activeMac48, hotVid)
+                            }
+                            didWork = true
+                        }
+                    }
+                }
+            }
+            if _selfTestOk && _appFsEp != 0UL && _dataDirIno != 0U && Ieee80211Station.State != _lastPersistedState {
+                PersistStatusMarker()
             }
             if _netBridgeAttached {
                 if PumpNetBridge() {
@@ -281,6 +339,8 @@ public shared class IwlwifiProgram {
 
                 let deadline = if IwlAx211Hardware.HardwareDetected && IwlAx211Hardware.FirmwareReady {
                     (_tscHz * 50UL) / 1000UL
+                } else if IwlAx211Hardware.HardwareDetected && !Ieee80211Station.TargetConfigured {
+                    (_tscHz * 500UL) / 1000UL
                 } else {
                     SipAbi.NoDeadline
                 }
@@ -1167,15 +1227,159 @@ public shared class IwlwifiProgram {
         return got
     }
 
-    /// Writes `"IWLWIFI_OK_AX211_WPA2_CCMP\n"` into `/apps/basalt.iwlwifi/data/status.txt`.
+    /// Writes the status header and live hardware, firmware, and IEEE 802.11 station telemetry into `/apps/basalt.iwlwifi/data/status.txt`.
     private func PersistStatusMarker() void {
-        let marker = "IWLWIFI_OK_AX211_WPA2_CCMP\n"
+        var p int32 = 0
+        AppendStatusLit(ref p, "IWLWIFI_OK_AX211_WPA2_CCMP\n")
+        AppendStatusLit(ref p, "vid_did=0x")
+        AppendStatusHex(ref p, uint64(IwlAx211Hardware.LeasedVidDid), 8)
+        AppendStatusLit(ref p, "\nhw_rev=0x")
+        AppendStatusHex(ref p, uint64(IwlAx211Hardware.HwRev), 8)
+        AppendStatusLit(ref p, "\nmac=")
+        AppendStatusMac(ref p, _activeMac48)
+        AppendStatusLit(ref p, "\nucode_full=")
+        AppendStatusU64(
+            ref p,
+            if IwlAx211Firmware.FullUcodeLoaded {
+                1UL
+            } else {
+                0UL
+            }
+        )
+        AppendStatusLit(ref p, "\npnvm=")
+        AppendStatusU64(
+            ref p,
+            if IwlAx211Firmware.PnvmLoaded {
+                1UL
+            } else {
+                0UL
+            }
+        )
+        AppendStatusLit(ref p, "\nfw_ready=")
+        AppendStatusU64(
+            ref p,
+            if IwlAx211Hardware.FirmwareReady {
+                1UL
+            } else {
+                0UL
+            }
+        )
+        AppendStatusLit(ref p, "\nbridge=")
+        AppendStatusU64(
+            ref p,
+            if _netBridgeAttached {
+                1UL
+            } else {
+                0UL
+            }
+        )
+        AppendStatusLit(ref p, "\nstate=")
+        AppendStatusLit(ref p, DescribeStationState(Ieee80211Station.State))
+        AppendStatusLit(ref p, "\nchannel=")
+        AppendStatusU64(ref p, uint64(Ieee80211Station.ActiveChannel))
+        AppendStatusLit(ref p, "\neapol_ok=")
+        AppendStatusU64(ref p, Ieee80211Station.EapolCompletions)
+        AppendStatusLit(ref p, "\nhw_rx=")
+        AppendStatusU64(ref p, IwlAx211Hardware.HwRxMpdus)
+        AppendStatusLit(ref p, "\nhw_tx=")
+        AppendStatusU64(ref p, IwlAx211Hardware.HwTxMpdus)
+        AppendStatusLit(ref p, "\n")
+        _lastPersistedState = Ieee80211Station.State
+        WriteDataFile("status.txt", _statusBuf, p)
+    }
+
+    /// Returns a concise ASCII state name for an <see cref="Ieee80211Station"/> state code.
+    /// @param st Station state constant.
+    /// @returns Lowercase ASCII state label.
+    private func DescribeStationState(st uint32) string {
+        if st == Ieee80211Station.StateScanning {
+            return "scanning"
+        }
+        if st == Ieee80211Station.StateAuthSent {
+            return "auth_sent"
+        }
+        if st == Ieee80211Station.StateAssocSent {
+            return "assoc_sent"
+        }
+        if st == Ieee80211Station.StateEapolWaitM1 {
+            return "eapol_m1"
+        }
+        if st == Ieee80211Station.StateEapolWaitM3 {
+            return "eapol_m3"
+        }
+        if st == Ieee80211Station.StateConnected {
+            return "connected"
+        }
+        return "idle"
+    }
+
+    /// Appends an ASCII literal string into <see cref="_statusBuf"/> bounded by 512 bytes.
+    /// @param pos In/out write cursor inside <see cref="_statusBuf"/>.
+    /// @param lit ASCII literal string to append.
+    private func AppendStatusLit(ref pos int32, lit string) void {
         var i int32 = 0
-        while i < marker.Length {
-            _simBuf[i] = uint8(marker[i])
+        while i < lit.Length && pos < 512 {
+            _statusBuf[pos] = uint8(lit[i])
+            pos = pos + 1
             i = i + 1
         }
-        WriteDataFile("status.txt", _simBuf, marker.Length)
+    }
+
+    /// Appends a base-10 unsigned integer into <see cref="_statusBuf"/> without heap allocations.
+    /// @param pos In/out write cursor inside <see cref="_statusBuf"/>.
+    /// @param val Unsigned 64-bit integer value.
+    private func AppendStatusU64(ref pos int32, val uint64) void {
+        if val == 0UL {
+            if pos < 512 {
+                _statusBuf[pos] = 0x30U
+                pos = pos + 1
+            }
+            return
+        }
+        var div uint64 = 1UL
+        while (val / div) >= 10UL {
+            div = div * 10UL
+        }
+        while div > 0UL && pos < 512 {
+            let d = (val / div) % 10UL
+            _statusBuf[pos] = uint8(0x30UL + d)
+            pos = pos + 1
+            div = div / 10UL
+        }
+    }
+
+    /// Appends a fixed-width uppercase hexadecimal value into <see cref="_statusBuf"/>.
+    /// @param pos In/out write cursor inside <see cref="_statusBuf"/>.
+    /// @param val Unsigned 64-bit value.
+    /// @param digits Number of hex digits to emit.
+    private func AppendStatusHex(ref pos int32, val uint64, digits int32) void {
+        var d = digits - 1
+        while d >= 0 && pos < 512 {
+            let nib = uint32((val >> (d * 4)) & 0xFUL)
+            _statusBuf[pos] = if nib < 10U {
+                uint8(0x30U + nib)
+            } else {
+                uint8(0x41U + (nib - 10U))
+            }
+            pos = pos + 1
+            d = d - 1
+        }
+    }
+
+    /// Appends a colon-separated 6-byte Ethernet MAC address into <see cref="_statusBuf"/>.
+    /// @param pos In/out write cursor inside <see cref="_statusBuf"/>.
+    /// @param mac48 Little-endian packed 48-bit MAC address.
+    private func AppendStatusMac(ref pos int32, mac48 uint64) void {
+        var b int32 = 0
+        while b < 6 {
+            if b > 0 && pos < 512 {
+                _statusBuf[pos] = 0x3AU
+                pos = pos + 1
+            }
+            let octet = (mac48 >> (b * 8)) & 0xFFUL
+            AppendStatusHex(ref pos, octet, 2)
+            b = b + 1
+        }
     }
 
     /// Writes a small byte slice into `/apps/basalt.iwlwifi/data/<leafName>`.

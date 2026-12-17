@@ -309,6 +309,13 @@ public shared class Ieee80211Station {
         return true
     }
 
+    /// Re-queues an active 802.11 Probe Request while in scanning state if no outbound MPDU is currently pending.
+    public func RequeueActiveProbe() void {
+        if TargetConfigured && State == StateScanning && _txCount == 0 {
+            QueueScanRequest()
+        }
+    }
+
     /// Pops the oldest queued outbound 802.11 MPDU into <paramref name="dst"/>.
     /// @param dst Destination byte array.
     /// @param maxLen Maximum byte capacity of <paramref name="dst"/>.

@@ -289,6 +289,9 @@ public shared class IwlAx211Hardware {
     /// True after the associated BSSID station and TFH Data Queue 1 have been configured in firmware.
     private var _mvmStaConfigured bool = false
 
+    /// True after TFH Data Queue 1 has been allocated for broadcast probe and management frames.
+    private var _dataQueueConfigured bool = false
+
     /// Channel currently programmed into firmware `PHY_CONTEXT_CMD`.
     private var _configuredChannel uint16 = 0U
 
@@ -327,6 +330,7 @@ public shared class IwlAx211Hardware {
         _initCompleteReceived = false
         _mvmContextsConfigured = false
         _mvmStaConfigured = false
+        _dataQueueConfigured = false
         _configuredChannel = 0U
     }
 
@@ -869,6 +873,46 @@ public shared class IwlAx211Hardware {
         _cmdBuf[4] = 100U
         _cmdBuf[8] = 100U
         let _ = SubmitHostCommand(0U, CmdTimeQuota, _cmdBuf, 32)
+
+        if !_dataQueueConfigured {
+            i = 0
+            while i < 48 {
+                _cmdBuf[i] = 0U
+                i = i + 1
+            }
+            _cmdBuf[0] = 0U
+            _cmdBuf[4] = 1U
+            i = 0
+            while i < 6 {
+                _cmdBuf[8 + i] = 0xFFU
+                i = i + 1
+            }
+            let _ = SubmitHostCommand(0U, CmdAddSta, _cmdBuf, 48)
+
+            i = 0
+            while i < 32 {
+                _cmdBuf[i] = 0U
+                i = i + 1
+            }
+            _cmdBuf[0] = 1U
+            _cmdBuf[4] = 1U
+            _cmdBuf[8] = 1U
+            WriteU64LeArr(_cmdBuf, 12, TxDmaIovaBase + OffDataTfds)
+            WriteU64LeArr(_cmdBuf, 20, CtrlDmaIovaBase + OffDataBcTbl)
+            _cmdBuf[28] = 7U
+            let _ = SubmitHostCommand(GroupDataPath, CmdScdQueueConfig, _cmdBuf, 32)
+            _dataQueueConfigured = true
+        }
+
+        i = 0
+        while i < 24 {
+            _cmdBuf[i] = 0U
+            i = i + 1
+        }
+        _cmdBuf[4] = 1U
+        _cmdBuf[16] = 0xF4U
+        _cmdBuf[17] = 0x01U
+        let _ = SubmitHostCommand(0U, CmdTimeEvent, _cmdBuf, 24)
     }
 
     /// Registers the latched access point BSSID via `ADD_STA`, allocates TFH Data Queue 1 via `SCD_QUEUE_CONFIG_CMD`, and requests a `TIME_EVENT_CMD` association window.
