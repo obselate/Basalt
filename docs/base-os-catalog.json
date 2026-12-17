@@ -3,9 +3,9 @@
   "metrics": {
     "frozenSyscallCount": 15,
     "baseSipCount": 7,
-    "compiledAssemblyCount": 29,
+    "compiledAssemblyCount": 30,
     "hostTestSuiteCount": 25,
-    "trackedProjectCount": 30
+    "trackedProjectCount": 31
   },
   "baseEspFiles": [
     "AHCI.EXE",
@@ -114,6 +114,12 @@
       "tier": "package",
       "baseEspBinary": "",
       "role": "Reference dual-architecture signed .bpkg dynamic Ring-3 service (SVC.KV)"
+    },
+    {
+      "path": "user/Packages/Basalt.Pkg.SurfaceSam/Basalt.Pkg.SurfaceSam.gsproj",
+      "tier": "package",
+      "baseEspBinary": "",
+      "role": "Optional Ring-3 Microsoft Surface System Aggregator SSH v2 keyboard and touchpad HID driver package (SVC.SAM)"
     },
     {
       "path": "user/Packages/Basalt.Sip.Compositor/Basalt.Sip.Compositor.gsproj",
@@ -676,7 +682,8 @@
       "requirement": "Keep foreign OS layers, foreign filesystems, wireless/audio stacks, and dynamic .NET JIT strictly out of the Base OS.",
       "files": [
         "user/Packages/Basalt.Sip.PicoHost",
-        "user/Packages/Basalt.Pkg.KeyValueService"
+        "user/Packages/Basalt.Pkg.KeyValueService",
+        "user/Packages/Basalt.Pkg.SurfaceSam"
       ],
       "codeAnchors": []
     }

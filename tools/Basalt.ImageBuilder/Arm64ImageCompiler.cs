@@ -42,7 +42,11 @@ namespace Basalt.ImageBuilder
             string kvStoreExe = isRepro
                 ? Path.Combine(arm64ObjDir, "KVSTORE.repro.EXE")
                 : Path.Combine(artifactsDir, "pkgs", "arm64", "KVSTORE.EXE");
+            string surfSamExe = isRepro
+                ? Path.Combine(arm64ObjDir, "SURFSAM.repro.EXE")
+                : Path.Combine(artifactsDir, "pkgs", "arm64", "SURFSAM.EXE");
             Directory.CreateDirectory(Path.GetDirectoryName(kvStoreExe) ?? arm64ObjDir);
+            Directory.CreateDirectory(Path.GetDirectoryName(surfSamExe) ?? arm64ObjDir);
 
             Directory.CreateDirectory(arm64ObjDir);
             Directory.CreateDirectory(efiBootDir);
@@ -66,6 +70,7 @@ namespace Basalt.ImageBuilder
                     ringBenchExe,
                     abiClientExe,
                     kvStoreExe,
+                    surfSamExe,
                     buildManagedSips,
                     options.NoIncremental,
                     runProcess);
@@ -220,6 +225,7 @@ namespace Basalt.ImageBuilder
         /// <param name="ringBenchExe">Destination PE32+ path for RINGBENCH.EXE.</param>
         /// <param name="abiClientExe">Destination PE32+ path for ABICLNT.EXE.</param>
         /// <param name="kvStoreExe">Destination PE32+ path for packaged ARM64 KVSTORE.EXE.</param>
+        /// <param name="surfSamExe">Destination PE32+ path for packaged ARM64 SURFSAM.EXE.</param>
         /// <param name="buildManagedSips">True to run dotnet build on shared managed SIP assemblies first.</param>
         /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
         /// <param name="runProcess">Process runner callback.</param>
@@ -238,6 +244,7 @@ namespace Basalt.ImageBuilder
             string ringBenchExe,
             string abiClientExe,
             string kvStoreExe,
+            string surfSamExe,
             bool buildManagedSips,
             bool noIncremental,
             Action<string, string[], string> runProcess)
@@ -261,7 +268,8 @@ namespace Basalt.ImageBuilder
                     Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.KernelChecks", "Basalt.Sip.KernelChecks.gsproj"),
                     Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.RingBench", "Basalt.Sip.RingBench.gsproj"),
                     Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.AbiClient", "Basalt.Sip.AbiClient.gsproj"),
-                    Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.KeyValueService", "Basalt.Pkg.KeyValueService.gsproj")
+                    Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.KeyValueService", "Basalt.Pkg.KeyValueService.gsproj"),
+                    Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.SurfaceSam", "Basalt.Pkg.SurfaceSam.gsproj")
                 ];
                 foreach (string proj in managedProjects)
                 {
@@ -371,6 +379,13 @@ namespace Basalt.ImageBuilder
                 Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.KeyValueService", "bin", "Release", "net11.0", "Basalt.Pkg.KeyValueService.dll"),
                 sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
                 kvStoreObj, [kvStoreObj, sipAbiObj], kvStoreExe, runProcess);
+
+            string surfSamObj = Path.Combine(arm64ObjDir, "Basalt.Pkg.SurfaceSam.obj");
+            CompileAndLinkArm64Sip(
+                repoRoot, ilcPath,
+                Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.SurfaceSam", "bin", "Release", "net11.0", "Basalt.Pkg.SurfaceSam.dll"),
+                sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                surfSamObj, [surfSamObj, sipAbiObj], surfSamExe, runProcess);
         }
 
         /// <summary>Assembles one ARM64 Windows COFF assembly file with clang -Werror.</summary>

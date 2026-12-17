@@ -1405,6 +1405,20 @@ public shared class PackageServiceHost {
         SipAbi.MemZero(ctrlRingVaddr, 4096UL)
         SipAbi.WriteU64(ctrlRingVaddr + 0x10UL, uint64(_pkgCaps[pkgSlot]))
         SipAbi.WriteU64(ctrlRingVaddr + 0x18UL, _pkgSvcTags[pkgSlot])
+        let bootInfoAddr = ServiceBus.GetBootInfoVaddr()
+        let rawTsc = if bootInfoAddr != 0UL {
+            SipAbi.ReadU64(bootInfoAddr + 0x10UL)
+        } else {
+            0UL
+        }
+        SipAbi.WriteU64(
+            ctrlRingVaddr + 0x28UL,
+            if rawTsc >= 1000000UL {
+                rawTsc
+            } else {
+                2000000000UL
+            }
+        )
         SipServiceProtocol.InitSessionRing(dirRingVaddr, 1U)
 
         var scopedAppEp uint64 = 0UL

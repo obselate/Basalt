@@ -14,6 +14,7 @@ namespace Basalt.Kernel.Tests
             VerifyMlDsa65Fips204KatAndTamperRejections();
             VerifyTier1RootAnchorMatchesRing3Pin();
             VerifySignedBpkgDeterminismAndStructure();
+            VerifySurfaceSamTier1BundleDeterminism();
             Console.WriteLine("[HOST-TEST] Suite 23 (FIPS 204 ML-DSA-65 KAT + hybrid .bpkg builder) ok");
         }
 
@@ -110,6 +111,74 @@ namespace Basalt.Kernel.Tests
             Assert(BitConverter.ToUInt32(a1, 8) == 1U, "Expected .bpkg version 1");
             Assert(BitConverter.ToUInt32(a1, 12) == 3U, "Expected 3 entries (bin, manifest, signature.sig)");
             Assert(BitConverter.ToUInt64(a1, 16) == (ulong)a1.Length, "Header total length mismatch");
+        }
+
+        /// <summary>Verifies deterministic Tier-1 Official Release signing for the dual-arch `basalt.surface-sam` driver package manifest and signature record.</summary>
+        private static void VerifySurfaceSamTier1BundleDeterminism()
+        {
+            byte[] x64Stub = new byte[512];
+            x64Stub[0] = (byte)'M';
+            x64Stub[1] = (byte)'Z';
+            x64Stub[0x40] = (byte)'P';
+            x64Stub[0x41] = (byte)'E';
+            byte[] arm64Stub = new byte[512];
+            arm64Stub[0] = (byte)'M';
+            arm64Stub[1] = (byte)'Z';
+            arm64Stub[0x40] = (byte)'P';
+            arm64Stub[0x41] = (byte)'E';
+            byte[] man = Encoding.UTF8.GetBytes(
+                "{\"id\":\"basalt.surface-sam\",\"version\":\"1.0.0\",\"kind\":\"service\",\"service_tag\":\"SVC.SAM\",\"entry_x64\":\"bin/x64/SURFSAM.EXE\",\"entry_arm64\":\"bin/arm64/SURFSAM.EXE\",\"capabilities\":[\"pci.comms\",\"usb.hid\",\"storage.app\"]}");
+
+            byte[] b1 = BpkgBundleBuilder.BuildSignedBundle(
+                [
+                    new BpkgFileEntry("bin/x64/SURFSAM.EXE", x64Stub, 1),
+                    new BpkgFileEntry("bin/arm64/SURFSAM.EXE", arm64Stub, 1),
+                    new BpkgFileEntry("manifest.json", man, 0)
+                ],
+                BpkgBundleBuilder.TierOfficialRelease,
+                1800000100UL,
+                1900000000UL,
+                BpkgBundleBuilder.Tier1RelEdSeed,
+                BpkgBundleBuilder.Tier1RelMlSeed,
+                BpkgBundleBuilder.Tier1RootEdSeed,
+                BpkgBundleBuilder.Tier1RootMlSeed,
+                "basalt");
+
+            byte[] b2 = BpkgBundleBuilder.BuildSignedBundle(
+                [
+                    new BpkgFileEntry("manifest.json", man, 0),
+                    new BpkgFileEntry("bin/arm64/SURFSAM.EXE", arm64Stub, 1),
+                    new BpkgFileEntry("bin/x64/SURFSAM.EXE", x64Stub, 1)
+                ],
+                BpkgBundleBuilder.TierOfficialRelease,
+                1800000100UL,
+                1900000000UL,
+                BpkgBundleBuilder.Tier1RelEdSeed,
+                BpkgBundleBuilder.Tier1RelMlSeed,
+                BpkgBundleBuilder.Tier1RootEdSeed,
+                BpkgBundleBuilder.Tier1RootMlSeed,
+                "basalt");
+
+            Assert(b1.AsSpan().SequenceEqual(b2), "basalt.surface-sam Tier-1 .bpkg must be deterministic across entry permutations");
+            Assert(BitConverter.ToUInt64(b1, 0) == BpkgBundleBuilder.ArchiveMagic, "basalt.surface-sam missing BSLTBPKG header magic");
+            Assert(BitConverter.ToUInt32(b1, 12) == 4U, "basalt.surface-sam expected 4 archive entries (x64, arm64, manifest, signature.sig)");
+
+            int sigOffset = -1;
+            for (int i = 0; i < 4; i++)
+            {
+                int dirOff = 64 + (i * 128);
+                ushort flags = BitConverter.ToUInt16(b1, dirOff + 0x32);
+                if ((flags & 2U) != 0U)
+                {
+                    sigOffset = (int)BitConverter.ToUInt64(b1, dirOff);
+                    break;
+                }
+            }
+            Assert(sigOffset > 0 && sigOffset + BpkgBundleBuilder.SignatureFileBytes <= b1.Length, "basalt.surface-sam missing signature.sig payload");
+            Assert(BitConverter.ToUInt64(b1, sigOffset) == BpkgBundleBuilder.SignatureMagic, "basalt.surface-sam signature.sig magic mismatch");
+            Assert(BitConverter.ToUInt32(b1, sigOffset + 8) == BpkgBundleBuilder.TierOfficialRelease, "basalt.surface-sam expected TierOfficialRelease");
+            Assert(BitConverter.ToUInt64(b1, sigOffset + 16) == 1800000100UL, "basalt.surface-sam timestamp mismatch");
+            Assert(BitConverter.ToUInt64(b1, sigOffset + 24) == 1900000000UL, "basalt.surface-sam Tier-1 delegation expiry mismatch");
         }
 
         /// <summary>Asserts <paramref name="condition"/> and throws on failure.</summary>

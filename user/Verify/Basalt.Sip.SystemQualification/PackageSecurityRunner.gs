@@ -14,6 +14,18 @@ public shared class PackageSecurityRunner {
     /// Disjoint 4 KB scratch window for directory/service listing and QOI file staging.
     private const PkgScratchBase uint64 = 0x0000008020850000UL
 
+    /// Disjoint 4 KB HID.IN client session ring base for Surface SAM input verification.
+    private const PkgSamHidRingBase uint64 = 0x0000008020860000UL
+
+    /// 8-byte little-endian ASCII service tag for the optional Surface SAM driver package ("SVC.SAM").
+    private const ServiceTagSvcSam uint64 = 0x004D41532E435653UL
+
+    /// `SVC.SAM` RPC opcode injecting simulated SSH v2 RX wire bytes and returning captured TX bytes.
+    private const SamOpInjectSimRx uint32 = 2U
+
+    /// `SVC.SAM` RPC opcode loading a raw HID Report Descriptor for a specific Surface HID instance ID.
+    private const SamOpLoadSimReportDesc uint32 = 3U
+
     /// Disjoint 2 MB HTTPS download and tamper-mutation VMO mapping base.
     private const PkgDlBufBase uint64 = 0x0000008022000000UL
 
@@ -215,7 +227,7 @@ public shared class PackageSecurityRunner {
         if FindServiceStatus(ctx, BpkgProtocol.ServiceTagSvcKv, out dummyHealthy, out dummyRestarts) {
             return 0xDEAD923FUL
         }
-        return 0UL
+        return VerifySurfaceSamDriverPackage(ctx, netEp, dlVmo)
     }
 
     /// Exercises Tier-3 local-dev packing, valid install, traversal/tamper rejections, and clean removal offline.
@@ -891,6 +903,526 @@ public shared class PackageSecurityRunner {
         } else {
             0xDEAD923DUL
         }
+    }
+
+    /// Fetches, installs, and exercises the Tier-1 `basalt.surface-sam` (`SVC.SAM`) package over SSH v2 simulation (CRC NAK, ACK, keyboard and mouse HID reports delivered to `HID.IN`) and verifies clean removal.
+    /// @param ctx Active shell IPC context.
+    /// @param netEp Connected NET.IP client endpoint.
+    /// @param dlVmo Reusable 2 MB download VMO mapped RW at <see cref="PkgDlBufBase"/>.
+    /// @returns 0 on full pass, or a `0xDEAD925x` diagnostic error code.
+    private func VerifySurfaceSamDriverPackage(ctx ShellContext, netEp uint64, dlVmo uint64) uint64 {
+        var bpkgBytes uint64 = 0UL
+        if !HttpsFetchBundle(ctx, netEp, dlVmo, "/pkgs/basalt.surface-sam-1.0.0.bpkg", out bpkgBytes) {
+            return 0xDEAD9250UL
+        }
+
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let expectedCaps = uint64(BpkgProtocol.CapPciComms | BpkgProtocol.CapUsbHid | BpkgProtocol.CapStorageApp)
+        let instSt = CallPkgInstall(ctx, dlVmo, bpkgBytes, 0U, out r0, out r1, out r2, out r3)
+        if instSt != SipServiceProtocol.RpcOk ||
+            r0 != uint64(BpkgProtocol.TierOfficialRelease) ||
+            r1 != uint64(BpkgProtocol.KindService) ||
+            r2 != ServiceTagSvcSam ||
+            r3 != expectedCaps {
+            let _ = CallPkgRemove(ctx, "basalt.surface-sam", BpkgProtocol.PkgFlagPurgeAppData)
+            return 0xDEAD9251UL
+        }
+
+        var samEp uint64 = 0UL
+        var samRingVmo uint64 = 0UL
+        if !ShellServiceConnector.ConnectService(
+            ctx.DirEp,
+            ctx.DirRingVaddr,
+            ServiceTagSvcSam,
+            PkgKvRingBase,
+            ctx.AllocReqId(),
+            out samEp,
+            out samRingVmo
+        ) {
+            let _ = CallPkgRemove(ctx, "basalt.surface-sam", BpkgProtocol.PkgFlagPurgeAppData)
+            return 0xDEAD9252UL
+        }
+
+        var hidEp uint64 = 0UL
+        var hidRingVmo uint64 = 0UL
+        if !ShellServiceConnector.ConnectService(
+            ctx.DirEp,
+            ctx.DirRingVaddr,
+            InputNetworkProtocol.ServiceTagHidIn,
+            PkgSamHidRingBase,
+            ctx.AllocReqId(),
+            out hidEp,
+            out hidRingVmo
+        ) {
+            CloseKv(samEp, samRingVmo)
+            let _ = CallPkgRemove(ctx, "basalt.surface-sam", BpkgProtocol.PkgFlagPurgeAppData)
+            return 0xDEAD9253UL
+        }
+
+        var drain int32 = 0
+        while drain < 16 {
+            let drSt = SipServiceProtocol.CallSessionBlocking(
+                hidEp,
+                PkgSamHidRingBase,
+                InputNetworkProtocol.HidOpAwaitEvents,
+                0U,
+                ctx.AllocReqId(),
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            )
+            if drSt != SipServiceProtocol.RpcOk || (r0 & 0xFFFFFFFFUL) == 0UL {
+                break
+            }
+            drain = drain + 1
+        }
+
+        if SipServiceProtocol.CallSessionBlocking(
+            hidEp,
+            PkgSamHidRingBase,
+            InputNetworkProtocol.HidOpQueryStatus,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol
+            .RpcOk {
+            CloseSamAndHid(samEp, samRingVmo, hidEp, hidRingVmo)
+            let _ = CallPkgRemove(ctx, "basalt.surface-sam", BpkgProtocol.PkgFlagPurgeAppData)
+            return 0xDEAD9254UL
+        }
+        let baseX = r1 & 0xFFFFFFFFUL
+        let baseY = r1 >> 32
+        let baseKeys = r2 & 0xFFFFFFFFUL
+        let baseMoves = r2 >> 32
+        let baseBtns = r3 & 0xFFFFFFFFUL
+
+        let kbdDesc = [40]uint8{}
+        kbdDesc[0] = 0x05U
+        kbdDesc[1] = 0x01U
+        kbdDesc[2] = 0x09U
+        kbdDesc[3] = 0x06U
+        kbdDesc[4] = 0xA1U
+        kbdDesc[5] = 0x01U
+        kbdDesc[6] = 0x85U
+        kbdDesc[7] = 0x01U
+        kbdDesc[8] = 0x05U
+        kbdDesc[9] = 0x07U
+        kbdDesc[10] = 0x19U
+        kbdDesc[11] = 0xE0U
+        kbdDesc[12] = 0x29U
+        kbdDesc[13] = 0xE7U
+        kbdDesc[14] = 0x75U
+        kbdDesc[15] = 0x01U
+        kbdDesc[16] = 0x95U
+        kbdDesc[17] = 0x08U
+        kbdDesc[18] = 0x81U
+        kbdDesc[19] = 0x02U
+        kbdDesc[20] = 0x75U
+        kbdDesc[21] = 0x08U
+        kbdDesc[22] = 0x95U
+        kbdDesc[23] = 0x01U
+        kbdDesc[24] = 0x81U
+        kbdDesc[25] = 0x01U
+        kbdDesc[26] = 0x19U
+        kbdDesc[27] = 0x00U
+        kbdDesc[28] = 0x29U
+        kbdDesc[29] = 0x65U
+        kbdDesc[30] = 0x75U
+        kbdDesc[31] = 0x08U
+        kbdDesc[32] = 0x95U
+        kbdDesc[33] = 0x06U
+        kbdDesc[34] = 0x81U
+        kbdDesc[35] = 0x00U
+        kbdDesc[36] = 0xC0U
+
+        if !LoadSamSimReportDesc(ctx, samEp, 1UL, kbdDesc, 37) {
+            CloseSamAndHid(samEp, samRingVmo, hidEp, hidRingVmo)
+            let _ = CallPkgRemove(ctx, "basalt.surface-sam", BpkgProtocol.PkgFlagPurgeAppData)
+            return 0xDEAD9255UL
+        }
+
+        let mouseDesc = [56]uint8{}
+        mouseDesc[0] = 0x05U
+        mouseDesc[1] = 0x01U
+        mouseDesc[2] = 0x09U
+        mouseDesc[3] = 0x02U
+        mouseDesc[4] = 0xA1U
+        mouseDesc[5] = 0x01U
+        mouseDesc[6] = 0x85U
+        mouseDesc[7] = 0x02U
+        mouseDesc[8] = 0x09U
+        mouseDesc[9] = 0x01U
+        mouseDesc[10] = 0xA1U
+        mouseDesc[11] = 0x00U
+        mouseDesc[12] = 0x05U
+        mouseDesc[13] = 0x09U
+        mouseDesc[14] = 0x19U
+        mouseDesc[15] = 0x01U
+        mouseDesc[16] = 0x29U
+        mouseDesc[17] = 0x03U
+        mouseDesc[18] = 0x15U
+        mouseDesc[19] = 0x00U
+        mouseDesc[20] = 0x25U
+        mouseDesc[21] = 0x01U
+        mouseDesc[22] = 0x95U
+        mouseDesc[23] = 0x03U
+        mouseDesc[24] = 0x75U
+        mouseDesc[25] = 0x01U
+        mouseDesc[26] = 0x81U
+        mouseDesc[27] = 0x02U
+        mouseDesc[28] = 0x95U
+        mouseDesc[29] = 0x01U
+        mouseDesc[30] = 0x75U
+        mouseDesc[31] = 0x05U
+        mouseDesc[32] = 0x81U
+        mouseDesc[33] = 0x01U
+        mouseDesc[34] = 0x05U
+        mouseDesc[35] = 0x01U
+        mouseDesc[36] = 0x09U
+        mouseDesc[37] = 0x30U
+        mouseDesc[38] = 0x09U
+        mouseDesc[39] = 0x31U
+        mouseDesc[40] = 0x15U
+        mouseDesc[41] = 0x81U
+        mouseDesc[42] = 0x25U
+        mouseDesc[43] = 0x7FU
+        mouseDesc[44] = 0x75U
+        mouseDesc[45] = 0x08U
+        mouseDesc[46] = 0x95U
+        mouseDesc[47] = 0x02U
+        mouseDesc[48] = 0x81U
+        mouseDesc[49] = 0x06U
+        mouseDesc[50] = 0xC0U
+        mouseDesc[51] = 0xC0U
+
+        if !LoadSamSimReportDesc(ctx, samEp, 3UL, mouseDesc, 52) {
+            CloseSamAndHid(samEp, samRingVmo, hidEp, hidRingVmo)
+            let _ = CallPkgRemove(ctx, "basalt.surface-sam", BpkgProtocol.PkgFlagPurgeAppData)
+            return 0xDEAD9256UL
+        }
+
+        let report = [16]uint8{}
+        let wire = [64]uint8{}
+        report[0] = 0x01U
+        report[1] = 0x02U
+        report[2] = 0x00U
+        report[3] = 0x16U
+        var k int32 = 4
+        while k < 9 {
+            report[k] = 0U
+            k = k + 1
+        }
+        let kbdFrameLen = BuildSshHidEventFrame(0x2AU, 1U, report, 9, wire)
+
+        wire[18] = wire[18] ^ 0x01U
+        var txType uint8 = 0U
+        var txSeq uint8 = 0U
+        if !InjectSamSimFrame(ctx, samEp, wire, kbdFrameLen, out txType, out txSeq) ||
+            txType != 0x04U ||
+            txSeq != 0x00U {
+            CloseSamAndHid(samEp, samRingVmo, hidEp, hidRingVmo)
+            let _ = CallPkgRemove(ctx, "basalt.surface-sam", BpkgProtocol.PkgFlagPurgeAppData)
+            return 0xDEAD9257UL
+        }
+
+        wire[18] = wire[18] ^ 0x01U
+        if !InjectSamSimFrame(ctx, samEp, wire, kbdFrameLen, out txType, out txSeq) ||
+            txType != 0x40U ||
+            txSeq != 0x2AU {
+            CloseSamAndHid(samEp, samRingVmo, hidEp, hidRingVmo)
+            let _ = CallPkgRemove(ctx, "basalt.surface-sam", BpkgProtocol.PkgFlagPurgeAppData)
+            return 0xDEAD9258UL
+        }
+
+        report[1] = 0x00U
+        report[3] = 0x00U
+        let kbdUpLen = BuildSshHidEventFrame(0x2BU, 1U, report, 9, wire)
+        if !InjectSamSimFrame(ctx, samEp, wire, kbdUpLen, out txType, out txSeq) || txType != 0x40U || txSeq != 0x2BU {
+            CloseSamAndHid(samEp, samRingVmo, hidEp, hidRingVmo)
+            let _ = CallPkgRemove(ctx, "basalt.surface-sam", BpkgProtocol.PkgFlagPurgeAppData)
+            return 0xDEAD9259UL
+        }
+
+        report[0] = 0x02U
+        report[1] = 0x01U
+        report[2] = 0x14U
+        report[3] = 0xF6U
+        let mouseDownLen = BuildSshHidEventFrame(0x2CU, 3U, report, 4, wire)
+        if !InjectSamSimFrame(ctx, samEp, wire, mouseDownLen, out txType, out txSeq) ||
+            txType != 0x40U ||
+            txSeq != 0x2CU {
+            CloseSamAndHid(samEp, samRingVmo, hidEp, hidRingVmo)
+            let _ = CallPkgRemove(ctx, "basalt.surface-sam", BpkgProtocol.PkgFlagPurgeAppData)
+            return 0xDEAD925AUL
+        }
+
+        report[1] = 0x00U
+        report[2] = 0x00U
+        report[3] = 0x00U
+        let mouseUpLen = BuildSshHidEventFrame(0x2DU, 3U, report, 4, wire)
+        if !InjectSamSimFrame(ctx, samEp, wire, mouseUpLen, out txType, out txSeq) ||
+            txType != 0x40U ||
+            txSeq != 0x2DU {
+            CloseSamAndHid(samEp, samRingVmo, hidEp, hidRingVmo)
+            let _ = CallPkgRemove(ctx, "basalt.surface-sam", BpkgProtocol.PkgFlagPurgeAppData)
+            return 0xDEAD925BUL
+        }
+
+        let evSt = SipServiceProtocol.CallSessionBlocking(
+            hidEp,
+            PkgSamHidRingBase,
+            InputNetworkProtocol.HidOpAwaitEvents,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let expectedKey = (uint64(InputNetworkProtocol.ModShift) << 16) | 0x53UL
+        if evSt != SipServiceProtocol.RpcOk || (r0 & 0xFFFFFFFFUL) != expectedKey {
+            CloseSamAndHid(samEp, samRingVmo, hidEp, hidRingVmo)
+            let _ = CallPkgRemove(ctx, "basalt.surface-sam", BpkgProtocol.PkgFlagPurgeAppData)
+            return 0xDEAD925CUL
+        }
+
+        let qsSt = SipServiceProtocol.CallSessionBlocking(
+            hidEp,
+            PkgSamHidRingBase,
+            InputNetworkProtocol.HidOpQueryStatus,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let newX = r1 & 0xFFFFFFFFUL
+        let newY = r1 >> 32
+        let newKeys = r2 & 0xFFFFFFFFUL
+        let newMoves = r2 >> 32
+        let newBtns = r3 & 0xFFFFFFFFUL
+        CloseSamAndHid(samEp, samRingVmo, hidEp, hidRingVmo)
+
+        let rmSam = CallPkgRemove(ctx, "basalt.surface-sam", BpkgProtocol.PkgFlagPurgeAppData)
+        if qsSt != SipServiceProtocol.RpcOk ||
+            newKeys != (baseKeys + 1UL) ||
+            newMoves != (baseMoves + 1UL) ||
+            newBtns != (baseBtns + 1UL) ||
+            (newX == baseX && newY == baseY) {
+            return 0xDEAD925DUL
+        }
+        if rmSam != SipServiceProtocol.RpcOk {
+            return 0xDEAD925EUL
+        }
+        var dummyHealthy uint32 = 0U
+        var dummyRestarts uint32 = 0U
+        if FindServiceStatus(ctx, ServiceTagSvcSam, out dummyHealthy, out dummyRestarts) {
+            return 0xDEAD925FUL
+        }
+        return 0UL
+    }
+
+    /// Loads one raw HID Report Descriptor into `SVC.SAM` via `SamOpLoadSimReportDesc`.
+    /// @param ctx Active shell IPC context.
+    /// @param samEp Connected `SVC.SAM` client endpoint handle.
+    /// @param iid Target Surface HID instance identifier.
+    /// @param desc Raw USB HID Report Descriptor bytes.
+    /// @param descLen Byte length of <paramref name="desc"/>.
+    /// @returns True when `SVC.SAM` parsed and stored the descriptor cleanly.
+    private func LoadSamSimReportDesc(ctx ShellContext, samEp uint64, iid uint64, desc[]uint8, descLen int32) bool {
+        var i int32 = 0
+        while i < descLen {
+            SipAbi.WriteU8(PkgKvRingBase + SipServiceProtocol.RingPathOffset + uint64(i), desc[i])
+            i = i + 1
+        }
+        SipAbi.MemoryFence()
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        return SipServiceProtocol.CallSessionBlocking(
+            samEp,
+            PkgKvRingBase,
+            SamOpLoadSimReportDesc,
+            0U,
+            ctx.AllocReqId(),
+            uint64(descLen),
+            iid,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) == SipServiceProtocol.RpcOk
+    }
+
+    /// Sends one simulated SSH v2 RX wire frame to `SVC.SAM` and validates the 10-byte ACK/NAK response framing.
+    /// @param ctx Active shell IPC context.
+    /// @param samEp Connected `SVC.SAM` client endpoint handle.
+    /// @param frame Wire-encoded SSH v2 frame bytes.
+    /// @param frameLen Byte length of <paramref name="frame"/>.
+    /// @param outTxType Receives the captured SSH control frame type (`0x40` ACK or `0x04` NAK).
+    /// @param outTxSeq Receives the captured SSH control frame sequence number.
+    /// @returns True when a valid 10-byte `AA 55 ... FF FF` control frame was returned.
+    private func InjectSamSimFrame(
+        ctx ShellContext,
+        samEp uint64,
+        frame[]uint8,
+        frameLen int32,
+        out outTxType uint8,
+        out outTxSeq uint8
+    ) bool {
+        outTxType = 0U
+        outTxSeq = 0U
+        var i int32 = 0
+        while i < frameLen {
+            SipAbi.WriteU8(PkgKvRingBase + SipServiceProtocol.RingPathOffset + uint64(i), frame[i])
+            i = i + 1
+        }
+        SipAbi.MemoryFence()
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        if SipServiceProtocol.CallSessionBlocking(
+            samEp,
+            PkgKvRingBase,
+            SamOpInjectSimRx,
+            0U,
+            ctx.AllocReqId(),
+            uint64(frameLen),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcOk ||
+            r0 != 10UL {
+            return false
+        }
+        let b0 = SipAbi.ReadU8(PkgKvRingBase + SipServiceProtocol.RingPathOffset + 0UL)
+        let b1 = SipAbi.ReadU8(PkgKvRingBase + SipServiceProtocol.RingPathOffset + 1UL)
+        let b8 = SipAbi.ReadU8(PkgKvRingBase + SipServiceProtocol.RingPathOffset + 8UL)
+        let b9 = SipAbi.ReadU8(PkgKvRingBase + SipServiceProtocol.RingPathOffset + 9UL)
+        if b0 != 0xAAU || b1 != 0x55U || b8 != 0xFFU || b9 != 0xFFU {
+            return false
+        }
+        outTxType = SipAbi.ReadU8(PkgKvRingBase + SipServiceProtocol.RingPathOffset + 2UL)
+        outTxSeq = SipAbi.ReadU8(PkgKvRingBase + SipServiceProtocol.RingPathOffset + 5UL)
+        return true
+    }
+
+    /// Encodes one sequenced SSH v2 `DATA_SEQ` Surface HID input-report event frame (`TC=0x15, TID=0x02, CID=0x00, RQID=0x0015`).
+    /// @param seq SSH sequence number (`0..255`).
+    /// @param iid Surface HID instance identifier.
+    /// @param report Raw HID input report bytes.
+    /// @param reportLen Byte length of <paramref name="report"/>.
+    /// @param dst Output wire frame buffer.
+    /// @returns Exact encoded wire byte length.
+    private func BuildSshHidEventFrame(seq uint8, iid uint8, report[]uint8, reportLen int32, dst[]uint8) int32 {
+        let payLen = 8 + reportLen
+        dst[0] = 0xAAU
+        dst[1] = 0x55U
+        dst[2] = 0x80U
+        dst[3] = uint8(payLen & 0xFF)
+        dst[4] = uint8((payLen >> 8) & 0xFF)
+        dst[5] = seq
+        let hdrCrc = ComputeSshCrc16(dst, 2, 4)
+        dst[6] = uint8(hdrCrc & 0xFFU)
+        dst[7] = uint8((hdrCrc >> 8) & 0xFFU)
+
+        dst[8] = 0x80U
+        dst[9] = 0x15U
+        dst[10] = 0x00U
+        dst[11] = 0x02U
+        dst[12] = iid
+        dst[13] = 0x15U
+        dst[14] = 0x00U
+        dst[15] = 0x00U
+        var i int32 = 0
+        while i < reportLen {
+            dst[16 + i] = report[i]
+            i = i + 1
+        }
+        let payCrc = ComputeSshCrc16(dst, 8, payLen)
+        dst[8 + payLen] = uint8(payCrc & 0xFFU)
+        dst[9 + payLen] = uint8((payCrc >> 8) & 0xFFU)
+        return 10 + payLen
+    }
+
+    /// Computes CRC-16/CCITT-FALSE (`0xFFFF` initial value, `0x1021` polynomial) over a byte slice.
+    /// @param buf Source byte array.
+    /// @param off Starting byte offset.
+    /// @param len Byte length.
+    /// @returns Computed 16-bit CRC value.
+    private func ComputeSshCrc16(buf[]uint8, off int32, len int32) uint16 {
+        var crc uint32 = 0xFFFFU
+        var i int32 = 0
+        while i < len {
+            crc = crc ^ (uint32(buf[off + i]) << 8)
+            var b int32 = 0
+            while b < 8 {
+                if (crc & 0x8000U) != 0U {
+                    crc = ((crc << 1) ^ 0x1021U) & 0xFFFFU
+                } else {
+                    crc = (crc << 1) & 0xFFFFU
+                }
+                b = b + 1
+            }
+            i = i + 1
+        }
+        return uint16(crc)
+    }
+
+    /// Closes both the `SVC.SAM` and `HID.IN` test sessions and unmaps their 4 KB ring VMOs.
+    /// @param samEp `SVC.SAM` client endpoint handle.
+    /// @param samRingVmo `SVC.SAM` client ring VMO handle.
+    /// @param hidEp `HID.IN` client endpoint handle.
+    /// @param hidRingVmo `HID.IN` client ring VMO handle.
+    private func CloseSamAndHid(samEp uint64, samRingVmo uint64, hidEp uint64, hidRingVmo uint64) void {
+        CloseKv(samEp, samRingVmo)
+        let _ = SipAbi.CapRevoke(hidEp, 0UL)
+        let _ = SipAbi.VmoUnmap(0UL, hidRingVmo, PkgSamHidRingBase, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(hidRingVmo, 1UL)
     }
 
     /// Fetches one `.bpkg` bundle over TLS 1.3 HTTPS from `pkg.basalt.os:443` into <paramref name="dlVmo"/>.

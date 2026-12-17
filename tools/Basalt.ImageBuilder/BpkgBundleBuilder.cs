@@ -98,14 +98,23 @@ namespace Basalt.ImageBuilder
         /// <summary>Tier-2 rogue key C ML-DSA-65 32-byte seed for publisher hijack rejection testing.</summary>
         internal static readonly byte[] RogueKeyCMlSeed = DeriveSeed32("Basalt-Pub-Rogue-KeyC-MLDSA65-v1");
 
-        /// <summary>Builds all seven deterministic dual-arch `.bpkg` bundles into <paramref name="bundlesDir"/>.</summary>
+        /// <summary>Builds all eight deterministic dual-arch `.bpkg` bundles into <paramref name="bundlesDir"/>.</summary>
         /// <param name="x64KvExePath">Compiled x86_64 KVSTORE.EXE path.</param>
         /// <param name="arm64KvExePath">Compiled ARM64 KVSTORE.EXE path.</param>
+        /// <param name="x64SurfSamExePath">Compiled x86_64 SURFSAM.EXE path.</param>
+        /// <param name="arm64SurfSamExePath">Compiled ARM64 SURFSAM.EXE path.</param>
         /// <param name="bundlesDir">Destination directory for signed `.bpkg` bundles.</param>
-        internal static void BuildStandardBundles(string x64KvExePath, string arm64KvExePath, string bundlesDir)
+        internal static void BuildStandardBundles(
+            string x64KvExePath,
+            string arm64KvExePath,
+            string x64SurfSamExePath,
+            string arm64SurfSamExePath,
+            string bundlesDir)
         {
             byte[] x64Exe = File.ReadAllBytes(x64KvExePath);
             byte[] arm64Exe = File.ReadAllBytes(arm64KvExePath);
+            byte[] x64SurfSamExe = File.ReadAllBytes(x64SurfSamExePath);
+            byte[] arm64SurfSamExe = File.ReadAllBytes(arm64SurfSamExePath);
             Directory.CreateDirectory(bundlesDir);
 
             string kv1Manifest = "{\"id\":\"acme.kvstore\",\"version\":\"1.0.0\",\"kind\":\"service\",\"service_tag\":\"SVC.KV\",\"auto_start\":true,\"entry_x64\":\"bin/x64/KVSTORE.EXE\",\"entry_arm64\":\"bin/arm64/KVSTORE.EXE\",\"capabilities\":[\"storage.app\"]}";
@@ -113,6 +122,7 @@ namespace Basalt.ImageBuilder
             string kv21Manifest = "{\"id\":\"acme.kvstore\",\"version\":\"2.1.0\",\"kind\":\"service\",\"service_tag\":\"SVC.KV\",\"auto_start\":true,\"entry_x64\":\"bin/x64/KVSTORE.EXE\",\"entry_arm64\":\"bin/arm64/KVSTORE.EXE\",\"capabilities\":[\"storage.app\",\"net.client\"]}";
             string drvManifest = "{\"id\":\"acme.drvbridge\",\"version\":\"1.0.0\",\"kind\":\"service\",\"service_tag\":\"SVC.DRV\",\"auto_start\":true,\"entry_x64\":\"bin/x64/KVSTORE.EXE\",\"entry_arm64\":\"bin/arm64/KVSTORE.EXE\",\"capabilities\":[\"storage.app\",\"pci.comms\",\"pci.network\"]}";
             string qoiManifest = "{\"id\":\"basalt.qoi-inspector\",\"version\":\"1.0.0\",\"kind\":\"app\",\"auto_start\":false,\"entry_x64\":\"bin/x64/KVSTORE.EXE\",\"entry_arm64\":\"bin/arm64/KVSTORE.EXE\",\"capabilities\":[\"storage.app\"],\"media_types\":[\"image/qoi\"]}";
+            string surfSamManifest = "{\"id\":\"basalt.surface-sam\",\"version\":\"1.0.0\",\"kind\":\"service\",\"service_tag\":\"SVC.SAM\",\"auto_start\":true,\"entry_x64\":\"bin/x64/SURFSAM.EXE\",\"entry_arm64\":\"bin/arm64/SURFSAM.EXE\",\"capabilities\":[\"pci.comms\",\"usb.hid\",\"storage.app\"]}";
             byte[] kvAsset = Encoding.ASCII.GetBytes("Basalt-KV-Asset-v1\n");
             byte[] qoiAsset = Encoding.ASCII.GetBytes("Basalt QOI Media Inspector v1\n");
 
@@ -228,6 +238,21 @@ namespace Basalt.ImageBuilder
                 Tier1RootMlSeed,
                 string.Empty);
 
+            byte[] bSurfSam = BuildSignedBundle(
+                [
+                    new BpkgFileEntry("bin/x64/SURFSAM.EXE", x64SurfSamExe, 1),
+                    new BpkgFileEntry("bin/arm64/SURFSAM.EXE", arm64SurfSamExe, 1),
+                    new BpkgFileEntry("manifest.json", Encoding.UTF8.GetBytes(surfSamManifest), 0)
+                ],
+                TierOfficialRelease,
+                1800000100UL,
+                1900000000UL,
+                Tier1RelEdSeed,
+                Tier1RelMlSeed,
+                Tier1RootEdSeed,
+                Tier1RootMlSeed,
+                string.Empty);
+
             File.WriteAllBytes(Path.Combine(bundlesDir, "acme.kvstore-1.0.0.bpkg"), b1);
             File.WriteAllBytes(Path.Combine(bundlesDir, "acme.kvstore-2.0.0.bpkg"), b2);
             File.WriteAllBytes(Path.Combine(bundlesDir, "acme.kvstore-2.1.0-rotated.bpkg"), b21);
@@ -235,7 +260,8 @@ namespace Basalt.ImageBuilder
             File.WriteAllBytes(Path.Combine(bundlesDir, "acme.drvbridge-1.0.0.bpkg"), bDrv);
             File.WriteAllBytes(Path.Combine(bundlesDir, "basalt.qoi-inspector-1.0.0.bpkg"), bQoi);
             File.WriteAllBytes(Path.Combine(bundlesDir, "basalt.qoi-inspector-rollback.bpkg"), bQoiRollback);
-            Console.WriteLine($"[MKIMAGE] Built 7 deterministic hybrid-signed .bpkg bundles in {bundlesDir} (kvstore={b1.Length} bytes)");
+            File.WriteAllBytes(Path.Combine(bundlesDir, "basalt.surface-sam-1.0.0.bpkg"), bSurfSam);
+            Console.WriteLine($"[MKIMAGE] Built 8 deterministic hybrid-signed .bpkg bundles in {bundlesDir} (kvstore={b1.Length} bytes, surfsam={bSurfSam.Length} bytes)");
         }
 
         /// <summary>Builds and signs a single `.bpkg` v1 archive with hybrid Ed25519 + ML-DSA-65 signatures and optional Tier-1 delegation or Tier-2 rotation certificate.</summary>

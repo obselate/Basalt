@@ -2010,6 +2010,11 @@ namespace Basalt.Verify
                     ioHarness.WaitForHttpsResponses(2, 25000);
                     Thread.Sleep(1500);
                     SendQmpCommandLines(qmpSock1, [
+                        "pkg install https://pkg.basalt.os/pkgs/basalt.surface-sam-1.0.0.bpkg"
+                    ]);
+                    ioHarness.WaitForHttpsResponses(3, 25000);
+                    Thread.Sleep(1500);
+                    SendQmpCommandLines(qmpSock1, [
                         "pkg list",
                         "service list",
                         "volume sync",
@@ -2051,9 +2056,10 @@ namespace Basalt.Verify
                 ReadOnlySpan<byte> d1Span = disk1.AsSpan();
                 if (d1Span.IndexOf("PKGGRNT1"u8) < 0 ||
                     d1Span.IndexOf("acme.kvstore"u8) < 0 ||
-                    d1Span.IndexOf("acme.drvbridge"u8) < 0)
+                    d1Span.IndexOf("acme.drvbridge"u8) < 0 ||
+                    d1Span.IndexOf("basalt.surface-sam"u8) < 0)
                 {
-                    throw new InvalidOperationException("Base .bpkg Boot 1 NVMe disk missing persisted PKGGRNT1 grant, acme.kvstore, or acme.drvbridge package");
+                    throw new InvalidOperationException("Base .bpkg Boot 1 NVMe disk missing persisted PKGGRNT1 grant, acme.kvstore, acme.drvbridge, or basalt.surface-sam package");
                 }
             }
 
@@ -2105,7 +2111,9 @@ namespace Basalt.Verify
                         "net status",
                         "service restart SVC.DRV",
                         "net status",
+                        "service restart SVC.SAM",
                         "service restart SVC.KV",
+                        "pkg remove basalt.surface-sam",
                         "pkg remove acme.drvbridge",
                         "pkg remove acme.kvstore purge:data",
                         "volume sync",
@@ -2148,7 +2156,11 @@ namespace Basalt.Verify
             {
                 throw new InvalidOperationException("Base .bpkg Boot 2 NVMe disk missing DRVHOOKS_OK_0780_EXTBRIDGE proof marker from authorized PCI lease + external L2 bridge + pkg-root read");
             }
-            Console.WriteLine("[VERIFY] QEMU Shippable Base OS .bpkg HTTPS install + cold-reboot SVC.KV/SVC.DRV driver hooks + remove ok (images=7, exit=33, delta=0)");
+            if (disk2.AsSpan().IndexOf("SURFSAM_OK_SSHV2_HID"u8) < 0)
+            {
+                throw new InvalidOperationException("Base .bpkg Boot 2 NVMe disk missing SURFSAM_OK_SSHV2_HID proof marker from basalt.surface-sam Tier-1 autostart");
+            }
+            Console.WriteLine("[VERIFY] QEMU Shippable Base OS .bpkg HTTPS install + cold-reboot SVC.KV/SVC.DRV/SVC.SAM driver hooks + remove ok (images=7, exit=33, delta=0)");
         }
 
         /// <summary>Boots artifacts/basalt-base-esp.img with a physical or USB NIC behind Intel VT-d, configures DHCPv4, fetches an HTTPS TLS 1.3 payload into BasaltFS v2, syncs, halts, and verifies on-disk persistence.</summary>
