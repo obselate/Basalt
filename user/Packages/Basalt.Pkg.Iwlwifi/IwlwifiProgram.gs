@@ -1302,6 +1302,12 @@ public shared class IwlwifiProgram {
         AppendStatusI64(ref p, IwlAx211Hardware.LastMapStatus)
         AppendStatusLit(ref p, "\nirq_st=")
         AppendStatusI64(ref p, IwlAx211Hardware.LastIrqStatus)
+        AppendStatusLit(ref p, "\nboot_stg=0x")
+        AppendStatusHex(ref p, uint64(IwlAx211Hardware.LastBootStage), 8)
+        AppendStatusLit(ref p, "\nipc_st=0x")
+        AppendStatusHex(ref p, uint64(IwlAx211Hardware.LastIpcStatus), 8)
+        AppendStatusLit(ref p, "\ncsr_int=0x")
+        AppendStatusHex(ref p, uint64(IwlAx211Hardware.LastCsrInt), 8)
         AppendStatusLit(ref p, "\n")
         _lastPersistedState = Ieee80211Station.State
         WriteDataFile("status.txt", _statusBuf, p)

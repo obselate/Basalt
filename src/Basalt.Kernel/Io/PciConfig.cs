@@ -196,11 +196,8 @@ namespace Basalt.Kernel.Io
             }
             ushort d0Pmcsr = (ushort)((pmcsr & ~0x0103u) | 0x8000u);
             KernelPlatform.WriteMmioU16(ecamFuncPhys + pmCapOff + 4u, d0Pmcsr);
-            for (int spin = 0; spin < 32768; spin++)
-            {
-                _ = KernelPlatform.ReadMmioU16(ecamFuncPhys + pmCapOff + 4u);
-                KernelPlatform.SpinPause();
-            }
+            _ = KernelPlatform.ReadMmioU16(ecamFuncPhys + pmCapOff + 4u);
+            KernelPlatform.DelayMilliseconds(10u);
         }
 
         /// <summary>Assigns naturally aligned non-overlapping physical apertures to Root-Bus endpoint BARs left zeroed by firmware or D3 power-down.</summary>
@@ -337,6 +334,10 @@ namespace Basalt.Kernel.Io
             }
 
             ulong anchor = minNonPref != 0xFFFF_FFFF_FFFF_FFFFUL ? minNonPref : minAny;
+            if (!above4G && anchor == 0xFFFF_FFFF_FFFF_FFFFUL)
+            {
+                anchor = 0xFE00_0000UL;
+            }
             if (anchor == 0xFFFF_FFFF_FFFF_FFFFUL || anchor <= floorLimit || anchor < barSize)
             {
                 return 0UL;
@@ -375,9 +376,10 @@ namespace Basalt.Kernel.Io
             {
                 return false;
             }
+            ulong ramCeiling = PhysicalAllocator.MaxManagedFrames << 12;
             if (above4G)
             {
-                if (cand < 0x1_0000_0000UL || candEnd > MaxRing3BarPhys || cand < PhysicalAllocator.MaxPhysicalAddress)
+                if (cand < 0x1_0000_0000UL || candEnd > MaxRing3BarPhys || cand < ramCeiling)
                 {
                     return false;
                 }
@@ -392,7 +394,7 @@ namespace Basalt.Kernel.Io
                 {
                     return false;
                 }
-                if (PhysicalAllocator.MaxPhysicalAddress <= 0x1_0000_0000UL && cand < PhysicalAllocator.MaxPhysicalAddress)
+                if (ramCeiling <= 0x1_0000_0000UL && cand < ramCeiling)
                 {
                     return false;
                 }

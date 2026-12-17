@@ -1549,6 +1549,7 @@ namespace Basalt.Kernel.Tests
                 AcpiIommu.ParseMcfgTable(mp, (uint)mcfg.Length);
             }
 
+            PhysicalAllocator.MaxPhysicalAddress = 0x0000_0080_0000_0000UL;
             uint found = PciConfig.DiscoverEndpoints(maxBusToScan: 0);
             Assert(found == 2u, $"Expected 2 discovered bus-0 endpoints, got {found}");
             Assert((KernelPlatform.ReadMmioU16(uartEcam + 0x84u) & 3u) == 0u, "D3hot endpoint must transition to D0");

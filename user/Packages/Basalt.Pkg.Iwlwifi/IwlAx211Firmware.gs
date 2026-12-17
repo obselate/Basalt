@@ -22,11 +22,17 @@ public shared class IwlAx211Firmware {
     /// TLV type identifier for runtime (`SEC_RT`) firmware sections split by CPU/paging separators.
     public const TlvSecRt uint32 = 19U
 
+    /// TLV type identifier for bitmask-indexed enabled firmware capabilities (`IWL_UCODE_TLV_ENABLED_CAPABILITIES`).
+    public const TlvEnabledCaps uint32 = 30U
+
     /// TLV type identifier for PHY SKU metadata.
     public const TlvPhySku uint32 = 38U
 
     /// TLV type identifier for the Integrated Microloader (IML) image.
     public const TlvIml uint32 = 52U
+
+    /// TLV type identifier selecting a SKU section inside a `.pnvm` calibration file (`IWL_UCODE_TLV_PNVM_SKU`).
+    public const TlvPnvmSku uint32 = 64U
 
     /// TLV type identifier for PNVM section payloads inside `.pnvm` files.
     public const TlvPnvmData uint32 = 66U
@@ -38,7 +44,7 @@ public shared class IwlAx211Firmware {
     public const PagingSeparator uint32 = 0xAAAABBBBU
 
     /// Maximum tracked sections per firmware image region (LMAC, UMAC, or Paging).
-    public const MaxSectionsPerRegion int32 = 16
+    public const MaxSectionsPerRegion int32 = 64
 
     /// Virtual mapping base for the loaded `.ucode` firmware VMO (4 MB window).
     private const UcodeMapBase uint64 = 0x0000008004000000UL
@@ -55,6 +61,9 @@ public shared class IwlAx211Firmware {
     /// True when a `.pnvm` calibration image was loaded.
     public var PnvmLoaded bool = false
 
+    /// True when the loaded `.ucode` advertises `IWL_UCODE_TLV_CAPA_FRAGMENTED_PNVM_IMG` (capability bit 32).
+    public var FragmentedPnvm bool = false
+
     /// Parsed firmware API version number from `iwl_tlv_ucode_header.ver`.
     public var ApiVersion uint32 = 0U
 
@@ -70,13 +79,13 @@ public shared class IwlAx211Firmware {
     /// Exact byte length of the IML image inside the mapped `.ucode` VMO.
     public var ImlByteLen uint64 = 0UL
 
-    /// Number of parsed LMAC runtime sections (`0..16`).
+    /// Number of parsed LMAC runtime sections (`0..64`).
     public var LmacCount int32 = 0
 
-    /// Number of parsed UMAC runtime sections (`0..16`).
+    /// Number of parsed UMAC runtime sections (`0..64`).
     public var UmacCount int32 = 0
 
-    /// Number of parsed virtual paging sections (`0..16`).
+    /// Number of parsed virtual paging sections (`0..64`).
     public var PagingCount int32 = 0
 
     /// Mapped virtual base address of the loaded `.ucode` VMO, or 0.
@@ -104,34 +113,35 @@ public shared class IwlAx211Firmware {
     private var _pnvmMapBytes uint64 = 0UL
 
     /// Target device load addresses of parsed LMAC sections.
-    private var _lmacTargetAddr[]uint32 = [16]uint32{}
+    private var _lmacTargetAddr[]uint32 = [64]uint32{}
 
     /// Source byte offsets of parsed LMAC sections within <see cref="UcodeBaseAddr"/>.
-    private var _lmacDataOff[]uint64 = [16]uint64{}
+    private var _lmacDataOff[]uint64 = [64]uint64{}
 
     /// Exact byte lengths of parsed LMAC sections.
-    private var _lmacDataLen[]uint64 = [16]uint64{}
+    private var _lmacDataLen[]uint64 = [64]uint64{}
 
     /// Target device load addresses of parsed UMAC sections.
-    private var _umacTargetAddr[]uint32 = [16]uint32{}
+    private var _umacTargetAddr[]uint32 = [64]uint32{}
 
     /// Source byte offsets of parsed UMAC sections within <see cref="UcodeBaseAddr"/>.
-    private var _umacDataOff[]uint64 = [16]uint64{}
+    private var _umacDataOff[]uint64 = [64]uint64{}
 
     /// Exact byte lengths of parsed UMAC sections.
-    private var _umacDataLen[]uint64 = [16]uint64{}
+    private var _umacDataLen[]uint64 = [64]uint64{}
 
     /// Source byte offsets of parsed virtual paging sections within <see cref="UcodeBaseAddr"/>.
-    private var _pagingDataOff[]uint64 = [16]uint64{}
+    private var _pagingDataOff[]uint64 = [64]uint64{}
 
     /// Exact byte lengths of parsed virtual paging sections.
-    private var _pagingDataLen[]uint64 = [16]uint64{}
+    private var _pagingDataLen[]uint64 = [64]uint64{}
 
     /// Resets parsed firmware metadata without unmapping VMOs (call <see cref="Shutdown"/> to release VMOs).
     public func ResetMetadata() void {
         ManifestLoaded = false
         FullUcodeLoaded = false
         PnvmLoaded = false
+        FragmentedPnvm = false
         ApiVersion = 0U
         BuildNumber = 0U
         PhySku = 0U
@@ -318,6 +328,12 @@ public shared class IwlAx211Firmware {
             }
             if tlvType == TlvPhySku && tlvLen >= 4UL {
                 PhySku = SipAbi.ReadU32(baseAddr + valOff)
+            } else if tlvType == TlvEnabledCaps && tlvLen >= 8UL {
+                let capIdx = SipAbi.ReadU32(baseAddr + valOff)
+                let capBits = SipAbi.ReadU32(baseAddr + valOff + 4UL)
+                if capIdx == 1U && (capBits & 1U) != 0U {
+                    FragmentedPnvm = true
+                }
             } else if tlvType == TlvIml && tlvLen >= 16UL {
                 ImlDataOff = valOff
                 ImlByteLen = tlvLen

@@ -534,6 +534,13 @@ namespace Basalt.Kernel.Platform
             return true;
         }
 
+        /// <summary>No-op millisecond delay stub keeping host unit tests deterministic and fast.</summary>
+        /// <param name="milliseconds">Requested delay in milliseconds (unused in host tests).</param>
+        internal static void DelayMilliseconds(uint milliseconds)
+        {
+            _ = milliseconds;
+        }
+
         /// <summary>Throws an exception immediately when a kernel subsystem invokes a fatal panic in host tests.</summary>
         /// <param name="message">The panic diagnostic message.</param>
         internal static void Panic(string message)

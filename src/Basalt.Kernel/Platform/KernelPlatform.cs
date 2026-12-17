@@ -381,6 +381,23 @@ namespace Basalt.Kernel.Platform
             return ArchHal.IommuProgramIrteAndMsix(unitIndex, irteIndex, bdf, cpuVector, msixEntryPhys, enable);
         }
 
+        /// <summary>Busy-waits for approximately <paramref name="milliseconds"/> milliseconds using the calibrated cycle counter.</summary>
+        /// <param name="milliseconds">Elapsed duration to wait in milliseconds.</param>
+        internal static void DelayMilliseconds(uint milliseconds)
+        {
+            if (milliseconds == 0u)
+            {
+                return;
+            }
+            ulong hz = ArchHal.CycleFrequencyHz;
+            ulong ticks = ((hz * milliseconds) + 999UL) / 1000UL;
+            ulong start = ArchHal.ReadCycleCounter();
+            while ((ArchHal.ReadCycleCounter() - start) < ticks)
+            {
+                CpuNative.SpinPause();
+            }
+        }
+
         /// <summary>Issues a hardware platform reset and halts.</summary>
         internal static void HardwareReset()
         {
