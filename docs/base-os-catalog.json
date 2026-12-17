@@ -762,6 +762,35 @@
       ]
     },
     {
+      "id": "kern-quotas-idle-fairness",
+      "title": "Autonomous CPU Idle, Hierarchical Subtree Quotas, and Cycle-Accounted Wakeup Fairness",
+      "area": "Kernel & ABI",
+      "tier": "base",
+      "status": "verified",
+      "owner": "BOOTX64.EFI + BOOTAA64.EFI",
+      "currentState": "Per-core bare-metal HWP/WFI idle power control, inescapable reference-counted TaskQuotaStore subtree budgets audited in KernelAudit, and 4-to-1 sleep-credit wakeup fairness with bounded anti-starvation are active inside Ring 0 across x86_64 and ARM64.",
+      "requirement": "Maintain zero-leak double-entry quota conservation across tasks, threads, VMOs, page tables, handle tables, and quarantined IOMMU SLPTs while preserving anti-gaming wakeup latency under full-core CPU saturation.",
+      "files": [
+        "src/Basalt.Kernel/Platform/HwpPowerPolicy.cs",
+        "src/Basalt.Kernel/Tasks/TaskQuotaStore.cs",
+        "src/Basalt.Kernel/Sched/TicklessPolicy.cs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "src/Basalt.Kernel/Platform/HwpPowerPolicy.cs",
+          "text": "internal static class HwpPowerPolicy"
+        },
+        {
+          "file": "src/Basalt.Kernel/Tasks/TaskQuotaStore.cs",
+          "text": "internal static unsafe class TaskQuotaStore"
+        },
+        {
+          "file": "src/Basalt.Kernel/Sched/TicklessPolicy.cs",
+          "text": "internal static bool AccountWakeupSleep("
+        }
+      ]
+    },
+    {
       "id": "pkg-tier-desktop",
       "title": "Desktop Compositor, Window Shell, and GUI Apps",
       "area": "Package Tier Boundary",

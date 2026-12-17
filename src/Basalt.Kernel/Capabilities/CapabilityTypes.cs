@@ -190,7 +190,10 @@ namespace Basalt.Kernel.Capabilities
         BootstrapChannel = 1 << 2,
 
         /// <summary>Binds the non-zero 64-bit caller launch correlation tag in Arg3 to all FaultRecords emitted by the child task.</summary>
-        FaultTag = 1 << 3
+        FaultTag = 1 << 3,
+
+        /// <summary>Applies inescapable hierarchical subtree physical-frame, handle, and thread quotas encoded in Arg4 and Arg5.</summary>
+        ResourceQuota = 1 << 5
     }
 
     /// <summary>Stores the authoritative kernel-side capability binding inside a task handle table.</summary>

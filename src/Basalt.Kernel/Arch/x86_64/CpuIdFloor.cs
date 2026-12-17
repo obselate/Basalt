@@ -41,6 +41,12 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Indicates whether the processor advertises CLFLUSHOPT in CPUID leaf 0x07 subleaf 0 EBX[23].</summary>
         internal static bool HasClflushOpt;
 
+        /// <summary>Indicates whether CPUID leaf 0x06 EAX[7] advertises bare-metal Hardware P-States (HWP).</summary>
+        internal static bool HasHwp;
+
+        /// <summary>Indicates whether CPUID leaf 0x06 EAX[10] advertises HWP Energy-Performance Preference (EPP).</summary>
+        internal static bool HasHwpEpp;
+
         /// <summary>Indicates whether CPUID leaf 0x01 ECX[31] reports execution inside a hypervisor (for example QEMU/KVM).</summary>
         internal static bool IsHypervisorPresent;
 
@@ -97,6 +103,15 @@ namespace Basalt.Kernel.Arch.X86_64
             HasXsave = maxBasicLeaf >= 0x0Du && (leaf1Ecx & (1u << 26)) != 0;
             HasAvx = HasXsave && (leaf1Ecx & (1u << 28)) != 0;
             IsHypervisorPresent = (leaf1Ecx & (1u << 31)) != 0;
+
+            HasHwp = false;
+            HasHwpEpp = false;
+            if (maxBasicLeaf >= 0x06u)
+            {
+                CpuNative.CpuId(0x00000006, 0, regs);
+                HasHwp = (regs[0] & (1u << 7)) != 0;
+                HasHwpEpp = HasHwp && (regs[0] & (1u << 10)) != 0;
+            }
 
             HasFsgsbase = false;
             HasSmep = false;

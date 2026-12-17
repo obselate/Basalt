@@ -22,8 +22,14 @@ namespace Basalt.Kernel.Sched
         /// <summary>Current count of queued runnable threads on this processor.</summary>
         internal uint Count;
 
+        /// <summary>Count of consecutive front-enqueued wakeups bypassing older tail-queued threads on this core.</summary>
+        internal uint ConsecutiveFrontEnqueues;
+
+        /// <summary>Non-zero while a sleep-credit-boosted woken thread sits at the head of this core's runqueue.</summary>
+        internal uint BoostWakePending;
+
         /// <summary>Cache-line padding ensuring adjacent per-core queues never share a 64-byte line.</summary>
-        internal fixed uint CacheLinePad[11];
+        internal fixed uint CacheLinePad[9];
     }
 
     /// <summary>16-byte per-thread intrusive doubly-linked runqueue node enabling O(1) enqueue, pop, and cross-core removal.</summary>
@@ -39,8 +45,8 @@ namespace Basalt.Kernel.Sched
         /// <summary>Zero when not queued, or (cpuId + 1) identifying the owning per-CPU runqueue.</summary>
         internal uint QueuedCpuPlusOne;
 
-        /// <summary>Explicit alignment padding.</summary>
-        internal uint Pad;
+        /// <summary>Non-zero while this queued node carries a sleep-credit-boosted front wakeup.</summary>
+        internal uint BoostedWake;
     }
 
     /// <summary>Implements dual-target O(1) intrusive per-CPU FIFO runqueues across up to 1,024 CPUs, work stealing, and SCHED-01 tickless deadline math.</summary>
@@ -51,6 +57,15 @@ namespace Basalt.Kernel.Sched
 
         /// <summary>Sentinel TSC deadline value indicating no pending wait or slice timer.</summary>
         internal const ulong NoDeadline = 0xFFFF_FFFF_FFFF_FFFFUL;
+
+        /// <summary>Maximum accumulated sleep credit units permitted per thread.</summary>
+        internal const uint MaxSleepCredit = 4u;
+
+        /// <summary>Initial sleep credit units granted to every newly created thread.</summary>
+        internal const uint InitialSleepCredit = 2u;
+
+        /// <summary>Maximum consecutive front-enqueued wakeups permitted before forcing a tail enqueue to prevent starvation.</summary>
+        internal const uint MaxConsecutiveFrontEnqueues = 8u;
 
         /// <summary>Dynamic per-epoch thread node capacity supported by the intrusive runqueues.</summary>
         internal static int QueueCapacity;
@@ -165,6 +180,8 @@ namespace Basalt.Kernel.Sched
                 q->HeadThreadId = 0u;
                 q->TailThreadId = 0u;
                 q->Count = 0u;
+                q->ConsecutiveFrontEnqueues = 0u;
+                KernelPlatform.AtomicStoreReleaseU32(&q->BoostWakePending, 0u);
                 IrqSpinLock.Release(&q->Lock, tok);
             }
         }
@@ -190,6 +207,7 @@ namespace Basalt.Kernel.Sched
             }
             node->NextThreadId = 0u;
             node->PrevThreadId = q->TailThreadId;
+            node->BoostedWake = 0u;
             if (q->TailThreadId != 0u)
             {
                 GetNodePtr(q->TailThreadId)->NextThreadId = threadId;
@@ -202,6 +220,82 @@ namespace Basalt.Kernel.Sched
             q->Count++;
             IrqSpinLock.Release(&q->Lock, tok);
             return true;
+        }
+
+        /// <summary>Enqueues <paramref name="threadId"/> at the head of <paramref name="cpuId"/>'s runqueue when within the bounded anti-starvation cap, or at the tail otherwise.</summary>
+        /// <param name="cpuId">Destination logical processor index.</param>
+        /// <param name="threadId">One-based runnable thread identifier.</param>
+        /// <param name="setBoostWake">True to flag a pending boosted wakeup for immediate preemption of exhausted threads.</param>
+        /// <returns>True if the thread was enqueued.</returns>
+        internal static bool EnqueueFront(uint cpuId, uint threadId, bool setBoostWake)
+        {
+            EnsureInitialized();
+            if (_queuesPhys == 0UL || cpuId >= (uint)MaxCpus || threadId == 0u || threadId > (uint)QueueCapacity)
+            {
+                return false;
+            }
+            RunQueueNode* node = GetNodePtr(threadId);
+            CoreRunQueue* q = GetQueuePtr(cpuId);
+            SpinLockToken tok = IrqSpinLock.Acquire(&q->Lock, LockRank.Scheduler);
+            if (KernelPlatform.AtomicCompareExchangeU32(&node->QueuedCpuPlusOne, cpuId + 1u, 0u) != 0u)
+            {
+                IrqSpinLock.Release(&q->Lock, tok);
+                return false;
+            }
+            bool placedAtHead = q->Count == 0u || q->ConsecutiveFrontEnqueues < MaxConsecutiveFrontEnqueues;
+            if (placedAtHead)
+            {
+                node->PrevThreadId = 0u;
+                node->NextThreadId = q->HeadThreadId;
+                if (q->HeadThreadId != 0u)
+                {
+                    GetNodePtr(q->HeadThreadId)->PrevThreadId = threadId;
+                }
+                else
+                {
+                    q->TailThreadId = threadId;
+                }
+                q->HeadThreadId = threadId;
+                if (q->Count > 0u)
+                {
+                    q->ConsecutiveFrontEnqueues++;
+                }
+            }
+            else
+            {
+                q->ConsecutiveFrontEnqueues = 0u;
+                node->NextThreadId = 0u;
+                node->PrevThreadId = q->TailThreadId;
+                if (q->TailThreadId != 0u)
+                {
+                    GetNodePtr(q->TailThreadId)->NextThreadId = threadId;
+                }
+                else
+                {
+                    q->HeadThreadId = threadId;
+                }
+                q->TailThreadId = threadId;
+            }
+            node->BoostedWake = (setBoostWake && placedAtHead) ? 1u : 0u;
+            q->Count++;
+            uint headBoost = (q->HeadThreadId != 0u && GetNodePtr(q->HeadThreadId)->BoostedWake != 0u) ? 1u : 0u;
+            KernelPlatform.AtomicStoreReleaseU32(&q->BoostWakePending, headBoost);
+            IrqSpinLock.Release(&q->Lock, tok);
+            return true;
+        }
+
+        /// <summary>Reports lock-free whether <paramref name="cpuId"/> has a sleep-credit-boosted woken thread awaiting immediate dispatch.</summary>
+        /// <param name="cpuId">Zero-based logical processor index.</param>
+        /// <returns>True when a boosted wakeup is queued on <paramref name="cpuId"/>.</returns>
+        internal static bool HasBoostWakePending(uint cpuId)
+        {
+            EnsureInitialized();
+            if (_queuesPhys == 0UL || cpuId >= (uint)MaxCpus)
+            {
+                return false;
+            }
+            CoreRunQueue* q = GetQueuePtr(cpuId);
+            return KernelPlatform.AtomicLoadAcquireU32(&q->BoostWakePending) != 0u;
         }
 
         /// <summary>Pops the head thread from a locked non-empty runqueue in O(1).</summary>
@@ -229,6 +323,13 @@ namespace Basalt.Kernel.Sched
             {
                 q->Count--;
             }
+            if (q->Count == 0u)
+            {
+                q->ConsecutiveFrontEnqueues = 0u;
+            }
+            node->BoostedWake = 0u;
+            uint headBoost = (next != 0u && GetNodePtr(next)->BoostedWake != 0u) ? 1u : 0u;
+            KernelPlatform.AtomicStoreReleaseU32(&q->BoostWakePending, headBoost);
             node->NextThreadId = 0u;
             node->PrevThreadId = 0u;
             KernelPlatform.AtomicStoreReleaseU32(&node->QueuedCpuPlusOne, 0u);
@@ -402,6 +503,13 @@ namespace Basalt.Kernel.Sched
                     {
                         q->Count--;
                     }
+                    if (q->Count == 0u)
+                    {
+                        q->ConsecutiveFrontEnqueues = 0u;
+                    }
+                    node->BoostedWake = 0u;
+                    uint headBoost = (q->HeadThreadId != 0u && GetNodePtr(q->HeadThreadId)->BoostedWake != 0u) ? 1u : 0u;
+                    KernelPlatform.AtomicStoreReleaseU32(&q->BoostWakePending, headBoost);
                     node->PrevThreadId = 0u;
                     node->NextThreadId = 0u;
                     KernelPlatform.AtomicStoreReleaseU32(&node->QueuedCpuPlusOne, 0u);
@@ -441,6 +549,136 @@ namespace Basalt.Kernel.Sched
 
             armDeadlineTsc = chosen;
             return true;
+        }
+
+        /// <summary>Charges one completed Ring-3 CPU execution burst against a thread's sleep credit and partial sleep accumulator.</summary>
+        /// <param name="elapsedCycles">Observed architectural cycle delta executed by the thread.</param>
+        /// <param name="quantumTicks">Contended scheduler slice duration in architectural cycles.</param>
+        /// <param name="sleepCredit">Thread sleep credit counter decremented once per full consumed quantum.</param>
+        /// <param name="consumedSliceCycles">Sub-quantum cycle accumulator carried across short bursts.</param>
+        /// <param name="accumulatedSleepCycles">Partial sleep cycle accumulator drained at the 4-to-1 ratio when burning CPU at zero credit.</param>
+        internal static void AccountCpuBurst(
+            ulong elapsedCycles,
+            ulong quantumTicks,
+            ref uint sleepCredit,
+            ref ulong consumedSliceCycles,
+            ref ulong accumulatedSleepCycles)
+        {
+            if (quantumTicks == 0UL)
+            {
+                return;
+            }
+            ulong maxCarry = quantumTicks * ((ulong)MaxSleepCredit + 1UL);
+            ulong clampedElapsed = elapsedCycles > maxCarry ? maxCarry : elapsedCycles;
+            if (sleepCredit > 0u)
+            {
+                ulong total = consumedSliceCycles + clampedElapsed;
+                if (total < consumedSliceCycles || total > maxCarry)
+                {
+                    total = maxCarry;
+                }
+                while (total >= quantumTicks && sleepCredit > 0u)
+                {
+                    total -= quantumTicks;
+                    sleepCredit--;
+                }
+                if (sleepCredit > 0u)
+                {
+                    consumedSliceCycles = total;
+                    return;
+                }
+                consumedSliceCycles = 0UL;
+                clampedElapsed = total;
+            }
+            else
+            {
+                consumedSliceCycles = 0UL;
+            }
+
+            if (accumulatedSleepCycles > 0UL && clampedElapsed > 0UL)
+            {
+                const ulong MaxU64 = 0xFFFF_FFFF_FFFF_FFFFUL;
+                ulong sleepPenalty = clampedElapsed > (MaxU64 / 4UL) ? MaxU64 : (clampedElapsed * 4UL);
+                accumulatedSleepCycles = accumulatedSleepCycles > sleepPenalty
+                    ? (accumulatedSleepCycles - sleepPenalty)
+                    : 0UL;
+            }
+        }
+
+        /// <summary>Replenishes thread sleep credit on wait completion using a 4-to-1 sleep-to-burn ratio that rejects micro-sleep and colluding ping-pong gaming.</summary>
+        /// <param name="sleptCycles">Observed architectural cycles spent blocked in WaitSetWait.</param>
+        /// <param name="quantumTicks">Contended scheduler slice duration in architectural cycles.</param>
+        /// <param name="externalWake">True for external channel, IRQ, or thread-exit wakeups, false for self-timed timeouts.</param>
+        /// <param name="sleepCredit">Thread sleep credit counter updated up to <see cref="MaxSleepCredit"/>.</param>
+        /// <param name="accumulatedSleepCycles">Accumulated qualifying blocked cycles toward the next credit unit.</param>
+        /// <returns>True when the woken thread retains positive sleep credit and qualifies for front-queue boost.</returns>
+        internal static bool AccountWakeupSleep(
+            ulong sleptCycles,
+            ulong quantumTicks,
+            bool externalWake,
+            ref uint sleepCredit,
+            ref ulong accumulatedSleepCycles)
+        {
+            if (quantumTicks == 0UL)
+            {
+                return sleepCredit > 0u;
+            }
+            ulong minQualifyingSleep = externalWake ? (quantumTicks >> 6) : quantumTicks;
+            if (sleptCycles >= minQualifyingSleep && sleepCredit < MaxSleepCredit)
+            {
+                ulong maxSleepCap = quantumTicks * 16UL;
+                ulong clampedSleep = sleptCycles > maxSleepCap ? maxSleepCap : sleptCycles;
+                ulong total = accumulatedSleepCycles + clampedSleep;
+                if (total < accumulatedSleepCycles || total > maxSleepCap)
+                {
+                    total = maxSleepCap;
+                }
+                ulong refillCost = quantumTicks * 4UL;
+                while (total >= refillCost && sleepCredit < MaxSleepCredit)
+                {
+                    total -= refillCost;
+                    sleepCredit++;
+                }
+                accumulatedSleepCycles = sleepCredit >= MaxSleepCredit ? 0UL : total;
+            }
+            else if (sleepCredit >= MaxSleepCredit)
+            {
+                sleepCredit = MaxSleepCredit;
+                accumulatedSleepCycles = 0UL;
+            }
+            return sleepCredit > 0u;
+        }
+
+        /// <summary>Determines whether a currently running thread has exhausted its sleep credit including its live in-flight Ring-3 burst.</summary>
+        /// <param name="savedSleepCredit">Sleep credit stored before the current dispatch.</param>
+        /// <param name="consumedSliceCycles">Previously accumulated sub-quantum CPU cycles.</param>
+        /// <param name="lastDispatchTsc">Cycle counter captured when the thread entered Ring 3.</param>
+        /// <param name="nowTsc">Current monotonic cycle counter reading.</param>
+        /// <param name="quantumTicks">Contended scheduler slice duration in architectural cycles.</param>
+        /// <returns>True when saved plus live cycles have exhausted all sleep credit.</returns>
+        internal static bool IsEffectiveSleepCreditExhausted(
+            uint savedSleepCredit,
+            ulong consumedSliceCycles,
+            ulong lastDispatchTsc,
+            ulong nowTsc,
+            ulong quantumTicks)
+        {
+            if (savedSleepCredit == 0u)
+            {
+                return true;
+            }
+            if (quantumTicks == 0UL || lastDispatchTsc == 0UL || nowTsc <= lastDispatchTsc)
+            {
+                return false;
+            }
+            ulong threshold = (ulong)savedSleepCredit * quantumTicks;
+            ulong liveDelta = nowTsc - lastDispatchTsc;
+            if (liveDelta >= threshold)
+            {
+                return true;
+            }
+            ulong combined = liveDelta + consumedSliceCycles;
+            return combined < liveDelta || combined >= threshold;
         }
     }
 }

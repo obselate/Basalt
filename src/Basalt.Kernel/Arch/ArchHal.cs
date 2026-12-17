@@ -69,6 +69,9 @@ namespace Basalt.Kernel.Arch
         /// <summary>Enables maskable interrupts, halts until the next interrupt arrives, and clears interrupts on return.</summary>
         internal static void EnableIrqsAndHaltOnce() => ArchHalBackend.EnableIrqsAndHaltOnce();
 
+        /// <summary>Configures architecture-native autonomous hardware idle and frequency scaling on the executing logical processor.</summary>
+        internal static void ConfigureCurrentCoreAutonomousIdle() => ArchHalBackend.ConfigureCurrentCoreAutonomousIdle();
+
         /// <summary>Verifies the baseline 64-bit processor and firmware ACPI floor prior to ExitBootServices.</summary>
         /// <param name="systemTable">UEFI System Table pointer.</param>
         /// <returns>True when mandatory architecture features and firmware tables are present.</returns>

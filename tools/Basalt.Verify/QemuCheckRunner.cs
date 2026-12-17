@@ -46,6 +46,7 @@ namespace Basalt.Verify
                 "pico-isolation" => $"root=KERNCHK profile=pico-isolation seed={seedHex}",
                 "iommu-dma" => $"root=KERNCHK profile=iommu-dma seed={seedHex}",
                 "abi-chaos" => $"root=KERNCHK profile=abi-chaos seed={seedHex}",
+                "quota-fairness" => $"root=KERNCHK profile=quota-fairness seed={seedHex}",
                 "boot" => $"root=SUPERVISOR profile=sysqual seed={seedHex}",
                 _ => throw new InvalidOperationException($"Unsupported run mode {runMode}")
             };
@@ -578,6 +579,37 @@ namespace Basalt.Verify
                 }
                 AssertBaselineMatchedAudit(events, "ipc_supervisor");
                 TelemetryParser.RequirePass(events, "ipc_supervisor", "complete");
+                return;
+            }
+
+            if (runMode == "quota-fairness")
+            {
+                if (cfg.GetUInt64("root_tag") != ImageTagKernChk || cfg.GetUInt64("profile") != 8 || cfg.GetUInt64("source") != 1)
+                {
+                    throw new InvalidOperationException("quota-fairness boot/config telemetry mismatch");
+                }
+                AssertSmpBringUpEvents(events, runMode);
+                TelemetryEvent sub = TelemetryParser.RequirePass(events, "quota_fairness", "subtree_containment");
+                if (sub.GetUInt64("pt_oom") != 1 ||
+                    sub.GetUInt64("mapped_before_oom") == 0 ||
+                    sub.GetUInt64("thread_oom") != 1 ||
+                    sub.GetUInt64("leaked") != 0)
+                {
+                    throw new InvalidOperationException("quota-fairness subtree_containment telemetry mismatch");
+                }
+                TelemetryEvent wake = TelemetryParser.RequirePass(events, "quota_fairness", "wakeup_and_antigaming");
+                ulong quantumCycles = wake.GetUInt64("quantum_cycles");
+                if (wake.GetUInt64("cpus") != 4 ||
+                    quantumCycles == 0 ||
+                    wake.GetUInt64("p50_cycles") >= (quantumCycles / 2UL) ||
+                    wake.GetUInt64("adv_p50_cycles") >= (quantumCycles / 2UL) ||
+                    wake.GetUInt64("leaked") != 0)
+                {
+                    throw new InvalidOperationException("quota-fairness wakeup_and_antigaming telemetry mismatch");
+                }
+                Console.WriteLine($"[VERIFY] QEMU mode=quota-fairness wakeup p50={wake.GetUInt64("p50_cycles")} p99={wake.GetUInt64("p99_cycles")} avg={wake.GetUInt64("avg_cycles")} adv_p50={wake.GetUInt64("adv_p50_cycles")} adv_p99={wake.GetUInt64("adv_p99_cycles")} quantum={quantumCycles}");
+                AssertBaselineMatchedAudit(events, "quota_fairness");
+                TelemetryParser.RequirePass(events, "quota_fairness", "complete");
                 return;
             }
 

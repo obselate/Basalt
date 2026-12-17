@@ -58,7 +58,8 @@ namespace Basalt.Verify
                 "ipc-supervisor",
                 "pico-isolation",
                 "iommu-dma",
-                "abi-chaos"
+                "abi-chaos",
+                "quota-fairness"
             ];
 
             foreach (string mode in checkModes)
@@ -255,6 +256,28 @@ namespace Basalt.Verify
                 TelemetryParser.RequirePass(events, "abi_chaos", "abi_binary_compat_v1");
                 AssertBaselineMatchedAudit(events, "abi_chaos");
                 TelemetryParser.RequirePass(events, "abi_chaos", "complete");
+            }
+            else if (runMode == "quota-fairness")
+            {
+                TelemetryEvent sub = TelemetryParser.RequirePass(events, "quota_fairness", "subtree_containment");
+                if (sub.GetUInt64("pt_oom") != 1 ||
+                    sub.GetUInt64("thread_oom") != 1 ||
+                    sub.GetUInt64("leaked") != 0)
+                {
+                    throw new InvalidOperationException("ARM64 quota_fairness subtree_containment telemetry mismatch");
+                }
+                TelemetryEvent wake = TelemetryParser.RequirePass(events, "quota_fairness", "wakeup_and_antigaming");
+                ulong quantumCycles = wake.GetUInt64("quantum_cycles");
+                if (quantumCycles == 0 ||
+                    wake.GetUInt64("p50_cycles") >= (quantumCycles / 2UL) ||
+                    wake.GetUInt64("adv_p50_cycles") >= (quantumCycles / 2UL) ||
+                    wake.GetUInt64("leaked") != 0)
+                {
+                    throw new InvalidOperationException("ARM64 quota_fairness wakeup_and_antigaming telemetry mismatch");
+                }
+                Console.WriteLine($"[VERIFY] QEMU ARM64 mode=quota-fairness wakeup p50={wake.GetUInt64("p50_cycles")} p99={wake.GetUInt64("p99_cycles")} adv_p50={wake.GetUInt64("adv_p50_cycles")} quantum={quantumCycles}");
+                AssertBaselineMatchedAudit(events, "quota_fairness");
+                TelemetryParser.RequirePass(events, "quota_fairness", "complete");
             }
 
             Console.WriteLine($"[VERIFY] QEMU ARM64 mode={runMode} ok ({events.Count} @EVENT records verified)");

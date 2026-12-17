@@ -84,6 +84,11 @@ namespace Basalt.Kernel.Arch
         /// <summary>Unmasks IRQ, waits for one interrupt via WFI, and re-masks IRQ before returning.</summary>
         internal static void EnableIrqsAndHaltOnce() => CpuNative.EnableIrqsAndHaltOnce();
 
+        /// <summary>Relies on ARMv8.0-A autonomous hardware idle via tickless WFI once the local Generic Timer is disarmed.</summary>
+        internal static void ConfigureCurrentCoreAutonomousIdle()
+        {
+        }
+
         /// <summary>Verifies the baseline ARMv8.0-A 4 KB granule floor and ACPI RSDP.</summary>
         /// <param name="systemTable">UEFI System Table pointer.</param>
         /// <returns>True when mandatory ARM64 features and ACPI RSDP are valid.</returns>

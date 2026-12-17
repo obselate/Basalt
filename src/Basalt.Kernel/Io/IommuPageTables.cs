@@ -3,6 +3,7 @@ using Basalt.Kernel.Arch;
 using Basalt.Kernel.Capabilities;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
+using Basalt.Kernel.Tasks;
 
 namespace Basalt.Kernel.Io
 {
@@ -366,8 +367,9 @@ namespace Basalt.Kernel.Io
         /// <summary>Seeds 1-to-1 RMRR page translations inside a freshly allocated active device SLPT root.</summary>
         /// <param name="dev">Target RMRR device descriptor.</param>
         /// <param name="slptRootPhys">Freshly allocated active SLPT root physical address.</param>
+        /// <param name="quotaGroupId">Optional quota group charged for allocated intermediate SLPT frames.</param>
         /// <returns>True when every applicable RMRR page was mapped.</returns>
-        private static bool SeedActiveSlptRmrrMappings(DeviceDescriptor* dev, ulong slptRootPhys)
+        private static bool SeedActiveSlptRmrrMappings(DeviceDescriptor* dev, ulong slptRootPhys, uint quotaGroupId = 0u)
         {
             for (uint r = 0; r < AcpiIommu.RmrrRegionCount; r++)
             {
@@ -390,7 +392,7 @@ namespace Basalt.Kernel.Io
                 for (ulong p = 0; p < pageCount; p++)
                 {
                     ulong phys = startPage + (p << 12);
-                    if (!MapSlpt4K(slptRootPhys, phys, phys, DmaRights.ReadWrite, slptFrameCount: null, isDeviceMmio: BackendKind == IommuBackendKind.ArmSmmuV3))
+                    if (!MapSlpt4K(slptRootPhys, phys, phys, DmaRights.ReadWrite, slptFrameCount: &dev->SlptFrameCount, isDeviceMmio: BackendKind == IommuBackendKind.ArmSmmuV3, quotaGroupId: quotaGroupId))
                     {
                         return false;
                     }
@@ -429,21 +431,32 @@ namespace Basalt.Kernel.Io
             return curPhys;
         }
 
-        /// <summary>Allocates one zeroed 4 KB SLPT frame and increments <see cref="AllocatedFrameCount"/>.</summary>
-        /// <returns>4 KB physical frame address, or 0 on allocation failure.</returns>
-        private static ulong AllocSlptFrame()
+        /// <summary>Allocates one zeroed 4 KB SLPT frame, charging <paramref name="quotaGroupId"/> and incrementing <see cref="AllocatedFrameCount"/>.</summary>
+        /// <param name="quotaGroupId">Optional quota group identifier charged for the allocated frame.</param>
+        /// <returns>4 KB physical frame address, or 0 on allocation or quota failure.</returns>
+        private static ulong AllocSlptFrame(uint quotaGroupId = 0u)
         {
-            ulong phys = PhysicalAllocator.AllocZeroFrame4K();
-            if (phys != 0)
+            if (quotaGroupId != 0u && !TaskQuotaStore.TryChargeFramesLocked(quotaGroupId, 1UL))
             {
-                AllocatedFrameCount++;
+                return 0UL;
             }
+            ulong phys = PhysicalAllocator.AllocZeroFrame4K();
+            if (phys == 0UL)
+            {
+                if (quotaGroupId != 0u)
+                {
+                    TaskQuotaStore.RefundFramesLocked(quotaGroupId, 1UL);
+                }
+                return 0UL;
+            }
+            AllocatedFrameCount++;
             return phys;
         }
 
-        /// <summary>Frees one 4 KB SLPT frame and decrements <see cref="AllocatedFrameCount"/>.</summary>
+        /// <summary>Frees one 4 KB SLPT frame, refunding <paramref name="quotaGroupId"/> and decrementing <see cref="AllocatedFrameCount"/>.</summary>
         /// <param name="phys">4 KB physical frame address.</param>
-        private static void FreeSlptFrame(ulong phys)
+        /// <param name="quotaGroupId">Optional quota group identifier to refund.</param>
+        private static void FreeSlptFrame(ulong phys, uint quotaGroupId = 0u)
         {
             if (phys != 0)
             {
@@ -451,6 +464,10 @@ namespace Basalt.Kernel.Io
                 if (AllocatedFrameCount > 0)
                 {
                     AllocatedFrameCount--;
+                }
+                if (quotaGroupId != 0u)
+                {
+                    TaskQuotaStore.RefundFramesLocked(quotaGroupId, 1UL);
                 }
             }
         }
@@ -462,8 +479,9 @@ namespace Basalt.Kernel.Io
         /// <param name="rights">Requested DMA read/write permissions.</param>
         /// <param name="slptFrameCount">Optional per-device counter incremented when allocating intermediate SLPT frames.</param>
         /// <param name="isDeviceMmio">True when mapping a device doorbell page such as GITS_TRANSLATER with Device-nGnRnE attributes.</param>
+        /// <param name="quotaGroupId">Optional quota group identifier charged for allocated intermediate SLPT frames.</param>
         /// <returns>True when the leaf entry was written successfully.</returns>
-        internal static bool MapSlpt4K(ulong rootPhys, ulong iova, ulong framePhys, DmaRights rights, uint* slptFrameCount = null, bool isDeviceMmio = false)
+        internal static bool MapSlpt4K(ulong rootPhys, ulong iova, ulong framePhys, DmaRights rights, uint* slptFrameCount = null, bool isDeviceMmio = false, uint quotaGroupId = 0u)
         {
             ulong curTablePhys = rootPhys;
             for (int level = SlptLevels; level > 1; level--)
@@ -474,7 +492,7 @@ namespace Basalt.Kernel.Io
                 ulong entry = table[idx];
                 if (!IsSlptEntryPresent(entry))
                 {
-                    ulong childPhys = AllocSlptFrame();
+                    ulong childPhys = AllocSlptFrame(quotaGroupId);
                     if (childPhys == 0)
                     {
                         return false;
@@ -646,7 +664,8 @@ namespace Basalt.Kernel.Io
         /// <summary>Recursively frees every 4 KB table frame in a device SLPT hierarchy after synchronous IOTLB flush.</summary>
         /// <param name="tablePhys">Physical address of the current SLPT table.</param>
         /// <param name="level">Current table level (3, 4, or 5 at root, 1 at leaf PT).</param>
-        private static void DestroySlptTree(ulong tablePhys, int level)
+        /// <param name="quotaGroupId">Optional quota group identifier refunded for each freed frame.</param>
+        private static void DestroySlptTree(ulong tablePhys, int level, uint quotaGroupId = 0u)
         {
             if (tablePhys == 0)
             {
@@ -660,17 +679,18 @@ namespace Basalt.Kernel.Io
                     ulong entry = table[i];
                     if (IsSlptEntryPresent(entry))
                     {
-                        DestroySlptTree(entry & PageTables.AddrMask, level - 1);
+                        DestroySlptTree(entry & PageTables.AddrMask, level - 1, quotaGroupId);
                     }
                 }
             }
-            FreeSlptFrame(tablePhys);
+            FreeSlptFrame(tablePhys, quotaGroupId);
         }
 
         /// <summary>Recursively quarantines every 4 KB table frame in an SLPT hierarchy whose hardware invalidation timed out.</summary>
         /// <param name="tablePhys">Physical address of the current SLPT table.</param>
         /// <param name="level">Current table level (3, 4, or 5 at root, 1 at leaf PT).</param>
-        private static void QuarantineSlptTree(ulong tablePhys, int level)
+        /// <param name="quotaGroupId">Optional quota group identifier retaining each quarantined frame.</param>
+        private static void QuarantineSlptTree(ulong tablePhys, int level, uint quotaGroupId = 0u)
         {
             if (tablePhys == 0)
             {
@@ -684,11 +704,15 @@ namespace Basalt.Kernel.Io
                     ulong entry = table[i];
                     if (IsSlptEntryPresent(entry))
                     {
-                        QuarantineSlptTree(entry & PageTables.AddrMask, level - 1);
+                        QuarantineSlptTree(entry & PageTables.AddrMask, level - 1, quotaGroupId);
                     }
                 }
             }
             QuarantineFrameInternal(tablePhys, alreadyCountedInAllocated: true);
+            if (quotaGroupId != 0u)
+            {
+                TaskQuotaStore.RecordQuarantinedFramesLocked(quotaGroupId, 1UL);
+            }
         }
 
         /// <summary>Recursively walks an active device SLPT tree, marking every table frame unique in <see cref="Audit.KernelAudit"/>.</summary>

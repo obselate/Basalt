@@ -87,6 +87,10 @@ namespace Basalt.Kernel.Audit
             {
                 return false;
             }
+            if (sizeof(TaskQuotaGroup) != 64 || sizeof(TaskQuotaAuditSlot) != 32)
+            {
+                return false;
+            }
             if (sizeof(DeviceDescriptor) == 0 || sizeof(DmaBindingEntry) == 0 || sizeof(IrqEventEntry) == 0)
             {
                 return false;
@@ -544,6 +548,8 @@ namespace Basalt.Kernel.Audit
                     }
                     report.VmoFrames += walkedVmoMeta;
                 }
+
+                report.HandleIntegrityViolations += TaskQuotaStore.AuditLocked();
             }
 
             ulong accounted = report.FreeBitmapPopcount

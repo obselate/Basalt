@@ -80,6 +80,20 @@ namespace Basalt.Kernel.Arch
         /// <summary>Enables interrupts, halts for one interrupt, and disables interrupts.</summary>
         internal static void EnableIrqsAndHaltOnce() => CpuNative.EnableIrqsAndHaltOnce();
 
+        /// <summary>Enables bare-metal x86_64 Hardware P-States (HWP) on the current logical processor with strict EPP capability gating.</summary>
+        internal static void ConfigureCurrentCoreAutonomousIdle()
+        {
+            if (!HwpPowerPolicy.ShouldConfigureBareMetalHwp(CpuIdFloor.HasHwp, CpuIdFloor.IsHypervisorPresent))
+            {
+                return;
+            }
+            CpuNative.WriteMsr(HwpPowerPolicy.MsrPmEnable, 1UL);
+            ulong capabilities = CpuNative.ReadMsr(HwpPowerPolicy.MsrHwpCapabilities);
+            ulong existingRequest = CpuNative.ReadMsr(HwpPowerPolicy.MsrHwpRequest);
+            ulong updatedRequest = HwpPowerPolicy.ComputeAutonomousHwpRequest(existingRequest, capabilities, CpuIdFloor.HasHwpEpp);
+            CpuNative.WriteMsr(HwpPowerPolicy.MsrHwpRequest, updatedRequest);
+        }
+
         /// <summary>Verifies the baseline x86-64-v1 CPUID floor and ACPI RSDP.</summary>
         /// <param name="systemTable">UEFI System Table pointer.</param>
         /// <returns>True when mandatory x86_64 baseline features and ACPI RSDP are valid.</returns>

@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Basalt.Kernel.Memory;
+using Basalt.Kernel.Tasks;
 
 namespace Basalt.Kernel.Capabilities
 {
@@ -176,6 +177,7 @@ namespace Basalt.Kernel.Capabilities
         /// <param name="isDerivedGrant">Non-zero when the handle was derived via attenuation.</param>
         /// <param name="handle">Receives the packed 64-bit capability handle.</param>
         /// <param name="slotIndex">Receives the allocated zero-based slot index.</param>
+        /// <param name="quotaGroupId">Optional one-based hierarchical quota group charged for lazily allocated directory and leaf frames.</param>
         /// <returns>True when a free slot was found and populated.</returns>
         internal static bool TryInsertSlot(
             TaskHandleTable* table,
@@ -187,7 +189,8 @@ namespace Basalt.Kernel.Capabilities
             uint targetGeneration,
             byte isDerivedGrant,
             out ulong handle,
-            out uint slotIndex)
+            out uint slotIndex,
+            uint quotaGroupId = 0u)
         {
             handle = 0;
             slotIndex = 0;
@@ -243,9 +246,17 @@ namespace Basalt.Kernel.Capabilities
                     {
                         return false;
                     }
+                    if (quotaGroupId != 0u && !TaskQuotaStore.TryChargeFramesLocked(quotaGroupId, 1UL))
+                    {
+                        return false;
+                    }
                     dirPhys = PhysicalAllocator.AllocZeroFrame4K();
                     if (dirPhys == 0UL)
                     {
+                        if (quotaGroupId != 0u)
+                        {
+                            TaskQuotaStore.RefundFramesLocked(quotaGroupId, 1UL);
+                        }
                         return false;
                     }
                     uint dirFloor = table->DirFloorGen[dirIdx] == 0u ? 1u : table->DirFloorGen[dirIdx];
@@ -270,10 +281,22 @@ namespace Basalt.Kernel.Capabilities
                 {
                     if (!allowEmergencyReserve && !PhysicalAllocator.HasUnprivilegedHeadroom(1UL))
                     {
+                        if (table->DirLiveLeaves[dirIdx] == 0)
+                        {
+                            PhysicalAllocator.FreeFrame4K(dirPhys);
+                            table->DirPhys[dirIdx] = 0UL;
+                            if (table->OwnedPageCount > 0u)
+                            {
+                                table->OwnedPageCount--;
+                            }
+                            if (quotaGroupId != 0u)
+                            {
+                                TaskQuotaStore.RefundFramesLocked(quotaGroupId, 1UL);
+                            }
+                        }
                         return false;
                     }
-                    ulong newLeafPhys = PhysicalAllocator.AllocZeroFrame4K();
-                    if (newLeafPhys == 0UL)
+                    if (quotaGroupId != 0u && !TaskQuotaStore.TryChargeFramesLocked(quotaGroupId, 1UL))
                     {
                         if (table->DirLiveLeaves[dirIdx] == 0)
                         {
@@ -282,6 +305,29 @@ namespace Basalt.Kernel.Capabilities
                             if (table->OwnedPageCount > 0u)
                             {
                                 table->OwnedPageCount--;
+                            }
+                            TaskQuotaStore.RefundFramesLocked(quotaGroupId, 1UL);
+                        }
+                        return false;
+                    }
+                    ulong newLeafPhys = PhysicalAllocator.AllocZeroFrame4K();
+                    if (newLeafPhys == 0UL)
+                    {
+                        if (quotaGroupId != 0u)
+                        {
+                            TaskQuotaStore.RefundFramesLocked(quotaGroupId, 1UL);
+                        }
+                        if (table->DirLiveLeaves[dirIdx] == 0)
+                        {
+                            PhysicalAllocator.FreeFrame4K(dirPhys);
+                            table->DirPhys[dirIdx] = 0UL;
+                            if (table->OwnedPageCount > 0u)
+                            {
+                                table->OwnedPageCount--;
+                            }
+                            if (quotaGroupId != 0u)
+                            {
+                                TaskQuotaStore.RefundFramesLocked(quotaGroupId, 1UL);
                             }
                         }
                         return false;
@@ -430,7 +476,8 @@ namespace Basalt.Kernel.Capabilities
         /// <summary>Clears a capability slot, bumps its generation monotonically, and immediately reclaims empty non-zero leaves and L1 directories while preserving ABA floor generations.</summary>
         /// <param name="table">Task handle table header.</param>
         /// <param name="slotIndex">Zero-based slot index to clear.</param>
-        internal static void ClearSlotAndBumpGeneration(TaskHandleTable* table, uint slotIndex)
+        /// <param name="quotaGroupId">Optional one-based hierarchical quota group refunded when empty leaf or directory frames are reclaimed.</param>
+        internal static void ClearSlotAndBumpGeneration(TaskHandleTable* table, uint slotIndex, uint quotaGroupId = 0u)
         {
             if (table == null || slotIndex >= (uint)MaxHandlesPerTask)
             {
@@ -516,6 +563,10 @@ namespace Basalt.Kernel.Capabilities
                     {
                         table->OwnedPageCount--;
                     }
+                    if (quotaGroupId != 0u)
+                    {
+                        TaskQuotaStore.RefundFramesLocked(quotaGroupId, 1UL);
+                    }
                     if (table->DirLiveLeaves[dirIdx] > 0)
                     {
                         table->DirLiveLeaves[dirIdx]--;
@@ -536,6 +587,10 @@ namespace Basalt.Kernel.Capabilities
                             if (table->OwnedPageCount > 0u)
                             {
                                 table->OwnedPageCount--;
+                            }
+                            if (quotaGroupId != 0u)
+                            {
+                                TaskQuotaStore.RefundFramesLocked(quotaGroupId, 1UL);
                             }
                         }
                     }

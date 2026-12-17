@@ -281,6 +281,8 @@ namespace Basalt.Kernel.Io
                     slot->Quarantined = 0;
                     slot->PermanentlyQuarantined = 0;
                     slot->SlptRootPhys = 0;
+                    slot->SlptFrameCount = 0;
+                    slot->SlptQuotaGroupId = 0;
                     slot->RmrrSlptRootPhys = 0;
                     for (int b = 0; b < 6; b++)
                     {
@@ -822,13 +824,14 @@ namespace Basalt.Kernel.Io
                 for (uint f = 0; f < unlinkedSlptCount; f++)
                 {
                     QuarantineFrameInternal(unlinkedSlpt[f], alreadyCountedInAllocated: true);
+                    TaskQuotaStore.RecordQuarantinedFramesLocked(dev->SlptQuotaGroupId, 1UL);
                 }
                 QuarantineDeviceOnUnbindSyncFailureLocked(dev, vmoId);
                 return KernelStatus.HardwareError;
             }
             for (uint f = 0; f < unlinkedSlptCount; f++)
             {
-                FreeSlptFrame(unlinkedSlpt[f]);
+                FreeSlptFrame(unlinkedSlpt[f], dev->SlptQuotaGroupId);
             }
             return KernelStatus.Ok;
         }
@@ -844,9 +847,12 @@ namespace Basalt.Kernel.Io
             SyncDeviceMsixStateLocked(dev, enable: false);
             if (dev->BoundVmoCount == 0 && dev->SlptRootPhys != 0)
             {
-                QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
+                uint slptQg = dev->SlptQuotaGroupId;
+                QuarantineSlptTree(dev->SlptRootPhys, SlptLevels, slptQg);
                 dev->SlptRootPhys = 0;
                 dev->SlptFrameCount = 0;
+                dev->SlptQuotaGroupId = 0;
+                TaskQuotaStore.ReleaseReferenceLocked(slptQg);
             }
             dev->Quarantined = 1u;
             dev->PermanentlyQuarantined = 1u;
@@ -958,21 +964,57 @@ namespace Basalt.Kernel.Io
                 return KernelStatus.OutOfMemory;
             }
 
+            if (dev->SlptRootPhys != 0 && dev->BoundVmoCount == 0 && dev->SlptQuotaGroupId != caller->QuotaGroupId)
+            {
+                ulong warmFrames = 1UL + dev->SlptFrameCount;
+                uint newQg = caller->QuotaGroupId;
+                uint oldQg = dev->SlptQuotaGroupId;
+                if (newQg != 0u)
+                {
+                    if (!TaskQuotaStore.AddReferenceLocked(newQg))
+                    {
+                        return KernelStatus.OutOfMemory;
+                    }
+                    if (!TaskQuotaStore.TryChargeFramesLocked(newQg, warmFrames))
+                    {
+                        TaskQuotaStore.ReleaseReferenceLocked(newQg);
+                        return KernelStatus.OutOfMemory;
+                    }
+                }
+                if (oldQg != 0u)
+                {
+                    TaskQuotaStore.RefundFramesLocked(oldQg, warmFrames);
+                    TaskQuotaStore.ReleaseReferenceLocked(oldQg);
+                }
+                dev->SlptQuotaGroupId = newQg;
+            }
+
             bool createdRoot = false;
             if (dev->SlptRootPhys == 0)
             {
-                ulong rootPhys = AllocSlptFrame();
-                if (rootPhys == 0)
+                uint slptQg = caller->QuotaGroupId;
+                if (!TaskQuotaStore.AddReferenceLocked(slptQg))
                 {
                     return KernelStatus.OutOfMemory;
                 }
-                if (dev->HasRmrr != 0 && !SeedActiveSlptRmrrMappings(dev, rootPhys))
+                ulong rootPhys = AllocSlptFrame(slptQg);
+                if (rootPhys == 0)
                 {
-                    DestroySlptTree(rootPhys, SlptLevels);
+                    TaskQuotaStore.ReleaseReferenceLocked(slptQg);
                     return KernelStatus.OutOfMemory;
                 }
                 dev->SlptRootPhys = rootPhys;
                 dev->SlptFrameCount = 0u;
+                dev->SlptQuotaGroupId = slptQg;
+                if (dev->HasRmrr != 0 && !SeedActiveSlptRmrrMappings(dev, rootPhys, slptQg))
+                {
+                    DestroySlptTree(rootPhys, SlptLevels, slptQg);
+                    dev->SlptRootPhys = 0;
+                    dev->SlptFrameCount = 0u;
+                    dev->SlptQuotaGroupId = 0u;
+                    TaskQuotaStore.ReleaseReferenceLocked(slptQg);
+                    return KernelStatus.OutOfMemory;
+                }
                 createdRoot = true;
             }
 
@@ -980,7 +1022,7 @@ namespace Basalt.Kernel.Io
             {
                 ulong framePhys = VmoStore.GetBackingFramePhys(vmo, p);
                 ulong pageIova = iova + ((ulong)p * PageTables.Page4K);
-                if (!MapSlpt4K(dev->SlptRootPhys, pageIova, framePhys, rights, &dev->SlptFrameCount))
+                if (!MapSlpt4K(dev->SlptRootPhys, pageIova, framePhys, rights, &dev->SlptFrameCount, isDeviceMmio: false, quotaGroupId: dev->SlptQuotaGroupId))
                 {
                     for (uint k = 0; k < p; k++)
                     {
@@ -988,9 +1030,12 @@ namespace Basalt.Kernel.Io
                     }
                     if (createdRoot)
                     {
-                        DestroySlptTree(dev->SlptRootPhys, SlptLevels);
+                        uint slptQg = dev->SlptQuotaGroupId;
+                        DestroySlptTree(dev->SlptRootPhys, SlptLevels, slptQg);
                         dev->SlptRootPhys = 0;
                         dev->SlptFrameCount = 0u;
+                        dev->SlptQuotaGroupId = 0u;
+                        TaskQuotaStore.ReleaseReferenceLocked(slptQg);
                     }
                     return KernelStatus.OutOfMemory;
                 }
@@ -1025,9 +1070,12 @@ namespace Basalt.Kernel.Io
                 dev->BoundVmoCount--;
                 if (createdRoot && dev->SlptRootPhys != 0)
                 {
-                    QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
+                    uint slptQg = dev->SlptQuotaGroupId;
+                    QuarantineSlptTree(dev->SlptRootPhys, SlptLevels, slptQg);
                     dev->SlptRootPhys = 0;
                     dev->SlptFrameCount = 0u;
+                    dev->SlptQuotaGroupId = 0u;
+                    TaskQuotaStore.ReleaseReferenceLocked(slptQg);
                 }
                 dev->Quarantined = 1u;
                 dev->PermanentlyQuarantined = 1u;
@@ -1152,7 +1200,8 @@ namespace Basalt.Kernel.Io
                         writable: true,
                         flushLocalTlb: false,
                         mutationEpoch: &caller->Pml4MutationEpoch,
-                        userTableFrameCount: &caller->UserTableFrameCount))
+                        userTableFrameCount: &caller->UserTableFrameCount,
+                        quotaGroupId: caller->QuotaGroupId))
                     {
                         UnmapBarRangeLocked(caller, dev, barIndex, targetVaddr, curOff);
                         return KernelStatus.OutOfMemory;
@@ -1167,8 +1216,8 @@ namespace Basalt.Kernel.Io
                     continue;
                 }
                 bool mappedPage = useWriteCombining
-                    ? PageTables.MapUserWc4K(caller->Pml4Physical, targetVaddr + curOff, barPhys + curOff, writable: true, flushLocalTlb: false, mutationEpoch: &caller->Pml4MutationEpoch, userTableFrameCount: &caller->UserTableFrameCount)
-                    : PageTables.MapUserMmio4K(caller->Pml4Physical, targetVaddr + curOff, barPhys + curOff, writable: true, flushLocalTlb: false, mutationEpoch: &caller->Pml4MutationEpoch, userTableFrameCount: &caller->UserTableFrameCount);
+                    ? PageTables.MapUserWc4K(caller->Pml4Physical, targetVaddr + curOff, barPhys + curOff, writable: true, flushLocalTlb: false, mutationEpoch: &caller->Pml4MutationEpoch, userTableFrameCount: &caller->UserTableFrameCount, quotaGroupId: caller->QuotaGroupId)
+                    : PageTables.MapUserMmio4K(caller->Pml4Physical, targetVaddr + curOff, barPhys + curOff, writable: true, flushLocalTlb: false, mutationEpoch: &caller->Pml4MutationEpoch, userTableFrameCount: &caller->UserTableFrameCount, quotaGroupId: caller->QuotaGroupId);
                 if (!mappedPage)
                 {
                     UnmapBarRangeLocked(caller, dev, barIndex, targetVaddr, curOff);
@@ -1356,16 +1405,19 @@ namespace Basalt.Kernel.Io
                     synced = KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, 0UL, AgawCode, present: false);
                     if (dev->SlptRootPhys != 0)
                     {
+                        uint slptQg = dev->SlptQuotaGroupId;
                         if (synced)
                         {
-                            DestroySlptTree(dev->SlptRootPhys, SlptLevels);
+                            DestroySlptTree(dev->SlptRootPhys, SlptLevels, slptQg);
                         }
                         else
                         {
-                            QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
+                            QuarantineSlptTree(dev->SlptRootPhys, SlptLevels, slptQg);
                         }
                         dev->SlptRootPhys = 0;
                         dev->SlptFrameCount = 0;
+                        dev->SlptQuotaGroupId = 0;
+                        TaskQuotaStore.ReleaseReferenceLocked(slptQg);
                     }
                 }
                 else
@@ -1534,9 +1586,12 @@ namespace Basalt.Kernel.Io
                 dev->BoundVmoCount = 0;
                 if (dev->SlptRootPhys != 0)
                 {
-                    QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
+                    uint slptQg = dev->SlptQuotaGroupId;
+                    QuarantineSlptTree(dev->SlptRootPhys, SlptLevels, slptQg);
                     dev->SlptRootPhys = 0;
                     dev->SlptFrameCount = 0;
+                    dev->SlptQuotaGroupId = 0;
+                    TaskQuotaStore.ReleaseReferenceLocked(slptQg);
                 }
             }
             return true;
@@ -1587,16 +1642,19 @@ namespace Basalt.Kernel.Io
 
                 if (dev->SlptRootPhys != 0)
                 {
+                    uint slptQg = dev->SlptQuotaGroupId;
                     if (synced)
                     {
-                        DestroySlptTree(dev->SlptRootPhys, SlptLevels);
+                        DestroySlptTree(dev->SlptRootPhys, SlptLevels, slptQg);
                     }
                     else
                     {
-                        QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
+                        QuarantineSlptTree(dev->SlptRootPhys, SlptLevels, slptQg);
                     }
                     dev->SlptRootPhys = 0;
                     dev->SlptFrameCount = 0;
+                    dev->SlptQuotaGroupId = 0;
+                    TaskQuotaStore.ReleaseReferenceLocked(slptQg);
                 }
             }
             return revokedBindings;
@@ -1670,16 +1728,19 @@ namespace Basalt.Kernel.Io
 
             if (dev->SlptRootPhys != 0)
             {
+                uint slptQg = dev->SlptQuotaGroupId;
                 if (domainSynced)
                 {
-                    DestroySlptTree(dev->SlptRootPhys, SlptLevels);
+                    DestroySlptTree(dev->SlptRootPhys, SlptLevels, slptQg);
                 }
                 else
                 {
-                    QuarantineSlptTree(dev->SlptRootPhys, SlptLevels);
+                    QuarantineSlptTree(dev->SlptRootPhys, SlptLevels, slptQg);
                 }
                 dev->SlptRootPhys = 0;
                 dev->SlptFrameCount = 0;
+                dev->SlptQuotaGroupId = 0;
+                TaskQuotaStore.ReleaseReferenceLocked(slptQg);
             }
 
             bool unmappedAnyBar = false;

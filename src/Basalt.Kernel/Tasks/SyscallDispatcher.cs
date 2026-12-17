@@ -511,7 +511,9 @@ namespace Basalt.Kernel.Tasks
                         frame->Arg2,
                         frame->Arg3,
                         out frame->OutValue0,
-                        out frame->OutValue1);
+                        out frame->OutValue1,
+                        frame->Arg4,
+                        frame->Arg5);
                     break;
 
                 case 11:

@@ -66,8 +66,8 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Current execution state of the thread.</summary>
         internal ThreadState State;
 
-        /// <summary>Reserved alignment padding.</summary>
-        internal uint Reserved0;
+        /// <summary>One-based <see cref="TaskQuotaGroup"/> identifier charged for this thread slot and its XSAVE frame, or 0 if unconstrained.</summary>
+        internal uint ChargedQuotaGroupId;
 
         /// <summary>Monotonically incremented generation counter preventing stale Thread handle aliasing across slot reuse.</summary>
         internal uint ObjectGeneration;
@@ -78,8 +78,14 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Count of open <see cref="ObjectKind.Thread"/> capability handles currently referencing this thread.</summary>
         internal uint HandleRefCount;
 
-        /// <summary>Explicit 8-byte alignment padding.</summary>
-        internal uint Pad;
+        /// <summary>Current cycle-accounted scheduler sleep credit (0 to <see cref="TicklessPolicy.MaxSleepCredit"/>).</summary>
+        internal ushort SleepCredit;
+
+        /// <summary>Non-zero when this thread just woke with positive sleep credit and should enqueue at head.</summary>
+        internal byte WakeBoostPending;
+
+        /// <summary>Explicit alignment padding.</summary>
+        internal byte SchedPad;
 
         /// <summary>Physical address of this thread's 4 KB 64-byte-aligned XSAVE/XSAVEOPT state buffer.</summary>
         internal ulong XsaveAreaPhys;
@@ -116,6 +122,18 @@ namespace Basalt.Kernel.Tasks
 
         /// <summary>Full 22-qword saved architectural TrapFrame restored by <c>AsmDispatchThread</c>.</summary>
         internal TrapFrame Context;
+
+        /// <summary>Cycle counter snapshot captured when this thread most recently entered Ring 3, or 0 when not executing.</summary>
+        internal ulong LastDispatchTsc;
+
+        /// <summary>Cycle counter snapshot captured when this thread entered Blocked state in WaitSetWait.</summary>
+        internal ulong LastBlockTsc;
+
+        /// <summary>Sub-quantum Ring-3 CPU cycles accumulated toward the next sleep credit decrement.</summary>
+        internal ulong ConsumedSliceCycles;
+
+        /// <summary>Qualifying blocked WaitSetWait cycles accumulated toward the next sleep credit refill.</summary>
+        internal ulong AccumulatedSleepCycles;
     }
 
     /// <summary>Manages preemptive Ring-3 threads with IF=1, XSAVE/FXSAVE preservation, guard-paged internal stacks, and thread reaping.</summary>
@@ -341,9 +359,29 @@ namespace Basalt.Kernel.Tasks
                 return null;
             }
 
+            uint quotaGroupId = task->QuotaGroupId;
+            if (!TaskQuotaStore.TryChargeThreadsLocked(quotaGroupId, 1u))
+            {
+                return null;
+            }
+            if (!TaskQuotaStore.TryChargeFramesLocked(quotaGroupId, 1UL))
+            {
+                TaskQuotaStore.RefundThreadsLocked(quotaGroupId, 1u);
+                return null;
+            }
+            if (!TaskQuotaStore.AddReferenceLocked(quotaGroupId))
+            {
+                TaskQuotaStore.RefundFramesLocked(quotaGroupId, 1UL);
+                TaskQuotaStore.RefundThreadsLocked(quotaGroupId, 1u);
+                return null;
+            }
+
             ulong xsavePhys = PhysicalAllocator.AllocZeroFrame4K();
             if (xsavePhys == 0)
             {
+                TaskQuotaStore.RefundFramesLocked(quotaGroupId, 1UL);
+                TaskQuotaStore.RefundThreadsLocked(quotaGroupId, 1u);
+                TaskQuotaStore.ReleaseReferenceLocked(quotaGroupId);
                 return null;
             }
 
@@ -362,6 +400,9 @@ namespace Basalt.Kernel.Tasks
                 if (vmoStatus != KernelStatus.Ok)
                 {
                     PhysicalAllocator.FreeFrame4K(xsavePhys);
+                    TaskQuotaStore.RefundFramesLocked(quotaGroupId, 1UL);
+                    TaskQuotaStore.RefundThreadsLocked(quotaGroupId, 1u);
+                    TaskQuotaStore.ReleaseReferenceLocked(quotaGroupId);
                     return null;
                 }
 
@@ -382,6 +423,9 @@ namespace Basalt.Kernel.Tasks
                 {
                     VmoStore.DestroyVmoByIdLocked(stackVmoId);
                     PhysicalAllocator.FreeFrame4K(xsavePhys);
+                    TaskQuotaStore.RefundFramesLocked(quotaGroupId, 1UL);
+                    TaskQuotaStore.RefundThreadsLocked(quotaGroupId, 1u);
+                    TaskQuotaStore.ReleaseReferenceLocked(quotaGroupId);
                     return null;
                 }
                 initialRsp = ArchHal.ComputeInitialUserStackPointer(stackTop);
@@ -397,9 +441,12 @@ namespace Basalt.Kernel.Tasks
             thread->ThreadId = (uint)(slot + 1);
             thread->OwnerTaskId = task->TaskId;
             thread->State = ThreadState.Ready;
+            thread->ChargedQuotaGroupId = quotaGroupId;
             thread->ObjectGeneration = nextGen;
             thread->StackVmoId = stackVmoId;
             thread->HandleRefCount = 0;
+            thread->SleepCredit = (ushort)TicklessPolicy.InitialSleepCredit;
+            thread->WakeBoostPending = 0;
             thread->XsaveAreaPhys = xsavePhys;
             thread->StackGuardBottomVirt = guardBottom;
             thread->StackBaseVirt = stackBase;
@@ -416,6 +463,7 @@ namespace Basalt.Kernel.Tasks
         /// <param name="thread">Exited thread control block to return to the free pool.</param>
         private static void ReapThreadSlotLocked(ThreadControlBlock* thread)
         {
+            uint quotaGroupId = thread->ChargedQuotaGroupId;
             TaskControlBlock* owner = TaskManager.GetTaskById(thread->OwnerTaskId);
             if (owner != null && owner->ThreadCount > 0)
             {
@@ -429,6 +477,11 @@ namespace Basalt.Kernel.Tasks
             *thread = default;
             thread->ObjectGeneration = bumpedGen;
             thread->StackVmoId = NoStackVmo;
+            if (quotaGroupId != 0u)
+            {
+                TaskQuotaStore.RefundThreadsLocked(quotaGroupId, 1u);
+                TaskQuotaStore.ReleaseReferenceLocked(quotaGroupId);
+            }
         }
 
         /// <summary>Marks <paramref name="thread"/> Exited, frees XSAVE and stack VMO frames, wakes thread waiters, and reaps immediately when unreferenced.</summary>
@@ -456,6 +509,7 @@ namespace Basalt.Kernel.Tasks
                     {
                         PhysicalAllocator.FreeFrame4K(thread->XsaveAreaPhys);
                         thread->XsaveAreaPhys = 0;
+                        TaskQuotaStore.RefundFramesLocked(thread->ChargedQuotaGroupId, 1UL);
                     }
                     if (thread->StackVmoId != NoStackVmo)
                     {
@@ -509,11 +563,13 @@ namespace Basalt.Kernel.Tasks
                 ThreadControlBlock* th = GetThreadSlot(i);
                 if (th->State != ThreadState.Free && th->OwnerTaskId == taskId)
                 {
+                    uint quotaGroupId = th->ChargedQuotaGroupId;
                     ChannelStore.CancelThreadWaitLocked(th->ThreadId);
                     if (th->XsaveAreaPhys != 0)
                     {
                         PhysicalAllocator.FreeFrame4K(th->XsaveAreaPhys);
                         th->XsaveAreaPhys = 0;
+                        TaskQuotaStore.RefundFramesLocked(quotaGroupId, 1UL);
                     }
                     uint bumpedGen = th->ObjectGeneration + 1u;
                     if (bumpedGen == 0u)
@@ -523,6 +579,11 @@ namespace Basalt.Kernel.Tasks
                     *th = default;
                     th->ObjectGeneration = bumpedGen;
                     th->StackVmoId = NoStackVmo;
+                    if (quotaGroupId != 0u)
+                    {
+                        TaskQuotaStore.RefundThreadsLocked(quotaGroupId, 1u);
+                        TaskQuotaStore.ReleaseReferenceLocked(quotaGroupId);
+                    }
                 }
             }
         }
@@ -657,6 +718,7 @@ namespace Basalt.Kernel.Tasks
                     {
                         PhysicalAllocator.FreeFrame4K(spawned->XsaveAreaPhys);
                         spawned->XsaveAreaPhys = 0;
+                        TaskQuotaStore.RefundFramesLocked(spawned->ChargedQuotaGroupId, 1UL);
                     }
                     if (spawned->StackVmoId != NoStackVmo)
                     {
@@ -749,7 +811,21 @@ namespace Basalt.Kernel.Tasks
             cpu->ActiveCr3 = taskCr3;
 
             RestoreThreadExtendedState(thread);
+            thread->WakeBoostPending = 0;
+            ulong dispatchStartTsc = ArchHal.ReadCycleCounter();
+            thread->LastDispatchTsc = dispatchStartTsc;
             int outcome = CpuNative.DispatchThread(&thread->Context, taskCr3);
+            ulong dispatchEndTsc = ArchHal.ReadCycleCounter();
+            thread->LastDispatchTsc = 0UL;
+
+            ulong elapsedCycles = dispatchEndTsc >= dispatchStartTsc ? (dispatchEndTsc - dispatchStartTsc) : 0UL;
+            uint credit = thread->SleepCredit;
+            ulong consumed = thread->ConsumedSliceCycles;
+            ulong accumSleep = thread->AccumulatedSleepCycles;
+            TicklessPolicy.AccountCpuBurst(elapsedCycles, Scheduler.QuantumTscTicks, ref credit, ref consumed, ref accumSleep);
+            thread->SleepCredit = (ushort)credit;
+            thread->ConsumedSliceCycles = consumed;
+            thread->AccumulatedSleepCycles = accumSleep;
 
             cpu->CurrentThread = 0;
             cpu->CurrentTask = 0;

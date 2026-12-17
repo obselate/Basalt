@@ -1,5 +1,6 @@
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
+using Basalt.Kernel.Tasks;
 
 namespace Basalt.Kernel.Arch
 {
@@ -200,8 +201,9 @@ namespace Basalt.Kernel.Arch
         /// <param name="extraFlags">Additional permission flags such as <see cref="PteUser"/>.</param>
         /// <param name="isKernelTable">True when allocating for the root kernel table hierarchy.</param>
         /// <param name="userTableFrameCount">Optional per-task counter incremented when a new user page-table frame is allocated.</param>
+        /// <param name="quotaGroupId">Optional one-based hierarchical quota group charged when allocating a user page-table frame.</param>
         /// <returns>The physical address of the child table, or 0 on allocation failure.</returns>
-        private static ulong GetOrCreateTablePhys(ulong parentPhys, int index, ulong extraFlags, bool isKernelTable, uint* userTableFrameCount = null)
+        private static ulong GetOrCreateTablePhys(ulong parentPhys, int index, ulong extraFlags, bool isKernelTable, uint* userTableFrameCount = null, uint quotaGroupId = 0u)
         {
             ulong* parent = TableVirt(parentPhys);
             ulong entry = parent[index];
@@ -213,9 +215,17 @@ namespace Basalt.Kernel.Arch
                 }
                 return entry & AddrMask;
             }
+            if (!isKernelTable && quotaGroupId != 0u && !TaskQuotaStore.TryChargeFramesLocked(quotaGroupId, 1UL))
+            {
+                return 0;
+            }
             ulong childPhys = AllocZeroTablePhys(isKernelTable);
             if (childPhys == 0)
             {
+                if (!isKernelTable && quotaGroupId != 0u)
+                {
+                    TaskQuotaStore.RefundFramesLocked(quotaGroupId, 1UL);
+                }
                 return 0;
             }
             if (!isKernelTable && userTableFrameCount != null)
@@ -627,6 +637,7 @@ namespace Basalt.Kernel.Arch
         /// <param name="flushLocalTlb">True to invalidate the local CPU TLB entry when replacing an existing present mapping.</param>
         /// <param name="mutationEpoch">Optional per-task epoch pointer bumped when an existing present PTE changes.</param>
         /// <param name="userTableFrameCount">Optional per-task counter tracking allocated intermediate user page-table frames.</param>
+        /// <param name="quotaGroupId">Optional one-based hierarchical quota group charged when allocating intermediate user page-table frames.</param>
         /// <returns>True if the page was mapped successfully.</returns>
         internal static bool MapUser4K(
             ulong taskPml4Phys,
@@ -636,7 +647,8 @@ namespace Basalt.Kernel.Arch
             bool executable,
             bool flushLocalTlb = true,
             ulong* mutationEpoch = null,
-            uint* userTableFrameCount = null)
+            uint* userTableFrameCount = null,
+            uint quotaGroupId = 0u)
         {
             if (writable && executable)
             {
@@ -656,17 +668,17 @@ namespace Basalt.Kernel.Arch
             int pdIdx = (int)((userVirt >> 21) & 0x1FFUL);
             int ptIdx = (int)((userVirt >> 12) & 0x1FFUL);
 
-            ulong pdptPhys = GetOrCreateTablePhys(taskPml4Phys, pml4Idx, PteUser, isKernelTable: false, userTableFrameCount);
+            ulong pdptPhys = GetOrCreateTablePhys(taskPml4Phys, pml4Idx, PteUser, isKernelTable: false, userTableFrameCount, quotaGroupId);
             if (pdptPhys == 0)
             {
                 return false;
             }
-            ulong pdPhys = GetOrCreateTablePhys(pdptPhys, pdptIdx, PteUser, isKernelTable: false, userTableFrameCount);
+            ulong pdPhys = GetOrCreateTablePhys(pdptPhys, pdptIdx, PteUser, isKernelTable: false, userTableFrameCount, quotaGroupId);
             if (pdPhys == 0)
             {
                 return false;
             }
-            ulong ptPhys = GetOrCreateTablePhys(pdPhys, pdIdx, PteUser, isKernelTable: false, userTableFrameCount);
+            ulong ptPhys = GetOrCreateTablePhys(pdPhys, pdIdx, PteUser, isKernelTable: false, userTableFrameCount, quotaGroupId);
             if (ptPhys == 0)
             {
                 return false;
@@ -708,6 +720,7 @@ namespace Basalt.Kernel.Arch
         /// <param name="flushLocalTlb">True to invalidate the local CPU TLB entry when replacing an existing present mapping.</param>
         /// <param name="mutationEpoch">Optional per-task epoch pointer bumped when an existing present PTE changes.</param>
         /// <param name="userTableFrameCount">Optional per-task counter tracking allocated intermediate user page-table frames.</param>
+        /// <param name="quotaGroupId">Optional one-based hierarchical quota group charged when allocating intermediate user page-table frames.</param>
         /// <returns>True if the uncacheable user MMIO page was mapped successfully.</returns>
         internal static bool MapUserMmio4K(
             ulong taskPml4Phys,
@@ -716,7 +729,8 @@ namespace Basalt.Kernel.Arch
             bool writable = true,
             bool flushLocalTlb = true,
             ulong* mutationEpoch = null,
-            uint* userTableFrameCount = null)
+            uint* userTableFrameCount = null,
+            uint quotaGroupId = 0u)
         {
             if ((userVirt & (Page4K - 1)) != 0 || (mmioPhys & (Page4K - 1)) != 0)
             {
@@ -732,17 +746,17 @@ namespace Basalt.Kernel.Arch
             int pdIdx = (int)((userVirt >> 21) & 0x1FFUL);
             int ptIdx = (int)((userVirt >> 12) & 0x1FFUL);
 
-            ulong pdptPhys = GetOrCreateTablePhys(taskPml4Phys, pml4Idx, PteUser, isKernelTable: false, userTableFrameCount);
+            ulong pdptPhys = GetOrCreateTablePhys(taskPml4Phys, pml4Idx, PteUser, isKernelTable: false, userTableFrameCount, quotaGroupId);
             if (pdptPhys == 0)
             {
                 return false;
             }
-            ulong pdPhys = GetOrCreateTablePhys(pdptPhys, pdptIdx, PteUser, isKernelTable: false, userTableFrameCount);
+            ulong pdPhys = GetOrCreateTablePhys(pdptPhys, pdptIdx, PteUser, isKernelTable: false, userTableFrameCount, quotaGroupId);
             if (pdPhys == 0)
             {
                 return false;
             }
-            ulong ptPhys = GetOrCreateTablePhys(pdPhys, pdIdx, PteUser, isKernelTable: false, userTableFrameCount);
+            ulong ptPhys = GetOrCreateTablePhys(pdPhys, pdIdx, PteUser, isKernelTable: false, userTableFrameCount, quotaGroupId);
             if (ptPhys == 0)
             {
                 return false;
@@ -775,6 +789,7 @@ namespace Basalt.Kernel.Arch
         /// <param name="flushLocalTlb">True to invalidate the local CPU TLB entry when replacing an existing present mapping.</param>
         /// <param name="mutationEpoch">Optional per-task epoch pointer bumped when an existing present PTE changes.</param>
         /// <param name="userTableFrameCount">Optional per-task counter tracking allocated intermediate user page-table frames.</param>
+        /// <param name="quotaGroupId">Optional one-based hierarchical quota group charged when allocating intermediate user page-table frames.</param>
         /// <returns>True if the write-combining user page was mapped successfully.</returns>
         internal static bool MapUserWc4K(
             ulong taskPml4Phys,
@@ -783,7 +798,8 @@ namespace Basalt.Kernel.Arch
             bool writable,
             bool flushLocalTlb = true,
             ulong* mutationEpoch = null,
-            uint* userTableFrameCount = null)
+            uint* userTableFrameCount = null,
+            uint quotaGroupId = 0u)
         {
             if ((userVirt & (Page4K - 1)) != 0 || (mmioPhys & (Page4K - 1)) != 0)
             {
@@ -799,17 +815,17 @@ namespace Basalt.Kernel.Arch
             int pdIdx = (int)((userVirt >> 21) & 0x1FFUL);
             int ptIdx = (int)((userVirt >> 12) & 0x1FFUL);
 
-            ulong pdptPhys = GetOrCreateTablePhys(taskPml4Phys, pml4Idx, PteUser, isKernelTable: false, userTableFrameCount);
+            ulong pdptPhys = GetOrCreateTablePhys(taskPml4Phys, pml4Idx, PteUser, isKernelTable: false, userTableFrameCount, quotaGroupId);
             if (pdptPhys == 0)
             {
                 return false;
             }
-            ulong pdPhys = GetOrCreateTablePhys(pdptPhys, pdptIdx, PteUser, isKernelTable: false, userTableFrameCount);
+            ulong pdPhys = GetOrCreateTablePhys(pdptPhys, pdptIdx, PteUser, isKernelTable: false, userTableFrameCount, quotaGroupId);
             if (pdPhys == 0)
             {
                 return false;
             }
-            ulong ptPhys = GetOrCreateTablePhys(pdPhys, pdIdx, PteUser, isKernelTable: false, userTableFrameCount);
+            ulong ptPhys = GetOrCreateTablePhys(pdPhys, pdIdx, PteUser, isKernelTable: false, userTableFrameCount, quotaGroupId);
             if (ptPhys == 0)
             {
                 return false;
@@ -842,6 +858,7 @@ namespace Basalt.Kernel.Arch
         /// <param name="flushLocalTlb">True to invalidate the local CPU TLB entry when replacing an existing present mapping.</param>
         /// <param name="mutationEpoch">Optional per-task epoch pointer bumped when an existing present PDE changes.</param>
         /// <param name="userTableFrameCount">Optional per-task counter tracking allocated intermediate user page-table frames.</param>
+        /// <param name="quotaGroupId">Optional one-based hierarchical quota group charged when allocating intermediate user page-table frames.</param>
         /// <returns>True if the 2 MB write-combining huge page was mapped successfully.</returns>
         internal static bool MapUserWc2M(
             ulong taskPml4Phys,
@@ -850,7 +867,8 @@ namespace Basalt.Kernel.Arch
             bool writable,
             bool flushLocalTlb = true,
             ulong* mutationEpoch = null,
-            uint* userTableFrameCount = null)
+            uint* userTableFrameCount = null,
+            uint quotaGroupId = 0u)
         {
             if ((userVirt & (Page2M - 1UL)) != 0UL || (mmioPhys & (Page2M - 1UL)) != 0UL)
             {
@@ -865,12 +883,12 @@ namespace Basalt.Kernel.Arch
             int pdptIdx = (int)((userVirt >> 30) & 0x1FFUL);
             int pdIdx = (int)((userVirt >> 21) & 0x1FFUL);
 
-            ulong pdptPhys = GetOrCreateTablePhys(taskPml4Phys, pml4Idx, PteUser, isKernelTable: false, userTableFrameCount);
+            ulong pdptPhys = GetOrCreateTablePhys(taskPml4Phys, pml4Idx, PteUser, isKernelTable: false, userTableFrameCount, quotaGroupId);
             if (pdptPhys == 0)
             {
                 return false;
             }
-            ulong pdPhys = GetOrCreateTablePhys(pdptPhys, pdptIdx, PteUser, isKernelTable: false, userTableFrameCount);
+            ulong pdPhys = GetOrCreateTablePhys(pdptPhys, pdptIdx, PteUser, isKernelTable: false, userTableFrameCount, quotaGroupId);
             if (pdPhys == 0)
             {
                 return false;

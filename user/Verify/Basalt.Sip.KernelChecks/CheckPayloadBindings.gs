@@ -108,4 +108,9 @@ public shared class CheckPayloadBindings {
     /// @returns Architectural COFF machine constant.
     @DllImport("sip_abi", EntryPoint = "ChkGetTargetArchId")
     public func GetTargetArchId() uint64;
+
+    /// Returns the Ring-3 virtual address of ChkQuotaWorkerStub for spawning G# worker threads inside KERNCHK.EXE.
+    /// @returns User-executable instruction pointer of the quota and fairness worker trampoline.
+    @DllImport("sip_abi", EntryPoint = "ChkGetQuotaWorkerStubAddr")
+    public func GetQuotaWorkerStubAddr() uint64;
 }

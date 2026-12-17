@@ -122,6 +122,9 @@ namespace Basalt.Kernel.Io
         /// <summary>Count of non-root SLPT intermediate and leaf table frames currently allocated for this device.</summary>
         internal uint SlptFrameCount;
 
+        /// <summary>One-based <see cref="Tasks.TaskQuotaGroup"/> identifier charged for this device's active SLPT frames, or 0 if unconstrained.</summary>
+        internal uint SlptQuotaGroupId;
+
         /// <summary>4 KB-aligned physical address of the device SLPT root table, or 0 when zero VMOs are bound.</summary>
         internal ulong SlptRootPhys;
 

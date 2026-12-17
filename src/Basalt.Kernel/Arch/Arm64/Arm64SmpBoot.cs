@@ -210,6 +210,7 @@ namespace Basalt.Kernel.Arch.Arm64
             CpuNative.LoadVbarEl1();
             CpuLocal.ActivateAp(cpuId);
             GicV3.InitializeCurrentCpuRedistributor();
+            ArchHal.ConfigureCurrentCoreAutonomousIdle();
 
             CpuLocalData* self = CpuLocal.Current();
             ulong pc = CpuNative.GetCurrentRip();

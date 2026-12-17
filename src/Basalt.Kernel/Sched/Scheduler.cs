@@ -40,6 +40,7 @@ namespace Basalt.Kernel.Sched
             {
                 QuantumTscTicks = 10_000UL;
             }
+            ArchHal.ConfigureCurrentCoreAutonomousIdle();
         }
 
         /// <summary>Records one timer interrupt on the executing processor.</summary>
@@ -63,7 +64,32 @@ namespace Basalt.Kernel.Sched
             }
         }
 
-        /// <summary>Evaluates a reschedule IPI arriving while Ring 3 executes, preempting on root command or task stop/freeze, or arming a contended quantum slice.</summary>
+        /// <summary>Reports whether <paramref name="cpuId"/> is currently executing a Ring-3 thread whose effective sleep credit is exhausted.</summary>
+        /// <param name="cpuId">Zero-based logical processor index.</param>
+        /// <param name="nowTsc">Current monotonic cycle counter reading.</param>
+        /// <returns>True when the executing thread has zero effective sleep credit.</returns>
+        private static bool IsCoreRunningExhaustedThread(uint cpuId, ulong nowTsc)
+        {
+            CpuLocalData* slot = CpuLocal.GetCpuSlot(cpuId);
+            if (slot == null)
+            {
+                return false;
+            }
+            ulong curPtr = KernelPlatform.AtomicLoadAcquireU64(&slot->CurrentThread);
+            if (curPtr == 0UL)
+            {
+                return false;
+            }
+            ThreadControlBlock* cur = (ThreadControlBlock*)curPtr;
+            return TicklessPolicy.IsEffectiveSleepCreditExhausted(
+                cur->SleepCredit,
+                cur->ConsumedSliceCycles,
+                cur->LastDispatchTsc,
+                nowTsc,
+                QuantumTscTicks);
+        }
+
+        /// <summary>Evaluates a reschedule IPI arriving while Ring 3 executes, preempting on root command, task stop/freeze, or boosted wakeup over an exhausted thread, or arming a contended quantum slice.</summary>
         /// <returns>True when the current Ring-3 thread must be preempted immediately.</returns>
         internal static bool OnRescheduleInterruptInRing3()
         {
@@ -82,9 +108,22 @@ namespace Basalt.Kernel.Sched
             {
                 return true;
             }
+            ulong now = ArchHal.ReadCycleCounter();
+            ThreadControlBlock* cur = (ThreadControlBlock*)cpu->CurrentThread;
+            if (cur != null &&
+                TicklessPolicy.HasBoostWakePending(cpu->CpuId) &&
+                TicklessPolicy.IsEffectiveSleepCreditExhausted(
+                    cur->SleepCredit,
+                    cur->ConsumedSliceCycles,
+                    cur->LastDispatchTsc,
+                    now,
+                    QuantumTscTicks))
+            {
+                return true;
+            }
             if (TicklessPolicy.GetRunnableCount(cpu->CpuId) >= 1u)
             {
-                ArchHal.ArmOneShotDeadline(ArchHal.ReadCycleCounter() + QuantumTscTicks);
+                ArchHal.ArmOneShotDeadline(now + QuantumTscTicks);
             }
             return false;
         }
@@ -116,10 +155,15 @@ namespace Basalt.Kernel.Sched
             uint online = ArchHal.OnlineCpuCount;
             uint cpu = targetCpuId % online;
             uint currentCpu = CpuLocal.IsInitialized ? CpuLocal.Current()->CpuId : 0u;
+            bool boost = thread->WakeBoostPending != 0;
+            thread->WakeBoostPending = 0;
+            ulong now = CpuLocal.IsInitialized ? ArchHal.ReadCycleCounter() : 0UL;
             bool preferredBusy;
+            bool currentBusy;
             fixed (CpuMask* activePtr = &ActiveRunningCpuMask)
             {
                 preferredBusy = CpuMask.AtomicTest(activePtr, cpu);
+                currentBusy = CpuMask.AtomicTest(activePtr, currentCpu);
                 if (online > 1u && (preferredBusy || TicklessPolicy.PeekRunnableCount(cpu) > 0u))
                 {
                     uint fallbackIdle = online;
@@ -145,8 +189,40 @@ namespace Basalt.Kernel.Sched
                         cpu = fallbackIdle;
                     }
                 }
+                if (boost && online > 1u && CpuMask.AtomicTest(activePtr, cpu) && !IsCoreRunningExhaustedThread(cpu, now))
+                {
+                    uint fallbackExhausted = online;
+                    for (uint step = 1u; step < online; step++)
+                    {
+                        uint cand = (cpu + step) % online;
+                        if (CpuMask.AtomicTest(activePtr, cand) && IsCoreRunningExhaustedThread(cand, now))
+                        {
+                            if (!TicklessPolicy.HasBoostWakePending(cand))
+                            {
+                                cpu = cand;
+                                fallbackExhausted = online;
+                                break;
+                            }
+                            if (fallbackExhausted == online)
+                            {
+                                fallbackExhausted = cand;
+                            }
+                        }
+                    }
+                    if (fallbackExhausted < online)
+                    {
+                        cpu = fallbackExhausted;
+                    }
+                }
             }
-            TicklessPolicy.Enqueue(cpu, thread->ThreadId);
+            if (boost)
+            {
+                TicklessPolicy.EnqueueFront(cpu, thread->ThreadId, setBoostWake: true);
+            }
+            else
+            {
+                TicklessPolicy.Enqueue(cpu, thread->ThreadId);
+            }
 
             if (CpuLocal.IsInitialized)
             {
@@ -154,9 +230,17 @@ namespace Basalt.Kernel.Sched
                 {
                     ArchHal.SendRescheduleIpi(cpu);
                 }
-                else if (preferredBusy)
+                else if (currentBusy)
                 {
-                    ArchHal.ArmOneShotDeadline(ArchHal.ReadCycleCounter() + QuantumTscTicks);
+                    ulong armNow = ArchHal.ReadCycleCounter();
+                    if (boost && IsCoreRunningExhaustedThread(currentCpu, armNow))
+                    {
+                        ArchHal.ArmOneShotDeadline(armNow + 2048UL);
+                    }
+                    else
+                    {
+                        ArchHal.ArmOneShotDeadline(armNow + QuantumTscTicks);
+                    }
                 }
             }
         }

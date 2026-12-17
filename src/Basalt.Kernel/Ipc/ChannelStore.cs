@@ -1141,6 +1141,11 @@ namespace Basalt.Kernel.Ipc
                 }
             }
 
+            uint callerQg = caller->QuotaGroupId;
+            if (callerQg != 0u)
+            {
+                TaskQuotaStore.RefundHandlesLocked(callerQg, 1u);
+            }
             if (!TaskManager.TryInsertHandleWithTargetGenLocked(
                 receiverTask,
                 movedKind,
@@ -1152,6 +1157,10 @@ namespace Basalt.Kernel.Ipc
                 out ulong receiverHandle,
                 out uint receiverSlotIndex))
             {
+                if (callerQg != 0u)
+                {
+                    TaskQuotaStore.TryChargeHandlesLocked(callerQg, 1u);
+                }
                 return KernelStatus.OutOfMemory;
             }
 
@@ -1160,7 +1169,7 @@ namespace Basalt.Kernel.Ipc
             {
                 recvSlotPtr->InFlightInbox = 1;
             }
-            TaskManager.ClearSlotForLinearMoveLocked(caller, moveSlotIdx);
+            TaskManager.ClearSlotForLinearMoveLocked(caller, moveSlotIdx, skipHandleQuotaRefund: callerQg != 0u);
 
             if (movedKind == ObjectKind.Vmo)
             {
@@ -1572,7 +1581,7 @@ namespace Basalt.Kernel.Ipc
                 }
 
                 shouldBlock = true;
-                TaskManager.MarkThreadBlockedLocked(callerThreadId);
+                TaskManager.MarkThreadBlockedLocked(callerThreadId, nowTsc);
                 immediateStatus = KernelStatus.Ok;
                 IrqSpinLock.Release(tlk, tTok);
             }
@@ -1778,7 +1787,7 @@ namespace Basalt.Kernel.Ipc
                         uint tid = ws->ThreadId;
                         uint cpu = ws->WaiterCpuId;
                         DeactivateWaitSlotLocked(ws);
-                        TaskManager.DeliverWaitWakeup(tid, cpu, st, idx);
+                        TaskManager.DeliverWaitWakeup(tid, cpu, st, idx, nowTsc);
                         continue;
                     }
 
@@ -1789,7 +1798,7 @@ namespace Basalt.Kernel.Ipc
                             uint tid = ws->ThreadId;
                             uint cpu = ws->WaiterCpuId;
                             DeactivateWaitSlotLocked(ws);
-                            TaskManager.DeliverWaitWakeup(tid, cpu, KernelStatus.TimedOut, 0);
+                            TaskManager.DeliverWaitWakeup(tid, cpu, KernelStatus.TimedOut, 0, nowTsc);
                             continue;
                         }
                         if (ws->DeadlineTsc < earliest)
@@ -1984,6 +1993,11 @@ namespace Basalt.Kernel.Ipc
         {
             CapabilitySlot* parentSlot = TaskManager.TryGetHandleSlotLocked(parent, parentSlotIndex);
             RightsMask rights = parentSlot != null ? parentSlot->Rights : RightsMask.None;
+            uint parentQg = parent->QuotaGroupId;
+            if (parentQg != 0u)
+            {
+                TaskQuotaStore.RefundHandlesLocked(parentQg, 1u);
+            }
             TaskManager.TryInsertHandleWithTargetGenLocked(
                 child,
                 ObjectKind.Channel,
@@ -1994,7 +2008,7 @@ namespace Basalt.Kernel.Ipc
                 incrementThreadRef: false,
                 out outChildHandle,
                 out uint childSlotIdx);
-            TaskManager.ClearSlotForLinearMoveLocked(parent, parentSlotIndex);
+            TaskManager.ClearSlotForLinearMoveLocked(parent, parentSlotIndex, skipHandleQuotaRefund: parentQg != 0u);
             ChannelEndpoint* ep = GetEndpointPtr(endpointId);
             ep->HolderTaskId = child->TaskId;
             ep->HolderSlotIndex = childSlotIdx;

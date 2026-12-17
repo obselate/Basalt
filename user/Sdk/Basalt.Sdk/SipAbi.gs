@@ -61,6 +61,9 @@ public shared class SipAbi {
     /// TaskFlags bit binding a caller-supplied 64-bit launch correlation tag to child FaultRecords.
     public const TaskFlagFaultTag uint64 = 8UL
 
+    /// TaskFlags bit applying inescapable hierarchical subtree frame, handle, and thread quotas encoded in Arg4 and Arg5.
+    public const TaskFlagResourceQuota uint64 = 32UL
+
     /// DmaRights value selectively unbinding a single VMO IOVA mapping via Call 12.
     public const DmaNone uint64 = 0UL
 
@@ -370,6 +373,37 @@ public shared class SipAbi {
     public func TaskCreate(taskFlags uint64, faultEndpointHandle uint64, out taskHandle uint64) int64 {
         var ignored uint64 = 0UL
         return Syscall6(10UL, taskFlags, faultEndpointHandle, 0UL, 0UL, 0UL, 0UL, out taskHandle, out ignored)
+    }
+
+    /// Creates an isolated child task bound to a hierarchical subtree frame, handle, and thread quota (Call 10).
+    /// @param taskFlags TaskFlags bitmask combined with TaskFlagResourceQuota.
+    /// @param faultEndpointHandle Optional validated supervisor fault channel endpoint handle, or 0.
+    /// @param maxFrames Maximum 4 KB physical frames permitted across the child and all its descendants.
+    /// @param maxHandles Maximum simultaneous live capability handles across the subtree (0 for unlimited).
+    /// @param maxThreads Maximum simultaneous live threads across the subtree (0 for unlimited).
+    /// @param taskHandle Receives the newly created Task capability handle.
+    /// @returns Signed KernelStatus code.
+    public func TaskCreateWithQuota(
+        taskFlags uint64,
+        faultEndpointHandle uint64,
+        maxFrames uint64,
+        maxHandles uint64,
+        maxThreads uint64,
+        out taskHandle uint64
+    ) int64 {
+        var ignored uint64 = 0UL
+        let packed = (maxThreads << 32) | (maxHandles & 0xFFFFFFFFUL)
+        return Syscall6(
+            10UL,
+            taskFlags | TaskFlagResourceQuota,
+            faultEndpointHandle,
+            0UL,
+            0UL,
+            maxFrames,
+            packed,
+            out taskHandle,
+            out ignored
+        )
     }
 
     /// Creates an isolated child task with optional atomic bootstrap channel handoff and launch correlation tag (Call 10).

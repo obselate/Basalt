@@ -382,6 +382,11 @@ namespace Basalt.Kernel
                     config.Profile = 7u;
                     return true;
                 }
+                if (EqualsIgnoreCase(val, valLen, "quota-fairness"))
+                {
+                    config.Profile = 8u;
+                    return true;
+                }
                 if (EqualsIgnoreCase(val, valLen, "all-checks"))
                 {
                     config.Profile = 99u;

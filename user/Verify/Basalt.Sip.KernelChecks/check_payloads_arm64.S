@@ -860,3 +860,26 @@ ChkCpuSupportsX86V3:
 ChkGetTargetArchId:
     movz x0, #0xAA64
     ret
+
+.extern QuotaCheckWorkerEntry
+
+.global ChkQuotaWorkerStub
+ChkQuotaWorkerStub:
+    mov x29, xzr
+    bl QuotaCheckWorkerEntry
+    mov x8, #8
+    movz x0, #0x0001
+    movk x0, #0xE817, lsl #16
+    movk x0, #0x1708, lsl #32
+    movk x0, #0xBA5A, lsl #48
+    movz x16, #0x0000
+    movk x16, #0xFFFF, lsl #16
+    movk x16, #0x7FFF, lsl #32
+    blr x16
+.Lchk_quota_worker_trap:
+    udf #0
+
+.global ChkGetQuotaWorkerStubAddr
+ChkGetQuotaWorkerStubAddr:
+    adr x0, ChkQuotaWorkerStub
+    ret

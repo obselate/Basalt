@@ -178,7 +178,7 @@ namespace Basalt.Kernel.Tasks
             return status;
         }
 
-        /// <summary>Executes generalized Call 10 (TaskCreate) with validated fault endpoint binding, optional atomic bootstrap channel handoff, and optional launch correlation tag.</summary>
+        /// <summary>Executes generalized Call 10 (TaskCreate) with validated fault endpoint binding, optional atomic bootstrap channel handoff, optional launch correlation tag, and inescapable hierarchical resource quotas.</summary>
         /// <param name="caller">Supervisor or parent task invoking TaskCreate.</param>
         /// <param name="flagsRaw">Bitmask of <see cref="TaskFlags"/>.</param>
         /// <param name="faultEndpointHandle">Optional fault channel endpoint handle held by <paramref name="caller"/>, or 0.</param>
@@ -186,6 +186,8 @@ namespace Basalt.Kernel.Tasks
         /// <param name="faultTag">Optional non-zero 64-bit launch correlation tag when <see cref="TaskFlags.FaultTag"/> is set.</param>
         /// <param name="outTaskHandle">Receives the parent's packed Task capability handle on success, or 0 on failure.</param>
         /// <param name="outChildBootstrapHandle">Receives the child-local packed Channel handle at slot 0 when <see cref="TaskFlags.BootstrapChannel"/> is set, or 0.</param>
+        /// <param name="quotaMaxFrames">Optional 4 KB physical frame ceiling when <see cref="TaskFlags.ResourceQuota"/> is set.</param>
+        /// <param name="quotaHandlesThreads">Optional packed ceiling (upper 32 bits max threads, lower 32 bits max handles) when <see cref="TaskFlags.ResourceQuota"/> is set.</param>
         /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
         internal static KernelStatus DispatchTaskCreate(
             TaskControlBlock* caller,
@@ -194,7 +196,9 @@ namespace Basalt.Kernel.Tasks
             ulong bootstrapEndpointHandle,
             ulong faultTag,
             out ulong outTaskHandle,
-            out ulong outChildBootstrapHandle)
+            out ulong outChildBootstrapHandle,
+            ulong quotaMaxFrames = 0UL,
+            ulong quotaHandlesThreads = 0UL)
         {
             outTaskHandle = 0;
             outChildBootstrapHandle = 0;
@@ -203,7 +207,7 @@ namespace Basalt.Kernel.Tasks
                 return KernelStatus.InvalidArgument;
             }
 
-            const ulong AllowedFlags = (ulong)(TaskFlags.FreezeOnFault | TaskFlags.PicoProcess | TaskFlags.BootstrapChannel | TaskFlags.FaultTag);
+            const ulong AllowedFlags = (ulong)(TaskFlags.FreezeOnFault | TaskFlags.PicoProcess | TaskFlags.BootstrapChannel | TaskFlags.FaultTag | TaskFlags.ResourceQuota);
             if ((flagsRaw & ~AllowedFlags) != 0UL)
             {
                 return KernelStatus.InvalidArgument;
@@ -212,7 +216,10 @@ namespace Basalt.Kernel.Tasks
             TaskFlags flags = (TaskFlags)(uint)flagsRaw;
             bool wantBootstrap = (flags & TaskFlags.BootstrapChannel) != 0;
             bool wantFaultTag = (flags & TaskFlags.FaultTag) != 0;
-            if ((wantBootstrap && bootstrapEndpointHandle == 0UL) || (wantFaultTag && faultTag == 0UL))
+            bool wantQuota = (flags & TaskFlags.ResourceQuota) != 0;
+            if ((wantBootstrap && bootstrapEndpointHandle == 0UL) ||
+                (wantFaultTag && faultTag == 0UL) ||
+                (wantQuota && quotaMaxFrames == 0UL))
             {
                 return KernelStatus.InvalidArgument;
             }
@@ -279,16 +286,15 @@ namespace Basalt.Kernel.Tasks
                 newTask->SupervisorFaultEndpointGen = faultEpGen;
                 newTask->FaultCorrelationId = wantFaultTag ? faultTag : newTask->TaskId;
 
-                if (!TaskManager.TryInsertHandleWithTargetGenLocked(
-                    caller,
-                    ObjectKind.Task,
-                    RightsMask.AllTask,
-                    newTask->TaskId,
-                    newTask->ObjectGeneration,
-                    0,
-                    incrementThreadRef: false,
-                    out outTaskHandle,
-                    out _))
+                uint reqMaxHandles = wantQuota ? (uint)(quotaHandlesThreads & 0xFFFF_FFFFUL) : 0u;
+                uint reqMaxThreads = wantQuota ? (uint)(quotaHandlesThreads >> 32) : 0u;
+                if (!TaskQuotaStore.TryBindChildGroupLocked(
+                    caller->QuotaGroupId,
+                    wantQuota,
+                    wantQuota ? quotaMaxFrames : 0UL,
+                    reqMaxHandles,
+                    reqMaxThreads,
+                    out uint childGroupId))
                 {
                     createdToCleanup = newTask;
                     status = KernelStatus.OutOfMemory;
@@ -296,12 +302,45 @@ namespace Basalt.Kernel.Tasks
                 }
                 else
                 {
-                    IrqSpinLock.Release(vlk, vTok);
-                    if (wantBootstrap)
+                    ulong initTaskFrames = (newTask->Pml4Physical != 0UL ? 1UL : 0UL) +
+                                           newTask->UserTableFrameCount +
+                                           (newTask->TrampolinePhys != 0UL ? 1UL : 0UL) +
+                                           newTask->Handles.OwnedPageCount;
+                    if (childGroupId != 0u && !TaskQuotaStore.TryChargeFramesLocked(childGroupId, initTaskFrames))
                     {
-                        ChannelStore.CommitBootstrapEndpointMoveLocked(caller, bootSlotIdx, bootEpId, newTask, out outChildBootstrapHandle);
+                        TaskQuotaStore.ReleaseReferenceLocked(childGroupId);
+                        createdToCleanup = newTask;
+                        status = KernelStatus.OutOfMemory;
+                        IrqSpinLock.Release(vlk, vTok);
                     }
-                    status = KernelStatus.Ok;
+                    else
+                    {
+                        newTask->QuotaGroupId = childGroupId;
+                        if (!TaskManager.TryInsertHandleWithTargetGenLocked(
+                            caller,
+                            ObjectKind.Task,
+                            RightsMask.AllTask,
+                            newTask->TaskId,
+                            newTask->ObjectGeneration,
+                            0,
+                            incrementThreadRef: false,
+                            out outTaskHandle,
+                            out _))
+                        {
+                            createdToCleanup = newTask;
+                            status = KernelStatus.OutOfMemory;
+                            IrqSpinLock.Release(vlk, vTok);
+                        }
+                        else
+                        {
+                            IrqSpinLock.Release(vlk, vTok);
+                            if (wantBootstrap)
+                            {
+                                ChannelStore.CommitBootstrapEndpointMoveLocked(caller, bootSlotIdx, bootEpId, newTask, out outChildBootstrapHandle);
+                            }
+                            status = KernelStatus.Ok;
+                        }
+                    }
                 }
 
                 IrqSpinLock.Release(tlk, tTok);
@@ -498,7 +537,7 @@ namespace Basalt.Kernel.Tasks
                     }
                     break;
                 case 10:
-                    status = DispatchTaskCreate(caller, arg0, arg1, arg2, arg3, out out0, out out1);
+                    status = DispatchTaskCreate(caller, arg0, arg1, arg2, arg3, out out0, out out1, arg4, arg5);
                     break;
                 case 12:
                     status = DispatchIommuBindVmo(caller, arg0, arg1, arg2, arg3);
