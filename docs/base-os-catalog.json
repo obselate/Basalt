@@ -503,6 +503,119 @@
       ]
     },
     {
+      "id": "kern-pcid-handoff",
+      "title": "Epoch-Checked PCID/ASID Tags, Conditional KPTI, and Bounded Direct Handoff",
+      "area": "Kernel & Boot",
+      "tier": "base",
+      "status": "bounded",
+      "owner": "BOOTX64.EFI + BOOTAA64.EFI",
+      "currentState": "Task switches reload CR3 without per-task PCID/ASID no-flush tags, map supervisor PML4[256..511] in user roots, and route every RingSignal wakeup through scheduler runqueues.",
+      "requirement": "Stage A1..A2 (before Ed448 + ML-DSA-87): track per-(core, PCID/ASID) Pml4MutationEpoch and EverLoadedCpuMask shootdowns, enable KPTI on x86_64 CPUs lacking RDCL_NO, and add deadline-preserving hop-capped (max 4) same-core direct handoff with unconditional cross-task XSAVEOPT/XRSTOR.",
+      "files": [
+        "src/Basalt.Kernel/Arch/x86_64/TlbShootdown.cs",
+        "src/Basalt.Kernel/Arch/x86_64/PageTables.cs",
+        "src/Basalt.Kernel/Sched/Scheduler.cs",
+        "src/Basalt.Kernel/Ipc/ChannelStore.cs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "src/Basalt.Kernel/Arch/x86_64/TlbShootdown.cs",
+          "text": "internal static unsafe class TlbShootdown"
+        },
+        {
+          "file": "src/Basalt.Kernel/Sched/Scheduler.cs",
+          "text": "internal static unsafe class Scheduler"
+        }
+      ]
+    },
+    {
+      "id": "kern-iommu-2m-batch",
+      "title": "Verified 2 MB IOMMU Superpages, ATS Lockout, and Destroyed-VMO Flush Batching",
+      "area": "Kernel & Boot",
+      "tier": "base",
+      "status": "bounded",
+      "owner": "BOOTX64.EFI + BOOTAA64.EFI",
+      "currentState": "IommuPageTables maps only 4 KB SLPT leaves and stalls synchronously for a hardware IOTLB invalidation on every single unbind.",
+      "requirement": "Stage A3 (before Ed448 + ML-DSA-87): keep PCIe ATS disabled, map verified contiguous 2 MB single-VMO IOMMU leaves with atomic split/unmap, and batch up to 256 destroyed-VMO frames before IOTLB flush while keeping CapRevoke and live unbinds 100% synchronous.",
+      "files": [
+        "src/Basalt.Kernel/Io/IommuPageTables.cs",
+        "src/Basalt.Kernel/Io/IommuDomainStore.cs",
+        "src/Basalt.Kernel/Io/PciConfig.cs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "src/Basalt.Kernel/Io/IommuPageTables.cs",
+          "text": "internal static bool MapSlpt4K("
+        }
+      ]
+    },
+    {
+      "id": "kern-magazines-sharding",
+      "title": "Per-Core Zeroed Frame Magazines and Canonical Sharded Kernel Locks",
+      "area": "Kernel & Boot",
+      "tier": "base",
+      "status": "bounded",
+      "owner": "BOOTX64.EFI + BOOTAA64.EFI",
+      "currentState": "Six global ranked ticket spinlocks serialize physical 4 KB frame allocation, task table lookups, and channel wakeups across all CPU cores.",
+      "requirement": "Stage A4 (before Ed448 + ML-DSA-87): add 64-frame zeroed per-core magazines populated strictly after unmap, TlbShootdown, and IOTLB flush with low-memory remote drain and KernelAudit accounting, plus canonical minId-to-maxId sharded locks with subtree revoke barriers.",
+      "files": [
+        "src/Basalt.Kernel/Memory/PhysicalAllocator.cs",
+        "src/Basalt.Kernel/Sync/IrqSpinLock.cs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "src/Basalt.Kernel/Memory/PhysicalAllocator.cs",
+          "text": "internal static unsafe class PhysicalAllocator"
+        }
+      ]
+    },
+    {
+      "id": "pkg-snapshot-crypto",
+      "title": "Private VMO Validation Snapshots, Masked-Poll IRQs, and Constant-Time Ring-3 Crypto",
+      "area": "Security & Time",
+      "tier": "base",
+      "status": "bounded",
+      "owner": "SUPERVISOR.EXE + Base SIPs",
+      "currentState": "ValidateArchiveAndManifest verifies hashes and signatures directly on caller-supplied .bpkg VMOs before extraction, and Ring-3 crypto runs baseline scalar code only.",
+      "requirement": "Stage A5..A6 (before Ed448 + ML-DSA-87): copy incoming .bpkg and control payloads into private service VMOs before validation (closing shared-VMO TOCTOU double-fetch), adopt masked-poll IRQ burst draining, and add read-only BasaltBootInfo-gated constant-time Ring-3 crypto/vector helpers with immediate register zeroization.",
+      "files": [
+        "user/Sdk/Basalt.Sdk/BpkgArchiveAndManifest.gs",
+        "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "user/Sdk/Basalt.Sdk/BpkgArchiveAndManifest.gs",
+          "text": "public func ValidateArchiveAndManifest("
+        }
+      ]
+    },
+    {
+      "id": "pkg-ed448-mldsa87",
+      "title": "Hybrid Ed448 + ML-DSA-87 (BSLTSIG2) Package Signing Upgrade",
+      "area": "Packages & Updates",
+      "tier": "base",
+      "status": "bounded",
+      "owner": "SUPERVISOR.EXE + Basalt.Sdk + Basalt.ImageBuilder",
+      "currentState": "Packages use BSLTSIG1 (10,752 bytes) with uncofactored Ed25519, ML-DSA-65 (NIST Level 3), and 32-byte SHA-256 archive roots and Tier-1 anchors.",
+      "requirement": "Stage B (strictly after Stage A1..A6 kernel upgrades): replace Ed25519 + ML-DSA-65 with cofactored RFC 8032 Ed448 + NIST FIPS 204 ML-DSA-87 (BSLTSIG2, 14,848 bytes) over one shared constant-time SHAKE256 engine with 64-byte SHA-512 or SHAKE256-512 payload roots and Tier-1 trust anchor and zero legacy fallback.",
+      "files": [
+        "user/Sdk/Basalt.Sdk/BpkgProtocol.gs",
+        "user/Sdk/Basalt.Sdk/BpkgShaAndEd25519.gs",
+        "user/Sdk/Basalt.Sdk/MlDsa65.gs",
+        "tools/Basalt.ImageBuilder/BpkgBundleBuilder.cs"
+      ],
+      "codeAnchors": [
+        {
+          "file": "user/Sdk/Basalt.Sdk/BpkgProtocol.gs",
+          "text": "public const SignatureFileBytes uint64 = 10752UL"
+        },
+        {
+          "file": "user/Sdk/Basalt.Sdk/BpkgProtocol.gs",
+          "text": "public const HybridPubKeyBytes int32 = 1984"
+        }
+      ]
+    },
+    {
       "id": "kern-microkernel",
       "title": "Dual-Arch Capability Microkernel and Dynamic Scaling",
       "area": "Kernel & Boot",
