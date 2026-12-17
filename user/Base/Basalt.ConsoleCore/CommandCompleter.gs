@@ -261,6 +261,18 @@ public shared class CommandCompleter {
             if n > 0 {
                 return n
             }
+            n = MatchLiteralPrefix("list", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
+            n = MatchLiteralPrefix("mount", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
+            n = MatchLiteralPrefix("unmount", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
             n = MatchLiteralPrefix("sync", buf, vOff, vLen, dst, cap)
             if n > 0 {
                 return n

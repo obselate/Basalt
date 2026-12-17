@@ -467,6 +467,29 @@ namespace Basalt.Kernel.Tasks
                 ChannelStore.Signal(_persistentSupTask, _persistentHostServiceEp, CpuNative.Rdtsc());
                 return;
             }
+            if (cmd == 7UL)
+            {
+                ulong txLen = CpuNative.VolatileReadU64(_persistentResultPtr + 47);
+                if (txLen > 256UL)
+                {
+                    txLen = 256UL;
+                }
+                byte* ioBuf = ((byte*)_persistentResultPtr) + 0x400;
+                if (txLen > 0UL)
+                {
+                    ArchHal.SerialWriteAsciiBuffer(ioBuf, (int)txLen);
+                }
+                ulong rxCount = 0UL;
+                while (rxCount < 24UL && ArchHal.TryReadSerialByte(out byte rxByte))
+                {
+                    ioBuf[rxCount] = rxByte;
+                    rxCount++;
+                }
+                CpuNative.VolatileWriteU64(_persistentResultPtr + 47, rxCount);
+                CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);
+                ChannelStore.Signal(_persistentSupTask, _persistentHostServiceEp, CpuNative.Rdtsc());
+                return;
+            }
             CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);
         }
 

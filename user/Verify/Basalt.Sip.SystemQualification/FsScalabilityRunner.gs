@@ -95,6 +95,11 @@ public shared class FsScalabilityRunner {
             return tsSt
         }
 
+        let mvSt = VerifyMultiVolumeAndUartConsole(ctx)
+        if mvSt != 1UL {
+            return mvSt
+        }
+
         if !RmdirLiteral(ctx, workDir, "fsv2_qual", 0U) {
             return 0xDEAD95FFUL
         }
@@ -3242,6 +3247,590 @@ public shared class FsScalabilityRunner {
             out r2,
             out r3
         ) == SipServiceProtocol.RpcOk
+    }
+
+    /// Verifies multi-volume `/volumes/<label>` mounting (secondary BasaltFS v2 + auto-probed read-only FAT32 with VFAT LFN), cross-mount rename rejection, scoped unmount protection, `volume list`, `UartAnsiDecoder`, and `DirOpConsoleSerialIo`.
+    /// @param ctx Active shell IPC context.
+    /// @returns 1UL on pass, or a diagnostic `0xDEAD95Ex` failure code.
+    private func VerifyMultiVolumeAndUartConsole(ctx ShellContext) uint64 {
+        let uartErr = VerifyUartAnsiDecoderAndSerialIo(ctx)
+        if uartErr != 1UL {
+            return uartErr
+        }
+
+        let dataBytes uint64 = 2097152UL
+        let fatBytes uint64 = 1048576UL
+        var dataVmo uint64 = 0UL
+        var dataGrant uint64 = 0UL
+        var fatVmo uint64 = 0UL
+        var fatGrant uint64 = 0UL
+        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoCreate(dataBytes, out dataVmo) != 0L {
+            return 0xDEAD95E0UL
+        }
+        if SipAbi.VmoGrant(dataVmo, rwGrant, out dataGrant) != 0L {
+            let _ = SipAbi.CapRevoke(dataVmo, 1UL)
+            return 0xDEAD95E0UL
+        }
+
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let labelData = "data"
+        if !WriteFsRingLiteral(ctx.FsRingVaddr, labelData) || !SipServiceProtocol.SendHandleBlocking(
+            ctx.FsEp,
+            dataGrant
+        ) {
+            let _ = SipAbi.CapRevoke(dataVmo, 1UL)
+            return 0xDEAD95E1UL
+        }
+        let mntDataSt = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpMountVolume,
+            SipServiceProtocol.FsFlagRingPath | SipServiceProtocol.FsFlagMountRamVmo,
+            ctx.AllocReqId(),
+            dataBytes,
+            uint64(SipServiceProtocol.MountFsKindBasaltFs),
+            SipServiceProtocol.FormatConfirmMagic,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            4UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let dataIsMnt = SipServiceProtocol.IsMountedInode(uint32(r0))
+        let dataKindOk = r1 == uint64(SipServiceProtocol.MountFsKindBasaltFs)
+        if mntDataSt != SipServiceProtocol.RpcOk || !dataIsMnt || !dataKindOk {
+            let _ = SipAbi.CapRevoke(dataVmo, 1UL)
+            return 0xDEAD95E2UL
+        }
+        let dataRootIno = uint32(r0)
+
+        var fileVmo uint64 = 0UL
+        var fileRoGrant uint64 = 0UL
+        var mapped uint64 = 0UL
+        let roGrant = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoCreate(4096UL, out fileVmo) != 0L {
+            let _ = UnmountLiteral(ctx, "data")
+            let _ = SipAbi.CapRevoke(dataVmo, 1UL)
+            return 0xDEAD95E3UL
+        }
+        let mapF = SipAbi.VmoMap(0UL, fileVmo, StreamScratchBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped)
+        if mapF != 0L {
+            let _ = SipAbi.CapRevoke(fileVmo, 1UL)
+            let _ = UnmountLiteral(ctx, "data")
+            let _ = SipAbi.CapRevoke(dataVmo, 1UL)
+            return 0xDEAD95E3UL
+        }
+        let payload = "hello-vol2"
+        var pi int32 = 0
+        while pi < payload.Length {
+            SipAbi.WriteU8(StreamScratchBase + uint64(pi), uint8(payload[pi]))
+            pi = pi + 1
+        }
+        SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, fileVmo, StreamScratchBase, 0UL, 4096UL)
+
+        let gFile = SipAbi.VmoGrant(fileVmo, roGrant, out fileRoGrant)
+        var sendFileOk = gFile == 0L && WriteFsRingLiteral(ctx.FsRingVaddr, "note.txt")
+        if sendFileOk {
+            sendFileOk = SipServiceProtocol.SendHandleBlocking(ctx.FsEp, fileRoGrant)
+        }
+        if !sendFileOk {
+            let _ = SipAbi.CapRevoke(fileVmo, 1UL)
+            let _ = UnmountLiteral(ctx, "data")
+            let _ = SipAbi.CapRevoke(dataVmo, 1UL)
+            return 0xDEAD95E3UL
+        }
+        let wrDataSt = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpWriteFile,
+            SipServiceProtocol.FsFlagRingPath,
+            ctx.AllocReqId(),
+            uint64(dataRootIno),
+            10UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            8UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let _ = SipAbi.CapRevoke(fileVmo, 1UL)
+        if wrDataSt != SipServiceProtocol.RpcOk || !SipServiceProtocol.IsMountedInode(uint32(r0)) {
+            let _ = UnmountLiteral(ctx, "data")
+            let _ = SipAbi.CapRevoke(dataVmo, 1UL)
+            return 0xDEAD95E4UL
+        }
+
+        var noteIno uint32 = 0U
+        var noteKind uint32 = 0U
+        let gotNote = LookupLiteral(ctx, 1U, "/volumes/data/note.txt", out noteIno, out noteKind)
+        if !gotNote || !SipServiceProtocol.IsMountedInode(noteIno) || noteKind != 2U {
+            let _ = UnmountLiteral(ctx, "data")
+            let _ = SipAbi.CapRevoke(dataVmo, 1UL)
+            return 0xDEAD95E5UL
+        }
+
+        if !WriteFsRingLiteral(ctx.FsRingVaddr, "note.txt") {
+            let _ = UnmountLiteral(ctx, "data")
+            let _ = SipAbi.CapRevoke(dataVmo, 1UL)
+            return 0xDEAD95E5UL
+        }
+        let crossRenSt = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpRename,
+            SipServiceProtocol.FsFlagRingPath,
+            ctx.AllocReqId(),
+            uint64(dataRootIno),
+            1UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            8UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if crossRenSt != SipServiceProtocol.RpcErrInvalid {
+            let _ = UnmountLiteral(ctx, "data")
+            let _ = SipAbi.CapRevoke(dataVmo, 1UL)
+            return 0xDEAD95E6UL
+        }
+
+        if !BuildSynthesizedFat32Vmo(fatBytes, out fatVmo) {
+            let _ = UnmountLiteral(ctx, "data")
+            let _ = SipAbi.CapRevoke(dataVmo, 1UL)
+            return 0xDEAD95E7UL
+        }
+        let gFat = SipAbi.VmoGrant(fatVmo, roGrant, out fatGrant)
+        if gFat != 0L || !WriteFsRingLiteral(ctx.FsRingVaddr, "usb") || !SipServiceProtocol.SendHandleBlocking(
+            ctx.FsEp,
+            fatGrant
+        ) {
+            let _ = SipAbi.CapRevoke(fatVmo, 1UL)
+            let _ = UnmountLiteral(ctx, "data")
+            let _ = SipAbi.CapRevoke(dataVmo, 1UL)
+            return 0xDEAD95E7UL
+        }
+        let mntFatSt = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpMountVolume,
+            SipServiceProtocol.FsFlagRingPath | SipServiceProtocol.FsFlagMountRamVmo,
+            ctx.AllocReqId(),
+            fatBytes,
+            uint64(SipServiceProtocol.MountFsKindAuto),
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            3UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let fatIsMnt = SipServiceProtocol.IsMountedInode(uint32(r0))
+        let fatKindOk = r1 == uint64(SipServiceProtocol.MountFsKindFat32)
+        if mntFatSt != SipServiceProtocol.RpcOk || !fatIsMnt || !fatKindOk {
+            let _ = SipAbi.CapRevoke(fatVmo, 1UL)
+            let _ = UnmountLiteral(ctx, "data")
+            let _ = SipAbi.CapRevoke(dataVmo, 1UL)
+            return 0xDEAD95E8UL
+        }
+        let usbRootIno = uint32(r0)
+
+        var lfnIno uint32 = 0U
+        var lfnKind uint32 = 0U
+        let gotLfn = LookupLiteral(ctx, 1U, "/volumes/usb/SurfaceNotes.txt", out lfnIno, out lfnKind)
+        if !gotLfn || !SipServiceProtocol.IsMountedInode(lfnIno) || lfnKind != 2U {
+            let _ = UnmountLiteral(ctx, "usb")
+            let _ = UnmountLiteral(ctx, "data")
+            let _ = SipAbi.CapRevoke(fatVmo, 1UL)
+            let _ = SipAbi.CapRevoke(dataVmo, 1UL)
+            return 0xDEAD95E9UL
+        }
+
+        let rdLfnSt = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpReadFileRoVmo,
+            0U,
+            ctx.AllocReqId(),
+            uint64(lfnIno),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        var lfnReadOk = false
+        if rdLfnSt == SipServiceProtocol.RpcOk && r1 == 14UL {
+            var roVmo uint64 = 0UL
+            if SipServiceProtocol.RecvHandleBlocking(ctx.FsEp, out roVmo) && roVmo != 0UL {
+                let mRo = SipAbi.VmoMap(0UL, roVmo, StreamScratchBase, 0UL, 4096UL, SipAbi.ProtRead, out mapped)
+                if mRo == 0L {
+                    lfnReadOk = SipAbi.ReadU64(StreamScratchBase) == 0x666C2D3233746166UL
+                    let _ = SipAbi.VmoUnmap(0UL, roVmo, StreamScratchBase, 0UL, 4096UL)
+                }
+                let _ = SipAbi.CapRevoke(roVmo, 1UL)
+            }
+        }
+        if !lfnReadOk {
+            let _ = UnmountLiteral(ctx, "usb")
+            let _ = UnmountLiteral(ctx, "data")
+            let _ = SipAbi.CapRevoke(fatVmo, 1UL)
+            let _ = SipAbi.CapRevoke(dataVmo, 1UL)
+            return 0xDEAD95EAUL
+        }
+
+        let _ = WriteFsRingLiteral(ctx.FsRingVaddr, "blocked")
+        let roMkdirSt = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpMkdir,
+            SipServiceProtocol.FsFlagRingPath,
+            ctx.AllocReqId(),
+            uint64(usbRootIno),
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            7UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if roMkdirSt != SipServiceProtocol.RpcErrDenied {
+            let _ = UnmountLiteral(ctx, "usb")
+            let _ = UnmountLiteral(ctx, "data")
+            let _ = SipAbi.CapRevoke(fatVmo, 1UL)
+            let _ = SipAbi.CapRevoke(dataVmo, 1UL)
+            return 0xDEAD95EBUL
+        }
+
+        let exec = CommandExecutor(ctx, 0UL, 0UL, 0UL, 2000000000UL, 0UL, 0UL)
+        let parsed = ParsedCommandLine()
+        let tbl = ConsoleTable()
+        let cmdStr = "volume list"
+        let cmdBuf = [32]uint8{}
+        var ci int32 = 0
+        while ci < cmdStr.Length {
+            cmdBuf[ci] = uint8(cmdStr[ci])
+            ci = ci + 1
+        }
+        exec.ExecuteLine(cmdBuf, cmdStr.Length, parsed, tbl)
+        let listCliOk = tbl.Kind == ConsoleTable.KindTable && tbl.RowCount == 3
+        SipHeap.Release(cmdBuf)
+        SipHeap.Release(tbl)
+        SipHeap.Release(parsed)
+        SipHeap.Release(exec)
+        if !listCliOk {
+            let _ = UnmountLiteral(ctx, "usb")
+            let _ = UnmountLiteral(ctx, "data")
+            let _ = SipAbi.CapRevoke(fatVmo, 1UL)
+            let _ = SipAbi.CapRevoke(dataVmo, 1UL)
+            return 0xDEAD95ECUL
+        }
+
+        var scEp uint64 = 0UL
+        var scRingVmo uint64 = 0UL
+        let scRights = SipServiceProtocol.FsSessionRightRead | SipServiceProtocol.FsSessionRightWrite
+        if !OpenScopedSession(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            ctx,
+            dataRootIno,
+            scRights,
+            ScopedRingBaseA,
+            out scEp,
+            out scRingVmo
+        ) {
+            let _ = UnmountLiteral(ctx, "usb")
+            let _ = UnmountLiteral(ctx, "data")
+            let _ = SipAbi.CapRevoke(fatVmo, 1UL)
+            let _ = SipAbi.CapRevoke(dataVmo, 1UL)
+            return 0xDEAD95EDUL
+        }
+        let _ = WriteFsRingLiteral(ScopedRingBaseA, "data")
+        let nonAdminUmount = SipServiceProtocol.CallSessionBlocking(
+            scEp,
+            ScopedRingBaseA,
+            SipServiceProtocol.FsOpUnmountVolume,
+            SipServiceProtocol.FsFlagRingPath,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            4UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let busyUmount = UnmountLiteral(ctx, "data")
+        CloseScopedSession(scEp, scRingVmo, ScopedRingBaseA)
+        let _ = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpStatVolume,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+
+        let umData = UnmountLiteral(ctx, "data")
+        let umUsb = UnmountLiteral(ctx, "usb")
+        let _ = SipAbi.CapRevoke(fatVmo, 1UL)
+        let _ = SipAbi.CapRevoke(dataVmo, 1UL)
+
+        if nonAdminUmount != SipServiceProtocol.RpcErrDenied || busyUmount != SipServiceProtocol.RpcErrExists {
+            return 0xDEAD95EEUL
+        }
+        if umData != SipServiceProtocol.RpcOk || umUsb != SipServiceProtocol.RpcOk {
+            return 0xDEAD95EFUL
+        }
+        return 1UL
+    }
+
+    /// Synthesizes a valid 1 MB FAT32 image in a newly allocated VMO containing `README.TXT` (8.3) and `SurfaceNotes.txt` (VFAT LFN).
+    /// @param totalBytes Total VMO byte size (1 MB = 2048 sectors of 512 bytes).
+    /// @param outVmo Receives the populated VMO handle on success.
+    /// @returns True when synthesized cleanly.
+    private func BuildSynthesizedFat32Vmo(totalBytes uint64, out outVmo uint64) bool {
+        outVmo = 0UL
+        var vmo uint64 = 0UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoCreate(totalBytes, out vmo) != 0L {
+            return false
+        }
+        let mSt = SipAbi.VmoMap(0UL, vmo, StreamScratchBase, 0UL, totalBytes, SipAbi.ProtReadWrite, out mapped)
+        if mSt != 0L {
+            let _ = SipAbi.CapRevoke(vmo, 1UL)
+            return false
+        }
+        SipAbi.MemZero(StreamScratchBase, totalBytes)
+
+        let b = StreamScratchBase
+        SipAbi.WriteU8(b + 0UL, 0xEBU)
+        SipAbi.WriteU8(b + 1UL, 0x58U)
+        SipAbi.WriteU8(b + 2UL, 0x90U)
+        SipAbi.WriteU16(b + 11UL, 512U)
+        SipAbi.WriteU8(b + 13UL, 1U)
+        SipAbi.WriteU16(b + 14UL, 32U)
+        SipAbi.WriteU8(b + 16UL, 2U)
+        SipAbi.WriteU32(b + 32UL, uint32(totalBytes / 512UL))
+        SipAbi.WriteU32(b + 36UL, 16U)
+        SipAbi.WriteU32(b + 44UL, 2U)
+        SipAbi.WriteU16(b + 510UL, 0xAA55U)
+
+        let fat0 = b + (32UL * 512UL)
+        SipAbi.WriteU32(fat0 + 0UL, 0x0FFFFFF8U)
+        SipAbi.WriteU32(fat0 + 4UL, 0x0FFFFFFFU)
+        SipAbi.WriteU32(fat0 + 8UL, 0x0FFFFFFFU)
+        SipAbi.WriteU32(fat0 + 12UL, 0x0FFFFFFFU)
+        SipAbi.WriteU32(fat0 + 16UL, 0x0FFFFFFFU)
+
+        let rootDir = b + (64UL * 512UL)
+        WriteAsciiAt(rootDir + 0UL, "README  TXT")
+        SipAbi.WriteU8(rootDir + 11UL, 0x20U)
+        SipAbi.WriteU16(rootDir + 26UL, 3U)
+        SipAbi.WriteU32(rootDir + 28UL, 11U)
+
+        let short2 = "SURFAC~1TXT"
+        var csum uint8 = 0U
+        var si int32 = 0
+        while si < 11 {
+            let rot = ((csum & 1U) << 7) | (csum >> 1)
+            csum = rot + uint8(short2[si])
+            si = si + 1
+        }
+        WriteLfnEntry(rootDir + 32UL, 0x42U, csum, "txt", true)
+        WriteLfnEntry(rootDir + 64UL, 0x01U, csum, "SurfaceNotes.", false)
+        WriteAsciiAt(rootDir + 96UL, short2)
+        SipAbi.WriteU8(rootDir + 96UL + 11UL, 0x20U)
+        SipAbi.WriteU16(rootDir + 96UL + 26UL, 4U)
+        SipAbi.WriteU32(rootDir + 96UL + 28UL, 14U)
+
+        WriteAsciiAt(b + (65UL * 512UL), "fat32-short")
+        WriteAsciiAt(b + (66UL * 512UL), "fat32-lfn-data")
+
+        SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, vmo, StreamScratchBase, 0UL, totalBytes)
+        outVmo = vmo
+        return true
+    }
+
+    /// Writes a 32-byte VFAT LFN directory entry into <paramref name="dst"/>.
+    /// @param dst Writable 32-byte destination address.
+    /// @param seqByte LFN sequence byte (`0x01` or `0x42`).
+    /// @param checksum 8-bit VFAT short-name checksum.
+    /// @param chunk ASCII slice (up to 13 characters) for this LFN slot.
+    /// @param padAfterNul True on the final LFN chunk to write NUL followed by `0xFFFF` padding.
+    private func WriteLfnEntry(dst uint64, seqByte uint8, checksum uint8, chunk string, padAfterNul bool) void {
+        SipAbi.MemZero(dst, 32UL)
+        SipAbi.WriteU8(dst + 0UL, seqByte)
+        SipAbi.WriteU8(dst + 11UL, 0x0FU)
+        SipAbi.WriteU8(dst + 13UL, checksum)
+        var k int32 = 0
+        while k < 13 {
+            let off = if k < 5 {
+                1UL + (uint64(k) * 2UL)
+            } else if k < 11 {
+                14UL + (uint64(k - 5) * 2UL)
+            } else {
+                28UL + (uint64(k - 11) * 2UL)
+            }
+            var ch uint16 = 0xFFFFU
+            if k < chunk.Length {
+                ch = uint16(chunk[k])
+            } else if k == chunk.Length && padAfterNul {
+                ch = 0x0000U
+            }
+            SipAbi.WriteU16(dst + off, ch)
+            k = k + 1
+        }
+    }
+
+    /// Writes raw ASCII bytes from <paramref name="lit"/> into mapped memory <paramref name="dst"/>.
+    /// @param dst Writable destination virtual address.
+    /// @param lit ASCII literal string.
+    private func WriteAsciiAt(dst uint64, lit string) void {
+        var i int32 = 0
+        while i < lit.Length {
+            SipAbi.WriteU8(dst + uint64(i), uint8(lit[i]))
+            i = i + 1
+        }
+    }
+
+    /// Writes an ASCII literal into an FS session ring's upper path slot (`+0x840`).
+    /// @param ringAddr Mapped 4 KB FS session ring virtual base address.
+    /// @param lit ASCII literal string.
+    /// @returns True when written cleanly.
+    private func WriteFsRingLiteral(ringAddr uint64, lit string) bool {
+        var i int32 = 0
+        while i < lit.Length {
+            SipAbi.WriteU8(ringAddr + SipServiceProtocol.RingPathOffset + uint64(i), uint8(lit[i]))
+            i = i + 1
+        }
+        SipAbi.MemoryFence()
+        return true
+    }
+
+    /// Issues `FsOpUnmountVolume` for mount <paramref name="label"/> on the root FS session.
+    /// @param ctx Active shell IPC context.
+    /// @param label Mount label literal.
+    /// @returns Signed RPC status code.
+    private func UnmountLiteral(ctx ShellContext, label string) int32 {
+        if !WriteFsRingLiteral(ctx.FsRingVaddr, label) {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        return SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpUnmountVolume,
+            SipServiceProtocol.FsFlagRingPath,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(label.Length),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+    }
+
+    /// Verifies `UartAnsiDecoder` across ASCII, control, CSI, and SS3 sequences plus privileged `DirOpConsoleSerialIo` round-trip.
+    /// @param ctx Active shell IPC context.
+    /// @returns 1UL on pass, or a `0xDEAD95Fx` failure code.
+    private func VerifyUartAnsiDecoderAndSerialIo(ctx ShellContext) uint64 {
+        let dec = UartAnsiDecoder()
+        var ok = dec.FeedByte(65U) == 65U
+        ok = ok && dec.FeedByte(13U) == 13U
+        ok = ok && dec.FeedByte(127U) == 8U
+        ok = ok && dec.FeedByte(9U) == 9U
+        ok = ok && dec.FeedByte(3U) == ((InputNetworkProtocol.ModCtrl << 16) | 99U)
+        ok = ok && dec.FeedByte(12U) == ((InputNetworkProtocol.ModCtrl << 16) | 108U)
+
+        ok = ok && dec.FeedByte(27U) == 0U && dec.FeedByte(91U) == 0U
+        ok = ok && dec.FeedByte(65U) == InputNetworkProtocol.KeyUp
+        ok = ok && dec.FeedByte(27U) == 0U && dec.FeedByte(91U) == 0U
+        ok = ok && dec.FeedByte(66U) == InputNetworkProtocol.KeyDown
+        ok = ok && dec.FeedByte(27U) == 0U && dec.FeedByte(91U) == 0U
+        ok = ok && dec.FeedByte(67U) == InputNetworkProtocol.KeyRight
+        ok = ok && dec.FeedByte(27U) == 0U && dec.FeedByte(91U) == 0U
+        ok = ok && dec.FeedByte(68U) == InputNetworkProtocol.KeyLeft
+        ok = ok && dec.FeedByte(27U) == 0U && dec.FeedByte(91U) == 0U && dec.FeedByte(51U) == 0U
+        ok = ok && dec.FeedByte(126U) == InputNetworkProtocol.KeyDelete
+        ok = ok && dec.FeedByte(27U) == 0U && dec.FeedByte(91U) == 0U && dec.FeedByte(53U) == 0U
+        ok = ok && dec.FeedByte(126U) == InputNetworkProtocol.KeyPageUp
+        ok = ok && dec.FeedByte(27U) == 0U && dec.FeedByte(79U) == 0U
+        ok = ok && dec.FeedByte(72U) == InputNetworkProtocol.KeyHome
+        ok = ok && dec.FeedByte(27U) == 0U && dec.FeedByte(79U) == 0U
+        ok = ok && dec.FeedByte(70U) == InputNetworkProtocol.KeyEnd
+        SipHeap.Release(dec)
+        if !ok {
+            return 0xDEAD95F1UL
+        }
+
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let ioSt = SipServiceProtocol.CallSessionBlocking(
+            ctx.DirEp,
+            ctx.DirRingVaddr,
+            SipServiceProtocol.DirOpConsoleSerialIo,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if ioSt != SipServiceProtocol.RpcOk {
+            return 0xDEAD95F2UL
+        }
+        return 1UL
     }
 
     /// Mints a new capability-scoped FS session over <paramref name="parentEp"/> locked to (<paramref name="targetDir"/>, <paramref name="rights"/>).

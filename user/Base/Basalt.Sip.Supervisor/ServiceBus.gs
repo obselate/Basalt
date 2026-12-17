@@ -2369,6 +2369,14 @@ public shared class ServiceBus {
                 var r2 uint64 = 0UL
                 let st = HandleGetBootImageVmo(dirEp, arg0, isPriv, out r0, out r1, out r2)
                 let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, dirRingVaddr, st, reqId, r0, r1, r2, 0UL)
+            } else if opCode == SipServiceProtocol.DirOpConsoleSerialIo {
+                let isPriv = dirEp != 0UL && dirEp == _privilegedShellDirEp
+                var r0 uint64 = 0UL
+                var r1 uint64 = 0UL
+                var r2 uint64 = 0UL
+                var r3 uint64 = 0UL
+                let st = HandleConsoleSerialIo(dirRingVaddr, arg0, isPriv, out r0, out r1, out r2, out r3)
+                let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, dirRingVaddr, st, reqId, r0, r1, r2, r3)
             } else {
                 let _ = SipServiceProtocol.PushResponseAndSignal(
                     dirEp,
@@ -2656,6 +2664,76 @@ public shared class ServiceBus {
             return SipServiceProtocol.RpcErrIo
         }
         outByteLen = imgBytes
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Services a privileged console UART serial TX/RX exchange through Ring 0 (`cmd == 7`), strictly denying unprivileged directory channels.
+    /// @param dirRingVaddr Calling console directory session ring virtual base address holding optional TX bytes at `RingPathOffset`.
+    /// @param txLen Number of optional TX bytes to transmit before polling RX (clamped to 256).
+    /// @param isPrivileged True only when requested on the trusted Supervisor console/shell directory channel.
+    /// @param outRxCount Receives count of received UART bytes (`0..24`).
+    /// @param outW0 Receives RX bytes `0..7` packed little-endian.
+    /// @param outW1 Receives RX bytes `8..15` packed little-endian.
+    /// @param outW2 Receives RX bytes `16..23` packed little-endian.
+    /// @returns RpcOk when processed, or RpcErrDenied for unprivileged callers.
+    private func HandleConsoleSerialIo(
+        dirRingVaddr uint64,
+        txLen uint64,
+        isPrivileged bool,
+        out outRxCount uint64,
+        out outW0 uint64,
+        out outW1 uint64,
+        out outW2 uint64
+    ) int32 {
+        outRxCount = 0UL
+        outW0 = 0UL
+        outW1 = 0UL
+        outW2 = 0UL
+        if !isPrivileged {
+            return SipServiceProtocol.RpcErrDenied
+        }
+        if _sysResultVaddr == 0UL || _sysServiceEp == 0UL {
+            return SipServiceProtocol.RpcOk
+        }
+
+        var sendLen = txLen
+        if sendLen > 256UL {
+            sendLen = 256UL
+        }
+        var i uint64 = 0UL
+        while i < sendLen {
+            let b = SipAbi.ReadU8(dirRingVaddr + SipServiceProtocol.RingPathOffset + i)
+            SipAbi.WriteU8(_sysResultVaddr + 0x400UL + i, b)
+            i = i + 1UL
+        }
+        SipAbi.WriteU64(_sysResultVaddr + 0x178UL, sendLen)
+        SipAbi.MemoryFence()
+        SipAbi.WriteU64(_sysResultVaddr + 0x180UL, 7UL)
+        SipAbi.MemoryFence()
+
+        while SipAbi.ReadU64(_sysResultVaddr + 0x180UL) != 0UL {
+            var wIdx uint64 = 0UL
+            let _ = SipAbi.WaitSetWait(0UL, _sysServiceEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
+            SipAbi.MemoryFence()
+        }
+
+        var rxCount = SipAbi.ReadU64(_sysResultVaddr + 0x178UL)
+        if rxCount > 24UL {
+            rxCount = 24UL
+        }
+        outRxCount = rxCount
+        var r uint64 = 0UL
+        while r < rxCount {
+            let v = uint64(SipAbi.ReadU8(_sysResultVaddr + 0x400UL + r))
+            if r < 8UL {
+                outW0 = outW0 | (v << int32(r * 8UL))
+            } else if r < 16UL {
+                outW1 = outW1 | (v << int32((r - 8UL) * 8UL))
+            } else {
+                outW2 = outW2 | (v << int32((r - 16UL) * 8UL))
+            }
+            r = r + 1UL
+        }
         return SipServiceProtocol.RpcOk
     }
 

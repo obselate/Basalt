@@ -437,6 +437,11 @@ namespace Basalt.Kernel.Arch
         /// <param name="length">Number of bytes to emit.</param>
         internal static void SerialWriteAsciiBuffer(byte* buffer, int length) => SerialPl011.WriteAsciiBuffer(buffer, length);
 
+        /// <summary>Attempts a non-blocking single-byte read from PL011.</summary>
+        /// <param name="value">Receives the dequeued byte on success, or 0 otherwise.</param>
+        /// <returns>True when a byte was read from PL011.</returns>
+        internal static bool TryReadSerialByte(out byte value) => SerialPl011.TryReadByte(out value);
+
         /// <summary>Writes a single byte directly to PL011 while the caller holds the serial lock.</summary>
         /// <param name="value">Byte to emit.</param>
         internal static void SerialWriteByteUnlocked(byte value) => SerialPl011.WriteByteUnlocked(value);

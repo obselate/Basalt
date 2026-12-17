@@ -320,16 +320,26 @@
       "title": "Multi-Volume Mount Table and /volumes/<label>",
       "area": "Storage & Volumes",
       "tier": "base",
-      "status": "missing",
+      "status": "verified",
       "owner": "FS.EXE + CONSOLE.EXE",
-      "currentState": "FS.EXE mounts one singleton root BasaltFS v2 volume while /volumes has no mount router.",
+      "currentState": "FS.EXE routes up to 4 secondary BasaltFS v2, read-only FAT32 (8.3 and VFAT LFN), and external KindFsDriver mounts under /volumes/<label> via VolumeMountTable with admin-gated FsOpMountVolume, FsOpUnmountVolume, and FsOpListMounts exposed through volume list, mount, and unmount.",
       "requirement": "Add volume list, mount, and unmount routing under /volumes/<label> for secondary disks, removable USB FAT32 drives, and KindFsDriver packages.",
       "files": [
         "user/Base/Basalt.Sip.Fs/FsProgram.gs",
         "user/Base/Basalt.Sip.Fs/BasaltFsVolume.gs",
+        "user/Base/Basalt.Sip.Fs/Fat32MountedVolume.gs",
+        "user/Base/Basalt.Sip.Fs/VolumeMountTable.gs",
         "user/Base/Basalt.ConsoleCore/CommandExecutor.gs"
       ],
       "codeAnchors": [
+        {
+          "file": "user/Base/Basalt.Sip.Fs/VolumeMountTable.gs",
+          "text": "public class VolumeMountTable"
+        },
+        {
+          "file": "user/Base/Basalt.Sip.Fs/Fat32MountedVolume.gs",
+          "text": "public class Fat32MountedVolume"
+        },
         {
           "file": "user/Base/Basalt.Sip.Fs/FsProgram.gs",
           "text": "let volume = BasaltFsVolume(dirEp, DirRingBase, preferredBackendTag)"
@@ -360,14 +370,21 @@
       "title": "Headless UART and Non-xHCI Laptop Input",
       "area": "Input & Console",
       "tier": "base",
-      "status": "missing",
+      "status": "verified",
       "owner": "CONSOLE.EXE",
-      "currentState": "CONSOLE.EXE parks indefinitely when hidEp == 0, leaving headless servers and non-USB laptop keyboards without console input.",
+      "currentState": "Ring 0 exposes non-blocking COM1 and PL011 UART RX via cmd 7, Supervisor gates DirOpConsoleSerialIo strictly on the privileged console channel, and CONSOLE.EXE decodes VT100/ANSI serial keys via UartAnsiDecoder while periodically re-probing HID.IN when hidEp == 0.",
       "requirement": "Provide serial UART console input for headless hosts and a clean input fallback when no USB xHCI keyboard is attached.",
       "files": [
+        "src/Basalt.Kernel/Arch/x86_64/SerialCom1.cs",
+        "src/Basalt.Kernel/Arch/Arm64/SerialPl011.cs",
+        "user/Base/Basalt.ConsoleCore/UartAnsiDecoder.gs",
         "user/Base/Basalt.Sip.Console/ConsoleProgram.gs"
       ],
       "codeAnchors": [
+        {
+          "file": "user/Base/Basalt.ConsoleCore/UartAnsiDecoder.gs",
+          "text": "public class UartAnsiDecoder"
+        },
         {
           "file": "user/Base/Basalt.Sip.Console/ConsoleProgram.gs",
           "text": "if hidEp == 0UL {"

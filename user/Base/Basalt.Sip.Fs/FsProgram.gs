@@ -61,7 +61,10 @@ public shared class FsProgram {
         let tscHz = SipAbi.ReadU64(CtrlRingBase + 0x40UL)
         UtcWallClock.InitializeFromPlatformExt(CtrlRingBase + SipServiceProtocol.PlatformExtCtrlRingOffset, tscHz)
         let volume = BasaltFsVolume(dirEp, DirRingBase, preferredBackendTag)
-        if !volume.InitializeAndMount() {
+        let mounts = VolumeMountTable(dirEp, DirRingBase)
+        if !volume.InitializeAndMount() || !mounts.Initialize() {
+            mounts.ShutdownAll()
+            SipHeap.Release(mounts)
             volume.Shutdown()
             SipHeap.Release(volume)
             CleanupBootstrap(childBootEp, ctrlRingVmo, dirEp, dirRingVmo, waitVmo, 0xDEAD3F02UL)
@@ -168,6 +171,7 @@ public shared class FsProgram {
                 if clientEp[s] != 0UL {
                     if SipAbi.FastChannelPoll(clientEp[s]) == -10L {
                         volume.OnClientDisconnected(s)
+                        mounts.OnClientDisconnected(s)
                         CloseClient(s, clientEp, clientRingVmo, clientRootInode, clientRights)
                         didWork = true
                     } else {
@@ -191,6 +195,7 @@ public shared class FsProgram {
                             var r3 uint64 = 0UL
                             let st = DispatchFsOp(
                                 volume,
+                                mounts,
                                 s,
                                 clientEp,
                                 clientRingVmo,
@@ -251,6 +256,7 @@ public shared class FsProgram {
                     while s < MaxClients {
                         if clientEp[s] != 0UL && SipAbi.FastChannelPoll(clientEp[s]) == -10L {
                             volume.OnClientDisconnected(s)
+                            mounts.OnClientDisconnected(s)
                             CloseClient(s, clientEp, clientRingVmo, clientRootInode, clientRights)
                         }
                         s = s + 1
@@ -272,13 +278,16 @@ public shared class FsProgram {
         SipHeap.Release(clientRingVmo)
         SipHeap.Release(clientRootInode)
         SipHeap.Release(clientRights)
+        mounts.ShutdownAll()
+        SipHeap.Release(mounts)
         volume.Shutdown()
         SipHeap.Release(volume)
         CleanupBootstrap(0UL, ctrlRingVmo, dirEp, dirRingVmo, waitVmo, 0UL)
     }
 
-    /// Dispatches one BasaltFS v2 client RPC while strictly enforcing the caller session's subtree root inode and capability rights mask.
-    /// @param volume Mounted BasaltFS v2 volume manager.
+    /// Dispatches one BasaltFS v2 client RPC while strictly enforcing the caller session's subtree root inode, multi-volume routing, and capability rights mask.
+    /// @param volume Mounted root BasaltFS v2 volume manager.
+    /// @param mounts Active multi-volume mount table for `/volumes/<label>`.
     /// @param slot Caller client session slot index (0..31).
     /// @param clientEp Active client endpoint handle table.
     /// @param clientRingVmo Active client ring VMO table.
@@ -299,6 +308,7 @@ public shared class FsProgram {
     /// @returns Signed RPC status code.
     private func DispatchFsOp(
         volume BasaltFsVolume,
+        mounts VolumeMountTable,
         slot int32,
         clientEp[]uint64,
         clientRingVmo[]uint64,
@@ -328,6 +338,46 @@ public shared class FsProgram {
         let canRead = (rights & SipServiceProtocol.FsSessionRightRead) != 0U
         let canWrite = (rights & SipServiceProtocol.FsSessionRightWrite) != 0U
         let isAdmin = (rights & SipServiceProtocol.FsSessionRightAdmin) != 0U
+        let isAdminRoot = isAdmin && rootIno == BasaltFsVolume.InodeRoot
+
+        if opCode == SipServiceProtocol.FsOpMountVolume {
+            return mounts.HandleMountVolume(
+                ep,
+                ringAddr,
+                isAdminRoot,
+                flags,
+                arg0,
+                arg1,
+                arg2,
+                name0,
+                name1,
+                out outR0,
+                out outR1
+            )
+        }
+        if opCode == SipServiceProtocol.FsOpUnmountVolume {
+            return mounts.HandleUnmountVolume(
+                ringAddr,
+                isAdminRoot,
+                flags,
+                name0,
+                name1,
+                clientEp,
+                clientRootInode,
+                MaxClients
+            )
+        }
+        if opCode == SipServiceProtocol.FsOpListMounts {
+            var outGrant uint64 = 0UL
+            if !SipServiceProtocol.RecvHandleBlocking(ep, out outGrant) {
+                return SipServiceProtocol.RpcErrInvalid
+            }
+            if !canRead {
+                let _ = SipAbi.CapRevoke(outGrant, 1UL)
+                return SipServiceProtocol.RpcErrDenied
+            }
+            return mounts.HandleListMounts(outGrant, out outR0)
+        }
 
         if opCode == SipServiceProtocol.FsOpStatVolume {
             if !canRead {
@@ -360,10 +410,12 @@ public shared class FsProgram {
                 }
                 return SipServiceProtocol.RpcErrInvalid
             }
-            if reqRights == 0U || (reqRights & (rights ^ 0xFFFFFFFFU)) != 0U || !volume.IsLiveDirectoryInSubtree(
-                targetDir,
-                rootIno
-            ) {
+            let validTarget = if SipServiceProtocol.IsMountedInode(targetDir) {
+                mounts.IsLiveMountedDirectoryInSubtree(targetDir, rootIno)
+            } else {
+                !SipServiceProtocol.IsMountedInode(rootIno) && volume.IsLiveDirectoryInSubtree(targetDir, rootIno)
+            }
+            if reqRights == 0U || (reqRights & (rights ^ 0xFFFFFFFFU)) != 0U || !validTarget {
                 let _ = SipAbi.CapRevoke(newEp, 0UL)
                 let _ = SipAbi.CapRevoke(newRing, 1UL)
                 return SipServiceProtocol.RpcErrDenied
@@ -383,6 +435,25 @@ public shared class FsProgram {
             if !canRead {
                 return SipServiceProtocol.RpcErrDenied
             }
+            var handled = false
+            var mountSt int32 = SipServiceProtocol.RpcOk
+            mounts.TryRouteLookupPath(
+                rootIno,
+                uint32(arg0),
+                flags,
+                ringAddr,
+                name0,
+                name1,
+                out handled,
+                out mountSt,
+                out outR0,
+                out outR1,
+                out outR2,
+                out outR3
+            )
+            if handled {
+                return mountSt
+            }
             return volume.LookupPath(
                 rootIno,
                 uint32(arg0),
@@ -394,6 +465,75 @@ public shared class FsProgram {
                 out outR1,
                 out outR2,
                 out outR3
+            )
+        }
+
+        if (opCode == SipServiceProtocol.FsOpWriteStreamChunk || opCode == SipServiceProtocol.FsOpCommitWriteStream) &&
+            (arg0 >> 16) != 0UL {
+            return mounts.DispatchMountedStreamOp(
+                slot,
+                ep,
+                canWrite,
+                opCode,
+                arg0,
+                arg1,
+                out outR0,
+                out outR1,
+                out outR2
+            )
+        }
+
+        let isListOp = opCode == SipServiceProtocol.FsOpListDir || opCode == SipServiceProtocol.FsOpListDirUtf8
+        let targetIno0 = if isListOp && arg0 == 0UL {
+            rootIno
+        } else {
+            uint32(arg0)
+        }
+        if opCode == SipServiceProtocol.FsOpRename {
+            let srcMnt = SipServiceProtocol.IsMountedInode(uint32(arg0))
+            let dstMnt = SipServiceProtocol.IsMountedInode(uint32(arg1))
+            if srcMnt != dstMnt {
+                return SipServiceProtocol.RpcErrInvalid
+            }
+        }
+        if IsInodeAddressedOp(opCode) && SipServiceProtocol.IsMountedInode(targetIno0) {
+            return mounts.DispatchMountedInodeOp(
+                slot,
+                ep,
+                rootIno,
+                canRead,
+                canWrite,
+                ringAddr,
+                opCode,
+                flags,
+                uint64(targetIno0),
+                arg1,
+                arg2,
+                name0,
+                name1,
+                out outR0,
+                out outR1,
+                out outR2,
+                out outR3
+            )
+        }
+
+        if isListOp && targetIno0 == BasaltFsVolume.InodeVolumes {
+            var outGrant uint64 = 0UL
+            if !SipServiceProtocol.RecvHandleBlocking(ep, out outGrant) {
+                return SipServiceProtocol.RpcErrInvalid
+            }
+            if !canRead || !volume.IsLiveDirectoryInSubtree(BasaltFsVolume.InodeVolumes, rootIno) {
+                let _ = SipAbi.CapRevoke(outGrant, 1UL)
+                return SipServiceProtocol.RpcErrDenied
+            }
+            return mounts.ListVolumesDirectory(
+                outGrant,
+                opCode == SipServiceProtocol.FsOpListDirUtf8,
+                arg1,
+                arg2,
+                out outR0,
+                out outR1
             )
         }
         if opCode == SipServiceProtocol.FsOpStatEntry {
@@ -534,6 +674,7 @@ public shared class FsProgram {
             if !canWrite && !isAdmin {
                 return SipServiceProtocol.RpcErrDenied
             }
+            mounts.SyncAll()
             let st = volume.SyncVolume()
             if st == SipServiceProtocol.RpcOk {
                 volume.StatVolume(out outR0, out outR1, out outR2, out outR3)
@@ -750,5 +891,30 @@ public shared class FsProgram {
             let _ = SipAbi.VmoUnmap(0UL, ctrlRingVmo, CtrlRingBase, 0UL, 4096UL)
             let _ = SipAbi.CapRevoke(ctrlRingVmo, 1UL)
         }
+    }
+
+    /// Reports whether <paramref name="opCode"/> addresses a directory or file inode in Arg0.
+    /// @param opCode Filesystem RPC opcode.
+    /// @returns True when Arg0 carries a target inode number rather than a volume control parameter.
+    private func IsInodeAddressedOp(opCode uint32) bool {
+        if opCode == SipServiceProtocol.FsOpStatEntry || opCode == SipServiceProtocol.FsOpQueryTimestamps {
+            return true
+        }
+        if opCode == SipServiceProtocol.FsOpMkdir || opCode == SipServiceProtocol.FsOpWriteFile {
+            return true
+        }
+        if opCode == SipServiceProtocol.FsOpReadFileRoVmo || opCode == SipServiceProtocol.FsOpReadRange {
+            return true
+        }
+        if opCode == SipServiceProtocol.FsOpListDir || opCode == SipServiceProtocol.FsOpListDirUtf8 {
+            return true
+        }
+        if opCode == SipServiceProtocol.FsOpOpenWriteStream || opCode == SipServiceProtocol.FsOpUnlink {
+            return true
+        }
+        if opCode == SipServiceProtocol.FsOpRmdir || opCode == SipServiceProtocol.FsOpRename {
+            return true
+        }
+        return false
     }
 }

@@ -119,6 +119,9 @@ public shared class SipServiceProtocol {
     /// Privileged console directory opcode granting a read-only leaf VMO for the staged kernel EFI binary (arg0=0) or a Base SIP image tag.
     public const DirOpGetBootImageVmo uint32 = 26U
 
+    /// Privileged console directory opcode transmitting optional serial echo bytes and draining non-blocking UART RX bytes via Ring 0.
+    public const DirOpConsoleSerialIo uint32 = 27U
+
     /// Control request flag authorizing non-destructive raw disk inspection and ESP/BasaltFS provisioning on an accepted block session.
     public const CtrlFlagAdminProvision uint32 = 1U
 
@@ -277,6 +280,70 @@ public shared class SipServiceProtocol {
 
     /// Admin-only BasaltFS v2 opcode updating the resident FS.EXE UTC wall clock anchor after an SNTP network sync.
     public const FsOpSetUtcClock uint32 = 23U
+
+    /// Admin-only FS.ROOT opcode mounting a secondary BasaltFS v2, read-only FAT32, or external KindFsDriver volume at `/volumes/<label>`.
+    public const FsOpMountVolume uint32 = 24U
+
+    /// Admin-only FS.ROOT opcode flushing and unmounting a previously mounted volume at `/volumes/<label>`.
+    public const FsOpUnmountVolume uint32 = 25U
+
+    /// FS.ROOT opcode enumerating active mounted volumes under `/volumes/<label>` into a caller-transferred output VMO grant.
+    public const FsOpListMounts uint32 = 26U
+
+    /// Request flag requesting a read-only mount on `FsOpMountVolume`.
+    public const FsFlagMountReadOnly uint32 = 16U
+
+    /// Request flag indicating `FsOpMountVolume` carries a caller-transferred RAM block device VMO instead of connecting to a `BLK.*` service tag.
+    public const FsFlagMountRamVmo uint32 = 32U
+
+    /// Mount filesystem kind selector requesting automatic superblock/BPB probing (`BasaltFS v2` then `FAT32`).
+    public const MountFsKindAuto uint32 = 0U
+
+    /// Mount filesystem kind selector for a secondary `BasaltFS v2` volume.
+    public const MountFsKindBasaltFs uint32 = 1U
+
+    /// Mount filesystem kind selector for a read-only `FAT32` volume.
+    public const MountFsKindFat32 uint32 = 2U
+
+    /// Mount filesystem kind selector for an external Ring-3 `KindFsDriver` session endpoint.
+    public const MountFsKindExternal uint32 = 3U
+
+    /// Bit 30 set on synthetic inode identifiers routed to a secondary mounted volume slot under `/volumes/<label>`.
+    public const MountedInodeBit uint32 = 0x40000000U
+
+    /// Fixed byte stride of one mount descriptor record returned by `FsOpListMounts` (64 bytes).
+    public const MountRecordBytes uint64 = 64UL
+
+    /// Encodes a zero-based mount slot index (`0..3`) and 24-bit local inode into a routed mounted inode identifier.
+    /// @param slot Zero-based mount table slot index (`0..3`).
+    /// @param localInode Local inode identifier inside the mounted volume (`1..0xFFFFFF`).
+    /// @returns Routed 32-bit inode identifier with <see cref="MountedInodeBit"/> set.
+    public func EncodeMountedInode(slot int32, localInode uint32) uint32 ->
+    MountedInodeBit | (uint32(slot + 1) << 24) | (localInode & 0x00FFFFFFU)
+
+    /// Returns true when <paramref name="inodeId"/> belongs to a secondary mounted volume under `/volumes/<label>`.
+    /// @param inodeId Candidate 32-bit inode identifier.
+    /// @returns True when <see cref="MountedInodeBit"/> is set.
+    public func IsMountedInode(inodeId uint32) bool -> (inodeId & MountedInodeBit) != 0U
+
+    /// Extracts the zero-based mount slot index (`0..3`) from a routed mounted inode identifier, or -1 if invalid.
+    /// @param inodeId Routed 32-bit inode identifier.
+    /// @returns Zero-based mount slot index (`0..3`), or -1 if not a valid mounted inode.
+    public func DecodeMountedSlot(inodeId uint32) int32 {
+        if (inodeId & MountedInodeBit) == 0U {
+            return -1
+        }
+        let encoded = int32((inodeId >> 24) & 0x3FU)
+        if encoded < 1 || encoded > 4 {
+            return -1
+        }
+        return encoded - 1
+    }
+
+    /// Extracts the 24-bit local inode identifier from a routed mounted inode identifier.
+    /// @param inodeId Routed 32-bit inode identifier.
+    /// @returns Local 24-bit inode identifier.
+    public func DecodeMountedLocalInode(inodeId uint32) uint32 -> inodeId & 0x00FFFFFFU
 
     /// Byte offset inside NET.EXE and FS.EXE control rings where Supervisor stages a 128-byte BasaltBootPlatformExt copy prior to launch.
     public const PlatformExtCtrlRingOffset uint64 = 0x900UL

@@ -1971,7 +1971,323 @@ public class CommandExecutor {
             return
         }
 
-        result.SetError("Unknown volume verb. Try: status, sync, format confirm:yes")
+        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "list") {
+            ExecuteVolumeList(result)
+            return
+        }
+
+        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "mount") {
+            ExecuteVolumeMount(line, st, result)
+            return
+        }
+
+        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "unmount") {
+            ExecuteVolumeUnmount(line, st, result)
+            return
+        }
+
+        result.SetError("Unknown volume verb. Try: status, list, mount, unmount, sync, format confirm:yes")
+    }
+
+    /// Executes `volume list`, displaying the root `/` volume and all active `/volumes/<label>` mounts via `FsOpListMounts`.
+    /// @param result Output structured table.
+    private func ExecuteVolumeList(result ConsoleTable) void {
+        result.Reset(ConsoleTable.KindTable)
+        let _ = result.AddColumn("mount", false)
+        let _ = result.AddColumn("fs", false)
+        let _ = result.AddColumn("mode", false)
+        let _ = result.AddColumn("backend", false)
+        let _ = result.AddColumn("capacity", true)
+
+        var totalB uint64 = 0UL
+        var usedB uint64 = 0UL
+        var inodes uint64 = 0UL
+        var gen uint64 = 0UL
+        let _ = SipServiceProtocol.CallSessionBlocking(
+            Ctx.FsEp,
+            Ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpStatVolume,
+            0U,
+            Ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out totalB,
+            out usedB,
+            out inodes,
+            out gen
+        )
+        let rootRow = result.AddRow()
+        if rootRow >= 0 {
+            result.SetCellLiteral(rootRow, 0, "/", 0UL)
+            result.SetCellLiteral(rootRow, 1, "basaltfs", 1UL)
+            result.SetCellLiteral(rootRow, 2, "rw", 0UL)
+            let rootBk = if CachedVolumeKind == 4U {
+                "BLK.AHCI"
+            } else if CachedVolumeKind == 2U {
+                "BLK.USB"
+            } else {
+                "BLK.NVME"
+            }
+            result.SetCellLiteral(rootRow, 3, rootBk, 0UL)
+            let capBuf = [32]uint8{}
+            var capLen int32 = 0
+            TextBuf.AppendHumanBytes(capBuf, ref capLen, 32, totalB * 4096UL)
+            result.SetCellSlice(rootRow, 4, capBuf, 0, capLen, totalB * 4096UL)
+            SipHeap.Release(capBuf)
+        }
+
+        var outVmo uint64 = 0UL
+        var outGrant uint64 = 0UL
+        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoCreate(4096UL, out outVmo) != 0L || SipAbi.VmoGrant(outVmo, rwGrant, out outGrant) != 0L {
+            if outVmo != 0UL {
+                let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            }
+            return
+        }
+        if !SipServiceProtocol.SendHandleBlocking(Ctx.FsEp, outGrant) {
+            let _ = SipAbi.CapRevoke(outVmo, 1UL)
+            return
+        }
+        var mCount uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let listSt = SipServiceProtocol.CallSessionBlocking(
+            Ctx.FsEp,
+            Ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpListMounts,
+            0U,
+            Ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out mCount,
+            out r1,
+            out r2,
+            out r3
+        )
+        var mapped uint64 = 0UL
+        let mapSt = if listSt == SipServiceProtocol.RpcOk {
+            SipAbi.VmoMap(0UL, outVmo, ScratchBase, 0UL, 4096UL, SipAbi.ProtRead, out mapped)
+        } else {
+            -1L
+        }
+        if mapSt == 0L {
+            let tmp = [48]uint8{}
+            var i uint64 = 0UL
+            while i < mCount && i < 4UL {
+                let rec = ScratchBase + (i * SipServiceProtocol.MountRecordBytes)
+                let fsKind = SipAbi.ReadU32(rec + 0x00UL)
+                let isRo = SipAbi.ReadU32(rec + 0x04UL)
+                let bTag = SipAbi.ReadU64(rec + 0x08UL)
+                let mBlocks = SipAbi.ReadU64(rec + 0x10UL)
+                let lblLen = int32(SipAbi.ReadU16(rec + 0x24UL))
+                let row = result.AddRow()
+                if row >= 0 {
+                    var pLen int32 = 0
+                    TextBuf.AppendLiteral(tmp, ref pLen, 48, "/volumes/")
+                    var c int32 = 0
+                    while c < lblLen && c < 24 && pLen < 48 {
+                        tmp[pLen] = SipAbi.ReadU8(rec + 0x28UL + uint64(c))
+                        pLen = pLen + 1
+                        c = c + 1
+                    }
+                    result.SetCellSlice(row, 0, tmp, 0, pLen, i + 1UL)
+                    let fsName = if fsKind == SipServiceProtocol.MountFsKindBasaltFs {
+                        "basaltfs"
+                    } else if fsKind == SipServiceProtocol.MountFsKindFat32 {
+                        "fat32"
+                    } else {
+                        "external"
+                    }
+                    result.SetCellLiteral(row, 1, fsName, uint64(fsKind))
+                    let modeName = if isRo != 0U {
+                        "ro"
+                    } else {
+                        "rw"
+                    }
+                    result.SetCellLiteral(row, 2, modeName, uint64(isRo))
+                    var tLen int32 = 0
+                    TextBuf.AppendTag8(tmp, ref tLen, 48, bTag)
+                    result.SetCellSlice(row, 3, tmp, 0, tLen, bTag)
+                    var cLen int32 = 0
+                    TextBuf.AppendHumanBytes(tmp, ref cLen, 48, mBlocks * 4096UL)
+                    result.SetCellSlice(row, 4, tmp, 0, cLen, mBlocks * 4096UL)
+                }
+                i = i + 1UL
+            }
+            SipHeap.Release(tmp)
+            let _ = SipAbi.VmoUnmap(0UL, outVmo, ScratchBase, 0UL, 4096UL)
+        }
+        let _ = SipAbi.CapRevoke(outVmo, 1UL)
+    }
+
+    /// Executes `volume mount <label> [backend:usb|ahci|nvme] [fstype:auto|basaltfs|fat32] [ro:true]`.
+    /// @param line Input command line buffer.
+    /// @param st Parsed command stage.
+    /// @param result Output text or error result.
+    private func ExecuteVolumeMount(line[]uint8, st ParsedCommandStage, result ConsoleTable) void {
+        if st.TargetTok < 0 {
+            result.SetError(
+                "Usage: volume mount <label> [backend:usb|ahci|nvme] [fstype:auto|basaltfs|fat32] [ro:true]"
+            )
+            return
+        }
+        let lOff = st.TokOffs[st.TargetTok]
+        let lLen = st.TokLens[st.TargetTok]
+        if lLen <= 0 || lLen > 31 || !SipServiceProtocol.WriteRingPathSlice(Ctx.FsRingVaddr, line, lOff, lLen) {
+            result.SetError("Invalid mount label")
+            return
+        }
+
+        var backendTag = SipServiceProtocol.ServiceTagBlockUsb
+        var optOff int32 = 0
+        var optLen int32 = 0
+        if st.TryGetOption(line, "backend", out optOff, out optLen) {
+            if TextBuf.EqualsIgnoreCase(line, optOff, optLen, "nvme") || TextBuf.EqualsIgnoreCase(
+                line,
+                optOff,
+                optLen,
+                "BLK.NVME"
+            ) {
+                backendTag = SipServiceProtocol.ServiceTagBlockNvme
+            } else if TextBuf.EqualsIgnoreCase(line, optOff, optLen, "ahci") || TextBuf.EqualsIgnoreCase(
+                line,
+                optOff,
+                optLen,
+                "BLK.AHCI"
+            ) {
+                backendTag = SipServiceProtocol.ServiceTagBlockAhci
+            } else if TextBuf.EqualsIgnoreCase(line, optOff, optLen, "usb") || TextBuf.EqualsIgnoreCase(
+                line,
+                optOff,
+                optLen,
+                "BLK.USB"
+            ) {
+                backendTag = SipServiceProtocol.ServiceTagBlockUsb
+            } else {
+                backendTag = TextBuf.EncodeUpperTag8(line, optOff, optLen)
+            }
+        }
+
+        var fsKind = SipServiceProtocol.MountFsKindAuto
+        if st.TryGetOption(line, "fstype", out optOff, out optLen) {
+            if TextBuf.EqualsIgnoreCase(line, optOff, optLen, "basaltfs") {
+                fsKind = SipServiceProtocol.MountFsKindBasaltFs
+            } else if TextBuf.EqualsIgnoreCase(line, optOff, optLen, "fat32") {
+                fsKind = SipServiceProtocol.MountFsKindFat32
+            } else if TextBuf.EqualsIgnoreCase(line, optOff, optLen, "auto") {
+                fsKind = SipServiceProtocol.MountFsKindAuto
+            } else {
+                result.SetError("Unsupported fstype. Try: auto, basaltfs, fat32")
+                return
+            }
+        }
+
+        var reqFlags = SipServiceProtocol.FsFlagRingPath
+        if st.TryGetOption(line, "ro", out optOff, out optLen) {
+            var roBool = false
+            if TextBuf.TryParseBool(line, optOff, optLen, out roBool) && roBool {
+                reqFlags = reqFlags | SipServiceProtocol.FsFlagMountReadOnly
+            }
+        }
+
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let rpcSt = SipServiceProtocol.CallSessionBlocking(
+            Ctx.FsEp,
+            Ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpMountVolume,
+            reqFlags,
+            Ctx.AllocReqId(),
+            backendTag,
+            uint64(fsKind),
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(lLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if rpcSt != SipServiceProtocol.RpcOk {
+            if rpcSt == SipServiceProtocol.RpcErrExists {
+                result.SetError("Mount label already active")
+            } else if rpcSt == SipServiceProtocol.RpcErrUnsupportedFormat {
+                result.SetError("Unrecognized or unavailable filesystem on target backend")
+            } else if rpcSt == SipServiceProtocol.RpcErrNoSpace {
+                result.SetError("Maximum 4 mounted volumes reached")
+            } else {
+                result.SetError("Volume mount failed")
+            }
+            return
+        }
+        result.SetText("Volume mounted cleanly under /volumes/")
+    }
+
+    /// Executes `volume unmount <label>`, flushing and detaching a mounted volume under `/volumes/<label>`.
+    /// @param line Input command line buffer.
+    /// @param st Parsed command stage.
+    /// @param result Output text or error result.
+    private func ExecuteVolumeUnmount(line[]uint8, st ParsedCommandStage, result ConsoleTable) void {
+        if st.TargetTok < 0 {
+            result.SetError("Usage: volume unmount <label>")
+            return
+        }
+        let lOff = st.TokOffs[st.TargetTok]
+        let lLen = st.TokLens[st.TargetTok]
+        if lLen <= 0 || lLen > 31 || !SipServiceProtocol.WriteRingPathSlice(Ctx.FsRingVaddr, line, lOff, lLen) {
+            result.SetError("Invalid mount label")
+            return
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let rpcSt = SipServiceProtocol.CallSessionBlocking(
+            Ctx.FsEp,
+            Ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpUnmountVolume,
+            SipServiceProtocol.FsFlagRingPath,
+            Ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(lLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if rpcSt != SipServiceProtocol.RpcOk {
+            if rpcSt == SipServiceProtocol.RpcErrExists {
+                result.SetError("Volume is busy (open scoped session or write stream)")
+            } else if rpcSt == SipServiceProtocol.RpcErrNotFound {
+                result.SetError("Mount label not found")
+            } else {
+                result.SetError("Volume unmount failed")
+            }
+            return
+        }
+        if SipServiceProtocol.IsMountedInode(CwdInode) {
+            CwdInode = 1U
+            CwdPath[0] = 47U
+            CwdPathLen = 1
+        }
+        result.SetText("Volume unmounted cleanly")
     }
 
     /// Executes the `file` noun (`list`, `cd`, `read`, `write`, `mkdir`, `copy`, `move`, `remove`, `hash`).

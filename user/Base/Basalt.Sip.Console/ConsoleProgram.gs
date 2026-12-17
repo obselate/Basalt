@@ -90,6 +90,18 @@ public shared class ConsoleProgram {
     /// Reusable scratch buffer for header status formatting.
     private var _hdrTmp[]uint8 = [160]uint8{}
 
+    /// Reusable VT100/ANSI escape decoder for headless and fallback UART serial console input.
+    private var _uartDecoder UartAnsiDecoder = UartAnsiDecoder()
+
+    /// True once serial UART input has been observed so console output and prompt lines echo back over UART.
+    private var _uartEchoActive bool = false
+
+    /// Count of console log lines already echoed to the serial UART stream.
+    private var _uartEmittedLines int32 = 0
+
+    /// Reusable 256-byte serial echo scratch buffer.
+    private var _uartTxBuf[]uint8 = [256]uint8{}
+
     /// Primary SIP entry point invoked by SipStart with the Supervisor bootstrap channel handle in slot 0.
     /// @param childBootEp Packed bootstrap channel endpoint handle connected to Supervisor.
     /// @param reserved Unused secondary entry argument.
@@ -236,10 +248,44 @@ public shared class ConsoleProgram {
         SipAbi.MemoryFence()
         let _ = SipAbi.RingSignal(childBootEp)
 
+        _uartEmittedLines = log.TotalLines
+        let pollTicks = if tscHz >= 1000UL {
+            tscHz / 100UL
+        } else {
+            20000000UL
+        }
+        var probeCounter uint32 = 0U
+
         while true {
+            var dirty = false
+            let uartGot = PollUartSerialInput(ctx, tscHz, exec, log, parsed, cmdResult, ref dirty)
+
             if hidEp == 0UL {
-                var wIdx uint64 = 0UL
-                let _ = SipAbi.WaitSetWait(0UL, dirEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
+                probeCounter = probeCounter + 1U
+                if probeCounter >= 50U {
+                    probeCounter = 0U
+                    let _ = ShellServiceConnector.ConnectService(
+                        dirEp,
+                        DirRingBase,
+                        InputNetworkProtocol.ServiceTagHidIn,
+                        HidRingBase,
+                        ctx.AllocReqId(),
+                        out hidEp,
+                        out hidRingVmo
+                    )
+                }
+                if dirty {
+                    if _hasGop {
+                        RenderAndBlit(exec, log, bootInfoBase)
+                    }
+                    if _uartEchoActive {
+                        FlushUartLogAndPrompt(ctx, exec, log)
+                    }
+                }
+                if !uartGot {
+                    var wIdx uint64 = 0UL
+                    let _ = SipAbi.WaitSetWait(0UL, 0UL, 0UL, SipAbi.WaitAny, pollTicks, out wIdx)
+                }
                 continue
             }
 
@@ -253,7 +299,7 @@ public shared class ConsoleProgram {
                 InputNetworkProtocol.HidOpAwaitEvents,
                 0U,
                 ctx.AllocReqId(),
-                1UL,
+                0UL,
                 0UL,
                 0UL,
                 0UL,
@@ -264,24 +310,173 @@ public shared class ConsoleProgram {
                 out e2,
                 out e3
             )
-            if hSt != SipServiceProtocol.RpcOk {
-                let _ = SipAbi.ThreadYield()
-                continue
+            var hidGot = false
+            if hSt == SipServiceProtocol.RpcOk {
+                let ev0 = uint32(e0 & 0xFFFFFFFFUL)
+                let ev1 = uint32(e0 >> 32)
+                if ev0 != 0U {
+                    hidGot = true
+                    HandleKeyEvent(ev0, tscHz, exec, log, parsed, cmdResult, ref dirty)
+                }
+                if ev1 != 0U {
+                    hidGot = true
+                    HandleKeyEvent(ev1, tscHz, exec, log, parsed, cmdResult, ref dirty)
+                }
             }
-
-            var dirty = false
-            let ev0 = uint32(e0 & 0xFFFFFFFFUL)
-            let ev1 = uint32(e0 >> 32)
-            if ev0 != 0U {
-                HandleKeyEvent(ev0, tscHz, exec, log, parsed, cmdResult, ref dirty)
+            if dirty {
+                if _hasGop {
+                    RenderAndBlit(exec, log, bootInfoBase)
+                }
+                if _uartEchoActive {
+                    FlushUartLogAndPrompt(ctx, exec, log)
+                }
             }
-            if ev1 != 0U {
-                HandleKeyEvent(ev1, tscHz, exec, log, parsed, cmdResult, ref dirty)
-            }
-            if dirty && _hasGop {
-                RenderAndBlit(exec, log, bootInfoBase)
+            if !uartGot && !hidGot {
+                var wIdx uint64 = 0UL
+                let _ = SipAbi.WaitSetWait(0UL, 0UL, 0UL, SipAbi.WaitAny, pollTicks, out wIdx)
             }
         }
+    }
+
+    /// Drains non-blocking serial UART RX bytes through Supervisor's privileged `DirOpConsoleSerialIo` RPC and dispatches decoded VT100/ANSI key events.
+    /// @param ctx Active shell IPC context.
+    /// @param tscHz Platform calibrated TSC frequency in Hz.
+    /// @param exec Active command executor.
+    /// @param log Console output line log.
+    /// @param parsed Reusable parsed command line buffer.
+    /// @param cmdResult Reusable command output table.
+    /// @param dirty Set true when console display or UART echo requires refresh.
+    /// @returns True when at least one UART byte was received.
+    private func PollUartSerialInput(
+        ctx ShellContext,
+        tscHz uint64,
+        exec CommandExecutor,
+        log ConsoleLineLog,
+        parsed ParsedCommandLine,
+        cmdResult ConsoleTable,
+        ref dirty bool
+    ) bool {
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            ctx.DirEp,
+            ctx.DirRingVaddr,
+            SipServiceProtocol.DirOpConsoleSerialIo,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st != SipServiceProtocol.RpcOk || r0 == 0UL {
+            return false
+        }
+        _uartEchoActive = true
+        let count = if r0 > 24UL {
+            24UL
+        } else {
+            r0
+        }
+        var i uint64 = 0UL
+        while i < count {
+            let word = if i < 8UL {
+                r1
+            } else if i < 16UL {
+                r2
+            } else {
+                r3
+            }
+            let shift = int32((i & 7UL) * 8UL)
+            let b = uint8((word >> shift) & 0xFFUL)
+            let ev = _uartDecoder.FeedByte(b)
+            if ev != 0U {
+                HandleKeyEvent(ev, tscHz, exec, log, parsed, cmdResult, ref dirty)
+            }
+            i = i + 1UL
+        }
+        return true
+    }
+
+    /// Emits newly appended console log lines and the current prompt line over UART when serial console echo is active.
+    /// @param ctx Active shell IPC context.
+    /// @param exec Active command executor.
+    /// @param log Console output line log.
+    private func FlushUartLogAndPrompt(ctx ShellContext, exec CommandExecutor, log ConsoleLineLog) void {
+        if log.TotalLines < _uartEmittedLines {
+            _uartEmittedLines = 0
+        }
+        if log.TotalLines - _uartEmittedLines > ConsoleLineLog.MaxLines {
+            _uartEmittedLines = log.TotalLines - ConsoleLineLog.MaxLines
+        }
+        while _uartEmittedLines < log.TotalLines {
+            let slot = _uartEmittedLines % ConsoleLineLog.MaxLines
+            let lineLen = log.Lens[slot]
+            var txLen int32 = 0
+            TextBuf.AppendSlice(_uartTxBuf, ref txLen, 250, log.Chars, slot * ConsoleLineLog.LineCols, lineLen)
+            TextBuf.AppendByte(_uartTxBuf, ref txLen, 256, 13U)
+            TextBuf.AppendByte(_uartTxBuf, ref txLen, 256, 10U)
+            SendUartTxSlice(ctx, _uartTxBuf, txLen)
+            _uartEmittedLines = _uartEmittedLines + 1
+        }
+        var pLen int32 = 0
+        TextBuf.AppendByte(_uartTxBuf, ref pLen, 256, 13U)
+        TextBuf.AppendSlice(_uartTxBuf, ref pLen, 256, exec.CwdPath, 0, exec.CwdPathLen)
+        TextBuf.AppendLiteral(_uartTxBuf, ref pLen, 256, " > ")
+        TextBuf.AppendSlice(_uartTxBuf, ref pLen, 256, _inputBuf, 0, _inputLen)
+        TextBuf.AppendByte(_uartTxBuf, ref pLen, 256, 27U)
+        TextBuf.AppendLiteral(_uartTxBuf, ref pLen, 256, "[K")
+        SendUartTxSlice(ctx, _uartTxBuf, pLen)
+    }
+
+    /// Transmits up to 256 ASCII bytes over Supervisor's privileged `DirOpConsoleSerialIo` channel.
+    /// @param ctx Active shell IPC context.
+    /// @param buf Source ASCII buffer.
+    /// @param len Valid byte count to transmit.
+    private func SendUartTxSlice(ctx ShellContext, buf[]uint8, len int32) void {
+        if len <= 0 {
+            return
+        }
+        let sendLen = if len > 256 {
+            256
+        } else {
+            len
+        }
+        var i int32 = 0
+        while i < sendLen {
+            SipAbi.WriteU8(ctx.DirRingVaddr + SipServiceProtocol.RingPathOffset + uint64(i), buf[i])
+            i = i + 1
+        }
+        SipAbi.MemoryFence()
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let _ = SipServiceProtocol.CallSessionBlocking(
+            ctx.DirEp,
+            ctx.DirRingVaddr,
+            SipServiceProtocol.DirOpConsoleSerialIo,
+            0U,
+            ctx.AllocReqId(),
+            uint64(sendLen),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
     }
 
     /// Processes one packed USB HID key event (low 16 bits key code, high 16 bits modifier bitmask).

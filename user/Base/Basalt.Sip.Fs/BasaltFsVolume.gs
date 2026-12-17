@@ -27,13 +27,13 @@ public class BasaltFsVolume {
     public const InodeVolumes uint32 = 6U
 
     /// Virtual base address for the client-owned 4 KB block-service session ring.
-    private const BlkRingBase uint64 = 0x0000008003030000UL
+    private let BlkRingBase uint64
 
     /// Virtual base address for the 4 KB internal UTF-8 path and name scratch VMO.
-    private const PathScratchBase uint64 = 0x0000008003040000UL
+    private let PathScratchBase uint64
 
     /// Virtual base address for the 2 MB DMA staging and metadata cache VMO (512 pages).
-    private const DmaStagingBase uint64 = 0x0000008003400000UL
+    private let DmaStagingBase uint64
 
     /// Total byte length of the DMA staging and metadata cache VMO (2 MB = 512 pages).
     private const DmaStagingBytes uint64 = 2097152UL
@@ -48,7 +48,19 @@ public class BasaltFsVolume {
     private const MaxTransferChunkBlocks4K uint32 = 128U
 
     /// Virtual scratch window for mapping caller file/list/stream VMOs (64 MB window).
-    private const ClientScratchBase uint64 = 0x0000008004000000UL
+    private let ClientScratchBase uint64
+
+    /// Virtual base address for an optional RAM-backed block device VMO mapping (up to 16 MB).
+    private let _ramMapBase uint64
+
+    /// Optional caller-transferred RAM block device VMO handle for secondary RAM mounts, or 0 for `BLK.*`.
+    private var _ramVmo uint64
+
+    /// Byte length of <see cref="_ramVmo"/> when non-zero (4 KB-aligned).
+    private let _ramBytes uint64
+
+    /// True when this mounted volume enforces strict read-only access.
+    private let _readOnly bool
 
     /// Maximum single-VMO whole-file byte size supported by FsOpWriteFile and FsOpReadFileRoVmo (64 MB).
     private const MaxWholeFileBytes uint64 = 67108864UL
@@ -128,11 +140,72 @@ public class BasaltFsVolume {
     /// Next circular FIFO eviction cursor inside <see cref="_cacheInode"/>.
     private var _cacheFifoNext int32
 
-    /// Initializes a new unmounted BasaltFS v2 volume manager bound to the Supervisor directory channel.
+    /// Initializes a new unmounted root BasaltFS v2 volume manager bound to the Supervisor directory channel.
     /// @param dirEp Supervisor directory channel endpoint handle.
     /// @param dirRingVaddr Mapped virtual base address of the Supervisor directory ring.
     /// @param preferredBackendTag Preferred block service tag (BLK.AHCI, BLK.USB, or 0 for BLK.NVME).
     public init(dirEp uint64, dirRingVaddr uint64, preferredBackendTag uint64) {
+        BlkRingBase = 0x0000008003030000UL
+        PathScratchBase = 0x0000008003040000UL
+        DmaStagingBase = 0x0000008003400000UL
+        ClientScratchBase = 0x0000008004000000UL
+        _ramMapBase = 0x0000008008000000UL
+        _ramVmo = 0UL
+        _ramBytes = 0UL
+        _readOnly = false
+        _dirEp = dirEp
+        _dirRingVaddr = dirRingVaddr
+        _backendServiceTag = if preferredBackendTag != 0UL {
+            preferredBackendTag
+        } else {
+            SipServiceProtocol.ServiceTagBlockNvme
+        }
+        _backendSerial = 0UL
+        _nextReqId = 1UL
+        _blkEp = 0UL
+        _blkRingVmo = 0UL
+        _dmaVmo = 0UL
+        _pathScratchVmo = 0UL
+        _dmaBufSlot = 0UL
+        _backendBlocks4K = 0UL
+        _generation = 0UL
+        _metaCache = MetadataBlockCache(this, DmaStagingBase)
+        _alloc = AllocationGroupAllocator(_metaCache)
+        _inodes = InodeTree(_metaCache, _alloc)
+        _dirs = DirectoryTree(_metaCache, _alloc)
+        _streams = FsWriteStreamTable()
+        _cacheInode = [128]uint32{}
+        _cacheVmo = [128]uint64{}
+        _cacheHash = [256]int32{}
+        _cacheFifoNext = 0
+    }
+
+    /// Initializes a secondary mounted BasaltFS v2 volume manager isolated at slot offset <paramref name="slotIndex"/> (`1..4`).
+    /// @param dirEp Supervisor directory channel endpoint handle.
+    /// @param dirRingVaddr Mapped virtual base address of the Supervisor directory ring.
+    /// @param preferredBackendTag Preferred block service tag (BLK.NVME, BLK.AHCI, BLK.USB, or 0 for RAM VMO).
+    /// @param slotIndex Disjoint virtual-address slot index (`1..4`).
+    /// @param ramVmo Optional caller-transferred RAM block device VMO handle, or 0 for `BLK.*`.
+    /// @param ramBytes Byte length of <paramref name="ramVmo"/> (4 KB-aligned), or 0.
+    /// @param readOnly True to enforce strict read-only mount semantics.
+    public init(
+        dirEp uint64,
+        dirRingVaddr uint64,
+        preferredBackendTag uint64,
+        slotIndex int32,
+        ramVmo uint64,
+        ramBytes uint64,
+        readOnly bool
+    ) {
+        let slotOff = uint64(slotIndex) * 0x10000000UL
+        BlkRingBase = 0x0000008003030000UL + slotOff
+        PathScratchBase = 0x0000008003040000UL + slotOff
+        DmaStagingBase = 0x0000008003400000UL + slotOff
+        ClientScratchBase = 0x0000008004000000UL + slotOff
+        _ramMapBase = 0x0000008008000000UL + slotOff
+        _ramVmo = ramVmo
+        _ramBytes = ramBytes
+        _readOnly = readOnly
         _dirEp = dirEp
         _dirRingVaddr = dirRingVaddr
         _backendServiceTag = if preferredBackendTag != 0UL {
@@ -162,7 +235,12 @@ public class BasaltFsVolume {
 
     /// Allocates internal VMOs, connects to the authorized block driver, and mounts or auto-formats BasaltFS v2.
     /// @returns True when the volume is mounted and ready for filesystem operations.
-    public func InitializeAndMount() bool {
+    public func InitializeAndMount() bool -> InitializeSecondaryMount(true)
+
+    /// Allocates internal VMOs, attaches the block backend or RAM VMO, and mounts BasaltFS v2 with optional initial format.
+    /// @param allowFormat True to format a clean BasaltFS v2 volume when neither superblock is valid and the mount is writable.
+    /// @returns True when the volume is mounted and ready for filesystem operations.
+    public func InitializeSecondaryMount(allowFormat bool) bool {
         var mapped uint64 = 0UL
         if SipAbi.VmoCreate(DmaStagingBytes, out _dmaVmo) != 0L || SipAbi.VmoMap(
             0UL,
@@ -189,7 +267,28 @@ public class BasaltFsVolume {
         if !ConnectBlockService() {
             return false
         }
-        return MountOrFormatInternal(true)
+        return MountOrFormatInternal(allowFormat && !_readOnly)
+    }
+
+    /// Returns true when this volume was mounted read-only.
+    /// @returns True if read-only.
+    public func IsReadOnly() bool -> _readOnly
+
+    /// Returns the active block service tag backing this volume.
+    /// @returns 8-byte ASCII block service tag.
+    public func GetBackendTag() uint64 -> _backendServiceTag
+
+    /// Returns true when at least one uncommitted write stream is open on this volume.
+    /// @returns True if any write stream slot is active.
+    public func HasActiveStreams() bool {
+        var i int32 = 0
+        while i < FsWriteStreamTable.MaxStreams {
+            if _streams.Active[i] != 0U {
+                return true
+            }
+            i = i + 1
+        }
+        return false
     }
 
     /// Checks whether <paramref name="inodeId"/> is an active directory inside <paramref name="scopedRootInode"/>.
@@ -1838,8 +1937,15 @@ public class BasaltFsVolume {
 
     /// Flushes any pending writes, closes cached VMOs, disconnects the block driver, and releases internal resources cleanly.
     public func Shutdown() void {
-        let _ = SyncVolume()
+        if !_readOnly {
+            let _ = SyncVolume()
+        }
         InvalidateAllCaches()
+        if _ramVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, _ramVmo, _ramMapBase, 0UL, _ramBytes)
+            let _ = SipAbi.CapRevoke(_ramVmo, 1UL)
+            _ramVmo = 0UL
+        }
         if _blkEp != 0UL {
             var r0 uint64 = 0UL
             var r1 uint64 = 0UL
@@ -2288,6 +2394,23 @@ public class BasaltFsVolume {
     /// Connects to the authorized block driver via Supervisor and registers the 2 MB DMA staging VMO.
     /// @returns True when connected, geometry queried, and DMA VMO registered.
     private func ConnectBlockService() bool {
+        if _ramVmo != 0UL {
+            if _ramBytes < 65536UL || _ramBytes > 16777216UL || (_ramBytes & 4095UL) != 0UL {
+                return false
+            }
+            let prot = if _readOnly {
+                SipAbi.ProtRead
+            } else {
+                SipAbi.ProtReadWrite
+            }
+            var mapped uint64 = 0UL
+            if SipAbi.VmoMap(0UL, _ramVmo, _ramMapBase, 0UL, _ramBytes, prot, out mapped) != 0L {
+                return false
+            }
+            _backendBlocks4K = _ramBytes / 4096UL
+            _backendSerial = SipServiceProtocol.RamDiskSerialMagic
+            return true
+        }
         var attempt int32 = 0
         while attempt < 32 {
             DisconnectBlockSession()
@@ -2457,6 +2580,29 @@ public class BasaltFsVolume {
         startBlock4K uint64,
         blockCount uint32
     ) bool {
+        if _ramVmo != 0UL {
+            if blockCount == 0U {
+                return true
+            }
+            let byteOff = startBlock4K * 4096UL
+            let byteLen = uint64(blockCount) * 4096UL
+            if byteOff > _ramBytes || byteLen > (_ramBytes - byteOff) {
+                return false
+            }
+            let stagingAddr = DmaStagingBase + (stagingPage * 4096UL)
+            if opCode == SipServiceProtocol.BlkOpReadBlocks {
+                SipAbi.MemCopy(stagingAddr, _ramMapBase + byteOff, byteLen)
+                return true
+            }
+            if opCode == SipServiceProtocol.BlkOpWriteBlocks {
+                if _readOnly {
+                    return false
+                }
+                SipAbi.MemCopy(_ramMapBase + byteOff, stagingAddr, byteLen)
+                return true
+            }
+            return false
+        }
         var attempt int32 = 0
         while attempt < 4 {
             if _blkEp == 0UL && !ConnectBlockService() {
@@ -2502,6 +2648,10 @@ public class BasaltFsVolume {
     /// Issues BlkOpFlush to the connected block driver with automatic reconnect on driver respawn.
     /// @returns True when flush completed cleanly.
     private func FlushDisk() bool {
+        if _ramVmo != 0UL {
+            SipAbi.MemoryFence()
+            return true
+        }
         var attempt int32 = 0
         while attempt < 3 {
             if _blkEp == 0UL && !ConnectBlockService() {
