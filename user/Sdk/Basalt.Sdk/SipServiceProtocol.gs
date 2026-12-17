@@ -98,6 +98,9 @@ public shared class SipServiceProtocol {
     /// RPC status code indicating a TLS 1.3 protocol handshake or AEAD record verification failure.
     public const RpcErrTlsHandshakeFailed int32 = -18
 
+    /// RPC status code indicating an X.509 certificate notBefore/notAfter validity window check failed against UTC wall-clock time.
+    public const RpcErrTlsCertExpired int32 = -19
+
     /// Directory opcode requesting brokered peer-to-peer connection to a registered service tag.
     public const DirOpConnect uint32 = 1U
 
@@ -268,6 +271,15 @@ public shared class SipServiceProtocol {
 
     /// Admin-only BasaltFS v2 opcode setting the allocation group rover hint and returning the mounted allocation group count.
     public const FsOpSetAllocGroupHint uint32 = 21U
+
+    /// BasaltFS v2 opcode querying 40-bit createdUtcSec and modifiedUtcSec timestamps for an inode inside the caller subtree.
+    public const FsOpQueryTimestamps uint32 = 22U
+
+    /// Admin-only BasaltFS v2 opcode updating the resident FS.EXE UTC wall clock anchor after an SNTP network sync.
+    public const FsOpSetUtcClock uint32 = 23U
+
+    /// Byte offset inside NET.EXE and FS.EXE control rings where Supervisor stages a 128-byte BasaltBootPlatformExt copy prior to launch.
+    public const PlatformExtCtrlRingOffset uint64 = 0x900UL
 
     /// Controlled admin-only fault-injection opcode simulating mid-commit power loss tearing and disk remount recovery.
     public const FsOpSimulatePowerLoss uint32 = 250U

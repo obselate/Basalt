@@ -249,6 +249,25 @@ SipRdtsc:
     mrs x0, cntpct_el0
     ret
 
+.global SipTryCpuRandom64
+SipTryCpuRandom64:
+    tst x0, #2
+    b.eq .Lsip_rng_none
+    mov w3, #10
+.Lsip_rndr_loop:
+    .inst 0xD53B2402
+    b.ne .Lsip_rng_ok
+    yield
+    subs w3, w3, #1
+    b.ne .Lsip_rndr_loop
+.Lsip_rng_none:
+    mov w0, wzr
+    ret
+.Lsip_rng_ok:
+    str x2, [x1]
+    mov w0, #1
+    ret
+
 .global RhpAssignRefArm64
 .global RhpCheckedAssignRefArm64
 RhpAssignRefArm64:

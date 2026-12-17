@@ -308,6 +308,10 @@ public shared class CommandCompleter {
             if n > 0 {
                 return n
             }
+            n = MatchLiteralPrefix("stat", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
             return MatchLiteralPrefix("open", buf, vOff, vLen, dst, cap)
         }
         if TextBuf.EqualsIgnoreCase(buf, nOff, nLen, "window") {
@@ -384,7 +388,11 @@ public shared class CommandCompleter {
             if n > 0 {
                 return n
             }
-            return MatchLiteralPrefix("fetch", buf, vOff, vLen, dst, cap)
+            n = MatchLiteralPrefix("fetch", buf, vOff, vLen, dst, cap)
+            if n > 0 {
+                return n
+            }
+            return MatchLiteralPrefix("time", buf, vOff, vLen, dst, cap)
         }
         if TextBuf.EqualsIgnoreCase(buf, nOff, nLen, "install") {
             var n = MatchLiteralPrefix("status", buf, vOff, vLen, dst, cap)

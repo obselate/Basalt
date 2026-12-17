@@ -28,9 +28,6 @@ public shared class Tls13Client {
     /// Backing 64 KB TLS working VMO handle.
     private var _workVmo uint64 = 0UL
 
-    /// Monotonic entropy counter mixed into ClientHello random and X25519 ephemeral key generation.
-    private var _rngCounter uint64 = 1UL
-
     /// Active server read traffic key (16 or 32 bytes).
     private var _readKey[]uint8 = [32]uint8{}
 
@@ -84,9 +81,6 @@ public shared class Tls13Client {
 
     /// Reusable 12-byte outbound TLS record AEAD nonce buffer.
     private var _txNonce[]uint8 = [12]uint8{}
-
-    /// Reusable 32-byte per-handshake entropy seed buffer.
-    private var _genSeed[]uint8 = [32]uint8{}
 
     /// Reusable 16-byte HKDF secret label buffer.
     private var _hkdfLbl[]uint8 = [16]uint8{}
@@ -1119,31 +1113,11 @@ public shared class Tls13Client {
         Sha256And512.HkdfExpandLabelSha256(baseSecret, _hkdfFinLbl, 8, _hkdfEmpty, 0, outKey, 32)
     }
 
-    /// Generates 32 bytes of per-handshake entropy via SHA-256 over TSC, NIC MAC, local IP, domain tag, and monotonic counter.
+    /// Generates 32 cryptographically strong bytes from the hardware-seeded fast-key-erasure ChaCha20 CSPRNG.
     /// @param domainTag 64-bit domain separation constant.
     /// @param out32 32-byte output array.
     private func GenerateEntropy32(domainTag uint64, out32[]uint8) void {
-        let t = SipAbi.ReadTsc()
-        let c = _rngCounter
-        _rngCounter = _rngCounter + 1UL
-        let m = NetLinkManager.Mac48 ^ (uint64(IpStackState.LocalIpv4) << 16)
-        WriteU64Arr(_genSeed, 0, t)
-        WriteU64Arr(_genSeed, 8, domainTag)
-        WriteU64Arr(_genSeed, 16, m)
-        WriteU64Arr(_genSeed, 24, c)
-        Sha256And512.Sha256Array(_genSeed, 0, 32, out32)
-    }
-
-    /// Writes a 64-bit little-endian integer into <paramref name="arr"/> at <paramref name="off"/>.
-    /// @param arr Destination byte array.
-    /// @param off Byte offset.
-    /// @param val 64-bit integer value.
-    private func WriteU64Arr(arr[]uint8, off int32, val uint64) void {
-        var i int32 = 0
-        while i < 8 {
-            arr[off + i] = uint8((val >> (i * 8)) & 0xFFUL)
-            i = i + 1
-        }
+        HardwareCsprng.FillBytes32(domainTag, out32)
     }
 
     /// Reads a 24-bit big-endian integer from mapped memory at <paramref name="addr"/>.

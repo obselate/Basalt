@@ -94,6 +94,44 @@ namespace Basalt.Kernel.Arch
             CpuNative.WriteMsr(HwpPowerPolicy.MsrHwpRequest, updatedRequest);
         }
 
+        /// <summary>Gets the bitmask of detected x86_64 CPU hardware RNG instructions (RDRAND and RDSEED).</summary>
+        internal static uint HardwareEntropyFlags
+        {
+            get
+            {
+                uint flags = 0u;
+                if (CpuIdFloor.HasRdRand)
+                {
+                    flags |= UefiEntropyAndTime.EntropySourceCpuRng;
+                }
+                if (CpuIdFloor.HasRdSeed)
+                {
+                    flags |= UefiEntropyAndTime.EntropySourceCpuRdSeed;
+                }
+                return flags;
+            }
+        }
+
+        /// <summary>Attempts to sample one 64-bit hardware random word via RDSEED (preferred) or RDRAND on x86_64.</summary>
+        /// <param name="value">Receives the sampled 64-bit word on success, or 0 otherwise.</param>
+        /// <returns>True when a hardware random word was produced.</returns>
+        internal static bool TryReadHardwareRandom64(out ulong value)
+        {
+            ulong sampled = 0UL;
+            if (CpuIdFloor.HasRdSeed && CpuNative.TryRdSeed64(&sampled) != 0u)
+            {
+                value = sampled;
+                return true;
+            }
+            if (CpuIdFloor.HasRdRand && CpuNative.TryRdRand64(&sampled) != 0u)
+            {
+                value = sampled;
+                return true;
+            }
+            value = 0UL;
+            return false;
+        }
+
         /// <summary>Verifies the baseline x86-64-v1 CPUID floor and ACPI RSDP.</summary>
         /// <param name="systemTable">UEFI System Table pointer.</param>
         /// <returns>True when mandatory x86_64 baseline features and ACPI RSDP are valid.</returns>

@@ -439,5 +439,19 @@ namespace Basalt.Kernel.Arch
         /// <summary>Disables interrupts and executes HLT in an infinite loop.</summary>
         [DllImport("boot_trap", EntryPoint = "AsmHaltLoop")]
         internal static extern void HaltLoop();
+
+        /// <summary>Attempts to read one 64-bit hardware random value via RDRAND with bounded retries.</summary>
+        /// <param name="outValue">Pointer receiving the 64-bit hardware random word on success.</param>
+        /// <returns>Non-zero when RDRAND succeeded, or 0 on retry exhaustion.</returns>
+        [SuppressGCTransition]
+        [DllImport("boot_trap", EntryPoint = "AsmTryRdRand64")]
+        internal static extern uint TryRdRand64(ulong* outValue);
+
+        /// <summary>Attempts to read one 64-bit hardware seed word via RDSEED with bounded retries.</summary>
+        /// <param name="outValue">Pointer receiving the 64-bit hardware entropy seed on success.</param>
+        /// <returns>Non-zero when RDSEED succeeded, or 0 on retry exhaustion.</returns>
+        [SuppressGCTransition]
+        [DllImport("boot_trap", EntryPoint = "AsmTryRdSeed64")]
+        internal static extern uint TryRdSeed64(ulong* outValue);
     }
 }

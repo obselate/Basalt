@@ -89,6 +89,24 @@ namespace Basalt.Kernel.Arch
         {
         }
 
+        /// <summary>Gets the bitmask of detected ARM64 CPU hardware RNG instructions (FEAT_RNG RNDR).</summary>
+        internal static uint HardwareEntropyFlags => Arm64CpuFloor.HasRndr ? UefiEntropyAndTime.EntropySourceCpuRng : 0u;
+
+        /// <summary>Attempts to sample one 64-bit hardware random word via ARMv8.5-RNG RNDR when FEAT_RNG is present.</summary>
+        /// <param name="value">Receives the sampled 64-bit word on success, or 0 otherwise.</param>
+        /// <returns>True when RNDR succeeded.</returns>
+        internal static bool TryReadHardwareRandom64(out ulong value)
+        {
+            ulong sampled = 0UL;
+            if (Arm64CpuFloor.HasRndr && CpuNative.TryRndr64(&sampled) != 0u)
+            {
+                value = sampled;
+                return true;
+            }
+            value = 0UL;
+            return false;
+        }
+
         /// <summary>Verifies the baseline ARMv8.0-A 4 KB granule floor and ACPI RSDP.</summary>
         /// <param name="systemTable">UEFI System Table pointer.</param>
         /// <returns>True when mandatory ARM64 features and ACPI RSDP are valid.</returns>

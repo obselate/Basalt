@@ -102,10 +102,65 @@ namespace Basalt.Kernel.Uefi
         internal EfiConfigurationTable* ConfigurationTable;
     }
 
+    /// <summary>Represents the 16-byte UEFI EFI_TIME calendar timestamp returned by EFI_RUNTIME_SERVICES.GetTime.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct EfiTime
+    {
+        /// <summary>Gregorian year in the range 1900 to 9999.</summary>
+        internal ushort Year;
+
+        /// <summary>Month of the year in the range 1 to 12.</summary>
+        internal byte Month;
+
+        /// <summary>Day of the month in the range 1 to 31.</summary>
+        internal byte Day;
+
+        /// <summary>Hour of the day in the range 0 to 23.</summary>
+        internal byte Hour;
+
+        /// <summary>Minute of the hour in the range 0 to 59.</summary>
+        internal byte Minute;
+
+        /// <summary>Second of the minute in the range 0 to 59 (or 60 for a leap second).</summary>
+        internal byte Second;
+
+        /// <summary>Firmware alignment padding byte 1.</summary>
+        internal byte Pad1;
+
+        /// <summary>Fractional nanoseconds in the range 0 to 999,999,999.</summary>
+        internal uint Nanosecond;
+
+        /// <summary>Offset in minutes from UTC (-1440 to 1440), or 0x07FF when unspecified.</summary>
+        internal short TimeZone;
+
+        /// <summary>UEFI daylight saving time flags.</summary>
+        internal byte Daylight;
+
+        /// <summary>Firmware alignment padding byte 2.</summary>
+        internal byte Pad2;
+    }
+
+    /// <summary>Minimal projection of the UEFI 2.x EFI_RNG_PROTOCOL interface for pre-ExitBootServices hardware entropy capture.</summary>
+    [StructLayout(LayoutKind.Explicit)]
+    internal unsafe struct EfiRngProtocol
+    {
+        /// <summary>Opaque function pointer for EFI_RNG_PROTOCOL.GetInfo.</summary>
+        [FieldOffset(0)]
+        internal void* GetInfo;
+
+        /// <summary>Function pointer for EFI_RNG_PROTOCOL.GetRNG filling a caller buffer with hardware random bytes.</summary>
+        [FieldOffset(8)]
+        internal delegate* unmanaged<EfiRngProtocol*, EfiGuid*, nuint, byte*, ulong> GetRng;
+    }
+
     /// <summary>Minimal projection of the UEFI 2.x EFI_RUNTIME_SERVICES dispatch table used strictly prior to ExitBootServices.</summary>
     [StructLayout(LayoutKind.Explicit)]
     internal unsafe struct EfiRuntimeServices
     {
+        /// <summary>Function pointer for EFI_RUNTIME_SERVICES.GetTime reading the platform hardware RTC prior to ExitBootServices.</summary>
+        [FieldOffset(24)]
+        internal delegate* unmanaged<EfiTime*, void*, ulong> GetTime;
+
         /// <summary>Function pointer for EFI_RUNTIME_SERVICES.GetVariable.</summary>
         [FieldOffset(72)]
         internal delegate* unmanaged<char*, EfiGuid*, uint*, nuint*, void*, ulong> GetVariable;
@@ -405,6 +460,16 @@ namespace Basalt.Kernel.Uefi
             Data3 = 0x4F53,
             D0 = 0x80, D1 = 0x00, D2 = 0x42, D3 = 0x41,
             D4 = 0x53, D5 = 0x41, D6 = 0x4C, D7 = 0x54
+        };
+
+        /// <summary>Gets the UEFI Random Number Generator Protocol GUID (3152BCA5-EADE-433D-862E-C01CDC291F44).</summary>
+        internal static EfiGuid RngProtocol => new EfiGuid
+        {
+            Data1 = 0x3152BCA5,
+            Data2 = 0xEADE,
+            Data3 = 0x433D,
+            D0 = 0x86, D1 = 0x2E, D2 = 0xC0, D3 = 0x1C,
+            D4 = 0xDC, D5 = 0x29, D6 = 0x1F, D7 = 0x44
         };
     }
 }

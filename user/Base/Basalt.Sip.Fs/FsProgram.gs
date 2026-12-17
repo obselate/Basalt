@@ -58,6 +58,8 @@ public shared class FsProgram {
 
         SipAbi.MemoryFence()
         let preferredBackendTag = SipAbi.ReadU64(CtrlRingBase + 0x38UL)
+        let tscHz = SipAbi.ReadU64(CtrlRingBase + 0x40UL)
+        UtcWallClock.InitializeFromPlatformExt(CtrlRingBase + SipServiceProtocol.PlatformExtCtrlRingOffset, tscHz)
         let volume = BasaltFsVolume(dirEp, DirRingBase, preferredBackendTag)
         if !volume.InitializeAndMount() {
             volume.Shutdown()
@@ -399,6 +401,24 @@ public shared class FsProgram {
                 return SipServiceProtocol.RpcErrDenied
             }
             return volume.StatEntry(rootIno, uint32(arg0), out outR0, out outR1, out outR2, out outR3)
+        }
+        if opCode == SipServiceProtocol.FsOpQueryTimestamps {
+            if !canRead {
+                return SipServiceProtocol.RpcErrDenied
+            }
+            return volume.QueryTimestamps(rootIno, uint32(arg0), out outR0, out outR1, out outR2, out outR3)
+        }
+        if opCode == SipServiceProtocol.FsOpSetUtcClock {
+            if !isAdmin {
+                return SipServiceProtocol.RpcErrDenied
+            }
+            if arg0 == 0UL {
+                return SipServiceProtocol.RpcErrInvalid
+            }
+            UtcWallClock.UpdateFromSntp(arg0, SipAbi.ReadTsc())
+            outR0 = UtcWallClock.NowUnixSeconds()
+            outR1 = uint64(UtcWallClock.SourceFlags)
+            return SipServiceProtocol.RpcOk
         }
         if opCode == SipServiceProtocol.FsOpMkdir {
             if !canWrite || !volume.IsInSubtree(uint32(arg0), rootIno) {

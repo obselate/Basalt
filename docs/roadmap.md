@@ -25,8 +25,8 @@ All Base OS gaps, current hard limits, and package-tier exclusions are tracked i
 
 | ID | Status | Owner | Remaining Base OS Requirement |
 |---|---|---|---|
-| `sec-csprng` | Missing | `BOOT*.EFI`, `NET.EXE`, `SUPERVISOR.EXE` | Seed `BasaltBootInfo` via `EFI_RNG_PROTOCOL` and mix `RDRAND`/`RDSEED`/`RNDR` into a reseeded CSPRNG (replacing `TSC + MAC + counter` hashing in `Tls13Client`) |
-| `sec-utc-clock` | Missing | `BOOT*.EFI`, `NET.EXE`, `FS.EXE` | Capture UEFI `GetTime` at boot, add SNTP sync in `NET.EXE`, stamp `BasaltFS v2` inodes, and check X.509 expiry against UTC |
+| `sec-csprng` | Verified | `BOOT*.EFI`, `NET.EXE`, `SUPERVISOR.EXE` | Implemented: `BasaltBootPlatformExt` seeds Ring-3 fast-key-erasure ChaCha20 `HardwareCsprng` from `EFI_RNG_PROTOCOL` and CPU `RDSEED`/`RDRAND`/`RNDR` |
+| `sec-utc-clock` | Verified | `BOOT*.EFI`, `NET.EXE`, `FS.EXE` | Implemented: UEFI `GetTime` boot anchor, RFC 4330 SNTPv4 (`net time`), X.509 `notBefore`/`notAfter` UTC enforcement, and 40-bit `BasaltFS v2` inode timestamps |
 | `pkg-kindapp-cli` | Missing | `CONSOLE.EXE`, `SUPERVISOR.EXE` | Implement foreground native `KindApp` execution (`pkg run`) with scoped capabilities and console stdin/stdout ring piping |
 | `fs-multi-volume` | Missing | `FS.EXE`, `CONSOLE.EXE` | Add `/volumes/<label>` mount table (`volume list`, `mount`, `unmount`) for secondary disks, removable FAT32 USB drives, and `KindFsDriver` packages |
 | `pkg-remote-catalog` | Missing | `CONSOLE.EXE`, `SUPERVISOR.EXE` | Add signed remote catalog index lookup (`pkg sync`, `pkg search`, `pkg install <publisher>.<name>`) |

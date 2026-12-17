@@ -56,8 +56,10 @@ public shared class NetCommandHandler {
             ExecutePing(exec.Ctx, netEp, line, st, result)
         } else if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "fetch") {
             ExecuteFetch(exec, netEp, line, st, result)
+        } else if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "time") {
+            ExecuteTime(exec, netEp, line, st, result)
         } else {
-            result.SetError("Unknown net verb. Try: status, dhcp, dns, ping, fetch")
+            result.SetError("Unknown net verb. Try: status, dhcp, dns, ping, fetch, time")
         }
 
         let _ = SipAbi.CapRevoke(netEp, 0UL)
@@ -611,6 +613,137 @@ public shared class NetCommandHandler {
             outPathLen = end - p
         }
         return true
+    }
+
+    /// Executes `net time [server-ip]` running an RFC 4330 SNTPv4 UDP port 123 sync and propagating the UTC anchor to FS.ROOT.
+    /// @param exec Owning CommandExecutor providing IPC handles.
+    /// @param netEp Connected NET.IP client channel endpoint.
+    /// @param line Command line buffer.
+    /// @param st Parsed command stage.
+    /// @param result Output key-value table.
+    private func ExecuteTime(
+        exec CommandExecutor,
+        netEp uint64,
+        line[]uint8,
+        st ParsedCommandStage,
+        result ConsoleTable
+    ) void {
+        var serverIp uint32 = 0U
+        if st.TargetTok >= 0 {
+            let tOff = st.TokOffs[st.TargetTok]
+            let tLen = st.TokLens[st.TargetTok]
+            if !SipServiceProtocol.WriteRingPathSlice(NetRingVaddr, line, tOff, tLen) {
+                result.SetError("Usage: net time [host-or-ipv4]")
+                return
+            }
+            var d0 uint64 = 0UL
+            var d1 uint64 = 0UL
+            var d2 uint64 = 0UL
+            var d3 uint64 = 0UL
+            let dSt = SipServiceProtocol.CallSessionBlocking(
+                netEp,
+                NetRingVaddr,
+                InputNetworkProtocol.NetOpResolveDns,
+                0U,
+                exec.Ctx.AllocReqId(),
+                uint64(tLen),
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                out d0,
+                out d1,
+                out d2,
+                out d3
+            )
+            if dSt != SipServiceProtocol.RpcOk || d0 == 0UL {
+                result.SetError("Unable to resolve SNTP time server")
+                return
+            }
+            serverIp = uint32(d0 & 0xFFFFFFFFUL)
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let stRpc = SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetRingVaddr,
+            InputNetworkProtocol.NetOpSntpSync,
+            0U,
+            exec.Ctx.AllocReqId(),
+            uint64(serverIp),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if stRpc != SipServiceProtocol.RpcOk {
+            result.SetError("SNTPv4 time sync failed (UDP port 123 timeout or invalid reply)")
+            return
+        }
+        if exec.Ctx.FsEp != 0UL && r0 > 0UL {
+            var f0 uint64 = 0UL
+            var f1 uint64 = 0UL
+            var f2 uint64 = 0UL
+            var f3 uint64 = 0UL
+            let _ = SipServiceProtocol.CallSessionBlocking(
+                exec.Ctx.FsEp,
+                exec.Ctx.FsRingVaddr,
+                SipServiceProtocol.FsOpSetUtcClock,
+                0U,
+                exec.Ctx.AllocReqId(),
+                r0,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                out f0,
+                out f1,
+                out f2,
+                out f3
+            )
+        }
+        if exec.Ctx.DirEp != 0UL && r0 > 0UL {
+            var s0 uint64 = 0UL
+            var s1 uint64 = 0UL
+            var s2 uint64 = 0UL
+            var s3 uint64 = 0UL
+            let _ = SipServiceProtocol.CallSessionBlocking(
+                exec.Ctx.DirEp,
+                exec.Ctx.DirRingVaddr,
+                SipServiceProtocol.DirOpSystemControl,
+                0U,
+                exec.Ctx.AllocReqId(),
+                9UL,
+                r0,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                out s0,
+                out s1,
+                out s2,
+                out s3
+            )
+        }
+        result.Reset(ConsoleTable.KindKeyValue)
+        let _ = result.AddColumn("field", false)
+        let _ = result.AddColumn("value", false)
+        let isoBuf = [24]uint8{}
+        let isoLen = UtcWallClock.FormatIso8601Utc(r0, isoBuf, 0)
+        AddKvSlice(result, "utc_time", isoBuf, 0, isoLen)
+        AddKvU64(result, "unix_seconds", r0)
+        AddKvU64(result, "stratum", r1)
+        AddKvU64(result, "rtt_us", r2)
+        AddKvHex(result, "clock_flags", r3, 8)
     }
 
     /// Maps an InputNetworkProtocol.NicKind* value to a concise human-readable driver label.

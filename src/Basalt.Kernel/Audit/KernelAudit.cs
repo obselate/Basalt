@@ -71,7 +71,8 @@ namespace Basalt.Kernel.Audit
                 sizeof(FrozenTaskSnapshot) != 192 ||
                 sizeof(BasaltBootInfoHeader) != 128 ||
                 sizeof(BasaltBootDeviceEntry) != 128 ||
-                sizeof(BasaltBootImageEntry) != 32)
+                sizeof(BasaltBootImageEntry) != 32 ||
+                sizeof(BasaltBootPlatformExt) != 128)
             {
                 return false;
             }

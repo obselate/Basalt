@@ -274,6 +274,14 @@ public shared class SipAbi {
     @SuppressGCTransition
     public func ReadTsc() uint64;
 
+    /// Attempts to sample one 64-bit hardware random word via CPU RDSEED/RDRAND (x64) or FEAT_RNG RNDR (ARM64) gated by <paramref name="allowFlags"/>.
+    /// @param allowFlags Entropy source flags published in BasaltBootPlatformExt (bit 1 = CPU RNG, bit 2 = RDSEED).
+    /// @param value Receives the sampled 64-bit hardware random word on success.
+    /// @returns Non-zero when hardware entropy was produced, or 0 when unavailable or exhausted.
+    @DllImport("sip_abi", EntryPoint: "SipTryCpuRandom64")
+    @SuppressGCTransition
+    public func TryCpuRandom64(allowFlags uint64, out value uint64) uint32;
+
     /// Allocates a zero-filled Virtual Memory Object (Call 0).
     /// @param byteLength Requested size in bytes rounded up to 4 KB pages.
     /// @param vmoHandle Receives the created 64-bit capability handle.

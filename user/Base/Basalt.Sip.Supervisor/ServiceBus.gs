@@ -202,6 +202,12 @@ public shared class ServiceBus {
     /// Root supervisor result telemetry VMO virtual base address used for Ring-0 system commands.
     private var _sysResultVaddr uint64 = 0UL
 
+    /// Mapped readable virtual address of BasaltBootPlatformExt forwarded to FS.EXE and queried via system status.
+    private var _platformExtVaddr uint64 = 0UL
+
+    /// Calibrated hardware cycle frequency in Hertz captured from BasaltBootInfo.
+    private var _tscHz uint64 = 2000000000UL
+
     /// Running monotonic control-RPC correlation counter.
     private var _nextCtrlReqId uint64 = 1UL
 
@@ -313,6 +319,7 @@ public shared class ServiceBus {
         _fsHealthy = 0U
         _sysServiceEp = 0UL
         _sysResultVaddr = resultVaddr
+        InitializePlatformEntropyAndClock(bootInfoVaddr)
 
         let iommuActive = SipAbi.ReadU8(bootInfoVaddr + 0x1CUL)
         if iommuActive == 0U {
@@ -1038,6 +1045,7 @@ public shared class ServiceBus {
         _fsHealthy = 0U
         _sysServiceEp = 0UL
         _sysResultVaddr = resultVaddr
+        InitializePlatformEntropyAndClock(bootInfoVaddr)
 
         if SipAbi.ReadU8(bootInfoVaddr + 0x1CUL) == 0U {
             return false
@@ -2074,6 +2082,8 @@ public shared class ServiceBus {
 
         SipAbi.MemZero(FsCtrlRingBase, 4096UL)
         SipAbi.WriteU64(FsCtrlRingBase + 0x38UL, _fsPreferredBackend)
+        SipAbi.WriteU64(FsCtrlRingBase + 0x40UL, _tscHz)
+        HardwareCsprng.CopyPlatformExt(_platformExtVaddr, FsCtrlRingBase + SipServiceProtocol.PlatformExtCtrlRingOffset)
         SipServiceProtocol.InitSessionRing(FsDirRingBase, 1U)
 
         _fsLaunchTag = 0x3B020001UL + uint64(_fsRestartCount)
@@ -3005,7 +3015,42 @@ public shared class ServiceBus {
             return SipServiceProtocol.RpcOk
         }
 
+        if cmd == 8UL {
+            outR0 = UtcWallClock.NowUnixSeconds()
+            outR1 = uint64(HardwareCsprng.EntropyFlags) | (uint64(UtcWallClock.SourceFlags) << 32)
+            outR2 = UtcWallClock.BootUtcSeconds
+            outR3 = _tscHz
+            return SipServiceProtocol.RpcOk
+        }
+
+        if cmd == 9UL {
+            if callerDirEp == 0UL || callerDirEp != _privilegedShellDirEp {
+                return SipServiceProtocol.RpcErrDenied
+            }
+            if writeVmoFlag == 0UL {
+                return SipServiceProtocol.RpcErrInvalid
+            }
+            UtcWallClock.UpdateFromSntp(writeVmoFlag, SipAbi.ReadTsc())
+            outR0 = UtcWallClock.NowUnixSeconds()
+            outR1 = uint64(UtcWallClock.SourceFlags)
+            return SipServiceProtocol.RpcOk
+        }
+
         return SipServiceProtocol.RpcErrInvalid
+    }
+
+    /// Initializes Supervisor's CSPRNG and monotonic UTC clock from the BasaltBootPlatformExt trailer.
+    /// @param bootInfoVaddr Mapped readable virtual base address of BasaltBootInfo v1.
+    private func InitializePlatformEntropyAndClock(bootInfoVaddr uint64) void {
+        let rawTsc = SipAbi.ReadU64(bootInfoVaddr + 0x10UL)
+        _tscHz = if rawTsc >= 1000000UL {
+            rawTsc
+        } else {
+            2000000000UL
+        }
+        _platformExtVaddr = HardwareCsprng.FindPlatformExt(bootInfoVaddr)
+        let _ = HardwareCsprng.SeedFromPlatformExt(_platformExtVaddr)
+        UtcWallClock.InitializeFromPlatformExt(_platformExtVaddr, _tscHz)
     }
 
     /// Returns a bitmask of live hardware subsystem probes (bit 0=NVMe, 1=AHCI, 2=xHCI, 3=NET, 4=GOP, 5=SecBoot, 6=ReadOnlyCompat).

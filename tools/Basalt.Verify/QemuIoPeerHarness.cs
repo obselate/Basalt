@@ -415,6 +415,26 @@ namespace Basalt.Verify
                 return;
             }
 
+            if (dstPort == 123 && payLen >= 48)
+            {
+                byte[] ntpResp = new byte[48];
+                ntpResp[0] = 0x24;
+                ntpResp[1] = 2;
+                ntpResp[2] = 6;
+                ntpResp[3] = 0xEC;
+                ntpResp[12] = (byte)'B';
+                ntpResp[13] = (byte)'S';
+                ntpResp[14] = (byte)'L';
+                ntpResp[15] = (byte)'T';
+                const uint deterministicNtpSec = 4006497600u;
+                WriteBe32(ntpResp, 16, deterministicNtpSec);
+                Buffer.BlockCopy(frame, payOff + 40, ntpResp, 24, 8);
+                WriteBe32(ntpResp, 32, deterministicNtpSec);
+                WriteBe32(ntpResp, 40, deterministicNtpSec);
+                SendUdpPacket(guestMac, localIp, guestIp, 123, srcPort, ntpResp, remoteEp);
+                return;
+            }
+
             if (dstPort != 9100 || payLen != HidTriggerPayload.Length)
             {
                 return;
@@ -612,7 +632,7 @@ namespace Basalt.Verify
         {
             ushort srcPort = ReadBe16(frame, tcpOff);
             ushort dstPort = ReadBe16(frame, tcpOff + 2);
-            bool supported = dstPort is 9101 or 9102 or 53 or 443 or 8443 or 8444 or 8445 or 8446;
+            bool supported = dstPort is 9101 or 9102 or 53 or 443 or 8443 or 8444 or 8445 or 8446 or 8447;
             if (!supported)
             {
                 return;
@@ -642,7 +662,7 @@ namespace Basalt.Verify
                     RemoteEp = remoteEp
                 };
                 Buffer.BlockCopy(guestMac, 0, sess.GuestMac, 0, 6);
-                sess.TlsServer = dstPort is 443 or 8443 or 8444 or 8445 or 8446
+                sess.TlsServer = dstPort is 443 or 8443 or 8444 or 8445 or 8446 or 8447
                     ? new Tls13TestServer(dstPort, () => sess.PendingHttpsCompletion = true)
                     : null;
                 _tcpSessions[key] = sess;

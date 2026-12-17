@@ -306,6 +306,93 @@ public shared class NetworkSecurityRunner {
             return 0xDEAD9126UL
         }
 
+        if SipServiceProtocol.CallSessionBlocking(
+            ctx.DirEp,
+            ctx.DirRingVaddr,
+            SipServiceProtocol.DirOpSystemControl,
+            0U,
+            ctx.AllocReqId(),
+            8UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcOk {
+            return 0xDEAD9127UL
+        }
+        let rngSampleA = HardwareCsprng.NextU64(0x5155414C30303031UL)
+        let rngSampleB = HardwareCsprng.NextU64(0x5155414C30303032UL)
+        if rngSampleA == 0UL || rngSampleB == 0UL || rngSampleA == rngSampleB {
+            return 0xDEAD9128UL
+        }
+
+        if SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetSecRingBase,
+            InputNetworkProtocol.NetOpSntpSync,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcOk ||
+            r0 != 1797508800UL ||
+            r1 != 2UL ||
+            (r3 & uint64(UtcWallClock.SourceSntpSync)) == 0UL {
+            return 0xDEAD9129UL
+        }
+
+        if SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetSecRingBase,
+            InputNetworkProtocol.NetOpQueryClock,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcOk ||
+            r0 < 1797508800UL ||
+            (r1 & uint64(UtcWallClock.SourceSntpSync)) == 0UL {
+            return 0xDEAD912AUL
+        }
+
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            8447U,
+            "pkg.basalt.os",
+            "/v1/index.json",
+            0U,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrTlsCertExpired {
+            return 0xDEAD912BUL
+        }
+
         return 0UL
     }
 

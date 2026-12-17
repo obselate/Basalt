@@ -73,6 +73,9 @@ public shared class IoServiceHost {
     /// Calibrated TSC frequency in Hz from BasaltBootInfo passed to XHCI.EXE for bounded timeouts.
     private var _tscHz uint64 = 2000000000UL
 
+    /// Mapped readable virtual address of BasaltBootPlatformExt forwarded to NET.EXE at startup, or 0 if absent.
+    private var _platformExtVaddr uint64 = 0UL
+
     /// Non-zero when profile=hwcheck read-only lockout is active for XHCI.EXE.
     private var _readOnlyCompat uint32 = 0U
 
@@ -242,6 +245,7 @@ public shared class IoServiceHost {
         } else {
             2000000000UL
         }
+        _platformExtVaddr = HardwareCsprng.FindPlatformExt(bootInfoVaddr)
 
         if FindSupportedPciNic(bootInfoVaddr) {
             NetPresent = 1U
@@ -1091,6 +1095,10 @@ public shared class IoServiceHost {
             SipAbi.WriteU64(NetCtrlRingBase + 0x50UL, _netBar4Size)
             SipAbi.WriteU64(NetCtrlRingBase + 0x58UL, _netMsixVectors)
         }
+        HardwareCsprng.CopyPlatformExt(
+            _platformExtVaddr,
+            NetCtrlRingBase + SipServiceProtocol.PlatformExtCtrlRingOffset
+        )
         SipAbi.MemoryFence()
 
         NetLaunchTag = 0x3E020001UL + uint64(NetRestartCount)

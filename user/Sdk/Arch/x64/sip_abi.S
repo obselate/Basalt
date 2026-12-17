@@ -242,6 +242,37 @@ SipRdtsc:
     or rax, rdx
     ret
 
+.global SipTryCpuRandom64
+SipTryCpuRandom64:
+    test rcx, 6
+    jz .Lsip_rng_none
+    test rcx, 4
+    jz .Lsip_try_rdrand
+    mov r8d, 8
+.Lsip_rdseed_loop:
+    rdseed rax
+    jc .Lsip_rng_ok
+    pause
+    dec r8d
+    jnz .Lsip_rdseed_loop
+.Lsip_try_rdrand:
+    test rcx, 2
+    jz .Lsip_rng_none
+    mov r8d, 10
+.Lsip_rdrand_loop:
+    rdrand rax
+    jc .Lsip_rng_ok
+    pause
+    dec r8d
+    jnz .Lsip_rdrand_loop
+.Lsip_rng_none:
+    xor eax, eax
+    ret
+.Lsip_rng_ok:
+    mov qword ptr [rdx], rax
+    mov eax, 1
+    ret
+
 .global RhpAssignRef
 .global RhpAssignRefEDX
 .global RhpAssignRefAVLocation

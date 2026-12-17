@@ -237,6 +237,27 @@ namespace Basalt.Kernel
                 KernelPlatform.HaltOrQemuExit(0x21);
             }
 
+            UefiEntropyAndTime.CapturePreExitBootServices(systemTable, ArchHal.ReadCycleCounter());
+            ulong* hwEntropyWords = stackalloc ulong[8];
+            int hwEntropyCount = 0;
+            for (int r = 0; r < 8; r++)
+            {
+                if (ArchHal.TryReadHardwareRandom64(out ulong hwWord))
+                {
+                    hwEntropyWords[hwEntropyCount++] = hwWord;
+                }
+            }
+            UefiEntropyAndTime.MixHardwareEntropy(
+                hwEntropyCount > 0 ? ArchHal.HardwareEntropyFlags : 0u,
+                hwEntropyWords,
+                hwEntropyCount,
+                ArchHal.ReadCycleCounter());
+            Telemetry.Begin("early_boot", "uefi_rng_rtc", "pass");
+            Telemetry.FieldHex("entropy_flags", UefiEntropyAndTime.EntropySourceFlags);
+            Telemetry.FieldDec("utc_sec", UefiEntropyAndTime.BootUtcSeconds);
+            Telemetry.FieldHex("utc_flags", UefiEntropyAndTime.UtcSourceFlags);
+            Telemetry.End();
+
             if (!ExitUefiBootServices(imageHandle, systemTable, out ulong mapPhys, out ulong mapPages, out nuint mapSize, out nuint descSize))
             {
                 Telemetry.Begin("early_boot", "exit_boot_services", "fail");

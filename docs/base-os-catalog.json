@@ -230,22 +230,27 @@
       "title": "Hardware CSPRNG and Entropy Pool",
       "area": "Security & Time",
       "tier": "base",
-      "status": "missing",
+      "status": "verified",
       "owner": "BOOT*.EFI + NET.EXE + SUPERVISOR.EXE",
-      "currentState": "Tls13Client.GenerateEntropy32 hashes TSC, MAC, IP, and a counter with zero hardware entropy.",
-      "requirement": "Seed BasaltBootInfo via EFI_RNG_PROTOCOL and mix RDRAND/RDSEED (x64) or RNDR (ARM64) into a reseeded CSPRNG.",
+      "currentState": "Ring 0 captures 64 bytes from UEFI EFI_RNG_PROTOCOL mixed with x64 RDSEED/RDRAND or ARM64 RNDR into BasaltBootPlatformExt, seeding Ring-3 fast-key-erasure ChaCha20 HardwareCsprng with periodic hardware reseeds across SUPERVISOR.EXE and NET.EXE TLS 1.3.",
+      "requirement": "Maintain hardware-seeded fast-key-erasure CSPRNG generation with pre-ExitBootServices EFI_RNG_PROTOCOL and CPU RDSEED/RDRAND/RNDR mixing.",
       "files": [
-        "user/Base/Basalt.Sip.Network/Tls13Client.gs",
-        "src/Basalt.Kernel/Uefi"
+        "src/Basalt.Kernel/Uefi/UefiEntropyAndTime.cs",
+        "user/Sdk/Basalt.Sdk/HardwareCsprng.gs",
+        "user/Base/Basalt.Sip.Network/Tls13Client.gs"
       ],
       "codeAnchors": [
         {
-          "file": "user/Base/Basalt.Sip.Network/Tls13Client.gs",
-          "text": "private func GenerateEntropy32(domainTag uint64, out32[]uint8) void"
+          "file": "src/Basalt.Kernel/Uefi/UefiEntropyAndTime.cs",
+          "text": "internal static unsafe class UefiEntropyAndTime"
+        },
+        {
+          "file": "user/Sdk/Basalt.Sdk/HardwareCsprng.gs",
+          "text": "public shared class HardwareCsprng"
         },
         {
           "file": "user/Base/Basalt.Sip.Network/Tls13Client.gs",
-          "text": "private var _rngCounter uint64 = 1UL"
+          "text": "HardwareCsprng.FillBytes32(domainTag, out32)"
         }
       ]
     },
@@ -254,19 +259,29 @@
       "title": "Wall-Clock UTC Time, RTC, and SNTP",
       "area": "Security & Time",
       "tier": "base",
-      "status": "missing",
+      "status": "verified",
       "owner": "BOOT*.EFI + NET.EXE + FS.EXE",
-      "currentState": "Only monotonic TSC and CNTPCT ticks exist with zero UTC calendar clock.",
-      "requirement": "Read UEFI GetTime into BasaltBootInfo at boot, add SNTP sync in NET.EXE, and stamp BasaltFS v2 inodes and X.509 expiry checks.",
+      "currentState": "Ring 0 captures UEFI GetTime UTC anchor into BasaltBootPlatformExt, NET.EXE provides RFC 4330 SNTPv4 UDP port 123 sync and X.509 notBefore/notAfter UTC validation, FS.EXE persists 40-bit createdUtcSec and modifiedUtcSec inode timestamps, and CONSOLE.EXE surfaces system status, net time, and file stat UTC fields.",
+      "requirement": "Maintain monotonic UTC wall-clock tracking from UEFI GetTime and SNTPv4 with X.509 expiry enforcement and BasaltFS v2 inode timestamp persistence.",
       "files": [
-        "src/Basalt.Kernel/Uefi",
-        "user/Base/Basalt.Sip.Network",
+        "src/Basalt.Kernel/Uefi/UefiEntropyAndTime.cs",
+        "user/Sdk/Basalt.Sdk/UtcWallClock.gs",
+        "user/Base/Basalt.Sip.Network/SntpClient.gs",
+        "user/Base/Basalt.Sip.Network/X509Ed25519Verifier.gs",
         "user/Base/Basalt.Sip.Fs/InodeTree.gs"
       ],
       "codeAnchors": [
         {
+          "file": "user/Sdk/Basalt.Sdk/UtcWallClock.gs",
+          "text": "public shared class UtcWallClock"
+        },
+        {
+          "file": "user/Base/Basalt.Sip.Network/SntpClient.gs",
+          "text": "public shared class SntpClient"
+        },
+        {
           "file": "user/Base/Basalt.Sip.Fs/InodeTree.gs",
-          "text": "public const RecordSize uint64 = 128UL"
+          "text": "public func SetTimestamps("
         }
       ]
     },

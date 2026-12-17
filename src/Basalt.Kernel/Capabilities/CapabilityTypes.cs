@@ -416,6 +416,47 @@ namespace Basalt.Kernel.Capabilities
         internal ulong Reserved;
     }
 
+    /// <summary>Fixed 128-byte V1-compatible platform entropy and UTC clock trailer appended at the 64-byte-aligned offset immediately following the BasaltBootInfo image table.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct BasaltBootPlatformExt
+    {
+        /// <summary>Magic signature value identifying the BasaltBootPlatformExt v1 trailer.</summary>
+        internal const ulong ExpectedMagic = 0xBA5A_17E8_7000_0001UL;
+
+        /// <summary>Magic signature validating presence of this trailer.</summary>
+        internal ulong Magic;
+
+        /// <summary>Byte length of this structure (128).</summary>
+        internal uint StructBytes;
+
+        /// <summary>Bitmask of boot entropy sources (bit 0 = UEFI RNG, bit 1 = CPU RDRAND/RNDR, bit 2 = CPU RDSEED).</summary>
+        internal uint EntropySourceFlags;
+
+        /// <summary>Unix UTC epoch seconds captured from UEFI GetTime at boot, or 0 when unavailable.</summary>
+        internal ulong BootUtcSeconds;
+
+        /// <summary>Monotonic hardware cycle counter value paired with <see cref="BootUtcSeconds"/>.</summary>
+        internal ulong BootCycleAnchor;
+
+        /// <summary>Bitmask of boot UTC clock sources (bit 0 = UEFI GetTime valid).</summary>
+        internal uint UtcSourceFlags;
+
+        /// <summary>Reserved zero padding field.</summary>
+        internal uint Reserved0;
+
+        /// <summary>64-byte hardware-mixed boot entropy seed (8 x 64-bit words) for Ring-3 CSPRNG initialization.</summary>
+        internal fixed ulong BootEntropySeed[8];
+
+        /// <summary>Reserved trailer word 1 keeping the structure strictly 128 bytes.</summary>
+        internal ulong Reserved1;
+
+        /// <summary>Reserved trailer word 2 keeping the structure strictly 128 bytes.</summary>
+        internal ulong Reserved2;
+
+        /// <summary>Reserved trailer word 3 keeping the structure strictly 128 bytes.</summary>
+        internal ulong Reserved3;
+    }
+
     /// <summary>Packs and unpacks 64-bit generational capability handle tokens.</summary>
     internal static class HandleCodec
     {

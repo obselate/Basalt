@@ -92,6 +92,12 @@ public shared class InputNetworkProtocol {
     /// NET.IP RPC executing a full DHCPv4 DISCOVER/OFFER/REQUEST/ACK exchange and updating local IPv4, subnet mask, gateway, and DNS server state.
     public const NetOpDhcpConfigure uint32 = 0x709U
 
+    /// NET.IP RPC executing an RFC 4330 SNTPv4 UDP port 123 clock query and anchoring the monotonic UTC wall clock.
+    public const NetOpSntpSync uint32 = 0x70AU
+
+    /// NET.IP RPC querying the current monotonic Unix UTC seconds, clock source flags, and CSPRNG entropy source flags.
+    public const NetOpQueryClock uint32 = 0x70BU
+
     /// NIC driver kind constant indicating no active network interface.
     public const NicKindNone uint32 = 0U
 

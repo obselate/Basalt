@@ -102,6 +102,19 @@ namespace Basalt.Kernel.Arch
         [DllImport("boot_trap_arm64", EntryPoint = "AsmReadIdAa64Pfr0")]
         internal static extern ulong ReadIdAa64Pfr0();
 
+        /// <summary>Reads the architectural instruction set attribute register ID_AA64ISAR0_EL1.</summary>
+        /// <returns>Raw ID_AA64ISAR0_EL1 register value.</returns>
+        [SuppressGCTransition]
+        [DllImport("boot_trap_arm64", EntryPoint = "AsmReadIdAa64Isar0")]
+        internal static extern ulong ReadIdAa64Isar0();
+
+        /// <summary>Attempts to read one 64-bit hardware random value via ARMv8.5-RNG RNDR when FEAT_RNG is present.</summary>
+        /// <param name="outValue">Pointer receiving the 64-bit hardware random word on success.</param>
+        /// <returns>Non-zero when RNDR succeeded, or 0 on retry exhaustion.</returns>
+        [SuppressGCTransition]
+        [DllImport("boot_trap_arm64", EntryPoint = "AsmTryRndr64")]
+        internal static extern uint TryRndr64(ulong* outValue);
+
         /// <summary>Reads the current processor's MPIDR_EL1 affinity identifier.</summary>
         /// <returns>Raw MPIDR_EL1 value.</returns>
         [SuppressGCTransition]

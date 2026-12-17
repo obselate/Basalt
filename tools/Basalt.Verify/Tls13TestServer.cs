@@ -55,7 +55,10 @@ namespace Basalt.Verify
         /// <summary>Mismatched-SAN DER X.509v3 leaf certificate signed by <see cref="TrustedRootSeed"/> with SAN wrong.example.invalid.</summary>
         private static readonly byte[] WrongSanLeafCertDer = BuildX509Ed25519Cert(TrustedRootSeed, LeafPub, ["wrong.example.invalid"]);
 
-        /// <summary>Server listening port determining certificate and fault-injection mode (443, 8443, 8444, 8445, 8446).</summary>
+        /// <summary>Expired DER X.509v3 leaf certificate (2020 to 2022) signed by <see cref="TrustedRootSeed"/> with SAN pkg.basalt.os for port 8447 expiry checks.</summary>
+        private static readonly byte[] ExpiredLeafCertDer = BuildX509Ed25519Cert(TrustedRootSeed, LeafPub, ["pkg.basalt.os"], "200101000000Z", "220101000000Z");
+
+        /// <summary>Server listening port determining certificate and fault-injection mode (443, 8443, 8444, 8445, 8446, 8447).</summary>
         private readonly ushort _port;
 
         /// <summary>Callback invoked once a complete HTTPS response has been emitted on port 443.</summary>
@@ -341,6 +344,7 @@ namespace Basalt.Verify
             {
                 8443 => UntrustedLeafCertDer,
                 8444 => WrongSanLeafCertDer,
+                8447 => ExpiredLeafCertDer,
                 _ => ValidLeafCertDer
             };
             byte[] certMsg = BuildCertificateMsg(certDer);
@@ -746,12 +750,19 @@ namespace Basalt.Verify
             return h;
         }
 
-        /// <summary>Builds and signs a minimal valid ASN.1 DER X.509v3 Ed25519 leaf certificate with subjectAltName dNSName entries.</summary>
+        /// <summary>Builds and signs a minimal valid ASN.1 DER X.509v3 Ed25519 leaf certificate with subjectAltName dNSName entries and validity bounds.</summary>
         /// <param name="issuerSeed">32-byte Ed25519 issuer CA seed.</param>
         /// <param name="subjectPub">32-byte Ed25519 leaf public key.</param>
         /// <param name="sanDnsNames">One or more SAN dNSName entries.</param>
+        /// <param name="notBeforeUtc">ASN.1 UTCTime notBefore string (YYMMDDHHMMSSZ).</param>
+        /// <param name="notAfterUtc">ASN.1 UTCTime notAfter string (YYMMDDHHMMSSZ).</param>
         /// <returns>DER-encoded X.509v3 certificate bytes.</returns>
-        private static byte[] BuildX509Ed25519Cert(byte[] issuerSeed, byte[] subjectPub, string[] sanDnsNames)
+        private static byte[] BuildX509Ed25519Cert(
+            byte[] issuerSeed,
+            byte[] subjectPub,
+            string[] sanDnsNames,
+            string notBeforeUtc = "250101000000Z",
+            string notAfterUtc = "350101000000Z")
         {
             byte[] ed25519AlgId = DerSeq([DerTlv(0x06, [0x2B, 0x65, 0x70])]);
             byte[] version = DerTlv(0xA0, DerTlv(0x02, [0x02]));
@@ -760,8 +771,8 @@ namespace Basalt.Verify
             byte[] issuer = DerSeq([DerTlv(0x31, DerSeq([cnOid, DerTlv(0x0C, Encoding.ASCII.GetBytes("Basalt Root CA"))]))]);
             byte[] subject = DerSeq([DerTlv(0x31, DerSeq([cnOid, DerTlv(0x0C, Encoding.ASCII.GetBytes(sanDnsNames[0]))]))]);
             byte[] validity = DerSeq([
-                DerTlv(0x17, Encoding.ASCII.GetBytes("250101000000Z")),
-                DerTlv(0x17, Encoding.ASCII.GetBytes("350101000000Z"))
+                DerTlv(0x17, Encoding.ASCII.GetBytes(notBeforeUtc)),
+                DerTlv(0x17, Encoding.ASCII.GetBytes(notAfterUtc))
             ]);
 
             byte[] spkiKeyBits = new byte[33];

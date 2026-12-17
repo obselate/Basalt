@@ -81,9 +81,11 @@ namespace Basalt.Kernel.Tasks
             uint deviceTableOffset = (uint)sizeof(BasaltBootInfoHeader);
             uint imageTableOffset = deviceTableOffset + (activeDevCount * (uint)sizeof(BasaltBootDeviceEntry));
             ulong rawBootInfoBytes = (ulong)imageTableOffset + ((ulong)stagedImgCount * (ulong)sizeof(BasaltBootImageEntry));
-            ulong bootInfoVmoBytes = rawBootInfoBytes <= MinBootInfoVmoBytes
+            ulong platformExtOffset = (rawBootInfoBytes + 63UL) & ~63UL;
+            ulong totalBootInfoBytes = platformExtOffset + (ulong)sizeof(BasaltBootPlatformExt);
+            ulong bootInfoVmoBytes = totalBootInfoBytes <= MinBootInfoVmoBytes
                 ? MinBootInfoVmoBytes
-                : ((rawBootInfoBytes + PageTables.Page4K - 1UL) & ~(PageTables.Page4K - 1UL));
+                : ((totalBootInfoBytes + PageTables.Page4K - 1UL) & ~(PageTables.Page4K - 1UL));
             ulong resultVirtAddr = BootInfoVirtAddr + bootInfoVmoBytes + 0x10000UL;
 
             if (VmoStore.Create(rootTask, bootInfoVmoBytes, 0, out ulong bootInfoRootVmo) != KernelStatus.Ok ||
@@ -230,7 +232,23 @@ namespace Basalt.Kernel.Tasks
             uint bootInfoGen = HandleCodec.GetGeneration(bootInfoRootVmo);
             hdr.BootInfoVmoHandle = HandleCodec.Pack(bootInfoGen, BootRoRights, ObjectKind.Vmo, bootInfoSlot);
 
-            if (VmoStore.WriteBytes(rootTask, bootInfoRootVmo, 0UL, (byte*)&hdr, (ulong)sizeof(BasaltBootInfoHeader)) != KernelStatus.Ok ||
+            BasaltBootPlatformExt platformExt = default;
+            platformExt.Magic = BasaltBootPlatformExt.ExpectedMagic;
+            platformExt.StructBytes = (uint)sizeof(BasaltBootPlatformExt);
+            platformExt.EntropySourceFlags = UefiEntropyAndTime.EntropySourceFlags;
+            platformExt.BootUtcSeconds = UefiEntropyAndTime.BootUtcSeconds;
+            platformExt.BootCycleAnchor = UefiEntropyAndTime.BootCycleAnchor;
+            platformExt.UtcSourceFlags = UefiEntropyAndTime.UtcSourceFlags;
+            UefiEntropyAndTime.CopySeedToBuffer(platformExt.BootEntropySeed);
+            if (ArchHal.TryReadHardwareRandom64(out ulong freshHwSeed))
+            {
+                platformExt.BootEntropySeed[0] ^= freshHwSeed;
+                platformExt.EntropySourceFlags |= ArchHal.HardwareEntropyFlags;
+            }
+            ulong actualPlatformExtOffset = (((ulong)hdr.ImageTableOffset + ((ulong)hdr.ImageCount * (ulong)sizeof(BasaltBootImageEntry))) + 63UL) & ~63UL;
+
+            if (VmoStore.WriteBytes(rootTask, bootInfoRootVmo, actualPlatformExtOffset, (byte*)&platformExt, (ulong)sizeof(BasaltBootPlatformExt)) != KernelStatus.Ok ||
+                VmoStore.WriteBytes(rootTask, bootInfoRootVmo, 0UL, (byte*)&hdr, (ulong)sizeof(BasaltBootInfoHeader)) != KernelStatus.Ok ||
                 !TaskManager.TryAttenuateHandleRights(rootTask, bootInfoRootVmo, ObjectKind.Vmo, BootRoRights, out ulong attenuatedBootInfo) ||
                 attenuatedBootInfo != hdr.BootInfoVmoHandle)
             {

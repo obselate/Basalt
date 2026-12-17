@@ -23,6 +23,8 @@
 .globl AsmWriteTpidrRoEl0
 .globl AsmReadIdAa64Mmfr0
 .globl AsmReadIdAa64Pfr0
+.globl AsmReadIdAa64Isar0
+.globl AsmTryRndr64
 .globl AsmReadMpidr
 .globl AsmReadCntpct
 .globl AsmReadCntfrq
@@ -595,6 +597,25 @@ AsmReadIdAa64Mmfr0:
 
 AsmReadIdAa64Pfr0:
     mrs x0, id_aa64pfr0_el1
+    ret
+
+AsmReadIdAa64Isar0:
+    mrs x0, id_aa64isar0_el1
+    ret
+
+AsmTryRndr64:
+    mov w1, #10
+1:
+    .inst 0xD53B2402
+    b.ne 2f
+    yield
+    subs w1, w1, #1
+    b.ne 1b
+    mov w0, wzr
+    ret
+2:
+    str x2, [x0]
+    mov w0, #1
     ret
 
 AsmReadMpidr:

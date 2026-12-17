@@ -488,6 +488,47 @@ public class BasaltFsVolume {
         return SipServiceProtocol.RpcOk
     }
 
+    /// Queries the 40-bit created and modified UTC timestamps, inode kind, and byte length for <paramref name="inodeId"/> inside <paramref name="scopedRoot"/>.
+    /// @param scopedRoot Caller's allowed subtree root directory inode.
+    /// @param inodeId Target inode identifier.
+    /// @param outCreatedUtc Receives 40-bit created Unix UTC seconds.
+    /// @param outModifiedUtc Receives 40-bit modified Unix UTC seconds.
+    /// @param outKind Receives inode kind (KindDirectory or KindFile).
+    /// @param outByteLen Receives byte length (file size or directory child count).
+    /// @returns RpcOk on success, RpcErrDenied outside subtree, or RpcErrNotFound if free.
+    public func QueryTimestamps(
+        scopedRoot uint32,
+        inodeId uint32,
+        out outCreatedUtc uint64,
+        out outModifiedUtc uint64,
+        out outKind uint64,
+        out outByteLen uint64
+    ) int32 {
+        outCreatedUtc = 0UL
+        outModifiedUtc = 0UL
+        outKind = 0UL
+        outByteLen = 0UL
+        if !_inodes.IsWithinSubtree(inodeId, scopedRoot) {
+            return SipServiceProtocol.RpcErrDenied
+        }
+        let rec = [16]uint64{}
+        if !_inodes.CopyInodeOut(inodeId, rec) {
+            SipHeap.Release(rec)
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        let kind = uint32(rec[1] & 0xFFFFFFFFUL)
+        if kind == InodeTree.KindFree {
+            SipHeap.Release(rec)
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        outCreatedUtc = _inodes.GetCreatedUtc(rec)
+        outModifiedUtc = _inodes.GetModifiedUtc(rec)
+        outKind = uint64(kind)
+        outByteLen = rec[3]
+        SipHeap.Release(rec)
+        return SipServiceProtocol.RpcOk
+    }
+
     /// Creates a new subdirectory under <paramref name="parentInodeId"/> and commits via Copy-on-Write.
     /// @param parentInodeId Parent directory inode identifier.
     /// @param flags Request flags (FsFlagRingPath, FsFlagNoSync).
@@ -637,10 +678,12 @@ public class BasaltFsVolume {
         }
 
         var targetId = existingId
+        var prevCreatedUtc uint64 = 0UL
         if exists {
             InvalidateCachedInode(existingId)
             let oldRec = [16]uint64{}
             if _inodes.CopyInodeOut(existingId, oldRec) {
+                prevCreatedUtc = _inodes.GetCreatedUtc(oldRec)
                 ExtentMap.DeferFreeAll(_metaCache, _alloc, oldRec)
             }
             SipHeap.Release(oldRec)
@@ -654,12 +697,18 @@ public class BasaltFsVolume {
             }
         }
 
-        newRec[0] = uint64(targetId)
+        let nowUtc = UtcWallClock.NowUnixSeconds()
+        let createdUtc = if exists && prevCreatedUtc > 0UL {
+            prevCreatedUtc
+        } else {
+            nowUtc
+        }
         newRec[1] = uint64(InodeTree.KindFile)
         newRec[2] = uint64(parentInodeId)
         newRec[3] = byteLen
         newRec[4] = blocksNeeded
         newRec[5] = contentHash
+        _inodes.SetTimestamps(newRec, targetId, createdUtc, nowUtc)
 
         if !_inodes.WriteInodeCow(targetId, newRec) {
             ExtentMap.DeferFreeAll(_metaCache, _alloc, newRec)
@@ -679,6 +728,7 @@ public class BasaltFsVolume {
             }
             parentRec[3] = parentRec[3] + 1UL
             parentRec[5] = dirRoot
+            _inodes.SetModifiedUtc(parentRec, nowUtc)
             if !_inodes.WriteInodeCow(parentInodeId, parentRec) {
                 SipHeap.Release(newRec)
                 SipHeap.Release(parentRec)
@@ -885,10 +935,12 @@ public class BasaltFsVolume {
         let contentHash = _streams.RunningHash[slot]
 
         var targetId = existingId
+        var prevCreatedUtc uint64 = 0UL
         if exists {
             InvalidateCachedInode(existingId)
             let oldRec = [16]uint64{}
             if _inodes.CopyInodeOut(existingId, oldRec) {
+                prevCreatedUtc = _inodes.GetCreatedUtc(oldRec)
                 ExtentMap.DeferFreeAll(_metaCache, _alloc, oldRec)
             }
             SipHeap.Release(oldRec)
@@ -902,11 +954,17 @@ public class BasaltFsVolume {
             }
         }
 
-        newRec[0] = uint64(targetId)
+        let nowUtc = UtcWallClock.NowUnixSeconds()
+        let createdUtc = if exists && prevCreatedUtc > 0UL {
+            prevCreatedUtc
+        } else {
+            nowUtc
+        }
         newRec[1] = uint64(InodeTree.KindFile)
         newRec[2] = uint64(parentInodeId)
         newRec[3] = totalBytes
         newRec[5] = contentHash
+        _inodes.SetTimestamps(newRec, targetId, createdUtc, nowUtc)
 
         if !_inodes.WriteInodeCow(targetId, newRec) {
             SipHeap.Release(newRec)
@@ -925,6 +983,7 @@ public class BasaltFsVolume {
             }
             parentRec[3] = parentRec[3] + 1UL
             parentRec[5] = dirRoot
+            _inodes.SetModifiedUtc(parentRec, nowUtc)
             if !_inodes.WriteInodeCow(parentInodeId, parentRec) {
                 SipHeap.Release(newRec)
                 SipHeap.Release(parentRec)
@@ -1888,9 +1947,10 @@ public class BasaltFsVolume {
         }
 
         let rootRec = [16]uint64{}
-        rootRec[0] = uint64(InodeRoot)
+        let fmtNowUtc = UtcWallClock.NowUnixSeconds()
         rootRec[1] = (uint64(InodeTree.FlagSystemProtected) << 32) | uint64(InodeTree.KindDirectory)
         rootRec[2] = uint64(InodeRoot)
+        _inodes.SetTimestamps(rootRec, InodeRoot, fmtNowUtc, fmtNowUtc)
         if !_inodes.WriteInodeCow(InodeRoot, rootRec) {
             SipHeap.Release(rootRec)
             return false
@@ -2027,9 +2087,10 @@ public class BasaltFsVolume {
         }
 
         let newRec = [16]uint64{}
-        newRec[0] = uint64(newId)
+        let dirNowUtc = UtcWallClock.NowUnixSeconds()
         newRec[1] = (uint64(flagsBits) << 32) | uint64(InodeTree.KindDirectory)
         newRec[2] = uint64(parentInodeId)
+        _inodes.SetTimestamps(newRec, newId, dirNowUtc, dirNowUtc)
         if !_inodes.WriteInodeCow(newId, newRec) {
             SipHeap.Release(newRec)
             SipHeap.Release(parentRec)
@@ -2044,6 +2105,7 @@ public class BasaltFsVolume {
         }
         parentRec[3] = parentRec[3] + 1UL
         parentRec[5] = dirRoot
+        _inodes.SetModifiedUtc(parentRec, dirNowUtc)
         if !_inodes.WriteInodeCow(parentInodeId, parentRec) {
             SipHeap.Release(parentRec)
             return SipServiceProtocol.RpcErrIo

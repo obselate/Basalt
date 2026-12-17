@@ -15,6 +15,9 @@ namespace Basalt.Kernel.Arch.Arm64
         /// <summary>True when ID_AA64PFR0_EL1 reports a GICv3/v4 system register CPU interface.</summary>
         internal static bool HasGicSysRegs;
 
+        /// <summary>True when ID_AA64ISAR0_EL1[63:60] reports ARMv8.5-RNG (FEAT_RNG) RNDR support.</summary>
+        internal static bool HasRndr;
+
         /// <summary>Verifies ARMv8.0-A 4 KB granule support and probes physical address width and GIC system registers.</summary>
         /// <returns>True when the processor satisfies the ARMv8.0-A 64-bit baseline floor.</returns>
         internal static bool VerifyArm64Floor()
@@ -27,6 +30,9 @@ namespace Basalt.Kernel.Arch.Arm64
 
             ulong pfr0 = CpuNative.ReadIdAa64Pfr0();
             HasGicSysRegs = ((pfr0 >> 24) & 0xFUL) != 0UL;
+
+            ulong isar0 = CpuNative.ReadIdAa64Isar0();
+            HasRndr = ((isar0 >> 60) & 0xFUL) != 0UL;
 
             Telemetry.Begin("early_boot", "cpu_floor", supports4K ? "pass" : "fail");
             Telemetry.FieldStr("arch", "arm64");

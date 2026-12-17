@@ -35,6 +35,9 @@ public shared class NetworkProgram {
     /// Reusable 32-byte Root CA public key staging array for HTTPS requests.
     private var _rootCaPub[]uint8 = [32]uint8{}
 
+    /// Calibrated hardware cycle frequency in Hertz captured from the control ring header.
+    private var _tscHz uint64 = 2000000000UL
+
     /// Primary SIP entry point receiving the Supervisor control endpoint in slot 0.
     /// @param ctrlEp Bootstrap control channel endpoint connected to Supervisor IoServiceHost.
     /// @param reserved Unused secondary entry argument.
@@ -54,6 +57,14 @@ public shared class NetworkProgram {
 
         SipAbi.MemoryFence()
         let tscHz = SipAbi.ReadU64(CtrlRingVaddr + 0x28UL)
+        _tscHz = if tscHz >= 1000000UL {
+            tscHz
+        } else {
+            2000000000UL
+        }
+        let platformExtVaddr = CtrlRingVaddr + SipServiceProtocol.PlatformExtCtrlRingOffset
+        let _ = HardwareCsprng.SeedFromPlatformExt(platformExtVaddr)
+        UtcWallClock.InitializeFromPlatformExt(platformExtVaddr, _tscHz)
         let nicKind = uint32(SipAbi.ReadU64(CtrlRingVaddr + 0x30UL))
         let vidDid = SipAbi.ReadU64(CtrlRingVaddr + 0x38UL)
         let argBar0OrMac = SipAbi.ReadU64(CtrlRingVaddr + 0x40UL)
@@ -120,6 +131,7 @@ public shared class NetworkProgram {
             return
         }
         Ipv4Stack.Reset()
+        HardwareCsprng.MixAuxEntropy(0x4E45544D41433031UL, NetLinkManager.Mac48)
 
         SipAbi.WriteU64(CtrlRingVaddr + 0x20UL, 1UL)
         SipAbi.MemoryFence()
@@ -480,6 +492,13 @@ public shared class NetworkProgram {
                     r2 = uint64(lease)
                     r3 = 1UL
                 }
+            } else if op == InputNetworkProtocol.NetOpSntpSync {
+                status = SntpClient.SyncUtc(uint32(a0 & 0xFFFFFFFFUL), _tscHz, out r0, out r1, out r2, out r3)
+            } else if op == InputNetworkProtocol.NetOpQueryClock {
+                r0 = UtcWallClock.NowUnixSeconds()
+                r1 = uint64(UtcWallClock.SourceFlags) | (uint64(HardwareCsprng.EntropyFlags) << 32)
+                r2 = UtcWallClock.BootUtcSeconds
+                r3 = (NetLinkManager.RxPackets & 0xFFFFFFFFUL) | (NetLinkManager.TxPackets << 32)
             } else {
                 status = SipServiceProtocol.RpcErrInvalid
             }

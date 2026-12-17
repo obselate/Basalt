@@ -47,6 +47,12 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Indicates whether CPUID leaf 0x06 EAX[10] advertises HWP Energy-Performance Preference (EPP).</summary>
         internal static bool HasHwpEpp;
 
+        /// <summary>Indicates whether CPUID leaf 0x01 ECX[30] advertises the hardware RDRAND instruction.</summary>
+        internal static bool HasRdRand;
+
+        /// <summary>Indicates whether CPUID leaf 0x07 subleaf 0 EBX[18] advertises the hardware RDSEED instruction.</summary>
+        internal static bool HasRdSeed;
+
         /// <summary>Indicates whether CPUID leaf 0x01 ECX[31] reports execution inside a hypervisor (for example QEMU/KVM).</summary>
         internal static bool IsHypervisorPresent;
 
@@ -102,6 +108,7 @@ namespace Basalt.Kernel.Arch.X86_64
             HasTscDeadline = (leaf1Ecx & (1u << 24)) != 0;
             HasXsave = maxBasicLeaf >= 0x0Du && (leaf1Ecx & (1u << 26)) != 0;
             HasAvx = HasXsave && (leaf1Ecx & (1u << 28)) != 0;
+            HasRdRand = (leaf1Ecx & (1u << 30)) != 0;
             IsHypervisorPresent = (leaf1Ecx & (1u << 31)) != 0;
 
             HasHwp = false;
@@ -119,6 +126,7 @@ namespace Basalt.Kernel.Arch.X86_64
             HasInvpcid = false;
             HasClflushOpt = false;
             HasUmip = false;
+            HasRdSeed = false;
             if (maxBasicLeaf >= 0x07u)
             {
                 CpuNative.CpuId(0x00000007, 0, regs);
@@ -128,6 +136,7 @@ namespace Basalt.Kernel.Arch.X86_64
                 HasFsgsbase = (leaf7Ebx & (1u << 0)) != 0;
                 HasSmep = (leaf7Ebx & (1u << 7)) != 0;
                 HasInvpcid = (leaf7Ebx & (1u << 10)) != 0;
+                HasRdSeed = (leaf7Ebx & (1u << 18)) != 0;
                 HasSmap = (leaf7Ebx & (1u << 20)) != 0;
                 HasClflushOpt = (leaf7Ebx & (1u << 23)) != 0;
                 HasUmip = (leaf7Ecx & (1u << 2)) != 0;

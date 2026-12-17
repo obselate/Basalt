@@ -892,6 +892,32 @@ public class CommandExecutor {
                 }
             )
             AddKvBytes(result, "volume_size", CachedVolumeTotalBlocks * 4096UL)
+            var t0 uint64 = 0UL
+            var t1 uint64 = 0UL
+            var t2 uint64 = 0UL
+            var t3 uint64 = 0UL
+            let clkSt = SipServiceProtocol.CallSessionBlocking(
+                Ctx.DirEp,
+                Ctx.DirRingVaddr,
+                SipServiceProtocol.DirOpSystemControl,
+                0U,
+                Ctx.AllocReqId(),
+                8UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                out t0,
+                out t1,
+                out t2,
+                out t3
+            )
+            if clkSt == SipServiceProtocol.RpcOk {
+                AddKvUtcTimestamp(result, "utc_time", t0)
+                let entFlags = uint32(t1 & 0xFFFFFFFFUL)
+                AddKvLiteral(result, "entropy_sources", FormatEntropySources(entFlags))
+            }
             return
         }
 
@@ -2110,10 +2136,13 @@ public class CommandExecutor {
             return
         }
 
-        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "info") || TextBuf.EqualsIgnoreCase(line, vOff, vLen, "open") {
-            let isOpen = TextBuf.EqualsIgnoreCase(line, vOff, vLen, "open")
+        let isInfoVerb = TextBuf.EqualsIgnoreCase(line, vOff, vLen, "info")
+        let isStatVerb = TextBuf.EqualsIgnoreCase(line, vOff, vLen, "stat")
+        let isOpenVerb = TextBuf.EqualsIgnoreCase(line, vOff, vLen, "open")
+        if isInfoVerb || isStatVerb || isOpenVerb {
+            let isOpen = isOpenVerb
             if st.TargetTok < 0 {
-                result.SetError("Usage: file info|open <path>")
+                result.SetError("Usage: file info|stat|open <path>")
                 return
             }
             var pIno uint32 = 0U
@@ -2148,6 +2177,7 @@ public class CommandExecutor {
                 AddKvU64(result, "inode", uint64(ino))
                 AddKvLiteral(result, "kind", "dir")
                 AddKvU64(result, "entries", bl)
+                AppendInodeTimestamps(result, ino)
                 return
             }
 
@@ -2211,6 +2241,7 @@ public class CommandExecutor {
             AddKvHex(result, "fnv1a_64", fileHash, 16)
             AddKvLiteral(result, "format", FileFormatInspector.FormatLabel(fmtCode))
             AddKvLiteral(result, "handler", FileFormatInspector.DefaultHandler(fmtCode))
+            AppendInodeTimestamps(result, ino)
             return
         }
 
@@ -3772,6 +3803,76 @@ public class CommandExecutor {
         if r >= 0 {
             tbl.SetCellLiteral(r, 0, key, 0UL)
             tbl.SetCellSlice(r, 1, tmp, 0, len, val)
+        }
+    }
+
+    /// Appends an ISO-8601 UTC timestamp row or "unsynced" when <paramref name="unixSec"/> is zero.
+    /// @param tbl Target key-value table.
+    /// @param key Key label.
+    /// @param unixSec Unix UTC seconds, or 0 when unsynchronized.
+    private func AddKvUtcTimestamp(tbl ConsoleTable, key string, unixSec uint64) void {
+        if unixSec == 0UL {
+            AddKvLiteral(tbl, key, "unsynced")
+            return
+        }
+        let isoBuf = [24]uint8{}
+        let isoLen = UtcWallClock.FormatIso8601Utc(unixSec, isoBuf, 0)
+        AddKvSlice(tbl, key, isoBuf, 0, isoLen)
+    }
+
+    /// Maps a BasaltBootPlatformExt entropy source bitmask to a concise human-readable description.
+    /// @param flags Hardware entropy source bitmask.
+    /// @returns Static descriptive label.
+    private func FormatEntropySources(flags uint32) string {
+        let hasUefi = (flags & HardwareCsprng.SourceUefiRng) != 0U
+        let hasCpu = (flags & HardwareCsprng.SourceCpuRng) != 0U
+        let hasRdSeed = (flags & HardwareCsprng.SourceCpuRdSeed) != 0U
+        if hasUefi && hasRdSeed {
+            return "uefi-rng,cpu-rdseed,cpu-rdrand"
+        }
+        if hasUefi && hasCpu {
+            return "uefi-rng,cpu-rng"
+        }
+        if hasRdSeed {
+            return "cpu-rdseed,cpu-rdrand"
+        }
+        if hasCpu {
+            return "cpu-rng"
+        }
+        if hasUefi {
+            return "uefi-rng"
+        }
+        return "boot-fallback"
+    }
+
+    /// Queries BasaltFS v2 created and modified UTC timestamps for <paramref name="ino"/> and appends rows to <paramref name="tbl"/>.
+    /// @param tbl Target key-value table.
+    /// @param ino Target inode identifier.
+    private func AppendInodeTimestamps(tbl ConsoleTable, ino uint32) void {
+        var cUtc uint64 = 0UL
+        var mUtc uint64 = 0UL
+        var kOut uint64 = 0UL
+        var bOut uint64 = 0UL
+        let tsSt = SipServiceProtocol.CallSessionBlocking(
+            Ctx.FsEp,
+            Ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpQueryTimestamps,
+            0U,
+            Ctx.AllocReqId(),
+            uint64(ino),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out cUtc,
+            out mUtc,
+            out kOut,
+            out bOut
+        )
+        if tsSt == SipServiceProtocol.RpcOk {
+            AddKvUtcTimestamp(tbl, "created_utc", cUtc)
+            AddKvUtcTimestamp(tbl, "modified_utc", mUtc)
         }
     }
 }

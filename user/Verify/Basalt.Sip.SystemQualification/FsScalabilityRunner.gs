@@ -90,6 +90,11 @@ public shared class FsScalabilityRunner {
             return tearSt
         }
 
+        let tsSt = VerifyUtcInodeTimestamps(ctx, qualDir)
+        if tsSt != 1UL {
+            return tsSt
+        }
+
         if !RmdirLiteral(ctx, workDir, "fsv2_qual", 0U) {
             return 0xDEAD95FFUL
         }
@@ -123,6 +128,246 @@ public shared class FsScalabilityRunner {
         } else {
             0xDEAD9503UL
         }
+    }
+
+    /// Verifies BasaltFS v2 40-bit createdUtcSec and modifiedUtcSec inode timestamps, overwrite creation-time preservation, and persistence across cold disk remount.
+    /// @param ctx Active shell execution context connected to FS.ROOT.
+    /// @param qualDir Live qualification scratch directory inode.
+    /// @returns 1UL on pass, or a diagnostic 0xDEAD95E0..0xDEAD95EF failure code.
+    private func VerifyUtcInodeTimestamps(ctx ShellContext, qualDir uint32) uint64 {
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let tCreate uint64 = 1797508800UL
+        let tModify uint64 = 1797509100UL
+
+        let set1St = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpSetUtcClock,
+            0U,
+            ctx.AllocReqId(),
+            tCreate,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if set1St != SipServiceProtocol.RpcOk || r0 < tCreate {
+            return 0xDEAD95E0UL
+        }
+
+        var srcVmo uint64 = 0UL
+        var srcGrant uint64 = 0UL
+        var mapped uint64 = 0UL
+        let roRights = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
+        let createOk = SipAbi.VmoCreate(4096UL, out srcVmo) == 0L
+        let mapOk = createOk && SipAbi.VmoMap(
+            0UL,
+            srcVmo,
+            StreamScratchBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) == 0L
+        if !mapOk {
+            if srcVmo != 0UL {
+                let _ = SipAbi.CapRevoke(srcVmo, 1UL)
+            }
+            return 0xDEAD95E1UL
+        }
+        SipAbi.WriteU64(StreamScratchBase, 0x315453414C415342UL)
+        SipAbi.MemoryFence()
+        let grantOk1 = SipAbi.VmoGrant(srcVmo, roRights, out srcGrant) == 0L
+        if !grantOk1 || !SipServiceProtocol.SendHandleBlocking(ctx.FsEp, srcGrant) {
+            let _ = SipAbi.VmoUnmap(0UL, srcVmo, StreamScratchBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(srcVmo, 1UL)
+            return 0xDEAD95E2UL
+        }
+        let nameBuf = [32]uint8{}
+        var nLen int32 = 0
+        TextBuf.AppendLiteral(nameBuf, ref nLen, 32, "utc_stamp.txt")
+        let _ = SipServiceProtocol.WriteRingPathSlice(ctx.FsRingVaddr, nameBuf, 0, nLen)
+        let wr1St = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpWriteFile,
+            SipServiceProtocol.FsFlagRingPath,
+            ctx.AllocReqId(),
+            uint64(qualDir),
+            8UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(nLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if wr1St != SipServiceProtocol.RpcOk || r0 == 0UL {
+            SipHeap.Release(nameBuf)
+            let _ = SipAbi.VmoUnmap(0UL, srcVmo, StreamScratchBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(srcVmo, 1UL)
+            return 0xDEAD95E3UL
+        }
+        let fileIno = uint32(r0)
+
+        var c1 uint64 = 0UL
+        var m1 uint64 = 0UL
+        let q1St = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpQueryTimestamps,
+            0U,
+            ctx.AllocReqId(),
+            uint64(fileIno),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out c1,
+            out m1,
+            out r2,
+            out r3
+        )
+        if q1St != SipServiceProtocol.RpcOk || c1 < tCreate || m1 < c1 {
+            SipHeap.Release(nameBuf)
+            let _ = SipAbi.VmoUnmap(0UL, srcVmo, StreamScratchBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(srcVmo, 1UL)
+            return 0xDEAD95E4UL
+        }
+
+        let _ = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpSetUtcClock,
+            0U,
+            ctx.AllocReqId(),
+            tModify,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        SipAbi.WriteU64(StreamScratchBase, 0x325453414C415342UL)
+        SipAbi.MemoryFence()
+        let grantOk2 = SipAbi.VmoGrant(srcVmo, roRights, out srcGrant) == 0L
+        if !grantOk2 || !SipServiceProtocol.SendHandleBlocking(ctx.FsEp, srcGrant) {
+            SipHeap.Release(nameBuf)
+            let _ = SipAbi.VmoUnmap(0UL, srcVmo, StreamScratchBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(srcVmo, 1UL)
+            return 0xDEAD95E5UL
+        }
+        let _ = SipServiceProtocol.WriteRingPathSlice(ctx.FsRingVaddr, nameBuf, 0, nLen)
+        let wr2St = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpWriteFile,
+            SipServiceProtocol.FsFlagRingPath,
+            ctx.AllocReqId(),
+            uint64(qualDir),
+            8UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(nLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if wr2St != SipServiceProtocol.RpcOk || uint32(r0) != fileIno {
+            SipHeap.Release(nameBuf)
+            let _ = SipAbi.VmoUnmap(0UL, srcVmo, StreamScratchBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(srcVmo, 1UL)
+            return 0xDEAD95E6UL
+        }
+        let _ = SipAbi.VmoUnmap(0UL, srcVmo, StreamScratchBase, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(srcVmo, 1UL)
+
+        let remSt = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpRemountFromDisk,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if remSt != SipServiceProtocol.RpcOk {
+            SipHeap.Release(nameBuf)
+            return 0xDEAD95E7UL
+        }
+
+        var c2 uint64 = 0UL
+        var m2 uint64 = 0UL
+        let q2St = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpQueryTimestamps,
+            0U,
+            ctx.AllocReqId(),
+            uint64(fileIno),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out c2,
+            out m2,
+            out r2,
+            out r3
+        )
+        if q2St != SipServiceProtocol.RpcOk || c2 != c1 || m2 < tModify {
+            SipHeap.Release(nameBuf)
+            return 0xDEAD95E8UL
+        }
+
+        let _ = SipServiceProtocol.WriteRingPathSlice(ctx.FsRingVaddr, nameBuf, 0, nLen)
+        SipHeap.Release(nameBuf)
+        let unlSt = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpUnlink,
+            SipServiceProtocol.FsFlagRingPath,
+            ctx.AllocReqId(),
+            uint64(qualDir),
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(nLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if unlSt != SipServiceProtocol.RpcOk {
+            return 0xDEAD95E9UL
+        }
+        return 1UL
     }
 
     /// Verifies the five pinned protected root directories exist and cannot be removed.

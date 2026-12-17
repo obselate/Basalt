@@ -691,6 +691,38 @@ AsmHaltLoop:
     hlt
     jmp AsmHaltLoop
 
+.global AsmTryRdRand64
+AsmTryRdRand64:
+    mov edx, 10
+.L_rdrand_retry:
+    rdrand rax
+    jc .L_rdrand_ok
+    pause
+    dec edx
+    jnz .L_rdrand_retry
+    xor eax, eax
+    ret
+.L_rdrand_ok:
+    mov qword ptr [rcx], rax
+    mov eax, 1
+    ret
+
+.global AsmTryRdSeed64
+AsmTryRdSeed64:
+    mov edx, 10
+.L_rdseed_retry:
+    rdseed rax
+    jc .L_rdseed_ok
+    pause
+    dec edx
+    jnz .L_rdseed_retry
+    xor eax, eax
+    ret
+.L_rdseed_ok:
+    mov qword ptr [rcx], rax
+    mov eax, 1
+    ret
+
 .global RhpPInvoke
 .global RhpPInvokeReturn
 .global RhpReversePInvoke

@@ -72,6 +72,14 @@ namespace Basalt.Kernel.Arch
         /// <summary>Configures architecture-native autonomous hardware idle and frequency scaling on the executing logical processor.</summary>
         internal static void ConfigureCurrentCoreAutonomousIdle() => ArchHalBackend.ConfigureCurrentCoreAutonomousIdle();
 
+        /// <summary>Gets the bitmask of CPU hardware random number instructions detected on this processor.</summary>
+        internal static uint HardwareEntropyFlags => ArchHalBackend.HardwareEntropyFlags;
+
+        /// <summary>Attempts to sample one 64-bit hardware random word using CPU RDRAND/RDSEED (x86_64) or RNDR (ARM64).</summary>
+        /// <param name="value">Receives the 64-bit hardware random word on success, or 0 when unavailable.</param>
+        /// <returns>True when a verified hardware random word was sampled.</returns>
+        internal static bool TryReadHardwareRandom64(out ulong value) => ArchHalBackend.TryReadHardwareRandom64(out value);
+
         /// <summary>Verifies the baseline 64-bit processor and firmware ACPI floor prior to ExitBootServices.</summary>
         /// <param name="systemTable">UEFI System Table pointer.</param>
         /// <returns>True when mandatory architecture features and firmware tables are present.</returns>

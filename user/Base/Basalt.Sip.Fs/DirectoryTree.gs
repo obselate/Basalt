@@ -881,9 +881,11 @@ public class DirectoryTree {
                 var byteLen uint64 = 0UL
                 var allocBlks uint32 = 0U
                 var hash64 uint64 = 0UL
+                var modUtc uint64 = 0UL
                 var iSlot int32 = -1
                 var iVaddr uint64 = 0UL
                 if inodeTree.ReadInode(id, out iSlot, out iVaddr) {
+                    modUtc = inodeTree.ReadModifiedUtc(iVaddr)
                     if kind == InodeTree.KindFile {
                         byteLen = SipAbi.ReadU64(iVaddr + 0x18UL)
                         allocBlks = uint32(SipAbi.ReadU64(iVaddr + 0x20UL))
@@ -907,7 +909,7 @@ public class DirectoryTree {
                 SipAbi.WriteU64(dst + 0x28UL, 0UL)
                 SipAbi.WriteU64(dst + 0x30UL, 0UL)
                 SipAbi.MemCopy(dst + 0x28UL, rec + uint64(EntryHeaderBytes), uint64(copyN))
-                SipAbi.WriteU64(dst + 0x38UL, 0UL)
+                SipAbi.WriteU64(dst + 0x38UL, modUtc)
                 count = count + 1UL
                 off = off + recLen
             }
