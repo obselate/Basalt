@@ -3,9 +3,9 @@
   "metrics": {
     "frozenSyscallCount": 15,
     "baseSipCount": 7,
-    "compiledAssemblyCount": 30,
+    "compiledAssemblyCount": 31,
     "hostTestSuiteCount": 25,
-    "trackedProjectCount": 31
+    "trackedProjectCount": 32
   },
   "baseEspFiles": [
     "AHCI.EXE",
@@ -108,6 +108,12 @@
       "tier": "base",
       "baseEspBinary": "XHCI.EXE",
       "role": "PCIe USB xHCI 1.2 host controller, hub, HID.IN input, BLK.USB storage, and NET.USB Ethernet driver"
+    },
+    {
+      "path": "user/Packages/Basalt.Pkg.Iwlwifi/Basalt.Pkg.Iwlwifi.gsproj",
+      "tier": "package",
+      "baseEspBinary": "",
+      "role": "Optional Ring-3 Intel Wi-Fi 6E AX211 and WPA2-Personal CCMP-128 station driver package (SVC.WIFI)"
     },
     {
       "path": "user/Packages/Basalt.Pkg.KeyValueService/Basalt.Pkg.KeyValueService.gsproj",
@@ -796,7 +802,8 @@
       "files": [
         "user/Packages/Basalt.Sip.PicoHost",
         "user/Packages/Basalt.Pkg.KeyValueService",
-        "user/Packages/Basalt.Pkg.SurfaceSam"
+        "user/Packages/Basalt.Pkg.SurfaceSam",
+        "user/Packages/Basalt.Pkg.Iwlwifi"
       ],
       "codeAnchors": []
     }

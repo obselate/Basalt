@@ -4,6 +4,9 @@ import Basalt.Sip.Common
 
 /// Pure-G# ASN.1 DER X.509v3 certificate parser and Ed25519 trust-anchor and SAN dNSName verifier.
 public shared class X509Ed25519Verifier {
+    /// Reusable 64-byte X.509 certificate Ed25519 signature buffer.
+    private var _sigBytes[]uint8 = [64]uint8{}
+
     /// Verifies a DER-encoded X.509v3 leaf certificate against <paramref name="rootCaPub"/> and <paramref name="hostAddr"/>, extracting the leaf Ed25519 public key.
     /// @param certAddr Mapped readable virtual address of the DER leaf certificate.
     /// @param certLen Exact byte length of the DER leaf certificate.
@@ -58,14 +61,13 @@ public shared class X509Ed25519Verifier {
         if sigLen != 65U || SipAbi.ReadU8(certAddr + uint64(sigOff)) != 0U {
             return SipServiceProtocol.RpcErrTlsUntrustedCert
         }
-        let sigBytes = [64]uint8{}
         var i int32 = 0
         while i < 64 {
-            sigBytes[i] = SipAbi.ReadU8(certAddr + uint64(sigOff + 1U) + uint64(i))
+            _sigBytes[i] = SipAbi.ReadU8(certAddr + uint64(sigOff + 1U) + uint64(i))
             i = i + 1
         }
 
-        if !Curve25519AndEd25519.Ed25519VerifyAddr(rootCaPub, certAddr + uint64(tbsStart), tbsTotalLen, sigBytes) {
+        if !Curve25519AndEd25519.Ed25519VerifyAddr(rootCaPub, certAddr + uint64(tbsStart), tbsTotalLen, _sigBytes) {
             return SipServiceProtocol.RpcErrTlsUntrustedCert
         }
 

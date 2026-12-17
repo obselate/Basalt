@@ -30,6 +30,7 @@ namespace Basalt.ImageBuilder
         /// <param name="netOutExe">Destination PE32+ path for NET.EXE.</param>
         /// <param name="kvStoreOutExe">Destination PE32+ path for packaged x64 KVSTORE.EXE.</param>
         /// <param name="surfSamOutExe">Destination PE32+ path for packaged x64 SURFSAM.EXE.</param>
+        /// <param name="iwlwifiOutExe">Destination PE32+ path for packaged x64 IWLWIFI.EXE.</param>
         /// <param name="guestElfOut">Destination static ELF64 path for GUESTELF.ELF.</param>
         /// <param name="guestPeOut">Destination PE32+ path for GUESTPE.EXE.</param>
         /// <param name="appElfOut">Destination static ELF64 path for Wave 3D APPELF.ELF.</param>
@@ -73,6 +74,7 @@ namespace Basalt.ImageBuilder
             string netOutExe,
             string kvStoreOutExe,
             string surfSamOutExe,
+            string iwlwifiOutExe,
             string guestElfOut,
             string guestPeOut,
             string appElfOut,
@@ -112,6 +114,7 @@ namespace Basalt.ImageBuilder
             string shellProj = Path.Combine(repoRoot, "user", "Packages", "Basalt.Sip.Shell", "Basalt.Sip.Shell.gsproj");
             string kvStoreProj = Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.KeyValueService", "Basalt.Pkg.KeyValueService.gsproj");
             string surfSamProj = Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.SurfaceSam", "Basalt.Pkg.SurfaceSam.gsproj");
+            string iwlwifiProj = Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.Iwlwifi", "Basalt.Pkg.Iwlwifi.gsproj");
             string benchProj = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.RingBench", "Basalt.Sip.RingBench.gsproj");
             string abiFuzzProj = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.AbiFuzzer", "Basalt.Sip.AbiFuzzer.gsproj");
             string chaosProj = Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.ChaosInspector", "Basalt.Sip.ChaosInspector.gsproj");
@@ -139,6 +142,7 @@ namespace Basalt.ImageBuilder
             BuildDotnetProject(shellProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(kvStoreProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(surfSamProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(iwlwifiProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(benchProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(abiFuzzProj, repoRoot, noIncremental, runProcess);
             BuildDotnetProject(chaosProj, repoRoot, noIncremental, runProcess);
@@ -600,6 +604,26 @@ namespace Basalt.ImageBuilder
                 [surfSamObj, sipAbiObj],
                 "0x140000000",
                 surfSamOutExe,
+                runProcess);
+
+            string iwlwifiDir = Path.GetDirectoryName(iwlwifiOutExe) ?? objDir;
+            Directory.CreateDirectory(iwlwifiDir);
+            string iwlwifiDll = Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.Iwlwifi", "bin", "Release", "net11.0", "Basalt.Pkg.Iwlwifi.dll");
+            string iwlwifiObj = Path.Combine(objDir, "Basalt.Pkg.Iwlwifi.obj");
+            CompileAndLinkSip(
+                repoRoot,
+                ilcPath,
+                iwlwifiDll,
+                sdkInputs,
+                sipHeapDll,
+                sipRuntimeDll,
+                zeroCoreDll,
+                sysRuntimeDll,
+                sysInteropDll,
+                iwlwifiObj,
+                [iwlwifiObj, sipAbiObj],
+                "0x140000000",
+                iwlwifiOutExe,
                 runProcess);
 
             BuildGuestBinaries(repoRoot, objDir, guestElfOut, guestPeOut, runProcess);

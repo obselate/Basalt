@@ -15,6 +15,7 @@ namespace Basalt.Kernel.Tests
             VerifyTier1RootAnchorMatchesRing3Pin();
             VerifySignedBpkgDeterminismAndStructure();
             VerifySurfaceSamTier1BundleDeterminism();
+            VerifyIwlwifiTier1BundleDeterminism();
             Console.WriteLine("[HOST-TEST] Suite 23 (FIPS 204 ML-DSA-65 KAT + hybrid .bpkg builder) ok");
         }
 
@@ -179,6 +180,78 @@ namespace Basalt.Kernel.Tests
             Assert(BitConverter.ToUInt32(b1, sigOffset + 8) == BpkgBundleBuilder.TierOfficialRelease, "basalt.surface-sam expected TierOfficialRelease");
             Assert(BitConverter.ToUInt64(b1, sigOffset + 16) == 1800000100UL, "basalt.surface-sam timestamp mismatch");
             Assert(BitConverter.ToUInt64(b1, sigOffset + 24) == 1900000000UL, "basalt.surface-sam Tier-1 delegation expiry mismatch");
+        }
+
+        /// <summary>Verifies deterministic Tier-1 Official Release signing for the dual-arch `basalt.iwlwifi` driver package manifest, TLV asset, and signature record.</summary>
+        private static void VerifyIwlwifiTier1BundleDeterminism()
+        {
+            byte[] x64Stub = new byte[512];
+            x64Stub[0] = (byte)'M';
+            x64Stub[1] = (byte)'Z';
+            x64Stub[0x40] = (byte)'P';
+            x64Stub[0x41] = (byte)'E';
+            byte[] arm64Stub = new byte[512];
+            arm64Stub[0] = (byte)'M';
+            arm64Stub[1] = (byte)'Z';
+            arm64Stub[0x40] = (byte)'P';
+            arm64Stub[0x41] = (byte)'E';
+            byte[] tlvAsset = BpkgBundleBuilder.BuildIwlwifiManifestTlv();
+            byte[] man = Encoding.UTF8.GetBytes(
+                "{\"id\":\"basalt.iwlwifi\",\"version\":\"1.0.0\",\"kind\":\"service\",\"service_tag\":\"SVC.WIFI\",\"auto_start\":true,\"entry_x64\":\"bin/x64/IWLWIFI.EXE\",\"entry_arm64\":\"bin/arm64/IWLWIFI.EXE\",\"capabilities\":[\"pci.network\",\"storage.app\"]}");
+
+            byte[] b1 = BpkgBundleBuilder.BuildSignedBundle(
+                [
+                    new BpkgFileEntry("assets/fw-manifest.tlv", tlvAsset, 0),
+                    new BpkgFileEntry("bin/x64/IWLWIFI.EXE", x64Stub, 1),
+                    new BpkgFileEntry("bin/arm64/IWLWIFI.EXE", arm64Stub, 1),
+                    new BpkgFileEntry("manifest.json", man, 0)
+                ],
+                BpkgBundleBuilder.TierOfficialRelease,
+                1800000100UL,
+                1900000000UL,
+                BpkgBundleBuilder.Tier1RelEdSeed,
+                BpkgBundleBuilder.Tier1RelMlSeed,
+                BpkgBundleBuilder.Tier1RootEdSeed,
+                BpkgBundleBuilder.Tier1RootMlSeed,
+                string.Empty);
+
+            byte[] b2 = BpkgBundleBuilder.BuildSignedBundle(
+                [
+                    new BpkgFileEntry("manifest.json", man, 0),
+                    new BpkgFileEntry("bin/arm64/IWLWIFI.EXE", arm64Stub, 1),
+                    new BpkgFileEntry("assets/fw-manifest.tlv", tlvAsset, 0),
+                    new BpkgFileEntry("bin/x64/IWLWIFI.EXE", x64Stub, 1)
+                ],
+                BpkgBundleBuilder.TierOfficialRelease,
+                1800000100UL,
+                1900000000UL,
+                BpkgBundleBuilder.Tier1RelEdSeed,
+                BpkgBundleBuilder.Tier1RelMlSeed,
+                BpkgBundleBuilder.Tier1RootEdSeed,
+                BpkgBundleBuilder.Tier1RootMlSeed,
+                string.Empty);
+
+            Assert(b1.AsSpan().SequenceEqual(b2), "basalt.iwlwifi Tier-1 .bpkg must be deterministic across entry permutations");
+            Assert(BitConverter.ToUInt64(b1, 0) == BpkgBundleBuilder.ArchiveMagic, "basalt.iwlwifi missing BSLTBPKG header magic");
+            Assert(BitConverter.ToUInt32(b1, 12) == 5U, "basalt.iwlwifi expected 5 archive entries (tlv, x64, arm64, manifest, signature.sig)");
+            Assert(tlvAsset.Length == 100 && BitConverter.ToUInt32(tlvAsset, 4) == 0x0A4C5749U, "basalt.iwlwifi TLV manifest header invalid");
+
+            int sigOffset = -1;
+            for (int i = 0; i < 5; i++)
+            {
+                int dirOff = 64 + (i * 128);
+                ushort flags = BitConverter.ToUInt16(b1, dirOff + 0x32);
+                if ((flags & 2U) != 0U)
+                {
+                    sigOffset = (int)BitConverter.ToUInt64(b1, dirOff);
+                    break;
+                }
+            }
+            Assert(sigOffset > 0 && sigOffset + BpkgBundleBuilder.SignatureFileBytes <= b1.Length, "basalt.iwlwifi missing signature.sig payload");
+            Assert(BitConverter.ToUInt64(b1, sigOffset) == BpkgBundleBuilder.SignatureMagic, "basalt.iwlwifi signature.sig magic mismatch");
+            Assert(BitConverter.ToUInt32(b1, sigOffset + 8) == BpkgBundleBuilder.TierOfficialRelease, "basalt.iwlwifi expected TierOfficialRelease");
+            Assert(BitConverter.ToUInt64(b1, sigOffset + 16) == 1800000100UL, "basalt.iwlwifi timestamp mismatch");
+            Assert(BitConverter.ToUInt64(b1, sigOffset + 24) == 1900000000UL, "basalt.iwlwifi Tier-1 delegation expiry mismatch");
         }
 
         /// <summary>Asserts <paramref name="condition"/> and throws on failure.</summary>

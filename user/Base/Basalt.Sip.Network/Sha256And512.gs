@@ -55,6 +55,27 @@ public shared class Sha256And512 {
     /// True once round constant tables have been populated.
     private var _tablesReady bool = false
 
+    /// Reusable 8-word state workspace for SHA-256 transcript snapshots.
+    private var _snapSt[]uint32 = [8]uint32{}
+
+    /// Reusable 8-word state workspace for array-backed SHA-256 digests.
+    private var _sha256ArrSt[]uint32 = [8]uint32{}
+
+    /// Reusable 8-word state workspace for address-backed SHA-256 digests.
+    private var _sha256AddrSt[]uint32 = [8]uint32{}
+
+    /// Reusable 8-word 64-bit state workspace for SHA-384 and SHA-512 digests.
+    private var _sha512St[]uint64 = [8]uint64{}
+
+    /// Reusable 8-word inner SHA-256 state workspace for HMAC-SHA256.
+    private var _hmacStIn[]uint32 = [8]uint32{}
+
+    /// Reusable 8-word outer SHA-256 state workspace for HMAC-SHA256.
+    private var _hmacStOut[]uint32 = [8]uint32{}
+
+    /// Reusable 32-byte previous block buffer for HKDF-Expand-SHA256.
+    private var _hkdfPrev[]uint8 = [32]uint8{}
+
     /// Initializes FIPS 180-4 SHA-256 and SHA-512 round constant tables once.
     public func EnsureTables() void {
         if _tablesReady {
@@ -267,10 +288,9 @@ public shared class Sha256And512 {
     /// Snapshots the current incremental SHA-256 transcript digest into <paramref name="outDigest"/> without mutating the running transcript state.
     /// @param outDigest 32-byte destination array.
     public func TranscriptSnapshot(outDigest[]uint8) void {
-        let tmp = [8]uint32{}
         var i int32 = 0
         while i < 8 {
-            tmp[i] = _trState[i]
+            _snapSt[i] = _trState[i]
             i = i + 1
         }
         var p int32 = 0
@@ -285,7 +305,7 @@ public shared class Sha256And512 {
         }
         _padBlock[int32(_trBufLen)] = 0x80U
         if _trBufLen >= 56U {
-            CompressSha256Array(tmp, _padBlock, 0)
+            CompressSha256Array(_snapSt, _padBlock, 0)
             p = 0
             while p < 64 {
                 _padBlock[p] = 0U
@@ -294,8 +314,8 @@ public shared class Sha256And512 {
         }
         let bitLen = _trTotalBytes * 8UL
         WriteBe64Array(_padBlock, 56, bitLen)
-        CompressSha256Array(tmp, _padBlock, 0)
-        WriteDigest256Array(tmp, outDigest)
+        CompressSha256Array(_snapSt, _padBlock, 0)
+        WriteDigest256Array(_snapSt, outDigest)
     }
 
     /// Computes SHA-256 over <paramref name="len"/> bytes in <paramref name="msg"/> into <paramref name="outDigest"/> (32 bytes).
@@ -305,11 +325,10 @@ public shared class Sha256And512 {
     /// @param outDigest 32-byte destination array.
     public func Sha256Array(msg[]uint8, off int32, len int32, outDigest[]uint8) void {
         EnsureTables()
-        let st = [8]uint32{}
-        InitSha256State(st)
+        InitSha256State(_sha256ArrSt)
         var pos int32 = 0
         while (pos + 64) <= len {
-            CompressSha256Array(st, msg, off + pos)
+            CompressSha256Array(_sha256ArrSt, msg, off + pos)
             pos = pos + 64
         }
         let rem = len - pos
@@ -325,7 +344,7 @@ public shared class Sha256And512 {
         }
         _padBlock[rem] = 0x80U
         if rem >= 56 {
-            CompressSha256Array(st, _padBlock, 0)
+            CompressSha256Array(_sha256ArrSt, _padBlock, 0)
             i = 0
             while i < 64 {
                 _padBlock[i] = 0U
@@ -333,8 +352,8 @@ public shared class Sha256And512 {
             }
         }
         WriteBe64Array(_padBlock, 56, uint64(len) * 8UL)
-        CompressSha256Array(st, _padBlock, 0)
-        WriteDigest256Array(st, outDigest)
+        CompressSha256Array(_sha256ArrSt, _padBlock, 0)
+        WriteDigest256Array(_sha256ArrSt, outDigest)
     }
 
     /// Computes SHA-256 over <paramref name="len"/> bytes at mapped virtual address <paramref name="addr"/> into <paramref name="outDigest"/> (32 bytes).
@@ -343,8 +362,7 @@ public shared class Sha256And512 {
     /// @param outDigest 32-byte destination array.
     public func Sha256Addr(addr uint64, len uint32, outDigest[]uint8) void {
         EnsureTables()
-        let st = [8]uint32{}
-        InitSha256State(st)
+        InitSha256State(_sha256AddrSt)
         var pos uint32 = 0U
         while (pos + 64U) <= len {
             var j int32 = 0
@@ -352,7 +370,7 @@ public shared class Sha256And512 {
                 _padBlock[j] = SipAbi.ReadU8(addr + uint64(pos) + uint64(j))
                 j = j + 1
             }
-            CompressSha256Array(st, _padBlock, 0)
+            CompressSha256Array(_sha256AddrSt, _padBlock, 0)
             pos = pos + 64U
         }
         let rem = int32(len - pos)
@@ -368,7 +386,7 @@ public shared class Sha256And512 {
         }
         _padBlock[rem] = 0x80U
         if rem >= 56 {
-            CompressSha256Array(st, _padBlock, 0)
+            CompressSha256Array(_sha256AddrSt, _padBlock, 0)
             i = 0
             while i < 64 {
                 _padBlock[i] = 0U
@@ -376,8 +394,8 @@ public shared class Sha256And512 {
             }
         }
         WriteBe64Array(_padBlock, 56, uint64(len) * 8UL)
-        CompressSha256Array(st, _padBlock, 0)
-        WriteDigest256Array(st, outDigest)
+        CompressSha256Array(_sha256AddrSt, _padBlock, 0)
+        WriteDigest256Array(_sha256AddrSt, outDigest)
     }
 
     /// Computes SHA-384 over <paramref name="len"/> bytes in <paramref name="msg"/> into <paramref name="outDigest"/> (48 bytes).
@@ -387,19 +405,18 @@ public shared class Sha256And512 {
     /// @param outDigest 48-byte destination array.
     public func Sha384Array(msg[]uint8, off int32, len int32, outDigest[]uint8) void {
         EnsureTables()
-        let st = [8]uint64{}
-        st[0] = 0xCBBB9D5DC1059ED8UL
-        st[1] = 0x629A292A367CD507UL
-        st[2] = 0x9159015A3070DD17UL
-        st[3] = 0x152FECD8F70E5939UL
-        st[4] = 0x67332667FFC00B31UL
-        st[5] = 0x8EB44A8768581511UL
-        st[6] = 0xDB0C2E0D64F98FA7UL
-        st[7] = 0x47B5481DBEFA4FA4UL
-        HashSha512Core(st, msg, off, len)
+        _sha512St[0] = 0xCBBB9D5DC1059ED8UL
+        _sha512St[1] = 0x629A292A367CD507UL
+        _sha512St[2] = 0x9159015A3070DD17UL
+        _sha512St[3] = 0x152FECD8F70E5939UL
+        _sha512St[4] = 0x67332667FFC00B31UL
+        _sha512St[5] = 0x8EB44A8768581511UL
+        _sha512St[6] = 0xDB0C2E0D64F98FA7UL
+        _sha512St[7] = 0x47B5481DBEFA4FA4UL
+        HashSha512Core(_sha512St, msg, off, len)
         var i int32 = 0
         while i < 6 {
-            WriteBe64Array(outDigest, i * 8, st[i])
+            WriteBe64Array(outDigest, i * 8, _sha512St[i])
             i = i + 1
         }
     }
@@ -411,12 +428,11 @@ public shared class Sha256And512 {
     /// @param outDigest 64-byte destination array.
     public func Sha512Array(msg[]uint8, off int32, len int32, outDigest[]uint8) void {
         EnsureTables()
-        let st = [8]uint64{}
-        InitSha512State(st)
-        HashSha512Core(st, msg, off, len)
+        InitSha512State(_sha512St)
+        HashSha512Core(_sha512St, msg, off, len)
         var i int32 = 0
         while i < 8 {
-            WriteBe64Array(outDigest, i * 8, st[i])
+            WriteBe64Array(outDigest, i * 8, _sha512St[i])
             i = i + 1
         }
     }
@@ -428,8 +444,7 @@ public shared class Sha256And512 {
     /// @param outDigest 64-byte destination array.
     public func Sha512Prefix64AndAddr(prefix64[]uint8, addr uint64, len uint32, outDigest[]uint8) void {
         EnsureTables()
-        let st = [8]uint64{}
-        InitSha512State(st)
+        InitSha512State(_sha512St)
         var bufLen int32 = 64
         var i int32 = 0
         while i < 64 {
@@ -442,11 +457,11 @@ public shared class Sha256And512 {
             bufLen = bufLen + 1
             pos = pos + 1U
             if bufLen == 128 {
-                CompressSha512Array(st, _padBlock, 0)
+                CompressSha512Array(_sha512St, _padBlock, 0)
                 bufLen = 0
             }
         }
-        FinalizeSha512State(st, bufLen, uint64(len) + 64UL, outDigest)
+        FinalizeSha512State(_sha512St, bufLen, uint64(len) + 64UL, outDigest)
     }
 
     /// Computes SHA-512 over a 64-byte prefix (<paramref name="prefix64"/>), a second array (<paramref name="part1"/>), and a third array (<paramref name="part2"/>).
@@ -465,8 +480,7 @@ public shared class Sha256And512 {
         outDigest[]uint8
     ) void {
         EnsureTables()
-        let st = [8]uint64{}
-        InitSha512State(st)
+        InitSha512State(_sha512St)
         var bufLen int32 = 0
         var i int32 = 0
         while i < 64 {
@@ -479,7 +493,7 @@ public shared class Sha256And512 {
             _padBlock[bufLen] = part1[i]
             bufLen = bufLen + 1
             if bufLen == 128 {
-                CompressSha512Array(st, _padBlock, 0)
+                CompressSha512Array(_sha512St, _padBlock, 0)
                 bufLen = 0
             }
             i = i + 1
@@ -489,12 +503,12 @@ public shared class Sha256And512 {
             _padBlock[bufLen] = part2[i]
             bufLen = bufLen + 1
             if bufLen == 128 {
-                CompressSha512Array(st, _padBlock, 0)
+                CompressSha512Array(_sha512St, _padBlock, 0)
                 bufLen = 0
             }
             i = i + 1
         }
-        FinalizeSha512State(st, bufLen, uint64(64 + len1 + len2), outDigest)
+        FinalizeSha512State(_sha512St, bufLen, uint64(64 + len1 + len2), outDigest)
     }
 
     /// Computes RFC 2104 HMAC-SHA256 over <paramref name="data"/> using <paramref name="key"/> into <paramref name="outMac"/> (32 bytes).
@@ -532,12 +546,11 @@ public shared class Sha256And512 {
             i = i + 1
         }
 
-        let stIn = [8]uint32{}
-        InitSha256State(stIn)
-        CompressSha256Array(stIn, _hmacIpad, 0)
+        InitSha256State(_hmacStIn)
+        CompressSha256Array(_hmacStIn, _hmacIpad, 0)
         var pos int32 = 0
         while (pos + 64) <= dataLen {
-            CompressSha256Array(stIn, data, dataOff + pos)
+            CompressSha256Array(_hmacStIn, data, dataOff + pos)
             pos = pos + 64
         }
         let rem = dataLen - pos
@@ -553,7 +566,7 @@ public shared class Sha256And512 {
         }
         _padBlock[rem] = 0x80U
         if rem >= 56 {
-            CompressSha256Array(stIn, _padBlock, 0)
+            CompressSha256Array(_hmacStIn, _padBlock, 0)
             i = 0
             while i < 64 {
                 _padBlock[i] = 0U
@@ -561,12 +574,11 @@ public shared class Sha256And512 {
             }
         }
         WriteBe64Array(_padBlock, 56, uint64(64 + dataLen) * 8UL)
-        CompressSha256Array(stIn, _padBlock, 0)
-        WriteDigest256Array(stIn, _hmacInnerHash)
+        CompressSha256Array(_hmacStIn, _padBlock, 0)
+        WriteDigest256Array(_hmacStIn, _hmacInnerHash)
 
-        let stOut = [8]uint32{}
-        InitSha256State(stOut)
-        CompressSha256Array(stOut, _hmacOpad, 0)
+        InitSha256State(_hmacStOut)
+        CompressSha256Array(_hmacStOut, _hmacOpad, 0)
         i = 0
         while i < 64 {
             _padBlock[i] = 0U
@@ -579,8 +591,8 @@ public shared class Sha256And512 {
         }
         _padBlock[32] = 0x80U
         WriteBe64Array(_padBlock, 56, 768UL)
-        CompressSha256Array(stOut, _padBlock, 0)
-        WriteDigest256Array(stOut, outMac)
+        CompressSha256Array(_hmacStOut, _padBlock, 0)
+        WriteDigest256Array(_hmacStOut, outMac)
     }
 
     /// Computes RFC 5869 HKDF-Extract(salt, ikm) using HMAC-SHA256.
@@ -606,7 +618,6 @@ public shared class Sha256And512 {
     /// @param outLen Required output byte length (1..64).
     public func HkdfExpandSha256(prk[]uint8, info[]uint8, infoLen int32, outBuf[]uint8, outLen int32) void {
         EnsureTables()
-        let prev = [32]uint8{}
         var produced int32 = 0
         var counter uint8 = 1U
         while produced < outLen {
@@ -614,7 +625,7 @@ public shared class Sha256And512 {
             if counter > 1U {
                 var p int32 = 0
                 while p < 32 {
-                    _hkdfStep[stepLen] = prev[p]
+                    _hkdfStep[stepLen] = _hkdfPrev[p]
                     stepLen = stepLen + 1
                     p = p + 1
                 }
@@ -627,10 +638,10 @@ public shared class Sha256And512 {
             }
             _hkdfStep[stepLen] = counter
             stepLen = stepLen + 1
-            HmacSha256(prk, 32, _hkdfStep, 0, stepLen, prev)
+            HmacSha256(prk, 32, _hkdfStep, 0, stepLen, _hkdfPrev)
             var c int32 = 0
             while c < 32 && produced < outLen {
-                outBuf[produced] = prev[c]
+                outBuf[produced] = _hkdfPrev[c]
                 produced = produced + 1
                 c = c + 1
             }

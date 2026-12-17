@@ -98,23 +98,33 @@ namespace Basalt.ImageBuilder
         /// <summary>Tier-2 rogue key C ML-DSA-65 32-byte seed for publisher hijack rejection testing.</summary>
         internal static readonly byte[] RogueKeyCMlSeed = DeriveSeed32("Basalt-Pub-Rogue-KeyC-MLDSA65-v1");
 
-        /// <summary>Builds all eight deterministic dual-arch `.bpkg` bundles into <paramref name="bundlesDir"/>.</summary>
+        /// <summary>Builds all nine deterministic dual-arch `.bpkg` bundles into <paramref name="bundlesDir"/>.</summary>
         /// <param name="x64KvExePath">Compiled x86_64 KVSTORE.EXE path.</param>
         /// <param name="arm64KvExePath">Compiled ARM64 KVSTORE.EXE path.</param>
         /// <param name="x64SurfSamExePath">Compiled x86_64 SURFSAM.EXE path.</param>
         /// <param name="arm64SurfSamExePath">Compiled ARM64 SURFSAM.EXE path.</param>
+        /// <param name="x64IwlwifiExePath">Compiled x86_64 IWLWIFI.EXE path.</param>
+        /// <param name="arm64IwlwifiExePath">Compiled ARM64 IWLWIFI.EXE path.</param>
         /// <param name="bundlesDir">Destination directory for signed `.bpkg` bundles.</param>
+        /// <param name="iwlwifiUcodePath">Optional host path to an Intel AX211 `.ucode` firmware file to embed.</param>
+        /// <param name="iwlwifiPnvmPath">Optional host path to an Intel AX211 `.pnvm` calibration file to embed.</param>
         internal static void BuildStandardBundles(
             string x64KvExePath,
             string arm64KvExePath,
             string x64SurfSamExePath,
             string arm64SurfSamExePath,
-            string bundlesDir)
+            string x64IwlwifiExePath,
+            string arm64IwlwifiExePath,
+            string bundlesDir,
+            string iwlwifiUcodePath = "",
+            string iwlwifiPnvmPath = "")
         {
             byte[] x64Exe = File.ReadAllBytes(x64KvExePath);
             byte[] arm64Exe = File.ReadAllBytes(arm64KvExePath);
             byte[] x64SurfSamExe = File.ReadAllBytes(x64SurfSamExePath);
             byte[] arm64SurfSamExe = File.ReadAllBytes(arm64SurfSamExePath);
+            byte[] x64IwlwifiExe = File.ReadAllBytes(x64IwlwifiExePath);
+            byte[] arm64IwlwifiExe = File.ReadAllBytes(arm64IwlwifiExePath);
             Directory.CreateDirectory(bundlesDir);
 
             string kv1Manifest = "{\"id\":\"acme.kvstore\",\"version\":\"1.0.0\",\"kind\":\"service\",\"service_tag\":\"SVC.KV\",\"auto_start\":true,\"entry_x64\":\"bin/x64/KVSTORE.EXE\",\"entry_arm64\":\"bin/arm64/KVSTORE.EXE\",\"capabilities\":[\"storage.app\"]}";
@@ -123,8 +133,10 @@ namespace Basalt.ImageBuilder
             string drvManifest = "{\"id\":\"acme.drvbridge\",\"version\":\"1.0.0\",\"kind\":\"service\",\"service_tag\":\"SVC.DRV\",\"auto_start\":true,\"entry_x64\":\"bin/x64/KVSTORE.EXE\",\"entry_arm64\":\"bin/arm64/KVSTORE.EXE\",\"capabilities\":[\"storage.app\",\"pci.comms\",\"pci.network\"]}";
             string qoiManifest = "{\"id\":\"basalt.qoi-inspector\",\"version\":\"1.0.0\",\"kind\":\"app\",\"auto_start\":false,\"entry_x64\":\"bin/x64/KVSTORE.EXE\",\"entry_arm64\":\"bin/arm64/KVSTORE.EXE\",\"capabilities\":[\"storage.app\"],\"media_types\":[\"image/qoi\"]}";
             string surfSamManifest = "{\"id\":\"basalt.surface-sam\",\"version\":\"1.0.0\",\"kind\":\"service\",\"service_tag\":\"SVC.SAM\",\"auto_start\":true,\"entry_x64\":\"bin/x64/SURFSAM.EXE\",\"entry_arm64\":\"bin/arm64/SURFSAM.EXE\",\"capabilities\":[\"pci.comms\",\"usb.hid\",\"storage.app\"]}";
+            string iwlwifiManifest = "{\"id\":\"basalt.iwlwifi\",\"version\":\"1.0.0\",\"kind\":\"service\",\"service_tag\":\"SVC.WIFI\",\"auto_start\":true,\"entry_x64\":\"bin/x64/IWLWIFI.EXE\",\"entry_arm64\":\"bin/arm64/IWLWIFI.EXE\",\"capabilities\":[\"pci.network\",\"storage.app\"]}";
             byte[] kvAsset = Encoding.ASCII.GetBytes("Basalt-KV-Asset-v1\n");
             byte[] qoiAsset = Encoding.ASCII.GetBytes("Basalt QOI Media Inspector v1\n");
+            byte[] iwlManifestTlv = BuildIwlwifiManifestTlv();
 
             byte[] b1 = BuildSignedBundle(
                 [
@@ -253,6 +265,42 @@ namespace Basalt.ImageBuilder
                 Tier1RootMlSeed,
                 string.Empty);
 
+            var iwlEntries = new List<BpkgFileEntry>
+            {
+                new BpkgFileEntry("assets/fw-manifest.tlv", iwlManifestTlv, 0),
+                new BpkgFileEntry("bin/x64/IWLWIFI.EXE", x64IwlwifiExe, 1),
+                new BpkgFileEntry("bin/arm64/IWLWIFI.EXE", arm64IwlwifiExe, 1),
+                new BpkgFileEntry("manifest.json", Encoding.UTF8.GetBytes(iwlwifiManifest), 0)
+            };
+            long estSize = x64IwlwifiExe.Length + arm64IwlwifiExe.Length + iwlManifestTlv.Length + SignatureFileBytes + 4096;
+            if (!string.IsNullOrEmpty(iwlwifiUcodePath) && File.Exists(iwlwifiUcodePath))
+            {
+                byte[] ucodeBytes = File.ReadAllBytes(iwlwifiUcodePath);
+                if (estSize + ucodeBytes.Length <= 4194304L)
+                {
+                    iwlEntries.Add(new BpkgFileEntry("assets/so-a0-gf-a0.ucode", ucodeBytes, 0));
+                    estSize += ucodeBytes.Length;
+                }
+            }
+            if (!string.IsNullOrEmpty(iwlwifiPnvmPath) && File.Exists(iwlwifiPnvmPath))
+            {
+                byte[] pnvmBytes = File.ReadAllBytes(iwlwifiPnvmPath);
+                if (estSize + pnvmBytes.Length <= 4194304L)
+                {
+                    iwlEntries.Add(new BpkgFileEntry("assets/so-a0-gf-a0.pnvm", pnvmBytes, 0));
+                }
+            }
+            byte[] bIwlwifi = BuildSignedBundle(
+                iwlEntries.ToArray(),
+                TierOfficialRelease,
+                1800000100UL,
+                1900000000UL,
+                Tier1RelEdSeed,
+                Tier1RelMlSeed,
+                Tier1RootEdSeed,
+                Tier1RootMlSeed,
+                string.Empty);
+
             File.WriteAllBytes(Path.Combine(bundlesDir, "acme.kvstore-1.0.0.bpkg"), b1);
             File.WriteAllBytes(Path.Combine(bundlesDir, "acme.kvstore-2.0.0.bpkg"), b2);
             File.WriteAllBytes(Path.Combine(bundlesDir, "acme.kvstore-2.1.0-rotated.bpkg"), b21);
@@ -261,7 +309,25 @@ namespace Basalt.ImageBuilder
             File.WriteAllBytes(Path.Combine(bundlesDir, "basalt.qoi-inspector-1.0.0.bpkg"), bQoi);
             File.WriteAllBytes(Path.Combine(bundlesDir, "basalt.qoi-inspector-rollback.bpkg"), bQoiRollback);
             File.WriteAllBytes(Path.Combine(bundlesDir, "basalt.surface-sam-1.0.0.bpkg"), bSurfSam);
-            Console.WriteLine($"[MKIMAGE] Built 8 deterministic hybrid-signed .bpkg bundles in {bundlesDir} (kvstore={b1.Length} bytes, surfsam={bSurfSam.Length} bytes)");
+            File.WriteAllBytes(Path.Combine(bundlesDir, "basalt.iwlwifi-1.0.0.bpkg"), bIwlwifi);
+            Console.WriteLine($"[MKIMAGE] Built 9 deterministic hybrid-signed .bpkg bundles in {bundlesDir} (kvstore={b1.Length} bytes, surfsam={bSurfSam.Length} bytes, iwlwifi={bIwlwifi.Length} bytes)");
+        }
+
+        /// <summary>Builds a deterministic 100-byte Intel TLV firmware manifest stub (`assets/fw-manifest.tlv`) with valid `IWL\n` header, API 89, and PHY SKU TLV.</summary>
+        /// <returns>Deterministic 100-byte TLV manifest payload.</returns>
+        internal static byte[] BuildIwlwifiManifestTlv()
+        {
+            byte[] tlv = new byte[100];
+            BitConverter.TryWriteBytes(tlv.AsSpan(0x00, 4), 0U);
+            BitConverter.TryWriteBytes(tlv.AsSpan(0x04, 4), 0x0A4C5749U);
+            byte[] label = Encoding.ASCII.GetBytes("Basalt AX211 so-a0-gf-a0 TLV manifest v89");
+            Buffer.BlockCopy(label, 0, tlv, 0x08, label.Length);
+            BitConverter.TryWriteBytes(tlv.AsSpan(0x48, 4), 89U);
+            BitConverter.TryWriteBytes(tlv.AsSpan(0x4C, 4), 1U);
+            BitConverter.TryWriteBytes(tlv.AsSpan(0x58, 4), 38U);
+            BitConverter.TryWriteBytes(tlv.AsSpan(0x5C, 4), 4U);
+            BitConverter.TryWriteBytes(tlv.AsSpan(0x60, 4), 0x05U);
+            return tlv;
         }
 
         /// <summary>Builds and signs a single `.bpkg` v1 archive with hybrid Ed25519 + ML-DSA-65 signatures and optional Tier-1 delegation or Tier-2 rotation certificate.</summary>

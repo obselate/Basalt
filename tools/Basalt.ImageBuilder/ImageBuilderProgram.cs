@@ -99,6 +99,9 @@ namespace Basalt.ImageBuilder
             string surfSamExe = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "SURFSAM.repro.EXE")
                 : Path.Combine(artifactsDir, "pkgs", "x64", "SURFSAM.EXE");
+            string iwlwifiExe = options.CustomOutEfi != null
+                ? Path.Combine(objDir, "IWLWIFI.repro.EXE")
+                : Path.Combine(artifactsDir, "pkgs", "x64", "IWLWIFI.EXE");
             string guestElf = options.CustomOutEfi != null
                 ? Path.Combine(objDir, "GUESTELF.repro.ELF")
                 : Path.Combine(efiBasaltDir, "GUESTELF.ELF");
@@ -159,7 +162,7 @@ namespace Basalt.ImageBuilder
 
             if (!options.RepackCfgOnly)
             {
-                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, ahciExe, fsExe, consoleExe, shellExe, sysQualExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiClientCurrentExe, diagnosticsExe, kernChkExe, xhciExe, netExe, kvStoreExe, surfSamExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, options.NoIncremental))
+                if (!BuildBootEfiAndSips(repoRoot, objDir, bootEfi, supervisorExe, ringBenchExe, picoHostExe, nvmeExe, ahciExe, fsExe, consoleExe, shellExe, sysQualExe, gpuDrvExe, compExe, abiFuzzExe, chaosExe, abiClientCurrentExe, diagnosticsExe, kernChkExe, xhciExe, netExe, kvStoreExe, surfSamExe, iwlwifiExe, guestElf, guestPe, appElf, appPe, appRust, appCElf, appCWin, sceneDll, qoiconvElf, brotliElf, ldBasaltSo, libCppSo, appCppElf, mathCpDll, engineCpDll, addonCpDll, appDx12Exe, options.NoIncremental))
                 {
                     return 1;
                 }
@@ -243,9 +246,21 @@ namespace Basalt.ImageBuilder
                     }
                     string arm64KvStoreExe = Path.Combine(artifactsDir, "pkgs", "arm64", "KVSTORE.EXE");
                     string arm64SurfSamExe = Path.Combine(artifactsDir, "pkgs", "arm64", "SURFSAM.EXE");
-                    if (File.Exists(kvStoreExe) && File.Exists(arm64KvStoreExe) && File.Exists(surfSamExe) && File.Exists(arm64SurfSamExe))
+                    string arm64IwlwifiExe = Path.Combine(artifactsDir, "pkgs", "arm64", "IWLWIFI.EXE");
+                    if (File.Exists(kvStoreExe) && File.Exists(arm64KvStoreExe) &&
+                        File.Exists(surfSamExe) && File.Exists(arm64SurfSamExe) &&
+                        File.Exists(iwlwifiExe) && File.Exists(arm64IwlwifiExe))
                     {
-                        BpkgBundleBuilder.BuildStandardBundles(kvStoreExe, arm64KvStoreExe, surfSamExe, arm64SurfSamExe, Path.Combine(artifactsDir, "pkgs", "bundles"));
+                        BpkgBundleBuilder.BuildStandardBundles(
+                            kvStoreExe,
+                            arm64KvStoreExe,
+                            surfSamExe,
+                            arm64SurfSamExe,
+                            iwlwifiExe,
+                            arm64IwlwifiExe,
+                            Path.Combine(artifactsDir, "pkgs", "bundles"),
+                            options.IwlwifiUcodePath ?? string.Empty,
+                            options.IwlwifiPnvmPath ?? string.Empty);
                     }
                 }
             }
@@ -298,6 +313,7 @@ namespace Basalt.ImageBuilder
         /// <param name="netExe">Destination PE32+ path for NET.EXE.</param>
         /// <param name="kvStoreExe">Destination PE32+ path for packaged x64 KVSTORE.EXE.</param>
         /// <param name="surfSamExe">Destination PE32+ path for packaged x64 SURFSAM.EXE.</param>
+        /// <param name="iwlwifiExe">Destination PE32+ path for packaged x64 IWLWIFI.EXE.</param>
         /// <param name="guestElf">Destination static ELF64 path for GUESTELF.ELF.</param>
         /// <param name="guestPe">Destination PE32+ path for GUESTPE.EXE.</param>
         /// <param name="appElf">Destination static ELF64 path for APPELF.ELF.</param>
@@ -341,6 +357,7 @@ namespace Basalt.ImageBuilder
             string netExe,
             string kvStoreExe,
             string surfSamExe,
+            string iwlwifiExe,
             string guestElf,
             string guestPe,
             string appElf,
@@ -447,6 +464,7 @@ namespace Basalt.ImageBuilder
                 netExe,
                 kvStoreExe,
                 surfSamExe,
+                iwlwifiExe,
                 guestElf,
                 guestPe,
                 appElf,

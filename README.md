@@ -10,7 +10,7 @@ The Shippable Base OS ESP contains strictly one architecture kernel (`BOOTX64.EF
 |---|---|---|
 | **Ring 0 Microkernel** | `BOOTX64.EFI`, `BOOTAA64.EFI` | Frozen 15-call zero-GC capability kernel (`src/Basalt.Kernel/`) |
 | **Base OS SIPs (7)** | `SUPERVISOR.EXE`, `NVME.EXE`, `AHCI.EXE`, `FS.EXE`, `XHCI.EXE`, `NET.EXE`, `CONSOLE.EXE` | Minimum boot, storage, `BasaltFS v2`, USB/HID, networking, `.bpkg` host, console, and installer (`user/Base/`) |
-| **Optional Packages** | `COMP.EXE`, `SHELL.EXE`, `GPUDRV.EXE`, `PICOHOST.EXE`, `KVSTORE.EXE`, `SURFSAM.EXE`, driver `.bpkg`s | Desktop UI, 3D Vulkan GPU capsules, Linux/Win64 Pico-processes, foreign filesystems (`user/Packages/`) |
+| **Optional Packages** | `COMP.EXE`, `SHELL.EXE`, `GPUDRV.EXE`, `PICOHOST.EXE`, `KVSTORE.EXE`, `SURFSAM.EXE`, `IWLWIFI.EXE`, driver `.bpkg`s | Desktop UI, 3D Vulkan GPU capsules, Linux/Win64 Pico-processes, foreign filesystems (`user/Packages/`) |
 
 ## Current Verified Status
 
@@ -21,7 +21,7 @@ The Shippable Base OS ESP contains strictly one architecture kernel (`BOOTX64.EF
 | **Networking** | `virtio-net`, Intel `e1000e`/`igb`/`igc`, Realtek `RTL8111`/`8168`/`8125`, and USB Ethernet (`CDC-ECM`/`NCM`/`RTL8153`), IPv4/DHCPv4, DNS (`A`/`AAAA`), reliable TCP, pure-G# TLS 1.3 (`X25519`, `ChaCha20-Poly1305`, `AES-128-GCM`), HTTPS |
 | **Packages and Installer** | Hybrid `Ed25519 + ML-DSA-65` (FIPS 204) signed `.bpkg` v1 bundles, dynamic `SUPERVISOR.EXE` service hosting and crash respawn, deterministic PE32+ Authenticode + UEFI Secure Boot (`PK`/`KEK`/`db`), non-destructive A/B dual-boot USB installer (`Boot005A`, `BASALT.PREV` fallback), read-only `profile=hwcheck` |
 | **Optional Packages** | Ring-3 Vulkan GPU capsule (`GPUDRV.EXE`), multi-window compositor (`COMP.EXE`), graphical shell (`SHELL.EXE`), and Drawbridge `PICOHOST.EXE` running unmodified Linux `ELF64` and Win64 `PE32+` apps |
-| **Verification Pipeline** | `25` dual-target host test suites (`100,000`-step ABI model checker, `50,000`-step seeded fuzzer, adversarial ACPI/crypto/installer tests), `30` assemblies at 100% XML-doc coverage, `/Brepro` determinism, Ring-0 vector audit, `InvariantCodeAudit`, `BaseOsCatalogAudit` (`docs/base-os-catalog.json`), and dual-arch `x86_64` + `ARM64` QEMU suites |
+| **Verification Pipeline** | `25` dual-target host test suites (`100,000`-step ABI model checker, `50,000`-step seeded fuzzer, adversarial ACPI/crypto/installer tests), `31` assemblies at 100% XML-doc coverage, `/Brepro` determinism, Ring-0 vector audit, `InvariantCodeAudit`, `BaseOsCatalogAudit` (`docs/base-os-catalog.json`), and dual-arch `x86_64` + `ARM64` QEMU suites |
 
 ## Prerequisites
 

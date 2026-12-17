@@ -45,8 +45,12 @@ namespace Basalt.ImageBuilder
             string surfSamExe = isRepro
                 ? Path.Combine(arm64ObjDir, "SURFSAM.repro.EXE")
                 : Path.Combine(artifactsDir, "pkgs", "arm64", "SURFSAM.EXE");
+            string iwlwifiExe = isRepro
+                ? Path.Combine(arm64ObjDir, "IWLWIFI.repro.EXE")
+                : Path.Combine(artifactsDir, "pkgs", "arm64", "IWLWIFI.EXE");
             Directory.CreateDirectory(Path.GetDirectoryName(kvStoreExe) ?? arm64ObjDir);
             Directory.CreateDirectory(Path.GetDirectoryName(surfSamExe) ?? arm64ObjDir);
+            Directory.CreateDirectory(Path.GetDirectoryName(iwlwifiExe) ?? arm64ObjDir);
 
             Directory.CreateDirectory(arm64ObjDir);
             Directory.CreateDirectory(efiBootDir);
@@ -71,6 +75,7 @@ namespace Basalt.ImageBuilder
                     abiClientExe,
                     kvStoreExe,
                     surfSamExe,
+                    iwlwifiExe,
                     buildManagedSips,
                     options.NoIncremental,
                     runProcess);
@@ -226,6 +231,7 @@ namespace Basalt.ImageBuilder
         /// <param name="abiClientExe">Destination PE32+ path for ABICLNT.EXE.</param>
         /// <param name="kvStoreExe">Destination PE32+ path for packaged ARM64 KVSTORE.EXE.</param>
         /// <param name="surfSamExe">Destination PE32+ path for packaged ARM64 SURFSAM.EXE.</param>
+        /// <param name="iwlwifiExe">Destination PE32+ path for packaged ARM64 IWLWIFI.EXE.</param>
         /// <param name="buildManagedSips">True to run dotnet build on shared managed SIP assemblies first.</param>
         /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
         /// <param name="runProcess">Process runner callback.</param>
@@ -245,6 +251,7 @@ namespace Basalt.ImageBuilder
             string abiClientExe,
             string kvStoreExe,
             string surfSamExe,
+            string iwlwifiExe,
             bool buildManagedSips,
             bool noIncremental,
             Action<string, string[], string> runProcess)
@@ -269,7 +276,8 @@ namespace Basalt.ImageBuilder
                     Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.RingBench", "Basalt.Sip.RingBench.gsproj"),
                     Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.AbiClient", "Basalt.Sip.AbiClient.gsproj"),
                     Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.KeyValueService", "Basalt.Pkg.KeyValueService.gsproj"),
-                    Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.SurfaceSam", "Basalt.Pkg.SurfaceSam.gsproj")
+                    Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.SurfaceSam", "Basalt.Pkg.SurfaceSam.gsproj"),
+                    Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.Iwlwifi", "Basalt.Pkg.Iwlwifi.gsproj")
                 ];
                 foreach (string proj in managedProjects)
                 {
@@ -386,6 +394,13 @@ namespace Basalt.ImageBuilder
                 Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.SurfaceSam", "bin", "Release", "net11.0", "Basalt.Pkg.SurfaceSam.dll"),
                 sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
                 surfSamObj, [surfSamObj, sipAbiObj], surfSamExe, runProcess);
+
+            string iwlwifiObj = Path.Combine(arm64ObjDir, "Basalt.Pkg.Iwlwifi.obj");
+            CompileAndLinkArm64Sip(
+                repoRoot, ilcPath,
+                Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.Iwlwifi", "bin", "Release", "net11.0", "Basalt.Pkg.Iwlwifi.dll"),
+                sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                iwlwifiObj, [iwlwifiObj, sipAbiObj], iwlwifiExe, runProcess);
         }
 
         /// <summary>Assembles one ARM64 Windows COFF assembly file with clang -Werror.</summary>

@@ -227,7 +227,11 @@ public shared class PackageSecurityRunner {
         if FindServiceStatus(ctx, BpkgProtocol.ServiceTagSvcKv, out dummyHealthy, out dummyRestarts) {
             return 0xDEAD923FUL
         }
-        return VerifySurfaceSamDriverPackage(ctx, netEp, dlVmo)
+        let samErr = VerifySurfaceSamDriverPackage(ctx, netEp, dlVmo)
+        if samErr != 0UL {
+            return samErr
+        }
+        return WifiPackageRunner.VerifyIwlwifiDriverPackage(ctx, netEp, dlVmo)
     }
 
     /// Exercises Tier-3 local-dev packing, valid install, traversal/tamper rejections, and clean removal offline.
@@ -1432,7 +1436,7 @@ public shared class PackageSecurityRunner {
     /// @param pathLit HTTP request path literal (e.g. `"/pkgs/acme.kvstore-1.0.0.bpkg"`).
     /// @param outBytes Receives exact downloaded `.bpkg` byte length.
     /// @returns True on HTTP 200 verified TLS 1.3 transfer.
-    private func HttpsFetchBundle(
+    public func HttpsFetchBundle(
         ctx ShellContext,
         netEp uint64,
         dlVmo uint64,
@@ -1499,7 +1503,7 @@ public shared class PackageSecurityRunner {
     /// @param outR2 Receives response R2.
     /// @param outR3 Receives response R3.
     /// @returns RPC status code from Supervisor.
-    private func CallPkgInstall(
+    public func CallPkgInstall(
         ctx ShellContext,
         bpkgVmo uint64,
         bpkgBytes uint64,
@@ -1548,7 +1552,7 @@ public shared class PackageSecurityRunner {
     /// @param pkgId Package identifier literal.
     /// @param flags Removal flags (`0` or `PkgFlagPurgeAppData`).
     /// @returns RPC status code from Supervisor.
-    private func CallPkgRemove(ctx ShellContext, pkgId string, flags uint32) int32 {
+    public func CallPkgRemove(ctx ShellContext, pkgId string, flags uint32) int32 {
         if !WriteDirRingLiteral(ctx.DirRingVaddr, pkgId) {
             return SipServiceProtocol.RpcErrInvalid
         }
@@ -1581,7 +1585,7 @@ public shared class PackageSecurityRunner {
     /// @param outHealthy Receives service healthy flag (0 or 1).
     /// @param outRestarts Receives cumulative service restart count.
     /// @returns True when <paramref name="targetTag"/> is present in the Supervisor service table.
-    private func FindServiceStatus(
+    public func FindServiceStatus(
         ctx ShellContext,
         targetTag uint64,
         out outHealthy uint32,

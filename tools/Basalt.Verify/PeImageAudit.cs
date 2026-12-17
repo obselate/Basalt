@@ -75,6 +75,7 @@ namespace Basalt.Verify
             string netExe = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "NET.EXE");
             string kvStoreX64Exe = Path.Combine(repoRoot, "artifacts", "pkgs", "x64", "KVSTORE.EXE");
             string surfSamX64Exe = Path.Combine(repoRoot, "artifacts", "pkgs", "x64", "SURFSAM.EXE");
+            string iwlwifiX64Exe = Path.Combine(repoRoot, "artifacts", "pkgs", "x64", "IWLWIFI.EXE");
             string elfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTELF.ELF");
             string peBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "GUESTPE.EXE");
             string appElfBin = Path.Combine(repoRoot, "artifacts", "efi", "EFI", "BASALT", "APPELF.ELF");
@@ -112,6 +113,7 @@ namespace Basalt.Verify
             string netHash1 = ProcessRunner.ComputeSha256(netExe);
             string kvX64Hash1 = ProcessRunner.ComputeSha256(kvStoreX64Exe);
             string surfSamX64Hash1 = ProcessRunner.ComputeSha256(surfSamX64Exe);
+            string iwlwifiX64Hash1 = ProcessRunner.ComputeSha256(iwlwifiX64Exe);
             string elfHash1 = ProcessRunner.ComputeSha256(elfBin);
             string peHash1 = ProcessRunner.ComputeSha256(peBin);
             string appElfHash1 = ProcessRunner.ComputeSha256(appElfBin);
@@ -156,6 +158,7 @@ namespace Basalt.Verify
             string netRepro = Path.Combine(repoRoot, "artifacts", "obj", "NET.repro.EXE");
             string kvX64Repro = Path.Combine(repoRoot, "artifacts", "obj", "KVSTORE.repro.EXE");
             string surfSamX64Repro = Path.Combine(repoRoot, "artifacts", "obj", "SURFSAM.repro.EXE");
+            string iwlwifiX64Repro = Path.Combine(repoRoot, "artifacts", "obj", "IWLWIFI.repro.EXE");
             string elfRepro = Path.Combine(repoRoot, "artifacts", "obj", "GUESTELF.repro.ELF");
             string peRepro = Path.Combine(repoRoot, "artifacts", "obj", "GUESTPE.repro.EXE");
             string appElfRepro = Path.Combine(repoRoot, "artifacts", "obj", "APPELF.repro.ELF");
@@ -193,6 +196,7 @@ namespace Basalt.Verify
             string netHash2 = ProcessRunner.ComputeSha256(netRepro);
             string kvX64Hash2 = ProcessRunner.ComputeSha256(kvX64Repro);
             string surfSamX64Hash2 = ProcessRunner.ComputeSha256(surfSamX64Repro);
+            string iwlwifiX64Hash2 = ProcessRunner.ComputeSha256(iwlwifiX64Repro);
             string elfHash2 = ProcessRunner.ComputeSha256(elfRepro);
             string peHash2 = ProcessRunner.ComputeSha256(peRepro);
             string appElfHash2 = ProcessRunner.ComputeSha256(appElfRepro);
@@ -286,6 +290,10 @@ namespace Basalt.Verify
             if (!string.Equals(surfSamX64Hash1, surfSamX64Hash2, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException($"Reproducible /Brepro x64 SURFSAM.EXE mismatch: {surfSamX64Hash1} != {surfSamX64Hash2}");
+            }
+            if (!string.Equals(iwlwifiX64Hash1, iwlwifiX64Hash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro x64 IWLWIFI.EXE mismatch: {iwlwifiX64Hash1} != {iwlwifiX64Hash2}");
             }
             if (!string.Equals(elfHash1, elfHash2, StringComparison.Ordinal))
             {
@@ -387,6 +395,7 @@ namespace Basalt.Verify
 
             string arm64KvHash1 = ProcessRunner.ComputeSha256(Path.Combine(repoRoot, "artifacts", "pkgs", "arm64", "KVSTORE.EXE"));
             string arm64SurfSamHash1 = ProcessRunner.ComputeSha256(Path.Combine(repoRoot, "artifacts", "pkgs", "arm64", "SURFSAM.EXE"));
+            string arm64IwlwifiHash1 = ProcessRunner.ComputeSha256(Path.Combine(repoRoot, "artifacts", "pkgs", "arm64", "IWLWIFI.EXE"));
             ProcessRunner.RunChecked("dotnet", [
                 imageBuilderDll,
                 "--no-incremental",
@@ -396,6 +405,7 @@ namespace Basalt.Verify
             string arm64BootHash2 = ProcessRunner.ComputeSha256(arm64ReproEfi);
             string arm64KvHash2 = ProcessRunner.ComputeSha256(Path.Combine(arm64ObjDir, "KVSTORE.repro.EXE"));
             string arm64SurfSamHash2 = ProcessRunner.ComputeSha256(Path.Combine(arm64ObjDir, "SURFSAM.repro.EXE"));
+            string arm64IwlwifiHash2 = ProcessRunner.ComputeSha256(Path.Combine(arm64ObjDir, "IWLWIFI.repro.EXE"));
             if (!string.Equals(arm64KvHash1, arm64KvHash2, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException($"Reproducible /Brepro ARM64 KVSTORE.EXE mismatch: {arm64KvHash1} != {arm64KvHash2}");
@@ -403,6 +413,10 @@ namespace Basalt.Verify
             if (!string.Equals(arm64SurfSamHash1, arm64SurfSamHash2, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException($"Reproducible /Brepro ARM64 SURFSAM.EXE mismatch: {arm64SurfSamHash1} != {arm64SurfSamHash2}");
+            }
+            if (!string.Equals(arm64IwlwifiHash1, arm64IwlwifiHash2, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reproducible /Brepro ARM64 IWLWIFI.EXE mismatch: {arm64IwlwifiHash1} != {arm64IwlwifiHash2}");
             }
             if (!string.Equals(arm64BootHash1, arm64BootHash2, StringComparison.Ordinal))
             {

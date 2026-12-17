@@ -2015,6 +2015,11 @@ namespace Basalt.Verify
                     ioHarness.WaitForHttpsResponses(3, 25000);
                     Thread.Sleep(1500);
                     SendQmpCommandLines(qmpSock1, [
+                        "pkg install https://pkg.basalt.os/pkgs/basalt.iwlwifi-1.0.0.bpkg"
+                    ]);
+                    ioHarness.WaitForHttpsResponses(4, 25000);
+                    Thread.Sleep(2500);
+                    SendQmpCommandLines(qmpSock1, [
                         "pkg list",
                         "service list",
                         "volume sync",
@@ -2057,9 +2062,10 @@ namespace Basalt.Verify
                 if (d1Span.IndexOf("PKGGRNT1"u8) < 0 ||
                     d1Span.IndexOf("acme.kvstore"u8) < 0 ||
                     d1Span.IndexOf("acme.drvbridge"u8) < 0 ||
-                    d1Span.IndexOf("basalt.surface-sam"u8) < 0)
+                    d1Span.IndexOf("basalt.surface-sam"u8) < 0 ||
+                    d1Span.IndexOf("basalt.iwlwifi"u8) < 0)
                 {
-                    throw new InvalidOperationException("Base .bpkg Boot 1 NVMe disk missing persisted PKGGRNT1 grant, acme.kvstore, acme.drvbridge, or basalt.surface-sam package");
+                    throw new InvalidOperationException("Base .bpkg Boot 1 NVMe disk missing persisted PKGGRNT1 grant, acme.kvstore, acme.drvbridge, basalt.surface-sam, or basalt.iwlwifi package");
                 }
             }
 
@@ -2115,12 +2121,16 @@ namespace Basalt.Verify
                         "service restart SVC.KV",
                         "pkg remove basalt.surface-sam",
                         "pkg remove acme.drvbridge",
+                        "file write /apps/basalt.iwlwifi/data/wifi.cfg text:\"ssid=Goo channel=44 sim_bridge=1\"",
+                        "service restart SVC.WIFI",
+                        "net status",
+                        "pkg remove basalt.iwlwifi",
                         "pkg remove acme.kvstore purge:data",
                         "volume sync",
                         "system halt"
                     ],
                     interCommandDelayMs: 900);
-                if (!proc2.WaitForExit(25000))
+                if (!proc2.WaitForExit(30000))
                 {
                     proc2.Kill(entireProcessTree: true);
                     throw new InvalidOperationException("Base .bpkg Boot 2 did not halt cleanly");
@@ -2160,7 +2170,11 @@ namespace Basalt.Verify
             {
                 throw new InvalidOperationException("Base .bpkg Boot 2 NVMe disk missing SURFSAM_OK_SSHV2_HID proof marker from basalt.surface-sam Tier-1 autostart");
             }
-            Console.WriteLine("[VERIFY] QEMU Shippable Base OS .bpkg HTTPS install + cold-reboot SVC.KV/SVC.DRV/SVC.SAM driver hooks + remove ok (images=7, exit=33, delta=0)");
+            if (disk2.AsSpan().IndexOf("IWLWIFI_OK_AX211_WPA2_CCMP"u8) < 0)
+            {
+                throw new InvalidOperationException("Base .bpkg Boot 2 NVMe disk missing IWLWIFI_OK_AX211_WPA2_CCMP proof marker from basalt.iwlwifi Tier-1 autostart");
+            }
+            Console.WriteLine("[VERIFY] QEMU Shippable Base OS .bpkg HTTPS install + cold-reboot SVC.KV/SVC.DRV/SVC.SAM/SVC.WIFI driver hooks + remove ok (images=7, exit=33, delta=0)");
         }
 
         /// <summary>Boots artifacts/basalt-base-esp.img with a physical or USB NIC behind Intel VT-d, configures DHCPv4, fetches an HTTPS TLS 1.3 payload into BasaltFS v2, syncs, halts, and verifies on-disk persistence.</summary>
@@ -2847,6 +2861,7 @@ namespace Basalt.Verify
                 '.' => ("dot", false),
                 '-' => ("minus", false),
                 '_' => ("minus", true),
+                '=' => ("equal", false),
                 ':' => ("semicolon", true),
                 '"' => ("apostrophe", true),
                 >= 'A' and <= 'Z' => (char.ToLowerInvariant(ch).ToString(), true),

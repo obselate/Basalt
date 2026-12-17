@@ -91,6 +91,9 @@ namespace Basalt.Verify
         {
             _enableHidQmp = enableHidQmp;
             _hostUdp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+            _hostUdp.Client.ReceiveBufferSize = 1048576;
+            _hostUdp.Client.SendBufferSize = 1048576;
+            _hostUdp.Client.ReceiveTimeout = 50;
             HostPort = ((IPEndPoint)_hostUdp.Client.LocalEndPoint!).Port;
 
             using (var udpProbe = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0)))
@@ -172,6 +175,11 @@ namespace Basalt.Verify
                 try
                 {
                     frame = _hostUdp.Receive(ref remoteEp);
+                }
+                catch (SocketException ex) when (ex.SocketErrorCode == SocketError.TimedOut)
+                {
+                    CheckTcpRetransmissions();
+                    continue;
                 }
                 catch (SocketException)
                 {
@@ -625,11 +633,18 @@ namespace Basalt.Verify
                 var sess = new TcpSessionState
                 {
                     ServerSeq = PeerTcpIss + 1u,
+                    ServerAckedSeq = PeerTcpIss + 1u,
                     ClientExpectedSeq = seq + 1u,
-                    TlsServer = dstPort is 443 or 8443 or 8444 or 8445 or 8446
-                        ? new Tls13TestServer(dstPort, () => Interlocked.Increment(ref _completedHttpsResponses))
-                        : null
+                    LocalIp = localIp,
+                    GuestIp = guestIp,
+                    ServerPort = dstPort,
+                    ClientPort = srcPort,
+                    RemoteEp = remoteEp
                 };
+                Buffer.BlockCopy(guestMac, 0, sess.GuestMac, 0, 6);
+                sess.TlsServer = dstPort is 443 or 8443 or 8444 or 8445 or 8446
+                    ? new Tls13TestServer(dstPort, () => sess.PendingHttpsCompletion = true)
+                    : null;
                 _tcpSessions[key] = sess;
                 SendTcpSegment(guestMac, localIp, guestIp, dstPort, srcPort, PeerTcpIss, seq + 1u, 0x12, Array.Empty<byte>(), remoteEp);
                 return;
@@ -638,6 +653,44 @@ namespace Basalt.Verify
             if (!_tcpSessions.TryGetValue(key, out TcpSessionState? state))
             {
                 return;
+            }
+
+            Buffer.BlockCopy(guestMac, 0, state.GuestMac, 0, 6);
+            state.LocalIp = localIp;
+            state.GuestIp = guestIp;
+            state.ServerPort = dstPort;
+            state.ClientPort = srcPort;
+            state.RemoteEp = remoteEp;
+
+            if ((flags & 0x10) != 0)
+            {
+                uint ackNum = ReadBe32(frame, tcpOff + 8);
+                int ackAdvance = unchecked((int)(ackNum - state.ServerAckedSeq));
+                if (ackAdvance > 0 && unchecked((int)(ackNum - state.ServerSeq)) <= 0)
+                {
+                    state.ServerAckedSeq = ackNum;
+                    state.DupAckCount = 0;
+                    state.RetransmitCount = 0;
+                    state.LastTxTickMs = Environment.TickCount64;
+                }
+                else if (ackAdvance == 0 &&
+                    dataLen == 0 &&
+                    (flags & 0x03) == 0 &&
+                    state.TxStreamData != null &&
+                    state.ServerAckedSeq != state.ServerSeq)
+                {
+                    state.DupAckCount++;
+                    if (state.DupAckCount >= 2)
+                    {
+                        RewindAndRetransmit(state);
+                        return;
+                    }
+                }
+            }
+
+            if (state.TxStreamData != null && dataLen > 0)
+            {
+                PumpPendingTcpTx(state);
             }
 
             if (dataLen > 0)
@@ -709,59 +762,173 @@ namespace Basalt.Verify
                     }
                     else
                     {
-                        SendTcpStreamChunked(guestMac, localIp, guestIp, dstPort, srcPort, state, outBytes, sendFin, remoteEp);
+                        SendTcpStreamChunked(state, outBytes, sendFin);
                     }
                     return;
                 }
             }
 
+            if (state.TxStreamData != null)
+            {
+                PumpPendingTcpTx(state);
+            }
+
             if ((flags & 0x01) != 0)
             {
+                if (state.PendingHttpsCompletion)
+                {
+                    state.PendingHttpsCompletion = false;
+                    Interlocked.Increment(ref _completedHttpsResponses);
+                }
                 state.ClientExpectedSeq += 1u;
                 SendTcpSegment(guestMac, localIp, guestIp, dstPort, srcPort, state.ServerSeq, state.ClientExpectedSeq, 0x10, Array.Empty<byte>(), remoteEp);
                 _tcpSessions.Remove(key);
             }
         }
 
-        /// <summary>Splits an outbound byte stream into &lt;= 1400-byte TCP segments and appends FIN on the final segment when requested.</summary>
-        /// <param name="guestMac">Destination 6-byte guest MAC.</param>
-        /// <param name="localIp">Host source IPv4.</param>
-        /// <param name="guestIp">Guest destination IPv4.</param>
-        /// <param name="srcPort">Host TCP port.</param>
-        /// <param name="dstPort">Guest TCP port.</param>
-        /// <param name="state">Active TCP session tracking ServerSeq and ClientExpectedSeq.</param>
+        /// <summary>Queues an outbound TCP byte stream with optional trailing FIN and transmits within the bounded ACK-clocked window.</summary>
+        /// <param name="state">Active TCP session tracking sequence numbers, peer endpoint, and unacknowledged stream bytes.</param>
         /// <param name="data">Outbound byte payload.</param>
-        /// <param name="appendFin">True to set FIN on the final segment.</param>
-        /// <param name="remoteEp">QEMU UDP endpoint.</param>
-        private void SendTcpStreamChunked(
-            byte[] guestMac,
-            uint localIp,
-            uint guestIp,
-            ushort srcPort,
-            ushort dstPort,
-            TcpSessionState state,
-            byte[] data,
-            bool appendFin,
-            IPEndPoint remoteEp)
+        /// <param name="appendFin">True to set FIN after the final payload byte.</param>
+        private void SendTcpStreamChunked(TcpSessionState state, byte[] data, bool appendFin)
         {
-            if (data.Length == 0)
+            if (data.Length == 0 && !appendFin)
             {
-                if (appendFin)
-                {
-                    SendTcpSegment(guestMac, localIp, guestIp, srcPort, dstPort, state.ServerSeq, state.ClientExpectedSeq, 0x11, Array.Empty<byte>(), remoteEp);
-                    state.ServerSeq += 1u;
-                }
                 return;
             }
-            int off = 0;
-            while (off < data.Length)
+            if (state.TxStreamData != null)
             {
-                int chunk = Math.Min(1400, data.Length - off);
-                bool isLast = off + chunk == data.Length;
-                byte fl = (byte)(0x18 | (isLast && appendFin ? 0x01 : 0x00));
-                SendTcpSegment(guestMac, localIp, guestIp, srcPort, dstPort, state.ServerSeq, state.ClientExpectedSeq, fl, data[off..(off + chunk)], remoteEp);
-                state.ServerSeq += (uint)chunk + (isLast && appendFin ? 1u : 0u);
-                off += chunk;
+                int ackedOff = Math.Clamp(unchecked((int)(state.ServerAckedSeq - state.TxStreamStartSeq)), 0, state.TxStreamData.Length);
+                int remain = state.TxStreamData.Length - ackedOff;
+                byte[] merged = new byte[remain + data.Length];
+                if (remain > 0)
+                {
+                    Buffer.BlockCopy(state.TxStreamData, ackedOff, merged, 0, remain);
+                }
+                if (data.Length > 0)
+                {
+                    Buffer.BlockCopy(data, 0, merged, remain, data.Length);
+                }
+                state.TxStreamData = merged;
+                state.TxStreamStartSeq = state.ServerAckedSeq;
+                state.TxStreamSentOff = Math.Clamp(unchecked((int)(state.ServerSeq - state.ServerAckedSeq)), 0, merged.Length);
+                state.TxStreamFin = state.TxStreamFin || appendFin;
+            }
+            else
+            {
+                state.TxStreamData = data;
+                state.TxStreamStartSeq = state.ServerSeq;
+                state.TxStreamSentOff = 0;
+                state.TxStreamFin = appendFin;
+                state.TxStreamFinSent = false;
+                state.DupAckCount = 0;
+                state.RetransmitCount = 0;
+            }
+            PumpPendingTcpTx(state);
+        }
+
+        /// <summary>Transmits queued outbound TCP segments up to a 4-segment (5,600-byte) ACK-clocked window and retains bytes until acknowledged.</summary>
+        /// <param name="state">Active TCP session tracking queued stream data and peer ACK state.</param>
+        private void PumpPendingTcpTx(TcpSessionState state)
+        {
+            const int maxInFlight = 4 * 1400;
+            byte[]? data = state.TxStreamData;
+            if (data == null || state.RemoteEp == null)
+            {
+                return;
+            }
+            int ackedSpan = unchecked((int)(state.ServerAckedSeq - state.TxStreamStartSeq));
+            if (state.PendingHttpsCompletion && ackedSpan >= data.Length)
+            {
+                state.PendingHttpsCompletion = false;
+                Interlocked.Increment(ref _completedHttpsResponses);
+            }
+            int totalSeqSpan = data.Length + (state.TxStreamFin ? 1 : 0);
+            if (ackedSpan >= totalSeqSpan)
+            {
+                state.TxStreamData = null;
+                state.TxStreamSentOff = 0;
+                state.TxStreamFin = false;
+                state.TxStreamFinSent = false;
+                state.DupAckCount = 0;
+                state.RetransmitCount = 0;
+                return;
+            }
+            while (state.TxStreamSentOff < data.Length || (state.TxStreamFin && !state.TxStreamFinSent))
+            {
+                int inFlight = unchecked((int)(state.ServerSeq - state.ServerAckedSeq));
+                if (inFlight >= maxInFlight)
+                {
+                    break;
+                }
+                int chunk = Math.Min(1400, data.Length - state.TxStreamSentOff);
+                bool isLast = state.TxStreamSentOff + chunk == data.Length;
+                bool sendFinNow = isLast && state.TxStreamFin && !state.TxStreamFinSent;
+                if (chunk == 0 && !sendFinNow)
+                {
+                    break;
+                }
+                byte fl = (byte)((chunk > 0 ? 0x18 : 0x10) | (sendFinNow ? 0x01 : 0x00));
+                byte[] payload = chunk > 0 ? data[state.TxStreamSentOff..(state.TxStreamSentOff + chunk)] : Array.Empty<byte>();
+                SendTcpSegment(
+                    state.GuestMac,
+                    state.LocalIp,
+                    state.GuestIp,
+                    state.ServerPort,
+                    state.ClientPort,
+                    state.ServerSeq,
+                    state.ClientExpectedSeq,
+                    fl,
+                    payload,
+                    state.RemoteEp);
+                state.ServerSeq += (uint)chunk + (sendFinNow ? 1u : 0u);
+                state.TxStreamSentOff += chunk;
+                if (sendFinNow)
+                {
+                    state.TxStreamFinSent = true;
+                }
+                state.LastTxTickMs = Environment.TickCount64;
+            }
+        }
+
+        /// <summary>Rewinds an active outbound TCP stream to the guest's highest acknowledged sequence number and retransmits one window.</summary>
+        /// <param name="state">Active TCP session with unacknowledged outbound stream bytes.</param>
+        private void RewindAndRetransmit(TcpSessionState state)
+        {
+            byte[]? data = state.TxStreamData;
+            if (data == null || state.RemoteEp == null)
+            {
+                return;
+            }
+            int ackedOff = Math.Clamp(unchecked((int)(state.ServerAckedSeq - state.TxStreamStartSeq)), 0, data.Length);
+            state.ServerSeq = state.TxStreamStartSeq + (uint)ackedOff;
+            state.TxStreamSentOff = ackedOff;
+            state.TxStreamFinSent = false;
+            state.DupAckCount = 0;
+            PumpPendingTcpTx(state);
+        }
+
+        /// <summary>Checks active TCP sessions on UDP receive timeout and retransmits unacknowledged streams idle for at least 100 ms.</summary>
+        private void CheckTcpRetransmissions()
+        {
+            long nowMs = Environment.TickCount64;
+            foreach (TcpSessionState state in _tcpSessions.Values)
+            {
+                if (state.TxStreamData != null && state.RemoteEp != null && (nowMs - state.LastTxTickMs) >= 100)
+                {
+                    if (state.RetransmitCount < 30)
+                    {
+                        state.RetransmitCount++;
+                        RewindAndRetransmit(state);
+                    }
+                    else
+                    {
+                        state.TxStreamData = null;
+                        state.TxStreamSentOff = 0;
+                        state.TxStreamFin = false;
+                        state.TxStreamFinSent = false;
+                    }
+                }
             }
         }
 
@@ -1074,6 +1241,54 @@ namespace Basalt.Verify
 
             /// <summary>Next outbound TCP sequence number sent by the host peer.</summary>
             internal uint ServerSeq;
+
+            /// <summary>Highest host TCP sequence number acknowledged by the guest.</summary>
+            internal uint ServerAckedSeq;
+
+            /// <summary>Cached 6-byte guest Ethernet MAC address for RTO retransmissions.</summary>
+            internal byte[] GuestMac = new byte[6];
+
+            /// <summary>Cached host IPv4 address for RTO retransmissions.</summary>
+            internal uint LocalIp;
+
+            /// <summary>Cached guest IPv4 address for RTO retransmissions.</summary>
+            internal uint GuestIp;
+
+            /// <summary>Cached host TCP port for RTO retransmissions.</summary>
+            internal ushort ServerPort;
+
+            /// <summary>Cached guest TCP port for RTO retransmissions.</summary>
+            internal ushort ClientPort;
+
+            /// <summary>Cached QEMU loopback UDP endpoint for RTO retransmissions.</summary>
+            internal IPEndPoint? RemoteEp;
+
+            /// <summary>Retained unacknowledged outbound TCP payload bytes, or null when idle.</summary>
+            internal byte[]? TxStreamData;
+
+            /// <summary>Starting TCP sequence number corresponding to byte 0 of <see cref="TxStreamData"/>.</summary>
+            internal uint TxStreamStartSeq;
+
+            /// <summary>Byte offset into <see cref="TxStreamData"/> of the next unsent segment.</summary>
+            internal int TxStreamSentOff;
+
+            /// <summary>True when FIN should follow the final byte of <see cref="TxStreamData"/>.</summary>
+            internal bool TxStreamFin;
+
+            /// <summary>True once the trailing FIN segment for <see cref="TxStreamData"/> has been sent.</summary>
+            internal bool TxStreamFinSent;
+
+            /// <summary>True when port 443 completed generating an HTTPS response awaiting guest acknowledgement.</summary>
+            internal bool PendingHttpsCompletion;
+
+            /// <summary>Consecutive duplicate pure ACK count at <see cref="ServerAckedSeq"/>.</summary>
+            internal int DupAckCount;
+
+            /// <summary>Cumulative RTO retransmission count since the last ACK advancement.</summary>
+            internal int RetransmitCount;
+
+            /// <summary>Monotonic Environment.TickCount64 timestamp of the last transmission or ACK progress.</summary>
+            internal long LastTxTickMs;
 
             /// <summary>Next expected inbound TCP sequence number from the guest.</summary>
             internal uint ClientExpectedSeq;
