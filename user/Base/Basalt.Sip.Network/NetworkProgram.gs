@@ -60,15 +60,16 @@ public shared class NetworkProgram {
         let bar2Size = SipAbi.ReadU64(CtrlRingVaddr + 0x48UL)
         let msixVectors = SipAbi.ReadU64(CtrlRingVaddr + 0x58UL)
 
-        let isUsbBridge = nicKind == InputNetworkProtocol.NicKindUsbCdcEcm ||
-            nicKind == InputNetworkProtocol.NicKindUsbCdcNcm
+        let isPacketBridge = nicKind == InputNetworkProtocol.NicKindUsbCdcEcm ||
+            nicKind == InputNetworkProtocol.NicKindUsbCdcNcm ||
+            nicKind == InputNetworkProtocol.NicKindExternalBridge
         var primaryHandle uint64 = 0UL
         var secondaryHandle uint64 = 0UL
         if !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out primaryHandle) {
             SignalFailureAndCleanup(ctrlEp, ctrlRingVmo, 0UL, 0xDEAD7100UL)
             return
         }
-        if isUsbBridge && !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out secondaryHandle) {
+        if isPacketBridge && !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out secondaryHandle) {
             let _ = SipAbi.CapRevoke(primaryHandle, 0UL)
             SignalFailureAndCleanup(ctrlEp, ctrlRingVmo, 0UL, 0xDEAD7100UL)
             return
@@ -241,6 +242,11 @@ public shared class NetworkProgram {
             let wSt = SipAbi.WaitSetWait(waitVmo, 0UL, waitCount, SipAbi.WaitAny, SipAbi.NoDeadline, out sigIdx)
             if wSt == -10L {
                 if SipAbi.FastChannelPoll(ctrlEp) == -10L {
+                    break
+                }
+                if isPacketBridge && NetLinkManager.RxIrqHandle != 0UL && SipAbi.FastChannelPoll(
+                    NetLinkManager.RxIrqHandle
+                ) == -10L {
                     break
                 }
                 c = 0

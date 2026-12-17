@@ -81,7 +81,7 @@ namespace Basalt.Kernel.Tests
             byte[] fakeBin = new byte[512];
             fakeBin[0] = (byte)'M';
             fakeBin[1] = (byte)'Z';
-            byte[] man = Encoding.UTF8.GetBytes("{\"id\":\"acme.sample\",\"version\":\"1.0.0\",\"kind\":\"app\",\"entry_x64\":\"bin/x64/APP.EXE\",\"capabilities\":[\"storage.app\"]}");
+            byte[] man = Encoding.UTF8.GetBytes("{\"id\":\"acme.sample\",\"version\":\"1.0.0\",\"kind\":\"app\",\"entry_x64\":\"bin/x64/APP.EXE\",\"capabilities\":[\"storage.app\",\"pci.comms\",\"pci.network\"]}");
 
             byte[] a1 = BpkgBundleBuilder.BuildSignedBundle(
                 [new BpkgFileEntry("bin/x64/APP.EXE", fakeBin, 1), new BpkgFileEntry("manifest.json", man, 0)],

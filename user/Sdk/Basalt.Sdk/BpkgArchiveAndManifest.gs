@@ -698,6 +698,9 @@ public shared class BpkgArchiveAndManifest {
         if (capsMask & BpkgProtocol.CapPciNetwork) != 0U {
             AppendCsvItem(dst, ref len, maxLen, ref first, "pci.network")
         }
+        if (capsMask & BpkgProtocol.CapPciComms) != 0U {
+            AppendCsvItem(dst, ref len, maxLen, ref first, "pci.comms")
+        }
         if first {
             AppendLiteralBounded(dst, ref len, maxLen, "none")
         }
@@ -735,6 +738,9 @@ public shared class BpkgArchiveAndManifest {
         }
         if SliceEqualsLiteral(buf, off, len, "pci.network") {
             return BpkgProtocol.CapPciNetwork
+        }
+        if SliceEqualsLiteral(buf, off, len, "pci.comms") {
+            return BpkgProtocol.CapPciComms
         }
         return 0U
     }
@@ -1494,6 +1500,9 @@ public shared class BpkgArchiveAndManifest {
         }
         if (capsMask & BpkgProtocol.CapPciNetwork) != 0U {
             AppendJsonCapItem(dst, ref pos, ref first, "pci.network")
+        }
+        if (capsMask & BpkgProtocol.CapPciComms) != 0U {
+            AppendJsonCapItem(dst, ref pos, ref first, "pci.comms")
         }
     }
 

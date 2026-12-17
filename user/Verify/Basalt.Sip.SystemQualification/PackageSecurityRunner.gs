@@ -514,6 +514,94 @@ public shared class PackageSecurityRunner {
             return 0xDEAD9223UL
         }
 
+        let pkgRoSt = SipServiceProtocol.CallSessionBlocking(
+            kvEp,
+            PkgKvRingBase,
+            BpkgProtocol.KvOpCheckPkgRootRead,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if pkgRoSt != SipServiceProtocol.RpcOk || r0 != 1UL {
+            CloseKv(kvEp, kvRingVmo)
+            return 0xDEAD9227UL
+        }
+
+        let pciCommsDenySt = SipServiceProtocol.CallSessionBlocking(
+            kvEp,
+            PkgKvRingBase,
+            BpkgProtocol.KvOpCheckPciLease,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0x078000UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if pciCommsDenySt != SipServiceProtocol.RpcErrDenied {
+            CloseKv(kvEp, kvRingVmo)
+            return 0xDEAD922EUL
+        }
+
+        let pciNvmeDenySt = SipServiceProtocol.CallSessionBlocking(
+            kvEp,
+            PkgKvRingBase,
+            BpkgProtocol.KvOpCheckPciLease,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0x010802UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if pciNvmeDenySt != SipServiceProtocol.RpcErrDenied {
+            CloseKv(kvEp, kvRingVmo)
+            return 0xDEAD922FUL
+        }
+
+        let netBridgeDenySt = SipServiceProtocol.CallSessionBlocking(
+            kvEp,
+            PkgKvRingBase,
+            BpkgProtocol.KvOpCheckNetLinkAttach,
+            0U,
+            ctx.AllocReqId(),
+            0x175ABA005452UL,
+            0x10431AF4UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if netBridgeDenySt != SipServiceProtocol.RpcErrDenied {
+            CloseKv(kvEp, kvRingVmo)
+            return 0xDEAD9240UL
+        }
+
         let _ = SipServiceProtocol.CallSessionBlocking(
             kvEp,
             PkgKvRingBase,

@@ -98,7 +98,7 @@ namespace Basalt.ImageBuilder
         /// <summary>Tier-2 rogue key C ML-DSA-65 32-byte seed for publisher hijack rejection testing.</summary>
         internal static readonly byte[] RogueKeyCMlSeed = DeriveSeed32("Basalt-Pub-Rogue-KeyC-MLDSA65-v1");
 
-        /// <summary>Builds all six deterministic dual-arch `.bpkg` bundles into <paramref name="bundlesDir"/>.</summary>
+        /// <summary>Builds all seven deterministic dual-arch `.bpkg` bundles into <paramref name="bundlesDir"/>.</summary>
         /// <param name="x64KvExePath">Compiled x86_64 KVSTORE.EXE path.</param>
         /// <param name="arm64KvExePath">Compiled ARM64 KVSTORE.EXE path.</param>
         /// <param name="bundlesDir">Destination directory for signed `.bpkg` bundles.</param>
@@ -111,11 +111,14 @@ namespace Basalt.ImageBuilder
             string kv1Manifest = "{\"id\":\"acme.kvstore\",\"version\":\"1.0.0\",\"kind\":\"service\",\"service_tag\":\"SVC.KV\",\"auto_start\":true,\"entry_x64\":\"bin/x64/KVSTORE.EXE\",\"entry_arm64\":\"bin/arm64/KVSTORE.EXE\",\"capabilities\":[\"storage.app\"]}";
             string kv2Manifest = "{\"id\":\"acme.kvstore\",\"version\":\"2.0.0\",\"kind\":\"service\",\"service_tag\":\"SVC.KV\",\"auto_start\":true,\"entry_x64\":\"bin/x64/KVSTORE.EXE\",\"entry_arm64\":\"bin/arm64/KVSTORE.EXE\",\"capabilities\":[\"storage.app\",\"net.client\"]}";
             string kv21Manifest = "{\"id\":\"acme.kvstore\",\"version\":\"2.1.0\",\"kind\":\"service\",\"service_tag\":\"SVC.KV\",\"auto_start\":true,\"entry_x64\":\"bin/x64/KVSTORE.EXE\",\"entry_arm64\":\"bin/arm64/KVSTORE.EXE\",\"capabilities\":[\"storage.app\",\"net.client\"]}";
+            string drvManifest = "{\"id\":\"acme.drvbridge\",\"version\":\"1.0.0\",\"kind\":\"service\",\"service_tag\":\"SVC.DRV\",\"auto_start\":true,\"entry_x64\":\"bin/x64/KVSTORE.EXE\",\"entry_arm64\":\"bin/arm64/KVSTORE.EXE\",\"capabilities\":[\"storage.app\",\"pci.comms\",\"pci.network\"]}";
             string qoiManifest = "{\"id\":\"basalt.qoi-inspector\",\"version\":\"1.0.0\",\"kind\":\"app\",\"auto_start\":false,\"entry_x64\":\"bin/x64/KVSTORE.EXE\",\"entry_arm64\":\"bin/arm64/KVSTORE.EXE\",\"capabilities\":[\"storage.app\"],\"media_types\":[\"image/qoi\"]}";
+            byte[] kvAsset = Encoding.ASCII.GetBytes("Basalt-KV-Asset-v1\n");
             byte[] qoiAsset = Encoding.ASCII.GetBytes("Basalt QOI Media Inspector v1\n");
 
             byte[] b1 = BuildSignedBundle(
                 [
+                    new BpkgFileEntry("assets/kv-asset.txt", kvAsset, 0),
                     new BpkgFileEntry("bin/x64/KVSTORE.EXE", x64Exe, 1),
                     new BpkgFileEntry("bin/arm64/KVSTORE.EXE", arm64Exe, 1),
                     new BpkgFileEntry("manifest.json", Encoding.UTF8.GetBytes(kv1Manifest), 0)
@@ -131,6 +134,7 @@ namespace Basalt.ImageBuilder
 
             byte[] b2 = BuildSignedBundle(
                 [
+                    new BpkgFileEntry("assets/kv-asset.txt", kvAsset, 0),
                     new BpkgFileEntry("bin/x64/KVSTORE.EXE", x64Exe, 1),
                     new BpkgFileEntry("bin/arm64/KVSTORE.EXE", arm64Exe, 1),
                     new BpkgFileEntry("manifest.json", Encoding.UTF8.GetBytes(kv2Manifest), 0)
@@ -146,6 +150,7 @@ namespace Basalt.ImageBuilder
 
             byte[] b21 = BuildSignedBundle(
                 [
+                    new BpkgFileEntry("assets/kv-asset.txt", kvAsset, 0),
                     new BpkgFileEntry("bin/x64/KVSTORE.EXE", x64Exe, 1),
                     new BpkgFileEntry("bin/arm64/KVSTORE.EXE", arm64Exe, 1),
                     new BpkgFileEntry("manifest.json", Encoding.UTF8.GetBytes(kv21Manifest), 0)
@@ -161,6 +166,7 @@ namespace Basalt.ImageBuilder
 
             byte[] bHijack = BuildSignedBundle(
                 [
+                    new BpkgFileEntry("assets/kv-asset.txt", kvAsset, 0),
                     new BpkgFileEntry("bin/x64/KVSTORE.EXE", x64Exe, 1),
                     new BpkgFileEntry("bin/arm64/KVSTORE.EXE", arm64Exe, 1),
                     new BpkgFileEntry("manifest.json", Encoding.UTF8.GetBytes(kv21Manifest), 0)
@@ -170,6 +176,22 @@ namespace Basalt.ImageBuilder
                 0UL,
                 RogueKeyCEdSeed,
                 RogueKeyCMlSeed,
+                Array.Empty<byte>(),
+                Array.Empty<byte>(),
+                string.Empty);
+
+            byte[] bDrv = BuildSignedBundle(
+                [
+                    new BpkgFileEntry("assets/kv-asset.txt", kvAsset, 0),
+                    new BpkgFileEntry("bin/x64/KVSTORE.EXE", x64Exe, 1),
+                    new BpkgFileEntry("bin/arm64/KVSTORE.EXE", arm64Exe, 1),
+                    new BpkgFileEntry("manifest.json", Encoding.UTF8.GetBytes(drvManifest), 0)
+                ],
+                TierPublisher,
+                1800000105UL,
+                0UL,
+                AcmeKeyAEdSeed,
+                AcmeKeyAMlSeed,
                 Array.Empty<byte>(),
                 Array.Empty<byte>(),
                 string.Empty);
@@ -210,9 +232,10 @@ namespace Basalt.ImageBuilder
             File.WriteAllBytes(Path.Combine(bundlesDir, "acme.kvstore-2.0.0.bpkg"), b2);
             File.WriteAllBytes(Path.Combine(bundlesDir, "acme.kvstore-2.1.0-rotated.bpkg"), b21);
             File.WriteAllBytes(Path.Combine(bundlesDir, "acme.kvstore-hijack.bpkg"), bHijack);
+            File.WriteAllBytes(Path.Combine(bundlesDir, "acme.drvbridge-1.0.0.bpkg"), bDrv);
             File.WriteAllBytes(Path.Combine(bundlesDir, "basalt.qoi-inspector-1.0.0.bpkg"), bQoi);
             File.WriteAllBytes(Path.Combine(bundlesDir, "basalt.qoi-inspector-rollback.bpkg"), bQoiRollback);
-            Console.WriteLine($"[MKIMAGE] Built 6 deterministic hybrid-signed .bpkg bundles in {bundlesDir} (kvstore={b1.Length} bytes)");
+            Console.WriteLine($"[MKIMAGE] Built 7 deterministic hybrid-signed .bpkg bundles in {bundlesDir} (kvstore={b1.Length} bytes)");
         }
 
         /// <summary>Builds and signs a single `.bpkg` v1 archive with hybrid Ed25519 + ML-DSA-65 signatures and optional Tier-1 delegation or Tier-2 rotation certificate.</summary>

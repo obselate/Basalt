@@ -29,6 +29,9 @@ public shared class PackageServiceHost {
     /// Maximum concurrently running dynamic Ring-3 services.
     private const MaxDynServices int32 = 8
 
+    /// Maximum PCIe DeviceCap leases concurrently held by one dynamic packaged service.
+    private const MaxLeasedDevsPerSvc int32 = 2
+
     /// Maximum consecutive startup faults before halting auto-respawn on a broken dynamic service.
     private const MaxConsecFaults uint32 = 8U
 
@@ -208,6 +211,9 @@ public shared class PackageServiceHost {
 
     /// Per-dynamic-service count of tracked PE32+ section VMO handles.
     private var _svcTrackedCount[]uint64 = [8]uint64{}
+
+    /// Root PCIe DeviceCap handles currently leased to dynamic services (`MaxDynServices * MaxLeasedDevsPerSvc`).
+    private var _svcLeasedRootCaps[]uint64 = [16]uint64{}
 
     /// True once static buffers and cryptographic tables have been prewarmed.
     private var _prewarmed bool = false
@@ -882,6 +888,31 @@ public shared class PackageServiceHost {
                     let st = ServiceBus.ForwardBrokeredClient(arg0, srvEp, srvRing)
                     let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, ringAddr, st, reqId, 0UL, 0UL, 0UL, 0UL)
                 }
+            } else if opCode == BpkgProtocol.DirOpOpenPkgRoot {
+                var r0 uint64 = 0UL
+                let st = HandleDynamicOpenPkgRoot(slot, dirEp, out r0)
+                let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, ringAddr, st, reqId, r0, 0UL, 0UL, 0UL)
+            } else if opCode == BpkgProtocol.DirOpAcquirePciDevice {
+                var r0 uint64 = 0UL
+                var r1 uint64 = 0UL
+                var r2 uint64 = 0UL
+                var r3 uint64 = 0UL
+                let st = HandleDynamicAcquirePciDevice(
+                    slot,
+                    dirEp,
+                    caps,
+                    flags,
+                    arg0,
+                    arg1,
+                    out r0,
+                    out r1,
+                    out r2,
+                    out r3
+                )
+                let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, ringAddr, st, reqId, r0, r1, r2, r3)
+            } else if opCode == BpkgProtocol.DirOpAttachNetLink {
+                let st = HandleDynamicAttachNetLink(slot, dirEp, caps, arg0, arg1)
+                let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, ringAddr, st, reqId, 0UL, 0UL, 0UL, 0UL)
             } else {
                 let _ = SipServiceProtocol.PushResponseAndSignal(
                     dirEp,
@@ -917,6 +948,264 @@ public shared class PackageServiceHost {
         }
         if targetTag == SipServiceProtocol.ServiceTagBlockUsb {
             return (grantedCaps & BpkgProtocol.CapUsbBlock) != 0U
+        }
+        return false
+    }
+
+    /// Opens a strictly read-only subtree-locked FS.ROOT session rooted at the calling dynamic service's own `/pkgs/<id>/` directory.
+    /// @param slot Active dynamic service slot index (0..7).
+    /// @param dirEp Supervisor-side filtered SUP.DIR channel endpoint for <paramref name="slot"/>.
+    /// @param outPkgInode Receives the resolved `/pkgs/<id>` directory inode on success.
+    /// @returns RpcOk when FS.EXE accepted the read-only scoped session, or an explicit negative RPC error code.
+    private func HandleDynamicOpenPkgRoot(slot int32, dirEp uint64, out outPkgInode uint64) int32 {
+        outPkgInode = 0UL
+        var srvEp uint64 = 0UL
+        var srvRing uint64 = 0UL
+        if !SipServiceProtocol.RecvHandleBlocking(dirEp, out srvEp) || !SipServiceProtocol.RecvHandleBlocking(
+            dirEp,
+            out srvRing
+        ) {
+            if srvEp != 0UL {
+                let _ = SipAbi.CapRevoke(srvEp, 0UL)
+            }
+            if srvRing != 0UL {
+                let _ = SipAbi.CapRevoke(srvRing, 1UL)
+            }
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let pkgSlot = _svcPkgIdx[slot]
+        if _fsClientEp == 0UL || pkgSlot < 0 || pkgSlot >= MaxPackages || _pkgActive[pkgSlot] == 0U {
+            let _ = SipAbi.CapRevoke(srvEp, 0UL)
+            let _ = SipAbi.CapRevoke(srvRing, 1UL)
+            return SipServiceProtocol.RpcErrNotFound
+        }
+
+        var pLen int32 = 0
+        AppendLiteral(_pathBuf, ref pLen, 128, "/pkgs/")
+        AppendPool(_pathBuf, ref pLen, 128, _pkgIds, pkgSlot * 48, _pkgIdLens[pkgSlot])
+        let pkgDirIno = LookupPathSlice(_pathBuf, 0, pLen)
+        if pkgDirIno == 0U {
+            let _ = SipAbi.CapRevoke(srvEp, 0UL)
+            let _ = SipAbi.CapRevoke(srvRing, 1UL)
+            return SipServiceProtocol.RpcErrNotFound
+        }
+
+        if !SipServiceProtocol.SendHandleBlocking(_fsClientEp, srvEp) {
+            let _ = SipAbi.CapRevoke(srvEp, 0UL)
+            let _ = SipAbi.CapRevoke(srvRing, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_fsClientEp, srvRing) {
+            let _ = SipAbi.CapRevoke(srvRing, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _fsClientEp,
+            SupFsClientRingBase,
+            SipServiceProtocol.FsOpOpenScopedSession,
+            0U,
+            NextFsReqId(),
+            uint64(pkgDirIno),
+            uint64(SipServiceProtocol.FsSessionRightRead),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st == SipServiceProtocol.RpcOk {
+            outPkgInode = uint64(pkgDirIno)
+        }
+        return st
+    }
+
+    /// Leases an unclaimed PCIe DeviceCap from BasaltBootInfo to an authorized dynamic packaged service and tracks it for automatic fault or stop revocation.
+    /// @param slot Active dynamic service slot index (0..7).
+    /// @param dirEp Supervisor-side filtered SUP.DIR channel endpoint for <paramref name="slot"/>.
+    /// @param grantedCaps Static capability bitmask granted to <paramref name="slot"/>.
+    /// @param matchFlags Class matching granularity (`0`=exact 24-bit class, `1`=16-bit class/subclass, `2`=8-bit base class).
+    /// @param vidDidFilter Optional packed `(deviceId << 16) | vendorId` filter, or 0 to match any vendor/device.
+    /// @param classFilterArg Requested 24-bit PCI Class/SubClass/ProgIf filter value.
+    /// @param outR0 Receives packed `(bdf << 32) | (deviceId << 16) | vendorId`.
+    /// @param outR1 Receives packed `(msixCount << 32) | cls24`.
+    /// @param outR2 Receives page-rounded BAR 0 byte length.
+    /// @param outR3 Receives page-rounded BAR 2 byte length.
+    /// @returns RpcOk when a derived DeviceCap lease was transferred over <paramref name="dirEp"/>, or an explicit negative RPC error code.
+    private func HandleDynamicAcquirePciDevice(
+        slot int32,
+        dirEp uint64,
+        grantedCaps uint32,
+        matchFlags uint32,
+        vidDidFilter uint64,
+        classFilterArg uint64,
+        out outR0 uint64,
+        out outR1 uint64,
+        out outR2 uint64,
+        out outR3 uint64
+    ) int32 {
+        outR0 = 0UL
+        outR1 = 0UL
+        outR2 = 0UL
+        outR3 = 0UL
+        if matchFlags > 2U {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let clsFilter = uint32(classFilterArg & 0xFFFFFFUL)
+        if !IsPciClassFilterAllowedByCaps(clsFilter, matchFlags, grantedCaps) {
+            return SipServiceProtocol.RpcErrDenied
+        }
+
+        var leaseSlot int32 = -1
+        var k int32 = 0
+        while k < MaxLeasedDevsPerSvc {
+            if _svcLeasedRootCaps[(slot * MaxLeasedDevsPerSvc) + k] == 0UL {
+                leaseSlot = k
+                break
+            }
+            k = k + 1
+        }
+        if leaseSlot < 0 {
+            return SipServiceProtocol.RpcErrNoSpace
+        }
+
+        let bootInfoVaddr = ServiceBus.GetBootInfoVaddr()
+        if bootInfoVaddr == 0UL {
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        let devCount = uint64(SipAbi.ReadU32(bootInfoVaddr + 0x28UL))
+        let devTableOff = uint64(SipAbi.ReadU32(bootInfoVaddr + 0x2CUL))
+        let wantVid = uint16(vidDidFilter & 0xFFFFUL)
+        let wantDid = uint16((vidDidFilter >> 16) & 0xFFFFUL)
+        let devRights = SipAbi.RightsRead |
+        SipAbi.RightsWrite |
+        SipAbi.RightsMap |
+        SipAbi.RightsTransfer |
+        SipAbi.RightsManage
+
+        var i uint64 = 0UL
+        while i < devCount {
+            let entry = bootInfoVaddr + devTableOff + (i * 128UL)
+            let rootCap = SipAbi.ReadU64(entry + 0x00UL)
+            let bdf = SipAbi.ReadU16(entry + 0x0AUL)
+            let vendorId = SipAbi.ReadU16(entry + 0x0CUL)
+            let deviceId = SipAbi.ReadU16(entry + 0x0EUL)
+            let classRev = SipAbi.ReadU32(entry + 0x10UL)
+            let msixCount = uint64(SipAbi.ReadU16(entry + 0x14UL))
+            let bar0Size = SipAbi.ReadU64(entry + 0x28UL)
+            let bar2Size = SipAbi.ReadU64(entry + 0x38UL)
+            let cls24 = classRev >> 8
+
+            if !ServiceBus.IsRootDeviceClaimedByBase(rootCap, cls24) &&
+                !IsRootDevCapLeasedToDynamic(rootCap) &&
+                IsPciClassFilterAllowedByCaps(cls24, 0U, grantedCaps) {
+                let vidDidOk = vidDidFilter == 0UL || (vendorId == wantVid && (wantDid == 0U || deviceId == wantDid))
+                let clsOk = if matchFlags == 0U {
+                    cls24 == clsFilter
+                } else if matchFlags == 1U {
+                    (cls24 & 0xFFFF00U) == (clsFilter & 0xFFFF00U)
+                } else {
+                    (cls24 >> 16) == (clsFilter >> 16)
+                }
+                if vidDidOk && clsOk {
+                    var devLease uint64 = 0UL
+                    if SipAbi.CapGrant(rootCap, devRights, out devLease) == 0L {
+                        if !SipServiceProtocol.SendHandleBlocking(dirEp, devLease) {
+                            let _ = SipAbi.CapRevoke(devLease, 0UL)
+                            return SipServiceProtocol.RpcErrPeerClosed
+                        }
+                        _svcLeasedRootCaps[(slot * MaxLeasedDevsPerSvc) + leaseSlot] = rootCap
+                        outR0 = (uint64(bdf) << 32) | (uint64(deviceId) << 16) | uint64(vendorId)
+                        outR1 = (msixCount << 32) | uint64(cls24)
+                        outR2 = bar0Size
+                        outR3 = bar2Size
+                        return SipServiceProtocol.RpcOk
+                    }
+                }
+            }
+            i = i + 1UL
+        }
+        return SipServiceProtocol.RpcErrNotFound
+    }
+
+    /// Attaches an external 128 KB L2 Ethernet packet-ring bridge onto NET.EXE for a dynamic package holding `pci.network`.
+    /// @param slot Active dynamic service slot index (0..7).
+    /// @param dirEp Supervisor-side filtered SUP.DIR channel endpoint for <paramref name="slot"/>.
+    /// @param grantedCaps Static capability bitmask granted to <paramref name="slot"/>.
+    /// @param mac48 48-bit Ethernet MAC address packed little-endian.
+    /// @param vendorDeviceId Packed vendor and device identifier for status reporting.
+    /// @returns RpcOk when NET.EXE attached the external bridge cleanly, or an explicit negative RPC error code.
+    private func HandleDynamicAttachNetLink(
+        slot int32,
+        dirEp uint64,
+        grantedCaps uint32,
+        mac48 uint64,
+        vendorDeviceId uint64
+    ) int32 {
+        var netSideEp uint64 = 0UL
+        var netRingGrant uint64 = 0UL
+        if !SipServiceProtocol.RecvHandleBlocking(dirEp, out netSideEp) || !SipServiceProtocol.RecvHandleBlocking(
+            dirEp,
+            out netRingGrant
+        ) {
+            if netSideEp != 0UL {
+                let _ = SipAbi.CapRevoke(netSideEp, 0UL)
+            }
+            if netRingGrant != 0UL {
+                let _ = SipAbi.CapRevoke(netRingGrant, 1UL)
+            }
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        if (grantedCaps & BpkgProtocol.CapPciNetwork) == 0U {
+            let _ = SipAbi.CapRevoke(netSideEp, 0UL)
+            let _ = SipAbi.CapRevoke(netRingGrant, 1UL)
+            return SipServiceProtocol.RpcErrDenied
+        }
+        return IoServiceHost.AttachExternalNetBridge(slot, netSideEp, netRingGrant, mac48, vendorDeviceId)
+    }
+
+    /// Returns true when <paramref name="grantedCaps"/> authorizes requesting PCI class filter <paramref name="clsFilter"/>.
+    /// @param clsFilter 24-bit PCI Class/SubClass/ProgIf value.
+    /// @param matchFlags Matching granularity (`0`=24-bit, `1`=16-bit, `2`=8-bit base class).
+    /// @param grantedCaps Static capability bitmask granted to the calling packaged service.
+    /// @returns True when the capability bit authorizes the PCI class filter.
+    private func IsPciClassFilterAllowedByCaps(clsFilter uint32, matchFlags uint32, grantedCaps uint32) bool {
+        let baseClass = (clsFilter >> 16) & 0xFFU
+        let subClass = (clsFilter >> 8) & 0xFFU
+        if baseClass == 0x02U {
+            return (grantedCaps & BpkgProtocol.CapPciNetwork) != 0U
+        }
+        if baseClass == 0x07U {
+            return (grantedCaps & BpkgProtocol.CapPciComms) != 0U
+        }
+        if baseClass == 0x0CU {
+            return matchFlags != 2U &&
+                (subClass == 0x80U || subClass == 0x05U) &&
+                (grantedCaps & BpkgProtocol.CapPciComms) != 0U
+        }
+        if baseClass == 0x03U {
+            return (grantedCaps & BpkgProtocol.CapPciDisplay) != 0U
+        }
+        return false
+    }
+
+    /// Returns true when <paramref name="rootCap"/> is already leased to any active dynamic packaged service.
+    /// @param rootCap Root PCIe DeviceCap handle from BasaltBootInfo.
+    /// @returns True when already leased.
+    private func IsRootDevCapLeasedToDynamic(rootCap uint64) bool {
+        var i int32 = 0
+        while i < (MaxDynServices * MaxLeasedDevsPerSvc) {
+            if _svcLeasedRootCaps[i] == rootCap {
+                return true
+            }
+            i = i + 1
         }
         return false
     }
@@ -1260,6 +1549,7 @@ public shared class PackageServiceHost {
         }
         let ctrlRingVaddr = DynCtrlRingVaddr(slot)
         let dirRingVaddr = DynDirRingVaddr(slot)
+        IoServiceHost.DetachExternalNetBridge(slot)
         if graceful && _svcHealthy[slot] != 0U && _svcCtrlEp[slot] != 0UL {
             var r0 uint64 = 0UL
             var r1 uint64 = 0UL
@@ -1296,6 +1586,15 @@ public shared class PackageServiceHost {
         if _svcTask[slot] != 0UL {
             let _ = SipAbi.CapRevoke(_svcTask[slot], 0UL)
             _svcTask[slot] = 0UL
+        }
+        var dIdx int32 = 0
+        while dIdx < MaxLeasedDevsPerSvc {
+            let lOff = (slot * MaxLeasedDevsPerSvc) + dIdx
+            if _svcLeasedRootCaps[lOff] != 0UL {
+                let _ = SipAbi.CapRevoke(_svcLeasedRootCaps[lOff], 0UL)
+                _svcLeasedRootCaps[lOff] = 0UL
+            }
+            dIdx = dIdx + 1
         }
         if _svcCtrlEp[slot] != 0UL {
             let _ = SipAbi.CapRevoke(_svcCtrlEp[slot], 0UL)
@@ -1580,7 +1879,8 @@ public shared class PackageServiceHost {
 
         let mapBytes uint64 = 12288UL
         var mapped uint64 = 0UL
-        var ok = false
+        var headerValid = false
+        var certPub = [1984]uint8{}
         if SipAbi.VmoMap(0UL, sigVmo, PkgScratchSmallBase, 0UL, mapBytes, SipAbi.ProtRead, out mapped) == 0L {
             if SipAbi.ReadU64(PkgScratchSmallBase + 0x00UL) == BpkgProtocol.SignatureMagic && SipAbi.ReadU32(
                 PkgScratchSmallBase + 0x08UL
@@ -1590,49 +1890,55 @@ public shared class PackageServiceHost {
                     _newSignerPub[i] = SipAbi.ReadU8(PkgScratchSmallBase + BpkgProtocol.SigOffSignerEdPub + uint64(i))
                     i = i + 1
                 }
-                BpkgShaAndEd25519.Sha256Array(_newSignerPub, 0, BpkgProtocol.HybridPubKeyBytes, _hashTmp, 0)
-                let fp = BpkgProtocol.ReadU64Le(_hashTmp, 0)
-                if fp == _pkgSignerFps[slot] {
-                    if _pkgTiers[slot] == BpkgProtocol.TierPublisher {
-                        var pubTmp = [32]uint8{}
-                        var j int32 = 0
-                        while j < _pkgPubLens[slot] {
-                            pubTmp[j] = _pkgPubs[(slot * 24) + j]
-                            j = j + 1
-                        }
-                        ok = ReadPublisherKeyOnFs(pubTmp, _pkgPubLens[slot], _pinnedPub) &&
-                            BpkgShaAndEd25519.ConstantTimeEquals(
-                            _newSignerPub,
-                            0,
-                            _pinnedPub,
-                            0,
-                            BpkgProtocol.HybridPubKeyBytes
-                        )
-                        SipHeap.Release(pubTmp)
-                    } else if _pkgTiers[slot] == BpkgProtocol.TierLocalDev {
-                        ok = _localDevReady && BpkgShaAndEd25519.ConstantTimeEquals(
-                            _newSignerPub,
-                            0,
-                            _localDevPub,
-                            0,
-                            BpkgProtocol.HybridPubKeyBytes
-                        )
-                    } else if _pkgTiers[slot] == BpkgProtocol.TierOfficialRelease {
-                        var certPub = [1984]uint8{}
-                        var j int32 = 0
-                        while j < BpkgProtocol.HybridPubKeyBytes {
-                            certPub[j] = SipAbi.ReadU8(PkgScratchSmallBase + BpkgProtocol.SigOffCertEdPub + uint64(j))
-                            j = j + 1
-                        }
-                        BpkgShaAndEd25519.Sha256Array(certPub, 0, BpkgProtocol.HybridPubKeyBytes, _hashTmp, 0)
-                        ok = BpkgShaAndEd25519.ConstantTimeEquals(_hashTmp, 0, _rootAnchor, 0, 32)
-                        SipHeap.Release(certPub)
+                if _pkgTiers[slot] == BpkgProtocol.TierOfficialRelease {
+                    var j int32 = 0
+                    while j < BpkgProtocol.HybridPubKeyBytes {
+                        certPub[j] = SipAbi.ReadU8(PkgScratchSmallBase + BpkgProtocol.SigOffCertEdPub + uint64(j))
+                        j = j + 1
                     }
                 }
+                headerValid = true
             }
             let _ = SipAbi.VmoUnmap(0UL, sigVmo, PkgScratchSmallBase, 0UL, mapBytes)
         }
         let _ = SipAbi.CapRevoke(sigVmo, 1UL)
+
+        var ok = false
+        if headerValid {
+            BpkgShaAndEd25519.Sha256Array(_newSignerPub, 0, BpkgProtocol.HybridPubKeyBytes, _hashTmp, 0)
+            let fp = BpkgProtocol.ReadU64Le(_hashTmp, 0)
+            if fp == _pkgSignerFps[slot] {
+                if _pkgTiers[slot] == BpkgProtocol.TierPublisher {
+                    var pubTmp = [32]uint8{}
+                    var j int32 = 0
+                    while j < _pkgPubLens[slot] {
+                        pubTmp[j] = _pkgPubs[(slot * 24) + j]
+                        j = j + 1
+                    }
+                    ok = ReadPublisherKeyOnFs(pubTmp, _pkgPubLens[slot], _pinnedPub) &&
+                        BpkgShaAndEd25519.ConstantTimeEquals(
+                        _newSignerPub,
+                        0,
+                        _pinnedPub,
+                        0,
+                        BpkgProtocol.HybridPubKeyBytes
+                    )
+                    SipHeap.Release(pubTmp)
+                } else if _pkgTiers[slot] == BpkgProtocol.TierLocalDev {
+                    ok = _localDevReady && BpkgShaAndEd25519.ConstantTimeEquals(
+                        _newSignerPub,
+                        0,
+                        _localDevPub,
+                        0,
+                        BpkgProtocol.HybridPubKeyBytes
+                    )
+                } else if _pkgTiers[slot] == BpkgProtocol.TierOfficialRelease {
+                    BpkgShaAndEd25519.Sha256Array(certPub, 0, BpkgProtocol.HybridPubKeyBytes, _hashTmp, 0)
+                    ok = BpkgShaAndEd25519.ConstantTimeEquals(_hashTmp, 0, _rootAnchor, 0, 32)
+                }
+            }
+        }
+        SipHeap.Release(certPub)
         return ok
     }
 

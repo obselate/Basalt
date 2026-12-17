@@ -113,6 +113,9 @@ public shared class InputNetworkProtocol {
     /// NIC driver kind constant identifying a USB CDC-NCM / RTL8153 Ethernet adapter bridged from XHCI.EXE.
     public const NicKindUsbCdcNcm uint32 = 6U
 
+    /// NIC driver kind constant identifying an external Ring-3 L2 Ethernet packet-ring bridge attached by a packaged network driver.
+    public const NicKindExternalBridge uint32 = 7U
+
     /// NET.IP request flag forcing TLS 1.3 ClientHello to offer only TLS_AES_128_GCM_SHA256 (0x1301).
     public const NetFlagForceAes128Gcm uint32 = 2U
 

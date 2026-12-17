@@ -23,6 +23,12 @@ public shared class KeyValueServiceProgram {
     /// Virtual base address for temporary ephemeral NET.IP connection check ring.
     private const NetCheckRingBase uint64 = 0x0000008003050000UL
 
+    /// Virtual base address for temporary 4 KB read-only `/pkgs/<id>/` FS.ROOT session ring.
+    private const PkgFsRingBase uint64 = 0x0000008003060000UL
+
+    /// Virtual base address for the 128 KB external L2 packet-ring bridge VMO.
+    private const ExtNetPacketRingBase uint64 = 0x0000008003200000UL
+
     /// Virtual base address for up to 4 concurrent client session rings (4 KB each).
     private const ClientRingsBase uint64 = 0x0000008003100000UL
 
@@ -52,6 +58,18 @@ public shared class KeyValueServiceProgram {
 
     /// Cumulative `KvOpPutRecord` write count since service startup.
     private var _putCount uint64 = 0UL
+
+    /// Retained PCIe DeviceCap lease handle acquired via `DirOpAcquirePciDevice`, or 0.
+    private var _leasedDevCap uint64 = 0UL
+
+    /// Driver-side notification channel endpoint for an attached external L2 network bridge, or 0.
+    private var _extNetDrvEp uint64 = 0UL
+
+    /// Backing 4 KB channel VMO for an attached external L2 network bridge, or 0.
+    private var _extNetChanVmo uint64 = 0UL
+
+    /// Mapped 128 KB packet-ring VMO for an attached external L2 network bridge, or 0.
+    private var _extNetRingVmo uint64 = 0UL
 
     /// Primary SIP entry point invoked by SipStart with the Supervisor bootstrap control channel in slot 0.
     /// @param ctrlEp Packed Supervisor control channel endpoint handle.
@@ -104,6 +122,10 @@ public shared class KeyValueServiceProgram {
         SipAbi.WriteU64(CtrlRingBase + 0x20UL, 1UL)
         SipAbi.MemoryFence()
         let _ = SipAbi.RingSignal(ctrlEp)
+
+        if (_grantedCaps & uint64(BpkgProtocol.CapPciComms | BpkgProtocol.CapPciNetwork)) != 0UL {
+            AutoBootstrapDriverHooks()
+        }
 
         var running = true
         while running {
@@ -321,6 +343,12 @@ public shared class KeyValueServiceProgram {
                 st = ReadKvRecord(out r0, out r1)
             } else if op == BpkgProtocol.KvOpCheckNetConnect {
                 st = CheckNetConnectCapability(out r0)
+            } else if op == BpkgProtocol.KvOpCheckPkgRootRead {
+                st = CheckPkgRootReadOnly(out r0)
+            } else if op == BpkgProtocol.KvOpCheckPciLease {
+                st = CheckPciDeviceLease(fl, a0, a1, a2, out r0, out r1, out r2, out r3)
+            } else if op == BpkgProtocol.KvOpCheckNetLinkAttach {
+                st = CheckNetLinkAttach(a0, a1)
             } else if op == BpkgProtocol.KvOpInjectFault && a0 == BpkgProtocol.KvFaultGuardMagic {
                 SipAbi.WriteU64(0UL, 0xDEAD564BUL)
             } else {
@@ -526,6 +554,462 @@ public shared class KeyValueServiceProgram {
         return st
     }
 
+    /// Opens this package's read-only `/pkgs/<id>/` FS.ROOT session via `DirOpOpenPkgRoot`, verifies `assets/kv-asset.txt` content, and verifies writes are denied.
+    /// @param outAllowed Receives 1UL when read-only asset read succeeded and unlink was rejected, or 0UL otherwise.
+    /// @returns RpcOk on full verification, or an explicit negative RPC error code.
+    private func CheckPkgRootReadOnly(out outAllowed uint64) int32 {
+        outAllowed = 0UL
+        var ringVmo uint64 = 0UL
+        var srvEp uint64 = 0UL
+        var cliEp uint64 = 0UL
+        var srvGrant uint64 = 0UL
+        var mapped uint64 = 0UL
+        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoCreate(4096UL, out ringVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            ringVmo,
+            PkgFsRingBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L ||
+            SipAbi.ChannelCreate(ringVmo, 16UL, out srvEp, out cliEp) != 0L || SipAbi.VmoGrant(
+            ringVmo,
+            rwGrant,
+            out srvGrant
+        ) != 0L {
+            if srvEp != 0UL {
+                let _ = SipAbi.CapRevoke(srvEp, 0UL)
+            }
+            if cliEp != 0UL {
+                let _ = SipAbi.CapRevoke(cliEp, 0UL)
+            }
+            if srvGrant != 0UL {
+                let _ = SipAbi.CapRevoke(srvGrant, 1UL)
+            }
+            if ringVmo != 0UL {
+                let _ = SipAbi.VmoUnmap(0UL, ringVmo, PkgFsRingBase, 0UL, 4096UL)
+                let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            }
+            return SipServiceProtocol.RpcErrNoSpace
+        }
+
+        SipServiceProtocol.InitSessionRing(PkgFsRingBase, 1U)
+        if !SipServiceProtocol.SendHandleBlocking(_dirEp, srvEp) {
+            let _ = SipAbi.CapRevoke(srvEp, 0UL)
+            let _ = SipAbi.CapRevoke(srvGrant, 1UL)
+            let _ = SipAbi.CapRevoke(cliEp, 0UL)
+            let _ = SipAbi.VmoUnmap(0UL, ringVmo, PkgFsRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_dirEp, srvGrant) {
+            let _ = SipAbi.CapRevoke(srvGrant, 1UL)
+            let _ = SipAbi.CapRevoke(cliEp, 0UL)
+            let _ = SipAbi.VmoUnmap(0UL, ringVmo, PkgFsRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let openSt = SipServiceProtocol.CallSessionBlocking(
+            _dirEp,
+            DirRingBase,
+            BpkgProtocol.DirOpOpenPkgRoot,
+            0U,
+            NextReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if openSt != SipServiceProtocol.RpcOk {
+            let _ = SipAbi.CapRevoke(cliEp, 0UL)
+            let _ = SipAbi.VmoUnmap(0UL, ringVmo, PkgFsRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return openSt
+        }
+
+        var finalSt int32 = SipServiceProtocol.RpcErrIo
+        if WriteRingLiteral(PkgFsRingBase, "/assets") {
+            let luSt = SipServiceProtocol.CallSessionBlocking(
+                cliEp,
+                PkgFsRingBase,
+                SipServiceProtocol.FsOpLookupPath,
+                SipServiceProtocol.FsFlagRingPath,
+                NextReqId(),
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                SipServiceProtocol.RingPathOffset,
+                7UL,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            )
+            if luSt == SipServiceProtocol.RpcOk && r0 != 0UL && WriteRingLiteral(PkgFsRingBase, "kv-asset.txt") {
+                let assetsIno = r0
+                let rdSt = SipServiceProtocol.CallSessionBlocking(
+                    cliEp,
+                    PkgFsRingBase,
+                    SipServiceProtocol.FsOpReadFileRoVmo,
+                    SipServiceProtocol.FsFlagRingPath,
+                    NextReqId(),
+                    assetsIno,
+                    0UL,
+                    0UL,
+                    0UL,
+                    SipServiceProtocol.RingPathOffset,
+                    12UL,
+                    out r0,
+                    out r1,
+                    out r2,
+                    out r3
+                )
+                if rdSt == SipServiceProtocol.RpcOk {
+                    var roVmo uint64 = 0UL
+                    if SipServiceProtocol.RecvHandleBlocking(cliEp, out roVmo) && roVmo != 0UL {
+                        var roMapped uint64 = 0UL
+                        var headerOk = false
+                        if SipAbi.VmoMap(0UL, roVmo, ScratchVaddr, 0UL, 4096UL, SipAbi.ProtRead, out roMapped) == 0L {
+                            headerOk = SipAbi.ReadU64(ScratchVaddr) == 0x4B2D746C61736142UL
+                            let _ = SipAbi.VmoUnmap(0UL, roVmo, ScratchVaddr, 0UL, 4096UL)
+                        }
+                        let _ = SipAbi.CapRevoke(roVmo, 1UL)
+                        if headerOk && WriteRingLiteral(PkgFsRingBase, "kv-asset.txt") {
+                            let ulSt = SipServiceProtocol.CallSessionBlocking(
+                                cliEp,
+                                PkgFsRingBase,
+                                SipServiceProtocol.FsOpUnlink,
+                                SipServiceProtocol.FsFlagRingPath,
+                                NextReqId(),
+                                assetsIno,
+                                0UL,
+                                0UL,
+                                0UL,
+                                SipServiceProtocol.RingPathOffset,
+                                12UL,
+                                out r0,
+                                out r1,
+                                out r2,
+                                out r3
+                            )
+                            if ulSt == SipServiceProtocol.RpcErrDenied {
+                                outAllowed = 1UL
+                                finalSt = SipServiceProtocol.RpcOk
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = SipAbi.CapRevoke(cliEp, 0UL)
+        let _ = SipAbi.VmoUnmap(0UL, ringVmo, PkgFsRingBase, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+        return finalSt
+    }
+
+    /// Requests a PCIe DeviceCap lease through Supervisor's filtered SUP.DIR endpoint.
+    /// @param matchFlags Class matching granularity (`0`=24-bit, `1`=16-bit, `2`=8-bit base class).
+    /// @param vidDidFilter Optional packed `(deviceId << 16) | vendorId` filter, or 0.
+    /// @param classFilter 24-bit PCI Class/SubClass/ProgIf filter value.
+    /// @param retainFlag Non-zero to retain the leased DeviceCap handle until service exit, or 0 to close immediately.
+    /// @param outR0 Receives packed `(bdf << 32) | (deviceId << 16) | vendorId`.
+    /// @param outR1 Receives packed `(msixCount << 32) | cls24`.
+    /// @param outR2 Receives BAR 0 byte length.
+    /// @param outR3 Receives BAR 2 byte length.
+    /// @returns RpcOk when leased, or an explicit negative RPC error code.
+    private func CheckPciDeviceLease(
+        matchFlags uint32,
+        vidDidFilter uint64,
+        classFilter uint64,
+        retainFlag uint64,
+        out outR0 uint64,
+        out outR1 uint64,
+        out outR2 uint64,
+        out outR3 uint64
+    ) int32 {
+        outR0 = 0UL
+        outR1 = 0UL
+        outR2 = 0UL
+        outR3 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _dirEp,
+            DirRingBase,
+            BpkgProtocol.DirOpAcquirePciDevice,
+            matchFlags,
+            NextReqId(),
+            vidDidFilter,
+            classFilter,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out outR0,
+            out outR1,
+            out outR2,
+            out outR3
+        )
+        if st != SipServiceProtocol.RpcOk {
+            return st
+        }
+        var devCap uint64 = 0UL
+        if !SipServiceProtocol.RecvHandleBlocking(_dirEp, out devCap) || devCap == 0UL {
+            return SipServiceProtocol.RpcErrIo
+        }
+        if retainFlag == 0UL {
+            let _ = SipAbi.CapRevoke(devCap, 0UL)
+        } else {
+            if _leasedDevCap != 0UL {
+                let _ = SipAbi.CapRevoke(_leasedDevCap, 0UL)
+            }
+            _leasedDevCap = devCap
+        }
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Allocates a 128 KB UsbNetRingMagic packet ring and requests external L2 bridge attachment via `DirOpAttachNetLink`.
+    /// @param mac48 48-bit Ethernet MAC address packed little-endian.
+    /// @param vidDid Packed vendor and device identifier for status reporting.
+    /// @returns RpcOk when attached cleanly, or an explicit negative RPC error code.
+    private func CheckNetLinkAttach(mac48 uint64, vidDid uint64) int32 {
+        CloseExternalNetBridge()
+        var ringVmo uint64 = 0UL
+        var chanVmo uint64 = 0UL
+        var netSideEp uint64 = 0UL
+        var drvSideEp uint64 = 0UL
+        var netRingGrant uint64 = 0UL
+        var mapped uint64 = 0UL
+        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoCreate(InputNetworkProtocol.UsbNetRingVmoBytes, out ringVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            ringVmo,
+            ExtNetPacketRingBase,
+            0UL,
+            InputNetworkProtocol.UsbNetRingVmoBytes,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L ||
+            SipAbi.VmoCreate(4096UL, out chanVmo) != 0L || SipAbi.ChannelCreate(
+            chanVmo,
+            16UL,
+            out netSideEp,
+            out drvSideEp
+        ) != 0L ||
+            SipAbi.VmoGrant(ringVmo, rwGrant, out netRingGrant) != 0L {
+            if netSideEp != 0UL {
+                let _ = SipAbi.CapRevoke(netSideEp, 0UL)
+            }
+            if drvSideEp != 0UL {
+                let _ = SipAbi.CapRevoke(drvSideEp, 0UL)
+            }
+            if netRingGrant != 0UL {
+                let _ = SipAbi.CapRevoke(netRingGrant, 1UL)
+            }
+            if chanVmo != 0UL {
+                let _ = SipAbi.CapRevoke(chanVmo, 1UL)
+            }
+            if ringVmo != 0UL {
+                let _ = SipAbi.VmoUnmap(
+                    0UL,
+                    ringVmo,
+                    ExtNetPacketRingBase,
+                    0UL,
+                    InputNetworkProtocol.UsbNetRingVmoBytes
+                )
+                let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            }
+            return SipServiceProtocol.RpcErrNoSpace
+        }
+
+        SipAbi.MemZero(ExtNetPacketRingBase, 4096UL)
+        SipAbi.WriteU64(ExtNetPacketRingBase + 0x00UL, InputNetworkProtocol.UsbNetRingMagic)
+        SipAbi.MemoryFence()
+
+        if !SipServiceProtocol.SendHandleBlocking(_dirEp, netSideEp) {
+            let _ = SipAbi.CapRevoke(netSideEp, 0UL)
+            let _ = SipAbi.CapRevoke(netRingGrant, 1UL)
+            let _ = SipAbi.CapRevoke(drvSideEp, 0UL)
+            let _ = SipAbi.CapRevoke(chanVmo, 1UL)
+            let _ = SipAbi.VmoUnmap(0UL, ringVmo, ExtNetPacketRingBase, 0UL, InputNetworkProtocol.UsbNetRingVmoBytes)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_dirEp, netRingGrant) {
+            let _ = SipAbi.CapRevoke(netRingGrant, 1UL)
+            let _ = SipAbi.CapRevoke(drvSideEp, 0UL)
+            let _ = SipAbi.CapRevoke(chanVmo, 1UL)
+            let _ = SipAbi.VmoUnmap(0UL, ringVmo, ExtNetPacketRingBase, 0UL, InputNetworkProtocol.UsbNetRingVmoBytes)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _dirEp,
+            DirRingBase,
+            BpkgProtocol.DirOpAttachNetLink,
+            0U,
+            NextReqId(),
+            mac48,
+            vidDid,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if st != SipServiceProtocol.RpcOk {
+            let _ = SipAbi.CapRevoke(drvSideEp, 0UL)
+            let _ = SipAbi.CapRevoke(chanVmo, 1UL)
+            let _ = SipAbi.VmoUnmap(0UL, ringVmo, ExtNetPacketRingBase, 0UL, InputNetworkProtocol.UsbNetRingVmoBytes)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return st
+        }
+
+        _extNetDrvEp = drvSideEp
+        _extNetChanVmo = chanVmo
+        _extNetRingVmo = ringVmo
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Automatically exercises package-root read, PCIe DeviceCap leasing, and external L2 net-bridge attachment after signaling ready when granted driver capabilities.
+    private func AutoBootstrapDriverHooks() void {
+        var pkgOk uint64 = 0UL
+        let pkgSt = CheckPkgRootReadOnly(out pkgOk)
+
+        var pciSt int32 = SipServiceProtocol.RpcErrDenied
+        var d0 uint64 = 0UL
+        var d1 uint64 = 0UL
+        var d2 uint64 = 0UL
+        var d3 uint64 = 0UL
+        if (_grantedCaps & uint64(BpkgProtocol.CapPciComms)) != 0UL {
+            pciSt = CheckPciDeviceLease(0U, 0UL, 0x078000UL, 1UL, out d0, out d1, out d2, out d3)
+        }
+
+        var netSt int32 = SipServiceProtocol.RpcErrDenied
+        if (_grantedCaps & uint64(BpkgProtocol.CapPciNetwork)) != 0UL {
+            netSt = CheckNetLinkAttach(0x175ABA005452UL, 0x10431AF4UL)
+        }
+
+        if pkgSt == SipServiceProtocol.RpcOk &&
+            pkgOk == 1UL &&
+            pciSt == SipServiceProtocol.RpcOk &&
+            (d0 & 0xFFFFUL) == 0x1AF4UL &&
+            netSt == SipServiceProtocol.RpcOk {
+            let _ = PersistHookProofFile()
+        }
+    }
+
+    /// Writes a deterministic ASCII marker into `data/hooks.txt` inside the scoped `/apps/<id>` session once all three driver hooks succeed live.
+    /// @returns RpcOk on persistence success, or an explicit negative RPC error code.
+    private func PersistHookProofFile() int32 {
+        if _appFsEp == 0UL || _dataDirIno == 0U {
+            return SipServiceProtocol.RpcErrDenied
+        }
+        let proof = "DRVHOOKS_OK_0780_EXTBRIDGE\n"
+        var vmo uint64 = 0UL
+        var roGrant uint64 = 0UL
+        var mapped uint64 = 0UL
+        let roRights = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoCreate(4096UL, out vmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            vmo,
+            ScratchVaddr,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            if vmo != 0UL {
+                let _ = SipAbi.CapRevoke(vmo, 1UL)
+            }
+            return SipServiceProtocol.RpcErrNoSpace
+        }
+        var i int32 = 0
+        while i < proof.Length {
+            SipAbi.WriteU8(ScratchVaddr + uint64(i), uint8(proof[i]))
+            i = i + 1
+        }
+        SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, vmo, ScratchVaddr, 0UL, 4096UL)
+        if SipAbi.VmoGrant(vmo, roRights, out roGrant) != 0L ||
+            !WriteRingLiteral(AppFsRingBase, "hooks.txt") ||
+            !SipServiceProtocol
+            .SendHandleBlocking(_appFsEp, roGrant) {
+            if roGrant != 0UL {
+                let _ = SipAbi.CapRevoke(roGrant, 1UL)
+            }
+            let _ = SipAbi.CapRevoke(vmo, 1UL)
+            return SipServiceProtocol.RpcErrIo
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _appFsEp,
+            AppFsRingBase,
+            SipServiceProtocol.FsOpWriteFile,
+            SipServiceProtocol.FsFlagRingPath,
+            NextReqId(),
+            uint64(_dataDirIno),
+            uint64(proof.Length),
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            9UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let _ = SipAbi.CapRevoke(vmo, 1UL)
+        return st
+    }
+
+    /// Releases any retained external L2 network bridge channel endpoint and mapped 128 KB packet-ring VMO.
+    private func CloseExternalNetBridge() void {
+        if _extNetDrvEp != 0UL {
+            let _ = SipAbi.CapRevoke(_extNetDrvEp, 0UL)
+            _extNetDrvEp = 0UL
+        }
+        if _extNetChanVmo != 0UL {
+            let _ = SipAbi.CapRevoke(_extNetChanVmo, 1UL)
+            _extNetChanVmo = 0UL
+        }
+        if _extNetRingVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(
+                0UL,
+                _extNetRingVmo,
+                ExtNetPacketRingBase,
+                0UL,
+                InputNetworkProtocol.UsbNetRingVmoBytes
+            )
+            let _ = SipAbi.CapRevoke(_extNetRingVmo, 1UL)
+            _extNetRingVmo = 0UL
+        }
+    }
+
     /// Resolves `/data` inside the service's scoped `/apps/<id>` FS.ROOT session.
     /// @returns Inode of `/apps/<id>/data`, or 0 on error.
     private func ResolveDataDirInode() uint32 {
@@ -593,6 +1077,11 @@ public shared class KeyValueServiceProgram {
     /// @param appFsRingVmo Scoped app FS ring VMO handle, or 0.
     /// @param waitVmo WaitSet handle-array VMO handle, or 0.
     private func CleanupAndExit(ctrlRingVmo uint64, dirRingVmo uint64, appFsRingVmo uint64, waitVmo uint64) void {
+        CloseExternalNetBridge()
+        if _leasedDevCap != 0UL {
+            let _ = SipAbi.CapRevoke(_leasedDevCap, 0UL)
+            _leasedDevCap = 0UL
+        }
         var c int32 = 0
         while c < MaxClients {
             CloseClientSlot(c)

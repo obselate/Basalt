@@ -3167,4 +3167,26 @@ public shared class ServiceBus {
         _nextCtrlReqId = _nextCtrlReqId + 1UL
         return id
     }
+
+    /// Returns the mapped virtual base address of BasaltBootInfo v1 retained by Supervisor.
+    /// @returns Mapped BasaltBootInfo virtual base address, or 0 if uninitialized.
+    public func GetBootInfoVaddr() uint64 -> _bootInfoVaddr
+
+    /// Returns true when a PCIe device in BasaltBootInfo is owned or reserved by Base OS or platform drivers and cannot be leased to packages.
+    /// @param rootCap Root DeviceCap handle from BasaltBootInfo.
+    /// @param cls24 24-bit PCI Class/SubClass/ProgIf value (`classRev >> 8`).
+    /// @returns True when the device is claimed or reserved by core Base OS services.
+    public func IsRootDeviceClaimedByBase(rootCap uint64, cls24 uint32) bool {
+        if rootCap == 0UL {
+            return true
+        }
+        if cls24 == 0x010802U || cls24 == 0x010601U || cls24 == 0x0C0330U {
+            return true
+        }
+        if rootCap == _nvmeRootDevCap || rootCap == IoServiceHost.ClaimedPciNicRootDevCap() ||
+            GraphicsServiceHost.IsRootDevCapClaimed(rootCap) {
+            return true
+        }
+        return false
+    }
 }

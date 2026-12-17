@@ -92,6 +92,9 @@ public shared class BpkgProtocol {
     /// Capability bit granting PCI network controller class access.
     public const CapPciNetwork uint32 = 256U
 
+    /// Capability bit granting unclaimed PCI communication and serial-bus controller access (classes 0x07 and non-xHCI 0x0C).
+    public const CapPciComms uint32 = 512U
+
     /// SUP.DIR opcode verifying and installing or upgrading a caller-transferred `.bpkg` VMO grant.
     public const DirOpPkgInstall uint32 = 5U
 
@@ -109,6 +112,15 @@ public shared class BpkgProtocol {
 
     /// SUP.DIR opcode resolving an installed declarative media-type handler package for a `FileFormatInspector` format code.
     public const DirOpPkgResolveHandler uint32 = 10U
+
+    /// Filtered SUP.DIR opcode opening a read-only subtree-locked FS.ROOT session rooted at the calling package's own `/pkgs/<id>/` directory.
+    public const DirOpOpenPkgRoot uint32 = 11U
+
+    /// Filtered SUP.DIR opcode leasing an unclaimed PCIe DeviceCap matching the caller's granted `pci.*` capability and class or vendor filter.
+    public const DirOpAcquirePciDevice uint32 = 12U
+
+    /// Filtered SUP.DIR opcode attaching a 128 KB shared-memory L2 Ethernet packet-ring bridge on NET.EXE for an authorized `pci.network` package.
+    public const DirOpAttachNetLink uint32 = 13U
 
     /// Flag on `DirOpPkgInstall` explicitly approving newly added capabilities during an upgrade.
     public const PkgFlagApproveCapDiff uint32 = 1U
@@ -154,6 +166,15 @@ public shared class BpkgProtocol {
 
     /// Sample `SVC.KV` RPC opcode triggering a controlled page fault when `arg0 == 0xFA017UL` to verify live respawn from BasaltFS.
     public const KvOpInjectFault uint32 = 5U
+
+    /// Sample `SVC.KV` RPC opcode verifying read-only `DirOpOpenPkgRoot` access to `assets/kv-asset.txt` and write denial.
+    public const KvOpCheckPkgRootRead uint32 = 6U
+
+    /// Sample `SVC.KV` RPC opcode exercising filtered `DirOpAcquirePciDevice` capability gating and optional live DeviceCap lease holding.
+    public const KvOpCheckPciLease uint32 = 7U
+
+    /// Sample `SVC.KV` RPC opcode exercising filtered `DirOpAttachNetLink` capability gating and external L2 Ethernet ring attachment on NET.EXE.
+    public const KvOpCheckNetLinkAttach uint32 = 8U
 
     /// Controlled guard magic for `KvOpInjectFault`.
     public const KvFaultGuardMagic uint64 = 0xFA017UL

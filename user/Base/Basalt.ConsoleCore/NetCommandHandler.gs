@@ -635,6 +635,9 @@ public shared class NetCommandHandler {
         if kind == InputNetworkProtocol.NicKindUsbCdcNcm {
             return "USB CDC-NCM / RTL8153 (NET.USB)"
         }
+        if kind == InputNetworkProtocol.NicKindExternalBridge {
+            return "ext-bridge"
+        }
         return "Unknown"
     }
 

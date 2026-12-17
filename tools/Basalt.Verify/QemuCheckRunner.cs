@@ -2005,6 +2005,11 @@ namespace Basalt.Verify
                     ioHarness.WaitForHttpsResponses(1, 25000);
                     Thread.Sleep(1500);
                     SendQmpCommandLines(qmpSock1, [
+                        "pkg install https://pkg.basalt.os/pkgs/acme.drvbridge-1.0.0.bpkg"
+                    ]);
+                    ioHarness.WaitForHttpsResponses(2, 25000);
+                    Thread.Sleep(1500);
+                    SendQmpCommandLines(qmpSock1, [
                         "pkg list",
                         "service list",
                         "volume sync",
@@ -2044,9 +2049,11 @@ namespace Basalt.Verify
 
                 byte[] disk1 = ReadDiskPrefixBytes(nvmeImg, 16 * 1024 * 1024);
                 ReadOnlySpan<byte> d1Span = disk1.AsSpan();
-                if (d1Span.IndexOf("PKGGRNT1"u8) < 0 || d1Span.IndexOf("acme.kvstore"u8) < 0)
+                if (d1Span.IndexOf("PKGGRNT1"u8) < 0 ||
+                    d1Span.IndexOf("acme.kvstore"u8) < 0 ||
+                    d1Span.IndexOf("acme.drvbridge"u8) < 0)
                 {
-                    throw new InvalidOperationException("Base .bpkg Boot 1 NVMe disk missing persisted PKGGRNT1 grant or acme.kvstore package");
+                    throw new InvalidOperationException("Base .bpkg Boot 1 NVMe disk missing persisted PKGGRNT1 grant, acme.kvstore, or acme.drvbridge package");
                 }
             }
 
@@ -2071,6 +2078,7 @@ namespace Basalt.Verify
                 "-device", "nvme,drive=nvmedisk,serial=deadbeef",
                 "-device", "qemu-xhci,id=xhci,msix=on",
                 "-device", "usb-kbd,bus=xhci.0",
+                "-device", "virtio-serial-pci,iommu_platform=on,disable-legacy=on,rombar=0",
                 "-qmp", $"unix:{qmpSock2},server=on,wait=off",
                 "-serial", $"file:{serialLog2}", "-boot", "strict=on",
                 "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
@@ -2090,14 +2098,21 @@ namespace Basalt.Verify
             try
             {
                 WaitForSerialMarker(proc2, serialLog2, "[PASS] BOOT_READY", 20000);
-                SendQmpCommandLines(qmpSock2, [
-                    "pkg info acme.kvstore",
-                    "service restart SVC.KV",
-                    "pkg remove acme.kvstore purge:data",
-                    "volume sync",
-                    "system halt"
-                ]);
-                if (!proc2.WaitForExit(15000))
+                SendQmpCommandLines(
+                    qmpSock2,
+                    [
+                        "pkg info acme.kvstore",
+                        "net status",
+                        "service restart SVC.DRV",
+                        "net status",
+                        "service restart SVC.KV",
+                        "pkg remove acme.drvbridge",
+                        "pkg remove acme.kvstore purge:data",
+                        "volume sync",
+                        "system halt"
+                    ],
+                    interCommandDelayMs: 900);
+                if (!proc2.WaitForExit(25000))
                 {
                     proc2.Kill(entireProcessTree: true);
                     throw new InvalidOperationException("Base .bpkg Boot 2 did not halt cleanly");
@@ -2128,7 +2143,12 @@ namespace Basalt.Verify
                 throw new InvalidOperationException("Base .bpkg Boot 2 expected images_verified=7");
             }
             AssertAuditEvent(TelemetryParser.RequirePass(ev2, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
-            Console.WriteLine("[VERIFY] QEMU Shippable Base OS .bpkg HTTPS install + cold-reboot SVC.KV autostart + remove ok (images=7, exit=33, delta=0)");
+            byte[] disk2 = ReadDiskPrefixBytes(nvmeImg, 64 * 1024 * 1024);
+            if (disk2.AsSpan().IndexOf("DRVHOOKS_OK_0780_EXTBRIDGE"u8) < 0)
+            {
+                throw new InvalidOperationException("Base .bpkg Boot 2 NVMe disk missing DRVHOOKS_OK_0780_EXTBRIDGE proof marker from authorized PCI lease + external L2 bridge + pkg-root read");
+            }
+            Console.WriteLine("[VERIFY] QEMU Shippable Base OS .bpkg HTTPS install + cold-reboot SVC.KV/SVC.DRV driver hooks + remove ok (images=7, exit=33, delta=0)");
         }
 
         /// <summary>Boots artifacts/basalt-base-esp.img with a physical or USB NIC behind Intel VT-d, configures DHCPv4, fetches an HTTPS TLS 1.3 payload into BasaltFS v2, syncs, halts, and verifies on-disk persistence.</summary>

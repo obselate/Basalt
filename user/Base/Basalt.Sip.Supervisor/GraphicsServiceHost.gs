@@ -897,6 +897,12 @@ public shared class GraphicsServiceHost {
         return false
     }
 
+    /// Returns true when <paramref name="rootCap"/> is currently claimed by the graphics driver host.
+    /// @param rootCap Root PCIe DeviceCap handle from BasaltBootInfo.
+    /// @returns True when claimed by GPUDRV.EXE.
+    public func IsRootDevCapClaimed(rootCap uint64) bool -> rootCap != 0UL &&
+        (rootCap == _gpuRootDevCap || rootCap == _vendorGpuRootDevCap)
+
     /// Revokes the active GPU DeviceCap lease and releases all GPUDRV.EXE task, thread, channel, and tracked section VMOs.
     private func TeardownGpuResources() void {
         GpuHealthy = 0U
