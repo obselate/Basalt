@@ -269,10 +269,20 @@ public shared class IntelE1000eDevice {
         SipAbi.MemoryFence()
     }
 
-    /// Acknowledges pending e1000e interrupt causes by reading ICR so vector 0 fires cleanly on the next packet.
+    /// Masks all e1000e interrupt causes during active masked-poll RX burst draining.
+    public func MaskInterrupt() void {
+        if _dmaVmo != 0UL {
+            SipAbi.WriteU32(Bar0VirtBase + 0x00D8UL, 0xFFFFFFFFU)
+            SipAbi.MemoryFence()
+        }
+    }
+
+    /// Acknowledges pending e1000e interrupt causes by reading ICR and re-enables IMS before blocking on WaitSetWait.
     public func RearmInterrupt() void {
         if _dmaVmo != 0UL {
             let _ = SipAbi.ReadU32(Bar0VirtBase + 0x00C0UL)
+            SipAbi.WriteU32(Bar0VirtBase + 0x00D0UL, 0x015000D5U)
+            SipAbi.MemoryFence()
         }
     }
 

@@ -357,13 +357,73 @@ public shared class PackageSecurityRunner {
         }
 
         let instSt = CallPkgInstall(ctx, packVmo, packedLen, 0U, out r0, out r1, out r2, out r3)
-        let _ = SipAbi.VmoUnmap(0UL, packVmo, PkgPackOutBase, 0UL, BpkgBufBytes)
-        let _ = SipAbi.CapRevoke(packVmo, 1UL)
         if instSt != SipServiceProtocol.RpcOk || r0 != uint64(BpkgProtocol.TierLocalDev) {
+            let _ = SipAbi.VmoUnmap(0UL, packVmo, PkgPackOutBase, 0UL, BpkgBufBytes)
+            let _ = SipAbi.CapRevoke(packVmo, 1UL)
             return 0xDEAD9208UL
         }
         if CallPkgRemove(ctx, "local.devtool", BpkgProtocol.PkgFlagPurgeAppData) != SipServiceProtocol.RpcOk {
+            let _ = SipAbi.VmoUnmap(0UL, packVmo, PkgPackOutBase, 0UL, BpkgBufBytes)
+            let _ = SipAbi.CapRevoke(packVmo, 1UL)
             return 0xDEAD9209UL
+        }
+
+        var toctouGrant uint64 = 0UL
+        if SipAbi.VmoGrant(packVmo, roGrant, out toctouGrant) != 0L || !SipServiceProtocol.SendHandleBlocking(
+            ctx.DirEp,
+            toctouGrant
+        ) {
+            if toctouGrant != 0UL {
+                let _ = SipAbi.CapRevoke(toctouGrant, 1UL)
+            }
+            let _ = SipAbi.VmoUnmap(0UL, packVmo, PkgPackOutBase, 0UL, BpkgBufBytes)
+            let _ = SipAbi.CapRevoke(packVmo, 1UL)
+            return 0xDEAD920AUL
+        }
+        let toctouReqId = ctx.AllocReqId()
+        let sendSt = SipServiceProtocol.SendRequestAndSignal(
+            ctx.DirEp,
+            ctx.DirRingVaddr,
+            BpkgProtocol.DirOpPkgInstall,
+            0U,
+            toctouReqId,
+            packedLen,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL
+        )
+        if sendSt != SipServiceProtocol.RpcOk {
+            let _ = SipAbi.VmoUnmap(0UL, packVmo, PkgPackOutBase, 0UL, BpkgBufBytes)
+            let _ = SipAbi.CapRevoke(packVmo, 1UL)
+            return 0xDEAD920BUL
+        }
+        SipAbi.MemSet(PkgPackOutBase, 0xAAU, packedLen)
+        SipAbi.MemoryFence()
+        let respStatus = SipServiceProtocol.AwaitResponseBlocking(
+            ctx.DirEp,
+            ctx.DirRingVaddr,
+            toctouReqId,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let _ = SipAbi.VmoUnmap(0UL, packVmo, PkgPackOutBase, 0UL, BpkgBufBytes)
+        let _ = SipAbi.CapRevoke(packVmo, 1UL)
+        if respStatus == SipServiceProtocol.RpcOk {
+            let rmOkSt = CallPkgRemove(ctx, "local.devtool", BpkgProtocol.PkgFlagPurgeAppData)
+            if r0 != uint64(BpkgProtocol.TierLocalDev) || rmOkSt != SipServiceProtocol.RpcOk {
+                return 0xDEAD920DUL
+            }
+        } else {
+            let rmMissSt = CallPkgRemove(ctx, "local.devtool", BpkgProtocol.PkgFlagPurgeAppData)
+            let badArchive = respStatus == BpkgProtocol.RpcErrPkgBadArchive ||
+                respStatus == BpkgProtocol.RpcErrPkgBadSignature
+            if !badArchive || rmMissSt != SipServiceProtocol.RpcErrNotFound {
+                return 0xDEAD920EUL
+            }
         }
         return 0UL
     }

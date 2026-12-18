@@ -89,6 +89,36 @@ namespace Basalt.Kernel.Arch
         {
         }
 
+        /// <summary>Gets the bitmask of detected ARM64 CPU hardware crypto instructions for read-only Ring-3 dispatch.</summary>
+        internal static ulong CpuCryptoFeatureFlags
+        {
+            get
+            {
+                ulong flags = 0UL;
+                if (Arm64CpuFloor.HasAes)
+                {
+                    flags |= BasaltBootPlatformExt.CpuFeatArm64Aes;
+                }
+                if (Arm64CpuFloor.HasPmull)
+                {
+                    flags |= BasaltBootPlatformExt.CpuFeatArm64Pmull;
+                }
+                if (Arm64CpuFloor.HasSha2)
+                {
+                    flags |= BasaltBootPlatformExt.CpuFeatArm64Sha2;
+                }
+                if (Arm64CpuFloor.HasSha512)
+                {
+                    flags |= BasaltBootPlatformExt.CpuFeatArm64Sha512;
+                }
+                if (Arm64CpuFloor.HasSha3)
+                {
+                    flags |= BasaltBootPlatformExt.CpuFeatArm64Sha3;
+                }
+                return flags;
+            }
+        }
+
         /// <summary>Gets the bitmask of detected ARM64 CPU hardware RNG instructions (FEAT_RNG RNDR).</summary>
         internal static uint HardwareEntropyFlags => Arm64CpuFloor.HasRndr ? UefiEntropyAndTime.EntropySourceCpuRng : 0u;
 

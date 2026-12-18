@@ -273,6 +273,56 @@ SipTryCpuRandom64:
     mov eax, 1
     ret
 
+.global SipAes128EncryptBlockHw
+SipAes128EncryptBlockHw:
+    test rcx, 1
+    jz .Lsip_aes_none
+    movdqu xmm0, xmmword ptr [r8]
+    movdqu xmm1, xmmword ptr [rdx]
+    pxor xmm0, xmm1
+    movdqu xmm1, xmmword ptr [rdx + 16]
+    aesenc xmm0, xmm1
+    movdqu xmm1, xmmword ptr [rdx + 32]
+    aesenc xmm0, xmm1
+    movdqu xmm1, xmmword ptr [rdx + 48]
+    aesenc xmm0, xmm1
+    movdqu xmm1, xmmword ptr [rdx + 64]
+    aesenc xmm0, xmm1
+    movdqu xmm1, xmmword ptr [rdx + 80]
+    aesenc xmm0, xmm1
+    movdqu xmm1, xmmword ptr [rdx + 96]
+    aesenc xmm0, xmm1
+    movdqu xmm1, xmmword ptr [rdx + 112]
+    aesenc xmm0, xmm1
+    movdqu xmm1, xmmword ptr [rdx + 128]
+    aesenc xmm0, xmm1
+    movdqu xmm1, xmmword ptr [rdx + 144]
+    aesenc xmm0, xmm1
+    movdqu xmm1, xmmword ptr [rdx + 160]
+    aesenclast xmm0, xmm1
+    movdqu xmmword ptr [r9], xmm0
+    pxor xmm0, xmm0
+    pxor xmm1, xmm1
+    mov eax, 1
+    ret
+.Lsip_aes_none:
+    xor eax, eax
+    ret
+
+.global SipZeroVectorRegs
+SipZeroVectorRegs:
+    pxor xmm0, xmm0
+    pxor xmm1, xmm1
+    pxor xmm2, xmm2
+    pxor xmm3, xmm3
+    pxor xmm4, xmm4
+    pxor xmm5, xmm5
+    test rcx, 4
+    jz .Lsip_zvr_done
+    vzeroupper
+.Lsip_zvr_done:
+    ret
+
 .global RhpAssignRef
 .global RhpAssignRefEDX
 .global RhpAssignRefAVLocation

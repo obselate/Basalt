@@ -72,6 +72,9 @@ namespace Basalt.Kernel.Arch
         /// <summary>Configures architecture-native autonomous hardware idle and frequency scaling on the executing logical processor.</summary>
         internal static void ConfigureCurrentCoreAutonomousIdle() => ArchHalBackend.ConfigureCurrentCoreAutonomousIdle();
 
+        /// <summary>Gets the bitmask of detected CPU hardware crypto and vector instructions for read-only Ring-3 dispatch.</summary>
+        internal static ulong CpuCryptoFeatureFlags => ArchHalBackend.CpuCryptoFeatureFlags;
+
         /// <summary>Gets the bitmask of CPU hardware random number instructions detected on this processor.</summary>
         internal static uint HardwareEntropyFlags => ArchHalBackend.HardwareEntropyFlags;
 

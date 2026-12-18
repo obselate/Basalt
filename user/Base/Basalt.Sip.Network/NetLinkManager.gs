@@ -262,9 +262,24 @@ public shared class NetLinkManager {
         }
     }
 
+    /// Masks NIC RX interrupts during active masked-poll RX burst draining.
+    public func MaskRxInterrupt() void {
+        if ActiveNicKind == InputNetworkProtocol.NicKindVirtio {
+            VirtioNetDevice.MaskInterrupt()
+        } else if ActiveNicKind == InputNetworkProtocol.NicKindIntelE1000e {
+            IntelE1000eDevice.MaskInterrupt()
+        } else if ActiveNicKind == InputNetworkProtocol.NicKindIntelIgbIgc {
+            IntelIgbIgcDevice.MaskInterrupt()
+        } else if ActiveNicKind == InputNetworkProtocol.NicKindRealtekPci {
+            RealtekPciNicDevice.MaskInterrupt()
+        }
+    }
+
     /// Acknowledges and rearms NIC RX interrupts before blocking on WaitSetWait.
     public func RearmRxInterrupt() void {
-        if ActiveNicKind == InputNetworkProtocol.NicKindIntelE1000e {
+        if ActiveNicKind == InputNetworkProtocol.NicKindVirtio {
+            VirtioNetDevice.RearmInterrupt()
+        } else if ActiveNicKind == InputNetworkProtocol.NicKindIntelE1000e {
             IntelE1000eDevice.RearmInterrupt()
         } else if ActiveNicKind == InputNetworkProtocol.NicKindIntelIgbIgc {
             IntelIgbIgcDevice.RearmInterrupt()
@@ -299,10 +314,12 @@ public shared class NetLinkManager {
 
         while true {
             if TryPopRxFrame(out outEthPtr, out outEthLen, out outDescIdx) {
+                MaskRxInterrupt()
                 return true
             }
             RearmRxInterrupt()
             if TryPopRxFrame(out outEthPtr, out outEthLen, out outDescIdx) {
+                MaskRxInterrupt()
                 return true
             }
             let now = SipAbi.ReadTsc()

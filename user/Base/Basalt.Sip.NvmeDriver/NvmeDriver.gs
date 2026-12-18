@@ -1066,13 +1066,19 @@ public shared class NvmeDriverProgram {
 
         let cqeAddr = cqVaddr + (uint64(cqHead) * 16UL)
         var dw3 uint32 = 0U
-        var spins uint64 = 0UL
-        while spins < 32UL {
+        var fastPoll uint64 = 0UL
+        while fastPoll < 64UL {
             SipAbi.MemoryFence()
             dw3 = SipAbi.ReadU32(cqeAddr + 0x0CUL)
             if ((dw3 >> 16) & 1U) == phase {
                 break
             }
+            SipAbi.SpinPause()
+            fastPoll = fastPoll + 1UL
+        }
+
+        var spins uint64 = 0UL
+        while ((dw3 >> 16) & 1U) != phase && spins < 32UL {
             var waitIdx uint64 = 0UL
             let wst = SipAbi.WaitSetWait(0UL, irqHandle, 1UL, SipAbi.WaitAny, IrqWaitStepTicks, out waitIdx)
             if wst == 0L {
@@ -1080,6 +1086,8 @@ public shared class NvmeDriverProgram {
             } else if wst != -9L {
                 return false
             }
+            SipAbi.MemoryFence()
+            dw3 = SipAbi.ReadU32(cqeAddr + 0x0CUL)
             spins = spins + 1UL
         }
 

@@ -444,11 +444,44 @@ namespace Basalt.Kernel.Capabilities
         /// <summary>Reserved zero padding field.</summary>
         internal uint Reserved0;
 
+        /// <summary>CPU crypto feature flag indicating x86_64 AES-NI support.</summary>
+        internal const ulong CpuFeatX64AesNi = 1UL << 0;
+
+        /// <summary>CPU crypto feature flag indicating x86_64 PCLMULQDQ carry-less multiplication support.</summary>
+        internal const ulong CpuFeatX64Pclmul = 1UL << 1;
+
+        /// <summary>CPU crypto feature flag indicating x86_64 AVX2 vector support.</summary>
+        internal const ulong CpuFeatX64Avx2 = 1UL << 2;
+
+        /// <summary>CPU crypto feature flag indicating x86_64 BMI2 bit manipulation support.</summary>
+        internal const ulong CpuFeatX64Bmi2 = 1UL << 3;
+
+        /// <summary>CPU crypto feature flag indicating x86_64 ADX multi-precision arithmetic support.</summary>
+        internal const ulong CpuFeatX64Adx = 1UL << 4;
+
+        /// <summary>CPU crypto feature flag indicating x86_64 SHA-NI hardware hashing support.</summary>
+        internal const ulong CpuFeatX64ShaNi = 1UL << 5;
+
+        /// <summary>CPU crypto feature flag indicating ARM64 FEAT_AES hardware AES support.</summary>
+        internal const ulong CpuFeatArm64Aes = 1UL << 8;
+
+        /// <summary>CPU crypto feature flag indicating ARM64 FEAT_PMULL carry-less multiplication support.</summary>
+        internal const ulong CpuFeatArm64Pmull = 1UL << 9;
+
+        /// <summary>CPU crypto feature flag indicating ARM64 FEAT_SHA256 hardware hashing support.</summary>
+        internal const ulong CpuFeatArm64Sha2 = 1UL << 10;
+
+        /// <summary>CPU crypto feature flag indicating ARM64 FEAT_SHA512 hardware hashing support.</summary>
+        internal const ulong CpuFeatArm64Sha512 = 1UL << 11;
+
+        /// <summary>CPU crypto feature flag indicating ARM64 FEAT_SHA3 hardware Keccak support.</summary>
+        internal const ulong CpuFeatArm64Sha3 = 1UL << 12;
+
         /// <summary>64-byte hardware-mixed boot entropy seed (8 x 64-bit words) for Ring-3 CSPRNG initialization.</summary>
         internal fixed ulong BootEntropySeed[8];
 
-        /// <summary>Reserved trailer word 1 keeping the structure strictly 128 bytes.</summary>
-        internal ulong Reserved1;
+        /// <summary>Read-only bitmask of detected x86_64 or ARM64 hardware crypto and vector extensions for RX-branched Ring-3 dispatch.</summary>
+        internal ulong CpuFeatureFlags;
 
         /// <summary>Reserved trailer word 2 keeping the structure strictly 128 bytes.</summary>
         internal ulong Reserved2;

@@ -265,6 +265,13 @@ public shared class RealtekPciNicDevice {
         SipAbi.MemoryFence()
     }
 
+    /// Masks Realtek RX/TX interrupts during active masked-poll RX burst draining.
+    public func MaskInterrupt() void {
+        if _dmaVmo != 0UL {
+            MaskInterrupts()
+        }
+    }
+
     /// Acknowledges pending ISR status bits and re-enables ROK/TOK interrupts.
     public func RearmInterrupt() void {
         if _dmaVmo == 0UL {

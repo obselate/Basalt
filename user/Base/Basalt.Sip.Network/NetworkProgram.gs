@@ -283,19 +283,22 @@ public shared class NetworkProgram {
         let _ = SipAbi.CapRevoke(ctrlRingVmo, 1UL)
     }
 
-    /// Drains any unsolicited RX frames arriving while idle and answers ARP, ICMPv4 Echo, and ICMPv6 ND/Echo requests.
+    /// Drains any unsolicited RX frames in a masked-poll burst of up to 64 frames and answers ARP, ICMPv4 Echo, and ICMPv6 ND/Echo requests.
     /// @returns True when at least one RX frame was processed.
     private func DrainIdleRxFrames() bool {
         var any = false
         var iter int32 = 0
-        while iter < 16 {
+        while iter < 64 {
             var ethPtr uint64 = 0UL
             var ethLen uint32 = 0U
             var descIdx uint16 = 0U
             if !NetLinkManager.TryPopRxFrame(out ethPtr, out ethLen, out descIdx) {
                 break
             }
-            any = true
+            if !any {
+                NetLinkManager.MaskRxInterrupt()
+                any = true
+            }
             let _ = IpStackState.HandleBackgroundFrame(ethPtr, ethLen)
             NetLinkManager.RecycleRxBuffer(descIdx)
             iter = iter + 1

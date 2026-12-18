@@ -800,6 +800,8 @@ public shared class SupervisorProgram {
         TouchSysqualWindow(vmo, 0x0000008012000000UL)
         TouchSysqualWindow(vmo, 0x0000008014000000UL)
         TouchSysqualWindow(vmo, 0x0000008014200000UL)
+        TouchSysqualWindow(vmo, 0x0000008014800000UL)
+        TouchSysqualWindow(vmo, 0x0000008014A00000UL)
         TouchSysqualWindow(vmo, 0x0000008020000000UL)
         let _ = SipAbi.CapRevoke(vmo, 1UL)
         PackageServiceHost.Prewarm()

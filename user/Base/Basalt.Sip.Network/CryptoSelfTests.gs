@@ -4,9 +4,9 @@ import Basalt.Sip.Common
 
 /// Deterministic RFC and NIST known-answer cryptographic, framing, and descriptor-ring self-tests executed by NET.EXE on NetOpCryptoSelfTest.
 public shared class CryptoSelfTests {
-    /// Runs all nine cryptographic and driver framing self-tests and returns a 9-bit pass mask (0x1FF when every vector and tamper check passes).
+    /// Runs all ten cryptographic and driver framing self-tests and returns a 10-bit pass mask (0x3FF when every vector and tamper check passes).
     /// @param scratchAddr Mapped writable 4 KB scratch buffer.
-    /// @returns 9-bit bitmask of passed suites (expected 0x1FF).
+    /// @returns 10-bit bitmask of passed suites (expected 0x3FF).
     public func RunAll(scratchAddr uint64) uint64 {
         var mask uint64 = 0UL
         if TestSha256() {
@@ -35,6 +35,9 @@ public shared class CryptoSelfTests {
         }
         if UsbNetBridgeDevice.VerifyNcmFramingSelfTest(scratchAddr) {
             mask = mask | 0x100UL
+        }
+        if Shake256AndCrypto.RunSelfTests() {
+            mask = mask | 0x200UL
         }
         return mask
     }

@@ -53,6 +53,24 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Indicates whether CPUID leaf 0x07 subleaf 0 EBX[18] advertises the hardware RDSEED instruction.</summary>
         internal static bool HasRdSeed;
 
+        /// <summary>Indicates whether CPUID leaf 0x01 ECX[25] advertises hardware AES-NI instructions.</summary>
+        internal static bool HasAesNi;
+
+        /// <summary>Indicates whether CPUID leaf 0x01 ECX[1] advertises hardware PCLMULQDQ carry-less multiplication.</summary>
+        internal static bool HasPclmul;
+
+        /// <summary>Indicates whether CPUID leaf 0x07 subleaf 0 EBX[5] advertises AVX2 vector instructions (with OS XSAVE AVX enabled).</summary>
+        internal static bool HasAvx2;
+
+        /// <summary>Indicates whether CPUID leaf 0x07 subleaf 0 EBX[8] advertises BMI2 instructions.</summary>
+        internal static bool HasBmi2;
+
+        /// <summary>Indicates whether CPUID leaf 0x07 subleaf 0 EBX[19] advertises ADX multi-precision instructions.</summary>
+        internal static bool HasAdx;
+
+        /// <summary>Indicates whether CPUID leaf 0x07 subleaf 0 EBX[29] advertises SHA-NI hardware hashing instructions.</summary>
+        internal static bool HasShaNi;
+
         /// <summary>Indicates whether CPUID leaf 0x01 ECX[31] reports execution inside a hypervisor (for example QEMU/KVM).</summary>
         internal static bool IsHypervisorPresent;
 
@@ -127,6 +145,8 @@ namespace Basalt.Kernel.Arch.X86_64
             HasPcid = (leaf1Ecx & (1u << 17)) != 0;
             HasX2Apic = (leaf1Ecx & (1u << 21)) != 0;
             HasTscDeadline = (leaf1Ecx & (1u << 24)) != 0;
+            HasAesNi = (leaf1Ecx & (1u << 25)) != 0;
+            HasPclmul = (leaf1Ecx & (1u << 1)) != 0;
             HasXsave = maxBasicLeaf >= 0x0Du && (leaf1Ecx & (1u << 26)) != 0;
             HasAvx = HasXsave && (leaf1Ecx & (1u << 28)) != 0;
             HasRdRand = (leaf1Ecx & (1u << 30)) != 0;
@@ -148,6 +168,10 @@ namespace Basalt.Kernel.Arch.X86_64
             HasClflushOpt = false;
             HasUmip = false;
             HasRdSeed = false;
+            HasAvx2 = false;
+            HasBmi2 = false;
+            HasAdx = false;
+            HasShaNi = false;
             HasArchCapabilities = false;
             HasRdclNo = false;
             if (maxBasicLeaf >= 0x07u)
@@ -158,11 +182,15 @@ namespace Basalt.Kernel.Arch.X86_64
                 uint leaf7Edx = regs[3];
 
                 HasFsgsbase = (leaf7Ebx & (1u << 0)) != 0;
+                HasAvx2 = HasAvx && (leaf7Ebx & (1u << 5)) != 0;
                 HasSmep = (leaf7Ebx & (1u << 7)) != 0;
+                HasBmi2 = (leaf7Ebx & (1u << 8)) != 0;
                 HasInvpcid = (leaf7Ebx & (1u << 10)) != 0;
                 HasRdSeed = (leaf7Ebx & (1u << 18)) != 0;
+                HasAdx = (leaf7Ebx & (1u << 19)) != 0;
                 HasSmap = (leaf7Ebx & (1u << 20)) != 0;
                 HasClflushOpt = (leaf7Ebx & (1u << 23)) != 0;
+                HasShaNi = (leaf7Ebx & (1u << 29)) != 0;
                 HasUmip = (leaf7Ecx & (1u << 2)) != 0;
                 HasArchCapabilities = (leaf7Edx & (1u << 29)) != 0;
             }

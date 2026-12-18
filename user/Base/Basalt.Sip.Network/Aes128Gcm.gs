@@ -2,22 +2,10 @@ package Basalt.Sip.Network
 
 import Basalt.Sip.Common
 
-/// Pure-G# FIPS 197 AES-128 and NIST SP 800-38D AES-128-GCM AEAD implementation for TLS_AES_128_GCM_SHA256 (0x1301).
+/// Constant-time FIPS 197 AES-128 and NIST SP 800-38D AES-128-GCM AEAD implementation with read-only CPU feature dispatch and immediate state zeroization for TLS_AES_128_GCM_SHA256 (0x1301).
 public shared class Aes128Gcm {
-    /// FIPS 197 AES S-box lookup table generated algebraically over GF(2^8).
-    private var _sbox[]uint8 = [256]uint8{}
-
-    /// True once <see cref="_sbox"/> has been computed.
-    private var _sboxReady bool = false
-
     /// Expanded AES-128 round keys (11 rounds x 16 bytes = 176 bytes).
     private var _rk[]uint8 = [176]uint8{}
-
-    /// Reusable 16-byte AES block state buffer.
-    private var _st[]uint8 = [16]uint8{}
-
-    /// Reusable 16-byte MixColumns temporary column buffer.
-    private var _tmp[]uint8 = [16]uint8{}
 
     /// Reusable 16-byte GHASH subkey H = AES(K, 0^128).
     private var _ghashH[]uint8 = [16]uint8{}
@@ -43,40 +31,23 @@ public shared class Aes128Gcm {
     /// Reusable 16-byte computed authentication tag.
     private var _calcTag[]uint8 = [16]uint8{}
 
-    /// Computes the exact FIPS 197 AES S-box over GF(2^8) with irreducible polynomial x^8 + x^4 + x^3 + x + 1.
+    /// Ensures shared constant-time crypto tables are initialized without creating secret-indexed AES lookup tables.
     public func EnsureTables() void {
-        if _sboxReady {
-            return
-        }
-        _sbox[0] = 0x63U
-        var p uint32 = 1U
-        var q uint32 = 1U
-        var step int32 = 0
-        while step < 255 {
-            p = p ^ (p << 1) ^ (
-                if (p & 0x80U) != 0U {
-                    0x1BU
-                } else {
-                    0U
-                }
-            )
-            p = p & 0xFFU
-            q = q ^ (q << 1)
-            q = q ^ (q << 2)
-            q = q ^ (q << 4)
-            q = q ^ (
-                if (q & 0x80U) != 0U {
-                    0x09U
-                } else {
-                    0U
-                }
-            )
-            q = q & 0xFFU
-            let xformed = q ^ Rotl8(q, 1) ^ Rotl8(q, 2) ^ Rotl8(q, 3) ^ Rotl8(q, 4) ^ 0x63U
-            _sbox[int32(p)] = uint8(xformed & 0xFFU)
-            step = step + 1
-        }
-        _sboxReady = true
+        Shake256AndCrypto.EnsureTables()
+    }
+
+    /// Immediately zeroes all AES-128-GCM round keys, GHASH subkeys, keystream blocks, and volatile vector registers.
+    private func ZeroWorkingState() void {
+        Shake256AndCrypto.ZeroBytes(_rk, 0, 176)
+        Shake256AndCrypto.ZeroBytes(_ghashH, 0, 16)
+        Shake256AndCrypto.ZeroBytes(_j0, 0, 16)
+        Shake256AndCrypto.ZeroBytes(_ctr, 0, 16)
+        Shake256AndCrypto.ZeroBytes(_ks, 0, 16)
+        Shake256AndCrypto.ZeroBytes(_ej0, 0, 16)
+        Shake256AndCrypto.ZeroBytes(_ghashY, 0, 16)
+        Shake256AndCrypto.ZeroBytes(_ghashBlk, 0, 16)
+        Shake256AndCrypto.ZeroBytes(_calcTag, 0, 16)
+        SipAbi.ZeroVectorRegs(HardwareCsprng.CpuFeatureFlags)
     }
 
     /// Encrypts <paramref name="ptLen"/> bytes at <paramref name="ptAddr"/> using AES-128-GCM and writes the 16-byte GMAC tag to <paramref name="tagOut"/>.
@@ -99,10 +70,11 @@ public shared class Aes128Gcm {
         tagOut[]uint8
     ) void {
         EnsureTables()
-        ExpandKey128(key)
+        Shake256AndCrypto.ExpandAes128KeyCt(key, _rk)
         InitGcmContext(nonce)
         RunGctr(ptAddr, ctAddr, ptLen)
         ComputeGcmTag(aad, aadLen, ctAddr, ptLen, tagOut)
+        ZeroWorkingState()
     }
 
     /// Authenticates and decrypts <paramref name="ctLen"/> ciphertext bytes at <paramref name="ctAddr"/> using AES-128-GCM, zeroing <paramref name="ptAddr"/> on tag failure.
@@ -126,16 +98,18 @@ public shared class Aes128Gcm {
         ptAddr uint64
     ) bool {
         EnsureTables()
-        ExpandKey128(key)
+        Shake256AndCrypto.ExpandAes128KeyCt(key, _rk)
         InitGcmContext(nonce)
         ComputeGcmTag(aad, aadLen, ctAddr, ctLen, _calcTag)
         if !Sha256And512.ConstantTimeEquals(_calcTag, expectedTag, 16) {
             if ctLen > 0U {
                 SipAbi.MemZero(ptAddr, uint64(ctLen))
             }
+            ZeroWorkingState()
             return false
         }
         RunGctr(ctAddr, ptAddr, ctLen)
+        ZeroWorkingState()
         return true
     }
 
@@ -295,113 +269,11 @@ public shared class Aes128Gcm {
         WriteBe64Array(_ghashY, 8, zLo)
     }
 
-    /// Expands a 16-byte AES-128 key into 176 bytes of round keys in <see cref="_rk"/>.
-    /// @param key 16-byte AES-128 key.
-    private func ExpandKey128(key[]uint8) void {
-        var i int32 = 0
-        while i < 16 {
-            _rk[i] = key[i]
-            i = i + 1
-        }
-        var rcon uint32 = 1U
-        var bytes int32 = 16
-        while bytes < 176 {
-            var t0 = _rk[bytes - 4]
-            var t1 = _rk[bytes - 3]
-            var t2 = _rk[bytes - 2]
-            var t3 = _rk[bytes - 1]
-            if (bytes % 16) == 0 {
-                let s0 = _sbox[int32(t1)]
-                let s1 = _sbox[int32(t2)]
-                let s2 = _sbox[int32(t3)]
-                let s3 = _sbox[int32(t0)]
-                t0 = uint8(uint32(s0) ^ rcon)
-                t1 = s1
-                t2 = s2
-                t3 = s3
-                rcon = Xtime(rcon)
-            }
-            _rk[bytes + 0] = uint8(uint32(_rk[bytes - 16]) ^ uint32(t0))
-            _rk[bytes + 1] = uint8(uint32(_rk[bytes - 15]) ^ uint32(t1))
-            _rk[bytes + 2] = uint8(uint32(_rk[bytes - 14]) ^ uint32(t2))
-            _rk[bytes + 3] = uint8(uint32(_rk[bytes - 13]) ^ uint32(t3))
-            bytes = bytes + 4
-        }
-    }
-
-    /// Encrypts one 16-byte block <paramref name="inBlk"/> into <paramref name="outBlk"/> using the expanded AES-128 round keys.
+    /// Encrypts one 16-byte block <paramref name="inBlk"/> into <paramref name="outBlk"/> via read-only CPU-feature-dispatched hardware AES or constant-time software AES.
     /// @param inBlk 16-byte input block.
     /// @param outBlk 16-byte output block (may alias <paramref name="inBlk"/>).
     private func EncryptBlock(inBlk[]uint8, outBlk[]uint8) void {
-        var i int32 = 0
-        while i < 16 {
-            _st[i] = uint8(uint32(inBlk[i]) ^ uint32(_rk[i]))
-            i = i + 1
-        }
-
-        var round int32 = 1
-        while round <= 10 {
-            i = 0
-            while i < 16 {
-                _st[i] = _sbox[int32(_st[i])]
-                i = i + 1
-            }
-
-            let t1 = _st[1]
-            _st[1] = _st[5]
-            _st[5] = _st[9]
-            _st[9] = _st[13]
-            _st[13] = t1
-
-            let t2 = _st[2]
-            let t6 = _st[6]
-            _st[2] = _st[10]
-            _st[6] = _st[14]
-            _st[10] = t2
-            _st[14] = t6
-
-            let t15 = _st[15]
-            _st[15] = _st[11]
-            _st[11] = _st[7]
-            _st[7] = _st[3]
-            _st[3] = t15
-
-            if round < 10 {
-                var c int32 = 0
-                while c < 4 {
-                    let p = c * 4
-                    let a0 = uint32(_st[p + 0])
-                    let a1 = uint32(_st[p + 1])
-                    let a2 = uint32(_st[p + 2])
-                    let a3 = uint32(_st[p + 3])
-                    let all = a0 ^ a1 ^ a2 ^ a3
-                    _tmp[p + 0] = uint8(a0 ^ all ^ Xtime(a0 ^ a1))
-                    _tmp[p + 1] = uint8(a1 ^ all ^ Xtime(a1 ^ a2))
-                    _tmp[p + 2] = uint8(a2 ^ all ^ Xtime(a2 ^ a3))
-                    _tmp[p + 3] = uint8(a3 ^ all ^ Xtime(a3 ^ a0))
-                    c = c + 1
-                }
-                i = 0
-                while i < 16 {
-                    _st[i] = _tmp[i]
-                    i = i + 1
-                }
-            }
-
-            let rkOff = round * 16
-            i = 0
-            while i < 16 {
-                _st[i] = uint8(uint32(_st[i]) ^ uint32(_rk[rkOff + i]))
-                i = i + 1
-            }
-            round = round + 1
-        }
-
-        i = 0
-        while i < 16 {
-            outBlk[i] = _st[i]
-            i = i + 1
-        }
+        Shake256AndCrypto.Aes128EncryptBlock(HardwareCsprng.CpuFeatureFlags, _rk, inBlk, outBlk)
     }
 
     /// Increments the 32-bit big-endian counter in bytes 12..15 of a 16-byte GCM counter block.
@@ -413,27 +285,6 @@ public shared class Aes128Gcm {
         ctr[14] = uint8((v >> 8) & 0xFFU)
         ctr[15] = uint8(v & 0xFFU)
     }
-
-    /// Multiplies an 8-bit element by x in GF(2^8) modulo x^8 + x^4 + x^3 + x + 1.
-    /// @param b Byte value in 0..255.
-    /// @returns Product byte in 0..255.
-    private func Xtime(b uint32) uint32 ->
-    (
-        (b << 1) ^ (
-            if (b & 0x80U) != 0U {
-                0x1BU
-            } else {
-                0U
-            }
-        )
-    ) & 0xFFU
-
-    /// Rotates an 8-bit value left by <paramref name="n"/> bits.
-    /// @param v Byte value.
-    /// @param n Shift count (1..7).
-    /// @returns Rotated byte value.
-    private func Rotl8(v uint32, n int32) uint32 ->
-    ((v << n) | (v >> (8 - n))) & 0xFFU
 
     /// Reads a 64-bit big-endian integer from <paramref name="buf"/> at <paramref name="off"/>.
     /// @param buf Source byte array.

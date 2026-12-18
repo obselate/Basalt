@@ -94,6 +94,40 @@ namespace Basalt.Kernel.Arch
             CpuNative.WriteMsr(HwpPowerPolicy.MsrHwpRequest, updatedRequest);
         }
 
+        /// <summary>Gets the bitmask of detected x86_64 CPU hardware crypto and vector instructions for read-only Ring-3 dispatch.</summary>
+        internal static ulong CpuCryptoFeatureFlags
+        {
+            get
+            {
+                ulong flags = 0UL;
+                if (CpuIdFloor.HasAesNi)
+                {
+                    flags |= BasaltBootPlatformExt.CpuFeatX64AesNi;
+                }
+                if (CpuIdFloor.HasPclmul)
+                {
+                    flags |= BasaltBootPlatformExt.CpuFeatX64Pclmul;
+                }
+                if (CpuIdFloor.HasAvx2)
+                {
+                    flags |= BasaltBootPlatformExt.CpuFeatX64Avx2;
+                }
+                if (CpuIdFloor.HasBmi2)
+                {
+                    flags |= BasaltBootPlatformExt.CpuFeatX64Bmi2;
+                }
+                if (CpuIdFloor.HasAdx)
+                {
+                    flags |= BasaltBootPlatformExt.CpuFeatX64Adx;
+                }
+                if (CpuIdFloor.HasShaNi)
+                {
+                    flags |= BasaltBootPlatformExt.CpuFeatX64ShaNi;
+                }
+                return flags;
+            }
+        }
+
         /// <summary>Gets the bitmask of detected x86_64 CPU hardware RNG instructions (RDRAND and RDSEED).</summary>
         internal static uint HardwareEntropyFlags
         {
