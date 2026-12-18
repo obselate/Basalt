@@ -122,17 +122,44 @@ public shared class IwlwifiProgram {
     /// Reusable 64-byte `pmk.bin` cache record buffer (`credHash[32] || pmk[32]`).
     private var _pmkCacheRec[]uint8 = [64]uint8{}
 
-    /// Reusable 640-byte live status telemetry text buffer written to `/apps/basalt.iwlwifi/data/status.txt`.
-    private var _statusBuf[]uint8 = [640]uint8{}
+    /// Reusable 1024-byte live status telemetry text buffer written to `/apps/basalt.iwlwifi/data/status.txt`.
+    private var _statusBuf[]uint8 = [1024]uint8{}
+
+    /// Reusable 6-byte BSSID scratch buffer for `status.txt` formatting.
+    private var _bssidStatusBuf[]uint8 = [6]uint8{}
 
     /// Last IEEE 802.11 station state persisted into `/apps/basalt.iwlwifi/data/status.txt`.
     private var _lastPersistedState uint32 = 0xFFFFFFFFU
 
-    /// Hardware TSC timestamp of the last periodic `wifi.cfg` hot-reload check while idle on physical hardware.
+    /// Hardware TSC timestamp of the last `status.txt` write.
+    private var _lastStatusPersistTsc uint64 = 0UL
+
+    /// Hardware TSC timestamp of the last periodic `wifi.cfg` hot-reload check on physical hardware.
     private var _lastCfgPollTsc uint64 = 0UL
 
-    /// Hardware TSC timestamp of the last active scan probe retry while scanning on physical hardware.
+    /// Hardware TSC timestamp of the last scan channel dwell step while scanning on physical hardware.
     private var _lastScanRetryTsc uint64 = 0UL
+
+    /// Hardware TSC timestamp when <see cref="Ieee80211Station.State"/> entered <see cref="_trackedState"/>.
+    private var _stateEnteredTsc uint64 = 0UL
+
+    /// Last observed <see cref="Ieee80211Station.State"/> used for handshake timeout tracking.
+    private var _trackedState uint32 = 0U
+
+    /// 64-bit FNV-1a hash of the last applied `/apps/basalt.iwlwifi/data/wifi.cfg` contents, or 0.
+    private var _lastWifiCfgHash uint64 = 0UL
+
+    /// Optional explicit channel hint from `wifi.cfg` (`0` for automatic dual-band sweep).
+    private var _configuredHintChannel uint16 = 0U
+
+    /// Remaining initial dwell intervals on <see cref="_configuredHintChannel"/> before full dual-band sweep.
+    private var _hintDwellsRemaining int32 = 0
+
+    /// Current index (`0..36`) inside the 37-channel dual-band scan sequence.
+    private var _scanIdx int32 = 0
+
+    /// True when configured through `WifiOpConfigureNetwork` simulated RPC mode so background hardware timers stay inert.
+    private var _rpcSimMode bool = false
 
     /// Reusable 16-byte record buffer for `/apps/basalt.iwlwifi/data/boot.try` rapid-fault circuit breaker.
     private var _bootTryBuf[]uint8 = [16]uint8{}
@@ -206,9 +233,10 @@ public shared class IwlwifiProgram {
 
         var cfgSsidLen int32 = 0
         var cfgPskLen int32 = 0
-        var cfgChannel uint16 = 44U
+        var cfgChannel uint16 = 0U
+        var cfgHash uint64 = 0UL
         if _appFsEp != 0UL {
-            LoadWifiConfig(out cfgSsidLen, out cfgPskLen, out cfgChannel)
+            LoadWifiConfig(out cfgSsidLen, out cfgPskLen, out cfgChannel, out cfgHash)
         }
 
         if (_grantedCaps & uint64(BpkgProtocol.CapPciNetwork)) != 0UL {
@@ -217,9 +245,18 @@ public shared class IwlwifiProgram {
             }
         }
 
+        let bootNow = SipAbi.ReadTsc()
+        _lastPersistedState = 0xFFFFFFFFU
+        _lastStatusPersistTsc = bootNow
+        _lastCfgPollTsc = bootNow
+        _lastScanRetryTsc = bootNow
+        _stateEnteredTsc = bootNow
+        _trackedState = Ieee80211Station.State
+        _rapidBootTries = 0U
+        _rpcSimMode = false
+
         if cfgSsidLen > 0 && cfgPskLen >= 8 {
-            DeriveOrLoadCachedPmk(_cfgSsid, cfgSsidLen, _cfgPsk, cfgPskLen, _pmkTmp, true)
-            let _ = Ieee80211Station.ConfigureTarget(_cfgSsid, 0, cfgSsidLen, _pmkTmp, cfgChannel, _activeMac48)
+            ApplyLoadedWifiConfig(cfgSsidLen, cfgPskLen, cfgChannel, cfgHash, bootNow)
         }
 
         if (_grantedCaps & uint64(BpkgProtocol.CapPciNetwork)) != 0UL &&
@@ -228,10 +265,6 @@ public shared class IwlwifiProgram {
             let _ = TryAttachNetBridge(_activeMac48, 0x51F08086UL)
         }
 
-        _lastPersistedState = 0xFFFFFFFFU
-        _lastCfgPollTsc = SipAbi.ReadTsc()
-        _lastScanRetryTsc = _lastCfgPollTsc
-        _rapidBootTries = 0U
         if !IwlAx211Hardware.HardwareDetected && _selfTestOk && _appFsEp != 0UL && _dataDirIno != 0U {
             PersistStatusMarker()
         }
@@ -267,53 +300,71 @@ public shared class IwlwifiProgram {
         var running = true
         while running {
             var didWork = false
-            if IwlAx211Hardware.HardwareDetected && IwlAx211Hardware.FirmwareReady {
+            let loopNow = SipAbi.ReadTsc()
+            if IwlAx211Hardware.HardwareDetected && IwlAx211Hardware.FirmwareReady && !_rpcSimMode {
                 if IwlAx211Hardware.PollAndSync(_tscHz) {
                     didWork = true
                 }
+                if Ieee80211Station.State != _trackedState {
+                    _trackedState = Ieee80211Station.State
+                    _stateEnteredTsc = loopNow
+                }
                 if Ieee80211Station.State == Ieee80211Station.StateScanning {
-                    let nowScan = SipAbi.ReadTsc()
-                    if (nowScan - _lastScanRetryTsc) >= _tscHz {
-                        _lastScanRetryTsc = nowScan
-                        IwlAx211Hardware.RefreshActiveScanChannel(_tscHz)
-                        Ieee80211Station.RequeueActiveProbe()
+                    let dwellTicks = (_tscHz * 220UL) / 1000UL
+                    if (loopNow - _lastScanRetryTsc) >= dwellTicks {
+                        _lastScanRetryTsc = loopNow
+                        AdvanceDualBandScanChannel()
+                        let _ = IwlAx211Hardware.PollAndSync(_tscHz)
+                        didWork = true
+                    }
+                } else if Ieee80211Station.State >= Ieee80211Station.StateAuthSent &&
+                    Ieee80211Station.State <= Ieee80211Station
+                    .StateEapolWaitM3 {
+                    let hsTimeout = (_tscHz * 1500UL) / 1000UL
+                    if (loopNow - _stateEnteredTsc) >= hsTimeout {
+                        _stateEnteredTsc = loopNow
+                        if !Ieee80211Station.RetryOrResetHandshake() {
+                            IwlAx211Hardware.ResetApAssociation(_tscHz)
+                            _lastScanRetryTsc = loopNow
+                        }
+                        _trackedState = Ieee80211Station.State
+                        let _ = IwlAx211Hardware.PollAndSync(_tscHz)
                         didWork = true
                     }
                 }
             }
-            if IwlAx211Hardware.HardwareDetected && !Ieee80211Station.TargetConfigured && _appFsEp != 0UL {
-                let nowCfg = SipAbi.ReadTsc()
-                if (nowCfg - _lastCfgPollTsc) >= (_tscHz * 2UL) {
-                    _lastCfgPollTsc = nowCfg
+            if IwlAx211Hardware.HardwareDetected && !_rpcSimMode && _appFsEp != 0UL {
+                if (loopNow - _lastCfgPollTsc) >= (_tscHz * 2UL) {
+                    _lastCfgPollTsc = loopNow
                     var hotSsidLen int32 = 0
                     var hotPskLen int32 = 0
-                    var hotChannel uint16 = 44U
-                    LoadWifiConfig(out hotSsidLen, out hotPskLen, out hotChannel)
-                    if hotSsidLen > 0 && hotPskLen >= 8 {
-                        DeriveOrLoadCachedPmk(_cfgSsid, hotSsidLen, _cfgPsk, hotPskLen, _pmkTmp, true)
-                        if Ieee80211Station.ConfigureTarget(
-                            _cfgSsid,
-                            0,
-                            hotSsidLen,
-                            _pmkTmp,
-                            hotChannel,
-                            _activeMac48
-                        ) {
-                            _lastScanRetryTsc = nowCfg
-                            if !_netBridgeAttached && (_grantedCaps & uint64(BpkgProtocol.CapPciNetwork)) != 0UL {
-                                let hotVid = if IwlAx211Hardware.LeasedVidDid != 0U {
-                                    uint64(IwlAx211Hardware.LeasedVidDid)
-                                } else {
-                                    0x51F08086UL
-                                }
-                                let _ = TryAttachNetBridge(_activeMac48, hotVid)
+                    var hotChannel uint16 = 0U
+                    var hotHash uint64 = 0UL
+                    LoadWifiConfig(out hotSsidLen, out hotPskLen, out hotChannel, out hotHash)
+                    if hotSsidLen > 0 &&
+                        hotPskLen >= 8 &&
+                        (!Ieee80211Station.TargetConfigured || hotHash != _lastWifiCfgHash) {
+                        ApplyLoadedWifiConfig(hotSsidLen, hotPskLen, hotChannel, hotHash, loopNow)
+                        if !_netBridgeAttached && (_grantedCaps & uint64(BpkgProtocol.CapPciNetwork)) != 0UL {
+                            let hotVid = if IwlAx211Hardware.LeasedVidDid != 0U {
+                                uint64(IwlAx211Hardware.LeasedVidDid)
+                            } else {
+                                0x51F08086UL
                             }
-                            didWork = true
+                            let _ = TryAttachNetBridge(_activeMac48, hotVid)
                         }
+                        didWork = true
                     }
                 }
             }
-            if _selfTestOk && _appFsEp != 0UL && _dataDirIno != 0U && Ieee80211Station.State != _lastPersistedState {
+            let periodicStatusDue = !_rpcSimMode &&
+                IwlAx211Hardware.HardwareDetected &&
+                Ieee80211Station.State != Ieee80211Station.StateConnected &&
+                (loopNow - _lastStatusPersistTsc) >= (_tscHz * 2UL)
+            if _selfTestOk &&
+                _appFsEp != 0UL &&
+                _dataDirIno != 0U &&
+                (Ieee80211Station.State != _lastPersistedState || periodicStatusDue) {
                 PersistStatusMarker()
             }
             if _netBridgeAttached {
@@ -364,9 +415,9 @@ public shared class IwlwifiProgram {
                 }
                 SipAbi.MemoryFence()
 
-                let deadline = if IwlAx211Hardware.HardwareDetected && IwlAx211Hardware.FirmwareReady {
+                let deadline = if IwlAx211Hardware.HardwareDetected && !_rpcSimMode && IwlAx211Hardware.FirmwareReady {
                     (_tscHz * 50UL) / 1000UL
-                } else if IwlAx211Hardware.HardwareDetected && !Ieee80211Station.TargetConfigured {
+                } else if IwlAx211Hardware.HardwareDetected && !_rpcSimMode {
                     (_tscHz * 500UL) / 1000UL
                 } else {
                     SipAbi.NoDeadline
@@ -932,6 +983,7 @@ public shared class IwlwifiProgram {
         if !IwlAx211Hardware.HardwareDetected && simMacArg != 0UL {
             _activeMac48 = simMacArg
         }
+        _rpcSimMode = !IwlAx211Hardware.HardwareDetected || simMacArg != 0UL
         DeriveOrLoadCachedPmk(_cfgSsid, ssidLen, _cfgPsk, passLen, _pmkTmp, persistCache != 0UL)
         let ch = if channelArg != 0UL {
             uint16(channelArg & 0xFFFFUL)
@@ -1101,67 +1153,379 @@ public shared class IwlwifiProgram {
         }
     }
 
-    /// Reads and parses `/apps/basalt.iwlwifi/data/wifi.cfg` for `ssid=`, `psk=`, `channel=`, and `sim_bridge=1` tokens.
+    /// Applies freshly loaded or hot-reloaded `wifi.cfg` credentials and initializes the dual-band scan state.
+    /// @param ssidLen Parsed SSID byte length.
+    /// @param pskLen Parsed WPA2 passphrase byte length.
+    /// @param hintChannel Optional preferred channel (`0` for automatic dual-band sweep).
+    /// @param cfgHash 64-bit FNV-1a hash of the raw `wifi.cfg` bytes.
+    /// @param nowTsc Current calibrated TSC timestamp.
+    private func ApplyLoadedWifiConfig(
+        ssidLen int32,
+        pskLen int32,
+        hintChannel uint16,
+        cfgHash uint64,
+        nowTsc uint64
+    ) void {
+        _rpcSimMode = false
+        _lastWifiCfgHash = cfgHash
+        _configuredHintChannel = hintChannel
+        _hintDwellsRemaining = if hintChannel != 0U {
+            4
+        } else {
+            0
+        }
+        _scanIdx = 0
+        let startCh = if hintChannel != 0U {
+            hintChannel
+        } else {
+            ScanChannelAt(0)
+        }
+        DeriveOrLoadCachedPmk(_cfgSsid, ssidLen, _cfgPsk, pskLen, _pmkTmp, true)
+        if IwlAx211Hardware.HardwareDetected && IwlAx211Hardware.FirmwareReady {
+            IwlAx211Hardware.ResetApAssociation(_tscHz)
+        }
+        if Ieee80211Station.ConfigureTarget(_cfgSsid, 0, ssidLen, _pmkTmp, startCh, _activeMac48) {
+            _lastScanRetryTsc = nowTsc
+            _stateEnteredTsc = nowTsc
+            _trackedState = Ieee80211Station.State
+        }
+    }
+
+    /// Advances the physical radio to the next channel in the 37-channel 2.4 GHz and 5 GHz sweep, transmitting an active Probe Request on non-DFS channels.
+    private func AdvanceDualBandScanChannel() void {
+        var nextCh uint16 = 1U
+        if _configuredHintChannel != 0U && _hintDwellsRemaining > 0 {
+            nextCh = _configuredHintChannel
+            _hintDwellsRemaining = _hintDwellsRemaining - 1
+        } else {
+            _scanIdx = _scanIdx + 1
+            if _scanIdx >= 37 {
+                _scanIdx = 0
+                if _configuredHintChannel != 0U {
+                    _hintDwellsRemaining = 2
+                }
+            }
+            nextCh = ScanChannelAt(_scanIdx)
+        }
+        Ieee80211Station.ActiveChannel = nextCh
+        if !IsDfsChannel(nextCh) {
+            Ieee80211Station.RequeueActiveProbe()
+        }
+    }
+
+    /// Returns true when <paramref name="ch"/> falls in the 5 GHz DFS passive-only range (`52..144`).
+    /// @param ch 802.11 channel number.
+    /// @returns True for DFS channels requiring passive Beacon discovery first.
+    private func IsDfsChannel(ch uint16) bool -> ch >= 52U && ch <= 144U
+
+    /// Maps scan index (`0..36`) to the ordered 2.4 GHz and 5 GHz channel table prioritizing primary non-DFS channels first.
+    /// @param idx Scan table index (`0..36`).
+    /// @returns IEEE 802.11 channel number.
+    private func ScanChannelAt(idx int32) uint16 {
+        if idx == 0 {
+            return 1U
+        }
+        if idx == 1 {
+            return 6U
+        }
+        if idx == 2 {
+            return 11U
+        }
+        if idx == 3 {
+            return 36U
+        }
+        if idx == 4 {
+            return 40U
+        }
+        if idx == 5 {
+            return 44U
+        }
+        if idx == 6 {
+            return 48U
+        }
+        if idx == 7 {
+            return 149U
+        }
+        if idx == 8 {
+            return 153U
+        }
+        if idx == 9 {
+            return 157U
+        }
+        if idx == 10 {
+            return 161U
+        }
+        if idx == 11 {
+            return 165U
+        }
+        if idx == 12 {
+            return 2U
+        }
+        if idx == 13 {
+            return 3U
+        }
+        if idx == 14 {
+            return 4U
+        }
+        if idx == 15 {
+            return 5U
+        }
+        if idx == 16 {
+            return 7U
+        }
+        if idx == 17 {
+            return 8U
+        }
+        if idx == 18 {
+            return 9U
+        }
+        if idx == 19 {
+            return 10U
+        }
+        if idx == 20 {
+            return 12U
+        }
+        if idx == 21 {
+            return 13U
+        }
+        if idx == 22 {
+            return 52U
+        }
+        if idx == 23 {
+            return 56U
+        }
+        if idx == 24 {
+            return 60U
+        }
+        if idx == 25 {
+            return 64U
+        }
+        if idx == 26 {
+            return 100U
+        }
+        if idx == 27 {
+            return 104U
+        }
+        if idx == 28 {
+            return 108U
+        }
+        if idx == 29 {
+            return 112U
+        }
+        if idx == 30 {
+            return 116U
+        }
+        if idx == 31 {
+            return 120U
+        }
+        if idx == 32 {
+            return 124U
+        }
+        if idx == 33 {
+            return 128U
+        }
+        if idx == 34 {
+            return 132U
+        }
+        if idx == 35 {
+            return 136U
+        }
+        if idx == 36 {
+            return 140U
+        }
+        return 144U
+    }
+
+    /// Reads and parses `/apps/basalt.iwlwifi/data/wifi.cfg` supporting line-oriented `key=value` entries (including spaces and optional quotes) as well as single-line whitespace-delimited tokens.
     /// @param outSsidLen Receives parsed SSID byte length (0 if absent).
     /// @param outPskLen Receives parsed passphrase byte length (0 if absent).
-    /// @param outChannel Receives parsed channel number (default 44).
-    private func LoadWifiConfig(out outSsidLen int32, out outPskLen int32, out outChannel uint16) void {
+    /// @param outChannel Receives parsed channel hint (`0` when unspecified for automatic dual-band scan).
+    /// @param outRawHash Receives a 64-bit FNV-1a hash of the raw file bytes for hot-reload change detection.
+    private func LoadWifiConfig(
+        out outSsidLen int32,
+        out outPskLen int32,
+        out outChannel uint16,
+        out outRawHash uint64
+    ) void {
         outSsidLen = 0
         outPskLen = 0
-        outChannel = 44U
+        outChannel = 0U
+        outRawHash = 0UL
         let n = ReadAppSmallFile("/data/wifi.cfg", _simBuf, 512)
         if n <= 0 {
             return
         }
+        var hash uint64 = 0xCBF29CE484222325UL
+        var hIdx int32 = 0
+        while hIdx < n {
+            hash = (hash ^ uint64(_simBuf[hIdx])) * 0x00000100000001B3UL
+            hIdx = hIdx + 1
+        }
+        outRawHash = hash
+
         var pos int32 = 0
         while pos < n {
-            while pos < n && IsCfgDelimiter(_simBuf[pos]) {
+            let lineStart = pos
+            while pos < n && _simBuf[pos] != 0x0AU && _simBuf[pos] != 0x0DU {
                 pos = pos + 1
             }
-            if pos >= n {
-                break
-            }
-            let tokStart = pos
-            while pos < n && !IsCfgDelimiter(_simBuf[pos]) {
+            let lineEnd = pos
+            while pos < n && (_simBuf[pos] == 0x0AU || _simBuf[pos] == 0x0DU) {
                 pos = pos + 1
             }
-            let tokLen = pos - tokStart
-            var eq int32 = -1
-            var k = tokStart
-            while k < (tokStart + tokLen) {
-                if _simBuf[k] == 0x3DU || _simBuf[k] == 0x3AU {
-                    eq = k
-                    break
-                }
-                k = k + 1
+            var trimStart = lineStart
+            var trimEnd = lineEnd
+            while trimStart < trimEnd && (_simBuf[trimStart] == 0x20U || _simBuf[trimStart] == 0x09U) {
+                trimStart = trimStart + 1
             }
-            if eq > tokStart && (eq + 1) < (tokStart + tokLen) {
-                let keyLen = eq - tokStart
-                let valOff = eq + 1
-                let valLen = (tokStart + tokLen) - valOff
-                if MatchAscii(_simBuf, tokStart, keyLen, "ssid") && valLen <= 32 {
-                    var i int32 = 0
-                    while i < valLen {
-                        _cfgSsid[i] = _simBuf[valOff + i]
-                        i = i + 1
+            while trimEnd > trimStart && (_simBuf[trimEnd - 1] == 0x20U || _simBuf[trimEnd - 1] == 0x09U) {
+                trimEnd = trimEnd - 1
+            }
+            if trimStart >= trimEnd || _simBuf[trimStart] == 0x23U {
+                continue
+            }
+            var eqCount int32 = 0
+            var firstEq int32 = -1
+            var inQ = false
+            var scan = trimStart
+            while scan < trimEnd {
+                let ch = _simBuf[scan]
+                if ch == 0x22U {
+                    inQ = !inQ
+                } else if !inQ && (ch == 0x3DU || ch == 0x3AU) {
+                    if firstEq < 0 {
+                        firstEq = scan
                     }
-                    outSsidLen = valLen
-                } else if MatchAscii(_simBuf, tokStart, keyLen, "psk") && valLen <= 63 {
-                    var i int32 = 0
-                    while i < valLen {
-                        _cfgPsk[i] = _simBuf[valOff + i]
-                        i = i + 1
+                    eqCount = eqCount + 1
+                }
+                scan = scan + 1
+            }
+            if eqCount == 1 && firstEq > trimStart && (firstEq + 1) < trimEnd {
+                ApplyWifiCfgKeyValue(
+                    trimStart,
+                    firstEq - trimStart,
+                    firstEq + 1,
+                    trimEnd - (firstEq + 1),
+                    ref outSsidLen,
+                    ref outPskLen,
+                    ref outChannel
+                )
+            } else {
+                var tok = trimStart
+                while tok < trimEnd {
+                    while tok < trimEnd && IsCfgDelimiter(_simBuf[tok]) {
+                        tok = tok + 1
                     }
-                    outPskLen = valLen
-                } else if MatchAscii(_simBuf, tokStart, keyLen, "channel") {
-                    let parsed = ParseSmallUint(_simBuf, valOff, valLen)
-                    if parsed >= 1U && parsed <= 177U {
-                        outChannel = uint16(parsed)
+                    if tok >= trimEnd {
+                        break
                     }
-                } else if MatchAscii(_simBuf, tokStart, keyLen, "sim_bridge") {
-                    _cfgSimBridge = ParseSmallUint(_simBuf, valOff, valLen) != 0U
+                    let tStart = tok
+                    var tokQuoted = false
+                    while tok < trimEnd {
+                        let b = _simBuf[tok]
+                        if b == 0x22U {
+                            tokQuoted = !tokQuoted
+                            tok = tok + 1
+                        } else if !tokQuoted && IsCfgDelimiter(b) {
+                            break
+                        } else {
+                            tok = tok + 1
+                        }
+                    }
+                    let tEnd = tok
+                    var eq int32 = -1
+                    var k = tStart
+                    while k < tEnd {
+                        if _simBuf[k] == 0x3DU || _simBuf[k] == 0x3AU {
+                            eq = k
+                            break
+                        }
+                        k = k + 1
+                    }
+                    if eq > tStart && (eq + 1) < tEnd {
+                        ApplyWifiCfgKeyValue(
+                            tStart,
+                            eq - tStart,
+                            eq + 1,
+                            tEnd - (eq + 1),
+                            ref outSsidLen,
+                            ref outPskLen,
+                            ref outChannel
+                        )
+                    }
                 }
             }
+        }
+    }
+
+    /// Applies one parsed `wifi.cfg` key/value slice, stripping optional matching double quotes around the value.
+    /// @param keyOff Byte offset of the key inside <see cref="_simBuf"/>.
+    /// @param keyLen Byte length of the key.
+    /// @param rawValOff Byte offset of the value inside <see cref="_simBuf"/>.
+    /// @param rawValLen Byte length of the value.
+    /// @param outSsidLen Updated SSID byte length.
+    /// @param outPskLen Updated passphrase byte length.
+    /// @param outChannel Updated optional channel hint.
+    private func ApplyWifiCfgKeyValue(
+        keyOff int32,
+        keyLen int32,
+        rawValOff int32,
+        rawValLen int32,
+        ref outSsidLen int32,
+        ref outPskLen int32,
+        ref outChannel uint16
+    ) void {
+        var kOff = keyOff
+        var kLen = keyLen
+        while kLen > 0 && (_simBuf[kOff] == 0x20U || _simBuf[kOff] == 0x09U) {
+            kOff = kOff + 1
+            kLen = kLen - 1
+        }
+        while kLen > 0 && (_simBuf[kOff + kLen - 1] == 0x20U || _simBuf[kOff + kLen - 1] == 0x09U) {
+            kLen = kLen - 1
+        }
+        var valOff = rawValOff
+        var valLen = rawValLen
+        while valLen > 0 && (_simBuf[valOff] == 0x20U || _simBuf[valOff] == 0x09U) {
+            valOff = valOff + 1
+            valLen = valLen - 1
+        }
+        while valLen > 0 && (_simBuf[valOff + valLen - 1] == 0x20U || _simBuf[valOff + valLen - 1] == 0x09U) {
+            valLen = valLen - 1
+        }
+        if valLen >= 2 && _simBuf[valOff] == 0x22U && _simBuf[valOff + valLen - 1] == 0x22U {
+            valOff = valOff + 1
+            valLen = valLen - 2
+        }
+        if valLen <= 0 {
+            return
+        }
+        if MatchAscii(_simBuf, kOff, kLen, "ssid") && valLen <= 32 {
+            var i int32 = 0
+            while i < valLen {
+                _cfgSsid[i] = _simBuf[valOff + i]
+                i = i + 1
+            }
+            outSsidLen = valLen
+        } else if (
+            MatchAscii(_simBuf, kOff, kLen, "psk") ||
+                MatchAscii(_simBuf, kOff, kLen, "pass") ||
+                MatchAscii(_simBuf, kOff, kLen, "passphrase")
+        ) &&
+            valLen <= 63 {
+            var i int32 = 0
+            while i < valLen {
+                _cfgPsk[i] = _simBuf[valOff + i]
+                i = i + 1
+            }
+            outPskLen = valLen
+        } else if MatchAscii(_simBuf, kOff, kLen, "channel") {
+            let parsed = ParseSmallUint(_simBuf, valOff, valLen)
+            if parsed >= 1U && parsed <= 177U {
+                outChannel = uint16(parsed)
+            }
+        } else if MatchAscii(_simBuf, kOff, kLen, "sim_bridge") {
+            _cfgSimBridge = ParseSmallUint(_simBuf, valOff, valLen) != 0U
         }
     }
 
@@ -1265,6 +1629,8 @@ public shared class IwlwifiProgram {
         AppendStatusHex(ref p, uint64(IwlAx211Hardware.LeasedVidDid), 8)
         AppendStatusLit(ref p, "\nhw_rev=0x")
         AppendStatusHex(ref p, uint64(IwlAx211Hardware.HwRev), 8)
+        AppendStatusLit(ref p, "\nhw_rf=0x")
+        AppendStatusHex(ref p, uint64(IwlAx211Hardware.HwRfId), 8)
         AppendStatusLit(ref p, "\nmac=")
         AppendStatusMac(ref p, _activeMac48)
         AppendStatusLit(ref p, "\nucode_full=")
@@ -1280,6 +1646,24 @@ public shared class IwlwifiProgram {
         AppendStatusU64(
             ref p,
             if IwlAx211Firmware.PnvmLoaded {
+                1UL
+            } else {
+                0UL
+            }
+        )
+        AppendStatusLit(ref p, "\npnvm_ok=")
+        AppendStatusU64(
+            ref p,
+            if IwlAx211Hardware.PnvmInitOk {
+                1UL
+            } else {
+                0UL
+            }
+        )
+        AppendStatusLit(ref p, "\ninit_ok=")
+        AppendStatusU64(
+            ref p,
+            if IwlAx211Hardware.InitCompleteOk {
                 1UL
             } else {
                 0UL
@@ -1329,10 +1713,28 @@ public shared class IwlwifiProgram {
         AppendStatusHex(ref p, uint64(IwlAx211Hardware.LastCsrInt), 8)
         AppendStatusLit(ref p, "\nstep=")
         AppendStatusU64(ref p, uint64(IwlAx211Hardware.LastBringUpStep))
+        AppendStatusLit(ref p, "\ncmd_err=0x")
+        AppendStatusHex(ref p, uint64(IwlAx211Hardware.LastCmdErr), 8)
+        AppendStatusLit(ref p, "\ntx_st=0x")
+        AppendStatusHex(ref p, uint64(IwlAx211Hardware.LastTxStatus), 4)
+        AppendStatusLit(ref p, "\nbssid=")
+        if Ieee80211Station.HasBssid {
+            Ieee80211Station.CopyApBssid(_bssidStatusBuf)
+            let bssid48 = uint64(_bssidStatusBuf[0]) |
+            (uint64(_bssidStatusBuf[1]) << 8) |
+            (uint64(_bssidStatusBuf[2]) << 16) |
+            (uint64(_bssidStatusBuf[3]) << 24) |
+            (uint64(_bssidStatusBuf[4]) << 32) |
+            (uint64(_bssidStatusBuf[5]) << 40)
+            AppendStatusMac(ref p, bssid48)
+        } else {
+            AppendStatusLit(ref p, "none")
+        }
         AppendStatusLit(ref p, "\ntries=")
         AppendStatusU64(ref p, uint64(_rapidBootTries))
         AppendStatusLit(ref p, "\n")
         _lastPersistedState = Ieee80211Station.State
+        _lastStatusPersistTsc = SipAbi.ReadTsc()
         WriteDataFile("status.txt", _statusBuf, p)
     }
 
@@ -1404,12 +1806,12 @@ public shared class IwlwifiProgram {
         return "idle"
     }
 
-    /// Appends an ASCII literal string into <see cref="_statusBuf"/> bounded by 640 bytes.
+    /// Appends an ASCII literal string into <see cref="_statusBuf"/> bounded by 1024 bytes.
     /// @param pos In/out write cursor inside <see cref="_statusBuf"/>.
     /// @param lit ASCII literal string to append.
     private func AppendStatusLit(ref pos int32, lit string) void {
         var i int32 = 0
-        while i < lit.Length && pos < 640 {
+        while i < lit.Length && pos < 1024 {
             _statusBuf[pos] = uint8(lit[i])
             pos = pos + 1
             i = i + 1
@@ -1421,7 +1823,7 @@ public shared class IwlwifiProgram {
     /// @param val Unsigned 64-bit integer value.
     private func AppendStatusU64(ref pos int32, val uint64) void {
         if val == 0UL {
-            if pos < 640 {
+            if pos < 1024 {
                 _statusBuf[pos] = 0x30U
                 pos = pos + 1
             }
@@ -1431,7 +1833,7 @@ public shared class IwlwifiProgram {
         while (val / div) >= 10UL {
             div = div * 10UL
         }
-        while div > 0UL && pos < 640 {
+        while div > 0UL && pos < 1024 {
             let d = (val / div) % 10UL
             _statusBuf[pos] = uint8(0x30UL + d)
             pos = pos + 1
@@ -1444,7 +1846,7 @@ public shared class IwlwifiProgram {
     /// @param val Signed 64-bit integer value.
     private func AppendStatusI64(ref pos int32, val int64) void {
         if val < 0L {
-            if pos < 640 {
+            if pos < 1024 {
                 _statusBuf[pos] = 0x2DU
                 pos = pos + 1
             }
@@ -1460,7 +1862,7 @@ public shared class IwlwifiProgram {
     /// @param digits Number of hex digits to emit.
     private func AppendStatusHex(ref pos int32, val uint64, digits int32) void {
         var d = digits - 1
-        while d >= 0 && pos < 640 {
+        while d >= 0 && pos < 1024 {
             let nib = uint32((val >> (d * 4)) & 0xFUL)
             _statusBuf[pos] = if nib < 10U {
                 uint8(0x30U + nib)
@@ -1478,7 +1880,7 @@ public shared class IwlwifiProgram {
     private func AppendStatusMac(ref pos int32, mac48 uint64) void {
         var b int32 = 0
         while b < 6 {
-            if b > 0 && pos < 640 {
+            if b > 0 && pos < 1024 {
                 _statusBuf[pos] = 0x3AU
                 pos = pos + 1
             }

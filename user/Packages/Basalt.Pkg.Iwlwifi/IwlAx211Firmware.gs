@@ -22,14 +22,26 @@ public shared class IwlAx211Firmware {
     /// TLV type identifier for runtime (`SEC_RT`) firmware sections split by CPU/paging separators.
     public const TlvSecRt uint32 = 19U
 
+    /// TLV type identifier for default calibration triggers (`IWL_UCODE_TLV_DEF_CALIB`).
+    public const TlvDefCalib uint32 = 22U
+
+    /// TLV type identifier for PHY SKU metadata in real Intel `.ucode` images (`IWL_UCODE_TLV_PHY_SKU`).
+    public const TlvPhySkuReal uint32 = 23U
+
     /// TLV type identifier for bitmask-indexed enabled firmware capabilities (`IWL_UCODE_TLV_ENABLED_CAPABILITIES`).
     public const TlvEnabledCaps uint32 = 30U
 
-    /// TLV type identifier for PHY SKU metadata.
+    /// Legacy synthetic TLV type identifier accepted alongside <see cref="TlvPhySkuReal"/> for PHY SKU metadata.
     public const TlvPhySku uint32 = 38U
+
+    /// TLV type identifier for firmware command and notification version table (`IWL_UCODE_TLV_CMD_VERSIONS`).
+    public const TlvCmdVersions uint32 = 48U
 
     /// TLV type identifier for the Integrated Microloader (IML) image.
     public const TlvIml uint32 = 52U
+
+    /// TLV type identifier for `.pnvm` hardware MAC type and RF ID match entry (`IWL_UCODE_TLV_HW_TYPE`).
+    public const TlvHwType uint32 = 58U
 
     /// TLV type identifier selecting a SKU section inside a `.pnvm` calibration file (`IWL_UCODE_TLV_PNVM_SKU`).
     public const TlvPnvmSku uint32 = 64U
@@ -45,6 +57,9 @@ public shared class IwlAx211Firmware {
 
     /// Maximum tracked sections per firmware image region (LMAC, UMAC, or Paging).
     public const MaxSectionsPerRegion int32 = 64
+
+    /// Maximum stored command-version descriptors from `IWL_UCODE_TLV_CMD_VERSIONS`.
+    private const MaxCmdVersions int32 = 128
 
     /// Virtual mapping base for the loaded `.ucode` firmware VMO (4 MB window).
     private const UcodeMapBase uint64 = 0x0000008004000000UL
@@ -63,6 +78,24 @@ public shared class IwlAx211Firmware {
 
     /// True when the loaded `.ucode` advertises `IWL_UCODE_TLV_CAPA_FRAGMENTED_PNVM_IMG` (capability bit 32).
     public var FragmentedPnvm bool = false
+
+    /// True when the loaded `.ucode` advertises `IWL_UCODE_TLV_CAPA_BINDING_CDB_SUPPORT` (capability bit 39).
+    public var HasBindingCdbSupport bool = false
+
+    /// True when the loaded `.ucode` advertises `IWL_UCODE_TLV_CAPA_CDB_SUPPORT` (capability bit 40).
+    public var HasCdbSupport bool = false
+
+    /// Valid TX antenna bitmask extracted from `IWL_UCODE_TLV_PHY_SKU` bits 19..16, defaulting to chains A and B (`3`).
+    public var ValidTxAnt uint32 = 3U
+
+    /// Valid RX antenna bitmask extracted from `IWL_UCODE_TLV_PHY_SKU` bits 23..20, defaulting to chains A and B (`3`).
+    public var ValidRxAnt uint32 = 3U
+
+    /// Default calibration flow trigger bitmap for regular runtime firmware from `IWL_UCODE_TLV_DEF_CALIB`.
+    public var CalibFlowTrigger uint32 = 0U
+
+    /// Default calibration event trigger bitmap for regular runtime firmware from `IWL_UCODE_TLV_DEF_CALIB`.
+    public var CalibEventTrigger uint32 = 0U
 
     /// Parsed firmware API version number from `iwl_tlv_ucode_header.ver`.
     public var ApiVersion uint32 = 0U
@@ -136,12 +169,24 @@ public shared class IwlAx211Firmware {
     /// Exact byte lengths of parsed virtual paging sections.
     private var _pagingDataLen[]uint64 = [64]uint64{}
 
+    /// Number of stored 4-byte `iwl_fw_cmd_version` entries parsed from `IWL_UCODE_TLV_CMD_VERSIONS`.
+    private var _cmdVerCount int32 = 0
+
+    /// Packed 4-byte `iwl_fw_cmd_version` entries (`cmd | (group << 8) | (cmdVer << 16) | (notifVer << 24)`).
+    private var _cmdVerPacked[]uint32 = [128]uint32{}
+
     /// Resets parsed firmware metadata without unmapping VMOs (call <see cref="Shutdown"/> to release VMOs).
     public func ResetMetadata() void {
         ManifestLoaded = false
         FullUcodeLoaded = false
         PnvmLoaded = false
         FragmentedPnvm = false
+        HasBindingCdbSupport = false
+        HasCdbSupport = false
+        ValidTxAnt = 3U
+        ValidRxAnt = 3U
+        CalibFlowTrigger = 0U
+        CalibEventTrigger = 0U
         ApiVersion = 0U
         BuildNumber = 0U
         PhySku = 0U
@@ -150,6 +195,7 @@ public shared class IwlAx211Firmware {
         LmacCount = 0
         UmacCount = 0
         PagingCount = 0
+        _cmdVerCount = 0
     }
 
     /// Releases any mapped `.ucode` and `.pnvm` VMOs and resets all firmware state.
@@ -326,13 +372,41 @@ public shared class IwlAx211Firmware {
                 ResetMetadata()
                 return false
             }
-            if tlvType == TlvPhySku && tlvLen >= 4UL {
+            if (tlvType == TlvPhySkuReal || tlvType == TlvPhySku) && tlvLen >= 4UL {
                 PhySku = SipAbi.ReadU32(baseAddr + valOff)
+                let txAnt = (PhySku >> 16) & 0x0FU
+                if txAnt != 0U {
+                    ValidTxAnt = txAnt
+                }
+                let rxAnt = (PhySku >> 20) & 0x0FU
+                if rxAnt != 0U {
+                    ValidRxAnt = rxAnt
+                }
+            } else if tlvType == TlvDefCalib && tlvLen >= 12UL {
+                if SipAbi.ReadU32(baseAddr + valOff) == 0U {
+                    CalibFlowTrigger = SipAbi.ReadU32(baseAddr + valOff + 4UL)
+                    CalibEventTrigger = SipAbi.ReadU32(baseAddr + valOff + 8UL)
+                }
             } else if tlvType == TlvEnabledCaps && tlvLen >= 8UL {
                 let capIdx = SipAbi.ReadU32(baseAddr + valOff)
                 let capBits = SipAbi.ReadU32(baseAddr + valOff + 4UL)
-                if capIdx == 1U && (capBits & 1U) != 0U {
-                    FragmentedPnvm = true
+                if capIdx == 1U {
+                    if (capBits & 1U) != 0U {
+                        FragmentedPnvm = true
+                    }
+                    if (capBits & (1U << 7)) != 0U {
+                        HasBindingCdbSupport = true
+                    }
+                    if (capBits & (1U << 8)) != 0U {
+                        HasCdbSupport = true
+                    }
+                }
+            } else if tlvType == TlvCmdVersions && tlvLen >= 4UL {
+                var cvOff uint64 = 0UL
+                while (cvOff + 4UL) <= tlvLen && _cmdVerCount < MaxCmdVersions {
+                    _cmdVerPacked[_cmdVerCount] = SipAbi.ReadU32(baseAddr + valOff + cvOff)
+                    _cmdVerCount = _cmdVerCount + 1
+                    cvOff = cvOff + 4UL
                 }
             } else if tlvType == TlvIml && tlvLen >= 16UL {
                 ImlDataOff = valOff
@@ -402,7 +476,49 @@ public shared class IwlAx211Firmware {
     /// @returns Section byte length.
     public func GetPagingDataLen(idx int32) uint64 -> _pagingDataLen[idx]
 
-    /// Runs an isolated in-memory TLV `.ucode` parser self-test verifying header magic, IML, LMAC/UMAC/Paging separators, and malformed-TLV rejection.
+    /// Looks up the firmware-advertised host command version for (<paramref name="group"/>, <paramref name="cmd"/>) from `IWL_UCODE_TLV_CMD_VERSIONS`.
+    /// @param group Wide command group ID (`0` for legacy group).
+    /// @param cmd Command opcode within <paramref name="group"/>.
+    /// @param defaultVer Fallback version returned when no valid entry is present.
+    /// @returns Advertised command version byte, or <paramref name="defaultVer"/>.
+    public func LookupCmdVer(group uint8, cmd uint8, defaultVer uint8) uint8 {
+        var i int32 = 0
+        while i < _cmdVerCount {
+            let entry = _cmdVerPacked[i]
+            if uint8(entry & 0xFFU) == cmd && uint8((entry >> 8) & 0xFFU) == group {
+                let ver = uint8((entry >> 16) & 0xFFU)
+                if ver != 0xFFU && ver != 0U {
+                    return ver
+                }
+                return defaultVer
+            }
+            i = i + 1
+        }
+        return defaultVer
+    }
+
+    /// Looks up the firmware-advertised notification version for (<paramref name="group"/>, <paramref name="cmd"/>) from `IWL_UCODE_TLV_CMD_VERSIONS`.
+    /// @param group Wide command group ID (`0` for legacy group).
+    /// @param cmd Notification opcode within <paramref name="group"/>.
+    /// @param defaultVer Fallback version returned when no valid entry is present.
+    /// @returns Advertised notification version byte, or <paramref name="defaultVer"/>.
+    public func LookupNotifVer(group uint8, cmd uint8, defaultVer uint8) uint8 {
+        var i int32 = 0
+        while i < _cmdVerCount {
+            let entry = _cmdVerPacked[i]
+            if uint8(entry & 0xFFU) == cmd && uint8((entry >> 8) & 0xFFU) == group {
+                let ver = uint8((entry >> 24) & 0xFFU)
+                if ver != 0xFFU && ver != 0U {
+                    return ver
+                }
+                return defaultVer
+            }
+            i = i + 1
+        }
+        return defaultVer
+    }
+
+    /// Runs an isolated in-memory TLV `.ucode` parser self-test verifying header magic, IML, LMAC/UMAC/Paging separators, command-version lookup, and malformed-TLV rejection.
     /// @param scratchVaddr Mapped writable 4 KB scratch virtual address for temporary test image construction.
     /// @returns True when all TLV parsing and rejection checks pass.
     public func RunSelfTest(scratchVaddr uint64) bool {
@@ -417,6 +533,12 @@ public shared class IwlAx211Firmware {
         SipAbi.WriteU32(scratchVaddr + p + 4UL, 4U)
         SipAbi.WriteU32(scratchVaddr + p + 8UL, 0x05U)
         p = p + 12UL
+
+        SipAbi.WriteU32(scratchVaddr + p + 0UL, TlvCmdVersions)
+        SipAbi.WriteU32(scratchVaddr + p + 4UL, 8U)
+        SipAbi.WriteU32(scratchVaddr + p + 8UL, 0x0002030AU)
+        SipAbi.WriteU32(scratchVaddr + p + 12UL, 0x030000C1U)
+        p = p + 16UL
 
         SipAbi.WriteU32(scratchVaddr + p + 0UL, TlvIml)
         SipAbi.WriteU32(scratchVaddr + p + 4UL, 16U)
@@ -455,7 +577,10 @@ public shared class IwlAx211Firmware {
             ImlByteLen == 16UL &&
             LmacCount == 1 &&
             UmacCount == 1 &&
-            PagingCount == 1
+            PagingCount == 1 &&
+            LookupCmdVer(0x03U, 0x0AU, 1U) == 2U &&
+            LookupNotifVer(0x00U, 0xC1U, 1U) == 3U &&
+            LookupCmdVer(0x03U, 0x99U, 7U) == 7U
 
         SipAbi.WriteU32(scratchVaddr + UcodeHeaderBytes + 4UL, 99999U)
         let badRejected = !ParseUcodeMemory(scratchVaddr, p)

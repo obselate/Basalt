@@ -121,6 +121,9 @@ public shared class Ieee80211Station {
     /// Monotonic 12-bit 802.11 MAC sequence counter.
     private var _txSeq uint16 = 1U
 
+    /// Count of consecutive Auth or Assoc retransmission attempts in the current handshake phase.
+    private var _handshakeRetries uint32 = 0U
+
     /// Strictly increasing 48-bit pairwise CCMP TX packet number.
     private var _txPn uint64 = 0UL
 
@@ -201,6 +204,7 @@ public shared class Ieee80211Station {
         _hasAcceptedEapolReplay = false
         _m1Replay = 0UL
         _txSeq = 1U
+        _handshakeRetries = 0U
         _txPn = 0UL
         _tkRxPn = 0UL
         _gtkRxPn = 0UL
@@ -292,6 +296,7 @@ public shared class Ieee80211Station {
         TargetConfigured = true
         HasBssid = false
         AssocId = 0U
+        _handshakeRetries = 0U
         _lastEapolReplay = 0UL
         _hasAcceptedEapolReplay = false
         _m1Replay = 0UL
@@ -314,6 +319,30 @@ public shared class Ieee80211Station {
         if TargetConfigured && State == StateScanning && _txCount == 0 {
             QueueScanRequest()
         }
+    }
+
+    /// Retries a stalled Authentication or Association frame up to 3 times before resetting back to active scanning.
+    /// @returns True when a handshake retry frame was queued, or false when the station fell back to scanning.
+    public func RetryOrResetHandshake() bool {
+        if !TargetConfigured {
+            return false
+        }
+        if State == StateAuthSent && HasBssid && _handshakeRetries < 3U {
+            _handshakeRetries = _handshakeRetries + 1U
+            QueueOpenAuthRequest()
+            return true
+        }
+        if State == StateAssocSent && HasBssid && _handshakeRetries < 3U {
+            _handshakeRetries = _handshakeRetries + 1U
+            QueueAssocRequest()
+            return true
+        }
+        HasBssid = false
+        AssocId = 0U
+        _handshakeRetries = 0U
+        State = StateScanning
+        QueueScanRequest()
+        return false
     }
 
     /// Pops the oldest queued outbound 802.11 MPDU into <paramref name="dst"/>.
@@ -734,6 +763,7 @@ public shared class Ieee80211Station {
         if alg != 0U || seq != 2U || status != 0U {
             return
         }
+        _handshakeRetries = 0U
         QueueAssocRequest()
         State = StateAssocSent
     }
@@ -1118,6 +1148,16 @@ public shared class Ieee80211Station {
             i = i + 1
         }
         p = p + 22
+        _buildBuf[p + 0] = 0xDDU
+        _buildBuf[p + 1] = 0x07U
+        _buildBuf[p + 2] = 0x00U
+        _buildBuf[p + 3] = 0x50U
+        _buildBuf[p + 4] = 0xF2U
+        _buildBuf[p + 5] = 0x02U
+        _buildBuf[p + 6] = 0x00U
+        _buildBuf[p + 7] = 0x01U
+        _buildBuf[p + 8] = 0x00U
+        p = p + 9
         let _ = EnqueueTxMpdu(_buildBuf, 0, p)
     }
 
@@ -1207,10 +1247,10 @@ public shared class Ieee80211Station {
         return 32
     }
 
-    /// Appends the 802.11 Supported Rates Information Element matching the active band.
+    /// Appends the 802.11 Supported Rates (and 2.4 GHz Extended Supported Rates) Information Elements matching the active band.
     /// @param dst Destination management frame buffer.
     /// @param off Starting write offset.
-    /// @returns Updated byte offset after writing the IE.
+    /// @returns Updated byte offset after writing the rate elements.
     private func AppendSupportedRatesIe(dst[]uint8, off int32) int32 {
         dst[off + 0] = 1U
         dst[off + 1] = 8U
@@ -1223,17 +1263,23 @@ public shared class Ieee80211Station {
             dst[off + 7] = 0x48U
             dst[off + 8] = 0x60U
             dst[off + 9] = 0x6CU
-        } else {
-            dst[off + 2] = 0x82U
-            dst[off + 3] = 0x84U
-            dst[off + 4] = 0x8BU
-            dst[off + 5] = 0x96U
-            dst[off + 6] = 0x24U
-            dst[off + 7] = 0x30U
-            dst[off + 8] = 0x48U
-            dst[off + 9] = 0x6CU
+            return off + 10
         }
-        return off + 10
+        dst[off + 2] = 0x82U
+        dst[off + 3] = 0x84U
+        dst[off + 4] = 0x8BU
+        dst[off + 5] = 0x96U
+        dst[off + 6] = 0x0CU
+        dst[off + 7] = 0x12U
+        dst[off + 8] = 0x18U
+        dst[off + 9] = 0x24U
+        dst[off + 10] = 50U
+        dst[off + 11] = 4U
+        dst[off + 12] = 0x30U
+        dst[off + 13] = 0x48U
+        dst[off + 14] = 0x60U
+        dst[off + 15] = 0x6CU
+        return off + 16
     }
 
     /// Populates the canonical 22-byte station RSN IE advertising WPA2-PSK and AES-CCMP-128.
