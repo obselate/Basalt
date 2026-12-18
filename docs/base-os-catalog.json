@@ -361,7 +361,7 @@
       "codeAnchors": [
         {
           "file": "user/Base/Basalt.ConsoleCore/PkgCommandHandler.gs",
-          "text": "private const MaxHttpsBpkgBytes uint64 = 2097152UL"
+          "text": "private const MaxHttpsBpkgBytes uint64 = 4194304UL"
         }
       ]
     },
@@ -443,7 +443,7 @@
       "tier": "base",
       "status": "bounded",
       "owner": "NET.EXE",
-      "currentState": "TcpConnection and Tls13Client are single-stream static singletons capped at 4 MB in NET.IP (2 MB in pkg) without inbound sockets or DHCP renewal.",
+      "currentState": "TcpConnection and Tls13Client are single-stream static singletons capped at 4 MB in NET.IP and pkg without inbound sockets or DHCP renewal.",
       "requirement": "Support concurrent client and listener TCP/TLS sockets, stream large HTTPS downloads directly to BasaltFS v2 write streams, and renew DHCPv4 leases.",
       "files": [
         "user/Base/Basalt.Sip.Network/TcpConnection.gs",

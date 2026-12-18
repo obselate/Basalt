@@ -59,7 +59,7 @@ public shared class IwlAx211Firmware {
     public const MaxSectionsPerRegion int32 = 64
 
     /// Maximum stored command-version descriptors from `IWL_UCODE_TLV_CMD_VERSIONS`.
-    private const MaxCmdVersions int32 = 128
+    private const MaxCmdVersions int32 = 384
 
     /// Virtual mapping base for the loaded `.ucode` firmware VMO (4 MB window).
     private const UcodeMapBase uint64 = 0x0000008004000000UL
@@ -173,7 +173,7 @@ public shared class IwlAx211Firmware {
     private var _cmdVerCount int32 = 0
 
     /// Packed 4-byte `iwl_fw_cmd_version` entries (`cmd | (group << 8) | (cmdVer << 16) | (notifVer << 24)`).
-    private var _cmdVerPacked[]uint32 = [128]uint32{}
+    private var _cmdVerPacked[]uint32 = [384]uint32{}
 
     /// Resets parsed firmware metadata without unmapping VMOs (call <see cref="Shutdown"/> to release VMOs).
     public func ResetMetadata() void {
@@ -485,7 +485,9 @@ public shared class IwlAx211Firmware {
         var i int32 = 0
         while i < _cmdVerCount {
             let entry = _cmdVerPacked[i]
-            if uint8(entry & 0xFFU) == cmd && uint8((entry >> 8) & 0xFFU) == group {
+            let entryGrp = uint8((entry >> 8) & 0xFFU)
+            let grpMatch = entryGrp == group || (group == 0U && entryGrp == 1U)
+            if uint8(entry & 0xFFU) == cmd && grpMatch {
                 let ver = uint8((entry >> 16) & 0xFFU)
                 if ver != 0xFFU && ver != 0U {
                     return ver

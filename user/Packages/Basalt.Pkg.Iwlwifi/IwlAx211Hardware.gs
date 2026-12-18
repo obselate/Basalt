@@ -1639,7 +1639,7 @@ public shared class IwlAx211Hardware {
     /// @param assocId Assigned 14-bit association identifier, or 0 prior to association.
     /// @param tscHz Calibrated platform hardware timer frequency in Hz.
     private func SendPeerStaConfigCmd(bssid6[]uint8, assocId uint16, tscHz uint64) void {
-        let staVer = IwlAx211Firmware.LookupCmdVer(GroupMacConf, CmdStaConfig, 2U)
+        let staVer = IwlAx211Firmware.LookupCmdVer(GroupMacConf, CmdStaConfig, 1U)
         let staLen = if staVer >= 3U {
             112
         } else if staVer == 2U {

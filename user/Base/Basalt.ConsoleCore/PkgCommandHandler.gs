@@ -13,11 +13,11 @@ public shared class PkgCommandHandler {
     /// Temporary 8 KB scratch window for mapping `KindApp` shared stdio VMOs during `pkg run`.
     private const PkgStdioMapBase uint64 = 0x0000008010810000UL
 
-    /// Temporary 2 MB window for mapping `.bpkg` archives during `pkg verify`.
+    /// Temporary 4 MB window for mapping `.bpkg` archives during `pkg verify`.
     private const PkgVerifyMapBase uint64 = 0x0000008011000000UL
 
-    /// Maximum HTTPS `.bpkg` download buffer size in the interactive console (2 MB).
-    private const MaxHttpsBpkgBytes uint64 = 2097152UL
+    /// Maximum HTTPS `.bpkg` download buffer size in the interactive console (4 MB, matching `NET.EXE` and `SUPERVISOR.EXE`).
+    private const MaxHttpsBpkgBytes uint64 = 4194304UL
 
     /// Reusable parsed manifest container for `pkg verify`.
     private var _verifyParsed BpkgParsedManifest = BpkgParsedManifest()
