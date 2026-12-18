@@ -124,6 +124,12 @@ public shared class IwlAx211Hardware {
     /// CSR STRAP factory MAC address word 1 (`CSR_MAC_ADDR1_STRAP`).
     private const CsrMacAddr1Strap uint64 = 0x38CUL
 
+    /// HBUS Target SRAM read address register (`HBUS_TARG_MEM_RADDR`).
+    private const HbusTargMemRaddr uint64 = 0x40CUL
+
+    /// HBUS Target SRAM read data register (`HBUS_TARG_MEM_RDAT`).
+    private const HbusTargMemRdat uint64 = 0x41CUL
+
     /// HBUS Target PRPH write address register (`HBUS_TARG_PRPH_WADDR`).
     private const HbusPrphWaddr uint64 = 0x444UL
 
@@ -163,6 +169,9 @@ public shared class IwlAx211Hardware {
     /// MVM command ID for `PHY_CONTEXT_CMD`.
     private const CmdPhyContext uint8 = 0x08U
 
+    /// MVM command ID for `SCAN_CFG_CMD` under `IWL_ALWAYS_LONG_GROUP` (`1`).
+    private const CmdScanCfg uint8 = 0x0CU
+
     /// MVM command ID for `TX_CMD`.
     private const CmdTx uint8 = 0x1CU
 
@@ -172,11 +181,20 @@ public shared class IwlAx211Hardware {
     /// MVM command ID for `PHY_CONFIGURATION_CMD`.
     private const CmdPhyConfig uint8 = 0x6AU
 
+    /// MVM command ID for `POWER_TABLE_CMD`.
+    private const CmdPowerTable uint8 = 0x77U
+
     /// MVM command ID for `TX_ANT_CONFIGURATION_CMD`.
     private const CmdTxAntConfig uint8 = 0x98U
 
     /// MVM command ID for `REPLY_RX_MPDU_CMD`.
     private const CmdReplyRxMpdu uint8 = 0xC1U
+
+    /// MVM command ID for `MCC_UPDATE_CMD`.
+    private const CmdMccUpdate uint8 = 0xC8U
+
+    /// MVM wide command group for `IWL_ALWAYS_LONG_GROUP`.
+    private const GroupAlwaysLong uint8 = 0x01U
 
     /// MVM wide command group for `SYSTEM_GROUP`.
     private const GroupSystem uint8 = 0x02U
@@ -207,6 +225,9 @@ public shared class IwlAx211Hardware {
 
     /// MAC configuration group command ID for MLD `ROC_CMD`.
     private const CmdRoc uint8 = 0x0EU
+
+    /// MAC configuration group notification ID for MLD `ROC_NOTIF`.
+    private const CmdRocNotif uint8 = 0xF8U
 
     /// MVM wide command group for `DATA_PATH_GROUP`.
     private const GroupDataPath uint8 = 0x05U
@@ -309,6 +330,30 @@ public shared class IwlAx211Hardware {
 
     /// Packed `(group << 24) | (cmd << 16) | (status & 0xFFFF)` of the most recent failed or timed-out host command, or 0.
     public var LastCmdErr uint32 = 0U
+
+    /// Packed `(group << 24) | (cmd << 16) | (status & 0xFFFF)` of the first failed or timed-out host command, or 0.
+    public var FirstCmdErr uint32 = 0U
+
+    /// Packed `(group << 24) | (cmd << 16) | (payLen & 0xFFFF)` of the host command active when `CSR_INT_BIT_SW_ERR` first fired, or 0.
+    public var FwSwErrCmd uint32 = 0U
+
+    /// Firmware SYSASSERT `error_id` read from UMAC or LMAC1 SRAM error table when `CSR_INT_BIT_SW_ERR` fired, or 0.
+    public var FwAssertId uint32 = 0U
+
+    /// Firmware SYSASSERT `ilink2` PC read from UMAC or LMAC1 SRAM error table when `CSR_INT_BIT_SW_ERR` fired, or 0.
+    public var FwAssertPc uint32 = 0U
+
+    /// Firmware SYSASSERT `cmd_header` or `hcmd` read from UMAC or LMAC1 SRAM error table when `CSR_INT_BIT_SW_ERR` fired, or 0.
+    public var FwAssertCmd uint32 = 0U
+
+    /// True after `CSR_INT_BIT_SW_ERR` (bit 25) was observed, halting further command submission to preserve crash state.
+    public var FwCrashed bool = false
+
+    /// Firmware-assigned TVQM hardware queue ID for the AUX scan station, or 0.
+    public var AuxQueueId uint16 = 0U
+
+    /// Count of successful `ROC_NOTIF` start events received from firmware.
+    public var RocStartCount uint32 = 0U
 
     /// Most recent `REPLY_TX` (`0x1C`) completion status word observed from firmware, or 0.
     public var LastTxStatus uint32 = 0U
@@ -427,6 +472,21 @@ public shared class IwlAx211Hardware {
     /// True while an active Remain-On-Channel scan request has been submitted and not yet cancelled.
     private var _rocActive bool = false
 
+    /// True once firmware signaled `ROC_NOTIF` with `success != 0` and `started != 0` for the current ROC window.
+    private var _rocStarted bool = false
+
+    /// True while PHY context 0 and active Link 0 are bound for AP authentication, association, or connected traffic.
+    private var _phyLinkActive bool = false
+
+    /// Packed `(group << 24) | (cmd << 16) | (payLen & 0xFFFF)` of the most recently submitted host command.
+    private var _lastSubmittedCmdTag uint32 = 0U
+
+    /// Firmware SRAM address of LMAC1 `iwl_error_event_table` reported in `UCODE_ALIVE_NTFY`, or 0.
+    private var _lmac1ErrTableAddr uint32 = 0U
+
+    /// Firmware SRAM address of UMAC `iwl_umac_error_event_table` reported in `UCODE_ALIVE_NTFY`, or 0.
+    private var _umacErrTableAddr uint32 = 0U
+
     /// Wide command group awaited by <see cref="SubmitHostCommandSync"/> (`0xFF` when idle).
     private var _awaitCmdGroup uint8 = 0xFFU
 
@@ -479,6 +539,14 @@ public shared class IwlAx211Hardware {
         PnvmInitOk = false
         InitCompleteOk = false
         LastCmdErr = 0U
+        FirstCmdErr = 0U
+        FwSwErrCmd = 0U
+        FwAssertId = 0U
+        FwAssertPc = 0U
+        FwAssertCmd = 0U
+        FwCrashed = false
+        AuxQueueId = 0U
+        RocStartCount = 0U
         LastTxStatus = 0U
         LastAcquireStatus = 0
         LastBar0Bytes = 0UL
@@ -518,6 +586,11 @@ public shared class IwlAx211Hardware {
         _configuredIs5Ghz = false
         _auxLmacId = 0U
         _rocActive = false
+        _rocStarted = false
+        _phyLinkActive = false
+        _lastSubmittedCmdTag = 0U
+        _lmac1ErrTableAddr = 0U
+        _umacErrTableAddr = 0U
         _awaitCmdGroup = 0xFFU
         _awaitCmdId = 0xFFU
         _cmdRspReceived = false
@@ -589,15 +662,20 @@ public shared class IwlAx211Hardware {
     /// @param tscHz Calibrated platform hardware timer frequency in Hz.
     /// @returns True when at least one RX or TX MPDU was processed.
     public func PollAndSync(tscHz uint64) bool {
-        if !HardwareDetected || !FirmwareReady {
+        if !HardwareDetected || !FirmwareReady || FwCrashed {
             return false
         }
         var didWork = false
         if DrainRxQueue() {
             didWork = true
         }
-        if Ieee80211Station.TargetConfigured &&
-            (!_mvmContextsConfigured || _configuredChannel != Ieee80211Station.ActiveChannel) {
+        AckInterruptCauses()
+        CaptureSwErrorIfPresent(tscHz)
+        if FwCrashed {
+            return didWork
+        }
+        let scanHopNeeded = !Ieee80211Station.HasBssid && _configuredChannel != Ieee80211Station.ActiveChannel
+        if Ieee80211Station.TargetConfigured && (!_mvmContextsConfigured || scanHopNeeded) {
             ConfigureMvmStationContexts(Ieee80211Station.ActiveChannel, tscHz)
             didWork = true
         }
@@ -616,7 +694,7 @@ public shared class IwlAx211Hardware {
             _mvmAssocMarked = true
             didWork = true
         }
-        while Ieee80211Station.PendingTxCount() > 0 {
+        while !FwCrashed && Ieee80211Station.PendingTxCount() > 0 {
             let txLen = Ieee80211Station.PopTxMpdu(_mpduBuf, 2048)
             if txLen <= 0 {
                 break
@@ -627,6 +705,7 @@ public shared class IwlAx211Hardware {
             }
         }
         AckInterruptCauses()
+        CaptureSwErrorIfPresent(tscHz)
         return didWork
     }
 
@@ -638,22 +717,42 @@ public shared class IwlAx211Hardware {
         }
     }
 
-    /// Clears firmware peer-station association state and restores unassociated scan RX filters so the station can re-scan cleanly.
+    /// Clears firmware peer-station association state, removes AP TVQM queues and active PHY/LINK bindings, and restores unassociated scan RX filters so the station can re-scan cleanly.
     /// @param tscHz Calibrated platform hardware timer frequency in Hz.
     public func ResetApAssociation(tscHz uint64) void {
-        if !HardwareDetected || !FirmwareReady || !_mvmContextsConfigured {
+        if !HardwareDetected || !FirmwareReady || !_mvmContextsConfigured || FwCrashed {
             _mvmStaConfigured = false
             _mvmAssocMarked = false
             return
+        }
+        if _apDataQueueAllocated {
+            RemoveTvqmQueue(1U, 0U, tscHz)
+            _apDataQueueAllocated = false
+            _apDataQueueId = 0U
+        }
+        if _apMgmtQueueAllocated {
+            RemoveTvqmQueue(1U, MgmtTid, tscHz)
+            _apMgmtQueueAllocated = false
+            _apMgmtQueueId = 0U
         }
         if _mvmStaConfigured {
             ZeroCmdBuf(4)
             WriteU32LeArr(_cmdBuf, 0, 0U)
             let _ = ExecHostCmdSync(GroupMacConf, CmdStaRemove, 0U, _cmdBuf, 4, tscHz)
         }
+        if _phyLinkActive {
+            BuildLinkConfigCmd(2U, 0U, 0x00000001U, false, _configuredIs5Ghz, false)
+            let _ = ExecHostCmdSync(GroupMacConf, CmdLinkConfig, 0U, _cmdBuf, 208, tscHz)
+            BuildLinkConfigRemoveCmd()
+            let _ = ExecHostCmdSync(GroupMacConf, CmdLinkConfig, 0U, _cmdBuf, 208, tscHz)
+            BuildLinkConfigAddCmd()
+            let _ = ExecHostCmdSync(GroupMacConf, CmdLinkConfig, 0U, _cmdBuf, 208, tscHz)
+            ApplyPhyContext(_configuredChannel, 3U, tscHz)
+            _phyLinkActive = false
+        }
         _mvmStaConfigured = false
         _mvmAssocMarked = false
-        SendMacConfigCmd(2U, 0x0000001EU, false, 0U, tscHz)
+        SendMacConfigCmd(2U, 0x0000000CU, false, 0U, tscHz)
     }
 
     /// Halts DMA safely, unbinds all IOMMU IOVAs, unmaps and revokes all DMA VMOs, and releases the PCI MSI IrqEvent and PCIe DeviceCap handles.
@@ -1275,7 +1374,7 @@ public shared class IwlAx211Hardware {
         return totalLen
     }
 
-    /// Sends unified MVM post-ALIVE initialization commands synchronously, awaits `INIT_COMPLETE_NOTIF`, and configures valid TX antennas.
+    /// Sends unified MVM post-ALIVE initialization commands synchronously, awaits `INIT_COMPLETE_NOTIF`, and configures TX antennas, CAM power, LAR regulatory domain, and UMAC scan config.
     /// @param tscHz Calibrated platform hardware timer frequency in Hz.
     private func SendPostInitCommands(tscHz uint64) void {
         _initCompleteReceived = false
@@ -1314,10 +1413,36 @@ public shared class IwlAx211Hardware {
             AckInterruptCauses()
         }
         InitCompleteOk = _initCompleteReceived
+        if !InitCompleteOk {
+            return
+        }
 
         ZeroCmdBuf(16)
         WriteU32LeArr(_cmdBuf, 0, IwlAx211Firmware.ValidTxAnt)
         let _ = ExecHostCmdSync(0U, CmdTxAntConfig, 0U, _cmdBuf, 4, tscHz)
+
+        ZeroCmdBuf(4)
+        let _ = ExecHostCmdSync(0U, CmdPowerTable, 0U, _cmdBuf, 4, tscHz)
+
+        ZeroCmdBuf(28)
+        WriteU16LeArr(_cmdBuf, 0, 0x5A5AU)
+        _cmdBuf[2] = 0x10U
+        var mccW0 uint32 = 0U
+        var mccW1 uint32 = 0U
+        if SubmitHostCommandSync(0U, CmdMccUpdate, 0U, _cmdBuf, 28, tscHz, out mccW0, out mccW1) {
+            if _cmdRspLen >= 8 && mccW0 >= 2U {
+                RecordCmdError((uint32(CmdMccUpdate) << 16) | (mccW0 & 0xFFFFU))
+            }
+        }
+
+        let scanVer = IwlAx211Firmware.LookupCmdVer(0U, CmdScanCfg, 5U)
+        ZeroCmdBuf(12)
+        if scanVer < 5U {
+            _cmdBuf[2] = 0xFFU
+        }
+        WriteU32LeArr(_cmdBuf, 4, IwlAx211Firmware.ValidTxAnt)
+        WriteU32LeArr(_cmdBuf, 8, IwlAx211Firmware.ValidRxAnt)
+        let _ = ExecHostCmdSync(GroupAlwaysLong, CmdScanCfg, 0U, _cmdBuf, 12, tscHz)
     }
 
     /// Computes the firmware LMAC index for the requested band under CDB (`0` for 2.4 GHz or non-CDB, `1` for 5 GHz on CDB).
@@ -1381,7 +1506,7 @@ public shared class IwlAx211Hardware {
         }
     }
 
-    /// Configures or re-tunes firmware MLD PHY, RLC, MAC, LINK, AUX station, TVQM scan queue, and Remain-On-Channel contexts for <paramref name="channel"/>.
+    /// Configures firmware MLD MAC, inactive LINK, AUX station, TVQM scan queue, and Remain-On-Channel scanning window for <paramref name="channel"/> without activating a conflicting unassociated link.
     /// @param channel Target 802.11 channel number (for example 1, 6, 11, or 44).
     /// @param tscHz Calibrated platform hardware timer frequency in Hz.
     private func ConfigureMvmStationContexts(channel uint16, tscHz uint64) void {
@@ -1389,16 +1514,8 @@ public shared class IwlAx211Hardware {
         let lmacId = GetLmacId(is5Ghz)
 
         if !_mvmContextsConfigured {
-            ApplyPhyContext(channel, 1U, tscHz)
-            SendMacConfigCmd(1U, 0x0000001EU, false, 0U, tscHz)
-
-            BuildLinkConfigCmd(1U, 0xFFFFFFFFU, 0U, false, is5Ghz)
-            let _ = ExecHostCmdSync(GroupMacConf, CmdLinkConfig, 0U, _cmdBuf, 208, tscHz)
-
-            BuildLinkConfigCmd(2U, 0U, 0U, false, is5Ghz)
-            let _ = ExecHostCmdSync(GroupMacConf, CmdLinkConfig, 0U, _cmdBuf, 208, tscHz)
-
-            BuildLinkConfigCmd(2U, 0U, 0x0000000FU, true, is5Ghz)
+            SendMacConfigCmd(1U, 0x0000000CU, false, 0U, tscHz)
+            BuildLinkConfigAddCmd()
             let _ = ExecHostCmdSync(GroupMacConf, CmdLinkConfig, 0U, _cmdBuf, 208, tscHz)
 
             SendAuxStaCmd(lmacId, tscHz)
@@ -1409,31 +1526,33 @@ public shared class IwlAx211Hardware {
                 var wrPtr uint16 = 0U
                 if AllocateTvqmQueue(2U, MgmtTid, OffAuxBcTbl, OffAuxTfds, tscHz, out qId, out wrPtr) {
                     _auxQueueId = qId
+                    AuxQueueId = qId
                     _auxWriteIdx = wrPtr & uint16(TfhTxQueueSize - 1)
                     _auxQueueAllocated = true
                 }
             }
             _mvmContextsConfigured = true
-        } else if channel != _configuredChannel {
+        } else if lmacId != _auxLmacId {
             CancelScanRoc(tscHz)
-            BuildLinkConfigCmd(2U, 0U, 0x00000001U, false, _configuredIs5Ghz)
-            let _ = ExecHostCmdSync(GroupMacConf, CmdLinkConfig, 0U, _cmdBuf, 208, tscHz)
-
-            if is5Ghz != _configuredIs5Ghz {
-                ApplyPhyContext(_configuredChannel, 3U, tscHz)
-                ApplyPhyContext(channel, 1U, tscHz)
-                BuildLinkConfigCmd(2U, 0U, 0U, false, is5Ghz)
-                let _ = ExecHostCmdSync(GroupMacConf, CmdLinkConfig, 0U, _cmdBuf, 208, tscHz)
-                if lmacId != _auxLmacId {
-                    SendAuxStaCmd(lmacId, tscHz)
-                    _auxLmacId = lmacId
-                }
-            } else {
-                ApplyPhyContext(channel, 2U, tscHz)
+            if _auxQueueAllocated {
+                RemoveTvqmQueue(2U, MgmtTid, tscHz)
+                _auxQueueAllocated = false
+                _auxQueueId = 0U
+                AuxQueueId = 0U
             }
-
-            BuildLinkConfigCmd(2U, 0U, 0x0000000FU, true, is5Ghz)
-            let _ = ExecHostCmdSync(GroupMacConf, CmdLinkConfig, 0U, _cmdBuf, 208, tscHz)
+            ZeroCmdBuf(4)
+            WriteU32LeArr(_cmdBuf, 0, 1U)
+            let _ = ExecHostCmdSync(GroupMacConf, CmdStaRemove, 0U, _cmdBuf, 4, tscHz)
+            SendAuxStaCmd(lmacId, tscHz)
+            _auxLmacId = lmacId
+            var qId uint16 = 0U
+            var wrPtr uint16 = 0U
+            if AllocateTvqmQueue(2U, MgmtTid, OffAuxBcTbl, OffAuxTfds, tscHz, out qId, out wrPtr) {
+                _auxQueueId = qId
+                AuxQueueId = qId
+                _auxWriteIdx = wrPtr & uint16(TfhTxQueueSize - 1)
+                _auxQueueAllocated = true
+            }
         }
 
         _configuredChannel = channel
@@ -1444,26 +1563,34 @@ public shared class IwlAx211Hardware {
         }
     }
 
-    /// Sends one 16-byte MLD `AUX_STA_CMD` configuring auxiliary station 1 on <paramref name="lmacId"/>.
+    /// Sends one 16-byte MLD `AUX_STA_CMD` configuring auxiliary station 1 on <paramref name="lmacId"/> with zeroed `mac_addr` matching `iwlmvm`.
     /// @param lmacId Target LMAC index (`0` or `1`).
     /// @param tscHz Calibrated platform hardware timer frequency in Hz.
     private func SendAuxStaCmd(lmacId uint32, tscHz uint64) void {
         ZeroCmdBuf(16)
         WriteU32LeArr(_cmdBuf, 0, 1U)
         WriteU32LeArr(_cmdBuf, 4, lmacId)
-        var b int32 = 0
-        while b < 6 {
-            _cmdBuf[8 + b] = 0xFFU
-            b = b + 1
-        }
         let _ = ExecHostCmdSync(GroupMacConf, CmdAuxSta, 0U, _cmdBuf, 16, tscHz)
     }
 
-    /// Registers the latched access point BSSID via MLD `STA_CONFIG_CMD`, allocates AP management (`TID 15`) and QoS Data (`TID 0`) TVQM queues, and starts association session protection.
+    /// Activates PHY context 0 and Link 0 on the AP channel, registers the latched access point BSSID via MLD `STA_CONFIG_CMD`, allocates AP management (`TID 15`) and QoS Data (`TID 0`) TVQM queues, and starts association session protection.
     /// @param bssid6 6-byte access point BSSID.
     /// @param tscHz Calibrated platform hardware timer frequency in Hz.
     private func ConfigureMvmApStaAndQueues(bssid6[]uint8, tscHz uint64) void {
         CancelScanRoc(tscHz)
+        let targetCh = Ieee80211Station.ActiveChannel
+        let is5Ghz = Ieee80211Station.Is5GhzChannel(targetCh)
+        _configuredChannel = targetCh
+        _configuredIs5Ghz = is5Ghz
+
+        if !_phyLinkActive {
+            ApplyPhyContext(targetCh, 1U, tscHz)
+            BuildLinkConfigCmd(2U, 0U, 0U, false, is5Ghz, false)
+            let _ = ExecHostCmdSync(GroupMacConf, CmdLinkConfig, 0U, _cmdBuf, 208, tscHz)
+            BuildLinkConfigCmd(2U, 0U, 0x00000003U, true, is5Ghz, false)
+            let _ = ExecHostCmdSync(GroupMacConf, CmdLinkConfig, 0U, _cmdBuf, 208, tscHz)
+            _phyLinkActive = true
+        }
 
         SendPeerStaConfigCmd(bssid6, 0U, tscHz)
 
@@ -1494,13 +1621,15 @@ public shared class IwlAx211Hardware {
         let _ = ExecHostCmdSync(GroupMacConf, CmdSessionProt, 0U, _cmdBuf, 24, tscHz)
     }
 
-    /// Updates MLD `STA_CONFIG_CMD` and `MAC_CONFIG_CMD` with the AP-assigned association identifier so firmware maintains the BSS session.
+    /// Updates MLD `STA_CONFIG_CMD`, `MAC_CONFIG_CMD`, and EDCA QoS parameters in `LINK_CONFIG_CMD` with the AP-assigned association identifier so firmware maintains the BSS session.
     /// @param assocId 14-bit association identifier from Association Response.
     /// @param tscHz Calibrated platform hardware timer frequency in Hz.
     private func MarkMvmAssociated(assocId uint16, tscHz uint64) void {
         Ieee80211Station.CopyApBssid(_bssidTmp)
         SendPeerStaConfigCmd(_bssidTmp, assocId, tscHz)
-        SendMacConfigCmd(2U, 0x0000001EU, true, assocId, tscHz)
+        SendMacConfigCmd(2U, 0x0000000CU, true, assocId, tscHz)
+        BuildLinkConfigCmd(2U, 0U, 0x00000008U, true, _configuredIs5Ghz, true)
+        let _ = ExecHostCmdSync(GroupMacConf, CmdLinkConfig, 0U, _cmdBuf, 208, tscHz)
     }
 
     /// Cancels any active Remain-On-Channel (`ROC_ACTIVITY_HOTSPOT`) request before channel hops or AP association.
@@ -1520,9 +1649,10 @@ public shared class IwlAx211Hardware {
         WriteU32LeArr(_cmdBuf, 4, 0U)
         let _ = ExecHostCmdSync(GroupMacConf, CmdRoc, 0U, _cmdBuf, rocLen, tscHz)
         _rocActive = false
+        _rocStarted = false
     }
 
-    /// Sends one MLD `ROC_CMD` (`ROC_ACTIVITY_HOTSPOT = 0`) keeping the radio tuned to <paramref name="channel"/> for active Probe Request scanning.
+    /// Sends one MLD `ROC_CMD` (`ROC_ACTIVITY_HOTSPOT = 0`) keeping the radio tuned to <paramref name="channel"/> for active Probe Request scanning and awaits `ROC_NOTIF` start up to 30 ms.
     /// @param channel Target 802.11 channel number.
     /// @param tscHz Calibrated platform hardware timer frequency in Hz.
     private func RequestScanRoc(channel uint16, tscHz uint64) void {
@@ -1548,10 +1678,23 @@ public shared class IwlAx211Hardware {
         _cmdBuf[18] = 0U
         _cmdBuf[19] = 0U
         WriteMacArr(_cmdBuf, 20, Mac48)
-        WriteU32LeArr(_cmdBuf, 28, 50U)
-        WriteU32LeArr(_cmdBuf, 32, 200U)
+        WriteU32LeArr(_cmdBuf, 28, 195U)
+        WriteU32LeArr(_cmdBuf, 32, 220U)
+        _rocStarted = false
         if ExecHostCmdSync(GroupMacConf, CmdRoc, 0U, _cmdBuf, rocLen, tscHz) {
             _rocActive = true
+            let waitTicks = (tscHz * 30UL) / 1000UL
+            let start = SipAbi.ReadTsc()
+            while !_rocStarted && !FwCrashed && (SipAbi.ReadTsc() - start) < waitTicks {
+                let _ = DrainRxQueue()
+                if _rocStarted {
+                    break
+                }
+                var wIdx uint64 = 0UL
+                let _ = SipAbi.WaitSetWait(0UL, IrqHandle, 1UL, SipAbi.WaitAny, (tscHz * 3UL) / 1000UL, out wIdx)
+                AckInterruptCauses()
+                CaptureSwErrorIfPresent(tscHz)
+            }
         }
     }
 
@@ -1574,8 +1717,6 @@ public shared class IwlAx211Hardware {
         WriteU32LeArr(_cmdBuf, 8, 5U)
         WriteMacArr(_cmdBuf, 12, Mac48)
         WriteU32LeArr(_cmdBuf, 20, filterFlags)
-        _cmdBuf[24] = 1U
-        WriteU32LeArr(_cmdBuf, 32, 1U)
         _cmdBuf[36] = if isAssoc {
             1U
         } else {
@@ -1585,13 +1726,39 @@ public shared class IwlAx211Hardware {
         let _ = ExecHostCmdSync(GroupMacConf, CmdMacConfig, 0U, _cmdBuf, cmdLen, tscHz)
     }
 
-    /// Populates `_cmdBuf` with one 208-byte MLD `LINK_CONFIG_CMD` descriptor.
-    /// @param action Context action (`1`=ADD, `2`=MODIFY).
-    /// @param phyId Target PHY context ID (`0xFFFFFFFF` during ADD, `0` when bound).
-    /// @param modifyMask `LINK_CONTEXT_MODIFY_*` bitmask (`0` for inactive PHY binding, `0x0F` to activate).
-    /// @param active True to activate the link on PHY context 0.
+    /// Populates `_cmdBuf` with one clean 208-byte MLD `LINK_CONFIG_CMD` ADD descriptor matching `iwl_mvm_add_link`.
+    private func BuildLinkConfigAddCmd() void {
+        ZeroCmdBuf(208)
+        WriteU32LeArr(_cmdBuf, 0, 1U)
+        WriteU32LeArr(_cmdBuf, 4, 0U)
+        WriteU32LeArr(_cmdBuf, 8, 0U)
+        WriteU32LeArr(_cmdBuf, 12, 0xFFFFFFFFU)
+        WriteMacArr(_cmdBuf, 16, Mac48)
+    }
+
+    /// Populates `_cmdBuf` with one clean 208-byte MLD `LINK_CONFIG_CMD` REMOVE descriptor matching `iwl_mvm_remove_link`.
+    private func BuildLinkConfigRemoveCmd() void {
+        ZeroCmdBuf(208)
+        WriteU32LeArr(_cmdBuf, 0, 3U)
+        WriteU32LeArr(_cmdBuf, 4, 0U)
+        WriteU32LeArr(_cmdBuf, 12, 0xFFFFFFFFU)
+    }
+
+    /// Populates `_cmdBuf` with one 208-byte MLD `LINK_CONFIG_CMD` MODIFY descriptor using Gen2 EDCA FIFO masks (`1..4`).
+    /// @param action Context action (`2`=MODIFY).
+    /// @param phyId Target PHY context ID (`0` when bound).
+    /// @param modifyMask `LINK_CONTEXT_MODIFY_*` bitmask.
+    /// @param active True to mark the link active on PHY context 0.
     /// @param is5Ghz True for 5 GHz OFDM-only basic rates, false for 2.4 GHz CCK+OFDM.
-    private func BuildLinkConfigCmd(action uint32, phyId uint32, modifyMask uint32, active bool, is5Ghz bool) void {
+    /// @param includeQos True to populate EDCA QoS parameters and beacon timing after association.
+    private func BuildLinkConfigCmd(
+        action uint32,
+        phyId uint32,
+        modifyMask uint32,
+        active bool,
+        is5Ghz bool,
+        includeQos bool
+    ) void {
         ZeroCmdBuf(208)
         WriteU32LeArr(_cmdBuf, 0, action)
         WriteU32LeArr(_cmdBuf, 4, 0U)
@@ -1619,19 +1786,21 @@ public shared class IwlAx211Hardware {
         )
         WriteU32LeArr(_cmdBuf, 40, 0x000000FFU)
         WriteU32LeArr(_cmdBuf, 48, 1U)
-        WriteU32LeArr(_cmdBuf, 56, 1U)
-        var ac int32 = 0
-        while ac < 4 {
-            let off = 60 + (ac * 8)
-            WriteU16LeArr(_cmdBuf, off + 0, 15U)
-            WriteU16LeArr(_cmdBuf, off + 2, 1023U)
-            _cmdBuf[off + 4] = 2U
-            _cmdBuf[off + 5] = uint8(1 << ac)
-            WriteU16LeArr(_cmdBuf, off + 6, 0U)
-            ac = ac + 1
+        if includeQos {
+            WriteU32LeArr(_cmdBuf, 56, 1U)
+            var ac int32 = 0
+            while ac < 4 {
+                let off = 60 + (ac * 8)
+                WriteU16LeArr(_cmdBuf, off + 0, 15U)
+                WriteU16LeArr(_cmdBuf, off + 2, 1023U)
+                _cmdBuf[off + 4] = 2U
+                _cmdBuf[off + 5] = uint8(1 << (ac + 1))
+                WriteU16LeArr(_cmdBuf, off + 6, 0U)
+                ac = ac + 1
+            }
+            WriteU32LeArr(_cmdBuf, 136, 100U)
+            WriteU32LeArr(_cmdBuf, 140, 100U)
         }
-        WriteU32LeArr(_cmdBuf, 136, 100U)
-        WriteU32LeArr(_cmdBuf, 140, 100U)
     }
 
     /// Sends one version-matched MLD `STA_CONFIG_CMD` (96 bytes v1, 104 bytes v2, or 112 bytes v3+) configuring peer AP station 0 on link 0.
@@ -1731,12 +1900,28 @@ public shared class IwlAx211Hardware {
         let qNum = uint16(rsp0 & 0xFFFFU)
         let rspFlags = uint16((rsp0 >> 16) & 0xFFFFU)
         if rspFlags != 0U || qNum == 0U || qNum >= 512U {
-            LastCmdErr = (uint32(GroupDataPath) << 24) | (uint32(CmdScdQueueConfig) << 16) | uint32(rspFlags)
+            RecordCmdError((uint32(GroupDataPath) << 24) | (uint32(CmdScdQueueConfig) << 16) | uint32(rspFlags))
             return false
         }
         outQueueId = qNum
         outWritePtr = uint16(rsp1 & 0xFFFFU)
         return true
+    }
+
+    /// Removes a previously allocated TVQM hardware TX queue via `SCD_QUEUE_CONFIG_CMD` (`IWL_SCD_QUEUE_REMOVE = 1`).
+    /// @param staMask Bitmask of owning station IDs (`1 << sta_id`).
+    /// @param tid Traffic identifier (`15` for management/non-QoS, `0` for QoS Data).
+    /// @param tscHz Calibrated platform hardware timer frequency in Hz.
+    private func RemoveTvqmQueue(staMask uint32, tid uint8, tscHz uint64) void {
+        let qCfgVer = IwlAx211Firmware.LookupCmdVer(GroupDataPath, CmdScdQueueConfig, 3U)
+        if qCfgVer < 3U {
+            return
+        }
+        ZeroCmdBuf(36)
+        WriteU32LeArr(_cmdBuf, 0, 1U)
+        WriteU32LeArr(_cmdBuf, 4, staMask)
+        WriteU32LeArr(_cmdBuf, 8, uint32(tid))
+        let _ = ExecHostCmdSync(GroupDataPath, CmdScdQueueConfig, 0U, _cmdBuf, 36, tscHz)
     }
 
     /// Writes one packed 10-byte Gen2/Gen3 `iwl_tfh_tb` entry at slot <paramref name="tbIdx"/> using 2-byte aligned writes.
@@ -1824,6 +2009,10 @@ public shared class IwlAx211Hardware {
     ) bool {
         outWord0 = 0U
         outWord1 = 0U
+        if FwCrashed {
+            return false
+        }
+        _lastSubmittedCmdTag = (uint32(group) << 24) | (uint32(cmdId) << 16) | uint32(payLen & 0xFFFF)
         _awaitCmdGroup = group
         _awaitCmdId = cmdId
         _cmdRspReceived = false
@@ -1837,7 +2026,7 @@ public shared class IwlAx211Hardware {
         }
         let timeout = (tscHz * 400UL) / 1000UL
         let start = SipAbi.ReadTsc()
-        while !_cmdRspReceived && (SipAbi.ReadTsc() - start) < timeout {
+        while !_cmdRspReceived && !FwCrashed && (SipAbi.ReadTsc() - start) < timeout {
             let _ = DrainRxQueue()
             if _cmdRspReceived {
                 break
@@ -1845,11 +2034,12 @@ public shared class IwlAx211Hardware {
             var wIdx uint64 = 0UL
             let _ = SipAbi.WaitSetWait(0UL, IrqHandle, 1UL, SipAbi.WaitAny, (tscHz * 5UL) / 1000UL, out wIdx)
             AckInterruptCauses()
+            CaptureSwErrorIfPresent(tscHz)
         }
         _awaitCmdGroup = 0xFFU
         _awaitCmdId = 0xFFU
         if !_cmdRspReceived {
-            LastCmdErr = (uint32(group) << 24) | (uint32(cmdId) << 16) | 0xFFFFU
+            RecordCmdError((uint32(group) << 24) | (uint32(cmdId) << 16) | 0xFFFFU)
             return false
         }
         outWord0 = _cmdRspWord0
@@ -1857,7 +2047,7 @@ public shared class IwlAx211Hardware {
         return true
     }
 
-    /// Executes one host command synchronously and records any timeout or non-zero status code in <see cref="LastCmdErr"/>.
+    /// Executes one host command synchronously and records any timeout or non-zero status code in <see cref="LastCmdErr"/> and <see cref="FirstCmdErr"/>.
     /// @param group Wide command group ID.
     /// @param cmdId Command opcode within <paramref name="group"/>.
     /// @param cmdVer Explicit `hdr_wide.version` byte (`0` default).
@@ -1879,10 +2069,58 @@ public shared class IwlAx211Hardware {
             return false
         }
         if _cmdRspLen >= 8 && w0 != 0U {
-            LastCmdErr = (uint32(group) << 24) | (uint32(cmdId) << 16) | (w0 & 0xFFFFU)
+            RecordCmdError((uint32(group) << 24) | (uint32(cmdId) << 16) | (w0 & 0xFFFFU))
             return false
         }
         return true
+    }
+
+    /// Records a host command error code in <see cref="LastCmdErr"/> and latches <see cref="FirstCmdErr"/> on the first failure.
+    /// @param errCode Packed `(group << 24) | (cmd << 16) | (status & 0xFFFF)` error code.
+    private func RecordCmdError(errCode uint32) void {
+        LastCmdErr = errCode
+        if FirstCmdErr == 0U {
+            FirstCmdErr = errCode
+        }
+    }
+
+    /// Detects the first occurrence of `CSR_INT_BIT_SW_ERR` (bit 25), latches the active command tag, and reads the firmware SYSASSERT `error_id`, `ilink2`, and `cmd_header` from NIC SRAM.
+    /// @param tscHz Calibrated platform hardware timer frequency in Hz.
+    private func CaptureSwErrorIfPresent(tscHz uint64) void {
+        if FwCrashed || (LastCsrInt & 0x02000000U) == 0U {
+            return
+        }
+        FwCrashed = true
+        FwSwErrCmd = _lastSubmittedCmdTag
+        if !GrabNicAccess(tscHz) {
+            return
+        }
+        if _umacErrTableAddr != 0U {
+            let uValid = ReadNicSramU32NoGrab(_umacErrTableAddr)
+            if uValid != 0U {
+                FwAssertId = ReadNicSramU32NoGrab(_umacErrTableAddr + 4U)
+                FwAssertPc = ReadNicSramU32NoGrab(_umacErrTableAddr + 20U)
+                FwAssertCmd = ReadNicSramU32NoGrab(_umacErrTableAddr + 52U)
+            }
+        }
+        if FwAssertId == 0U && _lmac1ErrTableAddr != 0U {
+            let lValid = ReadNicSramU32NoGrab(_lmac1ErrTableAddr)
+            if lValid != 0U {
+                FwAssertId = ReadNicSramU32NoGrab(_lmac1ErrTableAddr + 4U)
+                FwAssertPc = ReadNicSramU32NoGrab(_lmac1ErrTableAddr + 24U)
+                FwAssertCmd = ReadNicSramU32NoGrab(_lmac1ErrTableAddr + 92U)
+            }
+        }
+        ReleaseNicAccess()
+    }
+
+    /// Reads one 32-bit word from firmware internal SRAM via `HBUS_TARG_MEM_RADDR` and `HBUS_TARG_MEM_RDAT` while NIC access is already held.
+    /// @param sramAddr Target 32-bit firmware SRAM address.
+    /// @returns 32-bit word read from NIC SRAM.
+    private func ReadNicSramU32NoGrab(sramAddr uint32) uint32 {
+        SipAbi.WriteU32(_mmioBase + HbusTargMemRaddr, sramAddr)
+        SipAbi.MemoryFence()
+        return SipAbi.ReadU32(_mmioBase + HbusTargMemRdat)
     }
 
     /// Submits one 802.11 management, EAPOL, or CCMP-encrypted QoS Data MPDU wrapped in `iwl_tx_cmd` (`0x1C`) onto the matching TVQM queue using the Gen2/Gen3 3-TB TFD split and `offload_assist`.
@@ -2077,6 +2315,12 @@ public shared class IwlAx211Hardware {
                     let aliveStatus = SipAbi.ReadU16(bufVirt + 8UL)
                     if aliveStatus == 0xCAFEU {
                         _aliveReceived = true
+                        if pktLen >= 32 {
+                            _lmac1ErrTableAddr = SipAbi.ReadU32(bufVirt + 28UL)
+                        }
+                        if pktLen >= 120 {
+                            _umacErrTableAddr = SipAbi.ReadU32(bufVirt + 116UL) & 0x7FFFFFFFU
+                        }
                         if pktLen >= 132 {
                             _aliveSku0 = SipAbi.ReadU32(bufVirt + 124UL)
                             _aliveSku1 = SipAbi.ReadU32(bufVirt + 128UL)
@@ -2087,6 +2331,15 @@ public shared class IwlAx211Hardware {
                     _pnvmCompleteReceived = true
                 } else if groupId == 0U && cmdId == CmdInitCompleteNtfy {
                     _initCompleteReceived = true
+                } else if groupId == GroupMacConf && cmdId == CmdRocNotif && pktLen >= 16 {
+                    let rocSucc = SipAbi.ReadU32(bufVirt + 8UL)
+                    let rocStart = SipAbi.ReadU32(bufVirt + 12UL)
+                    if rocSucc != 0U && rocStart != 0U {
+                        _rocStarted = true
+                        RocStartCount = RocStartCount + 1U
+                    } else if rocStart == 0U {
+                        _rocStarted = false
+                    }
                 } else if groupId == 0U && cmdId == CmdTx && pktLen >= 38 {
                     LastTxStatus = uint32(SipAbi.ReadU16(bufVirt + 36UL))
                 } else if groupId == 0U && cmdId == CmdReplyRxMpdu {
