@@ -11,6 +11,8 @@
 .globl AsmWriteTtbr0
 .globl AsmTlbiPage
 .globl AsmTlbiAllIs
+.globl AsmTlbiAsidLocal
+.globl AsmTlbiAsidIs
 .globl AsmSyncInstructionCachePage
 .globl AsmCleanInvalidateCacheLine
 .globl AsmDropToEl1AndActivatePaging
@@ -459,16 +461,13 @@ AsmWriteTtbr0:
     dsb ish
     msr ttbr0_el1, x0
     isb
-    tlbi vmalle1
-    dsb ish
-    isb
     ret
 
 AsmTlbiPage:
     lsr x0, x0, #12
     and x0, x0, #0x00000FFFFFFFFFFF
     dsb ishst
-    tlbi vale1is, x0
+    tlbi vaale1is, x0
     dsb ish
     isb
     ret
@@ -476,6 +475,20 @@ AsmTlbiPage:
 AsmTlbiAllIs:
     dsb ishst
     tlbi vmalle1is
+    dsb ish
+    isb
+    ret
+
+AsmTlbiAsidLocal:
+    dsb ishst
+    tlbi aside1, x0
+    dsb ish
+    isb
+    ret
+
+AsmTlbiAsidIs:
+    dsb ishst
+    tlbi aside1is, x0
     dsb ish
     isb
     ret
@@ -804,9 +817,6 @@ AsmDispatchThread:
     dsb ish
     msr ttbr0_el1, x1
     isb
-    tlbi vmalle1
-    dsb ish
-    isb
 
     ldr x10, [x9, #0x08]
     mov sp, x10
@@ -841,9 +851,6 @@ AsmReturnToCpuScheduler:
     msr daifset, #0xF
     dsb ish
     msr ttbr0_el1, x1
-    isb
-    tlbi vmalle1
-    dsb ish
     isb
 
     mrs x9, tpidr_el1

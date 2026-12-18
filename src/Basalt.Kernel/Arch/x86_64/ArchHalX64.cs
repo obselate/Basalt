@@ -172,6 +172,169 @@ namespace Basalt.Kernel.Arch
             return SmpBoot.InitializeSmp(memMapBuffer, memMapSize, descriptorSize);
         }
 
+        /// <summary>Initializes per-core PCID tag caches and builds the minimal higher-half KPTI template when required by CPUID RDCL_NO or boot options.</summary>
+        /// <param name="forceKpti">True when boot configuration forces KPTI active on Meltdown-immune x86_64 processors.</param>
+        internal static void InitializeContextIsolationAfterSmp(bool forceKpti)
+        {
+            uint online = OnlineCpuCount;
+            ContextTagCache.Reset(online);
+
+            bool enableKpti = CpuIdFloor.NeedsKpti || forceKpti;
+            if (enableKpti)
+            {
+                if (!PageTables.InitializeKptiTemplate())
+                {
+                    KernelPlatform.Panic("KPTI template PML4 allocation failed");
+                    return;
+                }
+                ulong kptiTextStart = CpuNative.GetKptiTextStart();
+                ulong kptiTextEnd = CpuNative.GetKptiTextEnd();
+                ulong rxFlags = PageTables.PtePresent;
+                ulong roNxFlags = PageTables.PtePresent | PageTables.PteNx;
+                ulong rwNxFlags = PageTables.PtePresent | PageTables.PteWrite | PageTables.PteNx;
+
+                bool ok = kptiTextEnd > kptiTextStart &&
+                          PageTables.MapKptiHigherHalfRange4K(kptiTextStart, kptiTextEnd - kptiTextStart, rxFlags) &&
+                          PageTables.MapKptiPage4K(PageTables.HigherHalfBase + DescriptorTables.IdtPhys, DescriptorTables.IdtPhys, roNxFlags) &&
+                          PageTables.MapKptiPage4K(PageTables.HigherHalfBase + CpuLocal.BspMetaPhys, CpuLocal.BspMetaPhys, rwNxFlags);
+
+                if (ok && CpuLocal.ApCpusPhys != 0UL)
+                {
+                    ok = PageTables.MapKptiHigherHalfRange4K(PageTables.HigherHalfBase + CpuLocal.ApCpusPhys, CpuLocal.ApCpusBytes, rwNxFlags) &&
+                         PageTables.MapKptiHigherHalfRange4K(PageTables.HigherHalfBase + CpuLocal.ApGdtsPhys, CpuLocal.ApGdtsBytes, rwNxFlags) &&
+                         PageTables.MapKptiHigherHalfRange4K(PageTables.HigherHalfBase + CpuLocal.ApTssesPhys, CpuLocal.ApTssesBytes, rwNxFlags);
+                }
+
+                for (uint c = 0u; ok && c < online; c++)
+                {
+                    CpuLocalData* slot = CpuLocal.GetCpuSlot(c);
+                    if (slot == null)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    ulong rsp0Page = (slot->KernelRsp0 - 1UL) & ~(PageTables.Page4K - 1UL);
+                    ulong ist1Page = slot->Ist1Top & ~(PageTables.Page4K - 1UL);
+                    ulong ist2Page = slot->Ist2Top & ~(PageTables.Page4K - 1UL);
+                    ok = PageTables.MapKptiPage4K(rsp0Page, rsp0Page - PageTables.HigherHalfBase, rwNxFlags) &&
+                         PageTables.MapKptiPage4K(ist1Page, ist1Page - PageTables.HigherHalfBase, rwNxFlags) &&
+                         PageTables.MapKptiPage4K(ist2Page, ist2Page - PageTables.HigherHalfBase, rwNxFlags);
+                }
+
+                if (!ok || PageTables.AuditKptiTemplate() != 0UL)
+                {
+                    KernelPlatform.Panic("KPTI minimal template construction or isolation audit failed");
+                    return;
+                }
+            }
+
+            Telemetry.Begin("smp", "context_isolation", "pass");
+            Telemetry.FieldDec("pcid", CpuIdFloor.HasPcid ? 1UL : 0UL);
+            Telemetry.FieldDec("invpcid", CpuIdFloor.HasInvpcid ? 1UL : 0UL);
+            Telemetry.FieldDec("rdcl_no", CpuIdFloor.HasRdclNo ? 1UL : 0UL);
+            Telemetry.FieldDec("kpti", PageTables.KptiEnabled ? 1UL : 0UL);
+            Telemetry.FieldDec("tag_slots", (ulong)ContextTagCache.SlotsPerCore);
+            Telemetry.End();
+        }
+
+        /// <summary>Prepares epoch-checked PCID and optional KPTI CR3 state on <paramref name="cpu"/> prior to Ring-3 thread dispatch.</summary>
+        /// <param name="cpu">Executing processor's <see cref="CpuLocalData"/> slot.</param>
+        /// <param name="taskId">One-based target task identifier.</param>
+        /// <param name="taskGen">Target task object generation.</param>
+        /// <param name="taskPml4Phys">Physical address of the task's kernel-side PML4 root.</param>
+        /// <param name="mutationEpoch">Task <c>Pml4MutationEpoch</c> captured under TaskLock.</param>
+        /// <returns>Encoded CR3 value passed to <see cref="CpuNative.DispatchThread"/>.</returns>
+        internal static ulong PrepareTaskDispatchCr3(
+            CpuLocalData* cpu,
+            uint taskId,
+            uint taskGen,
+            ulong taskPml4Phys,
+            ulong mutationEpoch)
+        {
+            bool hit = ContextTagCache.PrepareDispatch(cpu->CpuId, taskId, taskGen, taskPml4Phys, mutationEpoch, out ushort tag);
+            if (!CpuIdFloor.HasPcid)
+            {
+                cpu->ActivePcid = 0;
+                cpu->ActiveUserPcid = 0;
+                if (PageTables.KptiEnabled)
+                {
+                    ulong userRoot = PageTables.GetTaskUserPml4Physical(taskPml4Phys);
+                    cpu->KptiKernelCr3 = taskPml4Phys;
+                    cpu->KptiUserCr3 = userRoot;
+                    return userRoot;
+                }
+                cpu->KptiKernelCr3 = 0UL;
+                cpu->KptiUserCr3 = 0UL;
+                return taskPml4Phys;
+            }
+
+            ushort kPcid = tag;
+            ulong noFlush = hit ? ContextTagCache.X64Cr3NoFlushBit : 0UL;
+            if (PageTables.KptiEnabled)
+            {
+                ushort uPcid = ContextTagCache.ComputeKptiUserPcid(kPcid);
+                ulong userRoot = PageTables.GetTaskUserPml4Physical(taskPml4Phys);
+                if (!hit)
+                {
+                    if (CpuIdFloor.HasInvpcid)
+                    {
+                        CpuNative.Invpcid(1UL, kPcid, 0UL);
+                    }
+                    else
+                    {
+                        CpuNative.WriteCr3(taskPml4Phys | kPcid);
+                    }
+                }
+                cpu->ActivePcid = kPcid;
+                cpu->ActiveUserPcid = uPcid;
+                cpu->KptiKernelCr3 = taskPml4Phys | kPcid | ContextTagCache.X64Cr3NoFlushBit;
+                cpu->KptiUserCr3 = userRoot | uPcid | ContextTagCache.X64Cr3NoFlushBit;
+                return userRoot | uPcid | noFlush;
+            }
+
+            cpu->ActivePcid = kPcid;
+            cpu->ActiveUserPcid = 0;
+            cpu->KptiKernelCr3 = 0UL;
+            cpu->KptiUserCr3 = 0UL;
+            return taskPml4Phys | kPcid | noFlush;
+        }
+
+        /// <summary>Clears active PCID and KPTI CR3 tracking fields on <paramref name="cpu"/> upon returning to kernel scheduler context.</summary>
+        /// <param name="cpu">Executing processor's <see cref="CpuLocalData"/> slot.</param>
+        internal static void ClearTaskDispatchCr3(CpuLocalData* cpu)
+        {
+            cpu->KptiKernelCr3 = 0UL;
+            cpu->KptiUserCr3 = 0UL;
+            cpu->ActivePcid = 0;
+            cpu->ActiveUserPcid = 0;
+        }
+
+        /// <summary>Returns the root kernel CR3 value used when unwinding back into the Ring-0 scheduler loop.</summary>
+        /// <returns>Kernel PML4 physical address tagged with PCID 0 and CR3_NOFLUSH when PCID is enabled.</returns>
+        internal static ulong GetKernelSchedulerCr3()
+        {
+            return CpuIdFloor.HasPcid
+                ? (PageTables.Pml4Physical | ContextTagCache.X64Cr3NoFlushBit)
+                : PageTables.Pml4Physical;
+        }
+
+        /// <summary>Flushes all non-global TLB contexts on the executing x86_64 processor.</summary>
+        internal static void FlushTlbLocalAll()
+        {
+            if (CpuIdFloor.HasInvpcid)
+            {
+                CpuNative.Invpcid(2UL, 0UL, 0UL);
+            }
+            else
+            {
+                CpuNative.WriteCr3(CpuNative.ReadCr3());
+            }
+            if (CpuLocal.IsInitialized)
+            {
+                ContextTagCache.InvalidateAllForCpu(CpuLocal.Current()->CpuId);
+            }
+        }
+
         /// <summary>Discovers PCIe endpoints and initializes VT-d or AMD-Vi hardware IOMMUs.</summary>
         internal static void InitializeIommuAfterSmp() => IommuHardware.InitializeAfterSmp();
 

@@ -121,6 +121,30 @@ namespace Basalt.Verify
 
             Console.WriteLine($"[VERIFY] QEMU mode={runMode} ok ({events.Count} @EVENT records verified, exit=33)");
 
+            if (runMode == "smp-preempt")
+            {
+                string kptiCfg = $"root=KERNCHK profile=smp-preempt kpti=on seed={seedHex}";
+                ProcessRunner.RunChecked("dotnet", [
+                    imageBuilderDll,
+                    "--repack-cfg-only",
+                    "--boot-cfg", kptiCfg
+                ], repoRoot);
+                if (!string.Equals(ProcessRunner.ComputeSha256(bootEfi), expectedSha256, StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException("Repack modified BOOTX64.EFI unexpectedly during KPTI gate");
+                }
+                string kptiSerial = LaunchQemuAndReadSerial(repoRoot, "smp-preempt-kpti", attachNvme: false, enableVtd: false, timeoutMs: 25000);
+                List<TelemetryEvent> kptiEvents = TelemetryParser.Parse(kptiSerial);
+                AssertCommonEarlyBootEvents(kptiEvents, "smp-preempt-kpti");
+                AssertModeSpecificEvents(kptiEvents, "smp-preempt", expectedSeed);
+                TelemetryEvent kptiCtx = TelemetryParser.RequirePass(kptiEvents, "smp", "context_isolation");
+                if (kptiCtx.GetUInt64("kpti") != 1UL)
+                {
+                    throw new InvalidOperationException("smp-preempt-kpti expected context_isolation kpti=1");
+                }
+                Console.WriteLine($"[VERIFY] QEMU mode=smp-preempt-kpti ok ({kptiEvents.Count} @EVENT records verified, kpti=1, exit=33)");
+            }
+
             if (runMode == "boot")
             {
                 RunShippableBaseBootChecks(repoRoot);
@@ -620,6 +644,11 @@ namespace Basalt.Verify
                     throw new InvalidOperationException("smp-preempt boot/config telemetry mismatch");
                 }
                 AssertSmpBringUpEvents(events, runMode);
+                TelemetryEvent ctxIso = TelemetryParser.RequirePass(events, "smp", "context_isolation");
+                if (ctxIso.GetUInt64("tag_slots") != 128UL)
+                {
+                    throw new InvalidOperationException("smp-preempt context_isolation tag_slots mismatch");
+                }
                 TelemetryEvent tickless = TelemetryParser.RequirePass(events, "smp_preempt", "tickless_policy");
                 if (tickless.GetUInt64("idle_irqs") != 0 ||
                     tickless.GetUInt64("sole_thread_irqs") != 0 ||
@@ -643,6 +672,13 @@ namespace Basalt.Verify
                     tlb.GetUInt64("leaked") != 0)
                 {
                     throw new InvalidOperationException("smp-preempt ipi_tlb_shootdown telemetry mismatch");
+                }
+                TelemetryEvent sleepRev = TelemetryParser.RequirePass(events, "smp_preempt", "sleep_revoke_pf");
+                if (sleepRev.GetUInt64("vec") != 14 ||
+                    sleepRev.GetUInt64("cr2") != 0x0000_0080_0060_0000UL ||
+                    sleepRev.GetUInt64("leaked") != 0)
+                {
+                    throw new InvalidOperationException("smp-preempt sleep_revoke_pf telemetry mismatch");
                 }
                 AssertBaselineMatchedAudit(events, "smp_preempt");
                 TelemetryParser.RequirePass(events, "smp_preempt", "complete");
@@ -1006,9 +1042,9 @@ namespace Basalt.Verify
                 throw new InvalidOperationException($"Mode {runMode}: expected hardware-calibrated non-zero TSC Hz and cal_src != 0");
             }
             TelemetryEvent smp = TelemetryParser.RequirePass(events, "smp", "smp_online");
-            if (smp.GetUInt64("online") != 4 || smp.GetUInt64("discovered") != 4 || smp.GetUInt64("madt_total") != 4 || smp.GetUInt64("truncated") != 0 || smp.GetUInt64("cpu_frames") != 80)
+            if (smp.GetUInt64("online") != 4 || smp.GetUInt64("discovered") != 4 || smp.GetUInt64("madt_total") != 4 || smp.GetUInt64("truncated") != 0 || smp.GetUInt64("cpu_frames") != 82)
             {
-                throw new InvalidOperationException($"Mode {runMode}: expected 4/4 online SMP CPUs and 80 cpu_frames");
+                throw new InvalidOperationException($"Mode {runMode}: expected 4/4 online SMP CPUs and 82 cpu_frames, got online={smp.GetUInt64("online")} cpu_frames={smp.GetUInt64("cpu_frames")}");
             }
         }
 

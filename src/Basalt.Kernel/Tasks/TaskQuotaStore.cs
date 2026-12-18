@@ -675,7 +675,7 @@ namespace Basalt.Kernel.Tasks
                     continue;
                 }
                 scratch[qg - 1u].ExpectedRefs++;
-                ulong taskFrames = (task->Pml4Physical != 0UL ? 1UL : 0UL) +
+                ulong taskFrames = (task->Pml4Physical != 0UL ? Basalt.Kernel.Arch.PageTables.TaskRootFrameCount : 0UL) +
                                    task->UserTableFrameCount +
                                    (task->TrampolinePhys != 0UL ? 1UL : 0UL) +
                                    task->Handles.OwnedPageCount;

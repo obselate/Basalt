@@ -1868,7 +1868,9 @@ namespace Basalt.Kernel.Memory
                     32u)
                 : 0u;
 
-            int cpuWords = CpuMask.ActiveWordCount(KernelPlatform.GetOnlineCpuCount());
+            uint onlineCpus = KernelPlatform.GetOnlineCpuCount();
+            ContextTagCache.InvalidateTaskAcrossMask(&targetTask->EverLoadedCpuMask, targetTask->TaskId, onlineCpus);
+            int cpuWords = CpuMask.ActiveWordCount(onlineCpus);
             CpuMask shootdownMask;
             CpuMask.Clear(&shootdownMask, cpuWords);
             CpuMask.OrFencedInto(&shootdownMask, &targetTask->ActiveCpuMask, cpuWords);
@@ -2218,7 +2220,9 @@ namespace Basalt.Kernel.Memory
                 }
             }
 
-            int cpuWords = CpuMask.ActiveWordCount(KernelPlatform.GetOnlineCpuCount());
+            uint onlineCpus = KernelPlatform.GetOnlineCpuCount();
+            ContextTagCache.InvalidateTaskAcrossMask(&targetTask->EverLoadedCpuMask, targetTask->TaskId, onlineCpus);
+            int cpuWords = CpuMask.ActiveWordCount(onlineCpus);
             CpuMask shootdownMask;
             CpuMask.Clear(&shootdownMask, cpuWords);
             CpuMask.OrFencedInto(&shootdownMask, &targetTask->ActiveCpuMask, cpuWords);
@@ -2662,6 +2666,7 @@ namespace Basalt.Kernel.Memory
                         flushLocalTlb: false,
                         mutationEpoch: &targetTask->Pml4MutationEpoch);
                 }
+                ContextTagCache.InvalidateTaskAcrossMask(&targetTask->EverLoadedCpuMask, targetTask->TaskId, KernelPlatform.GetOnlineCpuCount());
                 CpuMask.OrFencedInto(shootdownMask, &targetTask->ActiveCpuMask, cpuWords);
                 if (targetTask->VmoRefCount > 0)
                 {
@@ -2874,6 +2879,7 @@ namespace Basalt.Kernel.Memory
                         flushLocalTlb: false,
                         mutationEpoch: &targetTask->Pml4MutationEpoch);
                 }
+                ContextTagCache.InvalidateTaskAcrossMask(&targetTask->EverLoadedCpuMask, targetTask->TaskId, KernelPlatform.GetOnlineCpuCount());
                 CpuMask.OrFencedInto(shootdownMask, &targetTask->ActiveCpuMask, cpuWords);
                 if (targetTask->VmoRefCount > 0)
                 {

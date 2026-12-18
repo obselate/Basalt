@@ -247,6 +247,19 @@ namespace Basalt.Kernel.Audit
                         freeWords,
                         usedWords,
                         ref report.HandleIntegrityViolations);
+                    if (PageTables.KptiPml4Physical != 0UL)
+                    {
+                        report.RwxViolations += PageTables.AuditWxRecursive(PageTables.KptiPml4Physical, 4, out _);
+                        report.SupervisorBoundaryViolations += PageTables.AuditKptiTemplate();
+                        walkedKernelTables += WalkTableUniqueFrames(
+                            PageTables.KptiPml4Physical,
+                            4,
+                            userHalfOnly: false,
+                            seenWords,
+                            freeWords,
+                            usedWords,
+                            ref report.HandleIntegrityViolations);
+                    }
                     if (walkedKernelTables != report.KernelTableFrames)
                     {
                         report.HandleIntegrityViolations++;
@@ -287,6 +300,17 @@ namespace Basalt.Kernel.Audit
                             usedWords,
                             ref report.HandleIntegrityViolations);
                         report.TaskFrames += userTables;
+                        if (PageTables.KptiEnabled)
+                        {
+                            report.TaskFrames++;
+                            MarkUniqueOwnedFrame(
+                                task->Pml4Physical + PageTables.Page4K,
+                                seenWords,
+                                freeWords,
+                                usedWords,
+                                ref report.HandleIntegrityViolations);
+                            report.SupervisorBoundaryViolations += PageTables.AuditKptiUserRoot(task->Pml4Physical);
+                        }
                         report.RwxViolations += PageTables.AuditTaskUserWx(task->Pml4Physical);
                         report.SupervisorBoundaryViolations += PageTables.AuditSupervisorBoundary(task->Pml4Physical);
                     }

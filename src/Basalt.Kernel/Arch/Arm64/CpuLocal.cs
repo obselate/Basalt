@@ -197,8 +197,15 @@ namespace Basalt.Kernel.Arch
                 return false;
             }
             ulong ledgerPhys = PhysicalAllocator.AllocZeroContiguous4K(ledgerPages);
-            if (ledgerPhys == 0UL)
+            if (ledgerPhys == 0UL || !ContextTagCache.EnsureCapacityForCpus(totalCpuCount))
             {
+                if (ledgerPhys != 0UL)
+                {
+                    for (uint p = 0; p < ledgerPages; p++)
+                    {
+                        PhysicalAllocator.FreeFrame4K(ledgerPhys + ((ulong)p * PageTables.Page4K));
+                    }
+                }
                 for (uint p = 0; p < slotsPages; p++)
                 {
                     PhysicalAllocator.FreeFrame4K(slotsPhys + ((ulong)p * PageTables.Page4K));

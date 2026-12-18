@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
 
 namespace Basalt.Kernel.Arch.X86_64
@@ -124,8 +125,8 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>GDT selector for the 16-byte 64-bit TSS descriptor.</summary>
         internal const ushort TssSelector = 0x28;
 
-        /// <summary>Shared higher-half 256-entry IDT storage loaded by every online processor.</summary>
-        internal static IdtStorage Idt;
+        /// <summary>Dedicated 4 KB physical frame storing the shared higher-half 256-entry IDT isolated from kernel .bss globals for KPTI.</summary>
+        internal static ulong IdtPhys;
 
         /// <summary>Remaps the legacy dual 8259 PIC to vectors 0x20..0x2F and masks all 16 legacy IRQs so spurious IRQ7 cannot alias CPU exceptions.</summary>
         internal static void RemapAndMask8259Pic()
@@ -182,41 +183,44 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Loads the shared higher-half 256-entry IDT into IDTR on the calling processor.</summary>
         internal static void LoadSharedIdt()
         {
-            fixed (IdtStorage* idtStorage = &Idt)
-            {
-                DescriptorTablePtr idtr;
-                idtr.Limit = (ushort)(256 * 16 - 1);
-                idtr.Base = (ulong)idtStorage->Bytes;
-                CpuNative.LoadIdt(&idtr);
-            }
+            DescriptorTablePtr idtr;
+            idtr.Limit = (ushort)(256 * 16 - 1);
+            idtr.Base = PhysicalAllocator.PhysToVirt(IdtPhys);
+            CpuNative.LoadIdt(&idtr);
         }
 
-        /// <summary>Remaps and masks the legacy 8259 PIC, populates all 256 higher-half IDT gates, and loads IDTR.</summary>
+        /// <summary>Remaps and masks the legacy 8259 PIC, populates all 256 higher-half IDT gates on a dedicated 4 KB frame, and loads IDTR.</summary>
         internal static void InitializeIdt()
         {
             RemapAndMask8259Pic();
 
-            ulong* stubTable = CpuNative.GetIsrStubTable();
-            fixed (IdtStorage* idtStorage = &Idt)
+            ulong idtPhys = PhysicalAllocator.AllocZeroFrame4K();
+            if (idtPhys == 0UL)
             {
-                IdtGate64* gates = (IdtGate64*)idtStorage->Bytes;
-                for (int vec = 0; vec < 256; vec++)
+                KernelPlatform.Panic("Shared IDT 4 KB frame allocation failed");
+                return;
+            }
+            IdtPhys = idtPhys;
+            CpuLocal.RecordOwnedCoreFrame(idtPhys);
+
+            ulong* stubTable = CpuNative.GetIsrStubTable();
+            IdtGate64* gates = (IdtGate64*)PhysicalAllocator.PhysToVirt(idtPhys);
+            for (int vec = 0; vec < 256; vec++)
+            {
+                ulong addr = stubTable[vec];
+                if (addr < PageTables.HigherHalfBase)
                 {
-                    ulong addr = stubTable[vec];
-                    if (addr < PageTables.HigherHalfBase)
-                    {
-                        KernelPlatform.Panic("IDT ISR stub address is not in higher half");
-                        return;
-                    }
-                    byte ist = vec == 8 ? (byte)1 : ((vec == 2 || vec == 18) ? (byte)2 : (byte)0);
-                    gates[vec].OffsetLow = (ushort)(addr & 0xFFFFUL);
-                    gates[vec].Selector = KernelCodeSelector;
-                    gates[vec].Ist = ist;
-                    gates[vec].TypeAttr = 0x8E;
-                    gates[vec].OffsetMid = (ushort)((addr >> 16) & 0xFFFFUL);
-                    gates[vec].OffsetHigh = (uint)(addr >> 32);
-                    gates[vec].Reserved = 0;
+                    KernelPlatform.Panic("IDT ISR stub address is not in higher half");
+                    return;
                 }
+                byte ist = vec == 8 ? (byte)1 : ((vec == 2 || vec == 18) ? (byte)2 : (byte)0);
+                gates[vec].OffsetLow = (ushort)(addr & 0xFFFFUL);
+                gates[vec].Selector = KernelCodeSelector;
+                gates[vec].Ist = ist;
+                gates[vec].TypeAttr = 0x8E;
+                gates[vec].OffsetMid = (ushort)((addr >> 16) & 0xFFFFUL);
+                gates[vec].OffsetHigh = (uint)(addr >> 32);
+                gates[vec].Reserved = 0;
             }
 
             LoadSharedIdt();

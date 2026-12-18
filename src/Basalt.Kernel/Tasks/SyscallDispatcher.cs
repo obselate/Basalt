@@ -26,7 +26,7 @@ namespace Basalt.Kernel.Tasks
                 ThreadManager.SaveThreadExtendedState(thread, frame->SavedXmm0To5);
                 ThreadManager.PopulateSyscallResumeContext(thread, frame, (KernelStatus)(int)frame->ReturnStatus);
                 thread->State = ThreadState.Frozen;
-                CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.FrozenOnFault, PageTables.Pml4Physical);
+                CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.FrozenOnFault, ArchHal.GetKernelSchedulerCr3());
             }
             else if (caller->State == TaskState.Stopping || caller->State == TaskState.Killed || caller->State == TaskState.Free)
             {
@@ -35,7 +35,7 @@ namespace Basalt.Kernel.Tasks
                     TaskManager.RecordStoppingCallerHardwareError(caller);
                 }
                 thread->State = ThreadState.Exited;
-                CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.KilledOnFault, PageTables.Pml4Physical);
+                CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.KilledOnFault, ArchHal.GetKernelSchedulerCr3());
             }
         }
 
@@ -359,7 +359,7 @@ namespace Basalt.Kernel.Tasks
             {
                 if (frame->Arg0 == ThreadManager.ThreadExitMagic)
                 {
-                    CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Exited, PageTables.Pml4Physical);
+                    CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Exited, ArchHal.GetKernelSchedulerCr3());
                     return;
                 }
                 ThreadManager.SaveThreadExtendedState(thread, frame->SavedXmm0To5);
@@ -370,7 +370,7 @@ namespace Basalt.Kernel.Tasks
                     return;
                 }
                 thread->State = ThreadState.Ready;
-                CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Yielded, PageTables.Pml4Physical);
+                CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Yielded, ArchHal.GetKernelSchedulerCr3());
                 return;
             }
 
@@ -418,7 +418,7 @@ namespace Basalt.Kernel.Tasks
                 if (shouldBlock)
                 {
                     RootBootHandoff.NotifyBspIfSystemCommandPending(caller);
-                    CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Blocked, PageTables.Pml4Physical);
+                    CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Blocked, ArchHal.GetKernelSchedulerCr3());
                     return;
                 }
                 frame->ReturnStatus = (long)waitStatus;

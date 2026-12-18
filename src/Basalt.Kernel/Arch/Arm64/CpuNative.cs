@@ -28,6 +28,18 @@ namespace Basalt.Kernel.Arch
         [DllImport("boot_trap_arm64", EntryPoint = "AsmTlbiAllIs")]
         internal static extern void TlbiAllIs();
 
+        /// <summary>Invalidates all EL1 and EL0 TLB entries matching the ASID in bits [63:48] on the local PE via TLBI ASIDE1.</summary>
+        /// <param name="asidShifted48">ASID value pre-shifted into bits [63:48].</param>
+        [SuppressGCTransition]
+        [DllImport("boot_trap_arm64", EntryPoint = "AsmTlbiAsidLocal")]
+        internal static extern void TlbiAsidLocal(ulong asidShifted48);
+
+        /// <summary>Invalidates all EL1 and EL0 TLB entries matching the ASID in bits [63:48] across the Inner Shareable domain via TLBI ASIDE1IS.</summary>
+        /// <param name="asidShifted48">ASID value pre-shifted into bits [63:48].</param>
+        [SuppressGCTransition]
+        [DllImport("boot_trap_arm64", EntryPoint = "AsmTlbiAsidIs")]
+        internal static extern void TlbiAsidIs(ulong asidShifted48);
+
         /// <summary>Cleans a 4 KB page to the Point of Unification and invalidates the instruction cache across all cores.</summary>
         /// <param name="virtAddr">4 KB-aligned virtual address of the executable page.</param>
         [SuppressGCTransition]

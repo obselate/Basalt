@@ -128,6 +128,14 @@ namespace Basalt.Kernel.Arch
         [DllImport("boot_trap", EntryPoint = "AsmInvlpg")]
         internal static extern void Invlpg(ulong vaddr);
 
+        /// <summary>Executes the x86_64 INVPCID instruction for the given invalidation type, 12-bit PCID, and linear address.</summary>
+        /// <param name="invType">INVPCID type (0 = single address, 1 = single context, 2 = all contexts including globals, 3 = all contexts retaining globals).</param>
+        /// <param name="pcid">12-bit Process Context Identifier placed in descriptor bits [11:0].</param>
+        /// <param name="vaddr">Linear address placed in descriptor bits [127:64] for type 0.</param>
+        [SuppressGCTransition]
+        [DllImport("boot_trap", EntryPoint = "AsmInvpcid")]
+        internal static extern void Invpcid(ulong invType, ulong pcid, ulong vaddr);
+
         /// <summary>Zero-fills a 4 KB-aligned page at <paramref name="virtAddr"/> using hardware REP STOSQ.</summary>
         /// <param name="virtAddr">Virtual address of the 4 KB page to zero.</param>
         [SuppressGCTransition]
@@ -393,6 +401,18 @@ namespace Basalt.Kernel.Arch
         [SuppressGCTransition]
         [DllImport("boot_trap", EntryPoint = "AsmGetCapTrampolineEnd")]
         internal static extern ulong GetCapTrampolineEnd();
+
+        /// <summary>Returns the 4 KB-aligned higher-half start address of the minimal KPTI entry and exit text section.</summary>
+        /// <returns>Start virtual address of the KPTI entry and exit code region.</returns>
+        [SuppressGCTransition]
+        [DllImport("boot_trap", EntryPoint = "AsmGetKptiTextStart")]
+        internal static extern ulong GetKptiTextStart();
+
+        /// <summary>Returns the 4 KB-aligned higher-half exclusive end address of the minimal KPTI entry and exit text section.</summary>
+        /// <returns>Exclusive end virtual address of the KPTI entry and exit code region.</returns>
+        [SuppressGCTransition]
+        [DllImport("boot_trap", EntryPoint = "AsmGetKptiTextEnd")]
+        internal static extern ulong GetKptiTextEnd();
 
         /// <summary>Switches CR3, executes SWAPGS, and enters Ring 3 from a full 22-qword <see cref="TrapFrame"/>.</summary>
         /// <param name="frame">Pointer to the thread's saved <see cref="TrapFrame"/>.</param>

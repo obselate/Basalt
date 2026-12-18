@@ -778,7 +778,10 @@ namespace Basalt.Kernel.Tasks
             uint cpuId = cpu->CpuId;
             int activeCpuWords = CpuMask.ActiveWordCount(KernelPlatform.GetOnlineCpuCount());
             TaskControlBlock* task;
+            uint taskId;
+            uint taskGen;
             ulong taskCr3;
+            ulong taskEpoch;
 
             fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
             {
@@ -800,21 +803,26 @@ namespace Basalt.Kernel.Tasks
 
                 executedGeneration = thread->ObjectGeneration;
                 CpuMask.AtomicSet(&task->ActiveCpuMask, cpuId);
+                CpuMask.AtomicSet(&task->EverLoadedCpuMask, cpuId);
                 task->State = TaskState.Running;
                 thread->State = ThreadState.Running;
+                taskId = task->TaskId;
+                taskGen = task->ObjectGeneration;
                 taskCr3 = task->Pml4Physical;
+                taskEpoch = task->Pml4MutationEpoch;
                 IrqSpinLock.Release(tlk, tok);
             }
 
             cpu->CurrentThread = (ulong)thread;
             cpu->CurrentTask = (ulong)task;
             cpu->ActiveCr3 = taskCr3;
+            ulong dispatchCr3 = ArchHal.PrepareTaskDispatchCr3(cpu, taskId, taskGen, taskCr3, taskEpoch);
 
             RestoreThreadExtendedState(thread);
             thread->WakeBoostPending = 0;
             ulong dispatchStartTsc = ArchHal.ReadCycleCounter();
             thread->LastDispatchTsc = dispatchStartTsc;
-            int outcome = CpuNative.DispatchThread(&thread->Context, taskCr3);
+            int outcome = CpuNative.DispatchThread(&thread->Context, dispatchCr3);
             ulong dispatchEndTsc = ArchHal.ReadCycleCounter();
             thread->LastDispatchTsc = 0UL;
 
@@ -827,6 +835,7 @@ namespace Basalt.Kernel.Tasks
             thread->ConsumedSliceCycles = consumed;
             thread->AccumulatedSleepCycles = accumSleep;
 
+            ArchHal.ClearTaskDispatchCr3(cpu);
             cpu->CurrentThread = 0;
             cpu->CurrentTask = 0;
             cpu->ActiveCr3 = PageTables.Pml4Physical;
@@ -868,18 +877,18 @@ namespace Basalt.Kernel.Tasks
             if (task->State == TaskState.Killed || task->State == TaskState.Stopping)
             {
                 thread->State = ThreadState.Exited;
-                CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.KilledOnFault, PageTables.Pml4Physical);
+                CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.KilledOnFault, ArchHal.GetKernelSchedulerCr3());
                 return;
             }
             if (task->State == TaskState.Frozen)
             {
                 thread->State = ThreadState.Frozen;
-                CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.FrozenOnFault, PageTables.Pml4Physical);
+                CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.FrozenOnFault, ArchHal.GetKernelSchedulerCr3());
                 return;
             }
 
             thread->State = ThreadState.Ready;
-            CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Preempted, PageTables.Pml4Physical);
+            CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Preempted, ArchHal.GetKernelSchedulerCr3());
         }
 
         /// <summary>Handles a synchronous Ring-3 CPU exception (vector &lt; 32) by switching off the task CR3 and freezing or killing the task safely.</summary>
@@ -919,7 +928,8 @@ namespace Basalt.Kernel.Tasks
                 FrozenStateHandle = 0
             };
 
-            CpuNative.WriteCr3(PageTables.Pml4Physical);
+            ArchHal.ClearTaskDispatchCr3(cpu);
+            CpuNative.WriteCr3(ArchHal.GetKernelSchedulerCr3());
             cpu->ActiveCr3 = PageTables.Pml4Physical;
             cpu->CurrentThread = 0;
             cpu->CurrentTask = 0;
@@ -928,7 +938,7 @@ namespace Basalt.Kernel.Tasks
             TaskManager.StopOrFreezeTask(task, expectedTaskGen, freeze, &localFrame, faultingThreadId, in localFault);
 
             ThreadRunOutcome outcome = freeze ? ThreadRunOutcome.FrozenOnFault : ThreadRunOutcome.KilledOnFault;
-            CpuNative.ReturnToCpuScheduler((int)outcome, PageTables.Pml4Physical);
+            CpuNative.ReturnToCpuScheduler((int)outcome, ArchHal.GetKernelSchedulerCr3());
         }
 
         /// <summary>Validates and binds a per-thread Pico-process trap handler and VMO trap-frame address (Call 11).</summary>

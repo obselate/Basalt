@@ -70,8 +70,17 @@ namespace Basalt.Kernel.Arch
         /// <summary>Physical address of the root kernel PML4 table.</summary>
         internal static ulong Pml4Physical;
 
-        /// <summary>Exact count of 4 KB frames allocated for the root kernel page-table hierarchy.</summary>
+        /// <summary>Indicates whether conditional Kernel Page Table Isolation (KPTI) paired user roots are active.</summary>
+        internal static bool KptiEnabled;
+
+        /// <summary>Physical address of the minimal higher-half KPTI template PML4 copied into every task's user PML4, or 0 when KPTI is inactive.</summary>
+        internal static ulong KptiPml4Physical;
+
+        /// <summary>Exact count of 4 KB frames allocated for the root kernel and KPTI template page-table hierarchies.</summary>
         internal static ulong KernelTableFrameCount;
+
+        /// <summary>Number of 4 KB root frames allocated per task address space (2 contiguous frames with KPTI, 1 otherwise).</summary>
+        internal static ulong TaskRootFrameCount => KptiEnabled ? 2UL : 1UL;
 
         /// <summary>Threshold of per-task user page-table frames above which empty tables are reclaimed on unmap.</summary>
         internal const uint UserTablePruneThreshold = 512u;
@@ -88,6 +97,18 @@ namespace Basalt.Kernel.Arch
         /// <summary>Bitmask of populated higher-half kernel entries in PML4[448..511].</summary>
         private static ulong _kernelPml4Mask3;
 
+        /// <summary>Bitmask of populated minimal KPTI entries in PML4[256..319].</summary>
+        private static ulong _kptiPml4Mask0;
+
+        /// <summary>Bitmask of populated minimal KPTI entries in PML4[320..383].</summary>
+        private static ulong _kptiPml4Mask1;
+
+        /// <summary>Bitmask of populated minimal KPTI entries in PML4[384..447].</summary>
+        private static ulong _kptiPml4Mask2;
+
+        /// <summary>Bitmask of populated minimal KPTI entries in PML4[448..511].</summary>
+        private static ulong _kptiPml4Mask3;
+
         /// <summary>Translates a page-table physical frame address to a writable entry array pointer.</summary>
         /// <param name="phys">Physical address of the 4 KB page-table frame.</param>
         /// <returns>Pointer to the 512 64-bit entries of the table.</returns>
@@ -101,11 +122,240 @@ namespace Basalt.Kernel.Arch
         {
             IsActive = false;
             Pml4Physical = 0;
+            KptiEnabled = false;
+            KptiPml4Physical = 0;
             KernelTableFrameCount = 0;
             _kernelPml4Mask0 = 0UL;
             _kernelPml4Mask1 = 0UL;
             _kernelPml4Mask2 = 0UL;
             _kernelPml4Mask3 = 0UL;
+            _kptiPml4Mask0 = 0UL;
+            _kptiPml4Mask1 = 0UL;
+            _kptiPml4Mask2 = 0UL;
+            _kptiPml4Mask3 = 0UL;
+        }
+
+        /// <summary>Returns the physical address of the Ring-3 user PML4 root paired with <paramref name="taskPml4Phys"/>.</summary>
+        /// <param name="taskPml4Phys">Physical address of the task's kernel-side PML4 root.</param>
+        /// <returns><paramref name="taskPml4Phys"/> + 4 KB when KPTI is active, or <paramref name="taskPml4Phys"/> otherwise.</returns>
+        internal static ulong GetTaskUserPml4Physical(ulong taskPml4Phys)
+        {
+            return KptiEnabled && taskPml4Phys != 0UL && taskPml4Phys != Pml4Physical
+                ? (taskPml4Phys + Page4K)
+                : taskPml4Phys;
+        }
+
+        /// <summary>Records that higher-half KPTI template <paramref name="pml4Index"/> (256..511) is populated.</summary>
+        /// <param name="pml4Index">Zero-based PML4 slot index.</param>
+        private static void RecordKptiPml4Slot(int pml4Index)
+        {
+            if (pml4Index < 256 || pml4Index >= 512)
+            {
+                return;
+            }
+            int rel = pml4Index - 256;
+            ulong bit = 1UL << (rel & 63);
+            int group = rel >> 6;
+            if (group == 0) _kptiPml4Mask0 |= bit;
+            else if (group == 1) _kptiPml4Mask1 |= bit;
+            else if (group == 2) _kptiPml4Mask2 |= bit;
+            else _kptiPml4Mask3 |= bit;
+        }
+
+        /// <summary>Mirrors a modified user-half PML4 slot from the kernel-side task PML4 into its paired KPTI user PML4.</summary>
+        /// <param name="taskPml4Phys">Physical address of the task's kernel-side PML4 root.</param>
+        /// <param name="pml4Idx">Zero-based lower-half PML4 slot index (0..255).</param>
+        private static void SyncKptiUserPml4Slot(ulong taskPml4Phys, int pml4Idx)
+        {
+            if (KptiEnabled && taskPml4Phys != 0UL && taskPml4Phys != Pml4Physical && pml4Idx < 256)
+            {
+                TableVirt(taskPml4Phys + Page4K)[pml4Idx] = TableVirt(taskPml4Phys)[pml4Idx];
+            }
+        }
+
+        /// <summary>Allocates the minimal higher-half KPTI template PML4 and enables paired user-root isolation.</summary>
+        /// <returns>True when the KPTI template root was allocated cleanly.</returns>
+        internal static bool InitializeKptiTemplate()
+        {
+            if (KptiPml4Physical != 0UL)
+            {
+                KptiEnabled = true;
+                return true;
+            }
+            ulong root = AllocZeroTablePhys(isKernelTable: true);
+            if (root == 0UL)
+            {
+                return false;
+            }
+            KptiPml4Physical = root;
+            KptiEnabled = true;
+            return true;
+        }
+
+        /// <summary>Maps a single 4 KB supervisor-only page into the minimal higher-half KPTI template PML4.</summary>
+        /// <param name="higherHalfVirt">4 KB-aligned higher-half virtual address (&gt;= <see cref="HigherHalfBase"/>).</param>
+        /// <param name="physAddr">4 KB-aligned backing physical address.</param>
+        /// <param name="flags">Supervisor leaf protection flags (must not include <see cref="PteUser"/> or W+X).</param>
+        /// <returns>True when the page was mapped into the KPTI template.</returns>
+        internal static bool MapKptiPage4K(ulong higherHalfVirt, ulong physAddr, ulong flags)
+        {
+            if (KptiPml4Physical == 0UL || higherHalfVirt < HigherHalfBase ||
+                (higherHalfVirt & (Page4K - 1UL)) != 0UL || (physAddr & (Page4K - 1UL)) != 0UL)
+            {
+                return false;
+            }
+            if ((flags & PteUser) != 0UL || ((flags & PteWrite) != 0UL && (flags & PteNx) == 0UL))
+            {
+                return false;
+            }
+            int pml4Idx = (int)((higherHalfVirt >> 39) & 0x1FFUL);
+            int pdptIdx = (int)((higherHalfVirt >> 30) & 0x1FFUL);
+            int pdIdx = (int)((higherHalfVirt >> 21) & 0x1FFUL);
+            int ptIdx = (int)((higherHalfVirt >> 12) & 0x1FFUL);
+
+            ulong pdptPhys = GetOrCreateTablePhys(KptiPml4Physical, pml4Idx, 0UL, isKernelTable: true);
+            if (pdptPhys == 0UL)
+            {
+                return false;
+            }
+            RecordKptiPml4Slot(pml4Idx);
+            ulong pdPhys = GetOrCreateTablePhys(pdptPhys, pdptIdx, 0UL, isKernelTable: true);
+            if (pdPhys == 0UL)
+            {
+                return false;
+            }
+            ulong ptPhys = GetOrCreateTablePhys(pdPhys, pdIdx, 0UL, isKernelTable: true);
+            if (ptPhys == 0UL)
+            {
+                return false;
+            }
+            TableVirt(ptPhys)[ptIdx] = (physAddr & AddrMask) | flags;
+            return true;
+        }
+
+        /// <summary>Maps a contiguous higher-half direct-mapped byte range into the minimal KPTI template PML4 at 4 KB granularity.</summary>
+        /// <param name="higherHalfStart">Starting higher-half virtual address.</param>
+        /// <param name="byteLen">Byte length of the range.</param>
+        /// <param name="flags">Supervisor leaf protection flags.</param>
+        /// <returns>True when every 4 KB page covering the range was mapped cleanly.</returns>
+        internal static bool MapKptiHigherHalfRange4K(ulong higherHalfStart, ulong byteLen, ulong flags)
+        {
+            if (byteLen == 0UL || higherHalfStart < HigherHalfBase)
+            {
+                return true;
+            }
+            ulong start = higherHalfStart & ~(Page4K - 1UL);
+            ulong end = (higherHalfStart + byteLen + Page4K - 1UL) & ~(Page4K - 1UL);
+            for (ulong v = start; v < end; v += Page4K)
+            {
+                if (!MapKptiPage4K(v, v - HigherHalfBase, flags))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /// <summary>Recursively verifies that a KPTI template subtree exposes zero user bits, zero huge pages, and zero W+X leaves.</summary>
+        /// <param name="tablePhys">Physical address of the current table.</param>
+        /// <param name="level">Hierarchy level (3 for PDPT, 2 for PD, 1 for PT).</param>
+        /// <returns>Count of KPTI isolation violations.</returns>
+        private static ulong AuditKptiSubtreeRecursive(ulong tablePhys, int level)
+        {
+            ulong* table = TableVirt(tablePhys);
+            ulong violations = 0UL;
+            for (int i = 0; i < 512; i++)
+            {
+                ulong entry = table[i];
+                if ((entry & PtePresent) == 0UL)
+                {
+                    continue;
+                }
+                if ((entry & PteUser) != 0UL)
+                {
+                    violations++;
+                }
+                if (level > 1)
+                {
+                    if ((entry & PtePs) != 0UL)
+                    {
+                        violations++;
+                        continue;
+                    }
+                    violations += AuditKptiSubtreeRecursive(entry & AddrMask, level - 1);
+                }
+                else
+                {
+                    if ((entry & PteWrite) != 0UL && (entry & PteNx) == 0UL)
+                    {
+                        violations++;
+                    }
+                }
+            }
+            return violations;
+        }
+
+        /// <summary>Audits the minimal higher-half KPTI template PML4 for cleared lower half, zero huge direct-map pages, U=0, and W^X.</summary>
+        /// <returns>Count of KPTI template isolation violations.</returns>
+        internal static ulong AuditKptiTemplate()
+        {
+            if (!KptiEnabled || KptiPml4Physical == 0UL)
+            {
+                return 0UL;
+            }
+            ulong* pml4 = TableVirt(KptiPml4Physical);
+            ulong violations = 0UL;
+            for (int i = 0; i < 256; i++)
+            {
+                if ((pml4[i] & PtePresent) != 0UL)
+                {
+                    violations++;
+                }
+            }
+            for (int i = 256; i < 512; i++)
+            {
+                ulong entry = pml4[i];
+                if ((entry & PtePresent) == 0UL)
+                {
+                    continue;
+                }
+                if ((entry & PteUser) != 0UL)
+                {
+                    violations++;
+                }
+                violations += AuditKptiSubtreeRecursive(entry & AddrMask, 3);
+            }
+            return violations;
+        }
+
+        /// <summary>Audits a task's paired KPTI user PML4 root for exact lower-half parity and strict higher-half template confinement.</summary>
+        /// <param name="taskPml4Phys">Physical address of the task's kernel-side PML4 root.</param>
+        /// <returns>Count of KPTI user-root parity or higher-half leakage violations.</returns>
+        internal static ulong AuditKptiUserRoot(ulong taskPml4Phys)
+        {
+            if (!KptiEnabled || KptiPml4Physical == 0UL || taskPml4Phys == 0UL || taskPml4Phys == Pml4Physical)
+            {
+                return 0UL;
+            }
+            ulong* kernelTask = TableVirt(taskPml4Phys);
+            ulong* userTask = TableVirt(taskPml4Phys + Page4K);
+            ulong* kptiTemplate = TableVirt(KptiPml4Physical);
+            ulong violations = 0UL;
+            for (int i = 0; i < 256; i++)
+            {
+                if ((userTask[i] & ~0x60UL) != (kernelTask[i] & ~0x60UL))
+                {
+                    violations++;
+                }
+            }
+            for (int i = 256; i < 512; i++)
+            {
+                if ((userTask[i] & ~0x60UL) != (kptiTemplate[i] & ~0x60UL))
+                {
+                    violations++;
+                }
+            }
+            return violations;
         }
 
         /// <summary>Records that higher-half kernel <paramref name="pml4Index"/> (256..511) is populated for O(1) task PML4 creation.</summary>
@@ -577,7 +827,7 @@ namespace Basalt.Kernel.Arch
             {
                 return 0;
             }
-            ulong count = 1;
+            ulong count = TaskRootFrameCount;
             ulong* pml4 = TableVirt(taskPml4Phys);
             for (int i = 0; i < 256; i++)
             {
@@ -610,11 +860,13 @@ namespace Basalt.Kernel.Arch
             return count;
         }
 
-        /// <summary>Allocates an isolated per-task PML4 inheriting supervisor-only kernel mappings strictly in PML4[256..511].</summary>
-        /// <returns>Physical address of the new task PML4, or 0 on allocation failure.</returns>
+        /// <summary>Allocates an isolated per-task PML4 (or paired 8 KB kernel and KPTI user roots when KPTI is active).</summary>
+        /// <returns>Physical address of the new kernel-side task PML4, or 0 on allocation failure.</returns>
         internal static ulong CreateTaskPml4()
         {
-            ulong taskPml4Phys = PhysicalAllocator.AllocZeroFrame4K();
+            ulong taskPml4Phys = KptiEnabled
+                ? PhysicalAllocator.AllocZeroContiguous4K(2u)
+                : PhysicalAllocator.AllocZeroFrame4K();
             if (taskPml4Phys == 0)
             {
                 return 0;
@@ -625,6 +877,15 @@ namespace Basalt.Kernel.Arch
             CopyMaskedPml4Slots(dst, src, 320, _kernelPml4Mask1);
             CopyMaskedPml4Slots(dst, src, 384, _kernelPml4Mask2);
             CopyMaskedPml4Slots(dst, src, 448, _kernelPml4Mask3);
+            if (KptiEnabled && KptiPml4Physical != 0UL)
+            {
+                ulong* kptiSrc = TableVirt(KptiPml4Physical);
+                ulong* userDst = TableVirt(taskPml4Phys + Page4K);
+                CopyMaskedPml4Slots(userDst, kptiSrc, 256, _kptiPml4Mask0);
+                CopyMaskedPml4Slots(userDst, kptiSrc, 320, _kptiPml4Mask1);
+                CopyMaskedPml4Slots(userDst, kptiSrc, 384, _kptiPml4Mask2);
+                CopyMaskedPml4Slots(userDst, kptiSrc, 448, _kptiPml4Mask3);
+            }
             return taskPml4Phys;
         }
 
@@ -673,6 +934,7 @@ namespace Basalt.Kernel.Arch
             {
                 return false;
             }
+            SyncKptiUserPml4Slot(taskPml4Phys, pml4Idx);
             ulong pdPhys = GetOrCreateTablePhys(pdptPhys, pdptIdx, PteUser, isKernelTable: false, userTableFrameCount, quotaGroupId);
             if (pdPhys == 0)
             {
@@ -751,6 +1013,7 @@ namespace Basalt.Kernel.Arch
             {
                 return false;
             }
+            SyncKptiUserPml4Slot(taskPml4Phys, pml4Idx);
             ulong pdPhys = GetOrCreateTablePhys(pdptPhys, pdptIdx, PteUser, isKernelTable: false, userTableFrameCount, quotaGroupId);
             if (pdPhys == 0)
             {
@@ -820,6 +1083,7 @@ namespace Basalt.Kernel.Arch
             {
                 return false;
             }
+            SyncKptiUserPml4Slot(taskPml4Phys, pml4Idx);
             ulong pdPhys = GetOrCreateTablePhys(pdptPhys, pdptIdx, PteUser, isKernelTable: false, userTableFrameCount, quotaGroupId);
             if (pdPhys == 0)
             {
@@ -888,6 +1152,7 @@ namespace Basalt.Kernel.Arch
             {
                 return false;
             }
+            SyncKptiUserPml4Slot(taskPml4Phys, pml4Idx);
             ulong pdPhys = GetOrCreateTablePhys(pdptPhys, pdptIdx, PteUser, isKernelTable: false, userTableFrameCount, quotaGroupId);
             if (pdPhys == 0)
             {
@@ -1092,6 +1357,7 @@ namespace Basalt.Kernel.Arch
                                     if (unlinked < maxFreedFrames && IsTableEmpty(pdpt))
                                     {
                                         pml4[pml4Idx] = 0UL;
+                                        SyncKptiUserPml4Slot(taskPml4Phys, pml4Idx);
                                         outFreedFrames[unlinked++] = pdptPhys;
                                         if (*userTableFrameCount > 0u)
                                         {
@@ -1215,6 +1481,10 @@ namespace Basalt.Kernel.Arch
                 PhysicalAllocator.FreeFrame4K(pdptPhys);
             }
             PhysicalAllocator.FreeFrame4K(taskPml4Phys);
+            if (KptiEnabled)
+            {
+                PhysicalAllocator.FreeFrame4K(taskPml4Phys + Page4K);
+            }
         }
 
         /// <summary>Frees a trampoline-only task PML4 hierarchy in O(1) without scanning all lower-half entries.</summary>
@@ -1247,6 +1517,10 @@ namespace Basalt.Kernel.Arch
                 PhysicalAllocator.FreeFrame4K(pdptPhys);
             }
             PhysicalAllocator.FreeFrame4K(taskPml4Phys);
+            if (KptiEnabled)
+            {
+                PhysicalAllocator.FreeFrame4K(taskPml4Phys + Page4K);
+            }
         }
 
         /// <summary>Reports whether a resolved user leaf PTE permits Ring-3 writes and forbids execution (W^X writable data).</summary>

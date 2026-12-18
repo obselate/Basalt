@@ -56,6 +56,21 @@ namespace Basalt.Kernel.Arch.X86_64
         /// <summary>Indicates whether CPUID leaf 0x01 ECX[31] reports execution inside a hypervisor (for example QEMU/KVM).</summary>
         internal static bool IsHypervisorPresent;
 
+        /// <summary>Indicates whether CPUID leaf 0x00 reports an AMD or Hygon processor architecturally immune to Meltdown.</summary>
+        internal static bool IsAmdOrHygon;
+
+        /// <summary>Indicates whether CPUID leaf 0x07 subleaf 0 EDX[29] advertises the IA32_ARCH_CAPABILITIES MSR (0x10A).</summary>
+        internal static bool HasArchCapabilities;
+
+        /// <summary>Indicates whether IA32_ARCH_CAPABILITIES bit 0 (RDCL_NO) reports hardware immunity to Rogue Data Cache Load (Meltdown).</summary>
+        internal static bool HasRdclNo;
+
+        /// <summary>Indicates whether conditional Kernel Page Table Isolation (KPTI) is required for this processor.</summary>
+        internal static bool NeedsKpti;
+
+        /// <summary>Model-Specific Register address for IA32_ARCH_CAPABILITIES.</summary>
+        private const uint MsrArchCapabilities = 0x10Au;
+
         /// <summary>Enabled extended thread state buffer size in bytes (512 for baseline FXSAVE64 or CPUID leaf 0x0D EBX for XSAVE).</summary>
         internal static uint XsaveAreaSize;
 
@@ -73,6 +88,12 @@ namespace Basalt.Kernel.Arch.X86_64
 
             CpuNative.CpuId(0x00000000, 0, regs);
             uint maxBasicLeaf = regs[0];
+            uint vendorB = regs[1];
+            uint vendorC = regs[2];
+            uint vendorD = regs[3];
+            bool isAmd = vendorB == 0x68747541u && vendorD == 0x69746E65u && vendorC == 0x444D4163u;
+            bool isHygon = vendorB == 0x6F677948u && vendorD == 0x6E65476Eu && vendorC == 0x656E6975u;
+            IsAmdOrHygon = isAmd || isHygon;
             if (maxBasicLeaf < 0x01)
             {
                 Telemetry.Begin("early_boot", "cpuid_floor", "fail");
@@ -127,11 +148,14 @@ namespace Basalt.Kernel.Arch.X86_64
             HasClflushOpt = false;
             HasUmip = false;
             HasRdSeed = false;
+            HasArchCapabilities = false;
+            HasRdclNo = false;
             if (maxBasicLeaf >= 0x07u)
             {
                 CpuNative.CpuId(0x00000007, 0, regs);
                 uint leaf7Ebx = regs[1];
                 uint leaf7Ecx = regs[2];
+                uint leaf7Edx = regs[3];
 
                 HasFsgsbase = (leaf7Ebx & (1u << 0)) != 0;
                 HasSmep = (leaf7Ebx & (1u << 7)) != 0;
@@ -140,7 +164,14 @@ namespace Basalt.Kernel.Arch.X86_64
                 HasSmap = (leaf7Ebx & (1u << 20)) != 0;
                 HasClflushOpt = (leaf7Ebx & (1u << 23)) != 0;
                 HasUmip = (leaf7Ecx & (1u << 2)) != 0;
+                HasArchCapabilities = (leaf7Edx & (1u << 29)) != 0;
             }
+            if (HasArchCapabilities)
+            {
+                ulong archCaps = CpuNative.ReadMsr(MsrArchCapabilities);
+                HasRdclNo = (archCaps & 1UL) != 0UL;
+            }
+            NeedsKpti = !IsAmdOrHygon && !HasRdclNo;
 
             CpuNative.CpuId(0x80000001, 0, regs);
             uint ext1Edx = regs[3];
@@ -165,6 +196,8 @@ namespace Basalt.Kernel.Arch.X86_64
             Telemetry.FieldDec("fsgsbase", HasFsgsbase ? 1UL : 0UL);
             Telemetry.FieldDec("smep", HasSmep ? 1UL : 0UL);
             Telemetry.FieldDec("smap", HasSmap ? 1UL : 0UL);
+            Telemetry.FieldDec("rdcl_no", HasRdclNo ? 1UL : 0UL);
+            Telemetry.FieldDec("kpti", NeedsKpti ? 1UL : 0UL);
             Telemetry.End();
 
             SerialCom1.Write("[BASALT] CPUID floor verified (x86-64-v1 xsave=");

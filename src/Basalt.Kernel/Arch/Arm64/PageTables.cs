@@ -76,8 +76,30 @@ namespace Basalt.Kernel.Arch
         /// <summary>Physical address of the root kernel L0 translation table loaded in TTBR1_EL1.</summary>
         internal static ulong Pml4Physical;
 
+        /// <summary>Always false on ARM64 because hardware split TTBR0_EL1 and TTBR1_EL1 tables already isolate EL0 from EL1.</summary>
+        internal static bool KptiEnabled => false;
+
+        /// <summary>Always 0 on ARM64 because separate software KPTI template tables are not needed.</summary>
+        internal static ulong KptiPml4Physical => 0UL;
+
         /// <summary>Exact count of 4 KB frames allocated for the root kernel page-table hierarchy.</summary>
         internal static ulong KernelTableFrameCount;
+
+        /// <summary>Number of 4 KB root frames allocated per task address space on ARM64 (always 1).</summary>
+        internal static ulong TaskRootFrameCount => 1UL;
+
+        /// <summary>Returns 0 on ARM64 because software KPTI templates are not used.</summary>
+        /// <returns>Zero.</returns>
+        internal static ulong AuditKptiTemplate() => 0UL;
+
+        /// <summary>Returns 0 on ARM64 because TTBR0_EL1 and TTBR1_EL1 are isolated in hardware.</summary>
+        /// <param name="taskRootPhys">Unused task root physical address.</param>
+        /// <returns>Zero.</returns>
+        internal static ulong AuditKptiUserRoot(ulong taskRootPhys)
+        {
+            _ = taskRootPhys;
+            return 0UL;
+        }
 
         /// <summary>Threshold of per-task user page-table frames above which empty tables are reclaimed on unmap.</summary>
         internal const uint UserTablePruneThreshold = 512u;

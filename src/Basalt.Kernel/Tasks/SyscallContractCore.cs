@@ -302,7 +302,7 @@ namespace Basalt.Kernel.Tasks
                 }
                 else
                 {
-                    ulong initTaskFrames = (newTask->Pml4Physical != 0UL ? 1UL : 0UL) +
+                    ulong initTaskFrames = (newTask->Pml4Physical != 0UL ? Basalt.Kernel.Arch.PageTables.TaskRootFrameCount : 0UL) +
                                            newTask->UserTableFrameCount +
                                            (newTask->TrampolinePhys != 0UL ? 1UL : 0UL) +
                                            newTask->Handles.OwnedPageCount;

@@ -26,6 +26,7 @@ namespace Basalt.Kernel.Tests
             TestAmdViFaultSourceBdfAndAutoRebootBootOption(resetKernelWorld);
             TaskQuotaAndSchedulerHardeningTests.Run(resetKernelWorld);
             EntropyAndUtcClockTests.Run();
+            ContextIsolationTests.Run(resetKernelWorld);
         }
 
         /// <summary>Asserts a Boolean invariant and throws with <paramref name="message"/> on failure.</summary>

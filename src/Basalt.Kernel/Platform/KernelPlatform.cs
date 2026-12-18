@@ -56,10 +56,10 @@ namespace Basalt.Kernel.Platform
             return !CpuLocal.IsInitialized || CpuLocal.Current()->ActiveCr3 == pml4Phys;
         }
 
-        /// <summary>Flushes non-global TLB translations on the current processor by reloading CR3.</summary>
+        /// <summary>Flushes non-global TLB translations on the current processor and invalidates cached context tags.</summary>
         internal static void FlushTlbGlobal()
         {
-            CpuNative.WriteCr3(CpuNative.ReadCr3());
+            ArchHal.FlushTlbLocalAll();
         }
 
         /// <summary>Issues a synchronous TLB invalidation across the local core and all remote cores in <paramref name="activeCpuMask"/>.</summary>

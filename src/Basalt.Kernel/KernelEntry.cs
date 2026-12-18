@@ -366,6 +366,8 @@ namespace Basalt.Kernel
                 KernelPlatform.HaltOrQemuExit(0x21);
             }
 
+            ArchHal.InitializeContextIsolationAfterSmp(_bootConfig.ForceKpti != 0);
+
             if (_savedMapPhys != 0UL && _savedMapPages > 0UL)
             {
                 PhysicalAllocator.MarkRangeFree(_savedMapPhys, _savedMapPhys + (_savedMapPages * PhysicalAllocator.Page4K));

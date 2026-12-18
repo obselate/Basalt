@@ -23,6 +23,55 @@ namespace Basalt.Kernel.Arch
         /// <summary>Cumulative count of cross-core shootdown rounds initiated.</summary>
         internal static ulong ShootdownRounds;
 
+        /// <summary>Flushes local TLB entries on the executing processor honoring PCID, INVPCID, and paired KPTI user roots.</summary>
+        /// <param name="cpu">Executing processor's <see cref="CpuLocalData"/> slot, or null during early boot.</param>
+        /// <param name="vaddr">Target virtual address when <paramref name="fullFlush"/> is false.</param>
+        /// <param name="fullFlush">True to invalidate all non-global contexts on this processor.</param>
+        private static void FlushLocalTlbForShootdown(CpuLocalData* cpu, ulong vaddr, bool fullFlush)
+        {
+            if (fullFlush)
+            {
+                if (CpuIdFloor.HasInvpcid)
+                {
+                    CpuNative.Invpcid(2UL, 0UL, 0UL);
+                }
+                else
+                {
+                    CpuNative.WriteCr3(CpuNative.ReadCr3());
+                    if (cpu != null && cpu->KptiUserCr3 != 0UL)
+                    {
+                        cpu->KptiUserCr3 &= ~ContextTagCache.X64Cr3NoFlushBit;
+                    }
+                }
+                if (cpu != null)
+                {
+                    ContextTagCache.InvalidateAllForCpu(cpu->CpuId);
+                }
+                return;
+            }
+
+            if (CpuIdFloor.HasInvpcid && cpu != null)
+            {
+                if (cpu->ActivePcid != 0)
+                {
+                    CpuNative.Invpcid(0UL, cpu->ActivePcid, vaddr);
+                }
+                if (cpu->ActiveUserPcid != 0)
+                {
+                    CpuNative.Invpcid(0UL, cpu->ActiveUserPcid, vaddr);
+                }
+                CpuNative.Invlpg(vaddr);
+            }
+            else
+            {
+                CpuNative.Invlpg(vaddr);
+                if (cpu != null && cpu->KptiUserCr3 != 0UL)
+                {
+                    cpu->KptiUserCr3 &= ~ContextTagCache.X64Cr3NoFlushBit;
+                }
+            }
+        }
+
         /// <summary>Checks whether this core has a pending shootdown bit and immediately flushes its local TLB if targeted.</summary>
         internal static void ServicePendingIfTargeted()
         {
@@ -42,14 +91,7 @@ namespace Basalt.Kernel.Arch
                     ulong* wordPtr = &pendingPtr->Words[wordIdx];
                     if ((CpuNative.VolatileReadU64(wordPtr) & bit) != 0UL)
                     {
-                        if (_fullFlush != 0u)
-                        {
-                            CpuNative.WriteCr3(CpuNative.ReadCr3());
-                        }
-                        else
-                        {
-                            CpuNative.Invlpg(_targetVaddr);
-                        }
+                        FlushLocalTlbForShootdown(cpu, _targetVaddr, _fullFlush != 0u);
                         CpuNative.AtomicAndU64(wordPtr, ~bit);
                         cpu->TlbShootdownAckCount++;
                     }
@@ -74,14 +116,8 @@ namespace Basalt.Kernel.Arch
             bool flushLocal = !CpuLocal.IsInitialized || activeCpuMask == null || CpuMask.Test(activeCpuMask, localCpu);
             if (flushLocal)
             {
-                if (fullFlush)
-                {
-                    CpuNative.WriteCr3(CpuNative.ReadCr3());
-                }
-                else
-                {
-                    CpuNative.Invlpg(vaddr);
-                }
+                CpuLocalData* localSlot = CpuLocal.IsInitialized ? CpuLocal.Current() : null;
+                FlushLocalTlbForShootdown(localSlot, vaddr, fullFlush);
             }
 
             if (!CpuLocal.IsInitialized || CpuLocal.OnlineCpuCount <= 1u)

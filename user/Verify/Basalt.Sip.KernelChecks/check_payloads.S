@@ -403,6 +403,32 @@ ChkSmpTlbCodeStart:
     ud2
 ChkSmpTlbCodeEnd:
 
+.p2align 4
+ChkSleepRevokeCodeStart:
+    mov r15, 0x00007FFFFFFF0000
+    mov r12, 0x0000008000600000
+    mov r13, rdi
+    mov r14, 0x0000008002000000
+    mov rax, qword ptr [r12]
+    mov rdx, 0xBA5A173ACAFEBEEF
+    cmp rax, rdx
+    jne .Lchk_sleep_rev_fail
+    mov dword ptr [r14 + 0], 1
+    mfence
+    mov rax, 9
+    xor edi, edi
+    mov rsi, r13
+    mov edx, 1
+    xor r10d, r10d
+    mov r8, -1
+    call r15
+    test rax, rax
+    jnz .Lchk_sleep_rev_fail
+    mov rax, qword ptr [r12]
+.Lchk_sleep_rev_fail:
+    ud2
+ChkSleepRevokeCodeEnd:
+
 .macro CHK_YMM_LANE reg, off
     vmovdqu ymmword ptr [rsp + 512], \reg
     mov rax, qword ptr [rsp + 512]
@@ -866,4 +892,14 @@ ChkQuotaWorkerStub:
 .global ChkGetQuotaWorkerStubAddr
 ChkGetQuotaWorkerStubAddr:
     lea rax, [rip + ChkQuotaWorkerStub]
+    ret
+
+.global ChkGetSleepRevokeCodeStart
+ChkGetSleepRevokeCodeStart:
+    lea rax, [rip + ChkSleepRevokeCodeStart]
+    ret
+
+.global ChkGetSleepRevokeCodeEnd
+ChkGetSleepRevokeCodeEnd:
+    lea rax, [rip + ChkSleepRevokeCodeEnd]
     ret

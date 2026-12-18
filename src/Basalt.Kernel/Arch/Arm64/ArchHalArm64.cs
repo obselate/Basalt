@@ -151,6 +151,67 @@ namespace Basalt.Kernel.Arch
             return Arm64SmpBoot.InitializeSmp(memMapBuffer, memMapSize, descriptorSize);
         }
 
+        /// <summary>Initializes per-core ARM64 ASID context-tag caches once all secondary CPUs are online.</summary>
+        /// <param name="forceKpti">Unused on ARM64 because hardware split TTBR0_EL1/TTBR1_EL1 already provides EL0/EL1 isolation.</param>
+        internal static void InitializeContextIsolationAfterSmp(bool forceKpti)
+        {
+            _ = forceKpti;
+            ContextTagCache.Reset(OnlineCpuCount);
+
+            Telemetry.Begin("smp", "context_isolation", "pass");
+            Telemetry.FieldDec("asid16", Arm64CpuFloor.Has16BitAsid ? 1UL : 0UL);
+            Telemetry.FieldDec("kpti", 0UL);
+            Telemetry.FieldDec("tag_slots", (ulong)ContextTagCache.SlotsPerCore);
+            Telemetry.End();
+        }
+
+        /// <summary>Prepares an epoch-checked ARM64 ASID-tagged TTBR0_EL1 value prior to EL0 thread dispatch.</summary>
+        /// <param name="cpu">Executing processor's <see cref="CpuLocalData"/> slot.</param>
+        /// <param name="taskId">One-based target task identifier.</param>
+        /// <param name="taskGen">Target task object generation.</param>
+        /// <param name="taskPml4Phys">Physical address of the task's EL0 root translation table.</param>
+        /// <param name="mutationEpoch">Task <c>Pml4MutationEpoch</c> captured under TaskLock.</param>
+        /// <returns>ASID-tagged TTBR0_EL1 value passed to <see cref="CpuNative.DispatchThread"/>.</returns>
+        internal static ulong PrepareTaskDispatchCr3(
+            CpuLocalData* cpu,
+            uint taskId,
+            uint taskGen,
+            ulong taskPml4Phys,
+            ulong mutationEpoch)
+        {
+            bool hit = ContextTagCache.PrepareDispatch(cpu->CpuId, taskId, taskGen, taskPml4Phys, mutationEpoch, out ushort asid);
+            ulong asidShifted = ((ulong)asid) << 48;
+            if (!hit)
+            {
+                CpuNative.TlbiAsidLocal(asidShifted);
+            }
+            return (taskPml4Phys & PageTables.AddrMask) | asidShifted;
+        }
+
+        /// <summary>No-op hook on ARM64 because TTBR0_EL1 ASID state does not require separate per-CPU KPTI CR3 slots.</summary>
+        /// <param name="cpu">Executing processor's <see cref="CpuLocalData"/> slot.</param>
+        internal static void ClearTaskDispatchCr3(CpuLocalData* cpu)
+        {
+            _ = cpu;
+        }
+
+        /// <summary>Returns the kernel root TTBR0_EL1 value (ASID 0) used when unwinding to the EL1 scheduler.</summary>
+        /// <returns>Kernel root translation table physical address with ASID 0.</returns>
+        internal static ulong GetKernelSchedulerCr3()
+        {
+            return PageTables.Pml4Physical & PageTables.AddrMask;
+        }
+
+        /// <summary>Broadcasts a full Inner-Shareable TLB invalidation and invalidates cached ASIDs on the executing processor.</summary>
+        internal static void FlushTlbLocalAll()
+        {
+            CpuNative.TlbiAllIs();
+            if (CpuLocal.IsInitialized)
+            {
+                ContextTagCache.InvalidateAllForCpu(CpuLocal.Current()->CpuId);
+            }
+        }
+
         /// <summary>Discovers PCIe endpoints, initializes GICv3 ITS and SMMUv3 hardware units, and installs default-deny STEs.</summary>
         internal static void InitializeIommuAfterSmp() => SmmuV3Hardware.InitializeAfterSmp();
 

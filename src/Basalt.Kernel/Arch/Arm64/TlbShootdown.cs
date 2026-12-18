@@ -28,6 +28,11 @@ namespace Basalt.Kernel.Arch
             if (fullFlush)
             {
                 CpuNative.TlbiAllIs();
+                uint online = CpuLocal.IsInitialized && CpuLocal.OnlineCpuCount > 0u ? CpuLocal.OnlineCpuCount : 1u;
+                for (uint c = 0u; c < online; c++)
+                {
+                    ContextTagCache.InvalidateAllForCpu(c);
+                }
             }
             else
             {

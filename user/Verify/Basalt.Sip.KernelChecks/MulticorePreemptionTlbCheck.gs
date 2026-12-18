@@ -35,6 +35,9 @@ public shared class MulticorePreemptionTlbCheck {
         if !RunIpiTlbShootdownCheck(cpuCount) {
             return false
         }
+        if !RunSleepingTaskRevokePfCheck() {
+            return false
+        }
 
         let finalOk = KernelTelemetryClient.RequestAudit()
         let totalLeaked = KernelTelemetryClient.ComputeLeakedSince(KernelTelemetryClient.BaselineFreeFrames)
@@ -395,6 +398,182 @@ public shared class MulticorePreemptionTlbCheck {
             }
         )
         KernelTelemetryClient.FieldDec("remote_acks", remoteAcks)
+        KernelTelemetryClient.FieldDec("vec", fKind)
+        KernelTelemetryClient.FieldHex("cr2", fAddr)
+        KernelTelemetryClient.FieldDec("leaked", leaked)
+        KernelTelemetryClient.EndEvent()
+        if !ok {
+            KernelTelemetryClient.RequestHalt(1UL)
+            return false
+        }
+        return true
+    }
+
+    /// Warms a sleeping child PCID/ASID TLB entry, revokes its VMO while blocked, wakes it, and proves #PF.
+    /// @returns True when the woken child faulted with #PF on the revoked address and leaked zero frames.
+    private func RunSleepingTaskRevokePfCheck() bool {
+        let _ = KernelTelemetryClient.RequestAudit()
+        let beforeFree = KernelTelemetryClient.ReadSlot(50UL)
+
+        var faultRingVmo uint64 = 0UL
+        var faultEp uint64 = 0UL
+        var faultPeer uint64 = 0UL
+        var wakeRingVmo uint64 = 0UL
+        var wakeParentEp uint64 = 0UL
+        var wakeChildEp uint64 = 0UL
+        var codeVmo uint64 = 0UL
+        var sharedVmo uint64 = 0UL
+        var targetVmo uint64 = 0UL
+        var targetGrant uint64 = 0UL
+        var mapped uint64 = 0UL
+        var childTask uint64 = 0UL
+        var childWakeHandle uint64 = 0UL
+        var setupOk = SipAbi.VmoCreate(4096UL, out faultRingVmo) == 0L
+        setupOk = setupOk && SipAbi.VmoMap(
+            0UL,
+            faultRingVmo,
+            FaultRingBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) == 0L
+        setupOk = setupOk && SipAbi.ChannelCreate(faultRingVmo, 16UL, out faultEp, out faultPeer) == 0L
+        setupOk = setupOk && SipAbi.VmoCreate(4096UL, out wakeRingVmo) == 0L
+        setupOk = setupOk && SipAbi.ChannelCreate(wakeRingVmo, 16UL, out wakeParentEp, out wakeChildEp) == 0L
+        setupOk = setupOk && ChildPeLauncher.CreateCodeVmo(
+            CheckPayloadBindings.GetSleepRevokeCodeStart(),
+            CheckPayloadBindings.GetSleepRevokeCodeEnd(),
+            out codeVmo
+        )
+        setupOk = setupOk && SipAbi.VmoCreate(4096UL, out sharedVmo) == 0L
+        setupOk = setupOk && SipAbi.VmoMap(
+            0UL,
+            sharedVmo,
+            SharedBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) == 0L
+        setupOk = setupOk && SipAbi.VmoCreate(4096UL, out targetVmo) == 0L
+        setupOk = setupOk && SipAbi.VmoMap(
+            0UL,
+            targetVmo,
+            ShootdownTargetVaddr,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) == 0L
+        setupOk = setupOk && SipAbi.VmoGrant(targetVmo, SipAbi.RightsRead | SipAbi.RightsMap, out targetGrant) == 0L
+        setupOk = setupOk && SipAbi.TaskCreateWithBootstrap(
+            SipAbi.TaskFlagBootstrapChannel | SipAbi.TaskFlagFaultTag,
+            faultEp,
+            wakeChildEp,
+            0x3A02UL,
+            out childTask,
+            out childWakeHandle
+        ) == 0L
+        setupOk = setupOk && childWakeHandle != 0UL
+        setupOk = setupOk && SipAbi.VmoMap(
+            childTask,
+            codeVmo,
+            ChildCodeBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadExec,
+            out mapped
+        ) == 0L
+        setupOk = setupOk && SipAbi.VmoMap(
+            childTask,
+            sharedVmo,
+            SharedBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) == 0L
+        setupOk = setupOk && SipAbi.VmoMap(
+            childTask,
+            targetGrant,
+            ShootdownTargetVaddr,
+            0UL,
+            4096UL,
+            SipAbi.ProtRead,
+            out mapped
+        ) == 0L
+        if !setupOk {
+            KernelTelemetryClient.FailAndHalt(StageName, "sleep_revoke_pf", 0xDEAD3301UL)
+            return false
+        }
+
+        SipAbi.WriteU64(ShootdownTargetVaddr, 0xBA5A173ACAFEBEEFUL)
+        SipAbi.MemZero(SharedBase, 64UL)
+        SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, targetVmo, ShootdownTargetVaddr, 0UL, 4096UL)
+
+        var th uint64 = 0UL
+        if SipAbi.ThreadSpawn(childTask, ChildCodeBase, 0UL, childWakeHandle, out th) != 0L {
+            KernelTelemetryClient.FailAndHalt(StageName, "sleep_revoke_pf", 0xDEAD3302UL)
+            return false
+        }
+
+        while SipAbi.ReadU32(SharedBase + 0UL) == 0U {
+            let _ = SipAbi.ThreadYield()
+        }
+        var settleIdx uint64 = 0UL
+        let _ = SipAbi.WaitSetWait(0UL, 0UL, 0UL, SipAbi.WaitAny, 2000000UL, out settleIdx)
+
+        let revSt = SipAbi.CapRevoke(targetVmo, 0UL)
+        let sigSt = SipAbi.RingSignal(wakeParentEp)
+
+        var fTask uint64 = 0UL
+        var fKind uint64 = 0UL
+        var fRip uint64 = 0UL
+        var fAddr uint64 = 0UL
+        var fTok uint64 = 0UL
+        let gotFault = ChildPeLauncher.DrainNextFaultRecord(
+            faultEp,
+            FaultRingBase,
+            out fTask,
+            out fKind,
+            out fRip,
+            out fAddr,
+            out fTok
+        )
+
+        var wIdx uint64 = 0UL
+        let _ = SipAbi.WaitSetWait(0UL, th, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
+        let _ = SipAbi.CapRevoke(th, 0UL)
+        let _ = SipAbi.CapRevoke(childTask, 0UL)
+        let _ = SipAbi.CapRevoke(targetVmo, 1UL)
+        let _ = SipAbi.CapRevoke(wakeParentEp, 0UL)
+        let _ = SipAbi.CapRevoke(wakeRingVmo, 1UL)
+        let _ = SipAbi.CapRevoke(faultEp, 0UL)
+        let _ = SipAbi.CapRevoke(faultPeer, 0UL)
+        let _ = SipAbi.VmoUnmap(0UL, faultRingVmo, FaultRingBase, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(faultRingVmo, 1UL)
+        let _ = SipAbi.VmoUnmap(0UL, sharedVmo, SharedBase, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(sharedVmo, 1UL)
+        let _ = SipAbi.CapRevoke(codeVmo, 1UL)
+
+        let leaked = KernelTelemetryClient.AuditLeakedSince(beforeFree)
+        let ok = revSt == 0L &&
+            sigSt == 0L &&
+            gotFault &&
+            fKind == 14UL &&
+            fAddr == ShootdownTargetVaddr &&
+            leaked == 0UL
+        KernelTelemetryClient.BeginEvent(
+            StageName,
+            "sleep_revoke_pf",
+            if ok {
+                "pass"
+            } else {
+                "fail"
+            }
+        )
         KernelTelemetryClient.FieldDec("vec", fKind)
         KernelTelemetryClient.FieldHex("cr2", fAddr)
         KernelTelemetryClient.FieldDec("leaked", leaked)

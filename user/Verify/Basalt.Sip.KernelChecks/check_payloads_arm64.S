@@ -883,3 +883,51 @@ ChkQuotaWorkerStub:
 ChkGetQuotaWorkerStubAddr:
     adr x0, ChkQuotaWorkerStub
     ret
+
+.p2align 4
+ChkSleepRevokeCodeStart:
+    mov x19, x0
+    movz x20, #0x0000
+    movk x20, #0x0060, lsl #16
+    movk x20, #0x0080, lsl #32
+    movz x21, #0x0000
+    movk x21, #0x0200, lsl #16
+    movk x21, #0x0080, lsl #32
+    movz x23, #0x0000
+    movk x23, #0xFFFF, lsl #16
+    movk x23, #0x7FFF, lsl #32
+
+    ldr x0, [x20]
+    movz x1, #0xBEEF
+    movk x1, #0xCAFE, lsl #16
+    movk x1, #0x173A, lsl #32
+    movk x1, #0xBA5A, lsl #48
+    cmp x0, x1
+    b.ne .Lchk_sleep_rev_fail
+
+    mov w2, #1
+    stlr w2, [x21]
+
+    mov x8, #9
+    mov x0, xzr
+    mov x1, x19
+    mov x2, #1
+    mov x3, xzr
+    mov x4, #-1
+    blr x23
+    cbnz x0, .Lchk_sleep_rev_fail
+
+    ldr x0, [x20]
+.Lchk_sleep_rev_fail:
+    udf #0
+ChkSleepRevokeCodeEnd:
+
+.global ChkGetSleepRevokeCodeStart
+ChkGetSleepRevokeCodeStart:
+    adr x0, ChkSleepRevokeCodeStart
+    ret
+
+.global ChkGetSleepRevokeCodeEnd
+ChkGetSleepRevokeCodeEnd:
+    adr x0, ChkSleepRevokeCodeEnd
+    ret

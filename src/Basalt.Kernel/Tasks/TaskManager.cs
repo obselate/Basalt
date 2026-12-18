@@ -76,6 +76,9 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Multi-word bitmask of logical CPUs currently holding this task's CR3 for targeted TLB shootdowns.</summary>
         internal CpuMask ActiveCpuMask;
 
+        /// <summary>Multi-word bitmask of logical CPUs that have ever loaded this task's page tables into a PCID or ASID slot.</summary>
+        internal CpuMask EverLoadedCpuMask;
+
         /// <summary>Physical address of the task private PML4 table.</summary>
         internal ulong Pml4Physical;
 
@@ -484,6 +487,7 @@ namespace Basalt.Kernel.Tasks
             task->TeardownFlags = 0;
             task->FaultCorrelationId = task->TaskId;
             CpuMask.Clear(&task->ActiveCpuMask);
+            CpuMask.Clear(&task->EverLoadedCpuMask);
             task->Pml4Physical = pml4;
             task->Pml4MutationEpoch = nextEpoch;
             task->UserTableFrameCount = userTableFrames;
@@ -2048,6 +2052,7 @@ namespace Basalt.Kernel.Tasks
 
                 ulong nextEpoch = task->Pml4MutationEpoch + 1UL;
                 task->Pml4MutationEpoch = nextEpoch == 0UL ? 1UL : nextEpoch;
+                ContextTagCache.InvalidateTaskAcrossMask(&task->EverLoadedCpuMask, id, KernelPlatform.GetOnlineCpuCount());
                 IrqSpinLock.Release(vlk, vTok);
             }
 
@@ -2059,7 +2064,7 @@ namespace Basalt.Kernel.Tasks
             if (task->QuotaGroupId != 0u)
             {
                 uint qg = task->QuotaGroupId;
-                ulong finalTaskFrames = (task->Pml4Physical != 0UL ? 1UL : 0UL) +
+                ulong finalTaskFrames = (task->Pml4Physical != 0UL ? PageTables.TaskRootFrameCount : 0UL) +
                                         task->UserTableFrameCount +
                                         (task->TrampolinePhys != 0UL ? 1UL : 0UL) +
                                         task->Handles.OwnedPageCount;
@@ -2089,6 +2094,7 @@ namespace Basalt.Kernel.Tasks
 
             task->ThreadCount = 0;
             CpuMask.Clear(&task->ActiveCpuMask);
+            CpuMask.Clear(&task->EverLoadedCpuMask);
             task->FrozenInspectorToken = 0;
             task->SupervisorFaultEndpointId = 0;
             task->SupervisorFaultEndpointGen = 0;

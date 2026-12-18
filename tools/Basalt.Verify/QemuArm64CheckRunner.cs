@@ -229,6 +229,18 @@ namespace Basalt.Verify
             }
             else if (runMode == "smp-preempt")
             {
+                TelemetryEvent ctxIso = TelemetryParser.RequirePass(events, "smp", "context_isolation");
+                if (ctxIso.GetUInt64("tag_slots") != 128UL || ctxIso.GetUInt64("kpti") != 0UL)
+                {
+                    throw new InvalidOperationException("ARM64 smp-preempt context_isolation telemetry mismatch");
+                }
+                TelemetryEvent sleepRev = TelemetryParser.RequirePass(events, "smp_preempt", "sleep_revoke_pf");
+                if (sleepRev.GetUInt64("vec") != 14UL ||
+                    sleepRev.GetUInt64("cr2") != 0x0000_0080_0060_0000UL ||
+                    sleepRev.GetUInt64("leaked") != 0UL)
+                {
+                    throw new InvalidOperationException("ARM64 smp-preempt sleep_revoke_pf telemetry mismatch");
+                }
                 AssertBaselineMatchedAudit(events, "smp_preempt");
                 TelemetryParser.RequirePass(events, "smp_preempt", "complete");
             }

@@ -110,6 +110,38 @@ namespace Basalt.Kernel.Arch
         /// <returns>True when all discovered processors are online.</returns>
         internal static bool InitializeSmp(byte* memMapBuffer, nuint memMapSize, nuint descriptorSize) => ArchHalBackend.InitializeSmp(memMapBuffer, memMapSize, descriptorSize);
 
+        /// <summary>Initializes per-core PCID/ASID tag caches and conditional x86_64 KPTI templates once all processors are online.</summary>
+        /// <param name="forceKpti">True when boot configuration forces KPTI active on x86_64.</param>
+        internal static void InitializeContextIsolationAfterSmp(bool forceKpti) => ArchHalBackend.InitializeContextIsolationAfterSmp(forceKpti);
+
+        /// <summary>Prepares epoch-checked PCID/ASID and optional KPTI dispatch root state for an incoming Ring-3 thread dispatch.</summary>
+        /// <param name="cpu">Executing processor's <see cref="CpuLocalData"/> slot.</param>
+        /// <param name="taskId">One-based target task identifier.</param>
+        /// <param name="taskGen">Target task object generation.</param>
+        /// <param name="taskPml4Phys">Physical address of the task's kernel-side root page table.</param>
+        /// <param name="mutationEpoch">Task <c>Pml4MutationEpoch</c> captured under TaskLock.</param>
+        /// <returns>Encoded CR3 or TTBR0_EL1 word passed to <see cref="CpuNative.DispatchThread"/>.</returns>
+        internal static ulong PrepareTaskDispatchCr3(
+            CpuLocalData* cpu,
+            uint taskId,
+            uint taskGen,
+            ulong taskPml4Phys,
+            ulong mutationEpoch)
+        {
+            return ArchHalBackend.PrepareTaskDispatchCr3(cpu, taskId, taskGen, taskPml4Phys, mutationEpoch);
+        }
+
+        /// <summary>Clears active per-CPU PCID/ASID and KPTI dispatch tracking fields upon returning to kernel scheduler context.</summary>
+        /// <param name="cpu">Executing processor's <see cref="CpuLocalData"/> slot.</param>
+        internal static void ClearTaskDispatchCr3(CpuLocalData* cpu) => ArchHalBackend.ClearTaskDispatchCr3(cpu);
+
+        /// <summary>Returns the encoded kernel root CR3 or TTBR0_EL1 word passed to <see cref="CpuNative.ReturnToCpuScheduler"/>.</summary>
+        /// <returns>Encoded kernel root table register word.</returns>
+        internal static ulong GetKernelSchedulerCr3() => ArchHalBackend.GetKernelSchedulerCr3();
+
+        /// <summary>Flushes all non-global TLB translations on the executing processor and invalidates its cached context tags.</summary>
+        internal static void FlushTlbLocalAll() => ArchHalBackend.FlushTlbLocalAll();
+
         /// <summary>Discovers PCIe endpoints and initializes hardware IOMMU default-deny isolation after SMP bring-up.</summary>
         internal static void InitializeIommuAfterSmp() => ArchHalBackend.InitializeIommuAfterSmp();
 

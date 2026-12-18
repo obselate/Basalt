@@ -113,4 +113,14 @@ public shared class CheckPayloadBindings {
     /// @returns User-executable instruction pointer of the quota and fairness worker trampoline.
     @DllImport("sip_abi", EntryPoint = "ChkGetQuotaWorkerStubAddr")
     public func GetQuotaWorkerStubAddr() uint64;
+
+    /// Returns the starting virtual address of ChkSleepRevokeCodeStart.
+    /// @returns Starting address of the sleeping-task cross-core revoke #PF verification payload.
+    @DllImport("sip_abi", EntryPoint = "ChkGetSleepRevokeCodeStart")
+    public func GetSleepRevokeCodeStart() uint64;
+
+    /// Returns the exclusive ending virtual address of ChkSleepRevokeCodeEnd.
+    /// @returns Exclusive ending address of the sleeping-task cross-core revoke #PF verification payload.
+    @DllImport("sip_abi", EntryPoint = "ChkGetSleepRevokeCodeEnd")
+    public func GetSleepRevokeCodeEnd() uint64;
 }

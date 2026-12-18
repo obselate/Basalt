@@ -125,6 +125,15 @@ AsmInvlpg:
     invlpg [rcx]
     ret
 
+.global AsmInvpcid
+AsmInvpcid:
+    sub rsp, 16
+    mov qword ptr [rsp + 0], rdx
+    mov qword ptr [rsp + 8], r8
+    invpcid rcx, xmmword ptr [rsp]
+    add rsp, 16
+    ret
+
 .global AsmZeroPage4K
 AsmZeroPage4K:
     mov r8, rdi
@@ -408,166 +417,15 @@ AsmGetCapTrampolineEnd:
     lea rax, [rip + BasaltCapTrampolineEnd]
     ret
 
-.global AsmDispatchThread
-AsmDispatchThread:
-    push rbx
-    push rbp
-    push rdi
-    push rsi
-    push r12
-    push r13
-    push r14
-    push r15
-    mov qword ptr gs:[0x30], rsp
-    mov rax, rcx
-    mov cr3, rdx
-    mov rsp, qword ptr gs:[0x08]
-    push qword ptr [rax + 0xA8]
-    push qword ptr [rax + 0xA0]
-    push qword ptr [rax + 0x98]
-    push qword ptr [rax + 0x90]
-    push qword ptr [rax + 0x88]
-    mov rcx, qword ptr [rax + 0x08]
-    mov rdx, qword ptr [rax + 0x10]
-    mov rbx, qword ptr [rax + 0x18]
-    mov rbp, qword ptr [rax + 0x20]
-    mov rsi, qword ptr [rax + 0x28]
-    mov rdi, qword ptr [rax + 0x30]
-    mov r8,  qword ptr [rax + 0x38]
-    mov r9,  qword ptr [rax + 0x40]
-    mov r10, qword ptr [rax + 0x48]
-    mov r11, qword ptr [rax + 0x50]
-    mov r12, qword ptr [rax + 0x58]
-    mov r13, qword ptr [rax + 0x60]
-    mov r14, qword ptr [rax + 0x68]
-    mov r15, qword ptr [rax + 0x70]
-    mov rax, qword ptr [rax + 0x00]
-    swapgs
-    iretq
-
-.global AsmReturnToCpuScheduler
-AsmReturnToCpuScheduler:
-    mov cr3, rdx
-    mov rsp, qword ptr gs:[0x30]
-    mov eax, ecx
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rsi
-    pop rdi
-    pop rbp
-    pop rbx
+.global AsmGetKptiTextStart
+AsmGetKptiTextStart:
+    lea rax, [rip + BasaltKptiTextStart]
     ret
 
-AsmSyscallEntry:
-    swapgs
-    mov qword ptr gs:[0x18], rsp
-    mov rsp, qword ptr gs:[0x10]
-    sub rsp, 256
-    mov qword ptr [rsp + 0x00], rax
-    mov qword ptr [rsp + 0x08], rdi
-    mov qword ptr [rsp + 0x10], rsi
-    mov qword ptr [rsp + 0x18], rdx
-    mov qword ptr [rsp + 0x20], r10
-    mov qword ptr [rsp + 0x28], r8
-    mov qword ptr [rsp + 0x30], r9
-    mov qword ptr [rsp + 0x38], rcx
-    mov qword ptr [rsp + 0x40], r11
-    mov rax, qword ptr gs:[0x18]
-    mov qword ptr [rsp + 0x48], rax
-    mov qword ptr [rsp + 0x50], rbx
-    mov qword ptr [rsp + 0x58], rbp
-    mov qword ptr [rsp + 0x60], r12
-    mov qword ptr [rsp + 0x68], r13
-    mov qword ptr [rsp + 0x70], r14
-    mov qword ptr [rsp + 0x78], r15
-    cld
-    mov rcx, rsp
-    mov rdx, qword ptr gs:[0x00]
-    sub rsp, 32
-    call BasaltSyscallFastDispatch
-    add rsp, 32
-    test eax, eax
-    jnz .Lsyscall_fast_return
-    mov qword ptr [rsp + 0x80], 0
-    mov qword ptr [rsp + 0x88], 0
-    mov qword ptr [rsp + 0x90], 0
-    mov qword ptr [rsp + 0x98], 0
-    movups xmmword ptr [rsp + 0xA0], xmm0
-    movups xmmword ptr [rsp + 0xB0], xmm1
-    movups xmmword ptr [rsp + 0xC0], xmm2
-    movups xmmword ptr [rsp + 0xD0], xmm3
-    movups xmmword ptr [rsp + 0xE0], xmm4
-    movups xmmword ptr [rsp + 0xF0], xmm5
-    mov rcx, rsp
-    sub rsp, 32
-    call BasaltSyscallDispatch
-    add rsp, 32
-    movups xmm0, xmmword ptr [rsp + 0xA0]
-    movups xmm1, xmmword ptr [rsp + 0xB0]
-    movups xmm2, xmmword ptr [rsp + 0xC0]
-    movups xmm3, xmmword ptr [rsp + 0xD0]
-    movups xmm4, xmmword ptr [rsp + 0xE0]
-    movups xmm5, xmmword ptr [rsp + 0xF0]
-    mov rdi, qword ptr [rsp + 0x08]
-    mov rsi, qword ptr [rsp + 0x10]
-    mov rbx, qword ptr [rsp + 0x50]
-    mov rbp, qword ptr [rsp + 0x58]
-    mov r12, qword ptr [rsp + 0x60]
-    mov r13, qword ptr [rsp + 0x68]
-    mov r14, qword ptr [rsp + 0x70]
-    mov r15, qword ptr [rsp + 0x78]
-    mov rax, qword ptr [rsp + 0x80]
-    mov rdx, qword ptr [rsp + 0x88]
-    mov r8,  qword ptr [rsp + 0x90]
-    mov rcx, qword ptr [rsp + 0x38]
-    mov r11, qword ptr [rsp + 0x40]
-    and r11, 0x00240CD5
-    or  r11, 0x00000202
-    mov r9, rcx
-    shr r9, 47
-    test r9, r9
-    jnz .Lsyscall_iret_return
-    mov r9, qword ptr [rsp + 0x48]
-    shr r9, 47
-    test r9, r9
-    jnz .Lsyscall_iret_return
-    xor r10d, r10d
-    mov rsp, qword ptr [rsp + 0x48]
-    swapgs
-    sysretq
-.Lsyscall_fast_return:
-    mov rax, qword ptr [rsp + 0x80]
-    mov rdx, qword ptr [rsp + 0x88]
-    mov r8,  qword ptr [rsp + 0x90]
-    mov rcx, qword ptr [rsp + 0x38]
-    mov r11, qword ptr [rsp + 0x40]
-    and r11, 0x00240CD5
-    or  r11, 0x00000202
-    xor r9d, r9d
-    xor r10d, r10d
-    mov rsp, qword ptr [rsp + 0x48]
-    swapgs
-    sysretq
-.Lsyscall_iret_return:
-    mov r9, rcx
-    shr r9, 47
-    test r9, r9
-    jz .Lsyscall_iret_rip_ok
-    xor ecx, ecx
-.Lsyscall_iret_rip_ok:
-    mov r10, qword ptr [rsp + 0x48]
-    mov rsp, qword ptr gs:[0x08]
-    push 0x1B
-    push r10
-    push r11
-    push 0x23
-    push rcx
-    xor r9d, r9d
-    xor r10d, r10d
-    swapgs
-    iretq
+.global AsmGetKptiTextEnd
+AsmGetKptiTextEnd:
+    lea rax, [rip + BasaltKptiTextEnd]
+    ret
 
 BasaltCapTrampolineStart:
     syscall
@@ -795,6 +653,197 @@ memmove:
     pop rdi
     ret
 
+.p2align 12
+BasaltKptiTextStart:
+
+.global AsmDispatchThread
+AsmDispatchThread:
+    push rbx
+    push rbp
+    push rdi
+    push rsi
+    push r12
+    push r13
+    push r14
+    push r15
+    mov qword ptr gs:[0x30], rsp
+    mov r10, rdx
+    mov rax, rcx
+    mov rsp, qword ptr gs:[0x08]
+    push qword ptr [rax + 0xA8]
+    push qword ptr [rax + 0xA0]
+    push qword ptr [rax + 0x98]
+    push qword ptr [rax + 0x90]
+    push qword ptr [rax + 0x88]
+    push qword ptr [rax + 0x00]
+    push qword ptr [rax + 0x48]
+    mov rcx, qword ptr [rax + 0x08]
+    mov rdx, qword ptr [rax + 0x10]
+    mov rbx, qword ptr [rax + 0x18]
+    mov rbp, qword ptr [rax + 0x20]
+    mov rsi, qword ptr [rax + 0x28]
+    mov rdi, qword ptr [rax + 0x30]
+    mov r8,  qword ptr [rax + 0x38]
+    mov r9,  qword ptr [rax + 0x40]
+    mov r11, qword ptr [rax + 0x50]
+    mov r12, qword ptr [rax + 0x58]
+    mov r13, qword ptr [rax + 0x60]
+    mov r14, qword ptr [rax + 0x68]
+    mov r15, qword ptr [rax + 0x70]
+    mov cr3, r10
+    pop r10
+    pop rax
+    swapgs
+    iretq
+
+.global AsmReturnToCpuScheduler
+AsmReturnToCpuScheduler:
+    xor eax, eax
+    mov qword ptr gs:[0x80], rax
+    mov qword ptr gs:[0x88], rax
+    mov cr3, rdx
+    mov rsp, qword ptr gs:[0x30]
+    mov eax, ecx
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rsi
+    pop rdi
+    pop rbp
+    pop rbx
+    ret
+
+AsmSyscallEntry:
+    swapgs
+    mov qword ptr gs:[0x18], rsp
+    mov rsp, qword ptr gs:[0x80]
+    test rsp, rsp
+    jz .Lsyscall_kpti_enter_skip
+    mov cr3, rsp
+.Lsyscall_kpti_enter_skip:
+    mov rsp, qword ptr gs:[0x10]
+    sub rsp, 256
+    mov qword ptr [rsp + 0x00], rax
+    mov qword ptr [rsp + 0x08], rdi
+    mov qword ptr [rsp + 0x10], rsi
+    mov qword ptr [rsp + 0x18], rdx
+    mov qword ptr [rsp + 0x20], r10
+    mov qword ptr [rsp + 0x28], r8
+    mov qword ptr [rsp + 0x30], r9
+    mov qword ptr [rsp + 0x38], rcx
+    mov qword ptr [rsp + 0x40], r11
+    mov rax, qword ptr gs:[0x18]
+    mov qword ptr [rsp + 0x48], rax
+    mov qword ptr [rsp + 0x50], rbx
+    mov qword ptr [rsp + 0x58], rbp
+    mov qword ptr [rsp + 0x60], r12
+    mov qword ptr [rsp + 0x68], r13
+    mov qword ptr [rsp + 0x70], r14
+    mov qword ptr [rsp + 0x78], r15
+    cld
+    mov rcx, rsp
+    mov rdx, qword ptr gs:[0x00]
+    sub rsp, 32
+    call BasaltSyscallFastDispatch
+    add rsp, 32
+    test eax, eax
+    jnz .Lsyscall_fast_return
+    mov qword ptr [rsp + 0x80], 0
+    mov qword ptr [rsp + 0x88], 0
+    mov qword ptr [rsp + 0x90], 0
+    mov qword ptr [rsp + 0x98], 0
+    movups xmmword ptr [rsp + 0xA0], xmm0
+    movups xmmword ptr [rsp + 0xB0], xmm1
+    movups xmmword ptr [rsp + 0xC0], xmm2
+    movups xmmword ptr [rsp + 0xD0], xmm3
+    movups xmmword ptr [rsp + 0xE0], xmm4
+    movups xmmword ptr [rsp + 0xF0], xmm5
+    mov rcx, rsp
+    sub rsp, 32
+    call BasaltSyscallDispatch
+    add rsp, 32
+    movups xmm0, xmmword ptr [rsp + 0xA0]
+    movups xmm1, xmmword ptr [rsp + 0xB0]
+    movups xmm2, xmmword ptr [rsp + 0xC0]
+    movups xmm3, xmmword ptr [rsp + 0xD0]
+    movups xmm4, xmmword ptr [rsp + 0xE0]
+    movups xmm5, xmmword ptr [rsp + 0xF0]
+    mov rdi, qword ptr [rsp + 0x08]
+    mov rsi, qword ptr [rsp + 0x10]
+    mov rbx, qword ptr [rsp + 0x50]
+    mov rbp, qword ptr [rsp + 0x58]
+    mov r12, qword ptr [rsp + 0x60]
+    mov r13, qword ptr [rsp + 0x68]
+    mov r14, qword ptr [rsp + 0x70]
+    mov r15, qword ptr [rsp + 0x78]
+    mov rax, qword ptr [rsp + 0x80]
+    mov rdx, qword ptr [rsp + 0x88]
+    mov r8,  qword ptr [rsp + 0x90]
+    mov rcx, qword ptr [rsp + 0x38]
+    mov r11, qword ptr [rsp + 0x40]
+    and r11, 0x00240CD5
+    or  r11, 0x00000202
+    mov r9, rcx
+    shr r9, 47
+    test r9, r9
+    jnz .Lsyscall_iret_return
+    mov r9, qword ptr [rsp + 0x48]
+    shr r9, 47
+    test r9, r9
+    jnz .Lsyscall_iret_return
+    mov rsp, qword ptr [rsp + 0x48]
+    mov r9, qword ptr gs:[0x88]
+    test r9, r9
+    jz .Lsyscall_kpti_exit_skip
+    mov cr3, r9
+.Lsyscall_kpti_exit_skip:
+    xor r9d, r9d
+    xor r10d, r10d
+    swapgs
+    sysretq
+.Lsyscall_fast_return:
+    mov rax, qword ptr [rsp + 0x80]
+    mov rdx, qword ptr [rsp + 0x88]
+    mov r8,  qword ptr [rsp + 0x90]
+    mov rcx, qword ptr [rsp + 0x38]
+    mov r11, qword ptr [rsp + 0x40]
+    and r11, 0x00240CD5
+    or  r11, 0x00000202
+    mov rsp, qword ptr [rsp + 0x48]
+    mov r9, qword ptr gs:[0x88]
+    test r9, r9
+    jz .Lsyscall_fast_kpti_exit_skip
+    mov cr3, r9
+.Lsyscall_fast_kpti_exit_skip:
+    xor r9d, r9d
+    xor r10d, r10d
+    swapgs
+    sysretq
+.Lsyscall_iret_return:
+    mov r9, rcx
+    shr r9, 47
+    test r9, r9
+    jz .Lsyscall_iret_rip_ok
+    xor ecx, ecx
+.Lsyscall_iret_rip_ok:
+    mov r10, qword ptr [rsp + 0x48]
+    mov rsp, qword ptr gs:[0x08]
+    push 0x1B
+    push r10
+    push r11
+    push 0x23
+    push rcx
+    mov r9, qword ptr gs:[0x88]
+    test r9, r9
+    jz .Lsyscall_iret_kpti_exit_skip
+    mov cr3, r9
+.Lsyscall_iret_kpti_exit_skip:
+    xor r9d, r9d
+    xor r10d, r10d
+    swapgs
+    iretq
+
 isr_common_stub:
     push r15
     push r14
@@ -834,6 +883,18 @@ isr_common_stub:
     swapgs
     mov r12d, 1
 .Lisr_from_ring0:
+    xor r13d, r13d
+    mov rbx, qword ptr gs:[0x80]
+    test rbx, rbx
+    jz .Lisr_kpti_enter_skip
+    mov rax, cr3
+    mov rdx, qword ptr gs:[0x88]
+    btr rdx, 63
+    cmp rax, rdx
+    jne .Lisr_kpti_enter_skip
+    mov r13d, 1
+    mov cr3, rbx
+.Lisr_kpti_enter_skip:
     sub rsp, 96
     movups xmmword ptr [rsp + 0x00], xmm0
     movups xmmword ptr [rsp + 0x10], xmm1
@@ -854,6 +915,13 @@ isr_common_stub:
     movups xmm4, xmmword ptr [rsp + 0x40]
     movups xmm5, xmmword ptr [rsp + 0x50]
     add rsp, 96
+    test r13d, r13d
+    jz .Lisr_kpti_exit_skip
+    mov rax, qword ptr gs:[0x88]
+    test rax, rax
+    jz .Lisr_kpti_exit_skip
+    mov cr3, rax
+.Lisr_kpti_exit_skip:
     test r12d, r12d
     jz .Lisr_to_ring0
     swapgs
@@ -897,6 +965,9 @@ isr_stub_\num:
     EMIT_ISR_STUB %vec
     .set vec, vec + 1
 .endr
+
+.p2align 12
+BasaltKptiTextEnd:
 
 .section .rdata,"dr"
 .p2align 2
