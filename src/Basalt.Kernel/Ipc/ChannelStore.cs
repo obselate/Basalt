@@ -633,6 +633,25 @@ namespace Basalt.Kernel.Ipc
         /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
         internal static KernelStatus Signal(TaskControlBlock* caller, ulong endpointHandle, ulong nowTsc)
         {
+            return Signal(caller, endpointHandle, nowTsc, out _, out _);
+        }
+
+        /// <summary>Signals the peer endpoint of <paramref name="endpointHandle"/>, wakes matching blocked waiters, and reports any sole woken peer eligible for bounded direct handoff (Call 5).</summary>
+        /// <param name="caller">Task invoking RingSignal.</param>
+        /// <param name="endpointHandle">Capability handle to the sender's channel endpoint.</param>
+        /// <param name="nowTsc">Current monotonic TSC reading.</param>
+        /// <param name="handoffThreadId">Receives the one-based thread identifier of the sole woken peer, or 0 when zero or multiple waiters woke.</param>
+        /// <param name="handoffThreadGen">Receives the object generation of <paramref name="handoffThreadId"/>, or 0.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
+        internal static KernelStatus Signal(
+            TaskControlBlock* caller,
+            ulong endpointHandle,
+            ulong nowTsc,
+            out uint handoffThreadId,
+            out uint handoffThreadGen)
+        {
+            handoffThreadId = 0u;
+            handoffThreadGen = 0u;
             if (caller == null)
             {
                 return KernelStatus.InvalidArgument;
@@ -641,7 +660,7 @@ namespace Basalt.Kernel.Ipc
             fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
             {
                 SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
-                KernelStatus status = SignalLocked(caller, endpointHandle, nowTsc);
+                KernelStatus status = SignalLocked(caller, endpointHandle, nowTsc, out handoffThreadId, out handoffThreadGen);
                 IrqSpinLock.Release(tlk, tTok);
                 return status;
             }
@@ -731,13 +750,22 @@ namespace Basalt.Kernel.Ipc
             return KernelStatus.TimedOut;
         }
 
-        /// <summary>Sets the peer doorbell flag and wakes satisfied waiters while holding TaskLock.</summary>
+        /// <summary>Sets the peer doorbell flag, wakes satisfied waiters, and reports any sole woken peer while holding TaskLock.</summary>
         /// <param name="caller">Task invoking RingSignal.</param>
         /// <param name="endpointHandle">Sender channel endpoint handle.</param>
         /// <param name="nowTsc">Current monotonic TSC value.</param>
+        /// <param name="handoffThreadId">Receives the sole woken peer thread identifier, or 0.</param>
+        /// <param name="handoffThreadGen">Receives the sole woken peer object generation, or 0.</param>
         /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
-        private static KernelStatus SignalLocked(TaskControlBlock* caller, ulong endpointHandle, ulong nowTsc)
+        private static KernelStatus SignalLocked(
+            TaskControlBlock* caller,
+            ulong endpointHandle,
+            ulong nowTsc,
+            out uint handoffThreadId,
+            out uint handoffThreadGen)
         {
+            handoffThreadId = 0u;
+            handoffThreadGen = 0u;
             if (!TaskManager.IsTaskAliveLocked(caller) ||
                 !TaskManager.TryResolveHandleLocked(caller, endpointHandle, ObjectKind.Channel, out CapabilitySlot* epSlot))
             {
@@ -767,7 +795,12 @@ namespace Basalt.Kernel.Ipc
             }
 
             peer->SignalPending = 1u;
-            WakeSatisfiedWaitersLocked(nowTsc);
+            WakeSatisfiedWaitersLocked(nowTsc, out uint wokenCount, out uint lastWokenTid, out uint lastWokenGen);
+            if (wokenCount == 1u && lastWokenTid != 0u && lastWokenGen != 0u)
+            {
+                handoffThreadId = lastWokenTid;
+                handoffThreadGen = lastWokenGen;
+            }
             return KernelStatus.Ok;
         }
 
@@ -1759,6 +1792,24 @@ namespace Basalt.Kernel.Ipc
         /// <returns>Earliest remaining active deadline across all still-blocked waiters, or <see cref="TicklessPolicy.NoDeadline"/>.</returns>
         internal static ulong WakeSatisfiedWaitersLocked(ulong nowTsc)
         {
+            return WakeSatisfiedWaitersLocked(nowTsc, out _, out _, out _);
+        }
+
+        /// <summary>Scans active blocked waiters while holding TaskLock, waking satisfied or timed-out entries and reporting non-timeout wakeup counts.</summary>
+        /// <param name="nowTsc">Current monotonic TSC value.</param>
+        /// <param name="wokenCount">Receives the count of waiters woken by satisfied predicates with <see cref="KernelStatus.Ok"/>.</param>
+        /// <param name="lastWokenThreadId">Receives the one-based thread identifier of the most recently woken satisfied waiter, or 0.</param>
+        /// <param name="lastWokenGen">Receives the object generation of <paramref name="lastWokenThreadId"/>, or 0.</param>
+        /// <returns>Earliest remaining active deadline across all still-blocked waiters, or <see cref="TicklessPolicy.NoDeadline"/>.</returns>
+        internal static ulong WakeSatisfiedWaitersLocked(
+            ulong nowTsc,
+            out uint wokenCount,
+            out uint lastWokenThreadId,
+            out uint lastWokenGen)
+        {
+            wokenCount = 0u;
+            lastWokenThreadId = 0u;
+            lastWokenGen = 0u;
             ulong* earliestPtr = (ulong*)Unsafe.AsPointer(ref _earliestTimedDeadlineTsc);
             if (_activeWaiterCount == 0u)
             {
@@ -1787,7 +1838,13 @@ namespace Basalt.Kernel.Ipc
                         uint tid = ws->ThreadId;
                         uint cpu = ws->WaiterCpuId;
                         DeactivateWaitSlotLocked(ws);
-                        TaskManager.DeliverWaitWakeup(tid, cpu, st, idx, nowTsc);
+                        uint wokenGen = TaskManager.DeliverWaitWakeup(tid, cpu, st, idx, nowTsc);
+                        if (st == KernelStatus.Ok && wokenGen != 0u)
+                        {
+                            wokenCount++;
+                            lastWokenThreadId = tid;
+                            lastWokenGen = wokenGen;
+                        }
                         continue;
                     }
 

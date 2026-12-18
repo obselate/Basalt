@@ -20,6 +20,9 @@ namespace Basalt.Kernel.Sched
         /// <summary>Cumulative count of Ring-3 hardware timer preemptions observed across all online cores.</summary>
         internal static uint TotalTimerPreemptions;
 
+        /// <summary>Cumulative count of bounded same-core direct thread handoffs executed across all online cores.</summary>
+        internal static uint TotalDirectHandoffs;
+
         /// <summary>Resets all per-CPU runqueues, timers, and calibrated slice durations after SMP bring-up.</summary>
         internal static void Initialize()
         {
@@ -27,10 +30,12 @@ namespace Basalt.Kernel.Sched
             TicklessPolicy.SetActiveCpuCount(ArchHal.OnlineCpuCount);
             fixed (uint* t = &TotalTimerIrqs)
             fixed (uint* p = &TotalTimerPreemptions)
+            fixed (uint* h = &TotalDirectHandoffs)
             fixed (CpuMask* m = &ActiveRunningCpuMask)
             {
                 CpuNative.VolatileWriteU32(t, 0u);
                 CpuNative.VolatileWriteU32(p, 0u);
+                CpuNative.VolatileWriteU32(h, 0u);
                 CpuMask.Clear(m, CpuMask.WordCount);
             }
 
@@ -290,6 +295,11 @@ namespace Basalt.Kernel.Sched
             {
                 nextWaitDeadline = ChannelStore.WakeExpiredWaitersAndGetEarliestDeadline(now);
             }
+            ulong chainDeadlineTsc = now + QuantumTscTicks;
+            if (chainDeadlineTsc < now)
+            {
+                chainDeadlineTsc = TicklessPolicy.NoDeadline - 1UL;
+            }
             if (TicklessPolicy.ComputeNextTimerDeadline(
                 remainingLocal + 1u,
                 now,
@@ -304,8 +314,74 @@ namespace Basalt.Kernel.Sched
                 ArchHal.DisarmTimer();
             }
 
+            uint handoffHops = 0u;
             ThreadRunOutcome outcome = ThreadManager.RunThread(thread, out uint executedGen);
             ArchHal.DisarmTimer();
+
+            while (outcome == ThreadRunOutcome.Blocked)
+            {
+                if (!TicklessPolicy.TryConsumeDirectHandoffHint(cpuId, thread->ThreadId, out uint nextTid, out uint nextGen) ||
+                    nextTid == 0u ||
+                    nextTid == thread->ThreadId)
+                {
+                    break;
+                }
+                if (cpuId == 0u && RootBootHandoff.HasPendingSystemCommand())
+                {
+                    break;
+                }
+                ulong handoffNow = ArchHal.ReadCycleCounter();
+                if (!TicklessPolicy.CanContinueDirectHandoff(handoffHops, handoffNow, chainDeadlineTsc, QuantumTscTicks))
+                {
+                    break;
+                }
+                if (nextWaitDeadline != TicklessPolicy.NoDeadline && handoffNow >= nextWaitDeadline)
+                {
+                    break;
+                }
+                ThreadControlBlock* nextThread = ThreadManager.GetThreadById(nextTid);
+                if (nextThread == null || nextThread->State != ThreadState.Ready || nextThread->ObjectGeneration != nextGen)
+                {
+                    break;
+                }
+                if (!TicklessPolicy.TryClaimDirectHandoff(cpuId, nextTid))
+                {
+                    break;
+                }
+                if (nextThread->State != ThreadState.Ready || nextThread->ObjectGeneration != nextGen)
+                {
+                    if (nextThread->State == ThreadState.Ready)
+                    {
+                        TicklessPolicy.Enqueue(cpuId, nextThread->ThreadId);
+                    }
+                    break;
+                }
+
+                handoffHops++;
+                fixed (uint* dh = &TotalDirectHandoffs)
+                {
+                    CpuNative.AtomicFetchAddU32(dh, 1u);
+                }
+
+                ulong targetDeadline = chainDeadlineTsc;
+                if (nextWaitDeadline != TicklessPolicy.NoDeadline && nextWaitDeadline < targetDeadline)
+                {
+                    targetDeadline = nextWaitDeadline;
+                }
+                if (HasAnyQueuedRunnableThreads() || nextWaitDeadline != TicklessPolicy.NoDeadline)
+                {
+                    ArchHal.ArmOneShotDeadline(targetDeadline);
+                }
+                else
+                {
+                    ArchHal.DisarmTimer();
+                }
+
+                thread = nextThread;
+                outcome = ThreadManager.RunThread(thread, out executedGen);
+                ArchHal.DisarmTimer();
+            }
+            TicklessPolicy.ClearDirectHandoffHint(cpuId);
 
             if (outcome == ThreadRunOutcome.Exited)
             {
@@ -367,6 +443,16 @@ namespace Basalt.Kernel.Sched
             fixed (uint* p = &TotalTimerPreemptions)
             {
                 return CpuNative.VolatileReadU32(p);
+            }
+        }
+
+        /// <summary>Reads the total bounded same-core direct thread handoff count atomically across all cores.</summary>
+        /// <returns>Current global direct thread handoff count.</returns>
+        internal static uint ReadTotalDirectHandoffs()
+        {
+            fixed (uint* h = &TotalDirectHandoffs)
+            {
+                return CpuNative.VolatileReadU32(h);
             }
         }
     }

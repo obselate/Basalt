@@ -28,8 +28,17 @@ namespace Basalt.Kernel.Sched
         /// <summary>Non-zero while a sleep-credit-boosted woken thread sits at the head of this core's runqueue.</summary>
         internal uint BoostWakePending;
 
+        /// <summary>One-based thread identifier of the caller that recorded a same-core direct handoff hint via Call 5, or 0.</summary>
+        internal uint PendingHandoffSourceThreadId;
+
+        /// <summary>One-based thread identifier of the single blocked peer woken by Call 5 for same-core direct handoff, or 0.</summary>
+        internal uint PendingHandoffTargetThreadId;
+
+        /// <summary>Expected thread object generation of <see cref="PendingHandoffTargetThreadId"/>.</summary>
+        internal uint PendingHandoffTargetGen;
+
         /// <summary>Cache-line padding ensuring adjacent per-core queues never share a 64-byte line.</summary>
-        internal fixed uint CacheLinePad[9];
+        internal fixed uint CacheLinePad[6];
     }
 
     /// <summary>16-byte per-thread intrusive doubly-linked runqueue node enabling O(1) enqueue, pop, and cross-core removal.</summary>
@@ -66,6 +75,9 @@ namespace Basalt.Kernel.Sched
 
         /// <summary>Maximum consecutive front-enqueued wakeups permitted before forcing a tail enqueue to prevent starvation.</summary>
         internal const uint MaxConsecutiveFrontEnqueues = 8u;
+
+        /// <summary>Maximum chained same-core direct thread handoffs permitted within one donated slice before returning to the scheduler.</summary>
+        internal const uint MaxDirectHandoffHops = 4u;
 
         /// <summary>Dynamic per-epoch thread node capacity supported by the intrusive runqueues.</summary>
         internal static int QueueCapacity;
@@ -181,6 +193,9 @@ namespace Basalt.Kernel.Sched
                 q->TailThreadId = 0u;
                 q->Count = 0u;
                 q->ConsecutiveFrontEnqueues = 0u;
+                q->PendingHandoffSourceThreadId = 0u;
+                q->PendingHandoffTargetThreadId = 0u;
+                q->PendingHandoffTargetGen = 0u;
                 KernelPlatform.AtomicStoreReleaseU32(&q->BoostWakePending, 0u);
                 IrqSpinLock.Release(&q->Lock, tok);
             }
@@ -679,6 +694,142 @@ namespace Basalt.Kernel.Sched
             }
             ulong combined = liveDelta + consumedSliceCycles;
             return combined < liveDelta || combined >= threshold;
+        }
+
+        /// <summary>Records a single-waiter direct handoff candidate on <paramref name="cpuId"/> after Call 5 wakes a blocked peer.</summary>
+        /// <param name="cpuId">Executing logical processor index.</param>
+        /// <param name="sourceThreadId">One-based thread identifier of the signaling caller.</param>
+        /// <param name="targetThreadId">One-based thread identifier of the woken peer.</param>
+        /// <param name="targetGen">Object generation of <paramref name="targetThreadId"/> captured at wakeup.</param>
+        internal static void SetDirectHandoffHint(uint cpuId, uint sourceThreadId, uint targetThreadId, uint targetGen)
+        {
+            EnsureInitialized();
+            if (_queuesPhys == 0UL || cpuId >= (uint)MaxCpus || sourceThreadId == 0u || targetThreadId == 0u || targetGen == 0u)
+            {
+                return;
+            }
+            CoreRunQueue* q = GetQueuePtr(cpuId);
+            q->PendingHandoffSourceThreadId = sourceThreadId;
+            q->PendingHandoffTargetThreadId = targetThreadId;
+            q->PendingHandoffTargetGen = targetGen;
+        }
+
+        /// <summary>Clears any pending direct handoff hint recorded on <paramref name="cpuId"/>.</summary>
+        /// <param name="cpuId">Executing logical processor index.</param>
+        internal static void ClearDirectHandoffHint(uint cpuId)
+        {
+            EnsureInitialized();
+            if (_queuesPhys == 0UL || cpuId >= (uint)MaxCpus)
+            {
+                return;
+            }
+            CoreRunQueue* q = GetQueuePtr(cpuId);
+            q->PendingHandoffSourceThreadId = 0u;
+            q->PendingHandoffTargetThreadId = 0u;
+            q->PendingHandoffTargetGen = 0u;
+        }
+
+        /// <summary>Consumes and clears a pending direct handoff hint on <paramref name="cpuId"/> if it belongs to <paramref name="sourceThreadId"/>.</summary>
+        /// <param name="cpuId">Executing logical processor index.</param>
+        /// <param name="sourceThreadId">One-based thread identifier that just blocked in WaitSetWait.</param>
+        /// <param name="targetThreadId">Receives the candidate peer thread identifier on success.</param>
+        /// <param name="targetGen">Receives the expected object generation of <paramref name="targetThreadId"/>.</param>
+        /// <returns>True when a valid handoff candidate was recorded by <paramref name="sourceThreadId"/>.</returns>
+        internal static bool TryConsumeDirectHandoffHint(uint cpuId, uint sourceThreadId, out uint targetThreadId, out uint targetGen)
+        {
+            targetThreadId = 0u;
+            targetGen = 0u;
+            EnsureInitialized();
+            if (_queuesPhys == 0UL || cpuId >= (uint)MaxCpus || sourceThreadId == 0u)
+            {
+                return false;
+            }
+            CoreRunQueue* q = GetQueuePtr(cpuId);
+            uint src = q->PendingHandoffSourceThreadId;
+            uint tgt = q->PendingHandoffTargetThreadId;
+            uint gen = q->PendingHandoffTargetGen;
+            q->PendingHandoffSourceThreadId = 0u;
+            q->PendingHandoffTargetThreadId = 0u;
+            q->PendingHandoffTargetGen = 0u;
+            if (src != sourceThreadId || tgt == 0u || gen == 0u)
+            {
+                return false;
+            }
+            targetThreadId = tgt;
+            targetGen = gen;
+            return true;
+        }
+
+        /// <summary>Evaluates whether a direct handoff chain may continue under the 4-hop cap and remaining donated slice deadline.</summary>
+        /// <param name="hopsCompleted">Number of chained handoffs already completed in the current slice.</param>
+        /// <param name="nowTsc">Current monotonic cycle counter reading.</param>
+        /// <param name="chainDeadlineTsc">Fixed slice expiration deadline captured when the root thread began running.</param>
+        /// <param name="quantumTscTicks">Contended scheduler slice duration in architectural cycles.</param>
+        /// <returns>True when another bounded direct handoff is permitted.</returns>
+        internal static bool CanContinueDirectHandoff(uint hopsCompleted, ulong nowTsc, ulong chainDeadlineTsc, ulong quantumTscTicks)
+        {
+            if (hopsCompleted >= MaxDirectHandoffHops)
+            {
+                return false;
+            }
+            if (chainDeadlineTsc <= nowTsc)
+            {
+                return false;
+            }
+            ulong minRemaining = quantumTscTicks >= 16UL ? (quantumTscTicks >> 4) : 1UL;
+            return (chainDeadlineTsc - nowTsc) >= minRemaining;
+        }
+
+        /// <summary>Atomically claims <paramref name="targetThreadId"/> for same-core direct handoff only when zero older runnable threads are queued.</summary>
+        /// <param name="localCpuId">Executing logical processor index.</param>
+        /// <param name="targetThreadId">One-based woken peer thread identifier to claim.</param>
+        /// <returns>True when <paramref name="targetThreadId"/> was popped without bypassing any older runnable thread.</returns>
+        internal static bool TryClaimDirectHandoff(uint localCpuId, uint targetThreadId)
+        {
+            EnsureInitialized();
+            if (_queuesPhys == 0UL || localCpuId >= (uint)MaxCpus || targetThreadId == 0u || targetThreadId > (uint)QueueCapacity)
+            {
+                return false;
+            }
+
+            CoreRunQueue* localQ = GetQueuePtr(localCpuId);
+            SpinLockToken localTok = IrqSpinLock.Acquire(&localQ->Lock, LockRank.Scheduler);
+            if (localQ->Count == 1u && localQ->HeadThreadId == targetThreadId)
+            {
+                uint popped = PopHeadLocked(localQ);
+                IrqSpinLock.Release(&localQ->Lock, localTok);
+                return popped == targetThreadId;
+            }
+            if (localQ->Count > 0u)
+            {
+                IrqSpinLock.Release(&localQ->Lock, localTok);
+                return false;
+            }
+            IrqSpinLock.Release(&localQ->Lock, localTok);
+
+            RunQueueNode* node = GetNodePtr(targetThreadId);
+            uint qPlusOne = KernelPlatform.AtomicLoadAcquireU32(&node->QueuedCpuPlusOne);
+            if (qPlusOne == 0u)
+            {
+                return false;
+            }
+            uint remoteCpu = qPlusOne - 1u;
+            if (remoteCpu == localCpuId || remoteCpu >= (uint)MaxCpus)
+            {
+                return false;
+            }
+            CoreRunQueue* remoteQ = GetQueuePtr(remoteCpu);
+            SpinLockToken remoteTok = IrqSpinLock.Acquire(&remoteQ->Lock, LockRank.Scheduler);
+            if (KernelPlatform.AtomicLoadAcquireU32(&node->QueuedCpuPlusOne) == qPlusOne &&
+                remoteQ->Count == 1u &&
+                remoteQ->HeadThreadId == targetThreadId)
+            {
+                uint popped = PopHeadLocked(remoteQ);
+                IrqSpinLock.Release(&remoteQ->Lock, remoteTok);
+                return popped == targetThreadId;
+            }
+            IrqSpinLock.Release(&remoteQ->Lock, remoteTok);
+            return false;
         }
     }
 }

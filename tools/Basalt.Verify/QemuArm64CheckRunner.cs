@@ -288,6 +288,15 @@ namespace Basalt.Verify
                     throw new InvalidOperationException("ARM64 quota_fairness wakeup_and_antigaming telemetry mismatch");
                 }
                 Console.WriteLine($"[VERIFY] QEMU ARM64 mode=quota-fairness wakeup p50={wake.GetUInt64("p50_cycles")} p99={wake.GetUInt64("p99_cycles")} adv_p50={wake.GetUInt64("adv_p50_cycles")} quantum={quantumCycles}");
+                TelemetryEvent handoffEv = TelemetryParser.RequirePass(events, "quota_fairness", "direct_handoff_starvation");
+                if (handoffEv.GetUInt64("handoffs") == 0 ||
+                    handoffEv.GetUInt64("victim_iters") < 16 ||
+                    handoffEv.GetUInt64("p50_cycles") >= (quantumCycles / 2UL) ||
+                    handoffEv.GetUInt64("leaked") != 0)
+                {
+                    throw new InvalidOperationException("ARM64 quota_fairness direct_handoff_starvation telemetry mismatch");
+                }
+                Console.WriteLine($"[VERIFY] QEMU ARM64 mode=quota-fairness direct_handoff handoffs={handoffEv.GetUInt64("handoffs")} fast_rounds={handoffEv.GetUInt64("fast_rounds")} victim_iters={handoffEv.GetUInt64("victim_iters")} p50={handoffEv.GetUInt64("p50_cycles")}");
                 AssertBaselineMatchedAudit(events, "quota_fairness");
                 TelemetryParser.RequirePass(events, "quota_fairness", "complete");
             }

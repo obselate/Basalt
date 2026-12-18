@@ -32,9 +32,18 @@ public shared class QuotaAndFairnessCheck {
     /// Worker role constant for colluding ping-pong attacker B.
     private const WorkerPingPongB uint64 = 5UL
 
-    /// Executes subtree quota containment and adversarial wakeup-fairness gates with zero leaks.
+    /// Worker role constant for tight zero-work direct-handoff ping-pong thread A.
+    private const WorkerFastPingPongA uint64 = 6UL
+
+    /// Worker role constant for tight zero-work direct-handoff ping-pong thread B.
+    private const WorkerFastPingPongB uint64 = 7UL
+
+    /// Worker role constant for an innocent victim compute thread guarded against ping-pong starvation.
+    private const WorkerVictim uint64 = 8UL
+
+    /// Executes subtree quota containment, wakeup-fairness, and direct-handoff starvation gates with zero leaks.
     /// @param bootInfoVaddr Mapped BasaltBootInfo virtual base address.
-    /// @returns True when every quota, fairness, and double-entry audit gate succeeded.
+    /// @returns True when every quota, fairness, direct-handoff, and double-entry audit gate succeeded.
     public func Run(bootInfoVaddr uint64) bool {
         let tscHz = SipAbi.ReadU64(bootInfoVaddr + 0x10UL)
         let cpuCount = uint64(SipAbi.ReadU32(bootInfoVaddr + 0x18UL))
@@ -43,6 +52,9 @@ public shared class QuotaAndFairnessCheck {
             return false
         }
         if !RunWakeupAndAntiGamingCheck(tscHz, cpuCount) {
+            return false
+        }
+        if !RunDirectHandoffStarvationGate(tscHz, cpuCount) {
             return false
         }
 
@@ -138,6 +150,42 @@ public shared class QuotaAndFairnessCheck {
                 let _ = SipAbi.RingSignal(epB)
             }
             SipAbi.WriteU64(SharedBase + 0x98UL, acc)
+            return
+        }
+
+        if workerKind == WorkerFastPingPongA {
+            let epA = SipAbi.ReadU64(SharedBase + 0x50UL)
+            var idx uint64 = 0UL
+            while SipAbi.ReadU64(SharedBase + 0x48UL) == 0UL {
+                let _ = SipAbi.RingSignal(epA)
+                let _ = SipAbi.WaitSetWait(0UL, epA, 1UL, SipAbi.WaitAny, quantum * 2UL, out idx)
+                let _ = SipAbi.AtomicAddU64(SharedBase + 0x60UL, 1UL)
+            }
+            return
+        }
+
+        if workerKind == WorkerFastPingPongB {
+            let epB = SipAbi.ReadU64(SharedBase + 0x58UL)
+            var idx uint64 = 0UL
+            while SipAbi.ReadU64(SharedBase + 0x48UL) == 0UL {
+                let _ = SipAbi.WaitSetWait(0UL, epB, 1UL, SipAbi.WaitAny, quantum * 2UL, out idx)
+                let _ = SipAbi.RingSignal(epB)
+                let _ = SipAbi.AtomicAddU64(SharedBase + 0x68UL, 1UL)
+            }
+            return
+        }
+
+        if workerKind == WorkerVictim {
+            var acc uint64 = 7UL
+            while SipAbi.ReadU64(SharedBase + 0x48UL) == 0UL {
+                var step uint64 = 0UL
+                while step < 256UL {
+                    acc = (acc * 6364136223846793005UL) + 1442695040888963407UL
+                    step = step + 1UL
+                }
+                let _ = SipAbi.AtomicAddU64(SharedBase + 0x70UL, 1UL)
+            }
+            SipAbi.WriteU64(SharedBase + 0xA0UL, acc)
             return
         }
     }
@@ -507,5 +555,203 @@ public shared class QuotaAndFairnessCheck {
         outP50 = SipAbi.ReadU64(SamplesBase + ((SampleCount / 2UL) * 8UL))
         outP99 = SipAbi.ReadU64(SamplesBase + ((SampleCount - 1UL) * 8UL))
         outAvg = sum / SampleCount
+    }
+
+    /// Verifies bounded same-core direct handoff fires during rapid IPC ping-pong while colluding pairs cannot starve innocent workers or responders.
+    /// @param tscHz Calibrated architectural cycle counter frequency in Hz.
+    /// @param cpuCount Online logical CPU count.
+    /// @returns True when direct handoffs occurred, victim progress and responder p50 stayed healthy, and zero frames leaked.
+    private func RunDirectHandoffStarvationGate(tscHz uint64, cpuCount uint64) bool {
+        let _ = KernelTelemetryClient.RequestAudit()
+        let beforeFree = KernelTelemetryClient.ReadSlot(50UL)
+        let beforeHandoffs = KernelTelemetryClient.ReadDirectHandoffs()
+
+        let rawQuantum = tscHz / 250UL
+        let quantum = if rawQuantum >= 10000UL {
+            rawQuantum
+        } else {
+            10000UL
+        }
+        let hogCount = if cpuCount >= 1UL && cpuCount <= 16UL {
+            cpuCount
+        } else {
+            4UL
+        }
+
+        var sharedVmo uint64 = 0UL
+        var samplesVmo uint64 = 0UL
+        var respRing uint64 = 0UL
+        var fastRing uint64 = 0UL
+        var respEpA uint64 = 0UL
+        var respEpB uint64 = 0UL
+        var fastEpA uint64 = 0UL
+        var fastEpB uint64 = 0UL
+        var mapped uint64 = 0UL
+        var setupOk = SipAbi.VmoCreate(4096UL, out sharedVmo) == 0L
+        setupOk = setupOk && SipAbi.VmoCreate(4096UL, out samplesVmo) == 0L
+        setupOk = setupOk && SipAbi.VmoCreate(4096UL, out respRing) == 0L
+        setupOk = setupOk && SipAbi.VmoCreate(4096UL, out fastRing) == 0L
+        setupOk = setupOk && SipAbi.VmoMap(
+            0UL,
+            sharedVmo,
+            SharedBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) == 0L
+        setupOk = setupOk && SipAbi.VmoMap(
+            0UL,
+            samplesVmo,
+            SamplesBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) == 0L
+        setupOk = setupOk && SipAbi.ChannelCreate(respRing, 16UL, out respEpA, out respEpB) == 0L
+        setupOk = setupOk && SipAbi.ChannelCreate(fastRing, 16UL, out fastEpA, out fastEpB) == 0L
+        if !setupOk {
+            KernelTelemetryClient.FailAndHalt(StageName, "direct_handoff_starvation", 0xDEAD8301UL)
+            return false
+        }
+
+        SipAbi.MemZero(SharedBase, 512UL)
+        SipAbi.MemZero(SamplesBase, 4096UL)
+        SipAbi.WriteU64(SharedBase + 0x10UL, respEpB)
+        SipAbi.WriteU64(SharedBase + 0x40UL, quantum)
+        SipAbi.WriteU64(SharedBase + 0x50UL, fastEpA)
+        SipAbi.WriteU64(SharedBase + 0x58UL, fastEpB)
+        SipAbi.MemoryFence()
+
+        let workerRip = CheckPayloadBindings.GetQuotaWorkerStubAddr()
+        var totalSpawned uint64 = 0UL
+        var fastA uint64 = 0UL
+        var fastB uint64 = 0UL
+        if SipAbi.ThreadSpawn(0UL, workerRip, 0UL, WorkerFastPingPongB, out fastB) != 0L || SipAbi.ThreadSpawn(
+            0UL,
+            workerRip,
+            0UL,
+            WorkerFastPingPongA,
+            out fastA
+        ) != 0L {
+            KernelTelemetryClient.FailAndHalt(StageName, "direct_handoff_starvation", 0xDEAD8302UL)
+            return false
+        }
+        SipAbi.WriteU64(SharedBase + 0x100UL + (totalSpawned * 8UL), fastB)
+        totalSpawned = totalSpawned + 1UL
+        SipAbi.WriteU64(SharedBase + 0x100UL + (totalSpawned * 8UL), fastA)
+        totalSpawned = totalSpawned + 1UL
+
+        while SipAbi.ReadU64(SharedBase + 0x08UL) < totalSpawned {
+            let _ = SipAbi.ThreadYield()
+        }
+        var wIdx uint64 = 0UL
+        let _ = SipAbi.WaitSetWait(0UL, 0UL, 0UL, SipAbi.WaitAny, quantum * 3UL, out wIdx)
+
+        var respTh uint64 = 0UL
+        var victimTh uint64 = 0UL
+        if SipAbi.ThreadSpawn(0UL, workerRip, 0UL, WorkerResponder, out respTh) != 0L || SipAbi.ThreadSpawn(
+            0UL,
+            workerRip,
+            0UL,
+            WorkerVictim,
+            out victimTh
+        ) != 0L {
+            KernelTelemetryClient.FailAndHalt(StageName, "direct_handoff_starvation", 0xDEAD8303UL)
+            return false
+        }
+        SipAbi.WriteU64(SharedBase + 0x100UL + (totalSpawned * 8UL), respTh)
+        totalSpawned = totalSpawned + 1UL
+        SipAbi.WriteU64(SharedBase + 0x100UL + (totalSpawned * 8UL), victimTh)
+        totalSpawned = totalSpawned + 1UL
+
+        var h uint64 = 0UL
+        while h < hogCount {
+            var hogTh uint64 = 0UL
+            if SipAbi.ThreadSpawn(0UL, workerRip, 0UL, WorkerCpuHog, out hogTh) != 0L {
+                KernelTelemetryClient.FailAndHalt(StageName, "direct_handoff_starvation", 0xDEAD8304UL)
+                return false
+            }
+            SipAbi.WriteU64(SharedBase + 0x100UL + (totalSpawned * 8UL), hogTh)
+            totalSpawned = totalSpawned + 1UL
+            h = h + 1UL
+        }
+
+        while SipAbi.ReadU64(SharedBase + 0x08UL) < totalSpawned {
+            let _ = SipAbi.ThreadYield()
+        }
+        let _ = SipAbi.WaitSetWait(0UL, 0UL, 0UL, SipAbi.WaitAny, quantum * 2UL, out wIdx)
+        SipAbi.WriteU64(SharedBase + 0x70UL, 0UL)
+        SipAbi.MemoryFence()
+
+        var starvP50 uint64 = 0UL
+        var starvP99 uint64 = 0UL
+        var starvAvg uint64 = 0UL
+        MeasureWakeupSamples(respEpA, quantum, out starvP50, out starvP99, out starvAvg)
+        let victimIters = SipAbi.ReadU64(SharedBase + 0x70UL)
+        let fastRounds = SipAbi.ReadU64(SharedBase + 0x60UL)
+
+        SipAbi.WriteU64(SharedBase + 0x48UL, 1UL)
+        SipAbi.WriteU64(SharedBase + 0x00UL, 1UL)
+        SipAbi.MemoryFence()
+        let _ = SipAbi.RingSignal(respEpA)
+        let _ = SipAbi.RingSignal(fastEpA)
+        let _ = SipAbi.RingSignal(fastEpB)
+
+        var j uint64 = 0UL
+        while j < totalSpawned {
+            let th = SipAbi.ReadU64(SharedBase + 0x100UL + (j * 8UL))
+            let _ = SipAbi.WaitSetWait(0UL, th, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
+            let _ = SipAbi.CapRevoke(th, 0UL)
+            j = j + 1UL
+        }
+
+        let _ = SipAbi.CapRevoke(respEpA, 0UL)
+        let _ = SipAbi.CapRevoke(respEpB, 0UL)
+        let _ = SipAbi.CapRevoke(fastEpA, 0UL)
+        let _ = SipAbi.CapRevoke(fastEpB, 0UL)
+        let _ = SipAbi.CapRevoke(respRing, 1UL)
+        let _ = SipAbi.CapRevoke(fastRing, 1UL)
+        let _ = SipAbi.VmoUnmap(0UL, sharedVmo, SharedBase, 0UL, 4096UL)
+        let _ = SipAbi.VmoUnmap(0UL, samplesVmo, SamplesBase, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(sharedVmo, 1UL)
+        let _ = SipAbi.CapRevoke(samplesVmo, 1UL)
+
+        let leaked = KernelTelemetryClient.AuditLeakedSince(beforeFree)
+        let afterHandoffs = KernelTelemetryClient.ReadDirectHandoffs()
+        let handoffDelta = if afterHandoffs >= beforeHandoffs {
+            afterHandoffs - beforeHandoffs
+        } else {
+            0UL
+        }
+        let maxAllowedP50 = quantum / 2UL
+        let ok = handoffDelta > 0UL &&
+            fastRounds > 0UL &&
+            victimIters >= 16UL &&
+            starvP50 > 0UL &&
+            starvP50 < maxAllowedP50 &&
+            leaked == 0UL
+        KernelTelemetryClient.BeginEvent(
+            StageName,
+            "direct_handoff_starvation",
+            if ok {
+                "pass"
+            } else {
+                "fail"
+            }
+        )
+        KernelTelemetryClient.FieldDec("handoffs", handoffDelta)
+        KernelTelemetryClient.FieldDec("fast_rounds", fastRounds)
+        KernelTelemetryClient.FieldDec("victim_iters", victimIters)
+        KernelTelemetryClient.FieldDec("p50_cycles", starvP50)
+        KernelTelemetryClient.FieldDec("p99_cycles", starvP99)
+        KernelTelemetryClient.FieldDec("leaked", leaked)
+        KernelTelemetryClient.EndEvent()
+        if !ok {
+            KernelTelemetryClient.RequestHalt(1UL)
+            return false
+        }
+        return true
     }
 }

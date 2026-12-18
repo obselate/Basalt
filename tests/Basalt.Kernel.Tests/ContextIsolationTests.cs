@@ -2,16 +2,18 @@ using System;
 using Basalt.Kernel.Arch;
 using Basalt.Kernel.Audit;
 using Basalt.Kernel.Capabilities;
+using Basalt.Kernel.Ipc;
 using Basalt.Kernel.Memory;
 using Basalt.Kernel.Platform;
+using Basalt.Kernel.Sched;
 using Basalt.Kernel.Tasks;
 
 namespace Basalt.Kernel.Tests
 {
-    /// <summary>Deterministic host verification covering Stage A1 epoch-checked PCID/ASID tags, EverLoadedCpuMask revoke invalidation, and paired KPTI user roots.</summary>
+    /// <summary>Deterministic host verification covering Stage A1 PCID/ASID tags, KPTI user roots, and Stage A2 bounded direct thread handoff.</summary>
     internal static unsafe class ContextIsolationTests
     {
-        /// <summary>Runs all Stage A1 context-tag cache, sleeping-task revoke, and KPTI root isolation tests.</summary>
+        /// <summary>Runs all Stage A1 context-tag cache, sleeping-task revoke, KPTI root isolation, and Stage A2 direct handoff tests.</summary>
         /// <param name="resetKernelWorld">Callback resetting the 128 MB host arena, allocator, PML4, and task tables.</param>
         internal static void Run(Action resetKernelWorld)
         {
@@ -19,6 +21,7 @@ namespace Basalt.Kernel.Tests
             TestSleepingTaskRevokeInvalidatesEverLoadedCores(resetKernelWorld);
             TestKptiPairedRootsMirroringAndAuditConservation(resetKernelWorld);
             TestBootOptionsKptiParsing();
+            TestDirectHandoffPolicyAndChannelCapture(resetKernelWorld);
         }
 
         /// <summary>Asserts a Boolean invariant and throws with <paramref name="message"/> on failure.</summary>
@@ -185,6 +188,87 @@ namespace Basalt.Kernel.Tests
             autoBuf[4] = (byte)'='; autoBuf[5] = (byte)'a'; autoBuf[6] = (byte)'u'; autoBuf[7] = (byte)'t'; autoBuf[8] = (byte)'o';
             Assert(BootOptions.ParseAscii(autoBuf, 9, BootConfigSource.LoadOptions, ref cfg), "kpti=auto must parse");
             Assert(cfg.ForceKpti == 0, "kpti=auto must restore ForceKpti=0");
+        }
+
+        /// <summary>Verifies Stage A2 direct handoff 4-hop cap, remaining-deadline enforcement, older-runnable-thread refusal, and sole-waiter Call 5 capture.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestDirectHandoffPolicyAndChannelCapture(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            TicklessPolicy.Reset();
+            TicklessPolicy.SetActiveCpuCount(4u);
+
+            ulong quantum = 1_600_000UL;
+            ulong deadline = 10_000_000UL + quantum;
+            Assert(TicklessPolicy.CanContinueDirectHandoff(0u, 10_100_000UL, deadline, quantum), "Hop 0 with remaining budget must allow handoff");
+            Assert(TicklessPolicy.CanContinueDirectHandoff(3u, 11_000_000UL, deadline, quantum), "Hop 3 with remaining budget must allow handoff");
+            Assert(!TicklessPolicy.CanContinueDirectHandoff(TicklessPolicy.MaxDirectHandoffHops, 10_100_000UL, deadline, quantum),
+                "Hop 4 must stop direct handoff chain");
+            Assert(!TicklessPolicy.CanContinueDirectHandoff(0u, deadline, deadline, quantum),
+                "Expired slice deadline must stop direct handoff");
+            Assert(!TicklessPolicy.CanContinueDirectHandoff(0u, deadline - (quantum / 32UL), deadline, quantum),
+                "Nearly-expired slice below minimum threshold must stop direct handoff");
+
+            TicklessPolicy.SetDirectHandoffHint(0u, sourceThreadId: 10u, targetThreadId: 20u, targetGen: 7u);
+            Assert(!TicklessPolicy.TryConsumeDirectHandoffHint(0u, sourceThreadId: 11u, out _, out _),
+                "Mismatched source thread must not consume another thread's hint");
+            Assert(!TicklessPolicy.TryConsumeDirectHandoffHint(0u, sourceThreadId: 10u, out _, out _),
+                "Failed consume must still clear stale hint");
+
+            TicklessPolicy.SetDirectHandoffHint(0u, sourceThreadId: 10u, targetThreadId: 20u, targetGen: 7u);
+            Assert(TicklessPolicy.TryConsumeDirectHandoffHint(0u, sourceThreadId: 10u, out uint claimedTid, out uint claimedGen) &&
+                claimedTid == 20u && claimedGen == 7u,
+                "Matching source thread must consume recorded handoff hint");
+            Assert(!TicklessPolicy.TryConsumeDirectHandoffHint(0u, sourceThreadId: 10u, out _, out _),
+                "Consumed hint must not fire twice");
+
+            Assert(TicklessPolicy.Enqueue(0u, 20u), "Enqueue target thread on local CPU 0 failed");
+            Assert(TicklessPolicy.TryClaimDirectHandoff(0u, 20u), "Sole thread on local CPU 0 must be claimable for direct handoff");
+            Assert(TicklessPolicy.GetRunnableCount(0u) == 0u, "Claimed thread must be removed from local runqueue");
+
+            Assert(TicklessPolicy.Enqueue(0u, 30u), "Enqueue older runnable thread on CPU 0 failed");
+            Assert(TicklessPolicy.Enqueue(0u, 20u), "Enqueue peer thread behind older thread failed");
+            Assert(!TicklessPolicy.TryClaimDirectHandoff(0u, 20u), "Direct handoff must refuse when an older runnable thread is queued locally");
+            Assert(TicklessPolicy.GetRunnableCount(0u) == 2u, "Refused direct handoff must preserve both queued threads");
+            TicklessPolicy.ClearAllQueues();
+
+            Assert(TicklessPolicy.Enqueue(1u, 20u), "Enqueue target thread on idle remote CPU 1 failed");
+            Assert(TicklessPolicy.TryClaimDirectHandoff(0u, 20u), "Local CPU 0 with empty queue must claim sole target from remote CPU 1");
+            Assert(TicklessPolicy.GetRunnableCount(1u) == 0u, "Remote claim must pop target from remote CPU 1");
+
+            Assert(TicklessPolicy.Enqueue(1u, 30u), "Enqueue older thread on remote CPU 1 failed");
+            Assert(TicklessPolicy.Enqueue(1u, 20u), "Enqueue peer behind older thread on remote CPU 1 failed");
+            Assert(!TicklessPolicy.TryClaimDirectHandoff(0u, 20u), "Remote direct handoff must refuse when remote queue holds an older thread");
+            TicklessPolicy.ClearAllQueues();
+
+            TaskControlBlock* taskA = TaskManager.CreateHostTask(TaskFlags.None);
+            TaskControlBlock* taskB = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(taskA != null && taskB != null, "Channel handoff test tasks failed");
+            Assert(VmoStore.Create(taskA, 4096UL, 0UL, out ulong ringVmo) == KernelStatus.Ok, "Ring VMO create failed");
+            Assert(ChannelStore.CreateChannel(taskA, ringVmo, 16u, out ulong epA, out ulong epB) == KernelStatus.Ok, "ChannelCreate failed");
+
+            ChannelStore.BeginWait(taskA, callerThreadId: 5u, callerCpuId: 0u, 0UL, epB, 1u, WaitMode.WaitAny, TicklessPolicy.NoDeadline, 1000UL,
+                out KernelStatus wSt, out _, out bool blocked);
+            Assert(wSt == KernelStatus.Ok && blocked, "Single waiter must block on epB");
+            Assert(ChannelStore.Signal(taskA, epA, 2000UL, out uint singleTid, out uint singleGen) == KernelStatus.Ok, "Single waiter Signal failed");
+            Assert(singleTid == 5u && singleGen == 1u, $"Single waiter Signal must report thread 5 gen 1, got tid={singleTid} gen={singleGen}");
+
+            ChannelStore.BeginWait(taskA, callerThreadId: 6u, callerCpuId: 0u, 0UL, epB, 1u, WaitMode.WaitAny, TicklessPolicy.NoDeadline, 3000UL,
+                out _, out _, out bool b6);
+            ChannelStore.BeginWait(taskA, callerThreadId: 7u, callerCpuId: 1u, 0UL, epB, 1u, WaitMode.WaitAny, TicklessPolicy.NoDeadline, 3000UL,
+                out _, out _, out bool b7);
+            Assert(b6 && b7, "Two waiters must block");
+            Assert(ChannelStore.Signal(taskA, epA, 4000UL, out uint multiTid, out _) == KernelStatus.Ok, "Two-waiter Signal failed");
+            Assert(multiTid == 6u, "Signal wakes one channel consumer at a time when SignalPending is consumed");
+            ChannelStore.CancelThreadWaitLocked(7u);
+
+            Assert(ChannelStore.Signal(taskA, epA, 5000UL, out uint noWaiterTid, out uint noWaiterGen) == KernelStatus.Ok, "Zero-waiter Signal failed");
+            Assert(noWaiterTid == 0u && noWaiterGen == 0u, "Zero-waiter Signal must report no handoff target");
+
+            TaskManager.DestroyHostTask(taskB);
+            TaskManager.DestroyHostTask(taskA);
+            AuditReport finalAudit = KernelAudit.VerifyAll();
+            Assert(finalAudit.Passed && finalAudit.FrameAccountingDelta == 0UL, "Stage A2 post-test audit must conserve every frame");
         }
     }
 }

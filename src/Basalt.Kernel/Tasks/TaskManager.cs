@@ -1249,12 +1249,13 @@ namespace Basalt.Kernel.Tasks
         /// <param name="status">WaitSetWait return status written into RAX.</param>
         /// <param name="signaledIndex">Signaled handle index written into RDX.</param>
         /// <param name="nowTsc">Optional monotonic cycle counter reading at wakeup delivery.</param>
-        internal static void DeliverWaitWakeup(uint threadId, uint targetCpuId, KernelStatus status, ulong signaledIndex, ulong nowTsc = 0UL)
+        /// <returns>The woken thread's <see cref="ThreadControlBlock.ObjectGeneration"/> when transitioned to Ready, or 0 if not woken.</returns>
+        internal static uint DeliverWaitWakeup(uint threadId, uint targetCpuId, KernelStatus status, ulong signaledIndex, ulong nowTsc = 0UL)
         {
             ThreadControlBlock* th = ThreadManager.GetThreadById(threadId);
             if (th == null || th->State != ThreadState.Blocked)
             {
-                return;
+                return 0u;
             }
             TaskControlBlock* owner = GetTaskById(th->OwnerTaskId);
             if (owner == null ||
@@ -1263,7 +1264,7 @@ namespace Basalt.Kernel.Tasks
                 owner->State == TaskState.Stopping ||
                 owner->State == TaskState.Frozen)
             {
-                return;
+                return 0u;
             }
             ulong wakeTsc = nowTsc != 0UL ? nowTsc : ArchHal.ReadCycleCounter();
             ulong sleptCycles = (th->LastBlockTsc != 0UL && wakeTsc > th->LastBlockTsc)
@@ -1283,9 +1284,11 @@ namespace Basalt.Kernel.Tasks
             th->AccumulatedSleepCycles = accumSleep;
             th->WakeBoostPending = boost ? (byte)1 : (byte)0;
 
+            uint wokenGen = th->ObjectGeneration;
             ArchHal.SetThreadWakeupResult(&th->Context, status, signaledIndex);
             th->State = ThreadState.Ready;
             Scheduler.SubmitThread(th, targetCpuId);
+            return wokenGen;
         }
 
         /// <summary>Destroys <paramref name="task"/> via the two-phase deadlock-free stop and reclaim sequence or joins an overlapping teardown.</summary>

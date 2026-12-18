@@ -2088,7 +2088,8 @@ namespace Basalt.Kernel.Tasks
         /// <param name="status">Wait completion status.</param>
         /// <param name="signaledIndex">Index of the satisfied handle.</param>
         /// <param name="nowTsc">Optional monotonic cycle counter reading at wakeup delivery.</param>
-        internal static void DeliverWaitWakeup(uint threadId, uint targetCpuId, KernelStatus status, ulong signaledIndex, ulong nowTsc = 0UL)
+        /// <returns>Synthetic object generation 1 for woken threads in host tests.</returns>
+        internal static uint DeliverWaitWakeup(uint threadId, uint targetCpuId, KernelStatus status, ulong signaledIndex, ulong nowTsc = 0UL)
         {
             fixed (TicketSpinLock* slk = &_hostSchedulerLock)
             {
@@ -2100,6 +2101,7 @@ namespace Basalt.Kernel.Tasks
                 TotalWakeupCount++;
                 IrqSpinLock.Release(slk, sTok);
             }
+            return threadId != 0u ? 1u : 0u;
         }
     }
 }

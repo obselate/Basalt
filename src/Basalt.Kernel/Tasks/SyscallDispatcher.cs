@@ -359,9 +359,11 @@ namespace Basalt.Kernel.Tasks
             {
                 if (frame->Arg0 == ThreadManager.ThreadExitMagic)
                 {
+                    TicklessPolicy.ClearDirectHandoffHint(cpu->CpuId);
                     CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Exited, ArchHal.GetKernelSchedulerCr3());
                     return;
                 }
+                TicklessPolicy.ClearDirectHandoffHint(cpu->CpuId);
                 ThreadManager.SaveThreadExtendedState(thread, frame->SavedXmm0To5);
                 ThreadManager.PopulateSyscallResumeContext(thread, frame, KernelStatus.Ok);
                 if (caller->State >= TaskState.Frozen)
@@ -391,6 +393,7 @@ namespace Basalt.Kernel.Tasks
                         (WaitMode)(uint)frame->Arg3,
                         out KernelStatus fastWaitStatus))
                 {
+                    TicklessPolicy.ClearDirectHandoffHint(cpu->CpuId);
                     frame->ReturnStatus = (long)fastWaitStatus;
                     frame->OutValue0 = 0UL;
                     UnwindIfTaskStoppedOrFrozen(caller, thread, frame);
@@ -421,6 +424,7 @@ namespace Basalt.Kernel.Tasks
                     CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Blocked, ArchHal.GetKernelSchedulerCr3());
                     return;
                 }
+                TicklessPolicy.ClearDirectHandoffHint(cpu->CpuId);
                 frame->ReturnStatus = (long)waitStatus;
                 frame->OutValue0 = (long)waitStatus < 0L ? 0UL : signaledIndex;
                 UnwindIfTaskStoppedOrFrozen(caller, thread, frame);
@@ -481,7 +485,17 @@ namespace Basalt.Kernel.Tasks
                     frame->ReturnStatus = (long)ChannelStore.Signal(
                         caller,
                         frame->Arg0,
-                        ChannelStore.HasActiveWaiters ? CpuNative.Rdtsc() : 0UL);
+                        ChannelStore.HasActiveWaiters ? CpuNative.Rdtsc() : 0UL,
+                        out uint handoffTid,
+                        out uint handoffGen);
+                    if (frame->ReturnStatus == 0L && handoffTid != 0u && handoffTid != thread->ThreadId)
+                    {
+                        TicklessPolicy.SetDirectHandoffHint(cpu->CpuId, thread->ThreadId, handoffTid, handoffGen);
+                    }
+                    else
+                    {
+                        TicklessPolicy.ClearDirectHandoffHint(cpu->CpuId);
+                    }
                     break;
 
                 case 6:

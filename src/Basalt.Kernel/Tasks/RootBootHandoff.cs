@@ -493,7 +493,7 @@ namespace Basalt.Kernel.Tasks
             CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);
         }
 
-        /// <summary>Writes a structured Ring-0 double-entry audit and hardware counter snapshot into control VMO slots 49 through 66.</summary>
+        /// <summary>Writes a structured Ring-0 double-entry audit and hardware counter snapshot into control VMO slots 49 through 67.</summary>
         /// <param name="resultPtr">Higher-half pointer to the root task control VMO page.</param>
         /// <param name="rep">Completed kernel audit report.</param>
         private static void WriteAuditSnapshot(ulong* resultPtr, in AuditReport rep)
@@ -518,6 +518,7 @@ namespace Basalt.Kernel.Tasks
             ulong hwCounters = (ArchHal.CompletedTlbIpiAcks << 32) | (ArchHal.TotalIommuHardwareFaults & 0xFFFF_FFFFUL);
             CpuNative.VolatileWriteU64(resultPtr + 65, timerCounters);
             CpuNative.VolatileWriteU64(resultPtr + 66, hwCounters);
+            CpuNative.VolatileWriteU64(resultPtr + 67, Scheduler.ReadTotalDirectHandoffs());
         }
 
         /// <summary>Creates a read-only image VMO copy inside <paramref name="rootTask"/> and appends a <see cref="BasaltBootImageEntry"/>.</summary>

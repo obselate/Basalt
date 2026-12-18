@@ -550,17 +550,23 @@
       "title": "Epoch-Checked PCID/ASID Tags, Conditional KPTI, and Bounded Direct Handoff",
       "area": "Kernel & Boot",
       "tier": "base",
-      "status": "bounded",
+      "status": "verified",
       "owner": "BOOTX64.EFI + BOOTAA64.EFI",
-      "currentState": "Task switches reload CR3 without per-task PCID/ASID no-flush tags, map supervisor PML4[256..511] in user roots, and route every RingSignal wakeup through scheduler runqueues.",
-      "requirement": "Stage A1..A2 (before Ed448 + ML-DSA-87): track per-(core, PCID/ASID) Pml4MutationEpoch and EverLoadedCpuMask shootdowns, enable KPTI on x86_64 CPUs lacking RDCL_NO, and add deadline-preserving hop-capped (max 4) same-core direct handoff with unconditional cross-task XSAVEOPT/XRSTOR.",
+      "currentState": "Per-core 128-slot ContextTagCache tracks (TaskId, TaskGeneration, Pml4Physical, Pml4MutationEpoch) for x86_64 PCID and ARM64 ASID no-flush switches with EverLoadedCpuMask cross-core revoke invalidation, conditional paired-root KPTI on x86_64 CPUs lacking RDCL_NO (plus kpti=on verification), and bounded same-core Call 5 to Call 9 direct handoff preserving remaining slice deadline across at most 4 chained hops with unconditional cross-task extended-state save/restore.",
+      "requirement": "Maintain epoch-checked per-(core, PCID/ASID) tags with EverLoadedCpuMask shootdowns, conditional KPTI on x86_64 CPUs lacking RDCL_NO, and deadline-preserving hop-capped (max 4) same-core direct handoff with unconditional cross-task XSAVEOPT/XRSTOR.",
       "files": [
+        "src/Basalt.Kernel/Arch/ContextTagCache.cs",
         "src/Basalt.Kernel/Arch/x86_64/TlbShootdown.cs",
         "src/Basalt.Kernel/Arch/x86_64/PageTables.cs",
         "src/Basalt.Kernel/Sched/Scheduler.cs",
+        "src/Basalt.Kernel/Sched/TicklessPolicy.cs",
         "src/Basalt.Kernel/Ipc/ChannelStore.cs"
       ],
       "codeAnchors": [
+        {
+          "file": "src/Basalt.Kernel/Arch/ContextTagCache.cs",
+          "text": "internal static unsafe class ContextTagCache"
+        },
         {
           "file": "src/Basalt.Kernel/Arch/x86_64/TlbShootdown.cs",
           "text": "internal static unsafe class TlbShootdown"
@@ -568,6 +574,10 @@
         {
           "file": "src/Basalt.Kernel/Sched/Scheduler.cs",
           "text": "internal static unsafe class Scheduler"
+        },
+        {
+          "file": "src/Basalt.Kernel/Sched/TicklessPolicy.cs",
+          "text": "internal const uint MaxDirectHandoffHops = 4u"
         }
       ]
     },
