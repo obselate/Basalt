@@ -586,19 +586,28 @@
       "title": "Verified 2 MB IOMMU Superpages, ATS Lockout, and Destroyed-VMO Flush Batching",
       "area": "Kernel & Boot",
       "tier": "base",
-      "status": "bounded",
+      "status": "verified",
       "owner": "BOOTX64.EFI + BOOTAA64.EFI",
-      "currentState": "IommuPageTables maps only 4 KB SLPT leaves and stalls synchronously for a hardware IOTLB invalidation on every single unbind.",
-      "requirement": "Stage A3 (before Ed448 + ML-DSA-87): keep PCIe ATS disabled, map verified contiguous 2 MB single-VMO IOMMU leaves with atomic split/unmap, and batch up to 256 destroyed-VMO frames before IOTLB flush while keeping CapRevoke and live unbinds 100% synchronous.",
+      "currentState": "PciConfig.DisableAtsIfPresent explicitly clears PCIe Extended Capability 0x000F ATS Enable on every discovered endpoint, IommuPageTables maps verified contiguous 2 MB single-VMO superpage leaves across Intel VT-d (CAP.SLLPS-gated), AMD-Vi, and ARM SMMUv3 with atomic 4 KB splitting on partial unbind, and IommuDomainStore batches up to 256 destroyed-VMO frames with zero remaining handles while keeping CapRevoke, live unbinds, and task kills 100% synchronous with KernelAudit delta == 0.",
+      "requirement": "Maintain PCIe ATS lockout in PciConfig.cs, verified contiguous single-VMO 2 MB SLPT superpages with atomic split across VT-d, AMD-Vi, and SMMUv3, and a 256-frame bounded destroyed-VMO pending-flush holding pen while keeping CapRevoke and live unbinds 100% synchronous.",
       "files": [
         "src/Basalt.Kernel/Io/IommuPageTables.cs",
         "src/Basalt.Kernel/Io/IommuDomainStore.cs",
-        "src/Basalt.Kernel/Io/PciConfig.cs"
+        "src/Basalt.Kernel/Io/PciConfig.cs",
+        "src/Basalt.Kernel/Memory/VmoStore.cs"
       ],
       "codeAnchors": [
         {
+          "file": "src/Basalt.Kernel/Io/PciConfig.cs",
+          "text": "internal static bool DisableAtsIfPresent(ulong ecamFuncPhys)"
+        },
+        {
           "file": "src/Basalt.Kernel/Io/IommuPageTables.cs",
-          "text": "internal static bool MapSlpt4K("
+          "text": "internal const uint MaxPendingFlushFrames = 256u"
+        },
+        {
+          "file": "src/Basalt.Kernel/Io/IommuPageTables.cs",
+          "text": "internal static bool MapSlpt2M("
         }
       ]
     },

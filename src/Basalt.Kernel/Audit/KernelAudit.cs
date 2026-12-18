@@ -438,6 +438,11 @@ namespace Basalt.Kernel.Audit
                     freeWords,
                     usedWords,
                     ref report.HandleIntegrityViolations);
+                walkedIommu += IommuDomainStore.WalkPendingFlushUniqueFrames(
+                    seenWords,
+                    freeWords,
+                    usedWords,
+                    ref report.HandleIntegrityViolations);
                 for (uint d = 1u; d <= IommuDomainStore.MaxDevices; d++)
                 {
                     DeviceDescriptor* dev = IommuDomainStore.GetDevicePtr(d);

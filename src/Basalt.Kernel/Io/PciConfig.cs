@@ -52,6 +52,18 @@ namespace Basalt.Kernel.Io
         /// <summary>PCI Capability ID for MSI-X.</summary>
         internal const byte CapIdMsix = 0x11;
 
+        /// <summary>PCIe Extended Capability configuration space base offset.</summary>
+        internal const uint ExtCapBaseOffset = 0x100u;
+
+        /// <summary>PCIe Extended Capability ID for Address Translation Services (ATS).</summary>
+        internal const ushort ExtCapIdAts = 0x000F;
+
+        /// <summary>ATS Control register Enable bit (bit 15 at offset +0x06 inside the ATS capability).</summary>
+        internal const ushort AtsCtrlEnableBit = 0x8000;
+
+        /// <summary>Maximum PCIe Extended Capability chain hops permitted to guard against malformed firmware cycles.</summary>
+        private const int MaxExtCapHops = 64;
+
         /// <summary>PCI Class Code for Mass Storage Controllers.</summary>
         internal const byte ClassMassStorage = 0x01;
 
@@ -576,6 +588,7 @@ namespace Basalt.Kernel.Io
         internal static void ProbeBarsAndCapabilities(ulong ecamFuncPhys, ref DeviceDescriptor desc)
         {
             EnsureDevicePowerD0(ecamFuncPhys);
+            DisableAtsIfPresent(ecamFuncPhys);
 
             bool hasRmrr = (AcpiIommu.DmarFound || AcpiIommu.IvrsFound) && AcpiIommu.HasRmrrForBdf(desc.Segment, desc.Bdf);
             byte classCode = (byte)(desc.ClassRev >> 24);
@@ -880,6 +893,46 @@ namespace Basalt.Kernel.Io
                 hops++;
             }
             return 0;
+        }
+
+        /// <summary>Walks the PCIe Extended Capability chain on <paramref name="ecamFuncPhys"/> and explicitly clears ATS Enable if an Address Translation Services capability exists.</summary>
+        /// <param name="ecamFuncPhys">Physical base address of the endpoint's 4 KB ECAM function space.</param>
+        /// <returns>True when an ATS Extended Capability was discovered and forced disabled.</returns>
+        internal static bool DisableAtsIfPresent(ulong ecamFuncPhys)
+        {
+            if (ecamFuncPhys == 0UL)
+            {
+                return false;
+            }
+            uint extOff = ExtCapBaseOffset;
+            int hops = 0;
+            while (extOff >= ExtCapBaseOffset && extOff <= 0xFF8u && (extOff & 3u) == 0u && hops < MaxExtCapHops)
+            {
+                uint header = KernelPlatform.ReadMmioU32(ecamFuncPhys + extOff);
+                if (header == 0u || header == 0xFFFF_FFFFu)
+                {
+                    return false;
+                }
+                ushort capId = (ushort)(header & 0xFFFFu);
+                if (capId == ExtCapIdAts)
+                {
+                    ushort atsCtrl = KernelPlatform.ReadMmioU16(ecamFuncPhys + extOff + 6u);
+                    if ((atsCtrl & AtsCtrlEnableBit) != 0u)
+                    {
+                        KernelPlatform.WriteMmioU16(ecamFuncPhys + extOff + 6u, (ushort)(atsCtrl & ~AtsCtrlEnableBit));
+                        _ = KernelPlatform.ReadMmioU16(ecamFuncPhys + extOff + 6u);
+                    }
+                    return true;
+                }
+                uint nextOff = (header >> 20) & 0xFFCu;
+                if (nextOff == 0u || nextOff == extOff)
+                {
+                    return false;
+                }
+                extOff = nextOff;
+                hops++;
+            }
+            return false;
         }
 
         /// <summary>Programs a 32-bit or 64-bit PCI MSI capability structure via ECAM for remapped or IOMMU event interrupts.</summary>

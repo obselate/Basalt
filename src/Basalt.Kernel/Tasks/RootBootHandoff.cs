@@ -375,6 +375,7 @@ namespace Basalt.Kernel.Tasks
             }
             if (cmd == 1UL)
             {
+                IommuDomainStore.DrainPendingDestroyedVmoFlushes();
                 AuditReport rep = KernelAudit.VerifyAll();
                 WriteAuditSnapshot(_persistentResultPtr, in rep);
                 CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);

@@ -833,6 +833,11 @@ namespace Basalt.Verify
             {
                 throw new InvalidOperationException("iommu-dma rogue_dma_canary_respawn telemetry mismatch");
             }
+            TelemetryEvent spEv = TelemetryParser.RequirePass(events, "iommu_dma", "superpage_2m_batch");
+            if (spEv.GetUInt64("batches") != 18 || spEv.GetUInt64("leaked") != 0)
+            {
+                throw new InvalidOperationException("iommu-dma superpage_2m_batch telemetry mismatch");
+            }
             AssertBaselineMatchedAudit(events, "iommu_dma");
             TelemetryParser.RequirePass(events, "iommu_dma", "complete");
         }

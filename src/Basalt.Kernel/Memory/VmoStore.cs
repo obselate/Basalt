@@ -997,10 +997,34 @@ namespace Basalt.Kernel.Memory
                 }
             }
 
-            for (uint p = 0; p < pageCount; p++)
+            uint p = 0u;
+            while (p < pageCount)
             {
+                if ((pageCount - p) >= 512u)
+                {
+                    ulong frame2M = PhysicalAllocator.AllocZeroFrame2M();
+                    if (frame2M == 0UL && IommuDomainStore.PendingFlushFrameCount > 0u)
+                    {
+                        _ = IommuDomainStore.DrainPendingDestroyedVmoFlushesLocked();
+                        frame2M = PhysicalAllocator.AllocZeroFrame2M();
+                    }
+                    if (frame2M != 0UL)
+                    {
+                        for (uint k = 0u; k < 512u; k++)
+                        {
+                            SetBackingFramePhys(vmo, p + k, frame2M + ((ulong)k * Page4K));
+                        }
+                        p += 512u;
+                        continue;
+                    }
+                }
                 ulong frame = PhysicalAllocator.AllocZeroFrame4K();
-                if (frame == 0)
+                if (frame == 0UL && IommuDomainStore.PendingFlushFrameCount > 0u)
+                {
+                    _ = IommuDomainStore.DrainPendingDestroyedVmoFlushesLocked();
+                    frame = PhysicalAllocator.AllocZeroFrame4K();
+                }
+                if (frame == 0UL)
                 {
                     FreeRadixTreeLocked(vmo, allocatedBackingPages: p, quarantineBackingFrames: false);
                     ResetVmoDescriptorLocked(vmo, topSlots, nextGen);
@@ -1011,6 +1035,7 @@ namespace Basalt.Kernel.Memory
                     return KernelStatus.OutOfMemory;
                 }
                 SetBackingFramePhys(vmo, p, frame);
+                p++;
             }
 
             vmo->Active = 1;
@@ -2794,7 +2819,10 @@ namespace Basalt.Kernel.Memory
                 return true;
             }
 
-            bool dmaFlushed = vmo->DmaBindCount == 0 || IommuDomainStore.UnbindVmoDmaLocked(vmoId, derivedOnly: false);
+            uint deferredFlushDeviceId = 0u;
+            bool allowDeferredFlush = vmo->UnconfirmedDma == 0u && vmo->MmioPhysBase == 0UL;
+            bool dmaFlushed = vmo->DmaBindCount == 0 ||
+                IommuDomainStore.UnbindVmoDmaLocked(vmoId, derivedOnly: false, allowDeferredFlush, out deferredFlushDeviceId);
             bool confirmed = dmaFlushed && vmo->UnconfirmedDma == 0u;
             int cpuWords = CpuMask.ActiveWordCount(KernelPlatform.GetOnlineCpuCount());
             CpuMask shootdownMask;
@@ -2804,7 +2832,7 @@ namespace Basalt.Kernel.Memory
             {
                 KernelPlatform.ShootdownTlb(&shootdownMask, 0, fullFlush: true);
             }
-            FreeVmoFramesLocked(vmoId, vmo, quarantineBackingFrames: !confirmed);
+            FreeVmoFramesLocked(vmoId, vmo, quarantineBackingFrames: !confirmed, deferredFlushDeviceId: confirmed ? deferredFlushDeviceId : 0u);
             return confirmed;
         }
 
@@ -2933,11 +2961,12 @@ namespace Basalt.Kernel.Memory
             vmo->ChargedFrameCount = 0;
         }
 
-        /// <summary>Frees or quarantines backing frames and releases all Depth-1/Depth-2 radix metadata pages owned by <paramref name="vmo"/>.</summary>
+        /// <summary>Frees, buffers for deferred IOTLB flush, or quarantines backing frames and releases all Depth-1/Depth-2 radix metadata pages owned by <paramref name="vmo"/>.</summary>
         /// <param name="vmo">Target VMO descriptor.</param>
         /// <param name="allocatedBackingPages">Number of leading backing pages allocated on <paramref name="vmo"/>.</param>
         /// <param name="quarantineBackingFrames">True when an IOMMU IOTLB flush failed and backing frames must be quarantined.</param>
-        private static void FreeRadixTreeLocked(VmoObject* vmo, uint allocatedBackingPages, bool quarantineBackingFrames)
+        /// <param name="deferredFlushDeviceId">Non-zero dirty device identifier when backing frames must enter the bounded IOMMU holding pen instead of immediate release.</param>
+        private static void FreeRadixTreeLocked(VmoObject* vmo, uint allocatedBackingPages, bool quarantineBackingFrames, uint deferredFlushDeviceId = 0u)
         {
             for (uint p = 0; p < allocatedBackingPages; p++)
             {
@@ -2947,6 +2976,9 @@ namespace Basalt.Kernel.Memory
                     if (quarantineBackingFrames)
                     {
                         IommuDomainStore.QuarantineUnconfirmedFrame(frame);
+                    }
+                    else if (deferredFlushDeviceId != 0u && IommuDomainStore.EnqueuePendingFlushFrameLocked(frame, deferredFlushDeviceId))
+                    {
                     }
                     else
                     {
@@ -3004,11 +3036,12 @@ namespace Basalt.Kernel.Memory
             }
         }
 
-        /// <summary>Frees or quarantines physical backing frames and frees radix and overflow metadata pages owned by <paramref name="vmo"/>.</summary>
+        /// <summary>Frees, defers for batched IOTLB flush, or quarantines physical backing frames and frees radix and overflow metadata pages owned by <paramref name="vmo"/>.</summary>
         /// <param name="vmoId">Zero-based VMO descriptor identifier.</param>
         /// <param name="vmo">Active VMO descriptor whose mappings have already been shot down.</param>
         /// <param name="quarantineBackingFrames">True when an IOMMU IOTLB flush failed and backing frames must be quarantined against reuse.</param>
-        private static void FreeVmoFramesLocked(uint vmoId, VmoObject* vmo, bool quarantineBackingFrames)
+        /// <param name="deferredFlushDeviceId">Non-zero dirty device identifier when backing frames enter the bounded 256-frame IOMMU holding pen.</param>
+        private static void FreeVmoFramesLocked(uint vmoId, VmoObject* vmo, bool quarantineBackingFrames, uint deferredFlushDeviceId = 0u)
         {
             uint ownerTaskId = vmo->OwnerTaskId;
             if (ownerTaskId != 0)
@@ -3034,7 +3067,7 @@ namespace Basalt.Kernel.Memory
             if (isRamVmo)
             {
                 usedSlots = vmo->TopRadixSlots;
-                FreeRadixTreeLocked(vmo, vmo->PageCount, quarantineBackingFrames);
+                FreeRadixTreeLocked(vmo, vmo->PageCount, quarantineBackingFrames, deferredFlushDeviceId);
             }
             if (vmoQuotaGroup != 0u)
             {

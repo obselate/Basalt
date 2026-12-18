@@ -92,6 +92,7 @@ public shared class IommuDmaIsolationCheck {
         }
 
         if !RunMsixBarMediationCheck(rootDevCap, tableExclOff) ||
+            !RunSuperpage2MAndBatchCheck(rootDevCap) ||
             !RunNvmeIdentifyRwDmaCheck(nvmeImgVmo, nvmeImgBytes, rootDevCap, bar0Size, msixVectors, seed) ||
             !RunRogueDmaCanaryRespawnCheck(
             bootInfoVaddr,
@@ -763,6 +764,91 @@ public shared class IommuDmaIsolationCheck {
         KernelTelemetryClient.FieldDec("rogue_killed", rogueKilled)
         KernelTelemetryClient.FieldDec("respawn_ok", respawnOk)
         KernelTelemetryClient.FieldDec("respawn_sectors", respawnSectors)
+        KernelTelemetryClient.FieldDec("leaked", leaked)
+        KernelTelemetryClient.EndEvent()
+        if !ok {
+            KernelTelemetryClient.RequestHalt(1UL)
+            return false
+        }
+        return true
+    }
+
+    /// Exercises 2 MB aligned IOMMU superpage bind/unbind, sub-2 MB boundary binding, synchronous derived CapRevoke, and 256-frame destroyed-VMO holding-pen drain on live IOMMU hardware.
+    /// @param rootDevCap Root NVMe DeviceCap handle.
+    /// @returns True when every live superpage, revoke, and holding-pen drain step succeeded with zero frame leaks.
+    private func RunSuperpage2MAndBatchCheck(rootDevCap uint64) bool {
+        let _ = KernelTelemetryClient.RequestAudit()
+        let beforeFree = KernelTelemetryClient.ReadSlot(50UL)
+
+        var devLease uint64 = 0UL
+        var anchorVmo uint64 = 0UL
+        var vmo2M uint64 = 0UL
+        var vmoSub uint64 = 0UL
+        var revVmo uint64 = 0UL
+        var revGrant uint64 = 0UL
+        let leaseRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        var ok = SipAbi.CapGrant(rootDevCap, leaseRights, out devLease) == 0L
+        ok = ok && SipAbi.VmoCreate(4096UL, out anchorVmo) == 0L
+        ok = ok && SipAbi.VmoCreate(2097152UL, out vmo2M) == 0L
+        ok = ok && SipAbi.VmoCreate(65536UL, out vmoSub) == 0L
+        ok = ok && SipAbi.VmoCreate(65536UL, out revVmo) == 0L
+        ok = ok && SipAbi.VmoGrant(
+            revVmo,
+            SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap,
+            out revGrant
+        ) == 0L
+
+        let iovaAnchor = 0x0000000020000000UL
+        let iova2M = 0x0000000020200000UL
+        let iovaSub = 0x0000000020400000UL
+        let iovaRev = 0x0000000020600000UL
+        ok = ok && SipAbi.IommuBindVmo(devLease, anchorVmo, iovaAnchor, SipAbi.DmaReadWrite) == 0L
+        ok = ok && SipAbi.IommuBindVmo(devLease, vmo2M, iova2M, SipAbi.DmaReadWrite) == 0L
+        ok = ok && SipAbi.IommuBindVmo(devLease, vmoSub, iovaSub, SipAbi.DmaRead) == 0L
+        ok = ok && SipAbi.IommuBindVmo(devLease, revGrant, iovaRev, SipAbi.DmaReadWrite) == 0L
+        ok = ok && SipAbi.CapRevoke(revVmo, 0UL) == 0L
+
+        var batchCount uint64 = 0UL
+        while ok && batchCount < 18UL {
+            var bv uint64 = 0UL
+            let biova = 0x0000000020800000UL + (batchCount * 0x20000UL)
+            ok = SipAbi.VmoCreate(65536UL, out bv) == 0L
+            ok = ok && SipAbi.IommuBindVmo(devLease, bv, biova, SipAbi.DmaReadWrite) == 0L
+            ok = ok && SipAbi.CapRevoke(bv, 1UL) == 0L
+            batchCount = batchCount + 1UL
+        }
+
+        if vmo2M != 0UL {
+            let _ = SipAbi.IommuUnbindVmo(devLease, vmo2M, iova2M)
+            let _ = SipAbi.CapRevoke(vmo2M, 1UL)
+        }
+        if vmoSub != 0UL {
+            let _ = SipAbi.IommuUnbindVmo(devLease, vmoSub, iovaSub)
+            let _ = SipAbi.CapRevoke(vmoSub, 1UL)
+        }
+        if revVmo != 0UL {
+            let _ = SipAbi.CapRevoke(revVmo, 1UL)
+        }
+        if anchorVmo != 0UL {
+            let _ = SipAbi.IommuUnbindVmo(devLease, anchorVmo, iovaAnchor)
+            let _ = SipAbi.CapRevoke(anchorVmo, 1UL)
+        }
+        if devLease != 0UL {
+            let _ = SipAbi.CapRevoke(rootDevCap, 0UL)
+        }
+
+        let leaked = KernelTelemetryClient.AuditLeakedSince(beforeFree)
+        ok = ok && batchCount == 18UL && leaked == 0UL
+        KernelTelemetryClient.BeginEvent(
+            StageName,
+            "superpage_2m_batch",
+            if ok {
+                "pass"
+            } else {
+                "fail"
+            }
+        )
+        KernelTelemetryClient.FieldDec("batches", batchCount)
         KernelTelemetryClient.FieldDec("leaked", leaked)
         KernelTelemetryClient.EndEvent()
         if !ok {

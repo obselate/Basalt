@@ -27,6 +27,7 @@ namespace Basalt.Kernel.Tests
             TaskQuotaAndSchedulerHardeningTests.Run(resetKernelWorld);
             EntropyAndUtcClockTests.Run();
             ContextIsolationTests.Run(resetKernelWorld);
+            IommuSuperpageBatchTests.Run(resetKernelWorld);
         }
 
         /// <summary>Asserts a Boolean invariant and throws with <paramref name="message"/> on failure.</summary>

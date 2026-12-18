@@ -200,6 +200,11 @@ namespace Basalt.Verify
                 {
                     throw new InvalidOperationException($"ARM64 iommu-dma-smmuv3 telemetry mismatch: active={smmuInit.GetUInt64("active")} kind={smmuInit.GetString("kind")} iort={smmuInit.GetUInt64("iort")} intremap={smmuInit.GetUInt64("intremap")}");
                 }
+                TelemetryEvent spEv = TelemetryParser.RequirePass(smmuEvents, "iommu_dma", "superpage_2m_batch");
+                if (spEv.GetUInt64("batches") != 18 || spEv.GetUInt64("leaked") != 0)
+                {
+                    throw new InvalidOperationException("ARM64 iommu-dma-smmuv3 superpage_2m_batch telemetry mismatch");
+                }
                 AssertBaselineMatchedAudit(smmuEvents, "iommu_dma");
                 TelemetryParser.RequirePass(smmuEvents, "iommu_dma", "complete");
                 Console.WriteLine($"[VERIFY] QEMU ARM64 mode=iommu-dma-smmuv3 ok ({smmuEvents.Count} @EVENT records verified)");
