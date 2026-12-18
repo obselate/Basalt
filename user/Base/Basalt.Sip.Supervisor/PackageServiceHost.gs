@@ -44,8 +44,11 @@ public shared class PackageServiceHost {
     /// Default hierarchical live thread quota enforced on foreground `KindApp` tasks.
     private const AppMaxThreads uint64 = 16UL
 
-    /// Virtual base address for mapping `.bpkg` archives and dynamic PE32+ executables up to 4 MB.
+    /// Virtual base address for mapping private Supervisor-owned `.bpkg` archive snapshots and dynamic PE32+ executables up to 4 MB.
     public const PkgArchiveMapBase uint64 = 0x0000008014000000UL
+
+    /// Virtual base address for temporary one-shot read-only mapping of untrusted caller VMOs during private snapshot copying (up to 4 MB).
+    private const PkgArchiveSrcMapBase uint64 = 0x0000008014800000UL
 
     /// Maximum installed packages cached in Supervisor memory.
     private const MaxPackages int32 = 16
@@ -306,7 +309,59 @@ public shared class PackageServiceHost {
         _localDevReady = false
     }
 
-    /// Handles `DirOpPkgInstall`, verifying `.bpkg` integrity, hybrid Ed25519 + ML-DSA-65 trust chain, capability-diff gate, single-folder extraction, and service activation.
+    /// Copies <paramref name="byteLen"/> bytes from untrusted caller VMO <paramref name="callerVmo"/> into a private Supervisor-owned read-only VMO mapped at <paramref name="dstMapBase"/>, closing <paramref name="callerVmo"/> immediately to eliminate TOCTOU double-fetch races.
+    /// @param callerVmo Caller-transferred VMO capability handle (always closed by this helper).
+    /// @param byteLen Exact payload byte length to snapshot.
+    /// @param dstMapBase Target Ring-3 virtual base address where the private read-only snapshot remains mapped on success.
+    /// @param outPrivateVmo Receives the private Supervisor-owned VMO handle on success, or 0 on error.
+    /// @returns RpcOk on success, or an explicit negative RPC error code.
+    private func SnapshotCallerVmoToPrivate(
+        callerVmo uint64,
+        byteLen uint64,
+        dstMapBase uint64,
+        out outPrivateVmo uint64
+    ) int32 {
+        outPrivateVmo = 0UL
+        let mapBytes = (byteLen + 4095UL) & 0xFFFFFFFFFFFFF000UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, callerVmo, PkgArchiveSrcMapBase, 0UL, mapBytes, SipAbi.ProtRead, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(callerVmo, 1UL)
+            return SipServiceProtocol.RpcErrDenied
+        }
+        var privVmo uint64 = 0UL
+        if SipAbi.VmoCreate(mapBytes, out privVmo) != 0L {
+            let _ = SipAbi.VmoUnmap(0UL, callerVmo, PkgArchiveSrcMapBase, 0UL, mapBytes)
+            let _ = SipAbi.CapRevoke(callerVmo, 1UL)
+            return SipServiceProtocol.RpcErrNoSpace
+        }
+        if SipAbi.VmoMap(0UL, privVmo, dstMapBase, 0UL, mapBytes, SipAbi.ProtReadWrite, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(privVmo, 1UL)
+            let _ = SipAbi.VmoUnmap(0UL, callerVmo, PkgArchiveSrcMapBase, 0UL, mapBytes)
+            let _ = SipAbi.CapRevoke(callerVmo, 1UL)
+            return SipServiceProtocol.RpcErrNoSpace
+        }
+        SipAbi.MemCopy(dstMapBase, PkgArchiveSrcMapBase, byteLen)
+        SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, callerVmo, PkgArchiveSrcMapBase, 0UL, mapBytes)
+        let _ = SipAbi.CapRevoke(callerVmo, 1UL)
+        if SipAbi.VmoMap(
+            0UL,
+            privVmo,
+            dstMapBase,
+            0UL,
+            mapBytes,
+            SipAbi.ProtRead | SipAbi.ProtReplace,
+            out mapped
+        ) != 0L {
+            let _ = SipAbi.VmoUnmap(0UL, privVmo, dstMapBase, 0UL, mapBytes)
+            let _ = SipAbi.CapRevoke(privVmo, 1UL)
+            return SipServiceProtocol.RpcErrIo
+        }
+        outPrivateVmo = privVmo
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Handles `DirOpPkgInstall`, copying the caller `.bpkg` VMO into a private read-only snapshot before verifying integrity, hybrid Ed25519 + ML-DSA-65 trust chain, capability-diff gate, single-folder extraction, and service activation.
     /// @param callerDirEp Calling privileged client's SUP.DIR channel endpoint handle.
     /// @param flags Request flags (`PkgFlagApproveCapDiff` bit 0).
     /// @param archiveBytes Exact `.bpkg` archive byte length passed in `arg0`.
@@ -342,10 +397,10 @@ public shared class PackageServiceHost {
         }
 
         let mapBytes = (archiveBytes + 4095UL) & 0xFFFFFFFFFFFFF000UL
-        var mapped uint64 = 0UL
-        if SipAbi.VmoMap(0UL, bpkgVmo, PkgArchiveMapBase, 0UL, mapBytes, SipAbi.ProtRead, out mapped) != 0L {
-            let _ = SipAbi.CapRevoke(bpkgVmo, 1UL)
-            return SipServiceProtocol.RpcErrDenied
+        var privVmo uint64 = 0UL
+        let snapSt = SnapshotCallerVmoToPrivate(bpkgVmo, archiveBytes, PkgArchiveMapBase, out privVmo)
+        if snapSt != SipServiceProtocol.RpcOk {
+            return snapSt
         }
 
         EnsureSystemKeysOnFs()
@@ -358,8 +413,8 @@ public shared class PackageServiceHost {
             out outR2,
             out outR3
         )
-        let _ = SipAbi.VmoUnmap(0UL, bpkgVmo, PkgArchiveMapBase, 0UL, mapBytes)
-        let _ = SipAbi.CapRevoke(bpkgVmo, 1UL)
+        let _ = SipAbi.VmoUnmap(0UL, privVmo, PkgArchiveMapBase, 0UL, mapBytes)
+        let _ = SipAbi.CapRevoke(privVmo, 1UL)
         return st
     }
 
@@ -551,15 +606,16 @@ public shared class PackageServiceHost {
         let outMapBytes uint64 = 2097152UL
         let exeBase = PkgArchiveMapBase
         let outBase = PkgArchiveMapBase + 0x200000UL
-        var mapped uint64 = 0UL
-        if SipAbi.VmoMap(0UL, exeVmo, exeBase, 0UL, exeMapBytes, SipAbi.ProtRead, out mapped) != 0L {
-            let _ = SipAbi.CapRevoke(exeVmo, 1UL)
+        var privExeVmo uint64 = 0UL
+        let snapExeSt = SnapshotCallerVmoToPrivate(exeVmo, exeBytes, exeBase, out privExeVmo)
+        if snapExeSt != SipServiceProtocol.RpcOk {
             let _ = SipAbi.CapRevoke(outVmo, 1UL)
-            return SipServiceProtocol.RpcErrDenied
+            return snapExeSt
         }
+        var mapped uint64 = 0UL
         if SipAbi.VmoMap(0UL, outVmo, outBase, 0UL, outMapBytes, SipAbi.ProtReadWrite, out mapped) != 0L {
-            let _ = SipAbi.VmoUnmap(0UL, exeVmo, exeBase, 0UL, exeMapBytes)
-            let _ = SipAbi.CapRevoke(exeVmo, 1UL)
+            let _ = SipAbi.VmoUnmap(0UL, privExeVmo, exeBase, 0UL, exeMapBytes)
+            let _ = SipAbi.CapRevoke(privExeVmo, 1UL)
             let _ = SipAbi.CapRevoke(outVmo, 1UL)
             return SipServiceProtocol.RpcErrDenied
         }
@@ -589,10 +645,12 @@ public shared class PackageServiceHost {
             outMapBytes,
             out outArchiveLen
         )
+        Shake256AndCrypto.ZeroBytes(_edSeedTmp, 0, 32)
+        Shake256AndCrypto.ZeroBytes(_mlSeedTmp, 0, 32)
         SipAbi.MemoryFence()
         let _ = SipAbi.VmoUnmap(0UL, outVmo, outBase, 0UL, outMapBytes)
-        let _ = SipAbi.VmoUnmap(0UL, exeVmo, exeBase, 0UL, exeMapBytes)
-        let _ = SipAbi.CapRevoke(exeVmo, 1UL)
+        let _ = SipAbi.VmoUnmap(0UL, privExeVmo, exeBase, 0UL, exeMapBytes)
+        let _ = SipAbi.CapRevoke(privExeVmo, 1UL)
         let _ = SipAbi.CapRevoke(outVmo, 1UL)
         return st
     }

@@ -268,6 +268,65 @@ SipTryCpuRandom64:
     mov w0, #1
     ret
 
+.arch armv8-a+crypto
+.global SipAes128EncryptBlockHw
+SipAes128EncryptBlockHw:
+    tst x0, #0x100
+    b.eq .Lsip_aes_none
+    ldr q0, [x2]
+    ldr q1, [x1, #0]
+    aese v0.16b, v1.16b
+    aesmc v0.16b, v0.16b
+    ldr q1, [x1, #16]
+    aese v0.16b, v1.16b
+    aesmc v0.16b, v0.16b
+    ldr q1, [x1, #32]
+    aese v0.16b, v1.16b
+    aesmc v0.16b, v0.16b
+    ldr q1, [x1, #48]
+    aese v0.16b, v1.16b
+    aesmc v0.16b, v0.16b
+    ldr q1, [x1, #64]
+    aese v0.16b, v1.16b
+    aesmc v0.16b, v0.16b
+    ldr q1, [x1, #80]
+    aese v0.16b, v1.16b
+    aesmc v0.16b, v0.16b
+    ldr q1, [x1, #96]
+    aese v0.16b, v1.16b
+    aesmc v0.16b, v0.16b
+    ldr q1, [x1, #112]
+    aese v0.16b, v1.16b
+    aesmc v0.16b, v0.16b
+    ldr q1, [x1, #128]
+    aese v0.16b, v1.16b
+    aesmc v0.16b, v0.16b
+    ldr q1, [x1, #144]
+    aese v0.16b, v1.16b
+    ldr q1, [x1, #160]
+    eor v0.16b, v0.16b, v1.16b
+    str q0, [x3]
+    eor v0.16b, v0.16b, v0.16b
+    eor v1.16b, v1.16b, v1.16b
+    mov w0, #1
+    ret
+.Lsip_aes_none:
+    mov w0, wzr
+    ret
+.arch armv8-a
+
+.global SipZeroVectorRegs
+SipZeroVectorRegs:
+    eor v0.16b, v0.16b, v0.16b
+    eor v1.16b, v1.16b, v1.16b
+    eor v2.16b, v2.16b, v2.16b
+    eor v3.16b, v3.16b, v3.16b
+    eor v4.16b, v4.16b, v4.16b
+    eor v5.16b, v5.16b, v5.16b
+    eor v6.16b, v6.16b, v6.16b
+    eor v7.16b, v7.16b, v7.16b
+    ret
+
 .global RhpAssignRefArm64
 .global RhpCheckedAssignRefArm64
 RhpAssignRefArm64:

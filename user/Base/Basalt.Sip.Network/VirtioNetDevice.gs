@@ -340,6 +340,22 @@ public shared class VirtioNetDevice {
         SipAbi.MemoryFence()
     }
 
+    /// Sets VRING_AVAIL_F_NO_INTERRUPT on RX virtqueue 0 to suppress per-packet interrupts during burst draining.
+    public func MaskInterrupt() void {
+        if _dmaVmo != 0UL && _rxQueueSize != 0U {
+            SipAbi.WriteU16(DmaVirtBase + OffRxAvail, 1U)
+            SipAbi.MemoryFence()
+        }
+    }
+
+    /// Clears VRING_AVAIL_F_NO_INTERRUPT on RX virtqueue 0 so hardware delivers an MSI-X interrupt when the next frame arrives.
+    public func RearmInterrupt() void {
+        if _dmaVmo != 0UL && _rxQueueSize != 0U {
+            SipAbi.WriteU16(DmaVirtBase + OffRxAvail, 0U)
+            SipAbi.MemoryFence()
+        }
+    }
+
     /// Resets virtio-net-pci and releases all MSI-X IRQ handles, VT-d DMA bindings, and device capabilities.
     public func Shutdown() void {
         if _devCap != 0UL && _dmaVmo != 0UL {

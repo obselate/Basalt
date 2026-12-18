@@ -282,6 +282,22 @@ public shared class SipAbi {
     @SuppressGCTransition
     public func TryCpuRandom64(allowFlags uint64, out value uint64) uint32;
 
+    /// Encrypts one 16-byte AES-128 block using read-only RX-branched AES-NI (x64) or FEAT_AES (ARM64) and immediately zeroes vector registers.
+    /// @param cpuFeatureFlags Read-only CPU crypto feature flags from BasaltBootPlatformExt.
+    /// @param rk0 Reference to byte 0 of the 176-byte expanded AES-128 round-key buffer.
+    /// @param in0 Reference to byte 0 of the 16-byte input block.
+    /// @param out0 Reference to byte 0 of the 16-byte output block.
+    /// @returns 1 when hardware AES encrypted the block, or 0 when software constant-time fallback must be used.
+    @DllImport("sip_abi", EntryPoint: "SipAes128EncryptBlockHw")
+    @SuppressGCTransition
+    public func Aes128EncryptBlockHw(cpuFeatureFlags uint64, ref rk0 uint8, ref in0 uint8, ref out0 uint8) uint32;
+
+    /// Immediately zeroes volatile Ring-3 SIMD vector registers (XMM0..XMM5 plus VZEROUPPER on AVX2, or V0..V7 on ARM64).
+    /// @param cpuFeatureFlags Read-only CPU crypto feature flags from BasaltBootPlatformExt.
+    @DllImport("sip_abi", EntryPoint: "SipZeroVectorRegs")
+    @SuppressGCTransition
+    public func ZeroVectorRegs(cpuFeatureFlags uint64) void;
+
     /// Allocates a zero-filled Virtual Memory Object (Call 0).
     /// @param byteLength Requested size in bytes rounded up to 4 KB pages.
     /// @param vmoHandle Receives the created 64-bit capability handle.

@@ -91,7 +91,7 @@ public shared class NetworkSecurityRunner {
             out r2,
             out r3
         ) != SipServiceProtocol.RpcOk ||
-            r0 != 0x1FFUL {
+            r0 != 0x3FFUL {
             return 0xDEAD9110UL | ((r0 & 0xFFFFUL) << 32)
         }
 

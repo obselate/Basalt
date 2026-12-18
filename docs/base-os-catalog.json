@@ -646,18 +646,28 @@
       "title": "Private VMO Validation Snapshots, Masked-Poll IRQs, and Constant-Time Ring-3 Crypto",
       "area": "Security & Time",
       "tier": "base",
-      "status": "bounded",
+      "status": "verified",
       "owner": "SUPERVISOR.EXE + Base SIPs",
-      "currentState": "ValidateArchiveAndManifest verifies hashes and signatures directly on caller-supplied .bpkg VMOs before extraction, and Ring-3 crypto runs baseline scalar code only.",
-      "requirement": "Stage A5..A6 (before Ed448 + ML-DSA-87): copy incoming .bpkg and control payloads into private service VMOs before validation (closing shared-VMO TOCTOU double-fetch), adopt masked-poll IRQ burst draining, and add read-only BasaltBootInfo-gated constant-time Ring-3 crypto/vector helpers with immediate register zeroization.",
+      "currentState": "PackageServiceHost.SnapshotCallerVmoToPrivate copies incoming .bpkg and local-pack VMOs once into private read-only Supervisor-owned VMOs and revokes caller handles before validation or extraction, NET.EXE and NVME.EXE drain bursts with masked-poll IRQ coalescing before WaitSetWait, and BasaltBootPlatformExt.CpuFeatureFlags drives RX-branched AES-NI/FEAT_AES dispatch over table-free constant-time Shake256AndCrypto and Aes128Gcm with immediate key and vector register zeroization.",
+      "requirement": "Maintain private service VMO validation snapshots closing shared-VMO TOCTOU double-fetch, masked-poll IRQ burst draining across NVMe and NIC drivers, and read-only BasaltBootPlatformExt-gated constant-time Ring-3 crypto helpers with immediate register zeroization.",
       "files": [
-        "user/Sdk/Basalt.Sdk/BpkgArchiveAndManifest.gs",
-        "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs"
+        "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs",
+        "user/Sdk/Basalt.Sdk/Shake256AndCrypto.gs",
+        "user/Base/Basalt.Sip.Network/Aes128Gcm.gs",
+        "user/Base/Basalt.Sip.Network/NetLinkManager.gs"
       ],
       "codeAnchors": [
         {
-          "file": "user/Sdk/Basalt.Sdk/BpkgArchiveAndManifest.gs",
-          "text": "public func ValidateArchiveAndManifest("
+          "file": "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs",
+          "text": "private func SnapshotCallerVmoToPrivate("
+        },
+        {
+          "file": "user/Sdk/Basalt.Sdk/Shake256AndCrypto.gs",
+          "text": "public shared class Shake256AndCrypto"
+        },
+        {
+          "file": "src/Basalt.Kernel/Capabilities/CapabilityTypes.cs",
+          "text": "internal ulong CpuFeatureFlags"
         }
       ]
     },

@@ -239,6 +239,7 @@ namespace Basalt.Kernel.Tasks
             platformExt.BootUtcSeconds = UefiEntropyAndTime.BootUtcSeconds;
             platformExt.BootCycleAnchor = UefiEntropyAndTime.BootCycleAnchor;
             platformExt.UtcSourceFlags = UefiEntropyAndTime.UtcSourceFlags;
+            platformExt.CpuFeatureFlags = ArchHal.CpuCryptoFeatureFlags;
             UefiEntropyAndTime.CopySeedToBuffer(platformExt.BootEntropySeed);
             if (ArchHal.TryReadHardwareRandom64(out ulong freshHwSeed))
             {

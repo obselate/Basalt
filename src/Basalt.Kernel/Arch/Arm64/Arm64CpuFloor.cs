@@ -18,6 +18,21 @@ namespace Basalt.Kernel.Arch.Arm64
         /// <summary>True when ID_AA64ISAR0_EL1[63:60] reports ARMv8.5-RNG (FEAT_RNG) RNDR support.</summary>
         internal static bool HasRndr;
 
+        /// <summary>True when ID_AA64ISAR0_EL1[7:4] reports ARMv8 FEAT_AES support.</summary>
+        internal static bool HasAes;
+
+        /// <summary>True when ID_AA64ISAR0_EL1[7:4] reports ARMv8 FEAT_PMULL support.</summary>
+        internal static bool HasPmull;
+
+        /// <summary>True when ID_AA64ISAR0_EL1[15:12] reports ARMv8 FEAT_SHA256 support.</summary>
+        internal static bool HasSha2;
+
+        /// <summary>True when ID_AA64ISAR0_EL1[15:12] reports ARMv8.2 FEAT_SHA512 support.</summary>
+        internal static bool HasSha512;
+
+        /// <summary>True when ID_AA64ISAR0_EL1[35:32] reports ARMv8.2 FEAT_SHA3 support.</summary>
+        internal static bool HasSha3;
+
         /// <summary>True when ID_AA64MMFR0_EL1[7:4] reports 16-bit ASID support (0b0010), false for 8-bit ASIDs.</summary>
         internal static bool Has16BitAsid;
 
@@ -37,6 +52,13 @@ namespace Basalt.Kernel.Arch.Arm64
 
             ulong isar0 = CpuNative.ReadIdAa64Isar0();
             HasRndr = ((isar0 >> 60) & 0xFUL) != 0UL;
+            ulong aesField = (isar0 >> 4) & 0xFUL;
+            HasAes = aesField >= 1UL;
+            HasPmull = aesField >= 2UL;
+            ulong sha2Field = (isar0 >> 12) & 0xFUL;
+            HasSha2 = sha2Field >= 1UL;
+            HasSha512 = sha2Field >= 2UL;
+            HasSha3 = ((isar0 >> 32) & 0xFUL) >= 1UL;
 
             Telemetry.Begin("early_boot", "cpu_floor", supports4K ? "pass" : "fail");
             Telemetry.FieldStr("arch", "arm64");

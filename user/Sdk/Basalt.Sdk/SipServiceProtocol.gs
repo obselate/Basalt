@@ -395,6 +395,60 @@ public shared class SipServiceProtocol {
         SipAbi.MemoryFence()
     }
 
+    /// Enqueues one request slot into <paramref name="ringVaddr"/> and signals <paramref name="ep"/> without waiting for the response.
+    /// @param ep Client channel endpoint handle.
+    /// @param ringVaddr Mapped 4 KB session ring virtual base address.
+    /// @param opCode Request operation identifier.
+    /// @param flags Request flags bitmask.
+    /// @param reqId Caller-assigned correlation identifier.
+    /// @param arg0 First 64-bit argument word.
+    /// @param arg1 Second 64-bit argument word.
+    /// @param arg2 Third 64-bit argument word.
+    /// @param arg3 Fourth 64-bit argument word.
+    /// @param name0 First 8-byte inline ASCII name chunk.
+    /// @param name1 Second 8-byte inline ASCII name chunk.
+    /// @returns RpcOk when enqueued and signaled, or an explicit negative RPC error code.
+    public func SendRequestAndSignal(
+        ep uint64,
+        ringVaddr uint64,
+        opCode uint32,
+        flags uint32,
+        reqId uint64,
+        arg0 uint64,
+        arg1 uint64,
+        arg2 uint64,
+        arg3 uint64,
+        name0 uint64,
+        name1 uint64
+    ) int32 {
+        let reqWrite = SipAbi.ReadU32(ringVaddr + 0x08UL)
+        let reqRead = SipAbi.ReadU32(ringVaddr + 0x0CUL)
+        if (reqWrite - reqRead) > RingSlotMask {
+            return RpcErrNoSpace
+        }
+
+        let slot = ringVaddr + ReqSlotsOffset + (uint64(reqWrite & RingSlotMask) * SlotStride)
+        SipAbi.WriteU32(slot + 0x00UL, opCode)
+        SipAbi.WriteU32(slot + 0x04UL, flags)
+        SipAbi.WriteU64(slot + 0x08UL, reqId)
+        SipAbi.WriteU64(slot + 0x10UL, arg0)
+        SipAbi.WriteU64(slot + 0x18UL, arg1)
+        SipAbi.WriteU64(slot + 0x20UL, arg2)
+        SipAbi.WriteU64(slot + 0x28UL, arg3)
+        SipAbi.WriteU64(slot + 0x30UL, name0)
+        SipAbi.WriteU64(slot + 0x38UL, name1)
+        SipAbi.WriteU32(ringVaddr + 0x08UL, reqWrite + 1U)
+
+        let sigSt = SipAbi.RingSignal(ep)
+        if sigSt == -10L {
+            return RpcErrPeerClosed
+        }
+        if sigSt != 0L {
+            return RpcErrIo
+        }
+        return RpcOk
+    }
+
     /// Enqueues one request slot into <paramref name="ringVaddr"/>, signals <paramref name="ep"/>, and awaits the matching response.
     /// @param ep Client channel endpoint handle.
     /// @param ringVaddr Mapped 4 KB session ring virtual base address.
@@ -434,30 +488,9 @@ public shared class SipServiceProtocol {
         outRes2 = 0UL
         outRes3 = 0UL
 
-        let reqWrite = SipAbi.ReadU32(ringVaddr + 0x08UL)
-        let reqRead = SipAbi.ReadU32(ringVaddr + 0x0CUL)
-        if (reqWrite - reqRead) > RingSlotMask {
-            return RpcErrNoSpace
-        }
-
-        let slot = ringVaddr + ReqSlotsOffset + (uint64(reqWrite & RingSlotMask) * SlotStride)
-        SipAbi.WriteU32(slot + 0x00UL, opCode)
-        SipAbi.WriteU32(slot + 0x04UL, flags)
-        SipAbi.WriteU64(slot + 0x08UL, reqId)
-        SipAbi.WriteU64(slot + 0x10UL, arg0)
-        SipAbi.WriteU64(slot + 0x18UL, arg1)
-        SipAbi.WriteU64(slot + 0x20UL, arg2)
-        SipAbi.WriteU64(slot + 0x28UL, arg3)
-        SipAbi.WriteU64(slot + 0x30UL, name0)
-        SipAbi.WriteU64(slot + 0x38UL, name1)
-        SipAbi.WriteU32(ringVaddr + 0x08UL, reqWrite + 1U)
-
-        let sigSt = SipAbi.RingSignal(ep)
-        if sigSt == -10L {
-            return RpcErrPeerClosed
-        }
-        if sigSt != 0L {
-            return RpcErrIo
+        let sendSt = SendRequestAndSignal(ep, ringVaddr, opCode, flags, reqId, arg0, arg1, arg2, arg3, name0, name1)
+        if sendSt != RpcOk {
+            return sendSt
         }
 
         return AwaitResponseBlocking(ep, ringVaddr, reqId, out outRes0, out outRes1, out outRes2, out outRes3)

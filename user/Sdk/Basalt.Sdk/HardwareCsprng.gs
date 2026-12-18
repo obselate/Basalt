@@ -41,6 +41,9 @@ public shared class HardwareCsprng {
     /// Active hardware entropy source bitmask reported by Ring 0 in BasaltBootPlatformExt.
     public var EntropyFlags uint32 = 0U
 
+    /// Read-only hardware crypto and vector capability flags reported by Ring 0 in BasaltBootPlatformExt (+0x68).
+    public var CpuFeatureFlags uint64 = 0UL
+
     /// Locates the 64-byte-aligned BasaltBootPlatformExt trailer immediately following the BasaltBootInfo image table.
     /// @param bootInfoVaddr Mapped readable virtual base address of BasaltBootInfo v1.
     /// @returns Mapped virtual address of the validated BasaltBootPlatformExt trailer, or 0 if absent.
@@ -86,6 +89,7 @@ public shared class HardwareCsprng {
         _reseedCountdown = 0U
         if extVaddr == 0UL || SipAbi.ReadU64(extVaddr + 0x00UL) != PlatformExtMagic {
             EntropyFlags = 0U
+            CpuFeatureFlags = 0UL
             MixSeedWord(0, SipAbi.ReadTsc() ^ 0x9E3779B97F4A7C15UL)
             IsSeeded = true
             AdvanceStateFastErase(0x5345454400000001UL)
@@ -93,6 +97,7 @@ public shared class HardwareCsprng {
         }
 
         EntropyFlags = SipAbi.ReadU32(extVaddr + 0x0CUL)
+        CpuFeatureFlags = SipAbi.ReadU64(extVaddr + 0x68UL)
         var w int32 = 0
         while w < 8 {
             let word = SipAbi.ReadU64(extVaddr + 0x28UL + (uint64(w) * 8UL))
