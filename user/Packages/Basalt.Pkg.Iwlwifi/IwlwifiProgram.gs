@@ -134,6 +134,12 @@ public shared class IwlwifiProgram {
     /// Hardware TSC timestamp of the last active scan probe retry while scanning on physical hardware.
     private var _lastScanRetryTsc uint64 = 0UL
 
+    /// Reusable 16-byte record buffer for `/apps/basalt.iwlwifi/data/boot.try` rapid-fault circuit breaker.
+    private var _bootTryBuf[]uint8 = [16]uint8{}
+
+    /// Count of consecutive rapid hardware bring-up attempts recorded within the same boot window.
+    private var _rapidBootTries uint32 = 0U
+
     /// Primary SIP entry point invoked by SipStart with the Supervisor bootstrap control channel in slot 0.
     /// @param ctrlEp Packed Supervisor control channel endpoint handle.
     /// @param reserved Unused secondary entry argument.
@@ -225,7 +231,8 @@ public shared class IwlwifiProgram {
         _lastPersistedState = 0xFFFFFFFFU
         _lastCfgPollTsc = SipAbi.ReadTsc()
         _lastScanRetryTsc = _lastCfgPollTsc
-        if _selfTestOk && _appFsEp != 0UL && _dataDirIno != 0U {
+        _rapidBootTries = 0U
+        if !IwlAx211Hardware.HardwareDetected && _selfTestOk && _appFsEp != 0UL && _dataDirIno != 0U {
             PersistStatusMarker()
         }
 
@@ -235,7 +242,6 @@ public shared class IwlwifiProgram {
         let _ = SipAbi.RingSignal(ctrlEp)
 
         if IwlAx211Hardware.HardwareDetected {
-            let _ = IwlAx211Hardware.BringUpFirmware(_tscHz)
             if (_grantedCaps & uint64(BpkgProtocol.CapPciNetwork)) != 0UL {
                 let vidDid = if IwlAx211Hardware.LeasedVidDid != 0U {
                     uint64(IwlAx211Hardware.LeasedVidDid)
@@ -243,6 +249,15 @@ public shared class IwlwifiProgram {
                     0x51F08086UL
                 }
                 let _ = TryAttachNetBridge(_activeMac48, vidDid)
+            }
+            var allowHwBringUp = true
+            var rapidTries uint32 = 0U
+            CheckAndRecordBootAttempt(_tscHz, out allowHwBringUp, out rapidTries)
+            _rapidBootTries = rapidTries
+            if allowHwBringUp {
+                let _ = IwlAx211Hardware.BringUpFirmware(_tscHz)
+                ClearBootAttemptGuard()
+                _rapidBootTries = 0U
             }
             if _selfTestOk && _appFsEp != 0UL && _dataDirIno != 0U {
                 PersistStatusMarker()
@@ -260,6 +275,7 @@ public shared class IwlwifiProgram {
                     let nowScan = SipAbi.ReadTsc()
                     if (nowScan - _lastScanRetryTsc) >= _tscHz {
                         _lastScanRetryTsc = nowScan
+                        IwlAx211Hardware.RefreshActiveScanChannel(_tscHz)
                         Ieee80211Station.RequeueActiveProbe()
                         didWork = true
                     }
@@ -380,9 +396,12 @@ public shared class IwlwifiProgram {
         CleanupAndExit(ctrlRingVmo, dirRingVmo, appFsRingVmo, waitVmo)
     }
 
-    /// Runs deterministic startup self-tests for WPA2 crypto, TLV `.ucode` parsing, and IEEE 802.11 station handshake and CCMP-128 framing.
-    /// @returns True when all three self-test suites pass.
+    /// Runs deterministic startup self-tests for WPA2 crypto, OTP MAC decoding, TLV `.ucode` parsing, and IEEE 802.11 station handshake and CCMP-128 framing.
+    /// @returns True when all startup self-test checks pass.
     private func RunStartupSelfTests() bool {
+        if IwlAx211Hardware.UnpackIntelMacWords(0xD4E98AB5U, 0x00003227U) != DefaultSimMac48 {
+            return false
+        }
         if !Wpa2Crypto.RunSelfTest() {
             return false
         }
@@ -1310,9 +1329,54 @@ public shared class IwlwifiProgram {
         AppendStatusHex(ref p, uint64(IwlAx211Hardware.LastCsrInt), 8)
         AppendStatusLit(ref p, "\nstep=")
         AppendStatusU64(ref p, uint64(IwlAx211Hardware.LastBringUpStep))
+        AppendStatusLit(ref p, "\ntries=")
+        AppendStatusU64(ref p, uint64(_rapidBootTries))
         AppendStatusLit(ref p, "\n")
         _lastPersistedState = Ieee80211Station.State
         WriteDataFile("status.txt", _statusBuf, p)
+    }
+
+    /// Checks and updates `/apps/basalt.iwlwifi/data/boot.try` so repeated rapid Ring-0 hardware faults within the same boot stop after 3 attempts instead of looping indefinitely.
+    /// @param tscHz Calibrated platform hardware timer frequency in Hz.
+    /// @param outAllowBringUp Receives true when hardware firmware bring-up may proceed.
+    /// @param outRapidTries Receives the rapid-attempt counter after this check.
+    private func CheckAndRecordBootAttempt(tscHz uint64, out outAllowBringUp bool, out outRapidTries uint32) void {
+        outAllowBringUp = true
+        outRapidTries = 0U
+        if _appFsEp == 0UL || _dataDirIno == 0U {
+            return
+        }
+        let nowTsc = SipAbi.ReadTsc()
+        var prevTries uint32 = 0U
+        if ReadAppSmallFile("/data/boot.try", _bootTryBuf, 16) == 16 {
+            let prevTsc = BpkgProtocol.ReadU64Le(_bootTryBuf, 0)
+            let storedTries = uint32(BpkgProtocol.ReadU64Le(_bootTryBuf, 8) & 0xFFFFFFFFUL)
+            let windowTicks = tscHz * 8UL
+            if nowTsc >= prevTsc && (nowTsc - prevTsc) <= windowTicks {
+                prevTries = storedTries
+            }
+        }
+        if prevTries >= 3U {
+            outAllowBringUp = false
+            outRapidTries = prevTries
+            return
+        }
+        let nextTries = prevTries + 1U
+        BpkgProtocol.WriteU64Le(_bootTryBuf, 0, nowTsc)
+        BpkgProtocol.WriteU64Le(_bootTryBuf, 8, uint64(nextTries))
+        WriteDataFile("boot.try", _bootTryBuf, 16)
+        outAllowBringUp = true
+        outRapidTries = nextTries
+    }
+
+    /// Resets the rapid hardware-fault counter in `/apps/basalt.iwlwifi/data/boot.try` after `BringUpFirmware` returns normally.
+    private func ClearBootAttemptGuard() void {
+        if _appFsEp == 0UL || _dataDirIno == 0U {
+            return
+        }
+        BpkgProtocol.WriteU64Le(_bootTryBuf, 0, 0UL)
+        BpkgProtocol.WriteU64Le(_bootTryBuf, 8, 0UL)
+        WriteDataFile("boot.try", _bootTryBuf, 16)
     }
 
     /// Returns a concise ASCII state name for an <see cref="Ieee80211Station"/> state code.
