@@ -184,6 +184,18 @@ public shared class SurfaceHidTranslator {
     /// Cumulative pointer button updates injected into HID.IN.
     public var InjectedButtons uint64 = 0UL
 
+    /// True when the initial `CidSamD0Entry` wake command received an ACK and response.
+    public var D0EntryOk bool = false
+
+    /// True when the initial `CidSamDisplayOn` wake command received an ACK and response.
+    public var DisplayOnOk bool = false
+
+    /// Bitmask of Surface HID instance IDs (`1 << iid`) whose 9-byte HID descriptor was fetched.
+    public var LoadedIidMask uint32 = 0U
+
+    /// Bitmask of Surface HID instance IDs (`1 << iid`) whose event notification stream was enabled.
+    public var RegEnabledMask uint32 = 0U
+
     /// True when a KIP cover attach event scheduled a 250 ms delayed HID re-enumeration.
     private var _pendingKipReenum bool = false
 
@@ -267,6 +279,10 @@ public shared class SurfaceHidTranslator {
         InjectedKeys = 0UL
         InjectedMoves = 0UL
         InjectedButtons = 0UL
+        D0EntryOk = false
+        DisplayOnOk = false
+        LoadedIidMask = 0U
+        RegEnabledMask = 0U
         _pendingKipReenum = false
         _kipReenumDeadlineTsc = 0UL
         _capsLock = false
@@ -303,7 +319,7 @@ public shared class SurfaceHidTranslator {
     /// @param tscHz Platform calibrated hardware timer frequency in Hz.
     public func InitializeHardwareSession(tscHz uint64) void {
         var rLen int32 = 0
-        let _ = SshProtocol.SendRequestSync(
+        D0EntryOk = SshProtocol.SendRequestSync(
             TcSam,
             SshProtocol.TidSam,
             0U,
@@ -316,7 +332,7 @@ public shared class SurfaceHidTranslator {
             out rLen,
             tscHz
         )
-        let _ = SshProtocol.SendRequestSync(
+        DisplayOnOk = SshProtocol.SendRequestSync(
             TcSam,
             SshProtocol.TidSam,
             0U,
@@ -329,6 +345,7 @@ public shared class SurfaceHidTranslator {
             out rLen,
             tscHz
         )
+        SshProtocol.DrainForMs(25UL, tscHz)
 
         _evEnableBuf[0] = TcKip
         _evEnableBuf[1] = 0x01U
@@ -372,6 +389,14 @@ public shared class SurfaceHidTranslator {
             if !EnumerateHidTarget(SshProtocol.TidKip, tscHz) {
                 let _ = EnumerateHidTarget(SshProtocol.TidSam, tscHz)
             }
+        } else {
+            let delayTicks = if tscHz >= 1000UL {
+                (tscHz * 250UL) / 1000UL
+            } else {
+                500000000UL
+            }
+            _kipReenumDeadlineTsc = SipAbi.ReadTsc() + delayTicks
+            _pendingKipReenum = true
         }
     }
 
@@ -515,6 +540,7 @@ public shared class SurfaceHidTranslator {
         if _shortRespBuf[0] != 9U || _shortRespBuf[1] != 0x21U || _shortRespBuf[6] != 0x22U {
             return false
         }
+        LoadedIidMask = LoadedIidMask | (1U << int32(iid))
         let repDescLen = int32(_shortRespBuf[7]) | (int32(_shortRespBuf[8]) << 8)
         var parsedOk = false
         if repDescLen >= 6 && repDescLen <= MaxReportDescBytes {
@@ -560,12 +586,12 @@ public shared class SurfaceHidTranslator {
         _evEnableBuf[3] = 0U
         _evEnableBuf[4] = iid
         var evRespLen int32 = 0
-        let _ = SshProtocol.SendRequestSync(
+        var regOk = SshProtocol.SendRequestSync(
             TcReg,
             tid,
             0U,
             CidRegEventEnable,
-            false,
+            true,
             _evEnableBuf,
             5,
             _shortRespBuf,
@@ -573,14 +599,13 @@ public shared class SurfaceHidTranslator {
             out evRespLen,
             tscHz
         )
-        SshProtocol.DrainForMs(3UL, tscHz)
-        if tid == SshProtocol.TidKip {
-            let _ = SshProtocol.SendRequestSync(
+        if !regOk && tid == SshProtocol.TidKip {
+            regOk = SshProtocol.SendRequestSync(
                 TcKip,
                 SshProtocol.TidKip,
                 0U,
                 CidKipEventEnable,
-                false,
+                true,
                 _evEnableBuf,
                 5,
                 _shortRespBuf,
@@ -588,8 +613,11 @@ public shared class SurfaceHidTranslator {
                 out evRespLen,
                 tscHz
             )
-            SshProtocol.DrainForMs(3UL, tscHz)
         }
+        if regOk {
+            RegEnabledMask = RegEnabledMask | (1U << int32(iid))
+        }
+        SshProtocol.DrainForMs(3UL, tscHz)
         return parsedOk || fmt.HasKeyboard || fmt.HasMouse || fmt.HasTouchpad
     }
 

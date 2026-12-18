@@ -169,6 +169,7 @@ public shared class SurfaceSamProgram {
         }
 
         var lastPersistedKip = SurfaceHidTranslator.KipConnected
+        var lastPersistedRegMask = SurfaceHidTranslator.RegEnabledMask
         var persistedFirstKey = SurfaceHidTranslator.InjectedKeys > 0UL
 
         var running = true
@@ -181,9 +182,11 @@ public shared class SurfaceSamProgram {
                 SurfaceHidTranslator.TickPendingHotplug(_tscHz)
                 if selfTestOk && _appFsEp != 0UL && _dataDirIno != 0U {
                     let kipChanged = SurfaceHidTranslator.KipConnected != lastPersistedKip
+                    let regChanged = SurfaceHidTranslator.RegEnabledMask != lastPersistedRegMask
                     let firstKeyNow = !persistedFirstKey && SurfaceHidTranslator.InjectedKeys > 0UL
-                    if kipChanged || firstKeyNow {
+                    if kipChanged || regChanged || firstKeyNow {
                         lastPersistedKip = SurfaceHidTranslator.KipConnected
+                        lastPersistedRegMask = SurfaceHidTranslator.RegEnabledMask
                         if firstKeyNow {
                             persistedFirstKey = true
                         }
@@ -761,6 +764,14 @@ public shared class SurfaceSamProgram {
         AppendDec64(LpssDesignWareUart.LastBar0Bytes, ref pos)
         AppendAscii(" map_st=", ref pos)
         AppendSigned64(LpssDesignWareUart.LastMapStatus, ref pos)
+        AppendAscii("\nd0=", ref pos)
+        AppendBoolDigit(SurfaceHidTranslator.D0EntryOk, ref pos)
+        AppendAscii(" disp=", ref pos)
+        AppendBoolDigit(SurfaceHidTranslator.DisplayOnOk, ref pos)
+        AppendAscii(" iids=0x", ref pos)
+        AppendHex32(SurfaceHidTranslator.LoadedIidMask, ref pos)
+        AppendAscii(" reg=0x", ref pos)
+        AppendHex32(SurfaceHidTranslator.RegEnabledMask, ref pos)
         AppendAscii("\n", ref pos)
 
         var vmo uint64 = 0UL
