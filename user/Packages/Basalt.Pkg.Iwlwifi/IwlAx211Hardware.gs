@@ -73,6 +73,9 @@ public shared class IwlAx211Hardware {
     /// CSR Page-0 interrupt enable bitmask (`CSR_INI_SET_MASK`) enabling ALIVE, RF_KILL, RX, TX, and error causes.
     private const CsrIniSetMask uint32 = 0xFF4010F5U
 
+    /// CSR Software Reset register (`CSR_RESET`).
+    private const CsrReset uint64 = 0x020UL
+
     /// CSR General Purpose Control register (`CSR_GP_CNTRL`).
     private const CsrGpCntrl uint64 = 0x024UL
 
@@ -135,6 +138,9 @@ public shared class IwlAx211Hardware {
 
     /// RFH RX Queue 0 Free BD write-index doorbell (`RFH_Q0_FRBDCB_WIDX_TRG`).
     private const RfhQ0FrbdWidxTrg uint64 = 0x1C80UL
+
+    /// CSR MSI-X hardware interrupt causes register (`CSR_MSIX_HW_INT_CAUSES_AD`) reporting IML load completion in bit 1.
+    private const CsrMsixHwIntCausesAd uint64 = 0x2008UL
 
     /// AX210/AX211 UMAC peripheral address offset added to UREG offsets (`0x300000`).
     private const UmacPrphOffset uint32 = 0x00300000U
@@ -271,6 +277,9 @@ public shared class IwlAx211Hardware {
     /// Bitwise OR of all observed Page-0 `CSR_INT` cause bits during firmware boot and polling.
     public var LastCsrInt uint32 = 0U
 
+    /// Highest firmware bring-up stage reached (`0`=idle, `1`=started, `2`=DMA bound, `3`=IRQ bound, `4`=CPU kicked, `5`=IML done, `6`=ALIVE received).
+    public var LastBringUpStep uint32 = 0U
+
     /// Cumulative MVM RX MPDUs delivered from RFH RXQ 0 into <see cref="Ieee80211Station"/>.
     public var HwRxMpdus uint64 = 0UL
 
@@ -362,6 +371,7 @@ public shared class IwlAx211Hardware {
         LastBootStage = 0U
         LastIpcStatus = 0U
         LastCsrInt = 0U
+        LastBringUpStep = 0U
         HwRxMpdus = 0UL
         HwTxMpdus = 0UL
         _devCap = 0UL
@@ -415,9 +425,11 @@ public shared class IwlAx211Hardware {
         if !HardwareDetected || !IwlAx211Firmware.FullUcodeLoaded {
             return false
         }
+        LastBringUpStep = 1U
         if !AllocateAndBindDmaArenas() {
             return false
         }
+        LastBringUpStep = 2U
         var irq uint64 = 0UL
         var irqSt = SipAbi.IrqBindEvent(_devCap, SipAbi.IrqVectorLegacyMsi, out irq)
         if irqSt != 0L || irq == 0UL {
@@ -428,6 +440,7 @@ public shared class IwlAx211Hardware {
             return false
         }
         IrqHandle = irq
+        LastBringUpStep = 3U
 
         if BootFirmwareContextV2(tscHz) {
             FirmwareReady = true
@@ -706,13 +719,11 @@ public shared class IwlAx211Hardware {
         return true
     }
 
-    /// Performs `iwl_pcie_prepare_card_hw`, `iwl_pcie_gen2_apm_init`, and `iwl_finish_nic_init` before loading AX210/AX211 Gen3 Context Info.
+    /// Acquires host ownership of the Intel Wi-Fi card via `CSR_HW_IF_CONFIG_REG` (`HOST_READY` and `PREPARE`).
     /// @param tscHz Calibrated platform hardware timer frequency in Hz.
-    private func PrepareGen2NicHardware(tscHz uint64) void {
+    private func AcquireCardHardwareOwnership(tscHz uint64) void {
         let readyBit uint32 = 0x00400000U
         let prepBit uint32 = 0x08000000U
-        let hapWakeBit uint32 = 0x00080000U
-
         let cfg0 = SipAbi.ReadU32(_mmioBase + CsrBootCtrl)
         SipAbi.WriteU32(_mmioBase + CsrBootCtrl, cfg0 | readyBit)
         SipAbi.MemoryFence()
@@ -729,6 +740,23 @@ public shared class IwlAx211Hardware {
                 SipAbi.SpinPause()
             }
         }
+    }
+
+    /// Performs `iwl_pcie_prepare_card_hw`, `iwl_trans_pcie_sw_reset`, `iwl_pcie_gen2_apm_init`, and `iwl_finish_nic_init` before loading AX210/AX211 Gen3 Context Info.
+    /// @param tscHz Calibrated platform hardware timer frequency in Hz.
+    private func PrepareGen2NicHardware(tscHz uint64) void {
+        let hapWakeBit uint32 = 0x00080000U
+
+        AcquireCardHardwareOwnership(tscHz)
+        let rst0 = SipAbi.ReadU32(_mmioBase + CsrReset)
+        SipAbi.WriteU32(_mmioBase + CsrReset, rst0 | 0x00000080U)
+        SipAbi.MemoryFence()
+        let resetWait = (tscHz * 6UL) / 1000UL
+        let resetStart = SipAbi.ReadTsc()
+        while (SipAbi.ReadTsc() - resetStart) < resetWait {
+            SipAbi.SpinPause()
+        }
+        AcquireCardHardwareOwnership(tscHz)
         let mbox = SipAbi.ReadU32(_mmioBase + CsrMboxSetReg)
         SipAbi.WriteU32(_mmioBase + CsrMboxSetReg, mbox | 0x00000020U)
 
@@ -855,10 +883,15 @@ public shared class IwlAx211Hardware {
         SipAbi.WriteU32(_mmioBase + CsrBootCtrl, bootCtrl | 0x02U)
         SipAbi.MemoryFence()
 
-        if GrabNicAccess(tscHz) {
-            WriteUmacPrph(UregCpuInitRun, 1U)
-            ReleaseNicAccess()
+        SipAbi.WriteU32(_mmioBase + CsrMsixHwIntCausesAd, 0x00000002U)
+        SipAbi.MemoryFence()
+
+        if !GrabNicAccess(tscHz) {
+            return false
         }
+        WriteUmacPrph(UregCpuInitRun, 1U)
+        ReleaseNicAccess()
+        LastBringUpStep = 4U
 
         var rfhRestocked = false
         let imlTimeout = (tscHz * 150UL) / 1000UL
@@ -874,9 +907,18 @@ public shared class IwlAx211Hardware {
             if fhStatus != 0U {
                 SipAbi.WriteU32(_mmioBase + CsrFhIntStatus, fhStatus)
             }
+            let hwCause = SipAbi.ReadU32(_mmioBase + CsrMsixHwIntCausesAd)
+            if (hwCause & 0x00000002U) != 0U {
+                SipAbi.WriteU32(_mmioBase + CsrMsixHwIntCausesAd, 0x00000002U)
+            }
             if (intCause & 0x00000001U) != 0U {
+                LastBringUpStep = 5U
                 RestockRxFreeBuffers()
                 rfhRestocked = true
+                break
+            }
+            if (hwCause & 0x00000002U) != 0U {
+                LastBringUpStep = 5U
                 break
             }
             SipAbi.SpinPause()
@@ -903,6 +945,7 @@ public shared class IwlAx211Hardware {
         if !_aliveReceived {
             return false
         }
+        LastBringUpStep = 6U
 
         if IwlAx211Firmware.PnvmLoaded && pnvmStageCap >= 8192UL {
             StageAndNotifyPnvm(pnvmVirt, pnvmIova, pnvmStageCap, scratchVirt, tscHz)
@@ -1445,18 +1488,27 @@ public shared class IwlAx211Hardware {
         mac48 != 0x0000FFFFFFFFFFFFUL &&
         (mac48 & 1UL) == 0UL
 
-    /// Asserts `MAC_ACCESS_REQ` in `CSR_GP_CNTRL` and polls for `MAC_CLOCK_READY` within a bounded 20 ms window.
+    /// Asserts `MAC_ACCESS_REQ` in `CSR_GP_CNTRL` and polls for `MAC_CLOCK_READY` with `GOING_TO_SLEEP` clear within a bounded 20 ms window.
     /// @param tscHz Calibrated platform hardware timer frequency in Hz.
     /// @returns True when NIC register access is granted.
     private func GrabNicAccess(tscHz uint64) bool {
         let cur = SipAbi.ReadU32(_mmioBase + CsrGpCntrl)
         SipAbi.WriteU32(_mmioBase + CsrGpCntrl, cur | 0x00000008U)
         SipAbi.MemoryFence()
+        let settleTicks = if tscHz >= 1000000UL {
+            (tscHz * 2UL) / 1000000UL
+        } else {
+            4000UL
+        }
+        let settleStart = SipAbi.ReadTsc()
+        while (SipAbi.ReadTsc() - settleStart) < settleTicks {
+            SipAbi.SpinPause()
+        }
         let timeout = (tscHz * 20UL) / 1000UL
         let start = SipAbi.ReadTsc()
         while (SipAbi.ReadTsc() - start) < timeout {
             let v = SipAbi.ReadU32(_mmioBase + CsrGpCntrl)
-            if (v & 0x00000009U) == 0x00000001U {
+            if (v & 0x00000011U) == 0x00000001U {
                 return true
             }
             SipAbi.SpinPause()

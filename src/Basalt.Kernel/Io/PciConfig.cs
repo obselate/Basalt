@@ -293,7 +293,7 @@ namespace Basalt.Kernel.Io
             }
         }
 
-        /// <summary>Finds a naturally aligned, conflict-free physical MMIO slot immediately below existing firmware-assigned Root-Bus BARs.</summary>
+        /// <summary>Finds a naturally aligned, conflict-free physical MMIO slot searching top-down from the highest existing firmware-assigned Root-Bus BAR.</summary>
         /// <param name="seg">ACPI MCFG segment entry covering the root bus.</param>
         /// <param name="barSize">Power-of-two BAR byte length (at least 4 KB).</param>
         /// <param name="above4G">True to search the above-4-GB 64-bit Root-Bus MMIO window, or false for the below-4-GB 32-bit window.</param>
@@ -302,8 +302,8 @@ namespace Basalt.Kernel.Io
         {
             ushort segment = seg->Segment;
             byte rootBus = seg->StartBus;
-            ulong minNonPref = 0xFFFF_FFFF_FFFF_FFFFUL;
-            ulong minAny = 0xFFFF_FFFF_FFFF_FFFFUL;
+            ulong maxNonPref = 0UL;
+            ulong maxAny = 0UL;
             ulong floorLimit = above4G ? 0x1_0000_0000UL : 0x4000_0000UL;
             ulong ceilLimit = above4G ? MaxRing3BarPhys : 0xFE00_0000UL;
 
@@ -322,43 +322,52 @@ namespace Basalt.Kernel.Io
                     {
                         continue;
                     }
-                    if (bp < minAny)
+                    if (bp > maxAny)
                     {
-                        minAny = bp;
+                        maxAny = bp;
                     }
-                    if ((dev->BarPrefetchableMask & (byte)(1u << b)) == 0 && bp < minNonPref)
+                    if ((dev->BarPrefetchableMask & (byte)(1u << b)) == 0 && bp > maxNonPref)
                     {
-                        minNonPref = bp;
+                        maxNonPref = bp;
                     }
                 }
             }
 
-            ulong anchor = minNonPref != 0xFFFF_FFFF_FFFF_FFFFUL ? minNonPref : minAny;
-            if (!above4G && anchor == 0xFFFF_FFFF_FFFF_FFFFUL)
+            ulong anchor = maxNonPref != 0UL ? maxNonPref : maxAny;
+            if (!above4G && anchor == 0UL)
             {
                 anchor = 0xFE00_0000UL;
             }
-            if (anchor == 0xFFFF_FFFF_FFFF_FFFFUL || anchor <= floorLimit || anchor < barSize)
+            if (anchor == 0UL || anchor <= floorLimit || anchor < barSize)
             {
                 return 0UL;
             }
 
             ulong cand = (anchor - barSize) & ~(barSize - 1UL);
-            for (int step = 0; step < 64; step++)
+            for (int step = 0; step < 128; step++)
             {
                 if (cand < floorLimit)
                 {
                     break;
                 }
-                if (IsSafeBarAperture(seg, cand, barSize, above4G))
+                if (TryVerifySafeBarAperture(seg, cand, barSize, above4G, out ulong conflictBase))
                 {
                     return cand;
                 }
-                if (cand < barSize)
+                if (conflictBase <= floorLimit || conflictBase < barSize)
                 {
                     break;
                 }
-                cand -= barSize;
+                ulong nextCand = (conflictBase - barSize) & ~(barSize - 1UL);
+                if (nextCand >= cand)
+                {
+                    if (cand < barSize)
+                    {
+                        break;
+                    }
+                    nextCand = (cand - barSize) & ~(barSize - 1UL);
+                }
+                cand = nextCand;
             }
             return 0UL;
         }
@@ -368,24 +377,27 @@ namespace Basalt.Kernel.Io
         /// <param name="cand">Naturally aligned candidate physical base address.</param>
         /// <param name="barSize">Candidate BAR byte size.</param>
         /// <param name="above4G">True when allocating above 4 GB, or false when allocating below 4 GB.</param>
+        /// <param name="conflictBase">Receives the lowest physical base address among overlapping reserved or assigned ranges, or 0 on hard bounds rejection.</param>
         /// <returns>True when the range does not overlap any reserved or assigned aperture.</returns>
-        private static bool IsSafeBarAperture(McfgSegmentEntry* seg, ulong cand, ulong barSize, bool above4G)
+        private static bool TryVerifySafeBarAperture(McfgSegmentEntry* seg, ulong cand, ulong barSize, bool above4G, out ulong conflictBase)
         {
+            conflictBase = 0UL;
             ulong candEnd = cand + barSize;
             if (candEnd <= cand)
             {
                 return false;
             }
             ulong ramCeiling = PhysicalAllocator.MaxManagedFrames << 12;
+            ulong minConflict = 0xFFFF_FFFF_FFFF_FFFFUL;
             if (above4G)
             {
                 if (cand < 0x1_0000_0000UL || candEnd > MaxRing3BarPhys || cand < ramCeiling)
                 {
                     return false;
                 }
-                if (RangesOverlap(cand, candEnd, 0x00FD_0000_0000UL, 0x0100_0000_0000UL))
+                if (RangesOverlap(cand, candEnd, 0x00FD_0000_0000UL, 0x0100_0000_0000UL) && 0x00FD_0000_0000UL < minConflict)
                 {
-                    return false;
+                    minConflict = 0x00FD_0000_0000UL;
                 }
             }
             else
@@ -405,43 +417,43 @@ namespace Basalt.Kernel.Io
                 McfgSegmentEntry* m = AcpiIommu.GetMcfgSegment(s);
                 ulong ecamStart = m->EcamBasePhys + ((ulong)m->StartBus << 20);
                 ulong ecamEnd = m->EcamBasePhys + (((ulong)m->EndBus + 1UL) << 20);
-                if (RangesOverlap(cand, candEnd, ecamStart, ecamEnd))
+                if (RangesOverlap(cand, candEnd, ecamStart, ecamEnd) && ecamStart < minConflict)
                 {
-                    return false;
+                    minConflict = ecamStart;
                 }
             }
 
             for (uint u = 0; u < AcpiIommu.DrhdCount; u++)
             {
                 ulong regBase = AcpiIommu.GetDrhdUnit(u)->RegisterBasePhys;
-                if (regBase != 0UL && RangesOverlap(cand, candEnd, regBase, regBase + 0x10000UL))
+                if (regBase != 0UL && RangesOverlap(cand, candEnd, regBase, regBase + 0x10000UL) && regBase < minConflict)
                 {
-                    return false;
+                    minConflict = regBase;
                 }
             }
             for (uint u = 0; u < AcpiIommu.IvhdCount; u++)
             {
                 ulong regBase = AcpiIommu.GetIvhdUnit(u)->IommuBasePhys;
-                if (regBase != 0UL && RangesOverlap(cand, candEnd, regBase, regBase + 0x10000UL))
+                if (regBase != 0UL && RangesOverlap(cand, candEnd, regBase, regBase + 0x10000UL) && regBase < minConflict)
                 {
-                    return false;
+                    minConflict = regBase;
                 }
             }
             for (uint u = 0; u < AcpiIommu.SmmuV3Count; u++)
             {
                 ulong regBase = AcpiIommu.GetSmmuV3Unit(u)->BasePhys;
-                if (regBase != 0UL && RangesOverlap(cand, candEnd, regBase, regBase + 0x20000UL))
+                if (regBase != 0UL && RangesOverlap(cand, candEnd, regBase, regBase + 0x20000UL) && regBase < minConflict)
                 {
-                    return false;
+                    minConflict = regBase;
                 }
             }
             for (uint r = 0; r < AcpiIommu.RmrrRegionCount; r++)
             {
                 DmarRmrrRegion* rmrr = AcpiIommu.GetRmrrRegion(r);
                 ulong rEnd = rmrr->LimitPhys < 0xFFFF_FFFF_FFFF_FFFFUL ? (rmrr->LimitPhys + 1UL) : 0xFFFF_FFFF_FFFF_FFFFUL;
-                if (RangesOverlap(cand, candEnd, rmrr->BasePhys, rEnd))
+                if (RangesOverlap(cand, candEnd, rmrr->BasePhys, rEnd) && rmrr->BasePhys < minConflict)
                 {
-                    return false;
+                    minConflict = rmrr->BasePhys;
                 }
             }
 
@@ -456,15 +468,20 @@ namespace Basalt.Kernel.Io
                 {
                     ulong bp = dev->BarBasePhys[b];
                     ulong bs = dev->BarByteSize[b];
-                    if (bp != 0UL && bs != 0UL && RangesOverlap(cand, candEnd, bp, bp + bs))
+                    if (bp != 0UL && bs != 0UL && RangesOverlap(cand, candEnd, bp, bp + bs) && bp < minConflict)
                     {
-                        return false;
+                        minConflict = bp;
                     }
                 }
             }
 
-            if (OverlapsRootBusBridgeWindow(seg, cand, candEnd))
+            if (OverlapsRootBusBridgeWindow(seg, cand, candEnd, out ulong bridgeConflictBase) && bridgeConflictBase < minConflict)
             {
+                minConflict = bridgeConflictBase;
+            }
+            if (minConflict != 0xFFFF_FFFF_FFFF_FFFFUL)
+            {
+                conflictBase = minConflict;
                 return false;
             }
             return true;
@@ -474,9 +491,11 @@ namespace Basalt.Kernel.Io
         /// <param name="seg">ACPI MCFG segment entry covering the root bus.</param>
         /// <param name="cand">Inclusive candidate start address.</param>
         /// <param name="candEnd">Exclusive candidate end address.</param>
+        /// <param name="bridgeConflictBase">Receives the lowest physical base address among overlapping root-bus bridge windows, or 0 when clear.</param>
         /// <returns>True when any root-bus PCI-to-PCI bridge claims an overlapping MMIO window.</returns>
-        private static bool OverlapsRootBusBridgeWindow(McfgSegmentEntry* seg, ulong cand, ulong candEnd)
+        private static bool OverlapsRootBusBridgeWindow(McfgSegmentEntry* seg, ulong cand, ulong candEnd, out ulong bridgeConflictBase)
         {
+            ulong minBase = 0xFFFF_FFFF_FFFF_FFFFUL;
             for (byte dev = 0; dev < 32; dev++)
             {
                 if (!AcpiIommu.TryResolveEcamAddress(seg->Segment, seg->StartBus, dev, 0, 0u, out ulong func0Phys))
@@ -509,9 +528,9 @@ namespace Basalt.Kernel.Io
                     uint memReg = KernelPlatform.ReadMmioU32(funcPhys + 0x20u);
                     ulong mBase = (ulong)(memReg & 0xFFF0u) << 16;
                     ulong mLimit = ((ulong)((memReg >> 16) & 0xFFF0u) << 16) | 0x000F_FFFFUL;
-                    if (mBase != 0UL && mBase <= mLimit && RangesOverlap(cand, candEnd, mBase, mLimit + 1UL))
+                    if (mBase != 0UL && mBase <= mLimit && RangesOverlap(cand, candEnd, mBase, mLimit + 1UL) && mBase < minBase)
                     {
-                        return true;
+                        minBase = mBase;
                     }
                     uint prefReg = KernelPlatform.ReadMmioU32(funcPhys + 0x24u);
                     ulong pBase = (ulong)(prefReg & 0xFFF0u) << 16;
@@ -524,13 +543,19 @@ namespace Basalt.Kernel.Io
                     if (pBase != 0UL && pBase <= pLimit)
                     {
                         ulong pEnd = pLimit < 0xFFFF_FFFF_FFFF_FFFFUL ? (pLimit + 1UL) : 0xFFFF_FFFF_FFFF_FFFFUL;
-                        if (RangesOverlap(cand, candEnd, pBase, pEnd))
+                        if (RangesOverlap(cand, candEnd, pBase, pEnd) && pBase < minBase)
                         {
-                            return true;
+                            minBase = pBase;
                         }
                     }
                 }
             }
+            if (minBase != 0xFFFF_FFFF_FFFF_FFFFUL)
+            {
+                bridgeConflictBase = minBase;
+                return true;
+            }
+            bridgeConflictBase = 0UL;
             return false;
         }
 

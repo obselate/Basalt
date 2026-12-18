@@ -1516,6 +1516,24 @@ namespace Basalt.Kernel.Tests
             KernelPlatform.SimulatedEcamByteLen = 0x10_0000UL;
             KernelPlatform.SimulatedBarSizeMaskLow = 0xFFFF_F000u;
 
+            ulong lowerEcam = ecamBasePhys + (10UL << 15);
+            KernelPlatform.WriteMmioU32(lowerEcam + 0x00u, 0x467D_8086u);
+            KernelPlatform.WriteMmioU16(lowerEcam + 0x04u, (ushort)0x0002);
+            KernelPlatform.WriteMmioU16(lowerEcam + 0x06u, (ushort)0x0000);
+            KernelPlatform.WriteMmioU32(lowerEcam + 0x08u, 0x0880_0001u);
+            KernelPlatform.WriteMmioU8(lowerEcam + 0x0Eu, 0x00);
+            KernelPlatform.WriteMmioU32(lowerEcam + 0x10u, 0x2400_0004u);
+            KernelPlatform.WriteMmioU32(lowerEcam + 0x14u, 0x0000_0061u);
+
+            ulong upperEcam = ecamBasePhys + (21UL << 15);
+            KernelPlatform.WriteMmioU32(upperEcam + 0x00u, 0x51E8_8086u);
+            KernelPlatform.WriteMmioU16(upperEcam + 0x04u, (ushort)0x0002);
+            KernelPlatform.WriteMmioU16(upperEcam + 0x06u, (ushort)0x0000);
+            KernelPlatform.WriteMmioU32(upperEcam + 0x08u, 0x0C80_0001u);
+            KernelPlatform.WriteMmioU8(upperEcam + 0x0Eu, 0x00);
+            KernelPlatform.WriteMmioU32(upperEcam + 0x10u, 0xFEEC_B004u);
+            KernelPlatform.WriteMmioU32(upperEcam + 0x14u, 0x0000_007Fu);
+
             ulong anchorEcam = ecamBasePhys + (22UL << 15);
             KernelPlatform.WriteMmioU32(anchorEcam + 0x00u, 0x51E0_8086u);
             KernelPlatform.WriteMmioU16(anchorEcam + 0x04u, (ushort)0x0002);
@@ -1551,7 +1569,7 @@ namespace Basalt.Kernel.Tests
 
             PhysicalAllocator.MaxPhysicalAddress = 0x0000_0080_0000_0000UL;
             uint found = PciConfig.DiscoverEndpoints(maxBusToScan: 0);
-            Assert(found == 2u, $"Expected 2 discovered bus-0 endpoints, got {found}");
+            Assert(found == 4u, $"Expected 4 discovered bus-0 endpoints, got {found}");
             Assert((KernelPlatform.ReadMmioU16(uartEcam + 0x84u) & 3u) == 0u, "D3hot endpoint must transition to D0");
 
             DeviceDescriptor* uartDesc = null;

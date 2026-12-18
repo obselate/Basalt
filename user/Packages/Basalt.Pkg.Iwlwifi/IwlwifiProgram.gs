@@ -1308,6 +1308,8 @@ public shared class IwlwifiProgram {
         AppendStatusHex(ref p, uint64(IwlAx211Hardware.LastIpcStatus), 8)
         AppendStatusLit(ref p, "\ncsr_int=0x")
         AppendStatusHex(ref p, uint64(IwlAx211Hardware.LastCsrInt), 8)
+        AppendStatusLit(ref p, "\nstep=")
+        AppendStatusU64(ref p, uint64(IwlAx211Hardware.LastBringUpStep))
         AppendStatusLit(ref p, "\n")
         _lastPersistedState = Ieee80211Station.State
         WriteDataFile("status.txt", _statusBuf, p)

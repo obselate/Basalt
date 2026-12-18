@@ -248,7 +248,11 @@ public shared class LpssDesignWareUart {
     public func ReadAvailable(dst[]uint8, maxLen int32) int32 {
         var count int32 = 0
         if HardwareActive && !_forceSimMode {
-            while count < maxLen && (SipAbi.ReadU32(_mmioBase + RegLsr) & 1U) != 0U {
+            while count < maxLen {
+                let lsr = SipAbi.ReadU32(_mmioBase + RegLsr)
+                if lsr == 0xFFFFFFFFU || (lsr & 1U) == 0U {
+                    break
+                }
                 dst[count] = uint8(SipAbi.ReadU32(_mmioBase + RegData) & 0xFFU)
                 count = count + 1
             }
@@ -295,6 +299,9 @@ public shared class LpssDesignWareUart {
             while true {
                 let usr = SipAbi.ReadU32(_mmioBase + RegUsr)
                 let lsr = SipAbi.ReadU32(_mmioBase + RegLsr)
+                if usr == 0xFFFFFFFFU && lsr == 0xFFFFFFFFU {
+                    return false
+                }
                 if (usr & 2U) != 0U || (lsr & 0x20U) != 0U {
                     ready = true
                     break
@@ -378,10 +385,16 @@ public shared class LpssDesignWareUart {
             return false
         }
 
+        let caps = SipAbi.ReadU32(mapped + RegLpssCaps)
+        LpssCaps = caps
+        if caps == 0xFFFFFFFFU {
+            let _ = SipAbi.CapRevoke(devCap, 0UL)
+            return false
+        }
+
         _devCap = devCap
         _mmioBase = mapped
         LeasedVidDid = uint32(r0 & 0xFFFFFFFFUL)
-        LpssCaps = SipAbi.ReadU32(mapped + RegLpssCaps)
         ConfigureHardwareRegisters(is120Mhz)
         HardwareActive = true
         return true
