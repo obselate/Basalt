@@ -2567,16 +2567,19 @@ namespace Basalt.Kernel.Memory
         /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
         internal static KernelStatus Revoke(TaskControlBlock* caller, ulong vmoHandle)
         {
+            ShardedLockTable.AcquireSubtreeRevokeBarrier();
+            KernelStatus status;
             fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
             fixed (TicketSpinLock* vlk = &VmoLock)
             {
                 SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
                 SpinLockToken vTok = IrqSpinLock.Acquire(vlk, LockRank.VmoTable);
-                KernelStatus status = RevokeLocked(caller, vmoHandle);
+                status = RevokeLocked(caller, vmoHandle);
                 IrqSpinLock.Release(vlk, vTok);
                 IrqSpinLock.Release(tlk, tTok);
-                return status;
             }
+            ShardedLockTable.ReleaseSubtreeRevokeBarrier();
+            return status;
         }
 
         /// <summary>Revokes derived VMO handles and mappings while the caller holds both TaskLock and VmoLock.</summary>

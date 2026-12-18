@@ -7,23 +7,29 @@ namespace Basalt.Kernel.Sync
     /// <summary>Defines the strict monotonic lock acquisition rank hierarchy enforcing SMP-03 deadlock freedom.</summary>
     internal enum LockRank : byte
     {
-        /// <summary>Outermost lock protecting task, thread, and capability handle tables.</summary>
+        /// <summary>Outermost sharded lock protecting canonical minId-to-maxId task and endpoint pairs.</summary>
+        TaskShard = 0,
+
+        /// <summary>Second-rank lock protecting global task, thread, and capability handle tables.</summary>
         TaskTable = 1,
 
-        /// <summary>Second-rank lock protecting per-CPU scheduler runqueues.</summary>
+        /// <summary>Third-rank lock protecting per-CPU scheduler runqueues.</summary>
         Scheduler = 2,
 
-        /// <summary>Third-rank lock protecting VMO descriptors, mappings, derived handles, and user page tables.</summary>
+        /// <summary>Fourth-rank lock protecting VMO descriptors, mappings, derived handles, and user page tables.</summary>
         VmoTable = 3,
 
-        /// <summary>Fourth-rank lock protecting physical frame bitmap allocations and frees.</summary>
+        /// <summary>Fifth-rank lock protecting physical frame bitmap allocations and frees.</summary>
         PhysicalAllocator = 4,
 
-        /// <summary>Fifth-rank leaf lock protecting hardware IOMMU MMIO queues, context writes, and fault records.</summary>
-        IommuHardware = 5,
+        /// <summary>Sixth-rank lock protecting per-core zeroed 4 KB frame magazines on fast paths and during low-memory remote drains.</summary>
+        FrameMagazine = 5,
 
-        /// <summary>Innermost lock serializing diagnostic COM1 and @EVENT line output.</summary>
-        SerialTelemetry = 6
+        /// <summary>Seventh-rank leaf lock protecting hardware IOMMU MMIO queues, context writes, and fault records.</summary>
+        IommuHardware = 6,
+
+        /// <summary>Innermost lock serializing diagnostic COM1, PL011, and @EVENT line output.</summary>
+        SerialTelemetry = 7
     }
 
     /// <summary>Represents a zero-initializable fair FIFO ticket spinlock residing in .bss with zero on-disk image bloat.</summary>
@@ -171,6 +177,77 @@ namespace Basalt.Kernel.Sync
         {
             uint nextServing = lockObj->NowServing + 1u;
             KernelPlatform.AtomicStoreReleaseU32(&lockObj->NowServing, nextServing);
+            KernelPlatform.SetHeldLockRankMask((byte)(token.Packed & 0xFFUL));
+            if ((token.Packed & 0x100UL) != 0UL)
+            {
+                KernelPlatform.RestoreIrqs(token.Packed >> 16);
+            }
+        }
+
+        /// <summary>Disables local interrupts, verifies monotonic <paramref name="rank"/> and canonical address order, and acquires one or two peer locks at the same rank.</summary>
+        /// <param name="first">Pointer to the lower-or-equal canonical <see cref="TicketSpinLock"/>.</param>
+        /// <param name="second">Pointer to the higher-or-equal canonical <see cref="TicketSpinLock"/>.</param>
+        /// <param name="rank">Mandatory acquisition rank checked against currently held locks on this core.</param>
+        /// <returns>A <see cref="SpinLockToken"/> that must be passed to <see cref="ReleasePairCanonical"/>.</returns>
+        internal static SpinLockToken AcquirePairCanonical(TicketSpinLock* first, TicketSpinLock* second, LockRank rank)
+        {
+            if (first == null || second == null || (ulong)first > (ulong)second)
+            {
+                KernelPlatform.Panic("Canonical lock pair order violation");
+            }
+            byte prevMask = KernelPlatform.GetHeldLockRankMask();
+            bool isOutermost = prevMask == 0;
+            ulong savedFlags = isOutermost ? KernelPlatform.SaveAndDisableIrqs() : 0UL;
+            if (isOutermost)
+            {
+                prevMask = KernelPlatform.GetHeldLockRankMask();
+            }
+            byte rankBit = (byte)(1 << (int)rank);
+            if (prevMask >= rankBit)
+            {
+                if (isOutermost)
+                {
+                    KernelPlatform.RestoreIrqs(savedFlags);
+                }
+                KernelPlatform.Panic("Lock rank order violation");
+            }
+            KernelPlatform.SetHeldLockRankMask((byte)(prevMask | rankBit));
+
+            uint firstTicket = KernelPlatform.AtomicFetchAddU32(&first->NextTicket, 1u);
+            while (KernelPlatform.AtomicLoadAcquireU32(&first->NowServing) != firstTicket)
+            {
+                KernelPlatform.PollIpiWhileSpinning();
+                KernelPlatform.SpinPause();
+            }
+
+            if (second != first)
+            {
+                uint secondTicket = KernelPlatform.AtomicFetchAddU32(&second->NextTicket, 1u);
+                while (KernelPlatform.AtomicLoadAcquireU32(&second->NowServing) != secondTicket)
+                {
+                    KernelPlatform.PollIpiWhileSpinning();
+                    KernelPlatform.SpinPause();
+                }
+            }
+
+            SpinLockToken token;
+            token.Packed = (isOutermost ? ((savedFlags << 16) | 0x100UL) : 0UL) | prevMask;
+            return token;
+        }
+
+        /// <summary>Releases a canonical lock pair acquired by <see cref="AcquirePairCanonical"/> and restores prior rank and IRQ state.</summary>
+        /// <param name="first">Pointer to the lower-or-equal canonical <see cref="TicketSpinLock"/>.</param>
+        /// <param name="second">Pointer to the higher-or-equal canonical <see cref="TicketSpinLock"/>.</param>
+        /// <param name="token">Token returned by the matching <see cref="AcquirePairCanonical"/> call.</param>
+        internal static void ReleasePairCanonical(TicketSpinLock* first, TicketSpinLock* second, SpinLockToken token)
+        {
+            if (second != first)
+            {
+                uint nextSecond = second->NowServing + 1u;
+                KernelPlatform.AtomicStoreReleaseU32(&second->NowServing, nextSecond);
+            }
+            uint nextFirst = first->NowServing + 1u;
+            KernelPlatform.AtomicStoreReleaseU32(&first->NowServing, nextFirst);
             KernelPlatform.SetHeldLockRankMask((byte)(token.Packed & 0xFFUL));
             if ((token.Packed & 0x100UL) != 0UL)
             {

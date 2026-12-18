@@ -1,9 +1,65 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using Basalt.Kernel.Arch;
 using Basalt.Kernel.Platform;
 using Basalt.Kernel.Sync;
 
 namespace Basalt.Kernel.Memory
 {
-    /// <summary>Manages physical 4 KB, contiguous multi-page, and 2 MB frames with boot-proportional dynamic bitmaps and IRQ-safe locking.</summary>
+    /// <summary>Represents one 576-byte (9-cache-line) per-core zeroed 4 KB physical frame magazine avoiding global allocator contention.</summary>
+    [StructLayout(LayoutKind.Explicit, Size = 576)]
+    internal unsafe struct FrameMagazine
+    {
+        /// <summary>Rank-5 per-core ticket spinlock protecting this magazine on fast paths and during low-memory drains or audits.</summary>
+        [FieldOffset(0)]
+        internal TicketSpinLock Lock;
+
+        /// <summary>Number of pre-zeroed 4 KB physical frames currently buffered in <see cref="Frames"/> (0..64).</summary>
+        [FieldOffset(8)]
+        internal uint Count;
+
+        /// <summary>Reserved alignment field.</summary>
+        [FieldOffset(12)]
+        internal uint Reserved;
+
+        /// <summary>Cumulative count of fast-path 4 KB allocations satisfied directly from this magazine.</summary>
+        [FieldOffset(16)]
+        internal ulong Hits;
+
+        /// <summary>Cumulative count of half-magazine overflow spills returned to the global bitmap.</summary>
+        [FieldOffset(24)]
+        internal ulong Spills;
+
+        /// <summary>Cumulative count of low-memory remote drains performed on this magazine.</summary>
+        [FieldOffset(32)]
+        internal ulong Drains;
+
+        /// <summary>Header cache-line padding word 0.</summary>
+        [FieldOffset(40)]
+        internal ulong Pad0;
+
+        /// <summary>Header cache-line padding word 1.</summary>
+        [FieldOffset(48)]
+        internal ulong Pad1;
+
+        /// <summary>Header cache-line padding word 2.</summary>
+        [FieldOffset(56)]
+        internal ulong Pad2;
+
+        /// <summary>LIFO stack of up to 64 pre-zeroed 4 KB-aligned physical frame addresses.</summary>
+        [FieldOffset(64)]
+        internal fixed ulong Frames[PhysicalAllocator.MagazineCapacity];
+    }
+
+    /// <summary>Fixed 640-byte .bss storage guaranteeing a 64-byte cache-line-aligned BSP <see cref="FrameMagazine"/> during early boot.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct BspMagazineAlignedStorage
+    {
+        /// <summary>Raw byte backing store holding one 64-byte-aligned 576-byte <see cref="FrameMagazine"/>.</summary>
+        internal fixed byte Bytes[576 + 64];
+    }
+
+    /// <summary>Manages physical 4 KB, contiguous multi-page, and 2 MB frames with boot-proportional dynamic bitmaps, per-core zeroed magazines, and IRQ-safe locking.</summary>
     internal static unsafe class PhysicalAllocator
     {
         /// <summary>Standard 4 KB page size in bytes.</summary>
@@ -18,10 +74,16 @@ namespace Basalt.Kernel.Memory
         /// <summary>Lowest physical address eligible for dynamic allocation (2 MB).</summary>
         internal const ulong MinUsablePhys = 0x20_0000UL;
 
+        /// <summary>Maximum number of pre-zeroed 4 KB frames cached per CPU core magazine.</summary>
+        internal const int MagazineCapacity = 64;
+
+        /// <summary>Number of frames spilled back to the global bitmap when a per-core magazine overflows.</summary>
+        private const int MagazineSpillBatch = 32;
+
         /// <summary>First 64-bit bitmap word covering addresses at or above <see cref="MinUsablePhys"/>.</summary>
         private const int MinSearchWord = 8;
 
-        /// <summary>Rank-4 IRQ-safe ticket spinlock protecting the physical frame bitmap and counters.</summary>
+        /// <summary>Rank-4 IRQ-safe ticket spinlock protecting the physical frame bitmap and global counters.</summary>
         internal static TicketSpinLock AllocLock;
 
         /// <summary>Physical base address of the boot-proportional free frame bitmap.</summary>
@@ -45,8 +107,8 @@ namespace Basalt.Kernel.Memory
         /// <summary>Count of free 4 KB frames reserved exclusively for root tasks and kernel infrastructure.</summary>
         internal static ulong RootEmergencyReserveFrames;
 
-        /// <summary>Current count of free 4 KB frames.</summary>
-        internal static ulong FreeFrameCount;
+        /// <summary>Exact count of free 4 KB frames currently marked free in the global bitmap (updated strictly under <see cref="AllocLock"/>).</summary>
+        internal static ulong BitmapFreeFrameCount;
 
         /// <summary>Total count of usable 4 KB frames registered at initialization excluding permanently carved boot arenas.</summary>
         internal static ulong TotalFrameCount;
@@ -59,6 +121,99 @@ namespace Basalt.Kernel.Memory
 
         /// <summary>Roving 8-word-aligned bitmap cursor avoiding repeated scans from word 0 on every 2 MB allocation.</summary>
         private static int _nextSearchWord2M;
+
+        /// <summary>Atomic total count of pre-zeroed 4 KB frames currently buffered across all per-core magazines.</summary>
+        private static uint _magazineFrameCount = 0u;
+
+        /// <summary>Physical base address of the permanently carved AP <see cref="FrameMagazine"/> array (slots 1..N-1).</summary>
+        private static ulong _apMagazinesPhys = 0UL;
+
+        /// <summary>Number of logical processors with active per-core <see cref="FrameMagazine"/> slots (at least 1 for BSP).</summary>
+        private static uint _magazineCpuCount = 1u;
+
+        /// <summary>Static 64-byte-aligned BSP <see cref="FrameMagazine"/> backing store active from early boot.</summary>
+        private static BspMagazineAlignedStorage _bspMagazineStorage = default;
+
+        /// <summary>Gets the exact total count of free 4 KB physical frames across both the global bitmap and all per-core magazines.</summary>
+        internal static ulong FreeFrameCount
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => KernelPlatform.AtomicLoadAcquireU64((ulong*)Unsafe.AsPointer(ref BitmapFreeFrameCount)) + ReadMagazineFrameCount();
+        }
+
+        /// <summary>Gets the number of logical processors backed by per-core <see cref="FrameMagazine"/> storage.</summary>
+        internal static uint MagazineCpuCount
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => KernelPlatform.AtomicLoadAcquireU32((uint*)Unsafe.AsPointer(ref _magazineCpuCount));
+        }
+
+        /// <summary>Reads the atomic count of pre-zeroed 4 KB frames currently buffered across all per-core magazines.</summary>
+        /// <returns>Total count of 4 KB frames held in per-core magazines.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static ulong ReadMagazineFrameCount()
+        {
+            return (ulong)KernelPlatform.AtomicLoadAcquireU32((uint*)Unsafe.AsPointer(ref _magazineFrameCount));
+        }
+
+        /// <summary>Returns the 64-byte-aligned pointer to the BSP (CPU 0) <see cref="FrameMagazine"/>.</summary>
+        /// <returns>Pointer to CPU 0's <see cref="FrameMagazine"/>.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static FrameMagazine* GetBspMagazinePtr()
+        {
+            BspMagazineAlignedStorage* storage = (BspMagazineAlignedStorage*)Unsafe.AsPointer(ref _bspMagazineStorage);
+            ulong addr = ((ulong)storage->Bytes + 63UL) & ~63UL;
+            return (FrameMagazine*)addr;
+        }
+
+        /// <summary>Returns a pointer to the <see cref="FrameMagazine"/> belonging to <paramref name="cpuId"/>, or null if not provisioned.</summary>
+        /// <param name="cpuId">Zero-based logical processor identifier.</param>
+        /// <returns>Pointer to the per-core <see cref="FrameMagazine"/>, or null when <paramref name="cpuId"/> has no magazine.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static FrameMagazine* GetMagazineForCpu(uint cpuId)
+        {
+            if (cpuId == 0u)
+            {
+                return GetBspMagazinePtr();
+            }
+            uint cap = KernelPlatform.AtomicLoadAcquireU32((uint*)Unsafe.AsPointer(ref _magazineCpuCount));
+            ulong apPhys = KernelPlatform.AtomicLoadAcquireU64((ulong*)Unsafe.AsPointer(ref _apMagazinesPhys));
+            if (apPhys == 0UL || cpuId >= cap)
+            {
+                return null;
+            }
+            return ((FrameMagazine*)PhysToVirt(apPhys)) + (cpuId - 1u);
+        }
+
+        /// <summary>Permanently carves per-core <see cref="FrameMagazine"/> storage for all <paramref name="totalCpuCount"/> discovered processors.</summary>
+        /// <param name="totalCpuCount">Total logical processors (1 to <see cref="CpuMask.MaxCpus"/>).</param>
+        /// <returns>True when magazine storage is active for all requested processors.</returns>
+        internal static bool EnsureMagazinesForCpus(uint totalCpuCount)
+        {
+            if (totalCpuCount <= 1u)
+            {
+                KernelPlatform.AtomicStoreReleaseU32((uint*)Unsafe.AsPointer(ref _magazineCpuCount), 1u);
+                return true;
+            }
+            if (totalCpuCount > (uint)CpuMask.MaxCpus)
+            {
+                totalCpuCount = (uint)CpuMask.MaxCpus;
+            }
+            if (MagazineCpuCount >= totalCpuCount && KernelPlatform.AtomicLoadAcquireU64((ulong*)Unsafe.AsPointer(ref _apMagazinesPhys)) != 0UL)
+            {
+                return true;
+            }
+            uint apCount = totalCpuCount - 1u;
+            ulong bytes = (ulong)apCount * (ulong)sizeof(FrameMagazine);
+            ulong phys = CarvePermanentArenaBytes(bytes);
+            if (phys == 0UL)
+            {
+                return false;
+            }
+            KernelPlatform.AtomicStoreReleaseU64((ulong*)Unsafe.AsPointer(ref _apMagazinesPhys), phys);
+            KernelPlatform.AtomicStoreReleaseU32((uint*)Unsafe.AsPointer(ref _magazineCpuCount), totalCpuCount);
+            return true;
+        }
 
         /// <summary>Translates a physical address to its active virtual address through <see cref="KernelPlatform"/>.</summary>
         /// <param name="phys">The physical byte address.</param>
@@ -142,6 +297,115 @@ namespace Basalt.Kernel.Memory
             return (free - reserve) >= requiredFrames;
         }
 
+        /// <summary>Clears all active per-core magazines while holding <see cref="AllocLock"/>.</summary>
+        /// <param name="resetApArena">True when <see cref="BindDynamicBitmaps"/> is discarding previous AP magazine storage.</param>
+        private static void ClearAllMagazinesLocked(bool resetApArena)
+        {
+            uint cap = MagazineCpuCount;
+            for (uint c = 0u; c < cap; c++)
+            {
+                FrameMagazine* mag = GetMagazineForCpu(c);
+                if (mag == null)
+                {
+                    continue;
+                }
+                SpinLockToken mTok = IrqSpinLock.Acquire(&mag->Lock, LockRank.FrameMagazine);
+                mag->Count = 0u;
+                mag->Hits = 0UL;
+                mag->Spills = 0UL;
+                mag->Drains = 0UL;
+                for (int i = 0; i < MagazineCapacity; i++)
+                {
+                    mag->Frames[i] = 0UL;
+                }
+                IrqSpinLock.Release(&mag->Lock, mTok);
+            }
+            KernelPlatform.AtomicStoreReleaseU32((uint*)Unsafe.AsPointer(ref _magazineFrameCount), 0u);
+            if (resetApArena)
+            {
+                KernelPlatform.AtomicStoreReleaseU64((ulong*)Unsafe.AsPointer(ref _apMagazinesPhys), 0UL);
+                KernelPlatform.AtomicStoreReleaseU32((uint*)Unsafe.AsPointer(ref _magazineCpuCount), 1u);
+            }
+        }
+
+        /// <summary>Returns one validated physical frame bit into <paramref name="words"/> while holding <see cref="AllocLock"/>.</summary>
+        /// <param name="words">Pointer to the global free-frame bitmap words.</param>
+        /// <param name="phys">4 KB-aligned physical address to return to the bitmap.</param>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void ReturnFrameToBitmapLocked(ulong* words, ulong phys)
+        {
+            ulong frame = phys >> 12;
+            if (frame < (MinUsablePhys >> 12) || frame >= MaxManagedFrames)
+            {
+                return;
+            }
+            ulong wordIdx = frame >> 6;
+            ulong bit = 1UL << (int)(frame & 63UL);
+            if ((words[wordIdx] & bit) == 0UL)
+            {
+                words[wordIdx] |= bit;
+                BitmapFreeFrameCount++;
+                if ((int)wordIdx >= MinSearchWord && (int)wordIdx < _nextSearchWord)
+                {
+                    _nextSearchWord = (int)wordIdx;
+                }
+            }
+        }
+
+        /// <summary>Drains all per-core magazines back into the global free bitmap while holding <see cref="AllocLock"/> to defeat idle-core hoarding OOM.</summary>
+        /// <returns>Exact number of 4 KB frames reclaimed from per-core magazines.</returns>
+        internal static ulong DrainAllMagazinesToBitmapLocked()
+        {
+            ulong* words = GetFreeBitmapWords();
+            if (words == null)
+            {
+                return 0UL;
+            }
+            ulong drained = 0UL;
+            uint cap = MagazineCpuCount;
+            for (uint c = 0u; c < cap; c++)
+            {
+                FrameMagazine* mag = GetMagazineForCpu(c);
+                if (mag == null)
+                {
+                    continue;
+                }
+                SpinLockToken mTok = IrqSpinLock.Acquire(&mag->Lock, LockRank.FrameMagazine);
+                uint count = mag->Count;
+                if (count > 0u)
+                {
+                    for (uint i = 0u; i < count; i++)
+                    {
+                        ulong phys = mag->Frames[i];
+                        mag->Frames[i] = 0UL;
+                        if (phys != 0UL)
+                        {
+                            ReturnFrameToBitmapLocked(words, phys);
+                        }
+                    }
+                    mag->Count = 0u;
+                    mag->Drains++;
+                    KernelPlatform.AtomicFetchAddU32((uint*)Unsafe.AsPointer(ref _magazineFrameCount), unchecked(0u - count));
+                    drained += count;
+                }
+                IrqSpinLock.Release(&mag->Lock, mTok);
+            }
+            return drained;
+        }
+
+        /// <summary>Acquires <see cref="AllocLock"/> and drains every per-core magazine back into the global free bitmap.</summary>
+        /// <returns>Exact number of 4 KB frames reclaimed across all cores.</returns>
+        internal static ulong DrainAllMagazinesToBitmap()
+        {
+            fixed (TicketSpinLock* lk = &AllocLock)
+            {
+                SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.PhysicalAllocator);
+                ulong drained = DrainAllMagazinesToBitmapLocked();
+                IrqSpinLock.Release(lk, tok);
+                return drained;
+            }
+        }
+
         /// <summary>Binds boot-proportional physical backing pages for the free, seen, and quarantined bitmaps and clears all entries.</summary>
         /// <param name="freePhys">4 KB-aligned physical address of the free-frame bitmap.</param>
         /// <param name="seenPhys">4 KB-aligned physical address of the audit seen-frame bitmap.</param>
@@ -158,12 +422,13 @@ namespace Basalt.Kernel.Memory
             fixed (TicketSpinLock* lk = &AllocLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.PhysicalAllocator);
+                ClearAllMagazinesLocked(resetApArena: true);
                 FreeBitmapPhys = freePhys;
                 SeenBitmapPhys = seenPhys;
                 QuarantinedBitmapPhys = quarantinedPhys;
                 BitmapWordCount = wordCount;
                 MaxManagedFrames = (ulong)(uint)wordCount * 64UL;
-                FreeFrameCount = 0;
+                BitmapFreeFrameCount = 0;
                 TotalFrameCount = 0;
                 RootEmergencyReserveFrames = 0;
                 MaxPhysicalAddress = initialMaxPhysicalAddress;
@@ -201,14 +466,15 @@ namespace Basalt.Kernel.Memory
             RootEmergencyReserveFrames = reserve;
         }
 
-        /// <summary>Clears the active free bitmap and resets frame accounting counters and roving search cursors.</summary>
+        /// <summary>Clears the active free bitmap, drains magazine metadata, and resets frame accounting counters and roving search cursors.</summary>
         /// <param name="initialMaxPhysicalAddress">Initial upper bound for <see cref="MaxPhysicalAddress"/>.</param>
         internal static void ResetEmpty(ulong initialMaxPhysicalAddress)
         {
             fixed (TicketSpinLock* lk = &AllocLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.PhysicalAllocator);
-                FreeFrameCount = 0;
+                ClearAllMagazinesLocked(resetApArena: false);
+                BitmapFreeFrameCount = 0;
                 TotalFrameCount = 0;
                 RootEmergencyReserveFrames = 0;
                 MaxPhysicalAddress = initialMaxPhysicalAddress;
@@ -246,6 +512,10 @@ namespace Basalt.Kernel.Memory
             {
                 MarkRangeFree(usableStart, freePhys);
             }
+            if (BitmapFreeFrameCount >= 256UL)
+            {
+                EnsureMagazinesForCpus(KernelPlatform.GetOnlineCpuCount());
+            }
             FinalizeEmergencyReserve();
         }
 
@@ -281,7 +551,7 @@ namespace Basalt.Kernel.Memory
                         if ((words[wordIdx] & bit) == 0)
                         {
                             words[wordIdx] |= bit;
-                            FreeFrameCount++;
+                            BitmapFreeFrameCount++;
                             TotalFrameCount++;
                         }
                     }
@@ -290,7 +560,7 @@ namespace Basalt.Kernel.Memory
             }
         }
 
-        /// <summary>Marks a physical byte range as permanently reserved, removing any previously free bits.</summary>
+        /// <summary>Marks a physical byte range as permanently reserved, draining magazines if needed and removing any previously free bits.</summary>
         /// <param name="startPhys">Inclusive start physical address.</param>
         /// <param name="endPhys">Exclusive end physical address.</param>
         internal static void MarkRangeReserved(ulong startPhys, ulong endPhys)
@@ -308,6 +578,10 @@ namespace Basalt.Kernel.Memory
             fixed (TicketSpinLock* lk = &AllocLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.PhysicalAllocator);
+                if (ReadMagazineFrameCount() > 0UL)
+                {
+                    DrainAllMagazinesToBitmapLocked();
+                }
                 ulong* words = GetFreeBitmapWords();
                 if (words != null)
                 {
@@ -318,7 +592,7 @@ namespace Basalt.Kernel.Memory
                         if ((words[wordIdx] & bit) != 0)
                         {
                             words[wordIdx] &= ~bit;
-                            FreeFrameCount--;
+                            BitmapFreeFrameCount--;
                             TotalFrameCount--;
                         }
                     }
@@ -345,59 +619,69 @@ namespace Basalt.Kernel.Memory
                 ulong* words = GetFreeBitmapWords();
                 if (words != null && BitmapWordCount > MinSearchWord)
                 {
-                    ulong runLen = 0UL;
-                    ulong foundFrame = 0UL;
-                    bool found = false;
-
-                    for (int w = BitmapWordCount - 1; w >= MinSearchWord && !found; w--)
+                    for (int attempt = 0; attempt < 2 && phys == 0UL; attempt++)
                     {
-                        ulong word = words[w];
-                        if (word == 0UL)
+                        ulong runLen = 0UL;
+                        ulong foundFrame = 0UL;
+                        bool found = false;
+
+                        for (int w = BitmapWordCount - 1; w >= MinSearchWord && !found; w--)
                         {
-                            runLen = 0UL;
-                            continue;
-                        }
-                        if (word == 0xFFFF_FFFF_FFFF_FFFFUL)
-                        {
-                            runLen += 64UL;
-                            if (runLen >= frameCount)
+                            ulong word = words[w];
+                            if (word == 0UL)
                             {
-                                ulong lowFrame = ((ulong)(uint)w << 6) + (runLen - frameCount);
-                                foundFrame = lowFrame;
-                                found = true;
-                                break;
+                                runLen = 0UL;
+                                continue;
                             }
-                            continue;
-                        }
-                        for (int b = 63; b >= 0; b--)
-                        {
-                            if (((word >> b) & 1UL) != 0UL)
+                            if (word == 0xFFFF_FFFF_FFFF_FFFFUL)
                             {
-                                runLen++;
-                                if (runLen == frameCount)
+                                runLen += 64UL;
+                                if (runLen >= frameCount)
                                 {
-                                    foundFrame = ((ulong)(uint)w << 6) | (ulong)(uint)b;
+                                    foundFrame = ((ulong)(uint)w << 6) + (runLen - frameCount);
                                     found = true;
                                     break;
                                 }
+                                continue;
                             }
-                            else
+                            for (int b = 63; b >= 0; b--)
                             {
-                                runLen = 0UL;
+                                if (((word >> b) & 1UL) != 0UL)
+                                {
+                                    runLen++;
+                                    if (runLen == frameCount)
+                                    {
+                                        foundFrame = ((ulong)(uint)w << 6) | (ulong)(uint)b;
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                                else
+                                {
+                                    runLen = 0UL;
+                                }
                             }
                         }
-                    }
 
-                    if (found)
-                    {
-                        for (ulong i = 0; i < frameCount; i++)
+                        if (found)
                         {
-                            ulong f = foundFrame + i;
-                            words[f >> 6] &= ~(1UL << (int)(f & 63UL));
+                            for (ulong i = 0; i < frameCount; i++)
+                            {
+                                ulong f = foundFrame + i;
+                                words[f >> 6] &= ~(1UL << (int)(f & 63UL));
+                            }
+                            BitmapFreeFrameCount -= frameCount;
+                            TotalFrameCount -= frameCount;
+                            phys = foundFrame << 12;
                         }
-                        FreeFrameCount -= frameCount;
-                        TotalFrameCount -= frameCount;
-                        phys = foundFrame << 12;
+                        else if (attempt == 0 && ReadMagazineFrameCount() > 0UL)
+                        {
+                            DrainAllMagazinesToBitmapLocked();
+                        }
+                        else
+                        {
+                            break;
+                        }
                     }
                 }
                 IrqSpinLock.Release(lk, tok);
@@ -414,7 +698,7 @@ namespace Basalt.Kernel.Memory
             return phys;
         }
 
-        /// <summary>Computes the exact population count of all free bits while the caller holds <see cref="AllocLock"/>.</summary>
+        /// <summary>Computes the exact population count of all free bits in the global bitmap while holding <see cref="AllocLock"/>.</summary>
         /// <returns>The total number of free 4 KB frames represented in the bitmap.</returns>
         internal static ulong CountBitmapFreeFramesLocked()
         {
@@ -440,7 +724,90 @@ namespace Basalt.Kernel.Memory
             return total;
         }
 
-        /// <summary>Acquires <see cref="AllocLock"/> and returns the exact population count of all free bits.</summary>
+        /// <summary>Audits the global bitmap and every per-core magazine in place while holding <see cref="AllocLock"/>, verifying alignment, bounds, zeroing, bitmap disjointness, and uniqueness.</summary>
+        /// <param name="seenWords">Cleared uniqueness audit bitmap words updated with every magazine frame.</param>
+        /// <param name="freeWords">Global free-frame bitmap words.</param>
+        /// <param name="usedWords">Active word count of <paramref name="seenWords"/> and <paramref name="freeWords"/>.</param>
+        /// <param name="violations">Integrity violation counter incremented on any mismatch, overlap, or non-zero magazine page.</param>
+        /// <returns>Exact total count of free 4 KB frames across both the global bitmap and all per-core magazines.</returns>
+        internal static ulong AuditAndCountFreeFramesLocked(
+            ulong* seenWords,
+            ulong* freeWords,
+            int usedWords,
+            ref ulong violations)
+        {
+            ulong bitmapPop = CountBitmapFreeFramesLocked();
+            if (bitmapPop != BitmapFreeFrameCount)
+            {
+                violations++;
+            }
+
+            ulong walkedMagFrames = 0UL;
+            uint cap = MagazineCpuCount;
+            for (uint c = 0u; c < cap; c++)
+            {
+                FrameMagazine* mag = GetMagazineForCpu(c);
+                if (mag == null)
+                {
+                    continue;
+                }
+                SpinLockToken mTok = IrqSpinLock.Acquire(&mag->Lock, LockRank.FrameMagazine);
+                uint count = mag->Count;
+                if (count > (uint)MagazineCapacity)
+                {
+                    violations++;
+                    count = (uint)MagazineCapacity;
+                }
+                for (uint i = 0u; i < count; i++)
+                {
+                    ulong phys = mag->Frames[i];
+                    if (phys == 0UL || (phys & (Page4K - 1UL)) != 0UL)
+                    {
+                        violations++;
+                        continue;
+                    }
+                    ulong frame = phys >> 12;
+                    if (frame < (MinUsablePhys >> 12) || frame >= MaxManagedFrames)
+                    {
+                        violations++;
+                        continue;
+                    }
+                    int wordIdx = (int)(frame >> 6);
+                    if (wordIdx >= usedWords)
+                    {
+                        violations++;
+                        continue;
+                    }
+                    ulong bit = 1UL << (int)(frame & 63UL);
+                    if ((freeWords[wordIdx] & bit) != 0UL || (seenWords[wordIdx] & bit) != 0UL)
+                    {
+                        violations++;
+                        continue;
+                    }
+                    seenWords[wordIdx] |= bit;
+
+                    ulong* pagePtr = (ulong*)PhysToVirt(phys);
+                    for (int q = 0; q < 512; q++)
+                    {
+                        if (pagePtr[q] != 0UL)
+                        {
+                            violations++;
+                            break;
+                        }
+                    }
+                    walkedMagFrames++;
+                }
+                IrqSpinLock.Release(&mag->Lock, mTok);
+            }
+
+            if (walkedMagFrames != ReadMagazineFrameCount())
+            {
+                violations++;
+            }
+            return bitmapPop + walkedMagFrames;
+        }
+
+        /// <summary>Acquires <see cref="AllocLock"/> and returns the exact population count of all free bits in the global bitmap.</summary>
         /// <returns>The total number of free 4 KB frames represented in the bitmap.</returns>
         internal static ulong CountBitmapFreeFrames()
         {
@@ -453,55 +820,86 @@ namespace Basalt.Kernel.Memory
             }
         }
 
-        /// <summary>Allocates and zero-fills a single 4 KB physical frame using a roving cursor.</summary>
+        /// <summary>Scans the global free bitmap using the roving cursor to claim one 4 KB frame while holding <see cref="AllocLock"/>.</summary>
+        /// <param name="words">Pointer to the global free-frame bitmap words.</param>
+        /// <returns>4 KB-aligned physical address, or 0 if the bitmap has no free frames.</returns>
+        private static ulong TryAllocBitmapFrame4KLocked(ulong* words)
+        {
+            int searchableWords = BitmapWordCount - MinSearchWord;
+            if (words == null || searchableWords <= 0)
+            {
+                return 0UL;
+            }
+            int start = _nextSearchWord;
+            if (start < MinSearchWord || start >= BitmapWordCount)
+            {
+                start = MinSearchWord;
+            }
+            for (int offset = 0; offset < searchableWords; offset++)
+            {
+                int w = start + offset;
+                if (w >= BitmapWordCount)
+                {
+                    w -= searchableWords;
+                }
+                ulong word = words[w];
+                if (word == 0UL)
+                {
+                    continue;
+                }
+                int b = KernelPlatform.TrailingZeroCount64(word);
+                ulong bit = 1UL << b;
+                words[w] = word & ~bit;
+                BitmapFreeFrameCount--;
+                _nextSearchWord = w;
+                return (((ulong)(uint)w << 6) | (ulong)(uint)b) << 12;
+            }
+            return 0UL;
+        }
+
+        /// <summary>Allocates a pre-zeroed 4 KB physical frame from the local per-core magazine, refilling from the global bitmap or draining remote magazines on miss.</summary>
         /// <returns>The 4 KB-aligned physical address, or 0 if out of memory.</returns>
         internal static ulong AllocZeroFrame4K()
         {
-            ulong phys = 0;
+            FrameMagazine* mag = GetMagazineForCpu(KernelPlatform.GetCurrentCpuId());
+            if (mag != null)
+            {
+                SpinLockToken mTok = IrqSpinLock.Acquire(&mag->Lock, LockRank.FrameMagazine);
+                if (mag->Count > 0u)
+                {
+                    mag->Count--;
+                    ulong cached = mag->Frames[mag->Count];
+                    mag->Frames[mag->Count] = 0UL;
+                    mag->Hits++;
+                    KernelPlatform.AtomicFetchAddU32((uint*)Unsafe.AsPointer(ref _magazineFrameCount), 0xFFFF_FFFFu);
+                    IrqSpinLock.Release(&mag->Lock, mTok);
+                    return cached;
+                }
+                IrqSpinLock.Release(&mag->Lock, mTok);
+            }
+
+            ulong phys = 0UL;
             fixed (TicketSpinLock* lk = &AllocLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.PhysicalAllocator);
                 ulong* words = GetFreeBitmapWords();
-                int searchableWords = BitmapWordCount - MinSearchWord;
-                if (words != null && searchableWords > 0)
+                phys = TryAllocBitmapFrame4KLocked(words);
+                if (phys == 0UL && ReadMagazineFrameCount() > 0UL)
                 {
-                    int start = _nextSearchWord;
-                    if (start < MinSearchWord || start >= BitmapWordCount)
-                    {
-                        start = MinSearchWord;
-                    }
-                    for (int offset = 0; offset < searchableWords; offset++)
-                    {
-                        int w = start + offset;
-                        if (w >= BitmapWordCount)
-                        {
-                            w -= searchableWords;
-                        }
-                        ulong word = words[w];
-                        if (word == 0)
-                        {
-                            continue;
-                        }
-                        int b = KernelPlatform.TrailingZeroCount64(word);
-                        ulong bit = 1UL << b;
-                        words[w] = word & ~bit;
-                        FreeFrameCount--;
-                        _nextSearchWord = w;
-                        phys = (((ulong)(uint)w << 6) | (ulong)(uint)b) << 12;
-                        break;
-                    }
+                    DrainAllMagazinesToBitmapLocked();
+                    phys = TryAllocBitmapFrame4KLocked(words);
                 }
                 IrqSpinLock.Release(lk, tok);
             }
 
-            if (phys != 0)
+            if (phys != 0UL)
             {
                 KernelPlatform.ZeroPage4K(PhysToVirt(phys));
             }
             return phys;
         }
 
-        /// <summary>Allocates and zero-fills a physically contiguous run of 1 to 64 4 KB frames across any bitmap word boundary.</summary>
+        /// <summary>Allocates and zero-fills a physically contiguous run of 1 to 64 4 KB frames across any bitmap word boundary, draining remote magazines on OOM.</summary>
         /// <param name="frameCount">Number of contiguous 4 KB frames requested (1 to 64).</param>
         /// <returns>Base physical address of the contiguous run, or 0 if unavailable.</returns>
         internal static ulong AllocZeroContiguous4K(uint frameCount)
@@ -523,84 +921,95 @@ namespace Basalt.Kernel.Memory
                 ulong* words = GetFreeBitmapWords();
                 if (words != null && BitmapWordCount > MinSearchWord)
                 {
-                    int startWord = _nextSearchWord;
-                    if (startWord < MinSearchWord || startWord >= BitmapWordCount)
+                    for (int attempt = 0; attempt < 2 && phys == 0UL; attempt++)
                     {
-                        startWord = MinSearchWord;
-                    }
-
-                    ulong foundFrame = 0;
-                    bool found = false;
-
-                    for (int pass = 0; pass < 2 && !found; pass++)
-                    {
-                        int beginW = pass == 0 ? startWord : MinSearchWord;
-                        int endW = pass == 0 ? BitmapWordCount : (startWord < (BitmapWordCount - 1) ? startWord + 1 : BitmapWordCount);
-                        ulong runStart = 0;
-                        uint runLen = 0;
-
-                        for (int w = beginW; w < endW; w++)
+                        int startWord = _nextSearchWord;
+                        if (startWord < MinSearchWord || startWord >= BitmapWordCount)
                         {
-                            ulong word = words[w];
-                            if (word == 0)
+                            startWord = MinSearchWord;
+                        }
+
+                        ulong foundFrame = 0;
+                        bool found = false;
+
+                        for (int pass = 0; pass < 2 && !found; pass++)
+                        {
+                            int beginW = pass == 0 ? startWord : MinSearchWord;
+                            int endW = pass == 0 ? BitmapWordCount : (startWord < (BitmapWordCount - 1) ? startWord + 1 : BitmapWordCount);
+                            ulong runStart = 0;
+                            uint runLen = 0;
+
+                            for (int w = beginW; w < endW; w++)
                             {
-                                runLen = 0;
-                                continue;
-                            }
-                            if (word == 0xFFFF_FFFF_FFFF_FFFFUL)
-                            {
-                                if (runLen == 0)
+                                ulong word = words[w];
+                                if (word == 0)
                                 {
-                                    runStart = (ulong)(uint)w << 6;
+                                    runLen = 0;
+                                    continue;
                                 }
-                                runLen += 64u;
-                                if (runLen >= frameCount)
-                                {
-                                    foundFrame = runStart;
-                                    found = true;
-                                    break;
-                                }
-                                continue;
-                            }
-                            for (int b = 0; b < 64; b++)
-                            {
-                                if (((word >> b) & 1UL) != 0)
+                                if (word == 0xFFFF_FFFF_FFFF_FFFFUL)
                                 {
                                     if (runLen == 0)
                                     {
-                                        runStart = ((ulong)(uint)w << 6) | (ulong)(uint)b;
+                                        runStart = (ulong)(uint)w << 6;
                                     }
-                                    runLen++;
-                                    if (runLen == frameCount)
+                                    runLen += 64u;
+                                    if (runLen >= frameCount)
                                     {
                                         foundFrame = runStart;
                                         found = true;
                                         break;
                                     }
+                                    continue;
                                 }
-                                else
+                                for (int b = 0; b < 64; b++)
                                 {
-                                    runLen = 0;
+                                    if (((word >> b) & 1UL) != 0)
+                                    {
+                                        if (runLen == 0)
+                                        {
+                                            runStart = ((ulong)(uint)w << 6) | (ulong)(uint)b;
+                                        }
+                                        runLen++;
+                                        if (runLen == frameCount)
+                                        {
+                                            foundFrame = runStart;
+                                            found = true;
+                                            break;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        runLen = 0;
+                                    }
+                                }
+                                if (found)
+                                {
+                                    break;
                                 }
                             }
-                            if (found)
-                            {
-                                break;
-                            }
                         }
-                    }
 
-                    if (found)
-                    {
-                        for (uint i = 0; i < frameCount; i++)
+                        if (found)
                         {
-                            ulong f = foundFrame + i;
-                            words[f >> 6] &= ~(1UL << (int)(f & 63UL));
+                            for (uint i = 0; i < frameCount; i++)
+                            {
+                                ulong f = foundFrame + i;
+                                words[f >> 6] &= ~(1UL << (int)(f & 63UL));
+                            }
+                            BitmapFreeFrameCount -= frameCount;
+                            int nextW = (int)((foundFrame + frameCount) >> 6);
+                            _nextSearchWord = nextW >= MinSearchWord && nextW < BitmapWordCount ? nextW : MinSearchWord;
+                            phys = foundFrame << 12;
                         }
-                        FreeFrameCount -= frameCount;
-                        int nextW = (int)((foundFrame + frameCount) >> 6);
-                        _nextSearchWord = nextW >= MinSearchWord && nextW < BitmapWordCount ? nextW : MinSearchWord;
-                        phys = foundFrame << 12;
+                        else if (attempt == 0 && ReadMagazineFrameCount() > 0UL)
+                        {
+                            DrainAllMagazinesToBitmapLocked();
+                        }
+                        else
+                        {
+                            break;
+                        }
                     }
                 }
                 IrqSpinLock.Release(lk, tok);
@@ -617,11 +1026,11 @@ namespace Basalt.Kernel.Memory
             return phys;
         }
 
-        /// <summary>Returns a previously allocated 4 KB physical frame to the free bitmap.</summary>
+        /// <summary>Zeroes and caches a previously allocated 4 KB physical frame in the local per-core magazine, spilling half to the global bitmap on overflow.</summary>
         /// <param name="phys">The 4 KB-aligned physical address to release.</param>
         internal static void FreeFrame4K(ulong phys)
         {
-            if ((phys & (Page4K - 1)) != 0)
+            if ((phys & (Page4K - 1UL)) != 0UL)
             {
                 return;
             }
@@ -630,29 +1039,106 @@ namespace Basalt.Kernel.Memory
             {
                 return;
             }
+            ulong* words = GetFreeBitmapWords();
+            if (words == null)
+            {
+                return;
+            }
+            ulong wordIdx = frame >> 6;
+            ulong bit = 1UL << (int)(frame & 63UL);
+            if ((KernelPlatform.AtomicLoadAcquireU64(words + wordIdx) & bit) != 0UL)
+            {
+                return;
+            }
+
+            FrameMagazine* mag = GetMagazineForCpu(KernelPlatform.GetCurrentCpuId());
+            if (mag != null)
+            {
+                SpinLockToken mTok = IrqSpinLock.Acquire(&mag->Lock, LockRank.FrameMagazine);
+                uint count = mag->Count;
+                for (uint i = 0u; i < count; i++)
+                {
+                    if (mag->Frames[i] == phys)
+                    {
+                        IrqSpinLock.Release(&mag->Lock, mTok);
+                        return;
+                    }
+                }
+                if (count < (uint)MagazineCapacity)
+                {
+                    KernelPlatform.ZeroPage4K(PhysToVirt(phys));
+                    mag->Frames[count] = phys;
+                    mag->Count = count + 1u;
+                    KernelPlatform.AtomicFetchAddU32((uint*)Unsafe.AsPointer(ref _magazineFrameCount), 1u);
+                    IrqSpinLock.Release(&mag->Lock, mTok);
+                    return;
+                }
+                IrqSpinLock.Release(&mag->Lock, mTok);
+            }
+
             fixed (TicketSpinLock* lk = &AllocLock)
             {
                 SpinLockToken tok = IrqSpinLock.Acquire(lk, LockRank.PhysicalAllocator);
-                ulong* words = GetFreeBitmapWords();
-                if (words != null)
+                words = GetFreeBitmapWords();
+                if (words != null && (words[wordIdx] & bit) == 0UL)
                 {
-                    ulong wordIdx = frame >> 6;
-                    ulong bit = 1UL << (int)(frame & 63UL);
-                    if ((words[wordIdx] & bit) == 0)
+                    if (mag != null)
                     {
-                        words[wordIdx] |= bit;
-                        FreeFrameCount++;
-                        if ((int)wordIdx >= MinSearchWord && (int)wordIdx < _nextSearchWord)
+                        SpinLockToken mTok = IrqSpinLock.Acquire(&mag->Lock, LockRank.FrameMagazine);
+                        uint count = mag->Count;
+                        bool duplicate = false;
+                        for (uint i = 0u; i < count; i++)
                         {
-                            _nextSearchWord = (int)wordIdx;
+                            if (mag->Frames[i] == phys)
+                            {
+                                duplicate = true;
+                                break;
+                            }
                         }
+                        if (!duplicate)
+                        {
+                            if (count >= (uint)MagazineCapacity)
+                            {
+                                uint spillCount = count >= (uint)MagazineSpillBatch ? (uint)MagazineSpillBatch : count;
+                                uint remain = count - spillCount;
+                                for (uint i = 0u; i < spillCount; i++)
+                                {
+                                    ulong spilledPhys = mag->Frames[i];
+                                    if (spilledPhys != 0UL)
+                                    {
+                                        ReturnFrameToBitmapLocked(words, spilledPhys);
+                                    }
+                                }
+                                for (uint i = 0u; i < remain; i++)
+                                {
+                                    mag->Frames[i] = mag->Frames[i + spillCount];
+                                }
+                                for (uint i = remain; i < count; i++)
+                                {
+                                    mag->Frames[i] = 0UL;
+                                }
+                                mag->Count = remain;
+                                mag->Spills++;
+                                KernelPlatform.AtomicFetchAddU32((uint*)Unsafe.AsPointer(ref _magazineFrameCount), unchecked(0u - spillCount));
+                                count = remain;
+                            }
+                            KernelPlatform.ZeroPage4K(PhysToVirt(phys));
+                            mag->Frames[count] = phys;
+                            mag->Count = count + 1u;
+                            KernelPlatform.AtomicFetchAddU32((uint*)Unsafe.AsPointer(ref _magazineFrameCount), 1u);
+                        }
+                        IrqSpinLock.Release(&mag->Lock, mTok);
+                    }
+                    else
+                    {
+                        ReturnFrameToBitmapLocked(words, phys);
                     }
                 }
                 IrqSpinLock.Release(lk, tok);
             }
         }
 
-        /// <summary>Allocates and zero-fills a 2 MB-aligned contiguous physical block (512 frames).</summary>
+        /// <summary>Allocates and zero-fills a 2 MB-aligned contiguous physical block (512 frames), draining remote magazines on miss.</summary>
         /// <returns>The 2 MB-aligned physical address, or 0 if no contiguous 2 MB block is available.</returns>
         internal static ulong AllocZeroFrame2M()
         {
@@ -664,40 +1150,51 @@ namespace Basalt.Kernel.Memory
                 int slotCount = (BitmapWordCount - MinSearchWord) / 8;
                 if (words != null && slotCount > 0)
                 {
-                    int startW = _nextSearchWord2M;
-                    if (startW < MinSearchWord || startW > BitmapWordCount - 8 || (startW & 7) != 0)
+                    for (int attempt = 0; attempt < 2 && phys == 0UL; attempt++)
                     {
-                        startW = MinSearchWord;
-                    }
-                    for (int idx = 0; idx < slotCount; idx++)
-                    {
-                        int w = startW + (idx * 8);
-                        if (w >= BitmapWordCount)
+                        int startW = _nextSearchWord2M;
+                        if (startW < MinSearchWord || startW > BitmapWordCount - 8 || (startW & 7) != 0)
                         {
-                            w -= slotCount * 8;
+                            startW = MinSearchWord;
                         }
-                        bool allFree = true;
-                        for (int k = 0; k < 8; k++)
+                        for (int idx = 0; idx < slotCount; idx++)
                         {
-                            if (words[w + k] != 0xFFFF_FFFF_FFFF_FFFFUL)
+                            int w = startW + (idx * 8);
+                            if (w >= BitmapWordCount)
                             {
-                                allFree = false;
-                                break;
+                                w -= slotCount * 8;
                             }
+                            bool allFree = true;
+                            for (int k = 0; k < 8; k++)
+                            {
+                                if (words[w + k] != 0xFFFF_FFFF_FFFF_FFFFUL)
+                                {
+                                    allFree = false;
+                                    break;
+                                }
+                            }
+                            if (!allFree)
+                            {
+                                continue;
+                            }
+                            for (int k = 0; k < 8; k++)
+                            {
+                                words[w + k] = 0;
+                            }
+                            BitmapFreeFrameCount -= 512UL;
+                            int nextW = w + 8;
+                            _nextSearchWord2M = nextW < BitmapWordCount ? nextW : MinSearchWord;
+                            phys = ((ulong)w << 6) << 12;
+                            break;
                         }
-                        if (!allFree)
+                        if (phys == 0UL && attempt == 0 && ReadMagazineFrameCount() > 0UL)
                         {
-                            continue;
+                            DrainAllMagazinesToBitmapLocked();
                         }
-                        for (int k = 0; k < 8; k++)
+                        else
                         {
-                            words[w + k] = 0;
+                            break;
                         }
-                        FreeFrameCount -= 512UL;
-                        int nextW = w + 8;
-                        _nextSearchWord2M = nextW < BitmapWordCount ? nextW : MinSearchWord;
-                        phys = ((ulong)w << 6) << 12;
-                        break;
                     }
                 }
                 IrqSpinLock.Release(lk, tok);
@@ -745,7 +1242,7 @@ namespace Basalt.Kernel.Memory
                             v -= (v >> 1) & 0x5555_5555_5555_5555UL;
                             v = (v & 0x3333_3333_3333_3333UL) + ((v >> 2) & 0x3333_3333_3333_3333UL);
                             v = (v + (v >> 4)) & 0x0F0F_0F0F_0F0F_0F0FUL;
-                            FreeFrameCount += (v * 0x0101_0101_0101_0101UL) >> 56;
+                            BitmapFreeFrameCount += (v * 0x0101_0101_0101_0101UL) >> 56;
                         }
                     }
                 }

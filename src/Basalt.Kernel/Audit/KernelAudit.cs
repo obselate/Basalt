@@ -88,6 +88,10 @@ namespace Basalt.Kernel.Audit
             {
                 return false;
             }
+            if (sizeof(FrameMagazine) != 576 || sizeof(ShardedLockSlot) != 64)
+            {
+                return false;
+            }
             if (sizeof(TaskQuotaGroup) != 64 || sizeof(TaskQuotaAuditSlot) != 32)
             {
                 return false;
@@ -210,7 +214,6 @@ namespace Basalt.Kernel.Audit
             AuditReport report = default;
             report.TotalFrames = PhysicalAllocator.TotalFrameCount;
             report.FreeReported = PhysicalAllocator.FreeFrameCount;
-            report.FreeBitmapPopcount = PhysicalAllocator.CountBitmapFreeFramesLocked();
             report.KernelTableFrames = PageTables.KernelTableFrameCount;
             report.CpuFrames = KernelPlatform.GetCpuLocalFrameCount();
             report.ThreadFrames = TaskManager.CountActiveThreadFramesLocked();
@@ -234,6 +237,12 @@ namespace Basalt.Kernel.Audit
                 {
                     seenWords[i] = 0;
                 }
+
+                report.FreeBitmapPopcount = PhysicalAllocator.AuditAndCountFreeFramesLocked(
+                    seenWords,
+                    freeWords,
+                    usedWords,
+                    ref report.HandleIntegrityViolations);
 
                 if (PageTables.Pml4Physical != 0)
                 {

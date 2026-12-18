@@ -60,6 +60,7 @@ namespace Basalt.Kernel.Tasks
             bool needWake = false;
             KernelStatus status;
 
+            ShardedLockTable.AcquireSubtreeRevokeBarrier();
             fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
             fixed (TicketSpinLock* vlk = &VmoStore.VmoLock)
             {
@@ -160,6 +161,7 @@ namespace Basalt.Kernel.Tasks
                 }
                 IrqSpinLock.Release(tlk, tTok);
             }
+            ShardedLockTable.ReleaseSubtreeRevokeBarrier();
 
             for (int i = 0; i < closeRegCount; i++)
             {
