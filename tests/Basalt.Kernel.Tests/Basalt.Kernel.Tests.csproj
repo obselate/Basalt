@@ -18,6 +18,7 @@
     <Compile Include="..\..\src\Basalt.Kernel\Capabilities\CapabilityTableOps.cs" Link="Kernel\CapabilityTableOps.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\BootOptions.cs" Link="Kernel\BootOptions.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Sync\IrqSpinLock.cs" Link="Kernel\IrqSpinLock.cs" />
+    <Compile Include="..\..\src\Basalt.Kernel\Sync\ShardedLockTable.cs" Link="Kernel\ShardedLockTable.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Arch\CpuMask.cs" Link="Kernel\CpuMask.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Arch\ContextTagCache.cs" Link="Kernel\ContextTagCache.cs" />
     <Compile Include="..\..\src\Basalt.ZeroCore\QrCodeV4.cs" Link="ZeroCore\QrCodeV4.cs" />

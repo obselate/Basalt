@@ -197,7 +197,9 @@ namespace Basalt.Kernel.Arch
                 return false;
             }
             ulong ledgerPhys = PhysicalAllocator.AllocZeroContiguous4K(ledgerPages);
-            if (ledgerPhys == 0UL || !ContextTagCache.EnsureCapacityForCpus(totalCpuCount))
+            if (ledgerPhys == 0UL ||
+                !ContextTagCache.EnsureCapacityForCpus(totalCpuCount) ||
+                !PhysicalAllocator.EnsureMagazinesForCpus(totalCpuCount))
             {
                 if (ledgerPhys != 0UL)
                 {

@@ -113,6 +113,7 @@ namespace Basalt.Kernel.Tests
         private static void ResetKernelWorld()
         {
             KernelPlatform.ResetArena();
+            ShardedLockTable.ResetForTests();
             PhysicalAllocator.InitializeFromRange(PhysicalAllocator.MinUsablePhys, KernelPlatform.ArenaSize);
             Assert(PageTables.InitializeHostRootPml4(), "InitializeHostRootPml4 failed");
             TaskManager.Reset();

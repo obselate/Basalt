@@ -804,6 +804,41 @@ namespace Basalt.Kernel.Ipc
             return KernelStatus.Ok;
         }
 
+        /// <summary>Inspects <paramref name="endpointHandle"/> while holding TaskLock to identify the peer endpoint's owning task for canonical shard ordering.</summary>
+        /// <param name="caller">Sending task.</param>
+        /// <param name="endpointHandle">Sender's channel endpoint handle.</param>
+        /// <param name="peerTaskId">Receives the peer task identifier when the channel and peer endpoint are live.</param>
+        /// <returns>True when a live peer task identifier was resolved.</returns>
+        private static bool TryPeekTransferPeerTaskIdLocked(
+            TaskControlBlock* caller,
+            ulong endpointHandle,
+            out uint peerTaskId)
+        {
+            peerTaskId = caller->TaskId;
+            if (!TaskManager.IsTaskAliveLocked(caller) ||
+                !TaskManager.TryResolveHandleLocked(caller, endpointHandle, ObjectKind.Channel, out CapabilitySlot* epSlot))
+            {
+                return false;
+            }
+            uint epId = epSlot->ObjectId;
+            if (epId == 0u || epId > MaxEndpoints)
+            {
+                return false;
+            }
+            ChannelEndpoint* ep = GetEndpointPtr(epId);
+            if (ep->Active == 0)
+            {
+                return false;
+            }
+            ChannelEndpoint* peer = GetEndpointPtr(GetPeerEndpointId(epId));
+            if (peer->Active == 0 || peer->HolderTaskId == 0u)
+            {
+                return false;
+            }
+            peerTaskId = peer->HolderTaskId;
+            return true;
+        }
+
         /// <summary>Executes an atomic linear capability move (when <paramref name="handleToMove"/> is non-zero) or dequeues a received handle (when zero) (Call 6).</summary>
         /// <param name="caller">Task invoking HandleTransfer.</param>
         /// <param name="endpointHandle">Channel endpoint used for send or receive.</param>
@@ -824,15 +859,53 @@ namespace Basalt.Kernel.Ipc
                 return KernelStatus.InvalidArgument;
             }
 
-            fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+            ShardedLockTable.EnterTransferReadGuard();
+            KernelStatus status = KernelStatus.InvalidHandle;
+            uint targetTaskId = caller->TaskId;
+            if (handleToMove != 0UL)
             {
-                SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
-                KernelStatus status = handleToMove == 0UL
-                    ? ReceiveTransferredHandleLocked(caller, endpointHandle, out outToken)
-                    : SendLinearHandleMoveLocked(caller, endpointHandle, handleToMove, nowTsc, out outToken);
-                IrqSpinLock.Release(tlk, tTok);
-                return status;
+                fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+                {
+                    SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                    if (TryPeekTransferPeerTaskIdLocked(caller, endpointHandle, out uint peekedTaskId))
+                    {
+                        targetTaskId = peekedTaskId;
+                    }
+                    IrqSpinLock.Release(tlk, tTok);
+                }
             }
+
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                ShardedPairToken shardTok = ShardedLockTable.AcquireTaskPair(caller->TaskId, targetTaskId);
+                fixed (TicketSpinLock* tlk = &TaskManager.TaskLock)
+                {
+                    SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
+                    if (handleToMove == 0UL)
+                    {
+                        status = ReceiveTransferredHandleLocked(caller, endpointHandle, out outToken);
+                        IrqSpinLock.Release(tlk, tTok);
+                        ShardedLockTable.ReleaseTaskPair(shardTok);
+                        break;
+                    }
+                    if (TryPeekTransferPeerTaskIdLocked(caller, endpointHandle, out uint currentPeerTaskId) &&
+                        currentPeerTaskId != targetTaskId &&
+                        attempt < 3)
+                    {
+                        targetTaskId = currentPeerTaskId;
+                        IrqSpinLock.Release(tlk, tTok);
+                        ShardedLockTable.ReleaseTaskPair(shardTok);
+                        continue;
+                    }
+                    status = SendLinearHandleMoveLocked(caller, endpointHandle, handleToMove, nowTsc, out outToken);
+                    IrqSpinLock.Release(tlk, tTok);
+                }
+                ShardedLockTable.ReleaseTaskPair(shardTok);
+                break;
+            }
+
+            ShardedLockTable.ExitTransferReadGuard();
+            return status;
         }
 
         /// <summary>Dequeues the oldest transferred capability handle from <paramref name="endpointHandle"/> while holding TaskLock.</summary>

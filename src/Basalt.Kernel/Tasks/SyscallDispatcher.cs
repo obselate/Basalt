@@ -167,11 +167,16 @@ namespace Basalt.Kernel.Tasks
 
                 case 6UL:
                 {
+                    if (!ShardedLockTable.TryEnterTransferReadGuardNonBlocking())
+                    {
+                        return 0;
+                    }
                     TicketSpinLock* tlk = (TicketSpinLock*)Unsafe.AsPointer(ref TaskManager.TaskLock);
                     byte prevRank = IrqSpinLock.AcquireWithIrqsDisabled(tlk, LockRank.TaskTable, ref cpu->HeldLockRankMask);
                     if (caller->State >= TaskState.Frozen)
                     {
                         IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevRank, ref cpu->HeldLockRankMask);
+                        ShardedLockTable.ExitTransferReadGuard();
                         return 0;
                     }
                     KernelStatus st;
@@ -183,9 +188,11 @@ namespace Basalt.Kernel.Tasks
                     else if (!ChannelStore.TryFastSendLinearHandleMoveLocked(caller, frame->Arg0, frame->Arg1, out st, out outVal))
                     {
                         IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevRank, ref cpu->HeldLockRankMask);
+                        ShardedLockTable.ExitTransferReadGuard();
                         return 0;
                     }
                     IrqSpinLock.ReleaseWithIrqsDisabled(tlk, prevRank, ref cpu->HeldLockRankMask);
+                    ShardedLockTable.ExitTransferReadGuard();
                     frame->ReturnStatus = (long)st;
                     frame->OutValue0 = st == KernelStatus.Ok ? outVal : 0UL;
                     frame->OutValue1 = 0;

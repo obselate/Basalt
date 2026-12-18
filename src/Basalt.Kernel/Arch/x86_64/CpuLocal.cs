@@ -220,7 +220,8 @@ namespace Basalt.Kernel.Arch
             ulong tssesPhys = PhysicalAllocator.CarvePermanentArenaBytes(apTssesBytes);
             ulong ledgerPhys = PhysicalAllocator.CarvePermanentArenaBytes(ledgerBytes);
             if (cpusPhys == 0UL || gdtsPhys == 0UL || tssesPhys == 0UL || ledgerPhys == 0UL ||
-                !ContextTagCache.EnsureCapacityForCpus(totalCpuCount))
+                !ContextTagCache.EnsureCapacityForCpus(totalCpuCount) ||
+                !PhysicalAllocator.EnsureMagazinesForCpus(totalCpuCount))
             {
                 return false;
             }

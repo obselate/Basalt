@@ -616,18 +616,28 @@
       "title": "Per-Core Zeroed Frame Magazines and Canonical Sharded Kernel Locks",
       "area": "Kernel & Boot",
       "tier": "base",
-      "status": "bounded",
+      "status": "verified",
       "owner": "BOOTX64.EFI + BOOTAA64.EFI",
-      "currentState": "Six global ranked ticket spinlocks serialize physical 4 KB frame allocation, task table lookups, and channel wakeups across all CPU cores.",
-      "requirement": "Stage A4 (before Ed448 + ML-DSA-87): add 64-frame zeroed per-core magazines populated strictly after unmap, TlbShootdown, and IOTLB flush with low-memory remote drain and KernelAudit accounting, plus canonical minId-to-maxId sharded locks with subtree revoke barriers.",
+      "currentState": "PhysicalAllocator maintains 576-byte 64-frame zeroed per-core FrameMagazine caches (BSP static plus dynamically carved AP arrays) populated strictly after unmap, TlbShootdown, and IOTLB flush with automatic low-memory remote draining and in-place KernelAudit uniqueness and zeroing verification, while IrqSpinLock (8 monotonic ranks) and ShardedLockTable enforce canonical minId-to-maxId task shard pairs and single-word atomic subtree revoke barriers across Call 3 and Call 6.",
+      "requirement": "Maintain 64-frame zeroed per-core magazines populated strictly after unmap, TlbShootdown, and IOTLB flush with low-memory remote drain and KernelAudit accounting, plus canonical minId-to-maxId sharded locks with subtree revoke barriers.",
       "files": [
         "src/Basalt.Kernel/Memory/PhysicalAllocator.cs",
-        "src/Basalt.Kernel/Sync/IrqSpinLock.cs"
+        "src/Basalt.Kernel/Sync/IrqSpinLock.cs",
+        "src/Basalt.Kernel/Sync/ShardedLockTable.cs",
+        "src/Basalt.Kernel/Audit/KernelAudit.cs"
       ],
       "codeAnchors": [
         {
           "file": "src/Basalt.Kernel/Memory/PhysicalAllocator.cs",
-          "text": "internal static unsafe class PhysicalAllocator"
+          "text": "internal unsafe struct FrameMagazine"
+        },
+        {
+          "file": "src/Basalt.Kernel/Sync/ShardedLockTable.cs",
+          "text": "internal static unsafe class ShardedLockTable"
+        },
+        {
+          "file": "src/Basalt.Kernel/Sync/IrqSpinLock.cs",
+          "text": "internal static SpinLockToken AcquirePairCanonical("
         }
       ]
     },
