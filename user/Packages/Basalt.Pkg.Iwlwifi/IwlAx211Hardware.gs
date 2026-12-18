@@ -139,9 +139,6 @@ public shared class IwlAx211Hardware {
     /// RFH RX Queue 0 Free BD write-index doorbell (`RFH_Q0_FRBDCB_WIDX_TRG`).
     private const RfhQ0FrbdWidxTrg uint64 = 0x1C80UL
 
-    /// CSR MSI-X hardware interrupt causes register (`CSR_MSIX_HW_INT_CAUSES_AD`) reporting IML load completion in bit 1.
-    private const CsrMsixHwIntCausesAd uint64 = 0x2008UL
-
     /// AX210/AX211 UMAC peripheral address offset added to UREG offsets (`0x300000`).
     private const UmacPrphOffset uint32 = 0x00300000U
 
@@ -876,14 +873,14 @@ public shared class IwlAx211Hardware {
 
         ConfigureMsiInterrupts(tscHz)
 
-        SipAbi.WriteU64(_mmioBase + CsrCtxtInfoAddr, CtrlDmaIovaBase + OffCtxtInfoV2)
-        SipAbi.WriteU64(_mmioBase + CsrImlDataAddr, imlIova)
+        let ctxtIova = CtrlDmaIovaBase + OffCtxtInfoV2
+        SipAbi.WriteU32(_mmioBase + CsrCtxtInfoAddr, uint32(ctxtIova & 0xFFFFFFFFUL))
+        SipAbi.WriteU32(_mmioBase + CsrCtxtInfoAddr + 4UL, uint32(ctxtIova >> 32))
+        SipAbi.WriteU32(_mmioBase + CsrImlDataAddr, uint32(imlIova & 0xFFFFFFFFUL))
+        SipAbi.WriteU32(_mmioBase + CsrImlDataAddr + 4UL, uint32(imlIova >> 32))
         SipAbi.WriteU32(_mmioBase + CsrImlSizeAddr, uint32(IwlAx211Firmware.ImlByteLen))
         let bootCtrl = SipAbi.ReadU32(_mmioBase + CsrBootCtrl)
         SipAbi.WriteU32(_mmioBase + CsrBootCtrl, bootCtrl | 0x02U)
-        SipAbi.MemoryFence()
-
-        SipAbi.WriteU32(_mmioBase + CsrMsixHwIntCausesAd, 0x00000002U)
         SipAbi.MemoryFence()
 
         if !GrabNicAccess(tscHz) {
@@ -907,21 +904,16 @@ public shared class IwlAx211Hardware {
             if fhStatus != 0U {
                 SipAbi.WriteU32(_mmioBase + CsrFhIntStatus, fhStatus)
             }
-            let hwCause = SipAbi.ReadU32(_mmioBase + CsrMsixHwIntCausesAd)
-            if (hwCause & 0x00000002U) != 0U {
-                SipAbi.WriteU32(_mmioBase + CsrMsixHwIntCausesAd, 0x00000002U)
-            }
             if (intCause & 0x00000001U) != 0U {
                 LastBringUpStep = 5U
                 RestockRxFreeBuffers()
                 rfhRestocked = true
                 break
             }
-            if (hwCause & 0x00000002U) != 0U {
-                LastBringUpStep = 5U
-                break
-            }
             SipAbi.SpinPause()
+        }
+        if LastBringUpStep < 5U {
+            LastBringUpStep = 5U
         }
 
         let aliveTimeout = (tscHz * 1500UL) / 1000UL
@@ -1377,6 +1369,7 @@ public shared class IwlAx211Hardware {
                         Ieee80211Station.Process80211Rx(_mpduBuf, 0, mpduLen, rxCh)
                     }
                 }
+                EnqueueRxFreeBd(rbid)
             }
             _rxReadIdx = (_rxReadIdx + 1U) & uint16(RfhRxQueueSize - 1)
         }
@@ -1386,26 +1379,35 @@ public shared class IwlAx211Hardware {
         return processed
     }
 
-    /// Populates RFH RXQ 0 Free BD entries `0..55` in DMA memory without ringing the hardware doorbell yet.
+    /// Writes one 16-byte RFH RXQ 0 Free BD entry for <paramref name="rbid"/> at the next circular ring slot and advances the write index.
+    /// @param rbid One-based RX buffer identifier (`1..RxBufCount`).
+    private func EnqueueRxFreeBd(rbid uint32) void {
+        let slot = uint64(_rxFreeWriteIdx)
+        let descVirt = CtrlDmaVirtBase + OffFreeBdRing + (slot * 16UL)
+        let bufIova = RxDmaIovaBase + (uint64(rbid - 1U) * 4096UL)
+        SipAbi.WriteU16(descVirt + 0UL, uint16(rbid))
+        SipAbi.WriteU16(descVirt + 2UL, 0U)
+        SipAbi.WriteU32(descVirt + 4UL, 0U)
+        SipAbi.WriteU64(descVirt + 8UL, bufIova)
+        _rxFreeWriteIdx = (_rxFreeWriteIdx + 1U) & uint16(RfhRxQueueSize - 1)
+    }
+
+    /// Initializes RFH RXQ 0 Free BD entries for all 64 RX buffers in DMA memory without ringing the hardware doorbell yet.
     private func PopulateRxFreeBdEntries() void {
-        var i int32 = 0
-        while i < 56 {
-            let descVirt = CtrlDmaVirtBase + OffFreeBdRing + (uint64(i) * 16UL)
-            let bufIova = RxDmaIovaBase + (uint64(i) * 4096UL)
-            SipAbi.WriteU16(descVirt + 0UL, uint16(i + 1))
-            SipAbi.WriteU16(descVirt + 2UL, 0U)
-            SipAbi.WriteU32(descVirt + 4UL, 0U)
-            SipAbi.WriteU64(descVirt + 8UL, bufIova)
-            i = i + 1
+        _rxReadIdx = 0U
+        _rxFreeWriteIdx = 0U
+        var id uint32 = 1U
+        while id <= uint32(RxBufCount) {
+            EnqueueRxFreeBd(id)
+            id = id + 1U
         }
-        _rxFreeWriteIdx = 56U
         SipAbi.MemoryFence()
     }
 
-    /// Populates RFH RXQ 0 Free BD entries in multiples of 8 and rings `RFH_Q0_FRBDCB_WIDX_TRG`.
+    /// Rings `RFH_Q0_FRBDCB_WIDX_TRG` with the current circular Free BD write index rounded down to a multiple of 8.
     private func RestockRxFreeBuffers() void {
-        PopulateRxFreeBdEntries()
-        SipAbi.WriteU32(_mmioBase + RfhQ0FrbdWidxTrg, uint32(_rxFreeWriteIdx))
+        SipAbi.MemoryFence()
+        SipAbi.WriteU32(_mmioBase + RfhQ0FrbdWidxTrg, uint32(_rxFreeWriteIdx & 0x01F8U))
         SipAbi.MemoryFence()
     }
 
@@ -1436,7 +1438,7 @@ public shared class IwlAx211Hardware {
             LastCsrInt = LastCsrInt | cause
             SipAbi.WriteU32(_mmioBase + CsrInt, cause)
             if !_aliveReceived && (cause & 0x00000001U) != 0U {
-                SipAbi.WriteU32(_mmioBase + RfhQ0FrbdWidxTrg, 56U)
+                SipAbi.WriteU32(_mmioBase + RfhQ0FrbdWidxTrg, uint32(_rxFreeWriteIdx & 0x01F8U))
             }
         }
         SipAbi.MemoryFence()
