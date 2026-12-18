@@ -345,15 +345,17 @@ public shared class IwlwifiProgram {
                         hotPskLen >= 8 &&
                         (!Ieee80211Station.TargetConfigured || hotHash != _lastWifiCfgHash) {
                         ApplyLoadedWifiConfig(hotSsidLen, hotPskLen, hotChannel, hotHash, loopNow)
-                        if !_netBridgeAttached && (_grantedCaps & uint64(BpkgProtocol.CapPciNetwork)) != 0UL {
-                            let hotVid = if IwlAx211Hardware.LeasedVidDid != 0U {
-                                uint64(IwlAx211Hardware.LeasedVidDid)
-                            } else {
-                                0x51F08086UL
-                            }
-                            let _ = TryAttachNetBridge(_activeMac48, hotVid)
-                        }
                         didWork = true
+                    }
+                    if !_netBridgeAttached && (_grantedCaps & uint64(BpkgProtocol.CapPciNetwork)) != 0UL {
+                        let hotVid = if IwlAx211Hardware.LeasedVidDid != 0U {
+                            uint64(IwlAx211Hardware.LeasedVidDid)
+                        } else {
+                            0x51F08086UL
+                        }
+                        if TryAttachNetBridge(_activeMac48, hotVid) == 0 {
+                            didWork = true
+                        }
                     }
                 }
             }

@@ -1949,13 +1949,18 @@ public shared class IwlAx211Hardware {
         if payLen < 0 || payLen > 256 {
             return false
         }
+        let wireGroup = if group == 0U {
+            GroupAlwaysLong
+        } else {
+            group
+        }
         let idx = uint64(_cmdWriteIdx)
         let slotOff = OffCmdSlots + ((idx & 31UL) * 512UL)
         let slotVirt = TxDmaVirtBase + slotOff
         let slotIova = TxDmaIovaBase + slotOff
 
         SipAbi.WriteU8(slotVirt + 0UL, cmdId)
-        SipAbi.WriteU8(slotVirt + 1UL, group)
+        SipAbi.WriteU8(slotVirt + 1UL, wireGroup)
         SipAbi.WriteU16(slotVirt + 2UL, _cmdWriteIdx & 0x00FFU)
         SipAbi.WriteU16(slotVirt + 4UL, uint16(payLen))
         SipAbi.WriteU8(slotVirt + 6UL, 0U)
@@ -2012,8 +2017,13 @@ public shared class IwlAx211Hardware {
         if FwCrashed {
             return false
         }
-        _lastSubmittedCmdTag = (uint32(group) << 24) | (uint32(cmdId) << 16) | uint32(payLen & 0xFFFF)
-        _awaitCmdGroup = group
+        let wireGroup = if group == 0U {
+            GroupAlwaysLong
+        } else {
+            group
+        }
+        _lastSubmittedCmdTag = (uint32(wireGroup) << 24) | (uint32(cmdId) << 16) | uint32(payLen & 0xFFFF)
+        _awaitCmdGroup = wireGroup
         _awaitCmdId = cmdId
         _cmdRspReceived = false
         _cmdRspLen = 0
@@ -2292,124 +2302,143 @@ public shared class IwlAx211Hardware {
             let usedDesc = CtrlDmaVirtBase + OffUsedBdRing + (uint64(_rxReadIdx) * 32UL)
             let rbid = uint32(SipAbi.ReadU16(usedDesc + 4UL) & 0x0FFFU)
             if rbid >= 1U && rbid <= uint32(RxBufCount) {
-                let bufVirt = RxDmaVirtBase + (uint64(rbid - 1U) * 4096UL)
-                let lenFlags = SipAbi.ReadU32(bufVirt + 0UL)
-                let pktLen = int32(lenFlags & 0x3FFFU)
-                let cmdId = SipAbi.ReadU8(bufVirt + 4UL)
-                let groupId = SipAbi.ReadU8(bufVirt + 5UL)
-                if _awaitCmdId != 0xFFU && cmdId == _awaitCmdId && groupId == _awaitCmdGroup && pktLen >= 4 {
-                    _cmdRspLen = pktLen
-                    _cmdRspWord0 = if pktLen >= 8 {
-                        SipAbi.ReadU32(bufVirt + 8UL)
-                    } else {
-                        0U
+                let rbBaseVirt = RxDmaVirtBase + (uint64(rbid - 1U) * 4096UL)
+                var rbOff int32 = 0
+                while (rbOff + 8) < 4096 {
+                    let bufVirt = rbBaseVirt + uint64(rbOff)
+                    let lenFlags = SipAbi.ReadU32(bufVirt + 0UL)
+                    if lenFlags == 0x55550000U {
+                        break
                     }
-                    _cmdRspWord1 = if pktLen >= 12 {
-                        SipAbi.ReadU32(bufVirt + 12UL)
-                    } else {
-                        0U
+                    let pktLen = int32(lenFlags & 0x3FFFU)
+                    let remRbBytes = 4096 - rbOff
+                    if pktLen < 4 || (4 + pktLen) > remRbBytes {
+                        break
                     }
-                    _cmdRspReceived = true
+                    let cmdId = SipAbi.ReadU8(bufVirt + 4UL)
+                    let groupId = SipAbi.ReadU8(bufVirt + 5UL)
+                    let seqWord = SipAbi.ReadU16(bufVirt + 6UL)
+                    let grpMatch = groupId == _awaitCmdGroup || (_awaitCmdGroup <= 1U && groupId <= 1U)
+                    if _awaitCmdId != 0xFFU && (seqWord & 0x8000U) == 0U && cmdId == _awaitCmdId && grpMatch {
+                        _cmdRspLen = pktLen
+                        _cmdRspWord0 = if pktLen >= 8 {
+                            SipAbi.ReadU32(bufVirt + 8UL)
+                        } else {
+                            0U
+                        }
+                        _cmdRspWord1 = if pktLen >= 12 {
+                            SipAbi.ReadU32(bufVirt + 12UL)
+                        } else {
+                            0U
+                        }
+                        _cmdRspReceived = true
+                    }
+                    if groupId <= 1U && cmdId == CmdAliveNtfy && pktLen >= 12 {
+                        let aliveStatus = SipAbi.ReadU16(bufVirt + 8UL)
+                        if aliveStatus == 0xCAFEU {
+                            _aliveReceived = true
+                            if pktLen >= 32 {
+                                _lmac1ErrTableAddr = SipAbi.ReadU32(bufVirt + 28UL)
+                            }
+                            if pktLen >= 120 {
+                                _umacErrTableAddr = SipAbi.ReadU32(bufVirt + 116UL) & 0x7FFFFFFFU
+                            }
+                            if pktLen >= 132 {
+                                _aliveSku0 = SipAbi.ReadU32(bufVirt + 124UL)
+                                _aliveSku1 = SipAbi.ReadU32(bufVirt + 128UL)
+                                _aliveSku2 = SipAbi.ReadU32(bufVirt + 132UL)
+                            }
+                        }
+                    } else if groupId == GroupRegNvm && cmdId == CmdPnvmInitCompleteNtfy {
+                        _pnvmCompleteReceived = true
+                    } else if groupId <= 1U && cmdId == CmdInitCompleteNtfy {
+                        _initCompleteReceived = true
+                    } else if groupId == GroupMacConf && cmdId == CmdRocNotif && pktLen >= 16 {
+                        let rocSucc = SipAbi.ReadU32(bufVirt + 8UL)
+                        let rocStart = SipAbi.ReadU32(bufVirt + 12UL)
+                        if rocSucc != 0U && rocStart != 0U {
+                            _rocStarted = true
+                            RocStartCount = RocStartCount + 1U
+                        } else if rocStart == 0U {
+                            _rocStarted = false
+                        }
+                    } else if groupId <= 1U && cmdId == CmdTx && pktLen >= 38 {
+                        LastTxStatus = uint32(SipAbi.ReadU16(bufVirt + 36UL))
+                    } else if groupId <= 1U && cmdId == CmdReplyRxMpdu {
+                        let rxVer = IwlAx211Firmware.LookupNotifVer(0U, CmdReplyRxMpdu, 3U)
+                        let rawOff int32 = if rxVer <= 1U {
+                            64
+                        } else {
+                            72
+                        }
+                        let rxChOff uint64 = if rxVer <= 1U {
+                            42UL
+                        } else {
+                            50UL
+                        }
+                        let rxStatus = SipAbi.ReadU32(bufVirt + 20UL)
+                        if pktLen > rawOff && (rxStatus & 0x03U) == 0x03U {
+                            let rawMpduLen = int32(SipAbi.ReadU16(bufVirt + 8UL))
+                            let macFlags1 = SipAbi.ReadU8(bufVirt + 10UL)
+                            let macFlags2 = SipAbi.ReadU8(bufVirt + 11UL)
+                            var rxCh = uint16(SipAbi.ReadU8(bufVirt + rxChOff))
+                            if rxCh == 0U {
+                                rxCh = _configuredChannel
+                            }
+                            if rawMpduLen >= 24 && (rawOff + rawMpduLen) <= remRbBytes && rawMpduLen <= 2048 {
+                                let fc0 = SipAbi.ReadU8(bufVirt + uint64(rawOff))
+                                let fc1 = SipAbi.ReadU8(bufVirt + uint64(rawOff + 1))
+                                let isProtected = (fc1 & 0x40U) != 0U
+                                let baseHdrLen = if (fc0 & 0x8CU) == 0x88U {
+                                    26
+                                } else {
+                                    24
+                                }
+                                let ivLen = if isProtected {
+                                    8
+                                } else {
+                                    0
+                                }
+                                let hdrPlusIv = baseHdrLen + ivLen
+                                var cleanLen = rawMpduLen
+                                if (macFlags2 & 0x20U) != 0U && rawMpduLen >= (hdrPlusIv + 2) {
+                                    var k int32 = 0
+                                    while k < hdrPlusIv {
+                                        _mpduBuf[k] = SipAbi.ReadU8(bufVirt + uint64(rawOff + k))
+                                        k = k + 1
+                                    }
+                                    let rem = rawMpduLen - hdrPlusIv - 2
+                                    var j int32 = 0
+                                    while j < rem {
+                                        _mpduBuf[hdrPlusIv + j] = SipAbi.ReadU8(
+                                            bufVirt + uint64(rawOff + hdrPlusIv + 2 + j)
+                                        )
+                                        j = j + 1
+                                    }
+                                    cleanLen = rawMpduLen - 2
+                                } else {
+                                    var k int32 = 0
+                                    while k < rawMpduLen {
+                                        _mpduBuf[k] = SipAbi.ReadU8(bufVirt + uint64(rawOff + k))
+                                        k = k + 1
+                                    }
+                                }
+                                let micCrcBytes = int32((macFlags1 & 0xF0U) >> 3)
+                                if (micCrcBytes == 4 || (micCrcBytes >= 12 && isProtected)) && cleanLen > 28 {
+                                    cleanLen = cleanLen - 4
+                                }
+                                HwRxMpdus = HwRxMpdus + 1UL
+                                Ieee80211Station.Process80211Rx(_mpduBuf, 0, cleanLen, rxCh)
+                            }
+                        }
+                    }
+                    let step = ((pktLen + 4) + 63) & 0x7FFFFFC0
+                    if step <= 0 {
+                        break
+                    }
+                    rbOff = rbOff + step
                 }
-                if groupId == 0U && cmdId == CmdAliveNtfy && pktLen >= 12 {
-                    let aliveStatus = SipAbi.ReadU16(bufVirt + 8UL)
-                    if aliveStatus == 0xCAFEU {
-                        _aliveReceived = true
-                        if pktLen >= 32 {
-                            _lmac1ErrTableAddr = SipAbi.ReadU32(bufVirt + 28UL)
-                        }
-                        if pktLen >= 120 {
-                            _umacErrTableAddr = SipAbi.ReadU32(bufVirt + 116UL) & 0x7FFFFFFFU
-                        }
-                        if pktLen >= 132 {
-                            _aliveSku0 = SipAbi.ReadU32(bufVirt + 124UL)
-                            _aliveSku1 = SipAbi.ReadU32(bufVirt + 128UL)
-                            _aliveSku2 = SipAbi.ReadU32(bufVirt + 132UL)
-                        }
-                    }
-                } else if groupId == GroupRegNvm && cmdId == CmdPnvmInitCompleteNtfy {
-                    _pnvmCompleteReceived = true
-                } else if groupId == 0U && cmdId == CmdInitCompleteNtfy {
-                    _initCompleteReceived = true
-                } else if groupId == GroupMacConf && cmdId == CmdRocNotif && pktLen >= 16 {
-                    let rocSucc = SipAbi.ReadU32(bufVirt + 8UL)
-                    let rocStart = SipAbi.ReadU32(bufVirt + 12UL)
-                    if rocSucc != 0U && rocStart != 0U {
-                        _rocStarted = true
-                        RocStartCount = RocStartCount + 1U
-                    } else if rocStart == 0U {
-                        _rocStarted = false
-                    }
-                } else if groupId == 0U && cmdId == CmdTx && pktLen >= 38 {
-                    LastTxStatus = uint32(SipAbi.ReadU16(bufVirt + 36UL))
-                } else if groupId == 0U && cmdId == CmdReplyRxMpdu {
-                    let rxVer = IwlAx211Firmware.LookupNotifVer(0U, CmdReplyRxMpdu, 3U)
-                    let rawOff int32 = if rxVer <= 1U {
-                        64
-                    } else {
-                        72
-                    }
-                    let rxChOff uint64 = if rxVer <= 1U {
-                        42UL
-                    } else {
-                        50UL
-                    }
-                    let rxStatus = SipAbi.ReadU32(bufVirt + 20UL)
-                    if pktLen > rawOff && (rxStatus & 0x03U) == 0x03U {
-                        let rawMpduLen = int32(SipAbi.ReadU16(bufVirt + 8UL))
-                        let macFlags1 = SipAbi.ReadU8(bufVirt + 10UL)
-                        let macFlags2 = SipAbi.ReadU8(bufVirt + 11UL)
-                        var rxCh = uint16(SipAbi.ReadU8(bufVirt + rxChOff))
-                        if rxCh == 0U {
-                            rxCh = _configuredChannel
-                        }
-                        if rawMpduLen >= 24 && (rawOff + rawMpduLen) <= 4096 && rawMpduLen <= 2048 {
-                            let fc0 = SipAbi.ReadU8(bufVirt + uint64(rawOff))
-                            let fc1 = SipAbi.ReadU8(bufVirt + uint64(rawOff + 1))
-                            let isProtected = (fc1 & 0x40U) != 0U
-                            let baseHdrLen = if (fc0 & 0x8CU) == 0x88U {
-                                26
-                            } else {
-                                24
-                            }
-                            let ivLen = if isProtected {
-                                8
-                            } else {
-                                0
-                            }
-                            let hdrPlusIv = baseHdrLen + ivLen
-                            var cleanLen = rawMpduLen
-                            if (macFlags2 & 0x20U) != 0U && rawMpduLen >= (hdrPlusIv + 2) {
-                                var k int32 = 0
-                                while k < hdrPlusIv {
-                                    _mpduBuf[k] = SipAbi.ReadU8(bufVirt + uint64(rawOff + k))
-                                    k = k + 1
-                                }
-                                let rem = rawMpduLen - hdrPlusIv - 2
-                                var j int32 = 0
-                                while j < rem {
-                                    _mpduBuf[hdrPlusIv + j] = SipAbi.ReadU8(
-                                        bufVirt + uint64(rawOff + hdrPlusIv + 2 + j)
-                                    )
-                                    j = j + 1
-                                }
-                                cleanLen = rawMpduLen - 2
-                            } else {
-                                var k int32 = 0
-                                while k < rawMpduLen {
-                                    _mpduBuf[k] = SipAbi.ReadU8(bufVirt + uint64(rawOff + k))
-                                    k = k + 1
-                                }
-                            }
-                            let micCrcBytes = int32((macFlags1 & 0xF0U) >> 3)
-                            if (micCrcBytes == 4 || (micCrcBytes >= 12 && isProtected)) && cleanLen > 28 {
-                                cleanLen = cleanLen - 4
-                            }
-                            HwRxMpdus = HwRxMpdus + 1UL
-                            Ieee80211Station.Process80211Rx(_mpduBuf, 0, cleanLen, rxCh)
-                        }
-                    }
-                }
+                SipAbi.WriteU32(rbBaseVirt, 0x55550000U)
                 EnqueueRxFreeBd(rbid)
             }
             _rxReadIdx = (_rxReadIdx + 1U) & uint16(RfhRxQueueSize - 1)
