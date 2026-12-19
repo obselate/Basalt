@@ -1,6 +1,6 @@
 package Basalt.Sip.Common
 
-/// Parsed metadata and signature header fields extracted from a validated `.bpkg` v1 archive.
+/// Parsed metadata and signature header fields extracted from a validated `.bpkg` v2 archive.
 public class BpkgParsedManifest {
     /// Initializes an empty parsed `.bpkg` manifest container.
     public init() { }
@@ -77,11 +77,11 @@ public class BpkgParsedManifest {
     /// Data byte offset of `signature.sig` inside the archive.
     public var SigFileOffset uint64 = 0UL
 
-    /// 64-bit truncated SHA-256 fingerprint of the signer's combined 1,984-byte hybrid public key.
+    /// 64-bit truncated SHAKE256 fingerprint of the signer's combined 2,649-byte hybrid public key.
     public var SignerFingerprint64 uint64 = 0UL
 
-    /// 32-byte verified `PayloadRootSha256` read from the archive header.
-    public var PayloadRootHash[]uint8 = [32]uint8{}
+    /// 64-byte verified `PayloadRootShake256` read from the archive header.
+    public var PayloadRootHash[]uint8 = [64]uint8{}
 
     /// Resets all parsed manifest fields to zero/empty defaults.
     public func Reset() void {
@@ -110,47 +110,47 @@ public class BpkgParsedManifest {
             i = i + 1
         }
         i = 0
-        while i < 32 {
+        while i < 64 {
             PayloadRootHash[i] = 0U
             i = i + 1
         }
     }
 }
 
-/// Zero-recursion `.bpkg` v1 archive validator, strict fixed-schema `manifest.json` parser, hybrid signature verifier, and local dev bundle packer.
+/// Zero-recursion `.bpkg` v2 archive validator, strict fixed-schema `manifest.json` parser, hybrid cofactored Ed448 + ML-DSA-87 (`BSLTSIG2`) verifier, and local dev bundle packer.
 public shared class BpkgArchiveAndManifest {
-    /// Reusable sorted index table for canonical `PayloadRootSha256` computation (up to 64 files).
+    /// Reusable sorted index table for canonical `PayloadRootShake256` computation (up to 64 files).
     private var _sortIdx[]int32 = [64]int32{}
 
-    /// Reusable 104-byte directory-hash record staging buffer (`Path[64] || Len[8] || Sha256[32]`).
+    /// Reusable 104-byte directory-hash record staging buffer (`Path[64] || Len[8] || Shake256[32]`).
     private var _rootRec[]uint8 = [104]uint8{}
 
-    /// Reusable 32-byte SHA-256 digest buffer.
-    private var _shaTmp[]uint8 = [32]uint8{}
+    /// Reusable 64-byte SHAKE256 digest buffer.
+    private var _hashTmp[]uint8 = [64]uint8{}
 
-    /// Reusable 32-byte secondary SHA-256 digest buffer.
-    private var _shaTmp2[]uint8 = [32]uint8{}
+    /// Reusable 64-byte secondary SHAKE256 digest buffer.
+    private var _hashTmp2[]uint8 = [64]uint8{}
 
     /// Reusable 4,096-byte `manifest.json` text staging buffer.
     private var _manifestBuf[]uint8 = [4096]uint8{}
 
-    /// Reusable 1,984-byte signer hybrid public key staging buffer (`Ed25519[32] || MlDsa65[1952]`).
-    private var _signerPub[]uint8 = [1984]uint8{}
+    /// Reusable 2,649-byte signer hybrid public key staging buffer (`Ed448[57] || MlDsa87[2592]`).
+    private var _signerPub[]uint8 = [2649]uint8{}
 
-    /// Reusable 1,984-byte delegating or rotating hybrid public key staging buffer.
-    private var _certPub[]uint8 = [1984]uint8{}
+    /// Reusable 2,649-byte delegating or rotating hybrid public key staging buffer.
+    private var _certPub[]uint8 = [2649]uint8{}
 
-    /// Reusable 64-byte Ed25519 signature staging buffer.
-    private var _edSig[]uint8 = [64]uint8{}
+    /// Reusable 114-byte Ed448 signature staging buffer.
+    private var _edSig[]uint8 = [114]uint8{}
 
-    /// Reusable 3,309-byte ML-DSA-65 signature staging buffer.
-    private var _mlSig[]uint8 = [3309]uint8{}
+    /// Reusable 4,627-byte ML-DSA-87 signature staging buffer.
+    private var _mlSig[]uint8 = [4627]uint8{}
 
-    /// Reusable 2,048-byte signed message staging buffer for package, delegation, and rotation messages.
-    private var _sigMsg[]uint8 = [2048]uint8{}
+    /// Reusable 2,752-byte signed message staging buffer for package, delegation, and rotation messages.
+    private var _sigMsg[]uint8 = [2752]uint8{}
 
-    /// Reusable 32-byte Tier-1 Offline Root anchor buffer.
-    private var _rootAnchor[]uint8 = [32]uint8{}
+    /// Reusable 64-byte Tier-1 Offline Root SHAKE256-512 anchor buffer.
+    private var _rootAnchor[]uint8 = [64]uint8{}
 
     /// Reusable 64-byte path comparison buffer A.
     private var _pathA[]uint8 = [64]uint8{}
@@ -164,18 +164,19 @@ public shared class BpkgArchiveAndManifest {
     /// True once static buffers and underlying crypto tables have been prewarmed.
     private var _ready bool = false
 
-    /// Initializes all static buffers and underlying SHA/Ed25519/ML-DSA-65 tables before baseline audits.
+    /// Initializes all static buffers and underlying SHAKE256/Ed448/ML-DSA-87 tables before baseline audits.
     public func Prewarm() void {
         if _ready {
             return
         }
-        BpkgShaAndEd25519.Prewarm()
-        MlDsa65.Prewarm()
+        Shake256AndCrypto.EnsureTables()
+        Ed448.Prewarm()
+        MlDsa87.Prewarm()
         BpkgProtocol.WriteTier1RootAnchor(_rootAnchor)
         _ready = true
     }
 
-    /// Validates a mapped `.bpkg` v1 archive's header, paths, non-overlapping bounds, per-file SHA-256 digests, canonical root digest, and `manifest.json`.
+    /// Validates a mapped `.bpkg` v2 archive's header, paths, non-overlapping bounds, per-file SHAKE256 digests, canonical 64-byte root digest, and `manifest.json`.
     /// @param baseAddr Mapped readable virtual base address of the `.bpkg` VMO.
     /// @param totalBytes Exact valid byte length of the `.bpkg` archive.
     /// @param parsed Destination <see cref="BpkgParsedManifest"/> populated on success.
@@ -207,7 +208,7 @@ public shared class BpkgArchiveAndManifest {
 
         parsed.FileCount = fileCount
         var b int32 = 0
-        while b < 32 {
+        while b < 64 {
             parsed.PayloadRootHash[b] = SipAbi.ReadU8(baseAddr + 0x20UL + uint64(b))
             b = b + 1
         }
@@ -240,10 +241,10 @@ public shared class BpkgArchiveAndManifest {
                 prev = prev + 1
             }
 
-            BpkgShaAndEd25519.Sha256Mem(baseAddr + dOff, dLen, _shaTmp, 0)
+            Shake256AndCrypto.Shake256MappedOnce(baseAddr + dOff, dLen, _hashTmp, 0, 32)
             var h int32 = 0
             while h < 32 {
-                if _shaTmp[h] != SipAbi.ReadU8(ent + 0x10UL + uint64(h)) {
+                if _hashTmp[h] != SipAbi.ReadU8(ent + 0x10UL + uint64(h)) {
                     return BpkgProtocol.RpcErrPkgBadArchive
                 }
                 h = h + 1
@@ -286,7 +287,7 @@ public shared class BpkgArchiveAndManifest {
             s = s + 1
         }
 
-        BpkgShaAndEd25519.Sha256Reset()
+        Shake256AndCrypto.ShakeInit(Shake256AndCrypto.Shake256Rate)
         var k int32 = 0
         while k < nonSigCount {
             let ent = baseAddr + dirOff + (uint64(_sortIdx[k]) * BpkgProtocol.DirEntryBytes)
@@ -301,11 +302,13 @@ public shared class BpkgArchiveAndManifest {
                 _rootRec[72 + p] = SipAbi.ReadU8(ent + 0x10UL + uint64(p))
                 p = p + 1
             }
-            BpkgShaAndEd25519.Sha256UpdateArray(_rootRec, 0, 104)
+            Shake256AndCrypto.ShakeAbsorb(_rootRec, 0, 104)
             k = k + 1
         }
-        BpkgShaAndEd25519.Sha256Final(_shaTmp, 0)
-        if !BpkgShaAndEd25519.ConstantTimeEquals(_shaTmp, 0, parsed.PayloadRootHash, 0, 32) {
+        Shake256AndCrypto.ShakeFinalize()
+        Shake256AndCrypto.ShakeSqueeze(_hashTmp, 0, 64)
+        Shake256AndCrypto.ZeroSpongeState()
+        if !Shake256AndCrypto.ConstantTimeEquals(_hashTmp, 0, parsed.PayloadRootHash, 0, 64) {
             return BpkgProtocol.RpcErrPkgBadArchive
         }
 
@@ -348,36 +351,36 @@ public shared class BpkgArchiveAndManifest {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Verifies BOTH Ed25519 and ML-DSA-65 signatures plus namespace, Tier-1 root delegation/rollback, Tier-2 publisher pinning/rotation, or Tier-3 local-dev key match.
+    /// Verifies BOTH cofactored Ed448 and ML-DSA-87 (`BSLTSIG2`) signatures plus namespace, Tier-1 root delegation/rollback, Tier-2 publisher pinning/rotation, or Tier-3 local-dev key match.
     /// @param baseAddr Mapped readable virtual base address of the validated `.bpkg` archive.
     /// @param parsed Validated <see cref="BpkgParsedManifest"/> populated by <see cref="ValidateArchiveAndManifest"/>.
     /// @param minTier1Stamp Stored minimum Tier-1 anti-rollback timestamp from `/system/keys/tier1.stamp`.
-    /// @param hasPinnedPub True when a 1,984-byte pinned publisher key exists in `/system/keys/pub-<publisher>.key`.
-    /// @param pinnedPub1984 Pinned 1,984-byte publisher hybrid public key (when <paramref name="hasPinnedPub"/> is true).
-    /// @param hasLocalDevPub True when this machine's 1,984-byte local-dev public key is available.
-    /// @param localDevPub1984 Local-dev 1,984-byte hybrid public key (when <paramref name="hasLocalDevPub"/> is true).
+    /// @param hasPinnedPub True when a 2,649-byte pinned publisher key exists in `/system/keys/pub-<publisher>.key`.
+    /// @param pinnedPub2649 Pinned 2,649-byte publisher hybrid public key (when <paramref name="hasPinnedPub"/> is true).
+    /// @param hasLocalDevPub True when this machine's 2,649-byte local-dev public key is available.
+    /// @param localDevPub2649 Local-dev 2,649-byte hybrid public key (when <paramref name="hasLocalDevPub"/> is true).
     /// @param outRotatedPub Receives true when a valid Tier-2 key rotation certificate authorized updating the pinned publisher key.
-    /// @returns RpcOk when both Ed25519 and ML-DSA-65 trust chains verified, or an explicit negative `RpcErrPkg*` error code.
+    /// @returns RpcOk when both Ed448 and ML-DSA-87 trust chains verified, or an explicit negative `RpcErrPkg*` error code.
     public func VerifyHybridSignature(
         baseAddr uint64,
         parsed BpkgParsedManifest,
         minTier1Stamp uint64,
         hasPinnedPub bool,
-        pinnedPub1984[]uint8,
+        pinnedPub2649[]uint8,
         hasLocalDevPub bool,
-        localDevPub1984[]uint8,
+        localDevPub2649[]uint8,
         out outRotatedPub bool
     ) int32 {
         Prewarm()
         outRotatedPub = false
         let sigBase = baseAddr + parsed.SigFileOffset
 
-        ReadMemBytes(sigBase + BpkgProtocol.SigOffSignerEdPub, _signerPub, 0, BpkgProtocol.HybridPubKeyBytes)
-        ReadMemBytes(sigBase + BpkgProtocol.SigOffPkgEdSig, _edSig, 0, 64)
-        ReadMemBytes(sigBase + BpkgProtocol.SigOffPkgMlDsaSig, _mlSig, 0, MlDsa65.SignatureBytes)
+        ReadHybridPubFromSig(sigBase, BpkgProtocol.SigOffSignerEdPub, BpkgProtocol.SigOffSignerMlDsaPub, _signerPub)
+        ReadMemBytes(sigBase + BpkgProtocol.SigOffPkgEdSig, _edSig, 0, BpkgProtocol.Ed448SigBytes)
+        ReadMemBytes(sigBase + BpkgProtocol.SigOffPkgMlDsaSig, _mlSig, 0, MlDsa87.SignatureBytes)
 
-        BpkgShaAndEd25519.Sha256Array(_signerPub, 0, BpkgProtocol.HybridPubKeyBytes, _shaTmp, 0)
-        parsed.SignerFingerprint64 = BpkgProtocol.ReadU64Le(_shaTmp, 0)
+        Shake256AndCrypto.Shake256Once(_signerPub, 0, BpkgProtocol.HybridPubKeyBytes, _hashTmp, 0, 32)
+        parsed.SignerFingerprint64 = BpkgProtocol.ReadU64Le(_hashTmp, 0)
 
         let isBasaltNs = SliceEqualsLiteral(parsed.Publisher, 0, parsed.PublisherLen, "basalt")
         let isLocalNs = SliceEqualsLiteral(parsed.Publisher, 0, parsed.PublisherLen, "local")
@@ -392,10 +395,10 @@ public shared class BpkgArchiveAndManifest {
         }
 
         let pkgMsgLen = BuildPackageSignMessage(parsed.Tier, parsed.TimestampUnixSec, parsed.PayloadRootHash, _sigMsg)
-        if !BpkgShaAndEd25519.Ed25519Verify(_signerPub, 0, _sigMsg, 0, pkgMsgLen, _edSig, 0) {
+        if !Ed448.Verify(_signerPub, 0, _sigMsg, 0, pkgMsgLen, _edSig, 0) {
             return BpkgProtocol.RpcErrPkgBadSignature
         }
-        if !MlDsa65.Verify(_signerPub, 32, _sigMsg, 0, pkgMsgLen, _mlSig, 0) {
+        if !MlDsa87.Verify(_signerPub, BpkgProtocol.Ed448KeyBytes, _sigMsg, 0, pkgMsgLen, _mlSig, 0) {
             return BpkgProtocol.RpcErrPkgBadSignature
         }
 
@@ -405,28 +408,28 @@ public shared class BpkgArchiveAndManifest {
                 parsed.TimestampUnixSec < minTier1Stamp {
                 return BpkgProtocol.RpcErrPkgRollback
             }
-            ReadMemBytes(sigBase + BpkgProtocol.SigOffCertEdPub, _certPub, 0, BpkgProtocol.HybridPubKeyBytes)
-            BpkgShaAndEd25519.Sha256Array(_certPub, 0, BpkgProtocol.HybridPubKeyBytes, _shaTmp2, 0)
-            if !BpkgShaAndEd25519.ConstantTimeEquals(_shaTmp2, 0, _rootAnchor, 0, 32) {
+            ReadHybridPubFromSig(sigBase, BpkgProtocol.SigOffCertEdPub, BpkgProtocol.SigOffCertMlDsaPub, _certPub)
+            Shake256AndCrypto.Shake256Once(_certPub, 0, BpkgProtocol.HybridPubKeyBytes, _hashTmp2, 0, 64)
+            if !Shake256AndCrypto.ConstantTimeEquals(_hashTmp2, 0, _rootAnchor, 0, 64) {
                 return BpkgProtocol.RpcErrPkgBadSignature
             }
-            ReadMemBytes(sigBase + BpkgProtocol.SigOffCertEdSig, _edSig, 0, 64)
-            ReadMemBytes(sigBase + BpkgProtocol.SigOffCertMlDsaSig, _mlSig, 0, MlDsa65.SignatureBytes)
+            ReadMemBytes(sigBase + BpkgProtocol.SigOffCertEdSig, _edSig, 0, BpkgProtocol.Ed448SigBytes)
+            ReadMemBytes(sigBase + BpkgProtocol.SigOffCertMlDsaSig, _mlSig, 0, MlDsa87.SignatureBytes)
             let certMsgLen = BuildTier1CertMessage(parsed.CertExpiresUnixSec, _signerPub, _sigMsg)
-            if !BpkgShaAndEd25519.Ed25519Verify(_certPub, 0, _sigMsg, 0, certMsgLen, _edSig, 0) {
+            if !Ed448.Verify(_certPub, 0, _sigMsg, 0, certMsgLen, _edSig, 0) {
                 return BpkgProtocol.RpcErrPkgBadSignature
             }
-            if !MlDsa65.Verify(_certPub, 32, _sigMsg, 0, certMsgLen, _mlSig, 0) {
+            if !MlDsa87.Verify(_certPub, BpkgProtocol.Ed448KeyBytes, _sigMsg, 0, certMsgLen, _mlSig, 0) {
                 return BpkgProtocol.RpcErrPkgBadSignature
             }
             return SipServiceProtocol.RpcOk
         }
 
         if parsed.Tier == BpkgProtocol.TierLocalDev {
-            if !hasLocalDevPub || !BpkgShaAndEd25519.ConstantTimeEquals(
+            if !hasLocalDevPub || !Shake256AndCrypto.ConstantTimeEquals(
                 _signerPub,
                 0,
-                localDevPub1984,
+                localDevPub2649,
                 0,
                 BpkgProtocol.HybridPubKeyBytes
             ) {
@@ -436,23 +439,23 @@ public shared class BpkgArchiveAndManifest {
         }
 
         if hasPinnedPub {
-            if BpkgShaAndEd25519.ConstantTimeEquals(_signerPub, 0, pinnedPub1984, 0, BpkgProtocol.HybridPubKeyBytes) {
+            if Shake256AndCrypto.ConstantTimeEquals(_signerPub, 0, pinnedPub2649, 0, BpkgProtocol.HybridPubKeyBytes) {
                 return SipServiceProtocol.RpcOk
             }
             if (parsed.SigFlags & BpkgProtocol.SigFlagHasRotationCert) == 0U {
                 return BpkgProtocol.RpcErrPkgPublisherPinMismatch
             }
-            ReadMemBytes(sigBase + BpkgProtocol.SigOffCertEdPub, _certPub, 0, BpkgProtocol.HybridPubKeyBytes)
-            if !BpkgShaAndEd25519.ConstantTimeEquals(_certPub, 0, pinnedPub1984, 0, BpkgProtocol.HybridPubKeyBytes) {
+            ReadHybridPubFromSig(sigBase, BpkgProtocol.SigOffCertEdPub, BpkgProtocol.SigOffCertMlDsaPub, _certPub)
+            if !Shake256AndCrypto.ConstantTimeEquals(_certPub, 0, pinnedPub2649, 0, BpkgProtocol.HybridPubKeyBytes) {
                 return BpkgProtocol.RpcErrPkgPublisherPinMismatch
             }
-            ReadMemBytes(sigBase + BpkgProtocol.SigOffCertEdSig, _edSig, 0, 64)
-            ReadMemBytes(sigBase + BpkgProtocol.SigOffCertMlDsaSig, _mlSig, 0, MlDsa65.SignatureBytes)
+            ReadMemBytes(sigBase + BpkgProtocol.SigOffCertEdSig, _edSig, 0, BpkgProtocol.Ed448SigBytes)
+            ReadMemBytes(sigBase + BpkgProtocol.SigOffCertMlDsaSig, _mlSig, 0, MlDsa87.SignatureBytes)
             let rotMsgLen = BuildTier2RotateMessage(parsed.Publisher, parsed.PublisherLen, _signerPub, _sigMsg)
-            if !BpkgShaAndEd25519.Ed25519Verify(_certPub, 0, _sigMsg, 0, rotMsgLen, _edSig, 0) {
+            if !Ed448.Verify(_certPub, 0, _sigMsg, 0, rotMsgLen, _edSig, 0) {
                 return BpkgProtocol.RpcErrPkgPublisherPinMismatch
             }
-            if !MlDsa65.Verify(_certPub, 32, _sigMsg, 0, rotMsgLen, _mlSig, 0) {
+            if !MlDsa87.Verify(_certPub, BpkgProtocol.Ed448KeyBytes, _sigMsg, 0, rotMsgLen, _mlSig, 0) {
                 return BpkgProtocol.RpcErrPkgPublisherPinMismatch
             }
             outRotatedPub = true
@@ -460,20 +463,20 @@ public shared class BpkgArchiveAndManifest {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Copies the 1,984-byte signer hybrid public key from a validated `.bpkg` archive into <paramref name="dst1984"/>.
+    /// Copies the 2,649-byte signer hybrid public key (`Ed448[57] || MlDsa87[2592]`) from a validated `.bpkg` v2 archive into <paramref name="dst2649"/>.
     /// @param baseAddr Mapped readable virtual base address of the `.bpkg` archive.
     /// @param sigFileOffset Byte offset of `signature.sig` inside the archive.
-    /// @param dst1984 Destination 1,984-byte buffer.
-    public func CopySignerHybridPub(baseAddr uint64, sigFileOffset uint64, dst1984[]uint8) void {
-        ReadMemBytes(
-            baseAddr + sigFileOffset + BpkgProtocol.SigOffSignerEdPub,
-            dst1984,
-            0,
-            BpkgProtocol.HybridPubKeyBytes
+    /// @param dst2649 Destination 2,649-byte buffer.
+    public func CopySignerHybridPub(baseAddr uint64, sigFileOffset uint64, dst2649[]uint8) void {
+        ReadHybridPubFromSig(
+            baseAddr + sigFileOffset,
+            BpkgProtocol.SigOffSignerEdPub,
+            BpkgProtocol.SigOffSignerMlDsaPub,
+            dst2649
         )
     }
 
-    /// Packs and signs a local developer PE32+ executable into a deterministic Tier-3 `.bpkg` v1 archive in <paramref name="outBaseAddr"/>.
+    /// Packs and signs a local developer PE32+ executable into a deterministic Tier-3 `.bpkg` v2 archive in <paramref name="outBaseAddr"/>.
     /// @param exeBaseAddr Mapped readable virtual address of the input PE32+ executable.
     /// @param exeBytes Exact byte length of the input PE32+ executable.
     /// @param hostMachine PE32+ machine code (`0x8664` for x64, `0xAA64` for ARM64).
@@ -482,9 +485,9 @@ public shared class BpkgArchiveAndManifest {
     /// @param kind Package kind (`KindService` or `KindApp`).
     /// @param serviceTag Optional 8-byte ASCII service tag when <paramref name="kind"/> == `KindService`.
     /// @param capsMask Requested static capability bitmask.
-    /// @param edSeed32 32-byte local-dev Ed25519 private seed.
-    /// @param mlSeed32 32-byte local-dev ML-DSA-65 private seed.
-    /// @param localPub1984 Precomputed 1,984-byte local-dev hybrid public key.
+    /// @param edSeed57 57-byte local-dev Ed448 private seed.
+    /// @param mlSeed32 32-byte local-dev ML-DSA-87 private seed.
+    /// @param localPub2649 Precomputed 2,649-byte local-dev hybrid public key.
     /// @param timestampSec Build UNIX timestamp recorded in `signature.sig`.
     /// @param outBaseAddr Mapped writable destination buffer for the output `.bpkg` archive (at least 4 MB).
     /// @param outMaxBytes Maximum writable bytes at <paramref name="outBaseAddr"/>.
@@ -499,9 +502,9 @@ public shared class BpkgArchiveAndManifest {
         kind uint32,
         serviceTag uint64,
         capsMask uint32,
-        edSeed32[]uint8,
+        edSeed57[]uint8,
         mlSeed32[]uint8,
-        localPub1984[]uint8,
+        localPub2649[]uint8,
         timestampSec uint64,
         outBaseAddr uint64,
         outMaxBytes uint64,
@@ -571,36 +574,38 @@ public shared class BpkgArchiveAndManifest {
             i = i + 1
         }
 
-        BpkgShaAndEd25519.Sha256Mem(outBaseAddr + exeOff, exeBytes, _shaTmp, 0)
+        Shake256AndCrypto.Shake256MappedOnce(outBaseAddr + exeOff, exeBytes, _hashTmp, 0, 32)
         WriteDirEntry(
             outBaseAddr + dirOff + (0UL * BpkgProtocol.DirEntryBytes),
             exeOff,
             exeBytes,
-            _shaTmp,
+            _hashTmp,
             entryPathLit,
             BpkgProtocol.EntryFlagExecutable
         )
 
-        BpkgShaAndEd25519.Sha256Array(_manifestBuf, 0, manLen, _shaTmp2, 0)
+        Shake256AndCrypto.Shake256Once(_manifestBuf, 0, manLen, _hashTmp2, 0, 32)
         WriteDirEntry(
             outBaseAddr + dirOff + (1UL * BpkgProtocol.DirEntryBytes),
             manOff,
             uint64(manLen),
-            _shaTmp2,
+            _hashTmp2,
             "manifest.json",
             0U
         )
 
-        BpkgShaAndEd25519.Sha256Reset()
+        Shake256AndCrypto.ShakeInit(Shake256AndCrypto.Shake256Rate)
         HashDirEntryForRoot(outBaseAddr + dirOff + (0UL * BpkgProtocol.DirEntryBytes))
         HashDirEntryForRoot(outBaseAddr + dirOff + (1UL * BpkgProtocol.DirEntryBytes))
-        BpkgShaAndEd25519.Sha256Final(_shaTmp2, 0)
+        Shake256AndCrypto.ShakeFinalize()
+        Shake256AndCrypto.ShakeSqueeze(_hashTmp2, 0, 64)
+        Shake256AndCrypto.ZeroSpongeState()
 
-        let msgLen = BuildPackageSignMessage(BpkgProtocol.TierLocalDev, timestampSec, _shaTmp2, _sigMsg)
-        if !BpkgShaAndEd25519.Ed25519SignWithSeed(edSeed32, 0, _sigMsg, 0, msgLen, _edSig, 0) {
+        let msgLen = BuildPackageSignMessage(BpkgProtocol.TierLocalDev, timestampSec, _hashTmp2, _sigMsg)
+        if !Ed448.SignWithSeed(edSeed57, 0, _sigMsg, 0, msgLen, _edSig, 0) {
             return BpkgProtocol.RpcErrPkgBadSignature
         }
-        if !MlDsa65.SignFromSeed(mlSeed32, 0, _sigMsg, 0, msgLen, _mlSig, 0) {
+        if !MlDsa87.SignFromSeed(mlSeed32, 0, _sigMsg, 0, msgLen, _mlSig, 0) {
             return BpkgProtocol.RpcErrPkgBadSignature
         }
 
@@ -610,16 +615,22 @@ public shared class BpkgArchiveAndManifest {
         SipAbi.WriteU32(sAddr + 0x0CUL, 0U)
         SipAbi.WriteU64(sAddr + 0x10UL, timestampSec)
         SipAbi.WriteU64(sAddr + 0x18UL, 0UL)
-        WriteMemBytes(sAddr + BpkgProtocol.SigOffSignerEdPub, localPub1984, 0, BpkgProtocol.HybridPubKeyBytes)
-        WriteMemBytes(sAddr + BpkgProtocol.SigOffPkgEdSig, _edSig, 0, 64)
-        WriteMemBytes(sAddr + BpkgProtocol.SigOffPkgMlDsaSig, _mlSig, 0, MlDsa65.SignatureBytes)
+        WriteMemBytes(sAddr + BpkgProtocol.SigOffSignerEdPub, localPub2649, 0, BpkgProtocol.Ed448KeyBytes)
+        WriteMemBytes(
+            sAddr + BpkgProtocol.SigOffSignerMlDsaPub,
+            localPub2649,
+            BpkgProtocol.Ed448KeyBytes,
+            MlDsa87.PublicKeyBytes
+        )
+        WriteMemBytes(sAddr + BpkgProtocol.SigOffPkgEdSig, _edSig, 0, BpkgProtocol.Ed448SigBytes)
+        WriteMemBytes(sAddr + BpkgProtocol.SigOffPkgMlDsaSig, _mlSig, 0, MlDsa87.SignatureBytes)
 
-        BpkgShaAndEd25519.Sha256Mem(sAddr, BpkgProtocol.SignatureFileBytes, _shaTmp, 0)
+        Shake256AndCrypto.Shake256MappedOnce(sAddr, BpkgProtocol.SignatureFileBytes, _hashTmp, 0, 32)
         WriteDirEntry(
             outBaseAddr + dirOff + (2UL * BpkgProtocol.DirEntryBytes),
             sigOff,
             BpkgProtocol.SignatureFileBytes,
-            _shaTmp,
+            _hashTmp,
             "signature.sig",
             BpkgProtocol.EntryFlagSignature
         )
@@ -629,7 +640,7 @@ public shared class BpkgArchiveAndManifest {
         SipAbi.WriteU32(outBaseAddr + 0x0CUL, 3U)
         SipAbi.WriteU64(outBaseAddr + 0x10UL, total)
         SipAbi.WriteU64(outBaseAddr + 0x18UL, dirOff)
-        WriteMemBytes(outBaseAddr + 0x20UL, _shaTmp2, 0, 32)
+        WriteMemBytes(outBaseAddr + 0x20UL, _hashTmp2, 0, 64)
         outTotalBytes = total
         return SipServiceProtocol.RpcOk
     }
@@ -1036,14 +1047,14 @@ public shared class BpkgArchiveAndManifest {
         return true
     }
 
-    /// Builds the canonical 63-byte package signing payload `"Basalt-BPKG-Sig-v1\0" || Tier[4] || Timestamp[8] || PayloadRootHash[32]`.
+    /// Builds the canonical 95-byte v2 package signing payload `"Basalt-BPKG-Sig-v2\0" || Tier[4] || Timestamp[8] || PayloadRootHash[64]`.
     /// @param tier Signing tier code.
     /// @param timestampSec Snapshot or build UNIX timestamp.
-    /// @param rootHash32 32-byte `PayloadRootSha256`.
+    /// @param rootHash64 64-byte `PayloadRootShake256`.
     /// @param dst Destination message buffer.
-    /// @returns Exact byte length (63).
-    private func BuildPackageSignMessage(tier uint32, timestampSec uint64, rootHash32[]uint8, dst[]uint8) int32 {
-        let dom = "Basalt-BPKG-Sig-v1"
+    /// @returns Exact byte length (95).
+    private func BuildPackageSignMessage(tier uint32, timestampSec uint64, rootHash64[]uint8, dst[]uint8) int32 {
+        let dom = "Basalt-BPKG-Sig-v2"
         var pos int32 = 0
         while pos < dom.Length {
             dst[pos] = uint8(dom[pos])
@@ -1059,20 +1070,20 @@ public shared class BpkgArchiveAndManifest {
         BpkgProtocol.WriteU64Le(dst, pos, timestampSec)
         pos = pos + 8
         var i int32 = 0
-        while i < 32 {
-            dst[pos + i] = rootHash32[i]
+        while i < 64 {
+            dst[pos + i] = rootHash64[i]
             i = i + 1
         }
-        return pos + 32
+        return pos + 64
     }
 
-    /// Builds the canonical 2,016-byte Tier-1 Offline Root delegation message over the release key and expiry timestamp.
+    /// Builds the canonical 2,681-byte Tier-1 Offline Root delegation message over the release key and expiry timestamp.
     /// @param certExpiresSec Release certificate expiry UNIX timestamp.
-    /// @param releasePub1984 1,984-byte release hybrid public key.
+    /// @param releasePub2649 2,649-byte release hybrid public key.
     /// @param dst Destination message buffer.
-    /// @returns Exact byte length (2,016).
-    private func BuildTier1CertMessage(certExpiresSec uint64, releasePub1984[]uint8, dst[]uint8) int32 {
-        let dom = "Basalt-Tier1-RelCert-v1"
+    /// @returns Exact byte length (2,681).
+    private func BuildTier1CertMessage(certExpiresSec uint64, releasePub2649[]uint8, dst[]uint8) int32 {
+        let dom = "Basalt-Tier1-RelCert-v2"
         var pos int32 = 0
         while pos < dom.Length {
             dst[pos] = uint8(dom[pos])
@@ -1084,20 +1095,20 @@ public shared class BpkgArchiveAndManifest {
         pos = pos + 8
         var i int32 = 0
         while i < BpkgProtocol.HybridPubKeyBytes {
-            dst[pos + i] = releasePub1984[i]
+            dst[pos + i] = releasePub2649[i]
             i = i + 1
         }
         return pos + BpkgProtocol.HybridPubKeyBytes
     }
 
-    /// Builds the canonical 2,040-byte Tier-2 publisher key rotation message signed by the previous pinned key.
+    /// Builds the canonical 2,705-byte Tier-2 publisher key rotation message signed by the previous pinned key.
     /// @param publisher Publisher ASCII byte buffer.
     /// @param pubLen Byte length of <paramref name="publisher"/>.
-    /// @param newPub1984 1,984-byte replacement hybrid public key.
+    /// @param newPub2649 2,649-byte replacement hybrid public key.
     /// @param dst Destination message buffer.
-    /// @returns Exact byte length (2,040).
-    private func BuildTier2RotateMessage(publisher[]uint8, pubLen int32, newPub1984[]uint8, dst[]uint8) int32 {
-        let dom = "Basalt-Tier2-Rotate-v1"
+    /// @returns Exact byte length (2,705).
+    private func BuildTier2RotateMessage(publisher[]uint8, pubLen int32, newPub2649[]uint8, dst[]uint8) int32 {
+        let dom = "Basalt-Tier2-Rotate-v2"
         var pos int32 = 0
         while pos < dom.Length {
             dst[pos] = uint8(dom[pos])
@@ -1118,7 +1129,7 @@ public shared class BpkgArchiveAndManifest {
         pos = pos + 32
         i = 0
         while i < BpkgProtocol.HybridPubKeyBytes {
-            dst[pos + i] = newPub1984[i]
+            dst[pos + i] = newPub2649[i]
             i = i + 1
         }
         return pos + BpkgProtocol.HybridPubKeyBytes
@@ -1128,20 +1139,20 @@ public shared class BpkgArchiveAndManifest {
     /// @param entAddr Destination virtual address of the 128-byte directory entry.
     /// @param dataOff Byte offset of file data inside the archive.
     /// @param dataLen Byte length of file data.
-    /// @param sha32 32-byte SHA-256 digest of file data.
+    /// @param hash32 32-byte SHAKE256 digest of file data.
     /// @param pathLit Normalized ASCII path literal.
     /// @param flags Directory entry flags.
     private func WriteDirEntry(
         entAddr uint64,
         dataOff uint64,
         dataLen uint64,
-        sha32[]uint8,
+        hash32[]uint8,
         pathLit string,
         flags uint16
     ) void {
         SipAbi.WriteU64(entAddr + 0x00UL, dataOff)
         SipAbi.WriteU64(entAddr + 0x08UL, dataLen)
-        WriteMemBytes(entAddr + 0x10UL, sha32, 0, 32)
+        WriteMemBytes(entAddr + 0x10UL, hash32, 0, 32)
         SipAbi.WriteU16(entAddr + 0x30UL, uint16(pathLit.Length))
         SipAbi.WriteU16(entAddr + 0x32UL, flags)
         var i int32 = 0
@@ -1151,7 +1162,7 @@ public shared class BpkgArchiveAndManifest {
         }
     }
 
-    /// Absorbs one mapped `.bpkg` directory entry into the active streaming SHA-256 payload-root digest.
+    /// Absorbs one mapped `.bpkg` directory entry into the active streaming SHAKE256 payload-root digest.
     /// @param entAddr Mapped address of the 128-byte directory entry.
     private func HashDirEntryForRoot(entAddr uint64) void {
         var i int32 = 0
@@ -1165,7 +1176,17 @@ public shared class BpkgArchiveAndManifest {
             _rootRec[72 + i] = SipAbi.ReadU8(entAddr + 0x10UL + uint64(i))
             i = i + 1
         }
-        BpkgShaAndEd25519.Sha256UpdateArray(_rootRec, 0, 104)
+        Shake256AndCrypto.ShakeAbsorb(_rootRec, 0, 104)
+    }
+
+    /// Reads an 8-byte-aligned Ed448 + ML-DSA-87 hybrid public key pair from mapped `signature.sig` into a contiguous 2,649-byte buffer.
+    /// @param sigBase Mapped virtual base address of `signature.sig`.
+    /// @param edOff Byte offset of the 57-byte Ed448 public key inside `signature.sig`.
+    /// @param mlOff Byte offset of the 2,592-byte ML-DSA-87 public key inside `signature.sig`.
+    /// @param dst2649 Destination 2,649-byte hybrid public key buffer.
+    public func ReadHybridPubFromSig(sigBase uint64, edOff uint64, mlOff uint64, dst2649[]uint8) void {
+        ReadMemBytes(sigBase + edOff, dst2649, 0, BpkgProtocol.Ed448KeyBytes)
+        ReadMemBytes(sigBase + mlOff, dst2649, BpkgProtocol.Ed448KeyBytes, MlDsa87.PublicKeyBytes)
     }
 
     /// Advances <paramref name="pos"/> past JSON whitespace bytes.

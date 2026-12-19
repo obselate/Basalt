@@ -22,8 +22,8 @@ public shared class PkgCommandHandler {
     /// Reusable parsed manifest container for `pkg verify`.
     private var _verifyParsed BpkgParsedManifest = BpkgParsedManifest()
 
-    /// Reusable empty 1,984-byte key buffer for standalone archive signature inspection.
-    private var _emptyPub[]uint8 = [1984]uint8{}
+    /// Reusable empty 2,649-byte key buffer for standalone archive signature inspection.
+    private var _emptyPub[]uint8 = [2649]uint8{}
 
     /// Executes the `pkg` noun (`list`, `info`, `install`, `upgrade`, `remove`, `verify`, `pack`, `keys`, `run`).
     /// @param exec Owning CommandExecutor providing SUP.DIR, FS.ROOT, and path resolution helpers.
@@ -640,7 +640,7 @@ public shared class PkgCommandHandler {
         result.SetText("Package stopped and removed cleanly")
     }
 
-    /// Executes `pkg verify <path>` checking `.bpkg` archive SHA-256 digests, manifest schema, and hybrid Ed25519 + ML-DSA-65 signatures without installing.
+    /// Executes `pkg verify <path>` checking `.bpkg` v2 archive SHAKE256 digests, manifest schema, and hybrid Ed448 + ML-DSA-87 (`BSLTSIG2`) signatures without installing.
     /// @param exec Owning CommandExecutor.
     /// @param line Input command line buffer.
     /// @param st Parsed command stage.
@@ -717,7 +717,7 @@ public shared class PkgCommandHandler {
         result.Reset(ConsoleTable.KindKeyValue)
         let _ = result.AddColumn("field", false)
         let _ = result.AddColumn("value", false)
-        AddKvLiteral(result, "verified", "ed25519+ml-dsa-65")
+        AddKvLiteral(result, "verified", "ed448+ml-dsa-87")
         AddKvSlice(result, "id", _verifyParsed.Id, 0, _verifyParsed.IdLen)
         AddKvSlice(result, "version", _verifyParsed.Version, 0, _verifyParsed.VersionLen)
         AddKvLiteral(result, "tier", TierLabel(_verifyParsed.Tier))

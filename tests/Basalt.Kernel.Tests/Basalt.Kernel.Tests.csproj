@@ -44,7 +44,7 @@
     <Compile Include="..\..\src\Basalt.Kernel\Io\IommuIrqStore.cs" Link="Kernel\IommuIrqStore.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Io\IommuDomainStore.cs" Link="Kernel\IommuDomainStore.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Audit\KernelAudit.cs" Link="Kernel\KernelAudit.cs" />
-    <Compile Include="..\..\tools\Basalt.ImageBuilder\MlDsa65Signer.cs" Link="Tools\MlDsa65Signer.cs" />
+    <Compile Include="..\..\tools\Basalt.ImageBuilder\MlDsa87Signer.cs" Link="Tools\MlDsa87Signer.cs" />
     <Compile Include="..\..\tools\Basalt.ImageBuilder\BpkgBundleBuilder.cs" Link="Tools\BpkgBundleBuilder.cs" />
     <Compile Include="..\..\tools\Basalt.ImageBuilder\AuthenticodePeSigner.cs" Link="Tools\AuthenticodePeSigner.cs" />
   </ItemGroup>

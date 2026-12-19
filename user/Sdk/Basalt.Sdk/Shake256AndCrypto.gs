@@ -252,6 +252,19 @@ public shared class Shake256AndCrypto {
         }
     }
 
+    /// Squeezes one byte from the finalized SHAKE sponge, permuting automatically across block boundaries.
+    /// @returns Next output byte from the SHAKE XOF stream.
+    public func ShakeSqueezeByte() uint8 {
+        if _pos == _rate {
+            KeccakF1600()
+            ExtractSpongeBlock()
+            _pos = 0
+        }
+        let b = _buf[_pos]
+        _pos = _pos + 1
+        return b
+    }
+
     /// Computes one-shot FIPS 202 SHAKE256 over <paramref name="data"/> and wipes the sponge state before returning.
     /// @param data Input byte array.
     /// @param off Starting offset in <paramref name="data"/>.
