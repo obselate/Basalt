@@ -101,6 +101,12 @@ public shared class SipServiceProtocol {
     /// RPC status code indicating an X.509 certificate notBefore/notAfter validity window check failed against UTC wall-clock time.
     public const RpcErrTlsCertExpired int32 = -19
 
+    /// RPC status code indicating an HTTPS redirect attempted an insecure downgrade to plaintext HTTP.
+    public const RpcErrTlsDowngrade int32 = -26
+
+    /// RPC status code indicating an HTTP redirect chain exceeded the bounded hop limit.
+    public const RpcErrTooManyRedirects int32 = -27
+
     /// Directory opcode requesting brokered peer-to-peer connection to a registered service tag.
     public const DirOpConnect uint32 = 1U
 

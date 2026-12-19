@@ -2,32 +2,93 @@ package Basalt.Sip.Network
 
 import Basalt.Sip.Common
 
-/// HTTP/1.1 over TLS 1.3 client supporting Content-Length and chunked transfer-encoding responses streamed directly into caller VMO memory.
+/// HTTP/1.1 over TLS 1.3 client supporting dual-stack IPv4/IPv6, bounded HTTPS redirect following with downgrade protection, Content-Length and incremental chunked transfer-encoding, and unlimited streaming downloads.
 public shared class HttpsClient {
-    /// Virtual base address inside Tls13Client's working window reserved for HTTP request and header assembly.
+    /// Virtual base address inside Tls13Client's working window reserved for post-handshake HTTP request, header, and prefetch staging (8 KB).
     private const HttpScratchVaddr uint64 = 0x000000800106E000UL
 
     /// Maximum HTTP response header bytes parsed before rejecting a malformed response.
     private const MaxHeaderBytes uint32 = 4096U
 
-    /// Executes an authenticated HTTPS GET request over TLS 1.3 and writes the decoded response body directly into <paramref name="outVaddr"/>.
-    /// @param dstIp Resolved server IPv4 address (or 0 to resolve <paramref name="hostAddr"/> via DNS).
+    /// Offset inside <see cref="HttpScratchVaddr"/> for prefetched response body bytes (4 KB).
+    private const OffPrefetch uint64 = 4096UL
+
+    /// Byte capacity of the prefetched response body staging buffer.
+    private const PrefetchCap uint32 = 4096U
+
+    /// Maximum number of HTTP 301/302/307/308 redirects followed per request before returning RpcErrTooManyRedirects.
+    private const MaxRedirects uint32 = 5U
+
+    /// Sentinel indicating unknown HTTP Content-Length (chunked or close-delimited response).
+    public const UnknownContentLength uint64 = 0xFFFFFFFFFFFFFFFFUL
+
+    /// True while a streaming HTTPS response session is open.
+    private var _streamActive bool = false
+
+    /// Owning client session slot index (-1 for internal callers).
+    private var _streamOwner int32 = -1
+
+    /// Monotonic active HTTPS stream identifier.
+    private var _streamId uint64 = 0UL
+
+    /// Monotonic stream identifier generator.
+    private var _nextStreamId uint64 = 1UL
+
+    /// True when the active stream uses HTTP/1.1 Transfer-Encoding: chunked.
+    private var _streamChunked bool = false
+
+    /// Expected Content-Length for non-chunked streams, or <see cref="UnknownContentLength"/>.
+    private var _streamContentLen uint64 = UnknownContentLength
+
+    /// Total decoded body bytes already delivered to the caller for the active stream.
+    private var _streamDelivered uint64 = 0UL
+
+    /// True once the active stream reached logical end-of-body.
+    private var _streamEof bool = false
+
+    /// Current unread byte offset inside the prefetch buffer at <see cref="OffPrefetch"/>.
+    private var _prefetchOff uint32 = 0U
+
+    /// Current unread byte count inside the prefetch buffer at <see cref="OffPrefetch"/>.
+    private var _prefetchLen uint32 = 0U
+
+    /// Remaining data bytes in the current HTTP chunked block.
+    private var _chunkRem uint32 = 0U
+
+    /// True when a chunk's trailing CRLF must be consumed before reading the next chunk header.
+    private var _chunkNeedCrlf bool = false
+
+    /// Active host staging array (preserved across redirect handshakes).
+    private var _curHost[]uint8 = [256]uint8{}
+
+    /// Active path staging array (preserved across redirect handshakes).
+    private var _curPath[]uint8 = [512]uint8{}
+
+    /// Parsed Location header value staging array.
+    private var _locBuf[]uint8 = [640]uint8{}
+
+    /// Executes a one-shot authenticated HTTPS GET request over TLS 1.3 (IPv4 or IPv6) with bounded redirect following and writes the decoded response body directly into <paramref name="outVaddr"/>.
+    /// @param dstIp Resolved server IPv4 address (or 0 to resolve via DNS).
+    /// @param dstHi Resolved server IPv6 upper 64 bits when `NetFlagUseIpv6` is set (or 0 to resolve AAAA).
+    /// @param dstLo Resolved server IPv6 lower 64 bits when `NetFlagUseIpv6` is set.
     /// @param dstPort Destination HTTPS TCP port (defaults to 443 when 0).
     /// @param hostAddr Mapped readable virtual address of UTF-8 hostname / SNI.
     /// @param hostLen Exact byte length of hostname (1..253).
-    /// @param pathAddr Mapped readable virtual address of UTF-8 HTTP request path (e.g. "/v1/index.json").
+    /// @param pathAddr Mapped readable virtual address of UTF-8 HTTP request path.
     /// @param pathLen Exact byte length of HTTP request path (1..512).
-    /// @param rootCaPub 32-byte trusted Ed25519 Root CA public key.
-    /// @param flags Request flags (NetFlagForceAes128Gcm, NetFlagForceChaCha20).
+    /// @param rootCaPub 32-byte fallback or pinned Ed25519 Root CA public key.
+    /// @param flags Request flags (`NetFlagForce*`, `NetFlagPinnedRootKey`, `NetFlagUseIpv6`, `NetFlagNoRedirects`).
     /// @param outVaddr Mapped writable caller output VMO base address.
     /// @param maxOutBytes Maximum response body bytes writable into <paramref name="outVaddr"/>.
-    /// @param outHttpStatus Receives the parsed HTTP status code (e.g. 200).
+    /// @param outHttpStatus Receives the final parsed HTTP status code.
     /// @param outBodyLen Receives the exact number of decoded response body bytes written.
     /// @param outBodyFnv Receives the 64-bit FNV-1a digest of the response body.
-    /// @param outCipher Receives the negotiated TLS 1.3 cipher suite (0x1303 or 0x1301).
+    /// @param outCipher Receives the negotiated TLS 1.3 cipher suite.
     /// @returns RpcOk on verified HTTPS transfer, or an explicit negative RPC error code.
     public func Get(
         dstIp uint32,
+        dstHi uint64,
+        dstLo uint64,
         dstPort uint16,
         hostAddr uint64,
         hostLen uint32,
@@ -46,122 +107,631 @@ public shared class HttpsClient {
         outBodyLen = 0U
         outBodyFnv = 0UL
         outCipher = 0U
+
+        var contentLen uint64 = 0UL
+        var streamId uint64 = 0UL
+        let openSt = OpenStream(
+            -1,
+            dstIp,
+            dstHi,
+            dstLo,
+            dstPort,
+            hostAddr,
+            hostLen,
+            pathAddr,
+            pathLen,
+            rootCaPub,
+            flags,
+            out outHttpStatus,
+            out contentLen,
+            out outCipher,
+            out streamId
+        )
+        if openSt != SipServiceProtocol.RpcOk {
+            return openSt
+        }
+
+        var written uint32 = 0U
+        var eof = false
+        while !eof && written < maxOutBytes {
+            var got uint32 = 0U
+            let rSt = ReadStreamChunk(streamId, -1, outVaddr + uint64(written), maxOutBytes - written, out got, out eof)
+            if rSt != SipServiceProtocol.RpcOk {
+                CloseStream(streamId, -1)
+                return rSt
+            }
+            written = written + got
+            if got == 0U && eof {
+                break
+            }
+        }
+        CloseStream(streamId, -1)
+        outBodyLen = written
+        outBodyFnv = SipServiceProtocol.ComputeFnv1a64(outVaddr, uint64(written))
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Opens a streaming authenticated HTTPS GET request over TLS 1.3, following up to 5 HTTPS redirects while strictly rejecting `http://` downgrades and redirect loops.
+    /// @param ownerClient Owning client session slot index (-1 for internal callers).
+    /// @param dstIp Optional pre-resolved IPv4 address (0 triggers DNS A lookup).
+    /// @param dstHi Optional pre-resolved IPv6 upper 64 bits when `NetFlagUseIpv6` is set (0 triggers DNS AAAA lookup).
+    /// @param dstLo Optional pre-resolved IPv6 lower 64 bits.
+    /// @param dstPort Destination HTTPS TCP port (0 defaults to 443).
+    /// @param hostAddr Mapped readable virtual address of UTF-8 hostname / SNI.
+    /// @param hostLen Exact byte length of hostname (1..253).
+    /// @param pathAddr Mapped readable virtual address of UTF-8 HTTP request path.
+    /// @param pathLen Exact byte length of HTTP request path (1..512).
+    /// @param rootCaPub 32-byte fallback or pinned Ed25519 Root CA public key.
+    /// @param flags Request flags bitmask.
+    /// @param outHttpStatus Receives the final HTTP status code.
+    /// @param outContentLen Receives the parsed Content-Length or <see cref="UnknownContentLength"/>.
+    /// @param outCipher Receives the negotiated TLS 1.3 cipher suite.
+    /// @param outStreamId Receives the non-zero stream handle identifier.
+    /// @returns RpcOk when headers are parsed and the stream is ready for <see cref="ReadStreamChunk"/>, or an explicit negative RPC error code.
+    public func OpenStream(
+        ownerClient int32,
+        dstIp uint32,
+        dstHi uint64,
+        dstLo uint64,
+        dstPort uint16,
+        hostAddr uint64,
+        hostLen uint32,
+        pathAddr uint64,
+        pathLen uint32,
+        rootCaPub[]uint8,
+        flags uint32,
+        out outHttpStatus uint32,
+        out outContentLen uint64,
+        out outCipher uint16,
+        out outStreamId uint64
+    ) int32 {
+        outHttpStatus = 0U
+        outContentLen = UnknownContentLength
+        outCipher = 0U
+        outStreamId = 0UL
+        if _streamActive {
+            return SipServiceProtocol.RpcErrNoSpace
+        }
         if hostLen == 0U || hostLen > 253U || pathLen == 0U || pathLen > InputNetworkProtocol.UrlPathMaxBytes {
             return SipServiceProtocol.RpcErrInvalid
         }
-
-        var targetIp = dstIp
-        if targetIp == 0U {
-            var res0 uint64 = 0UL
-            var res1 uint64 = 0UL
-            var fromCache uint64 = 0UL
-            let dSt = DnsResolver.Resolve(hostAddr, hostLen, false, out res0, out res1, out fromCache)
-            if dSt != SipServiceProtocol.RpcOk {
-                return dSt
-            }
-            targetIp = uint32(res0 & 0xFFFFFFFFUL)
+        if !Tls13Client.EnsureInitialized() {
+            return SipServiceProtocol.RpcErrNoSpace
         }
-        let port = if dstPort == 0U {
+
+        CopyFromMem(hostAddr, _curHost, hostLen)
+        var curHostLen = hostLen
+        CopyFromMem(pathAddr, _curPath, pathLen)
+        var curPathLen = pathLen
+        var curIp4 = dstIp
+        var curIp6Hi = dstHi
+        var curIp6Lo = dstLo
+        var curPort = if dstPort == 0U {
             443U
         } else {
             dstPort
         }
+        let useIpv6 = (flags & InputNetworkProtocol.NetFlagUseIpv6) != 0U
+        let allowRedirects = (flags & InputNetworkProtocol.NetFlagNoRedirects) == 0U
 
-        let hsSt = Tls13Client.ConnectHandshake(targetIp, port, hostAddr, hostLen, rootCaPub, flags)
-        if hsSt != SipServiceProtocol.RpcOk {
-            return hsSt
-        }
-        outCipher = Tls13Client.NegotiatedCipher
-
-        let reqBuf = HttpScratchVaddr
-        var reqPos uint32 = 0U
-        AppendAscii(reqBuf, ref reqPos, "GET ")
-        SipAbi.MemCopy(reqBuf + uint64(reqPos), pathAddr, uint64(pathLen))
-        reqPos = reqPos + pathLen
-        AppendAscii(reqBuf, ref reqPos, " HTTP/1.1\r\nHost: ")
-        SipAbi.MemCopy(reqBuf + uint64(reqPos), hostAddr, uint64(hostLen))
-        reqPos = reqPos + hostLen
-        AppendAscii(reqBuf, ref reqPos, "\r\nUser-Agent: BasaltOS/1.0\r\nConnection: close\r\n\r\n")
-
-        if !Tls13Client.SendApplicationData(reqBuf, reqPos) {
-            Tls13Client.Close()
-            return SipServiceProtocol.RpcErrIo
-        }
-
-        let hdrBuf = HttpScratchVaddr
-        var hdrLen uint32 = 0U
-        var headerDone = false
-        var bodyWritten uint32 = 0U
-        var expectedBodyLen uint32 = 0xFFFFFFFFU
-        var isChunked = false
-
+        var hop uint32 = 0U
         while true {
-            var got uint32 = 0U
-            let dst = if !headerDone {
-                hdrBuf + uint64(hdrLen)
-            } else {
-                outVaddr + uint64(bodyWritten)
-            }
-            let cap = if !headerDone {
-                MaxHeaderBytes - hdrLen
-            } else if maxOutBytes > bodyWritten {
-                maxOutBytes - bodyWritten
-            } else {
-                0U
-            }
-            if cap == 0U {
-                break
-            }
-            let rxSt = Tls13Client.RecvApplicationData(dst, cap, out got)
-            if rxSt != SipServiceProtocol.RpcOk {
-                Tls13Client.Close()
-                return rxSt
-            }
-            if got == 0U {
-                break
-            }
-            if !headerDone {
-                hdrLen = hdrLen + got
-                let sepPos = FindCrlfCrlf(hdrBuf, hdrLen)
-                if sepPos >= 0 {
-                    let bodyStart = uint32(sepPos) + 4U
-                    outHttpStatus = ParseHttpStatus(hdrBuf, uint32(sepPos))
-                    ParseHeaders(hdrBuf, uint32(sepPos), out expectedBodyLen, out isChunked)
-                    let rem = hdrLen - bodyStart
-                    if rem > 0U {
-                        let take = if rem <= maxOutBytes {
-                            rem
-                        } else {
-                            maxOutBytes
-                        }
-                        SipAbi.MemCopy(outVaddr, hdrBuf + uint64(bodyStart), uint64(take))
-                        bodyWritten = take
-                    }
-                    headerDone = true
-                    if !isChunked && expectedBodyLen != 0xFFFFFFFFU && bodyWritten >= expectedBodyLen {
-                        bodyWritten = expectedBodyLen
-                        break
+            var hsSt int32 = SipServiceProtocol.RpcOk
+            let tmpHostAddr = HttpScratchVaddr
+            CopyToMem(_curHost, curHostLen, tmpHostAddr)
+            if useIpv6 {
+                var tHi = curIp6Hi
+                var tLo = curIp6Lo
+                if tHi == 0UL && tLo == 0UL {
+                    var fromCache uint64 = 0UL
+                    let dSt = DnsResolver.Resolve(tmpHostAddr, curHostLen, true, out tHi, out tLo, out fromCache)
+                    if dSt != SipServiceProtocol.RpcOk {
+                        return dSt
                     }
                 }
+                CopyToMem(_curHost, curHostLen, tmpHostAddr)
+                hsSt = Tls13Client.ConnectHandshakeIpv6(tHi, tLo, curPort, tmpHostAddr, curHostLen, rootCaPub, flags)
             } else {
-                bodyWritten = bodyWritten + got
-                if !isChunked && expectedBodyLen != 0xFFFFFFFFU && bodyWritten >= expectedBodyLen {
-                    bodyWritten = expectedBodyLen
+                var tIp = curIp4
+                if tIp == 0U {
+                    var res0 uint64 = 0UL
+                    var res1 uint64 = 0UL
+                    var fromCache uint64 = 0UL
+                    let dSt = DnsResolver.Resolve(tmpHostAddr, curHostLen, false, out res0, out res1, out fromCache)
+                    if dSt != SipServiceProtocol.RpcOk {
+                        return dSt
+                    }
+                    tIp = uint32(res0 & 0xFFFFFFFFUL)
+                }
+                CopyToMem(_curHost, curHostLen, tmpHostAddr)
+                hsSt = Tls13Client.ConnectHandshake(tIp, curPort, tmpHostAddr, curHostLen, rootCaPub, flags)
+            }
+            if hsSt != SipServiceProtocol.RpcOk {
+                return hsSt
+            }
+            let cipher = Tls13Client.NegotiatedCipher
+
+            let reqBuf = HttpScratchVaddr
+            var reqPos uint32 = 0U
+            AppendAscii(reqBuf, ref reqPos, "GET ")
+            CopyToMem(_curPath, curPathLen, reqBuf + uint64(reqPos))
+            reqPos = reqPos + curPathLen
+            AppendAscii(reqBuf, ref reqPos, " HTTP/1.1\r\nHost: ")
+            CopyToMem(_curHost, curHostLen, reqBuf + uint64(reqPos))
+            reqPos = reqPos + curHostLen
+            AppendAscii(reqBuf, ref reqPos, "\r\nUser-Agent: BasaltOS/1.0\r\nConnection: close\r\n\r\n")
+
+            if !Tls13Client.SendApplicationData(reqBuf, reqPos) {
+                Tls13Client.Close()
+                return SipServiceProtocol.RpcErrIo
+            }
+
+            let hdrBuf = HttpScratchVaddr
+            var hdrLen uint32 = 0U
+            var sepPos int32 = -1
+            while sepPos < 0 {
+                if hdrLen >= MaxHeaderBytes {
+                    Tls13Client.Close()
+                    return SipServiceProtocol.RpcErrIo
+                }
+                var got uint32 = 0U
+                let rxSt = Tls13Client.RecvApplicationData(hdrBuf + uint64(hdrLen), MaxHeaderBytes - hdrLen, out got)
+                if rxSt != SipServiceProtocol.RpcOk {
+                    Tls13Client.Close()
+                    return rxSt
+                }
+                if got == 0U {
                     break
                 }
+                hdrLen = hdrLen + got
+                sepPos = FindCrlfCrlf(hdrBuf, hdrLen)
+            }
+            if sepPos < 0 {
+                Tls13Client.Close()
+                return SipServiceProtocol.RpcErrIo
+            }
+
+            let httpStatus = ParseHttpStatus(hdrBuf, uint32(sepPos))
+            if httpStatus == 0U {
+                Tls13Client.Close()
+                return SipServiceProtocol.RpcErrIo
+            }
+            var contentLen uint64 = UnknownContentLength
+            var isChunked = false
+            var locLen uint32 = 0U
+            ParseHeaders(hdrBuf, uint32(sepPos), out contentLen, out isChunked, _locBuf, out locLen)
+
+            let isRedirect = httpStatus == 301U || httpStatus == 302U || httpStatus == 307U || httpStatus == 308U
+            if isRedirect && allowRedirects && locLen > 0U {
+                Tls13Client.Close()
+                if hop >= MaxRedirects {
+                    return SipServiceProtocol.RpcErrTooManyRedirects
+                }
+                var hostChanged = false
+                let redirSt = ApplyRedirectLocation(
+                    _locBuf,
+                    locLen,
+                    ref curHostLen,
+                    ref curPathLen,
+                    ref curPort,
+                    out hostChanged
+                )
+                if redirSt != SipServiceProtocol.RpcOk {
+                    return redirSt
+                }
+                if hostChanged {
+                    curIp4 = 0U
+                    curIp6Hi = 0UL
+                    curIp6Lo = 0UL
+                }
+                hop = hop + 1U
+                continue
+            }
+
+            let bodyStart = uint32(sepPos) + 4U
+            let rem = hdrLen - bodyStart
+            _prefetchOff = 0U
+            _prefetchLen = 0U
+            if rem > 0U {
+                let take = if rem <= PrefetchCap {
+                    rem
+                } else {
+                    PrefetchCap
+                }
+                SipAbi.MemCopy(HttpScratchVaddr + OffPrefetch, hdrBuf + uint64(bodyStart), uint64(take))
+                _prefetchLen = take
+            }
+
+            _streamActive = true
+            _streamOwner = ownerClient
+            _streamId = _nextStreamId
+            _nextStreamId = _nextStreamId + 1UL
+            _streamChunked = isChunked
+            _streamContentLen = contentLen
+            _streamDelivered = 0UL
+            _streamEof = !isChunked && contentLen == 0UL
+            _chunkRem = 0U
+            _chunkNeedCrlf = false
+
+            outHttpStatus = httpStatus
+            outContentLen = contentLen
+            outCipher = cipher
+            outStreamId = _streamId
+            return SipServiceProtocol.RpcOk
+        }
+        return SipServiceProtocol.RpcErrIo
+    }
+
+    /// Reads the next decoded response body chunk (up to <paramref name="maxBytes"/>) from an open HTTPS stream into <paramref name="dstAddr"/>.
+    /// @param streamId Stream identifier returned by <see cref="OpenStream"/>.
+    /// @param ownerClient Caller client session index (-1 for internal callers).
+    /// @param dstAddr Mapped writable destination buffer virtual address.
+    /// @param maxBytes Maximum number of decoded bytes to copy.
+    /// @param outRead Receives the exact number of decoded bytes written (0 on EOF).
+    /// @param outEof Receives true when the end of the HTTP response body has been reached.
+    /// @returns RpcOk on data or EOF, or an explicit negative RPC error code.
+    public func ReadStreamChunk(
+        streamId uint64,
+        ownerClient int32,
+        dstAddr uint64,
+        maxBytes uint32,
+        out outRead uint32,
+        out outEof bool
+    ) int32 {
+        outRead = 0U
+        outEof = false
+        if !_streamActive || _streamId != streamId || _streamOwner != ownerClient {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        if _streamEof {
+            outEof = true
+            return SipServiceProtocol.RpcOk
+        }
+        if maxBytes == 0U {
+            return SipServiceProtocol.RpcOk
+        }
+
+        if _streamChunked {
+            return ReadChunkedDecoded(dstAddr, maxBytes, out outRead, out outEof)
+        }
+
+        var limit = maxBytes
+        if _streamContentLen != UnknownContentLength {
+            let rem64 = _streamContentLen - _streamDelivered
+            if rem64 == 0UL {
+                _streamEof = true
+                outEof = true
+                return SipServiceProtocol.RpcOk
+            }
+            if rem64 < uint64(limit) {
+                limit = uint32(rem64)
             }
         }
 
+        var written uint32 = 0U
+        if _prefetchLen > 0U {
+            let take = if _prefetchLen <= limit {
+                _prefetchLen
+            } else {
+                limit
+            }
+            SipAbi.MemCopy(dstAddr, HttpScratchVaddr + OffPrefetch + uint64(_prefetchOff), uint64(take))
+            _prefetchOff = _prefetchOff + take
+            _prefetchLen = _prefetchLen - take
+            written = written + take
+            _streamDelivered = _streamDelivered + uint64(take)
+        }
+
+        while written < limit {
+            var got uint32 = 0U
+            let rSt = Tls13Client.RecvApplicationData(dstAddr + uint64(written), limit - written, out got)
+            if rSt != SipServiceProtocol.RpcOk {
+                return rSt
+            }
+            if got == 0U {
+                _streamEof = true
+                break
+            }
+            written = written + got
+            _streamDelivered = _streamDelivered + uint64(got)
+            if _streamContentLen != UnknownContentLength && _streamDelivered >= _streamContentLen {
+                _streamEof = true
+                break
+            }
+            if written >= limit {
+                break
+            }
+        }
+
+        if _streamContentLen != UnknownContentLength && _streamDelivered >= _streamContentLen {
+            _streamEof = true
+        }
+        outRead = written
+        outEof = _streamEof
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Closes an active streaming HTTPS session and tears down its underlying TLS 1.3 and TCP connection.
+    /// @param streamId Stream identifier returned by <see cref="OpenStream"/>.
+    /// @param ownerClient Caller client session index (-1 for internal callers).
+    public func CloseStream(streamId uint64, ownerClient int32) void {
+        if !_streamActive || _streamId != streamId || _streamOwner != ownerClient {
+            return
+        }
         Tls13Client.Close()
-        if !headerDone || outHttpStatus == 0U {
+        _streamActive = false
+        _streamOwner = -1
+        _streamId = 0UL
+        _prefetchOff = 0U
+        _prefetchLen = 0U
+        _chunkRem = 0U
+        _streamEof = true
+    }
+
+    /// Releases any open HTTPS stream owned by <paramref name="ownerClient"/> upon client disconnect.
+    /// @param ownerClient Disconnecting client session index.
+    public func CloseStreamForClient(ownerClient int32) void {
+        if _streamActive && _streamOwner == ownerClient {
+            CloseStream(_streamId, ownerClient)
+        }
+    }
+
+    /// Incrementally decodes an HTTP/1.1 `Transfer-Encoding: chunked` body into <paramref name="dstAddr"/>.
+    /// @param dstAddr Writable destination virtual address.
+    /// @param maxBytes Maximum decoded bytes to produce in this call.
+    /// @param outRead Receives decoded byte count written.
+    /// @param outEof Receives true once the terminating 0-byte chunk is reached.
+    /// @returns RpcOk or an explicit negative RPC error code.
+    private func ReadChunkedDecoded(dstAddr uint64, maxBytes uint32, out outRead uint32, out outEof bool) int32 {
+        outRead = 0U
+        outEof = false
+        var written uint32 = 0U
+        while written < maxBytes && !_streamEof {
+            if _chunkRem == 0U {
+                if _chunkNeedCrlf {
+                    var cr uint8 = 0U
+                    var lf uint8 = 0U
+                    if !ReadRawStreamByte(out cr) {
+                        _streamEof = true
+                        break
+                    }
+                    if cr == 0x0DU {
+                        let _ = ReadRawStreamByte(out lf)
+                    }
+                    _chunkNeedCrlf = false
+                }
+                var cSize uint32 = 0U
+                var sawHex = false
+                var inExt = false
+                while true {
+                    var ch uint8 = 0U
+                    if !ReadRawStreamByte(out ch) {
+                        _streamEof = true
+                        break
+                    }
+                    if ch == 0x0AU {
+                        break
+                    }
+                    if ch == 0x0DU {
+                        continue
+                    }
+                    if ch == 0x3BU {
+                        inExt = true
+                        continue
+                    }
+                    if !inExt {
+                        let nib = DecodeHex(ch)
+                        if nib > 15U {
+                            _streamEof = true
+                            break
+                        }
+                        cSize = (cSize << 4) | nib
+                        sawHex = true
+                    }
+                }
+                if !sawHex || cSize == 0U {
+                    _streamEof = true
+                    break
+                }
+                _chunkRem = cSize
+                _chunkNeedCrlf = true
+            }
+
+            let want = if (maxBytes - written) < _chunkRem {
+                maxBytes - written
+            } else {
+                _chunkRem
+            }
+            if _prefetchLen > 0U {
+                let take = if _prefetchLen <= want {
+                    _prefetchLen
+                } else {
+                    want
+                }
+                SipAbi.MemCopy(
+                    dstAddr + uint64(written),
+                    HttpScratchVaddr + OffPrefetch + uint64(_prefetchOff),
+                    uint64(take)
+                )
+                _prefetchOff = _prefetchOff + take
+                _prefetchLen = _prefetchLen - take
+                written = written + take
+                _chunkRem = _chunkRem - take
+                _streamDelivered = _streamDelivered + uint64(take)
+            } else {
+                var got uint32 = 0U
+                let rSt = Tls13Client.RecvApplicationData(dstAddr + uint64(written), want, out got)
+                if rSt != SipServiceProtocol.RpcOk {
+                    return rSt
+                }
+                if got == 0U {
+                    _streamEof = true
+                    break
+                }
+                written = written + got
+                _chunkRem = _chunkRem - got
+                _streamDelivered = _streamDelivered + uint64(got)
+            }
+        }
+        outRead = written
+        outEof = _streamEof
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Reads one raw decrypted HTTP stream byte using the 4 KB prefetch staging buffer.
+    /// @param outByte Receives the next raw byte.
+    /// @returns True when a byte was read, false on EOF or TLS error.
+    private func ReadRawStreamByte(out outByte uint8) bool {
+        outByte = 0U
+        if _prefetchLen == 0U {
+            var got uint32 = 0U
+            if Tls13Client.RecvApplicationData(
+                HttpScratchVaddr + OffPrefetch,
+                PrefetchCap,
+                out got
+            ) != SipServiceProtocol.RpcOk ||
+                got == 0U {
+                return false
+            }
+            _prefetchOff = 0U
+            _prefetchLen = got
+        }
+        outByte = SipAbi.ReadU8(HttpScratchVaddr + OffPrefetch + uint64(_prefetchOff))
+        _prefetchOff = _prefetchOff + 1U
+        _prefetchLen = _prefetchLen - 1U
+        return true
+    }
+
+    /// Applies an HTTP `Location:` header target to the active host, port, and path, strictly rejecting `http://` or non-HTTPS scheme downgrades.
+    /// @param loc Location header byte array.
+    /// @param locLen Byte length of <paramref name="loc"/>.
+    /// @param curHostLen In/out length of <see cref="_curHost"/>.
+    /// @param curPathLen In/out length of <see cref="_curPath"/>.
+    /// @param curPort In/out target HTTPS port.
+    /// @param outHostChanged Receives true when the hostname changed and requires re-resolution.
+    /// @returns RpcOk on valid HTTPS or relative target, or RpcErrTlsDowngrade on plaintext or invalid scheme.
+    private func ApplyRedirectLocation(
+        loc[]uint8,
+        locLen uint32,
+        ref curHostLen uint32,
+        ref curPathLen uint32,
+        ref curPort uint16,
+        out outHostChanged bool
+    ) int32 {
+        outHostChanged = false
+        if locLen == 0U {
             return SipServiceProtocol.RpcErrIo
         }
-        if isChunked {
-            bodyWritten = DecodeChunkedInPlace(outVaddr, bodyWritten)
+        if loc[0] == 0x2FU {
+            if locLen > InputNetworkProtocol.UrlPathMaxBytes {
+                return SipServiceProtocol.RpcErrInvalid
+            }
+            var i uint32 = 0U
+            while i < locLen {
+                _curPath[int32(i)] = loc[int32(i)]
+                i = i + 1U
+            }
+            curPathLen = locLen
+            return SipServiceProtocol.RpcOk
         }
-        outBodyLen = bodyWritten
-        outBodyFnv = SipServiceProtocol.ComputeFnv1a64(outVaddr, uint64(bodyWritten))
+        if ArrayStartsWithIgnoreCase(loc, locLen, "http://") {
+            return SipServiceProtocol.RpcErrTlsDowngrade
+        }
+        if !ArrayStartsWithIgnoreCase(loc, locLen, "https://") {
+            return SipServiceProtocol.RpcErrTlsDowngrade
+        }
+
+        var pos uint32 = 8U
+        let hostStart = pos
+        while pos < locLen && loc[int32(pos)] != 0x2FU && loc[int32(pos)] != 0x3AU {
+            pos = pos + 1U
+        }
+        let newHostLen = pos - hostStart
+        if newHostLen == 0U || newHostLen > 253U {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+
+        var newPort uint16 = 443U
+        if pos < locLen && loc[int32(pos)] == 0x3AU {
+            pos = pos + 1U
+            var pVal uint32 = 0U
+            var anyDigit = false
+            while pos < locLen && loc[int32(pos)] != 0x2FU {
+                let d = loc[int32(pos)]
+                if d < 0x30U || d > 0x39U {
+                    return SipServiceProtocol.RpcErrInvalid
+                }
+                pVal = (pVal * 10U) + uint32(d - 0x30U)
+                if pVal > 65535U {
+                    return SipServiceProtocol.RpcErrInvalid
+                }
+                anyDigit = true
+                pos = pos + 1U
+            }
+            if !anyDigit || pVal == 0U {
+                return SipServiceProtocol.RpcErrInvalid
+            }
+            newPort = uint16(pVal)
+        }
+
+        var sameHost = newHostLen == curHostLen
+        var hi uint32 = 0U
+        while sameHost && hi < newHostLen {
+            if ToLowerAscii(_curHost[int32(hi)]) != ToLowerAscii(loc[int32(hostStart + hi)]) {
+                sameHost = false
+            }
+            hi = hi + 1U
+        }
+        outHostChanged = !sameHost
+
+        hi = 0U
+        while hi < newHostLen {
+            _curHost[int32(hi)] = loc[int32(hostStart + hi)]
+            hi = hi + 1U
+        }
+        curHostLen = newHostLen
+        curPort = newPort
+
+        if pos < locLen {
+            let newPathLen = locLen - pos
+            if newPathLen > InputNetworkProtocol.UrlPathMaxBytes {
+                return SipServiceProtocol.RpcErrInvalid
+            }
+            var pi uint32 = 0U
+            while pi < newPathLen {
+                _curPath[int32(pi)] = loc[int32(pos + pi)]
+                pi = pi + 1U
+            }
+            curPathLen = newPathLen
+        } else {
+            _curPath[0] = 0x2FU
+            curPathLen = 1U
+        }
         return SipServiceProtocol.RpcOk
+    }
+
+    /// Copies <paramref name="len"/> bytes from mapped memory into a managed byte array.
+    /// @param srcAddr Source mapped virtual address.
+    /// @param dst Destination byte array.
+    /// @param len Byte length to copy.
+    private func CopyFromMem(srcAddr uint64, dst[]uint8, len uint32) void {
+        var i uint32 = 0U
+        while i < len {
+            dst[int32(i)] = SipAbi.ReadU8(srcAddr + uint64(i))
+            i = i + 1U
+        }
+    }
+
+    /// Copies <paramref name="len"/> bytes from a managed byte array into mapped memory.
+    /// @param src Source byte array.
+    /// @param len Byte length to copy.
+    /// @param dstAddr Destination mapped virtual address.
+    private func CopyToMem(src[]uint8, len uint32, dstAddr uint64) void {
+        var i uint32 = 0U
+        while i < len {
+            SipAbi.WriteU8(dstAddr + uint64(i), src[int32(i)])
+            i = i + 1U
+        }
     }
 
     /// Searches for the "\r\n\r\n" HTTP header terminator inside <paramref name="buf"/>.
@@ -206,32 +776,46 @@ public shared class HttpsClient {
         return (uint32(d0 - 0x30U) * 100U) + (uint32(d1 - 0x30U) * 10U) + uint32(d2 - 0x30U)
     }
 
-    /// Scans HTTP/1.1 header lines for Content-Length and Transfer-Encoding: chunked.
+    /// Scans HTTP/1.1 header lines for `Content-Length`, `Transfer-Encoding: chunked`, and `Location`.
     /// @param buf Mapped header buffer virtual address.
     /// @param len Header byte length (excluding final CRLFCRLF).
-    /// @param outContentLength Receives parsed Content-Length or 0xFFFFFFFF if absent.
+    /// @param outContentLength Receives parsed 64-bit Content-Length or <see cref="UnknownContentLength"/>.
     /// @param outChunked Receives true when Transfer-Encoding includes "chunked".
-    private func ParseHeaders(buf uint64, len uint32, out outContentLength uint32, out outChunked bool) void {
-        outContentLength = 0xFFFFFFFFU
+    /// @param outLocBuf Destination array for trimmed `Location` header value.
+    /// @param outLocLen Receives byte length written to <paramref name="outLocBuf"/>.
+    private func ParseHeaders(
+        buf uint64,
+        len uint32,
+        out outContentLength uint64,
+        out outChunked bool,
+        outLocBuf[]uint8,
+        out outLocLen uint32
+    ) void {
+        outContentLength = UnknownContentLength
         outChunked = false
+        outLocLen = 0U
         var pos uint32 = 0U
         while pos < len {
             var lineEnd = pos
             while lineEnd < len && SipAbi.ReadU8(buf + uint64(lineEnd)) != 0x0AU {
                 lineEnd = lineEnd + 1U
             }
-            let lineLen = lineEnd - pos
+            var trimEnd = lineEnd
+            if trimEnd > pos && SipAbi.ReadU8(buf + uint64(trimEnd - 1U)) == 0x0DU {
+                trimEnd = trimEnd - 1U
+            }
+            let lineLen = trimEnd - pos
             if StartsWithIgnoreCase(buf + uint64(pos), lineLen, "content-length:") {
                 var vPos = pos + 15U
-                while vPos < lineEnd && SipAbi.ReadU8(buf + uint64(vPos)) == 0x20U {
+                while vPos < trimEnd && SipAbi.ReadU8(buf + uint64(vPos)) == 0x20U {
                     vPos = vPos + 1U
                 }
-                var val uint32 = 0U
+                var val uint64 = 0UL
                 var anyDigit = false
-                while vPos < lineEnd {
+                while vPos < trimEnd {
                     let ch = SipAbi.ReadU8(buf + uint64(vPos))
                     if ch >= 0x30U && ch <= 0x39U {
-                        val = (val * 10U) + uint32(ch - 0x30U)
+                        val = (val * 10UL) + uint64(ch - 0x30U)
                         anyDigit = true
                     } else {
                         break
@@ -245,55 +829,31 @@ public shared class HttpsClient {
                 if ContainsIgnoreCase(buf + uint64(pos + 18U), lineLen - 18U, "chunked") {
                     outChunked = true
                 }
+            } else if StartsWithIgnoreCase(buf + uint64(pos), lineLen, "location:") {
+                var vPos = pos + 9U
+                while vPos < trimEnd &&
+                    (SipAbi.ReadU8(buf + uint64(vPos)) == 0x20U || SipAbi.ReadU8(buf + uint64(vPos)) == 0x09U) {
+                    vPos = vPos + 1U
+                }
+                var vEnd = trimEnd
+                while vEnd > vPos &&
+                    (
+                    SipAbi.ReadU8(buf + uint64(vEnd - 1U)) == 0x20U || SipAbi.ReadU8(buf + uint64(vEnd - 1U)) == 0x09U
+                ) {
+                    vEnd = vEnd - 1U
+                }
+                let rawLen = vEnd - vPos
+                if rawLen > 0U && rawLen <= 640U {
+                    var li uint32 = 0U
+                    while li < rawLen {
+                        outLocBuf[int32(li)] = SipAbi.ReadU8(buf + uint64(vPos + li))
+                        li = li + 1U
+                    }
+                    outLocLen = rawLen
+                }
             }
             pos = lineEnd + 1U
         }
-    }
-
-    /// Decodes an HTTP/1.1 chunked transfer-encoded body in place at <paramref name="buf"/>.
-    /// @param buf Mapped response body buffer.
-    /// @param rawLen Raw encoded byte length.
-    /// @returns Decoded contiguous body byte length.
-    private func DecodeChunkedInPlace(buf uint64, rawLen uint32) uint32 {
-        var rd uint32 = 0U
-        var wr uint32 = 0U
-        while rd < rawLen {
-            var chunkSize uint32 = 0U
-            var sawHex = false
-            while rd < rawLen {
-                let ch = SipAbi.ReadU8(buf + uint64(rd))
-                if ch == 0x0DU || ch == 0x0AU || ch == 0x3BU {
-                    break
-                }
-                let nib = DecodeHex(ch)
-                if nib > 15U {
-                    return wr
-                }
-                chunkSize = (chunkSize << 4) | nib
-                sawHex = true
-                rd = rd + 1U
-            }
-            while rd < rawLen && SipAbi.ReadU8(buf + uint64(rd)) != 0x0AU {
-                rd = rd + 1U
-            }
-            if rd < rawLen {
-                rd = rd + 1U
-            }
-            if !sawHex || chunkSize == 0U || (rd + chunkSize) > rawLen {
-                break
-            }
-            var k uint32 = 0U
-            while k < chunkSize {
-                SipAbi.WriteU8(buf + uint64(wr + k), SipAbi.ReadU8(buf + uint64(rd + k)))
-                k = k + 1U
-            }
-            wr = wr + chunkSize
-            rd = rd + chunkSize
-            if (rd + 1U) < rawLen && SipAbi.ReadU8(buf + uint64(rd)) == 0x0DU {
-                rd = rd + 2U
-            }
-        }
-        return wr
     }
 
     /// Appends ASCII string <paramref name="text"/> into mapped memory at <paramref name="dst"/> + <paramref name="pos"/>.
@@ -309,6 +869,35 @@ public shared class HttpsClient {
         }
     }
 
+    /// Converts an uppercase ASCII letter byte to lowercase.
+    /// @param c Input byte.
+    /// @returns Lowercase byte if ASCII A..Z, otherwise unchanged.
+    private func ToLowerAscii(c uint8) uint8 {
+        if c >= 0x41U && c <= 0x5AU {
+            return uint8(uint32(c) + 32U)
+        }
+        return c
+    }
+
+    /// Case-insensitively checks whether byte array <paramref name="arr"/> starts with lowercase ASCII literal <paramref name="prefix"/>.
+    /// @param arr Byte array.
+    /// @param len Valid byte length.
+    /// @param prefix Lowercase ASCII prefix literal.
+    /// @returns True when matched.
+    private func ArrayStartsWithIgnoreCase(arr[]uint8, len uint32, prefix string) bool {
+        if len < uint32(prefix.Length) {
+            return false
+        }
+        var i int32 = 0
+        while i < prefix.Length {
+            if ToLowerAscii(arr[i]) != uint8(prefix[i]) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+
     /// Case-insensitively checks whether bytes at <paramref name="addr"/> begin with ASCII literal <paramref name="prefix"/>.
     /// @param addr Mapped source buffer virtual address.
     /// @param len Available byte length at <paramref name="addr"/>.
@@ -320,11 +909,7 @@ public shared class HttpsClient {
         }
         var i int32 = 0
         while i < prefix.Length {
-            var c = SipAbi.ReadU8(addr + uint64(i))
-            if c >= 0x41U && c <= 0x5AU {
-                c = uint8(uint32(c) + 32U)
-            }
-            if c != uint8(prefix[i]) {
+            if ToLowerAscii(SipAbi.ReadU8(addr + uint64(i))) != uint8(prefix[i]) {
                 return false
             }
             i = i + 1

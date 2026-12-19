@@ -98,6 +98,39 @@ public shared class InputNetworkProtocol {
     /// NET.IP RPC querying the current monotonic Unix UTC seconds, clock source flags, and CSPRNG entropy source flags.
     public const NetOpQueryClock uint32 = 0x70BU
 
+    /// NET.IP RPC opening a streaming HTTPS GET over TLS 1.3 with bounded redirect following and returning status, cipher, content length, and stream ID.
+    public const NetOpHttpsStreamOpen uint32 = 0x70CU
+
+    /// NET.IP RPC reading the next decoded response body chunk from an open HTTPS stream into a caller-transferred chunk VMO.
+    public const NetOpHttpsStreamRead uint32 = 0x70DU
+
+    /// NET.IP RPC closing an active streaming HTTPS session and releasing its underlying TCP socket.
+    public const NetOpHttpsStreamClose uint32 = 0x70EU
+
+    /// NET.IP RPC opening a persistent concurrent client TCP socket (IPv4 or IPv6) and returning its socket handle.
+    public const NetOpTcpOpen uint32 = 0x70FU
+
+    /// NET.IP RPC binding a concurrent listening TCP socket on a local port and returning its listener handle.
+    public const NetOpTcpListen uint32 = 0x710U
+
+    /// NET.IP RPC awaiting and accepting an inbound TCP connection on a listening socket handle.
+    public const NetOpTcpAccept uint32 = 0x711U
+
+    /// NET.IP RPC transmitting bytes from a caller-transferred VMO over an open concurrent TCP socket handle.
+    public const NetOpTcpSend uint32 = 0x712U
+
+    /// NET.IP RPC receiving available bytes into a caller-transferred VMO from an open concurrent TCP socket handle.
+    public const NetOpTcpRecv uint32 = 0x713U
+
+    /// NET.IP RPC performing clean FIN-ACK teardown and releasing an open concurrent TCP socket handle.
+    public const NetOpTcpClose uint32 = 0x714U
+
+    /// NET.IP RPC triggering ICMPv6 Router Solicitation / Router Advertisement SLAAC global prefix configuration.
+    public const NetOpIpv6Slaac uint32 = 0x715U
+
+    /// NET.IP RPC loading one or more concatenated DER X.509v3 Root CA certificates from a caller-transferred VMO into the WebPKI trust store.
+    public const NetOpLoadCaBundle uint32 = 0x716U
+
     /// NIC driver kind constant indicating no active network interface.
     public const NicKindNone uint32 = 0U
 
@@ -134,8 +167,20 @@ public shared class InputNetworkProtocol {
     /// NET.IP request flag instructing NetOpResolveDns to request an IPv6 AAAA record instead of IPv4 A.
     public const NetFlagResolveAaaa uint32 = 16U
 
+    /// NET.IP request flag instructing TCP and HTTPS operations to connect over IPv6 (explicit address at Ipv6AddrRingOffset or AAAA DNS lookup).
+    public const NetFlagUseIpv6 uint32 = 32U
+
+    /// NET.IP request flag instructing NetOpDhcpConfigure to perform a RFC 2131 T1/T2 lease renewal rather than a cold DISCOVER.
+    public const NetFlagDhcpRenew uint32 = 64U
+
+    /// NET.IP request flag disabling automatic HTTP 301/302/307/308 redirect following on HTTPS GET requests.
+    public const NetFlagNoRedirects uint32 = 128U
+
     /// Byte offset inside a 4 KB client session ring storing an optional 32-byte pinned Ed25519 root CA public key.
     public const PinnedKeyRingOffset uint64 = 0xC40UL
+
+    /// Byte offset inside a 4 KB client session ring storing an optional 16-byte IPv6 destination address (hi64 at +0, lo64 at +8).
+    public const Ipv6AddrRingOffset uint64 = 0xC60UL
 
     /// Byte offset inside a 4 KB client session ring storing up to 512 bytes of UTF-8 HTTPS request path.
     public const UrlPathRingOffset uint64 = 0xC80UL

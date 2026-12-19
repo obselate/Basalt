@@ -228,6 +228,7 @@ public shared class NetworkProgram {
                 continue
             }
 
+            IpStackState.DhcpRenewIfDue()
             NetLinkManager.RearmRxInterrupt()
             if DrainIdleRxFrames() {
                 continue
@@ -299,7 +300,9 @@ public shared class NetworkProgram {
                 NetLinkManager.MaskRxInterrupt()
                 any = true
             }
-            let _ = IpStackState.HandleBackgroundFrame(ethPtr, ethLen)
+            if !TcpConnection.DeliverIncomingTcp(ethPtr, ethLen) {
+                let _ = IpStackState.HandleBackgroundFrame(ethPtr, ethLen)
+            }
             NetLinkManager.RecycleRxBuffer(descIdx)
             iter = iter + 1
         }
@@ -403,7 +406,19 @@ public shared class NetworkProgram {
             var r3 uint64 = 0UL
 
             if op == InputNetworkProtocol.NetOpQueryNic {
-                if a0 == 1UL {
+                if a0 == 2UL {
+                    r0 = IpStackState.GlobalIpv6Hi
+                    r1 = IpStackState.GlobalIpv6Lo
+                    let v6Valid uint64 = if IpStackState.GlobalIpv6Valid {
+                        1UL
+                    } else {
+                        0UL
+                    }
+                    r2 = v6Valid | (uint64(IpStackState.DhcpRenewCount) << 16) | (
+                        uint64(X509WebPkiVerifier.RootCaCount) << 32
+                    )
+                    r3 = IpStackState.Ipv6RouterMac
+                } else if a0 == 1UL {
                     r0 = uint64(NetLinkManager.ActiveNicKind) | (uint64(IpStackState.DhcpLeaseSeconds) << 32)
                     r1 = uint64(IpStackState.SubnetMask) | (uint64(IpStackState.DnsServerIpv4) << 32)
                     r2 = IpStackState.LocalIpv6Hi
@@ -487,13 +502,23 @@ public shared class NetworkProgram {
                 r3 = NetLinkManager.VendorDeviceId
             } else if op == InputNetworkProtocol.NetOpDhcpConfigure {
                 var lease uint32 = 0U
-                if !IpStackState.DhcpConfigure(out lease) {
+                let wantRenew = (fl & InputNetworkProtocol.NetFlagDhcpRenew) != 0U
+                let ok = if wantRenew {
+                    IpStackState.DhcpRenew(true, out lease)
+                } else {
+                    IpStackState.DhcpConfigure(out lease)
+                }
+                if !ok {
                     status = SipServiceProtocol.RpcErrIo
                 } else {
                     r0 = uint64(IpStackState.LocalIpv4) | (uint64(IpStackState.SubnetMask) << 32)
                     r1 = uint64(IpStackState.GatewayIpv4) | (uint64(IpStackState.DnsServerIpv4) << 32)
                     r2 = uint64(lease)
-                    r3 = 1UL
+                    r3 = if wantRenew {
+                        uint64(IpStackState.DhcpRenewCount)
+                    } else {
+                        1UL
+                    }
                 }
             } else if op == InputNetworkProtocol.NetOpSntpSync {
                 status = SntpClient.SyncUtc(uint32(a0 & 0xFFFFFFFFUL), _tscHz, out r0, out r1, out r2, out r3)
@@ -502,6 +527,45 @@ public shared class NetworkProgram {
                 r1 = uint64(UtcWallClock.SourceFlags) | (uint64(HardwareCsprng.EntropyFlags) << 32)
                 r2 = UtcWallClock.BootUtcSeconds
                 r3 = (NetLinkManager.RxPackets & 0xFFFFFFFFUL) | (NetLinkManager.TxPackets << 32)
+            } else if op == InputNetworkProtocol.NetOpHttpsStreamOpen {
+                status = HandleHttpsStreamOpen(slot, ring, fl, a0, a1, a2, out r0, out r1, out r2, out r3)
+            } else if op == InputNetworkProtocol.NetOpHttpsStreamRead {
+                status = HandleHttpsStreamRead(slot, ep, a0, a1, a2, out r0, out r1, out r2, out r3)
+            } else if op == InputNetworkProtocol.NetOpHttpsStreamClose {
+                HttpsClient.CloseStream(a0, slot)
+            } else if op == InputNetworkProtocol.NetOpTcpOpen {
+                status = HandleTcpOpen(slot, ring, fl, a0, a1, out r0, out r1, out r2, out r3)
+            } else if op == InputNetworkProtocol.NetOpTcpListen {
+                let ls = TcpConnection.Listen(slot, uint16(a0 & 0xFFFFUL))
+                if ls < 0 {
+                    status = SipServiceProtocol.RpcErrNoSpace
+                } else {
+                    r0 = uint64(ls)
+                }
+            } else if op == InputNetworkProtocol.NetOpTcpAccept {
+                status = HandleTcpAccept(slot, ring, a0, a1, out r0, out r1, out r2, out r3)
+            } else if op == InputNetworkProtocol.NetOpTcpSend {
+                status = HandleTcpSend(slot, ep, a0, a1, a2, out r0, out r1, out r2, out r3)
+            } else if op == InputNetworkProtocol.NetOpTcpRecv {
+                status = HandleTcpRecv(slot, ep, a0, a1, a2, a3, out r0, out r1, out r2, out r3)
+            } else if op == InputNetworkProtocol.NetOpTcpClose {
+                let sIdx = int32(a0)
+                if !TcpConnection.IsSlotOwnedBy(sIdx, slot) {
+                    status = SipServiceProtocol.RpcErrInvalid
+                } else {
+                    TcpConnection.CloseSlot(sIdx)
+                }
+            } else if op == InputNetworkProtocol.NetOpIpv6Slaac {
+                if !IpStackState.ConfigureIpv6Slaac() {
+                    status = SipServiceProtocol.RpcErrIo
+                } else {
+                    r0 = IpStackState.GlobalIpv6Hi
+                    r1 = IpStackState.GlobalIpv6Lo
+                    r2 = IpStackState.Ipv6RouterHi
+                    r3 = IpStackState.Ipv6RouterMac
+                }
+            } else if op == InputNetworkProtocol.NetOpLoadCaBundle {
+                status = HandleLoadCaBundle(ep, fl, a0, a1, out r0, out r1)
             } else {
                 status = SipServiceProtocol.RpcErrInvalid
             }
@@ -620,6 +684,16 @@ public shared class NetworkProgram {
 
         LoadRootCaPublicKey(ring, fl)
         let dstIp = uint32(a0 & 0xFFFFFFFFUL)
+        let dstHi = if (fl & InputNetworkProtocol.NetFlagUseIpv6) != 0U {
+            SipAbi.ReadU64(ring + InputNetworkProtocol.Ipv6AddrRingOffset)
+        } else {
+            0UL
+        }
+        let dstLo = if (fl & InputNetworkProtocol.NetFlagUseIpv6) != 0U {
+            SipAbi.ReadU64(ring + InputNetworkProtocol.Ipv6AddrRingOffset + 8UL)
+        } else {
+            0UL
+        }
         let dstPort = uint16(a1 & 0xFFFFUL)
         let hostLen = uint32((a1 >> 32) & 0xFFFFUL)
         let pathLen = uint32(a2 & 0xFFFFUL)
@@ -629,6 +703,8 @@ public shared class NetworkProgram {
         var cipher uint16 = 0U
         let st = HttpsClient.Get(
             dstIp,
+            dstHi,
+            dstLo,
             dstPort,
             ring + SipServiceProtocol.RingPathOffset,
             hostLen,
@@ -652,6 +728,433 @@ public shared class NetworkProgram {
         let _ = SipAbi.VmoUnmap(0UL, outVmo, ClientPayloadBase, 0UL, mapBytes)
         let _ = SipAbi.CapRevoke(outVmo, 1UL)
         return st
+    }
+
+    /// Opens a streaming HTTPS GET request over TLS 1.3 owned by client <paramref name="slot"/>.
+    /// @param slot Zero-based client session slot index.
+    /// @param ring Mapped 4 KB client session ring base address.
+    /// @param fl Request flags bitmask.
+    /// @param a0 Optional pre-resolved IPv4 address.
+    /// @param a1 Packed dstPort (low 16) and hostname length (bits 32..47).
+    /// @param a2 HTTP request path byte length.
+    /// @param outR0 Receives active stream handle ID.
+    /// @param outR1 Receives Content-Length or UnknownContentLength.
+    /// @param outR2 Receives packed HTTP status (low 32) and negotiated TLS cipher (high 32).
+    /// @param outR3 Receives packed RX/TX packet counters.
+    /// @returns RpcOk or an explicit negative RPC error code.
+    private func HandleHttpsStreamOpen(
+        slot int32,
+        ring uint64,
+        fl uint32,
+        a0 uint64,
+        a1 uint64,
+        a2 uint64,
+        out outR0 uint64,
+        out outR1 uint64,
+        out outR2 uint64,
+        out outR3 uint64
+    ) int32 {
+        outR0 = 0UL
+        outR1 = 0UL
+        outR2 = 0UL
+        outR3 = 0UL
+        LoadRootCaPublicKey(ring, fl)
+        let dstIp = uint32(a0 & 0xFFFFFFFFUL)
+        let dstHi = if (fl & InputNetworkProtocol.NetFlagUseIpv6) != 0U {
+            SipAbi.ReadU64(ring + InputNetworkProtocol.Ipv6AddrRingOffset)
+        } else {
+            0UL
+        }
+        let dstLo = if (fl & InputNetworkProtocol.NetFlagUseIpv6) != 0U {
+            SipAbi.ReadU64(ring + InputNetworkProtocol.Ipv6AddrRingOffset + 8UL)
+        } else {
+            0UL
+        }
+        let dstPort = uint16(a1 & 0xFFFFUL)
+        let hostLen = uint32((a1 >> 32) & 0xFFFFUL)
+        let pathLen = uint32(a2 & 0xFFFFUL)
+        var httpStatus uint32 = 0U
+        var contentLen uint64 = 0UL
+        var cipher uint16 = 0U
+        var streamId uint64 = 0UL
+        let st = HttpsClient.OpenStream(
+            slot,
+            dstIp,
+            dstHi,
+            dstLo,
+            dstPort,
+            ring + SipServiceProtocol.RingPathOffset,
+            hostLen,
+            ring + InputNetworkProtocol.UrlPathRingOffset,
+            pathLen,
+            _rootCaPub,
+            fl,
+            out httpStatus,
+            out contentLen,
+            out cipher,
+            out streamId
+        )
+        if st == SipServiceProtocol.RpcOk {
+            outR0 = streamId
+            outR1 = contentLen
+            outR2 = uint64(httpStatus) | (uint64(cipher) << 32)
+            outR3 = (NetLinkManager.RxPackets & 0xFFFFFFFFUL) | (NetLinkManager.TxPackets << 32)
+        }
+        return st
+    }
+
+    /// Reads the next decoded response body chunk from an open HTTPS stream into a caller-transferred chunk VMO.
+    /// @param slot Zero-based client session slot index.
+    /// @param ep Client channel endpoint handle.
+    /// @param a0 Active stream handle ID.
+    /// @param a1 Maximum bytes to read into the chunk VMO.
+    /// @param a2 Optional chunk VMO map byte size (0 defaults to normalized <paramref name="a1"/>).
+    /// @param outR0 Receives exact decoded bytes written.
+    /// @param outR1 Receives 1 on end-of-body EOF, 0 otherwise.
+    /// @param outR2 Receives 64-bit FNV-1a digest of the delivered chunk.
+    /// @param outR3 Receives packed RX/TX packet counters.
+    /// @returns RpcOk or an explicit negative RPC error code.
+    private func HandleHttpsStreamRead(
+        slot int32,
+        ep uint64,
+        a0 uint64,
+        a1 uint64,
+        a2 uint64,
+        out outR0 uint64,
+        out outR1 uint64,
+        out outR2 uint64,
+        out outR3 uint64
+    ) int32 {
+        outR0 = 0UL
+        outR1 = 0UL
+        outR2 = 0UL
+        outR3 = 0UL
+        var chunkVmo uint64 = 0UL
+        if !SipServiceProtocol.RecvHandleBlocking(ep, out chunkVmo) {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let reqSize = if a2 != 0UL {
+            a2
+        } else {
+            a1
+        }
+        let mapBytes = NormalizeMapBytes(reqSize, 65536UL)
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, chunkVmo, ClientPayloadBase, 0UL, mapBytes, SipAbi.ProtReadWrite, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(chunkVmo, 1UL)
+            return SipServiceProtocol.RpcErrDenied
+        }
+        let maxRead = if a1 == 0UL || a1 > mapBytes {
+            uint32(mapBytes)
+        } else {
+            uint32(a1)
+        }
+        var got uint32 = 0U
+        var eof = false
+        let st = HttpsClient.ReadStreamChunk(a0, slot, ClientPayloadBase, maxRead, out got, out eof)
+        if st == SipServiceProtocol.RpcOk {
+            outR0 = uint64(got)
+            outR1 = if eof {
+                1UL
+            } else {
+                0UL
+            }
+            outR2 = SipServiceProtocol.ComputeFnv1a64(ClientPayloadBase, uint64(got))
+            outR3 = (NetLinkManager.RxPackets & 0xFFFFFFFFUL) | (NetLinkManager.TxPackets << 32)
+        }
+        let _ = SipAbi.VmoUnmap(0UL, chunkVmo, ClientPayloadBase, 0UL, mapBytes)
+        let _ = SipAbi.CapRevoke(chunkVmo, 1UL)
+        return st
+    }
+
+    /// Opens a persistent concurrent IPv4 or IPv6 client TCP socket for <paramref name="slot"/>.
+    /// @param slot Zero-based client session slot index.
+    /// @param ring Mapped 4 KB client session ring base address.
+    /// @param fl Request flags (`NetFlagUseIpv6` selects IPv6 from `Ipv6AddrRingOffset`).
+    /// @param a0 Destination IPv4 address when IPv4.
+    /// @param a1 Packed dstPort (low 16) and optional localPort (bits 32..47).
+    /// @param outR0 Receives allocated socket handle (1..7).
+    /// @param outR1 Unused (0).
+    /// @param outR2 Receives cumulative RX packet count.
+    /// @param outR3 Receives cumulative TX packet count.
+    /// @returns RpcOk or RpcErrIo.
+    private func HandleTcpOpen(
+        slot int32,
+        ring uint64,
+        fl uint32,
+        a0 uint64,
+        a1 uint64,
+        out outR0 uint64,
+        out outR1 uint64,
+        out outR2 uint64,
+        out outR3 uint64
+    ) int32 {
+        outR0 = 0UL
+        outR1 = 0UL
+        outR2 = 0UL
+        outR3 = 0UL
+        let dstPort = uint16(a1 & 0xFFFFUL)
+        let localPort = uint16((a1 >> 32) & 0xFFFFUL)
+        let sock = if (fl & InputNetworkProtocol.NetFlagUseIpv6) != 0U {
+            let dstHi = SipAbi.ReadU64(ring + InputNetworkProtocol.Ipv6AddrRingOffset)
+            let dstLo = SipAbi.ReadU64(ring + InputNetworkProtocol.Ipv6AddrRingOffset + 8UL)
+            TcpConnection.OpenClientIpv6(slot, dstHi, dstLo, localPort, dstPort)
+        } else {
+            TcpConnection.OpenClientIpv4(slot, uint32(a0 & 0xFFFFFFFFUL), localPort, dstPort)
+        }
+        if sock < 0 {
+            return SipServiceProtocol.RpcErrIo
+        }
+        outR0 = uint64(sock)
+        outR2 = NetLinkManager.RxPackets
+        outR3 = NetLinkManager.TxPackets
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Accepts one inbound TCP connection on a listening socket owned by <paramref name="slot"/>.
+    /// @param slot Zero-based client session slot index.
+    /// @param ring Mapped 4 KB client session ring base address.
+    /// @param a0 Listener socket slot handle (1..7).
+    /// @param a1 Wait timeout in milliseconds (0 defaults to 3000 ms).
+    /// @param outR0 Receives accepted child socket slot handle (1..7).
+    /// @param outR1 Receives packed peer IPv4 (low 32) and peer TCP port (bits 32..47).
+    /// @param outR2 Receives 1 when accepted connection used IPv6, 0 for IPv4.
+    /// @param outR3 Receives packed RX/TX packet counters.
+    /// @returns RpcOk on accept, RpcErrInvalid on bad handle, or RpcErrIo on timeout.
+    private func HandleTcpAccept(
+        slot int32,
+        ring uint64,
+        a0 uint64,
+        a1 uint64,
+        out outR0 uint64,
+        out outR1 uint64,
+        out outR2 uint64,
+        out outR3 uint64
+    ) int32 {
+        outR0 = 0UL
+        outR1 = 0UL
+        outR2 = 0UL
+        outR3 = 0UL
+        let lSlot = int32(a0)
+        if !TcpConnection.IsSlotOwnedBy(lSlot, slot) {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let timeoutMs = if a1 == 0UL {
+            3000UL
+        } else {
+            a1
+        }
+        var peerIp4 uint32 = 0U
+        var peerPort uint16 = 0U
+        var isV6 = false
+        var peerHi uint64 = 0UL
+        var peerLo uint64 = 0UL
+        let child = TcpConnection.Accept(lSlot, timeoutMs, out peerIp4, out peerPort, out isV6, out peerHi, out peerLo)
+        if child < 0 {
+            return SipServiceProtocol.RpcErrIo
+        }
+        if isV6 {
+            SipAbi.WriteU64(ring + InputNetworkProtocol.Ipv6AddrRingOffset, peerHi)
+            SipAbi.WriteU64(ring + InputNetworkProtocol.Ipv6AddrRingOffset + 8UL, peerLo)
+        }
+        outR0 = uint64(child)
+        outR1 = uint64(peerIp4) | (uint64(peerPort) << 32)
+        outR2 = if isV6 {
+            1UL
+        } else {
+            0UL
+        }
+        outR3 = (NetLinkManager.RxPackets & 0xFFFFFFFFUL) | (NetLinkManager.TxPackets << 32)
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Transmits bytes from a caller-transferred VMO over an open concurrent TCP socket.
+    /// @param slot Zero-based client session slot index.
+    /// @param ep Client channel endpoint handle.
+    /// @param a0 Socket slot handle (1..7).
+    /// @param a1 Exact byte length to send.
+    /// @param a2 Optional VMO map size (0 defaults to normalized <paramref name="a1"/>).
+    /// @param outR0 Receives bytes transmitted.
+    /// @param outR1 Unused (0).
+    /// @param outR2 Receives cumulative RX packet count.
+    /// @param outR3 Receives cumulative TX packet count.
+    /// @returns RpcOk or an explicit negative RPC error code.
+    private func HandleTcpSend(
+        slot int32,
+        ep uint64,
+        a0 uint64,
+        a1 uint64,
+        a2 uint64,
+        out outR0 uint64,
+        out outR1 uint64,
+        out outR2 uint64,
+        out outR3 uint64
+    ) int32 {
+        outR0 = 0UL
+        outR1 = 0UL
+        outR2 = 0UL
+        outR3 = 0UL
+        var vmo uint64 = 0UL
+        if !SipServiceProtocol.RecvHandleBlocking(ep, out vmo) {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let sIdx = int32(a0)
+        if !TcpConnection.IsSlotOwnedBy(sIdx, slot) || !TcpConnection.IsSlotEstablished(sIdx) {
+            let _ = SipAbi.CapRevoke(vmo, 1UL)
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let reqMap = if a2 != 0UL {
+            a2
+        } else {
+            a1
+        }
+        let mapBytes = NormalizeMapBytes(reqMap, 4096UL)
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, vmo, ClientPayloadBase, 0UL, mapBytes, SipAbi.ProtRead, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(vmo, 1UL)
+            return SipServiceProtocol.RpcErrDenied
+        }
+        let byteLen = if a1 > mapBytes {
+            uint32(mapBytes)
+        } else {
+            uint32(a1)
+        }
+        let ok = TcpConnection.SendAllSlot(sIdx, ClientPayloadBase, byteLen)
+        let _ = SipAbi.VmoUnmap(0UL, vmo, ClientPayloadBase, 0UL, mapBytes)
+        let _ = SipAbi.CapRevoke(vmo, 1UL)
+        if !ok {
+            return SipServiceProtocol.RpcErrIo
+        }
+        outR0 = uint64(byteLen)
+        outR2 = NetLinkManager.RxPackets
+        outR3 = NetLinkManager.TxPackets
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Receives available bytes from an open concurrent TCP socket into a caller-transferred VMO.
+    /// @param slot Zero-based client session slot index.
+    /// @param ep Client channel endpoint handle.
+    /// @param a0 Socket slot handle (1..7).
+    /// @param a1 Maximum bytes to receive.
+    /// @param a2 Receive timeout in milliseconds (0 defaults to 2000 ms).
+    /// @param a3 Optional VMO map size (0 defaults to normalized <paramref name="a1"/>).
+    /// @param outR0 Receives exact bytes read (0 on clean peer EOF).
+    /// @param outR1 Receives 64-bit FNV-1a digest of received bytes.
+    /// @param outR2 Receives cumulative RX packet count.
+    /// @param outR3 Receives cumulative TX packet count.
+    /// @returns RpcOk or an explicit negative RPC error code.
+    private func HandleTcpRecv(
+        slot int32,
+        ep uint64,
+        a0 uint64,
+        a1 uint64,
+        a2 uint64,
+        a3 uint64,
+        out outR0 uint64,
+        out outR1 uint64,
+        out outR2 uint64,
+        out outR3 uint64
+    ) int32 {
+        outR0 = 0UL
+        outR1 = 0UL
+        outR2 = 0UL
+        outR3 = 0UL
+        var vmo uint64 = 0UL
+        if !SipServiceProtocol.RecvHandleBlocking(ep, out vmo) {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let sIdx = int32(a0)
+        if !TcpConnection.IsSlotOwnedBy(sIdx, slot) || !TcpConnection.IsSlotEstablished(sIdx) {
+            let _ = SipAbi.CapRevoke(vmo, 1UL)
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let reqMap = if a3 != 0UL {
+            a3
+        } else {
+            a1
+        }
+        let mapBytes = NormalizeMapBytes(reqMap, 4096UL)
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, vmo, ClientPayloadBase, 0UL, mapBytes, SipAbi.ProtReadWrite, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(vmo, 1UL)
+            return SipServiceProtocol.RpcErrDenied
+        }
+        let maxRead = if a1 == 0UL || a1 > mapBytes {
+            uint32(mapBytes)
+        } else {
+            uint32(a1)
+        }
+        let timeoutMs = if a2 == 0UL {
+            2000UL
+        } else {
+            a2
+        }
+        var got uint32 = 0U
+        let ok = TcpConnection.ReadAvailableSlot(sIdx, ClientPayloadBase, maxRead, timeoutMs, out got)
+        let fnv = if ok {
+            SipServiceProtocol.ComputeFnv1a64(ClientPayloadBase, uint64(got))
+        } else {
+            0UL
+        }
+        let _ = SipAbi.VmoUnmap(0UL, vmo, ClientPayloadBase, 0UL, mapBytes)
+        let _ = SipAbi.CapRevoke(vmo, 1UL)
+        if !ok {
+            return SipServiceProtocol.RpcErrIo
+        }
+        outR0 = uint64(got)
+        outR1 = fnv
+        outR2 = NetLinkManager.RxPackets
+        outR3 = NetLinkManager.TxPackets
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Loads one or more concatenated DER X.509v3 Root CA certificates from a caller-transferred VMO into <see cref="X509WebPkiVerifier"/>.
+    /// @param ep Client channel endpoint handle.
+    /// @param fl Request flags (bit 0 = replace existing Root CA store before loading).
+    /// @param a0 Exact byte length of the concatenated DER CA bundle.
+    /// @param a1 Optional VMO map byte size (0 defaults to normalized <paramref name="a0"/>).
+    /// @param outR0 Receives count of newly added Root CA certificates.
+    /// @param outR1 Receives total Root CA certificates loaded in the WebPKI trust store.
+    /// @returns RpcOk on success, or an explicit negative RPC error code.
+    private func HandleLoadCaBundle(
+        ep uint64,
+        fl uint32,
+        a0 uint64,
+        a1 uint64,
+        out outR0 uint64,
+        out outR1 uint64
+    ) int32 {
+        outR0 = 0UL
+        outR1 = 0UL
+        var vmo uint64 = 0UL
+        if !SipServiceProtocol.RecvHandleBlocking(ep, out vmo) {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        if a0 == 0UL || a0 > MaxPayloadMapBytes {
+            let _ = SipAbi.CapRevoke(vmo, 1UL)
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let reqMap = if a1 != 0UL {
+            a1
+        } else {
+            a0
+        }
+        let mapBytes = NormalizeMapBytes(reqMap, 65536UL)
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, vmo, ClientPayloadBase, 0UL, mapBytes, SipAbi.ProtRead, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(vmo, 1UL)
+            return SipServiceProtocol.RpcErrDenied
+        }
+        let replaceExisting = (fl & 1U) != 0U
+        let res = X509WebPkiVerifier.LoadCaBundleFromMem(ClientPayloadBase, uint32(a0), replaceExisting)
+        let _ = SipAbi.VmoUnmap(0UL, vmo, ClientPayloadBase, 0UL, mapBytes)
+        let _ = SipAbi.CapRevoke(vmo, 1UL)
+        if res < 0 {
+            return res
+        }
+        outR0 = uint64(res)
+        outR1 = uint64(X509WebPkiVerifier.RootCaCount)
+        return SipServiceProtocol.RpcOk
     }
 
     /// Populates <see cref="_rootCaPub"/> from either the caller-pinned key at PinnedKeyRingOffset or the built-in deterministic Ed25519 trust anchor.
@@ -718,6 +1221,8 @@ public shared class NetworkProgram {
     /// Closes one client session slot and unmaps its session ring VMO grant.
     /// @param slot Zero-based client session slot index.
     private func CloseClientSlot(slot int32) void {
+        HttpsClient.CloseStreamForClient(slot)
+        TcpConnection.CloseAllForClient(slot)
         if _clientEp[slot] != 0UL {
             let _ = SipAbi.CapRevoke(_clientEp[slot], 0UL)
             _clientEp[slot] = 0UL

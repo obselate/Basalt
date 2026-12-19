@@ -961,6 +961,8 @@ public shared class PkgCommandHandler {
             return false
         }
 
+        let _ = TryLoadSystemCaBundle(exec, netEp)
+
         if !SipServiceProtocol.WriteRingPathSlice(PkgNetRingVaddr, line, hostOff, hostLen) ||
             uint32(pathLen) > InputNetworkProtocol
             .UrlPathMaxBytes {
@@ -1029,6 +1031,74 @@ public shared class PkgCommandHandler {
         outVmo = dlVmo
         outBytes = r0
         return true
+    }
+
+    /// Loads `/system/keys/ca-bundle.der` into NET.IP's WebPKI trust store when present on BasaltFS.
+    /// @param exec Owning CommandExecutor.
+    /// @param netEp Connected NET.IP client session endpoint.
+    /// @returns True when a DER CA bundle was found and loaded.
+    private func TryLoadSystemCaBundle(exec CommandExecutor, netEp uint64) bool {
+        let pathBuf = [32]uint8{}
+        var pLen int32 = 0
+        TextBuf.AppendLiteral(pathBuf, ref pLen, 32, "/system/keys/ca-bundle.der")
+        var pIno uint32 = 0U
+        var ino uint32 = 0U
+        var k uint32 = 0U
+        var b uint64 = 0UL
+        var lOff int32 = 0
+        var lLen int32 = 0
+        if !exec.ResolvePathUtf8(pathBuf, 0, pLen, out pIno, out ino, out k, out b, out lOff, out lLen) ||
+            ino == 0U ||
+            k != 2U ||
+            b == 0UL ||
+            b > MaxHttpsBpkgBytes {
+            return false
+        }
+        var roVmo uint64 = 0UL
+        var fileBytes uint64 = 0UL
+        if !PicoProcessLauncher.FsReadRoVmo(exec.Ctx, ino, out roVmo, out fileBytes) ||
+            roVmo == 0UL ||
+            fileBytes == 0UL {
+            if roVmo != 0UL {
+                let _ = SipAbi.CapRevoke(roVmo, 1UL)
+            }
+            return false
+        }
+        var roGrant uint64 = 0UL
+        let grantRights = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoGrant(roVmo, grantRights, out roGrant) != 0L || !SipServiceProtocol.SendHandleBlocking(
+            netEp,
+            roGrant
+        ) {
+            if roGrant != 0UL {
+                let _ = SipAbi.CapRevoke(roGrant, 1UL)
+            }
+            let _ = SipAbi.CapRevoke(roVmo, 1UL)
+            return false
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            PkgNetRingVaddr,
+            InputNetworkProtocol.NetOpLoadCaBundle,
+            0U,
+            exec.Ctx.AllocReqId(),
+            fileBytes,
+            fileBytes,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let _ = SipAbi.CapRevoke(roVmo, 1UL)
+        return st == SipServiceProtocol.RpcOk && r0 > 0UL
     }
 
     /// Closes an ephemeral NET.IP session endpoint and unmaps its 4 KB ring VMO.

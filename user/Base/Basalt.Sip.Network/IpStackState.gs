@@ -25,6 +25,15 @@ public shared class IpStackState {
     /// Granted DHCPv4 lease duration in seconds (0 while using static defaults).
     public var DhcpLeaseSeconds uint32 = 0U
 
+    /// Active DHCPv4 server IPv4 address used for RFC 2131 T1 unicast renewal.
+    public var DhcpServerIpv4 uint32 = 0U
+
+    /// UTC timestamp in seconds when the current DHCPv4 lease was acquired or renewed.
+    public var DhcpAcquiredUtcSec uint64 = 0UL
+
+    /// Number of successful RFC 2131 DHCPv4 lease renewals completed since boot.
+    public var DhcpRenewCount uint32 = 0U
+
     /// True once DHCPv4 completed a full DISCOVER/OFFER/REQUEST/ACK handshake.
     public var DhcpConfigured bool = false
 
@@ -33,6 +42,30 @@ public shared class IpStackState {
 
     /// Lower 64 bits of the local IPv6 EUI-64 interface identifier derived from the NIC MAC address.
     public var LocalIpv6Lo uint64 = 0UL
+
+    /// Upper 64 bits of the SLAAC global unicast IPv6 /64 prefix learned from Router Advertisements.
+    public var GlobalIpv6Hi uint64 = 0UL
+
+    /// Lower 64 bits of the SLAAC global unicast IPv6 address (EUI-64 interface identifier).
+    public var GlobalIpv6Lo uint64 = 0UL
+
+    /// True once ICMPv6 SLAAC configured a valid global unicast IPv6 prefix.
+    public var GlobalIpv6Valid bool = false
+
+    /// Upper 64 bits of the default IPv6 router link-local address learned from Router Advertisements.
+    public var Ipv6RouterHi uint64 = 0UL
+
+    /// Lower 64 bits of the default IPv6 router link-local address.
+    public var Ipv6RouterLo uint64 = 0UL
+
+    /// 48-bit Ethernet MAC address of the default IPv6 router.
+    public var Ipv6RouterMac uint64 = 0UL
+
+    /// Upper 64 bits of the recursive IPv6 DNS server learned from RDNSS (RFC 8106).
+    public var Ipv6DnsHi uint64 = 0UL
+
+    /// Lower 64 bits of the recursive IPv6 DNS server learned from RDNSS (RFC 8106).
+    public var Ipv6DnsLo uint64 = 0UL
 
     /// Monotonic IPv4 packet identification counter.
     private var _ipIdent uint16 = 1U
@@ -71,12 +104,23 @@ public shared class IpStackState {
         GatewayIpv4 = InputNetworkProtocol.GatewayIpv4
         DnsServerIpv4 = 0x0A000203U
         DhcpLeaseSeconds = 0U
+        DhcpServerIpv4 = 0U
+        DhcpAcquiredUtcSec = 0UL
+        DhcpRenewCount = 0U
         DhcpConfigured = false
         _ipIdent = 1U
         _dhcpXid = 0xBA5A1701U
         _nextEphemeralPort = 49152U
         LocalIpv6Hi = 0xFE80000000000000UL
         LocalIpv6Lo = DeriveEui64FromMac(NetLinkManager.Mac48)
+        GlobalIpv6Hi = 0UL
+        GlobalIpv6Lo = 0UL
+        GlobalIpv6Valid = false
+        Ipv6RouterHi = 0UL
+        Ipv6RouterLo = 0UL
+        Ipv6RouterMac = 0UL
+        Ipv6DnsHi = 0UL
+        Ipv6DnsLo = 0UL
         ClearArpCache()
         var i int32 = 0
         while i < NdCacheSize {
@@ -306,6 +350,14 @@ public shared class IpStackState {
                     } else {
                         offerLease
                     }
+                    DhcpServerIpv4 = if srv != 0U {
+                        srv
+                    } else if serverIp != 0U {
+                        serverIp
+                    } else {
+                        GatewayIpv4
+                    }
+                    DhcpAcquiredUtcSec = UtcWallClock.NowUnixSeconds()
                     DhcpConfigured = true
                     if (LocalIpv4 & SubnetMask) != oldNet {
                         ClearArpCache()
@@ -325,6 +377,283 @@ public shared class IpStackState {
             attempt = attempt + 1U
         }
         return false
+    }
+
+    /// Executes an RFC 2131 DHCPv4 T1 unicast or T2 broadcast lease renewal and updates local IPv4 lease timestamps.
+    /// @param force True to force immediate renewal regardless of elapsed T1 timer.
+    /// @param outLeaseSeconds Receives the renewed lease duration in seconds.
+    /// @returns True when the DHCPv4 server confirmed renewal with a DHCPACK.
+    public func DhcpRenew(force bool, out outLeaseSeconds uint32) bool {
+        outLeaseSeconds = 0U
+        if !DhcpConfigured || LocalIpv4 == 0U {
+            if force {
+                return DhcpConfigure(out outLeaseSeconds)
+            }
+            return false
+        }
+        let nowSec = UtcWallClock.NowUnixSeconds()
+        let elapsed = if nowSec >= DhcpAcquiredUtcSec {
+            nowSec - DhcpAcquiredUtcSec
+        } else {
+            0UL
+        }
+        let t1 = uint64(DhcpLeaseSeconds / 2U)
+        if !force && (DhcpLeaseSeconds < 4U || elapsed < t1) {
+            return false
+        }
+        let t2 = uint64((DhcpLeaseSeconds * 7U) / 8U)
+        var tryIdx uint32 = 0U
+        while tryIdx < 2U {
+            let useUnicast = (tryIdx == 0U) && (force || elapsed < t2) && DhcpServerIpv4 != 0U
+            let xid = _dhcpXid
+            _dhcpXid = _dhcpXid + 1U
+            if SendDhcpRenewRequest(xid, useUnicast) {
+                var loops uint32 = 0U
+                while loops < 24U {
+                    var ethPtr uint64 = 0UL
+                    var ethLen uint32 = 0U
+                    var descIdx uint16 = 0U
+                    if !NetLinkManager.WaitForRxFrameTimed(400UL, out ethPtr, out ethLen, out descIdx) {
+                        break
+                    }
+                    var msgType uint8 = 0U
+                    var yiaddr uint32 = 0U
+                    var srv uint32 = 0U
+                    var msk uint32 = 0U
+                    var gw uint32 = 0U
+                    var dns uint32 = 0U
+                    var lease uint32 = 0U
+                    if TryParseDhcpReply(
+                        ethPtr,
+                        ethLen,
+                        xid,
+                        out msgType,
+                        out yiaddr,
+                        out srv,
+                        out msk,
+                        out gw,
+                        out dns,
+                        out lease
+                    ) &&
+                        msgType == 5U &&
+                        yiaddr != 0U {
+                        LocalIpv4 = yiaddr
+                        if msk != 0U {
+                            SubnetMask = msk
+                        }
+                        if gw != 0U {
+                            GatewayIpv4 = gw
+                        }
+                        if dns != 0U {
+                            DnsServerIpv4 = dns
+                        }
+                        if lease != 0U {
+                            DhcpLeaseSeconds = lease
+                        }
+                        if srv != 0U {
+                            DhcpServerIpv4 = srv
+                        }
+                        DhcpAcquiredUtcSec = UtcWallClock.NowUnixSeconds()
+                        DhcpRenewCount = DhcpRenewCount + 1U
+                        outLeaseSeconds = DhcpLeaseSeconds
+                        NetLinkManager.RecycleRxBuffer(descIdx)
+                        return true
+                    }
+                    let _ = HandleBackgroundFrame(ethPtr, ethLen)
+                    NetLinkManager.RecycleRxBuffer(descIdx)
+                    loops = loops + 1U
+                }
+            }
+            tryIdx = tryIdx + 1U
+        }
+        return false
+    }
+
+    /// Checks whether the active DHCPv4 lease has reached its T1 renewal threshold and triggers a non-blocking renewal attempt when due.
+    public func DhcpRenewIfDue() void {
+        if !DhcpConfigured || DhcpLeaseSeconds < 4U {
+            return
+        }
+        let nowSec = UtcWallClock.NowUnixSeconds()
+        if nowSec <= DhcpAcquiredUtcSec {
+            return
+        }
+        let elapsed = nowSec - DhcpAcquiredUtcSec
+        if elapsed >= uint64(DhcpLeaseSeconds / 2U) {
+            var lease uint32 = 0U
+            let _ = DhcpRenew(false, out lease)
+        }
+    }
+
+    /// Returns true when <paramref name="hi"/> belongs to the IPv6 link-local prefix `fe80::/10`.
+    /// @param hi Upper 64 bits of an IPv6 address.
+    /// @returns True when link-local.
+    public func IsLinkLocalIpv6(hi uint64) bool ->
+    (hi & 0xFFC0000000000000UL) == 0xFE80000000000000UL
+
+    /// Returns true when (<paramref name="hi"/>, <paramref name="lo"/>) matches either the local link-local or SLAAC global unicast IPv6 address.
+    /// @param hi Upper 64 bits of the IPv6 address.
+    /// @param lo Lower 64 bits of the IPv6 address.
+    /// @returns True when addressed to this host.
+    public func IsLocalIpv6(hi uint64, lo uint64) bool {
+        if hi == LocalIpv6Hi && lo == LocalIpv6Lo {
+            return true
+        }
+        return GlobalIpv6Valid && hi == GlobalIpv6Hi && lo == GlobalIpv6Lo
+    }
+
+    /// Selects the RFC 6724 source IPv6 address for reaching <paramref name="dstHi"/> (global unicast when configured and destination is non-link-local).
+    /// @param dstHi Upper 64 bits of the target IPv6 destination address.
+    /// @param outSrcHi Receives the selected source upper 64 bits.
+    /// @param outSrcLo Receives the selected source lower 64 bits.
+    public func SelectSourceIpv6(dstHi uint64, out outSrcHi uint64, out outSrcLo uint64) void {
+        if GlobalIpv6Valid && !IsLinkLocalIpv6(dstHi) {
+            outSrcHi = GlobalIpv6Hi
+            outSrcLo = GlobalIpv6Lo
+            return
+        }
+        outSrcHi = LocalIpv6Hi
+        outSrcLo = LocalIpv6Lo
+    }
+
+    /// Resolves the 48-bit Ethernet next-hop MAC for an IPv6 destination, routing off-link global addresses via the SLAAC default router.
+    /// @param dstHi Upper 64 bits of destination IPv6 address.
+    /// @param dstLo Lower 64 bits of destination IPv6 address.
+    /// @param outMac48 Receives the resolved next-hop 48-bit MAC address.
+    /// @returns True when a next-hop MAC was resolved.
+    public func ResolveIpv6NextHop(dstHi uint64, dstLo uint64, out outMac48 uint64) bool {
+        outMac48 = 0UL
+        let onLink = IsLinkLocalIpv6(dstHi) || (GlobalIpv6Valid && dstHi == GlobalIpv6Hi)
+        if onLink {
+            return ResolveIpv6Neighbor(dstHi, dstLo, out outMac48)
+        }
+        if Ipv6RouterMac != 0UL {
+            outMac48 = Ipv6RouterMac
+            return true
+        }
+        if Ipv6RouterHi != 0UL {
+            if ResolveIpv6Neighbor(Ipv6RouterHi, Ipv6RouterLo, out outMac48) {
+                Ipv6RouterMac = outMac48
+                return true
+            }
+        }
+        return ResolveIpv6Neighbor(dstHi, dstLo, out outMac48)
+    }
+
+    /// Transmits ICMPv6 Router Solicitations (Type 133) to `ff02::2` and awaits a Router Advertisement (Type 134) to configure SLAAC global IPv6 prefix, default router, and RDNSS.
+    /// @returns True when a valid /64 global unicast prefix was configured.
+    public func ConfigureIpv6Slaac() bool {
+        let allRoutersHi uint64 = 0xFF02000000000000UL
+        let allRoutersLo uint64 = 2UL
+        let mcastMac uint64 = 0x33UL | (0x33UL << 8) | (0x02UL << 40)
+        let tx = NetLinkManager.TxBuildScratchVirt
+        let rsLen uint32 = 16U
+
+        var attempt uint32 = 0U
+        while attempt < 3U {
+            WriteEthIpv6Header(tx, mcastMac, LocalIpv6Hi, LocalIpv6Lo, allRoutersHi, allRoutersLo, 58U, rsLen, 255U)
+            let rs = tx + 54UL
+            SipAbi.MemZero(rs, 16UL)
+            SipAbi.WriteU8(rs + 0UL, 133U)
+            SipAbi.WriteU8(rs + 1UL, 0U)
+            SipAbi.WriteU8(rs + 8UL, 1U)
+            SipAbi.WriteU8(rs + 9UL, 1U)
+            WriteMac48(rs + 10UL, NetLinkManager.Mac48)
+            WriteBe16(
+                rs + 2UL,
+                ComputeIpv6TransportChecksum(LocalIpv6Hi, LocalIpv6Lo, allRoutersHi, allRoutersLo, 58U, rs, rsLen)
+            )
+            if !NetLinkManager.TransmitFrame(tx, 54U + rsLen) {
+                return false
+            }
+
+            var waitLoops uint32 = 0U
+            while waitLoops < 20U {
+                var ethPtr uint64 = 0UL
+                var ethLen uint32 = 0U
+                var descIdx uint16 = 0U
+                if !NetLinkManager.WaitForRxFrameTimed(250UL, out ethPtr, out ethLen, out descIdx) {
+                    break
+                }
+                if ProcessRouterAdvertisement(ethPtr, ethLen) && GlobalIpv6Valid {
+                    NetLinkManager.RecycleRxBuffer(descIdx)
+                    return true
+                }
+                let _ = HandleBackgroundFrame(ethPtr, ethLen)
+                NetLinkManager.RecycleRxBuffer(descIdx)
+                waitLoops = waitLoops + 1U
+            }
+            attempt = attempt + 1U
+        }
+        return GlobalIpv6Valid
+    }
+
+    /// Parses an incoming ICMPv6 Router Advertisement (Type 134), updating global SLAAC prefix, default router link-layer address, and RDNSS server.
+    /// @param ethPtr Mapped virtual address of received Ethernet frame.
+    /// @param ethLen Exact byte length of received Ethernet frame.
+    /// @returns True when the frame was a valid ICMPv6 Router Advertisement.
+    public func ProcessRouterAdvertisement(ethPtr uint64, ethLen uint32) bool {
+        if ethLen < 70U || ReadBe16(ethPtr + 12UL) != 0x86DDU || SipAbi.ReadU8(ethPtr + 20UL) != 58U {
+            return false
+        }
+        let payLen = uint32(ReadBe16(ethPtr + 18UL))
+        if payLen < 16U || (54U + payLen) > ethLen {
+            return false
+        }
+        let rxIcmp = ethPtr + 54UL
+        if SipAbi.ReadU8(rxIcmp + 0UL) != 134U {
+            return false
+        }
+        let srcHi = ReadBe64(ethPtr + 22UL)
+        let srcLo = ReadBe64(ethPtr + 30UL)
+        var routerMac = ReadMac48(ethPtr + 6UL)
+
+        var optOff uint32 = 16U
+        while (optOff + 2U) <= payLen {
+            let optType = SipAbi.ReadU8(rxIcmp + uint64(optOff))
+            let optUnits = uint32(SipAbi.ReadU8(rxIcmp + uint64(optOff) + 1UL))
+            if optUnits == 0U {
+                break
+            }
+            let optBytes = optUnits * 8U
+            if (optOff + optBytes) > payLen {
+                break
+            }
+            let optAddr = rxIcmp + uint64(optOff)
+            if optType == 1U && optBytes >= 8U {
+                let sllao = ReadMac48(optAddr + 2UL)
+                if sllao != 0UL {
+                    routerMac = sllao
+                }
+            } else if optType == 3U && optBytes >= 32U {
+                let prefixLen = SipAbi.ReadU8(optAddr + 2UL)
+                let pFlags = SipAbi.ReadU8(optAddr + 3UL)
+                let prefHi = ReadBe64(optAddr + 16UL)
+                if prefixLen == 64U && (pFlags & 0x40U) != 0U && prefHi != 0UL && !IsLinkLocalIpv6(prefHi) {
+                    GlobalIpv6Hi = prefHi
+                    GlobalIpv6Lo = LocalIpv6Lo
+                    GlobalIpv6Valid = true
+                }
+            } else if optType == 25U && optBytes >= 24U {
+                let dnsHi = ReadBe64(optAddr + 8UL)
+                let dnsLo = ReadBe64(optAddr + 16UL)
+                if dnsHi != 0UL || dnsLo != 0UL {
+                    Ipv6DnsHi = dnsHi
+                    Ipv6DnsLo = dnsLo
+                }
+            }
+            optOff = optOff + optBytes
+        }
+
+        if srcHi != 0UL {
+            Ipv6RouterHi = srcHi
+            Ipv6RouterLo = srcLo
+            if routerMac != 0UL {
+                Ipv6RouterMac = routerMac
+                InsertNdCache(srcHi, srcLo, routerMac)
+            }
+        }
+        return true
     }
 
     /// Resolves the 48-bit Ethernet MAC address for link-local IPv6 peer (<paramref name="dstHi"/>, <paramref name="dstLo"/>) via RFC 4861 Neighbor Discovery.
@@ -423,13 +752,16 @@ public shared class IpStackState {
         outRxSeq = 0UL
         outPeerMac = 0UL
         var dstMac uint64 = 0UL
-        if !ResolveIpv6Neighbor(dstHi, dstLo, out dstMac) {
+        if !ResolveIpv6NextHop(dstHi, dstLo, out dstMac) {
             return false
         }
+        var srcHi uint64 = 0UL
+        var srcLo uint64 = 0UL
+        SelectSourceIpv6(dstHi, out srcHi, out srcLo)
 
         let tx = NetLinkManager.TxBuildScratchVirt
         let icmpLen uint32 = 16U
-        WriteEthIpv6Header(tx, dstMac, LocalIpv6Hi, LocalIpv6Lo, dstHi, dstLo, 58U, icmpLen, 64U)
+        WriteEthIpv6Header(tx, dstMac, srcHi, srcLo, dstHi, dstLo, 58U, icmpLen, 64U)
         let icmp = tx + 54UL
         SipAbi.WriteU8(icmp + 0UL, 128U)
         SipAbi.WriteU8(icmp + 1UL, 0U)
@@ -437,7 +769,7 @@ public shared class IpStackState {
         WriteBe16(icmp + 4UL, 0xBA5AU)
         WriteBe16(icmp + 6UL, seq)
         SipAbi.WriteU64(icmp + 8UL, 0x544C415341423630UL)
-        WriteBe16(icmp + 2UL, ComputeIpv6TransportChecksum(LocalIpv6Hi, LocalIpv6Lo, dstHi, dstLo, 58U, icmp, icmpLen))
+        WriteBe16(icmp + 2UL, ComputeIpv6TransportChecksum(srcHi, srcLo, dstHi, dstLo, 58U, icmp, icmpLen))
 
         if !NetLinkManager.TransmitFrame(tx, 54U + icmpLen) {
             return false
@@ -522,45 +854,47 @@ public shared class IpStackState {
             let srcHi = ReadBe64(ethPtr + 22UL)
             let srcLo = ReadBe64(ethPtr + 30UL)
             let srcMac = ReadMac48(ethPtr + 6UL)
+            if icmpType == 134U {
+                return ProcessRouterAdvertisement(ethPtr, ethLen)
+            }
             if icmpType == 135U && ethLen >= 78U {
                 let targetHi = ReadBe64(rxIcmp + 8UL)
                 let targetLo = ReadBe64(rxIcmp + 16UL)
-                if targetHi == LocalIpv6Hi && targetLo == LocalIpv6Lo {
+                if IsLocalIpv6(targetHi, targetLo) {
                     if srcMac != 0UL && srcHi != 0UL {
                         InsertNdCache(srcHi, srcLo, srcMac)
                     }
                     let tx = NetLinkManager.TxBuildScratchVirt
                     let naLen uint32 = 32U
-                    WriteEthIpv6Header(tx, srcMac, LocalIpv6Hi, LocalIpv6Lo, srcHi, srcLo, 58U, naLen, 255U)
+                    WriteEthIpv6Header(tx, srcMac, targetHi, targetLo, srcHi, srcLo, 58U, naLen, 255U)
                     let na = tx + 54UL
                     SipAbi.MemZero(na, 32UL)
                     SipAbi.WriteU8(na + 0UL, 136U)
                     SipAbi.WriteU8(na + 1UL, 0U)
                     WriteBe32(na + 4UL, 0x60000000U)
-                    WriteBe64(na + 8UL, LocalIpv6Hi)
-                    WriteBe64(na + 16UL, LocalIpv6Lo)
+                    WriteBe64(na + 8UL, targetHi)
+                    WriteBe64(na + 16UL, targetLo)
                     SipAbi.WriteU8(na + 24UL, 2U)
                     SipAbi.WriteU8(na + 25UL, 1U)
                     WriteMac48(na + 26UL, NetLinkManager.Mac48)
-                    WriteBe16(
-                        na + 2UL,
-                        ComputeIpv6TransportChecksum(LocalIpv6Hi, LocalIpv6Lo, srcHi, srcLo, 58U, na, naLen)
-                    )
+                    WriteBe16(na + 2UL, ComputeIpv6TransportChecksum(targetHi, targetLo, srcHi, srcLo, 58U, na, naLen))
                     let _ = NetLinkManager.TransmitFrame(tx, 54U + naLen)
                     return true
                 }
             }
             if icmpType == 128U {
+                let dstHi = ReadBe64(ethPtr + 38UL)
+                let dstLo = ReadBe64(ethPtr + 46UL)
                 let payLen = uint32(ReadBe16(ethPtr + 18UL))
-                if payLen >= 8U && payLen <= 1452U && (54U + payLen) <= ethLen {
+                if IsLocalIpv6(dstHi, dstLo) && payLen >= 8U && payLen <= 1452U && (54U + payLen) <= ethLen {
                     let tx = NetLinkManager.TxBuildScratchVirt
-                    WriteEthIpv6Header(tx, srcMac, LocalIpv6Hi, LocalIpv6Lo, srcHi, srcLo, 58U, payLen, 64U)
+                    WriteEthIpv6Header(tx, srcMac, dstHi, dstLo, srcHi, srcLo, 58U, payLen, 64U)
                     SipAbi.MemCopy(tx + 54UL, rxIcmp, uint64(payLen))
                     SipAbi.WriteU8(tx + 54UL, 129U)
                     WriteBe16(tx + 56UL, 0U)
                     WriteBe16(
                         tx + 56UL,
-                        ComputeIpv6TransportChecksum(LocalIpv6Hi, LocalIpv6Lo, srcHi, srcLo, 58U, tx + 54UL, payLen)
+                        ComputeIpv6TransportChecksum(dstHi, dstLo, srcHi, srcLo, 58U, tx + 54UL, payLen)
                     )
                     let _ = NetLinkManager.TransmitFrame(tx, 54U + payLen)
                     return true
@@ -922,6 +1256,80 @@ public shared class IpStackState {
         WriteBe16(udp + 4UL, uint16(udpLen))
         WriteBe16(udp + 6UL, 0U)
         let csum = ComputeIpv4TransportChecksum(0U, 0xFFFFFFFFU, 17U, udp, udpLen)
+        WriteBe16(
+            udp + 6UL,
+            if csum == 0U {
+                0xFFFFU
+            } else {
+                csum
+            }
+        )
+        return NetLinkManager.TransmitFrame(tx, 34U + udpLen)
+    }
+
+    /// Builds and transmits an RFC 2131 DHCPv4 RENEWING (unicast) or REBINDING (broadcast) DHCPREQUEST with `ciaddr` set to <see cref="LocalIpv4"/>.
+    /// @param xid 32-bit DHCP transaction ID.
+    /// @param unicast True to transmit unicast to <see cref="DhcpServerIpv4"/>, false to broadcast to `255.255.255.255`.
+    /// @returns True when the renewal frame transmitted cleanly.
+    private func SendDhcpRenewRequest(xid uint32, unicast bool) bool {
+        var dstMac uint64 = 0x0000FFFFFFFFFFFFUL
+        var dstIp uint32 = 0xFFFFFFFFU
+        if unicast && DhcpServerIpv4 != 0U {
+            var resolvedMac uint64 = 0UL
+            if !ResolveArp(DhcpServerIpv4, out resolvedMac) {
+                return false
+            }
+            dstMac = resolvedMac
+            dstIp = DhcpServerIpv4
+        }
+
+        let tx = NetLinkManager.TxBuildScratchVirt
+        SipAbi.MemZero(tx, 512UL)
+        let dhcp = tx + 42UL
+        SipAbi.WriteU8(dhcp + 0UL, 1U)
+        SipAbi.WriteU8(dhcp + 1UL, 1U)
+        SipAbi.WriteU8(dhcp + 2UL, 6U)
+        SipAbi.WriteU8(dhcp + 3UL, 0U)
+        WriteBe32(dhcp + 4UL, xid)
+        let renewFlags uint16 = if unicast {
+            0U
+        } else {
+            0x8000U
+        }
+        WriteBe16(dhcp + 10UL, renewFlags)
+        WriteBe32(dhcp + 12UL, LocalIpv4)
+        WriteMac48(dhcp + 28UL, NetLinkManager.Mac48)
+        WriteBe32(dhcp + 236UL, 0x63825363U)
+
+        var opt uint64 = 240UL
+        SipAbi.WriteU8(dhcp + opt, 53U)
+        SipAbi.WriteU8(dhcp + opt + 1UL, 1U)
+        SipAbi.WriteU8(dhcp + opt + 2UL, 3U)
+        opt = opt + 3UL
+
+        SipAbi.WriteU8(dhcp + opt, 55U)
+        SipAbi.WriteU8(dhcp + opt + 1UL, 4U)
+        SipAbi.WriteU8(dhcp + opt + 2UL, 1U)
+        SipAbi.WriteU8(dhcp + opt + 3UL, 3U)
+        SipAbi.WriteU8(dhcp + opt + 4UL, 6U)
+        SipAbi.WriteU8(dhcp + opt + 5UL, 51U)
+        opt = opt + 6UL
+
+        SipAbi.WriteU8(dhcp + opt, 255U)
+        opt = opt + 1UL
+        let dhcpLen = if opt < 300UL {
+            300U
+        } else {
+            uint32(opt)
+        }
+        let udpLen = 8U + dhcpLen
+        WriteEthIpv4HeaderWithSrc(tx, dstMac, LocalIpv4, dstIp, 17U, udpLen)
+        let udp = tx + 34UL
+        WriteBe16(udp + 0UL, 68U)
+        WriteBe16(udp + 2UL, 67U)
+        WriteBe16(udp + 4UL, uint16(udpLen))
+        WriteBe16(udp + 6UL, 0U)
+        let csum = ComputeIpv4TransportChecksum(LocalIpv4, dstIp, 17U, udp, udpLen)
         WriteBe16(
             udp + 6UL,
             if csum == 0U {
