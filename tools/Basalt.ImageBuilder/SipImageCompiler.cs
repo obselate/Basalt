@@ -645,6 +645,20 @@ namespace Basalt.ImageBuilder
                 iwlwifiOutExe,
                 runProcess);
 
+            BuildSdkSamples(
+                repoRoot,
+                ilcPath,
+                objDir,
+                sdkInputs,
+                sipHeapDll,
+                sipRuntimeDll,
+                zeroCoreDll,
+                sysRuntimeDll,
+                sysInteropDll,
+                sipAbiObj,
+                noIncremental,
+                runProcess);
+
             BuildGuestBinaries(repoRoot, objDir, guestElfOut, guestPeOut, runProcess);
             BuildVulkanGuestApps(repoRoot, objDir, appElfOut, appPeOut, runProcess);
             BuildWindowedGuestApps(repoRoot, objDir, appRustOut, appCElfOut, appCWinOut, sceneDllOut, runProcess);
@@ -660,6 +674,65 @@ namespace Basalt.ImageBuilder
                 addonCpDllOut,
                 appDx12ExeOut,
                 runProcess);
+        }
+
+        /// <summary>Builds and NativeAOT-links the C# and G# SDK sample projects under samples/ against Basalt.Sdk.Abi and Basalt.Sdk.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="ilcPath">Resolved path to the ilc 11.0.0 compiler executable.</param>
+        /// <param name="objDir">Intermediate object and sample executable output directory.</param>
+        /// <param name="sdkInputs">Extra public SDK DLL inputs (Basalt.Sdk.Abi.dll and Basalt.Sdk.dll).</param>
+        /// <param name="sipHeapDll">Path to Basalt.Sip.Heap.dll.</param>
+        /// <param name="sipRuntimeDll">Path to Basalt.Sip.Runtime.dll.</param>
+        /// <param name="zeroCoreDll">Path to Basalt.ZeroCore.dll.</param>
+        /// <param name="sysRuntimeDll">Path to System.Runtime.dll type-forward facade.</param>
+        /// <param name="sysInteropDll">Path to System.Runtime.InteropServices.dll type-forward facade.</param>
+        /// <param name="sipAbiObj">Compiled x64 sip_abi.obj trampoline.</param>
+        /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
+        /// <param name="runProcess">Process runner callback.</param>
+        private static void BuildSdkSamples(
+            string repoRoot,
+            string ilcPath,
+            string objDir,
+            string[] sdkInputs,
+            string sipHeapDll,
+            string sipRuntimeDll,
+            string zeroCoreDll,
+            string sysRuntimeDll,
+            string sysInteropDll,
+            string sipAbiObj,
+            bool noIncremental,
+            Action<string, string[], string> runProcess)
+        {
+            string samplesOutDir = Path.Combine(objDir, "samples");
+            Directory.CreateDirectory(samplesOutDir);
+
+            string helloProj = Path.Combine(repoRoot, "samples", "HelloApp", "HelloApp.csproj");
+            string echoProj = Path.Combine(repoRoot, "samples", "EchoService", "EchoService.gsproj");
+            string drvProj = Path.Combine(repoRoot, "samples", "MinimalDriver", "MinimalDriver.csproj");
+
+            BuildDotnetProject(helloProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(echoProj, repoRoot, noIncremental, runProcess);
+            BuildDotnetProject(drvProj, repoRoot, noIncremental, runProcess);
+
+            string helloDll = Path.Combine(repoRoot, "samples", "HelloApp", "bin", "Release", "net11.0", "Basalt.Sample.HelloApp.dll");
+            string echoDll = Path.Combine(repoRoot, "samples", "EchoService", "bin", "Release", "net11.0", "Basalt.Sample.EchoService.dll");
+            string drvDll = Path.Combine(repoRoot, "samples", "MinimalDriver", "bin", "Release", "net11.0", "Basalt.Sample.MinimalDriver.dll");
+
+            string helloObj = Path.Combine(samplesOutDir, "Basalt.Sample.HelloApp.obj");
+            string echoObj = Path.Combine(samplesOutDir, "Basalt.Sample.EchoService.obj");
+            string drvObj = Path.Combine(samplesOutDir, "Basalt.Sample.MinimalDriver.obj");
+
+            CompileAndLinkSip(
+                repoRoot, ilcPath, helloDll, sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                helloObj, [helloObj, sipAbiObj], "0x140000000", Path.Combine(samplesOutDir, "HELLOAPP.EXE"), runProcess);
+
+            CompileAndLinkSip(
+                repoRoot, ilcPath, echoDll, sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                echoObj, [echoObj, sipAbiObj], "0x140000000", Path.Combine(samplesOutDir, "ECHOSVC.EXE"), runProcess);
+
+            CompileAndLinkSip(
+                repoRoot, ilcPath, drvDll, sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                drvObj, [drvObj, sipAbiObj], "0x140000000", Path.Combine(samplesOutDir, "MINDRV.EXE"), runProcess);
         }
 
         /// <summary>Assembles and links unmodified static Linux ELF64 and Windows PE32+ Stage 4 guest test binaries.</summary>

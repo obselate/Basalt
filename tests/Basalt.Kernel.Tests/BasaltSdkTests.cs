@@ -3,6 +3,8 @@ using System.Text;
 using Basalt.Kernel.Capabilities;
 using Basalt.Sdk;
 using Basalt.Sdk.Abi;
+using Basalt.Sdk.Driver;
+using Basalt.Sip.Common;
 
 namespace Basalt.Kernel.Tests
 {
@@ -16,7 +18,9 @@ namespace Basalt.Kernel.Tests
             VerifySha256AndHmacKats();
             VerifyConstantTimeEquals();
             VerifyUtcClockFormatting();
-            Console.WriteLine("[HOST-TEST] Basalt.Sdk.Abi + Basalt.Sdk Layer-1 CLR/crypto/clock checks ok");
+            VerifyVaAllocator();
+            VerifyBlockAndFsDriverHosts();
+            Console.WriteLine("[HOST-TEST] Basalt.Sdk.Abi + Basalt.Sdk Layers 1-3 CLR/crypto/clock/driver checks ok");
         }
 
         /// <summary>Verifies every `BasaltStatus` code in `Basalt.Sdk.Abi` matches Ring-0 `KernelStatus` numerically.</summary>
@@ -80,6 +84,189 @@ namespace Basalt.Kernel.Tests
             Assert(n == 20, "FormatIso8601Utc expected 20 bytes");
             string iso = Encoding.ASCII.GetString(buf, 0, n);
             Assert(iso == "2026-12-18T22:30:45Z", $"ISO-8601 UTC round-trip mismatch: {iso}");
+        }
+
+        /// <summary>Verifies <see cref="BasaltVaAllocator"/> alignment, non-overlap, and 64 KB scratch-slot reuse.</summary>
+        private static void VerifyVaAllocator()
+        {
+            ulong a = BasaltVaAllocator.Allocate(4096UL);
+            ulong b = BasaltVaAllocator.Allocate(4096UL);
+            ulong big = BasaltVaAllocator.Allocate(2097152UL, 2097152UL);
+            Assert(a >= BasaltVaAllocator.WindowBase && b > a, "VA allocator must advance monotonically");
+            Assert((big & 0x1FFFFFUL) == 0UL, "VA allocator must honor 2 MB alignment");
+            BasaltVaAllocator.Release(a, 4096UL);
+            ulong reused = BasaltVaAllocator.Allocate(4096UL);
+            Assert(reused == a, "VA allocator must recycle freed 64 KB scratch slots");
+        }
+
+        /// <summary>Verifies <see cref="BlockDriverHost"/> and <see cref="FsDriverHost"/> RPC dispatch over mock CLR backends.</summary>
+        private static void VerifyBlockAndFsDriverHosts()
+        {
+            var blkBackend = new MockBlockBackend();
+            using var blkHost = new BlockDriverHost(blkBackend);
+            var geomReq = new ServiceRequest(0, 0UL, 0UL, SipServiceProtocol.BlkOpQueryGeometry, 0U, 1UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL);
+            RpcReply geomReply = blkHost.HandleRequest(geomReq);
+            Assert(geomReply.IsOk && geomReply.Res0 == 1024UL && geomReply.Res1 == 512UL && geomReply.Res3 == 0x545345544B4C42UL, "BlockDriverHost geometry mismatch");
+
+            var flushReq = new ServiceRequest(0, 0UL, 0UL, SipServiceProtocol.BlkOpFlush, 0U, 2UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL);
+            Assert(blkHost.HandleRequest(flushReq).IsOk && blkBackend.FlushCount == 1, "BlockDriverHost flush dispatch failed");
+
+            var fsBackend = new MockFsBackend();
+            var fsHost = new FsDriverHost(fsBackend);
+            var volReq = new ServiceRequest(0, 0UL, 0UL, SipServiceProtocol.FsOpStatVolume, 0U, 3UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL);
+            RpcReply volReply = fsHost.HandleRequest(volReq);
+            Assert(volReply.IsOk && volReply.Res0 == 512UL && volReply.Res3 == 7UL, "FsDriverHost StatVolume mismatch");
+
+            ulong inlineName = (ulong)'d' | ((ulong)'a' << 8) | ((ulong)'t' << 16) | ((ulong)'a' << 24);
+            var mkdirReq = new ServiceRequest(0, 0UL, 0UL, SipServiceProtocol.FsOpMkdir, 0U, 4UL, 1UL, 0UL, 0UL, 0UL, inlineName, 0UL);
+            RpcReply mkdirReply = fsHost.HandleRequest(mkdirReq);
+            Assert(mkdirReply.IsOk && mkdirReply.Res0 == 42UL && fsBackend.LastName == "data", "FsDriverHost inline-name Mkdir dispatch failed");
+        }
+
+        /// <summary>Minimal mock block backend verifying <see cref="BlockDriverHost"/> RPC wiring.</summary>
+        private sealed class MockBlockBackend : IBlockDeviceBackend
+        {
+            /// <summary>Initializes a new mock block backend.</summary>
+            internal MockBlockBackend()
+            {
+            }
+
+            /// <summary>Gets cumulative flush invocation count.</summary>
+            internal int FlushCount { get; private set; }
+
+            /// <summary>Returns mock 1024-sector geometry.</summary>
+            /// <returns>Mock geometry descriptor.</returns>
+            public BlockDeviceGeometry QueryGeometry() => new BlockDeviceGeometry(1024UL, 512U, 16U, 0x545345544B4C42UL);
+
+            /// <summary>Mock read handler.</summary>
+            /// <param name="startLba">Starting LBA.</param>
+            /// <param name="blockCount">Block count.</param>
+            /// <param name="destination">Destination buffer.</param>
+            /// <returns>RpcOk.</returns>
+            public int ReadBlocks(ulong startLba, uint blockCount, Span<byte> destination) => SipServiceProtocol.RpcOk;
+
+            /// <summary>Mock write handler.</summary>
+            /// <param name="startLba">Starting LBA.</param>
+            /// <param name="blockCount">Block count.</param>
+            /// <param name="source">Source buffer.</param>
+            /// <returns>RpcOk.</returns>
+            public int WriteBlocks(ulong startLba, uint blockCount, ReadOnlySpan<byte> source) => SipServiceProtocol.RpcOk;
+
+            /// <summary>Increments flush counter and returns RpcOk.</summary>
+            /// <returns>RpcOk.</returns>
+            public int Flush()
+            {
+                FlushCount++;
+                return SipServiceProtocol.RpcOk;
+            }
+
+            /// <summary>Idle poll callback.</summary>
+            /// <param name="host">Service host.</param>
+            /// <returns>False.</returns>
+            public bool OnPoll(BasaltServiceHost host) => false;
+        }
+
+        /// <summary>Minimal mock filesystem backend verifying <see cref="FsDriverHost"/> RPC wiring.</summary>
+        private sealed class MockFsBackend : IFilesystemBackend
+        {
+            /// <summary>Initializes a new mock filesystem backend.</summary>
+            internal MockFsBackend()
+            {
+            }
+
+            /// <summary>Gets the most recent UTF-8 entry name passed by <see cref="FsDriverHost"/>.</summary>
+            internal string LastName { get; private set; }
+
+            /// <summary>Returns mock volume info.</summary>
+            /// <returns>Mock volume metrics.</returns>
+            public FilesystemVolumeInfo StatVolume() => new FilesystemVolumeInfo(512UL, 16UL, 5UL, 7UL);
+
+            /// <summary>Mock path lookup.</summary>
+            /// <param name="baseInode">Base inode.</param>
+            /// <param name="utf8Path">UTF-8 path.</param>
+            /// <param name="stat">Output stat.</param>
+            /// <returns>RpcErrNotFound.</returns>
+            public int LookupPath(uint baseInode, ReadOnlySpan<byte> utf8Path, out BasaltFsStat stat)
+            {
+                stat = default;
+                return SipServiceProtocol.RpcErrNotFound;
+            }
+
+            /// <summary>Mock inode stat.</summary>
+            /// <param name="inode">Inode identifier.</param>
+            /// <param name="stat">Output stat.</param>
+            /// <returns>RpcErrNotFound.</returns>
+            public int StatEntry(uint inode, out BasaltFsStat stat)
+            {
+                stat = default;
+                return SipServiceProtocol.RpcErrNotFound;
+            }
+
+            /// <summary>Mock read range.</summary>
+            /// <param name="inode">File inode.</param>
+            /// <param name="offset">Byte offset.</param>
+            /// <param name="destination">Destination span.</param>
+            /// <param name="bytesRead">Bytes read.</param>
+            /// <returns>RpcOk.</returns>
+            public int ReadRange(uint inode, ulong offset, Span<byte> destination, out int bytesRead)
+            {
+                bytesRead = 0;
+                return SipServiceProtocol.RpcOk;
+            }
+
+            /// <summary>Mock file write.</summary>
+            /// <param name="parentInode">Parent inode.</param>
+            /// <param name="utf8Name">File name.</param>
+            /// <param name="data">Payload bytes.</param>
+            /// <param name="createdInode">Created inode.</param>
+            /// <returns>RpcErrDenied.</returns>
+            public int WriteFile(uint parentInode, ReadOnlySpan<byte> utf8Name, ReadOnlySpan<byte> data, out uint createdInode)
+            {
+                createdInode = 0U;
+                return SipServiceProtocol.RpcErrDenied;
+            }
+
+            /// <summary>Records decoded name and returns mock inode 42.</summary>
+            /// <param name="parentInode">Parent inode.</param>
+            /// <param name="utf8Name">Directory name.</param>
+            /// <param name="createdInode">Created inode.</param>
+            /// <returns>RpcOk.</returns>
+            public int Mkdir(uint parentInode, ReadOnlySpan<byte> utf8Name, out uint createdInode)
+            {
+                LastName = Encoding.UTF8.GetString(utf8Name);
+                createdInode = 42U;
+                return SipServiceProtocol.RpcOk;
+            }
+
+            /// <summary>Mock unlink.</summary>
+            /// <param name="parentInode">Parent inode.</param>
+            /// <param name="utf8Name">File name.</param>
+            /// <returns>RpcOk.</returns>
+            public int Unlink(uint parentInode, ReadOnlySpan<byte> utf8Name) => SipServiceProtocol.RpcOk;
+
+            /// <summary>Mock rmdir.</summary>
+            /// <param name="parentInode">Parent inode.</param>
+            /// <param name="utf8Name">Directory name.</param>
+            /// <returns>RpcOk.</returns>
+            public int Rmdir(uint parentInode, ReadOnlySpan<byte> utf8Name) => SipServiceProtocol.RpcOk;
+
+            /// <summary>Mock directory listing.</summary>
+            /// <param name="dirInode">Directory inode.</param>
+            /// <param name="cursor">Pagination cursor.</param>
+            /// <param name="outputBuffer">Output buffer.</param>
+            /// <param name="entryCount">Entry count.</param>
+            /// <param name="nextCursor">Next cursor.</param>
+            /// <returns>RpcOk.</returns>
+            public int ListDirUtf8(uint dirInode, ulong cursor, Span<byte> outputBuffer, out uint entryCount, out ulong nextCursor)
+            {
+                entryCount = 0U;
+                nextCursor = 0UL;
+                return SipServiceProtocol.RpcOk;
+            }
+
+            /// <summary>Mock sync.</summary>
+            /// <returns>RpcOk.</returns>
+            public int Sync() => SipServiceProtocol.RpcOk;
         }
 
         /// <summary>Asserts a Boolean invariant and throws on failure.</summary>
