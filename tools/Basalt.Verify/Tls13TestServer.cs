@@ -472,6 +472,34 @@ namespace Basalt.Verify
                     fullResp = Encoding.ASCII.GetBytes("HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request");
                 }
             }
+            else if (reqPath == "/v1/catalog.bpkg" || reqPath == "/v1/catalog-rollback.bpkg" ||
+                reqPath == "/v1/ota-x64.bpkg" || reqPath == "/v1/ota-arm64.bpkg" || reqPath == "/v1/ota-tampered.bpkg")
+            {
+                string leafName = reqPath switch
+                {
+                    "/v1/catalog.bpkg" => "catalog.bpkg",
+                    "/v1/catalog-rollback.bpkg" => "catalog-rollback.bpkg",
+                    "/v1/ota-arm64.bpkg" => "basalt-base-ota-arm64.bpkg",
+                    _ => "basalt-base-ota-x64.bpkg"
+                };
+                string bundlePath = Path.Combine(Directory.GetCurrentDirectory(), "artifacts", "pkgs", "bundles", leafName);
+                if (File.Exists(bundlePath))
+                {
+                    byte[] body = File.ReadAllBytes(bundlePath);
+                    if (reqPath == "/v1/ota-tampered.bpkg" && body.Length > 4096)
+                    {
+                        body[body.Length - 2048] ^= 0xFF;
+                    }
+                    byte[] hdr = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
+                    fullResp = new byte[hdr.Length + body.Length];
+                    hdr.CopyTo(fullResp, 0);
+                    body.CopyTo(fullResp, hdr.Length);
+                }
+                else
+                {
+                    fullResp = Encoding.ASCII.GetBytes("HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found");
+                }
+            }
             else if (reqPath == "/v1/ca-bundle.der")
             {
                 byte[] hdr = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/pkix-cert\r\nContent-Length: {WebPki.CaBundleDer.Length}\r\nConnection: close\r\n\r\n");

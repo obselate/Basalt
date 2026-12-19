@@ -13,11 +13,20 @@ public shared class InstallCommandHandler {
     /// Virtual base address for the transient 2 MB file copy buffer used by `install update` and `install rollback`.
     private const CopyStagingBase uint64 = 0x0000008012900000UL
 
+    /// Virtual base address for mapping a downloaded Tier-1 Base OS OTA `.bpkg` release bundle (up to 16 MB).
+    private const OtaBundleMapBase uint64 = 0x0000008014000000UL
+
     /// Maximum supported single PE32+ boot image byte size for Ring-3 verification and A/B copy (2 MB).
     private const MaxBootImageBytes uint64 = 2097152UL
 
     /// Magic word identifying an 80-byte pre-ExitBootServices NVRAM.REQ payload ("BASALTNV").
     private const NvramReqMagic uint64 = 0x564E544C41534142UL
+
+    /// Reusable parsed manifest container for `install update https://...` OTA bundle validation.
+    private var _otaParsed BpkgParsedManifest = BpkgParsedManifest()
+
+    /// Reusable empty 2,649-byte key buffer for Tier-1 OTA signature verification.
+    private var _otaEmptyPub[]uint8 = [2649]uint8{}
 
     /// Executes the `install` console noun (`status`, `inspect`, `run`, `update`, `rollback`).
     /// @param exec Owning CommandExecutor providing SUP.DIR and key-value option helpers.
@@ -332,6 +341,15 @@ public shared class InstallCommandHandler {
             return
         }
 
+        if st.TargetTok >= 0 {
+            let tOff = st.TokOffs[st.TargetTok]
+            let tLen = st.TokLens[st.TargetTok]
+            if tLen > 8 && TextBuf.EqualsIgnoreCase(line, tOff, 8, "https://") {
+                ExecuteOtaBundleUpdate(exec, line, tOff, tLen, targetTag, targetLabel, result)
+                return
+            }
+        }
+
         var archKind uint64 = 1UL
         if !VerifyAllStagedBaseImages(exec, out archKind) {
             result.SetError("Authenticode verification failed on staged update images")
@@ -423,6 +441,295 @@ public shared class InstallCommandHandler {
         AppendKvRow(result, "target", targetLabel)
         AppendKvRow(result, "backup_slot", "BASALT.PREV")
         AppendKvU64Row(result, "images_verified", 8UL)
+    }
+
+    /// Executes `install update https://... [target:nvme|ahci]` streaming a Tier-1 signed Base OS OTA `.bpkg`, verifying hybrid `BSLTSIG2` + per-image Authenticode, backing up `\EFI\BASALT\` to `\EFI\BASALT.PREV\`, and atomically writing all 8 updated images.
+    /// @param exec Owning CommandExecutor.
+    /// @param line Source ASCII command line buffer.
+    /// @param urlOff Starting byte offset of the `https://` OTA bundle URL.
+    /// @param urlLen Byte length of the OTA bundle URL.
+    /// @param targetTag Target block service tag (`BLK.NVME` or `BLK.AHCI`).
+    /// @param targetLabel Human-readable target label.
+    /// @param result Output structured OTA update report or error.
+    private func ExecuteOtaBundleUpdate(
+        exec CommandExecutor,
+        line[]uint8,
+        urlOff int32,
+        urlLen int32,
+        targetTag uint64,
+        targetLabel string,
+        result ConsoleTable
+    ) void {
+        var imgVmo uint64 = 0UL
+        var imgBytes uint64 = 0UL
+        var bootFlags uint64 = 0UL
+        var archKind uint64 = 1UL
+        if FetchBootImageVmo(exec, 0UL, out imgVmo, out imgBytes, out bootFlags, out archKind) {
+            let _ = SipAbi.CapRevoke(imgVmo, 1UL)
+        }
+
+        var otaVmo uint64 = 0UL
+        var otaBytes uint64 = 0UL
+        if !PkgCommandHandler.DownloadHttpsBpkg(exec, line, urlOff, urlLen, result, out otaVmo, out otaBytes) {
+            return
+        }
+        if otaBytes > BpkgProtocol.MaxOtaBundleBytes {
+            let _ = SipAbi.CapRevoke(otaVmo, 1UL)
+            result.SetError("OTA bundle exceeds 16 MB limit")
+            return
+        }
+
+        let mapBytes = (otaBytes + 4095UL) & 0xFFFFFFFFFFFFF000UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, otaVmo, OtaBundleMapBase, 0UL, mapBytes, SipAbi.ProtRead, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(otaVmo, 1UL)
+            result.SetError("Failed to map downloaded OTA bundle")
+            return
+        }
+
+        let archSt = BpkgArchiveAndManifest.ValidateArchiveAndManifest(OtaBundleMapBase, otaBytes, _otaParsed)
+        var sigSt = archSt
+        if archSt == SipServiceProtocol.RpcOk {
+            let otaStamp = ReadOtaStampSec(exec)
+            var rotated = false
+            sigSt = BpkgArchiveAndManifest.VerifyHybridSignature(
+                OtaBundleMapBase,
+                _otaParsed,
+                otaStamp,
+                false,
+                _otaEmptyPub,
+                false,
+                _otaEmptyPub,
+                out rotated
+            )
+        }
+        if sigSt == SipServiceProtocol.RpcOk {
+            if _otaParsed.Tier != BpkgProtocol.TierOfficialRelease || !TextBuf.EqualsIgnoreCase(
+                _otaParsed.Id,
+                0,
+                _otaParsed.IdLen,
+                "basalt.base-os"
+            ) {
+                sigSt = BpkgProtocol.RpcErrPkgBadSignature
+            }
+        }
+        if sigSt != SipServiceProtocol.RpcOk {
+            let _ = SipAbi.VmoUnmap(0UL, otaVmo, OtaBundleMapBase, 0UL, mapBytes)
+            let _ = SipAbi.CapRevoke(otaVmo, 1UL)
+            result.SetError("OTA bundle Tier-1 Ed448+ML-DSA-87 signature or rollback verification failed")
+            return
+        }
+
+        let entOff = [8]uint64{}
+        let entLen = [8]uint64{}
+        let pathTmp = [48]uint8{}
+        var i int32 = 0
+        while i < 8 {
+            var pLen int32 = 0
+            TextBuf.AppendLiteral(pathTmp, ref pLen, 48, "esp/")
+            TextBuf.AppendLiteral(pathTmp, ref pLen, 48, BaseImageFileName(i, archKind))
+            let idx = BpkgArchiveAndManifest.FindEntryByPath(OtaBundleMapBase, _otaParsed.FileCount, pathTmp, pLen)
+            if idx < 0 {
+                let _ = SipAbi.VmoUnmap(0UL, otaVmo, OtaBundleMapBase, 0UL, mapBytes)
+                let _ = SipAbi.CapRevoke(otaVmo, 1UL)
+                result.SetError("OTA bundle missing required Base OS binary for host architecture")
+                return
+            }
+            let dirRec = OtaBundleMapBase + BpkgProtocol.HeaderBytes + (uint64(idx) * BpkgProtocol.DirEntryBytes)
+            let dOff = SipAbi.ReadU64(dirRec + 0x00UL)
+            let dLen = SipAbi.ReadU64(dirRec + 0x08UL)
+            if dLen < 128UL || dLen > MaxBootImageBytes || !PeAuthenticodeVerifier.VerifyMappedPe(
+                OtaBundleMapBase + dOff,
+                dLen
+            ) {
+                let _ = SipAbi.VmoUnmap(0UL, otaVmo, OtaBundleMapBase, 0UL, mapBytes)
+                let _ = SipAbi.CapRevoke(otaVmo, 1UL)
+                result.SetError("OTA bundle Authenticode verification failed; ESP untouched")
+                return
+            }
+            entOff[i] = dOff
+            entLen[i] = dLen
+            i = i + 1
+        }
+
+        var blkEp uint64 = 0UL
+        var blkRingVmo uint64 = 0UL
+        var dmaVmo uint64 = 0UL
+        var bufSlot uint64 = 0UL
+        var totalSec uint64 = 0UL
+        var foreignDriver uint32 = 0U
+        var basaltVis uint64 = 0UL
+        if !OpenAdminBlockSession(
+            exec,
+            targetTag,
+            out blkEp,
+            out blkRingVmo,
+            out dmaVmo,
+            out bufSlot,
+            out totalSec,
+            out foreignDriver,
+            out basaltVis
+        ) {
+            let _ = SipAbi.VmoUnmap(0UL, otaVmo, OtaBundleMapBase, 0UL, mapBytes)
+            let _ = SipAbi.CapRevoke(otaVmo, 1UL)
+            result.SetError("Failed to connect admin provisioning session to target disk")
+            return
+        }
+
+        var copyVmo uint64 = 0UL
+        var ok = SipAbi.VmoCreate(MaxBootImageBytes, out copyVmo) == 0L && SipAbi.VmoMap(
+            0UL,
+            copyVmo,
+            CopyStagingBase,
+            0UL,
+            MaxBootImageBytes,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) == 0L
+
+        let prov = Fat32EspProvisioner(blkEp, AdminBlkRingBase, bufSlot, totalSec, 10UL)
+        var efiCl uint32 = 0U
+        var basaltCl uint32 = 0U
+        var prevCl uint32 = 0U
+        var bootCl uint32 = 0U
+        if ok {
+            ok = prov.MountExistingEspOnly()
+        }
+        if ok {
+            ok = prov.EnsureSubdirectory(prov.GetRootCluster(), "EFI", out efiCl)
+        }
+        if ok {
+            ok = prov.EnsureSubdirectory(efiCl, "BASALT", out basaltCl)
+        }
+        if ok {
+            ok = prov.EnsureSubdirectory(efiCl, "BASALT.PREV", out prevCl)
+        }
+        if ok {
+            ok = prov.EnsureSubdirectory(efiCl, "BOOT", out bootCl)
+        }
+        if ok {
+            ok = CopySlotFiles(prov, basaltCl, prevCl, archKind, false)
+        }
+        i = 0
+        while ok && i < 8 {
+            let fname = BaseImageFileName(i, archKind)
+            let imgAddr = OtaBundleMapBase + entOff[i]
+            let imgLen32 = uint32(entLen[i])
+            ok = prov.WriteOrReplaceFile(basaltCl, fname, imgAddr, imgLen32)
+            if ok && i == 0 {
+                ok = prov.WriteOrReplaceFile(bootCl, fname, imgAddr, imgLen32)
+            }
+            i = i + 1
+        }
+        if ok {
+            ok = prov.FlushDisk()
+        }
+
+        if copyVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, copyVmo, CopyStagingBase, 0UL, MaxBootImageBytes)
+            let _ = SipAbi.CapRevoke(copyVmo, 1UL)
+        }
+        CloseAdminBlockSession(blkEp, blkRingVmo, dmaVmo, bufSlot)
+        let _ = SipAbi.VmoUnmap(0UL, otaVmo, OtaBundleMapBase, 0UL, mapBytes)
+        let _ = SipAbi.CapRevoke(otaVmo, 1UL)
+
+        if !ok {
+            result.SetError("OTA A/B slot update failed while staging target ESP")
+            return
+        }
+        let _ = WriteOtaStampSec(exec, _otaParsed.TimestampUnixSec)
+
+        result.Reset(ConsoleTable.KindTable)
+        let _ = result.AddColumn("property", false)
+        let _ = result.AddColumn("value", false)
+        AppendKvRow(result, "status", "ota_updated")
+        AppendKvRow(result, "target", targetLabel)
+        AppendKvRow(result, "backup_slot", "BASALT.PREV")
+        AppendKvU64Row(result, "images_verified", 8UL)
+        AppendKvU64Row(result, "timestamp", _otaParsed.TimestampUnixSec)
+    }
+
+    /// Reads the persisted 8-byte Base OS OTA anti-rollback stamp from `/system/keys/ota.stamp` (returns 0 if absent).
+    /// @param exec Owning CommandExecutor.
+    /// @returns Last accepted OTA UNIX timestamp in seconds, or 0.
+    private func ReadOtaStampSec(exec CommandExecutor) uint64 {
+        let pBuf = [32]uint8{}
+        var pLen int32 = 0
+        TextBuf.AppendLiteral(pBuf, ref pLen, 32, "/system/keys/ota.stamp")
+        var pIno uint32 = 0U
+        var ino uint32 = 0U
+        var k uint32 = 0U
+        var b uint64 = 0UL
+        var lOff int32 = 0
+        var lLen int32 = 0
+        if !exec.ResolvePathUtf8(pBuf, 0, pLen, out pIno, out ino, out k, out b, out lOff, out lLen) ||
+            ino == 0U ||
+            k != 2U ||
+            b != 8UL {
+            return 0UL
+        }
+        var roVmo uint64 = 0UL
+        var fBytes uint64 = 0UL
+        if !PicoProcessLauncher.FsReadRoVmo(exec.Ctx, ino, out roVmo, out fBytes) || roVmo == 0UL || fBytes != 8UL {
+            if roVmo != 0UL {
+                let _ = SipAbi.CapRevoke(roVmo, 1UL)
+            }
+            return 0UL
+        }
+        var mapped uint64 = 0UL
+        var ts uint64 = 0UL
+        if SipAbi.VmoMap(0UL, roVmo, BootImageMapBase, 0UL, 4096UL, SipAbi.ProtRead, out mapped) == 0L {
+            ts = SipAbi.ReadU64(BootImageMapBase)
+            let _ = SipAbi.VmoUnmap(0UL, roVmo, BootImageMapBase, 0UL, 4096UL)
+        }
+        let _ = SipAbi.CapRevoke(roVmo, 1UL)
+        return ts
+    }
+
+    /// Persists the verified Base OS OTA UNIX timestamp into `/system/keys/ota.stamp`.
+    /// @param exec Owning CommandExecutor.
+    /// @param stampSec Verified OTA bundle UNIX timestamp.
+    /// @returns True when written cleanly.
+    private func WriteOtaStampSec(exec CommandExecutor, stampSec uint64) bool {
+        let pBuf = [16]uint8{}
+        var pLen int32 = 0
+        TextBuf.AppendLiteral(pBuf, ref pLen, 16, "/system/keys")
+        var pIno uint32 = 0U
+        var keysIno uint32 = 0U
+        var k uint32 = 0U
+        var b uint64 = 0UL
+        var lOff int32 = 0
+        var lLen int32 = 0
+        if !exec.ResolvePathUtf8(pBuf, 0, pLen, out pIno, out keysIno, out k, out b, out lOff, out lLen) ||
+            keysIno == 0U ||
+            k != 1U {
+            return false
+        }
+        var vmo uint64 = 0UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoCreate(4096UL, out vmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            vmo,
+            BootImageMapBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            if vmo != 0UL {
+                let _ = SipAbi.CapRevoke(vmo, 1UL)
+            }
+            return false
+        }
+        SipAbi.WriteU64(BootImageMapBase, stampSec)
+        SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, vmo, BootImageMapBase, 0UL, 4096UL)
+        let fName = [16]uint8{}
+        var fLen int32 = 0
+        TextBuf.AppendLiteral(fName, ref fLen, 16, "ota.stamp")
+        let ok = exec.WriteExistingVmoUtf8(keysIno, fName, 0, fLen, vmo, 8UL)
+        let _ = SipAbi.CapRevoke(vmo, 1UL)
+        return ok
     }
 
     /// Executes `install rollback [target:nvme|ahci]` restoring Authenticode-verified images from `\EFI\BASALT.PREV\` into `\EFI\BASALT\`.

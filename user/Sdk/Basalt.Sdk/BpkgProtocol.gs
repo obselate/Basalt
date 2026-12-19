@@ -17,8 +17,14 @@ public shared class BpkgProtocol {
     /// Maximum number of file entries permitted inside a single `.bpkg` archive.
     public const MaxArchiveFiles uint32 = 64U
 
-    /// Maximum total `.bpkg` archive byte length mapped in memory during verification (4 MB).
-    public const MaxArchiveBytes uint64 = 4194304UL
+    /// Maximum total `.bpkg` archive byte length supported for streamed verification and extraction (32 MB).
+    public const MaxArchiveBytes uint64 = 33554432UL
+
+    /// Maximum signed remote package catalog `.bpkg` byte length (256 KB).
+    public const MaxCatalogBytes uint64 = 262144UL
+
+    /// Maximum signed Tier-1 Base OS OTA `.bpkg` release bundle byte length (16 MB).
+    public const MaxOtaBundleBytes uint64 = 16777216UL
 
     /// Maximum normalized relative UTF-8 path byte length inside a `.bpkg` directory entry.
     public const MaxPathBytes int32 = 63
