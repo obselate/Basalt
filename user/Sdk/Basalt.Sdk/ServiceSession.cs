@@ -118,6 +118,29 @@ namespace Basalt.Sdk
             return st;
         }
 
+        /// <summary>Opens a read-only `FS.ROOT` session rooted at `/pkgs/&lt;id&gt;/` mapped at <paramref name="ringVirtualBase"/>, returning null on failure.</summary>
+        /// <param name="directory">Connected `SUP.DIR` service session.</param>
+        /// <param name="ringVirtualBase">4 KB-aligned virtual address for the session ring.</param>
+        /// <returns>Connected package-root <see cref="ServiceSession"/>, or null on error.</returns>
+        public static ServiceSession OpenPackageRootOrNull(ServiceSession directory, ulong ringVirtualBase)
+        {
+            return ConnectInternal(directory, SipServiceProtocol.DirOpOpenPkgRoot, 0UL, ringVirtualBase, ownsVa: false, out ServiceSession s) == SipServiceProtocol.RpcOk
+                ? s
+                : null;
+        }
+
+        /// <summary>Connects to <paramref name="serviceTag"/> via <paramref name="directory"/> mapped at <paramref name="ringVirtualBase"/>, returning null on failure.</summary>
+        /// <param name="directory">Connected `SUP.DIR` service session.</param>
+        /// <param name="serviceTag">8-byte little-endian ASCII service tag.</param>
+        /// <param name="ringVirtualBase">4 KB-aligned virtual address for the session ring.</param>
+        /// <returns>Connected <see cref="ServiceSession"/>, or null on error.</returns>
+        public static ServiceSession ConnectOrNull(ServiceSession directory, ulong serviceTag, ulong ringVirtualBase)
+        {
+            return ConnectInternal(directory, SipServiceProtocol.DirOpConnect, serviceTag, ringVirtualBase, ownsVa: false, out ServiceSession s) == SipServiceProtocol.RpcOk
+                ? s
+                : null;
+        }
+
         /// <summary>Opens a read-only subtree-locked `FS.ROOT` session rooted at the calling package's `/pkgs/&lt;id&gt;/` directory via `DirOpOpenPkgRoot`.</summary>
         /// <param name="directory">Connected `SUP.DIR` service session.</param>
         /// <param name="session">Receives the connected read-only package-root session on success, or null on error.</param>

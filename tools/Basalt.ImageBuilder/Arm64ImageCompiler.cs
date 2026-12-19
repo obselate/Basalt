@@ -277,7 +277,7 @@ namespace Basalt.ImageBuilder
                     Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.KernelChecks", "Basalt.Sip.KernelChecks.gsproj"),
                     Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.RingBench", "Basalt.Sip.RingBench.gsproj"),
                     Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.AbiClient", "Basalt.Sip.AbiClient.gsproj"),
-                    Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.KeyValueService", "Basalt.Pkg.KeyValueService.gsproj"),
+                    Path.Combine(repoRoot, "user", "Verify", "Basalt.Verify.PkgFixture", "Basalt.Verify.PkgFixture.gsproj"),
                     Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.SurfaceSam", "Basalt.Pkg.SurfaceSam.gsproj"),
                     Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.Iwlwifi", "Basalt.Pkg.Iwlwifi.gsproj")
                 ];
@@ -386,10 +386,10 @@ namespace Basalt.ImageBuilder
                 sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
                 abiClientObj, [abiClientObj, sipAbiObj, abiClientHelperObj], abiClientExe, runProcess);
 
-            string kvStoreObj = Path.Combine(arm64ObjDir, "Basalt.Pkg.KeyValueService.obj");
+            string kvStoreObj = Path.Combine(arm64ObjDir, "Basalt.Verify.PkgFixture.obj");
             CompileAndLinkArm64Sip(
                 repoRoot, ilcPath,
-                Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.KeyValueService", "bin", "Release", "net11.0", "Basalt.Pkg.KeyValueService.dll"),
+                Path.Combine(repoRoot, "user", "Verify", "Basalt.Verify.PkgFixture", "bin", "Release", "net11.0", "Basalt.Verify.PkgFixture.dll"),
                 baseInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
                 kvStoreObj, [kvStoreObj, sipAbiObj], kvStoreExe, runProcess);
 

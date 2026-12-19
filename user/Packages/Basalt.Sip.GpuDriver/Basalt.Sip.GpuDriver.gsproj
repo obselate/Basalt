@@ -16,6 +16,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\Sdk\Basalt.Sdk.Abi\Basalt.Sdk.Abi.csproj" />
     <ProjectReference Include="..\..\Sdk\Basalt.Sdk\Basalt.Sdk.csproj" />
+    <ProjectReference Include="..\Basalt.Desktop.Sdk\Basalt.Desktop.Sdk.csproj" />
     <ProjectReference Include="..\..\Sdk\Interop\Basalt.Sip.Heap\Basalt.Sip.Heap.csproj" />
   </ItemGroup>
 </Project>

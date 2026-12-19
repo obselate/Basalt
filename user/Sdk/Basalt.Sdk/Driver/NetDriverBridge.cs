@@ -142,6 +142,24 @@ namespace Basalt.Sdk.Driver
             return SipServiceProtocol.RpcOk;
         }
 
+        /// <summary>Attaches a 128 KB shared Ethernet ring to `NET.EXE` via `DirOpAttachNetLink` and returns the bridge, or null on error.</summary>
+        /// <param name="directory">Connected `SUP.DIR` session.</param>
+        /// <param name="mac48">48-bit Ethernet MAC address.</param>
+        /// <param name="vendorDeviceId">Packed vendor/device identifier.</param>
+        /// <param name="ringVirtualBase">Optional explicit virtual base (0 allocates automatically).</param>
+        /// <param name="status">Receives the signed RPC status code.</param>
+        /// <returns>Attached <see cref="NetDriverBridge"/>, or null on failure.</returns>
+        public static NetDriverBridge AttachOrNull(
+            ServiceSession directory,
+            ulong mac48,
+            ulong vendorDeviceId,
+            ulong ringVirtualBase,
+            out int status)
+        {
+            status = TryAttach(directory, mac48, vendorDeviceId, out NetDriverBridge bridge, ringVirtualBase);
+            return status == SipServiceProtocol.RpcOk ? bridge : null;
+        }
+
         /// <summary>Pops one outbound Ethernet II frame queued by `NET.EXE` into <paramref name="destination"/>.</summary>
         /// <param name="destination">Target mutable byte span (at least 1522 bytes recommended).</param>
         /// <param name="frameLength">Receives the Ethernet frame byte length.</param>
@@ -210,6 +228,40 @@ namespace Basalt.Sdk.Driver
             BasaltAbi.MemoryFence();
             _ = BasaltAbi.RingSignal(_notifyEp);
             return true;
+        }
+
+        /// <summary>Pops one outbound Ethernet II frame queued by `NET.EXE` into byte array <paramref name="destination"/>.</summary>
+        /// <param name="destination">Target byte array (at least 1522 bytes recommended).</param>
+        /// <param name="frameLength">Receives the Ethernet frame byte length.</param>
+        /// <returns>True when an outbound frame was dequeued.</returns>
+        public unsafe bool TryPopTxFrame(byte[] destination, out int frameLength)
+        {
+            frameLength = 0;
+            if (destination == null || destination.Length == 0)
+            {
+                return false;
+            }
+            fixed (byte* ptr = destination)
+            {
+                return TryPopTxFrame(new Span<byte>(ptr, destination.Length), out frameLength);
+            }
+        }
+
+        /// <summary>Submits one inbound Ethernet II frame from byte array <paramref name="frame"/> into the RX ring and wakes `NET.EXE`.</summary>
+        /// <param name="frame">Source Ethernet frame byte array.</param>
+        /// <param name="offset">Starting byte offset inside <paramref name="frame"/>.</param>
+        /// <param name="length">Frame byte length (`14..1522`).</param>
+        /// <returns>True when the frame was enqueued cleanly.</returns>
+        public unsafe bool TryPushRxFrame(byte[] frame, int offset, int length)
+        {
+            if (frame == null || offset < 0 || length < 14 || (offset + length) > frame.Length)
+            {
+                return false;
+            }
+            fixed (byte* ptr = frame)
+            {
+                return TryPushRxFrame(new ReadOnlySpan<byte>(ptr + offset, length));
+            }
         }
 
         /// <summary>Detaches from `NET.EXE`, unmaps the 128 KB packet ring, and closes all handles.</summary>

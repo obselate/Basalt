@@ -260,7 +260,11 @@ namespace Basalt.ImageBuilder
                             arm64IwlwifiExe,
                             Path.Combine(artifactsDir, "pkgs", "bundles"),
                             options.IwlwifiUcodePath ?? string.Empty,
-                            options.IwlwifiPnvmPath ?? string.Empty);
+                            options.IwlwifiPnvmPath ?? string.Empty,
+                            gpuDrvExe,
+                            compExe,
+                            shellExe,
+                            picoHostExe);
                         BpkgBundleBuilder.BuildOtaReleaseBundle(
                             isArm64: false,
                             bootEfi,

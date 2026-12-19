@@ -2,6 +2,7 @@ package Basalt.Pkg.Iwlwifi
 
 import Basalt.Sdk
 import Basalt.Sdk.Abi
+import Basalt.Sdk.Driver
 import Basalt.Sip.Common
 import System.Runtime.InteropServices
 
@@ -64,23 +65,20 @@ public shared class IwlwifiProgram {
     /// Scoped `/apps/basalt.iwlwifi` FS.ROOT channel endpoint handle, or 0.
     private var _appFsEp uint64 = 0UL
 
+    /// Attached `SUP.DIR` service session wrapper around `_dirEp`, or nil.
+    private var _dirSession ServiceSession? = nil
+
+    /// Scoped read-only `/pkgs/basalt.iwlwifi` FS.ROOT session managed by `Basalt.Sdk.ServiceSession`, or nil.
+    private var _pkgFsSession ServiceSession? = nil
+
     /// Scoped read-only `/pkgs/basalt.iwlwifi` FS.ROOT channel endpoint handle, or 0.
     private var _pkgFsEp uint64 = 0UL
-
-    /// Backing 4 KB ring VMO handle for <see cref="_pkgFsEp"/>, or 0.
-    private var _pkgFsRingVmo uint64 = 0UL
 
     /// Resolved inode of `/apps/basalt.iwlwifi/data`, or 0.
     private var _dataDirIno uint32 = 0U
 
-    /// Notification channel endpoint connected to NET.EXE external bridge, or 0.
-    private var _netBridgeEp uint64 = 0UL
-
-    /// Backing 4 KB IPC channel VMO handle for <see cref="_netBridgeEp"/>, or 0.
-    private var _netBridgeChanVmo uint64 = 0UL
-
-    /// Backing 128 KB `UsbNetRingMagic` shared packet ring VMO handle, or 0.
-    private var _netBridgeRingVmo uint64 = 0UL
+    /// External L2 Ethernet bridge into `NET.EXE` managed by `Basalt.Sdk.Driver.NetDriverBridge`, or nil.
+    private var _netBridge NetDriverBridge? = nil
 
     /// True when the external L2 Ethernet bridge is attached to NET.EXE.
     private var _netBridgeAttached bool = false
@@ -223,6 +221,7 @@ public shared class IwlwifiProgram {
             _dataDirIno = ResolveDataDirInode()
         }
 
+        _dirSession = ServiceSession.Attach(_dirEp, DirRingBase, false)
         OpenPackageRootFs()
 
         Ieee80211Station.Reset()
@@ -405,8 +404,9 @@ public shared class IwlwifiProgram {
                     SipAbi.WriteU64(WaitArrayBase + (wCount * 8UL), IwlAx211Hardware.IrqHandle)
                     wCount = wCount + 1UL
                 }
-                if _netBridgeAttached && _netBridgeEp != 0UL {
-                    SipAbi.WriteU64(WaitArrayBase + (wCount * 8UL), _netBridgeEp)
+                let bridge = _netBridge
+                if _netBridgeAttached && bridge != nil && bridge.NotifyHandle != 0UL {
+                    SipAbi.WriteU64(WaitArrayBase + (wCount * 8UL), bridge.NotifyHandle)
                     wCount = wCount + 1UL
                 }
                 c = 0
@@ -432,7 +432,11 @@ public shared class IwlwifiProgram {
                     if SipAbi.FastChannelPoll(ctrlEp) == -10L {
                         break
                     }
-                    if _netBridgeAttached && _netBridgeEp != 0UL && SipAbi.FastChannelPoll(_netBridgeEp) == -10L {
+                    let bridgeNow = _netBridge
+                    if _netBridgeAttached &&
+                        bridgeNow != nil &&
+                        bridgeNow.NotifyHandle != 0UL &&
+                        SipAbi.FastChannelPoll(bridgeNow.NotifyHandle) == -10L {
                         DetachLocalNetBridge()
                     }
                     c = 0
@@ -485,91 +489,20 @@ public shared class IwlwifiProgram {
         return Ieee80211Station.RunSelfTest()
     }
 
-    /// Opens a strictly read-only FS.ROOT session rooted at `/pkgs/basalt.iwlwifi/` via `DirOpOpenPkgRoot`.
+    /// Opens a strictly read-only FS.ROOT session rooted at `/pkgs/basalt.iwlwifi/` via `Basalt.Sdk.ServiceSession`.
     private func OpenPackageRootFs() void {
-        var ringVmo uint64 = 0UL
-        var srvEp uint64 = 0UL
-        var cliEp uint64 = 0UL
-        var srvGrant uint64 = 0UL
-        var mapped uint64 = 0UL
-        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
-        if SipAbi.VmoCreate(4096UL, out ringVmo) != 0L || SipAbi.VmoMap(
-            0UL,
-            ringVmo,
-            PkgFsRingBase,
-            0UL,
-            4096UL,
-            SipAbi.ProtReadWrite,
-            out mapped
-        ) != 0L ||
-            SipAbi.ChannelCreate(ringVmo, 16UL, out srvEp, out cliEp) != 0L || SipAbi.VmoGrant(
-            ringVmo,
-            rwGrant,
-            out srvGrant
-        ) != 0L {
-            if srvEp != 0UL {
-                let _ = SipAbi.CapRevoke(srvEp, 0UL)
-            }
-            if cliEp != 0UL {
-                let _ = SipAbi.CapRevoke(cliEp, 0UL)
-            }
-            if srvGrant != 0UL {
-                let _ = SipAbi.CapRevoke(srvGrant, 1UL)
-            }
-            if ringVmo != 0UL {
-                let _ = SipAbi.VmoUnmap(0UL, ringVmo, PkgFsRingBase, 0UL, 4096UL)
-                let _ = SipAbi.CapRevoke(ringVmo, 1UL)
-            }
+        let dir = _dirSession
+        if dir == nil {
             return
         }
-        SipServiceProtocol.InitSessionRing(PkgFsRingBase, 1U)
-        if !SipServiceProtocol.SendHandleBlocking(_dirEp, srvEp) {
-            let _ = SipAbi.CapRevoke(srvEp, 0UL)
-            let _ = SipAbi.CapRevoke(srvGrant, 1UL)
-            let _ = SipAbi.CapRevoke(cliEp, 0UL)
-            let _ = SipAbi.VmoUnmap(0UL, ringVmo, PkgFsRingBase, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
-            return
+        let session ServiceSession? = ServiceSession.OpenPackageRootOrNull(dir, PkgFsRingBase)
+        if session != nil {
+            _pkgFsSession = session
+            _pkgFsEp = session.Endpoint
         }
-        if !SipServiceProtocol.SendHandleBlocking(_dirEp, srvGrant) {
-            let _ = SipAbi.CapRevoke(srvGrant, 1UL)
-            let _ = SipAbi.CapRevoke(cliEp, 0UL)
-            let _ = SipAbi.VmoUnmap(0UL, ringVmo, PkgFsRingBase, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
-            return
-        }
-        var r0 uint64 = 0UL
-        var r1 uint64 = 0UL
-        var r2 uint64 = 0UL
-        var r3 uint64 = 0UL
-        let st = SipServiceProtocol.CallSessionBlocking(
-            _dirEp,
-            DirRingBase,
-            SipServiceProtocol.DirOpOpenPkgRoot,
-            0U,
-            NextReqId(),
-            0UL,
-            0UL,
-            0UL,
-            0UL,
-            0UL,
-            0UL,
-            out r0,
-            out r1,
-            out r2,
-            out r3
-        )
-        if st != SipServiceProtocol.RpcOk {
-            let _ = SipAbi.CapRevoke(cliEp, 0UL)
-            let _ = SipAbi.VmoUnmap(0UL, ringVmo, PkgFsRingBase, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
-            return
-        }
-        _pkgFsEp = cliEp
-        _pkgFsRingVmo = ringVmo
     }
 
-    /// Allocates a 128 KB `UsbNetRingMagic` shared Ethernet ring and attaches it to NET.EXE via `DirOpAttachNetLink`.
+    /// Allocates a 128 KB `UsbNetRingMagic` shared Ethernet ring and attaches it to NET.EXE via `Basalt.Sdk.Driver.NetDriverBridge`.
     /// @param mac48 48-bit station Ethernet MAC address packed little-endian.
     /// @param vidDid Packed `(deviceId << 16) | vendorId` reported to NET.EXE.
     /// @returns RpcOk on attachment, RpcErrExists when another NIC is already active, or an explicit error code.
@@ -577,105 +510,16 @@ public shared class IwlwifiProgram {
         if _netBridgeAttached {
             return SipServiceProtocol.RpcOk
         }
-        var ringVmo uint64 = 0UL
-        var chanVmo uint64 = 0UL
-        var netEp uint64 = 0UL
-        var localEp uint64 = 0UL
-        var netGrant uint64 = 0UL
-        var mapped uint64 = 0UL
-        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
-        if SipAbi.VmoCreate(InputNetworkProtocol.UsbNetRingVmoBytes, out ringVmo) != 0L || SipAbi.VmoMap(
-            0UL,
-            ringVmo,
-            NetBridgeRingBase,
-            0UL,
-            InputNetworkProtocol.UsbNetRingVmoBytes,
-            SipAbi.ProtReadWrite,
-            out mapped
-        ) != 0L ||
-            SipAbi.VmoCreate(4096UL, out chanVmo) != 0L || SipAbi.ChannelCreate(
-            chanVmo,
-            16UL,
-            out netEp,
-            out localEp
-        ) != 0L ||
-            SipAbi.VmoGrant(ringVmo, rwGrant, out netGrant) != 0L {
-            if netEp != 0UL {
-                let _ = SipAbi.CapRevoke(netEp, 0UL)
-            }
-            if localEp != 0UL {
-                let _ = SipAbi.CapRevoke(localEp, 0UL)
-            }
-            if netGrant != 0UL {
-                let _ = SipAbi.CapRevoke(netGrant, 1UL)
-            }
-            if chanVmo != 0UL {
-                let _ = SipAbi.CapRevoke(chanVmo, 1UL)
-            }
-            if ringVmo != 0UL {
-                let _ = SipAbi.VmoUnmap(0UL, ringVmo, NetBridgeRingBase, 0UL, InputNetworkProtocol.UsbNetRingVmoBytes)
-                let _ = SipAbi.CapRevoke(ringVmo, 1UL)
-            }
-            return SipServiceProtocol.RpcErrNoSpace
-        }
-
-        SipAbi.MemZero(NetBridgeRingBase, 4096UL)
-        SipAbi.WriteU64(NetBridgeRingBase + 0x00UL, InputNetworkProtocol.UsbNetRingMagic)
-        SipAbi.WriteU32(NetBridgeRingBase + 0x08UL, 0U)
-        SipAbi.WriteU32(NetBridgeRingBase + 0x0CUL, 0U)
-        SipAbi.WriteU32(NetBridgeRingBase + 0x10UL, 0U)
-        SipAbi.WriteU32(NetBridgeRingBase + 0x14UL, 0U)
-        SipAbi.MemoryFence()
-
-        if !SipServiceProtocol.SendHandleBlocking(_dirEp, netEp) {
-            let _ = SipAbi.CapRevoke(netEp, 0UL)
-            let _ = SipAbi.CapRevoke(netGrant, 1UL)
-            let _ = SipAbi.CapRevoke(localEp, 0UL)
-            let _ = SipAbi.CapRevoke(chanVmo, 1UL)
-            let _ = SipAbi.VmoUnmap(0UL, ringVmo, NetBridgeRingBase, 0UL, InputNetworkProtocol.UsbNetRingVmoBytes)
-            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+        let dir = _dirSession
+        if dir == nil {
             return SipServiceProtocol.RpcErrPeerClosed
         }
-        if !SipServiceProtocol.SendHandleBlocking(_dirEp, netGrant) {
-            let _ = SipAbi.CapRevoke(netGrant, 1UL)
-            let _ = SipAbi.CapRevoke(localEp, 0UL)
-            let _ = SipAbi.CapRevoke(chanVmo, 1UL)
-            let _ = SipAbi.VmoUnmap(0UL, ringVmo, NetBridgeRingBase, 0UL, InputNetworkProtocol.UsbNetRingVmoBytes)
-            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
-            return SipServiceProtocol.RpcErrPeerClosed
-        }
-
-        var r0 uint64 = 0UL
-        var r1 uint64 = 0UL
-        var r2 uint64 = 0UL
-        var r3 uint64 = 0UL
-        let st = SipServiceProtocol.CallSessionBlocking(
-            _dirEp,
-            DirRingBase,
-            SipServiceProtocol.DirOpAttachNetLink,
-            0U,
-            NextReqId(),
-            mac48,
-            vidDid,
-            0UL,
-            0UL,
-            0UL,
-            0UL,
-            out r0,
-            out r1,
-            out r2,
-            out r3
-        )
-        if st != SipServiceProtocol.RpcOk {
-            let _ = SipAbi.CapRevoke(localEp, 0UL)
-            let _ = SipAbi.CapRevoke(chanVmo, 1UL)
-            let _ = SipAbi.VmoUnmap(0UL, ringVmo, NetBridgeRingBase, 0UL, InputNetworkProtocol.UsbNetRingVmoBytes)
-            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+        var st int32 = SipServiceProtocol.RpcErrInvalid
+        let bridge NetDriverBridge? = NetDriverBridge.AttachOrNull(dir, mac48, vidDid, NetBridgeRingBase, out st)
+        if bridge == nil {
             return st
         }
-        _netBridgeEp = localEp
-        _netBridgeChanVmo = chanVmo
-        _netBridgeRingVmo = ringVmo
+        _netBridge = bridge
         _netBridgeAttached = true
         return SipServiceProtocol.RpcOk
     }
@@ -683,81 +527,36 @@ public shared class IwlwifiProgram {
     /// Pumps outbound Ethernet II frames from NET.EXE TX ring into <see cref="Ieee80211Station"/> and pushes decoded inbound Ethernet II frames into NET.EXE RX ring.
     /// @returns True when at least one Ethernet frame moved across the bridge.
     private func PumpNetBridge() bool {
+        let bridge = _netBridge
+        if bridge == nil {
+            return false
+        }
         var moved = false
-        SipAbi.MemoryFence()
-
-        var txRead = SipAbi.ReadU32(NetBridgeRingBase + 0x14UL)
-        let txWrite = SipAbi.ReadU32(NetBridgeRingBase + 0x10UL)
-        while txRead != txWrite {
-            let slot = txRead & InputNetworkProtocol.UsbNetSlotMask
-            let slotAddr = NetBridgeRingBase +
-                InputNetworkProtocol.UsbNetTxRingOffset +
-                (uint64(slot) * InputNetworkProtocol.UsbNetSlotStride)
-            let frameLen = int32(SipAbi.ReadU32(slotAddr + 0x00UL))
-            if frameLen >= 14 && frameLen <= 1522 {
-                var i int32 = 0
-                while i < frameLen {
-                    _ethBridgeBuf[i] = SipAbi.ReadU8(slotAddr + 0x10UL + uint64(i))
-                    i = i + 1
-                }
-                let _ = Ieee80211Station.EncapsulateEthernetTx(_ethBridgeBuf, 0, frameLen)
-            }
-            txRead = txRead + 1U
-            SipAbi.WriteU32(NetBridgeRingBase + 0x14UL, txRead)
-            SipAbi.MemoryFence()
+        var frameLen int32 = 0
+        while bridge.TryPopTxFrame(_ethBridgeBuf, out frameLen) {
+            let _ = Ieee80211Station.EncapsulateEthernetTx(_ethBridgeBuf, 0, frameLen)
             moved = true
         }
-
         while Ieee80211Station.PendingEthRxCount() > 0 {
-            let rxWrite = SipAbi.ReadU32(NetBridgeRingBase + 0x08UL)
-            let rxRead = SipAbi.ReadU32(NetBridgeRingBase + 0x0CUL)
-            if (rxWrite - rxRead) >= InputNetworkProtocol.UsbNetSlotCount {
-                break
-            }
             let rxLen = Ieee80211Station.PopEthRxFrame(_ethBridgeBuf, 1600)
             if rxLen < 14 {
                 break
             }
-            let slot = rxWrite & InputNetworkProtocol.UsbNetSlotMask
-            let slotAddr = NetBridgeRingBase +
-                InputNetworkProtocol.UsbNetRxRingOffset +
-                (uint64(slot) * InputNetworkProtocol.UsbNetSlotStride)
-            SipAbi.WriteU32(slotAddr + 0x00UL, uint32(rxLen))
-            var i int32 = 0
-            while i < rxLen {
-                SipAbi.WriteU8(slotAddr + 0x10UL + uint64(i), _ethBridgeBuf[i])
-                i = i + 1
+            if !bridge.TryPushRxFrame(_ethBridgeBuf, 0, rxLen) {
+                break
             }
-            SipAbi.MemoryFence()
-            SipAbi.WriteU32(NetBridgeRingBase + 0x08UL, rxWrite + 1U)
-            SipAbi.MemoryFence()
-            let _ = SipAbi.RingSignal(_netBridgeEp)
             moved = true
         }
         return moved
     }
 
-    /// Unmaps and closes the local 128 KB NET.EXE external Ethernet bridge endpoint and VMO.
+    /// Unmaps and closes the local 128 KB NET.EXE external Ethernet bridge via `NetDriverBridge.Dispose`.
     private func DetachLocalNetBridge() void {
         _netBridgeAttached = false
-        if _netBridgeEp != 0UL {
-            let _ = SipAbi.CapRevoke(_netBridgeEp, 0UL)
-            _netBridgeEp = 0UL
-        }
-        if _netBridgeChanVmo != 0UL {
-            let _ = SipAbi.CapRevoke(_netBridgeChanVmo, 1UL)
-            _netBridgeChanVmo = 0UL
-        }
-        if _netBridgeRingVmo != 0UL {
-            let _ = SipAbi.VmoUnmap(
-                0UL,
-                _netBridgeRingVmo,
-                NetBridgeRingBase,
-                0UL,
-                InputNetworkProtocol.UsbNetRingVmoBytes
-            )
-            let _ = SipAbi.CapRevoke(_netBridgeRingVmo, 1UL)
-            _netBridgeRingVmo = 0UL
+        let bridge = _netBridge
+        if bridge != nil {
+            bridge.Dispose()
+            _netBridge = nil
         }
     }
 
@@ -2104,15 +1903,13 @@ public shared class IwlwifiProgram {
         DetachLocalNetBridge()
         IwlAx211Hardware.Shutdown()
         IwlAx211Firmware.Shutdown()
-        if _pkgFsEp != 0UL {
-            let _ = SipAbi.CapRevoke(_pkgFsEp, 0UL)
-            _pkgFsEp = 0UL
+        let pkgFs = _pkgFsSession
+        if pkgFs != nil {
+            pkgFs.Dispose()
+            _pkgFsSession = nil
         }
-        if _pkgFsRingVmo != 0UL {
-            let _ = SipAbi.VmoUnmap(0UL, _pkgFsRingVmo, PkgFsRingBase, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(_pkgFsRingVmo, 1UL)
-            _pkgFsRingVmo = 0UL
-        }
+        _pkgFsEp = 0UL
+        _dirSession = nil
         if waitVmo != 0UL {
             let _ = SipAbi.VmoUnmap(0UL, waitVmo, WaitArrayBase, 0UL, 4096UL)
             let _ = SipAbi.CapRevoke(waitVmo, 1UL)

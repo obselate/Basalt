@@ -151,7 +151,7 @@ namespace Basalt.ImageBuilder
         /// <summary>Tier-2 rogue key C ML-DSA-87 32-byte seed for publisher hijack rejection testing.</summary>
         internal static readonly byte[] RogueKeyCMlSeed = DeriveSeed("Basalt-Pub-Rogue-KeyC-MLDSA87-v2", 32);
 
-        /// <summary>Builds all nine deterministic dual-arch `.bpkg` v2 bundles into <paramref name="bundlesDir"/>.</summary>
+        /// <summary>Builds all deterministic `.bpkg` v2 bundles (verification fixtures, consolidated official packages, and signed catalog) into <paramref name="bundlesDir"/>.</summary>
         /// <param name="x64KvExePath">Compiled x86_64 KVSTORE.EXE path.</param>
         /// <param name="arm64KvExePath">Compiled ARM64 KVSTORE.EXE path.</param>
         /// <param name="x64SurfSamExePath">Compiled x86_64 SURFSAM.EXE path.</param>
@@ -161,6 +161,10 @@ namespace Basalt.ImageBuilder
         /// <param name="bundlesDir">Destination directory for signed `.bpkg` bundles.</param>
         /// <param name="iwlwifiUcodePath">Optional host path to an Intel AX211 `.ucode` firmware file to embed.</param>
         /// <param name="iwlwifiPnvmPath">Optional host path to an Intel AX211 `.pnvm` calibration file to embed.</param>
+        /// <param name="x64GpuDrvExePath">Optional compiled x86_64 GPUDRV.EXE path for `basalt.desktop`.</param>
+        /// <param name="x64CompExePath">Optional compiled x86_64 COMP.EXE path for `basalt.desktop`.</param>
+        /// <param name="x64ShellExePath">Optional compiled x86_64 SHELL.EXE path for `basalt.desktop`.</param>
+        /// <param name="x64PicoHostExePath">Optional compiled x86_64 PICOHOST.EXE path for `basalt.pico`.</param>
         internal static void BuildStandardBundles(
             string x64KvExePath,
             string arm64KvExePath,
@@ -170,7 +174,11 @@ namespace Basalt.ImageBuilder
             string arm64IwlwifiExePath,
             string bundlesDir,
             string iwlwifiUcodePath = "",
-            string iwlwifiPnvmPath = "")
+            string iwlwifiPnvmPath = "",
+            string x64GpuDrvExePath = "",
+            string x64CompExePath = "",
+            string x64ShellExePath = "",
+            string x64PicoHostExePath = "")
         {
             byte[] x64Exe = File.ReadAllBytes(x64KvExePath);
             byte[] arm64Exe = File.ReadAllBytes(arm64KvExePath);
@@ -376,12 +384,86 @@ namespace Basalt.ImageBuilder
                 Array.Empty<byte>(),
                 string.Empty);
 
+            string surfacePro9Manifest =
+                "{\"id\":\"basalt.surface-pro9\",\"version\":\"1.0.0\",\"kind\":\"service\",\"service_tag\":\"SVC.SAM\",\"auto_start\":true,\"entry_x64\":\"bin/x64/SURFSAM.EXE\",\"entry_arm64\":\"bin/arm64/SURFSAM.EXE\",\"capabilities\":[\"pci.comms\",\"usb.hid\",\"storage.app\"],\"requires\":[\"basalt.iwlwifi\"]}";
+            byte[] surfacePro9Cfg = Encoding.ASCII.GetBytes("board=surface-pro9\nsam_uart=lpss\nwifi_driver=basalt.iwlwifi\n");
+            byte[] bSurfacePro9 = BuildSignedBundle(
+                [
+                    new BpkgFileEntry("assets/surface-pro9.cfg", surfacePro9Cfg, 0),
+                    new BpkgFileEntry("bin/x64/SURFSAM.EXE", x64SurfSamExe, 1),
+                    new BpkgFileEntry("bin/arm64/SURFSAM.EXE", arm64SurfSamExe, 1),
+                    new BpkgFileEntry("manifest.json", Encoding.UTF8.GetBytes(surfacePro9Manifest), 0)
+                ],
+                TierOfficialRelease,
+                1800000100UL,
+                1900000000UL,
+                Tier1RelEdSeed,
+                Tier1RelMlSeed,
+                Tier1RootEdSeed,
+                Tier1RootMlSeed,
+                string.Empty);
+
+            int bundleCount = 13;
+            if (!string.IsNullOrEmpty(x64GpuDrvExePath) && File.Exists(x64GpuDrvExePath) &&
+                !string.IsNullOrEmpty(x64CompExePath) && File.Exists(x64CompExePath) &&
+                !string.IsNullOrEmpty(x64ShellExePath) && File.Exists(x64ShellExePath))
+            {
+                string desktopManifest =
+                    "{\"id\":\"basalt.desktop\",\"version\":\"1.0.0\",\"kind\":\"bundle\",\"auto_start\":true," +
+                    "\"components\":[" +
+                    "{\"kind\":\"service\",\"service_tag\":\"GPU.VK\",\"auto_start\":true,\"entry_x64\":\"bin/x64/GPUDRV.EXE\",\"capabilities\":[\"pci.display\"]}," +
+                    "{\"kind\":\"service\",\"service_tag\":\"UI.COMP\",\"auto_start\":true,\"entry_x64\":\"bin/x64/COMP.EXE\",\"capabilities\":[\"pci.display\",\"ui.window\",\"usb.hid\"]}," +
+                    "{\"kind\":\"service\",\"service_tag\":\"UI.SHELL\",\"auto_start\":true,\"entry_x64\":\"bin/x64/SHELL.EXE\",\"capabilities\":[\"ui.window\",\"usb.hid\",\"storage.app\"]}" +
+                    "]}";
+                byte[] bDesktop = BuildSignedBundle(
+                    [
+                        new BpkgFileEntry("bin/x64/GPUDRV.EXE", File.ReadAllBytes(x64GpuDrvExePath), 1),
+                        new BpkgFileEntry("bin/x64/COMP.EXE", File.ReadAllBytes(x64CompExePath), 1),
+                        new BpkgFileEntry("bin/x64/SHELL.EXE", File.ReadAllBytes(x64ShellExePath), 1),
+                        new BpkgFileEntry("manifest.json", Encoding.UTF8.GetBytes(desktopManifest), 0)
+                    ],
+                    TierOfficialRelease,
+                    1800000100UL,
+                    1900000000UL,
+                    Tier1RelEdSeed,
+                    Tier1RelMlSeed,
+                    Tier1RootEdSeed,
+                    Tier1RootMlSeed,
+                    string.Empty);
+                File.WriteAllBytes(Path.Combine(bundlesDir, "basalt.desktop-1.0.0.bpkg"), bDesktop);
+                bundleCount++;
+            }
+
+            if (!string.IsNullOrEmpty(x64PicoHostExePath) && File.Exists(x64PicoHostExePath))
+            {
+                string picoManifest =
+                    "{\"id\":\"basalt.pico\",\"version\":\"1.0.0\",\"kind\":\"service\",\"service_tag\":\"PICO.RUN\",\"auto_start\":true,\"entry_x64\":\"bin/x64/PICOHOST.EXE\",\"capabilities\":[\"storage.app\",\"ui.window\",\"pci.display\",\"codegen.wx\"]}";
+                byte[] bPico = BuildSignedBundle(
+                    [
+                        new BpkgFileEntry("bin/x64/PICOHOST.EXE", File.ReadAllBytes(x64PicoHostExePath), 1),
+                        new BpkgFileEntry("manifest.json", Encoding.UTF8.GetBytes(picoManifest), 0)
+                    ],
+                    TierOfficialRelease,
+                    1800000100UL,
+                    1900000000UL,
+                    Tier1RelEdSeed,
+                    Tier1RelMlSeed,
+                    Tier1RootEdSeed,
+                    Tier1RootMlSeed,
+                    string.Empty);
+                File.WriteAllBytes(Path.Combine(bundlesDir, "basalt.pico-1.0.0.bpkg"), bPico);
+                bundleCount++;
+            }
+
             string catalogTsv =
                 "acme.kvstore\t1.0.0\t2\tservice\t/pkgs/acme.kvstore-1.0.0.bpkg\tPersistent key-value storage service\n" +
                 "acme.drvbridge\t1.0.0\t2\tservice\t/pkgs/acme.drvbridge-1.0.0.bpkg\tPCIe driver bridge service\n" +
                 "basalt.qoi-inspector\t1.0.0\t1\tapp\t/pkgs/basalt.qoi-inspector-1.0.0.bpkg\tQOI image format inspector\n" +
                 "basalt.surface-sam\t1.0.0\t1\tservice\t/pkgs/basalt.surface-sam-1.0.0.bpkg\tSurface System Aggregator HID driver\n" +
-                "basalt.iwlwifi\t1.0.0\t1\tservice\t/pkgs/basalt.iwlwifi-1.0.0.bpkg\tIntel AX211 Wi-Fi 6E station driver\n" +
+                "basalt.surface-pro9\t1.0.0\t1\tservice\t/pkgs/basalt.surface-pro9-1.0.0.bpkg\tSurface Pro 9 hardware support bundle\n" +
+                "basalt.iwlwifi\t1.0.0\t1\tservice\t/pkgs/basalt.iwlwifi-1.0.0.bpkg\tIntel Wi-Fi 6/6E/7 PCIe/CNVi station driver\n" +
+                "basalt.desktop\t1.0.0\t1\tbundle\t/pkgs/basalt.desktop-1.0.0.bpkg\tBasalt Vulkan GPU, compositor, and desktop shell\n" +
+                "basalt.pico\t1.0.0\t1\tservice\t/pkgs/basalt.pico-1.0.0.bpkg\tForeign ELF64 and Win64 PE32+ Pico runtime\n" +
                 "acme.largeasset\t1.0.0\t2\tapp\t/pkgs/acme.largeasset-1.0.0.bpkg\tLarge 4.5 MB streamed payload package\n";
             string catalogManifest = "{\"id\":\"basalt.catalog\",\"version\":\"1.0.0\",\"kind\":\"app\",\"auto_start\":false,\"entry_x64\":\"assets/catalog.tsv\",\"entry_arm64\":\"assets/catalog.tsv\",\"capabilities\":[\"storage.app\"]}";
             byte[] catalogTsvBytes = Encoding.UTF8.GetBytes(catalogTsv);
@@ -420,11 +502,12 @@ namespace Basalt.ImageBuilder
             File.WriteAllBytes(Path.Combine(bundlesDir, "basalt.qoi-inspector-1.0.0.bpkg"), bQoi);
             File.WriteAllBytes(Path.Combine(bundlesDir, "basalt.qoi-inspector-rollback.bpkg"), bQoiRollback);
             File.WriteAllBytes(Path.Combine(bundlesDir, "basalt.surface-sam-1.0.0.bpkg"), bSurfSam);
+            File.WriteAllBytes(Path.Combine(bundlesDir, "basalt.surface-pro9-1.0.0.bpkg"), bSurfacePro9);
             File.WriteAllBytes(Path.Combine(bundlesDir, "basalt.iwlwifi-1.0.0.bpkg"), bIwlwifi);
             File.WriteAllBytes(Path.Combine(bundlesDir, "acme.largeasset-1.0.0.bpkg"), bLarge);
             File.WriteAllBytes(Path.Combine(bundlesDir, "catalog.bpkg"), bCatalog);
             File.WriteAllBytes(Path.Combine(bundlesDir, "catalog-rollback.bpkg"), bCatalogRollback);
-            Console.WriteLine($"[MKIMAGE] Built 12 deterministic BSLTSIG2 Ed448+ML-DSA-87 .bpkg v2 bundles in {bundlesDir} (kvstore={b1.Length} bytes, large={bLarge.Length} bytes, catalog={bCatalog.Length} bytes)");
+            Console.WriteLine($"[MKIMAGE] Built {bundleCount} deterministic BSLTSIG2 Ed448+ML-DSA-87 .bpkg v2 bundles in {bundlesDir} (kvstore={b1.Length} bytes, large={bLarge.Length} bytes, catalog={bCatalog.Length} bytes)");
         }
 
         /// <summary>Builds a Tier-1 Official Release signed multi-binary Base OS OTA bundle containing the Authenticode-signed kernel and all 7 Base OS SIPs.</summary>

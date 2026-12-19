@@ -53,6 +53,42 @@ public class BpkgParsedManifest {
     /// Number of valid entries in <see cref="MediaFormats"/>.
     public var MediaFormatCount int32 = 0
 
+    /// Packed normalized ASCII package IDs listed in `requires[]` (up to 4 entries, 48-byte stride).
+    public var RequiresIds[]uint8 = [192]uint8{}
+
+    /// Valid byte lengths for each entry in <see cref="RequiresIds"/>.
+    public var RequiresLens[]int32 = [4]int32{}
+
+    /// Number of valid required dependency entries parsed from `requires[]`.
+    public var RequiresCount int32 = 0
+
+    /// Number of isolated components parsed from `components[]` (0 for single-component packages, 1..4 for bundles).
+    public var ComponentCount int32 = 0
+
+    /// Per-component kind codes (`KindService`, `KindApp`, or `KindFsDriver`).
+    public var CompKinds[]uint32 = [4]uint32{}
+
+    /// Per-component 8-byte ASCII service tags (0 for non-service components).
+    public var CompServiceTags[]uint64 = [4]uint64{}
+
+    /// Per-component auto-start flags (0 or 1).
+    public var CompAutoStarts[]uint32 = [4]uint32{}
+
+    /// Per-component static capability bitmasks (`BpkgProtocol.Cap*`).
+    public var CompCaps[]uint32 = [4]uint32{}
+
+    /// Per-component x86_64 relative PE32+ entry paths (4 * 64-byte stride).
+    public var CompEntryX64[]uint8 = [256]uint8{}
+
+    /// Valid byte lengths for each entry in <see cref="CompEntryX64"/>.
+    public var CompEntryX64Lens[]int32 = [4]int32{}
+
+    /// Per-component ARM64 relative PE32+ entry paths (4 * 64-byte stride).
+    public var CompEntryArm64[]uint8 = [256]uint8{}
+
+    /// Valid byte lengths for each entry in <see cref="CompEntryArm64"/>.
+    public var CompEntryArm64Lens[]int32 = [4]int32{}
+
     /// Signing tier parsed from `signature.sig` (`1`, `2`, or `3`).
     public var Tier uint32 = 0U
 
@@ -95,6 +131,8 @@ public class BpkgParsedManifest {
         EntryX64Len = 0
         EntryArm64Len = 0
         MediaFormatCount = 0
+        RequiresCount = 0
+        ComponentCount = 0
         Tier = 0U
         SigFlags = 0U
         TimestampUnixSec = 0UL
@@ -107,6 +145,13 @@ public class BpkgParsedManifest {
         var i int32 = 0
         while i < 4 {
             MediaFormats[i] = 0U
+            RequiresLens[i] = 0
+            CompKinds[i] = 0U
+            CompServiceTags[i] = 0UL
+            CompAutoStarts[i] = 0U
+            CompCaps[i] = 0U
+            CompEntryX64Lens[i] = 0
+            CompEntryArm64Lens[i] = 0
             i = i + 1
         }
         i = 0
@@ -780,6 +825,17 @@ public shared class BpkgArchiveAndManifest {
         return 0U
     }
 
+    /// Parses a standalone UTF-8 `manifest.json` buffer (such as an installed `/pkgs/<id>/manifest.json`) into <paramref name="parsed"/>.
+    /// @param json Raw UTF-8 JSON bytes.
+    /// @param len Byte length of <paramref name="json"/>.
+    /// @param parsed Destination <see cref="BpkgParsedManifest"/> reset and populated on success.
+    /// @returns RpcOk when valid, or `RpcErrPkgInvalidManifest`.
+    public func ParseManifestBytes(json[]uint8, len int32, parsed BpkgParsedManifest) int32 {
+        Prewarm()
+        parsed.Reset()
+        return ParseManifestJson(json, len, parsed)
+    }
+
     /// Validates a fixed-schema `manifest.json` buffer and populates <paramref name="parsed"/>.
     /// @param json Raw UTF-8 JSON bytes.
     /// @param len Byte length of <paramref name="json"/>.
@@ -842,6 +898,8 @@ public shared class BpkgArchiveAndManifest {
                     parsed.Kind = BpkgProtocol.KindApp
                 } else if SliceEqualsLiteral(_pathA, 0, vLen, "fs") {
                     parsed.Kind = BpkgProtocol.KindFsDriver
+                } else if SliceEqualsLiteral(_pathA, 0, vLen, "bundle") {
+                    parsed.Kind = BpkgProtocol.KindBundle
                 } else {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
@@ -882,6 +940,14 @@ public shared class BpkgArchiveAndManifest {
                 if !ReadMediaTypesArray(json, len, ref pos, parsed.MediaFormats, out parsed.MediaFormatCount) {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
+            } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "requires") {
+                if !ReadRequiresArray(json, len, ref pos, parsed) {
+                    return BpkgProtocol.RpcErrPkgInvalidManifest
+                }
+            } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "components") {
+                if !ReadComponentsArray(json, len, ref pos, parsed) {
+                    return BpkgProtocol.RpcErrPkgInvalidManifest
+                }
             } else {
                 if !SkipJsonScalar(json, len, ref pos) {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
@@ -905,6 +971,37 @@ public shared class BpkgArchiveAndManifest {
         if parsed.Kind == BpkgProtocol.KindService {
             if parsed.ServiceTag == 0UL || BpkgProtocol.IsReservedServiceTag(parsed.ServiceTag) {
                 return BpkgProtocol.RpcErrPkgInvalidManifest
+            }
+        } else if parsed.Kind == BpkgProtocol.KindBundle {
+            if parsed.ComponentCount < 1 || parsed.ComponentCount > BpkgProtocol.MaxBundleComponents {
+                return BpkgProtocol.RpcErrPkgInvalidManifest
+            }
+            var c int32 = 0
+            while c < parsed.ComponentCount {
+                parsed.Capabilities = parsed.Capabilities | parsed.CompCaps[c]
+                if parsed.CompAutoStarts[c] != 0U {
+                    parsed.AutoStart = 1U
+                }
+                c = c + 1
+            }
+            if parsed.ServiceTag == 0UL {
+                parsed.ServiceTag = parsed.CompServiceTags[0]
+            }
+            if parsed.EntryX64Len == 0 && parsed.CompEntryX64Lens[0] > 0 {
+                parsed.EntryX64Len = parsed.CompEntryX64Lens[0]
+                var k int32 = 0
+                while k < parsed.EntryX64Len {
+                    parsed.EntryX64[k] = parsed.CompEntryX64[k]
+                    k = k + 1
+                }
+            }
+            if parsed.EntryArm64Len == 0 && parsed.CompEntryArm64Lens[0] > 0 {
+                parsed.EntryArm64Len = parsed.CompEntryArm64Lens[0]
+                var k int32 = 0
+                while k < parsed.EntryArm64Len {
+                    parsed.EntryArm64[k] = parsed.CompEntryArm64[k]
+                    k = k + 1
+                }
             }
         }
         return SipServiceProtocol.RpcOk
@@ -1347,6 +1444,217 @@ public shared class BpkgArchiveAndManifest {
             }
         }
         return false
+    }
+
+    /// Parses a JSON string array of up to 4 required `<publisher>.<name>` package identifiers into <paramref name="parsed"/>.
+    /// @param json JSON byte buffer.
+    /// @param len Total length of <paramref name="json"/>.
+    /// @param pos Cursor offset updated past closing bracket.
+    /// @param parsed Destination <see cref="BpkgParsedManifest"/>.
+    /// @returns True when the array syntax and every package ID were valid.
+    private func ReadRequiresArray(json[]uint8, len int32, ref pos int32, parsed BpkgParsedManifest) bool {
+        parsed.RequiresCount = 0
+        if pos >= len || json[pos] != 91U {
+            return false
+        }
+        pos = pos + 1
+        SkipWs(json, len, ref pos)
+        if pos < len && json[pos] == 93U {
+            pos = pos + 1
+            return true
+        }
+        while pos < len && parsed.RequiresCount < BpkgProtocol.MaxPackageRequires {
+            SkipWs(json, len, ref pos)
+            var sLen int32 = 0
+            if !ReadJsonString(json, len, ref pos, _pathB, 48, out sLen) {
+                return false
+            }
+            var dummyPubLen int32 = 0
+            if !ValidateAndSplitPackageId(_pathB, sLen, _pathA, out dummyPubLen) {
+                return false
+            }
+            let idx = parsed.RequiresCount
+            let baseOff = idx * 48
+            var k int32 = 0
+            while k < sLen {
+                parsed.RequiresIds[baseOff + k] = _pathB[k]
+                k = k + 1
+            }
+            parsed.RequiresLens[idx] = sLen
+            parsed.RequiresCount = idx + 1
+            SkipWs(json, len, ref pos)
+            if pos < len && json[pos] == 44U {
+                pos = pos + 1
+            } else if pos < len && json[pos] == 93U {
+                pos = pos + 1
+                return true
+            } else {
+                return false
+            }
+        }
+        return false
+    }
+
+    /// Parses a JSON array of up to 4 isolated component objects inside a multi-component bundle manifest.
+    /// @param json JSON byte buffer.
+    /// @param len Total length of <paramref name="json"/>.
+    /// @param pos Cursor offset updated past closing bracket.
+    /// @param parsed Destination <see cref="BpkgParsedManifest"/>.
+    /// @returns True when every component object was valid.
+    private func ReadComponentsArray(json[]uint8, len int32, ref pos int32, parsed BpkgParsedManifest) bool {
+        parsed.ComponentCount = 0
+        if pos >= len || json[pos] != 91U {
+            return false
+        }
+        pos = pos + 1
+        SkipWs(json, len, ref pos)
+        if pos < len && json[pos] == 93U {
+            pos = pos + 1
+            return true
+        }
+        while pos < len && parsed.ComponentCount < BpkgProtocol.MaxBundleComponents {
+            SkipWs(json, len, ref pos)
+            let idx = parsed.ComponentCount
+            if !ReadSingleComponentObject(json, len, ref pos, parsed, idx) {
+                return false
+            }
+            parsed.ComponentCount = idx + 1
+            SkipWs(json, len, ref pos)
+            if pos < len && json[pos] == 44U {
+                pos = pos + 1
+            } else if pos < len && json[pos] == 93U {
+                pos = pos + 1
+                return true
+            } else {
+                return false
+            }
+        }
+        return false
+    }
+
+    /// Parses one JSON object describing a single isolated component inside `components[]`.
+    /// @param json JSON byte buffer.
+    /// @param len Total length of <paramref name="json"/>.
+    /// @param pos Cursor offset updated past closing brace.
+    /// @param parsed Destination <see cref="BpkgParsedManifest"/>.
+    /// @param idx Zero-based component index (0..3).
+    /// @returns True when the component object was well-formed.
+    private func ReadSingleComponentObject(
+        json[]uint8,
+        len int32,
+        ref pos int32,
+        parsed BpkgParsedManifest,
+        idx int32
+    ) bool {
+        if pos >= len || json[pos] != 123U {
+            return false
+        }
+        pos = pos + 1
+        var seenKind = false
+        while pos < len {
+            SkipWs(json, len, ref pos)
+            if pos >= len {
+                return false
+            }
+            if json[pos] == 125U {
+                pos = pos + 1
+                break
+            }
+            var keyLen int32 = 0
+            if !ReadJsonString(json, len, ref pos, _tokBuf, 64, out keyLen) {
+                return false
+            }
+            SkipWs(json, len, ref pos)
+            if pos >= len || json[pos] != 58U {
+                return false
+            }
+            pos = pos + 1
+            SkipWs(json, len, ref pos)
+
+            if SliceEqualsLiteral(_tokBuf, 0, keyLen, "kind") {
+                var vLen int32 = 0
+                if !ReadJsonString(json, len, ref pos, _pathA, 64, out vLen) {
+                    return false
+                }
+                if SliceEqualsLiteral(_pathA, 0, vLen, "service") {
+                    parsed.CompKinds[idx] = BpkgProtocol.KindService
+                } else if SliceEqualsLiteral(_pathA, 0, vLen, "app") {
+                    parsed.CompKinds[idx] = BpkgProtocol.KindApp
+                } else if SliceEqualsLiteral(_pathA, 0, vLen, "fs") {
+                    parsed.CompKinds[idx] = BpkgProtocol.KindFsDriver
+                } else {
+                    return false
+                }
+                seenKind = true
+            } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "service_tag") {
+                var vLen int32 = 0
+                if !ReadJsonString(json, len, ref pos, _pathA, 64, out vLen) || vLen > 8 {
+                    return false
+                }
+                parsed.CompServiceTags[idx] = PackTag8(_pathA, vLen)
+            } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "auto_start") {
+                var bVal bool = false
+                if !ReadJsonBool(json, len, ref pos, out bVal) {
+                    return false
+                }
+                parsed.CompAutoStarts[idx] = if bVal {
+                    1U
+                } else {
+                    0U
+                }
+            } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "entry_x64") {
+                var vLen int32 = 0
+                if !ReadJsonString(json, len, ref pos, _pathA, 64, out vLen) {
+                    return false
+                }
+                let baseOff = idx * 64
+                var k int32 = 0
+                while k < vLen {
+                    parsed.CompEntryX64[baseOff + k] = _pathA[k]
+                    k = k + 1
+                }
+                parsed.CompEntryX64Lens[idx] = vLen
+            } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "entry_arm64") {
+                var vLen int32 = 0
+                if !ReadJsonString(json, len, ref pos, _pathA, 64, out vLen) {
+                    return false
+                }
+                let baseOff = idx * 64
+                var k int32 = 0
+                while k < vLen {
+                    parsed.CompEntryArm64[baseOff + k] = _pathA[k]
+                    k = k + 1
+                }
+                parsed.CompEntryArm64Lens[idx] = vLen
+            } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "capabilities") {
+                var mask uint32 = 0U
+                if !ReadCapabilitiesArray(json, len, ref pos, out mask) {
+                    return false
+                }
+                parsed.CompCaps[idx] = mask
+            } else {
+                if !SkipJsonScalar(json, len, ref pos) {
+                    return false
+                }
+            }
+
+            SkipWs(json, len, ref pos)
+            if pos < len && json[pos] == 44U {
+                pos = pos + 1
+            } else if pos < len && json[pos] == 125U {
+                pos = pos + 1
+                break
+            } else {
+                return false
+            }
+        }
+        if !seenKind {
+            return false
+        }
+        if parsed.CompKinds[idx] == BpkgProtocol.KindService && parsed.CompServiceTags[idx] == 0UL {
+            return false
+        }
+        return true
     }
 
     /// Skips one unknown scalar JSON value (string, boolean, number, or null) during forward-compatible manifest parsing.
