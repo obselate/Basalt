@@ -1,5 +1,7 @@
 package Basalt.Pkg.Iwlwifi
 
+import Basalt.Sdk
+import Basalt.Sdk.Abi
 import Basalt.Sip.Common
 import System.Runtime.InteropServices
 
@@ -209,7 +211,7 @@ public shared class IwlwifiProgram {
             2000000000UL
         }
 
-        if (_grantedCaps & uint64(BpkgProtocol.CapStorageApp)) != 0UL {
+        if (_grantedCaps & uint64(PackageCapability.StorageApp)) != 0UL {
             if !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out _appFsEp) || !SipServiceProtocol.RecvHandleBlocking(
                 ctrlEp,
                 out appFsRingVmo
@@ -239,7 +241,7 @@ public shared class IwlwifiProgram {
             LoadWifiConfig(out cfgSsidLen, out cfgPskLen, out cfgChannel, out cfgHash)
         }
 
-        if (_grantedCaps & uint64(BpkgProtocol.CapPciNetwork)) != 0UL {
+        if (_grantedCaps & uint64(PackageCapability.PciNetwork)) != 0UL {
             if IwlAx211Hardware.TryAcquireAndMap(_dirEp, DirRingBase, ref _reqId, _tscHz) {
                 _activeMac48 = IwlAx211Hardware.Mac48
             }
@@ -259,7 +261,7 @@ public shared class IwlwifiProgram {
             ApplyLoadedWifiConfig(cfgSsidLen, cfgPskLen, cfgChannel, cfgHash, bootNow)
         }
 
-        if (_grantedCaps & uint64(BpkgProtocol.CapPciNetwork)) != 0UL &&
+        if (_grantedCaps & uint64(PackageCapability.PciNetwork)) != 0UL &&
             !IwlAx211Hardware.HardwareDetected &&
             _cfgSimBridge {
             let _ = TryAttachNetBridge(_activeMac48, 0x51F08086UL)
@@ -275,7 +277,7 @@ public shared class IwlwifiProgram {
         let _ = SipAbi.RingSignal(ctrlEp)
 
         if IwlAx211Hardware.HardwareDetected {
-            if (_grantedCaps & uint64(BpkgProtocol.CapPciNetwork)) != 0UL {
+            if (_grantedCaps & uint64(PackageCapability.PciNetwork)) != 0UL {
                 let vidDid = if IwlAx211Hardware.LeasedVidDid != 0U {
                     uint64(IwlAx211Hardware.LeasedVidDid)
                 } else {
@@ -347,7 +349,7 @@ public shared class IwlwifiProgram {
                         ApplyLoadedWifiConfig(hotSsidLen, hotPskLen, hotChannel, hotHash, loopNow)
                         didWork = true
                     }
-                    if !_netBridgeAttached && (_grantedCaps & uint64(BpkgProtocol.CapPciNetwork)) != 0UL {
+                    if !_netBridgeAttached && (_grantedCaps & uint64(PackageCapability.PciNetwork)) != 0UL {
                         let hotVid = if IwlAx211Hardware.LeasedVidDid != 0U {
                             uint64(IwlAx211Hardware.LeasedVidDid)
                         } else {
@@ -543,7 +545,7 @@ public shared class IwlwifiProgram {
         let st = SipServiceProtocol.CallSessionBlocking(
             _dirEp,
             DirRingBase,
-            BpkgProtocol.DirOpOpenPkgRoot,
+            SipServiceProtocol.DirOpOpenPkgRoot,
             0U,
             NextReqId(),
             0UL,
@@ -650,7 +652,7 @@ public shared class IwlwifiProgram {
         let st = SipServiceProtocol.CallSessionBlocking(
             _dirEp,
             DirRingBase,
-            BpkgProtocol.DirOpAttachNetLink,
+            SipServiceProtocol.DirOpAttachNetLink,
             0U,
             NextReqId(),
             mac48,
@@ -995,7 +997,7 @@ public shared class IwlwifiProgram {
         if !Ieee80211Station.ConfigureTarget(_cfgSsid, 0, ssidLen, _pmkTmp, ch, _activeMac48) {
             return SipServiceProtocol.RpcErrInvalid
         }
-        outR0 = BpkgProtocol.ReadU64Le(_pmkTmp, 0)
+        outR0 = SipServiceProtocol.ReadU64Le(_pmkTmp, 0)
         outR1 = uint64(Ieee80211Station.State)
         return SipServiceProtocol.RpcOk
     }
@@ -1126,14 +1128,14 @@ public shared class IwlwifiProgram {
     ) void {
         let sep = [1]uint8{}
         sep[0] = 0U
-        BpkgShaAndEd25519.Sha256Reset()
-        BpkgShaAndEd25519.Sha256UpdateArray(ssid, 0, ssidLen)
-        BpkgShaAndEd25519.Sha256UpdateArray(sep, 0, 1)
-        BpkgShaAndEd25519.Sha256UpdateArray(psk, 0, pskLen)
-        BpkgShaAndEd25519.Sha256Final(_credHash, 0)
+        let hasher = Sha256Hasher.Create()
+        hasher.Update(ssid, 0, ssidLen)
+        hasher.Update(sep, 0, 1)
+        hasher.Update(psk, 0, pskLen)
+        hasher.Finish(_credHash, 0)
 
         if _appFsEp != 0UL && ReadAppSmallFile("/data/pmk.bin", _pmkCacheRec, 64) == 64 {
-            if BpkgShaAndEd25519.ConstantTimeEquals(_pmkCacheRec, 0, _credHash, 0, 32) {
+            if BasaltCrypto.ConstantTimeEquals(_pmkCacheRec, 0, _credHash, 0, 32) {
                 var i int32 = 0
                 while i < 32 {
                     outPmk32[i] = _pmkCacheRec[32 + i]
@@ -1767,8 +1769,8 @@ public shared class IwlwifiProgram {
         let nowTsc = SipAbi.ReadTsc()
         var prevTries uint32 = 0U
         if ReadAppSmallFile("/data/boot.try", _bootTryBuf, 16) == 16 {
-            let prevTsc = BpkgProtocol.ReadU64Le(_bootTryBuf, 0)
-            let storedTries = uint32(BpkgProtocol.ReadU64Le(_bootTryBuf, 8) & 0xFFFFFFFFUL)
+            let prevTsc = SipServiceProtocol.ReadU64Le(_bootTryBuf, 0)
+            let storedTries = uint32(SipServiceProtocol.ReadU64Le(_bootTryBuf, 8) & 0xFFFFFFFFUL)
             let windowTicks = tscHz * 8UL
             if nowTsc >= prevTsc && (nowTsc - prevTsc) <= windowTicks {
                 prevTries = storedTries
@@ -1780,8 +1782,8 @@ public shared class IwlwifiProgram {
             return
         }
         let nextTries = prevTries + 1U
-        BpkgProtocol.WriteU64Le(_bootTryBuf, 0, nowTsc)
-        BpkgProtocol.WriteU64Le(_bootTryBuf, 8, uint64(nextTries))
+        SipServiceProtocol.WriteU64Le(_bootTryBuf, 0, nowTsc)
+        SipServiceProtocol.WriteU64Le(_bootTryBuf, 8, uint64(nextTries))
         WriteDataFile("boot.try", _bootTryBuf, 16)
         outAllowBringUp = true
         outRapidTries = nextTries
@@ -1792,8 +1794,8 @@ public shared class IwlwifiProgram {
         if _appFsEp == 0UL || _dataDirIno == 0U {
             return
         }
-        BpkgProtocol.WriteU64Le(_bootTryBuf, 0, 0UL)
-        BpkgProtocol.WriteU64Le(_bootTryBuf, 8, 0UL)
+        SipServiceProtocol.WriteU64Le(_bootTryBuf, 0, 0UL)
+        SipServiceProtocol.WriteU64Le(_bootTryBuf, 8, 0UL)
         WriteDataFile("boot.try", _bootTryBuf, 16)
     }
 

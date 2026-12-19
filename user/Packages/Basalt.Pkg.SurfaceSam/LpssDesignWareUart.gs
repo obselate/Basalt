@@ -345,7 +345,7 @@ public shared class LpssDesignWareUart {
         let st = SipServiceProtocol.CallSessionBlocking(
             dirEp,
             dirRingBase,
-            BpkgProtocol.DirOpAcquirePciDevice,
+            SipServiceProtocol.DirOpAcquirePciDevice,
             2U,
             curReq,
             vidDid,

@@ -263,7 +263,9 @@ namespace Basalt.ImageBuilder
                     Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.ZeroCore.InteropServices", "Basalt.ZeroCore.InteropServices.csproj"),
                     Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.Sip.Heap", "Basalt.Sip.Heap.csproj"),
                     Path.Combine(repoRoot, "user", "Sdk", "Runtime", "Basalt.Sip.Runtime", "Basalt.Sip.Runtime.csproj"),
-                    Path.Combine(repoRoot, "user", "Sdk", "Basalt.Sdk", "Basalt.Sdk.gsproj"),
+                    Path.Combine(repoRoot, "user", "Sdk", "Basalt.Sdk.Abi", "Basalt.Sdk.Abi.csproj"),
+                    Path.Combine(repoRoot, "user", "Sdk", "Basalt.Sdk", "Basalt.Sdk.csproj"),
+                    Path.Combine(repoRoot, "user", "Base", "Basalt.BaseInternal", "Basalt.BaseInternal.gsproj"),
                     Path.Combine(repoRoot, "user", "Base", "Basalt.ConsoleCore", "Basalt.ConsoleCore.gsproj"),
                     Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Supervisor", "Basalt.Sip.Supervisor.gsproj"),
                     Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.NvmeDriver", "Basalt.Sip.NvmeDriver.gsproj"),
@@ -293,7 +295,9 @@ namespace Basalt.ImageBuilder
             string sysInteropDll = Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.ZeroCore.InteropServices", "bin", "Release", "net11.0", "System.Runtime.InteropServices.dll");
             string sipHeapDll = Path.Combine(repoRoot, "user", "Sdk", "Interop", "Basalt.Sip.Heap", "bin", "Release", "net11.0", "Basalt.Sip.Heap.dll");
             string sipRuntimeDll = Path.Combine(repoRoot, "user", "Sdk", "Runtime", "Basalt.Sip.Runtime", "bin", "Release", "net11.0", "Basalt.Sip.Runtime.dll");
+            string basaltSdkAbiDll = Path.Combine(repoRoot, "user", "Sdk", "Basalt.Sdk.Abi", "bin", "Release", "net11.0", "Basalt.Sdk.Abi.dll");
             string basaltSdkDll = Path.Combine(repoRoot, "user", "Sdk", "Basalt.Sdk", "bin", "Release", "net11.0", "Basalt.Sdk.dll");
+            string baseInternalDll = Path.Combine(repoRoot, "user", "Base", "Basalt.BaseInternal", "bin", "Release", "net11.0", "Basalt.BaseInternal.dll");
             string consoleCoreDll = Path.Combine(repoRoot, "user", "Base", "Basalt.ConsoleCore", "bin", "Release", "net11.0", "Basalt.ConsoleCore.dll");
 
             string sipAbiObj = Path.Combine(arm64ObjDir, "sip_abi_arm64.obj");
@@ -308,49 +312,50 @@ namespace Basalt.ImageBuilder
             AssembleArm64(repoRoot, Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.AbiClient", "abiclient_helper_arm64.S"), abiClientHelperObj, runProcess);
             AssembleArm64(repoRoot, Path.Combine(repoRoot, "user", "Verify", "Basalt.Sip.KernelChecks", "check_payloads_arm64.S"), kernChkPayloadsObj, runProcess);
 
-            string[] sdkInputs = [basaltSdkDll];
-            string[] consoleInputs = [basaltSdkDll, consoleCoreDll];
+            string[] sdkInputs = [basaltSdkAbiDll, basaltSdkDll];
+            string[] baseInputs = [basaltSdkAbiDll, basaltSdkDll, baseInternalDll];
+            string[] consoleInputs = [basaltSdkAbiDll, basaltSdkDll, baseInternalDll, consoleCoreDll];
 
             string supObj = Path.Combine(arm64ObjDir, "Basalt.Sip.Supervisor.obj");
             CompileAndLinkArm64Sip(
                 repoRoot, ilcPath,
                 Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Supervisor", "bin", "Release", "net11.0", "Basalt.Sip.Supervisor.dll"),
-                sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                baseInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
                 supObj, [supObj, sipAbiObj, supHelperObj], supervisorExe, runProcess);
 
             string nvmeObj = Path.Combine(arm64ObjDir, "Basalt.Sip.NvmeDriver.obj");
             CompileAndLinkArm64Sip(
                 repoRoot, ilcPath,
                 Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.NvmeDriver", "bin", "Release", "net11.0", "Basalt.Sip.NvmeDriver.dll"),
-                sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                baseInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
                 nvmeObj, [nvmeObj, sipAbiObj], nvmeExe, runProcess);
 
             string ahciObj = Path.Combine(arm64ObjDir, "Basalt.Sip.AhciDriver.obj");
             CompileAndLinkArm64Sip(
                 repoRoot, ilcPath,
                 Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.AhciDriver", "bin", "Release", "net11.0", "Basalt.Sip.AhciDriver.dll"),
-                sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                baseInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
                 ahciObj, [ahciObj, sipAbiObj], ahciExe, runProcess);
 
             string fsObj = Path.Combine(arm64ObjDir, "Basalt.Sip.Fs.obj");
             CompileAndLinkArm64Sip(
                 repoRoot, ilcPath,
                 Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Fs", "bin", "Release", "net11.0", "Basalt.Sip.Fs.dll"),
-                sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                baseInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
                 fsObj, [fsObj, sipAbiObj], fsExe, runProcess);
 
             string xhciObj = Path.Combine(arm64ObjDir, "Basalt.Sip.UsbInput.obj");
             CompileAndLinkArm64Sip(
                 repoRoot, ilcPath,
                 Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.UsbInput", "bin", "Release", "net11.0", "Basalt.Sip.UsbInput.dll"),
-                sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                baseInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
                 xhciObj, [xhciObj, sipAbiObj], xhciExe, runProcess);
 
             string netObj = Path.Combine(arm64ObjDir, "Basalt.Sip.Network.obj");
             CompileAndLinkArm64Sip(
                 repoRoot, ilcPath,
                 Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Network", "bin", "Release", "net11.0", "Basalt.Sip.Network.dll"),
-                sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                baseInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
                 netObj, [netObj, sipAbiObj], netExe, runProcess);
 
             string consoleObj = Path.Combine(arm64ObjDir, "Basalt.Sip.Console.obj");
@@ -385,7 +390,7 @@ namespace Basalt.ImageBuilder
             CompileAndLinkArm64Sip(
                 repoRoot, ilcPath,
                 Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.KeyValueService", "bin", "Release", "net11.0", "Basalt.Pkg.KeyValueService.dll"),
-                sdkInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                baseInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
                 kvStoreObj, [kvStoreObj, sipAbiObj], kvStoreExe, runProcess);
 
             string surfSamObj = Path.Combine(arm64ObjDir, "Basalt.Pkg.SurfaceSam.obj");

@@ -2,7 +2,7 @@
   <PropertyGroup>
     <TargetFramework>net11.0</TargetFramework>
     <OutputType>Library</OutputType>
-    <AssemblyName>Basalt.Sdk</AssemblyName>
+    <AssemblyName>Basalt.BaseInternal</AssemblyName>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <Deterministic>true</Deterministic>
@@ -14,6 +14,8 @@
     <GsharpRunSourceGenerators>false</GsharpRunSourceGenerators>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="..\Interop\Basalt.Sip.Heap\Basalt.Sip.Heap.csproj" />
+    <ProjectReference Include="..\..\Sdk\Interop\Basalt.Sip.Heap\Basalt.Sip.Heap.csproj" />
+    <ProjectReference Include="..\..\Sdk\Basalt.Sdk.Abi\Basalt.Sdk.Abi.csproj" />
+    <ProjectReference Include="..\..\Sdk\Basalt.Sdk\Basalt.Sdk.csproj" />
   </ItemGroup>
 </Project>

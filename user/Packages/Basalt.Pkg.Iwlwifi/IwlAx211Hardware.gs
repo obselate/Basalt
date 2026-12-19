@@ -864,7 +864,7 @@ public shared class IwlAx211Hardware {
         let st = SipServiceProtocol.CallSessionBlocking(
             dirEp,
             dirRingBase,
-            BpkgProtocol.DirOpAcquirePciDevice,
+            SipServiceProtocol.DirOpAcquirePciDevice,
             1U,
             curReq,
             vidDid,

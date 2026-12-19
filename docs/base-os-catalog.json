@@ -3,9 +3,9 @@
   "metrics": {
     "frozenSyscallCount": 15,
     "baseSipCount": 7,
-    "compiledAssemblyCount": 31,
+    "compiledAssemblyCount": 33,
     "hostTestSuiteCount": 25,
-    "trackedProjectCount": 32
+    "trackedProjectCount": 34
   },
   "baseEspFiles": [
     "AHCI.EXE",
@@ -60,6 +60,12 @@
       "tier": "tool",
       "baseEspBinary": "",
       "role": "Reproducibility, XML-doc, source-hygiene, invariant, Base OS catalog, and QEMU verification runner"
+    },
+    {
+      "path": "user/Base/Basalt.BaseInternal/Basalt.BaseInternal.gsproj",
+      "tier": "base",
+      "baseEspBinary": "",
+      "role": "Private Base OS internals (DiskProvisionGuard, Authenticode, .bpkg v2 signing/verification, Ed448, ML-DSA-87, KeyboardLayouts)"
     },
     {
       "path": "user/Base/Basalt.ConsoleCore/Basalt.ConsoleCore.gsproj",
@@ -152,10 +158,16 @@
       "role": "Optional graphical desktop session and inspector window package"
     },
     {
-      "path": "user/Sdk/Basalt.Sdk/Basalt.Sdk.gsproj",
+      "path": "user/Sdk/Basalt.Sdk.Abi/Basalt.Sdk.Abi.csproj",
       "tier": "sdk",
       "baseEspBinary": "",
-      "role": "Ring-3 syscall bindings, zero-copy session-ring protocols, Authenticode, and ML-DSA-65 .bpkg primitives"
+      "role": "Layer-0 C# frozen 15-call Ring-0 capability ABI bindings paired with include/basalt_abi.h and sip_abi.S"
+    },
+    {
+      "path": "user/Sdk/Basalt.Sdk/Basalt.Sdk.csproj",
+      "tier": "sdk",
+      "baseEspBinary": "",
+      "role": "Public C# CLR-compatible Basalt SDK (VmoBuffer, ServiceSession, WaitLoop, BasaltClock, BasaltCrypto, and Base service wire protocols)"
     },
     {
       "path": "user/Sdk/Interop/Basalt.Sip.Heap/Basalt.Sip.Heap.csproj",
@@ -236,7 +248,7 @@
       "requirement": "Maintain hardware-seeded fast-key-erasure CSPRNG generation with pre-ExitBootServices EFI_RNG_PROTOCOL and CPU RDSEED/RDRAND/RNDR mixing.",
       "files": [
         "src/Basalt.Kernel/Uefi/UefiEntropyAndTime.cs",
-        "user/Sdk/Basalt.Sdk/HardwareCsprng.gs",
+        "user/Sdk/Basalt.Sdk/HardwareCsprng.cs",
         "user/Base/Basalt.Sip.Network/Tls13Client.gs"
       ],
       "codeAnchors": [
@@ -245,8 +257,8 @@
           "text": "internal static unsafe class UefiEntropyAndTime"
         },
         {
-          "file": "user/Sdk/Basalt.Sdk/HardwareCsprng.gs",
-          "text": "public shared class HardwareCsprng"
+          "file": "user/Sdk/Basalt.Sdk/HardwareCsprng.cs",
+          "text": "public static class HardwareCsprng"
         },
         {
           "file": "user/Base/Basalt.Sip.Network/Tls13Client.gs",
@@ -265,15 +277,15 @@
       "requirement": "Maintain monotonic UTC wall-clock tracking from UEFI GetTime and SNTPv4 with X.509 expiry enforcement and BasaltFS v2 inode timestamp persistence.",
       "files": [
         "src/Basalt.Kernel/Uefi/UefiEntropyAndTime.cs",
-        "user/Sdk/Basalt.Sdk/UtcWallClock.gs",
+        "user/Sdk/Basalt.Sdk/UtcWallClock.cs",
         "user/Base/Basalt.Sip.Network/SntpClient.gs",
         "user/Base/Basalt.Sip.Network/X509Ed25519Verifier.gs",
         "user/Base/Basalt.Sip.Fs/InodeTree.gs"
       ],
       "codeAnchors": [
         {
-          "file": "user/Sdk/Basalt.Sdk/UtcWallClock.gs",
-          "text": "public shared class UtcWallClock"
+          "file": "user/Sdk/Basalt.Sdk/UtcWallClock.cs",
+          "text": "public static class UtcWallClock"
         },
         {
           "file": "user/Base/Basalt.Sip.Network/SntpClient.gs",
@@ -295,15 +307,15 @@
       "currentState": "SUPERVISOR.EXE launches installed foreground native G# KindApp PE32+ binaries via DirOpPkgRunApp inside quota-bound tasks with filtered SUP.DIR, scoped /apps/<id> storage, and an 8 KB KindAppStdio argv/stdin/stdout VMO exposed through pkg run.",
       "requirement": "Support foreground native G# KindApp PE32+ launch with scoped capabilities and console stdin/stdout ring piping via pkg run.",
       "files": [
-        "user/Sdk/Basalt.Sdk/KindAppStdio.gs",
+        "user/Sdk/Basalt.Sdk/KindAppStdio.cs",
         "user/Base/Basalt.ConsoleCore/PkgCommandHandler.gs",
         "user/Base/Basalt.ConsoleCore/CommandCompleter.gs",
         "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs"
       ],
       "codeAnchors": [
         {
-          "file": "user/Sdk/Basalt.Sdk/KindAppStdio.gs",
-          "text": "public shared class KindAppStdio"
+          "file": "user/Sdk/Basalt.Sdk/KindAppStdio.cs",
+          "text": "public static class KindAppStdio"
         },
         {
           "file": "user/Base/Basalt.ConsoleCore/PkgCommandHandler.gs",
@@ -411,7 +423,7 @@
         "user/Base/Basalt.ConsoleCore/ConsolePagerEditor.gs",
         "user/Base/Basalt.ConsoleCore/ConsoleUserAndKeymapHandler.gs",
         "user/Base/Basalt.ConsoleCore/CommandExecutor.gs",
-        "user/Sdk/Basalt.Sdk/KeyboardLayouts.gs"
+        "user/Base/Basalt.BaseInternal/KeyboardLayouts.gs"
       ],
       "codeAnchors": [
         {
@@ -423,7 +435,7 @@
           "text": "public class ConsolePagerEditor"
         },
         {
-          "file": "user/Sdk/Basalt.Sdk/KeyboardLayouts.gs",
+          "file": "user/Base/Basalt.BaseInternal/KeyboardLayouts.gs",
           "text": "public shared class KeyboardLayouts"
         }
       ]
@@ -525,7 +537,7 @@
       "requirement": "Scale installed package and dynamic service tables dynamically on SipHeap and support streamed .bpkg extraction above 4 MB.",
       "files": [
         "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs",
-        "user/Sdk/Basalt.Sdk/BpkgProtocol.gs"
+        "user/Base/Basalt.BaseInternal/BpkgProtocol.gs"
       ],
       "codeAnchors": [
         {
@@ -693,7 +705,7 @@
       "requirement": "Maintain private service VMO validation snapshots closing shared-VMO TOCTOU double-fetch, masked-poll IRQ burst draining across NVMe and NIC drivers, and read-only BasaltBootPlatformExt-gated constant-time Ring-3 crypto helpers with immediate register zeroization.",
       "files": [
         "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs",
-        "user/Sdk/Basalt.Sdk/Shake256AndCrypto.gs",
+        "user/Base/Basalt.BaseInternal/Shake256AndCrypto.gs",
         "user/Base/Basalt.Sip.Network/Aes128Gcm.gs",
         "user/Base/Basalt.Sip.Network/NetLinkManager.gs"
       ],
@@ -703,7 +715,7 @@
           "text": "private func SnapshotCallerVmoToPrivate("
         },
         {
-          "file": "user/Sdk/Basalt.Sdk/Shake256AndCrypto.gs",
+          "file": "user/Base/Basalt.BaseInternal/Shake256AndCrypto.gs",
           "text": "public shared class Shake256AndCrypto"
         },
         {
@@ -722,28 +734,28 @@
       "currentState": "Packages enforce BSLTBPKG v2 (96-byte header) and BSLTSIG2 (14,848 bytes) with constant-time cofactored RFC 8032 Ed448 and FIPS 204 ML-DSA-87 over the shared Shake256AndCrypto engine, 64-byte SHAKE256-512 payload roots and Tier-1 Offline Root anchor, OpenSSL 4.1.1 KAT verification, and zero BSLTSIG1 legacy fallback.",
       "requirement": "Stage B (strictly after Stage A1..A6 kernel upgrades): replace Ed25519 + ML-DSA-65 with cofactored RFC 8032 Ed448 + NIST FIPS 204 ML-DSA-87 (BSLTSIG2, 14,848 bytes) over one shared constant-time SHAKE256 engine with 64-byte SHA-512 or SHAKE256-512 payload roots and Tier-1 trust anchor and zero legacy fallback.",
       "files": [
-        "user/Sdk/Basalt.Sdk/BpkgProtocol.gs",
-        "user/Sdk/Basalt.Sdk/Ed448.gs",
-        "user/Sdk/Basalt.Sdk/MlDsa87.gs",
-        "user/Sdk/Basalt.Sdk/BpkgArchiveAndManifest.gs",
+        "user/Base/Basalt.BaseInternal/BpkgProtocol.gs",
+        "user/Base/Basalt.BaseInternal/Ed448.gs",
+        "user/Base/Basalt.BaseInternal/MlDsa87.gs",
+        "user/Base/Basalt.BaseInternal/BpkgArchiveAndManifest.gs",
         "tools/Basalt.ImageBuilder/BpkgBundleBuilder.cs",
         "tools/Basalt.ImageBuilder/MlDsa87Signer.cs"
       ],
       "codeAnchors": [
         {
-          "file": "user/Sdk/Basalt.Sdk/BpkgProtocol.gs",
+          "file": "user/Base/Basalt.BaseInternal/BpkgProtocol.gs",
           "text": "public const SignatureFileBytes uint64 = 14848UL"
         },
         {
-          "file": "user/Sdk/Basalt.Sdk/BpkgProtocol.gs",
+          "file": "user/Base/Basalt.BaseInternal/BpkgProtocol.gs",
           "text": "public const HybridPubKeyBytes int32 = 2649"
         },
         {
-          "file": "user/Sdk/Basalt.Sdk/Ed448.gs",
+          "file": "user/Base/Basalt.BaseInternal/Ed448.gs",
           "text": "public shared class Ed448"
         },
         {
-          "file": "user/Sdk/Basalt.Sdk/MlDsa87.gs",
+          "file": "user/Base/Basalt.BaseInternal/MlDsa87.gs",
           "text": "public shared class MlDsa87"
         }
       ]
