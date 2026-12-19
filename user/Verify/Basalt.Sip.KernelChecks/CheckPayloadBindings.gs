@@ -123,4 +123,29 @@ public shared class CheckPayloadBindings {
     /// @returns Exclusive ending address of the sleeping-task cross-core revoke #PF verification payload.
     @DllImport("sip_abi", EntryPoint = "ChkGetSleepRevokeCodeEnd")
     public func GetSleepRevokeCodeEnd() uint64;
+
+    /// Returns the starting virtual address of ChkAdvTrapCodeStart.
+    /// @returns Starting address of the Ring-0 adversarial trap, RFLAGS, and exception containment payload.
+    @DllImport("sip_abi", EntryPoint = "ChkGetAdvTrapCodeStart")
+    public func GetAdvTrapCodeStart() uint64;
+
+    /// Returns the exclusive ending virtual address of ChkAdvTrapCodeEnd.
+    /// @returns Exclusive ending address of the Ring-0 adversarial trap payload.
+    @DllImport("sip_abi", EntryPoint = "ChkGetAdvTrapCodeEnd")
+    public func GetAdvTrapCodeEnd() uint64;
+
+    /// Returns the starting virtual address of ChkAdvHandoffCodeStart.
+    /// @returns Starting address of the Ring-0 cross-task direct-handoff vector isolation payload.
+    @DllImport("sip_abi", EntryPoint = "ChkGetAdvHandoffCodeStart")
+    public func GetAdvHandoffCodeStart() uint64;
+
+    /// Returns the exclusive ending virtual address of ChkAdvHandoffCodeEnd.
+    /// @returns Exclusive ending address of the Ring-0 cross-task direct-handoff payload.
+    @DllImport("sip_abi", EntryPoint = "ChkGetAdvHandoffCodeEnd")
+    public func GetAdvHandoffCodeEnd() uint64;
+
+    /// Returns the Ring-3 virtual address of ChkAdvWorkerStub for spawning G# SMP race worker threads.
+    /// @returns User-executable instruction pointer of the Ring-0 adversarial SMP worker trampoline.
+    @DllImport("sip_abi", EntryPoint = "ChkGetAdvWorkerStubAddr")
+    public func GetAdvWorkerStubAddr() uint64;
 }

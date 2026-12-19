@@ -59,7 +59,8 @@ namespace Basalt.Verify
                 "pico-isolation",
                 "iommu-dma",
                 "abi-chaos",
-                "quota-fairness"
+                "quota-fairness",
+                "adversarial-r0"
             ];
 
             foreach (string mode in checkModes)
@@ -304,6 +305,33 @@ namespace Basalt.Verify
                 Console.WriteLine($"[VERIFY] QEMU ARM64 mode=quota-fairness direct_handoff handoffs={handoffEv.GetUInt64("handoffs")} fast_rounds={handoffEv.GetUInt64("fast_rounds")} victim_iters={handoffEv.GetUInt64("victim_iters")} p50={handoffEv.GetUInt64("p50_cycles")}");
                 AssertBaselineMatchedAudit(events, "quota_fairness");
                 TelemetryParser.RequirePass(events, "quota_fairness", "complete");
+            }
+
+            else if (runMode == "adversarial-r0")
+            {
+                TelemetryEvent trapEv = TelemetryParser.RequirePass(events, "adversarial_r0", "trap_containment");
+                if (trapEv.GetUInt64("modes") != 9 || trapEv.GetUInt64("faulted") < 7 || trapEv.GetUInt64("leaked") != 0)
+                {
+                    throw new InvalidOperationException("ARM64 adversarial_r0 trap_containment telemetry mismatch");
+                }
+                TelemetryEvent smpEv = TelemetryParser.RequirePass(events, "adversarial_r0", "smp_race_storm");
+                if (smpEv.GetUInt64("wx_blocked") == 0 || smpEv.GetUInt64("cap_ops") == 0 || smpEv.GetUInt64("wait_reads") == 0 || smpEv.GetUInt64("leaked") != 0)
+                {
+                    throw new InvalidOperationException("ARM64 adversarial_r0 smp_race_storm telemetry mismatch");
+                }
+                TelemetryEvent hoEv = TelemetryParser.RequirePass(events, "adversarial_r0", "handoff_vector_kill");
+                if (hoEv.GetUInt64("done") != 2 || hoEv.GetUInt64("vec_err") != 0 || hoEv.GetUInt64("leaked") != 0)
+                {
+                    throw new InvalidOperationException("ARM64 adversarial_r0 handoff_vector_kill telemetry mismatch");
+                }
+                TelemetryEvent qhEv = TelemetryParser.RequirePass(events, "adversarial_r0", "quota_handle_growth");
+                if (qhEv.GetUInt64("handles") != 160 || qhEv.GetUInt64("leaked") != 0)
+                {
+                    throw new InvalidOperationException("ARM64 adversarial_r0 quota_handle_growth telemetry mismatch");
+                }
+                Console.WriteLine($"[VERIFY] QEMU ARM64 mode=adversarial-r0 traps={trapEv.GetUInt64("modes")} faulted={trapEv.GetUInt64("faulted")} wx_blocked={smpEv.GetUInt64("wx_blocked")} cap_ops={smpEv.GetUInt64("cap_ops")} wait_reads={smpEv.GetUInt64("wait_reads")} handles={qhEv.GetUInt64("handles")}");
+                AssertBaselineMatchedAudit(events, "adversarial_r0");
+                TelemetryParser.RequirePass(events, "adversarial_r0", "complete");
             }
 
             Console.WriteLine($"[VERIFY] QEMU ARM64 mode={runMode} ok ({events.Count} @EVENT records verified)");

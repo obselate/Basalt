@@ -391,6 +391,11 @@ namespace Basalt.Kernel
                     config.Profile = 8u;
                     return true;
                 }
+                if (EqualsIgnoreCase(val, valLen, "adversarial-r0"))
+                {
+                    config.Profile = 9u;
+                    return true;
+                }
                 if (EqualsIgnoreCase(val, valLen, "all-checks"))
                 {
                     config.Profile = 99u;

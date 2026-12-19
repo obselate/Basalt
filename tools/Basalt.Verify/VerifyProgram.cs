@@ -163,7 +163,7 @@ namespace Basalt.Verify
                 }
 
                 string[] modesToRun = options.Mode == "all"
-                    ? ["early-boot", "memory-caps", "smp-preempt", "ipc-supervisor", "pico-isolation", "iommu-dma", "abi-chaos", "quota-fairness", "boot"]
+                    ? ["early-boot", "memory-caps", "smp-preempt", "ipc-supervisor", "pico-isolation", "iommu-dma", "abi-chaos", "quota-fairness", "adversarial-r0", "boot"]
                     : [options.Mode];
 
                 foreach (string runMode in modesToRun)

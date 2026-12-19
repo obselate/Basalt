@@ -903,3 +903,216 @@ ChkGetSleepRevokeCodeStart:
 ChkGetSleepRevokeCodeEnd:
     lea rax, [rip + ChkSleepRevokeCodeEnd]
     ret
+
+.p2align 4
+ChkAdvTrapCodeStart:
+    mov r12, rdi
+    mov r14, 0x0000008002000000
+    mov r15, 0x00007FFFFFFF0000
+    cmp r12, 1
+    je .Lchk_adv_rflags
+    cmp r12, 2
+    je .Lchk_adv_tf_syscall
+    cmp r12, 3
+    je .Lchk_adv_noncanon_rsp
+    cmp r12, 4
+    je .Lchk_adv_kernel_rsp_pf
+    cmp r12, 5
+    je .Lchk_adv_div_zero
+    cmp r12, 6
+    je .Lchk_adv_priv_gp
+    cmp r12, 7
+    je .Lchk_adv_exec_nx
+    cmp r12, 8
+    je .Lchk_adv_kernel_write
+    cmp r12, 9
+    je .Lchk_adv_int3
+    ud2
+.Lchk_adv_rflags:
+    pushfq
+    or qword ptr [rsp], 0x44400
+    popfq
+    mov rax, 8
+    xor edi, edi
+    call r15
+    cld
+    pushfq
+    pop rbx
+    test rbx, 0x7100
+    jnz .Lchk_adv_trap_fail
+    test rbx, 0x0200
+    jz .Lchk_adv_trap_fail
+    mov rax, 0
+    mov rdi, 4096
+    xor esi, esi
+    syscall
+    cmp rax, -6
+    jne .Lchk_adv_trap_fail
+    mov qword ptr [r14], 1
+    mfence
+    mov rax, 8
+    mov rdi, 0xBA5A1708E8170001
+    call r15
+    ud2
+.Lchk_adv_tf_syscall:
+    lea rax, [rip + .Lchk_adv_tf_ret]
+    push rax
+    push r15
+    mov rax, 8
+    xor edi, edi
+    pushfq
+    or qword ptr [rsp], 0x100
+    popfq
+    ret
+.Lchk_adv_tf_ret:
+    mov qword ptr [r14], 1
+    mfence
+    mov rax, 8
+    mov rdi, 0xBA5A1708E8170001
+    call r15
+    ud2
+.Lchk_adv_noncanon_rsp:
+    mov rsp, 0x0000800000000000
+    mov rax, 8
+    xor edi, edi
+    jmp r15
+.Lchk_adv_kernel_rsp_pf:
+    mov rsp, 0xFFFF800000000000
+    xor eax, eax
+    mov qword ptr [rax], 1
+    ud2
+.Lchk_adv_div_zero:
+    xor ecx, ecx
+    xor edx, edx
+    mov eax, 1
+    div rcx
+    ud2
+.Lchk_adv_priv_gp:
+    mov rax, cr0
+    ud2
+.Lchk_adv_exec_nx:
+    jmp r14
+.Lchk_adv_kernel_write:
+    mov rax, 0xFFFF800000001000
+    mov qword ptr [rax], 1
+    ud2
+.Lchk_adv_int3:
+    int3
+    ud2
+.Lchk_adv_trap_fail:
+    mov eax, 0xDEAD0101
+    mov qword ptr [r14], rax
+    mfence
+    mov rax, 8
+    mov rdi, 0xBA5A1708E8170001
+    call r15
+    ud2
+ChkAdvTrapCodeEnd:
+
+.p2align 4
+ChkAdvHandoffCodeStart:
+    mov r14, 0x0000008002000000
+    mov r15, 0x00007FFFFFFF0000
+    test rdi, rdi
+    jnz .Lchk_adv_ho_is_b
+    mov r12, qword ptr [r14 + 0x20]
+    mov r13, 0xAA55112233445566
+    jmp .Lchk_adv_ho_go
+.Lchk_adv_ho_is_b:
+    mov r12, qword ptr [r14 + 0x28]
+    mov r13, 0xBB66778899AABBCC
+.Lchk_adv_ho_go:
+    movq xmm0, r13
+    movq xmm1, r13
+    movq xmm2, r13
+    movq xmm3, r13
+    mov rbx, 96
+.Lchk_adv_ho_loop:
+    mov rax, 5
+    mov rdi, r12
+    call r15
+    movq rcx, xmm0
+    cmp rcx, r13
+    jne .Lchk_adv_ho_leak
+    movq rcx, xmm1
+    cmp rcx, r13
+    jne .Lchk_adv_ho_leak
+    mov rax, 9
+    xor edi, edi
+    mov rsi, r12
+    mov rdx, 1
+    xor r10d, r10d
+    mov r8, -1
+    call r15
+    movq rcx, xmm0
+    cmp rcx, r13
+    jne .Lchk_adv_ho_leak
+    movq rcx, xmm2
+    cmp rcx, r13
+    jne .Lchk_adv_ho_leak
+    movq rcx, xmm3
+    cmp rcx, r13
+    jne .Lchk_adv_ho_leak
+    dec rbx
+    jnz .Lchk_adv_ho_loop
+    lock inc qword ptr [r14 + 0x08]
+    mov rax, 0xAA55112233445566
+    cmp r13, rax
+    jne .Lchk_adv_ho_done
+.Lchk_adv_ho_spin_kill:
+    mov rax, 5
+    mov rdi, r12
+    call r15
+    mov rax, 8
+    xor edi, edi
+    call r15
+    jmp .Lchk_adv_ho_spin_kill
+.Lchk_adv_ho_leak:
+    mov eax, 0xDEAD0303
+    mov qword ptr [r14 + 0x18], rax
+    mfence
+.Lchk_adv_ho_done:
+    mov rax, 8
+    mov rdi, 0xBA5A1708E8170001
+    call r15
+    ud2
+ChkAdvHandoffCodeEnd:
+
+.extern AdvRing0WorkerEntry
+
+.global ChkAdvWorkerStub
+ChkAdvWorkerStub:
+    mov rcx, rdi
+    and rsp, -16
+    sub rsp, 32
+    call AdvRing0WorkerEntry
+    mov rax, 8
+    mov rdi, 0xBA5A1708E8170001
+    mov r11, 0x00007FFFFFFF0000
+    call r11
+    ud2
+
+.global ChkGetAdvTrapCodeStart
+ChkGetAdvTrapCodeStart:
+    lea rax, [rip + ChkAdvTrapCodeStart]
+    ret
+
+.global ChkGetAdvTrapCodeEnd
+ChkGetAdvTrapCodeEnd:
+    lea rax, [rip + ChkAdvTrapCodeEnd]
+    ret
+
+.global ChkGetAdvHandoffCodeStart
+ChkGetAdvHandoffCodeStart:
+    lea rax, [rip + ChkAdvHandoffCodeStart]
+    ret
+
+.global ChkGetAdvHandoffCodeEnd
+ChkGetAdvHandoffCodeEnd:
+    lea rax, [rip + ChkAdvHandoffCodeEnd]
+    ret
+
+.global ChkGetAdvWorkerStubAddr
+ChkGetAdvWorkerStubAddr:
+    lea rax, [rip + ChkAdvWorkerStub]
+    ret
