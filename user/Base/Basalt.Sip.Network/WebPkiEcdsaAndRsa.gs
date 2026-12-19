@@ -592,6 +592,21 @@ public shared class WebPkiEcdsaAndRsa {
         if VerifyEcdsaP256(p256Pub, 0, h256, p256Sig, 0, 72) {
             return false
         }
+        let badZeroSig = [8]uint8{}
+        DecodeHex("3006020100020101", badZeroSig)
+        if VerifyEcdsaP256(p256Pub, 0, h256, badZeroSig, 0, 8) {
+            return false
+        }
+        let badPadSig = [9]uint8{}
+        DecodeHex("300702020001020101", badPadSig)
+        if VerifyEcdsaP256(p256Pub, 0, h256, badPadSig, 0, 9) {
+            return false
+        }
+        let badLenSig = [9]uint8{}
+        DecodeHex("308106020101020101", badLenSig)
+        if VerifyEcdsaP256(p256Pub, 0, h256, badLenSig, 0, 9) {
+            return false
+        }
 
         let p384Pub = [97]uint8{}
         DecodeHex(
@@ -1006,7 +1021,7 @@ public shared class WebPkiEcdsaAndRsa {
         if b0 == 0x81 && pos < end {
             outLen = int32(buf[pos])
             pos = pos + 1
-            return (pos + outLen) <= end
+            return outLen >= 0x80 && (pos + outLen) <= end
         }
         return false
     }
@@ -1036,6 +1051,9 @@ public shared class WebPkiEcdsaAndRsa {
         var trimStart = vStart
         var trimLen = vLen
         if trimLen > 1 && buf[trimStart] == 0x00U {
+            if (buf[trimStart + 1] & 0x80U) == 0U {
+                return false
+            }
             trimStart = trimStart + 1
             trimLen = trimLen - 1
         }

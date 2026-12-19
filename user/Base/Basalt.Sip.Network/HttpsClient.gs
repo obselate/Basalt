@@ -203,6 +203,11 @@ public shared class HttpsClient {
         var curHostLen = hostLen
         CopyFromMem(pathAddr, _curPath, pathLen)
         var curPathLen = pathLen
+        if !IsSafeHttpTokenBytes(_curHost, curHostLen) ||
+            !IsSafeHttpTokenBytes(_curPath, curPathLen) ||
+            _curPath[0] != 0x2FU {
+            return SipServiceProtocol.RpcErrInvalid
+        }
         var curIp4 = dstIp
         var curIp6Hi = dstHi
         var curIp6Lo = dstLo
@@ -299,7 +304,10 @@ public shared class HttpsClient {
             var contentLen uint64 = UnknownContentLength
             var isChunked = false
             var locLen uint32 = 0U
-            ParseHeaders(hdrBuf, uint32(sepPos), out contentLen, out isChunked, _locBuf, out locLen)
+            if !ParseHeaders(hdrBuf, uint32(sepPos), out contentLen, out isChunked, _locBuf, out locLen) {
+                Tls13Client.Close()
+                return SipServiceProtocol.RpcErrIo
+            }
 
             let isRedirect = httpStatus == 301U || httpStatus == 302U || httpStatus == 307U || httpStatus == 308U
             if isRedirect && allowRedirects && locLen > 0U {
@@ -491,29 +499,41 @@ public shared class HttpsClient {
                 if _chunkNeedCrlf {
                     var cr uint8 = 0U
                     var lf uint8 = 0U
-                    if !ReadRawStreamByte(out cr) {
+                    if !ReadRawStreamByte(out cr) || cr != 0x0DU || !ReadRawStreamByte(out lf) || lf != 0x0AU {
                         _streamEof = true
-                        break
-                    }
-                    if cr == 0x0DU {
-                        let _ = ReadRawStreamByte(out lf)
+                        return SipServiceProtocol.RpcErrIo
                     }
                     _chunkNeedCrlf = false
                 }
                 var cSize uint32 = 0U
                 var sawHex = false
+                var hexDigits uint32 = 0U
+                var hdrBytes uint32 = 0U
                 var inExt = false
+                var sawCr = false
+                var sawLf = false
                 while true {
                     var ch uint8 = 0U
                     if !ReadRawStreamByte(out ch) {
                         _streamEof = true
-                        break
+                        return SipServiceProtocol.RpcErrIo
+                    }
+                    hdrBytes = hdrBytes + 1U
+                    if hdrBytes > 64U {
+                        _streamEof = true
+                        return SipServiceProtocol.RpcErrIo
                     }
                     if ch == 0x0AU {
+                        sawLf = true
                         break
                     }
                     if ch == 0x0DU {
+                        sawCr = true
                         continue
+                    }
+                    if sawCr {
+                        _streamEof = true
+                        return SipServiceProtocol.RpcErrIo
                     }
                     if ch == 0x3BU {
                         inExt = true
@@ -521,15 +541,20 @@ public shared class HttpsClient {
                     }
                     if !inExt {
                         let nib = DecodeHex(ch)
-                        if nib > 15U {
+                        if nib > 15U || hexDigits >= 8U {
                             _streamEof = true
-                            break
+                            return SipServiceProtocol.RpcErrIo
                         }
                         cSize = (cSize << 4) | nib
+                        hexDigits = hexDigits + 1U
                         sawHex = true
                     }
                 }
-                if !sawHex || cSize == 0U {
+                if !sawLf || !sawHex {
+                    _streamEof = true
+                    return SipServiceProtocol.RpcErrIo
+                }
+                if cSize == 0U {
                     _streamEof = true
                     break
                 }
@@ -622,7 +647,13 @@ public shared class HttpsClient {
         if locLen == 0U {
             return SipServiceProtocol.RpcErrIo
         }
+        if !IsSafeHttpTokenBytes(loc, locLen) {
+            return SipServiceProtocol.RpcErrInvalid
+        }
         if loc[0] == 0x2FU {
+            if locLen >= 2U && loc[1] == 0x2FU {
+                return SipServiceProtocol.RpcErrTlsDowngrade
+            }
             if locLen > InputNetworkProtocol.UrlPathMaxBytes {
                 return SipServiceProtocol.RpcErrInvalid
             }
@@ -776,13 +807,14 @@ public shared class HttpsClient {
         return (uint32(d0 - 0x30U) * 100U) + (uint32(d1 - 0x30U) * 10U) + uint32(d2 - 0x30U)
     }
 
-    /// Scans HTTP/1.1 header lines for `Content-Length`, `Transfer-Encoding: chunked`, and `Location`.
+    /// Scans HTTP/1.1 header lines for `Content-Length`, `Transfer-Encoding: chunked`, and `Location`, rejecting conflicting or malformed framing headers.
     /// @param buf Mapped header buffer virtual address.
     /// @param len Header byte length (excluding final CRLFCRLF).
     /// @param outContentLength Receives parsed 64-bit Content-Length or <see cref="UnknownContentLength"/>.
     /// @param outChunked Receives true when Transfer-Encoding includes "chunked".
     /// @param outLocBuf Destination array for trimmed `Location` header value.
     /// @param outLocLen Receives byte length written to <paramref name="outLocBuf"/>.
+    /// @returns True when header framing is unambiguous and well-formed, false on smuggling or overflow anomalies.
     private func ParseHeaders(
         buf uint64,
         len uint32,
@@ -790,10 +822,11 @@ public shared class HttpsClient {
         out outChunked bool,
         outLocBuf[]uint8,
         out outLocLen uint32
-    ) void {
+    ) bool {
         outContentLength = UnknownContentLength
         outChunked = false
         outLocLen = 0U
+        var sawContentLength = false
         var pos uint32 = 0U
         while pos < len {
             var lineEnd = pos
@@ -806,25 +839,37 @@ public shared class HttpsClient {
             }
             let lineLen = trimEnd - pos
             if StartsWithIgnoreCase(buf + uint64(pos), lineLen, "content-length:") {
+                if sawContentLength {
+                    return false
+                }
                 var vPos = pos + 15U
-                while vPos < trimEnd && SipAbi.ReadU8(buf + uint64(vPos)) == 0x20U {
+                while vPos < trimEnd &&
+                    (SipAbi.ReadU8(buf + uint64(vPos)) == 0x20U || SipAbi.ReadU8(buf + uint64(vPos)) == 0x09U) {
                     vPos = vPos + 1U
+                }
+                var vEnd = trimEnd
+                while vEnd > vPos &&
+                    (
+                    SipAbi.ReadU8(buf + uint64(vEnd - 1U)) == 0x20U || SipAbi.ReadU8(buf + uint64(vEnd - 1U)) == 0x09U
+                ) {
+                    vEnd = vEnd - 1U
                 }
                 var val uint64 = 0UL
                 var anyDigit = false
-                while vPos < trimEnd {
+                while vPos < vEnd {
                     let ch = SipAbi.ReadU8(buf + uint64(vPos))
-                    if ch >= 0x30U && ch <= 0x39U {
-                        val = (val * 10UL) + uint64(ch - 0x30U)
-                        anyDigit = true
-                    } else {
-                        break
+                    if ch < 0x30U || ch > 0x39U || val > 0x00FFFFFFFFFFFFFFUL {
+                        return false
                     }
+                    val = (val * 10UL) + uint64(ch - 0x30U)
+                    anyDigit = true
                     vPos = vPos + 1U
                 }
-                if anyDigit {
-                    outContentLength = val
+                if !anyDigit {
+                    return false
                 }
+                outContentLength = val
+                sawContentLength = true
             } else if StartsWithIgnoreCase(buf + uint64(pos), lineLen, "transfer-encoding:") {
                 if ContainsIgnoreCase(buf + uint64(pos + 18U), lineLen - 18U, "chunked") {
                     outChunked = true
@@ -854,6 +899,23 @@ public shared class HttpsClient {
             }
             pos = lineEnd + 1U
         }
+        return !(outChunked && sawContentLength)
+    }
+
+    /// Checks that every byte in <paramref name="buf"/> is printable non-whitespace ASCII (0x21..0x7E) to block HTTP CRLF and header injection.
+    /// @param buf Byte array to validate.
+    /// @param len Active byte length to inspect.
+    /// @returns True when every byte is safe visible ASCII.
+    private func IsSafeHttpTokenBytes(buf[]uint8, len uint32) bool {
+        var i uint32 = 0U
+        while i < len {
+            let b = buf[int32(i)]
+            if b < 0x21U || b >= 0x7FU {
+                return false
+            }
+            i = i + 1U
+        }
+        return true
     }
 
     /// Appends ASCII string <paramref name="text"/> into mapped memory at <paramref name="dst"/> + <paramref name="pos"/>.

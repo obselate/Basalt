@@ -300,13 +300,25 @@ public shared class Tls13Client {
         var hsLen uint32 = 0U
         var recType uint8 = 0U
         var recLen uint32 = 0U
+        var ccsCount uint32 = 0U
+        var shRecCount uint32 = 0U
         while true {
+            shRecCount = shRecCount + 1U
+            if shRecCount > 16U {
+                TcpConnection.Close()
+                return SipServiceProtocol.RpcErrTlsHandshakeFailed
+            }
             let rSt = ReadNextRecord(out recType, out recLen)
             if rSt != SipServiceProtocol.RpcOk {
                 TcpConnection.Close()
                 return rSt
             }
             if recType == 20U {
+                ccsCount = ccsCount + 1U
+                if ccsCount > 8U {
+                    TcpConnection.Close()
+                    return SipServiceProtocol.RpcErrTlsHandshakeFailed
+                }
                 continue
             }
             if recType != 22U || recLen < 4U {
@@ -399,10 +411,14 @@ public shared class Tls13Client {
 
             let msgAddr = WorkVaddr + OffHsBuf + uint64(bufOff)
             if msgType == 8U {
+                if gotEe {
+                    TcpConnection.Close()
+                    return SipServiceProtocol.RpcErrTlsHandshakeFailed
+                }
                 gotEe = true
                 Sha256And512.TranscriptUpdateAddr(msgAddr, totalMsg)
             } else if msgType == 11U {
-                if !gotEe {
+                if !gotEe || gotCert {
                     TcpConnection.Close()
                     return SipServiceProtocol.RpcErrTlsHandshakeFailed
                 }
@@ -422,7 +438,7 @@ public shared class Tls13Client {
                 gotCert = true
                 Sha256And512.TranscriptUpdateAddr(msgAddr, totalMsg)
             } else if msgType == 15U {
-                if !gotCert {
+                if !gotCert || gotCv {
                     TcpConnection.Close()
                     return SipServiceProtocol.RpcErrTlsHandshakeFailed
                 }
@@ -529,6 +545,7 @@ public shared class Tls13Client {
         if _eof {
             return SipServiceProtocol.RpcOk
         }
+        var skipCount uint32 = 0U
         while true {
             var recType uint8 = 0U
             var recLen uint32 = 0U
@@ -540,6 +557,10 @@ public shared class Tls13Client {
                 return st
             }
             if recType == 20U || recType == 22U {
+                skipCount = skipCount + 1U
+                if skipCount > 16U {
+                    return SipServiceProtocol.RpcErrTlsHandshakeFailed
+                }
                 continue
             }
             if recType == 21U {
@@ -551,6 +572,10 @@ public shared class Tls13Client {
             }
             if recType == 23U {
                 if recLen == 0U {
+                    skipCount = skipCount + 1U
+                    if skipCount > 16U {
+                        return SipServiceProtocol.RpcErrTlsHandshakeFailed
+                    }
                     continue
                 }
                 let take = if recLen <= maxLen {
@@ -595,6 +620,7 @@ public shared class Tls13Client {
             bufOff = 0U
             bufLen = 0U
         }
+        var ccsCount uint32 = 0U
         while true {
             var recType uint8 = 0U
             var recLen uint32 = 0U
@@ -602,6 +628,10 @@ public shared class Tls13Client {
                 return false
             }
             if recType == 20U {
+                ccsCount = ccsCount + 1U
+                if ccsCount > 8U {
+                    return false
+                }
                 continue
             }
             if recType != 22U || (bufLen + recLen) > HsBufMax {
@@ -749,16 +779,32 @@ public shared class Tls13Client {
             return false
         }
         var pos uint32 = 4U
+        if IpStackState.ReadBe16(shAddr + uint64(pos)) != 0x0303U {
+            return false
+        }
         pos = pos + 2U
+        let rand0 = IpStackState.ReadBe64(shAddr + uint64(pos))
+        let rand1 = IpStackState.ReadBe64(shAddr + uint64(pos + 8U))
+        let rand3 = IpStackState.ReadBe64(shAddr + uint64(pos + 24U))
+        if rand0 == 0xCF21AD74E59A6111UL && rand1 == 0xBE1D8C021E65B891UL {
+            return false
+        }
+        if rand3 == 0x444F574E47524401UL || rand3 == 0x444F574E47524400UL {
+            return false
+        }
         pos = pos + 32U
         let sidLen = uint32(SipAbi.ReadU8(shAddr + uint64(pos)))
+        if sidLen > 32U {
+            return false
+        }
         pos = pos + 1U + sidLen
         if (pos + 5U) > shLen {
             return false
         }
         let cs = IpStackState.ReadBe16(shAddr + uint64(pos))
+        let compMethod = SipAbi.ReadU8(shAddr + uint64(pos + 2U))
         pos = pos + 3U
-        if cs != 0x1303U && cs != 0x1301U {
+        if compMethod != 0U || (cs != 0x1303U && cs != 0x1301U) {
             return false
         }
         let forceAes = (flags & InputNetworkProtocol.NetFlagForceAes128Gcm) != 0U
@@ -772,7 +818,7 @@ public shared class Tls13Client {
 
         let extTotal = uint32(IpStackState.ReadBe16(shAddr + uint64(pos)))
         pos = pos + 2U
-        if (pos + extTotal) > shLen {
+        if (pos + extTotal) != shLen {
             return false
         }
         let extEnd = pos + extTotal
@@ -786,23 +832,31 @@ public shared class Tls13Client {
             if (pos + eLen) > extEnd {
                 return false
             }
-            if eType == 0x002BU && eLen == 2U {
-                if IpStackState.ReadBe16(shAddr + uint64(pos)) == 0x0304U {
-                    sawTls13 = true
+            if eType == 0x002BU {
+                if sawTls13 || eLen != 2U || IpStackState.ReadBe16(shAddr + uint64(pos)) != 0x0304U {
+                    return false
                 }
-            } else if eType == 0x0033U && eLen == 36U {
+                sawTls13 = true
+            } else if eType == 0x0033U {
+                if sawKeyShare || eLen != 36U {
+                    return false
+                }
                 let grp = IpStackState.ReadBe16(shAddr + uint64(pos))
                 let kLen = uint32(IpStackState.ReadBe16(shAddr + uint64(pos + 2U)))
-                if grp == 0x001DU && kLen == 32U {
-                    var i int32 = 0
-                    while i < 32 {
-                        outServerPub[i] = SipAbi.ReadU8(shAddr + uint64(pos + 4U) + uint64(i))
-                        i = i + 1
-                    }
-                    sawKeyShare = true
+                if grp != 0x001DU || kLen != 32U {
+                    return false
                 }
+                var i int32 = 0
+                while i < 32 {
+                    outServerPub[i] = SipAbi.ReadU8(shAddr + uint64(pos + 4U) + uint64(i))
+                    i = i + 1
+                }
+                sawKeyShare = true
             }
             pos = pos + eLen
+        }
+        if pos != extEnd {
+            return false
         }
         outCipher = cs
         return sawTls13 && sawKeyShare
@@ -881,7 +935,12 @@ public shared class Tls13Client {
         }
         let recType = SipAbi.ReadU8(hdrAddr + 0UL)
         let recLen = uint32(IpStackState.ReadBe16(hdrAddr + 3UL))
-        if recLen == 0U || recLen > 18000U {
+        let maxRecLen uint32 = if !_readEncrypted || recType == 20U {
+            16384U
+        } else {
+            16640U
+        }
+        if recLen == 0U || recLen > maxRecLen {
             return SipServiceProtocol.RpcErrTlsHandshakeFailed
         }
         if !TcpConnection.ReadExact(WorkVaddr + OffRecBuf, recLen, 3000UL) {
@@ -889,11 +948,14 @@ public shared class Tls13Client {
         }
 
         if !_readEncrypted || recType == 20U {
+            if recType == 20U && (recLen != 1U || SipAbi.ReadU8(WorkVaddr + OffRecBuf) != 1U) {
+                return SipServiceProtocol.RpcErrTlsHandshakeFailed
+            }
             outType = recType
             outLen = recLen
             return SipServiceProtocol.RpcOk
         }
-        if recType != 23U || recLen < 17U {
+        if recType != 23U || recLen < 17U || _readSeq >= 0xFFFFFFFFFFFFFFFEUL {
             return SipServiceProtocol.RpcErrTlsHandshakeFailed
         }
 
@@ -942,7 +1004,7 @@ public shared class Tls13Client {
         while end > 0U && SipAbi.ReadU8(WorkVaddr + OffRecBuf + uint64(end - 1U)) == 0U {
             end = end - 1U
         }
-        if end == 0U {
+        if end == 0U || (end - 1U) > 16384U {
             return SipServiceProtocol.RpcErrTlsHandshakeFailed
         }
         outType = SipAbi.ReadU8(WorkVaddr + OffRecBuf + uint64(end - 1U))
@@ -973,6 +1035,9 @@ public shared class Tls13Client {
     /// @param innerLen Plaintext byte length (1..16384).
     /// @returns True when transmitted cleanly.
     private func SendEncryptedRecord(innerType uint8, innerAddr uint64, innerLen uint32) bool {
+        if innerLen > 16384U || _writeSeq >= 0xFFFFFFFFFFFFFFFEUL {
+            return false
+        }
         let recBase = WorkVaddr + OffTxBuf
         let ptBase = recBase + 5UL
         if innerLen > 0U {

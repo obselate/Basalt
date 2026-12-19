@@ -10,6 +10,15 @@ public shared class SntpClient {
     /// Standard SNTP/NTP UDP destination port (123).
     public const SntpPort uint16 = 123U
 
+    /// Lower sanity floor for accepted SNTP Unix UTC timestamps (2025-01-01T00:00:00Z).
+    private const MinValidUnixSec uint64 = 1735689600UL
+
+    /// Upper sanity ceiling for accepted SNTP Unix UTC timestamps (2050-01-01T00:00:00Z).
+    private const MaxValidUnixSec uint64 = 2524608000UL
+
+    /// Maximum backward clock correction allowed once anchored to a valid wall clock (30 days).
+    private const MaxBackwardJumpSec uint64 = 2592000UL
+
     /// Executes an RFC 4330 SNTPv4 query against <paramref name="serverIpv4"/> (or GatewayIpv4 when 0) and updates <see cref="UtcWallClock"/>.
     /// @param serverIpv4 Target SNTP server IPv4 address in host byte order, or 0 to query GatewayIpv4.
     /// @param tscHz Calibrated hardware cycle frequency in Hertz for round-trip microsecond computation.
@@ -114,6 +123,15 @@ public shared class SntpClient {
                             let validCookie = origHi == txCookieHi && origLo == txCookieLo
                             if validHdr && validCookie && txSec >= NtpToUnixEpochDelta {
                                 let unixSec = txSec - NtpToUnixEpochDelta
+                                if unixSec < MinValidUnixSec || unixSec > MaxValidUnixSec {
+                                    return SipServiceProtocol.RpcErrIo
+                                }
+                                let curUtc = UtcWallClock.NowUnixSeconds()
+                                if curUtc >= MinValidUnixSec &&
+                                    unixSec < curUtc &&
+                                    (curUtc - unixSec) > MaxBackwardJumpSec {
+                                    return SipServiceProtocol.RpcErrIo
+                                }
                                 UtcWallClock.UpdateFromSntp(unixSec, rxCycles)
                                 let deltaCycles = if rxCycles > sendCycles {
                                     rxCycles - sendCycles

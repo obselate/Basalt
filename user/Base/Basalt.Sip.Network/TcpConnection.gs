@@ -602,10 +602,13 @@ public shared class TcpConnection {
         var tcpTotal uint32 = 0U
 
         if etherType == 0x0800U {
-            if SipAbi.ReadU8(ethPtr + 23UL) != 6U {
+            let verIhl = SipAbi.ReadU8(ethPtr + 14UL)
+            if (verIhl >> 4) != 4U || (IpStackState.ReadBe16(ethPtr + 20UL) & 0x3FFFU) != 0U || SipAbi.ReadU8(
+                ethPtr + 23UL
+            ) != 6U {
                 return false
             }
-            let ihl = uint32(SipAbi.ReadU8(ethPtr + 14UL) & 0x0FU) * 4U
+            let ihl = uint32(verIhl & 0x0FU) * 4U
             let ipTotal = uint32(IpStackState.ReadBe16(ethPtr + 16UL))
             if ihl < 20U || ipTotal < (ihl + 20U) || (14U + ipTotal) > ethLen {
                 return false
@@ -663,10 +666,12 @@ public shared class TcpConnection {
                 if addrMatch {
                     if st == StateSynSent {
                         if (rxFlags & 0x04U) != 0U {
-                            _peerReset[s] = 1U
-                            _peerClosed[s] = 1U
-                            if s == 0 {
-                                SyncSlot0Flags()
+                            if (rxFlags & 0x10U) != 0U && rxAck == _sndNxt[s] {
+                                _peerReset[s] = 1U
+                                _peerClosed[s] = 1U
+                                if s == 0 {
+                                    SyncSlot0Flags()
+                                }
                             }
                             return true
                         }
@@ -684,7 +689,9 @@ public shared class TcpConnection {
                     }
                     if st == StateSynReceived {
                         if (rxFlags & 0x04U) != 0U {
-                            ResetSlotState(s)
+                            if rxSeq == _rcvNxt[s] {
+                                ResetSlotState(s)
+                            }
                             return true
                         }
                         if (rxFlags & 0x10U) != 0U && rxAck == _sndNxt[s] {
@@ -732,7 +739,9 @@ public shared class TcpConnection {
                         _isIpv6[child] = 0U
                         _dstIp4[child] = srcIp4
                     }
-                    let synAckSeq = _isnSeed
+                    let synAckSeq = uint32(
+                        HardwareCsprng.NextU64(0x54435049534E5031UL ^ uint64(_isnSeed)) & 0xFFFFFFFFUL
+                    )
                     _isnSeed = _isnSeed + 0x00100000U
                     _sndUna[child] = synAckSeq
                     _sndNxt[child] = synAckSeq + 1U
@@ -815,7 +824,7 @@ public shared class TcpConnection {
     /// @param slot Configured outbound socket slot (0..7).
     /// @returns True when the 3-way handshake succeeded.
     private func CompleteOutboundHandshake(slot int32) bool {
-        let synSeq = _isnSeed
+        let synSeq = uint32(HardwareCsprng.NextU64(0x54435049534E4F32UL ^ uint64(_isnSeed)) & 0xFFFFFFFFUL)
         _isnSeed = _isnSeed + 0x00100000U
         _sndUna[slot] = synSeq
         _sndNxt[slot] = synSeq + 1U
@@ -904,10 +913,12 @@ public shared class TcpConnection {
         dataLen uint32
     ) void {
         if (rxFlags & 0x04U) != 0U {
-            _peerReset[slot] = 1U
-            _peerClosed[slot] = 1U
-            if slot == 0 {
-                SyncSlot0Flags()
+            if uint32(rxSeq - _rcvNxt[slot]) < RxRingSize {
+                _peerReset[slot] = 1U
+                _peerClosed[slot] = 1U
+                if slot == 0 {
+                    SyncSlot0Flags()
+                }
             }
             return
         }
@@ -951,7 +962,7 @@ public shared class TcpConnection {
                 needAck = true
             }
         } else {
-            let overlap = uint32(-seqDiff)
+            let overlap = uint32(_rcvNxt[slot] - rxSeq)
             if dataLen > overlap {
                 let tailLen = dataLen - overlap
                 let freeSpace = RxRingSize - BufferedRxBytesSlot(slot)
@@ -1040,7 +1051,7 @@ public shared class TcpConnection {
                 if _oooValid[idx] != 0U {
                     let seqDiff = int32(_oooSeq[idx] - _rcvNxt[slot])
                     if seqDiff <= 0 {
-                        let overlap = uint32(-seqDiff)
+                        let overlap = uint32(_rcvNxt[slot] - _oooSeq[idx])
                         let segLen = _oooLen[idx]
                         let segFin = _oooFin[idx] != 0U
                         let slotAddr = slotBase + OffOooBase + (uint64(i) * OooSlotStride)
