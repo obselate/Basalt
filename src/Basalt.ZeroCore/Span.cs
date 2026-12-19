@@ -19,6 +19,15 @@ namespace System
             _length = length;
         }
 
+        /// <summary>Initializes a new <see cref="Span{T}"/> over raw untyped unmanaged memory matching the BCL constructor signature.</summary>
+        /// <param name="pointer">Untyped pointer to the first element.</param>
+        /// <param name="length">Number of elements in the span.</param>
+        public Span(void* pointer, int length)
+        {
+            _pointer = (T*)pointer;
+            _length = length;
+        }
+
         /// <summary>Gets the number of elements in the span.</summary>
         public int Length => _length;
 
@@ -122,6 +131,15 @@ namespace System
         public ReadOnlySpan(T* pointer, int length)
         {
             _pointer = pointer;
+            _length = length;
+        }
+
+        /// <summary>Initializes a new <see cref="ReadOnlySpan{T}"/> over raw untyped unmanaged memory matching the BCL constructor signature.</summary>
+        /// <param name="pointer">Untyped pointer to the first element.</param>
+        /// <param name="length">Number of elements in the span.</param>
+        public ReadOnlySpan(void* pointer, int length)
+        {
+            _pointer = (T*)pointer;
             _length = length;
         }
 

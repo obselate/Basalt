@@ -1,0 +1,13 @@
+<Project Sdk="Gsharp.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <AssemblyName>Basalt.Sample.EchoService</AssemblyName>
+    <RootNamespace>Basalt.Sample.EchoService</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\user\Sdk\Basalt.Sdk.Abi\Basalt.Sdk.Abi.csproj" />
+    <ProjectReference Include="..\..\user\Sdk\Basalt.Sdk\Basalt.Sdk.csproj" />
+  </ItemGroup>
+</Project>

@@ -59,17 +59,22 @@ namespace Basalt.Sdk
         /// <summary>Monotonic per-session request correlation identifier.</summary>
         private ulong _nextRequestId;
 
+        /// <summary>True when disposing this session must return <see cref="_ringAddress"/> to <see cref="BasaltVaAllocator"/>.</summary>
+        private bool _ownsRingVa;
+
         /// <summary>Initializes a new service session wrapper.</summary>
         /// <param name="endpoint">Client channel endpoint handle.</param>
         /// <param name="ringVmo">Owned 4 KB ring VMO buffer, or null when externally mapped.</param>
         /// <param name="ringAddress">Mapped 4 KB ring virtual base address.</param>
         /// <param name="ownsEndpoint">True when disposing this session closes <paramref name="endpoint"/>.</param>
-        private ServiceSession(ulong endpoint, VmoBuffer ringVmo, ulong ringAddress, bool ownsEndpoint)
+        /// <param name="ownsRingVa">True when disposing this session returns <paramref name="ringAddress"/> to <see cref="BasaltVaAllocator"/>.</param>
+        private ServiceSession(ulong endpoint, VmoBuffer ringVmo, ulong ringAddress, bool ownsEndpoint, bool ownsRingVa)
         {
             _endpoint = endpoint;
             _ringVmo = ringVmo;
             _ringAddress = ringAddress;
             _ownsEndpoint = ownsEndpoint;
+            _ownsRingVa = ownsRingVa;
             _nextRequestId = 1UL;
         }
 
@@ -89,7 +94,48 @@ namespace Basalt.Sdk
         /// <returns>An attached <see cref="ServiceSession"/> instance.</returns>
         public static ServiceSession Attach(ulong endpoint, ulong ringAddress, bool ownsEndpoint)
         {
-            return new ServiceSession(endpoint, ringVmo: null, ringAddress, ownsEndpoint);
+            return new ServiceSession(endpoint, ringVmo: null, ringAddress, ownsEndpoint, ownsRingVa: false);
+        }
+
+        /// <summary>Connects to a registered service <paramref name="serviceTag"/> via <paramref name="directory"/> using an automatically allocated 4 KB session ring window.</summary>
+        /// <param name="directory">Connected `SUP.DIR` service session.</param>
+        /// <param name="serviceTag">8-byte little-endian ASCII service tag (see <see cref="ServiceTags"/>).</param>
+        /// <param name="session">Receives the connected <see cref="ServiceSession"/> on success, or null on error.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public static int Connect(ServiceSession directory, ulong serviceTag, out ServiceSession session)
+        {
+            session = null;
+            ulong va = BasaltVaAllocator.Allocate(4096UL);
+            if (va == 0UL)
+            {
+                return SipServiceProtocol.RpcErrNoSpace;
+            }
+            int st = ConnectInternal(directory, SipServiceProtocol.DirOpConnect, serviceTag, va, ownsVa: true, out session);
+            if (st != SipServiceProtocol.RpcOk)
+            {
+                BasaltVaAllocator.Release(va, 4096UL);
+            }
+            return st;
+        }
+
+        /// <summary>Opens a read-only subtree-locked `FS.ROOT` session rooted at the calling package's `/pkgs/&lt;id&gt;/` directory via `DirOpOpenPkgRoot`.</summary>
+        /// <param name="directory">Connected `SUP.DIR` service session.</param>
+        /// <param name="session">Receives the connected read-only package-root session on success, or null on error.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public static int OpenPackageRoot(ServiceSession directory, out ServiceSession session)
+        {
+            session = null;
+            ulong va = BasaltVaAllocator.Allocate(4096UL);
+            if (va == 0UL)
+            {
+                return SipServiceProtocol.RpcErrNoSpace;
+            }
+            int st = ConnectInternal(directory, SipServiceProtocol.DirOpOpenPkgRoot, 0UL, va, ownsVa: true, out session);
+            if (st != SipServiceProtocol.RpcOk)
+            {
+                BasaltVaAllocator.Release(va, 4096UL);
+            }
+            return st;
         }
 
         /// <summary>Connects to a registered service <paramref name="serviceTag"/> via <paramref name="directory"/> using a newly allocated 4 KB session ring at <paramref name="ringVirtualBase"/>.</summary>
@@ -99,6 +145,25 @@ namespace Basalt.Sdk
         /// <param name="session">Receives the connected <see cref="ServiceSession"/> on success, or null on error.</param>
         /// <returns>Signed RPC status code (0 on success).</returns>
         public static int Connect(ServiceSession directory, ulong serviceTag, ulong ringVirtualBase, out ServiceSession session)
+        {
+            return ConnectInternal(directory, SipServiceProtocol.DirOpConnect, serviceTag, ringVirtualBase, ownsVa: false, out session);
+        }
+
+        /// <summary>Shared brokered session establishment path for `DirOpConnect` and `DirOpOpenPkgRoot`.</summary>
+        /// <param name="directory">Connected `SUP.DIR` session.</param>
+        /// <param name="dirOp">Directory broker opcode (`DirOpConnect` or `DirOpOpenPkgRoot`).</param>
+        /// <param name="arg0">Primary directory RPC argument (target service tag or 0).</param>
+        /// <param name="ringVirtualBase">4 KB-aligned virtual base for mapping the new session ring.</param>
+        /// <param name="ownsVa">True when disposing the session releases <paramref name="ringVirtualBase"/> back to <see cref="BasaltVaAllocator"/>.</param>
+        /// <param name="session">Receives the established session on success.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        private static int ConnectInternal(
+            ServiceSession directory,
+            uint dirOp,
+            ulong arg0,
+            ulong ringVirtualBase,
+            bool ownsVa,
+            out ServiceSession session)
         {
             session = null;
             if (directory == null || !directory.IsConnected || ringVirtualBase == 0UL)
@@ -142,7 +207,7 @@ namespace Basalt.Sdk
                 return SipServiceProtocol.RpcErrPeerClosed;
             }
 
-            RpcReply reply = directory.Call(SipServiceProtocol.DirOpConnect, 0U, serviceTag);
+            RpcReply reply = directory.Call(dirOp, 0U, arg0);
             if (!reply.IsOk)
             {
                 _ = BasaltAbi.CapRevoke(clientEp, 0UL);
@@ -150,7 +215,7 @@ namespace Basalt.Sdk
                 return reply.Status;
             }
 
-            session = new ServiceSession(clientEp, ringVmo, ringVmo.MappedAddress, ownsEndpoint: true);
+            session = new ServiceSession(clientEp, ringVmo, ringVmo.MappedAddress, ownsEndpoint: true, ownsRingVa: ownsVa);
             return SipServiceProtocol.RpcOk;
         }
 
@@ -277,12 +342,18 @@ namespace Basalt.Sdk
             }
             _endpoint = 0UL;
             _ownsEndpoint = false;
+            ulong vaToRelease = _ownsRingVa ? _ringAddress : 0UL;
+            _ownsRingVa = false;
             if (_ringVmo != null)
             {
                 _ringVmo.Dispose();
                 _ringVmo = null;
             }
             _ringAddress = 0UL;
+            if (vaToRelease != 0UL)
+            {
+                BasaltVaAllocator.Release(vaToRelease, 4096UL);
+            }
         }
     }
 }
