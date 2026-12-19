@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <AssemblyName>Basalt.Sdk.Cli</AssemblyName>
+    <RootNamespace>Basalt.Sdk.Cli</RootNamespace>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Basalt.ImageBuilder\Basalt.ImageBuilder.csproj" />
+    <InternalsVisibleTo Include="Basalt.Kernel.Tests" />
+  </ItemGroup>
+</Project>

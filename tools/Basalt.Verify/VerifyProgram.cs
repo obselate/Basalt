@@ -72,6 +72,11 @@ namespace Basalt.Verify
                     "build", imageBuilderProj, "-c", "Release", "-warnaserror", "-nologo"
                 ], repoRoot);
 
+                string sdkCliProj = Path.Combine(repoRoot, "tools", "Basalt.Sdk.Cli", "Basalt.Sdk.Cli.csproj");
+                ProcessRunner.RunChecked("dotnet", [
+                    "build", sdkCliProj, "-c", "Release", "-warnaserror", "-nologo"
+                ], repoRoot);
+
                 ProcessRunner.RunChecked("dotnet", [
                     "build", testsProj, "-c", "Release", "-warnaserror", "-nologo"
                 ], repoRoot);

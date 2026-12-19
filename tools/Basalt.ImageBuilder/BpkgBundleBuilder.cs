@@ -878,7 +878,7 @@ namespace Basalt.ImageBuilder
         /// <param name="label">ASCII seed label.</param>
         /// <param name="outLen">Requested seed byte length.</param>
         /// <returns>Derived seed bytes.</returns>
-        private static byte[] DeriveSeed(string label, int outLen) =>
+        internal static byte[] DeriveSeed(string label, int outLen) =>
             MlDsa87Signer.Shake256(Encoding.ASCII.GetBytes(label), outLen);
 
         /// <summary>Clamps the first 57 bytes of a 114-byte SHAKE256 digest per RFC 8032 Section 5.2.5.</summary>

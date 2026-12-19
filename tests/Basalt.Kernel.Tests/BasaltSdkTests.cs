@@ -1,8 +1,11 @@
 using System;
+using System.IO;
 using System.Text;
+using Basalt.ImageBuilder;
 using Basalt.Kernel.Capabilities;
 using Basalt.Sdk;
 using Basalt.Sdk.Abi;
+using Basalt.Sdk.Cli;
 using Basalt.Sdk.Driver;
 using Basalt.Sip.Common;
 
@@ -20,7 +23,8 @@ namespace Basalt.Kernel.Tests
             VerifyUtcClockFormatting();
             VerifyVaAllocator();
             VerifyBlockAndFsDriverHosts();
-            Console.WriteLine("[HOST-TEST] Basalt.Sdk.Abi + Basalt.Sdk Layers 1-3 CLR/crypto/clock/driver checks ok");
+            VerifySdkCliScaffoldAndPack();
+            Console.WriteLine("[HOST-TEST] Basalt.Sdk.Abi + Basalt.Sdk Layers 1-4 CLR/crypto/clock/driver/cli checks ok");
         }
 
         /// <summary>Verifies every `BasaltStatus` code in `Basalt.Sdk.Abi` matches Ring-0 `KernelStatus` numerically.</summary>
@@ -267,6 +271,58 @@ namespace Basalt.Kernel.Tests
             /// <summary>Mock sync.</summary>
             /// <returns>RpcOk.</returns>
             public int Sync() => SipServiceProtocol.RpcOk;
+        }
+
+        /// <summary>Verifies `basalt-sdk` template scaffolding, `basalt.pkg.json` validation, hybrid keygen, and deterministic `.bpkg` v2 packing and re-signing.</summary>
+        private static void VerifySdkCliScaffoldAndPack()
+        {
+            string tempRoot = Path.Combine(Path.GetTempPath(), "basalt-sdk-cli-test-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                string appDir = Path.Combine(tempRoot, "app");
+                string bundleDir = Path.Combine(tempRoot, "bundle");
+                TemplateScaffolder.Scaffold("app", appDir, "acme.cli-test", "cs", tempRoot);
+                TemplateScaffolder.Scaffold("bundle", bundleDir, "acme.cli-bundle", "gs", tempRoot);
+
+                PackageManifestConfig appCfg = PackageManifestConfig.Load(Path.Combine(appDir, "basalt.pkg.json"));
+                Assert(appCfg.Id == "acme.cli-test" && appCfg.Kind == "app" && appCfg.Profile == "zero-gc", "Scaffolded app basalt.pkg.json mismatch");
+
+                PackageManifestConfig bundleCfg = PackageManifestConfig.Load(Path.Combine(bundleDir, "basalt.pkg.json"));
+                Assert(bundleCfg.Id == "acme.cli-bundle" && bundleCfg.Kind == "bundle" && bundleCfg.Components.Count == 1, "Scaffolded bundle basalt.pkg.json mismatch");
+
+                string stageDir = Path.Combine(tempRoot, "stage");
+                string x64Dir = Path.Combine(stageDir, "bin", "x64");
+                Directory.CreateDirectory(x64Dir);
+                byte[] stubPe = new byte[512];
+                stubPe[0] = (byte)'M';
+                stubPe[1] = (byte)'Z';
+                stubPe[0x40] = (byte)'P';
+                stubPe[0x41] = (byte)'E';
+                File.WriteAllBytes(Path.Combine(x64Dir, appCfg.OutputExe), stubPe);
+
+                string keyPath = Path.Combine(tempRoot, "pub.key");
+                ulong fp1 = BundlePackerAndRunner.GenerateKeyFile(keyPath, "Basalt-Test-Cli-Key");
+                ulong fp2 = BundlePackerAndRunner.GenerateKeyFile(keyPath, "Basalt-Test-Cli-Key");
+                Assert(fp1 != 0UL && fp1 == fp2, "Deterministic CLI keygen fingerprint mismatch");
+
+                string bpkg1 = Path.Combine(tempRoot, "out1.bpkg");
+                string bpkg2 = Path.Combine(tempRoot, "out2.bpkg");
+                int len1 = BundlePackerAndRunner.PackBundle(appDir, appCfg, stageDir, bpkg1, keyPath);
+                int len2 = BundlePackerAndRunner.PackBundle(appDir, appCfg, stageDir, bpkg2, keyPath);
+                Assert(len1 > 15000 && len1 == len2, "CLI pack length mismatch");
+                Assert(File.ReadAllBytes(bpkg1).AsSpan().SequenceEqual(File.ReadAllBytes(bpkg2)), "CLI pack must be deterministic");
+
+                string resigned = Path.Combine(tempRoot, "resigned.bpkg");
+                int len3 = BundlePackerAndRunner.ResignBundle(bpkg1, resigned, keyPath);
+                Assert(len3 == len1 && File.ReadAllBytes(bpkg1).AsSpan().SequenceEqual(File.ReadAllBytes(resigned)), "CLI resign must match original deterministic bundle");
+            }
+            finally
+            {
+                if (Directory.Exists(tempRoot))
+                {
+                    Directory.Delete(tempRoot, recursive: true);
+                }
+            }
         }
 
         /// <summary>Asserts a Boolean invariant and throws on failure.</summary>
