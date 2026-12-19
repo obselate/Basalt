@@ -2541,6 +2541,19 @@ namespace Basalt.Verify
                         "volume status",
                         "volume sync",
                         "pkg list",
+                        "window list",
+                        "system user create alice",
+                        "system user switch alice",
+                        "file write /users/alice/work/wrapped_long_prompt_verification_file.txt text:\"m10_multiline_prompt_over_160_chars_verified_0123456789_0123456789_0123456789_0123456789_ok\"",
+                        "file edit work/m10_editor.txt"
+                    ]);
+                SendQmpConsoleUxSequence(qmpSock);
+                SendQmpCommandLines(
+                    qmpSock,
+                    [
+                        "system user list",
+                        "system keymap list",
+                        "volume sync",
                         "system halt"
                     ]);
 
@@ -2581,6 +2594,22 @@ namespace Basalt.Verify
                 if (diskPrefix.AsSpan().IndexOf("basaltfs_v2_gop_persist_ok"u8) < 0)
                 {
                     throw new InvalidOperationException("Shippable Base OS (gop=1) NVMe disk missing persisted long-path file payload");
+                }
+                if (diskPrefix.AsSpan().IndexOf("basalt_m10_edit_line1\nbasalt_m10_edit_line2"u8) < 0)
+                {
+                    throw new InvalidOperationException("Shippable Base OS (gop=1) NVMe disk missing file edit Ctrl+S persisted payload");
+                }
+                if (diskPrefix.AsSpan().IndexOf("m10deyz"u8) < 0)
+                {
+                    throw new InvalidOperationException("Shippable Base OS (gop=1) NVMe disk missing live DE QWERTZ HID keymap payload");
+                }
+                if (diskPrefix.AsSpan().IndexOf("m10_multiline_prompt_over_160_chars_verified_"u8) < 0)
+                {
+                    throw new InvalidOperationException("Shippable Base OS (gop=1) NVMe disk missing 512-char multi-line prompt payload");
+                }
+                if (diskPrefix.AsSpan().IndexOf("alice\n"u8) < 0)
+                {
+                    throw new InvalidOperationException("Shippable Base OS (gop=1) NVMe disk missing persisted /system/config/active_user.cfg payload");
                 }
             }
             finally
@@ -3020,6 +3049,111 @@ namespace Basalt.Verify
             {
                 return;
             }
+            Thread.Sleep(25);
+        }
+
+        /// <summary>Drives interactive `file edit` (typing, newline, Ctrl+S save, Ctrl+Q quit), `file view` pager navigation, and live German QWERTZ HID keymap translation over QMP.</summary>
+        /// <param name="qmpSock">QEMU QMP Unix domain socket path.</param>
+        private static void SendQmpConsoleUxSequence(string qmpSock)
+        {
+            using var sock = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            sock.Connect(new UnixDomainSocketEndPoint(qmpSock));
+            using var stream = new NetworkStream(sock, ownsSocket: false);
+            using var reader = new StreamReader(stream, Encoding.ASCII);
+            using var writer = new StreamWriter(stream, Encoding.ASCII) { AutoFlush = true, NewLine = "\n" };
+
+            if (reader.ReadLine() == null)
+            {
+                throw new InvalidOperationException("QMP socket closed before greeting");
+            }
+            writer.WriteLine("{\"execute\":\"qmp_capabilities\"}");
+            if (reader.ReadLine() == null)
+            {
+                throw new InvalidOperationException("QMP socket closed during capability handshake");
+            }
+
+            Thread.Sleep(450);
+            foreach (char ch in "basalt_m10_edit_line1")
+            {
+                SendQmpAsciiChar(writer, reader, ch);
+            }
+            SendQmpKeyTap(writer, reader, "ret", allowCloseOnRelease: false);
+            foreach (char ch in "basalt_m10_edit_line2")
+            {
+                SendQmpAsciiChar(writer, reader, ch);
+            }
+            SendQmpCtrlChord(writer, reader, "s");
+            Thread.Sleep(450);
+            SendQmpCtrlChord(writer, reader, "q");
+            Thread.Sleep(350);
+
+            foreach (char ch in "file view work/m10_editor.txt")
+            {
+                SendQmpAsciiChar(writer, reader, ch);
+            }
+            SendQmpKeyTap(writer, reader, "ret", allowCloseOnRelease: false);
+            Thread.Sleep(350);
+            SendQmpKeyTap(writer, reader, "down", allowCloseOnRelease: false);
+            SendQmpKeyTap(writer, reader, "home", allowCloseOnRelease: false);
+            SendQmpKeyTap(writer, reader, "q", allowCloseOnRelease: false);
+            Thread.Sleep(350);
+
+            foreach (char ch in "system keymap set de")
+            {
+                SendQmpAsciiChar(writer, reader, ch);
+            }
+            SendQmpKeyTap(writer, reader, "ret", allowCloseOnRelease: false);
+            Thread.Sleep(450);
+
+            foreach (char ch in "file write km.txt text")
+            {
+                SendQmpAsciiChar(writer, reader, ch);
+            }
+            SendQmpShiftTap(writer, reader, "dot");
+            SendQmpShiftTap(writer, reader, "2");
+            foreach (char ch in "m10dezy")
+            {
+                SendQmpAsciiChar(writer, reader, ch);
+            }
+            SendQmpShiftTap(writer, reader, "2");
+            SendQmpKeyTap(writer, reader, "ret", allowCloseOnRelease: false);
+            Thread.Sleep(450);
+
+            foreach (char ch in "szstem kezmap set us")
+            {
+                SendQmpAsciiChar(writer, reader, ch);
+            }
+            SendQmpKeyTap(writer, reader, "ret", allowCloseOnRelease: false);
+            Thread.Sleep(450);
+        }
+
+        /// <summary>Sends a Control-key chord over QMP (`ctrl` down, key tap, `ctrl` up).</summary>
+        /// <param name="writer">QMP command stream writer.</param>
+        /// <param name="reader">QMP response stream reader.</param>
+        /// <param name="qcode">QEMU QKeyCode pressed while Control is held.</param>
+        private static void SendQmpCtrlChord(StreamWriter writer, StreamReader reader, string qcode)
+        {
+            writer.WriteLine("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"key\",\"data\":{\"down\":true,\"key\":{\"type\":\"qcode\",\"data\":\"ctrl\"}}}]}}");
+            _ = reader.ReadLine();
+            Thread.Sleep(25);
+            SendQmpKeyTap(writer, reader, qcode, allowCloseOnRelease: false);
+            writer.WriteLine("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"key\",\"data\":{\"down\":false,\"key\":{\"type\":\"qcode\",\"data\":\"ctrl\"}}}]}}");
+            _ = reader.ReadLine();
+            Thread.Sleep(25);
+        }
+
+        /// <summary>Sends a Shift-key chord over QMP (`shift` down, key tap, `shift` up).</summary>
+        /// <param name="writer">QMP command stream writer.</param>
+        /// <param name="reader">QMP response stream reader.</param>
+        /// <param name="qcode">QEMU QKeyCode pressed while Shift is held.</param>
+        private static void SendQmpShiftTap(StreamWriter writer, StreamReader reader, string qcode)
+        {
+            writer.WriteLine("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"key\",\"data\":{\"down\":true,\"key\":{\"type\":\"qcode\",\"data\":\"shift\"}}}]}}");
+            _ = reader.ReadLine();
+            Thread.Sleep(25);
+            SendQmpKeyTap(writer, reader, qcode, allowCloseOnRelease: false);
+            writer.WriteLine("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"key\",\"data\":{\"down\":false,\"key\":{\"type\":\"qcode\",\"data\":\"shift\"}}}]}}");
+            _ = reader.ReadLine();
             Thread.Sleep(25);
         }
     }

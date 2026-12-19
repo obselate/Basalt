@@ -402,18 +402,29 @@
       "title": "Console Editor, Pager, Keymaps, and Accounts",
       "area": "Input & Console",
       "tier": "base",
-      "status": "missing",
-      "owner": "CONSOLE.EXE",
-      "currentState": "Base console uses a 160-character single-line prompt, US-QWERTY layout, hardcoded /users/default, and exposes window verbs without UI.COMP.",
+      "status": "verified",
+      "owner": "CONSOLE.EXE + XHCI.EXE",
+      "currentState": "CONSOLE.EXE provides a 512-character multi-line wrapping prompt, built-in GOP and UART file view pager and file edit text editor with BasaltFS v2 save, 6 live USB HID keyboard layout tables (us, uk, de, fr, colemak, dvorak) persisted in /system/config/keymap.cfg, multi-user /users/<account>/ workspaces via system user, and strict UI.COMP gating for window commands.",
       "requirement": "Add a built-in file pager and text editor, keyboard layout tables, multi-user workspaces, and gate window verbs on UI.COMP availability.",
       "files": [
         "user/Base/Basalt.Sip.Console/ConsoleProgram.gs",
-        "user/Base/Basalt.ConsoleCore/CommandExecutor.gs"
+        "user/Base/Basalt.ConsoleCore/ConsolePagerEditor.gs",
+        "user/Base/Basalt.ConsoleCore/ConsoleUserAndKeymapHandler.gs",
+        "user/Base/Basalt.ConsoleCore/CommandExecutor.gs",
+        "user/Sdk/Basalt.Sdk/KeyboardLayouts.gs"
       ],
       "codeAnchors": [
         {
           "file": "user/Base/Basalt.Sip.Console/ConsoleProgram.gs",
-          "text": "private const MaxInputLen int32 = 160"
+          "text": "private const MaxInputLen int32 = 512"
+        },
+        {
+          "file": "user/Base/Basalt.ConsoleCore/ConsolePagerEditor.gs",
+          "text": "public class ConsolePagerEditor"
+        },
+        {
+          "file": "user/Sdk/Basalt.Sdk/KeyboardLayouts.gs",
+          "text": "public shared class KeyboardLayouts"
         }
       ]
     },

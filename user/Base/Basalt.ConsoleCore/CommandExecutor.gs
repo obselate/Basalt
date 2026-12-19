@@ -46,6 +46,36 @@ public class CommandExecutor {
     /// Requested window open target (0 = none, 1 = console, 2 = inspector).
     public var OpenWindowRequest uint32 = 0U
 
+    /// Requested interactive console modal mode (0 = none, 1 = file view pager, 2 = file edit text editor).
+    public var InteractiveMode uint32 = 0U
+
+    /// Normalized target file path buffer for interactive pager or editor requests.
+    public var InteractivePath[]uint8 = [256]uint8{}
+
+    /// Valid byte length of <see cref="InteractivePath"/>.
+    public var InteractivePathLen int32 = 0
+
+    /// Active keyboard layout identifier (`KeyboardLayouts.LayoutUs`..`LayoutDvorak`).
+    public var ActiveKeymap uint32 = KeyboardLayouts.LayoutUs
+
+    /// Optional connected HID.IN client channel endpoint handle for live keymap synchronization.
+    public var HidEp uint64 = 0UL
+
+    /// Optional mapped virtual base address of the 4 KB HID.IN session ring.
+    public var HidRingBase uint64 = 0UL
+
+    /// Active console account identifier buffer (default `"default"`).
+    public var CurrentUser[]uint8 = [32]uint8{}
+
+    /// Valid byte length of <see cref="CurrentUser"/>.
+    public var CurrentUserLen int32 = 0
+
+    /// Active user workspace home directory path buffer (default `"/users/default"`).
+    public var HomePath[]uint8 = [64]uint8{}
+
+    /// Valid byte length of <see cref="HomePath"/>.
+    public var HomePathLen int32 = 0
+
     /// Staged read-only VMO handles for first-boot `/apps` and `/lib` seeding.
     private var _stageVmos[]uint64 = [16]uint64{}
 
@@ -160,6 +190,19 @@ public class CommandExecutor {
         CwdInode = 1U
         CwdPath[0] = 47U
         CwdPathLen = 1
+        TextBuf.AppendLiteral(CurrentUser, ref CurrentUserLen, 32, "default")
+        TextBuf.AppendLiteral(HomePath, ref HomePathLen, 64, "/users/default")
+    }
+
+    /// Binds a live HID.IN client session and synchronizes the active keyboard layout table immediately.
+    /// @param hidEp Connected HID.IN client channel endpoint handle, or 0.
+    /// @param hidRingBase Mapped virtual base address of the 4 KB HID.IN session ring.
+    public func SetHidSession(hidEp uint64, hidRingBase uint64) void {
+        HidEp = hidEp
+        HidRingBase = hidRingBase
+        if hidEp != 0UL && hidRingBase != 0UL {
+            ConsoleUserAndKeymapHandler.PushKeymapToHid(this)
+        }
     }
 
     /// Registers one staged boot binary VMO so first-boot volume seeding can populate `/apps` and `/lib`.
@@ -269,6 +312,7 @@ public class CommandExecutor {
                 SeedStagedFile(appsId, "app_dx12.exe", 14)
             }
         }
+        ConsoleUserAndKeymapHandler.LoadPersistedConfig(this)
         RefreshStatusTelemetry()
     }
 
@@ -367,6 +411,8 @@ public class CommandExecutor {
     public func ExecuteLine(line[]uint8, len int32, parsed ParsedCommandLine, result ConsoleTable) void {
         ClearRequested = false
         OpenWindowRequest = 0U
+        InteractiveMode = ConsolePagerEditor.ModeNone
+        InteractivePathLen = 0
         result.Reset(ConsoleTable.KindEmpty)
 
         if !CommandParser.Parse(line, len, parsed) {
@@ -414,7 +460,11 @@ public class CommandExecutor {
             InstallCommandHandler.Execute(this, line, st, result)
         } else {
             result.SetError(
-                "Unknown noun. Nouns: system, service, task, device, volume, file, window, cap, pkg, net, install (or help)"
+                if CompEp != 0UL {
+                    "Unknown noun. Nouns: system, service, task, device, volume, file, window, cap, pkg, net, install (or help)"
+                } else {
+                    "Unknown noun. Nouns: system, service, task, device, volume, file, cap, pkg, net, install (or help)"
+                }
             )
             return
         }
@@ -753,7 +803,7 @@ public class CommandExecutor {
             let tOff = st.TokOffs[st.TargetTok]
             let tLen = st.TokLens[st.TargetTok]
             if TextBuf.EqualsIgnoreCase(line, tOff, tLen, "system") {
-                result.SetText("system [status] | audit | memory | cpus | reboot | halt")
+                result.SetText("system [status] | audit | memory | cpus | compat | keymap | user | log | reboot | halt")
                 return
             }
             if TextBuf.EqualsIgnoreCase(line, tOff, tLen, "service") {
@@ -774,11 +824,15 @@ public class CommandExecutor {
             }
             if TextBuf.EqualsIgnoreCase(line, tOff, tLen, "file") {
                 result.SetText(
-                    "file [list [path]] | cd <path> | read <path> [as:text|bytes] [limit:N] | write <path> text:\"...\" | mkdir <path> | copy <src> to:<dst> | move <src> to:<dst> | remove <path> | hash <path>"
+                    "file [list [path]] | cd <path|~> | read <path> [as:text|bytes] [limit:N] | view <path> | edit <path> | write <path> text:\"...\" | mkdir <path> | copy <src> to:<dst> | move <src> to:<dst> | remove <path> | hash <path>"
                 )
                 return
             }
             if TextBuf.EqualsIgnoreCase(line, tOff, tLen, "window") {
+                if CompEp == 0UL {
+                    result.SetError("Desktop compositor package not installed (UI.COMP offline)")
+                    return
+                }
                 result.SetText(
                     "window [list] | focus <id> | move <id> x:<n> y:<n> | resize <id> w:<n> h:<n> | close <id> | open console|inspector"
                 )
@@ -803,16 +857,18 @@ public class CommandExecutor {
         let _ = result.AddColumn("noun", false)
         let _ = result.AddColumn("default", false)
         let _ = result.AddColumn("verbs", false)
-        AddHelpRow(result, "system", "status", "audit memory cpus reboot halt")
+        AddHelpRow(result, "system", "status", "audit memory cpus compat keymap user log reboot halt")
         AddHelpRow(result, "service", "list", "inspect start stop restart")
         AddHelpRow(result, "task", "list", "run inspect stop")
         AddHelpRow(result, "device", "list", "inspect")
-        AddHelpRow(result, "volume", "status", "sync format")
-        AddHelpRow(result, "file", "list", "cd read write mkdir copy move remove hash")
-        AddHelpRow(result, "window", "list", "focus move resize close open")
+        AddHelpRow(result, "volume", "status", "list mount unmount sync format")
+        AddHelpRow(result, "file", "list", "cd read view edit write mkdir copy move remove hash")
+        if CompEp != 0UL {
+            AddHelpRow(result, "window", "list", "focus move resize close open")
+        }
         AddHelpRow(result, "cap", "list", "create attenuate revoke")
-        AddHelpRow(result, "pkg", "list", "info install remove run")
-        AddHelpRow(result, "net", "status", "dhcp dns ping fetch")
+        AddHelpRow(result, "pkg", "list", "info sync search install remove run")
+        AddHelpRow(result, "net", "status", "dhcp dns ping fetch time")
         AddHelpRow(result, "install", "status", "inspect run update rollback")
         AddHelpRow(result, "pipes", "table", "where sort select take")
     }
@@ -892,6 +948,12 @@ public class CommandExecutor {
                 }
             )
             AddKvBytes(result, "volume_size", CachedVolumeTotalBlocks * 4096UL)
+            AddKvLiteral(result, "keymap", KeyboardLayouts.GetName(ActiveKeymap))
+            let uRow = result.AddRow()
+            if uRow >= 0 {
+                result.SetCellLiteral(uRow, 0, "account", 0UL)
+                result.SetCellSlice(uRow, 1, CurrentUser, 0, CurrentUserLen, 0UL)
+            }
             var t0 uint64 = 0UL
             var t1 uint64 = 0UL
             var t2 uint64 = 0UL
@@ -1290,6 +1352,16 @@ public class CommandExecutor {
             return
         }
 
+        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "keymap") {
+            ConsoleUserAndKeymapHandler.ExecuteKeymap(this, line, st, result)
+            return
+        }
+
+        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "user") {
+            ConsoleUserAndKeymapHandler.ExecuteUser(this, line, st, result)
+            return
+        }
+
         if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "reboot") || TextBuf.EqualsIgnoreCase(line, vOff, vLen, "halt") {
             let cmd = if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "reboot") {
                 2UL
@@ -1327,7 +1399,9 @@ public class CommandExecutor {
             return
         }
 
-        result.SetError("Unknown system verb. Try: status, audit, memory, cpus, reboot, halt")
+        result.SetError(
+            "Unknown system verb. Try: status, audit, memory, cpus, compat, keymap, user, log, reboot, halt"
+        )
     }
 
     /// Executes the `service` noun (`list`, `inspect`, `start`, `stop`, `restart`).
@@ -2353,6 +2427,36 @@ public class CommandExecutor {
             var n1 uint64 = 0UL
             let tOff = st.TokOffs[st.TargetTok]
             let tLen = st.TokLens[st.TargetTok]
+            if tLen == 1 && line[tOff] == 126U {
+                var hParent uint32 = 0U
+                var hIno uint32 = 0U
+                var hKind uint32 = 0U
+                var hBl uint64 = 0UL
+                var hLeafOff int32 = 0
+                var hLeafLen int32 = 0
+                if !ResolvePathUtf8(
+                    HomePath,
+                    0,
+                    HomePathLen,
+                    out hParent,
+                    out hIno,
+                    out hKind,
+                    out hBl,
+                    out hLeafOff,
+                    out hLeafLen
+                ) ||
+                    hIno == 0U ||
+                    hKind != 1U {
+                    result.SetError("User home directory not found")
+                    return
+                }
+                CwdInode = hIno
+                CwdPathLen = 0
+                TextBuf.AppendSlice(CwdPath, ref CwdPathLen, 128, HomePath, 0, HomePathLen)
+                result.Reset(ConsoleTable.KindText)
+                TextBuf.AppendSlice(result.TextPool, ref result.TextLen, 4096, CwdPath, 0, CwdPathLen)
+                return
+            }
             if !ResolvePath(line, tOff, tLen, out pIno, out ino, out k, out bl, out n0, out n1) || k != 1U {
                 result.SetError("Directory not found")
                 return
@@ -2864,7 +2968,61 @@ public class CommandExecutor {
             return
         }
 
-        result.SetError("Unknown file verb. Try: list, cd, read, write, mkdir, copy, move, remove, hash, info, open")
+        if TextBuf.EqualsIgnoreCase(line, vOff, vLen, "view") || TextBuf.EqualsIgnoreCase(line, vOff, vLen, "edit") {
+            let isEdit = TextBuf.EqualsIgnoreCase(line, vOff, vLen, "edit")
+            if st.TargetTok < 0 {
+                result.SetError(
+                    if isEdit {
+                        "Usage: file edit <path>"
+                    } else {
+                        "Usage: file view <path>"
+                    }
+                )
+                return
+            }
+            let tOff = st.TokOffs[st.TargetTok]
+            let tLen = st.TokLens[st.TargetTok]
+            var pIno uint32 = 0U
+            var ino uint32 = 0U
+            var k uint32 = 0U
+            var bl uint64 = 0UL
+            var lOff int32 = 0
+            var lLen int32 = 0
+            if !ResolvePathUtf8(line, tOff, tLen, out pIno, out ino, out k, out bl, out lOff, out lLen) ||
+                pIno == 0U ||
+                lLen <= 0 ||
+                lLen > 255 {
+                result.SetError("Invalid file path or missing parent directory")
+                return
+            }
+            if !isEdit {
+                if ino == 0U || k != 2U {
+                    result.SetError("File not found")
+                    return
+                }
+            } else if ino != 0U && k != 2U {
+                result.SetError("Cannot edit a directory")
+                return
+            }
+            BuildNormalizedTargetPath(line, tOff, tLen, InteractivePath, out InteractivePathLen)
+            InteractiveMode = if isEdit {
+                ConsolePagerEditor.ModeEdit
+            } else {
+                ConsolePagerEditor.ModeView
+            }
+            result.SetText(
+                if isEdit {
+                    "Opened editor"
+                } else {
+                    "Opened pager"
+                }
+            )
+            return
+        }
+
+        result.SetError(
+            "Unknown file verb. Try: list, cd, read, view, edit, write, mkdir, copy, move, remove, hash, info, open"
+        )
     }
 
     /// Executes the `window` noun (`list`, `focus`, `move`, `resize`, `close`, `open`).
@@ -3697,7 +3855,96 @@ public class CommandExecutor {
         return found
     }
 
-    /// Writes an ASCII or UTF-8 slice into a BasaltFS v2 file with up to 255-byte UTF-8 leaf filename.
+    /// Reads a BasaltFS v2 file at <paramref name="pathBuf"/> directly into <paramref name="outBuf"/> up to <paramref name="outCap"/> bytes.
+    /// @param pathBuf Absolute or CWD-relative UTF-8 path buffer.
+    /// @param pathLen Valid byte length of <paramref name="pathBuf"/>.
+    /// @param outBuf Destination byte buffer.
+    /// @param outCap Maximum capacity of <paramref name="outBuf"/>.
+    /// @param outLen Receives byte length copied into <paramref name="outBuf"/>.
+    /// @param outExisted Receives true when the regular file existed on disk.
+    /// @returns True when lookup succeeded (even if the file does not yet exist for `file edit`), or false on I/O error or directory collision.
+    public func ReadFileIntoBuffer(
+        pathBuf[]uint8,
+        pathLen int32,
+        outBuf[]uint8,
+        outCap int32,
+        out outLen int32,
+        out outExisted bool
+    ) bool {
+        outLen = 0
+        outExisted = false
+        var pIno uint32 = 0U
+        var ino uint32 = 0U
+        var kind uint32 = 0U
+        var bLen uint64 = 0UL
+        var leafOff int32 = 0
+        var leafLen int32 = 0
+        if !ResolvePathUtf8(pathBuf, 0, pathLen, out pIno, out ino, out kind, out bLen, out leafOff, out leafLen) ||
+            pIno == 0U {
+            return false
+        }
+        if ino == 0U {
+            return true
+        }
+        if kind != 2U {
+            return false
+        }
+        outExisted = true
+        if bLen == 0UL {
+            return true
+        }
+        var roVmo uint64 = 0UL
+        var readLen uint64 = 0UL
+        if !PicoProcessLauncher.FsReadRoVmo(Ctx, ino, out roVmo, out readLen) {
+            return false
+        }
+        let copyLen = if readLen > uint64(outCap) {
+            outCap
+        } else {
+            int32(readLen)
+        }
+        let mapBytes = ((uint64(copyLen) + 4095UL) & 0xFFFFFFFFFFFFF000UL)
+        let allocMap = if mapBytes == 0UL {
+            4096UL
+        } else {
+            mapBytes
+        }
+        var mapped uint64 = 0UL
+        if SipAbi.VmoMap(0UL, roVmo, ScratchBase, 0UL, allocMap, SipAbi.ProtRead, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(roVmo, 1UL)
+            return false
+        }
+        var i int32 = 0
+        while i < copyLen {
+            outBuf[i] = SipAbi.ReadU8(ScratchBase + uint64(i))
+            i = i + 1
+        }
+        let _ = SipAbi.VmoUnmap(0UL, roVmo, ScratchBase, 0UL, allocMap)
+        let _ = SipAbi.CapRevoke(roVmo, 1UL)
+        outLen = copyLen
+        return true
+    }
+
+    /// Resolves a relative or absolute path token against <see cref="CwdPath"/> into <paramref name="dst"/>.
+    /// @param src Source line buffer.
+    /// @param off Path token offset.
+    /// @param len Path token length.
+    /// @param dst Destination path buffer (256 bytes).
+    /// @param outLen Receives written normalized path length.
+    private func BuildNormalizedTargetPath(src[]uint8, off int32, len int32, dst[]uint8, out outLen int32) void {
+        outLen = 0
+        if len > 0 && src[off] == 47U {
+            TextBuf.AppendSlice(dst, ref outLen, 255, src, off, len)
+            return
+        }
+        TextBuf.AppendSlice(dst, ref outLen, 255, CwdPath, 0, CwdPathLen)
+        if outLen == 0 || dst[outLen - 1] != 47U {
+            TextBuf.AppendByte(dst, ref outLen, 255, 47U)
+        }
+        TextBuf.AppendSlice(dst, ref outLen, 255, src, off, len)
+    }
+
+    /// Writes a byte slice into BasaltFS v2 under <paramref name="dirInode"/> with a 1..255 byte UTF-8 leaf filename.
     /// @param dirInode Parent directory inode identifier.
     /// @param nameBuf Source buffer containing the leaf filename bytes.
     /// @param nameOff Starting offset of the leaf filename inside <paramref name="nameBuf"/>.
@@ -3706,7 +3953,7 @@ public class CommandExecutor {
     /// @param off Starting payload offset.
     /// @param len Payload byte length.
     /// @returns True on success.
-    private func WriteBytesFileUtf8(
+    public func WriteBytesFileUtf8(
         dirInode uint32,
         nameBuf[]uint8,
         nameOff int32,

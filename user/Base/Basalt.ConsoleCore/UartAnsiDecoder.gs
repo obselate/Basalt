@@ -47,6 +47,12 @@ public class UartAnsiDecoder {
             if b == 12U {
                 return (InputNetworkProtocol.ModCtrl << 16) | 108U
             }
+            if b == 17U {
+                return (InputNetworkProtocol.ModCtrl << 16) | 113U
+            }
+            if b == 19U {
+                return (InputNetworkProtocol.ModCtrl << 16) | 115U
+            }
             if b == 13U || b == 10U {
                 return 13U
             }
