@@ -273,7 +273,7 @@ public shared class X509WebPkiVerifier {
             pos = pos + extLen
             count = count + 1
         }
-        if count == 0 {
+        if count == 0 || pos != listEnd || listEnd != bodyLen {
             return SipServiceProtocol.RpcErrTlsUntrustedCert
         }
 
@@ -703,7 +703,7 @@ public shared class X509WebPkiVerifier {
         var pos uint32 = 0U
         var seqOff uint32 = 0U
         var seqLen uint32 = 0U
-        if !ReadDerElement(certAddr, certLen, ref pos, 0x30U, out seqOff, out seqLen) {
+        if !ReadDerElement(certAddr, certLen, ref pos, 0x30U, out seqOff, out seqLen) || pos != certLen {
             return SipServiceProtocol.RpcErrTlsUntrustedCert
         }
         let certEnd = seqOff + seqLen
@@ -731,6 +731,7 @@ public shared class X509WebPkiVerifier {
         var sigBitOff uint32 = 0U
         var sigBitLen uint32 = 0U
         if !ReadDerElement(certAddr, certEnd, ref cPos, 0x03U, out sigBitOff, out sigBitLen) ||
+            cPos != certEnd ||
             sigBitLen < 2U ||
             SipAbi.ReadU8(certAddr + uint64(sigBitOff)) != 0U {
             return SipServiceProtocol.RpcErrTlsUntrustedCert
@@ -751,7 +752,8 @@ public shared class X509WebPkiVerifier {
         var validityOff uint32 = 0U
         var validityLen uint32 = 0U
         if !ReadDerElement(certAddr, tbsEnd, ref tPos, 0x02U, out elemOff, out elemLen) ||
-            !ReadDerElement(certAddr, tbsEnd, ref tPos, 0x30U, out elemOff, out elemLen) {
+            !ReadDerElement(certAddr, tbsEnd, ref tPos, 0x30U, out elemOff, out elemLen) ||
+            ParseSigAlgId(certAddr, elemOff, elemLen) != outSigAlg {
             return SipServiceProtocol.RpcErrTlsUntrustedCert
         }
         let issStart = tPos
@@ -1290,6 +1292,9 @@ public shared class X509WebPkiVerifier {
                 return false
             }
             valLen = uint32(SipAbi.ReadU8(baseAddr + uint64(cur)))
+            if valLen < 0x80U {
+                return false
+            }
             cur = cur + 1U
         } else if lenByte == 0x82U {
             if (cur + 1U) >= limit {
@@ -1297,6 +1302,9 @@ public shared class X509WebPkiVerifier {
             }
             valLen = (uint32(SipAbi.ReadU8(baseAddr + uint64(cur))) << 8) |
             uint32(SipAbi.ReadU8(baseAddr + uint64(cur + 1U)))
+            if valLen < 0x100U {
+                return false
+            }
             cur = cur + 2U
         } else {
             return false

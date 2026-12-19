@@ -386,7 +386,8 @@ public shared class NetworkProgram {
         var n0 uint64 = 0UL
         var n1 uint64 = 0UL
 
-        while SipServiceProtocol.TryPopRequest(
+        var processed uint32 = 0U
+        while processed < 64U && SipServiceProtocol.TryPopRequest(
             ring,
             out op,
             out fl,
@@ -398,6 +399,7 @@ public shared class NetworkProgram {
             out n0,
             out n1
         ) {
+            processed = processed + 1U
             handled = true
             var status int32 = SipServiceProtocol.RpcOk
             var r0 uint64 = 0UL
@@ -602,7 +604,7 @@ public shared class NetworkProgram {
         outR2 = 0UL
         outR3 = 0UL
         var payloadVmo uint64 = 0UL
-        if !SipServiceProtocol.RecvHandleBlocking(ep, out payloadVmo) {
+        if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out payloadVmo) {
             return SipServiceProtocol.RpcErrInvalid
         }
         let mapBytes = NormalizeMapBytes(a3, 4096UL)
@@ -672,7 +674,7 @@ public shared class NetworkProgram {
         outR2 = 0UL
         outR3 = 0UL
         var outVmo uint64 = 0UL
-        if !SipServiceProtocol.RecvHandleBlocking(ep, out outVmo) {
+        if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out outVmo) {
             return SipServiceProtocol.RpcErrInvalid
         }
         let mapBytes = NormalizeMapBytes(a3, 65536UL)
@@ -830,7 +832,7 @@ public shared class NetworkProgram {
         outR2 = 0UL
         outR3 = 0UL
         var chunkVmo uint64 = 0UL
-        if !SipServiceProtocol.RecvHandleBlocking(ep, out chunkVmo) {
+        if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out chunkVmo) {
             return SipServiceProtocol.RpcErrInvalid
         }
         let reqSize = if a2 != 0UL {
@@ -995,7 +997,7 @@ public shared class NetworkProgram {
         outR2 = 0UL
         outR3 = 0UL
         var vmo uint64 = 0UL
-        if !SipServiceProtocol.RecvHandleBlocking(ep, out vmo) {
+        if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out vmo) {
             return SipServiceProtocol.RpcErrInvalid
         }
         let sIdx = int32(a0)
@@ -1060,7 +1062,7 @@ public shared class NetworkProgram {
         outR2 = 0UL
         outR3 = 0UL
         var vmo uint64 = 0UL
-        if !SipServiceProtocol.RecvHandleBlocking(ep, out vmo) {
+        if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out vmo) {
             return SipServiceProtocol.RpcErrInvalid
         }
         let sIdx = int32(a0)
@@ -1127,7 +1129,7 @@ public shared class NetworkProgram {
         outR0 = 0UL
         outR1 = 0UL
         var vmo uint64 = 0UL
-        if !SipServiceProtocol.RecvHandleBlocking(ep, out vmo) {
+        if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out vmo) {
             return SipServiceProtocol.RpcErrInvalid
         }
         if a0 == 0UL || a0 > MaxPayloadMapBytes {

@@ -706,6 +706,11 @@ public shared class NetworkSecurityRunner {
             return 0xDEAD913DUL | (uint64(uint32(stV6) & 0xFFU) << 32)
         }
 
+        let phaseCErr = RunPhaseCAdversarialChecks(ctx, netEp, payVmo)
+        if phaseCErr != 0UL {
+            return phaseCErr
+        }
+
         if SipServiceProtocol.CallSessionBlocking(
             netEp,
             NetSecRingBase,
@@ -728,6 +733,238 @@ public shared class NetworkSecurityRunner {
             ((r2 >> 16) & 0xFFFFUL) < 1UL ||
             (r2 >> 32) != 3UL {
             return 0xDEAD913EUL
+        }
+
+        return 0UL
+    }
+
+    /// Executes Phase C adversarial network, TLS 1.3, HTTP smuggling, DNS loop, SNTP time-warp, and client-RPC DoS probes against NET.IP.
+    /// @param ctx Active shell IPC context.
+    /// @param netEp Connected NET.IP client endpoint.
+    /// @param payVmo Root 256 KB payload VMO mapped at NetSecPayloadBase.
+    /// @returns 0 when every adversarial probe was rejected cleanly, or a 0xDEAD914x diagnostic code.
+    private func RunPhaseCAdversarialChecks(ctx ShellContext, netEp uint64, payVmo uint64) uint64 {
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+
+        if SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetSecRingBase,
+            InputNetworkProtocol.NetOpHttpsGet,
+            0U,
+            ctx.AllocReqId(),
+            0x0A000202UL,
+            443UL | (13UL << 32),
+            14UL,
+            PayloadVmoBytes,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcErrInvalid {
+            return 0xDEAD9140UL
+        }
+
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            443U,
+            "pkg.basalt.os",
+            "/v1/index.json\r\nX-Inject: 1",
+            0U,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrInvalid {
+            return 0xDEAD9141UL
+        }
+
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            8451U,
+            "pkg.os",
+            "/v1/index.json",
+            0U,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrTlsHostnameMismatch {
+            return 0xDEAD9142UL
+        }
+
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            8452U,
+            "pkg.basalt.os",
+            "/v1/index.json",
+            0U,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrTlsHandshakeFailed {
+            return 0xDEAD9143UL
+        }
+
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            8453U,
+            "pkg.basalt.os",
+            "/v1/index.json",
+            0U,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrTlsHandshakeFailed {
+            return 0xDEAD9144UL
+        }
+
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            8454U,
+            "pkg.basalt.os",
+            "/v1/index.json",
+            0U,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrTlsHandshakeFailed {
+            return 0xDEAD9145UL
+        }
+
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            443U,
+            "pkg.basalt.os",
+            "/v1/redir-proto-rel",
+            0U,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrTlsDowngrade {
+            return 0xDEAD9146UL
+        }
+
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            443U,
+            "pkg.basalt.os",
+            "/v1/redir-crlf",
+            0U,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrInvalid {
+            return 0xDEAD9147UL
+        }
+
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            443U,
+            "pkg.basalt.os",
+            "/v1/chunk-overflow",
+            0U,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrIo {
+            return 0xDEAD9148UL
+        }
+
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            443U,
+            "pkg.basalt.os",
+            "/v1/smuggle-te-cl",
+            0U,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrIo {
+            return 0xDEAD9149UL
+        }
+
+        if ResolveDnsRaw(ctx, netEp, "loop.dns.invalid", 0U, out r0, out r1, out r2) != SipServiceProtocol.RpcErrIo {
+            return 0xDEAD914AUL
+        }
+
+        if SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetSecRingBase,
+            InputNetworkProtocol.NetOpSntpSync,
+            0U,
+            ctx.AllocReqId(),
+            0x0A000203UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcErrIo {
+            return 0xDEAD914BUL
+        }
+
+        if SipServiceProtocol.CallSessionBlocking(
+            netEp,
+            NetSecRingBase,
+            InputNetworkProtocol.NetOpQueryClock,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcOk ||
+            r0 < 1797508800UL {
+            return 0xDEAD914CUL
         }
 
         return 0UL

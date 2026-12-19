@@ -65,7 +65,10 @@ namespace Basalt.Verify
         /// <summary>Expired DER X.509v3 leaf certificate (2020 to 2022) signed by <see cref="TrustedRootSeed"/> with SAN pkg.basalt.os for port 8447 expiry checks.</summary>
         private static readonly byte[] ExpiredLeafCertDer = BuildX509Ed25519Cert(TrustedRootSeed, LeafPub, ["pkg.basalt.os"], "200101000000Z", "220101000000Z");
 
-        /// <summary>Server listening port determining certificate and fault-injection mode (443, 8443, 8444, 8445, 8446, 8447).</summary>
+        /// <summary>Forbidden TLD wildcard DER X.509v3 leaf certificate signed by <see cref="TrustedRootSeed"/> with SAN *.os for port 8451 rejection checks.</summary>
+        private static readonly byte[] TldWildcardLeafCertDer = BuildX509Ed25519Cert(TrustedRootSeed, LeafPub, ["*.os"]);
+
+        /// <summary>Server listening port determining certificate and fault-injection mode (443, 8443..8454).</summary>
         private readonly ushort _port;
 
         /// <summary>Callback invoked once a complete HTTPS response has been emitted on port 443.</summary>
@@ -320,6 +323,18 @@ namespace Basalt.Verify
             byte[] serverX25519Pub = X25519Base(serverX25519Priv);
             byte[] sharedSecret = X25519(serverX25519Priv, clientX25519Pub);
             byte[] serverRandom = RandomNumberGenerator.GetBytes(32);
+            if (_port == 8452)
+            {
+                Encoding.ASCII.GetBytes("DOWNGRD").CopyTo(serverRandom, 24);
+                serverRandom[31] = 1;
+            }
+            if (_port == 8453)
+            {
+                for (int ccs = 0; ccs < 12; ccs++)
+                {
+                    WritePlainRecord(outStream, 20, [1]);
+                }
+            }
 
             byte[] shMsg = BuildServerHello(serverRandom, sessionId, _cipherSuite, serverX25519Pub);
             WritePlainRecord(outStream, 22, shMsg);
@@ -355,6 +370,7 @@ namespace Basalt.Verify
                 8448 => BuildCertificateMsg(WebPki.P256LeafDer, WebPki.P256IntDer),
                 8449 => BuildCertificateMsg(WebPki.P384LeafDer, WebPki.P384IntDer),
                 8450 => BuildCertificateMsg(WebPki.RsaLeafDer, WebPki.RsaIntDer),
+                8451 => BuildCertificateMsg(TldWildcardLeafCertDer),
                 _ => BuildCertificateMsg(ValidLeafCertDer)
             };
 
@@ -426,10 +442,16 @@ namespace Basalt.Verify
             _cAppKey = HkdfExpandLabel(cAppTraffic, "key", Array.Empty<byte>(), keyLen);
             _cAppIv = HkdfExpandLabel(cAppTraffic, "iv", Array.Empty<byte>(), 12);
 
-            byte[] flight = new byte[eeMsg.Length + certMsg.Length + cvMsg.Length + sFinMsg.Length];
+            int dupEeLen = _port == 8454 ? eeMsg.Length : 0;
+            byte[] flight = new byte[eeMsg.Length + dupEeLen + certMsg.Length + cvMsg.Length + sFinMsg.Length];
             int fOff = 0;
             eeMsg.CopyTo(flight, fOff);
             fOff += eeMsg.Length;
+            if (_port == 8454)
+            {
+                eeMsg.CopyTo(flight, fOff);
+                fOff += eeMsg.Length;
+            }
             certMsg.CopyTo(flight, fOff);
             fOff += certMsg.Length;
             cvMsg.CopyTo(flight, fOff);
@@ -522,6 +544,22 @@ namespace Basalt.Verify
             else if (reqPath == "/v1/redir-loop")
             {
                 fullResp = Encoding.ASCII.GetBytes("HTTP/1.1 307 Temporary Redirect\r\nLocation: /v1/redir-loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+            else if (reqPath == "/v1/redir-proto-rel")
+            {
+                fullResp = Encoding.ASCII.GetBytes("HTTP/1.1 302 Found\r\nLocation: //evil.basalt.os/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+            else if (reqPath == "/v1/redir-crlf")
+            {
+                fullResp = Encoding.ASCII.GetBytes("HTTP/1.1 302 Found\r\nLocation: /v1/ok\tbad\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+            else if (reqPath == "/v1/chunk-overflow")
+            {
+                fullResp = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n100000000\r\nhello\r\n0\r\n\r\n");
+            }
+            else if (reqPath == "/v1/smuggle-te-cl")
+            {
+                fullResp = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
             }
             else if (reqPath == "/v1/stream5m.bin")
             {

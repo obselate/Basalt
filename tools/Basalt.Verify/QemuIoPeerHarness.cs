@@ -443,6 +443,26 @@ namespace Basalt.Verify
                 reply[55] = 0;
                 WriteBe16(reply, 56, 0);
                 WriteBe16(reply, 56, ComputeIpv6Checksum(matchedLocal, guestIpv6, 58, reply, 54, payLen));
+                if (matchedLocal == PeerGlobalIpv6 && payLen >= 8 && ReadBe16(frame, 60) == 12)
+                {
+                    const int rogueRaLen = 16 + 32;
+                    byte[] rogueRa = new byte[54 + rogueRaLen];
+                    WriteEthIpv6HeaderFrom(rogueRa, guestMac, PeerIpv6, guestIpv6, 58, rogueRaLen, 64);
+                    rogueRa[54] = 134;
+                    rogueRa[58] = 64;
+                    WriteBe16(rogueRa, 60, 1800);
+                    int rOpt = 54 + 16;
+                    rogueRa[rOpt] = 3;
+                    rogueRa[rOpt + 1] = 4;
+                    rogueRa[rOpt + 2] = 64;
+                    rogueRa[rOpt + 3] = 0xC0;
+                    WriteBe32(rogueRa, rOpt + 4, 86400u);
+                    WriteBe32(rogueRa, rOpt + 8, 14400u);
+                    byte[] roguePrefix = [0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0x12, 0x34];
+                    Buffer.BlockCopy(roguePrefix, 0, rogueRa, rOpt + 16, 8);
+                    WriteBe16(rogueRa, 56, ComputeIpv6Checksum(PeerIpv6, guestIpv6, 58, rogueRa, 54, rogueRaLen));
+                    _hostUdp.Send(rogueRa, rogueRa.Length, remoteEp);
+                }
                 _hostUdp.Send(reply, reply.Length, remoteEp);
             }
         }
@@ -520,7 +540,7 @@ namespace Basalt.Verify
                 ntpResp[13] = (byte)'S';
                 ntpResp[14] = (byte)'L';
                 ntpResp[15] = (byte)'T';
-                const uint deterministicNtpSec = 4006497600u;
+                uint deterministicNtpSec = localIp == DnsIp ? 3820000000u : 4006497600u;
                 WriteBe32(ntpResp, 16, deterministicNtpSec);
                 Buffer.BlockCopy(frame, payOff + 40, ntpResp, 24, 8);
                 WriteBe32(ntpResp, 32, deterministicNtpSec);
@@ -718,6 +738,16 @@ namespace Basalt.Verify
                 return trunc;
             }
 
+            if (qname == "loop.dns.invalid")
+            {
+                ms.WriteByte((byte)(qid >> 8));
+                ms.WriteByte((byte)(qid & 0xFF));
+                ms.Write([0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
+                ms.Write([0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]);
+                ms.Write([0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 0x0A, 0x00, 0x02, 0x02]);
+                return ms.ToArray();
+            }
+
             bool knownHost = qname is "pkg.basalt.os" or "api.basalt.os" or "tcpdns.basalt.os" or "basalt.os" or "v6.basalt.os";
             if (!knownHost)
             {
@@ -785,7 +815,7 @@ namespace Basalt.Verify
         {
             ushort srcPort = ReadBe16(frame, tcpOff);
             ushort dstPort = ReadBe16(frame, tcpOff + 2);
-            bool supported = dstPort is 9101 or 9102 or 9103 or 53 or 443 or 8443 or 8444 or 8445 or 8446 or 8447 or 8448 or 8449 or 8450 or 54321;
+            bool supported = dstPort is 9101 or 9102 or 9103 or 53 or 443 or 8443 or 8444 or 8445 or 8446 or 8447 or 8448 or 8449 or 8450 or 8451 or 8452 or 8453 or 8454 or 54321;
             if (!supported)
             {
                 return;
@@ -850,7 +880,7 @@ namespace Basalt.Verify
                     Buffer.BlockCopy(guestIpv6, 0, sess.GuestIpv6, 0, 16);
                     Buffer.BlockCopy(localIpv6, 0, sess.LocalIpv6, 0, 16);
                 }
-                sess.TlsServer = dstPort is 443 or 8443 or 8444 or 8445 or 8446 or 8447 or 8448 or 8449 or 8450
+                sess.TlsServer = dstPort is 443 or 8443 or 8444 or 8445 or 8446 or 8447 or 8448 or 8449 or 8450 or 8451 or 8452 or 8453 or 8454
                     ? new Tls13TestServer(dstPort, () => sess.PendingHttpsCompletion = true)
                     : null;
                 _tcpSessions[key] = sess;
@@ -935,6 +965,22 @@ namespace Basalt.Verify
                 if (dstPort == 9102)
                 {
                     uint baseSeq = state.ServerSeq;
+                    byte[] rogueArp = new byte[42];
+                    Buffer.BlockCopy(guestMac, 0, rogueArp, 0, 6);
+                    byte[] rogueMac = [0x02, 0xDE, 0xAD, 0xBE, 0xEF, 0x00];
+                    Buffer.BlockCopy(rogueMac, 0, rogueArp, 6, 6);
+                    WriteBe16(rogueArp, 12, 0x0806);
+                    WriteBe16(rogueArp, 14, 1);
+                    WriteBe16(rogueArp, 16, 0x0800);
+                    rogueArp[18] = 6;
+                    rogueArp[19] = 4;
+                    WriteBe16(rogueArp, 20, 2);
+                    Buffer.BlockCopy(rogueMac, 0, rogueArp, 22, 6);
+                    WriteBe32(rogueArp, 28, GatewayIp);
+                    Buffer.BlockCopy(guestMac, 0, rogueArp, 32, 6);
+                    WriteBe32(rogueArp, 38, guestIp);
+                    _hostUdp.Send(rogueArp, rogueArp.Length, remoteEp);
+                    SendSessionTcpSegment(state, baseSeq + 0x10000000u, state.ClientExpectedSeq, 0x04, Array.Empty<byte>());
                     byte[] seg0 = TcpStressPayload[0..1400];
                     byte[] seg1 = TcpStressPayload[1400..2800];
                     byte[] seg2 = TcpStressPayload[2800..4096];

@@ -372,14 +372,56 @@ public shared class X509Ed25519Verifier {
     /// @param hostLen Expected hostname byte length.
     /// @returns True when <paramref name="hostAddr"/> matches <paramref name="patAddr"/>.
     public func MatchDnsPattern(patAddr uint64, patLen uint32, hostAddr uint64, hostLen uint32) bool {
-        if patLen == 0U || hostLen == 0U {
+        if patLen == 0U || hostLen == 0U || patLen > 253U || hostLen > 253U {
             return false
         }
+        var chk uint32 = 0U
+        while chk < patLen {
+            let pb = SipAbi.ReadU8(patAddr + uint64(chk))
+            if pb <= 0x20U || pb >= 0x7FU {
+                return false
+            }
+            chk = chk + 1U
+        }
+        chk = 0U
+        while chk < hostLen {
+            let hb = SipAbi.ReadU8(hostAddr + uint64(chk))
+            if hb <= 0x20U || hb >= 0x7FU {
+                return false
+            }
+            chk = chk + 1U
+        }
         if patLen >= 3U && SipAbi.ReadU8(patAddr) == 0x2AU && SipAbi.ReadU8(patAddr + 1UL) == 0x2EU {
+            var suffixHasDot = false
+            var pIdx uint32 = 2U
+            var prevDot = true
+            while pIdx < patLen {
+                let pc = SipAbi.ReadU8(patAddr + uint64(pIdx))
+                if pc == 0x2AU {
+                    return false
+                }
+                if pc == 0x2EU {
+                    if prevDot || (pIdx + 1U) >= patLen {
+                        return false
+                    }
+                    suffixHasDot = true
+                    prevDot = true
+                } else {
+                    prevDot = false
+                }
+                pIdx = pIdx + 1U
+            }
+            if !suffixHasDot {
+                return false
+            }
             var dotPos uint32 = 0U
             var foundDot = false
             while dotPos < hostLen {
-                if SipAbi.ReadU8(hostAddr + uint64(dotPos)) == 0x2EU {
+                let hc = SipAbi.ReadU8(hostAddr + uint64(dotPos))
+                if hc == 0x2AU {
+                    return false
+                }
+                if hc == 0x2EU {
                     foundDot = true
                     break
                 }
@@ -407,7 +449,8 @@ public shared class X509Ed25519Verifier {
         }
         var i uint32 = 0U
         while i < patLen {
-            if ToLowerAscii(SipAbi.ReadU8(patAddr + uint64(i))) != ToLowerAscii(SipAbi.ReadU8(hostAddr + uint64(i))) {
+            let pb = SipAbi.ReadU8(patAddr + uint64(i))
+            if pb == 0x2AU || ToLowerAscii(pb) != ToLowerAscii(SipAbi.ReadU8(hostAddr + uint64(i))) {
                 return false
             }
             i = i + 1U
@@ -449,6 +492,9 @@ public shared class X509Ed25519Verifier {
                 return false
             }
             valLen = uint32(SipAbi.ReadU8(baseAddr + uint64(cur)))
+            if valLen < 0x80U {
+                return false
+            }
             cur = cur + 1U
         } else if lenByte == 0x82U {
             if (cur + 1U) >= limit {
@@ -456,6 +502,9 @@ public shared class X509Ed25519Verifier {
             }
             valLen = (uint32(SipAbi.ReadU8(baseAddr + uint64(cur))) << 8) |
             uint32(SipAbi.ReadU8(baseAddr + uint64(cur + 1U)))
+            if valLen < 0x100U {
+                return false
+            }
             cur = cur + 2U
         } else {
             return false

@@ -222,7 +222,7 @@ public shared class IpStackState {
         outLeaseSeconds = 0U
         var attempt uint32 = 0U
         while attempt < 2U {
-            let xid = _dhcpXid
+            let xid = uint32(HardwareCsprng.NextU64(0x4448435058494431UL ^ uint64(_dhcpXid)) & 0xFFFFFFFFUL)
             _dhcpXid = _dhcpXid + 1U
             if !SendDhcpMessage(1U, xid, 0U, 0U) {
                 attempt = attempt + 1U
@@ -405,7 +405,7 @@ public shared class IpStackState {
         var tryIdx uint32 = 0U
         while tryIdx < 2U {
             let useUnicast = (tryIdx == 0U) && (force || elapsed < t2) && DhcpServerIpv4 != 0U
-            let xid = _dhcpXid
+            let xid = uint32(HardwareCsprng.NextU64(0x4448435058494431UL ^ uint64(_dhcpXid)) & 0xFFFFFFFFUL)
             _dhcpXid = _dhcpXid + 1U
             if SendDhcpRenewRequest(xid, useUnicast) {
                 var loops uint32 = 0U
@@ -593,7 +593,9 @@ public shared class IpStackState {
     /// @param ethLen Exact byte length of received Ethernet frame.
     /// @returns True when the frame was a valid ICMPv6 Router Advertisement.
     public func ProcessRouterAdvertisement(ethPtr uint64, ethLen uint32) bool {
-        if ethLen < 70U || ReadBe16(ethPtr + 12UL) != 0x86DDU || SipAbi.ReadU8(ethPtr + 20UL) != 58U {
+        if ethLen < 70U || ReadBe16(ethPtr + 12UL) != 0x86DDU || SipAbi.ReadU8(ethPtr + 20UL) != 58U || SipAbi.ReadU8(
+            ethPtr + 21UL
+        ) != 255U {
             return false
         }
         let payLen = uint32(ReadBe16(ethPtr + 18UL))
@@ -606,6 +608,9 @@ public shared class IpStackState {
         }
         let srcHi = ReadBe64(ethPtr + 22UL)
         let srcLo = ReadBe64(ethPtr + 30UL)
+        if !IsLinkLocalIpv6(srcHi) {
+            return false
+        }
         var routerMac = ReadMac48(ethPtr + 6UL)
 
         var optOff uint32 = 16U
@@ -629,7 +634,11 @@ public shared class IpStackState {
                 let prefixLen = SipAbi.ReadU8(optAddr + 2UL)
                 let pFlags = SipAbi.ReadU8(optAddr + 3UL)
                 let prefHi = ReadBe64(optAddr + 16UL)
-                if prefixLen == 64U && (pFlags & 0x40U) != 0U && prefHi != 0UL && !IsLinkLocalIpv6(prefHi) {
+                if prefixLen == 64U &&
+                    (pFlags & 0x40U) != 0U &&
+                    prefHi != 0UL &&
+                    !IsLinkLocalIpv6(prefHi) &&
+                    ((prefHi >> 56) != 0xFFUL) {
                     GlobalIpv6Hi = prefHi
                     GlobalIpv6Lo = LocalIpv6Lo
                     GlobalIpv6Valid = true
@@ -813,22 +822,33 @@ public shared class IpStackState {
         }
         let etherType = ReadBe16(ethPtr + 12UL)
         if etherType == 0x0806U && ethLen >= 42U {
+            if ReadBe16(ethPtr + 14UL) != 1U || ReadBe16(ethPtr + 16UL) != 0x0800U || SipAbi.ReadU8(
+                ethPtr + 18UL
+            ) != 6U ||
+                SipAbi.ReadU8(ethPtr + 19UL) != 4U {
+                return false
+            }
             let arpOp = ReadBe16(ethPtr + 20UL)
             let senderIp = ReadBe32(ethPtr + 28UL)
             let senderMac = ReadMac48(ethPtr + 22UL)
-            if senderIp != 0U && senderMac != 0UL {
-                InsertArpCache(senderIp, senderMac)
-            }
-            if arpOp == 1U && ReadBe32(ethPtr + 38UL) == LocalIpv4 {
+            if arpOp == 1U && ReadBe32(ethPtr + 38UL) == LocalIpv4 && senderMac != 0UL && (senderMac & 1UL) == 0UL {
+                if senderIp != 0U {
+                    InsertArpCache(senderIp, senderMac)
+                }
                 SendArpReply(senderMac, senderIp)
                 return true
             }
             return false
         }
         if etherType == 0x0800U && ethLen >= 42U {
+            let verIhl = SipAbi.ReadU8(ethPtr + 14UL)
+            let fragFlags = ReadBe16(ethPtr + 20UL)
+            if (verIhl >> 4) != 4U || (fragFlags & 0x3FFFU) != 0U {
+                return false
+            }
             let proto = SipAbi.ReadU8(ethPtr + 23UL)
             let dstIp = ReadBe32(ethPtr + 30UL)
-            let ihl = uint32(SipAbi.ReadU8(ethPtr + 14UL) & 0x0FU) * 4U
+            let ihl = uint32(verIhl & 0x0FU) * 4U
             let ipTotal = uint32(ReadBe16(ethPtr + 16UL))
             if proto == 1U && dstIp == LocalIpv4 && ihl >= 20U && ipTotal >= (ihl + 8U) && (14U + ipTotal) <= ethLen {
                 let icmp = ethPtr + 14UL + uint64(ihl)
@@ -1375,12 +1395,16 @@ public shared class IpStackState {
         if ReadBe16(ethPtr + 12UL) != 0x0800U || ethLen < 282U || SipAbi.ReadU8(ethPtr + 23UL) != 17U {
             return false
         }
-        let ihl = uint32(SipAbi.ReadU8(ethPtr + 14UL) & 0x0FU) * 4U
+        let verIhl = SipAbi.ReadU8(ethPtr + 14UL)
+        if (verIhl >> 4) != 4U || (ReadBe16(ethPtr + 20UL) & 0x3FFFU) != 0U {
+            return false
+        }
+        let ihl = uint32(verIhl & 0x0FU) * 4U
         if ihl < 20U || (14U + ihl + 248U) > ethLen {
             return false
         }
         let udp = ethPtr + 14UL + uint64(ihl)
-        if ReadBe16(udp + 2UL) != 68U {
+        if ReadBe16(udp + 0UL) != 67U || ReadBe16(udp + 2UL) != 68U {
             return false
         }
         let udpLen = uint32(ReadBe16(udp + 4UL))
@@ -1389,7 +1413,9 @@ public shared class IpStackState {
         }
         let dhcp = udp + 8UL
         let dhcpLen = udpLen - 8U
-        if SipAbi.ReadU8(dhcp + 0UL) != 2U || ReadBe32(dhcp + 4UL) != expectedXid {
+        if SipAbi.ReadU8(dhcp + 0UL) != 2U ||
+            ReadBe32(dhcp + 4UL) != expectedXid ||
+            ReadMac48(dhcp + 28UL) != NetLinkManager.Mac48 {
             return false
         }
         if ReadBe32(dhcp + 236UL) != 0x63825363U {

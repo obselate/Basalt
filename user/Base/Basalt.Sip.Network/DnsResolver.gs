@@ -96,8 +96,13 @@ public shared class DnsResolver {
             return SipServiceProtocol.RpcErrIo
         }
 
-        let qid = _nextQueryId
+        let randQid = uint16(HardwareCsprng.NextU64(0x444E535149443031UL ^ uint64(_nextQueryId)) & 0xFFFFUL)
         _nextQueryId = uint16(uint32(_nextQueryId) + 1U)
+        let qid = if randQid != 0U {
+            randQid
+        } else {
+            0x4201U
+        }
 
         let queryBuf = NetLinkManager.TxBuildScratchVirt + 0x800UL
         let queryLen = BuildDnsQuery(queryBuf, qid, nameAddr, nameLen, qtype)
@@ -139,21 +144,24 @@ public shared class DnsResolver {
                 if !NetLinkManager.WaitForRxFrameTimed(400UL, out ethPtr, out ethLen, out descIdx) {
                     break
                 }
-                if IpStackState.ReadBe16(ethPtr + 12UL) == 0x0800U && ethLen >= 54U && SipAbi.ReadU8(
-                    ethPtr + 23UL
-                ) == 17U &&
-                    IpStackState.ReadBe32(ethPtr + 26UL) == dnsIp {
-                    let ihl = uint32(SipAbi.ReadU8(ethPtr + 14UL) & 0x0FU) * 4U
+                let verIhl = SipAbi.ReadU8(ethPtr + 14UL)
+                let fragFlags = IpStackState.ReadBe16(ethPtr + 20UL)
+                if IpStackState.ReadBe16(ethPtr + 12UL) == 0x0800U &&
+                    ethLen >= 54U &&
+                    (verIhl >> 4) == 4U &&
+                    (fragFlags & 0x3FFFU) == 0U &&
+                    SipAbi.ReadU8(ethPtr + 23UL) == 17U && IpStackState.ReadBe32(ethPtr + 26UL) == dnsIp {
+                    let ihl = uint32(verIhl & 0x0FU) * 4U
                     if ihl >= 20U && (14U + ihl + 20U) <= ethLen {
                         let rUdp = ethPtr + 14UL + uint64(ihl)
                         let rUdpLen = uint32(IpStackState.ReadBe16(rUdp + 4UL))
-                        if IpStackState.ReadBe16(rUdp + 2UL) == localPort &&
+                        if IpStackState.ReadBe16(rUdp + 0UL) == 53U && IpStackState.ReadBe16(rUdp + 2UL) == localPort &&
                             rUdpLen >= 20U &&
                             (14U + ihl + rUdpLen) <= ethLen {
                             let dnsPtr = rUdp + 8UL
                             let dnsLen = rUdpLen - 8U
-                            if IpStackState.ReadBe16(dnsPtr + 0UL) == qid {
-                                let flags = IpStackState.ReadBe16(dnsPtr + 2UL)
+                            let flags = IpStackState.ReadBe16(dnsPtr + 2UL)
+                            if IpStackState.ReadBe16(dnsPtr + 0UL) == qid && (flags & 0x8000U) != 0U {
                                 let isTruncated = (flags & 0x0200U) != 0U
                                 if isTruncated {
                                     NetLinkManager.RecycleRxBuffer(descIdx)
@@ -326,6 +334,9 @@ public shared class DnsResolver {
 
         let qdCount = uint32(IpStackState.ReadBe16(pkt + 4UL))
         let anCount = uint32(IpStackState.ReadBe16(pkt + 6UL))
+        if qdCount > 4U || anCount > 32U {
+            return SipServiceProtocol.RpcErrIo
+        }
         var off uint32 = 12U
 
         var q uint32 = 0U
