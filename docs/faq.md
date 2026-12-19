@@ -20,11 +20,11 @@ Yes, if it gets bloated. A tiny broker is far easier to audit than millions of l
 
 ## Does all of Ring 0 and Ring 3 have to be bulletproof?
 
-No. Only Ring 0 (~26k lines) and root Supervisor (~2.5k lines) hold machine-wide authority, versus 20 to 50 million lines in monolithic kernels. The rest of Ring 3 (USB, NVMe, network, GPU drivers, filesystems, and apps) sits behind hardware IOMMU locks and scoped handles, containing any crash or exploit to that one component.
+No. Only Ring 0 (~38k executable lines) and root Supervisor (~12.6k lines) hold machine-wide authority, versus 20 to 50 million lines in monolithic kernels. The rest of Ring 3 (USB, NVMe, network, GPU drivers, filesystems, and apps) sits behind hardware IOMMU locks and scoped handles, containing any crash or exploit to that one component.
 
 ## Can `C#` and `.NET` NativeAOT power a full OS?
 
-Yes. Unlike interpreted or JIT-based managed OS attempts with global GC pauses, Basalt compiles Ring-0 `C#` and Ring-3 `G#` ahead of time into native `x86_64` and `ARM64` machine code. Ring 0 has zero garbage collection, and each Ring-3 service uses a private local heap reclaimed instantly on exit or restart.
+Yes. Unlike interpreted or JIT-based managed OS attempts with global GC pauses, Basalt compiles Ring-0 `C#` and Ring-3 `G#` base services ahead of time into native `x86_64` and `ARM64` machine code. Ring 0 and all 7 Base OS services have zero garbage collection, while third-party Ring-3 apps can choose either the `zero-gc` profile (`C#`/`G#`) or the `full-bcl` `.NET 11` NativeAOT profile (`C#`/`F#` with per-process isolated GC over `Basalt.Sdk.Abi`).
 
 ## Why are `clang`, `lld-link`, and `ld.lld` needed if Basalt avoids C dependencies?
 
@@ -46,9 +46,9 @@ Unix shells mix decades of inconsistent flags and fragile text scraping. Basalt 
 
 Authors compile standard `.csproj` or `.gsproj` projects with `dotnet publish` NativeAOT, where whole-program dead-code trimming strips unused library code down to roughly 35 to 160 KB per core service. Each package installs into one clean `/pkgs/<publisher>.<name>/` folder with zero runtime dependency solver, zero `/nix/store` hash paths, and zero garbage collection. Heavy subsystems (`GPU.VK`, `UI.COMP`, `NET.EXE`, `FS.EXE`) are shared over Ring-3 IPC rather than bundled per app, and identical read-only assets can deduplicate by `SHA-256` hash in `BasaltFS v2`.
 
-## Why pair `Ed25519` with post-quantum `ML-DSA-65` for package signing?
+## Why pair `Ed448` with post-quantum `ML-DSA-87` for package signing?
 
-Classically, `Ed25519` remains strong, but any elliptic-curve signature alone is vulnerable to future quantum computers running Shor's algorithm. Pairing `Ed25519` with NIST FIPS 204 `ML-DSA-65` adds only ~3.4 KB per bundle and forces an attacker to break both classical curves and post-quantum lattices. Publisher keys pin `<publisher>.*` namespaces on first install, while local developer builds auto-sign with a local machine key for zero ceremony.
+Classically, `Ed448` provides ~224-bit elliptic-curve security, but any curve signature alone is vulnerable to future quantum computers running Shor's algorithm. Pairing cofactored RFC 8032 `Ed448` with NIST FIPS 204 `ML-DSA-87` (Category 5) over a unified constant-time `SHAKE256` engine (`BSLTSIG2`, `14,848`-byte trailer holding signer plus delegation or rotation keys and signatures) forces an attacker to break both classical curves and post-quantum lattices. Publisher keys pin `<publisher>.*` namespaces on first install, while local developer builds auto-sign with a local machine key for zero ceremony.
 
 ## Can Basalt run JIT `.NET` applications or only NativeAOT?
 
