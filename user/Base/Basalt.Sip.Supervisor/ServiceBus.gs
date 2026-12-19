@@ -2308,7 +2308,7 @@ public shared class ServiceBus {
                 let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, dirRingVaddr, st, reqId, 0UL, 0UL, 0UL, 0UL)
             } else if opCode == BpkgProtocol.DirOpPkgList {
                 var count uint64 = 0UL
-                let st = PackageServiceHost.HandlePkgList(dirEp, out count)
+                let st = PackageServiceHost.HandlePkgList(dirEp, arg0, out count)
                 let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, dirRingVaddr, st, reqId, count, 0UL, 0UL, 0UL)
             } else if opCode == BpkgProtocol.DirOpPkgInfo {
                 var r0 uint64 = 0UL

@@ -261,6 +261,33 @@ namespace Basalt.ImageBuilder
                             Path.Combine(artifactsDir, "pkgs", "bundles"),
                             options.IwlwifiUcodePath ?? string.Empty,
                             options.IwlwifiPnvmPath ?? string.Empty);
+                        BpkgBundleBuilder.BuildOtaReleaseBundle(
+                            isArm64: false,
+                            bootEfi,
+                            supervisorExe,
+                            nvmeExe,
+                            ahciExe,
+                            fsExe,
+                            xhciExe,
+                            netExe,
+                            consoleExe,
+                            Path.Combine(artifactsDir, "pkgs", "bundles", "basalt-base-ota-x64.bpkg"));
+                        string arm64BootEfi = Path.Combine(artifactsDir, "efi-arm64", "EFI", "BOOT", "BOOTAA64.EFI");
+                        string arm64BaseDir = Path.Combine(artifactsDir, "efi-arm64", "EFI", "BASALT");
+                        if (File.Exists(arm64BootEfi))
+                        {
+                            BpkgBundleBuilder.BuildOtaReleaseBundle(
+                                isArm64: true,
+                                arm64BootEfi,
+                                Path.Combine(arm64BaseDir, "SUPERVISOR.EXE"),
+                                Path.Combine(arm64BaseDir, "NVME.EXE"),
+                                Path.Combine(arm64BaseDir, "AHCI.EXE"),
+                                Path.Combine(arm64BaseDir, "FS.EXE"),
+                                Path.Combine(arm64BaseDir, "XHCI.EXE"),
+                                Path.Combine(arm64BaseDir, "NET.EXE"),
+                                Path.Combine(arm64BaseDir, "CONSOLE.EXE"),
+                                Path.Combine(artifactsDir, "pkgs", "bundles", "basalt-base-ota-arm64.bpkg"));
+                        }
                     }
                 }
             }

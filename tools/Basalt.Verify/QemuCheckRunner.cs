@@ -1402,56 +1402,74 @@ namespace Basalt.Verify
                 nvmeTargetImg: targetNvme,
                 bootFromNvme: false);
 
-            Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) OVMF SMM Secure Boot USB live installer -> dual-boot NVMe...");
-            using (Process proc = Process.Start(installPsi) ?? throw new InvalidOperationException("Failed to start QEMU for USB installer"))
+            using (var otaHarness = new QemuIoPeerHarness(repoRoot, enableHidQmp: false))
             {
-                proc.StandardInput.Close();
-                proc.BeginOutputReadLine();
-                proc.BeginErrorReadLine();
-                try
+                installPsi.ArgumentList.Add("-netdev");
+                installPsi.ArgumentList.Add($"socket,id=net0,udp=127.0.0.1:{otaHarness.HostPort},localaddr=127.0.0.1:{otaHarness.QemuPort}");
+                installPsi.ArgumentList.Add("-device");
+                installPsi.ArgumentList.Add("e1000e,netdev=net0,rombar=0");
+
+                Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) OVMF SMM Secure Boot USB live installer + HTTPS OTA -> dual-boot NVMe...");
+                using (Process proc = Process.Start(installPsi) ?? throw new InvalidOperationException("Failed to start QEMU for USB installer"))
                 {
-                    WaitForSerialMarker(proc, serialInstall, "[PASS] BOOT_READY", 25000);
-                    SendQmpCommandLines(
-                        qmpSock,
-                        [
-                            "install status",
-                            "install inspect",
-                            "install run target:nvme",
-                            "install update target:nvme",
-                            "system halt"
-                        ],
-                        interCommandDelayMs: 4000);
-                    if (!proc.WaitForExit(25000))
+                    proc.StandardInput.Close();
+                    proc.BeginOutputReadLine();
+                    proc.BeginErrorReadLine();
+                    try
                     {
-                        proc.Kill(entireProcessTree: true);
-                        throw new InvalidOperationException("USB installer did not halt after `install run` + `install update` + `system halt`");
+                        WaitForSerialMarker(proc, serialInstall, "[PASS] BOOT_READY", 25000);
+                        SendQmpCommandLines(
+                            qmpSock,
+                            [
+                                "install status",
+                                "install inspect",
+                                "install run target:nvme",
+                                "net dhcp",
+                                "install update https://pkg.basalt.os/v1/ota-tampered.bpkg target:nvme"
+                            ],
+                            interCommandDelayMs: 3500);
+                        otaHarness.WaitForHttpsResponses(1, 30000);
+                        Thread.Sleep(1500);
+                        SendQmpCommandLines(
+                            qmpSock,
+                            [
+                                "install update https://pkg.basalt.os/v1/ota-x64.bpkg target:nvme"
+                            ]);
+                        otaHarness.WaitForHttpsResponses(2, 45000);
+                        Thread.Sleep(5000);
+                        SendQmpCommandLines(qmpSock, ["system halt"]);
+                        if (!proc.WaitForExit(25000))
+                        {
+                            proc.Kill(entireProcessTree: true);
+                            throw new InvalidOperationException("USB installer did not halt after `install run` + HTTPS OTA `install update` + `system halt`");
+                        }
+                        proc.WaitForExit();
+                        if (proc.ExitCode != 33)
+                        {
+                            string log = File.Exists(serialInstall) ? File.ReadAllText(serialInstall) : string.Empty;
+                            Console.Error.WriteLine(log);
+                            throw new InvalidOperationException($"USB installer expected exit 33, got {proc.ExitCode}");
+                        }
+                        string installLog = File.ReadAllText(serialInstall);
+                        List<TelemetryEvent> instEvents = TelemetryParser.Parse(installLog);
+                        AssertCommonEarlyBootEvents(instEvents, "usb-installer-secboot");
+                        TelemetryEvent sbEv = TelemetryParser.RequirePass(instEvents, "early_boot", "uefi_secboot");
+                        if (sbEv.GetUInt64("secure_boot") != 1 || sbEv.GetUInt64("setup_mode") != 0)
+                        {
+                            throw new InvalidOperationException($"USB installer expected secure_boot=1 setup_mode=0, got sb={sbEv.GetUInt64("secure_boot")} sm={sbEv.GetUInt64("setup_mode")}");
+                        }
+                        AssertAuditEvent(TelemetryParser.RequirePass(instEvents, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
                     }
-                    proc.WaitForExit();
-                    if (proc.ExitCode != 33)
+                    finally
                     {
-                        string log = File.Exists(serialInstall) ? File.ReadAllText(serialInstall) : string.Empty;
-                        Console.Error.WriteLine(log);
-                        throw new InvalidOperationException($"USB installer expected exit 33, got {proc.ExitCode}");
-                    }
-                    string installLog = File.ReadAllText(serialInstall);
-                    List<TelemetryEvent> instEvents = TelemetryParser.Parse(installLog);
-                    AssertCommonEarlyBootEvents(instEvents, "usb-installer-secboot");
-                    TelemetryEvent sbEv = TelemetryParser.RequirePass(instEvents, "early_boot", "uefi_secboot");
-                    if (sbEv.GetUInt64("secure_boot") != 1 || sbEv.GetUInt64("setup_mode") != 0)
-                    {
-                        throw new InvalidOperationException($"USB installer expected secure_boot=1 setup_mode=0, got sb={sbEv.GetUInt64("secure_boot")} sm={sbEv.GetUInt64("setup_mode")}");
-                    }
-                    AssertAuditEvent(TelemetryParser.RequirePass(instEvents, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
-                }
-                finally
-                {
-                    if (!proc.HasExited)
-                    {
-                        proc.Kill(entireProcessTree: true);
-                    }
-                    if (File.Exists(qmpSock))
-                    {
-                        File.Delete(qmpSock);
+                        if (!proc.HasExited)
+                        {
+                            proc.Kill(entireProcessTree: true);
+                        }
+                        if (File.Exists(qmpSock))
+                        {
+                            File.Delete(qmpSock);
+                        }
                     }
                 }
             }
@@ -2082,25 +2100,41 @@ namespace Basalt.Verify
                     WaitForSerialMarker(proc1, serialLog1, "[PASS] BOOT_READY", 20000);
                     SendQmpCommandLines(qmpSock1, [
                         "net dhcp",
-                        "pkg install https://pkg.basalt.os/pkgs/acme.kvstore-1.0.0.bpkg"
+                        "pkg sync"
                     ]);
                     ioHarness.WaitForHttpsResponses(1, 25000);
                     Thread.Sleep(1500);
                     SendQmpCommandLines(qmpSock1, [
-                        "pkg install https://pkg.basalt.os/pkgs/acme.drvbridge-1.0.0.bpkg"
+                        "pkg sync https://pkg.basalt.os/v1/catalog-rollback.bpkg"
                     ]);
                     ioHarness.WaitForHttpsResponses(2, 25000);
-                    Thread.Sleep(1500);
+                    Thread.Sleep(1000);
                     SendQmpCommandLines(qmpSock1, [
-                        "pkg install https://pkg.basalt.os/pkgs/basalt.surface-sam-1.0.0.bpkg"
+                        "pkg search kv",
+                        "pkg install acme.kvstore"
                     ]);
                     ioHarness.WaitForHttpsResponses(3, 25000);
                     Thread.Sleep(1500);
                     SendQmpCommandLines(qmpSock1, [
-                        "pkg install https://pkg.basalt.os/pkgs/basalt.iwlwifi-1.0.0.bpkg"
+                        "pkg install acme.drvbridge"
                     ]);
                     ioHarness.WaitForHttpsResponses(4, 25000);
-                    Thread.Sleep(2500);
+                    Thread.Sleep(1500);
+                    SendQmpCommandLines(qmpSock1, [
+                        "pkg install basalt.surface-sam"
+                    ]);
+                    ioHarness.WaitForHttpsResponses(5, 25000);
+                    Thread.Sleep(1500);
+                    SendQmpCommandLines(qmpSock1, [
+                        "pkg install basalt.iwlwifi"
+                    ]);
+                    ioHarness.WaitForHttpsResponses(6, 25000);
+                    Thread.Sleep(1500);
+                    SendQmpCommandLines(qmpSock1, [
+                        "pkg install acme.largeasset"
+                    ]);
+                    ioHarness.WaitForHttpsResponses(7, 45000);
+                    Thread.Sleep(3500);
                     SendQmpCommandLines(qmpSock1, [
                         "pkg list",
                         "service list",
@@ -2139,15 +2173,18 @@ namespace Basalt.Verify
                 }
                 AssertAuditEvent(TelemetryParser.RequirePass(ev1, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
 
-                byte[] disk1 = ReadDiskPrefixBytes(nvmeImg, 16 * 1024 * 1024);
+                byte[] disk1 = ReadDiskPrefixBytes(nvmeImg, 24 * 1024 * 1024);
                 ReadOnlySpan<byte> d1Span = disk1.AsSpan();
                 if (d1Span.IndexOf("PKGGRNT1"u8) < 0 ||
                     d1Span.IndexOf("acme.kvstore"u8) < 0 ||
                     d1Span.IndexOf("acme.drvbridge"u8) < 0 ||
                     d1Span.IndexOf("basalt.surface-sam"u8) < 0 ||
-                    d1Span.IndexOf("basalt.iwlwifi"u8) < 0)
+                    d1Span.IndexOf("basalt.iwlwifi"u8) < 0 ||
+                    d1Span.IndexOf("acme.largeasset"u8) < 0 ||
+                    d1Span.IndexOf("blob4m5.bin"u8) < 0 ||
+                    d1Span.IndexOf("catalog.stamp"u8) < 0)
                 {
-                    throw new InvalidOperationException("Base .bpkg Boot 1 NVMe disk missing persisted PKGGRNT1 grant, acme.kvstore, acme.drvbridge, basalt.surface-sam, or basalt.iwlwifi package");
+                    throw new InvalidOperationException("Base .bpkg Boot 1 NVMe disk missing persisted PKGGRNT1 grant, synced catalog, >4 MB acme.largeasset, or driver packages");
                 }
             }
 
@@ -2207,6 +2244,7 @@ namespace Basalt.Verify
                         "service restart SVC.WIFI",
                         "net status",
                         "pkg remove basalt.iwlwifi",
+                        "pkg remove acme.largeasset purge:data",
                         "pkg remove acme.kvstore purge:data",
                         "volume sync",
                         "system halt"

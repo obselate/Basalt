@@ -8,14 +8,23 @@ public shared class PackageServiceHost {
     /// Virtual base address for Supervisor's dedicated 4 KB FS.ROOT client session ring.
     private const SupFsClientRingBase uint64 = 0x00000080200F0000UL
 
-    /// Virtual base address for dynamic service 4 KB control session rings (8 slots, 0x8020120000..0x8020127FFF).
-    private const DynCtrlRingBase uint64 = 0x0000008020120000UL
+    /// Virtual base address for dynamic service 4 KB control session rings (up to 64 slots, 256 KB).
+    private const DynCtrlRingBase uint64 = 0x0000008024000000UL
 
-    /// Virtual base address for dynamic service 4 KB filtered SUP.DIR rings (8 slots, 0x8020130000..0x8020137FFF).
-    private const DynDirRingBase uint64 = 0x0000008020130000UL
+    /// Virtual base address for dynamic service 4 KB filtered SUP.DIR rings (up to 64 slots, 256 KB).
+    private const DynDirRingBase uint64 = 0x0000008024100000UL
 
-    /// Virtual base address for the 4 KB tracked PE section-VMO handle table across 8 dynamic services (512 B/slot).
-    private const DynTrackedHandlesBase uint64 = 0x0000008020140000UL
+    /// Virtual base address for the 32 KB tracked PE section-VMO handle table across up to 64 dynamic services (512 B/slot).
+    private const DynTrackedHandlesBase uint64 = 0x0000008024200000UL
+
+    /// Byte size of the tracked PE section-VMO handle table VMO (32 KB for 64 dynamic services).
+    private const DynTrackedVmoBytes uint64 = 32768UL
+
+    /// Virtual base address for 256 KB streamed BasaltFS v2 extraction chunk VMO mappings.
+    private const PkgStreamChunkBase uint64 = 0x0000008024300000UL
+
+    /// Chunk byte size for streaming large extracted `.bpkg` files (> 256 KB) directly into BasaltFS v2 write streams.
+    private const StreamExtractChunkBytes uint64 = 262144UL
 
     /// Virtual base address for temporary small file and directory-list scratch mappings (up to 64 KB).
     private const PkgScratchSmallBase uint64 = 0x0000008020150000UL
@@ -44,17 +53,17 @@ public shared class PackageServiceHost {
     /// Default hierarchical live thread quota enforced on foreground `KindApp` tasks.
     private const AppMaxThreads uint64 = 16UL
 
-    /// Virtual base address for mapping private Supervisor-owned `.bpkg` archive snapshots and dynamic PE32+ executables up to 4 MB.
-    public const PkgArchiveMapBase uint64 = 0x0000008014000000UL
+    /// Virtual base address for mapping private Supervisor-owned `.bpkg` archive snapshots and dynamic PE32+ executables up to 32 MB.
+    public const PkgArchiveMapBase uint64 = 0x0000008030000000UL
 
-    /// Virtual base address for temporary one-shot read-only mapping of untrusted caller VMOs during private snapshot copying (up to 4 MB).
-    private const PkgArchiveSrcMapBase uint64 = 0x0000008014800000UL
+    /// Virtual base address for temporary one-shot read-only mapping of untrusted caller VMOs during private snapshot copying (up to 32 MB).
+    private const PkgArchiveSrcMapBase uint64 = 0x0000008034000000UL
 
-    /// Maximum installed packages cached in Supervisor memory.
-    private const MaxPackages int32 = 16
+    /// Maximum scaled installed package table capacity grown dynamically on SipHeap.
+    public const MaxScaledPackages int32 = 256
 
-    /// Maximum concurrently running dynamic Ring-3 services.
-    private const MaxDynServices int32 = 8
+    /// Maximum scaled concurrent dynamic Ring-3 service table capacity grown dynamically on SipHeap.
+    public const MaxScaledDynServices int32 = 64
 
     /// Maximum PCIe DeviceCap leases concurrently held by one dynamic packaged service.
     private const MaxLeasedDevsPerSvc int32 = 2
@@ -127,6 +136,12 @@ public shared class PackageServiceHost {
 
     /// True when <see cref="_localDevPub"/> and <see cref="_localDevSeed"/> are loaded from `/system/keys/`.
     private var _localDevReady bool = false
+
+    /// Current SipHeap-backed installed package table capacity (starts at 16, grows dynamically up to 256).
+    private var _pkgCap int32 = 16
+
+    /// Current SipHeap-backed dynamic service table capacity (starts at 8, grows dynamically up to 64).
+    private var _svcCap int32 = 8
 
     /// Per-package active flag (0 or 1).
     private var _pkgActive[]uint32 = [16]uint32{}
@@ -239,7 +254,7 @@ public shared class PackageServiceHost {
     /// Per-dynamic-service count of tracked PE32+ section VMO handles.
     private var _svcTrackedCount[]uint64 = [8]uint64{}
 
-    /// Root PCIe DeviceCap handles currently leased to dynamic services (`MaxDynServices * MaxLeasedDevsPerSvc`).
+    /// Root PCIe DeviceCap handles currently leased to dynamic services (`_svcCap * MaxLeasedDevsPerSvc`).
     private var _svcLeasedRootCaps[]uint64 = [16]uint64{}
 
     /// True once static buffers and cryptographic tables have been prewarmed.
@@ -289,20 +304,20 @@ public shared class PackageServiceHost {
     /// Shuts down all running dynamic packaged services, releases tracked VMOs, and closes Supervisor's FS.ROOT client session before FS.EXE stops.
     public func ShutdownAll() void {
         var s int32 = 0
-        while s < MaxDynServices {
+        while s < _svcCap {
             if _svcActive[s] != 0U {
                 StopDynamicServiceSlot(s, true)
             }
             s = s + 1
         }
         var p int32 = 0
-        while p < MaxPackages {
+        while p < _pkgCap {
             _pkgActive[p] = 0U
             p = p + 1
         }
         CloseFsClientSession()
         if _dynTrackedVmo != 0UL {
-            let _ = SipAbi.VmoUnmap(0UL, _dynTrackedVmo, DynTrackedHandlesBase, 0UL, 4096UL)
+            let _ = SipAbi.VmoUnmap(0UL, _dynTrackedVmo, DynTrackedHandlesBase, 0UL, DynTrackedVmoBytes)
             let _ = SipAbi.CapRevoke(_dynTrackedVmo, 1UL)
             _dynTrackedVmo = 0UL
         }
@@ -448,26 +463,33 @@ public shared class PackageServiceHost {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Handles `DirOpPkgList`, writing 128-byte installed package summaries into a caller-transferred 4 KB output VMO grant.
+    /// Handles `DirOpPkgList`, writing 128-byte installed package summaries into a caller-transferred output VMO grant (4 KB..32 KB).
     /// @param callerDirEp Calling client's SUP.DIR endpoint handle.
+    /// @param reqOutBytes Optional output VMO byte capacity (0 defaults to 4096, up to 32768 for 256 packages).
     /// @param outCount Receives the number of installed package records written.
     /// @returns RpcOk on success, or an explicit negative RPC error code.
-    public func HandlePkgList(callerDirEp uint64, out outCount uint64) int32 {
+    public func HandlePkgList(callerDirEp uint64, reqOutBytes uint64, out outCount uint64) int32 {
         outCount = 0UL
         var outVmo uint64 = 0UL
         if !SipServiceProtocol.RecvHandleBlocking(callerDirEp, out outVmo) {
             return SipServiceProtocol.RpcErrInvalid
         }
+        let mapBytes = if reqOutBytes >= 4096UL && reqOutBytes <= 32768UL {
+            (reqOutBytes + 4095UL) & 0xFFFFFFFFFFFFF000UL
+        } else {
+            4096UL
+        }
+        let maxRecs = mapBytes / BpkgProtocol.PkgListRecordBytes
         var mapped uint64 = 0UL
-        if SipAbi.VmoMap(0UL, outVmo, PkgScratchSmallBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L {
+        if SipAbi.VmoMap(0UL, outVmo, PkgScratchSmallBase, 0UL, mapBytes, SipAbi.ProtReadWrite, out mapped) != 0L {
             let _ = SipAbi.CapRevoke(outVmo, 1UL)
             return SipServiceProtocol.RpcErrDenied
         }
-        SipAbi.MemZero(PkgScratchSmallBase, 4096UL)
+        SipAbi.MemZero(PkgScratchSmallBase, mapBytes)
 
         var count uint64 = 0UL
         var p int32 = 0
-        while p < MaxPackages && count < 32UL {
+        while p < _pkgCap && count < maxRecs {
             if _pkgActive[p] != 0U {
                 let rec = PkgScratchSmallBase + (count * BpkgProtocol.PkgListRecordBytes)
                 SipAbi.WriteU32(rec + 0x00UL, _pkgTiers[p])
@@ -492,7 +514,7 @@ public shared class PackageServiceHost {
             p = p + 1
         }
         SipAbi.MemoryFence()
-        let _ = SipAbi.VmoUnmap(0UL, outVmo, PkgScratchSmallBase, 0UL, 4096UL)
+        let _ = SipAbi.VmoUnmap(0UL, outVmo, PkgScratchSmallBase, 0UL, mapBytes)
         let _ = SipAbi.CapRevoke(outVmo, 1UL)
         outCount = count
         return SipServiceProtocol.RpcOk
@@ -683,7 +705,7 @@ public shared class PackageServiceHost {
             return SipServiceProtocol.RpcErrNotFound
         }
         var p int32 = 0
-        while p < MaxPackages {
+        while p < _pkgCap {
             if _pkgActive[p] != 0U {
                 let mCount = _pkgMediaCounts[p]
                 var m int32 = 0
@@ -1328,7 +1350,7 @@ public shared class PackageServiceHost {
     public func AppendServiceDescriptors(scratchBase uint64, startCount uint64) uint64 {
         var count = startCount
         var p int32 = 0
-        while p < MaxPackages && count < 32UL {
+        while p < _pkgCap && count < 128UL {
             if _pkgActive[p] != 0U && _pkgKinds[p] == BpkgProtocol.KindService && _pkgSvcTags[p] != 0UL {
                 let off = count * 0x20UL
                 let slot = FindDynamicServiceByPkgIdx(p)
@@ -1397,7 +1419,7 @@ public shared class PackageServiceHost {
     /// @returns True when <paramref name="faultingTag"/> matched an active dynamic service.
     public func TryHandleServiceFault(faultingTag uint64) bool {
         var s int32 = 0
-        while s < MaxDynServices {
+        while s < _svcCap {
             if _svcActive[s] != 0U && _svcLaunchTag[s] == faultingTag {
                 let pkgSlot = _svcPkgIdx[s]
                 let prevRestarts = _svcRestarts[s]
@@ -1426,7 +1448,7 @@ public shared class PackageServiceHost {
     public func DrainDynamicServiceDirectoryEndpoints() bool {
         var processed = false
         var s int32 = 0
-        while s < MaxDynServices {
+        while s < _svcCap {
             if _svcActive[s] != 0U && _svcDirSupEp[s] != 0UL {
                 if DrainFilteredDirectorySlot(s) {
                     processed = true
@@ -1444,8 +1466,8 @@ public shared class PackageServiceHost {
     public func AppendWaitHandles(waitSetBase uint64, startCount uint64) uint64 {
         var count = startCount
         var s int32 = 0
-        while s < MaxDynServices {
-            if _svcActive[s] != 0U && _svcDirSupEp[s] != 0UL && count < 60UL {
+        while s < _svcCap {
+            if _svcActive[s] != 0U && _svcDirSupEp[s] != 0UL && count < 120UL {
                 SipAbi.WriteU64(waitSetBase + (count * 8UL), _svcDirSupEp[s])
                 count = count + 1UL
             }
@@ -1457,7 +1479,7 @@ public shared class PackageServiceHost {
     /// Reaps any dynamic service SUP.DIR endpoint whose peer closed so WaitSetWait never spins on a closed peer (-10).
     public func ReapClosedEndpoints() void {
         var s int32 = 0
-        while s < MaxDynServices {
+        while s < _svcCap {
             if _svcActive[s] != 0U && _svcDirSupEp[s] != 0UL {
                 if SipAbi.FastChannelPoll(_svcDirSupEp[s]) == -10L {
                     let _ = SipAbi.CapRevoke(_svcDirSupEp[s], 0UL)
@@ -1632,7 +1654,7 @@ public shared class PackageServiceHost {
             }
             return SipServiceProtocol.RpcErrInvalid
         }
-        if _fsClientEp == 0UL || pkgSlot < 0 || pkgSlot >= MaxPackages || _pkgActive[pkgSlot] == 0U {
+        if _fsClientEp == 0UL || pkgSlot < 0 || pkgSlot >= _pkgCap || _pkgActive[pkgSlot] == 0U {
             let _ = SipAbi.CapRevoke(srvEp, 0UL)
             let _ = SipAbi.CapRevoke(srvRing, 1UL)
             return SipServiceProtocol.RpcErrNotFound
@@ -1859,7 +1881,7 @@ public shared class PackageServiceHost {
     /// @returns True when already leased.
     private func IsRootDevCapLeasedToDynamic(rootCap uint64) bool {
         var i int32 = 0
-        while i < (MaxDynServices * MaxLeasedDevsPerSvc) {
+        while i < (_svcCap * MaxLeasedDevsPerSvc) {
             if _svcLeasedRootCaps[i] == rootCap {
                 return true
             }
@@ -1994,7 +2016,7 @@ public shared class PackageServiceHost {
     /// @param initialRestarts Cumulative restart count recorded for this service instance.
     /// @returns True when the dynamic service initialized and signaled ready on its control ring.
     private func StartDynamicServiceForPkg(pkgSlot int32, initialRestarts uint32) bool {
-        if pkgSlot < 0 || pkgSlot >= MaxPackages || _pkgActive[pkgSlot] == 0U {
+        if pkgSlot < 0 || pkgSlot >= _pkgCap || _pkgActive[pkgSlot] == 0U {
             return false
         }
         let slot = FindFreeDynamicServiceSlot()
@@ -2216,7 +2238,7 @@ public shared class PackageServiceHost {
     /// @param slot Active dynamic service slot index (0..7).
     /// @param graceful True to send `CtrlOpShutdown` and await thread exit before revoking handles.
     private func StopDynamicServiceSlot(slot int32, graceful bool) void {
-        if slot < 0 || slot >= MaxDynServices {
+        if slot < 0 || slot >= _svcCap {
             return
         }
         let ctrlRingVaddr = DynCtrlRingVaddr(slot)
@@ -2416,7 +2438,7 @@ public shared class PackageServiceHost {
     /// Scans `/system/services/*.grant` on cold boot, verifies `/pkgs/<id>/signature.sig` against `/system/keys/`, and auto-starts verified services.
     private func DiscoverInstalledPackagesOnFs() void {
         var p int32 = 0
-        while p < MaxPackages {
+        while p < _pkgCap {
             _pkgActive[p] = 0U
             p = p + 1
         }
@@ -2425,7 +2447,7 @@ public shared class PackageServiceHost {
             return
         }
 
-        let listBytes uint64 = 16384UL
+        let listBytes uint64 = 32768UL
         var outVmo uint64 = 0UL
         var outGrant uint64 = 0UL
         let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
@@ -2465,13 +2487,13 @@ public shared class PackageServiceHost {
             return
         }
 
-        let grantInodes = [16]uint32{}
+        let grantInodes = [256]uint32{}
         var grantCount int32 = 0
         var mapped uint64 = 0UL
         if SipAbi.VmoMap(0UL, outVmo, PkgScratchSmallBase, 0UL, listBytes, SipAbi.ProtRead, out mapped) == 0L {
             var off uint64 = 0UL
             var i uint64 = 0UL
-            while i < r0 && off < listBytes && grantCount < MaxPackages {
+            while i < r0 && off < listBytes && grantCount < MaxScaledPackages {
                 let rec = PkgScratchSmallBase + off
                 let recLen = uint64(SipAbi.ReadU16(rec + 0x18UL))
                 if recLen < 32UL || (off + recLen) > listBytes {
@@ -2974,19 +2996,19 @@ public shared class PackageServiceHost {
         }
     }
 
-    /// Ensures the 4 KB VMO backing <see cref="DynTrackedHandlesBase"/> is allocated and mapped.
+    /// Ensures the 32 KB VMO backing <see cref="DynTrackedHandlesBase"/> is allocated and mapped.
     /// @returns True when <see cref="_dynTrackedVmo"/> is ready.
     private func EnsureTrackedVmo() bool {
         if _dynTrackedVmo != 0UL {
             return true
         }
         var mapped uint64 = 0UL
-        if SipAbi.VmoCreate(4096UL, out _dynTrackedVmo) != 0L || SipAbi.VmoMap(
+        if SipAbi.VmoCreate(DynTrackedVmoBytes, out _dynTrackedVmo) != 0L || SipAbi.VmoMap(
             0UL,
             _dynTrackedVmo,
             DynTrackedHandlesBase,
             0UL,
-            4096UL,
+            DynTrackedVmoBytes,
             SipAbi.ProtReadWrite,
             out mapped
         ) !=
@@ -2997,7 +3019,7 @@ public shared class PackageServiceHost {
             }
             return false
         }
-        SipAbi.MemZero(DynTrackedHandlesBase, 4096UL)
+        SipAbi.MemZero(DynTrackedHandlesBase, DynTrackedVmoBytes)
         return true
     }
 
@@ -3577,7 +3599,7 @@ public shared class PackageServiceHost {
         return st == SipServiceProtocol.RpcOk
     }
 
-    /// Writes a file directly from mapped virtual memory (up to 4 MB) into <paramref name="parentInode"/> on BasaltFS v2.
+    /// Writes a file directly from mapped virtual memory (streaming via BasaltFS v2 write streams for files > 256 KB, supporting up to 32 MB) into <paramref name="parentInode"/>.
     /// @param parentInode Parent directory inode.
     /// @param nameBuf Filename byte buffer.
     /// @param nameOff Starting offset of filename.
@@ -3593,6 +3615,9 @@ public shared class PackageServiceHost {
         srcAddr uint64,
         dataLen uint64
     ) bool {
+        if dataLen > StreamExtractChunkBytes {
+            return FsWriteStreamedFromMappedMem(parentInode, nameBuf, nameOff, nameLen, srcAddr, dataLen)
+        }
         let vmoBytes = if dataLen == 0UL {
             4096UL
         } else {
@@ -3655,6 +3680,140 @@ public shared class PackageServiceHost {
         )
         let _ = SipAbi.CapRevoke(vmo, 1UL)
         return st == SipServiceProtocol.RpcOk
+    }
+
+    /// Streams a large file (> 256 KB, up to 32 MB) from mapped archive memory into BasaltFS v2 using bounded 256 KB `FsOpWriteStreamChunk` batches.
+    /// @param parentInode Parent directory inode.
+    /// @param nameBuf Filename byte buffer.
+    /// @param nameOff Starting offset of filename.
+    /// @param nameLen Filename byte length.
+    /// @param srcAddr Mapped readable source virtual address.
+    /// @param dataLen Exact byte length to stream.
+    /// @returns True when opened, streamed, and committed cleanly.
+    private func FsWriteStreamedFromMappedMem(
+        parentInode uint32,
+        nameBuf[]uint8,
+        nameOff int32,
+        nameLen int32,
+        srcAddr uint64,
+        dataLen uint64
+    ) bool {
+        if !SipServiceProtocol.WriteRingPathSlice(SupFsClientRingBase, nameBuf, nameOff, nameLen) {
+            return false
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let openSt = SipServiceProtocol.CallSessionBlocking(
+            _fsClientEp,
+            SupFsClientRingBase,
+            SipServiceProtocol.FsOpOpenWriteStream,
+            SipServiceProtocol.FsFlagRingPath | SipServiceProtocol.FsFlagNoSync,
+            NextFsReqId(),
+            uint64(parentInode),
+            0UL,
+            0UL,
+            0UL,
+            SipServiceProtocol.RingPathOffset,
+            uint64(nameLen),
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if openSt != SipServiceProtocol.RpcOk || r0 == 0UL {
+            return false
+        }
+        let streamId = r0
+
+        var chunkVmo uint64 = 0UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoCreate(StreamExtractChunkBytes, out chunkVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            chunkVmo,
+            PkgStreamChunkBase,
+            0UL,
+            StreamExtractChunkBytes,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            if chunkVmo != 0UL {
+                let _ = SipAbi.CapRevoke(chunkVmo, 1UL)
+            }
+            return false
+        }
+
+        let roRights = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
+        var ok = true
+        var off uint64 = 0UL
+        while off < dataLen {
+            let chunk = if (dataLen - off) > StreamExtractChunkBytes {
+                StreamExtractChunkBytes
+            } else {
+                dataLen - off
+            }
+            SipAbi.MemCopy(PkgStreamChunkBase, srcAddr + off, chunk)
+            SipAbi.MemoryFence()
+            var roGrant uint64 = 0UL
+            if SipAbi.VmoGrant(chunkVmo, roRights, out roGrant) != 0L || !SipServiceProtocol.SendHandleBlocking(
+                _fsClientEp,
+                roGrant
+            ) {
+                if roGrant != 0UL {
+                    let _ = SipAbi.CapRevoke(roGrant, 1UL)
+                }
+                ok = false
+                break
+            }
+            let wSt = SipServiceProtocol.CallSessionBlocking(
+                _fsClientEp,
+                SupFsClientRingBase,
+                SipServiceProtocol.FsOpWriteStreamChunk,
+                0U,
+                NextFsReqId(),
+                streamId,
+                chunk,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            )
+            if wSt != SipServiceProtocol.RpcOk {
+                ok = false
+                break
+            }
+            off = off + chunk
+        }
+
+        let _ = SipAbi.VmoUnmap(0UL, chunkVmo, PkgStreamChunkBase, 0UL, StreamExtractChunkBytes)
+        let _ = SipAbi.CapRevoke(chunkVmo, 1UL)
+        if !ok {
+            return false
+        }
+
+        let commitSt = SipServiceProtocol.CallSessionBlocking(
+            _fsClientEp,
+            SupFsClientRingBase,
+            SipServiceProtocol.FsOpCommitWriteStream,
+            SipServiceProtocol.FsFlagNoSync,
+            NextFsReqId(),
+            streamId,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        return commitSt == SipServiceProtocol.RpcOk
     }
 
     /// Opens a file by inode from FS.ROOT and receives its read-only page-cache VMO grant.
@@ -3892,7 +4051,7 @@ public shared class PackageServiceHost {
     /// @returns Slot index (0..15), or -1 if not found.
     private func FindInstalledPackageSlot(id[]uint8, idLen int32) int32 {
         var p int32 = 0
-        while p < MaxPackages {
+        while p < _pkgCap {
             if _pkgActive[p] != 0U && _pkgIdLens[p] == idLen {
                 var ok = true
                 var i int32 = 0
@@ -3914,10 +4073,10 @@ public shared class PackageServiceHost {
 
     /// Finds an installed package declaring <paramref name="serviceTag"/>, or returns -1.
     /// @param serviceTag 8-byte ASCII service tag.
-    /// @returns Slot index (0..15), or -1 if absent.
+    /// @returns Slot index, or -1 if absent.
     private func FindPackageByServiceTag(serviceTag uint64) int32 {
         var p int32 = 0
-        while p < MaxPackages {
+        while p < _pkgCap {
             if _pkgActive[p] != 0U && _pkgKinds[p] == BpkgProtocol.KindService && _pkgSvcTags[p] == serviceTag {
                 return p
             }
@@ -3926,25 +4085,28 @@ public shared class PackageServiceHost {
         return -1
     }
 
-    /// Returns the first unused installed package slot index, or -1 if full.
-    /// @returns Free slot index (0..15), or -1.
+    /// Returns the first unused installed package slot index, dynamically growing SipHeap-backed package tables up to <see cref="MaxScaledPackages"/> when full.
+    /// @returns Free slot index, or -1 if <see cref="MaxScaledPackages"/> is reached.
     private func FindFreePackageSlot() int32 {
         var p int32 = 0
-        while p < MaxPackages {
+        while p < _pkgCap {
             if _pkgActive[p] == 0U {
                 return p
             }
             p = p + 1
         }
-        return -1
+        if !GrowPackageTable() {
+            return -1
+        }
+        return p
     }
 
     /// Finds an active dynamic service slot matching <paramref name="pkgIdx"/>, or returns -1.
     /// @param pkgIdx Installed package table index.
-    /// @returns Dynamic service slot index (0..7), or -1.
+    /// @returns Dynamic service slot index, or -1.
     private func FindDynamicServiceByPkgIdx(pkgIdx int32) int32 {
         var s int32 = 0
-        while s < MaxDynServices {
+        while s < _svcCap {
             if _svcActive[s] != 0U && _svcPkgIdx[s] == pkgIdx {
                 return s
             }
@@ -3955,10 +4117,10 @@ public shared class PackageServiceHost {
 
     /// Finds an active dynamic service slot matching <paramref name="serviceTag"/>, or returns -1.
     /// @param serviceTag 8-byte ASCII service tag.
-    /// @returns Dynamic service slot index (0..7), or -1.
+    /// @returns Dynamic service slot index, or -1.
     private func FindDynamicServiceByTag(serviceTag uint64) int32 {
         var s int32 = 0
-        while s < MaxDynServices {
+        while s < _svcCap {
             if _svcActive[s] != 0U && _svcTag[s] == serviceTag {
                 return s
             }
@@ -3967,17 +4129,158 @@ public shared class PackageServiceHost {
         return -1
     }
 
-    /// Returns the first unused dynamic service slot index, or -1 if all 8 slots are occupied.
-    /// @returns Free slot index (0..7), or -1.
+    /// Returns the first unused dynamic service slot index, dynamically growing SipHeap-backed service tables up to <see cref="MaxScaledDynServices"/> when full.
+    /// @returns Free slot index, or -1 if <see cref="MaxScaledDynServices"/> is reached.
     private func FindFreeDynamicServiceSlot() int32 {
         var s int32 = 0
-        while s < MaxDynServices {
+        while s < _svcCap {
             if _svcActive[s] == 0U {
                 return s
             }
             s = s + 1
         }
-        return -1
+        if !GrowDynamicServiceTable() {
+            return -1
+        }
+        return s
+    }
+
+    /// Doubles the SipHeap-backed installed package tables up to <see cref="MaxScaledPackages"/>, copying live records and releasing old arrays.
+    /// @returns True when table capacity increased.
+    private func GrowPackageTable() bool {
+        if _pkgCap >= MaxScaledPackages {
+            return false
+        }
+        let oldCap = _pkgCap
+        let newCap = if (oldCap * 2) > MaxScaledPackages {
+            MaxScaledPackages
+        } else {
+            oldCap * 2
+        }
+        _pkgActive = GrowU32Array(_pkgActive, oldCap, newCap)
+        _pkgIds = GrowU8Array(_pkgIds, oldCap * 48, newCap * 48)
+        _pkgIdLens = GrowI32Array(_pkgIdLens, oldCap, newCap)
+        _pkgPubs = GrowU8Array(_pkgPubs, oldCap * 24, newCap * 24)
+        _pkgPubLens = GrowI32Array(_pkgPubLens, oldCap, newCap)
+        _pkgVers = GrowU8Array(_pkgVers, oldCap * 24, newCap * 24)
+        _pkgVerLens = GrowI32Array(_pkgVerLens, oldCap, newCap)
+        _pkgKinds = GrowU32Array(_pkgKinds, oldCap, newCap)
+        _pkgTiers = GrowU32Array(_pkgTiers, oldCap, newCap)
+        _pkgSvcTags = GrowU64Array(_pkgSvcTags, oldCap, newCap)
+        _pkgAutoStart = GrowU32Array(_pkgAutoStart, oldCap, newCap)
+        _pkgCaps = GrowU32Array(_pkgCaps, oldCap, newCap)
+        _pkgEntryX64 = GrowU8Array(_pkgEntryX64, oldCap * 48, newCap * 48)
+        _pkgEntryX64Lens = GrowI32Array(_pkgEntryX64Lens, oldCap, newCap)
+        _pkgEntryArm64 = GrowU8Array(_pkgEntryArm64, oldCap * 48, newCap * 48)
+        _pkgEntryArm64Lens = GrowI32Array(_pkgEntryArm64Lens, oldCap, newCap)
+        _pkgMediaFmts = GrowU32Array(_pkgMediaFmts, oldCap * 4, newCap * 4)
+        _pkgMediaCounts = GrowI32Array(_pkgMediaCounts, oldCap, newCap)
+        _pkgSignerFps = GrowU64Array(_pkgSignerFps, oldCap, newCap)
+        _pkgCap = newCap
+        return true
+    }
+
+    /// Doubles the SipHeap-backed dynamic service tables up to <see cref="MaxScaledDynServices"/>, copying live slots and releasing old arrays.
+    /// @returns True when table capacity increased.
+    private func GrowDynamicServiceTable() bool {
+        if _svcCap >= MaxScaledDynServices {
+            return false
+        }
+        let oldCap = _svcCap
+        let newCap = if (oldCap * 2) > MaxScaledDynServices {
+            MaxScaledDynServices
+        } else {
+            oldCap * 2
+        }
+        _svcActive = GrowU32Array(_svcActive, oldCap, newCap)
+        _svcPkgIdx = GrowI32Array(_svcPkgIdx, oldCap, newCap)
+        _svcTag = GrowU64Array(_svcTag, oldCap, newCap)
+        _svcLaunchTag = GrowU64Array(_svcLaunchTag, oldCap, newCap)
+        _svcCaps = GrowU32Array(_svcCaps, oldCap, newCap)
+        _svcHealthy = GrowU32Array(_svcHealthy, oldCap, newCap)
+        _svcRestarts = GrowU32Array(_svcRestarts, oldCap, newCap)
+        _svcSessions = GrowU32Array(_svcSessions, oldCap, newCap)
+        _svcConsecFaults = GrowU32Array(_svcConsecFaults, oldCap, newCap)
+        _svcTask = GrowU64Array(_svcTask, oldCap, newCap)
+        _svcThread = GrowU64Array(_svcThread, oldCap, newCap)
+        _svcCtrlEp = GrowU64Array(_svcCtrlEp, oldCap, newCap)
+        _svcBootRingVmo = GrowU64Array(_svcBootRingVmo, oldCap, newCap)
+        _svcCtrlRingVmo = GrowU64Array(_svcCtrlRingVmo, oldCap, newCap)
+        _svcDirSupEp = GrowU64Array(_svcDirSupEp, oldCap, newCap)
+        _svcDirRingVmo = GrowU64Array(_svcDirRingVmo, oldCap, newCap)
+        _svcAppFsRingVmo = GrowU64Array(_svcAppFsRingVmo, oldCap, newCap)
+        _svcTrackedCount = GrowU64Array(_svcTrackedCount, oldCap, newCap)
+        _svcLeasedRootCaps = GrowU64Array(
+            _svcLeasedRootCaps,
+            oldCap * MaxLeasedDevsPerSvc,
+            newCap * MaxLeasedDevsPerSvc
+        )
+        _svcCap = newCap
+        return true
+    }
+
+    /// Reallocates a `uint8[]` buffer on SipHeap from <paramref name="oldLen"/> to <paramref name="newLen"/> and releases the old buffer.
+    /// @param oldArr Existing source array.
+    /// @param oldLen Number of elements to copy.
+    /// @param newLen New element count.
+    /// @returns Newly allocated SipHeap array.
+    private func GrowU8Array(oldArr[]uint8, oldLen int32, newLen int32)[]uint8 {
+        let next = [newLen]uint8{}
+        var i int32 = 0
+        while i < oldLen {
+            next[i] = oldArr[i]
+            i = i + 1
+        }
+        SipHeap.Release(oldArr)
+        return next
+    }
+
+    /// Reallocates an `int32[]` buffer on SipHeap from <paramref name="oldLen"/> to <paramref name="newLen"/> and releases the old buffer.
+    /// @param oldArr Existing source array.
+    /// @param oldLen Number of elements to copy.
+    /// @param newLen New element count.
+    /// @returns Newly allocated SipHeap array.
+    private func GrowI32Array(oldArr[]int32, oldLen int32, newLen int32)[]int32 {
+        let next = [newLen]int32{}
+        var i int32 = 0
+        while i < oldLen {
+            next[i] = oldArr[i]
+            i = i + 1
+        }
+        SipHeap.Release(oldArr)
+        return next
+    }
+
+    /// Reallocates a `uint32[]` buffer on SipHeap from <paramref name="oldLen"/> to <paramref name="newLen"/> and releases the old buffer.
+    /// @param oldArr Existing source array.
+    /// @param oldLen Number of elements to copy.
+    /// @param newLen New element count.
+    /// @returns Newly allocated SipHeap array.
+    private func GrowU32Array(oldArr[]uint32, oldLen int32, newLen int32)[]uint32 {
+        let next = [newLen]uint32{}
+        var i int32 = 0
+        while i < oldLen {
+            next[i] = oldArr[i]
+            i = i + 1
+        }
+        SipHeap.Release(oldArr)
+        return next
+    }
+
+    /// Reallocates a `uint64[]` buffer on SipHeap from <paramref name="oldLen"/> to <paramref name="newLen"/> and releases the old buffer.
+    /// @param oldArr Existing source array.
+    /// @param oldLen Number of elements to copy.
+    /// @param newLen New element count.
+    /// @returns Newly allocated SipHeap array.
+    private func GrowU64Array(oldArr[]uint64, oldLen int32, newLen int32)[]uint64 {
+        let next = [newLen]uint64{}
+        var i int32 = 0
+        while i < oldLen {
+            next[i] = oldArr[i]
+            i = i + 1
+        }
+        SipHeap.Release(oldArr)
+        return next
     }
 
     /// Reads a validated path/ID string from the caller's session ring upper path slot (`+0x840..+0xFFF`).

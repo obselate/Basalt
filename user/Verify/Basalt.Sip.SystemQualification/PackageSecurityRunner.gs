@@ -51,7 +51,11 @@ public shared class PackageSecurityRunner {
         if !MlDsa87.RunSelfTest() {
             return 0xDEAD9202UL
         }
-        return VerifyLocalDevPackAndTamperRejections(ctx)
+        let devErr = VerifyLocalDevPackAndTamperRejections(ctx)
+        if devErr != 0UL {
+            return devErr
+        }
+        return VerifyDynamicPackageTableScaling(ctx)
     }
 
     /// Runs the complete Milestone 3 offline + HTTPS TLS 1.3 + dynamic service + respawn + capability-diff + rotation + Tier-1 + declarative handler + revocation suite.
@@ -426,6 +430,191 @@ public shared class PackageSecurityRunner {
             }
         }
         return 0UL
+    }
+
+    /// Packs, installs, lists (via 16 KB `DirOpPkgList`), and cleanly removes 18 distinct local-dev packages (`local.scale00`..`local.scale17`) to prove SipHeap dynamic package table growth past the legacy 16-package ceiling.
+    /// @param ctx Active shell IPC context.
+    /// @returns 0 on full pass, or a `0xDEAD929x` diagnostic code.
+    private func VerifyDynamicPackageTableScaling(ctx ShellContext) uint64 {
+        var exeVmo uint64 = 0UL
+        var packVmo uint64 = 0UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoCreate(4096UL, out exeVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            exeVmo,
+            PkgScratchBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            if exeVmo != 0UL {
+                let _ = SipAbi.CapRevoke(exeVmo, 1UL)
+            }
+            return 0xDEAD9290UL
+        }
+        SipAbi.MemZero(PkgScratchBase, 4096UL)
+        SipAbi.WriteU16(PkgScratchBase + 0x00UL, 0x5A4DU)
+        SipAbi.WriteU32(PkgScratchBase + 0x3CUL, 0x40U)
+        SipAbi.WriteU32(PkgScratchBase + 0x40UL, 0x00004550U)
+        SipAbi.WriteU16(PkgScratchBase + 0x44UL, 0x8664U)
+        SipAbi.MemoryFence()
+        let _ = SipAbi.VmoUnmap(0UL, exeVmo, PkgScratchBase, 0UL, 4096UL)
+
+        if SipAbi.VmoCreate(BpkgBufBytes, out packVmo) != 0L {
+            let _ = SipAbi.CapRevoke(exeVmo, 1UL)
+            return 0xDEAD9291UL
+        }
+
+        let roGrant = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
+        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        let idBuf = [16]uint8{}
+        var installedCount int32 = 0
+        var failCode uint64 = 0UL
+
+        var idx int32 = 0
+        while idx < 18 {
+            FormatScalePkgId(idBuf, idx)
+            var exeG uint64 = 0UL
+            var outG uint64 = 0UL
+            if SipAbi.VmoGrant(exeVmo, roGrant, out exeG) != 0L || SipAbi.VmoGrant(packVmo, rwGrant, out outG) != 0L ||
+                !SipServiceProtocol.WriteRingPathSlice(ctx.DirRingVaddr, idBuf, 0, 13) ||
+                !SipServiceProtocol.SendHandleBlocking(ctx.DirEp, exeG) || !SipServiceProtocol.SendHandleBlocking(
+                ctx.DirEp,
+                outG
+            ) {
+                if exeG != 0UL {
+                    let _ = SipAbi.CapRevoke(exeG, 1UL)
+                }
+                if outG != 0UL {
+                    let _ = SipAbi.CapRevoke(outG, 1UL)
+                }
+                failCode = 0xDEAD9292UL
+                break
+            }
+            var r0 uint64 = 0UL
+            var r1 uint64 = 0UL
+            var r2 uint64 = 0UL
+            var r3 uint64 = 0UL
+            let pSt = SipServiceProtocol.CallSessionBlocking(
+                ctx.DirEp,
+                ctx.DirRingVaddr,
+                BpkgProtocol.DirOpPkgPackLocal,
+                0U,
+                ctx.AllocReqId(),
+                256UL,
+                uint64(BpkgProtocol.KindApp) | (uint64(BpkgProtocol.CapStorageApp) << 32),
+                0UL,
+                0UL,
+                SipServiceProtocol.RingPathOffset,
+                13UL,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            )
+            if pSt != SipServiceProtocol.RpcOk || r0 < BpkgProtocol.SignatureFileBytes {
+                failCode = 0xDEAD9293UL
+                break
+            }
+            let instSt = CallPkgInstall(ctx, packVmo, r0, 0U, out r0, out r1, out r2, out r3)
+            if instSt != SipServiceProtocol.RpcOk {
+                failCode = 0xDEAD9294UL | (uint64(idx) << 32)
+                break
+            }
+            installedCount = idx + 1
+            idx = idx + 1
+        }
+
+        if failCode == 0UL {
+            var listVmo uint64 = 0UL
+            var listG uint64 = 0UL
+            if SipAbi.VmoCreate(16384UL, out listVmo) != 0L || SipAbi.VmoGrant(listVmo, rwGrant, out listG) != 0L ||
+                !SipServiceProtocol
+                .SendHandleBlocking(ctx.DirEp, listG) {
+                if listG != 0UL {
+                    let _ = SipAbi.CapRevoke(listG, 1UL)
+                }
+                if listVmo != 0UL {
+                    let _ = SipAbi.CapRevoke(listVmo, 1UL)
+                }
+                failCode = 0xDEAD9295UL
+            } else {
+                var r0 uint64 = 0UL
+                var r1 uint64 = 0UL
+                var r2 uint64 = 0UL
+                var r3 uint64 = 0UL
+                let lSt = SipServiceProtocol.CallSessionBlocking(
+                    ctx.DirEp,
+                    ctx.DirRingVaddr,
+                    BpkgProtocol.DirOpPkgList,
+                    0U,
+                    ctx.AllocReqId(),
+                    16384UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    out r0,
+                    out r1,
+                    out r2,
+                    out r3
+                )
+                let _ = SipAbi.CapRevoke(listVmo, 1UL)
+                if lSt != SipServiceProtocol.RpcOk || r0 < 18UL {
+                    failCode = 0xDEAD9296UL | ((r0 & 0xFFUL) << 32)
+                }
+            }
+        }
+
+        var rm int32 = 0
+        while rm < installedCount {
+            FormatScalePkgId(idBuf, rm)
+            if SipServiceProtocol.WriteRingPathSlice(ctx.DirRingVaddr, idBuf, 0, 13) {
+                var r0 uint64 = 0UL
+                var r1 uint64 = 0UL
+                var r2 uint64 = 0UL
+                var r3 uint64 = 0UL
+                let _ = SipServiceProtocol.CallSessionBlocking(
+                    ctx.DirEp,
+                    ctx.DirRingVaddr,
+                    BpkgProtocol.DirOpPkgRemove,
+                    BpkgProtocol.PkgFlagPurgeAppData,
+                    ctx.AllocReqId(),
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    SipServiceProtocol.RingPathOffset,
+                    13UL,
+                    out r0,
+                    out r1,
+                    out r2,
+                    out r3
+                )
+            }
+            rm = rm + 1
+        }
+
+        SipHeap.Release(idBuf)
+        let _ = SipAbi.CapRevoke(packVmo, 1UL)
+        let _ = SipAbi.CapRevoke(exeVmo, 1UL)
+        return failCode
+    }
+
+    /// Formats the 13-byte ASCII package ID `local.scaleNN` into <paramref name="dst"/> for scaling index <paramref name="idx"/>.
+    /// @param dst Destination byte array (length >= 13).
+    /// @param idx Scaling test index (0..99).
+    private func FormatScalePkgId(dst[]uint8, idx int32) void {
+        let prefix = "local.scale"
+        var i int32 = 0
+        while i < prefix.Length {
+            dst[i] = uint8(prefix[i])
+            i = i + 1
+        }
+        dst[11] = uint8(48 + (idx / 10))
+        dst[12] = uint8(48 + (idx % 10))
     }
 
     /// Verifies that tampering 1 bit in payload bytes, legacy BSLTSIG1 downgrade, Ed448 signature, or ML-DSA-87 signature (even with recomputed file SHAKE256) is rejected.

@@ -329,7 +329,7 @@ namespace Basalt.ImageBuilder
             if (!string.IsNullOrEmpty(iwlwifiUcodePath) && File.Exists(iwlwifiUcodePath))
             {
                 byte[] ucodeBytes = File.ReadAllBytes(iwlwifiUcodePath);
-                if (estSize + ucodeBytes.Length <= 4194304L)
+                if (estSize + ucodeBytes.Length <= 33554432L)
                 {
                     iwlEntries.Add(new BpkgFileEntry("assets/so-a0-gf-a0.ucode", ucodeBytes, 0));
                     estSize += ucodeBytes.Length;
@@ -338,7 +338,7 @@ namespace Basalt.ImageBuilder
             if (!string.IsNullOrEmpty(iwlwifiPnvmPath) && File.Exists(iwlwifiPnvmPath))
             {
                 byte[] pnvmBytes = File.ReadAllBytes(iwlwifiPnvmPath);
-                if (estSize + pnvmBytes.Length <= 4194304L)
+                if (estSize + pnvmBytes.Length <= 33554432L)
                 {
                     iwlEntries.Add(new BpkgFileEntry("assets/so-a0-gf-a0.pnvm", pnvmBytes, 0));
                 }
@@ -347,6 +347,64 @@ namespace Basalt.ImageBuilder
                 iwlEntries.ToArray(),
                 TierOfficialRelease,
                 1800000100UL,
+                1900000000UL,
+                Tier1RelEdSeed,
+                Tier1RelMlSeed,
+                Tier1RootEdSeed,
+                Tier1RootMlSeed,
+                string.Empty);
+
+            byte[] largePayload = new byte[4718592];
+            for (int li = 0; li < largePayload.Length; li++)
+            {
+                largePayload[li] = (byte)((li * 29 + 7) & 0xFF);
+            }
+            string largeManifest = "{\"id\":\"acme.largeasset\",\"version\":\"1.0.0\",\"kind\":\"app\",\"auto_start\":false,\"entry_x64\":\"bin/x64/KVSTORE.EXE\",\"entry_arm64\":\"bin/arm64/KVSTORE.EXE\",\"capabilities\":[\"storage.app\"]}";
+            byte[] bLarge = BuildSignedBundle(
+                [
+                    new BpkgFileEntry("assets/blob4m5.bin", largePayload, 0),
+                    new BpkgFileEntry("bin/x64/KVSTORE.EXE", x64Exe, 1),
+                    new BpkgFileEntry("bin/arm64/KVSTORE.EXE", arm64Exe, 1),
+                    new BpkgFileEntry("manifest.json", Encoding.UTF8.GetBytes(largeManifest), 0)
+                ],
+                TierPublisher,
+                1800000130UL,
+                0UL,
+                AcmeKeyAEdSeed,
+                AcmeKeyAMlSeed,
+                Array.Empty<byte>(),
+                Array.Empty<byte>(),
+                string.Empty);
+
+            string catalogTsv =
+                "acme.kvstore\t1.0.0\t2\tservice\t/pkgs/acme.kvstore-1.0.0.bpkg\tPersistent key-value storage service\n" +
+                "acme.drvbridge\t1.0.0\t2\tservice\t/pkgs/acme.drvbridge-1.0.0.bpkg\tPCIe driver bridge service\n" +
+                "basalt.qoi-inspector\t1.0.0\t1\tapp\t/pkgs/basalt.qoi-inspector-1.0.0.bpkg\tQOI image format inspector\n" +
+                "basalt.surface-sam\t1.0.0\t1\tservice\t/pkgs/basalt.surface-sam-1.0.0.bpkg\tSurface System Aggregator HID driver\n" +
+                "basalt.iwlwifi\t1.0.0\t1\tservice\t/pkgs/basalt.iwlwifi-1.0.0.bpkg\tIntel AX211 Wi-Fi 6E station driver\n" +
+                "acme.largeasset\t1.0.0\t2\tapp\t/pkgs/acme.largeasset-1.0.0.bpkg\tLarge 4.5 MB streamed payload package\n";
+            string catalogManifest = "{\"id\":\"basalt.catalog\",\"version\":\"1.0.0\",\"kind\":\"app\",\"auto_start\":false,\"entry_x64\":\"assets/catalog.tsv\",\"entry_arm64\":\"assets/catalog.tsv\",\"capabilities\":[\"storage.app\"]}";
+            byte[] catalogTsvBytes = Encoding.UTF8.GetBytes(catalogTsv);
+            byte[] bCatalog = BuildSignedBundle(
+                [
+                    new BpkgFileEntry("assets/catalog.tsv", catalogTsvBytes, 0),
+                    new BpkgFileEntry("manifest.json", Encoding.UTF8.GetBytes(catalogManifest), 0)
+                ],
+                TierOfficialRelease,
+                1800000100UL,
+                1900000000UL,
+                Tier1RelEdSeed,
+                Tier1RelMlSeed,
+                Tier1RootEdSeed,
+                Tier1RootMlSeed,
+                string.Empty);
+            byte[] bCatalogRollback = BuildSignedBundle(
+                [
+                    new BpkgFileEntry("assets/catalog.tsv", catalogTsvBytes, 0),
+                    new BpkgFileEntry("manifest.json", Encoding.UTF8.GetBytes(catalogManifest), 0)
+                ],
+                TierOfficialRelease,
+                1800000050UL,
                 1900000000UL,
                 Tier1RelEdSeed,
                 Tier1RelMlSeed,
@@ -363,7 +421,67 @@ namespace Basalt.ImageBuilder
             File.WriteAllBytes(Path.Combine(bundlesDir, "basalt.qoi-inspector-rollback.bpkg"), bQoiRollback);
             File.WriteAllBytes(Path.Combine(bundlesDir, "basalt.surface-sam-1.0.0.bpkg"), bSurfSam);
             File.WriteAllBytes(Path.Combine(bundlesDir, "basalt.iwlwifi-1.0.0.bpkg"), bIwlwifi);
-            Console.WriteLine($"[MKIMAGE] Built 9 deterministic BSLTSIG2 Ed448+ML-DSA-87 .bpkg v2 bundles in {bundlesDir} (kvstore={b1.Length} bytes, surfsam={bSurfSam.Length} bytes, iwlwifi={bIwlwifi.Length} bytes)");
+            File.WriteAllBytes(Path.Combine(bundlesDir, "acme.largeasset-1.0.0.bpkg"), bLarge);
+            File.WriteAllBytes(Path.Combine(bundlesDir, "catalog.bpkg"), bCatalog);
+            File.WriteAllBytes(Path.Combine(bundlesDir, "catalog-rollback.bpkg"), bCatalogRollback);
+            Console.WriteLine($"[MKIMAGE] Built 12 deterministic BSLTSIG2 Ed448+ML-DSA-87 .bpkg v2 bundles in {bundlesDir} (kvstore={b1.Length} bytes, large={bLarge.Length} bytes, catalog={bCatalog.Length} bytes)");
+        }
+
+        /// <summary>Builds a Tier-1 Official Release signed multi-binary Base OS OTA bundle containing the Authenticode-signed kernel and all 7 Base OS SIPs.</summary>
+        /// <param name="isArm64">True for ARM64 (`BOOTAA64.EFI`), false for x86_64 (`BOOTX64.EFI`).</param>
+        /// <param name="bootEfiPath">Authenticode-signed kernel EFI path.</param>
+        /// <param name="supervisorPath">Authenticode-signed SUPERVISOR.EXE path.</param>
+        /// <param name="nvmePath">Authenticode-signed NVME.EXE path.</param>
+        /// <param name="ahciPath">Authenticode-signed AHCI.EXE path.</param>
+        /// <param name="fsPath">Authenticode-signed FS.EXE path.</param>
+        /// <param name="xhciPath">Authenticode-signed XHCI.EXE path.</param>
+        /// <param name="netPath">Authenticode-signed NET.EXE path.</param>
+        /// <param name="consolePath">Authenticode-signed CONSOLE.EXE path.</param>
+        /// <param name="outBundlePath">Destination OTA `.bpkg` path.</param>
+        internal static void BuildOtaReleaseBundle(
+            bool isArm64,
+            string bootEfiPath,
+            string supervisorPath,
+            string nvmePath,
+            string ahciPath,
+            string fsPath,
+            string xhciPath,
+            string netPath,
+            string consolePath,
+            string outBundlePath)
+        {
+            string dir = Path.GetDirectoryName(outBundlePath) ?? string.Empty;
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+            string kernName = isArm64 ? "BOOTAA64.EFI" : "BOOTX64.EFI";
+            string entryField = isArm64
+                ? "\"entry_arm64\":\"esp/BOOTAA64.EFI\""
+                : "\"entry_x64\":\"esp/BOOTX64.EFI\"";
+            string manifest = $"{{\"id\":\"basalt.base-os\",\"version\":\"1.0.1\",\"kind\":\"app\",\"auto_start\":false,{entryField},\"capabilities\":[\"storage.app\"]}}";
+            byte[] otaBytes = BuildSignedBundle(
+                [
+                    new BpkgFileEntry($"esp/{kernName}", File.ReadAllBytes(bootEfiPath), 1),
+                    new BpkgFileEntry("esp/SUPERVISOR.EXE", File.ReadAllBytes(supervisorPath), 1),
+                    new BpkgFileEntry("esp/NVME.EXE", File.ReadAllBytes(nvmePath), 1),
+                    new BpkgFileEntry("esp/AHCI.EXE", File.ReadAllBytes(ahciPath), 1),
+                    new BpkgFileEntry("esp/FS.EXE", File.ReadAllBytes(fsPath), 1),
+                    new BpkgFileEntry("esp/XHCI.EXE", File.ReadAllBytes(xhciPath), 1),
+                    new BpkgFileEntry("esp/NET.EXE", File.ReadAllBytes(netPath), 1),
+                    new BpkgFileEntry("esp/CONSOLE.EXE", File.ReadAllBytes(consolePath), 1),
+                    new BpkgFileEntry("manifest.json", Encoding.UTF8.GetBytes(manifest), 0)
+                ],
+                TierOfficialRelease,
+                1800000200UL,
+                1900000000UL,
+                Tier1RelEdSeed,
+                Tier1RelMlSeed,
+                Tier1RootEdSeed,
+                Tier1RootMlSeed,
+                string.Empty);
+            File.WriteAllBytes(outBundlePath, otaBytes);
+            Console.WriteLine($"[MKIMAGE] Built Tier-1 Base OS OTA bundle {outBundlePath} ({otaBytes.Length} bytes)");
         }
 
         /// <summary>Builds a deterministic 100-byte Intel TLV firmware manifest stub (`assets/fw-manifest.tlv`) with valid `IWL\n` header, API 89, and PHY SKU TLV.</summary>
