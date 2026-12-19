@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\..\user\Sdk\Build\Basalt.Sdk.props" />
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <BasaltProfile>full-bcl</BasaltProfile>
+    <AssemblyName>Basalt.Sample.FullBclFSharp</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+  <Import Project="..\..\user\Sdk\Build\Basalt.Sdk.targets" />
+</Project>

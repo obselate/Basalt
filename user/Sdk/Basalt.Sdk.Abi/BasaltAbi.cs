@@ -227,6 +227,18 @@ namespace Basalt.Sdk.Abi
         [SuppressGCTransition]
         public static extern void ZeroVectorRegs(ulong cpuFeatureFlags);
 
+        /// <summary>Returns the initial bootstrap channel endpoint handle delivered to the task entry point.</summary>
+        /// <returns>Bootstrap capability handle in slot 0, or 0 if unavailable.</returns>
+        [DllImport("sip_abi", EntryPoint = "SipGetBootstrapEndpoint")]
+        [SuppressGCTransition]
+        public static extern ulong GetBootstrapEndpoint();
+
+        /// <summary>Registers the mapped `KindAppStdio` VMO virtual address with the active Ring-3 PAL so standard console output streams into it.</summary>
+        /// <param name="stdioVaddr">Mapped 8 KB `KindAppStdio` virtual address, or 0 on teardown.</param>
+        [DllImport("sip_abi", EntryPoint = "SipSetStdioAddress")]
+        [SuppressGCTransition]
+        public static extern void SetStdioAddress(ulong stdioVaddr);
+
         /// <summary>Allocates a zero-filled Virtual Memory Object (Call 0).</summary>
         /// <param name="byteLength">Requested size in bytes rounded up to 4 KB pages.</param>
         /// <param name="vmoHandle">Receives the created 64-bit capability handle.</param>

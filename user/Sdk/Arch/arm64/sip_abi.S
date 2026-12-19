@@ -10,6 +10,11 @@ __modules_a:
 __modules_z:
     .quad 0
 
+.section .bss,"bw"
+.p2align 3
+.Lsip_boot_ep:
+    .quad 0
+
 .text
 
 .extern SipMain
@@ -20,6 +25,8 @@ __modules_z:
 SipStart:
     mov x19, x0
     mov x20, x1
+    adrp x2, .Lsip_boot_ep
+    str x0, [x2, :lo12:.Lsip_boot_ep]
     mov x29, xzr
     adrp x0, __modules_a
     add x0, x0, :lo12:__modules_a
@@ -40,6 +47,16 @@ SipStart:
     blr x16
 .Lsip_trap:
     udf #0
+
+.global SipGetBootstrapEndpoint
+SipGetBootstrapEndpoint:
+    adrp x0, .Lsip_boot_ep
+    ldr x0, [x0, :lo12:.Lsip_boot_ep]
+    ret
+
+.global SipSetStdioAddress
+SipSetStdioAddress:
+    ret
 
 .global SipSyscall6
 SipSyscall6:

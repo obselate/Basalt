@@ -1,0 +1,10 @@
+{
+  "id": "basalt.sample-bcl-cs",
+  "version": "1.0.0",
+  "kind": "app",
+  "profile": "full-bcl",
+  "auto_start": false,
+  "project": "Basalt.Sample.FullBclCSharp.csproj",
+  "output_exe": "BCLCS.EXE",
+  "capabilities": ["storage.app"]
+}

@@ -55,6 +55,7 @@ namespace Basalt.Sdk.Cli
         /// <param name="outBpkgPath">Destination `.bpkg` output file path.</param>
         /// <param name="keyFilePath">Optional 89-byte publisher seed file (defaults to deterministic local publisher key).</param>
         /// <param name="timestampSec">Build UNIX timestamp (0 defaults to deterministic `1800000100`).</param>
+        /// <param name="officialTestKey">True to sign with the deterministic Tier-1 official test release chain for local QEMU verification.</param>
         /// <returns>Exact byte length of the written `.bpkg` file.</returns>
         internal static int PackBundle(
             string projectDir,
@@ -62,7 +63,8 @@ namespace Basalt.Sdk.Cli
             string stageDir,
             string outBpkgPath,
             string keyFilePath = "",
-            ulong timestampSec = 1800000100UL)
+            ulong timestampSec = 1800000100UL,
+            bool officialTestKey = false)
         {
             List<BpkgFileEntry> entries = new List<BpkgFileEntry>();
             bool hasX64 = false;
@@ -120,17 +122,34 @@ namespace Basalt.Sdk.Cli
             byte[] manifestJson = cfg.ToBpkgManifestJson(hasX64, hasArm64);
             entries.Add(new BpkgFileEntry("manifest.json", manifestJson, 0));
 
-            LoadSigningSeeds(cfg.Id, keyFilePath, out byte[] edSeed, out byte[] mlSeed);
-            byte[] bundle = BpkgBundleBuilder.BuildSignedBundle(
-                entries.ToArray(),
-                BpkgBundleBuilder.TierPublisher,
-                timestampSec == 0UL ? 1800000100UL : timestampSec,
-                0UL,
-                edSeed,
-                mlSeed,
-                Array.Empty<byte>(),
-                Array.Empty<byte>(),
-                string.Empty);
+            byte[] bundle;
+            if (officialTestKey)
+            {
+                bundle = BpkgBundleBuilder.BuildSignedBundle(
+                    entries.ToArray(),
+                    BpkgBundleBuilder.TierOfficialRelease,
+                    timestampSec == 0UL ? 1800000100UL : timestampSec,
+                    1900000000UL,
+                    BpkgBundleBuilder.Tier1RelEdSeed,
+                    BpkgBundleBuilder.Tier1RelMlSeed,
+                    BpkgBundleBuilder.Tier1RootEdSeed,
+                    BpkgBundleBuilder.Tier1RootMlSeed,
+                    string.Empty);
+            }
+            else
+            {
+                LoadSigningSeeds(cfg.Id, keyFilePath, out byte[] edSeed, out byte[] mlSeed);
+                bundle = BpkgBundleBuilder.BuildSignedBundle(
+                    entries.ToArray(),
+                    BpkgBundleBuilder.TierPublisher,
+                    timestampSec == 0UL ? 1800000100UL : timestampSec,
+                    0UL,
+                    edSeed,
+                    mlSeed,
+                    Array.Empty<byte>(),
+                    Array.Empty<byte>(),
+                    string.Empty);
+            }
 
             string outDir = Path.GetDirectoryName(Path.GetFullPath(outBpkgPath));
             if (!string.IsNullOrEmpty(outDir))

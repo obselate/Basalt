@@ -10,7 +10,7 @@ namespace Basalt.Sdk
         /// <summary>Inode identifier inside the active filesystem session.</summary>
         public readonly uint Inode;
 
-        /// <summary>Entry kind (`1` = regular file, `2` = directory).</summary>
+        /// <summary>Entry kind (`1` = directory, `2` = regular file).</summary>
         public readonly uint Kind;
 
         /// <summary>Byte length for regular files, or entry count for directories.</summary>
@@ -24,7 +24,7 @@ namespace Basalt.Sdk
 
         /// <summary>Initializes a new filesystem stat snapshot.</summary>
         /// <param name="inode">Inode identifier.</param>
-        /// <param name="kind">Entry kind (`1` = file, `2` = directory).</param>
+        /// <param name="kind">Entry kind (`1` = directory, `2` = file).</param>
         /// <param name="length">Byte length or entry count.</param>
         /// <param name="contentHash">Content hash.</param>
         /// <param name="parentInode">Parent directory inode.</param>
@@ -38,10 +38,10 @@ namespace Basalt.Sdk
         }
 
         /// <summary>Gets a value indicating whether this entry is a regular file.</summary>
-        public bool IsFile => Kind == 1U;
+        public bool IsFile => Kind == 2U;
 
         /// <summary>Gets a value indicating whether this entry is a directory.</summary>
-        public bool IsDirectory => Kind == 2U;
+        public bool IsDirectory => Kind == 1U;
     }
 
     /// <summary>Streaming read cursor over an open regular file inode using zero-copy `FsOpReadRange` transfers.</summary>
@@ -339,12 +339,17 @@ namespace Basalt.Sdk
             {
                 return reply.Status;
             }
+            uint resolvedInode = (uint)(reply.Res0 & 0xFFFFFFFFUL);
+            if (resolvedInode == 0U)
+            {
+                return SipServiceProtocol.RpcErrNotFound;
+            }
             stat = new BasaltFsStat(
-                (uint)(reply.Res0 & 0xFFFFFFFFUL),
-                (uint)(reply.Res1 & 0xFFFFFFFFUL),
-                reply.Res2,
+                resolvedInode,
+                (uint)(reply.Res2 & 0xFFFFUL),
+                reply.Res3,
                 0UL,
-                (uint)(reply.Res3 & 0xFFFFFFFFUL));
+                (uint)(reply.Res1 & 0xFFFFFFFFUL));
             return SipServiceProtocol.RpcOk;
         }
 

@@ -243,6 +243,7 @@ public shared class Ring3PeChildLauncher {
 
         let entryRva = uint64(SipAbi.ReadU32(rawBase + optOff + 16UL))
         let imageBase = SipAbi.ReadU64(rawBase + optOff + 24UL)
+        let sizeOfHeaders = uint64(SipAbi.ReadU32(rawBase + optOff + 60UL))
         let targetBase = if preferredBaseOverride != 0UL {
             preferredBaseOverride
         } else {
@@ -331,7 +332,66 @@ public shared class Ring3PeChildLauncher {
         var tracked uint64 = 0UL
         var secIdx uint64 = 0UL
         var loadOk = true
-        while secIdx < sectionCount {
+
+        var hasRvaZero = false
+        var chkIdx uint64 = 0UL
+        while chkIdx < sectionCount {
+            let chkSh = rawBase + secTableOff + (chkIdx * 40UL)
+            if SipAbi.ReadU32(chkSh + 12UL) == 0U {
+                hasRvaZero = true
+                break
+            }
+            chkIdx = chkIdx + 1UL
+        }
+
+        if !hasRvaZero && sizeOfHeaders > 0UL && sectionCount < MaxTrackedSections {
+            var hdrCopy = sizeOfHeaders
+            if hdrCopy > 4096UL {
+                hdrCopy = 4096UL
+            }
+            if hdrCopy > imageBytes {
+                hdrCopy = imageBytes
+            }
+            var hdrVmo uint64 = 0UL
+            var hdrScratch uint64 = 0UL
+            var hdrMapped uint64 = 0UL
+            if SipAbi.VmoCreate(4096UL, out hdrVmo) != 0L {
+                loadOk = false
+            } else {
+                SipAbi.WriteU64(trackedVmosBase + (tracked * 8UL), hdrVmo)
+                tracked = tracked + 1UL
+                if SipAbi.VmoMap(
+                    0UL,
+                    hdrVmo,
+                    SectionScratchBase,
+                    0UL,
+                    4096UL,
+                    SipAbi.ProtReadWrite,
+                    out hdrScratch
+                ) != 0L {
+                    loadOk = false
+                } else {
+                    SipAbi.MemCopy(SectionScratchBase, rawBase, hdrCopy)
+                    SipAbi.MemoryFence()
+                    let hdrUnmapSt = SipAbi.VmoUnmap(0UL, hdrVmo, SectionScratchBase, 0UL, 4096UL)
+                    if hdrUnmapSt != 0L {
+                        loadOk = false
+                    } else if SipAbi.VmoMap(
+                        childTask,
+                        hdrVmo,
+                        targetBase,
+                        0UL,
+                        4096UL,
+                        SipAbi.ProtRead,
+                        out hdrMapped
+                    ) != 0L {
+                        loadOk = false
+                    }
+                }
+            }
+        }
+
+        while loadOk && secIdx < sectionCount {
             let sh = rawBase + secTableOff + (secIdx * 40UL)
             let virtSize = uint64(SipAbi.ReadU32(sh + 8UL))
             let virtRva = uint64(SipAbi.ReadU32(sh + 12UL))
