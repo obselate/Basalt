@@ -16,6 +16,7 @@ namespace Basalt.Kernel.Tests
             VerifySignedBpkgDeterminismAndStructure();
             VerifySurfaceSamTier1BundleDeterminism();
             VerifyIwlwifiTier1BundleDeterminism();
+            VerifyDesktopBundleAndSurfacePro9Requires();
             Console.WriteLine("[HOST-TEST] Suite 23 (FIPS 204 ML-DSA-87 + RFC 8032 Ed448 KAT + BSLTSIG2 .bpkg v2 builder) ok");
         }
 
@@ -309,6 +310,76 @@ namespace Basalt.Kernel.Tests
             Assert(BitConverter.ToUInt32(b1, sigOffset + 8) == BpkgBundleBuilder.TierOfficialRelease, "basalt.iwlwifi expected TierOfficialRelease");
             Assert(BitConverter.ToUInt64(b1, sigOffset + 16) == 1800000100UL, "basalt.iwlwifi timestamp mismatch");
             Assert(BitConverter.ToUInt64(b1, sigOffset + 24) == 1900000000UL, "basalt.iwlwifi Tier-1 delegation expiry mismatch");
+        }
+
+        /// <summary>Verifies deterministic Tier-1 signing for multi-component `basalt.desktop` bundles and `basalt.surface-pro9` declaring `requires`.</summary>
+        private static void VerifyDesktopBundleAndSurfacePro9Requires()
+        {
+            byte[] stubExe = new byte[512];
+            stubExe[0] = (byte)'M';
+            stubExe[1] = (byte)'Z';
+            stubExe[0x40] = (byte)'P';
+            stubExe[0x41] = (byte)'E';
+
+            byte[] desktopMan = Encoding.UTF8.GetBytes(
+                "{\"id\":\"basalt.desktop\",\"version\":\"1.0.0\",\"kind\":\"bundle\",\"auto_start\":true," +
+                "\"components\":[" +
+                "{\"kind\":\"service\",\"service_tag\":\"GPU.VK\",\"auto_start\":true,\"entry_x64\":\"bin/x64/GPUDRV.EXE\",\"capabilities\":[\"pci.display\"]}," +
+                "{\"kind\":\"service\",\"service_tag\":\"UI.COMP\",\"auto_start\":true,\"entry_x64\":\"bin/x64/COMP.EXE\",\"capabilities\":[\"pci.display\",\"ui.window\",\"usb.hid\"]}," +
+                "{\"kind\":\"service\",\"service_tag\":\"UI.SHELL\",\"auto_start\":true,\"entry_x64\":\"bin/x64/SHELL.EXE\",\"capabilities\":[\"ui.window\",\"usb.hid\",\"storage.app\"]}" +
+                "]}");
+
+            byte[] d1 = BpkgBundleBuilder.BuildSignedBundle(
+                [
+                    new BpkgFileEntry("bin/x64/GPUDRV.EXE", stubExe, 1),
+                    new BpkgFileEntry("bin/x64/COMP.EXE", stubExe, 1),
+                    new BpkgFileEntry("bin/x64/SHELL.EXE", stubExe, 1),
+                    new BpkgFileEntry("manifest.json", desktopMan, 0)
+                ],
+                BpkgBundleBuilder.TierOfficialRelease,
+                1800000100UL,
+                1900000000UL,
+                BpkgBundleBuilder.Tier1RelEdSeed,
+                BpkgBundleBuilder.Tier1RelMlSeed,
+                BpkgBundleBuilder.Tier1RootEdSeed,
+                BpkgBundleBuilder.Tier1RootMlSeed,
+                string.Empty);
+
+            byte[] d2 = BpkgBundleBuilder.BuildSignedBundle(
+                [
+                    new BpkgFileEntry("manifest.json", desktopMan, 0),
+                    new BpkgFileEntry("bin/x64/SHELL.EXE", stubExe, 1),
+                    new BpkgFileEntry("bin/x64/COMP.EXE", stubExe, 1),
+                    new BpkgFileEntry("bin/x64/GPUDRV.EXE", stubExe, 1)
+                ],
+                BpkgBundleBuilder.TierOfficialRelease,
+                1800000100UL,
+                1900000000UL,
+                BpkgBundleBuilder.Tier1RelEdSeed,
+                BpkgBundleBuilder.Tier1RelMlSeed,
+                BpkgBundleBuilder.Tier1RootEdSeed,
+                BpkgBundleBuilder.Tier1RootMlSeed,
+                string.Empty);
+
+            Assert(d1.AsSpan().SequenceEqual(d2), "basalt.desktop multi-component bundle must be deterministic");
+            Assert(BitConverter.ToUInt32(d1, 12) == 5U, "basalt.desktop expected 5 entries (3 binaries + manifest + signature)");
+
+            byte[] sp9Man = Encoding.UTF8.GetBytes(
+                "{\"id\":\"basalt.surface-pro9\",\"version\":\"1.0.0\",\"kind\":\"service\",\"service_tag\":\"SVC.SAM\",\"auto_start\":true,\"entry_x64\":\"bin/x64/SURFSAM.EXE\",\"capabilities\":[\"pci.comms\",\"usb.hid\",\"storage.app\"],\"requires\":[\"basalt.iwlwifi\"]}");
+            byte[] sp9 = BpkgBundleBuilder.BuildSignedBundle(
+                [
+                    new BpkgFileEntry("bin/x64/SURFSAM.EXE", stubExe, 1),
+                    new BpkgFileEntry("manifest.json", sp9Man, 0)
+                ],
+                BpkgBundleBuilder.TierOfficialRelease,
+                1800000100UL,
+                1900000000UL,
+                BpkgBundleBuilder.Tier1RelEdSeed,
+                BpkgBundleBuilder.Tier1RelMlSeed,
+                BpkgBundleBuilder.Tier1RootEdSeed,
+                BpkgBundleBuilder.Tier1RootMlSeed,
+                string.Empty);
+            Assert(BitConverter.ToUInt64(sp9, 0) == BpkgBundleBuilder.ArchiveMagic, "basalt.surface-pro9 archive magic mismatch");
         }
 
         /// <summary>Asserts <paramref name="condition"/> and throws on failure.</summary>

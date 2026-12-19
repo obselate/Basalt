@@ -1,0 +1,22 @@
+<Project Sdk="Gsharp.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>Basalt.Verify.PkgFixture</AssemblyName>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Deterministic>true</Deterministic>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
+    <GsharpNoExtensions>true</GsharpNoExtensions>
+    <GsharpNoChannelsRuntime>true</GsharpNoChannelsRuntime>
+    <GsharpNoValuesRuntime>true</GsharpNoValuesRuntime>
+    <GsharpRunSourceGenerators>false</GsharpRunSourceGenerators>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\Sdk\Basalt.Sdk.Abi\Basalt.Sdk.Abi.csproj" />
+    <ProjectReference Include="..\..\Sdk\Basalt.Sdk\Basalt.Sdk.csproj" />
+    <ProjectReference Include="..\..\Base\Basalt.BaseInternal\Basalt.BaseInternal.gsproj" />
+    <ProjectReference Include="..\..\Sdk\Interop\Basalt.Sip.Heap\Basalt.Sip.Heap.csproj" />
+  </ItemGroup>
+</Project>

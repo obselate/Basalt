@@ -3,9 +3,9 @@
   "metrics": {
     "frozenSyscallCount": 15,
     "baseSipCount": 7,
-    "compiledAssemblyCount": 33,
+    "compiledAssemblyCount": 34,
     "hostTestSuiteCount": 25,
-    "trackedProjectCount": 34
+    "trackedProjectCount": 35
   },
   "baseEspFiles": [
     "AHCI.EXE",
@@ -116,16 +116,16 @@
       "role": "PCIe USB xHCI 1.2 host controller, hub, HID.IN input, BLK.USB storage, and NET.USB Ethernet driver"
     },
     {
+      "path": "user/Packages/Basalt.Desktop.Sdk/Basalt.Desktop.Sdk.csproj",
+      "tier": "package",
+      "baseEspBinary": "",
+      "role": "Public C# CLR-compatible Desktop SDK providing BasaltDesktopSession and BasaltWindow clients over UI.COMP and GPU.VK"
+    },
+    {
       "path": "user/Packages/Basalt.Pkg.Iwlwifi/Basalt.Pkg.Iwlwifi.gsproj",
       "tier": "package",
       "baseEspBinary": "",
       "role": "Optional Ring-3 Intel Wi-Fi 6E AX211 and WPA2-Personal CCMP-128 station driver package (SVC.WIFI)"
-    },
-    {
-      "path": "user/Packages/Basalt.Pkg.KeyValueService/Basalt.Pkg.KeyValueService.gsproj",
-      "tier": "package",
-      "baseEspBinary": "",
-      "role": "Reference dual-architecture signed .bpkg dynamic Ring-3 service (SVC.KV)"
     },
     {
       "path": "user/Packages/Basalt.Pkg.SurfaceSam/Basalt.Pkg.SurfaceSam.gsproj",
@@ -234,6 +234,12 @@
       "tier": "verify",
       "baseEspBinary": "",
       "role": "End-to-end Ring-3 system qualification harness (SYSQUAL.EXE)"
+    },
+    {
+      "path": "user/Verify/Basalt.Verify.PkgFixture/Basalt.Verify.PkgFixture.gsproj",
+      "tier": "verify",
+      "baseEspBinary": "",
+      "role": "Verification .bpkg dynamic Ring-3 service and KindApp test fixture (SVC.KV)"
     }
   ],
   "capabilities": [
@@ -939,6 +945,7 @@
       "currentState": "Multi-window Vulkan compositor (UI.COMP) and graphical desktop shell live strictly under user/Packages/ outside the Base ESP.",
       "requirement": "Exclude windowing, compositors, and GUI apps from the Base OS ESP and install them into /pkgs/ as signed .bpkg bundles.",
       "files": [
+        "user/Packages/Basalt.Desktop.Sdk",
         "user/Packages/Basalt.Sip.Compositor",
         "user/Packages/Basalt.Sip.Shell"
       ],
@@ -969,7 +976,6 @@
       "requirement": "Keep foreign OS layers, foreign filesystems, wireless/audio stacks, and dynamic .NET JIT strictly out of the Base OS.",
       "files": [
         "user/Packages/Basalt.Sip.PicoHost",
-        "user/Packages/Basalt.Pkg.KeyValueService",
         "user/Packages/Basalt.Pkg.SurfaceSam",
         "user/Packages/Basalt.Pkg.Iwlwifi"
       ],

@@ -71,6 +71,15 @@ public shared class BpkgProtocol {
     /// Package kind code for an unprivileged Ring-3 filesystem driver.
     public const KindFsDriver uint32 = 3U
 
+    /// Package kind code for a multi-component bundle whose components launch in isolated Ring-3 tasks.
+    public const KindBundle uint32 = 4U
+
+    /// Maximum isolated components permitted inside one multi-component `.bpkg` bundle.
+    public const MaxBundleComponents int32 = 4
+
+    /// Maximum declared package dependencies permitted in `requires[]`.
+    public const MaxPackageRequires int32 = 4
+
     /// Capability bit granting scoped ReadWrite access exclusively to `/apps/<publisher>.<name>/`.
     public const CapStorageApp uint32 = 1U
 
@@ -137,6 +146,9 @@ public shared class BpkgProtocol {
     /// Flag on `DirOpPkgRemove` requesting removal of `/apps/<id>/` mutable app data in addition to `/pkgs/<id>/`.
     public const PkgFlagPurgeAppData uint32 = 2U
 
+    /// Flag on `DirOpPkgInstall` permitting staged installation before declared `requires[]` packages are present.
+    public const PkgFlagAllowMissingDeps uint32 = 4U
+
     /// RPC error code indicating a malformed `.bpkg` header, path traversal, duplicate entry, or SHAKE256 digest mismatch.
     public const RpcErrPkgBadArchive int32 = -19
 
@@ -157,6 +169,9 @@ public shared class BpkgProtocol {
 
     /// RPC error code indicating an invalid `manifest.json` schema, unknown capability, or missing host architecture binary.
     public const RpcErrPkgInvalidManifest int32 = -25
+
+    /// RPC error code indicating one or more required packages listed in `requires[]` are not currently installed.
+    public const RpcErrPkgMissingDep int32 = -28
 
     /// 8-byte little-endian ASCII service tag for the sample packaged key-value service (`SVC.KV`).
     public const ServiceTagSvcKv uint64 = 0x0000564B2E435653UL

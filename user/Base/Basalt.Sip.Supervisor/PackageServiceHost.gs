@@ -98,6 +98,15 @@ public shared class PackageServiceHost {
     /// Reusable parsed manifest container avoiding per-install allocations.
     private var _parsed BpkgParsedManifest = BpkgParsedManifest()
 
+    /// Reusable secondary manifest container for loading installed `KindBundle` component tables from `/pkgs/<id>/manifest.json`.
+    private var _bundleParsed BpkgParsedManifest = BpkgParsedManifest()
+
+    /// Reusable 4,096-byte buffer for reading installed `/pkgs/<id>/manifest.json` files.
+    private var _bundleManBuf[]uint8 = [4096]uint8{}
+
+    /// Reusable 48-byte dependency ID scratch buffer for checking `requires[]` entries.
+    private var _depIdTmp[]uint8 = [48]uint8{}
+
     /// Reusable 2,649-byte pinned publisher hybrid public key staging buffer.
     private var _pinnedPub[]uint8 = [2649]uint8{}
 
@@ -205,6 +214,9 @@ public shared class PackageServiceHost {
 
     /// Per-dynamic-service index into the installed package table.
     private var _svcPkgIdx[]int32 = [8]int32{}
+
+    /// Per-dynamic-service bundle component index (-1 for single-component packages, 0..3 for `KindBundle` components).
+    private var _svcCompIdx[]int32 = [8]int32{}
 
     /// Per-dynamic-service 8-byte ASCII service tag.
     private var _svcTag[]uint64 = [8]uint64{}
@@ -452,10 +464,7 @@ public shared class PackageServiceHost {
             return SipServiceProtocol.RpcErrNotFound
         }
 
-        let svcSlot = FindDynamicServiceByPkgIdx(pkgSlot)
-        if svcSlot >= 0 {
-            StopDynamicServiceSlot(svcSlot, true)
-        }
+        StopAllDynamicServicesForPkg(pkgSlot, true)
 
         RemovePackageFilesOnFs(_idTmp, idLen, (flags & BpkgProtocol.PkgFlagPurgeAppData) != 0U)
         _pkgActive[pkgSlot] = 0U
@@ -1422,12 +1431,17 @@ public shared class PackageServiceHost {
         while s < _svcCap {
             if _svcActive[s] != 0U && _svcLaunchTag[s] == faultingTag {
                 let pkgSlot = _svcPkgIdx[s]
+                let compIdx = _svcCompIdx[s]
                 let prevRestarts = _svcRestarts[s]
                 let consec = _svcConsecFaults[s] + 1U
                 StopDynamicServiceSlot(s, false)
                 if pkgSlot >= 0 && _pkgActive[pkgSlot] != 0U && consec <= MaxConsecFaults {
-                    let ok = StartDynamicServiceForPkg(pkgSlot, prevRestarts + 1U)
-                    let newSlot = FindDynamicServiceByPkgIdx(pkgSlot)
+                    let ok = if compIdx >= 0 {
+                        StartBundleComponentForPkg(pkgSlot, compIdx, prevRestarts + 1U)
+                    } else {
+                        StartDynamicServiceForPkg(pkgSlot, prevRestarts + 1U)
+                    }
+                    let newSlot = FindDynamicServiceByPkgAndComp(pkgSlot, compIdx)
                     if newSlot >= 0 {
                         _svcConsecFaults[newSlot] = if ok {
                             0U
@@ -1918,12 +1932,22 @@ public shared class PackageServiceHost {
             return archSt
         }
 
-        let hostEntryIdx = ResolveHostEntryIndex(baseAddr, _parsed)
-        if hostEntryIdx < 0 {
-            return BpkgProtocol.RpcErrPkgInvalidManifest
+        if _parsed.Kind == BpkgProtocol.KindBundle {
+            if !ValidateBundleComponentEntries(baseAddr, _parsed) {
+                return BpkgProtocol.RpcErrPkgInvalidManifest
+            }
+        } else {
+            let hostEntryIdx = ResolveHostEntryIndex(baseAddr, _parsed)
+            if hostEntryIdx < 0 {
+                return BpkgProtocol.RpcErrPkgInvalidManifest
+            }
+            if !ValidateEntryPeHeader(baseAddr, hostEntryIdx) {
+                return BpkgProtocol.RpcErrPkgInvalidManifest
+            }
         }
-        if !ValidateEntryPeHeader(baseAddr, hostEntryIdx) {
-            return BpkgProtocol.RpcErrPkgInvalidManifest
+
+        if (flags & BpkgProtocol.PkgFlagAllowMissingDeps) == 0U && !VerifyRequiresInstalled(_parsed) {
+            return BpkgProtocol.RpcErrPkgMissingDep
         }
 
         let minTier1Stamp = ReadTier1StampOnFs()
@@ -1967,12 +1991,20 @@ public shared class PackageServiceHost {
             if conflict >= 0 && conflict != existingSlot {
                 return SipServiceProtocol.RpcErrExists
             }
+        } else if _parsed.Kind == BpkgProtocol.KindBundle {
+            var ci int32 = 0
+            while ci < _parsed.ComponentCount {
+                if _parsed.CompKinds[ci] == BpkgProtocol.KindService && _parsed.CompServiceTags[ci] != 0UL {
+                    let conflict = FindPackageByServiceTag(_parsed.CompServiceTags[ci])
+                    if conflict >= 0 && conflict != existingSlot {
+                        return SipServiceProtocol.RpcErrExists
+                    }
+                }
+                ci = ci + 1
+            }
         }
 
-        let runningSlot = FindDynamicServiceByPkgIdx(existingSlot)
-        if runningSlot >= 0 {
-            StopDynamicServiceSlot(runningSlot, true)
-        }
+        StopAllDynamicServicesForPkg(existingSlot, true)
 
         if _parsed.Tier == BpkgProtocol.TierPublisher && (!hasPinnedPub || rotatedPub) {
             BpkgArchiveAndManifest.CopySignerHybridPub(baseAddr, _parsed.SigFileOffset, _newSignerPub)
@@ -1998,8 +2030,9 @@ public shared class PackageServiceHost {
         }
         SyncFsVolume()
 
-        if _parsed.Kind == BpkgProtocol.KindService && _parsed.AutoStart != 0U {
-            if !StartDynamicServiceForPkg(existingSlot, 0U) {
+        if (_parsed.Kind == BpkgProtocol.KindService || _parsed.Kind == BpkgProtocol.KindBundle) &&
+            _parsed.AutoStart != 0U {
+            if !StartDynamicServicesForPkg(existingSlot) {
                 return SipServiceProtocol.RpcErrIo
             }
         }
@@ -2011,22 +2044,131 @@ public shared class PackageServiceHost {
         return SipServiceProtocol.RpcOk
     }
 
+    /// Launches all auto-start services belonging to installed package <paramref name="pkgSlot"/> (single task for `KindService`, or one isolated Ring-3 task per auto-start component for `KindBundle`).
+    /// @param pkgSlot Installed package table index.
+    /// @returns True when all eligible services started cleanly.
+    private func StartDynamicServicesForPkg(pkgSlot int32) bool {
+        if pkgSlot < 0 || pkgSlot >= _pkgCap || _pkgActive[pkgSlot] == 0U {
+            return false
+        }
+        if _pkgKinds[pkgSlot] == BpkgProtocol.KindBundle {
+            if !LoadInstalledBundleManifest(pkgSlot) {
+                return false
+            }
+            var startedAny = false
+            var c int32 = 0
+            while c < _bundleParsed.ComponentCount {
+                if _bundleParsed.CompKinds[c] == BpkgProtocol.KindService && _bundleParsed.CompAutoStarts[c] != 0U {
+                    if !StartBundleComponentFromParsed(pkgSlot, c, 0U) {
+                        StopAllDynamicServicesForPkg(pkgSlot, false)
+                        return false
+                    }
+                    startedAny = true
+                }
+                c = c + 1
+            }
+            return startedAny
+        }
+        return StartDynamicServiceForPkg(pkgSlot, 0U)
+    }
+
+    /// Stops every active dynamic service slot owned by installed package <paramref name="pkgSlot"/>.
+    /// @param pkgSlot Installed package table index.
+    /// @param graceful True to send `CtrlOpShutdown` before revoking handles.
+    private func StopAllDynamicServicesForPkg(pkgSlot int32, graceful bool) void {
+        var s int32 = 0
+        while s < _svcCap {
+            if _svcActive[s] != 0U && _svcPkgIdx[s] == pkgSlot {
+                StopDynamicServiceSlot(s, graceful)
+            }
+            s = s + 1
+        }
+    }
+
+    /// Launches a single isolated component <paramref name="compIdx"/> from an installed `KindBundle` package.
+    /// @param pkgSlot Installed package table index.
+    /// @param compIdx Zero-based bundle component index (0..3).
+    /// @param initialRestarts Cumulative restart count for this component instance.
+    /// @returns True when the component initialized and signaled ready.
+    private func StartBundleComponentForPkg(pkgSlot int32, compIdx int32, initialRestarts uint32) bool {
+        if !LoadInstalledBundleManifest(pkgSlot) {
+            return false
+        }
+        return StartBundleComponentFromParsed(pkgSlot, compIdx, initialRestarts)
+    }
+
+    /// Launches component <paramref name="compIdx"/> using the already loaded <see cref="_bundleParsed"/> manifest.
+    /// @param pkgSlot Installed package table index.
+    /// @param compIdx Zero-based bundle component index (0..3).
+    /// @param initialRestarts Cumulative restart count.
+    /// @returns True when the component initialized cleanly.
+    private func StartBundleComponentFromParsed(pkgSlot int32, compIdx int32, initialRestarts uint32) bool {
+        if compIdx < 0 || compIdx >= _bundleParsed.ComponentCount {
+            return false
+        }
+        var exeInode uint32 = 0U
+        var exeBytes uint64 = 0UL
+        if !LookupBundleComponentEntryInode(pkgSlot, compIdx, out exeInode, out exeBytes) ||
+            exeInode == 0U ||
+            exeBytes < 128UL {
+            return false
+        }
+        return StartDynamicServiceWithParams(
+            pkgSlot,
+            compIdx,
+            _bundleParsed.CompServiceTags[compIdx],
+            _bundleParsed.CompCaps[compIdx],
+            exeInode,
+            exeBytes,
+            initialRestarts
+        )
+    }
+
     /// Launches a dynamic Ring-3 PE32+ service directly from `/pkgs/<id>/<host_entry>` on BasaltFS v2 with filtered SUP.DIR and optional scoped `/apps/<id>` storage session.
-    /// @param pkgSlot Installed package table index (0..15).
+    /// @param pkgSlot Installed package table index.
     /// @param initialRestarts Cumulative restart count recorded for this service instance.
     /// @returns True when the dynamic service initialized and signaled ready on its control ring.
     private func StartDynamicServiceForPkg(pkgSlot int32, initialRestarts uint32) bool {
         if pkgSlot < 0 || pkgSlot >= _pkgCap || _pkgActive[pkgSlot] == 0U {
             return false
         }
-        let slot = FindFreeDynamicServiceSlot()
-        if slot < 0 {
-            return false
-        }
-
         var exeInode uint32 = 0U
         var exeBytes uint64 = 0UL
         if !LookupInstalledEntryInode(pkgSlot, out exeInode, out exeBytes) || exeInode == 0U || exeBytes < 128UL {
+            return false
+        }
+        return StartDynamicServiceWithParams(
+            pkgSlot,
+            -1,
+            _pkgSvcTags[pkgSlot],
+            _pkgCaps[pkgSlot],
+            exeInode,
+            exeBytes,
+            initialRestarts
+        )
+    }
+
+    /// Shared isolated dynamic Ring-3 PE32+ service launcher parameterized by service tag, capability mask, and binary inode.
+    /// @param pkgSlot Installed package table index.
+    /// @param compIdx Bundle component index (-1 for single-component packages, 0..3 for bundle components).
+    /// @param serviceTag 8-byte ASCII service tag exposed by this task.
+    /// @param svcCaps Static capability bitmask granted exclusively to this task.
+    /// @param exeInode BasaltFS file inode of the PE32+ executable.
+    /// @param exeBytes Exact byte length of the PE32+ executable.
+    /// @param initialRestarts Cumulative restart count.
+    /// @returns True when the service initialized and signaled ready.
+    private func StartDynamicServiceWithParams(
+        pkgSlot int32,
+        compIdx int32,
+        serviceTag uint64,
+        svcCaps uint32,
+        exeInode uint32,
+        exeBytes uint64,
+        initialRestarts uint32
+    ) bool {
+        let _ = exeBytes
+        let slot = FindFreeDynamicServiceSlot()
+        if slot < 0 {
             return false
         }
 
@@ -2083,8 +2225,8 @@ public shared class PackageServiceHost {
         }
 
         SipAbi.MemZero(ctrlRingVaddr, 4096UL)
-        SipAbi.WriteU64(ctrlRingVaddr + 0x10UL, uint64(_pkgCaps[pkgSlot]))
-        SipAbi.WriteU64(ctrlRingVaddr + 0x18UL, _pkgSvcTags[pkgSlot])
+        SipAbi.WriteU64(ctrlRingVaddr + 0x10UL, uint64(svcCaps))
+        SipAbi.WriteU64(ctrlRingVaddr + 0x18UL, serviceTag)
         let bootInfoAddr = ServiceBus.GetBootInfoVaddr()
         let rawTsc = if bootInfoAddr != 0UL {
             SipAbi.ReadU64(bootInfoAddr + 0x10UL)
@@ -2104,7 +2246,7 @@ public shared class PackageServiceHost {
         var scopedAppEp uint64 = 0UL
         var scopedAppRingVmo uint64 = 0UL
         var scopedAppRingGrant uint64 = 0UL
-        let grantStorage = (_pkgCaps[pkgSlot] & BpkgProtocol.CapStorageApp) != 0U
+        let grantStorage = (svcCaps & BpkgProtocol.CapStorageApp) != 0U
         if grantStorage {
             if !MintScopedAppFsSession(pkgSlot, out scopedAppEp, out scopedAppRingVmo, out scopedAppRingGrant) {
                 let _ = SipAbi.CapRevoke(exeRoVmo, 1UL)
@@ -2169,9 +2311,10 @@ public shared class PackageServiceHost {
 
         _svcActive[slot] = 1U
         _svcPkgIdx[slot] = pkgSlot
-        _svcTag[slot] = _pkgSvcTags[pkgSlot]
+        _svcCompIdx[slot] = compIdx
+        _svcTag[slot] = serviceTag
         _svcLaunchTag[slot] = launchTag
-        _svcCaps[slot] = _pkgCaps[pkgSlot]
+        _svcCaps[slot] = svcCaps
         _svcHealthy[slot] = 0U
         _svcRestarts[slot] = initialRestarts
         _svcSessions[slot] = 0U
@@ -2324,6 +2467,7 @@ public shared class PackageServiceHost {
             _svcTrackedCount[slot] = 0UL
         }
         _svcPkgIdx[slot] = -1
+        _svcCompIdx[slot] = -1
         _svcTag[slot] = 0UL
         _svcLaunchTag[slot] = 0UL
         _svcCaps[slot] = 0U
@@ -2542,8 +2686,9 @@ public shared class PackageServiceHost {
             return
         }
 
-        if _pkgKinds[slot] == BpkgProtocol.KindService && _pkgAutoStart[slot] != 0U {
-            let _ = StartDynamicServiceForPkg(slot, 0U)
+        if (_pkgKinds[slot] == BpkgProtocol.KindService || _pkgKinds[slot] == BpkgProtocol.KindBundle) &&
+            _pkgAutoStart[slot] != 0U {
+            let _ = StartDynamicServicesForPkg(slot)
         }
     }
 
@@ -3083,6 +3228,142 @@ public shared class PackageServiceHost {
             return false
         }
         return SipAbi.ReadU16(img + peOff + 4UL) == _hostMachine
+    }
+
+    /// Verifies that every package identifier listed in `requires[]` is currently installed.
+    /// @param parsed Validated manifest metadata.
+    /// @returns True when all required packages are installed.
+    private func VerifyRequiresInstalled(parsed BpkgParsedManifest) bool {
+        var r int32 = 0
+        while r < parsed.RequiresCount {
+            let depLen = parsed.RequiresLens[r]
+            if depLen <= 0 || depLen > 48 {
+                return false
+            }
+            let baseOff = r * 48
+            var k int32 = 0
+            while k < depLen {
+                _depIdTmp[k] = parsed.RequiresIds[baseOff + k]
+                k = k + 1
+            }
+            if FindInstalledPackageSlot(_depIdTmp, depLen) < 0 {
+                return false
+            }
+            r = r + 1
+        }
+        return true
+    }
+
+    /// Validates that every component inside a `KindBundle` archive has a valid host PE32+ executable.
+    /// @param baseAddr Mapped `.bpkg` archive virtual base address.
+    /// @param parsed Validated bundle manifest.
+    /// @returns True when every component binary is present and targets <see cref="_hostMachine"/>.
+    private func ValidateBundleComponentEntries(baseAddr uint64, parsed BpkgParsedManifest) bool {
+        if parsed.ComponentCount < 1 || parsed.ComponentCount > BpkgProtocol.MaxBundleComponents {
+            return false
+        }
+        var c int32 = 0
+        while c < parsed.ComponentCount {
+            let entryLen = if _hostMachine == 0xAA64U {
+                parsed.CompEntryArm64Lens[c]
+            } else {
+                parsed.CompEntryX64Lens[c]
+            }
+            if entryLen <= 0 || entryLen > 64 {
+                return false
+            }
+            let baseOff = c * 64
+            var k int32 = 0
+            while k < entryLen {
+                _pathBuf[k] = if _hostMachine == 0xAA64U {
+                    parsed.CompEntryArm64[baseOff + k]
+                } else {
+                    parsed.CompEntryX64[baseOff + k]
+                }
+                k = k + 1
+            }
+            let entIdx = BpkgArchiveAndManifest.FindEntryByPath(baseAddr, parsed.FileCount, _pathBuf, entryLen)
+            if entIdx < 0 || !ValidateEntryPeHeader(baseAddr, entIdx) {
+                return false
+            }
+            c = c + 1
+        }
+        return true
+    }
+
+    /// Reads and parses `/pkgs/<id>/manifest.json` for installed bundle <paramref name="pkgSlot"/> into <see cref="_bundleParsed"/>.
+    /// @param pkgSlot Installed package table slot index.
+    /// @returns True when the bundle manifest was read and parsed cleanly.
+    private func LoadInstalledBundleManifest(pkgSlot int32) bool {
+        var pLen int32 = 0
+        AppendLiteral(_pathBuf, ref pLen, 128, "/pkgs/")
+        AppendPool(_pathBuf, ref pLen, 128, _pkgIds, pkgSlot * 48, _pkgIdLens[pkgSlot])
+        AppendLiteral(_pathBuf, ref pLen, 128, "/manifest.json")
+        let manIno = LookupPathSlice(_pathBuf, 0, pLen)
+        if manIno == 0U {
+            return false
+        }
+        var readLen int32 = 0
+        if !FsReadSmallFileByInode(manIno, _bundleManBuf, 4096, out readLen) || readLen <= 0 {
+            return false
+        }
+        let parseSt = BpkgArchiveAndManifest.ParseManifestBytes(_bundleManBuf, readLen, _bundleParsed)
+        return parseSt == SipServiceProtocol.RpcOk
+    }
+
+    /// Looks up the installed host executable inode for component <paramref name="compIdx"/> of <see cref="_bundleParsed"/>.
+    /// @param pkgSlot Installed package table slot index.
+    /// @param compIdx Zero-based bundle component index.
+    /// @param outInode Receives regular file inode on success.
+    /// @param outBytes Receives exact file byte length on success.
+    /// @returns True when the component executable file exists.
+    private func LookupBundleComponentEntryInode(
+        pkgSlot int32,
+        compIdx int32,
+        out outInode uint32,
+        out outBytes uint64
+    ) bool {
+        outInode = 0U
+        outBytes = 0UL
+        var pLen int32 = 0
+        AppendLiteral(_pathBuf, ref pLen, 128, "/pkgs/")
+        AppendPool(_pathBuf, ref pLen, 128, _pkgIds, pkgSlot * 48, _pkgIdLens[pkgSlot])
+        AppendLiteral(_pathBuf, ref pLen, 128, "/")
+        if _hostMachine == 0xAA64U {
+            let eLen = _bundleParsed.CompEntryArm64Lens[compIdx]
+            if eLen <= 0 {
+                return false
+            }
+            AppendPool(_pathBuf, ref pLen, 128, _bundleParsed.CompEntryArm64, compIdx * 64, eLen)
+        } else {
+            let eLen = _bundleParsed.CompEntryX64Lens[compIdx]
+            if eLen <= 0 {
+                return false
+            }
+            AppendPool(_pathBuf, ref pLen, 128, _bundleParsed.CompEntryX64, compIdx * 64, eLen)
+        }
+        var kind uint32 = 0U
+        let ino = LookupPathSliceDetailed(_pathBuf, 0, pLen, out kind, out outBytes)
+        if ino == 0U || kind != 2U {
+            return false
+        }
+        outInode = ino
+        return true
+    }
+
+    /// Locates the active dynamic service slot matching both <paramref name="pkgIdx"/> and <paramref name="compIdx"/>.
+    /// @param pkgIdx Installed package table index.
+    /// @param compIdx Bundle component index (-1 for single-component packages).
+    /// @returns Dynamic service slot index, or -1 when not running.
+    private func FindDynamicServiceByPkgAndComp(pkgIdx int32, compIdx int32) int32 {
+        var s int32 = 0
+        while s < _svcCap {
+            if _svcActive[s] != 0U && _svcPkgIdx[s] == pkgIdx && _svcCompIdx[s] == compIdx {
+                return s
+            }
+            s = s + 1
+        }
+        return -1
     }
 
     /// Looks up the installed host executable inode and byte length under `/pkgs/<id>/<host_entry>`.
@@ -4194,6 +4475,7 @@ public shared class PackageServiceHost {
         }
         _svcActive = GrowU32Array(_svcActive, oldCap, newCap)
         _svcPkgIdx = GrowI32Array(_svcPkgIdx, oldCap, newCap)
+        _svcCompIdx = GrowI32Array(_svcCompIdx, oldCap, newCap)
         _svcTag = GrowU64Array(_svcTag, oldCap, newCap)
         _svcLaunchTag = GrowU64Array(_svcLaunchTag, oldCap, newCap)
         _svcCaps = GrowU32Array(_svcCaps, oldCap, newCap)

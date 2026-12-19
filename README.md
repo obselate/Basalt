@@ -21,7 +21,7 @@ The Shippable Base OS ESP contains strictly one architecture kernel (`BOOTX64.EF
 | **Networking** | `virtio-net`, Intel `e1000e`/`igb`/`igc`, Realtek `RTL8111`/`8168`/`8125`, and USB Ethernet (`CDC-ECM`/`NCM`/`RTL8153`), IPv4/DHCPv4, DNS (`A`/`AAAA`), reliable TCP, pure-G# TLS 1.3 (`X25519`, `ChaCha20-Poly1305`, `AES-128-GCM`), HTTPS |
 | **Packages and Installer** | Hybrid `Ed25519 + ML-DSA-65` (FIPS 204) signed `.bpkg` v1 bundles, dynamic `SUPERVISOR.EXE` service hosting and crash respawn, deterministic PE32+ Authenticode + UEFI Secure Boot (`PK`/`KEK`/`db`), non-destructive A/B dual-boot USB installer (`Boot005A`, `BASALT.PREV` fallback), read-only `profile=hwcheck` |
 | **Optional Packages** | Ring-3 Vulkan GPU capsule (`GPUDRV.EXE`), multi-window compositor (`COMP.EXE`), graphical shell (`SHELL.EXE`), and Drawbridge `PICOHOST.EXE` running unmodified Linux `ELF64` and Win64 `PE32+` apps |
-| **Verification Pipeline** | `25` dual-target host test suites (`100,000`-step ABI model checker, `50,000`-step seeded fuzzer, adversarial ACPI/crypto/installer tests), `33` assemblies at 100% XML-doc coverage, `/Brepro` determinism, Ring-0 vector audit, `InvariantCodeAudit`, `BaseOsCatalogAudit` (`docs/base-os-catalog.json`), and dual-arch `x86_64` + `ARM64` QEMU suites |
+| **Verification Pipeline** | `25` dual-target host test suites (`100,000`-step ABI model checker, `50,000`-step seeded fuzzer, adversarial ACPI/crypto/installer tests), `34` assemblies at 100% XML-doc coverage, `/Brepro` determinism, Ring-0 vector audit, `InvariantCodeAudit`, `BaseOsCatalogAudit` (`docs/base-os-catalog.json`), and dual-arch `x86_64` + `ARM64` QEMU suites |
 
 ## Prerequisites
 

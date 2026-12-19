@@ -1,5 +1,6 @@
 package Basalt.Pkg.SurfaceSam
 
+import Basalt.Sdk
 import Basalt.Sdk.Abi
 import Basalt.Sip.Common
 import System.Runtime.InteropServices
@@ -54,11 +55,11 @@ public shared class SurfaceSamProgram {
     /// Resolved inode of `/apps/<id>/data` inside the scoped session.
     private var _dataDirIno uint32 = 0U
 
-    /// Connected HID.IN client endpoint handle, or 0.
-    private var _hidEp uint64 = 0UL
+    /// Connected HID.IN client session backed by `Basalt.Sdk.ServiceSession`, or nil.
+    private var _hidSession ServiceSession? = nil
 
-    /// Backing 4 KB ring VMO handle for the connected HID.IN session, or 0.
-    private var _hidRingVmo uint64 = 0UL
+    /// Attached `SUP.DIR` session facade wrapping `_dirEp`, or nil.
+    private var _dirSession ServiceSession? = nil
 
     /// Granted capability bitmask reported by Supervisor at `CtrlRingBase + 0x10UL`.
     private var _grantedCaps uint64 = 0UL
@@ -138,6 +139,8 @@ public shared class SurfaceSamProgram {
             _dataDirIno = ResolveDataDirInode()
         }
 
+        _dirSession = ServiceSession.Attach(_dirEp, DirRingBase, false)
+
         LpssDesignWareUart.ResetState()
         SshProtocol.Reset()
         SurfaceHidTranslator.Reset()
@@ -150,7 +153,13 @@ public shared class SurfaceSamProgram {
 
         SshProtocol.Reset()
         SurfaceHidTranslator.Reset()
-        SurfaceHidTranslator.BindHidSink(_hidEp, HidRingBase)
+        let hs = _hidSession
+        let hidSinkEp = if hs != nil {
+            hs.Endpoint
+        } else {
+            0UL
+        }
+        SurfaceHidTranslator.BindHidSink(hidSinkEp, HidRingBase)
 
         if (_grantedCaps & uint64(PackageCapability.PciComms)) != 0UL {
             let _ = LpssDesignWareUart.TryAcquireAndInitialize(_dirEp, DirRingBase, ref _reqId, _tscHz)
@@ -395,84 +404,13 @@ public shared class SurfaceSamProgram {
         return ok
     }
 
-    /// Connects to the Base OS `HID.IN` service via Supervisor's filtered SUP.DIR endpoint.
+    /// Connects to Base OS `HID.IN` via `Basalt.Sdk.ServiceSession.ConnectOrNull`.
     private func ConnectHidInService() void {
-        var ringVmo uint64 = 0UL
-        var srvEp uint64 = 0UL
-        var cliEp uint64 = 0UL
-        var srvGrant uint64 = 0UL
-        var mapped uint64 = 0UL
-        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
-        if SipAbi.VmoCreate(4096UL, out ringVmo) != 0L || SipAbi.VmoMap(
-            0UL,
-            ringVmo,
-            HidRingBase,
-            0UL,
-            4096UL,
-            SipAbi.ProtReadWrite,
-            out mapped
-        ) != 0L ||
-            SipAbi.ChannelCreate(ringVmo, 16UL, out srvEp, out cliEp) != 0L || SipAbi.VmoGrant(
-            ringVmo,
-            rwGrant,
-            out srvGrant
-        ) != 0L {
-            if srvEp != 0UL {
-                let _ = SipAbi.CapRevoke(srvEp, 0UL)
-            }
-            if cliEp != 0UL {
-                let _ = SipAbi.CapRevoke(cliEp, 0UL)
-            }
-            if srvGrant != 0UL {
-                let _ = SipAbi.CapRevoke(srvGrant, 1UL)
-            }
-            if ringVmo != 0UL {
-                let _ = SipAbi.VmoUnmap(0UL, ringVmo, HidRingBase, 0UL, 4096UL)
-                let _ = SipAbi.CapRevoke(ringVmo, 1UL)
-            }
+        let dir = _dirSession
+        if dir == nil {
             return
         }
-
-        SipServiceProtocol.InitSessionRing(HidRingBase, 1U)
-        if !SipServiceProtocol.SendHandleBlocking(_dirEp, srvEp) || !SipServiceProtocol.SendHandleBlocking(
-            _dirEp,
-            srvGrant
-        ) {
-            let _ = SipAbi.CapRevoke(cliEp, 0UL)
-            let _ = SipAbi.VmoUnmap(0UL, ringVmo, HidRingBase, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
-            return
-        }
-
-        var r0 uint64 = 0UL
-        var r1 uint64 = 0UL
-        var r2 uint64 = 0UL
-        var r3 uint64 = 0UL
-        let st = SipServiceProtocol.CallSessionBlocking(
-            _dirEp,
-            DirRingBase,
-            SipServiceProtocol.DirOpConnect,
-            0U,
-            NextReqId(),
-            InputNetworkProtocol.ServiceTagHidIn,
-            0UL,
-            0UL,
-            0UL,
-            0UL,
-            0UL,
-            out r0,
-            out r1,
-            out r2,
-            out r3
-        )
-        if st != SipServiceProtocol.RpcOk {
-            let _ = SipAbi.CapRevoke(cliEp, 0UL)
-            let _ = SipAbi.VmoUnmap(0UL, ringVmo, HidRingBase, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
-            return
-        }
-        _hidEp = cliEp
-        _hidRingVmo = ringVmo
+        _hidSession = ServiceSession.ConnectOrNull(dir, ServiceTags.HidIn, HidRingBase)
     }
 
     /// Drains pending Supervisor control requests (`CtrlOpAcceptClient` and `CtrlOpShutdown`).
@@ -630,7 +568,7 @@ public shared class SurfaceSamProgram {
                 if SurfaceHidTranslator.TouchpadReady {
                     flags = flags | 8UL
                 }
-                if _hidEp != 0UL {
+                if _hidSession != nil {
                     flags = flags | 16UL
                 }
                 r0 = flags | (uint64(LpssDesignWareUart.LeasedVidDid) << 32)
@@ -746,7 +684,7 @@ public shared class SurfaceSamProgram {
         AppendAscii(" touch_ready=", ref pos)
         AppendBoolDigit(SurfaceHidTranslator.TouchpadReady, ref pos)
         AppendAscii(" hid_ep=", ref pos)
-        AppendBoolDigit(_hidEp != 0UL, ref pos)
+        AppendBoolDigit(_hidSession != nil, ref pos)
         AppendAscii("\nrx_ok=", ref pos)
         AppendDec64(SshProtocol.RxFramesOk, ref pos)
         AppendAscii(" crc_err=", ref pos)
@@ -1002,15 +940,12 @@ public shared class SurfaceSamProgram {
         }
         LpssDesignWareUart.Shutdown()
         SurfaceHidTranslator.BindHidSink(0UL, 0UL)
-        if _hidEp != 0UL {
-            let _ = SipAbi.CapRevoke(_hidEp, 0UL)
-            _hidEp = 0UL
+        let hs = _hidSession
+        if hs != nil {
+            hs.Dispose()
+            _hidSession = nil
         }
-        if _hidRingVmo != 0UL {
-            let _ = SipAbi.VmoUnmap(0UL, _hidRingVmo, HidRingBase, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(_hidRingVmo, 1UL)
-            _hidRingVmo = 0UL
-        }
+        _dirSession = nil
         if waitVmo != 0UL {
             let _ = SipAbi.VmoUnmap(0UL, waitVmo, WaitArrayBase, 0UL, 4096UL)
             let _ = SipAbi.CapRevoke(waitVmo, 1UL)
