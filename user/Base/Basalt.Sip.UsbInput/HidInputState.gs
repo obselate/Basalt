@@ -55,8 +55,12 @@ public shared class HidInputState {
     /// Write tail index into <see cref="_keyEvtRing"/>.
     private var _keyEvtTail uint32 = 0U
 
+    /// Active keyboard layout identifier (`KeyboardLayouts.LayoutUs`..`LayoutDvorak`).
+    public var ActiveKeymap uint32 = KeyboardLayouts.LayoutUs
+
     /// Resets all aggregated HID counters, cursor bounds, and queued events on service startup.
     public func Reset() void {
+        ActiveKeymap = KeyboardLayouts.LayoutUs
         EnumeratedMask = 0U
         KbdSlot = 0U
         MouseSlot = 0U
@@ -334,195 +338,13 @@ public shared class HidInputState {
         return true
     }
 
-    /// Translates a standard USB HID Keyboard Usage ID (Page 0x07) into an ASCII byte or special navigation key code.
+    /// Translates a standard USB HID Keyboard Usage ID (Page 0x07) using the active keyboard layout into an ASCII byte or special navigation key code.
     /// @param usage USB HID usage code (Page 0x07).
     /// @param shifted True when Left or Right Shift is held.
     /// @returns Printable ASCII byte, control key, special key code (0x101..0x109), or 0 for unmapped usages.
-    public func TranslateHidUsage(usage uint32, shifted bool) uint32 {
-        if usage >= 0x04U && usage <= 0x1DU {
-            let baseChar = if shifted {
-                0x41U
-            } else {
-                0x61U
-            }
-            return baseChar + (usage - 0x04U)
-        }
-        if usage >= 0x1EU && usage <= 0x27U {
-            if !shifted {
-                if usage == 0x27U {
-                    return 0x30U
-                }
-                return 0x31U + (usage - 0x1EU)
-            }
-            if usage == 0x1EU {
-                return 0x21U
-            }
-            if usage == 0x1FU {
-                return 0x40U
-            }
-            if usage == 0x20U {
-                return 0x23U
-            }
-            if usage == 0x21U {
-                return 0x24U
-            }
-            if usage == 0x22U {
-                return 0x25U
-            }
-            if usage == 0x23U {
-                return 0x5EU
-            }
-            if usage == 0x24U {
-                return 0x26U
-            }
-            if usage == 0x25U {
-                return 0x2AU
-            }
-            if usage == 0x26U {
-                return 0x28U
-            }
-            return 0x29U
-        }
-        if usage == 0x28U || usage == 0x58U {
-            return 0x0AU
-        }
-        if usage == 0x29U {
-            return 0x1BU
-        }
-        if usage == 0x2AU {
-            return 0x08U
-        }
-        if usage == 0x2BU {
-            return 0x09U
-        }
-        if usage == 0x2CU {
-            return 0x20U
-        }
-        if usage == 0x2DU {
-            return if shifted {
-                0x5FU
-            } else {
-                0x2DU
-            }
-        }
-        if usage == 0x2EU {
-            return if shifted {
-                0x2BU
-            } else {
-                0x3DU
-            }
-        }
-        if usage == 0x2FU {
-            return if shifted {
-                0x7BU
-            } else {
-                0x5BU
-            }
-        }
-        if usage == 0x30U {
-            return if shifted {
-                0x7DU
-            } else {
-                0x5DU
-            }
-        }
-        if usage == 0x31U {
-            return if shifted {
-                0x7CU
-            } else {
-                0x5CU
-            }
-        }
-        if usage == 0x33U {
-            return if shifted {
-                0x3AU
-            } else {
-                0x3BU
-            }
-        }
-        if usage == 0x34U {
-            return if shifted {
-                0x22U
-            } else {
-                0x27U
-            }
-        }
-        if usage == 0x35U {
-            return if shifted {
-                0x7EU
-            } else {
-                0x60U
-            }
-        }
-        if usage == 0x36U {
-            return if shifted {
-                0x3CU
-            } else {
-                0x2CU
-            }
-        }
-        if usage == 0x37U {
-            return if shifted {
-                0x3EU
-            } else {
-                0x2EU
-            }
-        }
-        if usage == 0x38U {
-            return if shifted {
-                0x3FU
-            } else {
-                0x2FU
-            }
-        }
-        if usage == 0x4AU {
-            return InputNetworkProtocol.KeyHome
-        }
-        if usage == 0x4BU {
-            return InputNetworkProtocol.KeyPageUp
-        }
-        if usage == 0x4CU {
-            return InputNetworkProtocol.KeyDelete
-        }
-        if usage == 0x4DU {
-            return InputNetworkProtocol.KeyEnd
-        }
-        if usage == 0x4EU {
-            return InputNetworkProtocol.KeyPageDown
-        }
-        if usage == 0x4FU {
-            return InputNetworkProtocol.KeyRight
-        }
-        if usage == 0x50U {
-            return InputNetworkProtocol.KeyLeft
-        }
-        if usage == 0x51U {
-            return InputNetworkProtocol.KeyDown
-        }
-        if usage == 0x52U {
-            return InputNetworkProtocol.KeyUp
-        }
-        if usage == 0x54U {
-            return 0x2FU
-        }
-        if usage == 0x55U {
-            return 0x2AU
-        }
-        if usage == 0x56U {
-            return 0x2DU
-        }
-        if usage == 0x57U {
-            return 0x2BU
-        }
-        if usage >= 0x59U && usage <= 0x61U {
-            return 0x31U + (usage - 0x59U)
-        }
-        if usage == 0x62U {
-            return 0x30U
-        }
-        if usage == 0x63U {
-            return 0x2EU
-        }
-        return 0U
-    }
+    public func TranslateHidUsage(usage uint32, shifted bool) uint32 -> KeyboardLayouts.TranslateHidUsage(
+        ActiveKeymap,
+        usage,
+        shifted
+    )
 }

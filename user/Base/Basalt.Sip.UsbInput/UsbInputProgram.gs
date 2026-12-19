@@ -713,6 +713,26 @@ public shared class UsbInputProgram {
                     0UL,
                     0UL
                 )
+            } else if op == InputNetworkProtocol.HidOpSetKeymap {
+                var stKm = SipServiceProtocol.RpcOk
+                if (fl & 1U) != 0U {
+                    let kmId = uint32(a0 & 0xFFFFFFFFUL)
+                    if kmId < KeyboardLayouts.LayoutCount {
+                        HidInputState.ActiveKeymap = kmId
+                    } else {
+                        stKm = SipServiceProtocol.RpcErrInvalid
+                    }
+                }
+                let _ = SipServiceProtocol.PushResponseAndSignal(
+                    ep,
+                    ring,
+                    stKm,
+                    reqId,
+                    uint64(HidInputState.ActiveKeymap),
+                    uint64(KeyboardLayouts.LayoutCount),
+                    0UL,
+                    0UL
+                )
             } else {
                 let _ = SipServiceProtocol.PushResponseAndSignal(
                     ep,
