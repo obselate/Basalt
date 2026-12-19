@@ -1,5 +1,6 @@
 package Basalt.Pkg.Iwlwifi
 
+import Basalt.Sdk
 import Basalt.Sip.Common
 
 /// Pure-G# IEEE 802.11i WPA2-Personal cryptographic primitives providing SHA-1, HMAC-SHA1, PBKDF2-HMAC-SHA1, PRF-384, RFC 3394 AES-128 Key Wrap/Unwrap, and AES-128-CCMP MPDU encryption and decryption.
@@ -955,7 +956,7 @@ public shared class Wpa2Crypto {
             _ccmpMic[m] = _ccmpX[m] ^ _ccmpS[m]
             m = m + 1
         }
-        if !BpkgShaAndEd25519.ConstantTimeEquals(_ccmpMic, 0, mpdu, cipherOff + plainLen, 8) {
+        if !BasaltCrypto.ConstantTimeEquals(_ccmpMic, 0, mpdu, cipherOff + plainLen, 8) {
             return 0
         }
 
@@ -1015,7 +1016,7 @@ public shared class Wpa2Crypto {
             _stWrap[23] != 0xE5U {
             return false
         }
-        if !AesKeyUnwrap128(kek, _stWrap, 0, 24, _stUnwrap, 0) || !BpkgShaAndEd25519.ConstantTimeEquals(
+        if !AesKeyUnwrap128(kek, _stWrap, 0, 24, _stUnwrap, 0) || !BasaltCrypto.ConstantTimeEquals(
             _stUnwrap,
             0,
             keyData,
@@ -1089,7 +1090,7 @@ public shared class Wpa2Crypto {
             out decKeyId,
             out replayRej
         )
-        if decLen != 24 || decPn != 1UL || decKeyId != 0U || replayRej || !BpkgShaAndEd25519.ConstantTimeEquals(
+        if decLen != 24 || decPn != 1UL || decKeyId != 0U || replayRej || !BasaltCrypto.ConstantTimeEquals(
             _stPlain,
             0,
             msg,

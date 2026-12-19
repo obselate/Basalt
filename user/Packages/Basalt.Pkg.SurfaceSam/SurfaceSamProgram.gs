@@ -1,5 +1,6 @@
 package Basalt.Pkg.SurfaceSam
 
+import Basalt.Sdk.Abi
 import Basalt.Sip.Common
 import System.Runtime.InteropServices
 
@@ -125,7 +126,7 @@ public shared class SurfaceSamProgram {
             2000000000UL
         }
 
-        if (_grantedCaps & uint64(BpkgProtocol.CapStorageApp)) != 0UL {
+        if (_grantedCaps & uint64(PackageCapability.StorageApp)) != 0UL {
             if !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out _appFsEp) || !SipServiceProtocol.RecvHandleBlocking(
                 ctrlEp,
                 out appFsRingVmo
@@ -141,7 +142,7 @@ public shared class SurfaceSamProgram {
         SshProtocol.Reset()
         SurfaceHidTranslator.Reset()
 
-        if (_grantedCaps & uint64(BpkgProtocol.CapUsbHid)) != 0UL {
+        if (_grantedCaps & uint64(PackageCapability.UsbHid)) != 0UL {
             ConnectHidInService()
         }
 
@@ -151,7 +152,7 @@ public shared class SurfaceSamProgram {
         SurfaceHidTranslator.Reset()
         SurfaceHidTranslator.BindHidSink(_hidEp, HidRingBase)
 
-        if (_grantedCaps & uint64(BpkgProtocol.CapPciComms)) != 0UL {
+        if (_grantedCaps & uint64(PackageCapability.PciComms)) != 0UL {
             let _ = LpssDesignWareUart.TryAcquireAndInitialize(_dirEp, DirRingBase, ref _reqId, _tscHz)
         }
 

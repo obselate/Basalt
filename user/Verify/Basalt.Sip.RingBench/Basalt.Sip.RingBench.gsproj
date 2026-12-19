@@ -14,6 +14,7 @@
     <GsharpRunSourceGenerators>false</GsharpRunSourceGenerators>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="..\..\Sdk\Basalt.Sdk\Basalt.Sdk.gsproj" />
+    <ProjectReference Include="..\..\Sdk\Basalt.Sdk.Abi\Basalt.Sdk.Abi.csproj" />
+    <ProjectReference Include="..\..\Sdk\Basalt.Sdk\Basalt.Sdk.csproj" />
   </ItemGroup>
 </Project>

@@ -1,5 +1,6 @@
 package Basalt.Pkg.Iwlwifi
 
+import Basalt.Sdk
 import Basalt.Sip.Common
 
 /// IEEE 802.11 managed station state machine implementing active scan, Open System Authentication, Association with RSN IE, WPA2-PSK EAPOL-Key 4-Way Handshake, and Ethernet II to AES-CCMP-128 802.11 QoS Data translation.
@@ -572,7 +573,7 @@ public shared class Ieee80211Station {
         let m2EapolLen = m2Len - 32
         let expM2Mic = [16]uint8{}
         Wpa2Crypto.ComputeEapolMicHmacSha1(apKck, txTmp, 32, m2EapolLen, expM2Mic, 0)
-        if !BpkgShaAndEd25519.ConstantTimeEquals(expM2Mic, 0, txTmp, 32 + 81, 16) {
+        if !BasaltCrypto.ConstantTimeEquals(expM2Mic, 0, txTmp, 32 + 81, 16) {
             Reset()
             return false
         }
@@ -654,7 +655,7 @@ public shared class Ieee80211Station {
                 break
             }
             if ieId == 0U {
-                if ieLen == _targetSsidLen && BpkgShaAndEd25519.ConstantTimeEquals(
+                if ieLen == _targetSsidLen && BasaltCrypto.ConstantTimeEquals(
                     mpdu,
                     pos,
                     _targetSsid,
@@ -748,7 +749,7 @@ public shared class Ieee80211Station {
         if State != StateAuthSent || len < 30 || !HasBssid {
             return
         }
-        if !BpkgShaAndEd25519.ConstantTimeEquals(mpdu, off + 4, _staMac, 0, 6) || !BpkgShaAndEd25519.ConstantTimeEquals(
+        if !BasaltCrypto.ConstantTimeEquals(mpdu, off + 4, _staMac, 0, 6) || !BasaltCrypto.ConstantTimeEquals(
             mpdu,
             off + 16,
             _apBssid,
@@ -776,7 +777,7 @@ public shared class Ieee80211Station {
         if State != StateAssocSent || len < 30 || !HasBssid {
             return
         }
-        if !BpkgShaAndEd25519.ConstantTimeEquals(mpdu, off + 4, _staMac, 0, 6) || !BpkgShaAndEd25519.ConstantTimeEquals(
+        if !BasaltCrypto.ConstantTimeEquals(mpdu, off + 4, _staMac, 0, 6) || !BasaltCrypto.ConstantTimeEquals(
             mpdu,
             off + 16,
             _apBssid,
@@ -801,7 +802,7 @@ public shared class Ieee80211Station {
         if !HasBssid {
             return
         }
-        if !BpkgShaAndEd25519.ConstantTimeEquals(mpdu, off + 16, _apBssid, 0, 6) {
+        if !BasaltCrypto.ConstantTimeEquals(mpdu, off + 16, _apBssid, 0, 6) {
             return
         }
         State = StateScanning
@@ -824,10 +825,10 @@ public shared class Ieee80211Station {
         if toDs || !fromDs {
             return
         }
-        if !BpkgShaAndEd25519.ConstantTimeEquals(mpdu, off + 10, _apBssid, 0, 6) {
+        if !BasaltCrypto.ConstantTimeEquals(mpdu, off + 10, _apBssid, 0, 6) {
             return
         }
-        let isUnicast = BpkgShaAndEd25519.ConstantTimeEquals(mpdu, off + 4, _staMac, 0, 6)
+        let isUnicast = BasaltCrypto.ConstantTimeEquals(mpdu, off + 4, _staMac, 0, 6)
         let isGroup = (mpdu[off + 4] & 0x01U) != 0U
         if !isUnicast && !isGroup {
             return
@@ -983,7 +984,7 @@ public shared class Ieee80211Station {
                 return
             }
             Wpa2Crypto.ComputeEapolMicHmacSha1(_pendingKck, buf, off, totalEapol, _micTmp, 0)
-            if !BpkgShaAndEd25519.ConstantTimeEquals(_micTmp, 0, buf, off + 81, 16) {
+            if !BasaltCrypto.ConstantTimeEquals(_micTmp, 0, buf, off + 81, 16) {
                 EapolMicFailures = EapolMicFailures + 1UL
                 return
             }
@@ -1326,9 +1327,7 @@ public shared class Ieee80211Station {
             _nonceSeed[28 + i] = _aNonce[i]
             i = i + 1
         }
-        BpkgShaAndEd25519.Sha256Reset()
-        BpkgShaAndEd25519.Sha256UpdateArray(_nonceSeed, 0, 60)
-        BpkgShaAndEd25519.Sha256Final(_sNonce, 0)
+        BasaltCrypto.Sha256(_nonceSeed, 0, 60, _sNonce, 0)
     }
 
     /// Enqueues one outbound 802.11 MPDU into <see cref="_txRing"/>.

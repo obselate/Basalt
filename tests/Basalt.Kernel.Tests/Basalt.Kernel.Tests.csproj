@@ -48,4 +48,8 @@
     <Compile Include="..\..\tools\Basalt.ImageBuilder\BpkgBundleBuilder.cs" Link="Tools\BpkgBundleBuilder.cs" />
     <Compile Include="..\..\tools\Basalt.ImageBuilder\AuthenticodePeSigner.cs" Link="Tools\AuthenticodePeSigner.cs" />
   </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\user\Sdk\Basalt.Sdk.Abi\Basalt.Sdk.Abi.csproj" />
+    <ProjectReference Include="..\..\user\Sdk\Basalt.Sdk\Basalt.Sdk.csproj" />
+  </ItemGroup>
 </Project>

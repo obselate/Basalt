@@ -11,11 +11,11 @@ using System.Xml.Linq;
 
 namespace Basalt.Verify
 {
-    /// <summary>Audits 100% XML documentation coverage across all thirty-one compiled Basalt assemblies via System.Reflection.Metadata.</summary>
+    /// <summary>Audits 100% XML documentation coverage across all thirty-three compiled Basalt assemblies via System.Reflection.Metadata.</summary>
     internal static class XmlDocCoverageAudit
     {
         /// <summary>Exact count of compiled assemblies audited for 100% XML documentation coverage.</summary>
-        internal const int AuditedAssemblyCount = 31;
+        internal const int AuditedAssemblyCount = 33;
 
         /// <summary>Verifies every non-compiler-generated symbol across ZeroCore, x86_64 and ARM64 Kernel, SDK, Base, Packages, Verify SIPs, Tests, ImageBuilder, and Verify assemblies.</summary>
         /// <param name="repoRoot">Repository root directory.</param>
@@ -28,7 +28,9 @@ namespace Basalt.Verify
                 Arm64KernelPair(repoRoot),
                 AssemblyPair(repoRoot, Path.Combine("user", "Sdk", "Runtime"), "Basalt.Sip.Runtime"),
                 AssemblyPair(repoRoot, Path.Combine("user", "Sdk", "Interop"), "Basalt.Sip.Heap"),
+                AssemblyPair(repoRoot, Path.Combine("user", "Sdk"), "Basalt.Sdk.Abi"),
                 AssemblyPair(repoRoot, Path.Combine("user", "Sdk"), "Basalt.Sdk"),
+                AssemblyPair(repoRoot, Path.Combine("user", "Base"), "Basalt.BaseInternal"),
                 AssemblyPair(repoRoot, Path.Combine("user", "Base"), "Basalt.ConsoleCore"),
                 AssemblyPair(repoRoot, Path.Combine("user", "Base"), "Basalt.Sip.Supervisor"),
                 AssemblyPair(repoRoot, Path.Combine("user", "Base"), "Basalt.Sip.NvmeDriver"),
