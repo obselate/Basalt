@@ -246,7 +246,7 @@ namespace Basalt.Sdk.Driver
         /// <returns>RPC reply with exact bytes read.</returns>
         private RpcReply HandleReadRange(in ServiceRequest request)
         {
-            if (!SipServiceProtocol.RecvHandleBlocking(request.ClientEndpoint, out ulong outGrant) || outGrant == 0UL)
+            if (!SipServiceProtocol.TryRecvHandleNonBlocking(request.ClientEndpoint, out ulong outGrant) || outGrant == 0UL)
             {
                 return new RpcReply(SipServiceProtocol.RpcErrInvalid, 0UL, 0UL, 0UL, 0UL);
             }
@@ -277,7 +277,7 @@ namespace Basalt.Sdk.Driver
         /// <returns>RPC reply with created inode identifier.</returns>
         private RpcReply HandleWriteFile(in ServiceRequest request)
         {
-            if (!SipServiceProtocol.RecvHandleBlocking(request.ClientEndpoint, out ulong srcGrant) || srcGrant == 0UL)
+            if (!SipServiceProtocol.TryRecvHandleNonBlocking(request.ClientEndpoint, out ulong srcGrant) || srcGrant == 0UL)
             {
                 return new RpcReply(SipServiceProtocol.RpcErrInvalid, 0UL, 0UL, 0UL, 0UL);
             }
@@ -321,7 +321,7 @@ namespace Basalt.Sdk.Driver
         /// <returns>RPC reply with serialized entry count and next pagination cursor.</returns>
         private RpcReply HandleListDirUtf8(in ServiceRequest request)
         {
-            if (!SipServiceProtocol.RecvHandleBlocking(request.ClientEndpoint, out ulong outGrant) || outGrant == 0UL)
+            if (!SipServiceProtocol.TryRecvHandleNonBlocking(request.ClientEndpoint, out ulong outGrant) || outGrant == 0UL)
             {
                 return new RpcReply(SipServiceProtocol.RpcErrInvalid, 0UL, 0UL, 0UL, 0UL);
             }

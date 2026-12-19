@@ -1102,6 +1102,15 @@ public shared class KeyValueServiceProgram {
         } else if KindAppStdio.ArgEqualsLiteral(cmdAddr, cmdLen, "fault") {
             SipAbi.WriteU64(0x0000000000001000UL, 0xBAD0FA17UL)
             KindAppStdio.MarkExited(AppStdioBase, 99)
+        } else if KindAppStdio.ArgEqualsLiteral(cmdAddr, cmdLen, "adv-sup") {
+            let exitCode = HandleCliAdvSup()
+            KindAppStdio.MarkExited(AppStdioBase, exitCode)
+        } else if KindAppStdio.ArgEqualsLiteral(cmdAddr, cmdLen, "adv-stdio") {
+            KindAppStdio.AppendStdoutLiteral(AppStdioBase, "clamped")
+            SipAbi.WriteU32(AppStdioBase + KindAppStdio.OffStdoutLen, 0xFFFFFFFFU)
+            SipAbi.WriteU32(AppStdioBase + KindAppStdio.OffStdinLen, 0xFFFFFFFFU)
+            SipAbi.MemoryFence()
+            KindAppStdio.MarkExited(AppStdioBase, 0)
         } else {
             KindAppStdio.AppendStdoutLiteral(AppStdioBase, "unknown\n")
             KindAppStdio.MarkExited(AppStdioBase, 64)
@@ -1110,6 +1119,106 @@ public shared class KeyValueServiceProgram {
         let _ = SipAbi.VmoUnmap(0UL, stdioVmo, AppStdioBase, 0UL, KindAppStdio.StdioVmoBytes)
         let _ = SipAbi.CapRevoke(stdioVmo, 1UL)
         CleanupAndExit(0UL, dirRingVmo, appFsRingVmo, waitVmo)
+    }
+
+    /// Probes Supervisor deadlock resilience and privileged SUP.DIR opcode rejection from an unprivileged foreground `KindApp`.
+    /// @returns 0 when every missing-handle and privileged-opcode attack is rejected cleanly without blocking Supervisor.
+    private func HandleCliAdvSup() int32 {
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+
+        let missingConn = SipServiceProtocol.CallSessionBlocking(
+            _dirEp,
+            DirRingBase,
+            SipServiceProtocol.DirOpConnect,
+            0U,
+            NextReqId(),
+            InputNetworkProtocol.ServiceTagNetIp,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if missingConn != SipServiceProtocol.RpcErrInvalid {
+            KindAppStdio.AppendStdoutLiteral(AppStdioBase, "deadlock-conn\n")
+            return 11
+        }
+
+        let missingPkgRoot = SipServiceProtocol.CallSessionBlocking(
+            _dirEp,
+            DirRingBase,
+            BpkgProtocol.DirOpOpenPkgRoot,
+            0U,
+            NextReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if missingPkgRoot != SipServiceProtocol.RpcErrInvalid {
+            KindAppStdio.AppendStdoutLiteral(AppStdioBase, "deadlock-root\n")
+            return 12
+        }
+
+        if !IsDirOpDenied(SipServiceProtocol.DirOpConsoleSerialIo) ||
+            !IsDirOpDenied(SipServiceProtocol.DirOpConnectAdminBlock) ||
+            !IsDirOpDenied(SipServiceProtocol.DirOpServiceControl) ||
+            !IsDirOpDenied(SipServiceProtocol.DirOpSystemControl) ||
+            !IsDirOpDenied(SipServiceProtocol.DirOpGetBootImageVmo) ||
+            !IsDirOpDenied(BpkgProtocol.DirOpPkgInstall) ||
+            !IsDirOpDenied(BpkgProtocol.DirOpPkgRemove) ||
+            !IsDirOpDenied(BpkgProtocol.DirOpPkgPackLocal) ||
+            !IsDirOpDenied(BpkgProtocol.DirOpPkgRunApp) ||
+            !IsDirOpDenied(BpkgProtocol.DirOpAcquirePciDevice) ||
+            !IsDirOpDenied(BpkgProtocol.DirOpAttachNetLink) ||
+            !IsDirOpDenied(0xBEEFU) {
+            KindAppStdio.AppendStdoutLiteral(AppStdioBase, "priv-leak\n")
+            return 13
+        }
+
+        KindAppStdio.AppendStdoutLiteral(AppStdioBase, "adv-sup-ok\n")
+        return 0
+    }
+
+    /// Sends one disallowed opcode <paramref name="opCode"/> over the filtered `SUP.DIR` channel and verifies Supervisor returns `RpcErrDenied`.
+    /// @param opCode Privileged or unknown SUP.DIR opcode to test.
+    /// @returns True when Supervisor returned `RpcErrDenied`.
+    private func IsDirOpDenied(opCode uint32) bool {
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let st = SipServiceProtocol.CallSessionBlocking(
+            _dirEp,
+            DirRingBase,
+            opCode,
+            0U,
+            NextReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        return st == SipServiceProtocol.RpcErrDenied
     }
 
     /// Handles `store <key> <value>` inside the scoped `/apps/<id>/data` directory and verifies `/system` escape lookup is denied.

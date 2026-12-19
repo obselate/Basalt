@@ -84,6 +84,7 @@ namespace Basalt.Kernel.Tests
                 AdversarialAcpiCorpusTests.RunAll();
                 BasaltSdkTests.RunAll();
                 Ring0AdversarialFuzzTests.Run(seed, fuzzOps, ResetKernelWorld);
+                Ring3SupervisorCryptoAdversarialTests.Run(seed);
 
                 sw.Stop();
                 Console.WriteLine($"[HOST-TEST] All 25 suites passed (fuzz_ops={fuzzOps}, model_steps={AbiModelOracleTests.ModelCheckerSteps}, seed=0x{seed:X16}, invlpg={KernelPlatform.InvlpgCount}, tlb_flush={KernelPlatform.TlbFlushCount}, shootdowns={KernelPlatform.TlbShootdownCount}, iommu_syncs={KernelPlatform.IommuContextSyncCount}, elapsed={sw.ElapsedMilliseconds}ms)");

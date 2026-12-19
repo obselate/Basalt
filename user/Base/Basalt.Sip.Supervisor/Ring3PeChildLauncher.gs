@@ -16,6 +16,20 @@ public shared class Ring3PeChildLauncher {
     /// Maximum number of PE32+ sections supported per Ring-3 launched child SIP.
     public const MaxTrackedSections uint64 = 24UL
 
+    /// Maximum non-kernel canonical Ring-3 virtual address accepted for child PE32+ mappings.
+    private const UserMapLimit uint64 = 0x00007FFF00000000UL
+
+    /// Expected host PE32+ COFF machine identifier (`0x8664` x64 or `0xAA64` ARM64), or `0` before detection.
+    private var _expectedMachine uint16 = 0U
+
+    /// Records the active host PE32+ COFF machine identifier enforced on all subsequent child launches.
+    /// @param machine Active host COFF machine (`0x8664` or `0xAA64`).
+    public func SetExpectedMachine(machine uint16) void {
+        if machine == 0x8664U || machine == 0xAA64U {
+            _expectedMachine = machine
+        }
+    }
+
     /// Loads a staged PE32+ SIP image VMO at its preferred image base into a freshly created child task and spawns its entry thread.
     /// @param imageVmoHandle Read-only VMO handle holding the raw PE32+ image bytes.
     /// @param imageBytes Exact valid byte length of the PE32+ image.
@@ -228,11 +242,14 @@ public shared class Ring3PeChildLauncher {
             return false
         }
 
+        let coffMachine = SipAbi.ReadU16(rawBase + peOff + 4UL)
         let sectionCount = uint64(SipAbi.ReadU16(rawBase + peOff + 6UL))
         let optHeaderSize = uint64(SipAbi.ReadU16(rawBase + peOff + 20UL))
         let optOff = peOff + 24UL
         let secTableOff = optOff + optHeaderSize
-        if optHeaderSize < 112UL || SipAbi.ReadU16(rawBase + optOff) != 0x020BU ||
+        let validMachine = (coffMachine == 0x8664U || coffMachine == 0xAA64U) &&
+            (_expectedMachine == 0U || coffMachine == _expectedMachine)
+        if !validMachine || optHeaderSize < 112UL || SipAbi.ReadU16(rawBase + optOff) != 0x020BU ||
             sectionCount == 0UL ||
             sectionCount > MaxTrackedSections ||
             secTableOff +
@@ -243,14 +260,45 @@ public shared class Ring3PeChildLauncher {
 
         let entryRva = uint64(SipAbi.ReadU32(rawBase + optOff + 16UL))
         let imageBase = SipAbi.ReadU64(rawBase + optOff + 24UL)
+        let sizeOfImage = uint64(SipAbi.ReadU32(rawBase + optOff + 56UL))
         let sizeOfHeaders = uint64(SipAbi.ReadU32(rawBase + optOff + 60UL))
         let targetBase = if preferredBaseOverride != 0UL {
             preferredBaseOverride
         } else {
             imageBase
         }
+        let targetEnd = targetBase + sizeOfImage
+        if targetBase < 0x10000UL ||
+            (targetBase & 4095UL) != 0UL ||
+            targetBase >= UserMapLimit ||
+            sizeOfImage == 0UL ||
+            sizeOfImage > MaxImageBytes ||
+            targetEnd > UserMapLimit ||
+            targetEnd < targetBase {
+            let _ = SipAbi.VmoUnmap(0UL, imageVmoHandle, RawImageScratchBase, 0UL, rawMapBytes)
+            return false
+        }
         let relocDelta = targetBase - imageBase
         let entryRip = targetBase + entryRva
+
+        let maxAllowedMapped = if useQuota && maxFrames > 0UL && (maxFrames * 4096UL) < MaxImageBytes {
+            maxFrames * 4096UL
+        } else {
+            MaxImageBytes
+        }
+        if !ValidateSectionsBeforeLaunch(
+            rawBase,
+            secTableOff,
+            sectionCount,
+            imageBytes,
+            targetBase,
+            entryRva,
+            sizeOfHeaders,
+            maxAllowedMapped
+        ) {
+            let _ = SipAbi.VmoUnmap(0UL, imageVmoHandle, RawImageScratchBase, 0UL, rawMapBytes)
+            return false
+        }
 
         var relocFileOff uint64 = 0UL
         var relocSize uint64 = 0UL
@@ -509,6 +557,114 @@ public shared class Ring3PeChildLauncher {
         outSupBootEp = supBootEp
         outBootRingVmo = bootRingVmo
         return true
+    }
+
+    /// Pre-validates all PE32+ section headers for page alignment, W^X, bounded mapped RAM, non-overlap, file bounds, and executable entry point before allocating any child task or VMO.
+    /// @param rawBase Mapped base virtual address of the raw PE32+ image.
+    /// @param secTableOff Byte offset to the COFF section header table.
+    /// @param sectionCount Number of COFF section headers.
+    /// @param imageBytes Exact valid byte length of the raw PE32+ image.
+    /// @param targetBase Validated page-aligned target virtual base address in the child task.
+    /// @param entryRva PE OptionalHeader AddressOfEntryPoint RVA.
+    /// @param sizeOfHeaders PE OptionalHeader SizeOfHeaders byte count.
+    /// @param maxTotalMapped Maximum cumulative mapped virtual bytes permitted across all sections.
+    /// @returns True when every section passes strict bounds, W^X, non-overlap, and entry-point checks.
+    private func ValidateSectionsBeforeLaunch(
+        rawBase uint64,
+        secTableOff uint64,
+        sectionCount uint64,
+        imageBytes uint64,
+        targetBase uint64,
+        entryRva uint64,
+        sizeOfHeaders uint64,
+        maxTotalMapped uint64
+    ) bool {
+        var hasRvaZero = false
+        var checkIdx uint64 = 0UL
+        while checkIdx < sectionCount {
+            let sh = rawBase + secTableOff + (checkIdx * 40UL)
+            if SipAbi.ReadU32(sh + 12UL) == 0U {
+                hasRvaZero = true
+                break
+            }
+            checkIdx = checkIdx + 1UL
+        }
+
+        var totalMapped uint64 = if !hasRvaZero && sizeOfHeaders > 0UL && sectionCount < MaxTrackedSections {
+            4096UL
+        } else {
+            0UL
+        }
+        var entryInExec = false
+        var i uint64 = 0UL
+        while i < sectionCount {
+            let sh = rawBase + secTableOff + (i * 40UL)
+            let virtSize = uint64(SipAbi.ReadU32(sh + 8UL))
+            let virtRva = uint64(SipAbi.ReadU32(sh + 12UL))
+            let rawSize = uint64(SipAbi.ReadU32(sh + 16UL))
+            let rawPtr = uint64(SipAbi.ReadU32(sh + 20UL))
+            let chars = SipAbi.ReadU32(sh + 36UL)
+            let span = if virtSize > rawSize {
+                virtSize
+            } else {
+                rawSize
+            }
+            if (chars & 0x02000000U) == 0U && span > 0UL {
+                if (virtRva & 4095UL) != 0UL || span > maxTotalMapped {
+                    return false
+                }
+                let mapBytes = (span + 4095UL) & 0xFFFFFFFFFFFFF000UL
+                if mapBytes == 0UL || mapBytes > maxTotalMapped || totalMapped + mapBytes > maxTotalMapped {
+                    return false
+                }
+                totalMapped = totalMapped + mapBytes
+                let endRva = virtRva + mapBytes
+                if endRva < virtRva || targetBase + endRva < targetBase || targetBase + endRva > UserMapLimit {
+                    return false
+                }
+                if !hasRvaZero && sizeOfHeaders > 0UL && virtRva < 4096UL {
+                    return false
+                }
+                let isExec = (chars & 0x20000000U) != 0U
+                let isWrite = (chars & 0x80000000U) != 0U
+                if isExec && isWrite {
+                    return false
+                }
+                let copyBytes = if rawSize > span {
+                    span
+                } else {
+                    rawSize
+                }
+                if rawPtr + copyBytes < rawPtr || rawPtr + copyBytes > imageBytes {
+                    return false
+                }
+                if isExec && entryRva >= virtRva && entryRva < endRva {
+                    entryInExec = true
+                }
+                var j uint64 = 0UL
+                while j < i {
+                    let shPrev = rawBase + secTableOff + (j * 40UL)
+                    let prevChars = SipAbi.ReadU32(shPrev + 36UL)
+                    let prevVirt = uint64(SipAbi.ReadU32(shPrev + 8UL))
+                    let prevRaw = uint64(SipAbi.ReadU32(shPrev + 16UL))
+                    let prevSpan = if prevVirt > prevRaw {
+                        prevVirt
+                    } else {
+                        prevRaw
+                    }
+                    if (prevChars & 0x02000000U) == 0U && prevSpan > 0UL {
+                        let prevRva = uint64(SipAbi.ReadU32(shPrev + 12UL))
+                        let prevMap = (prevSpan + 4095UL) & 0xFFFFFFFFFFFFF000UL
+                        if virtRva < prevRva + prevMap && endRva > prevRva {
+                            return false
+                        }
+                    }
+                    j = j + 1UL
+                }
+            }
+            i = i + 1UL
+        }
+        return entryInExec
     }
 
     /// Translates a PE32+ relative virtual address range to a bounds-checked raw file offset via section headers.

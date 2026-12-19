@@ -382,15 +382,48 @@ public shared class BpkgArchiveAndManifest {
             return parseSt
         }
 
-        if parsed.EntryX64Len > 0 && FindEntryByPath(baseAddr, fileCount, parsed.EntryX64, parsed.EntryX64Len) < 0 {
-            return BpkgProtocol.RpcErrPkgInvalidManifest
-        }
-        if parsed.EntryArm64Len > 0 &&
-            FindEntryByPath(baseAddr, fileCount, parsed.EntryArm64, parsed.EntryArm64Len) < 0 {
-            return BpkgProtocol.RpcErrPkgInvalidManifest
-        }
-        if parsed.EntryX64Len == 0 && parsed.EntryArm64Len == 0 {
-            return BpkgProtocol.RpcErrPkgInvalidManifest
+        if parsed.Kind == BpkgProtocol.KindBundle {
+            var ci int32 = 0
+            while ci < parsed.ComponentCount {
+                let xLen = parsed.CompEntryX64Lens[ci]
+                let aLen = parsed.CompEntryArm64Lens[ci]
+                if xLen == 0 && aLen == 0 {
+                    return BpkgProtocol.RpcErrPkgInvalidManifest
+                }
+                let baseOff = ci * 64
+                if xLen > 0 {
+                    var k int32 = 0
+                    while k < xLen {
+                        _pathA[k] = parsed.CompEntryX64[baseOff + k]
+                        k = k + 1
+                    }
+                    if FindEntryByPath(baseAddr, fileCount, _pathA, xLen) < 0 {
+                        return BpkgProtocol.RpcErrPkgInvalidManifest
+                    }
+                }
+                if aLen > 0 {
+                    var k int32 = 0
+                    while k < aLen {
+                        _pathA[k] = parsed.CompEntryArm64[baseOff + k]
+                        k = k + 1
+                    }
+                    if FindEntryByPath(baseAddr, fileCount, _pathA, aLen) < 0 {
+                        return BpkgProtocol.RpcErrPkgInvalidManifest
+                    }
+                }
+                ci = ci + 1
+            }
+        } else {
+            if parsed.EntryX64Len > 0 && FindEntryByPath(baseAddr, fileCount, parsed.EntryX64, parsed.EntryX64Len) < 0 {
+                return BpkgProtocol.RpcErrPkgInvalidManifest
+            }
+            if parsed.EntryArm64Len > 0 &&
+                FindEntryByPath(baseAddr, fileCount, parsed.EntryArm64, parsed.EntryArm64Len) < 0 {
+                return BpkgProtocol.RpcErrPkgInvalidManifest
+            }
+            if parsed.EntryX64Len == 0 && parsed.EntryArm64Len == 0 {
+                return BpkgProtocol.RpcErrPkgInvalidManifest
+            }
         }
 
         return SipServiceProtocol.RpcOk
@@ -852,6 +885,7 @@ public shared class BpkgArchiveAndManifest {
         var seenId = false
         var seenVer = false
         var seenKind = false
+        var seenKeys uint32 = 0U
         while pos < len {
             SkipWs(json, len, ref pos)
             if pos >= len {
@@ -873,6 +907,10 @@ public shared class BpkgArchiveAndManifest {
             SkipWs(json, len, ref pos)
 
             if SliceEqualsLiteral(_tokBuf, 0, keyLen, "id") {
+                if (seenKeys & 0x001U) != 0U {
+                    return BpkgProtocol.RpcErrPkgInvalidManifest
+                }
+                seenKeys = seenKeys | 0x001U
                 var vLen int32 = 0
                 if !ReadJsonString(json, len, ref pos, parsed.Id, 48, out vLen) ||
                     !ValidateAndSplitPackageId(parsed.Id, vLen, parsed.Publisher, out parsed.PublisherLen) {
@@ -881,6 +919,10 @@ public shared class BpkgArchiveAndManifest {
                 parsed.IdLen = vLen
                 seenId = true
             } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "version") {
+                if (seenKeys & 0x002U) != 0U {
+                    return BpkgProtocol.RpcErrPkgInvalidManifest
+                }
+                seenKeys = seenKeys | 0x002U
                 var vLen int32 = 0
                 if !ReadJsonString(json, len, ref pos, parsed.Version, 24, out vLen) || vLen < 1 || vLen > 23 {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
@@ -888,6 +930,10 @@ public shared class BpkgArchiveAndManifest {
                 parsed.VersionLen = vLen
                 seenVer = true
             } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "kind") {
+                if (seenKeys & 0x004U) != 0U {
+                    return BpkgProtocol.RpcErrPkgInvalidManifest
+                }
+                seenKeys = seenKeys | 0x004U
                 var vLen int32 = 0
                 if !ReadJsonString(json, len, ref pos, _pathA, 64, out vLen) {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
@@ -905,24 +951,40 @@ public shared class BpkgArchiveAndManifest {
                 }
                 seenKind = true
             } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "service_tag") {
+                if (seenKeys & 0x008U) != 0U {
+                    return BpkgProtocol.RpcErrPkgInvalidManifest
+                }
+                seenKeys = seenKeys | 0x008U
                 var vLen int32 = 0
                 if !ReadJsonString(json, len, ref pos, _pathA, 64, out vLen) || vLen > 8 {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
                 parsed.ServiceTag = PackTag8(_pathA, vLen)
             } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "entry_x64") {
+                if (seenKeys & 0x010U) != 0U {
+                    return BpkgProtocol.RpcErrPkgInvalidManifest
+                }
+                seenKeys = seenKeys | 0x010U
                 var vLen int32 = 0
                 if !ReadJsonString(json, len, ref pos, parsed.EntryX64, 64, out vLen) {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
                 parsed.EntryX64Len = vLen
             } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "entry_arm64") {
+                if (seenKeys & 0x020U) != 0U {
+                    return BpkgProtocol.RpcErrPkgInvalidManifest
+                }
+                seenKeys = seenKeys | 0x020U
                 var vLen int32 = 0
                 if !ReadJsonString(json, len, ref pos, parsed.EntryArm64, 64, out vLen) {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
                 parsed.EntryArm64Len = vLen
             } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "auto_start") {
+                if (seenKeys & 0x040U) != 0U {
+                    return BpkgProtocol.RpcErrPkgInvalidManifest
+                }
+                seenKeys = seenKeys | 0x040U
                 var bVal bool = false
                 if !ReadJsonBool(json, len, ref pos, out bVal) {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
@@ -933,18 +995,34 @@ public shared class BpkgArchiveAndManifest {
                     0U
                 }
             } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "capabilities") {
+                if (seenKeys & 0x080U) != 0U {
+                    return BpkgProtocol.RpcErrPkgInvalidManifest
+                }
+                seenKeys = seenKeys | 0x080U
                 if !ReadCapabilitiesArray(json, len, ref pos, out parsed.Capabilities) {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
             } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "media_types") {
+                if (seenKeys & 0x100U) != 0U {
+                    return BpkgProtocol.RpcErrPkgInvalidManifest
+                }
+                seenKeys = seenKeys | 0x100U
                 if !ReadMediaTypesArray(json, len, ref pos, parsed.MediaFormats, out parsed.MediaFormatCount) {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
             } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "requires") {
+                if (seenKeys & 0x200U) != 0U {
+                    return BpkgProtocol.RpcErrPkgInvalidManifest
+                }
+                seenKeys = seenKeys | 0x200U
                 if !ReadRequiresArray(json, len, ref pos, parsed) {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
             } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "components") {
+                if (seenKeys & 0x400U) != 0U {
+                    return BpkgProtocol.RpcErrPkgInvalidManifest
+                }
+                seenKeys = seenKeys | 0x400U
                 if !ReadComponentsArray(json, len, ref pos, parsed) {
                     return BpkgProtocol.RpcErrPkgInvalidManifest
                 }
@@ -965,9 +1043,28 @@ public shared class BpkgArchiveAndManifest {
             }
         }
 
-        if !seenId || !seenVer || !seenKind {
+        SkipWs(json, len, ref pos)
+        if pos != len || !seenId || !seenVer || !seenKind {
             return BpkgProtocol.RpcErrPkgInvalidManifest
         }
+        var ri int32 = 0
+        while ri < parsed.RequiresCount {
+            let rLen = parsed.RequiresLens[ri]
+            let rOff = ri * 48
+            if rLen == parsed.IdLen && SlicesEqual(parsed.RequiresIds, rOff, parsed.Id, 0, rLen) {
+                return BpkgProtocol.RpcErrPkgInvalidManifest
+            }
+            var rj int32 = ri + 1
+            while rj < parsed.RequiresCount {
+                if rLen == parsed.RequiresLens[rj] &&
+                    SlicesEqual(parsed.RequiresIds, rOff, parsed.RequiresIds, rj * 48, rLen) {
+                    return BpkgProtocol.RpcErrPkgInvalidManifest
+                }
+                rj = rj + 1
+            }
+            ri = ri + 1
+        }
+        let isBasaltPub = SliceEqualsLiteral(parsed.Publisher, 0, parsed.PublisherLen, "basalt")
         if parsed.Kind == BpkgProtocol.KindService {
             if parsed.ServiceTag == 0UL || BpkgProtocol.IsReservedServiceTag(parsed.ServiceTag) {
                 return BpkgProtocol.RpcErrPkgInvalidManifest
@@ -978,6 +1075,23 @@ public shared class BpkgArchiveAndManifest {
             }
             var c int32 = 0
             while c < parsed.ComponentCount {
+                if parsed.CompKinds[c] == BpkgProtocol.KindService {
+                    let cTag = parsed.CompServiceTags[c]
+                    if cTag == 0UL || BpkgProtocol.IsBaseReservedServiceTag(cTag) {
+                        return BpkgProtocol.RpcErrPkgInvalidManifest
+                    }
+                    if !isBasaltPub && BpkgProtocol.IsReservedServiceTag(cTag) {
+                        return BpkgProtocol.RpcErrPkgInvalidManifest
+                    }
+                    var cPrev int32 = 0
+                    while cPrev < c {
+                        if parsed.CompKinds[cPrev] == BpkgProtocol.KindService &&
+                            parsed.CompServiceTags[cPrev] == cTag {
+                            return BpkgProtocol.RpcErrPkgInvalidManifest
+                        }
+                        cPrev = cPrev + 1
+                    }
+                }
                 parsed.Capabilities = parsed.Capabilities | parsed.CompCaps[c]
                 if parsed.CompAutoStarts[c] != 0U {
                     parsed.AutoStart = 1U
@@ -1551,6 +1665,7 @@ public shared class BpkgArchiveAndManifest {
         }
         pos = pos + 1
         var seenKind = false
+        var seenCompKeys uint32 = 0U
         while pos < len {
             SkipWs(json, len, ref pos)
             if pos >= len {
@@ -1572,6 +1687,10 @@ public shared class BpkgArchiveAndManifest {
             SkipWs(json, len, ref pos)
 
             if SliceEqualsLiteral(_tokBuf, 0, keyLen, "kind") {
+                if (seenCompKeys & 0x01U) != 0U {
+                    return false
+                }
+                seenCompKeys = seenCompKeys | 0x01U
                 var vLen int32 = 0
                 if !ReadJsonString(json, len, ref pos, _pathA, 64, out vLen) {
                     return false
@@ -1587,12 +1706,20 @@ public shared class BpkgArchiveAndManifest {
                 }
                 seenKind = true
             } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "service_tag") {
+                if (seenCompKeys & 0x02U) != 0U {
+                    return false
+                }
+                seenCompKeys = seenCompKeys | 0x02U
                 var vLen int32 = 0
                 if !ReadJsonString(json, len, ref pos, _pathA, 64, out vLen) || vLen > 8 {
                     return false
                 }
                 parsed.CompServiceTags[idx] = PackTag8(_pathA, vLen)
             } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "auto_start") {
+                if (seenCompKeys & 0x04U) != 0U {
+                    return false
+                }
+                seenCompKeys = seenCompKeys | 0x04U
                 var bVal bool = false
                 if !ReadJsonBool(json, len, ref pos, out bVal) {
                     return false
@@ -1603,6 +1730,10 @@ public shared class BpkgArchiveAndManifest {
                     0U
                 }
             } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "entry_x64") {
+                if (seenCompKeys & 0x08U) != 0U {
+                    return false
+                }
+                seenCompKeys = seenCompKeys | 0x08U
                 var vLen int32 = 0
                 if !ReadJsonString(json, len, ref pos, _pathA, 64, out vLen) {
                     return false
@@ -1615,6 +1746,10 @@ public shared class BpkgArchiveAndManifest {
                 }
                 parsed.CompEntryX64Lens[idx] = vLen
             } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "entry_arm64") {
+                if (seenCompKeys & 0x10U) != 0U {
+                    return false
+                }
+                seenCompKeys = seenCompKeys | 0x10U
                 var vLen int32 = 0
                 if !ReadJsonString(json, len, ref pos, _pathA, 64, out vLen) {
                     return false
@@ -1627,6 +1762,10 @@ public shared class BpkgArchiveAndManifest {
                 }
                 parsed.CompEntryArm64Lens[idx] = vLen
             } else if SliceEqualsLiteral(_tokBuf, 0, keyLen, "capabilities") {
+                if (seenCompKeys & 0x20U) != 0U {
+                    return false
+                }
+                seenCompKeys = seenCompKeys | 0x20U
                 var mask uint32 = 0U
                 if !ReadCapabilitiesArray(json, len, ref pos, out mask) {
                     return false
@@ -1651,8 +1790,12 @@ public shared class BpkgArchiveAndManifest {
         if !seenKind {
             return false
         }
-        if parsed.CompKinds[idx] == BpkgProtocol.KindService && parsed.CompServiceTags[idx] == 0UL {
-            return false
+        if parsed.CompKinds[idx] == BpkgProtocol.KindService {
+            if parsed.CompServiceTags[idx] == 0UL || BpkgProtocol.IsBaseReservedServiceTag(
+                parsed.CompServiceTags[idx]
+            ) {
+                return false
+            }
         }
         return true
     }
@@ -1718,6 +1861,24 @@ public shared class BpkgArchiveAndManifest {
             SipAbi.WriteU8(dstAddr + uint64(i), src[srcOff + i])
             i = i + 1
         }
+    }
+
+    /// Compares two byte array slices of identical length <paramref name="len"/>.
+    /// @param a First byte buffer.
+    /// @param aOff Starting offset in <paramref name="a"/>.
+    /// @param b Second byte buffer.
+    /// @param bOff Starting offset in <paramref name="b"/>.
+    /// @param len Byte length to compare.
+    /// @returns True when all <paramref name="len"/> bytes match.
+    private func SlicesEqual(a[]uint8, aOff int32, b[]uint8, bOff int32, len int32) bool {
+        var i int32 = 0
+        while i < len {
+            if a[aOff + i] != b[bOff + i] {
+                return false
+            }
+            i = i + 1
+        }
+        return true
     }
 
     /// Compares a byte array slice with an ASCII string literal.

@@ -973,8 +973,11 @@ public shared class ServiceBus {
         if GraphicsServiceHost.GpuRestartCount != 1U ||
             GraphicsServiceHost.GpuHealthy == 0U ||
             GraphicsServiceHost.CompHealthy == 0U {
+            let gRc = uint64(GraphicsServiceHost.GpuRestartCount & 0xFFU)
+            let gH = uint64(GraphicsServiceHost.GpuHealthy & 0xFU)
+            let cH = uint64(GraphicsServiceHost.CompHealthy & 0xFU)
             ShutdownAllServices()
-            outSvcBusOk = 0xDEAD3C02UL
+            outSvcBusOk = 0xDEAD3C000000UL | (gRc << 16) | (gH << 8) | cH
             return false
         }
         if IoServiceHost.UsbHealthy == 0U || (IoServiceHost.NetPresent != 0U && IoServiceHost.NetHealthy == 0U) {
@@ -2400,10 +2403,9 @@ public shared class ServiceBus {
     private func BrokerClientConnection(callerDirEp uint64, targetServiceTag uint64) int32 {
         var serverEp uint64 = 0UL
         var serverRingGrant uint64 = 0UL
-        if !SipServiceProtocol.RecvHandleBlocking(callerDirEp, out serverEp) || !SipServiceProtocol.RecvHandleBlocking(
-            callerDirEp,
-            out serverRingGrant
-        ) {
+        let gotEp = SipServiceProtocol.TryRecvHandleNonBlocking(callerDirEp, out serverEp)
+        let gotRing = gotEp && SipServiceProtocol.TryRecvHandleNonBlocking(callerDirEp, out serverRingGrant)
+        if !gotRing {
             if serverEp != 0UL {
                 let _ = SipAbi.CapRevoke(serverEp, 0UL)
             }
@@ -2535,10 +2537,9 @@ public shared class ServiceBus {
     private func BrokerAdminBlockConnection(callerDirEp uint64, targetServiceTag uint64, isPrivileged bool) int32 {
         var serverEp uint64 = 0UL
         var serverRingGrant uint64 = 0UL
-        if !SipServiceProtocol.RecvHandleBlocking(callerDirEp, out serverEp) || !SipServiceProtocol.RecvHandleBlocking(
-            callerDirEp,
-            out serverRingGrant
-        ) {
+        let gotEp = SipServiceProtocol.TryRecvHandleNonBlocking(callerDirEp, out serverEp)
+        let gotRing = gotEp && SipServiceProtocol.TryRecvHandleNonBlocking(callerDirEp, out serverRingGrant)
+        if !gotRing {
             if serverEp != 0UL {
                 let _ = SipAbi.CapRevoke(serverEp, 0UL)
             }
@@ -2744,7 +2745,7 @@ public shared class ServiceBus {
     private func HandleListServices(callerDirEp uint64, out outCount uint64) int32 {
         outCount = 0UL
         var outVmoGrant uint64 = 0UL
-        if !SipServiceProtocol.RecvHandleBlocking(callerDirEp, out outVmoGrant) {
+        if !SipServiceProtocol.TryRecvHandleNonBlocking(callerDirEp, out outVmoGrant) {
             return SipServiceProtocol.RpcErrInvalid
         }
 
@@ -3010,7 +3011,7 @@ public shared class ServiceBus {
 
         if cmd == 1UL {
             var outVmoGrant uint64 = 0UL
-            if writeVmoFlag != 0UL && !SipServiceProtocol.RecvHandleBlocking(callerDirEp, out outVmoGrant) {
+            if writeVmoFlag != 0UL && !SipServiceProtocol.TryRecvHandleNonBlocking(callerDirEp, out outVmoGrant) {
                 return SipServiceProtocol.RpcErrInvalid
             }
             if _sysServiceEp != 0UL {
@@ -3089,7 +3090,7 @@ public shared class ServiceBus {
 
         if cmd == 5UL {
             var outVmoGrant uint64 = 0UL
-            if writeVmoFlag != 0UL && !SipServiceProtocol.RecvHandleBlocking(callerDirEp, out outVmoGrant) {
+            if writeVmoFlag != 0UL && !SipServiceProtocol.TryRecvHandleNonBlocking(callerDirEp, out outVmoGrant) {
                 return SipServiceProtocol.RpcErrInvalid
             }
             var written uint64 = 0UL

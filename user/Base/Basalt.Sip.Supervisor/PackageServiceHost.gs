@@ -300,6 +300,7 @@ public shared class PackageServiceHost {
         _faultEp = faultEp
         _seed = seed
         DetectHostMachine(fsImgVmo)
+        Ring3PeChildLauncher.SetExpectedMachine(_hostMachine)
         CloseFsClientSession()
         _localDevReady = false
 
@@ -411,7 +412,7 @@ public shared class PackageServiceHost {
         outR2 = 0UL
         outR3 = 0UL
         var bpkgVmo uint64 = 0UL
-        if !SipServiceProtocol.RecvHandleBlocking(callerDirEp, out bpkgVmo) {
+        if !SipServiceProtocol.TryRecvHandleNonBlocking(callerDirEp, out bpkgVmo) {
             return SipServiceProtocol.RpcErrInvalid
         }
         if _fsClientEp == 0UL {
@@ -480,7 +481,7 @@ public shared class PackageServiceHost {
     public func HandlePkgList(callerDirEp uint64, reqOutBytes uint64, out outCount uint64) int32 {
         outCount = 0UL
         var outVmo uint64 = 0UL
-        if !SipServiceProtocol.RecvHandleBlocking(callerDirEp, out outVmo) {
+        if !SipServiceProtocol.TryRecvHandleNonBlocking(callerDirEp, out outVmo) {
             return SipServiceProtocol.RpcErrInvalid
         }
         let mapBytes = if reqOutBytes >= 4096UL && reqOutBytes <= 32768UL {
@@ -548,7 +549,7 @@ public shared class PackageServiceHost {
         outR0 = 0UL
         outR1 = 0UL
         var outVmo uint64 = 0UL
-        if !SipServiceProtocol.RecvHandleBlocking(callerDirEp, out outVmo) {
+        if !SipServiceProtocol.TryRecvHandleNonBlocking(callerDirEp, out outVmo) {
             return SipServiceProtocol.RpcErrInvalid
         }
         let idLen = ReadRingSlice(dirRingVaddr, name0, name1, _idTmp, 48)
@@ -608,10 +609,9 @@ public shared class PackageServiceHost {
         outArchiveLen = 0UL
         var exeVmo uint64 = 0UL
         var outVmo uint64 = 0UL
-        if !SipServiceProtocol.RecvHandleBlocking(callerDirEp, out exeVmo) || !SipServiceProtocol.RecvHandleBlocking(
-            callerDirEp,
-            out outVmo
-        ) {
+        let gotExe = SipServiceProtocol.TryRecvHandleNonBlocking(callerDirEp, out exeVmo)
+        let gotOut = gotExe && SipServiceProtocol.TryRecvHandleNonBlocking(callerDirEp, out outVmo)
+        if !gotOut {
             if exeVmo != 0UL {
                 let _ = SipAbi.CapRevoke(exeVmo, 1UL)
             }
@@ -763,7 +763,7 @@ public shared class PackageServiceHost {
         outFaultAddr = 0UL
 
         var callerStdioGrant uint64 = 0UL
-        if !SipServiceProtocol.RecvHandleBlocking(callerDirEp, out callerStdioGrant) || callerStdioGrant == 0UL {
+        if !SipServiceProtocol.TryRecvHandleNonBlocking(callerDirEp, out callerStdioGrant) || callerStdioGrant == 0UL {
             if callerStdioGrant != 0UL {
                 let _ = SipAbi.CapRevoke(callerStdioGrant, 1UL)
             }
@@ -1141,7 +1141,8 @@ public shared class PackageServiceHost {
         var name0 uint64 = 0UL
         var name1 uint64 = 0UL
 
-        while SipServiceProtocol.TryPopRequest(
+        var drained int32 = 0
+        while drained < 64 && SipServiceProtocol.TryPopRequest(
             ringAddr,
             out opCode,
             out flags,
@@ -1153,12 +1154,13 @@ public shared class PackageServiceHost {
             out name0,
             out name1
         ) {
+            drained = drained + 1
             processed = true
             if opCode == SipServiceProtocol.DirOpConnect {
                 var srvEp uint64 = 0UL
                 var srvRing uint64 = 0UL
-                let gotEp = SipServiceProtocol.RecvHandleBlocking(dirEp, out srvEp)
-                let gotRing = gotEp && SipServiceProtocol.RecvHandleBlocking(dirEp, out srvRing)
+                let gotEp = SipServiceProtocol.TryRecvHandleNonBlocking(dirEp, out srvEp)
+                let gotRing = gotEp && SipServiceProtocol.TryRecvHandleNonBlocking(dirEp, out srvRing)
                 if !gotRing {
                     if srvEp != 0UL {
                         let _ = SipAbi.CapRevoke(srvEp, 0UL)
@@ -1522,7 +1524,8 @@ public shared class PackageServiceHost {
         var name0 uint64 = 0UL
         var name1 uint64 = 0UL
 
-        while SipServiceProtocol.TryPopRequest(
+        var drained int32 = 0
+        while drained < 64 && SipServiceProtocol.TryPopRequest(
             ringAddr,
             out opCode,
             out flags,
@@ -1534,14 +1537,14 @@ public shared class PackageServiceHost {
             out name0,
             out name1
         ) {
+            drained = drained + 1
             processed = true
             if opCode == SipServiceProtocol.DirOpConnect {
                 var srvEp uint64 = 0UL
                 var srvRing uint64 = 0UL
-                if !SipServiceProtocol.RecvHandleBlocking(dirEp, out srvEp) || !SipServiceProtocol.RecvHandleBlocking(
-                    dirEp,
-                    out srvRing
-                ) {
+                let gotEp = SipServiceProtocol.TryRecvHandleNonBlocking(dirEp, out srvEp)
+                let gotRing = gotEp && SipServiceProtocol.TryRecvHandleNonBlocking(dirEp, out srvRing)
+                if !gotRing {
                     if srvEp != 0UL {
                         let _ = SipAbi.CapRevoke(srvEp, 0UL)
                     }
@@ -1656,10 +1659,9 @@ public shared class PackageServiceHost {
         outPkgInode = 0UL
         var srvEp uint64 = 0UL
         var srvRing uint64 = 0UL
-        if !SipServiceProtocol.RecvHandleBlocking(dirEp, out srvEp) || !SipServiceProtocol.RecvHandleBlocking(
-            dirEp,
-            out srvRing
-        ) {
+        let gotEp = SipServiceProtocol.TryRecvHandleNonBlocking(dirEp, out srvEp)
+        let gotRing = gotEp && SipServiceProtocol.TryRecvHandleNonBlocking(dirEp, out srvRing)
+        if !gotRing {
             if srvEp != 0UL {
                 let _ = SipAbi.CapRevoke(srvEp, 0UL)
             }
@@ -1845,10 +1847,9 @@ public shared class PackageServiceHost {
     ) int32 {
         var netSideEp uint64 = 0UL
         var netRingGrant uint64 = 0UL
-        if !SipServiceProtocol.RecvHandleBlocking(dirEp, out netSideEp) || !SipServiceProtocol.RecvHandleBlocking(
-            dirEp,
-            out netRingGrant
-        ) {
+        let gotEp = SipServiceProtocol.TryRecvHandleNonBlocking(dirEp, out netSideEp)
+        let gotRing = gotEp && SipServiceProtocol.TryRecvHandleNonBlocking(dirEp, out netRingGrant)
+        if !gotRing {
             if netSideEp != 0UL {
                 let _ = SipAbi.CapRevoke(netSideEp, 0UL)
             }

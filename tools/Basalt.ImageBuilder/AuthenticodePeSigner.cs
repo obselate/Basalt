@@ -204,41 +204,106 @@ namespace Basalt.ImageBuilder
             try
             {
                 AsnReader outer = new AsnReader(pkcs7Mem, AsnEncodingRules.DER);
+                int outerLen = outer.PeekEncodedValue().Length;
+                int trailingPad = pkcs7Mem.Length - outerLen;
+                if (trailingPad < 0 || trailingPad >= 8)
+                {
+                    return false;
+                }
+                for (int p = outerLen; p < pkcs7Mem.Length; p++)
+                {
+                    if (pkcs7Mem.Span[p] != 0)
+                    {
+                        return false;
+                    }
+                }
                 AsnReader ci = outer.ReadSequence();
                 if (ci.ReadObjectIdentifier() != OidPkcs7SignedData)
                 {
                     return false;
                 }
                 AsnReader sdWrap = ci.ReadSequence(new Asn1Tag(TagClass.ContextSpecific, 0, true));
+                if (ci.HasData)
+                {
+                    return false;
+                }
                 AsnReader sd = sdWrap.ReadSequence();
-                sd.ReadInteger();
-                sd.ReadSetOf();
+                if (sdWrap.HasData || !sd.TryReadInt32(out int sdVer) || sdVer != 1)
+                {
+                    return false;
+                }
+                AsnReader digestAlgs = sd.ReadSetOf();
+                if (!ReadAndVerifyAlgId(digestAlgs, OidSha256) || digestAlgs.HasData)
+                {
+                    return false;
+                }
                 AsnReader encap = sd.ReadSequence();
                 if (encap.ReadObjectIdentifier() != OidSpcIndirectData)
                 {
                     return false;
                 }
                 AsnReader spcWrap = encap.ReadSequence(new Asn1Tag(TagClass.ContextSpecific, 0, true));
+                if (encap.HasData)
+                {
+                    return false;
+                }
                 ReadOnlyMemory<byte> spcContentValue = spcWrap.PeekContentBytes();
                 AsnReader spc = spcWrap.ReadSequence();
-                spc.ReadSequence();
+                if (spcWrap.HasData)
+                {
+                    return false;
+                }
+                AsnReader spcData = spc.ReadSequence();
+                if (spcData.ReadObjectIdentifier() != OidSpcPeImageData)
+                {
+                    return false;
+                }
                 AsnReader digestInfo = spc.ReadSequence();
-                digestInfo.ReadSequence();
+                if (spc.HasData || !ReadAndVerifyAlgId(digestInfo, OidSha256))
+                {
+                    return false;
+                }
                 byte[] embeddedDigest = digestInfo.ReadOctetString();
-                if (!CryptographicOperations.FixedTimeEquals(expectedDigest, embeddedDigest))
+                if (digestInfo.HasData || !CryptographicOperations.FixedTimeEquals(expectedDigest, embeddedDigest))
                 {
                     return false;
                 }
 
                 if (sd.HasData && sd.PeekTag().HasSameClassAndValue(new Asn1Tag(TagClass.ContextSpecific, 0)))
                 {
-                    sd.ReadEncodedValue();
+                    AsnReader certWrap = sd.ReadSequence(new Asn1Tag(TagClass.ContextSpecific, 0, true));
+                    ReadOnlyMemory<byte> certBytes = certWrap.ReadEncodedValue();
+                    if (certWrap.HasData || !certBytes.Span.SequenceEqual(DbCertDer))
+                    {
+                        return false;
+                    }
                 }
                 AsnReader signerInfos = sd.ReadSetOf();
+                if (sd.HasData)
+                {
+                    return false;
+                }
                 AsnReader si = signerInfos.ReadSequence();
-                si.ReadInteger();
-                si.ReadSequence();
-                si.ReadSequence();
+                if (signerInfos.HasData || !si.TryReadInt32(out int siVer) || siVer != 1)
+                {
+                    return false;
+                }
+                AsnReader issuerAndSerial = si.ReadSequence();
+                AsnReader issuerDn = issuerAndSerial.ReadSequence();
+                AsnReader issuerRdn = issuerDn.ReadSetOf();
+                AsnReader issuerAtv = issuerRdn.ReadSequence();
+                if (issuerAtv.ReadObjectIdentifier() != OidCommonName ||
+                    issuerAtv.ReadCharacterString(UniversalTagNumber.UTF8String) != "Basalt OS Release DB 2026" ||
+                    issuerAtv.HasData || issuerRdn.HasData || issuerDn.HasData ||
+                    !issuerAndSerial.TryReadUInt64(out ulong serial) || serial != 0x20260003UL ||
+                    issuerAndSerial.HasData)
+                {
+                    return false;
+                }
+                if (!ReadAndVerifyAlgId(si, OidSha256))
+                {
+                    return false;
+                }
                 ReadOnlyMemory<byte> authAttrEncoded = si.PeekEncodedValue();
                 AsnReader authAttrSet = si.ReadSetOf(new Asn1Tag(TagClass.ContextSpecific, 0));
                 byte[] expectedContentHash = SHA256.HashData(spcContentValue.Span);
@@ -248,10 +313,22 @@ namespace Basalt.ImageBuilder
                     AsnReader attr = authAttrSet.ReadSequence();
                     string oid = attr.ReadObjectIdentifier();
                     AsnReader vals = attr.ReadSetOf();
+                    if (attr.HasData)
+                    {
+                        return false;
+                    }
                     if (oid == OidAttrMessageDigest)
                     {
+                        if (foundDigestAttr)
+                        {
+                            return false;
+                        }
                         byte[] md = vals.ReadOctetString();
-                        foundDigestAttr = CryptographicOperations.FixedTimeEquals(expectedContentHash, md);
+                        if (vals.HasData || !CryptographicOperations.FixedTimeEquals(expectedContentHash, md))
+                        {
+                            return false;
+                        }
+                        foundDigestAttr = true;
                     }
                 }
                 if (!foundDigestAttr)
@@ -259,8 +336,15 @@ namespace Basalt.ImageBuilder
                     return false;
                 }
 
-                si.ReadSequence();
+                if (!ReadAndVerifyAlgId(si, OidRsaEncryption))
+                {
+                    return false;
+                }
                 byte[] sigBytes = si.ReadOctetString();
+                if (si.HasData)
+                {
+                    return false;
+                }
                 byte[] setToVerify = authAttrEncoded.ToArray();
                 setToVerify[0] = 0x31;
 
@@ -271,6 +355,21 @@ namespace Basalt.ImageBuilder
             {
                 return false;
             }
+        }
+
+        /// <summary>Reads an ASN.1 AlgorithmIdentifier sequence and verifies its OID equals <paramref name="expectedOid"/> with a canonical NULL parameter.</summary>
+        /// <param name="parent">Parent ASN.1 reader positioned at the AlgorithmIdentifier sequence.</param>
+        /// <param name="expectedOid">Required algorithm object identifier string.</param>
+        /// <returns>True when the AlgorithmIdentifier matches <paramref name="expectedOid"/> with a NULL parameter and no trailing data.</returns>
+        private static bool ReadAndVerifyAlgId(AsnReader parent, string expectedOid)
+        {
+            AsnReader alg = parent.ReadSequence();
+            if (alg.ReadObjectIdentifier() != expectedOid)
+            {
+                return false;
+            }
+            alg.ReadNull();
+            return !alg.HasData;
         }
 
         /// <summary>Computes the Microsoft PE32+ Authenticode SHA-256 digest over <paramref name="peBytes"/>.</summary>

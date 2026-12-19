@@ -563,6 +563,10 @@ namespace Basalt.ImageBuilder
                 int j;
                 do
                 {
+                    if (pos >= stream.Length)
+                    {
+                        stream = Shake256(slice, stream.Length * 2);
+                    }
                     j = stream[pos++];
                 }
                 while (j > i);

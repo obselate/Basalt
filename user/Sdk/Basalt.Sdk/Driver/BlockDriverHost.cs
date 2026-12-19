@@ -171,8 +171,13 @@ namespace Basalt.Sdk.Driver
         /// <returns>RPC reply containing buffer slot index and mapped address.</returns>
         private RpcReply HandleRegisterBuffer(in ServiceRequest request, uint maxPages)
         {
-            if (!SipServiceProtocol.RecvHandleBlocking(request.ClientEndpoint, out ulong vmoHandle) || vmoHandle == 0UL)
+            if (!SipServiceProtocol.TryRecvHandleNonBlocking(request.ClientEndpoint, out ulong vmoHandle) || vmoHandle == 0UL)
             {
+                return new RpcReply(SipServiceProtocol.RpcErrInvalid, 0UL, 0UL, 0UL, 0UL);
+            }
+            if (request.Arg0 == 0UL || request.Arg0 > (ulong)maxPages * 4096UL)
+            {
+                _ = BasaltAbi.CapRevoke(vmoHandle, 1UL);
                 return new RpcReply(SipServiceProtocol.RpcErrInvalid, 0UL, 0UL, 0UL, 0UL);
             }
             ulong pageCount = (request.Arg0 + 4095UL) >> 12;
