@@ -486,7 +486,7 @@
       "tier": "base",
       "status": "bounded",
       "owner": "SUPERVISOR.EXE",
-      "currentState": "PackageServiceHost enforces hybrid Ed25519 + ML-DSA-65 verification within fixed 16-package, 8-service, and 4 MB archive caps.",
+      "currentState": "PackageServiceHost enforces hybrid cofactored Ed448 + ML-DSA-87 (BSLTSIG2) verification within fixed 16-package, 8-service, and 4 MB archive caps.",
       "requirement": "Scale installed package and dynamic service tables dynamically on SipHeap and support streamed .bpkg extraction above 4 MB.",
       "files": [
         "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs"
@@ -676,24 +676,34 @@
       "title": "Hybrid Ed448 + ML-DSA-87 (BSLTSIG2) Package Signing Upgrade",
       "area": "Packages & Updates",
       "tier": "base",
-      "status": "bounded",
+      "status": "verified",
       "owner": "SUPERVISOR.EXE + Basalt.Sdk + Basalt.ImageBuilder",
-      "currentState": "Packages use BSLTSIG1 (10,752 bytes) with uncofactored Ed25519, ML-DSA-65 (NIST Level 3), and 32-byte SHA-256 archive roots and Tier-1 anchors.",
+      "currentState": "Packages enforce BSLTBPKG v2 (96-byte header) and BSLTSIG2 (14,848 bytes) with constant-time cofactored RFC 8032 Ed448 and FIPS 204 ML-DSA-87 over the shared Shake256AndCrypto engine, 64-byte SHAKE256-512 payload roots and Tier-1 Offline Root anchor, OpenSSL 4.1.1 KAT verification, and zero BSLTSIG1 legacy fallback.",
       "requirement": "Stage B (strictly after Stage A1..A6 kernel upgrades): replace Ed25519 + ML-DSA-65 with cofactored RFC 8032 Ed448 + NIST FIPS 204 ML-DSA-87 (BSLTSIG2, 14,848 bytes) over one shared constant-time SHAKE256 engine with 64-byte SHA-512 or SHAKE256-512 payload roots and Tier-1 trust anchor and zero legacy fallback.",
       "files": [
         "user/Sdk/Basalt.Sdk/BpkgProtocol.gs",
-        "user/Sdk/Basalt.Sdk/BpkgShaAndEd25519.gs",
-        "user/Sdk/Basalt.Sdk/MlDsa65.gs",
-        "tools/Basalt.ImageBuilder/BpkgBundleBuilder.cs"
+        "user/Sdk/Basalt.Sdk/Ed448.gs",
+        "user/Sdk/Basalt.Sdk/MlDsa87.gs",
+        "user/Sdk/Basalt.Sdk/BpkgArchiveAndManifest.gs",
+        "tools/Basalt.ImageBuilder/BpkgBundleBuilder.cs",
+        "tools/Basalt.ImageBuilder/MlDsa87Signer.cs"
       ],
       "codeAnchors": [
         {
           "file": "user/Sdk/Basalt.Sdk/BpkgProtocol.gs",
-          "text": "public const SignatureFileBytes uint64 = 10752UL"
+          "text": "public const SignatureFileBytes uint64 = 14848UL"
         },
         {
           "file": "user/Sdk/Basalt.Sdk/BpkgProtocol.gs",
-          "text": "public const HybridPubKeyBytes int32 = 1984"
+          "text": "public const HybridPubKeyBytes int32 = 2649"
+        },
+        {
+          "file": "user/Sdk/Basalt.Sdk/Ed448.gs",
+          "text": "public shared class Ed448"
+        },
+        {
+          "file": "user/Sdk/Basalt.Sdk/MlDsa87.gs",
+          "text": "public shared class MlDsa87"
         }
       ]
     },

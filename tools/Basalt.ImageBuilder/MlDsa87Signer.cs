@@ -3,8 +3,8 @@ using System.Security.Cryptography;
 
 namespace Basalt.ImageBuilder
 {
-    /// <summary>Pure-C# NIST FIPS 204 finalized ML-DSA-65 post-quantum digital signature implementation matching Ring-3 Basalt MlDsa65 bit-for-bit.</summary>
-    internal static class MlDsa65Signer
+    /// <summary>Pure-C# NIST FIPS 204 finalized ML-DSA-87 post-quantum digital signature implementation matching Ring-3 Basalt MlDsa87 bit-for-bit.</summary>
+    internal static class MlDsa87Signer
     {
         /// <summary>ML-DSA prime modulus q = 2^23 - 2^13 + 1.</summary>
         internal const int Q = 8380417;
@@ -12,41 +12,47 @@ namespace Basalt.ImageBuilder
         /// <summary>Polynomial degree N = 256.</summary>
         internal const int N = 256;
 
-        /// <summary>ML-DSA-65 matrix row dimension K = 6.</summary>
-        internal const int K = 6;
+        /// <summary>ML-DSA-87 matrix row dimension K = 8.</summary>
+        internal const int K = 8;
 
-        /// <summary>ML-DSA-65 matrix column dimension L = 5.</summary>
-        internal const int L = 5;
+        /// <summary>ML-DSA-87 matrix column dimension L = 7.</summary>
+        internal const int L = 7;
 
-        /// <summary>ML-DSA-65 secret key coefficient bound eta = 4.</summary>
-        internal const int Eta = 4;
+        /// <summary>ML-DSA-87 secret key coefficient bound eta = 2.</summary>
+        internal const int Eta = 2;
 
-        /// <summary>ML-DSA-65 challenge Hamming weight tau = 49.</summary>
-        internal const int Tau = 49;
+        /// <summary>ML-DSA-87 challenge Hamming weight tau = 60.</summary>
+        internal const int Tau = 60;
 
-        /// <summary>ML-DSA-65 rejection bound beta = 196.</summary>
-        internal const int Beta = 196;
+        /// <summary>ML-DSA-87 rejection bound beta = tau * eta = 120.</summary>
+        internal const int Beta = 120;
 
-        /// <summary>ML-DSA-65 mask range gamma1 = 2^19.</summary>
+        /// <summary>ML-DSA-87 mask range gamma1 = 2^19.</summary>
         internal const int Gamma1 = 524288;
 
-        /// <summary>ML-DSA-65 low-order rounding range gamma2 = (q - 1) / 32.</summary>
+        /// <summary>ML-DSA-87 low-order rounding range gamma2 = (q - 1) / 32.</summary>
         internal const int Gamma2 = 261888;
 
-        /// <summary>ML-DSA-65 decomposition step alpha = 2 * gamma2.</summary>
+        /// <summary>ML-DSA-87 decomposition step alpha = 2 * gamma2.</summary>
         internal const int Alpha = 523776;
 
-        /// <summary>ML-DSA-65 maximum hint count omega = 55.</summary>
-        internal const int Omega = 55;
+        /// <summary>ML-DSA-87 maximum hint count omega = 75.</summary>
+        internal const int Omega = 75;
 
-        /// <summary>ML-DSA-65 public key byte length (1,952 bytes).</summary>
-        internal const int PublicKeyBytes = 1952;
+        /// <summary>ML-DSA-87 public key byte length (32 + 8 * 320 = 2,592 bytes).</summary>
+        internal const int PublicKeyBytes = 2592;
 
-        /// <summary>ML-DSA-65 signature byte length (3,309 bytes).</summary>
-        internal const int SignatureBytes = 3309;
+        /// <summary>ML-DSA-87 signature byte length (64 + 7 * 640 + 75 + 8 = 4,627 bytes).</summary>
+        internal const int SignatureBytes = 4627;
 
-        /// <summary>ML-DSA-65 challenge hash c_tilde byte length (48 bytes).</summary>
-        internal const int CTildeBytes = 48;
+        /// <summary>ML-DSA-87 challenge hash c_tilde byte length (64 bytes).</summary>
+        internal const int CTildeBytes = 64;
+
+        /// <summary>Packed response vector z byte length (L * 640 = 4,480 bytes).</summary>
+        private const int ZPackedBytes = L * 640;
+
+        /// <summary>Packed high-bits w1 byte length (K * 128 = 1,024 bytes).</summary>
+        private const int W1PackedBytes = K * 128;
 
         /// <summary>Modular inverse of 256 modulo q.</summary>
         private const long Inv256 = 8347681L;
@@ -80,19 +86,19 @@ namespace Basalt.ImageBuilder
         /// <summary>Precomputed 256 NTT twiddle factors ZETAS[i] = 1753^bitrev8(i) mod q.</summary>
         private static readonly int[] Zetas = BuildNttZetas();
 
-        /// <summary>Derives the 1,952-byte FIPS 204 ML-DSA-65 public key deterministically from a 32-byte seed.</summary>
+        /// <summary>Derives the 2,592-byte FIPS 204 ML-DSA-87 public key deterministically from a 32-byte seed.</summary>
         /// <param name="seed32">32-byte private key seed.</param>
-        /// <returns>1,952-byte public key.</returns>
+        /// <returns>2,592-byte public key.</returns>
         internal static byte[] KeyGenFromSeed(byte[] seed32)
         {
             ExpandSeed(seed32, out byte[] pk, out _, out _, out _, out _, out _);
             return pk;
         }
 
-        /// <summary>Deterministically signs <paramref name="msg"/> (pure ML-DSA, empty context, rnd = 0) into a 3,309-byte FIPS 204 ML-DSA-65 signature.</summary>
+        /// <summary>Deterministically signs <paramref name="msg"/> (pure ML-DSA, empty context, rnd = 0) into a 4,627-byte FIPS 204 ML-DSA-87 signature.</summary>
         /// <param name="seed32">32-byte private key seed.</param>
         /// <param name="msg">Message bytes to sign.</param>
-        /// <returns>3,309-byte deterministic ML-DSA-65 signature.</returns>
+        /// <returns>4,627-byte deterministic ML-DSA-87 signature.</returns>
         internal static byte[] SignFromSeed(byte[] seed32, byte[] msg)
         {
             ExpandSeed(seed32, out byte[] pk, out byte[] keyK, out int[] aHat, out int[] s1, out int[] s2, out int[] t0);
@@ -126,11 +132,11 @@ namespace Basalt.ImageBuilder
             int[] cHat = new int[N];
             int[] tmp1 = new int[N];
             int[] tmp2 = new int[N];
-            byte[] w1Packed = new byte[768];
-            byte[] cInput = new byte[64 + 768];
+            byte[] w1Packed = new byte[W1PackedBytes];
+            byte[] cInput = new byte[64 + W1PackedBytes];
             Buffer.BlockCopy(mu, 0, cInput, 0, 64);
 
-            for (int kappa = 0; kappa < 4096; kappa += L)
+            for (int kappa = 0; kappa < 8192; kappa += L)
             {
                 for (int j = 0; j < L; j++)
                 {
@@ -150,7 +156,7 @@ namespace Basalt.ImageBuilder
                     PackW1Poly(w, i * N, w1Packed, i * 128);
                 }
 
-                Buffer.BlockCopy(w1Packed, 0, cInput, 64, 768);
+                Buffer.BlockCopy(w1Packed, 0, cInput, 64, W1PackedBytes);
                 byte[] cTilde = Shake256(cInput, CTildeBytes);
                 SampleInBall(cTilde, 0, cHat);
                 Ntt(cHat, 0);
@@ -224,46 +230,46 @@ namespace Basalt.ImageBuilder
                     byte[] sig = new byte[SignatureBytes];
                     Buffer.BlockCopy(cTilde, 0, sig, 0, CTildeBytes);
                     PackZ(z, sig, CTildeBytes);
-                    PackHint(h, sig, CTildeBytes + 3200);
+                    PackHint(h, sig, CTildeBytes + ZPackedBytes);
                     return sig;
                 }
             }
 
-            throw new InvalidOperationException("ML-DSA-65 signing exceeded rejection iteration bound");
+            throw new InvalidOperationException("ML-DSA-87 signing exceeded rejection iteration bound");
         }
 
-        /// <summary>Verifies a 3,309-byte FIPS 204 ML-DSA-65 signature against a 1,952-byte public key (pure ML-DSA, empty context).</summary>
-        /// <param name="pk1952">1,952-byte public key.</param>
+        /// <summary>Verifies a 4,627-byte FIPS 204 ML-DSA-87 signature against a 2,592-byte public key (pure ML-DSA, empty context).</summary>
+        /// <param name="pk2592">2,592-byte public key.</param>
         /// <param name="msg">Signed message bytes.</param>
-        /// <param name="sig3309">3,309-byte signature.</param>
+        /// <param name="sig4627">4,627-byte signature.</param>
         /// <returns>True when the signature is valid under FIPS 204.</returns>
-        internal static bool Verify(byte[] pk1952, byte[] msg, byte[] sig3309)
+        internal static bool Verify(byte[] pk2592, byte[] msg, byte[] sig4627)
         {
-            if (pk1952.Length != PublicKeyBytes || sig3309.Length != SignatureBytes)
+            if (pk2592.Length != PublicKeyBytes || sig4627.Length != SignatureBytes)
             {
                 return false;
             }
             byte[] h = new byte[K * N];
-            if (!UnpackHint(sig3309, CTildeBytes + 3200, h))
+            if (!UnpackHint(sig4627, CTildeBytes + ZPackedBytes, h))
             {
                 return false;
             }
             int[] z = new int[L * N];
-            if (!UnpackZAndCheckNorm(sig3309, CTildeBytes, z))
+            if (!UnpackZAndCheckNorm(sig4627, CTildeBytes, z))
             {
                 return false;
             }
             int[] t1 = new int[K * N];
-            UnpackT1(pk1952, 32, t1);
+            UnpackT1(pk2592, 32, t1);
 
-            byte[] tr = Shake256(pk1952, 64);
+            byte[] tr = Shake256(pk2592, 64);
             byte[] muInput = new byte[64 + 2 + msg.Length];
             Buffer.BlockCopy(tr, 0, muInput, 0, 64);
             Buffer.BlockCopy(msg, 0, muInput, 66, msg.Length);
             byte[] mu = Shake256(muInput, 64);
 
             int[] cHat = new int[N];
-            SampleInBall(sig3309, 0, cHat);
+            SampleInBall(sig4627, 0, cHat);
             Ntt(cHat, 0);
 
             for (int j = 0; j < L; j++)
@@ -274,9 +280,9 @@ namespace Basalt.ImageBuilder
             int[] w = new int[K * N];
             int[] tmp1 = new int[N];
             int[] tmp2 = new int[N];
-            byte[] w1Packed = new byte[768];
+            byte[] w1Packed = new byte[W1PackedBytes];
             byte[] rho = new byte[32];
-            Buffer.BlockCopy(pk1952, 0, rho, 0, 32);
+            Buffer.BlockCopy(pk2592, 0, rho, 0, 32);
 
             for (int i = 0; i < K; i++)
             {
@@ -306,16 +312,16 @@ namespace Basalt.ImageBuilder
                 }
             }
 
-            byte[] cInput = new byte[64 + 768];
+            byte[] cInput = new byte[64 + W1PackedBytes];
             Buffer.BlockCopy(mu, 0, cInput, 0, 64);
-            Buffer.BlockCopy(w1Packed, 0, cInput, 64, 768);
+            Buffer.BlockCopy(w1Packed, 0, cInput, 64, W1PackedBytes);
             byte[] cCheck = Shake256(cInput, CTildeBytes);
-            return CryptographicOperations.FixedTimeEquals(sig3309.AsSpan(0, CTildeBytes), cCheck);
+            return CryptographicOperations.FixedTimeEquals(sig4627.AsSpan(0, CTildeBytes), cCheck);
         }
 
         /// <summary>Expands a 32-byte seed into public key bytes, signing key K, matrix A_hat, and secret vectors s1, s2, and t0.</summary>
         /// <param name="seed32">32-byte seed.</param>
-        /// <param name="pk">Receives 1,952-byte public key.</param>
+        /// <param name="pk">Receives 2,592-byte public key.</param>
         /// <param name="keyK">Receives 32-byte signing key K.</param>
         /// <param name="aHat">Receives expanded K * L * N matrix A_hat.</param>
         /// <param name="s1">Receives L * N secret vector s1.</param>
@@ -455,8 +461,8 @@ namespace Basalt.ImageBuilder
 
         /// <summary>Samples one matrix polynomial A_hat[row][col] via SHAKE128(rho || col || row).</summary>
         /// <param name="rho">32-byte seed rho.</param>
-        /// <param name="col">Column index j (0..4).</param>
-        /// <param name="row">Row index i (0..5).</param>
+        /// <param name="col">Column index j (0..6).</param>
+        /// <param name="row">Row index i (0..7).</param>
         /// <param name="dst">Destination coefficient array.</param>
         /// <param name="off">Starting offset.</param>
         private static void RejNttPoly(byte[] rho, int col, int row, int[] dst, int off)
@@ -479,7 +485,7 @@ namespace Basalt.ImageBuilder
             }
         }
 
-        /// <summary>Samples one secret polynomial with coefficients in [-4, 4] mod q via SHAKE256(rhop || uint16_le(nonce)).</summary>
+        /// <summary>Samples one secret polynomial with coefficients in [-2, 2] mod q (eta = 2) via SHAKE256(rhop || uint16_le(nonce)).</summary>
         /// <param name="rhop">64-byte seed rhop.</param>
         /// <param name="nonce">16-bit domain nonce.</param>
         /// <param name="dst">Destination coefficient array.</param>
@@ -490,21 +496,21 @@ namespace Basalt.ImageBuilder
             Buffer.BlockCopy(rhop, 0, input, 0, 64);
             input[64] = (byte)(nonce & 0xFF);
             input[65] = (byte)((nonce >> 8) & 0xFF);
-            byte[] stream = Shake256(input, 512);
+            byte[] stream = Shake256(input, 272);
             int filled = 0;
             for (int i = 0; i < stream.Length && filled < N; i++)
             {
                 int t0 = stream[i] & 0x0F;
-                if (t0 < 9)
+                if (t0 < 15)
                 {
-                    dst[off + filled++] = ModQ(Eta - t0);
+                    dst[off + filled++] = ModQ(Eta - (t0 % 5));
                 }
                 if (filled < N)
                 {
                     int t1 = stream[i] >> 4;
-                    if (t1 < 9)
+                    if (t1 < 15)
                     {
-                        dst[off + filled++] = ModQ(Eta - t1);
+                        dst[off + filled++] = ModQ(Eta - (t1 % 5));
                     }
                 }
             }
@@ -536,7 +542,7 @@ namespace Basalt.ImageBuilder
             }
         }
 
-        /// <summary>Samples the sparse challenge polynomial c with tau = 49 nonzero +/-1 coefficients from 48-byte c_tilde.</summary>
+        /// <summary>Samples the sparse challenge polynomial c with tau = 60 nonzero +/-1 coefficients from 64-byte c_tilde.</summary>
         /// <param name="cTilde">Source array containing c_tilde.</param>
         /// <param name="off">Starting offset of c_tilde.</param>
         /// <param name="dst">Destination 256-coefficient polynomial.</param>
@@ -566,7 +572,7 @@ namespace Basalt.ImageBuilder
             }
         }
 
-        /// <summary>Packs K 10-bit t1 polynomials into 1,920 bytes.</summary>
+        /// <summary>Packs K 10-bit t1 polynomials into 2,560 bytes.</summary>
         /// <param name="t1">Source K * N vector.</param>
         /// <param name="dst">Destination byte array.</param>
         /// <param name="dstOff">Starting byte offset.</param>
@@ -588,7 +594,7 @@ namespace Basalt.ImageBuilder
             }
         }
 
-        /// <summary>Unpacks 1,920 bytes of packed 10-bit t1 polynomials.</summary>
+        /// <summary>Unpacks 2,560 bytes of packed 10-bit t1 polynomials.</summary>
         /// <param name="src">Source byte array.</param>
         /// <param name="srcOff">Starting offset.</param>
         /// <param name="dst">Destination K * N vector.</param>
@@ -625,7 +631,7 @@ namespace Basalt.ImageBuilder
             }
         }
 
-        /// <summary>Packs L response polynomials z into 3,200 bytes.</summary>
+        /// <summary>Packs L response polynomials z into 4,480 bytes.</summary>
         /// <param name="z">Source L * N vector.</param>
         /// <param name="dst">Destination byte array.</param>
         /// <param name="dstOff">Starting byte offset.</param>
@@ -652,7 +658,7 @@ namespace Basalt.ImageBuilder
             }
         }
 
-        /// <summary>Unpacks 3,200 bytes of response vector z and checks ||z||_inf &lt; Gamma1 - Beta.</summary>
+        /// <summary>Unpacks 4,480 bytes of response vector z and checks ||z||_inf &lt; Gamma1 - Beta.</summary>
         /// <param name="src">Source signature byte array.</param>
         /// <param name="srcOff">Starting byte offset.</param>
         /// <param name="dst">Destination L * N vector.</param>
@@ -684,7 +690,7 @@ namespace Basalt.ImageBuilder
             return true;
         }
 
-        /// <summary>Packs the K * N hint bit vector into the canonical 61-byte FIPS 204 format.</summary>
+        /// <summary>Packs the K * N hint bit vector into the canonical 83-byte FIPS 204 format.</summary>
         /// <param name="h">Source K * N hint array.</param>
         /// <param name="dst">Destination signature array.</param>
         /// <param name="dstOff">Starting byte offset.</param>
@@ -705,7 +711,7 @@ namespace Basalt.ImageBuilder
             }
         }
 
-        /// <summary>Unpacks the 61-byte FIPS 204 HintBitPack field with strict canonical validation.</summary>
+        /// <summary>Unpacks the 83-byte FIPS 204 HintBitPack field with strict canonical validation.</summary>
         /// <param name="src">Source signature array.</param>
         /// <param name="srcOff">Starting byte offset.</param>
         /// <param name="dst">Destination K * N hint array.</param>

@@ -1,48 +1,56 @@
 package Basalt.Sip.Common
 
-/// Pure-G# NIST FIPS 204 finalized ML-DSA-65 post-quantum digital signature key generation, deterministic signing, and verification.
-public shared class MlDsa65 {
+import Basalt.Sip.Heap
+
+/// Pure-G# NIST FIPS 204 finalized ML-DSA-87 post-quantum digital signature key generation, deterministic signing, and verification over the shared constant-time Shake256AndCrypto engine.
+public shared class MlDsa87 {
     /// ML-DSA prime modulus q = 2^23 - 2^13 + 1.
     public const Q int32 = 8380417
 
     /// Polynomial degree N = 256.
     public const N int32 = 256
 
-    /// ML-DSA-65 matrix row dimension K = 6.
-    public const K int32 = 6
+    /// ML-DSA-87 matrix row dimension K = 8.
+    public const K int32 = 8
 
-    /// ML-DSA-65 matrix column dimension L = 5.
-    public const L int32 = 5
+    /// ML-DSA-87 matrix column dimension L = 7.
+    public const L int32 = 7
 
-    /// ML-DSA-65 secret key coefficient bound eta = 4.
-    public const Eta int32 = 4
+    /// ML-DSA-87 secret key coefficient bound eta = 2.
+    public const Eta int32 = 2
 
-    /// ML-DSA-65 challenge Hamming weight tau = 49.
-    public const Tau int32 = 49
+    /// ML-DSA-87 challenge Hamming weight tau = 60.
+    public const Tau int32 = 60
 
-    /// ML-DSA-65 rejection bound beta = tau * eta = 196.
-    public const Beta int32 = 196
+    /// ML-DSA-87 rejection bound beta = tau * eta = 120.
+    public const Beta int32 = 120
 
-    /// ML-DSA-65 mask range gamma1 = 2^19.
+    /// ML-DSA-87 mask range gamma1 = 2^19.
     public const Gamma1 int32 = 524288
 
-    /// ML-DSA-65 low-order rounding range gamma2 = (q - 1) / 32.
+    /// ML-DSA-87 low-order rounding range gamma2 = (q - 1) / 32.
     public const Gamma2 int32 = 261888
 
-    /// ML-DSA-65 decomposition step alpha = 2 * gamma2 = (q - 1) / 16.
+    /// ML-DSA-87 decomposition step alpha = 2 * gamma2 = (q - 1) / 16.
     public const Alpha int32 = 523776
 
-    /// ML-DSA-65 maximum total hint ones omega = 55.
-    public const Omega int32 = 55
+    /// ML-DSA-87 maximum total hint ones omega = 75.
+    public const Omega int32 = 75
 
-    /// ML-DSA-65 public key byte length (32 + 6 * 320).
-    public const PublicKeyBytes int32 = 1952
+    /// ML-DSA-87 public key byte length (32 + 8 * 320 = 2,592 bytes).
+    public const PublicKeyBytes int32 = 2592
 
-    /// ML-DSA-65 signature byte length (48 + 5 * 640 + 61).
-    public const SignatureBytes int32 = 3309
+    /// ML-DSA-87 signature byte length (64 + 7 * 640 + 75 + 8 = 4,627 bytes).
+    public const SignatureBytes int32 = 4627
 
-    /// ML-DSA-65 challenge hash c_tilde byte length (2 * 192 / 8).
-    public const CTildeBytes int32 = 48
+    /// ML-DSA-87 challenge hash c_tilde byte length (64 bytes).
+    public const CTildeBytes int32 = 64
+
+    /// Packed response vector z byte length (L * 640 = 4,480 bytes).
+    private const ZPackedBytes int32 = 4480
+
+    /// Packed high-bits w1 byte length (K * 128 = 1,024 bytes).
+    private const W1PackedBytes int32 = 1024
 
     /// Modular inverse of 256 modulo q (256^-1 mod 8380417).
     private const Inv256 int64 = 8347681L
@@ -50,59 +58,35 @@ public shared class MlDsa65 {
     /// Primitive 512th root of unity modulo q.
     private const RootOfUnity int64 = 1753L
 
-    /// Keccak-f[1600] 24-round Iota constants.
-    private var _keccakRc[]uint64 = [24]uint64{}
-
-    /// Keccak-f[1600] Pi lane permutation table.
-    private var _keccakPi[]int32 = [24]int32{}
-
-    /// Keccak-f[1600] Rho bit rotation table.
-    private var _keccakRot[]int32 = [24]int32{}
-
-    /// Keccak-f[1600] 25-lane sponge state.
-    private var _st[]uint64 = [25]uint64{}
-
-    /// Keccak Theta column parity scratch array.
-    private var _bc[]uint64 = [5]uint64{}
-
-    /// Sponge absorption/squeezing block buffer (up to SHAKE128 168-byte rate).
-    private var _spongeBuf[]uint8 = [168]uint8{}
-
-    /// Current sponge rate in bytes (168 for SHAKE128, 136 for SHAKE256).
-    private var _spongeRate int32 = 136
-
-    /// Current byte position within <see cref="_spongeBuf"/>.
-    private var _spongePos int32 = 0
-
     /// Precomputed 256 NTT twiddle factors ZETAS[i] = 1753^bitrev8(i) mod q.
     private var _zetas[]int32 = [256]int32{}
 
-    /// Expanded NTT matrix A_hat (K * L * N = 7,680 coefficients).
-    private var _aHat[]int32 = [7680]int32{}
+    /// Expanded NTT matrix A_hat (K * L * N = 14,336 coefficients).
+    private var _aHat[]int32 = [14336]int32{}
 
-    /// Secret vector s1 or NTT(s1) (L * N = 1,280 coefficients).
-    private var _s1[]int32 = [1280]int32{}
+    /// Secret vector s1 or NTT(s1) (L * N = 1,792 coefficients).
+    private var _s1[]int32 = [1792]int32{}
 
-    /// Secret vector s2 or NTT(s2) (K * N = 1,536 coefficients).
-    private var _s2[]int32 = [1536]int32{}
+    /// Secret vector s2 or NTT(s2) (K * N = 2,048 coefficients).
+    private var _s2[]int32 = [2048]int32{}
 
-    /// Low-bit rounded vector t0 or NTT(t0) (K * N = 1,536 coefficients).
-    private var _t0[]int32 = [1536]int32{}
+    /// Low-bit rounded vector t0 or NTT(t0) (K * N = 2,048 coefficients).
+    private var _t0[]int32 = [2048]int32{}
 
-    /// High-bit public vector t1 (K * N = 1,536 coefficients).
-    private var _t1[]int32 = [1536]int32{}
+    /// High-bit public vector t1 (K * N = 2,048 coefficients).
+    private var _t1[]int32 = [2048]int32{}
 
-    /// Mask vector y or NTT(y) (L * N = 1,280 coefficients).
-    private var _y[]int32 = [1280]int32{}
+    /// Mask vector y or NTT(y) (L * N = 1,792 coefficients).
+    private var _y[]int32 = [1792]int32{}
 
-    /// Commitment vector w / w'_approx (K * N = 1,536 coefficients).
-    private var _w[]int32 = [1536]int32{}
+    /// Commitment vector w / w'_approx (K * N = 2,048 coefficients).
+    private var _w[]int32 = [2048]int32{}
 
-    /// Response vector z (L * N = 1,280 coefficients).
-    private var _z[]int32 = [1280]int32{}
+    /// Response vector z (L * N = 1,792 coefficients).
+    private var _z[]int32 = [1792]int32{}
 
-    /// Hint bit vector h (K * N = 1,536 bytes, values 0 or 1).
-    private var _h[]uint8 = [1536]uint8{}
+    /// Hint bit vector h (K * N = 2,048 bytes, values 0 or 1).
+    private var _h[]uint8 = [2048]uint8{}
 
     /// NTT challenge polynomial c_hat (256 coefficients).
     private var _cHat[]int32 = [256]int32{}
@@ -113,8 +97,8 @@ public shared class MlDsa65 {
     /// Secondary single-polynomial scratch buffer (256 coefficients).
     private var _tmpPoly2[]int32 = [256]int32{}
 
-    /// Packed high-bits w1 buffer (K * 128 = 768 bytes).
-    private var _w1Packed[]uint8 = [768]uint8{}
+    /// Packed high-bits w1 buffer (K * 128 = 1,024 bytes).
+    private var _w1Packed[]uint8 = [1024]uint8{}
 
     /// Seed expansion output buffer (128 bytes: rho[32] || rhop[64] || K[32]).
     private var _seedExp[]uint8 = [128]uint8{}
@@ -128,14 +112,14 @@ public shared class MlDsa65 {
     /// Message representative mu = SHAKE256(tr || 0x00 || 0x00 || M, 64).
     private var _mu[]uint8 = [64]uint8{}
 
-    /// Candidate challenge hash c_tilde (48 bytes).
-    private var _cTilde[]uint8 = [48]uint8{}
+    /// Candidate challenge hash c_tilde (64 bytes).
+    private var _cTilde[]uint8 = [64]uint8{}
 
-    /// Verification recomputed challenge hash c_tilde' (48 bytes).
-    private var _cTildeCheck[]uint8 = [48]uint8{}
+    /// Verification recomputed challenge hash c_tilde' (64 bytes).
+    private var _cTildeCheck[]uint8 = [64]uint8{}
 
-    /// Scratch buffer for packed public key inside SignFromSeed (1,952 bytes).
-    private var _pkWork[]uint8 = [1952]uint8{}
+    /// Scratch buffer for packed public key inside SignFromSeed (2,592 bytes).
+    private var _pkWork[]uint8 = [2592]uint8{}
 
     /// Scratch buffer for 640-byte ExpandMask output.
     private var _maskBuf[]uint8 = [640]uint8{}
@@ -146,15 +130,15 @@ public shared class MlDsa65 {
     /// Scratch 2-byte domain/nonce staging buffer.
     private var _dom2[]uint8 = [2]uint8{}
 
-    /// True once Keccak and NTT twiddle tables are initialized.
+    /// True once NTT twiddle tables are initialized.
     private var _ready bool = false
 
-    /// Initializes Keccak-f[1600] constants and the 256-entry NTT twiddle table once before baseline audits.
+    /// Initializes the shared Keccak engine and the 256-entry NTT twiddle table once before baseline audits.
     public func Prewarm() void {
         if _ready {
             return
         }
-        InitKeccakTables()
+        Shake256AndCrypto.EnsureTables()
         InitNttZetas()
         var i int32 = 0
         while i < 32 {
@@ -164,23 +148,24 @@ public shared class MlDsa65 {
         _ready = true
     }
 
-    /// Deterministically derives the 1,952-byte FIPS 204 ML-DSA-65 public key from a 32-byte seed <paramref name="seed32"/>.
+    /// Deterministically derives the 2,592-byte FIPS 204 ML-DSA-87 public key from a 32-byte seed <paramref name="seed32"/> and wipes secret intermediates.
     /// @param seed32 Source 32-byte seed array.
     /// @param seedOff Starting offset in <paramref name="seed32"/>.
-    /// @param outPk Destination byte array with at least 1,952 bytes from <paramref name="pkOff"/>.
+    /// @param outPk Destination byte array with at least 2,592 bytes from <paramref name="pkOff"/>.
     /// @param pkOff Starting offset in <paramref name="outPk"/>.
     public func KeyGenFromSeed(seed32[]uint8, seedOff int32, outPk[]uint8, pkOff int32) void {
         Prewarm()
         ExpandSeedAndKeys(seed32, seedOff, outPk, pkOff, false)
+        ZeroSecretState()
     }
 
-    /// Deterministically signs <paramref name="msg"/> (pure ML-DSA, empty context, rnd = 0) with a 32-byte seed into a 3,309-byte FIPS 204 ML-DSA-65 signature.
+    /// Deterministically signs <paramref name="msg"/> (pure ML-DSA, empty context, rnd = 0) with a 32-byte seed into a 4,627-byte FIPS 204 ML-DSA-87 signature and wipes secret intermediates.
     /// @param seed32 Source 32-byte seed array.
     /// @param seedOff Starting offset in <paramref name="seed32"/>.
     /// @param msg Message byte array.
     /// @param msgOff Starting offset in <paramref name="msg"/>.
     /// @param msgLen Message byte length.
-    /// @param outSig Destination byte array with at least 3,309 bytes from <paramref name="sigOff"/>.
+    /// @param outSig Destination byte array with at least 4,627 bytes from <paramref name="sigOff"/>.
     /// @param sigOff Starting offset in <paramref name="outSig"/>.
     /// @returns True when signing completed within bounded rejection iterations.
     public func SignFromSeed(
@@ -195,26 +180,26 @@ public shared class MlDsa65 {
         Prewarm()
         ExpandSeedAndKeys(seed32, seedOff, _pkWork, 0, true)
 
-        ShakeInit(136)
-        ShakeAbsorb(_pkWork, 0, PublicKeyBytes)
-        ShakeFinalize()
-        ShakeSqueeze(_tr, 0, 64)
+        Shake256AndCrypto.ShakeInit(Shake256AndCrypto.Shake256Rate)
+        Shake256AndCrypto.ShakeAbsorb(_pkWork, 0, PublicKeyBytes)
+        Shake256AndCrypto.ShakeFinalize()
+        Shake256AndCrypto.ShakeSqueeze(_tr, 0, 64)
 
         _dom2[0] = 0U
         _dom2[1] = 0U
-        ShakeInit(136)
-        ShakeAbsorb(_tr, 0, 64)
-        ShakeAbsorb(_dom2, 0, 2)
-        ShakeAbsorb(msg, msgOff, msgLen)
-        ShakeFinalize()
-        ShakeSqueeze(_mu, 0, 64)
+        Shake256AndCrypto.ShakeInit(Shake256AndCrypto.Shake256Rate)
+        Shake256AndCrypto.ShakeAbsorb(_tr, 0, 64)
+        Shake256AndCrypto.ShakeAbsorb(_dom2, 0, 2)
+        Shake256AndCrypto.ShakeAbsorb(msg, msgOff, msgLen)
+        Shake256AndCrypto.ShakeFinalize()
+        Shake256AndCrypto.ShakeSqueeze(_mu, 0, 64)
 
-        ShakeInit(136)
-        ShakeAbsorb(_seedExp, 96, 32)
-        ShakeAbsorb(_zeroRnd, 0, 32)
-        ShakeAbsorb(_mu, 0, 64)
-        ShakeFinalize()
-        ShakeSqueeze(_rhopp, 0, 64)
+        Shake256AndCrypto.ShakeInit(Shake256AndCrypto.Shake256Rate)
+        Shake256AndCrypto.ShakeAbsorb(_seedExp, 96, 32)
+        Shake256AndCrypto.ShakeAbsorb(_zeroRnd, 0, 32)
+        Shake256AndCrypto.ShakeAbsorb(_mu, 0, 64)
+        Shake256AndCrypto.ShakeFinalize()
+        Shake256AndCrypto.ShakeSqueeze(_rhopp, 0, 64)
 
         var j int32 = 0
         while j < L {
@@ -228,8 +213,9 @@ public shared class MlDsa65 {
             i = i + 1
         }
 
+        var signed = false
         var kappa int32 = 0
-        while kappa < 4096 {
+        while kappa < 8192 {
             j = 0
             while j < L {
                 ExpandMaskPoly(_rhopp, kappa + j, _y, j * N)
@@ -252,11 +238,11 @@ public shared class MlDsa65 {
                 i = i + 1
             }
 
-            ShakeInit(136)
-            ShakeAbsorb(_mu, 0, 64)
-            ShakeAbsorb(_w1Packed, 0, 768)
-            ShakeFinalize()
-            ShakeSqueeze(_cTilde, 0, CTildeBytes)
+            Shake256AndCrypto.ShakeInit(Shake256AndCrypto.Shake256Rate)
+            Shake256AndCrypto.ShakeAbsorb(_mu, 0, 64)
+            Shake256AndCrypto.ShakeAbsorb(_w1Packed, 0, W1PackedBytes)
+            Shake256AndCrypto.ShakeFinalize()
+            Shake256AndCrypto.ShakeSqueeze(_cTilde, 0, CTildeBytes)
 
             SampleInBall(_cTilde, 0, _cHat)
             Ntt(_cHat, 0)
@@ -334,57 +320,59 @@ public shared class MlDsa65 {
                         b = b + 1
                     }
                     PackZ(_z, outSig, sigOff + CTildeBytes)
-                    PackHint(_h, outSig, sigOff + CTildeBytes + 3200)
-                    return true
+                    PackHint(_h, outSig, sigOff + CTildeBytes + ZPackedBytes)
+                    signed = true
+                    break
                 }
             }
             kappa = kappa + L
         }
-        return false
+        ZeroSecretState()
+        return signed
     }
 
-    /// Verifies a 3,309-byte FIPS 204 ML-DSA-65 signature against a 1,952-byte public key (pure ML-DSA, empty context).
-    /// @param pk1952 Public key byte array.
-    /// @param pkOff Starting offset of the 1,952-byte public key.
+    /// Verifies a 4,627-byte FIPS 204 ML-DSA-87 signature against a 2,592-byte public key (pure ML-DSA, empty context).
+    /// @param pk2592 Public key byte array.
+    /// @param pkOff Starting offset of the 2,592-byte public key.
     /// @param msg Message byte array.
     /// @param msgOff Starting offset in <paramref name="msg"/>.
     /// @param msgLen Message byte length.
-    /// @param sig3309 Signature byte array.
-    /// @param sigOff Starting offset of the 3,309-byte signature.
+    /// @param sig4627 Signature byte array.
+    /// @param sigOff Starting offset of the 4,627-byte signature.
     /// @returns True when the signature passes every FIPS 204 bound, hint, and challenge-hash check.
     public func Verify(
-        pk1952[]uint8,
+        pk2592[]uint8,
         pkOff int32,
         msg[]uint8,
         msgOff int32,
         msgLen int32,
-        sig3309[]uint8,
+        sig4627[]uint8,
         sigOff int32
     ) bool {
         Prewarm()
-        if !UnpackHint(sig3309, sigOff + CTildeBytes + 3200, _h) {
+        if !UnpackHint(sig4627, sigOff + CTildeBytes + ZPackedBytes, _h) {
             return false
         }
-        if !UnpackZAndCheckNorm(sig3309, sigOff + CTildeBytes, _z) {
+        if !UnpackZAndCheckNorm(sig4627, sigOff + CTildeBytes, _z) {
             return false
         }
-        UnpackT1(pk1952, pkOff + 32, _t1)
+        UnpackT1(pk2592, pkOff + 32, _t1)
 
-        ShakeInit(136)
-        ShakeAbsorb(pk1952, pkOff, PublicKeyBytes)
-        ShakeFinalize()
-        ShakeSqueeze(_tr, 0, 64)
+        Shake256AndCrypto.ShakeInit(Shake256AndCrypto.Shake256Rate)
+        Shake256AndCrypto.ShakeAbsorb(pk2592, pkOff, PublicKeyBytes)
+        Shake256AndCrypto.ShakeFinalize()
+        Shake256AndCrypto.ShakeSqueeze(_tr, 0, 64)
 
         _dom2[0] = 0U
         _dom2[1] = 0U
-        ShakeInit(136)
-        ShakeAbsorb(_tr, 0, 64)
-        ShakeAbsorb(_dom2, 0, 2)
-        ShakeAbsorb(msg, msgOff, msgLen)
-        ShakeFinalize()
-        ShakeSqueeze(_mu, 0, 64)
+        Shake256AndCrypto.ShakeInit(Shake256AndCrypto.Shake256Rate)
+        Shake256AndCrypto.ShakeAbsorb(_tr, 0, 64)
+        Shake256AndCrypto.ShakeAbsorb(_dom2, 0, 2)
+        Shake256AndCrypto.ShakeAbsorb(msg, msgOff, msgLen)
+        Shake256AndCrypto.ShakeFinalize()
+        Shake256AndCrypto.ShakeSqueeze(_mu, 0, 64)
 
-        SampleInBall(sig3309, sigOff, _cHat)
+        SampleInBall(sig4627, sigOff, _cHat)
         Ntt(_cHat, 0)
 
         var j int32 = 0
@@ -398,7 +386,7 @@ public shared class MlDsa65 {
             ZeroPoly(_w, i * N)
             j = 0
             while j < L {
-                RejNttPoly(pk1952, pkOff, j, i, _tmpPoly, 0)
+                RejNttPoly(pk2592, pkOff, j, i, _tmpPoly, 0)
                 PointwiseMulAccum(_w, i * N, _tmpPoly, 0, _z, j * N)
                 j = j + 1
             }
@@ -428,16 +416,17 @@ public shared class MlDsa65 {
             i = i + 1
         }
 
-        ShakeInit(136)
-        ShakeAbsorb(_mu, 0, 64)
-        ShakeAbsorb(_w1Packed, 0, 768)
-        ShakeFinalize()
-        ShakeSqueeze(_cTildeCheck, 0, CTildeBytes)
+        Shake256AndCrypto.ShakeInit(Shake256AndCrypto.Shake256Rate)
+        Shake256AndCrypto.ShakeAbsorb(_mu, 0, 64)
+        Shake256AndCrypto.ShakeAbsorb(_w1Packed, 0, W1PackedBytes)
+        Shake256AndCrypto.ShakeFinalize()
+        Shake256AndCrypto.ShakeSqueeze(_cTildeCheck, 0, CTildeBytes)
+        Shake256AndCrypto.ZeroSpongeState()
 
-        return BpkgShaAndEd25519.ConstantTimeEquals(sig3309, sigOff, _cTildeCheck, 0, CTildeBytes)
+        return Shake256AndCrypto.ConstantTimeEquals(sig4627, sigOff, _cTildeCheck, 0, CTildeBytes)
     }
 
-    /// Runs the verified NIST FIPS 204 ML-DSA-65 OpenSSL 4.1.0 known-answer test and single-bit tamper rejections.
+    /// Runs the verified NIST FIPS 204 ML-DSA-87 OpenSSL 4.1.1 known-answer test and single-bit tamper rejections.
     /// @returns True when keygen, deterministic signing, verification, and tamper rejections match FIPS 204 bit-for-bit.
     public func RunSelfTest() bool {
         Prewarm()
@@ -452,78 +441,102 @@ public shared class MlDsa65 {
         msg[1] = 0x62U
         msg[2] = 0x63U
 
-        let pk = [1952]uint8{}
-        let sig = [3309]uint8{}
+        let pk = [2592]uint8{}
+        let sig = [4627]uint8{}
         KeyGenFromSeed(seed, 0, pk, 0)
-        if pk[0] != 0xECU ||
-            pk[1] != 0xFBU ||
-            pk[2] != 0x11U ||
-            pk[3] != 0x16U ||
-            pk[4] != 0x11U ||
-            pk[5] != 0x96U ||
-            pk[6] != 0x3DU ||
-            pk[7] != 0x2CU ||
-            pk[1948] != 0x4CU ||
-            pk[1949] != 0x40U ||
-            pk[1950] != 0x8FU ||
-            pk[1951] != 0xEEU {
-            return false
+        var ok = pk[0] == 0x8AU &&
+            pk[1] == 0x9DU &&
+            pk[2] == 0x3FU &&
+            pk[3] == 0x21U &&
+            pk[4] == 0xD2U &&
+            pk[5] == 0xE9U &&
+            pk[6] == 0xCBU &&
+            pk[7] == 0xBDU &&
+            pk[2588] == 0x6EU &&
+            pk[2589] == 0xD2U &&
+            pk[2590] == 0x4EU &&
+            pk[2591] == 0x2AU
+
+        if ok {
+            ok = SignFromSeed(seed, 0, msg, 0, 3, sig, 0)
+        }
+        if ok {
+            ok = sig[0] == 0x59U &&
+                sig[1] == 0xD3U &&
+                sig[2] == 0x79U &&
+                sig[3] == 0x44U &&
+                sig[4] == 0x9BU &&
+                sig[5] == 0xCFU &&
+                sig[6] == 0x13U &&
+                sig[7] == 0x6FU &&
+                sig[4619] == 0x08U &&
+                sig[4620] == 0x10U &&
+                sig[4621] == 0x18U &&
+                sig[4622] == 0x1FU &&
+                sig[4623] == 0x22U &&
+                sig[4624] == 0x28U &&
+                sig[4625] == 0x2BU &&
+                sig[4626] == 0x35U
+        }
+        if ok {
+            ok = Verify(pk, 0, msg, 0, 3, sig, 0)
+        }
+        if ok {
+            sig[0] = sig[0] ^ 1U
+            ok = !Verify(pk, 0, msg, 0, 3, sig, 0)
+            sig[0] = sig[0] ^ 1U
+        }
+        if ok {
+            sig[100] = sig[100] ^ 1U
+            ok = !Verify(pk, 0, msg, 0, 3, sig, 0)
+            sig[100] = sig[100] ^ 1U
+        }
+        if ok {
+            sig[4618] = 1U
+            ok = !Verify(pk, 0, msg, 0, 3, sig, 0)
         }
 
-        if !SignFromSeed(seed, 0, msg, 0, 3, sig, 0) {
-            return false
-        }
-        if sig[0] != 0xDDU ||
-            sig[1] != 0x7DU ||
-            sig[2] != 0x51U ||
-            sig[3] != 0xC6U ||
-            sig[4] != 0x1CU ||
-            sig[5] != 0xEAU ||
-            sig[6] != 0x64U ||
-            sig[7] != 0x12U ||
-            sig[3303] != 0x02U ||
-            sig[3304] != 0x09U ||
-            sig[3305] != 0x15U ||
-            sig[3306] != 0x19U ||
-            sig[3307] != 0x24U ||
-            sig[3308] != 0x2BU {
-            return false
-        }
-
-        if !Verify(pk, 0, msg, 0, 3, sig, 0) {
-            return false
-        }
-        sig[0] = sig[0] ^ 1U
-        if Verify(pk, 0, msg, 0, 3, sig, 0) {
-            return false
-        }
-        sig[0] = sig[0] ^ 1U
-        sig[100] = sig[100] ^ 1U
-        if Verify(pk, 0, msg, 0, 3, sig, 0) {
-            return false
-        }
-        sig[100] = sig[100] ^ 1U
-        sig[3302] = 1U
-        if Verify(pk, 0, msg, 0, 3, sig, 0) {
-            return false
-        }
-        return true
+        SipHeap.Release(sig)
+        SipHeap.Release(pk)
+        SipHeap.Release(msg)
+        SipHeap.Release(seed)
+        return ok
     }
 
-    /// Expands a 32-byte seed into A_hat (when signing), s1, s2, t0, t1, and packs the 1,952-byte public key.
+    /// Wipes sensitive secret vectors, seed expansion buffers, mask buffers, and the Keccak sponge state.
+    private func ZeroSecretState() void {
+        Shake256AndCrypto.ZeroBytes(_seedExp, 0, 128)
+        Shake256AndCrypto.ZeroBytes(_rhopp, 0, 64)
+        Shake256AndCrypto.ZeroBytes(_maskBuf, 0, 640)
+        var i int32 = 0
+        while i < (L * N) {
+            _s1[i] = 0
+            _y[i] = 0
+            i = i + 1
+        }
+        i = 0
+        while i < (K * N) {
+            _s2[i] = 0
+            _t0[i] = 0
+            i = i + 1
+        }
+        Shake256AndCrypto.ZeroSpongeState()
+    }
+
+    /// Expands a 32-byte seed into A_hat (when signing), s1, s2, t0, t1, and packs the 2,592-byte public key.
     /// @param seed32 Source 32-byte seed array.
     /// @param seedOff Starting offset in <paramref name="seed32"/>.
-    /// @param outPk Destination 1,952-byte public key buffer.
+    /// @param outPk Destination 2,592-byte public key buffer.
     /// @param pkOff Starting offset in <paramref name="outPk"/>.
     /// @param keepMatrix True to retain expanded A_hat in <see cref="_aHat"/> for signing.
     private func ExpandSeedAndKeys(seed32[]uint8, seedOff int32, outPk[]uint8, pkOff int32, keepMatrix bool) void {
         _dom2[0] = uint8(K)
         _dom2[1] = uint8(L)
-        ShakeInit(136)
-        ShakeAbsorb(seed32, seedOff, 32)
-        ShakeAbsorb(_dom2, 0, 2)
-        ShakeFinalize()
-        ShakeSqueeze(_seedExp, 0, 128)
+        Shake256AndCrypto.ShakeInit(Shake256AndCrypto.Shake256Rate)
+        Shake256AndCrypto.ShakeAbsorb(seed32, seedOff, 32)
+        Shake256AndCrypto.ShakeAbsorb(_dom2, 0, 2)
+        Shake256AndCrypto.ShakeFinalize()
+        Shake256AndCrypto.ShakeSqueeze(_seedExp, 0, 128)
 
         var j int32 = 0
         while j < L {
@@ -651,23 +664,23 @@ public shared class MlDsa65 {
     /// Samples one matrix entry A_hat[i][j] using SHAKE128(rho || j || i) with 23-bit rejection.
     /// @param rho Source array containing the 32-byte seed rho.
     /// @param rhoOff Starting offset of rho.
-    /// @param col Matrix column index j (0..4).
-    /// @param row Matrix row index i (0..5).
+    /// @param col Matrix column index j (0..6).
+    /// @param row Matrix row index i (0..7).
     /// @param dst Destination coefficient array.
     /// @param dstOff Starting offset in <paramref name="dst"/>.
     private func RejNttPoly(rho[]uint8, rhoOff int32, col int32, row int32, dst[]int32, dstOff int32) void {
         _dom2[0] = uint8(col)
         _dom2[1] = uint8(row)
-        ShakeInit(168)
-        ShakeAbsorb(rho, rhoOff, 32)
-        ShakeAbsorb(_dom2, 0, 2)
-        ShakeFinalize()
+        Shake256AndCrypto.ShakeInit(Shake256AndCrypto.Shake128Rate)
+        Shake256AndCrypto.ShakeAbsorb(rho, rhoOff, 32)
+        Shake256AndCrypto.ShakeAbsorb(_dom2, 0, 2)
+        Shake256AndCrypto.ShakeFinalize()
 
         var filled int32 = 0
         while filled < N {
-            let b0 = uint32(ShakeSqueezeByte())
-            let b1 = uint32(ShakeSqueezeByte())
-            let b2 = uint32(ShakeSqueezeByte())
+            let b0 = uint32(Shake256AndCrypto.ShakeSqueezeByte())
+            let b1 = uint32(Shake256AndCrypto.ShakeSqueezeByte())
+            let b2 = uint32(Shake256AndCrypto.ShakeSqueezeByte())
             let v = int32(b0 | (b1 << 8) | ((b2 & 0x7FU) << 16))
             if v < Q {
                 dst[dstOff + filled] = v
@@ -676,32 +689,32 @@ public shared class MlDsa65 {
         }
     }
 
-    /// Samples one secret polynomial with coefficients in [-4, 4] mod q using SHAKE256(rhop || uint16_le(nonce)).
+    /// Samples one secret polynomial with coefficients in [-2, 2] mod q (eta = 2) using SHAKE256(rhop || uint16_le(nonce)).
     /// @param rhop Source array containing the 64-byte seed rhop.
     /// @param rhopOff Starting offset of rhop.
-    /// @param nonce 16-bit domain nonce (0..10).
+    /// @param nonce 16-bit domain nonce (0..14).
     /// @param dst Destination coefficient array.
     /// @param dstOff Starting offset in <paramref name="dst"/>.
     private func RejEtaPoly(rhop[]uint8, rhopOff int32, nonce int32, dst[]int32, dstOff int32) void {
         _dom2[0] = uint8(nonce & 0xFF)
         _dom2[1] = uint8((nonce >> 8) & 0xFF)
-        ShakeInit(136)
-        ShakeAbsorb(rhop, rhopOff, 64)
-        ShakeAbsorb(_dom2, 0, 2)
-        ShakeFinalize()
+        Shake256AndCrypto.ShakeInit(Shake256AndCrypto.Shake256Rate)
+        Shake256AndCrypto.ShakeAbsorb(rhop, rhopOff, 64)
+        Shake256AndCrypto.ShakeAbsorb(_dom2, 0, 2)
+        Shake256AndCrypto.ShakeFinalize()
 
         var filled int32 = 0
         while filled < N {
-            let b = ShakeSqueezeByte()
+            let b = Shake256AndCrypto.ShakeSqueezeByte()
             let t0 = int32(b & 0x0FU)
-            if t0 < 9 {
-                dst[dstOff + filled] = ModQ(Eta - t0)
+            if t0 < 15 {
+                dst[dstOff + filled] = ModQ(Eta - (t0 % 5))
                 filled = filled + 1
             }
             if filled < N {
                 let t1 = int32(b >> 4)
-                if t1 < 9 {
-                    dst[dstOff + filled] = ModQ(Eta - t1)
+                if t1 < 15 {
+                    dst[dstOff + filled] = ModQ(Eta - (t1 % 5))
                     filled = filled + 1
                 }
             }
@@ -716,11 +729,11 @@ public shared class MlDsa65 {
     private func ExpandMaskPoly(rhopp[]uint8, nonce int32, dst[]int32, dstOff int32) void {
         _dom2[0] = uint8(nonce & 0xFF)
         _dom2[1] = uint8((nonce >> 8) & 0xFF)
-        ShakeInit(136)
-        ShakeAbsorb(rhopp, 0, 64)
-        ShakeAbsorb(_dom2, 0, 2)
-        ShakeFinalize()
-        ShakeSqueeze(_maskBuf, 0, 640)
+        Shake256AndCrypto.ShakeInit(Shake256AndCrypto.Shake256Rate)
+        Shake256AndCrypto.ShakeAbsorb(rhopp, 0, 64)
+        Shake256AndCrypto.ShakeAbsorb(_dom2, 0, 2)
+        Shake256AndCrypto.ShakeFinalize()
+        Shake256AndCrypto.ShakeSqueeze(_maskBuf, 0, 640)
 
         var i int32 = 0
         while i < 64 {
@@ -737,20 +750,20 @@ public shared class MlDsa65 {
         }
     }
 
-    /// Samples the sparse challenge polynomial c with tau = 49 nonzero +/-1 coefficients from 48-byte c_tilde.
-    /// @param cTilde Source array containing 48-byte c_tilde.
+    /// Samples the sparse challenge polynomial c with tau = 60 nonzero +/-1 coefficients from 64-byte c_tilde.
+    /// @param cTilde Source array containing 64-byte c_tilde.
     /// @param off Starting offset of c_tilde.
     /// @param dst Destination 256-coefficient polynomial.
     private func SampleInBall(cTilde[]uint8, off int32, dst[]int32) void {
         ZeroPoly(dst, 0)
-        ShakeInit(136)
-        ShakeAbsorb(cTilde, off, CTildeBytes)
-        ShakeFinalize()
+        Shake256AndCrypto.ShakeInit(Shake256AndCrypto.Shake256Rate)
+        Shake256AndCrypto.ShakeAbsorb(cTilde, off, CTildeBytes)
+        Shake256AndCrypto.ShakeFinalize()
 
         var signs uint64 = 0UL
         var s int32 = 0
         while s < 8 {
-            signs = signs | (uint64(ShakeSqueezeByte()) << (s * 8))
+            signs = signs | (uint64(Shake256AndCrypto.ShakeSqueezeByte()) << (s * 8))
             s = s + 1
         }
 
@@ -758,7 +771,7 @@ public shared class MlDsa65 {
         while i < N {
             var j int32 = 256
             while j > i {
-                j = int32(ShakeSqueezeByte())
+                j = int32(Shake256AndCrypto.ShakeSqueezeByte())
             }
             dst[i] = dst[j]
             dst[j] = if (signs & 1UL) != 0UL {
@@ -771,7 +784,7 @@ public shared class MlDsa65 {
         }
     }
 
-    /// Packs K = 6 10-bit t1 polynomials into 1,920 bytes.
+    /// Packs K = 8 10-bit t1 polynomials into 2,560 bytes.
     /// @param t1 Source K * N t1 vector.
     /// @param dst Destination byte array.
     /// @param dstOff Starting offset in <paramref name="dst"/>.
@@ -793,7 +806,7 @@ public shared class MlDsa65 {
         }
     }
 
-    /// Unpacks 1,920 bytes of packed 10-bit t1 polynomials into <paramref name="dst"/>.
+    /// Unpacks 2,560 bytes of packed 10-bit t1 polynomials into <paramref name="dst"/>.
     /// @param src Source byte array.
     /// @param srcOff Starting offset in <paramref name="src"/>.
     /// @param dst Destination K * N t1 vector.
@@ -815,27 +828,27 @@ public shared class MlDsa65 {
         }
     }
 
-    /// Packs HighBits of one polynomial into 128 bytes (4-bit nibbles in 0..15).
+    /// Packs HighBits of one polynomial into 128 bytes.
     /// @param poly Source polynomial array.
-    /// @param polyOff Starting offset of polynomial.
+    /// @param polyOff Starting offset.
     /// @param dst Destination packed byte array.
     /// @param dstOff Starting byte offset.
     private func PackW1Poly(poly[]int32, polyOff int32, dst[]uint8, dstOff int32) void {
         var i int32 = 0
         while i < 128 {
             var h0 int32 = 0
-            var l0 int32 = 0
+            var r0 int32 = 0
             var h1 int32 = 0
-            var l1 int32 = 0
-            Decompose(poly[polyOff + (2 * i)], out h0, out l0)
-            Decompose(poly[polyOff + (2 * i) + 1], out h1, out l1)
+            var r1 int32 = 0
+            Decompose(poly[polyOff + (2 * i)], out h0, out r0)
+            Decompose(poly[polyOff + (2 * i) + 1], out h1, out r1)
             dst[dstOff + i] = uint8((h0 & 15) | ((h1 & 15) << 4))
             i = i + 1
         }
     }
 
-    /// Packs L = 5 response polynomials z into 3,200 bytes (20 bits per coefficient as Gamma1 - z_centered).
-    /// @param z Source L * N vector.
+    /// Packs L = 7 response polynomials z into 4,480 bytes.
+    /// @param z Source L * N response vector.
     /// @param dst Destination byte array.
     /// @param dstOff Starting byte offset.
     private func PackZ(z[]int32, dst[]uint8, dstOff int32) void {
@@ -861,15 +874,15 @@ public shared class MlDsa65 {
         }
     }
 
-    /// Unpacks 3,200 bytes of response vector z and enforces the FIPS 204 infinity norm bound ||z||_inf < Gamma1 - Beta.
+    /// Unpacks 4,480 bytes of response vector z and checks that every coefficient satisfies |z_i| less than Gamma1 - Beta.
     /// @param src Source signature byte array.
-    /// @param srcOff Starting byte offset of packed z.
-    /// @param dst Destination L * N vector in [0, q).
-    /// @returns True when every coefficient satisfies ||z||_inf < Gamma1 - Beta.
+    /// @param srcOff Starting byte offset.
+    /// @param dst Destination L * N vector.
+    /// @returns True when all coefficients satisfy the FIPS 204 infinity norm bound.
     private func UnpackZAndCheckNorm(src[]uint8, srcOff int32, dst[]int32) bool {
         var pos = srcOff
-        var p int32 = 0
         let bound = Gamma1 - Beta
+        var p int32 = 0
         while p < (L * N) {
             let u0 = int32(src[pos + 0]) | (int32(src[pos + 1]) << 8) | ((int32(src[pos + 2]) & 0x0F) << 16)
             let u1 = (int32(src[pos + 2]) >> 4) | (int32(src[pos + 3]) << 4) | (int32(src[pos + 4]) << 12)
@@ -892,18 +905,18 @@ public shared class MlDsa65 {
         return true
     }
 
-    /// Packs the K * N hint bit vector into the canonical 61-byte FIPS 204 HintBitPack format.
-    /// @param h Source K * N hint byte array (0 or 1).
+    /// Packs the K * N hint bit vector into the canonical 83-byte FIPS 204 format (Omega + K).
+    /// @param h Source K * N hint array.
     /// @param dst Destination signature byte array.
     /// @param dstOff Starting byte offset.
     private func PackHint(h[]uint8, dst[]uint8, dstOff int32) void {
-        var i int32 = 0
-        while i < (Omega + K) {
-            dst[dstOff + i] = 0U
-            i = i + 1
+        var c int32 = 0
+        while c < (Omega + K) {
+            dst[dstOff + c] = 0U
+            c = c + 1
         }
         var idx int32 = 0
-        i = 0
+        var i int32 = 0
         while i < K {
             var j int32 = 0
             while j < N {
@@ -918,19 +931,19 @@ public shared class MlDsa65 {
         }
     }
 
-    /// Unpacks the 61-byte FIPS 204 HintBitPack field, rejecting out-of-range counts, non-increasing indices, or non-zero padding.
+    /// Unpacks the 83-byte FIPS 204 HintBitPack field with strict canonical monotonicity and zero-padding validation.
     /// @param src Source signature byte array.
-    /// @param srcOff Starting byte offset of packed hints.
-    /// @param dst Destination K * N hint byte array.
+    /// @param srcOff Starting byte offset.
+    /// @param dst Destination K * N hint array.
     /// @returns True when the hint encoding is strictly canonical.
     private func UnpackHint(src[]uint8, srcOff int32, dst[]uint8) bool {
-        var i int32 = 0
-        while i < (K * N) {
-            dst[i] = 0U
-            i = i + 1
+        var z int32 = 0
+        while z < (K * N) {
+            dst[z] = 0U
+            z = z + 1
         }
         var prev int32 = 0
-        i = 0
+        var i int32 = 0
         while i < K {
             let cur = int32(src[srcOff + Omega + i])
             if cur < prev || cur > Omega {
@@ -958,10 +971,10 @@ public shared class MlDsa65 {
         return true
     }
 
-    /// Splits a residue <paramref name="r"/> into high 10-bit <paramref name="r1"/> and centered 13-bit <paramref name="r0"/>.
-    /// @param r Residue in [0, q).
-    /// @param r1 Receives high rounded part.
-    /// @param r0 Receives centered low part in (-4096, 4096].
+    /// Splits residue <paramref name="r"/> into high 10-bit <paramref name="r1"/> and centered 13-bit <paramref name="r0"/>.
+    /// @param r Input residue.
+    /// @param r1 Receives high rounded bits.
+    /// @param r0 Receives centered low bits.
     private func Power2Round(r int32, out r1 int32, out r0 int32) void {
         let rplus = ModQ(r)
         var low = rplus & 8191
@@ -972,10 +985,10 @@ public shared class MlDsa65 {
         r1 = (rplus - low) >> 13
     }
 
-    /// Decomposes a residue <paramref name="r"/> modulo alpha = 523,776 per FIPS 204 Algorithm 36.
-    /// @param r Residue in [0, q).
+    /// Decomposes residue <paramref name="r"/> modulo alpha per FIPS 204 Algorithm 36.
+    /// @param r Input residue.
     /// @param r1 Receives high bits in 0..15.
-    /// @param r0 Receives centered low bits in [-gamma2, gamma2].
+    /// @param r0 Receives centered low bits.
     private func Decompose(r int32, out r1 int32, out r0 int32) void {
         let rplus = ModQ(r)
         var low = rplus % Alpha
@@ -991,10 +1004,10 @@ public shared class MlDsa65 {
         }
     }
 
-    /// Computes one FIPS 204 hint bit indicating whether adding <paramref name="z"/> changes HighBits(<paramref name="r"/>).
+    /// Computes one FIPS 204 hint bit.
     /// @param z Offset residue in [0, q).
     /// @param r Base residue in [0, q).
-    /// @returns 1 when HighBits differ, otherwise 0.
+    /// @returns 1 when HighBits differ, else 0.
     private func MakeHint(z int32, r int32) uint8 {
         var r1 int32 = 0
         var r0 int32 = 0
@@ -1002,14 +1015,13 @@ public shared class MlDsa65 {
         var v0 int32 = 0
         Decompose(r, out r1, out r0)
         Decompose(AddModQ(r, z), out v1, out v0)
-        return if r1 != v1 {
-            1U
-        } else {
-            0U
+        if r1 != v1 {
+            return 1U
         }
+        return 0U
     }
 
-    /// Applies one FIPS 204 hint bit <paramref name="h"/> to reconstruct HighBits of <paramref name="r"/>.
+    /// Applies one FIPS 204 hint bit to reconstruct HighBits of <paramref name="r"/>.
     /// @param h Hint bit (0 or 1).
     /// @param r Approximate residue in [0, q).
     /// @returns Corrected high-bits value in 0..15.
@@ -1026,13 +1038,13 @@ public shared class MlDsa65 {
         return (r1 - 1) & 15
     }
 
-    /// Multiplies two NTT polynomials elementwise and accumulates into <paramref name="acc"/> modulo q.
-    /// @param acc Accumulator coefficient array.
-    /// @param accOff Starting offset in <paramref name="acc"/>.
-    /// @param a First NTT polynomial array.
-    /// @param aOff Starting offset in <paramref name="a"/>.
-    /// @param b Second NTT polynomial array.
-    /// @param bOff Starting offset in <paramref name="b"/>.
+    /// Multiplies two NTT polynomials elementwise and accumulates modulo q.
+    /// @param acc Accumulator array.
+    /// @param accOff Accumulator offset.
+    /// @param a First operand array.
+    /// @param aOff First operand offset.
+    /// @param b Second operand array.
+    /// @param bOff Second operand offset.
     private func PointwiseMulAccum(acc[]int32, accOff int32, a[]int32, aOff int32, b[]int32, bOff int32) void {
         var i int32 = 0
         while i < N {
@@ -1043,12 +1055,12 @@ public shared class MlDsa65 {
     }
 
     /// Multiplies two NTT polynomials elementwise into <paramref name="dst"/> modulo q.
-    /// @param dst Destination coefficient array.
-    /// @param dstOff Starting offset in <paramref name="dst"/>.
-    /// @param a First NTT polynomial array.
-    /// @param aOff Starting offset in <paramref name="a"/>.
-    /// @param b Second NTT polynomial array.
-    /// @param bOff Starting offset in <paramref name="b"/>.
+    /// @param dst Destination array.
+    /// @param dstOff Destination offset.
+    /// @param a First operand array.
+    /// @param aOff First operand offset.
+    /// @param b Second operand array.
+    /// @param bOff Second operand offset.
     private func PointwiseMul(dst[]int32, dstOff int32, a[]int32, aOff int32, b[]int32, bOff int32) void {
         var i int32 = 0
         while i < N {
@@ -1057,22 +1069,11 @@ public shared class MlDsa65 {
         }
     }
 
-    /// Zeroes 256 polynomial coefficients starting at <paramref name="off"/>.
-    /// @param dst Target coefficient array.
-    /// @param off Starting offset.
-    private func ZeroPoly(dst[]int32, off int32) void {
-        var i int32 = 0
-        while i < N {
-            dst[off + i] = 0
-            i = i + 1
-        }
-    }
-
-    /// Copies 256 polynomial coefficients from <paramref name="src"/> to <paramref name="dst"/>.
+    /// Copies one 256-coefficient polynomial between arrays.
     /// @param dst Destination array.
-    /// @param dstOff Destination starting offset.
+    /// @param dstOff Destination offset.
     /// @param src Source array.
-    /// @param srcOff Source starting offset.
+    /// @param srcOff Source offset.
     private func CopyPoly(dst[]int32, dstOff int32, src[]int32, srcOff int32) void {
         var i int32 = 0
         while i < N {
@@ -1081,37 +1082,48 @@ public shared class MlDsa65 {
         }
     }
 
-    /// Reduces an integer canonically into [0, q).
-    /// @param v Signed integer value.
+    /// Zeroes one 256-coefficient polynomial slice.
+    /// @param dst Destination array.
+    /// @param dstOff Starting offset.
+    private func ZeroPoly(dst[]int32, dstOff int32) void {
+        var i int32 = 0
+        while i < N {
+            dst[dstOff + i] = 0
+            i = i + 1
+        }
+    }
+
+    /// Reduces a signed integer canonically into [0, q).
+    /// @param v Signed integer.
     /// @returns Canonical residue in [0, q).
     private func ModQ(v int32) int32 {
-        var r = v % Q
+        let r = v % Q
         if r < 0 {
-            r = r + Q
+            return r + Q
         }
         return r
     }
 
     /// Adds two residues in [0, q) modulo q.
-    /// @param a First residue in [0, q).
-    /// @param b Second residue in [0, q).
+    /// @param a First residue.
+    /// @param b Second residue.
     /// @returns Sum in [0, q).
     private func AddModQ(a int32, b int32) int32 {
-        var s = a + b
+        let s = a + b
         if s >= Q {
-            s = s - Q
+            return s - Q
         }
         return s
     }
 
     /// Subtracts two residues in [0, q) modulo q.
-    /// @param a Minuend in [0, q).
-    /// @param b Subtrahend in [0, q).
+    /// @param a Minuend.
+    /// @param b Subtrahend.
     /// @returns Difference in [0, q).
     private func SubModQ(a int32, b int32) int32 {
-        var d = a - b
+        let d = a - b
         if d < 0 {
-            d = d + Q
+            return d + Q
         }
         return d
     }
@@ -1120,246 +1132,28 @@ public shared class MlDsa65 {
     /// @param v Residue in [0, q).
     /// @returns Centered signed integer.
     private func Centered(v int32) int32 {
-        let half = (Q - 1) >> 1
-        return if v > half {
-            v - Q
-        } else {
-            v
+        if v > ((Q - 1) >> 1) {
+            return v - Q
         }
-    }
-
-    /// Returns the absolute value of a centered residue in [0, q).
-    /// @param v Residue in [0, q).
-    /// @returns Non-negative distance from 0 mod q.
-    private func AbsCentered(v int32) int32 {
-        let c = Centered(v)
-        return AbsInt(c)
+        return v
     }
 
     /// Returns the absolute value of a signed 32-bit integer.
     /// @param v Signed integer.
     /// @returns Non-negative magnitude.
-    private func AbsInt(v int32) int32 -> if v < 0 {
-        -v
-    } else {
-        v
-    }
-
-    /// Initializes the Keccak sponge for SHAKE128 (rate 168) or SHAKE256 (rate 136).
-    /// @param rate Sponge rate in bytes (168 or 136).
-    private func ShakeInit(rate int32) void {
-        var i int32 = 0
-        while i < 25 {
-            _st[i] = 0UL
-            i = i + 1
+    private func AbsInt(v int32) int32 {
+        if v < 0 {
+            return 0 - v
         }
-        _spongeRate = rate
-        _spongePos = 0
+        return v
     }
 
-    /// Absorbs bytes from <paramref name="src"/> into the active SHAKE sponge.
-    /// @param src Source byte array.
-    /// @param off Starting byte offset.
-    /// @param len Byte length to absorb.
-    private func ShakeAbsorb(src[]uint8, off int32, len int32) void {
-        var i int32 = 0
-        while i < len {
-            let lane = _spongePos >> 3
-            let shift = (_spongePos & 7) << 3
-            _st[lane] = _st[lane] ^ (uint64(src[off + i]) << shift)
-            _spongePos = _spongePos + 1
-            if _spongePos == _spongeRate {
-                KeccakF1600()
-                _spongePos = 0
-            }
-            i = i + 1
-        }
-    }
+    /// Returns the absolute value of a centered residue in [0, q).
+    /// @param v Residue in [0, q).
+    /// @returns Non-negative distance from 0 modulo q.
+    private func AbsCentered(v int32) int32 -> AbsInt(Centered(v))
 
-    /// Applies SHAKE domain padding (0x1F .. 0x80) and switches the sponge to squeeze mode.
-    private func ShakeFinalize() void {
-        let lane = _spongePos >> 3
-        let shift = (_spongePos & 7) << 3
-        _st[lane] = _st[lane] ^ (0x1FUL << shift)
-        let last = _spongeRate - 1
-        let lastLane = last >> 3
-        let lastShift = (last & 7) << 3
-        _st[lastLane] = _st[lastLane] ^ (0x80UL << lastShift)
-        KeccakF1600()
-        ExtractSpongeBlock()
-        _spongePos = 0
-    }
-
-    /// Squeezes <paramref name="len"/> bytes from the finalized SHAKE sponge into <paramref name="dst"/>.
-    /// @param dst Destination byte array.
-    /// @param off Starting offset in <paramref name="dst"/>.
-    /// @param len Byte length to squeeze.
-    private func ShakeSqueeze(dst[]uint8, off int32, len int32) void {
-        var i int32 = 0
-        while i < len {
-            dst[off + i] = ShakeSqueezeByte()
-            i = i + 1
-        }
-    }
-
-    /// Squeezes one byte from the finalized SHAKE sponge, permuting automatically at block boundaries.
-    /// @returns Next pseudorandom byte from the sponge.
-    private func ShakeSqueezeByte() uint8 {
-        if _spongePos == _spongeRate {
-            KeccakF1600()
-            ExtractSpongeBlock()
-            _spongePos = 0
-        }
-        let b = _spongeBuf[_spongePos]
-        _spongePos = _spongePos + 1
-        return b
-    }
-
-    /// Copies the active rate bytes from <see cref="_st"/> into <see cref="_spongeBuf"/> in little-endian lane order.
-    private func ExtractSpongeBlock() void {
-        let lanes = _spongeRate >> 3
-        var l int32 = 0
-        while l < lanes {
-            BpkgProtocol.WriteU64Le(_spongeBuf, l * 8, _st[l])
-            l = l + 1
-        }
-    }
-
-    /// Executes the 24-round Keccak-f[1600] permutation in place on <see cref="_st"/>.
-    private func KeccakF1600() void {
-        var r int32 = 0
-        while r < 24 {
-            var i int32 = 0
-            while i < 5 {
-                _bc[i] = _st[i] ^ _st[i + 5] ^ _st[i + 10] ^ _st[i + 15] ^ _st[i + 20]
-                i = i + 1
-            }
-            i = 0
-            while i < 5 {
-                let t = _bc[(i + 4) % 5] ^ Rotl64(_bc[(i + 1) % 5], 1)
-                var j int32 = 0
-                while j < 25 {
-                    _st[j + i] = _st[j + i] ^ t
-                    j = j + 5
-                }
-                i = i + 1
-            }
-
-            var tLane = _st[1]
-            i = 0
-            while i < 24 {
-                let j = _keccakPi[i]
-                let tmp = _st[j]
-                _st[j] = Rotl64(tLane, _keccakRot[i])
-                tLane = tmp
-                i = i + 1
-            }
-
-            var j int32 = 0
-            while j < 25 {
-                i = 0
-                while i < 5 {
-                    _bc[i] = _st[j + i]
-                    i = i + 1
-                }
-                i = 0
-                while i < 5 {
-                    _st[j + i] = _bc[i] ^ ((~_bc[(i + 1) % 5]) & _bc[(i + 2) % 5])
-                    i = i + 1
-                }
-                j = j + 5
-            }
-
-            _st[0] = _st[0] ^ _keccakRc[r]
-            r = r + 1
-        }
-    }
-
-    /// Rotates a 64-bit lane left by <paramref name="n"/> bits.
-    /// @param v Input 64-bit lane.
-    /// @param n Rotation count (1..63).
-    /// @returns Rotated 64-bit lane.
-    private func Rotl64(v uint64, n int32) uint64 -> (v << n) | (v >> (64 - n))
-
-    /// Populates Keccak-f[1600] Iota, Pi, and Rho lookup tables.
-    private func InitKeccakTables() void {
-        _keccakRc[0] = 0x0000000000000001UL
-        _keccakRc[1] = 0x0000000000008082UL
-        _keccakRc[2] = 0x800000000000808AUL
-        _keccakRc[3] = 0x8000000080008000UL
-        _keccakRc[4] = 0x000000000000808BUL
-        _keccakRc[5] = 0x0000000080000001UL
-        _keccakRc[6] = 0x8000000080008081UL
-        _keccakRc[7] = 0x8000000000008009UL
-        _keccakRc[8] = 0x000000000000008AUL
-        _keccakRc[9] = 0x0000000000000088UL
-        _keccakRc[10] = 0x0000000080008009UL
-        _keccakRc[11] = 0x000000008000000AUL
-        _keccakRc[12] = 0x000000008000808BUL
-        _keccakRc[13] = 0x800000000000008BUL
-        _keccakRc[14] = 0x8000000000008089UL
-        _keccakRc[15] = 0x8000000000008003UL
-        _keccakRc[16] = 0x8000000000008002UL
-        _keccakRc[17] = 0x8000000000000080UL
-        _keccakRc[18] = 0x000000000000800AUL
-        _keccakRc[19] = 0x800000008000000AUL
-        _keccakRc[20] = 0x8000000080008081UL
-        _keccakRc[21] = 0x8000000000008080UL
-        _keccakRc[22] = 0x0000000080000001UL
-        _keccakRc[23] = 0x8000000080008008UL
-
-        _keccakPi[0] = 10
-        _keccakPi[1] = 7
-        _keccakPi[2] = 11
-        _keccakPi[3] = 17
-        _keccakPi[4] = 18
-        _keccakPi[5] = 3
-        _keccakPi[6] = 5
-        _keccakPi[7] = 16
-        _keccakPi[8] = 8
-        _keccakPi[9] = 21
-        _keccakPi[10] = 24
-        _keccakPi[11] = 4
-        _keccakPi[12] = 15
-        _keccakPi[13] = 23
-        _keccakPi[14] = 19
-        _keccakPi[15] = 13
-        _keccakPi[16] = 12
-        _keccakPi[17] = 2
-        _keccakPi[18] = 20
-        _keccakPi[19] = 14
-        _keccakPi[20] = 22
-        _keccakPi[21] = 9
-        _keccakPi[22] = 6
-        _keccakPi[23] = 1
-
-        _keccakRot[0] = 1
-        _keccakRot[1] = 3
-        _keccakRot[2] = 6
-        _keccakRot[3] = 10
-        _keccakRot[4] = 15
-        _keccakRot[5] = 21
-        _keccakRot[6] = 28
-        _keccakRot[7] = 36
-        _keccakRot[8] = 45
-        _keccakRot[9] = 55
-        _keccakRot[10] = 2
-        _keccakRot[11] = 14
-        _keccakRot[12] = 27
-        _keccakRot[13] = 41
-        _keccakRot[14] = 56
-        _keccakRot[15] = 8
-        _keccakRot[16] = 25
-        _keccakRot[17] = 43
-        _keccakRot[18] = 62
-        _keccakRot[19] = 18
-        _keccakRot[20] = 39
-        _keccakRot[21] = 61
-        _keccakRot[22] = 20
-        _keccakRot[23] = 44
-    }
-
-    /// Computes the 256 NTT twiddle factors ZETAS[i] = 1753^bitrev8(i) mod 8380417.
+    /// Precomputes the 256 NTT twiddle factors ZETAS[i] = 1753^bitrev8(i) mod q.
     private func InitNttZetas() void {
         var i int32 = 0
         while i < 256 {

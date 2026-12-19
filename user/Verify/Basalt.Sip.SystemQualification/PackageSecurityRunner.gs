@@ -3,7 +3,7 @@ package Basalt.Sip.Shell
 import Basalt.Sip.Common
 import Basalt.Sip.Heap
 
-/// End-to-end Ring-3 qualification runner verifying FIPS 204 ML-DSA-65 KAT, hybrid `.bpkg` tamper/hijack/rollback/traversal rejections, Tier-3 local-dev packing, live `SVC.KV` activation and crash respawn from BasaltFS v2, capability-diff upgrade gating, publisher key rotation, declarative `file open` QOI resolution, and clean revocation.
+/// End-to-end Ring-3 qualification runner verifying FIPS 204 ML-DSA-87 and RFC 8032 Ed448 KAT, hybrid `.bpkg` v2 (`BSLTSIG2`) tamper/legacy/hijack/rollback/traversal rejections, Tier-3 local-dev packing, live `SVC.KV` activation and crash respawn from BasaltFS v2, capability-diff upgrade gating, publisher key rotation, declarative `file open` QOI resolution, and clean revocation.
 public shared class PackageSecurityRunner {
     /// Disjoint 4 KB NET.IP client session ring base.
     private const PkgNetRingBase uint64 = 0x0000008020830000UL
@@ -45,10 +45,10 @@ public shared class PackageSecurityRunner {
     /// @param ctx Active shell IPC context connected to SUP.DIR and FS.ROOT.
     /// @returns 0 on full pass, or a non-zero `0xDEAD92xx` diagnostic error code.
     public func RunOfflineChecks(ctx ShellContext) uint64 {
-        if !BpkgShaAndEd25519.RunSelfTest() {
+        if !BpkgShaAndEd25519.RunSelfTest() || !Ed448.RunSelfTest() {
             return 0xDEAD9201UL
         }
-        if !MlDsa65.RunSelfTest() {
+        if !MlDsa87.RunSelfTest() {
             return 0xDEAD9202UL
         }
         return VerifyLocalDevPackAndTamperRejections(ctx)
@@ -338,17 +338,17 @@ public shared class PackageSecurityRunner {
         }
         let packedLen = r0
 
-        let origPathByte = SipAbi.ReadU8(PkgPackOutBase + 64UL + 0x40UL)
-        let origPathByte1 = SipAbi.ReadU8(PkgPackOutBase + 64UL + 0x41UL)
-        let origPathByte2 = SipAbi.ReadU8(PkgPackOutBase + 64UL + 0x42UL)
-        SipAbi.WriteU8(PkgPackOutBase + 64UL + 0x40UL, 46U)
-        SipAbi.WriteU8(PkgPackOutBase + 64UL + 0x41UL, 46U)
-        SipAbi.WriteU8(PkgPackOutBase + 64UL + 0x42UL, 47U)
+        let origPathByte = SipAbi.ReadU8(PkgPackOutBase + BpkgProtocol.HeaderBytes + 0x40UL)
+        let origPathByte1 = SipAbi.ReadU8(PkgPackOutBase + BpkgProtocol.HeaderBytes + 0x41UL)
+        let origPathByte2 = SipAbi.ReadU8(PkgPackOutBase + BpkgProtocol.HeaderBytes + 0x42UL)
+        SipAbi.WriteU8(PkgPackOutBase + BpkgProtocol.HeaderBytes + 0x40UL, 46U)
+        SipAbi.WriteU8(PkgPackOutBase + BpkgProtocol.HeaderBytes + 0x41UL, 46U)
+        SipAbi.WriteU8(PkgPackOutBase + BpkgProtocol.HeaderBytes + 0x42UL, 47U)
         SipAbi.MemoryFence()
         let travSt = CallPkgInstall(ctx, packVmo, packedLen, 0U, out r0, out r1, out r2, out r3)
-        SipAbi.WriteU8(PkgPackOutBase + 64UL + 0x40UL, origPathByte)
-        SipAbi.WriteU8(PkgPackOutBase + 64UL + 0x41UL, origPathByte1)
-        SipAbi.WriteU8(PkgPackOutBase + 64UL + 0x42UL, origPathByte2)
+        SipAbi.WriteU8(PkgPackOutBase + BpkgProtocol.HeaderBytes + 0x40UL, origPathByte)
+        SipAbi.WriteU8(PkgPackOutBase + BpkgProtocol.HeaderBytes + 0x41UL, origPathByte1)
+        SipAbi.WriteU8(PkgPackOutBase + BpkgProtocol.HeaderBytes + 0x42UL, origPathByte2)
         SipAbi.MemoryFence()
         if travSt != BpkgProtocol.RpcErrPkgBadArchive {
             let _ = SipAbi.VmoUnmap(0UL, packVmo, PkgPackOutBase, 0UL, BpkgBufBytes)
@@ -428,11 +428,11 @@ public shared class PackageSecurityRunner {
         return 0UL
     }
 
-    /// Verifies that tampering 1 bit in payload bytes, Ed25519 signature, or ML-DSA-65 signature (even with recomputed file SHA-256) is rejected.
+    /// Verifies that tampering 1 bit in payload bytes, legacy BSLTSIG1 downgrade, Ed448 signature, or ML-DSA-87 signature (even with recomputed file SHAKE256) is rejected.
     /// @param ctx Active shell IPC context.
     /// @param dlVmo Mapped RW `.bpkg` archive VMO at <see cref="PkgDlBufBase"/>.
     /// @param bpkgBytes Exact `.bpkg` archive byte length.
-    /// @returns 0 when all 3 tamper tests are rejected and bytes restored, or a `0xDEAD921x` error code.
+    /// @returns 0 when all tamper and downgrade tests are rejected and bytes restored, or a `0xDEAD921x` error code.
     private func VerifyHybridTamperRejections(ctx ShellContext, dlVmo uint64, bpkgBytes uint64) uint64 {
         let fileCount = SipAbi.ReadU32(PkgDlBufBase + 0x0CUL)
         var sigEntryOff uint64 = 0UL
@@ -468,44 +468,65 @@ public shared class PackageSecurityRunner {
             return 0xDEAD9214UL
         }
 
-        let origSigSha = [32]uint8{}
-        let tmpSha = [32]uint8{}
+        let origSigHash = [32]uint8{}
+        let tmpHash = [32]uint8{}
         var b int32 = 0
         while b < 32 {
-            origSigSha[b] = SipAbi.ReadU8(sigEntryOff + 0x10UL + uint64(b))
+            origSigHash[b] = SipAbi.ReadU8(sigEntryOff + 0x10UL + uint64(b))
             b = b + 1
+        }
+
+        SipAbi.WriteU64(PkgDlBufBase + sigDataOff, 0x31474953544C5342UL)
+        Shake256AndCrypto.Shake256MappedOnce(PkgDlBufBase + sigDataOff, BpkgProtocol.SignatureFileBytes, tmpHash, 0, 32)
+        b = 0
+        while b < 32 {
+            SipAbi.WriteU8(sigEntryOff + 0x10UL + uint64(b), tmpHash[b])
+            b = b + 1
+        }
+        SipAbi.MemoryFence()
+        let legacySt = CallPkgInstall(ctx, dlVmo, bpkgBytes, 0U, out r0, out r1, out r2, out r3)
+        SipAbi.WriteU64(PkgDlBufBase + sigDataOff, BpkgProtocol.SignatureMagic)
+        if legacySt != BpkgProtocol.RpcErrPkgBadSignature {
+            RestoreSha(sigEntryOff, origSigHash)
+            SipHeap.Release(tmpHash)
+            SipHeap.Release(origSigHash)
+            return 0xDEAD9217UL
         }
 
         let edPos = PkgDlBufBase + sigDataOff + BpkgProtocol.SigOffPkgEdSig
         let origEd = SipAbi.ReadU8(edPos)
         SipAbi.WriteU8(edPos, origEd ^ 1U)
-        BpkgShaAndEd25519.Sha256Mem(PkgDlBufBase + sigDataOff, BpkgProtocol.SignatureFileBytes, tmpSha, 0)
+        Shake256AndCrypto.Shake256MappedOnce(PkgDlBufBase + sigDataOff, BpkgProtocol.SignatureFileBytes, tmpHash, 0, 32)
         b = 0
         while b < 32 {
-            SipAbi.WriteU8(sigEntryOff + 0x10UL + uint64(b), tmpSha[b])
+            SipAbi.WriteU8(sigEntryOff + 0x10UL + uint64(b), tmpHash[b])
             b = b + 1
         }
         SipAbi.MemoryFence()
         let edSt = CallPkgInstall(ctx, dlVmo, bpkgBytes, 0U, out r0, out r1, out r2, out r3)
         SipAbi.WriteU8(edPos, origEd)
         if edSt != BpkgProtocol.RpcErrPkgBadSignature {
-            RestoreSha(sigEntryOff, origSigSha)
+            RestoreSha(sigEntryOff, origSigHash)
+            SipHeap.Release(tmpHash)
+            SipHeap.Release(origSigHash)
             return 0xDEAD9215UL
         }
 
         let mlPos = PkgDlBufBase + sigDataOff + BpkgProtocol.SigOffPkgMlDsaSig
         let origMl = SipAbi.ReadU8(mlPos)
         SipAbi.WriteU8(mlPos, origMl ^ 1U)
-        BpkgShaAndEd25519.Sha256Mem(PkgDlBufBase + sigDataOff, BpkgProtocol.SignatureFileBytes, tmpSha, 0)
+        Shake256AndCrypto.Shake256MappedOnce(PkgDlBufBase + sigDataOff, BpkgProtocol.SignatureFileBytes, tmpHash, 0, 32)
         b = 0
         while b < 32 {
-            SipAbi.WriteU8(sigEntryOff + 0x10UL + uint64(b), tmpSha[b])
+            SipAbi.WriteU8(sigEntryOff + 0x10UL + uint64(b), tmpHash[b])
             b = b + 1
         }
         SipAbi.MemoryFence()
         let mlSt = CallPkgInstall(ctx, dlVmo, bpkgBytes, 0U, out r0, out r1, out r2, out r3)
         SipAbi.WriteU8(mlPos, origMl)
-        RestoreSha(sigEntryOff, origSigSha)
+        RestoreSha(sigEntryOff, origSigHash)
+        SipHeap.Release(tmpHash)
+        SipHeap.Release(origSigHash)
         if mlSt != BpkgProtocol.RpcErrPkgBadSignature {
             return 0xDEAD9216UL
         }

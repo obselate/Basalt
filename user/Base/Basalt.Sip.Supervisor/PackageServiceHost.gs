@@ -3,7 +3,7 @@ package Basalt.Sip.Supervisor
 import Basalt.Sip.Common
 import Basalt.Sip.Heap
 
-/// Dynamic `.bpkg` package installer, hybrid Ed25519 + ML-DSA-65 trust-store manager, and Ring-3 service host for Supervisor.
+/// Dynamic `.bpkg` v2 package installer, hybrid cofactored Ed448 + ML-DSA-87 (`BSLTSIG2`) trust-store manager, and Ring-3 service host for Supervisor.
 public shared class PackageServiceHost {
     /// Virtual base address for Supervisor's dedicated 4 KB FS.ROOT client session ring.
     private const SupFsClientRingBase uint64 = 0x00000080200F0000UL
@@ -89,23 +89,23 @@ public shared class PackageServiceHost {
     /// Reusable parsed manifest container avoiding per-install allocations.
     private var _parsed BpkgParsedManifest = BpkgParsedManifest()
 
-    /// Reusable 1,984-byte pinned publisher hybrid public key staging buffer.
-    private var _pinnedPub[]uint8 = [1984]uint8{}
+    /// Reusable 2,649-byte pinned publisher hybrid public key staging buffer.
+    private var _pinnedPub[]uint8 = [2649]uint8{}
 
-    /// Reusable 1,984-byte local machine developer hybrid public key staging buffer.
-    private var _localDevPub[]uint8 = [1984]uint8{}
+    /// Reusable 2,649-byte local machine developer hybrid public key staging buffer.
+    private var _localDevPub[]uint8 = [2649]uint8{}
 
-    /// Reusable 64-byte local machine developer private seed staging buffer (`edSeed32 || mldsaSeed32`).
-    private var _localDevSeed[]uint8 = [64]uint8{}
+    /// Reusable 89-byte local machine developer private seed staging buffer (`edSeed57 || mldsaSeed32`).
+    private var _localDevSeed[]uint8 = [89]uint8{}
 
-    /// Reusable 32-byte local-dev Ed25519 seed slice.
-    private var _edSeedTmp[]uint8 = [32]uint8{}
+    /// Reusable 57-byte local-dev Ed448 seed slice.
+    private var _edSeedTmp[]uint8 = [57]uint8{}
 
-    /// Reusable 32-byte local-dev ML-DSA-65 seed slice.
+    /// Reusable 32-byte local-dev ML-DSA-87 seed slice.
     private var _mlSeedTmp[]uint8 = [32]uint8{}
 
-    /// Reusable 1,984-byte freshly verified signer hybrid public key staging buffer.
-    private var _newSignerPub[]uint8 = [1984]uint8{}
+    /// Reusable 2,649-byte freshly verified signer hybrid public key staging buffer.
+    private var _newSignerPub[]uint8 = [2649]uint8{}
 
     /// Reusable 256-byte grant record serialization buffer.
     private var _grantBuf[]uint8 = [256]uint8{}
@@ -119,11 +119,11 @@ public shared class PackageServiceHost {
     /// Reusable 64-byte package ID staging buffer.
     private var _idTmp[]uint8 = [64]uint8{}
 
-    /// Reusable 64-byte SHA-512 / SHA-256 scratch buffer.
+    /// Reusable 64-byte SHAKE256 digest staging buffer.
     private var _hashTmp[]uint8 = [64]uint8{}
 
-    /// Reusable 32-byte Tier-1 Offline Root anchor buffer.
-    private var _rootAnchor[]uint8 = [32]uint8{}
+    /// Reusable 64-byte Tier-1 Offline Root SHAKE256-512 anchor buffer.
+    private var _rootAnchor[]uint8 = [64]uint8{}
 
     /// True when <see cref="_localDevPub"/> and <see cref="_localDevSeed"/> are loaded from `/system/keys/`.
     private var _localDevReady bool = false
@@ -361,7 +361,7 @@ public shared class PackageServiceHost {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Handles `DirOpPkgInstall`, copying the caller `.bpkg` VMO into a private read-only snapshot before verifying integrity, hybrid Ed25519 + ML-DSA-65 trust chain, capability-diff gate, single-folder extraction, and service activation.
+    /// Handles `DirOpPkgInstall`, copying the caller `.bpkg` v2 VMO into a private read-only snapshot before verifying integrity, hybrid Ed448 + ML-DSA-87 trust chain, capability-diff gate, single-folder extraction, and service activation.
     /// @param callerDirEp Calling privileged client's SUP.DIR channel endpoint handle.
     /// @param flags Request flags (`PkgFlagApproveCapDiff` bit 0).
     /// @param archiveBytes Exact `.bpkg` archive byte length passed in `arg0`.
@@ -621,9 +621,13 @@ public shared class PackageServiceHost {
         }
 
         var i int32 = 0
-        while i < 32 {
+        while i < BpkgProtocol.Ed448KeyBytes {
             _edSeedTmp[i] = _localDevSeed[i]
-            _mlSeedTmp[i] = _localDevSeed[32 + i]
+            i = i + 1
+        }
+        i = 0
+        while i < 32 {
+            _mlSeedTmp[i] = _localDevSeed[BpkgProtocol.Ed448KeyBytes + i]
             i = i + 1
         }
         let kind = uint32(kindAndCaps & 0xFFFFFFFFUL)
@@ -645,7 +649,7 @@ public shared class PackageServiceHost {
             outMapBytes,
             out outArchiveLen
         )
-        Shake256AndCrypto.ZeroBytes(_edSeedTmp, 0, 32)
+        Shake256AndCrypto.ZeroBytes(_edSeedTmp, 0, BpkgProtocol.Ed448KeyBytes)
         Shake256AndCrypto.ZeroBytes(_mlSeedTmp, 0, 32)
         SipAbi.MemoryFence()
         let _ = SipAbi.VmoUnmap(0UL, outVmo, outBase, 0UL, outMapBytes)
@@ -2545,25 +2549,27 @@ public shared class PackageServiceHost {
             return false
         }
 
-        let mapBytes uint64 = 12288UL
+        let mapBytes uint64 = 16384UL
         var mapped uint64 = 0UL
         var headerValid = false
-        var certPub = [1984]uint8{}
+        let certPub = [2649]uint8{}
         if SipAbi.VmoMap(0UL, sigVmo, PkgScratchSmallBase, 0UL, mapBytes, SipAbi.ProtRead, out mapped) == 0L {
             if SipAbi.ReadU64(PkgScratchSmallBase + 0x00UL) == BpkgProtocol.SignatureMagic && SipAbi.ReadU32(
                 PkgScratchSmallBase + 0x08UL
             ) == _pkgTiers[slot] {
-                var i int32 = 0
-                while i < BpkgProtocol.HybridPubKeyBytes {
-                    _newSignerPub[i] = SipAbi.ReadU8(PkgScratchSmallBase + BpkgProtocol.SigOffSignerEdPub + uint64(i))
-                    i = i + 1
-                }
+                BpkgArchiveAndManifest.ReadHybridPubFromSig(
+                    PkgScratchSmallBase,
+                    BpkgProtocol.SigOffSignerEdPub,
+                    BpkgProtocol.SigOffSignerMlDsaPub,
+                    _newSignerPub
+                )
                 if _pkgTiers[slot] == BpkgProtocol.TierOfficialRelease {
-                    var j int32 = 0
-                    while j < BpkgProtocol.HybridPubKeyBytes {
-                        certPub[j] = SipAbi.ReadU8(PkgScratchSmallBase + BpkgProtocol.SigOffCertEdPub + uint64(j))
-                        j = j + 1
-                    }
+                    BpkgArchiveAndManifest.ReadHybridPubFromSig(
+                        PkgScratchSmallBase,
+                        BpkgProtocol.SigOffCertEdPub,
+                        BpkgProtocol.SigOffCertMlDsaPub,
+                        certPub
+                    )
                 }
                 headerValid = true
             }
@@ -2573,7 +2579,7 @@ public shared class PackageServiceHost {
 
         var ok = false
         if headerValid {
-            BpkgShaAndEd25519.Sha256Array(_newSignerPub, 0, BpkgProtocol.HybridPubKeyBytes, _hashTmp, 0)
+            Shake256AndCrypto.Shake256Once(_newSignerPub, 0, BpkgProtocol.HybridPubKeyBytes, _hashTmp, 0, 32)
             let fp = BpkgProtocol.ReadU64Le(_hashTmp, 0)
             if fp == _pkgSignerFps[slot] {
                 if _pkgTiers[slot] == BpkgProtocol.TierPublisher {
@@ -2584,7 +2590,7 @@ public shared class PackageServiceHost {
                         j = j + 1
                     }
                     ok = ReadPublisherKeyOnFs(pubTmp, _pkgPubLens[slot], _pinnedPub) &&
-                        BpkgShaAndEd25519.ConstantTimeEquals(
+                        Shake256AndCrypto.ConstantTimeEquals(
                         _newSignerPub,
                         0,
                         _pinnedPub,
@@ -2593,7 +2599,7 @@ public shared class PackageServiceHost {
                     )
                     SipHeap.Release(pubTmp)
                 } else if _pkgTiers[slot] == BpkgProtocol.TierLocalDev {
-                    ok = _localDevReady && BpkgShaAndEd25519.ConstantTimeEquals(
+                    ok = _localDevReady && Shake256AndCrypto.ConstantTimeEquals(
                         _newSignerPub,
                         0,
                         _localDevPub,
@@ -2601,8 +2607,8 @@ public shared class PackageServiceHost {
                         BpkgProtocol.HybridPubKeyBytes
                     )
                 } else if _pkgTiers[slot] == BpkgProtocol.TierOfficialRelease {
-                    BpkgShaAndEd25519.Sha256Array(certPub, 0, BpkgProtocol.HybridPubKeyBytes, _hashTmp, 0)
-                    ok = BpkgShaAndEd25519.ConstantTimeEquals(_hashTmp, 0, _rootAnchor, 0, 32)
+                    Shake256AndCrypto.Shake256Once(certPub, 0, BpkgProtocol.HybridPubKeyBytes, _hashTmp, 0, 64)
+                    ok = Shake256AndCrypto.ConstantTimeEquals(_hashTmp, 0, _rootAnchor, 0, 64)
                 }
             }
         }
@@ -2621,7 +2627,7 @@ public shared class PackageServiceHost {
         }
 
         if LookupChildLiteral(keysIno, "root.pub") == 0U {
-            let _ = FsWriteBytesFile(keysIno, "root.pub", _rootAnchor, 32)
+            let _ = FsWriteBytesFile(keysIno, "root.pub", _rootAnchor, BpkgProtocol.RootAnchorBytes)
         }
         if LookupChildLiteral(keysIno, "tier1.stamp") == 0U {
             let stamp = [8]uint8{}
@@ -2635,8 +2641,8 @@ public shared class PackageServiceHost {
         if seedIno != 0U && pubIno != 0U {
             var sLen int32 = 0
             var pLen int32 = 0
-            if FsReadSmallFileByInode(seedIno, _localDevSeed, 64, out sLen) &&
-                sLen == 64 &&
+            if FsReadSmallFileByInode(seedIno, _localDevSeed, BpkgProtocol.LocalDevSeedBytes, out sLen) &&
+                sLen == BpkgProtocol.LocalDevSeedBytes &&
                 FsReadSmallFileByInode(pubIno, _localDevPub, BpkgProtocol.HybridPubKeyBytes, out pLen) &&
                 pLen == BpkgProtocol.HybridPubKeyBytes {
                 _localDevReady = true
@@ -2646,21 +2652,27 @@ public shared class PackageServiceHost {
 
         let seedInput = [32]uint8{}
         BpkgProtocol.WriteU64Le(seedInput, 0, _seed ^ 0x424153414C544445UL)
-        BpkgProtocol.WriteU64Le(seedInput, 8, 0x564B455930303031UL)
+        BpkgProtocol.WriteU64Le(seedInput, 8, 0x564B455930303032UL)
         BpkgProtocol.WriteU64Le(seedInput, 16, _seed + 0x9E3779B97F4A7C15UL)
-        BpkgProtocol.WriteU64Le(seedInput, 24, 0x50514D4C44534136UL)
-        BpkgShaAndEd25519.Sha512Array(seedInput, 0, 32, _localDevSeed, 0)
+        BpkgProtocol.WriteU64Le(seedInput, 24, 0x50514D4C44534138UL)
+        Shake256AndCrypto.Shake256Once(seedInput, 0, 32, _localDevSeed, 0, BpkgProtocol.LocalDevSeedBytes)
         SipHeap.Release(seedInput)
 
         var i int32 = 0
-        while i < 32 {
+        while i < BpkgProtocol.Ed448KeyBytes {
             _edSeedTmp[i] = _localDevSeed[i]
-            _mlSeedTmp[i] = _localDevSeed[32 + i]
             i = i + 1
         }
-        BpkgShaAndEd25519.Ed25519PublicFromSeed(_edSeedTmp, 0, _localDevPub, 0)
-        MlDsa65.KeyGenFromSeed(_mlSeedTmp, 0, _localDevPub, 32)
-        let _ = FsWriteBytesFile(keysIno, "local-dev.seed", _localDevSeed, 64)
+        i = 0
+        while i < 32 {
+            _mlSeedTmp[i] = _localDevSeed[BpkgProtocol.Ed448KeyBytes + i]
+            i = i + 1
+        }
+        Ed448.PublicFromSeed(_edSeedTmp, 0, _localDevPub, 0)
+        MlDsa87.KeyGenFromSeed(_mlSeedTmp, 0, _localDevPub, BpkgProtocol.Ed448KeyBytes)
+        Shake256AndCrypto.ZeroBytes(_edSeedTmp, 0, BpkgProtocol.Ed448KeyBytes)
+        Shake256AndCrypto.ZeroBytes(_mlSeedTmp, 0, 32)
+        let _ = FsWriteBytesFile(keysIno, "local-dev.seed", _localDevSeed, BpkgProtocol.LocalDevSeedBytes)
         let _ = FsWriteBytesFile(keysIno, "local-dev.pub", _localDevPub, BpkgProtocol.HybridPubKeyBytes)
         _localDevReady = true
     }
@@ -3251,12 +3263,12 @@ public shared class PackageServiceHost {
         return ok
     }
 
-    /// Reads a pinned 1,984-byte publisher hybrid public key from `/system/keys/pub-<publisher>.key`.
+    /// Reads a pinned 2,649-byte publisher hybrid public key from `/system/keys/pub-<publisher>.key`.
     /// @param pub Publisher prefix bytes.
     /// @param pubLen Publisher byte length.
-    /// @param dst1984 Destination 1,984-byte buffer.
+    /// @param dst2649 Destination 2,649-byte buffer.
     /// @returns True when the pinned key exists and was read cleanly.
-    private func ReadPublisherKeyOnFs(pub[]uint8, pubLen int32, dst1984[]uint8) bool {
+    private func ReadPublisherKeyOnFs(pub[]uint8, pubLen int32, dst2649[]uint8) bool {
         var pLen int32 = 0
         AppendLiteral(_pathBuf2, ref pLen, 128, "/system/keys/pub-")
         AppendSlice(_pathBuf2, ref pLen, 128, pub, 0, pubLen)
@@ -3266,16 +3278,16 @@ public shared class PackageServiceHost {
             return false
         }
         var rLen int32 = 0
-        return FsReadSmallFileByInode(ino, dst1984, BpkgProtocol.HybridPubKeyBytes, out rLen) &&
+        return FsReadSmallFileByInode(ino, dst2649, BpkgProtocol.HybridPubKeyBytes, out rLen) &&
             rLen == BpkgProtocol.HybridPubKeyBytes
     }
 
-    /// Persists a pinned or rotated 1,984-byte publisher hybrid public key into `/system/keys/pub-<publisher>.key`.
+    /// Persists a pinned or rotated 2,649-byte publisher hybrid public key into `/system/keys/pub-<publisher>.key`.
     /// @param pub Publisher prefix bytes.
     /// @param pubLen Publisher byte length.
-    /// @param key1984 1,984-byte hybrid public key bytes.
+    /// @param key2649 2,649-byte hybrid public key bytes.
     /// @returns True when written to BasaltFS v2.
-    private func WritePublisherKeyOnFs(pub[]uint8, pubLen int32, key1984[]uint8) bool {
+    private func WritePublisherKeyOnFs(pub[]uint8, pubLen int32, key2649[]uint8) bool {
         let keysIno = LookupPathLiteral("/system/keys")
         if keysIno == 0U {
             return false
@@ -3284,7 +3296,7 @@ public shared class PackageServiceHost {
         AppendLiteral(_pathBuf2, ref nLen, 128, "pub-")
         AppendSlice(_pathBuf2, ref nLen, 128, pub, 0, pubLen)
         AppendLiteral(_pathBuf2, ref nLen, 128, ".key")
-        return FsWriteBytesFileSlice(keysIno, _pathBuf2, 0, nLen, key1984, BpkgProtocol.HybridPubKeyBytes)
+        return FsWriteBytesFileSlice(keysIno, _pathBuf2, 0, nLen, key2649, BpkgProtocol.HybridPubKeyBytes)
     }
 
     /// Persists a 256-byte grant record to `/system/services/<id>.grant`.

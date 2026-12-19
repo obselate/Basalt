@@ -1,17 +1,17 @@
 package Basalt.Sip.Common
 
-/// Shared `.bpkg` v1 container constants, hybrid Ed25519 + ML-DSA-65 trust anchor, capability flags, and SUP.DIR package RPC opcodes.
+/// Shared `.bpkg` v2 container constants, hybrid cofactored Ed448 + ML-DSA-87 (`BSLTSIG2`) trust anchor, capability flags, and SUP.DIR package RPC opcodes.
 public shared class BpkgProtocol {
-    /// Leading 8-byte ASCII magic identifying a Basalt `.bpkg` v1 archive ("BSLTBPKG").
+    /// Leading 8-byte ASCII magic identifying a Basalt `.bpkg` archive ("BSLTBPKG").
     public const ArchiveMagic uint64 = 0x474B5042544C5342UL
 
-    /// Current `.bpkg` container format version.
-    public const ArchiveVersion uint32 = 1U
+    /// Current `.bpkg` container format version (v2, zero BSLTSIG1 fallback).
+    public const ArchiveVersion uint32 = 2U
 
-    /// Byte length of the fixed `.bpkg` v1 binary header.
-    public const HeaderBytes uint64 = 64UL
+    /// Byte length of the fixed `.bpkg` v2 binary header (96 bytes including 64-byte SHAKE256-512 root).
+    public const HeaderBytes uint64 = 96UL
 
-    /// Byte length of one `.bpkg` v1 directory entry record.
+    /// Byte length of one `.bpkg` v2 directory entry record.
     public const DirEntryBytes uint64 = 128UL
 
     /// Maximum number of file entries permitted inside a single `.bpkg` archive.
@@ -29,11 +29,11 @@ public shared class BpkgProtocol {
     /// Directory entry flag marking the mandatory `signature.sig` trailer file.
     public const EntryFlagSignature uint16 = 2U
 
-    /// Leading 8-byte ASCII magic identifying a Basalt hybrid signature block ("BSLTSIG1").
-    public const SignatureMagic uint64 = 0x31474953544C5342UL
+    /// Leading 8-byte ASCII magic identifying a Basalt hybrid v2 signature block ("BSLTSIG2").
+    public const SignatureMagic uint64 = 0x32474953544C5342UL
 
-    /// Fixed byte length of `signature.sig` (10,752 bytes).
-    public const SignatureFileBytes uint64 = 10752UL
+    /// Fixed byte length of `signature.sig` (14,848 bytes).
+    public const SignatureFileBytes uint64 = 14848UL
 
     /// Leading 8-byte ASCII magic identifying a persisted `/system/services/<id>.grant` record ("PKGGRNT1").
     public const GrantRecordMagic uint64 = 0x31544E5247474B50UL
@@ -131,10 +131,10 @@ public shared class BpkgProtocol {
     /// Flag on `DirOpPkgRemove` requesting removal of `/apps/<id>/` mutable app data in addition to `/pkgs/<id>/`.
     public const PkgFlagPurgeAppData uint32 = 2U
 
-    /// RPC error code indicating a malformed `.bpkg` header, path traversal, duplicate entry, or SHA-256 mismatch.
+    /// RPC error code indicating a malformed `.bpkg` header, path traversal, duplicate entry, or SHAKE256 digest mismatch.
     public const RpcErrPkgBadArchive int32 = -19
 
-    /// RPC error code indicating an invalid Ed25519 or ML-DSA-65 signature or delegation certificate.
+    /// RPC error code indicating an invalid Ed448 or ML-DSA-87 signature, unsupported legacy format, or delegation certificate error.
     public const RpcErrPkgBadSignature int32 = -20
 
     /// RPC error code indicating a Tier-2 publisher key mismatch without a valid signed key rotation certificate.
@@ -182,52 +182,80 @@ public shared class BpkgProtocol {
     /// Controlled guard magic for `KvOpInjectFault`.
     public const KvFaultGuardMagic uint64 = 0xFA017UL
 
-    /// Byte offset inside `signature.sig` of the 32-byte signer Ed25519 public key.
+    /// Byte length of an RFC 8032 Ed448 private seed or compressed public key (57 bytes).
+    public const Ed448KeyBytes int32 = 57
+
+    /// Byte length of an RFC 8032 Ed448 signature (114 bytes).
+    public const Ed448SigBytes int32 = 114
+
+    /// Byte length of the persisted local-dev combined private seed (`Ed448Seed[57] || MlDsa87Seed[32]`).
+    public const LocalDevSeedBytes int32 = 89
+
+    /// Byte length of the 64-byte SHAKE256-512 payload root and Tier-1 Offline Root anchor.
+    public const RootAnchorBytes int32 = 64
+
+    /// Byte offset inside `signature.sig` of the 57-byte signer Ed448 public key.
     public const SigOffSignerEdPub uint64 = 0x0020UL
 
-    /// Byte offset inside `signature.sig` of the 1,952-byte signer ML-DSA-65 public key.
-    public const SigOffSignerMlDsaPub uint64 = 0x0040UL
+    /// Byte offset inside `signature.sig` of the 2,592-byte signer ML-DSA-87 public key.
+    public const SigOffSignerMlDsaPub uint64 = 0x0060UL
 
-    /// Byte offset inside `signature.sig` of the 64-byte package Ed25519 signature.
-    public const SigOffPkgEdSig uint64 = 0x07E0UL
+    /// Byte offset inside `signature.sig` of the 114-byte package Ed448 signature.
+    public const SigOffPkgEdSig uint64 = 0x0A80UL
 
-    /// Byte offset inside `signature.sig` of the 3,309-byte package ML-DSA-65 signature.
-    public const SigOffPkgMlDsaSig uint64 = 0x0820UL
+    /// Byte offset inside `signature.sig` of the 4,627-byte package ML-DSA-87 signature.
+    public const SigOffPkgMlDsaSig uint64 = 0x0AF8UL
 
-    /// Byte offset inside `signature.sig` of the 32-byte delegating or rotating Ed25519 public key.
-    public const SigOffCertEdPub uint64 = 0x1510UL
+    /// Byte offset inside `signature.sig` of the 57-byte delegating or rotating Ed448 public key.
+    public const SigOffCertEdPub uint64 = 0x1D10UL
 
-    /// Byte offset inside `signature.sig` of the 1,952-byte delegating or rotating ML-DSA-65 public key.
-    public const SigOffCertMlDsaPub uint64 = 0x1530UL
+    /// Byte offset inside `signature.sig` of the 2,592-byte delegating or rotating ML-DSA-87 public key.
+    public const SigOffCertMlDsaPub uint64 = 0x1D50UL
 
-    /// Byte offset inside `signature.sig` of the 64-byte delegation or rotation Ed25519 signature.
-    public const SigOffCertEdSig uint64 = 0x1CD0UL
+    /// Byte offset inside `signature.sig` of the 114-byte delegation or rotation Ed448 signature.
+    public const SigOffCertEdSig uint64 = 0x2770UL
 
-    /// Byte offset inside `signature.sig` of the 3,309-byte delegation or rotation ML-DSA-65 signature.
-    public const SigOffCertMlDsaSig uint64 = 0x1D10UL
+    /// Byte offset inside `signature.sig` of the 4,627-byte delegation or rotation ML-DSA-87 signature.
+    public const SigOffCertMlDsaSig uint64 = 0x27E8UL
 
-    /// Combined byte length of a hybrid public key pair (32-byte Ed25519 + 1,952-byte ML-DSA-65).
-    public const HybridPubKeyBytes int32 = 1984
+    /// Combined byte length of a hybrid public key pair (57-byte Ed448 + 2,592-byte ML-DSA-87 = 2,649 bytes).
+    public const HybridPubKeyBytes int32 = 2649
 
-    /// Word 0 (bytes 0..7) of the pinned SHA-256 trust anchor over Tier-1 Offline Root `Ed25519Pub[32] || MlDsa65Pub[1952]`.
-    public const Tier1RootAnchor0 uint64 = 0x92A48B7A97FDA946UL
+    /// Word 0 (bytes 0..7) of the pinned SHAKE256-512 trust anchor over Tier-1 Offline Root `Ed448Pub[57] || MlDsa87Pub[2592]`.
+    public const Tier1RootAnchor0 uint64 = 0x18948B8624B8C9DAUL
 
-    /// Word 1 (bytes 8..15) of the pinned SHA-256 trust anchor over Tier-1 Offline Root `Ed25519Pub[32] || MlDsa65Pub[1952]`.
-    public const Tier1RootAnchor1 uint64 = 0x878E67EF2A6ECB44UL
+    /// Word 1 (bytes 8..15) of the pinned SHAKE256-512 trust anchor over Tier-1 Offline Root `Ed448Pub[57] || MlDsa87Pub[2592]`.
+    public const Tier1RootAnchor1 uint64 = 0xEA4AA55ECEEB778FUL
 
-    /// Word 2 (bytes 16..23) of the pinned SHA-256 trust anchor over Tier-1 Offline Root `Ed25519Pub[32] || MlDsa65Pub[1952]`.
-    public const Tier1RootAnchor2 uint64 = 0x4E4CEC766955F3A0UL
+    /// Word 2 (bytes 16..23) of the pinned SHAKE256-512 trust anchor over Tier-1 Offline Root `Ed448Pub[57] || MlDsa87Pub[2592]`.
+    public const Tier1RootAnchor2 uint64 = 0x67554FBF9EA1F789UL
 
-    /// Word 3 (bytes 24..31) of the pinned SHA-256 trust anchor over Tier-1 Offline Root `Ed25519Pub[32] || MlDsa65Pub[1952]`.
-    public const Tier1RootAnchor3 uint64 = 0x7E83D06474916D96UL
+    /// Word 3 (bytes 24..31) of the pinned SHAKE256-512 trust anchor over Tier-1 Offline Root `Ed448Pub[57] || MlDsa87Pub[2592]`.
+    public const Tier1RootAnchor3 uint64 = 0x16D21023B561D442UL
 
-    /// Writes the 32-byte Tier-1 Offline Root SHA-256 trust anchor into <paramref name="dst"/>.
-    /// @param dst Destination byte array with at least 32 bytes.
+    /// Word 4 (bytes 32..39) of the pinned SHAKE256-512 trust anchor over Tier-1 Offline Root `Ed448Pub[57] || MlDsa87Pub[2592]`.
+    public const Tier1RootAnchor4 uint64 = 0x11DDE8E8B0DFADE0UL
+
+    /// Word 5 (bytes 40..47) of the pinned SHAKE256-512 trust anchor over Tier-1 Offline Root `Ed448Pub[57] || MlDsa87Pub[2592]`.
+    public const Tier1RootAnchor5 uint64 = 0xE4E7083E18996003UL
+
+    /// Word 6 (bytes 48..55) of the pinned SHAKE256-512 trust anchor over Tier-1 Offline Root `Ed448Pub[57] || MlDsa87Pub[2592]`.
+    public const Tier1RootAnchor6 uint64 = 0x70E66B838CEFDC77UL
+
+    /// Word 7 (bytes 56..63) of the pinned SHAKE256-512 trust anchor over Tier-1 Offline Root `Ed448Pub[57] || MlDsa87Pub[2592]`.
+    public const Tier1RootAnchor7 uint64 = 0x6707BE1FBCFE558DUL
+
+    /// Writes the 64-byte Tier-1 Offline Root SHAKE256-512 trust anchor into <paramref name="dst"/>.
+    /// @param dst Destination byte array with at least 64 bytes.
     public func WriteTier1RootAnchor(dst[]uint8) void {
         WriteU64Le(dst, 0, Tier1RootAnchor0)
         WriteU64Le(dst, 8, Tier1RootAnchor1)
         WriteU64Le(dst, 16, Tier1RootAnchor2)
         WriteU64Le(dst, 24, Tier1RootAnchor3)
+        WriteU64Le(dst, 32, Tier1RootAnchor4)
+        WriteU64Le(dst, 40, Tier1RootAnchor5)
+        WriteU64Le(dst, 48, Tier1RootAnchor6)
+        WriteU64Le(dst, 56, Tier1RootAnchor7)
     }
 
     /// Writes a 64-bit unsigned integer in little-endian byte order into <paramref name="dst"/> at <paramref name="off"/>.
