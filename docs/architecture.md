@@ -30,7 +30,7 @@ The Shippable Base OS UEFI System Partition contains one kernel per architecture
 | Binary | Source | Service Tag | Bare-Minimum Responsibility |
 |---|---|---|---|
 | `BOOTX64.EFI` / `BOOTAA64.EFI` | `src/Basalt.Kernel/` | Ring 0 | 15 frozen capability calls, paging, SMP tickless scheduler, hardware IOMMU jail, UEFI handoff |
-| `SUPERVISOR.EXE` | `user/Base/Basalt.Sip.Supervisor/` | `SUP.DIR` | Service broker, crash-respawn supervisor, hybrid `Ed25519 + ML-DSA-65` `.bpkg` package host |
+| `SUPERVISOR.EXE` | `user/Base/Basalt.Sip.Supervisor/` | `SUP.DIR` | Service broker, crash-respawn supervisor, hybrid `Ed448 + ML-DSA-87` (`BSLTSIG2`) `.bpkg` v2 package host |
 | `NVME.EXE` | `user/Base/Basalt.Sip.NvmeDriver/` | `BLK.NVME` | IOMMU-isolated PCIe NVMe block service and RAMDisk fallback |
 | `AHCI.EXE` | `user/Base/Basalt.Sip.AhciDriver/` | `BLK.AHCI` | IOMMU-isolated PCIe SATA AHCI block service |
 | `FS.EXE` | `user/Base/Basalt.Sip.Fs/` | `FS.ROOT` | `BasaltFS v2` Copy-on-Write root volume, scoped directory sessions, and `/volumes/` mount router |
@@ -116,7 +116,7 @@ Each Base OS service links `Basalt.Sip.Runtime` for a private VMO-backed local h
 
 | ID | Subsystem | Bare-Minimum Base OS Requirement |
 |---|---|---|
-| `ARCH-B01` | `SUPERVISOR.EXE` (`SUP.DIR`) | Start core Base SIPs, broker session channels by linear transfer, respawn crashed services via fault rings, verify hybrid `Ed25519 + ML-DSA-65` `.bpkg` v1 bundles into `/pkgs/<id>/`, provision scoped `/apps/<id>/`, enforce static capability-diff upgrades, and launch native `KindService` and foreground `KindApp` packages. |
+| `ARCH-B01` | `SUPERVISOR.EXE` (`SUP.DIR`) | Start core Base SIPs, broker session channels by linear transfer, respawn crashed services via fault rings, verify hybrid `Ed448 + ML-DSA-87` (`BSLTSIG2`) `.bpkg` v2 bundles into `/pkgs/<id>/`, provision scoped `/apps/<id>/`, enforce static capability-diff upgrades, and launch native `KindService` and foreground `KindApp` packages. |
 | `ARCH-B02` | `NVME.EXE`, `AHCI.EXE`, `XHCI.EXE` (`BLK.*`) | Serve zero-copy IOMMU-isolated block read, write, and flush rings, enforce non-destructive foreign-partition write lockout (`DiskProvisionGuard`), and honor zero-write `profile=hwcheck` mode. |
 | `ARCH-B03` | `FS.EXE` (`FS.ROOT`) | Format and mount crash-consistent `BasaltFS v2` A/B CoW volumes (up to `16 TB`, `8.38M` inodes, hashed `255`-byte UTF-8 dirs), pin the five root directories (`/system`, `/pkgs`, `/apps`, `/users`, `/volumes`), enforce subtree-scoped sessions, stream multi-GB I/O, and route secondary or removable mounts under `/volumes/<label>`. |
 | `ARCH-B04` | `XHCI.EXE` (`HID.IN`, `NET.USB`) | Drive PCIe xHCI 1.2 controllers, USB 2.0/3.0 hubs, live hotplug/unplug, HID keyboards and mice, USB BOT mass storage, and USB CDC-ECM/NCM/RTL8153 Ethernet. |
@@ -132,7 +132,7 @@ Each Base OS service links `Basalt.Sip.Runtime` for a private VMO-backed local h
 
 | ID | Extension Layer | Contract Against Base OS |
 |---|---|---|
-| `ARCH-P01` | Self-contained `.bpkg` v1 bundles | Compile NativeAOT binaries at build time with zero install scripts or runtime dependency solver. Sign with hybrid `Ed25519 + ML-DSA-65` (Tier-1 offline root, Tier-2 publisher TOFU pinning, Tier-3 local dev). |
+| `ARCH-P01` | Self-contained `.bpkg` v2 bundles | Compile NativeAOT binaries at build time via `zero-gc` (`C#`/`G#`) or `full-bcl` (`C#`/`F#` `.NET 11` NativeAOT PAL) profiles with zero install scripts or runtime dependency solver. Support multi-component bundles (`components[]`) and declarative `requires[]` package dependencies signed with hybrid cofactored `Ed448 + ML-DSA-87` (`BSLTSIG2`, Tier-1 offline root, Tier-2 publisher TOFU pinning, Tier-3 local dev). |
 | `ARCH-P02` | Vulkan GPU capsule and compositor | Run vendor GPU drivers (`GPU.VK`) inside an IOMMU-isolated Ring-3 package and desktop compositors (`UI.COMP`) over shared swapchain VMOs and timeline fences. |
 | `ARCH-P03` | Drawbridge foreign Pico-processes | Map one shared read-only `PICOHOST.EXE` VMO into isolated `TaskFlags.PicoProcess` tasks using `Call 11` (`PicoTrapRegister`) to host unmodified Linux `ELF64` and Win64 `PE32+` GameCore binaries with zero Ring-0 OS personalities. |
 | `ARCH-P04` | Pluggable filesystems and `.NET` JIT | Mount foreign disk formats via unprivileged `KindFsDriver` `.bpkg` services bound to one partition block ring. Run optional `.NET` JIT workloads via `basalt.dotnet.jit` gated by `codegen.wx` (`MapProt.Replace` `RW` to `RX`). |

@@ -53,7 +53,7 @@
       "path": "tools/Basalt.ImageBuilder/Basalt.ImageBuilder.csproj",
       "tier": "tool",
       "baseEspBinary": "",
-      "role": "Deterministic NativeAOT kernel and SIP builder, Authenticode and ML-DSA-65 signer, and GPT/FAT32 packer"
+      "role": "Deterministic NativeAOT kernel and SIP builder, Authenticode and Ed448 + ML-DSA-87 signer, and GPT/FAT32 packer"
     },
     {
       "path": "tools/Basalt.Sdk.Cli/Basalt.Sdk.Cli.csproj",
@@ -742,7 +742,7 @@
       "area": "Packages & Updates",
       "tier": "base",
       "status": "verified",
-      "owner": "SUPERVISOR.EXE + Basalt.Sdk + Basalt.ImageBuilder",
+      "owner": "SUPERVISOR.EXE + Basalt.BaseInternal + Basalt.ImageBuilder",
       "currentState": "Packages enforce BSLTBPKG v2 (96-byte header) and BSLTSIG2 (14,848 bytes) with constant-time cofactored RFC 8032 Ed448 and FIPS 204 ML-DSA-87 over the shared Shake256AndCrypto engine, 64-byte SHAKE256-512 payload roots and Tier-1 Offline Root anchor, OpenSSL 4.1.1 KAT verification, and zero BSLTSIG1 legacy fallback.",
       "requirement": "Stage B (strictly after Stage A1..A6 kernel upgrades): replace Ed25519 + ML-DSA-65 with cofactored RFC 8032 Ed448 + NIST FIPS 204 ML-DSA-87 (BSLTSIG2, 14,848 bytes) over one shared constant-time SHAKE256 engine with 64-byte SHA-512 or SHAKE256-512 payload roots and Tier-1 trust anchor and zero legacy fallback.",
       "files": [
@@ -899,7 +899,7 @@
       "tier": "base",
       "status": "verified",
       "owner": "tools/Basalt.Verify",
-      "currentState": "BaseOsCatalogAudit validates docs/base-os-catalog.json against all 30 projects, 7 Base SIP ESP binaries, console nouns, code anchors, and docs.",
+      "currentState": "BaseOsCatalogAudit validates docs/base-os-catalog.json against all 36 projects, 7 Base SIP ESP binaries, console nouns, code anchors, and docs.",
       "requirement": "Reject undocumented Base OS tier additions, stale doc counts, and untracked capability state changes on every verify.sh run.",
       "files": [
         "docs/base-os-catalog.json",
@@ -1085,8 +1085,8 @@
       "status": "conditional",
       "iommu": "Physical Intel VT-d, Interrupt Remapping, and RMRR unity maps",
       "ioPath": "UEFI GOP, MCFG ECAM, NVMe/AHCI, USB xHCI, Intel e1000e/igb/igc, Realtek PCIe, USB Ethernet",
-      "behavior": "Verified on 12-core Intel Surface Pro. Requires BIOS VT-d on, Secure Boot off or custom key enrolled, external USB keyboard if laptop uses PS/2 or I2C-HID, and wired/USB NIC (no Wi-Fi or public WebPKI certs yet).",
-      "requirement": "Close Base OS WebPKI TLS, CSPRNG, UTC clock, and non-xHCI laptop input gaps and expand multi-board Intel field runs.",
+      "behavior": "Verified on 12-core Intel Surface Pro. Requires BIOS VT-d on, Secure Boot off or custom key enrolled, external USB keyboard unless optional basalt.surface-pro9 is installed, and wired/USB NIC unless optional basalt.iwlwifi is installed.",
+      "requirement": "Expand multi-board Intel VT-d field qualification alongside optional Wi-Fi and Surface SAM package testing.",
       "files": [
         "src/Basalt.Kernel/Arch/x86_64/IommuHardware.cs",
         "user/Base/Basalt.Sip.Console/ConsoleProgram.gs"
