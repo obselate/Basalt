@@ -53,6 +53,7 @@ namespace Basalt.Verify
                 "iommu-dma" => $"root=KERNCHK profile=iommu-dma seed={seedHex}",
                 "abi-chaos" => $"root=KERNCHK profile=abi-chaos seed={seedHex}",
                 "quota-fairness" => $"root=KERNCHK profile=quota-fairness seed={seedHex}",
+                "adversarial-r0" => $"root=KERNCHK profile=adversarial-r0 seed={seedHex}",
                 "boot" => $"root=SUPERVISOR profile=sysqual seed={seedHex}",
                 _ => throw new InvalidOperationException($"Unsupported run mode {runMode}")
             };
@@ -149,6 +150,25 @@ namespace Basalt.Verify
                     throw new InvalidOperationException("smp-preempt-kpti expected context_isolation kpti=1");
                 }
                 Console.WriteLine($"[VERIFY] QEMU mode=smp-preempt-kpti ok ({kptiEvents.Count} @EVENT records verified, kpti=1, exit=33)");
+            }
+
+            if (runMode == "adversarial-r0")
+            {
+                string kptiCfg = $"root=KERNCHK profile=adversarial-r0 kpti=on seed={seedHex}";
+                ProcessRunner.RunChecked("dotnet", [
+                    imageBuilderDll,
+                    "--repack-cfg-only",
+                    "--boot-cfg", kptiCfg
+                ], repoRoot);
+                if (!string.Equals(ProcessRunner.ComputeSha256(bootEfi), expectedSha256, StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException("Repack modified BOOTX64.EFI unexpectedly during adversarial-r0 KPTI gate");
+                }
+                string kptiSerial = LaunchQemuAndReadSerial(repoRoot, "adversarial-r0-kpti", attachNvme: false, enableVtd: false, timeoutMs: 25000);
+                List<TelemetryEvent> kptiEvents = TelemetryParser.Parse(kptiSerial);
+                AssertCommonEarlyBootEvents(kptiEvents, "adversarial-r0-kpti");
+                AssertModeSpecificEvents(kptiEvents, "adversarial-r0", expectedSeed);
+                Console.WriteLine($"[VERIFY] QEMU mode=adversarial-r0-kpti ok ({kptiEvents.Count} @EVENT records verified, kpti=1, exit=33)");
             }
 
             if (runMode == "boot")
@@ -649,6 +669,39 @@ namespace Basalt.Verify
                 Console.WriteLine($"[VERIFY] QEMU mode=quota-fairness direct_handoff handoffs={handoffEv.GetUInt64("handoffs")} fast_rounds={handoffEv.GetUInt64("fast_rounds")} victim_iters={handoffEv.GetUInt64("victim_iters")} p50={handoffEv.GetUInt64("p50_cycles")}");
                 AssertBaselineMatchedAudit(events, "quota_fairness");
                 TelemetryParser.RequirePass(events, "quota_fairness", "complete");
+                return;
+            }
+
+            if (runMode == "adversarial-r0")
+            {
+                if (cfg.GetUInt64("root_tag") != ImageTagKernChk || cfg.GetUInt64("profile") != 9 || cfg.GetUInt64("source") != 1)
+                {
+                    throw new InvalidOperationException("adversarial-r0 boot/config telemetry mismatch");
+                }
+                AssertSmpBringUpEvents(events, runMode);
+                TelemetryEvent trapEv = TelemetryParser.RequirePass(events, "adversarial_r0", "trap_containment");
+                if (trapEv.GetUInt64("modes") != 9 || trapEv.GetUInt64("faulted") < 7 || trapEv.GetUInt64("leaked") != 0)
+                {
+                    throw new InvalidOperationException("adversarial-r0 trap_containment telemetry mismatch");
+                }
+                TelemetryEvent smpEv = TelemetryParser.RequirePass(events, "adversarial_r0", "smp_race_storm");
+                if (smpEv.GetUInt64("cpus") != 4 || smpEv.GetUInt64("wx_blocked") == 0 || smpEv.GetUInt64("cap_ops") == 0 || smpEv.GetUInt64("wait_reads") == 0 || smpEv.GetUInt64("leaked") != 0)
+                {
+                    throw new InvalidOperationException("adversarial-r0 smp_race_storm telemetry mismatch");
+                }
+                TelemetryEvent hoEv = TelemetryParser.RequirePass(events, "adversarial_r0", "handoff_vector_kill");
+                if (hoEv.GetUInt64("done") != 2 || hoEv.GetUInt64("vec_err") != 0 || hoEv.GetUInt64("leaked") != 0)
+                {
+                    throw new InvalidOperationException("adversarial-r0 handoff_vector_kill telemetry mismatch");
+                }
+                TelemetryEvent qhEv = TelemetryParser.RequirePass(events, "adversarial_r0", "quota_handle_growth");
+                if (qhEv.GetUInt64("handles") != 160 || qhEv.GetUInt64("leaked") != 0)
+                {
+                    throw new InvalidOperationException("adversarial-r0 quota_handle_growth telemetry mismatch");
+                }
+                Console.WriteLine($"[VERIFY] QEMU mode=adversarial-r0 traps={trapEv.GetUInt64("modes")} faulted={trapEv.GetUInt64("faulted")} wx_blocked={smpEv.GetUInt64("wx_blocked")} cap_ops={smpEv.GetUInt64("cap_ops")} wait_reads={smpEv.GetUInt64("wait_reads")} handles={qhEv.GetUInt64("handles")}");
+                AssertBaselineMatchedAudit(events, "adversarial_r0");
+                TelemetryParser.RequirePass(events, "adversarial_r0", "complete");
                 return;
             }
 

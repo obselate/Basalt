@@ -237,7 +237,7 @@ namespace Basalt.Kernel.Tasks
                 {
                     uint pageRva = *(uint*)(imageBytes + cursor);
                     uint blockSize = *(uint*)(imageBytes + cursor + 4);
-                    if (blockSize < 8u || cursor + blockSize > relocEnd)
+                    if (blockSize < 8u || (blockSize & 1u) != 0u || cursor + blockSize > relocEnd)
                     {
                         failStatus = KernelStatus.InvalidArgument;
                         break;
