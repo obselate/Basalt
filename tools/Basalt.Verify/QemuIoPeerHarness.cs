@@ -30,6 +30,22 @@ namespace Basalt.Verify
             0x50, 0x55, 0x0A, 0xFF, 0xFE, 0x00, 0x02, 0x02
         ];
 
+        /// <summary>Fixed 16-byte host global unicast IPv6 address (2001:db8:ba5a::2) advertised under the SLAAC /64 prefix.</summary>
+        private static readonly byte[] PeerGlobalIpv6 =
+        [
+            0x20, 0x01, 0x0D, 0xB8, 0xBA, 0x5A, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02
+        ];
+
+        /// <summary>ASCII UDP port 9104 trigger requesting an inbound host-to-guest TCP connection to guest port 9200.</summary>
+        private static readonly byte[] DialListenerTrigger = Encoding.ASCII.GetBytes("BASALT_DIAL_9200");
+
+        /// <summary>ASCII UDP port 9104 acknowledgement sent immediately before dialing the guest TCP listener.</summary>
+        private static readonly byte[] DialListenerAck = Encoding.ASCII.GetBytes("DIAL_OK");
+
+        /// <summary>ASCII banner transmitted by the host peer after connecting to the guest TCP listener on port 9200.</summary>
+        private static readonly byte[] ListenerGreetingPayload = Encoding.ASCII.GetBytes("HELLO_LISTENER");
+
         /// <summary>Expected ASCII trigger payload sent by the guest over UDP port 9100 to start QMP USB HID injection.</summary>
         private static readonly byte[] HidTriggerPayload = Encoding.ASCII.GetBytes("BASALT_HID_GO");
 
@@ -300,16 +316,16 @@ namespace Basalt.Verify
             _hostUdp.Send(reply, reply.Length, remoteEp);
         }
 
-        /// <summary>Handles IPv6 ICMPv6 Neighbor Solicitations (Type 135) and Echo Requests (Type 128) addressed to <see cref="PeerIpv6"/>.</summary>
+        /// <summary>Handles IPv6 ICMPv6 Router Solicitations (Type 133), Neighbor Solicitations (Type 135), Echo Requests (Type 128), and IPv6 TCP (Next Header 6).</summary>
         /// <param name="frame">Incoming Ethernet+IPv6 frame.</param>
         /// <param name="remoteEp">QEMU UDP endpoint.</param>
         private void HandleIpv6(byte[] frame, IPEndPoint remoteEp)
         {
-            byte nextHdr = frame[20];
-            if (nextHdr != 58 || frame.Length < 62)
+            if (frame.Length < 62)
             {
                 return;
             }
+            byte nextHdr = frame[20];
             int payLen = ReadBe16(frame, 18);
             if (payLen < 8 || 54 + payLen > frame.Length)
             {
@@ -317,38 +333,116 @@ namespace Basalt.Verify
             }
             byte[] guestMac = frame[6..12];
             byte[] guestIpv6 = frame[22..38];
+            byte[] dstIpv6 = frame[38..54];
+
+            if (nextHdr == 6 && payLen >= 20)
+            {
+                byte[]? localV6 = null;
+                if (dstIpv6.AsSpan().SequenceEqual(PeerGlobalIpv6))
+                {
+                    localV6 = PeerGlobalIpv6;
+                }
+                else if (dstIpv6.AsSpan().SequenceEqual(PeerIpv6))
+                {
+                    localV6 = PeerIpv6;
+                }
+                if (localV6 != null)
+                {
+                    HandleTcpCore(frame, 54, payLen, guestMac, isIpv6: true, 0u, 0u, guestIpv6, localV6, remoteEp);
+                }
+                return;
+            }
+
+            if (nextHdr != 58)
+            {
+                return;
+            }
             byte icmpType = frame[54];
+
+            if (icmpType == 133)
+            {
+                const int raLen = 16 + 8 + 32 + 24;
+                byte[] reply = new byte[54 + raLen];
+                WriteEthIpv6HeaderFrom(reply, guestMac, PeerIpv6, guestIpv6, 58, raLen, 255);
+                reply[54] = 134;
+                reply[55] = 0;
+                reply[58] = 64;
+                reply[59] = 0;
+                WriteBe16(reply, 60, 1800);
+                int opt = 54 + 16;
+                reply[opt] = 1;
+                reply[opt + 1] = 1;
+                GatewayMac.CopyTo(reply, opt + 2);
+                opt += 8;
+                reply[opt] = 3;
+                reply[opt + 1] = 4;
+                reply[opt + 2] = 64;
+                reply[opt + 3] = 0xC0;
+                WriteBe32(reply, opt + 4, 86400u);
+                WriteBe32(reply, opt + 8, 14400u);
+                Buffer.BlockCopy(PeerGlobalIpv6, 0, reply, opt + 16, 8);
+                opt += 32;
+                reply[opt] = 25;
+                reply[opt + 1] = 3;
+                WriteBe32(reply, opt + 4, 3600u);
+                PeerGlobalIpv6.CopyTo(reply, opt + 8);
+                WriteBe16(reply, 56, ComputeIpv6Checksum(PeerIpv6, guestIpv6, 58, reply, 54, raLen));
+                _hostUdp.Send(reply, reply.Length, remoteEp);
+                return;
+            }
 
             if (icmpType == 135 && payLen >= 24)
             {
-                if (!frame.AsSpan(54 + 8, 16).SequenceEqual(PeerIpv6))
+                byte[]? matchedTarget = null;
+                if (frame.AsSpan(54 + 8, 16).SequenceEqual(PeerIpv6))
+                {
+                    matchedTarget = PeerIpv6;
+                }
+                else if (frame.AsSpan(54 + 8, 16).SequenceEqual(PeerGlobalIpv6))
+                {
+                    matchedTarget = PeerGlobalIpv6;
+                }
+                if (matchedTarget == null)
                 {
                     return;
                 }
                 const int naLen = 32;
                 byte[] reply = new byte[54 + naLen];
-                WriteEthIpv6Header(reply, guestMac, guestIpv6, 58, naLen, 255);
+                WriteEthIpv6HeaderFrom(reply, guestMac, matchedTarget, guestIpv6, 58, naLen, 255);
                 reply[54] = 136;
                 reply[55] = 0;
                 WriteBe32(reply, 58, 0x60000000u);
-                PeerIpv6.CopyTo(reply, 62);
+                matchedTarget.CopyTo(reply, 62);
                 reply[78] = 2;
                 reply[79] = 1;
                 GatewayMac.CopyTo(reply, 80);
-                WriteBe16(reply, 56, ComputeIpv6Checksum(PeerIpv6, guestIpv6, 58, reply, 54, naLen));
+                WriteBe16(reply, 56, ComputeIpv6Checksum(matchedTarget, guestIpv6, 58, reply, 54, naLen));
                 _hostUdp.Send(reply, reply.Length, remoteEp);
                 return;
             }
 
-            if (icmpType == 128 && frame.AsSpan(38, 16).SequenceEqual(PeerIpv6))
+            if (icmpType == 128)
             {
+                byte[]? matchedLocal = null;
+                if (dstIpv6.AsSpan().SequenceEqual(PeerIpv6))
+                {
+                    matchedLocal = PeerIpv6;
+                }
+                else if (dstIpv6.AsSpan().SequenceEqual(PeerGlobalIpv6))
+                {
+                    matchedLocal = PeerGlobalIpv6;
+                }
+                if (matchedLocal == null)
+                {
+                    return;
+                }
                 byte[] reply = new byte[54 + payLen];
-                WriteEthIpv6Header(reply, guestMac, guestIpv6, 58, payLen, 64);
+                WriteEthIpv6HeaderFrom(reply, guestMac, matchedLocal, guestIpv6, 58, payLen, 64);
                 Buffer.BlockCopy(frame, 54, reply, 54, payLen);
                 reply[54] = 129;
                 reply[55] = 0;
                 WriteBe16(reply, 56, 0);
-                WriteBe16(reply, 56, ComputeIpv6Checksum(PeerIpv6, guestIpv6, 58, reply, 54, payLen));
+                WriteBe16(reply, 56, ComputeIpv6Checksum(matchedLocal, guestIpv6, 58, reply, 54, payLen));
                 _hostUdp.Send(reply, reply.Length, remoteEp);
             }
         }
@@ -435,6 +529,31 @@ namespace Basalt.Verify
                 return;
             }
 
+            if (dstPort == 9104 && payLen == DialListenerTrigger.Length && frame.AsSpan(payOff, payLen).SequenceEqual(DialListenerTrigger))
+            {
+                SendUdpPacket(guestMac, localIp, guestIp, dstPort, srcPort, DialListenerAck, remoteEp);
+                const ushort hostPort = 54321;
+                const ushort guestListenerPort = 9200;
+                uint key = ((uint)guestListenerPort << 16) | hostPort;
+                var sess = new TcpSessionState
+                {
+                    ServerSeq = PeerTcpIss + 1u,
+                    ServerAckedSeq = PeerTcpIss,
+                    ClientExpectedSeq = 0u,
+                    LocalIp = GatewayIp,
+                    GuestIp = guestIp,
+                    ServerPort = hostPort,
+                    ClientPort = guestListenerPort,
+                    RemoteEp = remoteEp,
+                    IsHostInitiated = true,
+                    AwaitingGuestSynAck = true
+                };
+                Buffer.BlockCopy(guestMac, 0, sess.GuestMac, 0, 6);
+                _tcpSessions[key] = sess;
+                SendTcpSegment(guestMac, GatewayIp, guestIp, hostPort, guestListenerPort, PeerTcpIss, 0u, 0x02, Array.Empty<byte>(), remoteEp);
+                return;
+            }
+
             if (dstPort != 9100 || payLen != HidTriggerPayload.Length)
             {
                 return;
@@ -497,13 +616,22 @@ namespace Basalt.Verify
                 return;
             }
 
+            uint ciaddr = ReadBe32(frame, dhcpOff + 12);
+            ushort bootpFlags = ReadBe16(frame, dhcpOff + 10);
+            bool isRenew = reqMsgType == 3 && ciaddr == DhcpAssignedGuestIp;
+            uint leaseSec = isRenew ? 7200u : 3600u;
+
             byte replyType = reqMsgType == 1 ? (byte)2 : (byte)5;
             byte[] dhcp = new byte[300];
             dhcp[0] = 2;
             dhcp[1] = 1;
             dhcp[2] = 6;
             WriteBe32(dhcp, 4, xid);
-            WriteBe16(dhcp, 10, 0x8000);
+            WriteBe16(dhcp, 10, isRenew ? bootpFlags : (ushort)0x8000);
+            if (isRenew)
+            {
+                WriteBe32(dhcp, 12, ciaddr);
+            }
             WriteBe32(dhcp, 16, DhcpAssignedGuestIp);
             WriteBe32(dhcp, 20, GatewayIp);
             Buffer.BlockCopy(guestMac, 0, dhcp, 28, 6);
@@ -531,11 +659,12 @@ namespace Basalt.Verify
             p += 4;
             dhcp[p++] = 51;
             dhcp[p++] = 4;
-            WriteBe32(dhcp, p, 3600u);
+            WriteBe32(dhcp, p, leaseSec);
             p += 4;
             dhcp[p] = 255;
 
-            SendUdpPacket(guestMac, GatewayIp, 0xFFFFFFFFu, 67, 68, dhcp, remoteEp);
+            uint dstReplyIp = (isRenew && (bootpFlags & 0x8000) == 0) ? DhcpAssignedGuestIp : 0xFFFFFFFFu;
+            SendUdpPacket(guestMac, GatewayIp, dstReplyIp, 67, 68, dhcp, remoteEp);
         }
 
         /// <summary>Builds an RFC 1035 DNS answer for pkg.basalt.os, api.basalt.os, tcpdns.basalt.os (TC=1 on UDP), or NXDOMAIN.</summary>
@@ -589,7 +718,7 @@ namespace Basalt.Verify
                 return trunc;
             }
 
-            bool knownHost = qname is "pkg.basalt.os" or "api.basalt.os" or "tcpdns.basalt.os" or "basalt.os";
+            bool knownHost = qname is "pkg.basalt.os" or "api.basalt.os" or "tcpdns.basalt.os" or "basalt.os" or "v6.basalt.os";
             if (!knownHost)
             {
                 byte[] nx = new byte[qEnd];
@@ -610,7 +739,7 @@ namespace Basalt.Verify
             if (qtype == 28)
             {
                 ms.Write([0x00, 0x1C, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x10]);
-                ms.Write(PeerIpv6);
+                ms.Write(qname == "v6.basalt.os" ? PeerGlobalIpv6 : PeerIpv6);
             }
             else
             {
@@ -620,7 +749,7 @@ namespace Basalt.Verify
             return ms.ToArray();
         }
 
-        /// <summary>Serves stateful TCP connections across port 9101 (HTTP/1.0), port 53 (TCP DNS), port 9102 (loss + out-of-order stress), and TLS 1.3 ports 443 and 8443..8446.</summary>
+        /// <summary>Routes an IPv4 TCP segment into <see cref="HandleTcpCore"/>.</summary>
         /// <param name="frame">Incoming Ethernet frame.</param>
         /// <param name="tcpOff">Byte offset of the TCP header within <paramref name="frame"/>.</param>
         /// <param name="tcpLen">Total TCP segment byte length.</param>
@@ -628,11 +757,35 @@ namespace Basalt.Verify
         /// <param name="guestIp">Guest IPv4 address.</param>
         /// <param name="localIp">Host source IPv4 address.</param>
         /// <param name="remoteEp">QEMU UDP endpoint.</param>
-        private void HandleTcp(byte[] frame, int tcpOff, int tcpLen, byte[] guestMac, uint guestIp, uint localIp, IPEndPoint remoteEp)
+        private void HandleTcp(byte[] frame, int tcpOff, int tcpLen, byte[] guestMac, uint guestIp, uint localIp, IPEndPoint remoteEp) =>
+            HandleTcpCore(frame, tcpOff, tcpLen, guestMac, isIpv6: false, guestIp, localIp, Array.Empty<byte>(), Array.Empty<byte>(), remoteEp);
+
+        /// <summary>Serves stateful dual-stack IPv4/IPv6 TCP connections across plaintext echo/stress/DNS, host-dialed listener sessions, and TLS 1.3 ports 443 and 8443..8450.</summary>
+        /// <param name="frame">Incoming Ethernet frame.</param>
+        /// <param name="tcpOff">Byte offset of the TCP header within <paramref name="frame"/>.</param>
+        /// <param name="tcpLen">Total TCP segment byte length.</param>
+        /// <param name="guestMac">6-byte guest MAC address.</param>
+        /// <param name="isIpv6">True when carried inside IPv6.</param>
+        /// <param name="guestIp">Guest IPv4 address when IPv4.</param>
+        /// <param name="localIp">Host IPv4 address when IPv4.</param>
+        /// <param name="guestIpv6">Guest 16-byte IPv6 address when IPv6.</param>
+        /// <param name="localIpv6">Host 16-byte IPv6 address when IPv6.</param>
+        /// <param name="remoteEp">QEMU UDP endpoint.</param>
+        private void HandleTcpCore(
+            byte[] frame,
+            int tcpOff,
+            int tcpLen,
+            byte[] guestMac,
+            bool isIpv6,
+            uint guestIp,
+            uint localIp,
+            byte[] guestIpv6,
+            byte[] localIpv6,
+            IPEndPoint remoteEp)
         {
             ushort srcPort = ReadBe16(frame, tcpOff);
             ushort dstPort = ReadBe16(frame, tcpOff + 2);
-            bool supported = dstPort is 9101 or 9102 or 53 or 443 or 8443 or 8444 or 8445 or 8446 or 8447;
+            bool supported = dstPort is 9101 or 9102 or 9103 or 53 or 443 or 8443 or 8444 or 8445 or 8446 or 8447 or 8448 or 8449 or 8450 or 54321;
             if (!supported)
             {
                 return;
@@ -648,10 +801,40 @@ namespace Basalt.Verify
             int dataLen = tcpLen - dataOff;
             uint key = ((uint)srcPort << 16) | dstPort;
 
+            if (dstPort == 54321 && _tcpSessions.TryGetValue(key, out TcpSessionState? dialState) && dialState.IsHostInitiated)
+            {
+                Buffer.BlockCopy(guestMac, 0, dialState.GuestMac, 0, 6);
+                dialState.RemoteEp = remoteEp;
+                if (dialState.AwaitingGuestSynAck && (flags & 0x12) == 0x12)
+                {
+                    dialState.AwaitingGuestSynAck = false;
+                    dialState.ServerAckedSeq = dialState.ServerSeq;
+                    dialState.ClientExpectedSeq = seq + 1u;
+                    SendSessionTcpSegment(dialState, dialState.ServerSeq, dialState.ClientExpectedSeq, 0x10, Array.Empty<byte>());
+                    SendTcpStreamChunked(dialState, ListenerGreetingPayload, appendFin: false);
+                    return;
+                }
+                if (dataLen > 0 && seq == dialState.ClientExpectedSeq)
+                {
+                    dialState.ClientExpectedSeq += (uint)dataLen;
+                    SendSessionTcpSegment(dialState, dialState.ServerSeq, dialState.ClientExpectedSeq, 0x11, Array.Empty<byte>());
+                    dialState.ServerSeq += 1u;
+                    return;
+                }
+                if ((flags & 0x01) != 0)
+                {
+                    dialState.ClientExpectedSeq += 1u;
+                    SendSessionTcpSegment(dialState, dialState.ServerSeq, dialState.ClientExpectedSeq, 0x10, Array.Empty<byte>());
+                    _tcpSessions.Remove(key);
+                }
+                return;
+            }
+
             if ((flags & 0x02) != 0)
             {
                 var sess = new TcpSessionState
                 {
+                    IsIpv6 = isIpv6,
                     ServerSeq = PeerTcpIss + 1u,
                     ServerAckedSeq = PeerTcpIss + 1u,
                     ClientExpectedSeq = seq + 1u,
@@ -662,11 +845,16 @@ namespace Basalt.Verify
                     RemoteEp = remoteEp
                 };
                 Buffer.BlockCopy(guestMac, 0, sess.GuestMac, 0, 6);
-                sess.TlsServer = dstPort is 443 or 8443 or 8444 or 8445 or 8446 or 8447
+                if (isIpv6)
+                {
+                    Buffer.BlockCopy(guestIpv6, 0, sess.GuestIpv6, 0, 16);
+                    Buffer.BlockCopy(localIpv6, 0, sess.LocalIpv6, 0, 16);
+                }
+                sess.TlsServer = dstPort is 443 or 8443 or 8444 or 8445 or 8446 or 8447 or 8448 or 8449 or 8450
                     ? new Tls13TestServer(dstPort, () => sess.PendingHttpsCompletion = true)
                     : null;
                 _tcpSessions[key] = sess;
-                SendTcpSegment(guestMac, localIp, guestIp, dstPort, srcPort, PeerTcpIss, seq + 1u, 0x12, Array.Empty<byte>(), remoteEp);
+                SendSessionTcpSegment(sess, PeerTcpIss, seq + 1u, 0x12, Array.Empty<byte>());
                 return;
             }
 
@@ -678,6 +866,11 @@ namespace Basalt.Verify
             Buffer.BlockCopy(guestMac, 0, state.GuestMac, 0, 6);
             state.LocalIp = localIp;
             state.GuestIp = guestIp;
+            if (isIpv6)
+            {
+                Buffer.BlockCopy(guestIpv6, 0, state.GuestIpv6, 0, 16);
+                Buffer.BlockCopy(localIpv6, 0, state.LocalIpv6, 0, 16);
+            }
             state.ServerPort = dstPort;
             state.ClientPort = srcPort;
             state.RemoteEp = remoteEp;
@@ -723,7 +916,7 @@ namespace Basalt.Verify
 
                 if (seq != state.ClientExpectedSeq)
                 {
-                    SendTcpSegment(guestMac, localIp, guestIp, dstPort, srcPort, state.ServerSeq, state.ClientExpectedSeq, 0x10, Array.Empty<byte>(), remoteEp);
+                    SendSessionTcpSegment(state, state.ServerSeq, state.ClientExpectedSeq, 0x10, Array.Empty<byte>());
                     return;
                 }
                 state.ClientExpectedSeq += (uint)dataLen;
@@ -733,7 +926,7 @@ namespace Basalt.Verify
                 {
                     if (payload.SequenceEqual(ExpectedHttpRequest))
                     {
-                        SendTcpSegment(guestMac, localIp, guestIp, dstPort, srcPort, state.ServerSeq, state.ClientExpectedSeq, 0x19, HttpResponsePayload, remoteEp);
+                        SendSessionTcpSegment(state, state.ServerSeq, state.ClientExpectedSeq, 0x19, HttpResponsePayload);
                         state.ServerSeq += (uint)HttpResponsePayload.Length + 1u;
                     }
                     return;
@@ -745,10 +938,19 @@ namespace Basalt.Verify
                     byte[] seg0 = TcpStressPayload[0..1400];
                     byte[] seg1 = TcpStressPayload[1400..2800];
                     byte[] seg2 = TcpStressPayload[2800..4096];
-                    SendTcpSegment(guestMac, localIp, guestIp, dstPort, srcPort, baseSeq + 1400u, state.ClientExpectedSeq, 0x18, seg1, remoteEp);
-                    SendTcpSegment(guestMac, localIp, guestIp, dstPort, srcPort, baseSeq + 2800u, state.ClientExpectedSeq, 0x19, seg2, remoteEp);
-                    SendTcpSegment(guestMac, localIp, guestIp, dstPort, srcPort, baseSeq, state.ClientExpectedSeq, 0x18, seg0, remoteEp);
+                    SendSessionTcpSegment(state, baseSeq + 1400u, state.ClientExpectedSeq, 0x18, seg1);
+                    SendSessionTcpSegment(state, baseSeq + 2800u, state.ClientExpectedSeq, 0x19, seg2);
+                    SendSessionTcpSegment(state, baseSeq, state.ClientExpectedSeq, 0x18, seg0);
                     state.ServerSeq = baseSeq + (uint)TcpStressPayload.Length + 1u;
+                    return;
+                }
+
+                if (dstPort == 9103)
+                {
+                    byte[] echoResp = new byte[5 + payload.Length];
+                    Encoding.ASCII.GetBytes("ECHO:").CopyTo(echoResp, 0);
+                    payload.CopyTo(echoResp.AsSpan(5));
+                    SendTcpStreamChunked(state, echoResp, appendFin: false);
                     return;
                 }
 
@@ -766,7 +968,7 @@ namespace Basalt.Verify
                             framed[0] = (byte)(dnsAns.Length >> 8);
                             framed[1] = (byte)(dnsAns.Length & 0xFF);
                             dnsAns.CopyTo(framed, 2);
-                            SendTcpSegment(guestMac, localIp, guestIp, dstPort, srcPort, state.ServerSeq, state.ClientExpectedSeq, 0x19, framed, remoteEp);
+                            SendSessionTcpSegment(state, state.ServerSeq, state.ClientExpectedSeq, 0x19, framed);
                             state.ServerSeq += (uint)framed.Length + 1u;
                         }
                     }
@@ -778,7 +980,7 @@ namespace Basalt.Verify
                     byte[] outBytes = state.TlsServer.OnTcpData(payload, out bool sendFin);
                     if (outBytes.Length == 0 && !sendFin)
                     {
-                        SendTcpSegment(guestMac, localIp, guestIp, dstPort, srcPort, state.ServerSeq, state.ClientExpectedSeq, 0x10, Array.Empty<byte>(), remoteEp);
+                        SendSessionTcpSegment(state, state.ServerSeq, state.ClientExpectedSeq, 0x10, Array.Empty<byte>());
                     }
                     else
                     {
@@ -801,7 +1003,7 @@ namespace Basalt.Verify
                     Interlocked.Increment(ref _completedHttpsResponses);
                 }
                 state.ClientExpectedSeq += 1u;
-                SendTcpSegment(guestMac, localIp, guestIp, dstPort, srcPort, state.ServerSeq, state.ClientExpectedSeq, 0x10, Array.Empty<byte>(), remoteEp);
+                SendSessionTcpSegment(state, state.ServerSeq, state.ClientExpectedSeq, 0x10, Array.Empty<byte>());
                 _tcpSessions.Remove(key);
             }
         }
@@ -847,11 +1049,12 @@ namespace Basalt.Verify
             PumpPendingTcpTx(state);
         }
 
-        /// <summary>Transmits queued outbound TCP segments up to a 4-segment (5,600-byte) ACK-clocked window and retains bytes until acknowledged.</summary>
+        /// <summary>Transmits queued outbound TCP segments up to an 8-segment ACK-clocked window and retains bytes until acknowledged.</summary>
         /// <param name="state">Active TCP session tracking queued stream data and peer ACK state.</param>
         private void PumpPendingTcpTx(TcpSessionState state)
         {
-            const int maxInFlight = 4 * 1400;
+            int segMax = state.IsIpv6 ? 1360 : 1400;
+            int maxInFlight = 8 * segMax;
             byte[]? data = state.TxStreamData;
             if (data == null || state.RemoteEp == null)
             {
@@ -881,7 +1084,7 @@ namespace Basalt.Verify
                 {
                     break;
                 }
-                int chunk = Math.Min(1400, data.Length - state.TxStreamSentOff);
+                int chunk = Math.Min(segMax, data.Length - state.TxStreamSentOff);
                 bool isLast = state.TxStreamSentOff + chunk == data.Length;
                 bool sendFinNow = isLast && state.TxStreamFin && !state.TxStreamFinSent;
                 if (chunk == 0 && !sendFinNow)
@@ -890,17 +1093,7 @@ namespace Basalt.Verify
                 }
                 byte fl = (byte)((chunk > 0 ? 0x18 : 0x10) | (sendFinNow ? 0x01 : 0x00));
                 byte[] payload = chunk > 0 ? data[state.TxStreamSentOff..(state.TxStreamSentOff + chunk)] : Array.Empty<byte>();
-                SendTcpSegment(
-                    state.GuestMac,
-                    state.LocalIp,
-                    state.GuestIp,
-                    state.ServerPort,
-                    state.ClientPort,
-                    state.ServerSeq,
-                    state.ClientExpectedSeq,
-                    fl,
-                    payload,
-                    state.RemoteEp);
+                SendSessionTcpSegment(state, state.ServerSeq, state.ClientExpectedSeq, fl, payload);
                 state.ServerSeq += (uint)chunk + (sendFinNow ? 1u : 0u);
                 state.TxStreamSentOff += chunk;
                 if (sendFinNow)
@@ -1027,6 +1220,71 @@ namespace Basalt.Verify
             }
         }
 
+        /// <summary>Sends a checksummed IPv4 or IPv6 TCP segment for <paramref name="state"/>.</summary>
+        /// <param name="state">Active dual-stack TCP session state.</param>
+        /// <param name="seq">TCP sequence number.</param>
+        /// <param name="ack">TCP acknowledgement number.</param>
+        /// <param name="flags">TCP flags byte.</param>
+        /// <param name="payload">TCP payload bytes.</param>
+        private void SendSessionTcpSegment(TcpSessionState state, uint seq, uint ack, byte flags, byte[] payload)
+        {
+            if (state.RemoteEp == null)
+            {
+                return;
+            }
+            if (state.IsIpv6)
+            {
+                SendTcpSegmentIpv6(state.GuestMac, state.LocalIpv6, state.GuestIpv6, state.ServerPort, state.ClientPort, seq, ack, flags, payload, state.RemoteEp);
+            }
+            else
+            {
+                SendTcpSegment(state.GuestMac, state.LocalIp, state.GuestIp, state.ServerPort, state.ClientPort, seq, ack, flags, payload, state.RemoteEp);
+            }
+        }
+
+        /// <summary>Constructs and transmits a checksummed Ethernet+IPv6+TCP segment to QEMU.</summary>
+        /// <param name="guestMac">Destination 6-byte guest MAC address.</param>
+        /// <param name="srcIpv6">Host 16-byte source IPv6 address.</param>
+        /// <param name="guestIpv6">Destination 16-byte guest IPv6 address.</param>
+        /// <param name="srcPort">Source TCP port.</param>
+        /// <param name="dstPort">Destination TCP port.</param>
+        /// <param name="seq">TCP sequence number.</param>
+        /// <param name="ack">TCP acknowledgement number.</param>
+        /// <param name="flags">TCP control flags byte.</param>
+        /// <param name="payload">TCP payload bytes.</param>
+        /// <param name="remoteEp">QEMU UDP endpoint.</param>
+        private void SendTcpSegmentIpv6(
+            byte[] guestMac,
+            byte[] srcIpv6,
+            byte[] guestIpv6,
+            ushort srcPort,
+            ushort dstPort,
+            uint seq,
+            uint ack,
+            byte flags,
+            byte[] payload,
+            IPEndPoint remoteEp)
+        {
+            int tcpLen = 20 + payload.Length;
+            byte[] frame = new byte[54 + tcpLen];
+            WriteEthIpv6HeaderFrom(frame, guestMac, srcIpv6, guestIpv6, 6, tcpLen, 64);
+            WriteBe16(frame, 54, srcPort);
+            WriteBe16(frame, 56, dstPort);
+            WriteBe32(frame, 58, seq);
+            WriteBe32(frame, 62, ack);
+            frame[66] = 0x50;
+            frame[67] = flags;
+            WriteBe16(frame, 68, 32768);
+            WriteBe16(frame, 70, 0);
+            WriteBe16(frame, 72, 0);
+            if (payload.Length > 0)
+            {
+                Buffer.BlockCopy(payload, 0, frame, 74, payload.Length);
+            }
+            WriteBe16(frame, 70, ComputeIpv6Checksum(srcIpv6, guestIpv6, 6, frame, 54, tcpLen));
+            _hostUdp.Send(frame, frame.Length, remoteEp);
+        }
+
         /// <summary>Constructs and transmits a checksummed Ethernet+IPv4+TCP segment to QEMU.</summary>
         /// <param name="guestMac">Destination 6-byte guest MAC address.</param>
         /// <param name="srcIp">Host source IPv4 address.</param>
@@ -1096,14 +1354,15 @@ namespace Basalt.Verify
             WriteBe16(frame, 24, ComputeChecksum16(frame, 14, 20));
         }
 
-        /// <summary>Populates a 14-byte Ethernet II header and 40-byte IPv6 header from <see cref="PeerIpv6"/>.</summary>
+        /// <summary>Populates a 14-byte Ethernet II header and 40-byte IPv6 header from an explicit <paramref name="srcIpv6"/>.</summary>
         /// <param name="frame">Target frame buffer (at least 54 bytes).</param>
         /// <param name="dstMac">Destination 6-byte Ethernet MAC address.</param>
+        /// <param name="srcIpv6">Source 16-byte IPv6 address.</param>
         /// <param name="dstIpv6">Destination 16-byte IPv6 address.</param>
-        /// <param name="nextHdr">Upper-layer Next Header protocol number (58=ICMPv6).</param>
+        /// <param name="nextHdr">Upper-layer Next Header protocol number (58=ICMPv6, 6=TCP).</param>
         /// <param name="payLen">Payload byte length following the 40-byte IPv6 header.</param>
         /// <param name="hopLimit">IPv6 Hop Limit.</param>
-        private static void WriteEthIpv6Header(byte[] frame, byte[] dstMac, byte[] dstIpv6, byte nextHdr, int payLen, byte hopLimit)
+        private static void WriteEthIpv6HeaderFrom(byte[] frame, byte[] dstMac, byte[] srcIpv6, byte[] dstIpv6, byte nextHdr, int payLen, byte hopLimit)
         {
             Buffer.BlockCopy(dstMac, 0, frame, 0, 6);
             Buffer.BlockCopy(GatewayMac, 0, frame, 6, 6);
@@ -1112,7 +1371,7 @@ namespace Basalt.Verify
             WriteBe16(frame, 18, (ushort)payLen);
             frame[20] = nextHdr;
             frame[21] = hopLimit;
-            PeerIpv6.CopyTo(frame, 22);
+            srcIpv6.CopyTo(frame, 22);
             dstIpv6.CopyTo(frame, 38);
         }
 
@@ -1258,6 +1517,21 @@ namespace Basalt.Verify
             internal TcpSessionState()
             {
             }
+
+            /// <summary>True when this TCP session runs over IPv6 rather than IPv4.</summary>
+            internal bool IsIpv6;
+
+            /// <summary>True when the host peer initiated this connection to a guest TCP listener.</summary>
+            internal bool IsHostInitiated;
+
+            /// <summary>True while a host-initiated connection is awaiting the guest's SYN-ACK.</summary>
+            internal bool AwaitingGuestSynAck;
+
+            /// <summary>Cached 16-byte host IPv6 address when <see cref="IsIpv6"/> is true.</summary>
+            internal byte[] LocalIpv6 = new byte[16];
+
+            /// <summary>Cached 16-byte guest IPv6 address when <see cref="IsIpv6"/> is true.</summary>
+            internal byte[] GuestIpv6 = new byte[16];
 
             /// <summary>Next outbound TCP sequence number sent by the host peer.</summary>
             internal uint ServerSeq;

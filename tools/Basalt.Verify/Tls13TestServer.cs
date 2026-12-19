@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Numerics;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 
 namespace Basalt.Verify
@@ -30,6 +31,12 @@ namespace Basalt.Verify
 
         /// <summary>Deterministic 64-bit FNV-1a digest of <see cref="IndexJsonPayload"/>.</summary>
         internal static readonly ulong IndexJsonFnv64 = ComputeFnv1a64(IndexJsonPayload);
+
+        /// <summary>Deterministic 5,242,880-byte (5 MB) payload served at /v1/stream5m.bin to verify unlimited HTTPS streaming.</summary>
+        internal static readonly byte[] Stream5MbPayload = BuildStream5MbPayload();
+
+        /// <summary>Generated WebPKI P-256, P-384, and RSA-2048 3-tier X.509v3 test chains and concatenated DER Root CA bundle.</summary>
+        private static readonly WebPkiFixtures WebPki = WebPkiFixtures.Create();
 
         /// <summary>Trusted Ed25519 Root CA 32-byte private seed derived from SHA-512("Basalt-Root-CA-Ed25519-v1").</summary>
         private static readonly byte[] TrustedRootSeed = SHA512.HashData(Encoding.ASCII.GetBytes("Basalt-Root-CA-Ed25519-v1"))[..32];
@@ -340,14 +347,16 @@ namespace Basalt.Verify
             _readSeq = 0;
 
             byte[] eeMsg = [8, 0, 0, 2, 0, 0];
-            byte[] certDer = _port switch
+            byte[] certMsg = _port switch
             {
-                8443 => UntrustedLeafCertDer,
-                8444 => WrongSanLeafCertDer,
-                8447 => ExpiredLeafCertDer,
-                _ => ValidLeafCertDer
+                8443 => BuildCertificateMsg(UntrustedLeafCertDer),
+                8444 => BuildCertificateMsg(WrongSanLeafCertDer),
+                8447 => BuildCertificateMsg(ExpiredLeafCertDer),
+                8448 => BuildCertificateMsg(WebPki.P256LeafDer, WebPki.P256IntDer),
+                8449 => BuildCertificateMsg(WebPki.P384LeafDer, WebPki.P384IntDer),
+                8450 => BuildCertificateMsg(WebPki.RsaLeafDer, WebPki.RsaIntDer),
+                _ => BuildCertificateMsg(ValidLeafCertDer)
             };
-            byte[] certMsg = BuildCertificateMsg(certDer);
 
             _transcript.Write(eeMsg);
             _transcript.Write(certMsg);
@@ -358,18 +367,42 @@ namespace Basalt.Verify
             Encoding.ASCII.GetBytes("TLS 1.3, server CertificateVerify").CopyTo(cvInput, 64);
             cvInput[97] = 0;
             thCert.CopyTo(cvInput, 98);
-            byte[] cvSig = Ed25519Sign(LeafSeed, cvInput);
-            if (_port == 8445)
+            ushort cvScheme;
+            byte[] cvSig;
+            if (_port == 8448)
             {
-                cvSig[15] ^= 0x01;
+                cvScheme = 0x0403;
+                cvSig = WebPki.P256LeafKey.SignData(cvInput, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
             }
-            byte[] cvMsg = new byte[4 + 4 + 64];
+            else if (_port == 8449)
+            {
+                cvScheme = 0x0503;
+                cvSig = WebPki.P384LeafKey.SignData(cvInput, HashAlgorithmName.SHA384, DSASignatureFormat.Rfc3279DerSequence);
+            }
+            else if (_port == 8450)
+            {
+                cvScheme = 0x0804;
+                cvSig = WebPki.RsaLeafKey.SignData(cvInput, HashAlgorithmName.SHA256, RSASignaturePadding.Pss);
+            }
+            else
+            {
+                cvScheme = 0x0807;
+                cvSig = Ed25519Sign(LeafSeed, cvInput);
+                if (_port == 8445)
+                {
+                    cvSig[15] ^= 0x01;
+                }
+            }
+            int cvBodyLen = 4 + cvSig.Length;
+            byte[] cvMsg = new byte[4 + cvBodyLen];
             cvMsg[0] = 15;
-            cvMsg[3] = 68;
-            cvMsg[4] = 0x08;
-            cvMsg[5] = 0x07;
-            cvMsg[6] = 0x00;
-            cvMsg[7] = 0x40;
+            cvMsg[1] = (byte)((cvBodyLen >> 16) & 0xFF);
+            cvMsg[2] = (byte)((cvBodyLen >> 8) & 0xFF);
+            cvMsg[3] = (byte)(cvBodyLen & 0xFF);
+            cvMsg[4] = (byte)(cvScheme >> 8);
+            cvMsg[5] = (byte)(cvScheme & 0xFF);
+            cvMsg[6] = (byte)(cvSig.Length >> 8);
+            cvMsg[7] = (byte)(cvSig.Length & 0xFF);
             cvSig.CopyTo(cvMsg, 8);
 
             _transcript.Write(cvMsg);
@@ -439,6 +472,36 @@ namespace Basalt.Verify
                     fullResp = Encoding.ASCII.GetBytes("HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request");
                 }
             }
+            else if (reqPath == "/v1/ca-bundle.der")
+            {
+                byte[] hdr = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/pkix-cert\r\nContent-Length: {WebPki.CaBundleDer.Length}\r\nConnection: close\r\n\r\n");
+                fullResp = new byte[hdr.Length + WebPki.CaBundleDer.Length];
+                hdr.CopyTo(fullResp, 0);
+                WebPki.CaBundleDer.CopyTo(fullResp, hdr.Length);
+            }
+            else if (reqPath == "/v1/redir-ok")
+            {
+                fullResp = Encoding.ASCII.GetBytes("HTTP/1.1 302 Found\r\nLocation: https://api.basalt.os:443/v1/redir-hop2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+            else if (reqPath == "/v1/redir-hop2")
+            {
+                fullResp = Encoding.ASCII.GetBytes("HTTP/1.1 301 Moved Permanently\r\nLocation: /v1/index.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+            else if (reqPath == "/v1/redir-downgrade")
+            {
+                fullResp = Encoding.ASCII.GetBytes("HTTP/1.1 302 Found\r\nLocation: http://pkg.basalt.os/v1/index.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+            else if (reqPath == "/v1/redir-loop")
+            {
+                fullResp = Encoding.ASCII.GetBytes("HTTP/1.1 307 Temporary Redirect\r\nLocation: /v1/redir-loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+            else if (reqPath == "/v1/stream5m.bin")
+            {
+                byte[] hdr = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {Stream5MbPayload.Length}\r\nConnection: close\r\n\r\n");
+                fullResp = new byte[hdr.Length + Stream5MbPayload.Length];
+                hdr.CopyTo(fullResp, 0);
+                Stream5MbPayload.CopyTo(fullResp, hdr.Length);
+            }
             else if (reqPath == "/v1/chunked.json")
             {
                 using var ms = new MemoryStream();
@@ -464,10 +527,11 @@ namespace Basalt.Verify
             }
 
             bool tamperFirst = _port == 8446;
+            int recChunk = fullResp.Length > 65536 ? 16000 : 4096;
             int off = 0;
             while (off < fullResp.Length)
             {
-                int slice = Math.Min(4096, fullResp.Length - off);
+                int slice = Math.Min(recChunk, fullResp.Length - off);
                 WriteEncryptedRecord(outStream, _sAppKey, _sAppIv, ref _writeSeq, 23, fullResp[off..(off + slice)], tamperFirst);
                 tamperFirst = false;
                 off += slice;
@@ -541,27 +605,250 @@ namespace Basalt.Verify
             return arr;
         }
 
-        /// <summary>Wraps a single DER X.509v3 leaf certificate into a TLS 1.3 Certificate handshake message.</summary>
-        /// <param name="certDer">DER-encoded X.509v3 certificate bytes.</param>
+        /// <summary>Wraps one or more DER X.509v3 certificates (leaf followed by optional intermediates) into a TLS 1.3 Certificate handshake message.</summary>
+        /// <param name="certsDer">Ordered DER-encoded X.509v3 certificate chain.</param>
         /// <returns>Complete Certificate handshake message including 4-byte header.</returns>
-        private static byte[] BuildCertificateMsg(byte[] certDer)
+        private static byte[] BuildCertificateMsg(params byte[][] certsDer)
         {
-            int entryLen = 3 + certDer.Length + 2;
-            int bodyLen = 1 + 3 + entryLen;
+            int entriesLen = 0;
+            foreach (byte[] cert in certsDer)
+            {
+                entriesLen += 3 + cert.Length + 2;
+            }
+            int bodyLen = 1 + 3 + entriesLen;
             byte[] msg = new byte[4 + bodyLen];
             msg[0] = 11;
             msg[1] = (byte)((bodyLen >> 16) & 0xFF);
             msg[2] = (byte)((bodyLen >> 8) & 0xFF);
             msg[3] = (byte)(bodyLen & 0xFF);
             msg[4] = 0;
-            msg[5] = (byte)((entryLen >> 16) & 0xFF);
-            msg[6] = (byte)((entryLen >> 8) & 0xFF);
-            msg[7] = (byte)(entryLen & 0xFF);
-            msg[8] = (byte)((certDer.Length >> 16) & 0xFF);
-            msg[9] = (byte)((certDer.Length >> 8) & 0xFF);
-            msg[10] = (byte)(certDer.Length & 0xFF);
-            certDer.CopyTo(msg, 11);
+            msg[5] = (byte)((entriesLen >> 16) & 0xFF);
+            msg[6] = (byte)((entriesLen >> 8) & 0xFF);
+            msg[7] = (byte)(entriesLen & 0xFF);
+            int pos = 8;
+            foreach (byte[] cert in certsDer)
+            {
+                msg[pos++] = (byte)((cert.Length >> 16) & 0xFF);
+                msg[pos++] = (byte)((cert.Length >> 8) & 0xFF);
+                msg[pos++] = (byte)(cert.Length & 0xFF);
+                cert.CopyTo(msg, pos);
+                pos += cert.Length;
+                msg[pos++] = 0;
+                msg[pos++] = 0;
+            }
             return msg;
+        }
+
+        /// <summary>Generates the deterministic 5,242,880-byte streaming HTTPS verification payload.</summary>
+        /// <returns>5 MB byte array.</returns>
+        private static byte[] BuildStream5MbPayload()
+        {
+            byte[] buf = new byte[5242880];
+            for (int i = 0; i < buf.Length; i++)
+            {
+                buf[i] = (byte)((i * 131 + 17) & 0xFF);
+            }
+            return buf;
+        }
+
+        /// <summary>Holds generated WebPKI P-256, P-384, and RSA-2048 3-tier X.509v3 certificate chains for live TLS 1.3 verification.</summary>
+        private sealed class WebPkiFixtures
+        {
+            /// <summary>Initializes an empty WebPKI test fixture container.</summary>
+            internal WebPkiFixtures()
+            {
+            }
+
+            /// <summary>DER-encoded P-256 intermediate CA certificate.</summary>
+            internal byte[] P256IntDer { get; init; } = Array.Empty<byte>();
+
+            /// <summary>DER-encoded P-256 leaf server certificate.</summary>
+            internal byte[] P256LeafDer { get; init; } = Array.Empty<byte>();
+
+            /// <summary>P-256 leaf private key for TLS 1.3 CertificateVerify.</summary>
+            internal ECDsa P256LeafKey { get; init; } = null!;
+
+            /// <summary>DER-encoded P-384 intermediate CA certificate.</summary>
+            internal byte[] P384IntDer { get; init; } = Array.Empty<byte>();
+
+            /// <summary>DER-encoded P-384 leaf server certificate.</summary>
+            internal byte[] P384LeafDer { get; init; } = Array.Empty<byte>();
+
+            /// <summary>P-384 leaf private key for TLS 1.3 CertificateVerify.</summary>
+            internal ECDsa P384LeafKey { get; init; } = null!;
+
+            /// <summary>DER-encoded RSA-2048 intermediate CA certificate.</summary>
+            internal byte[] RsaIntDer { get; init; } = Array.Empty<byte>();
+
+            /// <summary>DER-encoded RSA-2048 leaf server certificate.</summary>
+            internal byte[] RsaLeafDer { get; init; } = Array.Empty<byte>();
+
+            /// <summary>RSA-2048 leaf private key for TLS 1.3 CertificateVerify.</summary>
+            internal RSA RsaLeafKey { get; init; } = null!;
+
+            /// <summary>Concatenated DER bytes of all three WebPKI Root CA certificates.</summary>
+            internal byte[] CaBundleDer { get; init; } = Array.Empty<byte>();
+
+            /// <summary>Generates fresh 3-tier Root -> Intermediate -> Leaf X.509v3 chains for ECDSA P-256, ECDSA P-384, and RSA-2048.</summary>
+            /// <returns>Initialized <see cref="WebPkiFixtures"/> bundle.</returns>
+            internal static WebPkiFixtures Create()
+            {
+                DateTimeOffset notBefore = new DateTimeOffset(2024, 1, 1, 0, 0, 0, TimeSpan.Zero);
+                DateTimeOffset notAfter = new DateTimeOffset(2035, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+                using ECDsa p256RootKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+                using ECDsa p256IntKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+                ECDsa p256LeafKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+                using X509Certificate2 p256Root = CreateCaCert("CN=Basalt WebPKI P256 Root", p256RootKey, HashAlgorithmName.SHA256, null, notBefore, notAfter, 0x101);
+                using X509Certificate2 p256Int = CreateCaCert("CN=Basalt WebPKI P256 Intermediate", p256IntKey, HashAlgorithmName.SHA256, p256Root, notBefore, notAfter, 0x102);
+                using X509Certificate2 p256Leaf = CreateLeafCert("CN=pkg.basalt.os", p256LeafKey, HashAlgorithmName.SHA256, p256Int, notBefore, notAfter, 0x103);
+
+                using ECDsa p384RootKey = ECDsa.Create(ECCurve.NamedCurves.nistP384);
+                using ECDsa p384IntKey = ECDsa.Create(ECCurve.NamedCurves.nistP384);
+                ECDsa p384LeafKey = ECDsa.Create(ECCurve.NamedCurves.nistP384);
+                using X509Certificate2 p384Root = CreateCaCert("CN=Basalt WebPKI P384 Root", p384RootKey, HashAlgorithmName.SHA384, null, notBefore, notAfter, 0x201);
+                using X509Certificate2 p384Int = CreateCaCert("CN=Basalt WebPKI P384 Intermediate", p384IntKey, HashAlgorithmName.SHA384, p384Root, notBefore, notAfter, 0x202);
+                using X509Certificate2 p384Leaf = CreateLeafCert("CN=pkg.basalt.os", p384LeafKey, HashAlgorithmName.SHA384, p384Int, notBefore, notAfter, 0x203);
+
+                using RSA rsaRootKey = RSA.Create(2048);
+                using RSA rsaIntKey = RSA.Create(2048);
+                RSA rsaLeafKey = RSA.Create(2048);
+                using X509Certificate2 rsaRoot = CreateRsaCaCert("CN=Basalt WebPKI RSA Root", rsaRootKey, null, notBefore, notAfter, 0x301);
+                using X509Certificate2 rsaInt = CreateRsaCaCert("CN=Basalt WebPKI RSA Intermediate", rsaIntKey, rsaRoot, notBefore, notAfter, 0x302);
+                using X509Certificate2 rsaLeaf = CreateRsaLeafCert("CN=pkg.basalt.os", rsaLeafKey, rsaInt, notBefore, notAfter, 0x303);
+
+                byte[] rootA = p256Root.RawData;
+                byte[] rootB = p384Root.RawData;
+                byte[] rootC = rsaRoot.RawData;
+                byte[] bundle = new byte[rootA.Length + rootB.Length + rootC.Length];
+                rootA.CopyTo(bundle, 0);
+                rootB.CopyTo(bundle, rootA.Length);
+                rootC.CopyTo(bundle, rootA.Length + rootB.Length);
+
+                return new WebPkiFixtures
+                {
+                    P256IntDer = p256Int.RawData,
+                    P256LeafDer = p256Leaf.RawData,
+                    P256LeafKey = p256LeafKey,
+                    P384IntDer = p384Int.RawData,
+                    P384LeafDer = p384Leaf.RawData,
+                    P384LeafKey = p384LeafKey,
+                    RsaIntDer = rsaInt.RawData,
+                    RsaLeafDer = rsaLeaf.RawData,
+                    RsaLeafKey = rsaLeafKey,
+                    CaBundleDer = bundle
+                };
+            }
+
+            /// <summary>Creates a self-signed or issuer-signed ECDSA CA X.509v3 certificate with BasicConstraints cA=true.</summary>
+            /// <param name="subject">Distinguished Name string.</param>
+            /// <param name="key">Subject ECDSA key.</param>
+            /// <param name="hashAlg">Hash algorithm.</param>
+            /// <param name="issuer">Optional issuing CA certificate, or null for self-signed root.</param>
+            /// <param name="notBefore">Validity start UTC.</param>
+            /// <param name="notAfter">Validity end UTC.</param>
+            /// <param name="serial">Positive serial number.</param>
+            /// <returns>Issued CA certificate.</returns>
+            private static X509Certificate2 CreateCaCert(
+                string subject,
+                ECDsa key,
+                HashAlgorithmName hashAlg,
+                X509Certificate2? issuer,
+                DateTimeOffset notBefore,
+                DateTimeOffset notAfter,
+                int serial)
+            {
+                var req = new CertificateRequest(subject, key, hashAlg);
+                req.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+                byte[] ser = [(byte)(serial >> 8), (byte)(serial & 0xFF)];
+                if (issuer == null)
+                {
+                    return req.CreateSelfSigned(notBefore, notAfter);
+                }
+                using X509Certificate2 cert = req.Create(issuer, notBefore, notAfter, ser);
+                return cert.CopyWithPrivateKey(key);
+            }
+
+            /// <summary>Creates an issuer-signed ECDSA leaf X.509v3 certificate with DNS SANs for `*.basalt.os` and `pkg.basalt.os`.</summary>
+            /// <param name="subject">Subject Distinguished Name.</param>
+            /// <param name="key">Leaf ECDSA key.</param>
+            /// <param name="hashAlg">Hash algorithm.</param>
+            /// <param name="issuer">Issuing intermediate CA certificate with private key.</param>
+            /// <param name="notBefore">Validity start UTC.</param>
+            /// <param name="notAfter">Validity end UTC.</param>
+            /// <param name="serial">Positive serial number.</param>
+            /// <returns>Issued leaf certificate.</returns>
+            private static X509Certificate2 CreateLeafCert(
+                string subject,
+                ECDsa key,
+                HashAlgorithmName hashAlg,
+                X509Certificate2 issuer,
+                DateTimeOffset notBefore,
+                DateTimeOffset notAfter,
+                int serial)
+            {
+                var req = new CertificateRequest(subject, key, hashAlg);
+                req.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+                var san = new SubjectAlternativeNameBuilder();
+                san.AddDnsName("*.basalt.os");
+                san.AddDnsName("pkg.basalt.os");
+                req.CertificateExtensions.Add(san.Build());
+                byte[] ser = [(byte)(serial >> 8), (byte)(serial & 0xFF)];
+                return req.Create(issuer, notBefore, notAfter, ser);
+            }
+
+            /// <summary>Creates a self-signed or issuer-signed RSA-2048 CA X.509v3 certificate using SHA-256 PKCS#1 v1.5.</summary>
+            /// <param name="subject">Distinguished Name string.</param>
+            /// <param name="key">Subject RSA key.</param>
+            /// <param name="issuer">Optional issuing CA certificate, or null for self-signed root.</param>
+            /// <param name="notBefore">Validity start UTC.</param>
+            /// <param name="notAfter">Validity end UTC.</param>
+            /// <param name="serial">Positive serial number.</param>
+            /// <returns>Issued RSA CA certificate.</returns>
+            private static X509Certificate2 CreateRsaCaCert(
+                string subject,
+                RSA key,
+                X509Certificate2? issuer,
+                DateTimeOffset notBefore,
+                DateTimeOffset notAfter,
+                int serial)
+            {
+                var req = new CertificateRequest(subject, key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+                req.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+                byte[] ser = [(byte)(serial >> 8), (byte)(serial & 0xFF)];
+                if (issuer == null)
+                {
+                    return req.CreateSelfSigned(notBefore, notAfter);
+                }
+                using X509Certificate2 cert = req.Create(issuer, notBefore, notAfter, ser);
+                return cert.CopyWithPrivateKey(key);
+            }
+
+            /// <summary>Creates an issuer-signed RSA-2048 leaf X.509v3 certificate using SHA-256 PKCS#1 v1.5 with DNS SANs.</summary>
+            /// <param name="subject">Subject Distinguished Name.</param>
+            /// <param name="key">Leaf RSA key.</param>
+            /// <param name="issuer">Issuing intermediate CA certificate with private key.</param>
+            /// <param name="notBefore">Validity start UTC.</param>
+            /// <param name="notAfter">Validity end UTC.</param>
+            /// <param name="serial">Positive serial number.</param>
+            /// <returns>Issued RSA leaf certificate.</returns>
+            private static X509Certificate2 CreateRsaLeafCert(
+                string subject,
+                RSA key,
+                X509Certificate2 issuer,
+                DateTimeOffset notBefore,
+                DateTimeOffset notAfter,
+                int serial)
+            {
+                var req = new CertificateRequest(subject, key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+                req.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+                var san = new SubjectAlternativeNameBuilder();
+                san.AddDnsName("*.basalt.os");
+                san.AddDnsName("pkg.basalt.os");
+                req.CertificateExtensions.Add(san.Build());
+                byte[] ser = [(byte)(serial >> 8), (byte)(serial & 0xFF)];
+                return req.Create(issuer, notBefore, notAfter, ser);
+            }
         }
 
         /// <summary>Writes one plaintext TLS record into <paramref name="dst"/>.</summary>

@@ -2,7 +2,7 @@ package Basalt.Sip.Network
 
 import Basalt.Sip.Common
 
-/// Pure-G# RFC 8446 TLS 1.3 client supporting X25519 key exchange, Ed25519 X.509v3 certificate verification, TLS_CHACHA20_POLY1305_SHA256 (0x1303), and TLS_AES_128_GCM_SHA256 (0x1301).
+/// Pure-G# RFC 8446 TLS 1.3 client supporting X25519 key exchange, WebPKI X.509v3 certificate chain verification (Ed25519, ECDSA P-256, ECDSA P-384, RSA-PSS), TLS_CHACHA20_POLY1305_SHA256 (0x1303), and TLS_AES_128_GCM_SHA256 (0x1301).
 public shared class Tls13Client {
     /// Virtual mapping base for the 64 KB TLS record and handshake staging VMO.
     private const WorkVaddr uint64 = 0x0000008001060000UL
@@ -16,11 +16,11 @@ public shared class Tls13Client {
     /// Offset inside WorkVaddr for outbound TLS record assembly (20 KB).
     private const OffTxBuf uint64 = 0x5000UL
 
-    /// Offset inside WorkVaddr for reassembled server handshake messages (24 KB).
+    /// Offset inside WorkVaddr for reassembled server handshake messages (16 KB, disjoint from HttpScratchVaddr at 0xE000).
     private const OffHsBuf uint64 = 0xA000UL
 
-    /// Maximum reassembled server handshake buffer capacity in bytes.
-    private const HsBufMax uint32 = 24576U
+    /// Maximum reassembled server handshake buffer capacity in bytes (16 KB).
+    private const HsBufMax uint32 = 16384U
 
     /// Negotiated TLS 1.3 cipher suite (0x1303 = ChaCha20-Poly1305, 0x1301 = AES-128-GCM).
     public var NegotiatedCipher uint16 = 0U
@@ -97,9 +97,6 @@ public shared class Tls13Client {
     /// Reusable 8-byte HKDF finished label buffer.
     private var _hkdfFinLbl[]uint8 = [8]uint8{}
 
-    /// Reusable 64-byte CertificateVerify Ed25519 signature buffer.
-    private var _cvSig[]uint8 = [64]uint8{}
-
     /// Reusable 98-byte CertificateVerify signed context prefix buffer.
     private var _cvPrefix[]uint8 = [98]uint8{}
 
@@ -150,9 +147,6 @@ public shared class Tls13Client {
 
     /// Reusable 32-byte server handshake traffic secret buffer.
     private var _sHsTraffic[]uint8 = [32]uint8{}
-
-    /// Reusable 32-byte verified leaf certificate Ed25519 public key buffer.
-    private var _leafPub[]uint8 = [32]uint8{}
 
     /// Reusable 32-byte SHA-256 transcript hash through Certificate.
     private var _thCert[]uint8 = [32]uint8{}
@@ -218,13 +212,13 @@ public shared class Tls13Client {
         }
     }
 
-    /// Connects TCP and performs a full authenticated RFC 8446 TLS 1.3 handshake with X.509v3 Ed25519 chain and SAN verification.
+    /// Connects IPv4 TCP and performs a full authenticated RFC 8446 TLS 1.3 handshake with WebPKI X.509v3 chain and SAN verification.
     /// @param dstIp Destination IPv4 address.
     /// @param dstPort Destination TCP port (e.g. 443).
     /// @param sniAddr Mapped readable virtual address of the UTF-8 SNI hostname.
     /// @param sniLen Exact byte length of the SNI hostname (1..253).
-    /// @param rootCaPub 32-byte trusted Ed25519 Root CA public key.
-    /// @param flags Optional InputNetworkProtocol.NetFlagForce* cipher selection flags.
+    /// @param rootCaPub 32-byte trusted Ed25519 Root CA public key (fallback or explicit pin).
+    /// @param flags Optional InputNetworkProtocol.NetFlag* selection flags.
     /// @returns RpcOk on verified handshake, or RpcErrTlsUntrustedCert / RpcErrTlsHostnameMismatch / RpcErrTlsHandshakeFailed / RpcErrIo.
     public func ConnectHandshake(
         dstIp uint32,
@@ -237,6 +231,46 @@ public shared class Tls13Client {
         if !EnsureInitialized() || sniLen == 0U || sniLen > 253U {
             return SipServiceProtocol.RpcErrInvalid
         }
+        if !TcpConnection.Connect(dstIp, IpStackState.AllocEphemeralPort(), dstPort) {
+            return SipServiceProtocol.RpcErrIo
+        }
+        return RunConnectedHandshake(sniAddr, sniLen, rootCaPub, flags)
+    }
+
+    /// Connects IPv6 TCP and performs a full authenticated RFC 8446 TLS 1.3 handshake with WebPKI X.509v3 chain and SAN verification.
+    /// @param dstHi Upper 64 bits of destination IPv6 address.
+    /// @param dstLo Lower 64 bits of destination IPv6 address.
+    /// @param dstPort Destination TCP port (e.g. 443).
+    /// @param sniAddr Mapped readable virtual address of the UTF-8 SNI hostname.
+    /// @param sniLen Exact byte length of the SNI hostname (1..253).
+    /// @param rootCaPub 32-byte trusted Ed25519 Root CA public key (fallback or explicit pin).
+    /// @param flags Optional InputNetworkProtocol.NetFlag* selection flags.
+    /// @returns RpcOk on verified handshake, or an explicit negative RPC error code.
+    public func ConnectHandshakeIpv6(
+        dstHi uint64,
+        dstLo uint64,
+        dstPort uint16,
+        sniAddr uint64,
+        sniLen uint32,
+        rootCaPub[]uint8,
+        flags uint32
+    ) int32 {
+        if !EnsureInitialized() || sniLen == 0U || sniLen > 253U {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        if !TcpConnection.ConnectIpv6(dstHi, dstLo, IpStackState.AllocEphemeralPort(), dstPort) {
+            return SipServiceProtocol.RpcErrIo
+        }
+        return RunConnectedHandshake(sniAddr, sniLen, rootCaPub, flags)
+    }
+
+    /// Executes the RFC 8446 TLS 1.3 handshake over an already-connected slot-0 TCP stream.
+    /// @param sniAddr Mapped readable virtual address of the UTF-8 SNI hostname.
+    /// @param sniLen Exact byte length of the SNI hostname.
+    /// @param rootCaPub 32-byte fallback or pinned Ed25519 Root CA public key.
+    /// @param flags Request flags controlling cipher suite selection and Root CA pinning.
+    /// @returns RpcOk on verified handshake, or an explicit negative RPC error code.
+    private func RunConnectedHandshake(sniAddr uint64, sniLen uint32, rootCaPub[]uint8, flags uint32) int32 {
         NegotiatedCipher = 0U
         _readSeq = 0UL
         _writeSeq = 0UL
@@ -245,10 +279,6 @@ public shared class Tls13Client {
         _eof = false
         _appUnreadOff = 0U
         _appUnreadLen = 0U
-
-        if !TcpConnection.Connect(dstIp, IpStackState.AllocEphemeralPort(), dstPort) {
-            return SipServiceProtocol.RpcErrIo
-        }
 
         GenerateEntropy32(0x4B455931UL, _clientPriv)
         GenerateEntropy32(0x524E4431UL, _clientRandom)
@@ -376,7 +406,15 @@ public shared class Tls13Client {
                     TcpConnection.Close()
                     return SipServiceProtocol.RpcErrTlsHandshakeFailed
                 }
-                let certSt = ProcessCertificateMsg(msgAddr + 4UL, bodyLen, rootCaPub, sniAddr, sniLen, _leafPub)
+                let forcePinned = (flags & InputNetworkProtocol.NetFlagPinnedRootKey) != 0U
+                let certSt = X509WebPkiVerifier.VerifyTlsCertificateList(
+                    msgAddr + 4UL,
+                    bodyLen,
+                    rootCaPub,
+                    forcePinned,
+                    sniAddr,
+                    sniLen
+                )
                 if certSt != SipServiceProtocol.RpcOk {
                     TcpConnection.Close()
                     return certSt
@@ -389,7 +427,7 @@ public shared class Tls13Client {
                     return SipServiceProtocol.RpcErrTlsHandshakeFailed
                 }
                 Sha256And512.TranscriptSnapshot(_thCert)
-                if !VerifyCertificateVerify(msgAddr + 4UL, bodyLen, _leafPub, _thCert) {
+                if !VerifyCertificateVerify(msgAddr + 4UL, bodyLen, _thCert) {
                     TcpConnection.Close()
                     return SipServiceProtocol.RpcErrTlsHandshakeFailed
                 }
@@ -653,10 +691,14 @@ public shared class Tls13Client {
         pos = pos + 8U
 
         IpStackState.WriteBe16(dst + uint64(pos), 0x000DU)
-        IpStackState.WriteBe16(dst + uint64(pos + 2U), 4U)
-        IpStackState.WriteBe16(dst + uint64(pos + 4U), 2U)
+        IpStackState.WriteBe16(dst + uint64(pos + 2U), 12U)
+        IpStackState.WriteBe16(dst + uint64(pos + 4U), 10U)
         IpStackState.WriteBe16(dst + uint64(pos + 6U), 0x0807U)
-        pos = pos + 8U
+        IpStackState.WriteBe16(dst + uint64(pos + 8U), 0x0403U)
+        IpStackState.WriteBe16(dst + uint64(pos + 10U), 0x0503U)
+        IpStackState.WriteBe16(dst + uint64(pos + 12U), 0x0804U)
+        IpStackState.WriteBe16(dst + uint64(pos + 14U), 0x0805U)
+        pos = pos + 16U
 
         IpStackState.WriteBe16(dst + uint64(pos), 0x002BU)
         IpStackState.WriteBe16(dst + uint64(pos + 2U), 3U)
@@ -766,71 +808,21 @@ public shared class Tls13Client {
         return sawTls13 && sawKeyShare
     }
 
-    /// Parses the TLS 1.3 Certificate message body and verifies the leaf X.509v3 certificate against <paramref name="rootCaPub"/> and <paramref name="sniAddr"/>.
-    /// @param bodyAddr Virtual address of the Certificate message body (after 4-byte handshake header).
-    /// @param bodyLen Byte length of the Certificate message body.
-    /// @param rootCaPub 32-byte trusted Ed25519 Root CA public key.
-    /// @param sniAddr Expected SNI hostname address.
-    /// @param sniLen Expected SNI hostname length.
-    /// @param outLeafPub 32-byte destination array for the verified leaf public key.
-    /// @returns RpcOk, RpcErrTlsUntrustedCert, or RpcErrTlsHostnameMismatch.
-    private func ProcessCertificateMsg(
-        bodyAddr uint64,
-        bodyLen uint32,
-        rootCaPub[]uint8,
-        sniAddr uint64,
-        sniLen uint32,
-        outLeafPub[]uint8
-    ) int32 {
-        if bodyLen < 10U {
-            return SipServiceProtocol.RpcErrTlsUntrustedCert
-        }
-        let ctxLen = uint32(SipAbi.ReadU8(bodyAddr))
-        var pos = 1U + ctxLen
-        if (pos + 3U) > bodyLen {
-            return SipServiceProtocol.RpcErrTlsUntrustedCert
-        }
-        let listLen = ReadBe24Addr(bodyAddr + uint64(pos))
-        pos = pos + 3U
-        if listLen < 5U || (pos + listLen) > bodyLen {
-            return SipServiceProtocol.RpcErrTlsUntrustedCert
-        }
-        let certLen = ReadBe24Addr(bodyAddr + uint64(pos))
-        pos = pos + 3U
-        if certLen < 64U || (pos + certLen + 2U) > bodyLen {
-            return SipServiceProtocol.RpcErrTlsUntrustedCert
-        }
-        return X509Ed25519Verifier.VerifyLeafCert(
-            bodyAddr + uint64(pos),
-            certLen,
-            rootCaPub,
-            sniAddr,
-            sniLen,
-            outLeafPub
-        )
-    }
-
-    /// Verifies the RFC 8446 Section 4.4.3 Ed25519 CertificateVerify signature over the handshake transcript hash <paramref name="thCert"/>.
+    /// Verifies the RFC 8446 Section 4.4.3 CertificateVerify signature (Ed25519, ECDSA P-256/P-384, or RSA-PSS) over the handshake transcript hash <paramref name="thCert"/>.
     /// @param bodyAddr Virtual address of CertificateVerify body (after 4-byte handshake header).
     /// @param bodyLen Byte length of CertificateVerify body.
-    /// @param leafPub 32-byte verified leaf Ed25519 public key.
     /// @param thCert 32-byte SHA-256 transcript hash through Certificate.
-    /// @returns True when the Ed25519 CertificateVerify signature is valid.
-    private func VerifyCertificateVerify(bodyAddr uint64, bodyLen uint32, leafPub[]uint8, thCert[]uint8) bool {
-        if bodyLen != 68U {
+    /// @returns True when the CertificateVerify signature matches the verified leaf certificate key.
+    private func VerifyCertificateVerify(bodyAddr uint64, bodyLen uint32, thCert[]uint8) bool {
+        if bodyLen < 6U {
             return false
         }
         let scheme = IpStackState.ReadBe16(bodyAddr + 0UL)
-        let sigLen = IpStackState.ReadBe16(bodyAddr + 2UL)
-        if scheme != 0x0807U || sigLen != 64U {
+        let sigLen = uint32(IpStackState.ReadBe16(bodyAddr + 2UL))
+        if sigLen == 0U || (4U + sigLen) != bodyLen {
             return false
         }
         var i int32 = 0
-        while i < 64 {
-            _cvSig[i] = SipAbi.ReadU8(bodyAddr + 4UL + uint64(i))
-            i = i + 1
-        }
-        i = 0
         while i < 64 {
             _cvPrefix[i] = 0x20U
             i = i + 1
@@ -869,7 +861,7 @@ public shared class Tls13Client {
         _cvPrefix[95] = 0x66U
         _cvPrefix[96] = 0x79U
         _cvPrefix[97] = 0x00U
-        return Curve25519AndEd25519.Ed25519VerifyTwoParts(leafPub, _cvPrefix, 98, thCert, 32, _cvSig)
+        return X509WebPkiVerifier.VerifyLeafTlsCertificateVerify(scheme, _cvPrefix, thCert, bodyAddr + 4UL, sigLen)
     }
 
     /// Reads one TLS record from TCP into <see cref="OffRecBuf"/>, decrypting AEAD ciphertext and stripping inner padding when encryption is active.

@@ -398,6 +398,152 @@ public shared class Sha256And512 {
         WriteDigest256Array(_sha256AddrSt, outDigest)
     }
 
+    /// Computes SHA-256 over two contiguous byte arrays <paramref name="part1"/> and <paramref name="part2"/> into <paramref name="outDigest"/> (32 bytes).
+    /// @param part1 First source byte array.
+    /// @param len1 Byte length of <paramref name="part1"/>.
+    /// @param part2 Second source byte array.
+    /// @param len2 Byte length of <paramref name="part2"/>.
+    /// @param outDigest 32-byte destination array.
+    public func Sha256TwoParts(part1[]uint8, len1 int32, part2[]uint8, len2 int32, outDigest[]uint8) void {
+        EnsureTables()
+        InitSha256State(_sha256ArrSt)
+        var bufLen int32 = 0
+        var i int32 = 0
+        while i < len1 {
+            _padBlock[bufLen] = part1[i]
+            bufLen = bufLen + 1
+            if bufLen == 64 {
+                CompressSha256Array(_sha256ArrSt, _padBlock, 0)
+                bufLen = 0
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < len2 {
+            _padBlock[bufLen] = part2[i]
+            bufLen = bufLen + 1
+            if bufLen == 64 {
+                CompressSha256Array(_sha256ArrSt, _padBlock, 0)
+                bufLen = 0
+            }
+            i = i + 1
+        }
+        var p = bufLen
+        while p < 64 {
+            _padBlock[p] = 0U
+            p = p + 1
+        }
+        _padBlock[bufLen] = 0x80U
+        if bufLen >= 56 {
+            CompressSha256Array(_sha256ArrSt, _padBlock, 0)
+            p = 0
+            while p < 64 {
+                _padBlock[p] = 0U
+                p = p + 1
+            }
+        }
+        WriteBe64Array(_padBlock, 56, uint64(len1 + len2) * 8UL)
+        CompressSha256Array(_sha256ArrSt, _padBlock, 0)
+        WriteDigest256Array(_sha256ArrSt, outDigest)
+    }
+
+    /// Computes SHA-384 over <paramref name="len"/> bytes at mapped virtual address <paramref name="addr"/> into <paramref name="outDigest"/> (48 bytes).
+    /// @param addr Mapped readable virtual address.
+    /// @param len Exact byte length to hash.
+    /// @param outDigest 48-byte destination array.
+    public func Sha384Addr(addr uint64, len uint32, outDigest[]uint8) void {
+        EnsureTables()
+        InitSha384State(_sha512St)
+        var bufLen int32 = 0
+        var pos uint32 = 0U
+        while pos < len {
+            _padBlock[bufLen] = SipAbi.ReadU8(addr + uint64(pos))
+            bufLen = bufLen + 1
+            pos = pos + 1U
+            if bufLen == 128 {
+                CompressSha512Array(_sha512St, _padBlock, 0)
+                bufLen = 0
+            }
+        }
+        FinalizeSha384State(_sha512St, bufLen, uint64(len), outDigest)
+    }
+
+    /// Computes SHA-384 over two byte arrays <paramref name="part1"/> and <paramref name="part2"/> into <paramref name="outDigest"/> (48 bytes).
+    /// @param part1 First source byte array.
+    /// @param len1 Byte length of <paramref name="part1"/>.
+    /// @param part2 Second source byte array.
+    /// @param len2 Byte length of <paramref name="part2"/>.
+    /// @param outDigest 48-byte destination array.
+    public func Sha384TwoParts(part1[]uint8, len1 int32, part2[]uint8, len2 int32, outDigest[]uint8) void {
+        EnsureTables()
+        InitSha384State(_sha512St)
+        var bufLen int32 = 0
+        var i int32 = 0
+        while i < len1 {
+            _padBlock[bufLen] = part1[i]
+            bufLen = bufLen + 1
+            if bufLen == 128 {
+                CompressSha512Array(_sha512St, _padBlock, 0)
+                bufLen = 0
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < len2 {
+            _padBlock[bufLen] = part2[i]
+            bufLen = bufLen + 1
+            if bufLen == 128 {
+                CompressSha512Array(_sha512St, _padBlock, 0)
+                bufLen = 0
+            }
+            i = i + 1
+        }
+        FinalizeSha384State(_sha512St, bufLen, uint64(len1 + len2), outDigest)
+    }
+
+    /// Initializes a 64-bit state array with the FIPS 180-4 SHA-384 initial vector.
+    /// @param st 8-word SHA-384 state array.
+    private func InitSha384State(st[]uint64) void {
+        st[0] = 0xCBBB9D5DC1059ED8UL
+        st[1] = 0x629A292A367CD507UL
+        st[2] = 0x9159015A3070DD17UL
+        st[3] = 0x152FECD8F70E5939UL
+        st[4] = 0x67332667FFC00B31UL
+        st[5] = 0x8EB44A8768581511UL
+        st[6] = 0xDB0C2E0D64F98FA7UL
+        st[7] = 0x47B5481DBEFA4FA4UL
+    }
+
+    /// Finalizes a streaming SHA-384 state into a 48-byte big-endian digest.
+    /// @param st 8-word SHA-384 state array.
+    /// @param bufLen Number of buffered bytes in <see cref="_padBlock"/>.
+    /// @param totalBytes Cumulative input message length in bytes.
+    /// @param outDigest 48-byte destination array.
+    private func FinalizeSha384State(st[]uint64, bufLen int32, totalBytes uint64, outDigest[]uint8) void {
+        var p = bufLen
+        while p < 128 {
+            _padBlock[p] = 0U
+            p = p + 1
+        }
+        _padBlock[bufLen] = 0x80U
+        if bufLen >= 112 {
+            CompressSha512Array(st, _padBlock, 0)
+            p = 0
+            while p < 128 {
+                _padBlock[p] = 0U
+                p = p + 1
+            }
+        }
+        WriteBe64Array(_padBlock, 112, totalBytes >> 61)
+        WriteBe64Array(_padBlock, 120, totalBytes << 3)
+        CompressSha512Array(st, _padBlock, 0)
+        var i int32 = 0
+        while i < 6 {
+            WriteBe64Array(outDigest, i * 8, st[i])
+            i = i + 1
+        }
+    }
+
     /// Computes SHA-384 over <paramref name="len"/> bytes in <paramref name="msg"/> into <paramref name="outDigest"/> (48 bytes).
     /// @param msg Source byte array.
     /// @param off Starting offset inside <paramref name="msg"/>.
