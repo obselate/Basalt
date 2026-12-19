@@ -3,9 +3,9 @@
   "metrics": {
     "frozenSyscallCount": 15,
     "baseSipCount": 7,
-    "compiledAssemblyCount": 34,
+    "compiledAssemblyCount": 35,
     "hostTestSuiteCount": 25,
-    "trackedProjectCount": 35
+    "trackedProjectCount": 36
   },
   "baseEspFiles": [
     "AHCI.EXE",
@@ -54,6 +54,12 @@
       "tier": "tool",
       "baseEspBinary": "",
       "role": "Deterministic NativeAOT kernel and SIP builder, Authenticode and ML-DSA-65 signer, and GPT/FAT32 packer"
+    },
+    {
+      "path": "tools/Basalt.Sdk.Cli/Basalt.Sdk.Cli.csproj",
+      "tier": "tool",
+      "baseEspBinary": "",
+      "role": "External Basalt developer CLI (basalt-sdk new, build, pack, sign, keygen, and run over declarative basalt.pkg.json)"
     },
     {
       "path": "tools/Basalt.Verify/Basalt.Verify.csproj",

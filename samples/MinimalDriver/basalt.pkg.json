@@ -1,0 +1,11 @@
+{
+  "id": "sample.minimal-driver",
+  "version": "1.0.0",
+  "kind": "service",
+  "profile": "zero-gc",
+  "service_tag": "BLK.SAMP",
+  "auto_start": true,
+  "project": "MinimalDriver.csproj",
+  "output_exe": "MINDRV.EXE",
+  "capabilities": ["pci.comms", "storage.app"]
+}

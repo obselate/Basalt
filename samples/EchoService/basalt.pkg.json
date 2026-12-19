@@ -1,0 +1,11 @@
+{
+  "id": "sample.echo-service",
+  "version": "1.0.0",
+  "kind": "service",
+  "profile": "zero-gc",
+  "service_tag": "SVC.ECHO",
+  "auto_start": true,
+  "project": "EchoService.gsproj",
+  "output_exe": "ECHOSVC.EXE",
+  "capabilities": ["storage.app"]
+}

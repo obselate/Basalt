@@ -10,4 +10,7 @@
     <Deterministic>true</Deterministic>
     <Optimize>true</Optimize>
   </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Basalt.Sdk.Cli" />
+  </ItemGroup>
 </Project>
