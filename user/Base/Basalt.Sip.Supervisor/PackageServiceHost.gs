@@ -44,11 +44,11 @@ public shared class PackageServiceHost {
     /// Virtual base address for foreground `KindApp` 4 KB tracked PE section-VMO handle table.
     private const AppTrackedHandlesBase uint64 = 0x0000008020168000UL
 
-    /// Default hierarchical 4 KB physical frame quota enforced on foreground `KindApp` tasks (16 MB).
-    private const AppMaxFrames uint64 = 4096UL
+    /// Default hierarchical 4 KB physical frame quota enforced on foreground `KindApp` tasks (32 MB).
+    private const AppMaxFrames uint64 = 8192UL
 
     /// Default hierarchical live capability handle quota enforced on foreground `KindApp` tasks.
-    private const AppMaxHandles uint64 = 128UL
+    private const AppMaxHandles uint64 = 256UL
 
     /// Default hierarchical live thread quota enforced on foreground `KindApp` tasks.
     private const AppMaxThreads uint64 = 16UL

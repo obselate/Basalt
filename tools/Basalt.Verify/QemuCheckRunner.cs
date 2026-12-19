@@ -37,6 +37,12 @@ namespace Basalt.Verify
             string seedHex,
             string expectedSha256)
         {
+            if (runMode == "full-bcl")
+            {
+                RunFullBclAppsCheck(repoRoot);
+                return;
+            }
+
             string bootCfg = runMode switch
             {
                 "early-boot" => $"root=KERNCHK profile=early-boot seed={seedHex}",
@@ -1309,9 +1315,168 @@ namespace Basalt.Verify
                 "https://pkg.basalt.os/v1/index.json",
                 "/users/default/work/usbnet_pkg.json");
             RunBaseBpkgPersistenceCheck(repoRoot);
+            RunFullBclAppsCheck(repoRoot);
             RunBaseUsbInstallerAndSecureBootCheck(repoRoot);
             RunBaseHwCheckReadOnlyCheck(repoRoot);
             RunBaseAcpiS5PowerOffCheck(repoRoot);
+        }
+
+        /// <summary>Builds and packs dual-arch Full-BCL C# and F# sample `.bpkg` v2 bundles via `Basalt.Sdk.Cli`, installs both over TLS 1.3 HTTPS onto immutable Base OS in QEMU, executes both live inside isolated Ring-3 `KindApp` tasks, and verifies real GC + `FSharp.Core` + `Basalt.Sdk` persisted output and clean teardown.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        private static void RunFullBclAppsCheck(string repoRoot)
+        {
+            string sdkCliDll = Path.Combine(repoRoot, "tools", "Basalt.Sdk.Cli", "bin", "Release", "net11.0", "Basalt.Sdk.Cli.dll");
+            string bundlesDir = Path.Combine(repoRoot, "artifacts", "pkgs", "bundles");
+            Directory.CreateDirectory(bundlesDir);
+
+            string csStage = Path.Combine(repoRoot, "artifacts", "pkgs", "bcl-cs-stage");
+            string fsStage = Path.Combine(repoRoot, "artifacts", "pkgs", "bcl-fs-stage");
+            string csSample = Path.Combine(repoRoot, "samples", "FullBclCSharpApp");
+            string fsSample = Path.Combine(repoRoot, "samples", "FullBclFSharpApp");
+            string csBpkg = Path.Combine(bundlesDir, "basalt.sample-bcl-cs-1.0.0.bpkg");
+            string fsBpkg = Path.Combine(bundlesDir, "basalt.sample-bcl-fs-1.0.0.bpkg");
+
+            ProcessRunner.RunChecked("dotnet", [sdkCliDll, "build", csSample, "--arch", "both", "--out", csStage], repoRoot);
+            ProcessRunner.RunChecked("dotnet", [sdkCliDll, "pack", csSample, "--stage", csStage, "--out", csBpkg, "--official-test-key"], repoRoot);
+            ProcessRunner.RunChecked("dotnet", [sdkCliDll, "build", fsSample, "--arch", "both", "--out", fsStage], repoRoot);
+            ProcessRunner.RunChecked("dotnet", [sdkCliDll, "pack", fsSample, "--stage", fsStage, "--out", fsBpkg, "--official-test-key"], repoRoot);
+
+            PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(csStage, "bin", "x64", "BCLCS.EXE"), 8 * 1024 * 1024, expectedMachine: 0x8664);
+            PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(csStage, "bin", "arm64", "BCLCS.EXE"), 8 * 1024 * 1024, expectedMachine: 0xAA64);
+            PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(fsStage, "bin", "x64", "BCLFS.EXE"), 8 * 1024 * 1024, expectedMachine: 0x8664);
+            PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(fsStage, "bin", "arm64", "BCLFS.EXE"), 8 * 1024 * 1024, expectedMachine: 0xAA64);
+
+            string baseEsp = Path.Combine(repoRoot, "artifacts", "basalt-base-esp.img");
+            string nvmeImg = Path.Combine(repoRoot, "artifacts", "basalt-full-bcl-nvme.img");
+            string ovmfCode = "/usr/share/edk2/x64/OVMF_CODE.4m.fd";
+            string ovmfVarsSrc = "/usr/share/edk2/x64/OVMF_VARS.4m.fd";
+            string ovmfVarsDst = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.full-bcl.fd");
+            string serialLog = Path.Combine(repoRoot, "artifacts", "serial-full-bcl.log");
+            string qmpSock = Path.Combine(repoRoot, "artifacts", "qmp-full-bcl.sock");
+            File.Copy(ovmfVarsSrc, ovmfVarsDst, overwrite: true);
+            using (FileStream fs = File.Create(nvmeImg))
+            {
+                fs.SetLength(64L * 1024L * 1024L);
+            }
+            foreach (string p in new[] { serialLog, qmpSock })
+            {
+                if (File.Exists(p))
+                {
+                    File.Delete(p);
+                }
+            }
+
+            bool useKvm = File.Exists("/dev/kvm");
+            using (var ioHarness = new QemuIoPeerHarness(repoRoot, enableHidQmp: false))
+            {
+                var psi = new ProcessStartInfo("qemu-system-x86_64")
+                {
+                    WorkingDirectory = repoRoot,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false
+                };
+                string[] args =
+                [
+                    "-nodefaults", "-display", "none", "-vga", "std", "-monitor", "none", "-no-reboot",
+                    "-machine", "q35,kernel-irqchip=split,i8042=off", "-smp", "4", "-m", "512M",
+                    "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
+                    "-drive", $"if=pflash,format=raw,file={ovmfVarsDst}",
+                    "-drive", $"if=none,id=esp,format=raw,readonly=on,file={baseEsp}",
+                    "-device", "virtio-blk-pci,drive=esp,bootindex=1",
+                    "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
+                    "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
+                    "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                    "-device", "qemu-xhci,id=xhci,msix=on",
+                    "-device", "usb-kbd,bus=xhci.0",
+                    "-netdev", $"socket,id=net0,udp=127.0.0.1:{ioHarness.HostPort},localaddr=127.0.0.1:{ioHarness.QemuPort}",
+                    "-device", "e1000e,netdev=net0,rombar=0",
+                    "-qmp", $"unix:{qmpSock},server=on,wait=off",
+                    "-serial", $"file:{serialLog}", "-boot", "strict=on",
+                    "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                    "-accel", useKvm ? "kvm" : "tcg",
+                    "-cpu", useKvm ? "host,+x2apic,+tsc-deadline" : "max"
+                ];
+                foreach (string a in args)
+                {
+                    psi.ArgumentList.Add(a);
+                }
+
+                Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) for Full-BCL C# and F# live Ring-3 execution...");
+                using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start QEMU for Full-BCL check");
+                proc.StandardInput.Close();
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+                try
+                {
+                    WaitForSerialMarker(proc, serialLog, "[PASS] BOOT_READY", 20000);
+                    SendQmpCommandLines(qmpSock, [
+                        "net dhcp",
+                        "pkg install https://pkg.basalt.os/pkgs/basalt.sample-bcl-cs-1.0.0.bpkg"
+                    ]);
+                    ioHarness.WaitForHttpsResponses(1, 30000);
+                    Thread.Sleep(2500);
+                    SendQmpCommandLines(qmpSock, [
+                        "pkg run basalt.sample-bcl-cs"
+                    ]);
+                    Thread.Sleep(2500);
+                    SendQmpCommandLines(qmpSock, [
+                        "pkg install https://pkg.basalt.os/pkgs/basalt.sample-bcl-fs-1.0.0.bpkg"
+                    ]);
+                    ioHarness.WaitForHttpsResponses(2, 35000);
+                    Thread.Sleep(3000);
+                    SendQmpCommandLines(qmpSock, [
+                        "pkg run basalt.sample-bcl-fs",
+                        "volume sync",
+                        "system halt"
+                    ]);
+                    if (!proc.WaitForExit(20000))
+                    {
+                        proc.Kill(entireProcessTree: true);
+                        throw new InvalidOperationException("Full-BCL QEMU run did not halt cleanly");
+                    }
+                    proc.WaitForExit();
+                    if (proc.ExitCode != 33)
+                    {
+                        Console.Error.WriteLine(File.ReadAllText(serialLog));
+                        throw new InvalidOperationException($"Full-BCL QEMU run expected exit 33, got {proc.ExitCode}");
+                    }
+                }
+                finally
+                {
+                    if (!proc.HasExited)
+                    {
+                        proc.Kill(entireProcessTree: true);
+                    }
+                    if (File.Exists(qmpSock))
+                    {
+                        File.Delete(qmpSock);
+                    }
+                }
+            }
+
+            List<TelemetryEvent> ev = TelemetryParser.Parse(File.ReadAllText(serialLog));
+            AssertCommonEarlyBootEvents(ev, "full-bcl");
+            if (TelemetryParser.RequirePass(ev, "boot", "root_handoff").GetUInt64("images_verified") != 7)
+            {
+                throw new InvalidOperationException("Full-BCL run expected images_verified=7 on Base OS ESP");
+            }
+            AssertAuditEvent(TelemetryParser.RequirePass(ev, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+
+            byte[] disk = ReadDiskPrefixBytes(nvmeImg, 32 * 1024 * 1024);
+            ReadOnlySpan<byte> diskSpan = disk.AsSpan();
+            if (diskSpan.IndexOf("FULLBCL_CS sum=220"u8) < 0)
+            {
+                Console.Error.WriteLine(File.ReadAllText(serialLog));
+                throw new InvalidOperationException("Full-BCL C# app did not persist expected 'FULLBCL_CS sum=220' result to /apps/basalt.sample-bcl-cs/result.txt");
+            }
+            if (diskSpan.IndexOf("FULLBCL_FS result=42"u8) < 0)
+            {
+                Console.Error.WriteLine(File.ReadAllText(serialLog));
+                throw new InvalidOperationException("Full-BCL F# app did not persist expected 'FULLBCL_FS result=42' result to /apps/basalt.sample-bcl-fs/result.txt");
+            }
+            Console.WriteLine("[VERIFY] QEMU Full-BCL C# (GC+LINQ+Basalt.Sdk) and F# (FSharp.Core+GC+Basalt.Sdk) live Ring-3 execution ok (images_verified=7, exit=33)");
         }
 
         /// <summary>Verifies real OVMF SMM UEFI Secure Boot enrollment, 1-byte tamper blocking, non-destructive USB-to-NVMe dual-boot install preserving Windows partitions and bootmgfw.efi, signed cold NVMe boot with Boot005A NVRAM registration, and automatic A/B Slot B fallback.</summary>

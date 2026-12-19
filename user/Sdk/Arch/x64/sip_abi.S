@@ -12,6 +12,11 @@ __modules_a:
 __modules_z:
     .quad 0
 
+.section .bss,"bw"
+.p2align 3
+.Lsip_boot_ep:
+    .quad 0
+
 .text
 
 .extern SipMain
@@ -22,6 +27,7 @@ __modules_z:
 SipStart:
     mov r12, rdi
     mov r13, rsi
+    mov qword ptr [rip + .Lsip_boot_ep], rdi
     and rsp, -16
     sub rsp, 32
     lea rcx, [rip + __modules_a]
@@ -36,6 +42,15 @@ SipStart:
     call r11
 .Lsip_trap:
     ud2
+
+.global SipGetBootstrapEndpoint
+SipGetBootstrapEndpoint:
+    mov rax, qword ptr [rip + .Lsip_boot_ep]
+    ret
+
+.global SipSetStdioAddress
+SipSetStdioAddress:
+    ret
 
 .global SipSyscall6
 SipSyscall6:

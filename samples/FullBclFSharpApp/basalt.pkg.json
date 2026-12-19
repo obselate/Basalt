@@ -1,0 +1,10 @@
+{
+  "id": "basalt.sample-bcl-fs",
+  "version": "1.0.0",
+  "kind": "app",
+  "profile": "full-bcl",
+  "auto_start": false,
+  "project": "Basalt.Sample.FullBclFSharp.fsproj",
+  "output_exe": "BCLFS.EXE",
+  "capabilities": ["storage.app"]
+}

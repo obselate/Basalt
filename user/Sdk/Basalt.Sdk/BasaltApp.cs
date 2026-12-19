@@ -93,6 +93,14 @@ namespace Basalt.Sdk
         /// <summary>Gets the optional scoped `/apps/&lt;id&gt;` filesystem client when `storage.app` is granted, or null.</summary>
         public BasaltFs AppFs => _appFs;
 
+        /// <summary>Performs the standard Supervisor `KindApp` bootstrap handshake on the current task's initial bootstrap endpoint.</summary>
+        /// <param name="app">Receives the initialized <see cref="BasaltApp"/> instance on success, or null on failure.</param>
+        /// <returns>True when the bootstrap handshake succeeded and the 8 KB `KindAppStdio` magic matched.</returns>
+        public static bool TryAttachCurrent(out BasaltApp app)
+        {
+            return TryAttach(BasaltAbi.GetBootstrapEndpoint(), out app);
+        }
+
         /// <summary>Performs the standard Supervisor `KindApp` bootstrap handshake on <paramref name="ctrlEp"/>.</summary>
         /// <param name="ctrlEp">Bootstrap control endpoint handle passed to `SipMain`.</param>
         /// <param name="app">Receives the initialized <see cref="BasaltApp"/> instance on success, or null on failure.</param>
@@ -165,6 +173,7 @@ namespace Basalt.Sdk
             }
 
             ServiceSession dirSession = ServiceSession.Attach(dirEp, mappedDir, ownsEndpoint: true);
+            BasaltAbi.SetStdioAddress(mappedStdio);
             app = new BasaltApp(
                 ctrlEp,
                 stdioVmo,
@@ -372,6 +381,7 @@ namespace Basalt.Sdk
             }
             if (_stdioVmo != 0UL)
             {
+                BasaltAbi.SetStdioAddress(0UL);
                 if (_stdioAddr != 0UL)
                 {
                     _ = BasaltAbi.VmoUnmap(0UL, _stdioVmo, _stdioAddr, 0UL, KindAppStdio.StdioVmoBytes);

@@ -290,6 +290,28 @@ namespace Basalt.Kernel.Tests
                 PackageManifestConfig bundleCfg = PackageManifestConfig.Load(Path.Combine(bundleDir, "basalt.pkg.json"));
                 Assert(bundleCfg.Id == "acme.cli-bundle" && bundleCfg.Kind == "bundle" && bundleCfg.Components.Count == 1, "Scaffolded bundle basalt.pkg.json mismatch");
 
+                string fsAppDir = Path.Combine(tempRoot, "fsapp");
+                TemplateScaffolder.Scaffold("app", fsAppDir, "acme.fs-demo", "fs", tempRoot);
+                PackageManifestConfig fsCfg = PackageManifestConfig.Load(Path.Combine(fsAppDir, "basalt.pkg.json"));
+                Assert(fsCfg.Id == "acme.fs-demo" && fsCfg.Kind == "app" && fsCfg.Profile == "full-bcl", "Scaffolded F# app must default to full-bcl");
+                Assert(File.Exists(Path.Combine(fsAppDir, "Program.fs")) && File.Exists(Path.Combine(fsAppDir, "Acme.FsDemo.fsproj")), "Scaffolded F# project files missing");
+
+                string csBclDir = Path.Combine(tempRoot, "csbcl");
+                TemplateScaffolder.Scaffold("app", csBclDir, "acme.cs-bcl", "cs", tempRoot, "full-bcl");
+                PackageManifestConfig csBclCfg = PackageManifestConfig.Load(Path.Combine(csBclDir, "basalt.pkg.json"));
+                Assert(csBclCfg.Profile == "full-bcl" && File.ReadAllText(Path.Combine(csBclDir, "Program.cs")).Contains("TryAttachCurrent", StringComparison.Ordinal), "Scaffolded Full-BCL C# app mismatch");
+
+                bool rejectedZeroGcFs = false;
+                try
+                {
+                    TemplateScaffolder.Scaffold("app", Path.Combine(tempRoot, "badfs"), "acme.bad-fs", "fs", tempRoot, "zero-gc");
+                }
+                catch (InvalidOperationException)
+                {
+                    rejectedZeroGcFs = true;
+                }
+                Assert(rejectedZeroGcFs, "F# scaffold with zero-gc profile must fail");
+
                 string stageDir = Path.Combine(tempRoot, "stage");
                 string x64Dir = Path.Combine(stageDir, "bin", "x64");
                 Directory.CreateDirectory(x64Dir);

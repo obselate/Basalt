@@ -57,7 +57,7 @@ namespace Basalt.Sdk.Cli
             }
         }
 
-        /// <summary>Handles `basalt-sdk new app|service|driver|bundle &lt;dir&gt; --id &lt;pub.name&gt; [--lang cs|gs]`.</summary>
+        /// <summary>Handles `basalt-sdk new app|service|driver|bundle &lt;dir&gt; --id &lt;pub.name&gt; [--lang cs|fs|gs] [--profile zero-gc|full-bcl]`.</summary>
         /// <param name="args">CLI arguments.</param>
         /// <param name="sdkRoot">Resolved Basalt SDK root path.</param>
         /// <returns>Exit code `0` on success.</returns>
@@ -65,14 +65,16 @@ namespace Basalt.Sdk.Cli
         {
             if (args.Length < 3)
             {
-                throw new InvalidOperationException("Usage: basalt-sdk new app|service|driver|bundle <dir> --id <pub.name> [--lang cs|gs]");
+                throw new InvalidOperationException("Usage: basalt-sdk new app|service|driver|bundle <dir> --id <pub.name> [--lang cs|fs|gs] [--profile zero-gc|full-bcl]");
             }
             string template = args[1].ToLowerInvariant();
             string targetDir = Path.GetFullPath(args[2]);
             string pkgId = ReadFlag(args, "--id", defaultValue: "local.sample");
             string lang = ReadFlag(args, "--lang", defaultValue: "cs").ToLowerInvariant();
-            TemplateScaffolder.Scaffold(template, targetDir, pkgId, lang, sdkRoot);
-            Console.WriteLine($"[BASALT-SDK] Created {template} ({lang}) package '{pkgId}' in {targetDir}");
+            string defaultProfile = lang == "fs" ? "full-bcl" : "zero-gc";
+            string profile = ReadFlag(args, "--profile", defaultValue: defaultProfile).ToLowerInvariant();
+            TemplateScaffolder.Scaffold(template, targetDir, pkgId, lang, sdkRoot, profile);
+            Console.WriteLine($"[BASALT-SDK] Created {template} ({lang}, profile={profile}) package '{pkgId}' in {targetDir}");
             return 0;
         }
 
@@ -104,7 +106,8 @@ namespace Basalt.Sdk.Cli
             string defaultOut = Path.Combine(stageDir, $"{cfg.Id}-{cfg.Version}.bpkg");
             string outFile = Path.GetFullPath(ReadFlag(args, "--out", defaultValue: defaultOut));
             string keyFile = ReadFlag(args, "--key", defaultValue: string.Empty);
-            int bytes = BundlePackerAndRunner.PackBundle(projDir, cfg, stageDir, outFile, keyFile);
+            bool officialTestKey = HasFlag(args, "--official-test-key");
+            int bytes = BundlePackerAndRunner.PackBundle(projDir, cfg, stageDir, outFile, keyFile, 1800000100UL, officialTestKey);
             Console.WriteLine($"[BASALT-SDK] Packed signed .bpkg v2 '{outFile}' ({bytes} bytes)");
             return 0;
         }
@@ -221,11 +224,27 @@ namespace Basalt.Sdk.Cli
             return defaultValue;
         }
 
+        /// <summary>Returns true when a boolean CLI flag is present in <paramref name="args"/>.</summary>
+        /// <param name="args">CLI arguments.</param>
+        /// <param name="flagName">Flag name including leading dashes.</param>
+        /// <returns>True when present.</returns>
+        private static bool HasFlag(string[] args, string flagName)
+        {
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (string.Equals(args[i], flagName, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         /// <summary>Prints concise CLI usage summary to standard output.</summary>
         private static void PrintUsage()
         {
             Console.WriteLine("Basalt SDK CLI (basalt-sdk)");
-            Console.WriteLine("  basalt-sdk new app|service|driver|bundle <dir> --id <pub.name> [--lang cs|gs]");
+            Console.WriteLine("  basalt-sdk new app|service|driver|bundle <dir> --id <pub.name> [--lang cs|fs|gs] [--profile zero-gc|full-bcl]");
             Console.WriteLine("  basalt-sdk build [<dir>] [--arch x64|arm64|both] [--out <dir>]");
             Console.WriteLine("  basalt-sdk pack [<dir>] [--stage <dir>] [--out <file.bpkg>] [--key <keyfile>]");
             Console.WriteLine("  basalt-sdk sign <in.bpkg> --key <keyfile> [--out <out.bpkg>]");

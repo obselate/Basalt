@@ -3,25 +3,46 @@ using System.IO;
 
 namespace Basalt.Sdk.Cli
 {
-    /// <summary>Scaffolds ready-to-build out-of-tree Basalt package templates (`app`, `service`, `driver`, `bundle`) in C# or G#.</summary>
+    /// <summary>Scaffolds ready-to-build out-of-tree Basalt package templates (`app`, `service`, `driver`, `bundle`) in C#, F#, or G#.</summary>
     internal static class TemplateScaffolder
     {
         /// <summary>Creates a new Basalt package project directory containing `basalt.pkg.json`, project file, and starter source code.</summary>
         /// <param name="templateKind">Template kind (`app`, `service`, `driver`, or `bundle`).</param>
         /// <param name="targetDir">Destination project directory path.</param>
         /// <param name="packageId">Normalized `&lt;publisher&gt;.&lt;name&gt;` package identifier.</param>
-        /// <param name="language">Source language (`cs` or `gs`).</param>
+        /// <param name="language">Source language (`cs`, `fs`, or `gs`).</param>
         /// <param name="sdkRoot">Absolute path to the Basalt SDK repository root.</param>
         internal static void Scaffold(string templateKind, string targetDir, string packageId, string language, string sdkRoot)
+        {
+            string defaultProfile = language == "fs" ? "full-bcl" : "zero-gc";
+            Scaffold(templateKind, targetDir, packageId, language, sdkRoot, defaultProfile);
+        }
+
+        /// <summary>Creates a new Basalt package project directory with an explicit runtime profile (`zero-gc` or `full-bcl`).</summary>
+        /// <param name="templateKind">Template kind (`app`, `service`, `driver`, or `bundle`).</param>
+        /// <param name="targetDir">Destination project directory path.</param>
+        /// <param name="packageId">Normalized `&lt;publisher&gt;.&lt;name&gt;` package identifier.</param>
+        /// <param name="language">Source language (`cs`, `fs`, or `gs`).</param>
+        /// <param name="sdkRoot">Absolute path to the Basalt SDK repository root.</param>
+        /// <param name="profile">Execution profile (`zero-gc` or `full-bcl`).</param>
+        internal static void Scaffold(string templateKind, string targetDir, string packageId, string language, string sdkRoot, string profile)
         {
             PackageManifestConfig.ValidatePackageId(packageId);
             if (templateKind != "app" && templateKind != "service" && templateKind != "driver" && templateKind != "bundle")
             {
                 throw new InvalidOperationException($"Unsupported template '{templateKind}' (expected app, service, driver, or bundle)");
             }
-            if (language != "cs" && language != "gs")
+            if (language != "cs" && language != "fs" && language != "gs")
             {
-                throw new InvalidOperationException($"Unsupported language '{language}' (expected cs or gs)");
+                throw new InvalidOperationException($"Unsupported language '{language}' (expected cs, fs, or gs)");
+            }
+            if (profile != "zero-gc" && profile != "full-bcl")
+            {
+                throw new InvalidOperationException($"Unsupported profile '{profile}' (expected zero-gc or full-bcl)");
+            }
+            if (language == "fs" && profile != "full-bcl")
+            {
+                throw new InvalidOperationException("F# packages require --profile full-bcl");
             }
 
             Directory.CreateDirectory(targetDir);
@@ -33,14 +54,15 @@ namespace Basalt.Sdk.Cli
             if (templateKind == "bundle")
             {
                 string compDir = Path.Combine(targetDir, "ServiceA");
-                Scaffold("service", compDir, packageId, language, sdkRoot);
-                string compProj = language == "gs" ? $"ServiceA/{projectName}.gsproj" : $"ServiceA/{projectName}.csproj";
+                Scaffold("service", compDir, packageId, language, sdkRoot, profile);
+                string ext = language == "gs" ? ".gsproj" : (language == "fs" ? ".fsproj" : ".csproj");
+                string compProj = $"ServiceA/{projectName}{ext}";
                 string bundleJson =
                     "{\n" +
                     $"  \"id\": \"{packageId}\",\n" +
                     "  \"version\": \"1.0.0\",\n" +
                     "  \"kind\": \"bundle\",\n" +
-                    "  \"profile\": \"zero-gc\",\n" +
+                    $"  \"profile\": \"{profile}\",\n" +
                     "  \"auto_start\": true,\n" +
                     "  \"components\": [\n" +
                     "    {\n" +
@@ -57,10 +79,14 @@ namespace Basalt.Sdk.Cli
                 return;
             }
 
-            string projFile = language == "gs" ? $"{projectName}.gsproj" : $"{projectName}.csproj";
+            string projFile = language == "gs"
+                ? $"{projectName}.gsproj"
+                : (language == "fs" ? $"{projectName}.fsproj" : $"{projectName}.csproj");
             string projXml = language == "gs"
                 ? BuildGsProjXml(propsPath, targetsPath, projectName)
-                : BuildCsProjXml(propsPath, targetsPath, projectName);
+                : (language == "fs"
+                    ? BuildFsProjXml(propsPath, targetsPath, projectName)
+                    : BuildCsProjXml(propsPath, targetsPath, projectName, profile));
             File.WriteAllText(Path.Combine(targetDir, projFile), projXml);
 
             if (language == "gs")
@@ -69,11 +95,19 @@ namespace Basalt.Sdk.Cli
                     Path.Combine(targetDir, "Program.gs"),
                     BuildGsSource(projectName, templateKind));
             }
+            else if (language == "fs")
+            {
+                File.WriteAllText(
+                    Path.Combine(targetDir, "Program.fs"),
+                    BuildFsSource(templateKind));
+            }
             else
             {
                 File.WriteAllText(
                     Path.Combine(targetDir, "Program.cs"),
-                    BuildCsSource(projectName, templateKind));
+                    profile == "full-bcl"
+                        ? BuildCsFullBclSource(projectName, templateKind)
+                        : BuildCsSource(projectName, templateKind));
             }
 
             string manifestKind = templateKind == "app" ? "app" : "service";
@@ -89,7 +123,7 @@ namespace Basalt.Sdk.Cli
                 $"  \"id\": \"{packageId}\",\n" +
                 "  \"version\": \"1.0.0\",\n" +
                 $"  \"kind\": \"{manifestKind}\",\n" +
-                "  \"profile\": \"zero-gc\",\n" +
+                $"  \"profile\": \"{profile}\",\n" +
                 svcField +
                 $"  \"auto_start\": {autoStart},\n" +
                 $"  \"project\": \"{projFile}\",\n" +
@@ -147,18 +181,44 @@ namespace Basalt.Sdk.Cli
         /// <param name="propsPath">Path to `Basalt.Sdk.props`.</param>
         /// <param name="targetsPath">Path to `Basalt.Sdk.targets`.</param>
         /// <param name="assemblyName">Target assembly and root namespace name.</param>
+        /// <param name="profile">Execution profile (`zero-gc` or `full-bcl`).</param>
         /// <returns>MSBuild XML contents.</returns>
-        private static string BuildCsProjXml(string propsPath, string targetsPath, string assemblyName)
+        private static string BuildCsProjXml(string propsPath, string targetsPath, string assemblyName, string profile)
         {
+            string outType = profile == "full-bcl" ? "    <OutputType>Exe</OutputType>\n" : string.Empty;
             return
                 "<Project Sdk=\"Microsoft.NET.Sdk\">\n" +
                 $"  <Import Project=\"{propsPath}\" />\n" +
                 "  <PropertyGroup>\n" +
+                outType +
+                $"    <BasaltProfile>{profile}</BasaltProfile>\n" +
                 $"    <AssemblyName>{assemblyName}</AssemblyName>\n" +
                 $"    <RootNamespace>{assemblyName}</RootNamespace>\n" +
                 "    <Nullable>disable</Nullable>\n" +
                 "    <ImplicitUsings>disable</ImplicitUsings>\n" +
                 "  </PropertyGroup>\n" +
+                $"  <Import Project=\"{targetsPath}\" />\n" +
+                "</Project>\n";
+        }
+
+        /// <summary>Builds a minimal F# `.fsproj` targeting the Full-BCL profile and importing `Basalt.Sdk.props` and `Basalt.Sdk.targets`.</summary>
+        /// <param name="propsPath">Path to `Basalt.Sdk.props`.</param>
+        /// <param name="targetsPath">Path to `Basalt.Sdk.targets`.</param>
+        /// <param name="assemblyName">Target assembly name.</param>
+        /// <returns>MSBuild XML contents.</returns>
+        private static string BuildFsProjXml(string propsPath, string targetsPath, string assemblyName)
+        {
+            return
+                "<Project Sdk=\"Microsoft.NET.Sdk\">\n" +
+                $"  <Import Project=\"{propsPath}\" />\n" +
+                "  <PropertyGroup>\n" +
+                "    <OutputType>Exe</OutputType>\n" +
+                "    <BasaltProfile>full-bcl</BasaltProfile>\n" +
+                $"    <AssemblyName>{assemblyName}</AssemblyName>\n" +
+                "  </PropertyGroup>\n" +
+                "  <ItemGroup>\n" +
+                "    <Compile Include=\"Program.fs\" />\n" +
+                "  </ItemGroup>\n" +
                 $"  <Import Project=\"{targetsPath}\" />\n" +
                 "</Project>\n";
         }
@@ -180,6 +240,66 @@ namespace Basalt.Sdk.Cli
                 "  </PropertyGroup>\n" +
                 $"  <Import Project=\"{targetsPath}\" />\n" +
                 "</Project>\n";
+        }
+
+        /// <summary>Generates minimal starter C# source code targeting the Full-BCL profile.</summary>
+        /// <param name="ns">Root namespace.</param>
+        /// <param name="templateKind">Template kind (`app`, `service`, or `driver`).</param>
+        /// <returns>Starter Full-BCL C# source code.</returns>
+        private static string BuildCsFullBclSource(string ns, string templateKind)
+        {
+            if (templateKind != "app")
+            {
+                return BuildCsSource(ns, templateKind);
+            }
+            return
+                "using System;\n" +
+                "using System.Collections.Generic;\n" +
+                "using Basalt.Sdk;\n\n" +
+                $"namespace {ns}\n" +
+                "{\n" +
+                "    /// <summary>Full-BCL foreground Basalt KindApp entry point.</summary>\n" +
+                "    public static class Program\n" +
+                "    {\n" +
+                "        /// <summary>Standard managed entry point hosted over the Basalt Ring-3 PAL.</summary>\n" +
+                "        /// <param name=\"args\">Command-line arguments.</param>\n" +
+                "        /// <returns>Zero on success.</returns>\n" +
+                "        public static int Main(string[] args)\n" +
+                "        {\n" +
+                "            _ = args;\n" +
+                "            if (!BasaltApp.TryAttachCurrent(out BasaltApp app)) { return 1; }\n" +
+                "            List<int> nums = new List<int> { 10, 20, 30 };\n" +
+                "            int total = 0;\n" +
+                "            foreach (int n in nums) { total += n; }\n" +
+                "            Console.WriteLine($\"hello from full-bcl csharp sum={total}\");\n" +
+                "            app.Exit(0);\n" +
+                "            app.Dispose();\n" +
+                "            return 0;\n" +
+                "        }\n" +
+                "    }\n" +
+                "}\n";
+        }
+
+        /// <summary>Generates minimal starter F# source code targeting the Full-BCL profile.</summary>
+        /// <param name="templateKind">Template kind (`app`, `service`, or `driver`).</param>
+        /// <returns>Starter F# source code.</returns>
+        private static string BuildFsSource(string templateKind)
+        {
+            _ = templateKind;
+            return
+                "open System\n" +
+                "open Basalt.Sdk\n\n" +
+                "[<EntryPoint>]\n" +
+                "let main _argv =\n" +
+                "    let mutable app : BasaltApp = null\n" +
+                "    if not (BasaltApp.TryAttachCurrent(&app)) then\n" +
+                "        1\n" +
+                "    else\n" +
+                "        let sum = [ 1; 2; 3; 4; 5 ] |> List.map (fun x -> x * 2) |> List.sum\n" +
+                "        Console.WriteLine($\"hello from basalt fsharp sum={sum}\")\n" +
+                "        app.Exit(0)\n" +
+                "        app.Dispose()\n" +
+                "        0\n";
         }
 
         /// <summary>Generates minimal starter C# source code for the requested template kind.</summary>

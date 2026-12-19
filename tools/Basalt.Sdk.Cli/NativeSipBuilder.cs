@@ -27,6 +27,7 @@ namespace Basalt.Sdk.Cli
             string ilcPath = ResolveIlcPath();
             string objDir = Path.Combine(outDir, "obj");
             Directory.CreateDirectory(objDir);
+            bool isFullBcl = string.Equals(cfg.Profile, "full-bcl", StringComparison.Ordinal);
 
             EnsureSdkPrerequisitesBuilt(sdkRoot);
 
@@ -41,13 +42,29 @@ namespace Basalt.Sdk.Cli
 
             string sipAbiX64Obj = Path.Combine(objDir, "sip_abi_x64.obj");
             string sipAbiArm64Obj = Path.Combine(objDir, "sip_abi_arm64.obj");
-            if (buildX64)
+            string[] palX64Objs = null;
+            string[] palArm64Objs = null;
+            if (isFullBcl)
             {
-                AssembleSipAbi(sdkRoot, isArm64: false, sipAbiX64Obj);
+                if (buildX64)
+                {
+                    palX64Objs = BuildPalObjects(sdkRoot, isArm64: false, objDir);
+                }
+                if (buildArm64)
+                {
+                    palArm64Objs = BuildPalObjects(sdkRoot, isArm64: true, objDir);
+                }
             }
-            if (buildArm64)
+            else
             {
-                AssembleSipAbi(sdkRoot, isArm64: true, sipAbiArm64Obj);
+                if (buildX64)
+                {
+                    AssembleSipAbi(sdkRoot, isArm64: false, sipAbiX64Obj);
+                }
+                if (buildArm64)
+                {
+                    AssembleSipAbi(sdkRoot, isArm64: true, sipAbiArm64Obj);
+                }
             }
 
             List<(string projRel, string exeName)> targets = new List<(string, string)>();
@@ -92,20 +109,27 @@ namespace Basalt.Sdk.Cli
                     Directory.CreateDirectory(outX64Dir);
                     string outObj = Path.Combine(objDir, asmName + ".x64.obj");
                     string outExe = Path.Combine(outX64Dir, exeName);
-                    CompileAndLinkZeroGc(
-                        ilcPath,
-                        isArm64: false,
-                        dllPath,
-                        extraDlls,
-                        sipHeapDll,
-                        sipRuntimeDll,
-                        zeroCoreDll,
-                        sysRuntimeDll,
-                        sysInteropDll,
-                        outObj,
-                        sipAbiX64Obj,
-                        outExe,
-                        projectDir);
+                    if (isFullBcl)
+                    {
+                        CompileAndLinkFullBcl(ilcPath, isArm64: false, dllPath, extraDlls, sipHeapDll, outObj, palX64Objs, outExe, projectDir);
+                    }
+                    else
+                    {
+                        CompileAndLinkZeroGc(
+                            ilcPath,
+                            isArm64: false,
+                            dllPath,
+                            extraDlls,
+                            sipHeapDll,
+                            sipRuntimeDll,
+                            zeroCoreDll,
+                            sysRuntimeDll,
+                            sysInteropDll,
+                            outObj,
+                            sipAbiX64Obj,
+                            outExe,
+                            projectDir);
+                    }
                 }
 
                 if (buildArm64)
@@ -114,20 +138,27 @@ namespace Basalt.Sdk.Cli
                     Directory.CreateDirectory(outArm64Dir);
                     string outObj = Path.Combine(objDir, asmName + ".arm64.obj");
                     string outExe = Path.Combine(outArm64Dir, exeName);
-                    CompileAndLinkZeroGc(
-                        ilcPath,
-                        isArm64: true,
-                        dllPath,
-                        extraDlls,
-                        sipHeapDll,
-                        sipRuntimeDll,
-                        zeroCoreDll,
-                        sysRuntimeDll,
-                        sysInteropDll,
-                        outObj,
-                        sipAbiArm64Obj,
-                        outExe,
-                        projectDir);
+                    if (isFullBcl)
+                    {
+                        CompileAndLinkFullBcl(ilcPath, isArm64: true, dllPath, extraDlls, sipHeapDll, outObj, palArm64Objs, outExe, projectDir);
+                    }
+                    else
+                    {
+                        CompileAndLinkZeroGc(
+                            ilcPath,
+                            isArm64: true,
+                            dllPath,
+                            extraDlls,
+                            sipHeapDll,
+                            sipRuntimeDll,
+                            zeroCoreDll,
+                            sysRuntimeDll,
+                            sysInteropDll,
+                            outObj,
+                            sipAbiArm64Obj,
+                            outExe,
+                            projectDir);
+                    }
                 }
             }
         }
@@ -233,6 +264,220 @@ namespace Basalt.Sdk.Cli
                 "/WX"
             ];
             RunProcess("lld-link", linkArgs, workDir);
+        }
+
+        /// <summary>Compiles the Ring-3 Full-BCL PAL assembly and C11 sources for <paramref name="isArm64"/> with `-Wall -Wextra -Werror`.</summary>
+        /// <param name="sdkRoot">Basalt SDK repository root.</param>
+        /// <param name="isArm64">True for ARM64, false for x64.</param>
+        /// <param name="objDir">Intermediate object output directory.</param>
+        /// <returns>Array of compiled PAL COFF object file paths.</returns>
+        private static string[] BuildPalObjects(string sdkRoot, bool isArm64, string objDir)
+        {
+            string archDir = isArm64 ? "arm64" : "x64";
+            string triple = isArm64 ? "aarch64-pc-windows-msvc" : "x86_64-pc-windows-msvc";
+            string palDir = Path.Combine(sdkRoot, "user", "Sdk", "Pal");
+            string entryAsm = Path.Combine(palDir, "arch", archDir, "pal_entry.S");
+            string memC = Path.Combine(palDir, "basalt_pal_mem.c");
+            string syncC = Path.Combine(palDir, "basalt_pal_sync.c");
+
+            string entryObj = Path.Combine(objDir, $"pal_entry_{archDir}.obj");
+            string memObj = Path.Combine(objDir, $"basalt_pal_mem_{archDir}.obj");
+            string syncObj = Path.Combine(objDir, $"basalt_pal_sync_{archDir}.obj");
+
+            RunProcess("clang", ["--target=" + triple, "-Werror", "-x", "assembler", "-c", entryAsm, "-o", entryObj], sdkRoot);
+            RunProcess(
+                "clang",
+                ["--target=" + triple, "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-O2", "-Wall", "-Wextra", "-Werror", "-c", memC, "-o", memObj],
+                sdkRoot);
+            RunProcess(
+                "clang",
+                ["--target=" + triple, "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-O2", "-Wall", "-Wextra", "-Werror", "-c", syncC, "-o", syncObj],
+                sdkRoot);
+            return [entryObj, memObj, syncObj];
+        }
+
+        /// <summary>Runs `ilc 11.0.0` against the full `.NET 11` NativeAOT BCL runtime pack and links a Ring-3 Full-BCL PE32+ executable over the Basalt PAL.</summary>
+        /// <param name="ilcPath">Path to `ilc` executable.</param>
+        /// <param name="isArm64">True for ARM64, false for x64.</param>
+        /// <param name="appDll">Compiled managed entry assembly path (C#, F#, or G#).</param>
+        /// <param name="extraDlls">Public SDK DLL paths.</param>
+        /// <param name="sipHeapDll">Path to `Basalt.Sip.Heap.dll`.</param>
+        /// <param name="outObj">Destination native object path.</param>
+        /// <param name="palObjs">Compiled Basalt PAL object paths.</param>
+        /// <param name="outExe">Destination PE32+ executable path.</param>
+        /// <param name="workDir">Working directory for spawned tools.</param>
+        private static void CompileAndLinkFullBcl(
+            string ilcPath,
+            bool isArm64,
+            string appDll,
+            List<string> extraDlls,
+            string sipHeapDll,
+            string outObj,
+            string[] palObjs,
+            string outExe,
+            string workDir)
+        {
+            string arch = isArm64 ? "arm64" : "x64";
+            string packBase = ResolveNativeAotRuntimePack(arch);
+            string natDir = Path.Combine(packBase, "native");
+            string fwDir = Path.Combine(packBase, "lib", "net11.0");
+            string winApisPath = ResolveWindowsApisTxt();
+
+            List<string> rspLines = new List<string> { appDll };
+            HashSet<string> seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                Path.GetFileName(appDll)
+            };
+
+            string appBinDir = Path.GetDirectoryName(appDll) ?? workDir;
+            foreach (string dll in Directory.GetFiles(appBinDir, "*.dll"))
+            {
+                string fileName = Path.GetFileName(dll);
+                if (seenNames.Add(fileName))
+                {
+                    rspLines.Add("-r:" + dll);
+                }
+            }
+            foreach (string dll in extraDlls)
+            {
+                string fileName = Path.GetFileName(dll);
+                if (File.Exists(dll) && seenNames.Add(fileName))
+                {
+                    rspLines.Add("-r:" + dll);
+                }
+            }
+            if (File.Exists(sipHeapDll) && seenNames.Add(Path.GetFileName(sipHeapDll)))
+            {
+                rspLines.Add("-r:" + sipHeapDll);
+            }
+
+            string[] privateNativeDlls =
+            [
+                "System.Private.CoreLib.dll",
+                "System.Private.Reflection.Execution.dll",
+                "System.Private.StackTraceMetadata.dll",
+                "System.Private.TypeLoader.dll"
+            ];
+            foreach (string dllName in privateNativeDlls)
+            {
+                string full = Path.Combine(natDir, dllName);
+                if (File.Exists(full) && seenNames.Add(dllName))
+                {
+                    rspLines.Add("-r:" + full);
+                }
+            }
+
+            string[] fwDlls = Directory.GetFiles(fwDir, "*.dll");
+            Array.Sort(fwDlls, StringComparer.Ordinal);
+            foreach (string dll in fwDlls)
+            {
+                string fileName = Path.GetFileName(dll);
+                if (seenNames.Add(fileName))
+                {
+                    rspLines.Add("-r:" + dll);
+                }
+            }
+
+            rspLines.AddRange(
+            [
+                "--initassembly:System.Private.CoreLib",
+                "--initassembly:System.Private.TypeLoader",
+                "--initassembly:System.Private.Reflection.Execution",
+                "--generateunmanagedentrypoints:System.Private.CoreLib,HIDDEN",
+                "--directpinvokelist:" + winApisPath,
+                "--directpinvoke:sip_abi",
+                "--runtimeopt:gcConcurrent=0",
+                "--feature:System.Globalization.Invariant=true",
+                "--feature:System.Diagnostics.Tracing.EventSource.IsSupported=false",
+                "--feature:System.Diagnostics.StackTrace.IsSupported=false",
+                "--feature:System.Resources.UseSystemResourceKeys=true",
+                "--feature:System.Diagnostics.Debugger.IsSupported=false",
+                "--feature:System.Runtime.InteropServices.BuiltInComInterop.IsSupported=false",
+                "--targetos:windows",
+                "--targetarch:" + arch,
+                isArm64 ? "--instruction-set:base" : "--instruction-set:base,-optimistic",
+                "--noinlinetls",
+                "--scanreflection",
+                "--singlewarn",
+                "--nosinglewarnassembly:" + Path.GetFileNameWithoutExtension(appDll),
+                "--dehydrate",
+                "--methodbodyfolding:all",
+                "--Os",
+                "--resilient",
+                "-o", outObj
+            ]);
+
+            string rspPath = outObj + ".ilc.rsp";
+            File.WriteAllLines(rspPath, rspLines);
+            RunProcess(ilcPath, ["@" + rspPath], workDir);
+
+            List<string> linkArgs = new List<string>
+            {
+                "/OPT:REF",
+                "/OPT:ICF",
+                outObj
+            };
+            linkArgs.AddRange(palObjs);
+            linkArgs.AddRange(
+            [
+                Path.Combine(natDir, "bootstrapper.obj"),
+                Path.Combine(natDir, "Runtime.WorkstationGC.lib"),
+                Path.Combine(natDir, "aotminipal.lib"),
+                Path.Combine(natDir, "eventpipe-disabled.lib"),
+                Path.Combine(natDir, "standalonegc-disabled.lib"),
+                Path.Combine(natDir, "Runtime.VxsortDisabled.lib"),
+                "/out:" + outExe,
+                "/subsystem:efi_application",
+                "/entry:PalStart",
+                "/nodefaultlib",
+                "/base:0x140000000",
+                "/Brepro",
+                "/WX"
+            ]);
+            RunProcess("lld-link", linkArgs.ToArray(), workDir);
+        }
+
+        /// <summary>Locates the cached `Microsoft.NETCore.App.Runtime.NativeAOT.win-{arch}` 11.0.0 runtime pack directory.</summary>
+        /// <param name="arch">Target architecture (`x64` or `arm64`).</param>
+        /// <returns>Path to `runtimes/win-{arch}` inside the NativeAOT runtime pack.</returns>
+        private static string ResolveNativeAotRuntimePack(string arch)
+        {
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string path = Path.Combine(
+                home,
+                ".nuget",
+                "packages",
+                $"microsoft.netcore.app.runtime.nativeaot.win-{arch}",
+                "11.0.0",
+                "runtimes",
+                $"win-{arch}");
+            if (!Directory.Exists(path))
+            {
+                throw new DirectoryNotFoundException(
+                    $"Missing NativeAOT runtime pack for win-{arch} at {path} (run dotnet restore build/Basalt.Toolchain.csproj)");
+            }
+            return path;
+        }
+
+        /// <summary>Locates the cached `WindowsAPIs.txt` direct P/Invoke list from `Microsoft.DotNet.ILCompiler` 11.0.0.</summary>
+        /// <returns>Absolute path to `WindowsAPIs.txt`.</returns>
+        private static string ResolveWindowsApisTxt()
+        {
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string path = Path.Combine(
+                home,
+                ".nuget",
+                "packages",
+                "microsoft.dotnet.ilcompiler",
+                "11.0.0",
+                "build",
+                "WindowsAPIs.txt");
+            if (!File.Exists(path))
+            {
+                throw new FileNotFoundException(
+                    $"Missing WindowsAPIs.txt at {path} (run dotnet restore build/Basalt.Toolchain.csproj)");
+            }
+            return path;
         }
 
         /// <summary>Resolves the assembly output name from an MSBuild project file.</summary>
