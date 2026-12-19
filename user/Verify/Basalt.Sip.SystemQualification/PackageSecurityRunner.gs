@@ -271,9 +271,25 @@ public shared class PackageSecurityRunner {
         }
         SipAbi.MemZero(PkgScratchBase, 4096UL)
         SipAbi.WriteU16(PkgScratchBase + 0x00UL, 0x5A4DU)
-        SipAbi.WriteU32(PkgScratchBase + 0x3CUL, 0x40U)
-        SipAbi.WriteU32(PkgScratchBase + 0x40UL, 0x00004550U)
-        SipAbi.WriteU16(PkgScratchBase + 0x44UL, 0x8664U)
+        SipAbi.WriteU32(PkgScratchBase + 0x3CUL, 0x80U)
+        SipAbi.WriteU32(PkgScratchBase + 0x80UL, 0x00004550U)
+        SipAbi.WriteU16(PkgScratchBase + 0x84UL, 0x8664U)
+        SipAbi.WriteU16(PkgScratchBase + 0x86UL, 2U)
+        SipAbi.WriteU16(PkgScratchBase + 0x94UL, 240U)
+        SipAbi.WriteU16(PkgScratchBase + 0x98UL, 0x020BU)
+        SipAbi.WriteU32(PkgScratchBase + 0xA8UL, 0x1000U)
+        SipAbi.WriteU64(PkgScratchBase + 0xB0UL, 0x0000000140000000UL)
+        SipAbi.WriteU32(PkgScratchBase + 0xD0UL, 0x2000U)
+        SipAbi.WriteU32(PkgScratchBase + 0xD4UL, 0x200U)
+        SipAbi.WriteU32(PkgScratchBase + 0x190UL, 0x100U)
+        SipAbi.WriteU32(PkgScratchBase + 0x194UL, 0x1000U)
+        SipAbi.WriteU32(PkgScratchBase + 0x198UL, 0x200U)
+        SipAbi.WriteU32(PkgScratchBase + 0x19CUL, 0x200U)
+        SipAbi.WriteU32(PkgScratchBase + 0x1ACUL, 0x60000020U)
+        SipAbi.WriteU32(PkgScratchBase + 0x1B8UL, 0x10000000U)
+        SipAbi.WriteU32(PkgScratchBase + 0x1BCUL, 0x2000U)
+        SipAbi.WriteU32(PkgScratchBase + 0x1D4UL, 0xC0000080U)
+        SipAbi.WriteU8(PkgScratchBase + 0x200UL, 0xC3U)
         SipAbi.MemoryFence()
         let _ = SipAbi.VmoUnmap(0UL, exeVmo, PkgScratchBase, 0UL, 4096UL)
 
@@ -323,7 +339,7 @@ public shared class PackageSecurityRunner {
             BpkgProtocol.DirOpPkgPackLocal,
             0U,
             ctx.AllocReqId(),
-            256UL,
+            1024UL,
             uint64(BpkgProtocol.KindApp) | (uint64(BpkgProtocol.CapStorageApp) << 32),
             0UL,
             0UL,
@@ -366,6 +382,33 @@ public shared class PackageSecurityRunner {
             let _ = SipAbi.CapRevoke(packVmo, 1UL)
             return 0xDEAD9208UL
         }
+
+        let badOutBuf = [32]uint8{}
+        var badExit uint64 = 0UL
+        var badLen uint64 = 0UL
+        var badFk uint64 = 0UL
+        var badFa uint64 = 0UL
+        let badPeSt = RunKindAppCheck(
+            ctx,
+            "local.devtool",
+            "",
+            "",
+            "",
+            badOutBuf,
+            32,
+            out badExit,
+            out badLen,
+            out badFk,
+            out badFa
+        )
+        SipHeap.Release(badOutBuf)
+        if badPeSt == SipServiceProtocol.RpcOk {
+            let _ = CallPkgRemove(ctx, "local.devtool", BpkgProtocol.PkgFlagPurgeAppData)
+            let _ = SipAbi.VmoUnmap(0UL, packVmo, PkgPackOutBase, 0UL, BpkgBufBytes)
+            let _ = SipAbi.CapRevoke(packVmo, 1UL)
+            return 0xDEAD920FUL
+        }
+
         if CallPkgRemove(ctx, "local.devtool", BpkgProtocol.PkgFlagPurgeAppData) != SipServiceProtocol.RpcOk {
             let _ = SipAbi.VmoUnmap(0UL, packVmo, PkgPackOutBase, 0UL, BpkgBufBytes)
             let _ = SipAbi.CapRevoke(packVmo, 1UL)
@@ -455,9 +498,25 @@ public shared class PackageSecurityRunner {
         }
         SipAbi.MemZero(PkgScratchBase, 4096UL)
         SipAbi.WriteU16(PkgScratchBase + 0x00UL, 0x5A4DU)
-        SipAbi.WriteU32(PkgScratchBase + 0x3CUL, 0x40U)
-        SipAbi.WriteU32(PkgScratchBase + 0x40UL, 0x00004550U)
-        SipAbi.WriteU16(PkgScratchBase + 0x44UL, 0x8664U)
+        SipAbi.WriteU32(PkgScratchBase + 0x3CUL, 0x80U)
+        SipAbi.WriteU32(PkgScratchBase + 0x80UL, 0x00004550U)
+        SipAbi.WriteU16(PkgScratchBase + 0x84UL, 0x8664U)
+        SipAbi.WriteU16(PkgScratchBase + 0x86UL, 2U)
+        SipAbi.WriteU16(PkgScratchBase + 0x94UL, 240U)
+        SipAbi.WriteU16(PkgScratchBase + 0x98UL, 0x020BU)
+        SipAbi.WriteU32(PkgScratchBase + 0xA8UL, 0x1000U)
+        SipAbi.WriteU64(PkgScratchBase + 0xB0UL, 0x0000000140000000UL)
+        SipAbi.WriteU32(PkgScratchBase + 0xD0UL, 0x2000U)
+        SipAbi.WriteU32(PkgScratchBase + 0xD4UL, 0x200U)
+        SipAbi.WriteU32(PkgScratchBase + 0x190UL, 0x100U)
+        SipAbi.WriteU32(PkgScratchBase + 0x194UL, 0x1000U)
+        SipAbi.WriteU32(PkgScratchBase + 0x198UL, 0x200U)
+        SipAbi.WriteU32(PkgScratchBase + 0x19CUL, 0x200U)
+        SipAbi.WriteU32(PkgScratchBase + 0x1ACUL, 0x60000020U)
+        SipAbi.WriteU32(PkgScratchBase + 0x1B8UL, 0x10000000U)
+        SipAbi.WriteU32(PkgScratchBase + 0x1BCUL, 0x2000U)
+        SipAbi.WriteU32(PkgScratchBase + 0x1D4UL, 0xC0000080U)
+        SipAbi.WriteU8(PkgScratchBase + 0x200UL, 0xC3U)
         SipAbi.MemoryFence()
         let _ = SipAbi.VmoUnmap(0UL, exeVmo, PkgScratchBase, 0UL, 4096UL)
 
@@ -2109,6 +2168,52 @@ public shared class PackageSecurityRunner {
             SipHeap.Release(outBuf)
             let _ = CallPkgRemove(ctx, "local.kvcli", BpkgProtocol.PkgFlagPurgeAppData)
             return 0xDEAD9278UL
+        }
+
+        let advSupSt = RunKindAppCheck(
+            ctx,
+            "local.kvcli",
+            "adv-sup",
+            "",
+            "",
+            outBuf,
+            64,
+            out exitCode,
+            out outLen,
+            out faultKind,
+            out faultAddr
+        )
+        let advSupMatch = TextBuf.EqualsIgnoreCase(outBuf, 0, 10, "adv-sup-ok")
+        if advSupSt != SipServiceProtocol.RpcOk ||
+            exitCode != 0UL ||
+            faultKind != 0UL ||
+            outLen != 11UL ||
+            !advSupMatch {
+            SipHeap.Release(outBuf)
+            let _ = CallPkgRemove(ctx, "local.kvcli", BpkgProtocol.PkgFlagPurgeAppData)
+            return 0xDEAD927BUL
+        }
+
+        let advStdioSt = RunKindAppCheck(
+            ctx,
+            "local.kvcli",
+            "adv-stdio",
+            "",
+            "",
+            outBuf,
+            64,
+            out exitCode,
+            out outLen,
+            out faultKind,
+            out faultAddr
+        )
+        if advStdioSt != SipServiceProtocol.RpcOk ||
+            exitCode != 0UL ||
+            faultKind != 0UL ||
+            outLen != uint64(KindAppStdio.StdoutMaxBytes) {
+            SipHeap.Release(outBuf)
+            let _ = CallPkgRemove(ctx, "local.kvcli", BpkgProtocol.PkgFlagPurgeAppData)
+            return 0xDEAD927CUL
         }
 
         let exec = CommandExecutor(ctx, 0UL, 0UL, 0UL, 2000000000UL, 0UL, 0UL)

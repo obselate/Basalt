@@ -729,6 +729,17 @@ namespace Basalt.Sip.Common
             return false;
         }
 
+        /// <summary>Receives one linearly transferred capability handle from <paramref name="ep"/> without blocking an untrusted client channel indefinitely.</summary>
+        /// <param name="ep">Receiver channel endpoint handle.</param>
+        /// <param name="outHandle">Receives the non-zero transferred capability handle.</param>
+        /// <returns>True when a handle was already queued in the endpoint inbox.</returns>
+        public static bool TryRecvHandleNonBlocking(ulong ep, out ulong outHandle)
+        {
+            outHandle = 0UL;
+            long st = SipAbi.HandleTransferRecv(ep, out outHandle);
+            return st == 0L && outHandle != 0UL;
+        }
+
         /// <summary>Receives one linearly transferred capability handle from <paramref name="ep"/>, blocking via WaitSetWait if empty.</summary>
         /// <param name="ep">Receiver channel endpoint handle.</param>
         /// <param name="outHandle">Receives the non-zero transferred capability handle.</param>

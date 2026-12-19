@@ -773,11 +773,11 @@ namespace Basalt.ImageBuilder
             {
                 return false;
             }
-            if (!TryDecodeEd448Point(pub57, 0, out (BigInteger X, BigInteger Y) aPt))
+            if (!TryDecodeEd448Point(pub57, 0, out (BigInteger X, BigInteger Y) aPt) || aPt.X.IsZero || aPt.Y.IsZero)
             {
                 return false;
             }
-            if (!TryDecodeEd448Point(sig114, 0, out (BigInteger X, BigInteger Y) rPt))
+            if (!TryDecodeEd448Point(sig114, 0, out (BigInteger X, BigInteger Y) rPt) || rPt.X.IsZero || rPt.Y.IsZero)
             {
                 return false;
             }

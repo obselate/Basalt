@@ -96,12 +96,32 @@ void basalt_pal_spin_unlock(volatile uint32_t *lock) {
     __atomic_store_n(lock, 0U, __ATOMIC_RELEASE);
 }
 
-static uint64_t align_up(uint64_t val, uint64_t align) {
-    return (val + align - 1ULL) & ~(align - 1ULL);
+static int try_align_up(uint64_t val, uint64_t align, uint64_t *out_val) {
+    if (align == 0ULL || (align & (align - 1ULL)) != 0ULL) {
+        return 0;
+    }
+    if (val > UINT64_MAX - (align - 1ULL)) {
+        return 0;
+    }
+    *out_val = (val + align - 1ULL) & ~(align - 1ULL);
+    return 1;
 }
 
 static uint64_t align_down(uint64_t val, uint64_t align) {
     return val & ~(align - 1ULL);
+}
+
+static int is_allowed_win_prot(uint32_t protect) {
+    uint32_t base = protect & 0xFFU;
+    if (base == PAL_PAGE_EXECUTE_READWRITE || base == 0x80U) {
+        return 0;
+    }
+    return base == PAL_PAGE_NOACCESS ||
+           base == PAL_PAGE_READONLY ||
+           base == PAL_PAGE_READWRITE ||
+           base == PAL_PAGE_WRITECOPY ||
+           base == PAL_PAGE_EXECUTE ||
+           base == PAL_PAGE_EXECUTE_READ;
 }
 
 static uint64_t win_prot_to_basalt(uint32_t protect) {
@@ -118,6 +138,35 @@ static uint64_t win_prot_to_basalt(uint32_t protect) {
     return BASALT_PROT_READ_WRITE;
 }
 
+static void release_region_and_commits_locked(uint64_t base) {
+    uint64_t r0 = base;
+    uint64_t r1 = base;
+    for (uint32_t i = 0; i < PAL_MAX_REGIONS; i++) {
+        if (g_regions[i].active && g_regions[i].base == base) {
+            r0 = g_regions[i].base;
+            r1 = r0 + g_regions[i].size;
+            g_regions[i].active = 0U;
+            break;
+        }
+    }
+    if (r1 <= r0) {
+        return;
+    }
+    for (uint32_t i = 0; i < PAL_MAX_COMMITS; i++) {
+        if (!g_commits[i].active) {
+            continue;
+        }
+        if (g_commits[i].base >= r0 && g_commits[i].base + g_commits[i].size <= r1) {
+            basalt_vmo_unmap(0ULL, g_commits[i].vmo, g_commits[i].base, 0ULL, g_commits[i].size);
+            basalt_cap_revoke(g_commits[i].vmo, 1ULL);
+            if (g_committed_bytes >= g_commits[i].size) {
+                g_committed_bytes -= g_commits[i].size;
+            }
+            g_commits[i].active = 0U;
+        }
+    }
+}
+
 void basalt_pal_mem_init(void) {
     g_va_cursor = PAL_VA_START;
     g_committed_bytes = 0;
@@ -125,10 +174,20 @@ void basalt_pal_mem_init(void) {
 }
 
 static uint64_t reserve_va_locked(uint64_t req_addr, uint64_t size, uint32_t protect) {
-    uint64_t aligned_size = align_up(size, PAL_ALLOC_GRANULARITY);
+    uint64_t aligned_size = 0ULL;
+    if (size == 0ULL || !try_align_up(size, PAL_ALLOC_GRANULARITY, &aligned_size) ||
+        aligned_size == 0ULL || aligned_size > (PAL_VA_END - PAL_VA_START)) {
+        return 0ULL;
+    }
     uint64_t candidate = req_addr != 0ULL ? align_down(req_addr, PAL_ALLOC_GRANULARITY) : g_va_cursor;
     if (candidate < PAL_VA_START || candidate + aligned_size > PAL_VA_END || candidate + aligned_size < candidate) {
+        if (req_addr != 0ULL) {
+            return 0ULL;
+        }
         candidate = g_va_cursor;
+        if (candidate < PAL_VA_START || candidate + aligned_size > PAL_VA_END || candidate + aligned_size < candidate) {
+            candidate = PAL_VA_START;
+        }
     }
     for (uint32_t pass = 0; pass < 2U; pass++) {
         bool clash = false;
@@ -140,11 +199,13 @@ static uint64_t reserve_va_locked(uint64_t req_addr, uint64_t size, uint32_t pro
             uint64_t r1 = r0 + g_regions[i].size;
             if (candidate < r1 && candidate + aligned_size > r0) {
                 clash = true;
-                candidate = align_up(r1, PAL_ALLOC_GRANULARITY);
+                if (!try_align_up(r1, PAL_ALLOC_GRANULARITY, &candidate)) {
+                    return 0ULL;
+                }
                 break;
             }
         }
-        if (!clash && candidate + aligned_size <= PAL_VA_END) {
+        if (!clash && candidate + aligned_size >= candidate && candidate + aligned_size <= PAL_VA_END) {
             for (uint32_t i = 0; i < PAL_MAX_REGIONS; i++) {
                 if (!g_regions[i].active) {
                     g_regions[i].base = candidate;
@@ -227,7 +288,11 @@ static int commit_range_locked(uint64_t start, uint64_t end, uint32_t protect) {
 }
 
 void *basalt_pal_alloc_raw_pages(uint64_t byte_len, basalt_handle_t *out_vmo) {
-    uint64_t len = align_up(byte_len == 0ULL ? PAL_PAGE_SIZE : byte_len, PAL_PAGE_SIZE);
+    uint64_t len = 0ULL;
+    if (!try_align_up(byte_len == 0ULL ? PAL_PAGE_SIZE : byte_len, PAL_PAGE_SIZE, &len) ||
+        len == 0ULL || len > (PAL_VA_END - PAL_VA_START)) {
+        return NULL;
+    }
     basalt_pal_spin_lock(&g_mem_lock);
     uint64_t va = reserve_va_locked(0ULL, len, PAL_PAGE_READWRITE);
     basalt_pal_spin_unlock(&g_mem_lock);
@@ -236,11 +301,17 @@ void *basalt_pal_alloc_raw_pages(uint64_t byte_len, basalt_handle_t *out_vmo) {
     }
     basalt_handle_t vmo = 0ULL;
     if (basalt_vmo_create(len, &vmo) != BASALT_STATUS_OK) {
+        basalt_pal_spin_lock(&g_mem_lock);
+        release_region_and_commits_locked(va);
+        basalt_pal_spin_unlock(&g_mem_lock);
         return NULL;
     }
     uint64_t mapped = 0ULL;
     if (basalt_vmo_map(0ULL, vmo, va, 0ULL, len, BASALT_PROT_READ_WRITE, &mapped) != BASALT_STATUS_OK) {
         basalt_cap_revoke(vmo, 1ULL);
+        basalt_pal_spin_lock(&g_mem_lock);
+        release_region_and_commits_locked(va);
+        basalt_pal_spin_unlock(&g_mem_lock);
         return NULL;
     }
     if (out_vmo != NULL) {
@@ -253,18 +324,29 @@ void basalt_pal_free_raw_pages(void *ptr, uint64_t byte_len, basalt_handle_t vmo
     if (ptr == NULL || vmo == 0ULL) {
         return;
     }
-    uint64_t len = align_up(byte_len == 0ULL ? PAL_PAGE_SIZE : byte_len, PAL_PAGE_SIZE);
-    basalt_vmo_unmap(0ULL, vmo, (uint64_t)(uintptr_t)ptr, 0ULL, len);
+    uint64_t len = 0ULL;
+    if (!try_align_up(byte_len == 0ULL ? PAL_PAGE_SIZE : byte_len, PAL_PAGE_SIZE, &len) || len == 0ULL) {
+        return;
+    }
+    uint64_t va = (uint64_t)(uintptr_t)ptr;
+    basalt_vmo_unmap(0ULL, vmo, va, 0ULL, len);
     basalt_cap_revoke(vmo, 1ULL);
+    basalt_pal_spin_lock(&g_mem_lock);
+    release_region_and_commits_locked(va);
+    basalt_pal_spin_unlock(&g_mem_lock);
 }
 
 void *VirtualAlloc(void *addr, size_t size, uint32_t alloc_type, uint32_t protect) {
-    if (size == 0) {
+    if (size == 0 || !is_allowed_win_prot(protect)) {
+        return NULL;
+    }
+    if ((uint64_t)size > (PAL_VA_END - PAL_VA_START)) {
         return NULL;
     }
     basalt_pal_spin_lock(&g_mem_lock);
     uint64_t req = (uint64_t)(uintptr_t)addr;
     uint64_t base = req;
+    bool reserved_now = false;
 
     if ((alloc_type & PAL_MEM_RESERVE) != 0U || req == 0ULL) {
         base = reserve_va_locked(req, (uint64_t)size, protect);
@@ -272,12 +354,19 @@ void *VirtualAlloc(void *addr, size_t size, uint32_t alloc_type, uint32_t protec
             basalt_pal_spin_unlock(&g_mem_lock);
             return NULL;
         }
+        reserved_now = true;
     }
 
     if ((alloc_type & PAL_MEM_COMMIT) != 0U) {
         uint64_t cstart = align_down(base, PAL_PAGE_SIZE);
-        uint64_t cend = align_up(base + (uint64_t)size, PAL_PAGE_SIZE);
-        if (!commit_range_locked(cstart, cend, protect)) {
+        uint64_t end_raw = base + (uint64_t)size;
+        uint64_t cend = 0ULL;
+        if (end_raw < base || !try_align_up(end_raw, PAL_PAGE_SIZE, &cend) ||
+            cend <= cstart || cstart < PAL_VA_START || cend > PAL_VA_END ||
+            !commit_range_locked(cstart, cend, protect)) {
+            if (reserved_now) {
+                release_region_and_commits_locked(base);
+            }
             basalt_pal_spin_unlock(&g_mem_lock);
             return NULL;
         }
@@ -332,7 +421,12 @@ int VirtualFree(void *addr, size_t size, uint32_t free_type) {
 
     if ((free_type & PAL_MEM_DECOMMIT) != 0U && size > 0) {
         uint64_t d0 = align_down(target, PAL_PAGE_SIZE);
-        uint64_t d1 = align_up(target + (uint64_t)size, PAL_PAGE_SIZE);
+        uint64_t end_raw = target + (uint64_t)size;
+        uint64_t d1 = 0ULL;
+        if (end_raw < target || !try_align_up(end_raw, PAL_PAGE_SIZE, &d1) || d1 <= d0) {
+            basalt_pal_spin_unlock(&g_mem_lock);
+            return 0;
+        }
         for (uint32_t i = 0; i < PAL_MAX_COMMITS; i++) {
             if (!g_commits[i].active) {
                 continue;
@@ -359,11 +453,16 @@ int VirtualProtect(void *addr, size_t size, uint32_t new_protect, uint32_t *old_
     if (old_protect != NULL) {
         *old_protect = PAL_PAGE_READWRITE;
     }
-    if (addr == NULL || size == 0) {
+    if (addr == NULL || size == 0 || !is_allowed_win_prot(new_protect)) {
         return 0;
     }
-    uint64_t p0 = align_down((uint64_t)(uintptr_t)addr, PAL_PAGE_SIZE);
-    uint64_t p1 = align_up((uint64_t)(uintptr_t)addr + (uint64_t)size, PAL_PAGE_SIZE);
+    uint64_t target = (uint64_t)(uintptr_t)addr;
+    uint64_t end_raw = target + (uint64_t)size;
+    uint64_t p0 = align_down(target, PAL_PAGE_SIZE);
+    uint64_t p1 = 0ULL;
+    if (end_raw < target || !try_align_up(end_raw, PAL_PAGE_SIZE, &p1) || p1 <= p0) {
+        return 0;
+    }
     uint64_t bprot = win_prot_to_basalt(new_protect);
 
     basalt_pal_spin_lock(&g_mem_lock);
@@ -380,7 +479,10 @@ int VirtualProtect(void *addr, size_t size, uint32_t new_protect, uint32_t *old_
                 *old_protect = g_commits[i].protect;
             }
             uint64_t ignored = 0ULL;
-            basalt_vmo_map(0ULL, g_commits[i].vmo, o0, o0 - c0, o1 - o0, bprot | BASALT_PROT_REPLACE, &ignored);
+            if (basalt_vmo_map(0ULL, g_commits[i].vmo, o0, o0 - c0, o1 - o0, bprot | BASALT_PROT_REPLACE, &ignored) != BASALT_STATUS_OK) {
+                basalt_pal_spin_unlock(&g_mem_lock);
+                return 0;
+            }
             if (o0 == c0 && o1 == c1) {
                 g_commits[i].protect = new_protect;
             }
@@ -530,7 +632,12 @@ void *CreateMemoryResourceNotification(uint32_t type) {
 PAL_IAT_ALIAS(CreateMemoryResourceNotification);
 
 void *malloc(size_t size) {
-    size_t req = (size_t)align_up(size == 0 ? 16ULL : (uint64_t)size, 16ULL);
+    uint64_t req64 = 0ULL;
+    if (!try_align_up(size == 0 ? 16ULL : (uint64_t)size, 16ULL, &req64) ||
+        req64 == 0ULL || req64 > (PAL_VA_END - PAL_VA_START) - sizeof(pal_heap_hdr_t)) {
+        return NULL;
+    }
+    size_t req = (size_t)req64;
     basalt_pal_spin_lock(&g_heap_lock);
 
     pal_heap_hdr_t *cur = g_heap_head;
@@ -552,9 +659,13 @@ void *malloc(size_t size) {
         cur = cur->next;
     }
 
-    uint64_t total_needed = sizeof(pal_heap_hdr_t) + req;
-    uint64_t slab_bytes = total_needed > PAL_HEAP_CHUNK_BYTES ? align_up(total_needed, PAL_PAGE_SIZE) : PAL_HEAP_CHUNK_BYTES;
-    basalt_pal_spin_unlock(&g_mem_lock == &g_heap_lock ? &g_heap_lock : &g_heap_lock);
+    uint64_t total_needed = sizeof(pal_heap_hdr_t) + req64;
+    uint64_t slab_bytes = PAL_HEAP_CHUNK_BYTES;
+    if (total_needed > PAL_HEAP_CHUNK_BYTES && !try_align_up(total_needed, PAL_PAGE_SIZE, &slab_bytes)) {
+        basalt_pal_spin_unlock(&g_heap_lock);
+        return NULL;
+    }
+    basalt_pal_spin_unlock(&g_heap_lock);
 
     basalt_handle_t slab_vmo = 0ULL;
     void *slab = basalt_pal_alloc_raw_pages(slab_bytes, &slab_vmo);

@@ -324,7 +324,13 @@ public shared class Ed448 {
         if !TryDecodePoint(pub57, pubOff, _pt4X, _pt4Y, _pt4Z) {
             return false
         }
+        if FeIsZero(_pt4X) || FeIsZero(_pt4Y) {
+            return false
+        }
         if !TryDecodePoint(sig114, sigOff, _pt3X, _pt3Y, _pt3Z) {
+            return false
+        }
+        if FeIsZero(_pt3X) || FeIsZero(_pt3Y) {
             return false
         }
         if !IsCanonicalScalarLtL(sig114, sigOff + KeyBytes) {
@@ -484,6 +490,18 @@ public shared class Ed448 {
         }
         if ok {
             pk[56] = pk[56] | 0x01U
+            ok = !Verify(pk, 0, msg, 0, 3, sig, 0)
+        }
+        if ok {
+            var z int32 = 0
+            while z < 57 {
+                pk[z] = 0U
+                sig[z] = 0U
+                sig[57 + z] = 0U
+                z = z + 1
+            }
+            pk[0] = 1U
+            sig[0] = 1U
             ok = !Verify(pk, 0, msg, 0, 3, sig, 0)
         }
 

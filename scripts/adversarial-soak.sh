@@ -52,6 +52,12 @@ for ((r = 1; r <= ROUNDS; r++)); do
             echo "[SOAK-FAIL] Live adversarial-r0 failed on round $r. Repro: dotnet run --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- adversarial-r0 --seed $SEED" >&2
             exit 1
         fi
+        if [[ "$r" -eq 1 ]]; then
+            if ! dotnet run --no-build --project tools/Basalt.Verify/Basalt.Verify.csproj -c Release -- full-bcl; then
+                echo "[SOAK-FAIL] Live full-bcl PAL check failed on round $r." >&2
+                exit 1
+            fi
+        fi
     fi
 done
 

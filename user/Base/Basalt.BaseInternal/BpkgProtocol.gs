@@ -302,17 +302,22 @@ public shared class BpkgProtocol {
     (uint64(src[off + 2]) << 16) | (uint64(src[off + 3]) << 24) | (uint64(src[off + 4]) << 32) |
     (uint64(src[off + 5]) << 40) | (uint64(src[off + 6]) << 48) | (uint64(src[off + 7]) << 56)
 
-    /// Returns true when <paramref name="serviceTag"/> collides with a reserved Base OS or platform service tag.
+    /// Returns true when <paramref name="serviceTag"/> collides with a non-delegable Base OS service tag.
     /// @param serviceTag 8-byte little-endian ASCII service tag.
-    /// @returns True when the tag is reserved by the Base OS.
-    public func IsReservedServiceTag(serviceTag uint64) bool -> serviceTag == SipServiceProtocol.ServiceTagSupDir ||
+    /// @returns True when the tag belongs to a Base OS service.
+    public func IsBaseReservedServiceTag(serviceTag uint64) bool -> serviceTag == SipServiceProtocol.ServiceTagSupDir ||
         serviceTag == SipServiceProtocol.ServiceTagBlockNvme ||
         serviceTag == SipServiceProtocol.ServiceTagBlockAhci ||
         serviceTag == SipServiceProtocol.ServiceTagBlockUsb ||
         serviceTag == SipServiceProtocol.ServiceTagNetUsb ||
         serviceTag == SipServiceProtocol.ServiceTagFsRoot ||
-        serviceTag == VulkanCapsuleProtocol.ServiceTagGpuVk ||
-        serviceTag == VulkanCapsuleProtocol.ServiceTagUiComp ||
         serviceTag == InputNetworkProtocol.ServiceTagHidIn ||
         serviceTag == InputNetworkProtocol.ServiceTagNetIp
+
+    /// Returns true when <paramref name="serviceTag"/> collides with a reserved Base OS or official platform service tag.
+    /// @param serviceTag 8-byte little-endian ASCII service tag.
+    /// @returns True when the tag is reserved by the Base OS or official desktop stack.
+    public func IsReservedServiceTag(serviceTag uint64) bool -> IsBaseReservedServiceTag(serviceTag) ||
+        serviceTag == VulkanCapsuleProtocol.ServiceTagGpuVk ||
+        serviceTag == VulkanCapsuleProtocol.ServiceTagUiComp
 }
