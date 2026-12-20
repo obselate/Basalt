@@ -10,8 +10,8 @@ public shared class VendorPcieGpuDevice {
     /// Virtual mapping base for the vendor GPU 64 KB IOMMU command ring DMA VMO.
     public const DmaVirtBase uint64 = 0x0000008005000000UL
 
-    /// Virtual mapping base for the vendor GPU prefetchable linear VRAM aperture (WC+NX, up to 256 MB).
-    public const VramVirtBase uint64 = 0x0000008020000000UL
+    /// Virtual mapping base for the vendor GPU prefetchable linear VRAM aperture (WC+NX, 2 MB aligned with 64 GB clear headroom above ImageMapBase).
+    public const VramVirtBase uint64 = 0x0000009000000000UL
 
     /// Non-identity 4 GB IOVA base for the vendor GPU 64 KB DMA command ring VMO.
     public const QueueIova uint64 = 0x0000000100000000UL
@@ -19,8 +19,8 @@ public shared class VendorPcieGpuDevice {
     /// Byte length of the vendor GPU command ring DMA VMO (64 KB).
     public const DmaVmoBytes uint64 = 65536UL
 
-    /// Maximum linear VRAM BAR aperture mapped by Call 13 (256 MB).
-    private const MaxMappedVramBytes uint64 = 268435456UL
+    /// Maximum linear VRAM BAR aperture mapped by Call 13 (64 GB for full ReBAR GPUs).
+    private const MaxMappedVramBytes uint64 = 68719476736UL
 
     /// Offscreen VRAM byte offset used as the source surface for AMD Radeon hardware 2D GUI engine blits (2 MB).
     private const StagingVramOffset uint64 = 0x00200000UL
@@ -128,6 +128,8 @@ public shared class VendorPcieGpuDevice {
     /// @param vramBarPacked Bits 63..56 VRAM BAR index, bits 55..0 BAR byte size.
     /// @param vramPhysBase Physical base address of the linear VRAM BAR for bare-metal UEFI GOP aperture overlap detection.
     /// @param gopPhysBase Physical base address of the UEFI GOP framebuffer, or 0.
+    /// @param gopWidth Visible UEFI GOP horizontal resolution in pixels, or 0.
+    /// @param gopHeight Visible UEFI GOP vertical resolution in pixels, or 0.
     /// @param gopStridePixels UEFI GOP scanline pitch in 32-bit pixels, or 0.
     /// @param gopPixelFormat UEFI GOP pixel format (0=RGBX, 1=BGRX).
     /// @returns True when the vendor PCIe GPU initialized cleanly.
@@ -138,6 +140,8 @@ public shared class VendorPcieGpuDevice {
         vramBarPacked uint64,
         vramPhysBase uint64,
         gopPhysBase uint64,
+        gopWidth uint32,
+        gopHeight uint32,
         gopStridePixels uint32,
         gopPixelFormat uint32
     ) bool {
@@ -174,6 +178,7 @@ public shared class VendorPcieGpuDevice {
 
         if mmioBarIdx >= 6UL || vramBarIdx >= 6UL || mmioSize < 0x4000UL || vramSize < 0x400000UL {
             LastInitError = 0xDEAD3C61UL
+            ShutdownHardware()
             return false
         }
 
@@ -186,6 +191,7 @@ public shared class VendorPcieGpuDevice {
         var mmioVirt uint64 = 0UL
         if SipAbi.MmioMapBar(devCap, mmioBarIdx, MmioVirtBase, out mmioVirt) != 0L {
             LastInitError = 0xDEAD3C62UL
+            ShutdownHardware()
             return false
         }
         MmioMappedBytes = mmioSize
@@ -234,8 +240,16 @@ public shared class VendorPcieGpuDevice {
         } else if vramPhysBase != 0UL && gopPhysBase >= vramPhysBase && (gopPhysBase - vramPhysBase) < clampedVram {
             _scanoutVramOffset = gopPhysBase - vramPhysBase
             SharesGopAperture = true
-            if gopStridePixels >= VulkanCapsuleProtocol.DesktopWidth {
+            if gopWidth >= VulkanCapsuleProtocol.DesktopWidth && gopWidth <= 4096U {
+                _scanoutWidth = gopWidth
+            }
+            if gopHeight >= VulkanCapsuleProtocol.DesktopHeight && gopHeight <= 4096U {
+                _scanoutHeight = gopHeight
+            }
+            if gopStridePixels >= _scanoutWidth && gopStridePixels <= 16384U {
                 _scanoutStrideBytes = gopStridePixels * 4U
+            } else {
+                _scanoutStrideBytes = _scanoutWidth * 4U
             }
             _scanoutPixelFormat = gopPixelFormat
         }
@@ -288,15 +302,19 @@ public shared class VendorPcieGpuDevice {
         dirtyW uint32,
         dirtyH uint32
     ) bool {
-        if !IsActive || srcVaddr < 0x10000UL || width == 0U || height == 0U || strideBytes < (width * 4U) {
+        if !IsActive ||
+            srcVaddr < 0x10000UL ||
+            width == 0U ||
+            height == 0U ||
+            uint64(strideBytes) < (uint64(width) * 4UL) {
             return false
         }
         if dirtyX >= width ||
             dirtyY >= height ||
             dirtyW == 0U ||
             dirtyH == 0U ||
-            (dirtyX + dirtyW) > width ||
-            (dirtyY + dirtyH) > height {
+            (uint64(dirtyX) + uint64(dirtyW)) > uint64(width) ||
+            (uint64(dirtyY) + uint64(dirtyH)) > uint64(height) {
             return false
         }
 
@@ -349,8 +367,11 @@ public shared class VendorPcieGpuDevice {
         } else {
             stride64
         }
+        if (xByteOff + rowCopyBytes) > dstStride64 {
+            return false
+        }
         let dstRequiredBytes = dstStride64 * uint64(height)
-        if (_scanoutVramOffset + dstRequiredBytes) > VramMappedBytes {
+        if dstRequiredBytes > VramMappedBytes || _scanoutVramOffset > (VramMappedBytes - dstRequiredBytes) {
             return false
         }
         if SharesGopAperture && _scanoutPixelFormat == 0U {

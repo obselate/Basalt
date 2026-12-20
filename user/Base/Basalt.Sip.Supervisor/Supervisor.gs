@@ -442,6 +442,10 @@ public shared class SupervisorProgram {
 
         ServiceBus.ShutdownAllServices()
 
+        let settleEnd = SipAbi.ReadTsc() + (tscHz / 1000UL)
+        while SipAbi.ReadTsc() < settleEnd {
+            SipAbi.SpinPause()
+        }
         let _ = RootSystemConsole.RequestAudit()
         let irqsBefore = RootSystemConsole.ReadSnapshotSlot(65UL) & 0xFFFFFFFFUL
         let spinEnd = SipAbi.ReadTsc() + (tscHz / 50UL)

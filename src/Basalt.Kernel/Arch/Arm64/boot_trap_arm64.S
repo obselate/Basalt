@@ -881,8 +881,10 @@ AsmEnableIrqs:
     ret
 
 AsmEnableIrqsAndHaltOnce:
-    msr daifclr, #0x2
+    dsb sy
     wfi
+    msr daifclr, #0x2
+    isb
     msr daifset, #0x2
     ret
 

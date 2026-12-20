@@ -451,8 +451,9 @@ public shared class DynamicAppRunner {
             return false
         }
 
-        if !VerifyColdRemountPersistence(ctx, cppDir, dx12Dir) {
-            outDynElfCppOk = 0xDEADA501UL
+        var remountErr uint64 = 0UL
+        if !VerifyColdRemountPersistence(ctx, cppDir, dx12Dir, out remountErr) {
+            outDynElfCppOk = remountErr
             return false
         }
 
@@ -555,12 +556,40 @@ public shared class DynamicAppRunner {
     /// @param ctx Active shell execution context.
     /// @param cppDir Capability-scoped directory inode for APPCPP.ELF.
     /// @param dx12Dir Capability-scoped directory inode for APPDX12.EXE.
+    /// @param outErrCode Receives 0 on success or a 0xDEADA5xx diagnostic sub-code on failure.
     /// @returns True when both persisted output digests match exactly after cold remount.
-    private func VerifyColdRemountPersistence(ctx ShellContext, cppDir uint32, dx12Dir uint32) bool {
+    private func VerifyColdRemountPersistence(
+        ctx ShellContext,
+        cppDir uint32,
+        dx12Dir uint32,
+        out outErrCode uint64
+    ) bool {
+        outErrCode = 0UL
         var r0 uint64 = 0UL
         var r1 uint64 = 0UL
         var r2 uint64 = 0UL
         var r3 uint64 = 0UL
+        let syncSt = SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpSyncVolume,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        if syncSt != SipServiceProtocol.RpcOk {
+            outErrCode = 0xDEADA500UL
+            return false
+        }
         let remountSt = SipServiceProtocol.CallSessionBlocking(
             ctx.FsEp,
             ctx.FsRingVaddr,
@@ -579,16 +608,21 @@ public shared class DynamicAppRunner {
             out r3
         )
         if remountSt != SipServiceProtocol.RpcOk {
+            outErrCode = 0xDEADA501UL
             return false
         }
+        var subErr uint64 = 0UL
         if !VerifyPersistedFile16(
             ctx,
             cppDir,
             FileCppOut0,
             FileCppOut1,
             PicoLauncherProtocol.TagCppElf,
-            ExpectedCppDigest
+            ExpectedCppDigest,
+            0xDEADA502UL,
+            out subErr
         ) {
+            outErrCode = subErr
             return false
         }
         if !VerifyPersistedFile16(
@@ -597,8 +631,11 @@ public shared class DynamicAppRunner {
             FileDx12Out0,
             FileDx12Out1,
             PicoLauncherProtocol.TagDx12Win,
-            ExpectedDx12Digest
+            ExpectedDx12Digest,
+            0xDEADA505UL,
+            out subErr
         ) {
+            outErrCode = subErr
             return false
         }
         return true
@@ -611,6 +648,8 @@ public shared class DynamicAppRunner {
     /// @param name1 Second 8-byte ASCII filename chunk.
     /// @param expectedLo Expected first 64-bit word.
     /// @param expectedHi Expected second 64-bit word.
+    /// @param errBase Base diagnostic code incremented by 0 (RPC), 1 (RecvHandle), or 2 (content/map).
+    /// @param outErrCode Receives 0 on success or an exact diagnostic code on failure.
     /// @returns True when the file exists, has length 16, and matches both words.
     private func VerifyPersistedFile16(
         ctx ShellContext,
@@ -618,8 +657,11 @@ public shared class DynamicAppRunner {
         name0 uint64,
         name1 uint64,
         expectedLo uint64,
-        expectedHi uint64
+        expectedHi uint64,
+        errBase uint64,
+        out outErrCode uint64
     ) bool {
+        outErrCode = 0UL
         var r0 uint64 = 0UL
         var r1 uint64 = 0UL
         var r2 uint64 = 0UL
@@ -642,14 +684,17 @@ public shared class DynamicAppRunner {
             out r3
         )
         if st != SipServiceProtocol.RpcOk {
+            outErrCode = errBase
             return false
         }
         var roVmo uint64 = 0UL
         if !SipServiceProtocol.RecvHandleBlocking(ctx.FsEp, out roVmo) {
+            outErrCode = errBase + 1UL
             return false
         }
         if r1 != 16UL {
             let _ = SipAbi.CapRevoke(roVmo, 1UL)
+            outErrCode = errBase + 2UL
             return false
         }
         var mapped uint64 = 0UL
@@ -661,6 +706,9 @@ public shared class DynamicAppRunner {
             let _ = SipAbi.VmoUnmap(0UL, roVmo, FileVerifyBase, 0UL, 4096UL)
         }
         let _ = SipAbi.CapRevoke(roVmo, 1UL)
+        if !ok {
+            outErrCode = errBase + 2UL
+        }
         return ok
     }
 

@@ -995,37 +995,44 @@ public class Fat32MountedVolume {
         var mapped uint64 = 0UL
         var cliEp uint64 = 0UL
         var srvEp uint64 = 0UL
-        var srvGrant uint64 = 0UL
-        let ringRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        var cliGrant uint64 = 0UL
+        let cliRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap
         if SipAbi.VmoCreate(4096UL, out ringVmo) != 0L {
             return false
         }
-        let mSt = SipAbi.VmoMap(0UL, ringVmo, _blkRingBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped)
-        if mSt != 0L || SipAbi.ChannelCreate(ringVmo, 16UL, out cliEp, out srvEp) != 0L || SipAbi.VmoGrant(
-            ringVmo,
-            ringRights,
-            out srvGrant
-        ) != 0L {
+        let gSt = SipAbi.VmoGrant(ringVmo, cliRights, out cliGrant)
+        let mSt = if gSt == 0L {
+            SipAbi.VmoMap(0UL, cliGrant, _blkRingBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped)
+        } else {
+            -1L
+        }
+        if mSt != 0L || SipAbi.ChannelCreate(ringVmo, 16UL, out cliEp, out srvEp) != 0L {
             if srvEp != 0UL {
                 let _ = SipAbi.CapRevoke(srvEp, 0UL)
             }
             if cliEp != 0UL {
                 let _ = SipAbi.CapRevoke(cliEp, 0UL)
             }
-            if srvGrant != 0UL {
-                let _ = SipAbi.CapRevoke(srvGrant, 1UL)
+            if cliGrant != 0UL {
+                let _ = SipAbi.VmoUnmap(0UL, cliGrant, _blkRingBase, 0UL, 4096UL)
+                let _ = SipAbi.CapRevoke(cliGrant, 1UL)
             }
-            let _ = SipAbi.VmoUnmap(0UL, ringVmo, _blkRingBase, 0UL, 4096UL)
             let _ = SipAbi.CapRevoke(ringVmo, 1UL)
             return false
         }
         SipServiceProtocol.InitSessionRing(_blkRingBase, 1U)
-        if !SipServiceProtocol.SendHandleBlocking(_dirEp, srvEp) || !SipServiceProtocol.SendHandleBlocking(
-            _dirEp,
-            srvGrant
-        ) {
+        if !SipServiceProtocol.SendHandleBlocking(_dirEp, srvEp) {
+            let _ = SipAbi.CapRevoke(srvEp, 0UL)
             let _ = SipAbi.CapRevoke(cliEp, 0UL)
-            let _ = SipAbi.VmoUnmap(0UL, ringVmo, _blkRingBase, 0UL, 4096UL)
+            let _ = SipAbi.VmoUnmap(0UL, cliGrant, _blkRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(cliGrant, 1UL)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return false
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_dirEp, ringVmo) {
+            let _ = SipAbi.CapRevoke(cliEp, 0UL)
+            let _ = SipAbi.VmoUnmap(0UL, cliGrant, _blkRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(cliGrant, 1UL)
             let _ = SipAbi.CapRevoke(ringVmo, 1UL)
             return false
         }
@@ -1052,12 +1059,12 @@ public class Fat32MountedVolume {
         )
         if connSt != SipServiceProtocol.RpcOk {
             let _ = SipAbi.CapRevoke(cliEp, 0UL)
-            let _ = SipAbi.VmoUnmap(0UL, ringVmo, _blkRingBase, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            let _ = SipAbi.VmoUnmap(0UL, cliGrant, _blkRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(cliGrant, 1UL)
             return false
         }
         _blkEp = cliEp
-        _blkRingVmo = ringVmo
+        _blkRingVmo = cliGrant
 
         let geoSt = SipServiceProtocol.CallSessionBlocking(
             _blkEp,
@@ -1082,8 +1089,9 @@ public class Fat32MountedVolume {
         _totalSectors512 = r0
         _backendSerial = r3
 
+        let dmaRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
         var dmaGrant uint64 = 0UL
-        if SipAbi.VmoGrant(_dmaVmo, ringRights, out dmaGrant) != 0L || !SipServiceProtocol.SendHandleBlocking(
+        if SipAbi.VmoGrant(_dmaVmo, dmaRights, out dmaGrant) != 0L || !SipServiceProtocol.SendHandleBlocking(
             _blkEp,
             dmaGrant
         ) {

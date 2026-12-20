@@ -8,6 +8,9 @@ public shared class GpuDriverProgram {
     /// Maximum concurrent client sessions supported by GPUDRV.EXE.
     private const MaxClients int32 = 15
 
+    /// Maximum client RPC requests processed per session per service loop iteration to prevent starvation.
+    private const MaxRequestsPerTurn int32 = 16
+
     /// Maximum concurrently registered Vulkan timeline semaphore VMOs.
     private const MaxTimelines int32 = 64
 
@@ -146,6 +149,8 @@ public shared class GpuDriverProgram {
                 vendorVramBar,
                 vendorBar0Phys,
                 gopPhysBase,
+                gopWidth,
+                gopHeight,
                 gopStride,
                 gopFormat
             ) {
@@ -154,6 +159,7 @@ public shared class GpuDriverProgram {
                 } else {
                     0xDEAD3C60UL
                 }
+                VendorPcieGpuDevice.ShutdownHardware()
                 if devCap != 0UL {
                     let _ = SipAbi.CapRevoke(devCap, 0UL)
                 }
@@ -172,19 +178,28 @@ public shared class GpuDriverProgram {
             } else {
                 0xDEAD3C04UL
             }
+            VirtioGpuDevice.ShutdownHardware()
             VendorPcieGpuDevice.ShutdownHardware()
             SignalFailureAndCleanup(ctrlEp, ctrlRingVmo, waitVmo, errCode)
             return
         }
 
+        let startupBackend = if VirtioGpuDevice.BackendKind != VulkanCapsuleProtocol.GpuBackendVirtioVtd &&
+            VendorPcieGpuDevice.IsActive {
+            VulkanCapsuleProtocol.GpuBackendVendorPcie
+        } else {
+            VirtioGpuDevice.BackendKind
+        }
+
         _presentedFrames = 0UL
         SipServiceProtocol.InitSessionRing(CtrlRingVaddr, 1U)
         SipAbi.WriteU64(CtrlRingVaddr + 0x20UL, 1UL)
-        SipAbi.WriteU64(CtrlRingVaddr + 0x28UL, uint64(VirtioGpuDevice.BackendKind))
+        SipAbi.WriteU64(CtrlRingVaddr + 0x28UL, uint64(startupBackend))
         SipAbi.MemoryFence()
         let _ = SipAbi.RingSignal(ctrlEp)
 
         var running = true
+        var hardwareShutDown = false
         while running {
             var didWork = false
             var op uint32 = 0U
@@ -227,6 +242,7 @@ public shared class GpuDriverProgram {
                     CloseAllTimelines(-1)
                     VendorPcieGpuDevice.ShutdownHardware()
                     VirtioGpuDevice.ShutdownHardware()
+                    hardwareShutDown = true
                     let _ = SipServiceProtocol.PushResponseAndSignal(
                         ctrlEp,
                         CtrlRingVaddr,
@@ -300,11 +316,13 @@ public shared class GpuDriverProgram {
             }
         }
 
-        CloseAllClients()
-        VulkanCommandProcessor.UnregisterAllForSession(-1)
-        CloseAllTimelines(-1)
-        VendorPcieGpuDevice.ShutdownHardware()
-        VirtioGpuDevice.ShutdownHardware()
+        if !hardwareShutDown {
+            CloseAllClients()
+            VulkanCommandProcessor.UnregisterAllForSession(-1)
+            CloseAllTimelines(-1)
+            VendorPcieGpuDevice.ShutdownHardware()
+            VirtioGpuDevice.ShutdownHardware()
+        }
         let _ = SipAbi.VmoUnmap(0UL, waitVmo, WaitArrayVaddr, 0UL, 4096UL)
         let _ = SipAbi.CapRevoke(waitVmo, 1UL)
         let _ = SipAbi.VmoUnmap(0UL, ctrlRingVmo, CtrlRingVaddr, 0UL, 4096UL)
@@ -373,13 +391,14 @@ public shared class GpuDriverProgram {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Processes all pending GPU.VK RPC requests queued by client session <paramref name="slot"/>.
-    /// @param slot Zero-based client session slot index (0..3).
+    /// Processes up to MaxRequestsPerTurn pending GPU.VK RPC requests queued by client session <paramref name="slot"/>.
+    /// @param slot Zero-based client session slot index (0..14).
     /// @returns True when at least one request was processed.
     private func ProcessClientRequests(slot int32) bool {
         let ep = _clientEp[slot]
         let ring = ClientRingBase + (uint64(slot) * 4096UL)
         var handled = false
+        var processed int32 = 0
 
         var op uint32 = 0U
         var fl uint32 = 0U
@@ -390,7 +409,7 @@ public shared class GpuDriverProgram {
         var a3 uint64 = 0UL
         var n0 uint64 = 0UL
         var n1 uint64 = 0UL
-        while SipServiceProtocol.TryPopRequest(
+        while processed < MaxRequestsPerTurn && SipServiceProtocol.TryPopRequest(
             ring,
             out op,
             out fl,
@@ -403,6 +422,7 @@ public shared class GpuDriverProgram {
             out n1
         ) {
             handled = true
+            processed = processed + 1
             var status int32 = SipServiceProtocol.RpcOk
             var r0 uint64 = 0UL
             var r1 uint64 = 0UL
@@ -436,7 +456,7 @@ public shared class GpuDriverProgram {
                 }
             } else if op == VulkanCapsuleProtocol.VkOpRegisterImageVmo {
                 var imgVmo uint64 = 0UL
-                if !SipServiceProtocol.RecvHandleBlocking(ep, out imgVmo) {
+                if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out imgVmo) {
                     status = SipServiceProtocol.RpcErrInvalid
                 } else {
                     let w = uint32(a0 & 0xFFFFFFFFUL)
@@ -499,7 +519,7 @@ public shared class GpuDriverProgram {
     /// @returns RpcOk on success, or a negative RPC error code.
     private func HandleRegisterCommandVmo(slot int32, ep uint64, byteLen uint64) int32 {
         var cmdVmo uint64 = 0UL
-        if !SipServiceProtocol.RecvHandleBlocking(ep, out cmdVmo) {
+        if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out cmdVmo) {
             return SipServiceProtocol.RpcErrInvalid
         }
         if byteLen < 4096UL || byteLen > 65536UL || (byteLen & 4095UL) != 0UL {
@@ -529,12 +549,12 @@ public shared class GpuDriverProgram {
     /// @param slot Owning client session index.
     /// @param ep Client channel endpoint receiving the 4 KB VMO grant.
     /// @param initialValue Initial monotonic 64-bit timeline counter value.
-    /// @param outTimelineId Receives the one-based timeline semaphore identifier (1..8).
+    /// @param outTimelineId Receives the one-based timeline semaphore identifier (1..64).
     /// @returns RpcOk on success, or a negative RPC error code.
     private func HandleCreateTimeline(slot int32, ep uint64, initialValue uint64, out outTimelineId uint32) int32 {
         outTimelineId = 0U
         var tlVmo uint64 = 0UL
-        if !SipServiceProtocol.RecvHandleBlocking(ep, out tlVmo) {
+        if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out tlVmo) {
             return SipServiceProtocol.RpcErrInvalid
         }
 
@@ -718,7 +738,10 @@ public shared class GpuDriverProgram {
         if dh == 0U {
             dh = imgH
         }
-        if dx >= imgW || dy >= imgH || (dx + dw) > imgW || (dy + dh) > imgH {
+        if dx >= imgW ||
+            dy >= imgH ||
+            (uint64(dx) + uint64(dw)) > uint64(imgW) ||
+            (uint64(dy) + uint64(dh)) > uint64(imgH) {
             return SipServiceProtocol.RpcErrInvalid
         }
 
@@ -847,7 +870,7 @@ public shared class GpuDriverProgram {
     }
 
     /// Closes one client session slot and reclaims all images, timelines, command buffer, and session ring handles owned by it.
-    /// @param slot Zero-based client session slot index (0..3).
+    /// @param slot Zero-based client session slot index (0..14).
     private func CloseClientSlot(slot int32) void {
         VulkanCommandProcessor.UnregisterAllForSession(slot)
         CloseAllTimelines(slot)

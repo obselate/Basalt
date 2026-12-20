@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Text;
+using Basalt.Desktop.Sdk;
 using Basalt.ImageBuilder;
 using Basalt.Kernel.Capabilities;
 using Basalt.Sdk;
@@ -23,6 +24,7 @@ namespace Basalt.Kernel.Tests
             VerifyUtcClockFormatting();
             VerifyVaAllocator();
             VerifyBlockAndFsDriverHosts();
+            VerifyDesktopAndGpuWireContracts();
             VerifySdkCliScaffoldAndPack();
             Console.WriteLine("[HOST-TEST] Basalt.Sdk.Abi + Basalt.Sdk Layers 1-4 CLR/crypto/clock/driver/cli checks ok");
         }
@@ -271,6 +273,70 @@ namespace Basalt.Kernel.Tests
             /// <summary>Mock sync.</summary>
             /// <returns>RpcOk.</returns>
             public int Sync() => SipServiceProtocol.RpcOk;
+        }
+
+        /// <summary>Verifies `Basalt.Desktop.Sdk` wire packing, swapchain layout/rights, overflow clamping, and RPC reply decoding for `UI.COMP` and `GPU.VK`.</summary>
+        private static void VerifyDesktopAndGpuWireContracts()
+        {
+            Assert((BasaltDesktopWire.SwapchainGrantRights & CapRights.Grant) == CapRights.Grant, "Swapchain grant rights must include CapRights.Grant for GPU.VK re-grant");
+            Assert((BasaltDesktopWire.SwapchainGrantRights & (CapRights.Read | CapRights.Map | CapRights.Transfer)) == (CapRights.Read | CapRights.Map | CapRights.Transfer), "Swapchain grant rights missing Read/Map/Transfer");
+
+            Assert(BasaltDesktopWire.TryComputeSwapchainLayout(300U, 200U, out uint s1, out ulong b1), "300x200 layout must succeed");
+            Assert(s1 == 1200U && (b1 & 4095UL) == 0UL && b1 == 241664UL, $"300x200 layout mismatch: stride={s1} bytes={b1}");
+
+            Assert(BasaltDesktopWire.TryComputeSwapchainLayout(4096U, 2160U, out uint s4k, out ulong b4k), "4096x2160 4K layout must succeed");
+            Assert(s4k == 16384U && b4k == 35389440UL && (b4k & 4095UL) == 0UL, "4K swapchain layout mismatch");
+
+            Assert(!BasaltDesktopWire.TryComputeSwapchainLayout(0U, 100U, out _, out _), "Zero width must fail");
+            Assert(!BasaltDesktopWire.TryComputeSwapchainLayout(4097U, 100U, out _, out _), "Over-4K width must fail");
+            Assert(!BasaltDesktopWire.TryComputeSwapchainLayout(100U, 2161U, out _, out _), "Over-2160 height must fail");
+
+            Assert(BasaltDesktopWire.TryClampRect(640U, 480U, 10U, 20U, uint.MaxValue, uint.MaxValue, out uint ex, out uint ey), "Large width/height must clamp instead of wrapping");
+            Assert(ex == 640U && ey == 480U, $"Overflow clamp mismatch: ex={ex} ey={ey}");
+            Assert(!BasaltDesktopWire.TryClampRect(640U, 480U, 640U, 0U, 10U, 10U, out _, out _), "Out-of-bounds rect must return false");
+
+            BasaltDesktopWire.PackTitleAscii("BASALT.CONSOLE.123", out ulong t0, out ulong t1);
+            Assert((byte)(t0 & 0xFFUL) == (byte)'B' && (byte)((t0 >> 56) & 0xFFUL) == (byte)'C', "Title chunk 0 mismatch");
+            Assert((byte)(t1 & 0xFFUL) == (byte)'O' && (byte)((t1 >> 56) & 0xFFUL) == (byte)'1', "Title chunk 1 truncation mismatch");
+
+            ulong packed = VulkanCapsuleProtocol.PackU32Pair(123U, 456U);
+            Assert(VulkanCapsuleProtocol.UnpackLowU32(packed) == 123U && VulkanCapsuleProtocol.UnpackHighU32(packed) == 456U, "PackU32Pair round-trip mismatch");
+
+            var statsReply = new RpcReply(0, 3UL, 42UL, 0xCAFEBABE12345678UL, (5UL << 32) | VulkanCapsuleProtocol.GpuBackendVirtioVtd);
+            BasaltDesktopStats stats = BasaltDesktopStats.FromRpcReply(statsReply);
+            Assert(stats.ActiveWindows == 3U && stats.CompositedFrames == 42UL && stats.LastFrameHash == 0xCAFEBABE12345678UL, "DesktopStats primary fields mismatch");
+            Assert(stats.GpuReconnects == 5UL && stats.GpuBackendKind == VulkanCapsuleProtocol.GpuBackendVirtioVtd, "DesktopStats Res3 unpacking mismatch");
+
+            var geomReply = new RpcReply(0, VulkanCapsuleProtocol.PackU32Pair(2560U, 1440U), 2UL, VulkanCapsuleProtocol.PackU32Pair(512U, 300U), 7UL);
+            BasaltDesktopGeometry geom = BasaltDesktopGeometry.FromRpcReply(geomReply);
+            Assert(geom.Width == 2560U && geom.Height == 1440U && geom.UiScale == 2U && geom.CursorX == 512U && geom.CursorY == 300U && geom.FocusedWindowId == 7U, "DesktopGeometry unpacking mismatch");
+
+            var evReply = new RpcReply(
+                0,
+                VulkanCapsuleProtocol.PackU32Pair(VulkanCapsuleProtocol.CompEventKeyDown, 4U),
+                VulkanCapsuleProtocol.PackU32Pair(65U, InputNetworkProtocol.ModCtrl),
+                VulkanCapsuleProtocol.PackU32Pair(65U, 0U),
+                99999UL);
+            BasaltWindowEvent ev = BasaltWindowEvent.FromRpcReply(evReply);
+            Assert(ev.HasEvent && ev.WindowId == 4U && ev.Kind == VulkanCapsuleProtocol.CompEventKeyDown && ev.KeyCode == 65U && ev.KeyModifiers == InputNetworkProtocol.ModCtrl && ev.UnicodeChar == 65U && ev.TimestampTsc == 99999UL, "WindowEvent unpacking mismatch");
+
+            var virtioReply = new RpcReply(
+                0,
+                (0x1050UL << 16) | 0x1AF4UL,
+                (3UL << 32) | VulkanCapsuleProtocol.GpuBackendVirtioVtd,
+                VulkanCapsuleProtocol.PackU32Pair(1920U, 1080U),
+                (9UL << 32) | 400UL);
+            BasaltGpuDeviceInfo virtioInfo = BasaltGpuDeviceInfo.FromRpcReply(virtioReply);
+            Assert(virtioInfo.VendorId == 0x1AF4 && virtioInfo.DeviceId == 0x1050 && virtioInfo.BackendKind == VulkanCapsuleProtocol.GpuBackendVirtioVtd && virtioInfo.NegotiatedFeatures == 3U && virtioInfo.DisplayWidth == 1920U && virtioInfo.DisplayHeight == 1080U && virtioInfo.DmaCommandCount == 400UL && virtioInfo.MsixInterruptCount == 9U, "GpuDeviceInfo VirtIO unpacking mismatch");
+
+            var vendorReply = new RpcReply(
+                0,
+                (0x5159UL << 16) | 0x1002UL,
+                VulkanCapsuleProtocol.GpuBackendVendorPcie,
+                VulkanCapsuleProtocol.PackU32Pair(1024U, 768U),
+                0x000000010000002AUL);
+            BasaltGpuDeviceInfo vendorInfo = BasaltGpuDeviceInfo.FromRpcReply(vendorReply);
+            Assert(vendorInfo.VendorId == 0x1002 && vendorInfo.DeviceId == 0x5159 && vendorInfo.BackendKind == VulkanCapsuleProtocol.GpuBackendVendorPcie && vendorInfo.DmaCommandCount == 0x000000010000002AUL && vendorInfo.MsixInterruptCount == 0U, "GpuDeviceInfo VendorPCIe unpacking mismatch");
         }
 
         /// <summary>Verifies `basalt-sdk` template scaffolding, `basalt.pkg.json` validation, hybrid keygen, and deterministic `.bpkg` v2 packing and re-signing.</summary>

@@ -8,6 +8,9 @@ public shared class CompositorProgram {
     /// Maximum concurrent client sessions supported by COMP.EXE.
     private const MaxClients int32 = 15
 
+    /// Maximum client RPC requests processed per session per service loop iteration to prevent starvation.
+    private const MaxRequestsPerTurn int32 = 16
+
     /// Virtual mapping base for the 4 KB Supervisor control session ring.
     private const CtrlRingVaddr uint64 = 0x0000008001000000UL
 
@@ -94,6 +97,7 @@ public shared class CompositorProgram {
         let _ = SipAbi.RingSignal(ctrlEp)
 
         var running = true
+        var sceneShutDown = false
         while running {
             var didWork = false
             var op uint32 = 0U
@@ -132,7 +136,9 @@ public shared class CompositorProgram {
                     )
                 } else if op == SipServiceProtocol.CtrlOpShutdown {
                     CloseAllClients()
+                    CompositorEventHub.ClearAll()
                     CompositorScene.Shutdown()
+                    sceneShutDown = true
                     let _ = SipServiceProtocol.PushResponseAndSignal(
                         ctrlEp,
                         CtrlRingVaddr,
@@ -206,8 +212,11 @@ public shared class CompositorProgram {
             }
         }
 
-        CloseAllClients()
-        CompositorScene.Shutdown()
+        if !sceneShutDown {
+            CloseAllClients()
+            CompositorEventHub.ClearAll()
+            CompositorScene.Shutdown()
+        }
         CleanupBootstrap(ctrlRingVmo, dirEp, dirRingVmo, waitVmo)
     }
 
@@ -254,13 +263,14 @@ public shared class CompositorProgram {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Processes all pending UI.COMP RPC requests queued by client session <paramref name="slot"/>.
-    /// @param slot Zero-based client session slot index (0..7).
+    /// Processes up to MaxRequestsPerTurn pending UI.COMP RPC requests queued by client session <paramref name="slot"/>.
+    /// @param slot Zero-based client session slot index (0..14).
     /// @returns True when at least one request was processed.
     private func ProcessClientRequests(slot int32) bool {
         let ep = _clientEp[slot]
         let ring = ClientRingBase + (uint64(slot) * 4096UL)
         var handled = false
+        var processed int32 = 0
 
         var op uint32 = 0U
         var fl uint32 = 0U
@@ -271,7 +281,7 @@ public shared class CompositorProgram {
         var a3 uint64 = 0UL
         var n0 uint64 = 0UL
         var n1 uint64 = 0UL
-        while SipServiceProtocol.TryPopRequest(
+        while processed < MaxRequestsPerTurn && SipServiceProtocol.TryPopRequest(
             ring,
             out op,
             out fl,
@@ -284,6 +294,7 @@ public shared class CompositorProgram {
             out n1
         ) {
             handled = true
+            processed = processed + 1
             var status int32 = SipServiceProtocol.RpcOk
             var r0 uint64 = 0UL
             var r1 uint64 = 0UL
@@ -301,12 +312,14 @@ public shared class CompositorProgram {
                 r0 = uint64(winId)
             } else if op == VulkanCapsuleProtocol.CompOpAttachSwapchainVmo {
                 var surfVmo uint64 = 0UL
-                if !SipServiceProtocol.RecvHandleBlocking(ep, out surfVmo) {
+                if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out surfVmo) {
                     status = SipServiceProtocol.RpcErrInvalid
                 } else {
                     let winId = uint32(a0 & 0xFFFFFFFFUL)
                     let stride = uint32(a1 & 0xFFFFFFFFUL)
-                    status = CompositorScene.AttachSwapchainVmo(slot, winId, surfVmo, stride, a2)
+                    let newW = uint32(a3 & 0xFFFFFFFFUL)
+                    let newH = uint32(a3 >> 32)
+                    status = CompositorScene.AttachSwapchainVmo(slot, winId, surfVmo, stride, a2, newW, newH)
                     if status != SipServiceProtocol.RpcOk {
                         let _ = SipAbi.CapRevoke(surfVmo, 1UL)
                     }
@@ -361,7 +374,7 @@ public shared class CompositorProgram {
                 r3 = (uint64(closedWinId) << 32) | uint64(hitWinId)
             } else if op == VulkanCapsuleProtocol.CompOpListWindows {
                 var listVmo uint64 = 0UL
-                if !SipServiceProtocol.RecvHandleBlocking(ep, out listVmo) {
+                if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out listVmo) {
                     status = SipServiceProtocol.RpcErrInvalid
                 } else {
                     status = CompositorScene.ListWindows(listVmo, out r0)
@@ -394,6 +407,41 @@ public shared class CompositorProgram {
                 r1 = uint64(CompositorScene.UiScale)
                 r2 = (uint64(CompositorScene.CursorY) << 32) | uint64(CompositorScene.CursorX)
                 r3 = uint64(CompositorScene.FocusedWindowId)
+            } else if op == VulkanCapsuleProtocol.CompOpKeyInput {
+                let packedKey = uint32(a0 & 0xFFFFFFFFUL)
+                let unicodeChar = uint32(a1 & 0xFFFFFFFFUL)
+                let isRelease = (fl & VulkanCapsuleProtocol.CompKeyFlagRelease) != 0U
+                status = CompositorScene.HandleKeyInput(packedKey, unicodeChar, isRelease)
+                r0 = uint64(CompositorScene.FocusedWindowId)
+            } else if op == VulkanCapsuleProtocol.CompOpPollEvent {
+                var evWin uint32 = 0U
+                var evKind uint32 = 0U
+                var p0 uint32 = 0U
+                var p1 uint32 = 0U
+                var p2 uint32 = 0U
+                var p3 uint32 = 0U
+                var evTs uint64 = 0UL
+                if CompositorEventHub.TryPoll(slot, out evWin, out evKind, out p0, out p1, out p2, out p3, out evTs) {
+                    r0 = (uint64(evWin) << 32) | uint64(evKind)
+                    r1 = (uint64(p1) << 32) | uint64(p0)
+                    r2 = (uint64(p3) << 32) | uint64(p2)
+                    r3 = evTs
+                }
+            } else if op == VulkanCapsuleProtocol.CompOpSubscribeEvents {
+                var evRingVmo uint64 = 0UL
+                var evWakeEp uint64 = 0UL
+                if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out evRingVmo) {
+                    status = SipServiceProtocol.RpcErrInvalid
+                } else if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out evWakeEp) {
+                    let _ = SipAbi.CapRevoke(evRingVmo, 1UL)
+                    status = SipServiceProtocol.RpcErrInvalid
+                } else {
+                    status = CompositorEventHub.SubscribeClient(slot, evRingVmo, evWakeEp)
+                    if status != SipServiceProtocol.RpcOk {
+                        let _ = SipAbi.CapRevoke(evWakeEp, 0UL)
+                        let _ = SipAbi.CapRevoke(evRingVmo, 1UL)
+                    }
+                }
             } else {
                 status = SipServiceProtocol.RpcErrInvalid
             }
@@ -432,6 +480,7 @@ public shared class CompositorProgram {
     /// @param slot Zero-based client session slot index.
     private func CloseClientSlot(slot int32) void {
         CompositorScene.DestroyAllWindowsForSession(slot)
+        CompositorEventHub.ClearClient(slot)
         if _clientEp[slot] != 0UL {
             let _ = SipAbi.CapRevoke(_clientEp[slot], 0UL)
             _clientEp[slot] = 0UL

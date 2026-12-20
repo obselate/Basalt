@@ -71,8 +71,11 @@ public shared class VulkanCommandProcessor {
         if imgVmo == 0UL || width == 0U || height == 0U || width > 4096U || height > 4096U {
             return SipServiceProtocol.RpcErrInvalid
         }
-        let minStride = width * 4U
-        if strideBytes < minStride || (byteLen & 4095UL) != 0UL || byteLen > ImageMapStride {
+        let minStride = uint64(width) * 4UL
+        if (strideBytes & 3U) != 0U ||
+            uint64(strideBytes) < minStride ||
+            (byteLen & 4095UL) != 0UL ||
+            byteLen > ImageMapStride {
             return SipServiceProtocol.RpcErrInvalid
         }
         let neededBytes = uint64(strideBytes) * uint64(height)
@@ -222,7 +225,7 @@ public shared class VulkanCommandProcessor {
             }
 
             if cmdType == VulkanCapsuleProtocol.VkCmdBeginRendering {
-                if pktLen != 24UL {
+                if pktLen != 24UL || activeSlot >= 0 {
                     return SipServiceProtocol.RpcErrInvalid
                 }
                 let targetId = SipAbi.ReadU32(p + 0x08UL)
@@ -374,13 +377,17 @@ public shared class VulkanCommandProcessor {
         if x >= imgW || y >= imgH || w == 0U || h == 0U {
             return
         }
-        var copyW = w
-        if x + copyW > imgW {
-            copyW = imgW - x
+        let remW = uint64(imgW - x)
+        let copyW = if uint64(w) > remW {
+            uint32(remW)
+        } else {
+            w
         }
-        var copyH = h
-        if y + copyH > imgH {
-            copyH = imgH - y
+        let remH = uint64(imgH - y)
+        let copyH = if uint64(h) > remH {
+            uint32(remH)
+        } else {
+            h
         }
         let baseVirt = MappedVirt[slot]
         let stride = uint64(StrideBytes[slot])
@@ -434,7 +441,11 @@ public shared class VulkanCommandProcessor {
         var y2 = inY2
         var c2 = inC2
 
-        var area = (int64(x1 - x0) * int64(y2 - y0)) - (int64(y1 - y0) * int64(x2 - x0))
+        let dx10 = int64(x1) - int64(x0)
+        let dy20 = int64(y2) - int64(y0)
+        let dy10 = int64(y1) - int64(y0)
+        let dx20 = int64(x2) - int64(x0)
+        var area = (dx10 * dy20) - (dy10 * dx20)
         if area == 0L {
             return
         }
@@ -508,6 +519,28 @@ public shared class VulkanCommandProcessor {
         let g2 = int64((c2 >> 8) & 0xFFU)
         let r2 = int64((c2 >> 16) & 0xFFU)
 
+        let e0x = int64(x2) - int64(x1)
+        let e0y = int64(y2) - int64(y1)
+        let e1x = int64(x0) - int64(x2)
+        let e1y = int64(y0) - int64(y2)
+        let e2x = int64(x1) - int64(x0)
+        let e2y = int64(y1) - int64(y0)
+        let downShift = if area > 0x000000007FFFFFFFL {
+            24
+        } else {
+            0
+        }
+        let scaledArea = if downShift > 0 {
+            let sa = area >> downShift
+            if sa > 0L {
+                sa
+            } else {
+                1L
+            }
+        } else {
+            area
+        }
+
         let baseVirt = MappedVirt[slot]
         let stride = uint64(StrideBytes[slot])
         var py = minY
@@ -515,13 +548,16 @@ public shared class VulkanCommandProcessor {
             let rowPtr = baseVirt + (uint64(py) * stride)
             var px = minX
             while px <= maxX {
-                let w0 = (int64(x2 - x1) * int64(py - y1)) - (int64(y2 - y1) * int64(px - x1))
-                let w1 = (int64(x0 - x2) * int64(py - y2)) - (int64(y0 - y2) * int64(px - x2))
-                let w2 = (int64(x1 - x0) * int64(py - y0)) - (int64(y1 - y0) * int64(px - x0))
+                let w0 = (e0x * (int64(py) - int64(y1))) - (e0y * (int64(px) - int64(x1)))
+                let w1 = (e1x * (int64(py) - int64(y2))) - (e1y * (int64(px) - int64(x2)))
+                let w2 = (e2x * (int64(py) - int64(y0))) - (e2y * (int64(px) - int64(x0)))
                 if w0 >= 0L && w1 >= 0L && w2 >= 0L {
-                    let b = uint32(((w0 * b0) + (w1 * b1) + (w2 * b2)) / area) & 0xFFU
-                    let g = uint32(((w0 * g0) + (w1 * g1) + (w2 * g2)) / area) & 0xFFU
-                    let r = uint32(((w0 * r0) + (w1 * r1) + (w2 * r2)) / area) & 0xFFU
+                    let sw0 = w0 >> downShift
+                    let sw1 = w1 >> downShift
+                    let sw2 = w2 >> downShift
+                    let b = uint32(((sw0 * b0) + (sw1 * b1) + (sw2 * b2)) / scaledArea) & 0xFFU
+                    let g = uint32(((sw0 * g0) + (sw1 * g1) + (sw2 * g2)) / scaledArea) & 0xFFU
+                    let r = uint32(((sw0 * r0) + (sw1 * r1) + (sw2 * r2)) / scaledArea) & 0xFFU
                     let pixel = 0xFF000000U | (r << 16) | (g << 8) | b
                     SipAbi.WriteU32(rowPtr + (uint64(px) * 4UL), pixel)
                 }
@@ -560,37 +596,66 @@ public shared class VulkanCommandProcessor {
             return
         }
 
-        var copyW = w
-        if srcX + copyW > sW {
-            copyW = sW - srcX
+        var copyW = uint64(w)
+        let remSrcW = uint64(sW - srcX)
+        if copyW > remSrcW {
+            copyW = remSrcW
         }
-        if dstX + copyW > dW {
-            copyW = dW - dstX
-        }
-
-        var copyH = h
-        if srcY + copyH > sH {
-            copyH = sH - srcY
-        }
-        if dstY + copyH > dH {
-            copyH = dH - dstY
+        let remDstW = uint64(dW - dstX)
+        if copyW > remDstW {
+            copyW = remDstW
         }
 
+        var copyH = uint64(h)
+        let remSrcH = uint64(sH - srcY)
+        if copyH > remSrcH {
+            copyH = remSrcH
+        }
+        let remDstH = uint64(dH - dstY)
+        if copyH > remDstH {
+            copyH = remDstH
+        }
+        if copyW == 0UL || copyH == 0UL {
+            return
+        }
+
+        let copyW32 = uint32(copyW)
+        let copyH32 = uint32(copyH)
         let srcBase = MappedVirt[srcSlot]
         let dstBase = MappedVirt[dstSlot]
         let srcStride = uint64(StrideBytes[srcSlot])
         let dstStride = uint64(StrideBytes[dstSlot])
-        let rowBytes = uint64(copyW) * 4UL
+        let rowBytes = copyW * 4UL
+        let reverseRows = srcSlot == dstSlot && dstY > srcY
+        let reverseCols = srcSlot == dstSlot && dstY == srcY && dstX > srcX
 
-        var row uint32 = 0U
-        while row < copyH {
+        var step uint32 = 0U
+        while step < copyH32 {
+            let row = if reverseRows {
+                (copyH32 - 1U) - step
+            } else {
+                step
+            }
             let sRow = srcBase + (uint64(srcY + row) * srcStride) + (uint64(srcX) * 4UL)
             let dRow = dstBase + (uint64(dstY + row) * dstStride) + (uint64(dstX) * 4UL)
-            if blendMode == 0U {
+            if blendMode == 0U && !reverseCols {
                 SipAbi.MemCopy(dRow, sRow, rowBytes)
+            } else if blendMode == 0U {
+                var cStep uint32 = 0U
+                while cStep < copyW32 {
+                    let col = (copyW32 - 1U) - cStep
+                    let px = SipAbi.ReadU32(sRow + (uint64(col) * 4UL))
+                    SipAbi.WriteU32(dRow + (uint64(col) * 4UL), px)
+                    cStep = cStep + 1U
+                }
             } else {
-                var col uint32 = 0U
-                while col < copyW {
+                var cStep uint32 = 0U
+                while cStep < copyW32 {
+                    let col = if reverseCols {
+                        (copyW32 - 1U) - cStep
+                    } else {
+                        cStep
+                    }
                     let sPx = SipAbi.ReadU32(sRow + (uint64(col) * 4UL))
                     let a = (sPx >> 24) & 0xFFU
                     if a == 255U {
@@ -604,10 +669,10 @@ public shared class VulkanCommandProcessor {
                         let blended = 0xFF000000U | (orv << 16) | (og << 8) | ob
                         SipAbi.WriteU32(dRow + (uint64(col) * 4UL), blended)
                     }
-                    col = col + 1U
+                    cStep = cStep + 1U
                 }
             }
-            row = row + 1U
+            step = step + 1U
         }
     }
 }

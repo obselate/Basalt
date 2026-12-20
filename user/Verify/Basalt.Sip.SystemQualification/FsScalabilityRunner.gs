@@ -4135,41 +4135,39 @@ public shared class FsScalabilityRunner {
         var mapped uint64 = 0UL
         var cEp uint64 = 0UL
         var sEp uint64 = 0UL
-        var sGrant uint64 = 0UL
-        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
-        if SipAbi.VmoCreate(4096UL, out ringVmo) != 0L || SipAbi.VmoMap(
-            0UL,
-            ringVmo,
-            ringVaddr,
-            0UL,
-            4096UL,
-            SipAbi.ProtReadWrite,
-            out mapped
-        ) != 0L ||
-            SipAbi.ChannelCreate(ringVmo, 16UL, out cEp, out sEp) != 0L || SipAbi.VmoGrant(
-            ringVmo,
-            rwGrant,
-            out sGrant
-        ) != 0L {
+        var cGrant uint64 = 0UL
+        let cliRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap
+        if SipAbi.VmoCreate(4096UL, out ringVmo) != 0L || SipAbi.VmoGrant(ringVmo, cliRights, out cGrant) != 0L ||
+            SipAbi.VmoMap(0UL, cGrant, ringVaddr, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L ||
+            SipAbi.ChannelCreate(ringVmo, 16UL, out cEp, out sEp) != 0L {
             if sEp != 0UL {
                 let _ = SipAbi.CapRevoke(sEp, 0UL)
             }
             if cEp != 0UL {
                 let _ = SipAbi.CapRevoke(cEp, 0UL)
             }
+            if cGrant != 0UL {
+                let _ = SipAbi.VmoUnmap(0UL, cGrant, ringVaddr, 0UL, 4096UL)
+                let _ = SipAbi.CapRevoke(cGrant, 1UL)
+            }
             if ringVmo != 0UL {
-                let _ = SipAbi.VmoUnmap(0UL, ringVmo, ringVaddr, 0UL, 4096UL)
                 let _ = SipAbi.CapRevoke(ringVmo, 1UL)
             }
             return false
         }
         SipServiceProtocol.InitSessionRing(ringVaddr, 1U)
-        if !SipServiceProtocol.SendHandleBlocking(parentEp, sEp) || !SipServiceProtocol.SendHandleBlocking(
-            parentEp,
-            sGrant
-        ) {
+        if !SipServiceProtocol.SendHandleBlocking(parentEp, sEp) {
+            let _ = SipAbi.CapRevoke(sEp, 0UL)
             let _ = SipAbi.CapRevoke(cEp, 0UL)
-            let _ = SipAbi.VmoUnmap(0UL, ringVmo, ringVaddr, 0UL, 4096UL)
+            let _ = SipAbi.VmoUnmap(0UL, cGrant, ringVaddr, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(cGrant, 1UL)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return false
+        }
+        if !SipServiceProtocol.SendHandleBlocking(parentEp, ringVmo) {
+            let _ = SipAbi.CapRevoke(cEp, 0UL)
+            let _ = SipAbi.VmoUnmap(0UL, cGrant, ringVaddr, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(cGrant, 1UL)
             let _ = SipAbi.CapRevoke(ringVmo, 1UL)
             return false
         }
@@ -4196,12 +4194,12 @@ public shared class FsScalabilityRunner {
         )
         if st != SipServiceProtocol.RpcOk {
             let _ = SipAbi.CapRevoke(cEp, 0UL)
-            let _ = SipAbi.VmoUnmap(0UL, ringVmo, ringVaddr, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            let _ = SipAbi.VmoUnmap(0UL, cGrant, ringVaddr, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(cGrant, 1UL)
             return false
         }
         outClientEp = cEp
-        outRingVmo = ringVmo
+        outRingVmo = cGrant
         return true
     }
 

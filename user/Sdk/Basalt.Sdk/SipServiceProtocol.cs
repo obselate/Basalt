@@ -473,6 +473,20 @@ namespace Basalt.Sip.Common
             ulong name0,
             ulong name1)
         {
+            long pSt = SipAbi.WaitSetWait(0UL, ep, 1UL, SipAbi.WaitAny, 0UL, out _);
+            if (pSt == 0L)
+            {
+                pSt = SipAbi.WaitSetWait(0UL, ep, 1UL, SipAbi.WaitAny, 0UL, out _);
+            }
+            if (pSt == (long)Basalt.Sdk.Abi.BasaltStatus.PeerClosed)
+            {
+                return RpcErrPeerClosed;
+            }
+            if (pSt != 0L && pSt != (long)Basalt.Sdk.Abi.BasaltStatus.TimedOut)
+            {
+                return RpcErrIo;
+            }
+
             uint reqWrite = SipAbi.ReadU32(ringVaddr + 0x08UL);
             uint reqRead = SipAbi.ReadU32(ringVaddr + 0x0CUL);
             if ((reqWrite - reqRead) > RingSlotMask)
@@ -574,16 +588,11 @@ namespace Basalt.Sip.Common
             outRes2 = 0UL;
             outRes3 = 0UL;
 
-            uint respRead = SipAbi.ReadU32(ringVaddr + 0x14UL);
-            uint respWrite = SipAbi.ReadU32(ringVaddr + 0x10UL);
-            while (respRead == respWrite)
+            uint respRead = 0U;
+            uint respWrite = 0U;
+            while (true)
             {
                 long wSt = SipAbi.WaitSetWait(0UL, ep, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out _);
-                respWrite = SipAbi.ReadU32(ringVaddr + 0x10UL);
-                if (respRead != respWrite)
-                {
-                    break;
-                }
                 if (wSt == -10L)
                 {
                     return RpcErrPeerClosed;
@@ -592,6 +601,13 @@ namespace Basalt.Sip.Common
                 {
                     return RpcErrIo;
                 }
+                respRead = SipAbi.ReadU32(ringVaddr + 0x14UL);
+                respWrite = SipAbi.ReadU32(ringVaddr + 0x10UL);
+                if (respRead != respWrite)
+                {
+                    break;
+                }
+                _ = SipAbi.ThreadYield();
             }
 
             ulong slot = ringVaddr + RespSlotsOffset + ((ulong)(respRead & RingSlotMask) * SlotStride);
@@ -713,7 +729,7 @@ namespace Basalt.Sip.Common
         /// <returns>True when the linear transfer succeeded.</returns>
         public static bool SendHandleBlocking(ulong ep, ulong handle)
         {
-            for (ulong spins = 0UL; spins < 256UL; spins++)
+            for (ulong spins = 0UL; spins < 4096UL; spins++)
             {
                 long st = SipAbi.HandleTransferSend(ep, handle, out _);
                 if (st == 0L)

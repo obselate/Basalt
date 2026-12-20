@@ -1151,43 +1151,41 @@ public shared class InstallCommandHandler {
         var cliEp uint64 = 0UL
         var srvEp uint64 = 0UL
         var ringVmo uint64 = 0UL
-        var ringGrant uint64 = 0UL
+        var cliGrant uint64 = 0UL
         var mapped uint64 = 0UL
-        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
-        if SipAbi.VmoCreate(4096UL, out ringVmo) != 0L || SipAbi.VmoMap(
-            0UL,
-            ringVmo,
-            AdminBlkRingBase,
-            0UL,
-            4096UL,
-            SipAbi.ProtReadWrite,
-            out mapped
-        ) != 0L ||
-            SipAbi.ChannelCreate(ringVmo, 16UL, out cliEp, out srvEp) != 0L || SipAbi.VmoGrant(
-            ringVmo,
-            rwGrant,
-            out ringGrant
-        ) != 0L {
+        let cliRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap
+        if SipAbi.VmoCreate(4096UL, out ringVmo) != 0L || SipAbi.VmoGrant(ringVmo, cliRights, out cliGrant) != 0L ||
+            SipAbi.VmoMap(0UL, cliGrant, AdminBlkRingBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L ||
+            SipAbi.ChannelCreate(ringVmo, 16UL, out cliEp, out srvEp) != 0L {
             if cliEp != 0UL {
                 let _ = SipAbi.CapRevoke(cliEp, 0UL)
             }
             if srvEp != 0UL {
                 let _ = SipAbi.CapRevoke(srvEp, 0UL)
             }
+            if cliGrant != 0UL {
+                let _ = SipAbi.VmoUnmap(0UL, cliGrant, AdminBlkRingBase, 0UL, 4096UL)
+                let _ = SipAbi.CapRevoke(cliGrant, 1UL)
+            }
             if ringVmo != 0UL {
-                let _ = SipAbi.VmoUnmap(0UL, ringVmo, AdminBlkRingBase, 0UL, 4096UL)
                 let _ = SipAbi.CapRevoke(ringVmo, 1UL)
             }
             return false
         }
 
         SipServiceProtocol.InitSessionRing(AdminBlkRingBase, 1U)
-        if !SipServiceProtocol.SendHandleBlocking(exec.Ctx.DirEp, srvEp) || !SipServiceProtocol.SendHandleBlocking(
-            exec.Ctx.DirEp,
-            ringGrant
-        ) {
+        if !SipServiceProtocol.SendHandleBlocking(exec.Ctx.DirEp, srvEp) {
+            let _ = SipAbi.CapRevoke(srvEp, 0UL)
             let _ = SipAbi.CapRevoke(cliEp, 0UL)
-            let _ = SipAbi.VmoUnmap(0UL, ringVmo, AdminBlkRingBase, 0UL, 4096UL)
+            let _ = SipAbi.VmoUnmap(0UL, cliGrant, AdminBlkRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(cliGrant, 1UL)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return false
+        }
+        if !SipServiceProtocol.SendHandleBlocking(exec.Ctx.DirEp, ringVmo) {
+            let _ = SipAbi.CapRevoke(cliEp, 0UL)
+            let _ = SipAbi.VmoUnmap(0UL, cliGrant, AdminBlkRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(cliGrant, 1UL)
             let _ = SipAbi.CapRevoke(ringVmo, 1UL)
             return false
         }
@@ -1215,10 +1213,11 @@ public shared class InstallCommandHandler {
         )
         if connSt != SipServiceProtocol.RpcOk {
             let _ = SipAbi.CapRevoke(cliEp, 0UL)
-            let _ = SipAbi.VmoUnmap(0UL, ringVmo, AdminBlkRingBase, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            let _ = SipAbi.VmoUnmap(0UL, cliGrant, AdminBlkRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(cliGrant, 1UL)
             return false
         }
+        ringVmo = cliGrant
 
         let laySt = SipServiceProtocol.CallSessionBlocking(
             cliEp,
@@ -1247,6 +1246,7 @@ public shared class InstallCommandHandler {
         outForeignCount = uint32(r1 >> 32)
         outBasaltVisible = r2
 
+        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
         var dmaVmo uint64 = 0UL
         var dmaGrant uint64 = 0UL
         if SipAbi.VmoCreate(Fat32EspProvisioner.DmaStagingBytes, out dmaVmo) != 0L || SipAbi.VmoMap(
