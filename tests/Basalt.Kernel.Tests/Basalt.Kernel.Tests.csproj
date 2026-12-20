@@ -55,5 +55,6 @@
   <ItemGroup>
     <ProjectReference Include="..\..\user\Sdk\Basalt.Sdk.Abi\Basalt.Sdk.Abi.csproj" />
     <ProjectReference Include="..\..\user\Sdk\Basalt.Sdk\Basalt.Sdk.csproj" />
+    <ProjectReference Include="..\..\user\Packages\Basalt.Desktop.Sdk\Basalt.Desktop.Sdk.csproj" />
   </ItemGroup>
 </Project>

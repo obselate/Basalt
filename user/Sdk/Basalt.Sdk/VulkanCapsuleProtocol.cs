@@ -138,6 +138,72 @@ namespace Basalt.Sip.Common
         /// <summary>UI.COMP RPC opcode querying active desktop width, height, HiDPI UI scale, cursor coordinates, and focused window identifier.</summary>
         public const uint CompOpQueryDesktopGeometry = 14U;
 
+        /// <summary>UI.COMP RPC opcode delivering a keyboard press or release event to the currently focused client window.</summary>
+        public const uint CompOpKeyInput = 15U;
+
+        /// <summary>UI.COMP RPC opcode popping one queued input or window lifecycle event for the calling client session.</summary>
+        public const uint CompOpPollEvent = 16U;
+
+        /// <summary>UI.COMP RPC opcode attaching a server-owned 4 KB SPSC event ring VMO and wake channel endpoint for tickless event delivery.</summary>
+        public const uint CompOpSubscribeEvents = 17U;
+
+        /// <summary>Key input flag indicating a key release event rather than a key press.</summary>
+        public const uint CompKeyFlagRelease = 1U;
+
+        /// <summary>Compositor client event kind indicating no event is pending.</summary>
+        public const uint CompEventNone = 0U;
+
+        /// <summary>Compositor client event kind for window-local pointer motion (Param0 = X, Param1 = Y, Param2 = buttons, Param3 = modifiers).</summary>
+        public const uint CompEventPointerMove = 1U;
+
+        /// <summary>Compositor client event kind for window-local pointer button press (Param0 = X, Param1 = Y, Param2 = button, Param3 = buttons).</summary>
+        public const uint CompEventPointerDown = 2U;
+
+        /// <summary>Compositor client event kind for window-local pointer button release (Param0 = X, Param1 = Y, Param2 = button, Param3 = buttons).</summary>
+        public const uint CompEventPointerUp = 3U;
+
+        /// <summary>Compositor client event kind when the pointer leaves a window surface (Param0 = buttons).</summary>
+        public const uint CompEventPointerLeave = 4U;
+
+        /// <summary>Compositor client event kind for pointer scroll wheel input (Param0 = signed deltaX, Param1 = signed deltaY, Param2 = modifiers).</summary>
+        public const uint CompEventPointerWheel = 5U;
+
+        /// <summary>Compositor client event kind for keyboard key press (Param0 = keyCode, Param1 = modifiers, Param2 = unicodeChar).</summary>
+        public const uint CompEventKeyDown = 6U;
+
+        /// <summary>Compositor client event kind for keyboard key release (Param0 = keyCode, Param1 = modifiers, Param2 = unicodeChar).</summary>
+        public const uint CompEventKeyUp = 7U;
+
+        /// <summary>Compositor client event kind when a window gains or loses keyboard focus (Param0 = 1 focused or 0 unfocused).</summary>
+        public const uint CompEventFocusChanged = 8U;
+
+        /// <summary>Compositor client event kind when a window position changes (Param0 = x, Param1 = y).</summary>
+        public const uint CompEventMoved = 9U;
+
+        /// <summary>Compositor client event kind when a window size or DPI scale changes (Param0 = width, Param1 = height, Param2 = uiScale).</summary>
+        public const uint CompEventResized = 10U;
+
+        /// <summary>Compositor client event kind requesting that the owning client close its window.</summary>
+        public const uint CompEventCloseRequested = 11U;
+
+        /// <summary>Magic signature validating an initialized 4 KB UI.COMP SPSC client event ring VMO.</summary>
+        public const ulong CompEventRingMagic = 0xBA5A174556454E54UL;
+
+        /// <summary>Wire version of the 4 KB UI.COMP SPSC client event ring header.</summary>
+        public const uint CompEventRingVersion = 1U;
+
+        /// <summary>Slot capacity of the 4 KB UI.COMP SPSC client event ring (64 entries of 32 bytes).</summary>
+        public const uint CompEventRingSlots = 64U;
+
+        /// <summary>Power-of-two index mask for the 64-slot UI.COMP SPSC client event ring.</summary>
+        public const uint CompEventRingSlotMask = 63U;
+
+        /// <summary>Byte offset from the start of a 4 KB event ring VMO to slot 0.</summary>
+        public const ulong CompEventRingSlotsOffset = 64UL;
+
+        /// <summary>Byte stride of one compositor event slot inside the 4 KB event ring VMO.</summary>
+        public const ulong CompEventSlotStride = 32UL;
+
         /// <summary>Vulkan command packet opcode beginning a rendering pass on a registered target image (24 bytes).</summary>
         public const uint VkCmdBeginRendering = 1U;
 
@@ -333,6 +399,138 @@ namespace Basalt.Sip.Common
             SipAbi.WriteU32(p + 0x08UL, flags);
             SipAbi.WriteU32(p + 0x0CUL, 0U);
             return offset + 16UL;
+        }
+
+        /// <summary>Packs two 32-bit unsigned integers into one 64-bit wire word (low in bits 0..31, high in bits 32..63).</summary>
+        /// <param name="low">Low 32-bit value.</param>
+        /// <param name="high">High 32-bit value.</param>
+        /// <returns>Packed 64-bit wire word.</returns>
+        public static ulong PackU32Pair(uint low, uint high)
+            => ((ulong)high << 32) | (ulong)low;
+
+        /// <summary>Unpacks the low 32-bit unsigned integer from a packed 64-bit wire word.</summary>
+        /// <param name="packed">Packed 64-bit wire word.</param>
+        /// <returns>Low 32-bit value.</returns>
+        public static uint UnpackLowU32(ulong packed)
+            => (uint)(packed & 0xFFFFFFFFUL);
+
+        /// <summary>Unpacks the high 32-bit unsigned integer from a packed 64-bit wire word.</summary>
+        /// <param name="packed">Packed 64-bit wire word.</param>
+        /// <returns>High 32-bit value.</returns>
+        public static uint UnpackHighU32(ulong packed)
+            => (uint)(packed >> 32);
+
+        /// <summary>Initializes a 4 KB UI.COMP SPSC client event ring header at <paramref name="ringVaddr"/>.</summary>
+        /// <param name="ringVaddr">Writable virtual base address of the 4 KB event ring VMO.</param>
+        public static void InitEventRing(ulong ringVaddr)
+        {
+            SipAbi.MemZero(ringVaddr, 4096UL);
+            SipAbi.WriteU64(ringVaddr + 0x00UL, CompEventRingMagic);
+            SipAbi.WriteU32(ringVaddr + 0x08UL, CompEventRingVersion);
+            SipAbi.WriteU32(ringVaddr + 0x0CUL, CompEventRingSlots);
+            SipAbi.WriteU32(ringVaddr + 0x10UL, 0U);
+            SipAbi.WriteU32(ringVaddr + 0x14UL, 0U);
+            SipAbi.WriteU64(ringVaddr + 0x18UL, 0UL);
+            SipAbi.MemoryFence();
+        }
+
+        /// <summary>Pushes one 32-byte compositor event into the 4 KB SPSC event ring at <paramref name="ringVaddr"/> without blocking.</summary>
+        /// <param name="ringVaddr">Writable virtual base address of the initialized 4 KB event ring VMO.</param>
+        /// <param name="windowId">Target one-based window identifier, or 0 for desktop-level events.</param>
+        /// <param name="eventKind">Event kind constant (<see cref="CompEventPointerMove"/>..).</param>
+        /// <param name="param0">First 32-bit event payload word.</param>
+        /// <param name="param1">Second 32-bit event payload word.</param>
+        /// <param name="param2">Third 32-bit event payload word.</param>
+        /// <param name="param3">Fourth 32-bit event payload word.</param>
+        /// <param name="timestampTsc">Monotonic TSC timestamp captured when the event was produced.</param>
+        /// <returns>True when the event was written, or false when the ring header was invalid or full.</returns>
+        public static bool TryPushEvent(
+            ulong ringVaddr,
+            uint windowId,
+            uint eventKind,
+            uint param0,
+            uint param1,
+            uint param2,
+            uint param3,
+            ulong timestampTsc)
+        {
+            if (ringVaddr == 0UL || SipAbi.ReadU64(ringVaddr + 0x00UL) != CompEventRingMagic)
+            {
+                return false;
+            }
+            uint head = SipAbi.ReadU32(ringVaddr + 0x10UL);
+            uint tail = SipAbi.ReadU32(ringVaddr + 0x14UL);
+            if ((head - tail) >= CompEventRingSlots)
+            {
+                ulong dropped = SipAbi.ReadU64(ringVaddr + 0x18UL);
+                SipAbi.WriteU64(ringVaddr + 0x18UL, dropped + 1UL);
+                SipAbi.MemoryFence();
+                return false;
+            }
+            ulong slotAddr = ringVaddr + CompEventRingSlotsOffset + ((ulong)(head & CompEventRingSlotMask) * CompEventSlotStride);
+            SipAbi.WriteU32(slotAddr + 0x00UL, windowId);
+            SipAbi.WriteU32(slotAddr + 0x04UL, eventKind);
+            SipAbi.WriteU32(slotAddr + 0x08UL, param0);
+            SipAbi.WriteU32(slotAddr + 0x0CUL, param1);
+            SipAbi.WriteU32(slotAddr + 0x10UL, param2);
+            SipAbi.WriteU32(slotAddr + 0x14UL, param3);
+            SipAbi.WriteU64(slotAddr + 0x18UL, timestampTsc);
+            SipAbi.MemoryFence();
+            SipAbi.WriteU32(ringVaddr + 0x10UL, head + 1U);
+            SipAbi.MemoryFence();
+            return true;
+        }
+
+        /// <summary>Pops the next pending 32-byte compositor event from the 4 KB SPSC event ring at <paramref name="ringVaddr"/>.</summary>
+        /// <param name="ringVaddr">Writable virtual base address of the initialized 4 KB event ring VMO.</param>
+        /// <param name="windowId">Receives the one-based target window identifier.</param>
+        /// <param name="eventKind">Receives the event kind constant.</param>
+        /// <param name="param0">Receives the first 32-bit payload word.</param>
+        /// <param name="param1">Receives the second 32-bit payload word.</param>
+        /// <param name="param2">Receives the third 32-bit payload word.</param>
+        /// <param name="param3">Receives the fourth 32-bit payload word.</param>
+        /// <param name="timestampTsc">Receives the producer monotonic TSC timestamp.</param>
+        /// <returns>True when an event was popped, or false when the ring is empty or uninitialized.</returns>
+        public static bool TryPopEvent(
+            ulong ringVaddr,
+            out uint windowId,
+            out uint eventKind,
+            out uint param0,
+            out uint param1,
+            out uint param2,
+            out uint param3,
+            out ulong timestampTsc)
+        {
+            windowId = 0U;
+            eventKind = CompEventNone;
+            param0 = 0U;
+            param1 = 0U;
+            param2 = 0U;
+            param3 = 0U;
+            timestampTsc = 0UL;
+            if (ringVaddr == 0UL || SipAbi.ReadU64(ringVaddr + 0x00UL) != CompEventRingMagic)
+            {
+                return false;
+            }
+            SipAbi.MemoryFence();
+            uint head = SipAbi.ReadU32(ringVaddr + 0x10UL);
+            uint tail = SipAbi.ReadU32(ringVaddr + 0x14UL);
+            if (head == tail)
+            {
+                return false;
+            }
+            ulong slotAddr = ringVaddr + CompEventRingSlotsOffset + ((ulong)(tail & CompEventRingSlotMask) * CompEventSlotStride);
+            windowId = SipAbi.ReadU32(slotAddr + 0x00UL);
+            eventKind = SipAbi.ReadU32(slotAddr + 0x04UL);
+            param0 = SipAbi.ReadU32(slotAddr + 0x08UL);
+            param1 = SipAbi.ReadU32(slotAddr + 0x0CUL);
+            param2 = SipAbi.ReadU32(slotAddr + 0x10UL);
+            param3 = SipAbi.ReadU32(slotAddr + 0x14UL);
+            timestampTsc = SipAbi.ReadU64(slotAddr + 0x18UL);
+            SipAbi.MemoryFence();
+            SipAbi.WriteU32(ringVaddr + 0x14UL, tail + 1U);
+            SipAbi.MemoryFence();
+            return true;
         }
 
         /// <summary>Computes a byte-exact 64-bit FNV-1a digest over <paramref name="byteLen"/> bytes using 8-byte aligned reads.</summary>

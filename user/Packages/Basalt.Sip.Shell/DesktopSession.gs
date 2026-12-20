@@ -130,6 +130,9 @@ public shared class DesktopSession {
     /// Last cursor Y coordinate.
     private var _prevCursorY uint32 = 0U
 
+    /// One-based identifier of the currently focused compositor window tracked by Shell.
+    private var _focusedWinId uint32 = 0U
+
     /// Reusable scratch buffer for echoed console prompt lines.
     private var _promptTmp[]uint8 = [192]uint8{}
 
@@ -196,6 +199,7 @@ public shared class DesktopSession {
         ) {
             SipAbi.WriteU64(resultBase + 0x00UL, 0xDEAD9001UL)
             SipAbi.MemoryFence()
+            let _ = SipAbi.RingSignal(bootEp)
             return
         }
 
@@ -307,6 +311,7 @@ public shared class DesktopSession {
         if !CreateTopBarWindow(ctx) || !CreateConsoleWindow(ctx) || !CreateInspectorWindow(ctx) {
             SipAbi.WriteU64(resultBase + 0x00UL, 0xDEAD9002UL)
             SipAbi.MemoryFence()
+            let _ = SipAbi.RingSignal(bootEp)
             return
         }
 
@@ -315,7 +320,9 @@ public shared class DesktopSession {
         RenderTopBar(exec, bootInfoBase)
         RenderConsole(exec, log)
         inspector.Render(InspectorBufBase, _inspW, _inspH, _scale)
-        PresentDesktop(ctx, tscHz)
+        PresentWindow(ctx, _topBarWinId, tscHz)
+        PresentWindow(ctx, _consoleWinId, tscHz)
+        PresentWindow(ctx, _inspWinId, tscHz)
 
         SipAbi.WriteU64(resultBase + 0x00UL, 1UL)
         SipAbi.MemoryFence()
@@ -324,7 +331,10 @@ public shared class DesktopSession {
         while true {
             if _hidEp == 0UL {
                 var wIdx uint64 = 0UL
-                let _ = SipAbi.WaitSetWait(0UL, _compEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
+                let wSt = SipAbi.WaitSetWait(0UL, _compEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
+                if wSt == -10L {
+                    break
+                }
                 continue
             }
 
@@ -350,6 +360,18 @@ public shared class DesktopSession {
                 out e3
             )
             if hSt != SipServiceProtocol.RpcOk {
+                if hSt == SipServiceProtocol.RpcErrPeerClosed {
+                    CloseHidSession()
+                    let _ = ShellServiceConnector.ConnectService(
+                        ctx.DirEp,
+                        ctx.DirRingVaddr,
+                        InputNetworkProtocol.ServiceTagHidIn,
+                        HidRingBase,
+                        ctx.AllocReqId(),
+                        out _hidEp,
+                        out _hidRingVmo
+                    )
+                }
                 let _ = SipAbi.ThreadYield()
                 continue
             }
@@ -391,13 +413,15 @@ public shared class DesktopSession {
                     out p2,
                     out p3
                 )
+                _focusedWinId = uint32(p0 & 0xFFFFFFFFUL)
+                SyncWindowPositionsFromEvents(ctx)
                 let hitWinId = uint32(p3 & 0xFFFFFFFFUL)
                 let closedWinId = uint32(p3 >> 32)
                 if closedWinId != 0U {
                     if closedWinId == _consoleWinId {
-                        _consoleWinId = 0U
+                        DestroyLocalWindow(ctx, ref _consoleWinId, ref _consoleVmo, ConsoleBufBase, _conW, _conH)
                     } else if closedWinId == _inspWinId {
-                        _inspWinId = 0U
+                        DestroyLocalWindow(ctx, ref _inspWinId, ref _inspVmo, InspectorBufBase, _inspW, _inspH)
                     }
                     dirtyTop = true
                 }
@@ -418,7 +442,7 @@ public shared class DesktopSession {
             let ev0 = uint32(e0 & 0xFFFFFFFFUL)
             let ev1 = uint32(e0 >> 32)
             if ev0 != 0U {
-                HandleKeyEvent(
+                DispatchKeyEvent(
                     ctx,
                     ev0,
                     tscHz,
@@ -434,7 +458,7 @@ public shared class DesktopSession {
                 needPresent = true
             }
             if ev1 != 0U {
-                HandleKeyEvent(
+                DispatchKeyEvent(
                     ctx,
                     ev1,
                     tscHz,
@@ -450,20 +474,24 @@ public shared class DesktopSession {
                 needPresent = true
             }
 
-            if dirtyTop {
+            var presentedSurface = false
+            if dirtyTop && _topBarWinId != 0U {
                 RenderTopBar(exec, bootInfoBase)
+                PresentWindow(ctx, _topBarWinId, tscHz)
+                presentedSurface = true
             }
             if dirtyCon && _consoleWinId != 0U {
                 RenderConsole(exec, log)
+                PresentWindow(ctx, _consoleWinId, tscHz)
+                presentedSurface = true
             }
             if dirtyInsp && _inspWinId != 0U {
                 inspector.Render(InspectorBufBase, _inspW, _inspH, _scale)
+                PresentWindow(ctx, _inspWinId, tscHz)
+                presentedSurface = true
             }
-            if needPresent {
+            if needPresent && !presentedSurface {
                 PresentDesktop(ctx, tscHz)
-                if dirtyTop || dirtyCon || dirtyInsp {
-                    RenderTopBar(exec, bootInfoBase)
-                }
             }
         }
     }
@@ -952,7 +980,12 @@ public shared class DesktopSession {
             lineH
         }
         let visLines = int32(usableH / lineH)
-        let maxCols = int32((_conW - (padX * 2U)) / (DesktopFont.GlyphWidth * _scale))
+        let innerW = if _conW > (padX * 2U) {
+            _conW - (padX * 2U)
+        } else {
+            DesktopFont.GlyphWidth * _scale
+        }
+        let maxCols = int32(innerW / (DesktopFont.GlyphWidth * _scale))
 
         let total = log.Count()
         var endLine = total - _scrollUp
@@ -1161,19 +1194,16 @@ public shared class DesktopSession {
         var mapped uint64 = 0UL
         var roGrant uint64 = 0UL
         let roRights = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsGrant | SipAbi.RightsTransfer
-        if SipAbi.VmoCreate(pageBytes, out vmo) != 0L || SipAbi.VmoMap(
-            0UL,
-            vmo,
-            mapBase,
-            0UL,
-            pageBytes,
-            SipAbi.ProtReadWrite,
-            out mapped
-        ) != 0L ||
-            SipAbi.VmoGrant(vmo, roRights, out roGrant) != 0L {
-            if vmo != 0UL {
-                let _ = SipAbi.CapRevoke(vmo, 1UL)
-            }
+        if SipAbi.VmoCreate(pageBytes, out vmo) != 0L {
+            return false
+        }
+        if SipAbi.VmoMap(0UL, vmo, mapBase, 0UL, pageBytes, SipAbi.ProtReadWrite, out mapped) != 0L {
+            let _ = SipAbi.CapRevoke(vmo, 1UL)
+            return false
+        }
+        if SipAbi.VmoGrant(vmo, roRights, out roGrant) != 0L {
+            let _ = SipAbi.VmoUnmap(0UL, vmo, mapBase, 0UL, pageBytes)
+            let _ = SipAbi.CapRevoke(vmo, 1UL)
             return false
         }
 
@@ -1207,6 +1237,23 @@ public shared class DesktopSession {
 
         if !SipServiceProtocol.SendHandleBlocking(_compEp, roGrant) {
             let _ = SipAbi.CapRevoke(roGrant, 1UL)
+            let _ = SipServiceProtocol.CallSessionBlocking(
+                _compEp,
+                CompRingBase,
+                VulkanCapsuleProtocol.CompOpDestroyWindow,
+                0U,
+                ctx.AllocReqId(),
+                r0,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                out r1,
+                out r2,
+                out r3,
+                out mapped
+            )
             let _ = SipAbi.VmoUnmap(0UL, vmo, mapBase, 0UL, pageBytes)
             let _ = SipAbi.CapRevoke(vmo, 1UL)
             return false
@@ -1230,6 +1277,23 @@ public shared class DesktopSession {
             out mapped
         )
         if stAttach != SipServiceProtocol.RpcOk {
+            let _ = SipServiceProtocol.CallSessionBlocking(
+                _compEp,
+                CompRingBase,
+                VulkanCapsuleProtocol.CompOpDestroyWindow,
+                0U,
+                ctx.AllocReqId(),
+                r0,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                out r1,
+                out r2,
+                out r3,
+                out mapped
+            )
             let _ = SipAbi.VmoUnmap(0UL, vmo, mapBase, 0UL, pageBytes)
             let _ = SipAbi.CapRevoke(vmo, 1UL)
             return false
@@ -1250,7 +1314,7 @@ public shared class DesktopSession {
         var r1 uint64 = 0UL
         var r2 uint64 = 0UL
         var r3 uint64 = 0UL
-        let _ = SipServiceProtocol.CallSessionBlocking(
+        let st = SipServiceProtocol.CallSessionBlocking(
             _compEp,
             CompRingBase,
             VulkanCapsuleProtocol.CompOpFocusWindow,
@@ -1267,6 +1331,228 @@ public shared class DesktopSession {
             out r2,
             out r3
         )
+        if st == SipServiceProtocol.RpcOk {
+            _focusedWinId = winId
+        }
+    }
+
+    /// Routes one packed HID key event either to Shell's focused Console window or to UI.COMP for third-party app windows.
+    /// @param ctx Shell IPC context.
+    /// @param packedEvent Packed HID key event (low 16 bits key code, high 16 bits modifiers).
+    /// @param tscHz Platform calibrated TSC frequency in Hz.
+    /// @param exec Command executor.
+    /// @param log Console output line log.
+    /// @param inspector Tabbed visual inspector.
+    /// @param parsed Reusable parsed command line buffer.
+    /// @param cmdResult Reusable command result table.
+    /// @param dirtyTop Set true when TopBar needs repaint.
+    /// @param dirtyCon Set true when Console needs repaint.
+    /// @param dirtyInsp Set true when Inspector needs repaint.
+    private func DispatchKeyEvent(
+        ctx ShellContext,
+        packedEvent uint32,
+        tscHz uint64,
+        exec CommandExecutor,
+        log ConsoleLineLog,
+        inspector InspectorView,
+        parsed ParsedCommandLine,
+        cmdResult ConsoleTable,
+        ref dirtyTop bool,
+        ref dirtyCon bool,
+        ref dirtyInsp bool
+    ) void {
+        if _consoleWinId != 0U && (_focusedWinId == _consoleWinId || _focusedWinId == 0U) {
+            HandleKeyEvent(
+                ctx,
+                packedEvent,
+                tscHz,
+                exec,
+                log,
+                inspector,
+                parsed,
+                cmdResult,
+                ref dirtyTop,
+                ref dirtyCon,
+                ref dirtyInsp
+            )
+            return
+        }
+        let code = packedEvent & 0xFFFFU
+        let unicodeChar = if code >= 32U && code <= 126U {
+            code
+        } else {
+            0U
+        }
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let _ = SipServiceProtocol.CallSessionBlocking(
+            _compEp,
+            CompRingBase,
+            VulkanCapsuleProtocol.CompOpKeyInput,
+            0U,
+            ctx.AllocReqId(),
+            uint64(packedEvent),
+            uint64(unicodeChar),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+    }
+
+    /// Drains queued UI.COMP lifecycle events so dragged Console or Inspector coordinates stay synchronized for click hit-testing.
+    /// @param ctx Shell IPC context.
+    private func SyncWindowPositionsFromEvents(ctx ShellContext) void {
+        var count int32 = 0
+        while count < 32 {
+            var r0 uint64 = 0UL
+            var r1 uint64 = 0UL
+            var r2 uint64 = 0UL
+            var r3 uint64 = 0UL
+            let st = SipServiceProtocol.CallSessionBlocking(
+                _compEp,
+                CompRingBase,
+                VulkanCapsuleProtocol.CompOpPollEvent,
+                0U,
+                ctx.AllocReqId(),
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            )
+            if st != SipServiceProtocol.RpcOk {
+                break
+            }
+            let evKind = uint32(r0 & 0xFFFFFFFFUL)
+            if evKind == VulkanCapsuleProtocol.CompEventNone {
+                break
+            }
+            let evWin = uint32(r0 >> 32)
+            if evKind == VulkanCapsuleProtocol.CompEventMoved {
+                let nx = uint32(r1 & 0xFFFFFFFFUL)
+                let ny = uint32(r1 >> 32)
+                if evWin == _consoleWinId {
+                    _conX = nx
+                    _conY = ny
+                } else if evWin == _inspWinId {
+                    _inspX = nx
+                    _inspY = ny
+                }
+            }
+            count = count + 1
+        }
+    }
+
+    /// Destroys a Shell-owned window in UI.COMP and unmaps plus revokes its swapchain VMO cleanly.
+    /// @param ctx Shell IPC context.
+    /// @param winId Window identifier reference cleared on teardown.
+    /// @param vmo Swapchain VMO handle reference cleared on teardown.
+    /// @param mapBase Mapped local virtual base address of the swapchain VMO.
+    /// @param w Window width in pixels.
+    /// @param h Window height in pixels.
+    private func DestroyLocalWindow(
+        ctx ShellContext,
+        ref winId uint32,
+        ref vmo uint64,
+        mapBase uint64,
+        w uint32,
+        h uint32
+    ) void {
+        if winId != 0U {
+            var r0 uint64 = 0UL
+            var r1 uint64 = 0UL
+            var r2 uint64 = 0UL
+            var r3 uint64 = 0UL
+            let _ = SipServiceProtocol.CallSessionBlocking(
+                _compEp,
+                CompRingBase,
+                VulkanCapsuleProtocol.CompOpDestroyWindow,
+                0U,
+                ctx.AllocReqId(),
+                uint64(winId),
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            )
+            if _focusedWinId == winId {
+                _focusedWinId = 0U
+            }
+            winId = 0U
+        }
+        if vmo != 0UL {
+            let pageBytes = ((uint64(w) * uint64(h) * 4UL) + 4095UL) & 0xFFFFFFFFFFFFF000UL
+            let _ = SipAbi.VmoUnmap(0UL, vmo, mapBase, 0UL, pageBytes)
+            let _ = SipAbi.CapRevoke(vmo, 1UL)
+            vmo = 0UL
+        }
+    }
+
+    /// Closes the current HID.IN session endpoint and unmaps its 4 KB session ring VMO.
+    private func CloseHidSession() void {
+        if _hidEp != 0UL {
+            let _ = SipAbi.CapRevoke(_hidEp, 0UL)
+            _hidEp = 0UL
+        }
+        if _hidRingVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, _hidRingVmo, HidRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(_hidRingVmo, 1UL)
+            _hidRingVmo = 0UL
+        }
+    }
+
+    /// Presents a specific dirty window surface via CompOpPresentWindow so updated swapchain pixels are always composited.
+    /// @param ctx Shell IPC context.
+    /// @param winId One-based window identifier whose surface was updated.
+    /// @param tscHz Platform calibrated TSC frequency in Hz.
+    private func PresentWindow(ctx ShellContext, winId uint32, tscHz uint64) void {
+        if winId == 0U {
+            return
+        }
+        SipAbi.MemoryFence()
+        let t0 = SipAbi.ReadTsc()
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+        let _ = SipServiceProtocol.CallSessionBlocking(
+            _compEp,
+            CompRingBase,
+            VulkanCapsuleProtocol.CompOpPresentWindow,
+            VulkanCapsuleProtocol.PresentFlagMirrorGop | VulkanCapsuleProtocol.PresentFlagSkipHash,
+            ctx.AllocReqId(),
+            uint64(winId),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        )
+        let dt = SipAbi.ReadTsc() - t0
+        if tscHz >= 1000000UL {
+            _lastFrameUs = dt / (tscHz / 1000000UL)
+        }
     }
 
     /// Presents all dirty compositor regions to the active display scanout and records frame latency in microseconds.

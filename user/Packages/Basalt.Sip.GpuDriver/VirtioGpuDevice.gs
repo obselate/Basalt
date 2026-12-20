@@ -151,6 +151,9 @@ public shared class VirtioGpuDevice {
     /// UEFI GOP pixel format (0=RGBX, 1=BGRX).
     private var _gopPixelFormat uint32 = 1U
 
+    /// True when PCIe BAR 4 is mapped at <see cref="Bar4VirtBase"/> and safe to issue a hardware reset write.
+    private var _bar4Mapped bool = false
+
     /// Last hardware bring-up diagnostic code (0 on success, or 0xDEAD3C2x on failure).
     public var LastInitError uint64 = 0UL
 
@@ -184,6 +187,7 @@ public shared class VirtioGpuDevice {
         _activeScanoutW = 0U
         _activeScanoutH = 0U
         _nextResourceId = 1U
+        _bar4Mapped = false
         DmaCmdCount = 0UL
         MsixIrqCount = 0UL
         NegotiatedFeaturesWord1 = 0U
@@ -212,6 +216,10 @@ public shared class VirtioGpuDevice {
 
         if _devCap == 0UL {
             if _gopMappedBytes == 0UL {
+                if _gopVmo != 0UL {
+                    let _ = SipAbi.CapRevoke(_gopVmo, 1UL)
+                    _gopVmo = 0UL
+                }
                 return false
             }
             BackendKind = VulkanCapsuleProtocol.GpuBackendGopFallback
@@ -221,6 +229,13 @@ public shared class VirtioGpuDevice {
         }
 
         if !InitVirtioPciHardware() {
+            ShutdownVirtioPciOnly()
+            if _gopMappedBytes > 0UL {
+                BackendKind = VulkanCapsuleProtocol.GpuBackendGopFallback
+                VendorId = 0x1234U
+                DeviceId = 0x1111U
+                return true
+            }
             ShutdownHardware()
             return false
         }
@@ -240,6 +255,7 @@ public shared class VirtioGpuDevice {
             LastInitError = 0xDEAD3C21UL
             return false
         }
+        _bar4Mapped = true
         if SipAbi.VmoCreate(DmaVmoBytes, out _dmaVmo) != 0L {
             LastInitError = 0xDEAD3C22UL
             return false
@@ -409,7 +425,7 @@ public shared class VirtioGpuDevice {
         if BackendKind != VulkanCapsuleProtocol.GpuBackendVirtioVtd || _devCap == 0UL {
             return true
         }
-        if byteLen == 0UL || byteLen > ImageIovaStride {
+        if slotIdx >= uint32(VulkanCommandProcessor.MaxImages) || byteLen == 0UL || byteLen > ImageIovaStride {
             return false
         }
 
@@ -419,7 +435,11 @@ public shared class VirtioGpuDevice {
         }
 
         let resId = _nextResourceId
-        _nextResourceId = _nextResourceId + 1U
+        _nextResourceId = if _nextResourceId == 0xFFFFFFFFU {
+            1U
+        } else {
+            _nextResourceId + 1U
+        }
 
         let req = DmaVirtBase + ReqOff
         let resp = DmaVirtBase + RespOff
@@ -511,7 +531,13 @@ public shared class VirtioGpuDevice {
         dirtyW uint32,
         dirtyH uint32
     ) bool {
-        if BackendKind != VulkanCapsuleProtocol.GpuBackendVirtioVtd || resId == 0U {
+        if BackendKind != VulkanCapsuleProtocol.GpuBackendVirtioVtd || resId == 0U || dirtyW == 0U || dirtyH == 0U {
+            return false
+        }
+        if dirtyX >= imgWidth ||
+            dirtyY >= imgHeight ||
+            (uint64(dirtyX) + uint64(dirtyW)) > uint64(imgWidth) ||
+            (uint64(dirtyY) + uint64(dirtyH)) > uint64(imgHeight) {
             return false
         }
 
@@ -588,13 +614,17 @@ public shared class VirtioGpuDevice {
             return true
         }
 
-        var copyW = dirtyW
-        if dirtyX + copyW > _gopWidth {
-            copyW = _gopWidth - dirtyX
+        let remW = uint64(_gopWidth - dirtyX)
+        let copyW = if uint64(dirtyW) > remW {
+            uint32(remW)
+        } else {
+            dirtyW
         }
-        var copyH = dirtyH
-        if dirtyY + copyH > _gopHeight {
-            copyH = _gopHeight - dirtyY
+        let remH = uint64(_gopHeight - dirtyY)
+        var copyH = if uint64(dirtyH) > remH {
+            uint32(remH)
+        } else {
+            dirtyH
         }
 
         let dstStrideBytes = uint64(_gopStridePixels) * 4UL
@@ -602,8 +632,9 @@ public shared class VirtioGpuDevice {
         if dirtyY >= maxRows {
             return true
         }
-        if dirtyY + copyH > maxRows {
-            copyH = maxRows - dirtyY
+        let remRows = uint64(maxRows - dirtyY)
+        if uint64(copyH) > remRows {
+            copyH = uint32(remRows)
         }
 
         let rowBytes = uint64(copyW) * 4UL
@@ -632,12 +663,13 @@ public shared class VirtioGpuDevice {
         return true
     }
 
-    /// Resets VirtIO hardware, unbinds DMA VMOs, revokes IRQ and DeviceCap handles, and unmaps local hardware VMOs.
-    public func ShutdownHardware() void {
-        if BackendKind == VulkanCapsuleProtocol.GpuBackendVirtioVtd && _devCap != 0UL {
+    /// Resets VirtIO PCIe hardware and releases PCIe DMA, IRQ, and DeviceCap resources while preserving any mapped GOP VMO.
+    private func ShutdownVirtioPciOnly() void {
+        if _bar4Mapped && _devCap != 0UL {
             SipAbi.WriteU8(Bar4VirtBase + 0x14UL, 0U)
             SipAbi.MemoryFence()
         }
+        _bar4Mapped = false
         if _ctrlIrq != 0UL {
             let _ = SipAbi.CapRevoke(_ctrlIrq, 0UL)
             _ctrlIrq = 0UL
@@ -658,6 +690,11 @@ public shared class VirtioGpuDevice {
             let _ = SipAbi.CapRevoke(_devCap, 0UL)
             _devCap = 0UL
         }
+    }
+
+    /// Resets VirtIO hardware, unbinds DMA VMOs, revokes IRQ and DeviceCap handles, and unmaps local hardware VMOs.
+    public func ShutdownHardware() void {
+        ShutdownVirtioPciOnly()
         if _gopVmo != 0UL {
             if _gopMappedBytes > 0UL {
                 let _ = SipAbi.VmoUnmap(0UL, _gopVmo, GopVirtBase, 0UL, _gopMappedBytes)

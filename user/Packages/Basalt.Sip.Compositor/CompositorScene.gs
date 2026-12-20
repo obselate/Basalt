@@ -25,6 +25,9 @@ public shared class CompositorScene {
     /// Byte length of the compositor Vulkan command buffer VMO (32 KB).
     private const CmdBufBytes uint64 = 32768UL
 
+    /// Maximum command-buffer write offset leaving room for the mandatory 16-byte VkCmdEndRendering packet.
+    private const CmdBufWriteLimit uint64 = 32752UL
+
     /// Active desktop scanout width in pixels (640 in CI mode or native GOP width in interactive mode).
     public var ActiveWidth uint32 = VulkanCapsuleProtocol.DesktopWidth
 
@@ -106,6 +109,9 @@ public shared class CompositorScene {
     /// Previous pointer button bitmask used for click and title-bar drag edge detection.
     private var _prevPointerButtons uint32 = 0U
 
+    /// One-based identifier of the window currently hovered by the pointer, or 0.
+    private var _hoverWinId uint32 = 0U
+
     /// Zero-based window slot currently being dragged by its title bar, or -1 when idle.
     private var _dragSlot int32 = -1
 
@@ -169,6 +175,12 @@ public shared class CompositorScene {
     /// Per-window swapchain row strides in bytes.
     private var _winStride[]uint32 = [64]uint32{}
 
+    /// Per-window attached swapchain pixel widths (may differ from _winW while client processes a resize event).
+    private var _winSurfW[]uint32 = [64]uint32{}
+
+    /// Per-window attached swapchain pixel heights (may differ from _winH while client processes a resize event).
+    private var _winSurfH[]uint32 = [64]uint32{}
+
     /// Per-window GPU.VK registered image identifiers.
     private var _winGpuImg[]uint32 = [64]uint32{}
 
@@ -220,6 +232,7 @@ public shared class CompositorScene {
         _nextReqId = 1UL
         _activeWinCount = 0
         _prevPointerButtons = 0U
+        _hoverWinId = 0U
         _dragSlot = -1
         InteractiveMode = interactive
 
@@ -311,7 +324,7 @@ public shared class CompositorScene {
         out outWinId uint32
     ) int32 {
         outWinId = 0U
-        if w == 0U || h == 0U || w > ActiveWidth || h > ActiveHeight {
+        if w == 0U || h == 0U || w > ActiveWidth || h > ActiveHeight || x >= ActiveWidth || y >= ActiveHeight {
             return SipServiceProtocol.RpcErrInvalid
         }
         var slot int32 = -1
@@ -340,6 +353,8 @@ public shared class CompositorScene {
         _winSurfaceVmo[slot] = 0UL
         _winByteLen[slot] = 0UL
         _winStride[slot] = 0U
+        _winSurfW[slot] = 0U
+        _winSurfH[slot] = 0U
         _winGpuImg[slot] = 0U
         RebuildZOrder()
         MarkWindowChromeDirty(slot)
@@ -347,19 +362,23 @@ public shared class CompositorScene {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Attaches a client-transferred surface VMO grant to <paramref name="winId"/> and registers it zero-copy with GPU.VK.
+    /// Attaches a client-transferred surface VMO grant to <paramref name="winId"/> and registers it zero-copy with GPU.VK atomically.
     /// @param sessionIdx Owning client session index.
-    /// @param winId One-based window identifier (1..8).
+    /// @param winId One-based window identifier (1..64).
     /// @param surfaceVmo Linearly transferred surface VMO grant carrying RightsGrant.
-    /// @param strideBytes Surface row stride in bytes.
+    /// @param strideBytes Surface row stride in bytes (4-byte aligned).
     /// @param byteLen Page-aligned surface VMO byte length.
+    /// @param newW Optional replacement window width in pixels, or 0 to keep current width.
+    /// @param newH Optional replacement window height in pixels, or 0 to keep current height.
     /// @returns RpcOk on success, or a negative RPC error code.
     public func AttachSwapchainVmo(
         sessionIdx int32,
         winId uint32,
         surfaceVmo uint64,
         strideBytes uint32,
-        byteLen uint64
+        byteLen uint64,
+        newW uint32,
+        newH uint32
     ) int32 {
         if winId == 0U || winId > uint32(MaxWindows) || surfaceVmo == 0UL {
             return SipServiceProtocol.RpcErrInvalid
@@ -371,44 +390,74 @@ public shared class CompositorScene {
         if _winOwner[slot] != sessionIdx {
             return SipServiceProtocol.RpcErrDenied
         }
-        if strideBytes < (_winW[slot] * 4U) || (byteLen & 4095UL) != 0UL {
+        let hasNewDims = newW != 0U || newH != 0U
+        let targetW = if hasNewDims {
+            newW
+        } else {
+            _winW[slot]
+        }
+        let targetH = if hasNewDims {
+            newH
+        } else {
+            _winH[slot]
+        }
+        if targetW == 0U || targetH == 0U || targetW > ActiveWidth || targetH > ActiveHeight {
             return SipServiceProtocol.RpcErrInvalid
         }
-        if (uint64(strideBytes) * uint64(_winH[slot])) > byteLen {
+        if (strideBytes & 3U) != 0U || uint64(strideBytes) < (uint64(targetW) * 4UL) || (byteLen & 4095UL) != 0UL {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        if (uint64(strideBytes) * uint64(targetH)) > byteLen {
             return SipServiceProtocol.RpcErrInvalid
         }
 
-        if _winGpuImg[slot] != 0U {
-            UnregisterGpuImageBestEffort(_winGpuImg[slot])
-            _winGpuImg[slot] = 0U
-        }
-        if _winSurfaceVmo[slot] != 0UL {
-            let _ = SipAbi.CapRevoke(_winSurfaceVmo[slot], 1UL)
-            _winSurfaceVmo[slot] = 0UL
-        }
+        let oldVmo = _winSurfaceVmo[slot]
+        let oldStride = _winStride[slot]
+        let oldByteLen = _winByteLen[slot]
+        let oldSurfW = _winSurfW[slot]
+        let oldSurfH = _winSurfH[slot]
+        let oldGpuImg = _winGpuImg[slot]
 
         _winSurfaceVmo[slot] = surfaceVmo
         _winStride[slot] = strideBytes
         _winByteLen[slot] = byteLen
+        _winSurfW[slot] = targetW
+        _winSurfH[slot] = targetH
 
         var imgId uint32 = 0U
         var st = RegisterWindowSurfaceOnGpu(slot, out imgId)
         if st == SipServiceProtocol.RpcErrPeerClosed {
             if ConnectAndRegisterGpuResources(true) {
                 if _winGpuImg[slot] != 0U {
-                    return SipServiceProtocol.RpcOk
+                    imgId = _winGpuImg[slot]
+                    st = SipServiceProtocol.RpcOk
+                } else {
+                    st = RegisterWindowSurfaceOnGpu(slot, out imgId)
                 }
-                st = RegisterWindowSurfaceOnGpu(slot, out imgId)
             }
         }
         if st != SipServiceProtocol.RpcOk {
-            let _ = SipAbi.CapRevoke(_winSurfaceVmo[slot], 1UL)
-            _winSurfaceVmo[slot] = 0UL
-            _winStride[slot] = 0U
-            _winByteLen[slot] = 0UL
+            _winSurfaceVmo[slot] = oldVmo
+            _winStride[slot] = oldStride
+            _winByteLen[slot] = oldByteLen
+            _winSurfW[slot] = oldSurfW
+            _winSurfH[slot] = oldSurfH
+            _winGpuImg[slot] = oldGpuImg
             return st
         }
+
         _winGpuImg[slot] = imgId
+        if oldGpuImg != 0U && oldGpuImg != imgId {
+            UnregisterGpuImageBestEffort(oldGpuImg)
+        }
+        if oldVmo != 0UL {
+            let _ = SipAbi.CapRevoke(oldVmo, 1UL)
+        }
+        if hasNewDims && (targetW != _winW[slot] || targetH != _winH[slot]) {
+            MarkWindowChromeDirty(slot)
+            _winW[slot] = targetW
+            _winH[slot] = targetH
+        }
         MarkWindowChromeDirty(slot)
         return SipServiceProtocol.RpcOk
     }
@@ -530,8 +579,13 @@ public shared class CompositorScene {
         _winTitle1[slot] = 0UL
         _winByteLen[slot] = 0UL
         _winStride[slot] = 0U
+        _winSurfW[slot] = 0U
+        _winSurfH[slot] = 0U
         if _dragSlot == slot {
             _dragSlot = -1
+        }
+        if _hoverWinId == winId {
+            _hoverWinId = 0U
         }
         if FocusedWindowId == winId {
             FocusedWindowId = 0U
@@ -728,23 +782,55 @@ public shared class CompositorScene {
             return SipServiceProtocol.RpcErrNotFound
         }
         var maxNormalZ uint32 = 0U
+        var maxCount int32 = 0
         var i int32 = 0
         while i < MaxWindows {
             if _winActive[i] != 0U && (_winFlags[i] & VulkanCapsuleProtocol.WindowFlagChromeless) == 0U {
                 if _winZ[i] > maxNormalZ {
                     maxNormalZ = _winZ[i]
+                    maxCount = 1
+                } else if _winZ[i] == maxNormalZ {
+                    maxCount = maxCount + 1
                 }
             }
             i = i + 1
         }
         let prevFocused = FocusedWindowId
         FocusedWindowId = winId
-        if (_winFlags[slot] & VulkanCapsuleProtocol.WindowFlagChromeless) == 0U && _winZ[slot] <= maxNormalZ {
-            _winZ[slot] = maxNormalZ + 1U
-            RebuildZOrder()
+        if (_winFlags[slot] & VulkanCapsuleProtocol.WindowFlagChromeless) == 0U {
+            let alreadyTop = _winZ[slot] == maxNormalZ && maxCount == 1
+            if !alreadyTop {
+                if maxNormalZ >= 0xFFFFFFF0U {
+                    NormalizeZOrders()
+                    maxNormalZ = uint32(_activeWinCount)
+                }
+                _winZ[slot] = maxNormalZ + 1U
+                RebuildZOrder()
+            }
         }
-        if prevFocused != 0U && prevFocused <= uint32(MaxWindows) && _winActive[int32(prevFocused - 1U)] != 0U {
-            MarkWindowChromeDirty(int32(prevFocused - 1U))
+        if prevFocused != winId {
+            if prevFocused != 0U && prevFocused <= uint32(MaxWindows) && _winActive[int32(prevFocused - 1U)] != 0U {
+                let prevSlot = int32(prevFocused - 1U)
+                MarkWindowChromeDirty(prevSlot)
+                CompositorEventHub.Enqueue(
+                    _winOwner[prevSlot],
+                    prevFocused,
+                    VulkanCapsuleProtocol.CompEventFocusChanged,
+                    0U,
+                    0U,
+                    0U,
+                    0U
+                )
+            }
+            CompositorEventHub.Enqueue(
+                _winOwner[slot],
+                winId,
+                VulkanCapsuleProtocol.CompEventFocusChanged,
+                1U,
+                0U,
+                0U,
+                0U
+            )
         }
         MarkWindowChromeDirty(slot)
         outNewZ = uint64(_winZ[slot])
@@ -775,24 +861,36 @@ public shared class CompositorScene {
         } else {
             newY
         }
-        if clampedX + 64U > ActiveWidth {
+        if (uint64(clampedX) + 64UL) > uint64(ActiveWidth) {
             clampedX = if ActiveWidth > 64U {
                 ActiveWidth - 64U
             } else {
                 0U
             }
         }
-        if clampedY + 32U > ActiveHeight {
+        if (uint64(clampedY) + 32UL) > uint64(ActiveHeight) {
             clampedY = if ActiveHeight > 32U {
                 ActiveHeight - 32U
             } else {
                 0U
             }
         }
+        let moved = clampedX != _winX[slot] || clampedY != _winY[slot]
         MarkWindowChromeDirty(slot)
         _winX[slot] = clampedX
         _winY[slot] = clampedY
         MarkWindowChromeDirty(slot)
+        if moved {
+            CompositorEventHub.Enqueue(
+                _winOwner[slot],
+                winId,
+                VulkanCapsuleProtocol.CompEventMoved,
+                clampedX,
+                clampedY,
+                0U,
+                0U
+            )
+        }
         return SipServiceProtocol.RpcOk
     }
 
@@ -812,10 +910,22 @@ public shared class CompositorScene {
         if newW > ActiveWidth || newH > ActiveHeight {
             return SipServiceProtocol.RpcErrInvalid
         }
+        let changed = newW != _winW[slot] || newH != _winH[slot]
         MarkWindowChromeDirty(slot)
         _winW[slot] = newW
         _winH[slot] = newH
         MarkWindowChromeDirty(slot)
+        if changed {
+            CompositorEventHub.Enqueue(
+                _winOwner[slot],
+                winId,
+                VulkanCapsuleProtocol.CompEventResized,
+                newW,
+                newH,
+                UiScale,
+                0U
+            )
+        }
         return SipServiceProtocol.RpcOk
     }
 
@@ -1008,6 +1118,16 @@ public shared class CompositorScene {
                 }
             }
             if _winGpuImg[slot] != 0U {
+                let blitW = if _winSurfW[slot] > 0U && _winSurfW[slot] < ww {
+                    _winSurfW[slot]
+                } else {
+                    ww
+                }
+                let blitH = if _winSurfH[slot] > 0U && _winSurfH[slot] < wh {
+                    _winSurfH[slot]
+                } else {
+                    wh
+                }
                 let cx0 = if wx > scX0 {
                     wx
                 } else {
@@ -1018,8 +1138,8 @@ public shared class CompositorScene {
                 } else {
                     scY0
                 }
-                let wxEnd = wx + ww
-                let wyEnd = wy + wh
+                let wxEnd = wx + blitW
+                let wyEnd = wy + blitH
                 let cx1 = if wxEnd < scX1 {
                     wxEnd
                 } else {
@@ -1030,7 +1150,7 @@ public shared class CompositorScene {
                 } else {
                     scY1
                 }
-                if cx0 < cx1 && cy0 < cy1 {
+                if cx0 < cx1 && cy0 < cy1 && (cursor + 40UL) <= CmdBufWriteLimit {
                     cursor = VulkanCapsuleProtocol.WriteCmdBlitImage(
                         CmdBufBase,
                         cursor,
@@ -1071,7 +1191,7 @@ public shared class CompositorScene {
             } else {
                 scY1
             }
-            if cx0 < cx1 && cy0 < cy1 {
+            if cx0 < cx1 && cy0 < cy1 && (cursor + 40UL) <= CmdBufWriteLimit {
                 cursor = VulkanCapsuleProtocol.WriteCmdBlitImage(
                     CmdBufBase,
                     cursor,
@@ -1117,6 +1237,7 @@ public shared class CompositorScene {
         if subSt != SipServiceProtocol.RpcOk {
             return subSt
         }
+        _timelineSeq = renderSigVal
 
         let imgFlags = (uint64(presentFlags) << 32) | uint64(targetImgId)
         let xyPacked = (uint64(scY0) << 32) | uint64(scX0)
@@ -1161,6 +1282,20 @@ public shared class CompositorScene {
         outDmaCmds = r2
         outTimelineVal = SipAbi.ReadU64(TimelineBase + 0x00UL)
         return SipServiceProtocol.RpcOk
+    }
+
+    /// Normalizes all active non-chromeless window Z-order values to 1..N while preserving relative stacking order.
+    private func NormalizeZOrders() void {
+        var nextZ uint32 = 1U
+        var i int32 = 0
+        while i < _activeWinCount {
+            let s = _zSortedSlots[i]
+            if (_winFlags[s] & VulkanCapsuleProtocol.WindowFlagChromeless) == 0U {
+                _winZ[s] = nextZ
+                nextZ = nextZ + 1U
+            }
+            i = i + 1
+        }
     }
 
     /// Rebuilds the pre-sorted active window slot list ordered ascending by Z-order with stable slot-index tie breaking.
@@ -1318,7 +1453,7 @@ public shared class CompositorScene {
         } else {
             scY1
         }
-        if x0 < x1 && y0 < y1 {
+        if x0 < x1 && y0 < y1 && (cursor + 32UL) <= CmdBufWriteLimit {
             cursor = VulkanCapsuleProtocol.WriteCmdClearColorRect(
                 CmdBufBase,
                 cursor,
@@ -1492,19 +1627,19 @@ public shared class CompositorScene {
         var mapped uint64 = 0UL
         var cliEp uint64 = 0UL
         var srvEp uint64 = 0UL
-        var srvRingGrant uint64 = 0UL
-        let rwRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        var cliRingGrant uint64 = 0UL
+        let cliRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap
 
         var ok bool = SipAbi.VmoCreate(4096UL, out ringVmo) == 0L
         if ok {
-            ok = SipAbi.VmoMap(0UL, ringVmo, GpuRingBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) == 0L
+            ok = SipAbi.VmoGrant(ringVmo, cliRights, out cliRingGrant) == 0L
+        }
+        if ok {
+            ok = SipAbi.VmoMap(0UL, cliRingGrant, GpuRingBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) == 0L
         }
         if ok {
             SipServiceProtocol.InitSessionRing(GpuRingBase, 1U)
             ok = SipAbi.ChannelCreate(ringVmo, 16UL, out cliEp, out srvEp) == 0L
-        }
-        if ok {
-            ok = SipAbi.VmoGrant(ringVmo, rwRights, out srvRingGrant) == 0L
         }
         if !ok {
             if cliEp != 0UL {
@@ -1513,11 +1648,11 @@ public shared class CompositorScene {
             if srvEp != 0UL {
                 let _ = SipAbi.CapRevoke(srvEp, 0UL)
             }
-            if srvRingGrant != 0UL {
-                let _ = SipAbi.CapRevoke(srvRingGrant, 1UL)
+            if cliRingGrant != 0UL {
+                let _ = SipAbi.VmoUnmap(0UL, cliRingGrant, GpuRingBase, 0UL, 4096UL)
+                let _ = SipAbi.CapRevoke(cliRingGrant, 1UL)
             }
             if ringVmo != 0UL {
-                let _ = SipAbi.VmoUnmap(0UL, ringVmo, GpuRingBase, 0UL, 4096UL)
                 let _ = SipAbi.CapRevoke(ringVmo, 1UL)
             }
             return false
@@ -1525,16 +1660,16 @@ public shared class CompositorScene {
 
         if !SipServiceProtocol.SendHandleBlocking(_dirEp, srvEp) {
             let _ = SipAbi.CapRevoke(srvEp, 0UL)
-            let _ = SipAbi.CapRevoke(srvRingGrant, 1UL)
             let _ = SipAbi.CapRevoke(cliEp, 0UL)
-            let _ = SipAbi.VmoUnmap(0UL, ringVmo, GpuRingBase, 0UL, 4096UL)
+            let _ = SipAbi.VmoUnmap(0UL, cliRingGrant, GpuRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(cliRingGrant, 1UL)
             let _ = SipAbi.CapRevoke(ringVmo, 1UL)
             return false
         }
-        if !SipServiceProtocol.SendHandleBlocking(_dirEp, srvRingGrant) {
-            let _ = SipAbi.CapRevoke(srvRingGrant, 1UL)
+        if !SipServiceProtocol.SendHandleBlocking(_dirEp, ringVmo) {
             let _ = SipAbi.CapRevoke(cliEp, 0UL)
-            let _ = SipAbi.VmoUnmap(0UL, ringVmo, GpuRingBase, 0UL, 4096UL)
+            let _ = SipAbi.VmoUnmap(0UL, cliRingGrant, GpuRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(cliRingGrant, 1UL)
             let _ = SipAbi.CapRevoke(ringVmo, 1UL)
             return false
         }
@@ -1562,13 +1697,13 @@ public shared class CompositorScene {
         )
         if st != SipServiceProtocol.RpcOk {
             let _ = SipAbi.CapRevoke(cliEp, 0UL)
-            let _ = SipAbi.VmoUnmap(0UL, ringVmo, GpuRingBase, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            let _ = SipAbi.VmoUnmap(0UL, cliRingGrant, GpuRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(cliRingGrant, 1UL)
             return false
         }
 
         _gpuEp = cliEp
-        _gpuRingVmo = ringVmo
+        _gpuRingVmo = cliRingGrant
         return true
     }
 
@@ -1740,7 +1875,17 @@ public shared class CompositorScene {
             return SipServiceProtocol.RpcErrPeerClosed
         }
 
-        let wh = (uint64(_winH[slot]) << 32) | uint64(_winW[slot])
+        let regW = if _winSurfW[slot] > 0U {
+            _winSurfW[slot]
+        } else {
+            _winW[slot]
+        }
+        let regH = if _winSurfH[slot] > 0U {
+            _winSurfH[slot]
+        } else {
+            _winH[slot]
+        }
+        let wh = (uint64(regH) << 32) | uint64(regW)
         let sf = (uint64(VulkanCapsuleProtocol.VkFormatB8G8R8A8Unorm) << 32) | uint64(_winStride[slot])
         var r0 uint64 = 0UL
         var r1 uint64 = 0UL
@@ -1849,8 +1994,9 @@ public shared class CompositorScene {
             MarkRectDirty(CursorX, CursorY, CursorX + 32U, CursorY + 32U)
         }
 
+        let prevButtons = _prevPointerButtons
         let leftNow = (buttons & 1U) != 0U
-        let leftPrev = (_prevPointerButtons & 1U) != 0U
+        let leftPrev = (prevButtons & 1U) != 0U
         _prevPointerButtons = buttons
 
         if InteractiveMode && !leftNow {
@@ -1944,30 +2090,89 @@ public shared class CompositorScene {
             outHitWinId = uint32(hitIdx + 1)
         }
 
-        if hitIdx >= 0 && leftNow {
+        if _hoverWinId != outHitWinId {
+            if _hoverWinId != 0U && _hoverWinId <= uint32(MaxWindows) && _winActive[int32(_hoverWinId - 1U)] != 0U {
+                let prevHoverSlot = int32(_hoverWinId - 1U)
+                CompositorEventHub.Enqueue(
+                    _winOwner[prevHoverSlot],
+                    _hoverWinId,
+                    VulkanCapsuleProtocol.CompEventPointerLeave,
+                    buttons,
+                    0U,
+                    0U,
+                    0U
+                )
+            }
+            _hoverWinId = outHitWinId
+        }
+
+        if hitIdx >= 0 && leftNow && !leftPrev {
             let isChromeless = (_winFlags[hitIdx] & VulkanCapsuleProtocol.WindowFlagChromeless) != 0U
             if !isChromeless {
                 let winId = uint32(hitIdx + 1)
                 let prevFocused = FocusedWindowId
                 FocusedWindowId = winId
                 if _winZ[hitIdx] < maxZ {
+                    if maxZ >= 0xFFFFFFF0U {
+                        NormalizeZOrders()
+                        maxZ = uint32(_activeWinCount)
+                    }
                     _winZ[hitIdx] = maxZ + 1U
                     RebuildZOrder()
                     MarkWindowChromeDirty(hitIdx)
-                } else if InteractiveMode && prevFocused != winId {
+                }
+                if prevFocused != winId {
                     if prevFocused != 0U &&
                         prevFocused <= uint32(MaxWindows) &&
                         _winActive[int32(prevFocused - 1U)] != 0U {
-                        MarkWindowChromeDirty(int32(prevFocused - 1U))
+                        let prevSlot = int32(prevFocused - 1U)
+                        MarkWindowChromeDirty(prevSlot)
+                        CompositorEventHub.Enqueue(
+                            _winOwner[prevSlot],
+                            prevFocused,
+                            VulkanCapsuleProtocol.CompEventFocusChanged,
+                            0U,
+                            0U,
+                            0U,
+                            0U
+                        )
                     }
                     MarkWindowChromeDirty(hitIdx)
+                    CompositorEventHub.Enqueue(
+                        _winOwner[hitIdx],
+                        winId,
+                        VulkanCapsuleProtocol.CompEventFocusChanged,
+                        1U,
+                        0U,
+                        0U,
+                        0U
+                    )
                 }
 
-                if InteractiveMode && !leftPrev && CursorY < _winY[hitIdx] && CursorY >= (_winY[hitIdx] - titleBarH) {
+                if InteractiveMode &&
+                    _winY[hitIdx] >= titleBarH &&
+                    CursorY < _winY[hitIdx] &&
+                    CursorY >= (_winY[hitIdx] - titleBarH) {
                     let closeSz = 16U * UiScale
-                    let closeX = _winX[hitIdx] + _winW[hitIdx] - closeSz - (5U * UiScale)
-                    if CursorX >= closeX && CursorX < (closeX + closeSz) {
-                        outClosedWinId = winId
+                    let closeY = (_winY[hitIdx] - titleBarH) + (5U * UiScale)
+                    if _winW[hitIdx] > (closeSz + (8U * UiScale)) && CursorY >= closeY && CursorY < (closeY + closeSz) {
+                        let closeX = _winX[hitIdx] + _winW[hitIdx] - closeSz - (5U * UiScale)
+                        if CursorX >= closeX && CursorX < (closeX + closeSz) {
+                            outClosedWinId = winId
+                            CompositorEventHub.Enqueue(
+                                _winOwner[hitIdx],
+                                winId,
+                                VulkanCapsuleProtocol.CompEventCloseRequested,
+                                0U,
+                                0U,
+                                0U,
+                                0U
+                            )
+                        } else {
+                            _dragSlot = hitIdx
+                            _dragOffX = int32(CursorX) - int32(_winX[hitIdx])
+                            _dragOffY = int32(CursorY) - int32(_winY[hitIdx])
+                        }
                     } else {
                         _dragSlot = hitIdx
                         _dragOffX = int32(CursorX) - int32(_winX[hitIdx])
@@ -1975,9 +2180,46 @@ public shared class CompositorScene {
                     }
                 }
             }
-            outFocusedWinId = FocusedWindowId
-            outTopZ = _winZ[hitIdx]
-            return SipServiceProtocol.RpcOk
+        }
+
+        if hitIdx >= 0 && outClosedWinId == 0U && _dragSlot < 0 {
+            let wx = _winX[hitIdx]
+            let wy = _winY[hitIdx]
+            let ww = _winW[hitIdx]
+            let wh = _winH[hitIdx]
+            if CursorX >= wx && CursorX < (wx + ww) && CursorY >= wy && CursorY < (wy + wh) {
+                let localX = CursorX - wx
+                let localY = CursorY - wy
+                let hitOwner = _winOwner[hitIdx]
+                let hitWin = uint32(hitIdx + 1)
+                if CursorX != prevX || CursorY != prevY {
+                    CompositorEventHub.Enqueue(
+                        hitOwner,
+                        hitWin,
+                        VulkanCapsuleProtocol.CompEventPointerMove,
+                        localX,
+                        localY,
+                        buttons,
+                        0U
+                    )
+                }
+                let changedButtons = buttons ^ prevButtons
+                if changedButtons != 0U {
+                    var bit uint32 = 0U
+                    while bit < 3U {
+                        let mask = 1U << int32(bit)
+                        if (changedButtons & mask) != 0U {
+                            let evKind = if (buttons & mask) != 0U {
+                                VulkanCapsuleProtocol.CompEventPointerDown
+                            } else {
+                                VulkanCapsuleProtocol.CompEventPointerUp
+                            }
+                            CompositorEventHub.Enqueue(hitOwner, hitWin, evKind, localX, localY, bit, buttons)
+                        }
+                        bit = bit + 1U
+                    }
+                }
+            }
         }
 
         outFocusedWinId = FocusedWindowId
@@ -1986,6 +2228,30 @@ public shared class CompositorScene {
         } else {
             0U
         }
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Routes a keyboard press or release event to the currently focused compositor window's client event queue.
+    /// @param packedKey Packed key event (low 16 bits key code, high 16 bits modifiers).
+    /// @param unicodeChar Optional decoded Unicode code point.
+    /// @param isRelease True for key release, false for key press.
+    /// @returns RpcOk when routed or dropped cleanly when no window is focused.
+    public func HandleKeyInput(packedKey uint32, unicodeChar uint32, isRelease bool) int32 {
+        if FocusedWindowId == 0U || FocusedWindowId > uint32(MaxWindows) {
+            return SipServiceProtocol.RpcOk
+        }
+        let slot = int32(FocusedWindowId - 1U)
+        if _winActive[slot] == 0U {
+            return SipServiceProtocol.RpcOk
+        }
+        let keyCode = packedKey & 0xFFFFU
+        let mods = packedKey >> 16
+        let evKind = if isRelease {
+            VulkanCapsuleProtocol.CompEventKeyUp
+        } else {
+            VulkanCapsuleProtocol.CompEventKeyDown
+        }
+        CompositorEventHub.Enqueue(_winOwner[slot], FocusedWindowId, evKind, keyCode, mods, unicodeChar, 0U)
         return SipServiceProtocol.RpcOk
     }
 
