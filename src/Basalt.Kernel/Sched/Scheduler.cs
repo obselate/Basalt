@@ -247,14 +247,36 @@ namespace Basalt.Kernel.Sched
                 else if (currentBusy)
                 {
                     ulong armNow = ArchHal.ReadCycleCounter();
-                    if (boost && IsCoreRunningExhaustedThread(currentCpu, armNow))
+                    ulong quarterQuantum = QuantumTscTicks >> 2;
+                    if (quarterQuantum < 2048UL)
                     {
-                        ArchHal.ArmOneShotDeadline(armNow + 2048UL);
+                        quarterQuantum = 2048UL;
                     }
-                    else
+                    ulong deadline = (boost && IsCoreRunningExhaustedThread(currentCpu, armNow))
+                        ? (armNow + quarterQuantum)
+                        : (armNow + QuantumTscTicks);
+                    CpuLocalData* curSlot = CpuLocal.GetCpuSlot(currentCpu);
+                    if (curSlot != null)
                     {
-                        ArchHal.ArmOneShotDeadline(armNow + QuantumTscTicks);
+                        ulong curPtr = KernelPlatform.AtomicLoadAcquireU64(&curSlot->CurrentThread);
+                        if (curPtr != 0UL)
+                        {
+                            ulong lastDisp = ((ThreadControlBlock*)curPtr)->LastDispatchTsc;
+                            if (lastDisp != 0UL)
+                            {
+                                ulong sliceEnd = lastDisp + QuantumTscTicks;
+                                if (sliceEnd <= armNow)
+                                {
+                                    deadline = armNow + quarterQuantum;
+                                }
+                                else if (sliceEnd < deadline)
+                                {
+                                    deadline = sliceEnd;
+                                }
+                            }
+                        }
                     }
+                    ArchHal.ArmOneShotDeadline(deadline);
                 }
             }
         }
