@@ -216,10 +216,7 @@ public shared class VirtioGpuDevice {
 
         if _devCap == 0UL {
             if _gopMappedBytes == 0UL {
-                if _gopVmo != 0UL {
-                    let _ = SipAbi.CapRevoke(_gopVmo, 1UL)
-                    _gopVmo = 0UL
-                }
+                _gopVmo = 0UL
                 return false
             }
             BackendKind = VulkanCapsuleProtocol.GpuBackendGopFallback
@@ -686,13 +683,10 @@ public shared class VirtioGpuDevice {
             let _ = SipAbi.CapRevoke(_dmaVmo, 1UL)
             _dmaVmo = 0UL
         }
-        if _devCap != 0UL {
-            let _ = SipAbi.CapRevoke(_devCap, 0UL)
-            _devCap = 0UL
-        }
+        _devCap = 0UL
     }
 
-    /// Resets VirtIO hardware, unbinds DMA VMOs, revokes IRQ and DeviceCap handles, and unmaps local hardware VMOs.
+    /// Resets VirtIO hardware, unbinds DMA VMOs, revokes IRQ handles, and unmaps local hardware VMOs while leaving owned SDK device/GOP handles to the caller.
     public func ShutdownHardware() void {
         ShutdownVirtioPciOnly()
         if _gopVmo != 0UL {
@@ -700,7 +694,6 @@ public shared class VirtioGpuDevice {
                 let _ = SipAbi.VmoUnmap(0UL, _gopVmo, GopVirtBase, 0UL, _gopMappedBytes)
                 _gopMappedBytes = 0UL
             }
-            let _ = SipAbi.CapRevoke(_gopVmo, 1UL)
             _gopVmo = 0UL
         }
     }

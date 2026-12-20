@@ -165,6 +165,9 @@ namespace Basalt.ImageBuilder
         /// <param name="x64CompExePath">Optional compiled x86_64 COMP.EXE path for `basalt.desktop`.</param>
         /// <param name="x64ShellExePath">Optional compiled x86_64 SHELL.EXE path for `basalt.desktop`.</param>
         /// <param name="x64PicoHostExePath">Optional compiled x86_64 PICOHOST.EXE path for `basalt.pico`.</param>
+        /// <param name="arm64GpuDrvExePath">Optional compiled ARM64 GPUDRV.EXE path for `basalt.desktop`.</param>
+        /// <param name="arm64CompExePath">Optional compiled ARM64 COMP.EXE path for `basalt.desktop`.</param>
+        /// <param name="arm64ShellExePath">Optional compiled ARM64 SHELL.EXE path for `basalt.desktop`.</param>
         internal static void BuildStandardBundles(
             string x64KvExePath,
             string arm64KvExePath,
@@ -178,7 +181,10 @@ namespace Basalt.ImageBuilder
             string x64GpuDrvExePath = "",
             string x64CompExePath = "",
             string x64ShellExePath = "",
-            string x64PicoHostExePath = "")
+            string x64PicoHostExePath = "",
+            string arm64GpuDrvExePath = "",
+            string arm64CompExePath = "",
+            string arm64ShellExePath = "")
         {
             byte[] x64Exe = File.ReadAllBytes(x64KvExePath);
             byte[] arm64Exe = File.ReadAllBytes(arm64KvExePath);
@@ -408,20 +414,37 @@ namespace Basalt.ImageBuilder
                 !string.IsNullOrEmpty(x64CompExePath) && File.Exists(x64CompExePath) &&
                 !string.IsNullOrEmpty(x64ShellExePath) && File.Exists(x64ShellExePath))
             {
-                string desktopManifest =
-                    "{\"id\":\"basalt.desktop\",\"version\":\"1.0.0\",\"kind\":\"bundle\",\"auto_start\":true," +
-                    "\"components\":[" +
-                    "{\"kind\":\"service\",\"service_tag\":\"GPU.VK\",\"auto_start\":true,\"entry_x64\":\"bin/x64/GPUDRV.EXE\",\"capabilities\":[\"pci.display\"]}," +
-                    "{\"kind\":\"service\",\"service_tag\":\"UI.COMP\",\"auto_start\":true,\"entry_x64\":\"bin/x64/COMP.EXE\",\"capabilities\":[\"pci.display\",\"ui.window\",\"usb.hid\"]}," +
-                    "{\"kind\":\"service\",\"service_tag\":\"UI.SHELL\",\"auto_start\":true,\"entry_x64\":\"bin/x64/SHELL.EXE\",\"capabilities\":[\"ui.window\",\"usb.hid\",\"storage.app\"]}" +
-                    "]}";
+                bool hasArm64Desktop = !string.IsNullOrEmpty(arm64GpuDrvExePath) && File.Exists(arm64GpuDrvExePath) &&
+                    !string.IsNullOrEmpty(arm64CompExePath) && File.Exists(arm64CompExePath) &&
+                    !string.IsNullOrEmpty(arm64ShellExePath) && File.Exists(arm64ShellExePath);
+                string desktopManifest = hasArm64Desktop
+                    ? "{\"id\":\"basalt.desktop\",\"version\":\"1.0.0\",\"kind\":\"bundle\",\"auto_start\":true," +
+                      "\"components\":[" +
+                      "{\"kind\":\"service\",\"service_tag\":\"GPU.VK\",\"auto_start\":true,\"entry_x64\":\"bin/x64/GPUDRV.EXE\",\"entry_arm64\":\"bin/arm64/GPUDRV.EXE\",\"capabilities\":[\"pci.display\"]}," +
+                      "{\"kind\":\"service\",\"service_tag\":\"UI.COMP\",\"auto_start\":true,\"entry_x64\":\"bin/x64/COMP.EXE\",\"entry_arm64\":\"bin/arm64/COMP.EXE\",\"capabilities\":[\"pci.display\",\"ui.window\",\"usb.hid\"]}," +
+                      "{\"kind\":\"service\",\"service_tag\":\"UI.SHELL\",\"auto_start\":true,\"entry_x64\":\"bin/x64/SHELL.EXE\",\"entry_arm64\":\"bin/arm64/SHELL.EXE\",\"capabilities\":[\"ui.window\",\"usb.hid\",\"storage.app\"]}" +
+                      "]}"
+                    : "{\"id\":\"basalt.desktop\",\"version\":\"1.0.0\",\"kind\":\"bundle\",\"auto_start\":true," +
+                      "\"components\":[" +
+                      "{\"kind\":\"service\",\"service_tag\":\"GPU.VK\",\"auto_start\":true,\"entry_x64\":\"bin/x64/GPUDRV.EXE\",\"capabilities\":[\"pci.display\"]}," +
+                      "{\"kind\":\"service\",\"service_tag\":\"UI.COMP\",\"auto_start\":true,\"entry_x64\":\"bin/x64/COMP.EXE\",\"capabilities\":[\"pci.display\",\"ui.window\",\"usb.hid\"]}," +
+                      "{\"kind\":\"service\",\"service_tag\":\"UI.SHELL\",\"auto_start\":true,\"entry_x64\":\"bin/x64/SHELL.EXE\",\"capabilities\":[\"ui.window\",\"usb.hid\",\"storage.app\"]}" +
+                      "]}";
+                var desktopEntries = new List<BpkgFileEntry>
+                {
+                    new BpkgFileEntry("bin/x64/GPUDRV.EXE", File.ReadAllBytes(x64GpuDrvExePath), 1),
+                    new BpkgFileEntry("bin/x64/COMP.EXE", File.ReadAllBytes(x64CompExePath), 1),
+                    new BpkgFileEntry("bin/x64/SHELL.EXE", File.ReadAllBytes(x64ShellExePath), 1),
+                    new BpkgFileEntry("manifest.json", Encoding.UTF8.GetBytes(desktopManifest), 0)
+                };
+                if (hasArm64Desktop)
+                {
+                    desktopEntries.Add(new BpkgFileEntry("bin/arm64/GPUDRV.EXE", File.ReadAllBytes(arm64GpuDrvExePath), 1));
+                    desktopEntries.Add(new BpkgFileEntry("bin/arm64/COMP.EXE", File.ReadAllBytes(arm64CompExePath), 1));
+                    desktopEntries.Add(new BpkgFileEntry("bin/arm64/SHELL.EXE", File.ReadAllBytes(arm64ShellExePath), 1));
+                }
                 byte[] bDesktop = BuildSignedBundle(
-                    [
-                        new BpkgFileEntry("bin/x64/GPUDRV.EXE", File.ReadAllBytes(x64GpuDrvExePath), 1),
-                        new BpkgFileEntry("bin/x64/COMP.EXE", File.ReadAllBytes(x64CompExePath), 1),
-                        new BpkgFileEntry("bin/x64/SHELL.EXE", File.ReadAllBytes(x64ShellExePath), 1),
-                        new BpkgFileEntry("manifest.json", Encoding.UTF8.GetBytes(desktopManifest), 0)
-                    ],
+                    desktopEntries.ToArray(),
                     TierOfficialRelease,
                     1800000100UL,
                     1900000000UL,

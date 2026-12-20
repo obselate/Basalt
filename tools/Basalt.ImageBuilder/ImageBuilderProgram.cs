@@ -247,6 +247,9 @@ namespace Basalt.ImageBuilder
                     string arm64KvStoreExe = Path.Combine(artifactsDir, "pkgs", "arm64", "KVSTORE.EXE");
                     string arm64SurfSamExe = Path.Combine(artifactsDir, "pkgs", "arm64", "SURFSAM.EXE");
                     string arm64IwlwifiExe = Path.Combine(artifactsDir, "pkgs", "arm64", "IWLWIFI.EXE");
+                    string arm64GpuDrvExe = Path.Combine(artifactsDir, "pkgs", "arm64", "GPUDRV.EXE");
+                    string arm64CompExe = Path.Combine(artifactsDir, "pkgs", "arm64", "COMP.EXE");
+                    string arm64ShellExe = Path.Combine(artifactsDir, "pkgs", "arm64", "SHELL.EXE");
                     if (File.Exists(kvStoreExe) && File.Exists(arm64KvStoreExe) &&
                         File.Exists(surfSamExe) && File.Exists(arm64SurfSamExe) &&
                         File.Exists(iwlwifiExe) && File.Exists(arm64IwlwifiExe))
@@ -264,7 +267,10 @@ namespace Basalt.ImageBuilder
                             gpuDrvExe,
                             compExe,
                             shellExe,
-                            picoHostExe);
+                            picoHostExe,
+                            arm64GpuDrvExe,
+                            arm64CompExe,
+                            arm64ShellExe);
                         BpkgBundleBuilder.BuildOtaReleaseBundle(
                             isArm64: false,
                             bootEfi,

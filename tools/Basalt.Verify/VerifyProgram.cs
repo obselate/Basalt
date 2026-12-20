@@ -162,6 +162,9 @@ namespace Basalt.Verify
                 PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(repoRoot, "artifacts", "pkgs", "arm64", "KVSTORE.EXE"), PeImageAudit.MaxSipBytes, expectedMachine: 0xAA64);
                 PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(repoRoot, "artifacts", "pkgs", "arm64", "SURFSAM.EXE"), PeImageAudit.MaxSipBytes, expectedMachine: 0xAA64);
                 PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(repoRoot, "artifacts", "pkgs", "arm64", "IWLWIFI.EXE"), PeImageAudit.MaxSipBytes, expectedMachine: 0xAA64);
+                PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(repoRoot, "artifacts", "pkgs", "arm64", "GPUDRV.EXE"), PeImageAudit.MaxSipBytes, expectedMachine: 0xAA64);
+                PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(repoRoot, "artifacts", "pkgs", "arm64", "COMP.EXE"), PeImageAudit.MaxSipBytes, expectedMachine: 0xAA64);
+                PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(repoRoot, "artifacts", "pkgs", "arm64", "SHELL.EXE"), PeImageAudit.MaxSipBytes, expectedMachine: 0xAA64);
                 PeImageAudit.VerifyArm64Ring0FastPathVectorClean(repoRoot, Path.Combine(repoRoot, "artifacts", "obj", "arm64", "Basalt.Kernel.obj"));
 
                 if (options.Mode == "soak")
