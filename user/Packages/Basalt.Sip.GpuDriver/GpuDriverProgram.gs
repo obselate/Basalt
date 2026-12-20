@@ -463,7 +463,8 @@ public shared class GpuDriverProgram {
                     let h = uint32(a0 >> 32)
                     let stride = uint32(a1 & 0xFFFFFFFFUL)
                     let fmt = uint32(a1 >> 32)
-                    if fmt != VulkanCapsuleProtocol.VkFormatB8G8R8A8Unorm {
+                    if fmt != VulkanCapsuleProtocol.VkFormatB8G8R8A8Unorm &&
+                        fmt != VulkanCapsuleProtocol.VkFormatR8Unorm {
                         let _ = SipAbi.CapRevoke(imgVmo, 1UL)
                         status = SipServiceProtocol.RpcErrInvalid
                     } else {
@@ -475,6 +476,7 @@ public shared class GpuDriverProgram {
                             w,
                             h,
                             stride,
+                            fmt,
                             a2,
                             out imgId,
                             out iova
@@ -714,7 +716,9 @@ public shared class GpuDriverProgram {
             return SipServiceProtocol.RpcErrInvalid
         }
         let imgSlot = int32(imgId - 1U)
-        if VulkanCommandProcessor.Active[imgSlot] == 0U || VulkanCommandProcessor.OwnerSession[imgSlot] != slot {
+        if VulkanCommandProcessor.Active[imgSlot] == 0U ||
+            VulkanCommandProcessor.OwnerSession[imgSlot] != slot ||
+            VulkanCommandProcessor.ImageFormat[imgSlot] != VulkanCapsuleProtocol.VkFormatB8G8R8A8Unorm {
             return SipServiceProtocol.RpcErrDenied
         }
 

@@ -39,6 +39,24 @@ namespace Basalt.Sip.Common
         /// <summary>Vulkan surface pixel format identifier matching VK_FORMAT_B8G8R8A8_UNORM.</summary>
         public const uint VkFormatB8G8R8A8Unorm = 44U;
 
+        /// <summary>Vulkan single-channel coverage mask format identifier matching VK_FORMAT_R8_UNORM (1 byte per pixel).</summary>
+        public const uint VkFormatR8Unorm = 9U;
+
+        /// <summary>Image blit blend mode performing opaque pixel row copies.</summary>
+        public const uint VkBlendOpaque = 0U;
+
+        /// <summary>Image blit blend mode performing straight-alpha SrcOver compositing.</summary>
+        public const uint VkBlendSrcOver = 1U;
+
+        /// <summary>Image blit blend mode performing premultiplied-alpha SrcOver compositing.</summary>
+        public const uint VkBlendPremultiplied = 2U;
+
+        /// <summary>Linear gradient flag selecting horizontal left-to-right interpolation instead of vertical top-to-bottom.</summary>
+        public const uint VkGradFlagHorizontal = 1U;
+
+        /// <summary>Linear gradient flag enabling SrcOver alpha blending over existing destination pixels.</summary>
+        public const uint VkGradFlagAlphaBlend = 2U;
+
         /// <summary>Present flag forcing the UEFI GOP write-combining fallback scanout path without VirtIO DMA.</summary>
         public const uint PresentFlagForceGopOnly = 1U;
 
@@ -147,6 +165,21 @@ namespace Basalt.Sip.Common
         /// <summary>UI.COMP RPC opcode attaching a server-owned 4 KB SPSC event ring VMO and wake channel endpoint for tickless event delivery.</summary>
         public const uint CompOpSubscribeEvents = 17U;
 
+        /// <summary>UI.COMP RPC opcode updating an existing window ASCII title from inline name0 and name1 words.</summary>
+        public const uint CompOpSetWindowTitle = 18U;
+
+        /// <summary>UI.COMP RPC opcode selecting the active interactive desktop chrome theme preset.</summary>
+        public const uint CompOpSetTheme = 19U;
+
+        /// <summary>Built-in dark slate and sky interactive desktop theme preset.</summary>
+        public const uint CompThemeSlateDark = 0U;
+
+        /// <summary>Built-in deep midnight indigo interactive desktop theme preset.</summary>
+        public const uint CompThemeMidnightIndigo = 1U;
+
+        /// <summary>Built-in crisp light graphite interactive desktop theme preset.</summary>
+        public const uint CompThemeGraphiteLight = 2U;
+
         /// <summary>Key input flag indicating a key release event rather than a key press.</summary>
         public const uint CompKeyFlagRelease = 1U;
 
@@ -224,6 +257,21 @@ namespace Basalt.Sip.Common
 
         /// <summary>Vulkan command packet opcode ending the active rendering pass (16 bytes).</summary>
         public const uint VkCmdEndRendering = 7U;
+
+        /// <summary>Vulkan command packet opcode configuring the active render-pass scissor clip rectangle (24 bytes).</summary>
+        public const uint VkCmdSetScissor = 8U;
+
+        /// <summary>Vulkan command packet opcode rasterizing an anti-aliased SDF rounded rectangle with optional border (48 bytes).</summary>
+        public const uint VkCmdDrawRoundedRect = 9U;
+
+        /// <summary>Vulkan command packet opcode rasterizing an exterior-only soft rounded drop shadow (48 bytes).</summary>
+        public const uint VkCmdDrawBoxShadow = 10U;
+
+        /// <summary>Vulkan command packet opcode rasterizing a clipped linear-gradient rectangle with optional corner rounding (48 bytes).</summary>
+        public const uint VkCmdDrawLinearGradientRect = 11U;
+
+        /// <summary>Vulkan command packet opcode blitting an R8_UNORM alpha coverage mask or glyph tile with BGRA tint (40 bytes).</summary>
+        public const uint VkCmdBlitAlphaMask = 12U;
 
         /// <summary>Writes a 24-byte VkCmdBeginRendering packet into <paramref name="bufVaddr"/> at <paramref name="offset"/>.</summary>
         /// <param name="bufVaddr">Writable command buffer virtual base address.</param>
@@ -399,6 +447,190 @@ namespace Basalt.Sip.Common
             SipAbi.WriteU32(p + 0x08UL, flags);
             SipAbi.WriteU32(p + 0x0CUL, 0U);
             return offset + 16UL;
+        }
+
+        /// <summary>Writes a 24-byte VkCmdSetScissor packet into <paramref name="bufVaddr"/> at <paramref name="offset"/>.</summary>
+        /// <param name="bufVaddr">Writable command buffer virtual base address.</param>
+        /// <param name="offset">Current 8-byte-aligned byte cursor inside the command buffer.</param>
+        /// <param name="x">Scissor left X coordinate in pixels.</param>
+        /// <param name="y">Scissor top Y coordinate in pixels.</param>
+        /// <param name="width">Scissor width in pixels (0 resets scissor to full target bounds).</param>
+        /// <param name="height">Scissor height in pixels (0 resets scissor to full target bounds).</param>
+        /// <returns>Updated byte offset after writing the packet.</returns>
+        public static ulong WriteCmdSetScissor(ulong bufVaddr, ulong offset, uint x, uint y, uint width, uint height)
+        {
+            ulong p = bufVaddr + offset;
+            SipAbi.WriteU32(p + 0x00UL, VkCmdSetScissor);
+            SipAbi.WriteU32(p + 0x04UL, 24U);
+            SipAbi.WriteU32(p + 0x08UL, x);
+            SipAbi.WriteU32(p + 0x0CUL, y);
+            SipAbi.WriteU32(p + 0x10UL, width);
+            SipAbi.WriteU32(p + 0x14UL, height);
+            return offset + 24UL;
+        }
+
+        /// <summary>Writes a 48-byte VkCmdDrawRoundedRect packet into <paramref name="bufVaddr"/> at <paramref name="offset"/>.</summary>
+        /// <param name="bufVaddr">Writable command buffer virtual base address.</param>
+        /// <param name="offset">Current 8-byte-aligned byte cursor inside the command buffer.</param>
+        /// <param name="x">Rectangle left X coordinate in pixels.</param>
+        /// <param name="y">Rectangle top Y coordinate in pixels.</param>
+        /// <param name="width">Rectangle width in pixels.</param>
+        /// <param name="height">Rectangle height in pixels.</param>
+        /// <param name="radiusPx">Uniform corner radius in pixels.</param>
+        /// <param name="borderPx">Inner border thickness in pixels (0 for fill only).</param>
+        /// <param name="fillBgra">32-bit B8G8R8A8 interior fill color.</param>
+        /// <param name="borderBgra">32-bit B8G8R8A8 border stroke color.</param>
+        /// <param name="flags">Optional corner bitmask flags (0 = all corners rounded, 1 = top corners only, 2 = bottom corners only).</param>
+        /// <returns>Updated byte offset after writing the packet.</returns>
+        public static ulong WriteCmdDrawRoundedRect(
+            ulong bufVaddr,
+            ulong offset,
+            int x,
+            int y,
+            uint width,
+            uint height,
+            uint radiusPx,
+            uint borderPx,
+            uint fillBgra,
+            uint borderBgra,
+            uint flags = 0U)
+        {
+            ulong p = bufVaddr + offset;
+            SipAbi.WriteU32(p + 0x00UL, VkCmdDrawRoundedRect);
+            SipAbi.WriteU32(p + 0x04UL, 48U);
+            SipAbi.WriteU32(p + 0x08UL, (uint)x);
+            SipAbi.WriteU32(p + 0x0CUL, (uint)y);
+            SipAbi.WriteU32(p + 0x10UL, width);
+            SipAbi.WriteU32(p + 0x14UL, height);
+            SipAbi.WriteU32(p + 0x18UL, radiusPx);
+            SipAbi.WriteU32(p + 0x1CUL, borderPx);
+            SipAbi.WriteU32(p + 0x20UL, fillBgra);
+            SipAbi.WriteU32(p + 0x24UL, borderBgra);
+            SipAbi.WriteU32(p + 0x28UL, flags);
+            SipAbi.WriteU32(p + 0x2CUL, 0U);
+            return offset + 48UL;
+        }
+
+        /// <summary>Writes a 48-byte VkCmdDrawBoxShadow packet into <paramref name="bufVaddr"/> at <paramref name="offset"/>.</summary>
+        /// <param name="bufVaddr">Writable command buffer virtual base address.</param>
+        /// <param name="offset">Current 8-byte-aligned byte cursor inside the command buffer.</param>
+        /// <param name="x">Casting box left X coordinate in pixels.</param>
+        /// <param name="y">Casting box top Y coordinate in pixels.</param>
+        /// <param name="width">Casting box width in pixels.</param>
+        /// <param name="height">Casting box height in pixels.</param>
+        /// <param name="radiusPx">Casting box corner radius in pixels.</param>
+        /// <param name="blurPx">Gaussian shadow blur radius in pixels.</param>
+        /// <param name="spreadPx">Signed outward shadow spread in pixels.</param>
+        /// <param name="colorBgra">32-bit B8G8R8A8 shadow color including alpha.</param>
+        /// <param name="offsetX">Horizontal shadow offset in pixels.</param>
+        /// <param name="offsetY">Vertical shadow offset in pixels.</param>
+        /// <returns>Updated byte offset after writing the packet.</returns>
+        public static ulong WriteCmdDrawBoxShadow(
+            ulong bufVaddr,
+            ulong offset,
+            int x,
+            int y,
+            uint width,
+            uint height,
+            uint radiusPx,
+            uint blurPx,
+            int spreadPx,
+            uint colorBgra,
+            int offsetX,
+            int offsetY)
+        {
+            ulong p = bufVaddr + offset;
+            SipAbi.WriteU32(p + 0x00UL, VkCmdDrawBoxShadow);
+            SipAbi.WriteU32(p + 0x04UL, 48U);
+            SipAbi.WriteU32(p + 0x08UL, (uint)x);
+            SipAbi.WriteU32(p + 0x0CUL, (uint)y);
+            SipAbi.WriteU32(p + 0x10UL, width);
+            SipAbi.WriteU32(p + 0x14UL, height);
+            SipAbi.WriteU32(p + 0x18UL, radiusPx);
+            SipAbi.WriteU32(p + 0x1CUL, blurPx);
+            SipAbi.WriteU32(p + 0x20UL, (uint)spreadPx);
+            SipAbi.WriteU32(p + 0x24UL, colorBgra);
+            SipAbi.WriteU32(p + 0x28UL, ((uint)(offsetY & 0xFFFF) << 16) | (uint)(offsetX & 0xFFFF));
+            SipAbi.WriteU32(p + 0x2CUL, 0U);
+            return offset + 48UL;
+        }
+
+        /// <summary>Writes a 48-byte VkCmdDrawLinearGradientRect packet into <paramref name="bufVaddr"/> at <paramref name="offset"/>.</summary>
+        /// <param name="bufVaddr">Writable command buffer virtual base address.</param>
+        /// <param name="offset">Current 8-byte-aligned byte cursor inside the command buffer.</param>
+        /// <param name="x">Rectangle left X coordinate in pixels.</param>
+        /// <param name="y">Rectangle top Y coordinate in pixels.</param>
+        /// <param name="width">Rectangle width in pixels.</param>
+        /// <param name="height">Rectangle height in pixels.</param>
+        /// <param name="startBgra">Start edge B8G8R8A8 color (top or left).</param>
+        /// <param name="endBgra">End edge B8G8R8A8 color (bottom or right).</param>
+        /// <param name="radiusPx">Optional corner radius in pixels (0 for sharp rectangle).</param>
+        /// <param name="flags">Gradient orientation, blend, and corner flags (`VkGradFlag*`).</param>
+        /// <returns>Updated byte offset after writing the packet.</returns>
+        public static ulong WriteCmdDrawLinearGradientRect(
+            ulong bufVaddr,
+            ulong offset,
+            int x,
+            int y,
+            uint width,
+            uint height,
+            uint startBgra,
+            uint endBgra,
+            uint radiusPx = 0U,
+            uint flags = 0U)
+        {
+            ulong p = bufVaddr + offset;
+            SipAbi.WriteU32(p + 0x00UL, VkCmdDrawLinearGradientRect);
+            SipAbi.WriteU32(p + 0x04UL, 48U);
+            SipAbi.WriteU32(p + 0x08UL, (uint)x);
+            SipAbi.WriteU32(p + 0x0CUL, (uint)y);
+            SipAbi.WriteU32(p + 0x10UL, width);
+            SipAbi.WriteU32(p + 0x14UL, height);
+            SipAbi.WriteU32(p + 0x18UL, startBgra);
+            SipAbi.WriteU32(p + 0x1CUL, endBgra);
+            SipAbi.WriteU32(p + 0x20UL, radiusPx);
+            SipAbi.WriteU32(p + 0x24UL, flags);
+            SipAbi.WriteU32(p + 0x28UL, 0U);
+            SipAbi.WriteU32(p + 0x2CUL, 0U);
+            return offset + 48UL;
+        }
+
+        /// <summary>Writes a 40-byte VkCmdBlitAlphaMask packet into <paramref name="bufVaddr"/> at <paramref name="offset"/>.</summary>
+        /// <param name="bufVaddr">Writable command buffer virtual base address.</param>
+        /// <param name="offset">Current 8-byte-aligned byte cursor inside the command buffer.</param>
+        /// <param name="srcImageId">Registered R8_UNORM coverage mask or glyph atlas image identifier.</param>
+        /// <param name="tintBgra">32-bit B8G8R8A8 foreground tint color including alpha.</param>
+        /// <param name="srcX">Source region left X coordinate.</param>
+        /// <param name="srcY">Source region top Y coordinate.</param>
+        /// <param name="dstX">Destination region left X coordinate.</param>
+        /// <param name="dstY">Destination region top Y coordinate.</param>
+        /// <param name="width">Blit width in pixels.</param>
+        /// <param name="height">Blit height in pixels.</param>
+        /// <returns>Updated byte offset after writing the packet.</returns>
+        public static ulong WriteCmdBlitAlphaMask(
+            ulong bufVaddr,
+            ulong offset,
+            uint srcImageId,
+            uint tintBgra,
+            uint srcX,
+            uint srcY,
+            int dstX,
+            int dstY,
+            uint width,
+            uint height)
+        {
+            ulong p = bufVaddr + offset;
+            SipAbi.WriteU32(p + 0x00UL, VkCmdBlitAlphaMask);
+            SipAbi.WriteU32(p + 0x04UL, 40U);
+            SipAbi.WriteU32(p + 0x08UL, srcImageId);
+            SipAbi.WriteU32(p + 0x0CUL, tintBgra);
+            SipAbi.WriteU32(p + 0x10UL, srcX);
+            SipAbi.WriteU32(p + 0x14UL, srcY);
+            SipAbi.WriteU32(p + 0x18UL, (uint)dstX);
+            SipAbi.WriteU32(p + 0x1CUL, (uint)dstY);
+            SipAbi.WriteU32(p + 0x20UL, width);
+            SipAbi.WriteU32(p + 0x24UL, height);
+            return offset + 40UL;
         }
 
         /// <summary>Packs two 32-bit unsigned integers into one 64-bit wire word (low in bits 0..31, high in bits 32..63).</summary>

@@ -133,6 +133,9 @@ public shared class DesktopSession {
     /// One-based identifier of the currently focused compositor window tracked by Shell.
     private var _focusedWinId uint32 = 0U
 
+    /// Active interactive desktop chrome theme preset identifier (0..2).
+    private var _activeTheme uint32 = VulkanCapsuleProtocol.CompThemeSlateDark
+
     /// Reusable scratch buffer for echoed console prompt lines.
     private var _promptTmp[]uint8 = [192]uint8{}
 
@@ -554,8 +557,37 @@ public shared class DesktopSession {
         } else {
             0U
         }
+        let themeX = if conX > (btnW + gap) {
+            conX - btnW - gap
+        } else {
+            0U
+        }
 
-        if cx >= conX && cx < conX + btnW {
+        if _deskW > (btnW * 4U + gap * 5U) && cx >= themeX && cx < themeX + btnW {
+            _activeTheme = (_activeTheme + 1U) % 3U
+            var r0 uint64 = 0UL
+            var r1 uint64 = 0UL
+            var r2 uint64 = 0UL
+            var r3 uint64 = 0UL
+            let _ = SipServiceProtocol.CallSessionBlocking(
+                _compEp,
+                CompRingBase,
+                VulkanCapsuleProtocol.CompOpSetTheme,
+                0U,
+                ctx.AllocReqId(),
+                uint64(_activeTheme),
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            )
+            dirtyTop = true
+        } else if cx >= conX && cx < conX + btnW {
             if _consoleWinId == 0U {
                 let _ = CreateConsoleWindow(ctx)
                 dirtyCon = true
@@ -922,6 +954,24 @@ public shared class DesktopSession {
             let sysX = _deskW - btnW - gap
             let filesX = sysX - btnW - gap
             let conX = filesX - btnW - gap
+            if _deskW > (btnW * 4U + gap * 5U) {
+                let themeX = conX - btnW - gap
+                let themeLabel = if _activeTheme == VulkanCapsuleProtocol.CompThemeMidnightIndigo {
+                    "Indigo"
+                } else if _activeTheme == VulkanCapsuleProtocol.CompThemeGraphiteLight {
+                    "Light"
+                } else {
+                    "Slate"
+                }
+                DrawTopButton(
+                    themeX,
+                    btnY,
+                    btnW,
+                    btnH,
+                    themeLabel,
+                    _activeTheme != VulkanCapsuleProtocol.CompThemeSlateDark
+                )
+            }
             DrawTopButton(conX, btnY, btnW, btnH, "Console", _consoleWinId != 0U)
             DrawTopButton(filesX, btnY, btnW, btnH, "Files", _inspWinId != 0U)
             DrawTopButton(sysX, btnY, btnW, btnH, "System", _inspWinId != 0U)
