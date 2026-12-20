@@ -24,6 +24,7 @@ namespace Basalt.Kernel.Tests
             VerifyUtcClockFormatting();
             VerifyVaAllocator();
             VerifyBlockAndFsDriverHosts();
+            VerifyEventPortAndScalingContracts();
             VerifyDesktopAndGpuWireContracts();
             VerifySdkCliScaffoldAndPack();
             Console.WriteLine("[HOST-TEST] Basalt.Sdk.Abi + Basalt.Sdk Layers 1-4 CLR/crypto/clock/driver/cli checks ok");
@@ -46,6 +47,20 @@ namespace Basalt.Kernel.Tests
             Assert((long)BasaltStatus.Busy == (long)KernelStatus.Busy, "Busy mismatch");
             Assert((long)BasaltStatus.HardwareError == (long)KernelStatus.HardwareError, "HardwareError mismatch");
             Assert((uint)PackageCapability.PciNetwork == 256U && (uint)PackageCapability.PciComms == 512U, "PackageCapability bit mismatch");
+            Assert((ulong)Basalt.Sdk.Abi.WaitMode.PortBind == (ulong)Basalt.Kernel.Capabilities.WaitMode.PortBind, "PortBind mode mismatch");
+            Assert((ulong)Basalt.Sdk.Abi.WaitMode.PortUnbind == (ulong)Basalt.Kernel.Capabilities.WaitMode.PortUnbind, "PortUnbind mode mismatch");
+            Assert((uint)Basalt.Sdk.Abi.PortEvents.Readable == (uint)Basalt.Kernel.Capabilities.PortEvents.Readable, "PortEvents.Readable mismatch");
+            Assert((uint)Basalt.Sdk.Abi.PortEvents.PeerClosed == (uint)Basalt.Kernel.Capabilities.PortEvents.PeerClosed, "PortEvents.PeerClosed mismatch");
+            Assert((uint)Basalt.Sdk.Abi.PortEvents.Irq == (uint)Basalt.Kernel.Capabilities.PortEvents.Irq, "PortEvents.Irq mismatch");
+            Assert((uint)Basalt.Sdk.Abi.PortEvents.ThreadExited == (uint)Basalt.Kernel.Capabilities.PortEvents.ThreadExited, "PortEvents.ThreadExited mismatch");
+            Assert((uint)Basalt.Sdk.Abi.PortEvents.HandleMoved == (uint)Basalt.Kernel.Capabilities.PortEvents.HandleMoved, "PortEvents.HandleMoved mismatch");
+            Assert((uint)Basalt.Sdk.Abi.PortEvents.Revoked == (uint)Basalt.Kernel.Capabilities.PortEvents.Revoked, "PortEvents.Revoked mismatch");
+            Assert(SipServiceProtocol.DirOpQueryPciDeviceBars == 15U && SipServiceProtocol.DirOpAcquireGopFramebuffer == 16U, "DirOp opcode mismatch");
+            Assert(SipServiceProtocol.CallerCapPrivileged == 0x80000000UL, "CallerCapPrivileged bit mismatch");
+            unsafe
+            {
+                Assert(sizeof(EventPortPacket) == 16, "EventPortPacket size must equal 16 bytes");
+            }
         }
 
         /// <summary>Verifies RFC 6234 SHA-256 and RFC 4231 Test Case 2 HMAC-SHA256 known-answer vectors over plain CLR spans.</summary>
@@ -92,17 +107,98 @@ namespace Basalt.Kernel.Tests
             Assert(iso == "2026-12-18T22:30:45Z", $"ISO-8601 UTC round-trip mismatch: {iso}");
         }
 
-        /// <summary>Verifies <see cref="BasaltVaAllocator"/> alignment, non-overlap, and 64 KB scratch-slot reuse.</summary>
+        /// <summary>Verifies <see cref="BasaltVaAllocator"/> alignment, coalescing, high-alignment zero-leak release, over 32 slot recycling, duplicate rejection, and overflow-safe AlignUp.</summary>
         private static void VerifyVaAllocator()
         {
+            BasaltVaAllocator.ResetForHostTest();
+            Assert(BasaltVaAllocator.AlignUp(0xFFFF_FFFF_FFFF_FFFFUL, 4096UL) == 0UL, "AlignUp overflow must return 0");
+            Assert(BasaltVaAllocator.AlignUp(100UL, 3UL) == 0UL, "AlignUp non-power-of-two must return 0");
+
             ulong a = BasaltVaAllocator.Allocate(4096UL);
             ulong b = BasaltVaAllocator.Allocate(4096UL);
             ulong big = BasaltVaAllocator.Allocate(2097152UL, 2097152UL);
+            ulong huge = BasaltVaAllocator.Allocate(16777216UL, 2097152UL);
             Assert(a >= BasaltVaAllocator.WindowBase && b > a, "VA allocator must advance monotonically");
-            Assert((big & 0x1FFFFFUL) == 0UL, "VA allocator must honor 2 MB alignment");
+            Assert((big & 0x1FFFFFUL) == 0UL && (huge & 0x1FFFFFUL) == 0UL, "VA allocator must honor 2 MB alignment");
+
+            BasaltVaAllocator.Release(a, 4096UL);
             BasaltVaAllocator.Release(a, 4096UL);
             ulong reused = BasaltVaAllocator.Allocate(4096UL);
             Assert(reused == a, "VA allocator must recycle freed 64 KB scratch slots");
+            BasaltVaAllocator.Release(big, 2097152UL);
+            ulong reusedBig = BasaltVaAllocator.Allocate(2097152UL, 2097152UL);
+            Assert(reusedBig == big, "VA allocator must recycle freed 2 MB intervals");
+
+            BasaltVaAllocator.Release(reused, 4096UL);
+            BasaltVaAllocator.Release(b, 4096UL);
+            BasaltVaAllocator.Release(reusedBig, 2097152UL);
+            BasaltVaAllocator.Release(huge, 16777216UL);
+            Assert(BasaltVaAllocator.CursorForHostTest == BasaltVaAllocator.WindowBase, "Coalescing all intervals must shrink cursor back to WindowBase");
+
+            ulong hiAlign = BasaltVaAllocator.Allocate(4096UL, 2097152UL);
+            Assert((hiAlign & 0x1FFFFFUL) == 0UL, "High-alignment small allocation must honor 2 MB alignment");
+            BasaltVaAllocator.Release(hiAlign, 4096UL);
+            Assert(BasaltVaAllocator.CursorForHostTest == BasaltVaAllocator.WindowBase, "Releasing high-alignment small allocation must not leak cursor space");
+
+            ulong gapBase = BasaltVaAllocator.Allocate(4096UL);
+            ulong hiAfterGap = BasaltVaAllocator.Allocate(4096UL, 2097152UL);
+            Assert((hiAfterGap & 0x1FFFFFUL) == 0UL && hiAfterGap > gapBase, "High-alignment allocation after gap must align to 2 MB");
+            BasaltVaAllocator.Release(hiAfterGap, 4096UL);
+            BasaltVaAllocator.Release(gapBase, 4096UL);
+            Assert(BasaltVaAllocator.CursorForHostTest == BasaltVaAllocator.WindowBase, "Releasing high-alignment allocation and gap must shrink cursor back to WindowBase");
+
+            ulong[] slots = new ulong[64];
+            for (int i = 0; i < slots.Length; i++)
+            {
+                slots[i] = BasaltVaAllocator.Allocate(4096UL);
+                Assert(slots[i] != 0UL, $"VA allocation {i} failed");
+            }
+            for (int i = 0; i < slots.Length; i += 2)
+            {
+                BasaltVaAllocator.Release(slots[i], 4096UL);
+            }
+            for (int i = 1; i < slots.Length; i += 2)
+            {
+                BasaltVaAllocator.Release(slots[i], 4096UL);
+            }
+            Assert(BasaltVaAllocator.CursorForHostTest == BasaltVaAllocator.WindowBase, "Recycling 64 out-of-order intervals must coalesce back to WindowBase");
+        }
+
+        /// <summary>Verifies scaled <see cref="BlockDriverHost"/> slots, <see cref="ServiceRequest"/> caller capability flags, and <see cref="DmaPool"/> argument validation.</summary>
+        private static void VerifyEventPortAndScalingContracts()
+        {
+            var blkBackend = new MockBlockBackend();
+            using var blkHost = new BlockDriverHost(blkBackend);
+            var hiSlotReq = new ServiceRequest(
+                20,
+                0UL,
+                0UL,
+                SipServiceProtocol.BlkOpQueryGeometry,
+                0U,
+                99UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                PackageCapability.NetClient | PackageCapability.UiWindow,
+                isPrivilegedCaller: true);
+            Assert(hiSlotReq.CallerCapabilities == (PackageCapability.NetClient | PackageCapability.UiWindow), "ServiceRequest CallerCapabilities mismatch");
+            Assert(hiSlotReq.IsPrivilegedCaller, "ServiceRequest IsPrivilegedCaller mismatch");
+            Assert(blkHost.HandleRequest(hiSlotReq).IsOk, "BlockDriverHost must scale past legacy 8-slot cap");
+            blkHost.OnClientDisconnected(20);
+
+            var defaultCapReq = new ServiceRequest(0, 0UL, 0UL, 0U, 0U, 1UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL);
+            Assert(defaultCapReq.CallerCapabilities == PackageCapability.None && !defaultCapReq.IsPrivilegedCaller, "Default ServiceRequest must not carry caller caps");
+
+            using var nullPool = new DmaPool(null);
+            Assert(nullPool.Allocate(4096UL, Basalt.Sdk.Abi.DmaRights.ReadWrite, out _) == BasaltStatus.InvalidArgument, "DmaPool.Allocate with null device must fail InvalidArgument");
+            Assert(nullPool.Allocate(4096UL, Basalt.Sdk.Abi.DmaRights.ReadWrite, out _, iovaAlignment: 3000UL) == BasaltStatus.InvalidArgument, "DmaPool.Allocate with bad alignment must fail InvalidArgument");
+            Assert(nullPool.BindExternal(1UL, 4096UL, Basalt.Sdk.Abi.DmaRights.ReadWrite, out _) == BasaltStatus.InvalidArgument, "DmaPool.BindExternal with null device must fail InvalidArgument");
+            Assert(DmaBuffer.AllocateAndBind(null, 4096UL, 0x10000UL, Basalt.Sdk.Abi.DmaRights.ReadWrite, out _) == BasaltStatus.InvalidArgument, "DmaBuffer.AllocateAndBind with null device must fail InvalidArgument");
+            Assert(EventPort.CreateAt(0UL, out _) == BasaltStatus.InvalidArgument, "EventPort.CreateAt(0) must fail InvalidArgument");
+            Assert(EventPort.CreateAt(0x1000UL, out _, capacityPow2: 3U) == BasaltStatus.InvalidArgument, "EventPort.CreateAt bad capacity must fail InvalidArgument");
         }
 
         /// <summary>Verifies <see cref="BlockDriverHost"/> and <see cref="FsDriverHost"/> RPC dispatch over mock CLR backends.</summary>

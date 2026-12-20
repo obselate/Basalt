@@ -33,6 +33,7 @@
     <Compile Include="..\..\src\Basalt.Kernel\Arch\x86_64\PageTables.cs" Link="Kernel\PageTables.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Memory\VmoStore.cs" Link="Kernel\VmoStore.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Ipc\ChannelStore.cs" Link="Kernel\ChannelStore.cs" />
+    <Compile Include="..\..\src\Basalt.Kernel\Ipc\EventPortStore.cs" Link="Kernel\EventPortStore.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Tasks\PeImageLoader.cs" Link="Kernel\PeImageLoader.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Tasks\PicoTrap.cs" Link="Kernel\PicoTrap.cs" />
     <Compile Include="..\..\src\Basalt.Kernel\Tasks\TaskQuotaStore.cs" Link="Kernel\TaskQuotaStore.cs" />

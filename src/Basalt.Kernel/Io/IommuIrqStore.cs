@@ -352,6 +352,7 @@ namespace Basalt.Kernel.Io
                     {
                         ev->SignalPending = 1u;
                         ev->InterruptCount++;
+                        EventPortStore.NotifyIrqEventLocked(cur, out _);
                         any = true;
                     }
                     cur = ev->NextVectorIrqId;
@@ -381,6 +382,7 @@ namespace Basalt.Kernel.Io
                 {
                     ev->SignalPending = 1u;
                     ev->InterruptCount++;
+                    EventPortStore.NotifyIrqEventLocked(irqEventId, out _);
                     ChannelStore.WakeSatisfiedWaitersLocked(nowTsc);
                 }
                 IrqSpinLock.Release(tlk, tTok);
@@ -482,6 +484,7 @@ namespace Basalt.Kernel.Io
             }
 
             UnlinkIrqFromVectorLocked(ev);
+            EventPortStore.OnIrqEventClosedLocked(ev->IrqEventId);
             uint nextGen = ev->ObjectGeneration + 1u;
             if (nextGen == 0u)
             {

@@ -399,6 +399,7 @@ namespace Basalt.Kernel.Ipc
             {
                 wWordsPtr[i] = 0UL;
             }
+            EventPortStore.Reset();
         }
 
         /// <summary>Allocates one channel pair bound to <paramref name="vmoId"/> and inserts handles into <paramref name="taskA"/> and <paramref name="taskB"/>.</summary>
@@ -698,13 +699,14 @@ namespace Basalt.Kernel.Ipc
                 status = KernelStatus.InvalidHandle;
                 return true;
             }
-            ChannelEndpoint* peer = GetEndpointPtr(GetPeerEndpointId(epId));
+            uint peerId = GetPeerEndpointId(epId);
+            ChannelEndpoint* peer = GetEndpointPtr(peerId);
             if (peer->Active == 0)
             {
                 status = KernelStatus.PeerClosed;
                 return true;
             }
-            if (peer->WaiterRefCount != 0u)
+            if (peer->WaiterRefCount != 0u || EventPortStore.HasEndpointBindings(peerId))
             {
                 return false;
             }
@@ -795,6 +797,7 @@ namespace Basalt.Kernel.Ipc
             }
 
             peer->SignalPending = 1u;
+            EventPortStore.NotifyEndpointEventLocked(peerId, PortEvents.Readable, clearSignalIfDelivered: true);
             WakeSatisfiedWaitersLocked(nowTsc, out uint wokenCount, out uint lastWokenTid, out uint lastWokenGen);
             if (wokenCount == 1u && lastWokenTid != 0u && lastWokenGen != 0u)
             {
@@ -1161,7 +1164,7 @@ namespace Basalt.Kernel.Ipc
             {
                 return KernelStatus.Busy;
             }
-            if (fastNoWake && peer->WaiterRefCount != 0u)
+            if (fastNoWake && (peer->WaiterRefCount != 0u || EventPortStore.HasEndpointBindings(peerId)))
             {
                 deferredToSlow = true;
                 return KernelStatus.Ok;
@@ -1198,15 +1201,18 @@ namespace Basalt.Kernel.Ipc
             }
 
             ObjectKind movedKind = moveSlot->Kind;
-            if (fastNoWake && _activeWaiterCount != 0u && (movedKind == ObjectKind.Channel || movedKind == ObjectKind.IrqEvent))
-            {
-                deferredToSlow = true;
-                return KernelStatus.Ok;
-            }
             RightsMask movedRights = moveSlot->Rights;
             uint movedObjId = moveSlot->ObjectId;
             uint movedTargetGen = moveSlot->TargetGeneration;
             byte movedIsDerived = moveSlot->IsDerivedGrant;
+            if (fastNoWake &&
+                ((_activeWaiterCount != 0u && (movedKind == ObjectKind.Channel || movedKind == ObjectKind.IrqEvent)) ||
+                 (movedKind == ObjectKind.Channel && (EventPortStore.HasEndpointBindings(movedObjId) || EventPortStore.HasPortBindings(movedObjId))) ||
+                 (movedKind == ObjectKind.IrqEvent && EventPortStore.HasIrqBindings(movedObjId))))
+            {
+                deferredToSlow = true;
+                return KernelStatus.Ok;
+            }
 
             if (movedKind == ObjectKind.Channel)
             {
@@ -1297,6 +1303,7 @@ namespace Basalt.Kernel.Ipc
                 ChannelEndpoint* movedEp = GetEndpointPtr(movedObjId);
                 movedEp->HolderTaskId = receiverTask->TaskId;
                 movedEp->HolderSlotIndex = receiverSlotIndex;
+                EventPortStore.OnEndpointTransferredLocked(caller->TaskId, movedObjId);
                 CancelTaskObjectWaitsLocked(caller->TaskId, ObjectKind.Channel, movedObjId);
             }
             else if (movedKind == ObjectKind.DeviceCap)
@@ -1306,6 +1313,7 @@ namespace Basalt.Kernel.Ipc
             else if (movedKind == ObjectKind.IrqEvent)
             {
                 IommuDomainStore.OnHandleTransferredLocked(ObjectKind.IrqEvent, movedObjId, receiverTask->TaskId, receiverSlotIndex, 0);
+                EventPortStore.OnIrqEventTransferredLocked(caller->TaskId, movedObjId);
                 CancelTaskObjectWaitsLocked(caller->TaskId, ObjectKind.IrqEvent, movedObjId);
             }
             else if (movedKind == ObjectKind.Task && (movedRights & RightsMask.Manage) != 0)
@@ -1325,6 +1333,7 @@ namespace Basalt.Kernel.Ipc
 
             if (!fastNoWake)
             {
+                EventPortStore.NotifyEndpointEventLocked(peerId, PortEvents.Readable, clearSignalIfDelivered: true);
                 WakeSatisfiedWaitersLocked(nowTsc);
             }
             return KernelStatus.Ok;
@@ -1982,6 +1991,42 @@ namespace Basalt.Kernel.Ipc
             return earliest;
         }
 
+        /// <summary>Reports whether any active WaitSlot directly monitors IRQ event <paramref name="irqEventId"/> while holding TaskLock.</summary>
+        /// <param name="irqEventId">One-based IRQ event identifier.</param>
+        /// <returns>True when at least one blocked thread holds a direct WaitSlot entry for <paramref name="irqEventId"/>.</returns>
+        internal static bool HasDirectWaiterOnIrqLocked(uint irqEventId)
+        {
+            if (_activeWaiterCount == 0u || irqEventId == 0u)
+            {
+                return false;
+            }
+            ulong* maskWords = GetWaiterMaskWords();
+            for (int w = 0; w < _activeWaiterMaskWords; w++)
+            {
+                ulong bits = maskWords[w];
+                while (bits != 0UL)
+                {
+                    int bit = KernelPlatform.TrailingZeroCount64(bits);
+                    bits &= bits - 1UL;
+                    uint t = (uint)((w << 6) + bit + 1);
+                    WaitSlot* ws = GetWaitSlotPtr(t);
+                    if (ws->Active == 0)
+                    {
+                        continue;
+                    }
+                    uint hCount = ws->HandleCount;
+                    for (uint i = 0u; i < hCount; i++)
+                    {
+                        if ((ObjectKind)ws->Kinds[i] == ObjectKind.IrqEvent && ws->ObjectIds[i] == irqEventId)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
         /// <summary>Notifies all blocked waiters that <paramref name="threadId"/> has exited or frozen.</summary>
         /// <param name="threadId">One-based identifier of the thread that terminated.</param>
         /// <param name="nowTsc">Current monotonic TSC value.</param>
@@ -1991,6 +2036,7 @@ namespace Basalt.Kernel.Ipc
             {
                 SpinLockToken tTok = IrqSpinLock.Acquire(tlk, LockRank.TaskTable);
                 CancelThreadWaitLocked(threadId);
+                EventPortStore.NotifyThreadExitedLocked(threadId, 0u);
                 WakeSatisfiedWaitersLocked(nowTsc);
                 IrqSpinLock.Release(tlk, tTok);
             }
@@ -2158,6 +2204,7 @@ namespace Basalt.Kernel.Ipc
             ChannelEndpoint* ep = GetEndpointPtr(endpointId);
             ep->HolderTaskId = child->TaskId;
             ep->HolderSlotIndex = childSlotIdx;
+            EventPortStore.OnEndpointTransferredLocked(parent->TaskId, endpointId);
             CancelTaskObjectWaitsLocked(parent->TaskId, ObjectKind.Channel, endpointId);
         }
 
@@ -2283,6 +2330,10 @@ namespace Basalt.Kernel.Ipc
                             }
                         }
                     }
+                    if (wroteOk || notifyOverflow)
+                    {
+                        _ = EventPortStore.NotifyEndpointEventVmoHeldLocked(faultEndpointId, PortEvents.Readable);
+                    }
                     IrqSpinLock.Release(vlk, vTok);
                 }
 
@@ -2398,6 +2449,7 @@ namespace Basalt.Kernel.Ipc
                 ep->TransferHead = 0;
                 ep->TransferTail = 0;
                 ep->TransferCount = 0;
+                EventPortStore.OnEndpointClosedVmoHeldLocked(curEpId);
 
                 TaskControlBlock* holder = holderTaskId != 0 ? TaskManager.GetTaskById(holderTaskId) : null;
                 if (holder == null || holder->State == TaskState.Free)
@@ -2534,6 +2586,7 @@ namespace Basalt.Kernel.Ipc
                     violations++;
                 }
             }
+            violations += EventPortStore.AuditBindingsLocked();
             return violations;
         }
     }

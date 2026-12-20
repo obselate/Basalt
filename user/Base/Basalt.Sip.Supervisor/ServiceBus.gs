@@ -19,6 +19,36 @@ public shared class ServiceBus {
     /// Virtual base address for the 4 KB WaitSetWait handle-array VMO.
     private const WaitSetBase uint64 = 0x0000008020010000UL
 
+    /// Virtual base address for the 8 KB Event Port ring VMO.
+    private const PortRingBase uint64 = 0x0000008020014000UL
+
+    /// Byte size of Supervisor's Event Port ring VMO (256 packets).
+    private const PortRingBytes uint64 = 8192UL
+
+    /// Power-of-two packet capacity of Supervisor's Event Port ring VMO.
+    private const PortCapacity uint64 = 256UL
+
+    /// Event Port correlation key for the Supervisor fault channel.
+    private const KeyFault uint64 = 0x0001_0000_0000_0001UL
+
+    /// Event Port correlation key for the FS.EXE directory endpoint.
+    private const KeyFsDir uint64 = 0x0001_0000_0000_0002UL
+
+    /// Event Port correlation key for the COMP.EXE directory endpoint.
+    private const KeyCompDir uint64 = 0x0001_0000_0000_0003UL
+
+    /// Event Port correlation key for the shell or console directory endpoint.
+    private const KeyShellDir uint64 = 0x0001_0000_0000_0004UL
+
+    /// Event Port correlation key for the shell bootstrap channel endpoint.
+    private const KeyShellBoot uint64 = 0x0001_0000_0000_0005UL
+
+    /// Event Port correlation key for the shell primary thread handle.
+    private const KeyShellThread uint64 = 0x0001_0000_0000_0006UL
+
+    /// Event Port correlation key for the Ring-0 host system service channel.
+    private const KeySysService uint64 = 0x0001_0000_0000_0007UL
+
     /// Virtual base address for the 4 KB NVMe control session ring VMO.
     private const NvmeCtrlRingBase uint64 = 0x0000008020020000UL
 
@@ -72,6 +102,36 @@ public shared class ServiceBus {
 
     /// 4 KB WaitSetWait handle-array VMO handle.
     private var _waitSetVmo uint64 = 0UL
+
+    /// 8 KB Event Port ring VMO handle multiplexing Supervisor wait loops.
+    private var _portRingVmo uint64 = 0UL
+
+    /// Consumer-side Event Port endpoint handle.
+    private var _portEp uint64 = 0UL
+
+    /// Peer-side Event Port endpoint kept alive for port lifetime.
+    private var _portWakeEp uint64 = 0UL
+
+    /// Last fault endpoint bound to <see cref="_portEp"/>.
+    private var _boundFaultEp uint64 = 0UL
+
+    /// Last FS directory endpoint bound to <see cref="_portEp"/>.
+    private var _boundFsDirEp uint64 = 0UL
+
+    /// Last compositor directory endpoint bound to <see cref="_portEp"/>.
+    private var _boundCompDirEp uint64 = 0UL
+
+    /// Last shell/console directory endpoint bound to <see cref="_portEp"/>.
+    private var _boundShellDirEp uint64 = 0UL
+
+    /// Last shell bootstrap endpoint bound to <see cref="_portEp"/>.
+    private var _boundShellBootEp uint64 = 0UL
+
+    /// Last shell thread handle bound to <see cref="_portEp"/>.
+    private var _boundShellThread uint64 = 0UL
+
+    /// Last Ring-0 system service endpoint bound to <see cref="_portEp"/>.
+    private var _boundSysServiceEp uint64 = 0UL
 
     /// 4 KB tracked child section-VMO table VMO handle.
     private var _trackedVmo uint64 = 0UL
@@ -555,6 +615,9 @@ public shared class ServiceBus {
             vmosOk = SipAbi.VmoMap(0UL, _waitSetVmo, WaitSetBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) == 0L
         }
         if vmosOk {
+            vmosOk = InitEventPort()
+        }
+        if vmosOk {
             vmosOk = SipAbi.VmoCreate(4096UL, out _trackedVmo) == 0L
         }
         if vmosOk {
@@ -871,16 +934,10 @@ public shared class ServiceBus {
             }
 
             if !didWork {
-                SipAbi.WriteU64(WaitSetBase + 0x00UL, _faultEp)
-                SipAbi.WriteU64(WaitSetBase + 0x08UL, _fsDirSupEp)
-                SipAbi.WriteU64(WaitSetBase + 0x10UL, GraphicsServiceHost.CompDirSupEp)
-                SipAbi.WriteU64(WaitSetBase + 0x18UL, supShellDirEp)
-                SipAbi.WriteU64(WaitSetBase + 0x20UL, shellThread)
-                let wCount = PackageServiceHost.AppendWaitHandles(WaitSetBase, 5UL)
-                SipAbi.MemoryFence()
-                var waitIdx uint64 = 0UL
-                let wSt = SipAbi.WaitSetWait(_waitSetVmo, 0UL, wCount, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
-                if wSt == -10L {
+                SyncEventPortBindings(supShellDirEp, 0UL, shellThread)
+                var sawClosed = false
+                let wSt = WaitOnEventPort(out sawClosed)
+                if sawClosed {
                     PackageServiceHost.ReapClosedEndpoints()
                     let _ = DrainFaultsAndRespawn()
                     if SipAbi.WaitSetWait(0UL, shellThread, 1UL, SipAbi.WaitAny, 0UL, out thIdx) == 0L {
@@ -1283,6 +1340,9 @@ public shared class ServiceBus {
             vmosOk = SipAbi.VmoMap(0UL, _waitSetVmo, WaitSetBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) == 0L
         }
         if vmosOk {
+            vmosOk = InitEventPort()
+        }
+        if vmosOk {
             vmosOk = SipAbi.VmoCreate(4096UL, out _trackedVmo) == 0L
         }
         if vmosOk {
@@ -1661,28 +1721,10 @@ public shared class ServiceBus {
             }
 
             if !didWork {
-                var wCount uint64 = 0UL
-                SipAbi.WriteU64(WaitSetBase + (wCount * 8UL), _faultEp)
-                wCount = wCount + 1UL
-                if _fsDirSupEp != 0UL {
-                    SipAbi.WriteU64(WaitSetBase + (wCount * 8UL), _fsDirSupEp)
-                    wCount = wCount + 1UL
-                }
-                if GraphicsServiceHost.CompDirSupEp != 0UL {
-                    SipAbi.WriteU64(WaitSetBase + (wCount * 8UL), GraphicsServiceHost.CompDirSupEp)
-                    wCount = wCount + 1UL
-                }
-                SipAbi.WriteU64(WaitSetBase + (wCount * 8UL), _supShellDirEp)
-                wCount = wCount + 1UL
-                SipAbi.WriteU64(WaitSetBase + (wCount * 8UL), _shellBootEp)
-                wCount = wCount + 1UL
-                SipAbi.WriteU64(WaitSetBase + (wCount * 8UL), _shellThread)
-                wCount = wCount + 1UL
-                wCount = PackageServiceHost.AppendWaitHandles(WaitSetBase, wCount)
-                SipAbi.MemoryFence()
-                var waitIdx uint64 = 0UL
-                let wSt = SipAbi.WaitSetWait(_waitSetVmo, 0UL, wCount, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
-                if wSt == -10L {
+                SyncEventPortBindings(_supShellDirEp, _shellBootEp, _shellThread)
+                var sawClosed = false
+                let wSt = WaitOnEventPort(out sawClosed)
+                if sawClosed {
                     PackageServiceHost.ReapClosedEndpoints()
                 } else if wSt != 0L {
                     ShutdownAllServices()
@@ -1718,36 +1760,165 @@ public shared class ServiceBus {
                 didWork = true
             }
             if !didWork {
-                var wCount uint64 = 0UL
-                if _faultEp != 0UL {
-                    SipAbi.WriteU64(WaitSetBase + (wCount * 8UL), _faultEp)
-                    wCount = wCount + 1UL
-                }
-                if _fsDirSupEp != 0UL {
-                    SipAbi.WriteU64(WaitSetBase + (wCount * 8UL), _fsDirSupEp)
-                    wCount = wCount + 1UL
-                }
-                if GraphicsServiceHost.CompDirSupEp != 0UL {
-                    SipAbi.WriteU64(WaitSetBase + (wCount * 8UL), GraphicsServiceHost.CompDirSupEp)
-                    wCount = wCount + 1UL
-                }
-                if _supShellDirEp != 0UL {
-                    SipAbi.WriteU64(WaitSetBase + (wCount * 8UL), _supShellDirEp)
-                    wCount = wCount + 1UL
-                }
-                if _sysServiceEp != 0UL {
-                    SipAbi.WriteU64(WaitSetBase + (wCount * 8UL), _sysServiceEp)
-                    wCount = wCount + 1UL
-                }
-                wCount = PackageServiceHost.AppendWaitHandles(WaitSetBase, wCount)
-                SipAbi.MemoryFence()
-                var waitIdx uint64 = 0UL
-                let wSt = SipAbi.WaitSetWait(_waitSetVmo, 0UL, wCount, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
-                if wSt == -10L {
+                SyncEventPortBindings(_supShellDirEp, 0UL, 0UL)
+                var sawClosed = false
+                let wSt = WaitOnEventPort(out sawClosed)
+                if sawClosed || wSt == -10L {
                     PackageServiceHost.ReapClosedEndpoints()
                 }
             }
         }
+    }
+
+    /// Initializes Supervisor's 8 KB O(1) Event Port channel pair and ring VMO.
+    /// @returns True when the Event Port ring was mapped and bound to <see cref="PackageServiceHost"/>.
+    private func InitEventPort() bool {
+        var mapped uint64 = 0UL
+        if SipAbi.VmoCreate(PortRingBytes, out _portRingVmo) != 0L {
+            return false
+        }
+        if SipAbi.VmoMap(0UL, _portRingVmo, PortRingBase, 0UL, PortRingBytes, SipAbi.ProtReadWrite, out mapped) != 0L {
+            return false
+        }
+        SipAbi.MemZero(PortRingBase, PortRingBytes)
+        SipAbi.WriteU32(PortRingBase + 0x08UL, uint32(PortCapacity - 1UL))
+        SipAbi.MemoryFence()
+        if SipAbi.ChannelCreate(_portRingVmo, PortCapacity, out _portEp, out _portWakeEp) != 0L {
+            return false
+        }
+        _boundFaultEp = 0UL
+        _boundFsDirEp = 0UL
+        _boundCompDirEp = 0UL
+        _boundShellDirEp = 0UL
+        _boundShellBootEp = 0UL
+        _boundShellThread = 0UL
+        _boundSysServiceEp = 0UL
+        PackageServiceHost.SetEventPort(_portEp)
+        return true
+    }
+
+    /// Binds active Supervisor core endpoints and optional shell handles to <see cref="_portEp"/> whenever a handle changed.
+    /// @param shellDirEp Active shell/console directory endpoint or 0.
+    /// @param shellBootEp Active shell bootstrap endpoint or 0.
+    /// @param shellThread Active shell primary thread handle or 0.
+    private func SyncEventPortBindings(shellDirEp uint64, shellBootEp uint64, shellThread uint64) void {
+        if _portEp == 0UL {
+            return
+        }
+        if _faultEp != _boundFaultEp {
+            if _boundFaultEp != 0UL {
+                let _ = SipAbi.PortUnbind(_portEp, _boundFaultEp)
+            }
+            if _faultEp != 0UL {
+                let _ = SipAbi.PortBind(_portEp, _faultEp, 0UL, KeyFault)
+            }
+            _boundFaultEp = _faultEp
+        }
+        if _fsDirSupEp != _boundFsDirEp {
+            if _boundFsDirEp != 0UL {
+                let _ = SipAbi.PortUnbind(_portEp, _boundFsDirEp)
+            }
+            if _fsDirSupEp != 0UL {
+                let _ = SipAbi.PortBind(_portEp, _fsDirSupEp, 0UL, KeyFsDir)
+            }
+            _boundFsDirEp = _fsDirSupEp
+        }
+        let compDirEp = GraphicsServiceHost.CompDirSupEp
+        if compDirEp != _boundCompDirEp {
+            if _boundCompDirEp != 0UL {
+                let _ = SipAbi.PortUnbind(_portEp, _boundCompDirEp)
+            }
+            if compDirEp != 0UL {
+                let _ = SipAbi.PortBind(_portEp, compDirEp, 0UL, KeyCompDir)
+            }
+            _boundCompDirEp = compDirEp
+        }
+        if shellDirEp != _boundShellDirEp {
+            if _boundShellDirEp != 0UL {
+                let _ = SipAbi.PortUnbind(_portEp, _boundShellDirEp)
+            }
+            if shellDirEp != 0UL {
+                let _ = SipAbi.PortBind(_portEp, shellDirEp, 0UL, KeyShellDir)
+            }
+            _boundShellDirEp = shellDirEp
+        }
+        if shellBootEp != _boundShellBootEp {
+            if _boundShellBootEp != 0UL {
+                let _ = SipAbi.PortUnbind(_portEp, _boundShellBootEp)
+            }
+            if shellBootEp != 0UL {
+                let _ = SipAbi.PortBind(_portEp, shellBootEp, 0UL, KeyShellBoot)
+            }
+            _boundShellBootEp = shellBootEp
+        }
+        if shellThread != _boundShellThread {
+            if _boundShellThread != 0UL {
+                let _ = SipAbi.PortUnbind(_portEp, _boundShellThread)
+            }
+            if shellThread != 0UL {
+                let _ = SipAbi.PortBind(_portEp, shellThread, 0UL, KeyShellThread)
+            }
+            _boundShellThread = shellThread
+        }
+        if _sysServiceEp != _boundSysServiceEp {
+            if _boundSysServiceEp != 0UL {
+                let _ = SipAbi.PortUnbind(_portEp, _boundSysServiceEp)
+            }
+            if _sysServiceEp != 0UL {
+                let _ = SipAbi.PortBind(_portEp, _sysServiceEp, 0UL, KeySysService)
+            }
+            _boundSysServiceEp = _sysServiceEp
+        }
+    }
+
+    /// Drains ready Event Port packets or blocks ticklessly on <see cref="_portEp"/>, flagging peer closures and overflows for reaping.
+    /// @param sawPeerClosed Receives true when any drained packet reported closure, revocation, move, or ring overflow.
+    /// @returns Signed KernelStatus code returned by Call 9.
+    private func WaitOnEventPort(out sawPeerClosed bool) int64 {
+        sawPeerClosed = false
+        if _portEp == 0UL {
+            return -2L
+        }
+        if DrainEventPortPackets(out sawPeerClosed) {
+            return 0L
+        }
+        var waitIdx uint64 = 0UL
+        let wSt = SipAbi.WaitSetWait(0UL, _portEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+        if wSt == 0L {
+            let _ = DrainEventPortPackets(out sawPeerClosed)
+        }
+        return wSt
+    }
+
+    /// Drains all queued packets from Supervisor's Event Port ring VMO and checks ring overflow.
+    /// @param sawPeerClosed Receives true when any packet reported closure, revocation, move, or ring overflow.
+    /// @returns True when at least one packet or overflow was consumed.
+    private func DrainEventPortPackets(out sawPeerClosed bool) bool {
+        sawPeerClosed = false
+        var consumed = false
+        if SipAbi.ReadU32(PortRingBase + 0x0CUL) != 0U {
+            SipAbi.WriteU32(PortRingBase + 0x0CUL, 0U)
+            SipAbi.MemoryFence()
+            sawPeerClosed = true
+            consumed = true
+        }
+        let closeMask = SipAbi.PortEventPeerClosed | SipAbi.PortEventRevoked | SipAbi.PortEventHandleMoved
+        var writeSeq = SipAbi.ReadU32(PortRingBase + 0x00UL)
+        var readSeq = SipAbi.ReadU32(PortRingBase + 0x04UL)
+        while readSeq != writeSeq {
+            let slotOff = SipAbi.PortRingHeaderBytes + (uint64(readSeq & uint32(PortCapacity - 1UL)) * SipAbi.PortPacketStride)
+            let ev = SipAbi.ReadU32(PortRingBase + slotOff + 8UL)
+            if (ev & closeMask) != 0U {
+                sawPeerClosed = true
+            }
+            readSeq = readSeq + 1U
+            consumed = true
+        }
+        if consumed {
+            SipAbi.WriteU32(PortRingBase + 0x04UL, readSeq)
+            SipAbi.MemoryFence()
+        }
+        return consumed
     }
 
     /// Writes a live boot-progress breadcrumb into the root supervisor result VMO detail slot for bare-metal timeout diagnosis.
@@ -1880,6 +2051,28 @@ public shared class ServiceBus {
             let _ = SipAbi.CapRevoke(_waitSetVmo, 1UL)
             _waitSetVmo = 0UL
         }
+        PackageServiceHost.SetEventPort(0UL)
+        if _portEp != 0UL {
+            let _ = SipAbi.PortUnbind(_portEp, 0UL)
+            let _ = SipAbi.CapRevoke(_portEp, 0UL)
+            _portEp = 0UL
+        }
+        if _portWakeEp != 0UL {
+            let _ = SipAbi.CapRevoke(_portWakeEp, 0UL)
+            _portWakeEp = 0UL
+        }
+        if _portRingVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, _portRingVmo, PortRingBase, 0UL, PortRingBytes)
+            let _ = SipAbi.CapRevoke(_portRingVmo, 1UL)
+            _portRingVmo = 0UL
+        }
+        _boundFaultEp = 0UL
+        _boundFsDirEp = 0UL
+        _boundCompDirEp = 0UL
+        _boundShellDirEp = 0UL
+        _boundShellBootEp = 0UL
+        _boundShellThread = 0UL
+        _boundSysServiceEp = 0UL
         if _trackedVmo != 0UL {
             let _ = SipAbi.VmoUnmap(0UL, _trackedVmo, TrackedHandlesBase, 0UL, 4096UL)
             let _ = SipAbi.CapRevoke(_trackedVmo, 1UL)
@@ -2395,6 +2588,19 @@ public shared class ServiceBus {
                 var r3 uint64 = 0UL
                 let st = HandleConsoleSerialIo(dirRingVaddr, arg0, isPriv, out r0, out r1, out r2, out r3)
                 let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, dirRingVaddr, st, reqId, r0, r1, r2, r3)
+            } else if opCode == BpkgProtocol.DirOpAcquireGopFramebuffer {
+                let isPriv = dirEp != 0UL && dirEp == _privilegedShellDirEp
+                let caps = if isPriv {
+                    BpkgProtocol.CallerCapPrivileged
+                } else {
+                    0U
+                }
+                var r0 uint64 = 0UL
+                var r1 uint64 = 0UL
+                var r2 uint64 = 0UL
+                var r3 uint64 = 0UL
+                let st = PackageServiceHost.HandleAcquireGopFramebuffer(dirEp, caps, out r0, out r1, out r2, out r3)
+                let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, dirRingVaddr, st, reqId, r0, r1, r2, r3)
             } else {
                 let _ = SipServiceProtocol.PushResponseAndSignal(
                     dirEp,
@@ -2430,15 +2636,21 @@ public shared class ServiceBus {
             return SipServiceProtocol.RpcErrInvalid
         }
 
-        return ForwardBrokeredClient(targetServiceTag, serverEp, serverRingGrant)
+        return ForwardBrokeredClient(targetServiceTag, serverEp, serverRingGrant, uint64(BpkgProtocol.CallerCapPrivileged))
     }
 
     /// Forwards an already-received client session endpoint and ring VMO grant to a static or dynamically loaded service.
     /// @param targetServiceTag 8-byte ASCII service tag.
     /// @param serverEp Server-side client channel endpoint handle.
     /// @param serverRingGrant Server-side 4 KB client session ring VMO grant.
+    /// @param callerCapMask Supervisor-stamped caller capability mask forwarded in `CtrlOpAcceptClient` `arg0`.
     /// @returns RpcOk when accepted, or an explicit negative RPC error code.
-    public func ForwardBrokeredClient(targetServiceTag uint64, serverEp uint64, serverRingGrant uint64) int32 {
+    public func ForwardBrokeredClient(
+        targetServiceTag uint64,
+        serverEp uint64,
+        serverRingGrant uint64,
+        callerCapMask uint64
+    ) int32 {
         if targetServiceTag == SipServiceProtocol.ServiceTagBlockNvme {
             if _nvmeHealthy == 0U || _nvmeCtrlEp == 0UL {
                 let _ = SipAbi.CapRevoke(serverEp, 0UL)
@@ -2464,7 +2676,7 @@ public shared class ServiceBus {
                 SipServiceProtocol.CtrlOpAcceptClient,
                 0U,
                 AllocCtrlReqId(),
-                0UL,
+                callerCapMask,
                 0UL,
                 0UL,
                 0UL,
@@ -2506,7 +2718,7 @@ public shared class ServiceBus {
                 SipServiceProtocol.CtrlOpAcceptClient,
                 0U,
                 AllocCtrlReqId(),
-                0UL,
+                callerCapMask,
                 0UL,
                 0UL,
                 0UL,
@@ -2524,30 +2736,30 @@ public shared class ServiceBus {
         }
 
         if targetServiceTag == VulkanCapsuleProtocol.ServiceTagGpuVk {
-            return GraphicsServiceHost.AcceptGpuClient(serverEp, serverRingGrant, AllocCtrlReqId())
+            return GraphicsServiceHost.AcceptGpuClient(serverEp, serverRingGrant, AllocCtrlReqId(), callerCapMask)
         }
 
         if targetServiceTag == VulkanCapsuleProtocol.ServiceTagUiComp {
-            return GraphicsServiceHost.AcceptCompClient(serverEp, serverRingGrant, AllocCtrlReqId())
+            return GraphicsServiceHost.AcceptCompClient(serverEp, serverRingGrant, AllocCtrlReqId(), callerCapMask)
         }
 
         if targetServiceTag == InputNetworkProtocol.ServiceTagHidIn {
-            return IoServiceHost.AcceptUsbClient(serverEp, serverRingGrant, AllocCtrlReqId())
+            return IoServiceHost.AcceptUsbClient(serverEp, serverRingGrant, AllocCtrlReqId(), callerCapMask)
         }
 
         if targetServiceTag == InputNetworkProtocol.ServiceTagNetIp {
-            return IoServiceHost.AcceptNetClient(serverEp, serverRingGrant, AllocCtrlReqId())
+            return IoServiceHost.AcceptNetClient(serverEp, serverRingGrant, AllocCtrlReqId(), callerCapMask)
         }
 
         if targetServiceTag == SipServiceProtocol.ServiceTagBlockUsb {
-            return IoServiceHost.AcceptUsbBlockClient(serverEp, serverRingGrant, AllocCtrlReqId(), false)
+            return IoServiceHost.AcceptUsbBlockClient(serverEp, serverRingGrant, AllocCtrlReqId(), false, callerCapMask)
         }
 
         if targetServiceTag == SipServiceProtocol.ServiceTagBlockAhci {
-            return AhciServiceHost.AcceptAhciClient(serverEp, serverRingGrant, AllocCtrlReqId(), false)
+            return AhciServiceHost.AcceptAhciClient(serverEp, serverRingGrant, AllocCtrlReqId(), false, callerCapMask)
         }
 
-        return PackageServiceHost.TryAcceptDynamicClient(targetServiceTag, serverEp, serverRingGrant)
+        return PackageServiceHost.TryAcceptDynamicClient(targetServiceTag, serverEp, serverRingGrant, callerCapMask)
     }
 
     /// Receives a client block session endpoint and ring VMO and forwards it with admin provisioning rights only when requested on the privileged console directory channel.
@@ -2600,7 +2812,7 @@ public shared class ServiceBus {
                 SipServiceProtocol.CtrlOpAcceptClient,
                 SipServiceProtocol.CtrlFlagAdminProvision,
                 AllocCtrlReqId(),
-                0UL,
+                uint64(BpkgProtocol.CallerCapPrivileged),
                 0UL,
                 0UL,
                 0UL,
@@ -2618,11 +2830,11 @@ public shared class ServiceBus {
         }
 
         if targetServiceTag == SipServiceProtocol.ServiceTagBlockAhci {
-            return AhciServiceHost.AcceptAhciClient(serverEp, serverRingGrant, AllocCtrlReqId(), true)
+            return AhciServiceHost.AcceptAhciClient(serverEp, serverRingGrant, AllocCtrlReqId(), true, uint64(BpkgProtocol.CallerCapPrivileged))
         }
 
         if targetServiceTag == SipServiceProtocol.ServiceTagBlockUsb {
-            return IoServiceHost.AcceptUsbBlockClient(serverEp, serverRingGrant, AllocCtrlReqId(), true)
+            return IoServiceHost.AcceptUsbBlockClient(serverEp, serverRingGrant, AllocCtrlReqId(), true, uint64(BpkgProtocol.CallerCapPrivileged))
         }
 
         let _ = SipAbi.CapRevoke(serverEp, 0UL)

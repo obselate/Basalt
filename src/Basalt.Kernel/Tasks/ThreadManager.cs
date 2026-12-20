@@ -267,6 +267,7 @@ namespace Basalt.Kernel.Tasks
                 if (th->State != ThreadState.Free && th->OwnerTaskId == taskId)
                 {
                     ChannelStore.CancelThreadWaitLocked(th->ThreadId);
+                    EventPortStore.NotifyThreadExitedLocked(th->ThreadId, th->ObjectGeneration);
                     th->State = ThreadState.Frozen;
                     count++;
                 }
@@ -529,6 +530,7 @@ namespace Basalt.Kernel.Tasks
                     (expectedGeneration == 0u || thread->ObjectGeneration == expectedGeneration))
                 {
                     uint tid = thread->ThreadId;
+                    uint thGen = thread->ObjectGeneration;
                     thread->State = ThreadState.Exited;
                     if (thread->XsaveAreaPhys != 0)
                     {
@@ -544,6 +546,7 @@ namespace Basalt.Kernel.Tasks
                     }
                     ReleaseStackSlotLocked(thread);
                     ChannelStore.CancelThreadWaitLocked(tid);
+                    EventPortStore.NotifyThreadExitedVmoHeldLocked(tid, thGen);
                     if (thread->HandleRefCount == 0u)
                     {
                         ReapThreadSlotLocked(thread);
@@ -591,6 +594,7 @@ namespace Basalt.Kernel.Tasks
                 {
                     uint quotaGroupId = th->ChargedQuotaGroupId;
                     ChannelStore.CancelThreadWaitLocked(th->ThreadId);
+                    EventPortStore.NotifyThreadExitedLocked(th->ThreadId, th->ObjectGeneration);
                     if (th->XsaveAreaPhys != 0)
                     {
                         PhysicalAllocator.FreeFrame4K(th->XsaveAreaPhys);

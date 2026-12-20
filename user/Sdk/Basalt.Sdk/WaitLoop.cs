@@ -48,19 +48,30 @@ namespace Basalt.Sdk
             _count = 0;
         }
 
-        /// <summary>Appends a capability handle (Channel or IrqEvent) to the active wait set.</summary>
+        /// <summary>Appends a capability handle (Channel, IrqEvent, or Thread) to the active wait set. Use <see cref="EventPort"/> for more than 16 handles.</summary>
         /// <param name="handle">Non-zero waitable capability handle.</param>
         /// <returns>Zero-based index in the wait set, or -1 if invalid or full.</returns>
         public int AddHandle(ulong handle)
         {
+            return TryAddHandle(handle, out int idx) ? idx : -1;
+        }
+
+        /// <summary>Attempts to append a capability handle to the active wait set without silently overflowing past <see cref="MaxHandles"/>.</summary>
+        /// <param name="handle">Non-zero waitable capability handle.</param>
+        /// <param name="index">Receives the zero-based slot index on success, or -1 on failure.</param>
+        /// <returns>True when the handle was added, or false if invalid or full (use <see cref="EventPort"/> for larger sets).</returns>
+        public bool TryAddHandle(ulong handle, out int index)
+        {
+            index = -1;
             if (_arrayVmo == null || handle == 0UL || _count >= MaxHandles)
             {
-                return -1;
+                return false;
             }
             int idx = _count;
             _arrayVmo.WriteUInt64((ulong)idx * 8UL, handle);
             _count = idx + 1;
-            return idx;
+            index = idx;
+            return true;
         }
 
         /// <summary>Blocks ticklessly until any registered handle signals or <paramref name="timeoutTicks"/> elapses.</summary>

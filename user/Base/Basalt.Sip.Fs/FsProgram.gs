@@ -4,7 +4,7 @@ import Basalt.Sip.Common
 import Basalt.Sip.Heap
 import System.Runtime.InteropServices
 
-/// Ring-3 G# BasaltFS v2 filesystem service multiplexing up to 32 capability-scoped client sessions over zero-copy VMO rings and BLK.*.
+/// Ring-3 G# BasaltFS v2 filesystem service multiplexing dynamically scaled capability-scoped client sessions over an O(1) Event Port, zero-copy VMO rings, and BLK.*.
 public shared class FsProgram {
     /// Virtual base address for the 4 KB Supervisor control session ring.
     private const CtrlRingBase uint64 = 0x0000008003000000UL
@@ -12,14 +12,41 @@ public shared class FsProgram {
     /// Virtual base address for the 4 KB Supervisor capability directory ring.
     private const DirRingBase uint64 = 0x0000008003010000UL
 
-    /// Virtual base address for the 4 KB WaitSetWait handle-array VMO.
-    private const WaitArrayVaddr uint64 = 0x0000008003020000UL
+    /// Virtual base address for the 8 KB Event Port ring VMO.
+    private const PortRingVaddr uint64 = 0x0000008003020000UL
 
-    /// Virtual base address for mapped client 4 KB filesystem session rings (32 slots = 128 KB).
+    /// Byte size of the Event Port ring VMO (256 packets).
+    private const PortRingBytes uint64 = 8192UL
+
+    /// Power-of-two packet capacity of the Event Port ring VMO.
+    private const PortCapacity uint64 = 256UL
+
+    /// Virtual base address for mapped client 4 KB filesystem session rings (up to 256 slots = 1 MB).
     private const ClientRingBase uint64 = 0x0000008003200000UL
 
-    /// Maximum concurrent filesystem client sessions supported (including capability-scoped subtree sessions).
-    private const MaxClients int32 = 32
+    /// Initial client session table capacity allocated on SipHeap.
+    private const InitialClients int32 = 32
+
+    /// Maximum scaled concurrent filesystem client sessions.
+    private const MaxScaledClients int32 = 256
+
+    /// Event Port correlation key identifying the Supervisor control endpoint.
+    private const KeyCtrl uint64 = 0x0001_0000_0000_0001UL
+
+    /// High-order Event Port correlation key prefix identifying client slots.
+    private const KeyClientBase uint64 = 0x0002_0000_0000_0000UL
+
+    /// High-order bitmask isolating Event Port correlation key categories.
+    private const KeyCategoryMask uint64 = 0xFFFF_0000_0000_0000UL
+
+    /// Current dynamically scaled client session table capacity.
+    private var _clientCap int32 = InitialClients
+
+    /// Consumer-side Event Port endpoint handle.
+    private var _portEp uint64 = 0UL
+
+    /// Peer-side Event Port endpoint handle kept alive for port lifetime.
+    private var _portWakeEp uint64 = 0UL
 
     /// Primary SIP entry point invoked by SipStart with the Supervisor bootstrap control channel in slot 0.
     /// @param childBootEp Packed Supervisor control channel endpoint handle.
@@ -40,19 +67,27 @@ public shared class FsProgram {
         }
 
         var mapped uint64 = 0UL
-        var waitVmo uint64 = 0UL
+        var portRingVmo uint64 = 0UL
         if SipAbi.VmoMap(0UL, ctrlRingVmo, CtrlRingBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L ||
             SipAbi.VmoMap(0UL, dirRingVmo, DirRingBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L ||
-            SipAbi.VmoCreate(4096UL, out waitVmo) != 0L || SipAbi.VmoMap(
+            SipAbi.VmoCreate(PortRingBytes, out portRingVmo) != 0L || SipAbi.VmoMap(
             0UL,
-            waitVmo,
-            WaitArrayVaddr,
+            portRingVmo,
+            PortRingVaddr,
             0UL,
-            4096UL,
+            PortRingBytes,
             SipAbi.ProtReadWrite,
             out mapped
         ) != 0L {
-            CleanupBootstrap(childBootEp, ctrlRingVmo, dirEp, dirRingVmo, waitVmo, 0xDEAD3F01UL)
+            CleanupBootstrap(childBootEp, ctrlRingVmo, dirEp, dirRingVmo, portRingVmo, 0xDEAD3F01UL)
+            return
+        }
+        SipAbi.MemZero(PortRingVaddr, PortRingBytes)
+        SipAbi.WriteU32(PortRingVaddr + 0x08UL, uint32(PortCapacity - 1UL))
+        SipAbi.MemoryFence()
+        if SipAbi.ChannelCreate(portRingVmo, PortCapacity, out _portEp, out _portWakeEp) != 0L ||
+            SipAbi.PortBind(_portEp, childBootEp, 0UL, KeyCtrl) != 0L {
+            CleanupBootstrap(childBootEp, ctrlRingVmo, dirEp, dirRingVmo, portRingVmo, 0xDEAD3F01UL)
             return
         }
 
@@ -67,7 +102,7 @@ public shared class FsProgram {
             SipHeap.Release(mounts)
             volume.Shutdown()
             SipHeap.Release(volume)
-            CleanupBootstrap(childBootEp, ctrlRingVmo, dirEp, dirRingVmo, waitVmo, 0xDEAD3F02UL)
+            CleanupBootstrap(childBootEp, ctrlRingVmo, dirEp, dirRingVmo, portRingVmo, 0xDEAD3F02UL)
             return
         }
 
@@ -84,12 +119,14 @@ public shared class FsProgram {
         SipAbi.MemoryFence()
         let _ = SipAbi.RingSignal(childBootEp)
 
-        let clientEp = [32]uint64{}
-        let clientRingVmo = [32]uint64{}
-        let clientRootInode = [32]uint32{}
-        let clientRights = [32]uint32{}
+        _clientCap = InitialClients
+        var clientEp = [32]uint64{}
+        var clientRingVmo = [32]uint64{}
+        var clientRootInode = [32]uint32{}
+        var clientRights = [32]uint32{}
 
         var running = true
+        var needFullScan = true
         while running {
             var didWork = false
             var opCode uint32 = 0U
@@ -102,79 +139,75 @@ public shared class FsProgram {
             var name0 uint64 = 0UL
             var name1 uint64 = 0UL
 
-            while SipServiceProtocol.TryPopRequest(
-                CtrlRingBase,
-                out opCode,
-                out flags,
-                out reqId,
-                out arg0,
-                out arg1,
-                out arg2,
-                out arg3,
-                out name0,
-                out name1
-            ) {
-                didWork = true
-                if opCode == SipServiceProtocol.CtrlOpAcceptClient {
-                    let st = AcceptClient(
-                        childBootEp,
-                        BasaltFsVolume.InodeRoot,
-                        SipServiceProtocol.FsSessionRightsAll,
-                        clientEp,
-                        clientRingVmo,
-                        clientRootInode,
-                        clientRights
-                    )
-                    let _ = SipServiceProtocol.PushResponseAndSignal(
-                        childBootEp,
-                        CtrlRingBase,
-                        st,
-                        reqId,
-                        0UL,
-                        0UL,
-                        0UL,
-                        0UL
-                    )
-                } else if opCode == SipServiceProtocol.CtrlOpShutdown {
-                    let _ = SipServiceProtocol.PushResponseAndSignal(
-                        childBootEp,
-                        CtrlRingBase,
-                        SipServiceProtocol.RpcOk,
-                        reqId,
-                        0UL,
-                        0UL,
-                        0UL,
-                        0UL
-                    )
-                    running = false
-                    break
-                } else {
-                    let _ = SipServiceProtocol.PushResponseAndSignal(
-                        childBootEp,
-                        CtrlRingBase,
-                        SipServiceProtocol.RpcErrInvalid,
-                        reqId,
-                        0UL,
-                        0UL,
-                        0UL,
-                        0UL
-                    )
-                }
-            }
-
-            if !running {
-                break
-            }
-
-            var s int32 = 0
-            while s < MaxClients {
-                if clientEp[s] != 0UL {
-                    if IsClientClosed(clientEp[s]) {
-                        volume.OnClientDisconnected(s)
-                        mounts.OnClientDisconnected(s)
-                        CloseClient(s, clientEp, clientRingVmo, clientRootInode, clientRights)
-                        didWork = true
+            if needFullScan {
+                needFullScan = false
+                while SipServiceProtocol.TryPopRequest(
+                    CtrlRingBase,
+                    out opCode,
+                    out flags,
+                    out reqId,
+                    out arg0,
+                    out arg1,
+                    out arg2,
+                    out arg3,
+                    out name0,
+                    out name1
+                ) {
+                    didWork = true
+                    if opCode == SipServiceProtocol.CtrlOpAcceptClient {
+                        let st = AcceptClient(
+                            childBootEp,
+                            BasaltFsVolume.InodeRoot,
+                            SipServiceProtocol.FsSessionRightsAll,
+                            ref clientEp,
+                            ref clientRingVmo,
+                            ref clientRootInode,
+                            ref clientRights
+                        )
+                        let _ = SipServiceProtocol.PushResponseAndSignal(
+                            childBootEp,
+                            CtrlRingBase,
+                            st,
+                            reqId,
+                            0UL,
+                            0UL,
+                            0UL,
+                            0UL
+                        )
+                    } else if opCode == SipServiceProtocol.CtrlOpShutdown {
+                        let _ = SipServiceProtocol.PushResponseAndSignal(
+                            childBootEp,
+                            CtrlRingBase,
+                            SipServiceProtocol.RpcOk,
+                            reqId,
+                            0UL,
+                            0UL,
+                            0UL,
+                            0UL
+                        )
+                        running = false
+                        break
                     } else {
+                        let _ = SipServiceProtocol.PushResponseAndSignal(
+                            childBootEp,
+                            CtrlRingBase,
+                            SipServiceProtocol.RpcErrInvalid,
+                            reqId,
+                            0UL,
+                            0UL,
+                            0UL,
+                            0UL
+                        )
+                    }
+                }
+
+                if !running {
+                    break
+                }
+
+                var s int32 = 0
+                while s < _clientCap {
+                    if clientEp[s] != 0UL {
                         let ringAddr = ClientRingBase + (uint64(s) * 4096UL)
                         var reqCount uint32 = 0U
                         while reqCount < 64U && SipServiceProtocol.TryPopRequest(
@@ -199,10 +232,10 @@ public shared class FsProgram {
                                 volume,
                                 mounts,
                                 s,
-                                clientEp,
-                                clientRingVmo,
-                                clientRootInode,
-                                clientRights,
+                                ref clientEp,
+                                ref clientRingVmo,
+                                ref clientRootInode,
+                                ref clientRights,
                                 ringAddr,
                                 opCode,
                                 flags,
@@ -227,50 +260,128 @@ public shared class FsProgram {
                                 r3
                             )
                         }
-                    }
-                }
-                s = s + 1
-            }
-
-            if !didWork {
-                if SipAbi.FastChannelPoll(childBootEp) == -10L {
-                    break
-                }
-                var waitCount uint64 = 0UL
-                SipAbi.WriteU64(WaitArrayVaddr + (waitCount * 8UL), childBootEp)
-                waitCount = waitCount + 1UL
-                s = 0
-                while s < MaxClients {
-                    if clientEp[s] != 0UL {
-                        SipAbi.WriteU64(WaitArrayVaddr + (waitCount * 8UL), clientEp[s])
-                        waitCount = waitCount + 1UL
-                    }
-                    s = s + 1
-                }
-                SipAbi.MemoryFence()
-                var waitIdx uint64 = 0UL
-                let wSt = SipAbi.WaitSetWait(waitVmo, 0UL, waitCount, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
-                if wSt == -10L {
-                    if SipAbi.FastChannelPoll(childBootEp) == -10L {
-                        break
-                    }
-                    s = 0
-                    while s < MaxClients {
+                        if reqCount >= 64U {
+                            needFullScan = true
+                        }
                         if clientEp[s] != 0UL && IsClientClosed(clientEp[s]) {
                             volume.OnClientDisconnected(s)
                             mounts.OnClientDisconnected(s)
                             CloseClient(s, clientEp, clientRingVmo, clientRootInode, clientRights)
+                            didWork = true
                         }
-                        s = s + 1
                     }
-                } else if wSt != 0L {
-                    break
+                    s = s + 1
+                }
+            }
+
+            if !didWork {
+                var waitIdx uint64 = 0UL
+                var writeSeq = SipAbi.ReadU32(PortRingVaddr + 0x00UL)
+                var readSeq = SipAbi.ReadU32(PortRingVaddr + 0x04UL)
+                if SipAbi.ReadU32(PortRingVaddr + 0x0CUL) == 0U && writeSeq == readSeq {
+                    let wSt = SipAbi.WaitSetWait(0UL, _portEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx)
+                    if wSt == -10L {
+                        break
+                    } else if wSt != 0L {
+                        break
+                    }
+                }
+                if SipAbi.ReadU32(PortRingVaddr + 0x0CUL) != 0U {
+                    SipAbi.WriteU32(PortRingVaddr + 0x0CUL, 0U)
+                    let ovWriteSeq = SipAbi.ReadU32(PortRingVaddr + 0x00UL)
+                    SipAbi.WriteU32(PortRingVaddr + 0x04UL, ovWriteSeq)
+                    SipAbi.MemoryFence()
+                    needFullScan = true
+                    continue
+                }
+                writeSeq = SipAbi.ReadU32(PortRingVaddr + 0x00UL)
+                readSeq = SipAbi.ReadU32(PortRingVaddr + 0x04UL)
+                while readSeq != writeSeq {
+                    let slotOff = SipAbi.PortRingHeaderBytes + (uint64(readSeq & uint32(PortCapacity - 1UL)) * SipAbi.PortPacketStride)
+                    let key = SipAbi.ReadU64(PortRingVaddr + slotOff)
+                    let ev = SipAbi.ReadU32(PortRingVaddr + slotOff + 8UL)
+                    readSeq = readSeq + 1U
+                    SipAbi.WriteU32(PortRingVaddr + 0x04UL, readSeq)
+                    SipAbi.MemoryFence()
+                    if key == KeyCtrl {
+                        if (ev & (SipAbi.PortEventPeerClosed | SipAbi.PortEventRevoked)) != 0U &&
+                            SipAbi.FastChannelPoll(childBootEp) == -10L {
+                            running = false
+                            break
+                        }
+                        needFullScan = true
+                    } else if (key & KeyCategoryMask) == KeyClientBase {
+                        let slot = int32(key & 0xFFFFFFFFUL)
+                        if slot >= 0 && slot < _clientCap && clientEp[slot] != 0UL {
+                            let ringAddr = ClientRingBase + (uint64(slot) * 4096UL)
+                            var reqCount uint32 = 0U
+                            while reqCount < 64U && SipServiceProtocol.TryPopRequest(
+                                ringAddr,
+                                out opCode,
+                                out flags,
+                                out reqId,
+                                out arg0,
+                                out arg1,
+                                out arg2,
+                                out arg3,
+                                out name0,
+                                out name1
+                            ) {
+                                reqCount = reqCount + 1U
+                                var r0 uint64 = 0UL
+                                var r1 uint64 = 0UL
+                                var r2 uint64 = 0UL
+                                var r3 uint64 = 0UL
+                                let st = DispatchFsOp(
+                                    volume,
+                                    mounts,
+                                    slot,
+                                    ref clientEp,
+                                    ref clientRingVmo,
+                                    ref clientRootInode,
+                                    ref clientRights,
+                                    ringAddr,
+                                    opCode,
+                                    flags,
+                                    arg0,
+                                    arg1,
+                                    arg2,
+                                    name0,
+                                    name1,
+                                    out r0,
+                                    out r1,
+                                    out r2,
+                                    out r3
+                                )
+                                let _ = SipServiceProtocol.PushResponseAndSignal(
+                                    clientEp[slot],
+                                    ringAddr,
+                                    st,
+                                    reqId,
+                                    r0,
+                                    r1,
+                                    r2,
+                                    r3
+                                )
+                            }
+                            if reqCount >= 64U {
+                                needFullScan = true
+                            }
+                            if clientEp[slot] != 0UL &&
+                                ((ev & (SipAbi.PortEventPeerClosed | SipAbi.PortEventRevoked)) != 0U ||
+                                 IsClientClosed(clientEp[slot])) {
+                                volume.OnClientDisconnected(slot)
+                                mounts.OnClientDisconnected(slot)
+                                CloseClient(slot, clientEp, clientRingVmo, clientRootInode, clientRights)
+                            }
+                        }
+                    }
                 }
             }
         }
 
         var c int32 = 0
-        while c < MaxClients {
+        while c < _clientCap {
             if clientEp[c] != 0UL {
                 CloseClient(c, clientEp, clientRingVmo, clientRootInode, clientRights)
             }
@@ -284,7 +395,7 @@ public shared class FsProgram {
         SipHeap.Release(mounts)
         volume.Shutdown()
         SipHeap.Release(volume)
-        CleanupBootstrap(0UL, ctrlRingVmo, dirEp, dirRingVmo, waitVmo, 0UL)
+        CleanupBootstrap(0UL, ctrlRingVmo, dirEp, dirRingVmo, portRingVmo, 0UL)
     }
 
     /// Dispatches one BasaltFS v2 client RPC while strictly enforcing the caller session's subtree root inode, multi-volume routing, and capability rights mask.
@@ -312,10 +423,10 @@ public shared class FsProgram {
         volume BasaltFsVolume,
         mounts VolumeMountTable,
         slot int32,
-        clientEp[]uint64,
-        clientRingVmo[]uint64,
-        clientRootInode[]uint32,
-        clientRights[]uint32,
+        ref clientEp[]uint64,
+        ref clientRingVmo[]uint64,
+        ref clientRootInode[]uint32,
+        ref clientRights[]uint32,
         ringAddr uint64,
         opCode uint32,
         flags uint32,
@@ -367,7 +478,7 @@ public shared class FsProgram {
                 name1,
                 clientEp,
                 clientRootInode,
-                MaxClients
+                _clientCap
             )
         }
         if opCode == SipServiceProtocol.FsOpListMounts {
@@ -427,10 +538,10 @@ public shared class FsProgram {
                 newRing,
                 targetDir,
                 reqRights,
-                clientEp,
-                clientRingVmo,
-                clientRootInode,
-                clientRights
+                ref clientEp,
+                ref clientRingVmo,
+                ref clientRootInode,
+                ref clientRights
             )
         }
         if opCode == SipServiceProtocol.FsOpLookupPath {
@@ -750,10 +861,10 @@ public shared class FsProgram {
         ctrlEp uint64,
         scopedRoot uint32,
         sessionRights uint32,
-        clientEp[]uint64,
-        clientRingVmo[]uint64,
-        clientRootInode[]uint32,
-        clientRights[]uint32
+        ref clientEp[]uint64,
+        ref clientRingVmo[]uint64,
+        ref clientRootInode[]uint32,
+        ref clientRights[]uint32
     ) int32 {
         var ep uint64 = 0UL
         var ringVmo uint64 = 0UL
@@ -774,14 +885,14 @@ public shared class FsProgram {
             ringVmo,
             scopedRoot,
             sessionRights,
-            clientEp,
-            clientRingVmo,
-            clientRootInode,
-            clientRights
+            ref clientEp,
+            ref clientRingVmo,
+            ref clientRootInode,
+            ref clientRights
         )
     }
 
-    /// Maps an accepted client session ring VMO into an unused session slot and records its subtree root and rights.
+    /// Maps an accepted client session ring VMO into an unused or dynamically grown session slot and binds it to the Event Port.
     /// @param ep Client channel endpoint handle.
     /// @param ringVmo Client session ring VMO grant handle.
     /// @param scopedRoot Locked subtree root directory inode.
@@ -796,14 +907,14 @@ public shared class FsProgram {
         ringVmo uint64,
         scopedRoot uint32,
         sessionRights uint32,
-        clientEp[]uint64,
-        clientRingVmo[]uint64,
-        clientRootInode[]uint32,
-        clientRights[]uint32
+        ref clientEp[]uint64,
+        ref clientRingVmo[]uint64,
+        ref clientRootInode[]uint32,
+        ref clientRights[]uint32
     ) int32 {
         var slot int32 = -1
         var i int32 = 0
-        while i < MaxClients {
+        while i < _clientCap {
             if clientEp[i] == 0UL {
                 slot = i
                 break
@@ -811,9 +922,23 @@ public shared class FsProgram {
             i = i + 1
         }
         if slot < 0 {
-            let _ = SipAbi.CapRevoke(ep, 0UL)
-            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
-            return SipServiceProtocol.RpcErrNoSpace
+            if _clientCap >= MaxScaledClients {
+                let _ = SipAbi.CapRevoke(ep, 0UL)
+                let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+                return SipServiceProtocol.RpcErrNoSpace
+            }
+            let oldCap = _clientCap
+            let newCap = if (oldCap * 2) > MaxScaledClients {
+                MaxScaledClients
+            } else {
+                oldCap * 2
+            }
+            clientEp = GrowU64Array(clientEp, oldCap, newCap)
+            clientRingVmo = GrowU64Array(clientRingVmo, oldCap, newCap)
+            clientRootInode = GrowU32Array(clientRootInode, oldCap, newCap)
+            clientRights = GrowU32Array(clientRights, oldCap, newCap)
+            _clientCap = newCap
+            slot = oldCap
         }
 
         let targetAddr = ClientRingBase + (uint64(slot) * 4096UL)
@@ -823,12 +948,50 @@ public shared class FsProgram {
             let _ = SipAbi.CapRevoke(ringVmo, 1UL)
             return SipServiceProtocol.RpcErrIo
         }
+        if _portEp != 0UL && SipAbi.PortBind(_portEp, ep, 0UL, KeyClientBase | uint64(slot)) != 0L {
+            let _ = SipAbi.VmoUnmap(0UL, ringVmo, targetAddr, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(ep, 0UL)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return SipServiceProtocol.RpcErrNoSpace
+        }
 
         clientEp[slot] = ep
         clientRingVmo[slot] = ringVmo
         clientRootInode[slot] = scopedRoot
         clientRights[slot] = sessionRights
         return SipServiceProtocol.RpcOk
+    }
+
+    /// Reallocates a `uint64[]` table on SipHeap from <paramref name="oldLen"/> to <paramref name="newLen"/> and releases the old buffer.
+    /// @param oldArr Existing source array.
+    /// @param oldLen Element count to copy.
+    /// @param newLen New capacity.
+    /// @returns Newly allocated SipHeap array.
+    private func GrowU64Array(oldArr[]uint64, oldLen int32, newLen int32)[]uint64 {
+        let next = [newLen]uint64{}
+        var i int32 = 0
+        while i < oldLen {
+            next[i] = oldArr[i]
+            i = i + 1
+        }
+        SipHeap.Release(oldArr)
+        return next
+    }
+
+    /// Reallocates a `uint32[]` table on SipHeap from <paramref name="oldLen"/> to <paramref name="newLen"/> and releases the old buffer.
+    /// @param oldArr Existing source array.
+    /// @param oldLen Element count to copy.
+    /// @param newLen New capacity.
+    /// @returns Newly allocated SipHeap array.
+    private func GrowU32Array(oldArr[]uint32, oldLen int32, newLen int32)[]uint32 {
+        let next = [newLen]uint32{}
+        var i int32 = 0
+        while i < oldLen {
+            next[i] = oldArr[i]
+            i = i + 1
+        }
+        SipHeap.Release(oldArr)
+        return next
     }
 
     /// Unmaps and closes one disconnected client session slot.
@@ -851,6 +1014,9 @@ public shared class FsProgram {
             clientRingVmo[slot] = 0UL
         }
         if clientEp[slot] != 0UL {
+            if _portEp != 0UL {
+                let _ = SipAbi.PortUnbind(_portEp, clientEp[slot])
+            }
             let _ = SipAbi.CapRevoke(clientEp[slot], 0UL)
             clientEp[slot] = 0UL
         }
@@ -863,14 +1029,14 @@ public shared class FsProgram {
     /// @param ctrlRingVmo Derived control ring VMO handle.
     /// @param dirEp Supervisor directory channel endpoint handle.
     /// @param dirRingVmo Derived directory ring VMO handle.
-    /// @param waitVmo 4 KB WaitSetWait handle-array VMO handle.
+    /// @param portRingVmo 8 KB Event Port ring VMO handle.
     /// @param failCode Failure code written to CtrlRingBase + 0x20 when <paramref name="failEp"/> is non-zero.
     private func CleanupBootstrap(
         failEp uint64,
         ctrlRingVmo uint64,
         dirEp uint64,
         dirRingVmo uint64,
-        waitVmo uint64,
+        portRingVmo uint64,
         failCode uint64
     ) void {
         if failEp != 0UL {
@@ -878,9 +1044,18 @@ public shared class FsProgram {
             SipAbi.MemoryFence()
             let _ = SipAbi.RingSignal(failEp)
         }
-        if waitVmo != 0UL {
-            let _ = SipAbi.VmoUnmap(0UL, waitVmo, WaitArrayVaddr, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(waitVmo, 1UL)
+        if _portEp != 0UL {
+            let _ = SipAbi.PortUnbind(_portEp, 0UL)
+            let _ = SipAbi.CapRevoke(_portEp, 0UL)
+            _portEp = 0UL
+        }
+        if _portWakeEp != 0UL {
+            let _ = SipAbi.CapRevoke(_portWakeEp, 0UL)
+            _portWakeEp = 0UL
+        }
+        if portRingVmo != 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, portRingVmo, PortRingVaddr, 0UL, PortRingBytes)
+            let _ = SipAbi.CapRevoke(portRingVmo, 1UL)
         }
         if dirRingVmo != 0UL {
             let _ = SipAbi.VmoUnmap(0UL, dirRingVmo, DirRingBase, 0UL, 4096UL)
@@ -952,7 +1127,7 @@ public shared class FsProgram {
         clientRights[]uint32
     ) void {
         var c int32 = 0
-        while c < MaxClients {
+        while c < _clientCap {
             if c != callerSlot && clientEp[c] != 0UL && IsClientClosed(clientEp[c]) {
                 volume.OnClientDisconnected(c)
                 mounts.OnClientDisconnected(c)

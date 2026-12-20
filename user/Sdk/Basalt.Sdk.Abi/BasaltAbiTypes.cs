@@ -184,14 +184,76 @@ namespace Basalt.Sdk.Abi
         ResourceQuota = 32
     }
 
-    /// <summary>Wait condition mode passed to Call 9 WaitSetWait.</summary>
+    /// <summary>Wait condition or Event Port control mode passed to Call 9 WaitSetWait.</summary>
     public enum WaitMode : ulong
     {
         /// <summary>Wake as soon as any single handle in the wait set signals.</summary>
         Any = 0,
 
         /// <summary>Wake only when every handle in the wait set is simultaneously signaled.</summary>
-        All = 1
+        All = 1,
+
+        /// <summary>Bind or update a watched handle on a Channel-backed Event Port ring.</summary>
+        PortBind = 2,
+
+        /// <summary>Unbind a watched handle (or all handles when watched handle is 0) from an Event Port.</summary>
+        PortUnbind = 3
+    }
+
+    /// <summary>Event notification bits delivered in Call 9 Event Port ring packets.</summary>
+    [Flags]
+    public enum PortEvents : uint
+    {
+        /// <summary>No event bits set.</summary>
+        None = 0,
+
+        /// <summary>Channel received a RingSignal, transferred handle, or fault record.</summary>
+        Readable = 1U << 0,
+
+        /// <summary>Watched channel peer closed or watched IRQ event was disabled.</summary>
+        PeerClosed = 1U << 1,
+
+        /// <summary>Watched kernel-mediated IrqEvent fired.</summary>
+        Irq = 1U << 2,
+
+        /// <summary>Watched Thread exited, froze, or was reaped under a newer generation.</summary>
+        ThreadExited = 1U << 3,
+
+        /// <summary>Watched handle was transferred linearly away from the binding owner task.</summary>
+        HandleMoved = 1U << 4,
+
+        /// <summary>Watched handle was closed or revoked in its owner task.</summary>
+        Revoked = 1U << 5
+    }
+
+    /// <summary>Fixed 16-byte event notification record written into an Event Port ring VMO.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public readonly struct EventPortPacket
+    {
+        /// <summary>Byte offset inside an Event Port ring VMO where packet slot 0 begins.</summary>
+        public const ulong RingHeaderBytes = 0x40UL;
+
+        /// <summary>Byte stride of one <see cref="EventPortPacket"/> slot inside an Event Port ring VMO.</summary>
+        public const ulong PacketStride = 16UL;
+
+        /// <summary>Caller-supplied 64-bit correlation key registered during <see cref="WaitMode.PortBind"/>.</summary>
+        public readonly ulong UserKey;
+
+        /// <summary>Bitmask of triggered <see cref="PortEvents"/> flags.</summary>
+        public readonly uint Events;
+
+        /// <summary>Reserved zero padding preserving 16-byte alignment.</summary>
+        public readonly uint Reserved;
+
+        /// <summary>Initializes an Event Port notification packet value.</summary>
+        /// <param name="userKey">Caller correlation key.</param>
+        /// <param name="events">Triggered event flags.</param>
+        public EventPortPacket(ulong userKey, PortEvents events)
+        {
+            UserKey = userKey;
+            Events = (uint)events;
+            Reserved = 0U;
+        }
     }
 
     /// <summary>Declared Ring-3 package capability bits enforced by Supervisor on filtered SUP.DIR sessions.</summary>

@@ -143,14 +143,49 @@ namespace Basalt.Kernel.Capabilities
         internal const uint IommuDma = 0x100u;
     }
 
-    /// <summary>Controls whether WaitSetWait wakes when any handle signals or only when every handle is simultaneously signaled.</summary>
+    /// <summary>Controls whether WaitSetWait waits on handle sets or manages an O(1) Event Port binding.</summary>
     internal enum WaitMode : uint
     {
         /// <summary>Wakes as soon as any single handle in the wait set becomes satisfied.</summary>
         WaitAny = 0,
 
         /// <summary>Wakes only when all handles in the wait set are simultaneously satisfied.</summary>
-        WaitAll = 1
+        WaitAll = 1,
+
+        /// <summary>Binds or updates a watched handle on a Channel-backed Event Port ring.</summary>
+        PortBind = 2,
+
+        /// <summary>Unbinds a watched handle (or all handles when watched handle is 0) from an Event Port.</summary>
+        PortUnbind = 3
+    }
+
+    /// <summary>Defines event notification bits delivered in Event Port ring packets on Call 9.</summary>
+    [Flags]
+    internal enum PortEvents : uint
+    {
+        /// <summary>No event bits set.</summary>
+        None = 0,
+
+        /// <summary>Channel received a RingSignal, transferred handle, or fault record.</summary>
+        Readable = 1u << 0,
+
+        /// <summary>Watched channel peer closed or watched IRQ event was disabled.</summary>
+        PeerClosed = 1u << 1,
+
+        /// <summary>Watched kernel-mediated IrqEvent fired.</summary>
+        Irq = 1u << 2,
+
+        /// <summary>Watched Thread exited, froze, or was reaped under a newer generation.</summary>
+        ThreadExited = 1u << 3,
+
+        /// <summary>Watched handle was transferred linearly away from the binding owner task.</summary>
+        HandleMoved = 1u << 4,
+
+        /// <summary>Watched handle was closed or revoked in its owner task.</summary>
+        Revoked = 1u << 5,
+
+        /// <summary>Bitmask of caller-subscribable event bits accepted by <see cref="WaitMode.PortBind"/>.</summary>
+        ValidSubscribeMask = Readable | PeerClosed | Irq | ThreadExited
     }
 
     /// <summary>Specifies page protection flags requested for a virtual memory mapping.</summary>

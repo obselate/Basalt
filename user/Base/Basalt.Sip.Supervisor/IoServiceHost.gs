@@ -292,17 +292,21 @@ public shared class IoServiceHost {
     /// @param serverEp Server-side client channel endpoint handle.
     /// @param serverRingGrant Derived RW client session ring VMO grant.
     /// @param reqId Monotonic control-RPC correlation identifier.
+    /// @param callerCapMask Supervisor-stamped caller capability mask passed in `arg0`.
     /// @returns RpcOk when XHCI.EXE accepted the client session.
-    public func AcceptUsbClient(serverEp uint64, serverRingGrant uint64, reqId uint64) int32 {
+    public func AcceptUsbClient(serverEp uint64, serverRingGrant uint64, reqId uint64, callerCapMask uint64) int32 {
         if UsbHealthy == 0U || _usbCtrlEp == 0UL {
             let _ = SipAbi.CapRevoke(serverEp, 0UL)
             let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
             return SipServiceProtocol.RpcErrPeerClosed
         }
-        if !SipServiceProtocol.SendHandleBlocking(_usbCtrlEp, serverEp) || !SipServiceProtocol.SendHandleBlocking(
-            _usbCtrlEp,
-            serverRingGrant
-        ) {
+        if !SipServiceProtocol.SendHandleBlocking(_usbCtrlEp, serverEp) {
+            let _ = SipAbi.CapRevoke(serverEp, 0UL)
+            let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_usbCtrlEp, serverRingGrant) {
+            let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
             return SipServiceProtocol.RpcErrPeerClosed
         }
         var r0 uint64 = 0UL
@@ -315,7 +319,7 @@ public shared class IoServiceHost {
             SipServiceProtocol.CtrlOpAcceptClient,
             0U,
             reqId,
-            0UL,
+            callerCapMask,
             0UL,
             0UL,
             0UL,
@@ -337,17 +341,21 @@ public shared class IoServiceHost {
     /// @param serverRingGrant Derived RW client session ring VMO grant.
     /// @param reqId Monotonic control-RPC correlation identifier.
     /// @param isAdmin True to authorize read-only admin disk layout inspection on the accepted session.
+    /// @param callerCapMask Supervisor-stamped caller capability mask passed in `arg0`.
     /// @returns RpcOk when XHCI.EXE accepted the USB mass-storage client session.
-    public func AcceptUsbBlockClient(serverEp uint64, serverRingGrant uint64, reqId uint64, isAdmin bool) int32 {
+    public func AcceptUsbBlockClient(serverEp uint64, serverRingGrant uint64, reqId uint64, isAdmin bool, callerCapMask uint64) int32 {
         if UsbHealthy == 0U || UsbMassStorageReady == 0U || _usbCtrlEp == 0UL {
             let _ = SipAbi.CapRevoke(serverEp, 0UL)
             let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
             return SipServiceProtocol.RpcErrPeerClosed
         }
-        if !SipServiceProtocol.SendHandleBlocking(_usbCtrlEp, serverEp) || !SipServiceProtocol.SendHandleBlocking(
-            _usbCtrlEp,
-            serverRingGrant
-        ) {
+        if !SipServiceProtocol.SendHandleBlocking(_usbCtrlEp, serverEp) {
+            let _ = SipAbi.CapRevoke(serverEp, 0UL)
+            let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_usbCtrlEp, serverRingGrant) {
+            let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
             return SipServiceProtocol.RpcErrPeerClosed
         }
         var r0 uint64 = 0UL
@@ -365,7 +373,7 @@ public shared class IoServiceHost {
             SipServiceProtocol.CtrlOpAcceptBlockClient,
             ctrlFlags,
             reqId,
-            0UL,
+            callerCapMask,
             0UL,
             0UL,
             0UL,
@@ -386,17 +394,21 @@ public shared class IoServiceHost {
     /// @param serverEp Server-side client channel endpoint handle.
     /// @param serverRingGrant Derived RW client session ring VMO grant.
     /// @param reqId Monotonic control-RPC correlation identifier.
+    /// @param callerCapMask Supervisor-stamped caller capability mask passed in `arg0`.
     /// @returns RpcOk when NET.EXE accepted the client session.
-    public func AcceptNetClient(serverEp uint64, serverRingGrant uint64, reqId uint64) int32 {
+    public func AcceptNetClient(serverEp uint64, serverRingGrant uint64, reqId uint64, callerCapMask uint64) int32 {
         if NetHealthy == 0U || _netCtrlEp == 0UL {
             let _ = SipAbi.CapRevoke(serverEp, 0UL)
             let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
             return SipServiceProtocol.RpcErrPeerClosed
         }
-        if !SipServiceProtocol.SendHandleBlocking(_netCtrlEp, serverEp) || !SipServiceProtocol.SendHandleBlocking(
-            _netCtrlEp,
-            serverRingGrant
-        ) {
+        if !SipServiceProtocol.SendHandleBlocking(_netCtrlEp, serverEp) {
+            let _ = SipAbi.CapRevoke(serverEp, 0UL)
+            let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_netCtrlEp, serverRingGrant) {
+            let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
             return SipServiceProtocol.RpcErrPeerClosed
         }
         var r0 uint64 = 0UL
@@ -409,7 +421,7 @@ public shared class IoServiceHost {
             SipServiceProtocol.CtrlOpAcceptClient,
             0U,
             reqId,
-            0UL,
+            callerCapMask,
             0UL,
             0UL,
             0UL,

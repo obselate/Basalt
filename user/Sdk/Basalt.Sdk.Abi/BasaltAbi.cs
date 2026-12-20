@@ -425,6 +425,46 @@ namespace Basalt.Sdk.Abi
                 out _);
         }
 
+        /// <summary>Binds or updates <paramref name="watchedHandle"/> on a Channel-backed Event Port via Call 9.</summary>
+        /// <param name="portEndpoint">Channel endpoint handle acting as the destination Event Port.</param>
+        /// <param name="watchedHandle">Channel, IrqEvent, or Thread handle to observe.</param>
+        /// <param name="eventMask">Requested event bitmask, or <see cref="PortEvents.None"/> for default kind events.</param>
+        /// <param name="userKey">Caller-supplied 64-bit correlation key echoed in emitted packets.</param>
+        /// <returns>Signed <see cref="BasaltStatus"/> value.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static BasaltStatus PortBind(ulong portEndpoint, ulong watchedHandle, PortEvents eventMask, ulong userKey)
+        {
+            return (BasaltStatus)Syscall6(
+                (ulong)SyscallId.WaitSetWait,
+                portEndpoint,
+                watchedHandle,
+                (ulong)eventMask,
+                (ulong)WaitMode.PortBind,
+                userKey,
+                0UL,
+                out _,
+                out _);
+        }
+
+        /// <summary>Unbinds <paramref name="watchedHandle"/> (or all watched handles when 0) from an Event Port via Call 9.</summary>
+        /// <param name="portEndpoint">Channel endpoint handle acting as the destination Event Port.</param>
+        /// <param name="watchedHandle">Previously bound handle to unbind, or 0 to unbind all handles on the port.</param>
+        /// <returns>Signed <see cref="BasaltStatus"/> value.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static BasaltStatus PortUnbind(ulong portEndpoint, ulong watchedHandle)
+        {
+            return (BasaltStatus)Syscall6(
+                (ulong)SyscallId.WaitSetWait,
+                portEndpoint,
+                watchedHandle,
+                0UL,
+                (ulong)WaitMode.PortUnbind,
+                0UL,
+                0UL,
+                out _,
+                out _);
+        }
+
         /// <summary>Creates an isolated Ring-3 SIP or Pico-process task optionally bound to a supervisor fault channel (Call 10).</summary>
         /// <param name="taskFlags">TaskFlags bitmask.</param>
         /// <param name="faultEndpointHandle">Optional supervisor fault channel endpoint handle, or 0.</param>

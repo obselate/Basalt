@@ -67,35 +67,43 @@ namespace Basalt.Sdk.Driver
     /// <summary>Standard <see cref="IServiceRequestHandler"/> adapter exposing an <see cref="IBlockDeviceBackend"/> over Basalt's zero-copy `BlkOp*` protocol.</summary>
     public sealed unsafe class BlockDriverHost : IServiceRequestHandler, IDisposable
     {
-        /// <summary>Maximum registered VMO buffer slots per client session.</summary>
-        private const int MaxBuffersPerClient = 4;
+        /// <summary>Initial client slot capacity allocated dynamically as clients connect.</summary>
+        private const int InitialClientSlots = 8;
 
-        /// <summary>Maximum client sessions supported by this block host.</summary>
-        private const int MaxClientSlots = 8;
+        /// <summary>Configured maximum registered VMO buffer slots per client session.</summary>
+        private readonly int _maxBuffersPerClient;
 
-        /// <summary>Total flattened buffer tracking table size.</summary>
-        private const int TotalBufferSlots = MaxClientSlots * MaxBuffersPerClient;
+        /// <summary>Current dynamically scaled client slot capacity.</summary>
+        private int _clientCapacity;
 
         /// <summary>Underlying block device implementation.</summary>
         private readonly IBlockDeviceBackend _backend;
 
         /// <summary>Registered client VMO capability handles.</summary>
-        private readonly ulong[] _bufVmo = new ulong[TotalBufferSlots];
+        private ulong[] _bufVmo;
 
         /// <summary>Mapped Ring-3 virtual base addresses for registered client buffers.</summary>
-        private readonly ulong[] _bufAddr = new ulong[TotalBufferSlots];
+        private ulong[] _bufAddr;
 
         /// <summary>Page counts for registered client buffers.</summary>
-        private readonly ulong[] _bufPages = new ulong[TotalBufferSlots];
+        private ulong[] _bufPages;
 
         /// <summary>DMA rights bitmasks for registered client buffers.</summary>
-        private readonly DmaRights[] _bufRights = new DmaRights[TotalBufferSlots];
+        private DmaRights[] _bufRights;
 
-        /// <summary>Initializes a new block driver host around <paramref name="backend"/>.</summary>
+        /// <summary>Initializes a new block driver host around <paramref name="backend"/> with dynamically scaled client tables.</summary>
         /// <param name="backend">Block storage backend implementation.</param>
-        public BlockDriverHost(IBlockDeviceBackend backend)
+        /// <param name="maxBuffersPerClient">Maximum concurrent registered DMA buffers per client (default 16).</param>
+        public BlockDriverHost(IBlockDeviceBackend backend, int maxBuffersPerClient = 16)
         {
             _backend = backend;
+            _maxBuffersPerClient = maxBuffersPerClient < 1 ? 1 : maxBuffersPerClient;
+            _clientCapacity = InitialClientSlots;
+            int total = _clientCapacity * _maxBuffersPerClient;
+            _bufVmo = new ulong[total];
+            _bufAddr = new ulong[total];
+            _bufPages = new ulong[total];
+            _bufRights = new DmaRights[total];
         }
 
         /// <summary>Dispatches one incoming `BlkOp*` client RPC request.</summary>
@@ -103,10 +111,11 @@ namespace Basalt.Sdk.Driver
         /// <returns>Structured 4-word RPC reply.</returns>
         public RpcReply HandleRequest(ServiceRequest request)
         {
-            if (_backend == null || request.ClientSlot < 0 || request.ClientSlot >= MaxClientSlots)
+            if (_backend == null || request.ClientSlot < 0)
             {
                 return new RpcReply(SipServiceProtocol.RpcErrInvalid, 0UL, 0UL, 0UL, 0UL);
             }
+            EnsureClientSlot(request.ClientSlot);
 
             BlockDeviceGeometry geom = _backend.QueryGeometry();
             uint blockSize = geom.BlockSizeBytes == 0U ? 512U : geom.BlockSizeBytes;
@@ -145,12 +154,12 @@ namespace Basalt.Sdk.Driver
         /// <param name="clientSlot">Zero-based disconnected client slot.</param>
         public void OnClientDisconnected(int clientSlot)
         {
-            if (clientSlot < 0 || clientSlot >= MaxClientSlots)
+            if (clientSlot < 0 || clientSlot >= _clientCapacity)
             {
                 return;
             }
-            int baseIdx = clientSlot * MaxBuffersPerClient;
-            for (int b = 0; b < MaxBuffersPerClient; b++)
+            int baseIdx = clientSlot * _maxBuffersPerClient;
+            for (int b = 0; b < _maxBuffersPerClient; b++)
             {
                 ReleaseBufferSlot(baseIdx + b);
             }
@@ -159,10 +168,43 @@ namespace Basalt.Sdk.Driver
         /// <summary>Releases every registered client buffer across all slots.</summary>
         public void Dispose()
         {
-            for (int i = 0; i < TotalBufferSlots; i++)
+            for (int i = 0; i < _bufVmo.Length; i++)
             {
                 ReleaseBufferSlot(i);
             }
+        }
+
+        /// <summary>Grows the flat per-client buffer tables on demand so <paramref name="clientSlot"/> is valid.</summary>
+        /// <param name="clientSlot">Non-negative zero-based client slot index.</param>
+        private void EnsureClientSlot(int clientSlot)
+        {
+            if (clientSlot < _clientCapacity)
+            {
+                return;
+            }
+            int nextCap = _clientCapacity;
+            while (nextCap <= clientSlot)
+            {
+                nextCap *= 2;
+            }
+            int oldTotal = _bufVmo.Length;
+            int nextTotal = nextCap * _maxBuffersPerClient;
+            ulong[] nextVmo = new ulong[nextTotal];
+            ulong[] nextAddr = new ulong[nextTotal];
+            ulong[] nextPages = new ulong[nextTotal];
+            DmaRights[] nextRights = new DmaRights[nextTotal];
+            for (int i = 0; i < oldTotal; i++)
+            {
+                nextVmo[i] = _bufVmo[i];
+                nextAddr[i] = _bufAddr[i];
+                nextPages[i] = _bufPages[i];
+                nextRights[i] = _bufRights[i];
+            }
+            _bufVmo = nextVmo;
+            _bufAddr = nextAddr;
+            _bufPages = nextPages;
+            _bufRights = nextRights;
+            _clientCapacity = nextCap;
         }
 
         /// <summary>Handles `BlkOpRegisterBuffer` by receiving and mapping the client's VMO grant.</summary>
@@ -188,9 +230,9 @@ namespace Basalt.Sdk.Driver
                 return new RpcReply(SipServiceProtocol.RpcErrInvalid, 0UL, 0UL, 0UL, 0UL);
             }
 
-            int baseIdx = request.ClientSlot * MaxBuffersPerClient;
+            int baseIdx = request.ClientSlot * _maxBuffersPerClient;
             int freeIdx = -1;
-            for (int b = 0; b < MaxBuffersPerClient; b++)
+            for (int b = 0; b < _maxBuffersPerClient; b++)
             {
                 if (_bufVmo[baseIdx + b] == 0UL)
                 {
@@ -230,11 +272,11 @@ namespace Basalt.Sdk.Driver
         /// <returns>RPC reply status.</returns>
         private RpcReply HandleUnregisterBuffer(in ServiceRequest request)
         {
-            if (request.Arg0 >= (ulong)MaxBuffersPerClient)
+            if (request.Arg0 >= (ulong)_maxBuffersPerClient)
             {
                 return new RpcReply(SipServiceProtocol.RpcErrInvalid, 0UL, 0UL, 0UL, 0UL);
             }
-            int flat = (request.ClientSlot * MaxBuffersPerClient) + (int)request.Arg0;
+            int flat = (request.ClientSlot * _maxBuffersPerClient) + (int)request.Arg0;
             if (_bufVmo[flat] == 0UL)
             {
                 return new RpcReply(SipServiceProtocol.RpcErrNotFound, 0UL, 0UL, 0UL, 0UL);
@@ -252,7 +294,7 @@ namespace Basalt.Sdk.Driver
         private RpcReply HandleBlockIo(in ServiceRequest request, BlockDeviceGeometry geom, uint blockSize, uint maxPages)
         {
             ulong maxBlocks = ((ulong)maxPages * 4096UL) / blockSize;
-            if (request.Arg0 >= (ulong)MaxBuffersPerClient ||
+            if (request.Arg0 >= (ulong)_maxBuffersPerClient ||
                 request.Arg3 == 0UL ||
                 request.Arg3 > maxBlocks ||
                 request.Arg2 > geom.BlockCount ||
@@ -260,7 +302,7 @@ namespace Basalt.Sdk.Driver
             {
                 return new RpcReply(SipServiceProtocol.RpcErrInvalid, 0UL, 0UL, 0UL, 0UL);
             }
-            int flat = (request.ClientSlot * MaxBuffersPerClient) + (int)request.Arg0;
+            int flat = (request.ClientSlot * _maxBuffersPerClient) + (int)request.Arg0;
             if (_bufVmo[flat] == 0UL)
             {
                 return new RpcReply(SipServiceProtocol.RpcErrNotFound, 0UL, 0UL, 0UL, 0UL);

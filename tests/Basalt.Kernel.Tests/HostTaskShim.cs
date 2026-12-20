@@ -2051,6 +2051,11 @@ namespace Basalt.Kernel.Tasks
             {
                 return IommuDomainStore.OnIrqEventClosedLocked(prevObjId, prevTargetGen, 0UL);
             }
+            if (prevKind == ObjectKind.Thread && prevObjId != 0)
+            {
+                EventPortStore.OnThreadHandleClosedForTaskLocked(task->TaskId, prevObjId, prevTargetGen);
+                return true;
+            }
             return true;
         }
 

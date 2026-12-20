@@ -15,6 +15,36 @@ namespace Basalt.Sip.Common
         /// <summary>WaitMode value waking only when every handle is simultaneously signaled.</summary>
         public const ulong WaitAll = (ulong)WaitMode.All;
 
+        /// <summary>WaitMode value binding or updating a watched handle on a Channel-backed Event Port.</summary>
+        public const ulong WaitPortBind = (ulong)WaitMode.PortBind;
+
+        /// <summary>WaitMode value unbinding a watched handle (or all handles when 0) from an Event Port.</summary>
+        public const ulong WaitPortUnbind = (ulong)WaitMode.PortUnbind;
+
+        /// <summary>Event Port flag indicating a channel received a signal, handle transfer, or fault record.</summary>
+        public const uint PortEventReadable = (uint)PortEvents.Readable;
+
+        /// <summary>Event Port flag indicating a watched channel peer closed or IRQ event disabled.</summary>
+        public const uint PortEventPeerClosed = (uint)PortEvents.PeerClosed;
+
+        /// <summary>Event Port flag indicating a watched IrqEvent fired.</summary>
+        public const uint PortEventIrq = (uint)PortEvents.Irq;
+
+        /// <summary>Event Port flag indicating a watched Thread exited or froze.</summary>
+        public const uint PortEventThreadExited = (uint)PortEvents.ThreadExited;
+
+        /// <summary>Event Port flag indicating a watched handle was linearly moved away.</summary>
+        public const uint PortEventHandleMoved = (uint)PortEvents.HandleMoved;
+
+        /// <summary>Event Port flag indicating a watched handle was closed or revoked.</summary>
+        public const uint PortEventRevoked = (uint)PortEvents.Revoked;
+
+        /// <summary>Byte offset inside an Event Port ring VMO where packet slot 0 begins.</summary>
+        public const ulong PortRingHeaderBytes = EventPortPacket.RingHeaderBytes;
+
+        /// <summary>Byte stride of one Event Port packet slot.</summary>
+        public const ulong PortPacketStride = EventPortPacket.PacketStride;
+
         /// <summary>MapProt bitmask for read-only non-executable user mappings.</summary>
         public const ulong ProtRead = (ulong)MapProt.Read;
 
@@ -485,6 +515,24 @@ namespace Basalt.Sip.Common
             ulong timeoutTscDelta,
             out ulong signaledIndex)
             => (long)BasaltAbi.WaitSetWait(waitVmoHandle, offsetOrInlineHandle, count, (WaitMode)mode, timeoutTscDelta, out signaledIndex);
+
+        /// <summary>Binds or updates <paramref name="watchedHandle"/> on a Channel-backed Event Port via Call 9.</summary>
+        /// <param name="portEndpoint">Channel endpoint acting as the destination Event Port.</param>
+        /// <param name="watchedHandle">Channel, IrqEvent, or Thread handle to observe.</param>
+        /// <param name="eventMask">Requested event bitmask, or 0 for default kind events.</param>
+        /// <param name="userKey">Caller-supplied 64-bit correlation key echoed in packets.</param>
+        /// <returns>Signed KernelStatus code.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long PortBind(ulong portEndpoint, ulong watchedHandle, ulong eventMask, ulong userKey)
+            => (long)BasaltAbi.PortBind(portEndpoint, watchedHandle, (PortEvents)(uint)eventMask, userKey);
+
+        /// <summary>Unbinds <paramref name="watchedHandle"/> (or all handles when 0) from an Event Port via Call 9.</summary>
+        /// <param name="portEndpoint">Channel endpoint acting as the destination Event Port.</param>
+        /// <param name="watchedHandle">Previously bound handle to unbind, or 0 to unbind all handles.</param>
+        /// <returns>Signed KernelStatus code.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long PortUnbind(ulong portEndpoint, ulong watchedHandle)
+            => (long)BasaltAbi.PortUnbind(portEndpoint, watchedHandle);
 
         /// <summary>Maps a VMO into a PCIe device hardware IOMMU Second-Level Page Table at <paramref name="iova"/> (Call 12).</summary>
         /// <param name="deviceCapHandle">Exclusive DeviceCap capability handle with Map rights.</param>

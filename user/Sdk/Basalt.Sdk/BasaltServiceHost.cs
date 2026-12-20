@@ -43,7 +43,13 @@ namespace Basalt.Sdk
         /// <summary>Second inline name word or ring path length.</summary>
         public readonly ulong Name1;
 
-        /// <summary>Initializes a decoded client service request.</summary>
+        /// <summary>Caller package capability mask stamped by Supervisor during `CtrlOpAcceptClient`.</summary>
+        public readonly PackageCapability CallerCapabilities;
+
+        /// <summary>True when `CtrlOpAcceptClient` stamped bit 31 (<see cref="SipServiceProtocol.CallerCapPrivileged"/>).</summary>
+        public readonly bool IsPrivilegedCaller;
+
+        /// <summary>Initializes a decoded client service request without caller capability metadata.</summary>
         /// <param name="clientSlot">Client session slot index.</param>
         /// <param name="clientEndpoint">Client endpoint handle.</param>
         /// <param name="clientRingAddress">Mapped client ring virtual base.</param>
@@ -69,6 +75,54 @@ namespace Basalt.Sdk
             ulong arg3,
             ulong name0,
             ulong name1)
+            : this(
+                clientSlot,
+                clientEndpoint,
+                clientRingAddress,
+                opCode,
+                flags,
+                requestId,
+                arg0,
+                arg1,
+                arg2,
+                arg3,
+                name0,
+                name1,
+                PackageCapability.None,
+                isPrivilegedCaller: false)
+        {
+        }
+
+        /// <summary>Initializes a decoded client service request carrying Supervisor-stamped caller capability metadata.</summary>
+        /// <param name="clientSlot">Client session slot index.</param>
+        /// <param name="clientEndpoint">Client endpoint handle.</param>
+        /// <param name="clientRingAddress">Mapped client ring virtual base.</param>
+        /// <param name="opCode">RPC opcode.</param>
+        /// <param name="flags">Request flags.</param>
+        /// <param name="requestId">Client correlation ID.</param>
+        /// <param name="arg0">Argument 0.</param>
+        /// <param name="arg1">Argument 1.</param>
+        /// <param name="arg2">Argument 2.</param>
+        /// <param name="arg3">Argument 3.</param>
+        /// <param name="name0">Name word 0 or ring path offset.</param>
+        /// <param name="name1">Name word 1 or ring path length.</param>
+        /// <param name="callerCapabilities">Granted caller package capability bits.</param>
+        /// <param name="isPrivilegedCaller">True when invoked by a privileged Base OS or Supervisor caller.</param>
+        public ServiceRequest(
+            int clientSlot,
+            ulong clientEndpoint,
+            ulong clientRingAddress,
+            uint opCode,
+            uint flags,
+            ulong requestId,
+            ulong arg0,
+            ulong arg1,
+            ulong arg2,
+            ulong arg3,
+            ulong name0,
+            ulong name1,
+            PackageCapability callerCapabilities,
+            bool isPrivilegedCaller)
         {
             ClientSlot = clientSlot;
             ClientEndpoint = clientEndpoint;
@@ -82,6 +136,8 @@ namespace Basalt.Sdk
             Arg3 = arg3;
             Name0 = name0;
             Name1 = name1;
+            CallerCapabilities = callerCapabilities;
+            IsPrivilegedCaller = isPrivilegedCaller;
         }
 
         /// <summary>Reads a UTF-8 ring path staged inside the client ring when `FsFlagRingPath` is set.</summary>
@@ -124,11 +180,43 @@ namespace Basalt.Sdk
         void OnClientDisconnected(int clientSlot);
     }
 
-    /// <summary>Complete Ring-3 service host runtime handling Supervisor bootstrap, dynamic client sessions, tickless wait loop, and deterministic cleanup.</summary>
+    /// <summary>Optional lifecycle extension interface invoked by <see cref="BasaltServiceHost"/> on shutdown and extra handle closure.</summary>
+    public interface IServiceLifecycleHandler
+    {
+        /// <summary>Invoked right before replying to `CtrlOpShutdown`, allowing hardware reset and telemetry return.</summary>
+        /// <param name="host">Active <see cref="BasaltServiceHost"/> instance.</param>
+        /// <returns>64-bit telemetry word returned in `CtrlOpShutdown` reply `Res0`.</returns>
+        ulong OnShutdown(BasaltServiceHost host);
+
+        /// <summary>Invoked when a registered extra wait handle reports `PeerClosed`, `Revoked`, or `HandleMoved`.</summary>
+        /// <param name="host">Active <see cref="BasaltServiceHost"/> instance.</param>
+        /// <param name="handle">Closed capability handle already removed from the host.</param>
+        void OnExtraHandleClosed(BasaltServiceHost host, ulong handle);
+    }
+
+    /// <summary>Complete Ring-3 service host runtime powered by a Ring-0 O(1) <see cref="EventPort"/> with dynamically growable client and wait-handle tables.</summary>
     public sealed class BasaltServiceHost : IDisposable
     {
-        /// <summary>Maximum extra wait handles (such as IRQ or network bridge endpoints) supported alongside control and client slots.</summary>
-        private const int MaxExtraWaitHandles = 8;
+        /// <summary>Initial client table capacity when bootstrapping with unlimited scaling.</summary>
+        private const int InitialClientCapacity = 16;
+
+        /// <summary>Initial extra wait-handle array capacity.</summary>
+        private const int InitialExtraCapacity = 16;
+
+        /// <summary>Maximum RPC requests drained per client session per turn to avoid starvation.</summary>
+        private const int MaxRequestsPerTurn = 16;
+
+        /// <summary>High-order correlation key identifying the Supervisor control endpoint.</summary>
+        private const ulong KeyCtrl = 0x0001_0000_0000_0000UL;
+
+        /// <summary>High-order correlation key prefix identifying client endpoint slots.</summary>
+        private const ulong KeyClientBase = 0x0002_0000_0000_0000UL;
+
+        /// <summary>High-order correlation key prefix identifying extra wait handles.</summary>
+        private const ulong KeyExtraBase = 0x0003_0000_0000_0000UL;
+
+        /// <summary>Bitmask extracting the correlation key category prefix.</summary>
+        private const ulong KeyCategoryMask = 0xFFFF_0000_0000_0000UL;
 
         /// <summary>Bootstrap Supervisor control channel endpoint handle.</summary>
         private readonly ulong _ctrlEp;
@@ -157,26 +245,35 @@ namespace Basalt.Sdk
         /// <summary>Optional scoped `/apps/&lt;id&gt;` filesystem client.</summary>
         private BasaltFs _appFs;
 
-        /// <summary>Tickless wait loop backing this service host.</summary>
-        private WaitLoop _waitLoop;
+        /// <summary>Ring-0 O(1) Event Port multiplexing control, client, and extra handles.</summary>
+        private EventPort _eventPort;
 
-        /// <summary>Maximum concurrent client sessions configured for this host.</summary>
-        private readonly int _maxClients;
+        /// <summary>Optional caller-specified maximum client cap (0 = unlimited growable).</summary>
+        private readonly int _clientLimit;
 
         /// <summary>Active client channel endpoints.</summary>
-        private readonly ulong[] _clientEps;
+        private ulong[] _clientEps;
 
         /// <summary>Active client 4 KB ring VMO handles.</summary>
-        private readonly ulong[] _clientRingVmos;
+        private ulong[] _clientRingVmos;
 
         /// <summary>Mapped virtual base addresses for active client 4 KB session rings.</summary>
-        private readonly ulong[] _clientRingAddrs;
+        private ulong[] _clientRingAddrs;
 
-        /// <summary>Registered extra wait handles (IRQ events, network bridge notify channels).</summary>
-        private readonly ulong[] _extraHandles;
+        /// <summary>Raw Supervisor-stamped caller capability word per client slot.</summary>
+        private ulong[] _clientCallerCaps;
+
+        /// <summary>Registered extra wait handles (IRQ events, external bridge endpoints, threads).</summary>
+        private ulong[] _extraHandles;
+
+        /// <summary>Monotonic correlation IDs paired with <see cref="_extraHandles"/> to eliminate swap aliasing.</summary>
+        private uint[] _extraIds;
 
         /// <summary>Active count of registered extra wait handles.</summary>
         private int _extraHandleCount;
+
+        /// <summary>Monotonic generator for extra wait-handle Event Port correlation IDs.</summary>
+        private uint _nextExtraId = 1U;
 
         /// <summary>True once <see cref="SignalReady"/> has notified Supervisor.</summary>
         private bool _readySignaled;
@@ -194,10 +291,10 @@ namespace Basalt.Sdk
         /// <param name="appFsRingVmo">Optional scoped FS ring VMO handle.</param>
         /// <param name="appFsRingAddr">Optional scoped FS ring virtual address.</param>
         /// <param name="appFs">Optional scoped `/apps/&lt;id&gt;` filesystem client.</param>
-        /// <param name="waitLoop">Owned tickless <see cref="WaitLoop"/>.</param>
+        /// <param name="eventPort">Owned <see cref="EventPort"/>.</param>
         /// <param name="grantedCaps">Granted package capabilities.</param>
         /// <param name="tscHz">Calibrated TSC frequency in Hertz.</param>
-        /// <param name="maxClients">Maximum concurrent client session slots.</param>
+        /// <param name="clientLimit">Optional explicit client limit (0 = unlimited growable).</param>
         private BasaltServiceHost(
             ulong ctrlEp,
             ulong ctrlRingVmo,
@@ -208,10 +305,10 @@ namespace Basalt.Sdk
             ulong appFsRingVmo,
             ulong appFsRingAddr,
             BasaltFs appFs,
-            WaitLoop waitLoop,
+            EventPort eventPort,
             PackageCapability grantedCaps,
             ulong tscHz,
-            int maxClients)
+            int clientLimit)
         {
             _ctrlEp = ctrlEp;
             _ctrlRingVmo = ctrlRingVmo;
@@ -222,14 +319,17 @@ namespace Basalt.Sdk
             _appFsRingVmo = appFsRingVmo;
             _appFsRingAddr = appFsRingAddr;
             _appFs = appFs;
-            _waitLoop = waitLoop;
+            _eventPort = eventPort;
             GrantedCapabilities = grantedCaps;
             TscHz = tscHz;
-            _maxClients = maxClients;
-            _clientEps = new ulong[maxClients];
-            _clientRingVmos = new ulong[maxClients];
-            _clientRingAddrs = new ulong[maxClients];
-            _extraHandles = new ulong[MaxExtraWaitHandles];
+            _clientLimit = clientLimit;
+            int initialCap = clientLimit > 0 && clientLimit < InitialClientCapacity ? clientLimit : InitialClientCapacity;
+            _clientEps = new ulong[initialCap];
+            _clientRingVmos = new ulong[initialCap];
+            _clientRingAddrs = new ulong[initialCap];
+            _clientCallerCaps = new ulong[initialCap];
+            _extraHandles = new ulong[InitialExtraCapacity];
+            _extraIds = new uint[InitialExtraCapacity];
             _extraHandleCount = 0;
             _readySignaled = false;
             _running = true;
@@ -251,11 +351,35 @@ namespace Basalt.Sdk
         /// <summary>Gets or sets the optional periodic wake interval in milliseconds (`0` = pure tickless wait with no periodic timer).</summary>
         public ulong PollIntervalMs { get; set; }
 
+        /// <summary>Returns the Supervisor-stamped package capability mask for active client <paramref name="clientSlot"/>.</summary>
+        /// <param name="clientSlot">Zero-based client session slot index.</param>
+        /// <returns>Granted caller package capability flags (excluding bit 31 privileged flag).</returns>
+        public PackageCapability GetClientCallerCapabilities(int clientSlot)
+        {
+            if (clientSlot < 0 || clientSlot >= _clientCallerCaps.Length)
+            {
+                return PackageCapability.None;
+            }
+            return (PackageCapability)(uint)(_clientCallerCaps[clientSlot] & ~SipServiceProtocol.CallerCapPrivileged);
+        }
+
+        /// <summary>Reports whether active client <paramref name="clientSlot"/> holds the Supervisor privileged-caller flag.</summary>
+        /// <param name="clientSlot">Zero-based client session slot index.</param>
+        /// <returns>True when bit 31 (<see cref="SipServiceProtocol.CallerCapPrivileged"/>) was stamped.</returns>
+        public bool IsClientPrivileged(int clientSlot)
+        {
+            if (clientSlot < 0 || clientSlot >= _clientCallerCaps.Length)
+            {
+                return false;
+            }
+            return (_clientCallerCaps[clientSlot] & SipServiceProtocol.CallerCapPrivileged) != 0UL;
+        }
+
         /// <summary>Performs the standard Supervisor `KindService`/`KindDriver` bootstrap handshake and returns the host, or null on failure.</summary>
         /// <param name="ctrlEp">Bootstrap control endpoint handle passed to `SipMain`.</param>
-        /// <param name="maxClients">Maximum concurrent client session slots (1..32, default 8).</param>
+        /// <param name="maxClients">Optional client limit (`0` = unlimited dynamically growable).</param>
         /// <returns>Initialized <see cref="BasaltServiceHost"/>, or null if bootstrap failed.</returns>
-        public static BasaltServiceHost Bootstrap(ulong ctrlEp, int maxClients = 8)
+        public static BasaltServiceHost Bootstrap(ulong ctrlEp, int maxClients = 0)
         {
             return TryBootstrap(ctrlEp, out BasaltServiceHost host, maxClients) ? host : null;
         }
@@ -263,42 +387,50 @@ namespace Basalt.Sdk
         /// <summary>Performs the standard Supervisor `KindService`/`KindDriver` bootstrap handshake on <paramref name="ctrlEp"/>.</summary>
         /// <param name="ctrlEp">Bootstrap control endpoint handle passed to `SipMain`.</param>
         /// <param name="host">Receives the initialized <see cref="BasaltServiceHost"/> on success, or null.</param>
-        /// <param name="maxClients">Maximum concurrent client session slots (1..32, default 8).</param>
+        /// <param name="maxClients">Optional client limit (`0` = unlimited dynamically growable).</param>
         /// <returns>True when the bootstrap handshake succeeded.</returns>
-        public static bool TryBootstrap(ulong ctrlEp, out BasaltServiceHost host, int maxClients = 8)
+        public static bool TryBootstrap(ulong ctrlEp, out BasaltServiceHost host, int maxClients = 0)
         {
             host = null;
             if (ctrlEp == 0UL)
             {
                 return false;
             }
-            if (maxClients < 1)
-            {
-                maxClients = 1;
-            }
-            if (maxClients > 32)
-            {
-                maxClients = 32;
-            }
+            int effectiveLimit = maxClients < 0 ? 0 : maxClients;
 
-            if (!SipServiceProtocol.RecvHandleBlocking(ctrlEp, out ulong ctrlRingVmo) ||
-                !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out ulong dirEp) ||
-                !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out ulong dirRingVmo))
+            ulong ctrlRingVmo = 0UL;
+            ulong dirEp = 0UL;
+            ulong dirRingVmo = 0UL;
+            ulong ctrlVa = 0UL;
+            ulong dirVa = 0UL;
+            ulong mappedCtrl = 0UL;
+            ulong mappedDir = 0UL;
+            ulong appFsEp = 0UL;
+            ulong appFsRingVmo = 0UL;
+            ulong appFsVa = 0UL;
+            ulong mappedAppFs = 0UL;
+            EventPort eventPort = null;
+
+            if (!SipServiceProtocol.RecvHandleBlocking(ctrlEp, out ctrlRingVmo) ||
+                !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out dirEp) ||
+                !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out dirRingVmo))
             {
+                CleanupPartialBootstrap(ctrlRingVmo, dirEp, dirRingVmo, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, null);
                 return false;
             }
 
-            ulong ctrlVa = BasaltVaAllocator.Allocate(4096UL);
-            ulong dirVa = BasaltVaAllocator.Allocate(4096UL);
-            ulong waitVa = BasaltVaAllocator.Allocate(4096UL);
-            if (ctrlVa == 0UL || dirVa == 0UL || waitVa == 0UL)
+            ctrlVa = BasaltVaAllocator.Allocate(4096UL);
+            dirVa = BasaltVaAllocator.Allocate(4096UL);
+            if (ctrlVa == 0UL || dirVa == 0UL)
             {
+                CleanupPartialBootstrap(ctrlRingVmo, dirEp, dirRingVmo, ctrlVa, dirVa, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, null);
                 return false;
             }
 
-            if (BasaltAbi.VmoMap(0UL, ctrlRingVmo, ctrlVa, 0UL, 4096UL, MapProt.ReadWrite, out ulong mappedCtrl) != BasaltStatus.Ok ||
-                BasaltAbi.VmoMap(0UL, dirRingVmo, dirVa, 0UL, 4096UL, MapProt.ReadWrite, out ulong mappedDir) != BasaltStatus.Ok)
+            if (BasaltAbi.VmoMap(0UL, ctrlRingVmo, ctrlVa, 0UL, 4096UL, MapProt.ReadWrite, out mappedCtrl) != BasaltStatus.Ok ||
+                BasaltAbi.VmoMap(0UL, dirRingVmo, dirVa, 0UL, 4096UL, MapProt.ReadWrite, out mappedDir) != BasaltStatus.Ok)
             {
+                CleanupPartialBootstrap(ctrlRingVmo, dirEp, dirRingVmo, ctrlVa, dirVa, mappedCtrl, mappedDir, 0UL, 0UL, 0UL, 0UL, null);
                 return false;
             }
 
@@ -306,29 +438,27 @@ namespace Basalt.Sdk
             ulong rawTsc = BasaltAbi.ReadU64(mappedCtrl + 0x28UL);
             ulong tscHz = rawTsc >= 1000000UL ? rawTsc : 2000000000UL;
 
-            if (WaitLoop.Create(waitVa, out WaitLoop waitLoop) != BasaltStatus.Ok)
+            if (EventPort.Create(out eventPort) != BasaltStatus.Ok ||
+                eventPort.Bind(ctrlEp, KeyCtrl) != BasaltStatus.Ok)
             {
+                CleanupPartialBootstrap(ctrlRingVmo, dirEp, dirRingVmo, ctrlVa, dirVa, mappedCtrl, mappedDir, 0UL, 0UL, 0UL, 0UL, eventPort);
                 return false;
             }
 
-            ulong appFsEp = 0UL;
-            ulong appFsRingVmo = 0UL;
-            ulong mappedAppFs = 0UL;
             BasaltFs appFs = null;
-
             if ((caps & PackageCapability.StorageApp) != 0UL)
             {
                 if (!SipServiceProtocol.RecvHandleBlocking(ctrlEp, out appFsEp) ||
                     !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out appFsRingVmo))
                 {
-                    waitLoop.Dispose();
+                    CleanupPartialBootstrap(ctrlRingVmo, dirEp, dirRingVmo, ctrlVa, dirVa, mappedCtrl, mappedDir, appFsEp, appFsRingVmo, 0UL, 0UL, eventPort);
                     return false;
                 }
-                ulong appFsVa = BasaltVaAllocator.Allocate(4096UL);
+                appFsVa = BasaltVaAllocator.Allocate(4096UL);
                 if (appFsVa == 0UL ||
                     BasaltAbi.VmoMap(0UL, appFsRingVmo, appFsVa, 0UL, 4096UL, MapProt.ReadWrite, out mappedAppFs) != BasaltStatus.Ok)
                 {
-                    waitLoop.Dispose();
+                    CleanupPartialBootstrap(ctrlRingVmo, dirEp, dirRingVmo, ctrlVa, dirVa, mappedCtrl, mappedDir, appFsEp, appFsRingVmo, appFsVa, mappedAppFs, eventPort);
                     return false;
                 }
                 ServiceSession fsSession = ServiceSession.Attach(appFsEp, mappedAppFs, ownsEndpoint: true);
@@ -346,10 +476,10 @@ namespace Basalt.Sdk
                 appFsRingVmo,
                 mappedAppFs,
                 appFs,
-                waitLoop,
+                eventPort,
                 caps,
                 tscHz,
-                maxClients);
+                effectiveLimit);
             return true;
         }
 
@@ -367,12 +497,25 @@ namespace Basalt.Sdk
             _readySignaled = true;
         }
 
-        /// <summary>Registers an additional kernel waitable handle (such as an IRQ event or external bridge endpoint) into the host wait loop.</summary>
-        /// <param name="handle">Kernel waitable capability handle.</param>
-        /// <returns>True when added cleanly.</returns>
+        /// <summary>Reports a fatal startup or runtime error code (`CtrlRing + 0x20`) to Supervisor and wakes it.</summary>
+        /// <param name="errorCode">Non-zero diagnostic failure code (defaults to `0xDEAD0001` when 0).</param>
+        public void SignalFailure(ulong errorCode)
+        {
+            if (_ctrlRingAddr == 0UL || _ctrlEp == 0UL)
+            {
+                return;
+            }
+            BasaltAbi.WriteU64(_ctrlRingAddr + 0x20UL, errorCode != 0UL ? errorCode : 0xDEAD0001UL);
+            BasaltAbi.MemoryFence();
+            _ = BasaltAbi.RingSignal(_ctrlEp);
+        }
+
+        /// <summary>Registers an additional kernel waitable handle on the host's O(1) <see cref="EventPort"/>.</summary>
+        /// <param name="handle">Kernel waitable capability handle (Channel, IrqEvent, or Thread).</param>
+        /// <returns>True when registered cleanly.</returns>
         public bool AddWaitHandle(ulong handle)
         {
-            if (handle == 0UL || _extraHandleCount >= MaxExtraWaitHandles)
+            if (handle == 0UL || _eventPort == null)
             {
                 return false;
             }
@@ -383,11 +526,35 @@ namespace Basalt.Sdk
                     return true;
                 }
             }
-            _extraHandles[_extraHandleCount++] = handle;
+            uint extraId = _nextExtraId++;
+            if (extraId == 0U)
+            {
+                extraId = _nextExtraId++;
+            }
+            if (_eventPort.Bind(handle, KeyExtraBase | extraId) != BasaltStatus.Ok)
+            {
+                return false;
+            }
+            if (_extraHandleCount >= _extraHandles.Length)
+            {
+                int nextCap = _extraHandles.Length * 2;
+                ulong[] nextHandles = new ulong[nextCap];
+                uint[] nextIds = new uint[nextCap];
+                for (int i = 0; i < _extraHandleCount; i++)
+                {
+                    nextHandles[i] = _extraHandles[i];
+                    nextIds[i] = _extraIds[i];
+                }
+                _extraHandles = nextHandles;
+                _extraIds = nextIds;
+            }
+            _extraHandles[_extraHandleCount] = handle;
+            _extraIds[_extraHandleCount] = extraId;
+            _extraHandleCount++;
             return true;
         }
 
-        /// <summary>Removes a previously registered wait handle from the host wait loop.</summary>
+        /// <summary>Removes a previously registered wait handle from the host's <see cref="EventPort"/>.</summary>
         /// <param name="handle">Kernel waitable capability handle to remove.</param>
         public void RemoveWaitHandle(ulong handle)
         {
@@ -395,9 +562,15 @@ namespace Basalt.Sdk
             {
                 if (_extraHandles[i] == handle)
                 {
+                    if (_eventPort != null)
+                    {
+                        _ = _eventPort.Unbind(handle);
+                    }
                     _extraHandleCount--;
                     _extraHandles[i] = _extraHandles[_extraHandleCount];
+                    _extraIds[i] = _extraIds[_extraHandleCount];
                     _extraHandles[_extraHandleCount] = 0UL;
+                    _extraIds[_extraHandleCount] = 0U;
                     return;
                 }
             }
@@ -409,7 +582,7 @@ namespace Basalt.Sdk
             _running = false;
         }
 
-        /// <summary>Runs the tickless Supervisor control and client RPC event loop until shutdown is requested.</summary>
+        /// <summary>Runs the O(1) Event Port service loop until shutdown is requested or the Supervisor control channel closes.</summary>
         /// <param name="handler">Application or driver request handler implementation.</param>
         public void Run(IServiceRequestHandler handler)
         {
@@ -422,6 +595,10 @@ namespace Basalt.Sdk
                 SignalReady();
             }
 
+            IServiceLifecycleHandler lifecycle = handler as IServiceLifecycleHandler;
+            EventPortPacket[] packets = new EventPortPacket[64];
+            bool needFullScan = true;
+
             while (_running)
             {
                 bool didWork = handler.OnPoll(this);
@@ -430,81 +607,132 @@ namespace Basalt.Sdk
                     break;
                 }
 
-                if (DrainSupervisorControl())
+                if (needFullScan)
                 {
-                    didWork = true;
+                    needFullScan = false;
+                    if (DrainSupervisorControl(lifecycle))
+                    {
+                        didWork = true;
+                    }
+                    if (!_running)
+                    {
+                        break;
+                    }
+                    for (int c = 0; c < _clientEps.Length; c++)
+                    {
+                        if (_clientEps[c] == 0UL)
+                        {
+                            continue;
+                        }
+                        if (DrainClient(c, handler, out bool hitCap))
+                        {
+                            didWork = true;
+                            if (hitCap)
+                            {
+                                needFullScan = true;
+                            }
+                        }
+                        if (_clientEps[c] != 0UL && BasaltAbi.FastChannelPoll(_clientEps[c]) == (long)BasaltStatus.PeerClosed)
+                        {
+                            CloseClientSlot(c, handler);
+                            didWork = true;
+                        }
+                    }
                 }
-                if (!_running)
+
+                if (didWork || !_running)
+                {
+                    continue;
+                }
+
+                ulong timeoutTicks = PollIntervalMs > 0UL
+                    ? (TscHz / 1000UL) * PollIntervalMs
+                    : BasaltAbi.NoDeadline;
+                BasaltStatus wSt = _eventPort.Wait(timeoutTicks, packets.AsSpan(), out int pktCount, out bool overflowed);
+                if (wSt == BasaltStatus.PeerClosed)
                 {
                     break;
                 }
-
-                for (int c = 0; c < _maxClients; c++)
+                if (wSt == BasaltStatus.TimedOut)
                 {
-                    if (_clientEps[c] == 0UL)
-                    {
-                        continue;
-                    }
-                    if (DrainClient(c, handler))
-                    {
-                        didWork = true;
-                    }
-                    if (_clientEps[c] != 0UL && BasaltAbi.FastChannelPoll(_clientEps[c]) == (long)BasaltStatus.PeerClosed)
-                    {
-                        CloseClientSlot(c, handler);
-                        didWork = true;
-                    }
+                    continue;
                 }
-
-                if (!didWork && _running)
+                if (wSt != BasaltStatus.Ok)
                 {
-                    _waitLoop.Clear();
-                    _ = _waitLoop.AddHandle(_ctrlEp);
-                    for (int e = 0; e < _extraHandleCount; e++)
+                    break;
+                }
+                if (overflowed)
+                {
+                    needFullScan = true;
+                    for (int i = 0; i < pktCount && _running; i++)
                     {
-                        if (_extraHandles[e] != 0UL)
+                        ulong key = packets[i].UserKey;
+                        PortEvents ev = (PortEvents)packets[i].Events;
+                        if ((key & KeyCategoryMask) == KeyExtraBase &&
+                            (ev & (PortEvents.PeerClosed | PortEvents.Revoked | PortEvents.HandleMoved)) != 0)
                         {
-                            _ = _waitLoop.AddHandle(_extraHandles[e]);
-                        }
-                    }
-                    for (int c = 0; c < _maxClients; c++)
-                    {
-                        if (_clientEps[c] != 0UL)
-                        {
-                            _ = _waitLoop.AddHandle(_clientEps[c]);
-                        }
-                    }
-
-                    ulong timeoutTicks = PollIntervalMs > 0UL
-                        ? (TscHz / 1000UL) * PollIntervalMs
-                        : BasaltAbi.NoDeadline;
-                    BasaltStatus wSt = _waitLoop.WaitAny(timeoutTicks, out _);
-
-                    if (wSt == BasaltStatus.PeerClosed)
-                    {
-                        if (BasaltAbi.FastChannelPoll(_ctrlEp) == (long)BasaltStatus.PeerClosed)
-                        {
-                            break;
-                        }
-                        for (int c = 0; c < _maxClients; c++)
-                        {
-                            if (_clientEps[c] != 0UL && BasaltAbi.FastChannelPoll(_clientEps[c]) == (long)BasaltStatus.PeerClosed)
+                            uint extraId = (uint)(key & 0xFFFFFFFFUL);
+                            ulong closed = RemoveExtraById(extraId);
+                            if (closed != 0UL && lifecycle != null)
                             {
-                                CloseClientSlot(c, handler);
+                                lifecycle.OnExtraHandleClosed(this, closed);
                             }
                         }
                     }
-                    else if (wSt != BasaltStatus.Ok && wSt != BasaltStatus.TimedOut)
+                    continue;
+                }
+
+                for (int i = 0; i < pktCount && _running; i++)
+                {
+                    ulong key = packets[i].UserKey;
+                    PortEvents ev = (PortEvents)packets[i].Events;
+                    if (key == KeyCtrl)
                     {
-                        break;
+                        _ = DrainSupervisorControl(lifecycle);
+                        if (_running && (ev & (PortEvents.PeerClosed | PortEvents.Revoked)) != 0 &&
+                            BasaltAbi.FastChannelPoll(_ctrlEp) == (long)BasaltStatus.PeerClosed)
+                        {
+                            _running = false;
+                        }
+                    }
+                    else if ((key & KeyCategoryMask) == KeyClientBase)
+                    {
+                        int slot = (int)(key & 0xFFFFFFFFUL);
+                        if (slot >= 0 && slot < _clientEps.Length && _clientEps[slot] != 0UL)
+                        {
+                            _ = DrainClient(slot, handler, out bool hitCap);
+                            if (hitCap)
+                            {
+                                needFullScan = true;
+                            }
+                            if (_clientEps[slot] != 0UL &&
+                                ((ev & (PortEvents.PeerClosed | PortEvents.Revoked | PortEvents.HandleMoved)) != 0 ||
+                                 BasaltAbi.FastChannelPoll(_clientEps[slot]) == (long)BasaltStatus.PeerClosed))
+                            {
+                                CloseClientSlot(slot, handler);
+                            }
+                        }
+                    }
+                    else if ((key & KeyCategoryMask) == KeyExtraBase)
+                    {
+                        if ((ev & (PortEvents.PeerClosed | PortEvents.Revoked | PortEvents.HandleMoved)) != 0)
+                        {
+                            uint extraId = (uint)(key & 0xFFFFFFFFUL);
+                            ulong closed = RemoveExtraById(extraId);
+                            if (closed != 0UL && lifecycle != null)
+                            {
+                                lifecycle.OnExtraHandleClosed(this, closed);
+                            }
+                        }
                     }
                 }
             }
         }
 
         /// <summary>Drains all pending Supervisor control requests (`CtrlOpAcceptClient`, `CtrlOpShutdown`).</summary>
+        /// <param name="lifecycle">Optional lifecycle callback handler invoked before replying to shutdown.</param>
         /// <returns>True when at least one control request was processed.</returns>
-        private bool DrainSupervisorControl()
+        private bool DrainSupervisorControl(IServiceLifecycleHandler lifecycle)
         {
             bool handled = false;
             while (SipServiceProtocol.TryPopRequest(
@@ -512,7 +740,7 @@ namespace Basalt.Sdk
                 out uint op,
                 out _,
                 out ulong reqId,
-                out _,
+                out ulong arg0,
                 out _,
                 out _,
                 out _,
@@ -521,19 +749,24 @@ namespace Basalt.Sdk
             {
                 handled = true;
                 int st = SipServiceProtocol.RpcOk;
+                ulong res0 = 0UL;
                 if (op == SipServiceProtocol.CtrlOpAcceptClient)
                 {
-                    st = AcceptClient();
+                    st = AcceptClient(arg0);
                 }
                 else if (op == SipServiceProtocol.CtrlOpShutdown)
                 {
+                    if (lifecycle != null)
+                    {
+                        res0 = lifecycle.OnShutdown(this);
+                    }
                     _running = false;
                 }
                 else
                 {
                     st = SipServiceProtocol.RpcErrInvalid;
                 }
-                _ = SipServiceProtocol.PushResponseAndSignal(_ctrlEp, _ctrlRingAddr, st, reqId, 0UL, 0UL, 0UL, 0UL);
+                _ = SipServiceProtocol.PushResponseAndSignal(_ctrlEp, _ctrlRingAddr, st, reqId, res0, 0UL, 0UL, 0UL);
                 if (!_running)
                 {
                     break;
@@ -542,9 +775,10 @@ namespace Basalt.Sdk
             return handled;
         }
 
-        /// <summary>Accepts one brokered client endpoint and 4 KB session ring from Supervisor.</summary>
+        /// <summary>Accepts one brokered client endpoint and 4 KB session ring from Supervisor, growing client arrays as needed.</summary>
+        /// <param name="callerCapWord">Raw caller capability bitmask stamped by Supervisor in `arg0`.</param>
         /// <returns>Signed RPC status code.</returns>
-        private int AcceptClient()
+        private int AcceptClient(ulong callerCapWord)
         {
             ulong ringVmo = 0UL;
             if (!SipServiceProtocol.RecvHandleBlocking(_ctrlEp, out ulong ep) ||
@@ -560,15 +794,7 @@ namespace Basalt.Sdk
                 }
                 return SipServiceProtocol.RpcErrInvalid;
             }
-            int slot = -1;
-            for (int i = 0; i < _maxClients; i++)
-            {
-                if (_clientEps[i] == 0UL)
-                {
-                    slot = i;
-                    break;
-                }
-            }
+            int slot = FindOrGrowClientSlot();
             if (slot < 0)
             {
                 _ = BasaltAbi.CapRevoke(ep, 0UL);
@@ -587,22 +813,76 @@ namespace Basalt.Sdk
                 _ = BasaltAbi.CapRevoke(ringVmo, 1UL);
                 return SipServiceProtocol.RpcErrDenied;
             }
+            if (_eventPort.Bind(ep, KeyClientBase | (uint)slot) != BasaltStatus.Ok)
+            {
+                _ = BasaltAbi.VmoUnmap(0UL, ringVmo, mapped, 0UL, 4096UL);
+                BasaltVaAllocator.Release(mapped, 4096UL);
+                _ = BasaltAbi.CapRevoke(ep, 0UL);
+                _ = BasaltAbi.CapRevoke(ringVmo, 1UL);
+                return SipServiceProtocol.RpcErrNoSpace;
+            }
             _clientEps[slot] = ep;
             _clientRingVmos[slot] = ringVmo;
             _clientRingAddrs[slot] = mapped;
+            _clientCallerCaps[slot] = callerCapWord;
             return SipServiceProtocol.RpcOk;
         }
 
-        /// <summary>Drains all queued requests on client slot <paramref name="slot"/> and dispatches them to <paramref name="handler"/>.</summary>
+        /// <summary>Finds a free client slot or grows the client tracking arrays when permitted by <see cref="_clientLimit"/>.</summary>
+        /// <returns>Zero-based free slot index, or -1 if the explicit limit was reached.</returns>
+        private int FindOrGrowClientSlot()
+        {
+            for (int i = 0; i < _clientEps.Length; i++)
+            {
+                if (_clientEps[i] == 0UL)
+                {
+                    return i;
+                }
+            }
+            int oldLen = _clientEps.Length;
+            if (_clientLimit > 0 && oldLen >= _clientLimit)
+            {
+                return -1;
+            }
+            int nextLen = oldLen * 2;
+            if (_clientLimit > 0 && nextLen > _clientLimit)
+            {
+                nextLen = _clientLimit;
+            }
+            ulong[] nextEps = new ulong[nextLen];
+            ulong[] nextVmos = new ulong[nextLen];
+            ulong[] nextAddrs = new ulong[nextLen];
+            ulong[] nextCaps = new ulong[nextLen];
+            for (int i = 0; i < oldLen; i++)
+            {
+                nextEps[i] = _clientEps[i];
+                nextVmos[i] = _clientRingVmos[i];
+                nextAddrs[i] = _clientRingAddrs[i];
+                nextCaps[i] = _clientCallerCaps[i];
+            }
+            _clientEps = nextEps;
+            _clientRingVmos = nextVmos;
+            _clientRingAddrs = nextAddrs;
+            _clientCallerCaps = nextCaps;
+            return oldLen;
+        }
+
+        /// <summary>Drains up to <see cref="MaxRequestsPerTurn"/> queued requests on client slot <paramref name="slot"/>.</summary>
         /// <param name="slot">Zero-based client slot index.</param>
         /// <param name="handler">Active request handler.</param>
+        /// <param name="hitCap">Receives true when draining stopped at <see cref="MaxRequestsPerTurn"/>.</param>
         /// <returns>True when at least one request was processed.</returns>
-        private bool DrainClient(int slot, IServiceRequestHandler handler)
+        private bool DrainClient(int slot, IServiceRequestHandler handler, out bool hitCap)
         {
+            hitCap = false;
             ulong ep = _clientEps[slot];
             ulong ring = _clientRingAddrs[slot];
+            ulong capWord = _clientCallerCaps[slot];
+            PackageCapability callerCaps = (PackageCapability)(uint)(capWord & ~SipServiceProtocol.CallerCapPrivileged);
+            bool isPrivileged = (capWord & SipServiceProtocol.CallerCapPrivileged) != 0UL;
             bool processed = false;
-            while (SipServiceProtocol.TryPopRequest(
+            int count = 0;
+            while (count < MaxRequestsPerTurn && SipServiceProtocol.TryPopRequest(
                 ring,
                 out uint op,
                 out uint fl,
@@ -615,7 +895,22 @@ namespace Basalt.Sdk
                 out ulong n1))
             {
                 processed = true;
-                ServiceRequest req = new ServiceRequest(slot, ep, ring, op, fl, reqId, a0, a1, a2, a3, n0, n1);
+                count++;
+                ServiceRequest req = new ServiceRequest(
+                    slot,
+                    ep,
+                    ring,
+                    op,
+                    fl,
+                    reqId,
+                    a0,
+                    a1,
+                    a2,
+                    a3,
+                    n0,
+                    n1,
+                    callerCaps,
+                    isPrivileged);
                 RpcReply reply = handler.HandleRequest(req);
                 _ = SipServiceProtocol.PushResponseAndSignal(
                     ep,
@@ -627,16 +922,49 @@ namespace Basalt.Sdk
                     reply.Res2,
                     reply.Res3);
             }
+            if (count >= MaxRequestsPerTurn)
+            {
+                hitCap = true;
+            }
             return processed;
         }
 
-        /// <summary>Closes one client session slot and notifies <paramref name="handler"/>.</summary>
+        /// <summary>Removes an extra wait handle matching <paramref name="extraId"/> and unbinds it from the Event Port.</summary>
+        /// <param name="extraId">Correlation ID registered by <see cref="AddWaitHandle"/>.</param>
+        /// <returns>Removed handle value, or 0 if not found.</returns>
+        private ulong RemoveExtraById(uint extraId)
+        {
+            for (int i = 0; i < _extraHandleCount; i++)
+            {
+                if (_extraIds[i] == extraId)
+                {
+                    ulong handle = _extraHandles[i];
+                    if (_eventPort != null)
+                    {
+                        _ = _eventPort.Unbind(handle);
+                    }
+                    _extraHandleCount--;
+                    _extraHandles[i] = _extraHandles[_extraHandleCount];
+                    _extraIds[i] = _extraIds[_extraHandleCount];
+                    _extraHandles[_extraHandleCount] = 0UL;
+                    _extraIds[_extraHandleCount] = 0U;
+                    return handle;
+                }
+            }
+            return 0UL;
+        }
+
+        /// <summary>Closes one client session slot, unbinds it from the Event Port, and notifies <paramref name="handler"/>.</summary>
         /// <param name="slot">Zero-based client slot index.</param>
         /// <param name="handler">Optional handler notified of disconnection.</param>
         private void CloseClientSlot(int slot, IServiceRequestHandler handler)
         {
             if (_clientEps[slot] != 0UL)
             {
+                if (_eventPort != null)
+                {
+                    _ = _eventPort.Unbind(_clientEps[slot]);
+                }
                 _ = BasaltAbi.CapRevoke(_clientEps[slot], 0UL);
                 _clientEps[slot] = 0UL;
             }
@@ -651,26 +979,104 @@ namespace Basalt.Sdk
                 _clientRingVmos[slot] = 0UL;
                 _clientRingAddrs[slot] = 0UL;
             }
+            _clientCallerCaps[slot] = 0UL;
             if (handler != null)
             {
                 handler.OnClientDisconnected(slot);
             }
         }
 
-        /// <summary>Closes all client sessions, owned services, wait loop, and bootstrap rings deterministically.</summary>
+        /// <summary>Releases any handles, mappings, and VA reservations acquired before a bootstrap failure.</summary>
+        /// <param name="ctrlRingVmo">Control ring VMO handle or 0.</param>
+        /// <param name="dirEp">Directory endpoint handle or 0.</param>
+        /// <param name="dirRingVmo">Directory ring VMO handle or 0.</param>
+        /// <param name="ctrlVa">Allocated control VA or 0.</param>
+        /// <param name="dirVa">Allocated directory VA or 0.</param>
+        /// <param name="mappedCtrl">Mapped control address or 0.</param>
+        /// <param name="mappedDir">Mapped directory address or 0.</param>
+        /// <param name="appFsEp">Scoped app FS endpoint handle or 0.</param>
+        /// <param name="appFsRingVmo">Scoped app FS ring VMO handle or 0.</param>
+        /// <param name="appFsVa">Allocated app FS VA or 0.</param>
+        /// <param name="mappedAppFs">Mapped app FS address or 0.</param>
+        /// <param name="eventPort">Created <see cref="EventPort"/> or null.</param>
+        private static void CleanupPartialBootstrap(
+            ulong ctrlRingVmo,
+            ulong dirEp,
+            ulong dirRingVmo,
+            ulong ctrlVa,
+            ulong dirVa,
+            ulong mappedCtrl,
+            ulong mappedDir,
+            ulong appFsEp,
+            ulong appFsRingVmo,
+            ulong appFsVa,
+            ulong mappedAppFs,
+            EventPort eventPort)
+        {
+            if (eventPort != null)
+            {
+                eventPort.Dispose();
+            }
+            if (appFsEp != 0UL)
+            {
+                _ = BasaltAbi.CapRevoke(appFsEp, 0UL);
+            }
+            if (appFsRingVmo != 0UL)
+            {
+                if (mappedAppFs != 0UL)
+                {
+                    _ = BasaltAbi.VmoUnmap(0UL, appFsRingVmo, mappedAppFs, 0UL, 4096UL);
+                }
+                _ = BasaltAbi.CapRevoke(appFsRingVmo, 1UL);
+            }
+            if (appFsVa != 0UL)
+            {
+                BasaltVaAllocator.Release(appFsVa, 4096UL);
+            }
+            if (dirEp != 0UL)
+            {
+                _ = BasaltAbi.CapRevoke(dirEp, 0UL);
+            }
+            if (dirRingVmo != 0UL)
+            {
+                if (mappedDir != 0UL)
+                {
+                    _ = BasaltAbi.VmoUnmap(0UL, dirRingVmo, mappedDir, 0UL, 4096UL);
+                }
+                _ = BasaltAbi.CapRevoke(dirRingVmo, 1UL);
+            }
+            if (dirVa != 0UL)
+            {
+                BasaltVaAllocator.Release(dirVa, 4096UL);
+            }
+            if (ctrlRingVmo != 0UL)
+            {
+                if (mappedCtrl != 0UL)
+                {
+                    _ = BasaltAbi.VmoUnmap(0UL, ctrlRingVmo, mappedCtrl, 0UL, 4096UL);
+                }
+                _ = BasaltAbi.CapRevoke(ctrlRingVmo, 1UL);
+            }
+            if (ctrlVa != 0UL)
+            {
+                BasaltVaAllocator.Release(ctrlVa, 4096UL);
+            }
+        }
+
+        /// <summary>Closes all client sessions, owned services, Event Port, and bootstrap rings deterministically.</summary>
         public void Dispose()
         {
-            for (int c = 0; c < _maxClients; c++)
+            for (int c = 0; c < _clientEps.Length; c++)
             {
                 if (_clientEps[c] != 0UL || _clientRingVmos[c] != 0UL)
                 {
                     CloseClientSlot(c, handler: null);
                 }
             }
-            if (_waitLoop != null)
+            if (_eventPort != null)
             {
-                _waitLoop.Dispose();
-                _waitLoop = null;
+                _eventPort.Dispose();
+                _eventPort = null;
             }
             if (_appFs != null)
             {
