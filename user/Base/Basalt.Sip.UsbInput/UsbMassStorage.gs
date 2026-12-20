@@ -292,7 +292,7 @@ public shared class UsbMassStorage {
 
         if opCode == SipServiceProtocol.BlkOpRegisterBuffer {
             var vmoHandle uint64 = 0UL
-            if !SipServiceProtocol.RecvHandleBlocking(ep, out vmoHandle) {
+            if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out vmoHandle) {
                 return SipServiceProtocol.RpcErrInvalid
             }
             let pageCount = (arg0 + 4095UL) >> 12

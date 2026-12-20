@@ -133,7 +133,8 @@ public shared class ElfPeGuestLoader {
         if ePhentsize < 56UL || ePhnum == 0UL || ePhnum > 32UL {
             return -4L
         }
-        if ePhoff + (ePhnum * ePhentsize) > rawLength {
+        let phTableBytes = ePhnum * ePhentsize
+        if ePhoff > rawLength || phTableBytes > (rawLength - ePhoff) {
             return -5L
         }
 
@@ -163,7 +164,7 @@ public shared class ElfPeGuestLoader {
                 if isExec && isWrite {
                     return -6L
                 }
-                if pMemsz < pFilesz || pOffset + pFilesz > rawLength {
+                if pMemsz < pFilesz || pMemsz > 33554432UL || pOffset > rawLength || pFilesz > (rawLength - pOffset) {
                     return -7L
                 }
                 if pOffset == 0UL && phdrVaddr == 0UL {
@@ -173,6 +174,9 @@ public shared class ElfPeGuestLoader {
                     let pageBase = pVaddr & PageMask
                     let leadPad = pVaddr - pageBase
                     let mapBytes = (leadPad + pMemsz + (Page4K - 1UL)) & PageMask
+                    if mapBytes == 0UL || !PicoVmSpace.IsValidGuestBuffer(pageBase, mapBytes) {
+                        return -7L
+                    }
                     let mapSt = MapGuestSegment(
                         rawImageAddr + pOffset,
                         pFilesz,
@@ -201,7 +205,7 @@ public shared class ElfPeGuestLoader {
         var interpBase uint64 = 0UL
         var interpEntry uint64 = 0UL
         if interpSize > 0UL {
-            if interpOff >= rawLength || interpSize > 256UL || (interpOff + interpSize) > rawLength {
+            if interpOff >= rawLength || interpSize > 256UL || interpSize > (rawLength - interpOff) {
                 return -12L
             }
             let interpSt = LoadElf64Interpreter(rawImageAddr + interpOff, out interpBase, out interpEntry)
@@ -261,6 +265,9 @@ public shared class ElfPeGuestLoader {
         }
 
         let resolvedEntry = loadBias + eEntry
+        if resolvedEntry < 0x10000UL || resolvedEntry >= PicoVmSpace.GuestVaCeiling {
+            return -8L
+        }
         var auxvPairs uint64 = 12UL
         if phdrVaddr != 0UL {
             auxvPairs = auxvPairs + 3UL
@@ -329,7 +336,7 @@ public shared class ElfPeGuestLoader {
         outInterpEntry = 0UL
 
         var vfsSlot int32 = -1
-        if PicoVfsClient.Open(interpPathAddr, 0UL, true, out vfsSlot) != 0L || vfsSlot < 0 {
+        if PicoVfsClient.OpenHostPath(interpPathAddr, 0UL, true, out vfsSlot) != 0L || vfsSlot < 0 {
             return -13L
         }
         var rawAddr uint64 = 0UL
@@ -351,7 +358,11 @@ public shared class ElfPeGuestLoader {
         let iPhoff = SipAbi.ReadU64(rawAddr + 0x20UL)
         let iPhentsize = uint64(SipAbi.ReadU16(rawAddr + 0x36UL))
         let iPhnum = uint64(SipAbi.ReadU16(rawAddr + 0x38UL))
-        if iPhentsize < 56UL || iPhnum == 0UL || iPhnum > 32UL || (iPhoff + (iPhnum * iPhentsize)) > rawLen {
+        if iPhentsize < 56UL ||
+            iPhnum == 0UL ||
+            iPhnum > 32UL ||
+            iPhoff > rawLen ||
+            (iPhnum * iPhentsize) > (rawLen - iPhoff) {
             let _ = PicoVfsClient.Close(vfsSlot)
             return -16L
         }
@@ -368,7 +379,11 @@ public shared class ElfPeGuestLoader {
                 let pMemsz = SipAbi.ReadU64(ph + 0x28UL)
                 let isExec = (pFlags & 1u) != 0u
                 let isWrite = (pFlags & 2u) != 0u
-                if (isExec && isWrite) || pMemsz < pFilesz || (pOffset + pFilesz) > rawLen {
+                if (isExec && isWrite) ||
+                    pMemsz < pFilesz ||
+                    pMemsz > 33554432UL ||
+                    pOffset > rawLen ||
+                    pFilesz > (rawLen - pOffset) {
                     let _ = PicoVfsClient.Close(vfsSlot)
                     return -17L
                 }
@@ -376,6 +391,10 @@ public shared class ElfPeGuestLoader {
                     let pageBase = pVaddr & PageMask
                     let leadPad = pVaddr - pageBase
                     let mapBytes = (leadPad + pMemsz + (Page4K - 1UL)) & PageMask
+                    if mapBytes == 0UL || !PicoVmSpace.IsValidGuestBuffer(pageBase, mapBytes) {
+                        let _ = PicoVfsClient.Close(vfsSlot)
+                        return -17L
+                    }
                     let mapSt = MapGuestSegment(
                         rawAddr + pOffset,
                         pFilesz,
@@ -543,7 +562,7 @@ public shared class ElfPeGuestLoader {
             return -21L
         }
         let peOff = uint64(SipAbi.ReadU32(rawImageAddr + 0x3CUL))
-        if peOff + 24UL > rawLength {
+        if peOff > rawLength || 24UL > (rawLength - peOff) {
             return -22L
         }
         let peHdr = rawImageAddr + peOff
@@ -594,7 +613,11 @@ public shared class ElfPeGuestLoader {
             0UL
         }
         let secTable = peHdr + 24UL + optSize
-        if peOff + 24UL + optSize + (secCount * 40UL) > rawLength {
+        let hdrTail = 24UL + optSize + (secCount * 40UL)
+        if hdrTail > (rawLength - peOff) ||
+            sizeOfImage == 0UL ||
+            sizeOfImage > 67108864UL ||
+            !PicoVmSpace.IsValidGuestBuffer(targetBase, sizeOfImage) {
             return -27L
         }
 
@@ -655,11 +678,15 @@ public shared class ElfPeGuestLoader {
                         _peLoadDepth = curDepth
                         return -28L
                     }
-                    if rawSize > 0UL && (rawPtr + rawSize > rawLength) {
+                    if span > 33554432UL || (rawSize > 0UL && (rawPtr > rawLength || rawSize > (rawLength - rawPtr))) {
                         _peLoadDepth = curDepth
                         return -29L
                     }
                     let alignedSpan = (span + (Page4K - 1UL)) & PageMask
+                    if alignedSpan == 0UL || !PicoVmSpace.IsValidGuestBuffer(targetBase + virtAddr, alignedSpan) {
+                        _peLoadDepth = curDepth
+                        return -29L
+                    }
                     let copyBytes = if rawSize < alignedSpan {
                         rawSize
                     } else {
@@ -897,12 +924,15 @@ public shared class ElfPeGuestLoader {
         }
         var cursor uint64 = 0UL
         while cursor + 8UL <= relocSize {
-            if relocOff + cursor + 8UL > rawLength {
+            if cursor > (rawLength - relocOff) || 8UL > (rawLength - relocOff - cursor) {
                 return -39L
             }
             let pageRva = uint64(SipAbi.ReadU32(rawImageAddr + relocOff + cursor + 0UL))
             let blockSize = uint64(SipAbi.ReadU32(rawImageAddr + relocOff + cursor + 4UL))
-            if blockSize < 8UL || (cursor + blockSize) > relocSize || (relocOff + cursor + blockSize) > rawLength {
+            if blockSize < 8UL ||
+                (blockSize & 1UL) != 0UL ||
+                blockSize > (relocSize - cursor) ||
+                blockSize > (rawLength - relocOff - cursor) {
                 break
             }
             var entOff uint64 = 8UL

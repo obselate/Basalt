@@ -239,7 +239,10 @@ public shared class PicoLibraryOsHost {
     /// @param bufAddr Readable guest source buffer address.
     /// @param byteCount Number of bytes written by the guest.
     public func AppendCapturedOutput(bufAddr uint64, byteCount uint64) void {
-        if !IsLibraryOsActive || _ctrlVmo == 0UL || bufAddr < 0x10000UL || byteCount == 0UL {
+        if !IsLibraryOsActive || _ctrlVmo == 0UL || byteCount == 0UL || !PicoVmSpace.IsValidGuestBuffer(
+            bufAddr,
+            byteCount
+        ) {
             return
         }
         let curLen = SipAbi.ReadU64(CtrlRingBase + PicoLauncherProtocol.OffStdoutLen)
@@ -262,7 +265,7 @@ public shared class PicoLibraryOsHost {
     /// @param byteCount Number of bytes written to stdout.
     public func OnStdoutWrite(bufAddr uint64, byteCount uint64) void {
         AppendCapturedOutput(bufAddr, byteCount)
-        if byteCount < 16UL || bufAddr < 0x10000UL {
+        if byteCount < 16UL || !PicoVmSpace.IsValidGuestBuffer(bufAddr, 16UL) {
             return
         }
         let lo = SipAbi.ReadU64(bufAddr)
@@ -289,7 +292,7 @@ public shared class PicoLibraryOsHost {
     /// @param maxBytes Maximum bytes requested by the guest stdin read.
     /// @returns Number of bytes written (1 when maxBytes >= 1, else 0).
     public func ReadStdinQuitGate(dstBuf uint64, maxBytes uint64) uint64 {
-        if maxBytes == 0UL || dstBuf < 0x10000UL {
+        if maxBytes == 0UL || !PicoVmSpace.IsValidGuestBuffer(dstBuf, 1UL) {
             return 0UL
         }
         while SipAbi.ReadU64(CtrlRingBase + PicoLauncherProtocol.OffQuitGate) == 0UL {
@@ -371,11 +374,15 @@ public shared class PicoLibraryOsHost {
         }
 
         if sysno == 4UL || sysno == 6UL {
+            if !PicoVmSpace.IsValidGuestBuffer(arg1, 144UL) {
+                SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFF2UL)
+                return 0UL
+            }
             var k uint32 = 0U
             var ino uint64 = 0UL
             var sz uint64 = 0UL
             let st = PicoVfsClient.StatPath(arg0, out k, out ino, out sz)
-            if st == 0L && arg1 >= 0x10000UL {
+            if st == 0L {
                 WriteLinuxStatStruct(arg1, k, ino, sz)
                 SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
             } else {
@@ -385,7 +392,7 @@ public shared class PicoLibraryOsHost {
         }
 
         if sysno == 5UL {
-            if arg1 < 0x10000UL {
+            if !PicoVmSpace.IsValidGuestBuffer(arg1, 144UL) {
                 SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFF2UL)
                 return 0UL
             }
@@ -407,7 +414,7 @@ public shared class PicoLibraryOsHost {
         }
 
         if sysno == 7UL || sysno == 271UL {
-            if arg0 >= 0x10000UL && arg1 <= 64UL {
+            if arg1 <= 64UL && PicoVmSpace.IsValidGuestBuffer(arg0, arg1 * 8UL) {
                 var idx uint64 = 0UL
                 while idx < arg1 {
                     let ent = arg0 + (idx * 8UL)
@@ -453,7 +460,7 @@ public shared class PicoLibraryOsHost {
                 SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFEAUL)
                 return 0UL
             }
-            if arg2 >= 0x10000UL {
+            if PicoVmSpace.IsValidGuestBuffer(arg2, 32UL) {
                 SipAbi.MemZero(arg2, 32UL)
             }
             SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
@@ -461,12 +468,12 @@ public shared class PicoLibraryOsHost {
         }
 
         if sysno == 14UL {
-            if arg2 >= 0x10000UL {
-                let sz = if arg3 > 16UL {
-                    16UL
-                } else {
-                    arg3
-                }
+            let sz = if arg3 > 16UL {
+                16UL
+            } else {
+                arg3
+            }
+            if sz > 0UL && PicoVmSpace.IsValidGuestBuffer(arg2, sz) {
                 SipAbi.MemZero(arg2, sz)
             }
             SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
@@ -530,9 +537,19 @@ public shared class PicoLibraryOsHost {
             } else {
                 arg2
             }
-            if reqPtr >= 0x10000UL {
-                let sec = SipAbi.ReadU64(reqPtr + 0UL)
-                let nsec = SipAbi.ReadU64(reqPtr + 8UL)
+            if PicoVmSpace.IsValidGuestBuffer(reqPtr, 16UL) {
+                let rawSec = SipAbi.ReadU64(reqPtr + 0UL)
+                let rawNsec = SipAbi.ReadU64(reqPtr + 8UL)
+                let sec = if rawSec > 3600UL {
+                    3600UL
+                } else {
+                    rawSec
+                }
+                let nsec = if rawNsec > 999999999UL {
+                    999999999UL
+                } else {
+                    rawNsec
+                }
                 let delta = (sec * PlatformTscHz) + ((nsec * PlatformTscHz) / 1000000000UL)
                 if delta > 0UL {
                     PicoSyncTable.SleepUntilTsc(slot, PicoHostProgram.ReadTsc() + delta)
@@ -560,7 +577,7 @@ public shared class PicoLibraryOsHost {
         }
 
         if sysno == 63UL {
-            if arg0 >= 0x10000UL {
+            if PicoVmSpace.IsValidGuestBuffer(arg0, 390UL) {
                 WriteLinuxUname(arg0)
                 SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
             } else {
@@ -590,7 +607,7 @@ public shared class PicoLibraryOsHost {
         }
 
         if sysno == 79UL {
-            if arg0 >= 0x10000UL && arg1 >= 2UL {
+            if arg1 >= 2UL && PicoVmSpace.IsValidGuestBuffer(arg0, 2UL) {
                 SipAbi.WriteU8(arg0 + 0UL, 0x2FU)
                 SipAbi.WriteU8(arg0 + 1UL, 0U)
                 SipAbi.WriteU64(tfAddr + 0x00UL, 2UL)
@@ -621,7 +638,11 @@ public shared class PicoLibraryOsHost {
             } else {
                 arg3
             }
-            if pAddr >= 0x10000UL && bufAddr >= 0x10000UL && MatchProcSelfExe(pAddr) && bufLen >= 8UL {
+            if PicoVmSpace.IsValidGuestBuffer(pAddr, 16UL) && bufLen >= 8UL && PicoVmSpace.IsValidGuestBuffer(
+                bufAddr,
+                8UL
+            ) &&
+                MatchProcSelfExe(pAddr) {
                 SipAbi.WriteU64(bufAddr, 0x7070612F6E69622FUL)
                 SipAbi.WriteU64(tfAddr + 0x00UL, 8UL)
             } else {
@@ -647,11 +668,19 @@ public shared class PicoLibraryOsHost {
 
         if sysno == 158UL {
             if arg0 == 0x1002UL {
+                if arg1 >= PicoVmSpace.GuestVaCeiling {
+                    SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFEAUL)
+                    return 0UL
+                }
                 PicoHostProgram.WriteFsBase(arg1)
                 SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
                 return 0UL
             }
             if arg0 == 0x1003UL {
+                if !PicoVmSpace.IsValidGuestBuffer(arg1, 8UL) {
+                    SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFF2UL)
+                    return 0UL
+                }
                 SipAbi.WriteU64(arg1, PicoHostProgram.ReadFsBase())
                 SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
                 return 0UL
@@ -671,12 +700,12 @@ public shared class PicoLibraryOsHost {
         }
 
         if sysno == 204UL {
-            if arg2 >= 0x10000UL && arg1 >= 8UL {
-                let clearLen = if arg1 > 128UL {
-                    128UL
-                } else {
-                    arg1
-                }
+            let clearLen = if arg1 > 128UL {
+                128UL
+            } else {
+                arg1
+            }
+            if arg1 >= 8UL && PicoVmSpace.IsValidGuestBuffer(arg2, clearLen) {
                 SipAbi.MemZero(arg2, clearLen)
                 SipAbi.WriteU64(arg2, 0x0FUL)
                 SipAbi.WriteU64(tfAddr + 0x00UL, 8UL)
@@ -701,7 +730,7 @@ public shared class PicoLibraryOsHost {
         }
 
         if sysno == 228UL {
-            if arg1 < 0x10000UL {
+            if !PicoVmSpace.IsValidGuestBuffer(arg1, 16UL) {
                 SipAbi.WriteU64(tfAddr + 0x00UL, 0xFFFFFFFFFFFFFFF2UL)
                 return 0UL
             }
@@ -716,7 +745,7 @@ public shared class PicoLibraryOsHost {
         }
 
         if sysno == 229UL {
-            if arg1 >= 0x10000UL {
+            if PicoVmSpace.IsValidGuestBuffer(arg1, 16UL) {
                 SipAbi.WriteU64(arg1 + 0x00UL, 0UL)
                 SipAbi.WriteU64(arg1 + 0x08UL, 1UL)
             }
@@ -759,7 +788,7 @@ public shared class PicoLibraryOsHost {
         }
 
         if sysno == 302UL {
-            if arg3 >= 0x10000UL {
+            if PicoVmSpace.IsValidGuestBuffer(arg3, 16UL) {
                 let lim = if arg1 == 3UL {
                     2097152UL
                 } else if arg1 == 7UL {
@@ -855,19 +884,12 @@ public shared class PicoLibraryOsHost {
             PicoSyncTable.ReleaseSpinLock(0x10UL)
             return cur
         }
-        if reqEnd > _brkMappedEnd {
+        if reqEnd > _brkMappedEnd && reqEnd <= 0x0000003800000000UL {
             let growBytes = ((reqEnd - _brkMappedEnd) + 4095UL) & ElfPeGuestLoader.PageMask
             var brkVmo uint64 = 0UL
             var mapped uint64 = 0UL
-            if SipAbi.VmoCreate(growBytes, out brkVmo) == 0L && SipAbi.VmoMap(
-                0UL,
-                brkVmo,
-                _brkMappedEnd,
-                0UL,
-                growBytes,
-                SipAbi.ProtReadWrite,
-                out mapped
-            ) == 0L {
+            if growBytes > 0UL && growBytes <= 33554432UL && SipAbi.VmoCreate(growBytes, out brkVmo) == 0L &&
+                SipAbi.VmoMap(0UL, brkVmo, _brkMappedEnd, 0UL, growBytes, SipAbi.ProtReadWrite, out mapped) == 0L {
                 let start = _brkMappedEnd
                 _brkMappedEnd = _brkMappedEnd + growBytes
                 _brkCurrent = reqEnd
@@ -878,7 +900,7 @@ public shared class PicoLibraryOsHost {
             if brkVmo != 0UL {
                 let _ = SipAbi.CapRevoke(brkVmo, 1UL)
             }
-        } else if reqEnd >= PicoHostProgram.GuestBrkStart {
+        } else if reqEnd >= PicoHostProgram.GuestBrkStart && reqEnd <= _brkMappedEnd {
             _brkCurrent = reqEnd
         }
         let res = _brkCurrent
@@ -910,9 +932,19 @@ public shared class PicoLibraryOsHost {
                 0xFFFFFFFFU
             }
             var deadline = SipAbi.NoDeadline
-            if timeoutPtr >= 0x10000UL {
-                let sec = SipAbi.ReadU64(timeoutPtr + 0UL)
-                let nsec = SipAbi.ReadU64(timeoutPtr + 8UL)
+            if PicoVmSpace.IsValidGuestBuffer(timeoutPtr, 16UL) {
+                let rawSec = SipAbi.ReadU64(timeoutPtr + 0UL)
+                let rawNsec = SipAbi.ReadU64(timeoutPtr + 8UL)
+                let sec = if rawSec > 3600UL {
+                    3600UL
+                } else {
+                    rawSec
+                }
+                let nsec = if rawNsec > 999999999UL {
+                    999999999UL
+                } else {
+                    rawNsec
+                }
                 let delta = (sec * PlatformTscHz) + ((nsec * PlatformTscHz) / 1000000000UL)
                 deadline = if cmd == 9UL {
                     delta
@@ -940,7 +972,7 @@ public shared class PicoLibraryOsHost {
     /// @param iovCnt Count of iovec elements.
     /// @returns Total bytes transferred, or negative Linux errno.
     private func HandleLinuxReadvWritev(isWrite bool, fd uint64, iovAddr uint64, iovCnt uint64) int64 {
-        if iovAddr < 0x10000UL || iovCnt > 64UL {
+        if iovCnt > 64UL || !PicoVmSpace.IsValidGuestBuffer(iovAddr, iovCnt * 16UL) {
             return -22L
         }
         var total int64 = 0L
@@ -995,13 +1027,14 @@ public shared class PicoLibraryOsHost {
     /// @param flags AT_* flags.
     /// @returns 0 on success, or negative Linux errno.
     private func HandleLinuxNewfstatat(dirfd uint64, pathAddr uint64, statBuf uint64, flags uint64) int64 {
-        if statBuf < 0x10000UL {
+        if !PicoVmSpace.IsValidGuestBuffer(statBuf, 144UL) {
             return -14L
         }
         var k uint32 = 0U
         var ino uint64 = 0UL
         var sz uint64 = 0UL
-        if (flags & 0x1000UL) != 0UL && (pathAddr < 0x10000UL || SipAbi.ReadU8(pathAddr) == 0U) {
+        if (flags & 0x1000UL) != 0UL &&
+            (!PicoVmSpace.IsValidGuestBuffer(pathAddr, 1UL) || SipAbi.ReadU8(pathAddr) == 0U) {
             if dirfd <= 2UL {
                 WriteLinuxStatStruct(statBuf, PicoVfsClient.FdKindDevNull, dirfd + 1UL, 0UL)
                 return 0L
@@ -1027,13 +1060,14 @@ public shared class PicoLibraryOsHost {
     /// @param statxBuf Output struct statx buffer (256 bytes).
     /// @returns 0 on success, or negative Linux errno.
     private func HandleLinuxStatx(dirfd uint64, pathAddr uint64, flags uint64, statxBuf uint64) int64 {
-        if statxBuf < 0x10000UL {
+        if !PicoVmSpace.IsValidGuestBuffer(statxBuf, 256UL) {
             return -14L
         }
         var k uint32 = 0U
         var ino uint64 = 0UL
         var sz uint64 = 0UL
-        if (flags & 0x1000UL) != 0UL && (pathAddr < 0x10000UL || SipAbi.ReadU8(pathAddr) == 0U) {
+        if (flags & 0x1000UL) != 0UL &&
+            (!PicoVmSpace.IsValidGuestBuffer(pathAddr, 1UL) || SipAbi.ReadU8(pathAddr) == 0U) {
             if dirfd <= 2UL {
                 WriteLinuxStatxStruct(statxBuf, PicoVfsClient.FdKindDevNull, dirfd + 1UL, 0UL)
                 return 0L
@@ -1135,10 +1169,10 @@ public shared class PicoLibraryOsHost {
         let arg2 = SipAbi.ReadU64(tfAddr + 0x38UL)
 
         if ssn == 0x0031UL {
-            if arg0 >= 0x10000UL {
+            if PicoVmSpace.IsValidGuestBuffer(arg0, 8UL) {
                 SipAbi.WriteU64(arg0, PicoHostProgram.ReadTsc())
             }
-            if arg1 >= 0x10000UL {
+            if PicoVmSpace.IsValidGuestBuffer(arg1, 8UL) {
                 SipAbi.WriteU64(arg1, PlatformTscHz)
             }
             SipAbi.WriteU64(tfAddr + 0x00UL, 0UL)
@@ -1146,6 +1180,10 @@ public shared class PicoLibraryOsHost {
         }
 
         if ssn == 0x0018UL {
+            if !PicoVmSpace.IsValidGuestBuffer(arg1, 8UL) || !PicoVmSpace.IsValidGuestBuffer(arg2, 8UL) {
+                SipAbi.WriteU64(tfAddr + 0x00UL, 0xC0000005UL)
+                return 0UL
+            }
             let reqBytes = SipAbi.ReadU64(arg2)
             let alignedBytes = (reqBytes + 4095UL) & ElfPeGuestLoader.PageMask
             let addr = PicoVmSpace.AllocAnonymous(0UL, alignedBytes, false, SipAbi.ProtReadWrite)

@@ -29,6 +29,9 @@ public class DiskProvisionGuard {
     /// True once pre-existing foreign partition intervals have been locked from initial discovery.
     private var _foreignLocked bool
 
+    /// True when more than <see cref="MaxForeignPartitions"/> foreign partitions were observed, failing closed on all writes.
+    private var _foreignOverflow bool
+
     /// Initializes an empty provisioning guard prior to GPT inspection.
     public init() {
         ForeignFirst = [32]uint64{}
@@ -39,6 +42,7 @@ public class DiskProvisionGuard {
         BasaltFirst = 0UL
         BasaltLast = 0UL
         _foreignLocked = false
+        _foreignOverflow = false
     }
 
     /// Resets mutable ESP and BasaltFS partition bounds before a GPT scan while preserving locked foreign intervals once discovered.
@@ -49,6 +53,7 @@ public class DiskProvisionGuard {
         BasaltLast = 0UL
         if !_foreignLocked {
             ForeignCount = 0
+            _foreignOverflow = false
         }
     }
 
@@ -88,10 +93,14 @@ public class DiskProvisionGuard {
             }
             return
         }
-        if !_foreignLocked && ForeignCount < MaxForeignPartitions {
-            ForeignFirst[ForeignCount] = firstLba
-            ForeignLast[ForeignCount] = lastLba
-            ForeignCount = ForeignCount + 1
+        if !_foreignLocked {
+            if ForeignCount < MaxForeignPartitions {
+                ForeignFirst[ForeignCount] = firstLba
+                ForeignLast[ForeignCount] = lastLba
+                ForeignCount = ForeignCount + 1
+            } else {
+                _foreignOverflow = true
+            }
         }
     }
 
@@ -101,7 +110,8 @@ public class DiskProvisionGuard {
     /// @param totalSectors Total physical 512-byte sectors on the disk.
     /// @returns True when the write does not overlap any foreign partition and falls inside GPT metadata, an ESP, or a BasaltFS partition.
     public func IsWriteRangeAllowed(rawLba uint64, sectorCount uint64, totalSectors uint64) bool {
-        if sectorCount == 0UL ||
+        if _foreignOverflow ||
+            sectorCount == 0UL ||
             totalSectors < 68UL ||
             rawLba >= totalSectors ||
             sectorCount > (totalSectors - rawLba) {

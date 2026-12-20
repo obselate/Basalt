@@ -1043,20 +1043,12 @@ ChkAdvHandoffCodeStart:
     movk x20, #0x3344, lsl #16
     movk x20, #0x1122, lsl #32
     movk x20, #0xAA55, lsl #48
-    b .Lchk_a64_ho_go
-.Lchk_a64_ho_is_b:
-    ldr x19, [x21, #0x28]
-    movz x20, #0xBBCC
-    movk x20, #0x99AA, lsl #16
-    movk x20, #0x7788, lsl #32
-    movk x20, #0xBB66, lsl #48
-.Lchk_a64_ho_go:
     fmov d0, x20
     fmov d1, x20
     fmov d2, x20
     fmov d3, x20
     mov x22, #96
-.Lchk_a64_ho_loop:
+.Lchk_a64_ho_a_loop:
     mov x8, #5
     mov x0, x19
     blr x23
@@ -1083,19 +1075,13 @@ ChkAdvHandoffCodeStart:
     cmp x9, x20
     b.ne .Lchk_a64_ho_leak
     subs x22, x22, #1
-    b.ne .Lchk_a64_ho_loop
+    b.ne .Lchk_a64_ho_a_loop
     add x10, x21, #8
-.Lchk_a64_ho_inc:
+.Lchk_a64_ho_a_inc:
     ldaxr x11, [x10]
     add x11, x11, #1
     stlxr w12, x11, [x10]
-    cbnz w12, .Lchk_a64_ho_inc
-    movz x14, #0x5566
-    movk x14, #0x3344, lsl #16
-    movk x14, #0x1122, lsl #32
-    movk x14, #0xAA55, lsl #48
-    cmp x20, x14
-    b.ne .Lchk_a64_ho_done
+    cbnz w12, .Lchk_a64_ho_a_inc
 .Lchk_a64_ho_spin_kill:
     mov x8, #5
     mov x0, x19
@@ -1104,6 +1090,59 @@ ChkAdvHandoffCodeStart:
     mov x0, xzr
     blr x23
     b .Lchk_a64_ho_spin_kill
+.Lchk_a64_ho_is_b:
+    ldr x19, [x21, #0x28]
+    movz x20, #0xBBCC
+    movk x20, #0x99AA, lsl #16
+    movk x20, #0x7788, lsl #32
+    movk x20, #0xBB66, lsl #48
+    fmov d0, x20
+    fmov d1, x20
+    fmov d2, x20
+    fmov d3, x20
+    mov x22, #96
+.Lchk_a64_ho_b_loop:
+    mov x8, #9
+    mov x0, xzr
+    mov x1, x19
+    mov x2, #1
+    mov x3, xzr
+    mov x4, #-1
+    blr x23
+    fmov x9, d0
+    cmp x9, x20
+    b.ne .Lchk_a64_ho_leak
+    fmov x9, d1
+    cmp x9, x20
+    b.ne .Lchk_a64_ho_leak
+    mov x8, #5
+    mov x0, x19
+    blr x23
+    fmov x9, d0
+    cmp x9, x20
+    b.ne .Lchk_a64_ho_leak
+    fmov x9, d2
+    cmp x9, x20
+    b.ne .Lchk_a64_ho_leak
+    fmov x9, d3
+    cmp x9, x20
+    b.ne .Lchk_a64_ho_leak
+    subs x22, x22, #1
+    b.ne .Lchk_a64_ho_b_loop
+    mov x8, #9
+    mov x0, xzr
+    mov x1, x19
+    mov x2, #1
+    mov x3, xzr
+    mov x4, #-1
+    blr x23
+    add x10, x21, #8
+.Lchk_a64_ho_b_inc:
+    ldaxr x11, [x10]
+    add x11, x11, #1
+    stlxr w12, x11, [x10]
+    cbnz w12, .Lchk_a64_ho_b_inc
+    b .Lchk_a64_ho_done
 .Lchk_a64_ho_leak:
     movz x0, #0x0303
     movk x0, #0xDEAD, lsl #16

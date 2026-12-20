@@ -22,6 +22,9 @@ public class UartAnsiDecoder {
     /// Accumulated decimal CSI numeric parameter (for `ESC [ 1~`, `3~`, `4~`, `5~`, `6~`).
     private var _csiParam uint32 = 0U
 
+    /// Number of parameter/separator bytes consumed inside the active CSI sequence (capped at 16).
+    private var _csiLen uint32 = 0U
+
     /// Initializes a new decoder in the ground state.
     public init() { }
 
@@ -29,6 +32,7 @@ public class UartAnsiDecoder {
     public func Reset() void {
         _state = StateGround
         _csiParam = 0U
+        _csiLen = 0U
     }
 
     /// Feeds one raw serial RX byte into the VT100/ANSI state machine and returns a packed `InputNetworkProtocol` key event when complete.
@@ -69,9 +73,13 @@ public class UartAnsiDecoder {
         }
 
         if _state == StateEsc {
+            if b == 0x1BU {
+                return 0U
+            }
             if b == 91U {
                 _state = StateCsi
                 _csiParam = 0U
+                _csiLen = 0U
                 return 0U
             }
             if b == 79U {
@@ -83,6 +91,12 @@ public class UartAnsiDecoder {
         }
 
         if _state == StateSs3 {
+            if b == 0x1BU {
+                _state = StateEsc
+                _csiParam = 0U
+                _csiLen = 0U
+                return 0U
+            }
             _state = StateGround
             if b == 72U {
                 return InputNetworkProtocol.KeyHome
@@ -93,19 +107,35 @@ public class UartAnsiDecoder {
             return 0U
         }
 
+        if b == 0x1BU {
+            _state = StateEsc
+            _csiParam = 0U
+            _csiLen = 0U
+            return 0U
+        }
         if b >= 48U && b <= 57U {
+            _csiLen = _csiLen + 1U
+            if _csiLen > 16U {
+                Reset()
+                return 0U
+            }
             if _csiParam < 100U {
                 _csiParam = (_csiParam * 10U) + uint32(b - 48U)
             }
             return 0U
         }
         if b == 59U {
+            _csiLen = _csiLen + 1U
+            if _csiLen > 16U {
+                Reset()
+            }
             return 0U
         }
 
         let param = _csiParam
         _state = StateGround
         _csiParam = 0U
+        _csiLen = 0U
 
         if b == 65U {
             return InputNetworkProtocol.KeyUp

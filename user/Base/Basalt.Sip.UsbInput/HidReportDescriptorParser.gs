@@ -134,10 +134,13 @@ public shared class HidReportDescriptorParser {
             let hdr = uint32(SipAbi.ReadU8(descAddr + uint64(pos)))
             pos = pos + 1U
             if hdr == 0xFEU {
-                if pos + 2U > descLen {
+                if (descLen - pos) < 2U {
                     break
                 }
                 let longLen = uint32(SipAbi.ReadU8(descAddr + uint64(pos)))
+                if (2U + longLen) > (descLen - pos) {
+                    break
+                }
                 pos = pos + 2U + longLen
                 continue
             }
@@ -227,6 +230,10 @@ public shared class HidReportDescriptorParser {
                 usageMin = 0U
                 hasRange = false
             } else if tagType == 0x80U {
+                if reportSize > 64U || reportCount > 256U {
+                    outFmt.Reset()
+                    return false
+                }
                 let totalBits = reportSize * reportCount
                 let idSlot int32 = if curReportId < 16U {
                     int32(curReportId)
@@ -242,6 +249,10 @@ public shared class HidReportDescriptorParser {
                     }
                 }
                 let startBit = bitPos[idSlot]
+                if startBit > 8192U || totalBits > (8192U - startBit) {
+                    outFmt.Reset()
+                    return false
+                }
                 let isConst = (uVal & 1U) != 0U
                 let isVar = (uVal & 2U) != 0U
                 let isRel = (uVal & 4U) != 0U
@@ -360,7 +371,7 @@ public shared class HidReportDescriptorParser {
     /// @param bitCount Number of bits to read (1..32).
     /// @returns Extracted unsigned integer value, or 0 when out of bounds.
     public func ReadUnsignedBits(bufAddr uint64, byteLen uint32, bitOffset uint32, bitCount uint32) uint32 {
-        if bitCount == 0U || bitCount > 32U || (bitOffset + bitCount) > (byteLen * 8U) {
+        if bitCount == 0U || bitCount > 32U || (uint64(bitOffset) + uint64(bitCount)) > (uint64(byteLen) * 8UL) {
             return 0U
         }
         var res uint32 = 0U

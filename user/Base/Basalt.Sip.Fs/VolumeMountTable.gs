@@ -190,8 +190,8 @@ public class VolumeMountTable {
         var extRingVmo uint64 = 0UL
 
         if reqKind == SipServiceProtocol.MountFsKindExternal {
-            let gotEp = SipServiceProtocol.RecvHandleBlocking(ep, out extEp)
-            let gotRing = gotEp && SipServiceProtocol.RecvHandleBlocking(ep, out extRingVmo)
+            let gotEp = SipServiceProtocol.TryRecvHandleNonBlocking(ep, out extEp)
+            let gotRing = gotEp && SipServiceProtocol.TryRecvHandleNonBlocking(ep, out extRingVmo)
             if !gotRing {
                 if extEp != 0UL {
                     let _ = SipAbi.CapRevoke(extEp, 0UL)
@@ -202,7 +202,7 @@ public class VolumeMountTable {
                 return SipServiceProtocol.RpcErrInvalid
             }
         } else if isRam {
-            if !SipServiceProtocol.RecvHandleBlocking(ep, out ramVmo) || ramVmo == 0UL {
+            if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out ramVmo) || ramVmo == 0UL {
                 return SipServiceProtocol.RpcErrInvalid
             }
         }
@@ -831,7 +831,7 @@ public class VolumeMountTable {
         }
         if opCode == SipServiceProtocol.FsOpWriteFile {
             var srcGrant uint64 = 0UL
-            if !SipServiceProtocol.RecvHandleBlocking(ep, out srcGrant) {
+            if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out srcGrant) {
                 return SipServiceProtocol.RpcErrInvalid
             }
             if !canWrite || !validSlot || isRo || _fsKind[slot] != SipServiceProtocol.MountFsKindBasaltFs {
@@ -902,7 +902,7 @@ public class VolumeMountTable {
         }
         if opCode == SipServiceProtocol.FsOpListDir || opCode == SipServiceProtocol.FsOpListDirUtf8 {
             var outGrant uint64 = 0UL
-            if !SipServiceProtocol.RecvHandleBlocking(ep, out outGrant) {
+            if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out outGrant) {
                 return SipServiceProtocol.RpcErrInvalid
             }
             if !canRead || !validSlot {
@@ -923,7 +923,7 @@ public class VolumeMountTable {
         }
         if opCode == SipServiceProtocol.FsOpReadRange {
             var outGrant uint64 = 0UL
-            if !SipServiceProtocol.RecvHandleBlocking(ep, out outGrant) {
+            if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out outGrant) {
                 return SipServiceProtocol.RpcErrInvalid
             }
             if !canRead || !validSlot {
@@ -1030,7 +1030,7 @@ public class VolumeMountTable {
         let slotWritable = isBfs && _readOnly[slot] == 0U
         if opCode == SipServiceProtocol.FsOpWriteStreamChunk {
             var chunkGrant uint64 = 0UL
-            if !SipServiceProtocol.RecvHandleBlocking(ep, out chunkGrant) {
+            if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out chunkGrant) {
                 return SipServiceProtocol.RpcErrInvalid
             }
             if !canWrite || !slotWritable {
