@@ -926,16 +926,16 @@ namespace Basalt.Kernel.Ipc
             uint readSeq = KernelPlatform.AtomicLoadAcquireU32(readSeqPtr);
             uint pending = writeSeq - readSeq;
 
+            ulong* pktWords = stackalloc ulong[2];
             if (b->HasLastSeq != 0 && pending > 0u && pending <= capacity)
             {
                 uint age = writeSeq - b->LastWriteSeq;
                 if (age > 0u && age <= pending)
                 {
                     ulong prevOff = RingHeaderBytes + ((ulong)(b->LastWriteSeq & capMask) * PacketStride);
-                    EventPortPacket existing = default;
-                    if (VmoStore.ReadBytesByIdLocked(portEp->RingVmoId, prevOff, (byte*)&existing, (ulong)sizeof(EventPortPacket)) == KernelStatus.Ok &&
-                        existing.UserKey == b->UserKey &&
-                        (existing.Events & (uint)events) == (uint)events)
+                    if (VmoStore.ReadBytesByIdLocked(portEp->RingVmoId, prevOff, (byte*)pktWords, PacketStride) == KernelStatus.Ok &&
+                        pktWords[0] == b->UserKey &&
+                        ((uint)pktWords[1] & (uint)events) == (uint)events)
                     {
                         portEp->SignalPending = 1u;
                         return true;
@@ -952,14 +952,10 @@ namespace Basalt.Kernel.Ipc
                 return true;
             }
 
-            EventPortPacket pkt = new EventPortPacket
-            {
-                UserKey = b->UserKey,
-                Events = (uint)events,
-                Reserved = 0u
-            };
+            pktWords[0] = b->UserKey;
+            pktWords[1] = (ulong)(uint)events;
             ulong slotOff = RingHeaderBytes + ((ulong)(writeSeq & capMask) * PacketStride);
-            if (VmoStore.WriteBytesByIdLocked(portEp->RingVmoId, slotOff, (byte*)&pkt, (ulong)sizeof(EventPortPacket)) != KernelStatus.Ok)
+            if (VmoStore.WriteBytesByIdLocked(portEp->RingVmoId, slotOff, (byte*)pktWords, PacketStride) != KernelStatus.Ok)
             {
                 return false;
             }
@@ -1029,16 +1025,22 @@ namespace Basalt.Kernel.Ipc
             }
             PortBinding* b = GetBindingPtr(id);
             _freeHead = b->NextOnObject;
-            *b = default;
             b->Active = 1u;
             b->OwnerTaskId = ownerTaskId;
             b->PortEndpointId = portEpId;
             b->PortEndpointGen = portEpGen;
             b->WatchedKind = (byte)kind;
             b->EventMask = (byte)eventMask;
+            b->HasLastSeq = 0;
+            b->Pad0 = 0;
             b->WatchedObjectId = objectId;
             b->WatchedTargetGen = targetGen;
+            b->LastWriteSeq = 0u;
             b->UserKey = userKey;
+            b->PrevOnObject = 0u;
+            b->PrevOnPort = 0u;
+            b->Pad1 = 0u;
+            b->Pad2 = 0u;
 
             uint oldObjHead = *objHead;
             b->NextOnObject = oldObjHead;
@@ -1117,8 +1119,24 @@ namespace Basalt.Kernel.Ipc
                 GetBindingPtr(b->NextOnPort)->PrevOnPort = b->PrevOnPort;
             }
 
-            *b = default;
+            b->Active = 0u;
+            b->OwnerTaskId = 0u;
+            b->PortEndpointId = 0u;
+            b->PortEndpointGen = 0u;
+            b->WatchedKind = 0;
+            b->EventMask = 0;
+            b->HasLastSeq = 0;
+            b->Pad0 = 0;
+            b->WatchedObjectId = 0u;
+            b->WatchedTargetGen = 0u;
+            b->LastWriteSeq = 0u;
+            b->UserKey = 0ul;
+            b->PrevOnObject = 0u;
             b->NextOnObject = _freeHead;
+            b->PrevOnPort = 0u;
+            b->NextOnPort = 0u;
+            b->Pad1 = 0u;
+            b->Pad2 = 0u;
             _freeHead = bindingId;
             if (_activeBindingCount > 0u)
             {

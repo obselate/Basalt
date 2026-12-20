@@ -596,7 +596,7 @@ namespace Basalt.Sdk
             }
 
             IServiceLifecycleHandler lifecycle = handler as IServiceLifecycleHandler;
-            EventPortPacket[] packets = new EventPortPacket[64];
+            EventPortPacket[] packetStorage = new EventPortPacket[64];
             bool needFullScan = true;
 
             while (_running)
@@ -624,6 +624,12 @@ namespace Basalt.Sdk
                         {
                             continue;
                         }
+                        if (BasaltAbi.FastChannelPoll(_clientEps[c]) == (long)BasaltStatus.PeerClosed)
+                        {
+                            CloseClientSlot(c, handler);
+                            didWork = true;
+                            continue;
+                        }
                         if (DrainClient(c, handler, out bool hitCap))
                         {
                             didWork = true;
@@ -648,7 +654,7 @@ namespace Basalt.Sdk
                 ulong timeoutTicks = PollIntervalMs > 0UL
                     ? (TscHz / 1000UL) * PollIntervalMs
                     : BasaltAbi.NoDeadline;
-                BasaltStatus wSt = _eventPort.Wait(timeoutTicks, packets.AsSpan(), out int pktCount, out bool overflowed);
+                BasaltStatus wSt = WaitEventPortBatch(timeoutTicks, packetStorage, out int pktCount, out bool overflowed);
                 if (wSt == BasaltStatus.PeerClosed)
                 {
                     break;
@@ -666,8 +672,8 @@ namespace Basalt.Sdk
                     needFullScan = true;
                     for (int i = 0; i < pktCount && _running; i++)
                     {
-                        ulong key = packets[i].UserKey;
-                        PortEvents ev = (PortEvents)packets[i].Events;
+                        ulong key = packetStorage[i].UserKey;
+                        PortEvents ev = (PortEvents)packetStorage[i].Events;
                         if ((key & KeyCategoryMask) == KeyExtraBase &&
                             (ev & (PortEvents.PeerClosed | PortEvents.Revoked | PortEvents.HandleMoved)) != 0)
                         {
@@ -684,15 +690,23 @@ namespace Basalt.Sdk
 
                 for (int i = 0; i < pktCount && _running; i++)
                 {
-                    ulong key = packets[i].UserKey;
-                    PortEvents ev = (PortEvents)packets[i].Events;
+                    ulong key = packetStorage[i].UserKey;
+                    PortEvents ev = (PortEvents)packetStorage[i].Events;
                     if (key == KeyCtrl)
                     {
-                        _ = DrainSupervisorControl(lifecycle);
-                        if (_running && (ev & (PortEvents.PeerClosed | PortEvents.Revoked)) != 0 &&
+                        if ((ev & (PortEvents.PeerClosed | PortEvents.Revoked)) != 0 &&
                             BasaltAbi.FastChannelPoll(_ctrlEp) == (long)BasaltStatus.PeerClosed)
                         {
                             _running = false;
+                        }
+                        else
+                        {
+                            _ = DrainSupervisorControl(lifecycle);
+                            if (_running && (ev & (PortEvents.PeerClosed | PortEvents.Revoked)) != 0 &&
+                                BasaltAbi.FastChannelPoll(_ctrlEp) == (long)BasaltStatus.PeerClosed)
+                            {
+                                _running = false;
+                            }
                         }
                     }
                     else if ((key & KeyCategoryMask) == KeyClientBase)
@@ -700,14 +714,19 @@ namespace Basalt.Sdk
                         int slot = (int)(key & 0xFFFFFFFFUL);
                         if (slot >= 0 && slot < _clientEps.Length && _clientEps[slot] != 0UL)
                         {
+                            if ((ev & (PortEvents.PeerClosed | PortEvents.Revoked | PortEvents.HandleMoved)) != 0 ||
+                                BasaltAbi.FastChannelPoll(_clientEps[slot]) == (long)BasaltStatus.PeerClosed)
+                            {
+                                CloseClientSlot(slot, handler);
+                                continue;
+                            }
                             _ = DrainClient(slot, handler, out bool hitCap);
                             if (hitCap)
                             {
                                 needFullScan = true;
                             }
                             if (_clientEps[slot] != 0UL &&
-                                ((ev & (PortEvents.PeerClosed | PortEvents.Revoked | PortEvents.HandleMoved)) != 0 ||
-                                 BasaltAbi.FastChannelPoll(_clientEps[slot]) == (long)BasaltStatus.PeerClosed))
+                                BasaltAbi.FastChannelPoll(_clientEps[slot]) == (long)BasaltStatus.PeerClosed)
                             {
                                 CloseClientSlot(slot, handler);
                             }
@@ -726,6 +745,24 @@ namespace Basalt.Sdk
                         }
                     }
                 }
+            }
+        }
+
+        /// <summary>Waits on <see cref="_eventPort"/> using a ZeroCore-compatible pinned pointer span over <paramref name="packetStorage"/>.</summary>
+        /// <param name="timeoutTicks">Relative TSC timeout or <see cref="BasaltAbi.NoDeadline"/>.</param>
+        /// <param name="packetStorage">Reusable destination packet array.</param>
+        /// <param name="pktCount">Receives the number of drained packets.</param>
+        /// <param name="overflowed">Receives true when Ring 0 flagged a port ring overflow.</param>
+        /// <returns>Signed <see cref="BasaltStatus"/> code.</returns>
+        private unsafe BasaltStatus WaitEventPortBatch(
+            ulong timeoutTicks,
+            EventPortPacket[] packetStorage,
+            out int pktCount,
+            out bool overflowed)
+        {
+            fixed (EventPortPacket* p = packetStorage)
+            {
+                return _eventPort.Wait(timeoutTicks, new Span<EventPortPacket>(p, packetStorage.Length), out pktCount, out overflowed);
             }
         }
 

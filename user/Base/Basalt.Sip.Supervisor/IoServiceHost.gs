@@ -343,7 +343,13 @@ public shared class IoServiceHost {
     /// @param isAdmin True to authorize read-only admin disk layout inspection on the accepted session.
     /// @param callerCapMask Supervisor-stamped caller capability mask passed in `arg0`.
     /// @returns RpcOk when XHCI.EXE accepted the USB mass-storage client session.
-    public func AcceptUsbBlockClient(serverEp uint64, serverRingGrant uint64, reqId uint64, isAdmin bool, callerCapMask uint64) int32 {
+    public func AcceptUsbBlockClient(
+        serverEp uint64,
+        serverRingGrant uint64,
+        reqId uint64,
+        isAdmin bool,
+        callerCapMask uint64
+    ) int32 {
         if UsbHealthy == 0U || UsbMassStorageReady == 0U || _usbCtrlEp == 0UL {
             let _ = SipAbi.CapRevoke(serverEp, 0UL)
             let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
