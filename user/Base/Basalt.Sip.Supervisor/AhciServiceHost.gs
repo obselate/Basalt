@@ -153,7 +153,13 @@ public shared class AhciServiceHost {
     /// @param isAdmin True to authorize admin provisioning on the accepted session.
     /// @param callerCapMask Supervisor-stamped caller capability mask passed in `arg0`.
     /// @returns RpcOk when AHCI.EXE accepted the client session.
-    public func AcceptAhciClient(serverEp uint64, serverRingGrant uint64, reqId uint64, isAdmin bool, callerCapMask uint64) int32 {
+    public func AcceptAhciClient(
+        serverEp uint64,
+        serverRingGrant uint64,
+        reqId uint64,
+        isAdmin bool,
+        callerCapMask uint64
+    ) int32 {
         if AhciHealthy == 0U || (!isAdmin && AhciDiskReady == 0U) || _ahciCtrlEp == 0UL {
             let _ = SipAbi.CapRevoke(serverEp, 0UL)
             let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)

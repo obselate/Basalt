@@ -403,20 +403,8 @@ namespace Basalt.Sip.Runtime
             }
 
             uint cellIndex = (uint)(cellByteOff >> 4);
-            byte* infoPtr = _dispatchCellInfoStart;
-            uint arrHdr = DecodeUnsigned(ref infoPtr);
-            uint numElements = arrHdr >> 2;
-            uint elemIdxSize = arrHdr & 3u;
-            if (cellIndex >= numElements)
-            {
-                ThrowHelpers.ThrowInvalidCastException();
-            }
-
-            uint relEntryOff = elemIdxSize == 0u
-                ? infoPtr[cellIndex]
-                : (elemIdxSize == 1u ? ((ushort*)infoPtr)[cellIndex] : ((uint*)infoPtr)[cellIndex]);
-            byte* entryPtr = infoPtr + relEntryOff;
-            if ((nuint)(entryPtr - _dispatchCellInfoStart) >= _dispatchCellInfoBytes)
+            byte* entryPtr = ResolveNativeArrayEntry(_dispatchCellInfoStart, _dispatchCellInfoBytes, cellIndex);
+            if (entryPtr == null)
             {
                 ThrowHelpers.ThrowInvalidCastException();
             }
@@ -444,6 +432,73 @@ namespace Basalt.Sip.Runtime
                 cell->CachedMethodTable = objMt;
             }
             return target;
+        }
+
+        /// <summary>Resolves element <paramref name="index"/> inside a ReadyToRun NativeArray (16-element binary-tree blocks).</summary>
+        /// <param name="tableStart">Start pointer of the serialized NativeArray section.</param>
+        /// <param name="tableBytes">Byte length of the serialized NativeArray section.</param>
+        /// <param name="index">Zero-based logical element index to locate.</param>
+        /// <returns>Pointer to the element payload bytes, or null when absent or out of bounds.</returns>
+        private static byte* ResolveNativeArrayEntry(byte* tableStart, uint tableBytes, uint index)
+        {
+            if (tableStart == null || tableBytes == 0u)
+            {
+                return null;
+            }
+            byte* tableEnd = tableStart + tableBytes;
+            byte* basePtr = tableStart;
+            uint arrHdr = DecodeUnsigned(ref basePtr);
+            uint numElements = arrHdr >> 2;
+            uint elemIdxSize = arrHdr & 3u;
+            if (index >= numElements || elemIdxSize > 2u || basePtr >= tableEnd)
+            {
+                return null;
+            }
+
+            uint blockIndex = index >> 4;
+            uint stride = 1u << (int)elemIdxSize;
+            ulong indexByteOff = (ulong)blockIndex * stride;
+            if (indexByteOff + stride > (ulong)(tableEnd - basePtr))
+            {
+                return null;
+            }
+
+            uint blockOff = elemIdxSize == 0u
+                ? basePtr[indexByteOff]
+                : (elemIdxSize == 1u ? *(ushort*)(basePtr + indexByteOff) : *(uint*)(basePtr + indexByteOff));
+            byte* cur = basePtr + blockOff;
+
+            for (uint bit = 8u; bit > 0u; bit >>= 1)
+            {
+                if (cur < basePtr || cur >= tableEnd)
+                {
+                    return null;
+                }
+                byte* next = cur;
+                uint val = DecodeUnsigned(ref next);
+                if ((index & bit) != 0u)
+                {
+                    if ((val & 2u) != 0u)
+                    {
+                        cur = cur + (val >> 2);
+                        continue;
+                    }
+                }
+                else if ((val & 1u) != 0u)
+                {
+                    cur = next;
+                    continue;
+                }
+
+                if ((val & 3u) != 0u || (val >> 2) != (index & 15u))
+                {
+                    return null;
+                }
+                cur = next;
+                break;
+            }
+
+            return cur >= basePtr && cur < tableEnd ? cur : null;
         }
 
         /// <summary>Decodes one variable-length unsigned NativeFormat integer and advances <paramref name="p"/>.</summary>

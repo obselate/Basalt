@@ -1,48 +1,48 @@
 package Basalt.Sip.GpuDriver
 
+import Basalt.Sdk
+import Basalt.Sdk.Abi
+import Basalt.Sdk.Driver
 import Basalt.Sip.Common
 import System.Runtime.InteropServices
 
-/// Multi-client Ring-3 G# Vulkan GPU driver capsule serving GPU.VK over zero-copy session rings, VT-d DMA, MSI-X, and GOP WC scanout.
-public shared class GpuDriverProgram {
-    /// Maximum concurrent client sessions supported by GPUDRV.EXE.
-    private const MaxClients int32 = 15
-
-    /// Maximum client RPC requests processed per session per service loop iteration to prevent starvation.
-    private const MaxRequestsPerTurn int32 = 16
+/// Request and lifecycle handler serving GPU.VK client RPCs over <see cref="BasaltServiceHost"/> and Ring-0 Call 9 Event Ports.
+public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycleHandler {
+    /// Initial dynamically growable per-client command buffer table capacity.
+    private const InitialClientCapacity int32 = 16
 
     /// Maximum concurrently registered Vulkan timeline semaphore VMOs.
     private const MaxTimelines int32 = 64
 
-    /// Virtual mapping base for the 4 KB Supervisor control session ring.
-    private const CtrlRingVaddr uint64 = 0x0000008001000000UL
-
-    /// Virtual mapping base for the 4 KB WaitSetWait handle array VMO.
-    private const WaitArrayVaddr uint64 = 0x0000008001010000UL
-
-    /// Virtual mapping base for client session ring VMOs (4 KB per client).
-    private const ClientRingBase uint64 = 0x0000008001100000UL
-
-    /// Virtual mapping base for per-session Vulkan command buffer VMOs (64 KB per client).
-    private const ClientCmdBase uint64 = 0x0000008001200000UL
-
     /// Virtual mapping base for shared 4 KB Vulkan timeline semaphore VMOs (4 KB per semaphore).
     private const TimelineBase uint64 = 0x0000008001300000UL
 
-    /// Per-client session active flags.
-    private var _clientActive[]uint32 = [15]uint32{}
+    /// True once <see cref="ShutdownHardwareAndResources"/> has run cleanly.
+    public var HardwareShutDown bool = false
 
-    /// Per-client channel endpoint handles.
-    private var _clientEp[]uint64 = [15]uint64{}
+    /// Initializes a new GPU.VK service request handler.
+    public init() { }
 
-    /// Per-client 4 KB session ring VMO grants.
-    private var _clientRingVmo[]uint64 = [15]uint64{}
+    /// Active leased VirtIO-GPU PCIe device wrapper, or nil when absent.
+    private var _virtioPcie PcieDevice? = nil
+
+    /// Active leased vendor PCIe GPU device wrapper (AMD, Intel, or NVIDIA), or nil when absent.
+    private var _vendorPcie PcieDevice? = nil
+
+    /// Active leased UEFI GOP WC framebuffer wrapper, or nil when absent.
+    private var _gopFb GopFramebuffer? = nil
+
+    /// Current allocated capacity of per-client command buffer arrays.
+    private var _cmdCap int32 = 16
 
     /// Per-client registered command buffer VMO grants.
-    private var _clientCmdVmo[]uint64 = [15]uint64{}
+    private var _clientCmdVmo[]uint64 = [16]uint64{}
+
+    /// Per-client mapped virtual base addresses allocated via <see cref="BasaltVaAllocator"/> for command buffer VMOs.
+    private var _clientCmdAddr[]uint64 = [16]uint64{}
 
     /// Per-client registered command buffer byte lengths.
-    private var _clientCmdBytes[]uint64 = [15]uint64{}
+    private var _clientCmdBytes[]uint64 = [16]uint64{}
 
     /// Per-timeline semaphore active flags.
     private var _tlActive[]uint32 = [64]uint32{}
@@ -56,465 +56,436 @@ public shared class GpuDriverProgram {
     /// Cumulative presented frame count across all clients.
     private var _presentedFrames uint64 = 0UL
 
-    /// Primary SIP entry point invoked by SipStart with the Supervisor control channel endpoint in slot 0.
-    /// @param ctrlEp Packed Supervisor control channel endpoint handle.
-    /// @param reserved Unused secondary entry argument.
-    @UnmanagedCallersOnly(EntryPoint: "SipMain")
-    public func Main(ctrlEp uint64, reserved uint64) void {
-        let _ = reserved
-        var ctrlRingVmo uint64 = 0UL
-        if !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out ctrlRingVmo) {
-            return
+    /// Acquires UEFI GOP and PCIe Class 0x03 display devices via <paramref name="directory"/> and initializes GPU hardware backends.
+    /// @param directory Connected Supervisor SUP.DIR service session.
+    /// @param outErrCode Receives a diagnostic failure code on initialization failure, or 0 on success.
+    /// @returns True when at least one hardware scanout backend initialized cleanly.
+    public func InitializeHardware(directory ServiceSession?, out outErrCode uint64) bool {
+        outErrCode = 0UL
+        _presentedFrames = 0UL
+        if directory == nil {
+            outErrCode = 0xDEAD3C01UL
+            return false
         }
 
-        var mapped uint64 = 0UL
-        if SipAbi.VmoMap(0UL, ctrlRingVmo, CtrlRingVaddr, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L {
-            let _ = SipAbi.CapRevoke(ctrlRingVmo, 1UL)
-            return
+        var gop GopFramebuffer? = nil
+        if GopFramebuffer.TryAcquire(directory, out gop) == SipServiceProtocol.RpcOk && gop != nil {
+            _gopFb = gop
         }
 
-        SipAbi.MemoryFence()
-        let hasDevCap = SipAbi.ReadU64(CtrlRingVaddr + 0x08UL)
-        let gopByteLen = SipAbi.ReadU64(CtrlRingVaddr + 0x20UL)
-        let gopDims = SipAbi.ReadU64(CtrlRingVaddr + 0x28UL)
-        let gopFmtStride = SipAbi.ReadU64(CtrlRingVaddr + 0x30UL)
-        let hasVendorDevCap = SipAbi.ReadU64(CtrlRingVaddr + 0x38UL)
-        let vendorIdsAndMsix = SipAbi.ReadU64(CtrlRingVaddr + 0x40UL)
-        let vendorMmioBar = SipAbi.ReadU64(CtrlRingVaddr + 0x48UL)
-        let vendorVramBar = SipAbi.ReadU64(CtrlRingVaddr + 0x50UL)
-        let vendorBar0Phys = SipAbi.ReadU64(CtrlRingVaddr + 0x58UL)
-        let gopPhysBase = SipAbi.ReadU64(CtrlRingVaddr + 0x60UL)
-        let gopWidth = uint32(gopDims & 0xFFFFFFFFUL)
-        let gopHeight = uint32(gopDims >> 32)
-        let gopStride = uint32(gopFmtStride & 0xFFFFFFFFUL)
-        let gopFormat = uint32(gopFmtStride >> 32)
+        let gopVmo = if let fb = _gopFb {
+            fb.Handle
+        } else {
+            0UL
+        }
+        let gopByteLen = if let fb = _gopFb {
+            fb.ByteLength
+        } else {
+            0UL
+        }
+        let gopPhysBase = if let fb = _gopFb {
+            fb.PhysicalBase
+        } else {
+            0UL
+        }
+        let gopWidth = if let fb = _gopFb {
+            fb.Width
+        } else {
+            0U
+        }
+        let gopHeight = if let fb = _gopFb {
+            fb.Height
+        } else {
+            0U
+        }
+        let gopStride = if let fb = _gopFb {
+            fb.PixelsPerScanLine
+        } else {
+            0U
+        }
+        let gopFormat = if let fb = _gopFb {
+            fb.PixelFormat
+        } else {
+            1U
+        }
 
-        var devCap uint64 = 0UL
-        if hasDevCap != 0UL {
-            if !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out devCap) {
-                SignalFailureAndCleanup(ctrlEp, ctrlRingVmo, 0UL, 0xDEAD3C01UL)
-                return
+        var virtioDev PcieDevice? = nil
+        if PcieDevice.TryAcquire(
+            directory,
+            0x030000U,
+            PciClassMatchMode.BaseClass8Bit,
+            0x10501AF4U,
+            out virtioDev
+        ) == SipServiceProtocol.RpcOk &&
+            virtioDev != nil {
+            if virtioDev.GetBarSize(4U) >= 0x4000UL && virtioDev.MsixVectorCount >= 2U {
+                _virtioPcie = virtioDev
+            } else {
+                virtioDev.Dispose()
             }
         }
 
-        var vendorDevCap uint64 = 0UL
-        if hasVendorDevCap != 0UL {
-            if !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out vendorDevCap) {
-                if devCap != 0UL {
-                    let _ = SipAbi.CapRevoke(devCap, 0UL)
+        var vendorDev PcieDevice? = nil
+        if !TryAcquireVendorGpu(directory, VulkanCapsuleProtocol.PciVendorAmd, out vendorDev) {
+            if !TryAcquireVendorGpu(directory, VulkanCapsuleProtocol.PciVendorIntel, out vendorDev) {
+                let _ = TryAcquireVendorGpu(directory, VulkanCapsuleProtocol.PciVendorNvidia, out vendorDev)
+            }
+        }
+        if let vDev = vendorDev {
+            if TryExtractVendorGpuBars(vDev, out var mmioBar, out var vramBar, out var vramPhys) {
+                _vendorPcie = vDev
+                let vendorIdsAndMsix = uint64(vDev.VendorDeviceId) | (uint64(vDev.MsixVectorCount) << 32)
+                if !VendorPcieGpuDevice.Initialize(
+                    vDev.Handle,
+                    vendorIdsAndMsix,
+                    mmioBar,
+                    vramBar,
+                    vramPhys,
+                    gopPhysBase,
+                    gopWidth,
+                    gopHeight,
+                    gopStride,
+                    gopFormat
+                ) {
+                    outErrCode = if VendorPcieGpuDevice.LastInitError != 0UL {
+                        VendorPcieGpuDevice.LastInitError
+                    } else {
+                        0xDEAD3C60UL
+                    }
+                    ShutdownHardwareAndResources()
+                    return false
                 }
-                SignalFailureAndCleanup(ctrlEp, ctrlRingVmo, 0UL, 0xDEAD3C05UL)
-                return
+            } else {
+                vDev.Dispose()
             }
         }
 
-        var gopVmo uint64 = 0UL
-        if gopByteLen > 0UL {
-            if !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out gopVmo) {
-                if devCap != 0UL {
-                    let _ = SipAbi.CapRevoke(devCap, 0UL)
-                }
-                if vendorDevCap != 0UL {
-                    let _ = SipAbi.CapRevoke(vendorDevCap, 0UL)
-                }
-                SignalFailureAndCleanup(ctrlEp, ctrlRingVmo, 0UL, 0xDEAD3C02UL)
-                return
-            }
+        let virtioHandle = if let vp = _virtioPcie {
+            vp.Handle
+        } else {
+            0UL
         }
-
-        var waitVmo uint64 = 0UL
-        var waitOk bool = SipAbi.VmoCreate(4096UL, out waitVmo) == 0L
-        if waitOk {
-            waitOk = SipAbi.VmoMap(0UL, waitVmo, WaitArrayVaddr, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) == 0L
-        }
-        if !waitOk {
-            if devCap != 0UL {
-                let _ = SipAbi.CapRevoke(devCap, 0UL)
-            }
-            if vendorDevCap != 0UL {
-                let _ = SipAbi.CapRevoke(vendorDevCap, 0UL)
-            }
-            if gopVmo != 0UL {
-                let _ = SipAbi.CapRevoke(gopVmo, 1UL)
-            }
-            SignalFailureAndCleanup(ctrlEp, ctrlRingVmo, waitVmo, 0xDEAD3C03UL)
-            return
-        }
-
-        if vendorDevCap != 0UL {
-            if !VendorPcieGpuDevice.Initialize(
-                vendorDevCap,
-                vendorIdsAndMsix,
-                vendorMmioBar,
-                vendorVramBar,
-                vendorBar0Phys,
-                gopPhysBase,
-                gopWidth,
-                gopHeight,
-                gopStride,
-                gopFormat
-            ) {
-                let vErr = if VendorPcieGpuDevice.LastInitError != 0UL {
-                    VendorPcieGpuDevice.LastInitError
-                } else {
-                    0xDEAD3C60UL
-                }
-                VendorPcieGpuDevice.ShutdownHardware()
-                if devCap != 0UL {
-                    let _ = SipAbi.CapRevoke(devCap, 0UL)
-                }
-                if gopVmo != 0UL {
-                    let _ = SipAbi.CapRevoke(gopVmo, 1UL)
-                }
-                SignalFailureAndCleanup(ctrlEp, ctrlRingVmo, waitVmo, vErr)
-                return
-            }
-        }
-
-        let virtioOk = VirtioGpuDevice.Initialize(devCap, gopVmo, gopByteLen, gopWidth, gopHeight, gopStride, gopFormat)
+        let virtioOk = VirtioGpuDevice.Initialize(
+            virtioHandle,
+            gopVmo,
+            gopByteLen,
+            gopWidth,
+            gopHeight,
+            gopStride,
+            gopFormat
+        )
         if !virtioOk && !VendorPcieGpuDevice.IsActive {
-            let errCode = if VirtioGpuDevice.LastInitError != 0UL {
+            outErrCode = if VirtioGpuDevice.LastInitError != 0UL {
                 VirtioGpuDevice.LastInitError
             } else {
                 0xDEAD3C04UL
             }
-            VirtioGpuDevice.ShutdownHardware()
-            VendorPcieGpuDevice.ShutdownHardware()
-            SignalFailureAndCleanup(ctrlEp, ctrlRingVmo, waitVmo, errCode)
-            return
+            ShutdownHardwareAndResources()
+            return false
         }
-
-        let startupBackend = if VirtioGpuDevice.BackendKind != VulkanCapsuleProtocol.GpuBackendVirtioVtd &&
-            VendorPcieGpuDevice.IsActive {
-            VulkanCapsuleProtocol.GpuBackendVendorPcie
-        } else {
-            VirtioGpuDevice.BackendKind
-        }
-
-        _presentedFrames = 0UL
-        SipServiceProtocol.InitSessionRing(CtrlRingVaddr, 1U)
-        SipAbi.WriteU64(CtrlRingVaddr + 0x20UL, 1UL)
-        SipAbi.WriteU64(CtrlRingVaddr + 0x28UL, uint64(startupBackend))
-        SipAbi.MemoryFence()
-        let _ = SipAbi.RingSignal(ctrlEp)
-
-        var running = true
-        var hardwareShutDown = false
-        while running {
-            var didWork = false
-            var op uint32 = 0U
-            var fl uint32 = 0U
-            var reqId uint64 = 0UL
-            var a0 uint64 = 0UL
-            var a1 uint64 = 0UL
-            var a2 uint64 = 0UL
-            var a3 uint64 = 0UL
-            var n0 uint64 = 0UL
-            var n1 uint64 = 0UL
-            while SipServiceProtocol.TryPopRequest(
-                CtrlRingVaddr,
-                out op,
-                out fl,
-                out reqId,
-                out a0,
-                out a1,
-                out a2,
-                out a3,
-                out n0,
-                out n1
-            ) {
-                didWork = true
-                if op == SipServiceProtocol.CtrlOpAcceptClient {
-                    let st = AcceptClientSession(ctrlEp)
-                    let _ = SipServiceProtocol.PushResponseAndSignal(
-                        ctrlEp,
-                        CtrlRingVaddr,
-                        st,
-                        reqId,
-                        0UL,
-                        0UL,
-                        0UL,
-                        0UL
-                    )
-                } else if op == SipServiceProtocol.CtrlOpShutdown {
-                    CloseAllClients()
-                    VulkanCommandProcessor.UnregisterAllForSession(-1)
-                    CloseAllTimelines(-1)
-                    VendorPcieGpuDevice.ShutdownHardware()
-                    VirtioGpuDevice.ShutdownHardware()
-                    hardwareShutDown = true
-                    let _ = SipServiceProtocol.PushResponseAndSignal(
-                        ctrlEp,
-                        CtrlRingVaddr,
-                        SipServiceProtocol.RpcOk,
-                        reqId,
-                        _presentedFrames,
-                        VirtioGpuDevice.DmaCmdCount + VendorPcieGpuDevice.HwBlitCount,
-                        VirtioGpuDevice.MsixIrqCount,
-                        0UL
-                    )
-                    running = false
-                    break
-                } else {
-                    let _ = SipServiceProtocol.PushResponseAndSignal(
-                        ctrlEp,
-                        CtrlRingVaddr,
-                        SipServiceProtocol.RpcErrInvalid,
-                        reqId,
-                        0UL,
-                        0UL,
-                        0UL,
-                        0UL
-                    )
-                }
-            }
-
-            if !running {
-                break
-            }
-
-            var c int32 = 0
-            while c < MaxClients {
-                if _clientActive[c] != 0U {
-                    if SipAbi.FastChannelPoll(_clientEp[c]) == -10L {
-                        CloseClientSlot(c)
-                        didWork = true
-                    } else if ProcessClientRequests(c) {
-                        didWork = true
-                    }
-                }
-                c = c + 1
-            }
-
-            if didWork {
-                continue
-            }
-
-            var waitCount uint64 = 0UL
-            SipAbi.WriteU64(WaitArrayVaddr + (waitCount * 8UL), ctrlEp)
-            waitCount = waitCount + 1UL
-            c = 0
-            while c < MaxClients {
-                if _clientActive[c] != 0U {
-                    SipAbi.WriteU64(WaitArrayVaddr + (waitCount * 8UL), _clientEp[c])
-                    waitCount = waitCount + 1UL
-                }
-                c = c + 1
-            }
-            SipAbi.MemoryFence()
-
-            var signaledIdx uint64 = 0UL
-            let wSt = SipAbi.WaitSetWait(waitVmo, 0UL, waitCount, SipAbi.WaitAny, SipAbi.NoDeadline, out signaledIdx)
-            if wSt == -10L {
-                CleanupClosedClients()
-                var ctrlPoll uint64 = 0UL
-                if SipAbi.WaitSetWait(0UL, ctrlEp, 1UL, SipAbi.WaitAny, 0UL, out ctrlPoll) == -10L {
-                    break
-                }
-            } else if wSt != 0L {
-                break
-            }
-        }
-
-        if !hardwareShutDown {
-            CloseAllClients()
-            VulkanCommandProcessor.UnregisterAllForSession(-1)
-            CloseAllTimelines(-1)
-            VendorPcieGpuDevice.ShutdownHardware()
-            VirtioGpuDevice.ShutdownHardware()
-        }
-        let _ = SipAbi.VmoUnmap(0UL, waitVmo, WaitArrayVaddr, 0UL, 4096UL)
-        let _ = SipAbi.CapRevoke(waitVmo, 1UL)
-        let _ = SipAbi.VmoUnmap(0UL, ctrlRingVmo, CtrlRingVaddr, 0UL, 4096UL)
-        let _ = SipAbi.CapRevoke(ctrlRingVmo, 1UL)
+        return true
     }
 
-    /// Writes a diagnostic failure code into the control ring, signals Supervisor, and cleans up bootstrap handles.
-    /// @param ctrlEp Control channel endpoint.
-    /// @param ctrlRingVmo Control ring VMO grant.
-    /// @param waitVmo Optional wait-array VMO handle.
-    /// @param code Diagnostic failure code.
-    private func SignalFailureAndCleanup(ctrlEp uint64, ctrlRingVmo uint64, waitVmo uint64, code uint64) void {
-        SipAbi.WriteU64(CtrlRingVaddr + 0x20UL, code)
-        SipAbi.MemoryFence()
-        let _ = SipAbi.RingSignal(ctrlEp)
-        if waitVmo != 0UL {
-            let _ = SipAbi.VmoUnmap(0UL, waitVmo, WaitArrayVaddr, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(waitVmo, 1UL)
-        }
-        let _ = SipAbi.VmoUnmap(0UL, ctrlRingVmo, CtrlRingVaddr, 0UL, 4096UL)
-        let _ = SipAbi.CapRevoke(ctrlRingVmo, 1UL)
-    }
+    /// Handles one decoded GPU.VK client RPC request with Supervisor-stamped caller privilege checks.
+    /// @param request Decoded GPU.VK client RPC request.
+    /// @returns Structured four-word RPC reply.
+    public func HandleRequest(request ServiceRequest) RpcReply {
+        let slot = request.ClientSlot
+        let ep = request.ClientEndpoint
+        let op = request.OpCode
+        let fl = request.Flags
+        let a0 = request.Arg0
+        let a1 = request.Arg1
+        let a2 = request.Arg2
+        let a3 = request.Arg3
+        let n0 = request.Name0
 
-    /// Accepts a linearly transferred client session endpoint and 4 KB session ring grant from Supervisor.
-    /// @param ctrlEp Control channel endpoint receiving the two handles.
-    /// @returns RpcOk on success, or an explicit error code.
-    private func AcceptClientSession(ctrlEp uint64) int32 {
-        var clientEp uint64 = 0UL
-        var ringVmo uint64 = 0UL
-        if !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out clientEp) {
-            return SipServiceProtocol.RpcErrInvalid
-        }
-        if !SipServiceProtocol.RecvHandleBlocking(ctrlEp, out ringVmo) {
-            let _ = SipAbi.CapRevoke(clientEp, 0UL)
-            return SipServiceProtocol.RpcErrInvalid
-        }
+        var status int32 = SipServiceProtocol.RpcOk
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
 
-        var slot int32 = -1
-        var i int32 = 0
-        while i < MaxClients {
-            if _clientActive[i] == 0U {
-                slot = i
-                break
+        if op == VulkanCapsuleProtocol.VkOpQueryPhysicalDevice {
+            if VirtioGpuDevice.BackendKind != VulkanCapsuleProtocol.GpuBackendVirtioVtd &&
+                VendorPcieGpuDevice
+                .IsActive {
+                r0 = (uint64(VendorPcieGpuDevice.DeviceId) << 16) | uint64(VendorPcieGpuDevice.VendorId)
+                r1 = uint64(VulkanCapsuleProtocol.GpuBackendVendorPcie)
+                r2 = (uint64(VirtioGpuDevice.DisplayHeight) << 32) | uint64(VirtioGpuDevice.DisplayWidth)
+                r3 = VendorPcieGpuDevice.HwBlitCount
+            } else {
+                r0 = (uint64(VirtioGpuDevice.DeviceId) << 16) | uint64(VirtioGpuDevice.VendorId)
+                r1 = (uint64(VirtioGpuDevice.NegotiatedFeaturesWord1) << 32) | uint64(VirtioGpuDevice.BackendKind)
+                r2 = (uint64(VirtioGpuDevice.DisplayHeight) << 32) | uint64(VirtioGpuDevice.DisplayWidth)
+                r3 = (VirtioGpuDevice.MsixIrqCount << 32) | (VirtioGpuDevice.DmaCmdCount & 0xFFFFFFFFUL)
             }
-            i = i + 1
-        }
-        if slot < 0 {
-            let _ = SipAbi.CapRevoke(clientEp, 0UL)
-            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
-            return SipServiceProtocol.RpcErrNoSpace
-        }
-
-        let ringVaddr = ClientRingBase + (uint64(slot) * 4096UL)
-        var mapped uint64 = 0UL
-        if SipAbi.VmoMap(0UL, ringVmo, ringVaddr, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L {
-            let _ = SipAbi.CapRevoke(clientEp, 0UL)
-            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
-            return SipServiceProtocol.RpcErrDenied
-        }
-
-        _clientActive[slot] = 1U
-        _clientEp[slot] = clientEp
-        _clientRingVmo[slot] = ringVmo
-        _clientCmdVmo[slot] = 0UL
-        _clientCmdBytes[slot] = 0UL
-        return SipServiceProtocol.RpcOk
-    }
-
-    /// Processes up to MaxRequestsPerTurn pending GPU.VK RPC requests queued by client session <paramref name="slot"/>.
-    /// @param slot Zero-based client session slot index (0..14).
-    /// @returns True when at least one request was processed.
-    private func ProcessClientRequests(slot int32) bool {
-        let ep = _clientEp[slot]
-        let ring = ClientRingBase + (uint64(slot) * 4096UL)
-        var handled = false
-        var processed int32 = 0
-
-        var op uint32 = 0U
-        var fl uint32 = 0U
-        var reqId uint64 = 0UL
-        var a0 uint64 = 0UL
-        var a1 uint64 = 0UL
-        var a2 uint64 = 0UL
-        var a3 uint64 = 0UL
-        var n0 uint64 = 0UL
-        var n1 uint64 = 0UL
-        while processed < MaxRequestsPerTurn && SipServiceProtocol.TryPopRequest(
-            ring,
-            out op,
-            out fl,
-            out reqId,
-            out a0,
-            out a1,
-            out a2,
-            out a3,
-            out n0,
-            out n1
-        ) {
-            handled = true
-            processed = processed + 1
-            var status int32 = SipServiceProtocol.RpcOk
-            var r0 uint64 = 0UL
-            var r1 uint64 = 0UL
-            var r2 uint64 = 0UL
-            var r3 uint64 = 0UL
-
-            if op == VulkanCapsuleProtocol.VkOpQueryPhysicalDevice {
-                if VirtioGpuDevice.BackendKind != VulkanCapsuleProtocol.GpuBackendVirtioVtd &&
-                    VendorPcieGpuDevice
-                    .IsActive {
-                    r0 = (uint64(VendorPcieGpuDevice.DeviceId) << 16) | uint64(VendorPcieGpuDevice.VendorId)
-                    r1 = uint64(VulkanCapsuleProtocol.GpuBackendVendorPcie)
-                    r2 = (uint64(VirtioGpuDevice.DisplayHeight) << 32) | uint64(VirtioGpuDevice.DisplayWidth)
-                    r3 = VendorPcieGpuDevice.HwBlitCount
-                } else {
-                    r0 = (uint64(VirtioGpuDevice.DeviceId) << 16) | uint64(VirtioGpuDevice.VendorId)
-                    r1 = (uint64(VirtioGpuDevice.NegotiatedFeaturesWord1) << 32) | uint64(VirtioGpuDevice.BackendKind)
-                    r2 = (uint64(VirtioGpuDevice.DisplayHeight) << 32) | uint64(VirtioGpuDevice.DisplayWidth)
-                    r3 = (VirtioGpuDevice.MsixIrqCount << 32) | (VirtioGpuDevice.DmaCmdCount & 0xFFFFFFFFUL)
-                }
-            } else if op == VulkanCapsuleProtocol.VkOpQueryVendorGpu {
-                if !VendorPcieGpuDevice.IsActive {
-                    status = SipServiceProtocol.RpcErrNotFound
-                } else {
-                    r0 = (uint64(VendorPcieGpuDevice.DeviceId) << 16) | uint64(VendorPcieGpuDevice.VendorId)
-                    r1 = (VendorPcieGpuDevice.MmioMappedBytes << 32) | (
-                        VendorPcieGpuDevice.VramMappedBytes & 0xFFFFFFFFUL
-                    )
-                    r2 = VendorPcieGpuDevice.HwBlitCount
-                    r3 = VendorPcieGpuDevice.ComputeScanoutHash()
-                }
-            } else if op == VulkanCapsuleProtocol.VkOpRegisterImageVmo {
-                var imgVmo uint64 = 0UL
-                if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out imgVmo) {
+        } else if op == VulkanCapsuleProtocol.VkOpQueryVendorGpu {
+            if !VendorPcieGpuDevice.IsActive {
+                status = SipServiceProtocol.RpcErrNotFound
+            } else {
+                r0 = (uint64(VendorPcieGpuDevice.DeviceId) << 16) | uint64(VendorPcieGpuDevice.VendorId)
+                r1 = (VendorPcieGpuDevice.MmioMappedBytes << 32) | (VendorPcieGpuDevice.VramMappedBytes & 0xFFFFFFFFUL)
+                r2 = VendorPcieGpuDevice.HwBlitCount
+                r3 = VendorPcieGpuDevice.ComputeScanoutHash()
+            }
+        } else if op == VulkanCapsuleProtocol.VkOpRegisterImageVmo {
+            var imgVmo uint64 = 0UL
+            if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out imgVmo) {
+                status = SipServiceProtocol.RpcErrInvalid
+            } else {
+                let w = uint32(a0 & 0xFFFFFFFFUL)
+                let h = uint32(a0 >> 32)
+                let stride = uint32(a1 & 0xFFFFFFFFUL)
+                let fmt = uint32(a1 >> 32)
+                if fmt != VulkanCapsuleProtocol.VkFormatB8G8R8A8Unorm && fmt != VulkanCapsuleProtocol.VkFormatR8Unorm {
+                    let _ = SipAbi.CapRevoke(imgVmo, 1UL)
                     status = SipServiceProtocol.RpcErrInvalid
                 } else {
-                    let w = uint32(a0 & 0xFFFFFFFFUL)
-                    let h = uint32(a0 >> 32)
-                    let stride = uint32(a1 & 0xFFFFFFFFUL)
-                    let fmt = uint32(a1 >> 32)
-                    if fmt != VulkanCapsuleProtocol.VkFormatB8G8R8A8Unorm &&
-                        fmt != VulkanCapsuleProtocol.VkFormatR8Unorm {
+                    var imgId uint32 = 0U
+                    var iova uint64 = 0UL
+                    status = VulkanCommandProcessor.RegisterImage(
+                        slot,
+                        imgVmo,
+                        w,
+                        h,
+                        stride,
+                        fmt,
+                        a2,
+                        out imgId,
+                        out iova
+                    )
+                    if status != SipServiceProtocol.RpcOk {
                         let _ = SipAbi.CapRevoke(imgVmo, 1UL)
-                        status = SipServiceProtocol.RpcErrInvalid
                     } else {
-                        var imgId uint32 = 0U
-                        var iova uint64 = 0UL
-                        status = VulkanCommandProcessor.RegisterImage(
-                            slot,
-                            imgVmo,
-                            w,
-                            h,
-                            stride,
-                            fmt,
-                            a2,
-                            out imgId,
-                            out iova
-                        )
-                        if status != SipServiceProtocol.RpcOk {
-                            let _ = SipAbi.CapRevoke(imgVmo, 1UL)
-                        } else {
-                            r0 = uint64(imgId)
-                            r1 = iova
-                        }
+                        r0 = uint64(imgId)
+                        r1 = iova
                     }
                 }
-            } else if op == VulkanCapsuleProtocol.VkOpUnregisterImageVmo {
-                status = VulkanCommandProcessor.UnregisterImage(slot, uint32(a0 & 0xFFFFFFFFUL))
-            } else if op == VulkanCapsuleProtocol.VkOpRegisterCommandVmo {
-                status = HandleRegisterCommandVmo(slot, ep, a0)
-            } else if op == VulkanCapsuleProtocol.VkOpCreateTimelineSemaphore {
-                var tlId uint32 = 0U
-                status = HandleCreateTimeline(slot, ep, a0, out tlId)
-                r0 = uint64(tlId)
-            } else if op == VulkanCapsuleProtocol.VkOpDestroyTimelineSemaphore {
-                status = HandleDestroyTimeline(slot, uint32(a0 & 0xFFFFFFFFUL))
-            } else if op == VulkanCapsuleProtocol.VkOpSubmitCommandBuffer {
-                status = HandleSubmitCommandBuffer(slot, fl, a0, a1, a2, a3, out r0, out r1)
-            } else if op == VulkanCapsuleProtocol.VkOpPresentScanout {
-                status = HandlePresentScanout(slot, a0, a1, a2, a3, n0, out r0, out r1, out r2, out r3)
-            } else if op == VulkanCapsuleProtocol.VkOpInjectCrashForTest && a0 == SipServiceProtocol.CrashInjectMagic {
-                SipAbi.WriteU64(0UL, 0xDEAD3C99UL)
-            } else {
-                status = SipServiceProtocol.RpcErrInvalid
             }
-
-            let _ = SipServiceProtocol.PushResponseAndSignal(ep, ring, status, reqId, r0, r1, r2, r3)
+        } else if op == VulkanCapsuleProtocol.VkOpUnregisterImageVmo {
+            status = VulkanCommandProcessor.UnregisterImage(slot, uint32(a0 & 0xFFFFFFFFUL))
+        } else if op == VulkanCapsuleProtocol.VkOpRegisterCommandVmo {
+            status = HandleRegisterCommandVmo(slot, ep, a0)
+        } else if op == VulkanCapsuleProtocol.VkOpCreateTimelineSemaphore {
+            var tlId uint32 = 0U
+            status = HandleCreateTimeline(slot, ep, a0, out tlId)
+            r0 = uint64(tlId)
+        } else if op == VulkanCapsuleProtocol.VkOpDestroyTimelineSemaphore {
+            status = HandleDestroyTimeline(slot, uint32(a0 & 0xFFFFFFFFUL))
+        } else if op == VulkanCapsuleProtocol.VkOpSubmitCommandBuffer {
+            status = HandleSubmitCommandBuffer(slot, fl, a0, a1, a2, a3, out r0, out r1)
+        } else if op == VulkanCapsuleProtocol.VkOpPresentScanout {
+            status = HandlePresentScanout(slot, a0, a1, a2, a3, n0, out r0, out r1, out r2, out r3)
+        } else if op == VulkanCapsuleProtocol.VkOpInjectCrashForTest {
+            if !request.IsPrivilegedCaller {
+                status = SipServiceProtocol.RpcErrDenied
+            } else if a0 != SipServiceProtocol.CrashInjectMagic {
+                status = SipServiceProtocol.RpcErrInvalid
+            } else {
+                SipAbi.WriteU64(0UL, 0xDEAD3C99UL)
+            }
+        } else {
+            status = SipServiceProtocol.RpcErrInvalid
         }
-        return handled
+
+        return RpcReply(status, r0, r1, r2, r3)
     }
 
-    /// Maps a per-session read-only Vulkan command buffer VMO grant (4 KB to 64 KB).
+    /// Idle poll hook returning false so the GPU driver sleeps ticklessly on its Ring-0 Event Port.
+    /// @param host Active service host instance.
+    /// @returns Always false.
+    public func OnPoll(host BasaltServiceHost) bool {
+        let _ = host
+        return false
+    }
+
+    /// Reclaims all registered images, timeline semaphores, and command buffers belonging to disconnected client <paramref name="clientSlot"/>.
+    /// @param clientSlot Zero-based disconnected client session slot.
+    public func OnClientDisconnected(clientSlot int32) void {
+        VulkanCommandProcessor.UnregisterAllForSession(clientSlot)
+        CloseAllTimelines(clientSlot)
+        CloseClientCommandBuffer(clientSlot)
+    }
+
+    /// Resets hardware and releases all client and PCIe/GOP resources prior to replying to `CtrlOpShutdown`.
+    /// @param host Active service host instance.
+    /// @returns Total presented frame count.
+    public func OnShutdown(host BasaltServiceHost) uint64 {
+        let _ = host
+        ShutdownHardwareAndResources()
+        return _presentedFrames
+    }
+
+    /// Handles closure of any extra wait handle registered on <paramref name="host"/>.
+    /// @param host Active service host instance.
+    /// @param handle Closed extra wait handle.
+    public func OnExtraHandleClosed(host BasaltServiceHost, handle uint64) void {
+        let _ = host
+        let _ = handle
+    }
+
+    /// Reclaims all images, timelines, command buffers, GPU hardware state, and SDK PCIe/GOP leases cleanly.
+    public func ShutdownHardwareAndResources() void {
+        if HardwareShutDown {
+            return
+        }
+        HardwareShutDown = true
+        var i int32 = 0
+        while i < _cmdCap {
+            CloseClientCommandBuffer(i)
+            i = i + 1
+        }
+        VulkanCommandProcessor.UnregisterAllForSession(-1)
+        CloseAllTimelines(-1)
+        VendorPcieGpuDevice.ShutdownHardware()
+        VirtioGpuDevice.ShutdownHardware()
+        if let vp = _vendorPcie {
+            vp.Dispose()
+            _vendorPcie = nil
+        }
+        if let vp = _virtioPcie {
+            vp.Dispose()
+            _virtioPcie = nil
+        }
+        if let fb = _gopFb {
+            fb.Dispose()
+            _gopFb = nil
+        }
+    }
+
+    /// Attempts to acquire and query BAR metadata for a vendor PCIe Class 0x03 GPU matching <paramref name="vendorId"/>.
+    /// @param directory Connected Supervisor SUP.DIR service session.
+    /// @param vendorId Target 16-bit PCI Vendor ID.
+    /// @param outDevice Receives the acquired <see cref="PcieDevice"/> on success, or nil.
+    /// @returns True when a matching vendor GPU was leased and its BARs queried.
+    private func TryAcquireVendorGpu(directory ServiceSession, vendorId uint16, out outDevice PcieDevice?) bool {
+        outDevice = nil
+        var dev PcieDevice? = nil
+        if PcieDevice.TryAcquire(
+            directory,
+            0x030000U,
+            PciClassMatchMode.BaseClass8Bit,
+            uint32(vendorId),
+            out dev
+        ) != SipServiceProtocol.RpcOk ||
+            dev == nil {
+            return false
+        }
+        let _ = dev.QueryBars(directory)
+        outDevice = dev
+        return true
+    }
+
+    /// Extracts packed MMIO BAR, linear VRAM BAR, and VRAM physical base descriptors from a queried vendor <see cref="PcieDevice"/>.
+    /// @param dev Queried vendor GPU device wrapper.
+    /// @param outMmioBar Receives packed `(mmioIdx << 56) | mmioSize`.
+    /// @param outVramBar Receives packed `(vramIdx << 56) | vramSize`.
+    /// @param outVramPhys Receives linear VRAM physical base address.
+    /// @returns True when valid MMIO and VRAM BARs were found.
+    private func TryExtractVendorGpuBars(
+        dev PcieDevice,
+        out outMmioBar uint64,
+        out outVramBar uint64,
+        out outVramPhys uint64
+    ) bool {
+        outMmioBar = 0UL
+        outVramBar = 0UL
+        outVramPhys = 0UL
+        let bar0 = dev.GetBarSize(0U)
+        let bar1 = dev.GetBarSize(1U)
+        let bar2 = dev.GetBarSize(2U)
+        let bar5 = dev.GetBarSize(5U)
+        let bar0Phys = dev.Bar0PhysicalBase
+        let secPhys = dev.SecondaryBarPhysicalBase
+
+        var mmioIdx uint64 = 2UL
+        var mmioSize uint64 = bar2
+        var vramIdx uint64 = 0UL
+        var vramSize uint64 = bar0
+        var vramPhys uint64 = bar0Phys
+
+        if dev.VendorId == VulkanCapsuleProtocol.PciVendorAmd {
+            if bar5 >= 0x4000UL && bar2 < 0x4000UL {
+                mmioIdx = 5UL
+                mmioSize = bar5
+            }
+        } else if dev.VendorId == VulkanCapsuleProtocol.PciVendorIntel {
+            mmioIdx = 0UL
+            mmioSize = bar0
+            vramIdx = 2UL
+            vramSize = bar2
+            vramPhys = if secPhys != 0UL {
+                secPhys
+            } else {
+                bar0Phys
+            }
+        } else if dev.VendorId == VulkanCapsuleProtocol.PciVendorNvidia {
+            mmioIdx = 0UL
+            mmioSize = bar0
+            vramIdx = 1UL
+            vramSize = bar1
+            vramPhys = if secPhys != 0UL {
+                secPhys
+            } else {
+                bar0Phys
+            }
+        }
+
+        if mmioSize < 0x4000UL || vramSize < 0x400000UL {
+            return false
+        }
+        outMmioBar = (mmioIdx << 56) | (mmioSize & 0x00FFFFFFFFFFFFFFUL)
+        outVramBar = (vramIdx << 56) | (vramSize & 0x00FFFFFFFFFFFFFFUL)
+        outVramPhys = vramPhys
+        return true
+    }
+
+    /// Ensures the dynamically growable per-client command buffer tables can index <paramref name="slot"/>.
+    /// @param slot Zero-based client session slot index.
+    private func EnsureCmdCapacity(slot int32) void {
+        if slot < _cmdCap {
+            return
+        }
+        var nextCap = _cmdCap
+        while nextCap <= slot {
+            nextCap = nextCap * 2
+        }
+        let nextVmo = [nextCap]uint64{}
+        let nextAddr = [nextCap]uint64{}
+        let nextBytes = [nextCap]uint64{}
+        var i int32 = 0
+        while i < _cmdCap {
+            nextVmo[i] = _clientCmdVmo[i]
+            nextAddr[i] = _clientCmdAddr[i]
+            nextBytes[i] = _clientCmdBytes[i]
+            i = i + 1
+        }
+        _clientCmdVmo = nextVmo
+        _clientCmdAddr = nextAddr
+        _clientCmdBytes = nextBytes
+        _cmdCap = nextCap
+    }
+
+    /// Unmaps, releases VA, and revokes any registered command buffer VMO owned by <paramref name="slot"/>.
+    /// @param slot Zero-based client session slot index.
+    private func CloseClientCommandBuffer(slot int32) void {
+        if slot < 0 || slot >= _cmdCap || _clientCmdVmo[slot] == 0UL {
+            return
+        }
+        let addr = _clientCmdAddr[slot]
+        let bytes = _clientCmdBytes[slot]
+        if addr != 0UL && bytes > 0UL {
+            let _ = SipAbi.VmoUnmap(0UL, _clientCmdVmo[slot], addr, 0UL, bytes)
+            BasaltVaAllocator.Release(addr, bytes)
+        }
+        let _ = SipAbi.CapRevoke(_clientCmdVmo[slot], 1UL)
+        _clientCmdVmo[slot] = 0UL
+        _clientCmdAddr[slot] = 0UL
+        _clientCmdBytes[slot] = 0UL
+    }
+
+    /// Maps a per-session read-only Vulkan command buffer VMO grant (4 KB to 64 KB) using <see cref="BasaltVaAllocator"/>.
     /// @param slot Zero-based client session index.
     /// @param ep Client channel endpoint receiving the VMO grant.
     /// @param byteLen Page-aligned byte length of the command buffer VMO.
@@ -524,25 +495,26 @@ public shared class GpuDriverProgram {
         if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out cmdVmo) {
             return SipServiceProtocol.RpcErrInvalid
         }
-        if byteLen < 4096UL || byteLen > 65536UL || (byteLen & 4095UL) != 0UL {
+        if slot < 0 || byteLen < 4096UL || byteLen > 65536UL || (byteLen & 4095UL) != 0UL {
             let _ = SipAbi.CapRevoke(cmdVmo, 1UL)
             return SipServiceProtocol.RpcErrInvalid
         }
+        EnsureCmdCapacity(slot)
+        CloseClientCommandBuffer(slot)
 
-        let mapAddr = ClientCmdBase + (uint64(slot) * 65536UL)
-        if _clientCmdVmo[slot] != 0UL {
-            let _ = SipAbi.VmoUnmap(0UL, _clientCmdVmo[slot], mapAddr, 0UL, _clientCmdBytes[slot])
-            let _ = SipAbi.CapRevoke(_clientCmdVmo[slot], 1UL)
-            _clientCmdVmo[slot] = 0UL
-            _clientCmdBytes[slot] = 0UL
+        let mapAddr = BasaltVaAllocator.Allocate(byteLen)
+        if mapAddr == 0UL {
+            let _ = SipAbi.CapRevoke(cmdVmo, 1UL)
+            return SipServiceProtocol.RpcErrNoSpace
         }
-
         var mapped uint64 = 0UL
         if SipAbi.VmoMap(0UL, cmdVmo, mapAddr, 0UL, byteLen, SipAbi.ProtRead, out mapped) != 0L {
+            BasaltVaAllocator.Release(mapAddr, byteLen)
             let _ = SipAbi.CapRevoke(cmdVmo, 1UL)
             return SipServiceProtocol.RpcErrDenied
         }
         _clientCmdVmo[slot] = cmdVmo
+        _clientCmdAddr[slot] = mapAddr
         _clientCmdBytes[slot] = byteLen
         return SipServiceProtocol.RpcOk
     }
@@ -592,7 +564,7 @@ public shared class GpuDriverProgram {
 
     /// Unmaps and closes one timeline semaphore slot owned by <paramref name="slot"/>.
     /// @param slot Calling client session index, or -1 for shutdown.
-    /// @param timelineId One-based timeline semaphore identifier (1..8).
+    /// @param timelineId One-based timeline semaphore identifier (1..64).
     /// @returns RpcOk on success, or a negative RPC error code.
     private func HandleDestroyTimeline(slot int32, timelineId uint32) int32 {
         if timelineId == 0U || timelineId > uint32(MaxTimelines) {
@@ -638,7 +610,7 @@ public shared class GpuDriverProgram {
     ) int32 {
         outCmdCount = 0UL
         outTargetHash = 0UL
-        if _clientCmdVmo[slot] == 0UL {
+        if slot < 0 || slot >= _cmdCap || _clientCmdVmo[slot] == 0UL || _clientCmdAddr[slot] == 0UL {
             return SipServiceProtocol.RpcErrInvalid
         }
 
@@ -661,7 +633,7 @@ public shared class GpuDriverProgram {
             }
         }
 
-        let cmdAddr = ClientCmdBase + (uint64(slot) * 65536UL) + cmdOff
+        let cmdAddr = _clientCmdAddr[slot] + cmdOff
         let computeHash = (submitFlags & VulkanCapsuleProtocol.SubmitFlagSkipHash) == 0U
         let execSt = VulkanCommandProcessor.ExecuteCommandStream(
             slot,
@@ -834,31 +806,6 @@ public shared class GpuDriverProgram {
         }
     }
 
-    /// Polls active client endpoints and reclaims resources for any peer that closed its channel.
-    private func CleanupClosedClients() void {
-        var i int32 = 0
-        while i < MaxClients {
-            if _clientActive[i] != 0U {
-                var idx uint64 = 0UL
-                if SipAbi.WaitSetWait(0UL, _clientEp[i], 1UL, SipAbi.WaitAny, 0UL, out idx) == -10L {
-                    CloseClientSlot(i)
-                }
-            }
-            i = i + 1
-        }
-    }
-
-    /// Closes all active client sessions and releases their command rings, images, and timelines.
-    private func CloseAllClients() void {
-        var i int32 = 0
-        while i < MaxClients {
-            if _clientActive[i] != 0U {
-                CloseClientSlot(i)
-            }
-            i = i + 1
-        }
-    }
-
     /// Releases every timeline semaphore owned by <paramref name="slot"/>, or all timelines when negative.
     /// @param slot Target session index, or -1 for full shutdown.
     private func CloseAllTimelines(slot int32) void {
@@ -872,29 +819,39 @@ public shared class GpuDriverProgram {
             i = i + 1
         }
     }
+}
 
-    /// Closes one client session slot and reclaims all images, timelines, command buffer, and session ring handles owned by it.
-    /// @param slot Zero-based client session slot index (0..14).
-    private func CloseClientSlot(slot int32) void {
-        VulkanCommandProcessor.UnregisterAllForSession(slot)
-        CloseAllTimelines(slot)
-        if _clientCmdVmo[slot] != 0UL {
-            let cmdAddr = ClientCmdBase + (uint64(slot) * 65536UL)
-            let _ = SipAbi.VmoUnmap(0UL, _clientCmdVmo[slot], cmdAddr, 0UL, _clientCmdBytes[slot])
-            let _ = SipAbi.CapRevoke(_clientCmdVmo[slot], 1UL)
-            _clientCmdVmo[slot] = 0UL
-            _clientCmdBytes[slot] = 0UL
+/// Multi-client Ring-3 G# Vulkan GPU driver capsule serving GPU.VK over <see cref="BasaltServiceHost"/>, VT-d DMA, MSI-X, and GOP WC scanout.
+public shared class GpuDriverProgram {
+    /// Primary SIP entry point invoked by SipStart with the Supervisor control channel endpoint in slot 0.
+    /// @param ctrlEp Packed Supervisor control channel endpoint handle.
+    /// @param reserved Unused secondary entry argument.
+    @UnmanagedCallersOnly(EntryPoint: "SipMain")
+    public func Main(ctrlEp uint64, reserved uint64) void {
+        let _ = reserved
+        let host BasaltServiceHost? = BasaltServiceHost.Bootstrap(ctrlEp, 0)
+        if host == nil {
+            return
         }
-        if _clientEp[slot] != 0UL {
-            let _ = SipAbi.CapRevoke(_clientEp[slot], 0UL)
-            _clientEp[slot] = 0UL
+
+        let handler = GpuDriverServiceHandler()
+        let dir ServiceSession? = host.Directory
+        var errCode uint64 = 0UL
+        if !handler.InitializeHardware(dir, out errCode) {
+            host.SignalFailure(
+                if errCode != 0UL {
+                    errCode
+                } else {
+                    0xDEAD3C04UL
+                }
+            )
+            host.Dispose()
+            return
         }
-        if _clientRingVmo[slot] != 0UL {
-            let ringAddr = ClientRingBase + (uint64(slot) * 4096UL)
-            let _ = SipAbi.VmoUnmap(0UL, _clientRingVmo[slot], ringAddr, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(_clientRingVmo[slot], 1UL)
-            _clientRingVmo[slot] = 0UL
-        }
-        _clientActive[slot] = 0U
+
+        host.SignalReady()
+        host.Run(handler)
+        handler.ShutdownHardwareAndResources()
+        host.Dispose()
     }
 }

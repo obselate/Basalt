@@ -46,8 +46,8 @@ public shared class ServiceBus {
     /// Event Port correlation key for the shell primary thread handle.
     private const KeyShellThread uint64 = 0x0001_0000_0000_0006UL
 
-    /// Event Port correlation key for the Ring-0 host system service channel.
-    private const KeySysService uint64 = 0x0001_0000_0000_0007UL
+    /// Event Port correlation key for the GPUDRV.EXE directory endpoint.
+    private const KeyGpuDir uint64 = 0x0001_0000_0000_0008UL
 
     /// Virtual base address for the 4 KB NVMe control session ring VMO.
     private const NvmeCtrlRingBase uint64 = 0x0000008020020000UL
@@ -121,6 +121,9 @@ public shared class ServiceBus {
     /// Last compositor directory endpoint bound to <see cref="_portEp"/>.
     private var _boundCompDirEp uint64 = 0UL
 
+    /// Last GPU driver directory endpoint bound to <see cref="_portEp"/>.
+    private var _boundGpuDirEp uint64 = 0UL
+
     /// Last shell/console directory endpoint bound to <see cref="_portEp"/>.
     private var _boundShellDirEp uint64 = 0UL
 
@@ -129,9 +132,6 @@ public shared class ServiceBus {
 
     /// Last shell thread handle bound to <see cref="_portEp"/>.
     private var _boundShellThread uint64 = 0UL
-
-    /// Last Ring-0 system service endpoint bound to <see cref="_portEp"/>.
-    private var _boundSysServiceEp uint64 = 0UL
 
     /// 4 KB tracked child section-VMO table VMO handle.
     private var _trackedVmo uint64 = 0UL
@@ -920,6 +920,11 @@ public shared class ServiceBus {
                     didWork = true
                 }
             }
+            if GraphicsServiceHost.GpuDirSupEp != 0UL {
+                if DrainDirectoryEndpoint(GraphicsServiceHost.GpuDirSupEp, GraphicsServiceHost.GpuDirRingBase) {
+                    didWork = true
+                }
+            }
             if DrainDirectoryEndpoint(supShellDirEp, ShellDirRingBase) {
                 didWork = true
             }
@@ -1697,6 +1702,10 @@ public shared class ServiceBus {
                 DrainDirectoryEndpoint(GraphicsServiceHost.CompDirSupEp, GraphicsServiceHost.CompDirRingBase) {
                 didWork = true
             }
+            if GraphicsServiceHost.GpuDirSupEp != 0UL &&
+                DrainDirectoryEndpoint(GraphicsServiceHost.GpuDirSupEp, GraphicsServiceHost.GpuDirRingBase) {
+                didWork = true
+            }
             if _supShellDirEp != 0UL && DrainDirectoryEndpoint(_supShellDirEp, ShellDirRingBase) {
                 didWork = true
             }
@@ -1753,6 +1762,10 @@ public shared class ServiceBus {
                 DrainDirectoryEndpoint(GraphicsServiceHost.CompDirSupEp, GraphicsServiceHost.CompDirRingBase) {
                 didWork = true
             }
+            if GraphicsServiceHost.GpuDirSupEp != 0UL &&
+                DrainDirectoryEndpoint(GraphicsServiceHost.GpuDirSupEp, GraphicsServiceHost.GpuDirRingBase) {
+                didWork = true
+            }
             if _supShellDirEp != 0UL && DrainDirectoryEndpoint(_supShellDirEp, ShellDirRingBase) {
                 didWork = true
             }
@@ -1789,10 +1802,10 @@ public shared class ServiceBus {
         _boundFaultEp = 0UL
         _boundFsDirEp = 0UL
         _boundCompDirEp = 0UL
+        _boundGpuDirEp = 0UL
         _boundShellDirEp = 0UL
         _boundShellBootEp = 0UL
         _boundShellThread = 0UL
-        _boundSysServiceEp = 0UL
         PackageServiceHost.SetEventPort(_portEp)
         return true
     }
@@ -1833,6 +1846,16 @@ public shared class ServiceBus {
             }
             _boundCompDirEp = compDirEp
         }
+        let gpuDirEp = GraphicsServiceHost.GpuDirSupEp
+        if gpuDirEp != _boundGpuDirEp {
+            if _boundGpuDirEp != 0UL {
+                let _ = SipAbi.PortUnbind(_portEp, _boundGpuDirEp)
+            }
+            if gpuDirEp != 0UL {
+                let _ = SipAbi.PortBind(_portEp, gpuDirEp, 0UL, KeyGpuDir)
+            }
+            _boundGpuDirEp = gpuDirEp
+        }
         if shellDirEp != _boundShellDirEp {
             if _boundShellDirEp != 0UL {
                 let _ = SipAbi.PortUnbind(_portEp, _boundShellDirEp)
@@ -1859,15 +1882,6 @@ public shared class ServiceBus {
                 let _ = SipAbi.PortBind(_portEp, shellThread, 0UL, KeyShellThread)
             }
             _boundShellThread = shellThread
-        }
-        if _sysServiceEp != _boundSysServiceEp {
-            if _boundSysServiceEp != 0UL {
-                let _ = SipAbi.PortUnbind(_portEp, _boundSysServiceEp)
-            }
-            if _sysServiceEp != 0UL {
-                let _ = SipAbi.PortBind(_portEp, _sysServiceEp, 0UL, KeySysService)
-            }
-            _boundSysServiceEp = _sysServiceEp
         }
     }
 
@@ -1903,10 +1917,11 @@ public shared class ServiceBus {
             consumed = true
         }
         let closeMask = SipAbi.PortEventPeerClosed | SipAbi.PortEventRevoked | SipAbi.PortEventHandleMoved
-        var writeSeq = SipAbi.ReadU32(PortRingBase + 0x00UL)
+        let writeSeq = SipAbi.ReadU32(PortRingBase + 0x00UL)
         var readSeq = SipAbi.ReadU32(PortRingBase + 0x04UL)
         while readSeq != writeSeq {
-            let slotOff = SipAbi.PortRingHeaderBytes + (uint64(readSeq & uint32(PortCapacity - 1UL)) * SipAbi.PortPacketStride)
+            let slotOff = SipAbi.PortRingHeaderBytes +
+                (uint64(readSeq & uint32(PortCapacity - 1UL)) * SipAbi.PortPacketStride)
             let ev = SipAbi.ReadU32(PortRingBase + slotOff + 8UL)
             if (ev & closeMask) != 0U {
                 sawPeerClosed = true
@@ -2069,10 +2084,10 @@ public shared class ServiceBus {
         _boundFaultEp = 0UL
         _boundFsDirEp = 0UL
         _boundCompDirEp = 0UL
+        _boundGpuDirEp = 0UL
         _boundShellDirEp = 0UL
         _boundShellBootEp = 0UL
         _boundShellThread = 0UL
-        _boundSysServiceEp = 0UL
         if _trackedVmo != 0UL {
             let _ = SipAbi.VmoUnmap(0UL, _trackedVmo, TrackedHandlesBase, 0UL, 4096UL)
             let _ = SipAbi.CapRevoke(_trackedVmo, 1UL)
@@ -2590,8 +2605,11 @@ public shared class ServiceBus {
                 let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, dirRingVaddr, st, reqId, r0, r1, r2, r3)
             } else if opCode == BpkgProtocol.DirOpAcquireGopFramebuffer {
                 let isPriv = dirEp != 0UL && dirEp == _privilegedShellDirEp
+                let isGpuDir = dirEp != 0UL && dirEp == GraphicsServiceHost.GpuDirSupEp
                 let caps = if isPriv {
                     BpkgProtocol.CallerCapPrivileged
+                } else if isGpuDir {
+                    BpkgProtocol.CapPciDisplay
                 } else {
                     0U
                 }
@@ -2600,6 +2618,37 @@ public shared class ServiceBus {
                 var r2 uint64 = 0UL
                 var r3 uint64 = 0UL
                 let st = PackageServiceHost.HandleAcquireGopFramebuffer(dirEp, caps, out r0, out r1, out r2, out r3)
+                let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, dirRingVaddr, st, reqId, r0, r1, r2, r3)
+            } else if opCode == BpkgProtocol.DirOpAcquirePciDevice {
+                var r0 uint64 = 0UL
+                var r1 uint64 = 0UL
+                var r2 uint64 = 0UL
+                var r3 uint64 = 0UL
+                let st = if dirEp != 0UL && dirEp == GraphicsServiceHost.GpuDirSupEp {
+                    GraphicsServiceHost.HandleGpuAcquirePciDevice(
+                        dirEp,
+                        flags,
+                        arg0,
+                        arg1,
+                        out r0,
+                        out r1,
+                        out r2,
+                        out r3
+                    )
+                } else {
+                    SipServiceProtocol.RpcErrDenied
+                }
+                let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, dirRingVaddr, st, reqId, r0, r1, r2, r3)
+            } else if opCode == BpkgProtocol.DirOpQueryPciDeviceBars {
+                var r0 uint64 = 0UL
+                var r1 uint64 = 0UL
+                var r2 uint64 = 0UL
+                var r3 uint64 = 0UL
+                let st = if dirEp != 0UL && dirEp == GraphicsServiceHost.GpuDirSupEp {
+                    GraphicsServiceHost.HandleGpuQueryPciDeviceBars(dirRingVaddr, arg0, out r0, out r1, out r2, out r3)
+                } else {
+                    SipServiceProtocol.RpcErrDenied
+                }
                 let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, dirRingVaddr, st, reqId, r0, r1, r2, r3)
             } else {
                 let _ = SipServiceProtocol.PushResponseAndSignal(
@@ -2636,7 +2685,12 @@ public shared class ServiceBus {
             return SipServiceProtocol.RpcErrInvalid
         }
 
-        return ForwardBrokeredClient(targetServiceTag, serverEp, serverRingGrant, uint64(BpkgProtocol.CallerCapPrivileged))
+        return ForwardBrokeredClient(
+            targetServiceTag,
+            serverEp,
+            serverRingGrant,
+            uint64(BpkgProtocol.CallerCapPrivileged)
+        )
     }
 
     /// Forwards an already-received client session endpoint and ring VMO grant to a static or dynamically loaded service.
@@ -2830,11 +2884,23 @@ public shared class ServiceBus {
         }
 
         if targetServiceTag == SipServiceProtocol.ServiceTagBlockAhci {
-            return AhciServiceHost.AcceptAhciClient(serverEp, serverRingGrant, AllocCtrlReqId(), true, uint64(BpkgProtocol.CallerCapPrivileged))
+            return AhciServiceHost.AcceptAhciClient(
+                serverEp,
+                serverRingGrant,
+                AllocCtrlReqId(),
+                true,
+                uint64(BpkgProtocol.CallerCapPrivileged)
+            )
         }
 
         if targetServiceTag == SipServiceProtocol.ServiceTagBlockUsb {
-            return IoServiceHost.AcceptUsbBlockClient(serverEp, serverRingGrant, AllocCtrlReqId(), true, uint64(BpkgProtocol.CallerCapPrivileged))
+            return IoServiceHost.AcceptUsbBlockClient(
+                serverEp,
+                serverRingGrant,
+                AllocCtrlReqId(),
+                true,
+                uint64(BpkgProtocol.CallerCapPrivileged)
+            )
         }
 
         let _ = SipAbi.CapRevoke(serverEp, 0UL)

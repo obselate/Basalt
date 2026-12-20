@@ -486,10 +486,7 @@ public shared class VendorPcieGpuDevice {
             let _ = SipAbi.CapRevoke(_dmaVmo, 1UL)
             _dmaVmo = 0UL
         }
-        if _devCap != 0UL {
-            let _ = SipAbi.CapRevoke(_devCap, 0UL)
-            _devCap = 0UL
-        }
+        _devCap = 0UL
         MmioMappedBytes = 0UL
         VramMappedBytes = 0UL
     }

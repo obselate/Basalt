@@ -85,8 +85,12 @@ public shared class FsProgram {
         SipAbi.MemZero(PortRingVaddr, PortRingBytes)
         SipAbi.WriteU32(PortRingVaddr + 0x08UL, uint32(PortCapacity - 1UL))
         SipAbi.MemoryFence()
-        if SipAbi.ChannelCreate(portRingVmo, PortCapacity, out _portEp, out _portWakeEp) != 0L ||
-            SipAbi.PortBind(_portEp, childBootEp, 0UL, KeyCtrl) != 0L {
+        if SipAbi.ChannelCreate(portRingVmo, PortCapacity, out _portEp, out _portWakeEp) != 0L || SipAbi.PortBind(
+            _portEp,
+            childBootEp,
+            0UL,
+            KeyCtrl
+        ) != 0L {
             CleanupBootstrap(childBootEp, ctrlRingVmo, dirEp, dirRingVmo, portRingVmo, 0xDEAD3F01UL)
             return
         }
@@ -208,6 +212,14 @@ public shared class FsProgram {
                 var s int32 = 0
                 while s < _clientCap {
                     if clientEp[s] != 0UL {
+                        if IsClientClosed(clientEp[s]) {
+                            volume.OnClientDisconnected(s)
+                            mounts.OnClientDisconnected(s)
+                            CloseClient(s, clientEp, clientRingVmo, clientRootInode, clientRights)
+                            didWork = true
+                            s = s + 1
+                            continue
+                        }
                         let ringAddr = ClientRingBase + (uint64(s) * 4096UL)
                         var reqCount uint32 = 0U
                         while reqCount < 64U && SipServiceProtocol.TryPopRequest(
@@ -297,7 +309,8 @@ public shared class FsProgram {
                 writeSeq = SipAbi.ReadU32(PortRingVaddr + 0x00UL)
                 readSeq = SipAbi.ReadU32(PortRingVaddr + 0x04UL)
                 while readSeq != writeSeq {
-                    let slotOff = SipAbi.PortRingHeaderBytes + (uint64(readSeq & uint32(PortCapacity - 1UL)) * SipAbi.PortPacketStride)
+                    let slotOff = SipAbi.PortRingHeaderBytes +
+                        (uint64(readSeq & uint32(PortCapacity - 1UL)) * SipAbi.PortPacketStride)
                     let key = SipAbi.ReadU64(PortRingVaddr + slotOff)
                     let ev = SipAbi.ReadU32(PortRingVaddr + slotOff + 8UL)
                     readSeq = readSeq + 1U
@@ -313,6 +326,17 @@ public shared class FsProgram {
                     } else if (key & KeyCategoryMask) == KeyClientBase {
                         let slot = int32(key & 0xFFFFFFFFUL)
                         if slot >= 0 && slot < _clientCap && clientEp[slot] != 0UL {
+                            if (
+                                ev & (
+                                    SipAbi.PortEventPeerClosed | SipAbi.PortEventRevoked | SipAbi.PortEventHandleMoved
+                                )
+                            ) !=
+                            0U || IsClientClosed(clientEp[slot]) {
+                                volume.OnClientDisconnected(slot)
+                                mounts.OnClientDisconnected(slot)
+                                CloseClient(slot, clientEp, clientRingVmo, clientRootInode, clientRights)
+                                continue
+                            }
                             let ringAddr = ClientRingBase + (uint64(slot) * 4096UL)
                             var reqCount uint32 = 0U
                             while reqCount < 64U && SipServiceProtocol.TryPopRequest(
@@ -367,9 +391,7 @@ public shared class FsProgram {
                             if reqCount >= 64U {
                                 needFullScan = true
                             }
-                            if clientEp[slot] != 0UL &&
-                                ((ev & (SipAbi.PortEventPeerClosed | SipAbi.PortEventRevoked)) != 0U ||
-                                 IsClientClosed(clientEp[slot])) {
+                            if clientEp[slot] != 0UL && IsClientClosed(clientEp[slot]) {
                                 volume.OnClientDisconnected(slot)
                                 mounts.OnClientDisconnected(slot)
                                 CloseClient(slot, clientEp, clientRingVmo, clientRootInode, clientRights)
