@@ -445,6 +445,10 @@ namespace Basalt.Kernel.Tasks
                     out bool shouldBlock);
                 if (shouldBlock)
                 {
+                    if (cpu->CpuId != 0u && frame->Arg4 != 0UL && frame->Arg4 != Sched.TicklessPolicy.NoDeadline)
+                    {
+                        ArchHal.SendRescheduleIpi(0u);
+                    }
                     RootBootHandoff.NotifyBspIfSystemCommandPending(caller);
                     CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Blocked, ArchHal.GetKernelSchedulerCr3());
                     return;

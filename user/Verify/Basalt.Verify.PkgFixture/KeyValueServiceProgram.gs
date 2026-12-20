@@ -490,45 +490,40 @@ public shared class KeyValueServiceProgram {
         var ringVmo uint64 = 0UL
         var serverEp uint64 = 0UL
         var clientEp uint64 = 0UL
-        var serverGrant uint64 = 0UL
+        var cliGrant uint64 = 0UL
         var mapped uint64 = 0UL
-        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
-        if SipAbi.VmoCreate(4096UL, out ringVmo) != 0L || SipAbi.VmoMap(
-            0UL,
-            ringVmo,
-            NetCheckRingBase,
-            0UL,
-            4096UL,
-            SipAbi.ProtReadWrite,
-            out mapped
-        ) != 0L ||
-            SipAbi.ChannelCreate(ringVmo, 16UL, out serverEp, out clientEp) != 0L || SipAbi.VmoGrant(
-            ringVmo,
-            rwGrant,
-            out serverGrant
-        ) != 0L {
+        let cliRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap
+        if SipAbi.VmoCreate(4096UL, out ringVmo) != 0L || SipAbi.VmoGrant(ringVmo, cliRights, out cliGrant) != 0L ||
+            SipAbi.VmoMap(0UL, cliGrant, NetCheckRingBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L ||
+            SipAbi.ChannelCreate(ringVmo, 16UL, out serverEp, out clientEp) != 0L {
             if serverEp != 0UL {
                 let _ = SipAbi.CapRevoke(serverEp, 0UL)
             }
             if clientEp != 0UL {
                 let _ = SipAbi.CapRevoke(clientEp, 0UL)
             }
-            if serverGrant != 0UL {
-                let _ = SipAbi.CapRevoke(serverGrant, 1UL)
+            if cliGrant != 0UL {
+                let _ = SipAbi.VmoUnmap(0UL, cliGrant, NetCheckRingBase, 0UL, 4096UL)
+                let _ = SipAbi.CapRevoke(cliGrant, 1UL)
             }
             if ringVmo != 0UL {
-                let _ = SipAbi.VmoUnmap(0UL, ringVmo, NetCheckRingBase, 0UL, 4096UL)
                 let _ = SipAbi.CapRevoke(ringVmo, 1UL)
             }
             return SipServiceProtocol.RpcErrNoSpace
         }
         SipServiceProtocol.InitSessionRing(NetCheckRingBase, 1U)
-        if !SipServiceProtocol.SendHandleBlocking(_dirEp, serverEp) || !SipServiceProtocol.SendHandleBlocking(
-            _dirEp,
-            serverGrant
-        ) {
+        if !SipServiceProtocol.SendHandleBlocking(_dirEp, serverEp) {
+            let _ = SipAbi.CapRevoke(serverEp, 0UL)
             let _ = SipAbi.CapRevoke(clientEp, 0UL)
-            let _ = SipAbi.VmoUnmap(0UL, ringVmo, NetCheckRingBase, 0UL, 4096UL)
+            let _ = SipAbi.VmoUnmap(0UL, cliGrant, NetCheckRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(cliGrant, 1UL)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_dirEp, ringVmo) {
+            let _ = SipAbi.CapRevoke(clientEp, 0UL)
+            let _ = SipAbi.VmoUnmap(0UL, cliGrant, NetCheckRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(cliGrant, 1UL)
             let _ = SipAbi.CapRevoke(ringVmo, 1UL)
             return SipServiceProtocol.RpcErrPeerClosed
         }
@@ -554,8 +549,8 @@ public shared class KeyValueServiceProgram {
             out r3
         )
         let _ = SipAbi.CapRevoke(clientEp, 0UL)
-        let _ = SipAbi.VmoUnmap(0UL, ringVmo, NetCheckRingBase, 0UL, 4096UL)
-        let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+        let _ = SipAbi.VmoUnmap(0UL, cliGrant, NetCheckRingBase, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(cliGrant, 1UL)
         if st == SipServiceProtocol.RpcOk {
             outAllowed = 1UL
         }
@@ -570,34 +565,23 @@ public shared class KeyValueServiceProgram {
         var ringVmo uint64 = 0UL
         var srvEp uint64 = 0UL
         var cliEp uint64 = 0UL
-        var srvGrant uint64 = 0UL
+        var cliGrant uint64 = 0UL
         var mapped uint64 = 0UL
-        let rwGrant = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
-        if SipAbi.VmoCreate(4096UL, out ringVmo) != 0L || SipAbi.VmoMap(
-            0UL,
-            ringVmo,
-            PkgFsRingBase,
-            0UL,
-            4096UL,
-            SipAbi.ProtReadWrite,
-            out mapped
-        ) != 0L ||
-            SipAbi.ChannelCreate(ringVmo, 16UL, out srvEp, out cliEp) != 0L || SipAbi.VmoGrant(
-            ringVmo,
-            rwGrant,
-            out srvGrant
-        ) != 0L {
+        let cliRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap
+        if SipAbi.VmoCreate(4096UL, out ringVmo) != 0L || SipAbi.VmoGrant(ringVmo, cliRights, out cliGrant) != 0L ||
+            SipAbi.VmoMap(0UL, cliGrant, PkgFsRingBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L ||
+            SipAbi.ChannelCreate(ringVmo, 16UL, out srvEp, out cliEp) != 0L {
             if srvEp != 0UL {
                 let _ = SipAbi.CapRevoke(srvEp, 0UL)
             }
             if cliEp != 0UL {
                 let _ = SipAbi.CapRevoke(cliEp, 0UL)
             }
-            if srvGrant != 0UL {
-                let _ = SipAbi.CapRevoke(srvGrant, 1UL)
+            if cliGrant != 0UL {
+                let _ = SipAbi.VmoUnmap(0UL, cliGrant, PkgFsRingBase, 0UL, 4096UL)
+                let _ = SipAbi.CapRevoke(cliGrant, 1UL)
             }
             if ringVmo != 0UL {
-                let _ = SipAbi.VmoUnmap(0UL, ringVmo, PkgFsRingBase, 0UL, 4096UL)
                 let _ = SipAbi.CapRevoke(ringVmo, 1UL)
             }
             return SipServiceProtocol.RpcErrNoSpace
@@ -606,16 +590,16 @@ public shared class KeyValueServiceProgram {
         SipServiceProtocol.InitSessionRing(PkgFsRingBase, 1U)
         if !SipServiceProtocol.SendHandleBlocking(_dirEp, srvEp) {
             let _ = SipAbi.CapRevoke(srvEp, 0UL)
-            let _ = SipAbi.CapRevoke(srvGrant, 1UL)
             let _ = SipAbi.CapRevoke(cliEp, 0UL)
-            let _ = SipAbi.VmoUnmap(0UL, ringVmo, PkgFsRingBase, 0UL, 4096UL)
+            let _ = SipAbi.VmoUnmap(0UL, cliGrant, PkgFsRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(cliGrant, 1UL)
             let _ = SipAbi.CapRevoke(ringVmo, 1UL)
             return SipServiceProtocol.RpcErrPeerClosed
         }
-        if !SipServiceProtocol.SendHandleBlocking(_dirEp, srvGrant) {
-            let _ = SipAbi.CapRevoke(srvGrant, 1UL)
+        if !SipServiceProtocol.SendHandleBlocking(_dirEp, ringVmo) {
             let _ = SipAbi.CapRevoke(cliEp, 0UL)
-            let _ = SipAbi.VmoUnmap(0UL, ringVmo, PkgFsRingBase, 0UL, 4096UL)
+            let _ = SipAbi.VmoUnmap(0UL, cliGrant, PkgFsRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(cliGrant, 1UL)
             let _ = SipAbi.CapRevoke(ringVmo, 1UL)
             return SipServiceProtocol.RpcErrPeerClosed
         }
@@ -643,10 +627,11 @@ public shared class KeyValueServiceProgram {
         )
         if openSt != SipServiceProtocol.RpcOk {
             let _ = SipAbi.CapRevoke(cliEp, 0UL)
-            let _ = SipAbi.VmoUnmap(0UL, ringVmo, PkgFsRingBase, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            let _ = SipAbi.VmoUnmap(0UL, cliGrant, PkgFsRingBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(cliGrant, 1UL)
             return openSt
         }
+        ringVmo = cliGrant
 
         var finalSt int32 = SipServiceProtocol.RpcErrIo
         if WriteRingLiteral(PkgFsRingBase, "/assets") {

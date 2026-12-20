@@ -2443,42 +2443,44 @@ public class BasaltFsVolume {
             var mapped uint64 = 0UL
             var clientEp uint64 = 0UL
             var serverEp uint64 = 0UL
-            var serverRingGrant uint64 = 0UL
-            let ringRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
-            if SipAbi.VmoCreate(4096UL, out ringVmo) != 0L || SipAbi.VmoMap(
-                0UL,
+            var clientRingGrant uint64 = 0UL
+            let clientRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap
+            if SipAbi.VmoCreate(4096UL, out ringVmo) != 0L || SipAbi.VmoGrant(
                 ringVmo,
-                BlkRingBase,
-                0UL,
-                4096UL,
-                SipAbi.ProtReadWrite,
-                out mapped
+                clientRights,
+                out clientRingGrant
             ) != 0L ||
-                SipAbi.ChannelCreate(ringVmo, 16UL, out clientEp, out serverEp) != 0L || SipAbi.VmoGrant(
-                ringVmo,
-                ringRights,
-                out serverRingGrant
-            ) != 0L {
+                SipAbi.VmoMap(0UL, clientRingGrant, BlkRingBase, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L ||
+                SipAbi.ChannelCreate(ringVmo, 16UL, out clientEp, out serverEp) != 0L {
                 if serverEp != 0UL {
                     let _ = SipAbi.CapRevoke(serverEp, 0UL)
                 }
                 if clientEp != 0UL {
                     let _ = SipAbi.CapRevoke(clientEp, 0UL)
                 }
+                if clientRingGrant != 0UL {
+                    let _ = SipAbi.VmoUnmap(0UL, clientRingGrant, BlkRingBase, 0UL, 4096UL)
+                    let _ = SipAbi.CapRevoke(clientRingGrant, 1UL)
+                }
                 if ringVmo != 0UL {
-                    let _ = SipAbi.VmoUnmap(0UL, ringVmo, BlkRingBase, 0UL, 4096UL)
                     let _ = SipAbi.CapRevoke(ringVmo, 1UL)
                 }
                 return false
             }
 
             SipServiceProtocol.InitSessionRing(BlkRingBase, 1U)
-            if !SipServiceProtocol.SendHandleBlocking(_dirEp, serverEp) || !SipServiceProtocol.SendHandleBlocking(
-                _dirEp,
-                serverRingGrant
-            ) {
+            if !SipServiceProtocol.SendHandleBlocking(_dirEp, serverEp) {
+                let _ = SipAbi.CapRevoke(serverEp, 0UL)
                 let _ = SipAbi.CapRevoke(clientEp, 0UL)
-                let _ = SipAbi.VmoUnmap(0UL, ringVmo, BlkRingBase, 0UL, 4096UL)
+                let _ = SipAbi.VmoUnmap(0UL, clientRingGrant, BlkRingBase, 0UL, 4096UL)
+                let _ = SipAbi.CapRevoke(clientRingGrant, 1UL)
+                let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+                return false
+            }
+            if !SipServiceProtocol.SendHandleBlocking(_dirEp, ringVmo) {
+                let _ = SipAbi.CapRevoke(clientEp, 0UL)
+                let _ = SipAbi.VmoUnmap(0UL, clientRingGrant, BlkRingBase, 0UL, 4096UL)
+                let _ = SipAbi.CapRevoke(clientRingGrant, 1UL)
                 let _ = SipAbi.CapRevoke(ringVmo, 1UL)
                 return false
             }
@@ -2506,8 +2508,8 @@ public class BasaltFsVolume {
             )
             if connSt != SipServiceProtocol.RpcOk {
                 let _ = SipAbi.CapRevoke(clientEp, 0UL)
-                let _ = SipAbi.VmoUnmap(0UL, ringVmo, BlkRingBase, 0UL, 4096UL)
-                let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+                let _ = SipAbi.VmoUnmap(0UL, clientRingGrant, BlkRingBase, 0UL, 4096UL)
+                let _ = SipAbi.CapRevoke(clientRingGrant, 1UL)
                 if _backendServiceTag == SipServiceProtocol.ServiceTagBlockUsb && attempt >= 2 {
                     _backendServiceTag = SipServiceProtocol.ServiceTagBlockNvme
                 }
@@ -2517,7 +2519,7 @@ public class BasaltFsVolume {
             }
 
             _blkEp = clientEp
-            _blkRingVmo = ringVmo
+            _blkRingVmo = clientRingGrant
 
             let geoSt = SipServiceProtocol.CallSessionBlocking(
                 _blkEp,
@@ -2544,8 +2546,9 @@ public class BasaltFsVolume {
             _backendSerial = r3
             _backendBlocks4K = r0 >> 3
 
+            let dmaRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
             var dmaGrant uint64 = 0UL
-            if SipAbi.VmoGrant(_dmaVmo, ringRights, out dmaGrant) != 0L || !SipServiceProtocol.SendHandleBlocking(
+            if SipAbi.VmoGrant(_dmaVmo, dmaRights, out dmaGrant) != 0L || !SipServiceProtocol.SendHandleBlocking(
                 _blkEp,
                 dmaGrant
             ) {

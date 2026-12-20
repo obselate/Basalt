@@ -194,23 +194,28 @@ namespace Basalt.Sdk
                 return SipServiceProtocol.RpcErrInvalid;
             }
 
-            BasaltStatus vmoSt = VmoBuffer.CreateAndMap(4096UL, ringVirtualBase, MapProt.ReadWrite, out VmoBuffer ringVmo);
-            if (vmoSt != BasaltStatus.Ok)
+            if (BasaltAbi.VmoCreate(4096UL, out ulong rootRingVmo) != BasaltStatus.Ok)
             {
+                return SipServiceProtocol.RpcErrNoSpace;
+            }
+            if (BasaltAbi.CapGrant(rootRingVmo, CapRights.Read | CapRights.Write | CapRights.Map | CapRights.Transfer, out ulong clientRingGrant) != BasaltStatus.Ok)
+            {
+                _ = BasaltAbi.CapRevoke(rootRingVmo, 1UL);
+                return SipServiceProtocol.RpcErrDenied;
+            }
+            VmoBuffer ringVmo = VmoBuffer.FromHandle(clientRingGrant, 4096UL, ownsHandle: true);
+            if (ringVmo.Map(ringVirtualBase, MapProt.ReadWrite) != BasaltStatus.Ok)
+            {
+                ringVmo.Dispose();
+                _ = BasaltAbi.CapRevoke(rootRingVmo, 1UL);
                 return SipServiceProtocol.RpcErrNoSpace;
             }
             SipServiceProtocol.InitSessionRing(ringVmo.MappedAddress, 1U);
 
-            if (ringVmo.GrantReadWrite(out ulong serverRingGrant) != BasaltStatus.Ok)
+            if (BasaltAbi.ChannelCreate(rootRingVmo, 16UL, out ulong clientEp, out ulong serverEp) != BasaltStatus.Ok)
             {
                 ringVmo.Dispose();
-                return SipServiceProtocol.RpcErrDenied;
-            }
-
-            if (BasaltAbi.ChannelCreate(ringVmo.Handle, 16UL, out ulong clientEp, out ulong serverEp) != BasaltStatus.Ok)
-            {
-                _ = BasaltAbi.CapRevoke(serverRingGrant, 1UL);
-                ringVmo.Dispose();
+                _ = BasaltAbi.CapRevoke(rootRingVmo, 1UL);
                 return SipServiceProtocol.RpcErrNoSpace;
             }
 
@@ -218,15 +223,15 @@ namespace Basalt.Sdk
             {
                 _ = BasaltAbi.CapRevoke(serverEp, 0UL);
                 _ = BasaltAbi.CapRevoke(clientEp, 0UL);
-                _ = BasaltAbi.CapRevoke(serverRingGrant, 1UL);
                 ringVmo.Dispose();
+                _ = BasaltAbi.CapRevoke(rootRingVmo, 1UL);
                 return SipServiceProtocol.RpcErrPeerClosed;
             }
-            if (!directory.SendHandle(serverRingGrant))
+            if (!directory.SendHandle(rootRingVmo))
             {
                 _ = BasaltAbi.CapRevoke(clientEp, 0UL);
-                _ = BasaltAbi.CapRevoke(serverRingGrant, 1UL);
                 ringVmo.Dispose();
+                _ = BasaltAbi.CapRevoke(rootRingVmo, 1UL);
                 return SipServiceProtocol.RpcErrPeerClosed;
             }
 

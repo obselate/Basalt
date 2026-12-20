@@ -2025,14 +2025,16 @@ public shared class ServiceBus {
                 SipAbi.MemoryFence()
             }
             let _ = SipAbi.RingSignal(_nvmeCtrlEp)
-            stWord = SipAbi.ReadU64(NvmeCtrlRingBase + 0x20UL)
-            while stWord == 4UL || stWord == 5UL {
+            while true {
                 if SipAbi.WaitSetWait(0UL, _nvmeCtrlEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out waitIdx) != 0L {
                     TeardownNvmeResources()
                     return false
                 }
                 SipAbi.MemoryFence()
                 stWord = SipAbi.ReadU64(NvmeCtrlRingBase + 0x20UL)
+                if stWord != 4UL && stWord != 5UL && stWord != 0UL {
+                    break
+                }
             }
         } else if !useRamDisk && stWord == 1UL {
             _nvmeHasBasaltExtent = 1U
@@ -2443,10 +2445,13 @@ public shared class ServiceBus {
                 let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
                 return SipServiceProtocol.RpcErrPeerClosed
             }
-            if !SipServiceProtocol.SendHandleBlocking(_nvmeCtrlEp, serverEp) || !SipServiceProtocol.SendHandleBlocking(
-                _nvmeCtrlEp,
-                serverRingGrant
-            ) {
+            if !SipServiceProtocol.SendHandleBlocking(_nvmeCtrlEp, serverEp) {
+                let _ = SipAbi.CapRevoke(serverEp, 0UL)
+                let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+                return SipServiceProtocol.RpcErrPeerClosed
+            }
+            if !SipServiceProtocol.SendHandleBlocking(_nvmeCtrlEp, serverRingGrant) {
+                let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
                 return SipServiceProtocol.RpcErrPeerClosed
             }
             var r0 uint64 = 0UL
@@ -2482,10 +2487,13 @@ public shared class ServiceBus {
                 let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
                 return SipServiceProtocol.RpcErrPeerClosed
             }
-            if !SipServiceProtocol.SendHandleBlocking(_fsCtrlEp, serverEp) || !SipServiceProtocol.SendHandleBlocking(
-                _fsCtrlEp,
-                serverRingGrant
-            ) {
+            if !SipServiceProtocol.SendHandleBlocking(_fsCtrlEp, serverEp) {
+                let _ = SipAbi.CapRevoke(serverEp, 0UL)
+                let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+                return SipServiceProtocol.RpcErrPeerClosed
+            }
+            if !SipServiceProtocol.SendHandleBlocking(_fsCtrlEp, serverRingGrant) {
+                let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
                 return SipServiceProtocol.RpcErrPeerClosed
             }
             var r0 uint64 = 0UL
@@ -2573,10 +2581,13 @@ public shared class ServiceBus {
                 let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
                 return SipServiceProtocol.RpcErrPeerClosed
             }
-            if !SipServiceProtocol.SendHandleBlocking(_nvmeCtrlEp, serverEp) || !SipServiceProtocol.SendHandleBlocking(
-                _nvmeCtrlEp,
-                serverRingGrant
-            ) {
+            if !SipServiceProtocol.SendHandleBlocking(_nvmeCtrlEp, serverEp) {
+                let _ = SipAbi.CapRevoke(serverEp, 0UL)
+                let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+                return SipServiceProtocol.RpcErrPeerClosed
+            }
+            if !SipServiceProtocol.SendHandleBlocking(_nvmeCtrlEp, serverRingGrant) {
+                let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
                 return SipServiceProtocol.RpcErrPeerClosed
             }
             var r0 uint64 = 0UL

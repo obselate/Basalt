@@ -1945,6 +1945,19 @@ namespace Basalt.Kernel.Ipc
             return earliest;
         }
 
+        /// <summary>Returns the lock-free cached earliest active timed-wait deadline without acquiring TaskLock.</summary>
+        /// <returns>Earliest active timed-wait deadline, or <see cref="TicklessPolicy.NoDeadline"/> if none are armed.</returns>
+        internal static ulong PeekEarliestTimedDeadline()
+        {
+            uint* cnt = (uint*)Unsafe.AsPointer(ref _activeWaiterCount);
+            if (KernelPlatform.AtomicLoadAcquireU32(cnt) == 0u)
+            {
+                return TicklessPolicy.NoDeadline;
+            }
+            ulong* earliestPtr = (ulong*)Unsafe.AsPointer(ref _earliestTimedDeadlineTsc);
+            return KernelPlatform.AtomicLoadAcquireU64(earliestPtr);
+        }
+
         /// <summary>Wakes any expired timed waiters and returns the earliest remaining wait deadline using an O(1) lock-free cached-deadline fast path.</summary>
         /// <param name="nowTsc">Current monotonic TSC value.</param>
         /// <returns>Earliest active wait deadline, or <see cref="TicklessPolicy.NoDeadline"/> if none are armed.</returns>

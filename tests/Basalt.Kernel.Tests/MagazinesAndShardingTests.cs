@@ -265,6 +265,7 @@ namespace Basalt.Kernel.Tests
             const int TaskCount = 8;
             TaskControlBlock*[] tasks = new TaskControlBlock*[TaskCount];
             ulong[] rootVmos = new ulong[TaskCount];
+            ulong[] transferVmos = new ulong[TaskCount];
             ulong[] ringVmos = new ulong[TaskCount / 2];
             ulong[] epA = new ulong[TaskCount / 2];
             ulong[] epB = new ulong[TaskCount / 2];
@@ -274,6 +275,7 @@ namespace Basalt.Kernel.Tests
                 tasks[i] = TaskManager.CreateHostTask(TaskFlags.None);
                 Assert(tasks[i] != null, $"CreateHostTask {i} failed");
                 Assert(VmoStore.Create(tasks[i], PhysicalAllocator.Page4K * 2UL, 0UL, out rootVmos[i]) == KernelStatus.Ok, $"Root VMO {i} create failed");
+                Assert(VmoStore.Create(tasks[i], PhysicalAllocator.Page4K, 0UL, out transferVmos[i]) == KernelStatus.Ok, $"Transfer VMO {i} create failed");
             }
 
             for (int p = 0; p < TaskCount / 2; p++)
@@ -303,10 +305,12 @@ namespace Basalt.Kernel.Tests
                         ulong sendEp = reverseDir ? epB[pair] : epA[pair];
                         ulong recvEp = reverseDir ? epA[pair] : epB[pair];
                         ulong rootHandle = reverseDir ? rootVmos[(pair * 2) + 1] : rootVmos[pair * 2];
+                        ulong steadyHandle = reverseDir ? transferVmos[(pair * 2) + 1] : transferVmos[pair * 2];
 
                         for (int iter = 0; iter < 400; iter++)
                         {
-                            if (VmoStore.Grant(sender, rootHandle, RightsMask.Read | RightsMask.Transfer, out ulong derived) == KernelStatus.Ok)
+                            ulong srcVmo = (iter & 1) == 0 ? rootHandle : steadyHandle;
+                            if (VmoStore.Grant(sender, srcVmo, RightsMask.Read | RightsMask.Transfer, out ulong derived) == KernelStatus.Ok)
                             {
                                 KernelStatus st = ChannelStore.TransferHandle(sender, sendEp, derived, (ulong)(iter + 1), out _);
                                 if (st == KernelStatus.Ok)

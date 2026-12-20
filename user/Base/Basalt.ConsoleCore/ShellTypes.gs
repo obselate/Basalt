@@ -317,7 +317,7 @@ public shared class ShellServiceConnector {
     /// @param ringMapVaddr Virtual address in the caller SIP where the new session ring is mapped.
     /// @param reqId Correlation identifier for DirOpConnect.
     /// @param outClientEp Receives the connected client session endpoint handle.
-    /// @param outRingVmo Receives the client-owned root 4 KB ring VMO handle.
+    /// @param outRingVmo Receives the client-mapped 4 KB derived ring VMO grant handle (server owns root VMO).
     /// @returns True when the brokered connection succeeded.
     public func ConnectService(
         dirEp uint64,
@@ -335,42 +335,44 @@ public shared class ShellServiceConnector {
         var mapped uint64 = 0UL
         var clientEp uint64 = 0UL
         var serverEp uint64 = 0UL
-        var serverGrant uint64 = 0UL
-        let ringRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
-        if SipAbi.VmoCreate(4096UL, out ringVmo) != 0L || SipAbi.VmoMap(
-            0UL,
+        var clientGrant uint64 = 0UL
+        let clientRights = SipAbi.RightsRead | SipAbi.RightsWrite | SipAbi.RightsMap | SipAbi.RightsTransfer
+        if SipAbi.VmoCreate(4096UL, out ringVmo) != 0L || SipAbi.VmoGrant(
             ringVmo,
-            ringMapVaddr,
-            0UL,
-            4096UL,
-            SipAbi.ProtReadWrite,
-            out mapped
+            clientRights,
+            out clientGrant
         ) != 0L ||
-            SipAbi.ChannelCreate(ringVmo, 16UL, out clientEp, out serverEp) != 0L || SipAbi.VmoGrant(
-            ringVmo,
-            ringRights,
-            out serverGrant
-        ) != 0L {
+            SipAbi.VmoMap(0UL, clientGrant, ringMapVaddr, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L ||
+            SipAbi.ChannelCreate(ringVmo, 16UL, out clientEp, out serverEp) != 0L {
             if serverEp != 0UL {
                 let _ = SipAbi.CapRevoke(serverEp, 0UL)
             }
             if clientEp != 0UL {
                 let _ = SipAbi.CapRevoke(clientEp, 0UL)
             }
+            if clientGrant != 0UL {
+                let _ = SipAbi.VmoUnmap(0UL, clientGrant, ringMapVaddr, 0UL, 4096UL)
+                let _ = SipAbi.CapRevoke(clientGrant, 1UL)
+            }
             if ringVmo != 0UL {
-                let _ = SipAbi.VmoUnmap(0UL, ringVmo, ringMapVaddr, 0UL, 4096UL)
                 let _ = SipAbi.CapRevoke(ringVmo, 1UL)
             }
             return false
         }
 
         SipServiceProtocol.InitSessionRing(ringMapVaddr, 1U)
-        if !SipServiceProtocol.SendHandleBlocking(dirEp, serverEp) || !SipServiceProtocol.SendHandleBlocking(
-            dirEp,
-            serverGrant
-        ) {
+        if !SipServiceProtocol.SendHandleBlocking(dirEp, serverEp) {
+            let _ = SipAbi.CapRevoke(serverEp, 0UL)
             let _ = SipAbi.CapRevoke(clientEp, 0UL)
-            let _ = SipAbi.VmoUnmap(0UL, ringVmo, ringMapVaddr, 0UL, 4096UL)
+            let _ = SipAbi.VmoUnmap(0UL, clientGrant, ringMapVaddr, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(clientGrant, 1UL)
+            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            return false
+        }
+        if !SipServiceProtocol.SendHandleBlocking(dirEp, ringVmo) {
+            let _ = SipAbi.CapRevoke(clientEp, 0UL)
+            let _ = SipAbi.VmoUnmap(0UL, clientGrant, ringMapVaddr, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(clientGrant, 1UL)
             let _ = SipAbi.CapRevoke(ringVmo, 1UL)
             return false
         }
@@ -398,13 +400,13 @@ public shared class ShellServiceConnector {
         )
         if st != SipServiceProtocol.RpcOk {
             let _ = SipAbi.CapRevoke(clientEp, 0UL)
-            let _ = SipAbi.VmoUnmap(0UL, ringVmo, ringMapVaddr, 0UL, 4096UL)
-            let _ = SipAbi.CapRevoke(ringVmo, 1UL)
+            let _ = SipAbi.VmoUnmap(0UL, clientGrant, ringMapVaddr, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(clientGrant, 1UL)
             return false
         }
 
         outClientEp = clientEp
-        outRingVmo = ringVmo
+        outRingVmo = clientGrant
         return true
     }
 }
