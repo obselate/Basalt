@@ -84,8 +84,8 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Non-zero when this thread just woke with positive sleep credit and should enqueue at head.</summary>
         internal byte WakeBoostPending;
 
-        /// <summary>Explicit alignment padding.</summary>
-        internal byte SchedPad;
+        /// <summary>Per-task bitmap stack slot index (0..63), or <see cref="ThreadManager.NoBitmapStackSlot"/> when caller-supplied or overflow.</summary>
+        internal byte StackSlotIndex;
 
         /// <summary>Physical address of this thread's 4 KB 64-byte-aligned XSAVE/XSAVEOPT state buffer.</summary>
         internal ulong XsaveAreaPhys;
@@ -144,6 +144,9 @@ namespace Basalt.Kernel.Tasks
 
         /// <summary>Sentinel <see cref="ThreadControlBlock.StackVmoId"/> value when no kernel-allocated stack VMO is owned.</summary>
         internal const uint NoStackVmo = 0xFFFF_FFFFu;
+
+        /// <summary>Sentinel <see cref="ThreadControlBlock.StackSlotIndex"/> value when not occupying a per-task bitmap stack slot.</summary>
+        internal const byte NoBitmapStackSlot = 0xFF;
 
         /// <summary>Initial Ring-3 RFLAGS value enabling maskable hardware interrupts (IF=1, reserved bit 1 set).</summary>
         internal const ulong InitialUserRflags = 0x202UL;
@@ -211,6 +214,7 @@ namespace Basalt.Kernel.Tasks
                 ThreadControlBlock* th = GetThreadSlot(i);
                 th->ObjectGeneration = 1u;
                 th->StackVmoId = NoStackVmo;
+                th->StackSlotIndex = NoBitmapStackSlot;
             }
             _nextSpawnCpuCursor = 0;
             _nextFreeThreadSlot = 0;
@@ -389,6 +393,7 @@ namespace Basalt.Kernel.Tasks
             ArchHal.InitializeThreadExtendedState(xsaveVirt);
 
             uint stackVmoId = NoStackVmo;
+            byte stackSlotIndex = NoBitmapStackSlot;
             ulong guardBottom = 0;
             ulong stackBase = 0;
             ulong stackTop = 0;
@@ -406,7 +411,21 @@ namespace Basalt.Kernel.Tasks
                     return null;
                 }
 
-                guardBottom = StackWindowBase + ((ulong)slot * StackSlotStride);
+                ulong stackSlotOffset;
+                ulong freeMask = ~task->StackSlotMask;
+                if (freeMask != 0UL)
+                {
+                    int bit = KernelPlatform.TrailingZeroCount64(freeMask);
+                    task->StackSlotMask |= 1UL << bit;
+                    stackSlotIndex = (byte)bit;
+                    stackSlotOffset = (ulong)(uint)bit;
+                }
+                else
+                {
+                    stackSlotOffset = 64UL + (ulong)(uint)slot;
+                }
+
+                guardBottom = StackWindowBase + (stackSlotOffset * StackSlotStride);
                 stackBase = guardBottom + PageTables.Page4K;
                 stackTop = stackBase + ThreadStackBytes;
 
@@ -421,6 +440,10 @@ namespace Basalt.Kernel.Tasks
                     out _);
                 if (mapStatus != KernelStatus.Ok)
                 {
+                    if (stackSlotIndex != NoBitmapStackSlot)
+                    {
+                        task->StackSlotMask &= ~(1UL << stackSlotIndex);
+                    }
                     VmoStore.DestroyVmoByIdLocked(stackVmoId);
                     PhysicalAllocator.FreeFrame4K(xsavePhys);
                     TaskQuotaStore.RefundFramesLocked(quotaGroupId, 1UL);
@@ -447,6 +470,7 @@ namespace Basalt.Kernel.Tasks
             thread->HandleRefCount = 0;
             thread->SleepCredit = (ushort)TicklessPolicy.InitialSleepCredit;
             thread->WakeBoostPending = 0;
+            thread->StackSlotIndex = stackSlotIndex;
             thread->XsaveAreaPhys = xsavePhys;
             thread->StackGuardBottomVirt = guardBottom;
             thread->StackBaseVirt = stackBase;
@@ -477,6 +501,7 @@ namespace Basalt.Kernel.Tasks
             *thread = default;
             thread->ObjectGeneration = bumpedGen;
             thread->StackVmoId = NoStackVmo;
+            thread->StackSlotIndex = NoBitmapStackSlot;
             if (quotaGroupId != 0u)
             {
                 TaskQuotaStore.RefundThreadsLocked(quotaGroupId, 1u);
@@ -517,6 +542,7 @@ namespace Basalt.Kernel.Tasks
                         thread->StackVmoId = NoStackVmo;
                         VmoStore.DestroyVmoByIdLocked(vmoId);
                     }
+                    ReleaseStackSlotLocked(thread);
                     ChannelStore.CancelThreadWaitLocked(tid);
                     if (thread->HandleRefCount == 0u)
                     {
@@ -579,12 +605,34 @@ namespace Basalt.Kernel.Tasks
                     *th = default;
                     th->ObjectGeneration = bumpedGen;
                     th->StackVmoId = NoStackVmo;
+                    th->StackSlotIndex = NoBitmapStackSlot;
                     if (quotaGroupId != 0u)
                     {
                         TaskQuotaStore.RefundThreadsLocked(quotaGroupId, 1u);
                         TaskQuotaStore.ReleaseReferenceLocked(quotaGroupId);
                     }
                 }
+            }
+            TaskControlBlock* ownerTask = TaskManager.GetTaskById(taskId);
+            if (ownerTask != null)
+            {
+                ownerTask->StackSlotMask = 0UL;
+            }
+        }
+
+        /// <summary>Returns a thread's per-task bitmap stack slot to its owning task while holding TaskLock.</summary>
+        /// <param name="thread">Thread whose kernel-allocated stack has already been destroyed.</param>
+        private static void ReleaseStackSlotLocked(ThreadControlBlock* thread)
+        {
+            byte idx = thread->StackSlotIndex;
+            if (idx != NoBitmapStackSlot)
+            {
+                TaskControlBlock* owner = TaskManager.GetTaskById(thread->OwnerTaskId);
+                if (owner != null)
+                {
+                    owner->StackSlotMask &= ~(1UL << idx);
+                }
+                thread->StackSlotIndex = NoBitmapStackSlot;
             }
         }
 
@@ -751,6 +799,7 @@ namespace Basalt.Kernel.Tasks
                         spawned->StackVmoId = NoStackVmo;
                         VmoStore.DestroyVmoByIdLocked(vmoId);
                     }
+                    ReleaseStackSlotLocked(spawned);
                     ReapThreadSlotLocked(spawned);
                     IrqSpinLock.Release(vlk, vTok);
                     IrqSpinLock.Release(tlk, tTok);

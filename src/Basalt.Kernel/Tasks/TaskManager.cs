@@ -97,6 +97,9 @@ namespace Basalt.Kernel.Tasks
         /// <summary>Inspector handle token assigned when frozen on fault.</summary>
         internal ulong FrozenInspectorToken;
 
+        /// <summary>Per-task 64-bit occupancy bitmap for lowest-slot kernel-allocated thread stack windows (slots 0..63).</summary>
+        internal ulong StackSlotMask;
+
         /// <summary>Lower-bound hint of the first unoccupied capability handle slot.</summary>
         internal uint FirstFreeSlot;
 
@@ -494,6 +497,7 @@ namespace Basalt.Kernel.Tasks
             task->ParentTaskId = 0u;
             task->TrampolinePhys = trampPhys;
             task->FrozenInspectorToken = 0;
+            task->StackSlotMask = 0UL;
             task->FirstFreeSlot = 0;
             task->LiveHandleCount = 0;
             task->ManageHandleRefCount = 0;
@@ -2116,6 +2120,7 @@ namespace Basalt.Kernel.Tasks
             task->UserTableFrameCount = 0;
             task->ParentTaskId = 0;
             task->TrampolineOnlyPt = 0;
+            task->StackSlotMask = 0UL;
             return allSynced;
         }
     }
