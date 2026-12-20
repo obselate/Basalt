@@ -129,6 +129,15 @@ namespace Basalt.Sip.Common
         /// <summary>Filtered SUP.DIR opcode attaching a 128 KB shared-memory L2 Ethernet packet-ring bridge on NET.EXE for an authorized `pci.network` package.</summary>
         public const uint DirOpAttachNetLink = 13U;
 
+        /// <summary>Filtered SUP.DIR opcode returning all six BAR sizes, prefetchable mask, physical bases, and MSI-X metadata for a leased PCIe device.</summary>
+        public const uint DirOpQueryPciDeviceBars = 15U;
+
+        /// <summary>Filtered SUP.DIR opcode leasing an attenuated RW+Map+Transfer handle to the UEFI GOP framebuffer for `pci.display` or privileged callers.</summary>
+        public const uint DirOpAcquireGopFramebuffer = 16U;
+
+        /// <summary>Bit 31 in `CtrlOpAcceptClient` arg0 indicating a trusted Supervisor or privileged Base OS caller.</summary>
+        public const uint CallerCapPrivileged = 0x80000000U;
+
         /// <summary>Privileged console directory opcode requesting an admin provisioning block session on BLK.NVME, BLK.AHCI, or BLK.USB.</summary>
         public const uint DirOpConnectAdminBlock = 25U;
 

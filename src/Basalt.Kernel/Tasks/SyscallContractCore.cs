@@ -517,7 +517,19 @@ namespace Basalt.Kernel.Tasks
                     status = ChannelStore.TransferHandle(caller, arg0, arg1, nowTsc, out out0);
                     break;
                 case 9:
-                    if (arg2 > ChannelStore.MaxWaitHandles || arg3 > (ulong)WaitMode.WaitAll)
+                    if (arg3 == (ulong)WaitMode.PortBind || arg3 == (ulong)WaitMode.PortUnbind)
+                    {
+                        status = EventPortStore.DispatchPortControl(
+                            caller,
+                            arg0,
+                            arg1,
+                            arg2,
+                            (WaitMode)(uint)arg3,
+                            arg4,
+                            arg5,
+                            nowTsc);
+                    }
+                    else if (arg2 > ChannelStore.MaxWaitHandles || arg3 > (ulong)WaitMode.WaitAll)
                     {
                         status = KernelStatus.InvalidArgument;
                     }

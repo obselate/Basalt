@@ -377,8 +377,9 @@ public shared class GraphicsServiceHost {
     /// @param serverEp Server-side client channel endpoint handle.
     /// @param serverRingGrant Derived 4 KB client session ring VMO grant.
     /// @param ctrlReqId Unique control RPC request identifier.
+    /// @param callerCapMask Supervisor-stamped caller capability mask passed in `arg0`.
     /// @returns RpcOk on success, or a negative RPC error code.
-    public func AcceptGpuClient(serverEp uint64, serverRingGrant uint64, ctrlReqId uint64) int32 {
+    public func AcceptGpuClient(serverEp uint64, serverRingGrant uint64, ctrlReqId uint64, callerCapMask uint64) int32 {
         if GpuHealthy == 0U || _gpuCtrlEp == 0UL {
             let _ = SipAbi.CapRevoke(serverEp, 0UL)
             let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
@@ -404,7 +405,7 @@ public shared class GraphicsServiceHost {
             SipServiceProtocol.CtrlOpAcceptClient,
             0U,
             ctrlReqId,
-            0UL,
+            callerCapMask,
             0UL,
             0UL,
             0UL,
@@ -425,8 +426,9 @@ public shared class GraphicsServiceHost {
     /// @param serverEp Server-side client channel endpoint handle.
     /// @param serverRingGrant Derived 4 KB client session ring VMO grant.
     /// @param ctrlReqId Unique control RPC request identifier.
+    /// @param callerCapMask Supervisor-stamped caller capability mask passed in `arg0`.
     /// @returns RpcOk on success, or a negative RPC error code.
-    public func AcceptCompClient(serverEp uint64, serverRingGrant uint64, ctrlReqId uint64) int32 {
+    public func AcceptCompClient(serverEp uint64, serverRingGrant uint64, ctrlReqId uint64, callerCapMask uint64) int32 {
         if CompHealthy == 0U || _compCtrlEp == 0UL {
             let _ = SipAbi.CapRevoke(serverEp, 0UL)
             let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
@@ -452,7 +454,7 @@ public shared class GraphicsServiceHost {
             SipServiceProtocol.CtrlOpAcceptClient,
             0U,
             ctrlReqId,
-            0UL,
+            callerCapMask,
             0UL,
             0UL,
             0UL,

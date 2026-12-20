@@ -60,11 +60,14 @@ namespace Basalt.Sip.Runtime
         /// <summary>Byte size of each lazily mapped heap VMO segment (256 KB = 64 pages).</summary>
         private const ulong SegmentBytes = 256UL * 1024UL;
 
-        /// <summary>Maximum number of 256 KB segments per SIP (64 MB total).</summary>
-        private const ulong MaxSegments = 256UL;
+        /// <summary>Maximum number of lazily mapped 256 KB segments per SIP matching the 16 GB arena (0x40_0000_0000..0x44_0000_0000).</summary>
+        private const ulong MaxSegments = 65536UL;
 
         /// <summary>Virtual base address reserved for large (&gt; 64 KB) dedicated-VMO heap blocks.</summary>
         private const ulong LargeArenaBase = 0x0000_0044_0000_0000UL;
+
+        /// <summary>Exclusive upper virtual address bound of the large dedicated-VMO heap arena (16 GB).</summary>
+        private const ulong LargeArenaLimit = 0x0000_0048_0000_0000UL;
 
         /// <summary>Standard 4 KB page size.</summary>
         private const ulong Page4K = 4096UL;
@@ -381,6 +384,11 @@ namespace Basalt.Sip.Runtime
             }
 
             ulong targetVaddr = _largeCursor;
+            if (targetVaddr < LargeArenaBase || vmoBytes > (LargeArenaLimit - targetVaddr))
+            {
+                Syscall6(3UL, vmoHandle, 1UL, 0UL, 0UL, 0UL, 0UL, out _, out _);
+                return null;
+            }
             if (Syscall6(1UL, 0UL, vmoHandle, targetVaddr, 0UL, vmoBytes, 3UL, out ulong mappedVaddr, out _) != 0L)
             {
                 Syscall6(3UL, vmoHandle, 1UL, 0UL, 0UL, 0UL, 0UL, out _, out _);

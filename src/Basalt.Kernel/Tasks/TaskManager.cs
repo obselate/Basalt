@@ -1206,6 +1206,7 @@ namespace Basalt.Kernel.Tasks
             }
             if (prevKind == ObjectKind.Thread && prevObjectId != 0)
             {
+                EventPortStore.OnThreadHandleClosedForTaskLocked(task->TaskId, prevObjectId, prevTargetGen);
                 ThreadManager.OnThreadHandleClosedLocked(prevObjectId, prevTargetGen);
             }
             else if (prevKind == ObjectKind.IrqEvent && prevObjectId != 0)

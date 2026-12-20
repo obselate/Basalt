@@ -403,6 +403,21 @@ namespace Basalt.Kernel.Tasks
 
             if (frame->CallId == 9UL)
             {
+                if (frame->Arg3 == (ulong)WaitMode.PortBind || frame->Arg3 == (ulong)WaitMode.PortUnbind)
+                {
+                    frame->ReturnStatus = (long)EventPortStore.DispatchPortControl(
+                        caller,
+                        frame->Arg0,
+                        frame->Arg1,
+                        frame->Arg2,
+                        (WaitMode)(uint)frame->Arg3,
+                        frame->Arg4,
+                        frame->Arg5,
+                        ChannelStore.HasActiveWaiters ? CpuNative.Rdtsc() : 0UL);
+                    frame->OutValue0 = 0UL;
+                    UnwindIfTaskStoppedOrFrozen(caller, thread, frame);
+                    return;
+                }
                 if (frame->Arg2 > ChannelStore.MaxWaitHandles || frame->Arg3 > (ulong)WaitMode.WaitAll)
                 {
                     frame->ReturnStatus = (long)KernelStatus.InvalidArgument;

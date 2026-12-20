@@ -140,6 +140,15 @@ public shared class BpkgProtocol {
     /// SUP.DIR opcode launching an installed foreground native `KindApp` PE32+ package with an 8 KB stdio VMO, resource quota, and filtered capabilities.
     public const DirOpPkgRunApp uint32 = 14U
 
+    /// Filtered SUP.DIR opcode returning all six BAR sizes, prefetchable mask, physical bases, and MSI-X metadata for a leased PCIe device.
+    public const DirOpQueryPciDeviceBars uint32 = 15U
+
+    /// Filtered SUP.DIR opcode leasing an attenuated RW+Map+Transfer handle to the UEFI GOP framebuffer for `pci.display` or privileged callers.
+    public const DirOpAcquireGopFramebuffer uint32 = 16U
+
+    /// Bit 31 in `CtrlOpAcceptClient` arg0 indicating a trusted Supervisor or privileged Base OS caller.
+    public const CallerCapPrivileged uint32 = 0x80000000U
+
     /// Flag on `DirOpPkgInstall` explicitly approving newly added capabilities during an upgrade.
     public const PkgFlagApproveCapDiff uint32 = 1U
 

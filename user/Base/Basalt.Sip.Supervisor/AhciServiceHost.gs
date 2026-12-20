@@ -150,18 +150,22 @@ public shared class AhciServiceHost {
     /// @param serverEp Server-side client channel endpoint handle.
     /// @param serverRingGrant Derived RW client session ring VMO grant.
     /// @param reqId Monotonic control-RPC correlation identifier.
-    /// @param isAdmin True to authorize admin disk provisioning RPCs on the accepted session.
+    /// @param isAdmin True to authorize admin provisioning on the accepted session.
+    /// @param callerCapMask Supervisor-stamped caller capability mask passed in `arg0`.
     /// @returns RpcOk when AHCI.EXE accepted the client session.
-    public func AcceptAhciClient(serverEp uint64, serverRingGrant uint64, reqId uint64, isAdmin bool) int32 {
+    public func AcceptAhciClient(serverEp uint64, serverRingGrant uint64, reqId uint64, isAdmin bool, callerCapMask uint64) int32 {
         if AhciHealthy == 0U || (!isAdmin && AhciDiskReady == 0U) || _ahciCtrlEp == 0UL {
             let _ = SipAbi.CapRevoke(serverEp, 0UL)
             let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
             return SipServiceProtocol.RpcErrPeerClosed
         }
-        if !SipServiceProtocol.SendHandleBlocking(_ahciCtrlEp, serverEp) || !SipServiceProtocol.SendHandleBlocking(
-            _ahciCtrlEp,
-            serverRingGrant
-        ) {
+        if !SipServiceProtocol.SendHandleBlocking(_ahciCtrlEp, serverEp) {
+            let _ = SipAbi.CapRevoke(serverEp, 0UL)
+            let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        if !SipServiceProtocol.SendHandleBlocking(_ahciCtrlEp, serverRingGrant) {
+            let _ = SipAbi.CapRevoke(serverRingGrant, 1UL)
             return SipServiceProtocol.RpcErrPeerClosed
         }
         var r0 uint64 = 0UL
@@ -179,7 +183,7 @@ public shared class AhciServiceHost {
             SipServiceProtocol.CtrlOpAcceptClient,
             ctrlFlags,
             reqId,
-            0UL,
+            callerCapMask,
             0UL,
             0UL,
             0UL,

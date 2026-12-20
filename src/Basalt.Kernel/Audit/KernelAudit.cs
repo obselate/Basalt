@@ -76,7 +76,7 @@ namespace Basalt.Kernel.Audit
             {
                 return false;
             }
-            if (sizeof(TaskHandleTable) == 0 || sizeof(HandleDirEntry) != 16 || sizeof(ChannelEndpoint) != 128)
+            if (sizeof(TaskHandleTable) == 0 || sizeof(HandleDirEntry) != 16 || sizeof(ChannelEndpoint) != 128 || sizeof(EventPortPacket) != 16 || sizeof(PortBinding) != 64)
             {
                 return false;
             }

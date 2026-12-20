@@ -79,8 +79,28 @@ enum {
 
 enum {
     BASALT_WAIT_ANY = 0ULL,
-    BASALT_WAIT_ALL = 1ULL
+    BASALT_WAIT_ALL = 1ULL,
+    BASALT_WAIT_PORT_BIND = 2ULL,
+    BASALT_WAIT_PORT_UNBIND = 3ULL
 };
+
+enum {
+    BASALT_PORT_EVENT_READABLE = 1U,
+    BASALT_PORT_EVENT_PEER_CLOSED = 2U,
+    BASALT_PORT_EVENT_IRQ = 4U,
+    BASALT_PORT_EVENT_THREAD_EXITED = 8U,
+    BASALT_PORT_EVENT_HANDLE_MOVED = 16U,
+    BASALT_PORT_EVENT_REVOKED = 32U
+};
+
+#define BASALT_PORT_RING_HEADER_BYTES 0x40ULL
+#define BASALT_PORT_PACKET_STRIDE 16ULL
+
+typedef struct {
+    uint64_t user_key;
+    uint32_t events;
+    uint32_t reserved;
+} basalt_event_port_packet_t;
 
 #define BASALT_NO_DEADLINE 0xFFFFFFFFFFFFFFFFULL
 #define BASALT_BOOT_INFO_MAGIC 0xBA5A17B0071F0001ULL
@@ -223,6 +243,42 @@ static inline basalt_status_t basalt_wait_set_wait(
         0,
         out_signaled_index,
         &ignored);
+}
+
+static inline basalt_status_t basalt_port_bind(
+    basalt_handle_t port_endpoint,
+    basalt_handle_t watched_handle,
+    uint64_t event_mask,
+    uint64_t user_key) {
+    uint64_t o0 = 0;
+    uint64_t o1 = 0;
+    return SipSyscall6(
+        BASALT_SYS_WAIT_SET_WAIT,
+        port_endpoint,
+        watched_handle,
+        event_mask,
+        BASALT_WAIT_PORT_BIND,
+        user_key,
+        0,
+        &o0,
+        &o1);
+}
+
+static inline basalt_status_t basalt_port_unbind(
+    basalt_handle_t port_endpoint,
+    basalt_handle_t watched_handle) {
+    uint64_t o0 = 0;
+    uint64_t o1 = 0;
+    return SipSyscall6(
+        BASALT_SYS_WAIT_SET_WAIT,
+        port_endpoint,
+        watched_handle,
+        0,
+        BASALT_WAIT_PORT_UNBIND,
+        0,
+        0,
+        &o0,
+        &o1);
 }
 
 static inline basalt_status_t basalt_task_create(
