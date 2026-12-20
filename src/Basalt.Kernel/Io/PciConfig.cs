@@ -49,8 +49,29 @@ namespace Basalt.Kernel.Io
         /// <summary>PCI Capability ID for legacy MSI.</summary>
         internal const byte CapIdMsi = 0x05;
 
+        /// <summary>PCI Capability ID for PCI Express capability structure.</summary>
+        internal const byte CapIdPcie = 0x10;
+
         /// <summary>PCI Capability ID for MSI-X.</summary>
         internal const byte CapIdMsix = 0x11;
+
+        /// <summary>Byte offset of the PCIe Device Capabilities register within the PCIe capability structure.</summary>
+        internal const uint PcieRegDevCap = 0x04u;
+
+        /// <summary>Byte offset of the PCIe Device Control register within the PCIe capability structure.</summary>
+        internal const uint PcieRegDevCtl = 0x08u;
+
+        /// <summary>Byte offset of the PCIe Device Status register within the PCIe capability structure.</summary>
+        internal const uint PcieRegDevSta = 0x0Au;
+
+        /// <summary>PCIe Device Capabilities bit advertising Function Level Reset support (bit 28).</summary>
+        internal const uint PcieDevCapFlr = 1u << 28;
+
+        /// <summary>PCIe Device Control bit initiating a Function Level Reset (bit 15).</summary>
+        internal const ushort PcieDevCtlInitiateFlr = 1 << 15;
+
+        /// <summary>PCIe Device Status bit indicating pending non-posted transactions (bit 5).</summary>
+        internal const ushort PcieDevStaTransactionsPending = 1 << 5;
 
         /// <summary>PCIe Extended Capability configuration space base offset.</summary>
         internal const uint ExtCapBaseOffset = 0x100u;
@@ -719,6 +740,15 @@ namespace Basalt.Kernel.Io
                         ushort msiCtrl = KernelPlatform.ReadMmioU16(ecamFuncPhys + capOff + 2u);
                         KernelPlatform.WriteMmioU16(ecamFuncPhys + capOff + 2u, (ushort)(msiCtrl & ~0x0001));
                     }
+                    else if (capId == CapIdPcie && desc.PcieCapOffset == 0)
+                    {
+                        desc.PcieCapOffset = capOff;
+                        uint devCap = KernelPlatform.ReadMmioU32(ecamFuncPhys + capOff + PcieRegDevCap);
+                        if ((devCap & PcieDevCapFlr) != 0u)
+                        {
+                            desc.HasPcieFlr = 1;
+                        }
+                    }
                     else if (capId == CapIdMsix && desc.MsixCapOffset == 0)
                     {
                         ushort msgCtrl = KernelPlatform.ReadMmioU16(ecamFuncPhys + capOff + 2u);
@@ -750,6 +780,82 @@ namespace Basalt.Kernel.Io
             KernelPlatform.WriteMmioU16(ecamFuncPhys + RegCommand, defaultDenyCmd);
             desc.CachedPciCommand = defaultDenyCmd;
             desc.CachedCommandState = hasRmrr ? (byte)0x1F : (byte)0x1B;
+        }
+
+        /// <summary>Executes a PCIe Function Level Reset on <paramref name="dev"/> to drain all in-flight device DMA before restoring BARs and masked control state.</summary>
+        /// <param name="dev">Target endpoint descriptor advertising <see cref="DeviceDescriptor.HasPcieFlr"/> without firmware RMRR continuity.</param>
+        /// <returns>True when Function Level Reset ran and the endpoint returned ready with restored BARs.</returns>
+        internal static bool PerformFunctionLevelReset(DeviceDescriptor* dev)
+        {
+            if (dev == null || dev->EcamPhys == 0UL || dev->PcieCapOffset < 0x40 || dev->HasPcieFlr == 0 || dev->HasRmrr != 0)
+            {
+                return false;
+            }
+
+            ulong ecam = dev->EcamPhys;
+            uint pcieCap = dev->PcieCapOffset;
+            ushort expectedVendor = (ushort)(dev->VendorDeviceId & 0xFFFFu);
+            ushort origCmd = KernelPlatform.ReadMmioU16(ecam + RegCommand);
+            ushort quiesceCmd = (ushort)((origCmd & ~CmdBusMaster) | CmdIntxDisable);
+            KernelPlatform.WriteMmioU16(ecam + RegCommand, quiesceCmd);
+
+            uint* savedBars = stackalloc uint[6];
+            for (int i = 0; i < 6; i++)
+            {
+                savedBars[i] = KernelPlatform.ReadMmioU32(ecam + RegBar0 + ((uint)i * 4u));
+            }
+
+            for (uint spin = 0u; spin < 10_000u; spin++)
+            {
+                if ((KernelPlatform.ReadMmioU16(ecam + pcieCap + PcieRegDevSta) & PcieDevStaTransactionsPending) == 0u)
+                {
+                    break;
+                }
+                if ((spin & 0xFFu) == 0xFFu)
+                {
+                    KernelPlatform.PollIpiWhileSpinning();
+                }
+                KernelPlatform.SpinPause();
+            }
+
+            ushort devCtl = KernelPlatform.ReadMmioU16(ecam + pcieCap + PcieRegDevCtl);
+            KernelPlatform.WriteMmioU16(ecam + pcieCap + PcieRegDevCtl, (ushort)(devCtl | PcieDevCtlInitiateFlr));
+
+            bool ready = false;
+            for (uint waitMs = 0u; waitMs <= 100u; waitMs++)
+            {
+                ushort vendor = KernelPlatform.ReadMmioU16(ecam + RegVendorId);
+                if (vendor == expectedVendor && vendor != 0xFFFFu && vendor != 0x0001u)
+                {
+                    ushort sta = KernelPlatform.ReadMmioU16(ecam + pcieCap + PcieRegDevSta);
+                    ushort ctl = KernelPlatform.ReadMmioU16(ecam + pcieCap + PcieRegDevCtl);
+                    if ((sta & PcieDevStaTransactionsPending) == 0u && (ctl & PcieDevCtlInitiateFlr) == 0u)
+                    {
+                        ready = true;
+                        break;
+                    }
+                }
+                if (waitMs < 100u)
+                {
+                    KernelPlatform.PollIpiWhileSpinning();
+                    KernelPlatform.DelayMilliseconds(1u);
+                }
+            }
+
+            for (int i = 0; i < 6; i++)
+            {
+                KernelPlatform.WriteMmioU32(ecam + RegBar0 + ((uint)i * 4u), savedBars[i]);
+            }
+
+            KernelPlatform.WriteMmioU16(ecam + pcieCap + PcieRegDevCtl, (ushort)(devCtl & ~PcieDevCtlInitiateFlr));
+            _ = DisableAtsIfPresent(ecam);
+            SetMsixState(ecam, dev->MsixCapOffset, dev->MsiCapOffset, enable: false);
+
+            ushort restoredCmd = (ushort)((origCmd & ~CmdBusMaster) | CmdMemorySpace | CmdIntxDisable);
+            KernelPlatform.WriteMmioU16(ecam + RegCommand, restoredCmd);
+            dev->CachedPciCommand = restoredCmd;
+            dev->CachedCommandState = 0;
+            return ready;
         }
 
         /// <summary>Updates PCI Command Memory Space, Bus Master Enable, and legacy INTx disable bits via ECAM, reusing a cached register image when available.</summary>

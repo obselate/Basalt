@@ -71,8 +71,11 @@ namespace Basalt.Kernel.Io
         /// <summary>Bitmask of PCI BARs 0..5 implemented as 64-bit Memory BAR decoders.</summary>
         internal byte Bar64BitMask;
 
-        /// <summary>Explicit alignment padding.</summary>
-        internal ushort PadAmd1;
+        /// <summary>PCI capability offset of the PCI Express capability structure, or 0 if absent.</summary>
+        internal byte PcieCapOffset;
+
+        /// <summary>Non-zero when PCI Express Device Capabilities advertises Function Level Reset support.</summary>
+        internal byte HasPcieFlr;
 
         /// <summary>Number of MSI-X table entries supported by this endpoint (1..2048).</summary>
         internal ushort MsixTableCount;

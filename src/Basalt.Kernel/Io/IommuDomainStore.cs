@@ -829,7 +829,7 @@ namespace Basalt.Kernel.Io
                 dev->BoundVmoCount--;
             }
 
-            bool synced = touched2M
+            bool synced = (touched2M || unlinkedSlptCount > 0u)
                 ? KernelPlatform.IommuSyncIotlb(dev->UnitIndex, dev->DomainId)
                 : KernelPlatform.IommuSyncIotlbRange(dev->UnitIndex, dev->DomainId, iova, unbindPages, wasPresent: true);
             if (!synced)
@@ -1746,6 +1746,7 @@ namespace Basalt.Kernel.Io
 
                 SyncDeviceCommandFlagsLocked(dev, enableMemory: true, enableBusMaster: false, disableIntx: true);
                 SyncDeviceMsixStateLocked(dev, enable: false);
+                QuiesceDeviceWithFlrLocked(dev);
                 bool synced = KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, 0UL, AgawCode, present: false);
 
                 for (int i = 0; i < MaxDmaBindings; i++)
@@ -1787,6 +1788,34 @@ namespace Basalt.Kernel.Io
                 }
             }
             return revokedBindings;
+        }
+
+        /// <summary>Executes PCIe Function Level Reset on <paramref name="dev"/> when supported without RMRR continuity and clears cached MSI-X table state.</summary>
+        /// <param name="dev">Target device descriptor being quiesced prior to IOMMU domain teardown.</param>
+        private static void QuiesceDeviceWithFlrLocked(DeviceDescriptor* dev)
+        {
+            if (dev == null || dev->HasPcieFlr == 0 || dev->HasRmrr != 0 || dev->EcamPhys == 0UL)
+            {
+                return;
+            }
+            _ = PciConfig.PerformFunctionLevelReset(dev);
+            uint devId = dev->DomainId;
+            ulong barStart = 0UL;
+            ulong barEnd = 0UL;
+            if (dev->MsixCapOffset != 0 && dev->MsixTableBir < 6)
+            {
+                barStart = dev->BarBasePhys[dev->MsixTableBir];
+                barEnd = barStart + dev->BarByteSize[dev->MsixTableBir];
+            }
+            for (uint q = 1u; q <= (uint)MaxIrqEvents; q++)
+            {
+                IrqEventEntry* ev = GetIrqEventPtr(q);
+                if (ev != null && (ev->DeviceId == devId || (barStart != 0UL && ev->LastMsixEntryPhys >= barStart && ev->LastMsixEntryPhys < barEnd)))
+                {
+                    ev->LastMsixEntryPhys = 0UL;
+                    ev->MsixUnmasked = 0;
+                }
+            }
         }
 
         /// <summary>Disables DMA, IRQs, BAR mappings, and SLPT frames for <paramref name="dev"/> following strict HW-01 teardown ordering.</summary>
@@ -1837,6 +1866,7 @@ namespace Basalt.Kernel.Io
             bool domainSynced = true;
             if (IsHardwareActive && hadBindings)
             {
+                QuiesceDeviceWithFlrLocked(dev);
                 domainSynced = KernelPlatform.IommuSyncDomain(dev->UnitIndex, dev->Bdf, dev->DomainId, 0UL, AgawCode, present: false);
                 if (!domainSynced)
                 {
