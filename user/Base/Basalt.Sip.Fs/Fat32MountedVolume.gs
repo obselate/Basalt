@@ -1170,17 +1170,18 @@ public class Fat32MountedVolume {
             return false
         }
         let firstData = uint64(rsvd) + (uint64(numFats) * uint64(fatSz32))
+        let maxPartSecs = _totalSectors512 - partLba
         let effectiveTot = if totSec32 > 0UL {
             totSec32
         } else {
-            _totalSectors512 - partLba
+            maxPartSecs
         }
-        if firstData >= effectiveTot || (partLba + firstData) >= _totalSectors512 {
+        if effectiveTot > maxPartSecs || firstData >= effectiveTot || (partLba + firstData) >= _totalSectors512 {
             return false
         }
         let dataSecs = effectiveTot - firstData
         let clusCount = dataSecs / uint64(secPerClus)
-        if clusCount < 2UL {
+        if clusCount < 2UL || clusCount > 0x0FFFFFF0UL || uint64(rootClus - 2U) >= clusCount {
             return false
         }
 
@@ -1217,7 +1218,7 @@ public class Fat32MountedVolume {
         var clus = startCluster
         var hops int32 = 0
         var reachedEnd = false
-        while clus >= 2U && clus < 0x0FFFFFF8U && hops < MaxClusterHops && !reachedEnd {
+        while clus >= 2U && (clus - 2U) < _totalClusters && clus < 0x0FFFFFF8U && hops < MaxClusterHops && !reachedEnd {
             let clusLba = _partStartLba + _firstDataSec + (uint64(clus - 2U) * uint64(_secPerClus))
             var s uint32 = 0U
             while s < _secPerClus && !reachedEnd {
@@ -1293,7 +1294,7 @@ public class Fat32MountedVolume {
                         if nameLen == 0 {
                             nameLen = DecodeShort83Name(ent, _nodeNames, nodeIdx * NameStride)
                         }
-                        if nameLen > 0 {
+                        if nameLen > 0 && IsSafeFatEntryName(_nodeNames, nodeIdx * NameStride, nameLen) {
                             let isDir = (attr & 0x10U) != 0U
                             let hiClus = uint32(SipAbi.ReadU16(ent + 20UL))
                             let loClus = uint32(SipAbi.ReadU16(ent + 26UL))
@@ -1319,7 +1320,7 @@ public class Fat32MountedVolume {
                             _nodeCount = _nodeCount + 1
                             directChildren = directChildren + 1UL
 
-                            if isDir && entryClus >= 2U && childDirCount < 32 {
+                            if isDir && entryClus >= 2U && (entryClus - 2U) < _totalClusters && childDirCount < 32 {
                                 childDirs[childDirCount] = uint32(nodeIdx + 1)
                                 childClusters[childDirCount] = entryClus
                                 childDirCount = childDirCount + 1
@@ -1368,17 +1369,25 @@ public class Fat32MountedVolume {
         var inClusOff = byteOffset % clusBytes
         var clus = startCluster
         var hops int32 = 0
-        while skipClusters > 0UL && clus >= 2U && clus < 0x0FFFFFF8U && hops < MaxClusterHops {
+        while skipClusters > 0UL &&
+            clus >= 2U &&
+            (clus - 2U) < _totalClusters &&
+            clus < 0x0FFFFFF8U &&
+            hops < MaxClusterHops {
             clus = ReadNextCluster(clus)
             skipClusters = skipClusters - 1UL
             hops = hops + 1
         }
-        if skipClusters > 0UL || clus < 2U || clus >= 0x0FFFFFF8U {
+        if skipClusters > 0UL || clus < 2U || (clus - 2U) >= _totalClusters || clus >= 0x0FFFFFF8U {
             return false
         }
 
         var copied uint64 = 0UL
-        while copied < length && clus >= 2U && clus < 0x0FFFFFF8U && hops < MaxClusterHops {
+        while copied < length &&
+            clus >= 2U &&
+            (clus - 2U) < _totalClusters &&
+            clus < 0x0FFFFFF8U &&
+            hops < MaxClusterHops {
             let clusLba = _partStartLba + _firstDataSec + (uint64(clus - 2U) * uint64(_secPerClus))
             var secIdx = uint32(inClusOff / 512UL)
             var inSecOff = inClusOff % 512UL
@@ -1408,14 +1417,44 @@ public class Fat32MountedVolume {
     /// @param cluster Current cluster number (`>= 2`).
     /// @returns Next cluster number, or `0x0FFFFFFFU` at end-of-chain or I/O error.
     private func ReadNextCluster(cluster uint32) uint32 {
+        if cluster < 2U || (cluster - 2U) >= _totalClusters {
+            return 0x0FFFFFFFU
+        }
         let fatByteOff = uint64(cluster) * 4UL
-        let fatSec = _partStartLba + uint64(_rsvdSecCnt) + (fatByteOff / 512UL)
+        let fatSecOff = fatByteOff / 512UL
+        if fatSecOff >= uint64(_fatSz32) {
+            return 0x0FFFFFFFU
+        }
+        let fatSec = _partStartLba + uint64(_rsvdSecCnt) + fatSecOff
         let inSec = fatByteOff % 512UL
         let fatBuf = _dmaBase + 16384UL
         if !ReadSector512(fatSec, fatBuf) {
             return 0x0FFFFFFFU
         }
         return SipAbi.ReadU32(fatBuf + inSec) & 0x0FFFFFFFU
+    }
+
+    /// Validates that a decoded FAT32 entry filename contains no path separators, control bytes, or dot-traversal names.
+    /// @param buf Flat filename storage array.
+    /// @param off Starting offset inside <paramref name="buf"/>.
+    /// @param len Decoded filename byte length.
+    /// @returns True when the filename is safe to expose in the mount index.
+    private func IsSafeFatEntryName(buf[]uint8, off int32, len int32) bool {
+        if len <= 0 || len > NameStride {
+            return false
+        }
+        if (len == 1 && buf[off] == 46U) || (len == 2 && buf[off] == 46U && buf[off + 1] == 46U) {
+            return false
+        }
+        var i int32 = 0
+        while i < len {
+            let b = buf[off + i]
+            if b < 32U || b == 47U || b == 92U {
+                return false
+            }
+            i = i + 1
+        }
+        return true
     }
 
     /// Reads a single 512-byte sector at <paramref name="lba512"/> into <paramref name="dstVaddr"/>.

@@ -1017,17 +1017,12 @@ ChkAdvHandoffCodeStart:
     jnz .Lchk_adv_ho_is_b
     mov r12, qword ptr [r14 + 0x20]
     mov r13, 0xAA55112233445566
-    jmp .Lchk_adv_ho_go
-.Lchk_adv_ho_is_b:
-    mov r12, qword ptr [r14 + 0x28]
-    mov r13, 0xBB66778899AABBCC
-.Lchk_adv_ho_go:
     movq xmm0, r13
     movq xmm1, r13
     movq xmm2, r13
     movq xmm3, r13
     mov rbx, 96
-.Lchk_adv_ho_loop:
+.Lchk_adv_ho_a_loop:
     mov rax, 5
     mov rdi, r12
     call r15
@@ -1054,11 +1049,8 @@ ChkAdvHandoffCodeStart:
     cmp rcx, r13
     jne .Lchk_adv_ho_leak
     dec rbx
-    jnz .Lchk_adv_ho_loop
+    jnz .Lchk_adv_ho_a_loop
     lock inc qword ptr [r14 + 0x08]
-    mov rax, 0xAA55112233445566
-    cmp r13, rax
-    jne .Lchk_adv_ho_done
 .Lchk_adv_ho_spin_kill:
     mov rax, 5
     mov rdi, r12
@@ -1067,6 +1059,51 @@ ChkAdvHandoffCodeStart:
     xor edi, edi
     call r15
     jmp .Lchk_adv_ho_spin_kill
+.Lchk_adv_ho_is_b:
+    mov r12, qword ptr [r14 + 0x28]
+    mov r13, 0xBB66778899AABBCC
+    movq xmm0, r13
+    movq xmm1, r13
+    movq xmm2, r13
+    movq xmm3, r13
+    mov rbx, 96
+.Lchk_adv_ho_b_loop:
+    mov rax, 9
+    xor edi, edi
+    mov rsi, r12
+    mov rdx, 1
+    xor r10d, r10d
+    mov r8, -1
+    call r15
+    movq rcx, xmm0
+    cmp rcx, r13
+    jne .Lchk_adv_ho_leak
+    movq rcx, xmm1
+    cmp rcx, r13
+    jne .Lchk_adv_ho_leak
+    mov rax, 5
+    mov rdi, r12
+    call r15
+    movq rcx, xmm0
+    cmp rcx, r13
+    jne .Lchk_adv_ho_leak
+    movq rcx, xmm2
+    cmp rcx, r13
+    jne .Lchk_adv_ho_leak
+    movq rcx, xmm3
+    cmp rcx, r13
+    jne .Lchk_adv_ho_leak
+    dec rbx
+    jnz .Lchk_adv_ho_b_loop
+    mov rax, 9
+    xor edi, edi
+    mov rsi, r12
+    mov rdx, 1
+    xor r10d, r10d
+    mov r8, -1
+    call r15
+    lock inc qword ptr [r14 + 0x08]
+    jmp .Lchk_adv_ho_done
 .Lchk_adv_ho_leak:
     mov eax, 0xDEAD0303
     mov qword ptr [r14 + 0x18], rax

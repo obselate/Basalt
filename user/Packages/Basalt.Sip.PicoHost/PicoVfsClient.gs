@@ -152,7 +152,7 @@ public shared class PicoVfsClient {
     /// @param byteCount Number of bytes to fill.
     /// @returns Number of bytes written.
     public func FillRandomBytes(dstBuf uint64, byteCount uint64) uint64 {
-        if dstBuf < 0x10000UL || byteCount == 0UL {
+        if byteCount == 0UL || byteCount > 65536UL || !PicoVmSpace.IsValidGuestBuffer(dstBuf, byteCount) {
             return 0UL
         }
         PicoSyncTable.AcquireSpinLock(0x08UL)
@@ -186,9 +186,48 @@ public shared class PicoVfsClient {
     /// @param caseInsensitive True to lowercase Windows filenames and allow case-insensitive BasaltFS v2 lookup.
     /// @param outSlot Receives the allocated 0-based VFS slot index (0..7).
     /// @returns 0 on success, or negative Linux errno.
-    public func Open(pathAddr uint64, linuxFlags uint64, caseInsensitive bool, out outSlot int32) int64 {
+    public func Open(pathAddr uint64, linuxFlags uint64, caseInsensitive bool, out outSlot int32) int64 -> OpenCore(
+        pathAddr,
+        linuxFlags,
+        caseInsensitive,
+        false,
+        out outSlot
+    )
+
+    /// Opens a scoped file from a validated PicoHost-internal path buffer (such as PT_INTERP or PE import names inside raw image VMOs).
+    /// @param pathAddr Host virtual address of a null-terminated ASCII path.
+    /// @param linuxFlags Linux openat flags.
+    /// @param caseInsensitive True to allow case-insensitive BasaltFS v2 lookup.
+    /// @param outSlot Receives the allocated 0-based VFS slot index (0..7).
+    /// @returns 0 on success, or negative Linux errno.
+    public func OpenHostPath(
+        pathAddr uint64,
+        linuxFlags uint64,
+        caseInsensitive bool,
+        out outSlot int32
+    ) int64 -> OpenCore(pathAddr, linuxFlags, caseInsensitive, true, out outSlot)
+
+    /// Shared open implementation enforcing guest address bounds unless <paramref name="allowHostPtr"/> is set for internal image loaders.
+    /// @param pathAddr Null-terminated ASCII path pointer.
+    /// @param linuxFlags Linux openat flags.
+    /// @param caseInsensitive True to allow case-insensitive BasaltFS v2 lookup.
+    /// @param allowHostPtr True when <paramref name="pathAddr"/> originates from a validated PicoHost loader mapping.
+    /// @param outSlot Receives the allocated 0-based VFS slot index (0..7).
+    /// @returns 0 on success, or negative Linux errno.
+    private func OpenCore(
+        pathAddr uint64,
+        linuxFlags uint64,
+        caseInsensitive bool,
+        allowHostPtr bool,
+        out outSlot int32
+    ) int64 {
         outSlot = -1
-        if pathAddr < 0x10000UL || _fsEp == 0UL || _scopedRootInode == 0U {
+        let pathOk = if allowHostPtr {
+            pathAddr >= 0x10000UL
+        } else {
+            PicoVmSpace.IsValidGuestBuffer(pathAddr, 1UL)
+        }
+        if !pathOk || _fsEp == 0UL || _scopedRootInode == 0U {
             return -22L
         }
 
@@ -415,7 +454,7 @@ public shared class PicoVfsClient {
     /// @param count Maximum bytes to read.
     /// @returns Number of bytes read, or a negative Linux errno.
     public func Read(slot int32, dstBuf uint64, count uint64) int64 {
-        if slot < 0 || slot >= MaxOpenFiles || dstBuf < 0x10000UL {
+        if slot < 0 || slot >= MaxOpenFiles || !PicoVmSpace.IsValidGuestBuffer(dstBuf, count) {
             return -9L
         }
         PicoSyncTable.AcquireSpinLock(0x08UL)
@@ -460,7 +499,7 @@ public shared class PicoVfsClient {
     /// @param offset Absolute byte offset inside the file.
     /// @returns Number of bytes read, or a negative Linux errno.
     public func PRead(slot int32, dstBuf uint64, count uint64, offset uint64) int64 {
-        if slot < 0 || slot >= MaxOpenFiles || dstBuf < 0x10000UL {
+        if slot < 0 || slot >= MaxOpenFiles || !PicoVmSpace.IsValidGuestBuffer(dstBuf, count) {
             return -9L
         }
         PicoSyncTable.AcquireSpinLock(0x08UL)
@@ -489,7 +528,7 @@ public shared class PicoVfsClient {
     /// @param count Byte count to write.
     /// @returns Number of bytes written, or a negative Linux errno.
     public func Write(slot int32, srcBuf uint64, count uint64) int64 {
-        if slot < 0 || slot >= MaxOpenFiles || srcBuf < 0x10000UL {
+        if slot < 0 || slot >= MaxOpenFiles || !PicoVmSpace.IsValidGuestBuffer(srcBuf, count) {
             return -9L
         }
         PicoSyncTable.AcquireSpinLock(0x08UL)
@@ -513,7 +552,7 @@ public shared class PicoVfsClient {
             return -28L
         }
         var toWrite = count
-        if cur + toWrite > cap {
+        if toWrite > (cap - cur) {
             toWrite = cap - cur
         }
         let dstAddr = OpenFileMapBase + (uint64(slot) * OpenFileSlotStride) + cur
@@ -534,7 +573,7 @@ public shared class PicoVfsClient {
     /// @param offset Absolute byte offset inside the file.
     /// @returns Number of bytes written, or a negative Linux errno.
     public func PWrite(slot int32, srcBuf uint64, count uint64, offset uint64) int64 {
-        if slot < 0 || slot >= MaxOpenFiles || srcBuf < 0x10000UL {
+        if slot < 0 || slot >= MaxOpenFiles || !PicoVmSpace.IsValidGuestBuffer(srcBuf, count) {
             return -9L
         }
         PicoSyncTable.AcquireSpinLock(0x08UL)
@@ -548,7 +587,7 @@ public shared class PicoVfsClient {
             return -28L
         }
         var toWrite = count
-        if offset + toWrite > cap {
+        if toWrite > (cap - offset) {
             toWrite = cap - offset
         }
         let dstAddr = OpenFileMapBase + (uint64(slot) * OpenFileSlotStride) + offset
@@ -592,7 +631,7 @@ public shared class PicoVfsClient {
     /// @param caseInsensitive True for Windows case-insensitive lookup.
     /// @returns 0 on success, -13 (-EACCES) on traversal escape, or -2 (-ENOENT) if absent.
     public func Unlink(pathAddr uint64, caseInsensitive bool) int64 {
-        if pathAddr < 0x10000UL || _fsEp == 0UL || _scopedRootInode == 0U {
+        if !PicoVmSpace.IsValidGuestBuffer(pathAddr, 1UL) || _fsEp == 0UL || _scopedRootInode == 0U {
             return -22L
         }
         PicoSyncTable.AcquireSpinLock(0x08UL)
@@ -735,7 +774,7 @@ public shared class PicoVfsClient {
         outKind = FdKindClosed
         outInode = 0UL
         outSize = 0UL
-        if pathAddr < 0x10000UL || _fsEp == 0UL || _scopedRootInode == 0U {
+        if !PicoVmSpace.IsValidGuestBuffer(pathAddr, 1UL) || _fsEp == 0UL || _scopedRootInode == 0U {
             return -22L
         }
         PicoSyncTable.AcquireSpinLock(0x08UL)
@@ -813,7 +852,7 @@ public shared class PicoVfsClient {
     /// @param maxBytes Maximum destination buffer byte size.
     /// @returns Number of bytes written (0 at end of directory), or a negative Linux errno.
     public func GetDents64(slot int32, dstBuf uint64, maxBytes uint64) int64 {
-        if slot < 0 || slot >= MaxOpenFiles || dstBuf < 0x10000UL {
+        if slot < 0 || slot >= MaxOpenFiles || !PicoVmSpace.IsValidGuestBuffer(dstBuf, maxBytes) {
             return -9L
         }
         PicoSyncTable.AcquireSpinLock(0x08UL)

@@ -176,7 +176,8 @@ public shared class FsProgram {
                         didWork = true
                     } else {
                         let ringAddr = ClientRingBase + (uint64(s) * 4096UL)
-                        while SipServiceProtocol.TryPopRequest(
+                        var reqCount uint32 = 0U
+                        while reqCount < 64U && SipServiceProtocol.TryPopRequest(
                             ringAddr,
                             out opCode,
                             out flags,
@@ -188,6 +189,7 @@ public shared class FsProgram {
                             out name0,
                             out name1
                         ) {
+                            reqCount = reqCount + 1U
                             didWork = true
                             var r0 uint64 = 0UL
                             var r1 uint64 = 0UL
@@ -369,7 +371,7 @@ public shared class FsProgram {
         }
         if opCode == SipServiceProtocol.FsOpListMounts {
             var outGrant uint64 = 0UL
-            if !SipServiceProtocol.RecvHandleBlocking(ep, out outGrant) {
+            if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out outGrant) {
                 return SipServiceProtocol.RpcErrInvalid
             }
             if !canRead {
@@ -398,10 +400,9 @@ public shared class FsProgram {
             let reqRights = uint32(arg1)
             var newEp uint64 = 0UL
             var newRing uint64 = 0UL
-            if !SipServiceProtocol.RecvHandleBlocking(ep, out newEp) || !SipServiceProtocol.RecvHandleBlocking(
-                ep,
-                out newRing
-            ) {
+            if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out newEp) ||
+                !SipServiceProtocol
+                .TryRecvHandleNonBlocking(ep, out newRing) {
                 if newEp != 0UL {
                     let _ = SipAbi.CapRevoke(newEp, 0UL)
                 }
@@ -520,7 +521,7 @@ public shared class FsProgram {
 
         if isListOp && targetIno0 == BasaltFsVolume.InodeVolumes {
             var outGrant uint64 = 0UL
-            if !SipServiceProtocol.RecvHandleBlocking(ep, out outGrant) {
+            if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out outGrant) {
                 return SipServiceProtocol.RpcErrInvalid
             }
             if !canRead || !volume.IsLiveDirectoryInSubtree(BasaltFsVolume.InodeVolumes, rootIno) {
@@ -568,7 +569,7 @@ public shared class FsProgram {
         }
         if opCode == SipServiceProtocol.FsOpWriteFile {
             var srcGrant uint64 = 0UL
-            if !SipServiceProtocol.RecvHandleBlocking(ep, out srcGrant) {
+            if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out srcGrant) {
                 return SipServiceProtocol.RpcErrInvalid
             }
             if !canWrite || !volume.IsInSubtree(uint32(arg0), rootIno) {
@@ -616,7 +617,7 @@ public shared class FsProgram {
         }
         if opCode == SipServiceProtocol.FsOpListDir {
             var outGrant uint64 = 0UL
-            if !SipServiceProtocol.RecvHandleBlocking(ep, out outGrant) {
+            if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out outGrant) {
                 return SipServiceProtocol.RpcErrInvalid
             }
             if !canRead {
@@ -627,7 +628,7 @@ public shared class FsProgram {
         }
         if opCode == SipServiceProtocol.FsOpListDirUtf8 {
             var outGrant uint64 = 0UL
-            if !SipServiceProtocol.RecvHandleBlocking(ep, out outGrant) {
+            if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out outGrant) {
                 return SipServiceProtocol.RpcErrInvalid
             }
             if !canRead {
@@ -644,7 +645,7 @@ public shared class FsProgram {
         }
         if opCode == SipServiceProtocol.FsOpWriteStreamChunk {
             var chunkGrant uint64 = 0UL
-            if !SipServiceProtocol.RecvHandleBlocking(ep, out chunkGrant) {
+            if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out chunkGrant) {
                 return SipServiceProtocol.RpcErrInvalid
             }
             if !canWrite {
@@ -661,7 +662,7 @@ public shared class FsProgram {
         }
         if opCode == SipServiceProtocol.FsOpReadRange {
             var outGrant uint64 = 0UL
-            if !SipServiceProtocol.RecvHandleBlocking(ep, out outGrant) {
+            if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out outGrant) {
                 return SipServiceProtocol.RpcErrInvalid
             }
             if !canRead {

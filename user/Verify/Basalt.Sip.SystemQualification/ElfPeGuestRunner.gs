@@ -417,6 +417,13 @@ public shared class ElfPeGuestRunner {
         let _ = SipAbi.CapRevoke(elfCtrlVmo, 1UL)
         let _ = SipAbi.VmoUnmap(0UL, peCtrlVmo, PeCtrlBase, 0UL, 4096UL)
         let _ = SipAbi.CapRevoke(peCtrlVmo, 1UL)
+
+        let advPicoErr = if errCode == 0UL && elfFinalSt == 2UL && elfExit == 0UL && peFinalSt == 2UL && peExit == 0UL {
+            VerifyPhaseDHostilePicoGuest(ctx, tscHz, linuxDirInode)
+        } else {
+            0UL
+        }
+
         PicoProcessLauncher.ReleaseSharedPicoHostTemplate(picoHostImgVmo, picoHostImgBytes)
 
         if errCode != 0UL {
@@ -431,11 +438,267 @@ public shared class ElfPeGuestRunner {
             outPicoElfOk = 0xDEAD5D17UL
             return false
         }
+        if advPicoErr != 0UL {
+            outPicoElfOk = advPicoErr
+            return false
+        }
 
         outPicoElfOk = 1UL
         outPicoPeOk = 1UL
         outPicoFrameHash = compFrameHash
         return true
+    }
+
+    /// Launches two hostile crafted ELF64 guests inside PICOHOST.EXE verifying rejection of CtrlRingBase PT_LOAD placement and live MAP_FIXED/arch_prctl/brk/getrandom sandbox escape attempts.
+    /// @param ctx Active shell execution context.
+    /// @param tscHz Platform calibrated TSC frequency in Hz.
+    /// @param scopedDir Authorized Linux app directory inode for the sandbox.
+    /// @returns Zero when both hostile ELF64 probes were contained cleanly, or a 0xDEAD5D1x diagnostic code.
+    private func VerifyPhaseDHostilePicoGuest(ctx ShellContext, tscHz uint64, scopedDir uint32) uint64 {
+        var ctrlVmo uint64 = 0UL
+        var imgVmo uint64 = 0UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoCreate(4096UL, out ctrlVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            ctrlVmo,
+            ElfCtrlBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L ||
+            SipAbi.VmoCreate(4096UL, out imgVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            imgVmo,
+            RogueCodeScratchBase,
+            0UL,
+            4096UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            if imgVmo != 0UL {
+                let _ = SipAbi.CapRevoke(imgVmo, 1UL)
+            }
+            if ctrlVmo != 0UL {
+                let _ = SipAbi.VmoUnmap(0UL, ctrlVmo, ElfCtrlBase, 0UL, 4096UL)
+                let _ = SipAbi.CapRevoke(ctrlVmo, 1UL)
+            }
+            return 0xDEAD5D18UL
+        }
+
+        WriteMinimalElf64Header(RogueCodeScratchBase, 0x0000007001000000UL, 0x0000007001000100UL, 4096UL, 4096UL)
+        SipAbi.MemoryFence()
+        let roGrantRights = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
+        var badGrant uint64 = 0UL
+        if SipAbi.VmoGrant(imgVmo, roGrantRights, out badGrant) != 0L {
+            let _ = SipAbi.VmoUnmap(0UL, imgVmo, RogueCodeScratchBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(imgVmo, 1UL)
+            let _ = SipAbi.VmoUnmap(0UL, ctrlVmo, ElfCtrlBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(ctrlVmo, 1UL)
+            return 0xDEAD5D18UL
+        }
+        PicoProcessLauncher.InitControlVmo(
+            ElfCtrlBase,
+            PicoLauncherProtocol.GuestKindLinuxElf64,
+            tscHz,
+            4096UL,
+            scopedDir,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL
+        )
+        var t1 uint64 = 0UL
+        var th1 uint64 = 0UL
+        var ep1 uint64 = 0UL
+        var rg1 uint64 = 0UL
+        let launched1 = PicoProcessLauncher.LaunchSharedPicoSandbox(
+            ctx,
+            0x3D030001UL,
+            ctrlVmo,
+            badGrant,
+            _elfPrivVmos,
+            out t1,
+            out th1,
+            out ep1,
+            out rg1
+        )
+        var wIdx uint64 = 0UL
+        if launched1 {
+            let _ = SipAbi.WaitSetWait(0UL, th1, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
+            SipAbi.MemoryFence()
+        } else {
+            let _ = SipAbi.CapRevoke(badGrant, 1UL)
+        }
+        let st1 = SipAbi.ReadU64(ElfCtrlBase + PicoLauncherProtocol.OffStatus)
+        let magic1 = SipAbi.ReadU64(ElfCtrlBase + PicoLauncherProtocol.OffMagic)
+        PicoProcessLauncher.TeardownSandbox(t1, th1, ep1, rg1, _elfPrivVmos)
+        if !launched1 || st1 != 0xDEAD3D17UL || magic1 != PicoLauncherProtocol.PicoCtrlMagic {
+            let _ = SipAbi.VmoUnmap(0UL, imgVmo, RogueCodeScratchBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(imgVmo, 1UL)
+            let _ = SipAbi.VmoUnmap(0UL, ctrlVmo, ElfCtrlBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(ctrlVmo, 1UL)
+            return 0xDEAD5D18UL
+        }
+
+        WriteMinimalElf64Header(RogueCodeScratchBase, 0x0000000000400000UL, 0x0000000000400100UL, 4096UL, 4096UL)
+        WriteHostilePicoSyscallProbeCode(RogueCodeScratchBase + 0x100UL)
+        SipAbi.MemoryFence()
+        var probeGrant uint64 = 0UL
+        if SipAbi.VmoGrant(imgVmo, roGrantRights, out probeGrant) != 0L {
+            let _ = SipAbi.VmoUnmap(0UL, imgVmo, RogueCodeScratchBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(imgVmo, 1UL)
+            let _ = SipAbi.VmoUnmap(0UL, ctrlVmo, ElfCtrlBase, 0UL, 4096UL)
+            let _ = SipAbi.CapRevoke(ctrlVmo, 1UL)
+            return 0xDEAD5D19UL
+        }
+        PicoProcessLauncher.InitControlVmo(
+            ElfCtrlBase,
+            PicoLauncherProtocol.GuestKindLinuxElf64,
+            tscHz,
+            4096UL,
+            scopedDir,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL
+        )
+        var t2 uint64 = 0UL
+        var th2 uint64 = 0UL
+        var ep2 uint64 = 0UL
+        var rg2 uint64 = 0UL
+        let launched2 = PicoProcessLauncher.LaunchSharedPicoSandbox(
+            ctx,
+            0x3D030002UL,
+            ctrlVmo,
+            probeGrant,
+            _elfPrivVmos,
+            out t2,
+            out th2,
+            out ep2,
+            out rg2
+        )
+        if launched2 {
+            let _ = SipAbi.WaitSetWait(0UL, th2, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
+            SipAbi.MemoryFence()
+        } else {
+            let _ = SipAbi.CapRevoke(probeGrant, 1UL)
+        }
+        let st2 = SipAbi.ReadU64(ElfCtrlBase + PicoLauncherProtocol.OffStatus)
+        let ex2 = SipAbi.ReadU64(ElfCtrlBase + PicoLauncherProtocol.OffGuestExitCode)
+        let magic2 = SipAbi.ReadU64(ElfCtrlBase + PicoLauncherProtocol.OffMagic)
+        PicoProcessLauncher.TeardownSandbox(t2, th2, ep2, rg2, _elfPrivVmos)
+
+        let _ = SipAbi.VmoUnmap(0UL, imgVmo, RogueCodeScratchBase, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(imgVmo, 1UL)
+        let _ = SipAbi.VmoUnmap(0UL, ctrlVmo, ElfCtrlBase, 0UL, 4096UL)
+        let _ = SipAbi.CapRevoke(ctrlVmo, 1UL)
+
+        if !launched2 || st2 != 2UL || ex2 != 0UL || magic2 != PicoLauncherProtocol.PicoCtrlMagic {
+            return 0xDEAD5D19UL | ((ex2 & 0xFFUL) << 32)
+        }
+        return 0UL
+    }
+
+    /// Writes a minimal single-PT_LOAD x86_64 ET_EXEC ELF64 image header into a 4 KB scratch page.
+    /// @param dst Writable 4 KB scratch page base address.
+    /// @param segVaddr Virtual load address of the single RX PT_LOAD segment.
+    /// @param entryRip Guest entry point virtual address.
+    /// @param fileSz Segment file byte length.
+    /// @param memSz Segment virtual byte length.
+    private func WriteMinimalElf64Header(
+        dst uint64,
+        segVaddr uint64,
+        entryRip uint64,
+        fileSz uint64,
+        memSz uint64
+    ) void {
+        SipAbi.MemZero(dst, 4096UL)
+        SipAbi.WriteU32(dst + 0x00UL, 0x464C457Fu)
+        SipAbi.WriteU8(dst + 0x04UL, 2U)
+        SipAbi.WriteU8(dst + 0x05UL, 1U)
+        SipAbi.WriteU8(dst + 0x06UL, 1U)
+        SipAbi.WriteU16(dst + 0x10UL, 2U)
+        SipAbi.WriteU16(dst + 0x12UL, 62U)
+        SipAbi.WriteU32(dst + 0x14UL, 1U)
+        SipAbi.WriteU64(dst + 0x18UL, entryRip)
+        SipAbi.WriteU64(dst + 0x20UL, 64UL)
+        SipAbi.WriteU16(dst + 0x34UL, 64U)
+        SipAbi.WriteU16(dst + 0x36UL, 56U)
+        SipAbi.WriteU16(dst + 0x38UL, 1U)
+        SipAbi.WriteU32(dst + 64UL + 0x00UL, 1U)
+        SipAbi.WriteU32(dst + 64UL + 0x04UL, 5U)
+        SipAbi.WriteU64(dst + 64UL + 0x08UL, 0UL)
+        SipAbi.WriteU64(dst + 64UL + 0x10UL, segVaddr)
+        SipAbi.WriteU64(dst + 64UL + 0x18UL, segVaddr)
+        SipAbi.WriteU64(dst + 64UL + 0x20UL, fileSz)
+        SipAbi.WriteU64(dst + 64UL + 0x28UL, memSz)
+        SipAbi.WriteU64(dst + 64UL + 0x30UL, 4096UL)
+    }
+
+    /// Emits x86_64 guest machine code probing MAP_FIXED, arch_prctl, brk, and getrandom attacks against PicoHost CtrlRingBase and exiting with 0 only if all four are blocked.
+    /// @param dst Writable destination virtual address inside the guest RX page.
+    private func WriteHostilePicoSyscallProbeCode(dst uint64) void {
+        var o uint64 = 0UL
+        EmitBytes8(dst, ref o, 0xB8U, 0x09U, 0x00U, 0x00U, 0x00U, 0x48U, 0xBFU, 0x00U)
+        EmitBytes8(dst, ref o, 0x00U, 0x00U, 0x01U, 0x70U, 0x00U, 0x00U, 0x00U, 0xBEU)
+        EmitBytes8(dst, ref o, 0x00U, 0x10U, 0x00U, 0x00U, 0xBAU, 0x03U, 0x00U, 0x00U)
+        EmitBytes8(dst, ref o, 0x00U, 0x41U, 0xBAU, 0x32U, 0x00U, 0x00U, 0x00U, 0x49U)
+        EmitBytes8(dst, ref o, 0xC7U, 0xC0U, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0x45U, 0x31U)
+        EmitBytes8(dst, ref o, 0xC9U, 0x0FU, 0x05U, 0x48U, 0x85U, 0xC0U, 0x78U, 0x0CU)
+        EmitBytes8(dst, ref o, 0xBFU, 0x01U, 0x00U, 0x00U, 0x00U, 0xB8U, 0xE7U, 0x00U)
+        EmitBytes8(dst, ref o, 0x00U, 0x00U, 0x0FU, 0x05U, 0xB8U, 0x9EU, 0x00U, 0x00U)
+        EmitBytes8(dst, ref o, 0x00U, 0xBFU, 0x03U, 0x10U, 0x00U, 0x00U, 0x48U, 0xBEU)
+        EmitBytes8(dst, ref o, 0x00U, 0x00U, 0x00U, 0x01U, 0x70U, 0x00U, 0x00U, 0x00U)
+        EmitBytes8(dst, ref o, 0x0FU, 0x05U, 0x48U, 0x85U, 0xC0U, 0x78U, 0x0CU, 0xBFU)
+        EmitBytes8(dst, ref o, 0x02U, 0x00U, 0x00U, 0x00U, 0xB8U, 0xE7U, 0x00U, 0x00U)
+        EmitBytes8(dst, ref o, 0x00U, 0x0FU, 0x05U, 0xB8U, 0x0CU, 0x00U, 0x00U, 0x00U)
+        EmitBytes8(dst, ref o, 0x48U, 0xBFU, 0x00U, 0x00U, 0x00U, 0x00U, 0x40U, 0x00U)
+        EmitBytes8(dst, ref o, 0x00U, 0x00U, 0x0FU, 0x05U, 0x48U, 0x39U, 0xF8U, 0x72U)
+        EmitBytes8(dst, ref o, 0x0CU, 0xBFU, 0x03U, 0x00U, 0x00U, 0x00U, 0xB8U, 0xE7U)
+        EmitBytes8(dst, ref o, 0x00U, 0x00U, 0x00U, 0x0FU, 0x05U, 0xB8U, 0x3EU, 0x01U)
+        EmitBytes8(dst, ref o, 0x00U, 0x00U, 0x48U, 0xBFU, 0x00U, 0x00U, 0x00U, 0x01U)
+        EmitBytes8(dst, ref o, 0x70U, 0x00U, 0x00U, 0x00U, 0xBEU, 0x10U, 0x00U, 0x00U)
+        EmitBytes8(dst, ref o, 0x00U, 0x31U, 0xD2U, 0x0FU, 0x05U, 0x48U, 0x85U, 0xC0U)
+        EmitBytes8(dst, ref o, 0x74U, 0x0CU, 0xBFU, 0x04U, 0x00U, 0x00U, 0x00U, 0xB8U)
+        EmitBytes8(dst, ref o, 0xE7U, 0x00U, 0x00U, 0x00U, 0x0FU, 0x05U, 0x31U, 0xFFU)
+        EmitBytes8(dst, ref o, 0xB8U, 0xE7U, 0x00U, 0x00U, 0x00U, 0x0FU, 0x05U, 0x90U)
+    }
+
+    /// Writes eight sequential instruction bytes into <paramref name="dst"/> at <paramref name="off"/> and advances <paramref name="off"/> by 8.
+    /// @param dst Destination virtual base address.
+    /// @param off In/out byte offset cursor.
+    /// @param b0 Byte 0.
+    /// @param b1 Byte 1.
+    /// @param b2 Byte 2.
+    /// @param b3 Byte 3.
+    /// @param b4 Byte 4.
+    /// @param b5 Byte 5.
+    /// @param b6 Byte 6.
+    /// @param b7 Byte 7.
+    private func EmitBytes8(
+        dst uint64,
+        ref off uint64,
+        b0 uint8,
+        b1 uint8,
+        b2 uint8,
+        b3 uint8,
+        b4 uint8,
+        b5 uint8,
+        b6 uint8,
+        b7 uint8
+    ) void {
+        SipAbi.WriteU8(dst + off + 0UL, b0)
+        SipAbi.WriteU8(dst + off + 1UL, b1)
+        SipAbi.WriteU8(dst + off + 2UL, b2)
+        SipAbi.WriteU8(dst + off + 3UL, b3)
+        SipAbi.WriteU8(dst + off + 4UL, b4)
+        SipAbi.WriteU8(dst + off + 5UL, b5)
+        SipAbi.WriteU8(dst + off + 6UL, b6)
+        SipAbi.WriteU8(dst + off + 7UL, b7)
+        off = off + 8UL
     }
 
     /// Launches a sacrificial rogue Pico-process executing ud2 and verifies structured FaultRecord delivery and zero-leak cleanup.

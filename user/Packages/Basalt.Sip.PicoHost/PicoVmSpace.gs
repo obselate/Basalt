@@ -19,8 +19,18 @@ public shared class PicoVmSpace {
     /// Region kind indicating an unbacked PROT_NONE virtual address reservation.
     public const KindProtNone uint32 = 3U
 
+    /// Strict upper virtual-address ceiling separating guest mappings from PicoHost internal rings and buffers (0x70_0000_0000).
+    public const GuestVaCeiling uint64 = 0x0000007000000000UL
+
     /// Temporary 4 MB RW staging aperture for populating private file-backed mmap VMOs before W^X RX or RO mapping.
     private const PrivateStageBase uint64 = 0x0000007008800000UL
+
+    /// Validates that a guest buffer range [<paramref name="addr"/>, <paramref name="addr"/> + <paramref name="len"/>) lies strictly inside guest virtual space below <see cref="GuestVaCeiling"/> without wraparound.
+    /// @param addr Starting guest virtual address.
+    /// @param len Byte length of the guest buffer.
+    /// @returns True when the entire range lies within [0x10000, GuestVaCeiling).
+    public func IsValidGuestBuffer(addr uint64, len uint64) bool ->
+    addr >= 0x10000UL && addr < GuestVaCeiling && len <= (GuestVaCeiling - addr)
 
     /// Maximum byte size supported for one private file-backed mmap call (4 MB).
     private const MaxPrivateFileMapBytes uint64 = 4194304UL
@@ -99,7 +109,7 @@ public shared class PicoVmSpace {
         PicoSyncTable.AcquireSpinLock(0x10UL)
         var target = _allocCursor
         if isFixed {
-            if hintAddr < 0x10000UL || (hintAddr & 4095UL) != 0UL || hintAddr >= 0x0000700000000000UL {
+            if !IsValidGuestBuffer(hintAddr, aligned) || (hintAddr & 4095UL) != 0UL {
                 PicoSyncTable.ReleaseSpinLock(0x10UL)
                 return 0UL
             }
@@ -223,7 +233,7 @@ public shared class PicoVmSpace {
         PicoSyncTable.AcquireSpinLock(0x10UL)
         var target = _allocCursor
         if fixedMap {
-            if reqAddr < 0x10000UL || (reqAddr & 4095UL) != 0UL || reqAddr >= 0x0000700000000000UL {
+            if !IsValidGuestBuffer(reqAddr, aligned) || (reqAddr & 4095UL) != 0UL {
                 PicoSyncTable.ReleaseSpinLock(0x10UL)
                 return -22L
             }
@@ -326,11 +336,14 @@ public shared class PicoVmSpace {
         if (linuxProt & 6UL) == 6UL {
             return -13L
         }
-        if baseAddr < 0x10000UL || byteLength == 0UL {
+        if !IsValidGuestBuffer(baseAddr, byteLength) || byteLength == 0UL {
             return -22L
         }
         let reqStart = baseAddr & ElfPeGuestLoader.PageMask
         let reqEnd = (baseAddr + byteLength + 4095UL) & ElfPeGuestLoader.PageMask
+        if reqEnd <= reqStart || reqEnd > GuestVaCeiling {
+            return -22L
+        }
         let reqLen = reqEnd - reqStart
         if reqLen == 0UL {
             return 0L
@@ -407,11 +420,18 @@ public shared class PicoVmSpace {
     /// @param byteLength Byte length to unmap (0 unmaps the entire region starting at <paramref name="baseAddr"/>).
     /// @returns 0 on success, or -22 (-EINVAL) on invalid address.
     public func UnmapRange(baseAddr uint64, byteLength uint64) int64 {
-        if baseAddr < 0x10000UL || (baseAddr & 4095UL) != 0UL {
+        if baseAddr < 0x10000UL || baseAddr >= GuestVaCeiling || (baseAddr & 4095UL) != 0UL {
+            return -22L
+        }
+        if byteLength > (GuestVaCeiling - baseAddr) {
             return -22L
         }
         PicoSyncTable.AcquireSpinLock(0x10UL)
         var alignedLen = (byteLength + 4095UL) & ElfPeGuestLoader.PageMask
+        if byteLength > 0UL && (alignedLen == 0UL || alignedLen > (GuestVaCeiling - baseAddr)) {
+            PicoSyncTable.ReleaseSpinLock(0x10UL)
+            return -22L
+        }
         if alignedLen == 0UL {
             let idx = FindExactStartLocked(baseAddr)
             if idx < 0 {

@@ -717,6 +717,15 @@ public class BasaltFsVolume {
                 let _ = SipAbi.CapRevoke(srcVmoGrant, 1UL)
                 return SipServiceProtocol.RpcErrExists
             }
+            let protCheck = [16]uint64{}
+            let isProtected = _inodes.CopyInodeOut(existingId, protCheck) &&
+                (uint32(protCheck[1] >> 32) & InodeTree.FlagSystemProtected) != 0U
+            SipHeap.Release(protCheck)
+            if isProtected {
+                SipHeap.Release(parentRec)
+                let _ = SipAbi.CapRevoke(srcVmoGrant, 1UL)
+                return SipServiceProtocol.RpcErrDenied
+            }
         }
 
         let mapBytes = if byteLen == 0UL {
@@ -1485,10 +1494,18 @@ public class BasaltFsVolume {
                 SipHeap.Release(targetRec)
                 return SipServiceProtocol.RpcErrExists
             }
-            InvalidateCachedInode(existId)
             let repRec = [16]uint64{}
             if _inodes.CopyInodeOut(existId, repRec) {
+                if (uint32(repRec[1] >> 32) & InodeTree.FlagSystemProtected) != 0U {
+                    SipHeap.Release(repRec)
+                    SipHeap.Release(dstRec)
+                    SipHeap.Release(targetRec)
+                    return SipServiceProtocol.RpcErrDenied
+                }
+                InvalidateCachedInode(existId)
                 ExtentMap.DeferFreeAll(_metaCache, _alloc, repRec)
+            } else {
+                InvalidateCachedInode(existId)
             }
             var q int32 = 0
             while q < 16 {
@@ -2290,14 +2307,21 @@ public class BasaltFsVolume {
         }
         let gen = SipAbi.ReadU64(sbVaddr + 0x08UL)
         let total = SipAbi.ReadU64(sbVaddr + 0x10UL)
+        let allocated = SipAbi.ReadU64(sbVaddr + 0x18UL)
+        let nextInodeId = SipAbi.ReadU64(sbVaddr + 0x28UL)
         let inodeRoot = SipAbi.ReadU64(sbVaddr + 0x30UL)
         let groupRoot = SipAbi.ReadU64(sbVaddr + 0x38UL)
         let groups = SipAbi.ReadU64(sbVaddr + 0x40UL)
         let stored = SipAbi.ReadU64(sbVaddr + 0xFF8UL)
         if gen == 0UL ||
             total < 32UL ||
+            (_backendBlocks4K > 0UL && total > _backendBlocks4K) ||
+            allocated > total ||
+            nextInodeId < 2UL ||
             inodeRoot < 2UL ||
+            inodeRoot >= total ||
             groupRoot < 2UL ||
+            groupRoot >= total ||
             groups == 0UL ||
             groups > AllocationGroupAllocator.MaxGroups {
             return false

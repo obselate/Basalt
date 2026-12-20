@@ -100,6 +100,11 @@ public shared class FsScalabilityRunner {
             return mvSt
         }
 
+        let phaseDSt = VerifyPhaseDAdversarialFsAndConsole(ctx)
+        if phaseDSt != 1UL {
+            return phaseDSt
+        }
+
         if !RmdirLiteral(ctx, workDir, "fsv2_qual", 0U) {
             return 0xDEAD95FFUL
         }
@@ -3830,6 +3835,276 @@ public shared class FsScalabilityRunner {
         if ioSt != SipServiceProtocol.RpcOk {
             return 0xDEAD95F2UL
         }
+        return 1UL
+    }
+
+    /// Executes Phase D adversarial FS deadlock-DoS, evil FAT32/BasaltFS RAM mounts, DiskProvisionGuard overflow, UartAnsiDecoder CSI flood, and CommandParser boundary probes.
+    /// @param ctx Active shell execution context connected to FS.ROOT.
+    /// @returns 1UL when every adversarial probe was contained cleanly, or a 0xDEAD95Fx diagnostic code.
+    private func VerifyPhaseDAdversarialFsAndConsole(ctx ShellContext) uint64 {
+        var r0 uint64 = 0UL
+        var r1 uint64 = 0UL
+        var r2 uint64 = 0UL
+        var r3 uint64 = 0UL
+
+        if SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpListDir,
+            0U,
+            ctx.AllocReqId(),
+            1UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcErrInvalid {
+            return 0xDEAD95F3UL
+        }
+        if SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpWriteFile,
+            0U,
+            ctx.AllocReqId(),
+            1UL,
+            64UL,
+            0UL,
+            0UL,
+            0x7478742E646162UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcErrInvalid {
+            return 0xDEAD95F3UL
+        }
+        if SipServiceProtocol.CallSessionBlocking(
+            ctx.FsEp,
+            ctx.FsRingVaddr,
+            SipServiceProtocol.FsOpStatVolume,
+            0U,
+            ctx.AllocReqId(),
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            out r0,
+            out r1,
+            out r2,
+            out r3
+        ) != SipServiceProtocol.RpcOk {
+            return 0xDEAD95F3UL
+        }
+
+        let guardObj = DiskProvisionGuard()
+        guardObj.BeginScan()
+        guardObj.RecordPartitionEntry(
+            SipServiceProtocol.EspPartitionGuidLow,
+            SipServiceProtocol.EspPartitionGuidHigh,
+            2048UL,
+            4095UL,
+            1000000UL
+        )
+        var fg int32 = 0
+        while fg < 33 {
+            let baseLba = 10000UL + (uint64(fg) * 2048UL)
+            guardObj.RecordPartitionEntry(
+                0x1122334455667788UL,
+                0x99AABBCCDDEEFF00UL,
+                baseLba,
+                baseLba + 1023UL,
+                1000000UL
+            )
+            fg = fg + 1
+        }
+        guardObj.LockForeignIntervals()
+        let overflowDenied = !guardObj.IsWriteRangeAllowed(2048UL, 8UL, 1000000UL) && !guardObj.IsWriteRangeAllowed(
+            1UL,
+            1UL,
+            1000000UL
+        )
+        SipHeap.Release(guardObj)
+        if !overflowDenied {
+            return 0xDEAD95F4UL
+        }
+
+        var evilVmo uint64 = 0UL
+        var mapped uint64 = 0UL
+        if SipAbi.VmoCreate(65536UL, out evilVmo) != 0L || SipAbi.VmoMap(
+            0UL,
+            evilVmo,
+            StreamScratchBase,
+            0UL,
+            65536UL,
+            SipAbi.ProtReadWrite,
+            out mapped
+        ) != 0L {
+            if evilVmo != 0UL {
+                let _ = SipAbi.CapRevoke(evilVmo, 1UL)
+            }
+            return 0xDEAD95F5UL
+        }
+        SipAbi.MemZero(StreamScratchBase, 65536UL)
+        SipAbi.WriteU16(StreamScratchBase + 11UL, 512U)
+        SipAbi.WriteU8(StreamScratchBase + 13UL, 1U)
+        SipAbi.WriteU16(StreamScratchBase + 14UL, 8U)
+        SipAbi.WriteU8(StreamScratchBase + 16UL, 1U)
+        SipAbi.WriteU32(StreamScratchBase + 32UL, 0xFFFFFFFFU)
+        SipAbi.WriteU32(StreamScratchBase + 36UL, 4U)
+        SipAbi.WriteU32(StreamScratchBase + 44UL, 2U)
+        SipAbi.WriteU16(StreamScratchBase + 510UL, 0xAA55U)
+        SipAbi.MemoryFence()
+
+        let roGrantRights = SipAbi.RightsRead | SipAbi.RightsMap | SipAbi.RightsTransfer
+        var evilGrant uint64 = 0UL
+        let evilFatName0 uint64 = 0x317461666C697665UL
+        var evilOk = SipAbi.VmoGrant(evilVmo, roGrantRights, out evilGrant) == 0L &&
+            SipServiceProtocol.SendHandleBlocking(ctx.FsEp, evilGrant)
+        if evilOk {
+            let stFat1 = SipServiceProtocol.CallSessionBlocking(
+                ctx.FsEp,
+                ctx.FsRingVaddr,
+                SipServiceProtocol.FsOpMountVolume,
+                SipServiceProtocol.FsFlagMountRamVmo | SipServiceProtocol.FsFlagMountReadOnly,
+                ctx.AllocReqId(),
+                65536UL,
+                uint64(SipServiceProtocol.MountFsKindFat32),
+                0UL,
+                0UL,
+                evilFatName0,
+                0UL,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            )
+            evilOk = stFat1 == SipServiceProtocol.RpcErrUnsupportedFormat
+        }
+        if evilOk {
+            SipAbi.WriteU32(StreamScratchBase + 32UL, 128U)
+            SipAbi.WriteU32(StreamScratchBase + 44UL, 0x05000000U)
+            SipAbi.MemoryFence()
+            evilGrant = 0UL
+            evilOk = SipAbi.VmoGrant(evilVmo, roGrantRights, out evilGrant) == 0L &&
+                SipServiceProtocol.SendHandleBlocking(ctx.FsEp, evilGrant)
+            if evilOk {
+                let stFat2 = SipServiceProtocol.CallSessionBlocking(
+                    ctx.FsEp,
+                    ctx.FsRingVaddr,
+                    SipServiceProtocol.FsOpMountVolume,
+                    SipServiceProtocol.FsFlagMountRamVmo | SipServiceProtocol.FsFlagMountReadOnly,
+                    ctx.AllocReqId(),
+                    65536UL,
+                    uint64(SipServiceProtocol.MountFsKindFat32),
+                    0UL,
+                    0UL,
+                    evilFatName0,
+                    0UL,
+                    out r0,
+                    out r1,
+                    out r2,
+                    out r3
+                )
+                evilOk = stFat2 == SipServiceProtocol.RpcErrUnsupportedFormat
+            }
+        }
+        if !evilOk {
+            let _ = SipAbi.VmoUnmap(0UL, evilVmo, StreamScratchBase, 0UL, 65536UL)
+            let _ = SipAbi.CapRevoke(evilVmo, 1UL)
+            return 0xDEAD95F5UL
+        }
+
+        SipAbi.MemZero(StreamScratchBase, 4096UL)
+        SipAbi.WriteU64(StreamScratchBase + 0x00UL, SipServiceProtocol.BasaltFsSuperblockMagic)
+        SipAbi.WriteU64(StreamScratchBase + 0x08UL, 1UL)
+        SipAbi.WriteU64(StreamScratchBase + 0x10UL, 1000000UL)
+        SipAbi.WriteU64(StreamScratchBase + 0x18UL, 10UL)
+        SipAbi.WriteU64(StreamScratchBase + 0x20UL, 6UL)
+        SipAbi.WriteU64(StreamScratchBase + 0x28UL, 7UL)
+        SipAbi.WriteU64(StreamScratchBase + 0x30UL, 999999UL)
+        SipAbi.WriteU64(StreamScratchBase + 0x38UL, 4UL)
+        SipAbi.WriteU64(StreamScratchBase + 0x40UL, 1UL)
+        SipAbi.WriteU64(StreamScratchBase + 0xFF8UL, SipServiceProtocol.ComputeFnv1a64(StreamScratchBase, 4088UL))
+        SipAbi.MemoryFence()
+        evilGrant = 0UL
+        var bfsOk = SipAbi.VmoGrant(evilVmo, roGrantRights, out evilGrant) == 0L &&
+            SipServiceProtocol.SendHandleBlocking(ctx.FsEp, evilGrant)
+        if bfsOk {
+            let stBfs = SipServiceProtocol.CallSessionBlocking(
+                ctx.FsEp,
+                ctx.FsRingVaddr,
+                SipServiceProtocol.FsOpMountVolume,
+                SipServiceProtocol.FsFlagMountRamVmo | SipServiceProtocol.FsFlagMountReadOnly,
+                ctx.AllocReqId(),
+                65536UL,
+                uint64(SipServiceProtocol.MountFsKindBasaltFs),
+                0UL,
+                0UL,
+                0x317366626C697665UL,
+                0UL,
+                out r0,
+                out r1,
+                out r2,
+                out r3
+            )
+            bfsOk = stBfs == SipServiceProtocol.RpcErrUnsupportedFormat
+        }
+        let _ = SipAbi.VmoUnmap(0UL, evilVmo, StreamScratchBase, 0UL, 65536UL)
+        let _ = SipAbi.CapRevoke(evilVmo, 1UL)
+        if !bfsOk {
+            return 0xDEAD95F6UL
+        }
+
+        let advDec = UartAnsiDecoder()
+        var decOk = advDec.FeedByte(27U) == 0U && advDec.FeedByte(91U) == 0U
+        var fi int32 = 0
+        while fi < 17 {
+            decOk = decOk && advDec.FeedByte(59U) == 0U
+            fi = fi + 1
+        }
+        decOk = decOk && advDec.FeedByte(65U) == 65U
+        decOk = decOk && advDec.FeedByte(27U) == 0U && advDec.FeedByte(91U) == 0U && advDec.FeedByte(49U) == 0U &&
+            advDec.FeedByte(27U) == 0U && advDec.FeedByte(91U) == 0U && advDec.FeedByte(
+            65U
+        ) == InputNetworkProtocol.KeyUp
+        SipHeap.Release(advDec)
+        if !decOk {
+            return 0xDEAD95F7UL
+        }
+
+        let parsed = ParsedCommandLine()
+        let badBuf = [32]uint8{}
+        badBuf[0] = 102U
+        badBuf[1] = 115U
+        badBuf[2] = 0U
+        badBuf[3] = 108U
+        badBuf[4] = 115U
+        var parseOk = !CommandParser.Parse(badBuf, 5, parsed) && parsed.HasSyntaxError
+        parseOk = parseOk && !CommandParser.Parse(badBuf, -1, parsed) && parsed.HasSyntaxError
+        badBuf[2] = 32U
+        badBuf[3] = 34U
+        badBuf[4] = 97U
+        parseOk = parseOk && !CommandParser.Parse(badBuf, 5, parsed) && parsed.HasSyntaxError
+        let pipeBomb = [24]uint8{}
+        var pLen int32 = 0
+        TextBuf.AppendLiteral(pipeBomb, ref pLen, 24, "a|b|c|d|e|f")
+        parseOk = parseOk && !CommandParser.Parse(pipeBomb, pLen, parsed) && parsed.HasSyntaxError
+        SipHeap.Release(pipeBomb)
+        SipHeap.Release(badBuf)
+        SipHeap.Release(parsed)
+        if !parseOk {
+            return 0xDEAD95F8UL
+        }
+
         return 1UL
     }
 

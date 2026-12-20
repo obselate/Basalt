@@ -85,6 +85,9 @@ public shared class SupervisorProgram {
 
         if autoHalt == 0U || hwCompat != 0U {
             if !ServiceBus.StartInteractiveDesktopServices(bootInfoVaddr, seed, resultVaddr) {
+                RootSystemConsole.BeginEvent("boot", "interactive_start", "fail")
+                RootSystemConsole.FieldHex("stage", SipAbi.ReadU64(resultVaddr + 0x68UL))
+                RootSystemConsole.EndEvent()
                 RootSystemConsole.WriteLine("[FAIL] Interactive Base OS service startup failed")
                 RootSystemConsole.RequestHalt(1UL)
                 return
