@@ -169,7 +169,7 @@ public shared class FsProgram {
             var s int32 = 0
             while s < MaxClients {
                 if clientEp[s] != 0UL {
-                    if SipAbi.FastChannelPoll(clientEp[s]) == -10L {
+                    if IsClientClosed(clientEp[s]) {
                         volume.OnClientDisconnected(s)
                         mounts.OnClientDisconnected(s)
                         CloseClient(s, clientEp, clientRingVmo, clientRootInode, clientRights)
@@ -256,7 +256,7 @@ public shared class FsProgram {
                     }
                     s = 0
                     while s < MaxClients {
-                        if clientEp[s] != 0UL && SipAbi.FastChannelPoll(clientEp[s]) == -10L {
+                        if clientEp[s] != 0UL && IsClientClosed(clientEp[s]) {
                             volume.OnClientDisconnected(s)
                             mounts.OnClientDisconnected(s)
                             CloseClient(s, clientEp, clientRingVmo, clientRootInode, clientRights)
@@ -358,6 +358,7 @@ public shared class FsProgram {
             )
         }
         if opCode == SipServiceProtocol.FsOpUnmountVolume {
+            ReapClosedClients(volume, mounts, slot, clientEp, clientRingVmo, clientRootInode, clientRights)
             return mounts.HandleUnmountVolume(
                 ringAddr,
                 isAdminRoot,
@@ -917,5 +918,47 @@ public shared class FsProgram {
             return true
         }
         return false
+    }
+
+    /// Reports whether client channel <paramref name="ep"/> has observed PeerClosed, draining any stale doorbell signal first.
+    /// @param ep Active server-side client channel endpoint handle.
+    /// @returns True when the peer endpoint is closed and no transferred handle remains queued.
+    private func IsClientClosed(ep uint64) bool {
+        let p = SipAbi.FastChannelPoll(ep)
+        if p == -10L {
+            return true
+        }
+        if p == 0L {
+            return SipAbi.FastChannelPoll(ep) == -10L
+        }
+        return false
+    }
+
+    /// Reaps every other client session whose peer endpoint is already closed so unmount busy checks never observe stale slots.
+    /// @param volume Primary BasaltFS v2 volume instance.
+    /// @param mounts Mounted secondary volume table.
+    /// @param callerSlot Active client slot currently dispatching FsOpUnmountVolume.
+    /// @param clientEp Active client endpoint table.
+    /// @param clientRingVmo Active client session ring VMO table.
+    /// @param clientRootInode Per-client subtree root inode table.
+    /// @param clientRights Per-client scoped rights table.
+    private func ReapClosedClients(
+        volume BasaltFsVolume,
+        mounts VolumeMountTable,
+        callerSlot int32,
+        clientEp[]uint64,
+        clientRingVmo[]uint64,
+        clientRootInode[]uint32,
+        clientRights[]uint32
+    ) void {
+        var c int32 = 0
+        while c < MaxClients {
+            if c != callerSlot && clientEp[c] != 0UL && IsClientClosed(clientEp[c]) {
+                volume.OnClientDisconnected(c)
+                mounts.OnClientDisconnected(c)
+                CloseClient(c, clientEp, clientRingVmo, clientRootInode, clientRights)
+            }
+            c = c + 1
+        }
     }
 }
