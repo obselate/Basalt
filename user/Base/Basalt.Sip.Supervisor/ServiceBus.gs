@@ -2170,6 +2170,9 @@ public shared class ServiceBus {
             }
             let faultSlot = FaultRingBase + 0x40UL + ((uint64(readSeq) & capMask) * 48UL)
             let faultingTag = SipAbi.ReadU64(faultSlot + 0x00UL)
+            let faultKind = uint64(SipAbi.ReadU32(faultSlot + 0x08UL))
+            let faultRip = SipAbi.ReadU64(faultSlot + 0x10UL)
+            let faultAddr = SipAbi.ReadU64(faultSlot + 0x18UL)
             SipAbi.MemoryFence()
             SipAbi.WriteU32(FaultRingBase + 0x04UL, readSeq + 1U)
             processed = true
@@ -2185,6 +2188,14 @@ public shared class ServiceBus {
                 _fsRestartCount = _fsRestartCount + 1U
                 let _ = StartFsService(_fsImgVmo, _fsImgBytes)
             } else if faultingTag == GraphicsServiceHost.GpuLaunchTag {
+                if GraphicsServiceHost.GpuRestartCount >= 1U {
+                    RootSystemConsole.BeginEvent("boot", "gpu_fault", "info")
+                    RootSystemConsole.FieldHex("tag", faultingTag)
+                    RootSystemConsole.FieldDec("kind", faultKind)
+                    RootSystemConsole.FieldHex("rip", faultRip)
+                    RootSystemConsole.FieldHex("addr", faultAddr)
+                    RootSystemConsole.EndEvent()
+                }
                 let _ = GraphicsServiceHost.RespawnGpuDriver()
             } else if faultingTag == GraphicsServiceHost.CompLaunchTag {
                 let _ = GraphicsServiceHost.ControlCompService(3UL)

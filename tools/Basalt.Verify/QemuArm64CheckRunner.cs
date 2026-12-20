@@ -77,6 +77,37 @@ namespace Basalt.Verify
             Console.WriteLine($"[VERIFY] ARM64 live QEMU suite passed all modes (boot={expectedSha256.Substring(0, 12)})");
         }
 
+        /// <summary>Executes one randomized adversarial soak round on ARM64 covering abi-chaos and adversarial-r0 against immutable BOOTAA64.EFI.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="imageBuilderDll">Compiled Basalt.ImageBuilder.dll path.</param>
+        /// <param name="bootArm64Efi">Immutable BOOTAA64.EFI path.</param>
+        /// <param name="expectedSeed">Expected 64-bit deterministic seed for this round.</param>
+        /// <param name="seedHex">Hexadecimal 64-bit seed string.</param>
+        internal static void RunSoakRound(
+            string repoRoot,
+            string imageBuilderDll,
+            string bootArm64Efi,
+            ulong expectedSeed,
+            string seedHex)
+        {
+            if (!TryLocateArm64QemuAndFirmware(out string qemuPath, out string firmwarePath, out bool isPflashRaw))
+            {
+                throw new InvalidOperationException("ARM64 soak requested, but qemu-system-aarch64 or edk2-aarch64 firmware was not found on host");
+            }
+
+            string expectedSha256 = ProcessRunner.ComputeSha256(bootArm64Efi);
+            string[] soakModes = ["abi-chaos", "adversarial-r0"];
+            foreach (string mode in soakModes)
+            {
+                RunKernelCheckMode(repoRoot, imageBuilderDll, bootArm64Efi, expectedSha256, qemuPath, firmwarePath, isPflashRaw, mode, expectedSeed, seedHex);
+            }
+
+            if (!string.Equals(ProcessRunner.ComputeSha256(bootArm64Efi), expectedSha256, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("BOOTAA64.EFI digest changed during ARM64 soak round");
+            }
+        }
+
         /// <summary>Locates qemu-system-aarch64 on PATH and an edk2-aarch64 UEFI firmware image on the host.</summary>
         /// <param name="qemuPath">Resolved path to qemu-system-aarch64.</param>
         /// <param name="firmwarePath">Resolved path to QEMU_EFI.fd or QEMU_EFI-pflash.raw.</param>
