@@ -309,6 +309,7 @@ namespace Basalt.Kernel.Arch.X86_64
             }
 
             ulong cr4 = CpuNative.ReadCr4() & ~Cr4Pge;
+            CpuNative.WriteCr4(cr4);
             ulong desiredCr4 = CpuIdFloor.BuildEnabledCr4FeatureMask();
             CpuNative.WriteCr4(cr4 | desiredCr4);
 

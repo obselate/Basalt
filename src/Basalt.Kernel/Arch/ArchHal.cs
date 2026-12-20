@@ -145,6 +145,10 @@ namespace Basalt.Kernel.Arch
         /// <summary>Flushes all non-global TLB translations on the executing processor and invalidates its cached context tags.</summary>
         internal static void FlushTlbLocalAll() => ArchHalBackend.FlushTlbLocalAll();
 
+        /// <summary>Reports whether a synchronous local range shootdown leaves the executing CPU's cached context tag coherent for both kernel and user translations.</summary>
+        /// <returns>True when local context-tag preservation after a range shootdown is architecturally exact.</returns>
+        internal static bool CanPreserveLocalContextTagAfterRangeShootdown() => ArchHalBackend.CanPreserveLocalContextTagAfterRangeShootdown();
+
         /// <summary>Discovers PCIe endpoints and initializes hardware IOMMU default-deny isolation after SMP bring-up.</summary>
         internal static void InitializeIommuAfterSmp() => ArchHalBackend.InitializeIommuAfterSmp();
 

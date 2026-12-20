@@ -242,11 +242,11 @@ namespace Basalt.Kernel.Arch.X86_64
             return true;
         }
 
-        /// <summary>Builds the architecture-safe CR4 feature mask combining baseline SSE/FXSR with detected optional extensions.</summary>
+        /// <summary>Builds the architecture-safe CR4 feature mask combining baseline PGE/SSE/FXSR with detected optional extensions.</summary>
         /// <returns>CR4 bitmask safe to apply identically on the BSP and every Application Processor.</returns>
         internal static ulong BuildEnabledCr4FeatureMask()
         {
-            ulong mask = (1UL << 9) | (1UL << 10);
+            ulong mask = (1UL << 7) | (1UL << 9) | (1UL << 10);
             if (HasUmip)
             {
                 mask |= 1UL << 11;

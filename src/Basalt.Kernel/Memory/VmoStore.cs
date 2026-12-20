@@ -1848,6 +1848,7 @@ namespace Basalt.Kernel.Memory
                 }
             }
 
+            ulong preOpEpoch = targetTask->Pml4MutationEpoch;
             for (uint p = 0; p < pageCount; p++)
             {
                 PageTables.UnmapUser4K(
@@ -1894,6 +1895,12 @@ namespace Basalt.Kernel.Memory
                 : 0u;
 
             uint onlineCpus = KernelPlatform.GetOnlineCpuCount();
+            bool fullFlush = pageCount > KernelPlatform.MaxRangeShootdownPages || unlinkedCount > 0u;
+            uint localCpu = KernelPlatform.GetCurrentCpuId();
+            bool localMatchedPreEpoch = !fullFlush &&
+                KernelPlatform.IsActiveCr3(targetTask->Pml4Physical) &&
+                KernelPlatform.CanPreserveLocalContextTagAfterRangeShootdown() &&
+                ContextTagCache.SlotMatches(localCpu, targetTask->TaskId, targetTask->ObjectGeneration, targetTask->Pml4Physical, preOpEpoch);
             ContextTagCache.InvalidateTaskAcrossMask(&targetTask->EverLoadedCpuMask, targetTask->TaskId, onlineCpus);
             int cpuWords = CpuMask.ActiveWordCount(onlineCpus);
             CpuMask shootdownMask;
@@ -1901,7 +1908,11 @@ namespace Basalt.Kernel.Memory
             CpuMask.OrFencedInto(&shootdownMask, &targetTask->ActiveCpuMask, cpuWords);
             if (CpuMask.IsAnySet(&shootdownMask, cpuWords))
             {
-                KernelPlatform.ShootdownTlb(&shootdownMask, vaddrHint, fullFlush: pageCount > 1u || unlinkedCount > 0u);
+                KernelPlatform.ShootdownTlb(&shootdownMask, vaddrHint, fullFlush, pageCount);
+                if (localMatchedPreEpoch && CpuMask.Test(&shootdownMask, localCpu))
+                {
+                    ContextTagCache.RestoreSlotEpoch(localCpu, targetTask->TaskId, targetTask->ObjectGeneration, targetTask->Pml4Physical, targetTask->Pml4MutationEpoch);
+                }
             }
             for (uint f = 0; f < unlinkedCount; f++)
             {
@@ -2230,6 +2241,7 @@ namespace Basalt.Kernel.Memory
             {
                 return KernelStatus.AccessDenied;
             }
+            ulong preOpEpoch = targetTask->Pml4MutationEpoch;
             for (uint p = 0; p < pageCount; p++)
             {
                 ulong vaddr = vaddrHint + ((ulong)p * Page4K);
@@ -2245,15 +2257,28 @@ namespace Basalt.Kernel.Memory
                 }
             }
 
-            uint onlineCpus = KernelPlatform.GetOnlineCpuCount();
-            ContextTagCache.InvalidateTaskAcrossMask(&targetTask->EverLoadedCpuMask, targetTask->TaskId, onlineCpus);
-            int cpuWords = CpuMask.ActiveWordCount(onlineCpus);
-            CpuMask shootdownMask;
-            CpuMask.Clear(&shootdownMask, cpuWords);
-            CpuMask.OrFencedInto(&shootdownMask, &targetTask->ActiveCpuMask, cpuWords);
-            if (CpuMask.IsAnySet(&shootdownMask, cpuWords))
+            if (targetTask->Pml4MutationEpoch != preOpEpoch)
             {
-                KernelPlatform.ShootdownTlb(&shootdownMask, vaddrHint, fullFlush: pageCount > 1u);
+                uint onlineCpus = KernelPlatform.GetOnlineCpuCount();
+                bool fullFlush = pageCount > KernelPlatform.MaxRangeShootdownPages;
+                uint localCpu = KernelPlatform.GetCurrentCpuId();
+                bool localMatchedPreEpoch = !fullFlush &&
+                    KernelPlatform.IsActiveCr3(targetTask->Pml4Physical) &&
+                    KernelPlatform.CanPreserveLocalContextTagAfterRangeShootdown() &&
+                    ContextTagCache.SlotMatches(localCpu, targetTask->TaskId, targetTask->ObjectGeneration, targetTask->Pml4Physical, preOpEpoch);
+                ContextTagCache.InvalidateTaskAcrossMask(&targetTask->EverLoadedCpuMask, targetTask->TaskId, onlineCpus);
+                int cpuWords = CpuMask.ActiveWordCount(onlineCpus);
+                CpuMask shootdownMask;
+                CpuMask.Clear(&shootdownMask, cpuWords);
+                CpuMask.OrFencedInto(&shootdownMask, &targetTask->ActiveCpuMask, cpuWords);
+                if (CpuMask.IsAnySet(&shootdownMask, cpuWords))
+                {
+                    KernelPlatform.ShootdownTlb(&shootdownMask, vaddrHint, fullFlush, pageCount);
+                    if (localMatchedPreEpoch && CpuMask.Test(&shootdownMask, localCpu))
+                    {
+                        ContextTagCache.RestoreSlotEpoch(localCpu, targetTask->TaskId, targetTask->ObjectGeneration, targetTask->Pml4Physical, targetTask->Pml4MutationEpoch);
+                    }
+                }
             }
 
             outMappedVaddr = vaddrHint;
@@ -2807,6 +2832,25 @@ namespace Basalt.Kernel.Memory
             }
         }
 
+        /// <summary>Captures single-mapping range metadata during VMO teardown so small single-mapped VMOs avoid full CR3 flushes.</summary>
+        private struct DestroyShootdownSummary
+        {
+            /// <summary>Number of active mapping entries unmapped during teardown.</summary>
+            internal uint MappingCount;
+
+            /// <summary>Starting Ring-3 virtual address of the first unmapped entry.</summary>
+            internal ulong SingleVaddr;
+
+            /// <summary>Page count of the first unmapped entry.</summary>
+            internal uint SinglePageCount;
+
+            /// <summary>Task control block owning the first unmapped entry.</summary>
+            internal TaskControlBlock* SingleTask;
+
+            /// <summary>True when the executing CPU's context tag matched <see cref="SingleTask"/> prior to unmapping.</summary>
+            internal bool LocalMatchedPreEpoch;
+        }
+
         /// <summary>Unmaps, shoots down TLBs, and frees or quarantines every physical frame belonging to <paramref name="vmoId"/> while holding TaskLock and VmoLock.</summary>
         /// <param name="vmoId">Zero-based VMO descriptor identifier.</param>
         /// <returns>True when all hardware DMA invalidations for this VMO were confirmed, or false when backing frames had to be quarantined.</returns>
@@ -2830,10 +2874,24 @@ namespace Basalt.Kernel.Memory
             int cpuWords = CpuMask.ActiveWordCount(KernelPlatform.GetOnlineCpuCount());
             CpuMask shootdownMask;
             CpuMask.Clear(&shootdownMask, cpuWords);
-            UnmapAndInvalidateVmoLocked(vmoId, &shootdownMask, cpuWords);
+            DestroyShootdownSummary summary = default;
+            UnmapAndInvalidateVmoLocked(vmoId, &shootdownMask, cpuWords, &summary);
             if (CpuMask.IsAnySet(&shootdownMask, cpuWords))
             {
-                KernelPlatform.ShootdownTlb(&shootdownMask, 0, fullFlush: true);
+                bool fullFlush = summary.MappingCount != 1u ||
+                    summary.SinglePageCount == 0u ||
+                    summary.SinglePageCount > KernelPlatform.MaxRangeShootdownPages;
+                KernelPlatform.ShootdownTlb(&shootdownMask, fullFlush ? 0UL : summary.SingleVaddr, fullFlush, fullFlush ? 1u : summary.SinglePageCount);
+                uint localCpu = KernelPlatform.GetCurrentCpuId();
+                if (!fullFlush && summary.LocalMatchedPreEpoch && summary.SingleTask != null && CpuMask.Test(&shootdownMask, localCpu))
+                {
+                    ContextTagCache.RestoreSlotEpoch(
+                        localCpu,
+                        summary.SingleTask->TaskId,
+                        summary.SingleTask->ObjectGeneration,
+                        summary.SingleTask->Pml4Physical,
+                        summary.SingleTask->Pml4MutationEpoch);
+                }
             }
             FreeVmoFramesLocked(vmoId, vmo, quarantineBackingFrames: !confirmed, deferredFlushDeviceId: confirmed ? deferredFlushDeviceId : 0u);
             return confirmed;
@@ -2843,7 +2901,8 @@ namespace Basalt.Kernel.Memory
         /// <param name="vmoId">Zero-based VMO descriptor identifier.</param>
         /// <param name="shootdownMask">Cumulative multi-word bitmask of CPUs requiring TLB shootdown before physical frame release.</param>
         /// <param name="cpuWords">Active 64-bit word count of <paramref name="shootdownMask"/>.</param>
-        private static void UnmapAndInvalidateVmoLocked(uint vmoId, CpuMask* shootdownMask, int cpuWords)
+        /// <param name="summary">Optional single-mapping range summary populated for targeted teardown shootdowns, or null for whole-task teardown.</param>
+        private static void UnmapAndInvalidateVmoLocked(uint vmoId, CpuMask* shootdownMask, int cpuWords, DestroyShootdownSummary* summary)
         {
             VmoObject* vmo = GetVmoPtr(vmoId);
             if (vmo->ActiveMappingCount > 0u || vmo->MappingOverflowHeadPhys != 0UL)
@@ -2851,7 +2910,7 @@ namespace Basalt.Kernel.Memory
                 VmoMappingEntry* inlineMaps = (VmoMappingEntry*)vmo->InlineMappings;
                 for (int i = 0; i < InlineMappingCount; i++)
                 {
-                    UnmapSingleMappingEntryLocked(inlineMaps + i, shootdownMask, cpuWords);
+                    UnmapSingleMappingEntryLocked(inlineMaps + i, shootdownMask, cpuWords, summary);
                 }
                 ulong blkPhys = vmo->MappingOverflowHeadPhys;
                 while (blkPhys != 0UL)
@@ -2860,7 +2919,7 @@ namespace Basalt.Kernel.Memory
                     VmoMappingEntry* entries = (VmoMappingEntry*)blk->Entries;
                     for (int i = 0; i < MappingsPerOverflowBlock; i++)
                     {
-                        UnmapSingleMappingEntryLocked(entries + i, shootdownMask, cpuWords);
+                        UnmapSingleMappingEntryLocked(entries + i, shootdownMask, cpuWords, summary);
                     }
                     blkPhys = blk->NextBlockPhys;
                 }
@@ -2893,7 +2952,8 @@ namespace Basalt.Kernel.Memory
         /// <param name="entry">Mapping record to tear down.</param>
         /// <param name="shootdownMask">Cumulative CPU mask requiring TLB shootdown.</param>
         /// <param name="cpuWords">Active 64-bit word count of <paramref name="shootdownMask"/>.</param>
-        private static void UnmapSingleMappingEntryLocked(VmoMappingEntry* entry, CpuMask* shootdownMask, int cpuWords)
+        /// <param name="summary">Optional single-mapping range summary updated before invalidation.</param>
+        private static void UnmapSingleMappingEntryLocked(VmoMappingEntry* entry, CpuMask* shootdownMask, int cpuWords, DestroyShootdownSummary* summary)
         {
             if (entry->Active == 0)
             {
@@ -2902,6 +2962,22 @@ namespace Basalt.Kernel.Memory
             TaskControlBlock* targetTask = TaskManager.GetTaskById(entry->TaskId);
             if (targetTask != null && targetTask->Pml4Physical != 0)
             {
+                if (summary != null)
+                {
+                    if (summary->MappingCount == 0u)
+                    {
+                        uint localCpu = KernelPlatform.GetCurrentCpuId();
+                        summary->SingleVaddr = entry->UserVirt;
+                        summary->SinglePageCount = entry->PageCount;
+                        summary->SingleTask = targetTask;
+                        summary->LocalMatchedPreEpoch = entry->PageCount > 0u &&
+                            entry->PageCount <= KernelPlatform.MaxRangeShootdownPages &&
+                            KernelPlatform.IsActiveCr3(targetTask->Pml4Physical) &&
+                            KernelPlatform.CanPreserveLocalContextTagAfterRangeShootdown() &&
+                            ContextTagCache.SlotMatches(localCpu, targetTask->TaskId, targetTask->ObjectGeneration, targetTask->Pml4Physical, targetTask->Pml4MutationEpoch);
+                    }
+                    summary->MappingCount++;
+                }
                 for (uint p = 0; p < entry->PageCount; p++)
                 {
                     PageTables.UnmapUser4K(
@@ -3216,7 +3292,7 @@ namespace Basalt.Kernel.Memory
                     vmo->UnconfirmedDma = 1u;
                     allSynced = false;
                 }
-                UnmapAndInvalidateVmoLocked(v, &shootdownMask, cpuWords);
+                UnmapAndInvalidateVmoLocked(v, &shootdownMask, cpuWords, null);
             }
 
             if (CpuMask.IsAnySet(&shootdownMask, cpuWords))

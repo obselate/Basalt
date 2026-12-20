@@ -495,6 +495,13 @@ namespace Basalt.Kernel.Arch.X86_64
             WriteIcr(destApicId, 0x0000_4000u | vector);
         }
 
+        /// <summary>Broadcasts a fixed-delivery Inter-Processor Interrupt to all online processors except the caller using ICR shorthand 11b.</summary>
+        /// <param name="vector">Target IDT interrupt vector.</param>
+        internal static void SendIpiAllExcludingSelf(byte vector)
+        {
+            WriteIcr(0u, 0x000C_4000u | vector);
+        }
+
         /// <summary>Sends an edge-triggered INIT assert IPI to reset Application Processor <paramref name="destApicId"/>.</summary>
         /// <param name="destApicId">Target AP hardware Local APIC ID.</param>
         internal static void SendInitIpi(uint destApicId)

@@ -248,6 +248,67 @@ namespace Basalt.Kernel.Arch
             }
         }
 
+        /// <summary>Reports whether the cached slot on <paramref name="cpuId"/> matches the task identity, root table, and <paramref name="expectedEpoch"/>.</summary>
+        /// <param name="cpuId">Zero-based logical processor identifier.</param>
+        /// <param name="taskId">One-based task identifier.</param>
+        /// <param name="taskGeneration">Task object generation counter.</param>
+        /// <param name="pml4Physical">Physical address of the task root page table.</param>
+        /// <param name="expectedEpoch">Expected pre-mutation <c>Pml4MutationEpoch</c> value.</param>
+        /// <returns>True when the local slot is already coherent at <paramref name="expectedEpoch"/>.</returns>
+        internal static bool SlotMatches(
+            uint cpuId,
+            uint taskId,
+            uint taskGeneration,
+            ulong pml4Physical,
+            ulong expectedEpoch)
+        {
+            ushort tag = ComputeTagForTask(taskId);
+            if (tag == 0 || expectedEpoch == 0UL)
+            {
+                return false;
+            }
+            ContextTagSlot* coreTable = GetCoreTable(cpuId);
+            if (coreTable == null)
+            {
+                return false;
+            }
+            ContextTagSlot* slot = &coreTable[tag - 1];
+            return slot->TaskId == taskId &&
+                   slot->TaskGeneration == taskGeneration &&
+                   slot->Pml4Physical == pml4Physical &&
+                   KernelPlatform.AtomicLoadAcquireU64(&slot->MutationEpoch) == expectedEpoch;
+        }
+
+        /// <summary>Restores the cached slot epoch on <paramref name="cpuId"/> after a synchronous local range shootdown completed with interrupts disabled.</summary>
+        /// <param name="cpuId">Zero-based logical processor identifier.</param>
+        /// <param name="taskId">One-based task identifier.</param>
+        /// <param name="taskGeneration">Task object generation counter.</param>
+        /// <param name="pml4Physical">Physical address of the task root page table.</param>
+        /// <param name="newEpoch">Post-mutation <c>Pml4MutationEpoch</c> value now coherent on <paramref name="cpuId"/>.</param>
+        internal static void RestoreSlotEpoch(
+            uint cpuId,
+            uint taskId,
+            uint taskGeneration,
+            ulong pml4Physical,
+            ulong newEpoch)
+        {
+            ushort tag = ComputeTagForTask(taskId);
+            if (tag == 0 || newEpoch == 0UL)
+            {
+                return;
+            }
+            ContextTagSlot* coreTable = GetCoreTable(cpuId);
+            if (coreTable == null)
+            {
+                return;
+            }
+            ContextTagSlot* slot = &coreTable[tag - 1];
+            slot->TaskId = taskId;
+            slot->TaskGeneration = taskGeneration;
+            slot->Pml4Physical = pml4Physical;
+            KernelPlatform.AtomicStoreReleaseU64(&slot->MutationEpoch, newEpoch);
+        }
+
         /// <summary>Reads the cached <see cref="ContextTagSlot"/> snapshot for (<paramref name="cpuId"/>, <paramref name="tag"/>) for deterministic host verification.</summary>
         /// <param name="cpuId">Zero-based logical processor identifier.</param>
         /// <param name="tag">One-based hardware context tag in [1..128].</param>

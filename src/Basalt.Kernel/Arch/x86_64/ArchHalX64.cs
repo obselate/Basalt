@@ -223,20 +223,33 @@ namespace Basalt.Kernel.Arch
                 }
                 ulong kptiTextStart = CpuNative.GetKptiTextStart();
                 ulong kptiTextEnd = CpuNative.GetKptiTextEnd();
-                ulong rxFlags = PageTables.PtePresent;
-                ulong roNxFlags = PageTables.PtePresent | PageTables.PteNx;
-                ulong rwNxFlags = PageTables.PtePresent | PageTables.PteWrite | PageTables.PteNx;
+                ulong rxFlags = PageTables.PtePresent | PageTables.PteGlobal;
+                ulong roNxFlags = PageTables.PtePresent | PageTables.PteGlobal | PageTables.PteNx;
+                ulong rwNxFlags = PageTables.PtePresent | PageTables.PteWrite | PageTables.PteGlobal | PageTables.PteNx;
 
                 bool ok = kptiTextEnd > kptiTextStart &&
                           PageTables.MapKptiHigherHalfRange4K(kptiTextStart, kptiTextEnd - kptiTextStart, rxFlags) &&
                           PageTables.MapKptiPage4K(PageTables.HigherHalfBase + DescriptorTables.IdtPhys, DescriptorTables.IdtPhys, roNxFlags) &&
                           PageTables.MapKptiPage4K(PageTables.HigherHalfBase + CpuLocal.BspMetaPhys, CpuLocal.BspMetaPhys, rwNxFlags);
 
+                if (ok)
+                {
+                    PageTables.SetKernelRangeGlobal4K(kptiTextStart, kptiTextEnd - kptiTextStart);
+                    PageTables.SetKernelPageGlobal4K(PageTables.HigherHalfBase + DescriptorTables.IdtPhys);
+                    PageTables.SetKernelPageGlobal4K(PageTables.HigherHalfBase + CpuLocal.BspMetaPhys);
+                }
+
                 if (ok && CpuLocal.ApCpusPhys != 0UL)
                 {
                     ok = PageTables.MapKptiHigherHalfRange4K(PageTables.HigherHalfBase + CpuLocal.ApCpusPhys, CpuLocal.ApCpusBytes, rwNxFlags) &&
                          PageTables.MapKptiHigherHalfRange4K(PageTables.HigherHalfBase + CpuLocal.ApGdtsPhys, CpuLocal.ApGdtsBytes, rwNxFlags) &&
                          PageTables.MapKptiHigherHalfRange4K(PageTables.HigherHalfBase + CpuLocal.ApTssesPhys, CpuLocal.ApTssesBytes, rwNxFlags);
+                    if (ok)
+                    {
+                        PageTables.SetKernelRangeGlobal4K(PageTables.HigherHalfBase + CpuLocal.ApCpusPhys, CpuLocal.ApCpusBytes);
+                        PageTables.SetKernelRangeGlobal4K(PageTables.HigherHalfBase + CpuLocal.ApGdtsPhys, CpuLocal.ApGdtsBytes);
+                        PageTables.SetKernelRangeGlobal4K(PageTables.HigherHalfBase + CpuLocal.ApTssesPhys, CpuLocal.ApTssesBytes);
+                    }
                 }
 
                 for (uint c = 0u; ok && c < online; c++)
@@ -253,6 +266,12 @@ namespace Basalt.Kernel.Arch
                     ok = PageTables.MapKptiPage4K(rsp0Page, rsp0Page - PageTables.HigherHalfBase, rwNxFlags) &&
                          PageTables.MapKptiPage4K(ist1Page, ist1Page - PageTables.HigherHalfBase, rwNxFlags) &&
                          PageTables.MapKptiPage4K(ist2Page, ist2Page - PageTables.HigherHalfBase, rwNxFlags);
+                    if (ok)
+                    {
+                        PageTables.SetKernelPageGlobal4K(rsp0Page);
+                        PageTables.SetKernelPageGlobal4K(ist1Page);
+                        PageTables.SetKernelPageGlobal4K(ist2Page);
+                    }
                 }
 
                 if (!ok || PageTables.AuditKptiTemplate() != 0UL)
@@ -261,6 +280,11 @@ namespace Basalt.Kernel.Arch
                     return;
                 }
             }
+            else
+            {
+                PageTables.EnableGlobalOnKernelHigherHalf();
+            }
+            CpuNative.WriteCr3(CpuNative.ReadCr3());
 
             Telemetry.Begin("smp", "context_isolation", "pass");
             Telemetry.FieldDec("pcid", CpuIdFloor.HasPcid ? 1UL : 0UL);
@@ -367,6 +391,13 @@ namespace Basalt.Kernel.Arch
             {
                 ContextTagCache.InvalidateAllForCpu(CpuLocal.Current()->CpuId);
             }
+        }
+
+        /// <summary>Reports whether a synchronous local range shootdown leaves the executing CPU's cached PCID slot coherent for both kernel and user translations.</summary>
+        /// <returns>True when INVPCID is present or KPTI is inactive.</returns>
+        internal static bool CanPreserveLocalContextTagAfterRangeShootdown()
+        {
+            return CpuIdFloor.HasInvpcid || !PageTables.KptiEnabled;
         }
 
         /// <summary>Discovers PCIe endpoints and initializes VT-d or AMD-Vi hardware IOMMUs.</summary>

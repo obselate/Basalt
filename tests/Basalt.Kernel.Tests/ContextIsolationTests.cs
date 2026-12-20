@@ -22,6 +22,7 @@ namespace Basalt.Kernel.Tests
             TestKptiPairedRootsMirroringAndAuditConservation(resetKernelWorld);
             TestBootOptionsKptiParsing();
             TestDirectHandoffPolicyAndChannelCapture(resetKernelWorld);
+            TestRangeShootdownNoOpReprotectAndLocalTagPreserve(resetKernelWorld);
         }
 
         /// <summary>Asserts a Boolean invariant and throws with <paramref name="message"/> on failure.</summary>
@@ -274,6 +275,76 @@ namespace Basalt.Kernel.Tests
             TaskManager.DestroyHostTask(taskA);
             AuditReport finalAudit = KernelAudit.VerifyAll();
             Assert(finalAudit.Passed && finalAudit.FrameAccountingDelta == 0UL, "Stage A2 post-test audit must conserve every frame");
+        }
+
+        /// <summary>Verifies range TLB shootdowns up to 32 pages, no-op reprotect elision, local tag preservation, and >32-page full-flush escalation.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestRangeShootdownNoOpReprotectAndLocalTagPreserve(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            TaskControlBlock* task = TaskManager.CreateHostTask(TaskFlags.None);
+            Assert(task != null, "Range shootdown test task creation failed");
+
+            uint localCpu = KernelPlatform.GetCurrentCpuId();
+            uint remoteCpu = (localCpu + 1u) & 63u;
+            CpuMask.AtomicSet(&task->ActiveCpuMask, localCpu);
+            CpuMask.AtomicSet(&task->EverLoadedCpuMask, localCpu);
+            CpuMask.AtomicSet(&task->EverLoadedCpuMask, remoteCpu);
+
+            ulong vmoSize = 40UL * PageTables.Page4K;
+            Assert(VmoStore.Create(task, vmoSize, 0UL, out ulong vmoHandle) == KernelStatus.Ok, "Range test VMO create failed");
+            ulong baseVirt = 0x0000_0030_0000_0000UL;
+            Assert(VmoStore.Map(task, 0UL, vmoHandle, baseVirt, 0UL, vmoSize, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "Range test VMO map failed");
+
+            Assert(!ContextTagCache.PrepareDispatch(localCpu, task->TaskId, task->ObjectGeneration, task->Pml4Physical, task->Pml4MutationEpoch, out ushort tag), "Initial local dispatch must miss");
+            Assert(!ContextTagCache.PrepareDispatch(remoteCpu, task->TaskId, task->ObjectGeneration, task->Pml4Physical, task->Pml4MutationEpoch, out _), "Initial remote dispatch must miss");
+
+            ulong shootsBefore = KernelPlatform.TlbShootdownCount;
+            ulong flushesBefore = KernelPlatform.TlbFlushCount;
+            ulong invlpgBefore = KernelPlatform.InvlpgCount;
+            ulong epochBefore = task->Pml4MutationEpoch;
+
+            Assert(VmoStore.Map(task, 0UL, vmoHandle, baseVirt, 0UL, 4UL * PageTables.Page4K, MapProt.Read | MapProt.Write | MapProt.Replace, out _) == KernelStatus.Ok, "No-op reprotect failed");
+            Assert(KernelPlatform.TlbShootdownCount == shootsBefore, "No-op reprotect must not trigger TLB shootdown");
+            Assert(task->Pml4MutationEpoch == epochBefore, "No-op reprotect must not bump Pml4MutationEpoch");
+
+            Assert(VmoStore.Map(task, 0UL, vmoHandle, baseVirt, 0UL, 4UL * PageTables.Page4K, MapProt.Read | MapProt.Replace, out _) == KernelStatus.Ok, "4-page RW->RO reprotect failed");
+            Assert(KernelPlatform.TlbShootdownCount == shootsBefore + 1UL, "4-page reprotect must issue 1 shootdown");
+            Assert(KernelPlatform.TlbFlushCount == flushesBefore, "4-page reprotect must use range shootdown rather than full flush");
+            Assert(KernelPlatform.InvlpgCount == invlpgBefore + 4UL, "4-page reprotect must record 4 page invalidations");
+            Assert(ContextTagCache.PrepareDispatch(localCpu, task->TaskId, task->ObjectGeneration, task->Pml4Physical, task->Pml4MutationEpoch, out _), "Local CPU tag must stay hot after range reprotect");
+            Assert(!ContextTagCache.PrepareDispatch(remoteCpu, task->TaskId, task->ObjectGeneration, task->Pml4Physical, task->Pml4MutationEpoch, out _), "Inactive remote CPU tag must be invalidated");
+
+            shootsBefore = KernelPlatform.TlbShootdownCount;
+            flushesBefore = KernelPlatform.TlbFlushCount;
+            invlpgBefore = KernelPlatform.InvlpgCount;
+            Assert(VmoStore.Map(task, 0UL, vmoHandle, baseVirt, 0UL, 4UL * PageTables.Page4K, MapProt.None, out _) == KernelStatus.Ok, "4-page unmap failed");
+            Assert(KernelPlatform.TlbShootdownCount == shootsBefore + 1UL, "4-page unmap must issue 1 shootdown");
+            Assert(KernelPlatform.TlbFlushCount == flushesBefore, "4-page unmap must use range shootdown rather than full flush");
+            Assert(KernelPlatform.InvlpgCount == invlpgBefore + 4UL, "4-page unmap must record 4 page invalidations");
+            Assert(ContextTagCache.PrepareDispatch(localCpu, task->TaskId, task->ObjectGeneration, task->Pml4Physical, task->Pml4MutationEpoch, out _), "Local CPU tag must stay hot after range unmap");
+
+            shootsBefore = KernelPlatform.TlbShootdownCount;
+            flushesBefore = KernelPlatform.TlbFlushCount;
+            Assert(VmoStore.Map(task, 0UL, vmoHandle, baseVirt + (4UL * PageTables.Page4K), 4UL * PageTables.Page4K, 36UL * PageTables.Page4K, MapProt.None, out _) == KernelStatus.Ok, "36-page unmap failed");
+            Assert(KernelPlatform.TlbShootdownCount == shootsBefore + 1UL, "36-page unmap must issue 1 shootdown");
+            Assert(KernelPlatform.TlbFlushCount == flushesBefore + 1UL, "36-page unmap (>32 pages) must escalate to full flush");
+            Assert(ContextTagCache.TryReadSlot(localCpu, tag, out ContextTagSlot afterFull) && afterFull.MutationEpoch == 0UL, "Full flush unmap must invalidate local CPU tag");
+
+            Assert(VmoStore.Create(task, 8UL * PageTables.Page4K, 0UL, out ulong smallVmo) == KernelStatus.Ok, "Small VMO create failed");
+            Assert(VmoStore.Map(task, 0UL, smallVmo, baseVirt, 0UL, 8UL * PageTables.Page4K, MapProt.Read | MapProt.Write, out _) == KernelStatus.Ok, "Small VMO map failed");
+            Assert(!ContextTagCache.PrepareDispatch(localCpu, task->TaskId, task->ObjectGeneration, task->Pml4Physical, task->Pml4MutationEpoch, out _), "Post-map dispatch must prime local tag");
+            flushesBefore = KernelPlatform.TlbFlushCount;
+            invlpgBefore = KernelPlatform.InvlpgCount;
+            Assert(TaskManager.TryResolveHandleLocked(task, smallVmo, ObjectKind.Vmo, out CapabilitySlot* smallSlot), "Small VMO slot lookup failed");
+            Assert(VmoStore.CloseVmoHandleLocked(task, smallSlot, HandleCodec.GetSlotIndex(smallVmo)) == KernelStatus.Ok, "Small VMO close failed");
+            Assert(KernelPlatform.TlbFlushCount == flushesBefore, "Single-mapping 8-page VMO close must use range shootdown rather than full flush");
+            Assert(KernelPlatform.InvlpgCount == invlpgBefore + 8UL, "Single-mapping 8-page VMO close must record 8 page invalidations");
+            Assert(ContextTagCache.PrepareDispatch(localCpu, task->TaskId, task->ObjectGeneration, task->Pml4Physical, task->Pml4MutationEpoch, out _), "Local CPU tag must stay hot after single-mapping 8-page VMO close");
+
+            TaskManager.DestroyHostTask(task);
+            AuditReport audit = KernelAudit.VerifyAll();
+            Assert(audit.Passed && audit.FrameAccountingDelta == 0UL, "Range shootdown test must conserve every frame");
         }
     }
 }
