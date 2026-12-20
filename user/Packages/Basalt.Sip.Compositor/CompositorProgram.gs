@@ -5,13 +5,73 @@ import Basalt.Sdk.Abi
 import Basalt.Sip.Common
 import System.Runtime.InteropServices
 
-/// Request and lifecycle handler dispatching UI.COMP client RPCs over <see cref="BasaltServiceHost"/> and Ring-0 Call 9 Event Ports.
+/// Request and lifecycle handler dispatching UI.COMP client RPCs and interactive HID.IN input over <see cref="BasaltServiceHost"/> and Ring-0 Call 9 Event Ports.
 public class CompositorServiceHandler : IServiceRequestHandler, IServiceLifecycleHandler {
     /// True once <see cref="OnShutdown"/> has torn down the compositor scene and event hub.
     public var SceneShutDown bool = false
 
+    /// True when running in interactive desktop mode with USB HID input routing enabled.
+    private var _interactive bool = false
+
+    /// Active HID.IN service session owned by UI.COMP in interactive mode, or nil when unavailable.
+    private var _hidSession ServiceSession? = nil
+
+    /// True while one non-blocking HidOpAwaitEvents RPC is parked on <see cref="_hidSession"/>.
+    private var _hidAwaitInFlight bool = false
+
+    /// Monotonic correlation counter for asynchronous HID.IN event requests.
+    private var _hidReqId uint64 = 1UL
+
+    /// Last pointer X coordinate observed from HID.IN.
+    private var _hidPrevX uint32 = 0U
+
+    /// Last pointer Y coordinate observed from HID.IN.
+    private var _hidPrevY uint32 = 0U
+
+    /// Last pointer button bitmask observed from HID.IN.
+    private var _hidPrevButtons uint32 = 0U
+
     /// Initializes a new UI.COMP service request handler.
-    public init() { }
+    /// @param interactive True when running in interactive desktop mode with USB HID access.
+    public init(interactive bool) {
+        _interactive = interactive
+    }
+
+    /// Connects UI.COMP directly to HID.IN in interactive mode, synchronizes pointer bounds, and arms asynchronous Event Port delivery.
+    /// @param host Active service host instance.
+    public func AttachHidInput(host BasaltServiceHost) void {
+        if !_interactive || _hidSession != nil {
+            return
+        }
+        let dir ServiceSession? = host.Directory
+        if dir == nil {
+            return
+        }
+        var hid ServiceSession? = nil
+        if ServiceSession.Connect(dir, InputNetworkProtocol.ServiceTagHidIn, out hid) != SipServiceProtocol.RpcOk ||
+            hid == nil {
+            return
+        }
+        let boundsReply = hid.Call(
+            InputNetworkProtocol.HidOpSetBounds,
+            0U,
+            uint64(CompositorScene.ActiveWidth),
+            uint64(CompositorScene.ActiveHeight)
+        )
+        if boundsReply.IsOk {
+            _hidPrevX = uint32(boundsReply.Res0 & 0xFFFFFFFFUL)
+            _hidPrevY = uint32(boundsReply.Res0 >> 32)
+            CompositorScene.CursorX = _hidPrevX
+            CompositorScene.CursorY = _hidPrevY
+        }
+        if !host.AddWaitHandle(hid.Endpoint) {
+            hid.Dispose()
+            return
+        }
+        _hidSession = hid
+        _hidAwaitInFlight = false
+        ArmHidAwait(hid)
+    }
 
     /// Handles one decoded client RPC request with Supervisor-stamped caller capability enforcement.
     /// @param request Decoded UI.COMP client RPC request.
@@ -202,12 +262,79 @@ public class CompositorServiceHandler : IServiceRequestHandler, IServiceLifecycl
         return RpcReply(status, r0, r1, r2, r3)
     }
 
-    /// Idle poll hook returning false so the compositor sleeps ticklessly on its Ring-0 Event Port.
+    /// Drains completed asynchronous HID.IN event responses and composites any resulting pointer or window chrome damage.
     /// @param host Active service host instance.
-    /// @returns Always false.
+    /// @returns True when at least one HID event batch was processed.
     public func OnPoll(host BasaltServiceHost) bool {
         let _ = host
-        return false
+        let hid ServiceSession? = _hidSession
+        if hid == nil || !_hidAwaitInFlight {
+            return false
+        }
+        var didWork = false
+        var needPresent = false
+        var drained int32 = 0
+        while drained < 16 {
+            var st int32 = 0
+            var rId uint64 = 0UL
+            var e0 uint64 = 0UL
+            var e1 uint64 = 0UL
+            var e2 uint64 = 0UL
+            var e3 uint64 = 0UL
+            if !SipServiceProtocol.TryPopResponse(hid.RingAddress, out st, out rId, out e0, out e1, out e2, out e3) {
+                break
+            }
+            drained = drained + 1
+            didWork = true
+            _hidAwaitInFlight = false
+            if st == SipServiceProtocol.RpcOk {
+                let cx = uint32(e1 & 0xFFFFFFFFUL)
+                let cy = uint32(e1 >> 32)
+                let buttons = uint32(e2 & 0xFFFFFFFFUL)
+                if cx != _hidPrevX || cy != _hidPrevY || buttons != _hidPrevButtons {
+                    _hidPrevX = cx
+                    _hidPrevY = cy
+                    _hidPrevButtons = buttons
+                    var focusedId uint32 = 0U
+                    var topZ uint32 = 0U
+                    var hitWinId uint32 = 0U
+                    var closedWinId uint32 = 0U
+                    let _ = CompositorScene.HandlePointerInput(
+                        cx,
+                        cy,
+                        buttons,
+                        out focusedId,
+                        out topZ,
+                        out hitWinId,
+                        out closedWinId
+                    )
+                    needPresent = true
+                }
+                let ev0 = uint32(e0 & 0xFFFFFFFFUL)
+                let ev1 = uint32(e0 >> 32)
+                if ev0 != 0U {
+                    DispatchHidKey(ev0)
+                }
+                if ev1 != 0U {
+                    DispatchHidKey(ev1)
+                }
+            }
+            ArmHidAwait(hid)
+        }
+        if needPresent {
+            var f0 uint64 = 0UL
+            var f1 uint64 = 0UL
+            var f2 uint64 = 0UL
+            var f3 uint64 = 0UL
+            let _ = CompositorScene.PresentCurrentDesktop(
+                VulkanCapsuleProtocol.PresentFlagMirrorGop | VulkanCapsuleProtocol.PresentFlagSkipHash,
+                out f0,
+                out f1,
+                out f2,
+                out f3
+            )
+        }
+        return didWork
     }
 
     /// Reclaims all windows and event rings belonging to disconnected client <paramref name="clientSlot"/>.
@@ -217,11 +344,11 @@ public class CompositorServiceHandler : IServiceRequestHandler, IServiceLifecycl
         CompositorEventHub.ClearClient(clientSlot)
     }
 
-    /// Shuts down the compositor scene and GPU.VK session prior to replying to `CtrlOpShutdown`.
+    /// Shuts down the compositor scene, HID.IN input session, and GPU.VK session prior to replying to `CtrlOpShutdown`.
     /// @param host Active service host instance.
     /// @returns Total composited desktop frame count.
     public func OnShutdown(host BasaltServiceHost) uint64 {
-        let _ = host
+        CloseHidSession(host)
         CompositorEventHub.ClearAll()
         CompositorScene.Shutdown()
         SceneShutDown = true
@@ -232,8 +359,55 @@ public class CompositorServiceHandler : IServiceRequestHandler, IServiceLifecycl
     /// @param host Active service host instance.
     /// @param handle Closed extra handle.
     public func OnExtraHandleClosed(host BasaltServiceHost, handle uint64) void {
-        let _ = host
-        let _ = handle
+        let hid ServiceSession? = _hidSession
+        if hid != nil && hid.Endpoint == handle {
+            CloseHidSession(host)
+        }
+    }
+
+    /// Arms one non-blocking `HidOpAwaitEvents` request on <paramref name="hid"/> so hardware HID interrupts wake UI.COMP's Event Port.
+    /// @param hid Connected HID.IN service session.
+    private func ArmHidAwait(hid ServiceSession) void {
+        _hidReqId = _hidReqId + 1UL
+        if SipServiceProtocol.SendRequestAndSignal(
+            hid.Endpoint,
+            hid.RingAddress,
+            InputNetworkProtocol.HidOpAwaitEvents,
+            0U,
+            _hidReqId,
+            1UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL,
+            0UL
+        ) == SipServiceProtocol.RpcOk {
+            _hidAwaitInFlight = true
+        }
+    }
+
+    /// Decodes a packed HID key event and routes it to the currently focused compositor window.
+    /// @param packedKey Packed key event (low 16 bits key code, high 16 bits modifier bitmask).
+    private func DispatchHidKey(packedKey uint32) void {
+        let code = packedKey & 0xFFFFU
+        let unicodeChar = if code >= 32U && code <= 126U {
+            code
+        } else {
+            0U
+        }
+        let _ = CompositorScene.HandleKeyInput(packedKey, unicodeChar, false)
+    }
+
+    /// Closes the active HID.IN service session and unbinds its endpoint from <paramref name="host"/>.
+    /// @param host Active service host instance.
+    private func CloseHidSession(host BasaltServiceHost) void {
+        let hid ServiceSession? = _hidSession
+        if hid != nil {
+            host.RemoveWaitHandle(hid.Endpoint)
+            hid.Dispose()
+            _hidSession = nil
+        }
+        _hidAwaitInFlight = false
     }
 }
 
@@ -264,12 +438,12 @@ public shared class CompositorProgram {
             return
         }
 
-        let handler = CompositorServiceHandler()
+        let handler = CompositorServiceHandler(interactive)
+        handler.AttachHidInput(host)
         host.SignalReady()
         host.Run(handler)
         if !handler.SceneShutDown {
-            CompositorEventHub.ClearAll()
-            CompositorScene.Shutdown()
+            let _ = handler.OnShutdown(host)
         }
         host.Dispose()
     }

@@ -1076,6 +1076,7 @@ public shared class PackageServiceHost {
         var done = false
         while !done {
             let _ = DrainAppDirectoryEndpoint(pkgSlot, supDirEp, AppDirRingBase, pkgCaps)
+            let _ = DrainDynamicServiceDirectoryEndpoints()
             if ServiceBus.TryConsumeFaultForTag(launchTag, out outFaultKind, out outFaultAddr) {
                 done = true
                 break
@@ -1682,7 +1683,7 @@ public shared class PackageServiceHost {
         if targetTag == InputNetworkProtocol.ServiceTagNetIp {
             return (grantedCaps & BpkgProtocol.CapNetClient) != 0U
         }
-        if targetTag == VulkanCapsuleProtocol.ServiceTagUiComp {
+        if targetTag == VulkanCapsuleProtocol.ServiceTagUiComp || targetTag == VulkanCapsuleProtocol.ServiceTagUiShell {
             return (grantedCaps & BpkgProtocol.CapUiWindow) != 0U
         }
         if targetTag == VulkanCapsuleProtocol.ServiceTagGpuVk {
@@ -2535,7 +2536,7 @@ public shared class PackageServiceHost {
 
         var polls int32 = 0
         while polls < 200 {
-            let _ = DrainFilteredDirectorySlot(slot)
+            let _ = DrainDynamicServiceDirectoryEndpoints()
             SipAbi.MemoryFence()
             if SipAbi.ReadU64(ctrlRingVaddr + 0x00UL) == SipServiceProtocol.SessionRingMagic && SipAbi.ReadU64(
                 ctrlRingVaddr + 0x20UL

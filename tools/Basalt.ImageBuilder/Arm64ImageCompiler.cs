@@ -342,7 +342,6 @@ namespace Basalt.ImageBuilder
             string[] desktopInputs = [basaltSdkAbiDll, basaltSdkDll, desktopSdkDll];
             string[] baseInputs = [basaltSdkAbiDll, basaltSdkDll, baseInternalDll];
             string[] consoleInputs = [basaltSdkAbiDll, basaltSdkDll, baseInternalDll, consoleCoreDll];
-            string[] shellInputs = [basaltSdkAbiDll, basaltSdkDll, baseInternalDll, consoleCoreDll, desktopSdkDll];
 
             string supObj = Path.Combine(arm64ObjDir, "Basalt.Sip.Supervisor.obj");
             CompileAndLinkArm64Sip(
@@ -453,7 +452,7 @@ namespace Basalt.ImageBuilder
             CompileAndLinkArm64Sip(
                 repoRoot, ilcPath,
                 Path.Combine(repoRoot, "user", "Packages", "Basalt.Sip.Shell", "bin", "Release", "net11.0", "Basalt.Sip.Shell.dll"),
-                shellInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                desktopInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
                 shellObj, [shellObj, sipAbiObj], shellExe, runProcess);
         }
 

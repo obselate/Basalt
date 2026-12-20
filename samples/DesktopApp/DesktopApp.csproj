@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Deterministic>true</Deterministic>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AssemblyName>Basalt.Sample.DesktopApp</AssemblyName>
+    <RootNamespace>Basalt.Sample.DesktopApp</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\user\Sdk\Basalt.Sdk.Abi\Basalt.Sdk.Abi.csproj" />
+    <ProjectReference Include="..\..\user\Sdk\Basalt.Sdk\Basalt.Sdk.csproj" />
+    <ProjectReference Include="..\..\user\Packages\Basalt.Desktop.Sdk\Basalt.Desktop.Sdk.csproj" />
+  </ItemGroup>
+</Project>

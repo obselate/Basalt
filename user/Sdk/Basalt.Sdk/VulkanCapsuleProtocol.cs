@@ -15,6 +15,18 @@ namespace Basalt.Sip.Common
         /// <summary>8-byte little-endian ASCII service tag for the Ring-3 desktop compositor (UI.COMP).</summary>
         public const ulong ServiceTagUiComp = 0x00504D4F432E4955UL;
 
+        /// <summary>8-byte little-endian ASCII service tag for the Ring-3 desktop shell (UI.SHELL).</summary>
+        public const ulong ServiceTagUiShell = 0x4C4C4548532E4955UL;
+
+        /// <summary>UI.SHELL RPC opcode querying active desktop dimensions, active shell window mask, theme preset, and focused window identifier.</summary>
+        public const uint ShellOpQueryStatus = 1U;
+
+        /// <summary>UI.SHELL RPC opcode updating and persisting the active desktop chrome theme preset.</summary>
+        public const uint ShellOpSetTheme = 2U;
+
+        /// <summary>UI.SHELL RPC opcode opening or focusing a built-in shell window (1=Session, 2=Windows Inspector).</summary>
+        public const uint ShellOpToggleWindow = 3U;
+
         /// <summary>GPU backend identifier indicating live hardware virtio-gpu-pci under Intel VT-d DMA and MSI-X.</summary>
         public const uint GpuBackendVirtioVtd = 1U;
 

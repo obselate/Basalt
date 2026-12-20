@@ -65,6 +65,9 @@ public shared class UsbInputProgram {
     /// Admin inspection authorization flag per BLK.USB slot.
     private var _blkIsAdmin[]uint8 = [4]uint8{}
 
+    /// Client slot holding exclusive blocking HidOpAwaitEvents ownership (such as UI.COMP), or -1 when shared.
+    private var _exclusiveEventSlot int32 = -1
+
     /// Primary SIP entry point receiving the Supervisor control endpoint in slot 0.
     /// @param ctrlEp Bootstrap control channel endpoint connected to Supervisor IoServiceHost.
     /// @param reserved Unused secondary entry argument.
@@ -160,6 +163,7 @@ public shared class UsbInputProgram {
         }
 
         HidInputState.Reset()
+        _exclusiveEventSlot = -1
         UsbMassStorage.ResetState()
         UsbMassStorage.ReadOnlyLockout = readOnlyCompat
         UsbEthernetAdapter.ResetState()
@@ -693,11 +697,32 @@ public shared class UsbInputProgram {
                     0UL
                 )
             } else if op == InputNetworkProtocol.HidOpAwaitEvents {
-                if a0 == 0UL || HidInputState.PendingKeyEventCount() > 0U || HidInputState.PointerDirty != 0U {
-                    SendEventsResponse(slot, reqId)
+                if a0 != 0UL {
+                    _exclusiveEventSlot = slot
+                    if HidInputState.PendingKeyEventCount() > 0U || HidInputState.PointerDirty != 0U {
+                        SendEventsResponse(slot, reqId)
+                    } else {
+                        _waitPending[slot] = 2U
+                        _waitReqId[slot] = reqId
+                    }
+                } else if _exclusiveEventSlot >= 0 &&
+                    _exclusiveEventSlot != slot &&
+                    _clientActive[_exclusiveEventSlot] != 0U {
+                    let r1 = uint64(HidInputState.CursorX) | (uint64(HidInputState.CursorY) << 32)
+                    let r2 = uint64(HidInputState.CurrentButtons)
+                    let r3 = uint64(HidInputState.EnumeratedMask) | (HidInputState.TotalKeys << 32)
+                    let _ = SipServiceProtocol.PushResponseAndSignal(
+                        ep,
+                        ring,
+                        SipServiceProtocol.RpcOk,
+                        reqId,
+                        0UL,
+                        r1,
+                        r2,
+                        r3
+                    )
                 } else {
-                    _waitPending[slot] = 2U
-                    _waitReqId[slot] = reqId
+                    SendEventsResponse(slot, reqId)
                 }
             } else if op == InputNetworkProtocol.HidOpInjectEvent {
                 if HidInputState.InjectExternalEvent(fl, a0, a1, a2) {
@@ -759,7 +784,8 @@ public shared class UsbInputProgram {
                     SendAwaitResponse(c, _waitReqId[c])
                 }
             } else if _clientActive[c] != 0U && _waitPending[c] == 2U {
-                if HidInputState.PendingKeyEventCount() > 0U || HidInputState.PointerDirty != 0U {
+                if (_exclusiveEventSlot < 0 || _exclusiveEventSlot == c) &&
+                    (HidInputState.PendingKeyEventCount() > 0U || HidInputState.PointerDirty != 0U) {
                     _waitPending[c] = 0U
                     SendEventsResponse(c, _waitReqId[c])
                 }
@@ -936,6 +962,9 @@ public shared class UsbInputProgram {
     /// Closes one client session slot and unmaps its session ring VMO grant.
     /// @param slot Zero-based client session slot index.
     private func CloseClientSlot(slot int32) void {
+        if _exclusiveEventSlot == slot {
+            _exclusiveEventSlot = -1
+        }
         _waitPending[slot] = 0U
         if _clientEp[slot] != 0UL {
             let _ = SipAbi.CapRevoke(_clientEp[slot], 0UL)

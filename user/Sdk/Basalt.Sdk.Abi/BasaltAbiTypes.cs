@@ -344,5 +344,8 @@ namespace Basalt.Sdk.Abi
 
         /// <summary>Optional window compositor service tag ("UI.COMP").</summary>
         public const ulong UiComp = 0x00504D4F432E4955UL;
+
+        /// <summary>Optional desktop shell service tag ("UI.SHELL").</summary>
+        public const ulong UiShell = 0x4C4C4548532E4955UL;
     }
 }

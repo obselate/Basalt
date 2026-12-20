@@ -16,7 +16,7 @@ namespace Basalt.Verify
         internal const ulong DefaultSoakHostOps = 100000UL;
 
         /// <summary>Initializes a new instance of <see cref="VerifyOptions"/>.</summary>
-        /// <param name="mode">Canonical verification mode (early-boot, memory-caps, smp-preempt, ipc-supervisor, pico-isolation, iommu-dma, abi-chaos, quota-fairness, adversarial-r0, full-bcl, boot, arm64-checks, catalog, soak, perf-suite, or all).</param>
+        /// <param name="mode">Canonical verification mode (early-boot, memory-caps, smp-preempt, ipc-supervisor, pico-isolation, iommu-dma, abi-chaos, quota-fairness, adversarial-r0, full-bcl, desktop-bpkg, boot, arm64-checks, catalog, soak, perf-suite, or all).</param>
         /// <param name="seed">Deterministic 64-bit PRNG seed.</param>
         /// <param name="hasExplicitSeed">True when --seed was explicitly passed on the command line.</param>
         /// <param name="soakRounds">Maximum soak rounds to execute, or 0 for unlimited rounds bounded by <paramref name="soakMinutes"/>.</param>
@@ -200,6 +200,7 @@ namespace Basalt.Verify
                 "quota-fairness" => "quota-fairness",
                 "adversarial-r0" => "adversarial-r0",
                 "full-bcl" => "full-bcl",
+                "desktop-bpkg" => "desktop-bpkg",
                 "boot" => "boot",
                 "arm64-checks" => "arm64-checks",
                 "catalog" => "catalog",

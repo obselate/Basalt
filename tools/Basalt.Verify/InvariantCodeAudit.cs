@@ -633,7 +633,7 @@ namespace Basalt.Verify
 
             CheckNoForbiddenProjectRefs(repoRoot, Path.Combine(userDir, "Sdk"), ["Base", "Packages", "Verify"], errors);
             CheckNoForbiddenProjectRefs(repoRoot, Path.Combine(userDir, "Base"), ["Packages", "Verify"], errors);
-            CheckNoForbiddenProjectRefs(repoRoot, Path.Combine(userDir, "Packages"), ["Verify"], errors);
+            CheckNoForbiddenProjectRefs(repoRoot, Path.Combine(userDir, "Packages"), ["Base", "Verify"], errors);
 
             string[] baseStagedDirs =
             [

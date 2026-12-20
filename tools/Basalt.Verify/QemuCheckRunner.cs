@@ -44,6 +44,11 @@ namespace Basalt.Verify
                 RunFullBclAppsCheck(repoRoot);
                 return;
             }
+            if (runMode == "desktop-bpkg")
+            {
+                RunBaseDesktopBpkgCheck(repoRoot);
+                return;
+            }
 
             string bootCfg = runMode switch
             {
@@ -1371,6 +1376,7 @@ namespace Basalt.Verify
                 "https://pkg.basalt.os/v1/index.json",
                 "/users/default/work/usbnet_pkg.json");
             RunBaseBpkgPersistenceCheck(repoRoot);
+            RunBaseDesktopBpkgCheck(repoRoot);
             RunFullBclAppsCheck(repoRoot);
             RunBaseUsbInstallerAndSecureBootCheck(repoRoot);
             RunBaseHwCheckReadOnlyCheck(repoRoot);
@@ -1533,6 +1539,368 @@ namespace Basalt.Verify
                 throw new InvalidOperationException("Full-BCL F# app did not persist expected 'FULLBCL_FS result=42' result to /apps/basalt.sample-bcl-fs/result.txt");
             }
             Console.WriteLine("[VERIFY] QEMU Full-BCL C# (GC+LINQ+Basalt.Sdk) and F# (FSharp.Core+GC+Basalt.Sdk) live Ring-3 execution ok (images_verified=7, exit=33)");
+        }
+
+        /// <summary>Builds dual-arch `basalt.sample-desktop-app-1.0.0.bpkg`, installs `basalt.desktop-1.0.0.bpkg` (`GPU.VK` + `UI.COMP` + `UI.SHELL`) and the sample GUI app over TLS 1.3 HTTPS onto Shippable Base OS, exercises live USB HID routing into `UI.COMP`/`UI.SHELL`, runs the sample GUI app before and after cold reboot, and verifies persisted output and clean teardown.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        private static void RunBaseDesktopBpkgCheck(string repoRoot)
+        {
+            string sdkCliDll = Path.Combine(repoRoot, "tools", "Basalt.Sdk.Cli", "bin", "Release", "net11.0", "Basalt.Sdk.Cli.dll");
+            string bundlesDir = Path.Combine(repoRoot, "artifacts", "pkgs", "bundles");
+            Directory.CreateDirectory(bundlesDir);
+
+            string desktopBpkg = Path.Combine(bundlesDir, "basalt.desktop-1.0.0.bpkg");
+            if (!File.Exists(desktopBpkg))
+            {
+                throw new InvalidOperationException($"Missing desktop bundle: {desktopBpkg}");
+            }
+
+            string guiStage = Path.Combine(repoRoot, "artifacts", "pkgs", "desktop-app-stage");
+            string guiSample = Path.Combine(repoRoot, "samples", "DesktopApp");
+            string guiBpkg = Path.Combine(bundlesDir, "basalt.sample-desktop-app-1.0.0.bpkg");
+
+            ProcessRunner.RunChecked("dotnet", [sdkCliDll, "build", guiSample, "--arch", "both", "--out", guiStage], repoRoot);
+            ProcessRunner.RunChecked("dotnet", [sdkCliDll, "pack", guiSample, "--stage", guiStage, "--out", guiBpkg, "--official-test-key"], repoRoot);
+
+            PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(guiStage, "bin", "x64", "DESKAPP.EXE"), PeImageAudit.MaxSipBytes, expectedMachine: 0x8664);
+            PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(guiStage, "bin", "arm64", "DESKAPP.EXE"), PeImageAudit.MaxSipBytes, expectedMachine: 0xAA64);
+
+            string baseEsp = Path.Combine(repoRoot, "artifacts", "basalt-base-esp.img");
+            string nvmeImg = Path.Combine(repoRoot, "artifacts", "basalt-desktop-bpkg-nvme.img");
+            string ovmfCode = "/usr/share/edk2/x64/OVMF_CODE.4m.fd";
+            string ovmfVarsSrc = "/usr/share/edk2/x64/OVMF_VARS.4m.fd";
+            string ovmfVarsDst = Path.Combine(repoRoot, "artifacts", "OVMF_VARS.desktop-bpkg.fd");
+            string serialLog1 = Path.Combine(repoRoot, "artifacts", "serial-desktop-bpkg-boot1.log");
+            string serialLog2 = Path.Combine(repoRoot, "artifacts", "serial-desktop-bpkg-boot2.log");
+            string serialSock1 = Path.Combine(repoRoot, "artifacts", "ser-desktop-bpkg-boot1.sock");
+            string serialSock2 = Path.Combine(repoRoot, "artifacts", "ser-desktop-bpkg-boot2.sock");
+            string qmpSock1 = Path.Combine(repoRoot, "artifacts", "qmp-desktop-bpkg-boot1.sock");
+
+            File.Copy(ovmfVarsSrc, ovmfVarsDst, overwrite: true);
+            using (FileStream fs = File.Create(nvmeImg))
+            {
+                fs.SetLength(64L * 1024L * 1024L);
+            }
+            foreach (string p in new[] { serialLog1, serialLog2, serialSock1, serialSock2, qmpSock1 })
+            {
+                if (File.Exists(p))
+                {
+                    File.Delete(p);
+                }
+            }
+
+            bool useKvm = File.Exists("/dev/kvm");
+            using (var ioHarness = new QemuIoPeerHarness(repoRoot, enableHidQmp: false))
+            {
+                var psi1 = new ProcessStartInfo("qemu-system-x86_64")
+                {
+                    WorkingDirectory = repoRoot,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false
+                };
+                string[] args1 =
+                [
+                    "-nodefaults", "-display", "none", "-vga", "std", "-monitor", "none", "-no-reboot",
+                    "-machine", "q35,kernel-irqchip=split,i8042=off", "-smp", "4", "-m", "512M",
+                    "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
+                    "-drive", $"if=pflash,format=raw,file={ovmfVarsDst}",
+                    "-drive", $"if=none,id=esp,format=raw,readonly=on,file={baseEsp}",
+                    "-device", "virtio-blk-pci,drive=esp,bootindex=1",
+                    "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
+                    "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
+                    "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                    "-device", "virtio-gpu-pci,iommu_platform=on,disable-legacy=on,rombar=0",
+                    "-device", "qemu-xhci,id=xhci,msix=on",
+                    "-device", "usb-kbd,bus=xhci.0",
+                    "-device", "usb-mouse,bus=xhci.0",
+                    "-netdev", $"socket,id=net0,udp=127.0.0.1:{ioHarness.HostPort},localaddr=127.0.0.1:{ioHarness.QemuPort}",
+                    "-device", "e1000e,netdev=net0,rombar=0",
+                    "-qmp", $"unix:{qmpSock1},server=on,wait=off",
+                    "-chardev", $"socket,id=ser0,path={serialSock1},server=on,wait=off,logfile={serialLog1}",
+                    "-serial", "chardev:ser0", "-boot", "strict=on",
+                    "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                    "-accel", useKvm ? "kvm" : "tcg",
+                    "-cpu", useKvm ? "host,+x2apic,+tsc-deadline" : "max"
+                ];
+                foreach (string a in args1)
+                {
+                    psi1.ArgumentList.Add(a);
+                }
+
+                Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) for basalt.desktop .bpkg + GUI sample (Boot 1)...");
+                using Process proc1 = Process.Start(psi1) ?? throw new InvalidOperationException("Failed to start QEMU for desktop-bpkg Boot 1");
+                proc1.StandardInput.Close();
+                proc1.BeginOutputReadLine();
+                proc1.BeginErrorReadLine();
+                try
+                {
+                    WaitForSerialMarker(proc1, serialLog1, "[PASS] BOOT_READY", 20000);
+                    SendSerialCommandLines(serialSock1, [
+                        "net dhcp",
+                        "pkg install https://pkg.basalt.os/pkgs/basalt.desktop-1.0.0.bpkg"
+                    ]);
+                    ioHarness.WaitForHttpsResponses(1, 30000);
+                    Thread.Sleep(2500);
+
+                    SendQmpCommandLines(qmpSock1, ["hi"], interCommandDelayMs: 300);
+
+                    SendSerialCommandLines(serialSock1, [
+                        "pkg install https://pkg.basalt.os/pkgs/basalt.sample-desktop-app-1.0.0.bpkg"
+                    ]);
+                    ioHarness.WaitForHttpsResponses(2, 30000);
+                    Thread.Sleep(1500);
+
+                    SendSerialCommandLines(serialSock1, [
+                        "pkg run basalt.sample-desktop-app",
+                        "service list",
+                        "volume sync",
+                        "system halt"
+                    ], interCommandDelayMs: 1200);
+                    if (!proc1.WaitForExit(20000))
+                    {
+                        proc1.Kill(entireProcessTree: true);
+                        throw new InvalidOperationException("desktop-bpkg Boot 1 did not halt cleanly");
+                    }
+                    proc1.WaitForExit();
+                    if (proc1.ExitCode != 33)
+                    {
+                        Console.Error.WriteLine(File.ReadAllText(serialLog1));
+                        throw new InvalidOperationException($"desktop-bpkg Boot 1 expected exit 33, got {proc1.ExitCode}");
+                    }
+                }
+                finally
+                {
+                    if (!proc1.HasExited)
+                    {
+                        proc1.Kill(entireProcessTree: true);
+                    }
+                    if (File.Exists(qmpSock1))
+                    {
+                        File.Delete(qmpSock1);
+                    }
+                    if (File.Exists(serialSock1))
+                    {
+                        File.Delete(serialSock1);
+                    }
+                }
+            }
+
+            List<TelemetryEvent> ev1 = TelemetryParser.Parse(File.ReadAllText(serialLog1));
+            AssertCommonEarlyBootEvents(ev1, "desktop-bpkg-boot1");
+            if (TelemetryParser.RequirePass(ev1, "boot", "root_handoff").GetUInt64("images_verified") != 7)
+            {
+                throw new InvalidOperationException("desktop-bpkg Boot 1 expected images_verified=7");
+            }
+            AssertAuditEvent(TelemetryParser.RequirePass(ev1, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+
+            byte[] disk1 = ReadDiskPrefixBytes(nvmeImg, 32 * 1024 * 1024);
+            ReadOnlySpan<byte> d1Span = disk1.AsSpan();
+            if (d1Span.IndexOf("basalt.desktop"u8) < 0 || d1Span.IndexOf("DESKTOP_GUI_OK"u8) < 0)
+            {
+                Console.Error.WriteLine(File.ReadAllText(serialLog1));
+                throw new InvalidOperationException("desktop-bpkg Boot 1 NVMe disk missing installed basalt.desktop or DESKTOP_GUI_OK marker from sample GUI app");
+            }
+
+            var psi2 = new ProcessStartInfo("qemu-system-x86_64")
+            {
+                WorkingDirectory = repoRoot,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            string[] args2 =
+            [
+                "-nodefaults", "-display", "none", "-vga", "std", "-monitor", "none", "-no-reboot",
+                "-machine", "q35,kernel-irqchip=split,i8042=off", "-smp", "4", "-m", "512M",
+                "-drive", $"if=pflash,format=raw,readonly=on,file={ovmfCode}",
+                "-drive", $"if=pflash,format=raw,file={ovmfVarsDst}",
+                "-drive", $"if=none,id=esp,format=raw,readonly=on,file={baseEsp}",
+                "-device", "virtio-blk-pci,drive=esp,bootindex=1",
+                "-device", "intel-iommu,intremap=on,caching-mode=on,eim=on",
+                "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
+                "-device", "nvme,drive=nvmedisk,serial=deadbeef",
+                "-device", "virtio-gpu-pci,iommu_platform=on,disable-legacy=on,rombar=0",
+                "-device", "qemu-xhci,id=xhci,msix=on",
+                "-device", "usb-kbd,bus=xhci.0",
+                "-device", "usb-mouse,bus=xhci.0",
+                "-chardev", $"socket,id=ser0,path={serialSock2},server=on,wait=off,logfile={serialLog2}",
+                "-serial", "chardev:ser0", "-boot", "strict=on",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                "-accel", useKvm ? "kvm" : "tcg",
+                "-cpu", useKvm ? "host,+x2apic,+tsc-deadline" : "max"
+            ];
+            foreach (string a in args2)
+            {
+                psi2.ArgumentList.Add(a);
+            }
+
+            Console.WriteLine($"[VERIFY] Launching QEMU ({(useKvm ? "KVM" : "TCG")}) for basalt.desktop .bpkg cold-reboot autostart (Boot 2)...");
+            using Process proc2 = Process.Start(psi2) ?? throw new InvalidOperationException("Failed to start QEMU for desktop-bpkg Boot 2");
+            proc2.StandardInput.Close();
+            proc2.BeginOutputReadLine();
+            proc2.BeginErrorReadLine();
+            try
+            {
+                WaitForSerialMarker(proc2, serialLog2, "[PASS] BOOT_READY", 20000);
+                SendSerialCommandLines(serialSock2, [
+                    "pkg run basalt.sample-desktop-app reboot",
+                    "volume sync",
+                    "system halt"
+                ], interCommandDelayMs: 1200);
+                if (!proc2.WaitForExit(20000))
+                {
+                    proc2.Kill(entireProcessTree: true);
+                    throw new InvalidOperationException("desktop-bpkg Boot 2 did not halt cleanly");
+                }
+                proc2.WaitForExit();
+                if (proc2.ExitCode != 33)
+                {
+                    Console.Error.WriteLine(File.ReadAllText(serialLog2));
+                    throw new InvalidOperationException($"desktop-bpkg Boot 2 expected exit 33, got {proc2.ExitCode}");
+                }
+            }
+            finally
+            {
+                if (!proc2.HasExited)
+                {
+                    proc2.Kill(entireProcessTree: true);
+                }
+                if (File.Exists(serialSock2))
+                {
+                    File.Delete(serialSock2);
+                }
+            }
+
+            List<TelemetryEvent> ev2 = TelemetryParser.Parse(File.ReadAllText(serialLog2));
+            AssertCommonEarlyBootEvents(ev2, "desktop-bpkg-boot2");
+            if (TelemetryParser.RequirePass(ev2, "boot", "root_handoff").GetUInt64("images_verified") != 7)
+            {
+                throw new InvalidOperationException("desktop-bpkg Boot 2 expected images_verified=7");
+            }
+            AssertAuditEvent(TelemetryParser.RequirePass(ev2, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
+
+            byte[] disk2 = ReadDiskPrefixBytes(nvmeImg, 32 * 1024 * 1024);
+            if (disk2.AsSpan().IndexOf("DESKTOP_GUI_REBOOT_OK"u8) < 0)
+            {
+                Console.Error.WriteLine(File.ReadAllText(serialLog2));
+                throw new InvalidOperationException("desktop-bpkg Boot 2 missing DESKTOP_GUI_REBOOT_OK marker after cold-reboot basalt.desktop autostart");
+            }
+            Console.WriteLine("[VERIFY] QEMU Shippable Base OS basalt.desktop-1.0.0.bpkg (GPU.VK+UI.COMP+UI.SHELL) + sample GUI app + cold-reboot autostart ok (images_verified=7, exit=33)");
+        }
+
+        /// <summary>Sends echo-synchronized ASCII command lines to CONSOLE.EXE over a QEMU Unix-domain COM1 serial chardev socket.</summary>
+        /// <param name="serialSockPath">Unix-domain socket path exposed by QEMU `-chardev socket,id=ser0,...`.</param>
+        /// <param name="lines">Console command lines to transmit.</param>
+        /// <param name="interCommandDelayMs">Delay in milliseconds after each newline before transmitting the next command.</param>
+        private static void SendSerialCommandLines(string serialSockPath, string[] lines, int interCommandDelayMs = 900)
+        {
+            using var sock = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            var sw = Stopwatch.StartNew();
+            while (true)
+            {
+                try
+                {
+                    sock.Connect(new UnixDomainSocketEndPoint(serialSockPath));
+                    break;
+                }
+                catch (SocketException)
+                {
+                    if (sw.ElapsedMilliseconds > 10000)
+                    {
+                        throw;
+                    }
+                    Thread.Sleep(50);
+                }
+            }
+
+            sock.ReceiveTimeout = 50;
+            byte[] rxBuf = new byte[1024];
+            DrainSocket(sock, rxBuf);
+
+            foreach (string line in lines)
+            {
+                byte[] payload = Encoding.ASCII.GetBytes(line);
+                int off = 0;
+                while (off < payload.Length)
+                {
+                    DrainSocket(sock, rxBuf);
+                    int chunk = Math.Min(8, payload.Length - off);
+                    sock.Send(payload, off, chunk, SocketFlags.None);
+                    off += chunk;
+                    string expectedEcho = line.Substring(0, off) + "\x1B[K";
+                    WaitForSerialAck(sock, rxBuf, expectedEcho, 3000);
+                }
+
+                DrainSocket(sock, rxBuf);
+                byte[] nl = [(byte)'\n'];
+                sock.Send(nl, 0, 1, SocketFlags.None);
+                if (!string.Equals(line, "system halt", StringComparison.Ordinal))
+                {
+                    WaitForSerialAck(sock, rxBuf, " > \x1B[K", 30000);
+                }
+                Thread.Sleep(interCommandDelayMs);
+                DrainSocket(sock, rxBuf);
+            }
+        }
+
+        /// <summary>Reads any currently buffered bytes from <paramref name="sock"/> without blocking.</summary>
+        /// <param name="sock">Connected serial socket.</param>
+        /// <param name="rxBuf">Scratch receive buffer.</param>
+        private static void DrainSocket(Socket sock, byte[] rxBuf)
+        {
+            while (sock.Poll(1000, SelectMode.SelectRead))
+            {
+                try
+                {
+                    int n = sock.Receive(rxBuf, 0, rxBuf.Length, SocketFlags.None);
+                    if (n <= 0)
+                    {
+                        break;
+                    }
+                }
+                catch (SocketException)
+                {
+                    break;
+                }
+            }
+        }
+
+        /// <summary>Waits until <paramref name="marker"/> is echoed by CONSOLE.EXE on <paramref name="sock"/> or <paramref name="timeoutMs"/> elapses.</summary>
+        /// <param name="sock">Connected serial socket.</param>
+        /// <param name="rxBuf">Scratch receive buffer.</param>
+        /// <param name="marker">Expected ASCII echo sequence.</param>
+        /// <param name="timeoutMs">Maximum wait duration in milliseconds.</param>
+        private static void WaitForSerialAck(Socket sock, byte[] rxBuf, string marker, int timeoutMs)
+        {
+            var sb = new StringBuilder(256);
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < timeoutMs)
+            {
+                if (!sock.Poll(25000, SelectMode.SelectRead))
+                {
+                    continue;
+                }
+                try
+                {
+                    int n = sock.Receive(rxBuf, 0, rxBuf.Length, SocketFlags.None);
+                    if (n <= 0)
+                    {
+                        break;
+                    }
+                    sb.Append(Encoding.ASCII.GetString(rxBuf, 0, n));
+                    if (sb.ToString().Contains(marker, StringComparison.Ordinal))
+                    {
+                        return;
+                    }
+                }
+                catch (SocketException)
+                {
+                    break;
+                }
+            }
         }
 
         /// <summary>Verifies real OVMF SMM UEFI Secure Boot enrollment, 1-byte tamper blocking, non-destructive USB-to-NVMe dual-boot install preserving Windows partitions and bootmgfw.efi, signed cold NVMe boot with Boot005A NVRAM registration, and automatic A/B Slot B fallback.</summary>
