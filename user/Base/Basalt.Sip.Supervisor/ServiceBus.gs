@@ -213,6 +213,7 @@ public shared class ServiceBus {
 
     /// Boots NVME.EXE, FS.EXE, GPUDRV.EXE, COMP.EXE, and SHELL.EXE via the production service bus, verifies all storage and graphics pipelines, and leaves core services resident.
     /// @param bootInfoVaddr Mapped virtual base address of BasaltBootInfo v1.
+    /// @param serviceEp Supervisor root kernel service channel endpoint handle.
     /// @param seed Deterministic 64-bit boot seed.
     /// @param resultVaddr Root supervisor result telemetry VMO virtual base address for live progress breadcrumbs.
     /// @param outSvcBusOk Receives 1 when service bus brokering and driver respawns succeeded, or an error diagnostic.
@@ -245,6 +246,7 @@ public shared class ServiceBus {
     /// @returns True when all core services, graphics, guest apps, console tools, interactive I/O, dynamic linking, DirectX 12, vendor GPU, and scaling checks succeeded.
     public func BootAndVerifyServices(
         bootInfoVaddr uint64,
+        serviceEp uint64,
         seed uint64,
         resultVaddr uint64,
         out outSvcBusOk uint64,
@@ -317,7 +319,7 @@ public shared class ServiceBus {
         _fsPreferredBackend = 0UL
         _fsSessions = 0U
         _fsHealthy = 0U
-        _sysServiceEp = 0UL
+        _sysServiceEp = serviceEp
         _sysResultVaddr = resultVaddr
         InitializePlatformEntropyAndClock(bootInfoVaddr)
 

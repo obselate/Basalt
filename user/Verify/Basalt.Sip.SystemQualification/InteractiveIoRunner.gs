@@ -1,6 +1,7 @@
-package Basalt.Sip.Shell
+package Basalt.Sip.SystemQualification
 
 import Basalt.Sip.Common
+import Basalt.Sip.Shell
 
 /// Exercises live Ring-3 USB 3.0 xHCI HID input (HID.IN), VirtIO-Net IPv4/ARP/ICMP/UDP/TCP networking (NET.IP), and compositor click-to-focus Z-order raising (UI.COMP).
 public shared class InteractiveIoRunner {

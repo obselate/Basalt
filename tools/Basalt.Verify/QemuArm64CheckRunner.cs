@@ -108,6 +108,55 @@ namespace Basalt.Verify
             }
         }
 
+        /// <summary>Executes the ARM64 Ring-0 load-tier performance benchmark (profile=12) against immutable BOOTAA64.EFI and returns the captured serial output.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="imageBuilderDll">Compiled Basalt.ImageBuilder.dll path.</param>
+        /// <param name="bootArm64Efi">Immutable BOOTAA64.EFI path.</param>
+        /// <param name="seedHex">Hexadecimal 64-bit seed string.</param>
+        /// <returns>Complete captured PL011 serial output containing perf_r0 telemetry events.</returns>
+        internal static string RunPerfR0(
+            string repoRoot,
+            string imageBuilderDll,
+            string bootArm64Efi,
+            string seedHex)
+        {
+            if (!TryLocateArm64QemuAndFirmware(out string qemuPath, out string firmwarePath, out bool isPflashRaw))
+            {
+                throw new InvalidOperationException("ARM64 perf-suite requested, but qemu-system-aarch64 or edk2-aarch64 firmware was not found on host");
+            }
+
+            string expectedSha256 = ProcessRunner.ComputeSha256(bootArm64Efi);
+            string bootCfg = $"root=KERNCHK profile=12 seed={seedHex}";
+            ProcessRunner.RunChecked("dotnet", [
+                imageBuilderDll,
+                "--arch", "arm64",
+                "--repack-cfg-only",
+                "--boot-cfg", bootCfg
+            ], repoRoot);
+
+            if (!string.Equals(ProcessRunner.ComputeSha256(bootArm64Efi), expectedSha256, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("ARM64 repack modified BOOTAA64.EFI unexpectedly during perf-suite");
+            }
+
+            string espImg = Path.Combine(repoRoot, "artifacts", "basalt-arm64-esp.img");
+            string serialOut = LaunchArm64QemuAndReadSerial(
+                repoRoot,
+                qemuPath,
+                firmwarePath,
+                isPflashRaw,
+                espImg,
+                "arm64-perf-r0",
+                attachNvme: false,
+                enableSmmuV3: false,
+                timeoutMs: 120000);
+            if (!string.Equals(ProcessRunner.ComputeSha256(bootArm64Efi), expectedSha256, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("BOOTAA64.EFI digest changed during ARM64 perf-r0 run");
+            }
+            return serialOut;
+        }
+
         /// <summary>Locates qemu-system-aarch64 on PATH and an edk2-aarch64 UEFI firmware image on the host.</summary>
         /// <param name="qemuPath">Resolved path to qemu-system-aarch64.</param>
         /// <param name="firmwarePath">Resolved path to QEMU_EFI.fd or QEMU_EFI-pflash.raw.</param>

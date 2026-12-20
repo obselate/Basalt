@@ -178,6 +178,19 @@ namespace Basalt.Verify
                     return 0;
                 }
 
+                if (options.Mode == "perf-suite")
+                {
+                    PerfSuiteRunner.RunAll(
+                        repoRoot,
+                        imageBuilderDll,
+                        bootEfi,
+                        arm64BootEfi,
+                        expectedSha256,
+                        options);
+                    Console.WriteLine("[VERIFY] perf-suite passed all gates");
+                    return 0;
+                }
+
                 if (options.Mode == "arm64-checks")
                 {
                     QemuArm64CheckRunner.RunAll(repoRoot, imageBuilderDll, arm64BootEfi, options.Seed, options.SeedHex, explicitArm64Mode: true);

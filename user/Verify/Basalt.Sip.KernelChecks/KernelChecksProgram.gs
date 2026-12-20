@@ -32,6 +32,9 @@ public shared class KernelChecksProgram {
     /// Profile identifier running Phase A live Ring-0 adversarial trap, exception, SMP race, and direct-handoff isolation checks.
     public const ProfileAdversarialR0 uint32 = 9U
 
+    /// Profile identifier running the unified Ring-0 and Pico load-tier performance benchmark suite (idle, light, heavy).
+    public const ProfilePerfSuite uint32 = 12U
+
     /// Profile identifier running all verification suites sequentially in one boot.
     public const ProfileAllChecks uint32 = 99U
 
@@ -86,6 +89,8 @@ public shared class KernelChecksProgram {
             passed = QuotaAndFairnessCheck.Run(bootInfoVaddr)
         } else if profile == ProfileAdversarialR0 {
             passed = Ring0AdversarialCheck.Run(bootInfoVaddr, seed)
+        } else if profile == ProfilePerfSuite {
+            passed = LoadTierPerfBenchmark.Run(bootInfoVaddr)
         } else if profile == ProfileAllChecks {
             passed = VirtualMemoryCapabilityCheck.Run(seed) && MulticorePreemptionTlbCheck.Run(bootInfoVaddr) &&
                 IpcWaitSetSupervisorCheck.Run(bootInfoVaddr) &&
@@ -156,6 +161,9 @@ public shared class KernelChecksProgram {
         }
         if profile == ProfileAdversarialR0 {
             return "adversarial_r0"
+        }
+        if profile == ProfilePerfSuite {
+            return "perf_r0"
         }
         return "all_checks"
     }

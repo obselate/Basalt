@@ -1,7 +1,8 @@
-package Basalt.Sip.Shell
+package Basalt.Sip.SystemQualification
 
 import Basalt.Sip.Common
 import Basalt.Sip.Heap
+import Basalt.Sip.Shell
 import System.Runtime.InteropServices
 
 /// Ring-3 G# system qualification driver verifying service discovery, BasaltFS v2 VMO pipelines, RO attenuation, live NVMe respawn, Vulkan compositing, foreign Pico-processes, USB/Net I/O, C++/DX12, and 240-frame pacing.
@@ -225,6 +226,66 @@ public shared class QualificationProgram {
 
         let ctx = ShellContext(dirEp, DirRingBase, fsEp, FsRingBase, ScratchBase)
         ctx.NextReqId = 2UL
+
+        if seed == SystemPerfBenchRunner.PerfBenchSeed {
+            let perfStatus = SystemPerfBenchRunner.ExecuteAndEmit(ctx, tscHz, picoHostRoVmo, picoHostImgBytes)
+            RevokeReceivedImages(
+                gopRoVmo,
+                picoHostRoVmo,
+                appElfRoVmo,
+                appPeRoVmo,
+                appRustRoVmo,
+                appCElfRoVmo,
+                appCWinRoVmo,
+                sceneDllRoVmo,
+                qoiconvRoVmo,
+                brotliRoVmo,
+                ldBasaltRoVmo,
+                libCppRoVmo,
+                appCppRoVmo,
+                mathCpRoVmo,
+                engineCpRoVmo,
+                addonCpRoVmo,
+                appDx12RoVmo
+            )
+            SipHeap.Release(ctx)
+            WriteResultAndCleanup(
+                perfStatus,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                dirEp,
+                dirRingVmo,
+                resVmo,
+                fsEp,
+                fsRingVmo
+            )
+            return
+        }
 
         if !CommandCompleter.VerifyGrammarAndPipes() {
             RevokeReceivedImages(

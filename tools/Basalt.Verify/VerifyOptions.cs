@@ -16,14 +16,16 @@ namespace Basalt.Verify
         internal const ulong DefaultSoakHostOps = 100000UL;
 
         /// <summary>Initializes a new instance of <see cref="VerifyOptions"/>.</summary>
-        /// <param name="mode">Canonical verification mode (early-boot, memory-caps, smp-preempt, ipc-supervisor, pico-isolation, iommu-dma, abi-chaos, quota-fairness, adversarial-r0, full-bcl, boot, arm64-checks, catalog, soak, or all).</param>
+        /// <param name="mode">Canonical verification mode (early-boot, memory-caps, smp-preempt, ipc-supervisor, pico-isolation, iommu-dma, abi-chaos, quota-fairness, adversarial-r0, full-bcl, boot, arm64-checks, catalog, soak, perf-suite, or all).</param>
         /// <param name="seed">Deterministic 64-bit PRNG seed.</param>
         /// <param name="hasExplicitSeed">True when --seed was explicitly passed on the command line.</param>
         /// <param name="soakRounds">Maximum soak rounds to execute, or 0 for unlimited rounds bounded by <paramref name="soakMinutes"/>.</param>
         /// <param name="soakMinutes">Maximum soak duration in minutes, or 0 for round-bounded execution.</param>
         /// <param name="soakHostOps">Host fuzz operation count per soak round.</param>
         /// <param name="soakHostOnly">True to run only host fuzzers in soak mode without QEMU.</param>
-        /// <param name="soakIncludeArm64">True to include live ARM64 QEMU checks in each soak round.</param>
+        /// <param name="soakIncludeArm64">True to include live ARM64 QEMU checks in soak or perf-suite mode.</param>
+        /// <param name="perfSaveBaseline">True to write the captured performance report to docs/perf-baseline.json.</param>
+        /// <param name="perfComparePath">Optional path to a prior performance JSON report for delta comparison.</param>
         internal VerifyOptions(
             string mode,
             ulong seed,
@@ -32,7 +34,9 @@ namespace Basalt.Verify
             int soakMinutes = 0,
             ulong soakHostOps = DefaultSoakHostOps,
             bool soakHostOnly = false,
-            bool soakIncludeArm64 = false)
+            bool soakIncludeArm64 = false,
+            bool perfSaveBaseline = false,
+            string? perfComparePath = null)
         {
             Mode = mode;
             Seed = seed;
@@ -42,6 +46,8 @@ namespace Basalt.Verify
             SoakHostOps = soakHostOps;
             SoakHostOnly = soakHostOnly;
             SoakIncludeArm64 = soakIncludeArm64;
+            PerfSaveBaseline = perfSaveBaseline;
+            PerfComparePath = perfComparePath;
         }
 
         /// <summary>Gets the requested canonical verification mode.</summary>
@@ -65,8 +71,14 @@ namespace Basalt.Verify
         /// <summary>Gets a value indicating whether soak mode skips QEMU and executes only host suites.</summary>
         internal bool SoakHostOnly { get; }
 
-        /// <summary>Gets a value indicating whether soak mode also runs ARM64 adversarial QEMU checks.</summary>
+        /// <summary>Gets a value indicating whether soak or perf-suite mode also runs ARM64 QEMU benchmarks.</summary>
         internal bool SoakIncludeArm64 { get; }
+
+        /// <summary>Gets a value indicating whether perf-suite writes its JSON report to docs/perf-baseline.json.</summary>
+        internal bool PerfSaveBaseline { get; }
+
+        /// <summary>Gets an optional baseline JSON path compared against the current perf-suite run.</summary>
+        internal string? PerfComparePath { get; }
 
         /// <summary>Gets the seed formatted as a 16-digit 0x-prefixed uppercase hexadecimal string.</summary>
         internal string SeedHex => $"0x{Seed:X16}";
@@ -87,6 +99,8 @@ namespace Basalt.Verify
             ulong soakHostOps = DefaultSoakHostOps;
             bool soakHostOnly = false;
             bool soakIncludeArm64 = false;
+            bool perfSaveBaseline = false;
+            string? perfComparePath = null;
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -149,6 +163,14 @@ namespace Basalt.Verify
                 {
                     soakIncludeArm64 = true;
                 }
+                else if (args[i] == "--save-baseline")
+                {
+                    perfSaveBaseline = true;
+                }
+                else if (args[i] == "--compare" && i + 1 < args.Length)
+                {
+                    perfComparePath = args[++i];
+                }
                 else if (!args[i].StartsWith("--", StringComparison.Ordinal))
                 {
                     mode = args[i].ToLowerInvariant();
@@ -182,6 +204,7 @@ namespace Basalt.Verify
                 "arm64-checks" => "arm64-checks",
                 "catalog" => "catalog",
                 "soak" => "soak",
+                "perf-suite" => "perf-suite",
                 "all" => "all",
                 _ => string.Empty
             };
@@ -201,7 +224,9 @@ namespace Basalt.Verify
                 soakMinutes,
                 soakHostOps,
                 soakHostOnly,
-                soakIncludeArm64);
+                soakIncludeArm64,
+                perfSaveBaseline,
+                perfComparePath);
             error = null;
             return true;
         }

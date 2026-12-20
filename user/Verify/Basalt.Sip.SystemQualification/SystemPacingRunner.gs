@@ -1,7 +1,8 @@
-package Basalt.Sip.Shell
+package Basalt.Sip.SystemQualification
 
 import Basalt.Sip.Common
 import Basalt.Sip.Heap
+import Basalt.Sip.Shell
 
 /// Exercises scaled BasaltFS (>64 inodes, 256 KB multi-page NVMe PRP-list DMA cold remount), 16 concurrent compositor windows, and 240 consecutive damage-tracked frames with p50, p99, and p100 microsecond pacing telemetry.
 public shared class SystemPacingRunner {

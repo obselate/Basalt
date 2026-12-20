@@ -1,4 +1,4 @@
-package Basalt.Pkg.KeyValueService
+package Basalt.Verify.PkgFixture
 
 import Basalt.Sip.Common
 import System.Runtime.InteropServices

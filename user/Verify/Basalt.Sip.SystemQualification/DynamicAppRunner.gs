@@ -1,6 +1,7 @@
-package Basalt.Sip.Shell
+package Basalt.Sip.SystemQualification
 
 import Basalt.Sip.Common
+import Basalt.Sip.Shell
 
 /// Runs concurrent dynamically linked C++20 ELF64 and Win64 DirectX 12 apps across shared PICOHOST.EXE sandboxes, checks bare-metal vendor GPU VRAM scanout parity, and verifies cold NVMe persistence.
 public shared class DynamicAppRunner {

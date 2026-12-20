@@ -1,6 +1,7 @@
-package Basalt.Sip.Shell
+package Basalt.Sip.SystemQualification
 
 import Basalt.Sip.Common
+import Basalt.Sip.Shell
 
 /// Runs unmodified C (qoiconv) and multi-threaded Rust (Dropbox brotli 9.1.1) console tools over BasaltFS v2 and verifies outputs across cold NVMe remount.
 public shared class ConsoleAppRunner {

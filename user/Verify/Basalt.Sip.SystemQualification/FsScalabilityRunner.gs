@@ -1,7 +1,8 @@
-package Basalt.Sip.Shell
+package Basalt.Sip.SystemQualification
 
 import Basalt.Sip.Common
 import Basalt.Sip.Heap
+import Basalt.Sip.Shell
 
 /// Live qualification runner exercising BasaltFS v2 protected root directories, 255-byte UTF-8 names, 10,240+ dynamic inodes, fragmented >4-extent files, >64 MB chunked streaming I/O, scoped directory capability sessions, mid-commit power-loss tear recovery, and FileFormatInspector self-tests.
 public shared class FsScalabilityRunner {
