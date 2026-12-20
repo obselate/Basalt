@@ -53,6 +53,10 @@ namespace Basalt.Kernel.Arch
         [FieldOffset(0x48)]
         internal byte HeldLockRankMask;
 
+        /// <summary>Non-zero when a timer or reschedule interrupt arrived while this processor was in Ring 0 and must preempt before returning to Ring 3.</summary>
+        [FieldOffset(0x49)]
+        internal byte ReschedPending;
+
         /// <summary>Cumulative count of Local APIC timer interrupts handled on this core.</summary>
         [FieldOffset(0x50)]
         internal ulong TimerIrqCount;

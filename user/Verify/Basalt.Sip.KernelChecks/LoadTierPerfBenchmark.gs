@@ -192,13 +192,22 @@ public shared class LoadTierPerfBenchmark {
         if workerKind == WorkerRingProducer {
             let ep = SipAbi.ReadU64(SharedBase + 0x20UL)
             let count = SipAbi.ReadU64(SharedBase + 0x28UL)
+            var pIdx uint64 = 0UL
             var seq uint64 = 0UL
             while seq < count {
                 var tail = SipAbi.ReadU64(RingDataBase + 0x08UL)
                 while (seq - tail) >= 1024UL {
-                    let _ = SipAbi.RingSignal(ep)
-                    let _ = SipAbi.ThreadYield()
-                    tail = SipAbi.ReadU64(RingDataBase + 0x08UL)
+                    var sp uint64 = 0UL
+                    while sp < 64UL && (seq - tail) >= 1024UL {
+                        SipAbi.SpinPause()
+                        tail = SipAbi.ReadU64(RingDataBase + 0x08UL)
+                        sp = sp + 1UL
+                    }
+                    if (seq - tail) >= 1024UL {
+                        let _ = SipAbi.RingSignal(ep)
+                        let _ = SipAbi.WaitSetWait(0UL, ep, 1UL, SipAbi.WaitAny, 100000UL, out pIdx)
+                        tail = SipAbi.ReadU64(RingDataBase + 0x08UL)
+                    }
                 }
                 SipAbi.WriteU64(RingDataBase + 0x40UL + ((seq & 1023UL) * 8UL), seq ^ 0xA5A5A5A5A5A5A5A5UL)
                 seq = seq + 1UL
@@ -824,8 +833,14 @@ public shared class LoadTierPerfBenchmark {
             let _ = SipAbi.CapRevoke(ringVmo, 1UL)
             return false
         }
+        var readySpin uint64 = 0UL
         while SipAbi.ReadU64(SharedBase + 0x08UL) == beforeReady {
-            let _ = SipAbi.ThreadYield()
+            if readySpin < 2048UL {
+                SipAbi.SpinPause()
+                readySpin = readySpin + 1UL
+            } else {
+                let _ = SipAbi.ThreadYield()
+            }
         }
 
         let t0 = SipAbi.ReadTsc()
@@ -835,18 +850,27 @@ public shared class LoadTierPerfBenchmark {
         while consumed < RingBurstMsgs {
             var head = SipAbi.ReadU64(RingDataBase + 0x00UL)
             if head == consumed {
-                let _ = SipAbi.WaitSetWait(0UL, epB, 1UL, SipAbi.WaitAny, 0UL, out idx)
-                head = SipAbi.ReadU64(RingDataBase + 0x00UL)
+                var sp uint64 = 0UL
+                while sp < 64UL && head == consumed {
+                    SipAbi.SpinPause()
+                    head = SipAbi.ReadU64(RingDataBase + 0x00UL)
+                    sp = sp + 1UL
+                }
                 if head == consumed {
-                    let _ = SipAbi.ThreadYield()
+                    let _ = SipAbi.RingSignal(epB)
+                    let _ = SipAbi.WaitSetWait(0UL, epB, 1UL, SipAbi.WaitAny, 100000UL, out idx)
                     continue
                 }
             }
+            let prevConsumed = consumed
             while consumed < head {
                 checksum = checksum ^ SipAbi.ReadU64(RingDataBase + 0x40UL + ((consumed & 1023UL) * 8UL))
                 consumed = consumed + 1UL
             }
             SipAbi.WriteU64(RingDataBase + 0x08UL, consumed)
+            if (consumed - prevConsumed) >= 512UL {
+                let _ = SipAbi.RingSignal(epB)
+            }
         }
         let elapsedCycles = SipAbi.ReadTsc() - t0
         let _ = SipAbi.WaitSetWait(0UL, prodTh, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out idx)

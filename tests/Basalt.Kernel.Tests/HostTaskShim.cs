@@ -2088,8 +2088,15 @@ namespace Basalt.Kernel.Tasks
         /// <param name="status">Wait completion status.</param>
         /// <param name="signaledIndex">Index of the satisfied handle.</param>
         /// <param name="nowTsc">Optional monotonic cycle counter reading at wakeup delivery.</param>
+        /// <param name="isHardwareIrqWake">True when woken by a hardware IOMMU IrqEvent.</param>
         /// <returns>Synthetic object generation 1 for woken threads in host tests.</returns>
-        internal static uint DeliverWaitWakeup(uint threadId, uint targetCpuId, KernelStatus status, ulong signaledIndex, ulong nowTsc = 0UL)
+        internal static uint DeliverWaitWakeup(
+            uint threadId,
+            uint targetCpuId,
+            KernelStatus status,
+            ulong signaledIndex,
+            ulong nowTsc = 0UL,
+            bool isHardwareIrqWake = false)
         {
             fixed (TicketSpinLock* slk = &_hostSchedulerLock)
             {

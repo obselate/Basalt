@@ -194,12 +194,17 @@ namespace Basalt.Kernel.Sched
                         cpu = fallbackIdle;
                     }
                 }
-                if (boost && online > 1u && CpuMask.AtomicTest(activePtr, cpu) && !IsCoreRunningExhaustedThread(cpu, now))
+                if (boost && online > 1u && CpuMask.AtomicTest(activePtr, cpu) &&
+                    (!IsCoreRunningExhaustedThread(cpu, now) || cpu == currentCpu))
                 {
                     uint fallbackExhausted = online;
                     for (uint step = 1u; step < online; step++)
                     {
                         uint cand = (cpu + step) % online;
+                        if (cand == currentCpu)
+                        {
+                            continue;
+                        }
                         if (CpuMask.AtomicTest(activePtr, cand) && IsCoreRunningExhaustedThread(cand, now))
                         {
                             if (!TicklessPolicy.HasBoostWakePending(cand))
@@ -344,7 +349,8 @@ namespace Basalt.Kernel.Sched
                 {
                     break;
                 }
-                if (!TicklessPolicy.TryClaimDirectHandoff(cpuId, nextTid))
+                bool donorHasCredit = thread->SleepCredit > 0u;
+                if (!TicklessPolicy.TryClaimDirectHandoff(cpuId, nextTid, donorHasCredit))
                 {
                     break;
                 }

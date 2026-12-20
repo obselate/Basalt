@@ -15,11 +15,16 @@ namespace Basalt.Kernel.Tasks
     /// <summary>Dispatches the sealed Ring-3 15-call capability ABI with origin checks, lifecycle teardown, and stop/freeze gating.</summary>
     internal static unsafe class SyscallDispatcher
     {
-        /// <summary>Validates <paramref name="caller"/> state before returning to Ring 3, unwinding immediately if stopped or frozen.</summary>
+        /// <summary>Validates <paramref name="caller"/> state and deferred Ring-0 preemption before returning to Ring 3, unwinding immediately if stopped, frozen, or preempted.</summary>
         /// <param name="caller">Active task control block.</param>
         /// <param name="thread">Active thread control block.</param>
         /// <param name="frame">Active syscall register frame.</param>
-        private static void UnwindIfTaskStoppedOrFrozen(TaskControlBlock* caller, ThreadControlBlock* thread, SyscallFrame* frame)
+        /// <param name="allowResched">True to honor deferred timer or reschedule preemption before returning to Ring 3.</param>
+        private static void UnwindIfTaskStoppedOrFrozen(
+            TaskControlBlock* caller,
+            ThreadControlBlock* thread,
+            SyscallFrame* frame,
+            bool allowResched = true)
         {
             if (caller->State == TaskState.Frozen)
             {
@@ -37,6 +42,19 @@ namespace Basalt.Kernel.Tasks
                 thread->State = ThreadState.Exited;
                 CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.KilledOnFault, ArchHal.GetKernelSchedulerCr3());
             }
+            else if (allowResched && CpuLocal.IsInitialized)
+            {
+                CpuLocalData* cpu = CpuLocal.Current();
+                if (cpu->ReschedPending != 0)
+                {
+                    cpu->ReschedPending = 0;
+                    TicklessPolicy.ClearDirectHandoffHint(cpu->CpuId);
+                    ThreadManager.SaveThreadExtendedState(thread, frame->SavedXmm0To5);
+                    ThreadManager.PopulateSyscallResumeContext(thread, frame, (KernelStatus)(int)frame->ReturnStatus);
+                    thread->State = ThreadState.Ready;
+                    CpuNative.ReturnToCpuScheduler((int)ThreadRunOutcome.Preempted, ArchHal.GetKernelSchedulerCr3());
+                }
+            }
         }
 
         /// <summary>Zero-XMM native fast-path entry point invoked by boot_trap.S before saving caller XMM0..XMM5 lanes.</summary>
@@ -53,7 +71,7 @@ namespace Basalt.Kernel.Tasks
             }
             ThreadControlBlock* thread = (ThreadControlBlock*)cpu->CurrentThread;
             TaskControlBlock* caller = (TaskControlBlock*)cpu->CurrentTask;
-            if (thread == null || caller == null || caller->State >= TaskState.Frozen)
+            if (thread == null || caller == null || caller->State >= TaskState.Frozen || cpu->ReschedPending != 0)
             {
                 return 0;
             }
@@ -347,7 +365,7 @@ namespace Basalt.Kernel.Tasks
                             ref thread->CachedPicoStackPage);
                         IrqSpinLock.Release(vlk, vTok);
                     }
-                    UnwindIfTaskStoppedOrFrozen(caller, thread, frame);
+                    UnwindIfTaskStoppedOrFrozen(caller, thread, frame, allowResched: false);
                     return;
                 }
                 frame->ReturnStatus = (long)KernelStatus.InvalidSyscallOrigin;
@@ -375,7 +393,7 @@ namespace Basalt.Kernel.Tasks
                 ThreadManager.PopulateSyscallResumeContext(thread, frame, KernelStatus.Ok);
                 if (caller->State >= TaskState.Frozen)
                 {
-                    UnwindIfTaskStoppedOrFrozen(caller, thread, frame);
+                    UnwindIfTaskStoppedOrFrozen(caller, thread, frame, allowResched: false);
                     return;
                 }
                 thread->State = ThreadState.Ready;
@@ -521,7 +539,17 @@ namespace Basalt.Kernel.Tasks
                         frame->Arg1,
                         frame->Arg2,
                         frame->Arg3,
-                        out frame->OutValue0);
+                        out frame->OutValue0,
+                        out uint spawnedTid,
+                        out uint spawnedGen);
+                    if (frame->ReturnStatus == 0L && spawnedTid != 0u && spawnedTid != thread->ThreadId)
+                    {
+                        TicklessPolicy.SetDirectHandoffHint(cpu->CpuId, thread->ThreadId, spawnedTid, spawnedGen);
+                    }
+                    else
+                    {
+                        TicklessPolicy.ClearDirectHandoffHint(cpu->CpuId);
+                    }
                     break;
 
                 case 10:

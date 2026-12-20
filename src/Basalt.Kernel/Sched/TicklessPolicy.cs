@@ -338,7 +338,8 @@ namespace Basalt.Kernel.Sched
             {
                 q->Count--;
             }
-            if (q->Count == 0u)
+            uint wasBoosted = node->BoostedWake;
+            if (q->Count == 0u || wasBoosted == 0u)
             {
                 q->ConsecutiveFrontEnqueues = 0u;
             }
@@ -474,6 +475,51 @@ namespace Basalt.Kernel.Sched
             return count;
         }
 
+        /// <summary>Removes <paramref name="node"/> from locked queue <paramref name="q"/> in O(1), optionally refunding one consecutive front-enqueue slot when a boosted wakeup is claimed via direct handoff.</summary>
+        /// <param name="q">Locked per-CPU runqueue header.</param>
+        /// <param name="node">Intrusive runqueue node owned by <paramref name="q"/>.</param>
+        /// <param name="refundFrontCredit">True when a direct slice-donation handoff claims a boosted node without bypassing queued work.</param>
+        private static void UnlinkNodeLocked(CoreRunQueue* q, RunQueueNode* node, bool refundFrontCredit)
+        {
+            uint prev = node->PrevThreadId;
+            uint next = node->NextThreadId;
+            uint wasBoosted = node->BoostedWake;
+            if (prev != 0u)
+            {
+                GetNodePtr(prev)->NextThreadId = next;
+            }
+            else
+            {
+                q->HeadThreadId = next;
+            }
+            if (next != 0u)
+            {
+                GetNodePtr(next)->PrevThreadId = prev;
+            }
+            else
+            {
+                q->TailThreadId = prev;
+            }
+            if (q->Count > 0u)
+            {
+                q->Count--;
+            }
+            if (q->Count == 0u)
+            {
+                q->ConsecutiveFrontEnqueues = 0u;
+            }
+            else if (refundFrontCredit && wasBoosted != 0u && q->ConsecutiveFrontEnqueues > 0u)
+            {
+                q->ConsecutiveFrontEnqueues--;
+            }
+            node->BoostedWake = 0u;
+            uint headBoost = (q->HeadThreadId != 0u && GetNodePtr(q->HeadThreadId)->BoostedWake != 0u) ? 1u : 0u;
+            KernelPlatform.AtomicStoreReleaseU32(&q->BoostWakePending, headBoost);
+            node->PrevThreadId = 0u;
+            node->NextThreadId = 0u;
+            KernelPlatform.AtomicStoreReleaseU32(&node->QueuedCpuPlusOne, 0u);
+        }
+
         /// <summary>Removes <paramref name="threadId"/> from its owning per-CPU runqueue in O(1) while preserving FIFO ordering.</summary>
         /// <param name="threadId">One-based thread identifier to purge.</param>
         internal static void RemoveThreadEverywhere(uint threadId)
@@ -496,38 +542,7 @@ namespace Basalt.Kernel.Sched
                 SpinLockToken tok = IrqSpinLock.Acquire(&q->Lock, LockRank.Scheduler);
                 if (KernelPlatform.AtomicLoadAcquireU32(&node->QueuedCpuPlusOne) == ownerPlusOne)
                 {
-                    uint prev = node->PrevThreadId;
-                    uint next = node->NextThreadId;
-                    if (prev != 0u)
-                    {
-                        GetNodePtr(prev)->NextThreadId = next;
-                    }
-                    else
-                    {
-                        q->HeadThreadId = next;
-                    }
-                    if (next != 0u)
-                    {
-                        GetNodePtr(next)->PrevThreadId = prev;
-                    }
-                    else
-                    {
-                        q->TailThreadId = prev;
-                    }
-                    if (q->Count > 0u)
-                    {
-                        q->Count--;
-                    }
-                    if (q->Count == 0u)
-                    {
-                        q->ConsecutiveFrontEnqueues = 0u;
-                    }
-                    node->BoostedWake = 0u;
-                    uint headBoost = (q->HeadThreadId != 0u && GetNodePtr(q->HeadThreadId)->BoostedWake != 0u) ? 1u : 0u;
-                    KernelPlatform.AtomicStoreReleaseU32(&q->BoostWakePending, headBoost);
-                    node->PrevThreadId = 0u;
-                    node->NextThreadId = 0u;
-                    KernelPlatform.AtomicStoreReleaseU32(&node->QueuedCpuPlusOne, 0u);
+                    UnlinkNodeLocked(q, node, refundFrontCredit: false);
                     IrqSpinLock.Release(&q->Lock, tok);
                     return;
                 }
@@ -638,7 +653,9 @@ namespace Basalt.Kernel.Sched
             {
                 return sleepCredit > 0u;
             }
-            ulong minQualifyingSleep = externalWake ? (quantumTicks >> 6) : quantumTicks;
+            ulong minQualifyingSleep = externalWake
+                ? (quantumTicks >= 1024UL ? (quantumTicks >> 10) : 1UL)
+                : quantumTicks;
             if (sleptCycles >= minQualifyingSleep && sleepCredit < MaxSleepCredit)
             {
                 ulong maxSleepCap = quantumTicks * 16UL;
@@ -780,11 +797,12 @@ namespace Basalt.Kernel.Sched
             return (chainDeadlineTsc - nowTsc) >= minRemaining;
         }
 
-        /// <summary>Atomically claims <paramref name="targetThreadId"/> for same-core direct handoff only when zero older runnable threads are queued.</summary>
+        /// <summary>Atomically claims <paramref name="targetThreadId"/> for same-core direct slice-donation handoff without starving older or boosted waiters.</summary>
         /// <param name="localCpuId">Executing logical processor index.</param>
         /// <param name="targetThreadId">One-based woken peer thread identifier to claim.</param>
-        /// <returns>True when <paramref name="targetThreadId"/> was popped without bypassing any older runnable thread.</returns>
-        internal static bool TryClaimDirectHandoff(uint localCpuId, uint targetThreadId)
+        /// <param name="donorHasCredit">True when the blocking donor retains positive sleep credit and may donate its remaining slice to a non-boosted peer.</param>
+        /// <returns>True when <paramref name="targetThreadId"/> was claimed cleanly.</returns>
+        internal static bool TryClaimDirectHandoff(uint localCpuId, uint targetThreadId, bool donorHasCredit = false)
         {
             EnsureInitialized();
             if (_queuesPhys == 0UL || localCpuId >= (uint)MaxCpus || targetThreadId == 0u || targetThreadId > (uint)QueueCapacity)
@@ -792,22 +810,31 @@ namespace Basalt.Kernel.Sched
                 return false;
             }
 
+            RunQueueNode* node = GetNodePtr(targetThreadId);
             CoreRunQueue* localQ = GetQueuePtr(localCpuId);
             SpinLockToken localTok = IrqSpinLock.Acquire(&localQ->Lock, LockRank.Scheduler);
-            if (localQ->Count == 1u && localQ->HeadThreadId == targetThreadId)
+            if (KernelPlatform.AtomicLoadAcquireU32(&node->QueuedCpuPlusOne) == (localCpuId + 1u))
             {
-                uint popped = PopHeadLocked(localQ);
-                IrqSpinLock.Release(&localQ->Lock, localTok);
-                return popped == targetThreadId;
-            }
-            if (localQ->Count > 0u)
-            {
+                bool atHead = localQ->HeadThreadId == targetThreadId;
+                bool canClaimLocal = (atHead && (localQ->Count == 1u || node->BoostedWake != 0u)) ||
+                                     (donorHasCredit && (atHead || localQ->BoostWakePending == 0u));
+                if (canClaimLocal)
+                {
+                    UnlinkNodeLocked(localQ, node, refundFrontCredit: true);
+                    IrqSpinLock.Release(&localQ->Lock, localTok);
+                    return true;
+                }
                 IrqSpinLock.Release(&localQ->Lock, localTok);
                 return false;
             }
+            bool localEmpty = localQ->Count == 0u;
+            bool localHasOtherBoost = localQ->BoostWakePending != 0u;
             IrqSpinLock.Release(&localQ->Lock, localTok);
+            if (localHasOtherBoost)
+            {
+                return false;
+            }
 
-            RunQueueNode* node = GetNodePtr(targetThreadId);
             uint qPlusOne = KernelPlatform.AtomicLoadAcquireU32(&node->QueuedCpuPlusOne);
             if (qPlusOne == 0u)
             {
@@ -820,13 +847,17 @@ namespace Basalt.Kernel.Sched
             }
             CoreRunQueue* remoteQ = GetQueuePtr(remoteCpu);
             SpinLockToken remoteTok = IrqSpinLock.Acquire(&remoteQ->Lock, LockRank.Scheduler);
-            if (KernelPlatform.AtomicLoadAcquireU32(&node->QueuedCpuPlusOne) == qPlusOne &&
-                remoteQ->Count == 1u &&
-                remoteQ->HeadThreadId == targetThreadId)
+            if (KernelPlatform.AtomicLoadAcquireU32(&node->QueuedCpuPlusOne) == qPlusOne)
             {
-                uint popped = PopHeadLocked(remoteQ);
-                IrqSpinLock.Release(&remoteQ->Lock, remoteTok);
-                return popped == targetThreadId;
+                bool atRemoteHead = remoteQ->HeadThreadId == targetThreadId;
+                bool canClaimRemote = (atRemoteHead && ((localEmpty && remoteQ->Count == 1u) || node->BoostedWake != 0u)) ||
+                                      donorHasCredit;
+                if (canClaimRemote)
+                {
+                    UnlinkNodeLocked(remoteQ, node, refundFrontCredit: true);
+                    IrqSpinLock.Release(&remoteQ->Lock, remoteTok);
+                    return true;
+                }
             }
             IrqSpinLock.Release(&remoteQ->Lock, remoteTok);
             return false;

@@ -53,6 +53,10 @@ namespace Basalt.Kernel.Arch
         [FieldOffset(0x48)]
         internal byte HeldLockRankMask;
 
+        /// <summary>Non-zero when a timer or reschedule interrupt arrived while this processor was in EL1 and must preempt before returning to EL0.</summary>
+        [FieldOffset(0x49)]
+        internal byte ReschedPending;
+
         /// <summary>Cumulative count of ARM Generic Timer interrupts handled on this core.</summary>
         [FieldOffset(0x50)]
         internal ulong TimerIrqCount;
