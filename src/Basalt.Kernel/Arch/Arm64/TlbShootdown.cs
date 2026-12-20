@@ -1,6 +1,8 @@
+using Basalt.Kernel.Platform;
+
 namespace Basalt.Kernel.Arch
 {
-    /// <summary>Implements hardware Inner-Shareable TLB invalidation across up to 1,024 ARM64 processors using TLBI VALE1IS and VMALLE1IS.</summary>
+    /// <summary>Implements hardware Inner-Shareable TLB invalidation across up to 1,024 ARM64 processors using TLBI VAALE1IS and VMALLE1IS.</summary>
     internal static unsafe class TlbShootdown
     {
         /// <summary>Cumulative count of remote CPU TLB invalidations completed across all broadcast shootdown rounds.</summary>
@@ -21,11 +23,12 @@ namespace Basalt.Kernel.Arch
 
         /// <summary>Executes an Inner-Shareable broadcast TLB invalidation covering the local core and all remote online cores in <paramref name="activeCpuMask"/>.</summary>
         /// <param name="activeCpuMask">Multi-word bitmask of logical CPUs holding the affected address space, or null to target all online cores.</param>
-        /// <param name="vaddr">Virtual address invalidated when <paramref name="fullFlush"/> is false.</param>
+        /// <param name="vaddr">Starting virtual address invalidated when <paramref name="fullFlush"/> is false.</param>
         /// <param name="fullFlush">True to invalidate all EL1/EL0 TLB entries across the Inner Shareable domain.</param>
-        internal static void Shootdown(CpuMask* activeCpuMask, ulong vaddr, bool fullFlush)
+        /// <param name="pageCount">Number of contiguous 4 KB pages invalidated when <paramref name="fullFlush"/> is false.</param>
+        internal static void Shootdown(CpuMask* activeCpuMask, ulong vaddr, bool fullFlush, uint pageCount = 1u)
         {
-            if (fullFlush)
+            if (fullFlush || pageCount == 0u || pageCount > KernelPlatform.MaxRangeShootdownPages)
             {
                 CpuNative.TlbiAllIs();
                 uint online = CpuLocal.IsInitialized && CpuLocal.OnlineCpuCount > 0u ? CpuLocal.OnlineCpuCount : 1u;
@@ -36,7 +39,10 @@ namespace Basalt.Kernel.Arch
             }
             else
             {
-                CpuNative.Invlpg(vaddr);
+                for (uint p = 0u; p < pageCount; p++)
+                {
+                    CpuNative.Invlpg(vaddr + ((ulong)p * PageTables.Page4K));
+                }
             }
 
             if (!CpuLocal.IsInitialized || CpuLocal.OnlineCpuCount <= 1u)

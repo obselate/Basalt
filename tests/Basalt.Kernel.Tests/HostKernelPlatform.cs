@@ -154,26 +154,37 @@ namespace Basalt.Kernel.Platform
             return pml4Phys != 0UL;
         }
 
+        /// <summary>Maximum number of contiguous 4 KB pages invalidated individually before escalating to a full non-global TLB flush.</summary>
+        internal const uint MaxRangeShootdownPages = 32u;
+
         /// <summary>Records a global TLB flush event atomically.</summary>
         internal static void FlushTlbGlobal()
         {
             Interlocked.Increment(ref _tlbFlushCount);
         }
 
-        /// <summary>Records a targeted or full TLB shootdown event atomically.</summary>
+        /// <summary>Reports whether a synchronous local range shootdown leaves the executing CPU's cached context tag coherent.</summary>
+        /// <returns>True in host tests.</returns>
+        internal static bool CanPreserveLocalContextTagAfterRangeShootdown()
+        {
+            return true;
+        }
+
+        /// <summary>Records a targeted, ranged, or full TLB shootdown event atomically.</summary>
         /// <param name="activeCpuMask">Multi-word bitmask of CPUs holding the target CR3.</param>
-        /// <param name="vaddr">Virtual address invalidated when <paramref name="fullFlush"/> is false.</param>
+        /// <param name="vaddr">Starting virtual address invalidated when <paramref name="fullFlush"/> is false.</param>
         /// <param name="fullFlush">True for a full non-global TLB flush.</param>
-        internal static void ShootdownTlb(CpuMask* activeCpuMask, ulong vaddr, bool fullFlush)
+        /// <param name="pageCount">Number of contiguous 4 KB pages invalidated when <paramref name="fullFlush"/> is false.</param>
+        internal static void ShootdownTlb(CpuMask* activeCpuMask, ulong vaddr, bool fullFlush, uint pageCount = 1u)
         {
             Interlocked.Increment(ref _tlbShootdownCount);
-            if (fullFlush)
+            if (fullFlush || pageCount == 0u || pageCount > MaxRangeShootdownPages)
             {
                 Interlocked.Increment(ref _tlbFlushCount);
             }
             else
             {
-                Interlocked.Increment(ref _invlpgCount);
+                Interlocked.Add(ref _invlpgCount, pageCount);
             }
         }
 

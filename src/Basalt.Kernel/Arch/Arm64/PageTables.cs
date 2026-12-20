@@ -709,7 +709,13 @@ namespace Basalt.Kernel.Arch
                 return false;
             }
             ulong* l3 = TableVirt(l3Phys);
-            l3[l3Idx] = (phys & AddrMask) | (attrs & ~0x3UL) | DescValid | DescTableOrPage;
+            ulong oldPte = l3[l3Idx];
+            ulong newPte = (phys & AddrMask) | (attrs & ~0x3UL) | DescValid | DescTableOrPage;
+            if (oldPte == newPte)
+            {
+                return true;
+            }
+            l3[l3Idx] = newPte;
             if (mutationEpoch != null)
             {
                 (*mutationEpoch)++;

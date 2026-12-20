@@ -56,20 +56,31 @@ namespace Basalt.Kernel.Platform
             return !CpuLocal.IsInitialized || CpuLocal.Current()->ActiveCr3 == pml4Phys;
         }
 
+        /// <summary>Maximum number of contiguous 4 KB pages invalidated individually before escalating to a full non-global TLB flush.</summary>
+        internal const uint MaxRangeShootdownPages = 32u;
+
         /// <summary>Flushes non-global TLB translations on the current processor and invalidates cached context tags.</summary>
         internal static void FlushTlbGlobal()
         {
             ArchHal.FlushTlbLocalAll();
         }
 
+        /// <summary>Reports whether a synchronous local range shootdown leaves the executing CPU's cached context tag coherent.</summary>
+        /// <returns>True when local context-tag preservation after a range shootdown is architecturally exact.</returns>
+        internal static bool CanPreserveLocalContextTagAfterRangeShootdown()
+        {
+            return ArchHal.CanPreserveLocalContextTagAfterRangeShootdown();
+        }
+
         /// <summary>Issues a synchronous TLB invalidation across the local core and all remote cores in <paramref name="activeCpuMask"/>.</summary>
         /// <param name="activeCpuMask">Multi-word bitmask of logical CPUs currently holding this task's CR3.</param>
-        /// <param name="vaddr">Virtual address invalidated when <paramref name="fullFlush"/> is false.</param>
+        /// <param name="vaddr">Starting virtual address invalidated when <paramref name="fullFlush"/> is false.</param>
         /// <param name="fullFlush">True to flush all non-global TLB entries for the target address space.</param>
-        internal static void ShootdownTlb(CpuMask* activeCpuMask, ulong vaddr, bool fullFlush)
+        /// <param name="pageCount">Number of contiguous 4 KB pages invalidated starting at <paramref name="vaddr"/> when <paramref name="fullFlush"/> is false.</param>
+        internal static void ShootdownTlb(CpuMask* activeCpuMask, ulong vaddr, bool fullFlush, uint pageCount = 1u)
         {
             TlbShootdownCount++;
-            TlbShootdown.Shootdown(activeCpuMask, vaddr, fullFlush);
+            TlbShootdown.Shootdown(activeCpuMask, vaddr, fullFlush, pageCount);
         }
 
         /// <summary>Returns the number of online logical processors initialized by SMP bring-up (at least 1).</summary>

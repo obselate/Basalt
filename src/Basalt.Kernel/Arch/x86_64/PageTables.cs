@@ -52,6 +52,9 @@ namespace Basalt.Kernel.Arch
         /// <summary>IA32_PAT value keeping PA0=WB, PA1=WT, PA2=UC-, PA3=UC, and setting PA4=WC (0x01) for write-combining framebuffers.</summary>
         internal const ulong PatMsrValue = 0x0007_0401_0007_0406UL;
 
+        /// <summary>PTE Global bit retaining supervisor TLB entries across non-global CR3 switches when CR4.PGE is enabled (bit 8).</summary>
+        internal const ulong PteGlobal = 1UL << 8;
+
         /// <summary>PTE No-Execute bit (bit 63).</summary>
         internal const ulong PteNx = 1UL << 63;
 
@@ -293,6 +296,121 @@ namespace Basalt.Kernel.Arch
                 }
             }
             return violations;
+        }
+
+        /// <summary>Marks an existing 4 KB higher-half kernel leaf mapping with <see cref="PteGlobal"/> in <see cref="Pml4Physical"/>.</summary>
+        /// <param name="higherHalfVirt">4 KB-aligned higher-half virtual address.</param>
+        internal static void SetKernelPageGlobal4K(ulong higherHalfVirt)
+        {
+            if (Pml4Physical == 0UL || higherHalfVirt < HigherHalfBase)
+            {
+                return;
+            }
+            int pml4Idx = (int)((higherHalfVirt >> 39) & 0x1FFUL);
+            int pdptIdx = (int)((higherHalfVirt >> 30) & 0x1FFUL);
+            int pdIdx = (int)((higherHalfVirt >> 21) & 0x1FFUL);
+            int ptIdx = (int)((higherHalfVirt >> 12) & 0x1FFUL);
+
+            ulong* pml4 = TableVirt(Pml4Physical);
+            if ((pml4[pml4Idx] & PtePresent) == 0UL)
+            {
+                return;
+            }
+            ulong* pdpt = TableVirt(pml4[pml4Idx] & AddrMask);
+            if ((pdpt[pdptIdx] & PtePresent) == 0UL || (pdpt[pdptIdx] & PtePs) != 0UL)
+            {
+                return;
+            }
+            ulong* pd = TableVirt(pdpt[pdptIdx] & AddrMask);
+            ulong pde = pd[pdIdx];
+            if ((pde & PtePresent) == 0UL)
+            {
+                return;
+            }
+            if ((pde & PtePs) != 0UL)
+            {
+                ulong basePhys = pde & ~0x1F_FFFFUL;
+                ulong inheritedFlags = (pde & (PtePresent | PteWrite | PtePwt | PtePcd | PteGlobal | PteNx))
+                    | ((pde & PtePat2M) != 0UL ? PtePat4K : 0UL);
+                ulong ptPhys = AllocZeroTablePhys(isKernelTable: true);
+                if (ptPhys == 0UL)
+                {
+                    return;
+                }
+                ulong* ptNew = TableVirt(ptPhys);
+                for (int i = 0; i < 512; i++)
+                {
+                    ptNew[i] = (basePhys + ((ulong)i * Page4K)) | inheritedFlags;
+                }
+                pd[pdIdx] = (ptPhys & AddrMask) | PtePresent | PteWrite;
+                ptNew[ptIdx] |= PteGlobal;
+                return;
+            }
+            ulong* pt = TableVirt(pde & AddrMask);
+            if ((pt[ptIdx] & PtePresent) != 0UL)
+            {
+                pt[ptIdx] |= PteGlobal;
+            }
+        }
+
+        /// <summary>Marks a higher-half byte range in <see cref="Pml4Physical"/> with <see cref="PteGlobal"/> at 4 KB granularity.</summary>
+        /// <param name="higherHalfStart">Starting higher-half virtual address.</param>
+        /// <param name="byteLen">Range length in bytes.</param>
+        internal static void SetKernelRangeGlobal4K(ulong higherHalfStart, ulong byteLen)
+        {
+            if (byteLen == 0UL || higherHalfStart < HigherHalfBase)
+            {
+                return;
+            }
+            ulong start = higherHalfStart & ~(Page4K - 1UL);
+            ulong end = (higherHalfStart + byteLen + Page4K - 1UL) & ~(Page4K - 1UL);
+            for (ulong v = start; v < end; v += Page4K)
+            {
+                SetKernelPageGlobal4K(v);
+            }
+        }
+
+        /// <summary>Recursively sets <see cref="PteGlobal"/> on all supervisor leaf mappings under <paramref name="tablePhys"/> when KPTI is inactive.</summary>
+        /// <param name="tablePhys">Physical address of the current page-table level.</param>
+        /// <param name="level">Hierarchy level (3 for PDPT, 2 for PD, 1 for PT).</param>
+        private static void MarkSubtreeGlobalRecursive(ulong tablePhys, int level)
+        {
+            ulong* table = TableVirt(tablePhys);
+            for (int i = 0; i < 512; i++)
+            {
+                ulong entry = table[i];
+                if ((entry & PtePresent) == 0UL || (entry & PteUser) != 0UL)
+                {
+                    continue;
+                }
+                if (level == 1 || (entry & PtePs) != 0UL)
+                {
+                    table[i] = entry | PteGlobal;
+                }
+                else
+                {
+                    MarkSubtreeGlobalRecursive(entry & AddrMask, level - 1);
+                }
+            }
+        }
+
+        /// <summary>Sets <see cref="PteGlobal"/> across all higher-half kernel leaf mappings in <see cref="Pml4Physical"/> when KPTI is inactive.</summary>
+        internal static void EnableGlobalOnKernelHigherHalf()
+        {
+            if (KptiEnabled || Pml4Physical == 0UL)
+            {
+                return;
+            }
+            ulong* pml4 = TableVirt(Pml4Physical);
+            for (int i = 256; i < 512; i++)
+            {
+                ulong entry = pml4[i];
+                if ((entry & PtePresent) == 0UL || (entry & PteUser) != 0UL)
+                {
+                    continue;
+                }
+                MarkSubtreeGlobalRecursive(entry & AddrMask, 3);
+            }
         }
 
         /// <summary>Audits the minimal higher-half KPTI template PML4 for cleared lower half, zero huge direct-map pages, U=0, and W^X.</summary>
@@ -538,7 +656,7 @@ namespace Basalt.Kernel.Arch
             if ((pde & PtePresent) != 0 && (pde & PtePs) != 0)
             {
                 ulong basePhys = pde & ~0x1F_FFFFUL;
-                ulong inheritedFlags = (pde & (PtePresent | PteWrite | PtePwt | PtePcd | PteNx))
+                ulong inheritedFlags = (pde & (PtePresent | PteWrite | PtePwt | PtePcd | PteGlobal | PteNx))
                     | ((pde & PtePat2M) != 0UL ? PtePat4K : 0UL);
                 ptPhys = AllocZeroTablePhys(isKernelTable: true);
                 if (ptPhys == 0)
@@ -959,13 +1077,14 @@ namespace Basalt.Kernel.Arch
             ulong* pt = TableVirt(ptPhys);
             ulong oldPte = pt[ptIdx];
             ulong newPte = (physFrame & AddrMask) | flags;
+            if ((oldPte & ~0x60UL) == newPte)
+            {
+                return true;
+            }
             pt[ptIdx] = newPte;
             if ((oldPte & PtePresent) != 0)
             {
-                if (oldPte != newPte)
-                {
-                    BumpMutationEpoch(mutationEpoch);
-                }
+                BumpMutationEpoch(mutationEpoch);
                 if (flushLocalTlb && KernelPlatform.IsActiveCr3(taskPml4Phys))
                 {
                     KernelPlatform.InvalidatePage(userVirt);
@@ -1029,13 +1148,14 @@ namespace Basalt.Kernel.Arch
             ulong* pt = TableVirt(ptPhys);
             ulong oldPte = pt[ptIdx];
             ulong newPte = (mmioPhys & AddrMask) | flags;
+            if ((oldPte & ~0x60UL) == newPte)
+            {
+                return true;
+            }
             pt[ptIdx] = newPte;
             if ((oldPte & PtePresent) != 0)
             {
-                if (oldPte != newPte)
-                {
-                    BumpMutationEpoch(mutationEpoch);
-                }
+                BumpMutationEpoch(mutationEpoch);
                 if (flushLocalTlb && KernelPlatform.IsActiveCr3(taskPml4Phys))
                 {
                     KernelPlatform.InvalidatePage(userVirt);
@@ -1099,13 +1219,14 @@ namespace Basalt.Kernel.Arch
             ulong* pt = TableVirt(ptPhys);
             ulong oldPte = pt[ptIdx];
             ulong newPte = (mmioPhys & AddrMask) | flags;
+            if ((oldPte & ~0x60UL) == newPte)
+            {
+                return true;
+            }
             pt[ptIdx] = newPte;
             if ((oldPte & PtePresent) != 0)
             {
-                if (oldPte != newPte)
-                {
-                    BumpMutationEpoch(mutationEpoch);
-                }
+                BumpMutationEpoch(mutationEpoch);
                 if (flushLocalTlb && KernelPlatform.IsActiveCr3(taskPml4Phys))
                 {
                     KernelPlatform.InvalidatePage(userVirt);

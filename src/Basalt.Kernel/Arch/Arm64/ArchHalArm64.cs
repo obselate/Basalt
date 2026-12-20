@@ -242,6 +242,10 @@ namespace Basalt.Kernel.Arch
             }
         }
 
+        /// <summary>Reports whether a synchronous local range shootdown leaves the executing CPU's cached ASID slot coherent.</summary>
+        /// <returns>Always true on ARM64 because TLBI VAALE1IS invalidates all ASIDs across the Inner Shareable domain.</returns>
+        internal static bool CanPreserveLocalContextTagAfterRangeShootdown() => true;
+
         /// <summary>Discovers PCIe endpoints, initializes GICv3 ITS and SMMUv3 hardware units, and installs default-deny STEs.</summary>
         internal static void InitializeIommuAfterSmp() => SmmuV3Hardware.InitializeAfterSmp();
 
