@@ -1910,8 +1910,11 @@ namespace Basalt.Kernel.Ipc
                     {
                         uint tid = ws->ThreadId;
                         uint cpu = ws->WaiterCpuId;
+                        bool isHardwareIrqWake = st == KernelStatus.Ok &&
+                                                 idx < ws->HandleCount &&
+                                                 ws->Kinds[idx] == (byte)ObjectKind.IrqEvent;
                         DeactivateWaitSlotLocked(ws);
-                        uint wokenGen = TaskManager.DeliverWaitWakeup(tid, cpu, st, idx, nowTsc);
+                        uint wokenGen = TaskManager.DeliverWaitWakeup(tid, cpu, st, idx, nowTsc, isHardwareIrqWake);
                         if (st == KernelStatus.Ok && wokenGen != 0u)
                         {
                             wokenCount++;

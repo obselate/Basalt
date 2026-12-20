@@ -74,6 +74,10 @@ namespace Basalt.Kernel.Arch.Arm64
                 {
                     ThreadManager.PreemptFromInterrupt(frame, savedFpSimd);
                 }
+                else if (CpuLocal.IsInitialized && CpuLocal.Current()->CurrentThread != 0UL)
+                {
+                    CpuLocal.Current()->ReschedPending = 1;
+                }
                 return;
             }
 
@@ -84,9 +88,18 @@ namespace Basalt.Kernel.Arch.Arm64
                     CpuLocal.Current()->RescheduleIpiCount++;
                 }
                 CpuNative.WriteIccEoir1(intId);
-                if (fromEl0 && Scheduler.OnRescheduleInterruptInRing3())
+                if (fromEl0)
                 {
-                    ThreadManager.PreemptFromInterrupt(frame, savedFpSimd);
+                    if (Scheduler.OnRescheduleInterruptInRing3())
+                    {
+                        ThreadManager.PreemptFromInterrupt(frame, savedFpSimd);
+                    }
+                }
+                else if (CpuLocal.IsInitialized &&
+                    CpuLocal.Current()->CurrentThread != 0UL &&
+                    Scheduler.OnRescheduleInterruptInRing3())
+                {
+                    CpuLocal.Current()->ReschedPending = 1;
                 }
                 return;
             }
@@ -122,9 +135,18 @@ namespace Basalt.Kernel.Arch.Arm64
                     IommuDomainStore.SignalDeviceVectorFromIsr(cpuVec, CpuNative.Rdtsc());
                 }
                 CpuNative.WriteIccEoir1(intId);
-                if (fromEl0 && Scheduler.OnRescheduleInterruptInRing3())
+                if (fromEl0)
                 {
-                    ThreadManager.PreemptFromInterrupt(frame, savedFpSimd);
+                    if (Scheduler.OnRescheduleInterruptInRing3())
+                    {
+                        ThreadManager.PreemptFromInterrupt(frame, savedFpSimd);
+                    }
+                }
+                else if (CpuLocal.IsInitialized &&
+                    CpuLocal.Current()->CurrentThread != 0UL &&
+                    Scheduler.OnRescheduleInterruptInRing3())
+                {
+                    CpuLocal.Current()->ReschedPending = 1;
                 }
                 return;
             }

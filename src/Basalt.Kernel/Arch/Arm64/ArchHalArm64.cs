@@ -390,8 +390,8 @@ namespace Basalt.Kernel.Arch
             ulong* extra = (ulong*)frame->SavedXmm0To5;
             *context = default;
             context->X0 = (ulong)(long)returnStatus;
-            context->X1 = 0UL;
-            context->X2 = 0UL;
+            context->X1 = (long)returnStatus < 0L ? 0UL : frame->OutValue0;
+            context->X2 = (long)returnStatus < 0L ? 0UL : frame->OutValue1;
             context->X18 = extra[0];
             context->X19 = frame->Rbx;
             context->X20 = frame->R12;

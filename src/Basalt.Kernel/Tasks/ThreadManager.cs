@@ -631,7 +631,32 @@ namespace Basalt.Kernel.Tasks
             ulong arg0,
             out ulong outThreadHandle)
         {
+            return SpawnUserThread(caller, taskHandle, entryRip, stackRsp, arg0, out outThreadHandle, out _, out _);
+        }
+
+        /// <summary>Spawns a new preemptive Ring-3 thread in <paramref name="taskHandle"/> (or <paramref name="caller"/> when 0), returning its thread identifier and generation for direct-handoff scheduling.</summary>
+        /// <param name="caller">Task invoking ThreadSpawn.</param>
+        /// <param name="taskHandle">Target task handle with Manage rights, or 0 for <paramref name="caller"/> itself.</param>
+        /// <param name="entryRip">Ring-3 entry instruction pointer mapped executable in the target address space.</param>
+        /// <param name="stackRsp">Optional explicit Ring-3 stack pointer, or 0 to use the kernel-allocated guard-paged 16 KB stack VMO.</param>
+        /// <param name="arg0">Initial RDI argument delivered to the spawned thread.</param>
+        /// <param name="outThreadHandle">Receives the packed capability handle to the newly spawned thread.</param>
+        /// <param name="spawnedThreadId">Receives the one-based thread identifier on success, or 0.</param>
+        /// <param name="spawnedThreadGen">Receives the thread object generation on success, or 0.</param>
+        /// <returns><see cref="KernelStatus.Ok"/> on success, or an explicit negative error code.</returns>
+        internal static KernelStatus SpawnUserThread(
+            TaskControlBlock* caller,
+            ulong taskHandle,
+            ulong entryRip,
+            ulong stackRsp,
+            ulong arg0,
+            out ulong outThreadHandle,
+            out uint spawnedThreadId,
+            out uint spawnedThreadGen)
+        {
             outThreadHandle = 0;
+            spawnedThreadId = 0u;
+            spawnedThreadGen = 0u;
             if (caller == null || entryRip < PageTables.UserVirtMin || entryRip >= VmoStore.UserMapMax)
             {
                 return KernelStatus.InvalidArgument;
@@ -735,6 +760,23 @@ namespace Basalt.Kernel.Tasks
                 uint online = CpuLocal.OnlineCpuCount > 0 ? CpuLocal.OnlineCpuCount : 1u;
                 targetCpu = _nextSpawnCpuCursor % online;
                 _nextSpawnCpuCursor++;
+                spawnedThreadId = spawned->ThreadId;
+                spawnedThreadGen = spawned->ObjectGeneration;
+
+                if (CpuLocal.IsInitialized)
+                {
+                    ThreadControlBlock* callerThread = (ThreadControlBlock*)CpuLocal.Current()->CurrentThread;
+                    if (callerThread == null ||
+                        !TicklessPolicy.IsEffectiveSleepCreditExhausted(
+                            callerThread->SleepCredit,
+                            callerThread->ConsumedSliceCycles,
+                            callerThread->LastDispatchTsc,
+                            ArchHal.ReadCycleCounter(),
+                            Scheduler.QuantumTscTicks))
+                    {
+                        spawned->WakeBoostPending = 1;
+                    }
+                }
 
                 IrqSpinLock.Release(vlk, vTok);
                 IrqSpinLock.Release(tlk, tTok);
@@ -816,6 +858,7 @@ namespace Basalt.Kernel.Tasks
             cpu->CurrentThread = (ulong)thread;
             cpu->CurrentTask = (ulong)task;
             cpu->ActiveCr3 = taskCr3;
+            cpu->ReschedPending = 0;
             ulong dispatchCr3 = ArchHal.PrepareTaskDispatchCr3(cpu, taskId, taskGen, taskCr3, taskEpoch);
 
             RestoreThreadExtendedState(thread);
@@ -825,6 +868,7 @@ namespace Basalt.Kernel.Tasks
             int outcome = CpuNative.DispatchThread(&thread->Context, dispatchCr3);
             ulong dispatchEndTsc = ArchHal.ReadCycleCounter();
             thread->LastDispatchTsc = 0UL;
+            cpu->ReschedPending = 0;
 
             ulong elapsedCycles = dispatchEndTsc >= dispatchStartTsc ? (dispatchEndTsc - dispatchStartTsc) : 0UL;
             uint credit = thread->SleepCredit;

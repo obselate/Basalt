@@ -239,6 +239,11 @@ namespace Basalt.Kernel.Tests
             Assert(TicklessPolicy.Enqueue(1u, 30u), "Enqueue older thread on remote CPU 1 failed");
             Assert(TicklessPolicy.Enqueue(1u, 20u), "Enqueue peer behind older thread on remote CPU 1 failed");
             Assert(!TicklessPolicy.TryClaimDirectHandoff(0u, 20u), "Remote direct handoff must refuse when remote queue holds an older thread");
+            Assert(TicklessPolicy.TryClaimDirectHandoff(0u, 20u, donorHasCredit: true), "Credited donor must claim peer behind non-boosted remote thread");
+            Assert(TicklessPolicy.GetRunnableCount(1u) == 1u, "Credited remote claim must preserve older remote thread");
+            Assert(TicklessPolicy.EnqueueFront(0u, 40u, setBoostWake: true), "Enqueue local boosted waiter failed");
+            Assert(TicklessPolicy.Enqueue(1u, 20u), "Re-enqueue peer on remote CPU 1 failed");
+            Assert(!TicklessPolicy.TryClaimDirectHandoff(0u, 20u, donorHasCredit: true), "Credited donor must yield when a different boosted waiter sits on local CPU");
             TicklessPolicy.ClearAllQueues();
 
             TaskControlBlock* taskA = TaskManager.CreateHostTask(TaskFlags.None);

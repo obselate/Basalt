@@ -583,12 +583,12 @@ namespace Basalt.Kernel.Arch
             ulong restoredRflags = (frame->UserRflags & PicoTrap.SanitizedRflagsMask) | ThreadManager.InitialUserRflags;
             context->Rax = (ulong)(long)returnStatus;
             context->Rcx = frame->UserRip;
-            context->Rdx = 0;
+            context->Rdx = (long)returnStatus < 0L ? 0UL : frame->OutValue0;
             context->Rbx = frame->Rbx;
             context->Rbp = frame->Rbp;
             context->Rsi = frame->Arg1;
             context->Rdi = frame->Arg0;
-            context->R8 = 0;
+            context->R8 = (long)returnStatus < 0L ? 0UL : frame->OutValue1;
             context->R9 = 0;
             context->R10 = 0;
             context->R11 = restoredRflags;

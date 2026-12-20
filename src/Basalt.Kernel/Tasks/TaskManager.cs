@@ -1249,8 +1249,15 @@ namespace Basalt.Kernel.Tasks
         /// <param name="status">WaitSetWait return status written into RAX.</param>
         /// <param name="signaledIndex">Signaled handle index written into RDX.</param>
         /// <param name="nowTsc">Optional monotonic cycle counter reading at wakeup delivery.</param>
+        /// <param name="isHardwareIrqWake">True when the wakeup was satisfied by a hardware IOMMU-mediated IrqEvent interrupt.</param>
         /// <returns>The woken thread's <see cref="ThreadControlBlock.ObjectGeneration"/> when transitioned to Ready, or 0 if not woken.</returns>
-        internal static uint DeliverWaitWakeup(uint threadId, uint targetCpuId, KernelStatus status, ulong signaledIndex, ulong nowTsc = 0UL)
+        internal static uint DeliverWaitWakeup(
+            uint threadId,
+            uint targetCpuId,
+            KernelStatus status,
+            ulong signaledIndex,
+            ulong nowTsc = 0UL,
+            bool isHardwareIrqWake = false)
         {
             ThreadControlBlock* th = ThreadManager.GetThreadById(threadId);
             if (th == null || th->State != ThreadState.Blocked)
@@ -1282,7 +1289,7 @@ namespace Basalt.Kernel.Tasks
                 ref accumSleep);
             th->SleepCredit = (ushort)credit;
             th->AccumulatedSleepCycles = accumSleep;
-            th->WakeBoostPending = boost ? (byte)1 : (byte)0;
+            th->WakeBoostPending = (boost || isHardwareIrqWake) ? (byte)1 : (byte)0;
 
             uint wokenGen = th->ObjectGeneration;
             ArchHal.SetThreadWakeupResult(&th->Context, status, signaledIndex);
