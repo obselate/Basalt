@@ -28,6 +28,7 @@ namespace Basalt.Verify
         /// <param name="expectedSeed">Expected 64-bit deterministic seed reported by boot/config.</param>
         /// <param name="seedHex">Hexadecimal 64-bit seed string.</param>
         /// <param name="expectedSha256">Expected immutable SHA-256 digest of BOOTX64.EFI.</param>
+        /// <param name="includeShippableBase">True to also run the Shippable Base OS matrix after boot qualification.</param>
         internal static void RunMode(
             string repoRoot,
             string imageBuilderDll,
@@ -35,7 +36,8 @@ namespace Basalt.Verify
             string runMode,
             ulong expectedSeed,
             string seedHex,
-            string expectedSha256)
+            string expectedSha256,
+            bool includeShippableBase = true)
         {
             if (runMode == "full-bcl")
             {
@@ -171,7 +173,7 @@ namespace Basalt.Verify
                 Console.WriteLine($"[VERIFY] QEMU mode=adversarial-r0-kpti ok ({kptiEvents.Count} @EVENT records verified, kpti=1, exit=33)");
             }
 
-            if (runMode == "boot")
+            if (runMode == "boot" && includeShippableBase)
             {
                 RunShippableBaseBootChecks(repoRoot);
             }

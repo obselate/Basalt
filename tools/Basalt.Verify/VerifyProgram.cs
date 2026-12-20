@@ -68,6 +68,15 @@ namespace Basalt.Verify
                     return 0;
                 }
 
+                if (options.Mode == "soak" && options.SoakHostOnly)
+                {
+                    ProcessRunner.RunChecked("dotnet", [
+                        "build", testsProj, "-c", "Release", "-warnaserror", "-nologo"
+                    ], repoRoot);
+                    AdversarialSoakRunner.RunHostOnly(repoRoot, testsProj, options);
+                    return 0;
+                }
+
                 ProcessRunner.RunChecked("dotnet", [
                     "build", imageBuilderProj, "-c", "Release", "-warnaserror", "-nologo"
                 ], repoRoot);
@@ -154,6 +163,20 @@ namespace Basalt.Verify
                 PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(repoRoot, "artifacts", "pkgs", "arm64", "SURFSAM.EXE"), PeImageAudit.MaxSipBytes, expectedMachine: 0xAA64);
                 PeImageAudit.VerifyPe32PlusWxAndSize(Path.Combine(repoRoot, "artifacts", "pkgs", "arm64", "IWLWIFI.EXE"), PeImageAudit.MaxSipBytes, expectedMachine: 0xAA64);
                 PeImageAudit.VerifyArm64Ring0FastPathVectorClean(repoRoot, Path.Combine(repoRoot, "artifacts", "obj", "arm64", "Basalt.Kernel.obj"));
+
+                if (options.Mode == "soak")
+                {
+                    AdversarialSoakRunner.RunFull(
+                        repoRoot,
+                        imageBuilderDll,
+                        testsProj,
+                        bootEfi,
+                        arm64BootEfi,
+                        expectedSha256,
+                        options);
+                    Console.WriteLine("[VERIFY] soak passed all gates");
+                    return 0;
+                }
 
                 if (options.Mode == "arm64-checks")
                 {

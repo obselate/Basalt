@@ -9,13 +9,39 @@ namespace Basalt.Verify
         /// <summary>Default deterministic 64-bit PRNG seed shared across host and Ring-3 kernel checks.</summary>
         internal const ulong DefaultSeed = 0xBADA550000000001UL;
 
+        /// <summary>Default round count for soak mode when neither --rounds nor --minutes is specified.</summary>
+        internal const int DefaultSoakRounds = 5;
+
+        /// <summary>Default host fuzzer operation count per round in soak mode.</summary>
+        internal const ulong DefaultSoakHostOps = 100000UL;
+
         /// <summary>Initializes a new instance of <see cref="VerifyOptions"/>.</summary>
-        /// <param name="mode">Canonical verification mode (early-boot, memory-caps, smp-preempt, ipc-supervisor, pico-isolation, iommu-dma, abi-chaos, quota-fairness, adversarial-r0, full-bcl, boot, arm64-checks, catalog, or all).</param>
+        /// <param name="mode">Canonical verification mode (early-boot, memory-caps, smp-preempt, ipc-supervisor, pico-isolation, iommu-dma, abi-chaos, quota-fairness, adversarial-r0, full-bcl, boot, arm64-checks, catalog, soak, or all).</param>
         /// <param name="seed">Deterministic 64-bit PRNG seed.</param>
-        internal VerifyOptions(string mode, ulong seed)
+        /// <param name="hasExplicitSeed">True when --seed was explicitly passed on the command line.</param>
+        /// <param name="soakRounds">Maximum soak rounds to execute, or 0 for unlimited rounds bounded by <paramref name="soakMinutes"/>.</param>
+        /// <param name="soakMinutes">Maximum soak duration in minutes, or 0 for round-bounded execution.</param>
+        /// <param name="soakHostOps">Host fuzz operation count per soak round.</param>
+        /// <param name="soakHostOnly">True to run only host fuzzers in soak mode without QEMU.</param>
+        /// <param name="soakIncludeArm64">True to include live ARM64 QEMU checks in each soak round.</param>
+        internal VerifyOptions(
+            string mode,
+            ulong seed,
+            bool hasExplicitSeed = false,
+            int soakRounds = DefaultSoakRounds,
+            int soakMinutes = 0,
+            ulong soakHostOps = DefaultSoakHostOps,
+            bool soakHostOnly = false,
+            bool soakIncludeArm64 = false)
         {
             Mode = mode;
             Seed = seed;
+            HasExplicitSeed = hasExplicitSeed;
+            SoakRounds = soakRounds;
+            SoakMinutes = soakMinutes;
+            SoakHostOps = soakHostOps;
+            SoakHostOnly = soakHostOnly;
+            SoakIncludeArm64 = soakIncludeArm64;
         }
 
         /// <summary>Gets the requested canonical verification mode.</summary>
@@ -23,6 +49,24 @@ namespace Basalt.Verify
 
         /// <summary>Gets the 64-bit deterministic fuzz seed.</summary>
         internal ulong Seed { get; }
+
+        /// <summary>Gets a value indicating whether --seed was explicitly provided.</summary>
+        internal bool HasExplicitSeed { get; }
+
+        /// <summary>Gets the maximum number of soak rounds, or 0 when bounded only by time.</summary>
+        internal int SoakRounds { get; }
+
+        /// <summary>Gets the maximum soak duration in minutes, or 0 when bounded only by round count.</summary>
+        internal int SoakMinutes { get; }
+
+        /// <summary>Gets the host fuzz operation count per soak round.</summary>
+        internal ulong SoakHostOps { get; }
+
+        /// <summary>Gets a value indicating whether soak mode skips QEMU and executes only host suites.</summary>
+        internal bool SoakHostOnly { get; }
+
+        /// <summary>Gets a value indicating whether soak mode also runs ARM64 adversarial QEMU checks.</summary>
+        internal bool SoakIncludeArm64 { get; }
 
         /// <summary>Gets the seed formatted as a 16-digit 0x-prefixed uppercase hexadecimal string.</summary>
         internal string SeedHex => $"0x{Seed:X16}";
@@ -36,6 +80,13 @@ namespace Basalt.Verify
         {
             string mode = "all";
             ulong seed = DefaultSeed;
+            bool hasExplicitSeed = false;
+            int soakRounds = DefaultSoakRounds;
+            bool hasExplicitRounds = false;
+            int soakMinutes = 0;
+            ulong soakHostOps = DefaultSoakHostOps;
+            bool soakHostOnly = false;
+            bool soakIncludeArm64 = false;
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -51,12 +102,52 @@ namespace Basalt.Verify
                         error = $"Invalid --seed value '{raw}': seed must be a non-zero unsigned 64-bit integer";
                         return false;
                     }
+                    hasExplicitSeed = true;
                 }
                 else if (args[i] == "--seed")
                 {
                     options = null;
                     error = "Missing value after --seed";
                     return false;
+                }
+                else if (args[i] == "--rounds" && i + 1 < args.Length)
+                {
+                    string raw = args[++i];
+                    if (!int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out soakRounds) || soakRounds <= 0)
+                    {
+                        options = null;
+                        error = $"Invalid --rounds value '{raw}': must be a positive integer";
+                        return false;
+                    }
+                    hasExplicitRounds = true;
+                }
+                else if (args[i] == "--minutes" && i + 1 < args.Length)
+                {
+                    string raw = args[++i];
+                    if (!int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out soakMinutes) || soakMinutes <= 0)
+                    {
+                        options = null;
+                        error = $"Invalid --minutes value '{raw}': must be a positive integer";
+                        return false;
+                    }
+                }
+                else if (args[i] == "--ops" && i + 1 < args.Length)
+                {
+                    string raw = args[++i];
+                    if (!ulong.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out soakHostOps) || soakHostOps == 0UL)
+                    {
+                        options = null;
+                        error = $"Invalid --ops value '{raw}': must be a positive unsigned integer";
+                        return false;
+                    }
+                }
+                else if (args[i] == "--host-only")
+                {
+                    soakHostOnly = true;
+                }
+                else if (args[i] == "--include-arm64")
+                {
+                    soakIncludeArm64 = true;
                 }
                 else if (!args[i].StartsWith("--", StringComparison.Ordinal))
                 {
@@ -68,6 +159,11 @@ namespace Basalt.Verify
                     error = $"Unknown verify argument: {args[i]}";
                     return false;
                 }
+            }
+
+            if (soakMinutes > 0 && !hasExplicitRounds)
+            {
+                soakRounds = 0;
             }
 
             string canonical = mode switch
@@ -85,6 +181,7 @@ namespace Basalt.Verify
                 "boot" => "boot",
                 "arm64-checks" => "arm64-checks",
                 "catalog" => "catalog",
+                "soak" => "soak",
                 "all" => "all",
                 _ => string.Empty
             };
@@ -96,7 +193,15 @@ namespace Basalt.Verify
                 return false;
             }
 
-            options = new VerifyOptions(canonical, seed);
+            options = new VerifyOptions(
+                canonical,
+                seed,
+                hasExplicitSeed,
+                soakRounds,
+                soakMinutes,
+                soakHostOps,
+                soakHostOnly,
+                soakIncludeArm64);
             error = null;
             return true;
         }
