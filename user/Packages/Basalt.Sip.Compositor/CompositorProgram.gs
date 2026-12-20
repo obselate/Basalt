@@ -442,6 +442,10 @@ public shared class CompositorProgram {
                         let _ = SipAbi.CapRevoke(evRingVmo, 1UL)
                     }
                 }
+            } else if op == VulkanCapsuleProtocol.CompOpSetWindowTitle {
+                status = CompositorScene.SetWindowTitle(slot, uint32(a0 & 0xFFFFFFFFUL), a1, a2)
+            } else if op == VulkanCapsuleProtocol.CompOpSetTheme {
+                status = CompositorScene.SetTheme(uint32(a0 & 0xFFFFFFFFUL))
             } else {
                 status = SipServiceProtocol.RpcErrInvalid
             }

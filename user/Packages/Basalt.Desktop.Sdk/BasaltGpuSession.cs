@@ -294,6 +294,219 @@ namespace Basalt.Desktop.Sdk
             return true;
         }
 
+        /// <summary>Appends a 40-byte `VkCmdBlitImage` packet using premultiplied alpha blending if space permits.</summary>
+        /// <param name="srcImageId">Registered source image identifier.</param>
+        /// <param name="srcX">Source region left X coordinate.</param>
+        /// <param name="srcY">Source region top Y coordinate.</param>
+        /// <param name="dstX">Destination region left X coordinate.</param>
+        /// <param name="dstY">Destination region top Y coordinate.</param>
+        /// <param name="width">Blit width in pixels.</param>
+        /// <param name="height">Blit height in pixels.</param>
+        /// <returns>True when written within buffer capacity.</returns>
+        public bool BlitImagePremultiplied(
+            uint srcImageId,
+            uint srcX,
+            uint srcY,
+            uint dstX,
+            uint dstY,
+            uint width,
+            uint height)
+        {
+            if (!HasCapacity(40UL))
+            {
+                return false;
+            }
+            _cursor = VulkanCapsuleProtocol.WriteCmdBlitImage(
+                _vmo.MappedAddress,
+                _cursor,
+                srcImageId,
+                VulkanCapsuleProtocol.VkBlendPremultiplied,
+                srcX,
+                srcY,
+                dstX,
+                dstY,
+                width,
+                height);
+            return true;
+        }
+
+        /// <summary>Appends a 24-byte `VkCmdSetScissor` packet if space permits.</summary>
+        /// <param name="x">Scissor left X coordinate in pixels.</param>
+        /// <param name="y">Scissor top Y coordinate in pixels.</param>
+        /// <param name="width">Scissor width in pixels (0 resets to full target bounds).</param>
+        /// <param name="height">Scissor height in pixels (0 resets to full target bounds).</param>
+        /// <returns>True when written within buffer capacity.</returns>
+        public bool SetScissor(uint x, uint y, uint width, uint height)
+        {
+            if (!HasCapacity(24UL))
+            {
+                return false;
+            }
+            _cursor = VulkanCapsuleProtocol.WriteCmdSetScissor(_vmo.MappedAddress, _cursor, x, y, width, height);
+            return true;
+        }
+
+        /// <summary>Appends a 48-byte `VkCmdDrawRoundedRect` packet if space permits.</summary>
+        /// <param name="x">Rectangle left X coordinate in pixels.</param>
+        /// <param name="y">Rectangle top Y coordinate in pixels.</param>
+        /// <param name="width">Rectangle width in pixels.</param>
+        /// <param name="height">Rectangle height in pixels.</param>
+        /// <param name="radiusPx">Uniform corner radius in pixels.</param>
+        /// <param name="borderPx">Inner border thickness in pixels (0 for fill only).</param>
+        /// <param name="fillBgra">32-bit B8G8R8A8 interior fill color.</param>
+        /// <param name="borderBgra">32-bit B8G8R8A8 border stroke color.</param>
+        /// <param name="cornerFlags">Corner mask (0 = all corners, 1 = top only, 2 = bottom only).</param>
+        /// <returns>True when written within buffer capacity.</returns>
+        public bool DrawRoundedRect(
+            int x,
+            int y,
+            uint width,
+            uint height,
+            uint radiusPx,
+            uint borderPx,
+            uint fillBgra,
+            uint borderBgra,
+            uint cornerFlags = 0U)
+        {
+            if (!HasCapacity(48UL))
+            {
+                return false;
+            }
+            _cursor = VulkanCapsuleProtocol.WriteCmdDrawRoundedRect(
+                _vmo.MappedAddress,
+                _cursor,
+                x,
+                y,
+                width,
+                height,
+                radiusPx,
+                borderPx,
+                fillBgra,
+                borderBgra,
+                cornerFlags);
+            return true;
+        }
+
+        /// <summary>Appends a 48-byte `VkCmdDrawBoxShadow` packet if space permits.</summary>
+        /// <param name="x">Casting box left X coordinate in pixels.</param>
+        /// <param name="y">Casting box top Y coordinate in pixels.</param>
+        /// <param name="width">Casting box width in pixels.</param>
+        /// <param name="height">Casting box height in pixels.</param>
+        /// <param name="radiusPx">Casting box corner radius in pixels.</param>
+        /// <param name="blurPx">Soft exterior shadow blur radius in pixels.</param>
+        /// <param name="spreadPx">Signed outward shadow spread in pixels.</param>
+        /// <param name="colorBgra">32-bit B8G8R8A8 shadow color including alpha.</param>
+        /// <param name="offsetX">Horizontal shadow offset in pixels.</param>
+        /// <param name="offsetY">Vertical shadow offset in pixels.</param>
+        /// <returns>True when written within buffer capacity.</returns>
+        public bool DrawBoxShadow(
+            int x,
+            int y,
+            uint width,
+            uint height,
+            uint radiusPx,
+            uint blurPx,
+            int spreadPx,
+            uint colorBgra,
+            int offsetX = 0,
+            int offsetY = 0)
+        {
+            if (!HasCapacity(48UL))
+            {
+                return false;
+            }
+            _cursor = VulkanCapsuleProtocol.WriteCmdDrawBoxShadow(
+                _vmo.MappedAddress,
+                _cursor,
+                x,
+                y,
+                width,
+                height,
+                radiusPx,
+                blurPx,
+                spreadPx,
+                colorBgra,
+                offsetX,
+                offsetY);
+            return true;
+        }
+
+        /// <summary>Appends a 48-byte `VkCmdDrawLinearGradientRect` packet if space permits.</summary>
+        /// <param name="x">Rectangle left X coordinate in pixels.</param>
+        /// <param name="y">Rectangle top Y coordinate in pixels.</param>
+        /// <param name="width">Rectangle width in pixels.</param>
+        /// <param name="height">Rectangle height in pixels.</param>
+        /// <param name="startBgra">Start edge B8G8R8A8 color (top or left).</param>
+        /// <param name="endBgra">End edge B8G8R8A8 color (bottom or right).</param>
+        /// <param name="radiusPx">Optional corner radius in pixels (0 for sharp rectangle).</param>
+        /// <param name="flags">Gradient orientation and blend flags (`VulkanCapsuleProtocol.VkGradFlag*`).</param>
+        /// <returns>True when written within buffer capacity.</returns>
+        public bool DrawLinearGradientRect(
+            int x,
+            int y,
+            uint width,
+            uint height,
+            uint startBgra,
+            uint endBgra,
+            uint radiusPx = 0U,
+            uint flags = 0U)
+        {
+            if (!HasCapacity(48UL))
+            {
+                return false;
+            }
+            _cursor = VulkanCapsuleProtocol.WriteCmdDrawLinearGradientRect(
+                _vmo.MappedAddress,
+                _cursor,
+                x,
+                y,
+                width,
+                height,
+                startBgra,
+                endBgra,
+                radiusPx,
+                flags);
+            return true;
+        }
+
+        /// <summary>Appends a 40-byte `VkCmdBlitAlphaMask` packet for an `R8_UNORM` glyph atlas or coverage mask if space permits.</summary>
+        /// <param name="srcImageId">Registered `R8_UNORM` source image identifier.</param>
+        /// <param name="tintBgra">32-bit B8G8R8A8 foreground tint color including alpha.</param>
+        /// <param name="srcX">Source region left X coordinate.</param>
+        /// <param name="srcY">Source region top Y coordinate.</param>
+        /// <param name="dstX">Destination region left X coordinate.</param>
+        /// <param name="dstY">Destination region top Y coordinate.</param>
+        /// <param name="width">Blit width in pixels.</param>
+        /// <param name="height">Blit height in pixels.</param>
+        /// <returns>True when written within buffer capacity.</returns>
+        public bool BlitAlphaMask(
+            uint srcImageId,
+            uint tintBgra,
+            uint srcX,
+            uint srcY,
+            int dstX,
+            int dstY,
+            uint width,
+            uint height)
+        {
+            if (!HasCapacity(40UL))
+            {
+                return false;
+            }
+            _cursor = VulkanCapsuleProtocol.WriteCmdBlitAlphaMask(
+                _vmo.MappedAddress,
+                _cursor,
+                srcImageId,
+                tintBgra,
+                srcX,
+                srcY,
+                dstX,
+                dstY,
+                width,
+                height);
+            return true;
+        }
+
         /// <summary>Appends a 32-byte `VkCmdComputeXorPattern` packet if space permits.</summary>
         /// <param name="x">Region left X coordinate.</param>
         /// <param name="y">Region top Y coordinate.</param>
@@ -466,6 +679,54 @@ namespace Basalt.Desktop.Sdk
 
             ulong wh = VulkanCapsuleProtocol.PackU32Pair(width, height);
             ulong sf = VulkanCapsuleProtocol.PackU32Pair(strideBytes, VulkanCapsuleProtocol.VkFormatB8G8R8A8Unorm);
+            RpcReply reply = _session.Call(VulkanCapsuleProtocol.VkOpRegisterImageVmo, 0U, wh, sf, imageVmo.ByteLength);
+            if (!reply.IsOk)
+            {
+                return reply.Status;
+            }
+            imageId = (uint)reply.Res0;
+            boundIova = reply.Res1;
+            return SipServiceProtocol.RpcOk;
+        }
+
+        /// <summary>Registers a read-only single-channel `R8_UNORM` alpha mask or glyph atlas <see cref="VmoBuffer"/> with `GPU.VK`.</summary>
+        /// <param name="imageVmo">Caller-owned single-channel byte image VMO.</param>
+        /// <param name="width">Image width in pixels (1..4096).</param>
+        /// <param name="height">Image height in pixels (1..4096).</param>
+        /// <param name="strideBytes">Row stride in bytes (at least <paramref name="width"/>).</param>
+        /// <param name="imageId">Receives the assigned one-based `GPU.VK` image identifier.</param>
+        /// <param name="boundIova">Receives the bound IOMMU IOVA, or 0 in GOP fallback mode.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int RegisterAlphaMaskImage(
+            VmoBuffer imageVmo,
+            uint width,
+            uint height,
+            uint strideBytes,
+            out uint imageId,
+            out ulong boundIova)
+        {
+            imageId = 0U;
+            boundIova = 0UL;
+            if (_session == null || !_session.IsConnected || imageVmo == null || width == 0U || height == 0U)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            if (width > 4096U || height > 4096U || strideBytes < width || ((ulong)strideBytes * (ulong)height) > imageVmo.ByteLength)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            if (imageVmo.GrantReadOnly(out ulong grant) != BasaltStatus.Ok)
+            {
+                return SipServiceProtocol.RpcErrDenied;
+            }
+            if (!_session.SendHandle(grant))
+            {
+                _ = BasaltAbi.CapRevoke(grant, 1UL);
+                return SipServiceProtocol.RpcErrPeerClosed;
+            }
+
+            ulong wh = VulkanCapsuleProtocol.PackU32Pair(width, height);
+            ulong sf = VulkanCapsuleProtocol.PackU32Pair(strideBytes, VulkanCapsuleProtocol.VkFormatR8Unorm);
             RpcReply reply = _session.Call(VulkanCapsuleProtocol.VkOpRegisterImageVmo, 0U, wh, sf, imageVmo.ByteLength);
             if (!reply.IsOk)
             {

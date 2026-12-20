@@ -37,6 +37,9 @@ public shared class VulkanCommandProcessor {
     /// Per-slot row strides in bytes.
     public var StrideBytes[]uint32 = [64]uint32{}
 
+    /// Per-slot image pixel format identifiers (VkFormatB8G8R8A8Unorm or VkFormatR8Unorm).
+    public var ImageFormat[]uint32 = [64]uint32{}
+
     /// Per-slot writable mapping flags (1 when mapped RW, 0 when mapped RO).
     public var IsWritable[]uint32 = [64]uint32{}
 
@@ -46,15 +49,16 @@ public shared class VulkanCommandProcessor {
     /// Per-slot bound non-identity VT-d IOVAs.
     public var BoundIova[]uint64 = [64]uint64{}
 
-    /// Registers a client-transferred image VMO grant, maps it locally, and attaches it to hardware VirtIO GPU VT-d DMA.
-    /// @param sessionIdx Owning client session index (0..7).
+    /// Registers a client-transferred image VMO grant, maps it locally, and attaches BGRA8888 surfaces to hardware VirtIO GPU VT-d DMA.
+    /// @param sessionIdx Owning client session index (0..14).
     /// @param imgVmo Linearly received derived VMO grant handle.
     /// @param width Image width in pixels.
     /// @param height Image height in pixels.
     /// @param strideBytes Row stride in bytes.
+    /// @param pixelFormat Pixel format identifier (VkFormatB8G8R8A8Unorm or VkFormatR8Unorm).
     /// @param byteLen Page-aligned VMO byte length.
-    /// @param outImageId Receives the one-based image identifier (1..16).
-    /// @param outIova Receives the bound non-identity VT-d IOVA, or 0 in GOP fallback mode.
+    /// @param outImageId Receives the one-based image identifier (1..64).
+    /// @param outIova Receives the bound non-identity VT-d IOVA, or 0 in GOP fallback or R8 mask mode.
     /// @returns RpcOk on success, or a negative RPC error code.
     public func RegisterImage(
         sessionIdx int32,
@@ -62,6 +66,7 @@ public shared class VulkanCommandProcessor {
         width uint32,
         height uint32,
         strideBytes uint32,
+        pixelFormat uint32,
         byteLen uint64,
         out outImageId uint32,
         out outIova uint64
@@ -71,8 +76,17 @@ public shared class VulkanCommandProcessor {
         if imgVmo == 0UL || width == 0U || height == 0U || width > 4096U || height > 4096U {
             return SipServiceProtocol.RpcErrInvalid
         }
-        let minStride = uint64(width) * 4UL
-        if (strideBytes & 3U) != 0U ||
+        let isBgra = pixelFormat == VulkanCapsuleProtocol.VkFormatB8G8R8A8Unorm
+        let isR8 = pixelFormat == VulkanCapsuleProtocol.VkFormatR8Unorm
+        if !isBgra && !isR8 {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let minStride = if isBgra {
+            uint64(width) * 4UL
+        } else {
+            uint64(width)
+        }
+        if (isBgra && (strideBytes & 3U) != 0U) ||
             uint64(strideBytes) < minStride ||
             (byteLen & 4095UL) != 0UL ||
             byteLen > ImageMapStride {
@@ -108,9 +122,11 @@ public shared class VulkanCommandProcessor {
 
         var resId uint32 = 0U
         var iova uint64 = 0UL
-        if !VirtioGpuDevice.AttachImageResource(uint32(slot), imgVmo, byteLen, width, height, out resId, out iova) {
-            let _ = SipAbi.VmoUnmap(0UL, imgVmo, mapAddr, 0UL, byteLen)
-            return SipServiceProtocol.RpcErrIo
+        if isBgra {
+            if !VirtioGpuDevice.AttachImageResource(uint32(slot), imgVmo, byteLen, width, height, out resId, out iova) {
+                let _ = SipAbi.VmoUnmap(0UL, imgVmo, mapAddr, 0UL, byteLen)
+                return SipServiceProtocol.RpcErrIo
+            }
         }
 
         Active[slot] = 1U
@@ -121,6 +137,7 @@ public shared class VulkanCommandProcessor {
         Width[slot] = width
         Height[slot] = height
         StrideBytes[slot] = strideBytes
+        ImageFormat[slot] = pixelFormat
         IsWritable[slot] = writable
         VirtioResId[slot] = resId
         BoundIova[slot] = iova
@@ -166,6 +183,7 @@ public shared class VulkanCommandProcessor {
         Width[slot] = 0U
         Height[slot] = 0U
         StrideBytes[slot] = 0U
+        ImageFormat[slot] = 0U
         IsWritable[slot] = 0U
         VirtioResId[slot] = 0U
         BoundIova[slot] = 0UL
@@ -212,6 +230,10 @@ public shared class VulkanCommandProcessor {
         var executed uint64 = 0UL
         var activeSlot int32 = -1
         var lastRenderedSlot int32 = -1
+        var scX0 uint32 = 0U
+        var scY0 uint32 = 0U
+        var scX1 uint32 = 0U
+        var scY1 uint32 = 0U
 
         while cursor < cmdByteLen {
             if (cmdByteLen - cursor) < 8UL {
@@ -235,13 +257,20 @@ public shared class VulkanCommandProcessor {
                     return SipServiceProtocol.RpcErrInvalid
                 }
                 let slot = int32(targetId - 1U)
-                if Active[slot] == 0U || OwnerSession[slot] != sessionIdx || IsWritable[slot] == 0U {
+                if Active[slot] == 0U ||
+                    OwnerSession[slot] != sessionIdx ||
+                    IsWritable[slot] == 0U ||
+                    ImageFormat[slot] != VulkanCapsuleProtocol.VkFormatB8G8R8A8Unorm {
                     return SipServiceProtocol.RpcErrDenied
                 }
                 activeSlot = slot
                 lastRenderedSlot = slot
+                scX0 = 0U
+                scY0 = 0U
+                scX1 = Width[slot]
+                scY1 = Height[slot]
                 if loadOp == 1U {
-                    FillRect(slot, 0U, 0U, Width[slot], Height[slot], clearColor)
+                    FillRect(slot, 0U, 0U, Width[slot], Height[slot], clearColor, scX0, scY0, scX1, scY1)
                 }
             } else if cmdType == VulkanCapsuleProtocol.VkCmdClearColorRect {
                 if pktLen != 32UL || activeSlot < 0 {
@@ -252,7 +281,7 @@ public shared class VulkanCommandProcessor {
                 let rw = SipAbi.ReadU32(p + 0x10UL)
                 let rh = SipAbi.ReadU32(p + 0x14UL)
                 let color = SipAbi.ReadU32(p + 0x18UL)
-                FillRect(activeSlot, rx, ry, rw, rh, color)
+                FillRect(activeSlot, rx, ry, rw, rh, color, scX0, scY0, scX1, scY1)
             } else if cmdType == VulkanCapsuleProtocol.VkCmdDrawGradientTriangle {
                 if pktLen != 48UL || activeSlot < 0 {
                     return SipServiceProtocol.RpcErrInvalid
@@ -266,7 +295,7 @@ public shared class VulkanCommandProcessor {
                 let x2 = int32(SipAbi.ReadU32(p + 0x20UL))
                 let y2 = int32(SipAbi.ReadU32(p + 0x24UL))
                 let c2 = SipAbi.ReadU32(p + 0x28UL)
-                RasterizeGradientTriangle(activeSlot, x0, y0, c0, x1, y1, c1, x2, y2, c2)
+                RasterizeGradientTriangle(activeSlot, x0, y0, c0, x1, y1, c1, x2, y2, c2, scX0, scY0, scX1, scY1)
             } else if cmdType == VulkanCapsuleProtocol.VkCmdBlitImage {
                 if pktLen != 40UL || activeSlot < 0 {
                     return SipServiceProtocol.RpcErrInvalid
@@ -283,10 +312,12 @@ public shared class VulkanCommandProcessor {
                     return SipServiceProtocol.RpcErrInvalid
                 }
                 let srcSlot = int32(srcId - 1U)
-                if Active[srcSlot] == 0U || OwnerSession[srcSlot] != sessionIdx {
+                if Active[srcSlot] == 0U ||
+                    OwnerSession[srcSlot] != sessionIdx ||
+                    ImageFormat[srcSlot] != VulkanCapsuleProtocol.VkFormatB8G8R8A8Unorm {
                     return SipServiceProtocol.RpcErrDenied
                 }
-                BlitImageRegion(srcSlot, activeSlot, blendMode, srcX, srcY, dstX, dstY, bw, bh)
+                BlitImageRegion(srcSlot, activeSlot, blendMode, srcX, srcY, dstX, dstY, bw, bh, scX0, scY0, scX1, scY1)
             } else if cmdType == VulkanCapsuleProtocol.VkCmdComputeXorPattern {
                 if pktLen != 32UL || activeSlot < 0 {
                     return SipServiceProtocol.RpcErrInvalid
@@ -296,7 +327,7 @@ public shared class VulkanCommandProcessor {
                 let rw = SipAbi.ReadU32(p + 0x10UL)
                 let rh = SipAbi.ReadU32(p + 0x14UL)
                 let seedMask = SipAbi.ReadU32(p + 0x18UL)
-                ComputeXorTile(activeSlot, rx, ry, rw, rh, seedMask)
+                ComputeXorTile(activeSlot, rx, ry, rw, rh, seedMask, scX0, scY0, scX1, scY1)
             } else if cmdType == VulkanCapsuleProtocol.VkCmdPipelineBarrier {
                 if pktLen != 16UL {
                     return SipServiceProtocol.RpcErrInvalid
@@ -308,6 +339,144 @@ public shared class VulkanCommandProcessor {
                 }
                 SipAbi.MemoryFence()
                 activeSlot = -1
+            } else if cmdType == VulkanCapsuleProtocol.VkCmdSetScissor {
+                if pktLen != 24UL || activeSlot < 0 {
+                    return SipServiceProtocol.RpcErrInvalid
+                }
+                let sx = SipAbi.ReadU32(p + 0x08UL)
+                let sy = SipAbi.ReadU32(p + 0x0CUL)
+                let sw = SipAbi.ReadU32(p + 0x10UL)
+                let sh = SipAbi.ReadU32(p + 0x14UL)
+                let imgW = Width[activeSlot]
+                let imgH = Height[activeSlot]
+                if sw == 0U || sh == 0U {
+                    scX0 = 0U
+                    scY0 = 0U
+                    scX1 = imgW
+                    scY1 = imgH
+                } else {
+                    scX0 = if sx > imgW {
+                        imgW
+                    } else {
+                        sx
+                    }
+                    scY0 = if sy > imgH {
+                        imgH
+                    } else {
+                        sy
+                    }
+                    let endX = uint64(scX0) + uint64(sw)
+                    let endY = uint64(scY0) + uint64(sh)
+                    scX1 = if endX > uint64(imgW) {
+                        imgW
+                    } else {
+                        uint32(endX)
+                    }
+                    scY1 = if endY > uint64(imgH) {
+                        imgH
+                    } else {
+                        uint32(endY)
+                    }
+                }
+            } else if cmdType == VulkanCapsuleProtocol.VkCmdDrawRoundedRect {
+                if pktLen != 48UL || activeSlot < 0 {
+                    return SipServiceProtocol.RpcErrInvalid
+                }
+                VulkanUiPrimitives.DrawRoundedRect(
+                    MappedVirt[activeSlot],
+                    uint64(StrideBytes[activeSlot]),
+                    scX0,
+                    scY0,
+                    scX1,
+                    scY1,
+                    int32(SipAbi.ReadU32(p + 0x08UL)),
+                    int32(SipAbi.ReadU32(p + 0x0CUL)),
+                    SipAbi.ReadU32(p + 0x10UL),
+                    SipAbi.ReadU32(p + 0x14UL),
+                    SipAbi.ReadU32(p + 0x18UL),
+                    SipAbi.ReadU32(p + 0x1CUL),
+                    SipAbi.ReadU32(p + 0x20UL),
+                    SipAbi.ReadU32(p + 0x24UL),
+                    SipAbi.ReadU32(p + 0x28UL)
+                )
+            } else if cmdType == VulkanCapsuleProtocol.VkCmdDrawBoxShadow {
+                if pktLen != 48UL || activeSlot < 0 {
+                    return SipServiceProtocol.RpcErrInvalid
+                }
+                let packedOff = SipAbi.ReadU32(p + 0x28UL)
+                let offX = int32(int16(packedOff & 0xFFFFU))
+                let offY = int32(int16(packedOff >> 16))
+                VulkanUiPrimitives.DrawBoxShadow(
+                    MappedVirt[activeSlot],
+                    uint64(StrideBytes[activeSlot]),
+                    scX0,
+                    scY0,
+                    scX1,
+                    scY1,
+                    int32(SipAbi.ReadU32(p + 0x08UL)),
+                    int32(SipAbi.ReadU32(p + 0x0CUL)),
+                    SipAbi.ReadU32(p + 0x10UL),
+                    SipAbi.ReadU32(p + 0x14UL),
+                    SipAbi.ReadU32(p + 0x18UL),
+                    SipAbi.ReadU32(p + 0x1CUL),
+                    int32(SipAbi.ReadU32(p + 0x20UL)),
+                    SipAbi.ReadU32(p + 0x24UL),
+                    offX,
+                    offY
+                )
+            } else if cmdType == VulkanCapsuleProtocol.VkCmdDrawLinearGradientRect {
+                if pktLen != 48UL || activeSlot < 0 {
+                    return SipServiceProtocol.RpcErrInvalid
+                }
+                VulkanUiPrimitives.DrawLinearGradientRect(
+                    MappedVirt[activeSlot],
+                    uint64(StrideBytes[activeSlot]),
+                    scX0,
+                    scY0,
+                    scX1,
+                    scY1,
+                    int32(SipAbi.ReadU32(p + 0x08UL)),
+                    int32(SipAbi.ReadU32(p + 0x0CUL)),
+                    SipAbi.ReadU32(p + 0x10UL),
+                    SipAbi.ReadU32(p + 0x14UL),
+                    SipAbi.ReadU32(p + 0x18UL),
+                    SipAbi.ReadU32(p + 0x1CUL),
+                    SipAbi.ReadU32(p + 0x20UL),
+                    SipAbi.ReadU32(p + 0x24UL)
+                )
+            } else if cmdType == VulkanCapsuleProtocol.VkCmdBlitAlphaMask {
+                if pktLen != 40UL || activeSlot < 0 {
+                    return SipServiceProtocol.RpcErrInvalid
+                }
+                let srcId = SipAbi.ReadU32(p + 0x08UL)
+                if srcId == 0U || srcId > uint32(MaxImages) {
+                    return SipServiceProtocol.RpcErrInvalid
+                }
+                let srcSlot = int32(srcId - 1U)
+                if Active[srcSlot] == 0U ||
+                    OwnerSession[srcSlot] != sessionIdx ||
+                    ImageFormat[srcSlot] != VulkanCapsuleProtocol.VkFormatR8Unorm {
+                    return SipServiceProtocol.RpcErrDenied
+                }
+                VulkanUiPrimitives.BlitAlphaMask(
+                    MappedVirt[srcSlot],
+                    Width[srcSlot],
+                    Height[srcSlot],
+                    uint64(StrideBytes[srcSlot]),
+                    MappedVirt[activeSlot],
+                    uint64(StrideBytes[activeSlot]),
+                    scX0,
+                    scY0,
+                    scX1,
+                    scY1,
+                    SipAbi.ReadU32(p + 0x10UL),
+                    SipAbi.ReadU32(p + 0x14UL),
+                    int32(SipAbi.ReadU32(p + 0x18UL)),
+                    int32(SipAbi.ReadU32(p + 0x1CUL)),
+                    SipAbi.ReadU32(p + 0x20UL),
+                    SipAbi.ReadU32(p + 0x24UL),
+                    SipAbi.ReadU32(p + 0x0CUL)
+                )
             } else {
                 return SipServiceProtocol.RpcErrInvalid
             }
@@ -328,53 +497,100 @@ public shared class VulkanCommandProcessor {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Fills a clipped axis-aligned rectangle in target image <paramref name="slot"/> with <paramref name="colorBgra"/> using 64-bit REP STOSQ stores.
+    /// Fills a scissor-clipped axis-aligned rectangle in target image <paramref name="slot"/> with <paramref name="colorBgra"/> using 64-bit REP STOSQ stores.
     /// @param slot Zero-based registered target image slot.
     /// @param x Left X pixel coordinate.
     /// @param y Top Y pixel coordinate.
     /// @param w Rectangle width in pixels.
     /// @param h Rectangle height in pixels.
     /// @param colorBgra 32-bit B8G8R8A8 color value.
-    private func FillRect(slot int32, x uint32, y uint32, w uint32, h uint32, colorBgra uint32) void {
+    /// @param scX0 Active scissor inclusive left X bound.
+    /// @param scY0 Active scissor inclusive top Y bound.
+    /// @param scX1 Active scissor exclusive right X bound.
+    /// @param scY1 Active scissor exclusive bottom Y bound.
+    private func FillRect(
+        slot int32,
+        x uint32,
+        y uint32,
+        w uint32,
+        h uint32,
+        colorBgra uint32,
+        scX0 uint32,
+        scY0 uint32,
+        scX1 uint32,
+        scY1 uint32
+    ) void {
         let imgW = Width[slot]
         let imgH = Height[slot]
-        if x >= imgW || y >= imgH || w == 0U || h == 0U {
+        if w == 0U || h == 0U || scX0 >= scX1 || scY0 >= scY1 {
             return
         }
-        var endX = x + w
-        if endX > imgW || endX < x {
-            endX = imgW
+        let startX = if x > scX0 {
+            x
+        } else {
+            scX0
         }
-        var endY = y + h
-        if endY > imgH || endY < y {
-            endY = imgH
+        let startY = if y > scY0 {
+            y
+        } else {
+            scY0
+        }
+        let rawEndX = uint64(x) + uint64(w)
+        let rawEndY = uint64(y) + uint64(h)
+        let endX = if rawEndX > uint64(scX1) {
+            scX1
+        } else {
+            uint32(rawEndX)
+        }
+        let endY = if rawEndY > uint64(scY1) {
+            scY1
+        } else {
+            uint32(rawEndY)
+        }
+        if startX >= endX || startY >= endY {
+            return
         }
         let baseVirt = MappedVirt[slot]
         let stride = uint64(StrideBytes[slot])
-        let fillW = uint64(endX - x)
-        if x == 0U && endX == imgW && stride == (uint64(imgW) * 4UL) {
-            SipAbi.FillU32(baseVirt + (uint64(y) * stride), colorBgra, uint64(endY - y) * fillW)
+        let fillW = uint64(endX - startX)
+        if startX == 0U && endX == imgW && stride == (uint64(imgW) * 4UL) {
+            SipAbi.FillU32(baseVirt + (uint64(startY) * stride), colorBgra, uint64(endY - startY) * fillW)
             return
         }
-        let xOff = uint64(x) * 4UL
-        var py = y
+        let xOff = uint64(startX) * 4UL
+        var py = startY
         while py < endY {
             SipAbi.FillU32(baseVirt + (uint64(py) * stride) + xOff, colorBgra, fillW)
             py = py + 1U
         }
     }
 
-    /// Fills a clipped tile with a deterministic compute-style XOR pattern.
+    /// Fills a scissor-clipped tile with a deterministic compute-style XOR pattern.
     /// @param slot Zero-based registered target image slot.
     /// @param x Region left X coordinate.
     /// @param y Region top Y coordinate.
     /// @param w Region width in pixels.
     /// @param h Region height in pixels.
     /// @param seedMask Deterministic 32-bit bias.
-    private func ComputeXorTile(slot int32, x uint32, y uint32, w uint32, h uint32, seedMask uint32) void {
+    /// @param scX0 Active scissor inclusive left X bound.
+    /// @param scY0 Active scissor inclusive top Y bound.
+    /// @param scX1 Active scissor exclusive right X bound.
+    /// @param scY1 Active scissor exclusive bottom Y bound.
+    private func ComputeXorTile(
+        slot int32,
+        x uint32,
+        y uint32,
+        w uint32,
+        h uint32,
+        seedMask uint32,
+        scX0 uint32,
+        scY0 uint32,
+        scX1 uint32,
+        scY1 uint32
+    ) void {
         let imgW = Width[slot]
         let imgH = Height[slot]
-        if x >= imgW || y >= imgH || w == 0U || h == 0U {
+        if x >= imgW || y >= imgH || w == 0U || h == 0U || scX0 >= scX1 || scY0 >= scY1 {
             return
         }
         let remW = uint64(imgW - x)
@@ -389,26 +605,51 @@ public shared class VulkanCommandProcessor {
         } else {
             h
         }
+        let startX = if x > scX0 {
+            x
+        } else {
+            scX0
+        }
+        let startY = if y > scY0 {
+            y
+        } else {
+            scY0
+        }
+        let endX = if (x + copyW) < scX1 {
+            x + copyW
+        } else {
+            scX1
+        }
+        let endY = if (y + copyH) < scY1 {
+            y + copyH
+        } else {
+            scY1
+        }
+        if startX >= endX || startY >= endY {
+            return
+        }
         let baseVirt = MappedVirt[slot]
         let stride = uint64(StrideBytes[slot])
-        var dy uint32 = 0U
-        while dy < copyH {
-            let rowPtr = baseVirt + (uint64(y + dy) * stride) + (uint64(x) * 4UL)
-            var dx uint32 = 0U
-            while dx < copyW {
+        var py = startY
+        while py < endY {
+            let dy = py - y
+            let rowPtr = baseVirt + (uint64(py) * stride)
+            var px = startX
+            while px < endX {
+                let dx = px - x
                 let val = (((dx ^ dy) * 7U) + seedMask) & 0xFFU
                 let r = val & 0x7FU
                 let g = (val * 3U) & 0x7FU
                 let b = (val * 5U) & 0xFFU
                 let bgra = 0xFF000000U | (r << 16) | (g << 8) | b
-                SipAbi.WriteU32(rowPtr + (uint64(dx) * 4UL), bgra)
-                dx = dx + 1U
+                SipAbi.WriteU32(rowPtr + (uint64(px) * 4UL), bgra)
+                px = px + 1U
             }
-            dy = dy + 1U
+            py = py + 1U
         }
     }
 
-    /// Rasterizes a deterministic integer-barycentric gradient triangle into target image <paramref name="slot"/>.
+    /// Rasterizes a scissor-clipped deterministic integer-barycentric gradient triangle into target image <paramref name="slot"/>.
     /// @param slot Zero-based registered target image slot.
     /// @param inX0 First vertex X coordinate.
     /// @param inY0 First vertex Y coordinate.
@@ -419,6 +660,10 @@ public shared class VulkanCommandProcessor {
     /// @param inX2 Third vertex X coordinate.
     /// @param inY2 Third vertex Y coordinate.
     /// @param inC2 Third vertex B8G8R8A8 color.
+    /// @param scX0 Active scissor inclusive left X bound.
+    /// @param scY0 Active scissor inclusive top Y bound.
+    /// @param scX1 Active scissor exclusive right X bound.
+    /// @param scY1 Active scissor exclusive bottom Y bound.
     private func RasterizeGradientTriangle(
         slot int32,
         inX0 int32,
@@ -429,7 +674,11 @@ public shared class VulkanCommandProcessor {
         inC1 uint32,
         inX2 int32,
         inY2 int32,
-        inC2 uint32
+        inC2 uint32,
+        scX0 uint32,
+        scY0 uint32,
+        scX1 uint32,
+        scY1 uint32
     ) void {
         let x0 = inX0
         let y0 = inY0
@@ -491,13 +740,15 @@ public shared class VulkanCommandProcessor {
             maxY = y2
         }
 
-        let limX = int32(Width[slot]) - 1
-        let limY = int32(Height[slot]) - 1
-        if minX < 0 {
-            minX = 0
+        let limX = int32(scX1) - 1
+        let limY = int32(scY1) - 1
+        let clipMinX = int32(scX0)
+        let clipMinY = int32(scY0)
+        if minX < clipMinX {
+            minX = clipMinX
         }
-        if minY < 0 {
-            minY = 0
+        if minY < clipMinY {
+            minY = clipMinY
         }
         if maxX > limX {
             maxX = limX
@@ -567,16 +818,20 @@ public shared class VulkanCommandProcessor {
         }
     }
 
-    /// Blits a clipped rectangle from <paramref name="srcSlot"/> into <paramref name="dstSlot"/> using opaque copy or SrcOver alpha blending.
+    /// Blits a scissor-clipped rectangle from <paramref name="srcSlot"/> into <paramref name="dstSlot"/> using opaque, SrcOver, or premultiplied blending.
     /// @param srcSlot Zero-based source image slot.
     /// @param dstSlot Zero-based destination image slot.
-    /// @param blendMode Zero for opaque row copy, or 1 for SrcOver alpha blend.
+    /// @param blendMode Zero for opaque row copy, 1 for straight SrcOver alpha blend, or 2 for premultiplied SrcOver.
     /// @param srcX Source region left X coordinate.
     /// @param srcY Source region top Y coordinate.
     /// @param dstX Destination region left X coordinate.
     /// @param dstY Destination region top Y coordinate.
     /// @param w Blit width in pixels.
     /// @param h Blit height in pixels.
+    /// @param scX0 Active scissor inclusive left X bound.
+    /// @param scY0 Active scissor inclusive top Y bound.
+    /// @param scX1 Active scissor exclusive right X bound.
+    /// @param scY1 Active scissor exclusive bottom Y bound.
     private func BlitImageRegion(
         srcSlot int32,
         dstSlot int32,
@@ -586,13 +841,17 @@ public shared class VulkanCommandProcessor {
         dstX uint32,
         dstY uint32,
         w uint32,
-        h uint32
+        h uint32,
+        scX0 uint32,
+        scY0 uint32,
+        scX1 uint32,
+        scY1 uint32
     ) void {
         let sW = Width[srcSlot]
         let sH = Height[srcSlot]
         let dW = Width[dstSlot]
         let dH = Height[dstSlot]
-        if srcX >= sW || srcY >= sH || dstX >= dW || dstY >= dH || w == 0U || h == 0U {
+        if srcX >= sW || srcY >= sH || dstX >= dW || dstY >= dH || w == 0U || h == 0U || scX0 >= scX1 || scY0 >= scY1 {
             return
         }
 
@@ -615,19 +874,44 @@ public shared class VulkanCommandProcessor {
         if copyH > remDstH {
             copyH = remDstH
         }
-        if copyW == 0UL || copyH == 0UL {
+
+        let clipDstX0 = if dstX > scX0 {
+            dstX
+        } else {
+            scX0
+        }
+        let clipDstY0 = if dstY > scY0 {
+            dstY
+        } else {
+            scY0
+        }
+        let rawDstX1 = uint64(dstX) + copyW
+        let rawDstY1 = uint64(dstY) + copyH
+        let clipDstX1 = if rawDstX1 < uint64(scX1) {
+            uint32(rawDstX1)
+        } else {
+            scX1
+        }
+        let clipDstY1 = if rawDstY1 < uint64(scY1) {
+            uint32(rawDstY1)
+        } else {
+            scY1
+        }
+        if clipDstX0 >= clipDstX1 || clipDstY0 >= clipDstY1 {
             return
         }
 
-        let copyW32 = uint32(copyW)
-        let copyH32 = uint32(copyH)
+        let adjSrcX = srcX + (clipDstX0 - dstX)
+        let adjSrcY = srcY + (clipDstY0 - dstY)
+        let copyW32 = clipDstX1 - clipDstX0
+        let copyH32 = clipDstY1 - clipDstY0
         let srcBase = MappedVirt[srcSlot]
         let dstBase = MappedVirt[dstSlot]
         let srcStride = uint64(StrideBytes[srcSlot])
         let dstStride = uint64(StrideBytes[dstSlot])
-        let rowBytes = copyW * 4UL
-        let reverseRows = srcSlot == dstSlot && dstY > srcY
-        let reverseCols = srcSlot == dstSlot && dstY == srcY && dstX > srcX
+        let rowBytes = uint64(copyW32) * 4UL
+        let reverseRows = srcSlot == dstSlot && clipDstY0 > adjSrcY
+        let reverseCols = srcSlot == dstSlot && clipDstY0 == adjSrcY && clipDstX0 > adjSrcX
 
         var step uint32 = 0U
         while step < copyH32 {
@@ -636,16 +920,56 @@ public shared class VulkanCommandProcessor {
             } else {
                 step
             }
-            let sRow = srcBase + (uint64(srcY + row) * srcStride) + (uint64(srcX) * 4UL)
-            let dRow = dstBase + (uint64(dstY + row) * dstStride) + (uint64(dstX) * 4UL)
-            if blendMode == 0U && !reverseCols {
+            let sRow = srcBase + (uint64(adjSrcY + row) * srcStride) + (uint64(adjSrcX) * 4UL)
+            let dRow = dstBase + (uint64(clipDstY0 + row) * dstStride) + (uint64(clipDstX0) * 4UL)
+            if blendMode == VulkanCapsuleProtocol.VkBlendOpaque && !reverseCols {
                 SipAbi.MemCopy(dRow, sRow, rowBytes)
-            } else if blendMode == 0U {
+            } else if blendMode == VulkanCapsuleProtocol.VkBlendOpaque {
                 var cStep uint32 = 0U
                 while cStep < copyW32 {
                     let col = (copyW32 - 1U) - cStep
                     let px = SipAbi.ReadU32(sRow + (uint64(col) * 4UL))
                     SipAbi.WriteU32(dRow + (uint64(col) * 4UL), px)
+                    cStep = cStep + 1U
+                }
+            } else if blendMode == VulkanCapsuleProtocol.VkBlendPremultiplied {
+                var cStep uint32 = 0U
+                while cStep < copyW32 {
+                    let col = if reverseCols {
+                        (copyW32 - 1U) - cStep
+                    } else {
+                        cStep
+                    }
+                    let sPx = SipAbi.ReadU32(sRow + (uint64(col) * 4UL))
+                    let a = (sPx >> 24) & 0xFFU
+                    if a == 255U {
+                        SipAbi.WriteU32(dRow + (uint64(col) * 4UL), sPx)
+                    } else if a > 0U || (sPx & 0x00FFFFFFU) != 0U {
+                        let dPx = SipAbi.ReadU32(dRow + (uint64(col) * 4UL))
+                        let invA = 255U - a
+                        let sb = sPx & 0xFFU
+                        let sg = (sPx >> 8) & 0xFFU
+                        let sr = (sPx >> 16) & 0xFFU
+                        let obRaw = sb + (((dPx & 0xFFU) * invA) / 255U)
+                        let ogRaw = sg + ((((dPx >> 8) & 0xFFU) * invA) / 255U)
+                        let orRaw = sr + ((((dPx >> 16) & 0xFFU) * invA) / 255U)
+                        let ob = if obRaw > 255U {
+                            255U
+                        } else {
+                            obRaw
+                        }
+                        let og = if ogRaw > 255U {
+                            255U
+                        } else {
+                            ogRaw
+                        }
+                        let orv = if orRaw > 255U {
+                            255U
+                        } else {
+                            orRaw
+                        }
+                        SipAbi.WriteU32(dRow + (uint64(col) * 4UL), 0xFF000000U | (orv << 16) | (og << 8) | ob)
+                    }
                     cStep = cStep + 1U
                 }
             } else {

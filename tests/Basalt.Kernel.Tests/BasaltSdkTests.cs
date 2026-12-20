@@ -337,6 +337,69 @@ namespace Basalt.Kernel.Tests
                 0x000000010000002AUL);
             BasaltGpuDeviceInfo vendorInfo = BasaltGpuDeviceInfo.FromRpcReply(vendorReply);
             Assert(vendorInfo.VendorId == 0x1002 && vendorInfo.DeviceId == 0x5159 && vendorInfo.BackendKind == VulkanCapsuleProtocol.GpuBackendVendorPcie && vendorInfo.DmaCommandCount == 0x000000010000002AUL && vendorInfo.MsixInterruptCount == 0U, "GpuDeviceInfo VendorPCIe unpacking mismatch");
+
+            VerifyPhase2UiPrimitivesAndCanvas();
+        }
+
+        /// <summary>Verifies Phase 2 GPU/compositor protocol constants and `BasaltDesktopCanvas` SDF rounded-rect, gradient, and AA text rasterization.</summary>
+        private static void VerifyPhase2UiPrimitivesAndCanvas()
+        {
+            Assert(VulkanCapsuleProtocol.VkFormatR8Unorm == 9U, "VkFormatR8Unorm must equal VkFormat R8_UNORM (9)");
+            Assert(VulkanCapsuleProtocol.VkBlendPremultiplied == 2U, "VkBlendPremultiplied constant mismatch");
+            Assert(VulkanCapsuleProtocol.VkCmdSetScissor == 8U && VulkanCapsuleProtocol.VkCmdBlitAlphaMask == 12U, "Phase 2 GPU command opcode range mismatch");
+            Assert(VulkanCapsuleProtocol.CompOpSetWindowTitle == 18U && VulkanCapsuleProtocol.CompOpSetTheme == 19U, "Phase 2 compositor opcode range mismatch");
+            Assert(VulkanCapsuleProtocol.CompThemeSlateDark == 0U && VulkanCapsuleProtocol.CompThemeGraphiteLight == 2U, "Phase 2 theme preset range mismatch");
+
+            const uint bg = 0xFF000000U;
+            const uint fill = 0xFF204080U;
+            const uint border = 0xFFFFFFFFU;
+            var pixels = new uint[32 * 32];
+            for (int i = 0; i < pixels.Length; i++)
+            {
+                pixels[i] = bg;
+            }
+            BasaltDesktopCanvas.FillRoundedRect(pixels, 32U, 32U, 0, 0, 32U, 32U, 8U, 2U, fill, border);
+            Assert(pixels[0] == bg, "Rounded rect outer corner (0,0) must stay untouched background");
+            Assert(pixels[(16 * 32) + 16] == fill, "Rounded rect interior center must equal fill color");
+            Assert(pixels[(16 * 32) + 0] == border, "Rounded rect left border midpoint must equal border color");
+            Assert(pixels[(2 * 32) + 2] != bg && pixels[(2 * 32) + 2] != fill, "Rounded rect corner arc must produce border or AA coverage");
+
+            var grad = new uint[16 * 16];
+            for (int i = 0; i < grad.Length; i++)
+            {
+                grad[i] = bg;
+            }
+            BasaltDesktopCanvas.FillLinearGradientRect(grad, 16U, 16U, 0, 0, 16U, 16U, 0xFF000000U, 0xFFFFFFFFU, horizontal: false);
+            Assert(grad[0] == 0xFF000000U, "Vertical gradient top row must equal start color");
+            Assert(grad[(15 * 16) + 8] == 0xFFFFFFFFU, "Vertical gradient bottom row must equal end color");
+            uint midR = (grad[(8 * 16) + 8] >> 16) & 0xFFU;
+            Assert(midR >= 120U && midR <= 150U, $"Vertical gradient midpoint red out of range: {midR}");
+
+            BasaltDesktopCanvas.FillLinearGradientRect(grad, 16U, 16U, 0, 0, 16U, 16U, 0xFF102030U, 0xFF90A0B0U, horizontal: true);
+            Assert(grad[0] == 0xFF102030U && grad[15] == 0xFF90A0B0U, "Horizontal gradient endpoints mismatch");
+
+            var textBuf = new uint[32 * 24];
+            for (int i = 0; i < textBuf.Length; i++)
+            {
+                textBuf[i] = bg;
+            }
+            BasaltDesktopCanvas.DrawTextAa(textBuf, 32U, 24U, 2, 2, "AX", 0xFFFFFFFFU, scale: 2U);
+            int fullPixels = 0;
+            int aaPixels = 0;
+            for (int i = 0; i < textBuf.Length; i++)
+            {
+                uint r = (textBuf[i] >> 16) & 0xFFU;
+                if (r >= 220U)
+                {
+                    fullPixels++;
+                }
+                else if (r > 20U)
+                {
+                    aaPixels++;
+                }
+            }
+            Assert(fullPixels > 20, $"AA text must emit foreground stroke pixels (got {fullPixels})");
+            Assert(aaPixels > 0, "AA text on diagonal glyphs AX must emit intermediate anti-aliased pixels");
         }
 
         /// <summary>Verifies `basalt-sdk` template scaffolding, `basalt.pkg.json` validation, hybrid keygen, and deterministic `.bpkg` v2 packing and re-signing.</summary>

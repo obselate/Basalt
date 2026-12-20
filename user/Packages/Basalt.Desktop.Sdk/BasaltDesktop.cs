@@ -564,6 +564,19 @@ namespace Basalt.Desktop.Sdk
             return _compSession.Call(VulkanCapsuleProtocol.CompOpFocusWindow, 0U, _windowId).Status;
         }
 
+        /// <summary>Updates the inline ASCII title displayed in this window's compositor title bar.</summary>
+        /// <param name="title">ASCII title string (up to 16 characters).</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int SetTitle(string title)
+        {
+            if (_windowId == 0U || _compSession == null || !_compSession.IsConnected)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            BasaltDesktopWire.PackTitleAscii(title, out ulong title0, out ulong title1);
+            return _compSession.Call(VulkanCapsuleProtocol.CompOpSetWindowTitle, 0U, _windowId, title0, title1).Status;
+        }
+
         /// <summary>Destroys the window on `UI.COMP`, unmaps any owned swapchain VMO, and releases virtual address space.</summary>
         public void Dispose()
         {
@@ -1030,6 +1043,18 @@ namespace Basalt.Desktop.Sdk
                 return SipServiceProtocol.RpcErrInvalid;
             }
             return _session.Call(VulkanCapsuleProtocol.CompOpPresentDesktop, presentFlags).Status;
+        }
+
+        /// <summary>Switches the active interactive desktop chrome theme preset on `UI.COMP`.</summary>
+        /// <param name="themeId">Theme preset identifier (`VulkanCapsuleProtocol.CompTheme*`).</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int SetTheme(uint themeId)
+        {
+            if (_session == null || !_session.IsConnected)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            return _session.Call(VulkanCapsuleProtocol.CompOpSetTheme, 0U, themeId).Status;
         }
 
         /// <summary>Delivers a pointer position and button state update to `UI.COMP` for hit-testing, focus, and client event routing.</summary>
