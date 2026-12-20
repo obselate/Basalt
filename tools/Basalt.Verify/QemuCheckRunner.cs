@@ -188,8 +188,9 @@ namespace Basalt.Verify
         /// <param name="attachVirtioGpu">True to attach a modern virtio-gpu-pci endpoint behind Intel VT-d (iommu_platform=on).</param>
         /// <param name="attachIoPeripherals">True to attach xHCI USB keyboard/mouse, virtio-net-pci behind VT-d, QMP socket, and host L2 UDP peer.</param>
         /// <param name="enableAmdVi">True to enable q35 split irqchip and amd-iommu with intremap, dma-remap, and xtsup.</param>
+        /// <param name="allowExit67">True when a non-zero Supervisor qualification sentinel exit code (67) is permitted and verified via telemetry.</param>
         /// <returns>Complete captured COM1 serial output.</returns>
-        private static string LaunchQemuAndReadSerial(string repoRoot, string runMode, bool attachNvme, bool enableVtd, int timeoutMs = 20000, bool attachVirtioGpu = false, bool attachIoPeripherals = false, bool enableAmdVi = false)
+        internal static string LaunchQemuAndReadSerial(string repoRoot, string runMode, bool attachNvme, bool enableVtd, int timeoutMs = 20000, bool attachVirtioGpu = false, bool attachIoPeripherals = false, bool enableAmdVi = false, bool allowExit67 = false)
         {
             using QemuIoPeerHarness? ioHarness = attachIoPeripherals ? new QemuIoPeerHarness(repoRoot) : null;
             string espImg = Path.Combine(repoRoot, "artifacts", "basalt-esp.img");
@@ -330,7 +331,7 @@ namespace Basalt.Verify
                 Console.Error.WriteLine(stderrBuf.ToString());
             }
 
-            if (proc.ExitCode != 33)
+            if (proc.ExitCode != 33 && (!allowExit67 || proc.ExitCode != 67))
             {
                 Console.Error.WriteLine(serialOutput);
                 throw new InvalidOperationException($"QEMU {runMode} expected exit code 33, got {proc.ExitCode}");

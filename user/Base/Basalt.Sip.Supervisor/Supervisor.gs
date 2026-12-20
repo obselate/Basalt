@@ -389,6 +389,7 @@ public shared class SupervisorProgram {
         var frameP100Us uint64 = 0UL
         if !ServiceBus.BootAndVerifyServices(
             bootInfoVaddr,
+            serviceEp,
             seed,
             resultVaddr,
             out svcBusOk,

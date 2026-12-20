@@ -74,6 +74,10 @@ public shared class QuotaAndFairnessCheck {
     /// @param workerKind Role selector constant (WorkerCpuHog..WorkerPingPongB).
     @UnmanagedCallersOnly(EntryPoint = "QuotaCheckWorkerEntry")
     public func WorkerEntry(workerKind uint64) void {
+        if workerKind >= 100UL {
+            LoadTierPerfBenchmark.WorkerEntry(workerKind)
+            return
+        }
         let _ = SipAbi.AtomicAddU64(SharedBase + 0x08UL, 1UL)
         let quantum = SipAbi.ReadU64(SharedBase + 0x40UL)
 

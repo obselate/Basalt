@@ -181,6 +181,28 @@ public shared class KernelTelemetryClient {
         AppendLiteral(status)
     }
 
+    /// Begins a structured @EVENT telemetry record with a load-tier suffix appended to <paramref name="gate"/> so per-tier records remain unique.
+    /// @param stage Logical check stage name.
+    /// @param gate Base metric gate identifier.
+    /// @param tier Load tier selector (0=idle, 1=light, 2=heavy).
+    /// @param status Gate status token (pass or fail).
+    public func BeginTierEvent(stage string, gate string, tier uint64, status string) void {
+        _pos = 0UL
+        AppendLiteral("@EVENT stage=")
+        AppendLiteral(stage)
+        AppendLiteral(" gate=")
+        AppendLiteral(gate)
+        if tier == 0UL {
+            AppendLiteral("_idle")
+        } else if tier == 1UL {
+            AppendLiteral("_light")
+        } else {
+            AppendLiteral("_heavy")
+        }
+        AppendLiteral(" status=")
+        AppendLiteral(status)
+    }
+
     /// Appends a decimal key=value field to the active @EVENT record.
     /// @param key Field name.
     /// @param val Unsigned 64-bit decimal value.

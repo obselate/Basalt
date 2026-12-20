@@ -1,6 +1,7 @@
-package Basalt.Sip.Shell
+package Basalt.Sip.SystemQualification
 
 import Basalt.Sip.Common
+import Basalt.Sip.Shell
 
 /// Runs concurrent multi-threaded Linux ELF64 and Windows PE32+ Vulkan guest apps in shared PICOHOST.EXE sandboxes and checks rogue Pico-process fault containment.
 public shared class ElfPeGuestRunner {

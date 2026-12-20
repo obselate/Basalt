@@ -1,7 +1,8 @@
-package Basalt.Sip.Shell
+package Basalt.Sip.SystemQualification
 
 import Basalt.Sip.Common
 import Basalt.Sip.Heap
+import Basalt.Sip.Shell
 
 /// Connects to GPU.VK and UI.COMP, renders two native Vulkan windows, exercises GPU driver crash recovery, and verifies GOP scanout parity.
 public shared class CompositorWindowClient {

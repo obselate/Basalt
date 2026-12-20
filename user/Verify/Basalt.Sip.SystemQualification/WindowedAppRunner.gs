@@ -1,6 +1,7 @@
-package Basalt.Sip.Shell
+package Basalt.Sip.SystemQualification
 
 import Basalt.Sip.Common
+import Basalt.Sip.Shell
 
 /// Runs concurrent C and Rust windowed desktop applications across shared PICOHOST.EXE sandboxes and verifies cold NVMe persistence.
 public shared class WindowedAppRunner {

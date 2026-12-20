@@ -1,6 +1,7 @@
-package Basalt.Sip.Shell
+package Basalt.Sip.SystemQualification
 
 import Basalt.Sip.Common
+import Basalt.Sip.Shell
 
 /// End-to-end Ring-3 qualification runner and simulated WPA2-Personal access point verifying the `basalt.iwlwifi` (`SVC.WIFI`) package over HTTPS install, 802.11 Beacon/Auth/Assoc, EAPOL 4-Way Handshake, tamper rejection, CCMP-128 unicast/broadcast data path, replay rejection, and clean removal.
 public shared class WifiPackageRunner {

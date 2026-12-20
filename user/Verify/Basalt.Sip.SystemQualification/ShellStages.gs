@@ -1,6 +1,7 @@
-package Basalt.Sip.Shell
+package Basalt.Sip.SystemQualification
 
 import Basalt.Sip.Common
+import Basalt.Sip.Shell
 
 /// Pipeline stage querying SUP.DIR for registered services and emitting typed <see cref="ServiceRecordObject"/> items.
 public class SvcListStage : IShellStage {
