@@ -582,6 +582,34 @@ namespace Basalt.Sdk
             _running = false;
         }
 
+        /// <summary>Sends a deferred RPC reply to active client <paramref name="clientSlot"/> for correlation ID <paramref name="requestId"/>.</summary>
+        /// <param name="clientSlot">Zero-based client session slot index.</param>
+        /// <param name="requestId">Original request correlation ID from <see cref="ServiceRequest.RequestId"/>.</param>
+        /// <param name="reply">Completed four-word RPC reply.</param>
+        /// <returns>True when the client slot is still open and the response was written and signaled.</returns>
+        public bool TrySendReply(int clientSlot, ulong requestId, RpcReply reply)
+        {
+            if (clientSlot < 0 || clientSlot >= _clientEps.Length || reply.IsDeferred)
+            {
+                return false;
+            }
+            ulong ep = _clientEps[clientSlot];
+            ulong ring = _clientRingAddrs[clientSlot];
+            if (ep == 0UL || ring == 0UL)
+            {
+                return false;
+            }
+            return SipServiceProtocol.PushResponseAndSignal(
+                ep,
+                ring,
+                reply.Status,
+                requestId,
+                reply.Res0,
+                reply.Res1,
+                reply.Res2,
+                reply.Res3);
+        }
+
         /// <summary>Runs the O(1) Event Port service loop until shutdown is requested or the Supervisor control channel closes.</summary>
         /// <param name="handler">Application or driver request handler implementation.</param>
         public void Run(IServiceRequestHandler handler)
@@ -949,15 +977,18 @@ namespace Basalt.Sdk
                     callerCaps,
                     isPrivileged);
                 RpcReply reply = handler.HandleRequest(req);
-                _ = SipServiceProtocol.PushResponseAndSignal(
-                    ep,
-                    ring,
-                    reply.Status,
-                    reqId,
-                    reply.Res0,
-                    reply.Res1,
-                    reply.Res2,
-                    reply.Res3);
+                if (!reply.IsDeferred)
+                {
+                    _ = SipServiceProtocol.PushResponseAndSignal(
+                        ep,
+                        ring,
+                        reply.Status,
+                        reqId,
+                        reply.Res0,
+                        reply.Res1,
+                        reply.Res2,
+                        reply.Res3);
+                }
             }
             if (count >= MaxRequestsPerTurn)
             {

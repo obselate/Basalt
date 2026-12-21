@@ -1687,7 +1687,7 @@ public shared class PackageServiceHost {
             return (grantedCaps & BpkgProtocol.CapUiWindow) != 0U
         }
         if targetTag == VulkanCapsuleProtocol.ServiceTagGpuVk {
-            return (grantedCaps & BpkgProtocol.CapPciDisplay) != 0U
+            return (grantedCaps & (BpkgProtocol.CapPciDisplay | BpkgProtocol.CapUiWindow)) != 0U
         }
         if targetTag == InputNetworkProtocol.ServiceTagHidIn {
             return (grantedCaps & BpkgProtocol.CapUsbHid) != 0U

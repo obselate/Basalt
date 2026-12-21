@@ -39,6 +39,12 @@ namespace Basalt.Sdk
 
         /// <summary>Gets a value indicating whether the RPC succeeded (<see cref="Status"/> == 0).</summary>
         public bool IsOk => Status == SipServiceProtocol.RpcOk;
+
+        /// <summary>Gets a value indicating whether this reply is deferred and must not be written to the client ring yet.</summary>
+        public bool IsDeferred => Status == SipServiceProtocol.RpcDeferred;
+
+        /// <summary>Sentinel reply instructing <see cref="BasaltServiceHost"/> to defer sending a response until the handler invokes <see cref="BasaltServiceHost.TrySendReply"/>.</summary>
+        public static RpcReply Deferred => new RpcReply(SipServiceProtocol.RpcDeferred, 0UL, 0UL, 0UL, 0UL);
     }
 
     /// <summary>Safe Ring-3 client wrapper around a 4 KB SPSC IPC channel session brokered through `SUP.DIR`.</summary>
