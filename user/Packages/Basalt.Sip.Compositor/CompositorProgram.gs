@@ -255,6 +255,12 @@ public class CompositorServiceHandler : IServiceRequestHandler, IServiceLifecycl
             } else {
                 status = CompositorScene.SetTheme(uint32(a0 & 0xFFFFFFFFUL))
             }
+        } else if op == VulkanCapsuleProtocol.CompOpQueryDisplayInfo {
+            r0 = (uint64(CompositorScene.ActiveHeight) << 32) | uint64(CompositorScene.ActiveWidth)
+            r1 = (uint64(CompositorScene.RefreshMilliHz) << 32) |
+            ((uint64(CompositorScene.DisplayCount & 0xFFFFU) << 16) | uint64(CompositorScene.UiScale & 0xFFFFU))
+            r2 = CompositorScene.CompositedFrames
+            r3 = CompositorScene.LastPresentTsc
         } else {
             status = SipServiceProtocol.RpcErrInvalid
         }

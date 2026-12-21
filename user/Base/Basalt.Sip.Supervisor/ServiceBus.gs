@@ -2787,6 +2787,30 @@ public shared class ServiceBus {
         return SipServiceProtocol.RpcOk
     }
 
+    /// Queries discovered VirtIO PCIe vendor-specific capabilities for <paramref name="bdf"/> via Ring-0 host command 8 and writes 20 bytes into <paramref name="dstAddr"/>.
+    /// @param bdf Packed 16-bit PCI Bus/Device/Function identifier.
+    /// @param dstAddr Writable 20-byte destination buffer receiving VirtIO capability metadata.
+    public func QueryVirtioCapsForBdf(bdf uint16, dstAddr uint64) void {
+        SipAbi.MemZero(dstAddr, 20UL)
+        if _sysResultVaddr == 0UL || _sysServiceEp == 0UL {
+            return
+        }
+        SipAbi.WriteU64(_sysResultVaddr + 0x178UL, uint64(bdf))
+        SipAbi.MemoryFence()
+        SipAbi.WriteU64(_sysResultVaddr + 0x180UL, 8UL)
+        SipAbi.MemoryFence()
+        while SipAbi.ReadU64(_sysResultVaddr + 0x180UL) != 0UL {
+            var wIdx uint64 = 0UL
+            let _ = SipAbi.WaitSetWait(0UL, _sysServiceEp, 1UL, SipAbi.WaitAny, SipAbi.NoDeadline, out wIdx)
+            SipAbi.MemoryFence()
+        }
+        var i uint64 = 0UL
+        while i < 20UL {
+            SipAbi.WriteU8(dstAddr + i, SipAbi.ReadU8(_sysResultVaddr + 0x400UL + i))
+            i = i + 1UL
+        }
+    }
+
     /// Writes 32-byte registered service descriptors for BLK.NVME, FS.ROOT, GPU.VK, UI.COMP, SUP.DIR, HID.IN, and NET.IP into a caller-transferred output VMO grant.
     /// @param callerDirEp Calling client's directory endpoint handle.
     /// @param outCount Receives the number of 32-byte service records written.

@@ -148,6 +148,30 @@ namespace Basalt.Kernel.Io
 
         /// <summary>Actual Ring-3 mapped aperture byte lengths for BARs 0..5.</summary>
         internal fixed ulong BarMappedBytes[6];
+
+        /// <summary>Bitmask of discovered VirtIO PCIe capabilities (bit 0 common, bit 1 notify, bit 2 device config).</summary>
+        internal byte VirtioCapFlags;
+
+        /// <summary>PCI BAR index hosting the VirtIO common configuration structure, or 0xFF if absent.</summary>
+        internal byte VirtioCommonBar;
+
+        /// <summary>PCI BAR index hosting the VirtIO queue notification structure, or 0xFF if absent.</summary>
+        internal byte VirtioNotifyBar;
+
+        /// <summary>PCI BAR index hosting the VirtIO device-specific configuration structure, or 0xFF if absent.</summary>
+        internal byte VirtioDeviceCfgBar;
+
+        /// <summary>Byte offset of the VirtIO common configuration structure within <see cref="VirtioCommonBar"/>.</summary>
+        internal uint VirtioCommonOffset;
+
+        /// <summary>Byte offset of the VirtIO notification region within <see cref="VirtioNotifyBar"/>.</summary>
+        internal uint VirtioNotifyOffset;
+
+        /// <summary>Stride multiplier in bytes applied to VirtIO queue notify_off indices.</summary>
+        internal uint VirtioNotifyMultiplier;
+
+        /// <summary>Byte offset of the VirtIO device configuration region within <see cref="VirtioDeviceCfgBar"/>.</summary>
+        internal uint VirtioDeviceCfgOffset;
     }
 
     /// <summary>Tracks one active VMO-to-IOVA hardware DMA binding inside a device's IOMMU domain.</summary>

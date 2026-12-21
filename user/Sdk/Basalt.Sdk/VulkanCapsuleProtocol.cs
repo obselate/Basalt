@@ -135,6 +135,12 @@ namespace Basalt.Sip.Common
         /// <summary>GPU.VK RPC opcode importing an existing 4 KB shared timeline semaphore VMO without overwriting its counter.</summary>
         public const uint VkOpImportTimelineSemaphore = 12U;
 
+        /// <summary>GPU.VK RPC opcode querying display geometry, refresh rate, scanout count, scale factor, and last present timestamp.</summary>
+        public const uint VkOpQueryDisplayInfo = 13U;
+
+        /// <summary>GPU.VK RPC opcode returning current VSync sequence and next vblank TSC, or parking until a target sequence presents.</summary>
+        public const uint VkOpWaitVSync = 14U;
+
         /// <summary>Controlled fault-injection opcode triggering deterministic GPUDRV.EXE crash for supervised VT-d respawn verification.</summary>
         public const uint VkOpInjectCrashForTest = 255U;
 
@@ -197,6 +203,9 @@ namespace Basalt.Sip.Common
 
         /// <summary>UI.COMP RPC opcode selecting the active interactive desktop chrome theme preset.</summary>
         public const uint CompOpSetTheme = 19U;
+
+        /// <summary>UI.COMP RPC opcode querying active display dimensions, refresh rate, display count, scale factor, and present sequence.</summary>
+        public const uint CompOpQueryDisplayInfo = 20U;
 
         /// <summary>Built-in dark slate and sky interactive desktop theme preset.</summary>
         public const uint CompThemeSlateDark = 0U;

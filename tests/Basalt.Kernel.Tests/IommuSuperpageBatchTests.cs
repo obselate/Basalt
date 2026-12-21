@@ -17,6 +17,7 @@ namespace Basalt.Kernel.Tests
         internal static void Run(Action resetKernelWorld)
         {
             TestPcieAtsCapabilityLockout(resetKernelWorld);
+            TestVirtioPciCapabilityDiscovery(resetKernelWorld);
             TestSuperpage2MAndAtomicSplitForBackend(resetKernelWorld, IommuBackendKind.IntelVtd);
             TestSuperpage2MAndAtomicSplitForBackend(resetKernelWorld, IommuBackendKind.AmdVi);
             TestSuperpage2MAndAtomicSplitForBackend(resetKernelWorld, IommuBackendKind.ArmSmmuV3);
@@ -77,6 +78,60 @@ namespace Basalt.Kernel.Tests
             PhysicalAllocator.FreeFrame4K(ecamPhys);
             AuditReport audit = KernelAudit.VerifyAll();
             Assert(audit.Passed && audit.FrameAccountingDelta == 0UL, "ATS lockout test leaked frames");
+        }
+
+        /// <summary>Verifies <see cref="PciConfig.ProbeBarsAndCapabilities"/> discovers VirtIO common, notify, and device config capabilities on vendor 0x1AF4.</summary>
+        /// <param name="resetKernelWorld">World reset callback.</param>
+        private static void TestVirtioPciCapabilityDiscovery(Action resetKernelWorld)
+        {
+            resetKernelWorld();
+            ulong ecamPhys = PhysicalAllocator.AllocZeroFrame4K();
+            Assert(ecamPhys != 0UL, "ECAM test frame allocation failed");
+
+            KernelPlatform.WriteMmioU16(ecamPhys + PciConfig.RegVendorId, PciConfig.PciVendorVirtio);
+            KernelPlatform.WriteMmioU16(ecamPhys + PciConfig.RegVendorId + 2u, 0x1050);
+            KernelPlatform.WriteMmioU16(ecamPhys + PciConfig.RegStatus, PciConfig.StatusCapList);
+            KernelPlatform.WriteMmioU8(ecamPhys + PciConfig.RegCapPtr, 0x40);
+
+            KernelPlatform.WriteMmioU8(ecamPhys + 0x40u, PciConfig.CapIdVendorSpecific);
+            KernelPlatform.WriteMmioU8(ecamPhys + 0x41u, 0x50);
+            KernelPlatform.WriteMmioU8(ecamPhys + 0x42u, 16);
+            KernelPlatform.WriteMmioU8(ecamPhys + 0x43u, PciConfig.VirtioPciCapCommonCfg);
+            KernelPlatform.WriteMmioU8(ecamPhys + 0x44u, 2);
+            KernelPlatform.WriteMmioU32(ecamPhys + 0x48u, 0x1000u);
+
+            KernelPlatform.WriteMmioU8(ecamPhys + 0x50u, PciConfig.CapIdVendorSpecific);
+            KernelPlatform.WriteMmioU8(ecamPhys + 0x51u, 0x64);
+            KernelPlatform.WriteMmioU8(ecamPhys + 0x52u, 20);
+            KernelPlatform.WriteMmioU8(ecamPhys + 0x53u, PciConfig.VirtioPciCapNotifyCfg);
+            KernelPlatform.WriteMmioU8(ecamPhys + 0x54u, 2);
+            KernelPlatform.WriteMmioU32(ecamPhys + 0x58u, 0x4000u);
+            KernelPlatform.WriteMmioU32(ecamPhys + 0x60u, 8u);
+
+            KernelPlatform.WriteMmioU8(ecamPhys + 0x64u, PciConfig.CapIdVendorSpecific);
+            KernelPlatform.WriteMmioU8(ecamPhys + 0x65u, 0x00);
+            KernelPlatform.WriteMmioU8(ecamPhys + 0x66u, 16);
+            KernelPlatform.WriteMmioU8(ecamPhys + 0x67u, PciConfig.VirtioPciCapDeviceCfg);
+            KernelPlatform.WriteMmioU8(ecamPhys + 0x68u, 2);
+            KernelPlatform.WriteMmioU32(ecamPhys + 0x6Cu, 0x2000u);
+
+            DeviceDescriptor desc = default;
+            desc.Active = 1u;
+            desc.Segment = 0;
+            desc.Bdf = PciConfig.PackBdf(0, 5, 0);
+            desc.VendorDeviceId = (0x1050u << 16) | PciConfig.PciVendorVirtio;
+            desc.ClassRev = 0x0300_0000u;
+            desc.BarByteSize[2] = 0x8000UL;
+
+            PciConfig.ProbeBarsAndCapabilities(ecamPhys, ref desc);
+            Assert(desc.VirtioCapFlags == 0x07, $"Expected all 3 VirtIO cap bits, got 0x{desc.VirtioCapFlags:X}");
+            Assert(desc.VirtioCommonBar == 2 && desc.VirtioCommonOffset == 0x1000u, "VirtIO COMMON_CFG mismatch");
+            Assert(desc.VirtioNotifyBar == 2 && desc.VirtioNotifyOffset == 0x4000u && desc.VirtioNotifyMultiplier == 8u, "VirtIO NOTIFY_CFG mismatch");
+            Assert(desc.VirtioDeviceCfgBar == 2 && desc.VirtioDeviceCfgOffset == 0x2000u, "VirtIO DEVICE_CFG mismatch");
+
+            PhysicalAllocator.FreeFrame4K(ecamPhys);
+            AuditReport audit = KernelAudit.VerifyAll();
+            Assert(audit.Passed && audit.FrameAccountingDelta == 0UL, "VirtIO capability discovery test leaked frames");
         }
 
         /// <summary>Verifies strict 2 MB superpage qualification, sub-2 MB 4 KB fallback, unaligned IOVA rejection, and atomic partial split on <paramref name="backend"/>.</summary>
