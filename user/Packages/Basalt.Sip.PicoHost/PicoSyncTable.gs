@@ -150,9 +150,12 @@ public shared class PicoSyncTable {
     @DllImport("sip_abi", EntryPoint: "PicoEnterWinThread")
     public func EnterWinThread(entryRip uint64, guestRsp uint64, tfVaddr uint64, paramRcx uint64) uint64;
 
-    /// Acquires one of the 4 KB-backed 32-bit atomic CAS spinlocks by byte offset (0x00, 0x04, 0x08, 0x0C, 0x10).
+    /// Acquires one of the 4 KB-backed 32-bit atomic CAS spinlocks by byte offset (0x00, 0x04, 0x08, 0x0C, 0x10, 0x14, 0x18).
     /// @param lockByteOffset 4-byte-aligned offset inside LockVmoBase.
     public func AcquireSpinLock(lockByteOffset uint64) void {
+        if _lockWordBase == 0UL {
+            return
+        }
         let addr = _lockWordBase + lockByteOffset
         while SipAbi.AtomicCmpXchgU32(addr, 0U, 1U) != 0U {
             SipAbi.SpinPause()
@@ -162,6 +165,9 @@ public shared class PicoSyncTable {
     /// Releases an atomic CAS spinlock acquired via AcquireSpinLock.
     /// @param lockByteOffset 4-byte-aligned offset inside LockVmoBase.
     public func ReleaseSpinLock(lockByteOffset uint64) void {
+        if _lockWordBase == 0UL {
+            return
+        }
         SipAbi.MemoryFence()
         SipAbi.WriteU32(_lockWordBase + lockByteOffset, 0U)
     }

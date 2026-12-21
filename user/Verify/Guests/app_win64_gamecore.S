@@ -76,13 +76,13 @@ win_vb_off: .quad 0
 
 win_hwnd: .quad 0
 win_vk_inst: .quad 0
-win_vk_phys_cnt: .long 0
+win_vk_phys_cnt: .long 1
     .long 0
 win_vk_phys: .quad 0
 win_vk_dev: .quad 0
 win_vk_surf: .quad 0
 win_vk_swap: .quad 0
-win_vk_img_cnt: .long 0
+win_vk_img_cnt: .long 1
     .long 0
 win_vk_img: .quad 0
 win_vk_cmd: .quad 0

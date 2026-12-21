@@ -85,13 +85,13 @@ vb_off_arr:
     .quad 0
 
 vk_inst: .quad 0
-vk_phys_cnt: .long 0
+vk_phys_cnt: .long 1
     .long 0
 vk_phys: .quad 0
 vk_dev: .quad 0
 vk_surf: .quad 0
 vk_swap: .quad 0
-vk_img_cnt: .long 0
+vk_img_cnt: .long 1
     .long 0
 vk_img: .quad 0
 vk_cmd: .quad 0
