@@ -1647,9 +1647,33 @@ namespace Basalt.Verify
                     SendQmpCommandLines(qmpSock1, ["hi"], interCommandDelayMs: 300);
 
                     SendSerialCommandLines(serialSock1, [
-                        "pkg install https://pkg.basalt.os/pkgs/basalt.sample-desktop-app-1.0.0.bpkg"
+                        "pkg install https://pkg.basalt.os/pkgs/basalt.terminal-1.0.0.bpkg"
                     ]);
                     ioHarness.WaitForHttpsResponses(2, 30000);
+                    Thread.Sleep(600);
+
+                    SendSerialCommandLines(serialSock1, [
+                        "pkg install https://pkg.basalt.os/pkgs/basalt.files-1.0.0.bpkg"
+                    ]);
+                    ioHarness.WaitForHttpsResponses(3, 30000);
+                    Thread.Sleep(600);
+
+                    SendSerialCommandLines(serialSock1, [
+                        "pkg install https://pkg.basalt.os/pkgs/basalt.sysmon-1.0.0.bpkg"
+                    ]);
+                    ioHarness.WaitForHttpsResponses(4, 30000);
+                    Thread.Sleep(600);
+
+                    SendSerialCommandLines(serialSock1, [
+                        "pkg install https://pkg.basalt.os/pkgs/basalt.settings-1.0.0.bpkg"
+                    ]);
+                    ioHarness.WaitForHttpsResponses(5, 30000);
+                    Thread.Sleep(600);
+
+                    SendSerialCommandLines(serialSock1, [
+                        "pkg install https://pkg.basalt.os/pkgs/basalt.sample-desktop-app-1.0.0.bpkg"
+                    ]);
+                    ioHarness.WaitForHttpsResponses(6, 30000);
                     Thread.Sleep(1500);
 
                     SendSerialCommandLines(serialSock1, [
@@ -1658,7 +1682,7 @@ namespace Basalt.Verify
                         "volume sync",
                         "system halt"
                     ], interCommandDelayMs: 1200);
-                    if (!proc1.WaitForExit(20000))
+                    if (!proc1.WaitForExit(35000))
                     {
                         proc1.Kill(entireProcessTree: true);
                         throw new InvalidOperationException("desktop-bpkg Boot 1 did not halt cleanly");

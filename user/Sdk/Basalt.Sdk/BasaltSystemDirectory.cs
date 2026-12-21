@@ -454,6 +454,41 @@ namespace Basalt.Sdk
             }
         }
 
+        /// <summary>Launches an installed `KindApp` package detached and concurrently via `DirOpPkgRunApp` with `DirFlagRunAppDetached` (requires `sys.shell`).</summary>
+        /// <param name="directory">Connected `SUP.DIR` session.</param>
+        /// <param name="packageId">Normalized lowercase ASCII package identifier.</param>
+        /// <param name="launchTag">Receives Supervisor's launch correlation tag for the spawned task.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public static int LaunchApp(ServiceSession directory, string packageId, out ulong launchTag)
+        {
+            launchTag = 0UL;
+            if (directory == null || !directory.IsConnected || packageId == null || packageId.Length == 0 || packageId.Length > 48)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            ulong pathAddr = directory.RingAddress + SipServiceProtocol.RingPathOffset;
+            for (int i = 0; i < packageId.Length; i++)
+            {
+                BasaltAbi.WriteU8(pathAddr + (ulong)i, (byte)packageId[i]);
+            }
+            BasaltAbi.MemoryFence();
+            RpcReply reply = directory.Call(
+                SipServiceProtocol.DirOpPkgRunApp,
+                SipServiceProtocol.DirFlagRunAppDetached,
+                0UL,
+                0UL,
+                0UL,
+                0UL,
+                SipServiceProtocol.RingPathOffset,
+                (ulong)packageId.Length);
+            if (!reply.IsOk)
+            {
+                return reply.Status;
+            }
+            launchTag = reply.Res0;
+            return SipServiceProtocol.RpcOk;
+        }
+
         /// <summary>Requests system reboot or halt via `DirOpSystemControl` (requires `sys.shell`).</summary>
         /// <param name="directory">Connected `SUP.DIR` session.</param>
         /// <param name="reboot">True to reboot, false to halt.</param>

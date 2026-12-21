@@ -3,9 +3,9 @@
   "metrics": {
     "frozenSyscallCount": 15,
     "baseSipCount": 7,
-    "compiledAssemblyCount": 35,
+    "compiledAssemblyCount": 39,
     "hostTestSuiteCount": 25,
-    "trackedProjectCount": 36
+    "trackedProjectCount": 40
   },
   "baseEspFiles": [
     "AHCI.EXE",
@@ -120,6 +120,30 @@
       "tier": "base",
       "baseEspBinary": "XHCI.EXE",
       "role": "PCIe USB xHCI 1.2 host controller, hub, HID.IN input, BLK.USB storage, and NET.USB Ethernet driver"
+    },
+    {
+      "path": "user/Packages/Basalt.App.Files/Basalt.App.Files.gsproj",
+      "tier": "package",
+      "baseEspBinary": "",
+      "role": "Default official KindApp file browser package scoped to /apps/basalt.files"
+    },
+    {
+      "path": "user/Packages/Basalt.App.Settings/Basalt.App.Settings.gsproj",
+      "tier": "package",
+      "baseEspBinary": "",
+      "role": "Default official KindApp desktop settings package managing themes, display info, notifications, and permissions"
+    },
+    {
+      "path": "user/Packages/Basalt.App.SystemMonitor/Basalt.App.SystemMonitor.gsproj",
+      "tier": "package",
+      "baseEspBinary": "",
+      "role": "Default official KindApp monitor package showing live Services, Packages, and Windows"
+    },
+    {
+      "path": "user/Packages/Basalt.App.Terminal/Basalt.App.Terminal.gsproj",
+      "tier": "package",
+      "baseEspBinary": "",
+      "role": "Default official KindApp graphical terminal package using shared inline title bar chrome"
     },
     {
       "path": "user/Packages/Basalt.Desktop.Sdk/Basalt.Desktop.Sdk.csproj",

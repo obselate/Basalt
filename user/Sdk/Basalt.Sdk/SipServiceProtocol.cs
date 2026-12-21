@@ -132,6 +132,9 @@ namespace Basalt.Sip.Common
         /// <summary>Directory opcode launching an installed foreground native `KindApp` package with an 8 KB stdio VMO.</summary>
         public const uint DirOpPkgRunApp = 14U;
 
+        /// <summary>`DirOpPkgRunApp` request flag launching a detached concurrent `KindApp` without blocking Supervisor or requiring a caller stdio VMO.</summary>
+        public const uint DirFlagRunAppDetached = 1U;
+
         /// <summary>System control command executing a Ring-0 system audit.</summary>
         public const ulong SysCtrlAudit = 1UL;
 

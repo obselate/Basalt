@@ -271,6 +271,10 @@ namespace Basalt.ImageBuilder
                             arm64GpuDrvExe,
                             arm64CompExe,
                             arm64ShellExe);
+                        BpkgBundleBuilder.BuildDesktopAppBundles(
+                            Path.Combine(artifactsDir, "pkgs", "x64"),
+                            Path.Combine(artifactsDir, "pkgs", "arm64"),
+                            Path.Combine(artifactsDir, "pkgs", "bundles"));
                         BpkgBundleBuilder.BuildOtaReleaseBundle(
                             isArm64: false,
                             bootEfi,

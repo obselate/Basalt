@@ -696,6 +696,7 @@ namespace Basalt.Kernel.Tests
 
             Assert((uint)PackageCapability.SysShell == 1024U, "PackageCapability.SysShell mismatch");
             Assert(SipServiceProtocol.DirOpPkgList == 7U && SipServiceProtocol.DirOpPkgRunApp == 14U, "DirOpPkg* mismatch");
+            Assert(SipServiceProtocol.DirFlagRunAppDetached == 1U, "DirFlagRunAppDetached mismatch");
             Assert(SipServiceProtocol.SysCtrlQueryUtcClock == 8UL, "SysCtrlQueryUtcClock mismatch");
             Assert(SipServiceProtocol.RpcErrBusy == -28, "RpcErrBusy mismatch");
 

@@ -304,7 +304,11 @@ namespace Basalt.ImageBuilder
                     Path.Combine(repoRoot, "user", "Packages", "Basalt.Pkg.Iwlwifi", "Basalt.Pkg.Iwlwifi.gsproj"),
                     Path.Combine(repoRoot, "user", "Packages", "Basalt.Sip.GpuDriver", "Basalt.Sip.GpuDriver.gsproj"),
                     Path.Combine(repoRoot, "user", "Packages", "Basalt.Sip.Compositor", "Basalt.Sip.Compositor.gsproj"),
-                    Path.Combine(repoRoot, "user", "Packages", "Basalt.Sip.Shell", "Basalt.Sip.Shell.gsproj")
+                    Path.Combine(repoRoot, "user", "Packages", "Basalt.Sip.Shell", "Basalt.Sip.Shell.gsproj"),
+                    Path.Combine(repoRoot, "user", "Packages", "Basalt.App.Terminal", "Basalt.App.Terminal.gsproj"),
+                    Path.Combine(repoRoot, "user", "Packages", "Basalt.App.Files", "Basalt.App.Files.gsproj"),
+                    Path.Combine(repoRoot, "user", "Packages", "Basalt.App.SystemMonitor", "Basalt.App.SystemMonitor.gsproj"),
+                    Path.Combine(repoRoot, "user", "Packages", "Basalt.App.Settings", "Basalt.App.Settings.gsproj")
                 ];
                 foreach (string proj in managedProjects)
                 {
@@ -454,6 +458,23 @@ namespace Basalt.ImageBuilder
                 Path.Combine(repoRoot, "user", "Packages", "Basalt.Sip.Shell", "bin", "Release", "net11.0", "Basalt.Sip.Shell.dll"),
                 desktopInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
                 shellObj, [shellObj, sipAbiObj], shellExe, runProcess);
+
+            string arm64PkgsDir = Path.GetDirectoryName(shellExe) ?? arm64ObjDir;
+            (string projName, string exeName)[] desktopApps =
+            [
+                ("Basalt.App.Terminal", "TERMINAL.EXE"),
+                ("Basalt.App.Files", "FILES.EXE"),
+                ("Basalt.App.SystemMonitor", "SYSMON.EXE"),
+                ("Basalt.App.Settings", "SETTINGS.EXE")
+            ];
+            foreach ((string projName, string exeName) in desktopApps)
+            {
+                string appObj = Path.Combine(arm64ObjDir, projName + ".obj");
+                string appDll = Path.Combine(repoRoot, "user", "Packages", projName, "bin", "Release", "net11.0", projName + ".dll");
+                CompileAndLinkArm64Sip(
+                    repoRoot, ilcPath, appDll, desktopInputs, sipHeapDll, sipRuntimeDll, zeroCoreDll, sysRuntimeDll, sysInteropDll,
+                    appObj, [appObj, sipAbiObj], Path.Combine(arm64PkgsDir, exeName), runProcess);
+            }
         }
 
         /// <summary>Assembles one ARM64 Windows COFF assembly file with clang -Werror.</summary>

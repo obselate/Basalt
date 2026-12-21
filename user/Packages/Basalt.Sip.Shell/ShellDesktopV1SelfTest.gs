@@ -7,15 +7,15 @@ import Basalt.Sip.Common
 
 /// Runs deterministic live verification of Desktop GUI v1 compositor and SDK-07/SDK-08 contracts from the privileged `UI.SHELL` session.
 public shared class ShellDesktopV1SelfTest {
-    /// Full pass bitmask covering all six Desktop GUI v1 and SDK-07/SDK-08 live check groups.
-    public const FullPassMask uint64 = 0x3FUL
+    /// Full pass bitmask covering all seven Desktop GUI v1, SDK-07/SDK-08, Shell v1, and split `.bpkg` app check groups.
+    public const FullPassMask uint64 = 0x7FUL
 
-    /// Executes all six live verification groups against `UI.COMP`, `HID.IN`, and `SUP.DIR` and cleans up temporary resources.
+    /// Executes all seven live verification groups against `UI.COMP`, `HID.IN`, and `SUP.DIR` and cleans up temporary resources.
     /// @param desktop Privileged `UI.COMP` session owned by `UI.SHELL`.
     /// @param dir `SUP.DIR` session owned by `UI.SHELL` (`sys.shell` and `usb.hid` granted).
     /// @param tscHz Calibrated platform TSC frequency in Hertz.
-    /// @param outPassMask Receives the bitmask of passed check groups (`0x3F` on full success).
-    /// @returns RpcOk when all six groups passed, or a negative RPC error code.
+    /// @param outPassMask Receives the bitmask of passed check groups (`0x7F` on full success).
+    /// @returns RpcOk when all seven groups passed, or a negative RPC error code.
     public func Run(desktop BasaltDesktopSession, dir ServiceSession, tscHz uint64, out outPassMask uint64) int32 {
         outPassMask = 0UL
         var geom BasaltDesktopGeometry = default
@@ -50,6 +50,9 @@ public shared class ShellDesktopV1SelfTest {
         }
         if CheckSdk07And08Live(desktop, dir, geom, tscHz) {
             outPassMask = outPassMask | 32UL
+        }
+        if CheckShellV1AndSplitAppsLive(desktop, dir, geom, tscHz, listBuf) {
+            outPassMask = outPassMask | 64UL
         }
 
         if savedFocus != 0U {
@@ -697,6 +700,174 @@ public shared class ShellDesktopV1SelfTest {
         winA.Dispose()
         hid.Dispose()
         return emitOk && sawStart && sawWheel && focusOk
+    }
+
+    /// Verifies Shell v1 Open Edge, Start, folders, All Apps search, Switcher, Workspaces, Window Menu, Trusted Prompt, and concurrent launch of all 4 split `.bpkg` apps.
+    /// @param desktop Active privileged compositor session.
+    /// @param dir Active `SUP.DIR` session with `sys.shell`.
+    /// @param geom Active desktop geometry.
+    /// @param tscHz Calibrated platform TSC frequency in Hertz.
+    /// @param listBuf Scratch window info array.
+    /// @returns True when every check passed.
+    private func CheckShellV1AndSplitAppsLive(
+        desktop BasaltDesktopSession,
+        dir ServiceSession,
+        geom BasaltDesktopGeometry,
+        tscHz uint64,
+        listBuf[]BasaltWindowInfo
+    ) bool {
+        var ok = OpenEdgeView.EdgeWindow != nil
+        OpenEdgeView.SyncMaximizedVisibility(desktop, true)
+        if !OpenEdgeView.IsAutoHidden || OpenEdgeView.EdgeWindow != nil {
+            ok = false
+        }
+        OpenEdgeView.RevealOverMaximized(desktop)
+        if !OpenEdgeView.IsRevealedOverMax || OpenEdgeView.EdgeWindow == nil {
+            ok = false
+        }
+        OpenEdgeView.SyncMaximizedVisibility(desktop, false)
+
+        if !StartView.Open(
+            desktop,
+            geom.Width,
+            geom.Height,
+            UiScaleFromGeom(geom),
+            StartView.ModePinned,
+            OpenEdgeView.BarHeight()
+        ) {
+            ok = false
+        }
+        let fIdx = ShellStateStore.CreateFolder("Tools", 0, 1)
+        if fIdx < 0 {
+            ok = false
+        } else {
+            StartView.OpenFolderIdx = fIdx
+            StartView.Render()
+            ShellStateStore.RemoveAppFromFolder(fIdx, 0)
+            if ShellStateStore.FolderCount != 0 {
+                ok = false
+            }
+        }
+        var closeStart = false
+        if !StartView.HandleKey(dir, 116U, 116U, out closeStart) || StartView.ActiveMode != StartView.ModeAllApps {
+            ok = false
+        }
+        StartView.Close()
+
+        if !SwitcherAndWorkspacesView.OpenWorkspaces(desktop, geom.Width, geom.Height, UiScaleFromGeom(geom)) {
+            ok = false
+        }
+        SwitcherAndWorkspacesView.CloseWorkspaces()
+
+        if !TrustedPromptView.Open(
+            desktop,
+            geom.Width,
+            geom.Height,
+            UiScaleFromGeom(geom),
+            "TestApp",
+            "Folder /data",
+            "Read",
+            "Session"
+        ) {
+            ok = false
+        } else if TrustedPromptView.HandleKey(0x1BU) != 2U || TrustedPromptView.PromptWindow != nil {
+            ok = false
+        }
+
+        var tagTerm uint64 = 0UL
+        var tagFiles uint64 = 0UL
+        var tagSysmon uint64 = 0UL
+        var tagSett uint64 = 0UL
+        let launchOk = BasaltSystemDirectory.LaunchApp(
+            dir,
+            "basalt.terminal",
+            out tagTerm
+        ) == SipServiceProtocol.RpcOk &&
+            BasaltSystemDirectory.LaunchApp(dir, "basalt.files", out tagFiles) == SipServiceProtocol.RpcOk &&
+            BasaltSystemDirectory.LaunchApp(dir, "basalt.sysmon", out tagSysmon) == SipServiceProtocol.RpcOk &&
+            BasaltSystemDirectory.LaunchApp(dir, "basalt.settings", out tagSett) == SipServiceProtocol.RpcOk
+        if !launchOk {
+            return false
+        }
+
+        let effHz = if tscHz >= 1000000UL {
+            tscHz
+        } else {
+            2000000000UL
+        }
+        let deadline = effHz * 4UL
+        let t0 = SipAbi.ReadTsc()
+        var termWin uint32 = 0U
+        var filesWin uint32 = 0U
+        var sysmonWin uint32 = 0U
+        var settWin uint32 = 0U
+        let titleBuf = [24]uint8{}
+        while (termWin == 0U || filesWin == 0U || sysmonWin == 0U || settWin == 0U) &&
+            (SipAbi.ReadTsc() - t0) < deadline {
+            var cnt int32 = 0
+            if desktop.ListWindows(listBuf, out cnt) == SipServiceProtocol.RpcOk {
+                var i int32 = 0
+                while i < cnt {
+                    let n = listBuf[i].CopyTitleAscii(titleBuf, 0, 24)
+                    if n >= 4 &&
+                        titleBuf[0] == 84U &&
+                        titleBuf[1] == 101U &&
+                        titleBuf[2] == 114U &&
+                        titleBuf[3] == 109U {
+                        termWin = listBuf[i].WindowId
+                    } else if n >= 5 &&
+                        titleBuf[0] == 70U &&
+                        titleBuf[1] == 105U &&
+                        titleBuf[2] == 108U &&
+                        titleBuf[3] == 101U {
+                        filesWin = listBuf[i].WindowId
+                    } else if n >= 6 &&
+                        titleBuf[0] == 83U &&
+                        titleBuf[1] == 121U &&
+                        titleBuf[2] == 115U &&
+                        titleBuf[3] == 116U {
+                        sysmonWin = listBuf[i].WindowId
+                    } else if n >= 4 &&
+                        titleBuf[0] == 83U &&
+                        titleBuf[1] == 101U &&
+                        titleBuf[2] == 116U &&
+                        titleBuf[3] == 116U {
+                        settWin = listBuf[i].WindowId
+                    }
+                    i = i + 1
+                }
+            }
+            if termWin == 0U || filesWin == 0U || sysmonWin == 0U || settWin == 0U {
+                let _ = SipAbi.ThreadYield()
+            }
+        }
+        if termWin == 0U || filesWin == 0U || sysmonWin == 0U || settWin == 0U {
+            ok = false
+        }
+        if termWin != 0U {
+            let _ = desktop.CloseWindow(termWin)
+        }
+        if filesWin != 0U {
+            let _ = desktop.CloseWindow(filesWin)
+        }
+        if sysmonWin != 0U {
+            let _ = desktop.CloseWindow(sysmonWin)
+        }
+        if settWin != 0U {
+            let _ = desktop.CloseWindow(settWin)
+        }
+        let _ = OpenEdgeView.Initialize(desktop, geom.Width, geom.Height, UiScaleFromGeom(geom))
+        OpenEdgeView.Render(desktop)
+        return ok
+    }
+
+    /// Returns the integer HiDPI scale factor clamped to `1` or `2`.
+    /// @param geom Active desktop geometry snapshot.
+    /// @returns Scale factor `1` or `2`.
+    private func UiScaleFromGeom(geom BasaltDesktopGeometry) uint32 -> if geom.UiScale >= 2U {
+        2U
+    } else {
+        1U
     }
 
     /// Searches active compositor windows for <paramref name="windowId"/>.

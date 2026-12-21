@@ -691,6 +691,68 @@ namespace Basalt.Sdk
             return reply.Status;
         }
 
+        /// <summary>Lists variable-length UTF-8 directory entries of <paramref name="dirInode"/> into a managed byte array without requiring `System.Span`.</summary>
+        /// <param name="dirInode">Directory inode identifier (0 = session root).</param>
+        /// <param name="cursor">Pagination cursor (0 for first page).</param>
+        /// <param name="outputBuffer">Target byte array receiving raw packed `FsOpListDirUtf8` records.</param>
+        /// <param name="entryCount">Receives number of entries written.</param>
+        /// <param name="nextCursor">Receives next pagination cursor (0 when complete).</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int ListDirRaw(
+            uint dirInode,
+            ulong cursor,
+            byte[] outputBuffer,
+            out uint entryCount,
+            out ulong nextCursor)
+        {
+            entryCount = 0U;
+            nextCursor = 0UL;
+            if (_session == null || !_session.IsConnected || outputBuffer == null || outputBuffer.Length < 64)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            ulong vmoBytes = BasaltVaAllocator.AlignUp((ulong)outputBuffer.Length, 4096UL);
+            ulong va = BasaltVaAllocator.Allocate(vmoBytes);
+            if (va == 0UL)
+            {
+                return SipServiceProtocol.RpcErrNoSpace;
+            }
+            if (VmoBuffer.CreateAndMap(vmoBytes, va, MapProt.ReadWrite, out VmoBuffer buf) != BasaltStatus.Ok)
+            {
+                BasaltVaAllocator.Release(va, vmoBytes);
+                return SipServiceProtocol.RpcErrNoSpace;
+            }
+            if (buf.GrantReadWrite(out ulong rwGrant) != BasaltStatus.Ok || !_session.SendHandle(rwGrant))
+            {
+                if (rwGrant != 0UL)
+                {
+                    _ = BasaltAbi.CapRevoke(rwGrant, 1UL);
+                }
+                buf.Dispose();
+                BasaltVaAllocator.Release(va, vmoBytes);
+                return SipServiceProtocol.RpcErrIo;
+            }
+            RpcReply reply = _session.Call(
+                SipServiceProtocol.FsOpListDirUtf8,
+                0U,
+                dirInode,
+                cursor,
+                (ulong)outputBuffer.Length);
+            if (reply.IsOk)
+            {
+                ulong baseAddr = buf.MappedAddress;
+                for (int i = 0; i < outputBuffer.Length; i++)
+                {
+                    outputBuffer[i] = BasaltAbi.ReadU8(baseAddr + (ulong)i);
+                }
+                entryCount = (uint)reply.Res0;
+                nextCursor = reply.Res1;
+            }
+            buf.Dispose();
+            BasaltVaAllocator.Release(va, vmoBytes);
+            return reply.Status;
+        }
+
         /// <summary>Deletes a regular file named <paramref name="fileName"/> inside <paramref name="parentInode"/>.</summary>
         /// <param name="parentInode">Parent directory inode identifier.</param>
         /// <param name="fileName">Leaf filename to unlink.</param>

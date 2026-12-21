@@ -41,7 +41,7 @@ namespace Basalt.Sample.DesktopApp
                 return 2;
             }
             RpcReply shellReply = shellSession.Call(VulkanCapsuleProtocol.ShellOpQueryStatus);
-            if (!shellReply.IsOk || (shellReply.Res1 & 7UL) != 7UL)
+            if (!shellReply.IsOk || (shellReply.Res1 & 1UL) == 0UL || (shellReply.Res1 & 256UL) == 0UL)
             {
                 shellSession.Dispose();
                 app.WriteLine("ERR: UI.SHELL status invalid");
@@ -201,7 +201,7 @@ namespace Basalt.Sample.DesktopApp
                 }
 
                 RpcReply v1Reply = shellSession.Call(VulkanCapsuleProtocol.ShellOpVerifyDesktopV1);
-                if (!v1Reply.IsOk || v1Reply.Res0 != 0x3FUL)
+                if (!v1Reply.IsOk || v1Reply.Res0 != 0x7FUL)
                 {
                     app.Write("ERR: ShellOpVerifyDesktopV1 mask=");
                     app.WriteUInt64(v1Reply.Res0);
