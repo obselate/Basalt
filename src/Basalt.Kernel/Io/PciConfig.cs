@@ -49,6 +49,21 @@ namespace Basalt.Kernel.Io
         /// <summary>PCI Capability ID for legacy MSI.</summary>
         internal const byte CapIdMsi = 0x05;
 
+        /// <summary>PCI Capability ID for Vendor-Specific structures (including VirtIO PCIe capabilities).</summary>
+        internal const byte CapIdVendorSpecific = 0x09;
+
+        /// <summary>PCI Vendor ID assigned to VirtIO PCIe devices.</summary>
+        internal const ushort PciVendorVirtio = 0x1AF4;
+
+        /// <summary>VirtIO PCIe capability cfg_type for common configuration.</summary>
+        internal const byte VirtioPciCapCommonCfg = 1;
+
+        /// <summary>VirtIO PCIe capability cfg_type for queue notifications.</summary>
+        internal const byte VirtioPciCapNotifyCfg = 2;
+
+        /// <summary>VirtIO PCIe capability cfg_type for device-specific configuration.</summary>
+        internal const byte VirtioPciCapDeviceCfg = 4;
+
         /// <summary>PCI Capability ID for PCI Express capability structure.</summary>
         internal const byte CapIdPcie = 0x10;
 
@@ -643,6 +658,14 @@ namespace Basalt.Kernel.Io
                 }
             }
             desc.HasRmrr = hasRmrr ? (byte)1 : (byte)0;
+            desc.VirtioCapFlags = 0;
+            desc.VirtioCommonBar = 0xFF;
+            desc.VirtioNotifyBar = 0xFF;
+            desc.VirtioDeviceCfgBar = 0xFF;
+            desc.VirtioCommonOffset = 0u;
+            desc.VirtioNotifyOffset = 0u;
+            desc.VirtioNotifyMultiplier = 0u;
+            desc.VirtioDeviceCfgOffset = 0u;
 
             ushort origCmd = KernelPlatform.ReadMmioU16(ecamFuncPhys + RegCommand);
             ushort safeOffCmd = hasRmrr
@@ -763,6 +786,38 @@ namespace Basalt.Kernel.Io
                         desc.MsixPbaOffset = pbaBir & ~0x7u;
 
                         KernelPlatform.WriteMmioU16(ecamFuncPhys + capOff + 2u, (ushort)((msgCtrl & ~0x8000) | 0x4000));
+                    }
+                    else if (vendorId == PciVendorVirtio && capId == CapIdVendorSpecific)
+                    {
+                        byte capLen = KernelPlatform.ReadMmioU8(ecamFuncPhys + capOff + 2u);
+                        if (capLen >= 16)
+                        {
+                            byte cfgType = KernelPlatform.ReadMmioU8(ecamFuncPhys + capOff + 3u);
+                            byte bar = KernelPlatform.ReadMmioU8(ecamFuncPhys + capOff + 4u);
+                            uint offset = KernelPlatform.ReadMmioU32(ecamFuncPhys + capOff + 8u);
+                            if (bar < 6 && desc.BarByteSize[bar] > 0UL && (ulong)offset < desc.BarByteSize[bar])
+                            {
+                                if (cfgType == VirtioPciCapCommonCfg && (desc.VirtioCapFlags & 0x01) == 0)
+                                {
+                                    desc.VirtioCommonBar = bar;
+                                    desc.VirtioCommonOffset = offset;
+                                    desc.VirtioCapFlags |= 0x01;
+                                }
+                                else if (cfgType == VirtioPciCapNotifyCfg && capLen >= 20 && (desc.VirtioCapFlags & 0x02) == 0)
+                                {
+                                    desc.VirtioNotifyBar = bar;
+                                    desc.VirtioNotifyOffset = offset;
+                                    desc.VirtioNotifyMultiplier = KernelPlatform.ReadMmioU32(ecamFuncPhys + capOff + 16u);
+                                    desc.VirtioCapFlags |= 0x02;
+                                }
+                                else if (cfgType == VirtioPciCapDeviceCfg && (desc.VirtioCapFlags & 0x04) == 0)
+                                {
+                                    desc.VirtioDeviceCfgBar = bar;
+                                    desc.VirtioDeviceCfgOffset = offset;
+                                    desc.VirtioCapFlags |= 0x04;
+                                }
+                            }
+                        }
                     }
 
                     if (nextOff == capOff)

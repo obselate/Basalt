@@ -533,6 +533,27 @@ namespace Basalt.Kernel.Tests
                 VulkanCapsuleProtocol.VkFilterNearest == 0U &&
                 VulkanCapsuleProtocol.VkFilterBilinear == 1U,
                 "Phase 4B filter constant mismatch");
+            Assert(
+                VulkanCapsuleProtocol.VkOpQueryDisplayInfo == 13U &&
+                VulkanCapsuleProtocol.VkOpWaitVSync == 14U &&
+                VulkanCapsuleProtocol.CompOpQueryDisplayInfo == 20U,
+                "Phase 4D display/vsync opcode mismatch");
+            var dispReply = new RpcReply(
+                0,
+                VulkanCapsuleProtocol.PackU32Pair(2560U, 1440U),
+                VulkanCapsuleProtocol.PackU32Pair((2U << 16) | 2U, 120000U),
+                42UL,
+                987654UL);
+            BasaltDisplayInfo disp = BasaltDisplayInfo.FromRpcReply(dispReply);
+            Assert(
+                disp.Width == 2560U &&
+                disp.Height == 1440U &&
+                disp.DisplayCount == 2 &&
+                disp.UiScale == 2 &&
+                disp.RefreshMilliHz == 120000U &&
+                disp.VSyncSequence == 42UL &&
+                disp.LastPresentTsc == 987654UL,
+                "BasaltDisplayInfo unpacking mismatch");
         }
 
         /// <summary>Verifies `basalt-sdk` template scaffolding, `basalt.pkg.json` validation, hybrid keygen, and deterministic `.bpkg` v2 packing and re-signing.</summary>

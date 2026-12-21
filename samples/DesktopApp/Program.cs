@@ -70,6 +70,15 @@ namespace Basalt.Sample.DesktopApp
                     app.WriteLine("ERR: QueryDesktopGeometry failed");
                     return 5;
                 }
+                if (desktop.QueryDisplayInfo(out BasaltDisplayInfo compDisp) != SipServiceProtocol.RpcOk ||
+                    compDisp.Width != geom.Width ||
+                    compDisp.Height != geom.Height ||
+                    compDisp.DisplayCount == 0 ||
+                    compDisp.RefreshMilliHz == 0U)
+                {
+                    app.WriteLine("ERR: UI.COMP QueryDisplayInfo failed");
+                    return 12;
+                }
                 if (desktop.QueryStats(out BasaltDesktopStats beforeStats) != SipServiceProtocol.RpcOk)
                 {
                     app.WriteLine("ERR: QueryStats before failed");
@@ -174,6 +183,22 @@ namespace Basalt.Sample.DesktopApp
                 {
                     app.WriteLine("ERR: GPU.VK CreateCommandBuffer failed");
                     return 21;
+                }
+                if (gpu.QueryDisplayInfo(out BasaltDisplayInfo gpuDisp) != SipServiceProtocol.RpcOk ||
+                    gpuDisp.Width < 320U ||
+                    gpuDisp.Height < 200U ||
+                    gpuDisp.DisplayCount == 0 ||
+                    gpuDisp.RefreshMilliHz == 0U)
+                {
+                    app.WriteLine("ERR: GPU.VK QueryDisplayInfo failed");
+                    return 36;
+                }
+                if (gpu.WaitVSync(0UL, out _, out ulong vsyncNow, out ulong vsyncNext, out uint vsyncMhz) != SipServiceProtocol.RpcOk ||
+                    vsyncNext < vsyncNow ||
+                    vsyncMhz == 0U)
+                {
+                    app.WriteLine("ERR: GPU.VK WaitVSync failed");
+                    return 37;
                 }
 
                 ulong srcBytes = 4096UL;

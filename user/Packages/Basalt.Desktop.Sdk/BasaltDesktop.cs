@@ -1138,6 +1138,25 @@ namespace Basalt.Desktop.Sdk
             return SipServiceProtocol.RpcOk;
         }
 
+        /// <summary>Queries active display dimensions, refresh rate, enabled display count, UI scale, and present timing from `UI.COMP`.</summary>
+        /// <param name="info">Receives the decoded display descriptor.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int QueryDisplayInfo(out BasaltDisplayInfo info)
+        {
+            info = default;
+            if (_session == null || !_session.IsConnected)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            RpcReply reply = _session.Call(VulkanCapsuleProtocol.CompOpQueryDisplayInfo);
+            if (!reply.IsOk)
+            {
+                return reply.Status;
+            }
+            info = BasaltDisplayInfo.FromRpcReply(reply);
+            return SipServiceProtocol.RpcOk;
+        }
+
         /// <summary>Queries compositor window count, composited frame count, last frame digest, GPU reconnects, and backend kind.</summary>
         /// <param name="stats">Receives the compositor telemetry snapshot.</param>
         /// <returns>Signed RPC status code (0 on success).</returns>

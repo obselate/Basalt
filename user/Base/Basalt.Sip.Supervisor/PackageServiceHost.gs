@@ -1999,6 +1999,7 @@ public shared class PackageServiceHost {
                 SipAbi.WriteU8(dst + 0x59UL, SipAbi.ReadU8(entry + 0x17UL))
                 SipAbi.WriteU16(dst + 0x5AUL, SipAbi.ReadU16(entry + 0x14UL))
                 SipAbi.WriteU32(dst + 0x5CUL, 0U)
+                ServiceBus.QueryVirtioCapsForBdf(targetBdf, dst + 0x60UL)
                 SipAbi.MemoryFence()
                 outR0 = SipAbi.ReadU64(entry + 0x30UL)
                 outR1 = SipAbi.ReadU64(entry + 0x40UL)

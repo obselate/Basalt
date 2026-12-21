@@ -495,6 +495,40 @@ namespace Basalt.Kernel.Tasks
                 ChannelStore.Signal(_persistentSupTask, _persistentHostServiceEp, CpuNative.Rdtsc());
                 return;
             }
+            if (cmd == 8UL)
+            {
+                ushort targetBdf = (ushort)(CpuNative.VolatileReadU64(_persistentResultPtr + 47) & 0xFFFFUL);
+                byte* ioBuf = ((byte*)_persistentResultPtr) + 0x400;
+                for (int i = 0; i < 20; i++)
+                {
+                    ioBuf[i] = 0;
+                }
+                ulong foundVirtio = 0UL;
+                for (uint id = 1u; id <= (uint)IommuDomainStore.MaxDevices; id++)
+                {
+                    DeviceDescriptor* dev = IommuDomainStore.GetDevicePtr(id);
+                    if (dev != null && dev->Active != 0 && dev->Bdf == targetBdf)
+                    {
+                        if (dev->VirtioCapFlags != 0)
+                        {
+                            *(uint*)(ioBuf + 0x00) = dev->VirtioCommonOffset;
+                            *(uint*)(ioBuf + 0x04) = dev->VirtioNotifyOffset;
+                            *(uint*)(ioBuf + 0x08) = dev->VirtioNotifyMultiplier;
+                            *(uint*)(ioBuf + 0x0C) = dev->VirtioDeviceCfgOffset;
+                            ioBuf[0x10] = dev->VirtioCommonBar;
+                            ioBuf[0x11] = dev->VirtioNotifyBar;
+                            ioBuf[0x12] = dev->VirtioDeviceCfgBar;
+                            ioBuf[0x13] = dev->VirtioCapFlags;
+                            foundVirtio = 1UL;
+                        }
+                        break;
+                    }
+                }
+                CpuNative.VolatileWriteU64(_persistentResultPtr + 47, foundVirtio);
+                CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);
+                ChannelStore.Signal(_persistentSupTask, _persistentHostServiceEp, CpuNative.Rdtsc());
+                return;
+            }
             CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);
         }
 

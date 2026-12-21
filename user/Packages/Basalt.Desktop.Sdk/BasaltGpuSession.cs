@@ -82,6 +82,70 @@ namespace Basalt.Desktop.Sdk
         }
     }
 
+    /// <summary>Display geometry, refresh rate, scanout count, scale factor, and presentation timing returned by `VkOpQueryDisplayInfo` or `CompOpQueryDisplayInfo`.</summary>
+    public readonly struct BasaltDisplayInfo
+    {
+        /// <summary>Active primary scanout width in pixels.</summary>
+        public readonly uint Width;
+
+        /// <summary>Active primary scanout height in pixels.</summary>
+        public readonly uint Height;
+
+        /// <summary>Active refresh rate in millihertz (for example 60000 for 60 Hz).</summary>
+        public readonly uint RefreshMilliHz;
+
+        /// <summary>Number of enabled scanout displays (minimum 1).</summary>
+        public readonly ushort DisplayCount;
+
+        /// <summary>Recommended integer HiDPI UI scale factor (1 or 2).</summary>
+        public readonly ushort UiScale;
+
+        /// <summary>Cumulative presentation sequence counter.</summary>
+        public readonly ulong VSyncSequence;
+
+        /// <summary>Monotonic TSC timestamp of the most recent completed present.</summary>
+        public readonly ulong LastPresentTsc;
+
+        /// <summary>Initializes a new display descriptor.</summary>
+        /// <param name="width">Active display width in pixels.</param>
+        /// <param name="height">Active display height in pixels.</param>
+        /// <param name="refreshMilliHz">Refresh rate in millihertz.</param>
+        /// <param name="displayCount">Number of enabled displays.</param>
+        /// <param name="uiScale">Integer UI scale factor.</param>
+        /// <param name="vSyncSequence">Presentation sequence counter.</param>
+        /// <param name="lastPresentTsc">Most recent present TSC timestamp.</param>
+        public BasaltDisplayInfo(
+            uint width,
+            uint height,
+            uint refreshMilliHz,
+            ushort displayCount,
+            ushort uiScale,
+            ulong vSyncSequence,
+            ulong lastPresentTsc)
+        {
+            Width = width;
+            Height = height;
+            RefreshMilliHz = refreshMilliHz;
+            DisplayCount = displayCount;
+            UiScale = uiScale;
+            VSyncSequence = vSyncSequence;
+            LastPresentTsc = lastPresentTsc;
+        }
+
+        /// <summary>Unpacks a <see cref="BasaltDisplayInfo"/> value from a `VkOpQueryDisplayInfo` or `CompOpQueryDisplayInfo` <see cref="RpcReply"/>.</summary>
+        /// <param name="reply">Reply returned by `GPU.VK` or `UI.COMP`.</param>
+        /// <returns>Decoded display descriptor.</returns>
+        public static BasaltDisplayInfo FromRpcReply(RpcReply reply)
+            => new BasaltDisplayInfo(
+                VulkanCapsuleProtocol.UnpackLowU32(reply.Res0),
+                VulkanCapsuleProtocol.UnpackHighU32(reply.Res0),
+                VulkanCapsuleProtocol.UnpackHighU32(reply.Res1),
+                (ushort)((reply.Res1 >> 16) & 0xFFFFUL),
+                (ushort)(reply.Res1 & 0xFFFFUL),
+                reply.Res2,
+                reply.Res3);
+    }
+
     /// <summary>Shared 4 KB Vulkan timeline semaphore registered with `GPU.VK` for monotonic CPU/GPU synchronization.</summary>
     public sealed class BasaltGpuTimeline : IDisposable
     {
@@ -1136,6 +1200,59 @@ namespace Basalt.Desktop.Sdk
             }
             frameSeq = reply.Res0;
             frameHash = reply.Res1;
+            return SipServiceProtocol.RpcOk;
+        }
+
+        /// <summary>Queries primary display dimensions, refresh rate, enabled display count, UI scale, and present timing.</summary>
+        /// <param name="info">Receives the decoded <see cref="BasaltDisplayInfo"/> snapshot.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int QueryDisplayInfo(out BasaltDisplayInfo info)
+        {
+            info = default;
+            if (_session == null || !_session.IsConnected)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            RpcReply reply = _session.Call(VulkanCapsuleProtocol.VkOpQueryDisplayInfo);
+            if (!reply.IsOk)
+            {
+                return reply.Status;
+            }
+            info = BasaltDisplayInfo.FromRpcReply(reply);
+            return SipServiceProtocol.RpcOk;
+        }
+
+        /// <summary>Queries current VSync timing or blocks ticklessly until at least <paramref name="minSequence"/> presents have completed.</summary>
+        /// <param name="minSequence">Minimum target presentation sequence (0 returns immediately with current timing).</param>
+        /// <param name="sequence">Receives the current presentation sequence.</param>
+        /// <param name="nowTsc">Receives the current monotonic TSC timestamp.</param>
+        /// <param name="nextVblankTsc">Receives the estimated next vblank TSC timestamp.</param>
+        /// <param name="refreshMilliHz">Receives the active refresh rate in millihertz.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int WaitVSync(
+            ulong minSequence,
+            out ulong sequence,
+            out ulong nowTsc,
+            out ulong nextVblankTsc,
+            out uint refreshMilliHz)
+        {
+            sequence = 0UL;
+            nowTsc = 0UL;
+            nextVblankTsc = 0UL;
+            refreshMilliHz = 0U;
+            if (_session == null || !_session.IsConnected)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            RpcReply reply = _session.Call(VulkanCapsuleProtocol.VkOpWaitVSync, 0U, minSequence);
+            if (!reply.IsOk)
+            {
+                return reply.Status;
+            }
+            sequence = reply.Res0;
+            nowTsc = reply.Res1;
+            nextVblankTsc = reply.Res2;
+            refreshMilliHz = (uint)(reply.Res3 & 0xFFFFFFFFUL);
             return SipServiceProtocol.RpcOk;
         }
 

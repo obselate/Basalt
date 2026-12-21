@@ -62,6 +62,15 @@ public shared class CompositorScene {
     /// Active hardware backend kind reported by GPU.VK.
     public var GpuBackendKind uint32 = 0U
 
+    /// Number of active scanout displays reported by GPU.VK (minimum 1).
+    public var DisplayCount uint32 = 1U
+
+    /// Active scanout refresh rate in millihertz reported by GPU.VK.
+    public var RefreshMilliHz uint32 = 60000U
+
+    /// Monotonic TSC timestamp of the most recently completed compositor present.
+    public var LastPresentTsc uint64 = 0UL
+
     /// Number of transparent GPU.VK reconnects completed after driver respawns.
     public var GpuReconnectCount uint32 = 0U
 
@@ -1545,7 +1554,8 @@ public shared class CompositorScene {
         if r1 != 0UL {
             LastFrameHash = r1
         }
-        let elapsed = SipAbi.ReadTsc() - tStart
+        LastPresentTsc = SipAbi.ReadTsc()
+        let elapsed = LastPresentTsc - tStart
         LastFrameCycles = elapsed
         if elapsed > MaxFrameCycles {
             MaxFrameCycles = elapsed
@@ -1825,6 +1835,26 @@ public shared class CompositorScene {
         GpuBackendKind = uint32(qReply.Res1 & 0xFFFFFFFFUL)
         outDisplayW = uint32(qReply.Res2 & 0xFFFFFFFFUL)
         outDisplayH = uint32(qReply.Res2 >> 32)
+        let dReply = gpu.Call(VulkanCapsuleProtocol.VkOpQueryDisplayInfo)
+        if dReply.Status == SipServiceProtocol.RpcOk {
+            let dW = uint32(dReply.Res0 & 0xFFFFFFFFUL)
+            let dH = uint32(dReply.Res0 >> 32)
+            let rate = uint32(dReply.Res1 >> 32)
+            let count = uint32((dReply.Res1 >> 16) & 0xFFFFUL)
+            if dW > 0U && dH > 0U {
+                outDisplayW = dW
+                outDisplayH = dH
+            }
+            if rate > 0U {
+                RefreshMilliHz = rate
+            }
+            DisplayCount = if count > 0U {
+                count
+            } else {
+                1U
+            }
+            LastPresentTsc = dReply.Res3
+        }
         return true
     }
 

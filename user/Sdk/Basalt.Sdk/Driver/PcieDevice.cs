@@ -134,6 +134,33 @@ namespace Basalt.Sdk.Driver
         /// <summary>Gets the PCI BAR index hosting the MSI-X PBA.</summary>
         public byte MsixPbaBir { get; private set; }
 
+        /// <summary>Gets the byte offset of the VirtIO common configuration structure within <see cref="VirtioCommonBar"/>.</summary>
+        public uint VirtioCommonOffset { get; private set; }
+
+        /// <summary>Gets the byte offset of the VirtIO notification region within <see cref="VirtioNotifyBar"/>.</summary>
+        public uint VirtioNotifyOffset { get; private set; }
+
+        /// <summary>Gets the VirtIO queue notification offset multiplier in bytes.</summary>
+        public uint VirtioNotifyMultiplier { get; private set; }
+
+        /// <summary>Gets the byte offset of the VirtIO device configuration region within <see cref="VirtioDeviceCfgBar"/>.</summary>
+        public uint VirtioDeviceCfgOffset { get; private set; }
+
+        /// <summary>Gets the PCI BAR index hosting the VirtIO common configuration structure, or 0xFF if absent.</summary>
+        public byte VirtioCommonBar { get; private set; } = 0xFF;
+
+        /// <summary>Gets the PCI BAR index hosting the VirtIO notification region, or 0xFF if absent.</summary>
+        public byte VirtioNotifyBar { get; private set; } = 0xFF;
+
+        /// <summary>Gets the PCI BAR index hosting the VirtIO device configuration region, or 0xFF if absent.</summary>
+        public byte VirtioDeviceCfgBar { get; private set; } = 0xFF;
+
+        /// <summary>Gets the bitmask of discovered VirtIO PCIe capabilities (bit 0 common, bit 1 notify, bit 2 device config).</summary>
+        public byte VirtioCapFlags { get; private set; }
+
+        /// <summary>Gets a value indicating whether VirtIO common and notify capabilities were discovered via PCI configuration space.</summary>
+        public bool HasVirtioCaps => (VirtioCapFlags & 0x03) == 0x03;
+
         /// <summary>Gets the mapped virtual base address of BAR0, or 0 when not mapped.</summary>
         public ulong Bar0Address => _barBases[0];
 
@@ -225,6 +252,14 @@ namespace Basalt.Sdk.Driver
             {
                 MsixVectorCount = msix;
             }
+            VirtioCommonOffset = BasaltAbi.ReadU32(descAddr + 0x60UL);
+            VirtioNotifyOffset = BasaltAbi.ReadU32(descAddr + 0x64UL);
+            VirtioNotifyMultiplier = BasaltAbi.ReadU32(descAddr + 0x68UL);
+            VirtioDeviceCfgOffset = BasaltAbi.ReadU32(descAddr + 0x6CUL);
+            VirtioCommonBar = BasaltAbi.ReadU8(descAddr + 0x70UL);
+            VirtioNotifyBar = BasaltAbi.ReadU8(descAddr + 0x71UL);
+            VirtioDeviceCfgBar = BasaltAbi.ReadU8(descAddr + 0x72UL);
+            VirtioCapFlags = BasaltAbi.ReadU8(descAddr + 0x73UL);
             return true;
         }
 

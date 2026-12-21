@@ -107,16 +107,40 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
     /// Deferred submit optional signal value.
     private var _waitSigVal[]uint64 = [64]uint64{}
 
+    /// Maximum concurrently parked `VkOpWaitVSync` waiters.
+    private const MaxVsyncWaiters int32 = 16
+
     /// Cumulative presented frame count across all clients.
     private var _presentedFrames uint64 = 0UL
 
+    /// Calibrated platform TSC frequency in Hz used for VSync period math and bounded DMA timeouts.
+    private var _tscHz uint64 = 2000000000UL
+
+    /// Parked VSync waiter active flags.
+    private var _vsyncActive[]uint32 = [16]uint32{}
+
+    /// Parked VSync waiter client session slots.
+    private var _vsyncClientSlot[]int32 = [16]int32{}
+
+    /// Parked VSync waiter RPC correlation IDs.
+    private var _vsyncReqId[]uint64 = [16]uint64{}
+
+    /// Parked VSync waiter minimum target presentation sequence.
+    private var _vsyncTargetSeq[]uint64 = [16]uint64{}
+
     /// Acquires UEFI GOP and PCIe Class 0x03 display devices via <paramref name="directory"/> and initializes GPU hardware backends.
     /// @param directory Connected Supervisor SUP.DIR service session.
+    /// @param tscHz Calibrated platform TSC frequency in Hz.
     /// @param outErrCode Receives a diagnostic failure code on initialization failure, or 0 on success.
     /// @returns True when at least one hardware scanout backend initialized cleanly.
-    public func InitializeHardware(directory ServiceSession?, out outErrCode uint64) bool {
+    public func InitializeHardware(directory ServiceSession?, tscHz uint64, out outErrCode uint64) bool {
         outErrCode = 0UL
         _presentedFrames = 0UL
+        _tscHz = if tscHz >= 1000000UL {
+            tscHz
+        } else {
+            2000000000UL
+        }
         if directory == nil {
             outErrCode = 0xDEAD3C01UL
             return false
@@ -172,7 +196,8 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
             out virtioDev
         ) == SipServiceProtocol.RpcOk &&
             virtioDev != nil {
-            if virtioDev.GetBarSize(4U) >= 0x4000UL && virtioDev.MsixVectorCount >= 2U {
+            let _ = virtioDev.QueryBars(directory)
+            if (virtioDev.HasVirtioCaps || virtioDev.GetBarSize(4U) >= 0x4000UL) && virtioDev.MsixVectorCount >= 2U {
                 _virtioPcie = virtioDev
             } else {
                 virtioDev.Dispose()
@@ -190,7 +215,7 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
                 _vendorPcie = vDev
                 let vendorIdsAndMsix = uint64(vDev.VendorDeviceId) | (uint64(vDev.MsixVectorCount) << 32)
                 if !VendorPcieGpuDevice.Initialize(
-                    vDev.Handle,
+                    vDev,
                     vendorIdsAndMsix,
                     mmioBar,
                     vramBar,
@@ -214,13 +239,9 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
             }
         }
 
-        let virtioHandle = if let vp = _virtioPcie {
-            vp.Handle
-        } else {
-            0UL
-        }
         let virtioOk = VirtioGpuDevice.Initialize(
-            virtioHandle,
+            _virtioPcie,
+            _tscHz,
             gopVmo,
             gopByteLen,
             gopWidth,
@@ -359,6 +380,40 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
             if deferred {
                 return RpcReply.Deferred
             }
+        } else if op == VulkanCapsuleProtocol.VkOpQueryDisplayInfo {
+            let useVendor = VirtioGpuDevice.BackendKind != VulkanCapsuleProtocol.GpuBackendVirtioVtd &&
+                VendorPcieGpuDevice.IsActive
+            let dispW = if useVendor {
+                VendorPcieGpuDevice.DisplayWidth
+            } else {
+                VirtioGpuDevice.DisplayWidth
+            }
+            let dispH = if useVendor {
+                VendorPcieGpuDevice.DisplayHeight
+            } else {
+                VirtioGpuDevice.DisplayHeight
+            }
+            let uiScale uint32 = if dispW >= 1920U {
+                2U
+            } else {
+                1U
+            }
+            let lastTsc = if useVendor {
+                VendorPcieGpuDevice.LastPresentTsc
+            } else {
+                VirtioGpuDevice.LastPresentTsc
+            }
+            r0 = (uint64(dispH) << 32) | uint64(dispW)
+            r1 = (uint64(VirtioGpuDevice.RefreshMilliHz) << 32) |
+            ((uint64(VirtioGpuDevice.DisplayCount & 0xFFFFU) << 16) | uint64(uiScale & 0xFFFFU))
+            r2 = _presentedFrames
+            r3 = lastTsc
+        } else if op == VulkanCapsuleProtocol.VkOpWaitVSync {
+            var deferred = false
+            status = HandleWaitVSync(slot, request.RequestId, a0, out r0, out r1, out r2, out r3, out deferred)
+            if deferred {
+                return RpcReply.Deferred
+            }
         } else if op == VulkanCapsuleProtocol.VkOpPresentScanout {
             if !IsScanoutAuthorized(request) {
                 status = SipServiceProtocol.RpcErrDenied
@@ -392,6 +447,7 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
     /// @param clientSlot Zero-based disconnected client session slot.
     public func OnClientDisconnected(clientSlot int32) void {
         CancelWaitersForClient(clientSlot)
+        CancelVsyncWaitersForClient(clientSlot)
         VulkanCommandProcessor.UnregisterAllForSession(clientSlot)
         CloseAllTimelines(clientSlot)
         CloseClientCommandBuffer(clientSlot)
@@ -421,6 +477,7 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
         }
         HardwareShutDown = true
         CancelWaitersForClient(-1)
+        CancelVsyncWaitersForClient(-1)
         var i int32 = 0
         while i < _cmdCap {
             CloseClientCommandBuffer(i)
@@ -981,6 +1038,7 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
             VulkanCapsuleProtocol.ComputeFnv1a64Aligned8(srcVaddr, hashBytes)
         }
         _presentedFrames = _presentedFrames + 1UL
+        WakeVsyncWaiters()
 
         if sigTlId != 0U {
             AdvanceTimeline(sigTlId, signalValue)
@@ -1151,6 +1209,107 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
         }
     }
 
+    /// Computes the next estimated vblank TSC timestamp for <paramref name="nowTsc"/> and <paramref name="refreshMilliHz"/>.
+    /// @param nowTsc Current monotonic TSC timestamp.
+    /// @param refreshMilliHz Refresh rate in millihertz.
+    /// @returns Estimated next vblank TSC timestamp.
+    private func ComputeNextVblankTsc(nowTsc uint64, refreshMilliHz uint32) uint64 {
+        let rate = if refreshMilliHz > 0U {
+            uint64(refreshMilliHz)
+        } else {
+            60000UL
+        }
+        let period = (_tscHz * 1000UL) / rate
+        if period == 0UL {
+            return nowTsc
+        }
+        let rem = nowTsc % period
+        return nowTsc + (period - rem)
+    }
+
+    /// Returns immediate VSync timing when <paramref name="minSeq"/> is 0 or already presented, or parks a deferred reply until the next present.
+    /// @param slot Calling client session slot.
+    /// @param reqId Request correlation ID.
+    /// @param minSeq Minimum presentation sequence required (0 for immediate timing query).
+    /// @param outSeq Receives the current presentation sequence.
+    /// @param outNowTsc Receives the current monotonic TSC timestamp.
+    /// @param outNextVblank Receives the estimated next vblank TSC timestamp.
+    /// @param outRefreshMilliHz Receives the active refresh rate in millihertz.
+    /// @param outDeferred Receives true when parked awaiting a future present.
+    /// @returns RpcOk on success, or RpcErrNoSpace if all waiter slots are occupied.
+    private func HandleWaitVSync(
+        slot int32,
+        reqId uint64,
+        minSeq uint64,
+        out outSeq uint64,
+        out outNowTsc uint64,
+        out outNextVblank uint64,
+        out outRefreshMilliHz uint64,
+        out outDeferred bool
+    ) int32 {
+        outSeq = _presentedFrames
+        let nowTsc = SipAbi.ReadTsc()
+        let rate = VirtioGpuDevice.RefreshMilliHz
+        outNowTsc = nowTsc
+        outNextVblank = ComputeNextVblankTsc(nowTsc, rate)
+        outRefreshMilliHz = uint64(rate)
+        outDeferred = false
+        if minSeq == 0UL || minSeq <= _presentedFrames {
+            return SipServiceProtocol.RpcOk
+        }
+        if _host == nil {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        var i int32 = 0
+        while i < MaxVsyncWaiters {
+            if _vsyncActive[i] == 0U {
+                _vsyncActive[i] = 1U
+                _vsyncClientSlot[i] = slot
+                _vsyncReqId[i] = reqId
+                _vsyncTargetSeq[i] = minSeq
+                outDeferred = true
+                return SipServiceProtocol.RpcOk
+            }
+            i = i + 1
+        }
+        return SipServiceProtocol.RpcErrNoSpace
+    }
+
+    /// Wakes all parked `VkOpWaitVSync` waiters satisfied by <see cref="_presentedFrames"/>.
+    private func WakeVsyncWaiters() void {
+        if let host = _host {
+            let nowTsc = SipAbi.ReadTsc()
+            let rate = VirtioGpuDevice.RefreshMilliHz
+            let nextVblank = ComputeNextVblankTsc(nowTsc, rate)
+            var i int32 = 0
+            while i < MaxVsyncWaiters {
+                if _vsyncActive[i] != 0U && _presentedFrames >= _vsyncTargetSeq[i] {
+                    let cSlot = _vsyncClientSlot[i]
+                    let rId = _vsyncReqId[i]
+                    _vsyncActive[i] = 0U
+                    let _ = host.TrySendReply(
+                        cSlot,
+                        rId,
+                        RpcReply(SipServiceProtocol.RpcOk, _presentedFrames, nowTsc, nextVblank, uint64(rate))
+                    )
+                }
+                i = i + 1
+            }
+        }
+    }
+
+    /// Cancels all parked VSync waiters belonging to <paramref name="clientSlot"/>, or all slots when negative.
+    /// @param clientSlot Disconnected client slot index, or -1 for shutdown.
+    private func CancelVsyncWaitersForClient(clientSlot int32) void {
+        var i int32 = 0
+        while i < MaxVsyncWaiters {
+            if _vsyncActive[i] != 0U && (clientSlot < 0 || _vsyncClientSlot[i] == clientSlot) {
+                _vsyncActive[i] = 0U
+            }
+            i = i + 1
+        }
+    }
+
     /// Fails any parked waiters referencing <paramref name="timelineId"/> before that timeline is destroyed.
     /// @param timelineId One-based timeline semaphore identifier being destroyed.
     private func FailWaitersForTimeline(timelineId uint32) void {
@@ -1204,7 +1363,7 @@ public shared class GpuDriverProgram {
         handler.SetHost(host)
         let dir ServiceSession? = host.Directory
         var errCode uint64 = 0UL
-        if !handler.InitializeHardware(dir, out errCode) {
+        if !handler.InitializeHardware(dir, host.TscHz, out errCode) {
             host.SignalFailure(
                 if errCode != 0UL {
                     errCode
