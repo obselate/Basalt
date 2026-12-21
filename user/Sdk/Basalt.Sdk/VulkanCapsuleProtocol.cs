@@ -27,6 +27,9 @@ namespace Basalt.Sip.Common
         /// <summary>UI.SHELL RPC opcode opening or focusing a built-in shell window (1=Session, 2=Windows Inspector).</summary>
         public const uint ShellOpToggleWindow = 3U;
 
+        /// <summary>UI.SHELL RPC opcode running the live Desktop GUI v1 compositor verification suite.</summary>
+        public const uint ShellOpVerifyDesktopV1 = 4U;
+
         /// <summary>GPU backend identifier indicating live hardware virtio-gpu-pci under Intel VT-d DMA and MSI-X.</summary>
         public const uint GpuBackendVirtioVtd = 1U;
 
@@ -165,6 +168,171 @@ namespace Basalt.Sip.Common
         /// <summary>Window creation flag marking a chromeless pinned surface such as the desktop top telemetry bar.</summary>
         public const uint WindowFlagChromeless = 1U;
 
+        /// <summary>Window creation flag enabling shared title bar interactive regions drawn by the client.</summary>
+        public const uint WindowFlagSharedTitleBar = 2U;
+
+        /// <summary>Window creation flag designating application-drawn custom chrome without server title bar rendering.</summary>
+        public const uint WindowFlagCustomChrome = 4U;
+
+        /// <summary>Window flag pinning a window into the Always on top stacking layer above normal windows.</summary>
+        public const uint WindowFlagAlwaysOnTop = 8U;
+
+        /// <summary>Window flag marking a parent-blocking modal dialog.</summary>
+        public const uint WindowFlagModal = 16U;
+
+        /// <summary>Window flag marking a non-blocking modeless tool window stacked above its owner.</summary>
+        public const uint WindowFlagModelessTool = 32U;
+
+        /// <summary>Window flag marking a transient popup or context menu surface.</summary>
+        public const uint WindowFlagPopupMenu = 64U;
+
+        /// <summary>Privileged window flag reserving the topmost trusted permission prompt layer.</summary>
+        public const uint WindowFlagTrustedOverlay = 128U;
+
+        /// <summary>Privileged window flag reserving the shell overlay layer such as Open Edge and Start.</summary>
+        public const uint WindowFlagShellOverlay = 256U;
+
+        /// <summary>Window flag marking borderless fullscreen presentation hiding chrome and Open Edge.</summary>
+        public const uint WindowFlagBorderlessFullscreen = 512U;
+
+        /// <summary>Window flag enabling SrcOver alpha blending during compositor scanout blitting.</summary>
+        public const uint WindowFlagTransparent = 1024U;
+
+        /// <summary>Window state value indicating a free-floating window.</summary>
+        public const uint WindowStateFloating = 0U;
+
+        /// <summary>Window state value indicating a maximized window filling the display.</summary>
+        public const uint WindowStateMaximized = 1U;
+
+        /// <summary>Window state value indicating a hidden minimized window.</summary>
+        public const uint WindowStateMinimized = 2U;
+
+        /// <summary>Window state value indicating a left-half Flush split snap.</summary>
+        public const uint WindowStateSnapLeft = 3U;
+
+        /// <summary>Window state value indicating a right-half Flush split snap.</summary>
+        public const uint WindowStateSnapRight = 4U;
+
+        /// <summary>Window state value indicating a top-left quadrant Flush split snap.</summary>
+        public const uint WindowStateSnapTopLeft = 5U;
+
+        /// <summary>Window state value indicating a top-right quadrant Flush split snap.</summary>
+        public const uint WindowStateSnapTopRight = 6U;
+
+        /// <summary>Window state value indicating a bottom-left quadrant Flush split snap.</summary>
+        public const uint WindowStateSnapBottomLeft = 7U;
+
+        /// <summary>Window state value indicating a bottom-right quadrant Flush split snap.</summary>
+        public const uint WindowStateSnapBottomRight = 8U;
+
+        /// <summary>Window state value indicating borderless fullscreen presentation.</summary>
+        public const uint WindowStateFullscreen = 9U;
+
+        /// <summary>Window state action restoring one placement history step backward.</summary>
+        public const uint WindowActionRestoreStep = 0U;
+
+        /// <summary>Window state action maximizing the window to the active display.</summary>
+        public const uint WindowActionMaximize = 1U;
+
+        /// <summary>Window state action minimizing the window.</summary>
+        public const uint WindowActionMinimize = 2U;
+
+        /// <summary>Window state action snapping the window to the left half.</summary>
+        public const uint WindowActionSnapLeft = 3U;
+
+        /// <summary>Window state action snapping the window to the right half.</summary>
+        public const uint WindowActionSnapRight = 4U;
+
+        /// <summary>Window state action snapping the window to the top-left quadrant.</summary>
+        public const uint WindowActionSnapTopLeft = 5U;
+
+        /// <summary>Window state action snapping the window to the top-right quadrant.</summary>
+        public const uint WindowActionSnapTopRight = 6U;
+
+        /// <summary>Window state action snapping the window to the bottom-left quadrant.</summary>
+        public const uint WindowActionSnapBottomLeft = 7U;
+
+        /// <summary>Window state action snapping the window to the bottom-right quadrant.</summary>
+        public const uint WindowActionSnapBottomRight = 8U;
+
+        /// <summary>Window state action entering borderless fullscreen presentation.</summary>
+        public const uint WindowActionFullscreen = 9U;
+
+        /// <summary>Window state action toggling the Always on top layer flag.</summary>
+        public const uint WindowActionToggleAlwaysOnTop = 10U;
+
+        /// <summary>Window state action exiting borderless fullscreen back to the prior state.</summary>
+        public const uint WindowActionExitFullscreen = 11U;
+
+        /// <summary>Workspace management sub-operation querying active workspace metadata.</summary>
+        public const uint WorkspaceOpQuery = 0U;
+
+        /// <summary>Workspace management sub-operation switching linked displays to an explicit workspace index.</summary>
+        public const uint WorkspaceOpSwitchTo = 1U;
+
+        /// <summary>Workspace management sub-operation stepping linked displays by a signed delta.</summary>
+        public const uint WorkspaceOpSwitchDelta = 2U;
+
+        /// <summary>Workspace management sub-operation creating a new linked workspace.</summary>
+        public const uint WorkspaceOpCreate = 3U;
+
+        /// <summary>Workspace management sub-operation renaming an existing workspace.</summary>
+        public const uint WorkspaceOpRename = 4U;
+
+        /// <summary>Workspace management sub-operation removing an empty workspace.</summary>
+        public const uint WorkspaceOpRemoveEmpty = 5U;
+
+        /// <summary>Flush split axis selecting the shared vertical column divider.</summary>
+        public const uint FlushAxisVertical = 0U;
+
+        /// <summary>Flush split axis selecting the left column horizontal divider.</summary>
+        public const uint FlushAxisHorizontalLeft = 1U;
+
+        /// <summary>Flush split axis selecting the right column horizontal divider.</summary>
+        public const uint FlushAxisHorizontalRight = 2U;
+
+        /// <summary>Flush split axis centering the vertical divider at 50 percent.</summary>
+        public const uint FlushAxisCenterVertical = 3U;
+
+        /// <summary>Flush split axis centering both horizontal dividers at 50 percent.</summary>
+        public const uint FlushAxisCenterHorizontal = 4U;
+
+        /// <summary>Flush split axis centering all dividers into equal quadrants.</summary>
+        public const uint FlushAxisCenterAll = 5U;
+
+        /// <summary>Display topology operation querying configured logical displays.</summary>
+        public const uint DisplayTopoOpQuery = 0U;
+
+        /// <summary>Display topology operation configuring or updating the simulated secondary display bounds.</summary>
+        public const uint DisplayTopoOpSetSecondary = 1U;
+
+        /// <summary>Display topology operation simulating secondary display disconnect and window recovery.</summary>
+        public const uint DisplayTopoOpDisconnect = 2U;
+
+        /// <summary>Display topology operation simulating secondary display reconnect and placement restore.</summary>
+        public const uint DisplayTopoOpReconnect = 3U;
+
+        /// <summary>Relation sub-operation assigning parent window, modal flag, and application group tag.</summary>
+        public const uint WindowRelationOpSet = 0U;
+
+        /// <summary>Relation sub-operation defining the interactive application control rectangle inside a shared title bar.</summary>
+        public const uint WindowRelationOpSharedRect = 1U;
+
+        /// <summary>Relation sub-operation updating a window attention request without stealing focus.</summary>
+        public const uint WindowRelationOpAttention = 2U;
+
+        /// <summary>Extended window metadata flag indicating an active attention request.</summary>
+        public const uint WindowMetaFlagAttention = 1U;
+
+        /// <summary>Extended window metadata flag indicating Always on top stacking.</summary>
+        public const uint WindowMetaFlagAlwaysOnTop = 2U;
+
+        /// <summary>Extended window metadata flag indicating a minimized window.</summary>
+        public const uint WindowMetaFlagMinimized = 4U;
+
+        /// <summary>Extended window metadata flag indicating temporary display-disconnect displacement.</summary>
+        public const uint WindowMetaFlagDisplaced = 8U;
+
         /// <summary>UI.COMP RPC opcode querying composited frame count, partial-damage frame count, and recent/max frame cycle pacing counters.</summary>
         public const uint CompOpQueryPacingStats = 7U;
 
@@ -206,6 +374,33 @@ namespace Basalt.Sip.Common
 
         /// <summary>UI.COMP RPC opcode querying active display dimensions, refresh rate, display count, scale factor, and present sequence.</summary>
         public const uint CompOpQueryDisplayInfo = 20U;
+
+        /// <summary>UI.COMP RPC opcode applying a Desktop GUI v1 window state transition or Always on top toggle.</summary>
+        public const uint CompOpSetWindowState = 21U;
+
+        /// <summary>UI.COMP RPC opcode assigning or clearing a lifetime-bound numbered switcher pin (1..9) on a window.</summary>
+        public const uint CompOpSetWindowPin = 22U;
+
+        /// <summary>UI.COMP RPC opcode moving a window to another linked workspace without changing the active workspace.</summary>
+        public const uint CompOpSetWindowWorkspace = 23U;
+
+        /// <summary>UI.COMP RPC opcode querying, switching, creating, renaming, or removing empty linked workspaces.</summary>
+        public const uint CompOpManageWorkspace = 24U;
+
+        /// <summary>UI.COMP RPC opcode updating window parent/group relations, shared title bar rects, or attention requests.</summary>
+        public const uint CompOpSetWindowRelation = 25U;
+
+        /// <summary>UI.COMP RPC opcode adjusting or centering Flush split dividers in the active workspace.</summary>
+        public const uint CompOpAdjustFlushDivider = 26U;
+
+        /// <summary>UI.COMP RPC opcode configuring Open Edge reserved display insets and registering the shell action subscriber.</summary>
+        public const uint CompOpSetShellInsets = 27U;
+
+        /// <summary>UI.COMP RPC opcode routing pointer scroll wheel deltas to the window under the cursor without raising or focusing it.</summary>
+        public const uint CompOpPointerWheel = 28U;
+
+        /// <summary>UI.COMP RPC opcode simulating logical display topology changes for disconnect and reconnect recovery testing.</summary>
+        public const uint CompOpSimulateDisplayTopology = 29U;
 
         /// <summary>Built-in dark slate and sky interactive desktop theme preset.</summary>
         public const uint CompThemeSlateDark = 0U;
@@ -254,6 +449,51 @@ namespace Basalt.Sip.Common
 
         /// <summary>Compositor client event kind requesting that the owning client close its window.</summary>
         public const uint CompEventCloseRequested = 11U;
+
+        /// <summary>Compositor event kind requesting the window menu for a target window.</summary>
+        public const uint CompEventWindowMenuRequested = 12U;
+
+        /// <summary>Compositor event kind delivering a privileged shell action notification (Param0 = ShellAction*).</summary>
+        public const uint CompEventShellAction = 13U;
+
+        /// <summary>Compositor event kind notifying a window owner of a state transition (Param0 = state, Param1 = flags).</summary>
+        public const uint CompEventStateChanged = 14U;
+
+        /// <summary>Shell action toggling the Start panel over Open Edge.</summary>
+        public const uint ShellActionToggleStart = 1U;
+
+        /// <summary>Shell action opening the Alt + Tab window switcher overlay.</summary>
+        public const uint ShellActionSwitcherOpen = 2U;
+
+        /// <summary>Shell action stepping selection inside the Alt + Tab switcher (Param1 = signed delta).</summary>
+        public const uint ShellActionSwitcherStep = 3U;
+
+        /// <summary>Shell action committing the active Alt + Tab switcher selection.</summary>
+        public const uint ShellActionSwitcherCommit = 4U;
+
+        /// <summary>Shell action cancelling the Alt + Tab switcher without altering focus history.</summary>
+        public const uint ShellActionSwitcherCancel = 5U;
+
+        /// <summary>Shell action jumping to a numbered switcher pin (Param1 = pin 1..9).</summary>
+        public const uint ShellActionSwitcherPinJump = 6U;
+
+        /// <summary>Shell action toggling the Super + Tab workspace overview.</summary>
+        public const uint ShellActionWorkspaceOverview = 7U;
+
+        /// <summary>Shell action reporting a linked workspace switch (Param1 = active workspace id).</summary>
+        public const uint ShellActionWorkspaceChanged = 8U;
+
+        /// <summary>Shell action reporting a background attention flag change (Param1 = window id, Param2 = active).</summary>
+        public const uint ShellActionAttentionChanged = 9U;
+
+        /// <summary>Shell action requesting temporary reveal of Open Edge over a maximized window.</summary>
+        public const uint ShellActionRevealOpenEdge = 10U;
+
+        /// <summary>Shell action signalling fullscreen recovery and input-capture release.</summary>
+        public const uint ShellActionFullscreenRecovery = 11U;
+
+        /// <summary>Shell action signalling a change to window list membership, state, or pin assignment.</summary>
+        public const uint ShellActionWindowListChanged = 12U;
 
         /// <summary>Magic signature validating an initialized 4 KB UI.COMP SPSC client event ring VMO.</summary>
         public const ulong CompEventRingMagic = 0xBA5A174556454E54UL;
@@ -930,6 +1170,45 @@ namespace Basalt.Sip.Common
             SipAbi.MemoryFence();
             return true;
         }
+
+        /// <summary>Packs Desktop GUI v1 window state, workspace, pin, parent, and metadata flags into a 32-bit wire field.</summary>
+        /// <param name="state">Window state constant (`WindowState*`).</param>
+        /// <param name="workspaceId">Zero-based linked workspace identifier (`0..15`).</param>
+        /// <param name="pinNumber">Numbered switcher pin (`0` or `1..9`).</param>
+        /// <param name="parentWindowId">Owning parent window identifier (`0..64`).</param>
+        /// <param name="metaFlags">Metadata flag bitmask (`WindowMetaFlag*`).</param>
+        /// <returns>Packed 32-bit metadata word stored at offset `0x30` in `CompOpListWindows` records.</returns>
+        public static uint PackWindowMeta(uint state, uint workspaceId, uint pinNumber, uint parentWindowId, uint metaFlags)
+            => (state & 0x0FU) |
+               ((workspaceId & 0x0FU) << 4) |
+               ((pinNumber & 0x0FU) << 8) |
+               ((parentWindowId & 0xFFU) << 12) |
+               ((metaFlags & 0xFFU) << 20);
+
+        /// <summary>Extracts the window state constant (`0..15`) from a packed metadata word.</summary>
+        /// <param name="packedMeta">Packed metadata word from record offset `0x30`.</param>
+        /// <returns>Decoded `WindowState*` value.</returns>
+        public static uint UnpackWindowState(uint packedMeta) => packedMeta & 0x0FU;
+
+        /// <summary>Extracts the linked workspace identifier (`0..15`) from a packed metadata word.</summary>
+        /// <param name="packedMeta">Packed metadata word from record offset `0x30`.</param>
+        /// <returns>Zero-based workspace index.</returns>
+        public static uint UnpackWindowWorkspace(uint packedMeta) => (packedMeta >> 4) & 0x0FU;
+
+        /// <summary>Extracts the numbered switcher pin (`0` or `1..9`) from a packed metadata word.</summary>
+        /// <param name="packedMeta">Packed metadata word from record offset `0x30`.</param>
+        /// <returns>Pin number, or 0 when unpinned.</returns>
+        public static uint UnpackWindowPin(uint packedMeta) => (packedMeta >> 8) & 0x0FU;
+
+        /// <summary>Extracts the parent window identifier (`0..255`) from a packed metadata word.</summary>
+        /// <param name="packedMeta">Packed metadata word from record offset `0x30`.</param>
+        /// <returns>One-based parent window identifier, or 0 when unowned.</returns>
+        public static uint UnpackWindowParent(uint packedMeta) => (packedMeta >> 12) & 0xFFU;
+
+        /// <summary>Extracts the `WindowMetaFlag*` bitmask from a packed metadata word.</summary>
+        /// <param name="packedMeta">Packed metadata word from record offset `0x30`.</param>
+        /// <returns>Decoded metadata flags.</returns>
+        public static uint UnpackWindowMetaFlags(uint packedMeta) => (packedMeta >> 20) & 0xFFU;
 
         /// <summary>Computes a byte-exact 64-bit FNV-1a digest over <paramref name="byteLen"/> bytes using 8-byte aligned reads.</summary>
         /// <param name="vaddr">8-byte-aligned readable virtual base address.</param>

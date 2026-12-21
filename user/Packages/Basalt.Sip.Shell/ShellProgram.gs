@@ -35,6 +35,8 @@ public class ShellServiceHandler : IServiceRequestHandler, IServiceLifecycleHand
         } else if op == VulkanCapsuleProtocol.ShellOpToggleWindow {
             status = DesktopSession.ToggleWindow(uint32(a0 & 0xFFFFFFFFUL))
             r0 = uint64(DesktopSession.OpenWindowMask())
+        } else if op == VulkanCapsuleProtocol.ShellOpVerifyDesktopV1 {
+            status = DesktopSession.VerifyDesktopV1(out r0)
         } else {
             status = SipServiceProtocol.RpcErrInvalid
         }

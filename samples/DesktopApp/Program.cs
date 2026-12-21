@@ -41,9 +41,9 @@ namespace Basalt.Sample.DesktopApp
                 return 2;
             }
             RpcReply shellReply = shellSession.Call(VulkanCapsuleProtocol.ShellOpQueryStatus);
-            shellSession.Dispose();
             if (!shellReply.IsOk || (shellReply.Res1 & 7UL) != 7UL)
             {
+                shellSession.Dispose();
                 app.WriteLine("ERR: UI.SHELL status invalid");
                 return 3;
             }
@@ -51,6 +51,7 @@ namespace Basalt.Sample.DesktopApp
             if (BasaltDesktopSession.Connect(app.Directory, out BasaltDesktopSession desktop) != SipServiceProtocol.RpcOk ||
                 desktop == null)
             {
+                shellSession.Dispose();
                 app.WriteLine("ERR: UI.COMP connect failed");
                 return 4;
             }
@@ -59,6 +60,7 @@ namespace Basalt.Sample.DesktopApp
             if (gpuCheck != 0)
             {
                 desktop.Dispose();
+                shellSession.Dispose();
                 return gpuCheck;
             }
 
@@ -90,9 +92,26 @@ namespace Basalt.Sample.DesktopApp
                     return 7;
                 }
 
+                BasaltWindow deniedTrust = null;
+                BasaltWindow deniedShell = null;
+                if (desktop.CreateWindow(0U, 0U, 120U, 80U, 10U, out deniedTrust, VulkanCapsuleProtocol.WindowFlagTrustedOverlay, "BAD") != SipServiceProtocol.RpcErrDenied ||
+                    desktop.CreateWindow(0U, 0U, 120U, 80U, 10U, out deniedShell, VulkanCapsuleProtocol.WindowFlagShellOverlay, "BAD") != SipServiceProtocol.RpcErrDenied)
+                {
+                    deniedTrust?.Dispose();
+                    deniedShell?.Dispose();
+                    app.WriteLine("ERR: unprivileged overlay flag not denied");
+                    return 13;
+                }
+                if (desktop.CreateWorkspace("BadWs", out _) != SipServiceProtocol.RpcErrDenied ||
+                    desktop.SendPointerWheel(10U, 10U, 0, 120) != SipServiceProtocol.RpcErrDenied)
+                {
+                    app.WriteLine("ERR: unprivileged WM opcode not denied");
+                    return 14;
+                }
+
                 uint winW = geom.Width >= 520U ? 360U : 240U;
                 uint winH = geom.Height >= 360U ? 220U : 160U;
-                if (desktop.CreateWindow(80U, 80U, winW, winH, 10U, out BasaltWindow win, 0U, "SAMPLE.GUI") != SipServiceProtocol.RpcOk ||
+                if (desktop.CreateWindow(80U, 80U, winW, winH, 10U, out BasaltWindow win, VulkanCapsuleProtocol.WindowFlagSharedTitleBar | VulkanCapsuleProtocol.WindowFlagAlwaysOnTop, "SAMPLE.GUI") != SipServiceProtocol.RpcOk ||
                     win == null)
                 {
                     app.WriteLine("ERR: CreateWindow failed");
@@ -116,6 +135,35 @@ namespace Basalt.Sample.DesktopApp
                         app.WriteLine("ERR: SetTitle failed");
                         return 10;
                     }
+                    if (win.SetSharedTitleBarRegion(40, 2, 120, 22) != SipServiceProtocol.RpcOk ||
+                        win.RequestAttention(true) != SipServiceProtocol.RpcOk ||
+                        win.Snap(VulkanCapsuleProtocol.WindowActionSnapLeft) != SipServiceProtocol.RpcOk ||
+                        win.Maximize() != SipServiceProtocol.RpcOk ||
+                        win.RestoreStep() != SipServiceProtocol.RpcOk ||
+                        win.RestoreStep() != SipServiceProtocol.RpcOk)
+                    {
+                        app.WriteLine("ERR: owner Desktop GUI v1 window ops failed");
+                        return 15;
+                    }
+                    if (geom.FocusedWindowId != 0U && geom.FocusedWindowId != win.WindowId)
+                    {
+                        if (win.Focus() != SipServiceProtocol.RpcOk ||
+                            desktop.QueryDesktopGeometry(out BasaltDesktopGeometry afterFocus) != SipServiceProtocol.RpcOk ||
+                            afterFocus.FocusedWindowId == win.WindowId)
+                        {
+                            app.WriteLine("ERR: background client stole focus from UI.SHELL");
+                            return 18;
+                        }
+                    }
+                    if (desktop.CreateWindow(100U, 100U, 160U, 100U, 11U, out BasaltWindow modal, VulkanCapsuleProtocol.WindowFlagModal, "MODAL") != SipServiceProtocol.RpcOk ||
+                        modal == null ||
+                        modal.SetRelation(win.WindowId, 0x1234UL, isModal: true) != SipServiceProtocol.RpcOk)
+                    {
+                        modal?.Dispose();
+                        app.WriteLine("ERR: modal SetRelation failed");
+                        return 16;
+                    }
+                    modal.Dispose();
 
                     if (desktop.QueryStats(out BasaltDesktopStats afterStats) != SipServiceProtocol.RpcOk ||
                         afterStats.ActiveWindows <= beforeStats.ActiveWindows ||
@@ -130,27 +178,37 @@ namespace Basalt.Sample.DesktopApp
                     app.Write(" frames=");
                     app.WriteUInt64(afterStats.CompositedFrames);
                     app.WriteLine("");
-
-                    if (app.AppFs != null)
-                    {
-                        string marker = isRebootCheck ? "DESKTOP_GUI_REBOOT_OK\n" : "DESKTOP_GUI_OK\n";
-                        byte[] buf = new byte[marker.Length];
-                        for (int i = 0; i < marker.Length; i++)
-                        {
-                            buf[i] = (byte)marker[i];
-                        }
-                        string fileName = isRebootCheck ? "reboot.txt" : "result.txt";
-                        _ = app.AppFs.WriteAllBytes("/data", fileName, buf, buf.Length);
-                    }
                 }
                 finally
                 {
                     win.Dispose();
                 }
+
+                RpcReply v1Reply = shellSession.Call(VulkanCapsuleProtocol.ShellOpVerifyDesktopV1);
+                if (!v1Reply.IsOk || v1Reply.Res0 != 0x1FUL)
+                {
+                    app.Write("ERR: ShellOpVerifyDesktopV1 mask=");
+                    app.WriteUInt64(v1Reply.Res0);
+                    app.WriteLine("");
+                    return 17;
+                }
+
+                if (app.AppFs != null)
+                {
+                    string marker = isRebootCheck ? "DESKTOP_GUI_REBOOT_OK\n" : "DESKTOP_GUI_OK\n";
+                    byte[] buf = new byte[marker.Length];
+                    for (int i = 0; i < marker.Length; i++)
+                    {
+                        buf[i] = (byte)marker[i];
+                    }
+                    string fileName = isRebootCheck ? "reboot.txt" : "result.txt";
+                    _ = app.AppFs.WriteAllBytes("/data", fileName, buf, buf.Length);
+                }
             }
             finally
             {
                 desktop.Dispose();
+                shellSession.Dispose();
             }
 
             return 0;

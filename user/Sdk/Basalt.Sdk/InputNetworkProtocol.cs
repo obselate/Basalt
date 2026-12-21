@@ -60,6 +60,48 @@ namespace Basalt.Sip.Common
         /// <summary>Special non-ASCII key code for Up Arrow.</summary>
         public const uint KeyUp = 0x109U;
 
+        /// <summary>Special non-ASCII key code for function key F1.</summary>
+        public const uint KeyF1 = 0x10AU;
+
+        /// <summary>Special non-ASCII key code for function key F2.</summary>
+        public const uint KeyF2 = 0x10BU;
+
+        /// <summary>Special non-ASCII key code for function key F3.</summary>
+        public const uint KeyF3 = 0x10CU;
+
+        /// <summary>Special non-ASCII key code for function key F4.</summary>
+        public const uint KeyF4 = 0x10DU;
+
+        /// <summary>Special non-ASCII key code for function key F5.</summary>
+        public const uint KeyF5 = 0x10EU;
+
+        /// <summary>Special non-ASCII key code for function key F6.</summary>
+        public const uint KeyF6 = 0x10FU;
+
+        /// <summary>Special non-ASCII key code for function key F7.</summary>
+        public const uint KeyF7 = 0x110U;
+
+        /// <summary>Special non-ASCII key code for function key F8.</summary>
+        public const uint KeyF8 = 0x111U;
+
+        /// <summary>Special non-ASCII key code for function key F9.</summary>
+        public const uint KeyF9 = 0x112U;
+
+        /// <summary>Special non-ASCII key code for function key F10.</summary>
+        public const uint KeyF10 = 0x113U;
+
+        /// <summary>Special non-ASCII key code for function key F11.</summary>
+        public const uint KeyF11 = 0x114U;
+
+        /// <summary>Special non-ASCII key code for function key F12.</summary>
+        public const uint KeyF12 = 0x115U;
+
+        /// <summary>Special standalone modifier key code for Super press and release detection.</summary>
+        public const uint KeySuper = 0x116U;
+
+        /// <summary>Special standalone modifier key code for Alt press and release detection.</summary>
+        public const uint KeyAlt = 0x117U;
+
         /// <summary>Keyboard modifier bit indicating Left or Right Shift is held.</summary>
         public const uint ModShift = 1U;
 
@@ -68,6 +110,9 @@ namespace Basalt.Sip.Common
 
         /// <summary>Keyboard modifier bit indicating Left or Right Alt is held.</summary>
         public const uint ModAlt = 4U;
+
+        /// <summary>Keyboard modifier bit indicating Left or Right Super is held.</summary>
+        public const uint ModSuper = 8U;
 
         /// <summary>NET.IP RPC querying PCI vendor/device ID, 48-bit MAC address, local/gateway IPv4, and RX/TX packet counts.</summary>
         public const uint NetOpQueryNic = 0x701U;

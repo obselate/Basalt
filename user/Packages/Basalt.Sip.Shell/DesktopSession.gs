@@ -275,6 +275,18 @@ public shared class DesktopSession {
         return SipServiceProtocol.RpcErrInvalid
     }
 
+    /// Executes the live Desktop GUI v1 compositor verification suite using `UI.SHELL`'s privileged session.
+    /// @param outPassMask Receives the bitmask of passed check groups.
+    /// @returns RpcOk when all checks passed, or a negative RPC error code.
+    public func VerifyDesktopV1(out outPassMask uint64) int32 {
+        outPassMask = 0UL
+        let desktop BasaltDesktopSession? = _desktop
+        if desktop == nil {
+            return SipServiceProtocol.RpcErrPeerClosed
+        }
+        return ShellDesktopV1SelfTest.Run(desktop, out outPassMask)
+    }
+
     /// Drains all pending events from the UI.COMP SPSC event ring without blocking and repaints affected windows.
     /// @param host Active service host instance.
     /// @returns True when at least one compositor event was processed.

@@ -1,0 +1,576 @@
+package Basalt.Sip.Shell
+
+import Basalt.Desktop.Sdk
+import Basalt.Sdk
+import Basalt.Sip.Common
+
+/// Runs deterministic live verification of Desktop GUI v1 compositor semantics from the privileged `UI.SHELL` session.
+public shared class ShellDesktopV1SelfTest {
+    /// Full pass bitmask covering all five Desktop GUI v1 live check groups.
+    public const FullPassMask uint64 = 0x1FUL
+
+    /// Executes all five live Desktop GUI v1 verification groups against `UI.COMP` and cleans up all temporary windows and workspaces.
+    /// @param desktop Privileged `UI.COMP` session owned by `UI.SHELL`.
+    /// @param outPassMask Receives the bitmask of passed check groups (`0x1F` on full success).
+    /// @returns RpcOk when all five groups passed, or a negative RPC error code.
+    public func Run(desktop BasaltDesktopSession, out outPassMask uint64) int32 {
+        outPassMask = 0UL
+        var geom BasaltDesktopGeometry = default
+        if desktop.QueryDesktopGeometry(out geom) != SipServiceProtocol.RpcOk ||
+            geom.Width < 400U ||
+            geom.Height < 300U {
+            return SipServiceProtocol.RpcErrIo
+        }
+        let scale = if geom.UiScale >= 2U {
+            2U
+        } else {
+            1U
+        }
+        let savedFocus = geom.FocusedWindowId
+        let listBuf = [64]BasaltWindowInfo{}
+        let _ = desktop.RegisterShellInsets(0U, 0U, 0U, 0U, true)
+
+        if CheckFlushSplitsAndRestore(desktop, scale, listBuf) {
+            outPassMask = outPassMask | 1UL
+        }
+        if CheckPinsAndWorkspaces(desktop, listBuf) {
+            outPassMask = outPassMask | 2UL
+        }
+        if CheckShortcutsWheelAndDragCancel(desktop, geom, scale, listBuf) {
+            outPassMask = outPassMask | 4UL
+        }
+        if CheckDisplayDisconnectRecovery(desktop, geom, listBuf) {
+            outPassMask = outPassMask | 8UL
+        }
+        if CheckModalAndTrustedGuards(desktop, geom, scale) {
+            outPassMask = outPassMask | 16UL
+        }
+
+        if savedFocus != 0U {
+            let _ = desktop.FocusWindow(savedFocus)
+        }
+        if outPassMask == FullPassMask {
+            return SipServiceProtocol.RpcOk
+        }
+        return SipServiceProtocol.RpcErrIo
+    }
+
+    /// Verifies single-hairline Flush splits, 5% divider adjustment, centering, and step-by-step restore history.
+    /// @param desktop Active privileged compositor session.
+    /// @param scale Active integer HiDPI scale factor.
+    /// @param listBuf Reusable window metadata scratch array.
+    /// @returns True when every assertion passed.
+    private func CheckFlushSplitsAndRestore(
+        desktop BasaltDesktopSession,
+        scale uint32,
+        listBuf[]BasaltWindowInfo
+    ) bool {
+        var winA BasaltWindow? = nil
+        var winB BasaltWindow? = nil
+        if desktop.CreateWindow(100U, 100U, 240U, 160U, 50U, out winA, 0U, "V1.SPLIT.A") != SipServiceProtocol.RpcOk ||
+            winA == nil {
+            return false
+        }
+        if desktop.CreateWindow(140U, 140U, 240U, 160U, 51U, out winB, 0U, "V1.SPLIT.B") != SipServiceProtocol.RpcOk ||
+            winB == nil {
+            winA.Dispose()
+            return false
+        }
+        let idA = winA.WindowId
+        let idB = winB.WindowId
+        var ok = true
+        let border = 1U * scale
+        if winA.Snap(VulkanCapsuleProtocol.WindowActionSnapLeft) != SipServiceProtocol.RpcOk || winB.Snap(
+            VulkanCapsuleProtocol.WindowActionSnapRight
+        ) != SipServiceProtocol.RpcOk {
+            ok = false
+        }
+        var infoA BasaltWindowInfo = default
+        var infoB BasaltWindowInfo = default
+        if ok &&
+            (!TryFindWindow(desktop, listBuf, idA, out infoA) || !TryFindWindow(desktop, listBuf, idB, out infoB)) {
+            ok = false
+        }
+        if ok && (infoB.X != (infoA.X + infoA.Width + border)) {
+            ok = false
+        }
+        let halfW = infoA.Width
+        if ok && desktop.AdjustFlushDivider(
+            VulkanCapsuleProtocol.FlushAxisVertical,
+            5,
+            true
+        ) != SipServiceProtocol.RpcOk {
+            ok = false
+        }
+        var infoA2 BasaltWindowInfo = default
+        var infoB2 BasaltWindowInfo = default
+        if ok &&
+            (!TryFindWindow(desktop, listBuf, idA, out infoA2) || !TryFindWindow(desktop, listBuf, idB, out infoB2)) {
+            ok = false
+        }
+        if ok &&
+            (infoA2.Width <= halfW || infoB2.Width >= infoB.Width || infoB2.X != (infoA2.X + infoA2.Width + border)) {
+            ok = false
+        }
+        if ok && desktop.AdjustFlushDivider(
+            VulkanCapsuleProtocol.FlushAxisCenterVertical,
+            0,
+            false
+        ) != SipServiceProtocol.RpcOk {
+            ok = false
+        }
+        if ok && winA.Maximize() != SipServiceProtocol.RpcOk {
+            ok = false
+        }
+        if ok &&
+            (
+            !TryFindWindow(desktop, listBuf, idA, out infoA) ||
+                infoA.WindowState != VulkanCapsuleProtocol.WindowStateMaximized
+        ) {
+            ok = false
+        }
+        if ok && winA.RestoreStep() != SipServiceProtocol.RpcOk {
+            ok = false
+        }
+        if ok &&
+            (
+            !TryFindWindow(desktop, listBuf, idA, out infoA) ||
+                infoA.WindowState != VulkanCapsuleProtocol.WindowStateSnapLeft
+        ) {
+            ok = false
+        }
+        if ok && winA.RestoreStep() != SipServiceProtocol.RpcOk {
+            ok = false
+        }
+        if ok &&
+            (
+            !TryFindWindow(desktop, listBuf, idA, out infoA) ||
+                infoA.WindowState != VulkanCapsuleProtocol.WindowStateFloating ||
+                infoA.X != 100U ||
+                infoA.Y != 100U ||
+                infoA.Width != 240U ||
+                infoA.Height != 160U
+        ) {
+            ok = false
+        }
+        winB.Dispose()
+        winA.Dispose()
+        return ok
+    }
+
+    /// Verifies linked workspaces, silent move-to-workspace, cross-workspace pin jump, and pin release on close.
+    /// @param desktop Active privileged compositor session.
+    /// @param listBuf Reusable window metadata scratch array.
+    /// @returns True when every assertion passed.
+    private func CheckPinsAndWorkspaces(desktop BasaltDesktopSession, listBuf[]BasaltWindowInfo) bool {
+        var wsId uint32 = 0U
+        if desktop.CreateWorkspace("Work", out wsId) != SipServiceProtocol.RpcOk || wsId == 0U {
+            return false
+        }
+        var winA BasaltWindow? = nil
+        if desktop.CreateWindow(100U, 100U, 220U, 140U, 50U, out winA, 0U, "V1.PIN.A") != SipServiceProtocol.RpcOk ||
+            winA == nil {
+            let _ = desktop.RemoveEmptyWorkspace(wsId)
+            return false
+        }
+        let idA = winA.WindowId
+        var ok = true
+        if desktop.SetWindowPin(idA, 1U) != SipServiceProtocol.RpcOk || desktop.MoveWindowToWorkspace(
+            idA,
+            wsId
+        ) != SipServiceProtocol.RpcOk {
+            ok = false
+        }
+        if ok &&
+            (
+            desktop.QueryWorkspace(
+                out var curWs,
+                out var wsCnt,
+                out var f0,
+                out var n0,
+                out var n1
+            ) != SipServiceProtocol.RpcOk ||
+                curWs != 0U ||
+                wsCnt < 2U
+        ) {
+            ok = false
+        }
+        if ok {
+            let _ = desktop.SendKeyInput(0x09U, InputNetworkProtocol.ModAlt, false, 0U)
+            let _ = desktop.SendKeyInput(0x31U, InputNetworkProtocol.ModAlt, false, 0x31U)
+            let _ = desktop.SendKeyInput(InputNetworkProtocol.KeyAlt, 0U, true, 0U)
+        }
+        if ok &&
+            (
+            desktop.QueryWorkspace(
+                out var afterWs,
+                out var wsCnt2,
+                out var f1,
+                out var n2,
+                out var n3
+            ) != SipServiceProtocol.RpcOk ||
+                afterWs != wsId
+        ) {
+            ok = false
+        }
+        if ok && (desktop.QueryDesktopGeometry(out var g) != SipServiceProtocol.RpcOk || g.FocusedWindowId != idA) {
+            ok = false
+        }
+        winA.Dispose()
+        var winC BasaltWindow? = nil
+        if desktop.CreateWindow(100U, 100U, 200U, 120U, 50U, out winC, 0U, "V1.PIN.C") == SipServiceProtocol.RpcOk &&
+            winC != nil {
+            if desktop.ListWindows(listBuf, out var cnt) == SipServiceProtocol.RpcOk {
+                var i int32 = 0
+                while i < cnt {
+                    if listBuf[i].PinNumber == 1U {
+                        ok = false
+                    }
+                    i = i + 1
+                }
+            }
+            winC.Dispose()
+        } else {
+            ok = false
+        }
+        let _ = desktop.SwitchWorkspace(0U)
+        if desktop.RemoveEmptyWorkspace(wsId) != SipServiceProtocol.RpcOk {
+            ok = false
+        }
+        return ok
+    }
+
+    /// Verifies Super tap-on-release, Super+Left combo suppression, unfocused wheel routing, and Escape drag cancel.
+    /// @param desktop Active privileged compositor session.
+    /// @param geom Active desktop geometry.
+    /// @param scale Active integer HiDPI scale factor.
+    /// @param listBuf Reusable window metadata scratch array.
+    /// @returns True when every assertion passed.
+    private func CheckShortcutsWheelAndDragCancel(
+        desktop BasaltDesktopSession,
+        geom BasaltDesktopGeometry,
+        scale uint32,
+        listBuf[]BasaltWindowInfo
+    ) bool {
+        let baseY = if geom.Height > 360U {
+            180U
+        } else {
+            120U
+        }
+        let winBX = if geom.Width > 620U {
+            380U
+        } else {
+            300U
+        }
+        var winA BasaltWindow? = nil
+        var winB BasaltWindow? = nil
+        if desktop.CreateWindow(80U, baseY, 200U, 140U, 60U, out winA, 0U, "V1.KEY.A") != SipServiceProtocol.RpcOk ||
+            winA == nil {
+            return false
+        }
+        if desktop.CreateWindow(winBX, baseY, 180U, 140U, 59U, out winB, 0U, "V1.KEY.B") != SipServiceProtocol.RpcOk ||
+            winB == nil {
+            winA.Dispose()
+            return false
+        }
+        let idA = winA.WindowId
+        let idB = winB.WindowId
+        var ok = true
+        let _ = winA.Focus()
+        DrainEvents(desktop)
+
+        let _ = desktop.SendKeyInput(InputNetworkProtocol.KeySuper, InputNetworkProtocol.ModSuper, false, 0U)
+        let _ = desktop.SendKeyInput(InputNetworkProtocol.KeySuper, 0U, true, 0U)
+        var sawStart = false
+        var ev BasaltWindowEvent = default
+        var tries int32 = 0
+        while tries < 32 && desktop.PollEvent(out ev) {
+            if ev.Kind == VulkanCapsuleProtocol.CompEventShellAction &&
+                ev.Param0 == VulkanCapsuleProtocol.ShellActionToggleStart {
+                sawStart = true
+            }
+            tries = tries + 1
+        }
+        if !sawStart {
+            ok = false
+        }
+
+        DrainEvents(desktop)
+        let _ = desktop.SendKeyInput(InputNetworkProtocol.KeySuper, InputNetworkProtocol.ModSuper, false, 0U)
+        let _ = desktop.SendKeyInput(InputNetworkProtocol.KeyLeft, InputNetworkProtocol.ModSuper, false, 0U)
+        let _ = desktop.SendKeyInput(InputNetworkProtocol.KeySuper, 0U, true, 0U)
+        var sawBadStart = false
+        tries = 0
+        while tries < 32 && desktop.PollEvent(out ev) {
+            if ev.Kind == VulkanCapsuleProtocol.CompEventShellAction &&
+                ev.Param0 == VulkanCapsuleProtocol.ShellActionToggleStart {
+                sawBadStart = true
+            }
+            tries = tries + 1
+        }
+        var infoA BasaltWindowInfo = default
+        if sawBadStart ||
+            !TryFindWindow(desktop, listBuf, idA, out infoA) ||
+            infoA.WindowState != VulkanCapsuleProtocol.WindowStateSnapLeft {
+            ok = false
+        }
+        if winA.RestoreStep() != SipServiceProtocol.RpcOk {
+            ok = false
+        }
+
+        DrainEvents(desktop)
+        let _ = desktop.SendPointerWheel(winBX + 40U, baseY + 40U, 0, 120, 0U)
+        var sawWheel = false
+        tries = 0
+        while tries < 32 && desktop.PollEvent(out ev) {
+            if ev.Kind == VulkanCapsuleProtocol.CompEventPointerWheel && ev.WindowId == idB {
+                sawWheel = true
+            }
+            tries = tries + 1
+        }
+        if !sawWheel || desktop.QueryDesktopGeometry(out var gWheel) != SipServiceProtocol.RpcOk ||
+            gWheel.FocusedWindowId != idA {
+            ok = false
+        }
+
+        let titleX = 80U + (40U * scale)
+        let titleY = baseY - (10U * scale)
+        let _ = desktop.SendPointerInput(titleX, titleY, 1U)
+        let _ = desktop.SendPointerInput(titleX + 80U, titleY + 60U, 1U)
+        let _ = desktop.SendKeyInput(0x1BU, 0U, false, 0x1BU)
+        let _ = desktop.SendPointerInput(titleX + 80U, titleY + 60U, 0U)
+        if !TryFindWindow(desktop, listBuf, idA, out infoA) || infoA.X != 80U || infoA.Y != baseY {
+            ok = false
+        }
+
+        winB.Dispose()
+        winA.Dispose()
+        return ok
+    }
+
+    /// Verifies secondary display disconnect displacement without focus loss and reconnect placement restore.
+    /// @param desktop Active privileged compositor session.
+    /// @param geom Active desktop geometry.
+    /// @param listBuf Reusable window metadata scratch array.
+    /// @returns True when every assertion passed.
+    private func CheckDisplayDisconnectRecovery(
+        desktop BasaltDesktopSession,
+        geom BasaltDesktopGeometry,
+        listBuf[]BasaltWindowInfo
+    ) bool {
+        var winA BasaltWindow? = nil
+        if desktop.CreateWindow(80U, 120U, 200U, 140U, 50U, out winA, 0U, "V1.DISP.A") != SipServiceProtocol.RpcOk ||
+            winA == nil {
+            return false
+        }
+        let idA = winA.WindowId
+        let _ = winA.Focus()
+        if desktop.SimulateDisplayTopology(
+            VulkanCapsuleProtocol.DisplayTopoOpSetSecondary,
+            1U,
+            geom.Width,
+            0U,
+            geom.Width,
+            geom.Height
+        ) != SipServiceProtocol.RpcOk {
+            winA.Dispose()
+            return false
+        }
+        var winB BasaltWindow? = nil
+        let targetX = geom.Width + 60U
+        if desktop.CreateWindow(targetX, 60U, 200U, 140U, 51U, out winB, 0U, "V1.DISP.B") != SipServiceProtocol.RpcOk ||
+            winB == nil {
+            let _ = desktop.SimulateDisplayTopology(VulkanCapsuleProtocol.DisplayTopoOpDisconnect, 1U, 0U, 0U, 0U, 0U)
+            winA.Dispose()
+            return false
+        }
+        let idB = winB.WindowId
+        var ok = true
+        if desktop.SimulateDisplayTopology(
+            VulkanCapsuleProtocol.DisplayTopoOpDisconnect,
+            1U,
+            0U,
+            0U,
+            0U,
+            0U
+        ) != SipServiceProtocol.RpcOk {
+            ok = false
+        }
+        var infoB BasaltWindowInfo = default
+        if ok && (!TryFindWindow(desktop, listBuf, idB, out infoB) || infoB.X >= geom.Width || !infoB.IsDisplaced) {
+            ok = false
+        }
+        if ok && (desktop.QueryDesktopGeometry(out var g) != SipServiceProtocol.RpcOk || g.FocusedWindowId != idA) {
+            ok = false
+        }
+        if ok && desktop.SimulateDisplayTopology(
+            VulkanCapsuleProtocol.DisplayTopoOpReconnect,
+            1U,
+            0U,
+            0U,
+            0U,
+            0U
+        ) != SipServiceProtocol.RpcOk {
+            ok = false
+        }
+        if ok &&
+            (
+            !TryFindWindow(desktop, listBuf, idB, out infoB) ||
+                infoB.X != targetX ||
+                infoB.Y != 60U ||
+                infoB.IsDisplaced
+        ) {
+            ok = false
+        }
+        winB.Dispose()
+        let _ = desktop.SimulateDisplayTopology(VulkanCapsuleProtocol.DisplayTopoOpDisconnect, 1U, 0U, 0U, 0U, 0U)
+        winA.Dispose()
+        return ok
+    }
+
+    /// Verifies modal parent input blocking without blocking sibling apps and topmost trusted overlay focus lock.
+    /// @param desktop Active privileged compositor session.
+    /// @param geom Active desktop geometry.
+    /// @param scale Active integer HiDPI scale factor.
+    /// @returns True when every assertion passed.
+    private func CheckModalAndTrustedGuards(
+        desktop BasaltDesktopSession,
+        geom BasaltDesktopGeometry,
+        scale uint32
+    ) bool {
+        let baseY = if geom.Height > 380U {
+            180U
+        } else {
+            120U
+        }
+        let sibX = if geom.Width > 620U {
+            400U
+        } else {
+            320U
+        }
+        let _ = scale
+        var parentWin BasaltWindow? = nil
+        var modalWin BasaltWindow? = nil
+        var sibWin BasaltWindow? = nil
+        var trustWin BasaltWindow? = nil
+        if desktop.CreateWindow(
+            80U,
+            baseY,
+            240U,
+            160U,
+            80U,
+            out parentWin,
+            0U,
+            "V1.MODAL.P"
+        ) != SipServiceProtocol.RpcOk ||
+            parentWin == nil {
+            return false
+        }
+        if desktop.CreateWindow(
+            120U,
+            baseY + 20U,
+            160U,
+            100U,
+            81U,
+            out modalWin,
+            VulkanCapsuleProtocol.WindowFlagModal,
+            "V1.MODAL.C"
+        ) != SipServiceProtocol.RpcOk ||
+            modalWin == nil {
+            parentWin.Dispose()
+            return false
+        }
+        if desktop.CreateWindow(
+            sibX,
+            baseY,
+            180U,
+            140U,
+            82U,
+            out sibWin,
+            0U,
+            "V1.SIBLING"
+        ) != SipServiceProtocol.RpcOk ||
+            sibWin == nil {
+            modalWin.Dispose()
+            parentWin.Dispose()
+            return false
+        }
+        let _ = modalWin.SetRelation(parentWin.WindowId, 0UL, true)
+        var ok = true
+        let _ = sibWin.Focus()
+        let _ = desktop.SendPointerInput(95U, baseY + 130U, 1U)
+        let _ = desktop.SendPointerInput(95U, baseY + 130U, 0U)
+        if desktop.QueryDesktopGeometry(out var g1) != SipServiceProtocol.RpcOk ||
+            g1.FocusedWindowId != modalWin.WindowId {
+            ok = false
+        }
+        let _ = desktop.SendPointerInput(sibX + 40U, baseY + 40U, 1U)
+        let _ = desktop.SendPointerInput(sibX + 40U, baseY + 40U, 0U)
+        if desktop.QueryDesktopGeometry(out var g2) != SipServiceProtocol.RpcOk ||
+            g2.FocusedWindowId != sibWin.WindowId {
+            ok = false
+        }
+        if desktop.CreateWindow(
+            sibX,
+            baseY,
+            120U,
+            80U,
+            90U,
+            out trustWin,
+            VulkanCapsuleProtocol.WindowFlagTrustedOverlay,
+            "V1.TRUST"
+        ) != SipServiceProtocol.RpcOk ||
+            trustWin == nil {
+            ok = false
+        } else {
+            let _ = desktop.SendPointerInput(95U, baseY + 130U, 1U)
+            let _ = desktop.SendPointerInput(95U, baseY + 130U, 0U)
+            if desktop.QueryDesktopGeometry(out var g3) != SipServiceProtocol.RpcOk ||
+                g3.FocusedWindowId != sibWin.WindowId {
+                ok = false
+            }
+            trustWin.Dispose()
+        }
+        sibWin.Dispose()
+        modalWin.Dispose()
+        parentWin.Dispose()
+        return ok
+    }
+
+    /// Searches active compositor windows for <paramref name="windowId"/>.
+    /// @param desktop Active compositor session.
+    /// @param listBuf Scratch array receiving decoded records.
+    /// @param windowId Target one-based window identifier.
+    /// @param outInfo Receives the matching record when found.
+    /// @returns True when found.
+    private func TryFindWindow(
+        desktop BasaltDesktopSession,
+        listBuf[]BasaltWindowInfo,
+        windowId uint32,
+        out outInfo BasaltWindowInfo
+    ) bool {
+        outInfo = default
+        if desktop.ListWindows(listBuf, out var cnt) != SipServiceProtocol.RpcOk {
+            return false
+        }
+        var i int32 = 0
+        while i < cnt {
+            if listBuf[i].WindowId == windowId {
+                outInfo = listBuf[i]
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    /// Drains any pending events from the compositor SPSC event queue.
+    /// @param desktop Active compositor session.
+    private func DrainEvents(desktop BasaltDesktopSession) void {
+        var ev BasaltWindowEvent = default
+        var n int32 = 0
+        while n < 64 && desktop.PollEvent(out ev) {
+            n = n + 1
+        }
+    }
+}

@@ -26,6 +26,7 @@ namespace Basalt.Kernel.Tests
             VerifyBlockAndFsDriverHosts();
             VerifyEventPortAndScalingContracts();
             VerifyDesktopAndGpuWireContracts();
+            VerifyDesktopV1WireContracts();
             VerifySdkCliScaffoldAndPack();
             Console.WriteLine("[HOST-TEST] Basalt.Sdk.Abi + Basalt.Sdk Layers 1-4 CLR/crypto/clock/driver/cli checks ok");
         }
@@ -628,6 +629,52 @@ namespace Basalt.Kernel.Tests
                     Directory.Delete(tempRoot, recursive: true);
                 }
             }
+        }
+
+        /// <summary>Verifies Desktop GUI v1 protocol constants, packed metadata round-trips, and extended 64-byte `BasaltWindowInfo` decoding.</summary>
+        private static void VerifyDesktopV1WireContracts()
+        {
+            Assert(InputNetworkProtocol.ModSuper == 8U, "ModSuper bit mismatch");
+            Assert(InputNetworkProtocol.KeyF1 == 0x10AU && InputNetworkProtocol.KeyF12 == 0x115U, "KeyF1..F12 mismatch");
+            Assert(InputNetworkProtocol.KeySuper == 0x116U && InputNetworkProtocol.KeyAlt == 0x117U, "KeySuper/KeyAlt mismatch");
+            Assert(VulkanCapsuleProtocol.ShellOpVerifyDesktopV1 == 4U, "ShellOpVerifyDesktopV1 mismatch");
+            Assert(VulkanCapsuleProtocol.CompOpSetWindowState == 21U && VulkanCapsuleProtocol.CompOpSimulateDisplayTopology == 29U, "CompOp v1 range mismatch");
+
+            uint metaFlags = VulkanCapsuleProtocol.WindowMetaFlagAttention |
+                VulkanCapsuleProtocol.WindowMetaFlagAlwaysOnTop |
+                VulkanCapsuleProtocol.WindowMetaFlagMinimized |
+                VulkanCapsuleProtocol.WindowMetaFlagDisplaced;
+            uint packed = VulkanCapsuleProtocol.PackWindowMeta(
+                VulkanCapsuleProtocol.WindowStateSnapTopRight,
+                5U,
+                9U,
+                42U,
+                metaFlags);
+            Assert(VulkanCapsuleProtocol.UnpackWindowState(packed) == VulkanCapsuleProtocol.WindowStateSnapTopRight, "UnpackWindowState mismatch");
+            Assert(VulkanCapsuleProtocol.UnpackWindowWorkspace(packed) == 5U, "UnpackWindowWorkspace mismatch");
+            Assert(VulkanCapsuleProtocol.UnpackWindowPin(packed) == 9U, "UnpackWindowPin mismatch");
+            Assert(VulkanCapsuleProtocol.UnpackWindowParent(packed) == 42U, "UnpackWindowParent mismatch");
+            Assert(VulkanCapsuleProtocol.UnpackWindowMetaFlags(packed) == metaFlags, "UnpackWindowMetaFlags mismatch");
+
+            var info = new BasaltWindowInfo(
+                7U,
+                120U,
+                80U,
+                640U,
+                480U,
+                12U,
+                VulkanCapsuleProtocol.WindowFlagAlwaysOnTop | VulkanCapsuleProtocol.WindowFlagSharedTitleBar,
+                true,
+                0x000000004E49414DUL,
+                0UL,
+                packed,
+                77U,
+                0xCAFEBABEDEADBEEFUL);
+            Assert(info.WindowId == 7U && info.IsFocused, "BasaltWindowInfo identity mismatch");
+            Assert(info.WindowState == VulkanCapsuleProtocol.WindowStateSnapTopRight, "BasaltWindowInfo state mismatch");
+            Assert(info.WorkspaceId == 5U && info.PinNumber == 9U && info.ParentWindowId == 42U, "BasaltWindowInfo workspace/pin/parent mismatch");
+            Assert(info.NeedsAttention && info.IsAlwaysOnTop && info.IsMinimized && info.IsDisplaced, "BasaltWindowInfo meta flags mismatch");
+            Assert(info.MruSeq == 77U && info.AppGroupTag == 0xCAFEBABEDEADBEEFUL, "BasaltWindowInfo mru/group mismatch");
         }
 
         /// <summary>Asserts a Boolean invariant and throws on failure.</summary>
