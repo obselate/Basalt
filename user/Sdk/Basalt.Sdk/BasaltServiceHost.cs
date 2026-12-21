@@ -342,6 +342,12 @@ namespace Basalt.Sdk
         /// <summary>Gets the calibrated platform hardware cycle frequency in Hertz.</summary>
         public ulong TscHz { get; }
 
+        /// <summary>Gets the initial Unix UTC epoch seconds stamped by Supervisor at service bootstrap, or 0 if unavailable.</summary>
+        public ulong BootUtcSeconds { get; private set; }
+
+        /// <summary>Gets the UTC clock source bitmask stamped by Supervisor at service bootstrap.</summary>
+        public uint UtcSourceFlags { get; private set; }
+
         /// <summary>Gets the connected capability-pinned `SUP.DIR` directory session.</summary>
         public ServiceSession Directory => _directory;
 
@@ -437,6 +443,13 @@ namespace Basalt.Sdk
             PackageCapability caps = (PackageCapability)BasaltAbi.ReadU64(mappedCtrl + 0x10UL);
             ulong rawTsc = BasaltAbi.ReadU64(mappedCtrl + 0x28UL);
             ulong tscHz = rawTsc >= 1000000UL ? rawTsc : 2000000000UL;
+            ulong bootUtcSec = BasaltAbi.ReadU64(mappedCtrl + 0x30UL);
+            ulong bootUtcTsc = BasaltAbi.ReadU64(mappedCtrl + 0x38UL);
+            uint utcFlags = (uint)BasaltAbi.ReadU64(mappedCtrl + 0x40UL);
+            if (bootUtcSec > 0UL)
+            {
+                UtcWallClock.AnchorFromBootstrap(bootUtcSec, bootUtcTsc, tscHz, utcFlags);
+            }
 
             if (EventPort.Create(out eventPort) != BasaltStatus.Ok ||
                 eventPort.Bind(ctrlEp, KeyCtrl) != BasaltStatus.Ok)
@@ -480,6 +493,8 @@ namespace Basalt.Sdk
                 caps,
                 tscHz,
                 effectiveLimit);
+            host.BootUtcSeconds = bootUtcSec;
+            host.UtcSourceFlags = utcFlags;
             return true;
         }
 

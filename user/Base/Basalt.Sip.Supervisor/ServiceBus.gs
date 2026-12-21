@@ -2815,7 +2815,7 @@ public shared class ServiceBus {
     /// @param callerDirEp Calling client's directory endpoint handle.
     /// @param outCount Receives the number of 32-byte service records written.
     /// @returns RpcOk on success, or an explicit negative RPC error code.
-    private func HandleListServices(callerDirEp uint64, out outCount uint64) int32 {
+    public func HandleListServices(callerDirEp uint64, out outCount uint64) int32 {
         outCount = 0UL
         var outVmoGrant uint64 = 0UL
         if !SipServiceProtocol.TryRecvHandleNonBlocking(callerDirEp, out outVmoGrant) {
@@ -3073,7 +3073,7 @@ public shared class ServiceBus {
     /// @param outR2 Receives packed VmoFrames (low 32) and IommuFrames (high 32).
     /// @param outR3 Receives packed FrameAccountingDelta (low 32) and PassedFlags (high 32).
     /// @returns RpcOk on success, or an explicit negative RPC error code.
-    private func HandleSystemControl(
+    public func HandleSystemControl(
         callerDirEp uint64,
         dirRingVaddr uint64,
         reqId uint64,

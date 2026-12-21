@@ -422,13 +422,13 @@ namespace Basalt.ImageBuilder
                       "\"components\":[" +
                       "{\"kind\":\"service\",\"service_tag\":\"GPU.VK\",\"auto_start\":true,\"entry_x64\":\"bin/x64/GPUDRV.EXE\",\"entry_arm64\":\"bin/arm64/GPUDRV.EXE\",\"capabilities\":[\"pci.display\"]}," +
                       "{\"kind\":\"service\",\"service_tag\":\"UI.COMP\",\"auto_start\":true,\"entry_x64\":\"bin/x64/COMP.EXE\",\"entry_arm64\":\"bin/arm64/COMP.EXE\",\"capabilities\":[\"pci.display\",\"ui.window\",\"usb.hid\"]}," +
-                      "{\"kind\":\"service\",\"service_tag\":\"UI.SHELL\",\"auto_start\":true,\"entry_x64\":\"bin/x64/SHELL.EXE\",\"entry_arm64\":\"bin/arm64/SHELL.EXE\",\"capabilities\":[\"ui.window\",\"usb.hid\",\"storage.app\"]}" +
+                      "{\"kind\":\"service\",\"service_tag\":\"UI.SHELL\",\"auto_start\":true,\"entry_x64\":\"bin/x64/SHELL.EXE\",\"entry_arm64\":\"bin/arm64/SHELL.EXE\",\"capabilities\":[\"ui.window\",\"usb.hid\",\"storage.app\",\"sys.shell\"]}" +
                       "]}"
                     : "{\"id\":\"basalt.desktop\",\"version\":\"1.0.0\",\"kind\":\"bundle\",\"auto_start\":true," +
                       "\"components\":[" +
                       "{\"kind\":\"service\",\"service_tag\":\"GPU.VK\",\"auto_start\":true,\"entry_x64\":\"bin/x64/GPUDRV.EXE\",\"capabilities\":[\"pci.display\"]}," +
                       "{\"kind\":\"service\",\"service_tag\":\"UI.COMP\",\"auto_start\":true,\"entry_x64\":\"bin/x64/COMP.EXE\",\"capabilities\":[\"pci.display\",\"ui.window\",\"usb.hid\"]}," +
-                      "{\"kind\":\"service\",\"service_tag\":\"UI.SHELL\",\"auto_start\":true,\"entry_x64\":\"bin/x64/SHELL.EXE\",\"capabilities\":[\"ui.window\",\"usb.hid\",\"storage.app\"]}" +
+                      "{\"kind\":\"service\",\"service_tag\":\"UI.SHELL\",\"auto_start\":true,\"entry_x64\":\"bin/x64/SHELL.EXE\",\"capabilities\":[\"ui.window\",\"usb.hid\",\"storage.app\",\"sys.shell\"]}" +
                       "]}";
                 var desktopEntries = new List<BpkgFileEntry>
                 {
@@ -486,6 +486,10 @@ namespace Basalt.ImageBuilder
                 "basalt.surface-pro9\t1.0.0\t1\tservice\t/pkgs/basalt.surface-pro9-1.0.0.bpkg\tSurface Pro 9 hardware support bundle\n" +
                 "basalt.iwlwifi\t1.0.0\t1\tservice\t/pkgs/basalt.iwlwifi-1.0.0.bpkg\tIntel Wi-Fi 6/6E/7 PCIe/CNVi station driver\n" +
                 "basalt.desktop\t1.0.0\t1\tbundle\t/pkgs/basalt.desktop-1.0.0.bpkg\tBasalt Vulkan GPU, compositor, and desktop shell\n" +
+                "basalt.terminal\t1.0.0\t1\tapp\t/pkgs/basalt.terminal-1.0.0.bpkg\tGraphical terminal application\n" +
+                "basalt.files\t1.0.0\t1\tapp\t/pkgs/basalt.files-1.0.0.bpkg\tGraphical scoped file manager\n" +
+                "basalt.sysmon\t1.0.0\t1\tapp\t/pkgs/basalt.sysmon-1.0.0.bpkg\tGraphical services, packages, and windows monitor\n" +
+                "basalt.settings\t1.0.0\t1\tapp\t/pkgs/basalt.settings-1.0.0.bpkg\tGraphical desktop appearance and permissions settings\n" +
                 "basalt.pico\t1.0.0\t1\tservice\t/pkgs/basalt.pico-1.0.0.bpkg\tForeign ELF64 and Win64 PE32+ Pico runtime\n" +
                 "acme.largeasset\t1.0.0\t2\tapp\t/pkgs/acme.largeasset-1.0.0.bpkg\tLarge 4.5 MB streamed payload package\n";
             string catalogManifest = "{\"id\":\"basalt.catalog\",\"version\":\"1.0.0\",\"kind\":\"app\",\"auto_start\":false,\"entry_x64\":\"assets/catalog.tsv\",\"entry_arm64\":\"assets/catalog.tsv\",\"capabilities\":[\"storage.app\"]}";
@@ -605,6 +609,58 @@ namespace Basalt.ImageBuilder
             BitConverter.TryWriteBytes(tlv.AsSpan(0x5C, 4), 4U);
             BitConverter.TryWriteBytes(tlv.AsSpan(0x60, 4), 0x05U);
             return tlv;
+        }
+
+        /// <summary>Builds and signs the four split default desktop `KindApp` bundles (`basalt.terminal`, `basalt.files`, `basalt.sysmon`, `basalt.settings`).</summary>
+        /// <param name="x64PkgsDir">Directory containing compiled x86_64 app binaries.</param>
+        /// <param name="arm64PkgsDir">Directory containing compiled ARM64 app binaries.</param>
+        /// <param name="bundlesDir">Destination directory for signed `.bpkg` v2 bundles.</param>
+        internal static void BuildDesktopAppBundles(string x64PkgsDir, string arm64PkgsDir, string bundlesDir)
+        {
+            Directory.CreateDirectory(bundlesDir);
+            (string id, string exe, string caps)[] apps =
+            [
+                ("basalt.terminal", "TERMINAL.EXE", "[\"ui.window\",\"storage.app\"]"),
+                ("basalt.files", "FILES.EXE", "[\"ui.window\",\"storage.app\"]"),
+                ("basalt.sysmon", "SYSMON.EXE", "[\"ui.window\",\"sys.shell\"]"),
+                ("basalt.settings", "SETTINGS.EXE", "[\"ui.window\",\"storage.app\",\"sys.shell\"]")
+            ];
+            int packed = 0;
+            foreach ((string id, string exe, string caps) in apps)
+            {
+                string x64Path = Path.Combine(x64PkgsDir, exe);
+                string arm64Path = Path.Combine(arm64PkgsDir, exe);
+                if (!File.Exists(x64Path))
+                {
+                    continue;
+                }
+                bool hasArm64 = File.Exists(arm64Path);
+                string manifest = hasArm64
+                    ? $"{{\"id\":\"{id}\",\"version\":\"1.0.0\",\"kind\":\"app\",\"auto_start\":false,\"entry_x64\":\"bin/x64/{exe}\",\"entry_arm64\":\"bin/arm64/{exe}\",\"capabilities\":{caps}}}"
+                    : $"{{\"id\":\"{id}\",\"version\":\"1.0.0\",\"kind\":\"app\",\"auto_start\":false,\"entry_x64\":\"bin/x64/{exe}\",\"capabilities\":{caps}}}";
+                var entries = new List<BpkgFileEntry>
+                {
+                    new BpkgFileEntry($"bin/x64/{exe}", File.ReadAllBytes(x64Path), 1),
+                    new BpkgFileEntry("manifest.json", Encoding.UTF8.GetBytes(manifest), 0)
+                };
+                if (hasArm64)
+                {
+                    entries.Add(new BpkgFileEntry($"bin/arm64/{exe}", File.ReadAllBytes(arm64Path), 1));
+                }
+                byte[] bundle = BuildSignedBundle(
+                    entries.ToArray(),
+                    TierOfficialRelease,
+                    1800000100UL,
+                    1900000000UL,
+                    Tier1RelEdSeed,
+                    Tier1RelMlSeed,
+                    Tier1RootEdSeed,
+                    Tier1RootMlSeed,
+                    string.Empty);
+                File.WriteAllBytes(Path.Combine(bundlesDir, $"{id}-1.0.0.bpkg"), bundle);
+                packed++;
+            }
+            Console.WriteLine($"[MKIMAGE] Built {packed} signed default desktop app .bpkg v2 bundles in {bundlesDir}");
         }
 
         /// <summary>Builds and signs a single `.bpkg` v2 archive with hybrid cofactored Ed448 + ML-DSA-87 (`BSLTSIG2`) signatures and optional Tier-1 delegation or Tier-2 rotation certificate.</summary>

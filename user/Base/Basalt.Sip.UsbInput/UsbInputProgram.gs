@@ -725,7 +725,7 @@ public shared class UsbInputProgram {
                     SendEventsResponse(slot, reqId)
                 }
             } else if op == InputNetworkProtocol.HidOpInjectEvent {
-                if HidInputState.InjectExternalEvent(fl, a0, a1, a2) {
+                if HidInputState.InjectExternalEvent(fl, a0, a1, a2, a3) {
                     CompleteSatisfiedWaiters()
                 }
                 let _ = SipServiceProtocol.PushResponseAndSignal(
@@ -802,11 +802,16 @@ public shared class UsbInputProgram {
         let ring = ClientRingBase + (uint64(slot) * 4096UL)
         let ev0 = uint64(HidInputState.PopKeyEvent())
         let ev1 = uint64(HidInputState.PopKeyEvent())
-        let rem = uint64(HidInputState.PendingKeyEventCount())
+        let rem = uint64(HidInputState.PendingKeyEventCount()) & 0xFFUL
+        var wx int32 = 0
+        var wy int32 = 0
+        HidInputState.ConsumeWheelDeltas(out wx, out wy)
         HidInputState.PointerDirty = 0U
         let r0 = ev0 | (ev1 << 32)
         let r1 = uint64(HidInputState.CursorX) | (uint64(HidInputState.CursorY) << 32)
-        let r2 = uint64(HidInputState.CurrentButtons) | (rem << 32)
+        let r2 = uint64(HidInputState.CurrentButtons) |
+        (rem << 32) |
+        InputNetworkProtocol.PackHidWheelBits(wx, wy)
         let r3 = uint64(HidInputState.EnumeratedMask) | (HidInputState.TotalKeys << 32)
         let _ = SipServiceProtocol.PushResponseAndSignal(ep, ring, SipServiceProtocol.RpcOk, reqId, r0, r1, r2, r3)
     }

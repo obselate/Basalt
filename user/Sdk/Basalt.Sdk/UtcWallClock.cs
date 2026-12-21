@@ -64,6 +64,24 @@ namespace Basalt.Sip.Common
             SourceFlags |= SourceSntpSync;
         }
 
+        /// <summary>Anchors this process's monotonic UTC wall clock from Supervisor bootstrap metadata.</summary>
+        /// <param name="unixUtcSeconds">Current Unix UTC seconds stamped by Supervisor at spawn.</param>
+        /// <param name="sampleCycles">Hardware cycle counter captured alongside <paramref name="unixUtcSeconds"/>.</param>
+        /// <param name="tscHz">Calibrated hardware cycle counter frequency in Hertz.</param>
+        /// <param name="sourceFlags">Active clock source flags (`SourceUefiRtc` and/or `SourceSntpSync`).</param>
+        public static void AnchorFromBootstrap(ulong unixUtcSeconds, ulong sampleCycles, ulong tscHz, uint sourceFlags)
+        {
+            if (unixUtcSeconds == 0UL)
+            {
+                return;
+            }
+            _tscHz = tscHz >= 1000000UL ? tscHz : 2000000000UL;
+            BootUtcSeconds = unixUtcSeconds;
+            _anchorUtcSec = unixUtcSeconds;
+            _anchorCycles = sampleCycles;
+            SourceFlags = sourceFlags;
+        }
+
         /// <summary>Reports whether the wall clock has been anchored to either UEFI RTC or SNTP.</summary>
         /// <returns>True when <see cref="NowUnixSeconds"/> returns a valid UTC timestamp.</returns>
         public static bool IsAnchored() => _anchorUtcSec > 0UL;

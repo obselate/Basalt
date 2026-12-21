@@ -125,12 +125,6 @@ public shared class CompositorScene {
     /// Zero-based window slot currently being dragged by its title bar, or -1 when idle.
     private var _dragSlot int32 = -1
 
-    /// Horizontal offset from window left edge to pointer X captured at drag start.
-    private var _dragOffX int32 = 0
-
-    /// Vertical offset from window top edge to pointer Y captured at drag start.
-    private var _dragOffY int32 = 0
-
     /// Root 16 KB compositor Vulkan command buffer VMO handle.
     private var _cmdVmo uint64 = 0UL
 
@@ -251,6 +245,9 @@ public shared class CompositorScene {
         _hoverWinId = 0U
         _dragSlot = -1
         InteractiveMode = interactive
+        CompositorWorkspaceManager.Reset()
+        CompositorLayoutEngine.Reset()
+        CompositorInputRouter.Reset()
 
         if !ConnectGpuSessionAndQueryDisplay(out var reqWidth, out var reqHeight) {
             Shutdown()
@@ -349,7 +346,28 @@ public shared class CompositorScene {
         out outWinId uint32
     ) int32 {
         outWinId = 0U
-        if w == 0U || h == 0U || w > ActiveWidth || h > ActiveHeight || x >= ActiveWidth || y >= ActiveHeight {
+        let allowSecondary = InteractiveMode && CompositorLayoutEngine.Display1Enabled
+        let maxW = if allowSecondary {
+            CompositorLayoutEngine.Display1X + CompositorLayoutEngine.Display1W
+        } else {
+            ActiveWidth
+        }
+        let maxH = if allowSecondary {
+            CompositorLayoutEngine.Display1Y + CompositorLayoutEngine.Display1H
+        } else {
+            ActiveHeight
+        }
+        let limX = if maxW > ActiveWidth {
+            maxW
+        } else {
+            ActiveWidth
+        }
+        let limY = if maxH > ActiveHeight {
+            maxH
+        } else {
+            ActiveHeight
+        }
+        if w == 0U || h == 0U || w > ActiveWidth || h > ActiveHeight || x >= limX || y >= limY {
             return SipServiceProtocol.RpcErrInvalid
         }
         var slot int32 = -1
@@ -386,6 +404,8 @@ public shared class CompositorScene {
         _winSavedY[slot] = 0U
         _winSavedW[slot] = 0U
         _winSavedH[slot] = 0U
+        CompositorWorkspaceManager.InitWindow(slot)
+        CompositorLayoutEngine.InitWindow(slot, x, y, w, h)
         RebuildZOrder()
         MarkWindowChromeDirty(slot)
         outWinId = uint32(slot + 1)
@@ -597,6 +617,16 @@ public shared class CompositorScene {
             _winSurfaceVmo[slot] = 0UL
         }
         MarkWindowChromeDirty(slot)
+        if InteractiveMode && !CompositorInlineChrome.IsServerFrameless(_winFlags[slot]) {
+            let groupKey = CompositorWorkspaceManager.GetWindowAppGroup(slot)
+            let memKey = if groupKey != 0UL {
+                groupKey
+            } else {
+                _winTitle0[slot]
+            }
+            let isMax = CompositorLayoutEngine.GetWindowState(slot) == VulkanCapsuleProtocol.WindowStateMaximized
+            CompositorLayoutEngine.RecordPlacement(memKey, _winX[slot], _winY[slot], _winW[slot], _winH[slot], isMax)
+        }
         _winActive[slot] = 0U
         _winOwner[slot] = -1
         _winX[slot] = 0U
@@ -616,16 +646,22 @@ public shared class CompositorScene {
         _winSavedY[slot] = 0U
         _winSavedW[slot] = 0U
         _winSavedH[slot] = 0U
+        CompositorWorkspaceManager.ResetWindow(slot)
+        CompositorLayoutEngine.ResetWindow(slot)
         if _dragSlot == slot {
             _dragSlot = -1
         }
         if _hoverWinId == winId {
             _hoverWinId = 0U
         }
-        if FocusedWindowId == winId {
+        let wasFocused = FocusedWindowId == winId
+        if wasFocused {
             FocusedWindowId = 0U
         }
         RebuildZOrder()
+        if wasFocused && InteractiveMode {
+            RestoreFallbackFocusAfterHide(slot)
+        }
         return SipServiceProtocol.RpcOk
     }
 
@@ -780,6 +816,26 @@ public shared class CompositorScene {
                 )
                 SipAbi.WriteU64(dst + 0x20UL, _winTitle0[i])
                 SipAbi.WriteU64(dst + 0x28UL, _winTitle1[i])
+                let st = CompositorLayoutEngine.GetWindowState(i)
+                let ws = CompositorWorkspaceManager.GetWindowWorkspace(i)
+                let pin = CompositorWorkspaceManager.GetWindowPin(i)
+                let parent = CompositorWorkspaceManager.GetWindowParent(i)
+                var metaFlags uint32 = 0U
+                if CompositorWorkspaceManager.GetWindowAttention(i) {
+                    metaFlags = metaFlags | VulkanCapsuleProtocol.WindowMetaFlagAttention
+                }
+                if (_winFlags[i] & VulkanCapsuleProtocol.WindowFlagAlwaysOnTop) != 0U {
+                    metaFlags = metaFlags | VulkanCapsuleProtocol.WindowMetaFlagAlwaysOnTop
+                }
+                if st == VulkanCapsuleProtocol.WindowStateMinimized {
+                    metaFlags = metaFlags | VulkanCapsuleProtocol.WindowMetaFlagMinimized
+                }
+                if CompositorLayoutEngine.IsWindowDisplaced(i) {
+                    metaFlags = metaFlags | VulkanCapsuleProtocol.WindowMetaFlagDisplaced
+                }
+                SipAbi.WriteU32(dst + 0x30UL, VulkanCapsuleProtocol.PackWindowMeta(st, ws, pin, parent, metaFlags))
+                SipAbi.WriteU32(dst + 0x34UL, CompositorWorkspaceManager.GetWindowMruSeq(i))
+                SipAbi.WriteU64(dst + 0x38UL, CompositorWorkspaceManager.GetWindowAppGroup(i))
                 count = count + 1UL
             }
             i = i + 1
@@ -807,6 +863,14 @@ public shared class CompositorScene {
         }
         if sessionIdx >= 0 && _winOwner[slot] != sessionIdx {
             return SipServiceProtocol.RpcErrDenied
+        }
+        if InteractiveMode && sessionIdx >= 0 && FocusedWindowId != 0U && FocusedWindowId <= uint32(MaxWindows) {
+            let curFocusSlot = int32(FocusedWindowId - 1U)
+            if _winActive[curFocusSlot] != 0U && _winOwner[curFocusSlot] != sessionIdx {
+                CompositorWorkspaceManager.SetAttention(slot, true)
+                outNewZ = uint64(_winZ[slot])
+                return SipServiceProtocol.RpcOk
+            }
         }
         var maxNormalZ uint32 = 0U
         var maxCount int32 = 0
@@ -859,6 +923,9 @@ public shared class CompositorScene {
                 0U
             )
         }
+        if InteractiveMode {
+            CompositorWorkspaceManager.TouchFocus(slot)
+        }
         MarkWindowChromeDirty(slot)
         outNewZ = uint64(_winZ[slot])
         return SipServiceProtocol.RpcOk
@@ -881,29 +948,24 @@ public shared class CompositorScene {
         if sessionIdx >= 0 && _winOwner[slot] != sessionIdx {
             return SipServiceProtocol.RpcErrDenied
         }
-        let minY = if InteractiveMode && (_winFlags[slot] & VulkanCapsuleProtocol.WindowFlagChromeless) == 0U {
-            (36U * UiScale) + (26U * UiScale)
-        } else {
-            0U
-        }
         var clampedX = newX
-        var clampedY = if newY < minY {
-            minY
+        var clampedY = newY
+        if InteractiveMode {
+            CompositorLayoutEngine.ClampWindowPosition(newX, newY, _winW[slot], out clampedX, out clampedY)
         } else {
-            newY
-        }
-        if (uint64(clampedX) + 64UL) > uint64(ActiveWidth) {
-            clampedX = if ActiveWidth > 64U {
-                ActiveWidth - 64U
-            } else {
-                0U
+            if (uint64(clampedX) + 64UL) > uint64(ActiveWidth) {
+                clampedX = if ActiveWidth > 64U {
+                    ActiveWidth - 64U
+                } else {
+                    0U
+                }
             }
-        }
-        if (uint64(clampedY) + 32UL) > uint64(ActiveHeight) {
-            clampedY = if ActiveHeight > 32U {
-                ActiveHeight - 32U
-            } else {
-                0U
+            if (uint64(clampedY) + 32UL) > uint64(ActiveHeight) {
+                clampedY = if ActiveHeight > 32U {
+                    ActiveHeight - 32U
+                } else {
+                    0U
+                }
             }
         }
         let moved = clampedX != _winX[slot] || clampedY != _winY[slot]
@@ -912,6 +974,10 @@ public shared class CompositorScene {
         _winY[slot] = clampedY
         if moved {
             _winMaximized[slot] = 0U
+            if InteractiveMode {
+                CompositorLayoutEngine.ClearDisplaced(slot)
+                CompositorLayoutEngine.UpdateFloatingBounds(slot, clampedX, clampedY, _winW[slot], _winH[slot])
+            }
         }
         MarkWindowChromeDirty(slot)
         if moved {
@@ -952,6 +1018,10 @@ public shared class CompositorScene {
         MarkWindowChromeDirty(slot)
         _winW[slot] = newW
         _winH[slot] = newH
+        if changed && InteractiveMode {
+            CompositorLayoutEngine.ClearDisplaced(slot)
+            CompositorLayoutEngine.UpdateFloatingBounds(slot, _winX[slot], _winY[slot], newW, newH)
+        }
         MarkWindowChromeDirty(slot)
         if changed {
             CompositorEventHub.Enqueue(
@@ -999,74 +1069,6 @@ public shared class CompositorScene {
         }
         MarkFullScreenDirty()
         return SipServiceProtocol.RpcOk
-    }
-
-    /// Toggles maximized geometry for non-chromeless window <paramref name="slot"/> and notifies its owner.
-    /// @param slot Zero-based window slot index.
-    private func ToggleMaximizeWindow(slot int32) void {
-        if slot < 0 || slot >= MaxWindows || _winActive[slot] == 0U {
-            return
-        }
-        if (_winFlags[slot] & VulkanCapsuleProtocol.WindowFlagChromeless) != 0U {
-            return
-        }
-        let winId = uint32(slot + 1)
-        let borderPx = 2U * UiScale
-        let chromeTop = (26U * UiScale) + borderPx
-        let topBarH = 36U * UiScale
-
-        MarkWindowChromeDirty(slot)
-        if _winMaximized[slot] == 0U {
-            _winSavedX[slot] = _winX[slot]
-            _winSavedY[slot] = _winY[slot]
-            _winSavedW[slot] = _winW[slot]
-            _winSavedH[slot] = _winH[slot]
-            _winMaximized[slot] = 1U
-
-            let maxX = borderPx
-            let maxY = topBarH + chromeTop
-            let maxW = if ActiveWidth > (borderPx * 2U + 64U) {
-                ActiveWidth - (borderPx * 2U)
-            } else {
-                64U
-            }
-            let maxH = if ActiveHeight > (maxY + borderPx + 48U) {
-                ActiveHeight - maxY - borderPx
-            } else {
-                48U
-            }
-            _winX[slot] = maxX
-            _winY[slot] = maxY
-            _winW[slot] = maxW
-            _winH[slot] = maxH
-        } else {
-            _winMaximized[slot] = 0U
-            if _winSavedW[slot] >= 64U && _winSavedH[slot] >= 48U {
-                _winX[slot] = _winSavedX[slot]
-                _winY[slot] = _winSavedY[slot]
-                _winW[slot] = _winSavedW[slot]
-                _winH[slot] = _winSavedH[slot]
-            }
-        }
-        MarkWindowChromeDirty(slot)
-        CompositorEventHub.Enqueue(
-            _winOwner[slot],
-            winId,
-            VulkanCapsuleProtocol.CompEventMoved,
-            _winX[slot],
-            _winY[slot],
-            0U,
-            0U
-        )
-        CompositorEventHub.Enqueue(
-            _winOwner[slot],
-            winId,
-            VulkanCapsuleProtocol.CompEventResized,
-            _winW[slot],
-            _winH[slot],
-            UiScale,
-            0U
-        )
     }
 
     /// Records the clipped deterministic multi-window desktop scene command stream for the active dirty scissor, submits it to GPU.VK, and presents the scanout rectangle.
@@ -1160,27 +1162,31 @@ public shared class CompositorScene {
             EmitClippedClearRect(ref cursor, 0U, 23U, 640U, 1U, scX0, scY0, scX1, scY1, 0xFF38BDF8U)
         }
 
+        let activeWs = CompositorWorkspaceManager.ActiveWorkspace
+        let trustedSlot = if InteractiveMode {
+            CompositorWorkspaceManager.GetActiveTrustedOverlaySlot()
+        } else {
+            -1
+        }
+        let hideOpenEdge = InteractiveMode &&
+            (
+            CompositorLayoutEngine.HasFullscreenOnWorkspace(activeWs) ||
+                (
+                CompositorLayoutEngine.HasMaximizedOrFullscreenOnWorkspace(activeWs) &&
+                    !CompositorLayoutEngine.OpenEdgeRevealed
+            )
+        )
         let borderPx = if InteractiveMode {
-            2U * UiScale
+            CompositorInlineChrome.BorderPx(UiScale)
         } else {
             2U
         }
         let titleBarH = if InteractiveMode {
-            26U * UiScale
+            CompositorInlineChrome.TitleBarH(UiScale)
         } else {
             18U
         }
         let chromeTop = titleBarH + borderPx
-        let shadowBlur = if InteractiveMode {
-            12U * UiScale
-        } else {
-            0U
-        }
-        let shadowOffY = if InteractiveMode {
-            4U * UiScale
-        } else {
-            0U
-        }
 
         var idx int32 = 0
         while idx < _activeWinCount {
@@ -1191,9 +1197,59 @@ public shared class CompositorScene {
             let wy = _winY[slot]
             let ww = _winW[slot]
             let wh = _winH[slot]
-            let isChromeless = (_winFlags[slot] & VulkanCapsuleProtocol.WindowFlagChromeless) != 0U
+            let winFlags = _winFlags[slot]
+            let isChromeless = (winFlags & VulkanCapsuleProtocol.WindowFlagChromeless) != 0U
 
-            if !isChromeless {
+            if InteractiveMode {
+                let isOverlay = (
+                    winFlags & (
+                        VulkanCapsuleProtocol.WindowFlagTrustedOverlay | VulkanCapsuleProtocol.WindowFlagShellOverlay
+                    )
+                ) != 0U
+                if !isOverlay && CompositorWorkspaceManager.GetWindowWorkspace(slot) != activeWs {
+                    continue
+                }
+                if CompositorLayoutEngine.GetWindowState(slot) == VulkanCapsuleProtocol.WindowStateMinimized {
+                    continue
+                }
+                if (winFlags & VulkanCapsuleProtocol.WindowFlagShellOverlay) != 0U && hideOpenEdge {
+                    continue
+                }
+                if slot == trustedSlot {
+                    CompositorInlineChrome.EmitDimScrim(
+                        CmdBufBase,
+                        ref cursor,
+                        CmdBufWriteLimit,
+                        0U,
+                        0U,
+                        ActiveWidth,
+                        ActiveHeight,
+                        true
+                    )
+                }
+                let isFocused = FocusedWindowId == uint32(slot + 1)
+                let winState = CompositorLayoutEngine.GetWindowState(slot)
+                CompositorInlineChrome.EmitInlineWindowChrome(
+                    CmdBufBase,
+                    ref cursor,
+                    CmdBufWriteLimit,
+                    _fontAtlasGpuImg,
+                    wx,
+                    wy,
+                    ww,
+                    wh,
+                    winFlags,
+                    winState,
+                    isFocused,
+                    _winTitle0[slot],
+                    _winTitle1[slot],
+                    scX0,
+                    scY0,
+                    scX1,
+                    scY1,
+                    UiScale
+                )
+            } else if !isChromeless {
                 let bx = if wx >= borderPx {
                     wx - borderPx
                 } else {
@@ -1206,212 +1262,21 @@ public shared class CompositorScene {
                 }
                 let bxEnd = wx + ww + borderPx
                 let byEnd = wy + wh + borderPx
-                let cullX0 = if bx >= shadowBlur {
-                    bx - shadowBlur
-                } else {
-                    0U
-                }
-                let cullY0 = if by >= shadowBlur {
-                    by - shadowBlur
-                } else {
-                    0U
-                }
-                let cullX1 = bxEnd + shadowBlur
-                let cullY1 = byEnd + shadowBlur + shadowOffY
-                if cullX1 <= scX0 || cullX0 >= scX1 || cullY1 <= scY0 || cullY0 >= scY1 {
+                if bxEnd <= scX0 || bx >= scX1 || byEnd <= scY0 || by >= scY1 {
                     continue
                 }
-
                 let ty = if wy >= titleBarH {
                     wy - titleBarH
                 } else {
                     0U
                 }
                 let th = wy - ty
-                if InteractiveMode {
-                    let isFocused = FocusedWindowId == uint32(slot + 1)
-                    let cornerRadius = 8U * UiScale
-                    if (cursor + 48UL) <= CmdBufWriteLimit {
-                        cursor = VulkanCapsuleProtocol.WriteCmdDrawBoxShadow(
-                            CmdBufBase,
-                            cursor,
-                            int32(bx),
-                            int32(by),
-                            bxEnd - bx,
-                            byEnd - by,
-                            cornerRadius,
-                            shadowBlur,
-                            0,
-                            CompositorTheme.ShadowColor(isFocused),
-                            0,
-                            int32(shadowOffY)
-                        )
-                    }
-                    if (cursor + 48UL) <= CmdBufWriteLimit {
-                        cursor = VulkanCapsuleProtocol.WriteCmdDrawRoundedRect(
-                            CmdBufBase,
-                            cursor,
-                            int32(bx),
-                            int32(by),
-                            bxEnd - bx,
-                            byEnd - by,
-                            cornerRadius,
-                            borderPx,
-                            CompositorTheme.FrameFill(isFocused),
-                            CompositorTheme.FrameBorder(isFocused),
-                            0U
-                        )
-                    }
-                    if th > 0U && (cursor + 48UL) <= CmdBufWriteLimit {
-                        let innerRadius = if cornerRadius > borderPx {
-                            cornerRadius - borderPx
-                        } else {
-                            0U
-                        }
-                        cursor = VulkanCapsuleProtocol.WriteCmdDrawLinearGradientRect(
-                            CmdBufBase,
-                            cursor,
-                            int32(wx),
-                            int32(ty),
-                            ww,
-                            th,
-                            CompositorTheme.TitleBarTop(isFocused),
-                            CompositorTheme.TitleBarBottom(isFocused),
-                            innerRadius,
-                            0U
-                        )
-                    }
-                    if wy >= titleBarH {
-                        let closeSz = 16U * UiScale
-                        let btnGap = 5U * UiScale
-                        let btnRadius = 4U * UiScale
-                        let hasClose = ww > (closeSz + (8U * UiScale))
-                        let hasMax = ww > ((closeSz * 2U) + (20U * UiScale))
-                        let reservedRight = if hasMax {
-                            (closeSz * 2U) + (btnGap * 3U)
-                        } else if hasClose {
-                            closeSz + (btnGap * 2U)
-                        } else {
-                            8U * UiScale
-                        }
-                        let titleLeftPad = 10U * UiScale
-                        if _fontAtlasGpuImg != 0U && ww > (titleLeftPad + reservedRight) {
-                            let textY = int32(ty) +
-                                int32(
-                                if th > CompositorFontAtlas.CellHeight {
-                                    (th - CompositorFontAtlas.CellHeight) / 2U
-                                } else {
-                                    0U
-                                }
-                            )
-                            CompositorFontAtlas.EmitInlineTitle(
-                                CmdBufBase,
-                                ref cursor,
-                                CmdBufWriteLimit,
-                                _fontAtlasGpuImg,
-                                int32(wx + titleLeftPad),
-                                textY,
-                                ww - titleLeftPad - reservedRight,
-                                _winTitle0[slot],
-                                _winTitle1[slot],
-                                CompositorTheme.TitleText(isFocused)
-                            )
-                        }
-                        if hasClose {
-                            let closeX = wx + ww - closeSz - btnGap
-                            let closeY = ty + btnGap
-                            if (cursor + 48UL) <= CmdBufWriteLimit {
-                                cursor = VulkanCapsuleProtocol.WriteCmdDrawRoundedRect(
-                                    CmdBufBase,
-                                    cursor,
-                                    int32(closeX),
-                                    int32(closeY),
-                                    closeSz,
-                                    closeSz,
-                                    btnRadius,
-                                    0U,
-                                    CompositorTheme.CloseButtonFill(),
-                                    0U,
-                                    0U
-                                )
-                            }
-                            EmitClippedClearRect(
-                                ref cursor,
-                                closeX + (4U * UiScale),
-                                closeY + (7U * UiScale),
-                                8U * UiScale,
-                                2U * UiScale,
-                                scX0,
-                                scY0,
-                                scX1,
-                                scY1,
-                                CompositorTheme.CloseButtonGlyph()
-                            )
-                            if hasMax {
-                                let maxX = closeX - closeSz - btnGap
-                                if (cursor + 48UL) <= CmdBufWriteLimit {
-                                    cursor = VulkanCapsuleProtocol.WriteCmdDrawRoundedRect(
-                                        CmdBufBase,
-                                        cursor,
-                                        int32(maxX),
-                                        int32(closeY),
-                                        closeSz,
-                                        closeSz,
-                                        btnRadius,
-                                        0U,
-                                        CompositorTheme.MaxButtonFill(),
-                                        0U,
-                                        0U
-                                    )
-                                }
-                                if (cursor + 48UL) <= CmdBufWriteLimit {
-                                    cursor = VulkanCapsuleProtocol.WriteCmdDrawRoundedRect(
-                                        CmdBufBase,
-                                        cursor,
-                                        int32(maxX + (4U * UiScale)),
-                                        int32(closeY + (4U * UiScale)),
-                                        8U * UiScale,
-                                        8U * UiScale,
-                                        1U * UiScale,
-                                        1U * UiScale,
-                                        0U,
-                                        CompositorTheme.MaxButtonGlyph(),
-                                        0U
-                                    )
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    EmitClippedClearRect(
-                        ref cursor,
-                        bx,
-                        by,
-                        bxEnd - bx,
-                        byEnd - by,
-                        scX0,
-                        scY0,
-                        scX1,
-                        scY1,
-                        0xFF334155U
-                    )
-                    if th > 0U {
-                        EmitClippedClearRect(ref cursor, wx, ty, ww, th, scX0, scY0, scX1, scY1, 0xFF0F172AU)
-                    }
-                    if wy >= 13U {
-                        EmitClippedClearRect(
-                            ref cursor,
-                            wx + 4U,
-                            wy - 13U,
-                            24U,
-                            8U,
-                            scX0,
-                            scY0,
-                            scX1,
-                            scY1,
-                            0xFF38BDF8U
-                        )
-                    }
+                EmitClippedClearRect(ref cursor, bx, by, bxEnd - bx, byEnd - by, scX0, scY0, scX1, scY1, 0xFF334155U)
+                if th > 0U {
+                    EmitClippedClearRect(ref cursor, wx, ty, ww, th, scX0, scY0, scX1, scY1, 0xFF0F172AU)
+                }
+                if wy >= 13U {
+                    EmitClippedClearRect(ref cursor, wx + 4U, wy - 13U, 24U, 8U, scX0, scY0, scX1, scY1, 0xFF38BDF8U)
                 }
             } else {
                 if (wx + ww) <= scX0 || wx >= scX1 || (wy + wh) <= scY0 || wy >= scY1 {
@@ -1452,11 +1317,17 @@ public shared class CompositorScene {
                     scY1
                 }
                 if cx0 < cx1 && cy0 < cy1 && (cursor + 40UL) <= CmdBufWriteLimit {
+                    let blendMode = if InteractiveMode &&
+                        (winFlags & VulkanCapsuleProtocol.WindowFlagTransparent) != 0U {
+                        1U
+                    } else {
+                        0U
+                    }
                     cursor = VulkanCapsuleProtocol.WriteCmdBlitImage(
                         CmdBufBase,
                         cursor,
                         _winGpuImg[slot],
-                        0U,
+                        blendMode,
                         cx0 - wx,
                         cy0 - wy,
                         cx0,
@@ -1466,6 +1337,46 @@ public shared class CompositorScene {
                     )
                 }
             }
+            if InteractiveMode && CompositorWorkspaceManager.GetBlockingModalSlot(slot) >= 0 {
+                let dimY = if !CompositorInlineChrome.IsServerFrameless(winFlags) && wy >= titleBarH {
+                    wy - titleBarH
+                } else {
+                    wy
+                }
+                CompositorInlineChrome.EmitDimScrim(
+                    CmdBufBase,
+                    ref cursor,
+                    CmdBufWriteLimit,
+                    wx,
+                    dimY,
+                    ww,
+                    wh + (wy - dimY),
+                    false
+                )
+            }
+        }
+        if InteractiveMode && CompositorLayoutEngine.PreviewValid {
+            CompositorInlineChrome.EmitSnapPreviewOverlay(
+                CmdBufBase,
+                ref cursor,
+                CmdBufWriteLimit,
+                CompositorLayoutEngine.PreviewX,
+                CompositorLayoutEngine.PreviewY,
+                CompositorLayoutEngine.PreviewW,
+                CompositorLayoutEngine.PreviewH,
+                UiScale
+            )
+        }
+        if InteractiveMode && CompositorLayoutEngine.HighlightDivider != CompositorLayoutEngine.DividerHitNone {
+            CompositorLayoutEngine.EmitActiveDividerHighlight(
+                CmdBufBase,
+                ref cursor,
+                CmdBufWriteLimit,
+                scX0,
+                scY0,
+                scX1,
+                scY1
+            )
         }
         if InteractiveMode && _cursorGpuImg != 0U {
             let curW = 32U
@@ -1581,17 +1492,32 @@ public shared class CompositorScene {
         }
     }
 
-    /// Rebuilds the pre-sorted active window slot list ordered ascending by Z-order with stable slot-index tie breaking.
+    /// Rebuilds the pre-sorted active window slot list ordered by layer and Z-order in interactive mode, or Z-order in CI mode.
     private func RebuildZOrder() void {
         var count int32 = 0
         var s int32 = 0
         while s < MaxWindows {
             if _winActive[s] != 0U {
                 let z = _winZ[s]
+                let layer = if InteractiveMode {
+                    CompositorWorkspaceManager.ComputeWindowLayer(_winFlags[s])
+                } else {
+                    0U
+                }
                 var pos = count
-                while pos > 0 && _winZ[_zSortedSlots[pos - 1]] > z {
-                    _zSortedSlots[pos] = _zSortedSlots[pos - 1]
-                    pos = pos - 1
+                while pos > 0 {
+                    let prevSlot = _zSortedSlots[pos - 1]
+                    let prevLayer = if InteractiveMode {
+                        CompositorWorkspaceManager.ComputeWindowLayer(_winFlags[prevSlot])
+                    } else {
+                        0U
+                    }
+                    if prevLayer > layer || (prevLayer == layer && _winZ[prevSlot] > z) {
+                        _zSortedSlots[pos] = prevSlot
+                        pos = pos - 1
+                    } else {
+                        break
+                    }
                 }
                 _zSortedSlots[pos] = s
                 count = count + 1
@@ -1669,22 +1595,22 @@ public shared class CompositorScene {
             return
         }
         let borderPx = if InteractiveMode {
-            2U * UiScale
+            CompositorInlineChrome.BorderPx(UiScale)
         } else {
             2U
         }
         let chromeTop = if InteractiveMode {
-            28U * UiScale
+            CompositorInlineChrome.TitleBarH(UiScale) + borderPx
         } else {
             20U
         }
         let shadowBlur = if InteractiveMode {
-            12U * UiScale
+            10U * UiScale
         } else {
             0U
         }
         let shadowOffY = if InteractiveMode {
-            4U * UiScale
+            3U * UiScale
         } else {
             0U
         }
@@ -2176,6 +2102,7 @@ public shared class CompositorScene {
     ) int32 {
         outHitWinId = 0U
         outClosedWinId = 0U
+        outTopZ = 0U
         let prevX = CursorX
         let prevY = CursorY
         CursorX = if x >= ActiveWidth {
@@ -2199,91 +2126,194 @@ public shared class CompositorScene {
         let leftPrev = (prevButtons & 1U) != 0U
         _prevPointerButtons = buttons
 
-        if InteractiveMode && !leftNow {
+        if InteractiveMode && !leftNow && CompositorLayoutEngine.DragMode != CompositorLayoutEngine.DragNone {
+            CompositorLayoutEngine.FinishActiveDrag()
+            _dragSlot = -1
+            MarkFullScreenDirty()
+        } else if InteractiveMode && !leftNow {
             _dragSlot = -1
         }
-        if InteractiveMode && leftNow && _dragSlot >= 0 && _winActive[_dragSlot] != 0U {
-            let rawX = int32(CursorX) - _dragOffX
-            let rawY = int32(CursorY) - _dragOffY
-            let targetX = if rawX < 0 {
-                0U
-            } else {
-                uint32(rawX)
-            }
-            let targetY = if rawY < 0 {
-                0U
-            } else {
-                uint32(rawY)
-            }
-            let _ = MoveWindow(-1, uint32(_dragSlot + 1), targetX, targetY)
+        if InteractiveMode && leftNow && CompositorLayoutEngine.DragMode != CompositorLayoutEngine.DragNone {
+            CompositorLayoutEngine.UpdateActiveDrag(CursorX, CursorY)
+            MarkFullScreenDirty()
             outFocusedWinId = FocusedWindowId
-            outTopZ = _winZ[_dragSlot]
-            outHitWinId = uint32(_dragSlot + 1)
+            outTopZ = 0U
+            outHitWinId = if CompositorLayoutEngine.DragSlot >= 0 {
+                uint32(CompositorLayoutEngine.DragSlot + 1)
+            } else {
+                0U
+            }
             return SipServiceProtocol.RpcOk
         }
 
+        if InteractiveMode {
+            let activeWs = CompositorWorkspaceManager.ActiveWorkspace
+            if CursorX <= 8U &&
+                CursorY >= (
+                if ActiveHeight > 8U {
+                    ActiveHeight - 8U
+                } else {
+                    0U
+                }
+            ) &&
+                CompositorLayoutEngine.HasMaximizedOrFullscreenOnWorkspace(activeWs) &&
+                !CompositorLayoutEngine.HasFullscreenOnWorkspace(activeWs) && !CompositorLayoutEngine.OpenEdgeRevealed {
+                CompositorLayoutEngine.OpenEdgeRevealed = true
+                CompositorWorkspaceManager.EmitShellAction(VulkanCapsuleProtocol.ShellActionRevealOpenEdge, 1U, 0U)
+                MarkFullScreenDirty()
+            }
+            let divHover = CompositorLayoutEngine.HitTestFlushDivider(activeWs, CursorX, CursorY)
+            if divHover != CompositorLayoutEngine.HighlightDivider {
+                CompositorLayoutEngine.HighlightDivider = divHover
+                MarkFullScreenDirty()
+            }
+            if leftNow && !leftPrev && divHover != CompositorLayoutEngine.DividerHitNone {
+                let isDbl = CompositorInputRouter.CheckDoubleClick(CursorX, CursorY, 0x100U + divHover, 0U)
+                if isDbl {
+                    let axis = if divHover == CompositorLayoutEngine.DividerHitIntersection {
+                        VulkanCapsuleProtocol.FlushAxisCenterAll
+                    } else if divHover == CompositorLayoutEngine.DividerHitVertical {
+                        VulkanCapsuleProtocol.FlushAxisCenterVertical
+                    } else {
+                        VulkanCapsuleProtocol.FlushAxisCenterHorizontal
+                    }
+                    let _ = CompositorLayoutEngine.AdjustDivider(activeWs, axis, 0, false)
+                } else {
+                    CompositorLayoutEngine.BeginDividerDrag(activeWs, divHover, CursorX, CursorY)
+                }
+                MarkFullScreenDirty()
+                outFocusedWinId = FocusedWindowId
+                return SipServiceProtocol.RpcOk
+            }
+        }
+
         let borderPx = if InteractiveMode {
-            2U * UiScale
+            CompositorInlineChrome.BorderPx(UiScale)
         } else {
             2U
         }
         let titleBarH = if InteractiveMode {
-            26U * UiScale
+            CompositorInlineChrome.TitleBarH(UiScale)
         } else {
             18U
         }
         let chromeTop = titleBarH + borderPx
 
         var hitIdx int32 = -1
+        var hitKind uint32 = CompositorInlineChrome.HitNone
         var hitZ uint32 = 0U
         var maxZ uint32 = 0U
-        var i int32 = 0
-        while i < MaxWindows {
-            if _winActive[i] != 0U {
-                let isChromeless = (_winFlags[i] & VulkanCapsuleProtocol.WindowFlagChromeless) != 0U
-                if !isChromeless && _winZ[i] > maxZ {
+        let activeWsHit = CompositorWorkspaceManager.ActiveWorkspace
+        let trustedSlotHit = if InteractiveMode {
+            CompositorWorkspaceManager.GetActiveTrustedOverlaySlot()
+        } else {
+            -1
+        }
+        if InteractiveMode {
+            var zIdx = _activeWinCount - 1
+            while zIdx >= 0 {
+                let i = _zSortedSlots[zIdx]
+                zIdx = zIdx - 1
+                let wf = _winFlags[i]
+                let isOverlay = (
+                    wf & (VulkanCapsuleProtocol.WindowFlagTrustedOverlay | VulkanCapsuleProtocol.WindowFlagShellOverlay)
+                ) != 0U
+                if !isOverlay && CompositorWorkspaceManager.GetWindowWorkspace(i) != activeWsHit {
+                    continue
+                }
+                if CompositorLayoutEngine.GetWindowState(i) == VulkanCapsuleProtocol.WindowStateMinimized {
+                    continue
+                }
+                if (wf & VulkanCapsuleProtocol.WindowFlagChromeless) == 0U && _winZ[i] > maxZ {
                     maxZ = _winZ[i]
                 }
-                let x0 = if isChromeless {
-                    _winX[i]
-                } else if _winX[i] >= borderPx {
-                    _winX[i] - borderPx
-                } else {
-                    0U
-                }
-                let y0 = if isChromeless {
-                    _winY[i]
-                } else if _winY[i] >= chromeTop {
-                    _winY[i] - chromeTop
-                } else {
-                    0U
-                }
-                let x1 = _winX[i] +
-                    _winW[i] +
-                    (
-                    if isChromeless {
-                        0U
-                    } else {
-                        borderPx
-                    }
+                CompositorWorkspaceManager.GetSharedTitleRect(i, out var sx, out var sy, out var sw, out var sh)
+                let hk = CompositorInlineChrome.HitTestWindow(
+                    CursorX,
+                    CursorY,
+                    _winX[i],
+                    _winY[i],
+                    _winW[i],
+                    _winH[i],
+                    wf,
+                    CompositorLayoutEngine.GetWindowState(i),
+                    sx,
+                    sy,
+                    sw,
+                    sh,
+                    UiScale
                 )
-                let y1 = _winY[i] +
-                    _winH[i] +
-                    (
-                    if isChromeless {
-                        0U
-                    } else {
-                        borderPx
-                    }
-                )
-                if CursorX >= x0 && CursorX < x1 && CursorY >= y0 && CursorY < y1 {
-                    if hitIdx < 0 || _winZ[i] >= hitZ {
-                        hitIdx = i
-                        hitZ = _winZ[i]
-                    }
+                if hk != CompositorInlineChrome.HitNone {
+                    hitIdx = i
+                    hitKind = hk
+                    hitZ = _winZ[i]
+                    break
                 }
             }
-            i = i + 1
+            if trustedSlotHit >= 0 && hitIdx != trustedSlotHit {
+                outFocusedWinId = FocusedWindowId
+                return SipServiceProtocol.RpcOk
+            }
+            if hitIdx >= 0 && leftNow && !leftPrev {
+                let modalSlot = CompositorWorkspaceManager.GetBlockingModalSlot(hitIdx)
+                if modalSlot >= 0 {
+                    let _ = FocusWindow(-1, uint32(modalSlot + 1), out var mz)
+                    outFocusedWinId = FocusedWindowId
+                    outTopZ = uint32(mz)
+                    outHitWinId = uint32(modalSlot + 1)
+                    return SipServiceProtocol.RpcOk
+                }
+            }
+        } else {
+            var i int32 = 0
+            while i < MaxWindows {
+                if _winActive[i] != 0U {
+                    let isChromeless = (_winFlags[i] & VulkanCapsuleProtocol.WindowFlagChromeless) != 0U
+                    if !isChromeless && _winZ[i] > maxZ {
+                        maxZ = _winZ[i]
+                    }
+                    let x0 = if isChromeless {
+                        _winX[i]
+                    } else if _winX[i] >= borderPx {
+                        _winX[i] - borderPx
+                    } else {
+                        0U
+                    }
+                    let y0 = if isChromeless {
+                        _winY[i]
+                    } else if _winY[i] >= chromeTop {
+                        _winY[i] - chromeTop
+                    } else {
+                        0U
+                    }
+                    let x1 = _winX[i] +
+                        _winW[i] +
+                        (
+                        if isChromeless {
+                            0U
+                        } else {
+                            borderPx
+                        }
+                    )
+                    let y1 = _winY[i] +
+                        _winH[i] +
+                        (
+                        if isChromeless {
+                            0U
+                        } else {
+                            borderPx
+                        }
+                    )
+                    if CursorX >= x0 && CursorX < x1 && CursorY >= y0 && CursorY < y1 {
+                        if hitIdx < 0 || _winZ[i] >= hitZ {
+                            hitIdx = i
+                            hitZ = _winZ[i]
+                            hitKind = CompositorInlineChrome.HitClient
+                        }
+                    }
+                }
+                i = i + 1
+            }
         }
 
         if hitIdx >= 0 {
@@ -2348,41 +2378,61 @@ public shared class CompositorScene {
                         0U
                     )
                 }
+                if InteractiveMode {
+                    CompositorWorkspaceManager.TouchFocus(hitIdx)
+                }
 
-                if InteractiveMode &&
-                    _winY[hitIdx] >= titleBarH &&
-                    CursorY < _winY[hitIdx] &&
-                    CursorY >= (_winY[hitIdx] - titleBarH) {
-                    let closeSz = 16U * UiScale
-                    let btnGap = 5U * UiScale
-                    let closeY = (_winY[hitIdx] - titleBarH) + btnGap
-                    var handledTitleBtn = false
-                    if _winW[hitIdx] > (closeSz + (8U * UiScale)) && CursorY >= closeY && CursorY < (closeY + closeSz) {
-                        let closeX = _winX[hitIdx] + _winW[hitIdx] - closeSz - btnGap
-                        if CursorX >= closeX && CursorX < (closeX + closeSz) {
-                            outClosedWinId = winId
-                            handledTitleBtn = true
-                            CompositorEventHub.Enqueue(
-                                _winOwner[hitIdx],
-                                winId,
-                                VulkanCapsuleProtocol.CompEventCloseRequested,
-                                0U,
-                                0U,
-                                0U,
-                                0U
-                            )
-                        } else if _winW[hitIdx] > ((closeSz * 2U) + (20U * UiScale)) {
-                            let maxX = closeX - closeSz - btnGap
-                            if CursorX >= maxX && CursorX < (maxX + closeSz) {
-                                handledTitleBtn = true
-                                ToggleMaximizeWindow(hitIdx)
-                            }
+                if InteractiveMode && hitKind != CompositorInlineChrome.HitClient {
+                    var handledChrome = true
+                    if hitKind == CompositorInlineChrome.HitClose {
+                        outClosedWinId = winId
+                        RequestCloseWindow(hitIdx)
+                    } else if hitKind == CompositorInlineChrome.HitMax {
+                        let stNow = CompositorLayoutEngine.GetWindowState(hitIdx)
+                        let act = if stNow == VulkanCapsuleProtocol.WindowStateMaximized {
+                            VulkanCapsuleProtocol.WindowActionRestoreStep
+                        } else {
+                            VulkanCapsuleProtocol.WindowActionMaximize
                         }
-                    }
-                    if !handledTitleBtn {
+                        let _ = CompositorLayoutEngine.ApplyWindowAction(hitIdx, act)
+                    } else if hitKind == CompositorInlineChrome.HitMin {
+                        let _ = CompositorLayoutEngine.ApplyWindowAction(
+                            hitIdx,
+                            VulkanCapsuleProtocol.WindowActionMinimize
+                        )
+                        RestoreFallbackFocusAfterHide(hitIdx)
+                    } else if hitKind == CompositorInlineChrome.HitAlwaysOnTop {
+                        let _ = CompositorLayoutEngine.ApplyWindowAction(
+                            hitIdx,
+                            VulkanCapsuleProtocol.WindowActionToggleAlwaysOnTop
+                        )
+                    } else if hitKind == CompositorInlineChrome.HitSymbol {
+                        RequestWindowMenu(hitIdx)
+                    } else if hitKind == CompositorInlineChrome.HitDragTitle {
+                        if CompositorInputRouter.CheckDoubleClick(CursorX, CursorY, hitKind, winId) {
+                            let stNow = CompositorLayoutEngine.GetWindowState(hitIdx)
+                            let act = if stNow == VulkanCapsuleProtocol.WindowStateMaximized {
+                                VulkanCapsuleProtocol.WindowActionRestoreStep
+                            } else {
+                                VulkanCapsuleProtocol.WindowActionMaximize
+                            }
+                            let _ = CompositorLayoutEngine.ApplyWindowAction(hitIdx, act)
+                        } else {
+                            CompositorLayoutEngine.BeginMoveDrag(hitIdx, CursorX, CursorY)
+                            _dragSlot = hitIdx
+                        }
+                    } else if hitKind >= CompositorInlineChrome.HitResizeL &&
+                        hitKind <= CompositorInlineChrome
+                        .HitResizeBR {
+                        CompositorLayoutEngine.BeginResizeDrag(hitIdx, hitKind, CursorX, CursorY)
                         _dragSlot = hitIdx
-                        _dragOffX = int32(CursorX) - int32(_winX[hitIdx])
-                        _dragOffY = int32(CursorY) - int32(_winY[hitIdx])
+                    } else {
+                        handledChrome = false
+                    }
+                    if handledChrome {
+                        outFocusedWinId = FocusedWindowId
+                        outTopZ = _winZ[hitIdx]
+                        return SipServiceProtocol.RpcOk
                     }
                 }
             }
@@ -2437,12 +2487,17 @@ public shared class CompositorScene {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Routes a keyboard press or release event to the currently focused compositor window's client event queue.
+    /// Routes a keyboard press or release event through global shortcuts first, then to the currently focused window.
     /// @param packedKey Packed key event (low 16 bits key code, high 16 bits modifiers).
     /// @param unicodeChar Optional decoded Unicode code point.
     /// @param isRelease True for key release, false for key press.
     /// @returns RpcOk when routed or dropped cleanly when no window is focused.
     public func HandleKeyInput(packedKey uint32, unicodeChar uint32, isRelease bool) int32 {
+        let keyCode = packedKey & 0xFFFFU
+        let mods = packedKey >> 16
+        if InteractiveMode && CompositorInputRouter.HandleInteractiveKey(keyCode, mods, unicodeChar, isRelease) {
+            return SipServiceProtocol.RpcOk
+        }
         if FocusedWindowId == 0U || FocusedWindowId > uint32(MaxWindows) {
             return SipServiceProtocol.RpcOk
         }
@@ -2450,8 +2505,6 @@ public shared class CompositorScene {
         if _winActive[slot] == 0U {
             return SipServiceProtocol.RpcOk
         }
-        let keyCode = packedKey & 0xFFFFU
-        let mods = packedKey >> 16
         let evKind = if isRelease {
             VulkanCapsuleProtocol.CompEventKeyUp
         } else {
@@ -2459,5 +2512,265 @@ public shared class CompositorScene {
         }
         CompositorEventHub.Enqueue(_winOwner[slot], FocusedWindowId, evKind, keyCode, mods, unicodeChar, 0U)
         return SipServiceProtocol.RpcOk
+    }
+
+    /// Routes pointer scroll wheel deltas to the visible window under (<paramref name="x"/>, <paramref name="y"/>) without altering focus or stacking.
+    /// @param x Desktop pointer X coordinate.
+    /// @param y Desktop pointer Y coordinate.
+    /// @param deltaX Signed horizontal wheel delta.
+    /// @param deltaY Signed vertical wheel delta.
+    /// @param mods Keyboard modifier bitmask.
+    /// @returns RpcOk after routing or safely ignoring when no window lies underneath.
+    public func HandlePointerWheel(x uint32, y uint32, deltaX uint32, deltaY uint32, mods uint32) int32 {
+        let activeWs = CompositorWorkspaceManager.ActiveWorkspace
+        let trustedSlot = if InteractiveMode {
+            CompositorWorkspaceManager.GetActiveTrustedOverlaySlot()
+        } else {
+            -1
+        }
+        var zIdx = _activeWinCount - 1
+        while zIdx >= 0 {
+            let s = _zSortedSlots[zIdx]
+            zIdx = zIdx - 1
+            let wf = _winFlags[s]
+            let isOverlay = (
+                wf & (VulkanCapsuleProtocol.WindowFlagTrustedOverlay | VulkanCapsuleProtocol.WindowFlagShellOverlay)
+            ) != 0U
+            if InteractiveMode && !isOverlay && CompositorWorkspaceManager.GetWindowWorkspace(s) != activeWs {
+                continue
+            }
+            if InteractiveMode && CompositorLayoutEngine.GetWindowState(
+                s
+            ) == VulkanCapsuleProtocol.WindowStateMinimized {
+                continue
+            }
+            if x >= _winX[s] && x < (_winX[s] + _winW[s]) && y >= _winY[s] && y < (_winY[s] + _winH[s]) {
+                if trustedSlot >= 0 && s != trustedSlot {
+                    return SipServiceProtocol.RpcOk
+                }
+                if InteractiveMode && CompositorWorkspaceManager.GetBlockingModalSlot(s) >= 0 {
+                    return SipServiceProtocol.RpcOk
+                }
+                CompositorEventHub.Enqueue(
+                    _winOwner[s],
+                    uint32(s + 1),
+                    VulkanCapsuleProtocol.CompEventPointerWheel,
+                    deltaX,
+                    deltaY,
+                    mods,
+                    0U
+                )
+                return SipServiceProtocol.RpcOk
+            }
+        }
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Returns true when window <paramref name="slot"/> is active.
+    /// @param slot Zero-based window slot index.
+    /// @returns True when active.
+    public func IsWindowActive(slot int32) bool -> slot >= 0 && slot < MaxWindows && _winActive[slot] != 0U
+
+    /// Returns the client left X coordinate of window <paramref name="slot"/>.
+    /// @param slot Zero-based window slot index.
+    /// @returns Client X coordinate.
+    public func GetWindowX(slot int32) uint32 -> _winX[slot]
+
+    /// Returns the client top Y coordinate of window <paramref name="slot"/>.
+    /// @param slot Zero-based window slot index.
+    /// @returns Client Y coordinate.
+    public func GetWindowY(slot int32) uint32 -> _winY[slot]
+
+    /// Returns the client width of window <paramref name="slot"/>.
+    /// @param slot Zero-based window slot index.
+    /// @returns Client width.
+    public func GetWindowW(slot int32) uint32 -> _winW[slot]
+
+    /// Returns the client height of window <paramref name="slot"/>.
+    /// @param slot Zero-based window slot index.
+    /// @returns Client height.
+    public func GetWindowH(slot int32) uint32 -> _winH[slot]
+
+    /// Returns the Z-order priority of window <paramref name="slot"/>.
+    /// @param slot Zero-based window slot index.
+    /// @returns Z-order value.
+    public func GetWindowZ(slot int32) uint32 -> _winZ[slot]
+
+    /// Returns the flag bitmask of window <paramref name="slot"/>.
+    /// @param slot Zero-based window slot index.
+    /// @returns Window flags.
+    public func GetWindowFlags(slot int32) uint32 -> _winFlags[slot]
+
+    /// Returns the owning client session slot index for window <paramref name="slot"/>.
+    /// @param slot Zero-based window slot index.
+    /// @returns Owning session slot index.
+    public func GetWindowOwner(slot int32) int32 -> _winOwner[slot]
+
+    /// Exposes Z-order sorting to sibling layout and workspace modules.
+    public func RebuildZOrderPublic() void {
+        RebuildZOrder()
+    }
+
+    /// Exposes chrome damage marking to sibling layout and workspace modules.
+    /// @param slot Zero-based window slot index.
+    public func MarkWindowDirtyPublic(slot int32) void {
+        MarkWindowChromeDirty(slot)
+    }
+
+    /// Updates window geometry directly from the layout engine without clearing displacement metadata.
+    /// @param slot Zero-based window slot index.
+    /// @param x Target client X coordinate.
+    /// @param y Target client Y coordinate.
+    /// @param w Target client width.
+    /// @param h Target client height.
+    /// @param emitEvents True to notify the owning client of move and resize events.
+    public func SetWindowGeometryInternal(slot int32, x uint32, y uint32, w uint32, h uint32, emitEvents bool) void {
+        let winId = uint32(slot + 1)
+        let moved = x != _winX[slot] || y != _winY[slot]
+        let resized = w != _winW[slot] || h != _winH[slot]
+        MarkWindowChromeDirty(slot)
+        _winX[slot] = x
+        _winY[slot] = y
+        _winW[slot] = w
+        _winH[slot] = h
+        MarkWindowChromeDirty(slot)
+        if emitEvents && moved {
+            CompositorEventHub.Enqueue(_winOwner[slot], winId, VulkanCapsuleProtocol.CompEventMoved, x, y, 0U, 0U)
+        }
+        if emitEvents && resized {
+            CompositorEventHub.Enqueue(
+                _winOwner[slot],
+                winId,
+                VulkanCapsuleProtocol.CompEventResized,
+                w,
+                h,
+                UiScale,
+                0U
+            )
+        }
+    }
+
+    /// Sets or clears a window flag bit from sibling layout and workspace modules.
+    /// @param slot Zero-based window slot index.
+    /// @param mask Flag bitmask to update.
+    /// @param enabled True to set bits, false to clear bits.
+    public func SetWindowFlagBitInternal(slot int32, mask uint32, enabled bool) void {
+        if enabled {
+            _winFlags[slot] = _winFlags[slot] | mask
+        } else {
+            _winFlags[slot] = _winFlags[slot] & (~mask)
+        }
+    }
+
+    /// Emits `CompEventStateChanged` to the owning client session.
+    /// @param slot Zero-based window slot index.
+    /// @param newState Updated `WindowState*` constant.
+    public func NotifyStateChanged(slot int32, newState uint32) void {
+        CompositorEventHub.Enqueue(
+            _winOwner[slot],
+            uint32(slot + 1),
+            VulkanCapsuleProtocol.CompEventStateChanged,
+            newState,
+            _winFlags[slot],
+            0U,
+            0U
+        )
+        CompositorWorkspaceManager.EmitShellAction(
+            VulkanCapsuleProtocol.ShellActionWindowListChanged,
+            uint32(slot + 1),
+            newState
+        )
+    }
+
+    /// Sends `CompEventCloseRequested` to the owner of window <paramref name="slot"/>.
+    /// @param slot Zero-based window slot index.
+    public func RequestCloseWindow(slot int32) void {
+        CompositorEventHub.Enqueue(
+            _winOwner[slot],
+            uint32(slot + 1),
+            VulkanCapsuleProtocol.CompEventCloseRequested,
+            0U,
+            0U,
+            0U,
+            0U
+        )
+    }
+
+    /// Sends `CompEventWindowMenuRequested` to both the window owner and any subscribed shell.
+    /// @param slot Zero-based window slot index.
+    public func RequestWindowMenu(slot int32) void {
+        let winId = uint32(slot + 1)
+        CompositorEventHub.Enqueue(
+            _winOwner[slot],
+            winId,
+            VulkanCapsuleProtocol.CompEventWindowMenuRequested,
+            _winX[slot],
+            _winY[slot],
+            0U,
+            0U
+        )
+        if CompositorWorkspaceManager.ShellSubscriberSlot >= 0 &&
+            CompositorWorkspaceManager.ShellSubscriberSlot != _winOwner[slot] {
+            CompositorEventHub.Enqueue(
+                CompositorWorkspaceManager.ShellSubscriberSlot,
+                winId,
+                VulkanCapsuleProtocol.CompEventWindowMenuRequested,
+                _winX[slot],
+                _winY[slot],
+                0U,
+                0U
+            )
+        }
+    }
+
+    /// Jumps to <paramref name="winId"/> across workspaces, unminimizes if needed, and focuses it.
+    /// @param winId One-based target window identifier.
+    public func FocusAndJumpToWindow(winId uint32) void {
+        if winId == 0U || winId > uint32(MaxWindows) {
+            return
+        }
+        let slot = int32(winId - 1U)
+        if _winActive[slot] == 0U {
+            return
+        }
+        let targetWs = CompositorWorkspaceManager.GetWindowWorkspace(slot)
+        if targetWs != CompositorWorkspaceManager.ActiveWorkspace {
+            let _ = CompositorWorkspaceManager.SwitchWorkspace(targetWs, out var prevWin)
+            let _ = prevWin
+            MarkFullScreenDirty()
+        }
+        if CompositorLayoutEngine.GetWindowState(slot) == VulkanCapsuleProtocol.WindowStateMinimized {
+            let _ = CompositorLayoutEngine.ApplyWindowAction(slot, VulkanCapsuleProtocol.WindowActionRestoreStep)
+        }
+        let _ = FocusWindow(-1, winId, out var newZ)
+        let _ = newZ
+        MarkFullScreenDirty()
+    }
+
+    /// Switches linked workspaces by a signed delta and restores the destination workspace's last focused window.
+    /// @param delta Signed workspace step.
+    public func SwitchWorkspaceDeltaInternal(delta int32) void {
+        let _ = CompositorWorkspaceManager.SwitchWorkspaceDelta(delta, out var restoreId)
+        FocusedWindowId = restoreId
+        if restoreId != 0U {
+            let _ = FocusWindow(-1, restoreId, out var newZ)
+            let _ = newZ
+        }
+        MarkFullScreenDirty()
+    }
+
+    /// Restores keyboard focus to the highest-MRU visible window in the active workspace after closing or minimizing.
+    /// @param hiddenSlot Zero-based slot that was closed or minimized.
+    public func RestoreFallbackFocusAfterHide(hiddenSlot int32) void {
+        let fb = CompositorWorkspaceManager.FindFallbackFocusSlot(
+            CompositorWorkspaceManager.ActiveWorkspace,
+            hiddenSlot
+        )
+        if fb >= 0 {
+            let _ = FocusWindow(-1, uint32(fb + 1), out var newZ)
+            let _ = newZ
+        } else {
+            FocusedWindowId = 0U
+        }
     }
 }

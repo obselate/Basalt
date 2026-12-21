@@ -22,7 +22,7 @@ The Shippable Base OS ESP contains strictly one architecture kernel (`BOOTX64.EF
 | **Networking** | `virtio-net`, Intel `e1000e`/`igb`/`igc`, Realtek `RTL8111`/`8168`/`8125`, and USB Ethernet (`CDC-ECM`/`NCM`/`RTL8153`), dual-stack IPv4/DHCPv4 (with `T1`/`T2` renewal) and IPv6 SLAAC routing, DNS (`A`/`AAAA`), SNTPv4 UTC sync, 8-slot multi-socket TCP/TLS 1.3 (`X25519`, `ChaCha20-Poly1305`, `AES-128-GCM`, public WebPKI `Ed25519`/`ECDSA P-256`/`P-384`/`RSA-2048..4096` against `/system/keys/`), bounded HTTPS redirects and streaming downloads |
 | **Packages, Console, and Installer** | Hybrid cofactored `Ed448 + ML-DSA-87` (`BSLTSIG2`) signed `.bpkg` v2 multi-component bundles with `requires[]` deps, dynamic `SUPERVISOR.EXE` scaling (`256` pkgs / `64` services / `32 MB` streamed `.bpkg`), signed remote catalog (`pkg sync`/`search`/`install`), foreground `KindApp` (`pkg run`), built-in GOP/UART pager/editor/6 keymaps/multi-user workspaces, deterministic PE32+ Authenticode + UEFI Secure Boot (`PK`/`KEK`/`db`), non-destructive A/B dual-boot USB installer + atomic HTTPS Base OS OTA updates (`Boot005A`, `BASALT.PREV` fallback), read-only `profile=hwcheck` |
 | **SDK and Optional Packages** | Two-profile CLR-compatible Basalt SDK (`zero-gc` and `full-bcl` `.NET 11` NativeAOT PAL running `C#` and `F#` apps), `basalt-sdk` CLI (`new`/`build`/`pack`/`sign`/`keygen`/`run`), `basalt.desktop` (`GPUDRV.EXE`, `COMP.EXE`, `SHELL.EXE`), `basalt.pico` (`PICOHOST.EXE` running unmodified Linux `ELF64` and Win64 `PE32+` apps), `basalt.iwlwifi`, and `basalt.surface-pro9` |
-| **Verification Pipeline** | `25` dual-target host test suites (`100,000`-step ABI model checker, `50,000`-step seeded fuzzer, adversarial ACPI/crypto/installer/SDK tests), `36` tracked projects, `35` assemblies at 100% XML-doc coverage, `/Brepro` determinism, Ring-0 vector audit, `InvariantCodeAudit`, `BaseOsCatalogAudit` (`docs/base-os-catalog.json`), and dual-arch `x86_64` + `ARM64` QEMU suites (including `quota-fairness` and live `full-bcl` `C#`/`F#` runs) |
+| **Verification Pipeline** | `25` dual-target host test suites (`100,000`-step ABI model checker, `50,000`-step seeded fuzzer, adversarial ACPI/crypto/installer/SDK tests), `40` tracked projects, `39` assemblies at 100% XML-doc coverage, `/Brepro` determinism, Ring-0 vector audit, `InvariantCodeAudit`, `BaseOsCatalogAudit` (`docs/base-os-catalog.json`), and dual-arch `x86_64` + `ARM64` QEMU suites (including `quota-fairness` and live `full-bcl` `C#`/`F#` runs) |
 
 ## Prerequisites
 
@@ -53,6 +53,7 @@ dotnet run --project tests/Basalt.Kernel.Tests/Basalt.Kernel.Tests.csproj -c Rel
 ## Documentation
 
 - [Architecture Specification](docs/architecture.md)
+- [Basalt Desktop Design](docs/desktop.md)
 - [Base OS Inventory and Gap Catalog](docs/base-os-catalog.json)
 - [v1.0 Base OS Roadmap](docs/roadmap.md)
 - [Engineering Invariants (MUST and NEVER)](docs/engineering-invariants.md)

@@ -663,6 +663,21 @@ namespace Basalt.ImageBuilder
                 noIncremental,
                 runProcess);
 
+            BuildDesktopDefaultApps(
+                repoRoot,
+                ilcPath,
+                objDir,
+                iwlwifiDir,
+                desktopInputs,
+                sipHeapDll,
+                sipRuntimeDll,
+                zeroCoreDll,
+                sysRuntimeDll,
+                sysInteropDll,
+                sipAbiObj,
+                noIncremental,
+                runProcess);
+
             BuildGuestBinaries(repoRoot, objDir, guestElfOut, guestPeOut, runProcess);
             BuildVulkanGuestApps(repoRoot, objDir, appElfOut, appPeOut, runProcess);
             BuildWindowedGuestApps(repoRoot, objDir, appRustOut, appCElfOut, appCWinOut, sceneDllOut, runProcess);
@@ -678,6 +693,68 @@ namespace Basalt.ImageBuilder
                 addonCpDllOut,
                 appDx12ExeOut,
                 runProcess);
+        }
+
+        /// <summary>Builds and NativeAOT-links the four split default desktop `KindApp` packages (`basalt.terminal`, `basalt.files`, `basalt.sysmon`, `basalt.settings`) for x86_64.</summary>
+        /// <param name="repoRoot">Repository root directory.</param>
+        /// <param name="ilcPath">Resolved path to the ilc 11.0.0 compiler executable.</param>
+        /// <param name="objDir">Intermediate object output directory.</param>
+        /// <param name="outDir">Destination directory for compiled x86_64 PE32+ app executables.</param>
+        /// <param name="desktopInputs">Extra SDK DLL inputs including Basalt.Desktop.Sdk.dll.</param>
+        /// <param name="sipHeapDll">Path to Basalt.Sip.Heap.dll.</param>
+        /// <param name="sipRuntimeDll">Path to Basalt.Sip.Runtime.dll.</param>
+        /// <param name="zeroCoreDll">Path to Basalt.ZeroCore.dll.</param>
+        /// <param name="sysRuntimeDll">Path to System.Runtime.dll type-forward facade.</param>
+        /// <param name="sysInteropDll">Path to System.Runtime.InteropServices.dll type-forward facade.</param>
+        /// <param name="sipAbiObj">Compiled x64 sip_abi.obj trampoline.</param>
+        /// <param name="noIncremental">True to pass --no-incremental to dotnet build.</param>
+        /// <param name="runProcess">Process runner callback.</param>
+        private static void BuildDesktopDefaultApps(
+            string repoRoot,
+            string ilcPath,
+            string objDir,
+            string outDir,
+            string[] desktopInputs,
+            string sipHeapDll,
+            string sipRuntimeDll,
+            string zeroCoreDll,
+            string sysRuntimeDll,
+            string sysInteropDll,
+            string sipAbiObj,
+            bool noIncremental,
+            Action<string, string[], string> runProcess)
+        {
+            Directory.CreateDirectory(outDir);
+            (string projName, string exeName)[] apps =
+            [
+                ("Basalt.App.Terminal", "TERMINAL.EXE"),
+                ("Basalt.App.Files", "FILES.EXE"),
+                ("Basalt.App.SystemMonitor", "SYSMON.EXE"),
+                ("Basalt.App.Settings", "SETTINGS.EXE")
+            ];
+            foreach ((string projName, string exeName) in apps)
+            {
+                string projPath = Path.Combine(repoRoot, "user", "Packages", projName, projName + ".gsproj");
+                BuildDotnetProject(projPath, repoRoot, noIncremental, runProcess);
+                string dllPath = Path.Combine(repoRoot, "user", "Packages", projName, "bin", "Release", "net11.0", projName + ".dll");
+                string appObj = Path.Combine(objDir, projName + ".obj");
+                string outExe = Path.Combine(outDir, exeName);
+                CompileAndLinkSip(
+                    repoRoot,
+                    ilcPath,
+                    dllPath,
+                    desktopInputs,
+                    sipHeapDll,
+                    sipRuntimeDll,
+                    zeroCoreDll,
+                    sysRuntimeDll,
+                    sysInteropDll,
+                    appObj,
+                    [appObj, sipAbiObj],
+                    "0x140000000",
+                    outExe,
+                    runProcess);
+            }
         }
 
         /// <summary>Builds and NativeAOT-links the C# and G# SDK sample projects under samples/ against Basalt.Sdk.Abi and Basalt.Sdk.</summary>

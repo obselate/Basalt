@@ -25,9 +25,9 @@ public shared class CompositorTheme {
             return 0xFF090C1DU
         }
         if ActiveTheme == VulkanCapsuleProtocol.CompThemeGraphiteLight {
-            return 0xFFE2E8F0U
+            return 0xFFE8E6E0U
         }
-        return 0xFF0B1220U
+        return 0xFF11141AU
     }
 
     /// Returns the bottom wallpaper gradient color for the active theme.
@@ -37,12 +37,12 @@ public shared class CompositorTheme {
             return 0xFF1A1638U
         }
         if ActiveTheme == VulkanCapsuleProtocol.CompThemeGraphiteLight {
-            return 0xFFCBD5E1U
+            return 0xFFDAD6CCU
         }
-        return 0xFF142138U
+        return 0xFF181D26U
     }
 
-    /// Returns the outer window frame border color for focused or unfocused state.
+    /// Returns the outer window frame hairline border color for focused or unfocused state.
     /// @param focused True for the focused window.
     /// @returns 32-bit B8G8R8A8 border color.
     public func FrameBorder(focused bool) uint32 {
@@ -55,15 +55,15 @@ public shared class CompositorTheme {
         }
         if ActiveTheme == VulkanCapsuleProtocol.CompThemeGraphiteLight {
             return if focused {
-                0xFF0284C7U
+                0xFF8E887CU
             } else {
-                0xFF94A3B8U
+                0xFFC5C1B8U
             }
         }
         return if focused {
-            0xFF38BDF8U
+            0xFF4A5568U
         } else {
-            0xFF334155U
+            0xFF2A313EU
         }
     }
 
@@ -80,15 +80,15 @@ public shared class CompositorTheme {
         }
         if ActiveTheme == VulkanCapsuleProtocol.CompThemeGraphiteLight {
             return if focused {
-                0xFFF8FAFCU
+                0xFFF4F3EFU
             } else {
-                0xFFE2E8F0U
+                0xFFE8E6E0U
             }
         }
         return if focused {
-            0xFF0F172AU
+            0xFF161B23U
         } else {
-            0xFF162033U
+            0xFF12161DU
         }
     }
 
@@ -105,15 +105,15 @@ public shared class CompositorTheme {
         }
         if ActiveTheme == VulkanCapsuleProtocol.CompThemeGraphiteLight {
             return if focused {
-                0xFFFFFFFFU
+                0xFFF8F7F4U
             } else {
-                0xFFE2E8F0U
+                0xFFEBE9E4U
             }
         }
         return if focused {
-            0xFF1E293BU
+            0xFF1C222DU
         } else {
-            0xFF1A2436U
+            0xFF141820U
         }
     }
 
@@ -130,15 +130,15 @@ public shared class CompositorTheme {
         }
         if ActiveTheme == VulkanCapsuleProtocol.CompThemeGraphiteLight {
             return if focused {
-                0xFFF1F5F9U
+                0xFFF0EEE9U
             } else {
-                0xFFCBD5E1U
+                0xFFE2E0D9U
             }
         }
         return if focused {
-            0xFF0F172AU
+            0xFF171C25U
         } else {
-            0xFF131C2EU
+            0xFF12161DU
         }
     }
 
@@ -148,59 +148,148 @@ public shared class CompositorTheme {
     public func TitleText(focused bool) uint32 {
         if ActiveTheme == VulkanCapsuleProtocol.CompThemeGraphiteLight {
             return if focused {
-                0xFF0F172AU
+                0xFF1B1917U
             } else {
-                0xFF475569U
+                0xFF6B655CU
             }
         }
         return if focused {
-            0xFFF8FAFCU
+            0xFFF1F3F5U
         } else {
-            0xFF94A3B8U
+            0xFF7D8798U
         }
     }
 
-    /// Returns the drop shadow BGRA color including opacity for focused or unfocused windows.
+    /// Returns the drop shadow BGRA color including opacity for focused or unfocused floating windows.
     /// @param focused True for the focused window.
     /// @returns 32-bit B8G8R8A8 shadow color.
     public func ShadowColor(focused bool) uint32 {
         if ActiveTheme == VulkanCapsuleProtocol.CompThemeGraphiteLight {
             return if focused {
-                0x480F172AU
+                0x361B1917U
             } else {
-                0x280F172AU
+                0x1E1B1917U
             }
         }
         return if focused {
-            0x88000000U
+            0x6E000000U
         } else {
-            0x55000000U
+            0x44000000U
         }
+    }
+
+    /// Returns the restrained copper focus accent color for the active theme.
+    /// @returns 32-bit B8G8R8A8 copper accent color.
+    public func CopperAccent() uint32 {
+        if ActiveTheme == VulkanCapsuleProtocol.CompThemeGraphiteLight {
+            return 0xFFC86428U
+        }
+        return 0xFFD97736U
+    }
+
+    /// Returns the Basalt geometric title-bar symbol color for focused or unfocused windows.
+    /// @param focused True for the focused window.
+    /// @returns 32-bit B8G8R8A8 symbol color.
+    public func SymbolColor(focused bool) uint32 {
+        if focused {
+            return CopperAccent()
+        }
+        if ActiveTheme == VulkanCapsuleProtocol.CompThemeGraphiteLight {
+            return 0xFF8C867AU
+        }
+        return 0xFF566072U
+    }
+
+    /// Returns the resting hairline divider color between adjacent Flush split windows.
+    /// @returns 32-bit B8G8R8A8 divider hairline color.
+    public func HairlineDivider() uint32 {
+        if ActiveTheme == VulkanCapsuleProtocol.CompThemeGraphiteLight {
+            return 0xFFC5C1B8U
+        }
+        return 0xFF2A313EU
+    }
+
+    /// Returns the highlighted divider color used on hover, keyboard resize, or drag.
+    /// @returns 32-bit B8G8R8A8 divider highlight color.
+    public func DividerHighlight() uint32 -> CopperAccent()
+
+    /// Returns the translucent snap preview fill color.
+    /// @returns 32-bit B8G8R8A8 preview fill color.
+    public func SnapPreviewFill() uint32 {
+        if ActiveTheme == VulkanCapsuleProtocol.CompThemeGraphiteLight {
+            return 0x26C86428U
+        }
+        return 0x28D97736U
+    }
+
+    /// Returns the snap preview outline border color.
+    /// @returns 32-bit B8G8R8A8 preview border color.
+    public func SnapPreviewBorder() uint32 -> CopperAccent()
+
+    /// Returns the dimming scrim drawn over a parent window blocked by a modal dialog.
+    /// @returns 32-bit B8G8R8A8 modal scrim color.
+    public func ModalDimScrim() uint32 {
+        if ActiveTheme == VulkanCapsuleProtocol.CompThemeGraphiteLight {
+            return 0x4A1B1917U
+        }
+        return 0x70080A0EU
+    }
+
+    /// Returns the dimming scrim drawn behind a topmost trusted permission prompt.
+    /// @returns 32-bit B8G8R8A8 trusted overlay scrim color.
+    public func TrustedDimScrim() uint32 {
+        if ActiveTheme == VulkanCapsuleProtocol.CompThemeGraphiteLight {
+            return 0x66141210U
+        }
+        return 0x8C05070AU
+    }
+
+    /// Returns the minimal glyph color for Inline title-bar controls.
+    /// @param focused True for the focused window.
+    /// @returns 32-bit B8G8R8A8 control glyph color.
+    public func ControlGlyph(focused bool) uint32 {
+        if ActiveTheme == VulkanCapsuleProtocol.CompThemeGraphiteLight {
+            return if focused {
+                0xFF2B2723U
+            } else {
+                0xFF7D776DU
+            }
+        }
+        return if focused {
+            0xFFD8DEE9U
+        } else {
+            0xFF6B7485U
+        }
+    }
+
+    /// Returns the double-chevron Always on top indicator glyph color.
+    /// @param focused True for the focused window.
+    /// @returns 32-bit B8G8R8A8 Always on top glyph color.
+    public func AlwaysOnTopGlyph(focused bool) uint32 {
+        if focused {
+            return CopperAccent()
+        }
+        return ControlGlyph(false)
     }
 
     /// Returns the close button background color.
     /// @returns 32-bit B8G8R8A8 close button fill color.
-    public func CloseButtonFill() uint32 -> 0xFFDC2626U
+    public func CloseButtonFill() uint32 -> 0xFF9F2D2DU
 
     /// Returns the close button glyph color.
     /// @returns 32-bit B8G8R8A8 close glyph color.
-    public func CloseButtonGlyph() uint32 -> 0xFFF8FAFCU
+    public func CloseButtonGlyph() uint32 -> 0xFFF5F3F0U
 
     /// Returns the maximize/restore button background color.
     /// @returns 32-bit B8G8R8A8 maximize button fill color.
     public func MaxButtonFill() uint32 {
         if ActiveTheme == VulkanCapsuleProtocol.CompThemeGraphiteLight {
-            return 0xFFCBD5E1U
+            return 0xFFD9D5CCU
         }
-        return 0xFF334155U
+        return 0xFF252C38U
     }
 
     /// Returns the maximize/restore button glyph color.
     /// @returns 32-bit B8G8R8A8 maximize glyph color.
-    public func MaxButtonGlyph() uint32 {
-        if ActiveTheme == VulkanCapsuleProtocol.CompThemeGraphiteLight {
-            return 0xFF1E293BU
-        }
-        return 0xFFE2E8F0U
-    }
+    public func MaxButtonGlyph() uint32 -> ControlGlyph(true)
 }

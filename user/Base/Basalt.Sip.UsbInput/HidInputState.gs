@@ -58,6 +58,15 @@ public shared class HidInputState {
     /// Active keyboard layout identifier (`KeyboardLayouts.LayoutUs`..`LayoutDvorak`).
     public var ActiveKeymap uint32 = KeyboardLayouts.LayoutUs
 
+    /// Accumulated pending horizontal pointer scroll wheel delta.
+    private var _pendingWheelX int32 = 0
+
+    /// Accumulated pending vertical pointer scroll wheel delta.
+    private var _pendingWheelY int32 = 0
+
+    /// Per-pipe previous 8-bit raw USB HID keyboard modifier byte for press and release transitions.
+    private var _prevModBits[]uint32 = [16]uint32{}
+
     /// Resets all aggregated HID counters, cursor bounds, and queued events on service startup.
     public func Reset() void {
         ActiveKeymap = KeyboardLayouts.LayoutUs
@@ -77,6 +86,23 @@ public shared class HidInputState {
         PackedAscii = 0UL
         _keyEvtHead = 0U
         _keyEvtTail = 0U
+        _pendingWheelX = 0
+        _pendingWheelY = 0
+        var m int32 = 0
+        while m < 16 {
+            _prevModBits[m] = 0U
+            m = m + 1
+        }
+    }
+
+    /// Reads and clears accumulated pending horizontal and vertical pointer scroll wheel deltas.
+    /// @param outDx Receives accumulated horizontal scroll delta.
+    /// @param outDy Receives accumulated vertical scroll delta.
+    public func ConsumeWheelDeltas(out outDx int32, out outDy int32) void {
+        outDx = _pendingWheelX
+        outDy = _pendingWheelY
+        _pendingWheelX = 0
+        _pendingWheelY = 0
     }
 
     /// Configures desktop cursor clamping bounds and centers the cursor for interactive HiDPI sessions.
@@ -107,17 +133,21 @@ public shared class HidInputState {
         return ev
     }
 
-    /// Enqueues a single translated keyboard event into the shared ring and updates diagnostic counters.
-    /// @param mods Modifier bitmask (ModShift | ModCtrl | ModAlt).
+    /// Enqueues a single translated keyboard press or release event into the shared ring and updates diagnostic counters.
+    /// @param mods Modifier bitmask (`ModShift | ModCtrl | ModAlt | ModSuper | ModRelease`).
     /// @param keyCode ASCII byte or InputNetworkProtocol special key code.
     public func PushKeyEvent(mods uint32, keyCode uint32) void {
         if keyCode == 0U {
             return
         }
-        if keyCode < 0x80U && TotalKeys < 8UL {
-            PackedAscii = PackedAscii | (uint64(keyCode) << int32(TotalKeys * 8UL))
+        let isRelease = (mods & InputNetworkProtocol.ModRelease) != 0U
+        let isStandaloneMod = keyCode == InputNetworkProtocol.KeySuper || keyCode == InputNetworkProtocol.KeyAlt
+        if !isRelease && !isStandaloneMod {
+            if keyCode < 0x80U && TotalKeys < 8UL {
+                PackedAscii = PackedAscii | (uint64(keyCode) << int32(TotalKeys * 8UL))
+            }
+            TotalKeys = TotalKeys + 1UL
         }
-        TotalKeys = TotalKeys + 1UL
         let nextTail = (_keyEvtTail + 1U) & 63U
         if nextTail != _keyEvtHead {
             _keyEvtRing[int32(_keyEvtTail & 63U)] = (mods << 16) | (keyCode & 0xFFFFU)
@@ -125,15 +155,22 @@ public shared class HidInputState {
         }
     }
 
-    /// Injects keyboard, relative pointer motion, or button state from an external Ring-3 input package (such as a Surface Aggregator driver).
-    /// @param flags Bitmask selecting active payloads (1=key event, 2=relative motion, 4=buttons).
+    /// Injects keyboard, relative pointer motion, buttons, or wheel deltas from an external Ring-3 input package.
+    /// @param flags Bitmask selecting active payloads (1=key, 2=motion, 4=buttons, 8=wheel).
     /// @param packedKey Packed ((mods << 16) | keyCode) event when bit 0 is set.
     /// @param packedDeltaXY Packed signed 32-bit deltas ((dy << 32) | dx) when bit 1 is set.
     /// @param buttons New pointer button bitmask when bit 2 is set.
+    /// @param packedWheel Packed signed 32-bit scroll wheel deltas ((wheelY << 32) | wheelX) when bit 3 is set.
     /// @returns True when at least one input event was enqueued or changed state.
-    public func InjectExternalEvent(flags uint32, packedKey uint64, packedDeltaXY uint64, buttons uint64) bool {
+    public func InjectExternalEvent(
+        flags uint32,
+        packedKey uint64,
+        packedDeltaXY uint64,
+        buttons uint64,
+        packedWheel uint64
+    ) bool {
         var changed = false
-        if (flags & 1U) != 0U {
+        if (flags & InputNetworkProtocol.HidInjectFlagKey) != 0U {
             let code = uint32(packedKey & 0xFFFFUL)
             let mods = uint32((packedKey >> 16) & 0xFFFFUL)
             if code != 0U {
@@ -141,20 +178,30 @@ public shared class HidInputState {
                 changed = true
             }
         }
-        if (flags & 2U) != 0U {
+        if (flags & InputNetworkProtocol.HidInjectFlagMotion) != 0U {
             let dx = int32(uint32(packedDeltaXY & 0xFFFFFFFFUL))
             let dy = int32(uint32(packedDeltaXY >> 32))
             if ApplyMotionDelta(dx, dy) {
                 changed = true
             }
         }
-        if (flags & 4U) != 0U {
+        if (flags & InputNetworkProtocol.HidInjectFlagButtons) != 0U {
             let btn = uint32(buttons & 0xFFUL)
             if (btn & 1U) != 0U && (CurrentButtons & 1U) == 0U {
                 TotalButtonDowns = TotalButtonDowns + 1UL
             }
             if btn != CurrentButtons {
                 CurrentButtons = btn
+                PointerDirty = 1U
+                changed = true
+            }
+        }
+        if (flags & InputNetworkProtocol.HidInjectFlagWheel) != 0U {
+            let wx = int32(uint32(packedWheel & 0xFFFFFFFFUL))
+            let wy = int32(uint32(packedWheel >> 32))
+            if wx != 0 || wy != 0 {
+                _pendingWheelX = _pendingWheelX + wx
+                _pendingWheelY = _pendingWheelY + wy
                 PointerDirty = 1U
                 changed = true
             }
@@ -243,12 +290,42 @@ public shared class HidInputState {
         if (rawMods & 0x44U) != 0U {
             mods = mods | InputNetworkProtocol.ModAlt
         }
+        if (rawMods & 0x88U) != 0U {
+            mods = mods | InputNetworkProtocol.ModSuper
+        }
         let shifted = (mods & InputNetworkProtocol.ModShift) != 0U
 
         var added = false
+        let pipeSlot = (prevBitBase >> 3) & 15
+        let prevRaw = _prevModBits[pipeSlot]
+        _prevModBits[pipeSlot] = rawMods
+        let superNow = (rawMods & 0x88U) != 0U
+        let superPrev = (prevRaw & 0x88U) != 0U
+        if superNow != superPrev {
+            let mFlags = if superNow {
+                mods
+            } else {
+                mods | InputNetworkProtocol.ModRelease
+            }
+            PushKeyEvent(mFlags, InputNetworkProtocol.KeySuper)
+            added = true
+        }
+        let altNow = (rawMods & 0x44U) != 0U
+        let altPrev = (prevRaw & 0x44U) != 0U
+        if altNow != altPrev {
+            let mFlags = if altNow {
+                mods
+            } else {
+                mods | InputNetworkProtocol.ModRelease
+            }
+            PushKeyEvent(mFlags, InputNetworkProtocol.KeyAlt)
+            added = true
+        }
+
         var wIdx int32 = 0
         while wIdx < 8 {
-            let newly = curBits[wIdx] & (prevKeyBits[prevBitBase + wIdx] ^ 0xFFFFFFFFU)
+            let prevWord = prevKeyBits[prevBitBase + wIdx]
+            let newly = curBits[wIdx] & (prevWord ^ 0xFFFFFFFFU)
             if newly != 0U {
                 var bit int32 = 0
                 while bit < 32 {
@@ -257,6 +334,21 @@ public shared class HidInputState {
                         let keyCode = TranslateHidUsage(usage, shifted)
                         if keyCode != 0U {
                             PushKeyEvent(mods, keyCode)
+                            added = true
+                        }
+                    }
+                    bit = bit + 1
+                }
+            }
+            let released = prevWord & (curBits[wIdx] ^ 0xFFFFFFFFU)
+            if released != 0U {
+                var bit int32 = 0
+                while bit < 32 {
+                    if ((released >> bit) & 1U) != 0U {
+                        let usage = uint32((wIdx * 32) + bit)
+                        let keyCode = TranslateHidUsage(usage, shifted)
+                        if keyCode != 0U {
+                            PushKeyEvent(mods | InputNetworkProtocol.ModRelease, keyCode)
                             added = true
                         }
                     }
@@ -299,6 +391,14 @@ public shared class HidInputState {
         let dy = HidReportDescriptorParser.ReadSignedBits(bufAddr, actualLen, fmt.YBitOffset, fmt.YBitSize)
 
         var changed = ApplyMotionDelta(dx, dy)
+        if fmt.WheelBitSize > 0U && (fmt.WheelBitOffset + fmt.WheelBitSize) <= totalBits {
+            let dw = HidReportDescriptorParser.ReadSignedBits(bufAddr, actualLen, fmt.WheelBitOffset, fmt.WheelBitSize)
+            if dw != 0 {
+                _pendingWheelY = _pendingWheelY + dw
+                PointerDirty = 1U
+                changed = true
+            }
+        }
         if buttons != prevButtons {
             PointerDirty = 1U
             changed = true

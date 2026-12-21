@@ -252,7 +252,16 @@ namespace Basalt.Desktop.Sdk
         /// <summary>Second 8 bytes of the inline ASCII window title packed little-endian.</summary>
         public readonly ulong Title1;
 
-        /// <summary>Initializes a new decoded compositor window metadata record.</summary>
+        /// <summary>Packed Desktop GUI v1 state, workspace, pin, parent, and metadata flags word from record offset `0x30`.</summary>
+        public readonly uint PackedMeta;
+
+        /// <summary>Monotonic MRU focus sequence number from record offset `0x34`.</summary>
+        public readonly uint MruSeq;
+
+        /// <summary>Application grouping tag from record offset `0x38`.</summary>
+        public readonly ulong AppGroupTag;
+
+        /// <summary>Initializes a new decoded compositor window metadata record with default v1 metadata fields.</summary>
         /// <param name="windowId">One-based window identifier.</param>
         /// <param name="x">Desktop X coordinate.</param>
         /// <param name="y">Desktop Y coordinate.</param>
@@ -274,6 +283,38 @@ namespace Basalt.Desktop.Sdk
             bool isFocused,
             ulong title0,
             ulong title1)
+            : this(windowId, x, y, width, height, zOrder, flags, isFocused, title0, title1, 0U, 0U, 0UL)
+        {
+        }
+
+        /// <summary>Initializes a new decoded compositor window metadata record including Desktop GUI v1 state fields.</summary>
+        /// <param name="windowId">One-based window identifier.</param>
+        /// <param name="x">Desktop X coordinate.</param>
+        /// <param name="y">Desktop Y coordinate.</param>
+        /// <param name="width">Window width in pixels.</param>
+        /// <param name="height">Window height in pixels.</param>
+        /// <param name="zOrder">Z-order priority.</param>
+        /// <param name="flags">Window flags.</param>
+        /// <param name="isFocused">True when focused.</param>
+        /// <param name="title0">Inline ASCII title word 0.</param>
+        /// <param name="title1">Inline ASCII title word 1.</param>
+        /// <param name="packedMeta">Packed state, workspace, pin, parent, and metadata flags.</param>
+        /// <param name="mruSeq">Monotonic MRU focus sequence number.</param>
+        /// <param name="appGroupTag">Application grouping tag.</param>
+        public BasaltWindowInfo(
+            uint windowId,
+            uint x,
+            uint y,
+            uint width,
+            uint height,
+            uint zOrder,
+            uint flags,
+            bool isFocused,
+            ulong title0,
+            ulong title1,
+            uint packedMeta,
+            uint mruSeq,
+            ulong appGroupTag)
         {
             WindowId = windowId;
             X = x;
@@ -285,10 +326,37 @@ namespace Basalt.Desktop.Sdk
             IsFocused = isFocused;
             Title0 = title0;
             Title1 = title1;
+            PackedMeta = packedMeta;
+            MruSeq = mruSeq;
+            AppGroupTag = appGroupTag;
         }
 
         /// <summary>Gets a value indicating whether this window was created with `WindowFlagChromeless`.</summary>
         public bool IsChromeless => (Flags & VulkanCapsuleProtocol.WindowFlagChromeless) != 0U;
+
+        /// <summary>Gets the decoded `VulkanCapsuleProtocol.WindowState*` placement state.</summary>
+        public uint WindowState => VulkanCapsuleProtocol.UnpackWindowState(PackedMeta);
+
+        /// <summary>Gets the zero-based linked workspace identifier owning this window.</summary>
+        public uint WorkspaceId => VulkanCapsuleProtocol.UnpackWindowWorkspace(PackedMeta);
+
+        /// <summary>Gets the numbered switcher pin (`1..9`), or 0 when unpinned.</summary>
+        public uint PinNumber => VulkanCapsuleProtocol.UnpackWindowPin(PackedMeta);
+
+        /// <summary>Gets the owning parent window identifier, or 0 when unowned.</summary>
+        public uint ParentWindowId => VulkanCapsuleProtocol.UnpackWindowParent(PackedMeta);
+
+        /// <summary>Gets a value indicating whether the window has an active background attention request.</summary>
+        public bool NeedsAttention => (VulkanCapsuleProtocol.UnpackWindowMetaFlags(PackedMeta) & VulkanCapsuleProtocol.WindowMetaFlagAttention) != 0U;
+
+        /// <summary>Gets a value indicating whether the window sits in the Always on top layer.</summary>
+        public bool IsAlwaysOnTop => (VulkanCapsuleProtocol.UnpackWindowMetaFlags(PackedMeta) & VulkanCapsuleProtocol.WindowMetaFlagAlwaysOnTop) != 0U;
+
+        /// <summary>Gets a value indicating whether the window is currently minimized.</summary>
+        public bool IsMinimized => (VulkanCapsuleProtocol.UnpackWindowMetaFlags(PackedMeta) & VulkanCapsuleProtocol.WindowMetaFlagMinimized) != 0U;
+
+        /// <summary>Gets a value indicating whether the window is temporarily displaced by a disconnected display.</summary>
+        public bool IsDisplaced => (VulkanCapsuleProtocol.UnpackWindowMetaFlags(PackedMeta) & VulkanCapsuleProtocol.WindowMetaFlagDisplaced) != 0U;
 
         /// <summary>Decodes one 64-byte `CompOpListWindows` record from Ring-3 virtual memory at <paramref name="recordAddr"/>.</summary>
         /// <param name="recordAddr">Readable Ring-3 virtual address of the 64-byte descriptor record.</param>
@@ -304,7 +372,10 @@ namespace Basalt.Desktop.Sdk
                 BasaltAbi.ReadU32(recordAddr + 0x18UL),
                 BasaltAbi.ReadU32(recordAddr + 0x1CUL) != 0U,
                 BasaltAbi.ReadU64(recordAddr + 0x20UL),
-                BasaltAbi.ReadU64(recordAddr + 0x28UL));
+                BasaltAbi.ReadU64(recordAddr + 0x28UL),
+                BasaltAbi.ReadU32(recordAddr + 0x30UL),
+                BasaltAbi.ReadU32(recordAddr + 0x34UL),
+                BasaltAbi.ReadU64(recordAddr + 0x38UL));
 
         /// <summary>Copies the decoded inline ASCII title (up to 16 printable bytes) into <paramref name="destination"/>.</summary>
         /// <param name="destination">Target byte buffer.</param>
@@ -699,6 +770,101 @@ namespace Basalt.Desktop.Sdk
             }
             BasaltDesktopWire.PackTitleAscii(title, out ulong title0, out ulong title1);
             return _compSession.Call(VulkanCapsuleProtocol.CompOpSetWindowTitle, 0U, _windowId, title0, title1).Status;
+        }
+
+        /// <summary>Applies a Desktop GUI v1 window state transition action to this window.</summary>
+        /// <param name="action">Action constant (`VulkanCapsuleProtocol.WindowAction*`).</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int SetWindowState(uint action)
+        {
+            if (_windowId == 0U || _compSession == null || !_compSession.IsConnected)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            return _compSession.Call(VulkanCapsuleProtocol.CompOpSetWindowState, 0U, _windowId, action).Status;
+        }
+
+        /// <summary>Maximizes this window to fill its active display.</summary>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int Maximize() => SetWindowState(VulkanCapsuleProtocol.WindowActionMaximize);
+
+        /// <summary>Minimizes this window while preserving its Always on top flag and switcher pin.</summary>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int Minimize() => SetWindowState(VulkanCapsuleProtocol.WindowActionMinimize);
+
+        /// <summary>Restores this window one placement step backward.</summary>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int RestoreStep() => SetWindowState(VulkanCapsuleProtocol.WindowActionRestoreStep);
+
+        /// <summary>Snaps this window to a Flush split half or quadrant without moving other windows.</summary>
+        /// <param name="snapAction">Snap action constant (`VulkanCapsuleProtocol.WindowActionSnap*`).</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int Snap(uint snapAction) => SetWindowState(snapAction);
+
+        /// <summary>Toggles the Always on top layer flag for this window.</summary>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int ToggleAlwaysOnTop() => SetWindowState(VulkanCapsuleProtocol.WindowActionToggleAlwaysOnTop);
+
+        /// <summary>Enters or exits borderless fullscreen presentation for this window.</summary>
+        /// <param name="enabled">True to enter fullscreen, false to exit back to the previous state.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int SetFullscreen(bool enabled)
+            => SetWindowState(enabled ? VulkanCapsuleProtocol.WindowActionFullscreen : VulkanCapsuleProtocol.WindowActionExitFullscreen);
+
+        /// <summary>Associates this window with an optional parent window, application grouping tag, and modal blocking behavior.</summary>
+        /// <param name="parentWindowId">Owning parent window identifier, or 0 to clear.</param>
+        /// <param name="appGroupTag">Application grouping tag.</param>
+        /// <param name="isModal">True when this window blocks and dims its owning parent window.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int SetRelation(uint parentWindowId, ulong appGroupTag, bool isModal = false)
+        {
+            if (_windowId == 0U || _compSession == null || !_compSession.IsConnected)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            ulong packedParent = (ulong)parentWindowId | (isModal ? (1UL << 32) : 0UL);
+            return _compSession.Call(
+                VulkanCapsuleProtocol.CompOpSetWindowRelation,
+                VulkanCapsuleProtocol.WindowRelationOpSet,
+                _windowId,
+                packedParent,
+                appGroupTag).Status;
+        }
+
+        /// <summary>Declares the interactive application control rectangle inside a shared title bar.</summary>
+        /// <param name="x">Window-relative left X offset inside the title bar.</param>
+        /// <param name="y">Window-relative top Y offset inside the title bar.</param>
+        /// <param name="width">Interactive control width in pixels.</param>
+        /// <param name="height">Interactive control height in pixels.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int SetSharedTitleBarRegion(ushort x, ushort y, ushort width, ushort height)
+        {
+            if (_windowId == 0U || _compSession == null || !_compSession.IsConnected)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            ulong packedRect = (ulong)x | ((ulong)y << 16) | ((ulong)width << 32) | ((ulong)height << 48);
+            return _compSession.Call(
+                VulkanCapsuleProtocol.CompOpSetWindowRelation,
+                VulkanCapsuleProtocol.WindowRelationOpSharedRect,
+                _windowId,
+                packedRect).Status;
+        }
+
+        /// <summary>Signals or clears a background attention request without stealing keyboard focus.</summary>
+        /// <param name="active">True to mark attention active, false to clear.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int RequestAttention(bool active = true)
+        {
+            if (_windowId == 0U || _compSession == null || !_compSession.IsConnected)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            return _compSession.Call(
+                VulkanCapsuleProtocol.CompOpSetWindowRelation,
+                VulkanCapsuleProtocol.WindowRelationOpAttention,
+                _windowId,
+                active ? 1UL : 0UL).Status;
         }
 
         /// <summary>Destroys the window on `UI.COMP`, unmaps any owned swapchain VMO, and releases virtual address space.</summary>
@@ -1309,6 +1475,218 @@ namespace Basalt.Desktop.Sdk
             uint flags = isRelease ? VulkanCapsuleProtocol.CompKeyFlagRelease : 0U;
             ulong packedKey = ((ulong)(modifiers & 0xFFFFU) << 16) | (keyCode & 0xFFFFU);
             return _session.Call(VulkanCapsuleProtocol.CompOpKeyInput, flags, packedKey, unicodeChar).Status;
+        }
+
+        /// <summary>Applies a window state transition action to <paramref name="windowId"/>.</summary>
+        /// <param name="windowId">One-based window identifier.</param>
+        /// <param name="action">Action constant (`VulkanCapsuleProtocol.WindowAction*`).</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int SetWindowState(uint windowId, uint action)
+        {
+            if (_session == null || !_session.IsConnected || windowId == 0U)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            return _session.Call(VulkanCapsuleProtocol.CompOpSetWindowState, 0U, windowId, action).Status;
+        }
+
+        /// <summary>Assigns or clears a lifetime-bound numbered switcher pin (`1..9`, or `0` to clear) on <paramref name="windowId"/>.</summary>
+        /// <param name="windowId">One-based window identifier.</param>
+        /// <param name="pinNumber">Pin slot (`0` to clear or `1..9`).</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int SetWindowPin(uint windowId, uint pinNumber)
+        {
+            if (_session == null || !_session.IsConnected || windowId == 0U || pinNumber > 9U)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            return _session.Call(VulkanCapsuleProtocol.CompOpSetWindowPin, 0U, windowId, pinNumber).Status;
+        }
+
+        /// <summary>Moves <paramref name="windowId"/> to <paramref name="workspaceId"/> without switching the active workspace.</summary>
+        /// <param name="windowId">One-based window identifier.</param>
+        /// <param name="workspaceId">Zero-based destination workspace index.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int MoveWindowToWorkspace(uint windowId, uint workspaceId)
+        {
+            if (_session == null || !_session.IsConnected || windowId == 0U)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            return _session.Call(VulkanCapsuleProtocol.CompOpSetWindowWorkspace, 0U, windowId, workspaceId).Status;
+        }
+
+        /// <summary>Queries the active linked workspace identifier, count, focused window, and inline ASCII name.</summary>
+        /// <param name="activeWorkspace">Receives the zero-based active workspace index.</param>
+        /// <param name="workspaceCount">Receives the total count of active workspaces.</param>
+        /// <param name="focusedWinId">Receives the focused window identifier on the active workspace.</param>
+        /// <param name="name0">Receives bytes 0..7 of the active workspace ASCII name.</param>
+        /// <param name="name1">Receives bytes 8..15 of the active workspace ASCII name.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int QueryWorkspace(out uint activeWorkspace, out uint workspaceCount, out uint focusedWinId, out ulong name0, out ulong name1)
+        {
+            activeWorkspace = 0U;
+            workspaceCount = 0U;
+            focusedWinId = 0U;
+            name0 = 0UL;
+            name1 = 0UL;
+            if (_session == null || !_session.IsConnected)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            RpcReply reply = _session.Call(VulkanCapsuleProtocol.CompOpManageWorkspace, VulkanCapsuleProtocol.WorkspaceOpQuery);
+            if (!reply.IsOk)
+            {
+                return reply.Status;
+            }
+            activeWorkspace = VulkanCapsuleProtocol.UnpackLowU32(reply.Res0);
+            workspaceCount = VulkanCapsuleProtocol.UnpackHighU32(reply.Res0);
+            focusedWinId = (uint)reply.Res1;
+            name0 = reply.Res2;
+            name1 = reply.Res3;
+            return SipServiceProtocol.RpcOk;
+        }
+
+        /// <summary>Switches all linked displays to <paramref name="workspaceId"/>.</summary>
+        /// <param name="workspaceId">Zero-based destination workspace index.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int SwitchWorkspace(uint workspaceId)
+        {
+            if (_session == null || !_session.IsConnected)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            return _session.Call(VulkanCapsuleProtocol.CompOpManageWorkspace, VulkanCapsuleProtocol.WorkspaceOpSwitchTo, workspaceId).Status;
+        }
+
+        /// <summary>Switches all linked displays relative to the current workspace by <paramref name="delta"/>.</summary>
+        /// <param name="delta">Signed workspace index step.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int SwitchWorkspaceDelta(int delta)
+        {
+            if (_session == null || !_session.IsConnected)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            return _session.Call(VulkanCapsuleProtocol.CompOpManageWorkspace, VulkanCapsuleProtocol.WorkspaceOpSwitchDelta, (ulong)(uint)delta).Status;
+        }
+
+        /// <summary>Creates a new linked workspace named <paramref name="name"/>.</summary>
+        /// <param name="name">Optional ASCII workspace name (up to 16 bytes).</param>
+        /// <param name="workspaceId">Receives the zero-based created workspace index.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int CreateWorkspace(string name, out uint workspaceId)
+        {
+            workspaceId = 0U;
+            if (_session == null || !_session.IsConnected)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            BasaltDesktopWire.PackTitleAscii(name, out ulong name0, out ulong name1);
+            RpcReply reply = _session.Call(VulkanCapsuleProtocol.CompOpManageWorkspace, VulkanCapsuleProtocol.WorkspaceOpCreate, 0UL, name0, name1);
+            if (!reply.IsOk)
+            {
+                return reply.Status;
+            }
+            workspaceId = VulkanCapsuleProtocol.UnpackLowU32(reply.Res0);
+            return SipServiceProtocol.RpcOk;
+        }
+
+        /// <summary>Renames an existing linked workspace.</summary>
+        /// <param name="workspaceId">Zero-based target workspace index.</param>
+        /// <param name="name">New ASCII workspace name (up to 16 bytes).</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int RenameWorkspace(uint workspaceId, string name)
+        {
+            if (_session == null || !_session.IsConnected)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            BasaltDesktopWire.PackTitleAscii(name, out ulong name0, out ulong name1);
+            return _session.Call(VulkanCapsuleProtocol.CompOpManageWorkspace, VulkanCapsuleProtocol.WorkspaceOpRename, workspaceId, name0, name1).Status;
+        }
+
+        /// <summary>Removes an empty linked workspace.</summary>
+        /// <param name="workspaceId">Zero-based target workspace index.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int RemoveEmptyWorkspace(uint workspaceId)
+        {
+            if (_session == null || !_session.IsConnected)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            return _session.Call(VulkanCapsuleProtocol.CompOpManageWorkspace, VulkanCapsuleProtocol.WorkspaceOpRemoveEmpty, workspaceId).Status;
+        }
+
+        /// <summary>Adjusts or centers a Flush split divider in the active workspace.</summary>
+        /// <param name="axis">Axis selector (`VulkanCapsuleProtocol.FlushAxis*`).</param>
+        /// <param name="value">Signed pixel position or percent step when <paramref name="isPercentStep"/> is true.</param>
+        /// <param name="isPercentStep">True to interpret <paramref name="value"/> as a relative percentage step.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int AdjustFlushDivider(uint axis, int value, bool isPercentStep = false)
+        {
+            if (_session == null || !_session.IsConnected)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            uint flags = isPercentStep ? 1U : 0U;
+            return _session.Call(VulkanCapsuleProtocol.CompOpAdjustFlushDivider, flags, axis, (ulong)(uint)value).Status;
+        }
+
+        /// <summary>Configures Open Edge reserved display insets and optionally registers this session for shell actions.</summary>
+        /// <param name="left">Reserved left inset in pixels.</param>
+        /// <param name="top">Reserved top inset in pixels.</param>
+        /// <param name="right">Reserved right inset in pixels.</param>
+        /// <param name="bottom">Reserved bottom inset in pixels.</param>
+        /// <param name="subscribeShellEvents">True to receive `CompEventShellAction` notifications on this session.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int RegisterShellInsets(uint left, uint top, uint right, uint bottom, bool subscribeShellEvents = true)
+        {
+            if (_session == null || !_session.IsConnected)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            uint flags = subscribeShellEvents ? 1U : 0U;
+            ulong lt = VulkanCapsuleProtocol.PackU32Pair(left, top);
+            ulong rb = VulkanCapsuleProtocol.PackU32Pair(right, bottom);
+            return _session.Call(VulkanCapsuleProtocol.CompOpSetShellInsets, flags, lt, rb).Status;
+        }
+
+        /// <summary>Routes a pointer scroll wheel event to the window under (<paramref name="x"/>, <paramref name="y"/>) without altering focus or stacking.</summary>
+        /// <param name="x">Desktop pointer X coordinate.</param>
+        /// <param name="y">Desktop pointer Y coordinate.</param>
+        /// <param name="deltaX">Signed horizontal scroll delta.</param>
+        /// <param name="deltaY">Signed vertical scroll delta.</param>
+        /// <param name="modifiers">Keyboard modifier bitmask (`InputNetworkProtocol.Mod*`).</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int SendPointerWheel(uint x, uint y, int deltaX, int deltaY, uint modifiers = 0U)
+        {
+            if (_session == null || !_session.IsConnected)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            ulong xy = VulkanCapsuleProtocol.PackU32Pair(x, y);
+            ulong deltas = VulkanCapsuleProtocol.PackU32Pair((uint)deltaX, (uint)deltaY);
+            return _session.Call(VulkanCapsuleProtocol.CompOpPointerWheel, 0U, xy, deltas, modifiers).Status;
+        }
+
+        /// <summary>Invokes simulated display topology operations for disconnect and reconnect recovery verification.</summary>
+        /// <param name="op">Topology sub-operation (`VulkanCapsuleProtocol.DisplayTopoOp*`).</param>
+        /// <param name="displayId">Logical display identifier.</param>
+        /// <param name="x">Logical display X origin.</param>
+        /// <param name="y">Logical display Y origin.</param>
+        /// <param name="width">Logical display width in pixels.</param>
+        /// <param name="height">Logical display height in pixels.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int SimulateDisplayTopology(uint op, uint displayId, uint x, uint y, uint width, uint height)
+        {
+            if (_session == null || !_session.IsConnected)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            ulong xy = VulkanCapsuleProtocol.PackU32Pair(x, y);
+            ulong wh = VulkanCapsuleProtocol.PackU32Pair(width, height);
+            return _session.Call(VulkanCapsuleProtocol.CompOpSimulateDisplayTopology, op, displayId, xy, wh).Status;
         }
 
         /// <summary>Closes the subscribed event ring, wake endpoint, and owned `UI.COMP` session.</summary>

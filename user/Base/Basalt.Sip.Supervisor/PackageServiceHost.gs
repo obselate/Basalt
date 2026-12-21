@@ -101,6 +101,9 @@ public shared class PackageServiceHost {
     /// Monotonic launch sequence counter ensuring globally unique FaultRecord correlation tags across dynamic service slots.
     private var _nextDynLaunchSeq uint64 = 1UL
 
+    /// True while a foreground `KindApp` launch holds the shared `HandlePkgRunApp` scratch mappings.
+    private var _appRunInProgress bool = false
+
     /// Reusable parsed manifest container avoiding per-install allocations.
     private var _parsed BpkgParsedManifest = BpkgParsedManifest()
 
@@ -320,8 +323,9 @@ public shared class PackageServiceHost {
         DiscoverInstalledPackagesOnFs()
     }
 
-    /// Shuts down all running dynamic packaged services, releases tracked VMOs, and closes Supervisor's FS.ROOT client session before FS.EXE stops.
+    /// Shuts down all running dynamic packaged services, detached apps, releases tracked VMOs, and closes Supervisor's FS.ROOT client session before FS.EXE stops.
     public func ShutdownAll() void {
+        DetachedAppHost.ShutdownAll()
         var s int32 = 0
         while s < _svcCap {
             if _svcActive[s] != 0U {
@@ -763,6 +767,52 @@ public shared class PackageServiceHost {
         out outFaultKind uint64,
         out outFaultAddr uint64
     ) int32 {
+        if _appRunInProgress {
+            outExitCode = 0UL
+            outStdoutLen = 0UL
+            outFaultKind = 0UL
+            outFaultAddr = 0UL
+            var busyGrant uint64 = 0UL
+            if SipServiceProtocol.TryRecvHandleNonBlocking(callerDirEp, out busyGrant) && busyGrant != 0UL {
+                let _ = SipAbi.CapRevoke(busyGrant, 1UL)
+            }
+            return SipServiceProtocol.RpcErrBusy
+        }
+        _appRunInProgress = true
+        let st = HandlePkgRunAppCore(
+            callerDirEp,
+            callerDirRingVaddr,
+            name0,
+            name1,
+            out outExitCode,
+            out outStdoutLen,
+            out outFaultKind,
+            out outFaultAddr
+        )
+        _appRunInProgress = false
+        return st
+    }
+
+    /// Executes one non-reentrant foreground `KindApp` launch using Supervisor's shared app stdio and directory scratch mappings.
+    /// @param callerDirEp Calling client's SUP.DIR endpoint handle.
+    /// @param callerDirRingVaddr Calling client's SUP.DIR session ring virtual base address.
+    /// @param name0 Byte offset of package ID inside <paramref name="callerDirRingVaddr"/>.
+    /// @param name1 Byte length of package ID.
+    /// @param outExitCode Receives signed 32-bit exit code written by the `KindApp`.
+    /// @param outStdoutLen Receives exact stdout byte length written by the `KindApp`.
+    /// @param outFaultKind Receives kernel FaultKind code on abnormal exit, or 0.
+    /// @param outFaultAddr Receives faulting virtual address on abnormal exit, or 0.
+    /// @returns RpcOk when execution completed, or a negative RPC error code.
+    private func HandlePkgRunAppCore(
+        callerDirEp uint64,
+        callerDirRingVaddr uint64,
+        name0 uint64,
+        name1 uint64,
+        out outExitCode uint64,
+        out outStdoutLen uint64,
+        out outFaultKind uint64,
+        out outFaultAddr uint64
+    ) int32 {
         outExitCode = 0UL
         outStdoutLen = 0UL
         outFaultKind = 0UL
@@ -1075,8 +1125,8 @@ public shared class PackageServiceHost {
         let sliceTicks = tscHz / 50UL
         var done = false
         while !done {
-            let _ = DrainAppDirectoryEndpoint(pkgSlot, supDirEp, AppDirRingBase, pkgCaps)
-            let _ = DrainDynamicServiceDirectoryEndpoints()
+            let didApp = DrainAppDirectoryEndpoint(pkgSlot, supDirEp, AppDirRingBase, pkgCaps)
+            let didDyn = DrainDynamicServiceDirectoryEndpoints()
             if ServiceBus.TryConsumeFaultForTag(launchTag, out outFaultKind, out outFaultAddr) {
                 done = true
                 break
@@ -1094,8 +1144,10 @@ public shared class PackageServiceHost {
                 done = true
                 break
             }
-            var wIdx uint64 = 0UL
-            let _ = SipAbi.WaitSetWait(waitVmo, 0UL, 3UL, SipAbi.WaitAny, sliceTicks, out wIdx)
+            if !didApp && !didDyn {
+                var wIdx uint64 = 0UL
+                let _ = SipAbi.WaitSetWait(waitVmo, 0UL, 3UL, SipAbi.WaitAny, sliceTicks, out wIdx)
+            }
         }
 
         SipAbi.MemoryFence()
@@ -1130,13 +1182,72 @@ public shared class PackageServiceHost {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Drains all requests on a foreground `KindApp`'s filtered SUP.DIR endpoint, enforcing its static capability mask.
+    /// Returns Supervisor's fault channel endpoint handle for child task launches.
+    /// @returns Fault channel endpoint handle.
+    public func GetFaultEp() uint64 -> _faultEp
+
+    /// Allocates the next globally unique dynamic launch sequence identifier.
+    /// @returns Monotonic sequence identifier.
+    public func NextLaunchSeq() uint64 {
+        let seq = _nextDynLaunchSeq
+        _nextDynLaunchSeq = _nextDynLaunchSeq + 1UL
+        return seq
+    }
+
+    /// Resolves an installed `KindApp` package identifier into its table slot and granted capability bitmask.
+    /// @param id UTF-8 package ID buffer.
+    /// @param idLen Exact byte length of <paramref name="id"/>.
+    /// @param outPkgSlot Receives the resolved installed package slot index.
+    /// @param outPkgCaps Receives the package's granted capability bitmask.
+    /// @returns RpcOk when found and of kind `KindApp`, or a negative RPC error code.
+    public func ResolveInstalledKindApp(id[]uint8, idLen int32, out outPkgSlot int32, out outPkgCaps uint32) int32 {
+        outPkgSlot = -1
+        outPkgCaps = 0U
+        let slot = FindInstalledPackageSlot(id, idLen)
+        if slot < 0 {
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        if _pkgKinds[slot] != BpkgProtocol.KindApp {
+            return SipServiceProtocol.RpcErrDenied
+        }
+        outPkgSlot = slot
+        outPkgCaps = _pkgCaps[slot]
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Opens a read-only executable VMO handle for an installed package's host entry binary.
+    /// @param pkgSlot Installed package slot index.
+    /// @param outExeRoVmo Receives the read-only VMO handle on success.
+    /// @param outBytes Receives the executable byte length on success.
+    /// @returns RpcOk on success, or a negative RPC error code.
+    public func LoadInstalledAppExecutable(pkgSlot int32, out outExeRoVmo uint64, out outBytes uint64) int32 {
+        outExeRoVmo = 0UL
+        outBytes = 0UL
+        var exeInode uint32 = 0U
+        var exeBytes uint64 = 0UL
+        if !LookupInstalledEntryInode(pkgSlot, out exeInode, out exeBytes) || exeInode == 0U || exeBytes < 128UL {
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        var exeRoVmo uint64 = 0UL
+        var readBytes uint64 = 0UL
+        if !FsReadFileRoVmoByInode(exeInode, out exeRoVmo, out readBytes) || exeRoVmo == 0UL || readBytes < 128UL {
+            if exeRoVmo != 0UL {
+                let _ = SipAbi.CapRevoke(exeRoVmo, 1UL)
+            }
+            return SipServiceProtocol.RpcErrIo
+        }
+        outExeRoVmo = exeRoVmo
+        outBytes = readBytes
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Drains all requests on a foreground or detached `KindApp`'s filtered SUP.DIR endpoint, enforcing its static capability mask.
     /// @param pkgSlot Installed package table slot index.
     /// @param dirEp Supervisor-side filtered SUP.DIR channel endpoint.
     /// @param ringAddr Mapped 4 KB filtered SUP.DIR session ring base address.
     /// @param caps Static capability bitmask granted to the `KindApp`.
     /// @returns True when at least one request was processed.
-    private func DrainAppDirectoryEndpoint(pkgSlot int32, dirEp uint64, ringAddr uint64, caps uint32) bool {
+    public func DrainAppDirectoryEndpoint(pkgSlot int32, dirEp uint64, ringAddr uint64, caps uint32) bool {
         var processed = false
         var opCode uint32 = 0U
         var flags uint32 = 0U
@@ -1213,6 +1324,80 @@ public shared class PackageServiceHost {
                 var r3 uint64 = 0UL
                 let st = HandleAcquireGopFramebuffer(dirEp, caps, out r0, out r1, out r2, out r3)
                 let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, ringAddr, st, reqId, r0, r1, r2, r3)
+            } else if opCode == SipServiceProtocol.DirOpSystemControl && arg0 == 8UL {
+                var r0 uint64 = 0UL
+                var r1 uint64 = 0UL
+                var r2 uint64 = 0UL
+                var r3 uint64 = 0UL
+                let st = ServiceBus.HandleSystemControl(
+                    dirEp,
+                    ringAddr,
+                    reqId,
+                    arg0,
+                    arg1,
+                    out r0,
+                    out r1,
+                    out r2,
+                    out r3
+                )
+                let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, ringAddr, st, reqId, r0, r1, r2, r3)
+            } else if opCode == BpkgProtocol.DirOpPkgList {
+                if (caps & BpkgProtocol.CapSysShell) == 0U {
+                    var deniedVmo uint64 = 0UL
+                    if SipServiceProtocol.TryRecvHandleNonBlocking(dirEp, out deniedVmo) && deniedVmo != 0UL {
+                        let _ = SipAbi.CapRevoke(deniedVmo, 1UL)
+                    }
+                    let _ = SipServiceProtocol.PushResponseAndSignal(
+                        dirEp,
+                        ringAddr,
+                        SipServiceProtocol.RpcErrDenied,
+                        reqId,
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL
+                    )
+                } else {
+                    var count uint64 = 0UL
+                    let st = HandlePkgList(dirEp, arg0, out count)
+                    let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, ringAddr, st, reqId, count, 0UL, 0UL, 0UL)
+                }
+            } else if opCode == SipServiceProtocol.DirOpListServices {
+                if (caps & BpkgProtocol.CapSysShell) == 0U {
+                    var deniedVmo uint64 = 0UL
+                    if SipServiceProtocol.TryRecvHandleNonBlocking(dirEp, out deniedVmo) && deniedVmo != 0UL {
+                        let _ = SipAbi.CapRevoke(deniedVmo, 1UL)
+                    }
+                    let _ = SipServiceProtocol.PushResponseAndSignal(
+                        dirEp,
+                        ringAddr,
+                        SipServiceProtocol.RpcErrDenied,
+                        reqId,
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL
+                    )
+                } else {
+                    var count uint64 = 0UL
+                    let st = ServiceBus.HandleListServices(dirEp, out count)
+                    let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, ringAddr, st, reqId, count, 0UL, 0UL, 0UL)
+                }
+            } else if opCode == BpkgProtocol.DirOpPkgRunApp {
+                var deniedVmo uint64 = 0UL
+                if SipServiceProtocol.TryRecvHandleNonBlocking(dirEp, out deniedVmo) && deniedVmo != 0UL {
+                    let _ = SipAbi.CapRevoke(deniedVmo, 1UL)
+                }
+                let _ = SipServiceProtocol.PushResponseAndSignal(
+                    dirEp,
+                    ringAddr,
+                    SipServiceProtocol.RpcErrDenied,
+                    reqId,
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL
+                )
             } else {
                 let _ = SipServiceProtocol.PushResponseAndSignal(
                     dirEp,
@@ -1377,29 +1562,39 @@ public shared class PackageServiceHost {
         return st
     }
 
-    /// Appends 32-byte service descriptors for all installed dynamic service packages into the `DirOpListServices` scratch buffer.
+    /// Appends 32-byte service descriptors for active dynamic services (including `KindBundle` components) and stopped `KindService` packages into the `DirOpListServices` scratch buffer.
     /// @param scratchBase Mapped virtual base address of the 4 KB `DirOpListServices` output VMO.
     /// @param startCount Current service descriptor count before dynamic services.
     /// @returns Updated total service descriptor count.
     public func AppendServiceDescriptors(scratchBase uint64, startCount uint64) uint64 {
         var count = startCount
+        var s int32 = 0
+        while s < _svcCap && count < 128UL {
+            if _svcActive[s] != 0U && _svcTag[s] != 0UL {
+                let off = count * 0x20UL
+                SipAbi.WriteU64(scratchBase + off + 0x00UL, _svcTag[s])
+                SipAbi.WriteU64(scratchBase + off + 0x08UL, _svcLaunchTag[s])
+                SipAbi.WriteU32(scratchBase + off + 0x10UL, _svcRestarts[s])
+                SipAbi.WriteU32(scratchBase + off + 0x14UL, _svcSessions[s])
+                SipAbi.WriteU32(scratchBase + off + 0x18UL, _svcHealthy[s])
+                SipAbi.WriteU32(scratchBase + off + 0x1CUL, 0U)
+                count = count + 1UL
+            }
+            s = s + 1
+        }
         var p int32 = 0
         while p < _pkgCap && count < 128UL {
-            if _pkgActive[p] != 0U && _pkgKinds[p] == BpkgProtocol.KindService && _pkgSvcTags[p] != 0UL {
+            if _pkgActive[p] != 0U &&
+                _pkgKinds[p] == BpkgProtocol.KindService &&
+                _pkgSvcTags[p] != 0UL &&
+                FindDynamicServiceByPkgIdx(p) < 0 {
                 let off = count * 0x20UL
-                let slot = FindDynamicServiceByPkgIdx(p)
                 SipAbi.WriteU64(scratchBase + off + 0x00UL, _pkgSvcTags[p])
-                if slot >= 0 {
-                    SipAbi.WriteU64(scratchBase + off + 0x08UL, _svcLaunchTag[slot])
-                    SipAbi.WriteU32(scratchBase + off + 0x10UL, _svcRestarts[slot])
-                    SipAbi.WriteU32(scratchBase + off + 0x14UL, _svcSessions[slot])
-                    SipAbi.WriteU32(scratchBase + off + 0x18UL, _svcHealthy[slot])
-                } else {
-                    SipAbi.WriteU64(scratchBase + off + 0x08UL, 0UL)
-                    SipAbi.WriteU32(scratchBase + off + 0x10UL, 0U)
-                    SipAbi.WriteU32(scratchBase + off + 0x14UL, 0U)
-                    SipAbi.WriteU32(scratchBase + off + 0x18UL, 0U)
-                }
+                SipAbi.WriteU64(scratchBase + off + 0x08UL, 0UL)
+                SipAbi.WriteU32(scratchBase + off + 0x10UL, 0U)
+                SipAbi.WriteU32(scratchBase + off + 0x14UL, 0U)
+                SipAbi.WriteU32(scratchBase + off + 0x18UL, 0U)
+                SipAbi.WriteU32(scratchBase + off + 0x1CUL, 0U)
                 count = count + 1UL
             }
             p = p + 1
@@ -1482,8 +1677,8 @@ public shared class PackageServiceHost {
         return false
     }
 
-    /// Drains all pending filtered SUP.DIR requests from active dynamic services, enforcing each service's static capability bitmask.
-    /// @returns True when at least one dynamic service request was processed.
+    /// Drains all pending filtered SUP.DIR requests from active dynamic services and detached apps, enforcing each caller's static capability bitmask.
+    /// @returns True when at least one request was processed or detached app reaped.
     public func DrainDynamicServiceDirectoryEndpoints() bool {
         var processed = false
         var s int32 = 0
@@ -1495,10 +1690,13 @@ public shared class PackageServiceHost {
             }
             s = s + 1
         }
+        if DetachedAppHost.PollAndReap() {
+            processed = true
+        }
         return processed
     }
 
-    /// Appends active dynamic service SUP.DIR endpoints into <paramref name="waitSetBase"/> for tickless WaitSetWait polling.
+    /// Appends active dynamic service and detached app SUP.DIR endpoints into <paramref name="waitSetBase"/> for tickless WaitSetWait polling.
     /// @param waitSetBase Mapped virtual base address of ServiceBus's WaitSet handle array.
     /// @param startCount Current count of wait handles in <paramref name="waitSetBase"/>.
     /// @returns Updated handle count.
@@ -1512,13 +1710,14 @@ public shared class PackageServiceHost {
             }
             s = s + 1
         }
-        return count
+        return DetachedAppHost.AppendWaitHandles(waitSetBase, count)
     }
 
-    /// Registers Supervisor's Event Port endpoint and binds all currently active dynamic SUP.DIR endpoints.
+    /// Registers Supervisor's Event Port endpoint and binds all currently active dynamic SUP.DIR and detached app handles.
     /// @param portEp Supervisor Event Port endpoint handle, or 0 during teardown.
     public func SetEventPort(portEp uint64) void {
         _eventPortEp = portEp
+        DetachedAppHost.SetEventPort(portEp)
         if portEp == 0UL {
             return
         }
@@ -1531,7 +1730,7 @@ public shared class PackageServiceHost {
         }
     }
 
-    /// Reaps any dynamic service SUP.DIR endpoint whose peer closed and unbinds it from Supervisor's Event Port.
+    /// Reaps any dynamic service or detached app SUP.DIR endpoint whose peer closed and unbinds it from Supervisor's Event Port.
     public func ReapClosedEndpoints() void {
         var s int32 = 0
         while s < _svcCap {
@@ -1546,6 +1745,7 @@ public shared class PackageServiceHost {
             }
             s = s + 1
         }
+        let _ = DetachedAppHost.PollAndReap()
     }
 
     /// Drains all requests on one dynamic service's filtered SUP.DIR endpoint, denying any service connection outside `_svcCaps[slot]`.
@@ -1659,6 +1859,126 @@ public shared class PackageServiceHost {
             } else if opCode == BpkgProtocol.DirOpAttachNetLink {
                 let st = HandleDynamicAttachNetLink(slot, dirEp, caps, arg0, arg1)
                 let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, ringAddr, st, reqId, 0UL, 0UL, 0UL, 0UL)
+            } else if opCode == BpkgProtocol.DirOpPkgList {
+                if (caps & BpkgProtocol.CapSysShell) == 0U {
+                    var deniedVmo uint64 = 0UL
+                    if SipServiceProtocol.TryRecvHandleNonBlocking(dirEp, out deniedVmo) && deniedVmo != 0UL {
+                        let _ = SipAbi.CapRevoke(deniedVmo, 1UL)
+                    }
+                    let _ = SipServiceProtocol.PushResponseAndSignal(
+                        dirEp,
+                        ringAddr,
+                        SipServiceProtocol.RpcErrDenied,
+                        reqId,
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL
+                    )
+                } else {
+                    var count uint64 = 0UL
+                    let st = HandlePkgList(dirEp, arg0, out count)
+                    let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, ringAddr, st, reqId, count, 0UL, 0UL, 0UL)
+                }
+            } else if opCode == BpkgProtocol.DirOpPkgRunApp {
+                if (caps & BpkgProtocol.CapSysShell) == 0U {
+                    var deniedVmo uint64 = 0UL
+                    if SipServiceProtocol.TryRecvHandleNonBlocking(dirEp, out deniedVmo) && deniedVmo != 0UL {
+                        let _ = SipAbi.CapRevoke(deniedVmo, 1UL)
+                    }
+                    let _ = SipServiceProtocol.PushResponseAndSignal(
+                        dirEp,
+                        ringAddr,
+                        SipServiceProtocol.RpcErrDenied,
+                        reqId,
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL
+                    )
+                } else if (flags & SipServiceProtocol.DirFlagRunAppDetached) != 0U {
+                    var launchTag uint64 = 0UL
+                    let st = DetachedAppHost.LaunchDetachedApp(ringAddr, name0, name1, out launchTag)
+                    let _ = SipServiceProtocol.PushResponseAndSignal(
+                        dirEp,
+                        ringAddr,
+                        st,
+                        reqId,
+                        launchTag,
+                        0UL,
+                        0UL,
+                        0UL
+                    )
+                } else {
+                    var r0 uint64 = 0UL
+                    var r1 uint64 = 0UL
+                    var r2 uint64 = 0UL
+                    var r3 uint64 = 0UL
+                    let st = HandlePkgRunApp(dirEp, ringAddr, name0, name1, out r0, out r1, out r2, out r3)
+                    let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, ringAddr, st, reqId, r0, r1, r2, r3)
+                }
+            } else if opCode == SipServiceProtocol.DirOpListServices {
+                if (caps & BpkgProtocol.CapSysShell) == 0U {
+                    var deniedVmo uint64 = 0UL
+                    if SipServiceProtocol.TryRecvHandleNonBlocking(dirEp, out deniedVmo) && deniedVmo != 0UL {
+                        let _ = SipAbi.CapRevoke(deniedVmo, 1UL)
+                    }
+                    let _ = SipServiceProtocol.PushResponseAndSignal(
+                        dirEp,
+                        ringAddr,
+                        SipServiceProtocol.RpcErrDenied,
+                        reqId,
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL
+                    )
+                } else {
+                    var count uint64 = 0UL
+                    let st = ServiceBus.HandleListServices(dirEp, out count)
+                    let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, ringAddr, st, reqId, count, 0UL, 0UL, 0UL)
+                }
+            } else if opCode == SipServiceProtocol.DirOpSystemControl {
+                let isClockQuery = arg0 == 8UL
+                let isShellSysCtrl = (caps & BpkgProtocol.CapSysShell) != 0U &&
+                    (arg0 == 1UL || arg0 == 2UL || arg0 == 3UL)
+                if isClockQuery || isShellSysCtrl {
+                    var r0 uint64 = 0UL
+                    var r1 uint64 = 0UL
+                    var r2 uint64 = 0UL
+                    var r3 uint64 = 0UL
+                    let st = ServiceBus.HandleSystemControl(
+                        dirEp,
+                        ringAddr,
+                        reqId,
+                        arg0,
+                        arg1,
+                        out r0,
+                        out r1,
+                        out r2,
+                        out r3
+                    )
+                    if arg0 != 2UL && arg0 != 3UL {
+                        let _ = SipServiceProtocol.PushResponseAndSignal(dirEp, ringAddr, st, reqId, r0, r1, r2, r3)
+                    }
+                } else {
+                    if arg0 == 1UL && arg1 != 0UL {
+                        var deniedVmo uint64 = 0UL
+                        if SipServiceProtocol.TryRecvHandleNonBlocking(dirEp, out deniedVmo) && deniedVmo != 0UL {
+                            let _ = SipAbi.CapRevoke(deniedVmo, 1UL)
+                        }
+                    }
+                    let _ = SipServiceProtocol.PushResponseAndSignal(
+                        dirEp,
+                        ringAddr,
+                        SipServiceProtocol.RpcErrDenied,
+                        reqId,
+                        0UL,
+                        0UL,
+                        0UL,
+                        0UL
+                    )
+                }
             } else {
                 let _ = SipServiceProtocol.PushResponseAndSignal(
                     dirEp,
@@ -2431,6 +2751,9 @@ public shared class PackageServiceHost {
                 2000000000UL
             }
         )
+        SipAbi.WriteU64(ctrlRingVaddr + 0x30UL, UtcWallClock.NowUnixSeconds())
+        SipAbi.WriteU64(ctrlRingVaddr + 0x38UL, SipAbi.ReadTsc())
+        SipAbi.WriteU64(ctrlRingVaddr + 0x40UL, uint64(UtcWallClock.SourceFlags))
         SipServiceProtocol.InitSessionRing(dirRingVaddr, 1U)
 
         var scopedAppEp uint64 = 0UL
@@ -2675,7 +2998,7 @@ public shared class PackageServiceHost {
     /// @param outRootRingVmo Receives the temporary root ring VMO handle to close after sending <paramref name="outClientRingGrant"/>.
     /// @param outClientRingGrant Receives the 4 KB RW ring VMO grant to transfer to the child service.
     /// @returns True when FS.EXE accepted the scoped subtree session.
-    private func MintScopedAppFsSession(
+    public func MintScopedAppFsSession(
         pkgSlot int32,
         out outClientEp uint64,
         out outRootRingVmo uint64,
@@ -4768,7 +5091,7 @@ public shared class PackageServiceHost {
     /// @param dst Destination byte array.
     /// @param maxLen Maximum byte capacity of <paramref name="dst"/>.
     /// @returns Exact bytes copied, or 0 on invalid range.
-    private func ReadRingSlice(ringVaddr uint64, name0 uint64, name1 uint64, dst[]uint8, maxLen int32) int32 {
+    public func ReadRingSlice(ringVaddr uint64, name0 uint64, name1 uint64, dst[]uint8, maxLen int32) int32 {
         if name0 < SipServiceProtocol.RingPathOffset ||
             name1 == 0UL ||
             name1 > uint64(maxLen) ||

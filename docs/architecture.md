@@ -44,7 +44,7 @@ These capabilities must never enter `src/Basalt.Kernel/` or `user/Base/`. They i
 
 | Excluded Area | Package Example | Why Excluded |
 |---|---|---|
-| Windowing and desktop UI | `COMP.EXE`, `SHELL.EXE` (`user/Packages/`) | Headless and minimal installs need only UEFI GOP text console |
+| [Basalt Desktop](desktop.md) windowing and UI | `COMP.EXE`, `SHELL.EXE` (`user/Packages/`) | Headless and minimal installs need only the administrative console |
 | 3D Vulkan GPU drivers | `GPUDRV.EXE`, vendor RDNA / Xe / GSP ICDs | Vendor GPU stacks are large and hardware-specific |
 | Foreign OS personalities | `PICOHOST.EXE` (Linux `ELF64`, Win64 `PE32+`, `DX12`) | App compatibility stays isolated per process in `/pkgs/` |
 | Foreign filesystems | `basalt.fs.ntfs`, `basalt.fs.ext4`, `basalt.fs.exfat` | `FS.EXE` mounts only BasaltFS partitions and delegates foreign formats to `KindFsDriver` packages |
