@@ -2000,7 +2000,7 @@ public shared class PackageServiceHost {
     /// @param grantedCaps Static capability bitmask granted to the calling packaged service.
     /// @returns True when the capability bit authorizes the connection.
     private func IsServiceConnectAllowedByCaps(targetTag uint64, grantedCaps uint32) bool {
-        if targetTag == InputNetworkProtocol.ServiceTagNetIp {
+        if targetTag == InputNetworkProtocol.ServiceTagNetIp || targetTag == InputNetworkProtocol.ServiceTagSvcWifi {
             return (grantedCaps & BpkgProtocol.CapNetClient) != 0U
         }
         if targetTag == VulkanCapsuleProtocol.ServiceTagUiComp || targetTag == VulkanCapsuleProtocol.ServiceTagUiShell {

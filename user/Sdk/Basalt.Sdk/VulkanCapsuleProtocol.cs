@@ -402,6 +402,15 @@ namespace Basalt.Sip.Common
         /// <summary>UI.COMP RPC opcode simulating logical display topology changes for disconnect and reconnect recovery testing.</summary>
         public const uint CompOpSimulateDisplayTopology = 29U;
 
+        /// <summary>UI.COMP RPC opcode enabling or releasing relative pointer capture on a focused window (arg0 = winId, arg1 = 1 enable or 0 release).</summary>
+        public const uint CompOpSetPointerCapture = 30U;
+
+        /// <summary>UI.COMP RPC opcode sending a liveness ping (flags = 0), owner pong (flags = 1), or querying responsiveness (flags = 2).</summary>
+        public const uint CompOpPingClient = 31U;
+
+        /// <summary>UI.COMP RPC opcode setting (flags = 0, arg0 = 10..100 percent) or querying (flags = 1) compositor display dimming brightness.</summary>
+        public const uint CompOpSetBrightness = 32U;
+
         /// <summary>Built-in dark slate and sky interactive desktop theme preset.</summary>
         public const uint CompThemeSlateDark = 0U;
 
@@ -459,6 +468,15 @@ namespace Basalt.Sip.Common
         /// <summary>Compositor event kind notifying a window owner of a state transition (Param0 = state, Param1 = flags).</summary>
         public const uint CompEventStateChanged = 14U;
 
+        /// <summary>Compositor event kind delivering relative pointer motion while captured (Param0 = signed dx, Param1 = signed dy, Param2 = buttons, Param3 = modifiers).</summary>
+        public const uint CompEventPointerRelative = 15U;
+
+        /// <summary>Compositor event kind notifying a window owner when pointer capture changes (Param0 = 1 captured or 0 released).</summary>
+        public const uint CompEventCaptureChanged = 16U;
+
+        /// <summary>Compositor event kind requesting a liveness pong echo from a window owner (Param0 = nonce).</summary>
+        public const uint CompEventPing = 17U;
+
         /// <summary>Shell action toggling the Start panel over Open Edge.</summary>
         public const uint ShellActionToggleStart = 1U;
 
@@ -489,7 +507,7 @@ namespace Basalt.Sip.Common
         /// <summary>Shell action requesting temporary reveal of Open Edge over a maximized window.</summary>
         public const uint ShellActionRevealOpenEdge = 10U;
 
-        /// <summary>Shell action signalling fullscreen recovery and input-capture release.</summary>
+        /// <summary>Shell action signalling fullscreen recovery and input-capture release (Param1 = targetWinId, Param2 = flags: bit 0 wasFullscreen, bit 1 wasCaptured, bit 2 isStalled).</summary>
         public const uint ShellActionFullscreenRecovery = 11U;
 
         /// <summary>Shell action signalling a change to window list membership, state, or pin assignment.</summary>

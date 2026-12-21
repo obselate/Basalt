@@ -122,6 +122,62 @@ public shared class CompositorInputRouter {
             return false
         }
 
+        if hasSuper && keyCode == 0x1BU {
+            _altTabActive = false
+            let wasCaptured = CompositorScene.ReleasePointerCapture()
+            let curFocusedId = CompositorScene.FocusedWindowId
+            let curFocusedSlot = if curFocusedId > 0U && curFocusedId <= uint32(CompositorScene.MaxWindows) {
+                int32(curFocusedId - 1U)
+            } else {
+                -1
+            }
+            var wasFullscreen = false
+            var isStalled = false
+            if curFocusedSlot >= 0 {
+                if (
+                    CompositorScene.GetWindowFlags(curFocusedSlot) &
+                    VulkanCapsuleProtocol.WindowFlagBorderlessFullscreen
+                ) != 0U {
+                    wasFullscreen = true
+                    let _ = CompositorLayoutEngine.ApplyWindowAction(
+                        curFocusedSlot,
+                        VulkanCapsuleProtocol.WindowActionExitFullscreen
+                    )
+                }
+                isStalled = CompositorScene.IsWindowStalled(curFocusedSlot)
+                if !isStalled && CompositorScene.GetPendingPingNonce(curFocusedSlot) == 0U {
+                    let _ = CompositorScene.PingWindow(curFocusedId, 0U)
+                }
+            }
+            let recFlags = (
+                if wasFullscreen {
+                    1U
+                } else {
+                    0U
+                }
+            ) |
+            (
+                if wasCaptured {
+                    2U
+                } else {
+                    0U
+                }
+            ) |
+            (
+                if isStalled {
+                    4U
+                } else {
+                    0U
+                }
+            )
+            CompositorWorkspaceManager.EmitShellAction(
+                VulkanCapsuleProtocol.ShellActionFullscreenRecovery,
+                curFocusedId,
+                recFlags
+            )
+            return true
+        }
+
         if _altTabActive {
             if keyCode == 0x1BU {
                 _altTabActive = false
@@ -178,21 +234,6 @@ public shared class CompositorInputRouter {
                 return true
             }
             return false
-        }
-
-        if keyCode == InputNetworkProtocol.KeyF8 &&
-            focusedSlot >= 0 &&
-            (CompositorScene.GetWindowFlags(focusedSlot) & VulkanCapsuleProtocol.WindowFlagBorderlessFullscreen) != 0U {
-            let _ = CompositorLayoutEngine.ApplyWindowAction(
-                focusedSlot,
-                VulkanCapsuleProtocol.WindowActionExitFullscreen
-            )
-            CompositorWorkspaceManager.EmitShellAction(
-                VulkanCapsuleProtocol.ShellActionFullscreenRecovery,
-                focusedId,
-                0U
-            )
-            return true
         }
 
         if hasAlt && keyCode == 0x20U && focusedSlot >= 0 {

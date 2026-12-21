@@ -202,6 +202,18 @@ namespace Basalt.Desktop.Sdk
         /// <summary>Gets a value indicating whether the window gained focus on `CompEventFocusChanged`.</summary>
         public bool IsFocused => Param0 != 0U;
 
+        /// <summary>Gets the signed horizontal relative pointer delta on `CompEventPointerRelative`.</summary>
+        public int DeltaX => (int)Param0;
+
+        /// <summary>Gets the signed vertical relative pointer delta on `CompEventPointerRelative`.</summary>
+        public int DeltaY => (int)Param1;
+
+        /// <summary>Gets a value indicating whether pointer capture is active on `CompEventCaptureChanged`.</summary>
+        public bool IsCaptured => Param0 != 0U;
+
+        /// <summary>Gets the liveness ping correlation nonce on `CompEventPing`.</summary>
+        public uint PingNonce => Param0;
+
         /// <summary>Unpacks a <see cref="BasaltWindowEvent"/> from a `CompOpPollEvent` <see cref="RpcReply"/>.</summary>
         /// <param name="reply">Reply returned by `CompOpPollEvent`.</param>
         /// <returns>Decoded event value.</returns>
@@ -811,6 +823,18 @@ namespace Basalt.Desktop.Sdk
         public int SetFullscreen(bool enabled)
             => SetWindowState(enabled ? VulkanCapsuleProtocol.WindowActionFullscreen : VulkanCapsuleProtocol.WindowActionExitFullscreen);
 
+        /// <summary>Enables or releases relative pointer capture on this window while focused.</summary>
+        /// <param name="enabled">True to capture relative pointer motion, false to release.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int SetPointerCapture(bool enabled)
+        {
+            if (_windowId == 0U || _compSession == null || !_compSession.IsConnected)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            return _compSession.Call(VulkanCapsuleProtocol.CompOpSetPointerCapture, 0U, _windowId, enabled ? 1UL : 0UL).Status;
+        }
+
         /// <summary>Associates this window with an optional parent window, application grouping tag, and modal blocking behavior.</summary>
         /// <param name="parentWindowId">Owning parent window identifier, or 0 to clear.</param>
         /// <param name="appGroupTag">Application grouping tag.</param>
@@ -1223,6 +1247,10 @@ namespace Basalt.Desktop.Sdk
                     out ulong ts))
                 {
                     ev = new BasaltWindowEvent(winId, kind, p0, p1, p2, p3, ts);
+                    if (ev.Kind == VulkanCapsuleProtocol.CompEventPing)
+                    {
+                        _ = SendPong(ev.WindowId, ev.PingNonce);
+                    }
                     return true;
                 }
                 return false;
@@ -1237,6 +1265,10 @@ namespace Basalt.Desktop.Sdk
                 return false;
             }
             ev = BasaltWindowEvent.FromRpcReply(reply);
+            if (ev.HasEvent && ev.Kind == VulkanCapsuleProtocol.CompEventPing)
+            {
+                _ = SendPong(ev.WindowId, ev.PingNonce);
+            }
             return ev.HasEvent;
         }
 
@@ -1443,6 +1475,36 @@ namespace Basalt.Desktop.Sdk
                 return SipServiceProtocol.RpcErrInvalid;
             }
             return _session.Call(VulkanCapsuleProtocol.CompOpCloseWindow, 0U, windowId).Status;
+        }
+
+        /// <summary>Moves <paramref name="windowId"/> to desktop coordinates (<paramref name="x"/>, <paramref name="y"/>) (shell or owning client only).</summary>
+        /// <param name="windowId">One-based window identifier.</param>
+        /// <param name="x">Target desktop X coordinate.</param>
+        /// <param name="y">Target desktop Y coordinate.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int MoveWindow(uint windowId, uint x, uint y)
+        {
+            if (_session == null || !_session.IsConnected || windowId == 0U)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            ulong packedXy = VulkanCapsuleProtocol.PackU32Pair(x, y);
+            return _session.Call(VulkanCapsuleProtocol.CompOpMoveWindow, 0U, windowId, packedXy).Status;
+        }
+
+        /// <summary>Resizes <paramref name="windowId"/> logical bounds to (<paramref name="width"/>, <paramref name="height"/>) (shell or owning client only).</summary>
+        /// <param name="windowId">One-based window identifier.</param>
+        /// <param name="width">Target width in pixels.</param>
+        /// <param name="height">Target height in pixels.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int ResizeWindow(uint windowId, uint width, uint height)
+        {
+            if (_session == null || !_session.IsConnected || windowId == 0U || width == 0U || height == 0U)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            ulong packedWh = VulkanCapsuleProtocol.PackU32Pair(width, height);
+            return _session.Call(VulkanCapsuleProtocol.CompOpResizeWindow, 0U, windowId, packedWh).Status;
         }
 
         /// <summary>Delivers a pointer position and button state update to `UI.COMP` for hit-testing, focus, and client event routing.</summary>
@@ -1687,6 +1749,89 @@ namespace Basalt.Desktop.Sdk
             ulong xy = VulkanCapsuleProtocol.PackU32Pair(x, y);
             ulong wh = VulkanCapsuleProtocol.PackU32Pair(width, height);
             return _session.Call(VulkanCapsuleProtocol.CompOpSimulateDisplayTopology, op, displayId, xy, wh).Status;
+        }
+
+        /// <summary>Sends a privileged liveness ping event to <paramref name="windowId"/>.</summary>
+        /// <param name="windowId">One-based target window identifier.</param>
+        /// <param name="nonce">Correlation nonce (0 lets `UI.COMP` assign one).</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int SendPing(uint windowId, uint nonce)
+        {
+            if (_session == null || !_session.IsConnected || windowId == 0U)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            return _session.Call(VulkanCapsuleProtocol.CompOpPingClient, 0U, windowId, nonce).Status;
+        }
+
+        /// <summary>Echoes a liveness pong reply for <paramref name="windowId"/>.</summary>
+        /// <param name="windowId">One-based target window identifier.</param>
+        /// <param name="nonce">Ping nonce being echoed.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int SendPong(uint windowId, uint nonce)
+        {
+            if (_session == null || !_session.IsConnected || windowId == 0U)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            return _session.Call(VulkanCapsuleProtocol.CompOpPingClient, 1U, windowId, nonce).Status;
+        }
+
+        /// <summary>Queries whether <paramref name="windowId"/> has answered its latest compositor liveness ping.</summary>
+        /// <param name="windowId">One-based target window identifier.</param>
+        /// <param name="isResponsive">Receives true when no ping is unanswered.</param>
+        /// <param name="pendingNonce">Receives the unanswered ping nonce, or 0.</param>
+        /// <param name="elapsedCycles">Receives elapsed TSC cycles since the ping was sent.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int QueryWindowResponsive(uint windowId, out bool isResponsive, out uint pendingNonce, out ulong elapsedCycles)
+        {
+            isResponsive = true;
+            pendingNonce = 0U;
+            elapsedCycles = 0UL;
+            if (_session == null || !_session.IsConnected || windowId == 0U)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            RpcReply reply = _session.Call(VulkanCapsuleProtocol.CompOpPingClient, 2U, windowId);
+            if (!reply.IsOk)
+            {
+                return reply.Status;
+            }
+            isResponsive = reply.Res0 != 0UL;
+            pendingNonce = (uint)reply.Res1;
+            elapsedCycles = reply.Res2;
+            return SipServiceProtocol.RpcOk;
+        }
+
+        /// <summary>Sets the compositor software display dimming brightness (`10..100`).</summary>
+        /// <param name="percent">Target brightness percentage clamped to `10..100`.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int SetBrightness(uint percent)
+        {
+            if (_session == null || !_session.IsConnected)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            return _session.Call(VulkanCapsuleProtocol.CompOpSetBrightness, 0U, percent).Status;
+        }
+
+        /// <summary>Queries the active compositor software display dimming brightness (`10..100`).</summary>
+        /// <param name="percent">Receives the active brightness percentage.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int QueryBrightness(out uint percent)
+        {
+            percent = 100U;
+            if (_session == null || !_session.IsConnected)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            RpcReply reply = _session.Call(VulkanCapsuleProtocol.CompOpSetBrightness, 1U);
+            if (!reply.IsOk)
+            {
+                return reply.Status;
+            }
+            percent = (uint)reply.Res0;
+            return SipServiceProtocol.RpcOk;
         }
 
         /// <summary>Closes the subscribed event ring, wake endpoint, and owned `UI.COMP` session.</summary>

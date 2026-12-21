@@ -201,7 +201,7 @@ namespace Basalt.Sample.DesktopApp
                 }
 
                 RpcReply v1Reply = shellSession.Call(VulkanCapsuleProtocol.ShellOpVerifyDesktopV1);
-                if (!v1Reply.IsOk || v1Reply.Res0 != 0x7FUL)
+                if (!v1Reply.IsOk || v1Reply.Res0 != 0xFFUL)
                 {
                     app.Write("ERR: ShellOpVerifyDesktopV1 mask=");
                     app.WriteUInt64(v1Reply.Res0);
