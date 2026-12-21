@@ -525,6 +525,13 @@ public shared class ConsoleProgram {
         cmdResult ConsoleTable,
         ref dirty bool
     ) void {
+        if InputNetworkProtocol.IsHidKeyRelease(packedEvent) {
+            return
+        }
+        let preCode = packedEvent & 0xFFFFU
+        if preCode == InputNetworkProtocol.KeySuper || preCode == InputNetworkProtocol.KeyAlt {
+            return
+        }
         if _editor.IsOpen {
             if !_editor.HandleKeyEvent(packedEvent, exec, ref dirty) {
                 if _editor.StatusLen > 0 {

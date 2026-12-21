@@ -291,7 +291,10 @@ namespace Basalt.Sdk.Abi
         PciNetwork = 256,
 
         /// <summary>Exclusive PCIe lease permission for Communications / LPSS controller classes.</summary>
-        PciComms = 512
+        PciComms = 512,
+
+        /// <summary>Privileged desktop shell access to list installed packages, launch apps, inspect services, and request system power control.</summary>
+        SysShell = 1024
     }
 
     /// <summary>Opaque value-type wrapper for a packed 64-bit generational Basalt capability handle.</summary>

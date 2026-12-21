@@ -231,6 +231,9 @@ public shared class KeyboardLayouts {
         if usage == 0x2CU {
             return 0x20U
         }
+        if usage >= 0x3AU && usage <= 0x45U {
+            return InputNetworkProtocol.KeyF1 + (usage - 0x3AU)
+        }
         if usage == 0x4AU {
             return InputNetworkProtocol.KeyHome
         }

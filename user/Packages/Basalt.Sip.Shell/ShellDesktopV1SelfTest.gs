@@ -2,18 +2,21 @@ package Basalt.Sip.Shell
 
 import Basalt.Desktop.Sdk
 import Basalt.Sdk
+import Basalt.Sdk.Driver
 import Basalt.Sip.Common
 
-/// Runs deterministic live verification of Desktop GUI v1 compositor semantics from the privileged `UI.SHELL` session.
+/// Runs deterministic live verification of Desktop GUI v1 compositor and SDK-07/SDK-08 contracts from the privileged `UI.SHELL` session.
 public shared class ShellDesktopV1SelfTest {
-    /// Full pass bitmask covering all five Desktop GUI v1 live check groups.
-    public const FullPassMask uint64 = 0x1FUL
+    /// Full pass bitmask covering all six Desktop GUI v1 and SDK-07/SDK-08 live check groups.
+    public const FullPassMask uint64 = 0x3FUL
 
-    /// Executes all five live Desktop GUI v1 verification groups against `UI.COMP` and cleans up all temporary windows and workspaces.
+    /// Executes all six live verification groups against `UI.COMP`, `HID.IN`, and `SUP.DIR` and cleans up temporary resources.
     /// @param desktop Privileged `UI.COMP` session owned by `UI.SHELL`.
-    /// @param outPassMask Receives the bitmask of passed check groups (`0x1F` on full success).
-    /// @returns RpcOk when all five groups passed, or a negative RPC error code.
-    public func Run(desktop BasaltDesktopSession, out outPassMask uint64) int32 {
+    /// @param dir `SUP.DIR` session owned by `UI.SHELL` (`sys.shell` and `usb.hid` granted).
+    /// @param tscHz Calibrated platform TSC frequency in Hertz.
+    /// @param outPassMask Receives the bitmask of passed check groups (`0x3F` on full success).
+    /// @returns RpcOk when all six groups passed, or a negative RPC error code.
+    public func Run(desktop BasaltDesktopSession, dir ServiceSession, tscHz uint64, out outPassMask uint64) int32 {
         outPassMask = 0UL
         var geom BasaltDesktopGeometry = default
         if desktop.QueryDesktopGeometry(out geom) != SipServiceProtocol.RpcOk ||
@@ -44,6 +47,9 @@ public shared class ShellDesktopV1SelfTest {
         }
         if CheckModalAndTrustedGuards(desktop, geom, scale) {
             outPassMask = outPassMask | 16UL
+        }
+        if CheckSdk07And08Live(desktop, dir, geom, tscHz) {
+            outPassMask = outPassMask | 32UL
         }
 
         if savedFocus != 0U {
@@ -535,6 +541,162 @@ public shared class ShellDesktopV1SelfTest {
         modalWin.Dispose()
         parentWin.Dispose()
         return ok
+    }
+
+    /// Verifies SDK-08 capability-gated SUP.DIR APIs, bootstrap UTC clock anchoring, and live SDK-07 HID.IN -> UI.COMP wheel and Super tap delivery.
+    /// @param desktop Active privileged compositor session.
+    /// @param dir Active `SUP.DIR` session with `sys.shell` and `usb.hid`.
+    /// @param geom Active desktop geometry.
+    /// @param tscHz Calibrated platform TSC frequency in Hertz.
+    /// @returns True when every check passed.
+    private func CheckSdk07And08Live(
+        desktop BasaltDesktopSession,
+        dir ServiceSession,
+        geom BasaltDesktopGeometry,
+        tscHz uint64
+    ) bool {
+        let pkgs = [16]BasaltPackageSummary{}
+        var pkgCount int32 = 0
+        if BasaltSystemDirectory.ListPackages(dir, pkgs, out pkgCount) != SipServiceProtocol.RpcOk || pkgCount < 2 {
+            return false
+        }
+        var foundDesktop = false
+        var pi int32 = 0
+        while pi < pkgCount {
+            if pkgs[pi].IdEquals("basalt.desktop") {
+                foundDesktop = true
+                break
+            }
+            pi = pi + 1
+        }
+        if !foundDesktop {
+            return false
+        }
+
+        let svcs = [16]BasaltServiceEntry{}
+        var svcCount int32 = 0
+        if BasaltSystemDirectory.ListServices(dir, svcs, out svcCount) != SipServiceProtocol.RpcOk || svcCount < 5 {
+            return false
+        }
+        var foundComp = false
+        var foundHid = false
+        var si int32 = 0
+        while si < svcCount {
+            if svcs[si].ServiceTag == VulkanCapsuleProtocol.ServiceTagUiComp {
+                foundComp = true
+            }
+            if svcs[si].ServiceTag == InputNetworkProtocol.ServiceTagHidIn {
+                foundHid = true
+            }
+            si = si + 1
+        }
+        if !foundComp || !foundHid {
+            return false
+        }
+
+        var nowUtc uint64 = 0UL
+        var bootUtc uint64 = 0UL
+        var srcFlags uint32 = 0U
+        if BasaltSystemDirectory.QueryUtcClock(
+            dir,
+            out nowUtc,
+            out bootUtc,
+            out srcFlags
+        ) != SipServiceProtocol.RpcOk ||
+            nowUtc == 0UL ||
+            BasaltClock.NowUtcSeconds() == 0UL {
+            return false
+        }
+
+        var exCode int32 = 0
+        var fk uint64 = 0UL
+        var soLen int32 = 0
+        if BasaltSystemDirectory.RunApp(
+            dir,
+            "basalt.sample-desktop-app",
+            out exCode,
+            out fk,
+            out soLen
+        ) != SipServiceProtocol.RpcErrBusy {
+            return false
+        }
+
+        var hid HidDriverBridge? = nil
+        if HidDriverBridge.Connect(dir, out hid) != SipServiceProtocol.RpcOk || hid == nil {
+            return false
+        }
+        let baseY = if geom.Height > 360U {
+            180U
+        } else {
+            120U
+        }
+        let winBX = if geom.Width > 620U {
+            380U
+        } else {
+            300U
+        }
+        var winA BasaltWindow? = nil
+        var winB BasaltWindow? = nil
+        if desktop.CreateWindow(80U, baseY, 200U, 140U, 60U, out winA, 0U, "V1.HID.A") != SipServiceProtocol.RpcOk ||
+            winA == nil {
+            hid.Dispose()
+            return false
+        }
+        if desktop.CreateWindow(winBX, baseY, 180U, 140U, 59U, out winB, 0U, "V1.HID.B") != SipServiceProtocol.RpcOk ||
+            winB == nil {
+            winA.Dispose()
+            hid.Dispose()
+            return false
+        }
+        let idA = winA.WindowId
+        let idB = winB.WindowId
+        let _ = winB.Focus()
+        let _ = winA.Focus()
+        DrainEvents(desktop)
+        let _ = desktop.SendPointerInput(winBX + 40U, baseY + 40U, 0U)
+        DrainEvents(desktop)
+
+        let emitOk = hid.EmitWheel(0, 120) == SipServiceProtocol.RpcOk && hid.EmitKey(
+            InputNetworkProtocol.KeySuper,
+            InputNetworkProtocol.ModSuper,
+            false
+        ) == SipServiceProtocol.RpcOk &&
+            hid.EmitKey(InputNetworkProtocol.KeySuper, 0U, true) == SipServiceProtocol.RpcOk
+        var sawStart = false
+        var sawWheel = false
+        if emitOk {
+            let effHz = if tscHz >= 1000000UL {
+                tscHz
+            } else {
+                2000000000UL
+            }
+            let deadlineTicks = effHz / 2UL
+            let t0 = SipAbi.ReadTsc()
+            var ev BasaltWindowEvent = default
+            while (!sawStart || !sawWheel) && (SipAbi.ReadTsc() - t0) < deadlineTicks {
+                while desktop.PollEvent(out ev) {
+                    if ev.Kind == VulkanCapsuleProtocol.CompEventShellAction &&
+                        ev.Param0 == VulkanCapsuleProtocol.ShellActionToggleStart {
+                        sawStart = true
+                    }
+                    if ev.Kind == VulkanCapsuleProtocol.CompEventPointerWheel && ev.WindowId == idB {
+                        sawWheel = true
+                    }
+                }
+                if !sawStart || !sawWheel {
+                    let _ = SipAbi.ThreadYield()
+                }
+            }
+        }
+        var focusOk = false
+        var gAfter BasaltDesktopGeometry = default
+        if desktop.QueryDesktopGeometry(out gAfter) == SipServiceProtocol.RpcOk && gAfter.FocusedWindowId == idA {
+            focusOk = true
+        }
+        winB.Dispose()
+        winA.Dispose()
+        hid.Dispose()
+        return emitOk && sawStart && sawWheel && focusOk
     }
 
     /// Searches active compositor windows for <paramref name="windowId"/>.

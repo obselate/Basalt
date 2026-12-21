@@ -31,6 +31,9 @@ public class CompositorServiceHandler : IServiceRequestHandler, IServiceLifecycl
     /// Last pointer button bitmask observed from HID.IN.
     private var _hidPrevButtons uint32 = 0U
 
+    /// Last active keyboard modifier bitmask observed from HID.IN for pointer wheel routing.
+    private var _hidLastMods uint32 = 0U
+
     /// Initializes a new UI.COMP service request handler.
     /// @param interactive True when running in interactive desktop mode with USB HID access.
     public init(interactive bool) {
@@ -458,6 +461,8 @@ public class CompositorServiceHandler : IServiceRequestHandler, IServiceLifecycl
                 let cx = uint32(e1 & 0xFFFFFFFFUL)
                 let cy = uint32(e1 >> 32)
                 let buttons = uint32(e2 & 0xFFFFFFFFUL)
+                let wheelX = InputNetworkProtocol.UnpackHidWheelX(e2)
+                let wheelY = InputNetworkProtocol.UnpackHidWheelY(e2)
                 if cx != _hidPrevX || cy != _hidPrevY || buttons != _hidPrevButtons {
                     _hidPrevX = cx
                     _hidPrevY = cy
@@ -476,6 +481,15 @@ public class CompositorServiceHandler : IServiceRequestHandler, IServiceLifecycl
                         out closedWinId
                     )
                     needPresent = true
+                }
+                if wheelX != 0 || wheelY != 0 {
+                    let _ = CompositorScene.HandlePointerWheel(
+                        CompositorScene.CursorX,
+                        CompositorScene.CursorY,
+                        uint32(wheelX),
+                        uint32(wheelY),
+                        _hidLastMods
+                    )
                 }
                 let ev0 = uint32(e0 & 0xFFFFFFFFUL)
                 let ev1 = uint32(e0 >> 32)
@@ -556,16 +570,20 @@ public class CompositorServiceHandler : IServiceRequestHandler, IServiceLifecycl
         }
     }
 
-    /// Decodes a packed HID key event and routes it to the currently focused compositor window.
-    /// @param packedKey Packed key event (low 16 bits key code, high 16 bits modifier bitmask).
+    /// Decodes a packed HID key press or release event and routes it to the compositor input pipeline.
+    /// @param packedKey Packed key event (low 16 bits key code, high 16 bits modifier and release bitmask).
     private func DispatchHidKey(packedKey uint32) void {
+        let isRelease = InputNetworkProtocol.IsHidKeyRelease(packedKey)
         let code = packedKey & 0xFFFFU
-        let unicodeChar = if code >= 32U && code <= 126U {
+        let cleanMods = (packedKey >> 16) & (~InputNetworkProtocol.ModRelease)
+        _hidLastMods = cleanMods
+        let cleanPacked = (cleanMods << 16) | code
+        let unicodeChar = if !isRelease && code >= 32U && code <= 126U {
             code
         } else {
             0U
         }
-        let _ = CompositorScene.HandleKeyInput(packedKey, unicodeChar, false)
+        let _ = CompositorScene.HandleKeyInput(cleanPacked, unicodeChar, isRelease)
     }
 
     /// Closes the active HID.IN service session and unbinds its endpoint from <paramref name="host"/>.

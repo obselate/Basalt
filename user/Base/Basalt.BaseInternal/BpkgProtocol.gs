@@ -110,6 +110,9 @@ public shared class BpkgProtocol {
     /// Capability bit granting unclaimed PCI communication and serial-bus controller access (classes 0x07 and non-xHCI 0x0C).
     public const CapPciComms uint32 = 512U
 
+    /// Capability bit granting desktop shell access to package listing, app launch, service listing, and power control via SUP.DIR.
+    public const CapSysShell uint32 = 1024U
+
     /// SUP.DIR opcode verifying and installing or upgrading a caller-transferred `.bpkg` VMO grant.
     public const DirOpPkgInstall uint32 = 5U
 

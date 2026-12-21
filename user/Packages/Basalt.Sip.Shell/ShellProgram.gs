@@ -9,6 +9,9 @@ public class ShellServiceHandler : IServiceRequestHandler, IServiceLifecycleHand
     /// True once <see cref="OnShutdown"/> has torn down the active desktop session.
     public var SessionShutDown bool = false
 
+    /// Active service host reference used by `ShellOpVerifyDesktopV1` to access `SUP.DIR`.
+    public var Host BasaltServiceHost? = nil
+
     /// Initializes a new UI.SHELL service handler.
     public init() { }
 
@@ -36,7 +39,12 @@ public class ShellServiceHandler : IServiceRequestHandler, IServiceLifecycleHand
             status = DesktopSession.ToggleWindow(uint32(a0 & 0xFFFFFFFFUL))
             r0 = uint64(DesktopSession.OpenWindowMask())
         } else if op == VulkanCapsuleProtocol.ShellOpVerifyDesktopV1 {
-            status = DesktopSession.VerifyDesktopV1(out r0)
+            let activeHost BasaltServiceHost? = Host
+            if activeHost == nil {
+                status = SipServiceProtocol.RpcErrPeerClosed
+            } else {
+                status = DesktopSession.VerifyDesktopV1(activeHost, out r0)
+            }
         } else {
             status = SipServiceProtocol.RpcErrInvalid
         }
@@ -98,6 +106,7 @@ public shared class ShellProgram {
         }
 
         let handler = ShellServiceHandler()
+        handler.Host = host
         host.SignalReady()
         host.Run(handler)
         if !handler.SessionShutDown {

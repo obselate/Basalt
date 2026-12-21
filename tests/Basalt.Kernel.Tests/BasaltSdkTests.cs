@@ -27,6 +27,7 @@ namespace Basalt.Kernel.Tests
             VerifyEventPortAndScalingContracts();
             VerifyDesktopAndGpuWireContracts();
             VerifyDesktopV1WireContracts();
+            VerifySdk07And08Contracts();
             VerifySdkCliScaffoldAndPack();
             Console.WriteLine("[HOST-TEST] Basalt.Sdk.Abi + Basalt.Sdk Layers 1-4 CLR/crypto/clock/driver/cli checks ok");
         }
@@ -675,6 +676,31 @@ namespace Basalt.Kernel.Tests
             Assert(info.WorkspaceId == 5U && info.PinNumber == 9U && info.ParentWindowId == 42U, "BasaltWindowInfo workspace/pin/parent mismatch");
             Assert(info.NeedsAttention && info.IsAlwaysOnTop && info.IsMinimized && info.IsDisplaced, "BasaltWindowInfo meta flags mismatch");
             Assert(info.MruSeq == 77U && info.AppGroupTag == 0xCAFEBABEDEADBEEFUL, "BasaltWindowInfo mru/group mismatch");
+        }
+
+        /// <summary>Verifies SDK-07 HID release/wheel encoding and SDK-08 capability, directory opcode, and UTC bootstrap contracts.</summary>
+        private static void VerifySdk07And08Contracts()
+        {
+            Assert(InputNetworkProtocol.ModRelease == 0x8000U, "ModRelease bit mismatch");
+            uint pressedKey = (InputNetworkProtocol.ModSuper << 16) | InputNetworkProtocol.KeySuper;
+            uint releasedKey = ((InputNetworkProtocol.ModSuper | InputNetworkProtocol.ModRelease) << 16) | InputNetworkProtocol.KeySuper;
+            Assert(!InputNetworkProtocol.IsHidKeyRelease(pressedKey), "Pressed key must not report release");
+            Assert(InputNetworkProtocol.IsHidKeyRelease(releasedKey), "Released key must report release");
+
+            ulong wheelBits = InputNetworkProtocol.PackHidWheelBits(-12, 120);
+            Assert(InputNetworkProtocol.UnpackHidWheelX(wheelBits) == -12, "UnpackHidWheelX negative mismatch");
+            Assert(InputNetworkProtocol.UnpackHidWheelY(wheelBits) == 120, "UnpackHidWheelY positive mismatch");
+            ulong wheelNeg = InputNetworkProtocol.PackHidWheelBits(200, -40000);
+            Assert(InputNetworkProtocol.UnpackHidWheelX(wheelNeg) == 127, "UnpackHidWheelX clamp max mismatch");
+            Assert(InputNetworkProtocol.UnpackHidWheelY(wheelNeg) == -32767, "UnpackHidWheelY clamp min mismatch");
+
+            Assert((uint)PackageCapability.SysShell == 1024U, "PackageCapability.SysShell mismatch");
+            Assert(SipServiceProtocol.DirOpPkgList == 7U && SipServiceProtocol.DirOpPkgRunApp == 14U, "DirOpPkg* mismatch");
+            Assert(SipServiceProtocol.SysCtrlQueryUtcClock == 8UL, "SysCtrlQueryUtcClock mismatch");
+            Assert(SipServiceProtocol.RpcErrBusy == -28, "RpcErrBusy mismatch");
+
+            UtcWallClock.AnchorFromBootstrap(1797860000UL, 1000UL, 2000000000UL, UtcWallClock.SourceUefiRtc);
+            Assert(UtcWallClock.IsAnchored() && UtcWallClock.BootUtcSeconds == 1797860000UL && UtcWallClock.SourceFlags == UtcWallClock.SourceUefiRtc, "UtcWallClock.AnchorFromBootstrap mismatch");
         }
 
         /// <summary>Asserts a Boolean invariant and throws on failure.</summary>

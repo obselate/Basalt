@@ -41,18 +41,40 @@ namespace Basalt.Sdk.Driver
             return SipServiceProtocol.RpcOk;
         }
 
-        /// <summary>Injects one keyboard event into `HID.IN`.</summary>
+        /// <summary>Injects one keyboard press or release event into `HID.IN`.</summary>
         /// <param name="keyCode">ASCII character or `InputNetworkProtocol.Key*` special key code.</param>
-        /// <param name="modifiers">Modifier bitmask (`ModShift`, `ModCtrl`, `ModAlt`).</param>
+        /// <param name="modifiers">Modifier bitmask (`ModShift`, `ModCtrl`, `ModAlt`, `ModSuper`).</param>
+        /// <param name="isRelease">True for key release, false for key press.</param>
         /// <returns>Signed RPC status code (0 on success).</returns>
-        public int EmitKey(uint keyCode, uint modifiers = 0U)
+        public int EmitKey(uint keyCode, uint modifiers = 0U, bool isRelease = false)
         {
             if (!IsConnected)
             {
                 return SipServiceProtocol.RpcErrPeerClosed;
             }
-            ulong packedKey = ((ulong)modifiers << 16) | (ulong)(keyCode & 0xFFFFU);
-            return _session.Call(InputNetworkProtocol.HidOpInjectEvent, 1U, packedKey).Status;
+            uint effMods = isRelease ? (modifiers | InputNetworkProtocol.ModRelease) : (modifiers & ~InputNetworkProtocol.ModRelease);
+            ulong packedKey = ((ulong)effMods << 16) | (ulong)(keyCode & 0xFFFFU);
+            return _session.Call(InputNetworkProtocol.HidOpInjectEvent, InputNetworkProtocol.HidInjectFlagKey, packedKey).Status;
+        }
+
+        /// <summary>Injects signed pointer scroll wheel deltas `(wheelX, wheelY)` into `HID.IN`.</summary>
+        /// <param name="wheelX">Signed horizontal wheel delta.</param>
+        /// <param name="wheelY">Signed vertical wheel delta.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int EmitWheel(int wheelX, int wheelY)
+        {
+            if (!IsConnected)
+            {
+                return SipServiceProtocol.RpcErrPeerClosed;
+            }
+            ulong packedWheel = ((ulong)(uint)wheelY << 32) | (ulong)(uint)wheelX;
+            return _session.Call(
+                InputNetworkProtocol.HidOpInjectEvent,
+                InputNetworkProtocol.HidInjectFlagWheel,
+                0UL,
+                0UL,
+                0UL,
+                packedWheel).Status;
         }
 
         /// <summary>Injects relative pointer motion `(dx, dy)` into `HID.IN`.</summary>

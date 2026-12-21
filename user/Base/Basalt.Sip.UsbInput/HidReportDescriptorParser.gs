@@ -49,6 +49,12 @@ public class HidPipeFormat {
     /// Bit width of the signed relative mouse Y delta field (8, 12, 16, or 32).
     public var YBitSize uint32 = 0U
 
+    /// Bit offset of the signed relative mouse vertical scroll wheel field (Usage 0x38).
+    public var WheelBitOffset uint32 = 0U
+
+    /// Bit width of the signed relative mouse vertical scroll wheel field (0 when absent).
+    public var WheelBitSize uint32 = 0U
+
     /// Initializes a cleared <see cref="HidPipeFormat"/> descriptor.
     public init() {
         Reset()
@@ -71,6 +77,8 @@ public class HidPipeFormat {
         XBitSize = 0U
         YBitOffset = 0U
         YBitSize = 0U
+        WheelBitOffset = 0U
+        WheelBitSize = 0U
     }
 
     /// Configures this format for the standard 8-byte USB HID Boot Protocol Keyboard report.
@@ -93,6 +101,8 @@ public class HidPipeFormat {
         XBitSize = 8U
         YBitOffset = 16U
         YBitSize = 8U
+        WheelBitOffset = 24U
+        WheelBitSize = 8U
     }
 }
 
@@ -337,6 +347,11 @@ public shared class HidReportDescriptorParser {
                                     outFmt.ReportId = curReportId
                                     outFmt.YBitOffset = startBit + (k * reportSize)
                                     outFmt.YBitSize = reportSize
+                                } else if u == 0x38U && outFmt.WheelBitSize == 0U {
+                                    outFmt.Kind = 2U
+                                    outFmt.ReportId = curReportId
+                                    outFmt.WheelBitOffset = startBit + (k * reportSize)
+                                    outFmt.WheelBitSize = reportSize
                                 }
                                 k = k + 1U
                             }

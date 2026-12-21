@@ -114,6 +114,49 @@ namespace Basalt.Sip.Common
         /// <summary>Keyboard modifier bit indicating Left or Right Super is held.</summary>
         public const uint ModSuper = 8U;
 
+        /// <summary>High modifier bit (bit 15 of the 16-bit modifier field) indicating a key release event in packed HID key words.</summary>
+        public const uint ModRelease = 0x8000U;
+
+        /// <summary>HidOpInjectEvent flag bit injecting a packed keyboard press or release event in arg0.</summary>
+        public const uint HidInjectFlagKey = 1U;
+
+        /// <summary>HidOpInjectEvent flag bit injecting relative pointer motion (dx, dy) in arg1.</summary>
+        public const uint HidInjectFlagMotion = 2U;
+
+        /// <summary>HidOpInjectEvent flag bit injecting pointer button state in arg2.</summary>
+        public const uint HidInjectFlagButtons = 4U;
+
+        /// <summary>HidOpInjectEvent flag bit injecting signed scroll wheel deltas (wheelX, wheelY) in arg3.</summary>
+        public const uint HidInjectFlagWheel = 8U;
+
+        /// <summary>Returns true when packed 32-bit HID key event <paramref name="packedKey"/> represents a key release.</summary>
+        /// <param name="packedKey">Packed 32-bit HID key word (`(mods &lt;&lt; 16) | keyCode`).</param>
+        /// <returns>True when <see cref="ModRelease"/> is set.</returns>
+        public static bool IsHidKeyRelease(uint packedKey) => (packedKey & (ModRelease << 16)) != 0U;
+
+        /// <summary>Packs signed horizontal and vertical scroll wheel deltas into bits 40..63 of a `HidOpAwaitEvents` Res2 word.</summary>
+        /// <param name="wheelX">Signed horizontal scroll delta clamped to `-127..127`.</param>
+        /// <param name="wheelY">Signed vertical scroll delta clamped to `-32767..32767`.</param>
+        /// <returns>Bitfield shifted into bits 40..63 ready to OR into `Res2`.</returns>
+        public static ulong PackHidWheelBits(int wheelX, int wheelY)
+        {
+            int cx = wheelX < -127 ? -127 : (wheelX > 127 ? 127 : wheelX);
+            int cy = wheelY < -32767 ? -32767 : (wheelY > 32767 ? 32767 : wheelY);
+            ulong wx = (ulong)(byte)(sbyte)cx;
+            ulong wy = (ulong)(ushort)(short)cy;
+            return (wx << 40) | (wy << 48);
+        }
+
+        /// <summary>Unpacks the signed horizontal scroll wheel delta from bits 40..47 of a `HidOpAwaitEvents` Res2 word.</summary>
+        /// <param name="res2">Third reply word returned by `HidOpAwaitEvents`.</param>
+        /// <returns>Signed horizontal wheel delta.</returns>
+        public static int UnpackHidWheelX(ulong res2) => (int)(sbyte)(byte)((res2 >> 40) & 0xFFUL);
+
+        /// <summary>Unpacks the signed vertical scroll wheel delta from bits 48..63 of a `HidOpAwaitEvents` Res2 word.</summary>
+        /// <param name="res2">Third reply word returned by `HidOpAwaitEvents`.</param>
+        /// <returns>Signed vertical wheel delta.</returns>
+        public static int UnpackHidWheelY(ulong res2) => (int)(short)(ushort)((res2 >> 48) & 0xFFFFUL);
+
         /// <summary>NET.IP RPC querying PCI vendor/device ID, 48-bit MAC address, local/gateway IPv4, and RX/TX packet counts.</summary>
         public const uint NetOpQueryNic = 0x701U;
 

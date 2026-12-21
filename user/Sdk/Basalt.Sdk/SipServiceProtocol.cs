@@ -111,6 +111,9 @@ namespace Basalt.Sip.Common
         /// <summary>RPC status code indicating an HTTP redirect chain exceeded the bounded hop limit.</summary>
         public const int RpcErrTooManyRedirects = -27;
 
+        /// <summary>RPC status code indicating a non-reentrant Supervisor operation is currently in progress.</summary>
+        public const int RpcErrBusy = -28;
+
         /// <summary>Directory opcode requesting brokered peer-to-peer connection to a registered service tag.</summary>
         public const uint DirOpConnect = 1U;
 
@@ -122,6 +125,24 @@ namespace Basalt.Sip.Common
 
         /// <summary>Directory opcode requesting Supervisor to execute a Ring-0 system audit (1), reboot (2), or halt (3).</summary>
         public const uint DirOpSystemControl = 4U;
+
+        /// <summary>Directory opcode listing installed `.bpkg` packages into a caller-transferred output VMO.</summary>
+        public const uint DirOpPkgList = 7U;
+
+        /// <summary>Directory opcode launching an installed foreground native `KindApp` package with an 8 KB stdio VMO.</summary>
+        public const uint DirOpPkgRunApp = 14U;
+
+        /// <summary>System control command executing a Ring-0 system audit.</summary>
+        public const ulong SysCtrlAudit = 1UL;
+
+        /// <summary>System control command requesting system reboot.</summary>
+        public const ulong SysCtrlReboot = 2UL;
+
+        /// <summary>System control command requesting system halt.</summary>
+        public const ulong SysCtrlHalt = 3UL;
+
+        /// <summary>Read-only system control command querying Supervisor's monotonic UTC wall clock anchor.</summary>
+        public const ulong SysCtrlQueryUtcClock = 8UL;
 
         /// <summary>Filtered SUP.DIR opcode opening a read-only subtree-locked FS.ROOT session rooted at the calling package directory `/pkgs/&lt;id&gt;/`.</summary>
         public const uint DirOpOpenPkgRoot = 11U;

@@ -184,8 +184,24 @@ namespace Basalt.Sample.DesktopApp
                     win.Dispose();
                 }
 
+                BasaltPackageSummary[] deniedPkgs = new BasaltPackageSummary[4];
+                BasaltServiceEntry[] deniedSvcs = new BasaltServiceEntry[4];
+                if (BasaltSystemDirectory.ListPackages(app.Directory, deniedPkgs, out _) != SipServiceProtocol.RpcErrDenied ||
+                    BasaltSystemDirectory.ListServices(app.Directory, deniedSvcs, out _) != SipServiceProtocol.RpcErrDenied ||
+                    BasaltSystemDirectory.RequestPower(app.Directory, false) != SipServiceProtocol.RpcErrDenied)
+                {
+                    app.WriteLine("ERR: unprivileged sys.shell SUP.DIR op not denied");
+                    return 19;
+                }
+                if (BasaltSystemDirectory.QueryUtcClock(app.Directory, out ulong appUtcSec, out _, out _) != SipServiceProtocol.RpcOk ||
+                    appUtcSec == 0UL)
+                {
+                    app.WriteLine("ERR: QueryUtcClock failed for KindApp");
+                    return 20;
+                }
+
                 RpcReply v1Reply = shellSession.Call(VulkanCapsuleProtocol.ShellOpVerifyDesktopV1);
-                if (!v1Reply.IsOk || v1Reply.Res0 != 0x1FUL)
+                if (!v1Reply.IsOk || v1Reply.Res0 != 0x3FUL)
                 {
                     app.Write("ERR: ShellOpVerifyDesktopV1 mask=");
                     app.WriteUInt64(v1Reply.Res0);
