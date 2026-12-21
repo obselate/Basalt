@@ -7,15 +7,15 @@ import Basalt.Sip.Common
 
 /// Runs deterministic live verification of Desktop GUI v1 compositor and SDK-07/SDK-08 contracts from the privileged `UI.SHELL` session.
 public shared class ShellDesktopV1SelfTest {
-    /// Full pass bitmask covering all seven Desktop GUI v1, SDK-07/SDK-08, Shell v1, and split `.bpkg` app check groups.
-    public const FullPassMask uint64 = 0x7FUL
+    /// Full pass bitmask covering all eight Desktop GUI v1, SDK-07/SDK-08, Shell v1, split `.bpkg` app, and session/recovery check groups.
+    public const FullPassMask uint64 = 0xFFUL
 
-    /// Executes all seven live verification groups against `UI.COMP`, `HID.IN`, and `SUP.DIR` and cleans up temporary resources.
+    /// Executes all eight live verification groups against `UI.COMP`, `HID.IN`, `NET.IP`, and `SUP.DIR` and cleans up temporary resources.
     /// @param desktop Privileged `UI.COMP` session owned by `UI.SHELL`.
-    /// @param dir `SUP.DIR` session owned by `UI.SHELL` (`sys.shell` and `usb.hid` granted).
+    /// @param dir `SUP.DIR` session owned by `UI.SHELL` (`sys.shell`, `usb.hid`, and `net.client` granted).
     /// @param tscHz Calibrated platform TSC frequency in Hertz.
-    /// @param outPassMask Receives the bitmask of passed check groups (`0x7F` on full success).
-    /// @returns RpcOk when all seven groups passed, or a negative RPC error code.
+    /// @param outPassMask Receives the bitmask of passed check groups (`0xFF` on full success).
+    /// @returns RpcOk when all eight groups passed, or a negative RPC error code.
     public func Run(desktop BasaltDesktopSession, dir ServiceSession, tscHz uint64, out outPassMask uint64) int32 {
         outPassMask = 0UL
         var geom BasaltDesktopGeometry = default
@@ -53,6 +53,9 @@ public shared class ShellDesktopV1SelfTest {
         }
         if CheckShellV1AndSplitAppsLive(desktop, dir, geom, tscHz, listBuf) {
             outPassMask = outPassMask | 64UL
+        }
+        if CheckSessionRecoveryAndQuickSettingsLive(desktop, dir, geom, listBuf) {
+            outPassMask = outPassMask | 128UL
         }
 
         if savedFocus != 0U {
@@ -855,6 +858,204 @@ public shared class ShellDesktopV1SelfTest {
         }
         if settWin != 0U {
             let _ = desktop.CloseWindow(settWin)
+        }
+        let _ = OpenEdgeView.Initialize(desktop, geom.Width, geom.Height, UiScaleFromGeom(geom))
+        OpenEdgeView.Render(desktop)
+        return ok
+    }
+
+    /// Verifies pointer capture, `Super + Escape` recovery, ping/auto-pong stall detection, Force Close, placement persistence, opt-in session restore, brightness dimming, and live `NET.IP` status.
+    /// @param desktop Active privileged compositor session.
+    /// @param dir Active `SUP.DIR` session holding `net.client`.
+    /// @param geom Active desktop geometry.
+    /// @param listBuf Reusable window metadata scratch array.
+    /// @returns True when every check passed.
+    private func CheckSessionRecoveryAndQuickSettingsLive(
+        desktop BasaltDesktopSession,
+        dir ServiceSession,
+        geom BasaltDesktopGeometry,
+        listBuf[]BasaltWindowInfo
+    ) bool {
+        var ok = true
+        var winFs BasaltWindow? = nil
+        if desktop.CreateWindow(80U, 80U, 300U, 200U, 60U, out winFs, 0U, "V1.FS.REC") != SipServiceProtocol.RpcOk ||
+            winFs == nil {
+            return false
+        }
+        let fsId = winFs.WindowId
+        if winFs.SetFullscreen(true) != SipServiceProtocol.RpcOk {
+            ok = false
+        }
+        let _ = winFs.Focus()
+        let _ = desktop.SendPointerInput(100U, 100U, 0U)
+        DrainEvents(desktop)
+
+        if winFs.SetPointerCapture(true) != SipServiceProtocol.RpcOk {
+            ok = false
+        }
+        let _ = desktop.SendPointerInput(140U, 120U, 0U)
+        var sawCapOn = false
+        var sawRel = false
+        var ev BasaltWindowEvent = default
+        var tries int32 = 0
+        while tries < 32 && desktop.PollEvent(out ev) {
+            if ev.Kind == VulkanCapsuleProtocol.CompEventCaptureChanged && ev.IsCaptured {
+                sawCapOn = true
+            }
+            if ev.Kind == VulkanCapsuleProtocol.CompEventPointerRelative && ev.DeltaX == 40 && ev.DeltaY == 20 {
+                sawRel = true
+            }
+            tries = tries + 1
+        }
+        if !sawCapOn || !sawRel {
+            ok = false
+        }
+
+        let _ = desktop.SendKeyInput(0x1BU, 0U, false, 0x1BU)
+        var sawBadCapOff = false
+        tries = 0
+        while tries < 32 && desktop.PollEvent(out ev) {
+            if ev.Kind == VulkanCapsuleProtocol.CompEventCaptureChanged && !ev.IsCaptured {
+                sawBadCapOff = true
+            }
+            tries = tries + 1
+        }
+        var infoFs BasaltWindowInfo = default
+        if sawBadCapOff ||
+            !TryFindWindow(desktop, listBuf, fsId, out infoFs) ||
+            (infoFs.Flags & VulkanCapsuleProtocol.WindowFlagBorderlessFullscreen) == 0U {
+            ok = false
+        }
+
+        let _ = desktop.SendKeyInput(InputNetworkProtocol.KeySuper, InputNetworkProtocol.ModSuper, false, 0U)
+        let _ = desktop.SendKeyInput(0x1BU, InputNetworkProtocol.ModSuper, false, 0x1BU)
+        let _ = desktop.SendKeyInput(InputNetworkProtocol.KeySuper, 0U, true, 0U)
+        var sawCapOff = false
+        var sawRecovery = false
+        tries = 0
+        while tries < 32 && desktop.PollEvent(out ev) {
+            if ev.Kind == VulkanCapsuleProtocol.CompEventCaptureChanged && !ev.IsCaptured {
+                sawCapOff = true
+            }
+            if ev.Kind == VulkanCapsuleProtocol.CompEventShellAction &&
+                ev.Param0 == VulkanCapsuleProtocol.ShellActionFullscreenRecovery {
+                sawRecovery = true
+            }
+            tries = tries + 1
+        }
+        if !sawCapOff || !sawRecovery {
+            ok = false
+        }
+        if TryFindWindow(desktop, listBuf, fsId, out infoFs) &&
+            (infoFs.Flags & VulkanCapsuleProtocol.WindowFlagBorderlessFullscreen) != 0U {
+            ok = false
+        }
+
+        var responsive = true
+        var pendingNonce uint32 = 0U
+        var elapsed uint64 = 0UL
+        if desktop.SendPing(fsId, 42U) != SipServiceProtocol.RpcOk || desktop.QueryWindowResponsive(
+            fsId,
+            out responsive,
+            out pendingNonce,
+            out elapsed
+        ) !=
+        SipServiceProtocol.RpcOk || responsive || pendingNonce != 42U {
+            ok = false
+        }
+        DrainEvents(desktop)
+        if desktop.QueryWindowResponsive(fsId, out responsive, out pendingNonce, out elapsed) !=
+        SipServiceProtocol.RpcOk || !responsive {
+            ok = false
+        }
+
+        if desktop.SendPing(fsId, 43U) != SipServiceProtocol.RpcOk {
+            ok = false
+        }
+        if !RecoveryOverlayView.Open(desktop, geom.Width, geom.Height, UiScaleFromGeom(geom), fsId, 3U) ||
+            !RecoveryOverlayView.IsStalled {
+            ok = false
+        }
+        RecoveryOverlayView.ForceCloseTarget(desktop)
+        if TryFindWindow(desktop, listBuf, fsId, out infoFs) {
+            ok = false
+        }
+        winFs.Dispose()
+
+        SessionPlacementStore.RecordPlacement(
+            "basalt.files",
+            120U,
+            90U,
+            400U,
+            260U,
+            VulkanCapsuleProtocol.WindowStateFloating
+        )
+        SessionPlacementStore.SavePlacements()
+        SessionPlacementStore.LoadPlacements()
+        var px uint32 = 0U
+        var py uint32 = 0U
+        var pw uint32 = 0U
+        var ph uint32 = 0U
+        var pst uint32 = 0U
+        if !SessionPlacementStore.TryGetPlacement("basalt.files", out px, out py, out pw, out ph, out pst) ||
+            px != 120U ||
+            py != 90U ||
+            pw != 400U ||
+            ph != 260U {
+            ok = false
+        }
+        let sample = [48]uint8{}
+        let sampleText = "basalt.terminal\nbasalt.files\n"
+        var slen int32 = 0
+        while slen < sampleText.Length {
+            sample[slen] = uint8(sampleText[slen])
+            slen = slen + 1
+        }
+        SessionPlacementStore.ParseSessionCandidates(sample, slen)
+        if SessionPlacementStore.RestorePkgCount != 1 || SessionPlacementStore.RestoreSelected[0] {
+            ok = false
+        }
+        if !SessionRestoreView.Open(desktop, geom.Width, geom.Height, UiScaleFromGeom(geom)) {
+            ok = false
+        }
+        let _ = SessionRestoreView.HandleKey(0x1BU)
+        SessionPlacementStore.PlacementCount = 0
+        SessionPlacementStore.SavePlacements()
+
+        var bright uint32 = 0U
+        if desktop.SetBrightness(60U) != SipServiceProtocol.RpcOk || desktop.QueryBrightness(
+            out bright
+        ) != SipServiceProtocol.RpcOk ||
+            bright != 60U {
+            ok = false
+        }
+        let _ = desktop.PresentDesktop(
+            VulkanCapsuleProtocol.PresentFlagMirrorGop | VulkanCapsuleProtocol.PresentFlagSkipHash
+        )
+        let _ = desktop.SetBrightness(100U)
+
+        let svcs = [16]BasaltServiceEntry{}
+        var svcCount int32 = 0
+        var hasNetIp = false
+        if BasaltSystemDirectory.ListServices(dir, svcs, out svcCount) == SipServiceProtocol.RpcOk {
+            var si int32 = 0
+            while si < svcCount {
+                if svcs[si].ServiceTag == InputNetworkProtocol.ServiceTagNetIp && svcs[si].IsHealthy {
+                    hasNetIp = true
+                    break
+                }
+                si = si + 1
+            }
+        }
+        let netOk = ShellStateStore.RefreshNetworkStatus(dir)
+        if hasNetIp {
+            if !netOk {
+                ok = false
+            }
+        } else if netOk ||
+            ShellStateStore.NetNicKind != InputNetworkProtocol.NicKindNone ||
+            ShellStateStore.NetworkEnabled {
+            ok = false
         }
         let _ = OpenEdgeView.Initialize(desktop, geom.Width, geom.Height, UiScaleFromGeom(geom))
         OpenEdgeView.Render(desktop)

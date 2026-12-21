@@ -283,10 +283,13 @@ public class CompositorServiceHandler : IServiceRequestHandler, IServiceLifecycl
                     status = SipServiceProtocol.RpcErrDenied
                 } else {
                     status = CompositorLayoutEngine.ApplyWindowAction(targetSlot, action)
-                    if status == SipServiceProtocol.RpcOk &&
-                        action == VulkanCapsuleProtocol.WindowActionMinimize &&
-                        CompositorScene.FocusedWindowId == winId {
-                        CompositorScene.RestoreFallbackFocusAfterHide(targetSlot)
+                    if status == SipServiceProtocol.RpcOk && action == VulkanCapsuleProtocol.WindowActionMinimize {
+                        if CompositorScene.CapturedWinId == winId {
+                            let _ = CompositorScene.ReleasePointerCapture()
+                        }
+                        if CompositorScene.FocusedWindowId == winId {
+                            CompositorScene.RestoreFallbackFocusAfterHide(targetSlot)
+                        }
                     }
                 }
             }
@@ -424,6 +427,56 @@ public class CompositorServiceHandler : IServiceRequestHandler, IServiceLifecycl
                 let dw = uint32(a2 & 0xFFFFFFFFUL)
                 let dh = uint32(a2 >> 32)
                 status = CompositorLayoutEngine.SimulateTopology(fl, dispId, dx, dy, dw, dh, out r0)
+            }
+        } else if op == VulkanCapsuleProtocol.CompOpSetPointerCapture {
+            status = CompositorScene.SetPointerCapture(ownerScope, uint32(a0 & 0xFFFFFFFFUL), a1 != 0UL)
+        } else if op == VulkanCapsuleProtocol.CompOpPingClient {
+            let pingWinId = uint32(a0 & 0xFFFFFFFFUL)
+            let pingNonce = uint32(a1 & 0xFFFFFFFFUL)
+            if fl == 0U {
+                if !isPrivOrShell {
+                    status = SipServiceProtocol.RpcErrDenied
+                } else {
+                    status = CompositorScene.PingWindow(pingWinId, pingNonce)
+                }
+            } else if fl == 1U {
+                status = CompositorScene.PongWindow(ownerScope, pingWinId, pingNonce)
+            } else if fl == 2U {
+                if !isPrivOrShell {
+                    status = SipServiceProtocol.RpcErrDenied
+                } else {
+                    var responsive = true
+                    var pendingNonce uint32 = 0U
+                    var elapsedCycles uint64 = 0UL
+                    status = CompositorScene.QueryWindowResponsive(
+                        pingWinId,
+                        out responsive,
+                        out pendingNonce,
+                        out elapsedCycles
+                    )
+                    r0 = if responsive {
+                        1UL
+                    } else {
+                        0UL
+                    }
+                    r1 = uint64(pendingNonce)
+                    r2 = elapsedCycles
+                }
+            } else {
+                status = SipServiceProtocol.RpcErrInvalid
+            }
+        } else if op == VulkanCapsuleProtocol.CompOpSetBrightness {
+            if fl == 1U {
+                r0 = uint64(CompositorScene.DisplayBrightness)
+            } else if fl == 0U {
+                if !isPrivOrShell {
+                    status = SipServiceProtocol.RpcErrDenied
+                } else {
+                    status = CompositorScene.SetBrightness(uint32(a0 & 0xFFFFFFFFUL))
+                    r0 = uint64(CompositorScene.DisplayBrightness)
+                }
+            } else {
+                status = SipServiceProtocol.RpcErrInvalid
             }
         } else {
             status = SipServiceProtocol.RpcErrInvalid

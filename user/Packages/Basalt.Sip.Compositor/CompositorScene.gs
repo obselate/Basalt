@@ -83,6 +83,12 @@ public shared class CompositorScene {
     /// One-based identifier of the currently focused compositor window, or 0 if none.
     public var FocusedWindowId uint32 = 0U
 
+    /// One-based identifier of the window currently holding relative pointer capture, or 0 when released.
+    public var CapturedWinId uint32 = 0U
+
+    /// Software display dimming brightness percentage clamped to `10..100`.
+    public var DisplayBrightness uint32 = 100U
+
     /// Diagnostic failure code recorded if <see cref="Initialize"/> fails.
     public var LastInitError uint64 = 0UL
 
@@ -199,6 +205,18 @@ public shared class CompositorScene {
 
     /// Per-window saved restore heights captured prior to maximizing.
     private var _winSavedH[]uint32 = [64]uint32{}
+
+    /// Per-window most recently sent liveness ping nonce (0 when idle).
+    private var _winPingNonce[]uint32 = [64]uint32{}
+
+    /// Per-window TSC timestamp when the current pending ping was emitted.
+    private var _winPingSentTsc[]uint64 = [64]uint64{}
+
+    /// Per-window most recently echoed liveness pong nonce.
+    private var _winLastPongNonce[]uint32 = [64]uint32{}
+
+    /// Monotonic fallback nonce generator for compositor-initiated recovery pings.
+    private var _nextPingNonce uint32 = 1U
 
     /// Pre-sorted active window slot indices ordered ascending by Z-order for zero-allocation frame recording.
     private var _zSortedSlots[]int32 = [64]int32{}
@@ -404,6 +422,12 @@ public shared class CompositorScene {
         _winSavedY[slot] = 0U
         _winSavedW[slot] = 0U
         _winSavedH[slot] = 0U
+        _winPingNonce[slot] = 0U
+        _winPingSentTsc[slot] = 0UL
+        _winLastPongNonce[slot] = 0U
+        if (winFlags & VulkanCapsuleProtocol.WindowFlagTrustedOverlay) != 0U {
+            let _ = ReleasePointerCapture()
+        }
         CompositorWorkspaceManager.InitWindow(slot)
         CompositorLayoutEngine.InitWindow(slot, x, y, w, h)
         RebuildZOrder()
@@ -646,6 +670,12 @@ public shared class CompositorScene {
         _winSavedY[slot] = 0U
         _winSavedW[slot] = 0U
         _winSavedH[slot] = 0U
+        _winPingNonce[slot] = 0U
+        _winPingSentTsc[slot] = 0UL
+        _winLastPongNonce[slot] = 0U
+        if CapturedWinId == winId {
+            let _ = ReleasePointerCapture()
+        }
         CompositorWorkspaceManager.ResetWindow(slot)
         CompositorLayoutEngine.ResetWindow(slot)
         if _dragSlot == slot {
@@ -900,6 +930,9 @@ public shared class CompositorScene {
             }
         }
         if prevFocused != winId {
+            if CapturedWinId == prevFocused {
+                let _ = ReleasePointerCapture()
+            }
             if prevFocused != 0U && prevFocused <= uint32(MaxWindows) && _winActive[int32(prevFocused - 1U)] != 0U {
                 let prevSlot = int32(prevFocused - 1U)
                 MarkWindowChromeDirty(prevSlot)
@@ -1378,7 +1411,7 @@ public shared class CompositorScene {
                 scY1
             )
         }
-        if InteractiveMode && _cursorGpuImg != 0U {
+        if InteractiveMode && _cursorGpuImg != 0U && CapturedWinId == 0U {
             let curW = 32U
             let curH = 32U
             let cx0 = if CursorX > scX0 {
@@ -1417,6 +1450,22 @@ public shared class CompositorScene {
                     cy1 - cy0
                 )
             }
+        }
+        if InteractiveMode && DisplayBrightness < 100U && (cursor + 48UL) <= CmdBufWriteLimit {
+            let dimAlpha = ((100U - DisplayBrightness) * 200U) / 90U
+            let dimColor = dimAlpha << 24
+            cursor = VulkanCapsuleProtocol.WriteCmdDrawLinearGradientRect(
+                CmdBufBase,
+                cursor,
+                int32(scX0),
+                int32(scY0),
+                dirtyW,
+                dirtyH,
+                dimColor,
+                dimColor,
+                0U,
+                VulkanCapsuleProtocol.VkGradFlagAlphaBlend
+            )
         }
         cursor = VulkanCapsuleProtocol.WriteCmdEndRendering(CmdBufBase, cursor, 0U)
 
@@ -2126,6 +2175,47 @@ public shared class CompositorScene {
         let leftPrev = (prevButtons & 1U) != 0U
         _prevPointerButtons = buttons
 
+        if InteractiveMode && CapturedWinId != 0U {
+            if CapturedWinId <= uint32(MaxWindows) && _winActive[int32(CapturedWinId - 1U)] != 0U {
+                let capSlot = int32(CapturedWinId - 1U)
+                let capOwner = _winOwner[capSlot]
+                let dx = int32(CursorX) - int32(prevX)
+                let dy = int32(CursorY) - int32(prevY)
+                if dx != 0 || dy != 0 {
+                    CompositorEventHub.Enqueue(
+                        capOwner,
+                        CapturedWinId,
+                        VulkanCapsuleProtocol.CompEventPointerRelative,
+                        uint32(dx),
+                        uint32(dy),
+                        buttons,
+                        0U
+                    )
+                }
+                let changedCapBtns = buttons ^ prevButtons
+                if changedCapBtns != 0U {
+                    var cBit uint32 = 0U
+                    while cBit < 3U {
+                        let mask = 1U << int32(cBit)
+                        if (changedCapBtns & mask) != 0U {
+                            let evKind = if (buttons & mask) != 0U {
+                                VulkanCapsuleProtocol.CompEventPointerDown
+                            } else {
+                                VulkanCapsuleProtocol.CompEventPointerUp
+                            }
+                            CompositorEventHub.Enqueue(capOwner, CapturedWinId, evKind, 0U, 0U, cBit, buttons)
+                        }
+                        cBit = cBit + 1U
+                    }
+                }
+                outFocusedWinId = FocusedWindowId
+                outTopZ = _winZ[capSlot]
+                outHitWinId = CapturedWinId
+                return SipServiceProtocol.RpcOk
+            }
+            CapturedWinId = 0U
+        }
+
         if InteractiveMode && !leftNow && CompositorLayoutEngine.DragMode != CompositorLayoutEngine.DragNone {
             CompositorLayoutEngine.FinishActiveDrag()
             _dragSlot = -1
@@ -2352,6 +2442,9 @@ public shared class CompositorScene {
                     MarkWindowChromeDirty(hitIdx)
                 }
                 if prevFocused != winId {
+                    if CapturedWinId == prevFocused {
+                        let _ = ReleasePointerCapture()
+                    }
                     if prevFocused != 0U &&
                         prevFocused <= uint32(MaxWindows) &&
                         _winActive[int32(prevFocused - 1U)] != 0U {
@@ -2762,6 +2855,9 @@ public shared class CompositorScene {
     /// Restores keyboard focus to the highest-MRU visible window in the active workspace after closing or minimizing.
     /// @param hiddenSlot Zero-based slot that was closed or minimized.
     public func RestoreFallbackFocusAfterHide(hiddenSlot int32) void {
+        if CapturedWinId == uint32(hiddenSlot + 1) {
+            let _ = ReleasePointerCapture()
+        }
         let fb = CompositorWorkspaceManager.FindFallbackFocusSlot(
             CompositorWorkspaceManager.ActiveWorkspace,
             hiddenSlot
@@ -2770,7 +2866,193 @@ public shared class CompositorScene {
             let _ = FocusWindow(-1, uint32(fb + 1), out var newZ)
             let _ = newZ
         } else {
+            let _ = ReleasePointerCapture()
             FocusedWindowId = 0U
         }
+    }
+
+    /// Enables or releases relative pointer capture on <paramref name="winId"/>.
+    /// @param ownerScope Calling client session index, or -1 for privileged callers.
+    /// @param winId One-based target window identifier.
+    /// @param enable True to enable capture, false to release it.
+    /// @returns RpcOk on success, or an explicit negative RPC error code.
+    public func SetPointerCapture(ownerScope int32, winId uint32, enable bool) int32 {
+        if !enable {
+            if CapturedWinId == winId || ownerScope < 0 {
+                let _ = ReleasePointerCapture()
+            }
+            return SipServiceProtocol.RpcOk
+        }
+        if winId == 0U || winId > uint32(MaxWindows) {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let slot = int32(winId - 1U)
+        if _winActive[slot] == 0U {
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        if ownerScope >= 0 && _winOwner[slot] != ownerScope {
+            return SipServiceProtocol.RpcErrDenied
+        }
+        if FocusedWindowId != winId || CompositorWorkspaceManager.GetActiveTrustedOverlaySlot() >= 0 {
+            return SipServiceProtocol.RpcErrDenied
+        }
+        if CapturedWinId != 0U && CapturedWinId != winId {
+            let _ = ReleasePointerCapture()
+        }
+        CapturedWinId = winId
+        CompositorEventHub.Enqueue(
+            _winOwner[slot],
+            winId,
+            VulkanCapsuleProtocol.CompEventCaptureChanged,
+            1U,
+            0U,
+            0U,
+            0U
+        )
+        MarkRectDirty(CursorX, CursorY, CursorX + 32U, CursorY + 32U)
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Unconditionally releases active relative pointer capture and notifies the owning window.
+    /// @returns True when capture had been active prior to this call.
+    public func ReleasePointerCapture() bool {
+        let prev = CapturedWinId
+        if prev == 0U {
+            return false
+        }
+        CapturedWinId = 0U
+        if prev <= uint32(MaxWindows) {
+            let slot = int32(prev - 1U)
+            if _winActive[slot] != 0U {
+                CompositorEventHub.Enqueue(
+                    _winOwner[slot],
+                    prev,
+                    VulkanCapsuleProtocol.CompEventCaptureChanged,
+                    0U,
+                    0U,
+                    0U,
+                    0U
+                )
+            }
+        }
+        MarkRectDirty(CursorX, CursorY, CursorX + 32U, CursorY + 32U)
+        return true
+    }
+
+    /// Sends a liveness ping event to window <paramref name="winId"/>.
+    /// @param winId One-based target window identifier.
+    /// @param nonce Non-zero correlation nonce (auto-assigned when 0).
+    /// @returns RpcOk when queued, or a negative RPC error code.
+    public func PingWindow(winId uint32, nonce uint32) int32 {
+        if winId == 0U || winId > uint32(MaxWindows) {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let slot = int32(winId - 1U)
+        if _winActive[slot] == 0U {
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        var effNonce = nonce
+        if effNonce == 0U {
+            effNonce = _nextPingNonce
+            _nextPingNonce = _nextPingNonce + 1U
+            if _nextPingNonce == 0U {
+                _nextPingNonce = 1U
+            }
+        }
+        _winPingNonce[slot] = effNonce
+        _winPingSentTsc[slot] = SipAbi.ReadTsc()
+        CompositorEventHub.Enqueue(_winOwner[slot], winId, VulkanCapsuleProtocol.CompEventPing, effNonce, 0U, 0U, 0U)
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Records a liveness pong echo from the owner of <paramref name="winId"/>.
+    /// @param ownerScope Calling client session index, or -1 for privileged callers.
+    /// @param winId One-based target window identifier.
+    /// @param nonce Echoed ping nonce.
+    /// @returns RpcOk on success, or a negative RPC error code.
+    public func PongWindow(ownerScope int32, winId uint32, nonce uint32) int32 {
+        if winId == 0U || winId > uint32(MaxWindows) {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let slot = int32(winId - 1U)
+        if _winActive[slot] == 0U {
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        if ownerScope >= 0 && _winOwner[slot] != ownerScope {
+            return SipServiceProtocol.RpcErrDenied
+        }
+        _winLastPongNonce[slot] = nonce
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Queries whether window <paramref name="winId"/> has answered its latest liveness ping.
+    /// @param winId One-based target window identifier.
+    /// @param outIsResponsive Receives true when no ping is unanswered.
+    /// @param outPendingNonce Receives the latest pending ping nonce (0 when responsive).
+    /// @param outElapsedCycles Receives TSC cycles elapsed since the pending ping was sent.
+    /// @returns RpcOk on success, or a negative RPC error code.
+    public func QueryWindowResponsive(
+        winId uint32,
+        out outIsResponsive bool,
+        out outPendingNonce uint32,
+        out outElapsedCycles uint64
+    ) int32 {
+        outIsResponsive = true
+        outPendingNonce = 0U
+        outElapsedCycles = 0UL
+        if winId == 0U || winId > uint32(MaxWindows) {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let slot = int32(winId - 1U)
+        if _winActive[slot] == 0U {
+            return SipServiceProtocol.RpcErrNotFound
+        }
+        let pending = _winPingNonce[slot]
+        if pending != 0U && _winLastPongNonce[slot] != pending {
+            outIsResponsive = false
+            outPendingNonce = pending
+            let now = SipAbi.ReadTsc()
+            outElapsedCycles = if now >= _winPingSentTsc[slot] {
+                now - _winPingSentTsc[slot]
+            } else {
+                0UL
+            }
+        }
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Returns true when window slot <paramref name="slot"/> has an unanswered pending liveness ping.
+    /// @param slot Zero-based window slot index.
+    /// @returns True when a pending ping has not yet been echoed.
+    public func IsWindowStalled(slot int32) bool {
+        if slot < 0 || slot >= MaxWindows || _winActive[slot] == 0U {
+            return false
+        }
+        let pending = _winPingNonce[slot]
+        return pending != 0U && _winLastPongNonce[slot] != pending
+    }
+
+    /// Returns true when window slot <paramref name="slot"/> has a pending unanswered ping nonce.
+    /// @param slot Zero-based window slot index.
+    /// @returns Pending nonce or 0 when idle.
+    public func GetPendingPingNonce(slot int32) uint32 -> if slot >= 0 && slot < MaxWindows {
+        _winPingNonce[slot]
+    } else {
+        0U
+    }
+
+    /// Updates software display dimming brightness percentage clamped to `10..100`.
+    /// @param percent Target brightness percentage (`10..100`).
+    /// @returns RpcOk on success.
+    public func SetBrightness(percent uint32) int32 {
+        DisplayBrightness = if percent < 10U {
+            10U
+        } else if percent > 100U {
+            100U
+        } else {
+            percent
+        }
+        MarkFullScreenDirty()
+        return SipServiceProtocol.RpcOk
     }
 }

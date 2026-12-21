@@ -284,6 +284,7 @@ public shared class StartView {
                 return true
             }
             if relX >= (w - (86U * s)) {
+                SessionPlacementStore.SaveCleanSession()
                 let _ = BasaltSystemDirectory.RequestPower(dir, false)
                 closeStart = true
                 return true
@@ -304,7 +305,7 @@ public shared class StartView {
             return HandleAllAppsClick(dir, relX, bodyY, w, out closeStart)
         }
         if ActiveMode == ModeQuickSettings {
-            return HandleQuickSettingsClick(dir, relX, bodyY, w, out closeStart)
+            return HandleQuickSettingsClick(desktop, dir, relX, bodyY, w, out closeStart)
         }
         if ActiveMode == ModeNotifications {
             return HandleNotificationClick(desktop, bodyY, out closeStart)
@@ -824,7 +825,7 @@ public shared class StartView {
             if ShellStateStore.Muted {
                 "Sound (Muted)"
             } else {
-                "Sound Volume"
+                "Sound Volume (No Audio Driver)"
             },
             if ShellStateStore.Muted {
                 0U
@@ -832,15 +833,30 @@ public shared class StartView {
                 ShellStateStore.Volume
             }
         )
+        var netLen int32 = 0
+        if ShellStateStore.WifiInstalled && ShellStateStore.WifiState == 6U {
+            ShellTheme.AppendLiteral(_fmt, ref netLen, 96, "Network: Wi-Fi Connected")
+        } else if ShellStateStore.WifiInstalled && ShellStateStore.WifiState == 1U {
+            ShellTheme.AppendLiteral(_fmt, ref netLen, 96, "Network: Wi-Fi Scanning")
+        } else if ShellStateStore.NetNicKind != InputNetworkProtocol.NicKindNone && ShellStateStore.NetIpv4 != 0U {
+            ShellTheme.AppendLiteral(_fmt, ref netLen, 96, "Network: Ethernet ")
+            ShellTheme.AppendU64(_fmt, ref netLen, 96, uint64((ShellStateStore.NetIpv4 >> 24) & 0xFFU))
+            ShellTheme.AppendChar(_fmt, ref netLen, 96, 46U)
+            ShellTheme.AppendU64(_fmt, ref netLen, 96, uint64((ShellStateStore.NetIpv4 >> 16) & 0xFFU))
+            ShellTheme.AppendChar(_fmt, ref netLen, 96, 46U)
+            ShellTheme.AppendU64(_fmt, ref netLen, 96, uint64((ShellStateStore.NetIpv4 >> 8) & 0xFFU))
+            ShellTheme.AppendChar(_fmt, ref netLen, 96, 46U)
+            ShellTheme.AppendU64(_fmt, ref netLen, 96, uint64(ShellStateStore.NetIpv4 & 0xFFU))
+        } else {
+            ShellTheme.AppendLiteral(_fmt, ref netLen, 96, "Network: Offline (Click DHCP)")
+        }
         BasaltDesktopCanvas.DrawTextAa(
             win,
             int32(16U * s),
             int32(topY + (130U * s)),
-            if ShellStateStore.NetworkEnabled {
-                "Network: Ethernet (Online)"
-            } else {
-                "Network: Radio Off"
-            },
+            _fmt,
+            0,
+            netLen,
             ShellTheme.TextPrimary(),
             s
         )
@@ -860,7 +876,7 @@ public shared class StartView {
             win,
             int32(16U * s),
             int32(topY + (194U * s)),
-            "Power: AC Connected (100%)",
+            "Power: AC / Unknown (No Battery Driver)",
             ShellTheme.TextMuted(),
             s
         )
@@ -1053,6 +1069,7 @@ public shared class StartView {
     }
 
     /// Handles a click in Quick Settings.
+    /// @param desktop Connected `UI.COMP` session.
     /// @param dir Connected `SUP.DIR` session.
     /// @param relX Body-local X coordinate.
     /// @param bodyY Body-local Y coordinate.
@@ -1060,6 +1077,7 @@ public shared class StartView {
     /// @param closeStart Receives true when Start should close.
     /// @returns True when handled.
     private func HandleQuickSettingsClick(
+        desktop BasaltDesktopSession,
         dir ServiceSession,
         relX uint32,
         bodyY uint32,
@@ -1082,6 +1100,8 @@ public shared class StartView {
             } else {
                 raw
             }
+            let _ = desktop.SetBrightness(ShellStateStore.Brightness)
+            ShellStateStore.SavePrefs()
             Render()
             return true
         }
@@ -1097,11 +1117,12 @@ public shared class StartView {
                 raw
             }
             ShellStateStore.Muted = ShellStateStore.Volume == 0U
+            ShellStateStore.SavePrefs()
             Render()
             return true
         }
         if bodyY >= (124U * s) && bodyY < (154U * s) {
-            ShellStateStore.NetworkEnabled = !ShellStateStore.NetworkEnabled
+            let _ = ShellStateStore.RenewDhcp(dir)
             Render()
             return true
         }

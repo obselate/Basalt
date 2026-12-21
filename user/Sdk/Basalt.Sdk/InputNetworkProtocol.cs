@@ -15,6 +15,9 @@ namespace Basalt.Sip.Common
         /// <summary>8-byte little-endian ASCII service tag for the Ring-3 IPv4/IPv6 UDP/TCP/TLS service ("NET.IP").</summary>
         public const ulong ServiceTagNetIp = 0x000050492E54454EUL;
 
+        /// <summary>8-byte little-endian ASCII service tag for the optional Ring-3 Wi-Fi station service ("SVC.WIFI").</summary>
+        public const ulong ServiceTagSvcWifi = 0x494649572E435653UL;
+
         /// <summary>HID.IN RPC querying enumerated USB devices, cursor coordinates, and cumulative event counters.</summary>
         public const uint HidOpQueryStatus = 0x601U;
 

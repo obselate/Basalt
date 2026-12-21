@@ -99,14 +99,20 @@ public shared class DesktopSession {
         }
 
         ShellStateStore.Initialize(host.AppFs, dir)
+        SessionPlacementStore.Initialize(host.AppFs)
         ActiveTheme = ShellTheme.ActiveTheme
         let _ = desktop.SetTheme(ActiveTheme)
+        let _ = desktop.SetBrightness(ShellStateStore.Brightness)
         ShellStateStore.RefreshWindows(desktop, _activeWs)
 
         if !OpenEdgeView.Initialize(desktop, DeskWidth, DeskHeight, UiScale) {
             LastInitError = 0xDEAD9004UL
             Shutdown(host)
             return false
+        }
+        SessionPlacementStore.LoadPendingSession()
+        if SessionPlacementStore.RestorePkgCount > 0 {
+            let _ = SessionRestoreView.Open(desktop, DeskWidth, DeskHeight, UiScale)
         }
         let t0 = SipAbi.ReadTsc()
         OpenEdgeView.Render(desktop)
@@ -117,7 +123,7 @@ public shared class DesktopSession {
         return true
     }
 
-    /// Returns the Shell v1 state bitmask (`bit0`=Open Edge, `bit1`=Start, `bit2`=Switcher, `bit3`=Workspaces, `bit4`=Trusted Prompt, `bit5`=Revealed over max, `bit8`=Open Edge mode).
+    /// Returns the Shell v1 state bitmask (`bit0`=Open Edge, `bit1`=Start, `bit2`=Switcher, `bit3`=Workspaces, `bit4`=Trusted Prompt, `bit5`=Revealed over max, `bit6`=Recovery, `bit7`=Session Restore, `bit8`=Open Edge mode).
     /// @returns Active Shell v1 state bitmask.
     public func OpenWindowMask() uint32 {
         var mask uint32 = 256U
@@ -138,6 +144,12 @@ public shared class DesktopSession {
         }
         if OpenEdgeView.IsRevealedOverMax {
             mask = mask | 32U
+        }
+        if RecoveryOverlayView.OverlayWindow != nil {
+            mask = mask | 64U
+        }
+        if SessionRestoreView.RestoreWindow != nil {
+            mask = mask | 128U
         }
         return mask
     }
@@ -235,6 +247,7 @@ public shared class DesktopSession {
         }
         if needEdgeRedraw {
             ShellStateStore.RefreshWindows(desktop, _activeWs)
+            SessionPlacementStore.OnWindowsRefreshed(desktop, DeskWidth, DeskHeight, UiScale)
             OpenEdgeView.SyncMaximizedVisibility(desktop, ShellStateStore.ActiveWorkspaceHasMaximized)
             let t0 = SipAbi.ReadTsc()
             OpenEdgeView.Render(desktop)
@@ -261,6 +274,13 @@ public shared class DesktopSession {
             host.RemoveWaitHandle(_eventWakeHandle)
             _eventWakeHandle = 0UL
         }
+        let preDesk BasaltDesktopSession? = _desktop
+        if preDesk != nil {
+            ShellStateStore.RefreshWindows(preDesk, _activeWs)
+        }
+        SessionPlacementStore.SaveCleanSession()
+        RecoveryOverlayView.Close()
+        SessionRestoreView.Close()
         TrustedPromptView.Close()
         SwitcherAndWorkspacesView.Shutdown()
         StartView.Close()
@@ -304,13 +324,25 @@ public shared class DesktopSession {
             return
         }
         if ev.Kind == VulkanCapsuleProtocol.CompEventShellAction {
-            HandleShellAction(desktop, ev.Param0, ev.Param1, ref needEdgeRedraw)
+            HandleShellAction(desktop, ev.Param0, ev.Param1, ev.Param2, ref needEdgeRedraw)
             return
         }
         if ev.Kind == VulkanCapsuleProtocol.CompEventPointerDown {
+            let rec BasaltWindow? = RecoveryOverlayView.OverlayWindow
+            if rec != nil && ev.WindowId == rec.WindowId {
+                let _ = RecoveryOverlayView.HandleClick(desktop, ev.X, ev.Y)
+                needEdgeRedraw = true
+                return
+            }
             let trust BasaltWindow? = TrustedPromptView.PromptWindow
             if trust != nil && ev.WindowId == trust.WindowId {
                 let _ = TrustedPromptView.HandleClick(ev.X, ev.Y)
+                return
+            }
+            let res BasaltWindow? = SessionRestoreView.RestoreWindow
+            if res != nil && ev.WindowId == res.WindowId {
+                let _ = SessionRestoreView.HandleClick(dir, ev.X, ev.Y)
+                needEdgeRedraw = true
                 return
             }
             let menu BasaltWindow? = SwitcherAndWorkspacesView.MenuWindow
@@ -365,9 +397,20 @@ public shared class DesktopSession {
             return
         }
         if ev.Kind == VulkanCapsuleProtocol.CompEventKeyDown {
+            let rec BasaltWindow? = RecoveryOverlayView.OverlayWindow
+            if rec != nil {
+                let _ = RecoveryOverlayView.HandleKey(desktop, ev.KeyCode)
+                needEdgeRedraw = true
+                return
+            }
             let trust BasaltWindow? = TrustedPromptView.PromptWindow
             if trust != nil {
                 let _ = TrustedPromptView.HandleKey(ev.KeyCode)
+                return
+            }
+            let res BasaltWindow? = SessionRestoreView.RestoreWindow
+            if res != nil && SessionRestoreView.HandleKey(ev.KeyCode) {
+                needEdgeRedraw = true
                 return
             }
             let start BasaltWindow? = StartView.StartWindow
@@ -393,12 +436,14 @@ public shared class DesktopSession {
     /// Dispatches privileged compositor `ShellAction*` notifications.
     /// @param desktop Connected `UI.COMP` session.
     /// @param action Action code (`ShellAction*`).
-    /// @param param1 Optional action parameter (pin number, step direction, or workspace ID).
+    /// @param param1 Optional action parameter (pin number, step direction, target window ID, or workspace ID).
+    /// @param param2 Optional secondary action flags.
     /// @param needEdgeRedraw Set true when Open Edge needs to repaint.
     private func HandleShellAction(
         desktop BasaltDesktopSession,
         action uint32,
         param1 uint32,
+        param2 uint32,
         ref needEdgeRedraw bool
     ) void {
         if action == VulkanCapsuleProtocol.ShellActionToggleStart {
@@ -441,6 +486,7 @@ public shared class DesktopSession {
             needEdgeRedraw = true
         } else if action == VulkanCapsuleProtocol.ShellActionFullscreenRecovery {
             OpenEdgeView.RevealOverMaximized(desktop)
+            let _ = RecoveryOverlayView.Open(desktop, DeskWidth, DeskHeight, UiScale, param1, param2)
             needEdgeRedraw = true
         }
     }
@@ -459,6 +505,12 @@ public shared class DesktopSession {
         let dir ServiceSession? = _dir
         if dir != nil {
             ShellStateStore.RefreshInstalledApps(dir)
+        }
+        if mode == StartView.ModeQuickSettings {
+            let dirQs ServiceSession? = _dir
+            if dirQs != nil {
+                let _ = ShellStateStore.RefreshNetworkStatus(dirQs)
+            }
         }
         let _ = StartView.Open(desktop, DeskWidth, DeskHeight, UiScale, mode, OpenEdgeView.BarHeight())
     }

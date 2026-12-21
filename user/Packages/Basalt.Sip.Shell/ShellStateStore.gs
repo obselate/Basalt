@@ -82,7 +82,19 @@ public shared class ShellStateStore {
     public var ActiveWorkspaceHasMaximized bool = false
 
     /// Quick Settings display brightness percentage (`10..100`).
-    public var Brightness uint32 = 80U
+    public var Brightness uint32 = 100U
+
+    /// Active NIC kind reported by `NET.IP` (`InputNetworkProtocol.NicKind*`).
+    public var NetNicKind uint32 = 0U
+
+    /// Active local IPv4 address reported by `NET.IP`.
+    public var NetIpv4 uint32 = 0U
+
+    /// True when optional `SVC.WIFI` answered `WifiOpQueryStatus`.
+    public var WifiInstalled bool = false
+
+    /// Active `Ieee80211Station.State` reported by `SVC.WIFI` (`6` = Connected, `1` = Scanning).
+    public var WifiState uint32 = 0U
 
     /// Quick Settings sound volume percentage (`0..100`).
     public var Volume uint32 = 65U
@@ -182,10 +194,19 @@ public shared class ShellStateStore {
             if bytesRead >= 4 && _cfgBuf[3] >= 50U && _cfgBuf[3] <= 57U {
                 NotificationSeconds = uint32(_cfgBuf[3] - 48U)
             }
+            if bytesRead >= 5 && _cfgBuf[4] >= 10U && _cfgBuf[4] <= 100U {
+                Brightness = uint32(_cfgBuf[4])
+            }
+            if bytesRead >= 6 && _cfgBuf[5] <= 100U {
+                Volume = uint32(_cfgBuf[5])
+            }
+            if bytesRead >= 7 && (_cfgBuf[6] == 48U || _cfgBuf[6] == 49U) {
+                Muted = _cfgBuf[6] == 49U
+            }
         }
     }
 
-    /// Persists active theme, Do Not Disturb, and notification duration to `/data/theme.cfg`.
+    /// Persists active theme, Do Not Disturb, notification duration, brightness, volume, and mute to `/data/theme.cfg`.
     public func SavePrefs() void {
         let fs BasaltFs? = _appFs
         if fs == nil {
@@ -206,7 +227,84 @@ public shared class ShellStateStore {
             NotificationSeconds
         }
         _cfgBuf[3] = uint8(48U + dur)
-        let _ = fs.WriteAllBytes("/data", "theme.cfg", _cfgBuf, 4)
+        let effBright = if Brightness < 10U {
+            10U
+        } else if Brightness > 100U {
+            100U
+        } else {
+            Brightness
+        }
+        _cfgBuf[4] = uint8(effBright)
+        _cfgBuf[5] = uint8(
+            if Volume > 100U {
+                100U
+            } else {
+                Volume
+            }
+        )
+        _cfgBuf[6] = if Muted {
+            49U
+        } else {
+            48U
+        }
+        let _ = fs.WriteAllBytes("/data", "theme.cfg", _cfgBuf, 7)
+    }
+
+    /// Queries live NIC and optional `SVC.WIFI` status over `SUP.DIR` without failing when Wi-Fi is absent.
+    /// @param dir Connected `SUP.DIR` session holding `net.client`.
+    /// @returns True when `NET.IP` answered `NetOpQueryNic`.
+    public func RefreshNetworkStatus(dir ServiceSession) bool {
+        NetNicKind = InputNetworkProtocol.NicKindNone
+        NetIpv4 = 0U
+        NetworkEnabled = false
+        var ok = false
+        var netSvc ServiceSession? = nil
+        if ServiceSession.Connect(dir, InputNetworkProtocol.ServiceTagNetIp, out netSvc) == SipServiceProtocol.RpcOk &&
+            netSvc != nil {
+            let r0 = netSvc.Call(InputNetworkProtocol.NetOpQueryNic, 0U, 0UL)
+            let r1 = netSvc.Call(InputNetworkProtocol.NetOpQueryNic, 0U, 1UL)
+            if r0.IsOk {
+                NetIpv4 = uint32(r0.Res2 & 0xFFFFFFFFUL)
+                ok = true
+            }
+            if r1.IsOk {
+                NetNicKind = uint32(r1.Res0 & 0xFFFFFFFFUL)
+            }
+            NetworkEnabled = NetNicKind != InputNetworkProtocol.NicKindNone && NetIpv4 != 0U
+            netSvc.Dispose()
+        }
+        WifiInstalled = false
+        WifiState = 0U
+        var wifiSvc ServiceSession? = nil
+        if ServiceSession.Connect(
+            dir,
+            InputNetworkProtocol.ServiceTagSvcWifi,
+            out wifiSvc
+        ) == SipServiceProtocol.RpcOk &&
+            wifiSvc != nil {
+            let wReply = wifiSvc.Call(1U)
+            if wReply.IsOk {
+                WifiInstalled = true
+                WifiState = uint32((wReply.Res0 >> 8) & 0xFFUL)
+            }
+            wifiSvc.Dispose()
+        }
+        return ok
+    }
+
+    /// Triggers a DHCPv4 renewal on `NET.IP` and refreshes cached network status.
+    /// @param dir Connected `SUP.DIR` session holding `net.client`.
+    /// @returns True when DHCP succeeded.
+    public func RenewDhcp(dir ServiceSession) bool {
+        var ok = false
+        var netSvc ServiceSession? = nil
+        if ServiceSession.Connect(dir, InputNetworkProtocol.ServiceTagNetIp, out netSvc) == SipServiceProtocol.RpcOk &&
+            netSvc != nil {
+            ok = netSvc.Call(InputNetworkProtocol.NetOpDhcpConfigure).IsOk
+            netSvc.Dispose()
+        }
+        let _ = RefreshNetworkStatus(dir)
+        return ok
     }
 
     /// Queries installed `KindApp` packages from `SUP.DIR` and registers any new entries into the launcher catalog.

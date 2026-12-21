@@ -699,6 +699,15 @@ namespace Basalt.Kernel.Tests
             Assert(SipServiceProtocol.DirFlagRunAppDetached == 1U, "DirFlagRunAppDetached mismatch");
             Assert(SipServiceProtocol.SysCtrlQueryUtcClock == 8UL, "SysCtrlQueryUtcClock mismatch");
             Assert(SipServiceProtocol.RpcErrBusy == -28, "RpcErrBusy mismatch");
+            Assert(InputNetworkProtocol.ServiceTagSvcWifi == 0x494649572E435653UL, "ServiceTagSvcWifi mismatch");
+            Assert(VulkanCapsuleProtocol.CompOpSetPointerCapture == 30U && VulkanCapsuleProtocol.CompOpPingClient == 31U && VulkanCapsuleProtocol.CompOpSetBrightness == 32U, "CompOp session/recovery mismatch");
+            Assert(VulkanCapsuleProtocol.CompEventPointerRelative == 15U && VulkanCapsuleProtocol.CompEventCaptureChanged == 16U && VulkanCapsuleProtocol.CompEventPing == 17U, "CompEvent session/recovery mismatch");
+            var relEv = new BasaltWindowEvent(2U, VulkanCapsuleProtocol.CompEventPointerRelative, unchecked((uint)-5), 12U, 1U, 0U, 123UL);
+            Assert(relEv.DeltaX == -5 && relEv.DeltaY == 12, "BasaltWindowEvent DeltaX/DeltaY mismatch");
+            var capEv = new BasaltWindowEvent(2U, VulkanCapsuleProtocol.CompEventCaptureChanged, 1U, 0U, 0U, 0U, 124UL);
+            Assert(capEv.IsCaptured, "BasaltWindowEvent IsCaptured mismatch");
+            var pingEv = new BasaltWindowEvent(2U, VulkanCapsuleProtocol.CompEventPing, 77U, 0U, 0U, 0U, 125UL);
+            Assert(pingEv.PingNonce == 77U, "BasaltWindowEvent PingNonce mismatch");
 
             UtcWallClock.AnchorFromBootstrap(1797860000UL, 1000UL, 2000000000UL, UtcWallClock.SourceUefiRtc);
             Assert(UtcWallClock.IsAnchored() && UtcWallClock.BootUtcSeconds == 1797860000UL && UtcWallClock.SourceFlags == UtcWallClock.SourceUefiRtc, "UtcWallClock.AnchorFromBootstrap mismatch");
