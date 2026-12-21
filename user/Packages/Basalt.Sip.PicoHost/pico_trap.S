@@ -97,6 +97,7 @@
 .extern PicoDx12_StubOk
 .extern PicoDx12_StubVoid
 .extern PicoDxgi_EnumAdapters1
+.extern PicoDxgiAdapter_GetDesc
 .extern PicoDxgiAdapter_GetDesc1
 .extern PicoDxgi_CreateSwapChainForHwnd
 .extern PicoDxgiSwap_Present
@@ -1086,7 +1087,7 @@ PicoVt_IDXGIAdapter1:
     .quad PicoDx12_StubOk
     .quad PicoDx12_StubOk
     .quad PicoDx12_StubOk
-    .quad PicoDxgiAdapter_GetDesc1
+    .quad PicoDxgiAdapter_GetDesc
     .quad PicoDx12_StubOk
     .quad PicoDxgiAdapter_GetDesc1
 
