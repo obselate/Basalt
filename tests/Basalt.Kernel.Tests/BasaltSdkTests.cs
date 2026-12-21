@@ -496,6 +496,25 @@ namespace Basalt.Kernel.Tests
             }
             Assert(fullPixels > 20, $"AA text must emit foreground stroke pixels (got {fullPixels})");
             Assert(aaPixels > 0, "AA text on diagonal glyphs AX must emit intermediate anti-aliased pixels");
+
+            uint[] byteBufCanvas = new uint[32 * 24];
+            for (int i = 0; i < byteBufCanvas.Length; i++)
+            {
+                byteBufCanvas[i] = bg;
+            }
+            byte[] asciiBytes = [(byte)'A', (byte)'X'];
+            BasaltDesktopCanvas.DrawTextAa(byteBufCanvas, 32U, 24U, 2, 2, asciiBytes, 0, 2, 0xFFFFFFFFU, scale: 2U);
+            for (int i = 0; i < textBuf.Length; i++)
+            {
+                Assert(byteBufCanvas[i] == textBuf[i], $"Byte-slice DrawTextAa pixel {i} mismatch");
+            }
+
+            BasaltDesktopWire.PackTitleAscii("SAMPLE.GUI", out ulong wt0, out ulong wt1);
+            var winInfo = new BasaltWindowInfo(3U, 80U, 90U, 360U, 220U, 10U, 0U, true, wt0, wt1);
+            byte[] decodedTitle = new byte[16];
+            int decodedLen = winInfo.CopyTitleAscii(decodedTitle, 0, 16);
+            Assert(decodedLen == 10 && decodedTitle[0] == (byte)'S' && decodedTitle[9] == (byte)'I', "BasaltWindowInfo.CopyTitleAscii mismatch");
+            Assert(!winInfo.IsChromeless && winInfo.IsFocused && winInfo.WindowId == 3U, "BasaltWindowInfo fields mismatch");
         }
 
         /// <summary>Verifies `basalt-sdk` template scaffolding, `basalt.pkg.json` validation, hybrid keygen, and deterministic `.bpkg` v2 packing and re-signing.</summary>

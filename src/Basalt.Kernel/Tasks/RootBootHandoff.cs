@@ -477,15 +477,18 @@ namespace Basalt.Kernel.Tasks
                     txLen = 256UL;
                 }
                 byte* ioBuf = ((byte*)_persistentResultPtr) + 0x400;
+                ulong rxCount = 0UL;
                 if (txLen > 0UL)
                 {
                     ArchHal.SerialWriteAsciiBuffer(ioBuf, (int)txLen);
                 }
-                ulong rxCount = 0UL;
-                while (rxCount < 24UL && ArchHal.TryReadSerialByte(out byte rxByte))
+                else
                 {
-                    ioBuf[rxCount] = rxByte;
-                    rxCount++;
+                    while (rxCount < 24UL && ArchHal.TryReadSerialByte(out byte rxByte))
+                    {
+                        ioBuf[rxCount] = rxByte;
+                        rxCount++;
+                    }
                 }
                 CpuNative.VolatileWriteU64(_persistentResultPtr + 47, rxCount);
                 CpuNative.VolatileWriteU64(_persistentResultPtr + 48, 0UL);

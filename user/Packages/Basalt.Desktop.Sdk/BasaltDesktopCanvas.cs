@@ -325,7 +325,7 @@ namespace Basalt.Desktop.Sdk
             uint colorBgra,
             uint scale = 1U)
         {
-            if (pixels == null || string.IsNullOrEmpty(text) || surfaceWidth == 0U || surfaceHeight == 0U)
+            if (pixels == null || text == null || text.Length == 0 || surfaceWidth == 0U || surfaceHeight == 0U)
             {
                 return;
             }
@@ -354,6 +354,58 @@ namespace Basalt.Desktop.Sdk
             }
         }
 
+        /// <summary>Draws anti-aliased ASCII text from a byte buffer slice into a managed BGRA8888 pixel array without allocating strings.</summary>
+        /// <param name="pixels">Destination tightly packed BGRA8888 pixel array.</param>
+        /// <param name="surfaceWidth">Surface width in pixels.</param>
+        /// <param name="surfaceHeight">Surface height in pixels.</param>
+        /// <param name="x">Left pixel X coordinate for the first glyph.</param>
+        /// <param name="y">Top pixel Y coordinate for the glyph baseline box.</param>
+        /// <param name="ascii">Source ASCII byte buffer.</param>
+        /// <param name="offset">Starting byte index inside <paramref name="ascii"/>.</param>
+        /// <param name="length">Number of ASCII bytes to render.</param>
+        /// <param name="colorBgra">32-bit B8G8R8A8 foreground text color.</param>
+        /// <param name="scale">Integer scale factor (1 or 2).</param>
+        public static void DrawTextAa(
+            uint[] pixels,
+            uint surfaceWidth,
+            uint surfaceHeight,
+            int x,
+            int y,
+            byte[] ascii,
+            int offset,
+            int length,
+            uint colorBgra,
+            uint scale = 1U)
+        {
+            if (pixels == null || ascii == null || offset < 0 || length <= 0 || offset >= ascii.Length || surfaceWidth == 0U || surfaceHeight == 0U)
+            {
+                return;
+            }
+            if ((ulong)pixels.Length < ((ulong)surfaceWidth * (ulong)surfaceHeight))
+            {
+                return;
+            }
+            uint effScale = scale >= 2U ? 2U : 1U;
+            uint cellAdvance = 6U * effScale;
+            uint colorA = (colorBgra >> 24) & 0xFFU;
+            if (colorA == 0U)
+            {
+                return;
+            }
+            int avail = ascii.Length - offset;
+            int count = length < avail ? length : avail;
+            int cursorX = x;
+            for (int i = 0; i < count; i++)
+            {
+                ulong bits = GlyphBits5x7((char)ascii[offset + i]);
+                if (bits != 0UL)
+                {
+                    RasterizeGlyphToArray(pixels, surfaceWidth, surfaceHeight, cursorX, y, bits, colorBgra, colorA, effScale);
+                }
+                cursorX += (int)cellAdvance;
+            }
+        }
+
         /// <summary>Draws anti-aliased ASCII text using a standalone 5x7 vector-smoothed glyph rasterizer into an owned <see cref="BasaltWindow"/> surface.</summary>
         /// <param name="window">Target window with an owned writable pixel buffer.</param>
         /// <param name="x">Left pixel X coordinate for the first glyph.</param>
@@ -369,7 +421,7 @@ namespace Basalt.Desktop.Sdk
             uint colorBgra,
             uint scale = 1U)
         {
-            if (window == null || window.PixelBufferAddress == 0UL || string.IsNullOrEmpty(text))
+            if (window == null || window.PixelBufferAddress == 0UL || text == null || text.Length == 0)
             {
                 return;
             }
@@ -385,6 +437,51 @@ namespace Basalt.Desktop.Sdk
             for (int i = 0; i < text.Length; i++)
             {
                 ulong bits = GlyphBits5x7(text[i]);
+                if (bits != 0UL)
+                {
+                    RasterizeGlyphToWindow(window, cursorX, y, bits, colorBgra, colorA, effScale);
+                }
+                cursorX += (int)cellAdvance;
+            }
+            BasaltAbi.MemoryFence();
+        }
+
+        /// <summary>Draws anti-aliased ASCII text from a byte buffer slice into an owned <see cref="BasaltWindow"/> surface without allocating strings.</summary>
+        /// <param name="window">Target window with an owned writable pixel buffer.</param>
+        /// <param name="x">Left pixel X coordinate for the first glyph.</param>
+        /// <param name="y">Top pixel Y coordinate for the glyph baseline box.</param>
+        /// <param name="ascii">Source ASCII byte buffer.</param>
+        /// <param name="offset">Starting byte index inside <paramref name="ascii"/>.</param>
+        /// <param name="length">Number of ASCII bytes to render.</param>
+        /// <param name="colorBgra">32-bit B8G8R8A8 foreground text color.</param>
+        /// <param name="scale">Integer scale factor (1 or 2).</param>
+        public static void DrawTextAa(
+            BasaltWindow window,
+            int x,
+            int y,
+            byte[] ascii,
+            int offset,
+            int length,
+            uint colorBgra,
+            uint scale = 1U)
+        {
+            if (window == null || window.PixelBufferAddress == 0UL || ascii == null || offset < 0 || length <= 0 || offset >= ascii.Length)
+            {
+                return;
+            }
+            uint effScale = scale >= 2U ? 2U : 1U;
+            uint cellAdvance = 6U * effScale;
+            uint colorA = (colorBgra >> 24) & 0xFFU;
+            if (colorA == 0U)
+            {
+                return;
+            }
+            int avail = ascii.Length - offset;
+            int count = length < avail ? length : avail;
+            int cursorX = x;
+            for (int i = 0; i < count; i++)
+            {
+                ulong bits = GlyphBits5x7((char)ascii[offset + i]);
                 if (bits != 0UL)
                 {
                     RasterizeGlyphToWindow(window, cursorX, y, bits, colorBgra, colorA, effScale);

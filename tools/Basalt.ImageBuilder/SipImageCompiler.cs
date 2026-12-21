@@ -264,7 +264,6 @@ namespace Basalt.ImageBuilder
             string[] desktopInputs = [basaltSdkAbiDll, basaltSdkDll, desktopSdkDll];
             string[] baseInputs = [basaltSdkAbiDll, basaltSdkDll, baseInternalDll];
             string[] consoleInputs = [basaltSdkAbiDll, basaltSdkDll, baseInternalDll, consoleCoreDll];
-            string[] shellInputs = [basaltSdkAbiDll, basaltSdkDll, baseInternalDll, consoleCoreDll, desktopSdkDll];
 
             string supDll = Path.Combine(repoRoot, "user", "Base", "Basalt.Sip.Supervisor", "bin", "Release", "net11.0", "Basalt.Sip.Supervisor.dll");
             string supObj = Path.Combine(objDir, "Basalt.Sip.Supervisor.obj");
@@ -398,7 +397,7 @@ namespace Basalt.ImageBuilder
                 repoRoot,
                 ilcPath,
                 shellDll,
-                shellInputs,
+                desktopInputs,
                 sipHeapDll,
                 sipRuntimeDll,
                 zeroCoreDll,

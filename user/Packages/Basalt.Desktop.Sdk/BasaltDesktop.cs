@@ -216,6 +216,130 @@ namespace Basalt.Desktop.Sdk
                 reply.Res3);
     }
 
+    /// <summary>Read-only metadata record describing one active `UI.COMP` window returned by <see cref="BasaltDesktopSession.ListWindows"/>.</summary>
+    public readonly struct BasaltWindowInfo
+    {
+        /// <summary>Byte stride of each serialized window descriptor record written by `CompOpListWindows`.</summary>
+        public const ulong WireRecordBytes = 64UL;
+
+        /// <summary>One-based compositor window identifier.</summary>
+        public readonly uint WindowId;
+
+        /// <summary>Current desktop X coordinate in pixels.</summary>
+        public readonly uint X;
+
+        /// <summary>Current desktop Y coordinate in pixels.</summary>
+        public readonly uint Y;
+
+        /// <summary>Current client width in pixels.</summary>
+        public readonly uint Width;
+
+        /// <summary>Current client height in pixels.</summary>
+        public readonly uint Height;
+
+        /// <summary>Current Z-order layer priority.</summary>
+        public readonly uint ZOrder;
+
+        /// <summary>Window creation flags (such as `VulkanCapsuleProtocol.WindowFlagChromeless`).</summary>
+        public readonly uint Flags;
+
+        /// <summary>True when this window currently holds compositor keyboard focus.</summary>
+        public readonly bool IsFocused;
+
+        /// <summary>First 8 bytes of the inline ASCII window title packed little-endian.</summary>
+        public readonly ulong Title0;
+
+        /// <summary>Second 8 bytes of the inline ASCII window title packed little-endian.</summary>
+        public readonly ulong Title1;
+
+        /// <summary>Initializes a new decoded compositor window metadata record.</summary>
+        /// <param name="windowId">One-based window identifier.</param>
+        /// <param name="x">Desktop X coordinate.</param>
+        /// <param name="y">Desktop Y coordinate.</param>
+        /// <param name="width">Window width in pixels.</param>
+        /// <param name="height">Window height in pixels.</param>
+        /// <param name="zOrder">Z-order priority.</param>
+        /// <param name="flags">Window flags.</param>
+        /// <param name="isFocused">True when focused.</param>
+        /// <param name="title0">Inline ASCII title word 0.</param>
+        /// <param name="title1">Inline ASCII title word 1.</param>
+        public BasaltWindowInfo(
+            uint windowId,
+            uint x,
+            uint y,
+            uint width,
+            uint height,
+            uint zOrder,
+            uint flags,
+            bool isFocused,
+            ulong title0,
+            ulong title1)
+        {
+            WindowId = windowId;
+            X = x;
+            Y = y;
+            Width = width;
+            Height = height;
+            ZOrder = zOrder;
+            Flags = flags;
+            IsFocused = isFocused;
+            Title0 = title0;
+            Title1 = title1;
+        }
+
+        /// <summary>Gets a value indicating whether this window was created with `WindowFlagChromeless`.</summary>
+        public bool IsChromeless => (Flags & VulkanCapsuleProtocol.WindowFlagChromeless) != 0U;
+
+        /// <summary>Decodes one 64-byte `CompOpListWindows` record from Ring-3 virtual memory at <paramref name="recordAddr"/>.</summary>
+        /// <param name="recordAddr">Readable Ring-3 virtual address of the 64-byte descriptor record.</param>
+        /// <returns>Decoded <see cref="BasaltWindowInfo"/> value.</returns>
+        public static BasaltWindowInfo ReadFromMemory(ulong recordAddr)
+            => new BasaltWindowInfo(
+                BasaltAbi.ReadU32(recordAddr + 0x00UL),
+                BasaltAbi.ReadU32(recordAddr + 0x04UL),
+                BasaltAbi.ReadU32(recordAddr + 0x08UL),
+                BasaltAbi.ReadU32(recordAddr + 0x0CUL),
+                BasaltAbi.ReadU32(recordAddr + 0x10UL),
+                BasaltAbi.ReadU32(recordAddr + 0x14UL),
+                BasaltAbi.ReadU32(recordAddr + 0x18UL),
+                BasaltAbi.ReadU32(recordAddr + 0x1CUL) != 0U,
+                BasaltAbi.ReadU64(recordAddr + 0x20UL),
+                BasaltAbi.ReadU64(recordAddr + 0x28UL));
+
+        /// <summary>Copies the decoded inline ASCII title (up to 16 printable bytes) into <paramref name="destination"/>.</summary>
+        /// <param name="destination">Target byte buffer.</param>
+        /// <param name="offset">Starting write index in <paramref name="destination"/>.</param>
+        /// <param name="maxLength">Maximum bytes to write.</param>
+        /// <returns>Exact number of ASCII title bytes written.</returns>
+        public int CopyTitleAscii(byte[] destination, int offset, int maxLength)
+        {
+            if (destination == null || offset < 0 || maxLength <= 0 || offset >= destination.Length)
+            {
+                return 0;
+            }
+            int avail = destination.Length - offset;
+            int cap = maxLength < avail ? maxLength : avail;
+            if (cap > 16)
+            {
+                cap = 16;
+            }
+            int written = 0;
+            for (int i = 0; i < cap; i++)
+            {
+                byte ch = i < 8
+                    ? (byte)((Title0 >> (i * 8)) & 0xFFUL)
+                    : (byte)((Title1 >> ((i - 8) * 8)) & 0xFFUL);
+                if (ch == 0)
+                {
+                    break;
+                }
+                destination[offset + written] = (ch >= 32 && ch <= 126) ? ch : (byte)'?';
+                written++;
+            }
+            return written;
+        }
+    }
+
     /// <summary>Pure wire-encoding and geometry clamping helpers shared by <see cref="BasaltDesktopSession"/>, <see cref="BasaltWindow"/>, and host tests.</summary>
     public static class BasaltDesktopWire
     {
@@ -265,7 +389,7 @@ namespace Basalt.Desktop.Sdk
         {
             title0 = 0UL;
             title1 = 0UL;
-            if (string.IsNullOrEmpty(title))
+            if (title == null || title.Length == 0)
             {
                 return;
             }
@@ -1055,6 +1179,85 @@ namespace Basalt.Desktop.Sdk
                 return SipServiceProtocol.RpcErrInvalid;
             }
             return _session.Call(VulkanCapsuleProtocol.CompOpSetTheme, 0U, themeId).Status;
+        }
+
+        /// <summary>Queries active desktop window metadata via `CompOpListWindows` into <paramref name="destination"/> (requires privileged or shell capability).</summary>
+        /// <param name="destination">Caller-allocated array receiving decoded <see cref="BasaltWindowInfo"/> records.</param>
+        /// <param name="count">Receives the number of records written into <paramref name="destination"/>.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int ListWindows(BasaltWindowInfo[] destination, out int count)
+        {
+            count = 0;
+            if (_session == null || !_session.IsConnected || destination == null || destination.Length == 0)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            ulong va = BasaltVaAllocator.Allocate(4096UL);
+            if (va == 0UL)
+            {
+                return SipServiceProtocol.RpcErrNoSpace;
+            }
+            if (VmoBuffer.CreateAndMap(4096UL, va, MapProt.ReadWrite, out VmoBuffer listVmo) != BasaltStatus.Ok)
+            {
+                BasaltVaAllocator.Release(va, 4096UL);
+                return SipServiceProtocol.RpcErrNoSpace;
+            }
+            int status;
+            try
+            {
+                if (listVmo.Grant(CapRights.Read | CapRights.Write | CapRights.Map | CapRights.Transfer, out ulong grant) != BasaltStatus.Ok)
+                {
+                    return SipServiceProtocol.RpcErrDenied;
+                }
+                if (!_session.SendHandle(grant))
+                {
+                    _ = BasaltAbi.CapRevoke(grant, 1UL);
+                    return SipServiceProtocol.RpcErrPeerClosed;
+                }
+                RpcReply reply = _session.Call(VulkanCapsuleProtocol.CompOpListWindows);
+                status = reply.Status;
+                if (reply.IsOk)
+                {
+                    BasaltAbi.MemoryFence();
+                    ulong total = reply.Res0 > 64UL ? 64UL : reply.Res0;
+                    int limit = (int)total < destination.Length ? (int)total : destination.Length;
+                    for (int i = 0; i < limit; i++)
+                    {
+                        destination[i] = BasaltWindowInfo.ReadFromMemory(listVmo.MappedAddress + ((ulong)i * BasaltWindowInfo.WireRecordBytes));
+                    }
+                    count = limit;
+                }
+            }
+            finally
+            {
+                listVmo.Dispose();
+                BasaltVaAllocator.Release(va, 4096UL);
+            }
+            return status;
+        }
+
+        /// <summary>Focuses and raises <paramref name="windowId"/> in `UI.COMP`.</summary>
+        /// <param name="windowId">One-based window identifier.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int FocusWindow(uint windowId)
+        {
+            if (_session == null || !_session.IsConnected || windowId == 0U)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            return _session.Call(VulkanCapsuleProtocol.CompOpFocusWindow, 0U, windowId).Status;
+        }
+
+        /// <summary>Closes <paramref name="windowId"/> in `UI.COMP` (shell or owning client only).</summary>
+        /// <param name="windowId">One-based window identifier.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public int CloseWindow(uint windowId)
+        {
+            if (_session == null || !_session.IsConnected || windowId == 0U)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            return _session.Call(VulkanCapsuleProtocol.CompOpCloseWindow, 0U, windowId).Status;
         }
 
         /// <summary>Delivers a pointer position and button state update to `UI.COMP` for hit-testing, focus, and client event routing.</summary>

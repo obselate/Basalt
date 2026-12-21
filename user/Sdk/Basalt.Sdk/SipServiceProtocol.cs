@@ -635,6 +635,48 @@ namespace Basalt.Sip.Common
             return status;
         }
 
+        /// <summary>Attempts to dequeue one completed response slot from <paramref name="ringVaddr"/> without blocking.</summary>
+        /// <param name="ringVaddr">Mapped 4 KB session ring virtual base address.</param>
+        /// <param name="outStatus">Receives the signed RPC status code.</param>
+        /// <param name="outReqId">Receives the response correlation identifier.</param>
+        /// <param name="outRes0">Receives Res0.</param>
+        /// <param name="outRes1">Receives Res1.</param>
+        /// <param name="outRes2">Receives Res2.</param>
+        /// <param name="outRes3">Receives Res3.</param>
+        /// <returns>True when a pending response was dequeued and RespReadSeq advanced.</returns>
+        public static bool TryPopResponse(
+            ulong ringVaddr,
+            out int outStatus,
+            out ulong outReqId,
+            out ulong outRes0,
+            out ulong outRes1,
+            out ulong outRes2,
+            out ulong outRes3)
+        {
+            outStatus = 0;
+            outReqId = 0UL;
+            outRes0 = 0UL;
+            outRes1 = 0UL;
+            outRes2 = 0UL;
+            outRes3 = 0UL;
+            uint respRead = SipAbi.ReadU32(ringVaddr + 0x14UL);
+            uint respWrite = SipAbi.ReadU32(ringVaddr + 0x10UL);
+            if (respRead == respWrite)
+            {
+                return false;
+            }
+            SipAbi.MemoryFence();
+            ulong slot = ringVaddr + RespSlotsOffset + ((ulong)(respRead & RingSlotMask) * SlotStride);
+            outStatus = (int)SipAbi.ReadU32(slot + 0x00UL);
+            outReqId = SipAbi.ReadU64(slot + 0x08UL);
+            outRes0 = SipAbi.ReadU64(slot + 0x10UL);
+            outRes1 = SipAbi.ReadU64(slot + 0x18UL);
+            outRes2 = SipAbi.ReadU64(slot + 0x20UL);
+            outRes3 = SipAbi.ReadU64(slot + 0x28UL);
+            SipAbi.WriteU32(ringVaddr + 0x14UL, respRead + 1U);
+            return true;
+        }
+
         /// <summary>Attempts to dequeue one unread request slot from <paramref name="ringVaddr"/>.</summary>
         /// <param name="ringVaddr">Mapped 4 KB session ring virtual base address.</param>
         /// <param name="outOpCode">Receives the request opcode.</param>

@@ -425,6 +425,24 @@ namespace Basalt.Sdk
             return SipServiceProtocol.RpcOk;
         }
 
+        /// <summary>Reads the complete regular file at <paramref name="path"/> into <paramref name="destination"/> for ZeroCore G# and C# callers.</summary>
+        /// <param name="path">Absolute or relative file path.</param>
+        /// <param name="destination">Destination byte array.</param>
+        /// <param name="bytesRead">Receives exact bytes read.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public unsafe int ReadAllBytes(string path, byte[] destination, out int bytesRead)
+        {
+            bytesRead = 0;
+            if (destination == null || destination.Length == 0)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            fixed (byte* p = destination)
+            {
+                return ReadAllBytes(path, new Span<byte>(p, destination.Length), out bytesRead);
+            }
+        }
+
         /// <summary>Opens a streaming reader for the regular file at <paramref name="path"/>.</summary>
         /// <param name="path">Absolute or relative file path.</param>
         /// <param name="stream">Receives the open <see cref="BasaltFsReadStream"/> on success, or null.</param>
@@ -492,6 +510,28 @@ namespace Basalt.Sdk
                 return SipServiceProtocol.RpcErrInvalid;
             }
             return WriteAllBytes(dirStat.Inode, fileName, data);
+        }
+
+        /// <summary>Writes <paramref name="length"/> bytes from <paramref name="data"/> atomically to <paramref name="fileName"/> inside <paramref name="parentDirPath"/> for ZeroCore G# and C# callers.</summary>
+        /// <param name="parentDirPath">Path to existing parent directory.</param>
+        /// <param name="fileName">Leaf filename.</param>
+        /// <param name="data">Source byte array.</param>
+        /// <param name="length">Number of leading bytes from <paramref name="data"/> to write.</param>
+        /// <returns>Signed RPC status code (0 on success).</returns>
+        public unsafe int WriteAllBytes(string parentDirPath, string fileName, byte[] data, int length)
+        {
+            if (data == null || length < 0 || length > data.Length)
+            {
+                return SipServiceProtocol.RpcErrInvalid;
+            }
+            if (length == 0)
+            {
+                return WriteAllBytes(parentDirPath, fileName, new ReadOnlySpan<byte>(null, 0));
+            }
+            fixed (byte* p = data)
+            {
+                return WriteAllBytes(parentDirPath, fileName, new ReadOnlySpan<byte>(p, length));
+            }
         }
 
         /// <summary>Writes <paramref name="data"/> atomically to <paramref name="fileName"/> under <paramref name="parentInode"/>, using streaming chunks above 256 KB.</summary>

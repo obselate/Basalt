@@ -18,6 +18,5 @@
     <ProjectReference Include="..\..\Sdk\Basalt.Sdk\Basalt.Sdk.csproj" />
     <ProjectReference Include="..\Basalt.Desktop.Sdk\Basalt.Desktop.Sdk.csproj" />
     <ProjectReference Include="..\..\Sdk\Interop\Basalt.Sip.Heap\Basalt.Sip.Heap.csproj" />
-    <ProjectReference Include="..\..\Base\Basalt.ConsoleCore\Basalt.ConsoleCore.gsproj" />
   </ItemGroup>
 </Project>
