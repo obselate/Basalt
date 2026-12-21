@@ -197,18 +197,36 @@ public shared class VulkanUiPrimitives {
                                 BlendPixelSrcOver(dstAddr, borderBgra, effB)
                             }
                         } else {
-                            let fillPart = (fillA * innerCov) / 255U
-                            if fillPart > 0U {
-                                BlendPixelSrcOver(dstAddr, fillBgra, fillPart)
-                            }
                             let ringCov = if outerCov > innerCov {
                                 outerCov - innerCov
                             } else {
                                 0U
                             }
-                            let borderPart = (borderA * ringCov) / 255U
-                            if borderPart > 0U {
-                                BlendPixelSrcOver(dstAddr, borderBgra, borderPart)
+                            let fillWeight = fillA * innerCov
+                            let borderWeight = borderA * ringCov
+                            let totalWeight = fillWeight + borderWeight
+                            if totalWeight > 0U {
+                                let rawEffA = totalWeight / 255U
+                                let effA = if rawEffA > 255U {
+                                    255U
+                                } else {
+                                    rawEffA
+                                }
+                                if effA > 0U {
+                                    let mb = (
+                                        ((fillBgra & 0xFFU) * fillWeight) + ((borderBgra & 0xFFU) * borderWeight)
+                                    ) / totalWeight
+                                    let mg = (
+                                        (((fillBgra >> 8) & 0xFFU) * fillWeight) +
+                                            (((borderBgra >> 8) & 0xFFU) * borderWeight)
+                                    ) / totalWeight
+                                    let mr = (
+                                        (((fillBgra >> 16) & 0xFFU) * fillWeight) +
+                                            (((borderBgra >> 16) & 0xFFU) * borderWeight)
+                                    ) / totalWeight
+                                    let mixed = (effA << 24) | (mr << 16) | (mg << 8) | mb
+                                    BlendPixelSrcOver(dstAddr, mixed, effA)
+                                }
                             }
                         }
                     }
@@ -690,6 +708,396 @@ public shared class VulkanUiPrimitives {
         }
     }
 
+    /// Blits a scissor-clipped and scaled BGRA8888 source rectangle into the destination image using nearest or bilinear filtering and optional tint modulation.
+    /// @param srcBase Mapped readable virtual base address of the BGRA8888 source image.
+    /// @param srcW Source image width in pixels.
+    /// @param srcH Source image height in pixels.
+    /// @param srcStride Source image row stride in bytes.
+    /// @param dstBase Mapped writable virtual base address of the BGRA8888 destination image.
+    /// @param dstStride Destination image row stride in bytes.
+    /// @param scX0 Active scissor inclusive left X bound.
+    /// @param scY0 Active scissor inclusive top Y bound.
+    /// @param scX1 Active scissor exclusive right X bound.
+    /// @param scY1 Active scissor exclusive bottom Y bound.
+    /// @param blendMode Blend mode constant (VkBlendOpaque, VkBlendSrcOver, or VkBlendPremultiplied).
+    /// @param filterMode Filter mode constant (VkFilterNearest or VkFilterBilinear).
+    /// @param srcX Source rectangle left X coordinate.
+    /// @param srcY Source rectangle top Y coordinate.
+    /// @param inSrcW Source rectangle width in pixels.
+    /// @param inSrcH Source rectangle height in pixels.
+    /// @param dstX Signed destination rectangle left X coordinate.
+    /// @param dstY Signed destination rectangle top Y coordinate.
+    /// @param dstW Destination rectangle width in pixels.
+    /// @param dstH Destination rectangle height in pixels.
+    /// @param tintBgra Optional 32-bit B8G8R8A8 modulation color (0xFFFFFFFF for untinted).
+    public func BlitImageScaled(
+        srcBase uint64,
+        srcW uint32,
+        srcH uint32,
+        srcStride uint64,
+        dstBase uint64,
+        dstStride uint64,
+        scX0 uint32,
+        scY0 uint32,
+        scX1 uint32,
+        scY1 uint32,
+        blendMode uint32,
+        filterMode uint32,
+        srcX uint32,
+        srcY uint32,
+        inSrcW uint32,
+        inSrcH uint32,
+        dstX int32,
+        dstY int32,
+        dstW uint32,
+        dstH uint32,
+        tintBgra uint32
+    ) void {
+        if inSrcW == 0U ||
+            inSrcH == 0U ||
+            dstW == 0U ||
+            dstH == 0U ||
+            srcX >= srcW ||
+            srcY >= srcH ||
+            scX0 >= scX1 ||
+            scY0 >= scY1 {
+            return
+        }
+        let remSrcW = srcW - srcX
+        let copySrcW = if inSrcW > remSrcW {
+            remSrcW
+        } else {
+            inSrcW
+        }
+        let remSrcH = srcH - srcY
+        let copySrcH = if inSrcH > remSrcH {
+            remSrcH
+        } else {
+            inSrcH
+        }
+        if copySrcW == 0U || copySrcH == 0U {
+            return
+        }
+
+        let x0i = if int64(dstX) > int64(scX0) {
+            int64(dstX)
+        } else {
+            int64(scX0)
+        }
+        let y0i = if int64(dstY) > int64(scY0) {
+            int64(dstY)
+        } else {
+            int64(scY0)
+        }
+        let dxEnd = int64(dstX) + int64(dstW)
+        let dyEnd = int64(dstY) + int64(dstH)
+        let x1i = if dxEnd < int64(scX1) {
+            dxEnd
+        } else {
+            int64(scX1)
+        }
+        let y1i = if dyEnd < int64(scY1) {
+            dyEnd
+        } else {
+            int64(scY1)
+        }
+        if x0i >= x1i || y0i >= y1i {
+            return
+        }
+
+        let useTint = tintBgra != 0xFFFFFFFFU
+        let tintB = tintBgra & 0xFFU
+        let tintG = (tintBgra >> 8) & 0xFFU
+        let tintR = (tintBgra >> 16) & 0xFFU
+        let tintA = (tintBgra >> 24) & 0xFFU
+        if useTint && tintA == 0U && blendMode != VulkanCapsuleProtocol.VkBlendOpaque {
+            return
+        }
+
+        let bilinear = filterMode == VulkanCapsuleProtocol.VkFilterBilinear && (copySrcW > 1U || copySrcH > 1U)
+        let maxU256 = int64(copySrcW - 1U) * 256L
+        let maxV256 = int64(copySrcH - 1U) * 256L
+        let srcW64 = int64(copySrcW)
+        let srcH64 = int64(copySrcH)
+        let dstW64 = int64(dstW)
+        let dstH64 = int64(dstH)
+
+        var py = y0i
+        while py < y1i {
+            let dRow = dstBase + (uint64(py) * dstStride)
+            let localY = py - int64(dstY)
+            var sy0 uint64 = 0UL
+            var sy1 uint64 = 0UL
+            var fy uint32 = 0U
+            if bilinear {
+                var v256 = ((((localY * 2L) + 1L) * srcH64 * 128L) / dstH64) - 128L
+                if v256 < 0L {
+                    v256 = 0L
+                } else if v256 > maxV256 {
+                    v256 = maxV256
+                }
+                let vi = uint64(v256 >> 8)
+                fy = uint32(v256 & 255L)
+                sy0 = uint64(srcY) + vi
+                sy1 = if (vi + 1UL) < uint64(copySrcH) {
+                    sy0 + 1UL
+                } else {
+                    sy0
+                }
+            } else {
+                sy0 = uint64(srcY) + uint64((localY * srcH64) / dstH64)
+            }
+            let sRow0 = srcBase + (sy0 * srcStride)
+            let sRow1 = if bilinear {
+                srcBase + (sy1 * srcStride)
+            } else {
+                sRow0
+            }
+
+            var px = x0i
+            while px < x1i {
+                let localX = px - int64(dstX)
+                var sPx uint32 = 0U
+                if bilinear {
+                    var u256 = ((((localX * 2L) + 1L) * srcW64 * 128L) / dstW64) - 128L
+                    if u256 < 0L {
+                        u256 = 0L
+                    } else if u256 > maxU256 {
+                        u256 = maxU256
+                    }
+                    let ui = uint64(u256 >> 8)
+                    let fx = uint32(u256 & 255L)
+                    let sx0 = uint64(srcX) + ui
+                    let sx1 = if (ui + 1UL) < uint64(copySrcW) {
+                        sx0 + 1UL
+                    } else {
+                        sx0
+                    }
+                    let p00 = SipAbi.ReadU32(sRow0 + (sx0 * 4UL))
+                    let p10 = SipAbi.ReadU32(sRow0 + (sx1 * 4UL))
+                    let p01 = SipAbi.ReadU32(sRow1 + (sx0 * 4UL))
+                    let p11 = SipAbi.ReadU32(sRow1 + (sx1 * 4UL))
+                    sPx = SampleBilinear4(p00, p10, p01, p11, fx, fy)
+                } else {
+                    let sx = uint64(srcX) + uint64((localX * srcW64) / dstW64)
+                    sPx = SipAbi.ReadU32(sRow0 + (sx * 4UL))
+                }
+
+                if useTint {
+                    let mb = ((sPx & 0xFFU) * tintB) / 255U
+                    let mg = (((sPx >> 8) & 0xFFU) * tintG) / 255U
+                    let mr = (((sPx >> 16) & 0xFFU) * tintR) / 255U
+                    let ma = (((sPx >> 24) & 0xFFU) * tintA) / 255U
+                    sPx = (ma << 24) | (mr << 16) | (mg << 8) | mb
+                }
+
+                let dstAddr = dRow + (uint64(px) * 4UL)
+                if blendMode == VulkanCapsuleProtocol.VkBlendOpaque {
+                    SipAbi.WriteU32(dstAddr, sPx)
+                } else if blendMode == VulkanCapsuleProtocol.VkBlendPremultiplied {
+                    BlendPixelPremultiplied(dstAddr, sPx)
+                } else {
+                    let a = (sPx >> 24) & 0xFFU
+                    if a > 0U {
+                        BlendPixelSrcOver(dstAddr, sPx, a)
+                    }
+                }
+                px = px + 1L
+            }
+            py = py + 1L
+        }
+    }
+
+    /// Rasterizes a scissor-clipped anti-aliased round-cap line segment using exact fixed-point capsule distance.
+    /// @param dstBase Mapped writable virtual base address of the BGRA8888 target image.
+    /// @param dstStride Target image row stride in bytes.
+    /// @param scX0 Active scissor inclusive left X bound.
+    /// @param scY0 Active scissor inclusive top Y bound.
+    /// @param scX1 Active scissor exclusive right X bound.
+    /// @param scY1 Active scissor exclusive bottom Y bound.
+    /// @param x0 Start endpoint X coordinate in pixels.
+    /// @param y0 Start endpoint Y coordinate in pixels.
+    /// @param x1 End endpoint X coordinate in pixels.
+    /// @param y1 End endpoint Y coordinate in pixels.
+    /// @param thickness256 Stroke thickness in 1/256-pixel fixed-point units (256 = 1 px).
+    /// @param colorBgra 32-bit B8G8R8A8 stroke color including alpha.
+    public func DrawLine(
+        dstBase uint64,
+        dstStride uint64,
+        scX0 uint32,
+        scY0 uint32,
+        scX1 uint32,
+        scY1 uint32,
+        x0 int32,
+        y0 int32,
+        x1 int32,
+        y1 int32,
+        thickness256 uint32,
+        colorBgra uint32
+    ) void {
+        let colorA = (colorBgra >> 24) & 0xFFU
+        if colorA == 0U || thickness256 == 0U || scX0 >= scX1 || scY0 >= scY1 {
+            return
+        }
+        if x0 < -32768 ||
+            x0 > 32768 ||
+            y0 < -32768 ||
+            y0 > 32768 ||
+            x1 < -32768 ||
+            x1 > 32768 ||
+            y1 < -32768 ||
+            y1 > 32768 {
+            return
+        }
+
+        let clampedThick = if thickness256 < 64U {
+            64U
+        } else if thickness256 > 65536U {
+            65536U
+        } else {
+            thickness256
+        }
+        let rad256 = int64(clampedThick >> 1)
+        let padPx = (rad256 + 511L) / 256L
+
+        let minXRaw = (
+            if x0 < x1 {
+                int64(x0)
+            } else {
+                int64(x1)
+            }
+        ) - padPx
+        let maxXRaw = (
+            if x0 > x1 {
+                int64(x0)
+            } else {
+                int64(x1)
+            }
+        ) +
+            padPx +
+            1L
+        let minYRaw = (
+            if y0 < y1 {
+                int64(y0)
+            } else {
+                int64(y1)
+            }
+        ) - padPx
+        let maxYRaw = (
+            if y0 > y1 {
+                int64(y0)
+            } else {
+                int64(y1)
+            }
+        ) +
+            padPx +
+            1L
+
+        let x0i = if minXRaw > int64(scX0) {
+            minXRaw
+        } else {
+            int64(scX0)
+        }
+        let y0i = if minYRaw > int64(scY0) {
+            minYRaw
+        } else {
+            int64(scY0)
+        }
+        let x1i = if maxXRaw < int64(scX1) {
+            maxXRaw
+        } else {
+            int64(scX1)
+        }
+        let y1i = if maxYRaw < int64(scY1) {
+            maxYRaw
+        } else {
+            int64(scY1)
+        }
+        if x0i >= x1i || y0i >= y1i {
+            return
+        }
+
+        let ax256 = (int64(x0) * 256L) + 128L
+        let ay256 = (int64(y0) * 256L) + 128L
+        let dx = (int64(x1) - int64(x0)) * 256L
+        let dy = (int64(y1) - int64(y0)) * 256L
+        let lenSq = (dx * dx) + (dy * dy)
+
+        var py = y0i
+        while py < y1i {
+            let rowPtr = dstBase + (uint64(py) * dstStride)
+            let apy = ((py * 256L) + 128L) - ay256
+            var px = x0i
+            while px < x1i {
+                let apx = ((px * 256L) + 128L) - ax256
+                var qx = apx
+                var qy = apy
+                if lenSq > 0L {
+                    var dot = (apx * dx) + (apy * dy)
+                    if dot < 0L {
+                        dot = 0L
+                    } else if dot > lenSq {
+                        dot = lenSq
+                    }
+                    let t4096 = (dot * 4096L) / lenSq
+                    qx = apx - ((dx * t4096) >> 12)
+                    qy = apy - ((dy * t4096) >> 12)
+                }
+                let dist256 = int64(Isqrt64((uint64(qx * qx)) + (uint64(qy * qy)))) - rad256
+                let cov = SdfToCoverage255(dist256)
+                if cov > 0U {
+                    let effA = if colorA == 255U {
+                        cov
+                    } else {
+                        (colorA * cov) / 255U
+                    }
+                    if effA > 0U {
+                        BlendPixelSrcOver(rowPtr + (uint64(px) * 4UL), colorBgra, effA)
+                    }
+                }
+                px = px + 1L
+            }
+            py = py + 1L
+        }
+    }
+
+    /// Bilinearly interpolates four BGRA8888 texels using 8-bit fractional weights <paramref name="fx"/> and <paramref name="fy"/>.
+    /// @param p00 Top-left texel.
+    /// @param p10 Top-right texel.
+    /// @param p01 Bottom-left texel.
+    /// @param p11 Bottom-right texel.
+    /// @param fx Horizontal fraction in 0..255.
+    /// @param fy Vertical fraction in 0..255.
+    /// @returns Interpolated 32-bit B8G8R8A8 texel.
+    private func SampleBilinear4(p00 uint32, p10 uint32, p01 uint32, p11 uint32, fx uint32, fy uint32) uint32 {
+        let invFx = 256U - fx
+        let invFy = 256U - fy
+        let w00 = invFx * invFy
+        let w10 = fx * invFy
+        let w01 = invFx * fy
+        let w11 = fx * fy
+        let b = (((p00 & 0xFFU) * w00) + ((p10 & 0xFFU) * w10) + ((p01 & 0xFFU) * w01) + ((p11 & 0xFFU) * w11)) >> 16
+        let g = (
+            (((p00 >> 8) & 0xFFU) * w00) +
+                (((p10 >> 8) & 0xFFU) * w10) +
+                (((p01 >> 8) & 0xFFU) * w01) +
+                (((p11 >> 8) & 0xFFU) * w11)
+        ) >> 16
+        let r = (
+            (((p00 >> 16) & 0xFFU) * w00) +
+                (((p10 >> 16) & 0xFFU) * w10) +
+                (((p01 >> 16) & 0xFFU) * w01) +
+                (((p11 >> 16) & 0xFFU) * w11)
+        ) >> 16
+        let a = (
+            (((p00 >> 24) & 0xFFU) * w00) +
+                (((p10 >> 24) & 0xFFU) * w10) +
+                (((p01 >> 24) & 0xFFU) * w01) +
+                (((p11 >> 24) & 0xFFU) * w11)
+        ) >> 16
+        return (a << 24) | (r << 16) | (g << 8) | b
+    }
+
     /// Evaluates the signed distance to a rounded box in 8-bit fixed-point (256 = 1 pixel).
     /// @param qx Horizontal distance from corner center in 1/256 px units.
     /// @param qy Vertical distance from corner center in 1/256 px units.
@@ -742,21 +1150,91 @@ public shared class VulkanUiPrimitives {
         }
     }
 
-    /// Blends a single BGRA8888 source pixel over <paramref name="dstAddr"/> using straight-alpha SrcOver with effective alpha <paramref name="alpha"/>.
+    /// Blends a single BGRA8888 source pixel over <paramref name="dstAddr"/> using Porter-Duff straight-alpha SrcOver with effective alpha <paramref name="alpha"/>.
     /// @param dstAddr Writable destination pixel virtual address.
     /// @param srcBgra Packed 32-bit B8G8R8A8 source color.
     /// @param alpha Effective source alpha in the range 1..255.
-    private func BlendPixelSrcOver(dstAddr uint64, srcBgra uint32, alpha uint32) void {
+    public func BlendPixelSrcOver(dstAddr uint64, srcBgra uint32, alpha uint32) void {
         if alpha >= 255U {
             SipAbi.WriteU32(dstAddr, 0xFF000000U | srcBgra)
             return
         }
         let dPx = SipAbi.ReadU32(dstAddr)
+        let dA = (dPx >> 24) & 0xFFU
+        if dA == 255U {
+            let invA = 255U - alpha
+            let ob = (((srcBgra & 0xFFU) * alpha) + ((dPx & 0xFFU) * invA)) / 255U
+            let og = ((((srcBgra >> 8) & 0xFFU) * alpha) + (((dPx >> 8) & 0xFFU) * invA)) / 255U
+            let orv = ((((srcBgra >> 16) & 0xFFU) * alpha) + (((dPx >> 16) & 0xFFU) * invA)) / 255U
+            SipAbi.WriteU32(dstAddr, 0xFF000000U | (orv << 16) | (og << 8) | ob)
+            return
+        }
+        if dA == 0U {
+            SipAbi.WriteU32(dstAddr, (alpha << 24) | (srcBgra & 0x00FFFFFFU))
+            return
+        }
         let invA = 255U - alpha
-        let ob = (((srcBgra & 0xFFU) * alpha) + ((dPx & 0xFFU) * invA)) / 255U
-        let og = ((((srcBgra >> 8) & 0xFFU) * alpha) + (((dPx >> 8) & 0xFFU) * invA)) / 255U
-        let orv = ((((srcBgra >> 16) & 0xFFU) * alpha) + (((dPx >> 16) & 0xFFU) * invA)) / 255U
-        SipAbi.WriteU32(dstAddr, 0xFF000000U | (orv << 16) | (og << 8) | ob)
+        let dWeight = (dA * invA) / 255U
+        let rawOutA = alpha + dWeight
+        if rawOutA == 0U {
+            SipAbi.WriteU32(dstAddr, 0U)
+            return
+        }
+        let outA = if rawOutA > 255U {
+            255U
+        } else {
+            rawOutA
+        }
+        let ob = (((srcBgra & 0xFFU) * alpha) + ((dPx & 0xFFU) * dWeight)) / rawOutA
+        let og = ((((srcBgra >> 8) & 0xFFU) * alpha) + (((dPx >> 8) & 0xFFU) * dWeight)) / rawOutA
+        let orv = ((((srcBgra >> 16) & 0xFFU) * alpha) + (((dPx >> 16) & 0xFFU) * dWeight)) / rawOutA
+        SipAbi.WriteU32(dstAddr, (outA << 24) | (orv << 16) | (og << 8) | ob)
+    }
+
+    /// Blends a single premultiplied BGRA8888 source pixel over <paramref name="dstAddr"/> while preserving Porter-Duff destination alpha.
+    /// @param dstAddr Writable destination pixel virtual address.
+    /// @param srcBgra Packed 32-bit premultiplied B8G8R8A8 source pixel.
+    public func BlendPixelPremultiplied(dstAddr uint64, srcBgra uint32) void {
+        let a = (srcBgra >> 24) & 0xFFU
+        if a == 255U {
+            SipAbi.WriteU32(dstAddr, srcBgra)
+            return
+        }
+        if a == 0U && (srcBgra & 0x00FFFFFFU) == 0U {
+            return
+        }
+        let dPx = SipAbi.ReadU32(dstAddr)
+        let dA = (dPx >> 24) & 0xFFU
+        let invA = 255U - a
+        let obRaw = (srcBgra & 0xFFU) + (((dPx & 0xFFU) * invA) / 255U)
+        let ogRaw = ((srcBgra >> 8) & 0xFFU) + ((((dPx >> 8) & 0xFFU) * invA) / 255U)
+        let orRaw = ((srcBgra >> 16) & 0xFFU) + ((((dPx >> 16) & 0xFFU) * invA) / 255U)
+        let ob = if obRaw > 255U {
+            255U
+        } else {
+            obRaw
+        }
+        let og = if ogRaw > 255U {
+            255U
+        } else {
+            ogRaw
+        }
+        let orv = if orRaw > 255U {
+            255U
+        } else {
+            orRaw
+        }
+        let oaRaw = if dA == 255U {
+            255U
+        } else {
+            a + ((dA * invA) / 255U)
+        }
+        let oa = if oaRaw > 255U {
+            255U
+        } else {
+            oaRaw
+        }
+        SipAbi.WriteU32(dstAddr, (oa << 24) | (orv << 16) | (og << 8) | ob)
     }
 
     /// Computes the exact integer floor square root of an unsigned 64-bit integer.

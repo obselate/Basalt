@@ -60,6 +60,9 @@ namespace Basalt.Sip.Common
         /// <summary>RPC status code indicating success.</summary>
         public const int RpcOk = 0;
 
+        /// <summary>Sentinel status returned by a service handler when the reply will be sent asynchronously later via <c>TrySendReply</c>.</summary>
+        public const int RpcDeferred = 0x7FFFFFFF;
+
         /// <summary>RPC status code indicating invalid arguments or malformed request.</summary>
         public const int RpcErrInvalid = -1;
 

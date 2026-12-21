@@ -55,6 +55,13 @@ namespace Basalt.Sample.DesktopApp
                 return 4;
             }
 
+            int gpuCheck = RunGpuVkPrimitivesCheck(app);
+            if (gpuCheck != 0)
+            {
+                desktop.Dispose();
+                return gpuCheck;
+            }
+
             try
             {
                 if (desktop.QueryDesktopGeometry(out BasaltDesktopGeometry geom) != SipServiceProtocol.RpcOk ||
@@ -138,6 +145,243 @@ namespace Basalt.Sample.DesktopApp
             }
 
             return 0;
+        }
+
+        /// <summary>Verifies unprivileged `ui.window` offscreen `GPU.VK` rendering (scissor stack, rounded border, scaled bilinear blit, AA line, transparent alpha) and cross-session deferred timeline sync.</summary>
+        /// <param name="app">Attached foreground `KindApp` runtime context.</param>
+        /// <returns>Zero on success, or a non-zero diagnostic error code.</returns>
+        private static int RunGpuVkPrimitivesCheck(BasaltApp app)
+        {
+            if (BasaltGpuSession.Connect(app.Directory, out BasaltGpuSession gpu) != SipServiceProtocol.RpcOk || gpu == null)
+            {
+                app.WriteLine("ERR: GPU.VK connect failed");
+                return 20;
+            }
+            BasaltGpuSession gpu2 = null;
+            BasaltGpuCommandBuffer cmd = null;
+            BasaltGpuTimeline tlA = null;
+            BasaltGpuTimeline tlRo = null;
+            VmoBuffer srcVmo = null;
+            VmoBuffer dstVmo = null;
+            ulong srcVa = 0UL;
+            ulong dstVa = 0UL;
+            uint srcImgId = 0U;
+            uint dstImgId = 0U;
+
+            try
+            {
+                if (gpu.CreateCommandBuffer(4096UL, out cmd) != SipServiceProtocol.RpcOk || cmd == null)
+                {
+                    app.WriteLine("ERR: GPU.VK CreateCommandBuffer failed");
+                    return 21;
+                }
+
+                ulong srcBytes = 4096UL;
+                ulong dstBytes = 16384UL;
+                srcVa = BasaltVaAllocator.Allocate(srcBytes);
+                dstVa = BasaltVaAllocator.Allocate(dstBytes);
+                if (srcVa == 0UL || dstVa == 0UL ||
+                    VmoBuffer.CreateAndMap(srcBytes, srcVa, MapProt.ReadWrite, out srcVmo) != BasaltStatus.Ok ||
+                    VmoBuffer.CreateAndMap(dstBytes, dstVa, MapProt.ReadWrite, out dstVmo) != BasaltStatus.Ok)
+                {
+                    app.WriteLine("ERR: GPU.VK VMO alloc failed");
+                    return 22;
+                }
+
+                for (uint y = 0U; y < 16U; y++)
+                {
+                    for (uint x = 0U; x < 16U; x++)
+                    {
+                        uint col = ((x + y) & 1U) == 0U ? 0xFF2080F0U : 0xFF80F020U;
+                        srcVmo.WriteUInt32(((ulong)y * 64UL) + ((ulong)x * 4UL), col);
+                    }
+                }
+                BasaltAbi.MemoryFence();
+
+                if (gpu.RegisterImage(srcVmo, 16U, 16U, 64U, writable: false, out srcImgId, out _) != SipServiceProtocol.RpcOk ||
+                    gpu.RegisterImage(dstVmo, 64U, 64U, 256U, writable: true, out dstImgId, out _) != SipServiceProtocol.RpcOk)
+                {
+                    app.WriteLine("ERR: GPU.VK RegisterImage failed");
+                    return 23;
+                }
+
+                if (gpu.PresentScanout(dstImgId, 0U, 0U, 64U, 64U, out _, out _) != SipServiceProtocol.RpcErrDenied)
+                {
+                    app.WriteLine("ERR: GPU.VK unprivileged PresentScanout was not denied");
+                    return 24;
+                }
+
+                if (gpu.CreateTimelineSemaphore(1UL, out tlA) != SipServiceProtocol.RpcOk || tlA == null)
+                {
+                    app.WriteLine("ERR: GPU.VK CreateTimelineSemaphore failed");
+                    return 25;
+                }
+
+                if (BasaltGpuSession.Connect(app.Directory, out gpu2) != SipServiceProtocol.RpcOk || gpu2 == null ||
+                    gpu2.ImportTimelineSemaphore(tlA.Vmo, writable: false, out tlRo) != SipServiceProtocol.RpcOk || tlRo == null)
+                {
+                    app.WriteLine("ERR: GPU.VK ImportTimelineSemaphore failed");
+                    return 26;
+                }
+
+                if (tlRo.Signal(2UL, out _) != SipServiceProtocol.RpcErrDenied)
+                {
+                    app.WriteLine("ERR: GPU.VK RO timeline signal was not denied");
+                    return 27;
+                }
+
+                if (tlRo.Wait(1UL, out ulong initObs) != SipServiceProtocol.RpcOk || initObs != 1UL)
+                {
+                    app.WriteLine("ERR: GPU.VK immediate timeline wait failed");
+                    return 28;
+                }
+
+                cmd.Reset();
+                bool recOk =
+                    cmd.BeginRendering(dstImgId, clear: true, 0x00000000U) &&
+                    cmd.PushScissor(4U, 4U, 56U, 56U) &&
+                    cmd.DrawRoundedRect(6, 6, 20U, 20U, 4U, 2U, 0x80204080U, 0xFFFFFFFFU) &&
+                    cmd.PushScissor(32U, 8U, 20U, 20U) &&
+                    cmd.ClearColorRect(0U, 0U, 64U, 64U, 0xFF102030U) &&
+                    cmd.PopScissor() &&
+                    cmd.BlitImageScaled(
+                        srcImgId,
+                        VulkanCapsuleProtocol.VkBlendOpaque,
+                        VulkanCapsuleProtocol.VkFilterBilinear,
+                        0U,
+                        0U,
+                        16U,
+                        16U,
+                        8,
+                        34,
+                        24U,
+                        24U,
+                        0xFFFFFFFFU) &&
+                    cmd.DrawLine(40, 36, 56, 52, 512U, 0xFF38BDF8U) &&
+                    cmd.PopScissor() &&
+                    cmd.EndRendering();
+                if (!recOk)
+                {
+                    app.WriteLine("ERR: GPU.VK command recording failed");
+                    return 29;
+                }
+
+                if (gpu.Submit(cmd, out ulong execCmds, out _, VulkanCapsuleProtocol.SubmitFlagSkipHash, tlA.TimelineId, 1UL, tlA.TimelineId, 2UL) != SipServiceProtocol.RpcOk ||
+                    execCmds != 10UL || tlA.ReadValue() != 2UL)
+                {
+                    app.WriteLine("ERR: GPU.VK Submit failed");
+                    return 30;
+                }
+
+                BasaltAbi.MemoryFence();
+                uint outsidePx = dstVmo.ReadUInt32((2UL * 256UL) + (2UL * 4UL));
+                uint roundInteriorPx = dstVmo.ReadUInt32((16UL * 256UL) + (16UL * 4UL));
+                uint scissorClearPx = dstVmo.ReadUInt32((10UL * 256UL) + (34UL * 4UL));
+                uint scaledPx = dstVmo.ReadUInt32((44UL * 256UL) + (18UL * 4UL));
+                uint lineMidPx = dstVmo.ReadUInt32((44UL * 256UL) + (48UL * 4UL));
+                if (outsidePx != 0U ||
+                    ((roundInteriorPx >> 24) & 0xFFU) != 0x80U ||
+                    scissorClearPx != 0xFF102030U ||
+                    ((scaledPx >> 24) & 0xFFU) != 0xFFU ||
+                    lineMidPx != 0xFF38BDF8U)
+                {
+                    app.WriteLine("ERR: GPU.VK rendered pixel verification failed");
+                    return 31;
+                }
+
+                if (SipServiceProtocol.SendRequestAndSignal(
+                    gpu2.Session.Endpoint,
+                    gpu2.Session.RingAddress,
+                    VulkanCapsuleProtocol.VkOpWaitTimeline,
+                    0U,
+                    777UL,
+                    tlRo.TimelineId,
+                    10UL,
+                    0UL,
+                    0UL,
+                    0UL,
+                    0UL) != SipServiceProtocol.RpcOk)
+                {
+                    app.WriteLine("ERR: GPU.VK deferred wait send failed");
+                    return 32;
+                }
+
+                if (gpu.QueryPhysicalDevice(out _) != SipServiceProtocol.RpcOk ||
+                    gpu.QueryPhysicalDevice(out _) != SipServiceProtocol.RpcOk)
+                {
+                    app.WriteLine("ERR: GPU.VK blocked while deferred wait was parked");
+                    return 35;
+                }
+
+                if (tlA.Signal(10UL, out ulong sigCur) != SipServiceProtocol.RpcOk || sigCur != 10UL)
+                {
+                    app.WriteLine("ERR: GPU.VK Signal(10) failed");
+                    return 33;
+                }
+
+                bool woke = false;
+                for (int spin = 0; spin < 200; spin++)
+                {
+                    if (SipServiceProtocol.TryPopResponse(
+                        gpu2.Session.RingAddress,
+                        out int st,
+                        out ulong reqId,
+                        out ulong res0,
+                        out _,
+                        out _,
+                        out _))
+                    {
+                        woke = st == SipServiceProtocol.RpcOk && reqId == 777UL && res0 == 10UL;
+                        break;
+                    }
+                    _ = BasaltAbi.WaitSetWait(0UL, gpu2.Session.Endpoint, 1UL, WaitMode.Any, 1_000_000UL, out _);
+                }
+                if (!woke)
+                {
+                    app.WriteLine("ERR: GPU.VK cross-session deferred timeline wakeup failed");
+                    return 34;
+                }
+
+                return 0;
+            }
+            finally
+            {
+                if (dstImgId != 0U)
+                {
+                    _ = gpu.UnregisterImage(dstImgId);
+                }
+                if (srcImgId != 0U)
+                {
+                    _ = gpu.UnregisterImage(srcImgId);
+                }
+                if (tlRo != null)
+                {
+                    tlRo.Dispose();
+                }
+                if (gpu2 != null)
+                {
+                    gpu2.Dispose();
+                }
+                if (tlA != null)
+                {
+                    tlA.Dispose();
+                }
+                if (cmd != null)
+                {
+                    cmd.Dispose();
+                }
+                if (dstVmo != null)
+                {
+                    dstVmo.Dispose();
+                    BasaltVaAllocator.Release(dstVa, 16384UL);
+                }
+                if (srcVmo != null)
+                {
+                    srcVmo.Dispose();
+                    BasaltVaAllocator.Release(srcVa, 4096UL);
+                }
+                gpu.Dispose();
+            }
         }
     }
 }

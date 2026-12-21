@@ -515,6 +515,24 @@ namespace Basalt.Kernel.Tests
             int decodedLen = winInfo.CopyTitleAscii(decodedTitle, 0, 16);
             Assert(decodedLen == 10 && decodedTitle[0] == (byte)'S' && decodedTitle[9] == (byte)'I', "BasaltWindowInfo.CopyTitleAscii mismatch");
             Assert(!winInfo.IsChromeless && winInfo.IsFocused && winInfo.WindowId == 3U, "BasaltWindowInfo fields mismatch");
+
+            Assert(RpcReply.Deferred.IsDeferred && !RpcReply.Deferred.IsOk, "RpcReply.Deferred sentinel mismatch");
+            Assert(!new RpcReply(0, 0UL, 0UL, 0UL, 0UL).IsDeferred, "RpcOk reply must not be deferred");
+            Assert(
+                VulkanCapsuleProtocol.VkOpSignalTimeline == 10U &&
+                VulkanCapsuleProtocol.VkOpWaitTimeline == 11U &&
+                VulkanCapsuleProtocol.VkOpImportTimelineSemaphore == 12U,
+                "Phase 4B timeline opcode range mismatch");
+            Assert(
+                VulkanCapsuleProtocol.VkCmdBlitImageScaled == 13U &&
+                VulkanCapsuleProtocol.VkCmdDrawLine == 14U &&
+                VulkanCapsuleProtocol.VkCmdPushScissor == 15U &&
+                VulkanCapsuleProtocol.VkCmdPopScissor == 16U,
+                "Phase 4B GPU command opcode range mismatch");
+            Assert(
+                VulkanCapsuleProtocol.VkFilterNearest == 0U &&
+                VulkanCapsuleProtocol.VkFilterBilinear == 1U,
+                "Phase 4B filter constant mismatch");
         }
 
         /// <summary>Verifies `basalt-sdk` template scaffolding, `basalt.pkg.json` validation, hybrid keygen, and deterministic `.bpkg` v2 packing and re-signing.</summary>

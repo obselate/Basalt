@@ -12,16 +12,34 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
     private const InitialClientCapacity int32 = 16
 
     /// Maximum concurrently registered Vulkan timeline semaphore VMOs.
-    private const MaxTimelines int32 = 64
+    private const MaxTimelines int32 = 256
 
-    /// Virtual mapping base for shared 4 KB Vulkan timeline semaphore VMOs (4 KB per semaphore).
-    private const TimelineBase uint64 = 0x0000008001300000UL
+    /// Maximum concurrently parked timeline waiters and deferred command submissions.
+    private const MaxPendingWaiters int32 = 64
+
+    /// Pending waiter kind indicating an empty slot.
+    private const WaitKindEmpty uint32 = 0U
+
+    /// Pending waiter kind indicating a deferred `VkOpWaitTimeline` request.
+    private const WaitKindWait uint32 = 1U
+
+    /// Pending waiter kind indicating a deferred `VkOpSubmitCommandBuffer` request.
+    private const WaitKindSubmit uint32 = 2U
 
     /// True once <see cref="ShutdownHardwareAndResources"/> has run cleanly.
     public var HardwareShutDown bool = false
 
     /// Initializes a new GPU.VK service request handler.
     public init() { }
+
+    /// Owning service host used to deliver deferred replies once timeline waits are satisfied.
+    private var _host BasaltServiceHost? = nil
+
+    /// Binds the owning <see cref="BasaltServiceHost"/> for deferred timeline reply delivery.
+    /// @param host Active service host instance.
+    public func SetHost(host BasaltServiceHost?) void {
+        _host = host
+    }
 
     /// Active leased VirtIO-GPU PCIe device wrapper, or nil when absent.
     private var _virtioPcie PcieDevice? = nil
@@ -45,13 +63,49 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
     private var _clientCmdBytes[]uint64 = [16]uint64{}
 
     /// Per-timeline semaphore active flags.
-    private var _tlActive[]uint32 = [64]uint32{}
+    private var _tlActive[]uint32 = [256]uint32{}
 
     /// Per-timeline semaphore owning client session indices.
-    private var _tlOwner[]int32 = [64]int32{}
+    private var _tlOwner[]int32 = [256]int32{}
 
     /// Per-timeline semaphore 4 KB shared VMO grants.
-    private var _tlVmo[]uint64 = [64]uint64{}
+    private var _tlVmo[]uint64 = [256]uint64{}
+
+    /// Per-timeline semaphore mapped virtual base addresses allocated via <see cref="BasaltVaAllocator"/>.
+    private var _tlAddr[]uint64 = [256]uint64{}
+
+    /// Per-timeline semaphore writable flags (1 when RW and signalable, 0 when RO wait-only).
+    private var _tlWritable[]uint32 = [256]uint32{}
+
+    /// Pending timeline waiter kind (0=empty, 1=wait, 2=deferred submit).
+    private var _waitKind[]uint32 = [64]uint32{}
+
+    /// Pending waiter owning client session slot.
+    private var _waitClientSlot[]int32 = [64]int32{}
+
+    /// Pending waiter original RPC request correlation ID.
+    private var _waitReqId[]uint64 = [64]uint64{}
+
+    /// Pending waiter one-based timeline identifier to monitor.
+    private var _waitTlId[]uint32 = [64]uint32{}
+
+    /// Pending waiter target 64-bit timeline counter threshold.
+    private var _waitTargetVal[]uint64 = [64]uint64{}
+
+    /// Deferred submit flags bitmask.
+    private var _waitSubmitFlags[]uint32 = [64]uint32{}
+
+    /// Deferred submit command byte offset within client command buffer.
+    private var _waitCmdOff[]uint64 = [64]uint64{}
+
+    /// Deferred submit command byte length.
+    private var _waitCmdLen[]uint64 = [64]uint64{}
+
+    /// Deferred submit optional signal timeline identifier.
+    private var _waitSigTlId[]uint32 = [64]uint32{}
+
+    /// Deferred submit optional signal value.
+    private var _waitSigVal[]uint64 = [64]uint64{}
 
     /// Cumulative presented frame count across all clients.
     private var _presentedFrames uint64 = 0UL
@@ -221,7 +275,9 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
                 r3 = (VirtioGpuDevice.MsixIrqCount << 32) | (VirtioGpuDevice.DmaCmdCount & 0xFFFFFFFFUL)
             }
         } else if op == VulkanCapsuleProtocol.VkOpQueryVendorGpu {
-            if !VendorPcieGpuDevice.IsActive {
+            if !IsScanoutAuthorized(request) {
+                status = SipServiceProtocol.RpcErrDenied
+            } else if !VendorPcieGpuDevice.IsActive {
                 status = SipServiceProtocol.RpcErrNotFound
             } else {
                 r0 = (uint64(VendorPcieGpuDevice.DeviceId) << 16) | uint64(VendorPcieGpuDevice.VendorId)
@@ -252,6 +308,7 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
                         stride,
                         fmt,
                         a2,
+                        IsScanoutAuthorized(request),
                         out imgId,
                         out iova
                     )
@@ -269,14 +326,45 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
             status = HandleRegisterCommandVmo(slot, ep, a0)
         } else if op == VulkanCapsuleProtocol.VkOpCreateTimelineSemaphore {
             var tlId uint32 = 0U
-            status = HandleCreateTimeline(slot, ep, a0, out tlId)
+            status = HandleCreateOrImportTimeline(slot, ep, a0, true, out tlId)
+            r0 = uint64(tlId)
+        } else if op == VulkanCapsuleProtocol.VkOpImportTimelineSemaphore {
+            var tlId uint32 = 0U
+            status = HandleCreateOrImportTimeline(slot, ep, 0UL, false, out tlId)
             r0 = uint64(tlId)
         } else if op == VulkanCapsuleProtocol.VkOpDestroyTimelineSemaphore {
             status = HandleDestroyTimeline(slot, uint32(a0 & 0xFFFFFFFFUL))
+        } else if op == VulkanCapsuleProtocol.VkOpSignalTimeline {
+            status = HandleSignalTimeline(slot, uint32(a0 & 0xFFFFFFFFUL), a1, out r0)
+        } else if op == VulkanCapsuleProtocol.VkOpWaitTimeline {
+            var deferred = false
+            status = HandleWaitTimeline(slot, request.RequestId, uint32(a0 & 0xFFFFFFFFUL), a1, out r0, out deferred)
+            if deferred {
+                return RpcReply.Deferred
+            }
         } else if op == VulkanCapsuleProtocol.VkOpSubmitCommandBuffer {
-            status = HandleSubmitCommandBuffer(slot, fl, a0, a1, a2, a3, out r0, out r1)
+            var deferred = false
+            status = HandleSubmitCommandBuffer(
+                slot,
+                request.RequestId,
+                fl,
+                a0,
+                a1,
+                a2,
+                a3,
+                out r0,
+                out r1,
+                out deferred
+            )
+            if deferred {
+                return RpcReply.Deferred
+            }
         } else if op == VulkanCapsuleProtocol.VkOpPresentScanout {
-            status = HandlePresentScanout(slot, a0, a1, a2, a3, n0, out r0, out r1, out r2, out r3)
+            if !IsScanoutAuthorized(request) {
+                status = SipServiceProtocol.RpcErrDenied
+            } else {
+                status = HandlePresentScanout(slot, a0, a1, a2, a3, n0, out r0, out r1, out r2, out r3)
+            }
         } else if op == VulkanCapsuleProtocol.VkOpInjectCrashForTest {
             if !request.IsPrivilegedCaller {
                 status = SipServiceProtocol.RpcErrDenied
@@ -300,9 +388,10 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
         return false
     }
 
-    /// Reclaims all registered images, timeline semaphores, and command buffers belonging to disconnected client <paramref name="clientSlot"/>.
+    /// Reclaims all pending waiters, registered images, timeline semaphores, and command buffers belonging to disconnected client <paramref name="clientSlot"/>.
     /// @param clientSlot Zero-based disconnected client session slot.
     public func OnClientDisconnected(clientSlot int32) void {
+        CancelWaitersForClient(clientSlot)
         VulkanCommandProcessor.UnregisterAllForSession(clientSlot)
         CloseAllTimelines(clientSlot)
         CloseClientCommandBuffer(clientSlot)
@@ -331,6 +420,7 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
             return
         }
         HardwareShutDown = true
+        CancelWaitersForClient(-1)
         var i int32 = 0
         while i < _cmdCap {
             CloseClientCommandBuffer(i)
@@ -519,13 +609,30 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
         return SipServiceProtocol.RpcOk
     }
 
-    /// Maps a client-transferred 4 KB Vulkan timeline semaphore VMO grant and initializes its counter.
+    /// Returns true when <paramref name="request"/> is authorized for hardware display scanout and vendor GPU telemetry.
+    /// @param request Decoded incoming GPU.VK client request.
+    /// @returns True for privileged Base OS callers or packages granted `PackageCapability.PciDisplay`.
+    private func IsScanoutAuthorized(request ServiceRequest) bool {
+        if request.IsPrivilegedCaller {
+            return true
+        }
+        return (request.CallerCapabilities & PackageCapability.PciDisplay) != PackageCapability.None
+    }
+
+    /// Maps a client-transferred 4 KB Vulkan timeline semaphore VMO grant via <see cref="BasaltVaAllocator"/>, optionally initializing its counter.
     /// @param slot Owning client session index.
     /// @param ep Client channel endpoint receiving the 4 KB VMO grant.
-    /// @param initialValue Initial monotonic 64-bit timeline counter value.
-    /// @param outTimelineId Receives the one-based timeline semaphore identifier (1..64).
+    /// @param initialValue Initial monotonic 64-bit timeline counter value (used only when <paramref name="initializeValue"/> is true).
+    /// @param initializeValue True for `VkOpCreateTimelineSemaphore` (requires RW and writes <paramref name="initialValue"/>), false for `VkOpImportTimelineSemaphore` (preserves current value and permits RO wait-only import).
+    /// @param outTimelineId Receives the one-based timeline semaphore identifier (1..256).
     /// @returns RpcOk on success, or a negative RPC error code.
-    private func HandleCreateTimeline(slot int32, ep uint64, initialValue uint64, out outTimelineId uint32) int32 {
+    private func HandleCreateOrImportTimeline(
+        slot int32,
+        ep uint64,
+        initialValue uint64,
+        initializeValue bool,
+        out outTimelineId uint32
+    ) int32 {
         outTimelineId = 0U
         var tlVmo uint64 = 0UL
         if !SipServiceProtocol.TryRecvHandleNonBlocking(ep, out tlVmo) {
@@ -546,25 +653,43 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
             return SipServiceProtocol.RpcErrNoSpace
         }
 
-        let mapAddr = TimelineBase + (uint64(idx) * 4096UL)
-        var mapped uint64 = 0UL
-        if SipAbi.VmoMap(0UL, tlVmo, mapAddr, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L {
+        let mapAddr = BasaltVaAllocator.Allocate(4096UL)
+        if mapAddr == 0UL {
             let _ = SipAbi.CapRevoke(tlVmo, 1UL)
-            return SipServiceProtocol.RpcErrDenied
+            return SipServiceProtocol.RpcErrNoSpace
+        }
+        var mapped uint64 = 0UL
+        var writable uint32 = 1U
+        if SipAbi.VmoMap(0UL, tlVmo, mapAddr, 0UL, 4096UL, SipAbi.ProtReadWrite, out mapped) != 0L {
+            if initializeValue {
+                BasaltVaAllocator.Release(mapAddr, 4096UL)
+                let _ = SipAbi.CapRevoke(tlVmo, 1UL)
+                return SipServiceProtocol.RpcErrDenied
+            }
+            writable = 0U
+            if SipAbi.VmoMap(0UL, tlVmo, mapAddr, 0UL, 4096UL, SipAbi.ProtRead, out mapped) != 0L {
+                BasaltVaAllocator.Release(mapAddr, 4096UL)
+                let _ = SipAbi.CapRevoke(tlVmo, 1UL)
+                return SipServiceProtocol.RpcErrDenied
+            }
         }
 
-        SipAbi.WriteU64(mapAddr + 0x00UL, initialValue)
-        SipAbi.MemoryFence()
+        if initializeValue {
+            SipAbi.WriteU64(mapAddr + 0x00UL, initialValue)
+            SipAbi.MemoryFence()
+        }
         _tlActive[idx] = 1U
         _tlOwner[idx] = slot
         _tlVmo[idx] = tlVmo
+        _tlAddr[idx] = mapAddr
+        _tlWritable[idx] = writable
         outTimelineId = uint32(idx + 1)
         return SipServiceProtocol.RpcOk
     }
 
-    /// Unmaps and closes one timeline semaphore slot owned by <paramref name="slot"/>.
+    /// Unmaps, releases VA, fails orphaned waiters, and closes one timeline semaphore slot owned by <paramref name="slot"/>.
     /// @param slot Calling client session index, or -1 for shutdown.
-    /// @param timelineId One-based timeline semaphore identifier (1..64).
+    /// @param timelineId One-based timeline semaphore identifier (1..256).
     /// @returns RpcOk on success, or a negative RPC error code.
     private func HandleDestroyTimeline(slot int32, timelineId uint32) int32 {
         if timelineId == 0U || timelineId > uint32(MaxTimelines) {
@@ -577,39 +702,119 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
         if slot >= 0 && _tlOwner[idx] != slot {
             return SipServiceProtocol.RpcErrDenied
         }
-        let mapAddr = TimelineBase + (uint64(idx) * 4096UL)
+        FailWaitersForTimeline(timelineId)
+        let mapAddr = _tlAddr[idx]
         if _tlVmo[idx] != 0UL {
-            let _ = SipAbi.VmoUnmap(0UL, _tlVmo[idx], mapAddr, 0UL, 4096UL)
+            if mapAddr != 0UL {
+                let _ = SipAbi.VmoUnmap(0UL, _tlVmo[idx], mapAddr, 0UL, 4096UL)
+                BasaltVaAllocator.Release(mapAddr, 4096UL)
+            }
             let _ = SipAbi.CapRevoke(_tlVmo[idx], 1UL)
         }
         _tlActive[idx] = 0U
         _tlOwner[idx] = -1
         _tlVmo[idx] = 0UL
+        _tlAddr[idx] = 0UL
+        _tlWritable[idx] = 0U
         return SipServiceProtocol.RpcOk
     }
 
-    /// Executes a validated Vulkan command stream with optional timeline semaphore wait and signal advancement.
+    /// Monotonically advances a writable timeline semaphore and wakes any satisfied waiters or deferred submits.
     /// @param slot Calling client session index.
+    /// @param timelineId One-based timeline semaphore identifier.
+    /// @param signalValue Target 64-bit monotonic value.
+    /// @param outCurrentValue Receives the resulting 64-bit timeline counter value.
+    /// @returns RpcOk on success, or RpcErrDenied if not owned and writable.
+    private func HandleSignalTimeline(
+        slot int32,
+        timelineId uint32,
+        signalValue uint64,
+        out outCurrentValue uint64
+    ) int32 {
+        outCurrentValue = 0UL
+        if !ValidateTimelineWritable(slot, timelineId) {
+            return SipServiceProtocol.RpcErrDenied
+        }
+        AdvanceTimeline(timelineId, signalValue)
+        outCurrentValue = ReadTimelineValue(timelineId)
+        DrainSatisfiedWaiters()
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Completes immediately when <paramref name="timelineId"/> has reached <paramref name="targetValue"/>, or parks a deferred reply until signaled.
+    /// @param slot Calling client session index.
+    /// @param reqId Request correlation ID for deferred reply delivery.
+    /// @param timelineId One-based timeline semaphore identifier.
+    /// @param targetValue Minimum 64-bit timeline counter value to wait for.
+    /// @param outObservedValue Receives the current 64-bit counter value on immediate satisfaction.
+    /// @param outDeferred Receives true when parked for asynchronous completion.
+    /// @returns RpcOk on immediate satisfaction, or a negative RPC error code.
+    private func HandleWaitTimeline(
+        slot int32,
+        reqId uint64,
+        timelineId uint32,
+        targetValue uint64,
+        out outObservedValue uint64,
+        out outDeferred bool
+    ) int32 {
+        outObservedValue = 0UL
+        outDeferred = false
+        if !ValidateTimelineOwned(slot, timelineId) {
+            return SipServiceProtocol.RpcErrDenied
+        }
+        let cur = ReadTimelineValue(timelineId)
+        if cur >= targetValue {
+            outObservedValue = cur
+            return SipServiceProtocol.RpcOk
+        }
+        if _host == nil {
+            return SipServiceProtocol.RpcErrInvalid
+        }
+        let wIdx = AllocateWaitSlot()
+        if wIdx < 0 {
+            return SipServiceProtocol.RpcErrNoSpace
+        }
+        _waitKind[wIdx] = WaitKindWait
+        _waitClientSlot[wIdx] = slot
+        _waitReqId[wIdx] = reqId
+        _waitTlId[wIdx] = timelineId
+        _waitTargetVal[wIdx] = targetValue
+        _waitSubmitFlags[wIdx] = 0U
+        _waitCmdOff[wIdx] = 0UL
+        _waitCmdLen[wIdx] = 0UL
+        _waitSigTlId[wIdx] = 0U
+        _waitSigVal[wIdx] = 0UL
+        outDeferred = true
+        return SipServiceProtocol.RpcOk
+    }
+
+    /// Executes a validated Vulkan command stream immediately or parks it when its wait timeline semaphore has not yet reached <paramref name="waitValue"/>.
+    /// @param slot Calling client session index.
+    /// @param reqId Request correlation ID for deferred completion.
     /// @param submitFlags Submission flags bitmask (SubmitFlagSkipHash skips full-target digest computation).
     /// @param offsetAndLen Low 32 bits command byte offset, high 32 bits command byte length.
     /// @param waitAndSignalIds Low 32 bits wait timeline ID, high 32 bits signal timeline ID.
     /// @param waitValue Minimum counter value required on the wait timeline semaphore.
     /// @param signalValue New monotonic counter value written to the signal timeline semaphore.
-    /// @param outCmdCount Receives the number of executed Vulkan commands.
+    /// @param outCmdCount Receives the number of executed Vulkan commands on immediate execution.
     /// @param outTargetHash Receives the 64-bit FNV-1a digest of the rendered target image, or 0 when skipped.
+    /// @param outDeferred Receives true when parked awaiting <paramref name="waitValue"/>.
     /// @returns RpcOk on success, or a negative RPC error code.
     private func HandleSubmitCommandBuffer(
         slot int32,
+        reqId uint64,
         submitFlags uint32,
         offsetAndLen uint64,
         waitAndSignalIds uint64,
         waitValue uint64,
         signalValue uint64,
         out outCmdCount uint64,
-        out outTargetHash uint64
+        out outTargetHash uint64,
+        out outDeferred bool
     ) int32 {
         outCmdCount = 0UL
         outTargetHash = 0UL
+        outDeferred = false
         if slot < 0 || slot >= _cmdCap || _clientCmdVmo[slot] == 0UL || _clientCmdAddr[slot] == 0UL {
             return SipServiceProtocol.RpcErrInvalid
         }
@@ -622,14 +827,33 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
 
         let waitTlId = uint32(waitAndSignalIds & 0xFFFFFFFFUL)
         let sigTlId = uint32(waitAndSignalIds >> 32)
-        if waitTlId != 0U {
-            if !CheckTimelineSatisfied(slot, waitTlId, waitValue) {
-                return SipServiceProtocol.RpcErrInvalid
-            }
+        if sigTlId != 0U && !ValidateTimelineWritable(slot, sigTlId) {
+            return SipServiceProtocol.RpcErrDenied
         }
-        if sigTlId != 0U {
-            if !ValidateTimelineOwned(slot, sigTlId) {
+        if waitTlId != 0U {
+            if !ValidateTimelineOwned(slot, waitTlId) {
                 return SipServiceProtocol.RpcErrDenied
+            }
+            if ReadTimelineValue(waitTlId) < waitValue {
+                if _host == nil {
+                    return SipServiceProtocol.RpcErrInvalid
+                }
+                let wIdx = AllocateWaitSlot()
+                if wIdx < 0 {
+                    return SipServiceProtocol.RpcErrNoSpace
+                }
+                _waitKind[wIdx] = WaitKindSubmit
+                _waitClientSlot[wIdx] = slot
+                _waitReqId[wIdx] = reqId
+                _waitTlId[wIdx] = waitTlId
+                _waitTargetVal[wIdx] = waitValue
+                _waitSubmitFlags[wIdx] = submitFlags
+                _waitCmdOff[wIdx] = cmdOff
+                _waitCmdLen[wIdx] = cmdLen
+                _waitSigTlId[wIdx] = sigTlId
+                _waitSigVal[wIdx] = signalValue
+                outDeferred = true
+                return SipServiceProtocol.RpcOk
             }
         }
 
@@ -649,6 +873,7 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
 
         if sigTlId != 0U {
             AdvanceTimeline(sigTlId, signalValue)
+            DrainSatisfiedWaiters()
         }
         return SipServiceProtocol.RpcOk
     }
@@ -695,7 +920,7 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
         }
 
         let sigTlId = uint32(signalTlIdWord & 0xFFFFFFFFUL)
-        if sigTlId != 0U && !ValidateTimelineOwned(slot, sigTlId) {
+        if sigTlId != 0U && !ValidateTimelineWritable(slot, sigTlId) {
             return SipServiceProtocol.RpcErrDenied
         }
 
@@ -759,6 +984,7 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
 
         if sigTlId != 0U {
             AdvanceTimeline(sigTlId, signalValue)
+            DrainSatisfiedWaiters()
         }
 
         outFrameSeq = _presentedFrames
@@ -780,29 +1006,169 @@ public class GpuDriverServiceHandler : IServiceRequestHandler, IServiceLifecycle
         return _tlActive[idx] != 0U && _tlOwner[idx] == slot
     }
 
-    /// Checks whether timeline semaphore <paramref name="tlId"/> has reached at least <paramref name="minValue"/>.
+    /// Validates that <paramref name="tlId"/> is active, owned by <paramref name="slot"/>, and mapped read-write.
     /// @param slot Calling client session index.
     /// @param tlId One-based timeline semaphore identifier.
-    /// @param minValue Minimum required 64-bit timeline counter value.
-    /// @returns True when owned and current value is greater than or equal to <paramref name="minValue"/>.
-    private func CheckTimelineSatisfied(slot int32, tlId uint32, minValue uint64) bool {
-        if !ValidateTimelineOwned(slot, tlId) {
+    /// @returns True when owned and writable.
+    private func ValidateTimelineWritable(slot int32, tlId uint32) bool {
+        if tlId == 0U || tlId > uint32(MaxTimelines) {
             return false
         }
-        let mapAddr = TimelineBase + (uint64(tlId - 1U) * 4096UL)
-        SipAbi.MemoryFence()
-        return SipAbi.ReadU64(mapAddr + 0x00UL) >= minValue
+        let idx = int32(tlId - 1U)
+        return _tlActive[idx] != 0U && _tlOwner[idx] == slot && _tlWritable[idx] != 0U
     }
 
-    /// Advances timeline semaphore <paramref name="tlId"/> monotonically to <paramref name="newValue"/>.
+    /// Reads the current 64-bit monotonic value published at offset 0 of timeline <paramref name="tlId"/>.
+    /// @param tlId One-based active timeline semaphore identifier.
+    /// @returns Current 64-bit timeline counter value.
+    private func ReadTimelineValue(tlId uint32) uint64 {
+        let mapAddr = _tlAddr[int32(tlId - 1U)]
+        SipAbi.MemoryFence()
+        return SipAbi.ReadU64(mapAddr + 0x00UL)
+    }
+
+    /// Advances writable timeline semaphore <paramref name="tlId"/> monotonically to <paramref name="newValue"/>.
     /// @param tlId One-based timeline semaphore identifier.
     /// @param newValue Target 64-bit monotonic value.
     private func AdvanceTimeline(tlId uint32, newValue uint64) void {
-        let mapAddr = TimelineBase + (uint64(tlId - 1U) * 4096UL)
+        let idx = int32(tlId - 1U)
+        let mapAddr = _tlAddr[idx]
+        if mapAddr == 0UL || _tlWritable[idx] == 0U {
+            return
+        }
+        SipAbi.MemoryFence()
         let cur = SipAbi.ReadU64(mapAddr + 0x00UL)
         if newValue > cur {
             SipAbi.WriteU64(mapAddr + 0x00UL, newValue)
             SipAbi.MemoryFence()
+        }
+    }
+
+    /// Finds an empty slot in the pending timeline waiter table.
+    /// @returns Zero-based waiter slot index, or -1 when full.
+    private func AllocateWaitSlot() int32 {
+        var i int32 = 0
+        while i < MaxPendingWaiters {
+            if _waitKind[i] == WaitKindEmpty {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    /// Drains all parked timeline waits and deferred submits whose underlying timeline VMO counter has reached its target threshold.
+    private func DrainSatisfiedWaiters() void {
+        if let host = _host {
+            var pass int32 = 0
+            while pass < MaxPendingWaiters {
+                var progressed = false
+                var i int32 = 0
+                while i < MaxPendingWaiters {
+                    let kind = _waitKind[i]
+                    if kind == WaitKindEmpty {
+                        i = i + 1
+                        continue
+                    }
+                    let tlId = _waitTlId[i]
+                    if tlId == 0U || tlId > uint32(MaxTimelines) || _tlActive[int32(tlId - 1U)] == 0U {
+                        let cSlot = _waitClientSlot[i]
+                        let rId = _waitReqId[i]
+                        _waitKind[i] = WaitKindEmpty
+                        let _ = host.TrySendReply(
+                            cSlot,
+                            rId,
+                            RpcReply(SipServiceProtocol.RpcErrPeerClosed, 0UL, 0UL, 0UL, 0UL)
+                        )
+                        progressed = true
+                        i = i + 1
+                        continue
+                    }
+                    let cur = ReadTimelineValue(tlId)
+                    if cur < _waitTargetVal[i] {
+                        i = i + 1
+                        continue
+                    }
+
+                    let cSlot = _waitClientSlot[i]
+                    let rId = _waitReqId[i]
+                    let sFlags = _waitSubmitFlags[i]
+                    let cmdOff = _waitCmdOff[i]
+                    let cmdLen = _waitCmdLen[i]
+                    let sigTlId = _waitSigTlId[i]
+                    let sigVal = _waitSigVal[i]
+                    _waitKind[i] = WaitKindEmpty
+                    progressed = true
+
+                    if kind == WaitKindWait {
+                        let _ = host.TrySendReply(cSlot, rId, RpcReply(SipServiceProtocol.RpcOk, cur, 0UL, 0UL, 0UL))
+                    } else {
+                        var execCmds uint64 = 0UL
+                        var targetHash uint64 = 0UL
+                        var st int32 = SipServiceProtocol.RpcErrInvalid
+                        if cSlot >= 0 &&
+                            cSlot < _cmdCap &&
+                            _clientCmdVmo[cSlot] != 0UL &&
+                            _clientCmdAddr[cSlot] != 0UL &&
+                            cmdOff <= _clientCmdBytes[cSlot] &&
+                            cmdLen <= (_clientCmdBytes[cSlot] - cmdOff) {
+                            let computeHash = (sFlags & VulkanCapsuleProtocol.SubmitFlagSkipHash) == 0U
+                            st = VulkanCommandProcessor.ExecuteCommandStream(
+                                cSlot,
+                                _clientCmdAddr[cSlot] + cmdOff,
+                                cmdLen,
+                                computeHash,
+                                out execCmds,
+                                out targetHash
+                            )
+                            if st == SipServiceProtocol.RpcOk &&
+                                sigTlId != 0U &&
+                                ValidateTimelineWritable(cSlot, sigTlId) {
+                                AdvanceTimeline(sigTlId, sigVal)
+                            }
+                        }
+                        let _ = host.TrySendReply(cSlot, rId, RpcReply(st, execCmds, targetHash, 0UL, 0UL))
+                    }
+                    i = i + 1
+                }
+                if !progressed {
+                    break
+                }
+                pass = pass + 1
+            }
+        }
+    }
+
+    /// Cancels all parked timeline waiters owned by <paramref name="clientSlot"/>, or all slots when negative.
+    /// @param clientSlot Disconnected client slot index, or -1 for shutdown.
+    private func CancelWaitersForClient(clientSlot int32) void {
+        var i int32 = 0
+        while i < MaxPendingWaiters {
+            if _waitKind[i] != WaitKindEmpty && (clientSlot < 0 || _waitClientSlot[i] == clientSlot) {
+                _waitKind[i] = WaitKindEmpty
+            }
+            i = i + 1
+        }
+    }
+
+    /// Fails any parked waiters referencing <paramref name="timelineId"/> before that timeline is destroyed.
+    /// @param timelineId One-based timeline semaphore identifier being destroyed.
+    private func FailWaitersForTimeline(timelineId uint32) void {
+        var i int32 = 0
+        while i < MaxPendingWaiters {
+            if _waitKind[i] != WaitKindEmpty && (_waitTlId[i] == timelineId || _waitSigTlId[i] == timelineId) {
+                let cSlot = _waitClientSlot[i]
+                let rId = _waitReqId[i]
+                _waitKind[i] = WaitKindEmpty
+                if let host = _host {
+                    let _ = host.TrySendReply(
+                        cSlot,
+                        rId,
+                        RpcReply(SipServiceProtocol.RpcErrPeerClosed, 0UL, 0UL, 0UL, 0UL)
+                    )
+                }
+            }
+            i = i + 1
         }
     }
 
@@ -835,6 +1201,7 @@ public shared class GpuDriverProgram {
         }
 
         let handler = GpuDriverServiceHandler()
+        handler.SetHost(host)
         let dir ServiceSession? = host.Directory
         var errCode uint64 = 0UL
         if !handler.InitializeHardware(dir, out errCode) {

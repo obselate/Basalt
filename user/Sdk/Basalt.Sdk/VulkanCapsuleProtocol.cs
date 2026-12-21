@@ -63,6 +63,12 @@ namespace Basalt.Sip.Common
         /// <summary>Image blit blend mode performing premultiplied-alpha SrcOver compositing.</summary>
         public const uint VkBlendPremultiplied = 2U;
 
+        /// <summary>Scaled image blit filter mode selecting nearest-neighbor sampling.</summary>
+        public const uint VkFilterNearest = 0U;
+
+        /// <summary>Scaled image blit filter mode selecting bilinear filtering.</summary>
+        public const uint VkFilterBilinear = 1U;
+
         /// <summary>Linear gradient flag selecting horizontal left-to-right interpolation instead of vertical top-to-bottom.</summary>
         public const uint VkGradFlagHorizontal = 1U;
 
@@ -119,6 +125,15 @@ namespace Basalt.Sip.Common
 
         /// <summary>GPU.VK RPC opcode querying bare-metal vendor PCIe GPU identity, mapped BAR sizes, hardware blit count, and VRAM scanout digest.</summary>
         public const uint VkOpQueryVendorGpu = 9U;
+
+        /// <summary>GPU.VK RPC opcode monotonically advancing a writable timeline semaphore and waking satisfied waiters.</summary>
+        public const uint VkOpSignalTimeline = 10U;
+
+        /// <summary>GPU.VK RPC opcode blocking until a timeline semaphore reaches or exceeds a target 64-bit value.</summary>
+        public const uint VkOpWaitTimeline = 11U;
+
+        /// <summary>GPU.VK RPC opcode importing an existing 4 KB shared timeline semaphore VMO without overwriting its counter.</summary>
+        public const uint VkOpImportTimelineSemaphore = 12U;
 
         /// <summary>Controlled fault-injection opcode triggering deterministic GPUDRV.EXE crash for supervised VT-d respawn verification.</summary>
         public const uint VkOpInjectCrashForTest = 255U;
@@ -284,6 +299,18 @@ namespace Basalt.Sip.Common
 
         /// <summary>Vulkan command packet opcode blitting an R8_UNORM alpha coverage mask or glyph tile with BGRA tint (40 bytes).</summary>
         public const uint VkCmdBlitAlphaMask = 12U;
+
+        /// <summary>Vulkan command packet opcode blitting a scaled and optionally tinted BGRA8888 source rectangle with nearest or bilinear filtering (56 bytes).</summary>
+        public const uint VkCmdBlitImageScaled = 13U;
+
+        /// <summary>Vulkan command packet opcode rasterizing a scissor-clipped anti-aliased round-cap line segment (40 bytes).</summary>
+        public const uint VkCmdDrawLine = 14U;
+
+        /// <summary>Vulkan command packet opcode pushing an intersected child scissor clip rectangle onto the render-pass clip stack (24 bytes).</summary>
+        public const uint VkCmdPushScissor = 15U;
+
+        /// <summary>Vulkan command packet opcode popping the top scissor clip rectangle from the render-pass clip stack (16 bytes).</summary>
+        public const uint VkCmdPopScissor = 16U;
 
         /// <summary>Writes a 24-byte VkCmdBeginRendering packet into <paramref name="bufVaddr"/> at <paramref name="offset"/>.</summary>
         /// <param name="bufVaddr">Writable command buffer virtual base address.</param>
@@ -643,6 +670,124 @@ namespace Basalt.Sip.Common
             SipAbi.WriteU32(p + 0x20UL, width);
             SipAbi.WriteU32(p + 0x24UL, height);
             return offset + 40UL;
+        }
+
+        /// <summary>Writes a 56-byte VkCmdBlitImageScaled packet into <paramref name="bufVaddr"/> at <paramref name="offset"/>.</summary>
+        /// <param name="bufVaddr">Writable command buffer virtual base address.</param>
+        /// <param name="offset">Current 8-byte-aligned byte cursor inside the command buffer.</param>
+        /// <param name="srcImageId">Registered BGRA8888 source image identifier.</param>
+        /// <param name="blendMode">Blend mode (`VkBlendOpaque`, `VkBlendSrcOver`, or `VkBlendPremultiplied`).</param>
+        /// <param name="filterMode">Sampling filter (`VkFilterNearest` or `VkFilterBilinear`).</param>
+        /// <param name="srcX">Source rectangle left X coordinate in pixels.</param>
+        /// <param name="srcY">Source rectangle top Y coordinate in pixels.</param>
+        /// <param name="srcWidth">Source rectangle width in pixels.</param>
+        /// <param name="srcHeight">Source rectangle height in pixels.</param>
+        /// <param name="dstX">Signed destination rectangle left X coordinate in pixels.</param>
+        /// <param name="dstY">Signed destination rectangle top Y coordinate in pixels.</param>
+        /// <param name="dstWidth">Destination rectangle width in pixels.</param>
+        /// <param name="dstHeight">Destination rectangle height in pixels.</param>
+        /// <param name="tintBgra">Optional 32-bit B8G8R8A8 modulation tint (`0xFFFFFFFF` for untinted).</param>
+        /// <returns>Updated byte offset after writing the packet.</returns>
+        public static ulong WriteCmdBlitImageScaled(
+            ulong bufVaddr,
+            ulong offset,
+            uint srcImageId,
+            uint blendMode,
+            uint filterMode,
+            uint srcX,
+            uint srcY,
+            uint srcWidth,
+            uint srcHeight,
+            int dstX,
+            int dstY,
+            uint dstWidth,
+            uint dstHeight,
+            uint tintBgra = 0xFFFFFFFFU)
+        {
+            ulong p = bufVaddr + offset;
+            SipAbi.WriteU32(p + 0x00UL, VkCmdBlitImageScaled);
+            SipAbi.WriteU32(p + 0x04UL, 56U);
+            SipAbi.WriteU32(p + 0x08UL, srcImageId);
+            SipAbi.WriteU32(p + 0x0CUL, ((filterMode & 0xFFFFU) << 16) | (blendMode & 0xFFFFU));
+            SipAbi.WriteU32(p + 0x10UL, srcX);
+            SipAbi.WriteU32(p + 0x14UL, srcY);
+            SipAbi.WriteU32(p + 0x18UL, srcWidth);
+            SipAbi.WriteU32(p + 0x1CUL, srcHeight);
+            SipAbi.WriteU32(p + 0x20UL, (uint)dstX);
+            SipAbi.WriteU32(p + 0x24UL, (uint)dstY);
+            SipAbi.WriteU32(p + 0x28UL, dstWidth);
+            SipAbi.WriteU32(p + 0x2CUL, dstHeight);
+            SipAbi.WriteU32(p + 0x30UL, tintBgra);
+            SipAbi.WriteU32(p + 0x34UL, 0U);
+            return offset + 56UL;
+        }
+
+        /// <summary>Writes a 40-byte VkCmdDrawLine packet into <paramref name="bufVaddr"/> at <paramref name="offset"/>.</summary>
+        /// <param name="bufVaddr">Writable command buffer virtual base address.</param>
+        /// <param name="offset">Current 8-byte-aligned byte cursor inside the command buffer.</param>
+        /// <param name="x0">Start endpoint X coordinate in pixels.</param>
+        /// <param name="y0">Start endpoint Y coordinate in pixels.</param>
+        /// <param name="x1">End endpoint X coordinate in pixels.</param>
+        /// <param name="y1">End endpoint Y coordinate in pixels.</param>
+        /// <param name="thickness256">Stroke thickness in 1/256-pixel fixed-point units (256 = 1 px).</param>
+        /// <param name="colorBgra">32-bit B8G8R8A8 stroke color including alpha.</param>
+        /// <returns>Updated byte offset after writing the packet.</returns>
+        public static ulong WriteCmdDrawLine(
+            ulong bufVaddr,
+            ulong offset,
+            int x0,
+            int y0,
+            int x1,
+            int y1,
+            uint thickness256,
+            uint colorBgra)
+        {
+            ulong p = bufVaddr + offset;
+            SipAbi.WriteU32(p + 0x00UL, VkCmdDrawLine);
+            SipAbi.WriteU32(p + 0x04UL, 40U);
+            SipAbi.WriteU32(p + 0x08UL, (uint)x0);
+            SipAbi.WriteU32(p + 0x0CUL, (uint)y0);
+            SipAbi.WriteU32(p + 0x10UL, (uint)x1);
+            SipAbi.WriteU32(p + 0x14UL, (uint)y1);
+            SipAbi.WriteU32(p + 0x18UL, thickness256);
+            SipAbi.WriteU32(p + 0x1CUL, colorBgra);
+            SipAbi.WriteU32(p + 0x20UL, 0U);
+            SipAbi.WriteU32(p + 0x24UL, 0U);
+            return offset + 40UL;
+        }
+
+        /// <summary>Writes a 24-byte VkCmdPushScissor packet into <paramref name="bufVaddr"/> at <paramref name="offset"/>.</summary>
+        /// <param name="bufVaddr">Writable command buffer virtual base address.</param>
+        /// <param name="offset">Current 8-byte-aligned byte cursor inside the command buffer.</param>
+        /// <param name="x">Child scissor left X coordinate in pixels.</param>
+        /// <param name="y">Child scissor top Y coordinate in pixels.</param>
+        /// <param name="width">Child scissor width in pixels (0 yields an empty clip).</param>
+        /// <param name="height">Child scissor height in pixels (0 yields an empty clip).</param>
+        /// <returns>Updated byte offset after writing the packet.</returns>
+        public static ulong WriteCmdPushScissor(ulong bufVaddr, ulong offset, uint x, uint y, uint width, uint height)
+        {
+            ulong p = bufVaddr + offset;
+            SipAbi.WriteU32(p + 0x00UL, VkCmdPushScissor);
+            SipAbi.WriteU32(p + 0x04UL, 24U);
+            SipAbi.WriteU32(p + 0x08UL, x);
+            SipAbi.WriteU32(p + 0x0CUL, y);
+            SipAbi.WriteU32(p + 0x10UL, width);
+            SipAbi.WriteU32(p + 0x14UL, height);
+            return offset + 24UL;
+        }
+
+        /// <summary>Writes a 16-byte VkCmdPopScissor packet into <paramref name="bufVaddr"/> at <paramref name="offset"/>.</summary>
+        /// <param name="bufVaddr">Writable command buffer virtual base address.</param>
+        /// <param name="offset">Current 8-byte-aligned byte cursor inside the command buffer.</param>
+        /// <returns>Updated byte offset after writing the packet.</returns>
+        public static ulong WriteCmdPopScissor(ulong bufVaddr, ulong offset)
+        {
+            ulong p = bufVaddr + offset;
+            SipAbi.WriteU32(p + 0x00UL, VkCmdPopScissor);
+            SipAbi.WriteU32(p + 0x04UL, 16U);
+            SipAbi.WriteU32(p + 0x08UL, 0U);
+            SipAbi.WriteU32(p + 0x0CUL, 0U);
+            return offset + 16UL;
         }
 
         /// <summary>Packs two 32-bit unsigned integers into one 64-bit wire word (low in bits 0..31, high in bits 32..63).</summary>

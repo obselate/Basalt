@@ -1,64 +1,78 @@
 package Basalt.Sip.GpuDriver
 
+import Basalt.Sdk
 import Basalt.Sip.Common
 
-/// Bounds-checked Ring-3 Vulkan command-buffer processor executing render passes, compute tiles, integer-barycentric triangles, and image blits.
+/// Bounds-checked Ring-3 Vulkan command-buffer processor executing render passes, compute tiles, integer-barycentric triangles, UI primitives, and image blits.
 public shared class VulkanCommandProcessor {
     /// Maximum number of concurrently registered image VMOs tracked by GPUDRV.EXE.
-    public const MaxImages int32 = 64
+    public const MaxImages int32 = 256
 
-    /// Virtual base address for mapped registered image VMOs (64 MB stride per slot).
-    public const ImageMapBase uint64 = 0x0000008100000000UL
+    /// Maximum page-aligned byte length of a single registered image VMO (64 MB supporting 4K scanout surfaces).
+    public const MaxImageBytes uint64 = 0x04000000UL
 
-    /// Per-slot virtual address stride (64 MB) for mapped registered image VMOs supporting up to 4K scanout surfaces.
-    public const ImageMapStride uint64 = 0x04000000UL
+    /// Maximum depth of the render-pass hierarchical scissor clip stack.
+    private const MaxScissorStack int32 = 16
 
     /// Per-slot active flags (non-zero when image slot is registered).
-    public var Active[]uint32 = [64]uint32{}
+    public var Active[]uint32 = [256]uint32{}
 
-    /// Per-slot owning client session index (0..14).
-    public var OwnerSession[]int32 = [64]int32{}
+    /// Per-slot owning client session index.
+    public var OwnerSession[]int32 = [256]int32{}
 
     /// Per-slot derived VMO capability handles.
-    public var VmoHandle[]uint64 = [64]uint64{}
+    public var VmoHandle[]uint64 = [256]uint64{}
 
-    /// Per-slot mapped Ring-3 virtual base addresses.
-    public var MappedVirt[]uint64 = [64]uint64{}
+    /// Per-slot mapped Ring-3 virtual base addresses allocated via <see cref="BasaltVaAllocator"/>.
+    public var MappedVirt[]uint64 = [256]uint64{}
 
     /// Per-slot page-aligned mapped byte lengths.
-    public var ByteLength[]uint64 = [64]uint64{}
+    public var ByteLength[]uint64 = [256]uint64{}
 
     /// Per-slot image widths in pixels.
-    public var Width[]uint32 = [64]uint32{}
+    public var Width[]uint32 = [256]uint32{}
 
     /// Per-slot image heights in pixels.
-    public var Height[]uint32 = [64]uint32{}
+    public var Height[]uint32 = [256]uint32{}
 
     /// Per-slot row strides in bytes.
-    public var StrideBytes[]uint32 = [64]uint32{}
+    public var StrideBytes[]uint32 = [256]uint32{}
 
     /// Per-slot image pixel format identifiers (VkFormatB8G8R8A8Unorm or VkFormatR8Unorm).
-    public var ImageFormat[]uint32 = [64]uint32{}
+    public var ImageFormat[]uint32 = [256]uint32{}
 
     /// Per-slot writable mapping flags (1 when mapped RW, 0 when mapped RO).
-    public var IsWritable[]uint32 = [64]uint32{}
+    public var IsWritable[]uint32 = [256]uint32{}
 
     /// Per-slot VirtIO GPU 2D resource identifiers.
-    public var VirtioResId[]uint32 = [64]uint32{}
+    public var VirtioResId[]uint32 = [256]uint32{}
 
     /// Per-slot bound non-identity VT-d IOVAs.
-    public var BoundIova[]uint64 = [64]uint64{}
+    public var BoundIova[]uint64 = [256]uint64{}
 
-    /// Registers a client-transferred image VMO grant, maps it locally, and attaches BGRA8888 surfaces to hardware VirtIO GPU VT-d DMA.
-    /// @param sessionIdx Owning client session index (0..14).
+    /// Reusable render-pass scissor stack left X coordinates.
+    private var _scStackX0[]uint32 = [16]uint32{}
+
+    /// Reusable render-pass scissor stack top Y coordinates.
+    private var _scStackY0[]uint32 = [16]uint32{}
+
+    /// Reusable render-pass scissor stack exclusive right X coordinates.
+    private var _scStackX1[]uint32 = [16]uint32{}
+
+    /// Reusable render-pass scissor stack exclusive bottom Y coordinates.
+    private var _scStackY1[]uint32 = [16]uint32{}
+
+    /// Registers a client-transferred image VMO grant, maps it locally via <see cref="BasaltVaAllocator"/>, and optionally attaches BGRA8888 surfaces to hardware VirtIO GPU VT-d DMA.
+    /// @param sessionIdx Owning client session index.
     /// @param imgVmo Linearly received derived VMO grant handle.
     /// @param width Image width in pixels.
     /// @param height Image height in pixels.
     /// @param strideBytes Row stride in bytes.
     /// @param pixelFormat Pixel format identifier (VkFormatB8G8R8A8Unorm or VkFormatR8Unorm).
     /// @param byteLen Page-aligned VMO byte length.
-    /// @param outImageId Receives the one-based image identifier (1..64).
-    /// @param outIova Receives the bound non-identity VT-d IOVA, or 0 in GOP fallback or R8 mask mode.
+    /// @param allowScanoutDma True when the calling session holds scanout permission to bind VirtIO GPU 2D DMA resources.
+    /// @param outImageId Receives the one-based image identifier (1..256).
+    /// @param outIova Receives the bound non-identity VT-d IOVA, or 0 in GOP fallback, offscreen, or R8 mask mode.
     /// @returns RpcOk on success, or a negative RPC error code.
     public func RegisterImage(
         sessionIdx int32,
@@ -68,6 +82,7 @@ public shared class VulkanCommandProcessor {
         strideBytes uint32,
         pixelFormat uint32,
         byteLen uint64,
+        allowScanoutDma bool,
         out outImageId uint32,
         out outIova uint64
     ) int32 {
@@ -89,7 +104,7 @@ public shared class VulkanCommandProcessor {
         if (isBgra && (strideBytes & 3U) != 0U) ||
             uint64(strideBytes) < minStride ||
             (byteLen & 4095UL) != 0UL ||
-            byteLen > ImageMapStride {
+            byteLen > MaxImageBytes {
             return SipServiceProtocol.RpcErrInvalid
         }
         let neededBytes = uint64(strideBytes) * uint64(height)
@@ -110,21 +125,26 @@ public shared class VulkanCommandProcessor {
             return SipServiceProtocol.RpcErrNoSpace
         }
 
-        let mapAddr = ImageMapBase + (uint64(slot) * ImageMapStride)
+        let mapAddr = BasaltVaAllocator.Allocate(byteLen)
+        if mapAddr == 0UL {
+            return SipServiceProtocol.RpcErrNoSpace
+        }
         var mapped uint64 = 0UL
         var writable uint32 = 1U
         if SipAbi.VmoMap(0UL, imgVmo, mapAddr, 0UL, byteLen, SipAbi.ProtReadWrite, out mapped) != 0L {
             writable = 0U
             if SipAbi.VmoMap(0UL, imgVmo, mapAddr, 0UL, byteLen, SipAbi.ProtRead, out mapped) != 0L {
+                BasaltVaAllocator.Release(mapAddr, byteLen)
                 return SipServiceProtocol.RpcErrDenied
             }
         }
 
         var resId uint32 = 0U
         var iova uint64 = 0UL
-        if isBgra {
+        if isBgra && allowScanoutDma {
             if !VirtioGpuDevice.AttachImageResource(uint32(slot), imgVmo, byteLen, width, height, out resId, out iova) {
                 let _ = SipAbi.VmoUnmap(0UL, imgVmo, mapAddr, 0UL, byteLen)
+                BasaltVaAllocator.Release(mapAddr, byteLen)
                 return SipServiceProtocol.RpcErrIo
             }
         }
@@ -147,9 +167,9 @@ public shared class VulkanCommandProcessor {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Detaches, unbinds, unmaps, and closes a registered image slot belonging to <paramref name="sessionIdx"/>.
+    /// Detaches, unbinds, unmaps, releases VA, and closes a registered image slot belonging to <paramref name="sessionIdx"/>.
     /// @param sessionIdx Calling client session index, or -1 to force teardown during shutdown.
-    /// @param imageId One-based image identifier (1..16).
+    /// @param imageId One-based image identifier (1..256).
     /// @returns RpcOk on success, or a negative RPC error code.
     public func UnregisterImage(sessionIdx int32, imageId uint32) int32 {
         if imageId == 0U || imageId > uint32(MaxImages) {
@@ -169,9 +189,14 @@ public shared class VulkanCommandProcessor {
         let resId = VirtioResId[slot]
         let iova = BoundIova[slot]
 
-        VirtioGpuDevice.DetachImageResource(vmo, resId, iova)
+        if resId != 0U || iova != 0UL {
+            VirtioGpuDevice.DetachImageResource(vmo, resId, iova)
+        }
         if vmo != 0UL {
-            let _ = SipAbi.VmoUnmap(0UL, vmo, mapAddr, 0UL, byteLen)
+            if mapAddr != 0UL && byteLen > 0UL {
+                let _ = SipAbi.VmoUnmap(0UL, vmo, mapAddr, 0UL, byteLen)
+                BasaltVaAllocator.Release(mapAddr, byteLen)
+            }
             let _ = SipAbi.CapRevoke(vmo, 1UL)
         }
 
@@ -234,6 +259,7 @@ public shared class VulkanCommandProcessor {
         var scY0 uint32 = 0U
         var scX1 uint32 = 0U
         var scY1 uint32 = 0U
+        var scDepth int32 = 0
 
         while cursor < cmdByteLen {
             if (cmdByteLen - cursor) < 8UL {
@@ -269,6 +295,7 @@ public shared class VulkanCommandProcessor {
                 scY0 = 0U
                 scX1 = Width[slot]
                 scY1 = Height[slot]
+                scDepth = 0
                 if loadOp == 1U {
                     FillRect(slot, 0U, 0U, Width[slot], Height[slot], clearColor, scX0, scY0, scX1, scY1)
                 }
@@ -339,6 +366,7 @@ public shared class VulkanCommandProcessor {
                 }
                 SipAbi.MemoryFence()
                 activeSlot = -1
+                scDepth = 0
             } else if cmdType == VulkanCapsuleProtocol.VkCmdSetScissor {
                 if pktLen != 24UL || activeSlot < 0 {
                     return SipServiceProtocol.RpcErrInvalid
@@ -477,6 +505,129 @@ public shared class VulkanCommandProcessor {
                     SipAbi.ReadU32(p + 0x24UL),
                     SipAbi.ReadU32(p + 0x0CUL)
                 )
+            } else if cmdType == VulkanCapsuleProtocol.VkCmdBlitImageScaled {
+                if pktLen != 56UL || activeSlot < 0 {
+                    return SipServiceProtocol.RpcErrInvalid
+                }
+                let srcId = SipAbi.ReadU32(p + 0x08UL)
+                if srcId == 0U || srcId > uint32(MaxImages) {
+                    return SipServiceProtocol.RpcErrInvalid
+                }
+                let srcSlot = int32(srcId - 1U)
+                if Active[srcSlot] == 0U ||
+                    OwnerSession[srcSlot] != sessionIdx ||
+                    ImageFormat[srcSlot] != VulkanCapsuleProtocol.VkFormatB8G8R8A8Unorm ||
+                    srcSlot == activeSlot {
+                    return SipServiceProtocol.RpcErrDenied
+                }
+                let modeWord = SipAbi.ReadU32(p + 0x0CUL)
+                let blendMode = modeWord & 0xFFFFU
+                let filterMode = modeWord >> 16
+                VulkanUiPrimitives.BlitImageScaled(
+                    MappedVirt[srcSlot],
+                    Width[srcSlot],
+                    Height[srcSlot],
+                    uint64(StrideBytes[srcSlot]),
+                    MappedVirt[activeSlot],
+                    uint64(StrideBytes[activeSlot]),
+                    scX0,
+                    scY0,
+                    scX1,
+                    scY1,
+                    blendMode,
+                    filterMode,
+                    SipAbi.ReadU32(p + 0x10UL),
+                    SipAbi.ReadU32(p + 0x14UL),
+                    SipAbi.ReadU32(p + 0x18UL),
+                    SipAbi.ReadU32(p + 0x1CUL),
+                    int32(SipAbi.ReadU32(p + 0x20UL)),
+                    int32(SipAbi.ReadU32(p + 0x24UL)),
+                    SipAbi.ReadU32(p + 0x28UL),
+                    SipAbi.ReadU32(p + 0x2CUL),
+                    SipAbi.ReadU32(p + 0x30UL)
+                )
+            } else if cmdType == VulkanCapsuleProtocol.VkCmdDrawLine {
+                if pktLen != 40UL || activeSlot < 0 {
+                    return SipServiceProtocol.RpcErrInvalid
+                }
+                VulkanUiPrimitives.DrawLine(
+                    MappedVirt[activeSlot],
+                    uint64(StrideBytes[activeSlot]),
+                    scX0,
+                    scY0,
+                    scX1,
+                    scY1,
+                    int32(SipAbi.ReadU32(p + 0x08UL)),
+                    int32(SipAbi.ReadU32(p + 0x0CUL)),
+                    int32(SipAbi.ReadU32(p + 0x10UL)),
+                    int32(SipAbi.ReadU32(p + 0x14UL)),
+                    SipAbi.ReadU32(p + 0x18UL),
+                    SipAbi.ReadU32(p + 0x1CUL)
+                )
+            } else if cmdType == VulkanCapsuleProtocol.VkCmdPushScissor {
+                if pktLen != 24UL || activeSlot < 0 || scDepth >= MaxScissorStack {
+                    return SipServiceProtocol.RpcErrInvalid
+                }
+                _scStackX0[scDepth] = scX0
+                _scStackY0[scDepth] = scY0
+                _scStackX1[scDepth] = scX1
+                _scStackY1[scDepth] = scY1
+                scDepth = scDepth + 1
+                let sx = SipAbi.ReadU32(p + 0x08UL)
+                let sy = SipAbi.ReadU32(p + 0x0CUL)
+                let sw = SipAbi.ReadU32(p + 0x10UL)
+                let sh = SipAbi.ReadU32(p + 0x14UL)
+                let imgW = Width[activeSlot]
+                let imgH = Height[activeSlot]
+                let cx0 = if sx > imgW {
+                    imgW
+                } else {
+                    sx
+                }
+                let cy0 = if sy > imgH {
+                    imgH
+                } else {
+                    sy
+                }
+                let rawEndX = uint64(cx0) + uint64(sw)
+                let rawEndY = uint64(cy0) + uint64(sh)
+                let cx1 = if rawEndX > uint64(imgW) {
+                    imgW
+                } else {
+                    uint32(rawEndX)
+                }
+                let cy1 = if rawEndY > uint64(imgH) {
+                    imgH
+                } else {
+                    uint32(rawEndY)
+                }
+                if cx0 > scX0 {
+                    scX0 = cx0
+                }
+                if cy0 > scY0 {
+                    scY0 = cy0
+                }
+                if cx1 < scX1 {
+                    scX1 = cx1
+                }
+                if cy1 < scY1 {
+                    scY1 = cy1
+                }
+                if scX0 > scX1 {
+                    scX1 = scX0
+                }
+                if scY0 > scY1 {
+                    scY1 = scY0
+                }
+            } else if cmdType == VulkanCapsuleProtocol.VkCmdPopScissor {
+                if pktLen != 16UL || activeSlot < 0 || scDepth <= 0 {
+                    return SipServiceProtocol.RpcErrInvalid
+                }
+                scDepth = scDepth - 1
+                scX0 = _scStackX0[scDepth]
+                scY0 = _scStackY0[scDepth]
+                scX1 = _scStackX1[scDepth]
+                scY1 = _scStackY1[scDepth]
             } else {
                 return SipServiceProtocol.RpcErrInvalid
             }
@@ -680,6 +831,20 @@ public shared class VulkanCommandProcessor {
         scX1 uint32,
         scY1 uint32
     ) void {
+        if inX0 < -1000000 ||
+            inX0 > 1000000 ||
+            inY0 < -1000000 ||
+            inY0 > 1000000 ||
+            inX1 < -1000000 ||
+            inX1 > 1000000 ||
+            inY1 < -1000000 ||
+            inY1 > 1000000 ||
+            inX2 < -1000000 ||
+            inX2 > 1000000 ||
+            inY2 < -1000000 ||
+            inY2 > 1000000 {
+            return
+        }
         let x0 = inX0
         let y0 = inY0
         let c0 = inC0
@@ -763,12 +928,16 @@ public shared class VulkanCommandProcessor {
         let b0 = int64(c0 & 0xFFU)
         let g0 = int64((c0 >> 8) & 0xFFU)
         let r0 = int64((c0 >> 16) & 0xFFU)
+        let a0 = int64((c0 >> 24) & 0xFFU)
         let b1 = int64(c1 & 0xFFU)
         let g1 = int64((c1 >> 8) & 0xFFU)
         let r1 = int64((c1 >> 16) & 0xFFU)
+        let a1 = int64((c1 >> 24) & 0xFFU)
         let b2 = int64(c2 & 0xFFU)
         let g2 = int64((c2 >> 8) & 0xFFU)
         let r2 = int64((c2 >> 16) & 0xFFU)
+        let a2 = int64((c2 >> 24) & 0xFFU)
+        let allOpaque = a0 == 255L && a1 == 255L && a2 == 255L
 
         let e0x = int64(x2) - int64(x1)
         let e0y = int64(y2) - int64(y1)
@@ -776,20 +945,14 @@ public shared class VulkanCommandProcessor {
         let e1y = int64(y0) - int64(y2)
         let e2x = int64(x1) - int64(x0)
         let e2y = int64(y1) - int64(y0)
-        let downShift = if area > 0x000000007FFFFFFFL {
-            24
-        } else {
-            0
+        var downShift int32 = 0
+        var scaledArea = area
+        while scaledArea > 0x000000007FFFFFFFL {
+            scaledArea = scaledArea >> 1
+            downShift = downShift + 1
         }
-        let scaledArea = if downShift > 0 {
-            let sa = area >> downShift
-            if sa > 0L {
-                sa
-            } else {
-                1L
-            }
-        } else {
-            area
+        if scaledArea <= 0L {
+            scaledArea = 1L
         }
 
         let baseVirt = MappedVirt[slot]
@@ -809,8 +972,16 @@ public shared class VulkanCommandProcessor {
                     let b = uint32(((sw0 * b0) + (sw1 * b1) + (sw2 * b2)) / scaledArea) & 0xFFU
                     let g = uint32(((sw0 * g0) + (sw1 * g1) + (sw2 * g2)) / scaledArea) & 0xFFU
                     let r = uint32(((sw0 * r0) + (sw1 * r1) + (sw2 * r2)) / scaledArea) & 0xFFU
-                    let pixel = 0xFF000000U | (r << 16) | (g << 8) | b
-                    SipAbi.WriteU32(rowPtr + (uint64(px) * 4UL), pixel)
+                    let dstAddr = rowPtr + (uint64(px) * 4UL)
+                    if allOpaque {
+                        let pixel = 0xFF000000U | (r << 16) | (g << 8) | b
+                        SipAbi.WriteU32(dstAddr, pixel)
+                    } else {
+                        let a = uint32(((sw0 * a0) + (sw1 * a1) + (sw2 * a2)) / scaledArea) & 0xFFU
+                        if a > 0U {
+                            VulkanUiPrimitives.BlendPixelSrcOver(dstAddr, (a << 24) | (r << 16) | (g << 8) | b, a)
+                        }
+                    }
                 }
                 px = px + 1
             }
@@ -941,35 +1112,7 @@ public shared class VulkanCommandProcessor {
                         cStep
                     }
                     let sPx = SipAbi.ReadU32(sRow + (uint64(col) * 4UL))
-                    let a = (sPx >> 24) & 0xFFU
-                    if a == 255U {
-                        SipAbi.WriteU32(dRow + (uint64(col) * 4UL), sPx)
-                    } else if a > 0U || (sPx & 0x00FFFFFFU) != 0U {
-                        let dPx = SipAbi.ReadU32(dRow + (uint64(col) * 4UL))
-                        let invA = 255U - a
-                        let sb = sPx & 0xFFU
-                        let sg = (sPx >> 8) & 0xFFU
-                        let sr = (sPx >> 16) & 0xFFU
-                        let obRaw = sb + (((dPx & 0xFFU) * invA) / 255U)
-                        let ogRaw = sg + ((((dPx >> 8) & 0xFFU) * invA) / 255U)
-                        let orRaw = sr + ((((dPx >> 16) & 0xFFU) * invA) / 255U)
-                        let ob = if obRaw > 255U {
-                            255U
-                        } else {
-                            obRaw
-                        }
-                        let og = if ogRaw > 255U {
-                            255U
-                        } else {
-                            ogRaw
-                        }
-                        let orv = if orRaw > 255U {
-                            255U
-                        } else {
-                            orRaw
-                        }
-                        SipAbi.WriteU32(dRow + (uint64(col) * 4UL), 0xFF000000U | (orv << 16) | (og << 8) | ob)
-                    }
+                    VulkanUiPrimitives.BlendPixelPremultiplied(dRow + (uint64(col) * 4UL), sPx)
                     cStep = cStep + 1U
                 }
             } else {
@@ -982,16 +1125,8 @@ public shared class VulkanCommandProcessor {
                     }
                     let sPx = SipAbi.ReadU32(sRow + (uint64(col) * 4UL))
                     let a = (sPx >> 24) & 0xFFU
-                    if a == 255U {
-                        SipAbi.WriteU32(dRow + (uint64(col) * 4UL), sPx)
-                    } else if a > 0U {
-                        let dPx = SipAbi.ReadU32(dRow + (uint64(col) * 4UL))
-                        let invA = 255U - a
-                        let ob = (((sPx & 0xFFU) * a) + ((dPx & 0xFFU) * invA)) / 255U
-                        let og = ((((sPx >> 8) & 0xFFU) * a) + (((dPx >> 8) & 0xFFU) * invA)) / 255U
-                        let orv = ((((sPx >> 16) & 0xFFU) * a) + (((dPx >> 16) & 0xFFU) * invA)) / 255U
-                        let blended = 0xFF000000U | (orv << 16) | (og << 8) | ob
-                        SipAbi.WriteU32(dRow + (uint64(col) * 4UL), blended)
+                    if a > 0U {
+                        VulkanUiPrimitives.BlendPixelSrcOver(dRow + (uint64(col) * 4UL), sPx, a)
                     }
                     cStep = cStep + 1U
                 }
