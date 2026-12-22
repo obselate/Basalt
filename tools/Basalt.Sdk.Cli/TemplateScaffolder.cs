@@ -295,7 +295,7 @@ namespace Basalt.Sdk.Cli
                 "    if not (BasaltApp.TryAttachCurrent(&app)) then\n" +
                 "        1\n" +
                 "    else\n" +
-                "        let sum = [ 1; 2; 3; 4; 5 ] |> List.map (fun x -> x * 2) |> List.sum\n" +
+                "        let sum = [| 1; 2; 3; 4; 5 |] |> Array.map (fun x -> x * 2) |> Array.sum\n" +
                 "        Console.WriteLine(String.Concat(\"hello from basalt fsharp sum=\", sum.ToString()))\n" +
                 "        app.Exit(0)\n" +
                 "        app.Dispose()\n" +

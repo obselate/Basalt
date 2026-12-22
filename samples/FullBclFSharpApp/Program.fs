@@ -2,10 +2,14 @@ open System
 open System.Text
 open Basalt.Sdk
 
-[<NoEquality; NoComparison>]
+[<Struct; NoEquality; NoComparison>]
 type Step =
-    | Add of int
-    | Scale of int
+    | Add of addVal: int
+    | Scale of scaleVal: int
+    override this.ToString() =
+        match this with
+        | Add n -> String.Concat("Add ", n.ToString())
+        | Scale k -> String.Concat("Scale ", k.ToString())
 
 let apply acc step =
     match step with
@@ -18,8 +22,8 @@ let main _argv =
     if not (BasaltApp.TryAttachCurrent(&app)) then
         1
     else
-        let steps = [ Add 5; Scale 4; Add 22 ]
-        let result = steps |> List.fold apply 0
+        let steps = [| Add 5; Scale 4; Add 22 |]
+        let result = steps |> Array.fold apply 0
         GC.Collect()
         let line = String.Concat("FULLBCL_FS result=", result.ToString(), " argc=", app.ArgCount.ToString())
         Console.WriteLine(line)
