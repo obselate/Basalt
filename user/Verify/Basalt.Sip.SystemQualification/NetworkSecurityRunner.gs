@@ -335,7 +335,9 @@ public shared class NetworkSecurityRunner {
         ) != SipServiceProtocol.RpcOk {
             return 0xDEAD9127UL
         }
-        if (r1 & 0xFFFFFFFFUL) == 0UL || HardwareCsprng.IsSeeded || HardwareCsprng.NextU64(0x5155414C30303031UL) != 0UL {
+        if (r1 & 0xFFFFFFFFUL) == 0UL || HardwareCsprng.IsSeeded || HardwareCsprng.NextU64(
+            0x5155414C30303031UL
+        ) != 0UL {
             return 0xDEAD9128UL
         }
 

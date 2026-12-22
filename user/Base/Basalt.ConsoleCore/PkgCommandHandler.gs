@@ -1357,7 +1357,9 @@ public shared class PkgCommandHandler {
         TextBuf.AppendLiteral(txTmp, ref txTmpLen, 16, ".cattx.tmp")
         let okTxWrite = exec.WriteExistingVmoUtf8(catDir, txTmp, 0, txTmpLen, txVmo, 32UL)
         let _ = SipAbi.CapRevoke(txVmo, 1UL)
-        if !okTxWrite || !FsSyncVolume(exec) || !FsRenameChildByName(exec, catDir, ".cattx.tmp", ".cattx.bin") ||
+        if !okTxWrite ||
+            !FsSyncVolume(exec) ||
+            !FsRenameChildByName(exec, catDir, ".cattx.tmp", ".cattx.bin") ||
             !FsSyncVolume(exec) {
             let _ = FsUnlinkChild(exec, catDir, ".cattx.tmp")
             let _ = FsUnlinkChild(exec, catDir, "index.tsv.tmp")

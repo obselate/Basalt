@@ -491,15 +491,7 @@ public shared class InstallCommandHandler {
             ok = prov.FlushDisk()
         }
         if ok {
-            ok = WriteEspSlotState(
-                prov,
-                bootCl,
-                SlotStateTrialPending,
-                curSeq + 1UL,
-                1U,
-                0UL,
-                curConfirmed
-            )
+            ok = WriteEspSlotState(prov, bootCl, SlotStateTrialPending, curSeq + 1UL, 1U, 0UL, curConfirmed)
         }
         if ok {
             ok = prov.FlushDisk()
@@ -1072,14 +1064,18 @@ public shared class InstallCommandHandler {
                 out curAttempts,
                 out curPending,
                 out curConfirmed
-            ) || (curState != SlotStateTrialBooting && curState != SlotStatePromoting) {
+            ) ||
+                (curState != SlotStateTrialBooting && curState != SlotStatePromoting) {
                 outStatus = "No TrialBooting or Promoting slot on target ESP"
                 ok = false
             }
         }
         if ok {
-            ok = prov.EnsureSubdirectory(efiCl, "BASALT", out basaltCl) &&
-                prov.EnsureSubdirectory(efiCl, "BASALT.PREV", out prevCl) &&
+            ok = prov.EnsureSubdirectory(efiCl, "BASALT", out basaltCl) && prov.EnsureSubdirectory(
+                efiCl,
+                "BASALT.PREV",
+                out prevCl
+            ) &&
                 prov.EnsureSubdirectory(efiCl, "BASALT.NEXT", out nextCl)
         }
         if ok && curState == SlotStateTrialBooting {
@@ -1089,15 +1085,7 @@ public shared class InstallCommandHandler {
             }
             if ok {
                 curSeq = curSeq + 1UL
-                ok = WriteEspSlotState(
-                    prov,
-                    bootCl,
-                    SlotStatePromoting,
-                    curSeq,
-                    0U,
-                    curPending,
-                    curConfirmed
-                )
+                ok = WriteEspSlotState(prov, bootCl, SlotStatePromoting, curSeq, 0U, curPending, curConfirmed)
             }
             if ok {
                 ok = prov.FlushDisk()
@@ -1111,7 +1099,8 @@ public shared class InstallCommandHandler {
             var kernSize uint32 = 0U
             if prov.ReadFileFromDirectory(nextCl, kernName, CopyStagingBase, MaxBootImageBytes, out kernSize) &&
                 kernSize > 0U &&
-                PeAuthenticodeVerifier.VerifyMappedPe(CopyStagingBase, uint64(kernSize)) {
+                PeAuthenticodeVerifier
+                .VerifyMappedPe(CopyStagingBase, uint64(kernSize)) {
                 ok = WriteAndVerifyEspFile(prov, bootCl, kernName, CopyStagingBase, kernSize)
             } else {
                 ok = false
@@ -1132,15 +1121,7 @@ public shared class InstallCommandHandler {
             } else {
                 curConfirmed
             }
-            ok = WriteEspSlotState(
-                prov,
-                bootCl,
-                SlotStateConfirmed,
-                curSeq + 1UL,
-                0U,
-                0UL,
-                newConfirmed
-            )
+            ok = WriteEspSlotState(prov, bootCl, SlotStateConfirmed, curSeq + 1UL, 0U, 0UL, newConfirmed)
         }
         if ok {
             ok = prov.FlushDisk()
@@ -1278,7 +1259,8 @@ public shared class InstallCommandHandler {
             var kernSize uint32 = 0U
             if prov.ReadFileFromDirectory(nextCl, kernName, CopyStagingBase, MaxBootImageBytes, out kernSize) &&
                 kernSize > 0U &&
-                PeAuthenticodeVerifier.VerifyMappedPe(CopyStagingBase, uint64(kernSize)) {
+                PeAuthenticodeVerifier
+                .VerifyMappedPe(CopyStagingBase, uint64(kernSize)) {
                 ok = WriteAndVerifyEspFile(prov, bootCl, kernName, CopyStagingBase, kernSize)
             } else {
                 ok = false
@@ -1677,11 +1659,7 @@ public shared class InstallCommandHandler {
     /// @param prov Mounted FAT32 ESP provisioner.
     /// @param slotCl Target slot directory cluster.
     /// @returns True when the signed BOOT.CFG was written and verified cleanly.
-    private func WriteDefaultBootConfigVerified(
-        exec CommandExecutor,
-        prov Fat32EspProvisioner,
-        slotCl uint32
-    ) bool {
+    private func WriteDefaultBootConfigVerified(exec CommandExecutor, prov Fat32EspProvisioner, slotCl uint32) bool {
         var cfgVmo uint64 = 0UL
         var cfgBytes uint64 = 0UL
         var cfgFlags uint64 = 0UL

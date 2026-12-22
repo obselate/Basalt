@@ -3700,8 +3700,7 @@ public shared class PackageServiceHost {
             i = i + 1U
         }
 
-        if LookupChildLiteral(stageDir, "manifest.json") == 0U ||
-            LookupChildLiteral(stageDir, "signature.sig") == 0U {
+        if LookupChildLiteral(stageDir, "manifest.json") == 0U || LookupChildLiteral(stageDir, "signature.sig") == 0U {
             return false
         }
         return EnsureAppDirTree(parsed.Id, 0, parsed.IdLen) != 0U
@@ -3802,13 +3801,7 @@ public shared class PackageServiceHost {
     /// @param pub Publisher prefix bytes.
     /// @param pubLen Publisher prefix byte length.
     /// @returns True when the package directory, trust metadata, and journal cleanup completed cleanly.
-    private func ApplyPendingPackageTransaction(
-        txFlags uint32,
-        id[]uint8,
-        idLen int32,
-        pub[]uint8,
-        pubLen int32
-    ) bool {
+    private func ApplyPendingPackageTransaction(txFlags uint32, id[]uint8, idLen int32, pub[]uint8, pubLen int32) bool {
         let pkgsRoot = LookupPathLiteral("/pkgs")
         let svcRoot = LookupPathLiteral("/system/services")
         let keysRoot = LookupPathLiteral("/system/keys")
@@ -3921,13 +3914,7 @@ public shared class PackageServiceHost {
     /// @param pub Publisher prefix bytes.
     /// @param pubLen Publisher prefix byte length.
     /// @param txFlags Bitmask of staged optional trust files (`1` = publisher key, `2` = tier1 stamp).
-    private func CleanupStageArtifacts(
-        id[]uint8,
-        idLen int32,
-        pub[]uint8,
-        pubLen int32,
-        txFlags uint32
-    ) void {
+    private func CleanupStageArtifacts(id[]uint8, idLen int32, pub[]uint8, pubLen int32, txFlags uint32) void {
         let pkgsRoot = LookupPathLiteral("/pkgs")
         if pkgsRoot != 0U {
             var sLen int32 = 0
@@ -4030,12 +4017,7 @@ public shared class PackageServiceHost {
     /// @param prefix Required filename prefix (empty matches all).
     /// @param suffix Required filename suffix (empty matches all).
     /// @param isDir True to remove subdirectories recursively, false to unlink regular files.
-    private func CleanupStrayDirEntries(
-        parentInode uint32,
-        prefix string,
-        suffix string,
-        isDir bool
-    ) void {
+    private func CleanupStrayDirEntries(parentInode uint32, prefix string, suffix string, isDir bool) void {
         let listBytes uint64 = 16384UL
         var outVmo uint64 = 0UL
         var outGrant uint64 = 0UL
