@@ -413,7 +413,7 @@ static partial class ReleaseScript
         }
         sb.Append("- `SHA256SUMS`\n\n");
         sb.Append("## Quick Start\n\n");
-        sb.Append($"Download `{isoX64}` (or `{isoArm64}` for ARM64). No source code clone is required.\n\n");
+        sb.Append($"Download `{isoX64}` (or `{isoArm64}` for ARM64).\n\n");
         sb.Append("- **QEMU (x86_64)**: Boot directly with UEFI OVMF, Intel VT-d, xHCI, and e1000e:\n");
         sb.Append("  ```bash\n");
         sb.Append("  qemu-system-x86_64 -machine q35,kernel-irqchip=split -cpu max -smp 4 -m 1G \\\n");
