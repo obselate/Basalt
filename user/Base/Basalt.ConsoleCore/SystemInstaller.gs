@@ -881,9 +881,9 @@ public shared class InstallCommandHandler {
         var tpLen int32 = 0
         TextBuf.AppendLiteral(tPath, ref tpLen, 32, "/system/keys/ota.stamp.tmp")
         var tpIno uint32 = 0U
-        var lOff int32 = 0
-        var lLen int32 = 0
-        if !exec.ResolvePathUtf8(tPath, 0, tpLen, out tpIno, out tIno, out tKind, out tBytes, out lOff, out lLen) ||
+        var leafOff int32 = 0
+        var leafLen int32 = 0
+        if !exec.ResolvePathUtf8(tPath, 0, tpLen, out tpIno, out tIno, out tKind, out tBytes, out leafOff, out leafLen) ||
             tIno == 0U {
             return false
         }
