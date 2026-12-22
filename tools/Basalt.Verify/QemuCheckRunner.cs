@@ -1455,7 +1455,7 @@ namespace Basalt.Verify
                     "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
                     "-device", "nvme,drive=nvmedisk,serial=deadbeef",
                     "-drive", $"if=none,id=testcadisk,format=raw,snapshot=on,file={testCaImg}",
-                    "-device", "ide-hd,drive=testcadisk,bus=ide.0",
+                    "-device", "ich9-ahci,id=ahci0", "-device", "ide-hd,drive=testcadisk,bus=ahci0.0",
                     "-device", "qemu-xhci,id=xhci,msix=on",
                     "-device", "usb-kbd,bus=xhci.0",
                     "-netdev", $"socket,id=net0,udp=127.0.0.1:{ioHarness.HostPort},localaddr=127.0.0.1:{ioHarness.QemuPort}",
@@ -1774,7 +1774,7 @@ namespace Basalt.Verify
                     "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
                     "-device", "nvme,drive=nvmedisk,serial=deadbeef",
                     "-drive", $"if=none,id=testcadisk,format=raw,snapshot=on,file={testCaImg}",
-                    "-device", "ide-hd,drive=testcadisk,bus=ide.0",
+                    "-device", "ich9-ahci,id=ahci0", "-device", "ide-hd,drive=testcadisk,bus=ahci0.0",
                     "-device", "virtio-gpu-pci,iommu_platform=on,disable-legacy=on,rombar=0",
                     "-device", "qemu-xhci,id=xhci,msix=on",
                     "-device", "usb-kbd,bus=xhci.0",
@@ -2209,7 +2209,9 @@ namespace Basalt.Verify
                 installPsi.ArgumentList.Add("-drive");
                 installPsi.ArgumentList.Add($"if=none,id=testcadisk,format=raw,snapshot=on,file={testCaImg}");
                 installPsi.ArgumentList.Add("-device");
-                installPsi.ArgumentList.Add("ide-hd,drive=testcadisk,bus=ide.0");
+                installPsi.ArgumentList.Add("ich9-ahci,id=ahci0");
+                installPsi.ArgumentList.Add("-device");
+                installPsi.ArgumentList.Add("ide-hd,drive=testcadisk,bus=ahci0.0");
                 installPsi.ArgumentList.Add("-netdev");
                 installPsi.ArgumentList.Add($"socket,id=net0,udp=127.0.0.1:{otaHarness.HostPort},localaddr=127.0.0.1:{otaHarness.QemuPort}");
                 installPsi.ArgumentList.Add("-device");
@@ -3220,7 +3222,7 @@ namespace Basalt.Verify
                     "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
                     "-device", "nvme,drive=nvmedisk,serial=deadbeef",
                     "-drive", $"if=none,id=testcadisk,format=raw,snapshot=on,file={testCaImg}",
-                    "-device", "ide-hd,drive=testcadisk,bus=ide.0",
+                    "-device", "ich9-ahci,id=ahci0", "-device", "ide-hd,drive=testcadisk,bus=ahci0.0",
                     "-device", "qemu-xhci,id=xhci,msix=on",
                     "-device", "usb-kbd,bus=xhci.0",
                     "-netdev", $"socket,id=net0,udp=127.0.0.1:{ioHarness.HostPort},localaddr=127.0.0.1:{ioHarness.QemuPort}",
@@ -3512,7 +3514,7 @@ namespace Basalt.Verify
                 "-drive", $"if=none,id=nvmedisk,format=raw,cache=unsafe,aio=threads,file={nvmeImg}",
                 "-device", "nvme,drive=nvmedisk,serial=deadbeef",
                 "-drive", $"if=none,id=testcadisk,format=raw,snapshot=on,file={testCaImg}",
-                "-device", "ide-hd,drive=testcadisk,bus=ide.0",
+                "-device", "ich9-ahci,id=ahci0", "-device", "ide-hd,drive=testcadisk,bus=ahci0.0",
                 "-device", "qemu-xhci,id=xhci,msix=on",
                 "-device", "usb-kbd,bus=xhci.0",
                 "-netdev", $"socket,id=net0,udp=127.0.0.1:{ioHarness.HostPort},localaddr=127.0.0.1:{ioHarness.QemuPort}",
