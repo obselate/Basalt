@@ -1795,6 +1795,7 @@ public shared class PackageSecurityRunner {
             SipAbi.WriteU8(PkgNetRingBase + InputNetworkProtocol.UrlPathRingOffset + uint64(i), uint8(pathLit[i]))
             i = i + 1
         }
+        WriteDefaultTestCaPin(PkgNetRingBase + InputNetworkProtocol.PinnedKeyRingOffset)
         SipAbi.MemoryFence()
 
         var rwGrant uint64 = 0UL
@@ -1813,7 +1814,7 @@ public shared class PackageSecurityRunner {
             netEp,
             PkgNetRingBase,
             InputNetworkProtocol.NetOpHttpsGet,
-            0U,
+            InputNetworkProtocol.NetFlagPinnedRootKey,
             ctx.AllocReqId(),
             0UL,
             443UL | (uint64(host.Length) << 32),
@@ -2490,6 +2491,15 @@ public shared class PackageSecurityRunner {
         }
         SipAbi.MemoryFence()
         return true
+    }
+
+    /// Writes the deterministic Ed25519 test fixture Root CA public key into a session ring pin slot.
+    /// @param pinAddr Mapped virtual address of `PinnedKeyRingOffset`.
+    private func WriteDefaultTestCaPin(pinAddr uint64) void {
+        SipAbi.WriteU64(pinAddr + 0UL, InputNetworkProtocol.DefaultRootCaPub0)
+        SipAbi.WriteU64(pinAddr + 8UL, InputNetworkProtocol.DefaultRootCaPub1)
+        SipAbi.WriteU64(pinAddr + 16UL, InputNetworkProtocol.DefaultRootCaPub2)
+        SipAbi.WriteU64(pinAddr + 24UL, InputNetworkProtocol.DefaultRootCaPub3)
     }
 
     /// Closes an ephemeral NET.IP session endpoint and unmaps its 4 KB ring VMO.

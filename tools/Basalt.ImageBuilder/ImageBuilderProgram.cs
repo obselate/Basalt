@@ -22,6 +22,16 @@ namespace Basalt.ImageBuilder
             string repoRoot = Directory.GetCurrentDirectory();
             string artifactsDir = Path.Combine(repoRoot, "artifacts");
 
+            try
+            {
+                ReleaseSigningProvider.ConfigureActiveSigning(options, repoRoot);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[FAIL] Signing configuration error: {ex.Message}");
+                return 1;
+            }
+
             if (options.TargetArch == "arm64")
             {
                 string ilcPath = options.RepackCfgOnly ? string.Empty : ResolveIlcPath(repoRoot);

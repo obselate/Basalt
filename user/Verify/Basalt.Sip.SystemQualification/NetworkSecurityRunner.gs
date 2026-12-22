@@ -187,6 +187,23 @@ public shared class NetworkSecurityRunner {
             return 0xDEAD9118UL
         }
 
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0U,
+            443U,
+            "pkg.basalt.os",
+            "/v1/index.json",
+            0U,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrTlsUntrustedCert {
+            return 0xDEAD911FUL
+        }
+
         let stCha = RunHttpsGet(
             ctx,
             netEp,
@@ -195,7 +212,7 @@ public shared class NetworkSecurityRunner {
             443U,
             "pkg.basalt.os",
             "/v1/index.json",
-            InputNetworkProtocol.NetFlagForceChaCha20,
+            InputNetworkProtocol.NetFlagForceChaCha20 | InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -217,7 +234,7 @@ public shared class NetworkSecurityRunner {
             443U,
             "api.basalt.os",
             "/v1/chunked.json",
-            InputNetworkProtocol.NetFlagForceAes128Gcm,
+            InputNetworkProtocol.NetFlagForceAes128Gcm | InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -239,7 +256,7 @@ public shared class NetworkSecurityRunner {
             8443U,
             "pkg.basalt.os",
             "/v1/index.json",
-            0U,
+            InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -256,7 +273,7 @@ public shared class NetworkSecurityRunner {
             8444U,
             "pkg.basalt.os",
             "/v1/index.json",
-            0U,
+            InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -273,7 +290,7 @@ public shared class NetworkSecurityRunner {
             8445U,
             "pkg.basalt.os",
             "/v1/index.json",
-            0U,
+            InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -290,7 +307,7 @@ public shared class NetworkSecurityRunner {
             8446U,
             "pkg.basalt.os",
             "/v1/index.json",
-            0U,
+            InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -394,7 +411,7 @@ public shared class NetworkSecurityRunner {
             8447U,
             "pkg.basalt.os",
             "/v1/index.json",
-            0U,
+            InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -447,7 +464,7 @@ public shared class NetworkSecurityRunner {
             443U,
             "pkg.basalt.os",
             "/v1/ca-bundle.der",
-            0U,
+            InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -488,6 +505,23 @@ public shared class NetworkSecurityRunner {
             r0 != 3UL ||
             r1 != 3UL {
             return 0xDEAD9131UL | ((r0 & 0xFFUL) << 32)
+        }
+
+        if RunHttpsGet(
+            ctx,
+            netEp,
+            payVmo,
+            0x0A000202U,
+            443U,
+            "pkg.basalt.os",
+            "/v1/index.json",
+            0U,
+            false,
+            out r0,
+            out r1,
+            out r2
+        ) != SipServiceProtocol.RpcErrTlsUntrustedCert {
+            return 0xDEAD9139UL
         }
 
         let stP256 = RunHttpsGet(
@@ -561,7 +595,7 @@ public shared class NetworkSecurityRunner {
             443U,
             "pkg.basalt.os",
             "/v1/redir-ok",
-            0U,
+            InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -582,7 +616,7 @@ public shared class NetworkSecurityRunner {
             443U,
             "pkg.basalt.os",
             "/v1/redir-downgrade",
-            0U,
+            InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -599,7 +633,7 @@ public shared class NetworkSecurityRunner {
             443U,
             "pkg.basalt.os",
             "/v1/redir-loop",
-            0U,
+            InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -694,7 +728,7 @@ public shared class NetworkSecurityRunner {
             443U,
             "v6.basalt.os",
             "/v1/index.json",
-            InputNetworkProtocol.NetFlagUseIpv6,
+            InputNetworkProtocol.NetFlagUseIpv6 | InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -778,7 +812,7 @@ public shared class NetworkSecurityRunner {
             443U,
             "pkg.basalt.os",
             "/v1/index.json\r\nX-Inject: 1",
-            0U,
+            InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -795,7 +829,7 @@ public shared class NetworkSecurityRunner {
             8451U,
             "pkg.os",
             "/v1/index.json",
-            0U,
+            InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -812,7 +846,7 @@ public shared class NetworkSecurityRunner {
             8452U,
             "pkg.basalt.os",
             "/v1/index.json",
-            0U,
+            InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -829,7 +863,7 @@ public shared class NetworkSecurityRunner {
             8453U,
             "pkg.basalt.os",
             "/v1/index.json",
-            0U,
+            InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -846,7 +880,7 @@ public shared class NetworkSecurityRunner {
             8454U,
             "pkg.basalt.os",
             "/v1/index.json",
-            0U,
+            InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -863,7 +897,7 @@ public shared class NetworkSecurityRunner {
             443U,
             "pkg.basalt.os",
             "/v1/redir-proto-rel",
-            0U,
+            InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -880,7 +914,7 @@ public shared class NetworkSecurityRunner {
             443U,
             "pkg.basalt.os",
             "/v1/redir-crlf",
-            0U,
+            InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -897,7 +931,7 @@ public shared class NetworkSecurityRunner {
             443U,
             "pkg.basalt.os",
             "/v1/chunk-overflow",
-            0U,
+            InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -914,7 +948,7 @@ public shared class NetworkSecurityRunner {
             443U,
             "pkg.basalt.os",
             "/v1/smuggle-te-cl",
-            0U,
+            InputNetworkProtocol.NetFlagPinnedRootKey,
             false,
             out r0,
             out r1,
@@ -979,6 +1013,10 @@ public shared class NetworkSecurityRunner {
     private func RunHttpsStream5MbCheck(ctx ShellContext, netEp uint64, payVmo uint64) bool {
         WriteLiteralToRing(NetSecRingBase + SipServiceProtocol.RingPathOffset, "pkg.basalt.os")
         WriteLiteralToRing(NetSecRingBase + InputNetworkProtocol.UrlPathRingOffset, "/v1/stream5m.bin")
+        SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 0UL, InputNetworkProtocol.DefaultRootCaPub0)
+        SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 8UL, InputNetworkProtocol.DefaultRootCaPub1)
+        SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 16UL, InputNetworkProtocol.DefaultRootCaPub2)
+        SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 24UL, InputNetworkProtocol.DefaultRootCaPub3)
         SipAbi.MemoryFence()
 
         var r0 uint64 = 0UL
@@ -989,7 +1027,7 @@ public shared class NetworkSecurityRunner {
             netEp,
             NetSecRingBase,
             InputNetworkProtocol.NetOpHttpsStreamOpen,
-            0U,
+            InputNetworkProtocol.NetFlagPinnedRootKey,
             ctx.AllocReqId(),
             0x0A000202UL,
             443UL | (13UL << 32),
@@ -1496,6 +1534,11 @@ public shared class NetworkSecurityRunner {
             SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 8UL, 0x99AABBCCDDEEFF00UL)
             SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 16UL, 0x0102030405060708UL)
             SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 24UL, 0x090A0B0C0D0E0F10UL)
+        } else if (flags & InputNetworkProtocol.NetFlagPinnedRootKey) != 0U {
+            SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 0UL, InputNetworkProtocol.DefaultRootCaPub0)
+            SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 8UL, InputNetworkProtocol.DefaultRootCaPub1)
+            SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 16UL, InputNetworkProtocol.DefaultRootCaPub2)
+            SipAbi.WriteU64(NetSecRingBase + InputNetworkProtocol.PinnedKeyRingOffset + 24UL, InputNetworkProtocol.DefaultRootCaPub3)
         }
         SipAbi.MemoryFence()
 

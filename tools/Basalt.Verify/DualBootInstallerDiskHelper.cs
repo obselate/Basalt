@@ -350,6 +350,66 @@ namespace Basalt.Verify
             }
         }
 
+        /// <summary>Creates a test-only 64 MB GPT FAT32 disk image containing `TESTCA.DER` for isolated QEMU HTTPS tests.</summary>
+        /// <param name="diskPath">Destination raw GPT disk image path.</param>
+        /// <param name="caCertDer">DER-encoded test Root CA certificate bytes.</param>
+        internal static void BuildTestCaDisk(string diskPath, byte[] caCertDer)
+        {
+            if (File.Exists(diskPath))
+            {
+                File.Delete(diskPath);
+            }
+            const ulong totalSec = 135168UL;
+            const ulong partStart = 2048UL;
+            const uint partCount = 131072u;
+
+            byte[] entries = new byte[16384];
+            BasicDataTypeGuid.CopyTo(entries, 0);
+            entries[16] = 0xCA;
+            BinaryPrimitives.WriteUInt64LittleEndian(entries.AsSpan(32, 8), partStart);
+            BinaryPrimitives.WriteUInt64LittleEndian(entries.AsSpan(40, 8), partStart + partCount - 1UL);
+            Encoding.Unicode.GetBytes("TestCA").CopyTo(entries, 56);
+
+            byte[] diskGuid = new byte[16];
+            diskGuid[0] = 0xCA;
+            uint entriesCrc = ComputeCrc32(entries);
+            byte[] mbr = BuildProtectiveMbr(totalSec);
+            byte[] primaryHdr = BuildGptHeader(1UL, totalSec - 1UL, 2UL, totalSec - 34UL, diskGuid, entriesCrc);
+            byte[] backupHdr = BuildGptHeader(totalSec - 1UL, 1UL, totalSec - 33UL, totalSec - 34UL, diskGuid, entriesCrc);
+
+            using var fs = new FileStream(diskPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+            fs.SetLength((long)(totalSec * 512UL));
+            WriteAt(fs, 0L, mbr);
+            WriteAt(fs, 512L, primaryHdr);
+            WriteAt(fs, 1024L, entries);
+            WriteAt(fs, (long)((totalSec - 33UL) * 512UL), entries);
+            WriteAt(fs, (long)((totalSec - 1UL) * 512UL), backupHdr);
+            FormatFat32PartitionWithFiles(fs, partStart, partCount, [("TESTCA.DER", caCertDer)]);
+            fs.Flush(flushToDisk: false);
+        }
+
+        /// <summary>Reads the `# version=...` field from a slot's `BOOT.CFG` on the specified FAT32 ESP.</summary>
+        /// <param name="diskPath">Target raw GPT disk image path.</param>
+        /// <param name="espFirstLba">Starting LBA of the FAT32 ESP partition.</param>
+        /// <param name="bootCfgRelPath">Relative path such as `EFI/BASALT/BOOT.CFG`.</param>
+        /// <returns>The trimmed version string, or empty if absent.</returns>
+        internal static string ReadEspBootCfgVersion(string diskPath, ulong espFirstLba, string bootCfgRelPath)
+        {
+            using var fs = new FileStream(diskPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            Fat32Context fat = OpenFat32Partition(fs, espFirstLba);
+            byte[] bytes = ReadFileBytes(fs, fat, bootCfgRelPath);
+            string text = Encoding.ASCII.GetString(bytes);
+            foreach (string rawLine in text.Split('\n'))
+            {
+                string line = rawLine.Trim();
+                if (line.StartsWith("# version=", StringComparison.Ordinal))
+                {
+                    return line.Substring("# version=".Length).Trim();
+                }
+            }
+            return string.Empty;
+        }
+
         /// <summary>Reads and CRC-32-validates `\EFI\BOOT\BASALT.SLOT` from Partition 1 of <paramref name="diskPath"/>.</summary>
         /// <param name="diskPath">Target raw GPT disk image path.</param>
         /// <param name="espFirstLba">Starting LBA of the FAT32 ESP partition.</param>

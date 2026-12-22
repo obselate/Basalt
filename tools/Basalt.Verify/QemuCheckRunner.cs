@@ -2183,9 +2183,15 @@ namespace Basalt.Verify
                 nvmeTargetImg: targetNvme,
                 bootFromNvme: false);
 
+            string testCaImg = Path.Combine(repoRoot, "artifacts", "test-ca-x64.img");
+            DualBootInstallerDiskHelper.BuildTestCaDisk(testCaImg, Tls13TestServer.TrustedRootCertDer);
             string usbLocalDevHash;
             using (var otaHarness = new QemuIoPeerHarness(repoRoot, enableHidQmp: false))
             {
+                installPsi.ArgumentList.Add("-drive");
+                installPsi.ArgumentList.Add($"if=none,id=testcadisk,format=raw,readonly=on,file={testCaImg}");
+                installPsi.ArgumentList.Add("-device");
+                installPsi.ArgumentList.Add("ide-hd,drive=testcadisk,bus=ide.0");
                 installPsi.ArgumentList.Add("-netdev");
                 installPsi.ArgumentList.Add($"socket,id=net0,udp=127.0.0.1:{otaHarness.HostPort},localaddr=127.0.0.1:{otaHarness.QemuPort}");
                 installPsi.ArgumentList.Add("-device");
@@ -2207,6 +2213,8 @@ namespace Basalt.Verify
                                 "file hash /system/keys/local-dev.pub",
                                 "install inspect",
                                 "install run target:nvme",
+                                "volume mount testca backend:ahci fstype:fat32 ro:true",
+                                "file copy /volumes/testca/TESTCA.DER /system/keys/ca-bundle.der",
                                 "net dhcp",
                                 "install update https://pkg.basalt.os/v1/ota-tampered.bpkg target:nvme"
                             ],
@@ -2271,6 +2279,12 @@ namespace Basalt.Verify
             if (stagedState != 1u || stagedAttempts != 1u || stagedPendingStamp == 0UL)
             {
                 throw new InvalidOperationException($"Expected TrialPending OTA slot after `install update`, got state={stagedState} attempts={stagedAttempts} pending={stagedPendingStamp}");
+            }
+            string x64ActiveVerBefore = DualBootInstallerDiskHelper.ReadEspBootCfgVersion(targetNvme, DualBootInstallerDiskHelper.TargetEspFirstLba, "EFI/BASALT/BOOT.CFG");
+            string x64NextVer = DualBootInstallerDiskHelper.ReadEspBootCfgVersion(targetNvme, DualBootInstallerDiskHelper.TargetEspFirstLba, "EFI/BASALT.NEXT/BOOT.CFG");
+            if (x64ActiveVerBefore != "1.0.0" || x64NextVer != "1.0.1")
+            {
+                throw new InvalidOperationException($"Expected x64 versions active=1.0.0 next=1.0.1 before trial boot, got active={x64ActiveVerBefore} next={x64NextVer}");
             }
             string stagedNvmeBackup = Path.Combine(repoRoot, "artifacts", "basalt-dualboot-nvme-staged.img");
             File.Copy(targetNvme, stagedNvmeBackup, overwrite: true);
@@ -2375,7 +2389,13 @@ namespace Basalt.Verify
             {
                 throw new InvalidOperationException($"Expected Confirmed slot after trial health check, got state={promotedState} pending={promotedPending} confirmed={promotedConfirmed} expected={stagedPendingStamp}");
             }
-            Console.WriteLine($"[VERIFY] QEMU Installed NVMe trial boot promoted BASALT.NEXT -> BASALT (state=Confirmed, confirmed_ota={promotedConfirmed})");
+            string x64ActiveVerAfter = DualBootInstallerDiskHelper.ReadEspBootCfgVersion(targetNvme, DualBootInstallerDiskHelper.TargetEspFirstLba, "EFI/BASALT/BOOT.CFG");
+            string x64PrevVerAfter = DualBootInstallerDiskHelper.ReadEspBootCfgVersion(targetNvme, DualBootInstallerDiskHelper.TargetEspFirstLba, "EFI/BASALT.PREV/BOOT.CFG");
+            if (x64ActiveVerAfter != "1.0.1" || x64PrevVerAfter != "1.0.0")
+            {
+                throw new InvalidOperationException($"Expected x64 versions active=1.0.1 prev=1.0.0 after promotion, got active={x64ActiveVerAfter} prev={x64PrevVerAfter}");
+            }
+            Console.WriteLine($"[VERIFY] QEMU Installed NVMe trial boot promoted BASALT.NEXT -> BASALT (state=Confirmed, version=1.0.1, prev=1.0.0, confirmed_ota={promotedConfirmed})");
 
             string faultTamperedNext = Path.Combine(repoRoot, "artifacts", "basalt-dualboot-nvme-fault-next.img");
             File.Copy(stagedNvmeBackup, faultTamperedNext, overwrite: true);

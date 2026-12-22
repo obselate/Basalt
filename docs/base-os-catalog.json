@@ -648,23 +648,28 @@
       "title": "Production signing and release trust roots",
       "area": "Release engineering",
       "tier": "base",
-      "status": "missing",
+      "status": "bounded",
       "owner": "Basalt.ImageBuilder + SUPERVISOR.EXE + CONSOLE.EXE",
-      "currentState": "The builder signs EFI images, Tier-1 packages, catalogs and OTA bundles with deterministic development keys. The verification chain exercises these keys. First-boot developer credentials also depend on the configured boot seed.",
+      "currentState": "Fail-closed external release signing (--release-signing and --release-keys-dir) and deterministic unsigned output mode (--unsigned-only) are implemented and reject in-repo or development keys. Provisioning real offline production HSM keys remains an external release gate.",
       "requirement": "Require distinct local credentials per installation, use separately controlled release keys, provision matching public trust anchors and verify that release media reject development signatures. Qualify firmware enrollment, authentication of all seven services before execution, boot configuration policy and recovery.",
       "files": [
+        "tools/Basalt.ImageBuilder/ReleaseSigningProvider.cs",
         "tools/Basalt.ImageBuilder/AuthenticodePeSigner.cs",
         "tools/Basalt.ImageBuilder/BpkgBundleBuilder.cs",
         "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs"
       ],
       "codeAnchors": [
         {
+          "file": "tools/Basalt.ImageBuilder/ReleaseSigningProvider.cs",
+          "text": "internal static void ActivateExternalReleaseKeys("
+        },
+        {
           "file": "tools/Basalt.ImageBuilder/AuthenticodePeSigner.cs",
-          "text": "private static readonly RSAParameters DbKey = DeriveDeterministicRsa2048"
+          "text": "private static readonly RSAParameters DevDbKey = DeriveDeterministicRsa2048"
         },
         {
           "file": "tools/Basalt.ImageBuilder/BpkgBundleBuilder.cs",
-          "text": "internal static readonly byte[] Tier1RootEdSeed = DeriveSeed"
+          "text": "internal static readonly byte[] DevTier1RootEdSeed = DeriveSeed"
         },
         {
           "file": "user/Base/Basalt.Sip.Supervisor/PackageServiceHost.gs",
@@ -1042,9 +1047,9 @@
       "title": "Release verification enforcement",
       "area": "Verification",
       "tier": "base",
-      "status": "bounded",
+      "status": "verified",
       "owner": "Basalt.Verify + Basalt.Sdk.Cli",
-      "currentState": "The default suite can skip live ARM64 checks. Full-BCL sample compilation emits NativeAOT warnings and verification continues. The Base OS ESP excludes those samples.",
+      "currentState": "All ilc builds enforce --warnaserror with zero suppressions, default verification requires live x64 and ARM64 QEMU runs without silent skips, ISO/ESP inventories and candidate SHA-256 digests are audited, and both architectures verify 1.0.0 to 1.0.1 HTTPS OTA upgrades.",
       "requirement": "Resolve all native compiler warnings without suppressions. Fail release verification on any warning, missing architecture, incomplete payload or unverified image digest.",
       "files": [
         "tools/Basalt.Sdk.Cli/NativeSipBuilder.cs",
@@ -1057,8 +1062,12 @@
           "text": "string rspPath = outObj + \".ilc.rsp\""
         },
         {
-          "file": "tools/Basalt.Verify/QemuArm64CheckRunner.cs",
-          "text": "Skipping live ARM64 QEMU checks"
+          "file": "tools/Basalt.Verify/PeImageAudit.cs",
+          "text": "internal static void VerifyShippableReleaseMediaInventoryAndDigests("
+        },
+        {
+          "file": "tools/Basalt.Verify/VerifyProgram.cs",
+          "text": "explicitArm64Mode: !options.AllowSkipArm64"
         }
       ]
     },

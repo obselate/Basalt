@@ -213,6 +213,7 @@ namespace Basalt.Kernel.Tests
             VerifyBootSetForArch(isArm64: false, expectedMachine: 0x8664u, tags);
             VerifyBootSetForArch(isArm64: true, expectedMachine: 0xAA64u, tags);
             VerifyBasaltSlotStateMachine();
+            VerifyReleaseSigningSeparation();
         }
 
         /// <summary>Runs valid and adversarial <see cref="BootSetAuthenticator"/> cases for one target architecture.</summary>
@@ -353,6 +354,100 @@ namespace Basalt.Kernel.Tests
             confirmed.State = BootSlotLifecycleState.Confirmed;
             BasaltSlotState.EvaluateBootAction(hasSlotFile: true, in confirmed, hasMatchingVolatileHandoff: false, out act, out _);
             Assert(act == BootSlotAction.BootPrimaryFallbackPrev, "Confirmed state must boot primary");
+        }
+
+        /// <summary>Verifies fail-closed external release signing rejects missing, in-repo, and dev keys and isolates release-signed boot manifests from dev trust anchors.</summary>
+        private static void VerifyReleaseSigningSeparation()
+        {
+            Assert(!ImageBuilderOptions.TryParse(["--release-signing"], out _, out _), "Release signing without key dir must fail");
+            Assert(!ImageBuilderOptions.TryParse(["--release-signing", "--unsigned-only", "--release-keys-dir", "ext"], out _, out _), "Conflicting signing flags must fail");
+
+            string repoRoot = System.IO.Directory.GetCurrentDirectory();
+            string inRepoDir = System.IO.Path.Combine(repoRoot, "artifacts", "in-repo-keys-test");
+            bool threwInRepo = false;
+            try
+            {
+                ReleaseSigningProvider.ActivateExternalReleaseKeys(inRepoDir, repoRoot);
+            }
+            catch (InvalidOperationException)
+            {
+                threwInRepo = true;
+            }
+            Assert(threwInRepo, "In-repo release key directory must be rejected");
+
+            string tempKeysDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "basalt-relkeys-test-" + System.Guid.NewGuid().ToString("N"));
+            try
+            {
+                System.IO.Directory.CreateDirectory(tempKeysDir);
+                using (System.Security.Cryptography.RSA rsa = System.Security.Cryptography.RSA.Create(2048))
+                {
+                    System.IO.File.WriteAllText(System.IO.Path.Combine(tempKeysDir, "db.key.pem"), rsa.ExportPkcs8PrivateKeyPem());
+                    var req = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+                        "CN=Basalt External Test DB",
+                        rsa,
+                        System.Security.Cryptography.HashAlgorithmName.SHA256,
+                        System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+                    using System.Security.Cryptography.X509Certificates.X509Certificate2 cert = req.CreateSelfSigned(
+                        System.DateTimeOffset.UtcNow.AddDays(-1),
+                        System.DateTimeOffset.UtcNow.AddYears(1));
+                    System.IO.File.WriteAllBytes(System.IO.Path.Combine(tempKeysDir, "db.cert.der"), cert.RawData);
+                }
+                byte[] extRootEd = new byte[BpkgBundleBuilder.Ed448KeyBytes];
+                byte[] extRootMl = new byte[32];
+                byte[] extRelEd = new byte[BpkgBundleBuilder.Ed448KeyBytes];
+                byte[] extRelMl = new byte[32];
+                extRootEd[0] = 0xA1;
+                extRootMl[0] = 0xB2;
+                extRelEd[0] = 0xC3;
+                extRelMl[0] = 0xD4;
+                System.IO.File.WriteAllBytes(System.IO.Path.Combine(tempKeysDir, "tier1-root.ed448.seed"), extRootEd);
+                System.IO.File.WriteAllBytes(System.IO.Path.Combine(tempKeysDir, "tier1-root.mldsa87.seed"), extRootMl);
+                System.IO.File.WriteAllBytes(System.IO.Path.Combine(tempKeysDir, "tier1-rel.ed448.seed"), extRelEd);
+                System.IO.File.WriteAllBytes(System.IO.Path.Combine(tempKeysDir, "tier1-rel.mldsa87.seed"), extRelMl);
+
+                ReleaseSigningProvider.ActivateExternalReleaseKeys(tempKeysDir, repoRoot);
+                Assert(ReleaseSigningProvider.IsReleaseModeActive, "Release mode must report active");
+
+                byte[] kernel = MakeMinimalPe32Plus(0x8664u, 0x10);
+                byte[][] sips = new byte[7][];
+                ulong[] tags =
+                [
+                    0x0000_0000_4943_4841UL,
+                    0x0045_4C4F_534E_4F43UL,
+                    0x0000_0000_0000_5346UL,
+                    0x0000_0000_0054_454EUL,
+                    0x0000_0000_454D_564EUL,
+                    0x5349_5652_4550_5553UL,
+                    0x0000_0000_4943_4858UL
+                ];
+                for (int i = 0; i < 7; i++)
+                {
+                    sips[i] = MakeMinimalPe32Plus(0x8664u, (byte)(0x20 + i));
+                }
+                byte[] relCfg = System.Text.Encoding.ASCII.GetBytes(
+                    BootSetManifestBuilder.BuildSignedBootCfg(false, "root=SUPERVISOR profile=default auto_halt=0", "1.0.0", kernel, sips));
+                Assert(InvokeBootSetAuth(relCfg, false, 0x8664u, kernel, tags, sips) == BootSetAuthResult.BadSignature, "Dev verifier must reject external release-signed BOOT.CFG");
+
+                System.IO.File.WriteAllBytes(System.IO.Path.Combine(tempKeysDir, "tier1-root.ed448.seed"), BpkgBundleBuilder.DevTier1RootEdSeed);
+                bool threwDevSeed = false;
+                try
+                {
+                    ReleaseSigningProvider.ActivateExternalReleaseKeys(tempKeysDir, repoRoot);
+                }
+                catch (InvalidOperationException)
+                {
+                    threwDevSeed = true;
+                }
+                Assert(threwDevSeed, "Release signing must reject development Tier-1 root seeds");
+            }
+            finally
+            {
+                ReleaseSigningProvider.ResetToDevSigning();
+                if (System.IO.Directory.Exists(tempKeysDir))
+                {
+                    System.IO.Directory.Delete(tempKeysDir, recursive: true);
+                }
+            }
         }
 
         /// <summary>Invokes <see cref="BootSetAuthenticator.VerifyBootSet"/> over managed test byte arrays.</summary>

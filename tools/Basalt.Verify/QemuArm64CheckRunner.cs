@@ -794,6 +794,8 @@ namespace Basalt.Verify
                 File.Delete(qmpSock);
             }
 
+            string testCaImg = Path.Combine(repoRoot, "artifacts", "test-ca-arm64.img");
+            DualBootInstallerDiskHelper.BuildTestCaDisk(testCaImg, Tls13TestServer.TrustedRootCertDer);
             using var ioHarness = new QemuIoPeerHarness(repoRoot, enableHidQmp: false);
             List<string> args = BuildCommonArm64Args(firmwarePath, isPflashRaw, baseEsp, serialLog, enableSmmuV3: true);
             args.AddRange([
@@ -804,6 +806,8 @@ namespace Basalt.Verify
                 "-device", "e1000e,netdev=net0,rombar=0",
                 "-device", "qemu-xhci,id=xhci,msix=on",
                 "-device", "usb-kbd,bus=xhci.0",
+                "-drive", $"if=none,id=testcadisk,format=raw,readonly=on,file={testCaImg}",
+                "-device", "usb-storage,bus=xhci.0,drive=testcadisk",
                 "-qmp", $"unix:{qmpSock},server=on,wait=off"
             ]);
 
@@ -815,6 +819,8 @@ namespace Basalt.Verify
                 SendQmpCommandLines(
                     qmpSock,
                     [
+                        "volume mount testca backend:usb fstype:fat32 ro:true",
+                        "file copy /volumes/testca/TESTCA.DER /system/keys/ca-bundle.der",
                         "net dhcp",
                         "net fetch https://pkg.basalt.os/v1/index.json out:/users/default/work/arm64_https.json",
                         "pkg install https://pkg.basalt.os/pkgs/acme.kvstore-1.0.0.bpkg"
@@ -1012,47 +1018,71 @@ namespace Basalt.Verify
                 File.Delete(qmpSock);
             }
 
-            List<string> installArgs = BuildArm64UsbOrNvmeArgs(firmwarePath, isPflashRaw, serialInstall, qmpSock, usbImg, targetNvme, bootFromNvme: false);
-            Console.WriteLine("[VERIFY] Launching QEMU ARM64 (TCG+SMMUv3) USB live installer -> dual-boot NVMe...");
-            using (Process proc = StartQemu(qemuPath, installArgs, repoRoot))
+            string armTestCaImg = Path.Combine(repoRoot, "artifacts", "test-ca-arm64-ota.img");
+            DualBootInstallerDiskHelper.BuildTestCaDisk(armTestCaImg, Tls13TestServer.TrustedRootCertDer);
+            using (var otaHarness = new QemuIoPeerHarness(repoRoot, enableHidQmp: false))
             {
-                try
+                List<string> installArgs = BuildArm64UsbOrNvmeArgs(firmwarePath, isPflashRaw, serialInstall, qmpSock, usbImg, targetNvme, bootFromNvme: false);
+                installArgs.AddRange([
+                    "-drive", $"if=none,id=testcadisk,format=raw,readonly=on,file={armTestCaImg}",
+                    "-device", "ich9-ahci,id=ahci0",
+                    "-device", "ide-hd,drive=testcadisk,bus=ahci0.0",
+                    "-netdev", $"socket,id=net0,udp=127.0.0.1:{otaHarness.HostPort},localaddr=127.0.0.1:{otaHarness.QemuPort}",
+                    "-device", "e1000e,netdev=net0,rombar=0"
+                ]);
+                Console.WriteLine("[VERIFY] Launching QEMU ARM64 (TCG+SMMUv3) USB live installer + HTTPS OTA -> dual-boot NVMe...");
+                using (Process proc = StartQemu(qemuPath, installArgs, repoRoot))
                 {
-                    WaitForSerialMarker(proc, serialInstall, "[PASS] BOOT_READY", 150000);
-                    SendQmpCommandLines(
-                        qmpSock,
-                        [
-                            "install inspect",
-                            "install run target:nvme",
-                            "install update target:nvme",
-                            "system halt"
-                        ],
-                        interCommandDelayMs: 12000);
-                    if (!proc.WaitForExit(120000))
+                    try
                     {
-                        proc.Kill(entireProcessTree: true);
-                        throw new InvalidOperationException("ARM64 USB installer did not power off after `install run` + `install update` + `system halt`");
+                        WaitForSerialMarker(proc, serialInstall, "[PASS] BOOT_READY", 150000);
+                        SendQmpCommandLines(
+                            qmpSock,
+                            [
+                                "install inspect",
+                                "install run target:nvme",
+                                "volume mount testca backend:ahci fstype:fat32 ro:true",
+                                "file copy /volumes/testca/TESTCA.DER /system/keys/ca-bundle.der",
+                                "net dhcp",
+                                "install update https://pkg.basalt.os/v1/ota-tampered.bpkg target:nvme"
+                            ],
+                            interCommandDelayMs: 6000);
+                        otaHarness.WaitForHttpsResponses(1, 60000);
+                        Thread.Sleep(2000);
+                        SendQmpCommandLines(
+                            qmpSock,
+                            [
+                                "install update https://pkg.basalt.os/v1/ota-arm64.bpkg target:nvme"
+                            ]);
+                        otaHarness.WaitForHttpsResponses(2, 90000);
+                        Thread.Sleep(8000);
+                        SendQmpCommandLines(qmpSock, ["system halt"]);
+                        if (!proc.WaitForExit(120000))
+                        {
+                            proc.Kill(entireProcessTree: true);
+                            throw new InvalidOperationException("ARM64 USB installer did not power off after `install run` + HTTPS OTA `install update` + `system halt`");
+                        }
+                        proc.WaitForExit();
+                        string serialOut = File.ReadAllText(serialInstall);
+                        if (proc.ExitCode != 0 || !serialOut.Contains(PassExitMarker, StringComparison.Ordinal))
+                        {
+                            Console.Error.WriteLine(serialOut);
+                            throw new InvalidOperationException($"ARM64 USB installer expected exit 0 and pass banner, got exit={proc.ExitCode}");
+                        }
+                        List<TelemetryEvent> events = TelemetryParser.Parse(serialOut);
+                        AssertCommonArm64EarlyBootEvents(events, "arm64-usb-install");
+                        AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
                     }
-                    proc.WaitForExit();
-                    string serialOut = File.ReadAllText(serialInstall);
-                    if (proc.ExitCode != 0 || !serialOut.Contains(PassExitMarker, StringComparison.Ordinal))
+                    finally
                     {
-                        Console.Error.WriteLine(serialOut);
-                        throw new InvalidOperationException($"ARM64 USB installer expected exit 0 and pass banner, got exit={proc.ExitCode}");
-                    }
-                    List<TelemetryEvent> events = TelemetryParser.Parse(serialOut);
-                    AssertCommonArm64EarlyBootEvents(events, "arm64-usb-install");
-                    AssertAuditEvent(TelemetryParser.RequirePass(events, "boot", "audit"), expectTasksZero: false, expectVmosZero: false, expectLiveNonZero: true);
-                }
-                finally
-                {
-                    if (!proc.HasExited)
-                    {
-                        proc.Kill(entireProcessTree: true);
-                    }
-                    if (File.Exists(qmpSock))
-                    {
-                        File.Delete(qmpSock);
+                        if (!proc.HasExited)
+                        {
+                            proc.Kill(entireProcessTree: true);
+                        }
+                        if (File.Exists(qmpSock))
+                        {
+                            File.Delete(qmpSock);
+                        }
                     }
                 }
             }
@@ -1066,9 +1096,15 @@ namespace Basalt.Verify
                 out uint armStagedAttempts,
                 out ulong armStagedPending,
                 out ulong armStagedConfirmed);
-            if (armStagedState != 1u || armStagedAttempts != 1u)
+            if (armStagedState != 1u || armStagedAttempts != 1u || armStagedPending == 0UL)
             {
-                throw new InvalidOperationException($"ARM64 expected TrialPending after `install update`, got state={armStagedState} attempts={armStagedAttempts}");
+                throw new InvalidOperationException($"ARM64 expected TrialPending OTA slot after `install update`, got state={armStagedState} attempts={armStagedAttempts} pending={armStagedPending}");
+            }
+            string armActiveVerBefore = DualBootInstallerDiskHelper.ReadEspBootCfgVersion(targetNvme, DualBootInstallerDiskHelper.TargetEspFirstLba, "EFI/BASALT/BOOT.CFG");
+            string armNextVer = DualBootInstallerDiskHelper.ReadEspBootCfgVersion(targetNvme, DualBootInstallerDiskHelper.TargetEspFirstLba, "EFI/BASALT.NEXT/BOOT.CFG");
+            if (armActiveVerBefore != "1.0.0" || armNextVer != "1.0.1")
+            {
+                throw new InvalidOperationException($"ARM64 expected versions active=1.0.0 next=1.0.1 before trial boot, got active={armActiveVerBefore} next={armNextVer}");
             }
             string armStagedBackup = Path.Combine(repoRoot, "artifacts", "basalt-arm64-dualboot-nvme-staged.img");
             File.Copy(targetNvme, armStagedBackup, overwrite: true);
@@ -1131,11 +1167,17 @@ namespace Basalt.Verify
                 out uint armPromotedState,
                 out _,
                 out _,
-                out _,
-                out _);
-            if (armPromotedState != 0u)
+                out ulong armPromotedPending,
+                out ulong armPromotedConfirmed);
+            if (armPromotedState != 0u || armPromotedPending != 0UL || armPromotedConfirmed != armStagedPending)
             {
-                throw new InvalidOperationException($"ARM64 expected Confirmed slot after trial boot health check, got state={armPromotedState}");
+                throw new InvalidOperationException($"ARM64 expected Confirmed slot after trial boot health check, got state={armPromotedState} pending={armPromotedPending} confirmed={armPromotedConfirmed} expected={armStagedPending}");
+            }
+            string armActiveVerAfter = DualBootInstallerDiskHelper.ReadEspBootCfgVersion(targetNvme, DualBootInstallerDiskHelper.TargetEspFirstLba, "EFI/BASALT/BOOT.CFG");
+            string armPrevVerAfter = DualBootInstallerDiskHelper.ReadEspBootCfgVersion(targetNvme, DualBootInstallerDiskHelper.TargetEspFirstLba, "EFI/BASALT.PREV/BOOT.CFG");
+            if (armActiveVerAfter != "1.0.1" || armPrevVerAfter != "1.0.0")
+            {
+                throw new InvalidOperationException($"ARM64 expected versions active=1.0.1 prev=1.0.0 after promotion, got active={armActiveVerAfter} prev={armPrevVerAfter}");
             }
 
             string armFaultUnconfirmed = Path.Combine(repoRoot, "artifacts", "basalt-arm64-dualboot-nvme-unconfirmed.img");

@@ -1167,7 +1167,7 @@ public shared class NetworkProgram {
         return SipServiceProtocol.RpcOk
     }
 
-    /// Populates <see cref="_rootCaPub"/> from either the caller-pinned key at PinnedKeyRingOffset or the built-in deterministic Ed25519 trust anchor.
+    /// Populates <see cref="_rootCaPub"/> strictly from the caller-pinned key at PinnedKeyRingOffset when `NetFlagPinnedRootKey` is set, otherwise zeroes it.
     /// @param ring Client session ring base virtual address.
     /// @param fl Request flags bitmask.
     private func LoadRootCaPublicKey(ring uint64, fl uint32) void {
@@ -1179,21 +1179,10 @@ public shared class NetworkProgram {
             }
             return
         }
-        WriteU64ToKey(_rootCaPub, 0, InputNetworkProtocol.DefaultRootCaPub0)
-        WriteU64ToKey(_rootCaPub, 8, InputNetworkProtocol.DefaultRootCaPub1)
-        WriteU64ToKey(_rootCaPub, 16, InputNetworkProtocol.DefaultRootCaPub2)
-        WriteU64ToKey(_rootCaPub, 24, InputNetworkProtocol.DefaultRootCaPub3)
-    }
-
-    /// Writes one 64-bit little-endian key word into <paramref name="dst"/> at <paramref name="off"/>.
-    /// @param dst Destination 32-byte key array.
-    /// @param off Byte offset (0, 8, 16, or 24).
-    /// @param w 64-bit little-endian word.
-    private func WriteU64ToKey(dst[]uint8, off int32, w uint64) void {
-        var i int32 = 0
-        while i < 8 {
-            dst[off + i] = uint8((w >> (i * 8)) & 0xFFUL)
-            i = i + 1
+        var j int32 = 0
+        while j < 32 {
+            _rootCaPub[j] = 0U
+            j = j + 1
         }
     }
 

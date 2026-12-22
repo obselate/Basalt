@@ -2097,7 +2097,7 @@ public shared class PkgCommandHandler {
     /// @param exec Owning CommandExecutor.
     /// @param netEp Connected NET.IP client session endpoint.
     /// @returns True when a DER CA bundle was found and loaded.
-    private func TryLoadSystemCaBundle(exec CommandExecutor, netEp uint64) bool {
+    public func TryLoadSystemCaBundle(exec CommandExecutor, netEp uint64) bool {
         let pathBuf = [32]uint8{}
         var pLen int32 = 0
         TextBuf.AppendLiteral(pathBuf, ref pLen, 32, "/system/keys/ca-bundle.der")

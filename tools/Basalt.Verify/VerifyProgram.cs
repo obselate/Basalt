@@ -218,7 +218,12 @@ namespace Basalt.Verify
 
                 if (options.Mode == "all")
                 {
-                    QemuArm64CheckRunner.RunAll(repoRoot, imageBuilderDll, arm64BootEfi, options.Seed, options.SeedHex, explicitArm64Mode: false);
+                    QemuArm64CheckRunner.RunAll(repoRoot, imageBuilderDll, arm64BootEfi, options.Seed, options.SeedHex, explicitArm64Mode: !options.AllowSkipArm64);
+                }
+
+                if (options.Mode is "all" or "boot" or "arm64-checks")
+                {
+                    PeImageAudit.VerifyShippableReleaseMediaInventoryAndDigests(repoRoot);
                 }
 
                 if (!string.Equals(ProcessRunner.ComputeSha256(bootEfi), expectedSha256, StringComparison.Ordinal))

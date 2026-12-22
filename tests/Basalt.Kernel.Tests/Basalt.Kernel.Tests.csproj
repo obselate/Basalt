@@ -51,6 +51,8 @@
     <Compile Include="..\..\tools\Basalt.ImageBuilder\BpkgBundleBuilder.cs" Link="Tools\BpkgBundleBuilder.cs" />
     <Compile Include="..\..\tools\Basalt.ImageBuilder\AuthenticodePeSigner.cs" Link="Tools\AuthenticodePeSigner.cs" />
     <Compile Include="..\..\tools\Basalt.ImageBuilder\BootSetManifestBuilder.cs" Link="Tools\BootSetManifestBuilder.cs" />
+    <Compile Include="..\..\tools\Basalt.ImageBuilder\ImageBuilderOptions.cs" Link="Tools\ImageBuilderOptions.cs" />
+    <Compile Include="..\..\tools\Basalt.ImageBuilder\ReleaseSigningProvider.cs" Link="Tools\ReleaseSigningProvider.cs" />
     <Compile Include="..\..\tools\Basalt.Sdk.Cli\PackageManifestConfig.cs" Link="Tools\PackageManifestConfig.cs" />
     <Compile Include="..\..\tools\Basalt.Sdk.Cli\TemplateScaffolder.cs" Link="Tools\TemplateScaffolder.cs" />
     <Compile Include="..\..\tools\Basalt.Sdk.Cli\NativeSipBuilder.cs" Link="Tools\NativeSipBuilder.cs" />

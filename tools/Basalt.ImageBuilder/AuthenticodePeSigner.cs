@@ -77,8 +77,27 @@ namespace Basalt.ImageBuilder
         /// <summary>Cached deterministic Key Exchange Key (KEK) RSA-2048 parameters.</summary>
         private static readonly RSAParameters KekKey = DeriveDeterministicRsa2048("Basalt-SecureBoot-KEK-2026-v1");
 
-        /// <summary>Cached deterministic Release Signature Database (DB) RSA-2048 parameters.</summary>
-        private static readonly RSAParameters DbKey = DeriveDeterministicRsa2048("Basalt-SecureBoot-DB-2026-v1");
+        /// <summary>Cached deterministic development Release Signature Database (DB) RSA-2048 parameters.</summary>
+        private static readonly RSAParameters DevDbKey = DeriveDeterministicRsa2048("Basalt-SecureBoot-DB-2026-v1");
+
+        /// <summary>Cached deterministic development self-signed X.509v3 DER certificate for DB signing.</summary>
+        private static readonly byte[] DevDbCertDer = BuildX509CertDer(
+            "Basalt OS Release DB 2026",
+            "Basalt OS Release DB 2026",
+            0x20260003UL,
+            DevDbKey,
+            DevDbKey,
+            isCa: false,
+            codeSigning: true);
+
+        /// <summary>Active DB RSA-2048 signing key (dev default, overridable by <see cref="ReleaseSigningProvider"/>).</summary>
+        private static RSAParameters DbKey = DevDbKey;
+
+        /// <summary>Active DB X.509v3 DER certificate (dev default, overridable by <see cref="ReleaseSigningProvider"/>).</summary>
+        public static byte[] DbCertDer = DevDbCertDer;
+
+        /// <summary>When true, <see cref="SignPeFileInPlace"/> leaves PE32+ outputs deterministically unsigned for external signing.</summary>
+        private static bool _unsignedOnly;
 
         /// <summary>Cached deterministic self-signed X.509v3 DER certificate for PK.</summary>
         public static readonly byte[] PkCertDer = BuildX509CertDer(
@@ -100,17 +119,41 @@ namespace Basalt.ImageBuilder
             isCa: true,
             codeSigning: false);
 
-        /// <summary>Cached deterministic self-signed X.509v3 DER certificate for DB release signing.</summary>
-        public static readonly byte[] DbCertDer = BuildX509CertDer(
-            "Basalt OS Release DB 2026",
-            "Basalt OS Release DB 2026",
-            0x20260003UL,
-            DbKey,
-            DbKey,
-            isCa: false,
-            codeSigning: true);
+        /// <summary>Replaces the active DB RSA-2048 signing key and DER certificate with validated external release credentials.</summary>
+        /// <param name="dbKey">External 2048-bit RSA private key parameters.</param>
+        /// <param name="dbCertDer">Matching X.509v3 DER certificate bytes.</param>
+        internal static void SetActiveDbSigningKey(RSAParameters dbKey, byte[] dbCertDer)
+        {
+            DbKey = dbKey;
+            DbCertDer = (byte[])dbCertDer.Clone();
+        }
 
-        /// <summary>Returns a copy of the 256-byte big-endian RSA-2048 public modulus N for the Basalt OS Release DB key.</summary>
+        /// <summary>Enables or disables unsigned-only PE output mode.</summary>
+        /// <param name="unsignedOnly">True to skip in-place Authenticode signing.</param>
+        internal static void SetUnsignedOnly(bool unsignedOnly)
+        {
+            _unsignedOnly = unsignedOnly;
+        }
+
+        /// <summary>Restores the deterministic development DB key and certificate.</summary>
+        internal static void ResetToDevSigning()
+        {
+            DbKey = DevDbKey;
+            DbCertDer = DevDbCertDer;
+            _unsignedOnly = false;
+        }
+
+        /// <summary>Returns a copy of the 256-byte big-endian RSA-2048 public modulus N for the deterministic development DB key.</summary>
+        /// <returns>256-byte big-endian modulus array.</returns>
+        public static byte[] GetDevDbPublicModulus256()
+        {
+            byte[] copy = new byte[256];
+            byte[] src = DevDbKey.Modulus ?? throw new InvalidOperationException("Missing development DB RSA modulus");
+            Buffer.BlockCopy(src, 0, copy, 256 - src.Length, src.Length);
+            return copy;
+        }
+
+        /// <summary>Returns a copy of the 256-byte big-endian RSA-2048 public modulus N for the active Basalt OS DB key.</summary>
         /// <returns>256-byte big-endian modulus array.</returns>
         public static byte[] GetDbPublicModulus256()
         {
@@ -125,14 +168,22 @@ namespace Basalt.ImageBuilder
         /// <returns>256-byte RSA-2048 signature.</returns>
         public static byte[] SignSha256Pkcs1v15(byte[] data)
         {
+            if (_unsignedOnly)
+            {
+                throw new InvalidOperationException("Cannot sign payload while --unsigned-only mode is active");
+            }
             using RSA rsa = RSA.Create(DbKey);
             return rsa.SignData(data, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
         }
 
-        /// <summary>Signs a PE32+ executable file on disk in place with a deterministic Authenticode SHA-256 signature.</summary>
+        /// <summary>Signs a PE32+ executable file on disk in place with a deterministic Authenticode SHA-256 signature unless unsigned-only mode is active.</summary>
         /// <param name="pePath">Absolute path to the PE32+ image to sign.</param>
         public static void SignPeFileInPlace(string pePath)
         {
+            if (_unsignedOnly)
+            {
+                return;
+            }
             byte[] raw = File.ReadAllBytes(pePath);
             byte[] signed = SignPeBytes(raw);
             File.WriteAllBytes(pePath, signed);
